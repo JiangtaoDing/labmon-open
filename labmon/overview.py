@@ -1053,7 +1053,9 @@ def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> No
 
 
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:
-    """各主机各卡（及非占位纯 CPU 任务）被谁占着（时间线用）：已跑的取本机存的用量记录（_keep_usage），在跑与排队的取 worker 推演（status.plan）。
+    """各主机各卡（及非占位纯 CPU 任务）被谁占着（时间线用）：已跑的取本机存的用量记录（_keep_usage），
+    在跑的优先取实时 status.running（预计结束优先复用 status.plan 对应条目，无估时兜底至当前或起跑+60s，#305），
+    排队的取 worker 推演（status.plan）；status.running 为空时兼容仅含 status.plan 的旧夹具。
     占位任务（is_hold）不画；skip：不给这个项目的（cpu 缺省随 skip is None；项目页经 serve.proj_events 传 cpu=True 以对称显示其他项目的纯 CPU 任务，#244）。
     返回 {主机: [{p 项目, n 任务, lane 车道名, t0, t1, g [卡序号，纯 CPU 为空列表], st done/failed/stop/run/plan, after}]}；
     车道名取登记它的项目看板定的（projects 的 lanes），单元申请没有。"""
@@ -1079,11 +1081,63 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                     continue
                 g = []
             rows.append({"p": r.get("p"), "n": r["n"], "lane": names.get((h["id"], r.get("root"), r.get("queue"))), "t0": r["s"], "t1": r["t"], "g": g, "st": r["st"]})
-        for ln in (st.get("plan") or {}).get("lanes", []):
+        plan_lanes = (st.get("plan") or {}).get("lanes", [])
+        # 先从 plan 索引各在跑条目的预计结束 t1，供实时 status.running 复用（#305）
+        plan_run_t1: dict[tuple, float] = {}
+        for ln in plan_lanes:
+            for j in ln.get("jobs") or []:
+                if j.get("run") and j.get("t1") is not None:
+                    plan_run_t1[(ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name"))] = j["t1"]
+        has_live_running = isinstance(st.get("running"), list)
+        live_running = st.get("running") or []
+        seen_run: set[tuple] = set()
+        now = st.get("t") or time.time()
+        for j in live_running:
+            key = (j.get("project"), j.get("root"), j.get("queue"), j.get("name"))
+            seen_run.add(key)
+            if j.get("project") == skip or j.get("hold") or is_hold(j.get("name")):
+                continue
+            raw_g = j.get("gpus") or []
+            g = [u if isinstance(u, int) and not isinstance(u, bool) else idx[u]
+                 for u in raw_g if (isinstance(u, int) and not isinstance(u, bool)) or u in idx]
+            if not g:
+                if raw_g or not include_cpu:
+                    continue
+            t0 = j.get("t0")
+            if t0 is None:
+                t0 = now
+            pt1 = plan_run_t1.get(key)
+            if pt1 is not None and pt1 > t0:
+                t1 = pt1
+            else:
+                prog_eta = (j.get("prog") or {}).get("eta_ts")
+                eta = j.get("eta")
+                jt1 = j.get("t1")
+                dur = j.get("dur") if j.get("dur") is not None else j.get("est_min")
+                if prog_eta is not None and prog_eta > t0:
+                    t1 = prog_eta
+                elif eta is not None and eta > t0:
+                    t1 = eta
+                elif jt1 is not None and jt1 > t0:
+                    t1 = jt1
+                elif dur is not None and dur > 0:
+                    t1 = t0 + dur * 60
+                else:
+                    t1 = max(now, t0 + 60)
+            if t1 < now:
+                t1 = max(now, t0 + 60)
+            rows.append({"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
+                         "t0": t0, "t1": t1, "g": g, "st": "run"})
+        for ln in plan_lanes:
             if ln.get("project") == skip:
                 continue
             lab = names.get((h["id"], ln.get("root"), ln.get("queue")))
-            for j in ln["jobs"]:
+            for j in ln.get("jobs") or []:
+                key = (ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name"))
+                if key in seen_run:
+                    continue
+                if j.get("run") and has_live_running:
+                    continue
                 if not j.get("t1"):
                     continue
                 raw_g = j.get("gpus") or []

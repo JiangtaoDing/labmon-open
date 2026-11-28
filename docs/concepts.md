@@ -445,7 +445,7 @@
    实现：`etaOf`（overview_js/home.js）
 114. **运行中任务剩余时长说不准时的估计**：运行中任务剩余时长说不准时的估计（已用的 20%、至少 10 分钟：worker 估超了预计的，看板估超了估时又看不出进度的（没有进度行、进度停了，#138）与第一段只有一个步数 > 0 的采样、又没有估时或已超估时的）
    实现：`worker.pure.overrun_left`（`OVER_FRAC`、`OVER_MIN_S`；worker `run_end` 与看板 `collect._job_times`、`_segment_eta` 共用）
-115. **各卡与纯 CPU 被谁占着**：各卡及非占位纯 CPU 任务（`g=[]`）被谁占着（已跑的用量记录存在本机，加推演；总览与主机页有纯 CPU 任务的主机在卡行下方动态追加 `CPU` 行，项目页经 `/p/<id>/events.json` 传 `skip` 时缺省仅取 GPU 占卡，#207）
+115. **各卡与纯 CPU 被谁占着**：各卡及非占位纯 CPU 任务（`g=[]`）被谁占着（已跑的用量记录存在本机，在跑的优先取实时 `status.running` 并复用 `status.plan` 预计结束、无估时兜底至当前或起跑 + 60 秒，排队的取 `status.plan` 去重，#305；总览与主机页有纯 CPU 任务的主机在卡行下方动态追加 `CPU` 行，项目页经 `/p/<id>/events.json` 传 `skip` 时缺省仅取 GPU 占卡，#207）
    实现：`overview._keep_usage`、`overview.occupancy`（项目页经 `/p/<id>/events.json` 取）
 116. **工作台存的用量记录；存着记录的主机**：工作台存的用量记录（各主机 worker 跑完的任务，30 天；时间线已跑占用、调度卡平均等待、项目页失败的尝试都读它）；存着记录的主机（不知道在哪台跑时各台都看）
    实现：路径 `state.usage_file`；`state.usage_hosts`（`waits.JobWatch.check`、`collect._attempts`）；项目页的失败尝试 `collect._attempts`
