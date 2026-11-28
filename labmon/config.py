@@ -926,7 +926,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("label", "hosts", "members", "exclusive")
+POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove"})
 
 
@@ -1180,6 +1180,13 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         if lbl is not None and (not isinstance(lbl, str) or not lbl.strip()):
             raise ConfigError(f"{hf} 的 [pools.{pid}] label 要写非空字符串")
         label = lbl.strip() if isinstance(lbl, str) else (POOL_LABEL if pid == POOL else pid)
+        urp = sec.get("user_root_prefix")
+        if urp is not None:
+            if not isinstance(urp, str) or not urp.strip():
+                raise ConfigError(f"{hf} 的 [pools.{pid}] user_root_prefix 要写非空绝对路径（可含 {{user}} 或 {{person}} 占位符）")
+            urp = urp.strip()
+            if "\x00" in urp or "\n" in urp or "\r" in urp or not urp.startswith("/") or ".." in PurePosixPath(urp).parts:
+                raise ConfigError(f"{hf} 的 [pools.{pid}] user_root_prefix 必须是绝对路径且不能含 .. 或换行")
         out[pid] = {
             "id": pid,
             "host_id": pool_host_id(pid),
@@ -1189,6 +1196,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             "members": members,
             "exclusive": excl,
             "worker_home": wh,
+            "user_root_prefix": urp,
         }
     return out
 

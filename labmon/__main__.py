@@ -27,6 +27,10 @@
     labmon worker fit <id> 任务名… [--project P]               开并行车道前：放不放得下（与真放行同一份准入）、卡吃不满是不是 CPU 受限
     labmon worker fit <id|pool[:<池id>]> ROOT JOBS --list --project P  一条清单还会跑的行此刻能在共用 worker 目录（或该共有池）的几台上再开几条车道
                                                             服务器端队列执行器（见 workerctl.py；start、stop、limit 要 admin 令牌）
+    labmon queue ls --project P [--host H] [--jobs J] [--root R] [--json]  查看已登记队列及任务行状态（只读）
+    labmon queue add <host|pool> <jobs> --project P (--line "..." ... | --stdin) [--root R] [--before job]  受控原子追加任务行（强语法/重名/成环校验）
+    labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--root R]  受控原子移除未跑任务行（禁删运行中）
+    labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行
     labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
     labmon project init <主机> [项目名]                     按共享盘目录规范建目录（给了项目名连 projects/<项目名>/ 一起建），列出可共用的环境与数据集
@@ -799,6 +803,148 @@ def cmd_read(argv: list[str]) -> int:
     return client.run("GET", f"/api/project/{quote(pid, safe='')}/{what}" + (f"?{q}" if q else ""), ap=ap, timeout=60, as_json=a.json)
 
 
+def parse_queue_target(spec: str) -> tuple[str, str]:
+    """解析 labmon queue move 的 --from / --to 目标（<host|pool|pool:<id>>:<jobs>）。"""
+    s = (spec or "").strip()
+    if s.startswith("pool:"):
+        parts = s.split(":", 2)
+        if len(parts) == 3 and parts[1] and parts[2]:
+            return f"pool:{parts[1]}", parts[2]
+        if len(parts) == 2 and parts[1]:
+            return "pool", parts[1]
+        raise ValueError(f"目标格式不对：{spec}（应为 <主机|pool|pool:<id>>:<清单文件名>）")
+    host, sep, jobs = s.partition(":")
+    if not sep or not host.strip() or not jobs.strip():
+        raise ValueError(f"目标格式不对：{spec}（应为 <主机|pool|pool:<id>>:<清单文件名>）")
+    return host.strip(), jobs.strip()
+
+
+def _queue_project(pid: str | None, cfg: str | None) -> str | None:
+    if pid:
+        return pid.strip()
+    try:
+        return brief(cfg or "monitor.toml")["id"]
+    except ConfigError as e:
+        print(f"[labmon] 配置错误：{e}（请加 --project <项目 id>，或在含 monitor.toml 的项目目录里运行）", file=sys.stderr)
+        return None
+
+
+def cmd_queue(argv: list[str]) -> int:
+    """受控队列操作命令行（#304）：labmon queue ls|add|rm|move，经看板 /api/queue/* 原子校验与读写 .txt。"""
+    ap = argparse.ArgumentParser(prog="labmon queue", description="受控队列查看、追加、移除与跨清单安全挪行（#304）")
+    sub = ap.add_subparsers(dest="sub", required=True)
+
+    p_ls = sub.add_parser("ls", help="查看项目已登记队列与任务行状态")
+    p_ls.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
+    p_ls.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
+    p_ls.add_argument("--host", help="只看这台主机或共有池（如 29、pool、pool:gpu）")
+    p_ls.add_argument("--jobs", help="只看这条清单文件名（如 jobs.txt）")
+    p_ls.add_argument("--root", help="只看这个清单目录")
+    p_ls.add_argument("--json", action="store_true", help="输出原始 JSON")
+
+    p_add = sub.add_parser("add", help="向已登记队列原子追加（或 --before 插前）任务行")
+    p_add.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
+    p_add.add_argument("jobs", help="清单文件名（相对 root，如 jobs.txt）")
+    p_add.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
+    p_add.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
+    p_add.add_argument("--line", action="append", dest="lines", help="要追加的任务行（格式：name | cmd，可多次指定）")
+    p_add.add_argument("--stdin", action="store_true", help="从标准输入逐行读取任务行（跳过空行与 # 注释行）")
+    p_add.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
+    p_add.add_argument("--before", help="插在指定未跑任务名之前")
+    p_add.add_argument("--json", action="store_true", help="输出原始 JSON")
+
+    p_rm = sub.add_parser("rm", help="从已登记队列原子移除未跑任务行（禁止删除运行中任务）")
+    p_rm.add_argument("host", help="目标主机 id 或共有池入口")
+    p_rm.add_argument("jobs", help="清单文件名（相对 root）")
+    p_rm.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
+    p_rm.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
+    p_rm.add_argument("--job", action="append", dest="job_names", required=True, help="要移除的任务名（可多次指定）")
+    p_rm.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
+    p_rm.add_argument("--json", action="store_true", help="输出原始 JSON")
+
+    p_mv = sub.add_parser("move", help="同项目跨清单/跨主机一键安全挪行（先写目标再删源）")
+    p_mv.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
+    p_mv.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
+    p_mv.add_argument("--from", dest="src", required=True, help="源清单：<host|pool|pool:<id>>:<jobs>")
+    p_mv.add_argument("--to", dest="dst", required=True, help="目标清单：<host|pool|pool:<id>>:<jobs>")
+    p_mv.add_argument("--job", action="append", dest="job_names", required=True, help="要挪动的任务名（可多次指定）")
+    p_mv.add_argument("--from-root", dest="from_root", help="源清单目录（同主机多条同名清单时必写）")
+    p_mv.add_argument("--to-root", dest="to_root", help="目标清单目录（同主机多条同名清单时必写）")
+    p_mv.add_argument("--before", help="插在目标清单指定未跑任务名之前")
+    p_mv.add_argument("--json", action="store_true", help="输出原始 JSON")
+
+    a = ap.parse_args(argv)
+    pid = _queue_project(a.project, a.config)
+    if not pid:
+        return 3
+
+    if a.sub == "ls":
+        q = urlencode({k: v for k, v in (("project", pid), ("host", a.host), ("jobs", a.jobs), ("root", a.root)) if v})
+        r = _call("GET", f"/api/queue/ls?{q}")
+        if isinstance(r, int):
+            return r
+        if a.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(r.get("out") or "")
+        return 0
+
+    if a.sub == "add":
+        if bool(a.lines) == bool(a.stdin):
+            ap.error("queue add 必须二选一指定 --line \"...\" 或 --stdin")
+        if a.stdin:
+            lines = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+            if not lines:
+                ap.error("--stdin 未读到有效任务行")
+        else:
+            lines = list(a.lines)
+        body = {"project": pid, "host": a.host, "jobs": a.jobs, "lines": lines,
+                **({"root": a.root} if a.root else {}), **({"before": a.before} if a.before else {})}
+        r = _call("POST", "/api/queue/add", body)
+        if isinstance(r, int):
+            return r
+        if a.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(r.get("out") or "")
+        return 0
+
+    if a.sub == "rm":
+        body = {"project": pid, "host": a.host, "jobs": a.jobs, "names": a.job_names,
+                **({"root": a.root} if a.root else {})}
+        r = _call("POST", "/api/queue/rm", body)
+        if isinstance(r, int):
+            return r
+        if a.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(r.get("out") or "")
+        return 0
+
+    if a.sub == "move":
+        try:
+            fh, fj = parse_queue_target(a.src)
+            th, tj = parse_queue_target(a.dst)
+        except ValueError as e:
+            ap.error(str(e))
+        body = {
+            "project": pid, "from_host": fh, "from_jobs": fj, "to_host": th, "to_jobs": tj,
+            "names": a.job_names,
+            **({"from_root": a.from_root} if a.from_root else {}),
+            **({"to_root": a.to_root} if a.to_root else {}),
+            **({"before": a.before} if a.before else {}),
+        }
+        r = _call("POST", "/api/queue/move", body)
+        if isinstance(r, int):
+            return r
+        if a.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(r.get("out") or "")
+        return 0
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     dist.hold_version()                                # 看板装的：这版在用，别的命令更新时不删它（#18）
@@ -826,6 +972,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_report(argv[1:])
     if argv[:1] == ["colab"]:
         return cmd_colab(argv[1:])
+    if argv[:1] == ["queue"]:
+        return cmd_queue(argv[1:])
     if argv[:1] and argv[0] in READS:
         return cmd_read(argv)
     if argv[:1] == ["update"]:
@@ -844,7 +992,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="labmon", description="本机各项目在实验室 GPU 服务器上跑实验的统一工具（看板、worker、组内服务器）", epilog=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
-    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "project", "fleet", "notify", "hostcheck", *OVR, "borrow", "user",
+    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "project", "fleet", "notify", "hostcheck", *OVR, "borrow", "user",
                                     "server", "secret", "backup", "login", "url", "update", "report", "colab", *READS],
                     help="见下面的用法；pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / status / disk / records 各有自己的 --help")
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",

@@ -112,6 +112,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/ephemeral/<host_id>/stop`（临时主机单向远程安全停机，#288） | `project` 或浏览器会话（`own="ephemeral_stop"`，仅主服务可写）；按该实例所属项目校验写权限（`users.need_project`），无权回 403、离线回 409、不存在回 404 |
 | `GET /api/project/<id>/(status\|disk\|records)`（实验会话的只读命令，#52） | `read`；普通用户只看自己的项目（`users.need_project`） |
 | `POST /project/owner`、`/project/delete` | `admin`，只给管理员 |
+| `GET /api/queue/ls`（受控队列查看，#304） | `read`；`own="queue"`：必传 `project`，普通用户仅可查本人项目与有权使用的主机/共有池，备用看板回 409 `standby` |
+| `POST /api/queue/(add\|rm\|move)`（受控队列原子增删挪行，#304） | `project`；`own="queue"`，仅主服务可写，单请求 ≤ 256 KiB；强制核 `users.need_project`、`users.need_host`/池成员、目标登记归属 `reg["project"] == project` 与共有池可选 `user_root_prefix` 目录围栏，每次写入记入 `queue_edit` 审计日志 |
 | `POST /api/wait`、`/api/project/<id>/check`、`/api/project/init`、`/api/worker/(add\|rm\|status\|fit\|clean\|reset-hist)`、`/api/override/(pause\|resume)`（[命令行](#命令行162)） | `project`；普通用户只改自己下的暂停，项目级的与带 `--host` 的同一条（`users.need_pause`，#16、#27）；`worker/clean` 普通用户必须指定本人名下 `--project`；`worker/reset-hist` 必传 `project`（`users.need_project` 校验）且至少传 `tag` 或 `name`（#300） |
 | `POST /api/hosts/external`、`PUT /api/hosts/external/<id>`、`DELETE /api/hosts/external/<id>`、`POST /api/hosts/external/<id>/(test\|key)`（外部主机双入口，#114） | `project`；管理员按 `users.can_ops`（内网或已开公网平台操作，命令行需 `admin` 令牌）；普通用户仅可自助增删改测本人名下私有外部机（上限 `USER_EXT_HOSTS = 3` 台，强制 `standalone=true`、`share="private"`、`ssh_key="managed"`，禁 `ssh=""`、回环/链路本地与组内机冲突，`users.need_external_host`） |
 | `POST /api/worker/(stop\|limit)`、`/api/override/(drain\|undrain)` | `admin`，只给管理员 |
@@ -284,6 +286,10 @@ labmon url <项目 id>         # 看板上这个项目的链接（每个入口�
 | `POST /api/wait {"project", "jobs", "watch", "hold", "extra", "rid", "session", "wid", "take"}` | `{"new": {键: 文字}, "jobs": [{"name", "st", "text", "final"}], "watch", "done"}`（`waits.wait`） |
 | `POST /api/project/<id>/check {"text", "probe"?}` | `{"rc", "out"（默认紧凑校验摘要：几台主机、几条清单通过校验；`probe=true` / `--probe` 打印各主机完整探针规格 JSON）, "err", "after"（同步状态那行之后的几行）}`；配置不对 400。普通用户看到的 `out` 里，没开给他的主机只有一行“没开给你用”，不列连接信息与探针规格（#16、#200） |
 | `POST /api/project/init {"host", "name"}` | `{"rc", "out", "err"}`（`api.project_init`） |
+| `GET /api/queue/ls?project=&host=&jobs=&root=` | `{"ok", "project", "queues": [{"host", "root", "jobs", "project", "pool", "par", "rows": [{"name", "status", "line"}], "counts"}], "out"}`（`queuectl.ls_queues`，#304）：按共享域合并单条 SSH 读取已登记清单与状态 |
+| `POST /api/queue/add {"project", "host", "jobs", "lines", "root"?, "before"?}` | `{"ok", "host", "root", "jobs", "project", "added", "before", "total", "out"}`（`queuectl.add_jobs`）：复用 `worker/queue.py` 与 `worker/deps.py` 强校验（禁多行注入/空行/纯注释/非法名/共有池 `gang=`、禁重名返 409、禁成环返 400），远端 `.lock` 上 `flock` 原子替换并记 `queue_edit` 审计事件 |
+| `POST /api/queue/rm {"project", "host", "jobs", "names", "root"?}` | `{"ok", "host", "root", "jobs", "project", "removed", "remaining", "out"}`（`queuectl.rm_jobs`）：锁内实时核对 `current`，正在运行硬拒 409，原子移除并记审计事件 |
+| `POST /api/queue/move {"project", "from_host", "from_jobs", "to_host", "to_jobs", "names", "from_root"?, "to_root"?, "before"?}` | `{"ok", "project", "from", "to", "moved", "before", "out"}`（`queuectl.move_jobs`）：同项目跨清单安全挪行；源/目标均未在跑、带未完 `after=` 禁 `--before`（400），**先原子写目标再原子删源**（目标失败源端无损） |
 | `POST /api/worker/<动作> {"host", "args", "gpus", "project", "stop", "cache"?, "scratch"?, "dry_run"?, "yes"?, "tag"?, "name"?}` | `{"rc", "out", "err"}`；`usage` 是参数错（如 `--project` 不是看板上的项目）；`clean` 仅作用于 `<LOCAL>/{cache,jobs}` 自管缓存，默认 `--dry-run`，加 `yes=true` 才删；`reset-hist` 支持 `host` 为单机/`pool`/`pool:<id>`/`all`，必传 `project` 且至少传 `tag` 或 `name`，向目标 `worker_home/hist_reset.json` 原子写入时间戳水印（仅主服务可写，#300） |
 | `POST /api/override/<动作> {"target", "hosts", "until", "now"}` | `{"rc", "out", "err"}`；`until` 是 epoch 秒（相对写法在命令行那台机器上解析） |
 | `POST /api/borrow {"id", "until", "for", "from", "away"}` | `{"rc", "out", "err"}`（`api.borrow`） |

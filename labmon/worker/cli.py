@@ -360,6 +360,17 @@ def main(argv=None):
             if not a.project:
                 print("add 必须写 --project <看板项目 id>（monitor.toml 的 id）", file=sys.stderr)
                 return 2
+            # 同 worker_home 下同一规整清单只允许归属一个项目，禁止跨项目覆盖登记（#304）
+            other_projs = []
+            for h_dir in dirs.values():
+                for _, r_old in _Q.matching_regs(h_dir, root, a.args[1], by_file=True, aliases=True):
+                    rp = r_old.get("project")
+                    if rp and rp != a.project and rp not in other_projs:
+                        other_projs.append(rp)
+            if other_projs:
+                print("清单 %s/%s 已登记在项目 %s 名下，禁止跨项目登记同一清单（请先用 worker rm 移除原项目登记）" % (
+                    root, a.args[1], "、".join(other_projs)), file=sys.stderr)
+                return 2
             if not os.path.exists(os.path.join(root, a.args[1])):
                 print("清单不存在：%s/%s" % (root, a.args[1]), file=sys.stderr)
                 return 2

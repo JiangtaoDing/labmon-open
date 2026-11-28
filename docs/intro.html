@@ -382,7 +382,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
         <tr><td><code>noprogress:</code></td><td>会话</td><td>在跑的任务超了预计、已跑满 30 分钟，这一次的日志里一直没有进度行</td><td>看它还在不在干活；在跑的不用停，给还没开跑的同类任务补上 <code>PROGRESS k/N</code></td></tr>
         <tr><td><code>drain:</code></td><td>会话</td><td>主机 drain 中，挡着本项目的任务</td><td>续租预备或要还了；需要就换主机</td></tr>
         <tr><td><code>borrow_cut:</code></td><td>两边</td><td>借来的主机上约定前跑不完，这台不会再放它</td><td>把清单行换到别的在用主机（别处接得了时句末写好挪法）；截止是约定时也可请你延长</td></tr>
-        <tr><td><code>rebalance:</code></td><td>会话</td><td>别的在用主机（或同一台上早跑完的另一条清单、新开的一条车道）接过本项目排得最晚的几行，整批能明显提前；或有主机 GPU 吃不满、还能多开车道（<code>rebalance:&lt;项目&gt;:room:</code>）</td><td>照消息挪：从原清单剪掉那几行，追加到消息里那台、那条清单；写了“吃不满”的先 <code>fit --list</code>，把排队的行摊到那几台（<a href="#a-rebal">见下</a>）</td></tr>
+        <tr><td><code>rebalance:</code></td><td>会话</td><td>别的在用主机（或同一台上早跑完的另一条清单、新开的一条车道）接过本项目排得最晚的几行，整批能明显提前；或有主机 GPU 吃不满、还能多开车道（<code>rebalance:&lt;项目&gt;:room:</code>）</td><td>首选 <code>labmon queue move</code> 一键安全挪行（锁内校验未跑、先写目标再删源绝不丢任务）；写了“吃不满”的先 <code>fit --list</code>，把排队的行摊到那几台（<a href="#a-rebal">见下</a>）</td></tr>
         <tr><td><code>void:</code></td><td>会话</td><td>独占任务被打扰作废，或被对方挤掉，已重新排队</td><td>不用删 <code>.failed</code>；反复作废的挪到自用主机</td></tr>
         <tr><td><code>borrow_due:</code> 等</td><td>会话</td><td>借来的主机要还了、对方用得多、已归还</td><td>别再往上加任务；还了后把没跑完的换主机</td></tr>
         <tr><td><code>disk:</code></td><td>两边</td><td>共享盘上本项目近 24 小时涨得快（30 GiB 以上且超过剩余的 10%，与按人的同一条线）</td><td>能重算的缓存挪到 <code>$LABMON_CACHE</code>（<code>needs=</code> 声明），不用的中间结果清掉；删结果、旧 checkpoint 前先问你</td></tr>
@@ -1079,7 +1079,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
   <!-- 共有型算力池 -->
   <div class="algo" id="a-pool">
     <h3>共有型算力池：多池、即时落机、空闲窃取与自动撤离<span class="tag">pool.py · #/pool</span></h3>
-    <p class="prose">多台共用同一块共享盘的常驻集群主机可以组成一个或多个共有型算力池（<code>[pools.&lt;id&gt;]</code>），管理员可在内网入口 <code>#/pool</code> 直接可视化新建、编辑与删除（公网只读）。实验会话只需把清单交到统一入口 <code>pool</code>（单池自动指向）或 <code>pool:&lt;id&gt;</code>，由看板主服务按人公平份额即时落机、在出现空闲机时自动空闲窃取，并在主机故障、<code>drain</code> 或预备续租时自动撤离。旧“借用推广型”算力池已移除，借卡回归纯粹的手动借用。</p>
+    <p class="prose">多台共用同一块共享盘的常驻集群主机可以组成一个或多个共有型算力池（<code>[pools.&lt;id&gt;]</code>，可选 <code>user_root_prefix</code> 用户目录围栏），管理员可在内网入口 <code>#/pool</code> 直接可视化新建、编辑与删除（公网只读）。实验会话只需把清单交到统一入口 <code>pool</code>（单池自动指向）或 <code>pool:&lt;id&gt;</code>，由看板主服务按人公平份额即时落机、在出现空闲机时自动空闲窃取，并在主机故障、<code>drain</code> 或预备续租时自动撤离。日常增删已登记清单任务行与执行 <code>rebalance:</code> 挪行首选受控命令 <code>labmon queue ls / add / rm / move</code>（底层保留 <code>.txt</code> 唯一真相源，内置权限隔离、跨项目互斥、语法/成环校验、远端 <code>flock</code> 原子替换与审计日志）。旧“借用推广型”算力池已移除，借卡回归纯粹的手动借用。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 286" role="img" aria-label="实验会话把清单交到 pool 或 pool:a100（独占池拦截直投单机）；看板主服务 pool.tick 按人公平份额即时落机到空闲或预计最早空出的主机；主机 B 空闲时经 Work-Stealing 窃取主机 A 上未跑的排队清单（10 分钟防抖）；主机 C 出现 drain、预备续租或失联满 10 分钟时经 reg_move 自动撤离到健康主机或池待放目录；底部标明管理员、池成员与非成员的视图隔离">

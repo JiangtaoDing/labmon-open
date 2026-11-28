@@ -120,6 +120,7 @@ from . import overview as O
 from . import platform as PF
 from . import pool as PO
 from . import projects as PJ
+from . import queuectl as QCTL
 from . import rebalance as RB
 from . import renew as R
 from . import users as U
@@ -692,6 +693,14 @@ class Handler(BaseHTTPRequestHandler):
             if size < 0 or size > EP.COLAB_MAX_BYTES:
                 self._json(400 if size < 0 else 413, {"error": "个人 Colab 状态请求体长度无效或超过 8 KiB 上限"})
                 return False
+        if path in ("/api/queue/add", "/api/queue/rm", "/api/queue/move") and self.command == "POST":
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                size = -1
+            if size < 0 or size > QCTL.QUEUE_MAX_BYTES:
+                self._json(400 if size < 0 else 413, {"error": "队列操作请求体长度无效或超过 256 KiB 上限"})
+                return False
         try:
             ok = self._own(r, path, who)
         except U.Denied as x:
@@ -755,6 +764,39 @@ class Handler(BaseHTTPRequestHandler):
                     raise U.Denied(403, "只有持有人本人和管理员能看这台服务器的曲线")
             except (U.Denied, ConfigError):
                 raise U.Denied(403, "只有持有人本人和管理员能看这台服务器的曲线")
+            return True
+        if r.own == "queue":                           # 受控队列 API（#304）：普通用户只能读/改本人项目与有权使用的主机/池
+            def _need_target_host(hid: str) -> None:
+                if not hid:
+                    return
+                if is_pool_id(hid) or hid.startswith("pool:"):
+                    try:
+                        p = resolve_pool(hid)
+                    except ConfigError as e:
+                        raise U.Denied(400, str(e)) from e
+                    U.need_host(who, p["host_id"] if p else hid)
+                else:
+                    U.need_host(who, hid)
+            if r.method == "GET":
+                qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                pid = (qs.get("project") or "").strip()
+                if not pid:
+                    raise U.Denied(400, "缺少 project 参数")
+                U.need_project(who, pid)
+                _need_target_host((qs.get("host") or "").strip())
+                return True
+            body = self._body()
+            if body is None:
+                return False
+            pid = str(body.get("project") or "").strip()
+            if not pid:
+                raise U.Denied(400, "缺少 project 参数")
+            U.need_project(who, pid)
+            if path == "/api/queue/move":
+                _need_target_host(str(body.get("from_host") or "").strip())
+                _need_target_host(str(body.get("to_host") or "").strip())
+            else:
+                _need_target_host(str(body.get("host") or "").strip())
             return True
         body = self._body()
         if body is None:
@@ -991,6 +1033,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, got)
         if path == "/api/disk":
             return self._json(200, A.my_disk(who, snapshot()))
+        if path == "/api/queue/ls":
+            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            try:
+                out = QCTL.ls_queues(
+                    who, (qs.get("project") or "").strip(),
+                    host=(qs.get("host") or "").strip() or None,
+                    jobs=(qs.get("jobs") or "").strip() or None,
+                    root=(qs.get("root") or "").strip() or None,
+                    snap=snapshot(),
+                )
+            except QCTL.QueueError as x:
+                return self._json(x.code, {"error": x.msg})
+            return self._json(200, out)
         m = PROJECT_CONFIG_PATH.fullmatch(path)
         if m:
             try:
@@ -1389,9 +1444,50 @@ class Handler(BaseHTTPRequestHandler):
                 self.board.overview.wake.set()
                 log(f"临时主机：{who.name} 下发远程停止 {hid}")
                 return self._json(200, res)
+            if act == "queue/add":
+                lines = body.get("lines")
+                if isinstance(body.get("line"), str) and lines is None:
+                    lines = [body["line"]]
+                res = QCTL.add_jobs(
+                    who, s("project").strip(), s("host").strip(), s("jobs").strip(),
+                    lines, root=s("root").strip() or None, before=s("before").strip() or None, snap=snapshot(),
+                )
+                self.board.overview.wake.set()
+                log(f"队列 API（{who.name}）：add {s('project')} {s('host')}:{s('jobs')} +{len(res.get('added') or [])}")
+                return self._json(200, res)
+            if act == "queue/rm":
+                jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
+                if jnames is None and body.get("job") is not None:
+                    jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
+                res = QCTL.rm_jobs(
+                    who, s("project").strip(), s("host").strip(), s("jobs").strip(),
+                    jnames, root=s("root").strip() or None, snap=snapshot(),
+                )
+                self.board.overview.wake.set()
+                log(f"队列 API（{who.name}）：rm {s('project')} {s('host')}:{s('jobs')} -{len(res.get('removed') or [])}")
+                return self._json(200, res)
+            if act == "queue/move":
+                jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
+                if jnames is None and body.get("job") is not None:
+                    jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
+                res = QCTL.move_jobs(
+                    who, s("project").strip(),
+                    s("from_host").strip(), s("from_jobs").strip(),
+                    s("to_host").strip(), s("to_jobs").strip(),
+                    jnames,
+                    from_root=s("from_root").strip() or None,
+                    to_root=s("to_root").strip() or None,
+                    before=s("before").strip() or None,
+                    snap=snapshot(),
+                )
+                self.board.overview.wake.set()
+                log(f"队列 API（{who.name}）：move {s('project')} {s('from_host')}:{s('from_jobs')} -> {s('to_host')}:{s('to_jobs')} ({len(res.get('moved') or [])})")
+                return self._json(200, res)
             r = self._cli(act, body, who)
             if r is not None:
                 return self._json(*r)
+        except QCTL.QueueError as x:
+            return self._json(x.code, {"error": x.msg})
         except EP.EphemeralError as x:
             return self._json(x.code, {"error": x.msg})
         except U.Denied as x:
@@ -2074,7 +2170,7 @@ PROJECT_READ_PATH = re.compile(r"/api/project/([^/]+)/(status|disk|records)")   
 EXT_HOST_PATH = re.compile(r"/api/hosts/external/([^/]+)")                      # 外部主机改/删（#114）：PUT / DELETE
 EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key)")            # 外部主机测试/密钥（#114）：POST
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
-CLI_READS = re.compile(r"/api/(hosts|disk|project/[^/]+/(config|status|disk|records)|client/wheel|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
+CLI_READS = re.compile(r"/api/(hosts|disk|queue/ls|project/[^/]+/(config|status|disk|records)|client/wheel|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
 
 
@@ -2098,7 +2194,7 @@ class Route(NamedTuple):
 OPEN = ""
 # own（#167，Handler._own）：普通用户的这个请求按什么核。path 地址里的项目要是他的；new 同 path，还没登记的也放（第一次推就登记）；
 # body 请求体的 project；worker、override、init、wait、reg 见 _own；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
-OWN = ("path", "new", "body", "report", "worker", "override", "init", "wait", "reg", "self", "host_assign", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop")
+OWN = ("path", "new", "body", "report", "worker", "override", "init", "wait", "reg", "self", "host_assign", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "queue")
 _R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False: Route(m, re.compile(p), scope, admin, lan, own, ops)   # noqa: E731
 # 看板服务的路由表（#160）：每条路由要什么权限只在这里写；Handler._allow 按它调 users.check。
 # 没登记的路径 GET 按 read、POST 与 PUT 按管理员的 admin（新写路由忘了登记时从严）。平台操作由 ops 核对账号入口许可；部署等纯内网路由用 lan。
@@ -2121,6 +2217,8 @@ ROUTES = [
     # 命令行（#162，api.py）：会改整台主机、借卡、改主机清单在用不在用的要 admin 令牌（实验会话的 project 令牌做不了，交给用户）
     _R("POST", r"/api/worker/(stop|limit)", "admin", admin=True),
     _R("POST", r"/api/worker/(add|rm|status|fit|clean|reset-hist)", "project", own="worker"),
+    _R("GET", r"/api/queue/ls", "read", own="queue"),                  # 受控队列查询（#304）：普通用户仅看本人项目与可用主机/池
+    _R("POST", r"/api/queue/(add|rm|move)", "project", own="queue"),   # 受控队列增删挪行（#304）：严格权限隔离、路径围栏与 flock 原子写
     _R("POST", r"/api/hosts/external", "project", own="ext_host"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
     _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host"),

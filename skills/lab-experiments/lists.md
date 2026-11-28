@@ -16,10 +16,14 @@ labmon worker rm 29 <目录> <清单> / labmon worker stop 29
 labmon worker add pool[:<池id>] <目录> <清单> --project <id>    # 提交给共有算力池（单池直接写 pool）；撤回用 worker rm pool[:<池id>] <目录> <清单>
 labmon worker status pool[:<池id>]                              # 查看共有算力池各机余量与待放清单
 labmon worker fit pool[:<池id>] <目录> <清单> --list --project <id>   # 评估该清单在共有池各机可开车道
+labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]   # 查看已登记队列及任务行状态（只读）
+labmon queue add <主机|pool> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
+labmon queue rm <主机|pool> <清单> --project <id> --job <任务名>      # 受控原子移除未跑任务行（禁止删除运行中任务）
+labmon queue move --project <id> --from <主机|pool>:<清单> --to <主机|pool>:<清单> --job <任务名> [--before <任务名>]  # 同项目跨清单安全挪行
 ```
 
 - 统一使用 labmon worker 管理队列，不自建旧式脚本。
-- **改清单即插队与追加**：整体替换清单文件（写入临时文件后 `mv` 覆盖），worker 在每个任务启动前重读。
+- **增删行与插队首选 `labmon queue add / rm / move`**：共有池与常规已登记清单增删任务行、跨清单挪行优先通过受控队列命令完成（内置语法/重名/成环校验、权限隔离、路径围栏与远端 `flock` 原子替换，且记入审计日志），避免不同客户端直接手改 `.txt` 写坏或并发写乱。底层仍保留 `.txt` 为唯一真相源，仅在首次建空清单或调整头部 `# labmon: par=N` 等结构编辑时整体替换写入临时文件后 `mv` 覆盖。
 - **一条清单只归一台**：将已有清单 `worker add` 到新主机等于**从原主机搬走**。需多机并行时，创建新清单文件（同目录，复制 `.env` 并配置独立的 `QUEUE_STATE` 与 `QUEUE_LOGS`）后登记。
 - 失败任务留 `<状态目录>/<名称>.failed` 并跳过，修复后删除该 `.failed` 文件即自动重跑（若清单已跑空休眠且未改动清单内容，需 `touch` 清单文件或重新 `worker add` 唤醒）。
 

@@ -58,7 +58,7 @@ description: 本机所有科研项目在实验室 GPU 服务器上跑实验的�
 细则与命令见 [lists.md](lists.md)：
 - 进度行：脚本必须输出 `PROGRESS k/N`（只增不减，flush 到 stdout）。
 - 缓存：可重算缓存放 `$LABMON_CACHE` 并用 `needs=` 声明；中间产物及时清理。
-- 长期清单：每台按资源类建立固定的长期清单，新任务追加到末尾，整体替换清单文件。
+- 长期清单：每台按资源类建立固定的长期清单；已登记清单增删任务行与 `rebalance:` 挪行**首选 `labmon queue add / rm / move`**（自动做语法/重名/成环校验、权限隔离与远端 `flock` 原子替换，底层仍保留 `.txt` 为唯一真相源），避免直接 SSH 手改 `.txt` 写坏或跨人误操作。
 - 多机与并行：同一台上多任务并行在清单声明 `# labmon: par=N`，不拆清单；跨主机或加车道先跑 `labmon worker fit <主机> <目录> <清单> --list --project <id>` 评估分配；多机同步写 `gang=组名:人数`。
 - 依赖：前后关系写 `after=` / `afterany=`，严禁在 GPU 命令里 sleep 轮询。
 - OOM 与旧峰值重置：worker 自动抬高估计，不改名、不换 tag、不拆清单；若代码修复内存/显存泄漏大幅瘦身后仍被旧历史尖峰或 OOM 下限卡住队首，用 `labmon worker reset-hist <主机|pool|all> --project <id> [--tag <tag>] [--name <任务名或前缀>]` 显式写入时间戳水印（不删 `usage.jsonl`，不影响公平份额与时长）。
@@ -110,7 +110,7 @@ description: 本机所有科研项目在实验室 GPU 服务器上跑实验的�
 用户授权且为共有算力池成员时，统一经池入口提交：`labmon worker add pool <目录> <清单> --project <id>`（多池时用 `pool:<id>`；单池时 `pool` 自动指向该池），由看板按人公平份额即时落机与空闲窃取（[docs/fleet.md「算力池」](../../docs/fleet.md#算力池)）。
 - 仅禁止 `--gpus` 与成组起跑 `gang=`（默认 `--stop boundary` 与占位任务 `hold_*` 均可入池）；代码与数据须放在该池共用的共享盘。
 - 独占共有池（缺省 `exclusive = true`）禁止直接对池内单台主机执行 `worker add`；可通过 `labmon worker status pool[:<id>]`、`labmon worker fit pool[:<id>] <目录> <清单> --list --project <id>` 与 `labmon host list` 查看池状态。
-- 交付后照常挂 `labmon wait`，池内自动落机、窃取与撤离不打扰会话；若全池放不下（`pool_wait:...:nofit`）或等待超 2 小时（`pool_wait:`），再按需转回自用主机。
+- 交付后照常挂 `labmon wait`，池内自动落机、窃取与撤离不打扰会话；若全池放不下（`pool_wait:...:nofit`）或等待超 2 小时（`pool_wait:`），再按需转回自用主机。增删池内已登记清单的任务行首选 `labmon queue ls / add / rm / move`，避免直接手改 `.txt`。
 - 撤回用 `labmon worker rm pool[:<id>] <目录> <清单>`；转回自用主机直接在自用主机 `worker add`。
 
 ## 临时算力（Colab 等无共享盘主机）

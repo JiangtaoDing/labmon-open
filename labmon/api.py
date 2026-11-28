@@ -17,6 +17,7 @@ from . import fleet as F
 from . import platform as PF
 from . import pool as P
 from . import projects as PJ
+from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
 from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
@@ -298,6 +299,18 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     if allowed is not None and project not in allowed:
                         return {"rc": 2, "out": "",
                                 "err": f"[labmon] 主机 {hid} 仅限持有人本人名下的项目使用，不能登记项目 {project}\n"}
+        if sub == "add" and len(rest) == 2:
+            QCTL.check_queue_path(rest[0], rest[1])
+            target_pool = QCTL.pool_for_target(hid)
+            if project:
+                if target_pool and (is_pool_id(hid) or hid.startswith("pool:")):
+                    t_home, t_sa = target_pool.get("worker_home"), False
+                else:
+                    th = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None)
+                    t_home = th.get("worker_home") if th else None
+                    t_sa = bool(th and is_standalone(th))
+                QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
+            QCTL.check_user_root_fence(who, rest[0], target_pool)
         with PJ._reg_locked() if sub == "add" else nullcontext():
             if project and sub not in ("rm", "clean") and (reason := unknown_project(project, require=sub == "add")):
                 return usage(reason)
