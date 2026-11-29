@@ -184,6 +184,77 @@ class ReserveTest(unittest.TestCase):
         self.assertEqual(calls, [early, new])
         self.assertNotIn("29", R.state()["kept"])                                   # 再预备时清掉
 
+    def test_after_blocks_stale_lease_auto_reserve(self):
+        """续租完成清除 res 后，在途采集持续租前旧 lease_end 进入 check 绝不重新触发自动预备与 drain；
+        进入新租期的自动预备窗口时仍正常触发。"""
+        t = time.time()
+        old_end = t + 10 * 3600
+        new_end = t + 7 * 86400
+        cfg = {"29": {"platform": "http://x/"}}
+        calls = []
+        fn = lambda hid, end, auto=False: calls.append((hid, end, auto)) or R.reserve(hid, end, auto=auto, ovr=self.ovr)  # noqa: E731
+        R.reserve("29", old_end, auto=True, ovr=self.ovr)
+        self.drains.clear()
+        R.after("29", "29", new_end, start_worker=lambda hid: (0, "ok"), ovr=self.ovr, t=t)
+        self.assertNotIn("29", R.state()["res"])
+        self.assertEqual(R.state()["done"]["29"], {"t": round(t), "end": round(new_end)})
+        self.drains.clear()
+        stale_host = self.host([], old_end)
+        msgs = R.check([stale_host], cfg, t + 1, reserve_fn=fn, ovr=self.ovr, busy=())
+        self.assertEqual(msgs, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(self.drains, [])
+        self.assertIsNone(stale_host["renew"])
+        self.assertNotIn("29", R.state()["res"])
+        # 真正临近新租期（new_end - 20h）时，正常触发自动预备
+        next_host = self.host([("x1", new_end - 19 * 3600)], new_end)
+        msgs2 = R.check([next_host], cfg, new_end - 20 * 3600, reserve_fn=fn, ovr=self.ovr, busy=())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], new_end)
+        self.assertIn("自动预备", msgs2[0])
+        self.assertIn("29", R.state()["res"])
+
+    def test_check_prefers_newer_boot_lease_end(self):
+        """boot.json 中该主机已有更新的 created 时，check 先用新 lease_end 覆盖旧值，不误触发自动预备。"""
+        from labmon import fleet as F
+        from labmon.config import parse_time
+        from labmon.state import save_json
+        t = parse_time("2026-11-29 12:00:00")
+        old_end = t + 8 * 3600
+        created_str = "2026-11-29 11:58:00"
+        expected_end = parse_time(created_str) + 7 * 86400
+        F.state_dir().mkdir(parents=True, exist_ok=True)
+        save_json(F.state_file("boot.json"), {"29": {"created": created_str}})
+        cfg = {"29": {"platform": "http://x/", "lease_days": 7}}
+        calls = []
+        fn = lambda hid, end, auto=False: calls.append(end) or R.reserve(hid, end, auto=auto, ovr=self.ovr)  # noqa: E731
+        e = self.host([], old_end)
+        msgs = R.check([e], cfg, t, reserve_fn=fn, ovr=self.ovr, busy=())
+        self.assertEqual(msgs, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(self.drains, [])
+        self.assertEqual(e["lease_end"], expected_end)
+        self.assertEqual(e["auto_res"]["at"], round(expected_end - 24 * 3600))
+        # 若 boot.json 里的 created 比当前 e["lease_end"] 更旧，不倒退覆盖
+        newer_end = expected_end + 3 * 86400
+        e2 = self.host([], newer_end)
+        R.check([e2], cfg, t, reserve_fn=fn, ovr=self.ovr, busy=())
+        self.assertEqual(e2["lease_end"], newer_end)
+
+    def test_after_none_lease_end_grace_window(self):
+        """after() 未能算出新租期（lease_end=None）时，宽限期内拦截旧租期自动预备，过宽限期后恢复正常。"""
+        t = time.time()
+        old_end = t + 10 * 3600
+        cfg = {"29": {"platform": "http://x/"}}
+        calls = []
+        fn = lambda hid, end, auto=False: calls.append(end) or R.reserve(hid, end, auto=auto, ovr=self.ovr)  # noqa: E731
+        R.after("29", "29", None, start_worker=lambda hid: (0, "ok"), ovr=self.ovr, t=t)
+        self.assertEqual(R.state()["done"]["29"], {"t": round(t), "end": None})
+        R.check([self.host([], old_end)], cfg, t + 60, reserve_fn=fn, ovr=self.ovr, busy=())
+        self.assertEqual(calls, [])
+        R.check([self.host([], old_end)], cfg, t + R.DONE_GRACE_S + 10, reserve_fn=fn, ovr=self.ovr, busy=())
+        self.assertEqual(calls, [old_end])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@
           有不能自愈的，续租完不恢复放行（保持 drain，卡片显示「恢复放行」），免得这些任务一格格失败、拖停队列。
 
 主机清单 [[hosts]] 里要有 platform、platform_user、platform_job、platform_pool（端口取主机的 port）。
-状态存在本机状态目录 overview/renew.json：{"res": {主机: 预备}, "kept": {主机: 取消预备时的 {end: 到期, t: 时刻}}, "loss": {主机: 本地文件依赖}, "renewing": {主机: 续租开始时的依赖}}；
+状态存在本机状态目录 overview/renew.json：{"res": {主机: 预备}, "kept": {主机: 取消预备时的 {end: 到期, t: 时刻}}, "loss": {主机: 本地文件依赖}, "renewing": {主机: 续租开始时的依赖}, "done": {主机: 续租完成时的 {t: 时刻, end: 新到期}}}；
 续租进度在组内操作的 op.json。
 """
 from __future__ import annotations
@@ -24,8 +24,9 @@ import threading
 import time
 
 from . import fleet as F
+from . import health as H
 from . import platform as P
-from .config import fmt_time, host_platform
+from .config import fmt_time, host_platform, parse_time
 from .records import log_events
 from .service import log
 from .state import load_json, save_json, state_dir
@@ -34,6 +35,7 @@ from .workerctl import override_each, run_out
 MARGIN_S = 3600                  # 截止 = 到期前这么多秒，留给人来输验证码与续租本身
 AUTO_H = 24                      # 缺省：到期前这么多小时自动预备（截止准入，跑得完的照常跑）
 EXTRA_S = 12 * 3600              # drain、截止指令的兜底期限：到期后再过这么久自动失效，忘了解除也不会一直挡着
+DONE_GRACE_S = 300               # 续租完成但无新租期时，跳过旧租期自动预备的宽限秒数（覆盖在途采集）
 LOCK = threading.Lock()
 
 
@@ -47,6 +49,7 @@ def state() -> dict:
     st.setdefault("kept", {})
     st.setdefault("loss", {})
     st.setdefault("renewing", {})
+    st.setdefault("done", {})
     return st
 
 
@@ -155,7 +158,8 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
     """每轮全局采集后调用：到期前自动预备；预备中的主机判断能否续租。给每台主机填 e["renew"]（预备）与 e["auto_res"]
     （自动预备的时刻 at、这一期取消过不再自动预备 off；页面据此决定「取消预备」要不要先确认），返回要弹通知的消息。
     busy：正在做平台操作的主机（fleetops.busy()，调用方给）：不预备。renew.json 一轮只读一次；本地文件依赖、预备的状态变了才写（一次写完）。"""
-    out, st, changes = [], state(), []        # changes：要写回的改动（套在当时的文件内容上，页面同时在改的不覆盖）
+    from . import fleetops as FO
+    out, st, changes, boot = [], state(), [], FO.boot()        # changes：要写回的改动（套在当时的文件内容上，页面同时在改的不覆盖）
 
     def change(fn):
         fn(st)
@@ -165,6 +169,12 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
         c, end = cfg.get(e["id"], {}), e.get("lease_end")
         scm = host_platform(c) == "scm" and bool(c.get("platform"))
         auto_h = c.get("lease_reserve_h", AUTO_H)
+        if scm:
+            b_created = (boot.get(e["id"]) or {}).get("created")
+            boot_end = H.lease_end(parse_time(b_created), c.get("lease_days"), c.get("lease_until")) if b_created else None
+            if boot_end and (end is None or boot_end > end):
+                end = boot_end
+                e["lease_end"] = boot_end
         if scm and e.get("status") is not None:     # 续租前的本地文件依赖：续租开始时记进进度，续租后据此决定放不放行
             l = loss_of(e["status"])
             if st["loss"].get(e["id"]) != l:
@@ -172,9 +182,16 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
         lt = "；".join(x for x in (loss_text(st["loss"].get(e["id"])), F.lw_text(e.get("lw"))) if x)   # 本地文件依赖与本地盘开机以来的新写入（#149）
         k, at = st["kept"].get(e["id"]), end - auto_h * 3600 if scm and end and auto_h else None
         off = bool(k and at and abs(k["end"] - end) < 600 and k["t"] >= at)      # 同一期、在自动预备时段里取消过
+        done_rec = st["done"].get(e["id"])
+        stale_lease = bool(
+            done_rec and (
+                (done_rec.get("end") is not None and end is not None and end < done_rec["end"] - 600)
+                or (done_rec.get("end") is None and t - (done_rec.get("t") or 0) < DONE_GRACE_S)
+            )
+        )
         e["auto_res"] = {"at": round(at), "off": off} if at else None
-        if (e["id"] not in st["res"] and at and at <= t < end and not off
-                and not e.get("error") and e["id"] not in busy):    # 正在续租（或换人、关机）的不预备
+        if (e["id"] not in st["res"] and at and at <= t < end and not off and not stale_lease
+                and not e.get("error") and e["id"] not in busy):    # 正在续租（或换人、关机）的不预备；刚续租完且快照仍持旧租期的不预备
             try:
                 out.append(f"{e['label']} " + reserve_fn(e["id"], end, auto=True) + (f"。注意：{lt}" if lt else ""))
                 st["res"][e["id"]] = state()["res"].get(e["id"])      # reserve 自己写了文件：取它写的
@@ -236,7 +253,7 @@ def begin(hid: str) -> None:
     _update(lambda st: st["renewing"].__setitem__(hid, {"t": round(time.time()), "loss": st["loss"].get(hid)}))
 
 
-def after(hid: str, label: str, lease_end: float | None, start_worker=_start_worker, ovr=_ovr) -> str:
+def after(hid: str, label: str, lease_end: float | None, start_worker=_start_worker, ovr=_ovr, t: float | None = None) -> str:
     """新容器 ssh 已连上：本地文件已丢的先挡住，再拉起 worker；预备过的撤掉指令恢复放行。返回说明，worker 拉不起来就报错。"""
     loss = (state()["renewing"].get(hid) or {}).get("loss") or {}
     notes = []
@@ -248,16 +265,25 @@ def after(hid: str, label: str, lease_end: float | None, start_worker=_start_wor
                                                         "why": why, "loss": loss}))
     rc, out = start_worker(hid)
     notes.append("worker 已拉起" if rc == 0 else f"worker 拉起失败（退出码 {rc}）")
+    drop_res = False
     if loss.get("fatal"):
         notes.append(f"保持不放行：{_names(loss['fatal'])} 要用的本地文件已清空，处理后点「恢复放行」")
     elif hid in state()["res"]:
         rc2 = _release(hid, ovr)
         notes.append("已恢复放行" if rc2 == 0 else f"解除预备失败（退出码 {rc2}）")
-        if rc2 == 0:
-            _update(lambda st: st["res"].pop(hid, None))
+        drop_res = rc2 == 0
     if rc:
+        if drop_res:
+            _update(lambda st: st["res"].pop(hid, None))
         raise P.PlatformError("；".join(notes))
-    _update(lambda st: st["renewing"].pop(hid, None))
+    now = round(t if t is not None else time.time())
+
+    def finish(st):
+        if drop_res:
+            st["res"].pop(hid, None)
+        st["renewing"].pop(hid, None)
+        st["done"][hid] = {"t": now, "end": round(lease_end) if lease_end else None}
+    _update(finish)
     msg = f"{label} 续租完成" + (f"，新租期约到 {fmt_time(lease_end)}" if lease_end else "") + f"：{'；'.join(notes)}"
     _event(hid, msg, out.strip()[-400:])
     return "；".join(notes)
