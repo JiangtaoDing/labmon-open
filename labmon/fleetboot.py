@@ -37,11 +37,26 @@ def image_of(e: dict) -> str | None:
     return ((c.get("cloneTaskRoleVOList") or [{}])[0]).get("imageName") or e.get("image")
 
 
+def worker_probe_state(e: dict | None) -> tuple[str | None, list[dict]]:
+    """自用主机与借用中组内服务器的平台操作口径状态与负载列表（fleetboot.mine、fleetview.view 与 fleetops._probe_mine 共用）：
+    worker 的任务在跑（含只用 CPU 的）算 job、labmon 之外的非保活 GPU 进程算 unknown、只有保活（含 p.ka）算 keepalive、没状态是 None。"""
+    e = e or {}
+    st, hl = e.get("status") or {}, e.get("health") or {}
+    procs = st.get("gpu_procs") or []
+    owners = {"keepalive" if p.get("ka") else p.get("owner") for p in procs}
+    state = ("down" if hl.get("state") == "down" else "job" if "job" in owners or st.get("running")
+             else "unknown" if "other" in owners else "keepalive" if "keepalive" in owners else "idle" if st else None)
+    work = ([{"kind": "job", "label": j.get("name"), "mb": None} for j in st.get("running") or []]
+            + [{"kind": "unknown", "label": p.get("comm") or "labmon 之外的进程", "mb": p.get("mb")}
+               for p in procs if p.get("owner") == "other" and not p.get("ka")])
+    return state, work
+
+
 def mine(cfg: dict | None, hosts: list[dict] = ()) -> list[dict]:
     """自用主机（主机清单写了 platform_job、platform_pool 的）当成组内的一台：换人、关机、续租、配额与组内页列表里的一行都用它。
     holder 是这台自用主机的人员归属（fleet.host_holder），job 是平台作业名；known_hosts 是拉起 worker 的 ssh 用的那份（forget 删旧密钥、fleet._ssh_cmd 等 ssh 时记新密钥都用它，#109）。
     hosts：工作台快照里的主机，给了就带上状态。两种口径分开：
-    - state、work 给平台操作（fleetops._probe_mine → _need_ack）与页面的红框、勾选：worker 的任务在跑（含只用 CPU 的）算 job、
+    - state、work 给平台操作（fleetops._probe_mine → _need_ack）与页面的红框、勾选（经 worker_probe_state）：worker 的任务在跑（含只用 CPU 的）算 job、
       labmon 之外的 GPU 进程算 unknown（与组内服务器同口径：勾「已说好」才续租、关机、换人）、只有保活算 keepalive、没状态是 None（没探到）。
     - sample：与探针的 analyze 同形的样本（fleet.from_worker：使用记录、组内页的卡片与抽屉都读它），只在本机在内网、worker 状态新鲜且没掉线时有。
     - lw：本地盘开机以来的新写入（fleet.local_writes，overview._annotate 算好放在快照的主机上；续租、关机、换人的确认看它，#149）。
@@ -54,9 +69,7 @@ def mine(cfg: dict | None, hosts: list[dict] = ()) -> list[dict]:
             continue
         e = snap.get(h["id"]) or {}
         st, hl = e.get("status") or {}, e.get("health") or {}
-        owners = {p.get("owner") for p in st.get("gpu_procs") or []}
-        state = "down" if hl.get("state") == "down" else "job" if "job" in owners or st.get("running") \
-            else "unknown" if "other" in owners else "keepalive" if "keepalive" in owners else "idle" if st else None
+        state, work = worker_probe_state(e)
         fresh = F.worker_fresh(e)
         error = None if fresh or state == "down" or not e else "本机不在内网" if e.get("lan_off") \
             else e.get("error") or e.get("status_error") or (f"worker 已停（{e['stopped']}）" if e.get("stopped") else
@@ -66,8 +79,7 @@ def mine(cfg: dict | None, hosts: list[dict] = ()) -> list[dict]:
                     "public": h["platform_pool"] not in priv, "ssh": h["ssh"], "port": int(h["port"]), "mine": True,
                     "known_hosts": h.get("known_hosts") or os.path.expanduser("~/.ssh/known_hosts"),
                     "state": state, "lease_end": e.get("lease_end"),
-                    "work": [{"kind": "job", "label": j.get("name"), "mb": None} for j in st.get("running") or []]
-                    + [{"kind": "unknown", "label": p.get("comm") or "labmon 之外的进程", "mb": p.get("mb")} for p in st.get("gpu_procs") or [] if p.get("owner") == "other"],
+                    "work": work,
                     "last": st.get("t"), "error": error, "down": hl.get("why") or "连不上" if state == "down" else None,
                     "since": hl.get("since") if state == "down" else None, "started": (st.get("info") or {}).get("started"),
                     "sample": F.from_worker(st, cfg, name) if fresh else None, "lw": e.get("lw")})

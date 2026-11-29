@@ -172,7 +172,7 @@ function gpuTiles(gs, st) {
     return `<i ${tip(`GPU ${g.i ?? g.index ?? k}${g.name ? "：" + g.name : ""}\n利用率 ${U.big}（${U.span}）· 显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB${ka ? "\n只有保活在跑" : ""}`)}><b style="height:${Math.round(100 * f)}%;background:${ka ? KA : FSC[st] || "var(--muted)"}"></b></i>`; }).join("")}</div>`;
 }
 // 服务器上的操作按钮：放在这台的抽屉里，这台能做什么就给什么（抽屉的节两边一样，差别只在这里）。
-// 组内服务器：立即探测、借来用、开保活、续租、换人、开机、关机；借用中只有立即探测（续租、换人、关机都会停掉自己的 worker，按钮在「借用」里）。
+// 组内服务器：立即探测、借来用、开保活、续租、换人、开机、关机；借用中保留立即探测与在线时的续租（换人、换节点、关机、开保活仍隐藏，借用按钮在「借用」里）。
 // 自用主机：没有探针（每轮采集读 worker 状态）、保活由 worker 管，只有续租（主机页概况条上的同一组 renewBtns：预备续租 / 取消预备 / 恢复放行 + 续租）、
 // 换人、关机；能不能动看 x.state（平台操作口径，与 fleetops._probe_mine 同一个），红框、勾选都在 goRenew、offAsk、wizForm 里。
 // 借来用、续租、关机点了先在按钮旁弹出确认；换人、开机步骤多，是抽屉里的向导
@@ -187,7 +187,7 @@ function srvBtns(x) {
     () => offAsk(x), () => offGo(x));
   if (x.mine) { const h = D.hosts.find(e => e.id === x.id); return (h ? renewBtns(h) : "") + (x.state === "down" ? "" : swap + move) + off; }
   const probe = x.off ? "" : `<button class="btn" data-probe="${esc(x.id)}" ${PROBING ? "disabled" : ""} ${tip("立即只读探一次（一条 ssh，约 10 秒）")}>${icon("renew")}${PROBING === x.id ? "探测中…" : "立即探测"}</button>`;
-  if (borrowOf(x)) return probe;
+  if (borrowOf(x)) return probe + (!x.off && x.state !== "down" ? goRenew(x) : "");
   return probe + [x.reserve ? borrowPop(x, `<button class="btn" data-fop="bpick" data-id="${esc(x.id)}" ${dis} ${tip(`和 ${x.holder} 说好后借来给自己的项目跑：拉起 worker，不动平台；${x.using ? `${x.holder} 在轻用（${x.using}），给这人留出余量；` : ""}到约定时间不再放新任务，跑完自动还回去、开保活`)}>${icon("users")}借来用</button>`) : "",
     !x.off && (x.state === "idle" || /主机密钥/.test(x.error || "")) ? `<button class="btn" data-fop="ka" data-id="${esc(x.id)}" ${dis} ${tip(`ssh 上去开保活，已在跑就不重开，不碰平台。\n先探一次，在跑实验就不开；开后盯 ${fops().guard?.watch_min ?? 5} 分钟，有实验或这人自己的保活上来就让出。\n主机密钥变了的先清掉旧密钥`)}>${icon("zap")}开保活</button>` : "",
     !x.off && x.state !== "down" ? goRenew(x) : "",

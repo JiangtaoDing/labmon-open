@@ -74,7 +74,7 @@
 | 65 | 要卡时停保活没停成 | worker 的 `Worker.ka_stop`、`Worker.ka_note`、`Worker.ka_stuck`（`ka_lines`、`Worker.snapshot`、`other`、`fit_snapshot`）；看板 `borrow.finish` 的 `stuck`（`borrow.check`）；页面上 `alertsOf`（overview_js/core.js） |
 | 66 | 保活看门狗 | worker 的 `watchdogs`（`script_of`、`refs`、`ours`）、`freeze`（`ka_restarted`）、`thaw`、`Worker.watch`；进程持着的文件锁 `held_locks`，平时持的锁 `Worker.note_seen`（`frozen.json`、`seen[].locks`、`locks_t`、`lock_base`），要不要推迟 `Worker.lock_busy`（`Worker.ka_wait`）；`borrow.finish` 调 `thaw`；页面上借用抽屉 `borrowSec` 的看门狗一行 |
 | 67 | 平台操作在不在做；哪些服务器正在做 | `fleetops._live`；`fleetops.busy()` |
-| 68 | 自用主机当成组内的一台 | `fleetboot.mine`；自用主机的「worker」节 `workerSec`（overview_js/fleet.js） |
+| 68 | 自用主机当成组内的一台；worker 侧平台操作口径状态 | `fleetboot.mine`、`fleetboot.worker_probe_state`（`fleetboot.mine` 与 `fleetops._probe_mine` 共用）；自用主机的「worker」节 `workerSec`（overview_js/fleet.js） |
 | 69 | 服务器的池类型文字 | `fKind`（overview_js/fleet.js） |
 | 70 | 人的缩写与头像；账号名换成组内人员名 | `pabbr`、`pfav`（`accAv`、`pabbr`）；`acctPerson`（`pabbr`/`pfav` 在 overview_js/core.js、`accAv` 在 overview_js/account.js、`acctPerson` 在 overview_js/project.js） |
 | 71 | 普通用户此刻能用的主机 | `myHosts`（overview_js/home.js） |

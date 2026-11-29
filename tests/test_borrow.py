@@ -684,9 +684,9 @@ class BorrowTest(Base):
         )
         t0 = round(time.time())
         self.begin(until=t0 + 86400, projects="a1")
-        # 借用中续租被挡，且报错写清掉线后的解开办法
+        # 借用中关机被挡，且报错写清掉线后的解开办法（#316 续租已放开，关机/换人/换节点/开保活仍拦截）
         with self.assertRaises(PF.PlatformError) as cm:
-            FO.start("renew", F.conf(), ids=[SID])
+            FO.start("off", F.conf(), ids=[SID])
         self.assertIn("先在它的「借用」里还掉", str(cm.exception))
         self.assertIn("与平台核对", str(cm.exception))
 
@@ -735,9 +735,10 @@ class BorrowTest(Base):
         self.assertEqual([h for h, _ in via_calls], ["29"])
         self.assertTrue(any("已掉线且平台核对显示作业不在运行" in m for m in msgs), msgs)
         self.assertIn(f"borrow_done:{SID}:{self.ep('borrow_returned')}", [w["key"] for w in wake])
-        # 归还后续租不再被借用挡住（只差登录）
+        # 归还后关机与续租均不再被借用挡住（只差登录）
+        FO.logout()
         with self.assertRaises(PF.PlatformError) as cm:
-            FO.start("renew", F.conf(), ids=[SID])
+            FO.start("off", F.conf(), ids=[SID])
         self.assertIn("验证码", str(cm.exception))
 
     def test_finish_gone_unreachable_falls_back_to_peer_and_no_peer(self):

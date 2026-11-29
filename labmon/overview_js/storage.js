@@ -444,10 +444,10 @@ function hostStrip(h) {
   if (deps.length || miss.length) s += it("db", (bad.length ? `<b style="color:var(--bad)">本地依赖 ${deps.length} 格，${bad.length} 格续租后会失败</b>` : `本地依赖 ${deps.length} 格，续租后都能自愈`)
       + (miss.length ? `，<b style="color:var(--bad)">${miss.length} 格缺文件</b>` : ""),
     deps.map(r => `${r.project} ${r.job}：${r.files.length} 个文件 ${G(r.bytes)}，${healText([r])}`).join("\n") + "\n（明细在下方「记录 · 本地依赖」）");
-  const lent = h.borrow && !h.borrow.swap && LIVE && srvById(h.id);     // 借来的组内服务器：改约定、还（续租是对方的事）
+  const lent = h.borrow && !h.borrow.swap && LIVE && srvById(h.id);     // 借来的组内服务器：改约定、还，以及在线时可直接续租
   const scm = h.platform && (!h.platform_kind || h.platform_kind === "scm");
   const extBtn = canEditExt(h) ? `<button class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}管理外部机</button>` : "";
-  const b = scm ? renewBtns(h) : lent ? borrowBtns(lent) : extBtn, btn = b ? `<div class="rn">${b}</div>` : "";
+  const b = scm ? renewBtns(h) : lent ? borrowBtns(lent) + (canOps() && !lent.off && lent.state !== "down" ? goRenew(lent) : "") : extBtn, btn = b ? `<div class="rn">${b}</div>` : "";
   if (!s && !btn) return "";
   return `<div class="card strip"><div class="info"><div class="line">${s}</div></div>${btn}${RERR[h.id] ? `<div class="rn-err">${esc(RERR[h.id])}</div>` : b && !extBtn ? fErr() : ""}</div>`;
 }

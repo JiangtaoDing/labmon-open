@@ -221,17 +221,18 @@ const FRISKY = x => FBUSY(x) || !!x.lw?.risk;
 // 勾选框的文字（续租一台、批量续租、关机、换人共用）
 const ackText = x => { const w = [FBUSY(x) && "可以中断", x.lw?.risk && "本地盘可以清空"].filter(Boolean).join("、");
   return myFleetHost(x) ? `确认${w}` : `已和 ${esc(x.holder)} 说好，${w}`; };
-const workOf = x => (x.sample?.work || x.work || []).filter(v => v.kind !== "keepalive").map(v => v.label).slice(0, 2).join("、");
+const workOf = x => (x.work || x.sample?.work || []).filter(v => v.kind !== "keepalive").map(v => v.label).slice(0, 2).join("、");
 // 会中断什么（FBUSY 时）：批量续租的注意、确认里要勾的风险共用；verb：续租、关机、换人
-const busyText = (x, verb) => { if (!FBUSY(x)) return ""; const w = workOf(x);
-  return `${x.state === "job" ? `在跑${x.mine ? "任务" : "实验"}` : x.mine ? "有 labmon 之外的 GPU 进程" : "有未识别的 GPU 进程"}${w ? `（${w}）` : ""}，${verb}会中断它`; };
+const busyText = (x, verb) => { if (!FBUSY(x)) return ""; const w = workOf(x), wk = x.mine || rpBorrowed(x);
+  return `${x.state === "job" ? `在跑${wk ? "任务" : "实验"}` : wk ? "有 labmon 之外的 GPU 进程" : "有未识别的 GPU 进程"}${w ? `（${w}）` : ""}，${verb}会中断它`; };
 // 平台操作（续租一台、关机、换人）确认的分层（#14）：一句结论 riskSay → 要勾才动的风险 riskNeed（同 FRISKY，后端 fleetops._risk）→ 其余折进 riskMore。
 // 结论只说会中断、清空、丢掉什么（lose：调用处另加的，如自用主机补不了的本地文件），具体的进程与路径在 riskNeed 里
 function riskSay(x, lose = []) {
-  const hit = [FBUSY(x) && (x.state === "job" ? `中断在跑的${x.mine ? "任务" : "实验"}` : x.mine ? "中断 labmon 之外的 GPU 进程" : "中断未识别的 GPU 进程"),
+  const wk = x.mine || rpBorrowed(x);
+  const hit = [FBUSY(x) && (x.state === "job" ? `中断在跑的${wk ? "任务" : "实验"}` : wk ? "中断 labmon 之外的 GPU 进程" : "中断未识别的 GPU 进程"),
     x.lw?.risk && `清空本地盘上 labmon 之外写的 ${g1(lwOut(x.lw))} GiB`, ...lose].filter(Boolean);
   return hit.length ? `会${hit.join("，")}。` : x.state === "down" ? "现在连不上，看不到在跑什么。" : !x.state ? "还没探到在跑什么。"
-    : `现在没有${x.mine ? "任务" : "实验"}在跑，本地盘也没写多少。`;
+    : `现在没有${wk ? "任务" : "实验"}在跑，本地盘也没写多少。`;
 }
 // 要勾才动的风险：琥珀框里逐条写会中断的进程、会清空的本地盘（路径能断行），下面是勾选框（attr：弹窗 data-pack 记进 POP.ack，换人向导 data-wack 记进 FWIZ.ack）
 const riskNeed = (x, verb, attr, on) => !FRISKY(x) ? "" : `<div class="rk-need"><ul>${[busyText(x, verb), lwText(x.lw, verb)].filter(Boolean).map(t => `<li>${esc(t)}</li>`).join("")}</ul>
@@ -351,18 +352,17 @@ function renewWarn(x, {local = true, risk = true} = {}) {
 let RPICK = null;          // {key: 抽屉地址, sel: 勾了要续的, ack: 勾了「已说好」的, busy}
 const rpList = () => [...D.fleet.servers, ...D.fleet.mine];
 const rpBorrowed = x => !x.mine && borrowOf(x);
-const rpBody = R => { const ids = rpList().filter(x => R.sel.has(x.id) && !x.off && !rpBorrowed(x)).map(x => x.id); return {ids, ack: ids.filter(i => R.ack.has(i))}; };
+const rpBody = R => { const ids = rpList().filter(x => R.sel.has(x.id) && !x.off).map(x => x.id); return {ids, ack: ids.filter(i => R.ack.has(i))}; };
 function renewDrawer(id) {
   const key = DH.renew(id), op = fops().op, sv = rpList(), ops = canOps();
-  if (RPICK?.key !== key) {                         // 换了地址就是另一份勾选：缺省勾上 24 小时内到期、没在跑实验且没借用中的；上一份的验证码作废（要提交的记在 FCAP.next 里，不跟着变）
+  if (RPICK?.key !== key) {                         // 换了地址就是另一份勾选：缺省勾上 24 小时内到期、没在跑实验且没借用中的；从单台入口打开（id 有值）时默认勾上它；上一份的验证码作废
     RPICK = {key, sel: new Set(id ? [id] : fleetDue().filter(x => !FRISKY(x) && !rpBorrowed(x)).map(x => x.id)), ack: new Set()};
     if (FCAP?.pop === "renew") FCAP = null;
   }
   const R = RPICK, lock = !ops || FCAP?.pop === "renew" || R.busy, {ids} = rpBody(R), need = sv.filter(x => ids.includes(x.id) && FRISKY(x) && !R.ack.has(x.id));
-  const row = x => { const br = rpBorrowed(x), dis = x.off || !!br, on = R.sel.has(x.id) && !dis;
+  const row = x => { const br = rpBorrowed(x), dis = !!x.off, on = R.sel.has(x.id) && !dis;
     const w = x.off ? ["已关机：要用就开机"]
-      : br ? ["正借来在用：先在它的「借用」里还掉（若已被平台停掉连不上，先点「与平台核对」，确认作业不在运行后会自动归还）再续租"]
-      : renewWarn(x), nm = x.mine ? x.label : x.holder;
+      : [...(br ? ["正借来在用：续租会重启容器并重新拉起借用 worker"] : []), ...renewWarn(x)], nm = x.mine ? x.label : x.holder;
     return `<div class="rp-row"><input type="checkbox" data-rsel="${esc(x.id)}" ${on ? "checked" : ""} ${dis || lock ? "disabled" : ""} aria-label="续租 ${esc(nm)}">
       <div class="rp-m"><div class="rp-h"><b>${esc(nm)}</b><span class="sm mut">${esc(x.id)} · ${fKind(x)}</span>${fState(x)}<span class="sp"></span><span class="sm nw">${x.lease_end ? leaseHtml(x.lease_end) : "—"}</span></div>
       ${w.length ? `<div class="sm rp-w">${esc(w.join("；"))}</div>` : ""}
@@ -371,7 +371,7 @@ function renewDrawer(id) {
   const foot = !ops ? `<div class="rn">${opsNote()}</div>` : FCAP?.pop === "renew" ? capBox()
     : `<div class="rn"><button class="btn pri" data-fop="renewgo" ${!ids.length || need.length || R.busy || op?.active ? "disabled" : ""}>续租所选（${ids.length} 台）</button>
       <button class="btn" data-dclose>取消</button>${why ? `<span class="sm" style="color:${ids.length ? "var(--warn)" : "var(--muted)"}">${esc(why)}</span>` : ""}</div>`;
-  return dHead(`<span class="fav">${icon("hourglass")}</span>`, "续租", "只登录一次，逐台：停旧作业 → 提交新作业、等运行 → ssh 上去开保活（自用主机是拉起 worker）；一台续完再动下一台")
+  return dHead(`<span class="fav">${icon("hourglass")}</span>`, "续租", "只登录一次，逐台：停旧作业 → 提交新作业、等运行 → ssh 上去开保活（自用主机与借用中服务器是拉起 worker）；一台续完再动下一台")
     + `<div class="db">${op?.steps && op.kind === "renew" ? `<div class="card">${opProgress(op)}</div>` : ""}
       ${dSec("服务器", sv.map(row).join("") || `<div class="empty">没有服务器。</div>`, `<span class="sm mut">开始前会再探一次各台，在跑实验或本地盘写得多而这里没确认的就停，哪台都不动。状态是 ${D.fleet.interval / 60 | 0} 分钟内探的</span>`)}</div>
     <footer class="dft">${foot}${fErr()}</footer>`;

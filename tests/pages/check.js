@@ -449,11 +449,31 @@ t("overview", "本地盘开机以来的新写入（#149）：主机页的资源�
   r = run(O, 'FCAP = {code: "ab12", tok: "t", input: "", t: Date.now(), next: {act: "renew", body: rpBody(RPICK)}, pop: "renew"}; renewDrawer("")');
   ok(/data-rsel="srv-d" checked\s+disabled/.test(r) && /data-rack="srv-d" checked\s+disabled/.test(r), "输验证码时还能改勾选");
   run(O, "FCAP = null; RPICK = null");
-  // #171：借用中的服务器在批量续租里禁选并写清解开办法；单台掉线借用节同样提示先点「与平台核对」
-  r = run(O, 'RPICK = {key: DH.renew("srv-b"), sel: new Set(["srv-b"]), ack: new Set()}; renewDrawer("srv-b")');
-  ok(/data-rsel="srv-b"\s+disabled/.test(r), "借用中的服务器在批量续租里还能勾选");
-  has(r, "正借来在用：先在它的「借用」里还掉（若已被平台停掉连不上，先点「与平台核对」，确认作业不在运行后会自动归还）再续租");
-  ok(JSON.stringify(run(O, "rpBody(RPICK).ids")) === "[]", "rpBody 不应带出借用中的服务器");
+  // #316：借用中的在线服务器在抽屉、主机页与批量续租抽屉均允许直接续租（换人/换节点/关机/开保活仍隐藏）；批量续租默认不自动勾选借用机，单台入口默认勾选并走确认框
+  const sbBtns = run(O, 'srvBtns(D.fleet.servers.find(s => s.id === "srv-b"))');
+  has(sbBtns, 'data-fop="renewone"');
+  ok(!sbBtns.includes('data-kind="swap"') && !sbBtns.includes('data-kind="move"') && !sbBtns.includes('data-fop="offpick"') && !sbBtns.includes('data-fop="ka"'),
+    "借用中服务器抽屉仍应隐藏换人、换节点、关机、开保活");
+  ok(!run(O, 'srvBtns({...D.fleet.servers.find(s => s.id === "srv-b"), state: "down"})').includes('data-fop="renewone"'),
+    "掉线的借用机不该显示续租按钮");
+  has(run(O, 'hostStrip(D.hosts.find(h => h.id === "srv-b"))'), 'data-fop="renewone"', "主机页借用机概况条应同步开放续租按钮");
+  r = run(O, 'RPICK = null; renewDrawer("")');
+  ok(!/data-rsel="srv-b"[^>]*checked/.test(r), "批量续租抽屉打开时默认不应自动勾选借用中服务器");
+  ok(!/data-rsel="srv-b"[^>]*disabled/.test(r), "借用中的服务器在批量续租里应允许手动勾选");
+  has(r, "正借来在用：续租会重启容器并重新拉起借用 worker");
+  r = run(O, 'RPICK = null; renewDrawer("srv-b")');
+  ok(/data-rsel="srv-b" checked/.test(r), "从单台入口打开批量续租抽屉时应默认勾选借用中服务器");
+  ok(JSON.stringify(run(O, "rpBody(RPICK).ids")) === '["srv-b"]', "rpBody 应包含已勾选的借用中服务器");
+  has(r, 'data-rack="srv-b"', "在跑任务的借用中服务器应照常要求勾选确认");
+  ok(/data-fop="renewgo" disabled/.test(r), "未勾选确认时不应允许提交续租");
+  ok(!/data-fop="renewgo" disabled/.test(run(O, 'RPICK.ack.add("srv-b"); renewDrawer("srv-b")')), "勾选确认后应允许提交续租");
+  // #316 审查回归：借用机纯 CPU 任务（sample.work 只有保活、顶层 work 有 cpu_job）仍触发 FRISKY 并写出任务名；不可自愈本地依赖不写“续租完先不恢复放行”
+  r = run(O, `POP = {k: "renew", id: "srv-b", ack: false}; renewAsk({...srvById("srv-b"), state: "job", work: [{kind: "job", label: "cpu_job"}], sample: {work: [{kind: "keepalive", label: "保活"}]}})`);
+  has(r, "在跑任务（cpu_job），续租会中断它");
+  has(r, 'class="rk-need"');
+  r = run(O, `(() => { const h = D.hosts.find(e => e.id === "srv-b"), orig = h.status.local; h.status.local = {jobs: [{job: "dep_job", heal: false, files: ["/tmp/x/a.bin"], bytes: 1024}]}; try { POP = {k: "renew", id: "srv-b", ack: false}; return renewAsk(srvById("srv-b")); } finally { h.status.local = orig; POP = null; } })()`);
+  has(r, "续租完会直接拉起借用 worker 放行");
+  ok(!r.includes("续租完先不恢复放行"), "借用机不走 held 态，不应提示续租完先不恢复放行");
   run(O, "RPICK = null");
   const bsDown = run(O, 'borrowSec({...D.fleet.servers.find(s => s.id === "srv-b"), state: "down"})');
   has(bsDown, "这台已掉线，ssh 连不上时无法直接归还或续租：若怀疑作业已被平台停掉，先在组内服务器页点「与平台核对」");

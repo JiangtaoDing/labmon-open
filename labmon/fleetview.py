@@ -146,16 +146,20 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         if smp:                                          # 每组实验归谁：按路径，对不上算兜底归属（借用中 labmon 任务归借用方，其余归使用人）
             smp = {**smp, "work": [w if w["kind"] == "keepalive" else {**w, "owner": who([w.get("cwd"), *reversed(w.get("chain") or [])]) or w.get("owner") or s["holder"]}
                                    for w in smp.get("work", [])]}
+        # 借用中且 worker 新鲜时，平台操作口径 state / work 复用 fleetboot.worker_probe_state（与 fleetops._probe_mine 同源，覆盖纯 CPU 任务与外来 GPU 进程，#316）
+        b_state, b_work = FB.worker_probe_state(e) if (live and F.borrowed(s)) else (None, None)
         lease = None if o else F.lease_end(st, cfg)
         servers.append({**{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
                         "public": s["pool"] not in cfg["private_pools"], "last": st.get("last"), "error": None if o or live else st.get("error"),
                         "down": None if o or live else st.get("down"), "fails": 0 if live else st.get("fails", 0), "since": None if o or live else st.get("since"),
                         "started": (smp.get("started") if live else None) or st.get("started"),
                         "lease_end": lease, "lease_cut": B.cutoff({"holder": s["holder"]}, lease)[0], "off": o,   # lease_cut：借用最晚截止到它（借来用的表单提示）
-                        "last_job": st.get("last_job"), "state": "off" if o else smp["state"] if live else "down" if st.get("down") else smp.get("state"),
+                        "last_job": st.get("last_job"),
+                        "state": "off" if o else b_state if (live and F.borrowed(s)) else smp["state"] if live else "down" if st.get("down") else smp.get("state"),
+                        **({"work": b_work} if (live and F.borrowed(s)) else {}),
                         "sample": None if o else smp or None,
-                        # 本地盘开机以来的新写入（#149）：总量取这次探测的，路径取扫出的（换了容器的旧结果不要）
-                        "lw": None if o else F.server_lw(st),
+                        # 本地盘开机以来的新写入（#149）：借用中优先取快照 worker 侧 lw（与 fleetops._lw 对齐，#316），回退探针记录
+                        "lw": None if o else ((snap_e.get("lw") if snap_e and F.borrowed(s) else None) or F.server_lw(st)),
                         "strip": strip, "h0": h0, "idle_h": 0 if o else idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
                         "guard": F.guard_state({**s, "off": o}, st, cfg, t, s["id"] in busy),
                         "manage": ms,
