@@ -38,6 +38,7 @@ function render(how) {
   if (!how && selecting()) {
     PENDING = true;
     if (popIs("guard-edit", "")) gdSyncSave();
+    if (POP?.k === "auto-cfg") autoSyncSave();
     return;
   }
   PENDING = false;
@@ -255,6 +256,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("dkown" in d) return diskSet({dir: d.dkown, owner: t.value || null});
   if ("cf" in d) return cfgInput(t, "change");                      // 项目配置表单：开关、取色选定、日期框
   if ("gd" in d) return gdSet({id: d.gd, on: t.checked});
+  if ("acsw" in d && POP?.k === "auto-cfg") { POP.draft[d.acsw] = t.checked; return autoSyncSave(); }
   if (d.lg === "host" || d.lg === "who") return logSet({[d.lg]: t.value});
   if ("pack" in d && POP) { POP.ack = t.checked; return render(false); }
   if ("wack" in d && FWIZ) { FWIZ.ack = t.checked; return render(false); }
@@ -287,6 +289,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
   if (o) o[f[1]] = e.target.value;
   if (f?.[0] === "G") gdSyncSave();
+  if (e.target.dataset?.acnum && POP?.k === "auto-cfg") { POP.draft[e.target.dataset.acnum] = e.target.value; autoSyncSave(); }
   if (e.target.classList?.contains("when-in")) whenInput(e.target);
   if (e.target.dataset?.cf && e.target.type !== "checkbox") cfgInput(e.target, "input");
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
@@ -335,6 +338,7 @@ document.addEventListener("keydown", e => {
   }
   if (e.key === "Enter" && e.target.id === "fcapin" && FCAP) { e.preventDefault(); return fopAct("go"); }
   if (e.key === "Enter" && !e.isComposing && FIN[e.target.id]?.[0] === "G") { e.preventDefault(); return gdSave(); }
+  if (e.key === "Enter" && !e.isComposing && e.target.dataset?.acnum) { e.preventDefault(); return autoSave(); }
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
   if (e.key === "Escape" && document.querySelector(".pop")) { e.preventDefault(); closePop(); return; }     // 先关弹窗（有输入的也关），不连带关抽屉
@@ -414,6 +418,7 @@ document.addEventListener("click", e => {
     const f = ST.get("fold", {}); f[sec.dataset.sec] = !f[sec.dataset.sec]; ST.set("fold", f); sec.classList.toggle("fold"); sec.setAttribute("aria-expanded", !f[sec.dataset.sec]); return;
   }
   if (e.target.closest?.("[data-gdsave]")) return gdSave();
+  if (e.target.closest?.("[data-acsave]")) return autoSave();
   const cp = e.target.closest?.("[data-copy]");
   if (cp) {                                      // 复制连接命令
     navigator.clipboard?.writeText(cp.dataset.copy).then(() => { cp.textContent = "已复制"; setTimeout(() => { cp.textContent = "复制"; }, 1500); }).catch(() => {});

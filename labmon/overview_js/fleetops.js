@@ -106,6 +106,11 @@ async function fopAct(act, body) {
       popToggle("guard-edit", "", {route: location.hash, trigger: "open-guard-edit", draft: {...fops().guard}});
       FFOCUS = POP ? "gdidle" : "open-guard-edit";
     }
+    else if (act === "auto-cfg") {
+      const slot = body?.ids?.[0] || "fleet";
+      popToggle("auto-cfg", slot, {route: location.hash, trigger: `auto-cfg-${slot}`, draft: autoCur()});
+      FFOCUS = POP ? "ac-rwh" : `auto-cfg-${slot}`;
+    }
     else if (act === "popx") {
       if (POP?.trigger) { document.activeElement?.blur(); FFOCUS = POP.trigger; }
       popClose();
@@ -599,4 +604,100 @@ function syncLine() {
   const o = fops(), pf = o.platform, ss = o.session || {}, bad = (pf?.issues || []).length;
   return `<span class="sm mut">${pf ? `<span ${tip(o.pools_t ? `资源池与镜像 ${ts(o.pools_t)} 读的` : "")}>${ts(pf.t)} 核对</span>${bad ? ` · <span style="color:var(--bad)">${bad} 处对不上</span>` : " · 都对得上"}` : "还没与平台核对过"}${canOps()
     ? ` · ${ss.logged_in ? `已登录平台 <button class="lnk" data-fop="logout" ${tip("忘掉看板手里的平台令牌（钥匙串里存的也删掉）")}>退出</button>` : "没登录平台"}` : ""}</span>`;
+}
+// 看板 GUI 自动运维设置（#323）：自动续租（空闲温和 + 临期强续）与平台异常停机自动拉起，仅具 canOps() 的管理员可见
+const AUTO_NUMS = {
+  auto_renew_h: {id: "ac-rwh", lo: 1, hi: 72, step: "any", label: "温和自动续租窗口", unit: "小时"},
+  force_warn_min: {id: "ac-fwm", lo: 0, hi: 360, step: "1", label: "临期强续预警", unit: "分钟"},
+  force_renew_min: {id: "ac-frm", lo: 0, hi: 180, step: "1", label: "临期强续门槛", unit: "分钟"},
+  auto_recover_min: {id: "ac-rcm", lo: 1, hi: 60, step: "1", label: "连续失联门槛", unit: "分钟"},
+  auto_recover_cool_min: {id: "ac-rcc", lo: 5, hi: 240, step: "1", label: "核对冷却", unit: "分钟"},
+};
+function autoCur() {
+  const o = fops(), ar = o.auto_renew || {}, rec = o.auto_recover || {};
+  return {
+    auto_renew: !!ar.enabled,
+    auto_renew_h: ar.window_h ?? 24,
+    force_warn_min: ar.force_warn_min ?? 60,
+    force_renew_min: ar.force_renew_min ?? 30,
+    auto_recover: !!rec.enabled,
+    auto_recover_min: rec.down_min ?? 3,
+    auto_recover_cool_min: rec.cool_min ?? 30,
+  };
+}
+function autoCheck() {
+  const cur = autoCur(), dr = POP?.k === "auto-cfg" ? POP.draft : cur;
+  const body = {auto_renew: !!dr.auto_renew, auto_recover: !!dr.auto_recover}, bad = [], errs = [];
+  let changed = body.auto_renew !== cur.auto_renew || body.auto_recover !== cur.auto_recover;
+  for (const [k, m] of Object.entries(AUTO_NUMS)) {
+    const raw = dr[k], v = Number(raw);
+    if (raw == null || String(raw).trim() === "" || !Number.isFinite(v) || v < m.lo || v > m.hi) {
+      bad.push(k);
+      errs.push(`${m.label}须在 ${m.lo}–${m.hi} ${m.unit}之间`);
+      continue;
+    }
+    body[k] = v;
+    changed ||= v !== Number(cur[k]);
+  }
+  if (!bad.includes("force_warn_min") && !bad.includes("force_renew_min") && body.force_renew_min > body.force_warn_min) {
+    bad.push("force_renew_min");
+    errs.push("临期强续门槛不能大于临期强续预警");
+  }
+  return {bad, errs, body: !bad.length && changed ? body : null};
+}
+const autoPayload = () => POP?.k === "auto-cfg" && !POP.busy && canOps() ? autoCheck().body : null;
+function autoSyncSave() {
+  const {bad, errs} = POP?.k === "auto-cfg" ? autoCheck() : {bad: [], errs: []}, hint = document.querySelector("[data-achint]");
+  document.querySelector("[data-acsave]")?.toggleAttribute("disabled", !autoPayload());
+  if (hint) { hint.textContent = errs.join("；"); hint.hidden = !errs.length; }
+  for (const [k, m] of Object.entries(AUTO_NUMS)) document.getElementById(m.id)?.setAttribute("aria-invalid", String(bad.includes(k)));
+}
+async function autoSave() {
+  const pop = POP, body = autoPayload();
+  if (!body) {
+    const bad = POP?.k === "auto-cfg" && !pop?.busy ? autoCheck().bad : [];
+    if (bad.length) { autoSyncSave(); document.getElementById(AUTO_NUMS[bad[0]].id)?.focus({preventScroll: true}); }
+    return;
+  }
+  document.activeElement?.blur();
+  pop.busy = true; pop.err = null; render(false);
+  try {
+    const res = await fleetPost("auto_config", body);
+    OPS = res;
+    const trig = pop.trigger;
+    if (POP === pop) { FFOCUS = trig; popClose(); }
+    await collectNow(true);
+    const btn = trig && document.getElementById(trig);
+    if (btn) {
+      const rc = btn.getBoundingClientRect?.();
+      flashTip({clientX: rc ? rc.left + rc.width / 2 : 120, clientY: rc ? rc.bottom : 48}, "自动运维设置已保存并热生效", btn);
+    }
+  } catch (e) {
+    if (POP === pop) pop.err = e.message || String(e);
+  }
+  pop.busy = false;
+  render(false);
+}
+function autoCfgPop(slot = "fleet") {
+  if (!canOps()) return "";
+  const open = popIs("auto-cfg", slot), cur = autoCur(), dr = open ? POP.draft : cur;
+  const onCnt = (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
+  const {bad, errs} = open ? autoCheck() : {bad: [], errs: []};
+  const num = k => {
+    const m = AUTO_NUMS[k];
+    return `<label>${m.label}（${m.unit}）<input id="${m.id}" class="cap-in gd-in" type="number" inputmode="decimal" min="${m.lo}" max="${m.hi}" step="${m.step}" data-acnum="${k}" value="${esc(dr[k] ?? "")}" aria-invalid="${bad.includes(k)}" aria-describedby="achint"${POP?.busy ? " disabled" : ""}></label>`;
+  };
+  const sw = (k, title, sub) => `<div class="ac-hd"><div><b>${title}</b><div class="sm mut">${sub}</div></div>
+    <label class="sw"><input type="checkbox" role="switch" data-acsw="${k}" ${dr[k] ? "checked" : ""}${POP?.busy ? " disabled" : ""} aria-label="${title}"><i></i></label></div>`;
+  const btn = `<button class="btn" id="auto-cfg-${slot}" data-fop="auto-cfg" data-id="${slot}" aria-expanded="${open}" aria-haspopup="dialog" ${tip("配置自动续租（空闲温和 + 临期强续）与平台异常停机自动拉起，保存后立即热生效，无需重启")}>${icon("gear")}<span class="${slot === "home" ? "dsk" : ""}">自动设置</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</button>`;
+  const body = !open ? "" : `<div class="auto-form">
+    <div class="sm mut">默认关闭，保存后立即热生效，无需重启看板服务。</div>
+    <div class="ac-grp">${sw("auto_renew", "自动续租（空闲温和 + 临期强续）", "空闲窗口内温和续租；临期未续且未豁免时按阈值预警并强续保卡")}
+      <div class="aform ac-grid">${num("auto_renew_h")}${num("force_warn_min")}${num("force_renew_min")}</div></div>
+    <div class="ac-grp">${sw("auto_recover", "平台异常停机自动拉起", "连续失联超阈值后核对平台，确认异常停机则自动克隆拉起保卡")}
+      <div class="aform ac-grid">${num("auto_recover_min")}${num("auto_recover_cool_min")}</div></div>
+    <div class="rn-err" id="achint" data-achint role="status"${errs.length ? "" : " hidden"}>${esc(errs.join("；"))}</div>
+    ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}
+  </div>`;
+  return popConfirm(btn, open, body, `<button class="btn pri" data-acsave ${!autoPayload() ? "disabled" : ""}>保存</button>`, true);
 }

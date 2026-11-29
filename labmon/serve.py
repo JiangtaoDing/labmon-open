@@ -132,7 +132,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_users, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_users, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import ReportQuota, cat_of, log_events, project_mine, records, report, report_headers, schedule_project, tell
 from .service import log, notify, rotate_log
@@ -1629,6 +1629,16 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             return
         try:
+            if act == "auto_config":                       # 看板 GUI 配置自动续租与异常停机自动拉起（#323）
+                LS.need("修改自动运维设置")
+                try:
+                    saved = set_fleet_auto(body, by=who.name)
+                except ConfigError as x:
+                    return self._json(400, {"error": str(x)})
+                self.board.overview.wake.set()
+                log(f"自动运维设置（{who.name}）：auto_renew={saved['auto_renew']}({saved['auto_renew_h']}h/{saved['force_warn_min']}m/{saved['force_renew_min']}m), "
+                    f"auto_recover={saved['auto_recover']}({saved['auto_recover_min']}m/{saved['auto_recover_cool_min']}m)")
+                return self._json(200, {**FO.view(), "config": saved})
             cfg = F.conf()
             if not cfg:
                 return self._json(404, {"error": "主机清单里没有 [fleet] 段"})

@@ -11,6 +11,7 @@ import functools
 import ipaddress
 import ssl
 import json
+import math
 import os
 import re
 import shlex
@@ -1616,6 +1617,69 @@ def set_fleet_keys(keys: dict, why: str | None = None, sid: str | None = None, h
         raise ConfigError(f"{p} 里没有 {f'组内服务器 {sid}' if sid else f'主机 {host}' if host else '[fleet] 段'}")
     s, end, _ = b[0]
     return _write_checked(p, "".join(lines[:s + 1] + _set_keys(lines[s + 1:end], keys) + lines[end:]), why)
+
+
+FLEET_AUTO_DEFAULTS = {
+    "auto_renew": False, "auto_renew_h": 24, "force_warn_min": 60, "force_renew_min": 30,
+    "auto_recover": False, "auto_recover_min": 3, "auto_recover_cool_min": 30,
+}
+FLEET_AUTO_BOOLS = ("auto_renew", "auto_recover")
+FLEET_AUTO_NUMS = (
+    ("auto_renew_h", 1, 72, "温和自动续租窗口（小时）"),
+    ("force_warn_min", 0, 360, "临期强续预警（分钟）"),
+    ("force_renew_min", 0, 180, "临期强续门槛（分钟）"),
+    ("auto_recover_min", 1, 60, "自动拉起连续失联门槛（分钟）"),
+    ("auto_recover_cool_min", 5, 240, "自动拉起核对冷却（分钟）"),
+)
+FLEET_AUTO_KEYS = (*FLEET_AUTO_BOOLS, *(k for k, *_ in FLEET_AUTO_NUMS))
+
+
+@_hosts_edit
+def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) -> dict:
+    """原子更新主机清单 [fleet] 段的自动续租与异常停机自动拉起配置（唯一实现，#323）：
+    - 走 HOSTS_LOCK，保留全部注释、其他配置段与 [fleet] 下其余键；
+    - 已有键原地替换、缺键插到 [fleet] 块顶层、缺 [fleet] 段安全追加；
+    - 严格校验类型、范围与 force_renew_min <= force_warn_min，非法值抛 ConfigError。"""
+    if not isinstance(vals, dict) or not vals:
+        raise ConfigError("没有要修改的自动运维设置")
+    bad = [k for k in vals if k not in FLEET_AUTO_KEYS]
+    if bad:
+        raise ConfigError(f"不认识的自动运维设置项：{'、'.join(str(x) for x in bad)}")
+    clean: dict = {}
+    for bk in FLEET_AUTO_BOOLS:
+        if bk in vals:
+            v = vals[bk]
+            if not isinstance(v, bool):
+                raise ConfigError(f"{bk} 要是布尔值（true 或 false）")
+            clean[bk] = v
+    for k, lo, hi, label in FLEET_AUTO_NUMS:
+        if k in vals:
+            v = vals[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ConfigError(f"{label}（{k}）要是 {lo}–{hi} 之间的数字")
+            if not lo <= v <= hi:
+                raise ConfigError(f"{label}（{k}）要在 {lo}–{hi} 之间，当前为 {v}")
+            clean[k] = int(v) if isinstance(v, float) and v.is_integer() else v
+    p = hosts_file()
+    raw = _read_toml(p) if p.exists() else {}
+    cur = {**FLEET_AUTO_DEFAULTS, **{k: v for k, v in (raw.get("fleet") or {}).items() if k in FLEET_AUTO_KEYS}}
+    merged = {**cur, **clean}
+    if merged["force_renew_min"] > merged["force_warn_min"]:
+        raise ConfigError(f"临期强续门槛（{merged['force_renew_min']} 分钟）不能大于临期强续预警（{merged['force_warn_min']} 分钟）")
+    lines = p.read_text().splitlines(keepends=True) if p.exists() else []
+    b = _blocks(lines, "[fleet]")
+    if b:
+        s, end, _ = b[0]
+        new_lines = lines[:s + 1] + _set_keys(lines[s + 1:end], clean, p) + lines[end:]
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        sep = ["\n"] if lines and lines[-1].strip() else []
+        new_lines = lines + sep + ["[fleet]\n"] + _set_keys([], clean, p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    msg = why or (f"{by} 修改自动运维设置" if by else "修改自动运维设置")
+    _write_checked(p, "".join(new_lines), msg, ev={"who": by} if by else None)
+    return merged
 
 
 @_hosts_edit

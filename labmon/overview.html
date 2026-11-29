@@ -319,6 +319,12 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .pop-w { color: var(--warn); margin-top: 4px; }
 .pop-ck { display: block; margin-top: 6px; }
 @media (min-width: 861px) { .pop:has(> .pform) { width: min(560px, calc(100vw - 32px)); max-width: none; } }   /* 人员设置（镜像、启动命令）：宽一些，输入框不截断（#15）；窄屏照常贴底 */
+@media (min-width: 861px) { .pop:has(> .auto-form) { width: min(440px, calc(100vw - 32px)); max-width: none; } }   /* 自动运维设置（#323）：分组紧凑表单，宽屏两列不截断 */
+.auto-form { display: flex; flex-direction: column; gap: 10px; }
+.ac-grp { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: color-mix(in srgb, var(--bg) 45%, var(--card)); }
+.ac-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ac-grid { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.ac-grid .gd-in { width: 100%; }
 /* 平台操作确认的分层（#14，riskSay、riskNeed、riskMore）：一句结论 → 要勾才动的风险（琥珀框）→ 折起来的细节 */
 .rk-say { font-size: 13px; }
 .rk-need { margin-top: 8px; padding: 6px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));

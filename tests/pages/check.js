@@ -4468,4 +4468,55 @@ t("overview", "#321 异常停机自动拉起单台「不自动拉起」徽标/�
   has(hHostA, ">不自动拉起</button>", "自用主机页概况条应显示「不自动拉起」按钮");
 });
 
+t("overview", "#323 管理员「自动设置」入口、弹窗分组校验与普通用户不可见", () => {
+  const OV_AC = structuredClone(OV);
+  OV_AC.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
+  OV_AC.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
+  OV_AC.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
+
+  // 1. 管理员+ops：首页顶栏与组内操作区均可见「自动设置」按钮；默认关闭且未登录时不弹 #sessbar
+  const OA = ovCtx(OV_AC, RR, "#/");
+  run(OA, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+  const topHome = el(OA, "top").innerHTML;
+  clean(topHome, "home topbar autoCfgPop");
+  has(topHome, 'id="auto-cfg-home"', "管理员首页顶栏应显示「自动设置」按钮");
+  has(topHome, "自动设置", "首页顶栏按钮文案应为自动设置");
+  ok(!el(OA, "view").innerHTML.includes('id="sessbar"'), "自动续租与自动拉起均关闭且未登录时首页不应显示补登条");
+
+  const hFleet = page(OA, "#/fleet");
+  clean(hFleet, "fleet autoCfgPop");
+  has(hFleet, 'id="auto-cfg-fleet"', "组内服务器操作区应显示「自动设置」按钮");
+
+  // 打开弹窗：两组设置完整展示，默认无改动时保存禁用；force_renew_min > force_warn_min 校验拦截
+  run(OA, 'fopAct("auto-cfg", {ids: ["fleet"]})');
+  const popHtml = el(OA, "view").innerHTML;
+  clean(popHtml, "autoCfgPop dialog");
+  has(popHtml, "自动续租（空闲温和 + 临期强续）", "弹窗应包含自动续租分组");
+  has(popHtml, "平台异常停机自动拉起", "弹窗应包含平台异常停机自动拉起分组");
+  has(popHtml, "默认关闭，保存后立即热生效，无需重启看板服务", "弹窗应说明默认关闭且热生效");
+  has(popHtml, 'data-acsw="auto_renew"', "弹窗应包含 auto_renew 开关");
+  has(popHtml, 'data-acsw="auto_recover"', "弹窗应包含 auto_recover 开关");
+  ok(run(OA, "autoPayload() === null"), "未修改任何配置时保存 payload 应为空");
+  run(OA, 'POP.draft.force_warn_min = 20; POP.draft.force_renew_min = 30;');
+  ok(run(OA, 'autoCheck().errs.some(e => e.includes("临期强续门槛不能大于临期强续预警"))'), "强续门槛大于预警时应报错");
+  ok(run(OA, "autoPayload() === null"), "强续门槛大于预警时不应允许保存");
+  run(OA, 'POP.draft.auto_renew = true; POP.draft.force_warn_min = 60; POP.draft.force_renew_min = 30;');
+  ok(run(OA, "autoPayload()?.auto_renew === true"), "修正为合法改动后应产出保存 payload");
+
+  // 模拟保存后热生效：OPS 更新且跳回首页，未登录平台立即出现补登条
+  run(OA, 'OPS = {...fops(), t: D.generated + 10, auto_renew: {...fops().auto_renew, enabled: true}}; popClose();');
+  const hHomeAfter = page(OA, "#/");
+  has(hHomeAfter, 'class="lanbar bad" id="sessbar"', "开启自动续租后首页应立即显示平台补登提示条");
+
+  // 2. 普通用户与无 ops 管理员：完全不可见「自动设置」按钮
+  run(OA, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
+  ok(!el(OA, "top").innerHTML.includes("auto-cfg-"), "普通用户首页顶栏不应看到自动设置按钮");
+  const hFleetUser = page(OA, "#/fleet");
+  ok(!hFleetUser.includes("auto-cfg-"), "普通用户组内页不应看到自动设置按钮");
+  run(OA, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+  ok(!el(OA, "top").innerHTML.includes("auto-cfg-"), "无 ops 权限管理员首页顶栏不应看到自动设置按钮");
+  ok(!page(OA, "#/fleet").includes("auto-cfg-"), "无 ops 权限管理员组内页不应看到自动设置按钮");
+});
+
+
 Promise.all(PEND).then(() => process.stdout.write(JSON.stringify(R)));
