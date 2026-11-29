@@ -286,8 +286,8 @@
    实现：`worker.pure.list_path`、`worker.pure.same_list`（worker `matching_regs(by_file=True)`、看板 `users.same_list`、`collect.reg_queues`、`reg_projects`、`pool.locate` 共用）；worker 的 `qslug`、`reg_files`、`regs`、`registry`（`Worker.registry`、`worker add` 查状态目录、`fit` 找清单行都经它）；`reg_dirs`、`queue_state_conflict`（`worker add` 查状态目录有没有被别的登记用着）
 34. **清单的停法与 ROOT 内的停止请求文件**：清单的停法与 ROOT 内的停止请求文件（#237）
    实现：worker 的 `queue_stop_path`（HTTP 登记与搬移、本机 `workerctl.run_out` 和远端登记共用语法；远端另外检查实际路径）、`write_queue_stop`、`Worker.send_stop`
-35. **一条清单只归一台**：一条清单只归一台（`worker add` 搬来别的主机上比这次旧的登记、更晚的让给那边；两台都登记着时较旧的那台在较新的在用期间让路；搬走后原主机接管手上的到跑完；开跑前核登记还在；add 的查写比删与开跑的核归属到写 `current` 共用一把锁，#95）
-   实现：worker 的 `main` 的 add、`Worker.registry`（`peer_regs` 由 `peers` 读、`yielded`）、`Worker.adopt_left`（上一个 worker 的状态 `Worker.load_prev`，升级时等旧 worker 退出后再读）、`Worker.start`；锁 `reg_lock`；旧名登记搬回来换了文件名时在跑的改记到新名下 `Worker.rekey`
+35. **一条清单只归一台**：一条清单只归一台（`worker add` 搬来别的主机上比这次旧的登记、更晚的让给那边；两台都登记着时较旧的那台在较新的在用期间让路；搬走或摘除后原主机接管手上的到跑完，状态目录/current 被删但本机 `labmon-job:<名>` 进程仍存活时亦经 `adopt_left` 兜底接管且收尾不重建已删目录，#310；开跑前核登记还在；add 的查写比删与开跑的核归属到写 `current` 共用一把锁，#95）
+   实现：worker 的 `main` 的 add、`Worker.registry`（`peer_regs` 由 `peers` 读、`yielded`）、`Worker.adopt_left` / `Worker.adopt` / `Worker.finish`（上一个 worker 的状态 `Worker.load_prev`，升级时等旧 worker 退出后再读；状态目录已删时 `state_gone` 安全收尾）、`Worker.start`；锁 `reg_lock`；旧名登记搬回来换了文件名时在跑的改记到新名下 `Worker.rekey`
 36. **清单登记的全局视图**：清单登记的全局视图（各主机目录下登记了哪些清单：在用的、算力池里待放的、已归还的、主机清单里没有的；项目「管理」抽屉的主机与队列）
    实现：全局快照的 `regs`：`overview._regs`（在用主机取状态里的 `queues`；别的读登记文件：每个 worker_home 挑一台在用主机（`config.home_host`，与代办同一台），`overview.fetch` 里的 `_reg_cmd` 读回原文、`_parse_regs` 拆。worker 在服务器上读、看板不 import 它，所以读登记文件有这两份，字段只取 `REG_KEYS`）；页面上 `projRegSec`（每台主机一行，逐条只读的 `regRow` 折起来，项目页已收起的不列：`regQuiet` 按项目快照的 `quiet`）、按状态计数 `regTally`，条与数 `tallyBar`、`tallyHtml`（配色与图例同一份 `REG_ST`）（overview_js/project.js）
 37. **项目配置的摘要与页面上改项目的 monitor.toml；计划项的进度**：项目配置的摘要与页面上改项目的 monitor.toml（项目「管理」抽屉的「项目配置」：能改哪些项与取值范围、缺省（页面的档位、当场校验与 `load` 补缺省同一张表）、只改相关行、`load` 整套校验、挪计划项钉颜色、换色、里程碑整组换、自动组排了顺序写成 `[[groups]]`（#150）、出错的那一项 `field`，#122、#133）；计划项的进度（项目摘要的 `groups`、`ungrouped`）

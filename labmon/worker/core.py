@@ -586,8 +586,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.event("end", "单元结束 %s（%s，%.0f 分钟）" % (name, j["project"], mins), name=name, project=j["project"])
         else:
             q = j["q"]
+            state_ok = not j.get("state_gone") and os.path.isdir(q["state"])
             rcf = os.path.join(q["state"], name + ".rc")
-            rc = _C.read(rcf)
+            rc = _C.read(rcf) if state_ok else None
             oom = _M.oom_of(j, rc) if rc != "0" and not j.get("stopping") else None   # 停下的、作废的不认
             sq = self.squeezed_by(j, oom)
             if sq:
@@ -597,31 +598,43 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 gs = None
             if j.get("void") and not j.get("gang"):   # 独占被打扰作废的：重新排队（事件在作废时已记）；成组的记失败（下面）
                 requeue = True
-                self.qlog(q, "作废 %s（%s），重新排队" % (name, j["void"]))
+                if state_ok:
+                    self.qlog(q, "作废 %s（%s），重新排队" % (name, j["void"]))
             elif sq and self.squeezed[name] <= _C.SQUEEZE_MAX:   # 被对方挤掉的：不记失败，重新排队
                 requeue, j["squeeze"] = True, sq
                 self.note_stop(j, sq, "squeeze")
-                self.qlog(q, "被挤掉 %s（%s，退出码 %s），重新排队（第 %d 次）" % (name, sq, rc or "未知", self.squeezed[name]))
+                if state_ok:
+                    self.qlog(q, "被挤掉 %s（%s，退出码 %s），重新排队（第 %d 次）" % (name, sq, rc or "未知", self.squeezed[name]))
                 self.event("squeeze", "被对方挤掉：%s（%s），重新排队（第 %d 次）" % (name, sq, self.squeezed[name]),
                            name=name, project=j["project"], why=sq)
             elif gs and gs["kind"] != "fail":     # 跟着同组的停下重排的（事件在 gang_stop 时已记）
                 requeue = True
                 self.note_stop(j, gs["why"], "gang")
-                self.qlog(q, "停下 %s（成组：%s，退出码 %s），重新排队" % (name, gs["why"], rc or "未知"))
+                if state_ok:
+                    self.qlog(q, "停下 %s（成组：%s，退出码 %s），重新排队" % (name, gs["why"], rc or "未知"))
             elif j.get("stopping") and not gs and not j.get("void"):   # 暂停时停下的：重新排队，恢复后重跑（续跑由项目自己负责）
                 requeue = True
-                self.qlog(q, "停下 %s（暂停，退出码 %s），恢复后重跑" % (name, rc or "未知"))
+                if state_ok:
+                    self.qlog(q, "停下 %s（暂停，退出码 %s），恢复后重跑" % (name, rc or "未知"))
                 self.event("stop", "已停下 %s，恢复后重跑" % name, name=name, project=j["project"])
             elif rc == "0" and not gs and not j.get("void"):
-                open(os.path.join(q["state"], name + ".done"), "w").close()
+                if state_ok:
+                    open(os.path.join(q["state"], name + ".done"), "w").close()
                 self.publish(j)
                 shutil.rmtree(_Q.scratch_dir(j["project"], name), ignore_errors=True)   # 失败的留着查
                 (self.wdisk if self.is_standalone() and self.wdisk else self.ldisk).hint(os.path.dirname(_Q.scratch_dir(j["project"], name)))      # 本地盘上这个项目的单格临时少了一份
-                self.qlog(q, "完成 %s（%d 分钟）" % (name, int(mins)))
+                if state_ok:
+                    self.qlog(q, "完成 %s（%d 分钟）" % (name, int(mins)))
                 self.event("done", "完成 %s（%d 分钟）" % (name, int(mins)), name=name, project=j["project"])
+            elif not state_ok and not gs and not j.get("void") and not sq and not oom:
+                # 状态目录已被删除（孤儿接管或运行中途被删）：写不了 .rc 无法得知退出码，不重建已删目录、不误记失败，正常释放记账并记录结束（#310）
+                shutil.rmtree(_Q.scratch_dir(j["project"], name), ignore_errors=True)
+                (self.wdisk if self.is_standalone() and self.wdisk else self.ldisk).hint(os.path.dirname(_Q.scratch_dir(j["project"], name)))
+                self.event("end", "结束 %s（状态目录已删除，退出码未知，%d 分钟）" % (name, int(mins)), name=name, project=j["project"])
             else:
                 failed = True
-                open(os.path.join(q["state"], name + ".failed"), "w").close()
+                if state_ok:
+                    open(os.path.join(q["state"], name + ".failed"), "w").close()
                 log = "见 %s/%s.log" % (os.path.relpath(q["logs"], q["root"]), name)
                 if gs:                            # 同组的失败了，按停法停下
                     why = "%s，已按停法停下（退出码 %s），%s" % (gs["why"], rc or "未知", log)
@@ -630,13 +643,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 else:
                     why = "退出码 %s，%s" % (rc or "未知：进程被终止", log) \
                         + ("；%s，已重排 %d 次，不再重排" % (sq, _C.SQUEEZE_MAX) if sq else "；%s，同类下次估计抬高" % _C.OOM_SAY[oom] if oom else "")
-                self.qlog(q, "失败 %s（%s）" % (name, why))
+                if state_ok:
+                    self.qlog(q, "失败 %s（%s）" % (name, why))
                 self.event("failed", "失败 %s（%s）" % (name, why), name=name, project=j["project"])
             if j.get("gang"):                     # 同伴按它跟着停或接着跑
                 self.gang_end(j, "stop" if requeue else "fail" if failed else "done")
-            if os.path.exists(rcf):
-                os.remove(rcf)
-            _Q.drop_current(q["state"], name, j["pid"])
+            if state_ok:
+                if os.path.exists(rcf):
+                    os.remove(rcf)
+                _Q.drop_current(q["state"], name, j["pid"])
         # 记失败而进程退出码为 0 的（成组的跟着同伴停下、被作废）记 null：各处只认 "0" 为跑成功（#180）；被对方挤掉的不算 OOM
         with _C.flock(self.p.usage):
             _C.append_jsonl(self.p.usage, self.usage_rec(j, None if failed and rc == "0" else rc, None if sq else oom, requeue))   # 下一轮 reload_hist 读回来（各主机的记录都在共享盘上）
@@ -719,14 +734,21 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.gang_known = {((p, gn), (p, n)): (h, t) for p, gn, n, h, t in (k for k in g.get("known") or [] if isinstance(k, list) and len(k) == 5)
                            if _C.time.time() - (t or 0) <= _C.GANG_LATE_S}
 
-    def adopt(self, q, cur):
+    def adopt(self, q, cur, state_gone=False):
         """接管上一个 worker 留下的一个任务（current 的一行 cur，read_current；并行清单逐行调，#147；别的主机放行的不接管，requests 先过 run_elsewhere）：
-        还在跑的继续盯；跑完了的按 .rc 记账；进程没了又没有 .rc 的（服务器重启）重跑。"""
+        还在跑的继续盯；跑完了的按 .rc 记账；进程没了又没有 .rc 的（服务器重启）重跑。
+        state_gone 为真或状态目录已不存在时，不写 lock、不重建已删状态目录，收尾时安全跳过状态目录写盘（#310）。"""
         name, pid, t0, who = cur
         local = not who or who == self.host       # 别的主机放的（那台已归还，run_elsewhere 才放过来）：PID 是另一个容器的，这里同号的进程不是它
         old = self.prev.get((q["root"], q["jobs"], name, pid), {})
-        cmd = _Q.job_cmd(q, name) or ""
+        cmd = _Q.job_cmd(q, name) or old.get("cmd") or ""
         jh = _Q.hints(cmd)
+        if not cmd:                               # 清单与 old["cmd"] 都缺失时从上一份状态兜底资源提示，避免记账与绑核恢复丢字段
+            if old.get("gpus") == []:
+                jh["ngpu"] = 0
+            for fk in ("vram", "cpus", "est_min", "tag", "io", "gang", "gn"):
+                if old.get(fk) is not None and not jh.get(fk):
+                    jh[fk] = old[fk]
         gpus = old.get("gpus")
         if gpus is None:                          # 上一份状态里没有它（旧 worker 没写过状态）：从进程的 CUDA_VISIBLE_DEVICES 找回，只认此刻看得到的卡
             gtab = _M.gpu_table(mps_vram_gb=self._mps_vram_gb)
@@ -736,9 +758,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 gpus = [gtab[0]["uuid"]]          # macOS 无 /proc/<pid>/environ 且 MPS 下 CUDA_VISIBLE_DEVICES=""，单逻辑 MPS 卡按 ngpu>0 找回
         use = dict(old.get("use") or {})
         use.pop("sus_on", None)               # 接管时保留已确认的 sus_s，重建挂起观测基线，不把停机未观测时段计为挂起（#149）
+        gone = bool(state_gone or not os.path.isdir(q["state"]))
         job = dict(jh, name=name, cmd=cmd, kind="queue", pid=pid, t0=t0, q=q, project=q["project"], stop=q["stop"],
                    gpus=gpus, use=use, oom0=old.get("oom0"), fc0=old.get("fc0"), owner_gpu=old.get("owner_gpu"), io_sus=old.get("io_sus"),
                    cpu_fit=old.get("cpu_fit"), gang_with=old.get("gang_with"), gang_stop=old.get("gang_stop"))
+        if gone:
+            job["state_gone"] = True
         job["excl"] = old.get("excl", job["excl"])
         if job["gang_stop"] and job["gang_stop"].get("sent"):   # 停止请求已发：收尾照原重排规则记
             job["stopping"] = True
@@ -757,14 +782,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         pass
             self.active.add(q["key"])
             self.par_note(q["key"], _C.time.time())  # 重启接管：上一个 worker 同时跑着的行数算达到过的，跑完补回不等间隔（#176）
-            _C.write(os.path.join(q["state"], "lock"), str(os.getpid()))   # lock 改指本进程，看板才认得队列还在
-            self.wlog("接管运行中的 %s（PID %d）" % (name, pid))
-        elif os.path.exists(os.path.join(q["state"], name + ".rc")):
+            if not gone:
+                _C.write(os.path.join(q["state"], "lock"), str(os.getpid()))   # lock 改指本进程，看板才认得队列还在
+            self.wlog("接管运行中的 %s（PID %d%s）" % (name, pid, "，状态目录已删除" if gone else ""))
+        elif not gone and os.path.exists(os.path.join(q["state"], name + ".rc")):
             self.running[k] = job
             self.finish(k)
-        elif local and _C.alive(pid, ("gpu_queue",)) or _C.alive(_C.read_pid(os.path.join(q["state"], "lock")), ("gpu_queue",)):
+        elif local and _C.alive(pid, ("gpu_queue",)) or (not gone and _C.alive(_C.read_pid(os.path.join(q["state"], "lock")), ("gpu_queue",))):
             pass                                  # 旧 gpu_queue.sh 还在管这条队列
-        else:
+        elif not gone:
             _Q.drop_current(q["state"], name, pid)
             if job.get("gang"):                   # 同伴按它停下重排
                 self.gang_end(job, "stop")
@@ -794,9 +820,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     self.active.add(q["key"])
 
     def adopt_left(self, queues):
-        """登记已搬走（worker add 到别的主机，#95）、上一个 worker 手上还在跑的任务：照样接管、盯到跑完收尾（.done、用量记录），
+        """登记已搬走（worker add 到别的主机，#95）或已摘除、上一个 worker 手上还在跑的任务：照样接管、盯到跑完收尾（.done、用量记录），
         登记着它的那台这期间按 current 里放行的主机等它（run_elsewhere）；进程没了的照旧记中断，由登记着它的那台重跑。
-        只认 current 还是上一份状态里的那个任务（名称与 PID 对得上、是这台放的）：那台已经接着跑了的不动。第一轮在接管登记着的队列之前调。"""
+        只认 current 还是上一份状态里的那个任务（名称与 PID 对得上、是这台放的）：那台已经接着跑了的不动。
+        若队列已被摘除且状态目录或 current 已删除，但本机该 PID 仍存活且命令行精确匹配 `"labmon-job:" + name`，
+        仍将其接管纳入 self.running 继续记账与监控（标记 state_gone），避免沦为匿名外部进程导致超卖与限流（#310）；
+        进程已死且无 current 时不误接管也不误报中断。第一轮在接管登记着的队列之前调。"""
         mine = {(os.path.normpath(q["root"]), q["jobs"]) for q in queues}
         for j in list(self.prev.values()):
             root, jobs = j.get("root"), j.get("queue")
@@ -804,9 +833,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 continue
             q = _Q.load_queue({"_slug": _Q.qslug(root, jobs), "root": root, "jobs": jobs, "project": j["project"], "stop": j.get("stop")})
             _Q.list_jobs(q)                          # 并行数（q["par"]）：key 照它定
+            matched = False
             for cur in _Q.read_current(q["state"]):
                 if cur[:2] == (j["name"], j["pid"]) and cur[3] in (None, self.host):
                     self.adopt(q, cur)
+                    matched = True
+            if not matched:
+                name, pid = j.get("name"), j.get("pid")
+                if name and pid and not any(r.get("name") == name and r.get("pid") == pid for r in self.running.values()):
+                    if _C.alive(pid, ("labmon-job:" + name,)):
+                        t0 = j.get("t0") if isinstance(j.get("t0"), (int, float)) else _C.time.time()
+                        self.adopt(q, (name, pid, t0, self.host), state_gone=not os.path.isdir(q["state"]))
 
     # ---- 单元申请 ----
     def slot_reqs(self):

@@ -10953,5 +10953,104 @@ class HistResetTest(UnitBase):
         self.assertEqual((got[0]["project"], got[0]["tag"], got[0]["name"]), ("pa", "heavy", "train"))
 
 
+class TestAdoptOrphanStateGone(UnitBase):
+    """Issue #310：队列摘除且状态目录被删后，worker 重启经 adopt_left 兜底接管存活任务且安全收尾。"""
+
+    def _run_orphan_setup(self, cmd="sleep 30  # gpus=0 cpus=2 ram=2"):
+        q, = self.hosts.queues({"s": ["j1|" + cmd]}, "pa")
+        self.hosts.register("t", "s", "pa")
+        self.w.tick(self.w.registry(), True)
+        self.assertEqual(len(self.w.running), 1)
+        j = next(iter(self.w.running.values()))
+        # 摘除登记并删除状态目录（含 current）
+        for f in Path(self.w.p.queues).glob("*.json"):
+            f.unlink()
+        shutil.rmtree(q["state"])
+        self.assertFalse(os.path.exists(q["state"]))
+        return q, j
+
+    def test_adopt_left_state_gone_and_safe_finish(self):
+        q, j = self._run_orphan_setup()
+        pid = j["pid"]
+        try:
+            # 模拟 worker 重启：新 Worker 实例从 status.json 读回 prev，经 adopt_left 接管
+            w2 = self.hosts.worker("t")
+            w2.tick(w2.registry(), True)
+            self.assertEqual(len(w2.running), 1)
+            rj = next(iter(w2.running.values()))
+            self.assertEqual(rj["name"], "j1")
+            self.assertEqual(rj["pid"], pid)
+            self.assertTrue(rj.get("state_gone"))
+            # 接管时绝不重建已被删除的状态目录
+            self.assertFalse(os.path.exists(q["state"]))
+
+            # 模拟该任务绑定了 cpu_aff，验证收尾正常释放
+            rk = rj["key"]
+            w2.cpu_aff[rk] = [0, 1]
+
+            # 结束进程并进入下一轮收尾
+            os.killpg(pid, signal.SIGKILL)
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+            w2.tick(w2.registry(), False)
+
+            self.assertEqual(w2.running, {})
+            self.assertNotIn(rk, w2.cpu_aff)
+            # 收尾时绝不重建已被删除的状态目录，也不写 .done/.failed/current
+            self.assertFalse(os.path.exists(q["state"]))
+            log_txt = Path(w2.p.log).read_text()
+            self.assertIn("接管运行中的 j1", log_txt)
+            self.assertIn("状态目录已删除", log_txt)
+            evs = [json.loads(l) for l in Path(w2.p.events).read_text().splitlines() if l.strip()]
+            self.assertTrue(any(e.get("kind") == "end" and e.get("name") == "j1" for e in evs))
+            self.assertFalse(any(e.get("kind") == "failed" and e.get("name") == "j1" for e in evs))
+            usage = [json.loads(l) for l in Path(w2.p.usage).read_text().splitlines() if l.strip()]
+            self.assertTrue(any(u.get("name") == "j1" and u.get("project") == "pa" for u in usage))
+        finally:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+
+    def test_adopt_left_dead_pid_without_current_not_adopted_or_interrupted(self):
+        q, j = self._run_orphan_setup()
+        pid = j["pid"]
+        os.killpg(pid, signal.SIGKILL)
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        w2 = self.hosts.worker("t")
+        w2.tick(w2.registry(), True)
+        self.assertEqual(w2.running, {})
+        self.assertFalse(os.path.exists(q["state"]))
+        evs = [json.loads(l) for l in Path(w2.p.events).read_text().splitlines() if l.strip()]
+        self.assertFalse(any(e.get("kind") == "interrupt" and e.get("name") == "j1" for e in evs))
+
+    def test_adopt_left_skips_mismatched_cmdline_pid(self):
+        # PID 存活但命令行不是 "labmon-job:<name>"（例如已搬走且本机 PID 被复用），不误接管
+        q, j = self._run_orphan_setup()
+        pid = j["pid"]
+        os.killpg(pid, signal.SIGKILL)
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        # 把 prev 里的 pid 改成当前测试进程（存活但命令行不含 labmon-job:j1）
+        st = json.loads(Path(self.w.p.status).read_text())
+        st["running"][0]["pid"] = os.getpid()
+        Path(self.w.p.status).write_text(json.dumps(st, ensure_ascii=False))
+        w2 = self.hosts.worker("t")
+        w2.tick(w2.registry(), True)
+        self.assertEqual(w2.running, {})
+        self.assertFalse(os.path.exists(q["state"]))
+
+
 if __name__ == "__main__":
     unittest.main()
