@@ -96,6 +96,9 @@ async function fopAct(act, body) {
     else if (act === "skiprenew") {
       OPS = await fleetPost("skip_renew", {id: body.ids[0], skip: body.kind === "1"});
     }
+    else if (act === "skiprecover") {
+      OPS = await fleetPost("skip_recover", {id: body.ids[0], skip: body.kind === "1"});
+    }
     else if (act === "renewone") popToggle("renew", body.ids[0]);
     else if (act === "renew1") { await dismissDone(); await startOp("renew", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
     else if (act === "rpop") popToggle(body.kind, body.ids[0]);          // 主机页的预备续租、取消预备
@@ -221,6 +224,16 @@ function skipRenewBtn(x) {
   if (!ar?.enabled && !sk) return "";
   const dis = fops().op?.active ? "disabled" : "";
   return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与本期自动续租（含临期强续保卡）" : "标记本期不自动续租（绑定当前到期时刻，换期自动清除）")}>${sk ? "恢复自动续租" : "本期不续"}</button>`;
+}
+// 单台「不自动拉起」豁免（#321）：卡片、详情抽屉、主机页共用
+const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
+const skipRecoverBadge = x => { const r = skipRecoverInfo(x); return r ? `<span class="badge b-warn" ${tip(`已设「不自动拉起」（平台异常停机时不自动重新开机${r.by ? "，由 " + r.by + " 设置" : ""}）`)}>不自动拉起</span>` : ""; };
+function skipRecoverBtn(x) {
+  if (!canOps() || !x || x.off) return "";
+  const sk = skipRecoverInfo(x), rec = fops().auto_recover;
+  if (!rec?.enabled && !sk) return "";
+  const dis = fops().op?.active ? "disabled" : "";
+  return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprecover" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与平台异常停机自动拉起" : "标记这台不参与平台异常停机自动拉起（直到人工恢复）")}>${sk ? "恢复自动拉起" : "不自动拉起"}</button>`;
 }
 function syncPop(btn) {
   const open = popIs("sync", "");

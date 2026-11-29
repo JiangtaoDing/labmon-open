@@ -23,6 +23,7 @@ EVENT_KINDS = {
     "op_start": ("开始", "mute", "op"), "op_done": ("完成", "ok", "op"), "op_fail": ("停下", "bad", "op"), "login": ("登录", "mute", "op"),
     "renew": ("续租", "warn", "op"), "fleet_renew": ("续租", "ok", "op"), "fleet_off": ("关机", "warn", "op"), "fleet_boot": ("开机", "ok", "op"),
     "auto_renew": ("自动续租", "ok", "op"), "auto_force_renew": ("临期强续", "warn", "op"),
+    "auto_recover": ("自动拉起", "warn", "op"),
     "boot": ("开机参数", "mute", "op"),
     "config": ("改配置", "warn", "config"), "project": ("项目", "warn", "config"), "lease": ("租期", "warn", "lease"), "disk": ("共享盘", "bad", "disk"),
     "disk_gate": ("磁盘闸门", "bad", "disk"),                            # 独立主机本地盘低水位/软配额闸门开关（#114）

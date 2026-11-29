@@ -58,12 +58,16 @@ PRE_RENEW_PROBE_S = 6 * 3600     # 开启自动续租且主机将在 6 小时内
 PRE_RENEW_MIN_GAP_S = 1800       # 提前预探距上次登录/探活至少隔 30 分钟
 SESSION_NOTIFY_DUE_S = 24 * 3600 # 存在临期（≤ 24h）主机且登录态掉线或快过期时节制推一次提醒
 LEASE_PERIOD_TOL_S = 600         # 同一租期期号 lease_end 的判定容差（秒，与 renew.py 的 kept 一致）
+RECOVER_DOWN_TOL_S = 60          # 同一次掉线事件 down_since 的判定容差（秒，#321）
+RECOVER_ERR_COOL_S = 300         # 核对平台遇临时网络/5xx 错误时的短冷却（秒），避免每分钟刷故障平台
+_ACTIVE_STATUS = frozenset({"running", "pending", "queued", "queueing", "waiting", "starting", "creating", "scheduling",
+                            "运行中", "排队中", "启动中", "调度中", "创建中"})
 SESS: dict = {"cli": None, "at": None, "user": None, "pending": None, "captcha_at": 0.0, "tried": False}   # pending：(tok, 取了验证码的会话)；读写都在 LOCK 里
 SYNC_STEPS = ["登录", "读作业列表", "核对各台", "补克隆配置", "读资源池与镜像", "汇总"]
 RENEW_EACH = ["停止旧作业", "提交新作业、等运行", "等 ssh、开保活"]
 TAIL_MINE = "等 ssh、拉起 worker"            # 自用主机续租的最后一步：保活由 worker 管
-KINDS = ("sync", "renew", "ka", "off", "swap", "move", "open")  # 页面组内面板里的操作；借来用（borrow）从这台的「借用」里发起，同样在后台跑、显示进度
-OP_NAMES = {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "borrow": "借来用"}
+KINDS = ("sync", "renew", "ka", "off", "swap", "move", "open")  # 页面组内面板里的操作；借来用（borrow）与自动拉起（recover）同样走 op.json 串行锁
+OP_NAMES = {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "borrow": "借来用", "recover": "自动拉起"}
 
 
 def boot() -> dict:
@@ -331,6 +335,8 @@ def steps_of(kind: str, cfg: dict, ids: list[str], person: str | None = None) ->
     tail = {i: TAIL_MINE if x.get("mine") or F.borrowed(x) else RENEW_EACH[-1] for i, x in sl.items()}
     if kind == "renew":
         return ["登录", "探测并核对"] + [f"{names[i]}：{n}" for i in ids for n in RENEW_EACH[:-1] + [tail[i]]]
+    if kind == "recover":
+        return ["登录", "校验克隆配置"] + [f"{names[i]}：{n}" for i in ids for n in (RENEW_EACH[1], tail[i])]
     if kind == "ka":
         return [f"{names[i]}：{tail[i]}" for i in ids]
     if kind == "borrow":
@@ -354,12 +360,12 @@ def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:
         return
     if any(i not in known for i in ids) or (not ids and kind != "open"):
         raise P.PlatformError(f"要选组内服务器里有的服务器：{ids}")
-    if kind not in ("borrow", "renew"):               # 借来在用的：关机、换人、换节点、开保活都会动到自己的 worker 与借用状态，先还；续租允许直接续并保持借用
+    if kind not in ("borrow", "renew", "recover"):    # 借来在用的：关机、换人、换节点、开保活都会动到自己的 worker 与借用状态，先还；续租与自动拉起允许保持借用
         lent = [s["id"] for s in cfg["servers"] if s["id"] in ids and F.borrowed(s)]
         if lent:
             raise P.PlatformError(f"{'、'.join(lent)} 正借来在用：先在它的「借用」里还掉（若已被平台停掉连不上，先点「与平台核对」，确认作业不在运行后会自动归还），再{OP_NAMES[kind]}")
-    if kind in ("off", "swap", "move", "open") and len(ids) > 1:
-        raise P.PlatformError("关机、换人、换节点、开机一次一台")
+    if kind in ("off", "swap", "move", "open", "recover") and len(ids) > 1:
+        raise P.PlatformError("关机、换人、换节点、开机与自动拉起一次一台")
     if kind == "open":
         if ids and ids[0] not in off:
             raise P.PlatformError(f"{ids[0]} 没关机：要换人用「换人」")
@@ -389,7 +395,7 @@ def start(kind: str, cfg: dict, code: str | None = None, ids: list[str] | None =
     """开始一次操作。code：新输的验证码（要登录），tok 是取它时给的标识（页面带；不带的照旧用最近取的那张）；
     不给 code 就沿用已登录的会话。ids：要动的服务器（关机、换人、开机一次一台）。
     开保活不碰平台，不用登录。换人、开新的的 kw：person（使用人）、pool（开新的的池）。"""
-    if kind not in (*KINDS, "borrow"):
+    if kind not in (*KINDS, "borrow", "recover"):
         raise P.PlatformError(f"没有这种操作：{kind}")
     if not LS.primary():                          # 备用的看板服务不做平台操作、不登录平台（#163；同一账号只保留一个登录）
         raise P.PlatformError(f"{OP_NAMES.get(kind, kind)}没做：{LS.text()}")
@@ -422,7 +428,7 @@ def start(kind: str, cfg: dict, code: str | None = None, ids: list[str] | None =
         spec_label = FB.spec_name(FB.pool_specs(pl), kw["spec"]) if pl else kw["spec"]
         what = f"{what} → {spec_label}"
 
-    fn = {"sync": run_sync, "renew": run_renew, "ka": run_ka, "off": run_swap, "swap": run_swap, "move": run_swap, "open": run_swap, "borrow": run_borrow}[kind]
+    fn = {"sync": run_sync, "renew": run_renew, "ka": run_ka, "off": run_swap, "swap": run_swap, "move": run_swap, "open": run_swap, "borrow": run_borrow, "recover": run_recover}[kind]
     if kind != "sync":
         kw["ids"] = ids
     if fn is run_swap:
@@ -509,6 +515,20 @@ def login(r: _Run, cli: P.Client, code: str | None, user: str, password) -> None
 
 def _running(j: dict) -> bool:
     return int(j.get("runningCount") or 0) >= 1
+
+
+def _job_active(j: dict) -> bool:
+    """平台上该作业是否仍处于运行中或排队/启动中（用于异常停机二次核对，#321）。"""
+    if _running(j):
+        return True
+    for k in ("pendingCount", "queueCount", "startingCount", "creatingCount"):
+        try:
+            if int(j.get(k) or 0) >= 1:
+                return True
+        except (TypeError, ValueError):
+            pass
+    st = str(j.get("status") or j.get("taskStatus") or "").strip().lower()
+    return st in _ACTIVE_STATUS
 
 
 SYNC_GRACE_S = 300               # 平台核对时刻允许早于 link_step 首次连不上时刻这么多秒（作业刚停用户就点核对、看板随后首次探失败）
@@ -767,9 +787,9 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
     old：停掉的那台（续租里就是它自己；开新的没有）；name：新作业的使用人（自用主机按主机名称叫）。"""
     again = "续租" if kind == "renew" else "开机"
     if x.get("up"):
-        if kind == "renew" and old.get("mine"):
+        if kind in ("renew", "recover") and old and old.get("mine"):
             what, fix = "worker", "点「继续」（只等 ssh、拉起 worker，不碰平台）"
-        elif kind == "renew" and F.borrowed(old):
+        elif kind in ("renew", "recover") and old and F.borrowed(old):
             what, fix = "worker", "等能连上后看板下一轮采集会自动拉起 worker（或手动 labmon worker start）"
         else:
             what, fix = "保活", "等能连上后在它的详情页点「开保活」"
@@ -917,6 +937,76 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
         steps = op().get("steps") or []
         r.fail(x, note)
         notify([f"续租停在「{steps[r.i]['name'] if r.i < len(steps) else '?'}」：{x}。{note}"])
+
+
+def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], password=P.password,
+                pace: float = 3, poll: float = 20, wait_s: float = 900, ssh_poll: float = 30, ssh_wait_s: float = 900,
+                probe=_probe, ssh_fn=None, forget_fn=None, start_worker=None, ovr=None, t: float | None = None,
+                down_since: int | None = None) -> None:
+    """后台线程：平台异常停机自动按 boot.json 克隆配置重新开机并善后（#321）。
+    严格复用 submit_job、mine_up、keepalive 唯一实现；任一步失败即熔断并推送紧急告警转人工，绝不重试。"""
+    ssh_fn = ssh_fn or F.ssh
+    forget_fn = forget_fn or F.forget
+    srv = {x["id"]: x for x in FB.slots(cfg)}
+    sid = ids[0]
+    s = srv[sid]
+    label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
+    r = _Run(pace)
+    try:
+        url, user = platform_conf(cfg)
+        login(r, cli, code, user, password)
+        c = (boot().get(sid) or {}).get("clone")
+        if not c or (c.get("taskName") != s["job"]) or not P.clone_port_ok(c, s["port"]):
+            raise P.PlatformError(f"{label} 的开机参数缺少有效克隆配置（作业名 {s['job']}，端口 22→{s['port']}）；什么都没动")
+        if s["pool"] not in cfg["private_pools"] and cfg.get("public_max") is not None:
+            r.human()
+            n = public_running(cli, cfg)
+            if n >= cfg["public_max"]:
+                raise P.PlatformError(f"公用池已开 {n} 台（全组上限 {cfg['public_max']}），再开 {s['job']} 会超；什么都没动")
+        r.step(f"{s['job']}（{s['pool']}，端口 22→{s['port']}）")
+        if s.get("mine"):
+            R.begin(sid)
+        r.human()
+        new = submit_job(r, cli, sid, c, s["job"], s["pool"], wait_s, poll)
+        t1 = time.time() if t is None else t
+        F.edit_state("boot.json", lambda b, s=s, new=new: b.setdefault(s["id"], {}).update(
+            holder=s["holder"], job=s["job"], job_id=new.get("id"), created=new.get("createTime"), clone=c,
+            clone_job=new.get("id"), src="自动拉起", t=round(t1)))
+        _clear_stopped(sid)
+        log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"),
+                     "msg": f"平台异常停机自动拉起：{label} 已重新提交，新作业 {_created(new)} 创建"}])
+        r.step(f"{_created(new)} 创建")
+        forget_fn(s)
+        from . import overview as O
+        if s.get("mine") or F.borrowed(s):
+            note = mine_up(s, ssh_fn, ssh_poll, ssh_wait_s, start_worker, ovr, lease_days=cfg.get("lease_days"))
+            O.clear_relaunch(sid)
+        else:
+            note = keepalive(s, cfg, ssh_fn, ssh_poll, ssh_wait_s)
+            probe(sid)
+            O.clear_relaunch(sid)
+        _srv(sid, ka=True)
+        _finish_recover_try(sid, down_since, ok=True, err=None, t=t1)
+        r.done(note)
+        ok_msg = f"平台异常停机自动拉起完成：{label}（{note}）"
+        notify([ok_msg])
+        if not s.get("mine"):
+            accts = _holder_accounts(s.get("holder"))
+            if accts:
+                notify([ok_msg], to=accts)
+    except Exception as x:  # noqa: BLE001 — 失败即熔断转人工，绝不重试
+        _finish_recover_try(sid, down_since, ok=False, err=str(x))
+        note = _note("recover", s, s["label"] if s.get("mine") else s["holder"],
+                     op().get("servers", {}).get(sid, {}))
+        steps = op().get("steps") or []
+        r.fail(x, note)
+        err_msg = f"紧急：{label} 异常停机自动拉起失败（本次掉线已熔断不再重试，请人工介入）：停在「{steps[r.i]['name'] if r.i < len(steps) else '?'}」：{x}。{note}"
+        log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": err_msg}])
+        notify([err_msg])
+        if not s.get("mine"):
+            accts = _holder_accounts(s.get("holder"))
+            if accts:
+                notify([err_msg], to=accts)
 
 
 def run_ka(cfg: dict, cli, code, ids: list[str], ssh_poll: float = 30, ssh_wait_s: float = 300,
@@ -1263,7 +1353,8 @@ def _fleet_low_load(smp: dict, cfg: dict) -> bool:
     if cr is not None and cq and cr / cq >= sh.get("cpu", 0.3):
         return False
     mr = smp.get("mem_anon") if smp.get("mem_anon") is not None else smp.get("mem_real")
-    ml = smp.get("mem_limit")
+    mem = smp.get("mem")
+    ml = (mem.get("limit") if isinstance(mem, dict) else None) or smp.get("mem_limit")
     if mr is not None and ml and mr / ml >= sh.get("mem", 0.3):
         return False
     return True
@@ -1582,8 +1673,214 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     return out
 
 
+# ---------- 平台异常停机自动核对并重新开机保卡（#321） ----------
+def auto_recover_state() -> dict:
+    st = load_json(F.state_file("auto_recover.json"), {})
+    return {"skip": dict(st.get("skip") or {}), "tried": dict(st.get("tried") or {}),
+            "cooldown": dict(st.get("cooldown") or {}), "warned": dict(st.get("warned") or {})}
+
+
+def _same_down(rec: dict | None, since: float | None) -> bool:
+    return bool(isinstance(rec, dict) and rec.get("since") and since and abs(float(rec["since"]) - float(since)) < RECOVER_DOWN_TOL_S)
+
+
+def _mark_recover_try(sid: str, since: int, now: float) -> None:
+    ts = round(now)
+    F.edit_state("auto_recover.json", lambda d: d.setdefault("tried", {}).__setitem__(
+        sid, {"since": since, "t": ts, "ok": None, "err": None}))
+
+
+def _finish_recover_try(sid: str, since: int | None, *, ok: bool, err: str | None, t: float | None = None) -> None:
+    now = round(time.time() if t is None else t)
+    def f(d):
+        tried = d.setdefault("tried", {})
+        prev = tried.get(sid) if isinstance(tried.get(sid), dict) else {}
+        tried[sid] = {"since": since if since is not None else prev.get("since"),
+                      "t": prev.get("t") or now, "done_t": now, "ok": ok, "err": err}
+    F.edit_state("auto_recover.json", f)
+
+
+def _clear_recover_host(sid: str) -> None:
+    """主机重新上线后清除本次掉线事件的熔断、告警与冷却记录，使下一次新掉线可重新触发。"""
+    def f(d):
+        changed = False
+        tr = (d.get("tried") or {}).get(sid)
+        if isinstance(tr, dict) and tr.get("ok") is not None:
+            d["tried"].pop(sid, None)
+            changed = True
+        for k in ("warned", "cooldown"):
+            if sid in (d.get(k) or {}):
+                d[k].pop(sid, None)
+                changed = True
+        return changed
+    F.edit_state("auto_recover.json", f)
+
+
+def set_skip_recover(sid: str, skip: bool, *, cfg: dict | None = None, hosts: list[dict] | None = None,
+                     account: str | None = None, t: float | None = None) -> dict:
+    """单台切换「不自动拉起」豁免（持久化在 auto_recover.json，直到人工恢复，#321）。"""
+    if not LS.primary():
+        raise P.PlatformError(f"设置不自动拉起没做：{LS.text()}")
+    cfg = cfg if cfg is not None else F.conf()
+    if not cfg:
+        raise P.PlatformError("主机清单里没有 [fleet] 段")
+    slots, _, _ = _active_slots(cfg, hosts)
+    s = next((x for x in slots if x["id"] == sid), None)
+    if s is None:
+        raise P.PlatformError(f"找不到在用的服务器 {sid}")
+    now = round(time.time() if t is None else t)
+    def f(d):
+        sk = d.setdefault("skip", {})
+        if skip:
+            sk[sid] = {"by": account, "t": now}
+        else:
+            sk.pop(sid, None)
+    F.edit_state("auto_recover.json", f)
+    label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
+    msg = f"{label} {'已设「不自动拉起」（异常停机时不再自动重新开机）' if skip else '已取消「不自动拉起」，恢复参与异常停机自动拉起'}"
+    log_events([{"kind": "auto_recover", "host": sid, "who": account or s.get("holder"), "msg": msg}])
+    return view(cfg)
+
+
+def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict]) -> tuple[bool, int, float | None]:
+    """返回一台受管主机的 (是否在线, 连续失败次数 fails, 本次掉线首次失败时刻 since)。复用 health.link_step 写入的状态。"""
+    sid = s["id"]
+    worker_side = bool(s.get("mine") or F.borrowed(s))
+    e = hosts_by_id.get(sid) if worker_side else None
+    if e and isinstance(e.get("health"), dict):
+        hl = e["health"]
+        st = hl.get("state")
+        if st in ("lan", "renew"):
+            return False, 0, None
+        if st == "ok":
+            return True, 0, None
+        return False, int(hl.get("fails") or 0), hl.get("since")
+    if s.get("mine"):
+        return False, 0, None
+    fst = fleet_sts.get(sid) or {}
+    fails = int(fst.get("fails") or 0)
+    if fails == 0 and not fst.get("down") and (fst.get("sample") or fst.get("last")):
+        return True, 0, None
+    return False, fails, fst.get("since")
+
+
+def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
+                      start_fn=None, notify_fn=None) -> list[str]:
+    """平台异常停机自动核对并重新开机保卡（#321，默认关闭）：
+    - 仅主租约节点、开启 [fleet] auto_recover、无在途平台操作、服务未准备重启时执行；
+    - 仅对未关机（非 off）、未设单台「不自动拉起」豁免且 boot.json 存有有效克隆配置的主机生效；
+    - 触发条件：SSH 连续失联满门槛（fails >= 2 且持续 >= auto_recover_min 分钟，排除单次瞬断）；
+    - 登录态失效绝不尝试登录/不填验证码，按掉线事件去重推紧急告警附补登指引；
+    - 登录态有效时只读查 1 次平台作业列表：仍在运行/排队中则加 30 分钟冷却不动平台；确认已停机则走唯一 submit_job 流程拉起；
+    - 同一次掉线事件最多自动尝试开机 1 次，失败即熔断转人工绝不重试，主机恢复在线后自动解锁下一轮。"""
+    if not LS.primary():
+        return []
+    cfg = cfg if cfg is not None else F.conf()
+    if not cfg or not cfg.get("auto_recover"):
+        return []
+    if op().get("active") or DP.restarting():
+        return []
+    now = time.time() if t is None else t
+    down_s = float(cfg.get("auto_recover_min", 3)) * 60
+    cool_s = float(cfg.get("auto_recover_cool_min", 30)) * 60
+    slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
+    ar = auto_recover_state()
+    boots = boot()
+    sess = session(now)
+    logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
+    cli = SESS.get("cli") if logged_in else None
+    out: list[str] = []
+    push_to = notify_fn or notify
+
+    def _alert_holder_and_admin(s: dict, msg: str) -> None:
+        out.append(msg)
+        if not s.get("mine"):
+            accts = _holder_accounts(s.get("holder"))
+            if accts:
+                push_to([msg], to=accts)
+
+    def _warn_auth_lost(s: dict, since: float, why: str | None = None) -> None:
+        sid = s["id"]
+        label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
+        prev = ar["warned"].get(sid)
+        if _same_down(prev, since) and (prev or {}).get("kind") == "auth_lost":
+            return
+        F.edit_state("auto_recover.json", lambda d, sid=sid, since=round(since): d.setdefault("warned", {}).__setitem__(
+            sid, {"since": since, "kind": "auth_lost", "t": round(now)}))
+        ar["warned"][sid] = {"since": round(since), "kind": "auth_lost", "t": round(now)}
+        tail = f"（{why}）" if why else ""
+        msg = f"紧急：{label} 已连续失联，但平台登录已失效无法核对与自动拉起{tail}，请立即到看板首页点「立即登录」补登并人工检查"
+        log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": msg}])
+        _alert_holder_and_admin(s, msg)
+
+    cands = []
+    for s in slots:
+        sid = s["id"]
+        online, fails, since = _host_down_info(s, hosts_by_id, fleet_sts)
+        if online:
+            if sid in ar["tried"] or sid in ar["warned"] or sid in ar["cooldown"]:
+                _clear_recover_host(sid)
+            continue
+        if fails < 2 or not since or (now - since) < down_s:
+            continue
+        if sid in ar["skip"]:
+            continue
+        cd = ar["cooldown"].get(sid)
+        if isinstance(cd, dict) and now < float(cd.get("until") or 0):
+            continue
+        if _same_down(ar["tried"].get(sid), since):
+            continue
+        c = (boots.get(sid) or {}).get("clone")
+        if not c or c.get("taskName") != s["job"] or not P.clone_port_ok(c, s["port"]):
+            continue
+        cands.append((since, s))
+    cands.sort(key=lambda x: x[0])
+
+    for since, s in cands:
+        sid = s["id"]
+        label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
+        if not logged_in or cli is None:
+            _warn_auth_lost(s, since)
+            continue
+        try:
+            js = cli.jobs(s["job"])
+        except P.AuthError as x:
+            err = str(x)
+            if SESS.get("cli") is cli:
+                logout(f"自动拉起核对时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now)
+            _warn_auth_lost(s, since, err)
+            break
+        except (P.PlatformError, OSError) as x:
+            err = str(x)
+            F.edit_state("auto_recover.json", lambda d, sid=sid, err=err: d.setdefault("cooldown", {}).__setitem__(
+                sid, {"until": round(now + RECOVER_ERR_COOL_S), "t": round(now), "reason": f"平台查询失败：{err}"}))
+            log(f"自动拉起核对 {sid} 平台查询失败：{err}")
+            break
+        same = [j for j in js if j.get("taskName") == s["job"] and j.get("poolName") == s["pool"]]
+        if any(_job_active(j) for j in same):
+            F.edit_state("auto_recover.json", lambda d, sid=sid: d.setdefault("cooldown", {}).__setitem__(
+                sid, {"until": round(now + cool_s), "t": round(now), "reason": "平台作业仍在运行/排队中"}))
+            log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"),
+                         "msg": f"{label} 连续失联但平台核对作业仍在运行/排队中，判定为 SSH 抖动或限流，加 {int(cfg.get('auto_recover_cool_min', 30))} 分钟冷却不动平台"}])
+            break
+        _mark_recover_try(sid, round(since), now)
+        audit_msg = f"平台异常停机自动拉起：{label} 连续失联且平台核对已停止，开始按克隆配置重新开机"
+        log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": audit_msg}])
+        try:
+            (start_fn or start)("recover", cfg, None, ids=[sid], down_since=round(since))
+        except Exception as x:  # noqa: BLE001 — 失败即熔断，绝不重试
+            _finish_recover_try(sid, round(since), ok=False, err=str(x), t=now)
+            err_msg = f"紧急：{label} 异常停机自动拉起启动失败（本次掉线已熔断不再重试，请人工介入）：{x}"
+            log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": err_msg}])
+            _alert_holder_and_admin(s, err_msg)
+            break
+        _alert_holder_and_admin(s, audit_msg)
+        break
+    return out
+
+
 def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | None = None) -> list[str]:
-    """主看板每轮全局采集后统一调一次：低频探活 → 临期登录态节制推送 → 两段式自动续租。"""
+    """主看板每轮全局采集后统一调一次：低频探活 → 临期登录态节制推送 → 两段式自动续租 → 异常停机自动拉起。"""
     if not LS.primary():
         return []
     if snap and not (snap.get("lan") or {}).get("ok", True):
@@ -1609,13 +1906,17 @@ def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | N
         out += auto_renew_tick(cfg, hosts=hosts, t=now)
     except Exception as x:  # noqa: BLE001
         log(f"自动续租调度出错：{x}")
+    try:
+        out += auto_recover_tick(cfg, hosts=hosts, t=now)
+    except Exception as x:  # noqa: BLE001
+        log(f"异常停机自动拉起调度出错：{x}")
     return out
 
 
 # ---------- 给页面与命令行 ----------
 def view(cfg: dict | None = None) -> dict:
     """组内服务器页要的：开机参数（克隆配置只给摘要）、上次核对的结果、当前操作的进度、会话状态，
-    以及开机向导要的人、池（模板作业、上次读回的规格与节点）与自动续租摘要。"""
+    以及开机向导要的人、池（模板作业、上次读回的规格与节点）与自动续租、自动拉起摘要。"""
     b = {}
     for sid, e in boot().items():
         c = e.get("clone") or {}
@@ -1637,8 +1938,12 @@ def view(cfg: dict | None = None) -> dict:
     auto_renew = {"enabled": bool((cfg or {}).get("auto_renew")), "window_h": (cfg or {}).get("auto_renew_h", 24),
                   "force_warn_min": (cfg or {}).get("force_warn_min", 60), "force_renew_min": (cfg or {}).get("force_renew_min", 30),
                   "skip": ar["skip"], "tried": ar["tried"]}
+    rec = auto_recover_state()
+    auto_recover = {"enabled": bool((cfg or {}).get("auto_recover")), "down_min": (cfg or {}).get("auto_recover_min", 3),
+                    "cool_min": (cfg or {}).get("auto_recover_cool_min", 30),
+                    "skip": rec["skip"], "tried": rec["tried"], "cooldown": rec["cooldown"]}
     return {"t": round(time.time(), 1), "boot": b, "platform": platform_state() or None, "op": op() or None, "session": session(), "names": OP_NAMES,
-            "guard": F.guard_conf(cfg), "auto_renew": auto_renew,
+            "guard": F.guard_conf(cfg), "auto_renew": auto_renew, "auto_recover": auto_recover,
             "people": FB.people(cfg) if cfg else {}, "defaults": FB.defaults(), "pools": pools, "pools_t": info.get("t"), "volumes": info.get("volumes"),
             "port_range": list((cfg or {}).get("port_range") or FB.PORT_RANGE)}
 

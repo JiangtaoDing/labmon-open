@@ -858,12 +858,12 @@ function renewBtns(h) {
       `<b>预备续租</b>：不再放新任务，${run.length ? "下面这些跑完后" : "现在没有任务在跑，"}开保活、通知你来续租；离到期不到 1 小时就不再等。可以取消。`
       + (run.length ? `<ul class="rn-jobs">${run.map(j => `<li>${jobLine(j)}</li>`).join("")}</ul>` : "") + affects(h) + lossNote(h)
       + (h.lw?.risk ? `<div class="pop-w">${esc(lwText(h.lw))}</div>` : ""),
-      rb("reserve", "pri", "", "预备续租")) + goRenew(srvById(h.id)) + skipRenewBtn(srvById(h.id) || h);
+      rb("reserve", "pri", "", "预备续租")) + goRenew(srvById(h.id)) + skipRenewBtn(srvById(h.id) || h) + skipRecoverBtn(srvById(h.id) || h);
   const late = h.auto_res && D.generated >= h.auto_res.at;
   const undo = late ? popConfirm(pb("cancel", "undo", "undo", "取消预备", "撤掉预备，恢复放行新任务"), popIs("cancel", h.id),
       `撤掉预备，恢复放行新任务。这一期不再自动预备：${h.lease_end ? ts(h.lease_end) + " " : ""}到期时还在跑的会随作业被平台停掉。`, rb("cancel", "pri", "", "取消预备"))
     : rb("cancel", "undo", "undo", "取消预备", "撤掉预备时下的指令，恢复放行新任务");
-  return undo + goRenew(srvById(h.id), r.state === "ready") + skipRenewBtn(srvById(h.id) || h);
+  return undo + goRenew(srvById(h.id), r.state === "ready") + skipRenewBtn(srvById(h.id) || h) + skipRecoverBtn(srvById(h.id) || h);
 }
 // 续租卡：只在续租进行中、停下了、在面板里输验证码时出现（进度与「继续」）；按钮都在概况条里
 function renewCard(h) {

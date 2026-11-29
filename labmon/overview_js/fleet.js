@@ -187,10 +187,11 @@ function srvBtns(x) {
     () => offAsk(x), () => offGo(x));
   if (x.mine) { const h = D.hosts.find(e => e.id === x.id); return (h ? renewBtns(h) : "") + (x.state === "down" ? "" : swap + move) + off; }
   const probe = x.off ? "" : `<button class="btn" data-probe="${esc(x.id)}" ${PROBING ? "disabled" : ""} ${tip("立即只读探一次（一条 ssh，约 10 秒）")}>${icon("renew")}${PROBING === x.id ? "探测中…" : "立即探测"}</button>`;
-  if (borrowOf(x)) return probe + (!x.off && x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "");
+  if (borrowOf(x)) return probe + (!x.off && x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x);
   return probe + [x.reserve ? borrowPop(x, `<button class="btn" data-fop="bpick" data-id="${esc(x.id)}" ${dis} ${tip(`和 ${x.holder} 说好后借来给自己的项目跑：拉起 worker，不动平台；${x.using ? `${x.holder} 在轻用（${x.using}），给这人留出余量；` : ""}到约定时间不再放新任务，跑完自动还回去、开保活`)}>${icon("users")}借来用</button>`) : "",
     !x.off && (x.state === "idle" || /主机密钥/.test(x.error || "")) ? `<button class="btn" data-fop="ka" data-id="${esc(x.id)}" ${dis} ${tip(`ssh 上去开保活，已在跑就不重开，不碰平台。\n先探一次，在跑实验就不开；开后盯 ${fops().guard?.watch_min ?? 5} 分钟，有实验或这人自己的保活上来就让出。\n主机密钥变了的先清掉旧密钥`)}>${icon("zap")}开保活</button>` : "",
     !x.off && x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "",
+    skipRecoverBtn(x),
     !x.off && x.state !== "down" ? swap : "",
     !x.off && x.state !== "down" ? move : "",
     x.off ? `<button class="btn pri" data-fop="wiz" data-kind="open" data-id="${esc(x.id)}" ${dis} ${tip("在平台上重开这一台（沿用端口，被占了就另挑），可换人、可选规格")}>开机</button>` : "",
@@ -251,6 +252,8 @@ function fleetCard(x) {
   if (!x.off && x.lw?.risk) tags.push(heatTag(lwHeat(x.lw)));
   const skb = skipBadge(x);
   if (skb) tags.push(skb);
+  const srb = skipRecoverBadge(x);
+  if (srb) tags.push(srb);
   const lease = x.off || !x.lease_end ? "" : `<span ${tip(`${ts(x.lease_end)} 到期`)}>${leaseHtml(x.lease_end, "租期")}</span>`;
   const U = fUtil(x), nh = holdCount(x.holder), h = DH.srv(x.id);
   const num = x.off ? "" : `<div class="fc-gpu">${gpuTiles(gs, x.state)}

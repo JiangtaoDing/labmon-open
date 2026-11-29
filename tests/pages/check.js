@@ -4440,4 +4440,32 @@ t("overview", "#319 首页平台登录态提示条（仅 canOps 管理员）与�
   has(hDrwD, ">本期不续</button>", "开启自动续租后未豁免服务器抽屉应显示「本期不续」按钮");
 });
 
+t("overview", "#321 异常停机自动拉起单台「不自动拉起」徽标/按钮与未登录补登条", () => {
+  const OV_REC = structuredClone(OV);
+  OV_REC.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
+  OV_REC.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
+  OV_REC.fleet.ops.auto_recover = {enabled: true, down_min: 3, cool_min: 30,
+    skip: {"srv-d": {by: "boss", t: OV.generated - 300}}, tried: {}, cooldown: {}};
+  const OR = ovCtx(OV_REC, RR, "#/");
+  run(OR, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+  const hHome = el(OR, "view").innerHTML;
+  clean(hHome, "sessionBar auto_recover");
+  has(hHome, 'class="lanbar bad" id="sessbar"', "仅开 auto_recover 且未登录时首页应渲染醒目补登条");
+  has(hHome, "自动拉起已暂停", "补登条文案应提及自动拉起");
+  has(hHome, ">立即登录</button>", "应提供「立即登录」按钮");
+
+  const hFleet = page(OR, "#/fleet");
+  clean(hFleet, "fleet skipRecoverBadge");
+  has(hFleet, ">不自动拉起</span>", "已豁免主机卡片应显示「不自动拉起」徽标");
+  const hDrwD = page(OR, "#/fleet/srv/srv-d");
+  clean(hDrwD, "fleet srv-d recover drawer");
+  has(hDrwD, ">恢复自动拉起</button>", "已豁免主机抽屉应显示「恢复自动拉起」按钮");
+  const hDrwE = page(OR, "#/fleet/srv/srv-e");
+  clean(hDrwE, "fleet srv-e recover drawer");
+  has(hDrwE, ">不自动拉起</button>", "掉线未豁免主机抽屉也应显示「不自动拉起」按钮");
+  const hHostA = page(OR, "#/host/srv-a");
+  clean(hHostA, "host srv-a recover button");
+  has(hHostA, ">不自动拉起</button>", "自用主机页概况条应显示「不自动拉起」按钮");
+});
+
 Promise.all(PEND).then(() => process.stdout.write(JSON.stringify(R)));

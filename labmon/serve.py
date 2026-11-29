@@ -1643,6 +1643,9 @@ class Handler(BaseHTTPRequestHandler):
             if act == "skip_renew":                        # 单台按期切换「本期不续」豁免（#319）
                 return self._json(200, FO.set_skip_renew(str(body.get("id") or ""), bool(body.get("skip")),
                                                          cfg=cfg, account=who.name))
+            if act == "skip_recover":                      # 单台切换「不自动拉起」豁免（#321）
+                return self._json(200, FO.set_skip_recover(str(body.get("id") or ""), bool(body.get("skip")),
+                                                           cfg=cfg, account=who.name))
             if act in FO.KINDS:
                 kw = {}
                 if act != "sync":

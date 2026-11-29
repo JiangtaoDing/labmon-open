@@ -7,19 +7,21 @@ const standbyBar = () => D.server?.role === "standby" ? `<div class="lanbar"><b>
 // 首页顶部平台登录态紧凑提示条（#319）：仅对具平台操作许可的管理员展示；正常不占版面
 function sessionBar() {
   if (!canOps() || !D.fleet?.ops?.session) return "";
-  const o = fops(), s = o.session || {}, ar = o.auto_renew || {}, st = s.state;
+  const o = fops(), s = o.session || {}, ar = o.auto_renew || {}, rec = o.auto_recover || {}, st = s.state;
+  const autoOn = !!(ar.enabled || rec.enabled);
+  const autoLabel = ar.enabled && rec.enabled ? "自动续租与自动拉起" : rec.enabled ? "自动拉起" : "自动续租";
   const expiring = st === "expiring";
-  const lost = st === "expired" || (st === "none" && ar.enabled);
+  const lost = st === "expired" || (st === "none" && autoOn);
   if (!expiring && !lost) return "";
   const open = popIs("plogin", ""), dis = o.op?.active ? "disabled" : "";
   const btn = `<button class="btn mini-btn${lost ? " pri" : ""}" id="home-plogin" data-fop="plogin" ${dis} ${tip("仅刷新平台登录态，不触发任何续租或关机操作")}>${lost ? "立即登录" : "续登"}</button>`;
   const pop = popConfirm(btn, open, !open ? "" : FCAP?.pop === "plogin" ? capBox() : POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "", FCAP?.pop === "plogin" ? null : "", FCAP?.pop === "plogin");
   const msg = expiring
-    ? `<b>平台登录即将过期</b><span>将于 ${ts(s.until)} 到期（约剩 ${dur(Math.max(0, (s.until || 0) - D.generated))}），可提前补登免中断自动续租</span>`
-    : `<b>平台登录已失效</b><span>${s.lost_why ? esc(s.lost_why) : "当前未登录平台"}${ar.enabled ? "；自动续租已暂停，请补登后恢复" : ""}</span>`;
+    ? `<b>平台登录即将过期</b><span>将于 ${ts(s.until)} 到期（约剩 ${dur(Math.max(0, (s.until || 0) - D.generated))}），可提前补登免中断${autoLabel}</span>`
+    : `<b>平台登录已失效</b><span>${s.lost_why ? esc(s.lost_why) : "当前未登录平台"}${autoOn ? `；${autoLabel}已暂停，请补登后恢复` : ""}</span>`;
   return `<div class="lanbar${lost ? " bad" : ""}" id="sessbar">${msg}<span class="sp"></span>${pop}</div>`;
 }
-const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep", "plogin", "skiprenew"]);
+const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep", "plogin", "skiprenew", "skiprecover"]);
 const noNet = (e, el) => flashTip(e, "本机不在内网：回到内网再操作", el);
 // 项目页用 iframe 嵌入：每个项目一个，切走时只隐藏，回来不重新加载、状态不丢。FRAME 是正显示的那个项目
 let FRAME = null;
