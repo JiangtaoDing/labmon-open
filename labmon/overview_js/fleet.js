@@ -255,6 +255,7 @@ function fleetCard(x) {
   const srb = skipRecoverBadge(x);
   if (srb) tags.push(srb);
   const lease = x.off || !x.lease_end ? "" : `<span ${tip(`${ts(x.lease_end)} 到期`)}>${leaseHtml(x.lease_end, "租期")}</span>`;
+  const arBlk = autoRenewBlockText(x);
   const U = fUtil(x), nh = holdCount(x.holder), h = DH.srv(x.id);
   const num = x.off ? "" : `<div class="fc-gpu">${gpuTiles(gs, x.state)}
       <div class="fc-num" ${tip(U.tip)}><b>${U.big}</b><span class="sm mut">GPU${U.ka || U.span ? " · " + esc(U.ka || U.span) : ""}</span></div>
@@ -264,6 +265,7 @@ function fleetCard(x) {
       <div class="fc-t"><span class="fc-n"><b>${esc(x.holder)}</b>${gdIcon(x)}</span><span class="sm mut fc-sub"><span class="fc-ad">${esc(fNode(x.ssh))}:${esc(x.port)}</span><span class="fc-more">${x.job && x.job !== x.holder ? ` · 作业 ${esc(x.job)}` : ""}${nh > 1 ? ` · <span ${tip(`${x.holder} 现在共占 ${nh} 台`)}>共 ${nh} 台</span>` : ""}</span></span></div>
       <div class="fc-st">${fBusy(x) || fBadge(x)}</div>${icon("chev")}</div>
     ${num}<div class="fc-what sm">${fWhat(x)}</div>
+    ${arBlk ? `<div class="fc-ar sm" ${tip(arBlk)}>${esc(arBlk)}</div>` : ""}
     ${x.off ? "" : `<div class="fc-hs">${hourStrip(x, false)}</div>`}
     <div class="fc-ft sm">${lease}${tags.join("")}${x.off && canOps() ? `<button class="btn mini-btn" data-fop="wiz" data-kind="open" data-id="${esc(x.id)}" ${op?.active ? "disabled" : ""}>开机</button>` : ""}</div></div>`;
 }
@@ -633,10 +635,15 @@ function srvDrawer(id) {
   if (LIVE && !x.off && (!SER[id] || (!SER[id].busy && Date.now() - SER[id].at > 120000))) setTimeout(() => loadSer(id));
   const e = selfView ? {} : fops().boot?.[id] || {}, wk = x.guard?.status === "worker";
   if (x.off) kv.push(["关机", `${ts(x.off.t)}（当时的使用人 ${esc(x.off.holder)}）`]);
-  else kv.push(["租期", x.lease_end ? `${leaseHtml(x.lease_end)} <span class="mut">${ts(x.lease_end)} 到期</span>` : "—"],
-    ["容器", x.started ? `已运行 ${dur(now - x.started)} <span class="mut">${ts(x.started)} 启动${e.created ? ` · 作业 ${esc(fcr(e.created))} 创建` : ""}</span>` : "—"],
-    ["上次探测", x.last ? `<span ${tip(x.mine ? "worker 最近一次写状态的时刻（自用主机不另外探，每轮采集读 worker 状态）" : "最近一次只读探测")}>${ts(x.last)}</span>${x.error ? ` <span style="color:var(--bad)">${esc(x.error)}</span>` : ""}` : "还没探过"],
-    ["保活守护", `${esc(guardText(x))}${wk || selfView ? "" : ` <a href="${DH.guard()}" data-drw="${DH.guard()}">设置</a>`}`]);
+  else {
+    const arBlk = autoRenewBlockText(x);
+    kv.push(["租期", x.lease_end ? `${leaseHtml(x.lease_end)} <span class="mut">${ts(x.lease_end)} 到期</span>` : "—"]);
+    if (arBlk) kv.push(["自动续租", `<span style="color:var(--warn)">${esc(arBlk)}</span>`]);
+    kv.push(
+      ["容器", x.started ? `已运行 ${dur(now - x.started)} <span class="mut">${ts(x.started)} 启动${e.created ? ` · 作业 ${esc(fcr(e.created))} 创建` : ""}</span>` : "—"],
+      ["上次探测", x.last ? `<span ${tip(x.mine ? "worker 最近一次写状态的时刻（自用主机不另外探，每轮采集读 worker 状态）" : "最近一次只读探测")}>${ts(x.last)}</span>${x.error ? ` <span style="color:var(--bad)">${esc(x.error)}</span>` : ""}` : "还没探过"],
+      ["保活守护", `${esc(guardText(x))}${wk || selfView ? "" : ` <a href="${DH.guard()}" data-drw="${DH.guard()}">设置</a>`}`]);
+  }
   if (x.mine) kv.push(["调度接入", "已在主机清单 [[hosts]] 单独配置"]);
   else if (x.manage) kv.push(["调度接入", `<span class="row wrap" style="gap:6px;align-items:center"><span>${esc(x.manage.why)}</span>${managePop(x, "drw")}</span>`]);
   const manNote = MAN.id === id && MAN.where === "drw" ? (MAN.msg ? `<div class="rn-state">${esc(MAN.msg)}</div>` : MAN.err && !popIs("fman-drw", id) ? `<div class="rn-err">${esc(MAN.err)}</div>` : "") : "";

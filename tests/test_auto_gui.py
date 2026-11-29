@@ -84,12 +84,14 @@ class TestSetFleetAuto(unittest.TestCase):
             "auto_renew_h": 12,
             "force_warn_min": 90,
             "force_renew_min": 45,
+            "auto_renew_ignore_mine_lw": True,
             "auto_recover": True,
             "auto_recover_min": 5,
             "auto_recover_cool_min": 40,
         }, by="boss")
         self.assertEqual(out, {
             "auto_renew": True, "auto_renew_h": 12, "force_warn_min": 90, "force_renew_min": 45,
+            "auto_renew_ignore_mine_lw": True,
             "auto_recover": True, "auto_recover_min": 5, "auto_recover_cool_min": 40,
         })
         txt = hf.read_text()
@@ -105,6 +107,7 @@ class TestSetFleetAuto(unittest.TestCase):
         self.assertEqual(parsed["fleet"]["auto_renew_h"], 12)
         self.assertEqual(parsed["fleet"]["force_warn_min"], 90)
         self.assertEqual(parsed["fleet"]["force_renew_min"], 45)
+        self.assertEqual(parsed["fleet"]["auto_renew_ignore_mine_lw"], True)
         self.assertEqual(parsed["fleet"]["auto_recover"], True)
         self.assertEqual(parsed["fleet"]["auto_recover_min"], 5)
         self.assertEqual(parsed["fleet"]["auto_recover_cool_min"], 40)
@@ -133,6 +136,7 @@ class TestSetFleetAuto(unittest.TestCase):
             {},
             {"unknown_key": 1},
             {"auto_renew": "yes"},
+            {"auto_renew_ignore_mine_lw": "yes"},
             {"auto_recover": 1},
             {"auto_renew_h": 0},
             {"auto_renew_h": 73},
@@ -204,6 +208,7 @@ class TestAutoConfigEndpoint(unittest.TestCase):
             "auto_renew_h": 16,
             "force_warn_min": 80,
             "force_renew_min": 25,
+            "auto_renew_ignore_mine_lw": True,
             "auto_recover": True,
             "auto_recover_min": 4,
             "auto_recover_cool_min": 45,

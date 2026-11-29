@@ -1636,7 +1636,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ConfigError as x:
                     return self._json(400, {"error": str(x)})
                 self.board.overview.wake.set()
-                log(f"自动运维设置（{who.name}）：auto_renew={saved['auto_renew']}({saved['auto_renew_h']}h/{saved['force_warn_min']}m/{saved['force_renew_min']}m), "
+                log(f"自动运维设置（{who.name}）：auto_renew={saved['auto_renew']}({saved['auto_renew_h']}h/{saved['force_warn_min']}m/{saved['force_renew_min']}m, ignore_mine_lw={saved['auto_renew_ignore_mine_lw']}), "
                     f"auto_recover={saved['auto_recover']}({saved['auto_recover_min']}m/{saved['auto_recover_cool_min']}m)")
                 return self._json(200, {**FO.view(), "config": saved})
             cfg = F.conf()

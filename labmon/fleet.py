@@ -139,9 +139,10 @@ def conf(path: Path | None = None) -> dict | None:
     c = {"interval": 600, "lease_days": 7, "private_pools": [], "private_max": None, "public_max": None,
          "keepalive": ["keep_alive"], "keepalive_cmd": None, "guard_idle_min": 60, "guard_watch_min": 5,
          "auto_renew": False, "auto_renew_h": 24, "force_warn_min": 60, "force_renew_min": 30,
+         "auto_renew_ignore_mine_lw": False,
          "auto_recover": False, "auto_recover_min": 3, "auto_recover_cool_min": 30,
          **{k: v for k, v in f.items() if k not in ("servers", "rules", "share")}}
-    for bk in ("auto_renew", "auto_recover"):
+    for bk in ("auto_renew", "auto_renew_ignore_mine_lw", "auto_recover"):
         if not isinstance(c[bk], bool):
             raise ConfigError(f"{hf} 的 [fleet] {bk} 要是 true 或 false")
     for k, lo, hi, label in (("auto_renew_h", 0, 168, "温和自动续租窗口（小时）"),

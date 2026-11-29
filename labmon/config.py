@@ -1621,9 +1621,10 @@ def set_fleet_keys(keys: dict, why: str | None = None, sid: str | None = None, h
 
 FLEET_AUTO_DEFAULTS = {
     "auto_renew": False, "auto_renew_h": 24, "force_warn_min": 60, "force_renew_min": 30,
+    "auto_renew_ignore_mine_lw": False,
     "auto_recover": False, "auto_recover_min": 3, "auto_recover_cool_min": 30,
 }
-FLEET_AUTO_BOOLS = ("auto_renew", "auto_recover")
+FLEET_AUTO_BOOLS = ("auto_renew", "auto_renew_ignore_mine_lw", "auto_recover")
 FLEET_AUTO_NUMS = (
     ("auto_renew_h", 1, 72, "温和自动续租窗口（小时）"),
     ("force_warn_min", 0, 360, "临期强续预警（分钟）"),

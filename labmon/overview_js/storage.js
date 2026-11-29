@@ -438,6 +438,8 @@ function hostStrip(h) {
       + (BMSG?.id === h.id ? `<span class="mut">（${esc(BMSG.msg)}）</span>` : ""),
     h.borrow.swap ? "改约定：labmon borrow " + h.id + " --until …（none 去掉）" : "");
   if (h.lease_end) s += it("hourglass", `${leaseHtml(h.lease_end, "租期")} <span class="mut">${ts(h.lease_end)} 到期${h.platform_kind === "other" ? "（外平台手动续租）" : ""}</span> ${renewChip(h)}`);
+  const arBlk = autoRenewBlockText(srvById(h.id) || h);
+  if (arBlk) s += it("clock", `<span style="color:var(--warn)">${esc(arBlk)}</span>`);
   if (info.started) s += it("clock", `容器已运行 ${dur(now - info.started)} <span class="mut">${ts(info.started)} 启动</span>`);
   const L = h.lw;
   if (L?.risk && !h.borrow) s += it("db", `${heatNum(lwHeat(L), `本地盘 labmon 之外写了 ${g1(lwOut(L))} GiB`)}，续租会清空`, lwText(L) + "\n各目录在下方「记录 · 本地盘」");

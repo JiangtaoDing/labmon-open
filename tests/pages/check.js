@@ -4495,8 +4495,13 @@ t("overview", "#323 管理员「自动设置」入口、弹窗分组校验与普
   has(popHtml, "平台异常停机自动拉起", "弹窗应包含平台异常停机自动拉起分组");
   has(popHtml, "默认关闭，保存后立即热生效，无需重启看板服务", "弹窗应说明默认关闭且热生效");
   has(popHtml, 'data-acsw="auto_renew"', "弹窗应包含 auto_renew 开关");
+  has(popHtml, 'data-acsw="auto_renew_ignore_mine_lw"', "弹窗应包含自用机本地盘忽略开关");
+  has(popHtml, "仅对自用机生效，组内他人机仍严格拦住本地盘大写入", "弹窗应说明仅对自用机生效");
   has(popHtml, 'data-acsw="auto_recover"', "弹窗应包含 auto_recover 开关");
   ok(run(OA, "autoPayload() === null"), "未修改任何配置时保存 payload 应为空");
+  run(OA, 'POP.draft.auto_renew_ignore_mine_lw = true;');
+  ok(run(OA, "autoPayload()?.auto_renew_ignore_mine_lw === true"), "勾选忽略自用机本地盘风险后应产出保存 payload");
+  run(OA, 'POP.draft.auto_renew_ignore_mine_lw = false;');
   run(OA, 'POP.draft.force_warn_min = 20; POP.draft.force_renew_min = 30;');
   ok(run(OA, 'autoCheck().errs.some(e => e.includes("临期强续门槛不能大于临期强续预警"))'), "强续门槛大于预警时应报错");
   ok(run(OA, "autoPayload() === null"), "强续门槛大于预警时不应允许保存");
@@ -4516,6 +4521,43 @@ t("overview", "#323 管理员「自动设置」入口、弹窗分组校验与普
   run(OA, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
   ok(!el(OA, "top").innerHTML.includes("auto-cfg-"), "无 ops 权限管理员首页顶栏不应看到自动设置按钮");
   ok(!page(OA, "#/fleet").includes("auto-cfg-"), "无 ops 权限管理员组内页不应看到自动设置按钮");
+});
+
+t("overview", "#326 窗口内暂未自动续租原因卡片与主机概况条展示", () => {
+  const OV_UX = structuredClone(OV);
+  const s0 = OV_UX.fleet.servers[0];
+  const m0 = OV_UX.fleet.mine[0];
+  const s1 = OV_UX.fleet.servers[1];
+  OV_UX.fleet.ops.auto_renew = {
+    enabled: true, window_h: 24, force_warn_min: 60, force_renew_min: 30, ignore_mine_lw: false,
+    skip: s1 ? {[s1.id]: {lease_end: s1.lease_end, by: "boss", t: OV_UX.generated - 60}} : {},
+    tried: {},
+    blocked: {
+      [s0.id]: "本地盘写入 4.2 GiB",
+      ...(m0 ? {[m0.id]: "在跑任务（train）"} : {}),
+      ...(s1 ? {[s1.id]: "平台未登录"} : {}),
+    },
+  };
+  const OUX = ovCtx(OV_UX, RR, "#/fleet");
+  run(OUX, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+  const hFleet = el(OUX, "view").innerHTML;
+  clean(hFleet, "fleet blocked line");
+  has(hFleet, "暂未自动续租：本地盘写入 4.2 GiB；将于到期前 30 分钟强续", "组内服务器卡片应展示暂未自动续租原因与强续时间");
+  if (m0) has(hFleet, "暂未自动续租：在跑任务（train）；将于到期前 30 分钟强续", "自用主机卡片应展示暂未自动续租原因");
+  if (s1) ok(!hFleet.includes("暂未自动续租：平台未登录"), "已标本期不续的主机卡片不应展示暂未自动续租提示");
+
+  // 自用主机页概况条也应展示原因
+  if (m0) {
+    const hHost = page(OUX, `#/host/${encodeURIComponent(m0.id)}`);
+    clean(hHost, "host strip blocked line");
+    has(hHost, "暂未自动续租：在跑任务（train）；将于到期前 30 分钟强续", "主机页概况条应展示暂未自动续租原因");
+  }
+
+  // force_renew_min === 0 时不写强续尾巴
+  run(OUX, 'OPS = {...fops(), t: D.generated + 20, auto_renew: {...fops().auto_renew, force_renew_min: 0}};');
+  const hNoForce = page(OUX, "#/fleet");
+  has(hNoForce, "暂未自动续租：本地盘写入 4.2 GiB", "force_renew_min 为 0 时仍应展示未触发原因");
+  ok(!hNoForce.includes("将于到期前 0 分钟强续"), "force_renew_min 为 0 时不应出现强续尾巴");
 });
 
 

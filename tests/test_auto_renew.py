@@ -487,6 +487,155 @@ class AutoRenewTest(unittest.TestCase):
         self.assertIn("h2", R.state()["res"])
         self.assertEqual(released, [])
 
+    # ---------- 模块 C：#326 未触发原因透出、自用机本地盘忽略开关、预警窗空闲放行 ----------
+    def test_view_blocked_reasons_and_priority(self):
+        """窗口内未触发原因按优先级透出：未登录 > 温和段已熔断 > 现场状态阻断；窗口外/跳过/已空闲不计入。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=False, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        self._set_fleet_state("a", lease_end=now + 10 * 3600, state="job", work=[{"kind": "job", "label": "train.py"}])
+        self._set_fleet_state("b", lease_end=now + 12 * 3600, state="keepalive",
+                              extra_sample={"root": {"used": 4.5, "total": 50.0, "ok": True}})
+        # 关闭 auto_renew 时 blocked 为空
+        self.assertEqual(FO.view(cfg, hosts=[], t=now)["auto_renew"]["blocked"], {})
+
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        # 未登录时优先级最高
+        v_no = FO.view(cfg, hosts=[], t=now)["auto_renew"]
+        self.assertEqual(v_no["blocked"]["a"], "平台未登录")
+        self.assertEqual(v_no["blocked"]["b"], "平台未登录")
+
+        # 登录后按现场阻断原因透出：a 在跑实验，b 本地盘写入 4.5 GiB
+        self._login_sess(now)
+        v1 = FO.view(cfg, hosts=[], t=now)["auto_renew"]
+        self.assertIn("在跑实验", v1["blocked"]["a"])
+        self.assertIn("train.py", v1["blocked"]["a"])
+        self.assertEqual(v1["blocked"]["b"], "本地盘写入 4.5 GiB")
+
+        # CPU/内存高负载
+        self._set_fleet_state("b", lease_end=now + 12 * 3600, state="keepalive",
+                              extra_sample={"share": False, "cpu_real": 12.0, "cpu_quota": 16.0})
+        self.assertEqual(FO.view(cfg, hosts=[], t=now)["auto_renew"]["blocked"]["b"], "CPU/内存高负载")
+
+        # 温和段已熔断优先于现场状态
+        FO._finish_auto_try("a", round(now + 10 * 3600), "gentle", ok=False, err="平台拒绝", t=now)
+        self.assertIn("温和段已熔断", FO.view(cfg, hosts=[], t=now)["auto_renew"]["blocked"]["a"])
+
+        # 标为「本期不续」后不再出现在 blocked 中
+        FO.set_skip_renew("a", True, cfg=cfg, hosts=[], account="boss", t=now)
+        self.assertNotIn("a", FO.view(cfg, hosts=[], t=now)["auto_renew"]["blocked"])
+
+        # 窗口外（> 24h）与已空闲可触发均不出现在 blocked 中
+        self._set_fleet_state("b", lease_end=now + 30 * 3600, state="job", work=[{"kind": "job", "label": "long.py"}])
+        self.assertNotIn("b", FO.view(cfg, hosts=[], t=now)["auto_renew"]["blocked"])
+        self._set_fleet_state("b", lease_end=now + 10 * 3600, state="keepalive")
+        self.assertNotIn("b", FO.view(cfg, hosts=[], t=now)["auto_renew"]["blocked"])
+
+        # 自用机 worker 状态不可用
+        mine_slot = {"id": "m1", "label": "自用1", "holder": "ME", "ssh": "n3", "port": 2222,
+                     "pool": "priv", "job": "me1", "mine": True}
+        with mock.patch.object(FO.FB, "slots", return_value=[mine_slot]):
+            hosts = [{"id": "m1", "lease_end": now + 8 * 3600, "status": None, "worker_up": False}]
+            v_m = FO.view(cfg, hosts=hosts, t=now)["auto_renew"]
+            self.assertEqual(v_m["blocked"]["m1"], "worker 状态不可用")
+
+    def test_ignore_mine_lw_safety_boundary(self):
+        """auto_renew_ignore_mine_lw=True 仅放行自用机 lw.risk；现场复核有在跑任务仍严格拦截；借用机与他人机完全不受影响。"""
+        now = 1_800_000_000.0
+        self._login_sess(now)
+        mine_slot = {"id": "m1", "label": "自用1", "holder": "ME", "ssh": "n3", "port": 2222,
+                     "pool": "priv", "job": "me1", "mine": True}
+        other_slot = {"id": "a", "label": "AA", "holder": "AA", "ssh": "n1", "port": 1111,
+                      "pool": "priv", "job": "AA"}
+        borrow_slot = {"id": "b", "label": "BB", "holder": "BB", "ssh": "n2", "port": 2222,
+                       "pool": "priv", "job": "BB"}
+        lw_big = {"user": 5.2, "shm": 0.0, "ok": True, "risk": True, "scan": {"top": [["/tmp/cache", 5.2]]}}
+        mine_host = {"id": "m1", "lease_end": now + 10 * 3600, "worker_up": True,
+                     "status": {"t": now, "running": [], "info": {"gpus": [{"i": 0, "procs": []}]}},
+                     "lw": lw_big}
+        borrow_host = {"id": "b", "lease_end": now + 10 * 3600, "worker_up": True,
+                       "status": {"t": now, "running": [], "info": {"gpus": [{"i": 0, "procs": []}]}},
+                       "lw": lw_big}
+        self._set_fleet_state("a", lease_end=now + 10 * 3600, state="keepalive",
+                              extra_sample={"root": {"used": 5.2, "total": 50.0, "ok": True}})
+
+        # 1. 默认关闭时：自用机 m1 因本地盘写入风险被拦住，blocked 透出 5.2 GiB
+        cfg_off = self._cfg(auto_renew=True, auto_renew_h=24, auto_renew_ignore_mine_lw=False)
+        with mock.patch.object(FO.FB, "slots", return_value=[mine_slot, other_slot, borrow_slot]), \
+             mock.patch.object(F, "borrowed", side_effect=lambda s: s["id"] == "b"):
+            self.assertEqual(FO.view(cfg_off, hosts=[mine_host, borrow_host], t=now)["auto_renew"]["blocked"]["m1"], "本地盘写入 5.2 GiB")
+            called = []
+            FO.auto_renew_tick(cfg_off, hosts=[mine_host, borrow_host], t=now, start_fn=lambda *a, **kw: called.append(kw))
+            self.assertEqual(called, [])
+
+        # 2. 开启 auto_renew_ignore_mine_lw=True：仅放行自用机 m1（ack=[], ignore_lw=True），他人机 a 与借用机 b 依然被拦
+        cfg_on = self._cfg(auto_renew=True, auto_renew_h=24, auto_renew_ignore_mine_lw=True)
+        with mock.patch.object(FO.FB, "slots", return_value=[mine_slot, other_slot, borrow_slot]), \
+             mock.patch.object(F, "borrowed", side_effect=lambda s: s["id"] == "b"):
+            v = FO.view(cfg_on, hosts=[mine_host, borrow_host], t=now)["auto_renew"]
+            self.assertTrue(v["ignore_mine_lw"])
+            self.assertNotIn("m1", v["blocked"])
+            self.assertEqual(v["blocked"]["a"], "本地盘写入 5.2 GiB")
+            self.assertEqual(v["blocked"]["b"], "本地盘写入 5.2 GiB")
+
+            called = []
+            FO.auto_renew_tick(cfg_on, hosts=[mine_host, borrow_host], t=now, start_fn=lambda *a, **kw: called.append(kw))
+            self.assertEqual(len(called), 1)
+            self.assertEqual(called[0]["ids"], ["m1"])
+            self.assertEqual(called[0]["ack"], [])
+            self.assertTrue(called[0]["ignore_lw"])
+
+            # 即使 m1 已试过，再次 tick 也绝不放行他人机 a 或借用机 b
+            called.clear()
+            FO.auto_renew_tick(cfg_on, hosts=[mine_host, borrow_host], t=now + 60, start_fn=lambda *a, **kw: called.append(kw))
+            self.assertEqual(called, [])
+
+        # 3. _need_ack 现场复核硬安全边界：
+        #    - 自用机空闲 + lw_big + ignore_lw=True → 放行
+        FO._need_ack("renew", mine_slot, "keepalive", "", ack=[], tail="哪台都没动", lw=lw_big, ignore_lw=True)
+        #    - 自用机启动瞬间新上来在跑任务 / 外部占卡 / 没探到 → 即使 ignore_lw=True 也严格拒绝
+        for bad_st, bad_what in (("job", "train.py"), ("unknown", "python3"), (None, "没探到")):
+            with self.assertRaises(P.PlatformError):
+                FO._need_ack("renew", mine_slot, bad_st, bad_what, ack=[], tail="哪台都没动", lw=lw_big, ignore_lw=True)
+        #    - 组内他人机与借用机即使误传 ignore_lw=True 也严格拦截 lw_big
+        with mock.patch.object(F, "borrowed", side_effect=lambda s: s["id"] == "b"):
+            for non_mine in (other_slot, borrow_slot):
+                with self.assertRaises(P.PlatformError):
+                    FO._need_ack("renew", non_mine, "keepalive", "", ack=[], tail="哪台都没动", lw=lw_big, ignore_lw=True)
+
+    def test_warn_window_idle_triggers_gentle_immediately(self):
+        """30–60 分钟预警窗内发完预警后不阻断温和续租：主机变空闲立刻触发 gentle，不必干等到 30 分钟强续。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        self._login_sess(now)
+        end = now + 45 * 60  # 距到期 45 分钟，位于 30–60 分钟预警窗
+
+        # 1. 45m 时仍在跑实验 → 发 60m 高优预警，不触发温和续租
+        self._set_fleet_state("a", lease_end=end, state="job", work=[{"kind": "job", "label": "exp.py"}])
+        called = []
+        msgs1 = FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **kw: called.append(kw))
+        self.assertEqual(len(msgs1), 1)
+        self.assertIn("高优预警", msgs1[0])
+        self.assertEqual(called, [])
+
+        # 2. 5 分钟后（剩 40 分钟，仍在预警窗内）任务结束变空闲 → 立刻触发温和自动续租
+        self._set_fleet_state("a", lease_end=end, state="keepalive")
+        msgs2 = FO.auto_renew_tick(cfg, hosts=[], t=now + 5 * 60, start_fn=lambda *a, **kw: called.append(kw))
+        self.assertEqual(msgs2, [])
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0]["ids"], ["a"])
+        self.assertEqual(called[0]["auto_mode"], "gentle")
+        self.assertEqual(called[0]["ack"], [])
+
+        # 3. 另一台 b 在预警窗（剩 45 分钟）一开始就空闲 → 同轮发完预警后立刻触发温和续租
+        self._set_fleet_state("b", lease_end=end, state="idle")
+        called.clear()
+        msgs3 = FO.auto_renew_tick(cfg, hosts=[], t=now + 6 * 60, start_fn=lambda *a, **kw: called.append(kw))
+        self.assertEqual(len(msgs3), 1)
+        self.assertIn("高优预警", msgs3[0])
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0]["ids"], ["b"])
+        self.assertEqual(called[0]["auto_mode"], "gentle")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -220,9 +220,16 @@ const capBox = () => {
   <input id="fcapin" class="cap-in" autocomplete="off" spellcheck="false" placeholder="输入验证码" value="${esc(FCAP.input || "")}">
   ${fopBtn("go", pure ? "登录" : "登录并开始", "pri")}${FCAP.pop ? popX : fopBtn("close", "取消")}<span id="capage" class="sm mut">${capAge()}</span></div>${FCAP.err ? `<div class="rn-err">${esc(FCAP.err)}</div>` : ""}`;
 };
-// 单台按期「本期不续」豁免（#319）：卡片、详情抽屉、主机页共用
+// 单台按期「本期不续」豁免（#319）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页共用
 const skipInfo = x => { const r = x?.lease_end ? fops().auto_renew?.skip?.[x.id] : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };
 const skipBadge = x => { const r = skipInfo(x); return r ? `<span class="badge b-warn" ${tip(`已标「本期不续」（${ts(r.lease_end)} 到期这一期不自动续租${r.by ? "，由 " + r.by + " 设置" : ""}），换期自动清除`)}>本期不续</span>` : ""; };
+const autoRenewBlockReason = x => x && !x.off && !skipInfo(x) ? (fops().auto_renew?.blocked?.[x.id] || "") : "";
+function autoRenewBlockText(x) {
+  const why = autoRenewBlockReason(x);
+  if (!why) return "";
+  const fm = Number(fops().auto_renew?.force_renew_min ?? 30);
+  return `暂未自动续租：${why}${fm > 0 ? `；将于到期前 ${fm} 分钟强续` : ""}`;
+}
 function skipRenewBtn(x) {
   if (!canOps() || !x || x.off || !x.lease_end) return "";
   const sk = skipInfo(x), ar = fops().auto_renew;
@@ -620,6 +627,7 @@ function autoCur() {
     auto_renew_h: ar.window_h ?? 24,
     force_warn_min: ar.force_warn_min ?? 60,
     force_renew_min: ar.force_renew_min ?? 30,
+    auto_renew_ignore_mine_lw: !!ar.ignore_mine_lw,
     auto_recover: !!rec.enabled,
     auto_recover_min: rec.down_min ?? 3,
     auto_recover_cool_min: rec.cool_min ?? 30,
@@ -627,8 +635,8 @@ function autoCur() {
 }
 function autoCheck() {
   const cur = autoCur(), dr = POP?.k === "auto-cfg" ? POP.draft : cur;
-  const body = {auto_renew: !!dr.auto_renew, auto_recover: !!dr.auto_recover}, bad = [], errs = [];
-  let changed = body.auto_renew !== cur.auto_renew || body.auto_recover !== cur.auto_recover;
+  const body = {auto_renew: !!dr.auto_renew, auto_renew_ignore_mine_lw: !!dr.auto_renew_ignore_mine_lw, auto_recover: !!dr.auto_recover}, bad = [], errs = [];
+  let changed = body.auto_renew !== cur.auto_renew || body.auto_renew_ignore_mine_lw !== cur.auto_renew_ignore_mine_lw || body.auto_recover !== cur.auto_recover;
   for (const [k, m] of Object.entries(AUTO_NUMS)) {
     const raw = dr[k], v = Number(raw);
     if (raw == null || String(raw).trim() === "" || !Number.isFinite(v) || v < m.lo || v > m.hi) {
@@ -693,7 +701,8 @@ function autoCfgPop(slot = "fleet") {
   const body = !open ? "" : `<div class="auto-form">
     <div class="sm mut">默认关闭，保存后立即热生效，无需重启看板服务。</div>
     <div class="ac-grp">${sw("auto_renew", "自动续租（空闲温和 + 临期强续）", "空闲窗口内温和续租；临期未续且未豁免时按阈值预警并强续保卡")}
-      <div class="aform ac-grid">${num("auto_renew_h")}${num("force_warn_min")}${num("force_renew_min")}</div></div>
+      <div class="aform ac-grid">${num("auto_renew_h")}${num("force_warn_min")}${num("force_renew_min")}</div>
+      <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${POP?.busy ? " disabled" : ""}><span>温和续租忽略自用机本地盘写入风险<span class="sm mut">（仅对自用机生效，组内他人机仍严格拦住本地盘大写入）</span></span></label></div>
     <div class="ac-grp">${sw("auto_recover", "平台异常停机自动拉起", "连续失联超阈值后核对平台，确认异常停机则自动克隆拉起保卡")}
       <div class="aform ac-grid">${num("auto_recover_min")}${num("auto_recover_cool_min")}</div></div>
     <div class="rn-err" id="achint" data-achint role="status"${errs.length ? "" : " hidden"}>${esc(errs.join("；"))}</div>
