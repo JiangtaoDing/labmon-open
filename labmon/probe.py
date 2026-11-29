@@ -310,7 +310,7 @@ def queue_gpu_queue(q):
                 continue
             name, cmd = line.split("|", 1)
             m = est_re.search(cmd)
-            out["jobs"].append({"name": name.strip(), "est_min": float(m.group(1)) if m else None})
+            out["jobs"].append({"name": name.strip(), "est_min": float(m.group(1)) if m else None, "cmd": cmd.strip()})
         if ro and jsig is not None and env_ok:
             try:
                 st2 = os.stat(jpath)

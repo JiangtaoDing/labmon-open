@@ -33,6 +33,7 @@ from .fleet import worker_fresh
 from .health import link_step
 from .state import load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
 from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -198,7 +199,10 @@ def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
     for j in raw.get("jobs", []):
         name = j["name"]
         lj = log.get(name, {})
-        row = {"id": name, "est_min": j.get("est_min"), "dur": durs.get(name), "plan": plan.get(name)}
+        ngpu = j.get("ngpu")
+        if ngpu is None and j.get("cmd") is not None:
+            ngpu = job_hints(j["cmd"])["ngpu"]
+        row = {"id": name, "est_min": j.get("est_min"), "dur": durs.get(name), "plan": plan.get(name), "ngpu": ngpu}
         if f"{name}.done" in marks or f"{name}.failed" in marks:
             row["status"] = "done" if f"{name}.done" in marks else "failed"
             row["end_ts"] = lj.get("end") or marks.get(f"{name}.done") or marks.get(f"{name}.failed")
@@ -838,6 +842,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         alerts.append(alert(f"cpu:{q['id']}", "agent", f"{where} 因 CPU 被挡 {lane['cpu_wait'] // 60} 分钟：{lane['waiting']}"))
     lane["started"] = "activity" not in raw or raw["activity"] is not None   # 从没启动过（预先登记的队列）
     plans = {j["id"]: j.get("plan") for j in jobs}      # worker 推演里的这一条（_job_times 取走，_queued_times 还要按车道排）
+    ngpu_by_idx = [j.pop("ngpu", None) for j in jobs]   # 清单行声明的用卡数（#312，不进快照）
     for j in jobs:
         j["lane"] = q["id"]
         away = j.pop("where", None)                    # current 里放行的主机（#95）：清单搬走前那台放的，那台接着跑完手上这几格
@@ -863,9 +868,12 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     snap["jobs"].extend(jobs)
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}
     unfinished = sum(j["status"] in ("running", "queued") for j in jobs)
-    # 未完成里不用卡的（#73）：worker 推演里这一条用哪几张卡写的是 []（在跑的是开跑时分到的卡，排队的是推演里 place 选的；gpus=0 的不给卡）。
-    # 推演里没有的（排不上、不归 worker 管、worker 不在）不算，照旧当要卡；gpu_idle 只数要卡的
-    no_gpu = sum(j["status"] in ("running", "queued") and (plans.get(j["id"]) or {}).get("gpus") == [] for j in jobs)
+    # 未完成里不用卡的（#73、#312）：占位任务（hold）、清单行声明不用卡（ngpu == 0，复用 worker.queue.hints），
+    # 或 worker 推演里这一条用哪几张卡写的是 []（在跑的是开跑时分到的卡，排队的是推演里 place 选的）。
+    # 其余（清单未声明不用卡且推演里没有的：排不上、不归 worker 管、worker 不在）照旧当要卡；gpu_idle 只数要卡的
+    no_gpu = sum(j["status"] in ("running", "queued") and (
+        j["hold"] or ng == 0 or (plans.get(j["id"]) or {}).get("gpus") == []
+    ) for j, ng in zip(jobs, ngpu_by_idx))
     ends = [j.get("eta_ts") for j in jobs if j["status"] in ("running", "queued")]
     lane["holding"] = any((j["hold"] or j.get("suspended")) and j["status"] == "running" for j in jobs)
     lane["has_hold"] = any(j["hold"] and j["status"] in ("running", "queued") for j in jobs)

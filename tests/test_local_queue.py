@@ -269,6 +269,54 @@ class LocalQueueTest(unittest.TestCase):
         lane = snap["lanes"][0]
         self.assertEqual((lane["unfinished"], lane["no_gpu"]), (3, 1))
 
+    def test_no_gpu_unplanned_cpu_and_gpu_idle(self):
+        """#312：gpus=0 / vram=0 纯 CPU 排队行与占位任务未进推演 plans 时也计入 no_gpu、不误报 gpu_idle；
+        反例：真正要卡（未写 gpus=0 或仅命令参数 --gpus=0）的排队行未进 plans 时仍计为要卡、正常触发 gpu_idle。"""
+        now = time.time()
+        hist = [{"t": now - (11 - i) * 180, "host": "here", "ok": True, "util": [0.0], "busy": [0.0]} for i in range(12)]
+
+        def collect_with(jobs_txt, plan_jobs):
+            root = self.d / f"proj_{len(jobs_txt)}_{len(plan_jobs)}"
+            make_queue(root, self.lock.pid, self.cur.pid)
+            (root / "jobs" / "q.txt").write_text(jobs_txt)
+            wh = root / "wh"
+            st = wh / "hosts" / "here" / "status.json"
+            st.parent.mkdir(parents=True)
+            st.write_text(json.dumps({"t": now, "waiting": [], "queues": [{"root": str(root), "jobs": "jobs/q.txt"}],
+                "plan": {"t": now, "lanes": [{"root": str(root), "queue": "jobs/q.txt", "project": "out", "kind": "queue", "stuck": None,
+                                              "jobs": plan_jobs}]}}))
+            cfg = load(write_config(self.d, root, PJ.out_dir("out"), f'worker_home = "{wh}"'))
+            snap = C.collect(cfg)
+            snap["hosts"][0].update(ok=True, gpus=[{"util": 0.0}])
+            snap["alerts"] = []
+            C._host_alerts(cfg, snap, {}, hist, {"hosts": []}, now)
+            return snap
+
+        # 正例：在跑 gpus=0（在 plan 里）+ 排队 gpus=0/vram=0/hold（均未进 plan）→ 全部不用卡，不报 gpu_idle
+        cpu_snap = collect_with(
+            "a_done|echo d   # est_min=10 gpus=0\n"
+            "a_run|echo r   # est_min=30 gpus=0\n"
+            "c_q1|echo q1   # est_min=20 gpus=0\n"
+            "c_q2|echo q2   # est_min=20 vram=0\n"
+            "hold_wait|sleep 1   # est_min=10\n",
+            [{"name": "a_run", "t0": now - 600, "t1": now + 600, "gpus": [], "run": True}],
+        )
+        lane = cpu_snap["lanes"][0]
+        self.assertEqual((lane["unfinished"], lane["no_gpu"]), (4, 4))
+        self.assertTrue(all("ngpu" not in j for j in cpu_snap["jobs"]))
+        self.assertFalse(any(a["key"].startswith("gpu_idle:") for a in cpu_snap["alerts"]))
+
+        # 反例：真正要卡的排队行（默认未写 gpus=0、以及命令自身参数 --gpus=0）未进 plan → no_gpu == 0，照常报 gpu_idle
+        gpu_snap = collect_with(
+            "a_done|echo d   # est_min=10\n"
+            "g_q1|python run.py   # est_min=20\n"
+            "g_q2|python run.py --gpus=0   # est_min=20\n",
+            [],
+        )
+        lane_g = gpu_snap["lanes"][0]
+        self.assertEqual((lane_g["unfinished"], lane_g["no_gpu"]), (2, 0))
+        self.assertTrue(any(a["key"].startswith("gpu_idle:") for a in gpu_snap["alerts"]))
+
     def test_dead_lock_alerts(self):
         pid = dead_pid()
         snap, _ = self.run_collect(pid)
