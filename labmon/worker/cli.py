@@ -395,12 +395,13 @@ def main(argv=None):
                 reg["stop"] = a.stop
             if a.pool and not _P.is_pool_id(a.host):
                 reg["pool"] = a.pool
-            # 两条队列共用状态目录：current、lock、完成标记会互相覆盖。各主机共用同一块盘，别的主机上登记的也算
-            st = _Q.load_queue(dict(reg, _slug="new"))["state"]
+            # 两条队列共用状态目录：current、lock、完成标记会互相覆盖。各主机共用同一块盘，别的主机上登记的也算（#314）
+            q_new = _Q.load_queue(dict(reg, _slug="new"))
+            st = q_new["state"]
             if a.idle and os.path.exists(os.path.join(st, "current")):
                 print("清单正在运行或结果待核对，不能更换资源", file=sys.stderr)
                 return 2
-            conflict = _Q.queue_state_conflict(_Q.load_queue(dict(reg, _slug="new")), a.host, dirs)
+            conflict = _Q.queue_state_conflict(q_new, a.host, dirs)
             if conflict:
                 print(conflict, file=sys.stderr)
                 return 2

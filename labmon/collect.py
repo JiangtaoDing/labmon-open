@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import os
+import posixpath
 import re
 import statistics
 import subprocess
@@ -28,7 +29,7 @@ from . import lease as LS
 from . import pool as PO
 from . import projects as PJ
 from . import users as U
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, host_pool, is_pool_id, parse_time, pick_color, pool_id_of, pools, stale_limit, with_queues
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, with_queues
 from .fleet import worker_fresh
 from .health import link_step
 from .state import load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
@@ -785,6 +786,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> t
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t, snap.get("pool"))
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
+    _state_dir_dup_alerts(snap, work)
     for k in list(work["prog"]):                       # 只为运行中的任务保留进度采样
         if k not in work["running"]:
             del work["prog"][k]
@@ -796,6 +798,44 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> t
     snap["attempts"] = _attempts(snap, cfg["id"], t)
     state["multiseg"] = sorted(work["multi"])[-200:]
     return work["ratios"], quiet
+
+
+def _state_dir_dup_alerts(snap: dict, work: dict) -> None:
+    """采集侧兜底告警（#314）：同一项目同文件系统域内若有 2 条及以上不同 (root, queue) 的未归还活跃车道共用同一规整 state_dir，
+    产出 state_dir_dup:<norm_state_dir> 告警（to='agent'），提醒摘除多余登记或修改清单旁 .env 中的 QUEUE_STATE。"""
+    hcfg = work["hcfg"]
+    by_dir: dict[tuple[tuple, str], dict[str, dict]] = {}
+    for ln in snap["lanes"]:
+        if ln.get("returned") or ln.get("ephemeral") or not ln.get("state_dir"):
+            continue
+        hid = ln.get("host") or ""
+        hc = hcfg.get(hid)
+        if hc and hc.get("worker_home"):
+            scope = home_key(hc)
+        elif hc and is_standalone(hc):
+            scope = ("host", str(hid), "")
+        else:
+            scope = ("shared", "")
+        st_norm = posixpath.normpath(str(ln["state_dir"]))
+        lp = list_path(ln["root"], ln["queue"]) if ln.get("root") and ln.get("queue") else str(ln.get("id") or "")
+        by_dir.setdefault((scope, st_norm), {}).setdefault(lp, ln)
+    seen_st: set[str] = set()
+    for (scope, st_norm), items in by_dir.items():
+        if len(items) < 2:
+            continue
+        uniq = list(items.values())
+        who = "、".join(
+            f"{(hcfg.get(ln['host']) or {}).get('label', ln['host'])} {ln['label']}"
+            + (f"（{ln['root']}/{ln['queue']}）" if ln.get("root") and ln.get("queue") else "")
+            for ln in uniq
+        )
+        key = f"state_dir_dup:{st_norm}" if st_norm not in seen_st else f"state_dir_dup:{st_norm}:{scope[1]}"
+        seen_st.add(st_norm)
+        snap["alerts"].append(alert(
+            key, "agent",
+            f"检测到 {len(uniq)} 条不同车道共用同一状态目录 {st_norm}：{who}。"
+            f"共用状态目录会导致 current 与完成标记互相覆盖、时间线重复显示，请用 labmon worker rm 摘除多余登记，或修改清单旁 .env 中的 QUEUE_STATE 后重新登记",
+        ))
 
 
 def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: float) -> None:

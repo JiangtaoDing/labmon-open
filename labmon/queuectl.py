@@ -97,6 +97,15 @@ def check_cross_project(root: str, jobs: str, project: str, snap: dict | None = 
         raise QueueError(409, f"清单 {nr}/{nj} 已登记在项目 {'、'.join(others)} 名下，禁止跨项目共用同一清单")
 
 
+def raise_add_conflict(out: str) -> None:
+    """将远端 worker add 锁内拒绝的状态目录冲突（#314）或跨项目登记冲突（#304）统一转为 HTTP 409。"""
+    msg = (out or "").strip()
+    if not msg:
+        return
+    if ("状态目录" in msg and "QUEUE_STATE" in msg) or "禁止跨项目登记同一清单" in msg:
+        raise QueueError(409, msg)
+
+
 def pool_for_target(hid: str) -> dict | None:
     """返回主机或池入口所属的共有池配置 dict；不属于共有池返回 None。"""
     if not hid:

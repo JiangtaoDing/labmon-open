@@ -1250,6 +1250,60 @@ class LaneSpecsTest(unittest.TestCase):
         self.assertEqual(last2, t - 3600)
 
 
+class StateDirDupAlertTest(unittest.TestCase):
+    """#314：采集侧兜底告警 state_dir_dup:<norm_state_dir>（同域多条不同活跃车道共用状态目录）。"""
+
+    def _run(self, lanes, hcfg):
+        snap = {"lanes": lanes, "alerts": []}
+        C._state_dir_dup_alerts(snap, {"hcfg": hcfg})
+        return snap["alerts"]
+
+    def test_dup_same_domain_alerts_agent(self):
+        hcfg = {
+            "h1": {"id": "h1", "label": "主机1", "worker_home": "/data/labmon"},
+            "h2": {"id": "h2", "label": "主机2", "worker_home": "/data/labmon"},
+        }
+        lanes = [
+            {"id": "l1", "label": "车道 1", "host": "h1", "root": "/data/proj", "queue": "jobs/a.txt", "state_dir": "/data/proj/state/"},
+            {"id": "l2", "label": "车道 2", "host": "h2", "root": "/data/proj", "queue": "jobs/b.txt", "state_dir": "/data/proj/sub/../state"},
+        ]
+        alerts = self._run(lanes, hcfg)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["key"], "state_dir_dup:/data/proj/state")
+        self.assertEqual(alerts[0]["to"], "agent")
+        self.assertIn("jobs/a.txt", alerts[0]["msg"])
+        self.assertIn("jobs/b.txt", alerts[0]["msg"])
+        self.assertIn("QUEUE_STATE", alerts[0]["msg"])
+
+    def test_distinct_same_list_returned_and_standalone_no_alert(self):
+        hcfg = {
+            "h1": {"id": "h1", "label": "主机1", "worker_home": "/data/labmon"},
+            "h2": {"id": "h2", "label": "主机2", "worker_home": "/data/labmon"},
+            "ext1": {"id": "ext1", "label": "独立1", "worker_home": "/work/labmon", "platform_kind": "other", "share": "isolated"},
+            "ext2": {"id": "ext2", "label": "独立2", "worker_home": "/work/labmon", "platform_kind": "other", "share": "isolated"},
+        }
+        # 不同 state_dir 不告警
+        self.assertEqual(self._run([
+            {"id": "l1", "label": "车道 1", "host": "h1", "root": "/data/p", "queue": "a.txt", "state_dir": "/data/p/st_a"},
+            {"id": "l2", "label": "车道 2", "host": "h2", "root": "/data/p", "queue": "b.txt", "state_dir": "/data/p/st_b"},
+        ], hcfg), [])
+        # 同 (root, queue) 重复条目不误报
+        self.assertEqual(self._run([
+            {"id": "l1", "label": "车道 1", "host": "h1", "root": "/data/p", "queue": "jobs/a.txt", "state_dir": "/data/p/st"},
+            {"id": "l2", "label": "车道 2", "host": "h2", "root": "/data/p", "queue": "./jobs/a.txt", "state_dir": "/data/p/st"},
+        ], hcfg), [])
+        # 已归还主机不计入活跃车道
+        self.assertEqual(self._run([
+            {"id": "l1", "label": "车道 1", "host": "h1", "root": "/data/p", "queue": "a.txt", "state_dir": "/data/p/st"},
+            {"id": "l2", "label": "车道 2", "host": "h2", "root": "/data/p", "queue": "b.txt", "state_dir": "/data/p/st", "returned": 1000},
+        ], hcfg), [])
+        # 两台不同独立主机同名路径不误报
+        self.assertEqual(self._run([
+            {"id": "l1", "label": "车道 1", "host": "ext1", "root": "/work/p", "queue": "a.txt", "state_dir": "/work/p/st"},
+            {"id": "l2", "label": "车道 2", "host": "ext2", "root": "/work/p", "queue": "b.txt", "state_dir": "/work/p/st"},
+        ], hcfg), [])
+
+
 class ConfigTest(unittest.TestCase):
     def test_markers(self):
         with tempfile.TemporaryDirectory() as d:

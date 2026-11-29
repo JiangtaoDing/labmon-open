@@ -116,13 +116,29 @@ def reg_dirs():
 
 
 def queue_state_conflict(queue, host, directories):
-    """登记锁内检查状态目录唯一（worker add 用）。"""
+    """登记锁内检查状态目录唯一（worker add 用，#314）：
+    复用 worker.pure.same_list（加 samefile 软链兜底）排除同一清单的重登记/搬主机，
+    若同 worker_home（含算力池待放目录）已有另一条不同清单使用相同规整 state 目录，返回中文拒绝原因。"""
+    q_state = queue.get("state")
+    if not q_state:
+        return None
+    st_norm = os.path.normpath(q_state)
+    q_path = queue.get("jobs_path") or os.path.join(queue["root"], queue["jobs"])
     for h, directory in directories.items():
         for other in registry(directory)[0]:
-            same = os.path.normpath(other["root"]) == os.path.normpath(queue["root"]) and other["jobs"] == queue["jobs"]
-            if not same and os.path.normpath(other["state"]) == os.path.normpath(queue["state"]):
-                return "状态目录 %s 已被%s %s/%s 用着：在清单旁的 .env 里给这条写不同的 QUEUE_STATE" % (
-                    queue["state"], "" if h == host else "主机 %s 上登记的" % h, other["root"], other["jobs"])
+            o_state = other.get("state")
+            if not o_state or os.path.normpath(o_state) != st_norm:
+                continue
+            same = _P.same_list(other, queue["root"], queue["jobs"])
+            if not same:
+                try:
+                    same = os.path.samefile(other.get("jobs_path") or os.path.join(other["root"], other["jobs"]), q_path)
+                except OSError:
+                    same = False
+            if not same:
+                where = "" if h == host else (("算力池 %s 上登记的" if _P.is_pool_id(h) else "主机 %s 上登记的") % h)
+                return "状态目录 %s 已被%s %s/%s 用着：请修改清单旁 .env 中的 QUEUE_STATE" % (
+                    st_norm, where, other["root"], other["jobs"])
     return None
 
 

@@ -320,6 +320,8 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             rc, out = W.run_out(sub, hid, rest, gpus, project=project if sub != "rm" else None, stop=stop,
                                 **({"home": rm_home} if sub == "rm" and rm_home else {}),
                                 **({"expect_project": project} if own and sub in ("add", "rm") else {}), **fl, **cl)
+            if sub == "add" and rc != 0:
+                QCTL.raise_add_conflict(out)
     except ConfigError as e:
         return {"rc": 3, "out": "", "err": f"[labmon] {e}\n"}
     extra = home_text(hid, may, who=who) if sub == "status" and rc == 0 else ""

@@ -318,15 +318,34 @@ class RegistryTest(WorkerBase):
         self.assertEqual(json.loads(reg.read_text())["stop"], "file:signals/stop")
 
     def test_add_refuses_shared_state_dir(self):
-        # 两条队列的状态目录相同：current、lock、完成标记会互相覆盖，不让登记
+        # 两条队列的状态目录相同：current、lock、完成标记会互相覆盖，不让登记（同机、跨主机、算力池均拦截，#314）
         for n in ("a", "b"):
             (self.d / "r" / "jobs").mkdir(parents=True, exist_ok=True)
             (self.d / "r" / "jobs" / f"{n}.txt").write_text("x|true\n")
             (self.d / "r" / "jobs" / f"{n}.env").write_text("QUEUE_STATE=state\n")
         self.assertEqual(self.w("add", str(self.d / "r"), "jobs/a.txt", "--project", "r").returncode, 0)
+        # 同主机不同清单共用 QUEUE_STATE 拒绝
         r = self.w("add", str(self.d / "r"), "jobs/b.txt", "--project", "r")
         self.assertEqual(r.returncode, 2)
         self.assertIn("状态目录", r.stderr)
+        self.assertIn("jobs/a.txt", r.stderr)
+        self.assertIn("QUEUE_STATE", r.stderr)
+        # 同共享域另一主机（及算力池）不同清单共用 QUEUE_STATE 拒绝
+        r_other = subprocess.run([sys.executable, str(WORKER), "add", str(self.d / "r"), "jobs/b.txt",
+                                  "--project", "r", "--host", "u"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r_other.returncode, 2)
+        self.assertIn("主机 t 上登记的", r_other.stderr)
+        self.assertIn("QUEUE_STATE", r_other.stderr)
+        r_pool = subprocess.run([sys.executable, str(WORKER), "add", str(self.d / "r"), "jobs/b.txt",
+                                 "--project", "r", "--host", "pool"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r_pool.returncode, 2)
+        self.assertIn("QUEUE_STATE", r_pool.stderr)
+        # 同一清单重登记（含不同路径写法 ./jobs/a.txt 与换主机搬到 u）允许
+        r_same = self.w("add", str(self.d / "r"), "./jobs/a.txt", "--project", "r")
+        self.assertEqual(r_same.returncode, 0, r_same.stderr)
+        r_move = subprocess.run([sys.executable, str(WORKER), "add", str(self.d / "r" / "jobs"), "a.txt",
+                                 "--project", "r", "--host", "u"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r_move.returncode, 0, r_move.stderr)
 
     def test_add_requires_project(self):
         # 项目 id 只认登记时写的 --project（就是看板项目 id），不写就不登记

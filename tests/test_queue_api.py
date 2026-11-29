@@ -422,6 +422,17 @@ class QueueOpsAndServerTest(unittest.TestCase):
                         "project": "pa", "host": "h1", "jobs": "q1.txt", "lines": ["j11 | echo 11"],
                     }))
                 self.assertEqual(cm.exception.code, 409)
+
+            # POST /api/worker/add 远端返回状态目录冲突时转为 HTTP 409（#314）
+            dup_msg = "状态目录 /data/state 已被主机 h1 上登记的 /data/q1.txt 用着：请修改清单旁 .env 中的 QUEUE_STATE\n"
+            with mock.patch.object(SV.W, "run_out", return_value=(2, dup_msg)):
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/worker/add", {
+                        "project": "pa", "host": "h1", "args": [str(self.pa_root), "q2.txt"],
+                    }))
+                self.assertEqual(cm.exception.code, 409)
+                err_body = json.loads(cm.exception.read())
+                self.assertIn("QUEUE_STATE", err_body["error"])
         finally:
             srv.shutdown()
             srv.server_close()

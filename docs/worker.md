@@ -73,7 +73,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 - **一条清单只归一台**（#95）：`worker add` 把同一 worker_home 下别的主机（含已归还的、主机清单里已没有的）上同一条清单的登记搬过来，两边的事件里各记一条；
   原主机手上正在跑的照样跑完、由它自己收尾（它的 worker 重启了也照样接管，`adopt_left`；`run --replace` 升级时按旧 worker 退出前最后一轮写下的状态找），这台按 `current` 等它跑完再接着放，输出里写明。若原队列已被摘除且状态目录（含 `current`）被用户删除，但本机原 PID 仍存活且命令行匹配 `labmon-job:<任务名>`，重启时 `adopt_left` 仍将其重新纳入 `running` 继续记账与监控，不重建已删状态目录；退出收尾时安全跳过写 `.done`/`.failed`/`current`/`queue.log`，正常释放记账并记录 `worker.log`、`end` 事件与 `usage.jsonl`（#310）。进程已死且无 `current` 时不误接管也不误报中断。
   只删比这次登记旧的（按共享盘上登记文件的修改时间，各台同一个时钟）：别处刚登记了更晚的，这次让给那边、退出码 2，两个会话同时登记到两台不会互相删光。
-  共用状态目录的检查也跨主机：别的主机上另一条清单用着同一个状态目录同样拒绝。查、写、比、删整段在共享盘上同一把锁里（`<worker_home>/hosts/registry.lock`），两个会话同时登记不会按过期的比较互删；
+  共用状态目录的检查也跨主机（含算力池待放目录，#314）：`worker add` 在共享盘登记锁内经 `queue_state_conflict` 复核（用 `same_list` 排除同一清单本身重登记/搬主机），若同 `worker_home`（或同独立主机）已有另一条不同清单使用相同规整 `QUEUE_STATE` 直接拒绝，看板 `POST /api/worker/add` 统一返回 HTTP 409 并提醒修改清单旁 `.env` 中的 `QUEUE_STATE`；采集侧 `collect._state_dir_dup_alerts` 对历史遗留或登记后手动改 `.env` 导致的多车道共用 `state_dir` 产出 `state_dir_dup:<state_dir>`（`to="agent"`）兜底告警。查、写、比、删整段在共享盘上同一把锁里（`<worker_home>/hosts/registry.lock`），两个会话同时登记不会按过期的比较互删；
   worker 开跑一个任务时，从核登记还在、没有 `current` 到写下 `current` 也在这把锁里，搬登记插不到中间，新主机看得到原主机刚放的那个。
   搬来以后原主机还在跑的那个任务，项目页照样显示在跑、有进度：看板探针认 `current` 里放行的主机，不是这台的不查 PID（那是别的容器的），按在跑算。
   两台都登记着（旧版留下的）时，较旧的那台在较新的那台在用（worker 在、没 stop 过）期间不碰这条清单，状态里也不列，事件记一次；要在这台跑就再 `worker add` 一次。
