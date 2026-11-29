@@ -4394,4 +4394,50 @@ t("project", "多主机（8 台/16 卡）承载力优化（#259）：摘要模�
   ok(!h2.includes('<details class="res"'), "独立页 < 4 台主机资源卡保持默认展开");
 });
 
+t("overview", "#319 首页平台登录态提示条（仅 canOps 管理员）与「本期不续」徽标/按钮", () => {
+  // 1. 正常登录态（state="ok"）：首页不占版面，无 #sessbar
+  const okHtml = page(O, "#/");
+  ok(!okHtml.includes('id="sessbar"'), "正常登录态首页不应渲染 #sessbar");
+
+  // 2. 快过期（state="expiring"）：仅对 canOps 管理员显示温和提示条与「续登」
+  const OV_EXP = structuredClone(OV);
+  OV_EXP.fleet.ops.session = {logged_in: true, at: OV.generated - 38 * 3600, until: OV.generated + 6 * 3600, state: "expiring", probe_t: OV.generated - 1800, probe_err: null, lost_at: null, lost_why: null};
+  const OE = ovCtx(OV_EXP, RR, "#/");
+  run(OE, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+  const hExp = el(OE, "view").innerHTML;
+  clean(hExp, "sessionBar expiring");
+  has(hExp, 'id="sessbar"', "expiring 应渲染 #sessbar");
+  has(hExp, "平台登录即将过期", "expiring 应显示温和提示文案");
+  has(hExp, ">续登</button>", "expiring 应提供「续登」按钮");
+  ok(!hExp.includes('class="lanbar bad"'), "expiring 不应使用醒目红条样式");
+
+  // 普通用户（非 canOps）：即使 expiring/expired 也不渲染 #sessbar
+  run(OE, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
+  ok(!el(OE, "view").innerHTML.includes('id="sessbar"'), "普通用户首页不应渲染 #sessbar");
+
+  // 3. 已失效（state="expired"）+ 开启 auto_renew + 单台「本期不续」豁免
+  const OV_LOST = structuredClone(OV);
+  OV_LOST.fleet.ops.session = {logged_in: false, at: null, until: null, state: "expired", probe_t: OV.generated - 600, probe_err: null, lost_at: OV.generated - 600, lost_why: "令牌失效"};
+  const srvB = OV_LOST.fleet.servers.find(x => x.id === "srv-b");
+  OV_LOST.fleet.ops.auto_renew = {enabled: true, window_h: 24, force_warn_min: 60, force_renew_min: 30,
+    skip: {"srv-b": {lease_end: srvB.lease_end, by: "boss", t: OV.generated - 300}}, tried: {}};
+  const OL = ovCtx(OV_LOST, RR, "#/");
+  run(OL, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+  const hLost = el(OL, "view").innerHTML;
+  clean(hLost, "sessionBar expired");
+  has(hLost, 'class="lanbar bad" id="sessbar"', "expired 应渲染醒目红条");
+  has(hLost, ">立即登录</button>", "expired 应提供「立即登录」按钮");
+
+  // 组内卡片与抽屉展示「本期不续」徽标与「恢复自动续租」/「本期不续」切换按钮
+  const hFleet = page(OL, "#/fleet");
+  clean(hFleet, "fleet skipBadge");
+  has(hFleet, ">本期不续</span>", "标了本期不续的服务器卡片应显示「本期不续」徽标");
+  const hDrwB = page(OL, "#/fleet/srv/srv-b");
+  clean(hDrwB, "fleet srv-b drawer");
+  has(hDrwB, ">恢复自动续租</button>", "已豁免服务器抽屉应显示「恢复自动续租」按钮");
+  const hDrwD = page(OL, "#/fleet/srv/srv-d");
+  clean(hDrwD, "fleet srv-d drawer");
+  has(hDrwD, ">本期不续</button>", "开启自动续租后未豁免服务器抽屉应显示「本期不续」按钮");
+});
+
 Promise.all(PEND).then(() => process.stdout.write(JSON.stringify(R)));

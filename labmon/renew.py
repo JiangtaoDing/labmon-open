@@ -36,6 +36,7 @@ MARGIN_S = 3600                  # 截止 = 到期前这么多秒，留给人来
 AUTO_H = 24                      # 缺省：到期前这么多小时自动预备（截止准入，跑得完的照常跑）
 EXTRA_S = 12 * 3600              # drain、截止指令的兜底期限：到期后再过这么久自动失效，忘了解除也不会一直挡着
 DONE_GRACE_S = 300               # 续租完成但无新租期时，跳过旧租期自动预备的宽限秒数（覆盖在途采集）
+WAKE_KEEP_S = 24 * 3600          # 续租完成唤醒实验会话的消息在全局快照 wake 里保留多久（#319）
 LOCK = threading.Lock()
 
 
@@ -50,7 +51,21 @@ def state() -> dict:
     st.setdefault("loss", {})
     st.setdefault("renewing", {})
     st.setdefault("done", {})
+    st.setdefault("wakes", [])
     return st
+
+
+def _add_wake(st: dict, hid: str, msg: str, now: int) -> None:
+    ws = [w for w in (st.get("wakes") or []) if now - (w.get("t") or 0) < WAKE_KEEP_S]
+    ws.append({"key": f"renew_ready:{hid}:{now}", "host": hid, "msg": msg, "t": now})
+    st["wakes"] = ws
+
+
+def wakes(t: float | None = None) -> list[dict]:
+    """续租完成并恢复放行后给 labmon wait 的消息（经 overview._notices 并入全局快照 wake，按 host 定向唤醒相关项目，#319）。"""
+    now = time.time() if t is None else t
+    return [{"key": w["key"], "host": w["host"], "msg": w["msg"]}
+            for w in state().get("wakes") or [] if w.get("key") and w.get("host") and now - (w.get("t") or 0) < WAKE_KEEP_S]
 
 
 def _update(fn):
@@ -92,8 +107,10 @@ def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr=_ovr) -> 
     if rc:
         raise P.PlatformError(f"给 worker 下指令失败（退出码 {rc}）")
     def put(st):
-        st["res"][hid] = {"t": round(time.time()), "auto": auto, "mode": mode, "state": "waiting", "deadline": dl}
+        st["res"][hid] = {"t": round(time.time()), "auto": auto, "mode": mode, "state": "waiting", "deadline": dl,
+                          "end": round(lease_end) if lease_end else None}
         st["kept"].pop(hid, None)
+        st["done"].pop(hid, None)
     _update(put)
     _event(hid, msg)
     return msg
@@ -101,15 +118,21 @@ def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr=_ovr) -> 
 
 def cancel(hid: str, lease_end: float | None = None, ovr=_ovr, t: float | None = None) -> str:
     """撤掉预备、恢复放行。记下这一期的到期时刻：在自动预备的时段里取消的，check 这一期不再自动预备。"""
-    if hid not in state()["res"]:
+    cur = state()["res"].get(hid)
+    if cur is None:
         return "没有预备"
     rc = _release(hid, ovr)
     if rc:
         raise P.PlatformError(f"解除失败（退出码 {rc}）")
+    now = round(t if t is not None else time.time())
+    was_held = cur.get("state") == "held"
+
     def put(st):
         st["res"].pop(hid, None)
         if lease_end:
-            st["kept"][hid] = {"end": round(lease_end), "t": round(t or time.time())}
+            st["kept"][hid] = {"end": round(lease_end), "t": now}
+        if was_held:
+            _add_wake(st, hid, f"{hid} 续租后已恢复放行（预备/drain 已解除），可恢复安排任务", now)
     _update(put)
     _event(hid, "取消预备续租，恢复放行")
     return "已取消，恢复放行"
@@ -201,9 +224,18 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
         if r is None:
             e["renew"] = None
             continue
-        if r.get("state") == "held":              # 续租完、本地文件已丢：等人处理后点「恢复放行」
+        if r.get("state") == "held":              # 续租完、本地文件已丢：等人处理后点「恢复放行」，绝不因换新租期自动解除
             e["renew"] = r
             continue
+        old_end = r.get("end") or (r["deadline"] + MARGIN_S if r.get("deadline") else None)
+        if end and old_end and end > old_end + 600:  # 已换新租期（如网页手动续租或历史竞态残留）：自动解除旧预备/drain 并唤醒实验会话
+            if _release(e["id"], ovr) == 0:
+                now_i = round(t)
+                wake_msg = f"{e['label']} 已换新租期（约到 {fmt_time(end)}），旧预备续租已自动解除、可恢复安排任务"
+                change(lambda s, hid=e["id"], wm=wake_msg, ni=now_i: (s["res"].pop(hid, None), _add_wake(s, hid, wm, ni)))
+                _event(e["id"], f"{e['label']} 已换新租期（约到 {fmt_time(end)}），自动解除旧预备续租")
+                e["renew"] = None
+                continue
         sts = e.get("status") or {}
         # 暂停占位（等人删标记才退出）不算在跑：不等它，续租打断了也只是重开后接着停（同借卡的跑完就还）
         run, wait = [j for j in sts.get("running", []) if not j.get("hold")], sts.get("waiting", [])
@@ -265,10 +297,11 @@ def after(hid: str, label: str, lease_end: float | None, start_worker=_start_wor
                                                         "why": why, "loss": loss}))
     rc, out = start_worker(hid)
     notes.append("worker 已拉起" if rc == 0 else f"worker 拉起失败（退出码 {rc}）")
+    was_res = hid in state()["res"]
     drop_res = False
     if loss.get("fatal"):
         notes.append(f"保持不放行：{_names(loss['fatal'])} 要用的本地文件已清空，处理后点「恢复放行」")
-    elif hid in state()["res"]:
+    elif was_res:
         rc2 = _release(hid, ovr)
         notes.append("已恢复放行" if rc2 == 0 else f"解除预备失败（退出码 {rc2}）")
         drop_res = rc2 == 0
@@ -277,12 +310,17 @@ def after(hid: str, label: str, lease_end: float | None, start_worker=_start_wor
             _update(lambda st: st["res"].pop(hid, None))
         raise P.PlatformError("；".join(notes))
     now = round(t if t is not None else time.time())
+    ready_wake = not loss.get("fatal") and (not was_res or drop_res)
+    wake_msg = (f"{label} 续租已完成" + (f"（新租期约到 {fmt_time(lease_end)}）" if lease_end else "")
+                + "，预备已解除、worker 已恢复可用，可恢复安排任务")
 
     def finish(st):
         if drop_res:
             st["res"].pop(hid, None)
         st["renewing"].pop(hid, None)
         st["done"][hid] = {"t": now, "end": round(lease_end) if lease_end else None}
+        if ready_wake:
+            _add_wake(st, hid, wake_msg, now)
     _update(finish)
     msg = f"{label} 续租完成" + (f"，新租期约到 {fmt_time(lease_end)}" if lease_end else "") + f"：{'；'.join(notes)}"
     _event(hid, msg, out.strip()[-400:])

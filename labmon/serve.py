@@ -362,9 +362,10 @@ class Overview(_Collector):
                 trouble("工作台", None)
                 return
             self.wake_moved(snap)
-            notify(snap["notices"])             # 掉线、恢复、租期将到：弹系统通知
+            auto_msgs = FO.auto_tick(snap)      # 平台登录态低频探活、临期推送与两段式自动续租（#319，仅主节点且默认关闭自动续租）
+            notify(snap["notices"] + auto_msgs)             # 掉线、恢复、租期将到：弹系统通知
             push_host_users(snap.get("host_notices") or {})
-            for msg in snap["notices"] + O.relaunch(snap):   # 容器重启后自动拉起 worker（主机清单 worker = "auto"）
+            for msg in snap["notices"] + auto_msgs + O.relaunch(snap):   # 容器重启后自动拉起 worker（主机清单 worker = "auto"）
                 log("全局页：" + msg)
             trouble("工作台", None)
         except Exception:  # noqa: BLE001 — 服务不因一次采集出错退出
@@ -1631,11 +1632,17 @@ class Handler(BaseHTTPRequestHandler):
             cfg = F.conf()
             if not cfg:
                 return self._json(404, {"error": "主机清单里没有 [fleet] 段"})
-            if act == "captcha" or act in FO.KINDS:
+            if act in ("captcha", "login") or act in FO.KINDS:
                 if not L.check(force=True)["ok"]:
                     return self._json(409, {"error": OFFLINE})
             if act == "captcha":
                 return self._json(200, FO.captcha(cfg))
+            if act == "login":                             # 首页一键纯补登（#319）：仅刷新平台令牌，不触发续租/关机
+                return self._json(200, FO.login_only(cfg, str(body.get("code") or "").strip() or None,
+                                                     tok=body.get("tok") or None, account=who.name))
+            if act == "skip_renew":                        # 单台按期切换「本期不续」豁免（#319）
+                return self._json(200, FO.set_skip_renew(str(body.get("id") or ""), bool(body.get("skip")),
+                                                         cfg=cfg, account=who.name))
             if act in FO.KINDS:
                 kw = {}
                 if act != "sync":

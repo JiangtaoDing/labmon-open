@@ -83,6 +83,19 @@ async function fopAct(act, body) {
         catch (e) { if (POP === pop) pop.err = e.message || String(e); }
       }
     }
+    else if (act === "plogin") {
+      popToggle("plogin", "", {route: location.hash, trigger: "home-plogin"});
+      const pop = POP;
+      if (pop) {
+        try {
+          const j = await fleetPost("captcha");
+          if (POP === pop) { FCAP = {code: j.code, tok: j.tok, input: "", t: Date.now(), next: {act: "login", body: {}}, pop: "plogin"}; FFOCUS = "fcapin"; }
+        } catch (e) { if (POP === pop) pop.err = e.message || String(e); }
+      }
+    }
+    else if (act === "skiprenew") {
+      OPS = await fleetPost("skip_renew", {id: body.ids[0], skip: body.kind === "1"});
+    }
     else if (act === "renewone") popToggle("renew", body.ids[0]);
     else if (act === "renew1") { await dismissDone(); await startOp("renew", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
     else if (act === "rpop") popToggle(body.kind, body.ids[0]);          // 主机页的预备续租、取消预备
@@ -180,7 +193,7 @@ async function fopAct(act, body) {
           else FCAP = null;
         }
         if (FWIZ === wiz) FWIZ = null;
-        pollOps();
+        if (cap.next.act !== "login") pollOps();
       } catch (e) { if (FCAP === cap) { cap.err = e.message; FFOCUS = "fcapin"; } }
       cap.busy = false;
     } else if (act === "dismiss" || act === "logout") OPS = await fleetPost(act);
@@ -192,10 +205,23 @@ async function fopAct(act, body) {
   render(false);
 }
 const fopBtn = (act, text, cls = "", hint = "") => `<button class="btn ${cls}" data-fop="${act}" ${hint ? tip(hint) : ""}>${text}</button>`;
-const capBox = () => `<div class="rn-note">登录平台后${esc(opName(FCAP.next.act))}。<span class="sm mut">同一账号只保留一个登录：网页上正在用这个账号的人会被顶下线。</span></div>
+const capBox = () => {
+  const pure = FCAP.next.act === "login";
+  return `<div class="rn-note">${pure ? "补登平台（仅刷新登录态，不触发续租或关机）" : `登录平台后${esc(opName(FCAP.next.act))}`}。<span class="sm mut">同一账号只保留一个登录：网页上正在用这个账号的人会被顶下线。</span></div>
   <div class="rn"><span class="cap-code" data-fop="newcode" ${tip("看不清或过期了：点一下换一张")}>${esc(FCAP.code)}</span>
   <input id="fcapin" class="cap-in" autocomplete="off" spellcheck="false" placeholder="输入验证码" value="${esc(FCAP.input || "")}">
-  ${fopBtn("go", "登录并开始", "pri")}${FCAP.pop ? popX : fopBtn("close", "取消")}<span id="capage" class="sm mut">${capAge()}</span></div>${FCAP.err ? `<div class="rn-err">${esc(FCAP.err)}</div>` : ""}`;
+  ${fopBtn("go", pure ? "登录" : "登录并开始", "pri")}${FCAP.pop ? popX : fopBtn("close", "取消")}<span id="capage" class="sm mut">${capAge()}</span></div>${FCAP.err ? `<div class="rn-err">${esc(FCAP.err)}</div>` : ""}`;
+};
+// 单台按期「本期不续」豁免（#319）：卡片、详情抽屉、主机页共用
+const skipInfo = x => { const r = x?.lease_end ? fops().auto_renew?.skip?.[x.id] : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };
+const skipBadge = x => { const r = skipInfo(x); return r ? `<span class="badge b-warn" ${tip(`已标「本期不续」（${ts(r.lease_end)} 到期这一期不自动续租${r.by ? "，由 " + r.by + " 设置" : ""}），换期自动清除`)}>本期不续</span>` : ""; };
+function skipRenewBtn(x) {
+  if (!canOps() || !x || x.off || !x.lease_end) return "";
+  const sk = skipInfo(x), ar = fops().auto_renew;
+  if (!ar?.enabled && !sk) return "";
+  const dis = fops().op?.active ? "disabled" : "";
+  return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与本期自动续租（含临期强续保卡）" : "标记本期不自动续租（绑定当前到期时刻，换期自动清除）")}>${sk ? "恢复自动续租" : "本期不续"}</button>`;
+}
 function syncPop(btn) {
   const open = popIs("sync", "");
   return popConfirm(btn, open, !open ? "" : FCAP?.pop ? capBox() : POP.err

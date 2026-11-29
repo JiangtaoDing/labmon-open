@@ -4,7 +4,22 @@ const lanBar = () => LANOFF() ? `<div class="lanbar"><b>本机不在内网</b><s
   + `这期间不探测、不报掉线，统计里算没有数据；续租、换人等平台操作要回到内网再做。回到内网后下一轮采集自动恢复。</span></div>` : "";
 // 这台看板服务是备用（服务租约，#163）：各页顶上一条，说主是谁、何时能接管；数据停在当主时的最后一轮，写操作回 409
 const standbyBar = () => D.server?.role === "standby" ? `<div class="lanbar"><b>备用</b><span>${esc(D.server.say || "")}</span></div>` : "";
-const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep"]);
+// 首页顶部平台登录态紧凑提示条（#319）：仅对具平台操作许可的管理员展示；正常不占版面
+function sessionBar() {
+  if (!canOps() || !D.fleet?.ops?.session) return "";
+  const o = fops(), s = o.session || {}, ar = o.auto_renew || {}, st = s.state;
+  const expiring = st === "expiring";
+  const lost = st === "expired" || (st === "none" && ar.enabled);
+  if (!expiring && !lost) return "";
+  const open = popIs("plogin", ""), dis = o.op?.active ? "disabled" : "";
+  const btn = `<button class="btn mini-btn${lost ? " pri" : ""}" id="home-plogin" data-fop="plogin" ${dis} ${tip("仅刷新平台登录态，不触发任何续租或关机操作")}>${lost ? "立即登录" : "续登"}</button>`;
+  const pop = popConfirm(btn, open, !open ? "" : FCAP?.pop === "plogin" ? capBox() : POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "", FCAP?.pop === "plogin" ? null : "", FCAP?.pop === "plogin");
+  const msg = expiring
+    ? `<b>平台登录即将过期</b><span>将于 ${ts(s.until)} 到期（约剩 ${dur(Math.max(0, (s.until || 0) - D.generated))}），可提前补登免中断自动续租</span>`
+    : `<b>平台登录已失效</b><span>${s.lost_why ? esc(s.lost_why) : "当前未登录平台"}${ar.enabled ? "；自动续租已暂停，请补登后恢复" : ""}</span>`;
+  return `<div class="lanbar${lost ? " bad" : ""}" id="sessbar">${msg}<span class="sp"></span>${pop}</div>`;
+}
+const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep", "plogin", "skiprenew"]);
 const noNet = (e, el) => flashTip(e, "本机不在内网：回到内网再操作", el);
 // 项目页用 iframe 嵌入：每个项目一个，切走时只隐藏，回来不重新加载、状态不丢。FRAME 是正显示的那个项目
 let FRAME = null;
@@ -63,7 +78,7 @@ function render(how) {
     return fitPops();                                   // 项目页的「管理」抽屉里也有弹窗（#143：以前这条路不量，靠右的伸出屏幕）
   }
   FRAME = null; view.hidden = false; frames.hidden = true; TLH = null;
-  const html = standbyBar() + lanBar() + (r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "fleet" ? fleetPage() : r.kind === "log" ? logPage(r.f)
+  const html = standbyBar() + lanBar() + (r.kind === "home" ? sessionBar() : "") + (r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "fleet" ? fleetPage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab)}</div>` : home());
   if (how || html !== LAST) {
     const m = document.getElementById("main"), y = m.scrollTop;

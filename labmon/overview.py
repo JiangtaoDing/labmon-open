@@ -676,7 +676,7 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
         fleet = FV.view(hosts, t)                     # 组内服务器：fleet 线程探到的现状（这里不连 ssh）
     except Exception as x:  # noqa: BLE001
         fleet = {"error": f"组内服务器数据读不了：{x}", "servers": [], "mine": []}
-    return notices, wake + _voided(hosts, t) + told(t), disk, fleet, cfg     # told：页面上的改动（搬、移除登记，恢复、暂停项目；#121）
+    return notices, wake + R.wakes(t) + _voided(hosts, t) + told(t), disk, fleet, cfg     # told：页面上的改动（搬、移除登记，恢复、暂停项目；#121）；R.wakes：续租完成恢复排任务（#319）
 
 
 def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | None:

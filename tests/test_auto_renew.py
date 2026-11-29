@@ -1,0 +1,492 @@
+"""Issue #319 两段式自动续租、平台登录态低频探活与纯补登、续租完成唤醒实验会话的离线测试。
+
+    LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 python3.11 -m unittest tests.test_auto_renew -v
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import NO_HOSTS, board, make_token, post_req, register  # noqa: E402
+from test_fleetops import FleetPlat, PRIV, cfg as plat_fleet_cfg  # noqa: E402
+from labmon import serve as SV  # noqa: E402
+
+os.environ["LABMON_LAN"] = "on"
+os.environ["LABMON_HOSTS"] = NO_HOSTS
+os.environ["LABMON_NO_NOTIFY"] = "1"
+os.environ["LABMON_NO_KEYCHAIN"] = "1"
+
+from labmon import fleet as F  # noqa: E402
+from labmon import fleetops as FO  # noqa: E402
+from labmon import lease as LS  # noqa: E402
+from labmon import platform as P  # noqa: E402
+from labmon import projects as PJ  # noqa: E402
+from labmon import renew as R  # noqa: E402
+from labmon import users as U  # noqa: E402
+from labmon import waits as WT  # noqa: E402
+from labmon.records import records  # noqa: E402
+from labmon.state import save_json, state_dir  # noqa: E402
+
+
+def _post(url: str, body: dict, token: str) -> tuple[int, dict]:
+    import urllib.error
+    import urllib.request
+    req = post_req(url, json.dumps(body).encode())
+    req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def _jwt_with_exp(exp: float) -> str:
+    hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
+    pay = base64.urlsafe_b64encode(json.dumps({"exp": round(exp)}).encode()).decode().rstrip("=")
+    return f"{hdr}.{pay}.sig"
+
+
+class AutoRenewTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name).resolve()
+        self.plat = FleetPlat(lag=0)
+        self.addCleanup(self.plat.srv.shutdown)
+        self.addCleanup(self.plat.srv.server_close)
+        self.addCleanup(self.tmp.cleanup)
+        self.env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.d / "state"),
+            "LABMON_SECRETS": str(self.d / "secrets"),
+            "LABMON_HOSTS": NO_HOSTS,
+            "LABMON_LAN": "on",
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        FO.SESS.update(cli=None, at=None, user=None, pending=None, captcha_at=0.0, tried=True)
+        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, pending=None, captcha_at=0.0, tried=False))
+
+    def _cfg(self, **extra) -> dict:
+        c = plat_fleet_cfg(self.plat.url)
+        c.update(extra)
+        return c
+
+    def _login_sess(self, now: float, ttl_s: float = 40 * 3600) -> P.Client:
+        cli = P.Client(self.plat.url)
+        code = cli.captcha()
+        cli.login("u", "pw", code)
+        tok = _jwt_with_exp(now + ttl_s)
+        self.plat.tokens.add(tok)
+        cli.token = tok
+        FO.SESS.update(cli=cli, at=round(now), user="u", pending=None, tried=True)
+        P.save_session(cli, "u", now)
+        FO._mark_session_ok(now)
+        return cli
+
+    def _set_fleet_state(self, sid: str, *, lease_end: float, state: str = "keepalive", work=None, down: bool = False, extra_sample: dict | None = None):
+        started = lease_end - 7 * 86400
+        sts = F._load_state()
+        smp = {"state": state, "work": work or [], "started": started, "share": state in ("idle", "keepalive")}
+        if extra_sample:
+            smp.update(extra_sample)
+        sts[sid] = {
+            "started": started,
+            "last": lease_end - 3600,
+            "down": "连不上" if down else None,
+            "fails": 3 if down else 0,
+            "sample": smp,
+        }
+        F._save_state(sts)
+
+    # ---------- 模块 A：低频探活、提前 12h 预警、纯补登与推送节制 ----------
+    def test_probe_session_lifecycle(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg()
+        self._login_sess(now, ttl_s=40 * 3600)
+
+        # 未满 5 小时：跳过不请求平台
+        self.plat.calls.clear()
+        r = FO.probe_session(cfg, hosts=[], t=now + 3600)
+        self.assertEqual(r["action"], "skip")
+        self.assertEqual(self.plat.calls, [])
+
+        # 满 5 小时：调一次只读 pools() 成功
+        r = FO.probe_session(cfg, hosts=[], t=now + FO.PROBE_INTERVAL_S + 10)
+        self.assertEqual(r["action"], "ok")
+        self.assertEqual(len(self.plat.calls), 1)
+        self.assertIn("/submitWork/getResourcePool/1", self.plat.calls[0][0])
+        self.assertEqual(FO.session(now + FO.PROBE_INTERVAL_S + 10)["state"], "ok")
+
+        # 5xx / 网络失败：仅记 probe_err，不清登录态、绝不重试
+        self.plat.calls.clear()
+        self.plat.fail["/submitWork/getResourcePool/1"] = "临时超时"
+        r = FO.probe_session(cfg, hosts=[], t=now + 2 * FO.PROBE_INTERVAL_S + 20)
+        self.assertEqual(r["action"], "error")
+        self.assertEqual(len(self.plat.calls), 1)
+        s = FO.session(now + 2 * FO.PROBE_INTERVAL_S + 20)
+        self.assertTrue(s["logged_in"])
+        self.assertIn("临时超时", s["probe_err"])
+        self.plat.fail.pop("/submitWork/getResourcePool/1")
+
+        # JWT 距到期 ≤ 12h 标 expiring
+        near_exp = now + 40 * 3600 - 10 * 3600
+        self.assertEqual(FO.session(near_exp)["state"], "expiring")
+
+        # 认证失效（被网页顶下线）：立即 drop_session、标 expired，之后不再探活
+        self.plat.kick()
+        self.plat.calls.clear()
+        r = FO.probe_session(cfg, hosts=[], t=now + 3 * FO.PROBE_INTERVAL_S + 30)
+        self.assertEqual(r["action"], "auth_failed")
+        self.assertEqual(len(self.plat.calls), 1)
+        s = FO.session(now + 3 * FO.PROBE_INTERVAL_S + 30)
+        self.assertFalse(s["logged_in"])
+        self.assertEqual(s["state"], "expired")
+        self.assertIsNone(P.secret("platform-token", "u"))
+
+        # 再次调用探活：已停探，不再请求平台
+        self.plat.calls.clear()
+        r2 = FO.probe_session(cfg, hosts=[], t=now + 4 * FO.PROBE_INTERVAL_S + 40)
+        self.assertEqual(r2["action"], "skip")
+        self.assertEqual(self.plat.calls, [])
+
+    def test_pre_renew_probe_and_session_notices_throttle(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24)
+        self._login_sess(now, ttl_s=10 * 3600)
+        # 主机在 27 小时后到期 → 3 小时后进入 24h 温和窗口（≤ 6h 预探窗口）
+        self._set_fleet_state("a", lease_end=now + 27 * 3600)
+        self.plat.calls.clear()
+        r = FO.probe_session(cfg, hosts=[], t=now + FO.PRE_RENEW_MIN_GAP_S + 10)
+        self.assertEqual(r["action"], "ok")
+        self.assertEqual(r["pre"], ["a"])
+        # 同窗口不重复预探
+        self.plat.calls.clear()
+        r2 = FO.probe_session(cfg, hosts=[], t=now + FO.PRE_RENEW_MIN_GAP_S + 100)
+        self.assertEqual(r2["action"], "skip")
+        self.assertEqual(self.plat.calls, [])
+
+        # 无 ≤ 24h 临期主机：即使 expiring 也不推送
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 2000), [])
+
+        # 改为 ≤ 24h 临期主机：推送一次，二次调用去重
+        self._set_fleet_state("a", lease_end=now + 12 * 3600)
+        msgs = FO.session_notices(cfg, hosts=[], t=now + 2000)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("续登", msgs[0])
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 2100), [])
+
+    def test_pure_login_and_skip_renew_routes_and_permissions(self):
+        hosts_toml = self.d / "hosts.toml"
+        hosts_toml.write_text(
+            f'[fleet]\nplatform = "{self.plat.url}"\nplatform_user = "u"\n'
+            f'private_pools = ["{PRIV}"]\nauto_renew = true\n'
+            f'[[fleet.servers]]\nid = "s1"\nholder = "AA"\nssh = "root@192.0.2.29"\nport = 15001\npool = "{PRIV}"\n'
+        )
+        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hosts_toml)}):
+            P.set_secret("platform", "u", "pw")
+            self._set_fleet_state("s1", lease_end=time.time() + 12 * 3600)
+            srv = board(self, scopes=("admin",))
+            import threading
+            pub = SV.Listener(("127.0.0.1", 0), srv)
+            threading.Thread(target=pub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(pub.server_close)
+            self.addCleanup(pub.shutdown)
+            lan_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            pub_url = f"http://127.0.0.1:{pub.server_address[1]}"
+            admin_tok = os.environ["LABMON_TOKEN"]
+            # 1. 普通用户调用纯补登 / 本期不续一律 403
+            u_bearer = make_token("amy", "user", ("read", "project"))
+            st, _ = _post(lan_url + "/fleet/op/login", {"code": "1234"}, u_bearer)
+            self.assertEqual(st, 403)
+            st, _ = _post(lan_url + "/fleet/op/skip_renew", {"id": "s1", "skip": True}, u_bearer)
+            self.assertEqual(st, 403)
+
+            # 2. 公网入口未开 public_ops 的管理员 403
+            st, _ = _post(pub_url + "/fleet/op/login", {"code": "1234"}, admin_tok)
+            self.assertEqual(st, 403)
+            st, _ = _post(pub_url + "/fleet/op/skip_renew", {"id": "s1", "skip": True}, admin_tok)
+            self.assertEqual(st, 403)
+
+            # 3. 管理员内网取验证码并纯补登：不产生后台 op，只刷新登录态
+            st, cap = _post(lan_url + "/fleet/op/captcha", {}, admin_tok)
+            self.assertEqual(st, 200)
+            st, res = _post(lan_url + "/fleet/op/login", {"code": cap["code"], "tok": cap["tok"]}, admin_tok)
+            self.assertEqual(st, 200)
+            self.assertTrue(res["session"]["logged_in"])
+            self.assertEqual(res["session"]["state"], "ok")
+            self.assertIsNone(res["op"])
+            self.assertIsNotNone(P.secret("platform-token", "u"))
+
+            # 4. 管理员内网设置并取消「本期不续」
+            st, res = _post(lan_url + "/fleet/op/skip_renew", {"id": "s1", "skip": True}, admin_tok)
+            self.assertEqual(st, 200)
+            self.assertIn("s1", res["auto_renew"]["skip"])
+            st, res = _post(lan_url + "/fleet/op/skip_renew", {"id": "s1", "skip": False}, admin_tok)
+            self.assertEqual(st, 200)
+            self.assertNotIn("s1", res["auto_renew"]["skip"])
+
+    # ---------- 模块 B：两段式自动续租、豁免、熔断与串行 ----------
+    def test_auto_renew_disabled_by_default(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg()  # 默认 auto_renew=False
+        self._login_sess(now)
+        self._set_fleet_state("a", lease_end=now + 10 * 60, state="keepalive")
+        called = []
+        msgs = FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(called, [])
+        self.assertEqual(msgs, [])
+
+    def test_gentle_auto_renew_idle_vs_busy_and_trip_no_retry(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        self._login_sess(now)
+        # a 正在跑实验（不满足第一段温和空闲），b 只有保活（满足第一段）
+        self._set_fleet_state("a", lease_end=now + 10 * 3600, state="job", work=[{"kind": "job", "label": "train.py"}])
+        self._set_fleet_state("b", lease_end=now + 12 * 3600, state="keepalive")
+        called = []
+        FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0][1]["ids"], ["b"])
+        self.assertEqual(called[0][1]["ack"], [])
+        self.assertEqual(called[0][1]["auto_mode"], "gentle")
+
+        # 同一期号已尝试（熔断），再次 tick 绝不重试
+        called.clear()
+        FO.auto_renew_tick(cfg, hosts=[], t=now + 120, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(called, [])
+
+        # 模拟启动失败立即熔断，下一轮也不重试
+        self._set_fleet_state("a", lease_end=now + 10 * 3600, state="idle")
+        def boom(*a, **kw):
+            raise P.PlatformError("模拟平台拒绝")
+        msgs = FO.auto_renew_tick(cfg, hosts=[], t=now + 240, start_fn=boom)
+        self.assertTrue(any("熔断" in m for m in msgs))
+        called.clear()
+        FO.auto_renew_tick(cfg, hosts=[], t=now + 360, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(called, [])
+
+    def test_force_warn_force_renew_skip_and_auth_lost(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        # 给 AA 绑定账号以测试通知持有人
+        save_json(F.state_file("people.json"), {"AA": {}, "BB": {}})
+        with mock.patch.object(F, "conf", return_value=cfg):
+            U.add("boss", "admin", "init", person="BB")
+            U.add("aa_user", "user", by="boss", person="AA")
+        self._login_sess(now)
+        end1 = now + 45 * 60  # 剩 45 分钟 → 命中 60 分钟高优预警
+        self._set_fleet_state("a", lease_end=end1, state="job", work=[{"kind": "job", "label": "exp_run"}])
+        sent_to = []
+        msgs = FO.auto_renew_tick(cfg, hosts=[], t=now, notify_fn=lambda ms, to=None: sent_to.append((ms, to)))
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("高优预警", msgs[0])
+        self.assertTrue(any(to == ["aa_user"] for _, to in sent_to))
+        # 同一期号不重复发 60 分钟预警
+        self.assertEqual(FO.auto_renew_tick(cfg, hosts=[], t=now + 60), [])
+
+        # 标记「本期不续」后，即使到 20 分钟也不强续
+        FO.set_skip_renew("a", True, cfg=cfg, hosts=[], account="boss", t=now + 100)
+        called = []
+        msgs = FO.auto_renew_tick(cfg, hosts=[], t=end1 - 20 * 60, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(called, [])
+        self.assertEqual(msgs, [])
+
+        # 取消「本期不续」，但登录态失效 → 绝不自动登录，推紧急告警
+        FO.set_skip_renew("a", False, cfg=cfg, hosts=[], account="boss", t=now + 200)
+        FO.logout("顶掉", mark_expired=True, t=now + 200)
+        msgs = FO.auto_renew_tick(cfg, hosts=[], t=end1 - 20 * 60, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(called, [])
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("紧急", msgs[0])
+        self.assertIn("登录已失效", msgs[0])
+
+        # 恢复登录态 → 触发临期强续保卡（ack=["a"] + auto_force_renew 审计）
+        self._login_sess(end1 - 20 * 60)
+        msgs = FO.auto_renew_tick(cfg, hosts=[], t=end1 - 20 * 60, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0][1]["ids"], ["a"])
+        self.assertEqual(called[0][1]["ack"], ["a"])
+        self.assertEqual(called[0][1]["auto_mode"], "force")
+        evs = records(host="a")
+        self.assertTrue(any(e["kind"] == "auto_force_renew" and "exp_run" in e["msg"] for e in evs))
+
+        # 换期后（新 lease_end 偏移 > 600s），旧豁免/熔断自动失效
+        FO.set_skip_renew("a", True, cfg=cfg, hosts=[], account="boss", t=end1 - 10 * 60)
+        new_end = end1 + 7 * 86400
+        self._set_fleet_state("a", lease_end=new_end, state="idle")
+        self._login_sess(new_end - 12 * 3600)
+        called.clear()
+        FO.auto_renew_tick(cfg, hosts=[], t=new_end - 12 * 3600, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0][1]["auto_mode"], "gentle")
+
+    def test_priority_shortest_lease_first_and_standby_noop(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        self._login_sess(now)
+        self._set_fleet_state("a", lease_end=now + 10 * 3600, state="idle")
+        self._set_fleet_state("b", lease_end=now + 2 * 3600, state="idle")
+        # 备用节点：零动作
+        with mock.patch.object(LS, "primary", return_value=False):
+            called = []
+            FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **kw: called.append((a, kw)))
+            self.assertEqual(called, [])
+        # 主节点：按剩余时间最短排序，单轮只触发 1 台（b）
+        called = []
+        FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0][1]["ids"], ["b"])
+
+    # ---------- 模块 C：续租完成后唤醒实验会话恢复排任务 ----------
+    def test_renew_after_wakes_labmon_wait_only_for_using_projects(self):
+        now = 1_800_000_000.0
+        (self.d / "p1").mkdir()
+        (self.d / "p2").mkdir()
+        c1 = self.d / "p1" / "monitor.toml"
+        c2 = self.d / "p2" / "monitor.toml"
+        c1.write_text('id = "p1"\ntitle = "项目一"\n')
+        c2.write_text('id = "p2"\ntitle = "项目二"\n')
+        register(c1)
+        register(c2)
+        save_json(PJ.out_dir("p1") / "snapshot.json", {"id": "p1", "generated": time.time(), "hosts": [{"id": "h1"}], "alerts": []})
+        save_json(PJ.out_dir("p2") / "snapshot.json", {"id": "p2", "generated": time.time(), "hosts": [{"id": "h2"}], "alerts": []})
+
+        # 1. 有 fatal 本地文件依赖：after() 保持 drain，不发 renew_ready
+        R._update(lambda st: st["renewing"].__setitem__("h1", {"t": round(now), "loss": {"fatal": ["j1"], "copy": [], "heal": [], "dirs": ["/tmp/x"]}}))
+        R.after("h1", "主机1", now + 7 * 86400, start_worker=lambda h: (0, "ok"), ovr=lambda *a: 0, t=now)
+        self.assertEqual(R.wakes(now + 10), [])
+        # 维护者点「恢复放行」（cancel）：此时发出 renew_ready
+        R.cancel("h1", now + 7 * 86400, ovr=lambda *a: 0, t=now + 60)
+        ws = R.wakes(now + 120)
+        self.assertEqual(len(ws), 1)
+        self.assertTrue(ws[0]["key"].startswith("renew_ready:h1:"))
+
+        # 2. 正常预备后续租完成：after() 解除预备并写入 renew_ready
+        R.reserve("h1", now + 3600, auto=True, ovr=lambda *a: 0)
+        R.after("h1", "主机1", now + 7 * 86400, start_worker=lambda h: (0, "ok"), ovr=lambda *a: 0, t=now + 300)
+        ov_path = state_dir() / "snapshot.json"
+        save_json(ov_path, {"generated": now + 300, "wake": R.wakes(now + 310)})
+
+        # p1 使用 h1：收到 renew_ready 唤醒；再次 wait_check 去重不重复唤醒
+        got1 = WT.wait_check(PJ.load_cfg("p1"), PJ.out_dir("p1"), WT.state_file(PJ.out_dir("p1")), overview=ov_path)
+        self.assertTrue(any(k.startswith("renew_ready:h1:") for k in got1), got1)
+        self.assertTrue(any("可恢复安排任务" in v for v in got1.values()))
+        got1_again = WT.wait_check(PJ.load_cfg("p1"), PJ.out_dir("p1"), WT.state_file(PJ.out_dir("p1")), overview=ov_path)
+        self.assertEqual(got1_again, {})
+
+        # p2 只用 h2：不被误唤醒
+        got2 = WT.wait_check(PJ.load_cfg("p2"), PJ.out_dir("p2"), WT.state_file(PJ.out_dir("p2")), overview=ov_path)
+        self.assertEqual(got2, {})
+
+    def test_gentle_skips_high_cpu_or_mem_load_on_fleet_server(self):
+        """阻塞 2 回归：组内他人机仅保活但纯 CPU/内存高负载（share=False 或 cpu_real/mem_anon 超阈值）不触发第一段温和续租。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        self._login_sess(now)
+        # a 只有保活但纯 CPU 跑满（share=False）；b 只有保活但内存超阈值（share 未设，按 cpu_real/mem_anon 兜底拦截）
+        self._set_fleet_state("a", lease_end=now + 8 * 3600, state="keepalive",
+                              extra_sample={"share": False, "cpu_real": 12.0, "cpu_quota": 16.0})
+        self._set_fleet_state("b", lease_end=now + 10 * 3600, state="keepalive",
+                              extra_sample={"share": None, "mem_anon": 80.0, "mem_limit": 100.0})
+        called = []
+        FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(called, [])
+
+    def test_gentle_failure_does_not_swallow_force_warn_and_force_renew(self):
+        """阻塞 3 回归：第一段温和续租失败或安全中止后，本段熔断不重试，但绝不吞掉 60m 高优预警与 30m 强续保卡；force 失败后本段熔断。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        end = now + 10 * 3600
+        self._login_sess(now)
+        self._set_fleet_state("a", lease_end=end, state="idle")
+        # 1. 第一段 gentle 失败 → gentle 段熔断，同窗口内不重试
+        def fail_gentle(*a, **kw):
+            raise P.PlatformError("现场复核发现新任务，安全中止")
+        msgs1 = FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=fail_gentle)
+        self.assertTrue(any("熔断" in m for m in msgs1))
+        called = []
+        FO.auto_renew_tick(cfg, hosts=[], t=now + 600, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(called, [])
+
+        # 2. 进入到期前 45 分钟 → 60 分钟高优预警仍正常发出（不被 gentle 失败吞掉）
+        msgs2 = FO.auto_renew_tick(cfg, hosts=[], t=end - 45 * 60, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(len(msgs2), 1)
+        self.assertIn("高优预警", msgs2[0])
+        self.assertEqual(called, [])
+
+        # 3. 进入到期前 20 分钟 → 30 分钟临期强续保卡仍正常触发，且若失败则 force 段熔断不再重试
+        self._login_sess(end - 20 * 60)
+        force_calls = []
+        def fail_force(*a, **kw):
+            force_calls.append(kw)
+            raise P.PlatformError("模拟平台异常")
+        msgs3 = FO.auto_renew_tick(cfg, hosts=[], t=end - 20 * 60, start_fn=fail_force)
+        self.assertEqual(len(force_calls), 1)
+        self.assertEqual(force_calls[0]["auto_mode"], "force")
+        self.assertEqual(force_calls[0]["ack"], ["a"])
+        self.assertTrue(any("熔断" in m for m in msgs3))
+        # 再次 tick：force 段已熔断，绝不重试
+        force_calls.clear()
+        FO.auto_renew_tick(cfg, hosts=[], t=end - 15 * 60, start_fn=fail_force)
+        self.assertEqual(force_calls, [])
+
+    def test_probe_session_auth_error_does_not_logout_newer_session(self):
+        """并发加固回归：探活旧 cli 返回 AuthError 时若 SESS['cli'] 已被补登换成新会话，不误清刚登录的新会话。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg()
+        old_cli = self._login_sess(now, ttl_s=40 * 3600)
+        new_cli = P.Client(self.plat.url)
+        new_cli.token = _jwt_with_exp(now + 48 * 3600)
+        def fake_pools():
+            # 模拟探活在途时首页完成了纯补登，换上了 new_cli
+            FO.SESS["cli"] = new_cli
+            raise P.AuthError("旧令牌被顶掉")
+        old_cli.pools = fake_pools
+        r = FO.probe_session(cfg, hosts=[], t=now + FO.PROBE_INTERVAL_S + 10, client=old_cli)
+        self.assertEqual(r["action"], "auth_failed")
+        self.assertIs(FO.SESS["cli"], new_cli)
+        self.assertTrue(FO.session(now + FO.PROBE_INTERVAL_S + 10)["logged_in"])
+
+    def test_check_auto_releases_stale_reserve_on_new_lease_end(self):
+        """自愈逻辑：旧预备/drain 残留但 lease_end 已换新租期（> old_end + 600）时 check() 自动解除并唤醒实验会话；state=='held' 不自动解除。"""
+        now = 1_800_000_000.0
+        old_end = now + 3600
+        new_end = old_end + 7 * 86400
+        cfg = {"h1": {"id": "h1", "platform": self.plat.url, "lease_days": 7},
+               "h2": {"id": "h2", "platform": self.plat.url, "lease_days": 7}}
+
+        # 1. h1 处于普通预备（带 end）且换上了新租期 → check() 自动 _release、清 res、发 renew_ready
+        R.reserve("h1", old_end, auto=False, ovr=lambda *a: 0)
+        self.assertEqual(R.state()["res"]["h1"]["end"], round(old_end))
+        released = []
+        hosts = [{"id": "h1", "label": "主机1", "lease_end": new_end, "status": {"running": [], "waiting": []}}]
+        R.check(hosts, cfg, now + 60, ovr=lambda act, kind, hid, *a: released.append((act, kind, hid)) or 0)
+        self.assertIsNone(hosts[0]["renew"])
+        self.assertNotIn("h1", R.state()["res"])
+        self.assertIn(("rm", "drain", "h1"), released)
+        self.assertIn(("rm", "deadline", "h1"), released)
+        self.assertTrue(any(w["key"].startswith("renew_ready:h1:") for w in R.wakes(now + 120)))
+
+        # 2. h2 处于 state=='held'（fatal 本地文件缺失保持不放行）即使 lease_end 更新也绝不自动解除
+        R._update(lambda st: st["res"].__setitem__("h2", {
+            "t": round(now), "auto": False, "mode": "drain", "state": "held", "end": round(old_end), "why": "本地文件清空"
+        }))
+        released.clear()
+        hosts2 = [{"id": "h2", "label": "主机2", "lease_end": new_end, "status": {"running": [], "waiting": []}}]
+        R.check(hosts2, cfg, now + 60, ovr=lambda act, kind, hid, *a: released.append((act, kind, hid)) or 0)
+        self.assertEqual(hosts2[0]["renew"]["state"], "held")
+        self.assertIn("h2", R.state()["res"])
+        self.assertEqual(released, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

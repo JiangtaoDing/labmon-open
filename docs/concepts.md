@@ -64,7 +64,7 @@
 | 55 | 服务器持有人鉴权 | `users.need_holder`（核组内服务器 `holder` 与非借用自用主机 `fleet.host_holder`，`serve.Handler._own` 的 `fleet_srv` 调用） |
 | 56 | 租期到期时刻；租期提醒的档 | `health.lease_end`（`overview.py` 写入全局快照，`api.hosts`、`collect._hosts` 与 `pool._lease_pen` 透传/复用，不另解析）；`health.lease_due` |
 | 57 | 掉线与恢复判定；换了新容器 | `health.link_step`（支持自定义阈值 `down_s`，看板主机、组内服务器、项目页与共有算力池失联撤离共用）；`health.container_step` |
-| 58 | 平台操作 | `fleetops.run_*`（`fleetops.OP_NAMES`）；核对的比对 `fleetops.reconcile`、确认作业不在运行 `fleetops.job_stopped`（`platform.json` 的 `stopped`）；停平台作业、提交克隆并等运行 `fleetops.stop_job`、`fleetops.submit_job`（`op.json`）；出错时这一台的状态一句话 `fleetops._note` |
+| 58 | 平台操作；登录态探活与纯补登；两段式自动续租 | `fleetops.run_*`（`fleetops.OP_NAMES`）；核对的比对 `fleetops.reconcile`、确认作业不在运行 `fleetops.job_stopped`（`platform.json` 的 `stopped`）；停平台作业、提交克隆并等运行 `fleetops.stop_job`、`fleetops.submit_job`（`op.json`）；出错时这一台的状态一句话 `fleetops._note`；登录态摘要/探活/节制提醒/纯补登 `fleetops.session`、`fleetops.probe_session`、`fleetops.session_notices`、`fleetops.login_only`（`POST /fleet/op/login`），首页顶部条 `sessionBar`（overview_js/app.js）；两段式自动续租与按期「本期不续」豁免 `fleetops.auto_renew_tick`、`fleetops.auto_tick`、`fleetops.set_skip_renew`（`POST /fleet/op/skip_renew`、`auto_renew.json`），页面上 `skipInfo`、`skipBadge`、`skipRenewBtn`（overview_js/fleetops.js） |
 | 59 | 这一台此刻能不能动 | `fleetops._risk`、`fleetops._need_ack`（`lw`、`fleetops._lw`）；页面上 `FBUSY`、`FRISKY`，勾选框的文字 `ackText`（overview_js/fleetops.js） |
 | 60 | 换人、换节点、开机的作业名、端口与规格核对；续租、开机换了容器清旧主机密钥；连一台时新主机密钥记在哪份 | `fleetboot.taken_jobs`、`fleetboot.job_name`；`fleetboot.back_port`、`fleetboot.pick_port`（`fleetboot.used_ports`）；`fleetboot.pool_specs`、`fleetboot.spec_of`、`fleetboot.spec_name`、`fleetboot.check_spec`（`fleetboot.check`、`fleetboot.preview`）；页面上 `poolSpecs`、`specName`（overview_js/fleet.js）；`fleet.forget`（`fleetboot.mine`、`known_hosts`）；`fleet._ssh_cmd` |
 | 61 | worker 停启保活 | worker 的 `keepalive`、`ka`；`gpu_owners`（`ka_full`、`ka_owned`）、`guest_scan`；推演经快照卡的 `ka` 由 `sim_snapshot` 挡 |
@@ -82,7 +82,7 @@
 | 73 | 使用记录；按人统计 | 记 `fleet._hour`（`fleet.accs`）；拆 `fleetview._parts`、汇总 `fleetview._by_person`、`fleetview._stats`、借来借出 `fleetview._lending`；页面上 `useBar`、`perHist`（`PKS`、`PSN`、`PSC`、`lendLines`、overview_js/fleetops.js） |
 | 74 | worker 状态新鲜度门槛；自用主机与借用中组内服务器的使用样本；逐次样本的一行 | `fleet.worker_fresh`（`fleetboot.mine`、`fleetview.view`、`collect._host_cpu`）、`fleet.from_worker`（`fleetboot.mine`、`fleetview.view`、`sample`）、`fleet.record_mine`（`overview._notices`）；`fleet._series_row`；曲线接口认哪些 id `fleetview.known` |
 | 75 | 可共享 | `fleet.shareable`（`analyze`、`from_worker`） |
-| 76 | 预备续租、续租后拉起 worker | `renew.reserve`、`renew.cancel`、`renew.begin`、`renew.after`；页面上自用主机的按钮 `renewBtns`，续租一台的确认 `goRenew`（overview_js/sched.js） |
+| 76 | 预备续租、续租后拉起 worker 与恢复排任务唤醒 | `renew.reserve`、`renew.cancel`、`renew.begin`、`renew.after`、`renew.wakes`（`renew_ready:<主机>:<时刻>` 经 `overview._notices` 并入全局 `wake`）；页面上自用主机的按钮 `renewBtns`，续租一台的确认 `goRenew`（overview_js/sched.js） |
 | 77 | 后端看 worker 状态里运行中任务的预计结束 | `renew.eta_of` |
 | 78 | 借用 | `borrow.begin`（`fleetops.run_borrow`）、`borrow.cutoff`、`borrow.check`、`borrow.request_return`、`borrow.cancel_return`、`borrow.finish`（`gone=True|"stopped"`）；页面上 `borrowText`、`borrowBadge`（common.js、`borrow.check`），操作按钮 `borrowBtns`（overview_js/fleet.js） |
 | 79 | 按钮旁的小弹窗与按钮配色 | `popConfirm`、`popToggle`、`popClose`、`closePop`、`fitPops`；平台操作的弹窗 `opPop`（overview_js/fleet.js） |
