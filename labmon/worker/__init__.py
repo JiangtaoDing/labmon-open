@@ -29,7 +29,7 @@ _EXPORTS = (
     (keepalive, ['CRON', 'FIGHT_S', 'GPU_RE', 'KA_LOG_LAG', 'KA_REF', 'KA_STUCK_S', 'LOCK_WAIT_S', 'LOOP_RE', 'SURE_WAIT', 'WATCH_EVERY', 'WATCH_SKIP', 'freeze', 'gpu_owners', 'guest_ram_hi', 'head', 'held_locks', 'ka_lines', 'ka_log_time', 'ka_owned', 'load_frozen', 'lock_base', 'lock_text', 'ours', 'proc_args', 'refs', 'script_of', 'thaw', 'watchdogs', 'wd_text', 'KeepaliveMixin']),
     (deps, ['dep_end', 'dep_keys', 'dep_names', 'gang_bad', 'gang_cur', 'gang_file', 'gang_last', 'gang_peer', 'gang_until', 'DepsMixin']),
     (sched, ['WHY', '_place', 'acct_job', 'admit', 'borrowable', 'card_free', 'card_need', 'card_share', 'conc_key', 'cpu_budget', 'cpu_cls', 'cpu_fit', 'cpu_free', 'cpu_free_for', 'cpu_from_peak', 'cpu_give', 'cpu_held', 'cpu_higher_peak', 'cpu_hist_rows', 'cpu_limit', 'cpu_line', 'cpu_need', 'cpu_only_nice', 'cpu_room_for', 'cpu_shrink', 'cpu_threads', 'cpu_warm', 'cpus_export', 'cut_min', 'duration', 'estimate', 'fair_key', 'fits_before', 'gpu_cpu_flex', 'gpu_cpu_reserve', 'gpu_dyn_reserve', 'gpu_slack', 'gpus_of', 'hist_after_reset', 'hold_until', 'job_ngpu', 'job_thread_cap', 'live_cpu_rows', 'near', 'need_mb', 'nofit', 'peak_rows', 'place', 'ram_free', 'ram_margin', 'ram_need', 'ran_ok', 'ratio_dur', 'rec_conc', 'run_tot', 'same_dur', 'shrunk_text', 'snap_ngpus', 'tag_full', 'thread_cap', 'trusted', 'usage', 'why_of', 'why_text', 'with_cut', 'SchedMixin']),
-    (forecast, ['sim_snapshot', 'simulate', 'ForecastMixin']),
+    (forecast, ['card_cap_allowed', 'sim_snapshot', 'simulate', 'ForecastMixin']),
     (offers, ['OffersMixin']),
     (core, ['Worker']),
     (fit, ['FitHost', 'fit', 'fit_deps', 'fit_eta', 'fit_head', 'fit_list', 'fit_snapshot', 'fit_status', 'known_lists', 'list_row']),

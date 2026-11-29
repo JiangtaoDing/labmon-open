@@ -767,7 +767,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
         <li><b>窗口</b>：取“没标完、也没在跑”的前 N − 在跑行数行。等依赖的行照样占一格（N=1 时就是以前的“队首等依赖挡住整条清单”），所以写了 <code>after=</code> 的行排到后面；要先建一次缓存的，开头放一行建缓存、其余 <code>after=</code> 它。</li>
         <li><b>加行门槛</b>：与 <code>fit</code>、同机多开车道同一条规则：容器在限流不加；只放到近 10 分钟利用率低于 90%、上面没有被 CPU 卡住的任务的卡上；往上加一行后隔 1 分钟再看利用率加下一行。跑完一行补回近 10 分钟跑到过的行数是补位，当场补、不等（短任务也能稳在 N 行）。不用卡的行只看准入。挡住时等待原因写明，不告警。</li>
         <li><b>接管</b>：状态目录的 <code>current</code> 一行一个在跑的，worker 重启后几行都接管；进程没了又没有退出码的那一行记中断、重排。清单搬到别的主机时原主机把手上几行跑完，新主机等它们都结束。</li>
-        <li><b>推演</b>：每条清单同时排至多 N 行；加行门槛是此刻的信号，推演里当常量（门槛关着时按此刻在跑、近来跑到过的行数排）。</li>
+        <li><b>推演</b>：每条清单同时排至多 N 行；瞬态 CFS 限流只锁 10 分钟恢复窗（<code>gpar_until</code>，#297），非限流导致的卡吃满按每张满载卡此刻在跑非占位 GPU 任务数记卡级并发容量基线（<code>card_cap</code>，#308）——单车道独占吃满时保持原并行度，多车道合用吃满时一旦其他车道跑完腾出槽位，推演自动预见并行度回升与多卡机满载卡解禁（并保留 <code>par_lvl</code> 补位语义）。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#并行清单">worker.md「并行清单」</a></p>
     </div></details>

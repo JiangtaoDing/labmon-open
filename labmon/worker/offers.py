@@ -81,7 +81,7 @@ class OffersMixin:
                         "par_dep_win": par_dep_win})
         return out
 
-    def offers(self, qs, base, now, pol, focus, use, info, held=()):
+    def offers(self, qs, base, now, pol, focus, use, info, held=(), card_cap=None):
         """这台能接别的主机上哪些任务、接来后几点跑完（写进状态的 offers，看板汇总成挪法建议；labmon 不改清单、不改放行）。
         每个项目（别的在用主机上有没跑完的清单的）一项。挪哪些：从别的主机上这个项目排得最晚的清单（跑不了的算最晚）取队尾还没开跑的一行，
         那条清单的完工随之提前到它前一行的预计结束，再取此刻最晚的，至多 MOVE_MAX 行，挪来的已比原处剩下的晚跑完就不再往下试（moved_past）；队尾是占位任务、
@@ -118,7 +118,7 @@ class OffersMixin:
                                "state": "unknown", "dep": False, "unread": False,
                                "why": "%s 的 worker 不在（状态 %d 分钟没更新），那里的 %s 不知道何时跑完" % (h, age / 60, ln["queue"])})
         renew = [o for o in self.ovr if o["kind"] == "deadline" and o.get("target") != "borrow"]
-        cx = {"qs": qs, "base": base, "now": now, "pol": pol, "focus": focus, "use": use, "info": info, "mine": mine, "held": held}
+        cx = {"qs": qs, "base": base, "now": now, "pol": pol, "focus": focus, "use": use, "info": info, "mine": mine, "held": held, "card_cap": card_cap}
         idle = self.idle(now)
         out = []
         allowed = self.allowed_projects()
@@ -408,7 +408,8 @@ class OffersMixin:
                 qs[i] = dict(q, jobs=q["jobs"][:n0] + jobs + q["jobs"][n0:])
         if not tgt:
             qs.append({"key": key, "kind": "queue", "project": p, "allowed": None if local is False else local, "since": cx["now"], "jobs": jobs})
-        out, stuck = _FC.simulate(cx["now"], cx["base"], qs, cx["focus"], self.cutoff(), pol=cx["pol"], use=cx["use"], ends=self.ends, dead=self.dead, gangs=self.gsim)
+        out, stuck = _FC.simulate(cx["now"], cx["base"], qs, cx["focus"], self.cutoff(), pol=cx["pol"], use=cx["use"], ends=self.ends, dead=self.dead, gangs=self.gsim,
+                                  card_cap=cx.get("card_cap"))
         moved = sorted((e for e in out if e["lane"] == key and n0 <= e["_i"] < n0 + len(jobs)), key=lambda e: e["_i"])   # 按在车道里的位置（并行车道可能不按顺序开跑，#147）
         bad = next((i for i, e in enumerate(moved) if e["t1"] is None), len(moved) if len(moved) < len(jobs) else None)
         if bad is not None:

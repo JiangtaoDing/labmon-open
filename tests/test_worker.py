@@ -4455,6 +4455,118 @@ class ParallelListTest(UnitBase):
         max_end = max(j["t1"] for j in plan.values())
         self.assertLess(max_end - now, 13 * 3600, f"瞬态限流不应把 41 行外推至 {((max_end - now) / 3600):.1f}h")
 
+    def test_forecast_card_cap_multi_lane_rebounds_when_peer_finishes(self):
+        # #308：单卡双项目合用吃满（pa 占 2 + pb par=3 占 1 → card_cap=3）：
+        # pa 的 2 个任务 10 分钟后跑完，卡上降至 1 < 3，pb 推演自动从 1 路拉升至 3 路并行（含 durk(k) 联动），完工显著提前
+        self.cards(40000.0)
+        self.hosts.queues({"qa": ["a0|x   # vram=1 est_min=10", "a1|x   # vram=1 est_min=10"]}, "pa")
+        self.hosts.queues({"qb": ["# labmon: par=3", "b0|x   # vram=1 est_min=60", "b1|x   # vram=1 est_min=60",
+                                  "b2|x   # vram=1 est_min=60", "b3|x   # vram=1 est_min=60", "b4|x   # vram=1 est_min=60"]}, "pb")
+        self.hosts.register("t", "qa", "pa")
+        self.hosts.register("t", "qb", "pb")
+        qs = self.w.registry()
+        for q in qs:
+            self.m.list_jobs(q)
+        qa_r = next(q for q in qs if q["project"] == "pa")
+        qb_r = next(q for q in qs if q["project"] == "pb")
+        now = time.time()
+        for n in ("a0", "a1"):
+            self.w.running["pa|" + n] = {"key": qa_r["key"] + "|" + n, "kind": "queue", "name": n, "project": "pa", "t0": now - 60,
+                                         "deps": [], "deps_any": [], "gpus": ["GPU-a"], "use": {}, "est": None, "excl": None, "tag": None, "q": qa_r, "pid": 1}
+        self.w.running["pb|b0"] = {"key": qb_r["key"] + "|b0", "kind": "queue", "name": "b0", "project": "pb", "t0": now - 60,
+                                   "deps": [], "deps_any": [], "gpus": ["GPU-a"], "use": {}, "est": None, "excl": None, "tag": None, "q": qb_r, "pid": 1}
+        Path(self.w.p.eta).write_text(json.dumps({"t": now, "jobs": {"pa|a0": now + 600, "pa|a1": now + 600, "pb|b0": now + 3600}}))
+        self.w.uwin = {"GPU-a": [(now - i, 95) for i in range(5)]}
+        _, reqs = self.w.requests(qs, False)
+        self.w.queue_durs(qs)
+        reqs = [r for r in reqs if r["name"] not in ("a0", "a1", "b0")]
+        for r in reqs:
+            self.w.prep(r, now, {})
+        self.w.forecast(qs, reqs, {}, now, self.m.POLICY)
+        pb_plan = {j["name"]: j for ln in self.w.plan["lanes"] if ln.get("project") == "pb" for j in ln["jobs"]}
+        # a0/a1 在 +600s 跑完腾出 2 个槽位，b1/b2 立即于 +600s 同步开跑拉升至 3 路并行
+        self.assertEqual(round(pb_plan["b1"]["t0"] - now), 600, pb_plan)
+        self.assertEqual(round(pb_plan["b2"]["t0"] - now), 600, pb_plan)
+        # b0 在 +3600s 跑完腾出 1 格，b3 于 +3600s 开跑；b1/b2 在 +4200s 跑完，b4 于 +4200s 开跑
+        self.assertEqual(round(pb_plan["b3"]["t0"] - now), 3600, pb_plan)
+        self.assertEqual(round(pb_plan["b4"]["t0"] - now), 4200, pb_plan)
+        # 总完工约 2.17h（远小于旧 gpar=1 串行外推的 5h）
+        self.assertLess(max(j["t1"] for j in pb_plan.values()) - now, 3 * 3600, pb_plan)
+
+    def test_forecast_card_cap_single_lane_full_no_regression(self):
+        # #308：单卡单车道自己吃满（仅 pb 占 2 行 → card_cap=2）：推演保持 2 路不往上误加（零退化）
+        self.cards(40000.0)
+        self.setup_list(["# labmon: par=4", "g0|x   # vram=1", "g1|x   # vram=1",
+                         "g2|x   # vram=1 est_min=30", "g3|x   # vram=1 est_min=30", "g4|x   # vram=1 est_min=30"])
+        qs = self.w.registry()
+        self.m.list_jobs(qs[0])
+        now = time.time()
+        for n in ("g0", "g1"):
+            self.w.running["s|" + n] = {"key": qs[0]["key"] + "|" + n, "kind": "queue", "name": n, "project": "pa", "t0": now - 60,
+                                        "deps": [], "deps_any": [], "gpus": ["GPU-a"], "use": {}, "est": None, "excl": None, "tag": None, "q": qs[0], "pid": 1}
+        Path(self.w.p.eta).write_text(json.dumps({"t": now, "jobs": {"pa|g0": now + 600, "pa|g1": now + 600}}))
+        self.w.uwin = {"GPU-a": [(now - i, 95) for i in range(5)]}
+        _, reqs = self.w.requests(qs, False)
+        self.w.queue_durs(qs)
+        reqs = [r for r in reqs if r["name"] not in ("g0", "g1")]
+        for r in reqs:
+            self.w.prep(r, now, {})
+        self.w.forecast(qs, reqs, {}, now, self.m.POLICY)
+        plan = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
+        # g0/g1 在 +600s 跑完，推演最多补 2 路（g2/g3 于 +600s 开跑），g4 必须等 +2400s 才开跑
+        self.assertEqual(round(plan["g2"]["t0"] - now), 600, plan)
+        self.assertEqual(round(plan["g3"]["t0"] - now), 600, plan)
+        self.assertEqual(round(plan["g4"]["t0"] - now), 600 + 1800, plan)
+
+    def test_forecast_card_cap_multi_gpu_unlocks_full_card_after_finish(self):
+        # #308：多卡机卡 0 满载（card_cap[GPU-a]=1）、卡 1 空闲：
+        # 当下放卡 1，卡 0 上任务跑完后推演自动解禁卡 0 放行后续行，不再永久剔除卡 0
+        self.cards(40000.0, 40000.0)
+        self.setup_list(["# labmon: par=3", "g0|x   # vram=1", "g1|x   # vram=25 est_min=60",
+                         "g2|x   # vram=25 est_min=60"])
+        qs = self.w.registry()
+        self.m.list_jobs(qs[0])
+        now = time.time()
+        self.w.running["s|g0"] = {"key": qs[0]["key"] + "|g0", "kind": "queue", "name": "g0", "project": "pa", "t0": now - 60,
+                                  "deps": [], "deps_any": [], "gpus": ["GPU-a"], "use": {}, "est": None, "excl": None, "tag": None, "q": qs[0], "pid": 1}
+        Path(self.w.p.eta).write_text(json.dumps({"t": now, "jobs": {"pa|g0": now + 600}}))
+        self.w.uwin = {"GPU-a": [(now - i, 95) for i in range(5)], "GPU-b": [(now - i, 10) for i in range(5)]}
+        _, reqs = self.w.requests(qs, False)
+        self.w.queue_durs(qs)
+        reqs = [r for r in reqs if r["name"] != "g0"]
+        for r in reqs:
+            self.w.prep(r, now, {})
+        self.w.forecast(qs, reqs, {}, now, self.m.POLICY)
+        plan = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
+        # t=now：卡 0 满载（1 >= 1），g1（25G）只能放卡 1（40G）；卡 1 剩 15G 放不下 g2（25G）
+        self.assertEqual(plan["g1"]["gpus"], [1], plan)
+        self.assertLess(plan["g1"]["t0"] - now, 60, plan)
+        # t=now+600：g0 在卡 0 跑完，卡 0 降至 0 < 1 自动解禁，g2 立即放行到卡 0（而非等卡 1 上 g1 跑 60 分钟）
+        self.assertEqual(plan["g2"]["gpus"], [0], plan)
+        self.assertEqual(round(plan["g2"]["t0"] - now), 600, plan)
+
+    def test_simulate_card_cap_gpu_dyn_reserve_does_not_block_cpu(self):
+        # #308：gpu_dyn_reserve 复用 card_cap 判定，不为被 card_cap 拦住的并行 GPU 加行误预留 CPU 核而挡住纯 CPU 任务
+        self.cards(40000.0)
+        now = 1_700_000_000.0
+        snap = self.w.snapshot({})
+        snap["cpu_cap"] = 4
+        snap["cpu_room"] = 4.0
+        snap["jobs"] = [{"key": "qg|g0", "lane": "qg", "name": "g0", "project": "pa", "gpus": ["GPU-a"], "t0": now - 60,
+                         "t1": now + 3600, "hold": False, "cards": 0.25, "vram": {"GPU-a": 1000.0}, "ram": 1.0, "cpu": 2.0, "excl": None, "tag": None, "ngpu": 1}]
+        g1 = self.w.job_spec("g1", self.m.hints("x  # vram=1 cpus=2 est_min=60"),
+                             {"vram": 1.0, "src": "提示值", "ram": 1.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值"}, 60.0)
+        c0 = self.w.job_spec("c0", self.m.hints("x  # gpus=0 cpus=2 est_min=30"),
+                             {"vram": 0.0, "src": "提示值", "ram": 1.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值"}, 30.0)
+        qs = [{"key": "qg", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 3, "jobs": [g1]},
+              {"key": "qc", "kind": "queue", "project": "pb", "allowed": None, "since": now, "par": 1, "jobs": [c0]}]
+        out, stuck = self.m.simulate(now, snap, qs, set(), card_cap={"GPU-a": 1})
+        self.assertEqual(stuck, {})
+        by_name = {e["name"]: e for e in out}
+        # g1 被 card_cap=1 挡住直到 +3600s，不应通过 gpu_dyn_reserve 抢占剩余 2 核；c0 应在 t=now 立刻放行
+        self.assertEqual(round(by_name["c0"]["t0"] - now), 0, by_name)
+        self.assertEqual(round(by_name["g1"]["t0"] - now), 3600, by_name)
+
 
 class OffersTest(UnitBase):
     """能接别处的任务（offers，Issue #20 第一档）：别的主机 o 上 pa 的清单排得很晚、本机 t 将空时，t 用自己的推演算出能接哪几行、几点跑完，
