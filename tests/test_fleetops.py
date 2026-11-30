@@ -1666,9 +1666,12 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(got[1]["queueNum"], 3)
         self.assertEqual(FB.specs_from_pools(rows, None), [])
 
-        # 2) check_spec 区分空列表与字段不匹配
+        # 2) check_spec 区分空列表（从未查过 / 已查过可能已满）与字段不匹配
         self.assertEqual(FB.check_spec([], "sA"), (None, "平台未返回该池的规格列表，没核对"))
-        self.assertEqual(FB.check_spec([], "sA", cached=True), (None, "还没读过这个池的规格列表，先「与平台核对」"))
+        self.assertEqual(FB.check_spec([], "sA", cached=True), (None, "还没读过这个池的规格列表，先「与平台核对」或在「池余量」里点「刷新余量」"))
+        ok_full, note_full = FB.check_spec([], "sA", cached=True, checked_at=1794000000)
+        self.assertIsNone(ok_full)
+        self.assertIn("该池暂无可用规格（可能已满）", note_full)
         self.assertEqual(FB.check_spec([{"foo": 1}], "sA"), (None, "规格列表格式认不出，没核对"))
 
         # 3) getResourceSpecification 返回空：read_pools 复用已有 rows（零额外 getResourcePool 请求），preview 正常
@@ -1730,6 +1733,213 @@ class FleetOpsTest(unittest.TestCase):
         op = FO.op()
         self.assertIsNone(op["error"], op)
         self.assertEqual(op["conn"]["spec"], "nodeB-1GPU")
+
+    def test_merge_pool_rows_and_probe_session_persist(self):
+        """#328：merge_pool_rows 保留既有 volumes/images/sample；满池未出现在 rows 时清空旧 specs；
+        池出现在 rows 但未带规格时保留原 specs；probe_session 探活顺手落盘且零额外 specs() 请求。"""
+        # 预置旧 pools.json（含 volumes/images/sample 与两个池）
+        old = {
+            "t": 1000,
+            "pools": {
+                PRIV: {"id": "p-priv", "hosts": ["192.0.2.10"], "specs": [
+                    {"specificationId": "s1", "specificationName": "1GPU", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": "1", "queueNum": 0},
+                ]},
+                PUB: {"id": "p-pub", "hosts": ["192.0.2.11"], "specs": [
+                    {"specificationId": "s2", "specificationName": "2GPU", "quantityAvailable": 3, "specificationAmount": 4, "isSchedule": "1", "queueNum": 0},
+                ]},
+            },
+            "volumes": [{"path": "/nfs/u", "name": "vol-u"}],
+            "images": {"lab/ubuntu": ["registry.local/lab/ubuntu:v1"]},
+            "sample": {"pool": [{"poolId": "old"}], "repo": [{"depositoryName": "lab/ubuntu"}]},
+            "extra_meta": "keep-me",
+        }
+        F.state_dir().mkdir(parents=True, exist_ok=True)
+        S_save = F.state_file("pools.json")
+        S_save.write_text(json.dumps(old), encoding="utf-8")
+
+        # 1) rows 仅返回 PRIV（带最新余量）与新池 pool-other；PUB 未出现（SCM 满池行为）→ PUB specs 必须清空为 []
+        rows = [
+            {"poolId": "p-priv", "poolName": PRIV, "host": "192.0.2.10",
+             "specificationId": "s1", "specificationName": "1GPU", "quantityAvailable": 1, "specificationAmount": 4, "isSchedule": "0", "queueNum": 2},
+            {"poolId": "p-other", "poolName": "pool-other", "host": "192.0.2.99",
+             "specificationId": "s9", "specificationName": "4GPU", "quantityAvailable": 2, "specificationAmount": 2, "isSchedule": "1", "queueNum": 0},
+        ]
+        res = FB.merge_pool_rows(rows, 2000)
+        self.assertEqual(res["t"], 2000)
+        self.assertEqual(res["volumes"], old["volumes"])
+        self.assertEqual(res["images"], old["images"])
+        self.assertEqual(res["sample"]["repo"], old["sample"]["repo"])
+        self.assertEqual(res["extra_meta"], "keep-me")
+        self.assertEqual(res["pools"][PRIV]["specs"][0]["quantityAvailable"], 1)
+        self.assertEqual(res["pools"][PUB]["specs"], [])
+        self.assertEqual(res["pools"]["pool-other"]["specs"][0]["specificationName"], "4GPU")
+
+        # 2) 池在 rows 中出现但行里不含 specificationId → 保留原 specs 不清空；extra_specs 优先覆盖
+        rows_no_spec = [{"poolId": "p-priv", "poolName": PRIV, "host": "192.0.2.10"}]
+        res2 = FB.merge_pool_rows(rows_no_spec, 3000, extra_specs={
+            PUB: [{"specificationId": "s2", "specificationName": "2GPU", "quantityAvailable": 1, "specificationAmount": 4, "isSchedule": "1", "queueNum": 0}],
+        })
+        self.assertEqual(res2["pools"][PRIV]["specs"][0]["quantityAvailable"], 1)
+        self.assertEqual(res2["pools"][PUB]["specs"][0]["quantityAvailable"], 1)
+
+        # 3) probe_session 每 5h 探活拿到 rows 后顺手 merge_pool_rows 落盘（零额外 specs() 请求）
+        c = cfg(self.plat.url)
+        calls = []
+
+        class FakeCli:
+            token = "tok"
+
+            def pools(self):
+                calls.append("pools")
+                return [{"poolId": "p-priv", "poolName": PRIV, "host": "192.0.2.10",
+                         "specificationId": "s1", "specificationName": "1GPU", "quantityAvailable": 4, "specificationAmount": 4, "isSchedule": "1", "queueNum": 0}]
+
+            def specs(self, pid):
+                calls.append(("specs", pid))
+                raise AssertionError("probe_session 不得调 cli.specs()")
+
+        now = 1794000000
+        FO.SESS.update(cli=FakeCli(), at=now - FO.PROBE_INTERVAL_S - 10, user="u", tried=True)
+        out = FO.probe_session(c, hosts=[], t=now)
+        self.assertEqual(out["action"], "ok")
+        self.assertEqual(calls, ["pools"])
+        saved = FB.pools_info()
+        self.assertEqual(saved["t"], now)
+        self.assertEqual(saved["pools"][PRIV]["specs"][0]["quantityAvailable"], 4)
+        self.assertEqual(saved["pools"][PUB]["specs"], [])
+
+    def test_refresh_pools_all_branches(self):
+        """#328：refresh_pools 覆盖备用机、在途操作、60s 冷却、无会话/临期过期、正常刷新与 specs 回退、AuthError 与网络错、pools_view 同源组装。"""
+        c = cfg(self.plat.url)
+        t0 = 1794010000
+
+        # 1) 备用机被 LS.need 拦下
+        with unittest.mock.patch.object(FO.LS, "primary", return_value=False):
+            with self.assertRaises(C.ConfigError):
+                FO.refresh_pools(c, t=t0, human=lambda: None)
+
+        # 2) 在途平台操作期间不并发碰平台，直接返回缓存
+        FB.merge_pool_rows([{"poolId": "p-priv", "poolName": PRIV, "host": "192.0.2.10",
+                             "specificationId": "s1", "specificationName": "1GPU", "quantityAvailable": 2, "specificationAmount": 4}], t0 - 300)
+        with unittest.mock.patch.object(FO, "op", return_value={"active": True, "kind": "renew"}):
+            r_act = FO.refresh_pools(c, t=t0, human=lambda: None)
+        self.assertTrue(r_act["cached"])
+        self.assertFalse(r_act["stale"])
+        self.assertIn("平台操作进行中", r_act["note"])
+
+        # 3) 60 秒冷却期内直接返回缓存
+        r_cool = FO.refresh_pools(c, t=t0 - 270, human=lambda: None)
+        self.assertTrue(r_cool["cached"])
+        self.assertIn("60 秒", r_cool["note"])
+
+        # 4) 无登录态返回缓存并标 stale=True，不自动登录
+        FO.SESS.update(cli=None, at=None, user="u", tried=True)
+        r_none = FO.refresh_pools(c, t=t0, human=lambda: None)
+        self.assertTrue(r_none["cached"])
+        self.assertTrue(r_none["stale"])
+        self.assertIn("未登录", r_none["note"])
+
+        # 5) 令牌距过期 ≤ 600s 不碰平台，返回 stale=True
+        class DummyCli:
+            token = "tok"
+
+            def pools(self):
+                raise AssertionError("临期过期令牌不得碰平台")
+
+        FO.SESS.update(cli=DummyCli(), at=t0 - 48 * 3600 + 300, user="u", tried=True)
+        r_exp = FO.refresh_pools(c, t=t0, human=lambda: None)
+        self.assertTrue(r_exp["cached"])
+        self.assertTrue(r_exp["stale"])
+        self.assertIn("即将过期", r_exp["note"])
+
+        # 6) 正常刷新：cli.pools() 返回 pool-extra（带规格）与 PRIV（不带规格，触发 1 次 cli.specs 回退）
+        calls = []
+
+        class OkCli:
+            token = "tok"
+
+            def pools(self):
+                calls.append("pools")
+                return [
+                    {"poolId": "p-priv", "poolName": PRIV, "host": "192.0.2.10"},
+                    {"poolId": "p-extra", "poolName": "pool-extra", "host": "192.0.2.50",
+                     "specificationId": "sX", "specificationName": "8GPU", "quantityAvailable": 1, "specificationAmount": 2, "isSchedule": "0", "queueNum": 0},
+                ]
+
+            def specs(self, pid):
+                calls.append(("specs", pid))
+                return [{"specificationId": "s1", "specificationName": "1GPU", "quantityAvailable": 3, "specificationAmount": 4, "isSchedule": "1", "queueNum": 0}]
+
+        F.edit_state("session_probe.json", lambda d: d.update(probe_t=t0 - 1000, probe_err="old err"))
+        ok_cli = OkCli()
+        FO.SESS.update(cli=ok_cli, at=t0 - 100, user="u", tried=True)
+        r_ok = FO.refresh_pools(c, t=t0, human=lambda: None)
+        self.assertFalse(r_ok["cached"])
+        self.assertFalse(r_ok["stale"])
+        self.assertIsNone(r_ok["note"])
+        self.assertEqual(r_ok["t"], t0)
+        self.assertEqual(calls, ["pools", ("specs", "p-priv")])
+        self.assertEqual(r_ok["pools"][PRIV]["specs"][0]["quantityAvailable"], 3)
+        self.assertEqual(r_ok["pools"]["pool-extra"]["specs"][0]["specificationName"], "8GPU")
+        self.assertEqual(FO._probe_state().get("probe_t"), t0)
+        self.assertIsNone(FO._probe_state().get("probe_err"))
+        # pools_view 与 view 同源返回全部平台资源池，并用 known 区分本组认得的池与陌生池
+        pv = FO.pools_view(c, t=t0)
+        v = FO.view(c, t=t0)
+        self.assertEqual(pv["pools"], v["pools"])
+        self.assertIn("pool-extra", pv["pools"])
+        self.assertTrue(pv["pools"][PRIV]["known"])
+        self.assertFalse(pv["pools"]["pool-extra"]["known"])
+
+        # 6b) 并发刷新非阻塞互斥锁：已有刷新持锁时直接返回缓存，不穿透 60s 冷却并发打平台
+        self.assertTrue(FO._POOL_REFRESH_LOCK.acquire(blocking=False))
+        try:
+            r_busy = FO.refresh_pools(c, t=t0 + 120, human=lambda: None)
+        finally:
+            FO._POOL_REFRESH_LOCK.release()
+        self.assertTrue(r_busy["cached"])
+        self.assertIn("正在刷新", r_busy["note"])
+        self.assertEqual(calls, ["pools", ("specs", "p-priv")])
+
+        # 7) 遇 AuthError：并发核对 SESS["cli"] is cli 后立即 logout(..., mark_expired=True) 绝不重试
+        class AuthFailCli:
+            token = "tok"
+
+            def __init__(self):
+                self.n = 0
+
+            def pools(self):
+                self.n += 1
+                raise P.AuthError("token invalid")
+
+        af = AuthFailCli()
+        FO.SESS.update(cli=af, at=t0, user="u", tried=True)
+        r_auth = FO.refresh_pools(c, t=t0 + 120, human=lambda: None)
+        self.assertEqual(af.n, 1)
+        self.assertTrue(r_auth["cached"])
+        self.assertTrue(r_auth["stale"])
+        self.assertIn("token invalid", r_auth["error"])
+        self.assertIsNone(FO.SESS["cli"])
+        self.assertEqual(r_auth["session"]["state"], "expired")
+
+        # 8) 遇网络/平台错：返回错误与缓存，绝不重试，不误清会话
+        class NetFailCli:
+            token = "tok"
+
+            def __init__(self):
+                self.n = 0
+
+            def pools(self):
+                self.n += 1
+                raise P.PlatformError("gateway 502")
+
+        nf = NetFailCli()
+        FO.SESS.update(cli=nf, at=t0 + 100, user="u", tried=True)
+        r_net = FO.refresh_pools(c, t=t0 + 240, human=lambda: None)
+        self.assertEqual(nf.n, 1)
+        self.assertTrue(r_net["cached"])
+        self.assertIn("gateway 502", r_net["error"])
+        self.assertIs(FO.SESS["cli"], nf)
 
 
 if __name__ == "__main__":

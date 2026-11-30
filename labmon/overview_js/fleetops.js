@@ -111,6 +111,13 @@ async function fopAct(act, body) {
       popToggle("auto-cfg", slot, {route: location.hash, trigger: `auto-cfg-${slot}`, draft: autoCur()});
       FFOCUS = POP ? "ac-rwh" : `auto-cfg-${slot}`;
     }
+    else if (act === "pools") {
+      popToggle("pools", "", {route: location.hash, trigger: "fleet-pools"});
+    }
+    else if (act === "pools-refresh") {
+      await refreshPools();
+      return;
+    }
     else if (act === "popx") {
       if (POP?.trigger) { document.activeElement?.blur(); FFOCUS = POP.trigger; }
       popClose();
@@ -337,7 +344,7 @@ function wizForm() {
       : `${nm}${avail != null ? `\n上次核对时空 ${avail} / ${tot ?? "—"}` : ""}${String(s.isSchedule) === "0" ? "\n不可排队" : ""}\n提交前会连平台再核对一次`;
     return `<button class="pchip spchip${on ? " on" : ""}${zero ? " zero" : ""}" data-ws="${esc(id)}" ${dis} ${tip(h)}><span class="pc-t"><b>${esc(nm)}</b><span>${esc(sub || id)}</span></span></button>`;
   };
-  const spHtml = specs.length || move ? `<div class="wz-pp"><div class="pg-row"><span class="k" ${tip(o.pools_t ? `上次核对：${ts(o.pools_t)}；提交前会连平台再核对一次` : "提交前会连平台再核对一次")}>${move ? "目标规格" : "规格"}</span><div class="pchips">${specs.length ? specs.map(spChip).join("") : `<span class="sm mut">还没有这个池的规格列表：先点「与平台核对」</span>`}</div></div></div>` : "";
+  const spHtml = specs.length || move ? `<div class="wz-pp"><div class="pg-row"><span class="k" ${tip(o.pools_t ? `上次查询：${ts(o.pools_t)}；提交前会连平台再核对一次` : "提交前会连平台再核对一次")}>${move ? "目标规格" : "规格"}</span><div class="pchips">${specs.length ? specs.map(spChip).join("") : `<span class="sm mut">${esc(poolEmptyText(o.pools_t))}</span>`}</div></div></div>` : "";
   const picked = move ? !!W.spec : !!W.person;
   const items = (pv.items || []).filter(i => (W.person || i.item !== "作业名") && (!move || W.spec || i.item !== "规格"));
   const bad = items.filter(i => i.ok === false), unk = items.filter(i => i.ok === null);
@@ -709,4 +716,68 @@ function autoCfgPop(slot = "fleet") {
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}
   </div>`;
   return popConfirm(btn, open, body, `<button class="btn pri" data-acsave ${!autoPayload() ? "disabled" : ""}>保存</button>`, true);
+}
+// 平台资源池实时可用余量（#328）：展示所有平台资源池与规格余量，支持复用热登录态只读刷新，绝不触发验证码
+const poolEmptyText = t => t ? `上次查询（${ts(t)}）时该池暂无可用规格（可能已满）` : "还没读过这个池的规格列表：先点「与平台核对」或在「池余量」里点「刷新余量」";
+function syncPoolsState(j) {
+  if (!j || typeof j !== "object") return;
+  if (!OPS) OPS = {...(D.fleet?.ops || {})};
+  if (j.pools) OPS.pools = j.pools;
+  if ("t" in j) OPS.pools_t = j.t;
+  if (j.session) OPS.session = j.session;
+  if (D.fleet?.ops) {
+    if (j.pools) D.fleet.ops.pools = j.pools;
+    if ("t" in j) D.fleet.ops.pools_t = j.t;
+    if (j.session) D.fleet.ops.session = j.session;
+  }
+}
+async function refreshPools() {
+  if (!popIs("pools", "") || POP.busy) return;
+  const pop = POP;
+  pop.busy = true; pop.err = null; pop.note = null; render(false);
+  try {
+    const r = await postJSON("fleet/pools/refresh", {});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    syncPoolsState(j);
+    if (POP === pop) {
+      if (j.error) pop.err = j.error;
+      else if (j.note) pop.note = j.note;
+      else pop.note = "已从平台刷新最新余量";
+    }
+  } catch (e) {
+    if (POP === pop) pop.err = e.message || String(e);
+  }
+  pop.busy = false;
+  render(false);
+}
+function poolsPop() {
+  if (LIVE && ME && !ME.admin) return "";
+  const open = popIs("pools", ""), o = fops(), ss = o.session || {};
+  const canRef = !!(LIVE && (ME?.entry === "lan" || canOps()));
+  const logged = !!(ss.logged_in && ss.state !== "expired");
+  const entries = Object.entries(o.pools || {});
+  const specRow = s => {
+    const nm = s.specificationName || s.specificationId || "—";
+    const av = s.quantityAvailable, tot = s.specificationAmount;
+    const zero = av != null && Number(av) <= 0;
+    const q = String(s.isSchedule) === "0" ? "不可排队" : (s.queueNum ? `排队 ${s.queueNum}` : "");
+    return `<div class="pp-sp"><span>${esc(nm)}</span><span class="nw" style="color:var(${zero ? "--mut" : "--ok"})">空 ${esc(av ?? "—")} / ${esc(tot ?? "—")}${q ? ` · <span class="mut">${esc(q)}</span>` : ""}</span></div>`;
+  };
+  const poolCard = ([name, p]) => {
+    const specs = p?.specs || [];
+    const sub = specs.length ? `<div class="pp-specs">${specs.map(specRow).join("")}</div>`
+      : `<div class="sm mut">${esc(o.pools_t ? "暂无可用（可能已满）" : "尚未查询")}</div>`;
+    return `<div class="pp-item"><div class="pp-hd"><b>${esc(name)}</b><span class="badge ${p?.private ? "b-ok" : "b-mute"}">${p?.private ? "专用" : "公用"}</span></div>${sub}</div>`;
+  };
+  const btn = `<button class="btn" id="fleet-pools" data-fop="pools" aria-expanded="${open}" aria-haspopup="dialog" ${tip("查看平台各资源池规格与实时可用余量，支持复用热登录态只读刷新")}>${icon("server")}池余量</button>`;
+  const body = !open ? "" : `<div class="pools-pop">
+    <div class="sm mut">${o.pools_t ? `更新时间：${esc(ts(o.pools_t))}` : "尚未查询过平台余量"}</div>
+    ${!logged ? `<div class="pop-w sm">平台未登录或已失效，请先在首页补登后再刷新（此处不触发验证码）。</div>` : ""}
+    ${POP.note ? `<div class="sm mut" role="status">${esc(POP.note)}</div>` : ""}
+    ${POP.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : ""}
+    ${entries.length ? entries.map(poolCard).join("") : `<div class="sm mut">暂无资源池记录，请先点「刷新余量」或「与平台核对」。</div>`}
+  </div>`;
+  const go = canRef ? `<button class="btn pri" data-fop="pools-refresh" ${POP?.busy || o.op?.active || !logged ? "disabled" : ""} ${tip(!logged ? "平台未登录或已失效，请先在首页补登（不自动弹验证码）" : "复用主看板现有平台登录态发一次只读查询（60 秒内重复点击返回缓存）")}>${POP?.busy ? "刷新中…" : "刷新余量"}</button>` : "";
+  return popConfirm(btn, open, body, go, true);
 }

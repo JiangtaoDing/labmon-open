@@ -23,7 +23,7 @@ import time
 
 from . import fleet as F
 from . import platform as P
-from .config import active_hosts, all_hosts, fmt_dur, parse_time
+from .config import active_hosts, all_hosts, fmt_dur, fmt_time, parse_time
 from .records import log_events
 from .state import load_json, save_json
 from .users import person_of
@@ -335,12 +335,16 @@ def specs_from_pools(rows: list[dict] | None, pool_id) -> list[dict]:
     return out
 
 
-def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False) -> tuple[bool | None, str]:
+def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False,
+               checked_at: float | None = None) -> tuple[bool | None, str]:
     """核对规格在不在池里、有没有空位（fleetboot.check 与 preview 共用）。
     freed：同池、同规格先停一台再开（停完会空出同规格 1 位，不要求此刻有空位）；改选别的规格或换节点时为 False。
-    cached：来自上次核对的 pools.json。"""
+    cached：来自上次核对/查询的 pools.json；checked_at：pools.json 的更新时间。"""
     if not specs:
-        return None, "还没读过这个池的规格列表，先「与平台核对」" if cached else "平台未返回该池的规格列表，没核对"
+        if cached:
+            return None, (f"上次查询（{fmt_time(checked_at)}）时该池暂无可用规格（可能已满）"
+                          if checked_at else "还没读过这个池的规格列表，先「与平台核对」或在「池余量」里点「刷新余量」")
+        return None, "平台未返回该池的规格列表，没核对"
     if not _has_spec_id(specs):
         return None, "规格列表格式认不出，没核对"
     sp = spec_of(specs, spec_id)
@@ -535,22 +539,91 @@ def check(cli: P.Client, c: dict, human=lambda: None, freed: bool = False) -> li
 
 
 # ---------- 与平台核对时顺带读的 ----------
+def _norm_specs(raw: list[dict] | None) -> list[dict]:
+    return [{k: x.get(k) for k in SPEC_FIELDS} for x in raw or [] if isinstance(x, dict)]
+
+
+def _merge_pools(old: dict | None, rows: list[dict] | None, t: float, *,
+                 extra_specs: dict[str, list[dict]] | None = None,
+                 extra_ids: dict[str, object] | None = None) -> dict:
+    """将 cli.pools() 返回行与可选 extra_specs 合并进 pools.json 结构（唯一实现）。
+    保留既有 volumes、images、sample 与其他顶层字段；
+    当 cli.pools() 成功返回时，未在本次 rows 中出现且 extra_specs 也为空的已知池，其 specs 置为 []（反映暂无可用/可能已满）；
+    本次 rows 中出现但未携带规格字段的池保留原有 specs 不清空。"""
+    base = copy.deepcopy(old) if isinstance(old, dict) else {}
+    pools: dict[str, dict] = {k: copy.deepcopy(v) for k, v in (base.get("pools") or {}).items() if isinstance(v, dict)}
+    row_hosts: dict[str, list] = {}
+    row_seen: set[str] = set()
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        name = r.get("poolName")
+        if not name:
+            continue
+        row_seen.add(name)
+        p = pools.setdefault(name, {"id": None, "hosts": [], "specs": []})
+        if r.get("poolId") not in (None, ""):
+            p["id"] = r["poolId"]
+        if r.get("host"):
+            hs = row_hosts.setdefault(name, [])
+            if r["host"] not in hs:
+                hs.append(r["host"])
+    for name, hs in row_hosts.items():
+        pools[name]["hosts"] = hs
+    for name, pid in (extra_ids or {}).items():
+        if name and pid not in (None, ""):
+            p = pools.setdefault(name, {"id": pid, "hosts": [], "specs": []})
+            if p.get("id") in (None, ""):
+                p["id"] = pid
+    extra = extra_specs or {}
+    for name, raw in extra.items():
+        if name and _has_spec_id(raw):
+            pools.setdefault(name, {"id": (extra_ids or {}).get(name), "hosts": [], "specs": []})
+    for name, p in pools.items():
+        raw = extra.get(name)
+        if _has_spec_id(raw):
+            p["specs"] = _norm_specs(raw)
+        else:
+            sp = specs_from_pools(rows, p.get("id")) if p.get("id") not in (None, "") else []
+            if sp:
+                p["specs"] = sp
+            elif name not in row_seen or (name in extra and raw == []):
+                p["specs"] = []
+    sample = dict(base.get("sample") or {}) if isinstance(base.get("sample"), dict) else {}
+    if rows:
+        sample["pool"] = list(rows[:1])
+    res = {**base, "t": round(t), "pools": pools}
+    if sample:
+        res["sample"] = sample
+    return res
+
+
+def merge_pool_rows(rows: list[dict] | None, t: float, *,
+                    extra_specs: dict[str, list[dict]] | None = None,
+                    extra_ids: dict[str, object] | None = None) -> dict:
+    """将 cli.pools() 返回行（及可选 extra_specs）合并进 pools.json 并原子写回（唯一实现，#328）。"""
+    res = _merge_pools(pools_info(), rows, t, extra_specs=extra_specs, extra_ids=extra_ids)
+    F.state_dir().mkdir(parents=True, exist_ok=True)
+    save_json(F.state_file("pools.json"), res)
+    return res
+
+
 def read_pools(cli: P.Client, cfg: dict, human, t: float) -> dict:
     """资源池（含节点）、各池规格、存储卷、人用到的镜像仓库标签 → pools.json。每样只读一次，步骤间像人一样停一下。"""
     rows = cli.pools()
-    pools: dict[str, dict] = {}
-    for r in rows:
-        p = pools.setdefault(r.get("poolName"), {"id": r.get("poolId"), "hosts": [], "specs": []})
-        if r.get("host") and r["host"] not in p["hosts"]:
-            p["hosts"].append(r["host"])
+    row_ids = {r.get("poolName"): r.get("poolId") for r in rows or []
+               if isinstance(r, dict) and r.get("poolName") and r.get("poolId") not in (None, "")}
+    extra_specs: dict[str, list[dict]] = {}
+    extra_ids: dict[str, object] = {}
     for name in pool_names(cfg):
-        pid = (pools.get(name) or {}).get("id") or ((ref(name)[1] or {}).get("poolId"))
+        pid = row_ids.get(name) or ((ref(name)[1] or {}).get("poolId"))
         if not pid:
             continue
+        extra_ids[name] = pid
         human()
-        p = pools.setdefault(name, {"id": pid, "hosts": [], "specs": []})
         raw = cli.specs(pid)
-        p["specs"] = [{k: x.get(k) for k in SPEC_FIELDS} for x in raw if isinstance(x, dict)] if _has_spec_id(raw) else specs_from_pools(rows, pid)
+        if _has_spec_id(raw) or raw == []:
+            extra_specs[name] = raw
     human()
     vols = [{"path": v.get("fullPath"), "name": v.get("volumeName")} for v in cli.volumes()]
     human()
@@ -562,8 +635,9 @@ def read_pools(cli: P.Client, cfg: dict, human, t: float) -> dict:
                                                   for w in want):
             human()
             images[r["depositoryName"]] = [x.get("fullPath") or x.get("tagName") for x in cli.image_tags(r.get("id"))]
-    res = {"t": round(t), "pools": pools, "volumes": vols, "images": images,
-           "sample": {"pool": rows[:1], "repo": repos[:1]}}     # 头一行原样留着，接口格式与文档对照用
+    res = _merge_pools(pools_info(), rows, t, extra_specs=extra_specs, extra_ids=extra_ids)
+    res.update(volumes=vols, images=images,
+               sample={"pool": list((rows or [])[:1]), "repo": list((repos or [])[:1])})     # 头一行原样留着，接口格式与文档对照用
     F.state_dir().mkdir(parents=True, exist_ok=True)
     save_json(F.state_file("pools.json"), res)
     return res
@@ -677,6 +751,6 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     elif kind == "move" and orig_spec and same_spec:
         items.append({"item": "规格", "ok": False, "note": f"与当前规格（{spec_name(specs, orig_spec)}）相同：原地重启请用「续租」"})
     elif chosen_spec:
-        ok, note = check_spec(specs, chosen_spec, freed=bool(stopping and same_spec), cached=True)
+        ok, note = check_spec(specs, chosen_spec, freed=bool(stopping and same_spec), cached=True, checked_at=info.get("t"))
         items.append({"item": "规格", "ok": ok, "note": note})
     return out

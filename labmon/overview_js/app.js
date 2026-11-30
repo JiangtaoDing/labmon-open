@@ -21,7 +21,7 @@ function sessionBar() {
     : `<b>平台登录已失效</b><span>${s.lost_why ? esc(s.lost_why) : "当前未登录平台"}${autoOn ? `；${autoLabel}已暂停，请补登后恢复` : ""}</span>`;
   return `<div class="lanbar${lost ? " bad" : ""}" id="sessbar">${msg}<span class="sp"></span>${pop}</div>`;
 }
-const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep", "plogin", "skiprenew", "skiprecover"]);
+const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep", "plogin", "skiprenew", "skiprecover", "pools-refresh"]);
 const noNet = (e, el) => flashTip(e, "本机不在内网：回到内网再操作", el);
 // 项目页用 iframe 嵌入：每个项目一个，切走时只隐藏，回来不重新加载、状态不丢。FRAME 是正显示的那个项目
 let FRAME = null;

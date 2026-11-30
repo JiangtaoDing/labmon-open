@@ -1094,6 +1094,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, U.view(who, live_snapshot()))
         if path == "/fleet/op.json":
             return self._json(200, FO.view())
+        if path == "/fleet/pools.json":
+            return self._json(200, FO.pools_view())
         if path == "/fleet/plan.json":
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             try:
@@ -1179,6 +1181,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._renew(path)
         if path.startswith("/fleet/probe/"):
             return self._probe(path[len("/fleet/probe/"):])
+        if path == "/fleet/pools/refresh":
+            return self._fleet_pools_refresh(who)
         if path.startswith("/fleet/op/"):
             return self._fleet_op(path[len("/fleet/op/"):], who)
         if path.startswith("/sched/"):
@@ -1623,6 +1627,17 @@ class Handler(BaseHTTPRequestHandler):
         self.board.fleet.tick(force=sid)
         snap = snapshot()
         return self._json(200, FV.view(snap.get("hosts") or [], cfg=cfg))
+
+    def _fleet_pools_refresh(self, who: U.Ident):
+        if self.entry != "lan" and not U.can_ops(who, self.entry):
+            return self._json(403, {"error": "公网刷新平台资源池余量需开启账号的公网平台操作许可（命令行需 admin 令牌）"})
+        if not L.check(force=True)["ok"]:
+            return self._json(409, {"error": OFFLINE})
+        try:
+            out = FO.refresh_pools()
+        except ConfigError as x:
+            return self._json(409, {"error": str(x)})
+        return self._json(200, out)
 
     def _fleet_op(self, act: str, who: U.Ident):
         body = self._body()
@@ -2264,10 +2279,11 @@ ROUTES = [
     _R("POST", r"/api/pools/(save|remove)", "admin", admin=True, lan=True),
     _R("GET", r"/|/index\.html|/overview\.json|/records\.json", "read"),   # 普通用户只看到自己的（users.view、users.visible）
     _R("GET", r"/p/.*", "read", own="path"),                           # 项目页：普通用户只看自己的项目（#167）
-    _R("GET", r"/fleet/(op|plan)\.json", "read", admin=True),         # 平台操作进度与向导预览只给管理员
+    _R("GET", r"/fleet/(op|plan|pools)\.json", "read", admin=True),   # 平台操作进度、向导预览与资源池余量只给管理员
     _R("GET", r"/fleet/person/.*\.json", "read", admin=True),         # 人员详情只给管理员
     _R("GET", r"/fleet/[^/]+\.json", "read", own="fleet_srv"),        # 服务器曲线：管理员全看，普通用户只看本人持有（#211）
     _R("GET", r"/fleet/.*", "read", admin=True),                       # 兜底：其余组内路由只给管理员
+    _R("POST", r"/fleet/pools/refresh", "read", admin=True),          # 只读刷新平台资源池余量（#328）：内网管理员含 read 令牌可调，公网另核 can_ops
     _R("POST", r"/(fleet/op|fleet/probe|renew)/.*", "admin", admin=True, ops=True),
     _R("POST", r"/sched/(weight|focus|unfocus)", "project", admin=True),   # 调度权重（#157 E 节的表）与优先（#16）只给管理员
     _R("POST", r"/project/(owner|delete)", "admin", admin=True),                # 换项目主人（#167）：只给管理员

@@ -3302,9 +3302,11 @@ t("overview", "选规格与同池换节点（#172）：多规格池分组显示�
   const bd = run(C, 'srvBtns(srvById("srv-d"))');
   has(bd, 'data-kind="move"'); ok(!/data-kind="move"[^>]*disabled/.test(bd), "多规格池的换节点按钮不该灰着");
   ok(!run(C, 'srvBtns(srvById("srv-a"))').includes('data-kind="move"'), "单规格池不该显示换节点");
-  const bNoSpecs = run(C, '(() => { const p = D.fleet.ops.pools["pool-public"], old = p.specs; p.specs = []; const h = srvBtns(srvById("srv-d")); p.specs = old; return h; })()');
-  has(bNoSpecs, 'data-kind="move"'); ok(/data-kind="move"[^>]*disabled/.test(bNoSpecs), "还没读规格列表时换节点该置灰");
-  has(tips(bNoSpecs), "先点「与平台核对」");
+  const bNoSpecsFull = run(C, '(() => { const p = D.fleet.ops.pools["pool-public"], old = p.specs; p.specs = []; const h = srvBtns(srvById("srv-d")); p.specs = old; return h; })()');
+  has(bNoSpecsFull, 'data-kind="move"'); ok(/data-kind="move"[^>]*disabled/.test(bNoSpecsFull), "暂无可用规格时换节点该置灰");
+  has(tips(bNoSpecsFull), "暂无可用规格（可能已满）");
+  const bNoSpecsNever = run(C, '(() => { const o = D.fleet.ops, p = o.pools["pool-public"], old = p.specs, oldT = o.pools_t; p.specs = []; o.pools_t = null; const h = srvBtns(srvById("srv-d")); p.specs = old; o.pools_t = oldT; return h; })()');
+  has(tips(bNoSpecsNever), "先点「与平台核对」或在「池余量」里点「刷新余量」");
   // 服务器抽屉开机参数显示规格
   has(run(C, 'srvDrawer("srv-d")'), "<span>规格</span><span>nodeA-1GPU</span>");
   // 换人向导：同时列选人与各规格空位，缺省原规格，改选无空位规格时标错禁用
@@ -3327,6 +3329,66 @@ t("overview", "选规格与同池换节点（#172）：多规格池分组显示�
   const prog = run(C, 'opProgress({kind: "move", t0: D.generated - 60, active: false, error: null, ids: ["srv-d"], spec: "s2b", spec_name: "nodeB-1GPU", steps: [{name: "登录", state: "ok", note: "u"}], conn: {sid: "10-15003", holder: "PERSON3", cmd: "ssh -p 15003 root@192.0.2.10", spec: "nodeB-1GPU", mine: false}})');
   has(prog, "换节点（→ nodeB-1GPU）完成"); has(prog, "ssh -p 15003 root@192.0.2.10");
   run(C, "FWIZ = null");
+});
+t("overview", "资源池实时余量弹窗（#328）：操作栏入口、各池规格与满池提示、未登录不触发验证码、刷新同步更新状态", () => {
+  const C = ovCtx(OV, RR, "#/fleet");
+  const fl = page(C, "#/fleet");
+  has(fl, 'id="fleet-pools"');
+  has(fl, "池余量");
+  // 打开弹窗：展示所有池与规格余量、不可排队/排队数与满池空规格提示
+  const popOpen = run(C, `(() => {
+    D.fleet.ops.pools["pool-full"] = {private: false, specs: []};
+    D.fleet.ops.pools["pool-public"].specs[1].isSchedule = "0";
+    D.fleet.ops.session = {logged_in: true, state: "ok"};
+    POP = {k: "pools", id: "", route: "#/fleet", trigger: "fleet-pools"};
+    return poolsPop();
+  })()`);
+  has(popOpen, "pool-public");
+  has(popOpen, "pool-full");
+  has(popOpen, "空 2 / 4");
+  has(popOpen, "不可排队");
+  has(popOpen, "暂无可用（可能已满）");
+  has(popOpen, 'data-fop="pools-refresh"');
+  ok(!/data-fop="pools-refresh"[^>]*disabled/.test(popOpen), "已登录时刷新余量按钮应可点");
+  // 未登录态：提示先补登且禁用刷新，绝不触发验证码
+  const popNoSess = run(C, 'D.fleet.ops.session = {logged_in: false, state: "none"}; poolsPop()');
+  has(popNoSess, "平台未登录或已失效，请先在首页补登后再刷新");
+  ok(/data-fop="pools-refresh"[^>]*disabled/.test(popNoSess), "未登录时刷新按钮应禁用");
+  // syncPoolsState 同步更新 OPS 与 D.fleet.ops
+  const synced = run(C, 'syncPoolsState({t: 1794000999, pools: {"pool-x": {known: false, private: true, specs: [{specificationId: "sx", specificationName: "gpu-x", quantityAvailable: 3, specificationAmount: 4}]}}, session: {logged_in: true, state: "ok"}}); JSON.stringify({t: fops().pools_t, n: Object.keys(fops().pools).length, sp: poolSpecs("pool-x")[0]?.quantityAvailable})');
+  ok(synced === JSON.stringify({t: 1794000999, n: 1, sp: 3}), `syncPoolsState 结果不符：${synced}`);
+  // known: false 的陌生池出现在 poolsPop() 中，但绝不污染卡片墙 fPools() / fleetPage()
+  const fpNames = run(C, 'JSON.stringify(fPools().map(x => x[0]))');
+  ok(!JSON.parse(fpNames).includes("pool-x"), `known:false 池不应进入卡片墙 fPools：${fpNames}`);
+  has(run(C, "poolsPop()"), "pool-x");
+  ok(!run(C, "POP = null; fleetPage(route())").includes("pool-x"), "known:false 池不应在卡片墙渲染空分组");
+});
+ta("overview", "refreshPools（#328）：正确解析 postJSON Response（成功同步状态、HTTP 409/403 报错且不误报成功）", async () => {
+  const C = ovCtx(OV, RR, "#/fleet");
+  // 1) 成功分支：Response.json() 解析并同步 OPS / D.fleet.ops
+  await run(C, `(() => {
+    POP = {k: "pools", id: "", route: "#/fleet", trigger: "fleet-pools"};
+    fetch = async (u, o) => {
+      if (u !== "fleet/pools/refresh" || o.method !== "POST") throw new Error("unexpected " + u);
+      return {ok: true, status: 200, json: async () => ({
+        t: 1794001234, cached: false, stale: false, note: null,
+        pools: {"pool-refreshed": {known: false, private: false, specs: [{specificationId: "sr", specificationName: "gpu-r", quantityAvailable: 5, specificationAmount: 8}]}},
+        session: {logged_in: true, state: "ok"}
+      })};
+    };
+    return refreshPools();
+  })()`);
+  ok(run(C, 'fops().pools_t') === 1794001234, "refreshPools 未更新 pools_t");
+  ok(run(C, 'poolSpecs("pool-refreshed")[0]?.quantityAvailable') === 5, "refreshPools 未更新 pools.specs");
+  ok(run(C, 'POP.note') === "已从平台刷新最新余量" && !run(C, 'POP.err'), "成功刷新提示不符");
+
+  // 2) HTTP 409 报错分支：显示服务端 error，绝不误报成功
+  await run(C, `(() => {
+    fetch = async () => ({ok: false, status: 409, json: async () => ({error: "这台看板服务是备用"})});
+    return refreshPools();
+  })()`);
+  ok(run(C, 'POP.err') === "这台看板服务是备用", "HTTP 409 错误未显示：" + run(C, 'POP.err'));
+  ok(!run(C, 'POP.note'), "HTTP 409 不应设置成功 note");
 });
 t("overview", "独立主机分类与域隔离（#114）：主机表与主机页显「独立」标签、不显集群共享盘条、外平台保留到期提醒并隐藏续租按钮、管理抽屉禁跨独立机搬登记", () => {
   const S = JSON.parse(JSON.stringify(OV));

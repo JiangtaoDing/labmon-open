@@ -142,7 +142,7 @@ function fPools() {
   if (!F) return [];
   const pp = F.quota?.private_pools || [], m = new Map();
   for (const x of [...F.servers, ...F.mine]) if (!m.has(x.pool || "")) m.set(x.pool || "", F.quota ? pp.includes(x.pool) : !x.public);
-  for (const [p, v] of Object.entries(fops().pools || {})) if (!m.has(p)) m.set(p, !!v.private);
+  for (const [p, v] of Object.entries(fops().pools || {})) if (!m.has(p) && v?.known !== false) m.set(p, !!v.private);
   return [...m].sort((a, b) => b[1] - a[1] || byName(a[0], b[0]));
 }
 const byName = (a, b) => String(a).localeCompare(String(b), "en", {sensitivity: "base"});
@@ -182,7 +182,7 @@ function srvBtns(x) {
   if (!canOps()) return opsNote();
   const dis = fops().op?.active ? "disabled" : "", specs = poolSpecs(x.pool);
   const swap = `<button class="btn" data-fop="wiz" data-kind="swap" data-id="${esc(x.id)}" ${dis} ${tip(x.mine ? "停掉这台的作业后立刻开新的：同一个池、沿用端口（可选换规格）；旧自用主机标成已归还\nworker 有任务在跑时不让换，先在主机页暂停队列" : "停掉这台的作业后立刻给别人开（也可以换给自己、可选换规格）：同一个池、沿用端口，空档只有十几秒，这台不会被别人占走")}>${icon("users")}换人</button>`;
-  const move = specs.length === 1 ? "" : `<button class="btn" data-fop="wiz" data-kind="move" data-id="${esc(x.id)}" ${dis || !specs.length ? "disabled" : ""} ${tip(!specs.length ? "还没读到这个池的规格列表：先点「与平台核对」" : x.mine ? "同人同池停旧后立刻按新规格（物理节点）开新的，旧自用主机标成已归还\nworker 有任务在跑时不让换，先在主机页暂停队列" : "同人同池停旧后立刻按新规格（物理节点）开新的，空档十几秒；新节点重新登记并给出新连接命令")}>${icon("server")}换节点</button>`;
+  const move = specs.length === 1 ? "" : `<button class="btn" data-fop="wiz" data-kind="move" data-id="${esc(x.id)}" ${dis || !specs.length ? "disabled" : ""} ${tip(!specs.length ? poolEmptyText(fops().pools_t) : x.mine ? "同人同池停旧后立刻按新规格（物理节点）开新的，旧自用主机标成已归还\nworker 有任务在跑时不让换，先在主机页暂停队列" : "同人同池停旧后立刻按新规格（物理节点）开新的，空档十几秒；新节点重新登记并给出新连接命令")}>${icon("server")}换节点</button>`;
   const off = `<span class="vsep"></span>` + opPop("off", x, `<button class="btn danger" data-fop="offpick" data-id="${esc(x.id)}" ${dis} ${tip(x.mine ? "在平台上停掉你这台的作业，自用主机标成已归还（看板不再连它）。点了先出确认" : "在平台上停掉这台的作业；之后不探、不提醒租期、不算配额。点了先出确认")}>${icon("power")}关机</button>`,
     () => offAsk(x), () => offGo(x));
   if (x.mine) { const h = D.hosts.find(e => e.id === x.id); return (h ? renewBtns(h) : "") + (x.state === "down" ? "" : swap + move) + off; }
@@ -273,8 +273,9 @@ function poolGroup([p, priv]) {
   const q = D.fleet.quota || {}, info = fops().pools?.[p] || {}, op = fops().op;
   const n = priv ? q.private : q.public, max = priv ? q.private_max : q.public_max, full = max != null && n >= max;
   const specs = info.specs || [], sp = specs.find(x => x.specificationId === info.spec);
-  const spText = specs.length > 1 ? `<span ${tip(`${ts(fops().pools_t)} 与平台核对时读的`)}>各规格空：${specs.map(s => `${esc(s.specificationName || s.specificationId)} ${esc(s.quantityAvailable)}/${esc(s.specificationAmount)}`).join(" · ")}</span>`
-    : sp ? `<span ${tip(`${ts(fops().pools_t)} 与平台核对时读的`)}>平台上这种规格空 ${esc(sp.quantityAvailable)} / ${esc(sp.specificationAmount)}</span>` : "";
+  const spText = specs.length > 1 ? `<span ${tip(`${ts(fops().pools_t)} 查询`)}>各规格空：${specs.map(s => `${esc(s.specificationName || s.specificationId)} ${esc(s.quantityAvailable)}/${esc(s.specificationAmount)}`).join(" · ")}</span>`
+    : sp ? `<span ${tip(`${ts(fops().pools_t)} 查询`)}>平台上这种规格空 ${esc(sp.quantityAvailable)} / ${esc(sp.specificationAmount)}</span>`
+    : fops().pools_t ? `<span ${tip(`${ts(fops().pools_t)} 查询`)}>暂无可用（可能已满）</span>` : "";
   const head = [(info.nodes || []).length ? `节点 ${esc(info.nodes.map(fNode).join("、"))}` : "", max != null ? `${priv ? "专用" : "公用"}池已开 ${n} / ${max} 台${priv ? "" : "（全组）"}${full ? `<span class="badge b-mute" style="margin-left:6px" ${tip("到上限了：要给别人用，在一台上点「换人」，或先关掉一台")}>已满</span>` : ""}` : "",
     spText].filter(Boolean).join(" · ");
   const add = !p || full || !canOps() ? "" : `<button class="fc add" data-fop="wiz" data-kind="open" data-pool="${esc(p)}" ${info.ref && !op?.active ? "" : "disabled"} ${info.ref ? "" : tip("这个池还没有模板作业：先与平台核对")}>
@@ -340,6 +341,7 @@ function fleetPage() {
   if (tab === "disk") return s + diskTab();
   s += `<div class="card"><div class="chd wrap"><b>服务器</b><span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
     ${syncLine()}
+    ${poolsPop()}
     <button class="btn" data-drw="${DH.guard()}" ${tip("GPU 连着空闲就自动开保活，有实验上来就让出：在这里按台开关、改时间")}>${icon("shield")}保活守护 <span class="mut">${F.servers.filter(x => !x.off && x.guard?.on).length}</span></button>
     ${canOps() ? `${autoCfgPop("fleet")}${syncPop(`<button class="btn" data-fop="sync" id="fleet-sync" ${act} ${tip("读作业列表，逐台核对作业名、资源池、端口 22→port，更新开机参数，补存克隆配置；再读资源池规格、挂载卷与镜像。只读，不改平台上的作业。对不上的进提醒条，改了的进事件")}>${icon("cloud")}与平台核对</button>`)}
       <button class="btn" data-drw="${DH.renew()}" ${act} ${tip("选几台一起续租：只登录一次，逐台停旧作业、提交新作业、等运行，再 ssh 上去开保活")}>${icon("hourglass")}续租</button>` : opsNote()}</div>

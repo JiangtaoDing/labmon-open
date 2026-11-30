@@ -320,6 +320,12 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .pop-ck { display: block; margin-top: 6px; }
 @media (min-width: 861px) { .pop:has(> .pform) { width: min(560px, calc(100vw - 32px)); max-width: none; } }   /* 人员设置（镜像、启动命令）：宽一些，输入框不截断（#15）；窄屏照常贴底 */
 @media (min-width: 861px) { .pop:has(> .auto-form) { width: min(440px, calc(100vw - 32px)); max-width: none; } }   /* 自动运维设置（#323）：分组紧凑表单，宽屏两列不截断 */
+@media (min-width: 861px) { .pop:has(> .pools-pop) { width: min(500px, calc(100vw - 32px)); max-width: none; } }   /* 资源池余量弹窗（#328） */
+.pools-pop { display: flex; flex-direction: column; gap: 8px; max-height: min(65vh, 480px); overflow: auto; }
+.pp-item { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: color-mix(in srgb, var(--bg) 45%, var(--card)); }
+.pp-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.pp-specs { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
+.pp-sp { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .auto-form { display: flex; flex-direction: column; gap: 10px; }
 .ac-grp { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: color-mix(in srgb, var(--bg) 45%, var(--card)); }
 .ac-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

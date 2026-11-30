@@ -909,6 +909,45 @@ class AuthTest(unittest.TestCase):
             self.assertEqual(self.call(self.lan + "/api/borrow", {"id": "s", "account": "boss"}, tok=second)[0], 200)
             self.assertEqual(borrow.call_args.kwargs["account"], "other")
 
+    def test_fleet_pools_routes_and_auth(self):
+        """#328：GET /fleet/pools.json 与 POST /fleet/pools/refresh 鉴权矩阵（普通用户 403、内网管理员含 read 令牌可调、公网需 can_ops）。"""
+        read_tok = make_token("boss", scopes=("read",))
+        adm_tok = make_token("boss", scopes=("read", "project", "admin"))
+        amy_tok = make_token("amy", role="user", scopes=("read", "project"))
+        pub_no_ops = make_token("pubadm", scopes=("read", "admin"))
+
+        sample = {"t": 1794000000, "pools": {"pool-a": {"private": False, "specs": []}}, "session": {"logged_in": True, "state": "ok"}}
+        ref_out = {**sample, "cached": False, "stale": False, "note": None}
+
+        with mock.patch.object(S.FO, "pools_view", return_value=sample), \
+                mock.patch.object(S.FO, "refresh_pools", return_value=ref_out) as ref, \
+                mock.patch.object(S.L, "check", return_value={"ok": True}):
+            # GET /fleet/pools.json：普通用户 403，管理员 200
+            self.assertEqual(self.call(self.lan + "/fleet/pools.json", tok=amy_tok)[0], 403)
+            st, _, raw = self.call(self.lan + "/fleet/pools.json", tok=read_tok)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["t"], 1794000000)
+
+            # POST /fleet/pools/refresh：普通用户 403
+            self.assertEqual(self.call(self.lan + "/fleet/pools/refresh", {}, tok=amy_tok)[0], 403)
+            # 内网管理员（含仅 read 令牌）200
+            st, _, raw = self.call(self.lan + "/fleet/pools/refresh", {}, tok=read_tok)
+            self.assertEqual(st, 200)
+            self.assertFalse(json.loads(raw)["cached"])
+            self.assertEqual(ref.call_count, 1)
+            # 公网未开 public_ops 管理员 403；公网仅 read 令牌 403
+            self.assertEqual(self.call(self.wan + "/fleet/pools/refresh", {}, tok=pub_no_ops)[0], 403)
+            self.assertEqual(self.call(self.wan + "/fleet/pools/refresh", {}, tok=read_tok)[0], 403)
+            # 公网开启 public_ops 且带 admin 令牌的管理员 200
+            U.set_public_ops("boss", True, "boss")
+            st, _, _ = self.call(self.wan + "/fleet/pools/refresh", {}, tok=adm_tok)
+            self.assertEqual(st, 200)
+            self.assertEqual(ref.call_count, 2)
+
+        # 备用机回 409
+        with mock.patch.object(S.LS, "primary", return_value=False):
+            self.assertEqual(self.call(self.lan + "/fleet/pools/refresh", {}, tok=read_tok)[0], 409)
+
     def test_account_people_conflicts_do_not_merge_or_change_access(self):
         """账号库里两个账号绑到同一人（手改出来的）：两边都不认这人，管理员照样能登录、管账号；再给这人开账号 409（#19：只认账号库的绑定）。"""
         from labmon import fleetboot as FB

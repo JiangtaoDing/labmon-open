@@ -181,7 +181,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
     holders = sorted(({"holder": k, "servers": sorted({x["id"] for x in servers + mine if x["holder"] == k}),
                        **_stats([p for ps in v.values() for p in ps], t - 30 * 86400), **_lending(v)}
                       for k, v in _by_person(t - 30 * 86400).items()), key=lambda x: x["holder"])
-    return {"ops": FO.view(cfg), "servers": servers, "mine": mine, "holders": holders, "unknown": unknown,
+    return {"ops": FO.view(cfg, hosts=hosts, t=t), "servers": servers, "mine": mine, "holders": holders, "unknown": unknown,
             "quota": {"private": priv, "private_max": cfg["private_max"], "public": pub, "public_max": cfg["public_max"],
                       "private_pools": cfg["private_pools"]},
             "interval": cfg["interval"], "share": cfg["share"], "names": F.NAMES}
