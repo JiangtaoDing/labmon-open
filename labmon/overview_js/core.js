@@ -12,6 +12,7 @@ function route(h = location.hash) {
   const dec = decodeURIComponent, pm = h.match(/^#\/p\/([^/]+)\/manage$/);
   if (pm) return {kind: "p", id: dec(pm[1]), drw: {k: "proj", id: dec(pm[1])}};
   if (h === "#/archived") return {kind: "home", drw: {k: "arch", id: ""}};
+  if (h === "#/colab") return {kind: "home", drw: {k: "colab", id: ""}};
   const ext = h.match(/^#\/ext\/([^/]+)$/);
   if (ext) return {kind: "home", drw: {k: "ext", id: ext[1] === "new" ? "" : dec(ext[1])}};
   if (h === "#/pool/new") return {kind: "pool", drw: {k: "pool", id: ""}};
@@ -75,7 +76,7 @@ function closeDrw() {
 }
 function stepDrw(dir) {
   const d = route().drw;
-  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.id === "+") return;
+  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "colab" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.id === "+") return;
   const ids = d.k === "srv" ? srvOrder() : peopleOrder(), k = ids.indexOf(d.id);
   if (k >= 0 && ids.length > 1) nav(DH[d.k](ids[(k + dir + ids.length) % ids.length]));
 }

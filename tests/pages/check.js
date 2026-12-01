@@ -3573,6 +3573,9 @@ t("overview", "推模式临时主机与个人 Colab（#213、#281）：Colab 徽
   has(home, "Colab · TPU v6e-1");
   has(home, "已跑 3.5h / 24h");
   has(home, "已跑 21h / 24h");
+  has(home, '<span class="mut">约 1.96 CU/hr</span>', "总览在线临时主机行应直接显示 CU/hr");
+  has(home, '<span class="mut">约 2.4 CU/hr</span>', "总览在线 TPU 临时主机行应直接显示 CU/hr");
+  has(home, "共跑 0.8h</span> · <span>约 4.82 CU/hr</span>", "总览已释放临时主机折叠行应直接显示 CU/hr");
   ok(!home.includes("我的 Colab"), "未启用 my_colab 时总览完全隐藏个人摘要");
   has(home, "Google Drive 剩 12.4 GiB");
   has(home, 'style="color:var(--bad);font-weight:600"', "云盘 < 1 GiB 标红");
@@ -3589,6 +3592,8 @@ t("overview", "推模式临时主机与个人 Colab（#213、#281）：Colab 徽
   const homeC = page(ovCtx(withColab, RR), "#/"); clean(homeC, "ephemeral my_colab #/");
   has(homeC, "我的 Colab"); has(homeC, "85.5 CU"); has(homeC, "1.96 CU/hr"); has(homeC, "活跃 <b>1</b> 台");
   has(homeC, 'class="card colab-bar"'); has(homeC, 'class="colab-hd"'); has(homeC, 'class="colab-stats"'); has(homeC, 'class="colab-stat"');
+  has(homeC, 'data-drw="#/colab"', "总览我的 Colab 管理按钮应打开右侧抽屉 #/colab");
+  ok(!homeC.includes('class="btn mini-btn colab-act" href="#/me"'), "总览我的 Colab 管理按钮不应再跳转到 #/me");
   ok(!homeC.includes('class="card strip"'), "总览 Colab 摘要条不应再复用 .strip");
   // 主机页：展示紧凑 Colab 运行时信息条（硬件、已跑时长、Drive/本地盘余量、断连续跑提示），隐藏续租/借用/临时指令
   const hp = page(C, "#/host/colab-t4-01"); clean(hp, "ephemeral #/host/colab-t4-01");
@@ -3670,6 +3675,7 @@ ta("overview", "#288 我的 Colab 在线实例聚合、项目下拉一键复制�
   ok(!hpDown.includes('data-ephstop="open"'), "离线 Colab 实例不应显示停止按钮");
   has(hpDown, 'data-ephclean="open"');
   has(meHtml, "已结束的临时实例");
+  has(meHtml, "<span>约 4.82 CU/hr</span>", "我的 Colab 已结束实例行也应显示 CU/hr");
   has(meHtml, 'data-ephclean="open-all"');
   run(A, `ephCleanAct("open", {host: "colab-l4-down", where: "host"});`);
   has(el(A, "view").innerHTML, "确认清理");
@@ -3725,10 +3731,81 @@ ta("overview", "#364 poll 仅 D.my_colab 变化触发重绘并同步 ME.colab，
   ok(run(C, "D.my_colab?.enabled") === true && run(C, "ME.colab?.enabled") === true, "colab-toggle 后应即时同步 D.my_colab 与 ME.colab");
   has(page(C, "#/"), "我的 Colab");
 });
+ta("overview", "#386 全站统一 CU/hr 速率辅助函数与总览「我的 Colab」右侧抽屉（按需加载、共享交互与即时同步）", async () => {
+  const S0 = JSON.parse(JSON.stringify(OVEPH));
+  S0.access = {own: ["proj-a", "proj-b"], hosts: [], pools: []};
+  S0.my_colab = {enabled: true, balance: 85.5, rate: 1.96, active: 1, updated: S0.generated - 60, expire_at: "2026-12-15"};
+  let savedColab = {...S0.my_colab};
+  const calls = [];
+  const meUser = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "lan", entry_name: "内网",
+                  own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"], colab: {...S0.my_colab}};
+  const fakeFetch = async (u, o) => {
+    const body = o?.body ? JSON.parse(o.body) : null;
+    calls.push([u, body]);
+    if (u === "api/me") return {ok: true, status: 200, json: async () => ({...structuredClone(meUser), colab: {...savedColab}})};
+    if (u === "api/ephemeral/colab") {
+      savedColab = {...savedColab, ...body};
+      return {ok: true, status: 200, json: async () => ({ok: true, colab: {...savedColab}, msg: "已保存"})};
+    }
+    if (u === "api/ephemeral/colab-t4-01/stop") {
+      const th = S0.hosts.find(x => x.id === "colab-t4-01");
+      if (th) th.want_stop = true;
+      return {ok: true, status: 200, json: async () => ({ok: true, host_id: "colab-t4-01", want_stop: true, stop_by: "alice", stop_at: S0.generated, msg: "已下发停止指令"})};
+    }
+    if (u === "api/ephemeral/cleanup") {
+      const rem = body?.host_id ? [body.host_id] : ["colab-l4-down", "colab-l4-rel"];
+      S0.hosts = S0.hosts.filter(x => !rem.includes(x.id));
+      return {ok: true, status: 200, json: async () => ({ok: true, removed: rem, projects: ["proj-a"], skipped_online: ["colab-t4-01"], msg: "已清理临时主机记录"})};
+    }
+    const nextSnap = JSON.parse(JSON.stringify(S0));
+    if (savedColab.enabled) nextSnap.my_colab = {...savedColab}; else delete nextSnap.my_colab;
+    return {ok: true, status: 200, json: async () => nextSnap};
+  };
+  const C = mkCtx(ovSrc, S0, {hash: "#/", filename: "overview.js", fetch: fakeFetch, me: meUser});
+  C.RR = RR;
+  ok(run(C, 'ephemeralRateText({cu_rate: 1.96})') === "约 1.96 CU/hr", "ephemeralRateText 正常格式化");
+  ok(run(C, 'ephemeralRateText({cu_rate: 0})') === "约 0 CU/hr", "ephemeralRateText 0 速率不误判为空");
+  ok(run(C, 'ephemeralRateText({})') === "", "ephemeralRateText 缺省返回空串");
+  ok(run(C, 'ephemeralRateHtml({cu_rate: 2.4})') === '<span class="mut">约 2.4 CU/hr</span>', "ephemeralRateHtml 正常包裹");
+  // 打开总览：管理按钮指向右侧抽屉 #/colab
+  const homeHtml = page(C, "#/");
+  has(homeHtml, 'data-drw="#/colab"');
+  // 打开右侧抽屉 #/colab：停留在总览页，按需加载 /api/me，渲染完整共用主体
+  run(C, 'nav("#/colab")');
+  await new Promise(r => setTimeout(r, 0));
+  ok(calls.some(([u]) => u === "api/me"), "首次打开 #/colab 抽屉应按需请求 api/me");
+  ok(run(C, 'DKEY') === "colab:", "抽屉 DKEY 应为 colab:");
+  ok(el(C, "drw").classList.contains("on"), "打开 #/colab 后抽屉应展开");
+  const drwHtml = el(C, "drwp").innerHTML;
+  clean(drwHtml, "#386 #/colab drawer");
+  has(drwHtml, "我的 Colab"); has(drwHtml, "关闭总览摘要"); has(drwHtml, 'id="accolabexp"');
+  has(drwHtml, "85.5 CU"); has(drwHtml, "约 1.96 CU/hr"); has(drwHtml, "约 4.82 CU/hr");
+  has(drwHtml, "google-colab-cli 无头接入"); has(drwHtml, 'data-ephstop="open"'); has(drwHtml, 'data-ephclean="open"');
+  // 抽屉内切换开关：即时同步 D.my_colab 并隐藏背景总览 .colab-bar，抽屉保持打开
+  await run(C, 'accAct("colab-toggle")');
+  ok(!run(C, "D.my_colab"), "抽屉关闭总览摘要后应立即清除 D.my_colab");
+  ok(!el(C, "view").innerHTML.includes('class="card colab-bar"'), "背景总览 .colab-bar 应即时隐藏");
+  has(el(C, "drwp").innerHTML, "开启总览摘要");
+  // 抽屉内停机与清理使用 where="colab"
+  run(C, 'ephStopAct("open", {host: "colab-t4-01", where: "colab"})');
+  has(el(C, "drwp").innerHTML, "确认停止");
+  await run(C, 'ephStopAct("go", {host: "colab-t4-01", where: "colab"})');
+  ok(calls.some(([u]) => u === "api/ephemeral/colab-t4-01/stop"), "抽屉内应能发起远程停机");
+  has(el(C, "drwp").innerHTML, "已下发停止，等待下次心跳生效（≤30s）");
+  run(C, 'ephCleanAct("open", {host: "colab-l4-rel", where: "colab"})');
+  has(el(C, "drwp").innerHTML, "确认清理");
+  await run(C, 'ephCleanAct("go", {host: "colab-l4-rel", where: "colab"})');
+  ok(calls.some(([u, b]) => u === "api/ephemeral/cleanup" && b?.host_id === "colab-l4-rel"), "抽屉内应能清理已结束实例");
+  ok(!run(C, 'D.hosts.some(h => h.id === "colab-l4-rel")'), "抽屉内清理后应立即从总览 hosts 移除");
+  // 关闭抽屉回到总览
+  run(C, "closeDrw()");
+  ok(run(C, "DKEY") === null && !el(C, "drw").classList.contains("on"), "closeDrw 应关闭 #/colab 抽屉");
+});
 t("project", "项目页临时主机与云盘存储（#213、#281、#366）：Colab 徽标、已释放与已离线区分、资源卡区隔实验室共享盘与云盘、云盘 < 1 GiB 标红、时间线与明细展示 artifact_dir 及三类告警", () => {
   const C = pjCtx(PJEPH, EVN), h = app(C);
   clean(h, "ephemeral project");
   has(h, "Colab T4 #1"); has(h, "Colab · T4");
+  has(h, '<span class="mut sm">约 1.96 CU/hr</span>', "项目页顶部临时主机条目应直接显示 CU/hr");
   has(h, "Colab L4 已释放"); has(h, "已释放");
   has(h, "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1");
   has(h, "临时主机 Colab L4 离线（colab-l4-down）心跳超时离线");

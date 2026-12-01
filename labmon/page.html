@@ -393,11 +393,11 @@ function topline() {
     }
     if (h.returned) return `<span class="nw mut" ${tip(`已归还（${ts(h.returned)}），不再连接；还有任务没跑完`)}><span class="cdot" style="background:var(--faint)"></span> ${esc(h.label)} · 已归还</span>`;
     if (h.ephemeral) {
-      const cv = h.ok ? cpuView(h) : null, up = ephemeralUptime(h, NOW), st = ephemeralState(h);
+      const cv = h.ok ? cpuView(h) : null, up = ephemeralUptime(h, NOW), st = ephemeralState(h), rt = ephemeralRateHtml(h, "mut sm");
       const dotCol = h.ok ? "var(--ok)" : st.kind === "released" ? "var(--faint)" : st.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)";
       const tStr = h.ok ? "临时主机在线" + (h.started_at ? "\n" + up.tip : "") + (cv?.has ? "\n" + cv.tip : "") : st.tip;
       const stTag = h.ok ? "" : ` <span class="badge ${st.badgeCls}">${esc(st.short)}</span>`;
-      return `<span class="nw"${st.kind === "released" ? ' style="opacity:.72"' : ""} ${tip(tStr)}><span class="cdot" style="background:${dotCol}"></span> ${esc(h.label)} ${ephemeralBadge(h)}${stTag}</span>`;
+      return `<span class="nw"${st.kind === "released" ? ' style="opacity:.72"' : ""} ${tip(tStr)}><span class="cdot" style="background:${dotCol}"></span> ${esc(h.label)} ${ephemeralBadge(h)}${rt ? " " + rt : ""}${stTag}</span>`;
     }
     const cv = h.ok ? cpuView(h) : null;
     const pt = h.pool_label ? "\n" + poolBadgeTip(h) : "";

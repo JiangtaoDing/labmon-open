@@ -11,13 +11,14 @@ function uaName(ua) {                                  // 会话的浏览器写�
 const accLine = k => (ACC.msg?.k === k ? `<div class="rn-state">${esc(ACC.msg.m)}</div>` : "") + (ACC.err?.k === k ? `<div class="rn-err">${esc(ACC.err.m)}</div>` : "");
 function accLeave(r) {
   const directory = r.kind === "fleet" && (r.tab === "people" || r.drw?.k === "person");
-  const view = directory || r.kind === "me" ? location.hash : null;
+  const colabDrw = r.drw?.k === "colab";
+  const view = directory || r.kind === "me" || colabDrw ? location.hash : null;
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
   ACC.show = ACC.msg = ACC.err = ACC.sess = null;
   if (POP?.k.startsWith("acc-")) popClose();
   if (!directory) delete ACC.at.users;
-  if (r.kind !== "me") delete ACC.at.me;
+  if (r.kind !== "me" && !colabDrw) delete ACC.at.me;
 }
 const ACC_LAN = "账号管理只在内网入口：从内网打开看板再管理账号";
 const accLan = () => ME?.entry === "lan";
@@ -495,8 +496,20 @@ function clientSec(M) {
     </div>`,
     M.commit ? `<span class="sm mut">看板版本 <code>${esc(M.commit.slice(0, 7))}</code></span>` : "");
 }
-// 「我的账号 → 概览」的「我的 Colab」（#281、#288）：默认折叠、按登录用户隔离，聚合本人在线实例、一键复制片段与远程停机；绝不存个人 Google 凭据
-function myColabSec(M) {
+// 「我的 Colab」摘要徽标与唯一主体渲染（#281、#288、#386）：总览右侧抽屉（#/colab）与「我的账号 → 概览」（#/me）共用同一份实现与交互
+function colabSummaryParts(M) {
+  const C = M?.colab || {}, on = !!C.enabled;
+  const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
+  return {
+    on, liveColabs,
+    parts: [
+      on ? (C.balance != null ? `已开启 · 剩 ${C.balance} CU` : "已开启 · 等待上报") : "默认关闭",
+      C.rate != null ? `${C.rate} CU/hr` : "",
+      liveColabs.length ? `在线 ${liveColabs.length} 台` : "",
+    ].filter(Boolean),
+  };
+}
+function myColabBody(M, where = "me") {
   const C = M.colab || {}, on = !!C.enabled, now = D.generated || Date.now() / 1000;
   const base = new URL(".", location.href).href.replace(/\/$/, "");
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
@@ -507,47 +520,39 @@ function myColabSec(M) {
   const cliCmd = `python3 labmon_ephemeral.py run --url ${base} --project ${projArg} --job <任务名> --unassign -- python3 train.py`;
   const syncCmd = "labmon colab sync";
   const statParts = colabStatItems(C, now);
-  const sumParts = [
-    on ? (C.balance != null ? `已开启 · 剩 ${C.balance} CU` : "已开启 · 等待上报") : "默认关闭",
-    C.rate != null ? `${C.rate} CU/hr` : "",
-    liveColabs.length ? `在线 ${liveColabs.length} 台` : "",
-  ].filter(Boolean);
   const instList = liveColabs.length
     ? `<div class="ulist">${liveColabs.map(h => {
-        const up = ephemeralUptime(h, now);
-        const rateHtml = h.cu_rate != null ? ` · 约 ${h.cu_rate} CU/hr` : "";
+        const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, "");
         const cloud = (h.storage || []).find(x => x.kind === "cloud");
         const driveHtml = cloud
           ? ` · <span style="${cloud.avail_gb < 1 ? "color:var(--bad);font-weight:600" : ""}">${esc(cloud.label)} 剩 ${g1(cloud.avail_gb)}/${g1(cloud.total_gb)} GiB</span>`
           : "";
         const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "";
-        const stopMsg = EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "me" ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "";
+        const stopMsg = EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === where ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "";
+        const stopErr = EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === where ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "";
         return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
           <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)}${projHtml ? ` <span class="sm mut">· ${projHtml}</span>` : ""}
-          <div class="sm mut" ${tip(up.tip)}>${up.html}${rateHtml}${driveHtml}</div>${stopMsg}</div></div>
-          <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephStopPop(h, "me")}</div></div>`;
+          <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${driveHtml}</div>${stopMsg}${stopErr}</div></div>
+          <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephStopPop(h, where)}</div></div>`;
       }).join("")}</div>`
     : `<div class="sm mut">当前没有在线的 Colab 实例。</div>`;
   const endedSec = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding-top:8px">
-    <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">已结束的临时实例</b><span class="sm mut">${endedEphs.length} 台</span>${ephCleanAllPop(endedEphs, "me")}</div>
-    ${EPH_CLEAN_MSG?.where === "me" ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
-    ${EPH_CLEAN_ERR?.where === "me" ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
+    <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">已结束的临时实例</b><span class="sm mut">${endedEphs.length} 台</span>${ephCleanAllPop(endedEphs, where)}</div>
+    ${EPH_CLEAN_MSG?.where === where ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
+    ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
     <div class="ulist">${endedEphs.map(h => {
-      const st = ephemeralState(h), up = ephemeralUptime(h, now);
+      const st = ephemeralState(h), up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, "");
       const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "";
       const note = h.released ? (h.release_reason || "已正常释放") : (h.health?.why || h.error || "已离线");
       return `<div class="urow sm-row" style="${h.released ? "opacity:.82" : ""}"><div class="u">${icon("cloud")}<div class="t">
         <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)} <span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>${projHtml ? ` <span class="sm mut">· ${projHtml}</span>` : ""}
-        <div class="sm mut" ${tip(up.tip)}>${up.html} · ${esc(note)}</div></div></div>
-        <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephCleanPop(h, "me", "清理")}</div></div>`;
+        <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""} · ${esc(note)}</div></div></div>
+        <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephCleanPop(h, where, "清理")}</div></div>`;
     }).join("")}</div></div>` : "";
   const projSel = myProjs.length
     ? `<label class="sm" style="display:inline-flex;align-items:center;gap:6px">项目<select class="ain sm-sel" data-colabproj aria-label="选择 Colab 接入项目">${myProjs.map(p => `<option value="${esc(p)}"${p === selProj ? " selected" : ""}>${esc(p)}</option>`).join("")}</select></label>`
     : "";
-  const myColabOpen = !!(ST.get("cardOpen", {}).myColab || ((POP?.k === "eph-clean" || POP?.k === "eph-stop") && String(POP?.id || "").endsWith(":me")));
-  return `<section class="card"><details class="dfold" data-fold="myColab"${myColabOpen ? " open" : ""}>
-    <summary class="row wrap" style="gap:8px;align-items:center"><b>我的 Colab</b><span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(sumParts.join(" · "))}</span><span class="sm mut">仅本人可见 · 用于接入个人 Google Colab 无头跑任务并在总览按需查看 CU 额度，不用可忽略</span></summary>
-    <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+  return `<div style="display:flex;flex-direction:column;gap:10px">
       <div class="row wrap" style="gap:8px;align-items:center">
         <button type="button" class="btn ${on ? "" : "pri"} mini-btn" data-acc="colab-toggle" ${ACC.busy ? "disabled" : ""}>${on ? "关闭总览摘要" : "开启总览摘要"}</button>
         <span class="sm mut">${on ? "已在总览「主机」表上方显示本人 Colab 摘要（其他用户与管理员均不可见）。" : "关闭时总览完全隐藏，零干扰。看板绝不托管个人 Google OAuth 凭据，也不替你抢卡。"}</span>
@@ -570,7 +575,27 @@ function myColabSec(M) {
         <div class="account-command" style="margin-top:6px"><code tabindex="0" aria-label="同步 Colab 余额命令">${syncCmd}</code><button type="button" class="btn mini-btn" data-copy="${syncCmd}">复制命令</button><span class="sm mut">本机一键同步 <code>colab usage</code> 余额（加 <code>--enable</code> 顺手开启总览摘要）</span></div>
         <p class="sm mut" style="margin-top:6px">推荐经 <code>google-colab-cli</code> 启动远端实例并导出 <code>LABMON_TOKEN</code>（在<a href="#/me/tokens">令牌</a>页签创建 project 令牌，切勿硬编码）；加 <code>--unassign</code> 可在任务结束后自动释放运行时防空烧 CU，自签名证书可配 <code>--ca</code> / <code>LABMON_CA</code>。</p>
       </div>
-    </div></details></section>`;
+    </div>`;
+}
+function myColabSec(M) {
+  const {on, liveColabs, parts} = colabSummaryParts(M);
+  const myColabOpen = !!(ST.get("cardOpen", {}).myColab || ((POP?.k === "eph-clean" || POP?.k === "eph-stop") && String(POP?.id || "").endsWith(":me")));
+  return `<section class="card"><details class="dfold" data-fold="myColab"${myColabOpen ? " open" : ""}>
+    <summary class="row wrap" style="gap:8px;align-items:center"><b>我的 Colab</b><span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span><span class="sm mut">仅本人可见 · 用于接入个人 Google Colab 无头跑任务并在总览按需查看 CU 额度，不用可忽略</span></summary>
+    <div style="margin-top:10px">${myColabBody(M, "me")}</div></details></section>`;
+}
+function colabDrawer() {
+  if (LIVE && ME && !ACC.at.me) accLoad("me");
+  const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab, admin: true, own: []} : null);
+  const sub = "仅本人可见 · 开关总览摘要、到期日、实例与接入命令";
+  if (!M) {
+    return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub)
+      + `<div class="db"><div class="card"><div class="empty">个人 Colab 设置要经看板服务（labmon serve）打开才看得到。</div></div></div>`;
+  }
+  const {on, liveColabs, parts} = colabSummaryParts(M);
+  const mark = ` <span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
+  return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub, "", mark)
+    + `<div class="db">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}<section class="card">${myColabBody(M, "colab")}</section></div>`;
 }
 const accountList = xs => xs?.length ? xs.map(esc).join("、") : "没有";
 const ME_TABS = [["overview", "概览"], ["security", "登录与安全"], ["tokens", "令牌"], ["push", "推送"]];

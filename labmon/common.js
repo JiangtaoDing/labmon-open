@@ -396,13 +396,19 @@ function ephemeralState(h) {
   const why = h?.health?.why || h?.error || "临时主机已离线";
   return {kind: "down", label: "已离线", short: "已离线", badgeCls: h?.health?.why || (h?.error && h.error !== "临时主机已离线" && h.error !== "已离线") ? "b-bad" : "b-mute", tip: why};
 }
+// 临时主机单实例 CU/hr 速率（唯一实现，#386）：总览、主机页、项目页与「我的 Colab」抽屉/账号页共用
+const ephemeralRateText = h => h?.cu_rate != null ? `约 ${h.cu_rate} CU/hr` : "";
+const ephemeralRateHtml = (h, cls = "mut") => {
+  const t = ephemeralRateText(h);
+  return t ? `<span${cls ? ` class="${cls}"` : ""}>${esc(t)}</span>` : "";
+};
 // Colab / 临时主机徽标（两页共用，#281、#366）：有硬件规格时副标与悬停可见
 function ephemeralBadge(h) {
   if (!h?.ephemeral) return "";
-  const colab = isColabHost(h), acc = h.accel ? String(h.accel) : "", st = ephemeralState(h);
+  const colab = isColabHost(h), acc = h.accel ? String(h.accel) : "", st = ephemeralState(h), rt = ephemeralRateText(h);
   const lines = [colab ? "Colab 推模式临时实例" : "推模式临时主机",
     acc ? `硬件规格：${acc}` : "",
-    h.cu_rate != null ? `估算消耗：约 ${h.cu_rate} CU/hr` : "",
+    rt ? `估算消耗：${rt}` : "",
     st.kind === "released" ? `状态：已释放（${h.release_reason || "正常结束"}）` : st.kind === "down" ? `状态：${st.tip}` : "",
     h.instance_id ? `实例：${h.instance_id}` : ""].filter(Boolean);
   const text = colab ? (acc ? `Colab · ${acc}` : "Colab") : "临时";

@@ -389,9 +389,10 @@ async function ephStopAct(act, d = {}) {
       const r = await postJSON(`api/ephemeral/${encodeURIComponent(host)}/stop`, {});
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-      h.want_stop = true;
-      h.stop_by = j.stop_by || ME?.name || null;
-      h.stop_at = j.stop_at || Date.now() / 1000;
+      const cur = (D.hosts || []).find(x => x.id === host) || h;
+      cur.want_stop = true;
+      cur.stop_by = j.stop_by || ME?.name || null;
+      cur.stop_at = j.stop_at || Date.now() / 1000;
       if (POP === pop) popClose();
       EPH_STOP_ERR = null;
       EPH_STOP_MSG = {host, where, m: j.msg || "已下发停止，等待下次心跳生效（≤30s）"};
@@ -484,8 +485,8 @@ function hostStrip(h) {
   const it = (ic, html, t = "") => `<span class="it" ${t ? tip(t) : ""}>${icon(ic)}<span>${html}</span></span>`;
   if (h.ephemeral) {
     const colab = isColabHost(h), acc = h.accel || (info.gpus?.[0]?.name ? info.gpus[0].name.replace(/^NVIDIA |^Tesla /, "") : "");
-    const up = ephemeralUptime(h, now);
-    let es = it("cloud", `${colab ? "Colab 运行时" : "推模式临时主机"}${acc ? ` <b>${esc(acc)}</b>` : ""}${h.cu_rate != null ? ` <span class="mut">约 ${h.cu_rate} CU/hr</span>` : ""}${h.instance_id ? ` <span class="mut">实例 ${esc(h.instance_id)}</span>` : ""}${h.project && visibleProject(h.project) ? ` · <a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : ""}`,
+    const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h);
+    let es = it("cloud", `${colab ? "Colab 运行时" : "推模式临时主机"}${acc ? ` <b>${esc(acc)}</b>` : ""}${rt ? ` ${rt}` : ""}${h.instance_id ? ` <span class="mut">实例 ${esc(h.instance_id)}</span>` : ""}${h.project && visibleProject(h.project) ? ` · <a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : ""}`,
       "仅监控上报，不接入队列调度、平台操作与实验室共享盘");
     es += it("clock", `${up.html}${h.started_at || info.started ? ` <span class="mut">${ts(h.started_at || info.started)} 起</span>` : ""}`, up.tip);
     const stos = h.storage || [];

@@ -183,13 +183,14 @@ function home() {
     const poolTag = h.pool_label ? " " + poolBadge(h) : "";
     const autoTag = h.member_auto ? ` <span class="badge b-ok" ${tip("本人名下自动接入调度的组内服务器（不动已有实验与用户自开保活）")}>我的服务器</span>` : "";
     const ephUp = h.ephemeral ? ephemeralUptime(h, now) : null;
+    const ephRate = h.ephemeral ? ephemeralRateHtml(h) : "";
     const leaseTip = h.ephemeral ? tip(ephUp.tip)
       : info?.started ? tip(`${info.os === "darwin" ? "主机" : "容器"} ${ts(info.started)} 启动，已运行 ${dur(now - info.started)}`) : "";
     const wrkOk = h.worker_up && !h.error && !h.lan_off && !h.ephemeral;
     return `<tr class="link" tabindex="0" data-go="#/host/${encodeURIComponent(h.id)}"><td><span class="cdot" style="background:${hostDot(h)}"></span> <b>${esc(h.label)}</b>${h.ephemeral ? " " + ephemeralBadge(h) : standaloneBadge(h)}${autoTag}${poolTag}</td><td${wrkOk ? ' class="hm-wrk-ok"' : ""}>${workerBadge(h)}</td>
       <td>${gb}</td><td>${mb}</td><td>${sb}</td><td class="r nw">${info?.cpu_used != null ? g1(info.cpu_used) : "—"} <span class="mut">/ ${info?.cpu_quota ? g1(info.cpu_quota) : info?.nproc ?? "—"}</span>${thrTag(h) ? `<div>${thrTag(h)}</div>` : ""}</td>
       <td class="r">${jobsOf(h).length}</td><td class="r">${(h.status?.waiting || []).length}</td>
-      <td class="sm nw" ${leaseTip}>${h.ephemeral ? `${ephUp.html}${!h.worker_up ? ` ${ephCleanPop(h, "home", "清理")}` : ""}` : h.lease_end ? `${leaseHtml(h.lease_end, "租期")} <span class="mut">${tsMD(h.lease_end)}</span>` : "—"} ${h.ephemeral ? "" : renewChip(h)}</td></tr>`;
+      <td class="sm nw" ${leaseTip}>${h.ephemeral ? `${ephUp.html}${ephRate ? ` · ${ephRate}` : ""}${!h.worker_up ? ` ${ephCleanPop(h, "home", "清理")}` : ""}` : h.lease_end ? `${leaseHtml(h.lease_end, "租期")} <span class="mut">${tsMD(h.lease_end)}</span>` : "—"} ${h.ephemeral ? "" : renewChip(h)}</td></tr>`;
   };
   const releasedEphs = (D.hosts || []).filter(h => h.ephemeral && !h.worker_up && h.released);
   const mainHosts = (D.hosts || []).filter(h => !(h.ephemeral && !h.worker_up && h.released));
@@ -211,21 +212,21 @@ function home() {
     <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
       ${ephCleanAllPop(releasedEphs, "home") ? `<div class="row wrap" style="justify-content:flex-end">${ephCleanAllPop(releasedEphs, "home")}</div>` : ""}
       <div class="ulist">${releasedEphs.map(h => {
-        const up = ephemeralUptime(h, now), st = ephemeralState(h);
+        const up = ephemeralUptime(h, now), st = ephemeralState(h), rt = ephemeralRateHtml(h, "");
         const projHtml = h.project && visibleProject(h.project) ? ` · <a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : "";
         return `<div class="urow sm-row" style="opacity:.82"><div class="u">${icon("cloud")}<div class="t">
           <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)} <span class="badge b-mute" ${tip(st.tip)}>已释放</span>${projHtml ? `<span class="sm mut">${projHtml}</span>` : ""}
-          <div class="sm mut">${up.html}${h.release_reason ? ` · ${esc(h.release_reason)}` : ""}</div></div></div>
+          <div class="sm mut">${up.html}${rt ? ` · ${rt}` : ""}${h.release_reason ? ` · ${esc(h.release_reason)}` : ""}</div></div></div>
           <div class="acts">${ephCleanPop(h, "home", "清理")}</div></div>`;
       }).join("")}</div>
     </div></details></div>` : "";
   const cleanBanner = (EPH_CLEAN_MSG?.where === "home" ? `<div class="rn-state" style="padding:4px 14px">${esc(EPH_CLEAN_MSG.m)}</div>` : "")
     + (EPH_CLEAN_ERR?.where === "home" ? `<div class="rn-err" style="padding:4px 14px">${esc(EPH_CLEAN_ERR.m)}</div>` : "");
-  // 个人 Colab 紧凑摘要（#281、#364）：仅当本人开启且有数据时渲染，未启用或无数据时完全隐藏
+  // 个人 Colab 紧凑摘要（#281、#364、#386）：仅当本人开启且有数据时渲染，点「管理」直接打开右侧抽屉
   const mc = D.my_colab;
   if (mc?.enabled && (mc.balance != null || mc.rate != null || mc.active != null || mc.expire_at)) {
     const items = colabStatItems(mc, now);
-    s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，可在「我的账号 → 我的 Colab」开关或修改到期日")}>${icon("cloud")}<b>我的 Colab</b></span><a class="btn mini-btn colab-act" href="#/me">管理</a></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
+    s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉开关、改到期日或管理实例")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
   }
   s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut">点一行看详情</span>${addExtBtn}</div><div class="scroll"><table class="htbl">
     <tr class="m-hd"><th>主机</th><th>worker</th><th style="min-width:180px" ${tip("每张卡一行（≥ 4 卡自动收成 2 列微条）：条是显存，数字是显存占比 · GPU 近 1 小时平均利用率（保活按 0 算）")}>显存 · 利用率</th><th style="min-width:180px">内存（容器）</th><th style="min-width:160px" ${tip("集群主机显示共享盘；独立主机显示本地工作盘（含低水位/配额闸门）；红线是告警/停止线")}>磁盘</th><th class="r">CPU</th><th class="r">运行</th><th class="r">等待</th><th>租期</th></tr>` +
