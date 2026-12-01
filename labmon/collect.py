@@ -617,12 +617,16 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             raw_by_host[h["id"]] = p
             continue
         if h.get("ephemeral"):
-            # 推模式临时主机（#213）：数据来自服务端状态文件，不走 SSH/link_step/ssh_fail/disk_low
+            # 推模式临时主机（#213、#366）：数据来自服务端状态文件，不走 SSH/link_step/ssh_fail/disk_low
             online = bool(p and p.get("online"))
+            released = (not online) and bool(p and p.get("released"))
+            release_reason = p.get("release_reason") if released else None
             hd = {"id": h["id"], "label": h["label"], "ephemeral": True, "ok": online,
-                  "error": None if online else (p.get("down_reason") or err or "已离线" if p else err),
+                  "released": released, "release_reason": release_reason,
+                  "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
                   "instance_id": p.get("instance_id") if p else None,
                   "started_at": p.get("started_at") if p else None,
+                  "down_at": p.get("down_at") if (p and not online) else None,
                   "accel": p.get("accel") if p else None,
                   "cu_rate": p.get("cu_rate") if p else None}
             raw_by_host[h["id"]] = p
@@ -1317,7 +1321,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
     """推模式临时主机专属告警（#213）：运行中失联/被回收（ephemeral_down，to=both）与同项目多实例重复 job_id（ephemeral_dup，to=agent）。"""
     alerts = snap["alerts"]
     for hd in snap["hosts"]:
-        if not hd.get("ephemeral") or hd.get("ok"):
+        if not hd.get("ephemeral") or hd.get("ok") or hd.get("released"):
             continue
         p = raw_by_host.get(hd["id"]) or {}
         lost = p.get("lost_jobs") or []

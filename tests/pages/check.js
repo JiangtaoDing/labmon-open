@@ -3577,9 +3577,12 @@ t("overview", "推模式临时主机与个人 Colab（#213、#281）：Colab 徽
   has(home, "Google Drive 剩 12.4 GiB");
   has(home, 'style="color:var(--bad);font-weight:600"', "云盘 < 1 GiB 标红");
   has(home, "Google Drive 剩 0.6 GiB");
-  has(home, "临时离线");
+  has(home, "已离线");
+  has(home, "已释放的临时主机（1 台）");
+  has(home, "任务完成并释放（--unassign）");
   ok(!run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-t4-01"))').some(a => a.msg.includes("worker 不在")), "在线临时主机不报 worker 不在");
   ok(!run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-l4-down"))').some(a => a.msg.includes("labmon worker start")), "离线临时主机不提示 labmon worker start");
+  ok(run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-l4-rel")).length') === 0, "已释放临时主机不应产生任何告警");
   // 开启个人 my_colab 且有数据时，主机表上方渲染独立紧凑 .colab-bar（不复用 .strip，避免窄屏底部孤行）
   const withColab = JSON.parse(JSON.stringify(OVEPH));
   withColab.my_colab = {enabled: true, balance: 85.5, rate: 1.96, active: 1, updated: withColab.generated - 120, expire_at: "2026-12-01"};
@@ -3601,8 +3604,10 @@ t("overview", "推模式临时主机与个人 Colab（#213、#281）：Colab 徽
   const hpLow = page(C, "#/host/colab-t4-02"); clean(hpLow, "ephemeral #/host/colab-t4-02");
   has(hpLow, "低于 1 GiB");
   const hpDown = page(C, "#/host/colab-l4-down"); clean(hpDown, "ephemeral #/host/colab-l4-down");
-  has(hpDown, "临时离线");
+  has(hpDown, "已离线");
   has(hpDown, "<svg class=\"spark\"", "离线保留期临时主机详情页应展示只读历史小曲线");
+  const hpRel = page(C, "#/host/colab-l4-rel"); clean(hpRel, "ephemeral #/host/colab-l4-rel");
+  has(hpRel, "已释放"); has(hpRel, "任务完成并释放（--unassign）"); has(hpRel, "共跑 0.8h");
   // 任务详情展示产物目录与临时实例来源
   const det = run(C, '(() => { const h = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...h.status.running[0], h}); })()');
   has(det, "产物目录"); has(det, "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1"); has(det, "proj-a 的临时主机上报");
@@ -3625,6 +3630,10 @@ ta("overview", "#288 我的 Colab 在线实例聚合、项目下拉一键复制�
     if (u === "api/me") return {ok: true, status: 200, json: async () => structuredClone(meUser)};
     if (u === "api/ephemeral/colab-t4-01/stop") {
       return {ok: true, status: 200, json: async () => ({ok: true, host_id: "colab-t4-01", want_stop: true, stop_by: "alice", stop_at: S.generated, msg: "已下发停止指令"})};
+    }
+    if (u === "api/ephemeral/cleanup") {
+      const rem = body?.host_id ? [body.host_id] : ["colab-l4-down", "colab-l4-rel"];
+      return {ok: true, status: 200, json: async () => ({ok: true, removed: rem, projects: ["proj-a"], skipped_online: ["colab-t4-01"], msg: "已清理临时主机记录"})};
     }
     return {ok: true, status: 200, json: async () => structuredClone(S)};
   };
@@ -3656,14 +3665,28 @@ ta("overview", "#288 我的 Colab 在线实例聚合、项目下拉一键复制�
   await run(A, `ephStopAct("go", {host: "colab-t4-01", where: "host"})`);
   ok(calls.some(([u]) => u === "api/ephemeral/colab-t4-01/stop"), "应调用 POST api/ephemeral/colab-t4-01/stop");
   has(el(A, "view").innerHTML, "已下发停止，等待下次心跳生效（≤30s）");
-  // 离线实例与无写权限用户不显示停止按钮
+  // 离线实例与无写权限用户不显示停止按钮；已结束实例显示清理按钮并经二次确认调用 POST api/ephemeral/cleanup（#366）
   const hpDown = page(A, "#/host/colab-l4-down");
   ok(!hpDown.includes('data-ephstop="open"'), "离线 Colab 实例不应显示停止按钮");
+  has(hpDown, 'data-ephclean="open"');
+  has(meHtml, "已结束的临时实例");
+  has(meHtml, 'data-ephclean="open-all"');
+  run(A, `ephCleanAct("open", {host: "colab-l4-down", where: "host"});`);
+  has(el(A, "view").innerHTML, "确认清理");
+  has(el(A, "view").innerHTML, "usage.jsonl");
+  await run(A, `ephCleanAct("go", {host: "colab-l4-down", where: "host"})`);
+  ok(calls.some(([u, b]) => u === "api/ephemeral/cleanup" && b?.host_id === "colab-l4-down"), "应调用 POST api/ephemeral/cleanup 清理单台");
+  ok(!run(A, 'D.hosts.some(h => h.id === "colab-l4-down")'), "清理后应立即从当前 hosts 列表移除");
+  // 总览展开「已释放的临时主机」并打开清理确认框时，重绘后折叠块必须保持展开（#366 Codex P2）
+  page(A, "#/");
+  run(A, `ephCleanAct("open", {host: "colab-l4-rel", where: "home"});`);
+  has(el(A, "view").innerHTML, '<details class="dfold" data-fold="ephRel" open>');
+  has(el(A, "view").innerHTML, "确认清理");
   const roUser = {...meUser, write: false, own: []};
   const R = mkCtx(ovSrc, JSON.parse(JSON.stringify(OVEPH)), {hash: "#/host/colab-t4-01", filename: "overview.js", me: roUser});
   ok(!page(R, "#/host/colab-t4-01").includes('data-ephstop="open"'), "无项目写权限用户不应显示停止按钮");
+  ok(!page(R, "#/host/colab-l4-rel").includes('data-ephclean="open"'), "无项目写权限用户不应显示清理按钮");
 });
-
 ta("overview", "#364 poll 仅 D.my_colab 变化触发重绘并同步 ME.colab，account 开关保存即时同步 D.my_colab", async () => {
   const S0 = JSON.parse(JSON.stringify(OVEPH));
   S0.my_colab = {enabled: true, balance: 85.5, rate: 1.96, active: 1, updated: S0.generated - 60, expire_at: "2026-12-15"};
@@ -3702,10 +3725,11 @@ ta("overview", "#364 poll 仅 D.my_colab 变化触发重绘并同步 ME.colab，
   ok(run(C, "D.my_colab?.enabled") === true && run(C, "ME.colab?.enabled") === true, "colab-toggle 后应即时同步 D.my_colab 与 ME.colab");
   has(page(C, "#/"), "我的 Colab");
 });
-t("project", "项目页临时主机与云盘存储（#213、#281）：Colab 徽标、资源卡区隔实验室共享盘与云盘、云盘 < 1 GiB 标红、时间线与明细展示 artifact_dir 及三类告警", () => {
+t("project", "项目页临时主机与云盘存储（#213、#281、#366）：Colab 徽标、已释放与已离线区分、资源卡区隔实验室共享盘与云盘、云盘 < 1 GiB 标红、时间线与明细展示 artifact_dir 及三类告警", () => {
   const C = pjCtx(PJEPH, EVN), h = app(C);
   clean(h, "ephemeral project");
   has(h, "Colab T4 #1"); has(h, "Colab · T4");
+  has(h, "Colab L4 已释放"); has(h, "已释放");
   has(h, "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1");
   has(h, "临时主机 Colab L4 离线（colab-l4-down）心跳超时离线");
   // 资源卡：第一台实验室主机（srv-a）仍展示共享盘，临时主机展示云盘与本地盘且 < 1 GiB 标红

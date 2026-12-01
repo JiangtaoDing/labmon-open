@@ -359,6 +359,8 @@ document.addEventListener("click", e => {
   if (wc) { if (!wc.disabled) wcleanAct(wc.dataset.wclean, wc.dataset); return; }
   const ep = e.target.closest?.("[data-ephstop]");
   if (ep) { if (!ep.disabled) ephStopAct(ep.dataset.ephstop, ep.dataset); return; }
+  const ec = e.target.closest?.("[data-ephclean]");
+  if (ec) { e.stopPropagation(); if (!ec.disabled) ephCleanAct(ec.dataset.ephclean, ec.dataset); return; }
   const pj = e.target.closest?.("[data-pj]");
   if (pj) { if (!pj.disabled) pjAct(pj.dataset.pj, pj.dataset.p); return; }
   const cfb = e.target.closest?.("[data-cfb]");

@@ -189,10 +189,12 @@ function home() {
     return `<tr class="link" tabindex="0" data-go="#/host/${encodeURIComponent(h.id)}"><td><span class="cdot" style="background:${hostDot(h)}"></span> <b>${esc(h.label)}</b>${h.ephemeral ? " " + ephemeralBadge(h) : standaloneBadge(h)}${autoTag}${poolTag}</td><td${wrkOk ? ' class="hm-wrk-ok"' : ""}>${workerBadge(h)}</td>
       <td>${gb}</td><td>${mb}</td><td>${sb}</td><td class="r nw">${info?.cpu_used != null ? g1(info.cpu_used) : "—"} <span class="mut">/ ${info?.cpu_quota ? g1(info.cpu_quota) : info?.nproc ?? "—"}</span>${thrTag(h) ? `<div>${thrTag(h)}</div>` : ""}</td>
       <td class="r">${jobsOf(h).length}</td><td class="r">${(h.status?.waiting || []).length}</td>
-      <td class="sm nw" ${leaseTip}>${h.ephemeral ? ephUp.html : h.lease_end ? `${leaseHtml(h.lease_end, "租期")} <span class="mut">${tsMD(h.lease_end)}</span>` : "—"} ${h.ephemeral ? "" : renewChip(h)}</td></tr>`;
+      <td class="sm nw" ${leaseTip}>${h.ephemeral ? `${ephUp.html}${!h.worker_up ? ` ${ephCleanPop(h, "home", "清理")}` : ""}` : h.lease_end ? `${leaseHtml(h.lease_end, "租期")} <span class="mut">${tsMD(h.lease_end)}</span>` : "—"} ${h.ephemeral ? "" : renewChip(h)}</td></tr>`;
   };
-  const hGroups = groupHostsByPool(D.hosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = ST.get("tblPoolFold", {});
-  const hostRowsHtml = !D.hosts.length ? "" : !hasPoolGrp ? D.hosts.map(renderHostRow).join("") : hGroups.map(pg => {
+  const releasedEphs = (D.hosts || []).filter(h => h.ephemeral && !h.worker_up && h.released);
+  const mainHosts = (D.hosts || []).filter(h => !(h.ephemeral && !h.worker_up && h.released));
+  const hGroups = groupHostsByPool(mainHosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = ST.get("tblPoolFold", {});
+  const hostRowsHtml = !mainHosts.length ? "" : !hasPoolGrp ? mainHosts.map(renderHostRow).join("") : hGroups.map(pg => {
     const fk = pg.pool ? pg.id : "__other__", folded = !!tblFold[fk];
     const up = pg.hosts.filter(h => h.worker_up).length;
     const gpus = pg.hosts.reduce((a, h) => a + (h.status?.info?.gpus?.length || 0), 0);
@@ -203,6 +205,22 @@ function home() {
       + `${folded ? `<span class="sm mut">（已折叠）</span>` : ""}</span></td></tr>`
       + (folded ? "" : pg.hosts.map(renderHostRow).join(""));
   }).join("");
+  const ephRelOpen = !!(ST.get("cardOpen", {}).ephRel || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":home")));
+  const releasedFold = releasedEphs.length ? `<div style="border-top:1px solid var(--line);padding:8px 14px"><details class="dfold" data-fold="ephRel"${ephRelOpen ? " open" : ""}>
+    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">已释放的临时主机（${releasedEphs.length} 台）</span><span class="sm mut">正常结束或已释放，不计入告警</span></summary>
+    <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+      ${ephCleanAllPop(releasedEphs, "home") ? `<div class="row wrap" style="justify-content:flex-end">${ephCleanAllPop(releasedEphs, "home")}</div>` : ""}
+      <div class="ulist">${releasedEphs.map(h => {
+        const up = ephemeralUptime(h, now), st = ephemeralState(h);
+        const projHtml = h.project && visibleProject(h.project) ? ` · <a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : "";
+        return `<div class="urow sm-row" style="opacity:.82"><div class="u">${icon("cloud")}<div class="t">
+          <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)} <span class="badge b-mute" ${tip(st.tip)}>已释放</span>${projHtml ? `<span class="sm mut">${projHtml}</span>` : ""}
+          <div class="sm mut">${up.html}${h.release_reason ? ` · ${esc(h.release_reason)}` : ""}</div></div></div>
+          <div class="acts">${ephCleanPop(h, "home", "清理")}</div></div>`;
+      }).join("")}</div>
+    </div></details></div>` : "";
+  const cleanBanner = (EPH_CLEAN_MSG?.where === "home" ? `<div class="rn-state" style="padding:4px 14px">${esc(EPH_CLEAN_MSG.m)}</div>` : "")
+    + (EPH_CLEAN_ERR?.where === "home" ? `<div class="rn-err" style="padding:4px 14px">${esc(EPH_CLEAN_ERR.m)}</div>` : "");
   // 个人 Colab 紧凑摘要（#281、#364）：仅当本人开启且有数据时渲染，未启用或无数据时完全隐藏
   const mc = D.my_colab;
   if (mc?.enabled && (mc.balance != null || mc.rate != null || mc.active != null || mc.expire_at)) {
@@ -211,10 +229,12 @@ function home() {
   }
   s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut">点一行看详情</span>${addExtBtn}</div><div class="scroll"><table class="htbl">
     <tr class="m-hd"><th>主机</th><th>worker</th><th style="min-width:180px" ${tip("每张卡一行（≥ 4 卡自动收成 2 列微条）：条是显存，数字是显存占比 · GPU 近 1 小时平均利用率（保活按 0 算）")}>显存 · 利用率</th><th style="min-width:180px">内存（容器）</th><th style="min-width:160px" ${tip("集群主机显示共享盘；独立主机显示本地工作盘（含低水位/配额闸门）；红线是告警/停止线")}>磁盘</th><th class="r">CPU</th><th class="r">运行</th><th class="r">等待</th><th>租期</th></tr>` +
-    (hostRowsHtml || `<tr class="m-empty"><td colspan="9" class="empty">${selfView
+    (hostRowsHtml || `<tr class="m-empty"><td colspan="9" class="empty">${releasedEphs.length
+      ? "当前没有在线主机（下方有已释放的临时主机记录）。"
+      : selfView
       ? (() => { const ls = [fleetN ? `<a href="#/fleet">前往我的服务器</a>接入名下组员机` : "", ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : ""].filter(Boolean);
         return `当前没有可用主机${ls.length ? "：" + ls.join("，或 ") : "。"}`; })()
-      : "主机清单里没有在用的主机。"}</td></tr>`) + `</table></div></div>`;
+      : "主机清单里没有在用的主机。"}</td></tr>`) + `</table></div>${cleanBanner}${releasedFold}</div>`;
   s += poolSummaryCard() + schedCard() + tasksCard(D.hosts, jobs, allw, true);
   const pEnd = id => Math.max(0, ...D.hosts.flatMap(h => planLanes(h).filter(l => l.project === id).flatMap(l => l.jobs.map(j => j.t1 || 0))));   // 这个项目在各主机推演里最晚的结束
   s += `<div class="card"><div class="chd"><b>项目</b></div><div class="scroll"><table class="projtbl"><tr class="m-hd"><th>项目</th><th>更新</th><th>预计全部跑完</th><th>下一个里程碑</th><th>告警</th></tr>` +

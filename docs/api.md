@@ -111,6 +111,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/ephemeral/push`（推模式临时主机心跳上报，#213、#281） | `project`；校验 `project` 归属（`users.need_project`），单请求 ≤ 128 KiB，仅主服务可写 |
 | `GET /api/ephemeral/colab`、`POST /api/ephemeral/colab`（个人 Colab 额度摘要，#281） | `GET` 要 `read`，`POST` 要 `project` 或浏览器会话（`own="self"`，单请求 ≤ 8 KiB，仅主服务可写）；按登录用户严格隔离，仅本人可见 |
 | `POST /api/ephemeral/<host_id>/stop`（临时主机单向远程安全停机，#288） | `project` 或浏览器会话（`own="ephemeral_stop"`，仅主服务可写）；按该实例所属项目校验写权限（`users.need_project`），无权回 403、离线回 409、不存在回 404 |
+| `POST /api/ephemeral/cleanup`（清理已结束临时主机记录，#366） | `project` 或浏览器会话（`own="ephemeral_cleanup"`，上限 8 KiB，仅主服务可写）；按所属项目校验写权限（`users.need_project`），活跃在线实例拦截回 409，仅删状态与曲线、保留 `usage.jsonl` |
 | `GET /api/project/<id>/(status\|disk\|records)`（实验会话的只读命令，#52） | `read`；普通用户只看自己的项目（`users.need_project`） |
 | `POST /project/owner`、`/project/delete` | `admin`，只给管理员 |
 | `GET /api/queue/ls`（受控队列查看，#304） | `read`；`own="queue"`：必传 `project`，普通用户仅可查本人项目与有权使用的主机/共有池，备用看板回 409 `standby` |
@@ -383,6 +384,8 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
       "accel": "T4",                   // 可选，硬件规格标签（如 T4 / A100 / TPU v6e-1 / CPU，最长 32 字符）
       "cu_rate": 1.96,                 // 可选，估算 CU/hr 消耗速率
       "closing": false,                // true 表示优雅退出，立即标 down 且不报 ephemeral_down
+      "released": true,                // 可选，closing=true 时标记已正常释放（与心跳超时「已离线」区分，#366）
+      "release_reason": "任务完成并释放（--unassign）", // 可选，释放说明（最长 120 字符）
       "gpus": [{"index": 0, "name": "Tesla T4", "mem_used": 8192, "mem_total": 15360, "util": 88, "m10": 86.0, "h1": 84.0, "cov": 1800}], // m10/h1/cov 为客户端 10s 滑窗可选字段，旧客户端缺省时服务端置 None/0
       "cpu_pct": 42.0, "cpu_count": 2, // 优先读容器 cgroup v2/v1 配额（支持小数核）
       "mem": {"used_gb": 5.4, "limit_gb": 12.7}, // 优先读容器 cgroup v2/v1 限额与工作集
@@ -402,7 +405,8 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
   - **配额与限流**：单项目最多 **5 台**同时在线临时主机（超限回 429）；同一 `host_id` 两次上报至少间隔 **5 秒**（超限回 429，`closing: true` 与包含任务终态跃迁的心跳放行）；跨项目抢占在线 `host_id` 回 409；项目已归档回 409。
   - **响应**：`{"ok": true, "server_t": ..., "host_id": "...", "next_s": 30, "warnings": ["duplicate_job:<job_id>"], "project": "..."}`（若当前在线 `instance_id` 已被下发远程停止，另带 `"action": "stop"`）。当同项目存在 ≥ 2 台在线临时实例同时上报相同 `job_id` 为 `running` 时返回 `warnings`，并在项目快照中生成 `ephemeral_dup:` 告警。
   - **心跳单向远程安全停机（#288）**：`POST /api/ephemeral/<host_id>/stop`（`project` 作用域或浏览器会话，走 `lease.need`，普通用户严格按该实例所属 `project` 经 `users.need_project` 校验，无权回 403、已离线回 409、不存在回 404）。在 `ephemeral/<host_id>.json` 记录 `want_stop: true`、`stop_by`、`stop_at` 并记入事件日志；下次同 `instance_id` 的心跳响应返回 `"action": "stop"`，客户端 `labmon_ephemeral.py` 收到后触发与 `SIGTERM` 相同的优雅终止链路并自动尝试 `google.colab.runtime.unassign()` 释放实例止损；上报 `closing: true` 或换新 `instance_id` 时自动清除 `want_stop`。
-  - **超时结转与清理**：在线超过 `ttl_s`（看板重启宽限取 `max(last_seen, RUNNING["started"])`）自动标 `down`，将残留 `running` 任务结转为 `failed`（`rc=-1`），复用 `overview._keep_usage` 写入 `overview/usage/<host_id>.jsonl` 并生成 `ephemeral_down:` 告警；离线满 1 小时（无丢失任务）总览隐藏卡片，离线满 7 天自动清理状态文件与 `series`，保留 30 天用量历史。
+  - **受权清理已结束记录（#366）**：`POST /api/ephemeral/cleanup`（`project` 作用域或浏览器会话，上限 8 KiB，走 `lease.need`）。请求体可传 `{"host_id": "<id>"}` 清理单台，或 `{"project": "<pid>"}` / `{}` 批量清理当前账号有权清理的已结束（已释放或已离线）临时主机；普通用户按所属项目校验 `users.need_project`（无权 403），活跃在线实例拦截不删（单台回 409、批量跳过），删除 `ephemeral/<id>.json` 与 `series/<id>.jsonl` 并明确保留 30 天 `usage/<id>.jsonl` 历史。本机 CLI 可用 `labmon colab cleanup [<host_id>] [--project <pid>] [--all]` 复用同一接口。
+  - **超时结转与清理**：在线超过 `ttl_s`（看板重启宽限取 `max(last_seen, RUNNING["started"])`）自动标 `down`（`released: false`），将残留 `running` 任务结转为 `failed`（`rc=-1`），复用 `overview._keep_usage` 写入 `overview/usage/<host_id>.jsonl` 并生成 `ephemeral_down:` 告警；离线满 1 小时（无丢失任务）总览隐藏卡片，满 7 天自动清理状态文件与 `series`，保留 30 天用量历史。
 - **个人 Colab 额度摘要与本机同步（#281、#288）**：按登录用户隔离存在 `<state_dir>/ephemeral/users/<user>.json`（绝不写入 `hosts.toml`）。
   - `GET /api/ephemeral/colab`（`read` 作用域）：读取当前登录用户自己的 `{enabled, balance, rate, active, updated, expire_at}`（`GET /api/me` 同样带 `colab` 字段）。
   - `POST /api/ephemeral/colab`（`project` 作用域或浏览器会话，上限 8 KiB，走 `lease.need`）：增量合并保存本人字段（`enabled` 布尔默认 `false`、`balance` 剩余 CU、`rate` 当前 CU/hr、`active` 活跃实例数、`expire_at` 手动到期日/刷新日接受 `YYYY-MM-DD` 或 Unix 时间戳）。本机命令行可直接跑 `labmon colab sync [--colab-bin PATH] [--dry-run] [--enable]` 自动调用 `colab usage` 解析并推送。

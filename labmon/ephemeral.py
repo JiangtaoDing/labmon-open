@@ -45,6 +45,7 @@ TTL_MAX = 600
 NEXT_HEARTBEAT_S = 30
 PUSH_MAX_BYTES = 128 * 1024
 COLAB_MAX_BYTES = 8 * 1024
+CLEANUP_MAX_BYTES = 8 * 1024
 MIN_PUSH_GAP_S = 5.0
 MAX_ACTIVE_PER_PROJECT = 5
 STORAGE_MAX = 4
@@ -53,6 +54,7 @@ JOBS_MAX = 128
 LABEL_MAX = 60
 ACCEL_MAX = 32
 LAST_LINE_MAX = 200
+RELEASE_REASON_MAX = 120
 ARTIFACT_DIR_MAX = 256
 CLOUD_LOW_GB = 1.0
 OVERVIEW_HIDE_S = 3600
@@ -380,6 +382,8 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             row["vram_peak"] = j["vram_peak"]
         if j.get("ram_peak") is not None:
             row["ram_peak"] = j["ram_peak"]
+        if j.get("timeout_settled") and rec.get("instance_id"):
+            row["timeout_inst"] = rec["instance_id"]
         rows.append(row)
     if rows:
         if replace:
@@ -399,6 +403,16 @@ def _load_all_unlocked() -> list[dict]:
     return out
 
 
+def _unlink_ephemeral_state(hid: str) -> None:
+    """删除临时主机状态文件与曲线文件，明确保留 usage/<host_id>.jsonl 历史。"""
+    for p in (_file(hid), state_dir() / "series" / f"{hid}.jsonl"):
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
 def _expire_unlocked(t: float) -> list[dict]:
     """在持有锁的情况下推进状态机：TTL 超时结转、满 7 天自动清理（保留 usage/<host_id>.jsonl）。"""
     started = DP.RUNNING.get("started") or 0
@@ -412,6 +426,8 @@ def _expire_unlocked(t: float) -> list[dict]:
             if t - ref > ttl_s:
                 rec = dict(rec)
                 rec["state"] = "down"
+                rec["released"] = False
+                rec["release_reason"] = None
                 rec["down_at"] = round(t, 3)
                 running = [j for j in rec.get("jobs") or [] if j.get("status") == "running"]
                 if running:
@@ -442,12 +458,7 @@ def _expire_unlocked(t: float) -> list[dict]:
         if rec.get("state") == "down":
             down_t = float(rec.get("down_at") or rec.get("last_seen") or 0)
             if t - down_t >= PURGE_S:
-                for p in (_file(hid), state_dir() / "series" / f"{hid}.jsonl"):
-                    try:
-                        if p.exists():
-                            p.unlink()
-                    except OSError:
-                        pass
+                _unlink_ephemeral_state(hid)
                 continue
         kept.append(rec)
     return kept
@@ -523,6 +534,10 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     closing = body.get("closing", False)
     if not isinstance(closing, bool):
         raise EphemeralError(400, "closing 须为布尔值")
+    released_raw = body.get("released")
+    if released_raw is not None and not isinstance(released_raw, bool):
+        raise EphemeralError(400, "released 须为布尔值")
+    release_reason_raw = _clean_text(body.get("release_reason"), "release_reason", RELEASE_REASON_MAX, truncate=True)
 
     client_t = _num(body.get("client_t"), "client_t", lo=0.0)
     offset = (t - client_t) if client_t is not None else 0.0
@@ -603,15 +618,29 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
                                   fail_reason="同名临时主机已被新实例接替") for j in old_running]
                 _record_usage(old, finalized, t, replace=True)
 
-        # 超时转 down 后同一 instance_id 重连：允许在未 closing 时恢复 online，并撤销此前超时误结转的 usage 记录
+        # 超时转 down 后同一 instance_id 重连：允许在未 closing 时恢复 online，并撤销此前超时误结转的 usage 记录；
+        # 若超时后曾被清理（old is None），后续同任务重连或上报终态时亦从 usage.jsonl 识别同起点 rc=-1 误结转行并替换。
         reconnected = same_inst and old.get("state") == "down" and not closing
         settled_to_drop: set[tuple[int, str, str, str]] = set()
+        root = _root_for(hid)
         if same_inst:
-            root = _root_for(hid)
             for j in jobs:
                 pj = prev_jobs.get(j["id"]) or {}
                 if pj.get("timeout_settled") and pj.get("start_ts") is not None:
                     settled_to_drop.add((round(float(pj["start_ts"])), j["id"], root, EPHEMERAL_QUEUE))
+        elif old is None:
+            up = usage_file(hid)
+            if up.is_file():
+                existing = load_rows(up)
+                for j in jobs:
+                    js = j.get("start_ts")
+                    if js is None:
+                        continue
+                    for r in existing:
+                        if (r.get("p") == pid and r.get("timeout_inst") == iid
+                                and r.get("n") == j["id"] and r.get("root") == root and r.get("queue") == EPHEMERAL_QUEUE
+                                and abs(float(r.get("s") or 0) - float(js)) <= 5.0):
+                            settled_to_drop.add((round(float(r.get("s") or 0)), j["id"], root, EPHEMERAL_QUEUE))
         if settled_to_drop:
             _drop_usage_rows(hid, settled_to_drop)
         if reconnected:
@@ -622,6 +651,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         down_reason = None
         lost_jobs: list[dict] = []
         state = "online"
+        released = False
+        release_reason = None
         if closing:
             state = "down"
             down_at = old.get("down_at") if (same_inst and old.get("closing") and old.get("down_at")) else round(t, 3)
@@ -637,6 +668,11 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
                     else:
                         new_jobs.append(j)
                 jobs = new_jobs
+            else:
+                released = released_raw is not False
+                if released:
+                    prev_reason = old.get("release_reason") if (same_inst and old.get("closing")) else None
+                    release_reason = release_reason_raw or prev_reason or "已正常释放"
         else:
             # 普通运行中任务若与上次不同（新开任务），也立即触发一次刷新
             if not same_inst or {j["id"] for j in jobs if j["status"] == "running"} != {
@@ -666,6 +702,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             "ttl_s": ttl_s,
             "state": state,
             "closing": closing,
+            "released": released,
+            "release_reason": release_reason,
             "want_stop": want_stop,
             "stop_by": stop_by,
             "stop_at": stop_at,
@@ -815,21 +853,26 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             },
             "share": None, "disk": None, "storage": None, "keepalive": None, "kafight": None, "watchdogs": None, "throttle": None,
         }
+        released = (not online) and bool(rec.get("released"))
+        release_reason = rec.get("release_reason") if released else None
         entry = {
             "id": hid, "label": rec.get("label") or hid, "ephemeral": True,
             "project": pid, "instance_id": rec["instance_id"],
             "started_at": started_at, "accel": rec.get("accel"), "cu_rate": rec.get("cu_rate"),
+            "released": released, "release_reason": release_reason,
             "want_stop": bool(rec.get("want_stop")) if online else False,
             "stop_by": rec.get("stop_by") if (online and rec.get("want_stop")) else None,
             "stop_at": rec.get("stop_at") if (online and rec.get("want_stop")) else None,
-            "error": None if online else (rec.get("down_reason") or "临时主机已离线"),
+            "error": None if (online or released) else (rec.get("down_reason") or "临时主机已离线"),
             "status_error": None, "status": st, "log": [], "done": done_rows[-60:],
             "lan_off": False, "auto": False, "platform": None, "borrow": None,
             "clock": round(t), "stopped": None, "age": round(max(0.0, t - rec["last_seen"]), 1),
             "worker_up": online,
             "storage": rec.get("storage") or [],
-            "health": {"state": "ok" if online else "down", "fails": 0 if online else 1,
-                       "since": None if online else rec.get("down_at"), "why": rec.get("down_reason")},
+            "health": {"state": "ok" if online else ("released" if released else "down"),
+                       "fails": 0 if (online or released) else 1,
+                       "since": None if online else rec.get("down_at"),
+                       "why": None if (online or released) else rec.get("down_reason")},
         }
         if online:
             rows = O._series({"id": hid}, st, t)
@@ -869,6 +912,8 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
     if rec is None:
         return None, "临时主机状态已清理"
     online = rec["state"] == "online"
+    released = (not online) and bool(rec.get("released"))
+    release_reason = rec.get("release_reason") if released else None
     mem = rec.get("mem")
     cgroup = {}
     if mem:
@@ -887,13 +932,15 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
         "t": rec["last_seen"],
         "ephemeral": True,
         "online": online,
+        "released": released,
+        "release_reason": release_reason,
         "instance_id": rec["instance_id"],
         "started_at": rec.get("started_at") or rec.get("first_seen"),
         "accel": rec.get("accel"),
         "cu_rate": rec.get("cu_rate"),
         "down_at": rec.get("down_at"),
-        "down_reason": rec.get("down_reason"),
-        "lost_jobs": rec.get("lost_jobs") or [],
+        "down_reason": None if released else rec.get("down_reason"),
+        "lost_jobs": [] if released else (rec.get("lost_jobs") or []),
         "gpu": rec.get("gpus") or [],
         "gpu_procs": [],
         "cgroup": cgroup,
@@ -906,13 +953,14 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
             f"ephemeral:{hid}": {
                 "ephemeral": True,
                 "online": online,
+                "released": released,
                 "instance_id": rec["instance_id"],
                 "activity": rec["last_seen"],
                 "jobs": rec.get("jobs") or [],
             }
         },
     }
-    return probe, (None if online else (rec.get("down_reason") or "临时主机已离线"))
+    return probe, (None if (online or released) else (rec.get("down_reason") or "临时主机已离线"))
 
 
 def is_ephemeral(hid: str) -> bool:
@@ -936,13 +984,7 @@ def remove_project(pid: str) -> None:
     with _locked():
         for rec in _load_all_unlocked():
             if rec.get("project") == pid and rec.get("state") != "online":
-                hid = rec["host_id"]
-                for p in (_file(hid), state_dir() / "series" / f"{hid}.jsonl"):
-                    try:
-                        if p.exists():
-                            p.unlink()
-                    except OSError:
-                        pass
+                _unlink_ephemeral_state(rec["host_id"])
 
 
 def _user_colab_dir() -> Path:
@@ -1101,7 +1143,8 @@ def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
         if rec is None:
             raise EphemeralError(404, f"找不到临时主机 {hid}")
         if rec.get("state") != "online":
-            raise EphemeralError(409, f"临时主机 {hid} 当前已离线，无需停止")
+            st_s = "已释放" if rec.get("released") else "已离线"
+            raise EphemeralError(409, f"临时主机 {hid} 当前{st_s}，无需停止")
         already = bool(rec.get("want_stop"))
         if not already:
             rec = dict(rec)
@@ -1124,6 +1167,95 @@ def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
         "stop_by": rec.get("stop_by"),
         "stop_at": rec.get("stop_at"),
         "msg": "已下发停止指令，将在下次心跳（≤30s）触发优雅终止并尝试释放实例",
+    }
+
+
+def cleanup(
+    host_id: str | None = None,
+    *,
+    project: str | None = None,
+    who: str,
+    who_role: str = "member",
+    owned_projects: set[str] | None = None,
+    t: float | None = None,
+) -> dict:
+    """清理已结束（已释放或已离线）的临时主机记录（走主备租约，活跃在线实例拦截不删，保留 usage.jsonl）。"""
+    LS.need("清理临时主机记录")
+    t = time.time() if t is None else float(t)
+    hid = _clean_text(host_id, "host_id", 64, required=True) if host_id is not None else None
+    if hid is not None and not HOST_ID_RE.fullmatch(hid):
+        raise EphemeralError(400, f"临时主机标识 {hid!r} 不合法")
+    pid = _clean_text(project, "project", 64, required=True) if project is not None else None
+
+    with _locked():
+        recs = _expire_unlocked(t)
+        if hid is not None:
+            rec = next((r for r in recs if r["host_id"] == hid), None)
+            if rec is None or (pid is not None and rec.get("project") != pid):
+                raise EphemeralError(404, f"找不到临时主机 {hid}")
+            if who_role != "admin" and (owned_projects is None or rec.get("project") not in owned_projects):
+                raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
+            if rec.get("state") == "online":
+                raise EphemeralError(409, f"临时主机 {hid} 当前仍在线，请先停止或等待释放后再清理")
+            _unlink_ephemeral_state(hid)
+            label = rec.get("label") or hid
+            log_events([{
+                "kind": "end",
+                "host": hid,
+                "project": rec["project"],
+                "who": who,
+                "msg": f"{who} 清理已结束临时主机 {label}（{hid}）的看板记录（保留用量历史）",
+            }], t)
+            return {
+                "ok": True,
+                "removed": [hid],
+                "projects": [rec["project"]],
+                "skipped_online": [],
+                "msg": f"已清理临时主机 {label}（保留用量历史）",
+            }
+
+        removed: list[str] = []
+        affected: set[str] = set()
+        skipped_online: list[str] = []
+        events: list[dict] = []
+        for rec in recs:
+            rpid = rec.get("project")
+            if pid is not None and rpid != pid:
+                continue
+            if who_role != "admin" and (owned_projects is None or rpid not in owned_projects):
+                continue
+            rhid = rec["host_id"]
+            if rec.get("state") == "online":
+                skipped_online.append(rhid)
+                continue
+            _unlink_ephemeral_state(rhid)
+            removed.append(rhid)
+            if rpid:
+                affected.add(rpid)
+            label = rec.get("label") or rhid
+            events.append({
+                "kind": "end",
+                "host": rhid,
+                "project": rpid,
+                "who": who,
+                "msg": f"{who} 清理已结束临时主机 {label}（{rhid}）的看板记录（保留用量历史）",
+            })
+        if events:
+            log_events(events, t)
+    if removed:
+        msg = f"已清理 {len(removed)} 台已结束临时主机（保留用量历史）"
+        if skipped_online:
+            msg += f"，已跳过 {len(skipped_online)} 台在线实例"
+    elif skipped_online:
+        msg = f"没有可清理的已结束临时主机（{len(skipped_online)} 台仍在线，已跳过）"
+    else:
+        msg = "没有可清理的已结束临时主机记录"
+    return {
+        "ok": True,
+        "removed": removed,
+        "projects": sorted(affected),
+        "skipped_online": skipped_online,
+        "msg": msg,
     }
 
 
@@ -1258,4 +1390,29 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, ena
         print(f"[labmon] 已同步个人 Colab 摘要（{summary}）；总览摘要当前为关闭，可加 --enable 或在「我的账号 → 我的 Colab」开启。")
     else:
         print(f"[labmon] 已同步个人 Colab 摘要（{summary}）。")
+    return 0
+
+
+def cleanup_cli(*, host_id: str | None = None, project: str | None = None, all_ended: bool = False) -> int:
+    """本机 CLI `labmon colab cleanup`：复用 POST /api/ephemeral/cleanup 清理已结束临时主机记录（保留 usage.jsonl）。"""
+    from . import client
+
+    if not host_id and not project and not all_ended:
+        print("[labmon] 请指定要清理的临时主机标识，或使用 --project <项目ID> / --all 清理已结束记录。", file=sys.stderr)
+        return 2
+    payload: dict = {}
+    if host_id:
+        payload["host_id"] = host_id
+    if project:
+        payload["project"] = project
+    try:
+        res = client.call("POST", "/api/ephemeral/cleanup", payload)
+    except client.Failed as e:
+        print(f"[labmon] 清理临时主机失败：{e.msg}", file=sys.stderr)
+        return 3
+    except client.Unreachable as e:
+        print(f"[labmon] {e}", file=sys.stderr)
+        return 2
+    msg = res.get("msg") if isinstance(res, dict) else None
+    print(f"[labmon] {msg or '已完成清理。'}")
     return 0

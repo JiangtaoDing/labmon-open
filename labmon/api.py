@@ -592,8 +592,13 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
         if h.get("pool"):                          # 算力池（#24）：合成主机，没有卡；连没连上看代读池车道的那台
             o.p(f"  {name}：交给池、还没放到哪台的清单在这里等" + ("" if h.get("ok") else f"；这一轮没读到池里的清单（{h.get('error') or '代读的主机连不上'}）"))
             continue
-        if h.get("ephemeral"):                     # 推模式临时主机（#213）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
-            st = "在线" if h.get("ok") else f"已离线：{h.get('error') or '离线'}"
+        if h.get("ephemeral"):                     # 推模式临时主机（#213、#366）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
+            if h.get("ok"):
+                st = "在线"
+            elif h.get("released"):
+                st = f"已释放（{h['release_reason']}）" if h.get("release_reason") else "已释放"
+            else:
+                st = f"已离线：{h.get('error') or '离线'}"
             cards = "，".join(_card(g) for g in h.get("gpus") or [])
             mounts = "，".join(
                 f"{m.get('label') or m['path']} 剩 {m['avail_gb']:.1f}"

@@ -93,7 +93,7 @@ function projCell(j, {title = false} = {}) {
 function alertsOf(h) {
   const out = [], add = (to, msg) => out.push({to, msg});
   if (h.ephemeral) {
-    if (h.health?.state === "down" && h.health.why) add("user", `${h.label}（临时主机）：${h.health.why}`);
+    if (!h.released && h.health?.state === "down" && h.health.why) add("user", `${h.label}（临时主机）：${h.health.why}`);
     return out;
   }
   const hl = h.health || {};
@@ -148,9 +148,10 @@ function standaloneBadge(h) {
   return ` <span class="badge b-mute" ${tip(`${pk}：不共享集群盘，不可借用、不可入池、不支持跨机搬登记`)}>独立</span>`;
 }
 function workerBadge(h) {
-  if (h.ephemeral) return h.worker_up
-    ? `<span class="badge b-ok" ${tip(`临时主机推模式心跳，${Math.round(h.age ?? 0)} 秒前上报`)}>临时在线</span>`
-    : `<span class="badge b-mute" ${tip(h.error || "临时主机已离线")}>临时离线</span>`;
+  if (h.ephemeral) {
+    const st = ephemeralState(h);
+    return `<span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>`;
+  }
   const st = h.status;
   return h.lan_off ? `<span class="badge b-mute" ${tip("本机不在内网，下面是离开前的数据")}>本机不在内网</span>` : h.error ? `<span class="badge b-bad">连不上</span>` : !st ? `<span class="badge b-mute">无 worker</span>`
     : h.worker_up ? `<span class="badge b-ok" ${tip(`PID ${st.pid}，${Math.round(h.age)} 秒前更新`)}>worker 运行中</span>`
@@ -164,7 +165,7 @@ const leaseRem = end => leaseLeft(end) > 0 ? `剩 ${dur(leaseLeft(end))}` : "已
 const leaseText = h => !h.lease_end ? "" : "租期" + leaseRem(h.lease_end);
 const leaseHtml = (end, pre = "") => leaseLeft(end) > 0 ? `${pre}剩 <b style="${leaseSoon(end) ? "color:var(--bad)" : ""}">${dur(leaseLeft(end))}</b>` : `<b style="color:var(--bad)">${pre}已过</b>`;
 function hostDot(h) {
-  if (h.ephemeral) return h.worker_up ? (forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)") : h.health?.why ? "var(--bad)" : "var(--faint)";
+  if (h.ephemeral) return h.worker_up ? (forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)") : (!h.released && h.health?.why) ? "var(--bad)" : "var(--faint)";
   const o = renewOp(h.id); return h.lan_off ? "var(--faint)" : o?.error ? "var(--bad)" : o?.active ? "var(--warn)"
   : h.error || !h.status || !h.worker_up ? "var(--bad)" : forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)"; }
 
@@ -236,7 +237,7 @@ function setIcon(n) {
 function navModel(r) {
   const n = allAlerts().length + projAlerts().length;
   const hal = h => forUser(alertsOf(h)).length;
-  const hostState = h => h.ephemeral ? (h.worker_up ? "临时在线" : "临时离线") : h.lan_off ? "本机不在内网" : h.error ? "连不上" : !h.status || !h.worker_up ? "worker 不在" : hal(h) ? "有告警" : "正常";
+  const hostState = h => h.ephemeral ? ephemeralState(h).label : h.lan_off ? "本机不在内网" : h.error ? "连不上" : !h.status || !h.worker_up ? "worker 不在" : hal(h) ? "有告警" : "正常";
   const top = [{k: "home", href: "#/", ico: icon("dash"), label: "总览", on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : "总览"}];
   if (D.pool?.pools?.length || D.pool?.error || (LIVE && ME?.admin)) {
     const ps = D.pool?.pools || [], pbad = (D.pool?.error ? 1 : 0) + Object.values(D.pool?.lists || {}).filter(x => x.nofit).length;

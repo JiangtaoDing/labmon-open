@@ -1143,6 +1143,7 @@ def overview_ephemeral() -> dict:
     st3["host"] = "colab-l4-down"
     h3 = {
         "id": "colab-l4-down", "label": "Colab L4 离线", "ephemeral": True, "project": "proj-a", "instance_id": "inst-l4-down",
+        "released": False, "release_reason": None,
         "error": "心跳超时（临时主机可能已失联或被回收）", "status_error": None, "status": st3, "log": [],
         "done": [{"min": 22.0, "kind": "ephemeral", "root": "ephemeral/colab-l4-down", "queue": "ephemeral", "project": "proj-a", "name": "colab_lost_1",
                   "rc": "-1", "gpus": ["ephemeral-colab-l4-down-gpu-0"], "link": "proj-a", "t0": int(NOW - 2100), "t1": int(NOW - 780),
@@ -1152,7 +1153,21 @@ def overview_ephemeral() -> dict:
         "health": {"state": "down", "fails": 1, "since": NOW - 780, "why": "心跳超时（临时主机可能已失联或被回收）"},
         "series": _series(6, 12.7, 1),
     }
-    d["hosts"].extend([h1, h2, h3])
+    st4 = copy.deepcopy(st2)
+    st4["host"] = "colab-l4-rel"
+    h4 = {
+        "id": "colab-l4-rel", "label": "Colab L4 已释放", "ephemeral": True, "project": "proj-a", "instance_id": "inst-l4-rel",
+        "started_at": NOW - 5400, "accel": "L4", "cu_rate": 4.82,
+        "released": True, "release_reason": "任务完成并释放（--unassign）",
+        "error": None, "status_error": None, "status": st4, "log": [],
+        "done": [{"min": 45.0, "kind": "ephemeral", "root": "ephemeral/colab-l4-rel", "queue": "ephemeral", "project": "proj-a", "name": "colab_done_1",
+                  "rc": "0", "gpus": ["ephemeral-colab-l4-rel-gpu-0"], "link": "proj-a", "t0": int(NOW - 5400), "t1": int(NOW - 2700),
+                  "artifact_dir": art0, "with_host": [], "with_gpu": []}],
+        "lan_off": False, "auto": False, "platform": None, "borrow": None, "clock": int(NOW), "stopped": None, "age": 2700.0, "worker_up": False,
+        "storage": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 11.2}],
+        "health": {"state": "released", "fails": 0, "since": NOW - 2700, "why": None},
+    }
+    d["hosts"].extend([h1, h2, h3, h4])
     d["occ"]["colab-t4-01"] = [
         {"p": "proj-a", "n": "colab_s0", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 4800), "t1": int(NOW - 2400), "g": [0], "st": "done"},
         {"p": "proj-a", "n": "colab_s1", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 1800), "t1": int(NOW + 3600), "g": [0], "st": "run"},
@@ -1187,9 +1202,17 @@ def project_ephemeral() -> dict:
          "mounts": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 0.6, "used_pct": 96.0, "min_gb": 1.0}],
          "checks": []},
         {"id": "colab-l4-down", "label": "Colab L4 离线", "ephemeral": True, "instance_id": "inst-l4-down",
+         "released": False, "release_reason": None,
          "ok": False, "error": "心跳超时（临时主机可能已失联或被回收）", "borrow": None, "stale": False, "last_ok": NOW - 780,
          "gpus": [], "gpu_procs": [], "cgroup": {}, "cpu": None, "cpu_pct": None, "loadavg": None,
          "mounts": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 9.8, "used_pct": 34.7, "min_gb": 1.0}],
+         "checks": []},
+        {"id": "colab-l4-rel", "label": "Colab L4 已释放", "ephemeral": True, "instance_id": "inst-l4-rel",
+         "started_at": NOW - 5400, "down_at": NOW - 2700, "accel": "L4",
+         "released": True, "release_reason": "任务完成并释放（--unassign）",
+         "ok": False, "error": None, "borrow": None, "stale": False, "last_ok": NOW - 2700,
+         "gpus": [], "gpu_procs": [], "cgroup": {}, "cpu": None, "cpu_pct": None, "loadavg": None,
+         "mounts": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 11.2, "used_pct": 25.3, "min_gb": 1.0}],
          "checks": []},
     ])
     d["lanes"].extend([

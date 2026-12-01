@@ -406,6 +406,78 @@ async function ephStopAct(act, d = {}) {
     }
   }
 }
+// 清理已结束临时主机记录（POST /api/ephemeral/cleanup，#366）：总览、主机详情页与「我的 Colab」共用唯一实现
+let EPH_CLEAN_MSG = null, EPH_CLEAN_ERR = null, EPH_CLEAN_T = 0;
+function canCleanEphemeral(h) {
+  if (!LIVE || !ME?.write || !h?.ephemeral || h.worker_up) return false;
+  if (ME.admin) return true;
+  return !!(h.project && (ME.own || []).includes(h.project));
+}
+function ephCleanPop(h, where = "host", label = "清理记录") {
+  if (!canCleanEphemeral(h)) return "";
+  const key = `${h.id}:${where}`, open = popIs("eph-clean", key);
+  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(label)}</button>`;
+  const body = open ? `<b>清理临时主机 ${esc(h.label || h.id)} 的记录？</b>
+    <div class="rn-note">仅从看板移除该已结束临时主机的状态与曲线文件，<b>保留 30 天用量历史（usage.jsonl）</b>。</div>
+    ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
+  const go = `<button type="button" class="btn pri" data-ephclean="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清理中…" : "确认清理"}</button>`;
+  return popConfirm(btn, open, body, go, true);
+}
+function ephCleanAllPop(hosts, where = "home") {
+  const cands = (hosts || []).filter(canCleanEphemeral);
+  if (!cands.length) return "";
+  const key = `all:${where}`, open = popIs("eph-clean", key);
+  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open-all" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">清理全部（${cands.length}）</button>`;
+  const body = open ? `<b>清理全部已结束临时主机记录？</b>
+    <div class="rn-note">将移除当前账号名下所有已释放或已离线的临时主机看板记录，跳过所有在线实例，<b>保留 30 天用量历史（usage.jsonl）</b>。</div>
+    ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
+  const go = `<button type="button" class="btn pri" data-ephclean="go-all" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清理中…" : "确认清理"}</button>`;
+  return popConfirm(btn, open, body, go, true);
+}
+async function ephCleanAct(act, d = {}) {
+  const host = d.host || "", where = d.where || "host";
+  const isAll = act === "open-all" || act === "go-all";
+  const key = isAll ? `all:${where}` : `${host}:${where}`;
+  if (act === "open" || act === "open-all") {
+    if (!isAll) {
+      const h = (D.hosts || []).find(x => x.id === host);
+      if (!h || !canCleanEphemeral(h)) return;
+    }
+    popToggle("eph-clean", key, {busy: false, err: null});
+    EPH_CLEAN_ERR = null;
+    return render(false);
+  }
+  if ((act === "go" || act === "go-all") && popIs("eph-clean", key) && !POP.busy) {
+    const pop = POP;
+    pop.busy = true; pop.err = null; render(false);
+    try {
+      const payload = isAll ? {} : {host_id: host};
+      const r = await postJSON("api/ephemeral/cleanup", payload);
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      const removed = new Set(j.removed || (isAll ? [] : [host]));
+      if (removed.size && Array.isArray(D.hosts)) {
+        D.hosts = D.hosts.filter(x => !removed.has(x.id));
+      }
+      if (POP === pop) popClose();
+      EPH_CLEAN_ERR = null;
+      EPH_CLEAN_MSG = {where, m: j.msg || "已清理临时主机记录"};
+      clearTimeout(EPH_CLEAN_T);
+      EPH_CLEAN_T = setTimeout(() => { EPH_CLEAN_MSG = null; render(false); }, 15000);
+      const curHost = /^#\/host\/([^/?#]+)/.exec(location.hash || "");
+      if (curHost && removed.has(decodeURIComponent(curHost[1]))) {
+        nav("#/");
+      } else {
+        render(false);
+      }
+      if (ME?.admin) collectNow(true); else poll();
+    } catch (e) {
+      if (POP === pop) { pop.busy = false; pop.err = e.message || String(e); }
+      else EPH_CLEAN_ERR = {where, m: e.message || String(e)};
+      render(false);
+    }
+  }
+}
 // 概况条：租期、容器、本地依赖（续租会清空本地盘），空闲时续租按钮也在这里
 function hostStrip(h) {
   const info = h.status?.info || {}, now = D.generated;
@@ -424,12 +496,22 @@ function hostStrip(h) {
       }).join(" · ");
       es += it("db", stoHtml, stos.map(x => `${x.label}（${x.path}）：剩 ${g1(x.avail_gb)} / ${g1(x.total_gb)} GiB`).join("\n"));
     }
-    es += it("zap", `<span class="mut">断连后挂载 Drive 从任务独占目录 <code>--resume</code> 续跑</span>`,
-      "Colab 临时实例可能随时回收：请把 checkpoint 原子写入 Google Drive 独占目录，并建议加 --unassign 防任务结束后空烧 CU");
-    const stopBtn = ephStopPop(h, "host");
-    const msg = EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host" ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "";
-    const err = EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host" ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "";
-    return `<div class="card strip"><div class="info"><div class="line">${es}</div></div>${stopBtn ? `<div class="rn">${stopBtn}</div>` : ""}${msg}${err}</div>`;
+    const st = ephemeralState(h);
+    if (st.kind === "released") {
+      es += it("clock", `<span class="mut">已释放${h.release_reason ? `（${esc(h.release_reason)}）` : ""}</span>`, st.tip);
+    } else if (st.kind === "down") {
+      es += it("zap", `<span class="mut">断连后挂载 Drive 从任务独占目录 <code>--resume</code> 续跑</span>`,
+        "Colab 临时实例可能随时回收：请把 checkpoint 原子写入 Google Drive 独占目录，并建议加 --unassign 防任务结束后空烧 CU");
+    } else {
+      es += it("zap", `<span class="mut">断连后挂载 Drive 从任务独占目录 <code>--resume</code> 续跑</span>`,
+        "Colab 临时实例可能随时回收：请把 checkpoint 原子写入 Google Drive 独占目录，并建议加 --unassign 防任务结束后空烧 CU");
+    }
+    const actBtn = h.worker_up ? ephStopPop(h, "host") : ephCleanPop(h, "host");
+    const msg = (EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host" ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "")
+      + (EPH_CLEAN_MSG?.where === "host" ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : "");
+    const err = (EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host" ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "")
+      + (EPH_CLEAN_ERR?.where === "host" ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : "");
+    return `<div class="card strip"><div class="info"><div class="line">${es}</div></div>${actBtn ? `<div class="rn">${actBtn}</div>` : ""}${msg}${err}</div>`;
   }
   const deps = h.status?.local?.jobs || [], bad = deps.filter(r => !r.heal), miss = missW(h);
   let s = "";

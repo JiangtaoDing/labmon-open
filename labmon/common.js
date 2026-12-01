@@ -385,27 +385,50 @@ function alertBox(al, open = false) {
 // pool：项目快照里的算力池；ephemeral：推模式临时主机（#213、#281）
 const hostShort = h => h.pool ? h.label || "算力池" : h.ephemeral ? `临时 ${h.id}` : h.borrow && !h.borrow.swap ? `借 ${h.borrow.holder}` : h.id;
 const isColabHost = h => !!(h?.ephemeral && (/^colab/i.test(h.id || "") || /colab/i.test(h.label || "") || h.accel));
-// Colab / 临时主机徽标（两页共用，#281）：有硬件规格时副标与悬停可见
+// 临时主机统一终态判定（两页共用，#366）：区分在线 / 已释放（主动结束或 --unassign）/ 意外离线
+function ephemeralState(h) {
+  const up = !!(h?.worker_up ?? h?.ok);
+  if (up) return {kind: "online", label: "临时在线", short: "在线", badgeCls: "b-ok", tip: `临时主机推模式心跳${h?.age != null ? `，${Math.round(h.age)} 秒前上报` : ""}`};
+  if (h?.released) {
+    const why = h.release_reason || "已正常释放";
+    return {kind: "released", label: "已释放", short: "已释放", badgeCls: "b-mute", tip: `临时主机已释放：${why}`};
+  }
+  const why = h?.health?.why || h?.error || "临时主机已离线";
+  return {kind: "down", label: "已离线", short: "已离线", badgeCls: h?.health?.why || (h?.error && h.error !== "临时主机已离线" && h.error !== "已离线") ? "b-bad" : "b-mute", tip: why};
+}
+// Colab / 临时主机徽标（两页共用，#281、#366）：有硬件规格时副标与悬停可见
 function ephemeralBadge(h) {
   if (!h?.ephemeral) return "";
-  const colab = isColabHost(h), acc = h.accel ? String(h.accel) : "";
+  const colab = isColabHost(h), acc = h.accel ? String(h.accel) : "", st = ephemeralState(h);
   const lines = [colab ? "Colab 推模式临时实例" : "推模式临时主机",
     acc ? `硬件规格：${acc}` : "",
     h.cu_rate != null ? `估算消耗：约 ${h.cu_rate} CU/hr` : "",
+    st.kind === "released" ? `状态：已释放（${h.release_reason || "正常结束"}）` : st.kind === "down" ? `状态：${st.tip}` : "",
     h.instance_id ? `实例：${h.instance_id}` : ""].filter(Boolean);
   const text = colab ? (acc ? `Colab · ${acc}` : "Colab") : "临时";
   return `<span class="badge b-mute" ${tip(lines.join("\n"))}>${esc(text)}</span>`;
 }
-// 临时主机已跑时长（相对 24h 参考上限，#281）：有 started_at 时显示「已跑 Xh / 24h」，无时回退「临时实例」
+// 临时主机已跑时长（相对 24h 参考上限，#281、#366）：在线按 now 递增，已结束按停机/最后心跳时刻冻结为「共跑 Xh」
 function ephemeralUptime(h, now) {
   const s = h?.started_at || h?.status?.info?.started;
   if (!s || !now) return {html: `<span class="mut">临时实例</span>`, tip: "推模式临时实例（无固定租期）"};
-  const hrs = Math.max(0, (now - s) / 3600);
-  const txt = `已跑 ${hrs < 10 ? hrs.toFixed(1) : Math.round(hrs)}h / 24h`;
+  const up = !!(h?.worker_up ?? h?.ok);
+  const endT = up ? now : (h?.health?.since || h?.down_at || h?.status?.t || now);
+  const span = Math.max(0, endT - s);
+  const hrs = span / 3600;
+  const hTxt = hrs < 10 ? hrs.toFixed(1) : Math.round(hrs);
+  if (!up) {
+    const st = ephemeralState(h);
+    return {
+      html: `<span class="mut">共跑 ${hTxt}h</span>`,
+      tip: `实例 ${ts(s)} 启动，${st.label}于 ${ts(endT)}（共运行 ${dur(span)}）`,
+    };
+  }
+  const txt = `已跑 ${hTxt}h / 24h`;
   const col = hrs >= 23 ? "color:var(--bad);font-weight:600" : hrs >= 20 ? "color:var(--warn);font-weight:600" : "";
   return {
     html: `<span${col ? ` style="${col}"` : ""}>${txt}</span>`,
-    tip: `实例 ${ts(s)} 启动，已运行 ${dur(Math.max(0, now - s))}（Colab 最长连续运行参考 24h，请确保 checkpoint 原子写入 Google Drive）`,
+    tip: `实例 ${ts(s)} 启动，已运行 ${dur(span)}（Colab 最长连续运行参考 24h，请确保 checkpoint 原子写入 Google Drive）`,
   };
 }
 // 个人 Colab 手动到期/刷新日提醒（#281）

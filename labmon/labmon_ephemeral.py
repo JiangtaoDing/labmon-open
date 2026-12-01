@@ -623,6 +623,8 @@ class EphemeralTracker:
         self._progress: Optional[List[int]] = None
         self._last_line: Optional[str] = None
         self._log_mtime: Optional[float] = None
+        self._released = False
+        self._release_reason: Optional[str] = None
         self._warned: set = set()
         # 10 秒高频轻采滑窗与运行期累计统计（均在 _lock 下维护；finish() 时冻结）
         self._bwin: Dict[str, List[Tuple[float, float]]] = {}
@@ -777,6 +779,10 @@ class EphemeralTracker:
             "storage": storage,
             "jobs": [job],
         }
+        if closing:
+            payload["released"] = bool(self._released)
+            if self._release_reason:
+                payload["release_reason"] = self._release_reason
         if self.cu_rate is not None:
             payload["cu_rate"] = self.cu_rate
         return payload
@@ -847,11 +853,19 @@ class EphemeralTracker:
     def finish(self, *, ok: bool, rc: int = 0, note: Optional[str] = None) -> None:
         self._stop.set()
         eff_note = note if note is not None else self.stop_reason
+        if self.stop_requested:
+            rel_reason = "看板远程停止并释放"
+        elif self.unassign:
+            rel_reason = "任务完成并释放（--unassign）" if ok else "任务退出并释放（--unassign）"
+        else:
+            rel_reason = "任务正常结束" if ok else "任务已退出结束"
         with self._lock:
             self._finished = True
             self._status = "done" if ok else "failed"
             self._rc = int(rc)
             self._end_ts = time.time()
+            self._released = True
+            self._release_reason = rel_reason
             if eff_note:
                 self._last_line = str(eff_note)[:LAST_LINE_MAX]
                 self._log_mtime = self._end_ts

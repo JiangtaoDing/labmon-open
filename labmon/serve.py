@@ -703,6 +703,14 @@ class Handler(BaseHTTPRequestHandler):
             if size < 0 or size > EP.COLAB_MAX_BYTES:
                 self._json(400 if size < 0 else 413, {"error": "个人 Colab 状态请求体长度无效或超过 8 KiB 上限"})
                 return False
+        if path == "/api/ephemeral/cleanup" and self.command == "POST":
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                size = -1
+            if size < 0 or size > EP.CLEANUP_MAX_BYTES:
+                self._json(400 if size < 0 else 413, {"error": "临时主机清理请求体长度无效或超过 8 KiB 上限"})
+                return False
         if path in ("/api/queue/add", "/api/queue/rm", "/api/queue/move", "/api/queue/par", "/api/queue/new", "/api/queue/kill") and self.command == "POST":
             try:
                 size = int(self.headers.get("Content-Length") or 0)
@@ -750,6 +758,21 @@ class Handler(BaseHTTPRequestHandler):
             pid = EP.owner_project(hid)
             if pid is not None:
                 U.need_project(who, pid)
+            return True
+        if r.own == "ephemeral_cleanup":               # 清理已结束临时主机记录（#366）：管理员或所属项目主人
+            if who.role == "admin":
+                return True
+            body = self._body()
+            if body is None:
+                return False
+            hid = body.get("host_id")
+            if isinstance(hid, str) and hid.strip():
+                pid = EP.owner_project(hid.strip())
+                if pid is not None:
+                    U.need_project(who, pid)
+            proj = body.get("project")
+            if isinstance(proj, str) and proj.strip():
+                U.need_project(who, proj.strip())
             return True
         if who.role == "admin" or r.own == "self" or (r.own is None and r.method == "GET"):
             return True
@@ -1470,6 +1493,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, res)
             if act == "ephemeral/colab":
                 return self._json(200, {"ok": True, "colab": EP.save_colab(who.name, body)})
+            if act == "ephemeral/cleanup":
+                owned = None if who.role == "admin" else U.access(who).projects
+                res = EP.cleanup(
+                    host_id=body.get("host_id"),
+                    project=body.get("project"),
+                    who=who.name,
+                    who_role=who.role,
+                    owned_projects=owned,
+                )
+                if res.get("removed"):
+                    for pid in res.get("projects") or []:
+                        if p := self.board.projects.get(pid):
+                            p.wake.set()
+                    self.board.overview.wake.set()
+                    log(f"临时主机：{who.name} 清理已结束记录 {','.join(res['removed'])}")
+                return self._json(200, res)
             esm = EPHEMERAL_STOP_PATH.fullmatch("/api/" + act)
             if esm:
                 hid = unquote(esm[1])
@@ -2268,7 +2307,7 @@ class Route(NamedTuple):
 OPEN = ""
 # own（#167，Handler._own）：普通用户的这个请求按什么核。path 地址里的项目要是他的；new 同 path，还没登记的也放（第一次推就登记）；
 # body 请求体的 project；worker、override、init、wait、reg 见 _own；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
-OWN = ("path", "new", "body", "report", "worker", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "queue")
+OWN = ("path", "new", "body", "report", "worker", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "ephemeral_cleanup", "queue")
 _R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False: Route(m, re.compile(p), scope, admin, lan, own, ops)   # noqa: E731
 # 看板服务的路由表（#160）：每条路由要什么权限只在这里写；Handler._allow 按它调 users.check。
 # 没登记的路径 GET 按 read、POST 与 PUT 按管理员的 admin（新写路由忘了登记时从严）。平台操作由 ops 核对账号入口许可；部署等纯内网路由用 lan。
@@ -2282,6 +2321,7 @@ ROUTES = [
     _R("POST", r"/api/ephemeral/push", "project", own="body"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
     _R("GET", r"/api/ephemeral/colab", "read"),                         # 个人 Colab 额度摘要读取（#281，仅本人）
     _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）
+    _R("POST", r"/api/ephemeral/cleanup", ("project", U.ACCOUNT), own="ephemeral_cleanup"),  # 清理已结束临时主机记录（#366）
     _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop"),  # 临时主机单向远程停机（#288）
     _R("GET", r"/api/admin/deploy", "deploy", admin=True),             # 部署（#164）：在跑哪个提交、平台操作、日志里的 Traceback
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）

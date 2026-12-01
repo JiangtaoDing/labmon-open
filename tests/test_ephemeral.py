@@ -1120,6 +1120,182 @@ class EphemeralSelfService288Test(unittest.TestCase):
                 self.assertTrue(tr2.stop_requested)
         self.assertTrue(unassigned[0])
 
+    def test_released_vs_offline_and_authorized_cleanup(self):
+        """#366：区分正常释放（released=True）与心跳超时离线（released=False），验证受权清理接口、在线拦截、保留 usage.jsonl 与 CLI。"""
+        from labmon import __main__ as MAIN
+
+        t0 = time.time() - 600.0
+        # 1. 客户端 finish(ok=True) 与 --unassign 上报 closing=True 时应带 released=True 与明确 release_reason
+        sent_payloads: list[dict] = []
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-rel-cli", job="j_rel", unassign=True,
+                poster=lambda u, t, b, timeout=15.0, ca=None: (sent_payloads.append(b), (200, {"ok": True, "warnings": []}))[1],
+            )
+            tr.start()
+            tr.finish(ok=True, rc=0)
+        self.assertTrue(sent_payloads[-1]["closing"])
+        self.assertTrue(sent_payloads[-1]["released"])
+        self.assertIn("--unassign", sent_payloads[-1]["release_reason"])
+
+        # 2. 服务端区分：colab-rel（正常释放）vs colab-lost（心跳超时失联）vs colab-live（在线）
+        # 2a. colab-rel：先上线再正常释放（带 usage 历史）
+        EP.push(_sample_payload(host_id="colab-rel", project="proj-a", instance_id="inst-rel", client_t=t0), who="amy", t=t0)
+        rel_close = _sample_payload(
+            host_id="colab-rel", project="proj-a", instance_id="inst-rel",
+            client_t=t0 + 60, closing=True,
+            jobs=[{"id": "colab_s1", "status": "done", "gpus": [0], "start_ts": t0 - 300, "end_ts": t0 + 60, "rc": 0}],
+        )
+        rel_close["released"] = True
+        rel_close["release_reason"] = "任务完成并释放（--unassign）"
+        EP.push(rel_close, who="amy", t=t0 + 60)
+
+        # 2b. colab-lost：心跳超时失联（超过 TTL）
+        EP.push(_sample_payload(host_id="colab-lost", project="proj-a", instance_id="inst-lost", ttl_s=90, client_t=t0), who="amy", t=t0)
+        # 2c. colab-live：保持在线
+        EP.push(_sample_payload(host_id="colab-live", project="proj-a", instance_id="inst-live", ttl_s=600, client_t=time.time()), who="amy", t=time.time())
+        # 2d. colab-bob：属于 bob 的 proj-b，已释放
+        bob_rel = _sample_payload(
+            host_id="colab-bob", project="proj-b", instance_id="inst-bob",
+            client_t=t0 + 30, closing=True, jobs=[],
+        )
+        bob_rel["released"] = True
+        bob_rel["release_reason"] = "任务正常结束"
+        EP.push(bob_rel, who="bob", t=t0 + 30)
+
+        now = time.time()
+        ov_hosts = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}, {"id": "proj-b"}], {}, {}, now)}
+        self.assertTrue(ov_hosts["colab-rel"]["released"])
+        self.assertEqual(ov_hosts["colab-rel"]["health"]["state"], "released")
+        self.assertIsNone(ov_hosts["colab-rel"]["error"])
+        self.assertFalse(ov_hosts["colab-lost"]["released"])
+        self.assertEqual(ov_hosts["colab-lost"]["health"]["state"], "down")
+        self.assertIsNotNone(ov_hosts["colab-lost"]["error"])
+
+        # 项目采集与 api.status 区分「已释放」与「已离线」，且已释放不产生 ephemeral_down 告警
+        cfg = PJ.load_cfg("proj-a")
+        snap = C.collect(cfg)
+        by_id = {h["id"]: h for h in snap["hosts"]}
+        self.assertTrue(by_id["colab-rel"]["released"])
+        self.assertIsNone(by_id["colab-rel"]["error"])
+        self.assertFalse(by_id["colab-lost"]["released"])
+        alert_keys = [a["key"] for a in snap["alerts"]]
+        self.assertTrue(any(k.startswith("ephemeral_down:colab-lost:") for k in alert_keys))
+        self.assertFalse(any(k.startswith("ephemeral_down:colab-rel:") for k in alert_keys))
+        st_res = API.status("proj-a")
+        self.assertIn("已释放", st_res["out"])
+        self.assertIn("已离线", st_res["out"])
+
+        # 确认 usage.jsonl 已写入，且写一份 series 文件验证会被清理
+        usage_p = ST.usage_file("colab-rel")
+        self.assertTrue(usage_p.is_file(), "前置：应已写入 usage.jsonl")
+        series_p = ST.state_dir() / "series" / "colab-rel.jsonl"
+        series_p.parent.mkdir(parents=True, exist_ok=True)
+        series_p.write_text('{"t": 1}\n')
+
+        # 3. 通过真实 HTTP 路由验证权限与拦截
+        # 3a. 活跃在线实例不允许清理 -> 409
+        code, body = self._req("/api/ephemeral/cleanup", {"host_id": "colab-live"}, token=self.amy_tok)
+        self.assertEqual(code, 409)
+        self.assertTrue(EP._file("colab-live").is_file())
+
+        # 3b. amy 无权清理 bob 项目下的 colab-bob -> 403
+        code, body = self._req("/api/ephemeral/cleanup", {"host_id": "colab-bob"}, token=self.amy_tok)
+        self.assertEqual(code, 403)
+        self.assertTrue(EP._file("colab-bob").is_file())
+
+        # 3c. 不存在的 host_id -> 404；显式传入空串或纯空白选择器 -> 400（绝不扩大为全量清理）
+        code, body = self._req("/api/ephemeral/cleanup", {"host_id": "colab-nope"}, token=self.amy_tok)
+        self.assertEqual(code, 404)
+        for bad_body in ({"host_id": ""}, {"host_id": "   "}, {"project": ""}, {"project": "   "}):
+            code, _ = self._req("/api/ephemeral/cleanup", bad_body, token=self.boss_tok)
+            self.assertEqual(code, 400, f"空选择器 {bad_body} 必须返回 400 而不是全量清理")
+            self.assertTrue(EP._file("colab-rel").is_file())
+            self.assertTrue(EP._file("colab-bob").is_file())
+
+        # 3d. amy 清理自己名下已释放的 colab-rel -> 200，删状态与 series，保留 usage.jsonl
+        code, body = self._req("/api/ephemeral/cleanup", {"host_id": "colab-rel"}, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["removed"], ["colab-rel"])
+        self.assertFalse(EP._file("colab-rel").is_file())
+        self.assertFalse(series_p.is_file())
+        self.assertTrue(usage_p.is_file(), "清理临时主机记录后必须保留 usage.jsonl 历史")
+
+        # 3e. 备用机租约拦截清理 -> 409
+        with mock.patch.object(LS, "primary", return_value=False), mock.patch.object(LS, "text", return_value="备用"):
+            code, body = self._req("/api/ephemeral/cleanup", {"host_id": "colab-lost"}, token=self.amy_tok)
+            self.assertEqual(code, 409)
+            self.assertTrue(body.get("standby"))
+            self.assertTrue(EP._file("colab-lost").is_file())
+
+        # 4. CLI `labmon colab cleanup` 复用同一接口
+        client_toml = Path(self.tmp.name) / "client_cleanup.toml"
+        client_toml.write_text(f'[[servers]]\nurl = "{self.base}"\n')
+        # 无参返回 2
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf):
+            self.assertEqual(MAIN.main(["colab", "cleanup"]), 2)
+        # --all 清理 amy 名下剩余已结束的 colab-lost（跳过在线 colab-live，不动 bob 的 colab-bob）
+        out_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(client_toml), "LABMON_TOKEN": self.amy_tok}), \
+                mock.patch("sys.stdout", out_buf):
+            rc = MAIN.main(["colab", "cleanup", "--all"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(EP._file("colab-lost").is_file())
+        self.assertTrue(EP._file("colab-live").is_file(), "批量清理必须跳过在线实例")
+        self.assertTrue(EP._file("colab-bob").is_file(), "普通用户批量清理不得影响他人项目")
+
+        # 管理员可清理任意项目的已结束临时主机（colab-bob）
+        code, body = self._req("/api/ephemeral/cleanup", {"host_id": "colab-bob"}, token=self.boss_tok)
+        self.assertEqual(code, 200)
+        self.assertFalse(EP._file("colab-bob").is_file())
+
+        # 5. 超时误结转后中途被清理，同一任务随后恢复并正常结束：usage.jsonl 应修正为 rc="0"（不永久残留 rc="-1"）
+        t_rec = time.time() - 500.0
+        EP.push(
+            _sample_payload(
+                host_id="colab-reconn", project="proj-a", instance_id="inst-rc1",
+                ttl_s=90, client_t=t_rec,
+                jobs=[{"id": "j_rec", "status": "running", "gpus": [0], "start_ts": t_rec - 100.0}],
+            ),
+            who="amy", t=t_rec,
+        )
+        EP.tick(t_rec + 200.0)
+        rows_before = ST.load_rows(ST.usage_file("colab-reconn"))
+        self.assertEqual(len(rows_before), 1)
+        self.assertEqual(rows_before[0]["rc"], "-1")
+        code, _ = self._req("/api/ephemeral/cleanup", {"host_id": "colab-reconn"}, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertFalse(EP._file("colab-reconn").is_file())
+        # 5a. 不同项目或不同实例复用同名 host_id，绝不得误删 proj-a 保留的超时记录
+        EP.push(
+            _sample_payload(
+                host_id="colab-reconn", project="proj-b", instance_id="inst-other",
+                ttl_s=90, client_t=t_rec + 220.0, closing=True,
+                jobs=[{"id": "j_rec", "status": "running", "gpus": [0], "start_ts": t_rec - 100.0}],
+            ),
+            who="bob", t=t_rec + 220.0,
+        )
+        self.assertEqual(self._req("/api/ephemeral/cleanup", {"host_id": "colab-reconn"}, token=self.bob_tok)[0], 200)
+        rows_other = ST.load_rows(ST.usage_file("colab-reconn"))
+        self.assertEqual(len(rows_other), 1)
+        self.assertEqual(rows_other[0]["p"], "proj-a")
+        self.assertEqual(rows_other[0]["rc"], "-1")
+        # 5b. 同一项目同一实例恢复并完成上报，应精准撤销超时误结转行并记为 done/0
+        t_done = t_rec + 260.0
+        done_body = _sample_payload(
+            host_id="colab-reconn", project="proj-a", instance_id="inst-rc1",
+            ttl_s=90, client_t=t_done, closing=True,
+            jobs=[{"id": "j_rec", "status": "done", "gpus": [0], "start_ts": t_rec - 100.0, "end_ts": t_done, "rc": 0}],
+        )
+        done_body["released"] = True
+        EP.push(done_body, who="amy", t=t_done)
+        rows_after = ST.load_rows(ST.usage_file("colab-reconn"))
+        self.assertEqual(len(rows_after), 1)
+        self.assertEqual(rows_after[0]["rc"], "0")
+
 
 class EphemeralGpuMetricsTest(unittest.TestCase):
     """#365 临时主机 GPU 滑窗利用率、运行期均值/峰值、finish 冻结、离线只读曲线与 cgroup 限额回归测试。"""

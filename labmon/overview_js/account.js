@@ -277,6 +277,7 @@ function myColabSec(M) {
   const C = M.colab || {}, on = !!C.enabled, now = D.generated || Date.now() / 1000;
   const base = new URL(".", location.href).href.replace(/\/$/, "");
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
+  const endedEphs = (D.hosts || []).filter(h => h.ephemeral && !h.worker_up);
   const myProjs = M.admin ? (D.projects || []).map(p => p.id) : (M.own || []);
   const selProj = (ACC.colabProj && myProjs.includes(ACC.colabProj)) ? ACC.colabProj : (myProjs[0] || "");
   const projArg = selProj || "<项目ID>";
@@ -304,10 +305,24 @@ function myColabSec(M) {
           <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephStopPop(h, "me")}</div></div>`;
       }).join("")}</div>`
     : `<div class="sm mut">当前没有在线的 Colab 实例。</div>`;
+  const endedSec = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding-top:8px">
+    <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">已结束的临时实例</b><span class="sm mut">${endedEphs.length} 台</span>${ephCleanAllPop(endedEphs, "me")}</div>
+    ${EPH_CLEAN_MSG?.where === "me" ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
+    ${EPH_CLEAN_ERR?.where === "me" ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
+    <div class="ulist">${endedEphs.map(h => {
+      const st = ephemeralState(h), up = ephemeralUptime(h, now);
+      const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "";
+      const note = h.released ? (h.release_reason || "已正常释放") : (h.health?.why || h.error || "已离线");
+      return `<div class="urow sm-row" style="${h.released ? "opacity:.82" : ""}"><div class="u">${icon("cloud")}<div class="t">
+        <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)} <span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>${projHtml ? ` <span class="sm mut">· ${projHtml}</span>` : ""}
+        <div class="sm mut" ${tip(up.tip)}>${up.html} · ${esc(note)}</div></div></div>
+        <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephCleanPop(h, "me", "清理")}</div></div>`;
+    }).join("")}</div></div>` : "";
   const projSel = myProjs.length
     ? `<label class="sm" style="display:inline-flex;align-items:center;gap:6px">项目<select class="ain sm-sel" data-colabproj aria-label="选择 Colab 接入项目">${myProjs.map(p => `<option value="${esc(p)}"${p === selProj ? " selected" : ""}>${esc(p)}</option>`).join("")}</select></label>`
     : "";
-  return `<section class="card"><details class="dfold">
+  const myColabOpen = !!(ST.get("cardOpen", {}).myColab || ((POP?.k === "eph-clean" || POP?.k === "eph-stop") && String(POP?.id || "").endsWith(":me")));
+  return `<section class="card"><details class="dfold" data-fold="myColab"${myColabOpen ? " open" : ""}>
     <summary class="row wrap" style="gap:8px;align-items:center"><b>我的 Colab</b><span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(sumParts.join(" · "))}</span><span class="sm mut">仅本人可见 · 用于接入个人 Google Colab 无头跑任务并在总览按需查看 CU 额度，不用可忽略</span></summary>
     <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
       <div class="row wrap" style="gap:8px;align-items:center">
@@ -325,6 +340,7 @@ function myColabSec(M) {
         <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">本人在线 Colab 实例</b><span class="sm mut">${liveColabs.length} 台在线</span></div>
         ${instList}
       </div>
+      ${endedSec}
       <div style="border-top:1px solid var(--line);padding-top:8px">
         <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">google-colab-cli 无头接入</b>${projSel}<a class="btn mini-btn" href="api/client/ephemeral.py" download="labmon_ephemeral.py">下载 labmon_ephemeral.py</a></div>
         <div class="account-command"><code tabindex="0" aria-label="Colab 启动命令" style="white-space:pre-wrap">${esc(cliCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(cliCmd)}">复制命令</button></div>
