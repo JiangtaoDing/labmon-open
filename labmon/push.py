@@ -9,24 +9,375 @@ import json
 import re
 import secrets
 import subprocess
+import time
 import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 TIMEOUT_S = 10
 KINDS = {"bark": "Bark", "ntfy": "ntfy"}
 _SERVERS = {"bark": "https://api.day.app", "ntfy": "https://ntfy.sh"}
 _CIPHERS = {16: "aes-128-cbc", 24: "aes-192-cbc", 32: "aes-256-cbc"}
-# 推送事件类别唯一实现（#352）：按真实存在的 service.notify 调用点归类，(id, 名称, 说明, 仅管理员可见)
+# 推送事件类别唯一实现（#352、#370）：按真实存在的 service.notify / 主动推送调用点归类，(id, 名称, 说明, 仅管理员可见)
 EVENT_CATS: tuple[tuple[str, str, str, bool], ...] = (
     ("project_alert", "项目异常与告警", "项目任务、磁盘、等待会话等给用户的告警", False),
     ("host_lease", "主机掉线与租期", "可用主机与本人服务器的掉线、恢复、租期到期及保卡提醒", False),
+    ("session_action", "实验会话请求操作", "实验会话遇到必须人工操作或拍板的阻塞事项时主动发起的推送", False),
     ("fleet_ops", "组内运维与平台操作", "续租、开关机、换节点、开机、借用与共享盘告警", True),
     ("service", "看板服务与主备", "看板宿主机体检与主备服务租约切换", True),
 )
 EVENT_CAT_IDS: frozenset[str] = frozenset(c[0] for c in EVENT_CATS)
+
+SESSION_DEFAULT_TZ = "Asia/Shanghai"
+SESSION_MAX_WINDOWS = 8
+_SESSION_KEYS = frozenset(("projects", "tz", "cn_holidays", "windows"))
+_WINDOW_KEYS = frozenset(("days", "start", "end"))
+_HHMM_RE = re.compile(r"^(\d{2}):(\d{2})$")
+_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_CN_TZ_FALLBACK = timezone(timedelta(hours=8))
+
+# 内置 2026–2027 年中国法定节假日与调休补班精简表（纯标准库，#370；可用 ~/.config/labmon/cn_holidays.toml 覆盖或续年）
+_CN_HOLIDAYS_RAW: dict[int, dict[str, tuple[str, ...]]] = {
+    2026: {
+        "holidays": (
+            "2026-01-01..2026-01-03",  # 元旦
+            "2026-02-15..2026-02-23",  # 春节
+            "2026-04-04..2026-04-06",  # 清明节
+            "2026-05-01..2026-05-05",  # 劳动节
+            "2026-06-19..2026-06-21",  # 端午节
+            "2026-09-25..2026-09-27",  # 中秋节
+            "2026-10-01..2026-10-07",  # 国庆节
+        ),
+        "workdays": (
+            "2026-01-04",
+            "2026-02-14",
+            "2026-02-28",
+            "2026-05-09",
+            "2026-09-20",
+            "2026-10-10",
+        ),
+    },
+    2027: {
+        "holidays": (
+            "2027-01-01..2027-01-03",  # 元旦（国办发明电〔2026〕10号）
+            "2027-02-05..2027-02-13",  # 春节
+            "2027-04-03..2027-04-05",  # 清明节
+            "2027-05-01..2027-05-05",  # 劳动节
+            "2027-06-09",              # 端午节
+            "2027-09-15",              # 中秋节
+            "2027-10-01..2027-10-07",  # 国庆节
+        ),
+        "workdays": (
+            "2027-01-31",
+            "2027-02-14",
+            "2027-05-08",
+            "2027-09-26",
+            "2027-10-09",
+        ),
+    },
+}
+
+
+def _parse_iso_date(s: str) -> date:
+    m = _DATE_RE.fullmatch(s.strip())
+    if not m:
+        raise ValueError(f"日期格式不对（要 YYYY-MM-DD）：{s!r}")
+    return date(int(m[1]), int(m[2]), int(m[3]))
+
+
+def _expand_dates(items, year: int | None = None) -> frozenset[str]:
+    """展开单日 YYYY-MM-DD 或区间 YYYY-MM-DD..YYYY-MM-DD 为标准日期集合。"""
+    if not isinstance(items, (list, tuple)):
+        raise ValueError("节假日/调休日期列表要是数组")
+    out: set[str] = set()
+    for raw in items:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"日期项要是字符串：{raw!r}")
+        s = raw.strip()
+        if ".." in s:
+            a, b = s.split("..", 1)
+            d0, d1 = _parse_iso_date(a), _parse_iso_date(b)
+            if d1 < d0:
+                raise ValueError(f"日期区间起止倒置：{s}")
+            cur = d0
+            while cur <= d1:
+                if year is not None and cur.year != year:
+                    raise ValueError(f"日期 {cur.isoformat()} 不属于 [{year}]")
+                out.add(cur.isoformat())
+                cur += timedelta(days=1)
+        else:
+            d = _parse_iso_date(s)
+            if year is not None and d.year != year:
+                raise ValueError(f"日期 {d.isoformat()} 不属于 [{year}]")
+            out.add(d.isoformat())
+    return frozenset(out)
+
+
+CN_HOLIDAYS_BUILTIN: dict[int, dict[str, frozenset[str]]] = {
+    y: {"holidays": _expand_dates(v["holidays"], y), "workdays": _expand_dates(v["workdays"], y)}
+    for y, v in _CN_HOLIDAYS_RAW.items()
+}
+
+
+def load_cn_holidays(path: Path | None = None) -> tuple[dict[int, dict[str, frozenset[str]]], set[int], str | None]:
+    """加载内置 2026–2027 中国法定节假日与调休表，并合并可选本地 cn_holidays.toml 覆写。
+    覆写文件不存在时返回内置表；损坏时平滑回退内置表并在第三项返回告警原因。"""
+    table = {y: dict(v) for y, v in CN_HOLIDAYS_BUILTIN.items()}
+    if path is None or not path.exists():
+        return table, set(), None
+    try:
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+        if not isinstance(raw, dict):
+            raise ValueError("顶层要是 TOML 表")
+        ov_years: set[int] = set()
+        for k, sec in raw.items():
+            if not isinstance(k, str) or not re.fullmatch(r"\d{4}", k) or not isinstance(sec, dict):
+                raise ValueError(f"年份节 [{k}] 格式不对（应为 4 位年份如 [2027]）")
+            y = int(k)
+            bad = set(sec) - {"holidays", "workdays"}
+            if bad:
+                raise ValueError(f"[{k}] 包含未知键：{', '.join(sorted(bad))}")
+            hols = _expand_dates(sec.get("holidays") or [], y)
+            wds = _expand_dates(sec.get("workdays") or [], y)
+            if hols & wds:
+                raise ValueError(f"[{k}] 存在同时列在 holidays 与 workdays 的日期")
+            table[y] = {"holidays": hols, "workdays": wds}
+            ov_years.add(y)
+        return table, ov_years, None
+    except (OSError, tomllib.TOMLDecodeError, ValueError) as e:
+        return {y: dict(v) for y, v in CN_HOLIDAYS_BUILTIN.items()}, set(), str(e)
+
+
+def _tzinfo(tz: str) -> tzinfo:
+    if not isinstance(tz, str) or not tz.strip():
+        raise ConfError("时区 tz 要是非空字符串")
+    name = tz.strip()
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        if name == SESSION_DEFAULT_TZ:
+            return _CN_TZ_FALLBACK
+        raise ConfError(f"不认识的时区：{name}") from None
+    except ValueError:
+        raise ConfError(f"不认识的时区：{name}") from None
+
+
+def _hhmm_to_min(val, label: str, *, allow_24: bool = False, src: str = "推送配置") -> tuple[str, int]:
+    if not isinstance(val, str):
+        raise ConfError(f"{src} 的 {label} 要是 HH:MM 字符串")
+    s = val.strip()
+    m = _HHMM_RE.fullmatch(s)
+    if not m:
+        raise ConfError(f"{src} 的 {label} 格式不对（应为 HH:MM）：{s!r}")
+    hh, mm = int(m[1]), int(m[2])
+    if allow_24 and hh == 24 and mm == 0:
+        return "24:00", 1440
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ConfError(f"{src} 的 {label} 超出范围：{s!r}")
+    return f"{hh:02d}:{mm:02d}", hh * 60 + mm
+
+
+def default_session() -> dict:
+    """实验会话主动推送默认规则（默认关闭：projects 为空）。"""
+    return {"projects": [], "tz": SESSION_DEFAULT_TZ, "cn_holidays": True, "windows": []}
+
+
+def parse_session(val, src: str = "推送配置") -> dict | None:
+    """校验并归一化 [session] 节；未提供返回 None（不写入配置文件，向后兼容）。"""
+    if val is None:
+        return None
+    if not isinstance(val, dict):
+        raise ConfError(f"{src} 的 [session] 要是一节")
+    bad = set(val) - _SESSION_KEYS
+    if bad:
+        raise ConfError(f"{src} 的 [session] 包含未知键：{', '.join(sorted(bad))}")
+    raw_projs = val.get("projects")
+    if raw_projs is None:
+        projects: list[str] = []
+    elif not isinstance(raw_projs, list) or not all(isinstance(x, str) for x in raw_projs):
+        raise ConfError(f"{src} 的 [session].projects 要是字符串列表")
+    else:
+        seen_p: list[str] = []
+        for x in raw_projs:
+            px = x.strip()
+            if not px or len(px) > 64:
+                raise ConfError(f"{src} 的 [session].projects 项不能为空且不超过 64 字符")
+            if px not in seen_p:
+                seen_p.append(px)
+        projects = ["*"] if "*" in seen_p else seen_p
+    tz_raw = val.get("tz", SESSION_DEFAULT_TZ)
+    tz = SESSION_DEFAULT_TZ if tz_raw in (None, "") else str(tz_raw).strip()
+    _tzinfo(tz)
+    cn_hol = val.get("cn_holidays", True)
+    if not isinstance(cn_hol, bool):
+        raise ConfError(f"{src} 的 [session].cn_holidays 要是布尔值")
+    raw_wins = val.get("windows")
+    if raw_wins is None:
+        windows: list[dict] = []
+    elif not isinstance(raw_wins, list):
+        raise ConfError(f"{src} 的 [session].windows 要是列表")
+    elif len(raw_wins) > SESSION_MAX_WINDOWS:
+        raise ConfError(f"{src} 的 [session].windows 最多配置 {SESSION_MAX_WINDOWS} 条时段")
+    else:
+        windows = []
+        for idx, w in enumerate(raw_wins, 1):
+            if not isinstance(w, dict):
+                raise ConfError(f"{src} 的第 {idx} 条时段要是对象")
+            wbad = set(w) - _WINDOW_KEYS
+            if wbad:
+                raise ConfError(f"{src} 的第 {idx} 条时段包含未知键：{', '.join(sorted(wbad))}")
+            days = w.get("days")
+            if not isinstance(days, list) or not days or not all(isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= 7 for x in days):
+                raise ConfError(f"{src} 的第 {idx} 条时段 days 要是 1–7 的非空整数列表")
+            s_str, s_min = _hhmm_to_min(w.get("start"), f"第 {idx} 条时段 start", allow_24=False, src=src)
+            e_str, e_min = _hhmm_to_min(w.get("end"), f"第 {idx} 条时段 end", allow_24=True, src=src)
+            if s_min == e_min:
+                raise ConfError(f"{src} 的第 {idx} 条时段起止时间不能相同（全天请填 00:00 到 24:00）")
+            windows.append({"days": sorted(set(days)), "start": s_str, "end": e_str})
+    return {"projects": projects, "tz": tz, "cn_holidays": cn_hol, "windows": windows}
+
+
+def cn_day_kind(d: date, *, cn_holidays: bool, table: dict[int, dict[str, frozenset[str]]]) -> str:
+    """判定某自然日的类型：holiday（法定节假日）/ workday_makeup（调休补班日）/ weekday / weekend。
+    未启用节假日或年份超出表范围时平滑退化为普通星期。"""
+    if cn_holidays and d.year in table:
+        iso = d.isoformat()
+        if iso in table[d.year]["holidays"]:
+            return "holiday"
+        if iso in table[d.year]["workdays"]:
+            return "workday_makeup"
+    return "weekday" if d.isoweekday() <= 5 else "weekend"
+
+
+def _day_matches_window(day_kind: str, d: date, days: list[int]) -> bool:
+    """日类型是否命中窗口的星期列表：调休补班日按工作日匹配（不命中纯周末窗口），法定节假日由上层全天放行。"""
+    if day_kind == "holiday":
+        return False
+    if day_kind == "workday_makeup":
+        return any(x <= 5 for x in days)
+    return d.isoweekday() in days
+
+
+def _holiday_status(year: int, table: dict[int, dict[str, frozenset[str]]], ov_years: set[int], err_msg: str | None) -> dict:
+    years = sorted(table)
+    covered = year in table
+    warning = None
+    if not covered:
+        warning = f"{year} 年中国法定节假日表尚未配置，当前已平滑退化为普通星期判断（可在 ~/.config/labmon/cn_holidays.toml 补充）"
+    elif err_msg:
+        warning = f"本地节假日覆写表读取失败，已回退内置表：{err_msg}"
+    return {
+        "year": year,
+        "covered": covered,
+        "years": years,
+        "max_year": years[-1] if years else None,
+        "source": "override" if year in ov_years else ("builtin" if covered else "expired"),
+        "expired": not covered,
+        "warning": warning,
+    }
+
+
+def holiday_table_status(now: float | None = None, *, tz: str = SESSION_DEFAULT_TZ, holiday_file: Path | None = None) -> dict:
+    """返回当前年份的中国法定节假日表覆盖状态，超期时给出温和退化提示。"""
+    t = time.time() if now is None else now
+    tzobj = _tzinfo(tz)
+    y = datetime.fromtimestamp(t, tz=tzobj).year
+    table, ov_years, err_msg = load_cn_holidays(holiday_file)
+    return _holiday_status(y, table, ov_years, err_msg)
+
+
+def _day_segments(d: date, windows: list[dict], *, cn_holidays: bool, table: dict[int, dict[str, frozenset[str]]]) -> list[tuple[int, int]]:
+    """计算自然日 d 上所有允许推送的分钟区间 [start, end)（0..1440），跨午夜次日段按前一天日类型。"""
+    dk = cn_day_kind(d, cn_holidays=cn_holidays, table=table)
+    if dk == "holiday":
+        return [(0, 1440)]
+    prev_d = d - timedelta(days=1)
+    prev_dk = cn_day_kind(prev_d, cn_holidays=cn_holidays, table=table)
+    segs: list[tuple[int, int]] = []
+    for w in windows:
+        _, s_min = _hhmm_to_min(w["start"], "start")
+        _, e_min = _hhmm_to_min(w["end"], "end", allow_24=True)
+        if s_min < e_min:
+            if _day_matches_window(dk, d, w["days"]):
+                segs.append((s_min, e_min))
+        else:
+            if _day_matches_window(dk, d, w["days"]):
+                segs.append((s_min, 1440))
+            if e_min > 0 and _day_matches_window(prev_dk, prev_d, w["days"]):
+                segs.append((0, e_min))
+    return sorted(segs)
+
+
+def _next_window(dt: datetime, windows: list[dict], *, cn_holidays: bool, table: dict[int, dict[str, frozenset[str]]]) -> tuple[float | None, str | None]:
+    """从 dt 之后向前扫描最多 14 天，找到最早的下一个允许窗口起始时刻。"""
+    cur_min = dt.hour * 60 + dt.minute
+    base_d = dt.date()
+    for offset in range(0, 15):
+        d = base_d + timedelta(days=offset)
+        segs = _day_segments(d, windows, cn_holidays=cn_holidays, table=table)
+        cands = [s for s, e in segs if (s > cur_min if offset == 0 else True) and s < e and s < 1440]
+        if cands:
+            m = min(cands)
+            nxt = datetime(d.year, d.month, d.day, m // 60, m % 60, tzinfo=dt.tzinfo)
+            if offset == 0:
+                label = f"今日 {m // 60:02d}:{m % 60:02d}"
+            elif offset == 1:
+                label = f"明日 {m // 60:02d}:{m % 60:02d}"
+            else:
+                label = f"{d.month:02d}-{d.day:02d} {m // 60:02d}:{m % 60:02d}"
+            return nxt.timestamp(), label
+    return None, None
+
+
+def allow_session(conf: dict | None, project: str | None = None, now: float | None = None, *, holiday_file: Path | None = None) -> dict:
+    """实验会话主动推送唯一判定函数（#370）：统一处理通道、session_action 类别、项目白名单、跨午夜时段与中国法定节假日/调休。
+    project=None 时仅校验全局开关与当前时段（供 push_view 实时状态条复用）。"""
+    t = time.time() if now is None else now
+    sess = conf.get("session") if (conf and conf.get("session") is not None) else default_session()
+    tz = sess.get("tz") or SESSION_DEFAULT_TZ
+    tzobj = _tzinfo(tz)
+    dt = datetime.fromtimestamp(t, tz=tzobj)
+    table, ov_years, err_msg = load_cn_holidays(holiday_file)
+    hol_status = _holiday_status(dt.year, table, ov_years, err_msg)
+    cn_hol = bool(sess.get("cn_holidays", True))
+    day_kind = cn_day_kind(dt.date(), cn_holidays=cn_hol, table=table)
+
+    def _res(allowed: bool, code: str, reason: str, nxt: float | None = None, nxt_text: str | None = None) -> dict:
+        return {
+            "allowed": allowed,
+            "code": code,
+            "reason": reason,
+            "next_window": nxt,
+            "next_window_text": nxt_text,
+            "day_kind": day_kind,
+            "holiday_status": hol_status,
+        }
+
+    if not conf:
+        return _res(False, "no_push", "接收账号未配置个人推送通道")
+    if not enabled(conf, "session_action"):
+        return _res(False, "muted", "已关闭「实验会话请求操作」推送类别")
+    projs = sess.get("projects") or []
+    if not projs:
+        return _res(False, "disabled", "实验会话主动推送默认关闭（可在「我的账号 → 推送」开启）")
+    if project is not None and "*" not in projs and project not in projs:
+        return _res(False, "project_not_allowed", f"项目 {project} 不在实验会话推送白名单中")
+    if day_kind == "holiday":
+        return _res(True, "ok", "今日为中国法定节假日（全天允许）")
+    windows = sess.get("windows") or []
+    cur_min = dt.hour * 60 + dt.minute
+    segs = _day_segments(dt.date(), windows, cn_holidays=cn_hol, table=table)
+    if any(s <= cur_min < e for s, e in segs):
+        return _res(True, "ok", "命中当前允许推送时段")
+    nxt, nxt_text = _next_window(dt, windows, cn_holidays=cn_hol, table=table)
+    if not windows and not cn_hol:
+        return _res(False, "outside_window", "未配置任何允许推送时段")
+    return _res(False, "outside_window", "当前不在允许推送时段内" + (f"（下次窗口：{nxt_text}）" if nxt_text else ""), nxt, nxt_text)
 
 
 def event_cats(*, admin: bool = False) -> list[dict]:
@@ -101,6 +452,8 @@ def parse(d: dict, src: str = "推送配置") -> dict | None:
             raise ConfError(f"{src} 的 [ntfy] token 要是字符串")
         out["token"] = tok
     out["mute"] = parse_mute(d.get("mute"), src)
+    if "session" in d and d.get("session") is not None:
+        out["session"] = parse_session(d.get("session"), src)
     return out
 
 
@@ -108,8 +461,20 @@ def dump(conf: dict) -> str:
     """parse 的结果写回成 notify.toml 的写法（页面上填的存成每人一份，#167）；字符串照 JSON 转义写（TOML 的基本字符串认同样的转义）。"""
     mute = parse_mute(conf.get("mute"), "推送配置")
     head = f"push = {json.dumps(conf['push'])}\n" + (f"mute = {json.dumps(mute, ensure_ascii=False)}\n" if mute else "")
-    sec = {k: v for k, v in conf.items() if k not in ("push", "personal", "mute") and v}
-    return f"{head}\n[{conf['push']}]\n" + "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in sec.items())
+    sec = {k: v for k, v in conf.items() if k not in ("push", "personal", "mute", "session") and v}
+    body = f"{head}\n[{conf['push']}]\n" + "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in sec.items())
+    if conf.get("session") is not None:
+        sess = parse_session(conf["session"], "推送配置")
+        body += (f"\n[session]\n"
+                 f"projects = {json.dumps(sess['projects'], ensure_ascii=False)}\n"
+                 f"tz = {json.dumps(sess['tz'], ensure_ascii=False)}\n"
+                 f"cn_holidays = {'true' if sess['cn_holidays'] else 'false'}\n")
+        for w in sess["windows"]:
+            body += (f"\n[[session.windows]]\n"
+                     f"days = {json.dumps(w['days'])}\n"
+                     f"start = {json.dumps(w['start'])}\n"
+                     f"end = {json.dumps(w['end'])}\n")
+    return body
 
 
 def identity(conf: dict) -> tuple:

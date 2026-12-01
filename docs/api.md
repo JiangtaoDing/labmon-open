@@ -117,6 +117,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/queue/ls`（受控队列查看，#304） | `read`；`own="queue"`：必传 `project`，普通用户仅可查本人项目与有权使用的主机/共有池，备用看板回 409 `standby` |
 | `POST /api/queue/(add\|rm\|move\|par\|new\|kill)`（受控队列原子增删挪行、调并行数、新建登记与终止运行中任务，#304、#336、#340） | `project`；`own="queue"`，仅主服务可写，单请求 ≤ 256 KiB；强制核 `users.need_project`、`users.need_host`/池成员、目标登记/运行实例归属 `project` 与共有池可选 `user_root_prefix` 目录围栏，每次写入记入 `queue_edit` / `kill` 审计日志 |
 | `POST /api/wait`、`/api/project/<id>/check`、`/api/project/init`、`/api/worker/(add\|rm\|status\|fit\|clean\|reset-hist)`、`/api/override/(pause\|resume)`（[命令行](#命令行162)） | `project`；普通用户只改自己下的暂停，项目级的与带 `--host` 的同一条（`users.need_pause`，#16、#27）；`worker/clean` 普通用户必须指定本人名下 `--project`；`worker/reset-hist` 必传 `project`（`users.need_project` 校验）且至少传 `tag` 或 `name`（#300） |
+| `POST /api/notify/send`（实验会话主动推送，#370） | `project`；`own="body"`：核 `users.need_project` 与项目已登记，仅主服务可发（`lease.need`，备用回 409），单请求 ≤ 16 KiB；普通用户项目推给项目主人，管理员项目推给触发者本人（不群发全体管理员）；受白名单、时段、中国节假日与 10 分钟冷却 + 24h 30/100 条限流约束 |
 | `POST /api/hosts/external`、`PUT /api/hosts/external/<id>`、`DELETE /api/hosts/external/<id>`、`POST /api/hosts/external/<id>/(test\|key)`（外部主机双入口，#114） | `project`；管理员按 `users.can_ops`（内网或已开公网平台操作，命令行需 `admin` 令牌）；普通用户仅可自助增删改测本人名下私有外部机（上限 `USER_EXT_HOSTS = 3` 台，强制 `standalone=true`、`share="private"`、`ssh_key="managed"`，禁 `ssh=""`、回环/链路本地与组内机冲突，`users.need_external_host`） |
 | `POST /api/worker/(stop\|limit)`、`/api/override/(drain\|undrain)` | `admin`，只给管理员 |
 | `POST /api/borrow`、`/api/host/(return\|restore)` | `admin`，只给管理员；公网须开启账号许可 |
@@ -157,7 +158,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/login {"name", "password"}` | 种会话 Cookie，`{"name", "msg"}` |
 | `POST /api/setup {"name", "code", "password"}` | 用设置码设口令并登录，同上 |
 | `POST /api/logout` | 删掉这个会话、清 Cookie |
-| `GET /api/me` | `{"name", "role", "role_name", "scopes", "via", "entry", "entry_name", "admin", "ops", "write", "account", "fleet_person"（本账号绑定的组内人员名，#211）, "commit"（在跑的代码是哪个提交，#164）, "started"（服务启动时刻）}`；普通用户另有 `own`（项目 id）、`hosts`（获准使用的主机 id）、`pools`（所属有主机共有池的入口列表，如 `["pool"]` 或 `["pool:a100"]`）与 `pool_member`（是否为算力池成员）；浏览器会话另有 `sessions`、`tokens`、`token_scopes`、`scope_info`、`push`（打码的推送摘要，含当前静音类别 `mute` 与按角色过滤的可选类别元数据 `cats`，#352） |
+| `GET /api/me` | `{"name", "role", "role_name", "scopes", "via", "entry", "entry_name", "admin", "ops", "write", "account", "fleet_person"（本账号绑定的组内人员名，#211）, "commit"（在跑的代码是哪个提交，#164）, "started"（服务启动时刻）}`；普通用户另有 `own`（项目 id）、`hosts`（获准使用的主机 id）、`pools`（所属有主机共有池的入口列表，如 `["pool"]` 或 `["pool:a100"]`）与 `pool_member`（是否为算力池成员）；浏览器会话另有 `sessions`、`tokens`、`token_scopes`、`scope_info`、`push`（打码的推送摘要，含当前静音类别 `mute`、按角色过滤的可选类别元数据 `cats`、实验会话主动推送规则 `session` 与实时命中/节假日状态 `session_status`，#352、#370） |
 | `POST /api/password {"old", "new"}` | 改口令：别的浏览器都要重新登录，这个不用；令牌不受影响 |
 | `POST /api/tokens/add {"name", "scopes": [...]}` | `{"token"（原文，只这一次）, "id", "name", "scopes", "until", "msg", "commit"}` |
 | `POST /api/revoke {"id"}` | 吊销自己的一个会话或令牌（`id` 是列表里给的前 12 位） |
@@ -172,8 +173,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/pools/save {"id", "label"?, "hosts": [...], "members": [...], "exclusive": bool, "user_root_prefix"?: str\|null, "create": bool}` | 新建或编辑 `hosts.toml` 的 `[pools.<id>]`（仅内网管理员、`admin=True, lan=True`，过服务租约 `lease.need`，备用机回 409）；复用 `config.pools` 强校验（含 `user_root_prefix` 绝对路径校验与同 `worker_home` 提示）、核对成员账号存在并拦截仍有未完成清单时的跨 `worker_home` 切域，成功后若有实际变动则按权限隔离经 `records.tell(project, "pool", …)` 通知该池成员与管理员名下未归档项目（绝不向非成员普通用户项目泄露），唤醒全局采集并记 `config` 事件，回 `{"pool", "changed", "msg"}`（#240、#249、#330） |
 | `POST /api/pools/remove {"id", "force"?: bool}` | 删除 `hosts.toml` 的 `[pools.<id>]`（仅内网管理员、`admin=True, lan=True`，备用机回 409）；仍有待放或已落机清单时默认拒绝（409），`force=true` 可移除段落而不中断在跑任务（残留待放清单仍可经 `labmon worker rm pool:<id> ROOT JOBS` 按快照共享域撤回），成功后经 `records.tell(project, "pool", …)` 仅通知原池成员或管理员名下未归档项目，唤醒全局采集并记 `config` 事件，回 `{"msg"}`（#240、#249） |
 | `POST /project/owner {"project", "owner"}` | 换项目主人；`owner` 为空时归管理员 |
-| `POST /api/push {"push"?, "bark" 或 "ntfy"?, "mute"?, "keep_credentials"?}` | 保存自己的推送，回 `{msg, push}`；显式传 `push` 为空时移除。Bark 段填 `key`，可选 `server`、`encrypt_key`；ntfy 段填 `topic`，可选 `server`、`token`；可选顶层 `mute`（关闭的推送类别 id 列表，缺省全开，#352）；仅传 `{"mute": [...]}` 或同渠道带 `keep_credentials: true` 时保留已保存的密钥原文、只更新偏好或新填字段，全程绝不回传密钥原文；服务地址限于渠道的官方地址或管理员在 `notify.toml` 配置的同渠道地址 |
-| `POST /api/push/test {}` | 用自己的推送配置试发一条（不受 `mute` 开关过滤影响），回 `{msg}` |
+| `POST /api/push {"push"?, "bark" 或 "ntfy"?, "mute"?, "session"?, "keep_credentials"?}` | 保存自己的推送，回 `{msg, push}`；显式传 `push` 为空时移除。Bark 段填 `key`，可选 `server`、`encrypt_key`；ntfy 段填 `topic`，可选 `server`、`token`；可选顶层 `mute`（关闭的推送类别 id 列表，含 `session_action`，缺省全开，#352）与 `session`（实验会话主动推送白名单与时段规则 `{projects, tz, cn_holidays, windows}`，默认关闭 `projects = []`，#370）；仅传 `{"mute": [...]}`、`{"session": {...}}` 或同渠道带 `keep_credentials: true` 时保留已保存的密钥原文、只更新对应字段；重设通道/密钥未显式传 `session` 时自动保留原 `[session]` 规则，全程绝不回传密钥原文；服务地址限于渠道的官方地址或管理员在 `notify.toml` 配置的同渠道地址 |
+| `POST /api/push/test {}` | 用自己的推送配置试发一条（不受 `mute` 开关与 `[session]` 时段限制），回 `{msg}` |
 
 ## 客户端分发
 
@@ -288,6 +289,7 @@ labmon url <项目 id>         # 看板上这个项目的链接（每个入口�
 | `POST /api/wait {"project", "jobs", "watch", "hold", "extra", "rid", "session", "wid", "take"}` | `{"new": {键: 文字}, "jobs": [{"name", "st", "text", "final"}], "watch", "done"}`（`waits.wait`） |
 | `POST /api/project/<id>/check {"text", "probe"?}` | `{"rc", "out"（默认紧凑校验摘要：几台主机、几条清单通过校验；`probe=true` / `--probe` 打印各主机完整探针规格 JSON）, "err", "after"（同步状态那行之后的几行）}`；配置不对 400。普通用户看到的 `out` 里，没开给他的主机只有一行“没开给你用”，不列连接信息与探针规格（#16、#200） |
 | `POST /api/project/init {"host", "name"}` | `{"rc", "out", "err"}`（`api.project_init`） |
+| `POST /api/notify/send {"project", "message", "title"?}` | `{"rc", "sent", "suppressed", "code", "reason"?, "next_window"?, "next_window_text"?, "to"?, "project", "out"?, "err"?}`（`service.send_session_push`，#370）：实验会话主动推送（CLI：`labmon notify send <消息> [--project <id>] [--title <标题>] [-c monitor.toml]`）；策略拦截（未配置/关闭/静音/项目不在白名单/不在允许时段）返回 HTTP 200、`rc = 0`、`suppressed = true` 且不消耗配额；命中同 `(接收账号, 项目)` 10 分钟冷却或 24 小时上限（普通 30 条、管理员 100 条）回 429；远端通道失败回 HTTP 200、`rc = 1`（不重试、不耗配额）；全量写入 `session_notify` 审计（不含密钥） |
 | `GET /api/queue/ls?project=&host=&jobs=&root=` | `{"ok", "project", "queues": [{"host", "root", "jobs", "project", "pool", "par", "rows": [{"name", "status", "line"}], "counts"}], "out"}`（`queuectl.ls_queues`，#304）：按共享域合并单条 SSH 读取已登记清单与状态 |
 | `POST /api/queue/add {"project", "host", "jobs", "lines", "root"?, "before"?}` | `{"ok", "host", "root", "jobs", "project", "added", "before", "total", "out"}`（`queuectl.add_jobs`）：复用 `worker/queue.py` 与 `worker/deps.py` 强校验（禁多行注入/空行/纯注释/非法名/共有池 `gang=`、禁重名返 409、禁成环返 400），远端 `.lock` 上 `flock` 原子替换并记 `queue_edit` 审计事件 |
 | `POST /api/queue/rm {"project", "host", "jobs", "names", "root"?}` | `{"ok", "host", "root", "jobs", "project", "removed", "remaining", "out"}`（`queuectl.rm_jobs`）：锁内实时核对 `current`，正在运行硬拒 409，原子移除并记审计事件 |

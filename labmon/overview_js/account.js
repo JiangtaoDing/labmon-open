@@ -1,6 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0};
+const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "") => `<span class="uav${cls}" aria-hidden="true">${esc(pabbr(n))}</span>`;
 function uaName(ua) {                                  // 会话的浏览器写成「Safari · macOS」，全文在悬停里
@@ -14,7 +14,7 @@ function accLeave(r) {
   const view = directory || r.kind === "me" ? location.hash : null;
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
-  ACC.show = ACC.msg = ACC.err = null;
+  ACC.show = ACC.msg = ACC.err = ACC.sess = null;
   if (POP?.k.startsWith("acc-")) popClose();
   if (!directory) delete ACC.at.users;
   if (r.kind !== "me") delete ACC.at.me;
@@ -203,7 +203,230 @@ function accItem(x, info, owner = "") {
 const PUSH_CATS_DEF = [
   {id: "project_alert", label: "项目异常与告警", desc: "项目任务、磁盘、等待会话等给用户的告警"},
   {id: "host_lease", label: "主机掉线与租期", desc: "可用主机与本人服务器的掉线、恢复、租期到期及保卡提醒"},
+  {id: "session_action", label: "实验会话请求操作", desc: "实验会话遇到必须人工操作或拍板的阻塞事项时主动发起的推送"},
 ];
+const SESS_DAYS = [[1, "一"], [2, "二"], [3, "三"], [4, "四"], [5, "五"], [6, "六"], [7, "日"]];
+const SESS_DAY_KIND = {holiday: "中国法定节假日", workday_makeup: "调休补班日", weekday: "工作日", weekend: "周末"};
+const SESS_PRESETS = {
+  offwork: {
+    label: "非工作时间（推荐）",
+    desc: "工作日 18:30–次日 09:00（含早间 00:00–09:00）+ 周末全天 + 中国法定节假日，补班日按工作日计",
+    cn_holidays: true,
+    windows: [
+      {days: [1, 2, 3, 4, 5], start: "00:00", end: "09:00"},
+      {days: [1, 2, 3, 4, 5], start: "18:30", end: "24:00"},
+      {days: [6, 7], start: "00:00", end: "24:00"},
+    ],
+  },
+  weekend: {
+    label: "仅周末与节假日",
+    desc: "仅周六日全天与中国法定节假日允许推送，调休补班日不推送",
+    cn_holidays: true,
+    windows: [{days: [6, 7], start: "00:00", end: "24:00"}],
+  },
+  always: {
+    label: "全天候",
+    desc: "每天 24 小时均允许（仍受项目白名单与冷却/24 小时上限约束）",
+    cn_holidays: true,
+    windows: [{days: [1, 2, 3, 4, 5, 6, 7], start: "00:00", end: "24:00"}],
+  },
+  custom: {
+    label: "自定义",
+    desc: "自由组合星期与起止时段（结束早于开始即跨午夜，次日凌晨按前一天日类型判定）",
+  },
+};
+const SESS_MAX_WIN = 8;
+const ME_PUSH_POLL_MS = 60000;
+function mePushRefreshIfDue(nowMs = Date.now()) {
+  if (!LIVE || !ME?.account || ACC.busy || ACC.load.me || POP) return false;
+  const r = route();
+  if (r.kind !== "me" || r.tab !== "push") return false;
+  const last = ACC.at.me || 0;
+  const nw = (ACC.me || ME)?.push?.session_status?.next_window;
+  const crossed = typeof nw === "number" && Number.isFinite(nw) && nowMs / 1000 >= nw && last / 1000 < nw;
+  if (!crossed && nowMs - last < ME_PUSH_POLL_MS) return false;
+  accLoad("me");
+  return true;
+}
+const cloneWins = ws => (ws || []).map(w => ({days: [...(w.days || [])].sort((a, b) => a - b), start: String(w.start || "00:00"), end: String(w.end || "24:00")}));
+function sessNorm(raw) {
+  const s = raw && typeof raw === "object" ? raw : {};
+  return {
+    projects: Array.isArray(s.projects) ? s.projects.map(String) : [],
+    tz: s.tz || "Asia/Shanghai",
+    cn_holidays: s.cn_holidays !== false,
+    windows: cloneWins(s.windows),
+  };
+}
+function sessEnsure(M) {
+  const norm = sessNorm((M.push || {}).session), src = JSON.stringify(norm);
+  if (ACC.sess && ACC.sess.src === src) return ACC.sess;
+  const ps = norm.projects, mode = !ps.length ? "off" : ps.includes("*") ? "all" : "pick";
+  ACC.sess = {src, mode, projects: new Set(mode === "pick" ? ps : []), tz: norm.tz, cn_holidays: norm.cn_holidays, windows: cloneWins(norm.windows)};
+  return ACC.sess;
+}
+function sessPresetOf(d) {
+  const sig = JSON.stringify({cn_holidays: !!d.cn_holidays, windows: cloneWins(d.windows)});
+  for (const k of ["offwork", "weekend", "always"]) {
+    const p = SESS_PRESETS[k];
+    if (sig === JSON.stringify({cn_holidays: p.cn_holidays, windows: cloneWins(p.windows)})) return k;
+  }
+  return "custom";
+}
+function sessPayload(d) {
+  const projects = d.mode === "off" ? [] : d.mode === "all" ? ["*"] : [...d.projects];
+  return {projects, tz: d.tz || "Asia/Shanghai", cn_holidays: !!d.cn_holidays, windows: cloneWins(d.windows)};
+}
+function sessValidate(d) {
+  if (d.mode === "pick" && !d.projects.size) return "选择「指定项目」时请至少勾选一个项目，或切回「关闭」";
+  if (d.mode !== "off") {
+    if (!d.windows.length && !d.cn_holidays) return "请至少添加一条允许时段，或开启「跟随中国法定节假日与调休」";
+    for (let i = 0; i < d.windows.length; i++) {
+      const w = d.windows[i];
+      if (!w.days.length) return `第 ${i + 1} 条时段请至少选一天`;
+      if (!/^\d{2}:\d{2}$/.test(w.start) || !/^\d{2}:\d{2}$/.test(w.end)) return `第 ${i + 1} 条时段的时间格式不对`;
+      if (w.start === w.end) return `第 ${i + 1} 条时段的起止时间不能相同（全天请勾选「全天」）`;
+    }
+  }
+  return null;
+}
+function sessAct(act, ds = {}) {
+  const M = ACC.me || ME;
+  if (!M) return;
+  const d = sessEnsure(M);
+  ACC.err = ACC.err?.k === "sess" ? null : ACC.err;
+  if (act === "mode") {
+    const prev = d.mode;
+    d.mode = ds.val || "off";
+    if (prev === "off" && d.mode !== "off" && !d.windows.length) {
+      d.cn_holidays = SESS_PRESETS.offwork.cn_holidays;
+      d.windows = cloneWins(SESS_PRESETS.offwork.windows);
+    }
+    return render(false);
+  }
+  if (act === "preset") {
+    const k = ds.val;
+    if (SESS_PRESETS[k]?.windows) {
+      d.cn_holidays = SESS_PRESETS[k].cn_holidays;
+      d.windows = cloneWins(SESS_PRESETS[k].windows);
+    } else if (k === "custom" && !d.windows.length) {
+      d.windows = [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}];
+    }
+    return render(false);
+  }
+  if (act === "day") {
+    const w = d.windows[+ds.idx], day = +ds.day;
+    if (!w || !day) return;
+    w.days = w.days.includes(day) ? w.days.filter(x => x !== day) : [...w.days, day].sort((a, b) => a - b);
+    return render(false);
+  }
+  if (act === "add-win") {
+    if (d.windows.length >= SESS_MAX_WIN) return;
+    d.windows.push({days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"});
+    return render(false);
+  }
+  if (act === "rm-win") {
+    d.windows.splice(+ds.idx, 1);
+    return render(false);
+  }
+  if (act === "save") {
+    if (!(M.push || {}).set) { ACC.err = {k: "sess", m: "请先在上方配置个人推送通道"}; return render(false); }
+    const err = sessValidate(d);
+    if (err) { ACC.err = {k: "sess", m: err}; return render(false); }
+    return accPost("push", {session: sessPayload(d)}, "sess", "me", () => { ACC.sess = null; });
+  }
+}
+function sessWinNote(w) {
+  const allDay = w.start === "00:00" && w.end === "24:00";
+  if (allDay) return "";
+  if (w.end === "24:00" || (w.end === "00:00" && w.start !== "00:00")) return '<span class="sm mut">至当日午夜 24:00</span>';
+  if (w.start > w.end) return `<span class="badge b-warn">跨午夜至次日 ${esc(w.end)}（按前一天日类型）</span>`;
+  if (w.start === w.end) return '<span class="badge b-bad">起止时间不能相同</span>';
+  return "";
+}
+function sessInput(el) {
+  const M = ACC.me || ME;
+  if (!M) return;
+  const d = sessEnsure(M), ds = el.dataset || {};
+  ACC.err = ACC.err?.k === "sess" ? null : ACC.err;
+  if ("sessproj" in ds) { el.checked ? d.projects.add(ds.sessproj) : d.projects.delete(ds.sessproj); return render(false); }
+  if ("sesshol" in ds) { d.cn_holidays = !!el.checked; return render(false); }
+  if ("sessall" in ds) {
+    const w = d.windows[+ds.sessall];
+    if (!w) return;
+    if (el.checked) { w.start = "00:00"; w.end = "24:00"; }
+    else { w.start = "18:30"; w.end = "09:00"; }
+    return render(false);
+  }
+  if ("sesstime" in ds) {
+    const [i, field] = ds.sesstime.split(":"), w = d.windows[+i];
+    if (!w || !["start", "end"].includes(field)) return;
+    const raw = el.value || (field === "start" ? "00:00" : "24:00");
+    w[field] = (field === "end" && raw === "00:00" && w.start !== "00:00") ? "24:00" : raw;
+    const noteEl = el.closest?.(".sess-win")?.querySelector?.(".sess-note");
+    if (noteEl) noteEl.innerHTML = sessWinNote(w);
+    return;
+  }
+}
+function sessionPushSec(M) {
+  const P = M.push || {}, st = P.session_status || {}, hs = st.holiday_status || {};
+  const d = sessEnsure(M), preset = sessPresetOf(d), dis = ACC.busy ? "disabled" : "";
+  const candProjs = [...new Set([...(M.admin ? (D.projects || []).map(p => p.id) : (M.own || [])), ...d.projects])];
+  const dirty = JSON.stringify(sessPayload(d)) !== d.src;
+  const statusBar = !P.set
+    ? `<div class="sess-bar"><span class="badge b-mute">未配置通道</span><span>请先在上方设置 Bark 或 ntfy 推送通道，再启用实验会话主动推送。</span></div>`
+    : `<div class="sess-bar"><span class="badge ${st.allowed ? "b-ok" : st.code === "muted" ? "b-warn" : "b-mute"}">${st.allowed ? "当前允许推送" : "当前拦截"}</span>
+        <span>${esc(st.reason || "默认关闭")}</span>
+        ${st.day_kind ? `<span class="badge b-mute">${esc(SESS_DAY_KIND[st.day_kind] || st.day_kind)}</span>` : ""}</div>`;
+  const holWarn = hs.warning && d.cn_holidays ? `<div class="sess-warn">${esc(hs.warning)}</div>` : "";
+  const modeBtns = [["off", "关闭"], ["all", "全部本人项目"], ["pick", "指定项目"]].map(([k, label]) =>
+    `<button type="button" role="radio" aria-checked="${d.mode === k}" class="${d.mode === k ? "on" : ""}" data-sess="mode" data-val="${k}" ${dis}>${label}</button>`).join("");
+  const projPick = d.mode === "pick" ? `<div class="rg-tos sess-projs">${candProjs.length ? candProjs.map(pid =>
+    `<label class="rg-to"><input type="checkbox" data-sessproj="${esc(pid)}"${d.projects.has(pid) ? " checked" : ""} ${dis}><span><b>${esc(pid)}</b>${D.projects?.find(p => p.id === pid)?.title ? ` <span class="sm mut">${esc(D.projects.find(p => p.id === pid).title)}</span>` : ""}</span></label>`).join("")
+    : `<div class="sm mut">当前没有可勾选的项目（先用 <code>labmon project push</code> 登记项目）。</div>`}</div>` : "";
+  const presetBtns = ["offwork", "weekend", "always", "custom"].map(k =>
+    `<button type="button" role="radio" aria-checked="${preset === k}" class="${preset === k ? "on" : ""}" data-sess="preset" data-val="${k}" ${dis}>${esc(SESS_PRESETS[k].label)}</button>`).join("");
+  const winRows = d.windows.map((w, i) => {
+    const allDay = w.start === "00:00" && w.end === "24:00";
+    const daysHtml = SESS_DAYS.map(([n, lb]) =>
+      `<button type="button" class="sess-day${w.days.includes(n) ? " on" : ""}" aria-pressed="${w.days.includes(n)}" data-sess="day" data-idx="${i}" data-day="${n}" ${dis}>${lb}</button>`).join("");
+    return `<div class="sess-win">
+      <div class="sess-days" role="group" aria-label="第 ${i + 1} 条时段星期">${daysHtml}</div>
+      <div class="sess-times">
+        <label class="sess-all sm"><input type="checkbox" data-sessall="${i}"${allDay ? " checked" : ""} ${dis}> 全天</label>
+        ${allDay ? `<span class="sm mut">00:00 – 24:00</span>`
+          : `<input type="time" class="ain sess-tin" aria-label="第 ${i + 1} 条开始时间" data-sesstime="${i}:start" value="${esc(w.start)}" ${dis}><span class="sm mut">至</span><input type="time" class="ain sess-tin" aria-label="第 ${i + 1} 条结束时间" data-sesstime="${i}:end" value="${esc(w.end === "24:00" ? "00:00" : w.end)}" ${dis}>`}
+        <span class="sess-note">${sessWinNote(w)}</span>
+        <span class="sp"></span>
+        <button type="button" class="btn mini-btn" data-sess="rm-win" data-idx="${i}" ${dis}>删除</button>
+      </div></div>`;
+  }).join("");
+  const yearsNote = hs.years?.length ? `已内置/覆盖 ${hs.years.join("、")} 年（可在 ~/.config/labmon/cn_holidays.toml 覆写或续年）` : "支持 ~/.config/labmon/cn_holidays.toml 覆写";
+  const schedArea = d.mode === "off" ? "" : `<div class="sess-block">
+      <div class="field"><span>推送时段预设</span><div class="seg form-seg sess-seg" role="radiogroup" aria-label="推送时段预设">${presetBtns}</div>
+        <div class="sm mut">${esc(SESS_PRESETS[preset].desc)}</div></div>
+      <div class="field"><span>自定义时段（最多 ${SESS_MAX_WIN} 条，时区 ${esc(d.tz)}）</span>
+        <div class="sess-wins">${winRows || '<div class="sm mut">当前无自定义时段（仅法定节假日允许时可留空）。</div>'}</div>
+        <div class="row wrap" style="gap:8px;align-items:center;margin-top:4px">
+          <button type="button" class="btn mini-btn" data-sess="add-win" ${d.windows.length >= SESS_MAX_WIN || ACC.busy ? "disabled" : ""}>+ 添加时段</button>
+          <span class="sm mut">${d.windows.length} / ${SESS_MAX_WIN} 条</span>
+        </div></div>
+      <label class="rg-to sess-hol"><input type="checkbox" data-sesshol${d.cn_holidays ? " checked" : ""} ${dis}><span><b>跟随中国法定节假日与调休</b><div class="sm mut">法定节假日全天允许推送，调休补班日按工作日规则计算。${esc(yearsNote)}</div></span></label>
+    </div>`;
+  const saveDis = !P.set || ACC.busy ? "disabled" : "";
+  return dSec("实验会话主动推送", `${statusBar}${holWarn}
+    <div class="aform sess-form">
+      <div class="field"><span>允许推送的项目</span><div class="seg form-seg" role="radiogroup" aria-label="允许推送的项目">${modeBtns}</div>
+        <div class="sm mut">仅作用于实验会话经 <code>labmon notify send</code> 发起的主动推送，不影响主机掉线、租期等系统运维告警；每项目 10 分钟冷却 1 条，24 小时上限 ${M.admin ? "100" : "30"} 条。</div>
+        ${projPick}</div>
+      ${schedArea}
+      <div class="row wrap" style="gap:8px;align-items:center">
+        <button type="button" class="btn pri" data-sess="save" ${saveDis}>${ACC.busy ? "保存中…" : "保存规则"}</button>
+        ${dirty ? '<span class="sm mut">有未保存修改</span>' : ""}
+        <span class="sm mut">只更新此卡片规则，不改动上方推送密钥；上方「测试推送」不受时段限制。</span>
+      </div>
+    </div>${accLine("sess")}`);
+}
 function pushSec(M) {
   const P = M.push || {}, name = M.name, open = popIs("acc-push", name), bark = POP?.kind !== "ntfy";
   const cats = Array.isArray(P.cats) && P.cats.length ? P.cats : PUSH_CATS_DEF;
@@ -619,7 +842,7 @@ function mePage(tab) {
       <div class="sm mut acc-can">${esc(meCan(M, info))}</div></div>
       ${M.account ? `<div class="acc-hd-actions">${pw}<button class="btn" data-acc="out">${icon("power")}退出登录</button></div>` : ""}</div>${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
   if (!M.account) return head + clientSec(M) + `<div class="card"><div class="empty">用令牌打开的页面不能改账号：在浏览器里登录后再来。</div></div>`;
-  if (tab === "push") return head + pushSec(M);
+  if (tab === "push") return head + pushSec(M) + sessionPushSec(M);
   const ss = M.sessions || [], tk = M.tokens || [];
   const sess = dSec("登录的浏览器", (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`
     : `<div class="empty">没有。</div>`) + accLine("session"), `<span class="sm mut">${ss.length} 个，30 天没用的自动过期</span>`);

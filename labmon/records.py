@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -46,6 +47,7 @@ EVENT_KINDS = {
     "collect": ("采集", "bad", "board"), "hostcheck": ("看板服务", "warn", "board"),     # hostcheck：看板服务所在机的体检提醒（#166）
     "maint": ("计划维护", "mute", "board"),                               # labmon server maint 开关（maint.py，#165）
     "server": ("看板主备", "warn", "board"),                              # 服务租约：这台成为主、转为备用、改本机标记（lease.py，#163）
+    "session_notify": ("会话推送", "mute", "board"),                      # 实验会话主动推送审计（含发出与策略拦截，#370）
 }
 
 
@@ -91,6 +93,91 @@ def report_headers() -> list[dict]:
             if e.get("kind") == "report" and e.get("report_id") and e.get("reporter")]
 
 
+NOTIFY_COOL_S = 600          # 同 (接收账号, 项目) 10 分钟冷却 1 条（#370）
+NOTIFY_DAY_USER = 30         # 普通接收账号 24 小时上限 30 条（#370）
+NOTIFY_DAY_ADMIN = 100       # 管理员接收账号 24 小时上限 100 条（#370）
+_NOTIFY_LOCK = threading.Lock()
+_NOTIFY_INFLIGHT: dict[str, tuple[str, str, float]] = {}
+
+
+class NotifyQuota(Exception):
+    """实验会话主动推送命中冷却或 24 小时配额上限：接口回 429。"""
+
+
+def reserve_session_notify(to_user: str, project: str, *, admin: bool = False, now: float | None = None) -> str:
+    """锁内原子核验实验会话推送配额（同账号同项目 10 分钟冷却 + 24 小时 30/100 上限）并预占位，避免持锁等网络且无并发竞态。
+    仅统计已发出（sent=True）与在途请求；策略拦截与发送失败绝不消耗配额。"""
+    with _NOTIFY_LOCK:
+        t = time.time() if now is None else now
+        to_k = to_user.lower()
+        since_day = t - 86400
+        rows = load_rows(state_dir() / "events.jsonl")
+        day_ts: list[float] = []
+        proj_ts: list[float] = []
+        for e in rows:
+            et = e.get("t")
+            if not isinstance(et, (int, float)) or et < since_day or et > t + 300:
+                continue
+            if e.get("kind") != "session_notify" or e.get("sent") is not True:
+                continue
+            if str(e.get("to") or "").lower() != to_k:
+                continue
+            day_ts.append(float(et))
+            if e.get("project") == project:
+                proj_ts.append(float(et))
+        for tok, (u, p, it) in list(_NOTIFY_INFLIGHT.items()):
+            if t - it > 120:
+                _NOTIFY_INFLIGHT.pop(tok, None)
+                continue
+            if u == to_k and it >= since_day:
+                day_ts.append(it)
+                if p == project:
+                    proj_ts.append(it)
+        if proj_ts:
+            last_p = max(proj_ts)
+            if t - last_p < NOTIFY_COOL_S:
+                wait_m = max(1, math.ceil((last_p + NOTIFY_COOL_S - t) / 60))
+                raise NotifyQuota(f"项目 {project} 刚向 {to_user} 发过推送（每项目 10 分钟最多 1 条）：约 {wait_m} 分钟后再试")
+        cap = NOTIFY_DAY_ADMIN if admin else NOTIFY_DAY_USER
+        if len(day_ts) >= cap:
+            wait_h = max(1, round((min(day_ts) + 86400 - t) / 3600))
+            raise NotifyQuota(f"{to_user} 24 小时内已收到 {len(day_ts)} 条实验会话推送（上限 {cap} 条）：约 {wait_h} 小时后再试")
+        tok = uuid.uuid4().hex
+        _NOTIFY_INFLIGHT[tok] = (to_k, project, t)
+        return tok
+
+
+def release_session_notify(token: str) -> None:
+    """异常退出时释放预占位。"""
+    with _NOTIFY_LOCK:
+        _NOTIFY_INFLIGHT.pop(token, None)
+
+
+def commit_session_notify(project: str, by_user: str, to_user: str, *, sent: bool, suppressed: bool = False,
+                          code: str | None = None, reason: str | None = None, title: str | None = None,
+                          text: str = "", error: str | None = None, token: str | None = None,
+                          now: float | None = None) -> None:
+    """原子释放预占位并写入 session_notify 审计记录（不含任何推送密钥、不写 who 字段以保持普通用户按项目隔离可见）。"""
+    with _NOTIFY_LOCK:
+        if token:
+            _NOTIFY_INFLIGHT.pop(token, None)
+        t = time.time() if now is None else now
+        state_say = "已发送" if sent else ("已拦截" if suppressed else "发送失败")
+        suffix = f"：{reason or error}" if not sent and (reason or error) else (f"：{title}" if title else "")
+        detail = ((f"[{title}] " if title else "") + text).strip()[:240]
+        log_events([{
+            "kind": "session_notify",
+            "project": project,
+            "by": by_user,
+            "to": to_user,
+            "sent": bool(sent),
+            "suppressed": bool(suppressed),
+            "code": code,
+            "msg": f"{project} 会话推送{state_say}（{by_user} → {to_user}）{suffix}",
+            "detail": detail,
+        }], t)
+
+
 def schedule_project(e: dict) -> str | None:
     """暂停与优先记录（含已落盘的全局指令）用 target 存项目 id。"""
     target = e.get("target")
@@ -116,7 +203,7 @@ def project_rows(pid: str, hosts, host: str | None = None, cat: str | None = Non
     def keep(e):
         on = {e.get("host"), *(e.get("hosts") or [])} - {None}
         if not on:
-            return not host and schedule_project(e) == pid
+            return not host and (schedule_project(e) == pid or (e.get("kind") == "session_notify" and e.get("project") == pid))
         return bool(on & hs) and project_mine(e, pid)
     out = [e for e in records(cat=cat, q=q, see=see) if keep(e)]
     return out[:limit] if limit else out

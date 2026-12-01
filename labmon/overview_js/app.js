@@ -183,6 +183,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("owner" in d && POP?.k === "owner") { POP.owner = t.value; return; }
   if ("achost" in d && POP?.k === "acc-hosts") { t.checked ? POP.sel.add(d.achost) : POP.sel.delete(d.achost); return; }
   if ("pushcat" in d && POP?.k === "acc-push") { POP.mute ||= new Set(); t.checked ? POP.mute.delete(d.pushcat) : POP.mute.add(d.pushcat); return; }
+  if ("sessproj" in d || "sesshol" in d || "sessall" in d || "sesstime" in d) return sessInput(t);
   if ("popField" in d && POP?.draft && t.type === "radio") { POP.draft[d.popField] = t.value; return; }
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
@@ -212,6 +213,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.cf && e.target.type !== "checkbox") cfgInput(e.target, "input");
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
+  if (e.target.dataset?.sesstime) sessInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;
 });
@@ -351,6 +353,8 @@ document.addEventListener("click", e => {
   if (ws && FWIZ && !ws.disabled) { FWIZ = {...FWIZ, spec: ws.dataset.ws, err: null}; wizPreview(); return; }
   const ac = e.target.closest?.("[data-acc]");
   if (ac) { if (!ac.disabled && !ACC.busy) accAct(ac.dataset.acc, ac.dataset); return; }
+  const sb = e.target.closest?.("[data-sess]");
+  if (sb) { if (!sb.disabled && !ACC.busy) sessAct(sb.dataset.sess, sb.dataset); return; }
   const sc = e.target.closest?.("[data-sch]");
   if (sc) { if (!sc.disabled) schedAct(sc.dataset.sch, sc.dataset.p); return; }
   const ov = e.target.closest?.("[data-ovr]");
@@ -465,6 +469,7 @@ async function poll() {
     syncColabFromSnap();
     if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
   } catch (e) { OFFLINE = pollNet(e, poll); }
+  mePushRefreshIfDue();
   if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照

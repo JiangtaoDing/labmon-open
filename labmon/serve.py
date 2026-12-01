@@ -133,7 +133,7 @@ from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_users, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
-from .records import ReportQuota, cat_of, log_events, project_mine, records, report, report_headers, schedule_project, tell
+from .records import NotifyQuota, ReportQuota, cat_of, log_events, project_mine, records, report, report_headers, schedule_project, tell
 from .service import log, notify, rotate_log
 from .state import file_sig, load_json, snapshot, state_dir
 
@@ -686,6 +686,14 @@ class Handler(BaseHTTPRequestHandler):
                 size = -1
             if size < 0 or size > 160 * 1024:
                 self._json(400 if size < 0 else 413, {"error": "报告请求体长度无效或太大"})
+                return False
+        if path == "/api/notify/send":
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                size = -1
+            if size < 0 or size > 16 * 1024:
+                self._json(400 if size < 0 else 413, {"error": "推送请求体长度无效或超过 16 KiB 上限"})
                 return False
         if path == "/api/ephemeral/push":
             try:
@@ -1609,6 +1617,18 @@ class Handler(BaseHTTPRequestHandler):
         改东西的记一行服务日志（谁、做了什么、退出码）。不认识的动作返回 None。"""
         s = lambda k: str(body.get(k) or "")   # noqa: E731
         num = lambda k: _number(body, k)   # noqa: E731
+        if act == "notify/send":
+            pid = _report_text(body, "project", "项目", 64, required=True)
+            msg = _report_text(body, "message", "消息", 1000, required=True)
+            title = _report_text(body, "title", "标题", 80)
+            PJ.require(pid)
+            try:
+                res = S.send_session_push(who, pid, msg, title=title)
+            except NotifyQuota as x:
+                log(f"会话推送限流（{who.name} / {pid}）：{x}")
+                raise U.Denied(429, str(x)) from x
+            log(f"会话推送（{who.name} / {pid}）：code={res.get('code')} sent={res.get('sent')} suppressed={res.get('suppressed')}")
+            return 200, res
         if act == "report":
             title = _report_text(body, "title", "现象", 200, required=True)
             evidence = _report_text(body, "evidence", "证据", 12000, required=True)
@@ -2318,6 +2338,7 @@ ROUTES = [
     _R("POST", r"/api/users/public-ops", "admin", admin=True, lan=True),
     _R("GET", r"/api/reports", "reports", admin=True),
     _R("POST", r"/api/report", "project", own="report"),
+    _R("POST", r"/api/notify/send", "project", own="body"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
     _R("POST", r"/api/ephemeral/push", "project", own="body"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
     _R("GET", r"/api/ephemeral/colab", "read"),                         # 个人 Colab 额度摘要读取（#281，仅本人）
     _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）

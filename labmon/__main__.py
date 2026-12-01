@@ -7,6 +7,7 @@
     labmon login [--name 名字] [--admin]                   输口令换一个令牌存进 client.token（--admin：1 小时的 admin 令牌，存 admin.token）
     labmon url <项目 id>                                    看板上这个项目的链接（每个入口一行）
     labmon report "现象" --evidence "证据" [--project ID] [--host ID] [--at 时刻]  把 labmon 问题报给看板
+    labmon notify send "消息" [--project ID] [--title 标题] [-c monitor.toml]      实验会话主动向用户发手机推送（受白名单、时段、中国节假日与限流约束）
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
     labmon collect -c monitor.toml                          让看板立即采集这个项目一次，打出结果与链接
     labmon status  [项目 id] [-c monitor.toml] [--json]     项目现状（各主机与卡、车道、运行中、排队的预计开始、失败、计划项、挪法建议、告警；只读）
@@ -778,6 +779,33 @@ READS = {"status": "项目现状：各主机与卡、各车道、运行中（进
          "records": "项目的记录（记录页里与本项目有关的：开始、失败、拉起、掉线、续租、临时指令……），新的在前"}
 
 
+def cmd_notify(argv: list[str]) -> int:
+    """labmon notify test [文字]（本机试推）| labmon notify send <消息> [--project ID] [--title 标题] [-c monitor.toml]（实验会话主动推送，#370）。"""
+    ap = argparse.ArgumentParser(prog="labmon notify", description="手机推送：本机试推（notify test）或实验会话主动推送（notify send）")
+    sub = ap.add_subparsers(dest="sub", required=True)
+    sp_t = sub.add_parser("test", help="在看板服务主机上照 notify.toml 同步发一条试推（也弹窗）")
+    sp_t.add_argument("text", nargs="?", help="试推文字（有空格加引号）")
+    sp_s = sub.add_parser("send", help="实验会话主动向用户手机发一条推送（经看板接口，受项目/时段/中国节假日白名单与限流约束）")
+    sp_s.add_argument("message", help="推送正文（简洁说明需要用户操作或拍板的阻塞事项）")
+    sp_s.add_argument("--project", help="项目 id（缺省读当前目录 monitor.toml 的 id）")
+    sp_s.add_argument("--title", help="可选推送标题（缺省为 labmon · <项目 id>）")
+    sp_s.add_argument("-c", "--config", default="monitor.toml", help="项目配置文件（缺省 monitor.toml）")
+    a = ap.parse_args(argv)
+    if a.sub == "test":
+        return S.notify_test(a.text)
+    project = (a.project or "").strip()
+    if not project:
+        cfg_path = Path(a.config)
+        if not cfg_path.is_file():
+            ap.error("需要 --project <项目 id>，或在包含 monitor.toml 的目录运行")
+        try:
+            project = brief(str(cfg_path))["id"]
+        except (ConfigError, OSError) as e:
+            ap.error(str(e))
+    body = {"project": project, "message": a.message, **({"title": a.title} if a.title else {})}
+    return client.run("POST", "/api/notify/send", body, ap=ap, timeout=30)
+
+
 def cmd_colab(argv: list[str]) -> int:
     """labmon colab sync / cleanup：个人 Colab 自助命令（同步个人 CU 摘要、清理已结束临时主机记录）。"""
     from . import ephemeral as EP
@@ -1091,6 +1119,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.login(la.name, la.admin)
     if argv[:1] == ["report"]:
         return cmd_report(argv[1:])
+    if argv[:1] == ["notify"]:
+        return cmd_notify(argv[1:])
     if argv[:1] == ["colab"]:
         return cmd_colab(argv[1:])
     if argv[:1] == ["queue"]:
@@ -1122,9 +1152,9 @@ def main(argv: list[str] | None = None) -> int:
                                     "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", *READS],
                     help="见下面的用法；pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / status / disk / records 各有自己的 --help")
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
-                                               "archive", "push", "pull", "test"],
+                                               "archive", "push", "pull"],
                     help="service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），"
-                         "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（push/pull/init/archive/restore），fleet 的动作（status/probe/boot/import），notify 的动作（test）")
+                         "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（push/pull/init/archive/restore），fleet 的动作（status/probe/boot/import）")
     ap.add_argument("target", nargs="?", help="host / worker / fleet 的主机 id；project init 的主机；project archive / restore 的项目 id；notify test 的文字")
     ap.add_argument("rest", nargs="*", help="worker add / rm 的 ROOT JOBS；worker fit 的任务名；project init 的项目名；fleet import 的 Json 文件")
     ap.add_argument("--gpus", help="worker add：这条队列只用这些卡（nvidia-smi 序号，逗号分隔）")
@@ -1161,10 +1191,6 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("用法：labmon hostcheck")
         from . import hostcheck
         return hostcheck.cli()
-    if a.cmd == "notify":
-        if a.sub != "test" or a.rest:
-            ap.error("用法：labmon notify test [文字]（文字有空格时加引号）")
-        return S.notify_test(a.target)
     if a.cmd == "fleet":
         if a.sub not in (None, "status", "probe", "boot", "import") or (a.sub in ("probe", "import") and not a.target) \
                 or (a.sub == "import" and len(a.rest) != 1):

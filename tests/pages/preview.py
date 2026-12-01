@@ -108,8 +108,20 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
             acc = U.access(ident, snap) if ident.role != "admin" else None
             snap, me = U.view(ident, snap, acc), U.me(ident, entry)
             listing = U.listing(directory=True) if ident.role == "admin" else None
-        me.update(commit="a1b2c3d000000000000000000000000000000000",
-                  push={"set": True, "kind": "bark", "target": "Bark · abc…xyz"} if ident.name == "amy" else {"set": False})
+        from labmon import push as P
+        cats = P.event_cats(admin=ident.role == "admin")
+        if ident.name == "amy":
+            sess = {"projects": ["proj-a"], "tz": "Asia/Shanghai", "cn_holidays": True,
+                    "windows": [{"days": [1, 2, 3, 4, 5], "start": "00:00", "end": "09:00"},
+                                {"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "24:00"},
+                                {"days": [6, 7], "start": "00:00", "end": "24:00"}]}
+            st = P.allow_session({"push": "bark", "server": "https://api.day.app", "key": "abc", "mute": [], "session": sess}, None)
+            push_obj = {"set": True, "kind": "bark", "target": "Bark · abc…xyz", "mute": [], "cats": cats,
+                        "session": sess, "session_status": st}
+        else:
+            st = P.allow_session(None, None)
+            push_obj = {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st}
+        me.update(commit="a1b2c3d000000000000000000000000000000000", push=push_obj)
         if ident.role != "admin" and isinstance(snap.get("fleet"), dict):
             # 普通用户预览：为本人持有的服务器写假曲线，抽屉内图表可直接渲染不报 404（#211）
             fdir = out / "fleet"

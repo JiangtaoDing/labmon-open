@@ -4958,6 +4958,88 @@ ta("auth", "#352 推送弹窗指引、类别开关免重填密钥、令牌/Colab
   has(homeH, "设置手机推送", "空首页引导应提供设置手机推送入口");
 });
 
+/* ---------- 实验会话主动推送 GUI（#370） ---------- */
+ta("auth", "#370 实验会话主动推送卡片、实时状态、节假日过期提示、跨午夜与局部保密钥保存", async () => {
+  const cats = [
+    {id: "project_alert", label: "项目异常与告警", desc: "项目告警"},
+    {id: "host_lease", label: "主机掉线与租期", desc: "掉线与租期"},
+    {id: "session_action", label: "实验会话请求操作", desc: "会话主动推送"},
+  ];
+  const uMe = {
+    ...OWNER_ME,
+    push: {
+      set: true, kind: "bark", target: "Bark https://api.day.app，设备 key abc…yz，推送加密",
+      mute: [], cats,
+      session: {projects: [], tz: "Asia/Shanghai", cn_holidays: true, windows: []},
+      session_status: {
+        allowed: false, code: "outside_window", reason: "当前不在允许推送时段内（下次窗口：今日 18:30）",
+        next_window_text: "今日 18:30", day_kind: "weekday",
+        holiday_status: {year: 2028, covered: false, years: [2026, 2027], expired: true,
+                         warning: "2028 年中国法定节假日表尚未配置，已平滑退化为普通星期" + BAD},
+      },
+    },
+  };
+  const U = accCtx(OVU, uMe, "#/me/push");
+  run(U, "ACC.at.me = 1; ACC.me = " + JSON.stringify(uMe));
+  const h0 = page(U, "#/me/push");
+  clean(h0, "#370 session push default closed");
+  has(h0, "实验会话主动推送", "应渲染实验会话主动推送卡片");
+  has(h0, "当前拦截", "应展示顶部实时状态条");
+  has(h0, "下次窗口：今日 18:30", "应展示后端算好的下次窗口");
+  has(h0, "2028 年中国法定节假日表尚未配置", "节假日表过期时应展示温和提示且转义恶意文本");
+  has(h0, 'data-sess="mode" data-val="off"');
+  has(h0, 'data-sess="mode" data-val="all"');
+  has(h0, 'data-sess="mode" data-val="pick"');
+
+  // 切换到「指定项目」：自动填充推荐预设「非工作时间」，显示项目勾选框与预设按钮
+  run(U, 'sessAct("mode", {val: "pick"})');
+  const h1 = el(U, "view").innerHTML;
+  clean(h1, "#370 pick mode");
+  has(h1, 'data-sessproj="proj-a"', "指定项目模式应列出本人项目");
+  has(h1, "非工作时间（推荐）");
+  has(h1, "仅周末与节假日");
+  has(h1, "全天候");
+  has(h1, "跟随中国法定节假日与调休");
+
+  // 勾选项目并添加一条跨午夜时段（18:30 -> 09:00），验证跨午夜实时提示
+  run(U, 'ACC.sess.projects.add("proj-a"); sessAct("preset", {val: "custom"}); ACC.sess.windows = [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}]; render(false)');
+  const h2 = el(U, "view").innerHTML;
+  clean(h2, "#370 overnight window");
+  has(h2, "跨午夜至次日 09:00（按前一天日类型）", "结束早于开始应实时提示跨午夜语义");
+
+  // 点击保存：仅提交 {session: ...}，不提交 push/key/mute
+  run(U, 'SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已保存实验会话主动推送规则"})}); };');
+  await run(U, 'sessAct("save")');
+  const sent = run(U, "SF");
+  ok(sent.length === 1 && sent[0][0] === "api/push", "保存规则应调用 api/push");
+  ok(Object.keys(sent[0][1]).join(",") === "session", "保存规则应只传 session 字段以保留原密钥");
+  ok(JSON.stringify(sent[0][1].session.projects) === JSON.stringify(["proj-a"]), "应提交勾选的项目白名单");
+  ok(sent[0][1].session.windows[0].start === "18:30" && sent[0][1].session.windows[0].end === "09:00", "应提交自定义跨午夜时段");
+
+  // 停留在 #/me/push 跨过 next_window 边界或满 60 秒时自动刷新 /api/me 更新状态条，同时保留未保存草稿
+  const boundarySec = 1796000000;
+  const uRefresh = {...uMe, push: {...uMe.push, session_status: {...uMe.push.session_status, next_window: boundarySec}}};
+  const UR = accCtx(OVU, uRefresh, "#/me/push");
+  run(UR, `ACC.load.me = false; ACC.at.me = ${(boundarySec - 10) * 1000}; ACC.me = ${JSON.stringify(uRefresh)}; render(false); sessAct("mode", {val: "all"});`);
+  run(UR, `ME_CALLS = []; api = u => { ME_CALLS.push(u); return Promise.resolve({ok: true, status: 200, json: async () => (${JSON.stringify({...uRefresh, push: {...uRefresh.push, session_status: {allowed: true, code: "ok", reason: "命中当前允许推送时段", day_kind: "weekday", holiday_status: {year: 2026, covered: true, years: [2026, 2027], expired: false, warning: null}}}})})}); };`);
+  // 边界前 5 秒不触发
+  ok(run(UR, `mePushRefreshIfDue(${(boundarySec - 5) * 1000})`) === false && run(UR, "ME_CALLS.length") === 0, "未跨边界且未满 60 秒不应重复拉 /api/me");
+  // 跨过 next_window 立即刷新并更新状态条，且未保存草稿 mode="all" 保留
+  ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 1) * 1000})`) === true, "跨过 next_window 应触发刷新 /api/me");
+  await new Promise(r => setTimeout(r, 0));
+  ok(run(UR, "ME_CALLS.length") === 1 && run(UR, "ME_CALLS[0]") === "api/me", "应请求 api/me 刷新状态条");
+  const refreshedH = el(UR, "view").innerHTML;
+  has(refreshedH, "当前允许推送", "跨边界刷新后顶部状态条应更新为当前允许推送");
+  ok(run(UR, "ACC.sess.mode") === "all", "后台刷新 session_status 不应覆盖未保存草稿");
+  // 无 next_window 时满 60 秒也触发刷新（覆盖允许 -> 拦截及跨午夜日类型变化）
+  run(UR, `ME_CALLS = []; ACC.at.me = ${(boundarySec + 1) * 1000};`);
+  ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 62) * 1000})`) === true && run(UR, "ME_CALLS.length") === 1, "满 60 秒应定期刷新 /api/me");
+  await new Promise(r => setTimeout(r, 0));
+  // 非 #/me/push 路由即使超过 60 秒也不刷新
+  run(UR, `location.hash = "#/"; ME_CALLS = [];`);
+  ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 180) * 1000})`) === false && run(UR, "ME_CALLS.length") === 0, "离开推送页后不应触发状态条刷新");
+});
+
 /* ---------- 移动端防溢出与首屏优先级布局回归（#354） ---------- */
 // 检查一段渲染出的 HTML 里所有 <table 均位于 .scroll 容器内，防止裸表格在窄屏下撑爆视口
 function assertAllTablesInScroll(html, label) {
