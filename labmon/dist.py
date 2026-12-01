@@ -206,18 +206,39 @@ def _ca_name(pem: bytes) -> str:
     return f"labmon-ca-{hashlib.sha256(pem).hexdigest()[:16]}.crt"
 
 
-def client_toml(base: str, ca_name: str | None, public: bool, t: float) -> str:
-    """按下载时用的入口生成 client.toml。"""
-    lines = [f"# labmon 命令行连哪个看板（{base} 发的，{time.strftime('%Y-%m-%d %H:%M', time.localtime(t))}）。有别的入口可再加一节 [[servers]]，内网写在前面。",
-             "[[servers]]", f'url = "{base.rstrip("/")}"']
-    if public:
-        lines += ['# cert = "~/.config/labmon/ca/<设备名>.crt"   # 公网入口的客户端证书由管理员签发',
-                  '# key = "~/.config/labmon/ca/<设备名>.key"']
-    elif base.startswith("https://"):
-        if ca_name:
-            lines.append(f'ca = "~/.config/labmon/ca/{ca_name}"')
-        else:
-            lines.append('# ca = "~/.config/labmon/ca/ca.crt"   # 私有 CA：向看板管理员领取签发内网入口证书的 CA 公钥后启用')
+def _server_entries(base: str, public: bool, peer_base: str | None = None) -> list[tuple[str, bool]]:
+    """把当前入口与可选另一入口排成 [(url, is_public), ...]：内网在前、公网在后，按规范化地址去重。"""
+    if not parse_base(base) or (public and not base.startswith("https://")):
+        raise Unavailable("看板的根地址不对")
+    cur = base.rstrip("/")
+    out: list[tuple[str, bool]] = [(cur, public)]
+    if peer_base:
+        peer_public = not public
+        if not parse_base(peer_base) or (peer_public and not peer_base.startswith("https://")):
+            raise Unavailable("看板的另一入口地址不对")
+        peer = peer_base.rstrip("/")
+        if peer.lower() != cur.lower():
+            out = [(peer, False), (cur, True)] if public else [(cur, False), (peer, True)]
+    return out
+
+
+def client_toml(base: str, ca_name: str | None, public: bool, t: float, *, peer_base: str | None = None) -> str:
+    """按下载时用的入口（及可选另一入口）生成 client.toml：同时配了双入口时内网排前、公网排后。"""
+    entries = _server_entries(base, public, peer_base)
+    hint = "内网入口在前、公网入口在后，内网连不上自动回退公网。" if len(entries) > 1 else "有别的入口可再加一节 [[servers]]，内网写在前面。"
+    lines = [f"# labmon 命令行连哪个看板（{base} 发的，{time.strftime('%Y-%m-%d %H:%M', time.localtime(t))}）。{hint}"]
+    for i, (url, is_pub) in enumerate(entries):
+        if i:
+            lines.append("")
+        lines += ["[[servers]]", f'url = "{url}"']
+        if is_pub:
+            lines += ['# cert = "~/.config/labmon/ca/<设备名>.crt"   # 公网入口的客户端证书由管理员签发',
+                      '# key = "~/.config/labmon/ca/<设备名>.key"']
+        elif url.startswith("https://"):
+            if ca_name:
+                lines.append(f'ca = "~/.config/labmon/ca/{ca_name}"')
+            else:
+                lines.append('# ca = "~/.config/labmon/ca/ca.crt"   # 私有 CA：向看板管理员领取签发内网入口证书的 CA 公钥后启用')
     return "\n".join(lines) + "\n"
 
 
@@ -664,16 +685,17 @@ def skill_diff_commits(old_commit: str | None, new_commit: str | None) -> list[s
     return list(_skill_diff_cached(old_commit, new_commit, str(HERE)))
 
 
-def install_sh(base: str, ca_pem: bytes | None, public: bool, commit: str | None, *, t: float | None = None) -> tuple[str, str]:
+def install_sh(base: str, ca_pem: bytes | None, public: bool, commit: str | None, *, t: float | None = None,
+               peer_base: str | None = None) -> tuple[str, str]:
     """生成离线安装脚本。命令行装进独立虚拟环境，已有配置另存为 client.toml.new。"""
-    if not parse_base(base) or (public and not base.startswith("https://")):
-        raise Unavailable("看板的根地址不对")
+    entries = _server_entries(base, public, peer_base)
     t = time.time() if t is None else t
-    ca_pem = ca_pem if base.startswith("https://") and not public else None
+    has_lan_https = any(not is_pub and url.startswith("https://") for url, is_pub in entries)
+    ca_pem = ca_pem if has_lan_https else None
     ca_name = _ca_name(ca_pem) if ca_pem is not None else None
-    needs_ca_help = base.startswith("https://") and not public and ca_name is None
+    needs_ca_help = has_lan_https and ca_name is None
     name, data, commit = wheel(commit)
-    toml = client_toml(base, ca_name, public, t)
+    toml = client_toml(base, ca_name, public, t, peer_base=peer_base)
     dec = "\"$PY\" -c 'import base64,sys; open(sys.argv[1],\"wb\").write(base64.b64decode(sys.stdin.read()))'"
     sh = f"""#!/bin/sh
 # labmon 命令行安装脚本：看板 {base} 发的，提交 {short(commit)}。

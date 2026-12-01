@@ -194,15 +194,41 @@ function pushSec(M) {
   return dSec("推送", `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(P.target) : "还没设置推送"}</span>
     ${edit}${P.set ? b("pushtest", "试推") : ""}${rm}</div>${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`);
 }
+function aiOnboardPrompt() {
+  return [
+    "请帮我在这台机器上安装并接入 labmon（安装脚本我已下载到 ~/Downloads/labmon-install.sh）：",
+    "",
+    "1. 离线安装与自检：",
+    "   - 运行 `bash ~/Downloads/labmon-install.sh` 完成安装（脚本会自动写入 `~/.config/labmon/client.toml`、内网 CA 证书及配套 `lab-experiments` skill）。",
+    "   - 检查 `labmon --version` 与 `labmon skill status`；若提示 skill 入口缺失、断链或有旧副本，按提示执行 `labmon skill sync`（或 `labmon skill sync --force`）。",
+    "2. 停下来让我本人登录（安全红线）：",
+    "   - 请停下来提示我自己在本机终端运行 `labmon login` 完成登录。",
+    "   - 绝不要向我索要看板口令、设置码、访问令牌或客户端证书私钥；我也不会把任何口令或令牌发给你。",
+    "3. 读取 skill 并接入当前项目：",
+    "   - 我登录完成后，先读取已安装的 `lab-experiments` skill（`SKILL.md`）。",
+    "   - 运行 `labmon host list` 查看可用主机与算力池，核对本机到目标服务器的 SSH 连通性（每人自备密钥、不共享私钥），再按项目需要执行 `labmon project init` 与 `labmon project push`。",
+    "4. 彻底切换到仅用 labmon 跑实验，绝不绕过：",
+    "   - 检查并清理当前项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 偷跑流程、自管 GPU 保活脚本，以及 `AGENTS.md`/`CLAUDE.md` 等说明中的旧直连用法。",
+    "   - 后续所有实验统一按 `lab-experiments` skill 经 `labmon queue`（不手改队列文件）排队并用 `labmon wait` 盯看板，不再绕过 labmon 直接上卡。",
+  ].join("\n");
+}
 function clientSec(M) {
   const base = new URL(".", location.href).href;
   const url = `api/client/install.sh?base=${encodeURIComponent(base)}`;
   const cmd = "sh ~/Downloads/labmon-install.sh";
+  const prompt = aiOnboardPrompt();
   return dSec("命令行", `<div class="account-install">
-    <a class="btn" href="${esc(url)}" download="labmon-install.sh">下载安装脚本</a>
+    <div class="row wrap" style="gap:8px;align-items:center">
+      <a class="btn" href="${esc(url)}" download="labmon-install.sh">下载安装脚本</a>
+      <button type="button" class="btn" data-copy="${esc(prompt)}">复制给 AI 的上手指令</button>
+    </div>
     <div class="account-command"><code tabindex="0" aria-label="安装命令">${cmd}</code><button class="btn mini-btn" data-copy="${cmd}">复制命令</button></div>
     <p class="sm mut">运行脚本后执行 <code>labmon login</code>。以后用 <code>labmon update</code> 更新。</p>
     ${M.entry === "public" ? '<p class="sm mut">公网连接需向管理员申请客户端证书，并把证书和私钥路径填进 client.toml。</p>' : ""}
+    <details class="dfold account-ai-preview">
+      <summary class="sm mut">预览发给 AI 的上手指令（不含口令或令牌）</summary>
+      <pre class="account-ai-pre">${esc(prompt)}</pre>
+    </details>
     </div>`,
     M.commit ? `<span class="sm mut">看板版本 <code>${esc(M.commit.slice(0, 7))}</code></span>` : "");
 }

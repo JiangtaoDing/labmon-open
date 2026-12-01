@@ -337,8 +337,10 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-acsave]")) return autoSave();
   if (e.target.closest?.("[data-acreset]")) return autoReset();
   const cp = e.target.closest?.("[data-copy]");
-  if (cp) {                                      // 复制连接命令
-    navigator.clipboard?.writeText(cp.dataset.copy).then(() => { cp.textContent = "已复制"; setTimeout(() => { cp.textContent = "复制"; }, 1500); }).catch(() => {});
+  if (cp) {                                      // 复制连接命令 / 上手指令
+    const orig = cp.dataset.copyLabel || cp.textContent;
+    cp.dataset.copyLabel = orig;
+    navigator.clipboard?.writeText(cp.dataset.copy).then(() => { cp.textContent = "已复制"; setTimeout(() => { cp.textContent = orig; }, 1500); }).catch(() => {});
     return;
   }
   const wp = e.target.closest?.("[data-wp]");

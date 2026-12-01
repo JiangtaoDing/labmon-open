@@ -1643,7 +1643,21 @@ class Handler(BaseHTTPRequestHandler):
             scheme = "https" if self.server.secure else "http"
             if not m or m[0] != scheme or not host_ok(m[1], 443 if scheme == "https" else 80, self.server.hosts):
                 return self._json(400, {"error": "base 要是这个看板的根地址（http(s)://主机[:端口]/前缀/，主机在这个入口认的 Host 里）"})
-            ca = server_conf()["ca_cert"] if self.entry == "lan" and scheme == "https" else None
+            conf = server_conf()
+            peer_base = None
+            if self.entry == "lan" and conf["public_hosts"]:
+                cand = f"https://{conf['public_hosts'][0]}"
+                if DI.parse_base(cand):
+                    peer_base = cand
+            elif self.entry == "public" and conf["lan_hosts"]:
+                lan_scheme = "https" if self.board.secure else "http"
+                cand = f"{lan_scheme}://{conf['lan_hosts'][0]}"
+                if DI.parse_base(cand):
+                    peer_base = cand
+            need_ca = (self.entry == "lan" and scheme == "https") or (
+                self.entry == "public" and bool(peer_base) and peer_base.startswith("https://")
+            )
+            ca = conf["ca_cert"] if need_ca else None
             pem = None
             if ca:
                 try:
@@ -1651,7 +1665,8 @@ class Handler(BaseHTTPRequestHandler):
                         pem = f.read()
                 except OSError as e:
                     return self._json(503, {"error": f"主机清单 [server] ca_cert 读不了：{e}"})
-            name, sh = DI.install_sh(base, pem, self.entry == "public", DP.RUNNING["commit"])
+            kw = {"peer_base": peer_base} if peer_base else {}
+            name, sh = DI.install_sh(base, pem, self.entry == "public", DP.RUNNING["commit"], **kw)
         except (DI.Unavailable, ConfigError) as e:
             return self._json(503, {"error": f"发不了客户端：{e}"})
         return self._send(200, sh, "text/plain; charset=utf-8", extra={"Content-Disposition": f'attachment; filename="{name}"'})

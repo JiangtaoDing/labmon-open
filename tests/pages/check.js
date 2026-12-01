@@ -2756,6 +2756,30 @@ t("auth", "刚加入的普通用户有入门提示，命令行下载保留公网
   const push = page(U, "#/me/push"); has(push, "Bark · abc…xyz"); has(push, 'data-acc="pushtest"');
   has(m, "api/client/install.sh?base=http%3A%2F%2F127.0.0.1%3A8765%2Fpfx%2F");
   has(m, "公网连接需向管理员申请客户端证书");
+  has(m, "复制给 AI 的上手指令");
+  has(m, "account-ai-preview");
+  const prompt = run(U, "aiOnboardPrompt()");
+  for (const kw of [
+    "bash ~/Downloads/labmon-install.sh",
+    "labmon --version",
+    "labmon skill status",
+    "labmon login",
+    "绝不要向我索要看板口令",
+    "lab-experiments",
+    "labmon host list",
+    "labmon project init",
+    "labmon project push",
+    "nohup",
+    "tmux",
+    "labmon queue",
+    "labmon wait",
+    "不再绕过 labmon",
+  ]) {
+    ok(prompt.includes(kw), "AI 上手指令缺少关键内容：" + kw);
+  }
+  for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token="]) {
+    ok(!prompt.includes(bad), "AI 上手指令不应包含敏感凭据字样：" + bad);
+  }
 });
 
 ta("auth", "同一轮概览刷新更新项目和主机权限", async () => {

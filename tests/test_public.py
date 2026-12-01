@@ -278,6 +278,58 @@ class TlsTest(_Env):
                 download()
             self.assertEqual(503, error.exception.code)
 
+    def test_install_download_dual_entry_from_both_sides(self):
+        import tomllib
+        srv = Server(("127.0.0.1", 0), [], conf={"tls_cert": str(self.crt), "tls_key": str(self.key), "lan_hosts": []})
+        lan_port = self.run_srv(srv)
+        pub_port = self.run_srv(Listener(("127.0.0.1", 0), srv, hosts=["tx.example"]))
+        self.hosts(
+            '[server]\n'
+            'ca_cert = "c.pem"\n'
+            f'lan_hosts = ["127.0.0.1:{lan_port}"]\n'
+            'public_hosts = ["tx.example"]\n'
+        )
+        tok = make_token(scopes=("read",))
+        ctx = K.pinned(str(self.crt))
+
+        def parse_toml(sh: str) -> list[dict]:
+            head = "cat > \"$D/client.toml\" <<'LABMON_TOML'\n"
+            body = sh.split(head, 1)[1].split("LABMON_TOML\n", 1)[0]
+            return tomllib.loads(body)["servers"]
+
+        with mock.patch.object(DI, "wheel", return_value=("labmon.whl", b"wheel", "a" * 40)):
+            # 从内网下载：内网在前带 CA，公网在后不带 CA
+            lan_q = urllib.parse.urlencode({"base": f"https://127.0.0.1:{lan_port}/"})
+            req = urllib.request.Request(f"https://127.0.0.1:{lan_port}/api/client/install.sh?{lan_q}",
+                                         headers={"Authorization": f"Bearer {tok}"})
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as r:
+                lan_sh = r.read().decode()
+            self.assertIn("<<'LABMON_CA'", lan_sh)
+            lan_svrs = parse_toml(lan_sh)
+            self.assertEqual([f"https://127.0.0.1:{lan_port}", "https://tx.example"], [s["url"] for s in lan_svrs])
+            self.assertIn("ca", lan_svrs[0])
+            self.assertNotIn("ca", lan_svrs[1])
+
+            # 从公网下载：保留公网前缀，内网排前且带 CA，公网排后不带 CA
+            pub_q = urllib.parse.urlencode({"base": "https://tx.example/pfx/"})
+            req = urllib.request.Request(f"http://127.0.0.1:{pub_port}/api/client/install.sh?{pub_q}",
+                                         headers={"Authorization": f"Bearer {tok}", "Host": "tx.example"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                pub_sh = r.read().decode()
+            self.assertIn("<<'LABMON_CA'", pub_sh)
+            pub_svrs = parse_toml(pub_sh)
+            self.assertEqual([f"https://127.0.0.1:{lan_port}", "https://tx.example/pfx"], [s["url"] for s in pub_svrs])
+            self.assertIn("ca", pub_svrs[0])
+            self.assertNotIn("ca", pub_svrs[1])
+
+            # 非法 Host 白名单仍拒绝 400
+            bad_q = urllib.parse.urlencode({"base": "https://evil.example/pfx/"})
+            req = urllib.request.Request(f"http://127.0.0.1:{pub_port}/api/client/install.sh?{bad_q}",
+                                         headers={"Authorization": f"Bearer {tok}", "Host": "tx.example"})
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(req, timeout=10)
+            self.assertEqual(400, err.exception.code)
+
 
 class MaintTest(_Env):
     def test_start_stop_limits_and_record(self):

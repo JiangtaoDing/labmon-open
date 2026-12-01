@@ -665,3 +665,87 @@ raise SystemExit(main(["host", "list"]))
             finally:
                 server.shutdown()
                 thread.join()
+
+    @unittest.skipUnless(shutil.which("openssl"), "要 openssl 生成测试 CA")
+    def test_dual_entry_order_ca_and_validation(self):
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=dual-ca", "-keyout", "dual.key", "-out", "dual.crt",
+             "-addext", "basicConstraints=critical,CA:TRUE"],
+            cwd=self.root, check=True, capture_output=True,
+        )
+        pem = (self.root / "dual.crt").read_bytes()
+
+        def extract_toml(script: str) -> str:
+            head = "cat > \"$D/client.toml\" <<'LABMON_TOML'\n"
+            body = script.split(head, 1)[1].split("LABMON_TOML\n", 1)[0]
+            return body
+
+        # 从公网下载，带内网 peer_base：内网排前且绑定 CA，公网排后不钉内网 CA
+        _, pub_sh = dist.install_sh(
+            "https://tx.example/labmon/", pem, True, self.commit,
+            peer_base="https://192.0.2.10:8443",
+        )
+        self.assertIn("<<'LABMON_CA'", pub_sh)
+        pub_toml = extract_toml(pub_sh)
+        pub_servers = tomllib.loads(pub_toml)["servers"]
+        self.assertEqual(
+            ["https://192.0.2.10:8443", "https://tx.example/labmon"],
+            [s["url"] for s in pub_servers],
+        )
+        self.assertTrue(pub_servers[0]["ca"].startswith("~/.config/labmon/ca/labmon-ca-"))
+        self.assertNotIn("ca", pub_servers[1])
+        self.assertIn("# cert =", pub_toml)
+
+        # 从内网下载，带公网 peer_base：同样内网排前带 CA，公网排后不带 CA
+        _, lan_sh = dist.install_sh(
+            "https://192.0.2.10:8443/", pem, False, self.commit,
+            peer_base="https://tx.example",
+        )
+        self.assertIn("<<'LABMON_CA'", lan_sh)
+        lan_servers = tomllib.loads(extract_toml(lan_sh))["servers"]
+        self.assertEqual(
+            ["https://192.0.2.10:8443", "https://tx.example"],
+            [s["url"] for s in lan_servers],
+        )
+        self.assertTrue(lan_servers[0]["ca"].startswith("~/.config/labmon/ca/labmon-ca-"))
+        self.assertNotIn("ca", lan_servers[1])
+
+        # 去重：规范化后同地址只写一条
+        _, dedup_sh = dist.install_sh(
+            "https://tx.example/", pem, True, self.commit,
+            peer_base="https://TX.EXAMPLE",
+        )
+        dedup_servers = tomllib.loads(extract_toml(dedup_sh))["servers"]
+        self.assertEqual(["https://tx.example"], [s["url"] for s in dedup_servers])
+        self.assertNotIn("<<'LABMON_CA'", dedup_sh)
+
+        # 单入口回退：公网单入口不附内网 CA
+        _, single_pub = dist.install_sh("https://tx.example/labmon/", pem, True, self.commit)
+        self.assertEqual(["https://tx.example/labmon"], [s["url"] for s in tomllib.loads(extract_toml(single_pub))["servers"]])
+        self.assertNotIn("<<'LABMON_CA'", single_pub)
+
+        # peer_base 校验：公网必须 https、路径不能含 ..
+        for bad_peer, is_pub in (
+            ("http://tx.example", False),
+            ("https://tx.example/a/../b", False),
+            ("https://192.0.2.10:8443/\"", True),
+        ):
+            with self.subTest(bad_peer=bad_peer, is_pub=is_pub):
+                with self.assertRaises(dist.Unavailable):
+                    dist.install_sh("https://192.0.2.10:8443/" if not is_pub else "https://tx.example/",
+                                    None, is_pub, self.commit, peer_base=bad_peer)
+
+    def test_cli_version_flag(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from labmon import __main__ as cli_main
+
+        with mock.patch.object(dist, "version", return_value=self.commit):
+            for flag in ("--version", "-V"):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main.main([flag])
+                self.assertEqual(0, rc)
+                self.assertEqual(f"labmon {self.commit}\n", buf.getvalue())

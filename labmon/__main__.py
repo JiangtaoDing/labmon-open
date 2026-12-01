@@ -1024,6 +1024,9 @@ def cmd_skill(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     dist.hold_version()                                # 看板装的：这版在用，别的命令更新时不删它（#18）
+    if argv in (["--version"], ["-V"]):
+        print(f"labmon {dist.version()}")
+        return 0
     if argv[:1] and argv[0] in OVR:
         return cmd_override(argv)
     if argv[:1] == ["host"]:
@@ -1071,6 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     ap = argparse.ArgumentParser(prog="labmon", description="本机各项目在实验室 GPU 服务器上跑实验的统一工具（看板、worker、组内服务器）", epilog=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help="显示当前客户端版本并退出")
     # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
     ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "project", "fleet", "notify", "hostcheck", *OVR, "borrow", "user",
                                     "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", *READS],

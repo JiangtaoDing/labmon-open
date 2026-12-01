@@ -16,6 +16,7 @@
 | 要找什么 | 看哪里 |
 |---|---|
 | 一页图文介绍：labmon 是什么、各部分怎么配合、看板上各块的意思、告警该怎么办，关键算法的示意图（只概括，以下面各文档为准） | [docs/intro.html](docs/intro.html)；维护规则见 [AGENTS.md「项目介绍页」](AGENTS.md#项目介绍页) |
+| 新组员接入与 AI 一键上手指南（双入口下发、AI 上手提示词、SSH 公钥分发与彻底收口到 labmon） | [docs/onboarding.md](docs/onboarding.md) |
 | 接入一个项目、排队、暂停、看告警、取结果（给实验会话的操作规程） | [skills/lab-experiments/SKILL.md](skills/lab-experiments/SKILL.md) |
 | 看板服务与命令、工作台各块、项目页各块、告警清单、掉线与租期、预备续租、借用与归还 | [docs/workbench.md](docs/workbench.md)（告警清单在 [这里](docs/workbench.md#告警)） |
 | worker：命令、清单写法、资源提示、占位、依赖、独占、准入与公平份额、预计时长、推演、临时指令、单元申请 | [docs/worker.md](docs/worker.md) |
@@ -44,7 +45,7 @@
    sh ~/Downloads/labmon-install.sh
    ```
 
-   脚本用下载包离线创建命令行的虚拟环境，并为下载时用的入口生成 `~/.config/labmon/client.toml`。已有配置时另存为 `client.toml.new`。内网包附带 CA 时，脚本会保存证书并填好 `ca`。内网使用私有 CA 而包里未附时，按脚本提示向看板管理员领取 CA 公钥，保存后启用该入口的 `ca`，再登录。从公网下载时，按 [docs/deploy.md「给新用户签客户端证书」](docs/deploy.md#给新用户签客户端证书) 填好 `cert` 和 `key`。需要同时配两个入口时，照 [client.toml 的写法](docs/api.md#连哪个看板clienttoml) 把内网写在前面。
+   脚本用下载包离线创建命令行的虚拟环境，并生成 `~/.config/labmon/client.toml`。当服务端 `[server]` 同时配置了 `lan_hosts` 与 `public_hosts` 时，无论从内网还是公网下载，都会自动把内网入口排前、公网入口排后写入两条 `[[servers]]`（内网 HTTPS 配有 `[server].ca_cert` 时自动附带并绑定 CA 公钥，公网项不钉内网自签 CA）；仅配单入口时只写当前入口。已有配置时另存为 `client.toml.new`。需要让 AI 助手辅助装机与接入项目时，可直接在下载区点「复制给 AI 的上手指令」（详见 [新组员接入与 AI 一键上手指南](docs/onboarding.md)）。内网使用私有 CA 而包里未附时，按脚本提示向看板管理员领取 CA 公钥，保存后启用该入口的 `ca`，再登录。从公网访问时，按 [docs/deploy.md「给新用户签客户端证书」](docs/deploy.md#给新用户签客户端证书) 填好 `cert` 和 `key`。
 2. 跑 `labmon login`，输入看板账号和口令，给这台机器创建一个 `project` 令牌。随后用 `labmon host list` 检查能否连接。普通用户的列表由管理员给这人开放的主机决定。
 3. 看到版本提示时跑 `labmon update`，从看板取新版。
 
