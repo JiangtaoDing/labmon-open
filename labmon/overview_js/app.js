@@ -418,8 +418,8 @@ document.addEventListener("click", e => {
     OPEN.has(k) ? OPEN.delete(k) : OPEN.add(k);
     ST.set("open", [...OPEN].slice(-20)); render(false); return;
   }
-  const go = e.target.closest?.("tr[data-go], .rr[data-go]");
-  if (go && !e.target.closest("a, button, .popw")) return nav(go.dataset.go);
+  const go = e.target.closest?.("tr[data-go], .rr[data-go], .hc[data-go]");
+  if (go && !e.target.closest("a, button, .popw") && !selecting()) return nav(go.dataset.go);
   const a = e.target.closest?.('a[href^="#/"]');          // 页内链接都经 nav；⌘、Ctrl、Shift 点照常在新标签页、新窗口打开
   if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); nav(a.getAttribute("href"), !!a.closest("#side, #tabbar, #more")); }
 });

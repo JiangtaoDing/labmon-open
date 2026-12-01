@@ -883,3 +883,18 @@ function segBar(segs, {cls = "bar big", style = "", tip: barTip = "", marks = ""
   return `<div class="${cls}"${stAttr}${tipAttr}>${fill}${marks}</div>`;
 }
 
+// 全站唯一 GPU 竖柱阵列（#404，总览主机卡与组内服务器卡共用）：
+// cards 每项：{h, bg, tip, vram?, vramBg?}，h 为 0–100 的利用率填充高度，可选 vram 为 0–100 的底部每卡显存微条宽度。
+// 按卡数自适应柱宽：1–2 卡宽柱（.one），3–4 卡中柱，≥ 5 卡窄柱（.many），保证 8 卡在 375px 与 300px 卡片内不溢出。
+function gpuTiles(cards) {
+  if (!cards?.length) return "";
+  const sz = cards.length < 3 ? " one" : cards.length >= 5 ? " many" : "";
+  const hasVram = cards.some(c => c.vram != null);
+  return `<div class="gt${sz}${hasVram ? " has-v" : ""}">${cards.map(c => {
+    const h = Math.max(0, Math.min(100, Math.round(c.h || 0)));
+    const bar = `<span class="gt-u"><b style="height:${h}%;background:${c.bg || "var(--muted)"}"></b></span>`;
+    const v = hasVram ? `<span class="gt-v">${c.vram > 0 ? `<b style="width:${Math.max(0, Math.min(100, Math.round(c.vram)))}%;background:${c.vramBg || "var(--ok)"}"></b>` : ""}</span>` : "";
+    return `<i ${c.tip ? tip(c.tip) : ""}>${bar}${v}</i>`;
+  }).join("")}</div>`;
+}
+

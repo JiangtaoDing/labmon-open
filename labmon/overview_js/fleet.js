@@ -165,12 +165,18 @@ function fUtil(x) {
 const FLEET_HOW = "探针此刻的样本：5 秒内每 0.5 秒采一次取平均；只有保活时按 0 算";
 // 组内页一张卡的利用率（小方块、抽屉悬停）：自用主机取 worker 的平均值，组内服务器取探针此刻的样本（按整台的状态认只有保活）
 const fCardU = (g, st) => utilText(g.busy || (g.util == null ? null : st === "keepalive" ? {now: 0, ka: g.util, how: FLEET_HOW} : {now: g.util, how: FLEET_HOW}));
-// 每张卡一排小方块：一块一张 GPU，填充高度是利用率（自用主机是 worker 的近 1 小时平均，组内服务器是探针此刻的样本）；只有保活时是灰的、高度是保活顶出来的
-function gpuTiles(gs, st) {
+// 每张卡一排小方块（渲染统一走 common.js 的 gpuTiles）：一块一张 GPU，填充高度是利用率（自用主机是 worker 的近 1 小时平均，组内服务器是探针此刻的样本）；只有保活时是灰的、高度是保活顶出来的
+function fleetGpuTiles(gs, st) {
   if (!gs?.length) return "";
-  return `<div class="gt${gs.length < 3 ? " one" : ""}">${gs.map((g, k) => { const U = fCardU(g, st), ka = g.busy ? g.busy.ka != null : st === "keepalive";
-    const f = Math.min(1, ((ka ? g.busy?.ka ?? g.util : U.v) || 0) / 100);
-    return `<i ${tip(`GPU ${g.i ?? g.index ?? k}${g.name ? "：" + g.name : ""}\n利用率 ${U.big}（${U.span}）· 显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB${ka ? "\n只有保活在跑" : ""}`)}><b style="height:${Math.round(100 * f)}%;background:${ka ? KA : FSC[st] || "var(--muted)"}"></b></i>`; }).join("")}</div>`;
+  return gpuTiles(gs.map((g, k) => {
+    const U = fCardU(g, st), ka = g.busy ? g.busy.ka != null : st === "keepalive";
+    const h = Math.min(100, (ka ? g.busy?.ka ?? g.util : U.v) || 0);
+    return {
+      h,
+      bg: ka ? KA : FSC[st] || "var(--muted)",
+      tip: `GPU ${g.i ?? g.index ?? k}${g.name ? "：" + g.name : ""}\n利用率 ${U.big}（${U.span}）· 显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB${ka ? "\n只有保活在跑" : ""}`,
+    };
+  }));
 }
 // 服务器上的操作按钮：放在这台的抽屉里，这台能做什么就给什么（抽屉的节两边一样，差别只在这里）。
 // 组内服务器：立即探测、借来用、开保活、续租、换人、开机、关机；借用中保留立即探测与在线时的续租（换人、换节点、关机、开保活仍隐藏，借用按钮在「借用」里）。
@@ -258,7 +264,7 @@ function fleetCard(x) {
   const lease = x.off || !x.lease_end ? "" : `<span ${tip(`${ts(x.lease_end)} 到期`)}>${leaseHtml(x.lease_end, "租期")}</span>`;
   const arBlk = autoRenewBlockText(x);
   const U = fUtil(x), nh = holdCount(x.holder), h = DH.srv(x.id);
-  const num = x.off ? "" : `<div class="fc-gpu">${gpuTiles(gs, x.state)}
+  const num = x.off ? "" : `<div class="fc-gpu">${fleetGpuTiles(gs, x.state)}
       <div class="fc-num" ${tip(U.tip)}><b>${U.big}</b><span class="sm mut">GPU${U.ka || U.span ? " · " + esc(U.ka || U.span) : ""}</span></div>
       <div class="fc-num"><b>${vr[1] ? `${mb2g(vr[0])}<small> / ${mb2g(vr[1])} GiB</small>` : "—"}</b><span class="sm mut">显存（去掉保活）</span></div></div>`;
   return `<div class="fc${d?.k === "srv" && d.id === x.id ? " sel" : ""}${x.off ? " off" : ""}" id="fc-${esc(x.id)}" data-drw="${esc(h)}" tabindex="0" role="button" aria-label="${esc(x.holder)}（${esc(x.id)}）的详情">

@@ -35,18 +35,28 @@ module.exports = function register(ctx) {
     ok(/@media\s*\(max-width:\s*600px\)[\s\S]*input\s*\{\s*font-size:\s*16px/.test(lgHtml), "登录页窄屏输入框应为 16px");
   });
 
-  t("mobile", "#354 核心表格窄屏免横滑卡片化与主机首屏信息优先级", () => {
-    for (const cls of [".htbl", ".schtbl", ".jobtbl", ".waittbl", ".projtbl", ".pooltbl", ".donetbl", ".ovrtbl"]) {
+  t("mobile", "#354 & #404 核心表格窄屏免横滑卡片化、总览主机卡片墙与移动端防按压错误底纹", () => {
+    for (const cls of [".schtbl", ".jobtbl", ".waittbl", ".projtbl", ".pooltbl", ".donetbl", ".ovrtbl"]) {
       has(ovHtml, cls, `overview.html 缺少响应式表格样式 ${cls}`);
     }
-    has(ovHtml, ".htbl tr.link > td.hm-wrk-ok { display: none; }", "窄屏主机表应隐藏正常态冗余 worker 胶囊");
-    ok(/\.htbl tr\.link > td:nth-child\(3\)[^}]*order:\s*3/.test(ovHtml), "窄屏主机表 GPU 应排第 3 位紧跟主机名");
-    ok(/\.htbl tr\.link > td:nth-child\(6\)[^}]*order:\s*4/.test(ovHtml), "窄屏主机表 CPU 应排在内存/磁盘之前");
+    has(ovHtml, ".hwall", "overview.html 缺少总览主机卡片墙 .hwall");
+    has(ovHtml, ".hc {", "overview.html 缺少总览主机卡片 .hc");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.hc:hover/.test(ovHtml), ".hc:hover 须限定在 @media (hover: hover) and (pointer: fine) 防止触屏粘滞高亮");
+    ok(!/\n\.hc:hover\b/.test(ovHtml), ".hc:hover 不得暴露在无媒体查询保护的顶层");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*tr\.link:hover td/.test(ovHtml), "tr.link:hover td 须限定在 @media (hover: hover) and (pointer: fine) 防止手机端按压拼图底纹");
+    ok(!/\ntr\.link:hover td/.test(ovHtml), "tr.link:hover td 不得暴露在无媒体查询保护的顶层");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.fc:hover/.test(ovHtml), ".fc:hover 须限定在 @media (hover: hover) and (pointer: fine)");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.btn:hover:not\(:disabled\)/.test(ovHtml), ".btn:hover 须限定在 @media (hover: hover) and (pointer: fine)");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.rtab:hover/.test(ovHtml), ".rtab:hover 须限定在 @media (hover: hover) and (pointer: fine)");
+    ok(/a,\s*button,\s*summary,[^}]*-webkit-tap-highlight-color:\s*transparent/.test(ovHtml), "全站可交互元素须统一设置 -webkit-tap-highlight-color: transparent");
+    ok(/\.pooltbl:not\(\.phstbl\):not\(\.plistbl\)\s*tr:not\(\.m-hd\):not\(\.m-empty\)\s*\{\s*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/.test(ovHtml), "手机端算力池表 5 个短指标应同行 5 列紧凑排布");
+    ok(/\.hc\s*\{[^}]*-webkit-tap-highlight-color:\s*transparent/.test(ovHtml), ".hc 须设置 -webkit-tap-highlight-color: transparent");
+    ok(/tr\.link\s*\{[^}]*-webkit-tap-highlight-color:\s*transparent/.test(ovHtml), "tr.link 须设置 -webkit-tap-highlight-color: transparent");
     ok(/\.dku\.wdt tr\s*\{\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/.test(ovHtml), "独立主机工作盘表应匹配 3 列网格");
     has(pgHtml, ".jdet", "page.html 缺少任务明细窄屏响应式类 .jdet");
     ok(!pgHtml.includes('style="max-width:260px"'), "page.html 产物路径不应写死内联 max-width:260px");
 
-    // 正常与恶意快照：所有渲染出的表格均包裹在 .scroll 内，且主机表带 hm-wrk-ok 区分正常与异常
+    // 正常与恶意快照：所有渲染出的表格均包裹在 .scroll 内，且总览主机卡片墙区分正常与异常 worker
     const OE = ovCtx(OVE, RRE);
     const OS = ovCtx(OVS, RR);
     for (const [label, ctx, routes] of [
@@ -61,12 +71,14 @@ module.exports = function register(ctx) {
       }
     }
     const hNorm = page(O, "#/");
-    has(hNorm, '<table class="htbl">', "首页主机表应带 .htbl");
+    has(hNorm, '<div class="hwall">', "首页主机区应渲染响应式卡片墙 .hwall");
+    has(hNorm, 'class="hc"', "首页主机应渲染 .hc 卡片");
+    has(hNorm, '<div class="hc-st"></div>', "正常在线主机应隐藏冗余 worker 运行中胶囊");
     has(hNorm, '<table class="projtbl">', "首页项目表应带 .projtbl 并由 .scroll 包裹");
-    has(hNorm, '<td class="hm-wrk-ok"><span class="badge b-ok"', "正常在线主机应标记 hm-wrk-ok 供窄屏隐藏");
     const hSparse = page(OS, "#/");
-    ok(!/<td class="hm-wrk-ok">[^<]*worker 不在/.test(hSparse), "异常 worker 主机不应标记 hm-wrk-ok");
-    ok(!/<td class="hm-wrk-ok">[^<]*连不上/.test(hSparse), "掉线主机不应标记 hm-wrk-ok");
+    has(hSparse, 'class="hc off"', "离线或异常 worker 主机应标记 .hc.off");
+    has(hSparse, "worker 不在", "异常 worker 主机应保留异常状态胶囊");
+    has(hSparse, "连不上", "掉线主机应保留掉线状态胶囊");
     const hHost = page(O, "#/host/srv-a");
     has(hHost, 'class="jobtbl no-host"', "主机页运行中任务表应带 no-host");
     has(hHost, 'class="waittbl no-host"', "主机页等待表应带 no-host");

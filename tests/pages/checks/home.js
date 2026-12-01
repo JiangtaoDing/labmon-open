@@ -21,7 +21,7 @@ module.exports = function register(ctx) {
     const m = run(O, "fUtil(D.fleet.mine[0])"); ok(m.span === "近 1 小时" && m.big === "38%", "自用主机该取 worker 的平均值：" + JSON.stringify(m));
     const ka = run(O, "fUtil(D.fleet.servers.find(x => x.id === 'srv-d'))");
     ok(ka.big === "0%" && ka.span === "此刻" && ka.sub.includes("只有保活（顶到 82%）") && ka.tip.includes("探针此刻的样本"), "组内服务器只有保活：" + JSON.stringify(ka));
-    has(run(O, "gpuTiles(D.fleet.mine[0].sample.gpus, 'job')"), "利用率 4%（近 1 小时）· 显存");
+    has(run(O, "fleetGpuTiles(D.fleet.mine[0].sample.gpus, 'job')"), "利用率 4%（近 1 小时）· 显存");
   });
   t("overview", "总览：告警链到项目页 #/p/<id>，没有 /p/ 的绝对链接", () => {
     const h = page(O, "#/"); has(h, 'href="#/p/proj-a"', "总览"); ok(!/href="\/p\//.test(h), "有 href=\"/p/…\"");
@@ -467,12 +467,25 @@ module.exports = function register(ctx) {
     const homeHtml = el(C, "view").innerHTML;
     clean(homeHtml, "#257 多主机总览");
 
-    // 1. 总览主机表：按算力池分组头（带在线/卡数汇总）+ >=4 卡主机紧凑 2 列微条
+    // 1. 总览主机卡片墙（#257 + #404）：按算力池分组折叠头（带在线/卡数汇总）+ 复用 common.js gpuTiles（含每卡底部显存微条）
+    has(homeHtml, 'class="hwall"', "总览应渲染主机卡片墙 .hwall");
+    has(homeHtml, 'class="hc"', "总览主机应渲染 .hc 卡片");
     has(homeHtml, 'data-pfold="tbl:alpha"', "alpha 池分组头");
     has(homeHtml, "在线 3/4 台 · 10 卡", "alpha 池汇总");
     has(homeHtml, 'data-pfold="tbl:beta"', "beta 池分组头");
-    has(homeHtml, 'class="gpu-grid"', "4 卡主机应使用 2 列紧凑网格");
-    has(homeHtml, 'class="gpu-mini"', "4 卡主机微条");
+    has(homeHtml, 'class="gt has-v"', "4 卡主机应复用公共 gpuTiles 柱阵并带每卡显存微条");
+    has(homeHtml, 'class="gt-v"', "每卡底部显存微条");
+    // 补充 8 卡与无 GPU 形态检查：8 卡切为 .gt.many 窄柱，无 GPU 渲染紧凑提示
+    const S8 = JSON.parse(JSON.stringify(S));
+    S8.hosts = [
+      mkHost("srv-8g", "八卡节点", null, null, 8, true),
+      mkHost("srv-0g", "纯 CPU 节点", null, null, 0, true),
+    ];
+    const C8 = mkCtx(ovSrc, S8, {hash: "#/", filename: "overview.js"});
+    const h8 = el(C8, "view").innerHTML;
+    clean(h8, "#404 8 卡与无 GPU 主机卡片");
+    has(h8, 'class="gt many has-v"', "8 卡主机应使用 .gt.many 窄柱防止溢出");
+    has(h8, "无 GPU（仅 CPU）", "无 GPU 主机应显示紧凑无 GPU 提示");
     // 点击折叠 alpha 池
     clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
     const foldedHtml = el(C, "view").innerHTML;
