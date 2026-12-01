@@ -19,6 +19,41 @@ TIMEOUT_S = 10
 KINDS = {"bark": "Bark", "ntfy": "ntfy"}
 _SERVERS = {"bark": "https://api.day.app", "ntfy": "https://ntfy.sh"}
 _CIPHERS = {16: "aes-128-cbc", 24: "aes-192-cbc", 32: "aes-256-cbc"}
+# 推送事件类别唯一实现（#352）：按真实存在的 service.notify 调用点归类，(id, 名称, 说明, 仅管理员可见)
+EVENT_CATS: tuple[tuple[str, str, str, bool], ...] = (
+    ("project_alert", "项目异常与告警", "项目任务、磁盘、等待会话等给用户的告警", False),
+    ("host_lease", "主机掉线与租期", "可用主机与本人服务器的掉线、恢复、租期到期及保卡提醒", False),
+    ("fleet_ops", "组内运维与平台操作", "续租、开关机、换节点、开机、借用与共享盘告警", True),
+    ("service", "看板服务与主备", "看板宿主机体检与主备服务租约切换", True),
+)
+EVENT_CAT_IDS: frozenset[str] = frozenset(c[0] for c in EVENT_CATS)
+
+
+def event_cats(*, admin: bool = False) -> list[dict]:
+    """返回可选推送类别元数据（普通用户只看与自己有关的类别，管理员额外见组内运维与服务类）。"""
+    return [{"id": cid, "label": label, "desc": desc} for cid, label, desc, adm in EVENT_CATS if admin or not adm]
+
+
+def parse_mute(val, src: str = "推送配置") -> list[str]:
+    """校验并归一化静音类别列表：缺省为空（全部开启）；未知类别或非列表抛 ConfError。"""
+    if val is None:
+        return []
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise ConfError(f"{src} 的 mute 要是字符串列表")
+    bad = [x for x in val if x not in EVENT_CAT_IDS]
+    if bad:
+        raise ConfError(f"{src} 的 mute 包含未知类别：{', '.join(bad)}")
+    picked = set(val)
+    return [cid for cid, *_ in EVENT_CATS if cid in picked]
+
+
+def enabled(conf: dict | None, cat: str | None) -> bool:
+    """这份推送配置是否接收 cat 类别的事件：未配置 mute 或未指定类别时一律发送。"""
+    if not conf:
+        return False
+    if not cat or cat not in EVENT_CAT_IDS:
+        return True
+    return cat not in (conf.get("mute") or ())
 
 
 class ConfError(ValueError):
@@ -65,13 +100,16 @@ def parse(d: dict, src: str = "推送配置") -> dict | None:
         if tok is not None and not isinstance(tok, str):
             raise ConfError(f"{src} 的 [ntfy] token 要是字符串")
         out["token"] = tok
+    out["mute"] = parse_mute(d.get("mute"), src)
     return out
 
 
 def dump(conf: dict) -> str:
     """parse 的结果写回成 notify.toml 的写法（页面上填的存成每人一份，#167）；字符串照 JSON 转义写（TOML 的基本字符串认同样的转义）。"""
-    sec = {k: v for k, v in conf.items() if k not in ("push", "personal") and v}
-    return f"push = {json.dumps(conf['push'])}\n\n[{conf['push']}]\n" + "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in sec.items())
+    mute = parse_mute(conf.get("mute"), "推送配置")
+    head = f"push = {json.dumps(conf['push'])}\n" + (f"mute = {json.dumps(mute, ensure_ascii=False)}\n" if mute else "")
+    sec = {k: v for k, v in conf.items() if k not in ("push", "personal", "mute") and v}
+    return f"{head}\n[{conf['push']}]\n" + "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in sec.items())
 
 
 def identity(conf: dict) -> tuple:

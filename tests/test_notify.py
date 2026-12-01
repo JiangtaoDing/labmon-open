@@ -237,6 +237,72 @@ class PersonalNotifyTest(NotifyBase):
             self.send(["一条消息"])
         self.assertEqual(len(self.reqs), 1)
 
+    def test_mute_validation_and_roundtrip(self):
+        # 未知类别或非列表拒绝落盘
+        for bad in ("host_lease", ["unknown_cat"], [123]):
+            with self.assertRaises(ConfigError):
+                S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "t1"}, "mute": bad})
+        self.assertFalse(S.user_push_file("amy").exists())
+        # 合法 mute 归一化并可读写往返
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "secret-topic-99", "token": "tk-secret-1"}, "mute": ["host_lease", "host_lease"]})
+        self.assertEqual(S.user_push("amy")["mute"], ["host_lease"])
+        v_user = S.push_view("amy", admin=False)
+        v_admin = S.push_view("amy", admin=True)
+        self.assertEqual(v_user["mute"], ["host_lease"])
+        self.assertEqual([c["id"] for c in v_user["cats"]], ["project_alert", "host_lease"])
+        self.assertEqual([c["id"] for c in v_admin["cats"]], ["project_alert", "host_lease", "fleet_ops", "service"])
+        self.assertNotIn("secret-topic-99", str(v_user))
+        self.assertNotIn("tk-secret-1", str(v_user))
+
+    def test_update_mute_only_keeps_credentials(self):
+        # 未配推送时仅改 mute 拒绝
+        with self.assertRaises(ConfigError):
+            S.set_user_push("amy", {"mute": ["host_lease"]})
+        # 先保存带加密密钥的 Bark 配置
+        S.set_user_push("amy", {"push": "bark", "bark": {"key": "DEVKEY999", "encrypt_key": ENC_KEY}})
+        # 仅改 mute：旧 key 与 encrypt_key 完整保留，且 push_view 不暴露原文
+        msg = S.set_user_push("amy", {"mute": ["project_alert"]})
+        self.assertIn("测试推送", msg)
+        cur = S.user_push("amy")
+        self.assertEqual(cur["key"], "DEVKEY999")
+        self.assertEqual(cur["encrypt_key"], ENC_KEY)
+        self.assertEqual(cur["mute"], ["project_alert"])
+        # 同渠道 keep_credentials=True 留空 key 但更换 encrypt_key
+        S.set_user_push("amy", {"push": "bark", "keep_credentials": True, "bark": {"encrypt_key": "fedcba9876543210"}, "mute": []})
+        cur2 = S.user_push("amy")
+        self.assertEqual(cur2["key"], "DEVKEY999")
+        self.assertEqual(cur2["encrypt_key"], "fedcba9876543210")
+        self.assertEqual(cur2["mute"], [])
+        self.assertNotIn("DEVKEY999", str(S.push_view("amy")))
+        self.assertNotIn("fedcba9876543210", str(S.push_view("amy")))
+
+    def test_notify_filters_by_category_and_test_push_bypasses(self):
+        from labmon import users as U
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-t"}, "mute": ["host_lease"]})
+        S.set_user_push("boss", {"push": "ntfy", "ntfy": {"topic": "boss-t"}, "mute": ["fleet_ops", "service"]})
+        # amy 关闭了 host_lease，收不到 host_lease，但照收 project_alert
+        self.assertIsNone(S.notify(["主机 g1 掉线"], to=["amy"], cat="host_lease"))
+        self.assertEqual(self.reqs, [])
+        S.notify(["项目 p1 磁盘告警"], to=["amy"], cat="project_alert").join(5)
+        self.assertEqual(len(self.reqs), 1)
+        self.assertEqual(json.loads(self.reqs[0][0].data)["message"], "项目 p1 磁盘告警")
+        # boss 关闭了 fleet_ops 和 service，收不到这两类，但照收 host_lease
+        self.reqs.clear()
+        with mock.patch.object(U, "admins", return_value=["boss"]):
+            self.assertIsNone(S.notify(["续租完成"], cat="fleet_ops"))
+            self.assertIsNone(S.notify(["宿主机待重启"], cat="service"))
+            self.assertEqual(self.reqs, [])
+            S.notify(["srv-a 租期剩 6 小时"], cat="host_lease").join(5)
+        self.assertEqual(len(self.reqs), 1)
+        self.assertEqual(json.loads(self.reqs[0][0].data)["message"], "srv-a 租期剩 6 小时")
+        # 即使把全部类别都静音，测试推送 POST /api/push/test 依然正常发出
+        self.reqs.clear()
+        S.set_user_push("amy", {"mute": ["project_alert", "host_lease", "fleet_ops", "service"]})
+        out = S.user_push_test("amy")
+        self.assertIn("已推到", out)
+        self.assertEqual(len(self.reqs), 1)
+        self.assertIn("试推", json.loads(self.reqs[0][0].data)["message"])
+
 
 class AudienceTest(NotifyBase):
     """只推给用户的那份（#142）：工作台一轮的 notices 推，只给实验会话的 wake 不推。"""
@@ -248,8 +314,8 @@ class AudienceTest(NotifyBase):
         threads = []
         real = S.notify
 
-        def spy(msgs):
-            th = real(msgs)
+        def spy(msgs, **kw):
+            th = real(msgs, **kw)
             threads.append(th)
             return th
         with mock.patch.object(SV.O, "collect", lambda projects, **kw: snap), mock.patch.object(SV.O, "relaunch", lambda s: []), \

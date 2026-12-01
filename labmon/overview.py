@@ -704,28 +704,35 @@ def _cycle_wakes(hosts: list[dict], pool_data: dict | None = None) -> list[dict]
     return out
 
 
-def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
+def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = None,
+             groups: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
     """采完各台后的判定：连通与租期（health）、预备续租、借用、共享盘、组内服务器。后三样出错不影响全局页。
-    返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。"""
-    notices = health(hosts, hcfg, t, per_host=per_host)
-    notices += R.check(hosts, hcfg, t, busy=set(FO.busy()))     # 预备续租：到期前自动预备、判断能否续租（正在做平台操作的不预备）
+    返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。
+    groups（可选）：按推送类别拆分（host_lease / fleet_ops），供 serve.Overview.once 按类别推送。"""
+    host_msgs = health(hosts, hcfg, t, per_host=per_host)
+    host_msgs += R.check(hosts, hcfg, t, busy=set(FO.busy()))     # 预备续租：到期前自动预备、判断能否续租（正在做平台操作的不预备）
+    ops_msgs: list[str] = []
     try:
         msgs, wake = B.check(hosts, t)                # 借来的主机：补齐指令、到点提醒、跑完归还；wake 给 labmon wait
     except Exception as x:  # noqa: BLE001
         msgs, wake = [f"借用的检查出错：{x}"], []
-    notices += msgs
+    ops_msgs += msgs
     try:
         disk, msgs = DK.update(hosts, t)              # 共享盘：总量、按人与目录的用量、增量与告警
     except Exception as x:  # noqa: BLE001
         disk, msgs = {"error": f"共享盘数据读不了：{x}"}, []
-    notices += msgs
+    ops_msgs += msgs
     cfg = None
     try:
         cfg = F.conf()
         if cfg:
             F.record_mine(FB.mine(cfg, hosts), t, cfg)    # 自用主机的使用记录：样本取这一轮的 worker 状态（与组内服务器的小时行同一套）
     except Exception as x:  # noqa: BLE001
-        notices.append(f"自用主机的使用记录没记上：{x}")
+        ops_msgs.append(f"自用主机的使用记录没记上：{x}")
+    if groups is not None:
+        groups.setdefault("host_lease", []).extend(host_msgs)
+        groups.setdefault("fleet_ops", []).extend(ops_msgs)
+    notices = host_msgs + ops_msgs
     try:
         fleet = FV.view(hosts, t)                     # 组内服务器：fleet 线程探到的现状（这里不连 ssh）
     except Exception as x:  # noqa: BLE001
@@ -813,7 +820,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
     eph_hosts = EP.overview_hosts(projects, prog, colors, t)
     save_json(sd / "colors.json", colors)
     per_host: dict[str, list[str]] = {}
-    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host)
+    notice_groups: dict[str, list[str]] = {}
+    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups)
     if lan["ok"]:
         RB.keep_offers(hosts, old, t)                 # 这一轮读失败的主机沿用上一轮的 offers（挪法建议不消失一轮再出现）
     regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg)
@@ -825,17 +833,21 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
         pool_data = PO.tick(hosts, regs, sw, t, lan_ok=lan["ok"], use_ssh=use_ssh, pool_map=pm)
     except ConfigError as ex:
-        notices.append(f"共有算力池配置错误：{ex}")
+        msg = f"共有算力池配置错误：{ex}"
+        notices.append(msg)
+        notice_groups.setdefault("fleet_ops", []).append(msg)
         pool_data = {"error": str(ex), "pools": [], "lists": {}}
     except Exception as ex:  # noqa: BLE001
-        notices.append(f"共有算力池调度出错：{ex}")
+        msg = f"共有算力池调度出错：{ex}"
+        notices.append(msg)
+        notice_groups.setdefault("fleet_ops", []).append(msg)
         pool_data = {"error": str(ex), "pools": [], "lists": {}}
     wake = wake + _cycle_wakes(hosts, pool_data)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/rebalance/sched_view/regs
     rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw) if lan["ok"] else old.get("rebalance") or {}
     if lan["ok"]:
         wake = wake + RB.dep_chain_wakes(hosts, rebal, t)
-    snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "lan": lan, "wake": wake,
+    snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
             "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给能用这台的人，#167）
             # 各项目的挪法建议（worker 的 offers 汇的；项目看板据此告警）；不在内网时沿用上一轮的，回来后不重复叫醒
             "rebalance": rebal,

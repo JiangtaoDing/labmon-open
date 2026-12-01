@@ -64,10 +64,11 @@ def rotate_log() -> None:
         pass
 
 
-def notify(msgs: list[str], force: bool = False, to: list[str] | None = None) -> threading.Thread | None:
+def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, cat: str | None = None) -> threading.Thread | None:
     """系统通知：只收给用户看的文字（掉线与恢复、租期、预备续租、借用、共享盘、平台操作结果；只给实验会话的项目告警与 wake 不进来，#142）。
     to 为空是给管理员的（现有的提醒都是）：macOS 上弹窗，推到 notify.toml 配的与各管理员自己填的推送（#167，同一个目标只推一次）；
     to 给了几个账号（#167：主机掉线恢复给能用它的人、普通用户项目的告警给主人），只推到他们各自在「我的账号」填的，不弹窗。
+    cat 为推送事件类别（push.EVENT_CATS，#352）：按各配置的 mute 偏好过滤，关闭的类别静默不发；测试推送不经本函数不受过滤影响。
     推送另起一个线程逐条推，不等它：失败只记服务日志、不重试，不挡采集。返回推送线程（没推就是 None）。
     设了 LABMON_NO_NOTIFY（测试）就什么都不做，配置也不读。
     这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。"""
@@ -96,8 +97,10 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None) ->
             log(f"推送没发给 {n}：{e}")
     seen, uniq = set(), []
     for c in confs:
-        k = c and P.identity(c)
-        if c and k not in seen:
+        if not c or not P.enabled(c, cat):
+            continue
+        k = P.identity(c)
+        if k not in seen:
             seen.add(k)
             uniq.append(c)
     if not uniq:
@@ -163,32 +166,65 @@ def _personal_push(conf: dict) -> dict:
     return P.personal(conf, trusted)
 
 
-def push_view(name: str) -> dict:
-    """「我的账号」的推送一节：{set 填了没有, target 打码的目标（push.target）, kind, server, encrypted / token 有没有, error 写坏了的原因}；密钥不出。"""
+def push_view(name: str, *, admin: bool = False) -> dict:
+    """「我的账号」的推送一节：{set 填了没有, target 打码的目标（push.target）, kind, server, encrypted / token 有没有, mute 静音类别, cats 可选类别, error 写坏了的原因}；密钥不出。"""
+    cats = P.event_cats(admin=admin)
     try:
         c = user_push(name)
     except ConfigError as e:
-        return {"set": False, "error": str(e)}
+        return {"set": False, "mute": [], "cats": cats, "error": str(e)}
     if not c:
-        return {"set": False}
+        return {"set": False, "mute": [], "cats": cats}
     return {"set": True, "target": P.target(c), "kind": c["push"], "server": c["server"],
-            "encrypted": bool(c.get("encrypt_key")), "token": bool(c.get("token"))}
+            "encrypted": bool(c.get("encrypt_key")), "token": bool(c.get("token")),
+            "mute": list(c.get("mute") or []), "cats": cats}
 
 
 def set_user_push(name: str, form: dict | None) -> str:
-    """存、删这人的推送（POST /api/push）。form 同 notify.toml 解析出的表（{push, bark: {key, server?, encrypt_key?}} 或 {push, ntfy: {topic, server?, token?}}）；
-    为空或 push 为空是删掉。先照 push.parse 校验，不过抛 ConfigError、不写。"""
+    """存、删这人的推送（POST /api/push）。form 同 notify.toml 解析出的表（{push, bark: {key, server?, encrypt_key?}, mute?} 或 {push, ntfy: {topic, server?, token?}, mute?}）；
+    为空或显式传 push 为空是删掉；不含 push 仅含 mute、或同渠道带 keep_credentials=True 时保留已保存的密钥原文，只更新类别偏好或填写的字段。
+    先照 push.parse 校验，不过抛 ConfigError、不写。"""
     f = user_push_file(name)
-    if not form or form.get("push") in (None, ""):
+    if not form or ("push" in form and form.get("push") in (None, "")):
         f.unlink(missing_ok=True)
         return "删掉了你的推送：看板不再推给你"
+    if "push" not in form and "mute" in form:
+        cur = user_push(name)
+        if not cur:
+            raise ConfigError("还没填推送：先填写推送方式与密钥")
+        try:
+            mute = P.parse_mute(form.get("mute"), "推送")
+        except P.ConfError as e:
+            raise ConfigError(str(e)) from None
+        c = {**cur, "mute": mute}
+        f.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(f, P.dump(c), mode=0o600)
+        return "已更新推送类别偏好；点「测试推送」看手机收不收得到"
+    merged = form
+    if form.get("keep_credentials"):
+        try:
+            cur = user_push(name)
+        except ConfigError:
+            cur = None
+        kind = form.get("push")
+        if cur and cur.get("push") == kind:
+            sec = dict(form.get(kind) or {}) if isinstance(form.get(kind), dict) else {}
+            need = "key" if kind == "bark" else "topic"
+            opt = "encrypt_key" if kind == "bark" else "token"
+            if not (isinstance(sec.get(need), str) and sec[need].strip()):
+                sec[need] = cur[need]
+            if not sec.get("server") and cur.get("server"):
+                sec["server"] = cur["server"]
+            if not sec.get(opt) and cur.get(opt) and not form.get("clear_secret"):
+                sec[opt] = cur[opt]
+            merged = {**form, kind: sec}
     try:
-        c = _personal_push(P.parse(form, "推送"))
+        c = _personal_push(P.parse(merged, "推送"))
     except P.ConfError as e:
         raise ConfigError(str(e)) from None
     f.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(f, P.dump(c), mode=0o600)
-    return f"存好了：推到 {P.target(c)}；点「试推」看手机收不收得到"
+    return f"存好了：推到 {P.target(c)}；点「测试推送」看手机收不收得到"
 
 
 def user_push_test(name: str) -> str:

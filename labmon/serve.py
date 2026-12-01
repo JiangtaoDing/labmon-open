@@ -283,7 +283,7 @@ class Project(_Collector):
         a = U.account(U.owner_of(self.id))
         if first or not new or not a or a["role"] == "admin":
             return []
-        notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new], to=[a["name"]])
+        notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new], to=[a["name"]], cat="project_alert")
         return new
 
     def snapshot(self) -> dict | None:
@@ -363,7 +363,15 @@ class Overview(_Collector):
                 return
             self.wake_moved(snap)
             auto_msgs = FO.auto_tick(snap)      # 平台登录态低频探活、临期推送与两段式自动续租（#319，仅主节点且默认关闭自动续租）
-            notify(snap["notices"] + auto_msgs)             # 掉线、恢复、租期将到：弹系统通知
+            groups = snap.get("notice_groups")
+            if isinstance(groups, dict):
+                for cat, msgs in groups.items():
+                    if msgs:
+                        notify(msgs, cat=cat)
+            elif snap.get("notices"):
+                notify(snap["notices"], cat="host_lease")
+            if auto_msgs:
+                notify(auto_msgs, cat="fleet_ops")
             push_host_users(snap.get("host_notices") or {})
             for msg in snap["notices"] + auto_msgs + O.relaunch(snap):   # 容器重启后自动拉起 worker（主机清单 worker = "auto"）
                 log("全局页：" + msg)
@@ -394,7 +402,7 @@ def push_host_users(per_host: dict[str, list[str]]) -> None:
     for hid, msgs in per_host.items():
         who = [n for n in host_users(hs.get(hid)) if (U.account(n) or {}).get("role") == "user"]
         if who and msgs:
-            notify(msgs, to=who)
+            notify(msgs, to=who, cat="host_lease")
 
 
 class Fleet:
@@ -416,7 +424,7 @@ class Fleet:
     def tick(self, force: str | None = None) -> None:
         with self.lock:                              # 备用（#163）时 fleet.tick 什么都不做
             msgs = F.tick(force=force, busy=FO.busy())
-        notify(msgs)                                # 只有掉线、恢复、租期将到弹通知
+        notify(msgs, cat="host_lease")              # 只有掉线、恢复、租期将到弹通知
         for m in msgs:
             log("组内服务器：" + m)
 
@@ -974,7 +982,7 @@ class Handler(BaseHTTPRequestHandler):
             out["fleet_person_error"] = perr
         if out["account"]:                             # 浏览器会话（「我的账号」）：自己的推送（只有打码的目标，#167）
             self._client_tokens(out["tokens"])
-            out["push"] = S.push_view(who.name)
+            out["push"] = S.push_view(who.name, admin=out["admin"])
         out["colab"] = EP.get_colab(who.name)          # 个人 Colab 额度状态（#281，仅本人可见）
         return out
 
@@ -1317,10 +1325,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"token": raw, **tok, "commit": DP.RUNNING["commit"], "msg": f"建好了令牌「{tok['name']}」：原文只显示这一次，现在复制"})
             if act == "revoke":
                 return self._json(200, {"msg": U.revoke(who.name, who.name, ids=[s("id")])})
-            if act == "push":                          # 自己的推送（#167）：{"push": "bark"|"ntfy"|null, "bark"|"ntfy": {...}}，null 是删掉
+            if act == "push":                          # 自己的推送（#167、#352）：{"push": "bark"|"ntfy"|null, "bark"|"ntfy": {...}, "mute": [...]}，null 是删掉；仅传 mute 保留原密钥
                 msg = S.set_user_push(who.name, body)
-                log(f"账号：{who.name} {'删了' if not body.get('push') else '改了'}自己的推送")
-                return self._json(200, {"msg": msg, "push": S.push_view(who.name)})
+                removed = not body or ("push" in body and body.get("push") in (None, ""))
+                log(f"账号：{who.name} {'删了' if removed else '改了'}自己的推送")
+                return self._json(200, {"msg": msg, "push": S.push_view(who.name, admin=who.role == "admin")})
             if act == "push/test":
                 return self._json(200, {"msg": S.user_push_test(who.name)})
             if act == "users/add":

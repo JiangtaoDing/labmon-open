@@ -182,6 +182,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("bfor" in d && POP?.sel) { t.checked ? POP.sel.add(d.bfor) : POP.sel.delete(d.bfor); return; }
   if ("owner" in d && POP?.k === "owner") { POP.owner = t.value; return; }
   if ("achost" in d && POP?.k === "acc-hosts") { t.checked ? POP.sel.add(d.achost) : POP.sel.delete(d.achost); return; }
+  if ("pushcat" in d && POP?.k === "acc-push") { POP.mute ||= new Set(); t.checked ? POP.mute.delete(d.pushcat) : POP.mute.add(d.pushcat); return; }
   if ("popField" in d && POP?.draft && t.type === "radio") { POP.draft[d.popField] = t.value; return; }
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("assignto" in d && APICK && !APICK.busy) { APICK.to = d.assignto; APICK.err = null; return render(false); }   // 给项目用：抽屉内选项目

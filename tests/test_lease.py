@@ -157,7 +157,7 @@ class TwoServersTest(Base):
             self.assertFalse(LS.primary())
             self.set_lease("a-1", LS.TTL + 5)
             ov.once()
-            self.assertEqual((co.called, nt.called), (True, True))
+            self.assertEqual((co.called, rl.called), (True, True))
         self.assertTrue(LS.primary())
         self.assertTrue((self.d / "b" / "overview" / "snapshot.json").exists())
 
@@ -188,7 +188,7 @@ class TwoServersTest(Base):
         (self.wh / LS.FILE).write_text("garbage")
         with mock.patch.object(S, "notify") as nt:
             self.assertEqual(LS.tick(), "standby")
-        self.assertEqual(nt.call_args.kwargs, {"force": True})
+        self.assertEqual(nt.call_args.kwargs, {"force": True, "cat": "service"})
         self.assertIn("写坏了", LS.text())
         self.assertEqual((self.wh / LS.FILE).read_text(), "garbage")
         with contextlib.redirect_stdout(io.StringIO()):

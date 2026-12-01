@@ -22,7 +22,7 @@
 | 13 | 页面上的时刻文字：月-日 时:分、月-日、时:分、今天只写时分 | `ts`、`tsMD`、`tsHM`、`tsNear`（common.js） |
 | 14 | 时长文字 | 页面上 `dur`（common.js）；看板 Python 侧 `config.fmt_dur` |
 | 15 | 看板服务交给系统托管 | `service._write_and_restart`、`service._args`（`_read`）、`service.restart`、`service.restart_later`、`service.stop`、`service.installed` |
-| 16 | 服务日志的一行；系统通知 | `service.log`；`service.notify`（`service.push_conf`、`labmon notify test`、`service.notify_test`）；推送本身（`notify.toml`）只在 `labmon/push.py`（`push.load`、`push.one`、`push.target`、`push.err`） |
+| 16 | 服务日志的一行；系统通知与推送事件类别过滤 | `service.log`；`service.notify`（`cat=` 按类别过滤，`service.push_conf`、`service.push_view`、`service.set_user_push`、`service.user_push_test`、`labmon notify test`、`service.notify_test`）；推送本身（`notify.toml` 与 `notify.d/<账号>.toml`）只在 `labmon/push.py`（`push.EVENT_CATS`、`push.event_cats`、`push.parse_mute`、`push.enabled`、`push.load`、`push.one`、`push.target`、`push.err`） |
 | 17 | 秘密；外部机专用 SSH 密钥对（零私钥上传） | `platform.secrets_root`、`platform.secret`、`platform.set_secret`、`platform.del_secret`、`platform.prompt_secret`（`labmon secret`）；平台操作登录取密码 `platform.password`；外部机专用密钥 `platform.ssh_key_path`、`platform.ensure_ssh_key`、`platform.ssh_key_info`、`platform.del_ssh_key`、`platform.ssh_identity`、`platform.ssh_auth_cmd` |
 | 18 | 看板服务所在机的体检 | `hostcheck.enabled`、`hostcheck.tick`（`run_ps`、`read_win`、`read_updates`、`read_wsl`、`sample`、`judge`、`due`）、`hostcheck.view`（`hostcheck`）；页面上 `svcCard`（overview_js/home.js） |
 | 19 | 看板服务的计划维护 | `maint.until`、`maint.start`、`maint.stop`（`overview/maint.json`）；读它的：`serve.health`、`hostcheck.loop`（`tick`）、`hostcheck.view` |

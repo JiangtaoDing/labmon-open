@@ -4732,5 +4732,74 @@ t("overview", "#326 窗口内暂未自动续租原因卡片与主机概况条展
   ok(!hNoForce.includes("将于到期前 0 分钟强续"), "force_renew_min 为 0 时不应出现强续尾巴");
 });
 
+ta("auth", "#352 推送弹窗指引、类别开关免重填密钥、令牌/Colab 提示与无项目空首页引导", async () => {
+  const userCats = [
+    {id: "project_alert", label: "项目异常与告警", desc: "项目任务、磁盘、等待会话等给用户的告警"},
+    {id: "host_lease", label: "主机掉线与租期", desc: "可用主机与本人服务器的掉线、恢复、租期到期及保卡提醒"},
+  ];
+  const adminCats = [
+    ...userCats,
+    {id: "fleet_ops", label: "组内运维与平台操作", desc: "续租、开关机、换节点、开机、借用与共享盘告警"},
+    {id: "service", label: "看板服务与主备", desc: "看板宿主机体检与主备服务租约切换"},
+  ];
+  const uMe = {
+    ...OWNER_ME,
+    push: {set: true, kind: "bark", target: "Bark https://api.day.app，设备 key abc…yz，推送加密", mute: ["host_lease"], cats: userCats},
+  };
+  const aMe = {
+    ...ADMIN_ME,
+    push: {set: false, mute: [], cats: adminCats},
+  };
+  // 1. 普通用户推送页：仅见 2 个类别、Bark/ntfy 动态指引、测试推送提示、只改开关不要求重填密钥
+  const U = accCtx(OVU, uMe, "#/me/push");
+  run(U, "ACC.at.me = 1; ACC.me = " + JSON.stringify(uMe));
+  run(U, 'accAct("push")');
+  const barkH = page(U, "#/me/push");
+  clean(barkH, "#352 bark push popup");
+  has(barkH, "App Store 下载 Bark App", "Bark 弹窗应有填写指引");
+  has(barkH, "测试推送", "推送页应有测试推送引导与按钮");
+  has(barkH, 'data-pushcat="project_alert"'); has(barkH, 'data-pushcat="host_lease"');
+  ok(!barkH.includes('data-pushcat="fleet_ops"'), "普通用户不应看到管理员专属推送类别");
+  has(barkH, "已关闭类别：主机掉线与租期", "卡片摘要应展示已关闭类别");
+  // 切换到 ntfy 动态展示 ntfy 指引
+  run(U, 'POP.kind = "ntfy"; render(false)');
+  const ntfyH = el(U, "view").innerHTML;
+  has(ntfyH, "ntfy App", "ntfy 弹窗应展示 ntfy 填写指引");
+  has(ntfyH, "ntfy.sh", "ntfy 弹窗应说明公开服免令牌");
+  // 切回 bark，留空密钥，仅修改 mute 类别开关提交，应发送 {mute: [...]} 而不要求重填密钥
+  run(U, 'POP.kind = "bark"; POP.mute = new Set(["project_alert"]); SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已更新推送类别偏好"})}); };');
+  await run(U, 'accAct("pushgo")');
+  const sent = run(U, "SF");
+  ok(sent.length === 1 && sent[0][0] === "api/push", "仅改开关应调用 api/push");
+  ok(JSON.stringify(sent[0][1]) === JSON.stringify({mute: ["project_alert"]}), "仅改开关时应只传 mute 保留原密钥");
+
+  // 2. 管理员推送弹窗应看到 4 个类别，且恶意类别文字被转义
+  const A = accCtx(OV, aMe, "#/me/push");
+  const badCats = [...adminCats, {id: "fleet_ops", label: "组内" + BAD, desc: "说明" + BAD}];
+  run(A, "ACC.at.me = 1; ACC.me = " + JSON.stringify({...aMe, push: {...aMe.push, cats: badCats}}));
+  run(A, 'accAct("push")');
+  const admH = page(A, "#/me/push");
+  clean(admH, "#352 admin push popup xss");
+  has(admH, 'data-pushcat="fleet_ops"'); has(admH, 'data-pushcat="service"');
+
+  // 3. 令牌页灰字提示 & 我的 Colab 用途说明
+  const tokH = page(U, "#/me/tokens");
+  has(tokH, "labmon login", "令牌页应提示日常用 labmon login 自动生成");
+  has(tokH, "一般无需手动新建", "令牌页应提示一般无需手动新建");
+  const ovMeH = page(U, "#/me");
+  has(ovMeH, "Google Colab", "我的 Colab 应补一句简短用途说明");
+
+  // 4. 普通用户无项目空首页引导卡片
+  const emptySnap = JSON.parse(JSON.stringify(OVU));
+  emptySnap.projects = [];
+  const EU = accCtx(emptySnap, {...uMe, own: []}, "#/");
+  const homeH = page(EU, "#/");
+  clean(homeH, "#352 empty home guide");
+  has(homeH, "开始使用", "无项目普通用户首页应显示开始使用引导");
+  has(homeH, "前往我的账号下载脚本", "空首页引导应直达我的账号下载脚本");
+  has(homeH, "复制给 AI 的上手指令", "空首页引导应可一键复制给 AI 的上手指令");
+  has(homeH, "设置手机推送", "空首页引导应提供设置手机推送入口");
+});
+
 
 Promise.all(PEND).then(() => process.stdout.write(JSON.stringify(R)));

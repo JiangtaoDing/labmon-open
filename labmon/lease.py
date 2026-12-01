@@ -294,7 +294,7 @@ def decide(readings: dict[str, list[dict]], hs: list[str], t: float | None = Non
         from .service import log, notify            # service 在 notify 里延迟 import 本模块，这里同样延迟
         log(msg)
         if role == "standby" and (was == "primary" or bad):
-            notify([msg], force=True)
+            notify([msg], force=True, cat="service")
     return role
 
 

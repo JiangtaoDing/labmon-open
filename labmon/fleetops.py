@@ -691,7 +691,7 @@ def _srv(sid: str, **flags) -> None:
 
 def _probe(sid: str) -> tuple[str | None, str]:
     """现在探一次这一台（与看板共用状态与锁），返回 (状态, 在跑什么)；连不上算 down。"""
-    notify(F.tick(force=sid, busy=busy()))
+    notify(F.tick(force=sid, busy=busy()), cat="host_lease")
     st = F._load_state().get(sid) or {}
     if st.get("fails"):
         return "down", st.get("error") or "连不上"
@@ -924,14 +924,14 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
                 if auto_mode == "force" and not s.get("mine") and not F.borrowed(s):
                     accts = _holder_accounts(s.get("holder"))
                     if accts:
-                        notify([f"{s['holder']}（{sid}）临期强制续租已完成，已拉起保活（{note}）"], to=accts)
+                        notify([f"{s['holder']}（{sid}）临期强制续租已完成，已拉起保活（{note}）"], to=accts, cat="host_lease")
             if s is plan[-1][0]:
                 r.done(note)
             else:
                 r.step(note)
         cur = None
         prefix = "临期强制续租完成" if auto_mode == "force" else "自动续租完成" if auto_mode == "gentle" else "续租完成"
-        notify([f"{prefix}：{'、'.join(done)}"])
+        notify([f"{prefix}：{'、'.join(done)}"], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
         note = _note("renew", cur, (cur["label"] if cur.get("mine") else cur["holder"]) if cur else None,
                      op().get("servers", {}).get(cur["id"], {}) if cur else {})
@@ -947,7 +947,7 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
                     _finish_auto_try(sid, auto_end, auto_mode, ok=False, err=str(x))
         steps = op().get("steps") or []
         r.fail(x, note)
-        notify([f"续租停在「{steps[r.i]['name'] if r.i < len(steps) else '?'}」：{x}。{note}"])
+        notify([f"续租停在「{steps[r.i]['name'] if r.i < len(steps) else '?'}」：{x}。{note}"], cat="fleet_ops")
 
 
 def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], password=P.password,
@@ -1000,11 +1000,11 @@ def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], pass
         _finish_recover_try(sid, down_since, ok=True, err=None, t=t1)
         r.done(note)
         ok_msg = f"平台异常停机自动拉起完成：{label}（{note}）"
-        notify([ok_msg])
+        notify([ok_msg], cat="fleet_ops")
         if not s.get("mine"):
             accts = _holder_accounts(s.get("holder"))
             if accts:
-                notify([ok_msg], to=accts)
+                notify([ok_msg], to=accts, cat="host_lease")
     except Exception as x:  # noqa: BLE001 — 失败即熔断转人工，绝不重试
         _finish_recover_try(sid, down_since, ok=False, err=str(x))
         note = _note("recover", s, s["label"] if s.get("mine") else s["holder"],
@@ -1013,11 +1013,11 @@ def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], pass
         r.fail(x, note)
         err_msg = f"紧急：{label} 异常停机自动拉起失败（本次掉线已熔断不再重试，请人工介入）：停在「{steps[r.i]['name'] if r.i < len(steps) else '?'}」：{x}。{note}"
         log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": err_msg}])
-        notify([err_msg])
+        notify([err_msg], cat="fleet_ops")
         if not s.get("mine"):
             accts = _holder_accounts(s.get("holder"))
             if accts:
-                notify([err_msg], to=accts)
+                notify([err_msg], to=accts, cat="host_lease")
 
 
 def run_ka(cfg: dict, cli, code, ids: list[str], ssh_poll: float = 30, ssh_wait_s: float = 300,
@@ -1294,7 +1294,7 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
             _mark_off(hosts, old, oj, time.time() if t is None else t)
             if kind == "off":
                 r.done("已停；自用主机已标成归还，看板不再连它" if old.get("mine") else "已停；这台不再探，也不提醒租期")
-                notify([f"{old['holder']}（{sid0}）关机完成"])
+                notify([f"{old['holder']}（{sid0}）关机完成"], cat="fleet_ops")
                 return
             r.step(f"{_created(oj)} 创建的已停")
         else:
@@ -1336,11 +1336,11 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
             O.clear_sent(new["id"])
             O.clear_relaunch(new["id"])
         r.done(note)
-        notify([f"{name}（{new['id']}）{'换节点' if kind == 'move' else '开机'}完成：{conn['cmd']}"])
+        notify([f"{name}（{new['id']}）{'换节点' if kind == 'move' else '开机'}完成：{conn['cmd']}"], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
         note = _note(kind, old, name, op().get("servers", {}).get(key, {}))
         r.fail(x, note)
-        notify([f"{name or key} {OP_NAMES[kind]}停下：{x}"])
+        notify([f"{name or key} {OP_NAMES[kind]}停下：{x}"], cat="fleet_ops")
 
 
 # ---------- 平台登录态低频探活与两段式自动续租（#319） ----------
@@ -1639,14 +1639,16 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     cands.sort(key=lambda x: x[0])
 
     out: list[str] = []
-    push_to = notify_fn or notify
 
     def _alert_holder_and_admin(s: dict, msg: str) -> None:
         out.append(msg)
         if not s.get("mine"):
             accts = _holder_accounts(s.get("holder"))
             if accts:
-                push_to([msg], to=accts)
+                if notify_fn is not None:
+                    notify_fn([msg], to=accts)
+                else:
+                    notify([msg], to=accts, cat="host_lease")
 
     for left, end, s, is_idle, summary, worker_side in cands:
         sid = s["id"]
@@ -1833,14 +1835,16 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
     logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
     cli = SESS.get("cli") if logged_in else None
     out: list[str] = []
-    push_to = notify_fn or notify
 
     def _alert_holder_and_admin(s: dict, msg: str) -> None:
         out.append(msg)
         if not s.get("mine"):
             accts = _holder_accounts(s.get("holder"))
             if accts:
-                push_to([msg], to=accts)
+                if notify_fn is not None:
+                    notify_fn([msg], to=accts)
+                else:
+                    notify([msg], to=accts, cat="host_lease")
 
     def _warn_auth_lost(s: dict, since: float, why: str | None = None) -> None:
         sid = s["id"]

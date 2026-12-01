@@ -330,7 +330,7 @@ def loop() -> None:
     while True:
         try:
             msgs = tick(maint_until=MT.until(), push=LS.primary())   # 备用（#163）只记状态：主那台推，两台都推就重了
-            notify(msgs)
+            notify(msgs, cat="service")
             for m in msgs:
                 log("体检：" + m)
         except Exception:  # noqa: BLE001 — 体检出错不影响看板

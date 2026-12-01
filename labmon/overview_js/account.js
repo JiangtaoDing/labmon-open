@@ -89,7 +89,8 @@ async function accAct(act, d = {}) {
   }
   if (act === "hostsgo" && popIs("acc-hosts", n)) return accPost("users/hosts", {name: n, hosts: [...POP.sel]}, "list", "users");
   if (act === "push") {
-    popToggle("acc-push", ME.name, {kind: ME.push?.kind || "bark"}); ACC.err = null; return render(false);
+    const P = (ACC.me || ME).push || {};
+    popToggle("acc-push", ME.name, {kind: P.kind || "bark", mute: new Set(P.mute || [])}); ACC.err = null; return render(false);
   }
   if (act === "pushrm") {
     popToggle("acc-pushrm", ME.name); ACC.err = null; return render(false);
@@ -108,10 +109,19 @@ async function accAct(act, d = {}) {
     return accPost("ephemeral/colab", {expire_at: null}, "colab", "me", () => { poll(); });
   }
   if (act === "pushgo" && popIs("acc-push", ME.name)) {
-    const k = POP.kind, target = v("acpushkey").trim(), secret = v("acpushsecret");
-    if (!target) { ACC.err = {k: "pop", m: k === "bark" ? "要填 Bark 推送密钥" : "要填 ntfy 主题"}; return render(false); }
+    const P = (ACC.me || ME).push || {}, k = POP.kind, target = v("acpushkey").trim(), secret = v("acpushsecret");
+    const mute = [...(POP.mute || [])];
+    const sameSet = !!(P.set && P.kind === k);
+    if (!target) {
+      if (sameSet && !secret) return accPost("push", {mute}, "push", "me");
+      if (sameSet) {
+        const conf = k === "bark" ? {encrypt_key: secret} : {token: secret};
+        return accPost("push", {push: k, keep_credentials: true, [k]: conf, mute}, "push", "me");
+      }
+      ACC.err = {k: "pop", m: k === "bark" ? "要填 Bark 推送密钥" : "要填 ntfy 主题"}; return render(false);
+    }
     const conf = k === "bark" ? {key: target, encrypt_key: secret} : {topic: target, token: secret};
-    return accPost("push", {push: k, [k]: conf}, "push", "me");
+    return accPost("push", {push: k, [k]: conf, mute}, "push", "me");
   }
   if (act === "showx") { ACC.show = null; return render(false); }
   if (act === "out") { await postJSON("api/logout", {}).catch(() => null); return toLogin(); }
@@ -178,21 +188,39 @@ function accItem(x, info, owner = "") {
   return `<div class="urow sm-row"><div class="u">${icon(tok ? "lock" : "user")}<div class="t">${name}${tok ? "" : ` <span class="sm mut">${recent}</span>`}<div class="sm mut">${when}</div>${tok ? accClient(x) : ""}</div></div>
     ${btn ? `<div class="acts">${btn}</div>` : ""}</div>`;
 }
+const PUSH_CATS_DEF = [
+  {id: "project_alert", label: "项目异常与告警", desc: "项目任务、磁盘、等待会话等给用户的告警"},
+  {id: "host_lease", label: "主机掉线与租期", desc: "可用主机与本人服务器的掉线、恢复、租期到期及保卡提醒"},
+];
 function pushSec(M) {
   const P = M.push || {}, name = M.name, open = popIs("acc-push", name), bark = POP?.kind !== "ntfy";
+  const cats = Array.isArray(P.cats) && P.cats.length ? P.cats : PUSH_CATS_DEF;
+  const sameSet = !!(P.set && P.kind === (POP?.kind || "bark"));
   const b = (act, title) => `<button class="btn" data-acc="${act}" ${ACC.busy ? "disabled" : ""}>${title}</button>`;
+  const guide = bark
+    ? "iOS 在 App Store 下载 Bark App，打开后只填推送地址域名后的那段 key（不要填整条链接）；可选 16 / 24 / 32 位 AES 加密密钥，需与 App「推送加密」一致。"
+    : "安卓或多端安装 ntfy App，订阅一个不易被猜到的随机主题名填入下方；使用公开服（ntfy.sh）时访问令牌留空即可。";
+  const keyPh = sameSet ? "已保存，留空保持不变" : bark ? "域名后那段设备 key（非整条链接）" : "自定义随机主题名，如 labmon-abc123";
+  const secPh = sameSet ? "已保存，留空保持不变" : bark ? "16 / 24 / 32 位 AES 密钥，与 App 一致" : "公开服免填；自建鉴权服选填";
+  const catList = `<div class="field"><span>接收推送类别</span><div class="rg-tos">${cats.map(c =>
+    `<label class="rg-to"><input type="checkbox" data-pushcat="${esc(c.id)}"${!(POP?.mute?.has(c.id)) ? " checked" : ""}><span><b>${esc(c.label)}</b><div class="sm mut">${esc(c.desc)}</div></span></label>`).join("")}</div></div>`;
   const edit = popConfirm(b("push", P.set ? "更换推送配置" : "设置推送"), open, open ? `<div class="aform acc-pop-form">
     <div class="field"><span>推送方式</span><div class="seg form-seg" role="radiogroup" aria-label="推送方式">
       <button type="button" role="radio" aria-checked="${bark}" class="${bark ? "on" : ""}" data-pushkind="bark">Bark</button>
       <button type="button" role="radio" aria-checked="${!bark}" class="${!bark ? "on" : ""}" data-pushkind="ntfy">ntfy</button>
     </div></div>
-    <label>${bark ? "推送密钥" : "主题"}<input id="acpushkey" class="ain" type="password" autocomplete="off"></label>
-    <label>${bark ? "加密密钥（可选）" : "访问令牌（可选）"}<input id="acpushsecret" class="ain" type="password" autocomplete="off"></label></div>
+    <p class="sm mut">${esc(guide)}</p>
+    <label>${bark ? "推送密钥" : "主题"}<input id="acpushkey" class="ain" type="password" placeholder="${esc(keyPh)}" autocomplete="off"></label>
+    <label>${bark ? "加密密钥（可选）" : "访问令牌（可选）"}<input id="acpushsecret" class="ain" type="password" placeholder="${esc(secPh)}" autocomplete="off"></label>
+    ${catList}
+    <p class="sm mut">保存后可点「测试推送」验证手机能否收到（测试推送不受上方开关静音影响）。</p></div>
     ${accLine("pop")}` : "", accGo("pushgo", name, "保存"), true);
   const rm = P.set || P.error ? popConfirm(b("pushrm", "删除推送配置"), popIs("acc-pushrm", name),
     `<div class="rn-note">删除这份配置后，看板停止向这个目标推送。</div>${accLine("pop")}`, accGo("pushrmgo", name, "删除", true)) : "";
+  const mutedNames = (P.mute || []).map(id => cats.find(c => c.id === id)?.label || id);
+  const prefNote = P.set ? `<div class="sm mut" style="margin-top:6px">${mutedNames.length ? `已关闭类别：${mutedNames.map(esc).join("、")}` : "已开启全部可选推送类别"}</div>` : "";
   return dSec("推送", `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(P.target) : "还没设置推送"}</span>
-    ${edit}${P.set ? b("pushtest", "试推") : ""}${rm}</div>${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`);
+    ${edit}${P.set ? b("pushtest", "测试推送") : ""}${rm}</div>${prefNote}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`);
 }
 function aiOnboardPrompt() {
   return [
@@ -273,7 +301,7 @@ function myColabSec(M) {
     ? `<label class="sm" style="display:inline-flex;align-items:center;gap:6px">项目<select class="ain sm-sel" data-colabproj aria-label="选择 Colab 接入项目">${myProjs.map(p => `<option value="${esc(p)}"${p === selProj ? " selected" : ""}>${esc(p)}</option>`).join("")}</select></label>`
     : "";
   return `<section class="card"><details class="dfold">
-    <summary class="row wrap" style="gap:8px;align-items:center"><b>我的 Colab</b><span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(sumParts.join(" · "))}</span><span class="sm mut">仅本人可见 · 总览按需显示个人额度摘要</span></summary>
+    <summary class="row wrap" style="gap:8px;align-items:center"><b>我的 Colab</b><span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(sumParts.join(" · "))}</span><span class="sm mut">仅本人可见 · 用于接入个人 Google Colab 无头跑任务并在总览按需查看 CU 额度，不用可忽略</span></summary>
     <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
       <div class="row wrap" style="gap:8px;align-items:center">
         <button type="button" class="btn ${on ? "" : "pri"} mini-btn" data-acc="colab-toggle" ${ACC.busy ? "disabled" : ""}>${on ? "关闭总览摘要" : "开启总览摘要"}</button>
@@ -576,10 +604,10 @@ function mePage(tab) {
   const draft = popIs("acc-tok", M.name) ? POP.draft : {};
   const sel = draft.toks || (M.token_scopes || [])[0];
   const opts = (M.token_scopes || []).map(s => `<label class="rg-to"><input type="radio" name="acs" data-pop-field="toks" value="${esc(s)}"${s === sel ? " checked" : ""}><span><b>${esc(info[s]?.[0] || s)}</b>${info[s]?.[1] ? `<div class="sm mut">${esc(info[s][1])}</div>` : ""}</span></label>`).join("");
-  const toks = dSec("令牌", `<div class="sm mut" style="margin-bottom:8px">给脚本与命令行用（部署脚本、备份）：请求头带 <code>Authorization: Bearer &lt;令牌&gt;</code>。原文只在建好时显示一次，看板只存哈希。</div>
+  const toks = dSec("令牌", `<div class="sm mut" style="margin-bottom:8px">日常命令行/AI 用 <code>labmon login</code> 自动生成，一般无需手动新建；仅独立脚本（部署、备份、Colab 无头接入）才需手动创建。请求头带 <code>Authorization: Bearer &lt;令牌&gt;</code>，原文只在建好时显示一次，看板只存哈希。</div>
       ${tk.length ? `<div class="ulist">${tk.map(x => accItem(x, info)).join("")}</div>` : `<div class="empty">还没有令牌。</div>`}
       ${accShow("tok")}${accLine("tok")}`,
-    `<span class="sm mut">${tk.length} 个</span><span class="sp"></span>${accountFormPop("tok", M.name, "创建令牌", `
+    `<span class="sm mut">${tk.length} 个 · 日常用 <code>labmon login</code> 自动生成，一般无需手动新建</span><span class="sp"></span>${accountFormPop("tok", M.name, "创建令牌", `
       <label>名称<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="如：部署脚本" maxlength="40" autocomplete="off"></label>
       <div class="field"><span>能做什么</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="能做什么">${opts}</div></div>`)}`);
   if (tab === "tokens") return head + toks;

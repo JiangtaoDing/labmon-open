@@ -223,7 +223,7 @@ class AutoRecoverTest(unittest.TestCase):
         self.assertIsNone(op.get("error"), op)
         self.assertEqual(ka_called, ["a"])
         # 管理员通知 + 持有人 alice 通知
-        self.assertTrue(any(not kw for _, kw in notified))
+        self.assertTrue(any(not kw.get("to") for _, kw in notified))
         self.assertTrue(any(kw.get("to") == ["alice"] for _, kw in notified))
         # boot.json 已更新为新作业，src="自动拉起"
         b = FO.boot()["a"]

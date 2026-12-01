@@ -235,7 +235,7 @@ def show(sid: str | None = None, probe: bool = False) -> int:
         if not LS.primary():                       # 备用的看板服务不探（#163，fleet.tick 里同样挡）：列的是当主时的最后一次
             print(f"[labmon] 没探：{LS.text()}")
         msgs = F.tick(force=sid, cfg=cfg, busy=FO.busy())
-        notify(msgs)                               # 与看板一样弹通知（已提醒过的看板不会再弹）
+        notify(msgs, cat="host_lease")             # 与看板一样弹通知（已提醒过的看板不会再弹）
         for m in msgs:
             print("  通知：" + m)
     v = view(cfg=cfg)
