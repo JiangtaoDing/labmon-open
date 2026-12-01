@@ -879,12 +879,8 @@ pool = "pool-public"
         with mock.patch.object(CO, "run_probe", side_effect=lambda cfg, h: (probed.append(h["id"]), ({}, None))[1]):
             snap = CO.collect(PJ.load_cfg("p-admin"), out_dir=PJ.out_dir("p-admin"), use_ssh=True)
         self.assertNotIn("srv-alice", probed)
-        sh = next(h for h in snap["hosts"] if h["id"] == "srv-alice")
-        self.assertFalse(sh["ok"])
-        self.assertEqual(sh["returned"], C.parse_time("2026-11-20 18:00"))
-        self.assertEqual(sh["error"], "已归还")
-        self.assertNotIn("gpus", sh)
-        self.assertNotIn("cpu", sh)
+        # #417：不在本项目可用算力范围内且无活跃任务的他人 member_auto 主机直接从项目快照移除，不留僵尸卡片
+        self.assertNotIn("srv-alice", [h["id"] for h in snap["hosts"]])
 
         # 3. 归属人本人项目 p-alice 引用 srv-alice：照常作为在用主机保留 ssh 与 member_auto
         (PJ.cfg_file("p-alice")).write_text(

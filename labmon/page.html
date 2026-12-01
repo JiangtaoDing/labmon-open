@@ -370,15 +370,18 @@ function chartHover(svg, e) {
 }
 
 /* ---------- 顶栏与告警 ---------- */
+// 范围外但仍有活跃任务的边界主机徽章（#417，顶栏与资源卡共用唯一实现）
+const outOfScopeBadge = h => h.out_of_scope && !h.returned
+  ? ` <span class="badge b-warn" ${tip("该主机已不在本项目的可用算力范围内，仅因仍有在跑或排队任务而保留显示；任务结束后自动消失")}>范围外</span>` : "";
+
 // 告警按受众分（#142，common.js 的 forUser、alertBox）：给用户的算条数、进红框，只给实验会话的折在下面一行
 function topline() {
   const al = forUser(D.alerts);
   const age = Date.now() / 1000 - NOW, stale = age > (D.thresholds?.stale_s ?? 420);   // 与 labmon wait 的 collector_stale 同一门槛（config.stale_limit，缺省配置是 7 分钟）
-  const gone = D.hosts.filter(h => h.returned && !retShown(h));
   const pl = poolLanes().filter(l => l.unfinished);
-  const visibleHosts = D.hosts.filter(h => !gone.includes(h) && (!h.pool || pl.some(l => l.host === h.id) || !h.ok));
-  // 同池且正常在线、无借用、无严重 CPU 限流告警的主机 > 4 台时聚合为紧凑摘要，异常/离线/借用/已归还主机单独前置（#259）
-  const isPoolNorm = h => !h.pool && !h.returned && !h.ephemeral && h.ok && !h.stale && !h.borrow && !!h.pool_label && !cpuView(h).alert;
+  const visibleHosts = D.hosts.filter(h => (!h.returned || retShown(h)) && (!h.pool || pl.some(l => l.host === h.id) || !h.ok));
+  // 同池且正常在线、无借用、无严重 CPU 限流告警、在可用算力范围内的主机 > 4 台时聚合为紧凑摘要，异常/离线/借用/范围外/已归还主机单独前置（#259、#417）
+  const isPoolNorm = h => !h.pool && !h.returned && !h.ephemeral && !h.out_of_scope && h.ok && !h.stale && !h.borrow && !!h.pool_label && !cpuView(h).alert;
   const poolNorm = new Map();
   for (const h of visibleHosts) if (isPoolNorm(h)) {
     let a = poolNorm.get(h.pool_label);
@@ -402,7 +405,7 @@ function topline() {
     const cv = h.ok ? cpuView(h) : null;
     const pt = h.pool_label ? "\n" + poolBadgeTip(h) : "";
     const bad = !h.ok || !!h.stale || !!cv?.alert;
-    return `<span class="nw" ${tip((h.ok ? "探针正常" + (cv?.has ? "\n" + cv.tip : "") : h.error || "失败") + pt)}><span class="cdot" style="background:${bad ? "var(--bad)" : "var(--ok)"}"></span> ${esc(h.label)}</span>${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}`;
+    return `<span class="nw" ${tip((h.ok ? "探针正常" + (cv?.has ? "\n" + cv.tip : "") : h.error || "失败") + pt)}><span class="cdot" style="background:${bad ? "var(--bad)" : "var(--ok)"}"></span> ${esc(h.label)}</span>${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}`;
   };
   const renderPoolAgg = label => {
     const list = poolNorm.get(label);
@@ -414,15 +417,15 @@ function topline() {
   };
   let hostParts;
   if (aggPools.size) {
-    const isTopFirst = h => h.pool || h.returned || !h.ok || h.stale || !!h.borrow || !!cpuView(h).alert;
+    const isTopFirst = h => h.pool || h.returned || h.out_of_scope || !h.ok || h.stale || !!h.borrow || !!cpuView(h).alert;
     const singles = visibleHosts.filter(h => !(isPoolNorm(h) && aggPools.has(h.pool_label)));
     const first = singles.filter(isTopFirst), rest = singles.filter(h => !isTopFirst(h));
     hostParts = [...first.map(renderHost), ...rest.map(renderHost), ...[...aggPools].map(renderPoolAgg)];
   } else {
     hostParts = visibleHosts.map(renderHost);
   }
-  const hosts = hostParts.join(" ")
-    + (gone.length ? ` <span class="nw mut" ${tip(gone.map(h => `${h.label}：${ts(h.returned)} 归还`).join("\n") + "\n它们的车道照常显示结果")}>已还 ${gone.length} 台</span>` : "");
+  const hosts = hostParts.length ? hostParts.join(" ")
+    : `<span class="nw mut" ${tip("当前项目可用算力范围内暂无活跃主机，可在「管理 → 主机与队列 → 可用算力」配置")}>暂无可用主机</span>`;
   // 嵌在看板里：标题、更新时间、立即采集与连不上的提示都在看板顶栏上（看板经 embedState 取），这里只留主机与告警
   const title = `<div class="project-title">${LIVE ? '<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">← 全局调度</a>' : ""}<h1 ${tip(D.title)}>${esc(D.title)}</h1></div>`;
   const actions = LIVE ? `<div class="project-actions">${canWrite(D.id) ? `<button class="btn" data-now ${BUSY ? "disabled" : ""}>立即采集</button>` : ""}
@@ -852,7 +855,11 @@ function drawTimeline() {
   const showAll = LS.get("tlall", false), rows = [], used = new Set();
   const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
   let hidden = 0, hiddenDone = 0;
-  const att = D.attempts || [], extra = [...new Set([...D.jobs, ...att].map(j => j.host).filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
+  const att = D.attempts || [], extra = [...new Set([
+    ...D.lanes.filter(l => !l.pool).map(l => l.host),
+    ...D.jobs.map(j => j.host),
+    ...att.map(j => j.host),
+  ].filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
   const allShown = [...D.hosts.filter(h => !h.pool), ...extra].map(h => {
     const lanes = D.lanes.filter(l => l.host === h.id && !l.missing), ran = (l, hid) => att.some(x => x.lane === l.id && (x.host || l.host) === hid && win(x.t0, x.t1));
     const vis = [];
@@ -1416,12 +1423,12 @@ function resourcesCard() {
     if (wd || sh.length || loc) chips.push(storageChip(sg, sh, loc, lb, wd));
     const ephSt = h.ephemeral ? ephemeralState(h) : null;
     const dotCol = h.ok ? "var(--ok)" : h.ephemeral ? (ephSt.kind === "released" ? "var(--faint)" : ephSt.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)") : "var(--bad)";
-    const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : h.error || "失败")}></span> ${esc(h.label)}${h.ephemeral ? " " + ephemeralBadge(h) + (h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${h.stale ? ` <span class="sm" style="color:var(--bad)">（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
+    const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : h.error || "失败")}></span> ${esc(h.label)}${h.ephemeral ? " " + ephemeralBadge(h) + (h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}${h.stale ? ` <span class="sm" style="color:var(--bad)">（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
     out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">没有数据</div>`]));
   }
   const card = `<div class="card" style="margin-top:10px"><div class="row"><span class="hd">资源</span><span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>
     <div class="seg">${[6, 24].map(v => `<button data-rw="${v}" class="${v === hrs ? "on" : ""}">${v} 小时</button>`).join("")}</div></div>
-    ${out.join("")}</div>`;
+    ${out.length ? out.join("") : `<div class="sm mut" style="margin-top:8px">当前可用算力范围内暂无活跃主机。</div>`}</div>`;
   // 嵌在工作台里时主机资源与主机页重复，默认收起；独立项目页主机数 ≥ 4 时也默认折叠，并提示告警台数（#259）
   if (EMBED) return `<details class="res" ${SS.get("resOpen", false) ? "open" : ""}><summary>资源（主机按任务的明细见工作台的主机页）</summary>${card}</details>`;
   const activeHosts = D.hosts.filter(h => !h.pool && (!h.returned || retShown(h)));

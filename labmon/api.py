@@ -459,7 +459,7 @@ def check(pid: str, text: str, may=None, *, probe: bool = False) -> dict:
     with PJ._reg_locked():
         told = waits.check_told(cfg, waits.state_file(out), remember=PJ.cfg_file(pid).is_file())
     ign = cfg["ignored"]
-    cfg = C.lanes_cfg(cfg, snapshot(), out / ".labmon", time.time(), save=False)
+    cfg = C.lanes_cfg(cfg, snapshot(), out / ".labmon", time.time(), save=False, apply_scope=False)
     o, after = Out(), []
     if probe:
         for h in cfg["hosts"]:

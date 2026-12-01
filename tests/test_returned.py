@@ -401,11 +401,11 @@ class RegLanesTest(Base):
         self.assertEqual(snap["alerts"], [])
 
     def test_pool_lane(self):
-        # #24：交给算力池的清单（regs 里 host 为 pool）：项目页上一张「算力池」小卡与一条池车道，等着放到某台；
-        # 代读它的 here 不是本项目的主机，不进项目快照；池里没有 worker 管，不报队列进程不在
+        # #24、#417：交给算力池的清单（regs 里 host 为 pool）：项目页上有「算力池」小卡与一条池车道，等着放到某台；
+        # 项目处于不限模式时同时按 compute_scope 展开可用主机 here；池里没有 worker 管，不报队列进程不在
         self.regs(("pool", "pool", [("p1", str(self.root), "jobs/q.txt")]), ("here", "active", []))
         snap = C.collect(self.cfg())
-        self.assertEqual([(h["id"], h["label"], h.get("pool")) for h in snap["hosts"]], [("pool", "算力池", True)])
+        self.assertEqual([(h["id"], h["label"], h.get("pool")) for h in snap["hosts"]], [("here", "here", None), ("pool", "算力池", True)])
         ln, = snap["lanes"]
         self.assertEqual((ln["host"], ln.get("pool"), ln["alive"], ln["waiting"]), ("pool", True, False, C.POOL_WAIT))
         self.assertIn("a_done", {j["id"] for j in snap["jobs"]})          # 清单状态经 here 代读到了

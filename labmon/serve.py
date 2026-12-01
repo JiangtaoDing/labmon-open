@@ -2107,6 +2107,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(404, {"error": f"没有账号 {o}"})
                 msg = PJ.set_owner(pid, a["name"] if a else None, who.name)
                 self.board.overview.wake.set()
+                if pid in self.board.projects:
+                    self.board.projects[pid].wake.set()
             elif act == "compute":                     # 项目级可用算力范围（#357）：None 为不限，list[str] 为静态主机与 pool:<id>
                 if "compute" not in body:
                     return self._json(400, {"error": "缺少 compute 字段（null 为不限，或主机/算力池 ID 列表）"})
@@ -2115,6 +2117,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": "compute 要是 null 或主机/算力池 ID 字符串列表"})
                 msg = PJ.set_compute(pid, raw_c, who.name, who=who, check_owner=self.guard)
                 self.board.overview.wake.set()
+                if pid in self.board.projects:
+                    self.board.projects[pid].wake.set()
                 log(f"项目：{msg}")
                 return self._json(200, {"msg": msg, "compute": PJ.compute_view(pid, who=who)})
             elif act == "delete":

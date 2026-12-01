@@ -30,7 +30,7 @@ from . import lease as LS
 from . import pool as PO
 from . import projects as PJ
 from . import users as U
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, with_queues
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, user_hosts, with_queues
 from .fleet import worker_fresh
 from .health import link_step
 from .state import load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
@@ -143,14 +143,25 @@ def reg_sig(regs: list | None) -> dict[str, frozenset]:
     return {k: frozenset(v) for k, v in out.items()}
 
 
-def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True) -> dict:
-    """这一轮采集用的配置：按全局快照的登记拼好车道（reg_queues），登记带来的、项目里还没有的主机从用户级主机清单补上（config.with_queues）。
-    sd：项目状态目录（.labmon/，reg_lanes.json 在这里）；save=False 只看不记（labmon check）。"""
+def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True, apply_scope: bool = True) -> dict:
+    """这一轮采集用的配置：按全局快照的登记拼好车道（reg_queues），并统一按项目级可用算力范围（projects.compute_scope，#417）收口主机列表（config.with_queues）。
+    sd：项目状态目录（.labmon/，reg_lanes.json 在这里）；save=False 只看不记（labmon check）；apply_scope=False 保留 monitor.toml 原写主机供 labmon check 校验权限。"""
     f = sd / "reg_lanes.json"
     qs, mem = reg_queues(cfg, glob_snap.get("regs"), load_json(f, {}) or {}, t)
     if save:
         save_json(f, mem)
-    return with_queues(cfg, qs)
+    scope_hosts: list[str] | None = None
+    running_hosts: set[str] | None = None
+    pid = cfg.get("id")
+    if apply_scope and pid and (PJ.compute(pid) is not None or user_hosts()):
+        sc = PJ.compute_scope(pid)
+        scope_hosts = list(dict.fromkeys([*sc["static_hosts"], *sc["pool_hosts"], *sc["borrowed_hosts"]]))
+        # 登记已搬走但原主机上仍有本项目在跑的跨机任务时，将其纳入候选探测列表，交由 _prune_out_of_scope_hosts 按实际状态裁剪
+        running_hosts = {
+            str(e["id"]) for e in (glob_snap.get("hosts") or [])
+            if e.get("id") and any(j.get("project") == pid for j in (e.get("status") or {}).get("running") or [])
+        }
+    return with_queues(cfg, qs, scope_hosts=scope_hosts, extra_hosts=running_hosts)
 
 
 def run_probe(cfg: dict, host: dict) -> tuple[dict | None, str | None]:
@@ -519,6 +530,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
     # 算力池里这个项目待放的清单为什么还没放、从何时起等（全局快照 pool.lists）：池车道的等待原因与 pool_wait 告警用
     snap["pool"] = {k: v for k, v in ((glob_snap.get("pool") or {}).get("lists") or {}).items() if v.get("project") == cfg["id"]}
     ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t)
+    _prune_out_of_scope_hosts(snap, cfg["id"], glob_snap)
     _sync_returned_done(cfg, raw_by_host, sd, t)
     _groups(cfg, snap, state, ratios)
     _host_alerts(cfg, snap, state, hist, glob_snap, t)
@@ -681,12 +693,17 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             # 已归还：只留一张标注卡片；没有代读主机的队列沿用归还前最后一次采到的状态
             hs.update(fails=0, down=None)
             raw_by_host[h["id"]] = _last_probe(last_path)
-            snap["hosts"].append({"id": h["id"], "label": h["label"], "ok": False, "returned": h["returned"], "error": "已归还"})
+            rhd: dict = {"id": h["id"], "label": h["label"], "ok": False, "returned": h["returned"], "error": "已归还"}
+            if h.get("out_of_scope"):
+                rhd["out_of_scope"] = True
+            snap["hosts"].append(rhd)
             continue
         # 掉线判定与工作台同一处（link_step：连续至少 2 次、持续 DOWN_S 秒连不上才算）；掉线的原因就是探针的错误
         if link_step(hs, None if lan_off and h["ssh"] and not is_agent(h) else p is not None, t) == "down":
             hs["down"] = err
         hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "borrow": lent.get(h["id"]) or h.get("borrow")}
+        if h.get("out_of_scope"):
+            hd["out_of_scope"] = True
         le = (w_hosts.get(h["id"]) or {}).get("lease_end")
         if le is not None:
             hd["lease_end"] = le
@@ -812,6 +829,29 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> t
     snap["attempts"] = _attempts(snap, cfg["id"], t)
     state["multiseg"] = sorted(work["multi"])[-200:]
     return work["ratios"], quiet
+
+
+def _prune_out_of_scope_hosts(snap: dict, pid: str | None = None, glob_snap: dict | None = None) -> None:
+    """仅在范围外主机仍有未完成车道、跨机在跑/排队任务、全局 worker 状态中的本项目运行中任务（含单元申请 slot），
+    或在用主机因探针失败未读到车道状态（missing 且非 returned）时保留在 snap['hosts'] 中，
+    彻底清除已确认无活跃任务的历史僵尸主机（#417）。"""
+    active_job_hosts = {
+        ln["host"] for ln in snap["lanes"]
+        if ln.get("host") and (ln.get("unfinished") or (ln.get("missing") and not ln.get("returned")))
+    }
+    active_job_hosts |= {j["host"] for j in snap["jobs"] if j.get("host") and j.get("status") in ("running", "queued")}
+    if pid and glob_snap:
+        for e in glob_snap.get("hosts") or []:
+            if e.get("id") and any(j.get("project") == pid for j in (e.get("status") or {}).get("running") or []):
+                active_job_hosts.add(str(e["id"]))
+    drop = {h["id"] for h in snap["hosts"]
+            if h.get("out_of_scope") and not h.get("pool") and not h.get("ephemeral") and h["id"] not in active_job_hosts}
+    if not drop:
+        return
+    snap["hosts"] = [h for h in snap["hosts"] if h["id"] not in drop]
+    snap["history"] = [x for x in snap.get("history", []) if x.get("host") not in drop]
+    snap["alerts"] = [a for a in snap["alerts"]
+                      if not any(a["key"] == f"ssh_fail:{hid}" or a["key"].startswith(f"disk_low:{hid}:") for hid in drop)]
 
 
 def _state_dir_dup_alerts(snap: dict, work: dict) -> None:

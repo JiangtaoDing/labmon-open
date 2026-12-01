@@ -430,6 +430,261 @@ port = 22
         self.assertNotIn("srv-secret", pc["hosts"])
         self.assertIn("srv-gone", pc["configured"])
 
+    def test_project_page_hosts_follow_compute_scope(self):
+        """#417：项目页服务器列表统一按项目可用算力范围展示，彻底移除历史使用/僵尸主机，范围外活跃任务标 out_of_scope，兼容池/借用/Agent/临时主机。"""
+        from labmon import agent as AG, collect as CO, ephemeral as EP
+        lan_on = mock.patch.dict(os.environ, {"LABMON_LAN": "on"})
+        lan_on.start()
+        self.addCleanup(lan_on.stop)
+        now = time.time()
+        _write_hosts(self.hf, """
+[[hosts]]
+id = "srv-a"
+label = "A 机"
+ssh = "u@192.0.2.1"
+users = ["amy"]
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[[hosts]]
+id = "srv-b"
+label = "B 机"
+ssh = "u@192.0.2.2"
+users = ["amy"]
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[[hosts]]
+id = "srv-c"
+label = "C 机（管理员私有）"
+ssh = "u@192.0.2.3"
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[[hosts]]
+id = "pool-1"
+label = "池机 1"
+ssh = "u@192.0.2.4"
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[[hosts]]
+id = "ag-1"
+label = "Agent 机"
+transport = "agent"
+users = ["amy"]
+standalone = true
+data_root = "/work"
+
+[[hosts]]
+id = "srv-old"
+label = "历史已归还机"
+ssh = "u@192.0.2.9"
+returned = "2026-11-20 10:00"
+worker_home = "/data/labmon"
+shared = ["/data"]
+
+[pools.gpu]
+label = "GPU 池"
+hosts = ["pool-1"]
+members = ["amy"]
+exclusive = true
+
+[fleet]
+interval = 60
+
+[[fleet.servers]]
+id = "bor-1"
+holder = "CARL"
+ssh = "u@192.0.2.5"
+port = 22
+borrow_since = "2026-11-29 10:00"
+borrow_for = ["p2"]
+""")
+        # 模拟 monitor.toml 历史遗留了 srv-a 与 srv-old，但尚未提交任何队列
+        (PJ.cfg_file("p1")).write_text(
+            'id = "p1"\ntitle = "项目一"\n'
+            '[[hosts]]\nid = "srv-a"\n'
+            '[[hosts]]\nid = "srv-old"\n'
+        )
+        save_json(state_dir() / "snapshot.json", {"generated": now, "hosts": [], "regs": []})
+        ok_probe = {"t": now, "gpu": [], "gpu_procs": [], "cgroup": {}, "mounts": {}, "checks": [], "queues": {}}
+
+        def _fake_probe(cfg, h):
+            return (dict(ok_probe), None)
+
+        # 1. 不限模式：按项目主人 amy 权限展开 srv-a、srv-b、ag-1、pool-1；不含管理员私有 srv-c、未授权借用机 bor-1 与历史已归还 srv-old
+        with mock.patch.object(CO, "run_probe", side_effect=_fake_probe), \
+                mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
+            snap_all = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        self.assertEqual([h["id"] for h in snap_all["hosts"]], ["srv-a", "srv-b", "ag-1", "pool-1"])
+        self.assertTrue(all(not h.get("out_of_scope") for h in snap_all["hosts"]))
+
+        # 1b. 管理员项目 p2 指定空静态范围，但命中第三层借用机 bor-1，自动在项目页出现
+        PJ.set_compute("p2", [], "boss", who=self.admin_id)
+        with mock.patch.object(CO, "run_probe", side_effect=_fake_probe):
+            snap_p2 = CO.collect(PJ.load_cfg("p2"), out_dir=PJ.out_dir("p2"), use_ssh=True)
+        self.assertEqual([h["id"] for h in snap_p2["hosts"]], ["bor-1"])
+        self.assertFalse(snap_p2["hosts"][0].get("out_of_scope"))
+
+        # 2. 指定范围 ["srv-b", "pool:gpu", "ag-1"]：无队列的旧主机 srv-a 彻底消失，新配置池主机/Agent 全在
+        PJ.set_compute("p1", ["srv-b", "pool:gpu", "ag-1"], "amy", who=self.amy_id)
+        probed: list[str] = []
+        with mock.patch.object(CO, "run_probe", side_effect=lambda cfg, h: (probed.append(h["id"]), (dict(ok_probe), None))[1]), \
+                mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
+            snap_pick = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        self.assertEqual([h["id"] for h in snap_pick["hosts"]], ["srv-b", "ag-1", "pool-1"])
+        self.assertNotIn("srv-a", probed)
+        self.assertNotIn("srv-old", probed)
+
+        # 3. 范围外主机 srv-a 当前仍有在跑任务：保留在 snap["hosts"] 且标 out_of_scope=True
+        save_json(state_dir() / "snapshot.json", {
+            "generated": now, "hosts": [],
+            "regs": [{"host": "srv-a", "state": "active", "queues": [
+                {"project": "p1", "root": "/data/p1", "jobs": "jobs.txt", "added_t": now - 60}
+            ]}],
+        })
+        q_running = {
+            "p1/jobs.txt": {
+                "jobs": [{"name": "j1", "cmd": "python train.py"}],
+                "marks": {}, "log_tail": [], "lock_alive": True,
+                "current": [{"name": "j1", "pid": 1234, "alive": True, "start": now - 30}],
+                "activity": now - 10,
+            }
+        }
+        q_done = {
+            "p1/jobs.txt": {
+                "jobs": [{"name": "j1", "cmd": "python train.py"}],
+                "marks": {"j1.done": now - 5}, "log_tail": [], "lock_alive": False,
+                "current": [], "activity": now - 5,
+            }
+        }
+        with mock.patch.object(CO, "run_probe", side_effect=lambda cfg, h: (dict(ok_probe, queues=q_running if h["id"] == "srv-a" else {}), None)), \
+                mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
+            snap_oos = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        by_id = {h["id"]: h for h in snap_oos["hosts"]}
+        self.assertIn("srv-a", by_id)
+        self.assertTrue(by_id["srv-a"].get("out_of_scope"))
+        self.assertFalse(by_id["srv-b"].get("out_of_scope"))
+
+        # 4. srv-a 任务跑完（unfinished == 0）后下一轮采集自动消失，且不会留下 ssh_fail / disk_low 僵尸告警
+        with mock.patch.object(CO, "run_probe", side_effect=lambda cfg, h: (dict(ok_probe, queues=q_done if h["id"] == "srv-a" else {}), None)), \
+                mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
+            snap_clean = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        self.assertEqual([h["id"] for h in snap_clean["hosts"]], ["srv-b", "ag-1", "pool-1"])
+        self.assertFalse(any("srv-a" in a["key"] for a in snap_clean["alerts"]))
+
+        # 4b. 范围外在用主机 srv-a 仍有活跃登记但尚无缓存探针且连续探测失败（missing=True）：不得误判已完成，须保留主机与 ssh_fail 告警
+        lp_a = PJ.out_dir("p1") / ".labmon" / "last_probe_srv-a.json"
+        if lp_a.exists():
+            lp_a.unlink()
+        save_json(state_dir() / "snapshot.json", {
+            "generated": now + 100, "hosts": [],
+            "regs": [
+                {"host": "srv-a", "state": "active", "queues": [{"project": "p1", "root": "/data/p1", "jobs": "jobs.txt", "added_t": now - 60}]},
+                {"host": "srv-b", "state": "active", "queues": [{"project": "p1", "root": "/data/p1b", "jobs": "jobs_b.txt", "added_t": now - 30}]},
+            ],
+        })
+        q_b_run = {
+            "p1b/jobs_b.txt": {
+                "jobs": [{"name": "jb1", "cmd": "python train.py"}],
+                "marks": {}, "log_tail": [], "lock_alive": True,
+                "current": [{"name": "jb1", "pid": 2222, "alive": True, "start": now - 20}],
+                "activity": now - 5,
+            }
+        }
+        with mock.patch.object(CO, "run_probe", side_effect=lambda cfg, h: (None, "连接超时") if h["id"] == "srv-a" else (dict(ok_probe, queues=q_b_run if h["id"] == "srv-b" else {}), None)), \
+                mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
+            with mock.patch.object(CO.time, "time", return_value=now + 100):
+                CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+            with mock.patch.object(CO.time, "time", return_value=now + 300):
+                snap_miss = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        by_miss = {h["id"]: h for h in snap_miss["hosts"]}
+        self.assertIn("srv-a", by_miss)
+        self.assertTrue(by_miss["srv-a"].get("out_of_scope"))
+        self.assertIn("ssh_fail:srv-a", {a["key"] for a in snap_miss["alerts"]})
+
+        # 4c. 登记已从范围外主机 srv-a 搬到范围内主机 srv-b，但原主机 srv-a 上仍有本项目跨机在跑任务（current.host == "srv-a"）：
+        #     须将 srv-a 纳入候选探测并以 out_of_scope=True 保留至该跨机任务结束
+        save_json(state_dir() / "snapshot.json", {
+            "generated": now + 320,
+            "hosts": [{"id": "srv-a", "worker_up": True, "status": {"running": [{"project": "p1", "name": "j_away"}]}}],
+            "regs": [{"host": "srv-b", "state": "active", "queues": [
+                {"project": "p1", "root": "/data/p1", "jobs": "jobs.txt", "added_t": now + 310}
+            ]}],
+        })
+        q_away = {
+            "p1/jobs.txt": {
+                "jobs": [{"name": "j_away", "cmd": "python train.py"}],
+                "marks": {}, "log_tail": [], "lock_alive": True,
+                "current": [{"name": "j_away", "pid": 4321, "alive": True, "start": now + 305, "host": "srv-a"}],
+                "activity": now + 310,
+            }
+        }
+        probed_away: list[str] = []
+        with mock.patch.object(CO, "run_probe", side_effect=lambda cfg, h: (probed_away.append(h["id"]), (dict(ok_probe, queues=q_away if h["id"] == "srv-b" else {}), None))[1]), \
+                mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
+            snap_away = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        self.assertIn("srv-a", probed_away)
+        by_away = {h["id"]: h for h in snap_away["hosts"]}
+        self.assertIn("srv-a", by_away)
+        self.assertTrue(by_away["srv-a"].get("out_of_scope"))
+
+        # 4d. 范围外主机 srv-a 上无队列车道但有单元申请（kind="slot"）在跑：须保留在 snap["hosts"] 并标 out_of_scope=True
+        save_json(state_dir() / "snapshot.json", {
+            "generated": now + 340,
+            "hosts": [{"id": "srv-a", "worker_up": True, "status": {"running": [{"project": "p1", "kind": "slot", "name": "slot-1"}]}}],
+            "regs": [],
+        })
+        rl_f0 = PJ.out_dir("p1") / ".labmon" / "reg_lanes.json"
+        if rl_f0.exists():
+            rl_f0.unlink()
+        with mock.patch.object(CO, "run_probe", side_effect=_fake_probe), \
+                mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
+            snap_slot = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        by_slot = {h["id"]: h for h in snap_slot["hosts"]}
+        self.assertIn("srv-a", by_slot)
+        self.assertTrue(by_slot["srv-a"].get("out_of_scope"))
+
+        # 5. 清空可用算力范围（compute=[]）且无活跃静态任务时，临时主机仍正常展示且不标 out_of_scope
+        PJ.set_compute("p1", [], "amy", who=self.amy_id)
+        rl_f = PJ.out_dir("p1") / ".labmon" / "reg_lanes.json"
+        if rl_f.exists():
+            rl_f.unlink()
+        save_json(state_dir() / "snapshot.json", {"generated": now, "hosts": [], "regs": []})
+        EP.push({
+            "host_id": "colab-1", "label": "Colab T4", "instance_id": "i1", "project": "p1",
+            "ttl_s": 180, "client_t": now, "gpus": [], "jobs": [{"id": "c1", "status": "running", "start_ts": now - 10}],
+        }, who="amy", t=now)
+        with mock.patch.object(CO, "run_probe", side_effect=_fake_probe), \
+                mock.patch.object(EP.time, "time", return_value=now), \
+                mock.patch.object(CO.time, "time", return_value=now):
+            snap_eph = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        self.assertEqual([h["id"] for h in snap_eph["hosts"]], ["colab-1"])
+        self.assertTrue(all(not h.get("out_of_scope") for h in snap_eph["hosts"]))
+
+    def test_post_project_compute_wakes_project_collector(self):
+        """#417：POST /project/compute 与 POST /project/owner 保存后同步唤醒对应项目采集线程。"""
+        _write_hosts(self.hf, """
+[[hosts]]
+id = "srv-a"
+ssh = "u@192.0.2.1"
+users = ["amy"]
+""")
+        srv = FX.board(self, scopes=("admin",), name="boss", role="admin")
+        srv.sync()
+        tok = os.environ["LABMON_TOKEN"]
+        op = FX.bearer_opener(tok)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        srv.projects["p1"].wake.clear()
+        with op.open(FX.post_req(f"{base}/project/compute", json.dumps({"project": "p1", "compute": ["srv-a"]}).encode())) as r:
+            self.assertEqual(r.status, 200)
+        self.assertTrue(srv.projects["p1"].wake.is_set())
+        srv.projects["p1"].wake.clear()
+        with op.open(FX.post_req(f"{base}/project/owner", json.dumps({"project": "p1", "owner": ""}).encode())) as r:
+            self.assertEqual(r.status, 200)
+        self.assertTrue(srv.projects["p1"].wake.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -854,4 +854,36 @@ module.exports = function register(ctx) {
     has(h, "3 台有告警（node-7、node-8、node-off）", "折叠摘要应标出告警台数与主机名");
     ok(!h2.includes('<details class="res"'), "独立页 < 4 台主机资源卡保持默认展开");
   });
+  t("project", "项目页可用算力收口与范围外活跃主机标记（#417）：范围外活跃主机展示「范围外」徽章且不随池折叠、移除旧「已还 N 台」尾巴、空范围显示友好空态", () => {
+    const oosHost = {...PJ.hosts[0], id: "srv-oos", label: "srv-oos（范围外）", out_of_scope: true, pool_id: "shared", pool_label: "A6000 共有池"};
+    const deadRet = {id: "srv-dead", label: "srv-dead", ok: false, returned: NOW - 86400, error: "已归还"};
+    const mkPool = i => ({...PJ.hosts[0], id: `p-${i}`, label: `p-${i}`, pool_id: "shared", pool_label: "A6000 共有池", borrow: null});
+    const S = {...PJ, hosts: [oosHost, deadRet, ...[1, 2, 3, 4, 5].map(mkPool)]};
+    const C = pjCtx(S, EVN);
+    const top = run(C, "topline()"), rc = run(C, "resourcesCard()");
+    clean(top, "范围外顶栏"); clean(rc, "范围外资源卡");
+    has(top, '<span class="badge b-warn"', "顶栏范围外活跃主机应有警告徽章");
+    has(top, ">范围外</span>", "顶栏范围外活跃主机应标「范围外」");
+    has(top, "A6000 共有池（5 台在线）", "正常池主机 > 4 台照常聚合，范围外主机不计入正常池聚合");
+    ok(!top.includes("已还 1 台"), "顶栏不再展示旧的「已还 N 台」僵尸尾巴");
+    has(rc, "srv-oos（范围外）", "资源卡展示范围外活跃主机");
+    has(rc, ">范围外</span>", "资源卡范围外活跃主机同样复用「范围外」徽章");
+    // 空可用算力范围：顶栏与资源区均显示清晰空态，不出现空串或 NaN
+    const SE = pjCtx({...PJ, hosts: [], lanes: [], jobs: [], alerts: []}, {events: {}, occ: {}, colors: {}});
+    const topE = run(SE, "topline()"), rcE = run(SE, "resourcesCard()");
+    clean(topE, "空范围顶栏"); clean(rcE, "空范围资源卡");
+    has(topE, "暂无可用主机", "空范围顶栏应显示「暂无可用主机」");
+    has(rcE, "当前可用算力范围内暂无活跃主机。", "空范围资源卡应显示空态提示");
+    // 范围外主机已从 D.hosts 移除，但其已完成的历史车道仍保留在 D.lanes 且任务无显式 host：时间线应通过 lane.host 保留入口，点「全部」可见
+    const SH = pjCtx({
+      ...PJ,
+      hosts: [PJ.hosts[0]],
+      lanes: [{id: "old/jobs.txt", label: "车道 1", host: "srv-removed", type: "gpu_queue", total: 1, done: 1, failed: 0, unfinished: 0}],
+      jobs: [{id: "done_job", lane: "old/jobs.txt", status: "done", start_ts: NOW - 1800, end_ts: NOW - 600}],
+    }, {events: {}, occ: {}, colors: {}});
+    run(SH, 'LS.set("tlall", true); drawTimeline()');
+    const tlRemoved = el(SH, "tlbox").innerHTML;
+    has(tlRemoved, ">srv-removed</text>", "已从 D.hosts 移除但保留历史车道的主机应在时间线中可见");
+    has(tlRemoved, "done_job", "历史车道已完成任务应在时间线中可见");
+  });
 };

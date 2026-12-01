@@ -1958,8 +1958,8 @@ class RegsTest(unittest.TestCase):
         self.assertEqual({x["host"] for x in snap["regs"]}, {"a", "b", "c", "gone", "empty", "old"})
 
     def test_project_lane_follows_registration(self):
-        # 端到端（#94）：几台共用一个 worker_home；monitor.toml 不写 [[queues]] 与 [[hosts]]，工作台读到的登记（regs）在 b 上 → 项目页的车道在 b；
-        # 登记换到 a（worker add 搬过去）→ 同一车道 id 换到 a，b 不再是项目的主机；别的项目的登记不进来
+        # 端到端（#94、#417）：几台共用一个 worker_home；monitor.toml 不写 [[queues]] 与 [[hosts]]，项目不限模式按 compute_scope 展开全部可用主机 [a, b, c]，
+        # 工作台读到的登记（regs）在 b 上 → 项目页的车道在 b；登记换到 a（worker add 搬过去）→ 同一车道 id 换到 a；别的项目的登记不进来
         root = self.d / "proj"
         (root / "jobs").mkdir(parents=True)
         (root / "jobs" / "q.txt").write_text("x1|echo 1\nx2|echo 2\n")
@@ -1969,12 +1969,12 @@ class RegsTest(unittest.TestCase):
         self.reg("b", "z", root="/r/z", jobs="jobs/z.txt", project="p9")
         O.collect([], use_ssh=False)
         snap = C.collect(cfg)
-        self.assertEqual(([h["id"] for h in snap["hosts"]], [(ln["id"], ln["host"], ln["total"]) for ln in snap["lanes"]]), (["b"], [("proj/jobs/q.txt", "b", 2)]))
+        self.assertEqual(([h["id"] for h in snap["hosts"]], [(ln["id"], ln["host"], ln["total"]) for ln in snap["lanes"]]), (["a", "b", "c"], [("proj/jobs/q.txt", "b", 2)]))
         (self.home / "b" / "queues" / "q.json").unlink()
         self.reg("a", "q", root=str(root), jobs="jobs/q.txt", project="p1")
         O.collect([], use_ssh=False)
         snap = C.collect(cfg)
-        self.assertEqual(([h["id"] for h in snap["hosts"]], [(ln["id"], ln["host"], ln["total"]) for ln in snap["lanes"]]), (["a"], [("proj/jobs/q.txt", "a", 2)]))
+        self.assertEqual(([h["id"] for h in snap["hosts"]], [(ln["id"], ln["host"], ln["total"]) for ln in snap["lanes"]]), (["a", "b", "c"], [("proj/jobs/q.txt", "a", 2)]))
 
 
     def test_duplicate_on_two_active_hosts_takes_later(self):

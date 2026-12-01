@@ -240,7 +240,8 @@ class EphemeralUnitTest(unittest.TestCase):
         EP.push(_sample_payload(host_id="colab-3", label="Colab #3", instance_id="i3", ttl_s=180, client_t=t0 - 500, jobs=lost_job), who="boss", t=t0 - 500)
         EP.tick(t=t0)
 
-        # 运行项目采集（无任何 SSH 主机）
+        # 运行项目采集（显式将静态算力设为 []，仅保留临时主机，#417）
+        PJ.set_compute("proj-a", [], "boss")
         cfg = PJ.load_cfg("proj-a")
         with mock.patch.object(C.time, "time", return_value=t0), mock.patch.object(EP.time, "time", return_value=t0):
             snap = C.collect(cfg)
@@ -388,7 +389,7 @@ class EphemeralUnitTest(unittest.TestCase):
         cfg_off = PJ.load_cfg("proj-off")
         with mock.patch.object(C.time, "time", return_value=t0 + 300.0), \
                 mock.patch.object(EP.time, "time", return_value=t0 + 300.0), \
-                mock.patch.object(C.L, "gather", return_value=({"ok": False, "since": t0, "checked": t0 + 300.0}, {})):
+                mock.patch.object(C.L, "gather", return_value=({"ok": False, "since": t0, "checked": t0 + 300.0}, {"srv-a": (None, "本机不在内网")})):
             snap_off = C.collect(cfg_off)
         self.assertTrue(any(a["key"].startswith("log_silent:colab_s1") for a in snap_off["alerts"]), snap_off["alerts"])
 
