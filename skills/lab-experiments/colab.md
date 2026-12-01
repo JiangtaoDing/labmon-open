@@ -35,9 +35,10 @@
 2. **看板与任务隔离**：不同实例分配不同 `--host-id`（如 `colab-l4-01`、`colab-l4-02`，不与 `hosts.toml` 重名，单项目最多 5 台同时在线）与不同 `--job`（如 `exp1_s0`、`exp1_s1`）。
 3. **产物目录隔离**：每个任务独占 `--artifact-dir` 子目录（`projects/<proj>/runs/<job_id>/`）；若误在两台实例跑了同一 `--job`，看板会立即返回 `warnings: ["duplicate_job:<job_id>"]` 并触发 `ephemeral_dup:` 告警——**立刻停掉多余实例**。
 
-### 步骤 4：挂载 Google Drive（`colab drivemount` 单次确认）
-1. 新实例启动后执行 `colab drivemount`（首次在当前账号/会话下按提示完成一次浏览器授权确认；后续同会话内可直接挂载到 `/content/drive/MyDrive`）。
-2. **禁止裸写未挂载路径**：启动训练前由 `labmon_ephemeral.py --drive-root /content/drive/MyDrive/labmon` 自动校验挂载点确为非根独立文件系统，未挂载直接退出码 2 拒绝启动，防止 checkpoint 悄悄写进 `/content` 容器盘在回收后丢失。
+### 步骤 4：挂载 Google Drive（`colab drivemount` 绑定当前 VM）
+1. 新实例启动后执行 `colab drivemount` 挂载到 `/content/drive/MyDrive`。**注意**：浏览器 OAuth 授权**仅绑定当前单个 VM 的生命周期**（同一 VM 内重挂无需重复确认），每次换新实例都必须重新完成一次浏览器确认，并非单账号只授权一次。
+   - 若为几小时内可跑完、无需跨 VM 续跑的短任务，可跳过此步，直接走下文「短跑免 Drive 模式」实现全程 0 弹窗。
+2. **禁止裸写未挂载路径**：使用 Drive 模式时，启动训练前由 `labmon_ephemeral.py --drive-root /content/drive/MyDrive/labmon` 自动校验挂载点确为非根独立文件系统，未挂载直接退出码 2 拒绝启动，防止 checkpoint 悄悄写进 `/content` 容器盘在回收后丢失。
 
 ### 步骤 5：启动训练（自动套 `labmon_ephemeral.py run --unassign` + 本地 `labmon wait`）
 1. 在远端实例用 Python 标准库获取零依赖客户端（Python 3.8+ 纯标准库；若公网入口使用自签名 CA，加 `--ca <ca.pem>` 或设 `LABMON_CA`）：
@@ -85,6 +86,41 @@
      labmon colab cleanup --project <id> # 清理指定项目下已结束临时主机
      labmon colab cleanup --all          # 清理本人有权清理的全部已结束临时主机
      ```
+
+### 短跑免 Drive 模式（0 弹窗）
+单次几小时内可跑完、无需跨 VM 自动续跑的短周期实验（如快速消融、单次评测），可直接跳过 `colab drivemount`，全程在容器热盘 `/content/work/` 运行，实现 **0 浏览器弹窗**：
+1. 启动训练时，`labmon_ephemeral.py run` **省略 `--drive-root`**，保留 `--artifact-dir /content/work/runs/<job_id>` 指明热盘产物路径；**不要传 `--unassign`**，避免跑完立刻释放实例导致尚未拉回的产物丢失：
+   ```bash
+   python3 /content/labmon_ephemeral.py run \
+     --url "$LABMON_URL" \
+     --project proj-a \
+     --host-id colab-l4-01 \
+     --job exp1_short \
+     --est 60 \
+     --artifact-dir /content/work/runs/exp1_short \
+     -- python3 /content/work/src/train.py \
+          --data /content/work/data \
+          --out /content/work/runs/exp1_short
+   ```
+2. 本地 `labmon wait` 返回完成后，立即用 `colab pull` 把 `/content/work/runs/exp1_short` 拉回本机，确认落盘后再执行 `colab stop` 释放实例并复核活跃数归零。
+
+### 长任务免交互同步（可选）
+需要跨实例断连续跑、且不希望每次换新 VM 都人工点一次 Drive OAuth 时，可由实验会话自行使用 `rclone` 或对象存储（如 S3 兼容存储）做免交互同步，替代 `colab drivemount`（同样省略 `--drive-root`）：
+```bash
+# 运行期通过环境变量注入 rclone 远端配置（示例以 S3 兼容存储为例，切勿落盘仓库）
+export RCLONE_CONFIG_STORE_TYPE=s3
+export RCLONE_CONFIG_STORE_PROVIDER=Other
+export RCLONE_CONFIG_STORE_ENDPOINT="https://storage.example.com"
+export RCLONE_CONFIG_STORE_ACCESS_KEY_ID="..."
+export RCLONE_CONFIG_STORE_SECRET_ACCESS_KEY="..."
+
+# 1) 启动前拉取最新 checkpoint 到容器热盘
+rclone copy store:my-bucket/proj-a/runs/exp1_s0 /content/work/runs/exp1_s0
+
+# 2) 训练阶段定期或结束后同步回对象存储（配合原子写出的 ckpt.pt）
+rclone copy /content/work/runs/exp1_s0 store:my-bucket/proj-a/runs/exp1_s0
+```
+- **凭据隔离（硬约束）**：`rclone` / 对象存储的密钥与配置**只放在本机或运行期临时环境变量中**，绝不交给看板、绝不写进 `monitor.toml`、绝不提交进仓库。
 
 ---
 
