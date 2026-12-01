@@ -144,7 +144,8 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         live = F.worker_fresh(e)
         smp = F.from_worker(e["status"], cfg, s["holder"], job_owner=F.borrower(s, cfg) if F.borrowed(s) else s["holder"]) if live else st.get("sample") or {}
         if smp:                                          # 每组实验归谁：按路径，对不上算兜底归属（借用中 labmon 任务归借用方，其余归使用人）
-            smp = {**smp, "work": [w if w["kind"] == "keepalive" else {**w, "owner": who([w.get("cwd"), *reversed(w.get("chain") or [])]) or w.get("owner") or s["holder"]}
+            smp = {**smp, "work": [w if w["kind"] == "keepalive" else {**w, "owner": who([w.get("cwd"), *reversed(w.get("chain") or [])]) or w.get("owner") or s["holder"],
+                                                                       **({"ka_word": F.keepalive_word(w)} if w["kind"] == "job" and w.get("pid") else {})}
                                    for w in smp.get("work", [])]}
         # 借用中且 worker 新鲜时，平台操作口径 state / work 复用 fleetboot.worker_probe_state（与 fleetops._probe_mine 同源，覆盖纯 CPU 任务与原持有人/外来 GPU 进程，#316、#332）
         b_state, b_work = FB.worker_probe_state(e, borrowed=True) if (live and F.borrowed(s)) else (None, None)

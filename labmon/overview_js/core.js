@@ -102,8 +102,8 @@ function alertsOf(h) {
   else if (hl.state === "down") add("user", `${h.label}：掉线 ${dur(D.generated - hl.since)}。${hl.why}`);
   else if (h.error) add("user", `${h.label}：连不上（${h.error}），持续 3 分钟才算掉线`);
   else if (h.status_error) add("user", `${h.label}：连得上，但 worker 的状态文件读不出（${h.status_error}），下一轮通常就好`);
-  else if (!h.status) add("user", `${h.label}：没有 worker 状态（还没部署？labmon worker start ${h.id}）`);
-  else if (!h.worker_up) add("user", `${h.label}：worker 已 ${dur(h.age)}没更新状态（容器重启过？labmon worker start ${h.id}）`);
+  else if (!h.status) add("user", `${h.label}：没有 worker 状态（${LIVE && ME && !ME.admin ? "等待管理员部署或拉起" : "尚未部署或未拉起"}）`);
+  else if (!h.worker_up) add("user", `${h.label}：worker 已 ${dur(h.age)}没更新状态（容器可能已重启，${LIVE && ME && !ME.admin ? "请联系管理员拉起" : "请重新拉起"}）`);
   const m = h.status?.info?.mem;
   if (m && m.limit && m.anon / m.limit >= 0.9) add("user", `${h.label}：收不回的内存 ${g1(m.anon)} / ${g1(m.limit)} GiB，超过 90%${h.status?.gate?.on ? "，已停止放行" : ""}`);
   const dg = h.status?.disk_gate || h.work_disk?.disk_gate, wd = h.work_disk;
@@ -120,7 +120,7 @@ function alertsOf(h) {
   if (kf) add("user", `${h.label}：GPU 保活在任务运行中被拉起 ${kf.n} 次（1 小时内，最近 ${tsNear(kf.t)}），已停；${kf.who}`);
   const ks = h.status?.keepalive?.stuck;   // worker 判的：要卡时停保活一直没停成（#102），任务和它同卡分算力
   if (ks) add("user", `${h.label}：GPU 保活停不下来（${ks.why}，${tsNear(ks.t0)} 起 ${ks.n} 次），任务和它同卡分算力、少了它占的显存；${h.borrow ? `请 ${h.borrow.holder || "对方"} 停掉它或查 ka.sh` : "请查 ka.sh"}`);
-  if (h.renew?.state === "ready") add("user", `${h.label}：可以续租了（${h.renew.why}），${srvById(h.id) ? "到主机页点「续租」" : "去平台续租（主机清单没有 [fleet] 段，看板不能替你续）"}`);
+  if (h.renew?.state === "ready") add("user", `${h.label}：可以续租了（${h.renew.why}），${srvById(h.id) ? "到主机页点「续租」" : "请到平台手动续租（未配置组内服务器管理）"}`);
   else if (leaseSoon(h.lease_end)) add("user", `${h.label}：${leaseText(h)}（${ts(h.lease_end)} 到期）${h.renew ? "，已预备续租：" + h.renew.why : h.platform_kind === "other" ? "，请在外平台手动续租或提前迁移任务" : h.platform ? "，到主机页点「预备续租」" : "，找个任务间隙在平台续租"}`);
   const sBlock = h.stopped_blocks != null ? !!h.stopped_blocks : !!h.stopped;
   if (h.auto && !h.error && !h.status_error && !h.lan_off && h.status && !h.worker_up && !sBlock) add("user", `${h.label}：worker 不在，看板会自动拉起（10 分钟内一次）`);

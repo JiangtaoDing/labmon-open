@@ -311,10 +311,10 @@ function fleetPage() {
     return s;
   }
   if ((!F || F.error) && tab === "people") {
-    const note = F?.error ? fleetAlertBox(fleetAlerts()) : '<div class="card empty">还没有配置组内服务器。可以管理已登记人员的账号。在看板主机可用 <code>labmon user person &lt;人员名&gt;</code> 登记人员。</div>';
+    const note = F?.error ? fleetAlertBox(fleetAlerts()) : '<div class="card empty">还没有配置组内服务器。可以管理已登记人员的账号；如需新增人员，请管理员在看板主机登记。</div>';
     return note + peopleTab();
   }
-  if (!F) return `<div class="card empty">主机清单（~/.config/labmon/hosts.toml）里没有 [fleet] 段。写法见 labmon 仓库 docs/fleet.md。</div>`;
+  if (!F) return `<div class="card empty">尚未配置组内服务器管理，请管理员完成组内服务器配置后再查看。</div>`;
   if (F.error) return fleetAlertBox(fleetAlerts()) + (tab === "disk" ? diskTab()          // 兜底只有 error：共享盘另有数据照样看
     : `<div class="card empty">这一轮组内服务器的数据没读出来（原因见上），下一轮采集通常就好。</div>`);
   const q = F.quota || {}, all = [...F.servers, ...F.mine], al = fleetAlerts();
@@ -677,9 +677,19 @@ function srvDrawer(id) {
     s += dSec("现在", r ? `<div class="rs">${r}</div>` : `<div class="empty">${x.error ? esc(x.error) : "还没探到。"}</div>`, `<span class="sm mut">深色是实际用量（去掉保活），斜纹是保活；本地盘的斜纹是 labmon 之外写的</span><span class="sp"></span>
       <span class="seg">${[[24, "24 小时"], [168, "7 天"]].map(([v, l]) => `<button data-frange="${v}" class="${v === FRANGE ? "on" : ""}">${l}</button>`).join("")}</span>`);
     const ws = a.work || [];
+    const kaPop = w => {
+      if (!canOps() || w.kind !== "job" || !w.pid) return "";
+      const key = `${x.id}:${w.pid}`, open = popIs("kamark", key), kw = w.ka_word || w.label || "";
+      const btn = `<button class="btn mini-btn" data-fop="kamark" data-id="${esc(x.id)}" data-name="${w.pid}" aria-haspopup="dialog" aria-expanded="${open}" ${tip("把该负载的脚本加入保活匹配规则，以后命令行含该关键字的 GPU 进程都算保活")}>这是保活</button>`;
+      const body = !open ? "" : `<b>将「${esc(w.label)}」标记为保活？</b>
+        <div class="rn-note">将把匹配关键字 <code>${esc(kw)}</code> 写入保活规则，之后命令行含该关键字的 GPU 进程都将认作保活，并立即重新探测这台服务器。</div>
+        ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
+      const go = `<button class="btn pri" data-fop="kamarkgo" data-id="${esc(x.id)}" data-name="${w.pid}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "保存中…" : "确认标记"}</button>`;
+      return `<span class="sp"></span>` + popConfirm(btn, open, body, go);
+    };
     s += dSec("在跑什么", (ws.length ? `<div class="dws">${ws.map(w => `<div class="dw"><div class="row"><span class="badge ${FSB[w.kind]}">${FSN[w.kind]}</span><b>${esc(w.label)}</b>${w.rule ? `<span class="sm mut" ${tip("命中规则 " + w.rule)}>规则</span>` : ""}
         ${w.owner ? `<span class="sm mut" ${tip("按工作目录与命令行里的共享盘路径归人（与「共享盘」同一张归属表）；对不上就算这台的使用人")}>${esc(w.owner)} 的</span>` : ""}
-        ${canOps() && w.kind === "job" && w.pid ? `<span class="sp"></span><button class="btn mini-btn" data-fop="kamark" data-id="${esc(x.id)}" data-name="${w.pid}" ${tip("其实是保活：把它跑的脚本加进主机清单的 [fleet] keepalive（以后命令行含它的 GPU 进程都算保活），再探一次")}>这是保活</button>` : ""}</div>
+        ${kaPop(w)}</div>
         ${(w.names || []).filter(n => n !== w.label).length ? nameSum(w.names.filter(n => n !== w.label)) : ""}
         <div class="sm mut">显存 ${mb2g(w.mb)} GiB · ${w.n} 个 GPU 进程${w.etime != null ? ` · 已运行 ${dur(w.etime)}` : ""}</div>
         ${w.cwd ? `<div class="sm"><code>${esc(w.cwd)}</code></div>` : ""}${(w.chain || []).length ? `<details><summary class="sm">父进程链</summary><pre>${esc(w.chain.join("\n"))}</pre></details>` : ""}</div>`).join("")}</div>`
@@ -695,7 +705,7 @@ function srvDrawer(id) {
       ...(e.spec ? [["规格", esc(specName(x.pool, e.spec))]] : []),
       ["端口", esc(Object.entries(e.ports || {}).map(([p, c]) => `${p}→${c}`).join(" ") || "—")], ["配置", esc(`${e.cpu ?? "—"} 核 · ${e.memory ?? "—"} GB 内存 · ${e.disk ?? "—"} GB 硬盘 · ${e.gpu ?? "—"} 卡`)],
       ["IP", esc(e.ip || "—")], ["作业", `${esc(e.job || "—")}${e.job_id ? ` <span class="mut">id ${esc(e.job_id)}</span>` : ""}`], ["启动命令", `<code>${esc(e.run_cmd || "—（与平台核对时补存）")}</code>`],
-      ...((e.volumes || []).length ? [["挂载", e.volumes.map(esc).join("<br>")]] : [])])}</details>` : `<div class="empty">在「服务器」选项卡点「与平台核对」，或 labmon fleet import ${esc(id)} &lt;Json 文件&gt;。</div>`);
+      ...((e.volumes || []).length ? [["挂载", e.volumes.map(esc).join("<br>")]] : [])])}</details>` : `<div class="empty">暂无开机参数，请在「服务器」选项卡点「与平台核对」同步。</div>`);
     s += dSec("事件", recSlice({host: id}, 15));
   } else if (D.hosts.some(h => h.id === id)) {
     s += dSec("事件", recSlice({host: id}, 15));

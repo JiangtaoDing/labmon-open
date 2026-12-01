@@ -113,7 +113,12 @@ body.mini .sfoot .nav { width: 40px; }
 .alerts { margin: 0 0 12px; border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent); border-radius: 8px;
           background: color-mix(in srgb, var(--bad) 9%, var(--card)); padding: 6px 12px; }
 .alerts div { padding: 2px 0; overflow-wrap: anywhere; }
-/* 看板服务小卡（#166，hostcheck）：一格一项，提醒成立的那格染琥珀色；宽屏一行八格，中等宽度两行，窄屏两列 */
+/* 看板服务小卡（#166，hostcheck）：一格一项，提醒成立的那格染琥珀色；宽屏一行八格，中等宽度两行，窄屏两列；正常无维护默认折叠（#396） */
+.svc-fold > summary.svc-sum { display: flex; align-items: center; gap: 8px; margin: 0; list-style: none; cursor: pointer; }
+.svc-fold > summary.svc-sum::-webkit-details-marker { display: none; }
+.svc-fold > summary.svc-sum::before { content: "▸"; color: var(--faint); font-size: 11px; transition: transform .15s; }
+.svc-fold[open] > summary.svc-sum::before { transform: rotate(90deg); }
+.svc-body { margin-top: 10px; }
 .svc { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 @media (min-width: 1400px) { .svc { grid-template-columns: repeat(8, minmax(0, 1fr)); } }
 .svc-t { background: var(--soft); border: 1px solid transparent; border-radius: 8px; padding: 7px 10px 8px; min-width: 0; }

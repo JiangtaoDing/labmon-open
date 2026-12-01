@@ -399,6 +399,29 @@ module.exports = function register(ctx) {
     ok(run(C, 'POP.err') === "这台看板服务是备用", "HTTP 409 错误未显示：" + run(C, 'POP.err'));
     ok(!run(C, 'POP.note'), "HTTP 409 不应设置成功 note");
   });
+  ta("overview", "kamark 二次确认（#396）：点「这是保活」弹出 popConfirm 展示匹配关键字，确认后才 POST fleet/keepalive", async () => {
+    const C = ovCtx(OV, RR, "#/fleet/srv/srv-h"), sent = [];
+    run(C, "probeNow = async () => {};");
+    C.fetch = async (u, o) => {
+      sent.push([u, o?.body ? JSON.parse(o.body) : null]);
+      if (u === "fleet/op/keepalive") return {ok: true, status: 200, json: async () => ({ok: true})};
+      return {ok: true, status: 200, json: async () => structuredClone(OV)};
+    };
+    const d0 = drw(C, "#/fleet/srv/srv-h");
+    has(d0, 'data-fop="kamark" data-id="srv-h" data-name="100"');
+    ok(!d0.includes('data-fop="kamarkgo"'), "未点按钮前不应展开确认弹窗");
+    // 点击「这是保活」只打开确认弹窗，不直接发 POST
+    await run(C, 'fopAct("kamark", {ids: ["srv-h"], name: "100"})');
+    ok(sent.length === 0, "点「这是保活」不应绕过二次确认直接 POST");
+    const d1 = drw(C, "#/fleet/srv/srv-h");
+    has(d1, "将「train.py」标记为保活？");
+    has(d1, "<code>/data/share/person7/exp/train.py</code>", "弹窗应明确展示要写入的匹配关键字");
+    has(d1, 'data-fop="kamarkgo" data-id="srv-h" data-name="100"');
+    // 点击「确认标记」后发 POST fleet/op/keepalive 并关闭弹窗
+    await run(C, 'fopAct("kamarkgo", {ids: ["srv-h"], name: "100"})');
+    ok(sent.some(([u, b]) => u === "fleet/op/keepalive" && b?.id === "srv-h" && b?.pid === 100), "确认后应 POST fleet/op/keepalive：" + JSON.stringify(sent));
+    ok(run(C, "POP") === null, "提交成功后应关闭确认弹窗");
+  });
   ta("overview", "共有型算力池管理员 GUI 新建/编辑/删除与公网/普通用户权限隔离（#240、#330）", async () => {
     const OPTS = {
       pools: [{id: "shared", host_id: "pool", label: "共有算力池", hosts: ["srv-a"], members: ["amy", "bob"], exclusive: false, worker_home: "/data/me/labmon", user_root_prefix: "/data/{user}", pending: 1, placed: 1},

@@ -65,11 +65,22 @@ module.exports = function register(ctx) {
     has(h, `<div class="v">断开</div><div class="s">已断 ${run(O, `dur(1800)`)}</div>`); has(h, "读不了 Windows：拒绝访问");
     S.hostcheck = {t: null}; has(page(ovCtx(S, RR), "#/"), "还没体检过");
   });
-  t("overview", "「看板服务」小卡：计划维护中（#165）写到几点、怎么提前结束；没在维护不写", () => {
-    ok(!page(O, "#/").includes("计划维护"), "没在维护也写了");
-    const S = JSON.parse(JSON.stringify(OV)); S.hostcheck.maint = NOW + 1800;
+  t("overview", "「看板服务」小卡：正常无维护默认折叠，有告警或计划维护自动展开（#165、#396），且不含内部字样", () => {
+    const h0 = page(O, "#/");
+    ok(!h0.includes("计划维护"), "没在维护也写了");
+    ok(!h0.includes("#157") && !h0.includes("TX 的看门狗") && !h0.includes("到 TX 公网入口"), "不应包含内部字样 #157 或 TX");
+    // OV 默认有 hostcheck 告警（warn 非空），应自动展开；清空 warn 与 err 后默认折叠
+    has(h0, '<details class="dfold svc-fold" open>', "有告警时宿主机体检卡应自动展开");
+    const S0 = JSON.parse(JSON.stringify(OV)); S0.hostcheck.warn = {}; S0.hostcheck.err = {}; S0.hostcheck.maint = null;
+    const hc = page(ovCtx(S0, RR), "#/");
+    has(hc, '<details class="dfold svc-fold">', "正常无告警无维护时应默认折叠");
+    ok(!hc.includes('<details class="dfold svc-fold" open>'), "正常无告警无维护时不应默认展开");
+    // 计划维护中自动展开，且不含 TX 与 labmon server maint off
+    const S = JSON.parse(JSON.stringify(S0)); S.hostcheck.maint = NOW + 1800;
     const h = page(ovCtx(S, RR), "#/");
-    has(h, `<div class="svc-m sm">计划维护到 ${run(O, `tsNear(${NOW + 1800})`)}：期间不推体检提醒，TX 的看门狗也不报`); has(h, "labmon server maint off");
+    has(h, '<details class="dfold svc-fold" open>', "计划维护中应自动展开");
+    has(h, `<div class="svc-m sm">计划维护到 ${run(O, `tsNear(${NOW + 1800})`)}：期间暂停体检提醒与外部探活告警`);
+    ok(!h.includes("labmon server maint off"), "维护提示不应暴露裸 CLI");
     S.hostcheck.maint = NOW - 60; ok(!page(ovCtx(S, RR), "#/").includes("计划维护"), "到期了还写");
   });
   t("overview", "备用（服务租约 #163）：各页顶上一条横幅，写 lease.text 给的那句；是主、没跑过租约都不出", () => {
@@ -162,21 +173,28 @@ module.exports = function register(ctx) {
     const h = run(O, "POP = null; schedCard()"); clean(h, "调度卡");
     has(h, `data-sch="uf" data-p="proj-a"`, "proj-a 项目级优先：撤销优先"); has(h, `data-sch="p" data-p="proj-a"`, "proj-a 没暂停：暂停按钮");
     has(h, `data-sch="f" data-p="proj-b"`); has(h, `data-sch="p" data-p="proj-b"`, "只在 srv-a 单独暂停的：按钮仍是项目级的暂停");
-    has(h, "暂停中（部分主机）"); has(tips(h), "labmon resume proj-b --host srv-a"); has(h, `（只在 ${run(O, "hostShort(D.hosts[0])")}）`, "规则一句写只在哪台");
+    has(h, "暂停中（部分主机）"); has(tips(h), "主机页的「临时指令」撤销"); ok(!tips(h).includes("labmon resume"), "调度卡悬停不应暴露裸 CLI"); has(h, `（只在 ${run(O, "hostShort(D.hosts[0])")}）`, "规则一句写只在哪台");
+    ok(!tips(h).includes("[sched."), "调度卡说明不应暴露 [sched.*] 配置节名");
     const g = run(O, "(() => { const p1 = D.sched.projects[1].paused; D.sched.projects[1].paused = {until: null, hosts: null}; const r = schedCard(); D.sched.projects[1].paused = p1; return r; })()");
     has(g, `data-sch="ur" data-p="proj-b"`, "项目级暂停：恢复按钮"); ok(!g.includes("部分主机"), "项目级的不该写部分主机"); has(tips(g), "无期限，所有主机（含之后加入的）");
     run(O, `POP = null; schedAct("p", "proj-a")`); ok(run(O, "POP.k") === "sp" && run(O, "POP.wnow") === true, "暂停的弹窗与到期缺省");
-    const pp = run(O, "schedCard()"); has(pp, `id="schp"`); has(pp, "labmon pause proj-a --now"); clean(pp, "暂停弹窗");
+    const pp = run(O, "schedCard()"); has(pp, `id="schp"`); ok(!pp.includes("labmon pause"), "暂停弹窗不应再写裸 CLI"); clean(pp, "暂停弹窗");
     run(O, `SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; whenTap({wq: "clr"}); schedAct("pgo", "proj-a")`);
     ok(JSON.stringify(run(O, "SF")) === JSON.stringify([["sched/pause", {project: "proj-a", until: null}]]), JSON.stringify(run(O, "SF")));
     run(O, `POP = null; SF = []; schedAct("ur", "proj-b"); schedAct("urgo", "proj-b")`);
     ok(JSON.stringify(run(O, "SF")) === JSON.stringify([["sched/resume", {project: "proj-b"}]]), JSON.stringify(run(O, "SF")));
     run(O, "POP = null");
-    // 临时指令表：项目级的主机写“全部”、撤销不带 --host；单机 pause/drain 对管理员给撤销按钮（#241，悬停含带 --host 的命令）；总览各主机合起来时项目级的只列一次
+    // 临时指令表：项目级的主机写“全部”、引导到调度卡撤销；单机 pause/drain 对管理员给撤销按钮（#241、#396，不暴露裸 CLI）；总览各主机合起来时项目级的只列一次
     const ot = run(O, `ovrTable([{kind: "focus", target: "proj-a", global: true, h: D.hosts[0]}, {kind: "pause", target: "proj-b", h: D.hosts[0]}], true)`);
-    has(ot, `<td class="nw">全部</td>`); has(ot, "labmon unfocus proj-a</code>"); has(ot, 'data-ovr="open" data-kind="pause" data-host="srv-a" data-target="proj-b"'); has(tips(ot), "labmon resume proj-b --host srv-a");
+    has(ot, `<td class="nw">全部</td>`); has(ot, "可在调度卡撤销"); ok(!ot.includes("labmon unfocus") && !ot.includes("labmon resume"), "临时指令表不应暴露裸 CLI"); has(ot, 'data-ovr="open" data-kind="pause" data-host="srv-a" data-target="proj-b"');
     const dt = run(O, `ovrTable([{kind: "drain", target: null, h: D.hosts[0]}], false)`);
-    has(dt, 'data-ovr="open" data-kind="drain" data-host="srv-a" data-target=""', "drain 的撤销按钮"); has(tips(dt), "labmon undrain srv-a");
+    has(dt, 'data-ovr="open" data-kind="drain" data-host="srv-a" data-target=""', "drain 的撤销按钮"); ok(!dt.includes("labmon undrain"), "drain 撤销按钮悬停不应暴露裸 CLI");
+    // 单机 focus 对管理员同样给出 GUI 撤销按钮（经 POST api/override/unfocus）
+    const ft = run(O, `ovrTable([{kind: "focus", target: "proj-b", h: D.hosts[0]}], false)`);
+    has(ft, 'data-ovr="open" data-kind="focus" data-host="srv-a" data-target="proj-b"', "单机 focus 应对管理员提供撤销按钮");
+    run(O, `POP = null; SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; ovrUndoAct("open", {kind: "focus", host: "srv-a", target: "proj-b"}); ovrUndoAct("go", {kind: "focus", host: "srv-a", target: "proj-b"})`);
+    ok(JSON.stringify(run(O, "SF")) === JSON.stringify([["api/override/unfocus", {target: "proj-b", hosts: ["srv-a"]}]]), "单机 focus 撤销应调用 api/override/unfocus：" + JSON.stringify(run(O, "SF")));
+    run(O, "POP = null");
     has(run(O, `(() => { ST.set("cardOpen", {"rec:home": true}); ST.set("recTab", {home: "ovr"}); const r = home(); ST.set("cardOpen", {}); return r; })()`), `临时指令<span class="mut">4 条</span>`, "项目级的只列一次");
   });
   t("overview", "记录：按天分组只写时分，片段写月-日 时分；平台操作合成一事；同类合并 ×N", () => {
@@ -363,10 +381,11 @@ module.exports = function register(ctx) {
     has(extEd, '<section class="card dz">', "编辑态外部机抽屉应有独立危险区");
     run(C, 'extAct("delask")');
     has(el(C, "drwp").innerHTML, 'data-ext="delgo"', "点击删除应弹出 popConfirm 确认删除");
-    // P1-5：本地工作盘徽标在 .v 中（不被窄屏隐藏），workDiskBlock 有复制按钮
+    // P1-5 / #396：本地工作盘徽标在 .v 中（不被窄屏隐藏），workDiskBlock 移除冗余 CLI 复制框、保留 GUI 预览清理缓存按钮
     const hp = page(C, "#/host/ext-4090");
     const wdb = run(C, '(() => { const h = D.hosts.find(x => x.id === "ext-4090"); return workDiskBlock(h.work_disk, h); })()');
-    has(wdb, 'data-copy="labmon worker clean ext-4090"', "workDiskBlock 清理命令旁应有复制按钮");
+    ok(!wdb.includes("labmon worker clean"), "workDiskBlock 不应再展示 labmon worker clean 复制框");
+    has(wdb, "预览清理缓存", "workDiskBlock 应保留右侧 GUI 预览清理缓存按钮");
     const wdRes = run(C, 'resCard(D.hosts.find(x => x.id === "ext-4090"))');
     has(wdRes, '<span class="badge b-bad">已暂停放新任务</span></span><div class="spk"><span class="sm mut">持久保存</span></div>', "本地工作盘告警徽标应位于 .v 数值列而非隐藏的 .spk");
     // P1-6：总览算力池副标题说人话，共有池待放清单显示项目标题

@@ -8,18 +8,22 @@ function ovrTarget(o) {
 }
 let OMSG = null, OMT = 0;
 const omsg = m => { OMSG = m; clearTimeout(OMT); OMT = setTimeout(() => { OMSG = null; render(false); }, 30000); };
-// 临时指令表单机撤销权限（#241）：单机 drain 仅管理员（POST /api/override/undrain），单机 pause 管理员或符合 pauseMine 的项目主人（POST /api/override/resume）
+// 临时指令表单机撤销权限（#241、#396）：单机 drain / focus 仅管理员（POST /api/override/undrain|unfocus），单机 pause 管理员或符合 pauseMine 的项目主人（POST /api/override/resume）
 function canOvrUndo(o) {
   if (!LIVE || !ME || o.global || !o.h?.id) return false;
   if (o.kind === "drain") return canWeight();
+  if (o.kind === "focus") return !!o.target && canWeight();
   if (o.kind === "pause") return !!o.target && canWrite(o.target) && (!!ME.admin || (canUseHost(o.h.id) && pauseMine(o)));
   return false;
 }
-function ovrUndoPop(o, cli) {
+function ovrUndoPop(o) {
   const key = `${o.kind}:${o.h.id}:${o.target || ""}`, open = popIs("ovru", key);
-  const btn = `<button type="button" class="btn mini-btn undo" data-ovr="open" data-kind="${esc(o.kind)}" data-host="${esc(o.h.id)}" data-target="${esc(o.target || "")}" aria-haspopup="dialog" aria-expanded="${open}" ${tip(cli)}>撤销</button>`;
+  const hint = o.kind === "drain" ? "撤销这台主机的 drain 状态" : o.kind === "focus" ? "撤销该项目在这台主机上的优先" : "撤销该项目在这台主机上的暂停";
+  const btn = `<button type="button" class="btn mini-btn undo" data-ovr="open" data-kind="${esc(o.kind)}" data-host="${esc(o.h.id)}" data-target="${esc(o.target || "")}" aria-haspopup="dialog" aria-expanded="${open}" ${tip(hint)}>撤销</button>`;
   const body = !open ? "" : (o.kind === "drain"
     ? `<b>撤销 ${esc(hostShort(o.h))} 的 drain？</b><div class="rn-note">该主机下一轮起恢复放行新任务。</div>`
+    : o.kind === "focus"
+    ? `<b>撤销 ${esc(pname(o.target))} 在 ${esc(hostShort(o.h))} 上的优先？</b><div class="rn-note">该主机下一轮起在同一人的项目之间按份额排。</div>`
     : `<b>撤销 ${esc(pname(o.target))} 在 ${esc(hostShort(o.h))} 上的暂停？</b><div class="rn-note">该主机下一轮起恢复放行此项目的新任务。</div>`)
     + (POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "");
   const go = !open ? "" : `<button type="button" class="btn pri" data-ovr="go" data-kind="${esc(o.kind)}" data-host="${esc(o.h.id)}" data-target="${esc(o.target || "")}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "撤销中…" : "确认撤销"}</button>`;
@@ -27,7 +31,7 @@ function ovrUndoPop(o, cli) {
 }
 async function ovrUndoAct(act, d = {}) {
   const kind = d.kind || "", host = d.host || "", target = d.target || "";
-  if (kind !== "drain" && kind !== "pause" || !host) return;
+  if (kind !== "drain" && kind !== "pause" && kind !== "focus" || !host) return;
   const h = D.hosts.find(x => x.id === host);
   const row = h?.status?.overrides?.find(x => x.kind === kind && !x.global && (x.target || "") === target);
   if (!canOvrUndo({kind, target: target || null, by: row?.by, h: h || {id: host}})) return;
@@ -36,12 +40,12 @@ async function ovrUndoAct(act, d = {}) {
   if (act !== "go" || !popIs("ovru", key) || POP.busy) return;
   POP.busy = true; POP.err = null; render(false);
   try {
-    const url = kind === "drain" ? "api/override/undrain" : "api/override/resume";
+    const url = kind === "drain" ? "api/override/undrain" : kind === "focus" ? "api/override/unfocus" : "api/override/resume";
     const body = kind === "drain" ? {target: host} : {target, hosts: [host]};
     const r = await postJSON(url, body);
     const j = await r.json().catch(() => ({}));
     if (!r.ok || (j.rc != null && j.rc !== 0)) throw new Error(j.error || (j.err || j.out || "").trim() || ("HTTP " + r.status));
-    omsg((j.out || "").trim() || (kind === "drain" ? `已撤销 ${host} 的 drain` : `已恢复 ${target}（${host}）`));
+    omsg((j.out || "").trim() || (kind === "drain" ? `已撤销 ${host} 的 drain` : kind === "focus" ? `已撤销 ${target} 的优先（${host}）` : `已恢复 ${target}（${host}）`));
     POP = null;
     return collectNow(true);
   } catch (e) {
@@ -53,12 +57,17 @@ async function ovrUndoAct(act, d = {}) {
 // 只给这台下的撤销命令带 --host；单机 drain / pause 对有权用户给出直接撤销按钮，无权用户保留只读显示（#241）
 function ovrTable(rows, showHost) {
   if (!rows.length) return (OMSG ? `<div class="rn-state" style="margin-bottom:6px">${esc(OMSG)}</div>` : "")
-    + `<div class="empty">没有生效中的临时指令（labmon pause|focus|drain …）。</div>`;
+    + `<div class="empty">没有生效中的临时指令。</div>`;
+  const canGlobalUndo = o => {
+    if (!LIVE || !ME) return false;
+    if (o.kind === "focus") return canWeight();
+    if (o.kind === "pause") return canWrite(o.target) && (canWeight() || pauseMine(o));
+    return false;
+  };
   const undo = o => {
-    if (o.global) return `<code class="sm">labmon ${UNDO[o.kind]} ${esc(o.target)}</code> <span class="sm mut">或调度卡</span>`;
-    const cli = `labmon ${UNDO[o.kind]} ${o.target || o.h.id}${o.target ? ` --host ${o.h.id}` : ""}`;
-    if (canOvrUndo(o)) return ovrUndoPop(o, cli);
-    return `<code class="sm">${esc(cli)}</code>`;
+    if (o.global) return canGlobalUndo(o) ? `<span class="sm mut">可在调度卡撤销</span>` : `<span class="sm mut">联系管理员</span>`;
+    if (canOvrUndo(o)) return ovrUndoPop(o);
+    return `<span class="sm mut">联系管理员</span>`;
   };
   return (OMSG ? `<div class="rn-state" style="margin-bottom:6px">${esc(OMSG)}</div>` : "")
     + `<div class="scroll"><table class="ovrtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>指令</th>${showHost ? "<th>主机</th>" : ""}<th>到期</th><th>撤销</th></tr>` + rows.map(o => `<tr>
@@ -82,11 +91,19 @@ const pauseMine = f => !!f?.by && String(f.by).toLowerCase() === String(ME?.name
 // 优先、暂停的说明：到期，或只在哪几台（单独下的）与撤销命令；暂停另写谁下的，普通用户恢复不了的写找管理员（项目级 #16；
 // 按主机的 paused.by 是 {主机: 谁下的}，#27：不是他下的那几台不给命令）
 function flagTip(k, p) {
-  const f = p[k], [what, undo] = SFLAG[k];
+  const f = p[k], [what] = SFLAG[k];
   const theirs = k === "paused" && f.hosts && f.by && canWrite(p.id) && !canWeight() ? f.hosts.filter(h => h in f.by && !pauseMine({by: f.by[h]})) : [];
-  return f.hosts ? `只在 ${flagHosts(f)} 上单独下的${what}${f.until ? `，到 ${tsNear(f.until)}` : ""}：`
-      + f.hosts.filter(h => !theirs.includes(h)).map(h => `labmon ${undo} ${p.id} --host ${h}`).concat(theirs.length ? [`${flagHosts({hosts: theirs})} 上的不是你下的，撤销找管理员`] : []).join("；")
-    : (f.until ? `到 ${tsNear(f.until)}` : "无期限") + "，所有主机（含之后加入的）"
+  if (f.hosts) {
+    if (k === "focus" && !canWeight()) {
+      return `只在 ${flagHosts(f)} 上单独下的${what}${f.until ? `，到 ${tsNear(f.until)}` : ""}；撤销请联系管理员`;
+    }
+    const mine = f.hosts.filter(h => !theirs.includes(h));
+    const parts = [];
+    if (mine.length) parts.push(`可在 ${flagHosts({hosts: mine})} 主机页的「临时指令」撤销`);
+    if (theirs.length) parts.push(`${flagHosts({hosts: theirs})} 上的不是你下的，撤销请联系管理员`);
+    return `只在 ${flagHosts(f)} 上单独下的${what}${f.until ? `，到 ${tsNear(f.until)}` : ""}${parts.length ? "；" + parts.join("；") : ""}`;
+  }
+  return (f.until ? `到 ${tsNear(f.until)}` : "无期限") + "，所有主机（含之后加入的）"
       + (k !== "paused" ? "" : (f.by ? `；${f.by} 下的` : canWeight() ? "；没记是谁下的" : "") + (canWrite(p.id) && !canWeight() && !pauseMine(f) ? "：不是你下的，恢复找管理员" : ""));
 }
 const flagText = (k, p) => p[k].hosts ? `（只在 ${flagHosts(p[k])}）` : p[k].until ? `（到 ${tsNear(p[k].until)}）` : "";
@@ -117,7 +134,7 @@ function schedW(p) {
   const mid = !canWeight() ? `<b class="num">×${wtxt(w)}</b>`
     : ed ? `<input type="text" inputmode="decimal" class="num win" data-win="${esc(p.id)}" value="${esc(WED.val)}" aria-label="自定义权重（0 到 1000）" autocomplete="off">`
     : `<button type="button" class="num wval" data-sch="we" data-p="${esc(p.id)}" aria-label="输入权重" ${tip("点击直接输入自定义权重（0–1000，不含 0）")}>×${wtxt(w)}</button>`;
-  return `<span class="flag wcap"><span class="k" ${tip("同一人的几个项目之间：近期用量除以它再比，小的先放，所以权重大的能在这人的份额里多用（不改这人和别人之间的份额）。没写的项目为 1；写进主机清单的 [sched.weight]，各 worker 约 1 分钟内按新权重放行")}>权重</span>`
+  return `<span class="flag wcap"><span class="k" ${tip("同一人的几个项目之间：近期用量除以它再比，小的先放，所以权重大的能在这人的份额里多用（不改这人和别人之间的份额）。没写的项目为 1；调整后自动保存，各主机约 1 分钟内按新权重放行")}>权重</span>`
     + (canWeight() ? b("wd", -1, "−", "调低") : "") + mid + (canWeight() ? b("wu", 1, "+", "调高") : "") + `</span>`;
 }
 // 一个项目的优先或暂停按钮（k：focus / paused）与弹窗（调度卡每行末尾、项目「管理」抽屉的调度节）：项目级的有了就换成撤销、恢复；暂停、恢复会给实验会话一条消息。
@@ -128,12 +145,12 @@ function schedFlag(p, k) {
   if (k === "focus") return glob ? popConfirm(sb("uf", "undo", "undo", "撤销优先", "各主机下一轮起按份额排"), popIs("su", p.id),
       `撤销 ${esc(pname(p.id))} 的优先：各主机下一轮起在同一人的项目之间按份额排。${err()}`, go("ufgo", "撤销优先"))
     : popConfirm(sb("f", "", "flag", "优先", "排到同一人不优先的项目前面（所有主机，含之后加入的），如截稿前；不越过别人的项目"), popIs("sf", p.id), !popIs("sf", p.id) ? "" :
-      `<div class="rn-note"><b>${esc(pname(p.id))} 优先</b>：在所有主机上（含之后加入的）排到同一人不优先的项目前面（同 <code>labmon focus</code>）；份额按人算，不越过别人的项目。不停正在跑的，只影响之后放谁。</div>
+      `<div class="rn-note"><b>${esc(pname(p.id))} 优先</b>：在所有主机上（含之后加入的）排到同一人不优先的项目前面；份额按人算，不越过别人的项目。不停正在跑的，只影响之后放谁。</div>
       ${whenPick("schu", "到期", POP.until, "无期限", "无期限：用完点「撤销优先」", {fresh: POP.wnow})}${err()}`, go("fgo", "优先"), true);
   return glob ? popConfirm(sb("ur", "undo", "play", "恢复", "各主机下一轮起照常放行它的任务"), popIs("sr", p.id),
       `恢复 ${esc(pname(p.id))}：各主机下一轮起照常放行它的任务。${err()}`, go("urgo", "恢复"))
     : popConfirm(sb("p", "", "pause", "暂停", "不再放行它的新任务（所有主机，含之后加入的）；正在跑的跑完"), popIs("sp", p.id), !popIs("sp", p.id) ? "" :
-      `<div class="rn-note"><b>暂停 ${esc(pname(p.id))}</b>：所有主机（含之后加入的）不再放行它的新任务，正在跑的自然跑完（同 <code>labmon pause</code>）。要马上按停法停下正在跑的，用命令行 <code>labmon pause ${esc(p.id)} --now</code>。</div>
+      `<div class="rn-note"><b>暂停 ${esc(pname(p.id))}</b>：所有主机（含之后加入的）不再放行它的新任务，正在跑的自然跑完。如需立即中止在跑任务，请在实验会话中操作。</div>
       ${whenPick("schp", "到期", POP.until, "无期限", "无期限：用完点「恢复」", {fresh: POP.wnow})}${err()}`, go("pgo", "暂停"), true);
 }
 const schedBtns = p => { const bs = [schedFlag(p, "focus"), schedFlag(p, "paused")].filter(Boolean); return bs.length ? `<span class="sched-acts">${bs.join("")}</span>` : ""; };
@@ -200,14 +217,14 @@ function poolSummaryCard() {
   const rows = ps.map(p => {
     const nofit = Object.values(P.lists || {}).filter(v => v.pool === p.id && !v.done && v.nofit).length;
     return `<tr class="link" tabindex="0" data-go="#/pool">
-      <td><b>${esc(p.label)}</b> <code class="sm">${esc(p.host_id)}</code> ${p.exclusive ? `<span class="badge b-mute" ${tip("独占模式：禁止对池内单台主机直接 worker add，请经池入口提交")}>独占</span>` : `<span class="badge b-ok" ${tip("开放模式：既可经池入口提交也可直投单台")}>开放</span>`}</td>
+      <td><b>${esc(p.label)}</b> <code class="sm">${esc(p.host_id)}</code> ${p.exclusive ? `<span class="badge b-mute" ${tip("独占模式：禁止向池内单台主机直投，请经算力池统一提交")}>独占</span>` : `<span class="badge b-ok" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放</span>`}</td>
       <td class="r">${p.online} / ${p.total}</td>
       <td class="r">${p.free_gpus} / ${p.gpus}</td>
       <td class="r">${p.running} / ${p.queued}</td>
       <td class="r">${p.placed}</td>
       <td class="r">${p.pending}${nofit ? ` <span class="badge b-bad">${nofit} 放不下</span>` : ""}</td></tr>`;
   }).join("");
-  return `<div class="card"><div class="chd wrap"><b>共有算力池</b><span class="sm mut" ${tip("提交命令：labmon worker add pool（或 pool:<id>）ROOT JOBS --project <项目>")}>按人公平份额自动挑机，空闲主机自动接管待放任务</span><span class="sp"></span><a class="sm" href="#/pool">详情 →</a></div>
+  return `<div class="card"><div class="chd wrap"><b>共有算力池</b><span class="sm mut" ${tip("向算力池提交实验清单后，系统按公平份额自动分配至空闲主机")}>按人公平份额自动挑机，空闲主机自动接管待放任务</span><span class="sp"></span><a class="sm" href="#/pool">详情 →</a></div>
     <div class="scroll"><table class="pooltbl"><tr class="m-hd"><th>算力池</th><th class="r">在线主机</th><th class="r">空闲 / 总 GPU</th><th class="r">运行 / 排队</th><th class="r">已落机清单</th><th class="r">待放清单</th></tr>${rows}</table></div></div>`;
 }
 
@@ -216,11 +233,11 @@ function poolPage() {
   if (!P || (!P.error && !(P.pools || []).length)) {
     if (!admin) return `<div class="card empty">当前没有可用的共有型算力池（或你的账号不在任何共有池成员列表中）。</div>`;
     return msg + `<div class="card"><div class="chd wrap"><b>共有型算力池</b><span class="sp"></span>${poolNewBtn("pri")}</div>
-      <div class="rn-note">还没有配置共有型算力池。将多台共用同一 <code>worker_home</code> 的常驻集群主机组成算力池后，组员只需经 <code>pool</code>（或 <code>pool:&lt;id&gt;</code>）提交清单，看板自动按人公平份额即时落机、空闲窃取与异常撤离。</div>
+      <div class="rn-note">还没有配置共有型算力池。将多台共用同一共享盘的常驻集群主机组成算力池后，组员只需向算力池提交清单，看板自动按人公平份额即时落机、空闲窃取与异常撤离。</div>
       ${!canPoolManage() ? `<div class="sm mut" style="margin-top:8px">${POOL_LAN_TIP}</div>` : ""}</div>` + schedCard();
   }
   if (P.error) return msg + `<div class="alerts"><div>⚠ 共有算力池配置错误：${esc(P.error)}</div></div>`
-    + (admin ? `<div class="card"><div class="rn">${poolNewBtn("pri")}<span class="sm mut">${canPoolManage() ? "可在内网新建或修复算力池配置，或检查 hosts.toml 中的 [pools.*] 段。" : POOL_LAN_TIP}</span></div></div>` : "");
+    + (admin ? `<div class="card"><div class="rn">${poolNewBtn("pri")}<span class="sm mut">${canPoolManage() ? "可在内网新建或修复算力池配置。" : POOL_LAN_TIP}</span></div></div>` : "");
   const ps = P.pools || [], lists = Object.values(P.lists || {}).filter(v => !v.done), now = D.generated;
   const totOnline = ps.reduce((a, p) => a + (p.online || 0), 0), totHosts = ps.reduce((a, p) => a + (p.total || 0), 0);
   const totFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), totGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
@@ -236,8 +253,8 @@ function poolPage() {
     const memTag = Array.isArray(p.members)
       ? `<span class="sm mut">成员：${p.members.includes("*") ? "全部用户（*）" : esc(p.members.join("、") || "仅管理员")}</span>` : "";
     const modeTag = p.exclusive
-      ? `<span class="badge b-mute" ${tip("独占模式：禁止对池内单台主机直接 worker add，请经池入口提交")}>独占 · 仅经 ${esc(p.host_id)}</span>`
-      : `<span class="badge b-ok" ${tip("开放模式：既可经池入口提交也可直投单台")}>开放 · 允许直投</span>`;
+      ? `<span class="badge b-mute" ${tip("独占模式：禁止向池内单台主机直投，请经算力池统一提交")}>独占 · 仅经 ${esc(p.host_id)}</span>`
+      : `<span class="badge b-ok" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放 · 允许直投</span>`;
     const hRows = (p.hosts || []).map(h => {
       const stBadge = h.returned ? `<span class="badge b-mute">已归还</span>`
         : !h.online ? `<span class="badge b-bad">离线</span>`
@@ -263,7 +280,7 @@ function poolPage() {
       <div class="row wrap" style="gap:4px 12px;margin:-4px 0 8px">${metaParts.join("")}</div>
       <div class="scroll"><table class="pooltbl phstbl"><tr class="m-hd"><th>主机</th><th>状态</th><th class="r">空闲 / 总 GPU</th><th class="r">运行</th><th class="r">排队</th><th>租期</th></tr>${hRows}</table></div>
       ${pLists.length ? `<div class="sub">待放清单（${pLists.length} 条）</div><div class="scroll"><table class="pooltbl plistbl"><tr class="m-hd"><th>项目</th><th>清单</th><th>队首</th><th class="r">待跑</th><th class="r">已等</th><th>状态 / 原因</th></tr>${lRows}</table></div>`
-        : `<div class="sm mut" style="margin-top:8px">当前没有待放清单。提交命令：<code>labmon worker add ${esc(p.host_id)} ROOT JOBS --project &lt;项目&gt;</code></div>`}</div>`;
+        : `<div class="sm mut" style="margin-top:8px">当前没有待放清单。可在实验会话中将清单提交至算力池 <code>${esc(p.host_id)}</code>，看板将自动按份额分配主机。</div>`}</div>`;
   }
   return s + schedCard();
 }
@@ -586,7 +603,7 @@ function schedCard() {
   const head = g => `<tr class="sch-pp"><td><b>${esc(who(g[0]))}</b> <span class="sm mut">${g.length} 个项目</span></td><td></td><td style="min-width:170px">${personBar(g)}</td>
       <td class="sm mut" colspan="${edit ? 3 : 2}">合计 ${g1(gUse(g))} 卡·时</td></tr>`;
   return `<div class="card"><div class="chd wrap"><b>调度</b><span class="sm mut">${rule}
-      <span class="ii" ${tip(how + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停由你定：都写在主机清单的 [sched]（[sched.weight]、[sched.focus]、[sched.pause]），所有主机生效、含之后加入的（同不带 --host 的 labmon focus / pause）。")}>ⓘ</span></span></div>
+      <span class="ii" ${tip(how + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。")}>ⓘ</span></span></div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("颜色条：近期用量（衰减后的卡·时）占的比例；竖线：应得的比例（份额按人算，再按权重分给这人的项目）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>
     ${many ? groups.map(g => head(g) + g.map(row).join("")).join("") : ps.map(row).join("")}</table></div></div>`;

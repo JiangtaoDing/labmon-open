@@ -229,7 +229,7 @@ def _server(sid: str, holder: str, state: str | None, **kw) -> dict:
         "state": state, "work": [] if state == "idle" else [{"kind": "job" if state == "job" else "keepalive", "label": "train.py" if state == "job" else "keep_alive.py",
                                                             "rule": None, "top": 100, "mb": 6748, "n": 1, "names": ["train.py · --lr 0.1", "train.py · --lr 0.2"],
                                                             "cwd": f"/data/share/{holder.lower()}/exp", "chain": ["bash run.sh"], "args": "python train.py", "etime": 48967, "cpu_s": 4.0, "pid": 100,
-                                                            **({"owner": holder} if state == "job" else {})}],
+                                                            **({"owner": holder, "ka_word": f"/data/share/{holder.lower()}/exp/train.py"} if state == "job" else {})}],
         "util": 82.3, "util_real": 82.3 if state == "job" else 0, "vram": 6754.0, "vram_total": 46068.0, "vram_real": 6754.0 if state == "job" else 0,
         "vram_ka": 0 if state == "job" else 6748, "cpu": 1.69, "cpu_real": 1.0, "cpu_quota": 17.0, "nproc": 144.0,
         "mem": {"limit": 122.0, "used": 9.2, "anon": 1.0}, "mem_real": 5.9, "mem_anon": 0.0, "mem_ka": 3.3, "share": state != "job",

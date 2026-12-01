@@ -184,7 +184,17 @@ async function fopAct(act, body) {
     }
     else if (act === "ka") await startOp("ka", body);
     else if (BACTS.has(act)) await borrowAct(act, body?.ids?.[0] || POP?.id);
-    else if (act === "kamark") { await fleetPost("keepalive", {id: body.ids[0], pid: +body.name}); return probeNow(body.ids[0]); }   // 认作保活，探一次才生效
+    else if (act === "kamark") popToggle("kamark", `${body.ids[0]}:${body.name}`, {busy: false, err: null});
+    else if (act === "kamarkgo") {
+      const key = `${body.ids[0]}:${body.name}`, pop = POP;
+      if (!popIs("kamark", key) || pop.busy) return;
+      pop.busy = true; pop.err = null; render(false);
+      try {
+        await fleetPost("keepalive", {id: body.ids[0], pid: +body.name});
+        if (POP === pop) popClose();
+        return probeNow(body.ids[0]);
+      } catch (e) { if (POP === pop) { pop.busy = false; pop.err = e.message || String(e); } }
+    }
     else if (act === "go") {
       const cap = FCAP, wiz = FWIZ;
       if (!cap || cap.busy) return;
@@ -436,7 +446,7 @@ function peopleTab() {
   const missing = L?.users.filter(u => !people.has(u.fleet_person)) || [];
   const err = ACC.loadError.users || L?.people_error;
   const feedback = accErr(err);
-  const repair = missing.length ? `<p class="sm mut">账号 ${esc(missing.map(u => u.fleet_person_error || u.name).join("、"))} 暂无可确认的组内人员。请在看板主机核对人员名单，用 <code>labmon user bind</code> 补关联。</p>` : "";
+  const repair = missing.length ? `<p class="sm mut">账号 ${esc(missing.map(u => u.fleet_person_error || u.name).join("、"))} 暂无可确认的组内人员，请管理员核对人员名单并补全关联。</p>` : "";
   const add = D.fleet && !D.fleet.error && canOps() ? `<button class="fc add" data-fop="padd"><span class="plus">+</span><b>添加组内人员</b><span class="sm mut">登记服务器分配所需资料</span></button>` : "";
   const def = `<div class="pdef sm"><span class="mut">新的人默认</span><span ${tip(d.image || "")}>镜像 <b>${esc(imgTag(d.image) || "—")}</b></span><span>启动命令 <code>${esc(d.run_cmd || "—")}</code></span>
       ${canOps() ? personSettingsPop("pdef", "", "默认", "修改默认设置", "btn mini-btn") : ""}</div>`;

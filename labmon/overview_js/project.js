@@ -2,7 +2,7 @@
 const nrm = s => String(s ?? "").replace(/\/+$/, "");          // 目录比较时去掉末尾的 /
 const sameQ = (a, root, jobs) => nrm(a.root) === nrm(root) && a.queue === jobs;
 // 登记的停法（worker add --stop）：缺省 boundary（等当前任务跑完）不写
-const stopText = s => !s || s === "boundary" ? "" : s === "term" ? "暂停时发 SIGTERM" : s.startsWith("file:") ? `暂停时写停止文件 ${s.slice(5)}` : s;
+const stopText = s => !s || s === "boundary" ? "" : s === "term" ? "暂停时优雅终止进程" : s.startsWith("file:") ? `暂停时写停止文件 ${s.slice(5)}` : s;
 // 一条登记此刻的进度（项目抽屉的行、主机页「队列」、接上卡共用）：ln 对上的车道（项目快照里 主机 + root + 清单），run 在跑几个，left 还有几个没跑（含在跑的），idle 空着；说不出的为 null。
 // 在跑与没跑优先取车道；对不上车道、或车道这轮没读到（run、unfinished 为空值）时在用主机取 worker 状态：running 与 todo（这条清单还会跑的，在跑的在内；暂停、drain 的推演里没有，todo 里照样有），
 // todo 里没有的只有标了 empty 才算空着，否则说不出；已归还的对不上车道也说不出
@@ -100,7 +100,7 @@ function regHostBtns(x, qs, p) {
   const pool = x.state === "pool", rmText = pool ? "从算力池撤回" : "不用这台";
   const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", rmText, run ? `有 ${run} 个任务在跑：先暂停或等跑完` : `${from} 不再跑这项目的 ${n} 条清单（清单文件、结果和日志都不删）`, !!run), popIs("rrm", id), !popIs("rrm", id) ? "" :
     `<div class="rn-note">${pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：不再放到别的服务器上跑` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
-    <div class="sm mut">清单文件、结果和日志都不删；要再用，在实验会话里 <code>labmon worker add</code>。有任务在跑时会拒绝。实验会话会收到一条消息。</div>${err()}`, go("rmgo", rmText));
+    <div class="sm mut">清单文件、结果和日志都不删；要再用，可在实验会话重新提交清单。有任务在跑时会拒绝。实验会话会收到一条消息。</div>${err()}`, go("rmgo", rmText));
   return `<div class="rg-b">${mv}${rm}</div>`;
 }
 async function regPost(act, body) {
@@ -346,7 +346,7 @@ async function csAct(act, pid) {
 // 「主机与队列」：上半区「可用算力」（项目级三层动态范围配置，#357），下半区「已登记清单」（这个项目的清单登记在哪几台，在用的在前，每台一行 .rg，逐条清单折在「展开 N 条」里只读）。
 // monitor.toml 列着、哪台都没登记的车道单列“只显示”；车道所在主机这轮登记没读到（regs 里没有这台，或 queues 为空值）的不算没登记
 function projRegSec(p) {
-  const R = D.regs, note = `<span class="sm mut">先定可用算力范围，再由实验会话登记清单（labmon host list --project ${esc(p.id)}）</span>`;
+  const R = D.regs, note = `<span class="sm mut">先定可用算力范围，再由实验会话提交清单</span>`;
   const top = projComputeSec(p);
   if (!R) return dSec("主机与队列", top + `<div class="cs-subh"><b>已登记清单</b></div><div class="empty">还没有登记数据：看板服务下一轮采集后再看。</div>`, note);
   const grp = R.map(x => ({x, qs: (x.queues || []).filter(q => q.project === p.id)})).filter(g => g.qs.length);
@@ -363,17 +363,17 @@ function projRegSec(p) {
       x.stale ? `<span class="badge b-warn" ${tip(off ? "代读它的那台在用主机这一轮没连上，或本机不在内网" : "这台这一轮没读到状态")}>这轮没读到，用的是 ${x.t ? esc(ts(x.t)) : "上一轮"} 的</span>` : ""].filter(Boolean);
     const shown = qs.filter(q => !regQuiet(p, x, q)), hid = qs.length - shown.length;
     const sleepN = qs.filter(q => regQuiet(p, x, q) && (q.sleeping || (p?.quiet || []).some(l => l.sleeping && l.host === x.host && sameQ(l, q.root, q.jobs)))).length;   // 空满 2 天已自动休眠（#164）
-    const hidNote = hid ? `<div class="sm mut rg-hid" ${tip("项目页已收起这几条车道：空清单、已休眠、已摘登记或已归还无未完成，或最后一次活动早于 hide_done_hours（缺省一天）。往清单里加任务自动唤醒、重新显示"
-      + (sleepN ? `\n其中 ${sleepN} 条空满 2 天已自动休眠：worker 只检查清单文件是否变动，不读状态目录；不再用的可用 labmon worker rm 摘掉` : ""))}>另有 ${hid} 条已收起，不列${sleepN ? `（含 ${sleepN} 条已休眠）` : ""}</div>` : "";
+    const hidNote = hid ? `<div class="sm mut rg-hid" ${tip("项目页已收起这几条车道：空清单、已休眠、已摘登记或已归还无未完成，或最后一次活动早于设定的收起时长。往清单里加任务自动唤醒、重新显示"
+      + (sleepN ? `\n其中 ${sleepN} 条空满 2 天已自动休眠：worker 只检查清单文件是否变动，不读状态目录；不再用的可点击「不用这台」或在实验会话摘掉` : ""))}>另有 ${hid} 条已收起，不列${sleepN ? `（含 ${sleepN} 条已休眠）` : ""}</div>` : "";
     const body = shown.length ? `<details class="dfold rg-q"><summary class="sm">展开 ${shown.length} 条</summary>${shown.map(q => regRow(x, q, p)).join("")}${hidNote}</details>` : hidNote;
     return `<div class="rg${off ? " rg-off" : ""}"><div class="rg-i"><div class="rg-nm">${name} ${tags.join(" ")}</div><div class="rg-tl">${tallyBar(n, qs.length)}${tallyHtml(n, qs.length)}</div></div>`
       + `${regHostBtns(x, qs, p)}${body ? `<div class="rg-x">${body}</div>` : ""}</div>`;
   }).join("") || `<div class="empty">哪台主机上都没有登记这个项目的清单。</div>`;
   const legend = grp.length ? `<div class="rg-lg">${REG_ST.slice(0, 3).map(([, t, c]) => `<span><i style="background:${c}"></i>${t}</span>`).join("")}</div>` : "";
   const lrow = l => `<div class="rg-row"><span class="ln">${esc(l.label)}</span><span class="rq"><code>${esc(nrm(l.root))}/<b>${esc(l.queue)}</b></code></span><span class="sm mut">${esc(hn(l.host))}</span></div>`;
-  if (only.length) s += `<details class="dfold rg-more"><summary class="sm" ${tip("项目页照 monitor.toml 的 [[queues]] 显示这几条车道，但哪台主机的 worker 都没收它们：不会放行")}>只显示（monitor.toml 列着、没登记）${only.length} 条</summary>${only.map(lrow).join("")}</details>`;
+  if (only.length) s += `<details class="dfold rg-more"><summary class="sm" ${tip("项目配置中列出了这几条车道，但目前没有主机接管它们，不会自动放行")}>只显示（配置列着、未分配主机）${only.length} 条</summary>${only.map(lrow).join("")}</details>`;
   if (unk.length) s += `<div class="sm mut" style="margin-top:6px" ${tip(unk.map(l => `${hn(l.host)} ${l.label}`).join("\n"))}>另有 ${unk.length} 条车道所在主机的登记读不到（已归还、又没有与它共用 worker 目录的在用主机）。</div>`;
-  s += `<div class="sm mut" style="margin-top:8px">放哪条清单到哪台由实验会话定：先在会话里 <code>labmon host list --project ${esc(p.id)}</code>，再 <code>labmon worker add &lt;主机&gt; ROOT JOBS --project ${esc(p.id)}</code>（共有算力池填 <code>pool:&lt;id&gt;</code>）。</div>`;
+  s += `<div class="sm mut" style="margin-top:8px">各清单具体落到哪台主机或共有算力池，由实验会话按上方可用算力范围提交。</div>`;
   return dSec("主机与队列", top + `<div class="cs-subh"><b>已登记清单</b><span class="sm mut">worker 照这些清单放行</span></div>` + regMsg() + legend + s, note);
 }
 // 「调度」：这一个项目的已用 / 应得条（与调度卡同一个 shareBar）、权重、优先、暂停（按钮与调度卡同一套：schedW、schedFlag，POST /sched/…）；优先、暂停照调度卡写范围（所有主机，或只在哪几台），悬停写到期与撤销命令
@@ -516,12 +516,12 @@ function cfGroups(X) {
   const own = X.v.groups.map((g, i) => {
     const hex = cfHex(g.color), e = X.errs["g:" + i], w = g.auto && i < keep;
     const name = g.auto ? `<span class="gp-c"><i style="background:${esc(g.color || "var(--muted)")}"></i></span><span class="gp-l">${esc(g.label)}</span>`
-      + (w ? `<span class="badge b-acc" ${tip(`保存时写成 monitor.toml 里的 [[groups]]（prefix = ${g.id}，钉住现在的颜色），之后能改名、换色`)}>保存后写明</span>`
-        : `<span class="badge b-mute" ${tip("按任务名前缀自动归出来的：拖到写明的计划项之间（或排到别的自动组前面）保存，就写成 monitor.toml 里的 [[groups]]，之后能改名、换色")}>自动</span>`)
+      + (w ? `<span class="badge b-acc" ${tip(`保存时写入固定计划项（前缀 ${g.id}，固定当前颜色），之后可改名、换色`)}>保存后写明</span>`
+        : `<span class="badge b-mute" ${tip("按任务名前缀自动归出来的：拖到写明的计划项之间（或排到别的自动组前面）保存，就转为固定计划项，之后可改名、换色")}>自动</span>`)
       : `<span class="gp-c" ${tip("换颜色")}><span data-cfv="gc:${i}"><i style="background:${esc(hex || g.color || "var(--muted)")}"></i></span><input type="color" data-cf="gc:${i}" ${X.da} value="${hex || "#888888"}" aria-label="计划项 ${esc(g.id)} 的颜色"${X.dis}></span>`
       + `<input class="cf-txt" data-cf="g:${i}" ${X.da} value="${esc(g.label)}" maxlength="${lmax}" aria-label="计划项 ${esc(g.id)} 的名字"${X.dis}>`;
     return `<div class="gp-row${g.auto ? " auto" : ""}${w ? " new" : ""}${e ? " err" : ""}" data-f="g:${i}" data-gi="${i}" ${X.da}><span class="gp-hd"${X.write && n > 1 ? ` data-sort ${tip("按住拖动排顺序")}` : ""} aria-hidden="true">⋮⋮</span>`
-      + name + `<code class="sm gp-id" ${tip(g.auto ? "自动组的 id（名字前缀）" : "计划项 id（monitor.toml 里的 id）")}>${esc(g.id)}</code>`
+      + name + `<code class="sm gp-id" ${tip(g.auto ? "自动组的 id（名字前缀）" : "计划项 id")}>${esc(g.id)}</code>`
       + `<span class="sm gp-n">${cnt(st[g.id])}</span><span class="gp-ud">${cfB(X, `up:${i}`, "↑", `class="cf-x" aria-label="上移"${i ? "" : " disabled"}`)}${cfB(X, `down:${i}`, "↓", `class="cf-x" aria-label="下移"${i < n - 1 ? "" : " disabled"}`)}</span>`
       + `<div class="cf-msg" data-cfv="ge:${i}">${e ? `<span class="cf-err">${esc(e)}</span>` : ""}</div></div>`;
   }).join("");
@@ -529,9 +529,9 @@ function cfGroups(X) {
   const late = (X.p.groups || []).filter(g => g.auto && !X.v.groups.some(x => x.id === g.id)).map(g => `<div class="gp-row auto"><span class="gp-hd"></span><span class="gp-c"><i style="background:${esc(g.color || "var(--muted)")}"></i></span>`
     + `<span class="gp-l">${esc(g.label)}</span><span class="badge b-mute" ${tip("改着计划项时新归出来的：保存或撤销之后才能排顺序")}>自动</span><span class="sm gp-n">${cnt(g)}</span></div>`).join("");
   const un = X.p.ungrouped ? `<div class="sm cf-un">另有 ${X.p.ungrouped} 个任务没归进任何组${X.c.auto_groups ? "（名字里没有 _ 或 - 前缀）" : "（自动归组关着）"}</div>` : "";
-  const none = !own && !late ? `<div class="sm mut cf-none">${X.p.groups ? "还没有计划项：monitor.toml 里没写 [[groups]]，也还没有能自动归组的任务。" : "这一轮还没读到项目的任务。"}</div>` : "";
+  const none = !own && !late ? `<div class="sm mut cf-none">${X.p.groups ? "还没有计划项：未配置固定计划项，也还没有能自动归组的任务。" : "这一轮还没读到项目的任务。"}</div>` : "";
   const sw = `<label class="swr"><span class="sw"><input type="checkbox" data-cf="auto_groups" ${X.da} ${X.v.auto_groups ? "checked" : ""}${X.dis}><i></i></span>其余任务按名字前缀自动归组</label>`;
-  return cfRow(X, "groups", ["groups", "auto_groups"], "", (own ? `<div class="gp-list">${own}</div>` : "") + late + none + un + sw + `<div class="sm mut cf-ft">归组规则（prefix、match、done_when）在 monitor.toml 里改。</div>`, {was: "还原计划项", cls: "wide"});
+  return cfRow(X, "groups", ["groups", "auto_groups"], "", (own ? `<div class="gp-list">${own}</div>` : "") + late + none + un + sw + `<div class="sm mut cf-ft">高级归组规则请在项目配置文件中调整。</div>`, {was: "还原计划项", cls: "wide"});
 }
 // 告警：一条一句话，数字嵌在句子里，右边一张小图告诉人这个数大概什么意思
 function cfAlerts(X) {
@@ -571,7 +571,7 @@ function cfgDiffText(X) {
     if (set.groups.map(g => g.id).join("\u0000") !== [...was, ...add.map(g => g.id)].join("\u0000")) L.push(`[[groups]] 顺序改成 <span class="a">${set.groups.map(g => esc(g.label)).join("、")}</span>`);
   }
   if (set.markers) L.push(`[[markers]] 整组换成 <span class="a">${set.markers.map(m => esc(m.label && m.label !== m.date ? `${m.date} ${m.label}` : m.date)).join("、") || "没有"}</span>`);
-  return `<pre class="cf-diff">${esc(X.c.path)}\n${L.join("\n")}</pre>`;
+  return `<pre class="cf-diff">${L.join("\n")}</pre>`;
 }
 // 改了没保存：贴在这一节底部的保存条（改了几项、看改动、撤销、保存）；没改动时为空
 function cfgSaveBar(X) {
@@ -579,29 +579,27 @@ function cfgSaveBar(X) {
   if (!X.write || !E || (!Object.keys(set).length && !E.err)) return "";
   const S = X.S, names = [...X.dirty].map(k => k === "groups" ? "计划项" : k === "markers" ? "里程碑" : S[k]?.name || (k === "auto_groups" ? "自动归组" : k)), nb = Object.keys(errs).length;
   return `<span class="what">改了 <b>${names.length}</b> 项：${esc(names.join("、"))}</span>${cfB(X, "diff", E.show ? "收起改动" : "看改动", `class="lnk"`)}`
-    + `${cfB(X, "reset", "撤销", `class="btn"${E.busy ? " disabled" : ""}`)}<button class="btn pri" data-cfb="save" ${X.da} ${E.busy || nb ? "disabled" : ""} ${nb ? tip(`有 ${nb} 项填得不对：先改好标红的那几行`) : ""}>${E.busy ? "正在保存…" : "保存到 monitor.toml"}</button>`
+    + `${cfB(X, "reset", "撤销", `class="btn"${E.busy ? " disabled" : ""}`)}<button class="btn pri" data-cfb="save" ${X.da} ${E.busy || nb ? "disabled" : ""} ${nb ? tip(`有 ${nb} 项填得不对：先改好标红的那几行`) : ""}>${E.busy ? "正在保存…" : "保存配置"}</button>`
     + (E.err && !E.field ? `<div class="rn-err">${esc(E.err)}</div>` : "") + (E.show && Object.keys(set).length ? cfgDiffText(X) : "")
-    + `<div class="sm mut cf-tell">写进看板上的 monitor.toml（只动改了的行、注释留着），记一条配置改动，并告诉实验会话：它的 labmon wait 会把改动拉回项目目录（项目仓库里会多出没提交的改动）。</div>`;
+    + `<div class="sm mut cf-tell">保存后记一条配置改动，并通知实验会话自动同步到项目目录。</div>`;
 }
 function projCfgSec(p) {
   const c = p.cfg;
   if (!c) return dSec("项目配置", `<div class="empty">还没有配置摘要：看板服务下一轮采集后再看。</div>`);
   const X = cfgCtx(p), v = X.v, tmax = X.S.title?.max ?? 60;
-  const ids = `<div class="idg"><div class="idt"><div class="k">${icon("lock")}看板上的配置${LIVE ? `<button class="lnk sm" data-copy="${esc(c.path)}">复制</button>` : ""}</div><code ${tip(c.path)}>${esc(c.path)}</code></div>`
-    + `<div class="idt"><div class="k">${icon("lock")}项目 id</div><code>${esc(p.id)}</code></div><div class="idt"><div class="k">${icon("lock")}输出目录</div><code ${tip(c.out_dir)}>${esc(c.out_dir)}</code></div></div>`
-    + `<div class="sm mut cf-idn">配置以看板上这份为准，项目目录里的 monitor.toml 是工作副本：实验会话的 labmon wait 每轮同步（本地改了推上来、这里改了拉回去）。项目 id 改不了，输出目录固定在登记目录里。</div>`;
+  const ids = `<div class="sm mut cf-idn">配置以看板为准，保存后自动同步给实验会话。</div>`;
   const title = cfRow(X, "title", ["title"], "", `<input class="ttl" data-cf="title" ${X.da} value="${esc(v.title)}" maxlength="${tmax}" aria-label="标题"${X.dis}>`, {was: `「${esc(X.o.title)}」`, cls: "wide"});
-  const fixed = c.interval_fixed ? `<div class="sm cf-fix">看板服务启动时用 --interval 定了间隔（每 ${cfDur("", +c.interval || 0)} 一次），monitor.toml 里的不生效；要在这里改，去掉这个启动参数再重启看板服务。</div>` : "";
+  const fixed = c.interval_fixed ? `<div class="sm cf-fix">看板服务启动时锁定了采集间隔（每 ${cfDur("", +c.interval || 0)} 一次），此处暂不可修改。</div>` : "";
   const h = (ic, t, s = "") => `<div class="cf-h">${icon(ic)}${t}<span class="sp"></span>${s ? `<span class="sm">${s}</span>` : ""}</div>`;
   const body = (CFMSG ? `<div class="rn-state">${esc(CFMSG)}</div>` : "") + ids + title
     + `<div class="cf-sec">${h("clock", "采集与显示")}${cfDurRow(X, "interval", "秒", "", fixed + cfRhythm(X), !!c.interval_fixed)}${cfDurRow(X, "refresh", "秒", "打开的项目页多久重画一次")}`
-    + `${cfDurRow(X, "hide_done_hours", "小时", "跑完这么久没动的车道收起；只管不是 monitor.toml 写明的车道，[[queues]] 里单条写了的按它的")}</div>`
+    + `${cfDurRow(X, "hide_done_hours", "小时", "跑完这么久没动的车道自动收起（项目配置里单独指定的车道除外）")}</div>`
     + `<div class="cf-sec">${h("flag", "里程碑", "项目页时间线上的竖线")}${cfMarkers(X)}</div>`
-    + `<div class="cf-sec">${h("list", "计划项", "项目页「计划项」按这些组数完成数" + (X.write && v.groups.length ? "；按住 ⋮⋮ 拖动或 ↑↓ 排顺序（自动组排到写明的之间就写进 monitor.toml），点名字直接改" : ""))}${cfGroups(X)}</div>`
+    + `<div class="cf-sec">${h("list", "计划项", "项目页「计划项」按这些组数完成数" + (X.write && v.groups.length ? "；按住 ⋮⋮ 拖动或 ↑↓ 排顺序，点名字直接改" : ""))}${cfGroups(X)}</div>`
     + `<div class="cf-sec">${h("zap", "告警阈值")}${cfAlerts(X)}</div>`
-    + (X.write ? "" : `<div class="sm mut cf-ft">${LIVE ? "只读：你的账号没有项目的写权限，要改找管理员。" : "在项目目录的 monitor.toml 里改，labmon wait 或 labmon project push 推上来后下一轮自动重读。"}</div>`)
+    + (X.write ? "" : `<div class="sm mut cf-ft">${LIVE ? "只读：你的账号没有项目的写权限，要改找管理员。" : "只读：离线页面不能保存修改，请在看板服务中调整。"}</div>`)
     + `<div class="cf-save" data-cfv="save">${cfgSaveBar(X)}</div>`;
-  return dSec("项目配置", body, `<span class="sm mut">${X.write ? "改了就写回看板上的 monitor.toml，只动改了的行、注释留着" : "只读"}</span>`, "cfgsec");
+  return dSec("项目配置", body, `<span class="sm mut">${X.write ? "改完保存后立即生效并同步" : "只读"}</span>`, "cfgsec");
 }
 // 打字时就地换上展示块（data-cfv）与行的 class（data-f），输入框不动：焦点在输入框里时整页重画被挡着（editing）
 function cfgPatch(pid) {
@@ -636,7 +634,7 @@ function projDrawer(id) {
 // 页面只照它置灰与写原因。POST /project/archive|restore|delete，回执写在已归档的抽屉顶上（PJMSG），一分钟后收起
 let PJMSG = null;
 const ARCH_DOES = `移除这个项目在各主机上的登记（已归还的主机上留着的也移除），撤掉它的权重与暂停、优先，看板不再采集它。`;
-const ARCH_KEEPS = `不删：看板上的配置与输出目录、共享盘上的文件、用量记录都留着；在侧栏的「已归档」里能恢复（登记要重新 labmon worker add）。`;
+const ARCH_KEEPS = `不删：看板上的配置与输出目录、共享盘上的文件、用量记录都留着；在侧栏的「已归档」里能恢复（恢复后需由实验会话重新提交清单）。`;
 const pjErr = () => POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "";
 const pjGo = (act, id, text, danger = false) => `<button class="btn ${danger ? " danger" : "pri"}" data-pj="${act}" data-p="${esc(id)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "正在处理…" : text}</button>`;
 // 抽屉最下面的危险区（#133）：一句话说清归档做什么、留什么，按钮红框；确认弹窗里写全（ARCH_DOES、ARCH_KEEPS）
@@ -663,7 +661,7 @@ function archDrawer() {
     if (sk.length) kv.push(["没动", sk.map(x => `<div class="sm">${esc(x)}</div>`).join("")]);
     const btn = `<button class="btn" data-pj="r" data-p="${esc(e.id)}">${icon("undo")}恢复</button>`;
     const pop = !canWrite(e.id) ? "" : popConfirm(btn, popIs("pr", e.id), !popIs("pr", e.id) ? "" : `<div class="rn-note"><b>恢复 ${esc(e.title || e.id)}</b>：看板接着采集它，项目页回到侧栏。
-        登记不自动恢复：要跑先 <code>labmon worker add … --project ${esc(e.id)}</code>。</div>${pjErr()}`, pjGo("rgo", e.id, "恢复"));
+        清单不自动恢复：恢复后需由实验会话重新提交。</div>${pjErr()}`, pjGo("rgo", e.id, "恢复"));
     const deleteBtn = `<button class="btn danger" data-pj="d" data-p="${esc(e.id)}">永久删除</button>`;
     const remove = !canDeleteProject() ? "" : popConfirm(deleteBtn, popIs("pd", e.id),
       !popIs("pd", e.id) ? "" : `<div class="rn-note"><b>永久删除 ${esc(e.title || e.id)}</b>

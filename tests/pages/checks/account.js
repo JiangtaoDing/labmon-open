@@ -65,16 +65,17 @@ module.exports = function register(ctx) {
     ok(!theirs.includes('data-sch="ur"'), "没记是谁（当管理员）下的暂停，普通用户有恢复按钮"); has(tips(theirs), "不是你下的，恢复找管理员");
     ok(!paused("boss").includes('data-sch="ur"'), "管理员下的暂停，普通用户有恢复按钮"); has(tips(paused("boss")), "boss 下的");
     has(mine, 'data-sch="ur" data-p="proj-a"', "自己下的暂停该能恢复"); ok(!tips(mine).includes("找管理员"), "自己下的暂停不该叫找管理员");
-    // #27：只在几台单独下的暂停，不是他下的那几台不给撤销命令、写找管理员；自己下的照给命令
+    // #27、#396：只在几台单独下的暂停，去掉裸 CLI 命令，自己下的引导到主机页「临时指令」撤销，别人下的写联系管理员
     const hostTip = (who, by) => run(who, `(() => { const x = D.sched.projects[0], p0 = x.paused; x.paused = {until: null, hosts: ["srv-a", "srv-b"], by: ${JSON.stringify(by)}};
       const r = flagTip("paused", x); x.paused = p0; return r; })()`);
     const ht = hostTip(U, {"srv-a": "boss", "srv-b": "amy"});
-    ok(!ht.includes("--host srv-a") && ht.includes("--host srv-b"), "普通用户看到别人在那台下的暂停的撤销命令：" + ht);
-    has(ht, "上的不是你下的，撤销找管理员");
-    ok(!hostTip(U, {"srv-a": "AMY", "srv-b": "amy"}).includes("找管理员"), "自己在几台下的暂停不该叫找管理员");
-    has(hostTip(accCtx(OV, ADMIN_ME), {"srv-a": "boss", "srv-b": null}), "--host srv-a", "管理员该有每台的撤销命令");
+    ok(!ht.includes("labmon resume"), "暂停悬停不应暴露裸 CLI：" + ht);
+    has(ht, "可在 srv-b 主机页的「临时指令」撤销");
+    has(ht, "srv-a 上的不是你下的，撤销请联系管理员");
+    ok(!hostTip(U, {"srv-a": "AMY", "srv-b": "amy"}).includes("联系管理员"), "自己在几台下的暂停不该叫联系管理员");
+    has(hostTip(accCtx(OV, ADMIN_ME), {"srv-a": "boss", "srv-b": null}), "主机页的「临时指令」撤销", "管理员悬停应引导到主机页临时指令");
     const p = page(U, "#/p/proj-a/manage");
-    has(p, "改了就写回看板上的 monitor.toml"); has(p, "归档这个项目");
+    has(p, "改完保存后立即生效并同步"); has(p, "归档这个项目");
     has(p, "<b>项目归属</b>"); ok(!p.includes('data-pj="owner"'), "普通用户可以换项目主人");
     has(el(U, "top").innerHTML, "data-now", "自己的项目可以立即采集");
     has(run(U, "archDrawer()"), 'data-pj="r" data-p="proj-old"');
@@ -105,12 +106,23 @@ module.exports = function register(ctx) {
   });
 
   t("auth", "刚加入的普通用户有入门提示，命令行下载保留公网路径前缀", () => {
-    const U = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], entry: "public"}, "#/", {path: "/pfx/"});
-    const h = page(U, "#/"); has(h, "请管理员在「组内服务器 → 人员」里打开你"); has(h, "labmon project push"); ok(!h.includes("「账号」"), "入门提示还指向已并进人员的「账号」");
+    const U = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "public"}, "#/", {path: "/pfx/"});
+    const h = page(U, "#/"); has(h, "请管理员在「组内服务器 → 人员」里打开你"); has(h, "把上手指令发给 AI 助手完成项目接入"); ok(!h.includes("「账号」"), "入门提示还指向已并进人员的「账号」");
     run(U, "ACC.at.me = 1");
     const m = page(U, "#/me");
-    has(m, "看板版本 <code>a1b2c3d</code>");
+    ok(!m.includes("看板版本 <code>a1b2c3d</code>"), "正常看板版本 commit hash 应收入 tooltip 而不直接裸露");
+    has(tips(m), "看板版本 a1b2c3d");
+    // 新用户（无项目且无令牌）命令行安装区默认展开；老用户（有项目或令牌）默认折叠（#396）
+    has(m, '<details class="dfold client-fold" open>', "新用户命令行区应默认展开");
+    const oldMe = page(accCtx(OVU, {...OWNER_ME, own: ["proj-a"], tokens: [{id: "t1", name: "cli", scopes: ["read"]}]}), "#/me");
+    has(oldMe, '<details class="dfold client-fold">', "老用户命令行区应默认折叠");
+    ok(!oldMe.includes('<details class="dfold client-fold" open>'), "老用户命令行区不应默认展开");
+    // accClient 正常未落后状态 commit hash 收入 tooltip，落后状态保留提示
+    const okCli = run(U, 'accClient({client_commit: "a1b2c3d4e5", client_status: "ok", client_seen: D.generated - 60})');
+    ok(!okCli.includes("<code>a1b2c3d</code>"), "正常未落后客户端不应裸露 7 位 commit hash");
+    has(tips(okCli), "客户端版本 a1b2c3d");
     const push = page(U, "#/me/push"); has(push, "Bark · abc…xyz"); has(push, 'data-acc="pushtest"');
+    ok(!push.includes("cn_holidays.toml"), "节假日说明不应暴露宿主机路径 cn_holidays.toml");
     has(m, "api/client/install.sh?base=http%3A%2F%2F127.0.0.1%3A8765%2Fpfx%2F");
     has(m, "公网连接需向管理员申请客户端证书");
     has(m, "复制给 AI 的上手指令");
@@ -123,16 +135,14 @@ module.exports = function register(ctx) {
       "labmon login",
       "绝不要向我索要看板口令",
       "lab-experiments",
-      "labmon host list",
-      "labmon project init",
-      "labmon project push",
       "nohup",
       "tmux",
-      "labmon queue",
-      "labmon wait",
       "不再绕过 labmon",
     ]) {
       ok(prompt.includes(kw), "AI 上手指令缺少关键内容：" + kw);
+    }
+    for (const dup of ["labmon host list", "labmon project init", "labmon project push", "labmon queue", "labmon wait"]) {
+      ok(!prompt.includes(dup), "精简后 AI 上手指令不应重复 SKILL.md 子命令：" + dup);
     }
     for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token="]) {
       ok(!prompt.includes(bad), "AI 上手指令不应包含敏感凭据字样：" + bad);
@@ -392,7 +402,7 @@ module.exports = function register(ctx) {
     const N = accCtx({...OV, fleet: null}, ADMIN_ME, "#/admin/users/amy");
     run(N, `ACC.at.users = 1; ACC.users = ${JSON.stringify(L)};`);
     const noFleet = page(N, "#/admin/users/amy");
-    has(noFleet, "访问权限"); has(noFleet, "可以管理已登记人员的账号"); has(noFleet, "labmon user person");
+    has(noFleet, "访问权限"); has(noFleet, "可以管理已登记人员的账号"); ok(!noFleet.includes("labmon user person"), "无组内服务器空态不应再暴露裸 CLI");
   });
 
   t("auth", "从组内服务器和共享盘打开人员抽屉，离开账号区会清除设置码", () => {
@@ -801,8 +811,8 @@ module.exports = function register(ctx) {
     ], true)`);
     clean(uOvr, "普通用户临时指令表");
     ok((uOvr.match(/data-ovr="open"/g) || []).length === 1, "普通用户只能撤销自己下的单机 pause：" + uOvr);
-    has(uOvr, "labmon resume proj-a --host srv-a</code>");
-    has(uOvr, "labmon undrain srv-a</code>");
+    ok(!uOvr.includes("labmon resume") && !uOvr.includes("labmon undrain"), "无权临时指令行不应暴露裸 CLI：" + uOvr);
+    ok((uOvr.match(/联系管理员/g) || []).length === 2, "无权临时指令行应提示联系管理员：" + uOvr);
 
     // 4. 普通用户空态导航闭环
     const emptySnap = JSON.parse(JSON.stringify(OVS));

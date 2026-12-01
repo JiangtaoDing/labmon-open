@@ -153,7 +153,7 @@ function diskBarSelf(K, me) {
 }
 function diskTab() {
   const K = D.disk;
-  if (!K) return `<div class="card empty">还没有共享盘数据：自用主机的 worker 更新以后（labmon worker start &lt;主机&gt;）开始统计。</div>`;
+  if (!K) return `<div class="card empty">还没有共享盘数据：${LIVE && ME && !ME.admin ? "等待管理员在自用主机启用统计。" : "在自用主机拉起新版 worker 后自动开始统计。"}</div>`;
   if (!K.df) return `<div class="card rn-err">${esc(K.error || "共享盘数据读不了")}</div>`;
   const df = K.df, eta = K.eta ?? K.eta7;
   const kpi = (k, v, sub, bad = false) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="${bad ? "color:var(--bad)" : ""}">${v}</div><div class="s">${sub}</div></div>`;
@@ -344,10 +344,9 @@ function workDiskBlock(wd, h) {
   }).join("");
   const localCache = h.status?.storage?.local || {};
   const cacheBytes = Object.values(localCache).reduce((a, v) => a + (v.cache || 0) + (v.scratch || 0), 0);
-  const cleanCmd = `labmon worker clean ${h.id}`;
   const cleanBtn = workCleanPop(h, "block");
   const msg = WCLEAN_MSG?.host === h.id ? `<div class="rn-state" style="margin-top:6px">${esc(WCLEAN_MSG.msg)}</div>` : "";
-  const foot = `<div class="row wrap" style="margin-top:6px;gap:8px;align-items:center"><span class="sm mut">自管缓存与单格临时（<code>.tmp/</code>）：${G(cacheBytes)} · 预览清理：<code>${esc(cleanCmd)}</code><button class="btn mini-btn ml-sm" type="button" data-copy="${esc(cleanCmd)}">复制</button>（仅清自管缓存，需显式 <code>--yes</code> 才删）${wd.pending ? ` · 还有 ${wd.pending} 个目录待扫` : ""}</span>${cleanBtn}</div>${msg}`;
+  const foot = `<div class="row wrap" style="margin-top:6px;gap:8px;align-items:center"><span class="sm mut">自管缓存与单格临时：${G(cacheBytes)}（仅清自管缓存，不动项目产物与日志）${wd.pending ? ` · 还有 ${wd.pending} 个目录待扫` : ""}</span>${cleanBtn}</div>${msg}`;
   return head + workDiskBar(wd, false)
     + (rows ? `<div class="scroll" style="margin-top:8px"><table class="dku wdt"><tr><th>工作目录</th><th class="r">大小</th><th class="r">24 小时</th><th class="r">最近修改</th></tr>${rows}</table></div>` : `<div class="empty" style="margin-top:6px">工作目录下还没有已统计的子目录。</div>`)
     + foot;
@@ -368,7 +367,7 @@ function ephStopPop(h, where = "host") {
   const key = `${h.id}:${where}`, open = popIs("eph-stop", key);
   const btn = `<button type="button" class="btn mini-btn danger" data-ephstop="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">停止实例</button>`;
   const body = open ? `<b>停止临时实例 ${esc(h.label || h.id)}？</b>
-    <div class="rn-note">将向该实例下发远程停止指令：下次心跳（≤30s）会向训练进程发送 <code>SIGTERM</code>，等待 <code>--grace</code> 回写 checkpoint，上报终态后自动尝试 <code>google.colab.runtime.unassign()</code> 释放实例止损。</div>
+    <div class="rn-note">将向该实例下发远程停止指令：下次心跳（≤30s）会通知训练进程优雅终止并等待保存检查点，上报完成后自动尝试释放运行时实例止损。</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
   const go = `<button type="button" class="btn pri dz" data-ephstop="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "下发中…" : "确认停止"}</button>`;
   return popConfirm(btn, open, body, go, true);
@@ -419,7 +418,7 @@ function ephCleanPop(h, where = "host", label = "清理记录") {
   const key = `${h.id}:${where}`, open = popIs("eph-clean", key);
   const btn = `<button type="button" class="btn mini-btn" data-ephclean="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(label)}</button>`;
   const body = open ? `<b>清理临时主机 ${esc(h.label || h.id)} 的记录？</b>
-    <div class="rn-note">仅从看板移除该已结束临时主机的状态与曲线文件，<b>保留 30 天用量历史（usage.jsonl）</b>。</div>
+    <div class="rn-note">仅从看板移除该已结束临时主机的状态与曲线文件，<b>保留 30 天用量历史</b>。</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
   const go = `<button type="button" class="btn pri" data-ephclean="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清理中…" : "确认清理"}</button>`;
   return popConfirm(btn, open, body, go, true);
@@ -430,7 +429,7 @@ function ephCleanAllPop(hosts, where = "home") {
   const key = `all:${where}`, open = popIs("eph-clean", key);
   const btn = `<button type="button" class="btn mini-btn" data-ephclean="open-all" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">清理全部（${cands.length}）</button>`;
   const body = open ? `<b>清理全部已结束临时主机记录？</b>
-    <div class="rn-note">将移除当前账号名下所有已释放或已离线的临时主机看板记录，跳过所有在线实例，<b>保留 30 天用量历史（usage.jsonl）</b>。</div>
+    <div class="rn-note">将移除当前账号名下所有已释放或已离线的临时主机看板记录，跳过所有在线实例，<b>保留 30 天用量历史</b>。</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
   const go = `<button type="button" class="btn pri" data-ephclean="go-all" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清理中…" : "确认清理"}</button>`;
   return popConfirm(btn, open, body, go, true);
@@ -501,11 +500,8 @@ function hostStrip(h) {
     if (st.kind === "released") {
       es += it("clock", `<span class="mut">已释放${h.release_reason ? `（${esc(h.release_reason)}）` : ""}</span>`, st.tip);
     } else if (st.kind === "down") {
-      es += it("zap", `<span class="mut">断连后挂载 Drive 从任务独占目录 <code>--resume</code> 续跑</span>`,
-        "Colab 临时实例可能随时回收：请把 checkpoint 原子写入 Google Drive 独占目录，并建议加 --unassign 防任务结束后空烧 CU");
-    } else {
-      es += it("zap", `<span class="mut">断连后挂载 Drive 从任务独占目录 <code>--resume</code> 续跑</span>`,
-        "Colab 临时实例可能随时回收：请把 checkpoint 原子写入 Google Drive 独占目录，并建议加 --unassign 防任务结束后空烧 CU");
+      es += it("zap", `<span class="mut">实例已断连，重启后可从云端检查点续跑</span>`,
+        "临时实例可能被平台回收，建议将检查点及时写入云端存储");
     }
     const actBtn = h.worker_up ? ephStopPop(h, "host") : ephCleanPop(h, "host");
     const msg = (EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host" ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "")
@@ -520,10 +516,10 @@ function hostStrip(h) {
     "不共享集群 worker_home：仅自用，不支持借用、算力池与跨主机搬登记");
   if (h.status?.disk_gate?.on) s += it("db", `<b style="color:var(--bad)">磁盘闸门已触发</b> <span class="mut">${esc(h.status.disk_gate.why || "已暂停放新任务")}</span>`);
   if (h.pool_id) s += it("zap", `共有算力池 <a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`,
-    h.pool_exclusive ? "这台主机归属独占共有算力池，请经池入口（labmon worker add pool …）统一提交" : "这台主机归属开放共有算力池，既可经池入口提交也可直投单台");
+    h.pool_exclusive ? "这台主机归属独占共有算力池，请经算力池统一提交任务" : "这台主机归属开放共有算力池，既可经算力池提交也可直投单台");
   if (h.borrow) s += it("users", `${esc(borrowText(h.borrow, D.generated))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">借用详情</a>` : ""}`
       + (BMSG?.id === h.id ? `<span class="mut">（${esc(BMSG.msg)}）</span>` : ""),
-    h.borrow.swap ? "改约定：labmon borrow " + h.id + " --until …（none 去掉）" : "");
+    h.borrow.swap ? "如需修改借用约定，请联系管理员调整" : "");
   if (h.lease_end) s += it("hourglass", `${leaseHtml(h.lease_end, "租期")} <span class="mut">${ts(h.lease_end)} 到期${h.platform_kind === "other" ? "（外平台手动续租）" : ""}</span> ${renewChip(h)}`);
   const arBlk = autoRenewBlockText(srvById(h.id) || h);
   if (arBlk) s += it("clock", `<span style="color:var(--warn)">${esc(arBlk)}</span>`);

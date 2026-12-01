@@ -39,13 +39,14 @@ module.exports = function register(ctx) {
     // srv-old2 已归还、这轮没读到：灰显、写读的时刻；车道取项目快照（还有 3 个没跑 → 在等）；限定卡与登记时刻
     const o2 = grp("srv-old2");
     has(o2, 'class="rg rg-off"'); has(o2, "已归还 " + run(O, `ts(${NOW - 30 * H})`)); has(o2, "这轮没读到，用的是 " + run(O, `ts(${NOW - 600})`) + " 的");
-    has(o2, "1 在等"); has(o2, "还有 3 个没跑"); has(o2, "暂停时发 SIGTERM"); has(o2, "限定卡 0,1"); has(o2, "2026-11-08 10:00 登记");
+    has(o2, "1 在等"); has(o2, "还有 3 个没跑"); has(o2, "暂停时优雅终止进程"); has(o2, "限定卡 0,1"); has(o2, "2026-11-08 10:00 登记");
     has(grp("srv-old3"), "1 跑完");
-    // monitor.toml 写着 srv-b 的 jobs/b3.txt、哪台都没登记：只显示；srv-gone 的登记读不到：不算没登记，另写一句
-    has(sec, "只显示（monitor.toml 列着、没登记）1 条"); has(sec, "jobs/b3.txt"); ok(!sec.includes("jobs/b7.txt"), "读不到登记的车道不该进“只显示”");
+    // 项目配置写着 srv-b 的 jobs/b3.txt、哪台都没登记：只显示；srv-gone 的登记读不到：不算没登记，另写一句
+    has(sec, "只显示（配置列着、未分配主机）1 条"); has(sec, "jobs/b3.txt"); ok(!sec.includes("jobs/b7.txt"), "读不到登记的车道不该进“只显示”");
     has(sec, "另有 1 条车道所在主机的登记读不到"); has(tips(sec), "srv-gone 车道 1");
     ok(!sec.includes("jobs/z.txt") && !sec.includes("jobs/q1.txt"), "别的项目的登记混进来了");
-    has(sec, "labmon worker add &lt;主机&gt; ROOT JOBS --project proj-b", "加主机的命令提示");
+    ok(!sec.includes("labmon worker add") && !sec.includes("labmon host list"), "主机与队列不应再暴露裸 CLI 占位命令");
+    has(sec, "由实验会话按上方可用算力范围提交");
     ok(!/data-reg="(mv|rm)" data-h="[^"]*" data-r=/.test(sec), "逐条的搬、移除该去掉了");
     clean(b, "proj-b 的抽屉");
     // proj-a：主机清单里已没有的 old-id 上的登记
@@ -94,9 +95,11 @@ module.exports = function register(ctx) {
     run(O, "D.projects[0].cfg.spec.interval.lo = 45; D.projects[0].cfg.spec.interval.dft = 60");
     const s2 = cfSec(drw(O, "#/p/proj-a/manage")); has(s2, 'value="120" min="45" max="3600"'); ok(/data-cfb="set:interval:60"[^>]*>[^<]*<span class="cf-dft">缺省/.test(s2), "缺省档没跟着 spec");
     run(O, "D.projects[0].cfg.spec.interval.lo = 30; D.projects[0].cfg.spec.interval.dft = 120");
-    // 只读的三块：看板上的配置（登记目录里，能复制）、项目 id、输出目录；项目目录里的是工作副本、wait 每轮同步（#161）
-    has(sc, 'class="idg"'); has(sc, "<code>proj-a</code>"); has(sc, "看板上的配置"); has(sc, 'data-copy="/Users/me/.local/state/labmon/projects/proj-a/monitor.toml"');
-    has(sc, "/Users/me/.local/state/labmon/projects/proj-a/out"); has(sc, "项目目录里的 monitor.toml 是工作副本"); ok(!sc.includes("重启看板服务才生效"), "#161 后 id 与输出目录不再靠重启生效");
+    // #396：移除暴露宿主机路径的 .idg 卡片与 monitor.toml 路径复制框，保留简洁说明（项目 id 已在抽屉副标题展示）
+    ok(!sc.includes('class="idg"'), "项目配置顶部不应再渲染暴露宿主机路径的 .idg 卡片");
+    ok(!sc.includes("/Users/me/.local/state/labmon/projects/proj-a/monitor.toml"), "项目配置不应暴露宿主机配置路径");
+    ok(!sc.includes("/Users/me/.local/state/labmon/projects/proj-a/out"), "项目配置不应暴露宿主机输出目录");
+    has(sc, "配置以看板为准，保存后自动同步给实验会话"); ok(!sc.includes("重启看板服务才生效"), "#161 后 id 与输出目录不再靠重启生效");
     // 计划项：写明的能改名、换色、排顺序，带这组的进度；自动归出来的名字与颜色只读、标「自动」，也能排顺序（#150）；没归组的另写
     has(sc, 'data-cf="g:0" data-p="proj-a" value="E1 主实验"'); has(sc, 'type="color" data-cf="gc:0" data-p="proj-a" value="#7F77DD"'); has(sc, "6 个 · 跑完 3 · ");
     has(sc, "失败 1"); has(sc, "在跑 1"); has(sc, "2 个 · 跑完 0"); has(sc, '<span class="gp-l">ext_</span>'); has(sc, ">自动</span>"); has(sc, "另有 2 个任务没归进任何组（名字里没有 _ 或 - 前缀）");
@@ -106,10 +109,10 @@ module.exports = function register(ctx) {
     has(sc, 'type="date" data-cf="md:0" data-p="proj-a" value="2026-11-07"'); has(sc, 'type="time" data-cf="mt:0" data-p="proj-a" value=""'); has(sc, 'data-cf="mt:1" data-p="proj-a" value="12:00"');
     has(sc, 'data-cf="ml:1" data-p="proj-a" value="投稿截止"'); has(sc, 'class="mtl"');
     has(sc, 'data-cf="a:gpu_idle_util" data-p="proj-a" value="5"'); has(sc, "关着：不报"); ok(!/data-cf="logon"[^>]*checked/.test(sc), "log_silent_min 为 0 时开关该关着");
-    has(sc, '<div class="cf-save" data-cfv="save"></div>', "没改动时保存条该空着"); ok(!sc.includes("看板服务启动时用 --interval"), "没定死间隔的不该提示");
+    has(sc, '<div class="cf-save" data-cfv="save"></div>', "没改动时保存条该空着"); ok(!sc.includes("锁定了采集间隔"), "没定死间隔的不该提示");
     // 启动参数定了间隔的：那一行整排置灰、写明；日志静默开着
     const sb = cfSec(drw(O, "#/p/proj-b/manage"));
-    has(sb, "看板服务启动时用 --interval 定了间隔"); has(sb, 'class="fr off" data-f="interval"'); has(sb, 'data-cf="interval" data-p="proj-b" value="300" min="30" max="3600" step="1" aria-label="采集间隔（秒）" disabled');
+    has(sb, "看板服务启动时锁定了采集间隔"); has(sb, 'class="fr off" data-f="interval"'); has(sb, 'data-cf="interval" data-p="proj-b" value="300" min="30" max="3600" step="1" aria-label="采集间隔（秒）" disabled');
     ok(/data-cf="logon" data-p="proj-b" checked/.test(sb), "日志静默开着"); has(sb, 'data-cf="a:log_silent_min" data-p="proj-b" value="30"'); has(sb, 'data-cf="auto_groups" data-p="proj-b" >');
     has(sb, "还没有计划项");
     ok(/@media \(max-width: 600px\) \{[^}]*\.rg, \.fr \{ grid-template-columns: minmax\(0, 1fr\); \}/.test(ovHtml), "窄屏抽屉的行该上下排");
@@ -134,7 +137,7 @@ module.exports = function register(ctx) {
     run(O, "CFE = Object.create(null); CFMSG = null");
     cfIn(O, "title", " 新标题 ");
     let f = cfSec(drw(O, "#/p/proj-a/manage"));
-    ok(/class="fr wide dirty" data-f="title"/.test(f), "改了的行没标出"); has(f, "改了 <b>1</b> 项：标题"); has(f, "保存到 monitor.toml"); has(f, "原 「Alpha 实验」 ↺");
+    ok(/class="fr wide dirty" data-f="title"/.test(f), "改了的行没标出"); has(f, "改了 <b>1</b> 项：标题"); has(f, "保存配置"); has(f, "原 「Alpha 实验」 ↺");
     ok(!cfSec(drw(O, "#/p/proj-b/manage")).includes("改了 <b>"), "草稿按项目各存一份");
     run(O, `cfgAct("undo:title", "proj-a")`); f = cfSec(drw(O, "#/p/proj-a/manage"));
     has(f, 'data-cf="title" data-p="proj-a" value="Alpha 实验"'); ok(!run(O, '"proj-a" in CFE'), "还原后没改动了，草稿该丢掉");
@@ -145,7 +148,7 @@ module.exports = function register(ctx) {
     ok(f.indexOf('value="消融 B"') < f.indexOf('value="E1 主实验"'), "下移后顺序没变"); has(f, 'data-cf="ml:1" data-p="proj-a" value="答辩"'); has(f, 'data-cf="mt:1" data-p="proj-a" value="18:30"');
     ok(/class="cf-chip on" data-cfb="set:interval:300"/.test(f), "点的那档没亮"); has(f, "改了 <b>5</b> 项");
     run(O, `cfgAct("diff", "proj-a")`); f = cfSec(drw(O, "#/p/proj-a/manage"));
-    has(f, '<pre class="cf-diff">/Users/me/.local/state/labmon/projects/proj-a/monitor.toml'); has(f, "- interval = 120"); has(f, "+ interval = 300"); has(f, "[[groups]] id = &quot;E1&quot;"); has(f, "+ color = &quot;#112233&quot;"); has(f, "收起改动");
+    has(f, '<pre class="cf-diff">'); has(f, "- interval = 120"); ok(!f.includes("/Users/me/.local/state/labmon"), "改动预览不应暴露宿主机路径"); has(f, "+ interval = 300"); has(f, "[[groups]] id = &quot;E1&quot;"); has(f, "+ color = &quot;#112233&quot;"); has(f, "收起改动");
     run(O, `SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; cfgAct("save", "proj-a")`);
     ok(run(O, "JSON.stringify(SF)") === JSON.stringify([["project/config", {project: "proj-a", set: {interval: "300", auto_groups: false, alerts: {gpu_idle_min: "30"},
       groups: [{id: "abl", label: "消融 B"}, {id: "E1", label: "E1 主实验", color: "#112233"}], markers: [{date: "2026-11-08", label: "开题"}, {date: "2026-12-01 18:30", label: "答辩"}]}}]]), run(O, "JSON.stringify(SF)"));
@@ -275,7 +278,7 @@ module.exports = function register(ctx) {
     const F = mkCtx(ovSrc, OV, {hash: "#/p/proj-a/manage", filename: "overview.js", protocol: "file:"});
     run(F, "render(true)"); const fh = cfSec(run(F, 'document.getElementById("drwp").innerHTML'));
     const ins = [...fh.matchAll(/<input [^>]*data-cf="[^"]*"[^>]*>/g)].map(m => m[0]); ok(ins.length > 10 && ins.every(x => / disabled>$/.test(x)), "离线页的控件该全置灰：" + ins.find(x => !/ disabled>$/.test(x)));
-    has(fh, "在项目目录的 monitor.toml 里改，labmon wait 或 labmon project push 推上来后下一轮自动重读"); ok(!fh.includes("保存到 monitor.toml"));
+    has(fh, "只读：离线页面不能保存修改，请在看板服务中调整"); ok(!fh.includes("保存配置"));
     run(F, `cfgAct("set:interval:300", "proj-a"); cfgInput({dataset: {cf: "title", p: "proj-a"}, value: "x"}, "input")`); ok(!Object.keys(run(F, "CFE")).length, "离线页记了草稿");
   });
   t("manage", "调度（可改，与调度卡同一套按钮与同一个「已用 / 应得」条 shareBar）；没有配置、调度数据时各有说明", () => {
@@ -297,7 +300,7 @@ module.exports = function register(ctx) {
     run(O, "WTM.pop()()");
     ok(run(O, "JSON.stringify(SF)") === JSON.stringify([["sched/weight", {project: "proj-a", weight: 1.5}]]), run(O, "JSON.stringify(SF)"));
     run(O, `SWB.clear(); WED = null; SMSG = "改好了"`); has(drw(O, "#/p/proj-a/manage"), "改好了"); run(O, "SMSG = null");
-    const b = drw(O, "#/p/proj-b/manage"); has(b, "暂停中</span>（只在 "); has(tips(b), "labmon resume proj-b --host srv-a", "单独下的暂停悬停写撤销命令");
+    const b = drw(O, "#/p/proj-b/manage"); has(b, "暂停中</span>（只在 "); has(tips(b), "主机页的「临时指令」撤销", "单独下的暂停悬停引导到主机页临时指令撤销"); ok(!tips(b).includes("labmon resume"), "悬停不应再暴露裸 CLI 命令");
     has(b, "×2");
     has(drw(O, "#/p/没有的项目/manage"), "看板服务里没有这个项目");
     const F = mkCtx(ovSrc, OV, {hash: "#/p/proj-a/manage", filename: "overview.js", protocol: "file:"});
@@ -310,7 +313,7 @@ module.exports = function register(ctx) {
   });
   t("manage", "恶意快照：抽屉里的登记、车道、配置都转义", () => {
     const E = ovCtx(OVE, RRE), h = drw(E, "#/p/evil/manage");
-    clean(h, "evil 的抽屉"); has(h, "/r/" + BADESC); has(h, "/x/" + BADESC); has(h, "加" + BADESC); has(h, "暂停时写停止文件 " + BADESC); has(h, "组" + BADESC); has(h, "g" + BADESC); has(h, "自" + BADESC); has(h, "题" + BADESC);
+    clean(h, "evil 的抽屉"); has(h, "/r/" + BADESC); has(h, "加" + BADESC); has(h, "暂停时写停止文件 " + BADESC); has(h, "组" + BADESC); has(h, "g" + BADESC); has(h, "自" + BADESC); has(h, "题" + BADESC);
     ok(!raw(tips(h)), "悬停提示没转义");
   });
   /* ---------- 按主机搬、移除登记（#95，#121 改成按主机）与接上原来的项目 ---------- */
@@ -391,7 +394,7 @@ module.exports = function register(ctx) {
     ok(run(S, 'typeof assignCard === "undefined" && typeof assignDrawer === "undefined" && typeof assignSrc === "undefined" && typeof assignAct === "undefined"'), "旧 assign* 函数应全部删除");
     // 2. proj-a 默认「不限」
     const da = drw(S, "#/p/proj-a/manage");
-    has(da, "可用算力"); has(da, "不限"); has(da, "已登记清单"); has(da, "labmon host list --project proj-a"); clean(da, "proj-a 可用算力不限");
+    has(da, "可用算力"); has(da, "不限"); has(da, "已登记清单"); ok(!da.includes("labmon host list --project proj-a"), "抽屉不应暴露 labmon host list 命令"); clean(da, "proj-a 可用算力不限");
     // 3. proj-b「指定范围」：勾选静态机与逻辑池 pool:shared，下方只读展示自动关联的借用机 srv-b 及组内详情链接
     const db = drw(S, "#/p/proj-b/manage");
     has(db, "指定 2 项"); has(db, 'data-csel="srv-a"'); has(db, 'data-csel="pool:shared"');
@@ -474,7 +477,7 @@ module.exports = function register(ctx) {
     has(h, "<summary class=\"sm\">2 条</summary>"); has(h, "<code>/data/me/gamma/q/<b>jobs/g.txt</b></code>"); has(h, "srv-x（登记没读到）");
     ok(h.indexOf("Gamma") < h.indexOf("proj-older"), "按快照的顺序（新的在前）"); clean(h, "已归档的抽屉");
     run(O, 'pjAct("r", "proj-old")');
-    const hp = drw(O, "#/archived"); has(hp, "<b>恢复 Gamma 旧实验</b>"); has(hp, 'data-pj="rgo" data-p="proj-old"'); has(hp, "labmon worker add … --project proj-old");
+    const hp = drw(O, "#/archived"); has(hp, "<b>恢复 Gamma 旧实验</b>"); has(hp, 'data-pj="rgo" data-p="proj-old"'); has(hp, "恢复后需由实验会话重新提交"); ok(!hp.includes("labmon worker add"), "恢复弹窗不应再写裸 CLI");
     run(O, "POP = null; PJMSG = '恢复 proj-old：看板接着采集它'"); has(drw(O, "#/archived"), '<div class="rn-state">恢复 proj-old：看板接着采集它</div>'); run(O, "PJMSG = null");
     run(O, "SAVED = history.replaceState; history.replaceState = (s, t, h) => { location.hash = h; }; closeDrw(); history.replaceState = SAVED");
     ok(O.location.hash === "#/", "关掉没回到总览：" + O.location.hash);

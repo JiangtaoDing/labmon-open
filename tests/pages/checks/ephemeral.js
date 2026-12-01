@@ -39,7 +39,7 @@ module.exports = function register(ctx) {
     // 主机页：展示紧凑 Colab 运行时信息条（硬件、已跑时长、Drive/本地盘余量、断连续跑提示），隐藏续租/借用/临时指令
     const hp = page(C, "#/host/colab-t4-01"); clean(hp, "ephemeral #/host/colab-t4-01");
     has(hp, "Colab 运行时"); has(hp, "inst-t4-01"); has(hp, "已跑 3.5h / 24h"); has(hp, "约 1.96 CU/hr");
-    has(hp, "断连后挂载 Drive"); has(hp, "临时在线"); has(hp, "Google Drive"); has(hp, "Colab 本地盘");
+    ok(!hp.includes("--resume") && !hp.includes("--unassign"), "临时主机在线态概况条不应再显示 --resume / --unassign"); has(hp, "临时在线"); has(hp, "Google Drive"); has(hp, "Colab 本地盘");
     has(hp, "colab_s1"); ok(!hp.includes("旧队列"), "临时主机任务不应标成旧队列");
     has(hp, "临时主机整卡显存");
     ok(!hp.includes("没有对应进程的显存"), "临时主机有运行中任务时显存条应按任务画彩色段，不得误标灰色无对应进程");
@@ -50,7 +50,7 @@ module.exports = function register(ctx) {
     const hpLow = page(C, "#/host/colab-t4-02"); clean(hpLow, "ephemeral #/host/colab-t4-02");
     has(hpLow, "低于 1 GiB");
     const hpDown = page(C, "#/host/colab-l4-down"); clean(hpDown, "ephemeral #/host/colab-l4-down");
-    has(hpDown, "已离线");
+    has(hpDown, "已离线"); has(hpDown, "实例已断连，重启后可从云端检查点续跑"); ok(!hpDown.includes("--resume"), "断连态不应再显示 --resume");
     has(hpDown, "<svg class=\"spark\"", "离线保留期临时主机详情页应展示只读历史小曲线");
     const hpRel = page(C, "#/host/colab-l4-rel"); clean(hpRel, "ephemeral #/host/colab-l4-rel");
     has(hpRel, "已释放"); has(hpRel, "任务完成并释放（--unassign）"); has(hpRel, "共跑 0.8h");
@@ -138,7 +138,8 @@ module.exports = function register(ctx) {
     has(hp, "停止实例");
     run(A, `ephStopAct("open", {host: "colab-t4-01", where: "host"});`);
     has(el(A, "view").innerHTML, "确认停止");
-    has(el(A, "view").innerHTML, "google.colab.runtime.unassign()");
+    has(el(A, "view").innerHTML, "优雅终止并等待保存检查点");
+    ok(!el(A, "view").innerHTML.includes("SIGTERM") && !el(A, "view").innerHTML.includes("--grace") && !el(A, "view").innerHTML.includes("unassign()"), "停止弹窗不应暴露 SIGTERM/--grace/unassign()");
     await run(A, `ephStopAct("go", {host: "colab-t4-01", where: "host"})`);
     ok(calls.some(([u]) => u === "api/ephemeral/colab-t4-01/stop"), "应调用 POST api/ephemeral/colab-t4-01/stop");
     has(el(A, "view").innerHTML, "已下发停止，等待下次心跳生效（≤30s）");
@@ -151,7 +152,8 @@ module.exports = function register(ctx) {
     has(meHtml, 'data-ephclean="open-all"');
     run(A, `ephCleanAct("open", {host: "colab-l4-down", where: "host"});`);
     has(el(A, "view").innerHTML, "确认清理");
-    has(el(A, "view").innerHTML, "usage.jsonl");
+    has(el(A, "view").innerHTML, "保留 30 天用量历史");
+    ok(!el(A, "view").innerHTML.includes("usage.jsonl"), "清理弹窗不应暴露底层文件名 usage.jsonl");
     await run(A, `ephCleanAct("go", {host: "colab-l4-down", where: "host"})`);
     ok(calls.some(([u, b]) => u === "api/ephemeral/cleanup" && b?.host_id === "colab-l4-down"), "应调用 POST api/ephemeral/cleanup 清理单台");
     ok(!run(A, 'D.hosts.some(h => h.id === "colab-l4-down")'), "清理后应立即从当前 hosts 列表移除");

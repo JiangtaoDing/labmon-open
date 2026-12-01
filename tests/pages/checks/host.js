@@ -217,7 +217,8 @@ module.exports = function register(ctx) {
   t("overview", "alertsOf：可续租时有 [fleet] 段说到主机页点，没有就说去平台；掉线、旧状态、租期将到", () => {
     const a = run(O, `alertsOf({...D.hosts[0], renew: {state: "ready", why: "都跑完了"}}).map(a => a.msg)`).join("\n"); has(a, "到主机页点「续租」");
     const S = ovCtx(OVS, RR), s = run(S, "D.hosts.map(h => alertsOf(h).map(a => a.msg))");
-    has(s[0].join("\n"), `掉线 ${run(S, "dur(20 * 60)")}。租期已到`); has(s[1].join("\n"), "去平台续租"); has(s[1].join("\n"), `worker 已 ${run(S, "dur(1000)")}没更新状态`);
+    has(s[0].join("\n"), `掉线 ${run(S, "dur(20 * 60)")}。租期已到`); has(s[1].join("\n"), "请到平台手动续租"); has(s[1].join("\n"), `worker 已 ${run(S, "dur(1000)")}没更新状态`);
+    ok(!s.flat().join("\n").includes("labmon worker start"), "告警不应再暴露 labmon worker start 命令");
     has(s[3].join("\n"), "读不出"); ok(!leak(s.flat().join("\n")), "告警里漏 NaN/undefined");
     has(run(O, `alertsOf({...D.hosts[0], lease_end: D.generated + 3600}).map(a => a.msg)`).join("\n"), "到期");
     const dw = run(O, "alertsOf(D.hosts[0]).map(a => a.msg)").join("\n"); ok(dw.includes("的 beta_eval_s3 等的 beta_prep 跑失败了"), "依赖等不来：" + dw);
@@ -478,7 +479,8 @@ module.exports = function register(ctx) {
     has(hp, "已暂停放新任务");
     has(hp, "绝不自动删除");
     has(hp, "可回收");
-    has(hp, "labmon worker clean ext-4090");
+    ok(!hp.includes("labmon worker clean ext-4090"), "本地工作盘不应再展示 labmon worker clean 复制命令");
+    has(hp, "预览清理缓存");
     has(hp, "管理外部机");
     ok(!hp.includes("续租会清空"), "独立主机资源卡与工作盘不应出现续租清空提示");
     // 打开新增外部机抽屉

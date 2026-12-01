@@ -107,7 +107,7 @@ function home() {
     fleetN ? `<a class="btn mini-btn" href="#/fleet">前往我的服务器</a>` : "",
     ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : "",
   ].filter(Boolean).join(" ");
-  const noProjHtml = D.projects.length ? "" : `<p>名下还没有项目，3 步快速上手：① 前往<a href="#/me">我的账号</a>下载安装脚本并在本机运行；② 本机终端执行 <code>labmon login</code> 登录；③ 把上手指令发给 AI 助手完成项目初始化与 <code>labmon project push</code>。</p>
+  const noProjHtml = D.projects.length ? "" : `<p>名下还没有项目，3 步快速上手：① 前往<a href="#/me">我的账号</a>下载安装脚本并在本机运行；② 本机终端执行 <code>labmon login</code> 登录；③ 把上手指令发给 AI 助手完成项目接入。</p>
     <div class="row wrap" style="gap:8px;margin-top:6px">
       <a class="btn pri mini-btn" href="#/me">前往我的账号下载脚本</a>
       <button type="button" class="btn mini-btn" data-copy="${esc(aiOnboardPrompt())}">复制给 AI 的上手指令</button>
@@ -279,25 +279,29 @@ function svcCard() {
       ["updates"], [`${src}${u.at ? ` ${ts(u.at)}` : ""}；安全更新挂了 ${dur(L.sec_s)}、其余挂了 ${dur(L.any_s)} 以上提醒`, ...(ul || []).map(x => `${x.sec ? "[安全] " : ""}${x.title}${x.since ? `（已挂 ${dur(now - x.since)}）` : ""}`),
         u.err ? `这次没读出：${u.err}` : ""].filter(Boolean).join("\n")),
     tile("更新方式", au ? (au.manual ? "手动装" : "自动装") : "—", pause ? `暂停到 ${tsMD(pause)}` : au ? esc(au.text) : "", ["pause"],
-      [au ? `${au.text}${au.manual ? "" : "：会自动装更新并在夜里重启，按 #157 定的改成通知后手动装"}` : "", pause ? `暂停更新到 ${ts(pause)}，${dur(L.pause_s)} 内到期提醒` : ""].filter(Boolean).join("\n"), au && !au.manual ? "cau subhit" : "subhit"),
+      [au ? `${au.text}${au.manual ? "" : "：会自动装更新并在夜里重启，建议改为通知后手动装"}` : "", pause ? `暂停更新到 ${ts(pause)}，${dur(L.pause_s)} 内到期提醒` : ""].filter(Boolean).join("\n"), au && !au.manual ? "cau subhit" : "subhit"),
     tile("Windows 内存", gib(wm.free), wm.total ? `可用 · 共 ${mb2g(wm.total)} GiB` : "", ["win_mem"], `可用低于 ${mb2g(L.win_free_mb)} GiB 持续 ${dur(L.low_s)} 提醒`),
     tile("WSL 内存", gib(sm.avail), sm.total ? `可用 · 上限 ${mb2g(sm.total)} GiB${V.oom?.n ? ` · OOM ${V.oom.n} 次` : ""}` : "", ["wsl_mem", "oom"],
       `可用低于上限的 ${Math.round(L.wsl_frac * 100)}% 持续 ${dur(L.low_s)} 提醒；近 ${dur(L.oom_s)} 有 OOM kill 也提醒` + (V.oom?.last ? `\n最近一次 OOM kill：${ts(V.oom.last)}` : "")),
     tile("服务进程", V.rss == null ? "—" : V.rss < 1024 ? `${Math.round(V.rss)}<small>MiB</small>` : gib(V.rss), "labmon serve 常驻内存", ["rss"], `超过 ${mb2g(L.rss_mb)} GiB 像在泄漏，提醒`),
     tile("隧道", {active: "在连", down: "断开", none: "没装", unknown: "—"}[tn.state] || "—",
       tn.state === "down" && tn.since ? `已断 ${dur(now - tn.since)}` : tn.state === "none" ? "公网入口还没装" : tn.state === "active" ? "到公网入口" : "",
-      ["tunnel"], `${tn.unit || ""}：到 TX 公网入口的反向隧道，断了超过 ${dur(L.tunnel_s)} 提醒`, tn.state === "none" ? "off" : "")];
+      ["tunnel"], `${tn.unit || ""}：到公网入口的反向隧道，断了超过 ${dur(L.tunnel_s)} 提醒`, tn.state === "none" ? "off" : "")];
   const how = `每 ${dur(V.tick)}看一次所在的 Windows 机与 WSL，待装更新每 ${dur(V.upd_every)}查一次。格子染色表示提醒成立；`
     + `成立的推到手机，只在白天 ${V.day[0]}–${V.day[1]} 点推、每件事一天一次。悬停各格看门槛。`;
   const old = now - V.t > 5 * V.tick;
   const errs = Object.entries(E).map(([k, e]) => `<div class="mut">读不了${k === "win" ? " Windows" : " WSL"}：${esc(e)}</div>`);
-  return `<div class="card"><div class="chd wrap"><b>看板服务</b><span class="sm mut">${esc(V.name || "")}${V.name ? " · " : ""}Windows + WSL · `
-    + `${old ? `<span style="color:var(--warn)">体检停在 ${tsNear(V.t)}</span>` : `体检于 ${tsNear(V.t)}`} <span class="ii" ${tip(how)}>ⓘ</span></span>`
-    + `${V.role ? `<span class="badge b-mute">${V.role === "primary" ? "主" : "备用"}</span>` : ""}<span class="sp"></span>`
-    + `${nw ? `<span class="badge b-warn">${nw} 项要处理</span>` : `<span class="badge b-ok">正常</span>`}</div>`
-    + (V.maint && V.maint > now ? `<div class="svc-m sm">计划维护到 ${tsNear(V.maint)}：期间不推体检提醒，TX 的看门狗也不报（<code>labmon server maint off</code> 提前结束）</div>` : "")
+  const inMaint = !!(V.maint && V.maint > now);
+  const expand = nw > 0 || errs.length > 0 || old || inMaint;
+  const sumBits = [V.name ? esc(V.name) : "", "Windows + WSL", old ? `<span style="color:var(--warn)">体检停在 ${tsNear(V.t)}</span>` : `体检于 ${tsNear(V.t)}`].filter(Boolean).join(" · ");
+  const statusBadge = nw ? `<span class="badge b-warn">${nw} 项要处理</span>` : inMaint ? `<span class="badge b-acc">维护中</span>` : `<span class="badge b-ok">正常</span>`;
+  return `<div class="card"><details class="dfold svc-fold"${expand ? " open" : ""}><summary class="chd wrap svc-sum"><b>看板服务</b><span class="sm mut">${sumBits} <span class="ii" ${tip(how)}>ⓘ</span></span>`
+    + `${V.role ? `<span class="badge b-mute">${V.role === "primary" ? "主" : "备用"}</span>` : ""}<span class="sp"></span>${statusBadge}</summary>`
+    + `<div class="svc-body">`
+    + (inMaint ? `<div class="svc-m sm">计划维护到 ${tsNear(V.maint)}：期间暂停体检提醒与外部探活告警（可在看板主机提前结束维护）</div>` : "")
     + `<div class="svc">${tiles.join("")}</div>`
-    + (nw || errs.length ? `<div class="svc-w">${Object.values(W).map(m => `<div class="w">⚠ ${esc(m)}</div>`).join("")}${errs.join("")}</div>` : "") + `</div>`;
+    + (nw || errs.length ? `<div class="svc-w">${Object.values(W).map(m => `<div class="w">⚠ ${esc(m)}</div>`).join("")}${errs.join("")}</div>` : "")
+    + `</div></details></div>`;
 }
 // worker 推演（status.plan）：各车道的任务何时开始结束。planEnd 是这台最晚的结束；stuckWhy 是等待中的任务排不上的原因（它那条车道的 stuck：队列按目录与清单认，单元按项目）
 const planLanes = h => h.status?.plan?.lanes || [], planEnd = h => Math.max(0, ...planLanes(h).flatMap(l => l.jobs.map(j => j.t1 || 0)));

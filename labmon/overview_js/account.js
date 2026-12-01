@@ -200,7 +200,11 @@ function accClient(x) {
   const status = x.client_status;
   const label = clientLabels[status];
   const action = status === "outdated" || status === "below_minimum";
-  return `<div class="sm mut">客户端 <code>${esc(x.client_commit.slice(0, 7))}</code> · ${tsNear(x.client_seen)}
+  const short = x.client_commit.slice(0, 7);
+  if (!action && !label) {
+    return `<div class="sm mut"><span ${tip(`客户端版本 ${short}`)}>客户端</span> · ${tsNear(x.client_seen)}</div>`;
+  }
+  return `<div class="sm mut"><span ${tip(`客户端版本 ${short}`)}>客户端</span>${action ? ` <code>${esc(short)}</code>` : ""} · ${tsNear(x.client_seen)}
     ${label ? `<span class="badge ${status === "below_minimum" ? "b-bad" : action ? "b-warn" : "b-mute"}">${label}</span>` : ""}
     ${action ? "运行 <code>labmon update</code>" : ""}</div>`;
 }
@@ -403,7 +407,7 @@ function sessionPushSec(M) {
     `<button type="button" role="radio" aria-checked="${d.mode === k}" class="${d.mode === k ? "on" : ""}" data-sess="mode" data-val="${k}" ${dis}>${label}</button>`).join("");
   const projPick = d.mode === "pick" ? `<div class="rg-tos sess-projs">${candProjs.length ? candProjs.map(pid =>
     `<label class="rg-to"><input type="checkbox" data-sessproj="${esc(pid)}"${d.projects.has(pid) ? " checked" : ""} ${dis}><span><b>${esc(pid)}</b>${D.projects?.find(p => p.id === pid)?.title ? ` <span class="sm mut">${esc(D.projects.find(p => p.id === pid).title)}</span>` : ""}</span></label>`).join("")
-    : `<div class="sm mut">当前没有可勾选的项目（先用 <code>labmon project push</code> 登记项目）。</div>`}</div>` : "";
+    : `<div class="sm mut">当前没有可勾选的项目（请先接入并登记项目）。</div>`}</div>` : "";
   const presetBtns = ["offwork", "weekend", "always", "custom"].map(k =>
     `<button type="button" role="radio" aria-checked="${preset === k}" class="${preset === k ? "on" : ""}" data-sess="preset" data-val="${k}" ${dis}>${esc(SESS_PRESETS[k].label)}</button>`).join("");
   const winRows = d.windows.map((w, i) => {
@@ -421,7 +425,7 @@ function sessionPushSec(M) {
         <button type="button" class="btn mini-btn" data-sess="rm-win" data-idx="${i}" ${dis}>删除</button>
       </div></div>`;
   }).join("");
-  const yearsNote = hs.years?.length ? `已内置/覆盖 ${hs.years.join("、")} 年（可在 ~/.config/labmon/cn_holidays.toml 覆写或续年）` : "支持 ~/.config/labmon/cn_holidays.toml 覆写";
+  const yearsNote = hs.years?.length ? `已内置 ${hs.years.join("、")} 年中国法定节假日数据。` : "已内置中国法定节假日数据。";
   const schedArea = d.mode === "off" ? "" : `<div class="sess-block">
       <div class="field"><span>推送时段预设</span><div class="seg form-seg sess-seg" role="radiogroup" aria-label="推送时段预设">${presetBtns}</div>
         <div class="sm mut">${esc(SESS_PRESETS[preset].desc)}</div></div>
@@ -437,7 +441,7 @@ function sessionPushSec(M) {
   return dSec("实验会话主动推送", `${statusBar}${holWarn}
     <div class="aform sess-form">
       <div class="field"><span>允许推送的项目</span><div class="seg form-seg" role="radiogroup" aria-label="允许推送的项目">${modeBtns}</div>
-        <div class="sm mut">仅作用于实验会话经 <code>labmon notify send</code> 发起的主动推送，不影响主机掉线、租期等系统运维告警；每项目 10 分钟冷却 1 条，24 小时上限 ${M.admin ? "100" : "30"} 条。</div>
+        <div class="sm mut">仅作用于实验会话主动发起的推送，不影响主机掉线、租期等系统运维告警；每项目 10 分钟冷却 1 条，24 小时上限 ${M.admin ? "100" : "30"} 条。</div>
         ${projPick}</div>
       ${schedArea}
       <div class="row wrap" style="gap:8px;align-items:center">
@@ -482,17 +486,16 @@ function aiOnboardPrompt() {
     "请帮我在这台机器上安装并接入 labmon（安装脚本我已下载到 ~/Downloads/labmon-install.sh）：",
     "",
     "1. 离线安装与自检：",
-    "   - 运行 `bash ~/Downloads/labmon-install.sh` 完成安装（脚本会自动写入 `~/.config/labmon/client.toml`、内网 CA 证书及配套 `lab-experiments` skill）。",
-    "   - 检查 `labmon --version` 与 `labmon skill status`；若提示 skill 入口缺失、断链或有旧副本，按提示执行 `labmon skill sync`（或 `labmon skill sync --force`）。",
+    "   - 运行 `bash ~/Downloads/labmon-install.sh` 完成安装（脚本会自动写入客户端配置、内网 CA 证书及配套 `lab-experiments` skill）。",
+    "   - 确认 `labmon --version` 与 `labmon skill status` 正常；如有异常按提示同步 skill。",
     "2. 停下来让我本人登录（安全红线）：",
     "   - 请停下来提示我自己在本机终端运行 `labmon login` 完成登录。",
     "   - 绝不要向我索要看板口令、设置码、访问令牌或客户端证书私钥；我也不会把任何口令或令牌发给你。",
     "3. 读取 skill 并接入当前项目：",
-    "   - 我登录完成后，先读取已安装的 `lab-experiments` skill（`SKILL.md`）。",
-    "   - 运行 `labmon host list` 查看可用主机与算力池，核对本机到目标服务器的 SSH 连通性（每人自备密钥、不共享私钥），再按项目需要执行 `labmon project init` 与 `labmon project push`。",
+    "   - 我登录完成后，先读取已安装的 `lab-experiments` skill（`SKILL.md`），按其中流程检查可用主机与 SSH 连通性，并完成当前项目接入。",
     "4. 彻底切换到仅用 labmon 跑实验，绝不绕过：",
-    "   - 检查并清理当前项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 偷跑流程、自管 GPU 保活脚本，以及 `AGENTS.md`/`CLAUDE.md` 等说明中的旧直连用法。",
-    "   - 后续所有实验统一按 `lab-experiments` skill 经 `labmon queue`（不手改队列文件）排队并用 `labmon wait` 盯看板，不再绕过 labmon 直接上卡。",
+    "   - 检查并清理当前项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 偷跑流程、自管 GPU 保活脚本，以及说明文档中的旧直连用法。",
+    "   - 后续所有实验严格按 `lab-experiments` skill 经 labmon 排队与值守，不再绕过 labmon 直接上卡。",
   ].join("\n");
 }
 function clientSec(M) {
@@ -500,20 +503,23 @@ function clientSec(M) {
   const url = `api/client/install.sh?base=${encodeURIComponent(base)}`;
   const cmd = "sh ~/Downloads/labmon-install.sh";
   const prompt = aiOnboardPrompt();
-  return dSec("命令行", `<div class="account-install">
+  const isOld = !!((M.own && M.own.length) || (M.tokens && M.tokens.length) || (M.admin && (D.projects || []).length));
+  const body = `<div class="account-install">
     <div class="row wrap" style="gap:8px;align-items:center">
       <a class="btn" href="${esc(url)}" download="labmon-install.sh">下载安装脚本</a>
       <button type="button" class="btn" data-copy="${esc(prompt)}">复制给 AI 的上手指令</button>
     </div>
     <div class="account-command"><code tabindex="0" aria-label="安装命令">${cmd}</code><button class="btn mini-btn" data-copy="${cmd}">复制命令</button></div>
     <p class="sm mut">运行脚本后执行 <code>labmon login</code>。以后用 <code>labmon update</code> 更新。</p>
-    ${M.entry === "public" ? '<p class="sm mut">公网连接需向管理员申请客户端证书，并把证书和私钥路径填进 client.toml。</p>' : ""}
+    ${M.entry === "public" ? '<p class="sm mut">公网连接需向管理员申请客户端证书，并把证书和私钥路径填进客户端配置。</p>' : ""}
     <details class="dfold account-ai-preview">
       <summary class="sm mut">预览发给 AI 的上手指令（不含口令或令牌）</summary>
       <pre class="account-ai-pre">${esc(prompt)}</pre>
     </details>
-    </div>`,
-    M.commit ? `<span class="sm mut">看板版本 <code>${esc(M.commit.slice(0, 7))}</code></span>` : "");
+    </div>`;
+  const inner = `<details class="dfold client-fold"${isOld ? "" : " open"}><summary class="sm mut">${isOld ? "展开安装脚本与 AI 上手指令（已配置过可按需展开）" : "安装脚本与 AI 上手指令"}</summary><div style="margin-top:8px">${body}</div></details>`;
+  return dSec("命令行", inner,
+    M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : "");
 }
 // 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395）：总览右侧抽屉（#/colab）与「我的账号 → 概览」（#/me）共用同一份实现与交互
 function colabSummaryParts(M) {

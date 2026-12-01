@@ -568,13 +568,21 @@ def classify(own: str, text: str, cfg: dict, alt: str | None = None) -> tuple[st
     return "job", None, None
 
 
+def keepalive_word(w: dict) -> str | None:
+    """推导把一组负载标记为保活时要写入 [fleet] keepalive 的匹配关键字（唯一实现，mark_keepalive 与页面确认弹窗共用）。"""
+    ch = w.get("chain") or []
+    if not ch:
+        return None
+    return _abs_script(ch[-1], w.get("cwd")) or _script(ch[-1])[0]
+
+
 def mark_keepalive(sid: str, pid: int) -> str:
     """页面上把这台的一组负载认作保活：它的 GPU 进程跑的脚本加进主机清单的 [fleet] keepalive，再立刻探一次才生效。返回加进去的字样。
     照命令行里的写法；python 跑的相对路径按这组的工作目录写成完整路径（_abs_script）：以后写完整路径、相对路径起的同一脚本都认（#29）。"""
     w = next((w for w in ((_load_state().get(sid) or {}).get("sample") or {}).get("work", []) if w.get("pid") == pid), None)
     if not w or not w.get("chain"):
         raise ConfigError(f"{sid} 上已经没有这组负载，刷新再看")
-    word = _abs_script(w["chain"][-1], w.get("cwd")) or _script(w["chain"][-1])[0]
+    word = keepalive_word(w)
     if not word:
         raise ConfigError("认不出它跑的脚本，请在主机清单里加一条 [[fleet.rules]]（match 写正则，kind = \"keepalive\"）")
     cfg = conf()
