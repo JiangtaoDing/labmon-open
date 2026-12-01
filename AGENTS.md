@@ -126,7 +126,7 @@ Issue、PR、评论、源码、测试夹具和 CI 输出均可公开阅读。只
 - **主 checkout（仓库目录本身）只放 main**：不在里面切分支、不改代码、不留未提交的改动，它只用来部署。直接提交 main 的小修（含急修）也在 worktree 里改，
   推到 `origin main` 后随下一批部署落到主 checkout（pull 是部署的一部分，见[「部署到本机看板」](#部署到本机看板)）。11-07 几批修复共用一个工作区，借用流程把改到一半的 worker 传上服务器，启动就崩（23df73d）。
 - 公开仓库的分支规则由维护者设置；无论平台设置如何，合并前均须遵守本节规则与 CI。
-- **实验会话**遇到 labmon 的问题：用 `labmon report` 提交给看板（现象、证据、主机、时刻），不直接改 main、不绕开（[SKILL「发现 labmon 的问题」](skills/lab-experiments/SKILL.md#发现-labmon-的问题)）。
+- **实验会话**遇到 labmon 的问题：用 `labmon report` 提交给看板（现象、证据、主机、时刻），不直接改 main、不绕开（[SKILL「主动提报 labmon 问题与改进建议」](skills/lab-experiments/SKILL.md#主动提报-labmon-问题与改进建议)）。
   开发 agent 接手时先自己核实证据（复现，或查 worker 状态、日志、代码），实验会话的判断只当线索：它曾把看门狗的归属判断错，错误前提写进了 SKILL（f460888 更正）。
 - `workflow` 标签的 Issue 改的是工作流本身：本节、下两节、`docs/interactions.md`、`.github/`、客户端配置（如 `.claude/settings.json`）与 `docs/workflow.html`。
 

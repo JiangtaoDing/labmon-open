@@ -123,14 +123,17 @@ Google Colab 等无 SSH 入口、无实验室共享盘的短生命周期 GPU / T
 - **监控与防空烧**：从 `GET /api/client/ephemeral.py` 下载 `labmon_ephemeral.py`（自签名 CA 加 `--ca` / `LABMON_CA`），用 `labmon_ephemeral.py run --unassign` 包装训练并挂本地 `labmon wait --job`；任务结束或异常后务必复核 `colab stop` 与活跃实例归零。
 - **断连与告警**：遇 `ephemeral_down:` 按提示中的 `artifact_dir` 在新实例 `--resume` 续跑；遇 `ephemeral_dup:` 立刻停掉重复实例；遇 `ephemeral_disk_low:` 定向清理 Drive 旧 `runs/`（严禁对 Drive 跑 `du`/`find`）。
 
+## 主动提报 labmon 问题与改进建议
+
+遇到以下两类情况，**发现即直接执行 `labmon report` 提交，无需等用户提醒或请示**，顺手把返回的编号带给用户即可：
+- 调度、推演、告警或命令异常；
+- 使用摩擦、功能缺失或 skill 文档缺漏。
+
+```bash
+labmon report "一句话现象或建议" --host "主机 id" --at "11-13 14:30" --evidence "实际与预期、对实验的影响、日志片段"
+```
+项目缺省取当前目录 `monitor.toml`（亦可 `--project`）。脱敏后提交，不包含密码令牌；原因推测明确注明。提交后留在队列中等待评估，不改动 labmon 代码，不通过改名或换 tag 绕开。
+
 ## 结束一个项目
 
 项目结束执行 `labmon project archive <id>` 归档（撤销登记与指令，停止采集，保留数据）。恢复用 `labmon project restore <id>`（[docs/workbench.md「项目的归档与恢复」](../../docs/workbench.md#项目的归档与恢复)）。
-
-## 发现 labmon 的问题
-
-遇到调度、推演、告警或命令异常，直接向看板提交报告：
-```bash
-labmon report "一句话现象" --host "主机 id" --at "11-13 14:30" --evidence "实际与预期、对实验的影响、日志片段"
-```
-项目缺省取当前目录 `monitor.toml`（亦可 `--project`）。脱敏后提交，不包含密码令牌；原因推测明确注明。提交后获得编号，留在队列中等待评估，不改动 labmon 代码，不通过改名或换 tag 绕开。

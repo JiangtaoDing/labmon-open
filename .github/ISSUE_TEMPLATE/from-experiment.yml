@@ -1,5 +1,5 @@
 name: 实验会话发现的问题
-description: 跑实验时遇到 labmon 的问题（实验会话开，不直接改 main；见 skills/lab-experiments/SKILL.md「发现 labmon 的问题」）
+description: 跑实验时遇到 labmon 的问题（实验会话开，不直接改 main；见 skills/lab-experiments/SKILL.md「主动提报 labmon 问题与改进建议」）
 labels: [from-experiment]
 body:
   - type: markdown
@@ -32,4 +32,4 @@ body:
     id: guess
     attributes:
       label: 猜测的原因
-      description: 可不写。只当线索，labmon 那边会先核实；不要改任务名、换 tag、改清单绕开（见 SKILL「发现 labmon 的问题」）。
+      description: 可不写。只当线索，labmon 那边会先核实；不要改任务名、换 tag、改清单绕开（见 SKILL「主动提报 labmon 问题与改进建议」）。
