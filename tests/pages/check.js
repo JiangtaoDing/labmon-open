@@ -1216,8 +1216,8 @@ ta("overview", "保活守护时间：草稿有效且有变化才可点保存或�
   run(C, `FOCUSED = null; document.getElementById("gdidle").focus = () => { FOCUSED = "gdidle"; }`);
   enter();
   ok(run(C, "FOCUSED === 'gdidle' && POSTS.length === 0"), "回车没把焦点留在不合法的框");
-  has(run(C, "autoOpsCard()"), "空闲多久开填 10 到 1440 的整数分钟</div>", "重画后范围提示没了");
-  has(run(C, "autoOpsCard()"), 'min="10" max="1440"');
+  has(run(C, "autoOpsDrawer()"), "空闲多久开填 10 到 1440 的整数分钟</div>", "重画后范围提示没了");
+  has(run(C, "autoOpsDrawer()"), 'min="10" max="1440"');
   input("gdidle", "30", false); input("gdwatch", "61", true); input("gdwatch", "5", false);
   focusText(C, 'id: "gdidle",');
   run(C, "fops().guard.idle_min = 30; render(false)");
@@ -1228,7 +1228,7 @@ ta("overview", "保活守护时间：草稿有效且有变化才可点保存或�
   ok(run(C, "POSTS.length === 1 && GDDRAFT.busy && POSTS[0][0] === 'guard' && POSTS[0][1].idle_min === 30 && POSTS[0][1].watch_min === 0"), "有效草稿没有按整数提交");
   enter(); await Promise.resolve();
   ok(run(C, "POSTS.length === 1 && !GDDRAFT.busy && GDDRAFT.err === '测试保存失败'"), "重复提交或丢了失败提示");
-  has(run(C, "autoOpsCard()"), 'value="0"', "保存失败后丢草稿");
+  has(run(C, "autoOpsDrawer()"), 'value="0"', "保存失败后丢草稿");
 });
 t("overview", "Safari 点按钮、勾选框不挪焦点：common.js 的点击处理先让输入框失焦，点完当场重画（#129、#131）", () => {
   // 项目配置：焦点在表单的输入框里点下移、保存，抽屉不经整页渲染就重画
@@ -4610,35 +4610,37 @@ t("overview", "#321 异常停机自动拉起单台「不自动拉起」徽标/�
   has(hHostA, ">不自动拉起</button>", "自用主机页概况条应显示「不自动拉起」按钮");
 });
 
-ta("overview", "#338 组内统一「自动运维」模块渲染、权限控制、保存交互与移动端响应式样式", async () => {
+ta("overview", "#356 组内统一「自动运维」右侧抽屉渲染、权限控制、保存交互与移动端响应式样式", async () => {
   const OV_AC = structuredClone(OV);
   OV_AC.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
   OV_AC.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
   OV_AC.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
 
-  // 1. 管理员+ops：首页顶栏无 autoCfgPop 表单浮层，仅保留简洁跳转链接 #auto-ops-home；默认关闭且未登录时不弹 #sessbar
+  // 1. 管理员+ops：首页顶栏无 autoCfgPop 表单浮层，保留简洁跳转链接 #auto-ops-home；默认关闭且未登录时不弹 #sessbar
   const OA = accCtx(OV_AC, {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}, "#/");
   run(OA, "render(true)");
   const topHome = el(OA, "top").innerHTML;
   clean(topHome, "home topbar autoOpsLink");
   has(topHome, 'id="auto-ops-home"', "管理员首页顶栏应显示简洁「自动运维」跳转链接");
-  has(topHome, 'href="#/fleet/auto"', "首页顶栏入口应跳转至组内自动运维模块");
+  has(topHome, 'href="#/fleet/auto"', "首页顶栏入口应跳转至组内自动运维抽屉");
   ok(!topHome.includes("auto-cfg-") && !topHome.includes("auto-form"), "首页顶栏不应再挂复杂下拉表单浮层");
   ok(!el(OA, "view").innerHTML.includes('id="sessbar"'), "自动续租与自动拉起均关闭且未登录时首页不应显示补登条");
 
-  // 2. 组内服务器页：统一折叠模块 #fleet-auto-ops 整合三块策略，点击入口自动展开
+  // 2. 组内服务器页：删除旧页内折叠卡片，点击标题行「自动运维」按钮走通用抽屉机制（#/fleet/auto 与 #/fleet/guard 均打开右侧抽屉）
   const hFleet = page(OA, "#/fleet");
-  clean(hFleet, "fleet autoOpsCard");
-  has(hFleet, 'id="auto-ops-fleet"', "组内服务器标题行应显示「自动运维」定位按钮");
-  has(hFleet, 'id="fleet-auto-ops"', "组内服务器区应渲染统一「自动运维」折叠模块");
+  clean(hFleet, "fleet page without inline autoOpsCard");
+  has(hFleet, 'id="auto-ops-fleet"', "组内服务器标题行应显示「自动运维」抽屉入口按钮");
+  has(hFleet, 'data-drw="#/fleet/auto"', "组内「自动运维」按钮应通过 data-drw 打开抽屉");
+  ok(!hFleet.includes("展开并定位到下方"), "组内「自动运维」按钮提示文案不应再提下方折叠模块");
+  ok(!hFleet.includes('id="fleet-auto-ops"'), "组内服务器页正文不应再渲染旧页内折叠模块");
   ok(!hFleet.includes("auto-cfg-"), "组内操作区不应残留旧 autoCfgPop 按钮");
-  run(OA, 'fopAct("auto-ops")');
-  const openHtml = el(OA, "view").innerHTML;
-  clean(openHtml, "fleet autoOpsCard open");
-  has(openHtml, 'id="fleet-auto-ops" data-fold="fleet:autoops" open', "点击自动运维入口应展开折叠卡片");
-  has(openHtml, 'id="ao-guard"', "自动运维模块应包含保活守护区块");
-  has(openHtml, 'id="ao-renew"', "自动运维模块应包含自动续租区块");
-  has(openHtml, 'id="ao-recover"', "自动运维模块应包含平台异常停机自动拉起区块");
+
+  const openHtml = drw(OA, "#/fleet/auto");
+  clean(openHtml, "fleet autoOpsDrawer");
+  has(openHtml, 'id="fleet-auto-ops"', "打开 #/fleet/auto 应在抽屉内渲染自动运维主体");
+  has(openHtml, 'id="ao-guard"', "自动运维抽屉应包含保活守护区块");
+  has(openHtml, 'id="ao-renew"', "自动运维抽屉应包含自动续租区块");
+  has(openHtml, 'id="ao-recover"', "自动运维抽屉应包含平台异常停机自动拉起区块");
   has(openHtml, "自动续租（空闲温和 + 临期强续）", "应包含自动续租分组标题");
   has(openHtml, "平台异常停机自动拉起", "应包含平台异常停机自动拉起分组标题");
   has(openHtml, "默认关闭，保存后立即热生效，无需重启看板服务", "应说明默认关闭且热生效");
@@ -4647,9 +4649,12 @@ ta("overview", "#338 组内统一「自动运维」模块渲染、权限控制�
   has(openHtml, "仅对自用机生效，组内他人机仍严格拦住本地盘大写入", "应说明仅对自用机生效");
   has(openHtml, 'data-acsw="auto_recover"', "应包含 auto_recover 开关");
   has(openHtml, 'data-gdsave', "应包含保活守护时间保存按钮");
+  has(openHtml, 'class="dft ao-dft"', "抽屉底部应包含固定操作栏");
   has(openHtml, 'data-acsave', "应包含自动运维保存按钮");
+  has(drw(OA, "#/fleet/guard"), 'id="fleet-auto-ops"', "历史地址 #/fleet/guard 也应直接打开自动运维抽屉");
+  drw(OA, "#/fleet/auto");
 
-  // 3. 草稿校验、保存交互（POST /fleet/op/auto_config）与重置
+  // 3. 草稿校验、保存交互（POST /fleet/op/auto_config）、重置与关闭抽屉清理
   ok(run(OA, "autoPayload() === null"), "未修改任何配置时保存 payload 应为空");
   fire(OA, "change", {dataset: {acsw: "auto_renew_ignore_mine_lw"}, checked: true});
   ok(run(OA, "autoPayload()?.auto_renew_ignore_mine_lw === true"), "勾选忽略自用机本地盘风险后应产出保存 payload");
@@ -4666,22 +4671,28 @@ ta("overview", "#338 组内统一「自动运维」模块渲染、权限控制�
   run(OA, `AC_POSTS = []; fleetPost = async (act, body) => { AC_POSTS.push([act, body]); return {...fops(), t: D.generated + 10, auto_renew: {...fops().auto_renew, enabled: true}}; }; collectNow = async () => {};`);
   await run(OA, "autoSave()");
   ok(run(OA, "AC_POSTS.length === 1 && AC_POSTS[0][0] === 'auto_config' && AC_POSTS[0][1].auto_renew === true"), "保存应提交至 POST /fleet/op/auto_config");
-  has(el(OA, "view").innerHTML, "自动运维设置已保存并热生效", "保存成功后应展示热生效反馈");
+  has(el(OA, "drwp").innerHTML, "自动运维设置已保存并热生效", "保存成功后抽屉内应展示热生效反馈");
+  run(OA, "closeDrw()");
+  ok(run(OA, "DKEY === null && ACFG === null && GDDRAFT === null"), "关闭自动运维抽屉应清理非 busy 草稿与旧提示");
 
   // 热生效后跳回首页，未登录平台立即出现补登条
   const hHomeAfter = page(OA, "#/");
   has(hHomeAfter, 'class="lanbar bad" id="sessbar"', "开启自动续租后首页应立即显示平台补登提示条");
 
-  // 4. 权限控制：普通用户完全不可见；无 ops 管理员只读（控件禁用且无保存按钮）
+  // 4. 权限控制：普通用户完全不可见且打不开抽屉；无 ops 管理员只读（控件禁用且无保存按钮）
   run(OA, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
   ok(!el(OA, "top").innerHTML.includes("auto-ops-"), "普通用户首页顶栏不应看到自动运维入口");
   const hFleetUser = page(OA, "#/fleet");
-  ok(!hFleetUser.includes("fleet-auto-ops") && !hFleetUser.includes("auto-ops-"), "普通用户组内页不应看到自动运维模块与入口");
+  ok(!hFleetUser.includes("fleet-auto-ops") && !hFleetUser.includes("auto-ops-"), "普通用户组内页不应看到自动运维入口");
+  page(OA, "#/fleet/auto");
+  ok(run(OA, "DKEY === null"), "普通用户访问 #/fleet/auto 不应打开自动运维抽屉");
   run(OA, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
   ok(!el(OA, "top").innerHTML.includes("auto-ops-home"), "无 ops 权限管理员首页顶栏不应看到自动运维跳转入口");
   const hNoOps = page(OA, "#/fleet");
-  has(hNoOps, 'id="fleet-auto-ops"', "无 ops 权限管理员组内页可只读查看自动运维状态");
-  ok(!hNoOps.includes("data-acsave") && !hNoOps.includes("data-gdsave"), "无 ops 权限管理员不应看到保存按钮");
+  has(hNoOps, 'id="auto-ops-fleet"', "无 ops 权限管理员组内页应保留只读入口按钮");
+  const dNoOps = drw(OA, "#/fleet/auto");
+  has(dNoOps, 'id="fleet-auto-ops"', "无 ops 权限管理员可只读打开自动运维抽屉");
+  ok(!dNoOps.includes("data-acsave") && !dNoOps.includes("data-gdsave"), "无 ops 权限管理员不应看到保存按钮");
   ok(run(OA, "autoPayload() === null && gdPayload() === null"), "无 ops 权限管理员不能产出保存 payload");
 
   // 5. 移动端响应式排版样式断言（@media (max-width: 720px)）
@@ -4691,7 +4702,8 @@ ta("overview", "#338 组内统一「自动运维」模块渲染、权限控制�
   has(m720, "text-align: left;", "窄屏下数字输入框应左对齐");
   has(m720, "width: 100%;", "窄屏下数字输入框应全宽自适应");
   has(m720, ".ao-body .sw { width: 44px; height: 26px; }", "窄屏下开关应增大触控点击区");
-  has(m720, ".ao-foot-acts .btn { width: 100%; min-height: 42px;", "窄屏下底部保存按钮应增大触控区并整齐排布");
+  has(m720, ".ao-foot-acts .btn { min-height: 40px;", "窄屏下底部操作栏按钮应具备足够触控区");
+  ok(!ovHtml.includes(".auto-ops > summary.ao-sum"), "旧页内折叠卡片样式应已清理");
   ok(!ovHtml.includes(".pop:has(> .auto-form)"), "旧 autoCfgPop 浮层样式应已清理");
 });
 

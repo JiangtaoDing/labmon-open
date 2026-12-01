@@ -28,7 +28,7 @@ function route(h = location.hash) {
   if (m) return {kind: m[1], id: dec(m[2])};
   let d = h.match(/^#\/log(?:\?(.*))?$/);
   if (d) return {kind: "log", f: Object.fromEntries(new URLSearchParams(d[1] || ""))};
-  if (h === "#/fleet/auto" || h === "#/fleet/guard") return {kind: "fleet", tab: "slots", auto: true};
+  if (h === "#/fleet/auto" || h === "#/fleet/guard") return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "auto", id: ""}};
   if ((d = h.match(/^#\/fleet\/renew(?:\/(.+))?$/))) return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "renew", id: d[1] ? dec(d[1]) : ""}};
   d = h.match(/^#\/fleet\/srv\/(.+)$/);
   if (d) return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "srv", id: dec(d[1])}};
@@ -50,9 +50,8 @@ function onRoute() {                                  // 只开关抽屉（页�
   RHASH = location.hash;
   if (POP?.route && POP.route !== RHASH) popClose();
   const r = route(), keep = rkey(r) === RKEY, y = history.state?.y;
-  if (r.auto) openAutoOps(false);
   render(keep ? "keep" : true);
-  if (!keep && !r.auto && y) document.getElementById("main").scrollTop = y;
+  if (!keep && y) document.getElementById("main").scrollTop = y;
 }
 function nav(href, bar = false) {                     // bar：从侧栏、底栏、「更多」点的
   const st = history.state || {}, d = st.d || 0, a = route(), b = route(href);
@@ -78,7 +77,7 @@ function closeDrw() {
 }
 function stepDrw(dir) {
   const d = route().drw;
-  if (!d || d.k === "new" || d.k === "renew" || d.k === "proj" || d.k === "arch" || d.k === "assign" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.id === "+") return;
+  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "assign" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.id === "+") return;
   const ids = d.k === "srv" ? srvOrder() : peopleOrder(), k = ids.indexOf(d.id);
   if (k >= 0 && ids.length > 1) nav(DH[d.k](ids[(k + dir + ids.length) % ids.length]));
 }

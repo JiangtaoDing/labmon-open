@@ -325,24 +325,22 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .pp-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
 .pp-specs { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
 .pp-sp { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-/* 组内统一「自动运维」折叠卡片（#338）：保活守护 + 自动续租 + 平台异常停机自动拉起 */
-#fleet-auto-ops { scroll-margin-top: 90px; }
-.auto-ops > summary.ao-sum { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; cursor: pointer; margin-bottom: 0; }
-.auto-ops[open] > summary.ao-sum { margin-bottom: 12px; }
-.ao-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
-.ao-body { display: flex; flex-direction: column; gap: 12px; }
-.ao-sec { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in srgb, var(--bg) 45%, var(--card)); }
+/* 组内统一「自动运维」抽屉（#356）：保活守护 + 自动续租 + 平台异常停机自动拉起 */
+.ao-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ao-sec { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
 .ao-sec-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .ao-sec-hd > div { min-width: 0; }
-.ao-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 12px; align-items: end; }
+.ao-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px 12px; align-items: end; }
 .ao-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); min-width: 0; }
 .ao-grid .ao-in { width: 100%; min-width: 0; min-height: 34px; padding: 5px 10px; font-size: 13.5px; text-align: left; }
 .ao-gd-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
-.ao-gd-bar .ao-grid { flex: 1 1 320px; }
+.ao-gd-bar .ao-grid { flex: 1 1 280px; }
 .ao-gd-acts { display: flex; align-items: center; gap: 8px; align-self: flex-end; }
 .ac-chk { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.45; cursor: pointer; }
 .ac-chk input { margin-top: 2px; flex-shrink: 0; }
-.ao-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.ao-dft { display: flex; flex-direction: column; gap: 8px; }
+.ao-dft > .rn-err, .ao-dft > .rn-state { margin: 0; }
+.ao-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
 .ao-foot-acts { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 /* 平台操作确认的分层（#14，riskSay、riskNeed、riskMore）：一句结论 → 要勾才动的风险（琥珀框）→ 折起来的细节 */
 .rk-say { font-size: 13px; }
@@ -990,9 +988,7 @@ body.more-open { overflow: hidden; }
   body:has(:is(input:not([type=checkbox]):not([type=radio]), textarea):focus) .pop, #drw .pop {
          bottom: calc(8px + env(safe-area-inset-bottom) + var(--kb, 0px)); max-height: calc(var(--vvh, 100dvh) - 16px - env(safe-area-inset-bottom)); }
 }
-@media (max-width: 720px) {          /* 组内统一「自动运维」窄屏响应式排版（#338）：单列纵向、输入框左对齐全宽、大触控区、底栏整齐不贴边 */
-  .auto-ops > summary.ao-sum { gap: 6px 8px; }
-  .ao-tags { width: 100%; margin-left: 0; }
+@media (max-width: 720px) {          /* 组内统一「自动运维」抽屉窄屏响应式排版（#356）：单列纵向、输入框左对齐全宽、大触控区、底栏紧凑整齐 */
   .ao-sec { padding: 12px; }
   .ao-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .ao-grid .ao-in { width: 100%; text-align: left; font-size: 16px; min-height: 40px; padding: 8px 12px; }
@@ -1006,9 +1002,10 @@ body.more-open { overflow: hidden; }
   .ao-body .sw input:checked + i::after { transform: translateX(18px); }
   .ac-chk { min-height: 40px; padding: 4px 0; gap: 10px; font-size: 13px; }
   .ac-chk input { width: 18px; height: 18px; margin-top: 1px; }
-  .ao-foot { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px 0 4px; }
-  .ao-foot-acts { width: 100%; margin-left: 0; flex-direction: column; align-items: stretch; gap: 8px; }
-  .ao-foot-acts .btn { width: 100%; min-height: 42px; justify-content: center; }
+  .ao-foot { flex-direction: column; align-items: stretch; gap: 8px; }
+  .ao-foot-acts { width: 100%; margin-left: 0; gap: 8px; }
+  .ao-foot-acts .btn { min-height: 40px; justify-content: center; }
+  .ao-foot-acts [data-acsave] { flex: 1; }
 }
 @media (max-width: 600px) {          /* 账号表单（#160）：按钮占满一行，输入框 16px（iOS 聚焦不放大） */
   .aform, .aform.ext-grid { grid-template-columns: minmax(0, 1fr); }

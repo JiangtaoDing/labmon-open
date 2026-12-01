@@ -37,7 +37,7 @@ function render(how) {
   // 定时刷新时：用户正选着文字就先不重画，选区一取消再补；内容没变就不动页面
   if (!how && selecting()) {
     PENDING = true;
-    if (document.getElementById("fleet-auto-ops")) { gdSyncSave(); autoSyncSave(); }
+    if (DKEY === "auto:") { gdSyncSave(); autoSyncSave(); }
     return;
   }
   PENDING = false;
@@ -121,6 +121,7 @@ function drawer(r) {
     const k = DKEY, back = pane.contains(document.activeElement) || document.activeElement === document.body;
     if (k.startsWith("person:")) { FPED = null; FDK = {}; }
     if (k.startsWith("renew:")) renewLeave();
+    if (k === "auto:") autoOpsLeave();
     if (k.startsWith("assign:")) APICK = null;
     if (k.startsWith("ext:")) extLeave();
     if (k.startsWith("pool:")) poolLeave();
@@ -135,10 +136,11 @@ function drawer(r) {
   const key = `${d.k}:${d.id}`;
   if (DKEY && DKEY !== key && DKEY.startsWith("person:")) { FDK = {}; if (FPED && !FPED.isNew) FPED = null; }
   if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
+  if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
   if (DKEY?.startsWith("assign:") && d.k !== "assign") APICK = null;
   if (DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) extLeave();
   if (DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) poolLeave();
-  const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
+  const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "proj" ? projDrawer(d.id)
     : d.k === "assign" ? assignDrawer(d.id) : d.k === "arch" ? archDrawer() : d.k === "ext" ? extHostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
   const previous = pane.dataset.section;
@@ -464,7 +466,7 @@ async function collectNow(fresh = false) {
   } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
   BUSY = false; render(false);
 }
-RHASH = location.hash; if (route().auto) openAutoOps(false); render(true);
+RHASH = location.hash; render(true);
 if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
 if (LIVE) setInterval(poll, 15000);

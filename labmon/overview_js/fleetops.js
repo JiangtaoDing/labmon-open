@@ -102,7 +102,6 @@ async function fopAct(act, body) {
     else if (act === "renewone") popToggle("renew", body.ids[0]);
     else if (act === "renew1") { await dismissDone(); await startOp("renew", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
     else if (act === "rpop") popToggle(body.kind, body.ids[0]);          // 主机页的预备续租、取消预备
-    else if (act === "auto-ops") { openAutoOps(true); return; }
     else if (act === "pools") {
       popToggle("pools", "", {route: location.hash, trigger: "fleet-pools"});
     }
@@ -752,29 +751,26 @@ async function autoSave() {
   }
   render(false);
 }
-function openAutoOps(redraw = true) {
-  const f = ST.get("cardOpen", {});
-  f["fleet:autoops"] = true;
-  ST.set("cardOpen", f);
-  FSCROLL = "fleet-auto-ops";
-  if (redraw) render("keep");
+function autoOpsLeave() {
+  GDERR = null;
+  if (GDDRAFT && !GDDRAFT.busy) GDDRAFT = null;
+  if (ACFG && !ACFG.busy) ACFG = null;
 }
-// 顶栏与组内卡片墙的简洁状态入口：只做跳转/展开定位，不挂表单浮层（唯一编辑表单在 autoOpsCard）
+// 顶栏与组内卡片墙的简洁状态入口：直接打开右侧「自动运维」抽屉（唯一编辑表单在 autoOpsDrawer）
 function autoOpsLink(slot = "fleet") {
   if (!D.fleet || D.fleet.error || (LIVE && ME && !ME.admin)) return "";
   if (slot === "home" && !canOps()) return "";
   const cur = autoCur(), onCnt = (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
   const gdOn = (D.fleet.servers || []).filter(x => !x.off && x.guard?.on).length;
   if (slot === "home") {
-    return `<a class="btn" id="auto-ops-home" href="${DH.auto()}" ${tip("前往组内服务器「自动运维」模块，统一配置保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}<span class="dsk">自动运维</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</a>`;
+    return `<a class="btn" id="auto-ops-home" href="${DH.auto()}" ${tip("打开组内服务器「自动运维」抽屉，统一配置保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}<span class="dsk">自动运维</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</a>`;
   }
-  return `<button class="btn" id="auto-ops-fleet" data-fop="auto-ops" ${tip("展开并定位到下方「自动运维」模块：统一管理保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}自动运维 <span class="mut">${gdOn}</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</button>`;
+  return `<button class="btn" id="auto-ops-fleet" data-drw="${DH.auto()}" ${tip("打开「自动运维」抽屉：统一管理保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}自动运维 <span class="mut">${gdOn}</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</button>`;
 }
-function autoOpsCard() {
+function autoOpsDrawer() {
   const F = D.fleet;
   if (!F || F.error || (LIVE && ME && !ME.admin)) return "";
   const ops = canOps(), dis = ops ? "" : "disabled", iv = Math.round((F.interval || 600) / 60);
-  const open = !!ST.get("cardOpen", {})["fleet:autoops"];
   const cur = autoCur(), dr = autoDraft();
   const gdOn = F.servers.filter(x => !x.off && x.guard?.on).length;
   const limits = gdLimits(), gdBad = gdCheck().bad;
@@ -801,10 +797,9 @@ function autoOpsCard() {
   const grp = (t, xs, f = gdRow) => xs.length ? `<div class="gd-h">${t}</div><div class="gd-rows">${xs.map(f).join("")}</div>` : "";
   const own = x => `<div class="gd-row">${pfav(x.holder)}<div class="fc-t"><b>${esc(x.holder)}</b><span class="sm mut">${esc(x.id)} · worker 在管保活，不用守护</span></div></div>`;
   const srvs = grp("公用池 · 默认开", list.filter(x => x.public)) + grp("专用池 · 默认关", list.filter(x => !x.public)) + grp("自用", mine, own);
-  return `<details class="card fold auto-ops" id="fleet-auto-ops" data-fold="fleet:autoops"${open ? " open" : ""}>
-    <summary class="chd wrap ao-sum">${icon("chev")}<b>自动运维</b><span class="sm mut">统一配置保活守护、自动续租与异常停机自动拉起</span>
-      <span class="ao-tags"><span class="chip">保活守护 ${gdOn} 台</span><span class="badge ${cur.auto_renew ? "b-ok" : "b-mute"}">自动续租 ${cur.auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_recover ? "b-ok" : "b-mute"}">异常拉起 ${cur.auto_recover ? "已开" : "已关"}</span></span></summary>
-    <div class="ao-body">
+  return dHead(`<span class="fav">${icon("shield")}</span>`, "自动运维", "统一配置保活守护、自动续租与平台异常停机自动拉起")
+    + `<div class="db ao-body" id="fleet-auto-ops">
+      <div class="ao-tags"><span class="chip">保活守护 ${gdOn} 台</span><span class="badge ${cur.auto_renew ? "b-ok" : "b-mute"}">自动续租 ${cur.auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_recover ? "b-ok" : "b-mute"}">异常拉起 ${cur.auto_recover ? "已开" : "已关"}</span></div>
       <section class="ao-sec" id="ao-guard">
         <div class="ao-sec-hd"><div><b>保活守护</b><div class="sm mut">GPU 连着空闲就自动开保活，免得服务器因为没保活被平台释放；用户保活持续空转且归属核实后，切换为看板保活</div></div><span class="sm mut nw">已开 ${gdOn} 台</span></div>
         <div class="ao-gd-bar">
@@ -827,6 +822,8 @@ function autoOpsCard() {
         ${acSw("auto_recover", "平台异常停机自动拉起", "连续失联超阈值后核对平台，确认异常停机则自动克隆拉起保卡")}
         <div class="ao-grid">${acNum("auto_recover_min")}${acNum("auto_recover_cool_min")}</div>
       </section>
+    </div>
+    <footer class="dft ao-dft">
       <div class="rn-err" id="achint" data-achint role="status"${acErrs.length ? "" : " hidden"}>${esc(acErrs.join("；"))}</div>
       ${ACFG?.err ? `<div class="rn-err" role="alert">${esc(ACFG.err)}</div>` : ""}
       ${ACFG?.msg ? `<div class="rn-state" role="status">${esc(ACFG.msg)}</div>` : ""}
@@ -834,8 +831,7 @@ function autoOpsCard() {
         <span class="sm mut">${ops ? "默认关闭，保存后立即热生效，无需重启看板服务。" : opsNote()}</span>
         ${ops ? `<div class="ao-foot-acts"><button class="btn" data-acreset ${!ACFG?.draft || ACFG?.busy ? "disabled" : ""}>重置</button><button class="btn pri" data-acsave ${!autoPayload() ? "disabled" : ""}>${ACFG?.busy ? "保存中…" : "保存自动运维设置"}</button></div>` : ""}
       </div>
-    </div>
-  </details>`;
+    </footer>`;
 }
 // 平台资源池实时可用余量（#328）：展示所有平台资源池与规格余量，支持复用热登录态只读刷新，绝不触发验证码
 const poolEmptyText = t => t ? `上次查询（${ts(t)}）时该池暂无可用规格（可能已满）` : "还没读过这个池的规格列表：先点「与平台核对」或在「池余量」里点「刷新余量」";
