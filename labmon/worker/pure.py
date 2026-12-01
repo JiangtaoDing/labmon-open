@@ -202,6 +202,38 @@ def cycle_wake_key(host, root, queue, names):
     return "cycle:%s:%s:%s" % (host or "", loc, ",".join(uniq))
 
 
+def list_dep_marks(names, done, failed, running=()):
+    """按清单正文中仍存在的任务名筛选实盘标记（与 worker.deps.Worker.list_state 同口径，排除孤立残留标记）。
+    返回 (done_names, failed_names, pending_names)。"""
+    present = set(names or ())
+    d_set = set(done or ())
+    f_set = set(failed or ())
+    r_set = set(running or ())
+    m_done = {n for n in present if n in d_set}
+    m_failed = {n for n in present if n not in d_set and n in f_set}
+    m_pending = {n for n in present if n not in d_set and n not in f_set} | r_set
+    return m_done, m_failed, m_pending
+
+
+def merge_dep_state(board_done, board_failed, board_pending, disk_done, disk_failed, disk_pending):
+    """合并看板快照与远端实盘的依赖状态表 {(project, name): 'done'|'failed'|'pending'}（Python 3.8 纯函数）。
+    优先级与 worker.deps.Worker.dep_state 一致：实盘标记覆盖旧快照（冲突按 failed 保守），实盘 pending 盖过历史结果。"""
+    idx = {}
+    for x in (board_done or ()):
+        idx[(x[0], x[1])] = "done"
+    for x in (board_failed or ()):
+        idx[(x[0], x[1])] = "failed"
+    for x in (board_pending or ()):
+        idx[(x[0], x[1])] = "pending"
+    for x in (disk_done or ()):
+        idx[(x[0], x[1])] = "done"
+    for x in (disk_failed or ()):
+        idx[(x[0], x[1])] = "failed"
+    for x in (disk_pending or ()):
+        idx[(x[0], x[1])] = "pending"
+    return idx
+
+
 # ---------- 调度与资源计算 ----------
 def overrun_left(el):
     """剩余时长说不准时的估计（秒）：已跑 el 秒的 OVER_FRAC、至少 OVER_MIN_S，不当“马上结束”。"""

@@ -21,7 +21,7 @@ labmon queue new <主机|pool> <清单> [--env-from <已有清单>] [--par N] [-
 labmon queue par <主机|pool> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
 labmon queue add <主机|pool> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
 labmon queue rm <主机|pool> <清单> --project <id> --job <任务名>      # 受控原子移除未跑任务行（禁止删除运行中任务）
-labmon queue move --project <id> --from <主机|pool>:<清单> --to <主机|pool>:<清单> --job <任务名> [--before <任务名>]  # 同项目跨清单安全挪行
+labmon queue move --project <id> --from <主机|pool>:<清单> --to <主机|pool>:<清单> --job <任务名> [--before <任务名>]  # 同项目跨清单安全挪行，或同清单内原子重排（省 --before 置尾）
 labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]  # 受控终止单个运行中任务（进程组 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排，禁止自行 SSH kill）
 ```
 
@@ -95,7 +95,9 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
 ## 依赖
 
 - 在依赖任务行尾添加 `after=前置任务`（前置成功才放行）或 `afterany=前置任务`（前置跑完即放行）。前置可位于其他清单或主机。
-- 被依赖任务必须排在依赖任务前面或不同清单中，不得在同一清单形成死锁。
+- 被依赖任务必须排在依赖任务前面或不同清单中，不得在同一清单形成死锁。并行清单（`par=N`）窗口内排在前面的 `after=` 行照常占格；如需把队首等依赖的行挪到队尾，或把后面已就绪的任务插到它前面，用 `labmon queue move` 同清单原子重排（`--from` 与 `--to` 写同一清单）：
+  - 等依赖行置尾（省略 `--before`）：`labmon queue move --project <id> --from <主机|pool>:<清单> --to <主机|pool>:<清单> --job <等依赖任务>`
+  - 就绪行插前（指定 `--before`）：`labmon queue move --project <id> --from <主机|pool>:<清单> --to <主机|pool>:<清单> --job <就绪1> --job <就绪2> --before <等依赖任务>`（按传入 `--job` 顺序插前，带未完 `after=` 的任务禁止 `--before` 插前，且落盘前自动拦截成环或窗口死锁）。
 - 禁止在 GPU 命令内部通过脚本 sleep 轮询前置条件（会导致无谓占卡）；应拆分为独立的依赖任务或纯 CPU（`gpus=0`）任务。
 
 ## 成组（多机 DDP 一起开跑）

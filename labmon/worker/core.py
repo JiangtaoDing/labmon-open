@@ -1514,11 +1514,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return {}
         except OSError:
             return None
-        out = {}
-        for n, _ in rows:
-            v = "done" if n + ".done" in ms else "failed" if n + ".failed" in ms else None
-            if v:
-                out[n] = v
+        m_done, m_failed, _ = _P.list_dep_marks(
+            [n for n, _ in rows],
+            {f[:-5] for f in ms if f.endswith(".done")},
+            {f[:-7] for f in ms if f.endswith(".failed")},
+        )
+        out = {n: "done" for n in m_done}
+        out.update({n: "failed" for n in m_failed})
         return out
 
     def requests(self, queues, first):

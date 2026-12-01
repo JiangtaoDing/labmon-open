@@ -31,7 +31,7 @@
     labmon queue ls --project P [--host H] [--jobs J] [--root R] [--json]  查看已登记队列及任务行状态（只读）
     labmon queue add <host|pool> <jobs> --project P (--line "..." ... | --stdin) [--root R] [--before job]  受控原子追加任务行（强语法/重名/成环校验）
     labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--root R]  受控原子移除未跑任务行（禁删运行中）
-    labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行
+    labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行或同清单内原子重排（省 --before 置尾）
     labmon queue par <host|pool> <jobs> <N> [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
     labmon queue new <host|pool> <jobs> [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
     labmon queue kill <host|pool> <job> [--project P] [--requeue] [--root R] [--json]  受控终止单个运行中任务（进程组优雅 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）
@@ -931,7 +931,7 @@ def cmd_queue(argv: list[str]) -> int:
     p_rm.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
     p_rm.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_mv = sub.add_parser("move", help="同项目跨清单/跨主机一键安全挪行（先写目标再删源）")
+    p_mv = sub.add_parser("move", help="同项目跨清单/跨主机安全挪行，或同清单内单锁原子重排（省 --before 置尾）")
     p_mv.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_mv.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_mv.add_argument("--from", dest="src", required=True, help="源清单：<host|pool|pool:<id>>:<jobs>")

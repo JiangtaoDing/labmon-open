@@ -118,10 +118,16 @@ class DepsMixin:
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
                   "held": "paused" if "paused" in ms else (self.override_hit({"project": q["project"]}, ("pause",))
                                                            or self.override_hit({"project": q["project"]}, ("drain",)) or [None])[0]}
-            for n, _ in c[1]:
-                v = "done" if n + ".done" in ms else "failed" if n + ".failed" in ms else None
-                if v:
-                    marks[(q["project"], n)] = v if marks.get((q["project"], n), v) == v else "?"
+            m_done, m_failed, _ = _P.list_dep_marks(
+                [n for n, _ in c[1]],
+                {f[:-5] for f in ms if f.endswith(".done")},
+                {f[:-7] for f in ms if f.endswith(".failed")},
+                cur,
+            )
+            for n in m_done:
+                marks[(q["project"], n)] = "done" if marks.get((q["project"], n), "done") == "done" else "?"
+            for n in m_failed:
+                marks[(q["project"], n)] = "failed" if marks.get((q["project"], n), "failed") == "failed" else "?"
             for n, h in [(j["name"], j) for j in run] + left:
                 if n not in cur:
                     ln["jobs"].append(n)
