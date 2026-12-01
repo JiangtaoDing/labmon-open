@@ -1372,6 +1372,12 @@ class Handler(BaseHTTPRequestHandler):
                 create = body.get("create", False)
                 if not isinstance(create, bool):
                     raise U.Denied(400, "create 要是布尔值")
+                extra_kw = {}
+                if "user_root_prefix" in body:
+                    urp = body.get("user_root_prefix")
+                    if urp is not None and not isinstance(urp, str):
+                        raise U.Denied(400, "user_root_prefix 要是字符串")
+                    extra_kw["user_root_prefix"] = urp
                 snap = snapshot()
                 old_pm = {}
                 if not create:
@@ -1379,7 +1385,8 @@ class Handler(BaseHTTPRequestHandler):
                         old_pm = list_pools()
                     except ConfigError:
                         old_pm = {}
-                out = save_pool(pid, label=label, hosts=hosts_in, members=members_in, exclusive=exclusive, create=create, by=who.name, snap=snap)
+                out = save_pool(pid, label=label, hosts=hosts_in, members=members_in, exclusive=exclusive,
+                                create=create, by=who.name, snap=snap, **extra_kw)
                 if out.get("changed"):
                     PO.tell_saved(out["pool"], create=create, old_pool=old_pm.get(pid), old_pools=old_pm, snap=snap)
                 self.board.overview.wake.set()

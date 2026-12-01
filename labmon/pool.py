@@ -777,7 +777,8 @@ def pool_activity(pid: str, *, snap: dict | None = None, pool_map: dict[str, dic
 
 def manage_data(snap: dict | None = None) -> dict:
     """管理员 GUI 新建/编辑算力池所需的候选数据（GET /api/pools/options，仅内网管理员调用，绝不下发给普通用户）。
-    实时读取 hosts.toml 与 users.json，返回当前池定义、候选 [[hosts]]（含 worker_home 与已归属池）与已开通普通账号列表。"""
+    实时读取 hosts.toml 与 users.json，返回当前池定义（含 user_root_prefix）、候选 [[hosts]]（含 worker_home 与已归属池）、
+    尚未接入 [[hosts]] 的 [[fleet.servers]] 组内服务器只读摘要（复用 config.member_manage_state，零 SSH）与已开通普通账号列表。"""
     snap = snapshot() if snap is None else snap
     hf = CF.hosts_file()
     raw = CF._read_toml(hf) if hf.exists() else {}
@@ -790,10 +791,9 @@ def manage_data(snap: dict | None = None) -> dict:
     for pcfg in pm.values():
         for hid in pcfg["hosts"]:
             host_to_pool[hid] = pcfg
+    raw_hosts = [dict(h) for h in raw.get("hosts") or [] if isinstance(h, dict) and h.get("id")]
     hosts_out: list[dict] = []
-    for raw_h in raw.get("hosts") or []:
-        if not isinstance(raw_h, dict) or not raw_h.get("id"):
-            continue
+    for raw_h in raw_hosts:
         h = dict(raw_h)
         if h.get("borrow_until"):
             h["borrow"] = {"holder": h.get("borrow_from"), "swap": True}
@@ -837,6 +837,7 @@ def manage_data(snap: dict | None = None) -> dict:
             "members": list(pcfg["members"]),
             "exclusive": bool(pcfg["exclusive"]),
             "worker_home": pcfg["worker_home"],
+            "user_root_prefix": pcfg.get("user_root_prefix"),
             "pending": act["pending"],
             "placed": act["placed"],
         })
@@ -847,7 +848,44 @@ def manage_data(snap: dict | None = None) -> dict:
         for k, u in sorted(users_map.items(), key=lambda x: x[0].lower())
         if u.get("role") != "admin"
     ]
-    return {"pools": pools_out, "hosts": hosts_out, "users": users_out, "error": pool_error}
+    fleet_out: list[dict] = []
+    fleet_raw = [dict(s) for s in (raw.get("fleet") or {}).get("servers") or [] if isinstance(s, dict) and s.get("id")]
+    if fleet_raw:
+        from . import fleet as F
+        off = F.off_servers()
+        snap_by_id = {str(e["id"]): e for e in (snap or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
+        for s in fleet_raw:
+            sid = str(s["id"])
+            ms = CF.member_manage_state(s, raw_hosts, links=links, off=off, snap_e=snap_by_id.get(sid))
+            if ms.get("hosted"):
+                continue
+            st_code = ms.get("state")
+            if st_code == "off":
+                fstate, fstatus = "off", "已关机"
+                fwhy = "已关机，暂不可入池（需先在组内页开机并登记为常驻 [[hosts]]）"
+            elif st_code == "borrowed":
+                fstate, fstatus = "borrowed", "借用中"
+                fwhy = "借用中，不可入池（共有算力池仅支持常驻 [[hosts]]，与借卡解耦）"
+            elif ms.get("on"):
+                fstate, fstatus = "member_auto", "仅本人调度"
+                fwhy = "已自动接入持有人本人调度，尚未登记为常驻 [[hosts]]（如需入池，请先在 hosts.toml 登记为常驻 [[hosts]]）"
+            elif st_code == "opt_out":
+                fstate, fstatus = "monitor_only", "仅监控"
+                fwhy = "仅监控，未接入调度（需先在组内页接入调度并登记为常驻 [[hosts]] 才能入池）"
+            else:
+                fstate, fstatus = "no_account", "仅监控"
+                fwhy = "仅监控，未接入调度（持有人未开通看板账号；如需入池须先在 hosts.toml 登记为常驻 [[hosts]]）"
+            fleet_out.append({
+                "id": sid,
+                "label": s.get("label") or sid,
+                "holder": str(s.get("holder") or ""),
+                "pool": str(s.get("pool") or ""),
+                "state": fstate,
+                "status": fstatus,
+                "why": fwhy,
+                "can_manage": bool(ms.get("can_toggle")),
+            })
+    return {"pools": pools_out, "hosts": hosts_out, "fleet_servers": fleet_out, "users": users_out, "error": pool_error}
 
 
 # ---------- 权限裁剪与命令行状态排版 ----------

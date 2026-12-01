@@ -4113,16 +4113,21 @@ ta("overview", "#241 补齐 4 处前端实用入口：Colab 引导、本地工�
   ok(!page(E3, "#/").includes("添加外部主机"), "只读用户空态不应显示添加外部主机");
 });
 
-ta("overview", "共有型算力池管理员 GUI 新建/编辑/删除与公网/普通用户权限隔离（#240）", async () => {
+ta("overview", "共有型算力池管理员 GUI 新建/编辑/删除与公网/普通用户权限隔离（#240、#330）", async () => {
   const OPTS = {
-    pools: [{id: "shared", host_id: "pool", label: "共有算力池", hosts: ["srv-a"], members: ["amy", "bob"], exclusive: false, worker_home: "/data/me/labmon", pending: 1, placed: 1},
-            {id: "otherp", host_id: "pool:otherp", label: "另一个池", hosts: ["srv-busy"], members: ["bob"], exclusive: true, worker_home: "/data/me/labmon", pending: 0, placed: 0}],
+    pools: [{id: "shared", host_id: "pool", label: "共有算力池", hosts: ["srv-a"], members: ["amy", "bob"], exclusive: false, worker_home: "/data/me/labmon", user_root_prefix: "/data/{user}", pending: 1, placed: 1},
+            {id: "otherp", host_id: "pool:otherp", label: "另一个池", hosts: ["srv-busy"], members: ["bob"], exclusive: true, worker_home: "/data/me/labmon", user_root_prefix: null, pending: 0, placed: 0}],
     hosts: [
       {id: "srv-a", label: "srv-a（A6000）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "shared", pool_label: "共有算力池"},
       {id: "srv-c", label: "srv-c（同域空闲）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null},
       {id: "srv-busy", label: "srv-busy（他池）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "otherp", pool_label: "另一个池"},
       {id: "srv-diff", label: "srv-diff（异域）", worker_home: "/data/other/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null},
       {id: "srv-ind", label: "srv-ind（独立）", worker_home: "~/.local/work/labmon", returned: false, standalone: true, borrow: false, share_host: true, eligible: false, why: "独立主机不共享集群 worker_home，不可入池", pool_id: null, pool_label: null},
+    ],
+    fleet_servers: [
+      {id: "srv-d", label: "srv-d", holder: "OWNER", pool: "pool-public", state: "monitor_only", status: "仅监控", why: "仅监控，未接入调度（需先在组内页接入调度并登记为常驻 [[hosts]] 才能入池）", can_manage: true},
+      {id: "srv-e", label: "srv-e", holder: "PERSON2", pool: "pool-public", state: "borrowed", status: "借用中", why: "借用中，不可入池（共有算力池仅支持常驻 [[hosts]]，与借卡解耦）", can_manage: false},
+      {id: "srv-off", label: "srv-off", holder: "PERSON3", pool: "pool-priv", state: "off", status: "已关机", why: "已关机，暂不可入池（需先在组内页开机并登记为常驻 [[hosts]]）", can_manage: false},
     ],
     users: [{name: "amy", fleet_person: "OWNER"}, {name: "bob", fleet_person: "PERSON3"}],
     error: null,
@@ -4179,19 +4184,31 @@ ta("overview", "共有型算力池管理员 GUI 新建/编辑/删除与公网/�
   has(drwNew, '<footer class="dft">');
   has(drwNew, "已归属「另一个池」"); has(drwNew, "独立主机不共享集群 worker_home");
   has(drwNew, "管理员默认有权使用所有算力池"); has(drwNew, "全部普通用户");
-  // 勾选 srv-c 后，异域 srv-diff 自动标灰并显示 worker_home 不同原因
+  // #330：明确区分 worker_home 与 user_root_prefix，分节展示其他组内服务器与去组内页引导
+  ok(!drwNew.includes("已锁定共享目录"), "不应再出现易混淆的「已锁定共享目录」文案");
+  has(drwNew, "池内调度元数据目录"); has(drwNew, "user_root_prefix"); has(drwNew, "{user}"); has(drwNew, "{person}");
+  has(drwNew, "可选调度主机"); has(drwNew, "其他组内服务器（暂不可直接入池 · 3 台）");
+  has(drwNew, "仅监控，未接入调度"); has(drwNew, "借用中，不可入池"); has(drwNew, "已关机，暂不可入池");
+  has(drwNew, 'href="#/fleet/srv/srv-d"'); has(drwNew, 'href="#/fleet"');
+  has(drwNew, "检测到多个不同");
+  // 勾选 srv-c 后，异域 srv-diff 自动标灰并显示 worker_home 不同原因；测试 user_root_prefix 校验与保存
   run(A, `poolInput({dataset: {plf: "id"}, value: "gpu2"}, "change");
     poolInput({dataset: {plf: "label"}, value: "GPU 池 2"}, "change");
+    poolInput({dataset: {plf: "user_root_prefix"}, value: "relative/path"}, "change");
     poolInput({dataset: {plf: "host", v: "srv-c"}, checked: true}, "change");
     poolInput({dataset: {plf: "member", v: "amy"}, checked: true}, "change");
     poolAct("mode", {v: "0"});`);
+  has(el(A, "drwp").innerHTML, "成员项目目录围栏须为绝对路径", "相对路径 user_root_prefix 应被前端校验拦截");
+  run(A, `poolInput({dataset: {plf: "user_root_prefix"}, value: "/root/data1/{user}"}, "change");`);
   const afterPick = el(A, "drwp").innerHTML;
-  clean(afterPick, "#240 选机后异域主机标灰");
-  has(afterPick, "worker_home 不同"); has(afterPick, "已锁定共享目录");
+  clean(afterPick, "#240/#330 选机后异域主机标灰");
+  has(afterPick, "worker_home 不同"); has(afterPick, "池调度目录");
+  ok(!afterPick.includes("已锁定共享目录"), "选机后也不应出现「已锁定共享目录」");
   await run(A, `poolAct("save", {})`);
   const saved = run(A, "POSTED[0]");
   ok(saved && saved[0] === "api/pools/save" && saved[1].id === "gpu2" && saved[1].create === true && saved[1].exclusive === false
-     && saved[1].hosts[0] === "srv-c" && saved[1].members[0] === "amy", "保存载荷不对：" + JSON.stringify(saved));
+     && saved[1].hosts[0] === "srv-c" && saved[1].members[0] === "amy" && saved[1].user_root_prefix === "/root/data1/{user}",
+     "保存载荷不对：" + JSON.stringify(saved));
 
   // 编辑态：ID 只读，删除走 popConfirm，有活跃清单时默认禁用确认、勾强制删除后提交 api/pools/remove
   page(A, "#/pool/edit/shared");
@@ -4216,11 +4233,14 @@ ta("overview", "共有型算力池管理员 GUI 新建/编辑/删除与公网/�
   const removed = run(A, "POSTED[1]");
   ok(removed && removed[0] === "api/pools/remove" && removed[1].id === "shared" && removed[1].force === true, "删除载荷不对：" + JSON.stringify(removed));
 
-  // 5. 恶意字符串在候选主机名、worker_home、成员名中全部转义
+  // 5. 恶意字符串在候选主机名、worker_home、成员名、user_root_prefix 与 fleet_servers 中全部转义
   const EVIL_OPTS = JSON.parse(JSON.stringify(OPTS));
   EVIL_OPTS.hosts[1].label = "机" + BAD;
   EVIL_OPTS.hosts[3].worker_home = "/d/" + BAD;
   EVIL_OPTS.users[0].fleet_person = "人" + BAD;
+  EVIL_OPTS.fleet_servers[0].label = "组" + BAD;
+  EVIL_OPTS.fleet_servers[0].holder = "持" + BAD;
+  EVIL_OPTS.fleet_servers[0].why = "因" + BAD;
   const AE = accCtx(OVE, ADMIN_ME);
   AE.fetch = () => Promise.resolve({ok: true, json: async () => EVIL_OPTS});
   page(AE, "#/pool/new");

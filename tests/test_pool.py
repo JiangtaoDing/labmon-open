@@ -1175,9 +1175,107 @@ pool = "P"
         self.assertFalse(by_id["ret1"]["eligible"])
         self.assertFalse(by_id["swp1"]["eligible"])
         self.assertNotIn("fsrv1", by_id)
+        # #330：未接入 [[hosts]] 的 [[fleet.servers]] 应出现在 fleet_servers 列表
+        fs_by_id = {f["id"]: f for f in data["fleet_servers"]}
+        self.assertIn("fsrv1", fs_by_id)
+        self.assertEqual(fs_by_id["fsrv1"]["holder"], "AA")
+        self.assertEqual(fs_by_id["fsrv1"]["pool"], "P")
+        self.assertEqual(fs_by_id["fsrv1"]["state"], "member_auto")
+        self.assertIn("尚未登记为常驻 [[hosts]]", fs_by_id["fsrv1"]["why"])
         unames = [u["name"] for u in data["users"]]
         self.assertIn("alice", unames)
         self.assertNotIn("boss", unames)
+
+    def test_multiuser_user_root_prefix_and_fleet_servers_visibility(self):
+        """#330：save_pool 读写/清除 user_root_prefix、异域报错清晰指引、manage_data 返回未入池组内服务器及原因并去重已入 [[hosts]] 机器。"""
+        # 1. save_pool 支持新建/保留/修改/清除 user_root_prefix，拦截非法路径
+        res = CF.save_pool("a100", label="多用户池", hosts=["h1", "h2"], members=["alice"],
+                           exclusive=True, user_root_prefix="/root/data1/{user}", create=True, by="boss")
+        self.assertEqual(res["pool"]["user_root_prefix"], "/root/data1/{user}")
+        # 未传 user_root_prefix 时保持原值
+        res_keep = CF.save_pool("a100", label="多用户池2", hosts=["h1", "h2"], members=["alice"],
+                                exclusive=True, create=False, by="boss")
+        self.assertEqual(res_keep["pool"]["user_root_prefix"], "/root/data1/{user}")
+        # 改为 {person} 占位符
+        res_p = CF.save_pool("a100", label="多用户池2", hosts=["h1", "h2"], members=["alice"],
+                             exclusive=True, user_root_prefix="/root/data1/{person}", create=False, by="boss")
+        self.assertEqual(res_p["pool"]["user_root_prefix"], "/root/data1/{person}")
+        # 传空字符串清除
+        res_clr = CF.save_pool("a100", label="多用户池2", hosts=["h1", "h2"], members=["alice"],
+                               exclusive=True, user_root_prefix="", create=False, by="boss")
+        self.assertIsNone(res_clr["pool"]["user_root_prefix"])
+        # 非法相对路径 / .. 拦截
+        for bad_urp in ("relative/dir", "/root/../etc", "/root/a\nb"):
+            with self.assertRaises(CF.ConfigError):
+                CF.save_pool("a100", label="多用户池2", hosts=["h1", "h2"], members=["alice"],
+                             exclusive=True, user_root_prefix=bad_urp, create=False, by="boss")
+
+        # 2. 不同 worker_home 报错应明确区分调度元数据目录并提示如何统一
+        with self.assertRaises(CF.ConfigError) as cm:
+            CF.save_pool("a100", label="多用户池2", hosts=["h1", "h3"], members=["alice"], create=False, by="boss")
+        self.assertIn("调度元数据目录", str(cm.exception))
+        self.assertIn("user_root_prefix", str(cm.exception))
+        self.assertIn("重启对应 worker", str(cm.exception))
+
+        # 3. manage_data 返回 pools[].user_root_prefix 与各类未接入 [[hosts]] 的 [[fleet.servers]]，并去重已入 [[hosts]] 项
+        CF.save_pool("a100", label="多用户池2", hosts=["h1"], members=["alice"],
+                     exclusive=True, user_root_prefix="/root/data1/{user}", create=False, by="boss")
+        extra_fleet = """
+[[fleet.servers]]
+id = "fsrv_hosted"
+holder = "AA"
+ssh = "root@10.0.0.1"
+pool = "P"
+
+[[fleet.servers]]
+id = "fsrv_optout"
+holder = "AA"
+ssh = "root@10.0.0.10"
+port = 15002
+pool = "P"
+manage = false
+
+[[fleet.servers]]
+id = "fsrv_borrow"
+holder = "BB"
+ssh = "root@10.0.0.11"
+port = 15003
+pool = "P"
+borrow_since = "2026-11-30 10:00"
+
+[[fleet.servers]]
+id = "fsrv_off"
+holder = "CC"
+ssh = "root@10.0.0.12"
+port = 15004
+pool = "P2"
+
+[[fleet.servers]]
+id = "fsrv_noacct"
+holder = "DD"
+ssh = "root@10.0.0.13"
+port = 15005
+pool = "P2"
+"""
+        (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + extra_fleet)
+        from labmon import fleet as F
+        with mock.patch.object(F, "off_servers", return_value={"fsrv_off": {"since": 1700000000}}):
+            data = P.manage_data({"regs": [], "pool": {"lists": {}}})
+        p_a100 = next(x for x in data["pools"] if x["id"] == "a100")
+        self.assertEqual(p_a100["user_root_prefix"], "/root/data1/{user}")
+        fs_map = {x["id"]: x for x in data["fleet_servers"]}
+        # fsrv_hosted 与 [[hosts]] h1 的 ssh+port 相同，应被 member_manage_state(hosted=True) 去重
+        self.assertNotIn("fsrv_hosted", fs_map)
+        self.assertEqual(fs_map["fsrv1"]["state"], "member_auto")
+        self.assertIn("仅本人调度", fs_map["fsrv1"]["status"])
+        self.assertEqual(fs_map["fsrv_optout"]["state"], "monitor_only")
+        self.assertIn("仅监控", fs_map["fsrv_optout"]["why"])
+        self.assertEqual(fs_map["fsrv_borrow"]["state"], "borrowed")
+        self.assertIn("借用中，不可入池", fs_map["fsrv_borrow"]["why"])
+        self.assertEqual(fs_map["fsrv_off"]["state"], "off")
+        self.assertIn("已关机", fs_map["fsrv_off"]["why"])
+        self.assertEqual(fs_map["fsrv_noacct"]["state"], "no_account")
+        self.assertIn("未开通看板账号", fs_map["fsrv_noacct"]["why"])
 
     def test_http_routes_security_lan_user_standby(self):
         """HTTP 接口安全红线：内网管理员读写正常并唤醒采集；普通用户 403；公网（含开启 public_ops 管理员）一律 404；备用机写操作 409。"""
@@ -1217,14 +1315,17 @@ pool = "P"
             st, data = call(lan_base, "GET", "/api/pools/options", admin_tok)
             self.assertEqual(st, 200, data)
             self.assertTrue(any(h["id"] == "h1" for h in data["hosts"]))
+            self.assertTrue(any(f["id"] == "fsrv1" for f in data["fleet_servers"]))
             self.assertTrue(any(u["name"] == "alice" for u in data["users"]))
 
             srv.overview.wake.clear()
             st, out = call(lan_base, "POST", "/api/pools/save", admin_tok,
-                           {"id": "a100", "label": "A100 池", "hosts": ["h1", "h2"], "members": ["alice"], "exclusive": True, "create": True})
+                           {"id": "a100", "label": "A100 池", "hosts": ["h1", "h2"], "members": ["alice"],
+                            "exclusive": True, "user_root_prefix": "/root/data1/{user}", "create": True})
             self.assertEqual(st, 200, out)
             self.assertTrue(srv.overview.wake.is_set())
             self.assertIn("a100", CF.pools())
+            self.assertEqual(CF.pools()["a100"]["user_root_prefix"], "/root/data1/{user}")
 
             # 2. 普通用户一律 403
             for method, path, body in (

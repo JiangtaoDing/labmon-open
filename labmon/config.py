@@ -929,6 +929,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
 
 POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove"})
+_UNSET = object()
 
 
 def _check_pools_toml(text: str) -> dict:
@@ -952,10 +953,11 @@ def _last_pool_end(lines: list[str]) -> int:
 
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
-              exclusive: bool = True, create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
-    """管理员新建或编辑共有型算力池 [pools.<id>]（#240，唯一落盘入口）：
+              exclusive: bool = True, user_root_prefix=_UNSET, create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
+    """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330，唯一落盘入口）：
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
-    单机单池互斥、禁独立机/借用机/本机入池）并校验显式成员账号存在；编辑已有池且仍有未完成清单时禁止切换到另一共享域。返回 {"pool", "changed", "msg"}。"""
+    单机单池互斥、禁独立机/借用机/本机入池、可选 user_root_prefix 路径校验）并校验显式成员账号存在；
+    编辑已有池且仍有未完成清单时禁止切换到另一共享域。返回 {"pool", "changed", "msg"}。"""
     from .users import account as _account
     pid = str(pid or "").strip()
     if not POOL_ID_RE.fullmatch(pid):
@@ -983,6 +985,14 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
             raise ConfigError(f"池成员账号不存在：{'、'.join(missing)}（请先在「组内服务器 → 人员」开通账号）")
     if not isinstance(exclusive, bool):
         raise ConfigError("提交模式 exclusive 要是布尔值")
+    norm_urp = _UNSET
+    if user_root_prefix is not _UNSET:
+        if user_root_prefix is None:
+            norm_urp = None
+        elif isinstance(user_root_prefix, str):
+            norm_urp = user_root_prefix.strip() or None
+        else:
+            raise ConfigError("成员项目目录围栏 user_root_prefix 要是字符串")
     p = hosts_file()
     raw = _read_toml(p) if p.exists() else {}
     raw_pools = raw.get("pools")
@@ -1004,6 +1014,8 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
     kv = {"label": label, "hosts": norm_hosts, "members": norm_members, "exclusive": exclusive}
+    if norm_urp is not _UNSET:
+        kv["user_root_prefix"] = norm_urp
     if create:
         if any(re.match(r"\s*%s\s*=" % re.escape(pid), l) for s, end, _ in _blocks(lines, "[pools]") for l in lines[s + 1:end]):
             raise ConfigError(f"{p} 里 [pools] 已含 {pid} 内联定义，请先清理或改写成 [pools.{pid}] 段")
@@ -1168,7 +1180,11 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         uniq_homes = set(homes.values())
         if len(uniq_homes) > 1:
             detail = "；".join(f"{hid}={host_by[hid]['worker_home']}" for hid in hids)
-            raise ConfigError(f"{hf} 的 [pools.{pid}] 主机必须共用同一个 worker_home（当前：{detail}）")
+            raise ConfigError(
+                f"{hf} 的 [pools.{pid}] 主机必须共用同一个 worker_home 调度元数据目录（当前：{detail}）；"
+                "如需合并入同一算力池，请将相关主机在 hosts.toml 中的 worker_home 统一设为多用户公共路径"
+                "（如 /root/data1/labmon）并重启对应 worker（各成员项目代码与数据目录由 user_root_prefix 各自隔离）"
+            )
         wh = host_by[hids[0]]["worker_home"]
         raw_m = sec.get("members", [])
         if not isinstance(raw_m, list) or not all(isinstance(x, str) and x.strip() for x in raw_m):

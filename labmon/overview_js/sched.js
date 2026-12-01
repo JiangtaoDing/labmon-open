@@ -276,6 +276,7 @@ function poolFillForm(st, p) {
     id: p ? p.id : "",
     label: p ? (p.label || "") : "",
     exclusive: p ? p.exclusive !== false : true,
+    user_root_prefix: p ? (p.user_root_prefix || "") : "",
     hosts: new Set(hs),
     members: new Set(all ? [] : mems),
     allMembers: all,
@@ -311,6 +312,10 @@ function poolValidation(st) {
     if ((st.opts?.hosts || []).some(h => h.id === pid)) return `池 ID 不能与主机 ${pid} 重名`;
   }
   if (f.label.trim().length > 40) return "显示名称最多 40 个字";
+  const urp = (f.user_root_prefix || "").trim();
+  if (urp && (!urp.startsWith("/") || urp.split("/").includes("..") || /[\r\n\0]/.test(urp))) {
+    return "成员项目目录围栏须为绝对路径，且不能含 .. 或换行";
+  }
   if (!f.hosts.size) return "至少选择一台同 worker_home 的常驻集群主机";
   return "";
 }
@@ -345,13 +350,20 @@ function poolDrawer(id) {
       <div class="sm mut" style="margin-top:5px">${f.exclusive
         ? "推荐：禁止对池内单台主机直接 <code>worker add</code>，所有任务统一经池入口公平调度。"
         : "开放：既可经池入口提交，也允许有权限的用户直投池内单台主机。"}</div>
+    </div>
+    <div style="margin-top:10px">
+      <label>成员项目目录围栏 <code>user_root_prefix</code>（可选）
+        <input class="ain" data-plf="user_root_prefix" value="${esc(f.user_root_prefix)}" placeholder="如 /root/data1/{user} 或 /root/data1/{person}（留空不限制）" autocomplete="off"${dis}>
+      </label>
+      <div class="sm mut" style="margin-top:5px">仅约束普通用户经本池提交的清单目录前缀（管理员不受限），与池调度目录 <code>worker_home</code> 互不锁死；支持 <code>{user}</code>（账号名）与 <code>{person}</code>（组内人员名）按用户各自隔离。</div>
     </div>`;
 
-  // 池内主机复选列表：按已选主机自动锁定 worker_home，异域或已归属他池主机自动标灰说明原因；
+  // 池内主机复选列表：按已选主机自动约束同域 worker_home，异域或已归属他池主机自动标灰说明原因；
   // 编辑已有池且仍有未完成清单时，保持锁定原池共享域（与后端 save_pool 一致，防误切域丢待放清单）
   const pendingN = curPool?.pending || 0, placedN = curPool?.placed || 0, hasAct = pendingN > 0 || placedN > 0;
   const lockedHome = !isNew && hasAct && curPool?.worker_home ? curPool.worker_home : null;
   const allHosts = st.opts?.hosts || [];
+  const fleetSrvs = st.opts?.fleet_servers || [];
   let targetHome = lockedHome;
   if (!targetHome) for (const h of allHosts) if (f.hosts.has(h.id) && h.worker_home) { targetHome = h.worker_home; break; }
   const hostState = h => {
@@ -372,13 +384,37 @@ function poolDrawer(id) {
       <span class="pl-m"><span class="pl-t"><b>${esc(h.label || h.id)}</b><code class="sm">${esc(h.id)}</code><span class="chip">${esc(h.worker_home || "—")}</span></span>
       ${s.why ? `<span class="sm mut">${esc(s.why)}</span>` : ""}</span></label>`;
   }).join("");
+  const multiHomes = new Set(allHosts.filter(h => h.eligible && h.worker_home).map(h => h.worker_home)).size > 1;
+  const multiHomeTip = multiHomes
+    ? `<div class="sm mut" style="margin-top:6px">检测到多个不同 <code>worker_home</code> 的候选主机；如需合并入同一算力池，请在 <code>hosts.toml</code> 中将相关主机的 <code>worker_home</code> 统一设为多用户公共路径（如 <code>/root/data1/labmon</code>）并重启对应 worker。</div>` : "";
+  const fleetBadge = fs => fs.state === "off" ? `<span class="badge b-mute">${esc(fs.status)}</span>`
+    : fs.state === "borrowed" ? `<span class="badge b-warn">${esc(fs.status)}</span>`
+    : fs.state === "member_auto" ? `<span class="badge b-ok">${esc(fs.status)}</span>`
+    : `<span class="badge b-mute">${esc(fs.status || "仅监控")}</span>`;
+  const fleetRows = fleetSrvs.map(fs => {
+    const h = DH.srv(fs.id);
+    return `<div class="pl-row mut">
+      <span class="pl-m"><span class="pl-t"><b>${esc(fs.label || fs.id)}</b><code class="sm">${esc(fs.id)}</code>${fleetBadge(fs)}${fs.holder ? `<span class="sm mut">${esc(fs.holder)}</span>` : ""}${fs.pool ? `<span class="chip">${esc(fs.pool)}</span>` : ""}</span>
+      <span class="sm mut">${esc(fs.why || "暂不可直接入池")}</span></span>
+      <a class="btn mini-btn" href="${esc(h)}" data-drw="${esc(h)}">去组内页</a></div>`;
+  }).join("");
+  const fleetSec = fleetSrvs.length
+    ? `<div class="sub" style="margin-top:12px;display:flex;align-items:center;gap:8px"><span>其他组内服务器（暂不可直接入池 · ${fleetSrvs.length} 台）</span><span class="sp"></span><a class="btn mini-btn" href="#/fleet">打开组内页</a></div>
+       <div class="pl-list">${fleetRows}</div>` : "";
   const removedHosts = !isNew ? [...st.origHosts].filter(x => !f.hosts.has(x)) : [];
+  const homeIntro = `<div class="sm mut" style="margin-bottom:6px">池内调度元数据目录 <code>worker_home</code>（同池主机须共用；建议设为多用户公共路径如 <code>/root/data1/labmon</code>，各成员项目代码与数据目录由上方 <code>user_root_prefix</code> 按用户各自隔离）。</div>`;
   const hostsBody = st.loading ? `<div class="empty">正在读取主机清单…</div>`
     : st.optsErr ? `<div class="rn-err">${esc(st.optsErr)}</div>`
     : !can ? `<div class="empty">${POOL_LAN_TIP}</div>`
-    : (hostRows ? `<div class="pl-list">${hostRows}</div>` : `<div class="empty">主机清单里还没有可加入算力池的常驻集群主机。</div>`)
-      + (removedHosts.length ? `<div class="rn-state">已取消勾选 ${esc(removedHosts.join("、"))}：移出主机不会中断在跑任务，该主机上待跑的本池清单将在下一轮自动撤离到池内其他健康主机。</div>` : "");
-  const hostsExtra = targetHome ? `<span class="sm mut">已锁定共享目录 <code>${esc(targetHome)}</code></span>` : `<span class="sm mut">同池主机须共用同一 worker_home</span>`;
+    : homeIntro
+      + (fleetSrvs.length ? `<div class="sub" style="margin-top:4px">可选调度主机（<code>[[hosts]]</code>）</div>` : "")
+      + (hostRows ? `<div class="pl-list">${hostRows}</div>` : `<div class="empty">主机清单里还没有可加入算力池的常驻集群主机。</div>`)
+      + multiHomeTip
+      + (removedHosts.length ? `<div class="rn-state">已取消勾选 ${esc(removedHosts.join("、"))}：移出主机不会中断在跑任务，该主机上待跑的本池清单将在下一轮自动撤离到池内其他健康主机。</div>` : "")
+      + fleetSec;
+  const hostsExtra = targetHome
+    ? `<span class="sm mut">池调度目录 <code>worker_home</code>：<code>${esc(targetHome)}</code></span>`
+    : `<span class="sm mut">同池主机须共用同一 <code>worker_home</code></span>`;
 
   // 池成员复选列表：管理员默认有权，此处配置普通用户或 *
   const users = st.opts?.users || [];
@@ -426,7 +462,7 @@ function poolInput(t, how) {
   if (!PM || !canPoolManage()) return;
   const k = t.dataset.plf, f = PM.form;
   PM.err = null;
-  if (k === "id" || k === "label") {
+  if (k === "id" || k === "label" || k === "user_root_prefix") {
     f[k] = t.value; PM.dirty = true;
     if (how === "input") {
       PENDING = true;
@@ -475,6 +511,7 @@ async function poolAct(act, d) {
         hosts: [...f.hosts],
         members: f.allMembers ? ["*"] : [...f.members],
         exclusive: !!f.exclusive,
+        user_root_prefix: f.user_root_prefix.trim() || null,
         create: st.isNew,
       };
       const r = await postJSON("api/pools/save", payload);
