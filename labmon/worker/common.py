@@ -202,6 +202,12 @@ IDLE_CORES = 0.2         # 不用卡、平均不到这么多核的任务（如�
 VOID_KEEP_S = 86400      # 作废记录在状态里留这么久（看板据此告诉实验会话）
 
 
+KILL_GRACE_S = 10        # 受控人工终止（#340）：SIGTERM 后宽限秒数，超时仍存活再升级 SIGKILL
+
+
+KILL_EXPIRE_S = 300      # 受控人工终止请求文件（kills.json）未消费条目的过期清理秒数
+
+
 HIST_N = 5               # 估计值看同类任务最近几次
 
 
@@ -515,6 +521,7 @@ class Paths:
         self.events = os.path.join(self.dir, "events.jsonl")      # 放行、跑完、中断、闸门、临时指令等结构化事件
         self.limits = os.path.join(self.dir, "limits.json")       # {"tags": {"heavy": 2}}
         self.overrides = os.path.join(self.dir, "overrides.json")  # 临时指令：pause / focus / drain / deadline / guest
+        self.kills = os.path.join(self.dir, "kills.json")          # 受控单任务终止请求队列（#340，经 flock 互斥读写）
         self.eta = os.path.join(self.dir, "eta.json")              # 看板写来的运行中任务预计结束（按日志进度算的），推演用
         self.sched = os.path.join(self.dir, "sched.json")          # 看板写来的调度设置（用户级主机清单的 [sched]）：policy 读
         self.returned = os.path.join(self.dir, "returned.json")    # 看板写来的已归还主机（含平台上关了机的自用主机）：peers 读，offers 不让它们挡

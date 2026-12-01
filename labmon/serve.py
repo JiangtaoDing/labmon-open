@@ -694,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
             if size < 0 or size > EP.COLAB_MAX_BYTES:
                 self._json(400 if size < 0 else 413, {"error": "个人 Colab 状态请求体长度无效或超过 8 KiB 上限"})
                 return False
-        if path in ("/api/queue/add", "/api/queue/rm", "/api/queue/move", "/api/queue/par", "/api/queue/new") and self.command == "POST":
+        if path in ("/api/queue/add", "/api/queue/rm", "/api/queue/move", "/api/queue/par", "/api/queue/new", "/api/queue/kill") and self.command == "POST":
             try:
                 size = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -1525,6 +1525,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.board.overview.wake.set()
                 log(f"队列 API（{who.name}）：new {s('project')} {res.get('host')}:{res.get('jobs')} par={res.get('par')}")
                 return self._json(200, res)
+            if act == "queue/kill":
+                res = QCTL.kill_job(
+                    who, s("project").strip(), s("host").strip(), s("job").strip(),
+                    requeue=bool(body.get("requeue")),
+                    root=s("root").strip() or None,
+                    snap=snapshot(),
+                )
+                self.board.overview.wake.set()
+                log(f"队列 API（{who.name}）：kill {s('project')} {res.get('host')}:{res.get('job')} pid={res.get('pid')} requeue={bool(res.get('requeue'))}")
+                return self._json(200, res)
             r = self._cli(act, body, who)
             if r is not None:
                 return self._json(*r)
@@ -2309,7 +2319,7 @@ ROUTES = [
     _R("POST", r"/api/worker/(stop|limit)", "admin", admin=True),
     _R("POST", r"/api/worker/(add|rm|status|fit|clean|reset-hist)", "project", own="worker"),
     _R("GET", r"/api/queue/ls", "read", own="queue"),                  # 受控队列查询（#304）：普通用户仅看本人项目与可用主机/池
-    _R("POST", r"/api/queue/(add|rm|move|par|new)", "project", own="queue"),   # 受控队列增删挪行、调并行度与新建登记（#304、#336）：严格权限隔离、路径围栏与 flock 原子写
+    _R("POST", r"/api/queue/(add|rm|move|par|new|kill)", "project", own="queue"),   # 受控队列增删挪行、调并行度、新建登记与终止任务（#304、#336、#340）：严格权限隔离、路径围栏与 flock 原子写
     _R("POST", r"/api/hosts/external", "project", own="ext_host"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
     _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host"),

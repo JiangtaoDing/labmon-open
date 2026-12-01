@@ -14,7 +14,7 @@ description: 本机所有科研项目在实验室 GPU 服务器上跑实验的�
 - **先核对持久盘挂载**：共享盘（如 `/data`）按主机清单的 `data_root` 和 `shared` 使用；容器本地盘重启/续租时重置。项目文件放 `projects/<项目>/`；`envs/`、`datasets/`、`weights/` 共享且只读引用、不另存副本。文件放置规范见 [lists.md](lists.md)「文件放哪」。
 - **不扫盘**：禁止跑 du、find 遍历共享盘（抢 NFS IO）。用量统一用 `labmon disk` 查看。
 - **ssh 不轮询与打包传输**：严禁定时 ssh 查状态；短时间频繁新建连接会被限流约 10 分钟。多文件一条连接 tar：上传 `tar czf - 文件… | ssh … "tar xzf - -C 目标"`，取回 `ssh … 'cd 目录 && tar cf - 文件' | tar xf -`。经 ssh 起后台进程：先 `cd`，再单独执行 `setsid nohup … > /dev/null 2>&1 < /dev/null &`。
-- **不自己 kill 正在跑的任务**：会记成失败；停法见「暂停与让路」。
+- **禁止自己 SSH kill 正在跑的任务**：手动 SSH kill 容易漏杀 DataLoader/多卡子进程、误杀他人进程或保活，且缺审计与规范记账；确需中止卡死或跑偏的运行中任务时，一律改用 `labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]`（详见「暂停与让路」）。
 - **不绕过 labmon 调度与 CPU 记账**：严禁因排队或资源紧张绕过 labmon 直接 ssh/后台起训练或计算进程，也严禁把耗核任务的清单写成 `cpus=0` 逃避 CPU 记账（`cpus=0` 仅限几乎不占核的轻量监督/等待脚本）；带 GPU 的主机会自动为 GPU 预留保底 CPU 核并将纯 CPU 任务自动封顶、降优先级，遇排队异常用 `labmon report` 上报。
 - **GPU 保活不碰**：由 worker 与看板管理，严禁自行 `ka.sh start / stop` 或 kill 保活进程。
 - **租期、续租、借卡、权重与优先由用户定**：续租由用户在看板操作或经管理员配置的两段式自动续租完成（验证码始终由人工输入）；实验会话不碰平台、不自行借卡、不改 `[sched]`。预备续租期间该主机暂停接新任务，续租完成解除预备后 `labmon wait` 会收到 `renew_ready:` 通知恢复排任务。
@@ -94,6 +94,7 @@ description: 本机所有科研项目在实验室 GPU 服务器上跑实验的�
 ### 暂停与让路
 
 - 临时让路：`labmon pause <项目> [--until …] [--host …]`（`--now` 按登记的停法停下，重新排队不记失败；缺省停法等当前任务跑完，要马上停需先 `worker add … --stop term` 登记）。恢复用 `labmon resume <项目>`。
+- 中止单个卡死/跑偏的运行中任务：`labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]`（由 worker 核对实例 PID 与启动时刻后向整棵进程组先发 `SIGTERM`、宽限 10 秒未退再发 `SIGKILL`，绝不碰他人任务或 GPU 保活；默认记为「人工终止」写 `.failed` 避免死循环重拉，加 `--requeue` 按作废重排、不写 `.failed`）。**禁止自行 SSH `kill` / `pkill`。**
 - 整条队列停：在状态目录建 `paused` 文件（写入原因），删掉即恢复。
 - 任务间等待外部条件：在清单中使用规范命名的占位任务（见 [lists.md](lists.md)「占位任务」）。
 

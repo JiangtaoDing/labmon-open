@@ -33,6 +33,7 @@
     labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行
     labmon queue par <host|pool> <jobs> <N> [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
     labmon queue new <host|pool> <jobs> [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
+    labmon queue kill <host|pool> <job> [--project P] [--requeue] [--root R] [--json]  受控终止单个运行中任务（进程组优雅 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）
     labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
     labmon project init <主机> [项目名]                     按共享盘目录规范建目录（给了项目名连 projects/<项目名>/ 一起建），列出可共用的环境与数据集
@@ -832,8 +833,8 @@ def _queue_project(pid: str | None, cfg: str | None) -> str | None:
 
 
 def cmd_queue(argv: list[str]) -> int:
-    """受控队列操作命令行（#304、#336）：labmon queue ls|add|rm|move|par|new，经看板 /api/queue/* 原子校验与读写 .txt/.env。"""
-    ap = argparse.ArgumentParser(prog="labmon queue", description="受控队列查看、追加、移除、跨清单挪行、调并行数与新建登记（#304、#336）")
+    """受控队列操作命令行（#304、#336、#340）：labmon queue ls|add|rm|move|par|new|kill，经看板 /api/queue/* 原子校验与读写/受控终止。"""
+    ap = argparse.ArgumentParser(prog="labmon queue", description="受控队列查看、追加、移除、跨清单挪行、调并行数、新建登记与终止运行中任务（#304、#336、#340）")
     sub = ap.add_subparsers(dest="sub", required=True)
 
     p_ls = sub.add_parser("ls", help="查看项目已登记队列与任务行状态")
@@ -894,6 +895,15 @@ def cmd_queue(argv: list[str]) -> int:
     p_new.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_new.add_argument("--stop", choices=["boundary", "term"], help="登记时的停止策略（缺省 boundary）")
     p_new.add_argument("--json", action="store_true", help="输出原始 JSON")
+
+    p_kill = sub.add_parser("kill", help="受控终止单个运行中任务（进程组 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）")
+    p_kill.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
+    p_kill.add_argument("job", help="要终止的运行中任务名")
+    p_kill.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
+    p_kill.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
+    p_kill.add_argument("--requeue", action="store_true", help="按作废重排（不写 .failed，腾出槽位后重新排队）")
+    p_kill.add_argument("--root", help="清单所在目录（同主机/池多条目录跑同名任务时消歧）")
+    p_kill.add_argument("--json", action="store_true", help="输出原始 JSON")
 
     a = ap.parse_args(argv)
     pid = _queue_project(a.project, a.config)
@@ -985,6 +995,21 @@ def cmd_queue(argv: list[str]) -> int:
             **({"stop": a.stop} if a.stop else {}),
         }
         r = _call("POST", "/api/queue/new", body)
+        if isinstance(r, int):
+            return r
+        if a.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(r.get("out") or "")
+        return 0
+
+    if a.sub == "kill":
+        body = {
+            "project": pid, "host": a.host, "job": a.job,
+            **({"requeue": True} if a.requeue else {}),
+            **({"root": a.root} if a.root else {}),
+        }
+        r = _call("POST", "/api/queue/kill", body)
         if isinstance(r, int):
             return r
         if a.json:

@@ -22,6 +22,7 @@ labmon queue par <主机|pool> <清单> <N> [--project <id>] [--root <目录>]  
 labmon queue add <主机|pool> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
 labmon queue rm <主机|pool> <清单> --project <id> --job <任务名>      # 受控原子移除未跑任务行（禁止删除运行中任务）
 labmon queue move --project <id> --from <主机|pool>:<清单> --to <主机|pool>:<清单> --job <任务名> [--before <任务名>]  # 同项目跨清单安全挪行
+labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]  # 受控终止单个运行中任务（进程组 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排，禁止自行 SSH kill）
 ```
 
 - 统一使用 labmon worker 管理队列，不自建旧式脚本。

@@ -279,6 +279,21 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         j["stopping"] = True
         self.event("stop", "暂停：按 %s 停下 %s" % (mode, j["name"]), name=j["name"], project=j.get("project"))
 
+    def send_signal(self, j, sig):
+        """向运行中任务发信号（清单任务发给整个会话进程组，单元任务发给进程本身）；严防误伤 worker 自身或 GPU 保活进程组。"""
+        pid = j.get("pid")
+        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+            raise ValueError("非法的目标 PID：%r" % (pid,))
+        ka_g = (self.ka_mine or {}).get("g")
+        if ka_g and pid == ka_g:
+            raise ValueError("拒绝向 GPU 保活进程组（PGID %d）发信号" % pid)
+        if j.get("kind") != "slot":
+            if pid == os.getpgrp():
+                raise ValueError("拒绝向 worker 自身进程组（PGID %d）发信号" % pid)
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
     def send_stop(self, j, mode):
         """发停止请求：term 发 SIGTERM（清单任务发给整个会话的进程组）；file:<路径> 写项目约定的停止请求文件。"""
         try:
@@ -295,11 +310,143 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             else:
                 if j.get("kind") != "slot":
                     _C.queue_stop_path(mode)
-                (os.killpg if j.get("kind") != "slot" else os.kill)(j["pid"], signal.SIGTERM)
+                self.send_signal(j, signal.SIGTERM)
         except (OSError, ValueError) as e:
             self.wlog("停 %s 失败：%s" % (j["name"], e))
             return False
         return True
+
+    def _match_kill_req(self, j, req):
+        """核对终止请求是否精确命中运行中任务实例（project、name、pid、t0 及清单路径，防 PID 复用误杀）。"""
+        if j.get("project") != req.get("project") or j.get("name") != req.get("name"):
+            return False
+        try:
+            if int(j.get("pid") or 0) != int(req.get("pid") or 0):
+                return False
+        except (TypeError, ValueError):
+            return False
+        if req.get("t0") is not None:
+            try:
+                if abs(float(j.get("t0") or 0.0) - float(req["t0"])) > 2.0:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        rq_root, rq_queue = req.get("root"), req.get("queue")
+        if rq_root and rq_queue:
+            q = j.get("q") or {}
+            if not _P.same_list({"root": q.get("root"), "jobs": q.get("jobs")}, rq_root, rq_queue):
+                return False
+        return True
+
+    def load_kills(self, now=None):
+        """消费 hosts/<host>/kills.json 中的受控终止请求（#340）：锁内读并清空，精确核对运行中任务与进程身份后发 SIGTERM。"""
+        if not os.path.exists(self.p.kills):
+            return False
+        now = _C.time.time() if now is None else now
+        with _C.flock(self.p.kills):
+            try:
+                raw = json.loads(_C.read(self.p.kills, "[]") or "[]")
+            except ValueError:
+                raw = []
+            reqs = raw if isinstance(raw, list) else []
+            if not reqs:
+                return False
+            _C.write(self.p.kills, "[]")
+        handled = False
+        for req in reqs:
+            if not isinstance(req, dict):
+                continue
+            rt = req.get("t")
+            if isinstance(rt, (int, float)) and now - float(rt) > _C.KILL_EXPIRE_S:
+                self.wlog("忽略已过期的终止请求：%s/%s（PID %s）" % (req.get("project"), req.get("name"), req.get("pid")))
+                continue
+            target = next((j for j in self.running.values() if self._match_kill_req(j, req)), None)
+            if target is None:
+                self.wlog("忽略未命中的终止请求：%s/%s（PID %s，任务已结束或实例不匹配）" % (req.get("project"), req.get("name"), req.get("pid")))
+                continue
+            if target.get("killing"):
+                continue
+            if not self.alive_job(target):
+                self.wlog("忽略终止请求：%s（PID %d）进程已不在，等待本轮收尾" % (target["name"], target["pid"]))
+                continue
+            requeue = bool(req.get("requeue"))
+            actor = str(req.get("by") or "user")
+            target["killing"] = {
+                "requeue": requeue, "by": actor,
+                "t_term": now, "t_kill": None,
+                "pid": target["pid"], "pstart": _C.pstart(target["pid"]),
+            }
+            target["stopping"] = True
+            mode_txt = "完成后重新排队" if requeue else "记为人工终止 .failed"
+            try:
+                self.send_signal(target, signal.SIGTERM)
+                handled = True
+                if target.get("kind") != "slot" and not target.get("state_gone") and os.path.isdir(target["q"]["state"]):
+                    self.qlog(target["q"], "人工终止 %s（操作人 %s，已向进程组 PID %d 发 SIGTERM，%s）" % (target["name"], actor, target["pid"], mode_txt))
+                self.event("kill", "人工终止 %s（操作人 %s，已发 SIGTERM，%s）" % (target["name"], actor, mode_txt),
+                           name=target["name"], project=target.get("project"), by=actor, requeue=requeue)
+            except (OSError, ValueError) as e:
+                target.pop("killing", None)
+                self.wlog("人工终止 %s 发送 SIGTERM 失败：%s" % (target["name"], e))
+        return handled
+
+    def _pgrp_alive(self, j):
+        """检查清单任务进程组（pgid == j['pid']）是否仍有存活成员（捕获/忽略 SIGTERM 的子进程在外层 bash 先退后仍可能活着）。"""
+        if j.get("kind") == "slot":
+            return False
+        pid = j.get("pid")
+        ka_g = (self.ka_mine or {}).get("g")
+        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid() or pid == os.getpgrp() or (ka_g and pid == ka_g):
+            return False
+        try:
+            os.killpg(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    def poll_kills(self, now=None):
+        """异步非阻塞推进正在终止的任务：整棵进程组已退出则通知主循环立即收尾；超过 KILL_GRACE_S 仍存活则升级 SIGKILL。"""
+        now = _C.time.time() if now is None else now
+        wake = False
+        for j in list(self.running.values()):
+            ki = j.get("killing")
+            if not ki:
+                continue
+            lead_up = self.alive_job(j)
+            pgrp_up = self._pgrp_alive(j)
+            if not lead_up and not pgrp_up:
+                wake = True
+                continue
+            if ki.get("t_kill") is None and now - float(ki.get("t_term") or 0.0) >= _C.KILL_GRACE_S:
+                if lead_up:
+                    ps0 = ki.get("pstart")
+                    if ps0 is not None:
+                        cur_ps = _C.pstart(j["pid"])
+                        if cur_ps is not None and cur_ps != ps0:
+                            self.wlog("人工终止 %s：PID %d 启动时刻已变化，放弃升级 SIGKILL 防误杀" % (j["name"], j["pid"]))
+                            ki["t_kill"] = now
+                            continue
+                try:
+                    self.send_signal(j, signal.SIGKILL)
+                    ki["t_kill"] = now
+                    actor = ki.get("by") or "user"
+                    if j.get("kind") != "slot" and not j.get("state_gone") and os.path.isdir(j["q"]["state"]):
+                        self.qlog(j["q"], "人工终止 %s：SIGTERM 宽限 %ds 后仍未退出，已发 SIGKILL" % (j["name"], int(_C.KILL_GRACE_S)))
+                    self.event("kill", "人工终止 %s（操作人 %s）：SIGTERM 宽限 %ds 后仍未退出，已发 SIGKILL" % (j["name"], actor, int(_C.KILL_GRACE_S)),
+                               name=j["name"], project=j.get("project"), by=actor, requeue=bool(ki.get("requeue")))
+                except (OSError, ValueError) as e:
+                    ki["t_kill"] = now
+                    self.wlog("人工终止 %s 升级 SIGKILL 失败：%s" % (j["name"], e))
+        return wake
+
+    def has_kills(self):
+        """拍间快速检查是否有待消费的终止请求（避免每次都等满整个 TICK 周期）。"""
+        if not os.path.exists(self.p.kills):
+            return False
+        raw = (_C.read(self.p.kills, "") or "").strip()
+        return bool(raw and raw != "[]")
 
     def note_stop(self, j, why, how):
         """记下被停下重排的任务（how：void 独占被打扰作废、squeeze 被对方挤掉、gang 跟着同组的停下），留 VOID_KEEP_S；看板据此告诉实验会话。"""
@@ -578,25 +725,49 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         now = _C.time.time()
         mins = round(max(0.0, now - j["t0"] - _M.job_sus(j, now)) / 60, 1)
         if j.get("kind") == "slot":
-            requeue = bool(j.get("stopping"))     # 作废停下的单元由申请方重新申请
+            ki = j.get("killing")
+            requeue = bool(ki.get("requeue")) if ki else bool(j.get("stopping"))     # 人工终止默认不重排；作废停下的单元由申请方重新申请
             for ext in (".req", ".ok", ".why"):
                 f = os.path.join(_C.SLOTS, j["id"] + ext)
                 if os.path.exists(f):
                     os.remove(f)
-            self.event("end", "单元结束 %s（%s，%.0f 分钟）" % (name, j["project"], mins), name=name, project=j["project"])
+            if ki:
+                self.event("kill", "人工终止单元 %s（操作人 %s，%s，%.0f 分钟）" % (name, ki.get("by") or "user", "重新排队" if requeue else "已结束", mins),
+                           name=name, project=j["project"], by=ki.get("by"), requeue=requeue)
+            else:
+                self.event("end", "单元结束 %s（%s，%.0f 分钟）" % (name, j["project"], mins), name=name, project=j["project"])
         else:
             q = j["q"]
             state_ok = not j.get("state_gone") and os.path.isdir(q["state"])
             rcf = os.path.join(q["state"], name + ".rc")
             rc = _C.read(rcf) if state_ok else None
-            oom = _M.oom_of(j, rc) if rc != "0" and not j.get("stopping") else None   # 停下的、作废的不认
-            sq = self.squeezed_by(j, oom)
+            ki = j.get("killing")
+            oom = _M.oom_of(j, rc) if rc != "0" and not j.get("stopping") and not ki else None   # 停下的、作废的、人工终止的不认 OOM
+            sq = self.squeezed_by(j, oom) if not ki else None
             if sq:
                 self.squeezed[name] = self.squeezed.get(name, 0) + 1
             gs = j.get("gang_stop")
             if gs and not gs.get("sent") and rc == "0":   # boundary 停法没停成、自己跑成功了：照记完成
                 gs = None
-            if j.get("void") and not j.get("gang"):   # 独占被打扰作废的：重新排队（事件在作废时已记）；成组的记失败（下面）
+            if ki:                                # 受控人工终止（#340）：默认写 .failed 防死循环重拉，--requeue 按作废重排
+                actor = ki.get("by") or "user"
+                if ki.get("requeue"):
+                    requeue = True
+                    self.note_stop(j, "人工终止重排（%s）" % actor, "kill")
+                    if state_ok:
+                        self.qlog(q, "人工终止 %s（操作人 %s，退出码 %s），已清理并重新排队" % (name, actor, rc or "未知"))
+                    self.event("kill", "人工终止 %s（操作人 %s，已清理并重新排队）" % (name, actor),
+                               name=name, project=j["project"], by=actor, requeue=True)
+                else:
+                    failed = True
+                    if state_ok:
+                        with open(os.path.join(q["state"], name + ".failed"), "w") as ff:
+                            ff.write("人工终止（操作人 %s）\n" % actor)
+                    if state_ok:
+                        self.qlog(q, "人工终止 %s（操作人 %s，退出码 %s，已记 .failed，不自动重拉）" % (name, actor, rc or "未知"))
+                    self.event("kill", "人工终止 %s（操作人 %s，已记 .failed，不自动重拉）" % (name, actor),
+                               name=name, project=j["project"], by=actor, requeue=False)
+            elif j.get("void") and not j.get("gang"):   # 独占被打扰作废的：重新排队（事件在作废时已记）；成组的记失败（下面）
                 requeue = True
                 if state_ok:
                     self.qlog(q, "作废 %s（%s），重新排队" % (name, j["void"]))
@@ -652,9 +823,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if os.path.exists(rcf):
                     os.remove(rcf)
                 _Q.drop_current(q["state"], name, j["pid"])
-        # 记失败而进程退出码为 0 的（成组的跟着同伴停下、被作废）记 null：各处只认 "0" 为跑成功（#180）；被对方挤掉的不算 OOM
+        # 记失败而进程退出码为 0 的（成组的跟着同伴停下、被作废、人工终止）记 null：各处只认 "0" 为跑成功（#180、#340）；被对方挤掉或人工终止的不算 OOM
+        rec_rc = None if (j.get("killing") and not requeue) or (failed and rc == "0") else rc
         with _C.flock(self.p.usage):
-            _C.append_jsonl(self.p.usage, self.usage_rec(j, None if failed and rc == "0" else rc, None if sq else oom, requeue))   # 下一轮 reload_hist 读回来（各主机的记录都在共享盘上）
+            _C.append_jsonl(self.p.usage, self.usage_rec(j, rec_rc, None if sq else oom, requeue))   # 下一轮 reload_hist 读回来（各主机的记录都在共享盘上）
 
     def usage_rec(self, j, rc, oom, requeue):
         """一个结束了的任务的用量行（usage.jsonl 的一行，finish 与没开跑就跟着记失败的成组成员 gang_fail_unstarted 共用）：
@@ -764,15 +936,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gone = bool(state_gone or not os.path.isdir(q["state"]))
         job = dict(jh, name=name, cmd=cmd, kind="queue", pid=pid, t0=t0, q=q, project=q["project"], stop=q["stop"],
                    gpus=gpus, use=use, oom0=old.get("oom0"), fc0=old.get("fc0"), owner_gpu=old.get("owner_gpu"), io_sus=old.get("io_sus"),
-                   cpu_fit=old.get("cpu_fit"), gang_with=old.get("gang_with"), gang_stop=old.get("gang_stop"))
+                   cpu_fit=old.get("cpu_fit"), gang_with=old.get("gang_with"), gang_stop=old.get("gang_stop"),
+                   killing=old.get("killing"))
         if gone:
             job["state_gone"] = True
         job["excl"] = old.get("excl", job["excl"])
-        if job["gang_stop"] and job["gang_stop"].get("sent"):   # 停止请求已发：收尾照原重排规则记
+        if (job["gang_stop"] and job["gang_stop"].get("sent")) or job.get("killing"):   # 停止/人工终止请求已发：收尾照原规则记
             job["stopping"] = True
         job["est"] = old.get("est") or _S.estimate(self.hist, dict(job, root=q["root"], queue=q["jobs"]), resets=getattr(self, "hist_resets", None))
         k = job["key"] = self.free_key(q, name)
-        if local and _C.alive(pid, ("labmon-job:" + name,)):
+        if local and (_C.alive(pid, ("labmon-job:" + name,)) or (job.get("killing") and self._pgrp_alive(job))):
             self.running[k] = job
             if (job.get("ngpu", 1) or 0) == 0 and not _C.is_hold(name) and job.get("cpus") is not None and job["cpus"] >= 1:
                 avail, _ = self._cpu_affinity_pool()
@@ -1300,18 +1473,20 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.write_status(queues, waiting, limits, pol, use, now)
 
     def settle(self, queues):
-        """一轮开头：记下并行清单此刻跑着几行（par_note，收尾之前）、收尾不在了的任务（finish）、重读用量记录、停法以现在的登记为准、读临时指令，返回 (limits, 调度设置)。"""
+        """一轮开头：记下并行清单此刻跑着几行（par_note，收尾之前）、推进进行中的人工终止宽限、收尾不在了的任务（finish）、重读用量记录、停法以现在的登记为准、读临时指令与受控终止请求，返回 (limits, 调度设置)。"""
         now = _C.time.time()
         for k in {_C.lane_key(j) for j in self.running.values() if j.get("kind") == "queue"}:
             self.par_note(k, now)
+        self.poll_kills(now)
         for k, j in list(self.running.items()):
-            if not self.alive_job(j):
+            if not self.alive_job(j) and not (j.get("killing") and self._pgrp_alive(j)):
                 self.finish(k)
         self.reload_hist()                        # 本机刚跑完的与别的主机新记的
         stops = {q["key"]: q["stop"] for q in queues}
         for j in self.running.values():          # 停法以现在的登记为准：重新登记 --stop 对正在跑的也生效（以前沿用放行时的，pause --now 停不下）
             j["stop"] = stops.get(_C.lane_key(j), j.get("stop"))
         self.ovr = self.load_overrides()
+        self.load_kills(now)
         try:
             limits = json.loads(_C.read(self.p.limits, "{}") or "{}")
         except ValueError:
@@ -1627,7 +1802,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              # 这一次运行判过的开跑核数给少、给多（cpu_hints，#46）：看板据此出只给实验会话的 cpu_low:、cpu_high:，按 cls 合并同类（#91）
                              cpu_fit=dict(j["cpu_fit"], **_S.cpu_cls(j)) if j.get("cpu_fit") else None,
                              # 成组（#180）：组名、人数、一起开跑的同伴 [[主机, 任务]]、跟着同伴停下的 {kind, why, sent}（接管时找回）
-                             gang=j.get("gang"), gn=j.get("gn"), gang_with=j.get("gang_with"), gang_stop=j.get("gang_stop"))
+                             gang=j.get("gang"), gn=j.get("gn"), gang_with=j.get("gang_with"), gang_stop=j.get("gang_stop"),
+                             # 受控人工终止进行中状态（#340，仅含 epoch 秒，接管时找回）
+                             killing=j.get("killing"))
                         for j in self.running.values()],
             "external": [dict(self.job_view(e), t0=e["t0"]) for e in self.ext.values()],   # 开始时刻同 running[]：epoch 秒 t0
             "waiting": [{"kind": w.get("kind", "queue"), "queue": w["q"]["jobs"] if w.get("q") else None, "root": w["q"]["root"] if w.get("q") else None,
@@ -1708,8 +1885,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if stop:
                     break
                 _C.time.sleep(0.5)
-                self.scan_chain(_C.time.time())     # 扫描做完一件就接着下一件，不等下一拍
-                if i % 4 == 3 and (self.new_slot() or self.gang_moved()):   # 单元申请、成组的同伴就绪或开跑约 2 秒内处理
+                t_now = _C.time.time()
+                self.scan_chain(t_now)              # 扫描做完一件就接着下一件，不等下一拍
+                if self.poll_kills(t_now):          # 被终止的任务已退出，立即进入下一轮收尾释放卡与槽位
+                    break
+                if i % 4 == 3 and (self.has_kills() or self.new_slot() or self.gang_moved()):   # 受控终止请求、单元申请、成组同伴约 2 秒内处理
                     break
         self.wlog("worker 退出（运行中的任务继续跑，下次启动时接管）")
         if _C.read(self.p.pid) == str(os.getpid()):

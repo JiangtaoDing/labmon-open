@@ -537,6 +537,108 @@ class QueueOpsAndServerTest(unittest.TestCase):
         with self.assertRaises(CF.ConfigError):
             CF.pools(bad_toml)
 
+    def test_kill_job_single_pool_errors_lease_and_audit(self):
+        """#340：单机与共有池定位终止、幂等去重、排队中 409 / 不存在 404 / 离线 409 / 越权 403 / 备节点 409 与审计记录。"""
+        amy = self._ident("amy")
+        bob = self._ident("bob")
+        boss = self._ident("boss", "admin")
+        # 给 hosts.toml 补一个共有池 g（含 h2，成员 amy）
+        old_hosts_txt = self.hosts_path.read_text()
+        self.hosts_path.write_text(
+            old_hosts_txt
+            + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h2"]\nmembers = ["amy"]\n'
+        )
+        try:
+            snap = {
+                "hosts": [
+                    {
+                        "id": "h1", "worker_up": True, "home": str(self.work_home),
+                        "status": {
+                            "running": [{"project": "pa", "name": "j2", "pid": 4242, "t0": 1730000000.0, "root": str(self.pa_root), "queue": "q1.txt"}],
+                            "waiting": [{"project": "pa", "name": "j3", "root": str(self.pa_root), "queue": "q1.txt"}],
+                        },
+                    },
+                    {
+                        "id": "h2", "worker_up": True, "home": str(self.work_home),
+                        "status": {
+                            "running": [{"project": "pa", "name": "j_pool", "pid": 5353, "t0": 1730000100.0, "root": str(self.pa_root), "queue": "q2.txt"}],
+                            "waiting": [],
+                        },
+                    },
+                    {
+                        "id": "h3", "worker_up": False, "error": "ssh timeout", "home": str(self.work_home),
+                        "status": {
+                            "running": [{"project": "pb", "name": "jb1", "pid": 6464, "t0": 1730000200.0, "root": str(self.pb_root), "queue": "qb.txt"}],
+                        },
+                    },
+                ],
+                "regs": [],
+            }
+            # 单机正常终止 + 幂等去重
+            r1 = QCTL.kill_job(amy, "pa", "h1", "j2", snap=snap)
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["host"], "h1")
+            self.assertEqual(r1["pid"], 4242)
+            self.assertFalse(r1["requeue"])
+            self.assertFalse(r1["dedup"])
+            kp1 = self.work_home / "hosts" / "h1" / "kills.json"
+            rows1 = json.loads(kp1.read_text())
+            self.assertEqual(len(rows1), 1)
+            self.assertEqual(rows1[0]["name"], "j2")
+            self.assertEqual(rows1[0]["pid"], 4242)
+            self.assertEqual(rows1[0]["by"], "amy")
+
+            r1_dup = QCTL.kill_job(amy, "pa", "h1", "j2", snap=snap)
+            self.assertTrue(r1_dup["dedup"])
+            self.assertEqual(len(json.loads(kp1.read_text())), 1)
+
+            # 共有池自动定位到实际运行主机 h2（带 requeue=True）
+            r2 = QCTL.kill_job(amy, "pa", "pool:g", "j_pool", requeue=True, snap=snap)
+            self.assertEqual(r2["host"], "h2")
+            self.assertEqual(r2["pid"], 5353)
+            self.assertTrue(r2["requeue"])
+            rows2 = json.loads((self.work_home / "hosts" / "h2" / "kills.json").read_text())
+            self.assertEqual(rows2[0]["name"], "j_pool")
+            self.assertTrue(rows2[0]["requeue"])
+
+            # 排队中任务回 409 并指引 queue rm
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.kill_job(amy, "pa", "h1", "j3", snap=snap)
+            self.assertEqual(cm.exception.code, 409)
+            self.assertIn("queue rm", cm.exception.msg)
+
+            # 不存在任务回 404
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.kill_job(amy, "pa", "h1", "no_such", snap=snap)
+            self.assertEqual(cm.exception.code, 404)
+
+            # 目标主机离线 / worker 未运行回 409
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.kill_job(boss, "pb", "h3", "jb1", snap=snap)
+            self.assertEqual(cm.exception.code, 409)
+
+            # 普通用户越权终止他人项目或无权主机/池回 403
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.kill_job(bob, "pa", "h2", "j_pool", snap=snap)
+            self.assertEqual(cm.exception.code, 403)
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.kill_job(amy, "pa", "h3", "jb1", snap=snap)
+            self.assertEqual(cm.exception.code, 403)
+
+            # 备用节点拒绝 409
+            with mock.patch.object(LS, "primary", return_value=False):
+                with self.assertRaises(QCTL.QueueError) as cm:
+                    QCTL.kill_job(amy, "pa", "h1", "j2", snap=snap)
+                self.assertEqual(cm.exception.code, 409)
+
+            # 审计日志核对
+            evs = ST.load_rows(ST.state_dir() / "events.jsonl")
+            kill_evs = [e for e in evs if e.get("kind") == "kill"]
+            self.assertTrue(any(e.get("actor") == "amy" and e.get("host") == "h1" and e.get("name") == "j2" and e.get("requeue") is False for e in kill_evs))
+            self.assertTrue(any(e.get("actor") == "amy" and e.get("host") == "h2" and e.get("name") == "j_pool" and e.get("requeue") is True for e in kill_evs))
+        finally:
+            self.hosts_path.write_text(old_hosts_txt)
+
     def test_http_routes_permissions_and_body_limit(self):
         """端到端 HTTP 路由：未登录 401、跨人/跨项目/跨主机 403、超体 413、正常 200。"""
         srv = SV.Server(("127.0.0.1", 0), [])
@@ -609,6 +711,41 @@ class QueueOpsAndServerTest(unittest.TestCase):
                         "project": "pa", "host": "h1", "jobs": "q_standby.txt",
                     }))
                 self.assertEqual(cm.exception.code, 409)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/queue/kill", {
+                        "project": "pa", "host": "h1", "job": "j2",
+                    }))
+                self.assertEqual(cm.exception.code, 409)
+
+            # #340：POST /api/queue/kill 正常 200（池定位与单机）、越权 403
+            kill_snap = {
+                "hosts": [
+                    {
+                        "id": "h1", "worker_up": True, "home": str(self.work_home),
+                        "status": {"running": [{"project": "pa", "name": "j2", "pid": 7788, "t0": 1730000300.0, "root": str(self.pa_root), "queue": "q1.txt"}]},
+                    },
+                ],
+                "regs": [],
+            }
+            with mock.patch.object(SV, "snapshot", return_value=kill_snap):
+                with amy_op.open(_post("/api/queue/kill", {
+                    "project": "pa", "host": "h1", "job": "j2", "requeue": True,
+                })) as r:
+                    d = json.loads(r.read())
+                    self.assertTrue(d["ok"])
+                    self.assertEqual(d["host"], "h1")
+                    self.assertEqual(d["pid"], 7788)
+                    self.assertTrue(d["requeue"])
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    bob_op.open(_post("/api/queue/kill", {
+                        "project": "pa", "host": "h1", "job": "j2",
+                    }))
+                self.assertEqual(cm.exception.code, 403)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/queue/kill", {
+                        "project": "pa", "host": "h3", "job": "jb1",
+                    }))
+                self.assertEqual(cm.exception.code, 403)
 
             # #336：POST /api/queue/par 正常 200、越权 403
             with amy_op.open(_post("/api/queue/par", {
@@ -716,6 +853,18 @@ class QueueCliTest(unittest.TestCase):
         self.assertEqual(calls[1], ("POST", "/api/queue/new", {
             "project": "pa", "host": "pool:gpu", "jobs": "queues/gpu2.txt", "par": 4,
             "env_from": "q.txt", "root": "/data/pa", "stop": "term",
+        }))
+
+        # #340：kill 子命令
+        calls.clear()
+        with mock.patch.object(CLI, "_call", side_effect=fake_call):
+            self.assertEqual(CLI.cmd_queue(["kill", "29", "j_stuck", "--project", "pa"]), 0)
+            self.assertEqual(CLI.cmd_queue(["kill", "pool:gpu", "j_stuck", "--project", "pa", "--requeue", "--root", "/data/pa"]), 0)
+        self.assertEqual(calls[0], ("POST", "/api/queue/kill", {
+            "project": "pa", "host": "29", "job": "j_stuck",
+        }))
+        self.assertEqual(calls[1], ("POST", "/api/queue/kill", {
+            "project": "pa", "host": "pool:gpu", "job": "j_stuck", "requeue": True, "root": "/data/pa",
         }))
 
 

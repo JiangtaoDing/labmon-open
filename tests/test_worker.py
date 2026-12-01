@@ -11348,5 +11348,189 @@ class BorrowEvacTest(unittest.TestCase):
         self.assertIn("借来的主机", off_refuse["why"])
 
 
+class QueueKillTest(UnitBase):
+    """受控终止运行中任务（#340）：进程组 SIGTERM→SIGKILL、身份核对防误杀、默认 .failed 与 --requeue 重排、重启接管。"""
+
+    def _start_job(self, name, cmd, project="pa"):
+        q, = self.hosts.queues({"q": [f"{name}|{cmd}   # gpus=0 est_min=5"]}, project)
+        self.hosts.register("t", "q", project)
+        self.w.tick(self.w.registry(), True)
+        self.assertEqual(len(self.w.running), 1)
+        j = next(iter(self.w.running.values()))
+        return q, j
+
+    @staticmethod
+    def _reap(pid):
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+
+    def _wait_dead(self, pid, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self._reap(pid)
+            if not self.m.alive(pid, ("labmon-job:",)):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def _cleanup_pgrp(self, pid):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+
+    def test_kill_graceful_sigterm_default_failed(self):
+        q, j = self._start_job("j1", "sleep 60")
+        pid = j["pid"]
+        try:
+            Path(self.w.p.kills).write_text(json.dumps([{
+                "id": "k1", "project": "pa", "name": "j1", "pid": pid, "t0": j["t0"],
+                "root": q["root"], "queue": q["jobs"], "requeue": False, "by": "amy", "t": time.time(),
+            }]))
+            self.w.tick(self.w.registry(), False)
+            self.assertTrue(self._wait_dead(pid), "SIGTERM 后进程组应在短时间内退出")
+            self.w.tick(self.w.registry(), False)
+
+            self.assertEqual(self.w.running, {})
+            ff = Path(q["state"]) / "j1.failed"
+            self.assertTrue(ff.exists())
+            self.assertIn("人工终止", ff.read_text())
+            usage = [json.loads(l) for l in Path(self.w.p.usage).read_text().splitlines() if l.strip()]
+            rec = [u for u in usage if u.get("name") == "j1"][-1]
+            self.assertIsNone(rec["rc"])
+            self.assertIsNone(rec["oom"])
+            self.assertFalse(rec["requeued"])
+            evs = [json.loads(l) for l in Path(self.w.p.events).read_text().splitlines() if l.strip()]
+            self.assertTrue(any(e.get("kind") == "kill" and e.get("name") == "j1" and e.get("by") == "amy" for e in evs))
+            # 下一轮不会重新拉起已记 .failed 的任务
+            self.w.tick(self.w.registry(), False)
+            self.assertEqual(self.w.running, {})
+        finally:
+            self._cleanup_pgrp(pid)
+
+    def test_kill_requeue_no_failed_and_restarts(self):
+        q, j = self._start_job("j1", "sleep 60")
+        pid1 = j["pid"]
+        pid2 = None
+        try:
+            Path(self.w.p.kills).write_text(json.dumps([{
+                "id": "k2", "project": "pa", "name": "j1", "pid": pid1, "t0": j["t0"],
+                "root": q["root"], "queue": q["jobs"], "requeue": True, "by": "amy", "t": time.time(),
+            }]))
+            self.w.tick(self.w.registry(), False)
+            self.assertTrue(self._wait_dead(pid1))
+            self.w.tick(self.w.registry(), False)
+
+            self.assertFalse((Path(q["state"]) / "j1.failed").exists())
+            self.assertTrue(any(v.get("name") == "j1" and v.get("how") == "kill" for v in self.w.voided))
+            usage = [json.loads(l) for l in Path(self.w.p.usage).read_text().splitlines() if l.strip()]
+            rec = [u for u in usage if u.get("name") == "j1"][-1]
+            self.assertTrue(rec["requeued"])
+            self.assertIsNone(rec["oom"])
+            # 因为 --requeue 未写 .failed，本轮收尾后已被重新排队放行
+            self.assertEqual(len(self.w.running), 1)
+            j2 = next(iter(self.w.running.values()))
+            pid2 = j2["pid"]
+            self.assertEqual(j2["name"], "j1")
+            self.assertNotEqual(pid2, pid1)
+        finally:
+            self._cleanup_pgrp(pid1)
+            if pid2:
+                self._cleanup_pgrp(pid2)
+
+    def test_kill_escalates_to_sigkill_whole_pgrp(self):
+        child_pid_f = Path(self.d) / "child.pid"
+        cmd = f'trap "" TERM; (trap "" TERM; sleep 60) & echo $! > {child_pid_f}; wait'
+        q, j = self._start_job("j_stubborn", cmd)
+        pid = j["pid"]
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not child_pid_f.exists():
+                time.sleep(0.05)
+            self.assertTrue(child_pid_f.exists())
+            cpid = int(child_pid_f.read_text().strip())
+
+            Path(self.w.p.kills).write_text(json.dumps([{
+                "id": "k3", "project": "pa", "name": "j_stubborn", "pid": pid, "t0": j["t0"],
+                "root": q["root"], "queue": q["jobs"], "requeue": False, "by": "admin", "t": time.time(),
+            }]))
+            self.w.tick(self.w.registry(), False)
+            time.sleep(0.15)
+            # 忽略 SIGTERM：宽限期内进程组依然存活，且尚未发 SIGKILL
+            self.assertTrue(self.w.alive_job(j) or self.w._pgrp_alive(j))
+            self.assertIsNone(j["killing"]["t_kill"])
+
+            # 模拟宽限期已过，poll_kills 异步升级发 SIGKILL
+            self.w.poll_kills(j["killing"]["t_term"] + self.m.KILL_GRACE_S + 1)
+            self.assertIsNotNone(j["killing"]["t_kill"])
+            self.assertTrue(self._wait_dead(pid), "SIGKILL 后主进程应立即退出")
+            # 子进程也应随进程组一并终止
+            deadline = time.time() + 3.0
+            child_alive = True
+            while time.time() < deadline:
+                try:
+                    os.kill(cpid, 0)
+                    time.sleep(0.05)
+                except OSError:
+                    child_alive = False
+                    break
+            self.assertFalse(child_alive, "进程组内的子进程也应被 SIGKILL 清理")
+        finally:
+            self._cleanup_pgrp(pid)
+
+    def test_kill_mismatch_pid_t0_project_or_expired_ignored(self):
+        q, j = self._start_job("j1", "sleep 60")
+        pid = j["pid"]
+        now = time.time()
+        try:
+            Path(self.w.p.kills).write_text(json.dumps([
+                {"id": "m1", "project": "pb", "name": "j1", "pid": pid, "t0": j["t0"], "requeue": False, "by": "bob", "t": now},
+                {"id": "m2", "project": "pa", "name": "j1", "pid": pid + 99999, "t0": j["t0"], "requeue": False, "by": "amy", "t": now},
+                {"id": "m3", "project": "pa", "name": "j1", "pid": pid, "t0": j["t0"] - 100, "requeue": False, "by": "amy", "t": now},
+                {"id": "m4", "project": "pa", "name": "j1", "pid": pid, "t0": j["t0"], "requeue": False, "by": "amy", "t": now - self.m.KILL_EXPIRE_S - 10},
+            ]))
+            self.w.tick(self.w.registry(), False)
+            self.assertIn(j["key"], self.w.running)
+            self.assertIsNone(j.get("killing"))
+            self.assertTrue(self.w.alive_job(j))
+        finally:
+            self._cleanup_pgrp(pid)
+
+    def test_kill_survives_worker_restart_adopt(self):
+        q, j = self._start_job("j_adopt", 'trap "" TERM; sleep 60')
+        pid = j["pid"]
+        try:
+            Path(self.w.p.kills).write_text(json.dumps([{
+                "id": "k5", "project": "pa", "name": "j_adopt", "pid": pid, "t0": j["t0"],
+                "root": q["root"], "queue": q["jobs"], "requeue": False, "by": "amy", "t": time.time(),
+            }]))
+            self.w.tick(self.w.registry(), False)
+            self.assertIsNotNone(j.get("killing"))
+
+            # 模拟 worker 在宽限期内重启接管
+            w2 = self.hosts.worker("t")
+            w2.tick(w2.registry(), True)
+            self.assertEqual(len(w2.running), 1)
+            j2 = next(iter(w2.running.values()))
+            self.assertIsNotNone(j2.get("killing"))
+            self.assertTrue(j2.get("stopping"))
+
+            # 模拟宽限期到期，新接管的 worker 升级发 SIGKILL 并按默认记 .failed
+            j2["killing"]["t_term"] -= (self.m.KILL_GRACE_S + 1)
+            w2.tick(w2.registry(), False)
+            self.assertTrue(self._wait_dead(pid))
+            w2.tick(w2.registry(), False)
+            self.assertEqual(w2.running, {})
+            self.assertTrue((Path(q["state"]) / "j_adopt.failed").exists())
+        finally:
+            self._cleanup_pgrp(pid)
+
+
 if __name__ == "__main__":
     unittest.main()

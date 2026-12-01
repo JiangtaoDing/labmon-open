@@ -10,6 +10,8 @@ import json
 import posixpath
 import re
 import shlex
+import time
+import uuid
 from pathlib import PurePosixPath
 
 from . import config as CF
@@ -25,7 +27,7 @@ from .worker import deps as WD
 from .worker import pure as WP
 from .worker import queue as WQ
 
-QUEUE_MAX_BYTES = 256 * 1024   # POST /api/queue/{add,rm,move,par,new} 请求体上限（256 KiB）
+QUEUE_MAX_BYTES = 256 * 1024   # POST /api/queue/{add,rm,move,par,new,kill} 请求体上限（256 KiB）
 MAX_BATCH_LINES = 500          # 单次批量追加/移除/挪行上限
 MAX_NAME_LEN = 128             # 单个任务名长度上限
 _QUEUE_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -894,6 +896,42 @@ _REMOTE_ROLLBACK_NEW = (
     "print(json.dumps({'ok': True}, ensure_ascii=False))\n"
 )
 
+_REMOTE_KILL = (
+    "import fcntl, json, os, sys\n"
+    "cfg = json.loads(sys.argv[1])\n"
+    "wh = os.path.expanduser(cfg.get('worker_home') or '')\n"
+    "host = str(cfg.get('host') or '')\n"
+    "req = cfg.get('req') or {}\n"
+    "if not wh or not host:\n"
+    "    print(json.dumps({'ok': False, 'code': 409, 'error': '缺少目标主机的 worker_home 或主机 id'}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "hdir = os.path.join(wh, 'hosts', host)\n"
+    "os.makedirs(hdir, exist_ok=True)\n"
+    "kp = os.path.join(hdir, 'kills.json')\n"
+    "with open(kp + '.lock', 'w') as lk:\n"
+    "    try:\n"
+    "        fcntl.flock(lk, fcntl.LOCK_EX)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    cur = []\n"
+    "    if os.path.exists(kp):\n"
+    "        try:\n"
+    "            raw = json.loads(open(kp).read() or '[]')\n"
+    "            if isinstance(raw, list):\n"
+    "                cur = raw\n"
+    "        except (OSError, ValueError):\n"
+    "            cur = []\n"
+    "    key = (req.get('project'), req.get('name'), req.get('pid'))\n"
+    "    dup = any(isinstance(x, dict) and (x.get('project'), x.get('name'), x.get('pid')) == key for x in cur)\n"
+    "    if not dup:\n"
+    "        cur.append(req)\n"
+    "        tmp = '%s.tmp.%d' % (kp, os.getpid())\n"
+    "        with open(tmp, 'w') as f:\n"
+    "            f.write(json.dumps(cur, ensure_ascii=False))\n"
+    "        os.replace(tmp, kp)\n"
+    "print(json.dumps({'ok': True, 'dedup': dup, 'path': kp}, ensure_ascii=False))\n"
+)
+
 
 # ---------- 四个受控队列操作 ----------
 def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, jobs: str | None = None,
@@ -1454,4 +1492,149 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         "ok": True, "host": target_hid, "root": nr, "jobs": nj, "env": env_rel,
         "project": project, "par": par_val, "queue_state": state_rel, "queue_logs": logs_rel,
         "env_from": src_desc, "out": f"[labmon] {msg}\n",
+    }
+
+
+def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
+             requeue: bool = False, root: str | None = None,
+             snap: dict | None = None, ssh_fn=None) -> dict:
+    """受控终止单个正在运行的任务（#340）：校验主租约、权限隔离、快照定位运行实例（支持共有池自动落机定位），
+    向目标机 hosts/<host>/kills.json 写入控制请求，由 worker 按进程组优雅 SIGTERM → SIGKILL 终止并干净记账。"""
+    try:
+        LS.need("终止运行中任务")
+    except CF.ConfigError as e:
+        raise QueueError(409, str(e)) from e
+    if not project or not PJ.ID_RE.fullmatch(project):
+        raise QueueError(400, "缺少或非法的项目 id")
+    if not host or not isinstance(host, str) or not host.strip():
+        raise QueueError(400, "缺少目标主机或算力池标识")
+    hid = host.strip()
+    job_name = validate_job_name(job)
+    norm_r: str | None = None
+    if root is not None and str(root).strip():
+        r_raw = str(root).strip()
+        if "\x00" in r_raw or "\r" in r_raw or "\n" in r_raw or not posixpath.isabs(r_raw) or ".." in PurePosixPath(r_raw).parts:
+            raise QueueError(400, f"清单目录 root 无效：{root}")
+        norm_r = posixpath.normpath(r_raw)
+
+    want_pool = WP.is_pool_id(hid) or hid.startswith("pool:")
+    pcfg: dict | None = None
+    if want_pool:
+        try:
+            pcfg = CF.resolve_pool(hid)
+        except CF.ConfigError as e:
+            raise QueueError(400, str(e)) from e
+        if pcfg is None:
+            raise QueueError(404, f"未配置算力池 {hid}")
+        target_hosts = [str(x) for x in (pcfg.get("active_hosts") or [])]
+        if not target_hosts:
+            raise QueueError(409, f"算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机")
+        target_label = f"算力池「{pcfg['label']}」（{pcfg['host_id']}）"
+    else:
+        target_hosts = [hid]
+        target_label = f"主机 {hid}"
+
+    if who is not None and who.role != "admin":
+        try:
+            U.need_project(who, project)
+            if want_pool:
+                U.need_host(who, pcfg["host_id"])
+            else:
+                U.need_host(who, hid)
+        except U.Denied as e:
+            raise QueueError(e.code, e.msg) from e
+
+    snap = snapshot() if snap is None else snap
+    snap_hosts = {str(e.get("id")): e for e in (snap or {}).get("hosts") or []}
+    matches: list[dict] = []
+    waiting_hosts: list[str] = []
+    foreign_projs: set[str] = set()
+    for th in target_hosts:
+        e = snap_hosts.get(th)
+        if not isinstance(e, dict):
+            continue
+        st = e.get("status") or {}
+        for j in st.get("running") or []:
+            if not isinstance(j, dict) or j.get("name") != job_name:
+                continue
+            jr = posixpath.normpath(str(j["root"])) if j.get("root") else None
+            if norm_r and jr and jr != norm_r:
+                continue
+            if j.get("project") == project:
+                matches.append({"host": th, "entry": e, "job": j, "root": jr, "queue": j.get("queue")})
+            elif j.get("project"):
+                foreign_projs.add(str(j["project"]))
+        for w in st.get("waiting") or []:
+            if isinstance(w, dict) and w.get("project") == project and w.get("name") == job_name:
+                if th not in waiting_hosts:
+                    waiting_hosts.append(th)
+
+    if not matches:
+        if waiting_hosts:
+            raise QueueError(409, f"任务 {job_name} 当前在 {'、'.join(waiting_hosts)} 排队中而非运行中；如需移除待跑任务请改用 labmon queue rm")
+        if foreign_projs and (who is None or who.role == "admin"):
+            raise QueueError(409, f"{target_label} 上运行中的任务 {job_name} 属于项目 {'、'.join(sorted(foreign_projs))}，不属于项目 {project}")
+        if not want_pool:
+            e0 = snap_hosts.get(hid)
+            if e0 and (e0.get("error") or not e0.get("worker_up")):
+                raise QueueError(409, f"主机 {hid} 当前离线或 worker 未运行，无法经 worker 受控终止任务 {job_name}")
+        raise QueueError(404, f"{target_label} 上未找到项目 {project} 正在运行的任务 {job_name}")
+
+    if len(matches) > 1:
+        hints = "、".join(f"{m['host']}:{m['root'] or '?'}" for m in matches)
+        raise QueueError(400, f"匹配到多个正在运行的同名任务 {job_name}（{hints}），请指定具体主机或 --root 消歧")
+
+    chosen = matches[0]
+    th = chosen["host"]
+    e = chosen["entry"]
+    j = chosen["job"]
+    if e.get("error") or not e.get("worker_up"):
+        raise QueueError(409, f"主机 {th} 当前离线或 worker 未运行，无法经 worker 受控终止任务 {job_name}")
+    pid = j.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        raise QueueError(409, f"主机 {th} 上任务 {job_name} 缺少有效的运行进程 PID，无法下发终止")
+
+    if chosen["root"]:
+        eff_pool = pcfg or pool_for_target(th)
+        check_user_root_fence(who, chosen["root"], eff_pool)
+
+    hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None)
+    target_home = (hc or {}).get("worker_home") or e.get("home") or (pcfg.get("worker_home") if pcfg else None)
+    if not target_home:
+        raise QueueError(409, f"无法确定主机 {th} 的 worker_home，无法写入终止请求")
+
+    actor = who.name if who else "system"
+    now = time.time()
+    req = {
+        "id": uuid.uuid4().hex[:12],
+        "project": project,
+        "name": job_name,
+        "pid": pid,
+        "t0": j.get("t0"),
+        "root": chosen["root"],
+        "queue": chosen["queue"],
+        "requeue": bool(requeue),
+        "by": actor,
+        "t": now,
+    }
+    res = _run_remote(th, target_home, _REMOTE_KILL, {
+        "worker_home": target_home, "host": th, "req": req,
+    }, ssh_fn=ssh_fn)
+
+    mode_txt = "按作废重排（不写 .failed）" if requeue else "记为人工终止（写 .failed，不自动重拉）"
+    via_txt = f"（经 {pcfg['host_id']} 定位到主机 {th}）" if pcfg else ""
+    dedup_txt = "（已有相同的待处理终止请求）" if res.get("dedup") else ""
+    msg = f"{actor} 下发受控终止 {th}:{job_name}（项目 {project}，PID {pid}，{mode_txt}）{via_txt}{dedup_txt}"
+    log_events([{
+        "kind": "kill", "host": th, "project": project,
+        "action": "kill", "actor": actor, "name": job_name,
+        "pid": pid, "requeue": bool(requeue),
+        "queue": f"{chosen['root']}/{chosen['queue']}" if chosen["root"] and chosen["queue"] else None,
+        "msg": msg,
+    }])
+    return {
+        "ok": True, "host": th, "project": project, "job": job_name,
+        "pid": pid, "t0": j.get("t0"), "root": chosen["root"], "queue": chosen["queue"],
+        "requeue": bool(requeue), "dedup": bool(res.get("dedup")),
+        "out": f"[labmon] {msg}；worker 将向进程组发 SIGTERM（宽限 10s 未退再发 SIGKILL）\n",
     }
