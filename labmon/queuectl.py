@@ -8,6 +8,7 @@ from __future__ import annotations
 import inspect
 import json
 import posixpath
+import re
 import shlex
 from pathlib import PurePosixPath
 
@@ -24,9 +25,11 @@ from .worker import deps as WD
 from .worker import pure as WP
 from .worker import queue as WQ
 
-QUEUE_MAX_BYTES = 256 * 1024   # POST /api/queue/{add,rm,move} 请求体上限（256 KiB）
+QUEUE_MAX_BYTES = 256 * 1024   # POST /api/queue/{add,rm,move,par,new} 请求体上限（256 KiB）
 MAX_BATCH_LINES = 500          # 单次批量追加/移除/挪行上限
 MAX_NAME_LEN = 128             # 单个任务名长度上限
+_QUEUE_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_PAR_ASSIGN_RE = re.compile(r"(?<![\w-])par=\d+")
 
 
 class QueueError(Exception):
@@ -178,6 +181,95 @@ def validate_line(line: str, *, is_pool: bool = False) -> dict:
     if is_pool and job.get("gang"):
         raise QueueError(400, f"共有算力池清单不支持成组任务（gang=）：{name}")
     return {"name": name, "cmd": cmd, "line": clean, "job": job}
+
+
+def validate_par(par) -> int:
+    """校验清单并行数 par：必须为 1..worker.common.PAR_MAX 的正整数。"""
+    if isinstance(par, bool):
+        raise QueueError(400, f"并行数 par 必须是 1..{WC.PAR_MAX} 的正整数")
+    try:
+        val = int(par)
+    except (TypeError, ValueError):
+        raise QueueError(400, f"并行数 par 必须是 1..{WC.PAR_MAX} 的正整数：{par!r}") from None
+    if isinstance(par, float) and par != val:
+        raise QueueError(400, f"并行数 par 必须是整数：{par!r}")
+    if val < 1 or val > WC.PAR_MAX:
+        raise QueueError(400, f"并行数 par 超出允许范围（1..{WC.PAR_MAX}）：{val}")
+    return val
+
+
+def rewrite_par_header(text: str, par: int) -> str:
+    """原子更新清单头部 `# labmon: par=N`（无头部则插入首行，已有则就地替换第一处匹配）。"""
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        if WC.PAR_RE.match(line):
+            lines[i] = _PAR_ASSIGN_RE.sub(f"par={par}", line, count=1)
+            return "\n".join(lines) + "\n"
+    lines.insert(0, f"# labmon: par={par}")
+    return "\n".join(lines) + "\n"
+
+
+def validate_new_queue_name(jobs: str) -> str:
+    """校验新建清单文件名：相对路径、无路径穿越与控制字符、段名安全、必须以 .txt 结尾。"""
+    if not isinstance(jobs, str) or not jobs.strip():
+        raise QueueError(400, "缺少新清单文件名")
+    if "\x00" in jobs or "\r" in jobs or "\n" in jobs:
+        raise QueueError(400, "清单文件名包含非法控制字符")
+    raw = jobs.strip()
+    if posixpath.isabs(raw):
+        raise QueueError(400, f"新清单文件名必须是相对路径：{raw}")
+    parts = PurePosixPath(raw).parts
+    if not parts or ".." in parts:
+        raise QueueError(400, f"新清单文件名不允许包含 .. 路径穿越：{raw}")
+    nj = posixpath.normpath(raw)
+    if nj in ("", ".", "/"):
+        raise QueueError(400, f"新清单文件名无效：{raw}")
+    for seg in PurePosixPath(nj).parts:
+        if seg in (".", "..") or not _QUEUE_SEG_RE.fullmatch(seg):
+            raise QueueError(400, f"新清单文件名含非法字符「{seg}」（仅允许字母、数字、_、.、-）")
+    if not nj.endswith(".txt") or nj == ".txt" or nj.endswith("/.txt"):
+        raise QueueError(400, f"新清单文件名必须以 .txt 结尾：{nj}")
+    return nj
+
+
+def build_env_text(jobs: str, base_env: str | None = None) -> tuple[str, str, str]:
+    """生成新清单配套 .env 内容与独立的 QUEUE_STATE / QUEUE_LOGS 相对路径。
+    若提供 base_env（--env-from），复用其余环境变量并强制重写为与原清单隔离的新目录。"""
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", jobs[:-4]).strip("_") or "queue"
+    state_rel = f"results/_queue_{stem}"
+    logs_rel = f"results/_logs_{stem}"
+    if not base_env:
+        return f"QUEUE_STATE={state_rel}\nQUEUE_LOGS={logs_rel}\n", state_rel, logs_rel
+
+    old_st_m = re.search(r"^QUEUE_STATE=(\S+)", base_env, re.M)
+    old_lg_m = re.search(r"^QUEUE_LOGS=(\S+)", base_env, re.M)
+    old_st = old_st_m.group(1).strip("\"'") if old_st_m else None
+    old_lg = old_lg_m.group(1).strip("\"'") if old_lg_m else None
+    if old_st and posixpath.normpath(old_st) == posixpath.normpath(state_rel):
+        state_rel = f"{state_rel}_new"
+    if old_lg and posixpath.normpath(old_lg) == posixpath.normpath(logs_rel):
+        logs_rel = f"{logs_rel}_new"
+
+    out_lines: list[str] = []
+    seen_st = False
+    seen_lg = False
+    for ln in base_env.splitlines():
+        if re.match(r"^QUEUE_STATE=", ln):
+            if not seen_st:
+                out_lines.append(f"QUEUE_STATE={state_rel}")
+                seen_st = True
+            continue
+        if re.match(r"^QUEUE_LOGS=", ln):
+            if not seen_lg:
+                out_lines.append(f"QUEUE_LOGS={logs_rel}")
+                seen_lg = True
+            continue
+        out_lines.append(ln)
+    if not seen_st:
+        out_lines.append(f"QUEUE_STATE={state_rel}")
+    if not seen_lg:
+        out_lines.append(f"QUEUE_LOGS={logs_rel}")
+    return "\n".join(out_lines) + "\n", state_rel, logs_rel
 
 
 def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, failed: set[str] | None = None,
@@ -409,7 +501,8 @@ def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=N
 # ---------- 远端 Python 3.8+ 原子脚本 ----------
 _REMOTE_COMMON = (
     "import fcntl, json, os, re, sys\n"
-    "PAR_RE = re.compile(r'^\\s*#\\s*labmon:\\s*par\\s*=\\s*(\\d+)', re.M)\n"
+    "PAR_RE = re.compile(r'^[ \\t]*#[ \\t]*labmon:.*?(?<![\\w-])par=(\\d+)', re.M)\n"
+    "PAR_ASSIGN_RE = re.compile(r'(?<![\\w-])par=\\d+')\n"
     "def _env_state(root, jobs):\n"
     "    envf = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
     "    txt = ''\n"
@@ -683,6 +776,122 @@ _REMOTE_EXTRACT = _REMOTE_COMMON + (
     "        sys.exit(2)\n"
     "    lines = [by_name[n] for n in names]\n"
     "print(json.dumps({'ok': True, 'lines': lines, 'done': sorted(done), 'failed': sorted(failed)}, ensure_ascii=False))\n"
+)
+
+_REMOTE_PAR = _REMOTE_COMMON + (
+    "cfg = json.loads(sys.argv[1])\n"
+    "root, jobs, project, par = cfg['root'], cfg['jobs'], cfg['project'], int(cfg['par'])\n"
+    "jp = os.path.join(root, jobs)\n"
+    "if not os.path.isfile(jp):\n"
+    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单文件不存在：%s' % jp}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "lk_path = jp + '.lock'\n"
+    "with open(lk_path, 'w') as lk:\n"
+    "    try:\n"
+    "        fcntl.flock(lk, fcntl.LOCK_EX)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    txt = open(jp).read()\n"
+    "    m = PAR_RE.search(txt or '')\n"
+    "    old_par = max(1, int(m.group(1))) if m else 1\n"
+    "    raw_lines = (txt or '').splitlines()\n"
+    "    replaced = False\n"
+    "    for i, line in enumerate(raw_lines):\n"
+    "        if PAR_RE.match(line):\n"
+    "            raw_lines[i] = PAR_ASSIGN_RE.sub('par=%d' % par, line, count=1)\n"
+    "            replaced = True\n"
+    "            break\n"
+    "    if not replaced:\n"
+    "        raw_lines.insert(0, '# labmon: par=%d' % par)\n"
+    "    new_txt = '\\n'.join(raw_lines) + '\\n'\n"
+    "    st_dir = _env_state(root, jobs)\n"
+    "    cur, done, failed = _read_state(st_dir)\n"
+    "    cyc = _check_cycle(new_txt, project, done, failed, cur)\n"
+    "    if cyc:\n"
+    "        print(json.dumps({'ok': False, 'code': 400, 'error': '调整并行数后依赖成环或窗口死锁，已拒绝落盘：%s' % cyc}, ensure_ascii=False))\n"
+    "        sys.exit(2)\n"
+    "    tmp = '%s.tmp.%d' % (jp, os.getpid())\n"
+    "    with open(tmp, 'w') as f:\n"
+    "        f.write(new_txt)\n"
+    "    os.replace(tmp, jp)\n"
+    "print(json.dumps({'ok': True, 'old_par': old_par, 'par': par}, ensure_ascii=False))\n"
+)
+
+_REMOTE_READ_ENV = (
+    "import json, os, re, sys\n"
+    "cfg = json.loads(sys.argv[1])\n"
+    "root, jobs = cfg['root'], cfg['jobs']\n"
+    "envf = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
+    "if not os.path.isfile(envf):\n"
+    "    print(json.dumps({'ok': True, 'exists': False, 'text': ''}, ensure_ascii=False))\n"
+    "    sys.exit(0)\n"
+    "try:\n"
+    "    txt = open(envf).read()\n"
+    "except OSError as e:\n"
+    "    print(json.dumps({'ok': False, 'code': 502, 'error': '读取源 .env 失败：%s' % e}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "print(json.dumps({'ok': True, 'exists': True, 'text': txt}, ensure_ascii=False))\n"
+)
+
+_REMOTE_NEW = (
+    "import fcntl, json, os, re, sys\n"
+    "cfg = json.loads(sys.argv[1])\n"
+    "root, jobs = cfg['root'], cfg['jobs']\n"
+    "jobs_text, env_text = cfg['jobs_text'], cfg['env_text']\n"
+    "data_root = cfg.get('data_root')\n"
+    "if not os.path.isdir(root):\n"
+    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单目录不存在：%s（请先确认项目目录已初始化）' % root}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "if data_root:\n"
+    "    dr = os.path.expanduser(data_root)\n"
+    "    proj_base = os.path.realpath(os.path.join(dr, 'projects'))\n"
+    "    real_root = os.path.realpath(os.path.expanduser(root))\n"
+    "    try:\n"
+    "        inside = real_root != proj_base and os.path.commonpath((proj_base, real_root)) == proj_base\n"
+    "    except ValueError:\n"
+    "        inside = False\n"
+    "    if not inside:\n"
+    "        print(json.dumps({'ok': False, 'code': 400, 'error': '独立主机须在 %s/projects/<项目>/ 下创建清单，避免污染原代码仓库' % dr.rstrip('/')}, ensure_ascii=False))\n"
+    "        sys.exit(2)\n"
+    "jp = os.path.join(root, jobs)\n"
+    "ep = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
+    "parent = os.path.dirname(jp)\n"
+    "if parent and not os.path.isdir(parent):\n"
+    "    os.makedirs(parent, exist_ok=True)\n"
+    "lk_path = jp + '.lock'\n"
+    "with open(lk_path, 'w') as lk:\n"
+    "    try:\n"
+    "        fcntl.flock(lk, fcntl.LOCK_EX)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    if os.path.exists(jp):\n"
+    "        print(json.dumps({'ok': False, 'code': 409, 'error': '清单文件已存在，禁止覆盖：%s' % jp}, ensure_ascii=False))\n"
+    "        sys.exit(2)\n"
+    "    if os.path.exists(ep):\n"
+    "        print(json.dumps({'ok': False, 'code': 409, 'error': '配套 .env 文件已存在，禁止覆盖：%s' % ep}, ensure_ascii=False))\n"
+    "        sys.exit(2)\n"
+    "    etmp = '%s.tmp.%d' % (ep, os.getpid())\n"
+    "    with open(etmp, 'w') as f:\n"
+    "        f.write(env_text)\n"
+    "    os.replace(etmp, ep)\n"
+    "    jtmp = '%s.tmp.%d' % (jp, os.getpid())\n"
+    "    with open(jtmp, 'w') as f:\n"
+    "        f.write(jobs_text)\n"
+    "    os.replace(jtmp, jp)\n"
+    "print(json.dumps({'ok': True, 'jobs_path': jp, 'env_path': ep}, ensure_ascii=False))\n"
+)
+
+_REMOTE_ROLLBACK_NEW = (
+    "import json, os, re, sys\n"
+    "cfg = json.loads(sys.argv[1])\n"
+    "root, jobs = cfg['root'], cfg['jobs']\n"
+    "for p in (os.path.join(root, jobs), os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))):\n"
+    "    try:\n"
+    "        if os.path.isfile(p):\n"
+    "            os.unlink(p)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "print(json.dumps({'ok': True}, ensure_ascii=False))\n"
 )
 
 
@@ -973,4 +1182,276 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
         "to": {"host": dst["host"], "root": dst["root"], "jobs": dst["jobs"]},
         "moved": clean_names, "before": before_name,
         "out": f"[labmon] {msg}\n",
+    }
+
+
+def parse_queue_target(spec: str) -> tuple[str, str]:
+    """解析 <host|pool|pool:<id>>:<jobs> 目标写法（queue move 的 --from/--to 与 queue new 的 --env-from 共用）。"""
+    s = (spec or "").strip()
+    if s.startswith("pool:"):
+        parts = s.split(":", 2)
+        if len(parts) == 3 and parts[1] and parts[2]:
+            return f"pool:{parts[1]}", parts[2]
+        if len(parts) == 2 and parts[1]:
+            return "pool", parts[1]
+        raise ValueError(f"目标格式不对：{spec}（应为 <主机|pool|pool:<id>>:<清单文件名>）")
+    host, sep, jobs = s.partition(":")
+    if not sep or not host.strip() or not jobs.strip():
+        raise ValueError(f"目标格式不对：{spec}（应为 <主机|pool|pool:<id>>:<清单文件名>）")
+    return host.strip(), jobs.strip()
+
+
+def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par, *,
+            root: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
+    """原子更新已登记清单头部 `# labmon: par=N`（走同一套死锁/并行窗口校验 + flock 原子替换 + 审计）。"""
+    try:
+        LS.need("修改队列清单")
+    except CF.ConfigError as e:
+        raise QueueError(409, str(e)) from e
+    par_val = validate_par(par)
+    target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
+
+    res = _run_remote(target["host"], target["home"], _REMOTE_PAR, {
+        "root": target["root"], "jobs": target["jobs"], "project": project, "par": par_val,
+    }, ssh_fn=ssh_fn)
+
+    old_par = int(res.get("old_par") or 1)
+    actor = who.name if who else "system"
+    msg = f"{actor} 将 {target['host']} 的 {target['jobs']} 并行数调整为 par={par_val}（原 par={old_par}）"
+    log_events([{
+        "kind": "queue_edit", "host": target["host"], "project": project,
+        "action": "par", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
+        "old_par": old_par, "par": par_val, "msg": msg,
+    }])
+    return {
+        "ok": True, "host": target["host"], "root": target["root"], "jobs": target["jobs"],
+        "project": project, "old_par": old_par, "par": par_val,
+        "out": f"[labmon] {msg}\n",
+    }
+
+
+def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
+                        root: str | None = None, snap: dict | None = None) -> dict:
+    """定位 --env-from 指定的同项目已有清单（支持 `<jobs>` 或 `<host|pool|pool:<id>>:<jobs>`）。"""
+    raw = (env_from or "").strip()
+    if not raw:
+        raise QueueError(400, "--env-from 不能为空")
+    if "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise QueueError(400, "--env-from 包含非法控制字符")
+    snap = snapshot() if snap is None else snap
+    if ":" in raw:
+        try:
+            sh, sj = parse_queue_target(raw)
+        except ValueError as e:
+            raise QueueError(400, str(e)) from e
+        if who is not None and who.role != "admin":
+            if WP.is_pool_id(sh) or sh.startswith("pool:"):
+                pcfg = pool_for_target(sh)
+                if pcfg is None or not PO.member(who, pcfg["id"]):
+                    raise QueueError(403, f"你没有使用源算力池 {sh} 的权限")
+            elif not U.may_host(who, sh):
+                raise QueueError(403, f"你没有使用源主机 {sh} 的权限")
+        return _resolve_reg(who, project, sh, sj, root=root, snap=snap)
+
+    if posixpath.isabs(raw) or ".." in PurePosixPath(raw).parts:
+        raise QueueError(400, f"--env-from 清单路径无效：{raw}")
+    norm_j = posixpath.normpath(raw)
+    norm_r = posixpath.normpath(root.strip()) if root else None
+    matches: list[dict] = []
+    foreign: list[str] = []
+    for x in (snap or {}).get("regs") or []:
+        xh = str(x.get("host") or "")
+        xhome = x.get("home") or None
+        for q in x.get("queues") or []:
+            qr, qj, qp = q.get("root"), q.get("jobs"), q.get("project")
+            if not (qr and qj):
+                continue
+            if posixpath.normpath(str(qj)) != norm_j:
+                continue
+            if qp == project:
+                if who is not None and who.role != "admin" and not U.may_host(who, xh):
+                    qpool = _reg_pool_id(q)
+                    if not (qpool and PO.member(who, qpool)):
+                        continue
+                matches.append({
+                    "host": xh, "root": posixpath.normpath(str(qr)), "jobs": posixpath.normpath(str(qj)),
+                    "project": project, "pool": _reg_pool_id(q), "home": xhome,
+                    "standalone": bool(x.get("standalone")),
+                })
+            elif qp:
+                foreign.append(str(qp))
+    if not matches:
+        if foreign:
+            if who is not None and who.role != "admin":
+                raise QueueError(403, f"源清单 {raw} 不属于你的项目 {project}")
+            raise QueueError(409, f"源清单 {raw} 登记在项目 {'、'.join(sorted(set(foreign)))} 名下，不能跨项目复用 .env")
+        code = 403 if (who is not None and who.role != "admin") else 404
+        raise QueueError(code, f"未找到项目 {project} 的源清单 {raw}（用于 --env-from）")
+
+    uniq: dict[tuple[str, str], dict] = {}
+    for m in matches:
+        k = (m["root"], m["jobs"])
+        if k not in uniq or (WP.is_pool_id(uniq[k]["host"]) and not WP.is_pool_id(m["host"])):
+            uniq[k] = m
+    if len(uniq) > 1 and norm_r:
+        filtered = {k: v for k, v in uniq.items() if k[0] == norm_r}
+        if filtered:
+            uniq = filtered
+    if len(uniq) > 1:
+        dirs = "、".join(sorted({m["root"] for m in uniq.values()}))
+        raise QueueError(400, f"匹配到多条源清单 {raw}（目录：{dirs}），请用 --root 或 <主机>:<清单> 明确指定")
+    chosen = next(iter(uniq.values()))
+    eff_pool = pool_for_target(f"pool:{chosen['pool']}") if chosen["pool"] else pool_for_target(chosen["host"])
+    check_user_root_fence(who, chosen["root"], eff_pool)
+    return chosen
+
+
+def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
+              root: str | None = None, par: int = 1, env_from: str | None = None,
+              stop: str | None = None, snap: dict | None = None,
+              ssh_fn=None, worker_fn=None) -> dict:
+    """受控新建清单与配套 .env 并自动完成 worker add 登记（防覆盖、路径围栏、跨项目互斥与失败回滚）。"""
+    from . import api as API
+    try:
+        LS.need("修改队列清单")
+    except CF.ConfigError as e:
+        raise QueueError(409, str(e)) from e
+    if not project or not PJ.ID_RE.fullmatch(project):
+        raise QueueError(400, "缺少或非法的项目 id")
+    if bad := API.unknown_project(project, require=True):
+        raise QueueError(404 if "没有项目" in bad else 409, bad)
+    if not host or not isinstance(host, str) or not host.strip():
+        raise QueueError(400, "缺少目标主机或算力池标识")
+    hid = host.strip()
+    par_val = validate_par(par)
+    if stop is not None and stop not in ("boundary", "term"):
+        raise QueueError(400, f"非法的停止策略 stop：{stop}（仅支持 boundary 或 term）")
+    nj_raw = validate_new_queue_name(jobs)
+
+    snap = snapshot() if snap is None else snap
+    want_pool = WP.is_pool_id(hid) or hid.startswith("pool:")
+    data_root: str | None = None
+    if want_pool:
+        try:
+            pcfg = CF.resolve_pool(hid)
+        except CF.ConfigError as e:
+            raise QueueError(400, str(e)) from e
+        if pcfg is None:
+            raise QueueError(404, f"未配置算力池 {hid}")
+        if not pcfg.get("active_hosts"):
+            raise QueueError(409, f"算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机")
+        target_hid = pcfg["host_id"]
+        target_home = pcfg.get("worker_home")
+        standalone = False
+        eff_pool = pcfg
+    else:
+        if ep := PO.exclusive_pool(hid):
+            raise QueueError(
+                400,
+                f"主机 {hid} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），禁止直接新建登记到单台；"
+                f"请改用：labmon queue new {ep['host_id']} {nj_raw} --project {project}",
+            )
+        hc = next((h for h in CF.active_hosts() if str(h["id"]) == hid), None)
+        if hc is None:
+            raise QueueError(404, f"主机清单中没有在用主机 {hid}")
+        if hc.get("member_auto"):
+            if CF.is_other_member_auto(hc, who):
+                holder = hc.get("member_holder") or CF.member_owner(hc) or "他人"
+                raise QueueError(403, f"主机 {hid} 是 {holder} 自动接入的个人服务器，不能给他人项目使用")
+            from . import overview as O
+            allowed = O._host_allowed_projects(hc)
+            if allowed is not None and project not in allowed:
+                raise QueueError(403, f"主机 {hid} 仅限持有人本人名下的项目使用，不能登记项目 {project}")
+        target_hid = str(hc["id"])
+        target_home = hc.get("worker_home")
+        standalone = CF.is_standalone(hc)
+        eff_pool = pool_for_target(target_hid)
+        if standalone and not hc.get("allow_outside_root") and hc.get("data_root"):
+            data_root = str(hc["data_root"])
+
+    src_reg = _resolve_env_source(who, project, env_from, root=root, snap=snap) if env_from else None
+
+    eff_root = root.strip() if isinstance(root, str) and root.strip() else None
+    if not eff_root and src_reg:
+        eff_root = src_reg["root"]
+    if not eff_root:
+        cand_roots: set[str] = set()
+        wh_norm = target_home.rstrip("/") if isinstance(target_home, str) and target_home else None
+        for x in (snap or {}).get("regs") or []:
+            xh = str(x.get("host") or "")
+            x_sa = bool(x.get("standalone"))
+            if standalone:
+                if xh != target_hid:
+                    continue
+            elif wh_norm:
+                if x_sa:
+                    continue
+                xhome = x.get("home")
+                if isinstance(xhome, str) and xhome and xhome.rstrip("/") != wh_norm:
+                    continue
+            for q in x.get("queues") or []:
+                if q.get("project") == project and q.get("root"):
+                    cand_roots.add(posixpath.normpath(str(q["root"])))
+        if len(cand_roots) == 1:
+            eff_root = next(iter(cand_roots))
+        else:
+            hint = f"（当前有多个目录：{'、'.join(sorted(cand_roots))}）" if cand_roots else ""
+            raise QueueError(400, f"请用 --root 明确指定新清单所在目录{hint}")
+
+    nr, nj = check_queue_path(eff_root, nj_raw)
+    if data_root and posixpath.isabs(data_root):
+        proj_base = posixpath.normpath(posixpath.join(data_root, "projects"))
+        if nr == proj_base or not nr.startswith(proj_base + "/"):
+            raise QueueError(400, f"独立主机须在 {data_root.rstrip('/')}/projects/<项目>/ 下创建清单，避免污染原代码仓库")
+    check_cross_project(nr, nj, project, snap, home=target_home, host=target_hid, standalone=standalone)
+    check_user_root_fence(who, nr, eff_pool)
+
+    base_env: str | None = None
+    if src_reg:
+        env_res = _run_remote(src_reg["host"], src_reg["home"], _REMOTE_READ_ENV, {
+            "root": src_reg["root"], "jobs": src_reg["jobs"],
+        }, ssh_fn=ssh_fn)
+        base_env = env_res.get("text") if env_res.get("exists") else None
+
+    env_text, state_rel, logs_rel = build_env_text(nj, base_env)
+    jobs_text = f"# labmon: par={par_val}\n" if par_val > 1 else ""
+    env_rel = re.sub(r"\.txt$", ".env", nj)
+
+    _run_remote(target_hid, target_home, _REMOTE_NEW, {
+        "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text, "data_root": data_root,
+    }, ssh_fn=ssh_fn)
+
+    def _rollback():
+        try:
+            _run_remote(target_hid, target_home, _REMOTE_ROLLBACK_NEW, {"root": nr, "jobs": nj}, ssh_fn=ssh_fn)
+        except Exception:
+            pass
+
+    wfn = worker_fn or API.worker
+    try:
+        wres = wfn("add", hid, [nr, nj], project=project, stop=stop,
+                   own=bool(who and who.role != "admin"), who=who)
+    except Exception:
+        _rollback()
+        raise
+    if not isinstance(wres, dict) or int(wres.get("rc", 1)) != 0:
+        _rollback()
+        detail = (wres.get("usage") or wres.get("err") or wres.get("out") or "worker add 登记失败").strip() if isinstance(wres, dict) else "worker add 登记失败"
+        raise_add_conflict(detail)
+        code = 400 if (isinstance(wres, dict) and wres.get("usage")) else 409
+        raise QueueError(code, f"新建清单后自动登记失败，已回滚清理新建文件：{detail}")
+
+    actor = who.name if who else "system"
+    src_desc = f"{src_reg['host']}:{src_reg['jobs']}" if src_reg else None
+    extra = f"（复用 {src_desc} 的 .env，par={par_val}）" if src_desc else (f"（par={par_val}）" if par_val > 1 else "")
+    msg = f"{actor} 在 {target_hid} 新建并登记清单 {nr}/{nj}{extra}（QUEUE_STATE={state_rel}，QUEUE_LOGS={logs_rel}）"
+    log_events([{
+        "kind": "queue_edit", "host": target_hid, "project": project,
+        "action": "new", "actor": actor, "queue": f"{nr}/{nj}",
+        "par": par_val, "env_from": src_desc, "msg": msg,
+    }])
+    return {
+        "ok": True, "host": target_hid, "root": nr, "jobs": nj, "env": env_rel,
+        "project": project, "par": par_val, "queue_state": state_rel, "queue_logs": logs_rel,
+        "env_from": src_desc, "out": f"[labmon] {msg}\n",
     }

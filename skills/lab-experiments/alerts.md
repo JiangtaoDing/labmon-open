@@ -70,7 +70,7 @@
 - `rebalance:<项目>:<目标>:<原主机>/<清单>/<第一行>`：系统推演出更优调度方案。
   1. 通过 `labmon status` 核对最新推演建议；若建议已消失则不处理。
   2. **优先使用 `labmon queue move` 执行挪行**：`labmon queue move --project <id> --from <原主机|pool>:<原清单> --to <目标主机|pool>:<目标清单> --job <任务名> [...] [--before <任务名>]`（锁内校验未跑、先写目标再删源绝不丢任务、且自动拦截带未完 `after=` 的逆序插前）。
-  3. 若目标主机尚无相应环境清单（或建议“在同一台上多开一条车道”），先新建长期清单并配置独立 `QUEUE_STATE` 执行 `labmon worker add` 登记，再用 `labmon queue move` 迁入未跑任务。
+  3. 若目标主机尚无相应环境清单（或建议“在同一台上多开一条车道”），直接用 `labmon queue par` 调大并行数，或用 `labmon queue new <目标主机|pool> <新清单.txt> --env-from <原清单.txt> --project <id>` 一键新建并登记独立 `QUEUE_STATE` 清单，再用 `labmon queue move` 迁入未跑任务。
   4. 涉及跨机拷贝大文件时综合权衡耗时；若决定不采纳，向用户说明原因。
 - `rebalance:<项目>:room:<主机>`：相关主机算力未吃满，运行 `fit --list` 并将排队任务分散至空闲主机。
 - `rebalance:<项目>:est`：队首缺失时长估计导致无法推演，补齐 `est_min=`。

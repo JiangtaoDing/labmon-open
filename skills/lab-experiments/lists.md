@@ -17,14 +17,16 @@ labmon worker add pool[:<池id>] <目录> <清单> --project <id>    # 提交给
 labmon worker status pool[:<池id>]                              # 查看共有算力池各机余量与待放清单
 labmon worker fit pool[:<池id>] <目录> <清单> --list --project <id>   # 评估该清单在共有池各机可开车道
 labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]   # 查看已登记队列及任务行状态（只读）
+labmon queue new <主机|pool> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]  # 受控新建清单与配套 .env（自动隔离 QUEUE_STATE/QUEUE_LOGS）并自动完成 worker add 登记
+labmon queue par <主机|pool> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
 labmon queue add <主机|pool> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
 labmon queue rm <主机|pool> <清单> --project <id> --job <任务名>      # 受控原子移除未跑任务行（禁止删除运行中任务）
 labmon queue move --project <id> --from <主机|pool>:<清单> --to <主机|pool>:<清单> --job <任务名> [--before <任务名>]  # 同项目跨清单安全挪行
 ```
 
 - 统一使用 labmon worker 管理队列，不自建旧式脚本。
-- **增删行与插队首选 `labmon queue add / rm / move`**：共有池与常规已登记清单增删任务行、跨清单挪行优先通过受控队列命令完成（内置语法/重名/成环校验、权限隔离、路径围栏与远端 `flock` 原子替换，且记入审计日志），避免不同客户端直接手改 `.txt` 写坏或并发写乱。底层仍保留 `.txt` 为唯一真相源，仅在首次建空清单或调整头部 `# labmon: par=N` 等结构编辑时整体替换写入临时文件后 `mv` 覆盖。
-- **一条清单只归一台**：将已有清单 `worker add` 到新主机等于**从原主机搬走**。需多机并行时，创建新清单文件（同目录，复制 `.env` 并配置独立的 `QUEUE_STATE` 与 `QUEUE_LOGS`）后登记。
+- **队列操作一律走 `labmon queue new / par / add / rm / move`**：无论是新建清单与配套 `.env`、调整头部 `# labmon: par=N` 并行数，还是增删任务行与跨清单挪行，**一律通过受控队列命令完成**（内置语法/重名/成环与并行窗口死锁校验、权限隔离、路径围栏、防覆盖与远端 `flock` 原子替换，且记入审计日志），**不要再直接 SSH 手改或手写队列 `.txt` / `.env` 文件**。底层仍以共享盘/服务器上的 `.txt` 为唯一真相源。
+- **一条清单只归一台**：将已有清单 `worker add` 到新主机等于**从原主机搬走**。需多机并行时，直接用 `labmon queue new <目标主机|pool> <新清单.txt> --env-from <已有清单.txt> [--par N] --project <id>` 一键新建带独立 `QUEUE_STATE`/`QUEUE_LOGS` 的清单并完成登记。
 - 失败任务留 `<状态目录>/<名称>.failed` 并跳过，修复后删除该 `.failed` 文件即自动重跑（若清单已跑空休眠且未改动清单内容，需 `touch` 清单文件或重新 `worker add` 唤醒）。
 
 ## 文件放哪
@@ -81,11 +83,11 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
 ## 排到哪台、开不开并行
 
 - **建立长期清单**：每台主机按资源类型（GPU 槽、重显存槽、纯 CPU 槽）建立固定的长期清单文件（位于项目共享盘 `queues/` 下，工作目录固定在项目主目录），后续新任务均追加到相应清单末尾。跑空满 2 天的登记 worker 会自动休眠，追加新任务自动唤醒，无需重新 `worker add`；确定废弃的清单执行 `labmon worker rm` 摘除。
-- **同机多任务并发（`# labmon: par=N`）**：同一份清单中互不依赖的任务，在清单头部添加 `# labmon: par=N`，worker 会在该主机自动并发执行至多 N 行，跑完一行补一行，无需拆分成多份清单。
+- **同机多任务并发（`# labmon: par=N`）**：同一份清单中互不依赖的任务，用 `labmon queue par <主机|pool> <清单> <N> --project <id>`（或新建时 `labmon queue new ... --par N`）设置并行数，worker 会在该主机自动并发执行至多 N 行，跑完一行补一行，无需拆分成多份清单。
 - **跨机评估与分配（`fit --list`）**：
   1. 新批次任务先汇总在一份清单中，执行 `labmon worker fit <任一主机> <目录> <清单> --list --project <id>`。
   2. 系统按清单顺序模拟准入，输出各共用目录主机当前可新增的车道数及推荐分配。
-  3. 对当前主机：调大清单的 `par=N`（`N` 取 fit 说能新增的车道数加上已在跑的行数）。对其他主机：分配到该主机空闲的长期清单中，或新建长期清单登记 `worker add`。
+  3. 对当前主机：用 `labmon queue par <主机> <清单> <N> --project <id>` 调大并行数（`N` 取 fit 说能新增的车道数加上已在跑的行数）。对其他主机：用 `labmon queue move` 挪入该主机空闲的长期清单，或先 `labmon queue new <目标主机|pool> <新清单.txt> --env-from <原清单.txt> --project <id>` 新建登记后再挪行。
   4. 遇到借来新机、主机仅剩保活、或同机资源释放时，主动重跑 `fit --list` 扩展车道。
 - **核对瓶颈**：卡吃不满且 fit 提示跑满分配核数时，在清单行调大 `cpus=` 加核；若提示容器被限流，则在代码或环境变量中减少线程与进程数。
 

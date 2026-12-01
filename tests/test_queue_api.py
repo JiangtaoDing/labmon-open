@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import fixtures  # noqa: E402
+import fixtures  # noqa: E402, F401
 from fixtures import NO_HOSTS, bearer_opener, make_token, post_req  # noqa: E402
 
 os.environ["LABMON_LAN"] = "on"
@@ -179,6 +179,54 @@ class QueueValidationTest(unittest.TestCase):
                 self.assertIn("禁止跨项目登记同一清单", buf.getvalue())
             finally:
                 WC.HOME = old_home
+
+    def test_validate_par_new_name_and_env_builder(self):
+        """#336：par 范围校验、头部重写、新清单名校验与 .env 隔离生成。"""
+        self.assertEqual(QCTL.validate_par(1), 1)
+        self.assertEqual(QCTL.validate_par("4"), 4)
+        self.assertEqual(QCTL.validate_par(WC.PAR_MAX), WC.PAR_MAX)
+        for bad in (0, -1, WC.PAR_MAX + 1, True, False, 1.5, "abc", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(QCTL.QueueError) as cm:
+                    QCTL.validate_par(bad)
+                self.assertEqual(cm.exception.code, 400)
+
+        # 无头部插入首行；已有头部就地替换并保留同行的其他注释
+        self.assertEqual(QCTL.rewrite_par_header("j1 | echo 1\n", 3), "# labmon: par=3\nj1 | echo 1\n")
+        self.assertEqual(
+            QCTL.rewrite_par_header("# header\n# labmon: par=2  # note\nj1 | echo 1\n", 5),
+            "# header\n# labmon: par=5  # note\nj1 | echo 1\n",
+        )
+
+        # 新清单名：必须相对路径、安全字符且以 .txt 结尾
+        self.assertEqual(QCTL.validate_new_queue_name("queues/gpu_29.txt"), "queues/gpu_29.txt")
+        for bad_q in ("", "   ", "/abs/q.txt", "../q.txt", "a/../b.txt", "q.env", "q", ".txt", "sub/.txt", "bad name.txt", "a;b.txt", "q.txt\n"):
+            with self.subTest(bad_q=bad_q):
+                with self.assertRaises(QCTL.QueueError) as cm:
+                    QCTL.validate_new_queue_name(bad_q)
+                self.assertEqual(cm.exception.code, 400)
+
+        # .env 最小生成与 --env-from 复用（保证独立 QUEUE_STATE / QUEUE_LOGS）
+        min_env, st_rel, lg_rel = QCTL.build_env_text("queues/gpu_2.txt")
+        self.assertEqual(st_rel, "results/_queue_queues_gpu_2")
+        self.assertEqual(lg_rel, "results/_logs_queues_gpu_2")
+        self.assertIn(f"QUEUE_STATE={st_rel}\n", min_env)
+        self.assertIn(f"QUEUE_LOGS={lg_rel}\n", min_env)
+
+        base = "PY=/opt/conda/bin/python\nQUEUE_STATE=results/_q1\nQUEUE_LOGS=results/_l1\nHF_HOME=/data/hf\n"
+        cloned, cst, clg = QCTL.build_env_text("q3.txt", base)
+        self.assertIn("PY=/opt/conda/bin/python\n", cloned)
+        self.assertIn("HF_HOME=/data/hf\n", cloned)
+        self.assertIn(f"QUEUE_STATE={cst}\n", cloned)
+        self.assertIn(f"QUEUE_LOGS={clg}\n", cloned)
+        self.assertNotIn("results/_q1", cloned)
+        self.assertNotIn("results/_l1", cloned)
+
+        # 若原 .env 恰好与默认派生目录同名，自动加 _new 避免冲突
+        clash_base = "QUEUE_STATE=results/_queue_q3\nQUEUE_LOGS=results/_logs_q3\n"
+        _, cst2, clg2 = QCTL.build_env_text("q3.txt", clash_base)
+        self.assertEqual(cst2, "results/_queue_q3_new")
+        self.assertEqual(clg2, "results/_logs_q3_new")
 
 
 class QueueOpsAndServerTest(unittest.TestCase):
@@ -356,6 +404,99 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(len(evs), 1)
         self.assertEqual(evs[0]["jobs"], ["j3"])
 
+    def test_set_par_update_and_window_deadlock_reject(self):
+        """#336：set_par 正常插入/更新头部、缩窄触发窗口死锁 400 拒绝不落盘、写审计日志。"""
+        amy = self._ident("amy", "user")
+
+        # 1. 原清单无 # labmon: par= 头部 -> 插入首行 par=3
+        res1 = QCTL.set_par(amy, "pa", "h1", "q1.txt", 3, snap=self.snap)
+        self.assertEqual(res1["old_par"], 1)
+        self.assertEqual(res1["par"], 3)
+        self.assertTrue((self.pa_root / "q1.txt").read_text().startswith("# labmon: par=3\n"))
+
+        # 2. 已有头部 -> 就地更新为 par=2
+        res2 = QCTL.set_par(amy, "pa", "h1", "q1.txt", 2, snap=self.snap)
+        self.assertEqual(res2["old_par"], 3)
+        self.assertEqual(res2["par"], 2)
+        self.assertTrue((self.pa_root / "q1.txt").read_text().startswith("# labmon: par=2\n"))
+
+        # 3. 缩窄 par 触发并行窗口死锁 -> 拒绝落盘返 400 且原文件不变
+        (self.pa_root / "q2.txt").write_text(
+            "# labmon: par=3\n"
+            "a1 | echo 1 # after=u1\n"
+            "a2 | echo 2 # after=u1\n"
+            "u1 | echo u1\n"
+        )
+        before_q2 = (self.pa_root / "q2.txt").read_text()
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.set_par(amy, "pa", "h2", "q2.txt", 2, snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertIn("并行窗口 par=2 被占满", cm.exception.msg)
+        self.assertEqual((self.pa_root / "q2.txt").read_text(), before_q2)
+
+        # 4. 缩窄为串行 par=1 同样拦截逆序依赖成环 400
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.set_par(amy, "pa", "h2", "q2.txt", 1, snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertEqual((self.pa_root / "q2.txt").read_text(), before_q2)
+
+        evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit" and e.get("action") == "par"]
+        self.assertEqual(len(evs), 2)
+        self.assertEqual((evs[0]["old_par"], evs[0]["par"]), (3, 2))
+
+    def test_new_queue_empty_env_from_no_overwrite_and_rollback(self):
+        """#336：new_queue 新建空清单、--env-from 独立 QUEUE_STATE/QUEUE_LOGS、防覆盖 409 与登记失败回滚。"""
+        amy = self._ident("amy", "user")
+        (self.pa_root / "q1.env").write_text("PY=/opt/py/bin/python\nQUEUE_STATE=results/_q1\nQUEUE_LOGS=results/_l1\nCUSTOM=ok\n")
+        reg_calls = []
+
+        def ok_worker(sub, hid, rest, **kw):
+            reg_calls.append((sub, hid, rest, kw))
+            return {"rc": 0, "out": "added\n", "err": ""}
+
+        # 1. 不带 --env-from 新建空清单（par=1，自动推导唯一 root）
+        r1 = QCTL.new_queue(amy, "pa", "h1", "queues/fresh.txt", snap=self.snap, worker_fn=ok_worker)
+        self.assertEqual(r1["par"], 1)
+        self.assertEqual(r1["jobs"], "queues/fresh.txt")
+        self.assertEqual((self.pa_root / "queues" / "fresh.txt").read_text(), "")
+        fresh_env = (self.pa_root / "queues" / "fresh.env").read_text()
+        self.assertIn("QUEUE_STATE=results/_queue_queues_fresh\n", fresh_env)
+        self.assertIn("QUEUE_LOGS=results/_logs_queues_fresh\n", fresh_env)
+        self.assertEqual(reg_calls[-1][0:3], ("add", "h1", [str(self.pa_root), "queues/fresh.txt"]))
+
+        # 2. 带 --env-from q1.txt 与 --par 3：继承 root、复用 PY/CUSTOM 并生成独立 QUEUE_STATE/QUEUE_LOGS
+        r2 = QCTL.new_queue(amy, "pa", "h2", "split_h2.txt", par=3, env_from="q1.txt", snap=self.snap, worker_fn=ok_worker)
+        self.assertEqual(r2["par"], 3)
+        self.assertEqual(r2["env_from"], "h1:q1.txt")
+        self.assertEqual((self.pa_root / "split_h2.txt").read_text(), "# labmon: par=3\n")
+        s_env = (self.pa_root / "split_h2.env").read_text()
+        self.assertIn("PY=/opt/py/bin/python\n", s_env)
+        self.assertIn("CUSTOM=ok\n", s_env)
+        self.assertIn("QUEUE_STATE=results/_queue_split_h2\n", s_env)
+        self.assertIn("QUEUE_LOGS=results/_logs_split_h2\n", s_env)
+        self.assertNotIn("results/_q1", s_env)
+
+        # 3. 防覆盖已存在清单返 409
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(amy, "pa", "h2", "split_h2.txt", snap=self.snap, worker_fn=ok_worker)
+        self.assertEqual(cm.exception.code, 409)
+
+        # 4. 登记失败自动回滚清理新建的 .txt 与 .env
+        def fail_worker(*_a, **_kw):
+            return {"rc": 2, "out": "", "err": "mock add failed"}
+
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(amy, "pa", "h1", "rollback_q.txt", par=2, snap=self.snap, worker_fn=fail_worker)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertFalse((self.pa_root / "rollback_q.txt").exists())
+        self.assertFalse((self.pa_root / "rollback_q.env").exists())
+
+        # 5. 检查审计记录
+        evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit" and e.get("action") == "new"]
+        self.assertEqual(len(evs), 2)
+        self.assertEqual(evs[0]["par"], 3)
+        self.assertEqual(evs[0]["env_from"], "h1:q1.txt")
+
     def test_pool_user_root_prefix_fence(self):
         """共有池可选 user_root_prefix 围栏：普通用户越界 403，合法目录放行，管理员不受限。"""
         # 用非回环 ssh 字符串测试 config.pools() 校验，再通过 pool_cfg 直接测围栏函数
@@ -458,6 +599,42 @@ class QueueOpsAndServerTest(unittest.TestCase):
                         "project": "pa", "host": "h1", "jobs": "q1.txt", "lines": ["j11 | echo 11"],
                     }))
                 self.assertEqual(cm.exception.code, 409)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/queue/par", {
+                        "project": "pa", "host": "h1", "jobs": "q1.txt", "par": 2,
+                    }))
+                self.assertEqual(cm.exception.code, 409)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/queue/new", {
+                        "project": "pa", "host": "h1", "jobs": "q_standby.txt",
+                    }))
+                self.assertEqual(cm.exception.code, 409)
+
+            # #336：POST /api/queue/par 正常 200、越权 403
+            with amy_op.open(_post("/api/queue/par", {
+                "project": "pa", "host": "h1", "jobs": "q1.txt", "par": 2,
+            })) as r:
+                d = json.loads(r.read())
+                self.assertEqual(d["par"], 2)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                bob_op.open(_post("/api/queue/par", {
+                    "project": "pa", "host": "h2", "jobs": "q2.txt", "par": 2,
+                }))
+            self.assertEqual(cm.exception.code, 403)
+
+            # #336：POST /api/queue/new 正常 200、越权主机 403
+            with mock.patch.object(A, "worker", return_value={"rc": 0, "out": "ok\n", "err": ""}):
+                with amy_op.open(_post("/api/queue/new", {
+                    "project": "pa", "host": "h1", "jobs": "q_http.txt", "par": 2, "env_from": "q1.txt",
+                })) as r:
+                    d = json.loads(r.read())
+                    self.assertTrue(d["ok"])
+                    self.assertEqual(d["par"], 2)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/queue/new", {
+                        "project": "pa", "host": "h3", "jobs": "q_forbid.txt",
+                    }))
+                self.assertEqual(cm.exception.code, 403)
 
             # POST /api/worker/add 远端返回状态目录冲突时转为 HTTP 409（#314）
             dup_msg = "状态目录 /data/state 已被主机 h1 上登记的 /data/q1.txt 用着：请修改清单旁 .env 中的 QUEUE_STATE\n"
@@ -524,6 +701,22 @@ class QueueCliTest(unittest.TestCase):
              mock.patch("sys.stdin", io.StringIO("# comment\n\nj1 | echo 1\nj2 | echo 2\n")):
             self.assertEqual(CLI.cmd_queue(["add", "29", "q.txt", "--project", "pa", "--stdin"]), 0)
         self.assertEqual(calls[0][2]["lines"], ["j1 | echo 1", "j2 | echo 2"])
+
+        # #336：par 与 new 子命令
+        calls.clear()
+        with mock.patch.object(CLI, "_call", side_effect=fake_call):
+            self.assertEqual(CLI.cmd_queue(["par", "29", "q.txt", "3", "--project", "pa", "--root", "/data/pa"]), 0)
+            self.assertEqual(CLI.cmd_queue([
+                "new", "pool:gpu", "queues/gpu2.txt",
+                "--env-from", "q.txt", "--par", "4", "--root", "/data/pa", "--project", "pa", "--stop", "term",
+            ]), 0)
+        self.assertEqual(calls[0], ("POST", "/api/queue/par", {
+            "project": "pa", "host": "29", "jobs": "q.txt", "par": 3, "root": "/data/pa",
+        }))
+        self.assertEqual(calls[1], ("POST", "/api/queue/new", {
+            "project": "pa", "host": "pool:gpu", "jobs": "queues/gpu2.txt", "par": 4,
+            "env_from": "q.txt", "root": "/data/pa", "stop": "term",
+        }))
 
 
 if __name__ == "__main__":
