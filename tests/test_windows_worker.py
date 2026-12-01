@@ -542,9 +542,12 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertEqual(env["OMP_NUM_THREADS"], "8")   # .env 覆盖默认线程数
             self.assertEqual(env["CUSTOM_X"], "42")
             self.assertIn("-NoProfile", argv)
+            self.assertIn("-OutputFormat", argv)
+            self.assertEqual(argv[argv.index("-OutputFormat") + 1], "Text")
             self.assertIn("-Command", argv)
             script = argv[-1]
             self.assertIn("# labmon-job:j1", script)
+            self.assertIn("-OutputFormat Text -EncodedCommand", script)
             # 外层以独立子 PowerShell（-EncodedCommand）执行用户命令，确保 `exit 0` 不跳过写 .rc
             m_enc = re.search(r"-EncodedCommand '([A-Za-z0-9+/=]+)'", script)
             self.assertIsNotNone(m_enc)
@@ -1092,6 +1095,107 @@ class WindowsTaskScriptContractTest(unittest.TestCase):
         self.assertIn("原生 Windows", intro)
         self.assertIn("install-worker-task.ps1", intro)
         self.assertIn("docs/deploy.md#原生-windows-worker-常驻计划任务", intro)
+
+
+class WindowsDotenvCaseAndPyPathTest(unittest.TestCase):
+    """Issue #420：原生 Windows .env 大小写规范合并与 PY 所属环境 Path 自动注入回归测试。"""
+
+    def test_windows_case_insensitive_merge_and_expand(self):
+        with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False):
+            base = {"Path": r"C:\Windows\System32;C:\Tools", "SystemRoot": r"C:\Windows"}
+            txt = (
+                "PATH=C:\\MyBin;$PATH\r\n"
+                "ALT_PATH=\"$Path;C:\\Extra\"\r\n"
+                "SYS=${systemroot}\\Temp\r\n"
+                "FOO=first\r\n"
+                "foo=second\r\n"
+            )
+            got = OS.parse_dotenv(txt, base)
+            # 保留已有规范键名 Path，不产生 Path 与 PATH 双键冲突
+            self.assertIn("Path", got)
+            self.assertNotIn("PATH", got)
+            self.assertEqual(got["Path"], r"C:\MyBin;C:\Windows\System32;C:\Tools")
+            self.assertEqual(got["ALT_PATH"], r"C:\MyBin;C:\Windows\System32;C:\Tools;C:\Extra")
+            self.assertEqual(got["SYS"], r"C:\Windows\Temp")
+            # 同文件内不同大小写键合并为单键
+            self.assertEqual(got["FOO"], "second")
+            self.assertNotIn("foo", got)
+            # 所有键的小写形式必须唯一
+            self.assertEqual(len({k.lower() for k in got}), len(got))
+
+            # merge_env 对输入自带的大小写冲突键也做规范消重
+            merged = OS.merge_env({"Path": r"C:\A", "PATH": r"C:\B"}, {"path": r"C:\C"})
+            self.assertEqual(merged, {"Path": r"C:\C"})
+
+    def test_posix_dotenv_stays_case_sensitive_and_no_py_inject(self):
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "linux"}, clear=False):
+            py = Path(td) / "env" / "python.exe"
+            py.parent.mkdir(parents=True)
+            py.write_text("", encoding="utf-8")
+            got = OS.parse_dotenv("PATH=/usr/local/bin:$Path\nFOO=1\nfoo=2\n", {"Path": "/orig"})
+            self.assertEqual(got["Path"], "/orig")
+            self.assertEqual(got["PATH"], "/usr/local/bin:/orig")
+            self.assertEqual(got["FOO"], "1")
+            self.assertEqual(got["foo"], "2")
+            # POSIX 下 inject_py_path 零副作用
+            before = {"PATH": "/usr/bin", "PY": str(py)}
+            after = OS.inject_py_path(dict(before))
+            self.assertEqual(after, before)
+
+    def test_inject_py_path_conda_venv_dedup_and_guards(self):
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "powershell"}, clear=False):
+            root = Path(td)
+            # 1) Conda 环境：含 python.exe、Scripts、Library/bin
+            conda_dir = root / "miniconda" / "envs" / "pt24"
+            conda_scripts = conda_dir / "Scripts"
+            conda_lib_bin = conda_dir / "Library" / "bin"
+            conda_scripts.mkdir(parents=True)
+            conda_lib_bin.mkdir(parents=True)
+            conda_py = conda_dir / "python.exe"
+            conda_py.write_text("", encoding="utf-8")
+
+            ef = root / "q.env"
+            # 原 Path 中已包含不同大小写与尾斜杠的 Scripts，验证去重前置且保留系统目录
+            dup_scripts = str(conda_scripts).upper() + "/"
+            ef.write_text(f"PY={conda_py}\nDATA_DIR=D:\\datasets\n", encoding="utf-8")
+            base = {"Path": f"{dup_scripts};C:\\Windows\\System32"}
+            _, job_env, _ = OS.build_job_command("j1", "& $env:PY train.py", str(ef), str(root / "j1.rc"), env=base)
+            self.assertIn("Path", job_env)
+            self.assertNotIn("PATH", job_env)
+            parts = job_env["Path"].split(";")
+            self.assertEqual(parts[:3], [str(conda_dir), str(conda_scripts), str(conda_lib_bin)])
+            self.assertEqual(parts[3:], [r"C:\Windows\System32"])
+            self.assertEqual(job_env["DATA_DIR"], r"D:\datasets")
+
+            # 2) venv / uv 环境（.venv/Scripts/python.exe）与相对 QUEUE_ROOT 路径 + env_of 一致性
+            proj = root / "work" / "projects" / "p_win"
+            venv_scripts = proj / ".venv" / "Scripts"
+            venv_scripts.mkdir(parents=True)
+            venv_py = venv_scripts / "python.exe"
+            venv_py.write_text("", encoding="utf-8")
+            (proj / "queues").mkdir(parents=True)
+            (proj / "queues" / "q.txt").write_text("j1|python train.py\n", encoding="utf-8")
+            (proj / "queues" / "q.env").write_text("py=.venv/Scripts/python.exe\n", encoding="utf-8")
+            q = W.load_queue({"_slug": "s_win", "root": str(proj), "jobs": "queues/q.txt", "project": "p_win"})
+            with mock.patch.dict(os.environ, {"Path": r"C:\Windows\System32"}, clear=False):
+                # 清理可能从 macOS/Linux 宿主继承的 PATH 以便精确断言
+                os.environ.pop("PATH", None)
+                q_env = W.env_of(q)
+            self.assertIn("Path", q_env)
+            self.assertNotIn("PATH", q_env)
+            q_parts = q_env["Path"].split(";")
+            self.assertEqual(P.path_key(q_parts[0], casefold=True), P.path_key(str(venv_scripts), casefold=True))
+            self.assertIn(r"C:\Windows\System32", q_parts)
+
+            # 3) 边界保护：PY 缺失、文件不存在、或非 python.exe 时不修改 Path
+            for bad_py in ("", str(root / "missing" / "python.exe"), str(root / "tool.bat")):
+                if bad_py.endswith(".bat"):
+                    Path(bad_py).write_text("@echo hi\n", encoding="utf-8")
+                src = {"Path": r"C:\Windows\System32", "PY": bad_py}
+                out = OS.inject_py_path(src)
+                self.assertEqual(out["Path"], r"C:\Windows\System32")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@
 1. 平台判定与单测隔离门控（is_windows / win_probe_ok / clk_tck / default_local_dir / find_nvidia_smi）；
 2. 跨平台文件锁（POSIX fcntl.flock；Windows Win32 LockFileEx，缺失句柄时回退 msvcrt.locking）与原子写盘重试；
 3. 进程树与 Win32 Job Object（CREATE_NEW_PROCESS_GROUP + JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE + detach 防重启误杀）；
-4. 纯 Python .env 解析（parse_dotenv）与 Windows PowerShell / cmd 队列命令包装（build_job_command）；
+4. 纯 Python .env 解析（parse_dotenv）、Windows 环境变量大小写规范合并（merge_env）、PY 所属环境 Path 自动前置注入（inject_py_path）与 Windows PowerShell / cmd 队列命令包装（build_job_command）；
 5. Win32 资源与进程树采集（GlobalMemoryStatusEx / GetSystemTimes / GetTickCount64 / CreateToolhelp32Snapshot / GetProcessMemoryInfo）；
 6. Windows 安全停止请求文件写入（write_queue_stop_win，校验路径围栏并防符号链接/重解析点）。
 """
@@ -747,25 +747,81 @@ _DOTENV_KEY_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 _VAR_EXP_RE = re.compile(r"(?<!\\)(?:\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*))")
 
 
-def _expand_dotenv_vars(val, env):
+def _env_get(env, key, *, case_insensitive=False, key_map=None):
+    if not case_insensitive:
+        return env.get(key)
+    if key_map is not None:
+        real = key_map.get(key.lower())
+        return env.get(real) if real is not None else None
+    lk = key.lower()
+    for k, v in env.items():
+        if k.lower() == lk:
+            return v
+    return None
+
+
+def _env_set(env, key, val, *, case_insensitive=False, key_map=None):
+    if not case_insensitive:
+        env[key] = val
+        return key
+    lk = key.lower()
+    if key_map is not None:
+        real = key_map.get(lk)
+        if real is None:
+            real = key
+            key_map[lk] = real
+        env[real] = val
+        return real
+    for k in list(env):
+        if k.lower() == lk:
+            env[k] = val
+            return k
+    env[key] = val
+    return key
+
+
+def merge_env(base_env, overrides=None, *, case_insensitive=None):
+    """跨平台环境变量规范合并（唯一实现）：
+    - Windows（或 case_insensitive=True）：按大小写不敏感匹配已有键名（如保留既有 Path 避免同时出现 Path 与 PATH）；
+    - POSIX（或 case_insensitive=False）：严格大小写敏感合并。"""
+    ci = is_windows() if case_insensitive is None else bool(case_insensitive)
+    if not ci:
+        out = dict(base_env or {})
+        if overrides:
+            out.update(overrides)
+        return out
+    out, km = {}, {}
+    for src in (base_env, overrides):
+        if not src:
+            continue
+        for k, v in src.items():
+            _env_set(out, k, v, case_insensitive=True, key_map=km)
+    return out
+
+
+def _expand_dotenv_vars(val, env, *, case_insensitive=False, key_map=None):
     def repl(m):
         k = m.group(1) or m.group(3)
         default = m.group(2)
-        v = env.get(k)
+        v = _env_get(env, k, case_insensitive=case_insensitive, key_map=key_map)
         if v is None or (default is not None and v == ""):
             return default if default is not None else ""
         return v
     return _VAR_EXP_RE.sub(repl, val)
 
 
-def parse_dotenv(text, base_env=None):
+def parse_dotenv(text, base_env=None, *, case_insensitive=None):
     """纯 Python 解析 .env 文件正文（唯一实现，不依赖 bash，兼容 Python 3.8+）：
     - 兼容 UTF-8 BOM、CRLF (\\r\\n)、空行、# 注释行、可选 `export ` 前缀；
     - 支持单引号字面量 `'...'`、双引号 `\"...\"`（含 \\n/\\r/\\t/\\\"/\\\\/\\$ 转义与 $VAR/${VAR}/${VAR:-def} 展开）、
       无引号值（剥离空白后行尾 ` # 注释` 并展开变量）；
+    - Windows（或 case_insensitive=True）下变量展开与合并按大小写不敏感匹配已有键（避免 Path 与 PATH 双键冲突）；
     - 返回合并后的变量字典（若 base_env 为 None 则只返回本文件解析出的键值）。"""
-    env = dict(base_env) if base_env is not None else {}
+    ci = is_windows() if case_insensitive is None else bool(case_insensitive)
+    env = merge_env(base_env, case_insensitive=ci) if base_env is not None else {}
+    env_keys = {k.lower(): k for k in env} if ci else None
     parsed = {}
+    parsed_keys = {} if ci else None
     if not text:
         return env if base_env is not None else parsed
     raw = text.lstrip("\ufeff")
@@ -799,18 +855,69 @@ def parse_dotenv(text, base_env=None):
                     break
                 buf.append(ch)
                 i += 1
-            lookup = dict(env, **parsed)
-            val = _expand_dotenv_vars("".join(buf), lookup).replace("\\$", "$")
+            val = _expand_dotenv_vars("".join(buf), env, case_insensitive=ci, key_map=env_keys).replace("\\$", "$")
         else:
             # 去掉未转义的行尾空白后 # 注释
             cm = re.search(r"\s+#", rhs)
             if cm:
                 rhs = rhs[:cm.start()].rstrip()
-            lookup = dict(env, **parsed)
-            val = _expand_dotenv_vars(rhs, lookup)
-        parsed[key] = val
-        env[key] = val
+            val = _expand_dotenv_vars(rhs, env, case_insensitive=ci, key_map=env_keys)
+        _env_set(parsed, key, val, case_insensitive=ci, key_map=parsed_keys)
+        _env_set(env, key, val, case_insensitive=ci, key_map=env_keys)
     return env if base_env is not None else parsed
+
+
+def inject_py_path(env, *, cwd=None):
+    """Windows 下若 env 指定了指向存在 `python.exe` 的 `PY`，自动将其所在目录及同级存在的
+    `Scripts`、`Library\\bin` 去重前置注入任务进程 `Path`（兼容 conda / venv / uv，零额外配置）。
+    非 Windows 环境原样返回，不影响 POSIX 路径。"""
+    if not is_windows() or not isinstance(env, dict):
+        return env
+    py_val = (_env_get(env, "PY", case_insensitive=True) or "").strip()
+    if not py_val:
+        return env
+    py_path = py_val
+    if not _P.is_abs_path(py_path):
+        base = cwd or _env_get(env, "QUEUE_ROOT", case_insensitive=True)
+        if base:
+            py_path = os.path.join(base, py_path)
+    tail = re.split(r"[\\/]", py_path)[-1].lower()
+    if tail != "python.exe" or not os.path.isfile(py_path):
+        return env
+    py_dir = os.path.dirname(py_path)
+    if not py_dir:
+        return env
+    cands = [
+        py_dir,
+        os.path.join(py_dir, "Scripts"),
+        os.path.join(py_dir, "Library", "bin"),
+    ]
+    prepend = [d for d in cands if os.path.isdir(d)]
+    if not prepend:
+        return env
+    out = merge_env(env, case_insensitive=True)
+    km = {k.lower(): k for k in out}
+    old_key = km.get("path")
+    old_val = out.get(old_key, "") if old_key is not None else ""
+    parts, seen = [], set()
+    for d in prepend:
+        dk = _P.path_key(d, casefold=True)
+        if dk and dk not in seen:
+            seen.add(dk)
+            parts.append(d)
+    for item in old_val.split(";"):
+        raw_item = item.strip()
+        if not raw_item:
+            continue
+        ik = _P.path_key(raw_item.strip('"'), casefold=True)
+        if ik and ik in seen:
+            continue
+        if ik:
+            seen.add(ik)
+        parts.append(raw_item)
+    target_key = old_key if old_key is not None else "Path"
+    out[target_key] = ";".join(parts)
+    return out
 
 
 def win_shell_kind(shell=None):
@@ -845,12 +952,14 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
             + body + '; echo $? > "$3"'
         args = ["bash", "-c", script, "labmon-job:" + safe_name, env_file or "", cmd, rcf]
         return args, job_env, use_nice_cmd
+    job_env = merge_env(job_env, case_insensitive=True)
     if env_file:
         try:
             with open(env_file, encoding="utf-8", errors="replace") as f:
-                job_env = parse_dotenv(f.read(), job_env)
+                job_env = parse_dotenv(f.read(), job_env, case_insensitive=True)
         except OSError:
             pass
+    job_env = inject_py_path(job_env)
     kind = win_shell_kind(shell)
     if kind == "cmd":
         exe = shutil.which("cmd.exe") or os.environ.get("COMSPEC") or "cmd.exe"
@@ -860,7 +969,7 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
         # 通过环境变量 LABMON_CMD + 独立子 cmd.exe（/d /s /c "!LABMON_CMD!"）隔离用户命令，
         # 确保命令内 `exit` / `exit /b` 仅退出子进程，外层稳定捕获 !ERRORLEVEL! 并写入 .rc。
         cmd_body = re.split(r"\s#", str(cmd or ""), 1)[0].strip()
-        job_env["LABMON_CMD"] = cmd_body
+        _env_set(job_env, "LABMON_CMD", cmd_body, case_insensitive=True)
         job_tag = safe_name.replace('"', "")
         line = '(set "LABMON_JOB=labmon-job:%s") & ("%s" /d /s /c "!LABMON_CMD!") & (>"%s" echo !ERRORLEVEL!) & exit /b !ERRORLEVEL!' % (
             job_tag, exe_q, rc_q
@@ -895,14 +1004,14 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
     ps_script = (
         "# labmon-job:%s\n"
         "$__exe = %s\n"
-        "& $__exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '%s'\n"
+        "& $__exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand '%s'\n"
         "$__ok = $?\n"
         "$__lec = $LASTEXITCODE\n"
         "$__rc = if ($null -ne $__lec) { [int]$__lec } elseif ($__ok) { 0 } else { 1 }\n"
         "[System.IO.File]::WriteAllText(%s, \"$__rc`n\")\n"
         "exit $__rc"
     ) % (safe_name, exe_ps, enc, rc_ps)
-    return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script], job_env, False
+    return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-Command", ps_script], job_env, False
 
 
 # ---------- Windows 重解析点判定与安全写停止请求文件 ----------

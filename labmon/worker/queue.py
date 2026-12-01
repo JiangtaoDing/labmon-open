@@ -400,12 +400,16 @@ def expand(s, env):
 
 def env_of(q):
     """任务看到的变量（不含单格的 $LABMON_SCRATCH）：标准目录加同名 .env。
-    POSIX 有 bash 时与启动任务一致经 bash set -a 读入；Windows 或无 bash 时走纯 Python parse_dotenv。"""
+    POSIX 有 bash 时与启动任务一致经 bash set -a 读入；Windows 或无 bash 时走纯 Python parse_dotenv，
+    Windows 下同步规范化大小写键并按 PY 注入所属环境 Path。"""
     env = dict(os.environ, QUEUE_ROOT=q["root"], LABMON_CACHE=cache_dir(q["project"]))
+    if _OS.is_windows():
+        env = _OS.merge_env(env, case_insensitive=True)
     if q["env"]:
         if _OS.is_windows() or not shutil.which("bash"):
             txt = _C.read(q["env"], "")
-            return _OS.parse_dotenv(txt, env)
+            env = _OS.parse_dotenv(txt, env)
+            return _OS.inject_py_path(env, cwd=q["root"]) if _OS.is_windows() else env
         try:
             out = subprocess.run(["bash", "-c", 'set -a; . "$1" >/dev/null 2>&1; set +a; env -0', "_", q["env"]], cwd=q["root"],
                                  env=env, capture_output=True, timeout=20).stdout
@@ -413,7 +417,7 @@ def env_of(q):
         except (OSError, subprocess.SubprocessError):
             txt = _C.read(q["env"], "")
             return _OS.parse_dotenv(txt, env)
-    return env
+    return _OS.inject_py_path(env, cwd=q["root"]) if _OS.is_windows() else env
 
 
 def masters(p, src):
