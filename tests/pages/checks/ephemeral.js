@@ -67,13 +67,29 @@ module.exports = function register(ctx) {
     clean(page(BC, "#/"), "ephemeral evil #/");
     clean(page(BC, "#/host/colab-t4-01"), "ephemeral evil #/host/colab-t4-01");
   });
-  ta("overview", "#288 我的 Colab 在线实例聚合、项目下拉一键复制与心跳单向远程停机 UI", async () => {
+  ta("overview", "#288/#395 我的 Colab 在线实例聚合、近期使用情况图表与心跳单向远程停机 UI", async () => {
     const S = JSON.parse(JSON.stringify(OVEPH));
+    const usage7 = structuredClone(S.ephemeral_usage);
+    const usage30 = {
+      ...structuredClone(usage7),
+      days: 30, total_gpu_hours: 14.5, total_cu: 28.4, unrated_hours: 1.5,
+      jobs_done: 7, jobs_failed: 2, jobs_running: 1, instance_count: 3,
+      daily: Array.from({length: 30}, (_, i) => ({
+        date: `2026-11-${String((i % 28) + 1).padStart(2, "0")}`,
+        label: `11-${String((i % 28) + 1).padStart(2, "0")}`,
+        gpu_hours: i === 29 ? 2.5 : (i % 6 === 0 ? 1.0 : 0.0),
+        cu: i === 29 ? 4.9 : (i % 6 === 0 ? 1.96 : 0.0),
+        unrated_hours: i === 5 ? 1.5 : 0.0,
+        jobs: i === 29 ? 2 : (i % 6 === 0 ? 1 : 0),
+      })),
+    };
     const calls = [];
     const fakeFetch = async (u, o) => {
       const body = o?.body ? JSON.parse(o.body) : null;
       if (u.startsWith("api/")) calls.push([u, body]);
       if (u === "api/me") return {ok: true, status: 200, json: async () => structuredClone(meUser)};
+      if (u === "api/ephemeral/usage?days=7") return {ok: true, status: 200, json: async () => structuredClone(usage7)};
+      if (u === "api/ephemeral/usage?days=30") return {ok: true, status: 200, json: async () => structuredClone(usage30)};
       if (u === "api/ephemeral/colab-t4-01/stop") {
         return {ok: true, status: 200, json: async () => ({ok: true, host_id: "colab-t4-01", want_stop: true, stop_by: "alice", stop_at: S.generated, msg: "已下发停止指令"})};
       }
@@ -88,19 +104,34 @@ module.exports = function register(ctx) {
                     colab: {enabled: false, balance: 85.5, rate: 1.96, active: 1}};
     const A = mkCtx(ovSrc, S, {hash: "#/me", filename: "overview.js", path: "/pfx/", fetch: fakeFetch, me: meUser});
     A.RR = RR;
-    const meHtml = page(A, "#/me");
-    clean(meHtml, "#288 我的 Colab 聚合");
+    page(A, "#/me");
+    await new Promise(r => setTimeout(r, 0));
+    const meHtml = el(A, "view").innerHTML;
+    clean(meHtml, "#288/#395 我的 Colab 聚合与近期用量");
     has(meHtml, "本人在线 Colab 实例");
     has(meHtml, "Colab T4 #1"); has(meHtml, "Colab · T4"); has(meHtml, "已跑 3.5h / 24h"); has(meHtml, "约 1.96 CU/hr"); has(meHtml, "Google Drive 剩 12.4/15.0 GiB");
     has(meHtml, "默认关闭 · 1.96 CU/hr");
     has(meHtml, 'href="#/host/colab-t4-01"');
     has(meHtml, 'data-ephstop="open"');
-    has(meHtml, 'data-colabproj');
-    has(meHtml, "--project proj-a --job");
-    has(meHtml, "labmon colab sync");
-    // 切换项目下拉应更新一键复制命令中的 --project
-    run(A, `ACC.colabProj = "proj-b"; render(false);`);
-    has(el(A, "view").innerHTML, "--project proj-b --job");
+    // #395：彻底移除无头 CLI 接入命令块，原地替换为近期使用情况图表与实例明细
+    ok(!meHtml.includes("google-colab-cli 无头接入"), "我的 Colab 不应再显示 google-colab-cli 无头接入命令块");
+    ok(!meHtml.includes("data-colabproj"), "不应再有 Colab 接入项目下拉");
+    ok(!meHtml.includes("api/client/ephemeral.py"), "不应再在我的 Colab 放 labmon_ephemeral.py 下载按钮");
+    has(meHtml, "近期使用情况");
+    has(meHtml, "近 7 天"); has(meHtml, "近 30 天");
+    has(meHtml, "6.5</b> 卡·时"); has(meHtml, "14.8</b> CU"); has(meHtml, "另 0.5 卡·时未计入速率");
+    has(meHtml, 'class="colab-usage-svg"');
+    has(meHtml, "colab-t4-01"); has(meHtml, "colab-l4-rel");
+    ok(calls.some(([u]) => u === "api/ephemeral/usage?days=7"), "进入我的 Colab 应自动请求近 7 天用量");
+    // 切换近 30 天应请求 api/ephemeral/usage?days=30 并刷新汇总与柱状图
+    await run(A, `accAct("colab-days", {days: "30"})`);
+    await new Promise(r => setTimeout(r, 0));
+    ok(calls.some(([u]) => u === "api/ephemeral/usage?days=30"), "切换近 30 天应请求 api/ephemeral/usage?days=30");
+    has(el(A, "view").innerHTML, "14.5</b> 卡·时");
+    has(el(A, "view").innerHTML, "28.4</b> CU");
+    // 恶意字符串在用量实例明细里必须全部转义
+    run(A, `ACC.colabUsage = {...ACC.colabUsage, instances: [{host_id: "h" + ${JSON.stringify(BAD)}, accel: "T4" + ${JSON.stringify(BAD)}, gpu_hours: 1, cu: 2, unrated_hours: 0, jobs_done: 1, jobs_failed: 0, jobs_running: 0, projects: ["p" + ${JSON.stringify(BAD)}], last_active: D.generated}]}; render(false);`);
+    clean(el(A, "view").innerHTML, "#395 evil usage");
     // 主机详情页：有写权限在线 Colab 实例显示停止按钮，二次确认后调用 POST api/ephemeral/colab-t4-01/stop 并切换为等待生效禁用态
     const hp = page(A, "#/host/colab-t4-01");
     clean(hp, "#288 主机页停止按钮");
@@ -145,6 +176,8 @@ module.exports = function register(ctx) {
       const body = o?.body ? JSON.parse(o.body) : null;
       if (u === "overview.json") return {ok: true, status: 200, json: async () => structuredClone(nextSnap)};
       if (u === "api/me") return {ok: true, status: 200, json: async () => ({...structuredClone(meUser), colab: {...savedColab}})};
+      if (u === "api/ephemeral/usage?days=7") return {ok: true, status: 200, json: async () => structuredClone(S0.ephemeral_usage)};
+      if (u === "api/ephemeral/usage?days=30") return {ok: true, status: 200, json: async () => ({...structuredClone(S0.ephemeral_usage), days: 30, total_gpu_hours: 12.0})};
       if (u === "api/ephemeral/colab") {
         savedColab = {...savedColab, ...body};
         if (savedColab.enabled) nextSnap.my_colab = {...savedColab}; else delete nextSnap.my_colab;
@@ -184,6 +217,8 @@ module.exports = function register(ctx) {
       const body = o?.body ? JSON.parse(o.body) : null;
       calls.push([u, body]);
       if (u === "api/me") return {ok: true, status: 200, json: async () => ({...structuredClone(meUser), colab: {...savedColab}})};
+      if (u === "api/ephemeral/usage?days=7") return {ok: true, status: 200, json: async () => structuredClone(S0.ephemeral_usage)};
+      if (u === "api/ephemeral/usage?days=30") return {ok: true, status: 200, json: async () => ({...structuredClone(S0.ephemeral_usage), days: 30, total_gpu_hours: 12.0})};
       if (u === "api/ephemeral/colab") {
         savedColab = {...savedColab, ...body};
         return {ok: true, status: 200, json: async () => ({ok: true, colab: {...savedColab}, msg: "已保存"})};
@@ -221,7 +256,14 @@ module.exports = function register(ctx) {
     clean(drwHtml, "#386 #/colab drawer");
     has(drwHtml, "我的 Colab"); has(drwHtml, "关闭总览摘要"); has(drwHtml, 'id="accolabexp"');
     has(drwHtml, "85.5 CU"); has(drwHtml, "约 1.96 CU/hr"); has(drwHtml, "约 4.82 CU/hr");
-    has(drwHtml, "google-colab-cli 无头接入"); has(drwHtml, 'data-ephstop="open"'); has(drwHtml, 'data-ephclean="open"');
+    ok(!drwHtml.includes("google-colab-cli 无头接入"), "抽屉内不应再显示无头 CLI 接入命令块");
+    has(drwHtml, "近期使用情况"); has(drwHtml, 'class="colab-usage-svg"');
+    has(drwHtml, 'data-ephstop="open"'); has(drwHtml, 'data-ephclean="open"');
+    // 保持抽屉打开时，快照更新（D.generated 变化）应自动刷新近期用量（Codex P2 回归）
+    const usageCallsBefore = calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length;
+    run(C, "D.generated += 15; render(false);");
+    await new Promise(r => setTimeout(r, 0));
+    ok(calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length > usageCallsBefore, "快照更新后保持打开的抽屉应自动刷新近期用量");
     // 抽屉内切换开关：即时同步 D.my_colab 并隐藏背景总览 .colab-bar，抽屉保持打开
     await run(C, 'accAct("colab-toggle")');
     ok(!run(C, "D.my_colab"), "抽屉关闭总览摘要后应立即清除 D.my_colab");

@@ -1054,6 +1054,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, self._me(who))
         if path == "/api/ephemeral/colab":
             return self._json(200, EP.get_colab(who.name))
+        if path == "/api/ephemeral/usage":
+            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            raw_days = (qs.get("days") or "7").strip()
+            try:
+                days = int(raw_days)
+            except ValueError:
+                return self._json(400, {"error": "days 只接受 7 或 30"})
+            try:
+                return self._json(200, EP.usage_summary(who, days=days))
+            except EP.EphemeralError as x:
+                return self._json(x.code, {"error": x.msg})
         if path == "/api/users":
             got = U.listing(directory=True)
             for u in got["users"]:                     # 各人填没填推送（#167；目标不给管理员看）
@@ -2373,6 +2384,7 @@ ROUTES = [
     _R("POST", r"/api/notify/send", "project", own="body"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
     _R("POST", r"/api/ephemeral/push", "project", own="body"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
     _R("GET", r"/api/ephemeral/colab", "read"),                         # 个人 Colab 额度摘要读取（#281，仅本人）
+    _R("GET", r"/api/ephemeral/usage", "read"),                         # 临时主机近期用量汇总（#395，严格按项目权限过滤）
     _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）
     _R("POST", r"/api/ephemeral/cleanup", ("project", U.ACCOUNT), own="ephemeral_cleanup"),  # 清理已结束临时主机记录（#366）
     _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop"),  # 临时主机单向远程停机（#288）

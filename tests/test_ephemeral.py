@@ -1654,5 +1654,220 @@ class EphemeralGpuMetricsTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 400)
 
 
+class EphemeralUsageSummaryTest(unittest.TestCase):
+    """#395：_record_usage 附记 accel/cu_rate、历史无速率行兼容、7/30 天聚合与严格跨用户权限隔离。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.hosts_file = Path(self.tmp.name) / "hosts.toml"
+        self.hosts_file.write_text("")
+        env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(Path(self.tmp.name) / "state"),
+            "LABMON_HOSTS": str(self.hosts_file),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        p_started = mock.patch.dict(DP.RUNNING, {"started": 0})
+        p_started.start()
+        self.addCleanup(p_started.stop)
+        self.srv = FX.board(self, scopes=("read", "project"), name="boss", role="admin")
+        self.base = f"http://127.0.0.1:{self.srv.server_port}"
+        self.boss_tok = os.environ["LABMON_TOKEN"]
+        self.amy_tok = FX.make_token("amy", role="user", scopes=("read", "project"))
+        self.bob_tok = FX.make_token("bob", role="user", scopes=("read",))
+        _reg_project("proj-a", "amy", "Amy 项目")
+        _reg_project("proj-b", "boss", "Boss 项目")
+        self.srv.sync()
+
+    def _get(self, path: str, token: str | None = None):
+        headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
+        req = urlreq.Request(self.base + path, headers=headers, method="GET")
+        try:
+            with urlreq.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urlerr.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def test_record_usage_writes_accel_and_cu_rate_and_aggregates(self):
+        now = time.time()
+        # 1) 终态上报写入 accel 与 cu_rate（proj-a，2 小时，T4，1.96 CU/hr）
+        body_a = _sample_payload(
+            host_id="colab-t4-a", label="Colab T4 A", instance_id="inst-a",
+            project="proj-a", client_t=now, closing=True,
+            jobs=[{
+                "id": "job_done_a", "status": "done", "gpus": [0],
+                "start_ts": now - 7200, "end_ts": now, "rc": 0,
+            }],
+        )
+        body_a["accel"] = "T4"
+        body_a["cu_rate"] = 1.96
+        EP.push(body_a, who="amy", t=now)
+        rows = ST.load_rows(ST.usage_file("colab-t4-a"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].get("accel"), "T4")
+        self.assertAlmostEqual(rows[0].get("cu_rate"), 1.96, places=2)
+
+        # 2) 手工补一条历史无 accel/cu_rate 的记录（10 天前，proj-a，1 小时，failed）
+        old_end = now - 10 * 86400
+        old_row = {
+            "t": round(old_end), "s": round(old_end - 3600), "n": "legacy_fail",
+            "p": "proj-a", "root": "ephemeral/colab-legacy", "queue": EP.EPHEMERAL_QUEUE,
+            "g": ["g0"], "gi": [0], "st": "failed", "wait": 0.0, "ngpu": 1,
+        }
+        ST.append_row(ST.usage_file("colab-legacy"), old_row, O.USAGE_KEEP_S, now)
+
+        # 3) 非 ephemeral 队列的历史行不应被统计
+        normal_row = {
+            "t": round(now - 600), "s": round(now - 4200), "n": "srv_job",
+            "p": "proj-a", "root": "/root/proj-a", "queue": "gpu.list",
+            "g": ["g0"], "gi": [0], "st": "done", "wait": 0.0, "ngpu": 1,
+        }
+        ST.append_row(ST.usage_file("srv-a"), normal_row, O.USAGE_KEEP_S, now)
+
+        # 4) 当前运行中的临时主机实时任务（proj-a，已跑 0.5 小时，A100，6.0 CU/hr）
+        body_live = _sample_payload(
+            host_id="colab-a100-a", label="Colab A100", instance_id="inst-live",
+            project="proj-a", client_t=now,
+            jobs=[{
+                "id": "job_run_a", "status": "running", "gpus": [0],
+                "start_ts": now - 1800,
+            }],
+        )
+        body_live["accel"] = "A100"
+        body_live["cu_rate"] = 6.0
+        EP.push(body_live, who="amy", t=now)
+
+        # 5) 他人项目（proj-b）的临时主机记录，不应泄露给 amy 或 bob
+        body_b = _sample_payload(
+            host_id="colab-l4-b", label="Boss L4", instance_id="inst-b",
+            project="proj-b", client_t=now, closing=True,
+            jobs=[{
+                "id": "job_boss", "status": "done", "gpus": [0],
+                "start_ts": now - 3600, "end_ts": now, "rc": 0,
+            }],
+        )
+        body_b["accel"] = "L4"
+        body_b["cu_rate"] = 4.82
+        EP.push(body_b, who="boss", t=now)
+
+        # 校验 HTTP 鉴权与参数
+        code, _ = self._get("/api/ephemeral/usage", token=None)
+        self.assertEqual(code, 401)
+        code, _ = self._get("/api/ephemeral/usage?days=14", token=self.amy_tok)
+        self.assertEqual(code, 400)
+        code, _ = self._get("/api/ephemeral/usage?days=abc", token=self.amy_tok)
+        self.assertEqual(code, 400)
+
+        # amy 近 7 天：仅含 proj-a 的 2h(T4) + 0.5h(A100 running)，不含 10 天前与 proj-b
+        code, d7 = self._get("/api/ephemeral/usage?days=7", token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(d7["days"], 7)
+        self.assertEqual(len(d7["daily"]), 7)
+        self.assertAlmostEqual(d7["total_gpu_hours"], 2.5, delta=0.05)
+        self.assertAlmostEqual(d7["total_cu"], 2.0 * 1.96 + 0.5 * 6.0, delta=0.1)
+        self.assertAlmostEqual(d7["unrated_hours"], 0.0, delta=0.01)
+        self.assertEqual(d7["jobs_done"], 1)
+        self.assertEqual(d7["jobs_failed"], 0)
+        self.assertEqual(d7["jobs_running"], 1)
+        self.assertEqual(d7["instance_count"], 2)
+        inst_ids = {x["host_id"] for x in d7["instances"]}
+        self.assertEqual(inst_ids, {"colab-t4-a", "colab-a100-a"})
+
+        # amy 近 30 天：包含 10 天前无速率的 legacy_fail（1h 计入 unrated_hours，不瞎估 CU）
+        code, d30 = self._get("/api/ephemeral/usage?days=30", token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(d30["days"], 30)
+        self.assertEqual(len(d30["daily"]), 30)
+        self.assertAlmostEqual(d30["total_gpu_hours"], 3.5, delta=0.05)
+        self.assertAlmostEqual(d30["total_cu"], 2.0 * 1.96 + 0.5 * 6.0, delta=0.1)
+        self.assertAlmostEqual(d30["unrated_hours"], 1.0, delta=0.02)
+        self.assertEqual(d30["jobs_done"], 1)
+        self.assertEqual(d30["jobs_failed"], 1)
+        self.assertEqual(d30["jobs_running"], 1)
+        self.assertEqual(d30["instance_count"], 3)
+
+        # bob 无项目：严格为空，绝不泄露 proj-a / proj-b
+        code, dbob = self._get("/api/ephemeral/usage?days=30", token=self.bob_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(dbob["total_gpu_hours"], 0.0)
+        self.assertEqual(dbob["instances"], [])
+
+        # 管理员 boss 可见全部项目（含 proj-a 与 proj-b）
+        code, dboss = self._get("/api/ephemeral/usage?days=7", token=self.boss_tok)
+        self.assertEqual(code, 200)
+        self.assertAlmostEqual(dboss["total_gpu_hours"], 3.5, delta=0.05)
+        self.assertIn("colab-l4-b", {x["host_id"] for x in dboss["instances"]})
+
+    def test_cpu_only_zero_gpu_hours_concurrent_cu_union_and_dst_boundary(self):
+        """Codex P2 回归：纯 CPU 保留 0 GPU 卡时、同实例并发任务按并集计 CU 不重复计费、跨夏令时自然日边界准确。"""
+        now = time.time()
+        # 1) 纯 CPU 任务（gpus=[]，运行时长 1 小时，速率 0.5 CU/hr）：任务数=1，GPU 卡时=0，CU=0.5
+        body_cpu = _sample_payload(
+            host_id="colab-cpu-1", label="Colab CPU", instance_id="inst-cpu",
+            project="proj-a", client_t=now, closing=True,
+            jobs=[{"id": "cpu_job", "status": "done", "gpus": [], "start_ts": now - 3600, "end_ts": now, "rc": 0}],
+        )
+        body_cpu["gpus"] = []
+        body_cpu["accel"] = "CPU"
+        body_cpu["cu_rate"] = 0.5
+        EP.push(body_cpu, who="amy", t=now)
+
+        # 2) 同实例两个时间重叠的 1 小时任务（速率 1.96 CU/hr）：CU 应按 1h 并集估算 1.96，而非 3.92
+        body_ov = _sample_payload(
+            host_id="colab-t4-ov", label="Colab T4 OV", instance_id="inst-ov",
+            project="proj-a", client_t=now, closing=True,
+            jobs=[
+                {"id": "ov_1", "status": "done", "gpus": [0], "start_ts": now - 3600, "end_ts": now, "rc": 0},
+                {"id": "ov_2", "status": "done", "gpus": [0], "start_ts": now - 3600, "end_ts": now, "rc": 0},
+            ],
+        )
+        body_ov["accel"] = "T4"
+        body_ov["cu_rate"] = 1.96
+        EP.push(body_ov, who="amy", t=now)
+
+        code, res = self._get("/api/ephemeral/usage?days=7", token=self.amy_tok)
+        self.assertEqual(code, 200)
+        by_id = {x["host_id"]: x for x in res["instances"]}
+        self.assertEqual(by_id["colab-cpu-1"]["gpu_hours"], 0.0)
+        self.assertEqual(by_id["colab-cpu-1"]["jobs_done"], 1)
+        self.assertAlmostEqual(by_id["colab-cpu-1"]["cu"], 0.5, delta=0.02)
+        self.assertEqual(by_id["colab-t4-ov"]["jobs_done"], 2)
+        self.assertAlmostEqual(by_id["colab-t4-ov"]["cu"], 1.96, delta=0.05)
+
+        # 3) 跨夏令时切换（America/New_York 2026-11-01 回拨 1 小时）：10-31 当地 00:10–00:40 必须落在 2026-10-31
+        old_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "America/New_York"
+            if hasattr(time, "tzset"):
+                time.tzset()
+            import datetime as _dt
+            t_now = _dt.datetime(2026, 11, 2, 12, 0, 0).timestamp()
+            t_s = _dt.datetime(2026, 10, 31, 0, 10, 0).timestamp()
+            t_e = _dt.datetime(2026, 10, 31, 0, 40, 0).timestamp()
+            ST.append_row(
+                ST.usage_file("colab-dst"),
+                {"t": round(t_e), "s": round(t_s), "n": "dst_job", "p": "proj-a",
+                 "root": "ephemeral/colab-dst", "queue": EP.EPHEMERAL_QUEUE,
+                 "g": ["g0"], "gi": [0], "st": "done", "wait": 0.0, "ngpu": 1, "accel": "T4", "cu_rate": 2.0},
+                O.USAGE_KEEP_S, t_now,
+            )
+            ident = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
+            dst_res = EP.usage_summary(ident, days=7, now=t_now)
+            day_map = {d["date"]: d for d in dst_res["daily"]}
+            self.assertAlmostEqual(day_map["2026-10-31"]["gpu_hours"], 0.5, delta=0.02)
+            self.assertEqual(day_map["2026-10-30"]["gpu_hours"], 0.0)
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            if hasattr(time, "tzset"):
+                time.tzset()
+
+
 if __name__ == "__main__":
     unittest.main()

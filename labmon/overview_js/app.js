@@ -191,7 +191,6 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("adopt" in d && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
   if ("extf" in d) return extInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
-  if ("colabproj" in d) { ACC.colabProj = t.value || ""; return render(false); }
   const sel = d.rsel, ack = d.rack;
   if (!RPICK || (!sel && !ack) || FCAP?.pop === "renew" || RPICK.busy) return;      // 输验证码、提交中不改（同 renewDrawer 的 lock）
   const set = sel ? RPICK.sel : RPICK.ack, id = sel || ack;

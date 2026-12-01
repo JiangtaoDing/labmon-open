@@ -1177,6 +1177,33 @@ def overview_ephemeral() -> dict:
         {"p": "proj-a", "n": "colab_s0", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 4800), "t1": int(NOW - 2400), "g": [0], "st": "done"},
         {"p": "proj-a", "n": "colab_s1", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 1800), "t1": int(NOW + 3600), "g": [0], "st": "run"},
     ]
+    d["ephemeral_usage"] = {
+        "days": 7,
+        "since": int(NOW - 6 * 86400),
+        "until": int(NOW),
+        "total_gpu_hours": 6.5,
+        "total_cu": 14.8,
+        "unrated_hours": 0.5,
+        "jobs_done": 3,
+        "jobs_failed": 1,
+        "jobs_running": 1,
+        "instance_count": 2,
+        "daily": [
+            {"date": "2026-11-25", "label": "11-25", "gpu_hours": 0.0, "cu": 0.0, "unrated_hours": 0.0, "jobs": 0},
+            {"date": "2026-11-26", "label": "11-26", "gpu_hours": 1.5, "cu": 2.94, "unrated_hours": 0.0, "jobs": 1},
+            {"date": "2026-11-27", "label": "11-27", "gpu_hours": 0.5, "cu": 0.0, "unrated_hours": 0.5, "jobs": 1},
+            {"date": "2026-11-28", "label": "11-28", "gpu_hours": 0.0, "cu": 0.0, "unrated_hours": 0.0, "jobs": 0},
+            {"date": "2026-11-29", "label": "11-29", "gpu_hours": 2.0, "cu": 3.92, "unrated_hours": 0.0, "jobs": 1},
+            {"date": "2026-11-30", "label": "11-30", "gpu_hours": 1.0, "cu": 4.82, "unrated_hours": 0.0, "jobs": 1},
+            {"date": "2026-12-01", "label": "12-01", "gpu_hours": 1.5, "cu": 3.12, "unrated_hours": 0.0, "jobs": 1},
+        ],
+        "instances": [
+            {"host_id": "colab-t4-01", "accel": "T4", "gpu_hours": 5.0, "cu": 9.98, "unrated_hours": 0.0,
+             "jobs_done": 2, "jobs_failed": 0, "jobs_running": 1, "projects": ["proj-a"], "last_active": int(NOW - 12)},
+            {"host_id": "colab-l4-rel", "accel": "L4", "gpu_hours": 1.5, "cu": 4.82, "unrated_hours": 0.5,
+             "jobs_done": 1, "jobs_failed": 1, "jobs_running": 0, "projects": ["proj-a"], "last_active": int(NOW - 2700)},
+        ],
+    }
     return d
 
 

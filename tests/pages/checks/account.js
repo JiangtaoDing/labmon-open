@@ -705,21 +705,14 @@ module.exports = function register(ctx) {
     const alMan = run(AC4, 'alertsOf({id:"m1",label:"M1",auto:true,member_auto:true,error:null,status_error:null,lan_off:false,status:{t:1},worker_up:false,stopped:"manual:2026-11-27 12:00:00",stopped_blocks:true}).map(x=>x.msg).join("\\n")');
     has(alMan, "已手动停用"); ok(!alMan.includes("看板会自动拉起"), "手动停用不应提示自动拉起");
   });
-  ta("overview", "#241 补齐 4 处前端实用入口：Colab 引导、本地工作盘清理、单机指令撤销与普通用户空态导航", async () => {
-    // 1. 「我的账号 → 概览」的默认折叠「我的 Colab」区与 google-colab-cli 接入引导（#241、#281、#288）
+  ta("overview", "#241/#395 补齐前端实用入口：我的 Colab 近期用量、本地工作盘清理、单机指令撤销与普通用户空态导航", async () => {
+    // 1. 「我的账号 → 概览」的默认折叠「我的 Colab」区：#395 移除无头 CLI 接入命令块，改为近期使用情况空态
     const meHtml = page(mkCtx(ovSrc, OV, {hash: "#/me", filename: "overview.js", path: "/pfx/"}), "#/me");
-    clean(meHtml, "我的账号 Colab 引导");
+    clean(meHtml, "我的账号 Colab 区");
     has(meHtml, "我的 Colab"); has(meHtml, "默认关闭");
-    has(meHtml, "google-colab-cli 无头接入");
-    has(meHtml, 'href="api/client/ephemeral.py" download="labmon_ephemeral.py"');
-    has(meHtml, `python3 labmon_ephemeral.py run --url http://127.0.0.1:8765/pfx --project ${OV.projects[0].id} --job &lt;任务名&gt; --unassign -- python3 train.py`);
-    has(meHtml, "labmon colab sync");
-    has(meHtml, "LABMON_TOKEN"); has(meHtml, 'href="#/me/tokens"');
-    // 无可选项目时回退 <项目ID> 占位
-    const noProjSnap = JSON.parse(JSON.stringify(OV));
-    noProjSnap.projects = [];
-    const meNoProj = page(mkCtx(ovSrc, noProjSnap, {hash: "#/me", filename: "overview.js", path: "/pfx/"}), "#/me");
-    has(meNoProj, "python3 labmon_ephemeral.py run --url http://127.0.0.1:8765/pfx --project &lt;项目ID&gt; --job &lt;任务名&gt; --unassign -- python3 train.py");
+    has(meHtml, "近期使用情况"); has(meHtml, "近 7 天"); has(meHtml, "近 30 天");
+    ok(!meHtml.includes("google-colab-cli 无头接入"), "我的 Colab 不应再保留 google-colab-cli 无头接入命令块");
+    ok(!meHtml.includes('href="api/client/ephemeral.py"'), "我的 Colab 不应再保留 labmon_ephemeral.py 下载链接");
 
     // 2. 独立主机本地工作盘缓存预览与清理（POST /api/worker/clean）
     const S = JSON.parse(JSON.stringify(OV));
