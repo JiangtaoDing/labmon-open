@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
@@ -476,6 +477,26 @@ def detect_started_at(now: Optional[float] = None) -> float:
     return round(cur, 3)
 
 
+def _validate_unassign_delay(value: Any) -> float:
+    """校验延迟释放宽限秒数（允许非负 int/float，拒绝 bool、负数、NaN 与 inf）。"""
+    if isinstance(value, bool):
+        raise ValueError("unassign_delay 必须为非负数字")
+    try:
+        delay = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("unassign_delay 必须为非负数字") from exc
+    if math.isnan(delay) or math.isinf(delay) or delay < 0.0:
+        raise ValueError("unassign_delay 不能为负数或非有限数")
+    return delay
+
+
+def _fmt_delay_s(delay: float) -> str:
+    if delay.is_integer():
+        return str(int(delay))
+    text = "{:.3f}".format(delay).rstrip("0").rstrip(".")
+    return text if text and text != "0" else "{:g}".format(delay)
+
+
 def unassign_runtime() -> bool:
     """尝试调用 google.colab.runtime.unassign() 释放当前 Colab 运行时，防空烧 CU。"""
     try:
@@ -577,21 +598,24 @@ class EphemeralTracker:
         allow_unmounted: bool = False,
         ca: Optional[str] = None,
         unassign: bool = False,
+        unassign_delay: float = 0.0,
         started_at: Optional[float] = None,
         accel: Optional[str] = None,
         cu_rate: Optional[float] = None,
         on_stop=None,
-        poster=post_push,
+        poster=None,
     ) -> None:
+        delay = _validate_unassign_delay(unassign_delay)
         check_drive_mount(drive_root, allow_unmounted=allow_unmounted)
         self.url = url.rstrip("/")
         self.token = token
         self.project = project
         self.job_id = job
-        self._poster = poster
+        self._poster = post_push if poster is None else poster
         self._on_stop = on_stop
         self.ca = resolve_ca(ca) if ca is not None else None
-        self.unassign = bool(unassign)
+        self.unassign_delay = delay
+        self.unassign = bool(unassign) or (delay > 0.0)
         self.cu_rate = cu_rate
         self._cpu = _CpuSampler()
         init_gpus = collect_gpus()
@@ -612,6 +636,7 @@ class EphemeralTracker:
         self._push_lock = threading.Lock()
         self._stop = threading.Event()
         self._remote_stop = threading.Event()
+        self._delay_cancel = threading.Event()
         self.stop_reason: Optional[str] = None
         self._finished = False
         self._thread: Optional[threading.Thread] = None
@@ -645,6 +670,10 @@ class EphemeralTracker:
     def stop_requested(self) -> bool:
         """是否已收到看板下发的单向远程安全停止指令（action == 'stop'）。"""
         return self._remote_stop.is_set()
+
+    def cancel_unassign_delay(self) -> None:
+        """中断当前宽限期等待并跳过自动释放（供外部信号或测试显式取消）。"""
+        self._delay_cancel.set()
 
     def progress(self, current: int, total: int, line: Optional[str] = None) -> None:
         """手动更新当前任务的进度（Notebook 模式常用）。"""
@@ -855,6 +884,13 @@ class EphemeralTracker:
         eff_note = note if note is not None else self.stop_reason
         if self.stop_requested:
             rel_reason = "看板远程停止并释放"
+        elif self.unassign and self.unassign_delay > 0.0:
+            d_str = _fmt_delay_s(self.unassign_delay)
+            rel_reason = (
+                "任务完成，将于 {} 秒后自动释放（--unassign-delay）".format(d_str)
+                if ok
+                else "任务退出，将于 {} 秒后自动释放（--unassign-delay）".format(d_str)
+            )
         elif self.unassign:
             rel_reason = "任务完成并释放（--unassign）" if ok else "任务退出并释放（--unassign）"
         else:
@@ -873,7 +909,24 @@ class EphemeralTracker:
         self.push_once(closing=True)
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.0)
-        if self.unassign or self.stop_requested:
+        if self.stop_requested:
+            unassign_runtime()
+        elif self.unassign:
+            if self.unassign_delay > 0.0:
+                d_str = _fmt_delay_s(self.unassign_delay)
+                print(
+                    "[labmon-ephemeral] 终态已上报，等待 {} 秒宽限期供拉取产物（超时将自动释放运行时，Ctrl+C/SIGTERM 可中断跳过释放）…".format(d_str),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    cancelled = self._delay_cancel.wait(self.unassign_delay)
+                except KeyboardInterrupt:
+                    print("[labmon-ephemeral] 宽限等待已中断，跳过自动释放", file=sys.stderr, flush=True)
+                    return
+                if cancelled:
+                    print("[labmon-ephemeral] 宽限等待已取消，跳过自动释放", file=sys.stderr, flush=True)
+                    return
             unassign_runtime()
 
 
@@ -897,10 +950,11 @@ def track(
     allow_unmounted: bool = False,
     ca: Optional[str] = None,
     unassign: bool = False,
+    unassign_delay: float = 0.0,
     started_at: Optional[float] = None,
     accel: Optional[str] = None,
     cu_rate: Optional[float] = None,
-    poster=post_push,
+    poster=None,
 ):
     """Notebook 上下文管理器：自动启动后台心跳并在退出或异常时上报终态。"""
     tr = EphemeralTracker(
@@ -921,6 +975,7 @@ def track(
         allow_unmounted=allow_unmounted,
         ca=resolve_ca(ca),
         unassign=unassign,
+        unassign_delay=unassign_delay,
         started_at=started_at,
         accel=accel,
         cu_rate=cu_rate,
@@ -1069,6 +1124,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     rp.add_argument("--log-file", default=None, help="本地实时日志路径（推荐 /tmp/labmon_<job>.log）")
     rp.add_argument("--ca", default=None, help="自定义服务端 CA 证书路径（缺省读 LABMON_CA）")
     rp.add_argument("--unassign", action="store_true", help="子进程结束并上报终态后自动尝试 google.colab.runtime.unassign()，防空烧 CU")
+    rp.add_argument("--unassign-delay", type=float, default=0.0, help="子进程结束并上报终态后延迟释放运行时的宽限秒数（非负，>0 隐含启用自动释放；收到远程 stop 跳过延迟，默认 0）")
     rp.add_argument("--started-at", type=float, default=None, help="实例启动 Unix 时间戳（缺省自动估算）")
     rp.add_argument("--accel", default=None, help="硬件规格标签（如 T4 / A100 / TPU v6e1 / CPU，缺省自动识别）")
     rp.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")
@@ -1082,6 +1138,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             cmd = cmd[1:]
         if not cmd:
             ap.error("请在 -- 之后提供要执行的命令")
+        try:
+            unassign_delay = _validate_unassign_delay(args.unassign_delay)
+        except ValueError as e:
+            ap.error("--unassign-delay 参数无效：{}".format(e))
         try:
             tracker = EphemeralTracker(
                 url=resolve_url(args.url),
@@ -1100,6 +1160,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 allow_unmounted=args.allow_unmounted,
                 ca=resolve_ca(args.ca),
                 unassign=args.unassign,
+                unassign_delay=unassign_delay,
                 started_at=args.started_at,
                 accel=args.accel,
                 cu_rate=args.cu_rate,

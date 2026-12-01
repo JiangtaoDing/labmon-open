@@ -373,7 +373,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 面向 Google Colab 等无 SSH 入口、无实验室共享盘的短生命周期 GPU / TPU / CPU 实例。采用纯推模式监控上报，不另起远程队列调度、文件同步或源码版本服务，也绝不托管个人 Google OAuth 凭据。
 
-- **下载零依赖客户端**：`GET /api/client/ephemeral.py`（`read` 作用域，与 `install.sh` 同属免租约只读静态分发），返回 `labmon/labmon_ephemeral.py`（Python 3.8+ 纯标准库，支持 CLI `run`、`--ca` / `LABMON_CA`、`--unassign`、TPU/CPU 自动识别与 Notebook `track()` 上下文管理器）。
+- **下载零依赖客户端**：`GET /api/client/ephemeral.py`（`read` 作用域，与 `install.sh` 同属免租约只读静态分发），返回 `labmon/labmon_ephemeral.py`（Python 3.8+ 纯标准库，支持 CLI `run`、`--ca` / `LABMON_CA`、`--unassign`、`--unassign-delay <sec>` 延迟释放兜底、TPU/CPU 自动识别与 Notebook `track()` 上下文管理器）。
 - **上报心跳与任务状态**：`POST /api/ephemeral/push`（`project` 作用域，`Authorization: Bearer <令牌>`，公网/内网入口均可用，备用看板回 409 `standby`）。
   - 请求体须为 JSON 对象，上限 **128 KiB**（超限回 413）：
     ```jsonc

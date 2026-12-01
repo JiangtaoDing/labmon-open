@@ -791,6 +791,138 @@ class EphemeralClientTest(unittest.TestCase):
             tr.finish(ok=True, rc=0)
             self.assertEqual(seq, ["push:open", "push:close", "unassign"])
 
+    def test_unassign_delay_normal_failed_stop_cancel_and_validation(self):
+        """#394：--unassign-delay 延迟释放、closing 先发、失败退出走宽限期、远程 stop 跳过延迟、中断取消与负数校验。"""
+        # 1) 参数校验：API 与 CLI 均拒绝负数、NaN 与 inf
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            for bad in (-1, -0.01, float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    LE.EphemeralTracker(
+                        url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                        job="bad_delay", unassign_delay=bad,
+                    )
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf):
+            with self.assertRaises(SystemExit) as cm:
+                LE.main([
+                    "run", "--url", "http://127.0.0.1:9", "--token", "lm_test",
+                    "--project", "proj-a", "--job", "cli_bad",
+                    "--unassign-delay", "-5", "--", sys.executable, "-c", "print('x')",
+                ])
+        self.assertEqual(cm.exception.code, 2)
+
+        # 2) 正常完成：仅传 unassign_delay>0 隐含启用自动释放，先发 closing=True（含秒数），等待宽限期后再 unassign
+        events: list[tuple[str, float]] = []
+        closed_bodies: list[dict] = []
+
+        def fake_post(url, token, body, timeout=15.0, ca=None):
+            if body.get("closing"):
+                closed_bodies.append(json.loads(json.dumps(body)))
+                events.append(("push:close", time.monotonic()))
+            else:
+                events.append(("push:open", time.monotonic()))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append(("unassign", time.monotonic())) or True):
+            with LE.track(
+                project="proj-a", host_id="colab-d1", job="delay_ok",
+                url="http://127.0.0.1:9", token="lm_test",
+                interval=999, unassign_delay=0.15, poster=fake_post,
+            ):
+                pass
+        self.assertEqual([e[0] for e in events], ["push:open", "push:close", "unassign"])
+        self.assertGreaterEqual(events[2][1] - events[1][1], 0.12)
+        self.assertTrue(closed_bodies[-1]["closing"])
+        self.assertTrue(closed_bodies[-1]["released"])
+        self.assertIn("0.15 秒后自动释放", closed_bodies[-1]["release_reason"])
+
+        # 3) 失败退出（rc != 0）：同样先发 closing=True 并走宽限期等待，方便拉取失败日志与部分产物
+        events.clear()
+        closed_bodies.clear()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append(("unassign", time.monotonic())) or True):
+            tr_fail = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-d2", job="delay_fail", interval=999,
+                unassign_delay=0.15, poster=fake_post,
+            )
+            rc = LE.run_command_wrapped([sys.executable, "-c", "import sys; sys.exit(3)"], tr_fail)
+        self.assertEqual(rc, 3)
+        self.assertEqual([e[0] for e in events], ["push:open", "push:close", "unassign"])
+        self.assertGreaterEqual(events[2][1] - events[1][1], 0.12)
+        self.assertEqual(closed_bodies[-1]["jobs"][0]["status"], "failed")
+        self.assertEqual(closed_bodies[-1]["jobs"][0]["rc"], 3)
+        self.assertIn("0.15 秒后自动释放", closed_bodies[-1]["release_reason"])
+
+        # 4) 看板远程 stop（stop_requested=True）：跳过宽限延迟立刻 unassign 止损
+        events.clear()
+        closed_bodies.clear()
+
+        def stop_post(url, token, body, timeout=15.0, ca=None):
+            if body.get("closing"):
+                closed_bodies.append(json.loads(json.dumps(body)))
+                events.append(("push:close", time.monotonic()))
+                return 200, {"ok": True, "warnings": []}
+            events.append(("push:open", time.monotonic()))
+            return 200, {"ok": True, "warnings": [], "action": "stop"}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append(("unassign", time.monotonic())) or True):
+            tr_stop = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-d3", job="delay_stop", interval=999,
+                unassign_delay=30.0, poster=stop_post,
+            )
+            t0 = time.monotonic()
+            rc_s = LE.run_command_wrapped(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                tr_stop,
+                grace_s=0.2,
+            )
+            elapsed = time.monotonic() - t0
+        self.assertNotEqual(rc_s, 0)
+        self.assertLess(elapsed, 3.0, f"远程 stop 未跳过 30s 延迟：elapsed={elapsed:.2f}s")
+        self.assertEqual([e[0] for e in events], ["push:open", "push:close", "unassign"])
+        self.assertLess(events[2][1] - events[1][1], 1.0)
+        self.assertEqual(closed_bodies[-1]["release_reason"], "看板远程停止并释放")
+
+        # 5) 宽限期可被中断取消：取消后立即退出且不调用 unassign_runtime()
+        events.clear()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append(("unassign", time.monotonic())) or True):
+            tr_cancel = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-d4", job="delay_cancel", interval=999,
+                unassign_delay=30.0, poster=fake_post,
+            )
+            tr_cancel.start()
+            tm = threading.Timer(0.08, tr_cancel.cancel_unassign_delay)
+            tm.start()
+            try:
+                t0 = time.monotonic()
+                tr_cancel.finish(ok=True, rc=0)
+                elapsed = time.monotonic() - t0
+            finally:
+                tm.cancel()
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual([e[0] for e in events], ["push:open", "push:close"])
+
+        # 6) CLI --unassign-delay 端到端参数透传与整数秒文案格式
+        events.clear()
+        closed_bodies.clear()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "post_push", side_effect=fake_post), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append(("unassign", time.monotonic())) or True):
+            rc_cli = LE.main([
+                "run", "--url", "http://127.0.0.1:9", "--token", "lm_test",
+                "--project", "proj-a", "--host-id", "colab-d5", "--job", "cli_delay",
+                "--unassign-delay", "0.1", "--", sys.executable, "-c", "print('ok')",
+            ])
+        self.assertEqual(rc_cli, 0)
+        self.assertEqual([e[0] for e in events], ["push:open", "push:close", "unassign"])
+        self.assertGreaterEqual(events[2][1] - events[1][1], 0.08)
+
 
 class EphemeralColabV2Test(unittest.TestCase):
     """#281：个人 Colab 状态隔离存储、API 鉴权、started_at/accel/cu_rate 透传与删账号清理。"""

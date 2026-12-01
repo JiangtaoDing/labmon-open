@@ -90,7 +90,7 @@
 
 ### 短跑免 Drive 模式（0 弹窗）
 单次几小时内可跑完、无需跨 VM 自动续跑的短周期实验（如快速消融、单次评测），可直接跳过 `colab drivemount`，全程在容器热盘 `/content/work/` 运行，实现 **0 浏览器弹窗**：
-1. 启动训练时，`labmon_ephemeral.py run` **省略 `--drive-root`**，保留 `--artifact-dir /content/work/runs/<job_id>` 指明热盘产物路径；**不要传 `--unassign`**，避免跑完立刻释放实例导致尚未拉回的产物丢失：
+1. 启动训练时，`labmon_ephemeral.py run` **省略 `--drive-root`**，保留 `--artifact-dir /content/work/runs/<job_id>` 指明热盘产物路径；**不要传立即释放的 `--unassign`**，推荐改传 **`--unassign-delay 300`**（子进程正常或失败退出后先上报 `closing=True` 立即唤醒本地 `labmon wait`，随后保留 300 秒宽限期供本机拉取产物，若本机断网或会话异常中止则超时后远端自动 `unassign()` 兜底防空烧；若在**运行期间**收到看板远程停止，会跳过宽限立刻释放止损；进入宽限期后看板已标为结束，拉完产物直接在本机执行 `colab stop` 即可）：
    ```bash
    python3 /content/labmon_ephemeral.py run \
      --url "$LABMON_URL" \
@@ -99,11 +99,12 @@
      --job exp1_short \
      --est 60 \
      --artifact-dir /content/work/runs/exp1_short \
+     --unassign-delay 300 \
      -- python3 /content/work/src/train.py \
           --data /content/work/data \
           --out /content/work/runs/exp1_short
    ```
-2. 本地 `labmon wait` 返回完成后，立即用 `colab pull` 把 `/content/work/runs/exp1_short` 拉回本机，确认落盘后再执行 `colab stop` 释放实例并复核活跃数归零。
+2. 本地 `labmon wait` 返回完成后，立即在宽限期内用 `colab pull` 把 `/content/work/runs/exp1_short` 拉回本机，确认落盘后再执行 `colab stop` 释放实例并复核活跃数归零。
 
 ### 长任务免交互同步（可选）
 需要跨实例断连续跑、且不希望每次换新 VM 都人工点一次 Drive OAuth 时，可由实验会话自行使用 `rclone` 或对象存储（如 S3 兼容存储）做免交互同步，替代 `colab drivemount`（同样省略 `--drive-root`）：
@@ -192,7 +193,7 @@ def save_ckpt_atomic(state, path: pathlib.Path):
    with urllib.request.urlopen(req, timeout=15) as r, open("/content/labmon_ephemeral.py", "wb") as f:
        f.write(r.read())
    ```
-3. 使用上下文管理器 `track()`（同样支持 `unassign=True`、`ca=...`）：
+3. 使用上下文管理器 `track()`（同样支持 `unassign=True`、`unassign_delay=300`、`ca=...`）：
    ```python
    import sys; sys.path.insert(0, "/content")
    import labmon_ephemeral as LE
