@@ -693,13 +693,16 @@ class LocalQueueTest(unittest.TestCase):
         本机不在内网时数据是离开前的，不报。"""
         root, out = self.d / "proj", PJ.out_dir("out")
         make_queue(root, self.lock.pid, self.cur.pid)
-        start = dt.datetime.fromtimestamp(time.time() - 2 * 3600).strftime("%Y-%m-%d %H:%M:%S")
+        start_ts = time.time() - 2 * 3600
+        start = dt.datetime.fromtimestamp(start_ts).strftime("%Y-%m-%d %H:%M:%S")
         (root / "state" / "current").write_text(f"a_run {self.cur.pid} {start}")
-        (root / "state" / "queue.log").write_text(f"{start} 开始 a_run\n")
+        qlog = root / "state" / "queue.log"
+        qlog.write_text(f"{start} 开始 a_run\n")
+        os.utime(qlog, (start_ts, start_ts))                                       # 与日志内时刻一致，避免 _fs_skew 把刚写的日志折算成 2h 前
         (root / "logs" / "a_run.log").write_text("PROGRESS 9/10\n===== 2027-01-01 00:00:00 labmon 开始（GPU 0）=====\n加载数据\n")
         cfg = load(write_config(self.d, root, out))
         al = {a["key"]: a["msg"] for a in C.collect(cfg)["alerts"]}
-        k = f"noprogress:a_run:{int(parse_time(start))}"                           # 带这一次的开跑时刻（#129）
+        k = f"noprogress:a_run:{int(parse_time(start))}"                           # 带这一次的开跑时刻（#129）；日志刚更新，保持基础 key
         self.assertIn(k, al)
         self.assertIn("（本机 车道 1 训练方）", al[k])
         self.assertIn("已跑 2.0 小时", al[k])
@@ -712,6 +715,15 @@ class LocalQueueTest(unittest.TestCase):
             snap = C.collect(cfg)
         self.assertTrue(snap["lanes"][0]["stale"])
         self.assertNotIn(k, [a["key"] for a in snap["alerts"]])
+        # #339：日志连续静默满 2 小时且严重超估时，原地升级为 :2h 阶梯 key，离网时同样按任务名过滤
+        os.utime(root / "logs" / "a_run.log", (start_ts, start_ts))
+        k2 = f"{k}:2h"
+        al2 = {a["key"]: a["msg"] for a in C.collect(cfg)["alerts"]}
+        self.assertIn(k2, al2)
+        self.assertNotIn(k, al2)
+        self.assertIn("连续静默", al2[k2])
+        with mock.patch.object(C.L, "gather", lambda *a, **k: ({"ok": False, "since": time.time()}, real(*a, **k)[1])):
+            self.assertNotIn(k2, [a["key"] for a in C.collect(cfg)["alerts"]])
 
     def test_not_started_no_alert(self):
         """预先登记、从没启动过的队列（状态目录里什么都没有）：显示未启动，不报 lock_dead。"""
@@ -821,7 +833,7 @@ class NoProgressTest(unittest.TestCase):
     def test_key_has_run_start(self):
         """#129：key 带这一次的开跑时刻，重跑后又卡住是新的一件；开跑时刻只是这一轮的现在（日志与 current 都没有）时不带，免得每轮变。"""
         j = {"id": "x", "lane": "q", "status": "running", "start_ts": self.T - 7200, "est_min": 60.0, "dur": None, "plan": None,
-             "hold": False, "group": None, "log_mtime": self.T - 3600}
+             "hold": False, "group": None, "log_mtime": self.T - 1800}
         alerts = []
         C._job_times(dict(j), "q", "p", {"log_silent_min": 10}, self.work, alerts, self.T, "29 车道 1")
         self.assertEqual([a["key"] for a in alerts], [f"noprogress:x:{int(self.T - 7200)}", f"log_silent:x:{int(self.T - 7200)}"])
@@ -860,8 +872,127 @@ class NoProgressTest(unittest.TestCase):
 
     def test_stale_host_data(self):
         """#86：这台探针这一轮失败、车道用上一次的数据时，已用时间与日志静默照常长：noprogress、log_silent 都不报。"""
-        self.assertEqual(self.keys(120, silent=10, log_mtime=self.T - 3600), ["noprogress:x", "log_silent:x"])
+        self.assertEqual(self.keys(120, silent=10, log_mtime=self.T - 1800), ["noprogress:x", "log_silent:x"])
+        self.assertEqual(self.keys(120, silent=10, log_mtime=self.T - 1800, fresh=False), [])
         self.assertEqual(self.keys(120, silent=10, log_mtime=self.T - 3600, fresh=False), [])
+
+    def test_noprogress_silent_escalation_rewakes(self):
+        """#339：低估时任务无进度且日志持续静默 1h/2h/4h/8h，依次阶梯升级 key 唤醒 wait，满 8h 封顶不无限刷屏。"""
+        from labmon.waits import _new_alerts
+        sf = Path(tempfile.mkdtemp()) / "w.json"
+        start = self.T
+        log_t = start + 60                                                       # 开跑 1 分钟后卡死、日志不再更新
+
+        def step(dt_s, *, est_min=1.0, log_mtime=log_t, silent_min=0):
+            t = start + dt_s
+            j = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": est_min,
+                 "dur": None, "plan": None, "hold": False, "group": None, "log_mtime": log_mtime}
+            alerts = []
+            C._job_times(j, "q", "p", {"log_silent_min": silent_min}, self.work, alerts, t, "29 车道 1")
+            cur = {a["key"]: a["msg"] for a in alerts}
+            return list(cur), _new_alerts(sf, cur, t)
+
+        base = f"noprogress:x:{int(start)}"
+        self.assertEqual(step(30 * 60), ([base], [base]))                        # 30m：首次基础提醒
+        self.assertEqual(step(50 * 60), ([base], []))                            # 50m：未满 1h 静默，不重复唤醒
+        self.assertEqual(step(3600 + 60), ([f"{base}:1h"], [f"{base}:1h"]))      # 静默满 1h：升级唤醒
+        self.assertEqual(step(5400 + 60), ([f"{base}:1h"], []))                  # 同档不重复
+        self.assertEqual(step(2 * 3600 + 60), ([f"{base}:2h"], [f"{base}:2h"]))  # 静默满 2h：升级唤醒
+        self.assertEqual(step(4 * 3600 + 60), ([f"{base}:4h"], [f"{base}:4h"]))  # 静默满 4h：升级唤醒
+        self.assertEqual(step(8 * 3600 + 60), ([f"{base}:8h"], [f"{base}:8h"]))  # 静默满 8h：封顶唤醒
+        self.assertEqual(step(16 * 3600 + 60), ([f"{base}:8h"], []))             # 超过 8h：封顶不再刷屏
+
+    def test_noprogress_escalation_strict_guards(self):
+        """#339：严格区分正常长跑与卡死——持续有普通日志输出、刚超估时未达严重门槛、有进度行或挂起均不升级。"""
+        from labmon.waits import _new_alerts
+        sf = Path(tempfile.mkdtemp()) / "w.json"
+        start = self.T
+
+        def run_at(dt_s, **kw):
+            t = start + dt_s
+            silent_min = kw.pop("silent_min", 0)
+            j = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": 1.0,
+                 "dur": None, "plan": None, "hold": False, "group": None, **kw}
+            alerts = []
+            C._job_times(j, "q", "p", {"log_silent_min": silent_min}, self.work, alerts, t, "29 车道 1")
+            return {a["key"]: a["msg"] for a in alerts}
+
+        base = f"noprogress:x:{int(start)}"
+        # 1) 正常长跑（无 PROGRESS 但每 2 分钟有日志输出）：始终保持基础 key，后续数小时绝不二次唤醒
+        cur1 = run_at(30 * 60, log_mtime=start + 30 * 60 - 120)
+        self.assertEqual(_new_alerts(sf, cur1, start + 30 * 60), [base])
+        for h in (1, 2, 4, 8):
+            cur = run_at(h * 3600, log_mtime=start + h * 3600 - 120)
+            self.assertEqual(list(cur), [base])
+            self.assertEqual(_new_alerts(sf, cur, start + h * 3600), [])
+
+        # 2) 长估时任务刚超估时少量（est=300m，跑 320m，日志静默 1h）：未满 2 倍估时也未超 2h，不升级
+        cur_mild = run_at(320 * 60, est_min=300.0, log_mtime=start + 260 * 60)
+        self.assertEqual(list(cur_mild), [base])
+        # 超出预计满 2h（跑 420m）且静默满 1h：命中绝对超额兜底，触发 :1h
+        cur_cap = run_at(420 * 60, est_min=300.0, log_mtime=start + 360 * 60)
+        self.assertEqual(list(cur_cap), [f"{base}:1h"])
+
+        # 3) 日志偶发更新一行退回基础 key，6h 内不误唤醒；再次静默 1h 也不重报；满 2h 正常唤醒
+        sf2 = Path(tempfile.mkdtemp()) / "w2.json"
+        c0 = run_at(30 * 60, log_mtime=start)
+        self.assertEqual(_new_alerts(sf2, c0, start + 30 * 60), [base])
+        c1 = run_at(3600, log_mtime=start)
+        self.assertEqual(_new_alerts(sf2, c1, start + 3600), [f"{base}:1h"])
+        c_blip = run_at(3660, log_mtime=start + 3650)                            # 偶发吐一行日志，退回 base
+        self.assertEqual(list(c_blip), [base])
+        self.assertEqual(_new_alerts(sf2, c_blip, start + 3660), [])             # base 在 REWAKE_S 内，不误唤醒
+        c1_again = run_at(3650 + 3600, log_mtime=start + 3650)                   # 再次静默满 1h
+        self.assertEqual(_new_alerts(sf2, c1_again, start + 3650 + 3600), [])    # :1h 在 REWAKE_S 内，不刷屏
+        c2 = run_at(3650 + 2 * 3600, log_mtime=start + 3650)                     # 持续静默满 2h
+        self.assertEqual(_new_alerts(sf2, c2, start + 3650 + 2 * 3600), [f"{base}:2h"])
+
+    def test_log_silent_tiered_escalation(self):
+        """#339：log_silent 共用 _silent_tier，跳过 <= log_silent_min 的档位，高于配置门槛的按 1h/2h/4h/8h 升级。"""
+        start = self.T
+
+        def ls_keys(dt_s, silent_min, *, suspended=False):
+            t = start + dt_s
+            j = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": None,
+                 "dur": None, "plan": None, "hold": False, "group": None, "log_mtime": start, "suspended": suspended}
+            alerts = []
+            C._job_times(j, "q", "p", {"log_silent_min": silent_min}, self.work, alerts, t, "29 车道 1")
+            return [a["key"] for a in alerts if a["key"].startswith("log_silent:")]
+
+        base = f"log_silent:x:{int(start)}"
+        self.assertEqual(ls_keys(30 * 60, 10), [base])                           # 30m：基础 key
+        self.assertEqual(ls_keys(60 * 60, 10), [f"{base}:1h"])                   # 1h > 10m：升 :1h
+        self.assertEqual(ls_keys(2 * 3600, 10), [f"{base}:2h"])                  # 2h：升 :2h
+        self.assertEqual(ls_keys(61 * 60, 60), [base])                           # 配了 60m：1h 档不重复升级
+        self.assertEqual(ls_keys(2 * 3600, 60), [f"{base}:2h"])                  # 配了 60m：满 2h 才升 :2h
+        self.assertEqual(ls_keys(2 * 3600, 10, suspended=True), [base])          # 挂起中不升级
+
+    def test_suspend_resume_excludes_paused_silence(self):
+        """#339：任务正常输出日志后被挂起数小时再恢复，有效静默计时扣除日志更新后的挂起区间，不误触发升级。"""
+        start = self.T
+        base_np = f"noprogress:x:{int(start)}"
+        base_ls = f"log_silent:x:{int(start)}"
+
+        def tick(dt_s, log_dt, *, suspended=False):
+            t = start + dt_s
+            j = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": 30.0,
+                 "dur": None, "plan": None, "hold": False, "group": None,
+                 "log_mtime": start + log_dt, "suspended": suspended}
+            alerts = []
+            C._job_times(j, "q", "p", {"log_silent_min": 10}, self.work, alerts, t, "29 车道 1")
+            return [a["key"] for a in alerts]
+
+        # 已跑 2h，日志刚更新（t=2h-60），随后被挂起 4h（t=2h..6h）
+        self.assertEqual(tick(2 * 3600, 2 * 3600 - 60, suspended=False), [base_np])
+        self.assertEqual(tick(2 * 3600 + 60, 2 * 3600 - 60, suspended=True), [])
+        self.assertEqual(tick(6 * 3600, 2 * 3600 - 60, suspended=True), [base_ls])
+        # 恢复运行 1 分钟后首次采集：恢复后仅静默约 1 分钟，两者均不升级
+        self.assertEqual(tick(6 * 3600 + 60, 2 * 3600 - 60, suspended=False), [base_np, base_ls])
+        # 恢复后持续真正卡死满 1h（t=7h）：扣除 4h 挂起后有效静默满 1h，正常升 :1h
+        self.assertEqual(tick(7 * 3600, 2 * 3600 - 60, suspended=False), [f"{base_np}:1h", f"{base_ls}:1h"])
+        # 恢复后吐出新日志（t=7h+60）再静默满 1h（t=8h+60）：历史 4h 挂起不抵扣新静默，正常升 :1h
+        self.assertEqual(tick(7 * 3600 + 120, 7 * 3600 + 60, suspended=False), [base_np])
+        self.assertEqual(tick(8 * 3600 + 60, 7 * 3600 + 60, suspended=False), [f"{base_np}:1h", f"{base_ls}:1h"])
 
     def test_seen_this_run(self):
         """这一次见过进度行、后来滚出日志末尾读不到了：不报；重跑（开始时刻变了）重新算。"""

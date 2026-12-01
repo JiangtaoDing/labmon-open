@@ -41,6 +41,9 @@ SCHEMA = 2
 PROG_KEEP = 6 * 3600           # 运行中任务的进度采样保留时长
 RECENT = 30 * 60               # 按最近这么久的进度估速度
 NOPROG_MIN_S = 30 * 60         # 一直没有进度行的任务（超估时）要已用这么久才报 noprogress（几分钟的短任务不打进度也无妨）
+NOPROG_OVER_MULT = 2.0         # noprogress 触发长静默阶梯升级的最低估时倍数（已用 >= 2 倍预计时长，或超出预计满 NOPROG_OVER_CAP_S，#339）
+NOPROG_OVER_CAP_S = 2 * 3600   # 长估时任务触发 noprogress 静默阶梯升级的超额兜底（超出预计满 2 小时即满足严重超估时，#339）
+SILENT_TIERS = ((3600, "1h"), (2 * 3600, "2h"), (4 * 3600, "4h"), (8 * 3600, "8h"))  # 长静默阶梯升级档位（noprogress 与 log_silent 共用，8h 封顶防刷屏，#339）
 IDLE_GRACE_S = 5 * 60         # 保活与任务都不在要连续这么久才报空闲关机风险（避开任务之间、拉起保活前的空档）
 # 告警给谁看（#142，维护者 11-10 定：很多告警是给实验会话的，不都在看板上显眼列）：
 # user 要用户处理（只有用户能做，或机器出了要人看的事）；agent 只给实验会话（会话自己能处理）；both 两边都要（page 给用户写人话，msg 给会话写操作）
@@ -956,6 +959,16 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         alerts.append(alert(f"lock_dead:{q['id']}" + (f":{lane['pid']}" if lane.get("pid") else ""), "agent", f"{where} 的队列进程不在（PID {lane.get('pid')}），还有 {unfinished} 个任务没跑"))
 
 
+def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
+    """按运行中日志静默秒数返回最高的阶梯标签（1h / 2h / 4h / 8h），仅取严格大于 min_s 的档位；未达门槛返回 None。
+    noprogress（严重超估时 + 长静默）与 log_silent 共用唯一实现，避免重复告警或无限刷屏（#339）。"""
+    tier = None
+    for sec, tag in SILENT_TIERS:
+        if sec > min_s and silent_s >= sec:
+            tier = tag
+    return tier
+
+
 def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts: list, t: float, where: str, fresh: bool = True) -> None:
     """一个任务的时间：预计时长（worker 的 duration，没有就清单估时）与同类的 实际/估时（汇到计划项）；跑完的实际耗时（不含挂起）；
     运行中的已用、进度与速度、预计结束（_segment_eta，退路是估时）、日志不更新与一直没有进度行（noprogress，where 是告警里的车道）的告警；排队的预计开始与结束按车道另算（_queued_times）。
@@ -1017,14 +1030,30 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         j["eta_ts"] = t + rem
         # key 带这一次的开跑时刻（#129）：重跑后又卡住是新的一件；开跑时刻只是这一轮的现在（日志与 current 都没有）时不带，免得每轮变
         run = f":{int(j['start_ts'])}" if j.get("start_ts") and j["start_ts"] != t else ""
+        # 运行中有效静默时长：扣除本次 log_mtime 之后累计的挂起时长，且仅在已知开跑时刻、未挂起、非占位时计（#339）
+        sus_after_log = max(0.0, sr["s"] - sr.get("log_s", sr["s"]))
+        silent_s = min(el, max(0.0, t - j["log_mtime"] - sus_after_log)) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
         if fresh and j.get("overrun_min") and not seg.get("seen") and not j.get("suspended") and el >= NOPROG_MIN_S:
             # 超了折算估时、这一次一直没见过进度行：看板估不出到哪了，让漏写进度行的项目自己暴露（#68）。占位任务不设 overrun_min
-            alerts.append(alert(f"noprogress:{j['id']}{run}", "agent",
-                                f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(j['overrun_min'] * 60)}，这一次的日志里一直没有进度行（PROGRESS k/N），"
-                                "看板估不出它到哪了、何时跑完；先看它还在不在干活（工作台运行中任务展开看 CPU 与日志末尾），"
-                                "还没开跑的同类任务先给脚本补上进度行（docs/worker.md「进度行」）"))
+            dur_s = (j["dur_min"] or 0.0) * 60
+            over_s = j["overrun_min"] * 60
+            severe = (dur_s > 0 and el >= dur_s * NOPROG_OVER_MULT) or over_s >= NOPROG_OVER_CAP_S
+            tier = _silent_tier(silent_s) if severe else None
+            if tier:
+                alerts.append(alert(f"noprogress:{j['id']}{run}:{tier}", "agent",
+                                    f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，且日志已连续静默 {fmt_dur(silent_s)}（无进度行，疑似卡死）；"
+                                    "请立即通过 labmon status 核查 CPU 与日志末尾，确认卡死且不再推进时可用 labmon queue kill 受控终止并排查，避免继续阻塞依赖或同批等待"))
+            else:
+                alerts.append(alert(f"noprogress:{j['id']}{run}", "agent",
+                                    f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，这一次的日志里一直没有进度行（PROGRESS k/N），"
+                                    "看板估不出它到哪了、何时跑完；先看它还在不在干活（工作台运行中任务展开看 CPU 与日志末尾），"
+                                    "还没开跑的同类任务先给脚本补上进度行（docs/worker.md「进度行」）"))
         if fresh and al_cfg["log_silent_min"] and j.get("log_mtime") and t - j["log_mtime"] > al_cfg["log_silent_min"] * 60:
-            alerts.append(alert(f"log_silent:{j['id']}{run}", "agent", f"任务 {j['id']} 的日志已 {(t - j['log_mtime']) / 60:.0f} 分钟没更新"))
+            raw_silent = t - j["log_mtime"]
+            tier = _silent_tier(silent_s, al_cfg["log_silent_min"] * 60)
+            key = f"log_silent:{j['id']}{run}:{tier}" if tier else f"log_silent:{j['id']}{run}"
+            extra_hint = "（长静默升级提醒：请核查是否卡死，确认卡死可用 labmon queue kill 受控终止）" if tier else ""
+            alerts.append(alert(key, "agent", f"任务 {j['id']} 的日志已 {raw_silent / 60:.0f} 分钟没更新{extra_hint}"))
 
 
 def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 1) -> None:
@@ -1573,15 +1602,20 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
 
 def _suspend_track(susp: dict, key: str, j: dict, t: float) -> dict:
     """累计运行中任务被挂起的时长。刚发现挂起时，从日志最后更新算起（挂起后日志不再写，最多多算一个日志间隔）；
-    之后相邻两次采集都看到挂起，就把这段间隔记上。"""
+    之后相邻两次采集都看到挂起，就把这段间隔记上。同时记下最近一次看到的 log_mtime 与当时累计挂起秒数（log_t / log_s），
+    供 _job_times 扣除日志最后更新之后的挂起区间（#339）。"""
     sr = susp.get(key)
     if not sr or sr.get("start") != j["start_ts"]:          # 新的一次运行（如失败后重跑）：重新计
         sr = susp[key] = {"start": j["start_ts"], "s": 0.0, "last": None, "t": t}
+    mt = j.get("log_mtime")
+    if mt and sr.get("log_t") != mt:                        # 必须在累加本轮挂起前记 log_s，使首次发现挂起的那段也算在 log_mtime 之后
+        sr["log_t"] = mt
+        sr["log_s"] = sr["s"]
     if j.get("suspended"):
         if sr["last"] is not None:
             sr["s"] += t - sr["last"]
-        elif j.get("log_mtime") and j["start_ts"] < j["log_mtime"] < t:
-            sr["s"] += t - j["log_mtime"]
+        elif mt and j["start_ts"] < mt < t:
+            sr["s"] += t - mt
         sr["last"] = t
     else:
         sr["last"] = None
