@@ -1653,6 +1653,42 @@ t("project", "任务明细（全部）：预计时长、已用 / 实际、开始
   has(h, "被终止"); has(h, "暂停中");
   has(h, `<td class="r">—</td>`, "没有估时");
 });
+t("project", "任务明细计划项筛选条多类别自动换行（#337）：使用 .gfilt 标签组、保留色点与点击筛选、转义标签", () => {
+  ok(/\.gfilt\s*\{[^}]*flex-wrap:\s*wrap[^}]*max-width:\s*100%/s.test(pgHtml), "page.html 应定义可换行的 .gfilt 样式");
+  ok(/\.gfilt\s+button\s*\{[^}]*max-width:\s*100%[^}]*overflow-wrap:\s*anywhere/s.test(pgHtml), ".gfilt button 应限制最大宽度并允许超长词断行");
+  const M = JSON.parse(JSON.stringify(PJ));
+  M.groups = Array.from({length: 24}, (_, i) => ({
+    id: `plan_${i}_`, label: i === 23 ? `超长计划项<tag>&"${"x".repeat(40)}` : `计划项 ${i + 1}`,
+    color: i % 2 ? "#2f6fdd" : "#1D9E75", total: 1, done: 0, running: 0, failed: 0, queued: 1, ratios: [],
+  }));
+  M.jobs = M.groups.map((g, i) => ({
+    id: `job_${i}`, est_min: 10, status: "queued", lane: M.lanes[0].id, hold: false, group: g.id, dur_min: 10,
+  }));
+  const A = pjCtx(M, EVN);
+  const h = app(A); clean(h, "多计划项任务明细");
+  const i0 = h.indexOf('<div class="gfilt">'), i1 = h.indexOf("</div>", i0);
+  ok(i0 >= 0 && i1 > i0, "计划项筛选条应使用 .gfilt 容器");
+  const bar = h.slice(i0, i1);
+  has(bar, '<button data-g="" class="on">全部计划项</button>', "默认选中全部计划项");
+  const btns = [...bar.matchAll(/<button data-g="([^"]*)"/g)].map(m => m[1]);
+  ok(btns.length === 25, `应有 1 个全部 + 24 个计划项按钮，实际 ${btns.length}`);
+  has(bar, '<span class="dot" style="background:#2f6fdd"></span>', "应保留各组色点");
+  has(bar, "超长计划项&lt;tag&gt;&amp;&quot;", "计划项标签应经 esc() 转义");
+  ok(!bar.includes("<tag>"), "不能出现未转义标签");
+  // 点击筛选某个计划项
+  const btn = {dataset: {g: "plan_5_"}, matches: s => s.includes("[data-g]"), closest(s) { return s.includes("[data-g]") ? this : null; }};
+  fire(A, "click", btn);
+  const h2 = app(A); clean(h2, "筛选单计划项");
+  has(h2, '<button data-g="plan_5_" class="on">', "点击后应高亮对应计划项");
+  has(h2, 'id="job-job_5"', "应保留所选计划项的任务");
+  ok(!h2.includes('id="job-job_0"'), "其他计划项任务应被筛掉");
+  // 点回全部计划项
+  const allBtn = {dataset: {g: ""}, matches: s => s.includes("[data-g]"), closest(s) { return s.includes("[data-g]") ? this : null; }};
+  fire(A, "click", allBtn);
+  const h3 = app(A);
+  has(h3, '<button data-g="" class="on">全部计划项</button>', "点回后应恢复全部计划项选中态");
+  has(h3, 'id="job-job_0"', "恢复后应显示全部计划项任务");
+});
 t("project", "已跑完的无编号车道（done_lane，#164）：KPI 标注已跑完数量、时间线默认折起可展开、任务明细折进 dlane-more", () => {
   const N = JSON.parse(JSON.stringify(PJ));
   N.lanes.push({id: "done/jobs/d.txt", label: "已跑完", host: "srv-a", type: "gpu_queue", stale: false, root: "/data/me/proj-a/done",

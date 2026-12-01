@@ -81,6 +81,10 @@ details.rgrp[open] > summary::before { content: "▾"; }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; flex: none; }
 .seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 11.5px; padding: 2px 9px; cursor: pointer; }
 .seg button.on { background: var(--soft); color: var(--fg); font-weight: 600; }
+.gfilt { display: flex; flex-wrap: wrap; gap: 5px 6px; min-width: 0; max-width: 100%; }
+.gfilt button { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; border: 1px solid var(--line); border-radius: 7px; background: transparent; color: var(--muted); font: inherit; font-size: 11.5px; padding: 2px 9px; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+.gfilt button:hover { color: var(--fg); border-color: color-mix(in srgb, var(--fg) 22%, var(--line)); }
+.gfilt button.on { background: var(--soft); color: var(--fg); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); font-weight: 600; }
 .btn { border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; font-size: 11.5px; padding: 1px 9px; border-radius: 7px; cursor: pointer; }
 .btn.on { background: var(--soft); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); font-weight: 600; }
 .btn:disabled { color: var(--muted); cursor: default; }
@@ -1384,7 +1388,7 @@ function jobDetails() {
   const filt = LS.get("filter", "open"), gf = LS.get("gfilter", ""), opened = SS.get("open", null), more = SS.get("more", {});
   let s = `<div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px"><div class="seg">${[["open", "未完成"], ["all", "全部"], ["failed", "失败"]].map(([k, v]) =>
     `<button data-f="${k}" class="${k === filt ? "on" : ""}">${v}</button>`).join("")}</div>
-    ${D.groups.length ? `<div class="seg"><button data-g="" class="${gf ? "" : "on"}">全部计划项</button>${D.groups.map(g => `<button data-g="${esc(g.id)}" class="${gf === g.id ? "on" : ""}"><span class="dot" style="background:${g.color}"></span> ${esc(g.label)}</button>`).join("")}</div>` : ""}</div>`;
+    ${D.groups.length ? `<div class="gfilt"><button data-g="" class="${gf ? "" : "on"}">全部计划项</button>${D.groups.map(g => `<button data-g="${esc(g.id)}" class="${gf === g.id ? "on" : ""}"><span class="dot" style="background:${esc(g.color)}"></span>${esc(g.label)}</button>`).join("")}</div>` : ""}</div>`;
   const order = {running: 0, failed: 1, queued: 2, done: 3};
   const laneBlock = l => {
     let js = jobsOf(l.id).filter(j => (!gf || j.group === gf) && (filt === "all" || (filt === "failed" ? j.status === "failed" : j.status !== "done")));
