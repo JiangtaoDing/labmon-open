@@ -699,14 +699,14 @@ def _probe(sid: str) -> tuple[str | None, str]:
     return smp.get("state"), F._brief_work(smp) if smp.get("work") else ""
 
 
-def _probe_mine(hid: str) -> tuple[str | None, str]:
+def _probe_mine(hid: str, *, borrowed: bool = False) -> tuple[str | None, str]:
     """自用主机与借用中组内服务器此刻的状态：取看板最近一次采集（worker 的任务与 GPU 进程归属），不另外 ssh。
     快照里没有这台、或 worker 没状态：状态 None（没探到，与组内服务器从没探过一样，要勾「已说好」才动）。"""
     snap = snapshot()
     e = next((x for x in snap.get("hosts") or [] if x.get("id") == hid), None)
     if e is None:
         return None, "没探到"
-    state, work = FB.worker_probe_state(e)
+    state, work = FB.worker_probe_state(e, borrowed=borrowed)
     return state, "、".join(w["label"] for w in work if w.get("label"))
 
 
@@ -866,7 +866,10 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
         for sid in ids:
             s = srv[sid]
             use_worker = bool(s.get("mine") or F.borrowed(s))
-            st, what = (probe_mine if use_worker else probe)(sid)
+            if use_worker:
+                st, what = probe_mine(sid, borrowed=F.borrowed(s)) if probe_mine is _probe_mine else probe_mine(sid)
+            else:
+                st, what = probe(sid)
             _need_ack("renew", s, st, what, ack, "哪台都没动", _lw(s), ignore_lw=ignore_lw)
             r.human()
             j, why, stopped = find_old(cli, s, r.human)
@@ -1382,7 +1385,7 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
         live = F.worker_fresh(e)
         if not live:
             return end, False, "worker 状态不可用", True, "worker 状态不可用"
-        st, work = FB.worker_probe_state(e)
+        st, work = FB.worker_probe_state(e, borrowed=F.borrowed(s))
         lw = (e or {}).get("lw") or (F.server_lw(fleet_sts.get(sid) or {}) if F.borrowed(s) else None)
         what = "、".join(w["label"] for w in work if w.get("label"))
         summary = what or F.NAMES.get(st, str(st or "状态未知"))

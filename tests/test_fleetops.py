@@ -735,6 +735,79 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIsNone(FO.op()["error"])
         self.assertEqual(seq, ["start"])
 
+    def test_borrowed_holder_gpu_job_and_host_unknown(self):
+        """#332：借用中组内服务器原持有人容器内 GPU 实验（有 pid）显示 job、容器外无 pid 进程显示 unknown、纯 CPU 任务仍为 job，且自用/借用续租与关机安全拦截不变。"""
+        self.sync()
+        c = cfg(self.plat.url)
+        c["servers"][1].update(borrow_since="2026-11-06 10:00")
+        t_now = time.time()
+        base = {"id": "b", "worker_up": True, "lan_off": False,
+                "health": {"state": "ok", "fails": 0, "since": None, "why": None}}
+
+        # 1. 原持有人容器内跑 GPU 实验（owner=="other", pid!=None）：借用机显示 job，自用主机口径仍为 unknown
+        st_holder = fake_status(t=t_now, running=[], gpu_procs=[{"owner": "other", "pid": 42, "hpid": 4200, "mb": 8000, "comm": "python"}])
+        host_holder = {**base, "status": st_holder}
+        save_json(state_dir() / "snapshot.json", {"hosts": [host_holder]})
+        v_holder = FV.view([host_holder], t_now, c)["servers"][1]
+        self.assertEqual(v_holder["state"], "job")
+        self.assertEqual(v_holder["sample"]["state"], "job")
+        self.assertEqual(v_holder["work"], [{"kind": "job", "label": "python", "mb": 8000}])
+        self.assertEqual(FO._probe_mine("b", borrowed=True), ("job", "python"))
+        self.assertEqual(FB.worker_probe_state(host_holder)[0], "unknown")        # 自用主机口径不变
+        _, is_idle, _, _, why = FO._host_lease_and_state(c["servers"][1], c, {"b": host_holder}, {})
+        self.assertFalse(is_idle)
+        self.assertIn("python", why)
+        seq, n = [], len(self.plat.calls)
+        rem = Remote(down=0)
+        FO.start("renew", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+                 probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
+        for th in threading.enumerate():
+            if th.name == "fleet-renew":
+                th.join(10)
+        self.assertIn("没确认", FO.op()["error"])
+        self.assertEqual((self.paths(n), seq), ([], []))
+
+        # 2. 容器外无 pid 占卡进程（owner=="other", pid=None）：借用机显示 unknown，续租无 ack 仍拦截、带 ack 放行
+        st_ext = fake_status(t=t_now, running=[], gpu_procs=[{"owner": "other", "pid": None, "hpid": 999, "mb": 6000, "comm": None}])
+        host_ext = {**base, "status": st_ext}
+        save_json(state_dir() / "snapshot.json", {"hosts": [host_ext]})
+        v_ext = FV.view([host_ext], t_now, c)["servers"][1]
+        self.assertEqual(v_ext["state"], "unknown")
+        self.assertEqual(v_ext["sample"]["state"], "unknown")
+        self.assertEqual(v_ext["work"], [{"kind": "unknown", "label": "宿主机 PID 999（容器里找不到）", "mb": 6000}])
+        self.assertEqual(FO._probe_mine("b", borrowed=True), ("unknown", "宿主机 PID 999（容器里找不到）"))
+        FO.start("renew", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+                 probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
+        for th in threading.enumerate():
+            if th.name == "fleet-renew":
+                th.join(10)
+        self.assertIn("没确认", FO.op()["error"])
+        self.assertEqual((self.paths(n), seq), ([], []))
+        FO.start("renew", c, None, ids=["b"], ack=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+                 probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
+        for th in threading.enumerate():
+            if th.name == "fleet-renew":
+                th.join(10)
+        self.assertIsNone(FO.op()["error"])
+        self.assertEqual(seq, ["start"])
+
+        # 3. 纯 CPU labmon 任务在跑：仍判 job
+        st_cpu = fake_status(t=t_now, running=[{"name": "cpu_only"}], gpu_procs=[{"owner": "keepalive", "pid": 10, "mb": 500, "comm": "python"}])
+        host_cpu = {**base, "status": st_cpu}
+        save_json(state_dir() / "snapshot.json", {"hosts": [host_cpu]})
+        v_cpu = FV.view([host_cpu], t_now, c)["servers"][1]
+        self.assertEqual(v_cpu["state"], "job")
+        self.assertEqual(v_cpu["work"], [{"kind": "job", "label": "cpu_only", "mb": None}])
+        self.assertEqual(FO._probe_mine("b", borrowed=True), ("job", "cpu_only"))
+
+        # 4. 自用主机关机安全拦截不变：unknown 无 ack 被拦、带 ack 放行；job 即便带 ack 仍拒绝
+        s_mine = {"id": "m", "label": "M", "holder": "ME", "mine": True}
+        with self.assertRaises(P.PlatformError):
+            FO._need_ack("off", s_mine, "unknown", "python", (), "什么都没动")
+        FO._need_ack("off", s_mine, "unknown", "python", ("m",), "什么都没动")
+        with self.assertRaises(P.PlatformError):
+            FO._need_ack("off", s_mine, "job", "exp", ("m",), "什么都没动")
+
     def test_busy_server_not_probed(self):
         """正在做平台操作的服务器只有一种问法（fleetops.busy）：探测跳过它，掉线判定、自动预备、借用都按它。线程没了的不算在做。"""
         c = cfg(self.plat.url)

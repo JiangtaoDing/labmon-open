@@ -146,8 +146,8 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         if smp:                                          # 每组实验归谁：按路径，对不上算兜底归属（借用中 labmon 任务归借用方，其余归使用人）
             smp = {**smp, "work": [w if w["kind"] == "keepalive" else {**w, "owner": who([w.get("cwd"), *reversed(w.get("chain") or [])]) or w.get("owner") or s["holder"]}
                                    for w in smp.get("work", [])]}
-        # 借用中且 worker 新鲜时，平台操作口径 state / work 复用 fleetboot.worker_probe_state（与 fleetops._probe_mine 同源，覆盖纯 CPU 任务与外来 GPU 进程，#316）
-        b_state, b_work = FB.worker_probe_state(e) if (live and F.borrowed(s)) else (None, None)
+        # 借用中且 worker 新鲜时，平台操作口径 state / work 复用 fleetboot.worker_probe_state（与 fleetops._probe_mine 同源，覆盖纯 CPU 任务与原持有人/外来 GPU 进程，#316、#332）
+        b_state, b_work = FB.worker_probe_state(e, borrowed=True) if (live and F.borrowed(s)) else (None, None)
         lease = None if o else F.lease_end(st, cfg)
         servers.append({**{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
                         "public": s["pool"] not in cfg["private_pools"], "last": st.get("last"), "error": None if o or live else st.get("error"),

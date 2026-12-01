@@ -37,18 +37,33 @@ def image_of(e: dict) -> str | None:
     return ((c.get("cloneTaskRoleVOList") or [{}])[0]).get("imageName") or e.get("image")
 
 
-def worker_probe_state(e: dict | None) -> tuple[str | None, list[dict]]:
+def worker_probe_state(e: dict | None, *, borrowed: bool = False) -> tuple[str | None, list[dict]]:
     """自用主机与借用中组内服务器的平台操作口径状态与负载列表（fleetboot.mine、fleetview.view 与 fleetops._probe_mine 共用）：
-    worker 的任务在跑（含只用 CPU 的）算 job、labmon 之外的非保活 GPU 进程算 unknown、只有保活（含 p.ka）算 keepalive、没状态是 None。"""
+    worker 的任务在跑（含只用 CPU 的）算 job、只有保活（含 p.ka）算 keepalive、没状态是 None。
+    labmon 之外的非保活 GPU 进程：自用主机一律算 unknown；借用中组内服务器（borrowed=True）按容器内找不找得到 pid 区分——
+    有 pid（原持有人在容器内跑实验）算 job（与 fleet.from_worker 一致），仅 pid 为空（容器内找不到）时算 unknown（#332）。"""
     e = e or {}
     st, hl = e.get("status") or {}, e.get("health") or {}
     procs = st.get("gpu_procs") or []
-    owners = {"keepalive" if p.get("ka") else p.get("owner") for p in procs}
-    state = ("down" if hl.get("state") == "down" else "job" if "job" in owners or st.get("running")
-             else "unknown" if "other" in owners else "keepalive" if "keepalive" in owners else "idle" if st else None)
-    work = ([{"kind": "job", "label": j.get("name"), "mb": None} for j in st.get("running") or []]
-            + [{"kind": "unknown", "label": p.get("comm") or "labmon 之外的进程", "mb": p.get("mb")}
-               for p in procs if p.get("owner") == "other" and not p.get("ka")])
+
+    def _kind(p: dict) -> str | None:
+        if p.get("ka") or p.get("owner") == "keepalive":
+            return "keepalive"
+        if p.get("owner") == "job":
+            return "job"
+        if p.get("owner") == "other":
+            return "job" if borrowed and p.get("pid") is not None else "unknown"
+        return p.get("owner")
+
+    kinds = {_kind(p) for p in procs}
+    state = ("down" if hl.get("state") == "down" else "job" if "job" in kinds or st.get("running")
+             else "unknown" if "unknown" in kinds else "keepalive" if "keepalive" in kinds else "idle" if st else None)
+    work = [{"kind": "job", "label": j.get("name"), "mb": None} for j in st.get("running") or []]
+    for p in procs:
+        if p.get("owner") == "other" and not p.get("ka"):
+            k = _kind(p)
+            label = p.get("comm") or (f"宿主机 PID {p.get('hpid')}（容器里找不到）" if borrowed and k == "unknown" and p.get("hpid") is not None else "labmon 之外的进程")
+            work.append({"kind": k, "label": label, "mb": p.get("mb")})
     return state, work
 
 
