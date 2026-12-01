@@ -1500,7 +1500,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.board.overview.wake.set()
                 return self._json(200, res)
             if act == "ephemeral/colab":
-                return self._json(200, {"ok": True, "colab": EP.save_colab(who.name, body)})
+                backfilled: list[str] = []
+                colab = EP.save_colab(who.name, body, backfilled=backfilled)
+                if backfilled:
+                    for pid in backfilled:
+                        if p := self.board.projects.get(pid):
+                            p.wake.set()
+                    self.board.overview.wake.set()
+                return self._json(200, {"ok": True, "colab": colab})
             if act == "ephemeral/cleanup":
                 owned = None if who.role == "admin" else U.access(who).projects
                 res = EP.cleanup(

@@ -1061,8 +1061,29 @@ def colab_view(user: str) -> dict | None:
     return d if d["enabled"] else None
 
 
-def save_colab(user: str, body: dict, *, t: float | None = None) -> dict:
-    """增量保存指定登录用户的个人 Colab 状态（走主备租约，存 ephemeral/users/<user>.json）。"""
+def _belongs_to_user(rec: dict, acc: dict) -> bool:
+    """判断临时主机记录是否归属当前账号（按 users.owner_of 判定，绝不跨用户匹配他人项目）。"""
+    pid = rec.get("project")
+    if not pid:
+        return False
+    from . import users as U
+    owner = U.owner_of(pid)
+    me = acc["name"]
+    if owner is not None:
+        return owner == me
+    # owner 为 None 表示归管理员的无主项目：仅管理员本人（pushed_by 为本人或未记录）匹配
+    if acc.get("role") != "admin":
+        return False
+    pushed_by = rec.get("pushed_by")
+    return pushed_by is None or pushed_by.lower() == me.lower()
+
+
+def save_colab(user: str, body: dict, *, t: float | None = None, backfilled: list[str] | None = None) -> dict:
+    """增量保存指定登录用户的个人 Colab 状态（走主备租约，存 ephemeral/users/<user>.json）。
+
+    当本次同步携带 active == 1 且正数 rate > 0，且当前用户所属项目下恰好仅有 1 台在线（未释放、未超时）
+    临时主机且其 cu_rate 为 None 时，自动将该实测 rate 回填为该实例的 cu_rate（不覆盖已有显式 cu_rate）。
+    """
     LS.need("保存个人 Colab 状态")
     t = time.time() if t is None else float(t)
     if not isinstance(body, dict):
@@ -1105,6 +1126,18 @@ def save_colab(user: str, body: dict, *, t: float | None = None) -> dict:
 
         p.parent.mkdir(parents=True, exist_ok=True)
         save_json(p, cur)
+
+        if "active" in body and "rate" in body and cur["active"] == 1 and cur["rate"] is not None and cur["rate"] > 0:
+            from . import users as U
+            acc = U.account(user)
+            if acc is not None:
+                recs = _expire_unlocked(t)
+                mine_online = [r for r in recs if r.get("state") == "online" and _belongs_to_user(r, acc)]
+                if len(mine_online) == 1 and mine_online[0].get("cu_rate") is None:
+                    rec = dict(mine_online[0], cu_rate=cur["rate"])
+                    save_json(_file(rec["host_id"]), rec)
+                    if backfilled is not None and rec.get("project"):
+                        backfilled.append(rec["project"])
     return cur
 
 

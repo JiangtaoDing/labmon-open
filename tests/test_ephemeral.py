@@ -498,6 +498,91 @@ class EphemeralServerApiTest(unittest.TestCase):
             self.assertEqual(code, 409)
             self.assertTrue(json.loads(raw_sb).get("standby"))
 
+    def test_colab_sync_auto_backfills_single_online_cu_rate(self):
+        """#384：labmon colab sync（active==1 且 rate>0）自动回填本人唯一在线且无 cu_rate 的临时主机。"""
+        bob_tok = FX.make_token("bob", role="user", scopes=("project",))
+        _reg_project("proj-bob", "bob", "Bob 项目")
+        self.srv.sync()
+
+        # 1. amy 启动 1 台无 cu_rate 的在线实例
+        code, _ = self._req(
+            "/api/ephemeral/push",
+            _sample_payload(host_id="colab-a1", instance_id="inst-a1", project="proj-a"),
+            token=self.amy_tok,
+        )
+        self.assertEqual(code, 200)
+        self.assertIsNone(ST.load_json(EP._file("colab-a1"), {}).get("cu_rate"))
+
+        # 2. 跨用户（普通用户 bob 与管理员 boss）同步 active=1 & rate>0，绝不回填 amy 的实例
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 40.0, "rate": 9.9, "active": 1}, token=bob_tok)
+        self.assertEqual(code, 200)
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 90.0, "rate": 11.77, "active": 1}, token=self.boss_tok)
+        self.assertEqual(code, 200)
+        self.assertIsNone(ST.load_json(EP._file("colab-a1"), {}).get("cu_rate"))
+
+        # 3. active != 1 或 rate == 0 不回填
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 80.0, "rate": 1.96, "active": 2}, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertIsNone(ST.load_json(EP._file("colab-a1"), {}).get("cu_rate"))
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 80.0, "rate": 0.0, "active": 1}, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertIsNone(ST.load_json(EP._file("colab-a1"), {}).get("cu_rate"))
+
+        # 4. amy 同步 active==1 且 rate>0：自动回填 colab-a1 的 cu_rate
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 79.5, "rate": 1.96, "active": 1}, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(ST.load_json(EP._file("colab-a1"), {}).get("cu_rate"), 1.96)
+
+        # 5. 已有 cu_rate 绝不覆盖（包括回填后再次同步，以及显式 --cu-rate 上报）
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 78.0, "rate": 3.45, "active": 1}, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(ST.load_json(EP._file("colab-a1"), {}).get("cu_rate"), 1.96)
+
+        # 6. 多台在线不误填：amy 再起一台无 cu_rate 的 colab-a2（此时共 2 台在线）
+        code, _ = self._req(
+            "/api/ephemeral/push",
+            _sample_payload(host_id="colab-a2", instance_id="inst-a2", project="proj-a"),
+            token=self.amy_tok,
+        )
+        self.assertEqual(code, 200)
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 75.0, "rate": 4.2, "active": 1}, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertIsNone(ST.load_json(EP._file("colab-a2"), {}).get("cu_rate"))
+
+        # 7. 释放 colab-a1 后仅剩 colab-a2 在线：仅修改 enabled/expire_at（未携带 rate/active）不借旧摘要回填
+        rel = _sample_payload(host_id="colab-a1", instance_id="inst-a1", project="proj-a", closing=True, jobs=[])
+        code, _ = self._req("/api/ephemeral/push", rel, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        code, _ = self._req("/api/ephemeral/colab", {"enabled": True}, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertIsNone(ST.load_json(EP._file("colab-a2"), {}).get("cu_rate"))
+
+        # 再次同步带 active=1 & rate=2.15：旧机已释放不计入在线，回填唯一在线的 colab-a2
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 74.0, "rate": 2.15, "active": 1}, token=self.amy_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(ST.load_json(EP._file("colab-a2"), {}).get("cu_rate"), 2.15)
+
+        # 8. 管理员 boss 在自己项目 proj-b 启动 1 台在线实例：即使 amy 有在线实例，boss 同步只计自己项目并正确回填
+        code, _ = self._req(
+            "/api/ephemeral/push",
+            _sample_payload(host_id="colab-b1", instance_id="inst-b1", project="proj-b"),
+            token=self.boss_tok,
+        )
+        self.assertEqual(code, 200)
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 88.0, "rate": 11.77, "active": 1}, token=self.boss_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(ST.load_json(EP._file("colab-b1"), {}).get("cu_rate"), 11.77)
+        self.assertEqual(ST.load_json(EP._file("colab-a2"), {}).get("cu_rate"), 2.15)
+
+        # 9. 已显式传 cu_rate 的单台在线实例不被覆盖
+        p_exp = _sample_payload(host_id="colab-bob1", instance_id="inst-bob1", project="proj-bob")
+        p_exp["cu_rate"] = 5.5
+        code, _ = self._req("/api/ephemeral/push", p_exp, token=bob_tok)
+        self.assertEqual(code, 200)
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 35.0, "rate": 2.0, "active": 1}, token=bob_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(ST.load_json(EP._file("colab-bob1"), {}).get("cu_rate"), 5.5)
+
 
 class EphemeralClientTest(unittest.TestCase):
     """零依赖客户端 labmon_ephemeral.py 单元测试（挂载防呆、statvfs、run 包装与 track()）。"""
@@ -807,6 +892,32 @@ class EphemeralColabV2Test(unittest.TestCase):
         self.assertEqual(probe["accel"], "A100")
         self.assertEqual(probe["cu_rate"], 11.77)
         self.assertAlmostEqual(probe["started_at"], t0 - 7200.0, delta=1.0)
+
+    def test_save_colab_backfill_skips_expired_and_other_admin_unowned(self):
+        """#384：超时失联实例不参与回填且不阻塞唯一在线实例；无主项目按 pushed_by 隔离不同管理员。"""
+        FX.make_token("boss", role="admin", scopes=("project",))
+        FX.make_token("boss2", role="admin", scopes=("project",))
+        FX.make_token("alice", role="user", scopes=("project",))
+        _reg_project("proj-alice", "alice", "Alice 项目")
+        PJ.put_config("proj-unowned", 'id = "proj-unowned"\ntitle = "无主项目"\n', {}, None, owner=None)
+
+        t0 = 1_800_000_000.0
+        # alice 的旧实例在 t0 上报（ttl=180s），新实例在 t0+250 上报；在 t0+260 同步时旧实例已超时，仅回填新实例
+        EP.push(_sample_payload(host_id="colab-old", instance_id="inst-old", project="proj-alice", ttl_s=180, client_t=t0), who="alice", t=t0)
+        EP.push(_sample_payload(host_id="colab-new", instance_id="inst-new", project="proj-alice", ttl_s=180, client_t=t0 + 250.0), who="alice", t=t0 + 250.0)
+        bf: list[str] = []
+        EP.save_colab("alice", {"balance": 50.0, "rate": 2.34, "active": 1}, t=t0 + 260.0, backfilled=bf)
+        self.assertEqual(bf, ["proj-alice"])
+        self.assertIsNone(ST.load_json(EP._file("colab-old"), {}).get("cu_rate"))
+        self.assertEqual(ST.load_json(EP._file("colab-old"), {}).get("state"), "down")
+        self.assertEqual(ST.load_json(EP._file("colab-new"), {}).get("cu_rate"), 2.34)
+
+        # 无主项目由 boss 上报：boss2 同步绝不回填，boss 同步正常回填
+        EP.push(_sample_payload(host_id="colab-adm", instance_id="inst-adm", project="proj-unowned", ttl_s=180, client_t=t0 + 260.0), who="boss", t=t0 + 260.0)
+        EP.save_colab("boss2", {"balance": 60.0, "rate": 8.88, "active": 1}, t=t0 + 270.0)
+        self.assertIsNone(ST.load_json(EP._file("colab-adm"), {}).get("cu_rate"))
+        EP.save_colab("boss", {"balance": 70.0, "rate": 5.25, "active": 1}, t=t0 + 275.0)
+        self.assertEqual(ST.load_json(EP._file("colab-adm"), {}).get("cu_rate"), 5.25)
 
 
 class EphemeralSelfService288Test(unittest.TestCase):
