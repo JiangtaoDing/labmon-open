@@ -117,7 +117,7 @@ class OffersMixin:
                 others.append({"host": h, "root": ln["root"], "queue": ln["queue"], "project": ln["project"], "pend": [], "run": 0, "end": None,
                                "state": "unknown", "dep": False, "unread": False,
                                "why": "%s 的 worker 不在（状态 %d 分钟没更新），那里的 %s 不知道何时跑完" % (h, age / 60, ln["queue"])})
-        renew = [o for o in self.ovr if o["kind"] == "deadline" and o.get("target") != "borrow"]
+        renew = [o for o in self.ovr if o["kind"] == "deadline" and o.get("target") not in ("borrow", "lease")]
         cx = {"qs": qs, "base": base, "now": now, "pol": pol, "focus": focus, "use": use, "info": info, "mine": mine, "held": held,
               "card_cap": card_cap, "owner_extra": owner_extra}
         idle = self.idle(now)

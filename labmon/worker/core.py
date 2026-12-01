@@ -89,6 +89,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.dep_where, self.dep_lanes = {}, []   # 还会跑的任务在哪 {(项目, 任务): (主机（本机为 None）, 状态已多久没更新, 清单暂停的种类)}；清单项（dep_cycle 找环）
         self.dep_miss = {}                    # 依赖等的、哪里都找不到的任务 {(项目, 任务): 起算时刻}：满 DEP_MISS_S 才报找不到（dep_block；写进状态，接管时找回）
         self.eta, self.eta_prog, self.eta_t, self.eta_m = {}, set(), 0, None   # 看板写来的运行中任务预计结束与其中按进度外推的（load_eta）
+        self._lease_dl = None                 # 上一轮 sched.json 生效的外租机租期截止时刻（变了才记 override 事件，供项目页时间线画租期截止带，#421）
         self.hrows, self.hrows_v = [], -1     # 跑完的任务 [(项目, 卡数, 开始, 结束)]（share 按 hist 换算，hist 变了才重算）
         self.peer, self.peer_t = [], 0.0      # 别的主机在跑的任务（peers）
         self.peer_ends = {}                   # 别的主机 plan 里各任务的预计结束 {主机: {(项目, 任务): 时刻}}（peers 一起读）
@@ -218,6 +219,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             keep = [o for o in keep if not (o.get("once") and o.get("applied") and (o.get("target") in gp or _C.time.time() - (o.get("t") or 0) > _C.ONCE_HOLD_S))]
             if len(keep) != len(ovr) or now:
                 _C.write(self.p.overrides, json.dumps(keep, ensure_ascii=False))
+        lease_o = next((o for o in global_ovr if o["kind"] == "deadline" and o.get("target") == "lease" and o.get("at")), None)
+        new_dl = float(lease_o["at"]) if lease_o else None
+        if new_dl != self._lease_dl:
+            if lease_o is not None:
+                self.event("override", "临时指令生效：%s" % _C.ovr_text(lease_o), **_C.ovr_fields(lease_o, "add"))
+            elif self._lease_dl is not None:
+                prev_o = {"kind": "deadline", "target": "lease", "at": self._lease_dl, "until": None}
+                self.event("override", "临时指令撤销：%s" % _C.ovr_text(prev_o), **_C.ovr_fields(prev_o, "rm"))
+            self._lease_dl = new_dl
         return keep + global_ovr
 
     def gang_recheck(self, limits, gpus, apps, now):
@@ -242,6 +252,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             allowed = self.allowed_projects()
             if allowed is not None and r.get("project") not in allowed:
                 return "owner", "项目 %s 不在当前持有人允许范围内，拒绝放行" % (r.get("project") or "?")
+        deadlines = sorted((o for o in self.ovr if o["kind"] == "deadline" and o.get("at")),
+                           key=lambda o: (o["at"], o.get("target") in ("borrow", "lease")))
+        dl_idx = 0
         for o in self.ovr:
             if kinds and o["kind"] not in kinds:
                 continue
@@ -255,11 +268,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if why:
                     return "guest", why
             if o["kind"] == "deadline" and o.get("at") and not _C.is_hold(r.get("name")):
+                o = deadlines[dl_idx]
+                dl_idx += 1
                 (d, why), lab, at = self.req_dur(r, src=True, cut=True), _C.deadline_name(o), _C.now_str(o["at"])[5:16]
                 if _C.time.time() >= o["at"]:
                     return "deadline", "%s %s 已到，不再放行" % (lab, at)
                 if d is None:
-                    if o.get("target") == "borrow":   # 约定归还到点不停正在跑的，没估时的照常放（续租会重启容器，不放）
+                    if o.get("target") in ("borrow", "lease"):   # 约定归还与外租短租机到点前没估时的照常放，到点后一律不放（续租会重启容器，不放）
                         continue
                     return "deadline", "%s %s 前：没有估时，不放行" % (lab, at)
                 if not _S.fits_before(_C.time.time(), d, o["at"], 1):
@@ -901,6 +916,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             with open(self.p.status, encoding="utf-8") as f:
                 old = json.load(f)
             self.prev = {(j.get("root"), j.get("queue"), j["name"], j["pid"]): j for j in old.get("running", [])}
+            self._lease_dl = next((float(o["at"]) for o in old.get("overrides") or []
+                                   if o.get("kind") == "deadline" and o.get("target") == "lease" and o.get("at")), None)
             self.voided = [v for v in old.get("voided") or [] if v.get("t", 0) > _C.time.time() - _C.VOID_KEEP_S]
             kf = old.get("kafight") or {}         # 保活被拉起的告警撑满 FIGHT_S，不因重启提前消失（#124）；两次读以后一次（旧 worker 最终的状态）为准
             hits = [t for t in kf.get("hits") or [] if t > _C.time.time() - _K.FIGHT_S]

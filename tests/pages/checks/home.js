@@ -189,6 +189,10 @@ module.exports = function register(ctx) {
     has(ot, `<td class="nw">全部</td>`); has(ot, "可在调度卡撤销"); ok(!ot.includes("labmon unfocus") && !ot.includes("labmon resume"), "临时指令表不应暴露裸 CLI"); has(ot, 'data-ovr="open" data-kind="pause" data-host="srv-a" data-target="proj-b"');
     const dt = run(O, `ovrTable([{kind: "drain", target: null, h: D.hosts[0]}], false)`);
     has(dt, 'data-ovr="open" data-kind="drain" data-host="srv-a" data-target=""', "drain 的撤销按钮"); ok(!dt.includes("labmon undrain"), "drain 撤销按钮悬停不应暴露裸 CLI");
+    // 外租短租机自动租期截止（#421）：显示「租期截止」与「随主机租期自动生效」，不误显“取消预备”
+    const lt = run(O, `ovrTable([{kind: "deadline", target: "lease", at: ${NOW + 3600}, until: null, h: D.hosts[0]}], true)`);
+    has(lt, "租期截止", "外租机租期截止文案"); has(lt, "随主机租期自动生效", "外租机租期截止撤销列说明");
+    has(lt, `截止 ${run(O, `tsNear(${NOW + 3600})`)}`, "外租机租期截止时刻"); ok(!lt.includes("取消预备"), "外租机租期截止不应显示取消预备");
     // 单机 focus 对管理员同样给出 GUI 撤销按钮（经 POST api/override/unfocus）
     const ft = run(O, `ovrTable([{kind: "focus", target: "proj-b", h: D.hosts[0]}], false)`);
     has(ft, 'data-ovr="open" data-kind="focus" data-host="srv-a" data-target="proj-b"', "单机 focus 应对管理员提供撤销按钮");

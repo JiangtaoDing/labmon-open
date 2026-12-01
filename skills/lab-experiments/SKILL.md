@@ -79,10 +79,13 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 - **磁盘用量**：`labmon disk` 查看本项目共享盘、独立主机本地工作盘及可回收目录，以及各台临时缓存占用（查本人共享盘总占用用 `labmon disk --me`），不跑 du。清理自管缓存用 `labmon worker clean <主机> [--project <id>]`（默认 `--dry-run` 预览，加 `--yes` 才删，绝不触碰 `projects/` 产物）。
 - **历史与事件**：`labmon records [--host <主机>]` 查看拉起、续租、失败及临时指令记录。
 
-## 独立主机（外租 Linux / WSL2 / 本机 Mac / 免 SSH 出站 Agent 主机）
+## 独立主机：常驻本机 vs 外租短租机
 
-独立主机（`standalone = true`，`labmon host list` 标「外部机」或「Agent」）不挂集群共享盘，各机独立使用本地工作根目录 `data_root`（缺省 `~/.local/share/labmon/work`）：
+独立主机（`standalone = true`，`labmon host list` 标「外部机」或「Agent」）不挂集群共享盘，各机独立使用本地工作根目录 `data_root`（缺省 `~/.local/share/labmon/work`）。先分清两类形态再干活：
 
+### 1. 常驻本机 / 固定独立机（`platform_kind = "none"`：本机 Mac / WSL2 / 固定 Agent 服务器）
+
+长期在线、无租期到期销毁风险，重点是防卡顿与防开发仓污染：
 - **双接入通道（SSH 与出站 Agent）**：
   - **入站 SSH（`transport = "ssh"`）**：可用 `labmon host add <id> --ssh user@host` / `edit` / `test` / `key` / `rm` 协助用户管理外部主机；**只走零私钥上传路线**（看板生成专用 Ed25519 公钥与一行 `authorized_keys` 授权命令，由用户确认粘贴到目标机）。**严禁读取或上传用户本机 `~/.ssh/id_*` 个人私钥**。
   - **出站 HTTPS Agent（`transport = "agent"`，免开 SSH / 穿透 NAT）**：适合个人本机（macOS / Windows / Linux）与无入站 SSH 的实验室固定服务器。通过 `labmon host add <id> --transport agent` 或网页「管理 → 外部主机」获取绑定该主机的一次性受限令牌（`lma_...`）与一键常驻安装命令（客户端 `labmon_agent.py` 零第三方依赖，仅执行白名单队列/worker/受限日志动作，绝不开放任意远程 shell；轮换令牌用 `labmon host token <id> --rotate`）。查看免 SSH 主机的任务日志尾部用 `labmon queue log <主机> <清单> <任务名> --project <id>`。
@@ -93,6 +96,18 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
   - **大数据集与权重**：统一放 `<data_root>/{datasets,weights}`，项目目录内**只读软链接**引用，不重复拷贝；
   - **WSL2**：`data_root` 必须落在 Linux ext4（如 `~/.local/share/labmon/work`），禁止放 `/mnt/c` 等 Windows 9p 盘（IO 极慢且锁语义不完整；`labmon check` / `worker status` / `host test` 命中 `/mnt/[a-z]/` 会提示风险）；当 Windows 宿主机在用 GPU 时，worker 通过未归因显存差额（`unacct_vram`）识别外部活跃占卡并**默认整卡暂停放新任务**（等待原因写「外部（如宿主机）占卡暂停放行」），**属于正常让路、不是异常**，不杀在跑任务、不报异常也不唤醒 `labmon wait`，宿主机释放后下一轮自动恢复；若用户明确希望按剩余显存共享，可在主机设置开 `allow_shared_gpu = true`（`labmon host edit <id> --allow-shared-gpu`）；
   - **产物与日志**：实验输出统一落 `<data_root>/projects/<项目>/runs/` 与 `logs/`，不写回源码仓。
+
+### 2. 外租短租机（`platform_kind = "other"`，配置 `lease_until`）
+
+按小时/按天租用的外部算力机，到期后会被外平台强制销毁，**绝不可当作常驻本机长期存放唯一产物**：
+- **自动租期截止保护（`deadline`）**：配置 `lease_until` 后，看板自动经 `sched.json` 下发提前 15 分钟的安全缓冲截止（`target="lease"`，若管理员另设了更早的 `deadline` 则以更早者为准）。为让准入保护精准拦住跑不完的长任务，**短租机上的长任务务必在清单中标注 `est_min=`**（跨机有历史时也会自动复用 `hist_shared.json` 估时）；进入到期前 15 分钟缓冲期后 worker 不再放行任何新任务。外平台续租后及时用 `labmon host edit <id> --until "..."` 更新到期时刻，下一轮自动同步生效。
+- **到期前产物回传与核对（必做）**：在距 `lease_until` 足够宽裕的时间窗口内（或在最后一批任务完成时），将 `<data_root>/projects/<项目>/runs/`、关键 checkpoint 与 `logs/` 打包回传到本机或持久存储，**逐项核对文件数、体积或关键指标文件完整**，确认无唯一副本留在短租机盘上。
+- **退租清理流程**：
+  1. 确认所有在跑任务已收尾、待跑任务已改排到其他主机，执行 `labmon worker rm <主机> <清单>` 撤除队列登记；
+  2. 确认产物已回传核对无误后，通知用户在外平台释放实例，并在看板执行 `labmon host return <主机>`（或 `labmon host rm <主机>`）避免退租后反复离线告警。
+
+### 3. 独立主机通用约束（空间与跨机）
+
 - **空间防爆与清理**：独立主机默认剩 `20 GiB` 预警、剩 `10 GiB` 触发 `disk_gate` 磁盘闸门（停止放新任务，不杀在跑任务，含 `+2 GiB` 滞回恢复）。查看占用与 14 天闲置可回收目录用 `labmon disk`；清自管缓存与已结束单格临时用 `labmon worker clean <主机> [--project <id>]`（默认预览，显式 `--yes` 才删）；`projects/` 下的旧产物由用户确认后手动删除。
 - **跨机语义限制**：独立主机不支持跨主机 `after=` 依赖、`gang=` 多机成组、借用、算力池与跨盘「搬登记」；但看板会自动把同名项目的历史用量裁剪下发（`hist_shared.json`），新机首次即可复用估时与显存/内存估计。
 

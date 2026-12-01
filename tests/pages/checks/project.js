@@ -433,6 +433,29 @@ module.exports = function register(ctx) {
     // 归还只关这台的指令（finish 删的是这台的文件），项目级的照旧开着（Codex 审查）
     ok(JSON.stringify(r) === JSON.stringify([[NOW - 2 * H, NOW - H, false], [NOW - 3 * H, NOW, true]]), JSON.stringify(r));
   });
+  t("project", "#421 hostBands：外租短租机租期截止（target=lease）到点前不画、过点起画、续租更新关闭旧区间、撤销关闭区间", () => {
+    const r = run(P, `(() => { const E0 = EV;
+      const runCase = evs => { EV = {...EV, events: {...EV.events, "srv-a": evs}}; const b = hostBands("srv-a"); return b.iv.filter(x => x.k === "deadline").map(x => [x.t0, x.t1, x.short, !!x.open]); };
+      // 1) 到点前不画区间
+      const before = runCase([{t: ${NOW - 2 * H}, kind: "override", msg: "租期截止", act: "add", okind: "deadline", target: "lease", until: null, at: ${NOW + H}}]);
+      // 2) 过点后画 [at, NOW] 区间
+      const active = runCase([{t: ${NOW - 2 * H}, kind: "override", msg: "租期截止", act: "add", okind: "deadline", target: "lease", until: null, at: ${NOW - 1800}}]);
+      // 3) 续租更新为更晚 at：旧区间在续租事件时刻关闭，新区间未到点不画
+      const renewed = runCase([
+        {t: ${NOW - 2 * H}, kind: "override", msg: "租期截止", act: "add", okind: "deadline", target: "lease", until: null, at: ${NOW - 1800}},
+        {t: ${NOW - 600}, kind: "override", msg: "租期截止更新", act: "add", okind: "deadline", target: "lease", until: null, at: ${NOW + 2 * H}}
+      ]);
+      // 4) 撤销（rm）：旧区间在撤销时刻关闭
+      const removed = runCase([
+        {t: ${NOW - 2 * H}, kind: "override", msg: "租期截止", act: "add", okind: "deadline", target: "lease", until: null, at: ${NOW - 1800}},
+        {t: ${NOW - 300}, kind: "override", msg: "租期截止撤销", act: "rm", okind: "deadline", target: "lease", until: null, at: ${NOW - 1800}}
+      ]);
+      EV = E0; return {before, active, renewed, removed}; })()`);
+    ok(JSON.stringify(r.before) === "[]", "到点前不画租期截止区间：" + JSON.stringify(r.before));
+    ok(JSON.stringify(r.active) === JSON.stringify([[NOW - 1800, NOW, "租期截止", true]]), "过点后画租期截止区间：" + JSON.stringify(r.active));
+    ok(JSON.stringify(r.renewed) === JSON.stringify([[NOW - 1800, NOW - 600, "租期截止", false]]), "续租更新应关闭旧区间：" + JSON.stringify(r.renewed));
+    ok(JSON.stringify(r.removed) === JSON.stringify([[NOW - 1800, NOW - 300, "租期截止", false]]), "撤销应关闭区间：" + JSON.stringify(r.removed));
+  });
   t("project", "ovrOf：读事件带的字段，只有文字的不认", () => {
     const r = run(P, `[ovrOf({t: 1, kind: "override", msg: "x", act: "add", okind: "drain", target: null, until: 5, at: 4}),
       ovrOf({t: 1, kind: "override", msg: "撤销临时指令：pause p0", act: "rm", okind: "pause", target: "p0"}), ovrOf({t: 1, kind: "override", msg: "临时指令：暂停 p0"})]`);

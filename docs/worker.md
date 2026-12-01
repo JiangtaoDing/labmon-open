@@ -47,7 +47,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 | `worker.log` | 文字日志（主机页的「worker 日志」）；出错崩掉时出错位置在这里 |
 | `overrides.json` | 临时指令；`overrides.json.lock`、`events.jsonl.lock` 是读改写的文件锁 |
 | `limits.json` | tag 上限（`labmon worker limit`） |
-| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` | 看板写来的（SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu` 与 `mps_vram_gb`）；主机清单里已归还的主机（`offers` 不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402） |
+| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` | 看板写来的（SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu`、`mps_vram_gb`，配置了 `lease_until` 的非 SCM 外租机另含自动准入截止 `lease_deadline`，#421）；主机清单里已归还的主机（`offers` 不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402） |
 | `../hist_reset.json`（位于 `worker_home` 根） | 显式历史峰值水印（`labmon worker reset-hist`，#300）：按 `(project, tag, base_name)` 记时间戳 `t`，仅在 `estimate` 与 `cpu_hist_rows` 过滤早于水印的旧记录，90 天自动清理陈旧规则；同一共享盘共用一份 |
 | `stopped` | `labmon worker stop` 的标记：看板见到它不自动拉起 |
 
@@ -618,7 +618,7 @@ labmon undrain 29
 
 - `--until` 写 `11-10`（当天结束）、`11-10 18:30`、`2026-11-10[ 18:30]`、`明天 9:00`（今天、后天同理）、`21:45`（今天）、`+30m`、`+3h`、`+2d`，精确到分；不写年份的按今年，早于现在半年以上的才算明年（12 月底写 `01-05`），已经过去的拒绝。`--host` 只对某台主机（缺省所有主机）。
 - 不带 `--host` 的 `pause --now`：写所有主机的暂停，另给各在用主机下一条“只停一次”（`once`），worker 按停法停下这个项目正在跑的，之后它照样当暂停挡着，等全局暂停随 `sched.json` 送到才删（最多挡 30 分钟，`ONCE_HOLD_S`），所以 `resume` 一条就撤干净。
-- 另有两种由看板下、用户不直接写的：`deadline`（截止前跑不完的不放行）——续租截止由预备续租自动下、取消预备时撤，目标 `borrow` 的是借用的约定归还，没估时的任务到点前照常放行；`guest`（借来的主机，见上）。借用还了就撤。
+- 另有两种由看板下、用户不直接写的：`deadline`（截止前跑不完的不放行）——续租截止由预备续租自动下、取消预备时撤；目标 `borrow` 的是借用的约定归还，没估时的任务到点前照常放行；目标 `lease` 的是外租短租主机（非 SCM 且配了 `lease_until`）经 `sched.json`（`lease_deadline`）自动生效的租期截止（默认提前 15 分钟作为安全缓冲，#421），到点前拦截预计越过截止的长任务、放行短任务与无估时任务，进入 15 分钟缓冲期后一律不放新任务；若同时存在手动设置的更早 `deadline`，真放行与推演均取更早者，不覆盖显式配置。外租短租机到期会被外平台销毁，与长期在线的常驻本机/固定独立机（`platform_kind = "none"`）不同，到期前须完成产物回传核对并做退租清理。`guest`（借来的主机，见上）。借用还了就撤。
 - 停法在登记时声明（`worker add --stop`）：`boundary`（缺省，等当前任务跑完）、`term`（SIGTERM，项目自己续跑）、`file:<相对 ROOT 的路径>`（写项目约定的停止请求文件）；被暂停停下的任务重新排队，不记失败。
   `file:` 的路径必须在 ROOT 内，不能含 `..`，符号链接解析后也必须留在 ROOT 内。新登记校验不通过时保留原登记。
   旧登记触发越界时，worker 记录失败，正在跑的任务继续运行。用合法停法重新登记后，新开的任务按更新后的停法处理。

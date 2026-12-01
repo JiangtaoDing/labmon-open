@@ -159,11 +159,12 @@ def _heads(hosts: list[dict], home: str, hmap: dict[str, dict]) -> dict[tuple[st
     return {k: v for k, (_, v) in best.items()}
 
 
-def _has_override(st: dict, kind: str, t: float, *, skip_target: str | None = None) -> bool:
+def _has_override(st: dict, kind: str, t: float, *, skip_target: str | tuple[str, ...] | None = None) -> bool:
+    skip = (skip_target,) if isinstance(skip_target, str) else tuple(skip_target or ())
     for o in st.get("overrides") or []:
         if o.get("kind") != kind:
             continue
-        if skip_target is not None and o.get("target") == skip_target:
+        if skip and o.get("target") in skip:
             continue
         until = o.get("until")
         if until is None or until > t:
@@ -277,7 +278,7 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
     online = bool(e and not returned and not e.get("error") and e.get("worker_up"))
     down = bool(e and not returned and (e.get("error") or not e.get("worker_up")))
     drain = bool(online and _has_override(st, "drain", t))
-    deadline = bool(online and _has_override(st, "deadline", t, skip_target="borrow"))
+    deadline = bool(online and _has_override(st, "deadline", t, skip_target=("borrow", "lease")))
     lease_end = (e or {}).get("lease_end")
     gs = (st.get("info") or {}).get("gpus") or []
     n_gpu = len(gs)
@@ -423,7 +424,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
             if _has_override(st, "drain", t):
                 evac_hosts[hid] = "主机处于 drain 状态"
                 continue
-            if _has_override(st, "deadline", t, skip_target="borrow"):
+            if _has_override(st, "deadline", t, skip_target=("borrow", "lease")):
                 evac_hosts[hid] = "主机预备续租截止"
                 continue
             healthy.append(hid)

@@ -8,6 +8,7 @@ from .config import fmt_time, parse_time
 
 DOWN_S = 150                   # 连不上持续这么久（约 3 轮采集）才算掉线，网络抖一下不报
 LEASE_WARN_H = (24, 6)         # 租期到期前这么多小时各提醒一次
+LEASE_DEADLINE_MARGIN_S = 15 * 60  # 外租短租主机到期前安全缓冲（秒，缺省 15 分钟），自动下发给 worker 作为 deadline 准入保护
 
 
 def link_step(hs: dict, ok: bool | None, t: float, down_s: float = DOWN_S) -> str | None:
@@ -35,6 +36,13 @@ def lease_end(started: float | None, days, until=None) -> float | None:
             return float(until)
         return parse_time(str(until))
     return started + float(days) * 86400 if started and days else None
+
+
+def lease_deadline(until, margin_s: float = LEASE_DEADLINE_MARGIN_S) -> int | None:
+    """外租短租主机（配置了 lease_until 的非 SCM 主机）的自动准入截止时刻（epoch 秒，唯一实现）：
+    复用 lease_end 解析到期时刻，并提前 margin_s（缺省 15 分钟）作为安全缓冲；无有效租期返回 None。"""
+    end = lease_end(None, None, until)
+    return round(end - margin_s) if end is not None else None
 
 
 def container_step(hs: dict, started: float | None, label: str) -> dict | None:

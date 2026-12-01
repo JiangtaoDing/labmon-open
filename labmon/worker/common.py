@@ -909,20 +909,26 @@ def ovr_fields(o, act):
 
 
 def deadline_name(o):
-    """截止指令的名字：续租的（无目标）、借用约定归还的（目标 borrow）。"""
-    return "约定归还" if o.get("target") == "borrow" else "续租截止"
+    """截止指令的名字：续租的（无目标）、借用约定归还的（目标 borrow）、外租短租机租期到期的（目标 lease）。"""
+    t = o.get("target")
+    return "约定归还" if t == "borrow" else "租期截止" if t == "lease" else "续租截止"
 
 
 def sched_ovr(path, now=None):
-    """看板写来的 sched.json 里项目级的暂停、优先（主机清单的 [sched.pause]、[sched.focus]，所有主机生效，#96）→ 同名的临时指令，带 global；
+    """看板写来的 sched.json 里项目级的暂停、优先（主机清单的 [sched.pause]、[sched.focus]，所有主机生效，#96）与
+    外租短租主机的租期截止（lease_deadline，#421）→ 同名的临时指令；
     到期的跳过（看板没开、没来得及重写时照样到期）。准入、推演、offers 与状态的 overrides 都按 self.ovr 认，和这台单独下的一样。"""
     try:
         d = json.loads(read(path, "{}") or "{}")
     except ValueError:
         d = {}
     now = time.time() if now is None else now
-    return [{"kind": k, "target": str(p), "until": u, "global": True}
-            for k in ("pause", "focus") for p, u in sorted((d.get(k) or {}).items()) if not u or u > now]
+    out = [{"kind": k, "target": str(p), "until": u, "global": True}
+           for k in ("pause", "focus") for p, u in sorted((d.get(k) or {}).items()) if not u or u > now]
+    dl = d.get("lease_deadline")
+    if isinstance(dl, (int, float)) and not isinstance(dl, bool) and dl > 0:
+        out.append({"kind": "deadline", "target": "lease", "at": float(dl), "until": None})
+    return out
 
 
 def ovr_text(o):

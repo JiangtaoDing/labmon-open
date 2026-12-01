@@ -242,9 +242,12 @@ class ForecastMixin:
                     allowed=r["q"]["gpus"] if r["kind"] == "queue" else None)
 
     def cutoff(self):
-        """推演里的截止：最早的 deadline 指令 (时刻, 没估时的放不放)；没有为 None。真放行里截止由 override_hit 挡。"""
-        dl = sorted((o["at"], o.get("target") == "borrow") for o in self.ovr if o["kind"] == "deadline" and o.get("at"))
-        return dl[0] if dl else None
+        """推演里的截止：最早的 deadline 指令时刻与是否允许无估时任务 (时刻, 没估时的放不放)；没有为 None。
+        多条 deadline 共存时，时刻取最早者，无估时许可仅在所有生效 deadline 均允许时为 True（与 override_hit 逐条校验一致）。"""
+        ds = [o for o in self.ovr if o["kind"] == "deadline" and o.get("at")]
+        if not ds:
+            return None
+        return (min(o["at"] for o in ds), all(o.get("target") in ("borrow", "lease") for o in ds))
 
     def shadow(self, r, now, pol, focus, limits):
         """屏障（等满 wait_cap 还卡在资源上的请求）预计最早何时放行：只排它一个，在跑的按预计结束腾出资源（simulate）；推不出为 None。

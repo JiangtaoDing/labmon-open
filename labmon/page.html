@@ -676,8 +676,9 @@ function hostBands(hid) {
     const key = o.okind + "|" + (o.target || "") + (o.glob ? GLOB_KEY : "");
     if (open[key]) close(key, e.t);             // 同一指令被撤销、到期或被新的同类指令替换：区间到这里
     const borrow = o.okind === "deadline" && o.target === "borrow";      // 约定归还：到点以后才挡新任务（之前只挡跑不完的）
-    if (o.act === "add") open[key] = {k: o.okind, t0: borrow && o.at ? Math.max(e.t, o.at) : e.t, until: o.until, p: 4, borrow,
-      short: borrow ? "约定归还" : {drain: "drain", pause: "暂停 " + (o.target || ""), deadline: "续租截止"}[o.okind] || o.okind, text: `${ts(e.t)} ${e.msg}`};
+    const lease = o.okind === "deadline" && o.target === "lease";        // 外租短租机租期截止（提前 15 分钟安全缓冲）
+    if (o.act === "add") open[key] = {k: o.okind, t0: (borrow || lease) && o.at ? Math.max(e.t, o.at) : e.t, until: o.until, p: 4, borrow,
+      short: borrow ? "约定归还" : lease ? "租期截止" : {drain: "drain", pause: "暂停 " + (o.target || ""), deadline: "续租截止"}[o.okind] || o.okind, text: `${ts(e.t)} ${e.msg}`};
   }
   for (const a of Object.values(open)) { const t1 = Math.min(NOW, a.until || NOW); if (t1 > a.t0) iv.push({...a, t1, open: true}); }
   // 借来的主机上要还时下的 drain：点「跑完就还」「现在停」的（要还的事件带 act、now：borrow.request_return），或到了约定时间

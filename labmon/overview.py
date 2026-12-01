@@ -44,7 +44,7 @@ from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
 from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
-from .health import container_step, lease_due, lease_end, link_step
+from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
 from .service import log
@@ -599,6 +599,13 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             sh["allow_shared_gpu"] = bool(h.get("allow_shared_gpu"))
         if standalone or h.get("mps_vram_gb") is not None:
             sh["mps_vram_gb"] = h.get("mps_vram_gb")
+        # 外租短租主机（配置了 lease_until 的非 SCM 主机）自动下发到期前安全缓冲截止（#421），复用唯一 deadline 准入机制；
+        # 目标主机与看板存在分钟级时钟偏差（_CLOCK）时按整分钟换算到目标主机时钟，避免提前停放或放行跑不完的任务，同时防秒级抖动重写
+        if host_platform(h) != "scm" and h.get("lease_until"):
+            dl = lease_deadline(h.get("lease_until"))
+            if dl is not None:
+                skew = _CLOCK.get(h["id"], 0)
+                sh["lease_deadline"] = dl + (round(skew / 60) * 60 if abs(skew) >= 60 else 0)
         out = {"eta.json": {"t": round(t + _CLOCK.get(h["id"], 0)), "jobs": h_jobs, "prog": h_prog},
                "sched.json": sh, "returned.json": {"hosts": []} if standalone else gone}
         hp = _hist_payload(h, projects, t, snap)

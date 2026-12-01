@@ -71,9 +71,10 @@ function ovrTable(rows, showHost) {
   };
   return (OMSG ? `<div class="rn-state" style="margin-bottom:6px">${esc(OMSG)}</div>` : "")
     + `<div class="scroll"><table class="ovrtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>指令</th>${showHost ? "<th>主机</th>" : ""}<th>到期</th><th>撤销</th></tr>` + rows.map(o => `<tr>
-    <td>${o.kind === "deadline" && o.target === "borrow" ? "约定归还" : `${OVR[o.kind] || esc(o.kind)} ${o.target ? ovrTarget(o) : ""}`}${o.now ? ` <span class="badge b-warn">立即停</span>` : ""}${o.keep ? ` <span class="sm mut">${esc(keepText(o.keep))}</span>` : ""}</td>
+    <td>${o.kind === "deadline" && o.target === "borrow" ? "约定归还" : o.kind === "deadline" && o.target === "lease" ? "租期截止" : `${OVR[o.kind] || esc(o.kind)} ${o.target ? ovrTarget(o) : ""}`}${o.now ? ` <span class="badge b-warn">立即停</span>` : ""}${o.keep ? ` <span class="sm mut">${esc(keepText(o.keep))}</span>` : ""}</td>
     ${showHost ? `<td class="nw">${o.global ? "全部" : esc(hostShort(o.h))}</td>` : ""}<td class="sm">${o.until ? tsNear(o.until) : "无期限"}${o.global && !showHost ? ` <span class="mut">· 所有主机</span>` : ""}</td>
     <td>${o.kind === "guest" || o.target === "borrow" ? `<span class="sm">还了就撤（看板按借用的约定下）</span>${o.at ? ` <span class="sm mut">截止 ${tsNear(o.at)}</span>` : ""}`
+      : o.kind === "deadline" && o.target === "lease" ? `<span class="sm">随主机租期自动生效</span>${o.at ? ` <span class="sm mut">截止 ${tsNear(o.at)}</span>` : ""}`
       : o.kind === "deadline" ? `<span class="sm">主机页“取消预备”</span>${o.at ? ` <span class="sm mut">截止 ${tsNear(o.at)}</span>` : ""}` : undo(o)}</td></tr>`).join("") + `</table></div>`;
 }
 
