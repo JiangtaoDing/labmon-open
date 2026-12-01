@@ -61,7 +61,7 @@ function ovrTable(rows, showHost) {
     return `<code class="sm">${esc(cli)}</code>`;
   };
   return (OMSG ? `<div class="rn-state" style="margin-bottom:6px">${esc(OMSG)}</div>` : "")
-    + `<div class="scroll"><table><tr><th>指令</th>${showHost ? "<th>主机</th>" : ""}<th>到期</th><th>撤销</th></tr>` + rows.map(o => `<tr>
+    + `<div class="scroll"><table class="ovrtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>指令</th>${showHost ? "<th>主机</th>" : ""}<th>到期</th><th>撤销</th></tr>` + rows.map(o => `<tr>
     <td>${o.kind === "deadline" && o.target === "borrow" ? "约定归还" : `${OVR[o.kind] || esc(o.kind)} ${o.target ? ovrTarget(o) : ""}`}${o.now ? ` <span class="badge b-warn">立即停</span>` : ""}${o.keep ? ` <span class="sm mut">${esc(keepText(o.keep))}</span>` : ""}</td>
     ${showHost ? `<td class="nw">${o.global ? "全部" : esc(hostShort(o.h))}</td>` : ""}<td class="sm">${o.until ? tsNear(o.until) : "无期限"}${o.global && !showHost ? ` <span class="mut">· 所有主机</span>` : ""}</td>
     <td>${o.kind === "guest" || o.target === "borrow" ? `<span class="sm">还了就撤（看板按借用的约定下）</span>${o.at ? ` <span class="sm mut">截止 ${tsNear(o.at)}</span>` : ""}`
@@ -204,7 +204,7 @@ function poolSummaryCard() {
       <td class="r">${p.pending}${nofit ? ` <span class="badge b-bad">${nofit} 放不下</span>` : ""}</td></tr>`;
   }).join("");
   return `<div class="card"><div class="chd wrap"><b>共有算力池</b><span class="sm mut" ${tip("提交命令：labmon worker add pool（或 pool:<id>）ROOT JOBS --project <项目>")}>按人公平份额自动挑机，空闲主机自动接管待放任务</span><span class="sp"></span><a class="sm" href="#/pool">详情 →</a></div>
-    <div class="scroll"><table><tr><th>算力池</th><th class="r">在线主机</th><th class="r">空闲 / 总 GPU</th><th class="r">运行 / 排队</th><th class="r">已落机清单</th><th class="r">待放清单</th></tr>${rows}</table></div></div>`;
+    <div class="scroll"><table class="pooltbl"><tr class="m-hd"><th>算力池</th><th class="r">在线主机</th><th class="r">空闲 / 总 GPU</th><th class="r">运行 / 排队</th><th class="r">已落机清单</th><th class="r">待放清单</th></tr>${rows}</table></div></div>`;
 }
 
 function poolPage() {
@@ -245,11 +245,11 @@ function poolPage() {
         <td>${stBadge}</td><td class="r">${h.online ? `${h.free_gpus} / ${h.gpus}` : "—"}</td>
         <td class="r">${h.online ? h.running : "—"}</td><td class="r">${h.online ? h.queued : "—"}</td>
         <td class="sm nw">${h.lease_end ? leaseHtml(h.lease_end, "租期") : "—"}</td></tr>`;
-    }).join("") || `<tr><td colspan="6" class="empty">这个池里还没有配置主机。</td></tr>`;
+    }).join("") || `<tr class="m-empty"><td colspan="6" class="empty">这个池里还没有配置主机。</td></tr>`;
     const lRows = pLists.map(v => {
       const link = D.projects.some(x => x.id === v.project) ? v.project : null;
       const st = v.nofit ? `<span class="badge b-bad">全池放不下</span> ${esc(v.why || "")}` : esc(v.why || "等待下一轮落机");
-      return `<tr><td>${projCell({project: v.project, link}, {title: true})}</td><td class="sm"><code>${esc(v.root)}/<b>${esc(v.jobs)}</b></code></td>
+      return `<tr><td>${projCell({project: v.project, link}, {title: true})}</td><td class="sm"><code>${esc(v.root).replaceAll("/", "/<wbr>")}/<b>${esc(v.jobs)}</b></code></td>
         <td class="sm">${esc(v.head || "—")}</td><td class="r sm">${v.n || "—"}</td>
         <td class="r sm nw">${v.since ? dur(now - v.since) : "—"}</td><td class="sm mut">${st}</td></tr>`;
     }).join("");
@@ -257,8 +257,8 @@ function poolPage() {
     s += `<div class="card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}<span class="sp"></span>
       <span class="sm mut">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡</span>${poolEditBtn(p.id)}</div>
       <div class="row wrap" style="gap:4px 12px;margin:-4px 0 8px">${metaParts.join("")}</div>
-      <div class="scroll"><table><tr><th>主机</th><th>状态</th><th class="r">空闲 / 总 GPU</th><th class="r">运行</th><th class="r">排队</th><th>租期</th></tr>${hRows}</table></div>
-      ${pLists.length ? `<div class="sub">待放清单（${pLists.length} 条）</div><div class="scroll"><table><tr><th>项目</th><th>清单</th><th>队首</th><th class="r">待跑</th><th class="r">已等</th><th>状态 / 原因</th></tr>${lRows}</table></div>`
+      <div class="scroll"><table class="pooltbl phstbl"><tr class="m-hd"><th>主机</th><th>状态</th><th class="r">空闲 / 总 GPU</th><th class="r">运行</th><th class="r">排队</th><th>租期</th></tr>${hRows}</table></div>
+      ${pLists.length ? `<div class="sub">待放清单（${pLists.length} 条）</div><div class="scroll"><table class="pooltbl plistbl"><tr class="m-hd"><th>项目</th><th>清单</th><th>队首</th><th class="r">待跑</th><th class="r">已等</th><th>状态 / 原因</th></tr>${lRows}</table></div>`
         : `<div class="sm mut" style="margin-top:8px">当前没有待放清单。提交命令：<code>labmon worker add ${esc(p.host_id)} ROOT JOBS --project &lt;项目&gt;</code></div>`}</div>`;
   }
   return s + schedCard();
@@ -584,7 +584,7 @@ function schedCard() {
   return `<div class="card"><div class="chd wrap"><b>调度</b><span class="sm mut">${rule}
       <span class="ii" ${tip(how + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停由你定：都写在主机清单的 [sched]（[sched.weight]、[sched.focus]、[sched.pause]），所有主机生效、含之后加入的（同不带 --host 的 labmon focus / pause）。")}>ⓘ</span></span></div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
-    <div class="scroll"><table><tr><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("颜色条：近期用量（衰减后的卡·时）占的比例；竖线：应得的比例（份额按人算，再按权重分给这人的项目）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>
+    <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("颜色条：近期用量（衰减后的卡·时）占的比例；竖线：应得的比例（份额按人算，再按权重分给这人的项目）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>
     ${many ? groups.map(g => head(g) + g.map(row).join("")).join("") : ps.map(row).join("")}</table></div></div>`;
 }
 // 调度的写回（POST /sched/<what>）：回执写进 SMSG（smsg），1 分钟后收起

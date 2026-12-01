@@ -215,6 +215,10 @@ class PagesTest(unittest.TestCase):
         """第 4 批：悬停提示外壳、租期文字、主机短名、车道名、本机存储只在 common.js 一份（源码上两页同一行，行为上各一条）。"""
         self._group("common")
 
+    def test_mobile_layout_and_overflow_guards(self):
+        """移动端防溢出与首屏优先级回归（Issue #354）：全局 overflow-x: clip、.rchip 截断、所有表格包裹 .scroll、核心表格卡片化与主机表首屏顺序。"""
+        self._group("mobile")
+
     def test_zz_report_elapsed(self):
         """整组用时（渲染 + node 一个进程）控制在几秒内。"""
         self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")

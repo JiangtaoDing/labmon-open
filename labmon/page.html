@@ -15,6 +15,7 @@
           --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --cpu: #2dd4bf; }
 }
 * { box-sizing: border-box; }
+html, body { overflow-x: clip; }
 body { margin: 0; padding: 14px 20px 30px; background: var(--bg); color: var(--fg);
        font: 13px/1.45 -apple-system, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif; }
 .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
@@ -40,7 +41,7 @@ body { margin: 0; padding: 14px 20px 30px; background: var(--bg); color: var(--f
 .top h1 { font-size: 17px; font-weight: 650; margin: 0; }
 .alerts { margin: -2px 0 10px; border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent); border-radius: 8px;
           background: color-mix(in srgb, var(--bad) 9%, var(--card)); padding: 6px 12px; }
-.alerts div { padding: 2px 0; }
+.alerts div { padding: 2px 0; overflow-wrap: anywhere; }
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
 .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px 9px; min-width: 0; }
 .kpi .k { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -135,14 +136,36 @@ tr.hl td { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
 .more { color: var(--accent); cursor: pointer; }
 .scroll { overflow-x: auto; }
+#tlbar { flex-wrap: wrap; max-width: 100%; }
+.jdet-art { max-width: 260px; }
 @media (max-width: 760px) {
   body { padding: 10px 10px 24px; }
+  .top, .alerts, .card, .mini { min-width: 0; overflow-wrap: anywhere; }
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .kpi { padding: 7px 9px 8px; }
+  .kpi .v { font-size: 17px; overflow: hidden; text-overflow: ellipsis; }
   .cols { grid-template-columns: minmax(0, 1fr); }
   .hide-sm { display: none; }
-  .jr { grid-template-columns: minmax(50px, 1fr) 48px 132px; padding-left: 8px; }
+  .grow { grid-template-columns: minmax(68px, 8.5em) minmax(0, 1fr) auto auto; gap: 6px; }
+  .jr { grid-template-columns: minmax(0, 1fr) 44px minmax(0, auto); gap: 6px; padding-left: 6px; }
+  .btn, .seg button, .gfilt button { min-height: 30px; }
   .tlkey-b { display: inline-block; }
   .tlkey:not(.open) .tlkey-l { display: none; }
   .tlkey.open .tlkey-l { margin-top: 6px; }
+  .jdet, .jdet > tbody { display: block; width: 100%; }
+  .jdet tr.m-hd { display: none; }
+  .jdet tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 6px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: baseline; }
+  .jdet tr:last-child { border-bottom: 0; }
+  .jdet tr.m-empty { display: block; }
+  .jdet tr.m-empty > td { display: block; border-bottom: 0; padding: 6px 0; }
+  .jdet td { min-width: 0; border-bottom: 0; padding: 0; text-align: left; overflow-wrap: anywhere; }
+  .jdet td.r { text-align: left; white-space: normal; }
+  .jdet td:nth-child(1) { grid-column: 1 / span 2; font-weight: 600; }
+  .jdet td:nth-child(2) { grid-column: 3; justify-self: end; text-align: right; }
+  .jdet td:nth-child(3)::before { content: "预计"; display: block; font-size: 10.5px; color: var(--muted); line-height: 1.2; }
+  .jdet td:nth-child(4)::before { content: "已用/实际"; display: block; font-size: 10.5px; color: var(--muted); line-height: 1.2; }
+  .jdet td:nth-child(6)::before { content: "结束/预计"; display: block; font-size: 10.5px; color: var(--muted); line-height: 1.2; }
+  .jdet-art { max-width: 100%; }
 }
 </style>
 </head>
@@ -1395,15 +1418,15 @@ function jobDetails() {
     js.sort((a, b) => order[a.status] - order[b.status] || (a.status === "done" ? (b.end_ts || 0) - (a.end_ts || 0) : 0));
     const lim = more[l.id] ? 1e9 : 12, hidden = Math.max(0, js.length - lim);
     return `<details class="lane" data-lane="${esc(l.id)}" ${opened ? (opened.includes(l.id) ? "open" : "") : "open"}><summary><b>${esc(laneName(l, D.hosts))}</b> <span class="sm mut">${esc(laneGroups(jobsOf(l.id)).map(gshort).map(g => g + " · ").join(""))}完成 ${l.done ?? 0}/${l.total ?? 0}</span></summary>
-      <div class="scroll"><table><tr><th>任务</th><th>状态</th><th class="r">预计时长</th><th class="r">已用 / 实际</th><th class="r hide-sm">开始</th><th class="r">结束 / 预计</th><th class="hide-sm">最近输出</th></tr>
+      <div class="scroll"><table class="jdet"><tr class="m-hd"><th>任务</th><th>状态</th><th class="r">预计时长</th><th class="r">已用 / 实际</th><th class="r hide-sm">开始</th><th class="r">结束 / 预计</th><th class="hide-sm">最近输出</th></tr>
       ${js.slice(0, lim).map(j => {
         const est = j.dur_min == null ? "—" : j.est_min == null || Math.abs(j.dur_min - j.est_min) > .5
           ? `<span style="border-bottom:1px dotted var(--muted)" ${tip((j.est_min != null ? "清单估时 " + dur(j.est_min * 60) + "，" : "清单没写估时，") + "预计按" + j.dur_src)}>${dur(j.dur_min * 60)}</span>` : dur(j.est_min * 60);
-        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${j.artifact_dir ? `<div class="sm mut ell" style="max-width:260px" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
+        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
         <td>${badge(...stOf(j))}${j.host ? ` <span class="sm mut nw">${esc(awayText(j))}</span>` : ""}</td><td class="r">${est}</td><td class="r">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>
         <td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r">${tsNear(jobT1(j))}</td><td class="mono mut ell hide-sm" style="max-width:340px" ${j.last_line ? tip(j.last_line) : ""}>${esc(j.last_line || "")}</td></tr>`; }).join("")}
-      ${hidden ? `<tr><td colspan="7"><span class="more" data-more="${esc(l.id)}">还有 ${hidden} 个，全部显示</span></td></tr>` : ""}
-      ${!js.length ? `<tr><td colspan="7" class="mut">没有符合条件的任务</td></tr>` : ""}</table></div></details>`;
+      ${hidden ? `<tr class="m-empty"><td colspan="7"><span class="more" data-more="${esc(l.id)}">还有 ${hidden} 个，全部显示</span></td></tr>` : ""}
+      ${!js.length ? `<tr class="m-empty"><td colspan="7" class="mut">没有符合条件的任务</td></tr>` : ""}</table></div></details>`;
   };
   const actL = D.lanes.filter(l => !l.done_lane), doneL = D.lanes.filter(l => l.done_lane);
   const foldDone = doneL.length && (actL.length || doneL.length > 3);

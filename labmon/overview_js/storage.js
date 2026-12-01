@@ -334,7 +334,7 @@ function workDiskBlock(wd, h) {
   const dirs = [...(wd.dirs || [])].sort((a, b) => (b.b || 0) - (a.b || 0));
   const rows = dirs.map(d => {
     const rec = reclaimSet.has(d.u);
-    const lbl = d.p ? `<span class="dot" style="background:${color(d.p)}"></span> <code>${esc(d.u)}</code>` : `<code>${esc(d.u)}</code>`;
+    const lbl = d.p ? `<span class="dot" style="background:${color(d.p)}"></span> <code>${esc(d.u).replaceAll("/", "/<wbr>")}</code>` : `<code>${esc(d.u).replaceAll("/", "/<wbr>")}</code>`;
     return `<tr><td class="sm">${lbl}${rec ? ` <span class="badge b-warn" ${tip("超过 14 天未修改、占用 ≥ 1 GiB 且无活跃队列，请确认后手动清理")}>可回收</span>` : ""}</td>
       <td class="r">${G(d.b)}</td><td class="r">${d.d24 != null ? dGB(d.d24) : "—"}</td><td class="r sm">${d.m ? ago(d.m) : "—"}</td></tr>`;
   }).join("");
@@ -345,7 +345,7 @@ function workDiskBlock(wd, h) {
   const msg = WCLEAN_MSG?.host === h.id ? `<div class="rn-state" style="margin-top:6px">${esc(WCLEAN_MSG.msg)}</div>` : "";
   const foot = `<div class="row wrap" style="margin-top:6px;gap:8px;align-items:center"><span class="sm mut">自管缓存与单格临时（<code>.tmp/</code>）：${G(cacheBytes)} · 预览清理：<code>${esc(cleanCmd)}</code><button class="btn mini-btn ml-sm" type="button" data-copy="${esc(cleanCmd)}">复制</button>（仅清自管缓存，需显式 <code>--yes</code> 才删）${wd.pending ? ` · 还有 ${wd.pending} 个目录待扫` : ""}</span>${cleanBtn}</div>${msg}`;
   return head + workDiskBar(wd, false)
-    + (rows ? `<div class="scroll" style="margin-top:8px"><table class="dku"><tr><th>工作目录</th><th class="r">大小</th><th class="r">24 小时</th><th class="r">最近修改</th></tr>${rows}</table></div>` : `<div class="empty" style="margin-top:6px">工作目录下还没有已统计的子目录。</div>`)
+    + (rows ? `<div class="scroll" style="margin-top:8px"><table class="dku wdt"><tr><th>工作目录</th><th class="r">大小</th><th class="r">24 小时</th><th class="r">最近修改</th></tr>${rows}</table></div>` : `<div class="empty" style="margin-top:6px">工作目录下还没有已统计的子目录。</div>`)
     + foot;
 }
 const canEditExt = h => !!(h?.standalone && LIVE && ME && (ME.admin ? canOps() : ME.write && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase()));

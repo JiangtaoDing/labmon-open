@@ -17,7 +17,7 @@
           --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; }
 }
 * { box-sizing: border-box; }
-html, body { min-height: 100%; }
+html, body { min-height: 100%; overflow-x: clip; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 -apple-system, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
        display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px 16px calc(24px + env(safe-area-inset-bottom)); }
 .box { width: 100%; max-width: 380px; }
@@ -48,6 +48,11 @@ input.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter
          padding: 10px 12px; font-size: 13px; line-height: 1.6; margin-bottom: 14px; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: var(--soft); border-radius: 5px; padding: 1px 5px; overflow-wrap: anywhere; }
 .foot { text-align: center; font-size: 12px; color: var(--faint); margin-top: 14px; }
+@media (max-width: 600px) {
+  .card { padding: 6px 16px 18px; }
+  .tabs { margin: 0 -16px 16px; padding: 0 12px; }
+  input { font-size: 16px; }
+}
 </style>
 </head>
 <body>

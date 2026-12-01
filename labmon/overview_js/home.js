@@ -185,7 +185,8 @@ function home() {
     const ephUp = h.ephemeral ? ephemeralUptime(h, now) : null;
     const leaseTip = h.ephemeral ? tip(ephUp.tip)
       : info?.started ? tip(`${info.os === "darwin" ? "主机" : "容器"} ${ts(info.started)} 启动，已运行 ${dur(now - info.started)}`) : "";
-    return `<tr class="link" tabindex="0" data-go="#/host/${encodeURIComponent(h.id)}"><td><span class="cdot" style="background:${hostDot(h)}"></span> <b>${esc(h.label)}</b>${h.ephemeral ? " " + ephemeralBadge(h) : standaloneBadge(h)}${autoTag}${poolTag}</td><td>${workerBadge(h)}</td>
+    const wrkOk = h.worker_up && !h.error && !h.lan_off && !h.ephemeral;
+    return `<tr class="link" tabindex="0" data-go="#/host/${encodeURIComponent(h.id)}"><td><span class="cdot" style="background:${hostDot(h)}"></span> <b>${esc(h.label)}</b>${h.ephemeral ? " " + ephemeralBadge(h) : standaloneBadge(h)}${autoTag}${poolTag}</td><td${wrkOk ? ' class="hm-wrk-ok"' : ""}>${workerBadge(h)}</td>
       <td>${gb}</td><td>${mb}</td><td>${sb}</td><td class="r nw">${info?.cpu_used != null ? g1(info.cpu_used) : "—"} <span class="mut">/ ${info?.cpu_quota ? g1(info.cpu_quota) : info?.nproc ?? "—"}</span>${thrTag(h) ? `<div>${thrTag(h)}</div>` : ""}</td>
       <td class="r">${jobsOf(h).length}</td><td class="r">${(h.status?.waiting || []).length}</td>
       <td class="sm nw" ${leaseTip}>${h.ephemeral ? ephUp.html : h.lease_end ? `${leaseHtml(h.lease_end, "租期")} <span class="mut">${tsMD(h.lease_end)}</span>` : "—"} ${h.ephemeral ? "" : renewChip(h)}</td></tr>`;
@@ -215,20 +216,20 @@ function home() {
     ].filter(Boolean);
     s += `<div class="card strip" style="margin-bottom:10px"><div class="info"><div class="line"><span class="it" ${tip("仅本人可见的个人 Colab 额度摘要，可在「我的账号 → 我的 Colab」开关或修改到期日")}>${icon("cloud")}<span><b>我的 Colab</b> · ${items.join(" · ")}</span></span></div></div><div class="rn"><a class="btn mini-btn" href="#/me">管理</a></div></div>`;
   }
-  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut">点一行看详情</span>${addExtBtn}</div><div class="scroll"><table>
-    <tr><th>主机</th><th>worker</th><th style="min-width:180px" ${tip("每张卡一行（≥ 4 卡自动收成 2 列微条）：条是显存，数字是显存占比 · GPU 近 1 小时平均利用率（保活按 0 算）")}>显存 · 利用率</th><th style="min-width:180px">内存（容器）</th><th style="min-width:160px" ${tip("集群主机显示共享盘；独立主机显示本地工作盘（含低水位/配额闸门）；红线是告警/停止线")}>磁盘</th><th class="r">CPU</th><th class="r">运行</th><th class="r">等待</th><th>租期</th></tr>` +
-    (hostRowsHtml || `<tr><td colspan="9" class="empty">${selfView
+  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut">点一行看详情</span>${addExtBtn}</div><div class="scroll"><table class="htbl">
+    <tr class="m-hd"><th>主机</th><th>worker</th><th style="min-width:180px" ${tip("每张卡一行（≥ 4 卡自动收成 2 列微条）：条是显存，数字是显存占比 · GPU 近 1 小时平均利用率（保活按 0 算）")}>显存 · 利用率</th><th style="min-width:180px">内存（容器）</th><th style="min-width:160px" ${tip("集群主机显示共享盘；独立主机显示本地工作盘（含低水位/配额闸门）；红线是告警/停止线")}>磁盘</th><th class="r">CPU</th><th class="r">运行</th><th class="r">等待</th><th>租期</th></tr>` +
+    (hostRowsHtml || `<tr class="m-empty"><td colspan="9" class="empty">${selfView
       ? (() => { const ls = [fleetN ? `<a href="#/fleet">前往我的服务器</a>接入名下组员机` : "", ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : ""].filter(Boolean);
         return `当前没有可用主机${ls.length ? "：" + ls.join("，或 ") : "。"}`; })()
       : "主机清单里没有在用的主机。"}</td></tr>`) + `</table></div></div>`;
   s += poolSummaryCard() + schedCard() + tasksCard(D.hosts, jobs, allw, true);
   const pEnd = id => Math.max(0, ...D.hosts.flatMap(h => planLanes(h).filter(l => l.project === id).flatMap(l => l.jobs.map(j => j.t1 || 0))));   // 这个项目在各主机推演里最晚的结束
-  s += `<div class="card"><div class="chd"><b>项目</b></div><table><tr><th>项目</th><th>更新</th><th>预计全部跑完</th><th>下一个里程碑</th><th>告警</th></tr>` +
+  s += `<div class="card"><div class="chd"><b>项目</b></div><div class="scroll"><table class="projtbl"><tr class="m-hd"><th>项目</th><th>更新</th><th>预计全部跑完</th><th>下一个里程碑</th><th>告警</th></tr>` +
     (D.projects.map(p => { const m = (p.markers || []).filter(x => x.ts > now).sort((a, b) => a.ts - b.ts)[0];
       return `<tr class="link" tabindex="0" data-go="#/p/${encodeURIComponent(p.id)}"><td><span class="dot" style="background:${color(p.id)}"></span> ${esc(p.title || p.id)}</td>
       <td class="sm">${ts(p.generated)}</td><td class="sm">${p.no_work_since ? noWorkBadge(p.no_work_since) : ts(pEnd(p.id))}${rebalMark(D.rebalance?.[p.id])}</td><td class="sm">${m ? `${esc(m.label)} ${tsMD(m.ts)} <span class="mut">（${dur(m.ts - now)}后）</span>` : "—"}</td>
       <td>${p.alerts ? `<span class="badge b-bad">${p.alerts} 条</span>` : `<span class="badge b-ok">无</span>`}</td></tr>`; }).join("")
-      || `<tr><td colspan="5" class="empty">看板服务里没有项目。</td></tr>`) + `</table></div>`;
+      || `<tr class="m-empty"><td colspan="5" class="empty">看板服务里没有项目。</td></tr>`) + `</table></div></div>`;
   s += svcCard();
   const d = D.hosts.flatMap(h => (h.done || []).map(r => ({...r, h}))).sort((a, b) => b.t1 - a.t1).slice(0, 10);
   const ovr = D.hosts.flatMap(h => (h.status?.overrides || []).map(o => ({...o, h})))       // 项目级的（global）每台都有一份，只列一次
@@ -419,7 +420,7 @@ function etaOf(j) {
 function jobsTable(rows, showHost) {
   if (!rows.length) return `<div class="empty">没有任务在跑。</div>`;
   const n = showHost ? 10 : 9;
-  return `<div class="scroll"><table><tr><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>进度</th><th>预计结束</th><th class="r">已运行</th><th>GPU</th>
+  return `<div class="scroll"><table class="jobtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>进度</th><th>预计结束</th><th class="r">已运行</th><th>GPU</th>
     <th class="r">显存 GiB</th><th class="r">内存 GiB</th><th class="r">核</th></tr>` + rows.map(j => {
     const h = j.h, idx = Object.fromEntries((h?.status?.info?.gpus || []).map(g => [g.uuid, g.i]));
     const u = j.use || {}, t0 = j.t0, wg = u.with_gpu || [], key = jobKey(j), open = OPEN.has(key);
@@ -483,20 +484,20 @@ function waitingTable(w, showHost) {
   const hi = x => D.hosts.findIndex(h => h.id === x.h?.id), jobs = w.filter(x => x.name).sort((a, b) => hi(a) - hi(b) || (a.pos?.n ?? 1e9) - (b.pos?.n ?? 1e9));
   const qs = w.filter(x => !x.name);
   if (!w.length) return `<div class="empty">没有在等的任务。</div>`;
-  let s = jobs.length ? `<div class="scroll"><table><tr><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>` + jobs.map(x => `<tr>
+  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>` + jobs.map(x => `<tr>
     <td class="sm nw" ${tip(rankTip(x, jobs))}>${x.pos ? `第 ${x.pos.n}${x.pos.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}` : `<span class="mut">—</span>`}</td><td>${projCell(x)}</td>
     <td ${x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : ""}>${esc(x.name)}${x.kind === "slot" ? ` <span class="badge b-mute">单元</span>` : ""}${x.excl ? ` <span class="badge b-warn">独占</span>` : ""}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}
     <td class="sm mut">${esc(x.why)}</td><td class="r sm">${x.since ? dur(D.generated - x.since) : "—"}</td>
     <td class="sm nw" ${x.start ? "" : tip(x.pos || x.dep ? `推演里排不上${stuckWhy(x) ? "：" + stuckWhy(x) : ""}` : "被临时指令挡住的不推演")}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td></tr>`).join("") + `</table></div>`
     : `<div class="empty">没有任务在等资源。</div>`;
-  if (qs.length) s += `<div class="sub">队列受阻</div><div class="scroll"><table><tr><th>项目</th><th>队列</th>${showHost ? "<th>主机</th>" : ""}<th>原因</th></tr>` + qs.map(x => `<tr><td>${projCell(x)}</td>
+  if (qs.length) s += `<div class="sub">队列受阻</div><div class="scroll"><table class="waittbl wqtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>队列</th>${showHost ? "<th>主机</th>" : ""}<th>原因</th></tr>` + qs.map(x => `<tr><td>${projCell(x)}</td>
     <td class="sm">${esc(x.queue.replace(/^jobs\//, ""))}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}<td class="sm mut">${esc(x.why)}</td></tr>`).join("") + `</table></div>`;
   return s;
 }
 
 function doneTable(d, showHost) {
   if (!d.length) return `<div class="empty">还没有记录（worker 升级后跑完的任务才有）。</div>`;
-  return `<div class="scroll"><table><tr><th>结束</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th class="r">用时</th><th>结果</th>
+  return `<div class="scroll"><table class="donetbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>结束</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th class="r">用时</th><th>结果</th>
     <th class="r">显存峰值</th><th class="r">内存峰值</th><th class="r">平均核</th><th>同卡 / 同机</th></tr>` + d.map(r => {
     const wg = r.with_gpu || [], wh = r.with_host || [];
     const alone = !wg.length && !wh.length ? `<span class="badge b-ok">独自运行</span>`
