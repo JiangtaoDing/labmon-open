@@ -41,23 +41,39 @@
 2. **禁止裸写未挂载路径**：使用 Drive 模式时，启动训练前由 `labmon_ephemeral.py --drive-root /content/drive/MyDrive/labmon` 自动校验挂载点确为非根独立文件系统，未挂载直接退出码 2 拒绝启动，防止 checkpoint 悄悄写进 `/content` 容器盘在回收后丢失。
 
 ### 步骤 5：启动训练（自动套 `labmon_ephemeral.py run --unassign` + 本地 `labmon wait`）
-1. 在远端实例用 Python 标准库获取零依赖客户端（Python 3.8+ 纯标准库；若公网入口使用自签名 CA，加 `--ca <ca.pem>` 或设 `LABMON_CA`）：
-   ```bash
-   python3 -c '
-   import os, urllib.request
-   req = urllib.request.Request(
-       os.environ["LABMON_URL"].rstrip("/") + "/api/client/ephemeral.py",
-       headers={"Authorization": "Bearer " + os.environ["LABMON_TOKEN"]},
-   )
-   with urllib.request.urlopen(req, timeout=15) as r, open("/content/labmon_ephemeral.py", "wb") as f:
-       f.write(r.read())
-   '
-   ```
+1. 获取零依赖客户端 `labmon_ephemeral.py`（Python 3.8+ 纯标准库；若公网入口使用自签名 CA，加 `--ca <ca.pem>` 或设 `LABMON_CA`）：
+   - **常规（远端直连下载）**：在远端实例用 Python 标准库从看板拉取：
+     ```bash
+     python3 -c '
+     import os, urllib.request
+     base = os.environ["LABMON_URL"].split(",")[0].strip().rstrip("/")
+     req = urllib.request.Request(
+         base + "/api/client/ephemeral.py",
+         headers={"Authorization": "Bearer " + os.environ["LABMON_TOKEN"]},
+     )
+     with urllib.request.urlopen(req, timeout=15) as r, open("/content/labmon_ephemeral.py", "wb") as f:
+         f.write(r.read())
+     '
+     ```
+   - **海外实例直连超时兜底（推荐）**：当 Colab 等海外实例直连国内公网入口拉取客户端超时时，**先在本机（内网或可用入口）预下载 `labmon_ephemeral.py`，随代码包一起上传**到 `/content/labmon_ephemeral.py`（无需在远端硬等下载超时）：
+     ```bash
+     # 本机预下载（从内网或可用公网入口取一份，随最小代码包一起上传到 /content/labmon_ephemeral.py）
+     python3 -c '
+     import os, urllib.request
+     req = urllib.request.Request(
+         os.environ["LABMON_LOCAL_URL"].rstrip("/") + "/api/client/ephemeral.py",
+         headers={"Authorization": "Bearer " + os.environ["LABMON_TOKEN"]},
+     )
+     with urllib.request.urlopen(req, timeout=15) as r, open("/tmp/labmon_ephemeral.py", "wb") as f:
+         f.write(r.read())
+     '
+     ```
 2. 按需把本次运行所需的最小代码包传到 `/content/work/src`（**不要把 git 仓库放进 Google Drive**），并把只读数据压缩包从 Drive 解压到热盘 `/content/work/data`。
-3. 统一用 `labmon_ephemeral.py run --unassign` 包装训练命令：
+3. 统一用 `labmon_ephemeral.py run --unassign` 包装训练命令；若部署了海外边缘入口，可传多个 `--url`（或用逗号分隔 `--url` / `LABMON_URL`）开启主备自动回退：
    ```bash
    python3 /content/labmon_ephemeral.py run \
-     --url "$LABMON_URL" \
+     --url "https://edge.example.com/LABMON_PREFIX" \
+     --url "https://board.example.com/LABMON_PREFIX" \
      --project proj-a \
      --host-id colab-l4-01 \
      --job exp1_s0 \
@@ -70,6 +86,7 @@
           --out /content/drive/MyDrive/labmon/projects/proj-a/runs/exp1_s0 \
           --resume
    ```
+   - **多入口主备与防阻塞降级**：`--url` 支持多次传入或逗号分隔（`LABMON_URL="https://edge.example.com/...,https://board.example.com/..."` 同样支持）；遇到连接失败、超时或 5xx 时按顺序自动切换到下一个入口并记住当前健康入口（4xx 鉴权/参数错误不盲目切换）。首跳异步发出、不阻塞训练主进程启动；终态 `closing=True` 上报受总时间预算约束（运行期持续失联时快速降级），断网或跨境超时下绝不长时间拖慢 `--unassign` 释放；
    - 自动上报 `started_at`（看板显示 `已跑 Xh / 24h`）、`accel`（兼容 GPU / TPU / 纯 CPU）、`PROGRESS k/N` 进度与 `os.statvfs` 磁盘余量；
    - 收到 `SIGTERM` 透传子进程并等待 `--grace`（默认 15s）回写最后一次 checkpoint；
    - `--unassign` 在子进程结束并上报终态心跳后自动尝试 `google.colab.runtime.unassign()`，防止异常退出后实例空转烧 CU。
@@ -176,8 +193,8 @@ def save_ckpt_atomic(state, path: pathlib.Path):
 
 仅在 `google-colab-cli` 不可用或需要交互式调试时退回浏览器 Notebook：
 
-1. 在 Colab 左侧钥匙图标（Secrets）添加 `LABMON_URL` 与 `LABMON_TOKEN`（project 令牌），打开 Notebook 访问开关；**绝不硬编码进单元格**。
-2. 挂载 Drive 并下载客户端：
+1. 在 Colab 左侧钥匙图标（Secrets）添加 `LABMON_URL`（支持逗号分隔主备多个入口）与 `LABMON_TOKEN`（project 令牌），打开 Notebook 访问开关；**绝不硬编码进单元格**。
+2. 挂载 Drive 并下载客户端（若直连超时，可由本机预下载后随代码上传至 `/content/labmon_ephemeral.py`）：
    ```python
    import os, urllib.request
    from google.colab import drive, userdata
@@ -186,8 +203,9 @@ def save_ckpt_atomic(state, path: pathlib.Path):
    os.environ["LABMON_URL"] = userdata.get("LABMON_URL")
    os.environ["LABMON_TOKEN"] = userdata.get("LABMON_TOKEN")
 
+   base = os.environ["LABMON_URL"].split(",")[0].strip().rstrip("/")
    req = urllib.request.Request(
-       os.environ["LABMON_URL"].rstrip("/") + "/api/client/ephemeral.py",
+       base + "/api/client/ephemeral.py",
        headers={"Authorization": "Bearer " + os.environ["LABMON_TOKEN"]},
    )
    with urllib.request.urlopen(req, timeout=15) as r, open("/content/labmon_ephemeral.py", "wb") as f:

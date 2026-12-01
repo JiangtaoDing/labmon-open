@@ -21,12 +21,14 @@
             tr.progress(step, 100, f"loss={0.5 / step:.4f}")
 
 令牌与地址读取顺序：命令行参数 > 环境变量（LABMON_TOKEN / LABMON_URL）> Colab Secrets（google.colab.userdata）。
+`--url` 支持逗号分隔或多次传入主备地址（`LABMON_URL` 同支持逗号分隔），连接失败/超时/5xx 自动切换并记住当前健康入口。
 严禁将令牌硬编码进 Notebook。
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -41,7 +43,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 GIB = float(1 << 30)
 PROGRESS_RE = re.compile(r"PROGRESS\s+(\d+)/(\d+)")
@@ -55,6 +57,17 @@ DEFAULT_TTL = 180
 DEFAULT_GRACE = 15
 LAST_LINE_MAX = 200
 STORAGE_MAX = 4
+DEFAULT_PUSH_TIMEOUT = 8.0
+START_WAIT_S = 1.5
+FINISH_TIMEOUT_S = 4.0
+FINISH_BUDGET_S = 12.0
+FINISH_LOCK_WAIT_S = 5.0
+FINISH_RETRIES = 2
+FINISH_BACKOFF_S = 1.0
+DEGRADED_FAIL_STREAK = 2
+DEGRADED_TIMEOUT_S = 2.0
+DEGRADED_BUDGET_S = 4.0
+DEGRADED_LOCK_WAIT_S = 1.5
 
 
 def _colab_secret(name: str) -> Optional[str]:
@@ -74,14 +87,60 @@ def resolve_token(explicit: Optional[str] = None) -> str:
     return tok
 
 
-def resolve_url(explicit: Optional[str] = None) -> str:
-    """按参数 > 环境变量 > Colab Secrets 顺序解析看板根地址。"""
-    url = (explicit or os.environ.get("LABMON_URL") or _colab_secret("LABMON_URL") or "").strip().rstrip("/")
-    if not url:
+def _parse_url_items(raw: Union[str, Sequence[str]]) -> List[str]:
+    """解析单个或多个逗号分隔的看板根地址，去空白、去末尾斜杠、保序去重并校验协议。"""
+    if isinstance(raw, str):
+        parts = raw.split(",")
+    else:
+        parts = []
+        for elem in raw:
+            if elem is None:
+                continue
+            parts.extend(str(elem).split(","))
+    items: List[str] = []
+    seen = set()
+    for p in parts:
+        u = p.strip().rstrip("/")
+        if not u:
+            continue
+        if not (u.startswith("https://") or u.startswith("http://")):
+            raise RuntimeError("看板地址须以 https:// 或 http:// 开头：{}".format(u))
+        if u not in seen:
+            seen.add(u)
+            items.append(u)
+    return items
+
+
+def resolve_urls(explicit: Optional[Union[str, Sequence[str]]] = None) -> List[str]:
+    """按参数 > 环境变量 > Colab Secrets 顺序解析一个或多个看板根地址（支持逗号分隔与多次传入）。"""
+    raw: Optional[Union[str, Sequence[str]]] = None
+    if explicit is not None:
+        if isinstance(explicit, str):
+            if explicit.strip():
+                raw = explicit
+        else:
+            non_empty = [str(x) for x in explicit if x is not None and str(x).strip()]
+            if non_empty:
+                raw = non_empty
+    if raw is None:
+        env_val = (os.environ.get("LABMON_URL") or "").strip()
+        if env_val:
+            raw = env_val
+    if raw is None:
+        sec_val = (_colab_secret("LABMON_URL") or "").strip()
+        if sec_val:
+            raw = sec_val
+    if raw is None:
         raise RuntimeError("未找到看板地址：请通过环境变量 LABMON_URL、Colab Secrets（LABMON_URL）或 --url 提供")
-    if not (url.startswith("https://") or url.startswith("http://")):
-        raise RuntimeError("看板地址须以 https:// 或 http:// 开头")
-    return url
+    urls = _parse_url_items(raw)
+    if not urls:
+        raise RuntimeError("未找到看板地址：请通过环境变量 LABMON_URL、Colab Secrets（LABMON_URL）或 --url 提供")
+    return urls
+
+
+def resolve_url(explicit: Optional[Union[str, Sequence[str]]] = None) -> str:
+    """按参数 > 环境变量 > Colab Secrets 顺序解析首个看板根地址（单地址向后兼容）。"""
+    return resolve_urls(explicit)[0]
 
 
 def resolve_ca(explicit: Optional[str] = None) -> Optional[str]:
@@ -580,7 +639,7 @@ class EphemeralTracker:
     def __init__(
         self,
         *,
-        url: str,
+        url: Union[str, Sequence[str]],
         token: str,
         project: str,
         job: str,
@@ -602,21 +661,43 @@ class EphemeralTracker:
         started_at: Optional[float] = None,
         accel: Optional[str] = None,
         cu_rate: Optional[float] = None,
+        push_timeout: float = DEFAULT_PUSH_TIMEOUT,
+        start_wait: float = START_WAIT_S,
+        finish_timeout: float = FINISH_TIMEOUT_S,
+        finish_budget: float = FINISH_BUDGET_S,
+        finish_lock_wait: float = FINISH_LOCK_WAIT_S,
+        degraded_timeout: float = DEGRADED_TIMEOUT_S,
+        degraded_budget: float = DEGRADED_BUDGET_S,
+        degraded_lock_wait: float = DEGRADED_LOCK_WAIT_S,
         on_stop=None,
         poster=None,
     ) -> None:
         delay = _validate_unassign_delay(unassign_delay)
         check_drive_mount(drive_root, allow_unmounted=allow_unmounted)
-        self.url = url.rstrip("/")
+        urls = _parse_url_items(url)
+        if not urls:
+            raise RuntimeError("未找到看板地址：请通过环境变量 LABMON_URL、Colab Secrets（LABMON_URL）或 --url 提供")
+        self.urls: List[str] = urls
+        self._url_idx: int = 0
+        self.url: str = self.urls[0]
         self.token = token
         self.project = project
         self.job_id = job
         self._poster = post_push if poster is None else poster
+        self._poster_has_timeout, self._poster_has_ca = self._inspect_poster(self._poster)
         self._on_stop = on_stop
         self.ca = resolve_ca(ca) if ca is not None else None
         self.unassign_delay = delay
         self.unassign = bool(unassign) or (delay > 0.0)
         self.cu_rate = cu_rate
+        self.push_timeout = max(0.1, float(push_timeout))
+        self.start_wait = max(0.0, float(start_wait))
+        self.finish_timeout = max(0.1, float(finish_timeout))
+        self.finish_budget = max(0.1, float(finish_budget))
+        self.finish_lock_wait = max(0.0, float(finish_lock_wait))
+        self.degraded_timeout = max(0.1, float(degraded_timeout))
+        self.degraded_budget = max(0.1, float(degraded_budget))
+        self.degraded_lock_wait = max(0.0, float(degraded_lock_wait))
         self._cpu = _CpuSampler()
         init_gpus = collect_gpus()
         self.accel = (accel or "").strip()[:32] or detect_accel(init_gpus)
@@ -637,9 +718,12 @@ class EphemeralTracker:
         self._stop = threading.Event()
         self._remote_stop = threading.Event()
         self._delay_cancel = threading.Event()
+        self._first_push_done = threading.Event()
         self.stop_reason: Optional[str] = None
         self._finished = False
         self._thread: Optional[threading.Thread] = None
+        self._consec_fail: int = 0
+        self._ever_ok: bool = False
         self._start_ts = time.time()
         self.started_at = float(started_at) if started_at is not None else detect_started_at(self._start_ts)
         self._end_ts: Optional[float] = None
@@ -816,39 +900,173 @@ class EphemeralTracker:
             payload["cu_rate"] = self.cu_rate
         return payload
 
-    def push_once(self, *, closing: bool = False) -> Tuple[int, Dict[str, Any]]:
+    @staticmethod
+    def _inspect_poster(fn: Any) -> Tuple[bool, bool]:
+        if fn is post_push:
+            return True, True
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False, False
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        return (has_varkw or "timeout" in params), (has_varkw or "ca" in params)
+
+    def _call_poster(self, target_url: str, payload: Dict[str, Any], timeout: float) -> Tuple[int, Dict[str, Any]]:
+        kwargs: Dict[str, Any] = {}
+        if self._poster_has_timeout:
+            kwargs["timeout"] = max(0.1, float(timeout))
+        if self.ca and self._poster_has_ca:
+            kwargs["ca"] = self.ca
+        return self._poster(target_url, self.token, payload, **kwargs)
+
+    def _call_poster_bounded(self, target_url: str, payload: Dict[str, Any], timeout: float) -> Tuple[int, Dict[str, Any]]:
+        """在独立 daemon 线程中执行上报并做墙钟截止时间等待，防止慢速流式响应或慢 DNS 绕过 socket timeout。"""
+        wait_s = max(0.05, float(timeout))
+        done = threading.Event()
+        box: List[Tuple[int, Dict[str, Any]]] = []
+
+        def _worker() -> None:
+            try:
+                res = self._call_poster(target_url, payload, wait_s)
+            except Exception as exc:  # noqa: BLE001
+                res = (0, {"error": str(exc)})
+            box.append(res)
+            done.set()
+
+        th = threading.Thread(target=_worker, name="labmon-ephemeral-post", daemon=True)
+        th.start()
+        if not done.wait(timeout=wait_s):
+            return 0, {"error": "request deadline exceeded"}
+        return box[0] if box else (0, {"error": "empty response"})
+
+    @staticmethod
+    def _is_non_retryable_4xx(code: int) -> bool:
+        """4xx 鉴权/参数/冲突/载荷错误（除 429 限流外）不盲目切换其他入口或重试。"""
+        return 400 <= code < 500 and code != 429
+
+    def _is_degraded(self) -> bool:
+        """运行期心跳已持续失联（连续失败达到门槛，或从未成功且已有失败）。"""
+        return self._consec_fail >= DEGRADED_FAIL_STREAK or (not self._ever_ok and self._consec_fail >= 1)
+
+    def push_once(self, *, closing: bool = False, budget_s: Optional[float] = None) -> Tuple[int, Dict[str, Any]]:
         trigger_stop = False
         code, body = 0, {}
-        with self._push_lock:
+        start_mono = time.monotonic()
+        deadline: Optional[float] = None
+        if closing:
+            degraded_pre = self._is_degraded()
+            eff_budget = budget_s if budget_s is not None else (self.degraded_budget if degraded_pre else self.finish_budget)
+            deadline = start_mono + max(0.1, float(eff_budget))
+            lock_cap = self.degraded_lock_wait if degraded_pre else self.finish_lock_wait
+            lock_wait = min(lock_cap, max(0.0, deadline - time.monotonic()))
+            if not self._push_lock.acquire(timeout=lock_wait):
+                print(
+                    "[labmon-ephemeral] 终态上报已降级跳过：在途心跳超时未返回，直接继续收尾",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 0, {"error": "degraded_lock_timeout"}
+        else:
+            self._push_lock.acquire()
+            if budget_s is not None:
+                deadline = start_mono + max(0.1, float(budget_s))
+
+        try:
             if not closing and self._finished:
                 return 0, {}
+            degraded = self._is_degraded()
+            if closing and degraded and budget_s is None:
+                deadline = min(deadline, time.monotonic() + self.degraded_budget) if deadline is not None else (
+                    time.monotonic() + self.degraded_budget
+                )
             payload = self.build_payload(closing=closing)
-            retries = 3 if closing else 1
+            retries = (1 if degraded else FINISH_RETRIES) if closing else 1
+            per_try_timeout = (self.degraded_timeout if degraded else self.finish_timeout) if closing else self.push_timeout
+            n_urls = len(self.urls)
+            succeeded = False
+            non_retryable = False
             for attempt in range(retries):
-                if attempt > 0:
-                    payload["client_t"] = round(time.time(), 3)
-                if self.ca:
-                    code, body = self._poster(self.url, self.token, payload, ca=self.ca)
-                else:
-                    code, body = self._poster(self.url, self.token, payload)
-                if code == 200:
-                    for w in body.get("warnings") or []:
-                        if w not in self._warned:
-                            self._warned.add(w)
-                            print("[labmon-ephemeral] 警告：{}".format(w), file=sys.stderr, flush=True)
-                    if not closing and body.get("action") == "stop":
-                        if not self._remote_stop.is_set():
-                            self._remote_stop.set()
-                            self.stop_reason = "看板远程停止"
-                            trigger_stop = True
-                    break
-                if code in (400, 401, 403, 404, 413):
-                    print("[labmon-ephemeral] 上报被拒（HTTP {}）：{}".format(code, body.get("error") or body), file=sys.stderr, flush=True)
+                start_idx = self._url_idx
+                for offset in range(n_urls):
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.05:
+                            break
+                        req_timeout = min(per_try_timeout, rem)
+                    else:
+                        req_timeout = per_try_timeout
+                    idx = (start_idx + offset) % n_urls
+                    target_url = self.urls[idx]
+                    req_payload = dict(payload)
+                    req_payload["client_t"] = round(time.time(), 3)
+                    if closing:
+                        code, body = self._call_poster_bounded(target_url, req_payload, req_timeout)
+                    else:
+                        code, body = self._call_poster(target_url, req_payload, req_timeout)
+                    if code == 200:
+                        succeeded = True
+                        if idx != self._url_idx:
+                            print(
+                                "[labmon-ephemeral] 已切换并记住健康入口：{}".format(target_url),
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        self._url_idx = idx
+                        self.url = target_url
+                        self._consec_fail = 0
+                        self._ever_ok = True
+                        for w in body.get("warnings") or []:
+                            if w not in self._warned:
+                                self._warned.add(w)
+                                print("[labmon-ephemeral] 警告：{}".format(w), file=sys.stderr, flush=True)
+                        if not closing and body.get("action") == "stop":
+                            if not self._remote_stop.is_set():
+                                self._remote_stop.set()
+                                self.stop_reason = "看板远程停止"
+                                trigger_stop = True
+                        break
+                    if self._is_non_retryable_4xx(code):
+                        non_retryable = True
+                        print(
+                            "[labmon-ephemeral] 上报被拒（HTTP {}）：{}".format(code, body.get("error") or body),
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
+                    if code == 429:
+                        break
+                if succeeded or non_retryable:
                     break
                 if attempt + 1 < retries:
-                    time.sleep(2.0 * (attempt + 1))
-            if code != 200 and code not in (400, 401, 403, 404, 413):
-                print("[labmon-ephemeral] 上报未成功（HTTP {}）：{}".format(code, body.get("error") or body), file=sys.stderr, flush=True)
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.2:
+                            break
+                        sleep_s = min(FINISH_BACKOFF_S * (attempt + 1), max(0.0, rem - 0.1))
+                    else:
+                        sleep_s = FINISH_BACKOFF_S * (attempt + 1)
+                    if sleep_s > 0.0:
+                        time.sleep(sleep_s)
+            if not succeeded and not non_retryable:
+                if code == 0 or code >= 500:
+                    self._consec_fail += 1
+                if closing:
+                    print(
+                        "[labmon-ephemeral] 终态上报未成功（HTTP {}，已按防阻塞预算降级）：{}".format(
+                            code, body.get("error") or body
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "[labmon-ephemeral] 上报未成功（HTTP {}）：{}".format(code, body.get("error") or body),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        finally:
+            self._push_lock.release()
         if trigger_stop:
             print("[labmon-ephemeral] 收到看板远程停止指令，正在优雅终止并准备释放运行时…", file=sys.stderr, flush=True)
             cb = self._on_stop
@@ -861,14 +1079,21 @@ class EphemeralTracker:
 
     def start(self) -> None:
         self._finished = False
+        self._first_push_done.clear()
         self._sample_once()
-        self.push_once(closing=False)
-        self._last_push_mono = time.monotonic()
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="labmon-ephemeral-hb", daemon=True)
         self._thread.start()
+        if self.start_wait > 0.0:
+            self._first_push_done.wait(timeout=self.start_wait)
 
     def _loop(self) -> None:
+        try:
+            if not self._finished and not self._stop.is_set():
+                self.push_once(closing=False)
+            self._last_push_mono = time.monotonic()
+        finally:
+            self._first_push_done.set()
         step = min(self.sample_interval, self.interval)
         while not self._stop.wait(step):
             if self._finished:
@@ -905,10 +1130,10 @@ class EphemeralTracker:
             if eff_note:
                 self._last_line = str(eff_note)[:LAST_LINE_MAX]
                 self._log_mtime = self._end_ts
-        # _push_lock 保证等待任何在途普通心跳完全返回后，才发送最终 closing=True 状态
+        # _push_lock 在防阻塞预算内等待在途普通心跳返回后，再发送最终 closing=True 状态
         self.push_once(closing=True)
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=0.2)
         if self.stop_requested:
             unassign_runtime()
         elif self.unassign:
@@ -935,7 +1160,7 @@ def track(
     *,
     project: str,
     job: str,
-    url: Optional[str] = None,
+    url: Optional[Union[str, Sequence[str]]] = None,
     token: Optional[str] = None,
     host_id: Optional[str] = None,
     instance_id: Optional[str] = None,
@@ -958,7 +1183,7 @@ def track(
 ):
     """Notebook 上下文管理器：自动启动后台心跳并在退出或异常时上报终态。"""
     tr = EphemeralTracker(
-        url=resolve_url(url),
+        url=resolve_urls(url),
         token=resolve_token(token),
         project=project,
         job=job,
@@ -1107,7 +1332,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="labmon 推模式轻量临时 worker 客户端（零第三方依赖）")
     sub = ap.add_subparsers(dest="sub", required=True)
     rp = sub.add_parser("run", help="包装执行一条实验命令并定期上报心跳与进度")
-    rp.add_argument("--url", default=None, help="看板公网入口地址（缺省读 LABMON_URL 或 Colab Secrets）")
+    rp.add_argument("--url", action="append", default=None, help="看板公网入口地址，支持逗号分隔或多次传入主备地址（缺省读 LABMON_URL 或 Colab Secrets）")
     rp.add_argument("--token", default=None, help="project 令牌（缺省读 LABMON_TOKEN 或 Colab Secrets）")
     rp.add_argument("--project", required=True, help="项目 id（与 monitor.toml 一致）")
     rp.add_argument("--job", required=True, help="任务 id")
@@ -1144,7 +1369,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ap.error("--unassign-delay 参数无效：{}".format(e))
         try:
             tracker = EphemeralTracker(
-                url=resolve_url(args.url),
+                url=resolve_urls(args.url),
                 token=resolve_token(args.token),
                 project=args.project,
                 job=args.job,

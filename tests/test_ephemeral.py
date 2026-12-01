@@ -923,6 +923,291 @@ class EphemeralClientTest(unittest.TestCase):
         self.assertEqual([e[0] for e in events], ["push:open", "push:close", "unassign"])
         self.assertGreaterEqual(events[2][1] - events[1][1], 0.08)
 
+    def test_resolve_urls_multi_and_cli_parsing(self):
+        """#427：支持逗号分隔、多次 --url 与 LABMON_URL 多入口解析、去重与单 URL 向后兼容。"""
+        self.assertEqual(
+            LE.resolve_urls("https://edge.example.com/ , https://board.example.com/p/, https://edge.example.com"),
+            ["https://edge.example.com", "https://board.example.com/p"],
+        )
+        self.assertEqual(
+            LE.resolve_urls(["https://edge.example.com/", "https://b.example.com,https://c.example.com/"]),
+            ["https://edge.example.com", "https://b.example.com", "https://c.example.com"],
+        )
+        self.assertEqual(LE.resolve_url("https://edge.example.com/,https://b.example.com"), "https://edge.example.com")
+        with mock.patch.dict(os.environ, {"LABMON_URL": "https://env1.example.com/, https://env2.example.com"}):
+            self.assertEqual(LE.resolve_urls(None), ["https://env1.example.com", "https://env2.example.com"])
+            self.assertEqual(LE.resolve_urls([]), ["https://env1.example.com", "https://env2.example.com"])
+        with self.assertRaises(RuntimeError):
+            LE.resolve_urls("ftp://bad.example.com")
+        with mock.patch.dict(os.environ, {"LABMON_URL": ""}, clear=False):
+            with mock.patch.object(LE, "_colab_secret", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    LE.resolve_urls(None)
+
+        # CLI 多次 --url 传入与主备自动切换端到端验证
+        seen_urls: list[str] = []
+
+        def failover_post(url, token, body, timeout=15.0, ca=None):
+            seen_urls.append(url)
+            if url == "https://edge.example.com":
+                return 0, {"error": "timed out"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "post_push", side_effect=failover_post):
+            rc = LE.main([
+                "run",
+                "--url", "https://edge.example.com/",
+                "--url", "https://board.example.com/",
+                "--token", "lm_test",
+                "--project", "proj-a",
+                "--host-id", "colab-multi",
+                "--job", "multi_cli",
+                "--", sys.executable, "-c", "print('ok')",
+            ])
+        self.assertEqual(rc, 0)
+        # 首跳 edge 失败后切到 board，终态记住健康入口直接打 board
+        self.assertEqual(seen_urls, [
+            "https://edge.example.com",
+            "https://board.example.com",
+            "https://board.example.com",
+        ])
+
+    def test_multi_url_failover_sticky_and_4xx_no_retry(self):
+        """#427：连接失败/5xx 自动切换并记住健康入口、故障再切回；非 429 的 4xx 不盲目切换。"""
+        calls: list[str] = []
+        status_map: dict[str, tuple[int, dict]] = {
+            "https://edge.example.com": (0, {"error": "connection timed out"}),
+            "https://main.example.com": (200, {"ok": True, "warnings": []}),
+        }
+
+        def fake_post(url, token, body, timeout=8.0):
+            calls.append(url)
+            return status_map[url]
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(
+                url="https://edge.example.com,https://main.example.com",
+                token="lm_test", project="proj-a", host_id="colab-fo", job="fo_1",
+                interval=999, poster=fake_post,
+            )
+            # 1) edge 超时 -> 自动切 main 并记住 main
+            code, _ = tr.push_once(closing=False)
+            self.assertEqual(code, 200)
+            self.assertEqual(tr.url, "https://main.example.com")
+            self.assertEqual(calls, ["https://edge.example.com", "https://main.example.com"])
+
+            # 2) 下次心跳优先直连已记住的 main
+            calls.clear()
+            code, _ = tr.push_once(closing=False)
+            self.assertEqual(code, 200)
+            self.assertEqual(calls, ["https://main.example.com"])
+
+            # 3) main 报 502 且 edge 恢复 -> 自动切回 edge 并记住 edge
+            calls.clear()
+            status_map["https://main.example.com"] = (502, {"error": "bad gateway"})
+            status_map["https://edge.example.com"] = (200, {"ok": True, "warnings": []})
+            code, _ = tr.push_once(closing=False)
+            self.assertEqual(code, 200)
+            self.assertEqual(tr.url, "https://edge.example.com")
+            self.assertEqual(calls, ["https://main.example.com", "https://edge.example.com"])
+
+            # 4) 4xx（401/403/400/404/409/413）立即停止，绝不盲目尝试备选入口
+            for err_code in (400, 401, 403, 404, 409, 413):
+                calls.clear()
+                status_map["https://edge.example.com"] = (err_code, {"error": "rejected"})
+                code, _ = tr.push_once(closing=False)
+                self.assertEqual(code, err_code)
+                self.assertEqual(calls, ["https://edge.example.com"], f"HTTP {err_code} 不应切换备选入口")
+
+    def test_start_nonblocking_on_slow_first_push(self):
+        """#427：首跳跨境超时/挂起时 start() 受 start_wait 上限约束，绝不阻塞训练主进程启动。"""
+        release = threading.Event()
+        started_push = threading.Event()
+
+        def slow_first_post(url, token, body, timeout=8.0):
+            started_push.set()
+            release.wait(timeout=3.0)
+            return 0, {"error": "timed out"}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(
+                url="https://edge.example.com", token="lm_test", project="proj-a",
+                host_id="colab-nb-start", job="nb_start", interval=999,
+                start_wait=0.12, poster=slow_first_post,
+            )
+            t0 = time.monotonic()
+            tr.start()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.8, f"start() 被慢首跳阻塞过久：elapsed={elapsed:.2f}s")
+            self.assertTrue(started_push.wait(timeout=0.5))
+            tr._stop.set()
+            release.set()
+            if tr._thread:
+                tr._thread.join(timeout=1.0)
+
+    def test_finish_budget_and_degraded_fast_fallback_for_unassign(self):
+        """#427：断网/持续失联下 finish() 按预算快速降级不拖慢 --unassign；正常网络下可靠送达 closing=True。"""
+        # 1) 持续失联后快速降级：只做 1 轮快速探测（timeout<=degraded_timeout），立刻调用 unassign_runtime()
+        timeouts_seen: list[float] = []
+        unassigned: list[float] = []
+
+        def always_timeout(url, token, body, timeout=8.0):
+            timeouts_seen.append(timeout)
+            time.sleep(0.05)
+            return 0, {"error": "timed out"}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+            tr = LE.EphemeralTracker(
+                url="https://edge.example.com,https://main.example.com",
+                token="lm_test", project="proj-a", host_id="colab-deg", job="deg_1",
+                interval=999, unassign=True,
+                finish_timeout=4.0, finish_budget=10.0,
+                degraded_timeout=0.4, degraded_budget=0.8, degraded_lock_wait=0.3,
+                poster=always_timeout,
+            )
+            # 模拟运行期连续 2 次失败进入持续失联状态
+            tr.push_once(closing=False)
+            tr.push_once(closing=False)
+            timeouts_seen.clear()
+            t0 = time.monotonic()
+            tr.finish(ok=True, rc=0)
+            elapsed = time.monotonic() - t0
+        self.assertEqual(len(unassigned), 1)
+        self.assertLess(elapsed, 1.0, f"持续失联下 finish() 未快速降级：elapsed={elapsed:.2f}s")
+        # 仅 1 轮（最多尝试 2 个入口，不重试第 2 轮），且单次超时受 degraded_timeout 约束
+        self.assertLessEqual(len(timeouts_seen), 2)
+        self.assertTrue(all(t <= 0.4 + 1e-6 for t in timeouts_seen), timeouts_seen)
+
+        # 2) 后台心跳正卡死在慢网络中：finish() 等锁达到上限后安全降级，立即释放运行时
+        hb_entered = threading.Event()
+        hb_release = threading.Event()
+        unassigned.clear()
+
+        def stuck_hb_post(url, token, body, timeout=8.0):
+            if not body.get("closing"):
+                hb_entered.set()
+                hb_release.wait(timeout=3.0)
+                return 0, {"error": "timed out"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+            tr2 = LE.EphemeralTracker(
+                url="https://edge.example.com", token="lm_test", project="proj-a",
+                host_id="colab-lock", job="lock_1", interval=999, unassign=True,
+                start_wait=0.05, finish_lock_wait=0.15, finish_budget=0.5,
+                poster=stuck_hb_post,
+            )
+            tr2.start()
+            self.assertTrue(hb_entered.wait(timeout=0.5))
+            t0 = time.monotonic()
+            tr2.finish(ok=True, rc=0)
+            elapsed = time.monotonic() - t0
+            hb_release.set()
+            if tr2._thread:
+                tr2._thread.join(timeout=1.0)
+        self.assertEqual(len(unassigned), 1)
+        self.assertLess(elapsed, 0.8, f"在途卡死心跳拖慢了 finish()+unassign：elapsed={elapsed:.2f}s")
+
+        # 3) 正常网络下偶发主入口超时：终态自动切备选入口可靠送达 closing=True，随后再 unassign
+        seq: list[str] = []
+
+        def closing_failover(url, token, body, timeout=8.0):
+            if body.get("closing"):
+                if url == "https://edge.example.com":
+                    seq.append("close:edge:fail")
+                    return 0, {"error": "timed out"}
+                seq.append("close:main:ok")
+                return 200, {"ok": True, "warnings": []}
+            seq.append("open:" + url)
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: seq.append("unassign") or True):
+            tr3 = LE.EphemeralTracker(
+                url="https://edge.example.com,https://main.example.com",
+                token="lm_test", project="proj-a", host_id="colab-ok", job="ok_1",
+                interval=999, unassign=True, poster=closing_failover,
+            )
+            tr3.start()
+            tr3.finish(ok=True, rc=0)
+        self.assertEqual(seq, ["open:https://edge.example.com", "close:edge:fail", "close:main:ok", "unassign"])
+
+    def test_failover_refreshes_client_t_and_closing_hard_deadline_on_drip_response(self):
+        """#427 Codex P2 回归：切换备用入口前刷新 client_t；慢速流式响应下终态仍严格遵守总耗时上限。"""
+        # 1) 入口 1 延迟超时后切入口 2：每次切换前都刷新 client_t，避免把等待时间误算成时钟偏差
+        ts_by_url: list[tuple[str, float]] = []
+
+        def delayed_failover(url, token, body, timeout=8.0):
+            ts_by_url.append((url, float(body["client_t"])))
+            if url == "https://edge.example.com":
+                time.sleep(0.15)
+                return 0, {"error": "timed out"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(
+                url="https://edge.example.com,https://main.example.com",
+                token="lm_test", project="proj-a", host_id="colab-ts", job="ts_1",
+                interval=999, poster=delayed_failover,
+            )
+            code, _ = tr.push_once(closing=False)
+        self.assertEqual(code, 200)
+        self.assertEqual([u for u, _ in ts_by_url], ["https://edge.example.com", "https://main.example.com"])
+        self.assertGreaterEqual(ts_by_url[1][1] - ts_by_url[0][1], 0.1, f"切换备用入口未刷新 client_t：{ts_by_url}")
+
+        # 2) 本地真实 HTTP 服务慢速滴答响应（单次发送间隔 < socket timeout，但总时长远超 finish_budget）
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        stop_drip = threading.Event()
+
+        class _DripHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                if n > 0:
+                    self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                for ch in b'{"ok":true,"warnings":[]}':
+                    if stop_drip.is_set():
+                        break
+                    try:
+                        self.wfile.write(bytes([ch]))
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+
+            def log_message(self, fmt, *args):
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _DripHandler)
+        srv_th = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_th.start()
+        unassigned: list[float] = []
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}"
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                    mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+                tr_drip = LE.EphemeralTracker(
+                    url=url, token="lm_test", project="proj-a", host_id="colab-drip", job="drip_1",
+                    interval=999, unassign=True,
+                    finish_timeout=0.15, finish_budget=0.25, finish_lock_wait=0.2,
+                )
+                t0 = time.monotonic()
+                tr_drip.finish(ok=True, rc=0)
+                elapsed = time.monotonic() - t0
+        finally:
+            stop_drip.set()
+            srv.shutdown()
+            srv.server_close()
+            srv_th.join(timeout=1.0)
+        self.assertEqual(len(unassigned), 1)
+        self.assertLess(elapsed, 0.65, f"慢速滴答响应绕过了 finish_budget 上限：elapsed={elapsed:.2f}s")
+
 
 class EphemeralColabV2Test(unittest.TestCase):
     """#281：个人 Colab 状态隔离存储、API 鉴权、started_at/accel/cu_rate 透传与删账号清理。"""

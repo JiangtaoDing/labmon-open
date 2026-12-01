@@ -185,6 +185,20 @@ dashboard-host 还需将同一份 `ca.crt` 公钥复制到 `[server].ca_cert` �
 3. **nginx**（TX）：`tools/tx/nginx-labmon.conf` 分三段放：http 级的两个 `limit_req_zone`；现有 443 `server` 块里加 `ssl_client_certificate`、`ssl_verify_client optional` 两行（nginx 只认 server 级）；同一个 `server` 块 `include` 各 `location`（限速返回码 `limit_req_status 429` 写在 labmon 的 `location` 里，不放 http 级：那会改到同一台上别的站）。
    `nginx -t` 后 reload。浏览器开 `https://<TX>/<前缀>`：没有客户端证书 403，有证书跳到登录页。`[server]` 的 `public_hosts` 写 TX 的 IP 或域名（nginx 原样传 `Host`）。
    - **Colab 临时实例接入与 mTLS 边界（#281）**：若公网反代启用了客户端证书（mTLS），**绝不要把客户端私钥上传到 Colab 或 Google Drive**。模板已默认在 nginx 仅对 `/<前缀>/api/ephemeral/push`、`/<前缀>/api/ephemeral/colab` 和 `/<前缀>/api/client/ephemeral.py` 这 3 条精确路径放开 mTLS 校验（`location =` 块内跳过 `$ssl_client_verify != SUCCESS` 的 403 拦截，仍保留限速；不需要临时实例接入时可注释删去），仅凭 `Authorization: Bearer <令牌>` 由看板鉴权，确保客户端私钥始终不离开本机；若反代使用自签名服务端 CA，在 Colab 侧通过 `--ca` 或 `LABMON_CA` 传入公开 CA 证书即可。
+   - **可选：海外边缘反代 / Cloudflare Tunnel（仅放行 ephemeral 3 路径，#427）**：当海外临时实例（如 Colab）直连国内 TX 公网入口存在跨境丢包或连接超时时，可另配一个海外 443 边缘反代或 Cloudflare Tunnel 指向看板公网入口（回源 `http://127.0.0.1:LABMON_PORT`），并在客户端传入多 `--url`（或逗号分隔 `LABMON_URL`）实现“边缘入口优先、原公网入口兜底”的主备自动回退。配置时必须严守以下安全边界，**绝不扩大看板管理面暴露**：
+     1. **精准 3 路径白名单，其余一律拦截**：边缘入口只放行 `/api/ephemeral/push`、`/api/ephemeral/colab`、`/api/client/ephemeral.py`（带前缀时为 `/<前缀>/api/ephemeral/push` 等精确匹配），其余一切路径（网页 `/`、登录 `/api/login`、设口令 `/api/setup`、平台操作 `/fleet/*`、管理/部署 `/api/admin/*`、`/api/worker/*` 等）必须在边缘层直接返回 `404` 或 `403`，禁止透传到看板；
+     2. **不削弱鉴权与 Host 校验**：这 3 条路径仍由看板服务端强制校验 `Authorization: Bearer <令牌>`（`project` / `read` 作用域）与 `[server].public_hosts`（需将边缘域名加入 `public_hosts`，或由反代改写 `Host` 头为已登记的公网主机名），并保留速率限制；同样绝不将 mTLS 客户端私钥上传到临时实例。
+     3. **Cloudflare Tunnel `ingress` 脱敏示例**（`cloudflared` 跑在看板常驻机，回源本机公网回环端口；无需路径前缀或配合反代剥离前缀均可）：
+        ```yaml
+        ingress:
+          - hostname: edge.example.com
+            path: ^/api/ephemeral/(push|colab)$
+            service: http://127.0.0.1:LABMON_PORT
+          - hostname: edge.example.com
+            path: ^/api/client/ephemeral\.py$
+            service: http://127.0.0.1:LABMON_PORT
+          - service: http_status:404
+        ```
 4. **fail2ban**（TX）：`tools/tx/fail2ban-labmon.conf` 拆成 filter 与 jail 两个文件（注释里写着放哪），日志路径按 TX 的 nginx 改（jail 里的 `backend = auto` 不能删：Debian/Ubuntu 缺省读 journal）；10 分钟里同一 IP 被拒 10 次封 1 小时。
 5. **看门狗**（TX，要 Python 3.11 起，TX 自带 3.12）：
    ```bash
