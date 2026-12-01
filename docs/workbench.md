@@ -547,6 +547,6 @@ PR 与 main 上的提交由 CI 在 Linux 上跑同样的测试（`.github/workfl
 - `tests/fixtures.py`：公共夹具（假队列进程、假的文件标记式队列与项目配置、worker 现在写出的状态与用量的形状、起真 worker 的环境（不读本机的 /proc 与 cgroup）、
   多主机 `Hosts`（共享 HOME 的几台 worker、别的主机的假状态、推进时钟）、组内服务器探针样例、平台登录的测试密钥）；各测试文件从这里 import，测试模块之间不互相 import。
 - `tests/test_contract.py`：看板 ↔ worker 的契约：起真的 worker 在临时目录里写出 `status.json`、`usage.jsonl`、`events.jsonl`，一路走 `probe.worker_view → collect.build → overview.fetch → overview.collect → write_page`，断言页面要用的字段都在、类型对。
-- `tests/test_pages.py` 与 `tests/pages/`：两个页面的渲染测试。快照在 `snapshots.py`（正常、恶意字符串、字段大量缺省三份），DOM 桩在 `dom.js`，断言在 `check.js`；没有 node 时整组跳过。`preview.py` 用同一份快照起离线预览（[AGENTS.md「怎么测」](../AGENTS.md#怎么测)）。
+- `tests/test_pages.py` 与 `tests/pages/`：两个页面的渲染测试。快照在 `snapshots.py`（正常、恶意字符串、字段大量缺省三份），DOM 桩在 `dom.js`，断言按页面/主题分在 `checks/`（统一入口 `check.js`）；没有 node 时整组跳过。`preview.py` 用同一份快照起离线预览（[AGENTS.md「怎么测」](../AGENTS.md#怎么测)）。
 - 账号与鉴权：`test_users`（`users.py`：口令、设置码、锁定、作用域、吊销）、`test_serve` 的入口与路由表（两个入口、401/403/404、普通用户看到的）；页面的 `auth` 组（三种身份、登录页、账号管理的操作）。预览 `preview.py --as admin|public|user` 看三种身份。
 - 其余按模块：`test_worker`（跨主机的在 `CrossHostTest`）、`test_local_queue`（离线：在临时目录搭假队列，用本机主机跑完整采集）、`test_borrow`、`test_renew`、`test_fleet`、`test_fleetops`、`test_hosts`、`test_lan`、`test_returned`、`test_serve`、`test_service`、`test_workerctl`、`test_settings`（项目级 `.claude/settings.json` 的 hook）、`test_hostcheck`（`powershell.exe`、`/proc`、`systemctl` 都打桩；夹具设 `LABMON_NO_HOSTCHECK`，在 WSL 里跑测试也不真调）、`test_public`（`[server]`、`Host`、TLS 用临时自签证书只连 127.0.0.1、`/healthz`、计划维护）、`test_txwatch`（TX 看门狗：假 `/healthz`、假推送、拨动的时钟）。

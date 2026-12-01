@@ -320,7 +320,7 @@ LABMON_STATE=$(mktemp -d) LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off
 - 跨主机的逻辑（依赖、公平份额、`peers`、借用）用 `tests/fixtures.Hosts` 写一条多主机用例：共享 HOME 的几台 worker 互相读状态，
   别的主机的假状态（`todo`、`share`、`plan`、`t`、`stopped`），推进时钟看过期（例子见 `tests/test_worker.py` 的 `CrossHostTest`）。
 - 改了页面：`tests.test_pages` 会渲染工作台、项目页与登录页、编译脚本，再在 node 的 DOM 桩里逐个路由渲染并断言（不漏 NaN/undefined、恶意字符串都转义、各处回归）。
-  快照在 `tests/pages/snapshots.py`，加了字段或页面分支就补进去，断言在 `tests/pages/check.js`。
+  快照在 `tests/pages/snapshots.py`，加了字段或页面分支就补进去，断言按页面/主题补在 `tests/pages/checks/` 对应模块（统一入口为 `tests/pages/check.js`）。
   然后在各客户端对应的浏览器工具核对离线预览（`#/`、`#/host/srv-a`、`#/p/proj-a`、`#/fleet`、抽屉），宽屏与窄屏各看一次（截图不进分支，PR 正文按模板用文字写看了哪些路由、各看到了什么），确认控制台没有报错；
   改了按身份收起的按钮、账号自助与人员管理或登录页的，`--as` 的三种身份都看。预览怎么起（`tests/pages/preview.py`、worktree 里不能按名字起的情况）、窄屏、读控制台与它放了哪些数据（只该有 404、501 两类报错），见 [tests/pages/README.md](tests/pages/README.md)。
   页面人工验收方式按客户端并列：

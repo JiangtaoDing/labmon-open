@@ -1,0 +1,615 @@
+// 工作台总览、全路由与记录卡冒烟、调度卡、看板服务小卡、多主机、全站分段条及工作台恶意/缺省快照检查。
+"use strict";
+
+module.exports = function register(ctx) {
+  const {R, ok, t, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, ovCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
+  let O = null;
+
+  t("overview", "正常快照装得起来，打开就是总览", () => { O = ctx.O = ovCtx(OV, RR); has(el(O, "view").innerHTML, "运行 / 等待", "总览"); });
+  for (const r of ROUTES) t("overview", `路由 ${r} 渲染不报错、不漏 NaN/undefined`, () => clean(page(O, r), r));
+  for (const tab of TABS) t("overview", `总览与主机页的记录卡：${tab}`, () => {
+    O.RTAB = tab;
+    for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) { const h = page(O, r); clean(h, r + " " + tab); if (tab === "events") has(h, 'class="rl', r); }
+    O.RTAB = "done";
+  });
+  t("overview", "GPU 利用率（#51）：首页、主机表、资源卡、组内卡片都由 utilText 出字，保活按 0、带此刻值与 24 小时平均", () => {
+    const home = page(O, "#/");
+    has(home, "近 20 分钟利用率 54%");                                                         // 三张卡 h1 平均；srv-b 的 worker 才起 20 分钟，按覆盖最短的写
+    const a = page(O, "#/host/srv-a");
+    has(a, '72%<span class="mut">此刻 95% · 4.8 小时 74%</span>'); has(a, "只有保活（顶到 99%）");
+    has(run(O, `SPKG["h:srv-a"].at(${NOW})`), "近 10 分钟利用率 0%");                                // 曲线悬停按 series 卡的第 4 项
+    const m = run(O, "fUtil(D.fleet.mine[0])"); ok(m.span === "近 1 小时" && m.big === "38%", "自用主机该取 worker 的平均值：" + JSON.stringify(m));
+    const ka = run(O, "fUtil(D.fleet.servers.find(x => x.id === 'srv-d'))");
+    ok(ka.big === "0%" && ka.span === "此刻" && ka.sub.includes("只有保活（顶到 82%）") && ka.tip.includes("探针此刻的样本"), "组内服务器只有保活：" + JSON.stringify(ka));
+    has(run(O, "gpuTiles(D.fleet.mine[0].sample.gpus, 'job')"), "利用率 4%（近 1 小时）· 显存");
+  });
+  t("overview", "总览：告警链到项目页 #/p/<id>，没有 /p/ 的绝对链接", () => {
+    const h = page(O, "#/"); has(h, 'href="#/p/proj-a"', "总览"); ok(!/href="\/p\//.test(h), "有 href=\"/p/…\"");
+  });
+  t("overview", "总览的 KPI「预计全部跑完」只取 worker 推演（不是项目看板按进度算的）", () => {
+    const h = page(O, "#/"), want = run(O, `ts(${NOW + 8 * H})`);
+    has(h, `预计全部跑完</div><div class="v" style="font-size:19px">${want}`);
+    ok(!h.includes(`font-size:19px">${run(O, `ts(${NOW + 9 * H})`)}`), "取了 prog.eta_ts");
+    has(h, `预计 ${want} 全部跑完`, "任务卡标题");
+  });
+  t("overview", "总览：各项目的预计全部跑完、里程碑、最近跑完的时刻与时长格式", () => {
+    const h = page(O, "#/");
+    has(h, `>${run(O, `ts(${NOW + 8 * H})`)}${run(O, 'rebalMark(D.rebalance["proj-a"])')}</td>`, "proj-a 预计全部跑完（有挪法建议）");
+    has(h, `投稿截止 ${run(O, `tsMD(${NOW + 3 * 86400})`)} <span class="mut">（3.0 天后）</span>`, "里程碑");
+    has(h, `${run(O, `ts(${NOW - 1.2 * H})`)} beta_eval_s6`, "最近跑完的注");
+    has(h, `<td class="sm nw">${run(O, `ts(${NOW - 1.2 * H})`)}</td>`, "doneTable 结束列");
+    has(h, `<td class="r">${run(O, `dur(${2 * H})`)}</td>`, "jobsTable 已运行");
+    has(h, "4<small> / 7 个任务</small>", "运行 / 等待");   // srv-b 上多一条约定归还挡住的
+    has(h, "1 条队列受阻"); has(h, "1 个独占在等"); has(h, `<span class="badge b-warn">独占</span>`, "等待表的独占");
+  });
+  t("overview", "总览的「看板服务」小卡（#166）：八格、成立的提醒那格染色并逐条列出原文，悬停写门槛与待装更新的标题；不是 WSL（快照没有 hostcheck）时整张卡不出现", () => {
+    const h = page(O, "#/"), V = OV.hostcheck, tp = tips(h);
+    has(h, "<b>看板服务</b>"); has(h, "DASHBOARD-HOST · Windows + WSL · 体检于"); has(h, '<span class="badge b-warn">3 项要处理</span>');
+    ok((h.match(/class="svc-t/g) || []).length === 8, "不是八格");
+    ok((h.match(/class="svc-t hit/g) || []).length === 3, "成立的不是三格（开机、待装更新、更新方式）");
+    has(h, `<div class="v">2<small>个</small></div><div class="s">安全更新 1 个</div>`, "待装更新");
+    has(h, `<div class="v">${run(O, `dur(${31.2 * 86400})`)}</div>`, "开机多久");
+    has(h, `暂停到 ${run(O, `tsMD(${V.pause_until})`)}`, "暂停到期");
+    has(h, `<div class="svc-t off"`, "隧道没装是灰的"); has(h, "<div class=\"v\">没装</div>");
+    has(h, `<div class="v">74<small>MiB</small></div>`, "服务进程");
+    for (const m of Object.values(V.warn)) has(h, `<div class="w">⚠ ${run(O, `esc(${JSON.stringify(m)})`)}</div>`, "提醒原文");
+    has(tp, "[安全] 2026-11 Windows 11 累积更新（KB5050505）（已挂 4.0 天）"); has(tp, "开机超过 30 天提醒"); has(tp, "白天 9–22 点推");
+    ok(!page(ovCtx(OVS, RR), "#/").includes("看板服务"), "sparse 出了卡");
+  });
+  t("overview", "「看板服务」小卡：体检停了、还没体检过、更新方式是自动装、隧道断开、读不了 Windows 各有说法", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    Object.assign(S.hostcheck, {t: NOW - 3600, au: {manual: false, text: "自动安装（Windows 缺省）"}, tunnel: {state: "down", since: NOW - 1800, unit: "u"}, err: {win: "拒绝访问"}, warn: {}});
+    const h = page(ovCtx(S, RR), "#/");
+    has(h, `体检停在 ${run(O, `tsNear(${NOW - 3600})`)}`); has(h, '<span class="badge b-ok">正常</span>');
+    has(h, `<div class="svc-t cau subhit"`, "自动装标黄"); has(h, "<div class=\"v\">自动装</div>");
+    has(h, `<div class="v">断开</div><div class="s">已断 ${run(O, `dur(1800)`)}</div>`); has(h, "读不了 Windows：拒绝访问");
+    S.hostcheck = {t: null}; has(page(ovCtx(S, RR), "#/"), "还没体检过");
+  });
+  t("overview", "「看板服务」小卡：计划维护中（#165）写到几点、怎么提前结束；没在维护不写", () => {
+    ok(!page(O, "#/").includes("计划维护"), "没在维护也写了");
+    const S = JSON.parse(JSON.stringify(OV)); S.hostcheck.maint = NOW + 1800;
+    const h = page(ovCtx(S, RR), "#/");
+    has(h, `<div class="svc-m sm">计划维护到 ${run(O, `tsNear(${NOW + 1800})`)}：期间不推体检提醒，TX 的看门狗也不报`); has(h, "labmon server maint off");
+    S.hostcheck.maint = NOW - 60; ok(!page(ovCtx(S, RR), "#/").includes("计划维护"), "到期了还写");
+  });
+  t("overview", "备用（服务租约 #163）：各页顶上一条横幅，写 lease.text 给的那句；是主、没跑过租约都不出", () => {
+    ok(!page(O, "#/").includes("<b>备用</b>"), "是主也出了横幅"); ok(!page(ovCtx(OVS, RR), "#/").includes("<b>备用</b>"), "没跑过租约也出了横幅");
+    const S = JSON.parse(JSON.stringify(OV));
+    S.server = {role: "standby", id: "mac-1", holder: "dashboard-host-1", say: "这台看板服务是备用：主是 dashboard-host-1"};
+    for (const r of ["#/", "#/host/srv-a", "#/fleet", "#/log"]) has(page(ovCtx(S, RR), r), '<div class="lanbar"><b>备用</b><span>这台看板服务是备用：主是 dashboard-host-1</span></div>', r);
+    const e = page(ovCtx(OVE, RRE), "#/"); clean(e, "evil 横幅"); has(e, "<b>备用</b><span>主是 " + BADESC);
+  });
+  t("overview", "「看板服务」小卡：恶意字符串都转义", () => {
+    const h = page(ovCtx(OVE, RRE), "#/"); clean(h, "evil #/"); has(h, "机" + BADESC); has(h, "隧道" + BADESC); has(h, "错" + BADESC);
+    has(h, '<span class="badge b-mute">备用</span>');
+  });
+  t("overview", "总览：项目表的挪法建议（快照的 rebalance，rebalMark 与项目页同一个图标）：有建议标「⇄ 可提前」（窄屏只留 ⇄）、悬停写那句话；只有原因的灰「⇄」、悬停写原因", () => {
+    const h = page(O, "#/"), tp = tips(h);
+    ok((h.match(/b-warn" data-tip="[^"]*">⇄/g) || []).length === 1, "只有 proj-a 有建议");
+    has(h, run(O, 'rebalMark(D.rebalance["proj-a"])'), "proj-a 图标"); has(h, run(O, 'rebalMark(D.rebalance["proj-b"])'), "proj-b 灰图标");
+    has(tp, run(O, "esc(\"可以挪：\" + D.rebalance[\"proj-a\"].text)"), "proj-a 悬停");
+    has(tp, "别的主机接不了本项目的任务：", "proj-b 悬停");
+    ok(run(O, "rebalTip(undefined)") === "" && run(O, "rebalMark(null)") === "" && run(O, "rebalMark({why: []})") === "");
+    // #43：时长不明（est）同样是灰「⇄」、不写「可提前」，悬停写那句
+    const est = run(O, 'rebalMark({key: "rebalance:p:est", est: true, text: "写 est_min=", why: []})');
+    ok(est.includes("b-mute") && !est.includes("可提前") && est.includes("可能可以提前：写 est_min="), "est 灰图标：" + est);
+  });
+  t("overview", "顶栏：更新时刻 = tsMD + tsHM 两段（窄屏只留时分）", () => {
+    const top = el(O, "top").innerHTML;
+    has(top, `<span class="dsk">${run(O, `tsMD(${NOW})`)} </span>${run(O, `tsHM(${NOW})`)}<span class="dsk"> 更新</span>`);
+  });
+  t("overview", "等待表：排位、屏障、预计开始；排不上的写原因、被指令挡住的不推演", () => {
+    const h = page(O, "#/");
+    has(h, `第 1 <span class="badge b-warn">屏障</span>`, "alpha_train_s2");
+    has(h, `<td class="sm nw" >${run(O, `ts(${NOW + 3 * H})`)}</td>`, "预计开始");
+    has(h, 'data-tip="推演里排不上：推演到 7 天后还没轮到"', "beta_eval_s1");
+    has(h, 'data-tip="被临时指令挡住的不推演"', "beta_eval_s2");
+    has(h, "被旧 gpu_queue 占着", "队列受阻");
+    const w = run(O, `(() => { const h = D.hosts[0]; const ws = h.status.waiting.map(w => ({...w, h})); return [rankTip(ws[1], ws), rankTip(ws[2], ws), rankTip(ws[3], ws), rankTip({...ws[2], since: null}, ws), rankTip(ws[4], ws)]; })()`);
+    has(w[0], "成了屏障，这个在它放行前跑不完，让它先", "alpha_train_s3 的排位解释"); has(w[0], "是同一项目、先来的");
+    has(w[1], "排第 3"); has(w[2], "被临时指令挡住，不参与排队"); has(w[3], "已等 —"); has(w[4], "依赖还没满足，不参与排队");
+    has(h, "等的 beta_prep 跑失败了", "等待表写依赖原因");
+    ok(!leak(w.join("\n")), "rankTip 漏 NaN/undefined");
+  });
+  t("overview", "调度卡：规则一句话短，算法细节（减半）只在 ⓘ 的提示里；权重、优先、暂停", () => {
+    const h = run(O, "schedCard()"); clean(h, "调度卡");
+    has(h, "按份额轮流（"); has(h, " 优先"); has(h, "暂停中");
+    ok(!text(h).includes("减半"), "「减半」出现在正文里"); ok(tips(h).includes("减半"), "ⓘ 里没有算法细节");
+    has(h, `到 ${run(O, `tsNear(${NOW + 6 * H})`)}`, "优先到期");
+    has(h, run(O, "dur(12.5 * 60)"), "平均等");
+    // 权重（#143）：与管理抽屉同一个胶囊「权重 − ×1 +」，不弹窗；−、+ 在档间走，现值不在档上的走到最近的档，到头的禁用
+    has(h, '<td class="nw"><span class="flag wcap">', "调度卡的权重格该是胶囊"); has(h, 'data-sch="wd" data-p="proj-a"'); has(h, 'data-sch="wu" data-p="proj-b"');
+    ok(!/data-sch="w"[ >]/.test(h), "调度卡的权重不该再是弹窗按钮"); has(h, run(O, "schedW(D.sched.projects[0])"), "调度卡与抽屉该是同一个 schedW");
+    ok(run(O, "[wStep(2.5, -1), wStep(2.5, 1), wStep(1, -1), wStep(0.1, -1), wStep(1000, 1)].join()") === "2,3,0.75,,", run(O, "[wStep(2.5, -1), wStep(2.5, 1), wStep(1, -1)].join()"));
+    const top = run(O, "schedW({id: 'x', w: 1000})"); ok(/data-sch="wu" data-p="x" aria-label="权重调高" disabled/.test(top) && !/data-sch="wd" data-p="x" aria-label="权重调低" disabled/.test(top), "到最高档时 + 该禁用、− 不禁用");
+    run(O, `POP = null; SF = []; WTM = []; const _st = setTimeout; setTimeout = (f, ms) => { if (ms === W_DEBOUNCE_MS) { WTM.push(f); return WTM.length; } return _st(f, ms); };
+      fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; schedAct("wd", "proj-b")`);
+    ok(run(O, "POP") === null && run(O, "SF.length") === 0 && run(O, "WTM.length") === 1, "点 − 先防抖不立刻发请求");
+    run(O, "WTM.pop()()");
+    ok(run(O, "JSON.stringify(SF)") === JSON.stringify([["sched/weight", {project: "proj-b", weight: 1.5}]]), "防抖到期后发 POST：" + run(O, "JSON.stringify(SF)"));
+    run(O, "SWB.clear(); WED = null");
+  });
+  t("overview", "#23 份额按人：几个人在用卡时调度卡按人分组、应得按人均分再按权重分，排位解释先比人；只有一人时照旧", () => {
+    const r = run(O, `(() => { const S = D.sched, old = JSON.stringify(S.projects), h = D.hosts[0];
+      Object.assign(S.projects[0], {person: "张三", pk: "k1", puse: 20.9}); Object.assign(S.projects[1], {person: null, pk: "k2", puse: 3.2});
+      S.projects.push({id: "proj-c", person: "张三", pk: "k1", puse: 20.9, w: 1, use: 2.0, cards: 0, queued: 1, waiting: 0, wait_avg: null, wait_n: 0, focus: null, paused: null});
+      const prev = {project: "proj-a", name: "a9", h, pos: {n: 1, puse: 0.5, focus: false, ratio: 1.0}, since: D.generated - 60, why: "放不下"};
+      const x = {project: "proj-b", name: "b9", h, pos: {n: 2, puse: 1.0, focus: false, ratio: 0.5}, since: D.generated - 60, why: "放不下"};
+      const out = [schedCard(), shareBar(S.projects[1]), shareBar(S.projects[0]), rankTip(x, [prev, x])];
+      S.projects = JSON.parse(old); return out; })()`);
+    clean(r[0], "按人的调度卡");
+    has(r[0], "按人轮流（"); has(r[0], 'class="sch-pp"'); has(r[0], "<b>张三</b>"); has(r[0], "<b>其他人</b>", "普通用户看别人的项目没有主人名");
+    has(r[0], "在各自主人的项目里", "优先只在同一人的项目里排前");
+    ok(r[0].indexOf("<b>其他人</b>") < r[0].indexOf("<b>张三</b>"), "人按近期用量合计从小到大排（与放行先后一致）");
+    has(r[1], "/ 50%", "两个人各应得一半"); has(r[2], "/ 25%", "张三的一半再按权重分给他的两个项目");
+    has(tips(r[2]), "应得 1 ÷ 2 人"); ok(tips(r[0]).includes("份额按人算"), "ⓘ 说明份额按人算");
+    has(r[3], "先比人：其他人名下几个项目的用量合计 1.0 卡·时"); has(r[3], "这人近期用得更少（0.5 < 1.0 卡·时）");
+    ok(!leak(r.join("\n")), "按人的调度卡漏 NaN/undefined");
+    const one = run(O, "schedCard()"); has(one, "按份额轮流（"); ok(!one.includes("sch-pp"), "只有一个人时不分组");
+  });
+  t("overview", "#23 人的用量合计取看板按完整用量算的 puse（含已归档、卡上不列的项目），不只加卡上列着的几行", () => {
+    const r = run(O, `(() => { const S = D.sched, old = JSON.stringify(S), save = JSON.stringify(S.projects);
+      Object.assign(S.projects[0], {person: "张三", pk: "k1", puse: 22.1}); Object.assign(S.projects[1], {person: "李四", pk: "k2", puse: 33.2});   // 李四已归档的项目还有 30 卡·时
+      S.use_sum = 52.1;
+      const out = [schedCard(), personBar([S.projects[1]])]; S.projects = JSON.parse(save); Object.assign(D, {sched: JSON.parse(old)}); return out; })()`);
+    clean(r[0], "按人的调度卡（含已归档用量）");
+    ok(r[0].indexOf("<b>张三</b>") < r[0].indexOf("<b>李四</b>"), "李四名下合计更多（含已归档的），排在张三后面，与 worker 放行先后一致");
+    has(r[0], "合计 33.2 卡·时", "人那一行写完整的合计");
+    has(r[1], "64% <span", "占比的分母是所有项目的用量和（use_sum）");
+    ok(!leak(r.join("\n")), "漏 NaN/undefined");
+  });
+  t("overview", "#96 调度卡的暂停与恢复：项目级的（所有主机）按钮撤它，只在几台单独下的徽标写主机与带 --host 的撤销命令", () => {
+    const h = run(O, "POP = null; schedCard()"); clean(h, "调度卡");
+    has(h, `data-sch="uf" data-p="proj-a"`, "proj-a 项目级优先：撤销优先"); has(h, `data-sch="p" data-p="proj-a"`, "proj-a 没暂停：暂停按钮");
+    has(h, `data-sch="f" data-p="proj-b"`); has(h, `data-sch="p" data-p="proj-b"`, "只在 srv-a 单独暂停的：按钮仍是项目级的暂停");
+    has(h, "暂停中（部分主机）"); has(tips(h), "labmon resume proj-b --host srv-a"); has(h, `（只在 ${run(O, "hostShort(D.hosts[0])")}）`, "规则一句写只在哪台");
+    const g = run(O, "(() => { const p1 = D.sched.projects[1].paused; D.sched.projects[1].paused = {until: null, hosts: null}; const r = schedCard(); D.sched.projects[1].paused = p1; return r; })()");
+    has(g, `data-sch="ur" data-p="proj-b"`, "项目级暂停：恢复按钮"); ok(!g.includes("部分主机"), "项目级的不该写部分主机"); has(tips(g), "无期限，所有主机（含之后加入的）");
+    run(O, `POP = null; schedAct("p", "proj-a")`); ok(run(O, "POP.k") === "sp" && run(O, "POP.wnow") === true, "暂停的弹窗与到期缺省");
+    const pp = run(O, "schedCard()"); has(pp, `id="schp"`); has(pp, "labmon pause proj-a --now"); clean(pp, "暂停弹窗");
+    run(O, `SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; whenTap({wq: "clr"}); schedAct("pgo", "proj-a")`);
+    ok(JSON.stringify(run(O, "SF")) === JSON.stringify([["sched/pause", {project: "proj-a", until: null}]]), JSON.stringify(run(O, "SF")));
+    run(O, `POP = null; SF = []; schedAct("ur", "proj-b"); schedAct("urgo", "proj-b")`);
+    ok(JSON.stringify(run(O, "SF")) === JSON.stringify([["sched/resume", {project: "proj-b"}]]), JSON.stringify(run(O, "SF")));
+    run(O, "POP = null");
+    // 临时指令表：项目级的主机写“全部”、撤销不带 --host；单机 pause/drain 对管理员给撤销按钮（#241，悬停含带 --host 的命令）；总览各主机合起来时项目级的只列一次
+    const ot = run(O, `ovrTable([{kind: "focus", target: "proj-a", global: true, h: D.hosts[0]}, {kind: "pause", target: "proj-b", h: D.hosts[0]}], true)`);
+    has(ot, `<td class="nw">全部</td>`); has(ot, "labmon unfocus proj-a</code>"); has(ot, 'data-ovr="open" data-kind="pause" data-host="srv-a" data-target="proj-b"'); has(tips(ot), "labmon resume proj-b --host srv-a");
+    const dt = run(O, `ovrTable([{kind: "drain", target: null, h: D.hosts[0]}], false)`);
+    has(dt, 'data-ovr="open" data-kind="drain" data-host="srv-a" data-target=""', "drain 的撤销按钮"); has(tips(dt), "labmon undrain srv-a");
+    has(run(O, `(() => { ST.set("cardOpen", {"rec:home": true}); ST.set("recTab", {home: "ovr"}); const r = home(); ST.set("cardOpen", {}); return r; })()`), `临时指令<span class="mut">4 条</span>`, "项目级的只列一次");
+  });
+  t("overview", "记录：按天分组只写时分，片段写月-日 时分；平台操作合成一事；同类合并 ×N", () => {
+    const h = page(O, "#/log");
+    const last = RR[0].t;                  // 最新一条在 NOW - 60：快照在 0 点后一分钟内生成时它是昨天的，标题不带“今天”
+    has(h, `${new Date(last * 1000).toDateString() === new Date(NOW * 1000).toDateString() ? "今天 · " : ""}${run(O, `tsMD(${last})`)} 周`, "日期标题");
+    ok(!/class="rr-tm">\d\d-\d\d /.test(h), "记录页的行写了月-日");
+    has(h, `class="rr-tm">${run(O, `tsHM(${NOW - 60})`)}</span>`);
+    has(h, "续租", "合成事"); has(h, `<span class="badge b-`, "合成事的结果");
+    const frag = run(O, "recSlice({}, 20)"); has(frag, `class="rr-tm">${run(O, `ts(${NOW - 60})`)}</span>`, "片段");
+    has(frag, 'href="#/log"', "链到记录页"); has(run(O, "recSlice({host: 'srv-a'}, 40)"), 'href="#/log?host=srv-a"');
+    has(h, "worker 新加的事件", "未知种类照样列出");
+  });
+  t("overview", "问题报告可在记录页逐条查看，现象和多行证据转义，分类徽标、处置回执与管理员弹窗隔离正确", () => {
+    const evidence = "<img src=x>\n第二行";
+    const rows = [
+      {kind: "report", report_id: "R-a", reporter: "amy", report_kind: "bug", host: "srv-a", project: "proj-a",
+       t: NOW, occurred: NOW - H, msg: "R-a · reporter：<script>", detail: evidence,
+       triage: {status: "accepted", issue: 379, note: "已采纳 <b>ok</b>", by: "boss", t: NOW - 30}},
+      {kind: "report", report_id: "R-b", reporter: "amy", host: "srv-a", project: "proj-a",
+       t: NOW - 1, occurred: NOW - H, msg: "R-b · reporter：<script>", detail: evidence},
+      {kind: "report", report_id: "R-c", reporter: "amy", report_kind: "idea", project: "proj-a",
+       t: NOW - 2, msg: "R-c · reporter：改进建议", detail: "建议内容",
+       triage: {status: "need_info", note: "请补充日志", by: "boss", t: NOW - 10}},
+    ];
+    // 管理员视角：可见分类徽标、回执状态、单号、转义后说明、待处理，以及「处置 / 改处置」按钮与弹窗
+    const adm = ovCtx(OV, rows);
+    run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+    const out = page(adm, "#/log?cat=report");
+    has(out, "问题报告");
+    has(out, "R-a · reporter：&lt;script&gt;");
+    has(out, "R-b · reporter：&lt;script&gt;");
+    has(out, "发生于 ");
+    has(out, "&lt;img src=x&gt;\n第二行");
+    ok(!out.includes(evidence), "证据必须转义");
+    has(out, ">故障</span>", "bug 分类徽标");
+    has(out, ">建议</span>", "idea 分类徽标");
+    has(out, ">已采纳</span>", "accepted 回执徽标");
+    has(out, "#379", "关联公开单号");
+    has(out, "已采纳 &lt;b&gt;ok&lt;/b&gt;", "处置说明必须转义");
+    ok(!out.includes("<b>ok</b>"), "处置说明未转义");
+    has(out, ">待处理</span>", "历史无处置记录显示待处理");
+    has(out, ">待补充</span>", "need_info 回执徽标");
+    has(out, 'data-rtriage="open" data-rid="R-a">改处置</button>', "已处置显示改处置");
+    has(out, 'data-rtriage="open" data-rid="R-b">处置</button>', "未处置显示处置");
+    run(adm, 'reportTriageAct("open", "R-a")');
+    const popHtml = el(adm, "view").innerHTML;
+    has(popHtml, "处置回执 · R-a", "管理员可打开处置弹窗");
+    has(popHtml, 'data-rtriage="save" data-rid="R-a"', "弹窗含保存按钮");
+    // 全部记录中 report_triage 审计行与同 report_id 的原报告相邻时，不得合并为同一行导致分类/回执/改处置按钮丢失
+    const mixed = [
+      {kind: "report_triage", report_id: "R-a", reporter: "amy", status: "accepted", issue: 379, by: "boss",
+       t: NOW + 10, msg: "R-a · boss 标为已采纳（#379）"},
+      rows[0],
+    ];
+    const admAll = ovCtx(OV, mixed);
+    run(admAll, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+    const allOut = page(admAll, "#/log");
+    has(allOut, "R-a · boss 标为已采纳（#379）", "审计行照常显示");
+    has(allOut, ">故障</span>", "原报告分类徽标未因相邻审计行被合并丢失");
+    has(allOut, 'data-rtriage="open" data-rid="R-a">改处置</button>', "原报告改处置入口未因相邻审计行被合并丢失");
+    // 普通用户视角：可见自己的报告分类与处置回执，但绝无「处置 / 改处置」入口
+    const usr = ovCtx(OV, rows);
+    run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
+    const uout = page(usr, "#/log?cat=report");
+    has(uout, ">故障</span>", "普通用户可见分类徽标");
+    has(uout, ">已采纳</span>", "普通用户可见处置回执");
+    has(uout, "#379", "普通用户可见关联单号");
+    has(uout, ">待处理</span>", "普通用户可见待处理");
+    ok(!uout.includes("data-rtriage="), "普通用户不得出现处置按钮");
+  });
+  t("overview", "刷新不冲掉输入：焦点在输入框或正文里选着字时定时刷新只记 PENDING", () => {
+    O.location.hash = "#/"; run(O, "render(true)");
+    run(O, 'document.activeElement = {closest: s => s.includes("input") ? {} : null}; PENDING = false; render(false)');
+    ok(run(O, "PENDING") === true && run(O, "selecting()") === true, "输入框里没有挡住重画");
+    run(O, "document.activeElement = document.body; render(false)"); ok(run(O, "PENDING") === false);
+    run(O, 'SEL_T = Date.now(); getSelection = () => ({isCollapsed: false, anchorNode: {}}); document.getElementById("main").contains = () => true; render(false)');
+    ok(run(O, "PENDING") === true, "选着字没有挡住重画");
+    // #66：选区放着超过 SEL_HOLD（复制完告警不取消选区）照常重画；勾选框、开关点过以后焦点留在上面不算正在操作
+    run(O, "SEL_T = Date.now() - SEL_HOLD - 1; render(false)"); ok(run(O, "PENDING") === false, "选区放久了仍挡着重画，告警一直挂着（#66）");
+    run(O, 'getSelection = () => ({isCollapsed: true, anchorNode: null}); document.getElementById("main").contains = () => false; render(false)');
+    ok(run(O, "PENDING") === false);
+    for (const ty of ["checkbox", "radio", "button"]) {
+      run(O, `document.activeElement = {closest: s => s.includes("input") ? {type: "${ty}"} : null}; render(false)`);
+      ok(run(O, "PENDING") === false, `焦点在 ${ty} 上挡住了重画（#66）`);
+    }
+    for (const ty of ["text", "number", "search", "select-one"]) {
+      run(O, `document.activeElement = {closest: s => s.includes("input") ? {type: "${ty}"} : null}; render(false)`);
+      ok(run(O, "PENDING") === true, `焦点在 ${ty} 上没挡住重画`);
+    }
+    run(O, "document.activeElement = document.body; render(false)");
+  });
+  t("overview", "嵌着项目页时更新时间、动作和反馈分开", () => {
+    O.FR = {dataset: {p: "proj-a"}, hidden: false, contentWindow: {embedState: () => ({now: NOW - 3, offline: null, cached: true}), drawTimeline() {}}};
+    run(O, 'document.querySelectorAll = s => s.includes("iframe") ? [FR] : []');
+    O.location.hash = "#/p/proj-a"; run(O, "render(true)"); run(O, "render(false)");
+    const top = el(O, "top").innerHTML;
+    has(top, "Alpha 实验");
+    has(top, `<span class="dsk">${run(O, `tsMD(${NOW - 3})`)} </span>${run(O, `tsHM(${NOW - 3})`)}<span class="dsk"> 更新</span>`, "取嵌着的页面的时刻并与其它顶栏一致");
+    ok(!top.includes("project-update"), "更新时间不应再用独占一行的 project-update");
+    ok(!top.includes("刚采过"));
+    const actions = html => html.match(/<div class="project-actions">([\s\S]*?)<\/div>/)?.[1];
+    O.FR.contentWindow.embedState = () => ({now: NOW, offline: "ECONNREFUSED", busy: true}); run(O, "render(true)");
+    const fail = el(O, "top").innerHTML;
+    has(fail, ">ECONNREFUSED</span>");
+    ok(actions(top) === actions(fail)?.replace("disabled", ""), "反馈挤进动作区或更改了按钮文字");
+    O.FR.contentWindow.embedState = () => ({now: NOW, offline: null, busy: true}); run(O, "render(true)");
+    has(el(O, "top").innerHTML, 'role="status"><span class="sm mut">采集中…');
+    run(O, "document.querySelectorAll = () => []");
+  });
+  /* ---------- 工作台：恶意字符串 ---------- */
+  t("escape", "恶意快照：各路由与记录卡都转义", () => {
+    const E = ovCtx(OVE, RRE);
+    for (const r of ROUTES) { const h = page(E, r); ok(!raw(h), r + " 没转义"); }
+    for (const tab of TABS) { E.RTAB = tab; for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) ok(!raw(page(E, r)), `${r} ${tab} 没转义`); }
+    E.RTAB = "done";
+    for (const [r, what] of [["#/", "总览"], ["#/host/srv-a", "主机页"], ["#/fleet", "组内"], ["#/fleet/disk", "共享盘"], ["#/fleet/srv/srv-d", "服务器抽屉"], ["#/fleet/srv/srv-a", "自用主机抽屉"], ["#/fleet/people/NEWBIE", "人员抽屉"], ["#/log", "记录页"], ["#/fleet/guard", "保活守护"], ["#/fleet/renew", "批量续租抽屉"]])
+      has(page(E, r), BADESC, what + " 没把恶意串转义后写出来：");
+    { const tp = tips(page(E, "#/")); has(tp, "挪" + BADESC, "挪法建议悬停"); }
+    E.RTAB = "log"; has(page(E, "#/host/srv-a"), BADESC, "worker 日志");
+    E.RTAB = "ovr"; has(page(E, "#/host/srv-a"), "proj-b", "临时指令");
+    run(E, 'ST.get = (k, d) => k === "open" ? d : k === "cardOpen" ? {} : d; OPEN.add(jobKey({h: D.hosts[0], ...D.hosts[0].status.running[0]}))');
+    const h = page(E, "#/host/srv-a"); has(h, `<pre class="tail">行${BADESC}`, "展开的日志末尾"); ok(!raw(h));
+    ok(!raw(run(E, "schedCard()")) && run(E, "schedCard()").includes(BADESC));
+    ok(!raw(run(E, "diskOwner('人' + BAD)".replace("BAD", JSON.stringify(BAD)))), "diskOwner");
+    const tl = run(E, 'TLH = {hs: D.hosts, showHost: true}; drawTimeline(); document.getElementById("tlbox").innerHTML'); ok(!raw(tl), "时间线");
+    const w = run(E, `(() => { const h = D.hosts[0]; const ws = h.status.waiting.map(w => ({...w, h})); return waitingTable(ws, true); })()`); ok(!raw(w), "等待表"); has(w, "因" + BADESC, "排位提示里的原因");
+    // 本地盘的路径（#149）：主机页选项卡、抽屉、续租与关机的确认、借用归还的确认（上面把 ST.get 换了，记录卡收着：另起一份）
+    const E2 = ovCtx(OVE, RRE); E2.RTAB = "lw"; has(page(E2, "#/host/srv-a"), "/<wbr>root/<wbr>" + BADESC.replaceAll("/", "/<wbr>"), "本地盘选项卡");
+    has(page(E2, "#/fleet/srv/srv-d"), "/<wbr>root/<wbr>" + BADESC.replaceAll("/", "/<wbr>") + "（本层）", "抽屉的本地盘");
+    for (const [js, what] of [['POP = {k: "renew", id: "srv-d", ack: false}; renewAsk(srvById("srv-d"))', "续租确认"], ['POP = {k: "off", id: "srv-d", ack: false}; offAsk(srvById("srv-d"))', "关机确认"],
+      ['POP = {k: "bret", id: "srv-b"}; borrowBtns(srvById("srv-b"))', "归还确认"], ['POP = {k: "renew", id: "srv-a", ack: false}; renewAsk(srvById("srv-a"))', "自用主机续租确认"]]) {
+      const h = run(E2, js); ok(!raw(h), what + " 没转义"); has(h, BADESC, what + " 没写出路径：");
+    }
+  });
+
+  /* ---------- 工作台：字段大量缺省 ---------- */
+  let S;
+  t("sparse", "缺省快照装得起来", () => { S = ovCtx(OVS, RR); has(el(S, "view").innerHTML, "运行 / 等待"); });
+  for (const r of ["#/", "#/host/srv-c", "#/host/srv-old", "#/host/srv-lan", "#/host/srv-bad", "#/log"])
+    t("sparse", `路由 ${r} 渲染不报错、不漏 NaN/undefined`, () => clean(page(S, r), r));
+  t("sparse", "总览：不在内网、组内与共享盘读不了的错误都写出来；没有调度卡", () => {
+    const h = page(S, "#/"); has(h, "组内服务器数据读不了：boom"); has(h, "共享盘数据读不了：boom"); has(h, "没有排队的任务"); ok(!h.includes("按份额轮流"));
+    has(h, "暂时没实验"); has(h, "到期");
+  });
+  // overview.collect 读不了组内数据时给的兜底是 {error, servers: [], mine: []}：fleetPage 只写原因，抽屉不开（以前取 F.share.vram 报错、写 NaN）
+  t("sparse", "组内服务器页在 fleet 兜底（只有 error）时渲染：写出原因，共享盘照看，抽屉不开", () => {
+    for (const r of ["#/fleet", "#/fleet/people", "#/fleet/disk", "#/fleet/srv/x", "#/fleet/people/x", "#/fleet/guard"]) clean(page(S, r), r);
+    has(page(S, "#/fleet"), "这一轮组内服务器的数据没读出来"); ok(!run(S, "DKEY"), "兜底时不该开抽屉");
+  });
+  t("overview", "前端 UI 打磨（#237）：分段按钮组、外部机抽屉重构、窄屏磁盘徽标、算力池标题与告警折叠等 10 项回归", () => {
+    // P0-1 & P0-2：推送方式、开通账号角色、外部机平台/密钥分段按钮组；外部机抽屉固定底栏、高级选项默认折叠/非默认展开、独立危险区 popConfirm
+    const A = accCtx(OV, ADMIN_ME, "#/me/push"); run(A, "ACC.at.me = 1; ACC.at.users = 1; ACC.users = " + JSON.stringify(USERS));
+    run(A, 'accAct("push")');
+    const pushH = page(A, "#/me/push");
+    has(pushH, 'class="seg form-seg"', "推送方式应改用分段按钮组");
+    has(pushH, 'data-pushkind="bark"'); has(pushH, 'data-pushkind="ntfy"');
+    ok(!pushH.includes("<select"), "推送配置弹窗不应再包含 select");
+    run(A, 'accAct("open-onboard", {n:"OWNER"})');
+    const obH = run(A, 'onboardPop("OWNER")');
+    has(obH, 'data-pop-seg="ur" data-val="user"'); has(obH, 'data-pop-seg="ur" data-val="admin"');
+    ok(!obH.includes('<select class="ain" id="acur"'), "开通账号角色不应再是 select");
+    // 外部主机新增抽屉：默认高级选项折叠、固定底栏、无 <select>、无英文 managed/system 选项
+    const extNew = page(A, "#/ext/new");
+    has(extNew, '<footer class="dft">', "外部机抽屉主操作应固定在底部 dft");
+    has(extNew, 'class="aform ext-grid"', "外部机抽屉应使用 2 列栅格");
+    has(extNew, '<details class="dfold" data-extadv>', "默认参数时高级选项应折叠");
+    has(extNew, 'data-extseg="platform_kind"'); has(extNew, 'data-extseg="ssh_key"');
+    ok(!extNew.includes("<select"), "外部机抽屉不应再包含 select");
+    ok(!extNew.includes("（managed"), "SSH 密钥选项应去掉英文词");
+    // 触发 /mnt/c 时高级选项自动展开
+    run(A, 'EXT.form.data_root = "/mnt/c/work"; render(false)');
+    has(el(A, "drwp").innerHTML, '<details class="dfold" data-extadv open>', "触发 9p 警告时高级选项应自动展开");
+    // 编辑态抽屉：独立危险区 .card.dz + popConfirm 删除
+    const S = JSON.parse(JSON.stringify(OV));
+    const ext = JSON.parse(JSON.stringify(OV.hosts[0]));
+    Object.assign(ext, {id: "ext-4090", label: "ext-4090", standalone: true, platform: null, platform_kind: "other", owner: "admin",
+      work_disk: {root: "/home/u/work", total: 500 * 2 ** 30, free: 8 * 2 ** 30, work_b: 120 * 2 ** 30, warn_gb: 20, stop_gb: 10, low: true,
+        disk_gate: {on: true, why: "剩余不足"}, dirs: [], projects: {}, reclaimable: [{u: "projects/old"}]}});
+    ext.status.disk_gate = ext.work_disk.disk_gate;
+    S.hosts.push(ext);
+    const C = accCtx(S, ADMIN_ME, "#/ext/ext-4090"); run(C, "ACC.at.me = 1");
+    const extEd = page(C, "#/ext/ext-4090");
+    has(extEd, '<section class="card dz">', "编辑态外部机抽屉应有独立危险区");
+    run(C, 'extAct("delask")');
+    has(el(C, "drwp").innerHTML, 'data-ext="delgo"', "点击删除应弹出 popConfirm 确认删除");
+    // P1-5：本地工作盘徽标在 .v 中（不被窄屏隐藏），workDiskBlock 有复制按钮
+    const hp = page(C, "#/host/ext-4090");
+    const wdb = run(C, '(() => { const h = D.hosts.find(x => x.id === "ext-4090"); return workDiskBlock(h.work_disk, h); })()');
+    has(wdb, 'data-copy="labmon worker clean ext-4090"', "workDiskBlock 清理命令旁应有复制按钮");
+    const wdRes = run(C, 'resCard(D.hosts.find(x => x.id === "ext-4090"))');
+    has(wdRes, '<span class="badge b-bad">已暂停放新任务</span></span><div class="spk"><span class="sm mut">持久保存</span></div>', "本地工作盘告警徽标应位于 .v 数值列而非隐藏的 .spk");
+    // P1-6：总览算力池副标题说人话，共有池待放清单显示项目标题
+    const SP = JSON.parse(JSON.stringify(OV));
+    SP.pool = {pools: [{id: "p1", label: "共有池", host_id: "pool:p1", exclusive: true, online: 1, total: 1, free_gpus: 1, gpus: 2, running: 1, queued: 0, placed: 1, pending: 1, members: ["*"], hosts: []}],
+      lists: {l1: {pool: "p1", project: "proj-a", root: "/r", jobs: "j.txt", head: "h1", n: 2, since: NOW - 60, why: "等待落机"}}};
+    const CP = ovCtx(SP, RR);
+    const homeP = page(CP, "#/");
+    has(homeP, "按人公平份额自动挑机", "总览算力池副标题应说人话");
+    const poolP = page(CP, "#/pool");
+    has(poolP, SP.projects[0].title, "共有池待放清单应显示项目标题");
+    // P1-8（已由 #357 项目抽屉「可用算力」取代）：项目抽屉上半区「可用算力」包含模式切换与借用机只读区
+    const CA = accCtx(JSON.parse(JSON.stringify(OV)), ADMIN_ME, "#/p/proj-b/manage");
+    const dCs = drw(CA, "#/p/proj-b/manage");
+    has(dCs, '<div class="cs-box" id="csbox-proj-b">', "项目抽屉应包含可用算力配置区");
+    has(dCs, "自动关联的借用主机（只读）", "项目抽屉应包含借用机只读展示区");
+    // P2-10：总览超 5 条告警默认折叠可展开；storage.js 归属 select 补紧凑样式；project.js 归属表单包入 .aform
+    const SAL = JSON.parse(JSON.stringify(OV));
+    SAL.projects[0].alert_msgs = ["告警1", "告警2", "告警3", "告警4", "告警5", "告警6", "告警7"];
+    const CAL = ovCtx(SAL, RR);
+    const hFold = page(CAL, "#/");
+    has(hFold, 'class="al-extra" hidden', "超 5 条告警默认应折叠");
+    has(hFold, 'data-alexp aria-expanded="false"');
+    run(CAL, "AL_EXP = true; render(false)");
+    const hOpen = el(CAL, "view").innerHTML;
+    has(hOpen, 'data-alexp aria-expanded="true"');
+    has(hOpen, "收起告警");
+    // storage.js select 样式与 project.js 归属表单 .aform
+    const dOwn = run(A, 'diskOwner("ME")');
+    if (dOwn.includes("data-dkown")) has(dOwn, 'class="ain sm-sel" data-dkown');
+    page(A, "#/p/proj-a/manage"); run(A, 'pjAct("owner", "proj-a")');
+    has(el(A, "drwp").innerHTML, '<div class="aform acc-pop-form"><label>归属给谁<select class="ain" data-owner', "归属表单应包入 .aform");
+    // 总览时间线 GPU/CPU 分车道紧凑密度：单行高 15px、同主机行零间隙
+    const OT = ovCtx(clone(OV), RR); page(OT, "#/");
+    run(OT, `D.occ["srv-a"].push({p: "proj-a", n: "cpu_job", lane: "CPU", t0: ${NOW - 1800}, t1: ${NOW + 1800}, g: [], st: "run"}); drawTimeline()`);
+    const tlH = Number((el(OT, "tlbox").innerHTML.match(/<svg[^>]*height="([^"]+)"/) || [])[1]);
+    ok(run(OT, "OCC_CARD_LAY.base") === 15 && tlH > 0 && tlH < 120, `总览时间线应紧凑：base=${run(OT, "OCC_CARD_LAY.base")}, svgH=${tlH}`);
+    // 账号表单 data-pop-field 的 change 事件：文本框失焦不触发重绘，radio 仅更新草稿不重绘
+    const AT = accCtx(OV, ADMIN_ME, "#/me/tokens"); run(AT, "ACC.at.me = 1");
+    page(AT, "#/me/tokens"); run(AT, 'accAct("open-tok")');
+    run(AT, "RN = 0; ORIG_R = render; render = (...a) => { RN++; return ORIG_R(...a); }");
+    fire(AT, "change", {type: "text", value: "新名称", dataset: {popField: "tokn"}, classList: {contains: () => false}});
+    const rText = run(AT, "RN");
+    fire(AT, "change", {type: "radio", value: "admin", dataset: {popField: "toks"}, classList: {contains: () => false}});
+    const rRadio = run(AT, "RN"), toks = run(AT, "POP.draft.toks");
+    run(AT, "render = ORIG_R");
+    ok(rText === 0 && rRadio === 0 && toks === "admin", `data-pop-field change 不应重建表单且应更新 radio 草稿：rText=${rText}, rRadio=${rRadio}, toks=${toks}`);
+  });
+  t("overview", "#257 多主机（8 台+）：总览时间线隐藏空闲卡与按池筛选、主机表按池分组折叠与 >=4 卡紧凑列、侧边栏 >6 台按池二级折叠", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const base = JSON.parse(JSON.stringify(OV.hosts[0]));
+    const mkGpu = (i, used) => ({i, uuid: `GPU-${i}`, name: "GPU-X", used, total: 24576, util: used > 1000 ? 60 : 0});
+    const mkHost = (id, label, poolId, poolLabel, nGpu, up = true, err = null) => {
+      const h = JSON.parse(JSON.stringify(base));
+      h.id = id; h.label = label; h.pool_id = poolId || null; h.pool_label = poolLabel || null;
+      h.worker_up = up; h.error = err;
+      h.status.info.gpus = Array.from({length: nGpu}, (_, i) => mkGpu(i, i === 0 && id === "srv-p1" ? 12000 : 100));
+      h.busy = h.status.info.gpus.map(g => ({i: g.i, now: g.util, m10: g.util, h1: g.util, cov: 3600}));
+      h.status.running = []; h.status.waiting = []; h.status.external = [];
+      return h;
+    };
+    // 构造 8 台主机：alpha 池 4 台（含 1 台 4 卡主机 srv-p1、1 台有告警的 srv-p4），beta 池 3 台，未入池 1 台
+    S.hosts = [
+      mkHost("srv-p1", "节点 P1", "alpha", "Alpha 池", 4, true),
+      mkHost("srv-p2", "节点 P2", "alpha", "Alpha 池", 2, true),
+      mkHost("srv-p3", "节点 P3", "alpha", "Alpha 池", 2, true),
+      mkHost("srv-p4", "节点 P4", "alpha", "Alpha 池", 2, false, "ssh timeout"),
+      mkHost("srv-b1", "节点 B1", "beta", "Beta 池", 2, true),
+      mkHost("srv-b2", "节点 B2", "beta", "Beta 池", 2, true),
+      mkHost("srv-b3", "节点 B3", "beta", "Beta 池", 2, true),
+      mkHost("srv-u1", "独立节点 U1", null, null, 2, true),
+    ];
+    // 仅 srv-p1 的卡 0 与 srv-b1 的卡 0 有任务占用，其余 16 张卡在当前窗口空闲（总计 18 张卡 > 12）
+    S.occ = {
+      "srv-p1": [{p: "proj-a", n: "job_alpha", st: "run", g: [0], t0: NOW - 1800, t1: NOW + 3600}],
+      "srv-b1": [{p: "proj-b", n: "job_beta", st: "plan", g: [0], t0: NOW + 600, t1: NOW + 4200}],
+    };
+    const C = mkCtx(ovSrc, S, {hash: "#/", filename: "overview.js"});
+    const homeHtml = el(C, "view").innerHTML;
+    clean(homeHtml, "#257 多主机总览");
+
+    // 1. 总览主机表：按算力池分组头（带在线/卡数汇总）+ >=4 卡主机紧凑 2 列微条
+    has(homeHtml, 'data-pfold="tbl:alpha"', "alpha 池分组头");
+    has(homeHtml, "在线 3/4 台 · 10 卡", "alpha 池汇总");
+    has(homeHtml, 'data-pfold="tbl:beta"', "beta 池分组头");
+    has(homeHtml, 'class="gpu-grid"', "4 卡主机应使用 2 列紧凑网格");
+    has(homeHtml, 'class="gpu-mini"', "4 卡主机微条");
+    // 点击折叠 alpha 池
+    clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
+    const foldedHtml = el(C, "view").innerHTML;
+    has(foldedHtml, "（已折叠）", "折叠后池头提示");
+    ok(!foldedHtml.includes('data-go="#/host/srv-p1"'), "折叠后 alpha 池主机行应隐藏");
+    has(foldedHtml, 'data-go="#/host/srv-b1"', "未折叠的 beta 池主机行仍在");
+    // 再次点击展开
+    clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
+    has(el(C, "view").innerHTML, 'data-go="#/host/srv-p1"', "再次点击应重新展开");
+
+    // 2. 总览任务时间线：> 12 行默认隐藏空闲卡（16 张空闲卡）+ 按算力池筛选
+    const ctl1 = el(C, "tlctl").innerHTML, tl1 = el(C, "tlbox").innerHTML;
+    has(ctl1, "已隐藏 16 张空闲卡，点此展开", "默认隐藏空闲卡提示");
+    has(ctl1, 'data-tlpool="alpha"', "按池筛选按钮 alpha");
+    has(ctl1, 'data-tlpool="beta"', "按池筛选按钮 beta");
+    has(tl1, "srv-p1 卡 0", "活跃卡保留");
+    has(tl1, "srv-b1 卡 0", "活跃卡保留");
+    ok(!tl1.includes("srv-p2 卡 0"), "空闲卡已隐藏");
+    // 点击展开空闲卡 -> 18 行全部显示，且高度 > 400 触发双刻度轴
+    clickOn(C, "[data-tlidle]", {});
+    const ctl2 = el(C, "tlctl").innerHTML, tl2 = el(C, "tlbox").innerHTML;
+    has(ctl2, "隐藏空闲卡（16 张）", "展开后切换为隐藏按钮");
+    has(tl2, "srv-p2 卡 0", "展开后显示空闲卡");
+    // 切回隐藏并按 beta 池筛选（beta 池仅 6 张卡 <= 12，不再触发隐藏空闲卡开关，只显示 beta 主机）
+    clickOn(C, "[data-tlidle]", {});
+    clickOn(C, "[data-tlpool]", {tlpool: "beta"});
+    const tlBeta = el(C, "tlbox").innerHTML;
+    has(tlBeta, "srv-b1 卡 0", "beta 池主机保留");
+    ok(!tlBeta.includes("srv-p1 卡 0"), "筛选 beta 池后不显示 alpha 主机");
+
+    // 3. 侧边栏：主机数 > 6 台时按算力池二级折叠（默认收起、保留池内告警红点、选中池内主机自动展开）
+    const side1 = el(C, "side").innerHTML;
+    clean(side1, "#257 侧边栏");
+    has(side1, 'class="npool fold" data-pfold="side:alpha"', "alpha 池在侧边栏默认收起");
+    has(side1, 'class="ct bad">1</span>', "收起时保留 alpha 池告警红点");
+    has(side1, 'href="#/host/srv-u1"', "未入池主机直接列出");
+    // 点击展开 alpha 池
+    clickOn(C, "[data-pfold]", {pfold: "side:alpha"});
+    has(el(C, "side").innerHTML, 'class="npool" data-pfold="side:alpha"', "点击后侧边栏 alpha 池展开");
+    // 导航到 beta 池主机时，即使未手动展开，beta 池自动展开
+    page(C, "#/host/srv-b2");
+    has(el(C, "side").innerHTML, 'class="npool" data-pfold="side:beta"', "当前路由在 beta 池主机时自动展开 beta 池");
+
+    // 4. 恶意池名转义
+    const SE = JSON.parse(JSON.stringify(S));
+    SE.hosts[0].pool_label = "池" + BAD;
+    const CE = mkCtx(ovSrc, SE, {hash: "#/", filename: "overview.js"});
+    clean(el(CE, "view").innerHTML, "#257 恶意池名总览");
+    clean(el(CE, "side").innerHTML, "#257 恶意池名侧栏");
+    clean(el(CE, "tlctl").innerHTML, "#257 恶意池名时间线筛选");
+  });
+  t("overview", "#367 全站分段条定宽 .bar-fill（无 gap/无 0% 细线/多段无溢出）与主机页实测条/记账竖标分离", () => {
+    // 1. 唯一实现与 CSS 规范：segBar 在 common.js 只定义一次；.bar 与 .meter 去掉 gap: 2px，使用 .bar-fill 定宽 + inset 1px 分隔
+    const ovDefs = defs(ovSrc, "segBar"), pgDefs = defs(pgSrc, "segBar");
+    ok(ovDefs.length === 1 && pgDefs.length === 1 && ovDefs[0] === pgDefs[0], "segBar 应只在 common.js 定义一次并内联进两页");
+    ok(!/\.bar\s*\{[^}]*gap:\s*2px/.test(ovHtml), "overview.html .bar 不应再有 gap: 2px");
+    ok(!/\.meter\s*\{[^}]*gap:\s*2px/.test(pgHtml), "page.html .meter 不应再有 gap: 2px");
+    has(ovHtml, ".bar-fill {", "overview.html 应定义 .bar-fill");
+    has(ovHtml, ".bar > b.acct-mark", "overview.html 应定义记账竖标 .bar > b.acct-mark");
+    has(pgHtml, ".meter .bar-fill", "page.html 应定义 .meter .bar-fill");
+
+    // 2. segBar 单元契约：过滤 w <= 0 与非有限值、0% 不渲染 .bar-fill / <i>、总宽严格等于 Math.min(100, sumW)%、35 段总宽封顶不溢出
+    const emptyBar = run(O, `segBar([{w: 0, bg: "red"}, {w: -5, bg: "blue"}, {w: NaN, bg: "green"}], {cls: "bar thin"})`);
+    ok(!emptyBar.includes("bar-fill") && !emptyBar.includes("<i"), "全空/0% 段不应渲染 .bar-fill 或 <i>");
+    const exactBar = run(O, `segBar([{w: 12.5, bg: "#111"}, {w: 0, bg: "#222"}, {w: 25.5, bg: "#333"}], {cls: "bar big"})`);
+    has(exactBar, '<span class="bar-fill" style="width:38%">', "总宽应严格等于有效段之和 38%");
+    has(exactBar, "flex:12.5 1 0", "子段应按 flex 权重分配而非 width:%");
+    has(exactBar, "flex:25.5 1 0", "有效第二段应按 flex 权重分配");
+    has(exactBar, "background-color:#111", "子段应只设 background-color，避免 background 简写覆盖 .ovr/.hatch/.resv 条纹背景图");
+    ok(!exactBar.includes(";background:"), "子段不应使用 background 简写覆盖 background-image");
+    ok((exactBar.match(/<i\b/g) || []).length === 2, "0% 空段应被过滤");
+    const manyBar = run(O, `segBar(Array.from({length: 35}, (_, i) => ({w: 1, bg: "#444"})), {cls: "bar big"})`);
+    has(manyBar, '<span class="bar-fill" style="width:35%">', "35 段各 1% 的总宽应严格为 35%，不因 gap/min-width 撑宽");
+    const capBar = run(O, `segBar([{w: 70, bg: "#111"}, {w: 60, bg: "#222"}], {cls: "bar big"})`);
+    has(capBar, '<span class="bar-fill" style="width:100%">', "段宽之和超过 100% 时 .bar-fill 总宽应封顶 100%");
+
+    // 3. 主机页实测条与记账预留分离（方案 A）：
+    // 构造合成快照：
+    //   - GPU 0：48 GiB，两项目同名任务（alpha/run1 实测 10 GiB、记账 26 GiB；beta/run1 实测 2 GiB、记账 2 GiB）+ 外部 0.5 GiB；
+    //     总实测 12.5 GiB（26.04%），记账 28.5 GiB（59.375%）
+    //   - 内存：100 GiB，任务实测 15 GiB、记账 35 GiB（预留 20 GiB）；先测大页缓存场景（anon=20, used=50 → acctRam=40 <= used=50，不应画 acct-mark）；
+    //     再测低页缓存场景（anon=25, used=30 → acctRam=45 > used=30，应在 45% 画 acct-mark）
+    //   - CPU：16 核，任务实测 2 核、记账 6 核（预留 4 核），cpu_used=2 核（其他进程 0 核应过滤），记账位置 6/16=37.5%
+    const OV367 = structuredClone(OV);
+    const h = OV367.hosts.find(x => x.id === "srv-a");
+    h.status.info.gpus = [{i: 0, uuid: "GPU-367-0", name: "RTX 4090", used: 12800, total: 49152, util: 50}];
+    h.status.gpu_procs = [
+      {hpid: 9001, pid: 1001, mb: 10240, uuid: "GPU-367-0", comm: "python", owner: "job", project: "alpha", job: "same_name"},
+      {hpid: 9002, pid: 1002, mb: 2048, uuid: "GPU-367-0", comm: "python", owner: "job", project: "beta", job: "same_name"},
+    ];
+    h.status.running = [
+      {project: "alpha", name: "same_name", root: "/r/a", queue: "q", src: "worker", t0: NOW - 120, pid: 1001, gpus: ["GPU-367-0"],
+        use: {vram: 10240, vram_peak: 10240, ram: 15, ram_peak: 15, cores: 2.0, nproc: 1},
+        acct: {vram: 26624, ram: 35, cpu: 6.0}, est: {vram: 26, ram: 35, cpus: 6, src: "历史峰值", ram_src: "历史峰值", cpu_src: "清单提示"}},
+      {project: "beta", name: "same_name", root: "/r/b", queue: "q", src: "worker", t0: NOW - 120, pid: 1002, gpus: ["GPU-367-0"],
+        use: {vram: 2048, vram_peak: 2048, ram: 0, ram_peak: 0, cores: 0, nproc: 1},
+        acct: {vram: 2048, ram: 0, cpu: 0}, est: null},
+    ];
+    h.status.external = [];
+    h.status.info.mem = {used: 50, anon: 20, limit: 100, src: "cgroup"};
+    h.status.info.cpu_used = 2.0;
+    h.status.info.cpu_quota = 16;
+    h.status.storage = {local: {}};
+    const O367 = ovCtx(OV367, RR);
+    const hh = page(O367, "#/host/srv-a");
+    clean(hh, "#367 host page high cache");
+
+    // 资源卡图例更新：用竖标标记账位置，不再写「淡色：记账预留、单格临时」
+    has(hh, "竖标：记账位置（含预留）", "主机页图例应改为说明记账竖标");
+    ok(!hh.includes("淡色：记账预留"), "主机页图例不应再写淡色记账预留");
+
+    // GPU 行：无 resv 淡色段；alpha 只算 10 GiB、beta 只算 2 GiB（项目名校验生效，不串算）；存在 acct-mark 在 59.375%
+    const gpuRes = run(O367, `gpuSegs(D.hosts.find(x => x.id === "srv-a"), D.hosts.find(x => x.id === "srv-a").status.info.gpus[0])`);
+    ok(!gpuRes.segs.some(s => s.cls === "resv"), "GPU 实测条不应串联 resv 记账预留段");
+    const gpuSum = gpuRes.segs.reduce((a, s) => a + s.w, 0);
+    ok(Math.abs(gpuSum - 100 * 12800 / 49152) < 0.05, `GPU 实测段总宽应精确等于实际占用占比，实际 ${gpuSum}`);
+    has(gpuRes.mark, 'class="acct-mark"', "GPU 存在记账预留时应渲染 acct-mark 竖标");
+    has(gpuRes.mark, `left:${100 * (12800 + 16384) / 49152}%`, "GPU 记账竖标应定位在 (used + resv) / total");
+    has(gpuRes.mark, "same_name：记账还没占上的", "GPU 记账竖标悬停应含任务预留明细");
+
+    // 内存行（大页缓存 anon=20, used=50, resv=20 → 放行口径 40 <= 实际 50）：不叠加页缓存，且 acctPct <= sumW 不画 acct-mark
+    const memHigh = run(O367, `memSegs(D.hosts.find(x => x.id === "srv-a"))`);
+    ok(!memHigh.segs.some(s => s.cls === "resv"), "内存实测条不应串联 resv 记账预留段");
+    const memHighSum = memHigh.segs.reduce((a, s) => a + s.w, 0);
+    ok(Math.abs(memHighSum - 50) < 0.05, `内存实测段总宽应精确等于 used/limit=50%，实际 ${memHighSum}`);
+    ok(memHigh.mark === "", "内存放行口径 (anon+resv=40) 未超过实际 used(50) 时不应画 acct-mark");
+
+    // 内存行（低页缓存 anon=25, used=30, resv=20 → 放行口径 45 > 实际 30）：在 45% 画 acct-mark（绝不是 used+resv=50%）
+    run(O367, `D.hosts.find(x => x.id === "srv-a").status.info.mem = {used: 30, anon: 25, limit: 100, src: "cgroup"};`);
+    const memLow = run(O367, `memSegs(D.hosts.find(x => x.id === "srv-a"))`);
+    has(memLow.mark, 'class="acct-mark" style="left:45%"', "内存记账竖标应按放行口径 anon+resv=45% 定位（不叠加页缓存）");
+    has(memLow.mark, "不含页缓存", "内存记账竖标提示应说明不含页缓存");
+
+    // CPU 行：过滤 0 核“其他进程”空段，且在 37.5% 画 acct-mark
+    const hhLow = page(O367, "#/host/srv-a");
+    clean(hhLow, "#367 host page low cache");
+    ok(!hhLow.includes("其他进程 0"), "CPU 行应过滤 0 核其他进程空段");
+    has(hhLow, 'class="acct-mark" style="left:37.5%"', "CPU 记账竖标应定位在 (2+4)/16 = 37.5%");
+    has(hhLow, "same_name：记账还没占上的 4.0 核", "CPU 记账竖标悬停应含预留核数明细");
+
+    // 4. 全站其他分段条（fbar / useBar / tallyBar / page.html .meter）均使用 .bar-fill
+    const fleetHtml = page(O, "#/fleet/srv/srv-b");
+    has(fleetHtml, 'class="bar-fill"', "组内服务器抽屉 fbar 应走 .bar-fill");
+    const projHtml = page(O, "#/p/alpha");
+    clean(projHtml, "#367 project overview");
+    const P367 = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    run(P367, `EV = ${JSON.stringify(EVN)}; render();`);
+    const pgOut = el(P367, "app").innerHTML;
+    clean(pgOut, "#367 page.html");
+    has(pgOut, '<div class="meter"', "项目页应渲染 .meter");
+    has(pgOut, 'class="bar-fill"', "项目页 .meter 应走 .bar-fill");
+
+    // 5. 恶意字符串在记账竖标 tip 中转义
+    const OVE367 = structuredClone(OV367);
+    OVE367.hosts.find(x => x.id === "srv-a").status.running[0].name = "job" + BAD;
+    const OE367 = ovCtx(OVE367, RRE);
+    clean(page(OE367, "#/host/srv-a"), "#367 evil job name in acct-mark");
+  });
+};

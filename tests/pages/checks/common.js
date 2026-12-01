@@ -1,0 +1,265 @@
+// 脚本语法、common.js 唯一实现、postJSON / 断连重试与通用交互检查。
+"use strict";
+
+module.exports = function register(ctx) {
+  const {vm, W, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, PJ, RR, EVN, mkCtx, run, fire, ovCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
+
+  /* ---------- 语法：与 node --check 同一件事（vm.Script 只编译不执行） ---------- */
+  t("syntax", "overview.html 的脚本能编译", () => new vm.Script(ovSrc, {filename: "overview.js"}));
+  t("syntax", "page.html 的脚本能编译", () => new vm.Script(pgSrc, {filename: "page.js"}));
+  t("syntax", "渲染出的页面各只有一个 <script>（数据里的 </script> 已转义）", () => {
+    ok((ovHtml.match(/<script/g) || []).length === 1 && (pgHtml.match(/<script/g) || []).length === 1);
+  });
+  t("syntax", "总览五格指标的样式还在（k5 最后一格跨两列）", () => ok(/\.kpis\.k5 > :last-child \{ grid-column: span 2; \}/.test(ovHtml)));
+  t("overview", "Safari 点按钮、勾选框不挪焦点：common.js 的点击处理先让输入框失焦，点完当场重画（#129、#131）", () => {
+    // 项目配置：焦点在表单的输入框里点下移、保存，抽屉不经整页渲染就重画
+    const C = ovCtx(OV, RR, "#/p/proj-a/manage"); let f;
+    drw(C, "#/p/proj-a/manage"); run(C, `CFE = Object.create(null); cfgInput({dataset: {cf: "title", p: "proj-a"}, value: "Alpha 2"}, "input"); render(false)`);
+    focusText(C, `dataset: {cf: "title", p: "proj-a"},`); clickOn(C, "[data-cfb]", {cfb: "down:0", p: "proj-a"});
+    ok(run(C, "BL === 1 && document.activeElement === document.body && PENDING === false"), "点上移下移后焦点还在输入框里、重画被挡住");
+    f = run(C, 'document.getElementById("drwp").innerHTML'); ok(f.indexOf('value="消融 B"') < f.indexOf('value="E1 主实验"'), "下移后抽屉没重画");
+    run(C, `fetch = () => new Promise(() => {})`);
+    focusText(C, `dataset: {cf: "title", p: "proj-a"},`); clickOn(C, "[data-cfb]", {cfb: "save", p: "proj-a"});
+    ok(run(C, "BL === 1 && PENDING === false"), "保存后焦点还在输入框里、重画被挡住");
+    has(run(C, 'document.getElementById("drwp").innerHTML'), "正在保存…", "保存时抽屉没重画");
+    // 暂停的弹窗：焦点在到期的输入框里点「暂停」，弹窗当场换成「正在保存…」
+    run(C, `CFE = Object.create(null); location.hash = "#/"; render(true); schedAct("p", "proj-a"); whenTap({wq: "clr"}); render(false)`); has(el(C, "view").innerHTML, `id="schp"`, "暂停弹窗");
+    focusText(C, `id: "schp",`); clickOn(C, "[data-sch]", {sch: "pgo", p: "proj-a"});
+    ok(run(C, "BL === 1 && PENDING === false"), "点暂停的确认后焦点还在输入框里、重画被挡住"); has(el(C, "view").innerHTML, "正在保存…", "点确认后弹窗没重画");
+    // 勾选框（保活守护的开关）：点它的 click 先于 change，change 里的 render(false) 不被挡
+    run(C, `POP = null; location.hash = "#/fleet/guard"; render(true)`);
+    focusText(C, `id: "gdidle",`);
+    const cb = {dataset: {gd: "srv-d"}, type: "checkbox", checked: true, closest(q) { return /input/.test(q) ? this : null; }};
+    fire(C, "click", cb); ok(run(C, "BL === 1"), "点勾选框没让输入框失焦"); fire(C, "change", cb); ok(run(C, "PENDING === false"), "勾选框的 change 重画被挡住");
+    // 点的就是能打字的控件（焦点所在的那个、另一个输入框、指向输入框的 label）：不动，浏览器自己给焦点
+    focusText(C); fire(C, "click", run(C, "document.activeElement")); ok(run(C, "BL === 0"), "点输入框自己也失焦了");
+    fire(C, "click", {type: "number", closest(q) { return /input/.test(q) ? this : null; }}); ok(run(C, "BL === 0"), "点另一个输入框时先失焦了");
+    const lab = {type: "", closest(q) { return q === "label" ? lab : null; }, control: {type: "date", closest(q) { return /input/.test(q) ? this : null; }}};
+    fire(C, "click", lab); ok(run(C, "BL === 0"), "点时刻控件的 label 时先失焦了");
+    lab.control = {type: "checkbox", closest(q) { return /input/.test(q) ? this : null; }};
+    fire(C, "click", lab); ok(run(C, "BL === 1"), "点勾选框的 label 没让输入框失焦");
+    run(C, "document.activeElement = document.body");
+  });
+  /* ---------- 第 4 批：两页的平行实现收进 common.js（源码上只定义一次且两页同一行；行为上各一条） ---------- */
+  // name 在 src 里的顶层定义行（function / const / let）；common.js 内联进两页，所以两页里的定义行必须一样且只有一行
+  t("common", "悬停提示的外壳只在 common.js：showTip / hideTip / flashTip / tipCheck / tipBind，两页不再各自定义，tipGuards、TOUCH、TIPEL 已删", () => {
+    for (const n of ["placeTip", "showTip", "hideTip", "flashTip", "tipCheck", "tipBind", "TIP", "TIPS", "clipNames"]) once(n);
+    for (const [src, what] of [[ovSrc, "工作台"], [pgSrc, "项目页"]]) {
+      ok(!/tipGuards|\bTIPEL\b|\bTOUCH\b|\btipT\b/.test(src), what + " 还有旧外壳的名字");
+      ok((src.match(/addEventListener\("mousemove"/g) || []).length === 1, what + " mousemove 绑了不止一次");
+      ok((src.match(/addEventListener\("mouseout"/g) || []).length === 1, what + " mouseout 绑了不止一次");
+    }
+    // 行为：显示记下元素，元素不在页面上了 tipCheck 收起；flashTip 也显示
+    const r = run(O, `(() => { const el = {isConnected: true}; showTip({clientX: 10, clientY: 10}, "文字", el); const a = [TIP.style.display, TIP.textContent, TIPS.el === el];
+      tipCheck(); a.push(TIP.style.display); el.isConnected = false; tipCheck(); a.push(TIP.style.display, TIPS.el);
+      flashTip({clientX: 10, clientY: 10}, "闪", null); a.push(TIP.style.display); hideTip(); a.push(TIP.style.display); return a; })()`);
+    ok(JSON.stringify(r) === JSON.stringify(["block", "文字", true, "block", "none", null, "block", "none"]), JSON.stringify(r));
+    ok(run(P, 'showTip({clientX: 1, clientY: 1}, "p"); TIP.style.display') === "block");
+  });
+  t("common", "租期：「一天内到期」只由 leaseSoon 判，带配色的只由 leaseHtml 出；页面上别处不再算 lease_end - now", () => {
+    ok(!/lease_end\s*-\s*(now|D\.generated)\b/.test(ovSrc), "还有自己算租期剩余的：" + (/.{0,60}lease_end\s*-\s*(now|D\.generated).{0,40}/.exec(ovSrc) || [])[0]);
+    ok((ovSrc.match(/< 86400/g) || []).length === 1, "「< 86400」出现在 leaseSoon 之外");
+    const tinted = ovSrc.split("\n").filter(l => /lease/i.test(l) && l.includes("color:var(--bad)"));
+    ok(tinted.length === 1 && tinted[0].startsWith("const leaseHtml"), "租期的红色配色不只在 leaseHtml：\n" + tinted.map(l => l.slice(0, 120)).join("\n"));
+    const r = run(O, `[leaseSoon(D.generated + 3600), leaseSoon(D.generated + 3 * 86400), leaseSoon(D.generated - 5), leaseSoon(null), leaseSoon(undefined),
+      leaseHtml(D.generated + 3600), leaseHtml(D.generated + 3 * 86400, "租期"), leaseHtml(D.generated - 5, "租期"), leaseRem(D.generated + 3600), leaseText({lease_end: null}), leaseLeft(D.generated + 7)]`);
+    ok(r[0] === true && r[1] === false && r[2] === true && r[3] === false && r[4] === false, "leaseSoon：" + JSON.stringify(r.slice(0, 5)));
+    ok(r[5] === `剩 <b style="color:var(--bad)">${run(O, "dur(3600)")}</b>`, r[5]);
+    ok(r[6] === `租期剩 <b style="">${run(O, "dur(3 * 86400)")}</b>`, r[6]);
+    ok(r[7] === `<b style="color:var(--bad)">租期已过</b>` && r[8] === `剩 ${run(O, "dur(3600)")}` && r[9] === "" && r[10] === 7, JSON.stringify(r.slice(7)));
+    // 总览 KPI、主机表、组内指标与卡片都经 leaseHtml
+    const h = page(O, "#/"); has(h, `<div class="k">最早到期的租期</div><div class="v">${run(O, "leaseHtml(D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0].lease_end)")}</div>`, "KPI");
+    has(h, run(O, 'leaseHtml(D.hosts[0].lease_end, "租期")'), "主机表");
+    const f = page(O, "#/fleet"); ok(f.includes("租期剩 <b"), "组内卡片的租期不经 leaseHtml");
+    ok(/(下一个到期|最早到期)<\/span><b style="">(剩 <b style="[^"]*">[^<]+<\/b> · |<b style="color:var\(--bad\)">已过<\/b> · |—)/.test(f), "组内指标「下一个到期」不经 leaseHtml");
+  });
+  t("common", "主机名只有三种：短名 hostShort（表格的主机列、时间线、KPI 的注）、全名 h.label、组内 fName；表格里借来的主机写「借 EVA」", () => {
+    once("hostShort");
+    // srv-a 的任务、等待、已跑完与临时指令都挂到借来的 srv-b 上：主机列该写「借 OWNER」
+    const r = run(O, `(() => { const [a, b] = D.hosts; const jb = {...a.status.running[0], h: b}; const ws = a.status.waiting.map(w => ({...w, h: b}));
+      return [jobsTable([jb], true), waitingTable(ws, true), doneTable([{...a.done[0], h: b}], true), rankTip(ws[1], ws), ovrTable([{...a.status.overrides[0], h: b}], true)]; })()`);
+    has(r[0], `>${run(O, "hostShort(D.hosts[1])")}</a>`, "jobsTable 主机列"); ok(!r[0].includes(">srv-b</a>"), "jobsTable 还写 id");
+    has(r[1], `<td class="nw">借 OWNER</td>`, "waitingTable 主机列"); has(r[2], `<td class="nw">借 OWNER</td>`, "doneTable 主机列"); has(r[3], "借 OWNER 上在等的", "rankTip");
+    has(r[4], `<td class="nw">借 OWNER</td>`, "ovrTable 主机列");
+    has(page(O, "#/"), `${run(O, "esc(hostShort(D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0]))")} · `, "KPI 的注");
+  });
+  t("common", "车道名只有 common.js 的 laneName(车道, 主机表)：几台主机时加主机短名、后面接清单名（laneLabel）；工作台的车道标签取快照里 projects[].lanes 的 label", () => {
+    once("laneName"); once("laneLabel");
+    ok(!/\blname\b/.test(ovSrc) && !/const laneName = l =>/.test(pgSrc), "旧的 lname / 单参数 laneName 还在");
+    ok(!/\blaneName\((?![^)]*D\.hosts\))/.test(pgSrc.replace(/^const laneName = .*$/m, "")), "项目页有没带主机表的 laneName 调用：" + (/laneName\([^)]*\)/.exec(pgSrc.replace(/^const laneName = .*$/m, "")) || [])[0]);
+    ok(run(O, 'laneName({host: "srv-b", label: "车道 1"}, D.hosts)') === "借 OWNER 车道 1");
+    ok(run(O, 'laneName({host: "srv-a", label: "车道 1"}, D.hosts)') === "srv-a 车道 1");
+    ok(run(O, 'laneName({host: "srv-a", label: "车道 1"}, [D.hosts[0]])') === "车道 1", "只有一台主机还加了前缀");
+    ok(run(O, 'laneName({host: "没有的", label: "车道 9"}, D.hosts)') === "没有的 车道 9", "主机表里没有的按 id");
+    // 车道名后面接清单名（清单文件名去掉扩展名，#47）；没有清单路径的（对不上快照的、自动发现还没读到的）只写 label
+    ok(run(O, 'laneName({host: "srv-a", label: "车道 2 训练", queue: "jobs/a6000.txt"}, D.hosts)') === "srv-a 车道 2 训练 · a6000");
+    ok(run(O, 'laneLabel({host: "srv-a", label: "车道 2", queue: "q.v2.txt"})') === "车道 2 · q.v2", "laneLabel 不带主机、只去最后一个扩展名");
+    // 任务卡头部「推演里排不上」的提示：车道按快照的 label 加清单名写（proj-b 在 srv-a 的车道 2）
+    const h = page(O, "#/"); has(h, "srv-a 车道 2 · b：推演到 7 天后还没轮到", "stuck 文字");
+    has(page(O, "#/host/srv-a"), "车道 2 · b：推演到 7 天后还没轮到", "主机页只有一台：不加主机名");
+    ok(run(P, "D.lanes.map(l => laneName(l, D.hosts) === (D.hosts.length > 1 ? hostShort(D.hosts.find(h => h.id === l.host) || {id: l.host}) + ' ' : '') + laneLabel(l)).every(Boolean)"));
+    has(app(P), run(P, "esc(laneName(D.lanes[0], D.hosts))"), "项目页车道名");
+  });
+  t("common", "本机存的设置只有 common.js 的 mkStore；两页的键名不变（labmon:… 与 labmon:<标题>…），sessionStorage 与 localStorage 分开", () => {
+    once("mkStore");
+    for (const [src, what] of [[ovSrc, "工作台"], [pgSrc, "项目页"]]) ok(!/(localStorage|sessionStorage)\.(getItem|setItem)\(/.test(src), what + " 还直接读写 Storage");
+    ok(!/\bstore\.(l?get|l?set)\b/.test(pgSrc), "项目页还有旧的 store.*");
+    const a = run(O, '(() => { const s = mkStore("t:"); s.set("k", [1]); return [localStorage.getItem("t:k"), s.get("k")[0], s.get("z", 9)]; })()');
+    ok(JSON.stringify(a) === '["[1]",1,9]', JSON.stringify(a));
+    run(O, 'ST.set("fold", {home: true})'); ok(O.localStorage.getItem("labmon:fold") === '{"home":true}', "工作台的键名变了");
+    run(P, 'LS.set("filter", "all"); SS.set("scroll", 5)');
+    const key = run(P, "KEY"); ok(key === "labmon:" + PJ.title, key);
+    ok(P.localStorage.getItem(key + "filter") === '"all"' && P.localStorage.getItem(key + "scroll") == null, "项目页 localStorage 的键名或分工变了");
+    ok(P.sessionStorage.getItem(key + "scroll") === "5" && P.sessionStorage.getItem(key + "filter") == null, "项目页 sessionStorage 的键名或分工变了");
+    ok(run(P, 'SS.get("scroll", 0)') === 5 && run(P, 'LS.get("nope", 7)') === 7);
+  });
+
+  ta("overview", "权重胶囊（#143、#280）：连点不锁按钮并 350ms 防抖合并、立即联动应得份额、不强制整页 collect、旧回包不覆盖新值、失败优雅回滚、支持内联输入自定义权重", async () => {
+    const O = ovCtx(OV, RR);
+    run(O, `SF = []; REQS = []; WTM = new Map(); WID = 0;
+      setTimeout = (f, ms) => { if (ms === W_DEBOUNCE_MS) { const id = ++WID; WTM.set(id, f); return id; } return 0; };
+      clearTimeout = id => { WTM.delete(id); };
+      fetch = (u, o) => {
+        const body = o?.body ? JSON.parse(o.body) : null;
+        SF.push([u, body]);
+        return new Promise(res => REQS.push({u, body, res}));
+      };`);
+    const wVal = () => run(O, `swVal(D.sched.projects.find(p => p.id === "proj-a"))`);
+    const due = id => run(O, `(/\\/ (\\d+)%/.exec(shareBar(D.sched.projects.find(p => p.id === "${id}"))) || [])[1]`);
+    const drain = () => new Promise(r => setImmediate(r));
+    // 1) 连点 + 三次（1 -> 1.5 -> 2 -> 3）：不锁按钮、份额立即联动（3 ÷ (3+2) = 60%），防抖只保留最后一次
+    run(O, `schedAct("wu", "proj-a"); schedAct("wu", "proj-a"); schedAct("wu", "proj-a")`);
+    ok(wVal() === 3, "连点 3 次应立即乐观更新到 3：" + wVal());
+    ok(due("proj-a") === "60" && due("proj-b") === "40", `份额未即时联动：a=${due("proj-a")}% b=${due("proj-b")}%`);
+    ok(run(O, "SF.length") === 0 && run(O, "WTM.size") === 1, "防抖合并后应只剩 1 个待发定时");
+    // 防抖触发：只发一次 weight=3
+    run(O, `[...WTM.values()].forEach(f => f()); WTM.clear()`);
+    ok(run(O, "JSON.stringify(SF)") === JSON.stringify([["sched/weight", {project: "proj-a", weight: 3}]]), "防抖后应只发最后目标值：" + run(O, "JSON.stringify(SF)"));
+    // 2) 请求在途期间继续点 + 到 4：按钮不锁、乐观值立即变成 4；此时旧请求(3)失败回包绝不覆盖新值(4)
+    run(O, `schedAct("wu", "proj-a")`);
+    ok(wVal() === 4, "在途期间继续点击应立即升到 4：" + wVal());
+    run(O, `REQS.shift().res({ok: false, json: () => Promise.resolve({error: "旧请求超时"})})`);
+    await drain();
+    ok(wVal() === 4 && run(O, "SMSG") === null, "旧请求失败回包覆盖了新值或提示");
+    // 防抖触发发 weight=4 并成功：不触发 collectNow(true)
+    run(O, `[...WTM.values()].forEach(f => f()); WTM.clear()`);
+    run(O, `REQS.shift().res({ok: true, json: () => Promise.resolve({msg: "把 proj-a 的调度权重改成 4：worker 约 1 分钟内生效"})})`);
+    await drain();
+    ok(!run(O, "SF.some(x => x[0].startsWith('collect'))"), "写回成功后不应强制调用 collectNow(true)");
+    ok(wVal() === 4 && /改成 4/.test(run(O, "SMSG")), "成功回执异常：" + run(O, "SMSG"));
+    // 3) 再点 + 到 5 但后端失败：优雅回滚到上一次已确认权重 4，份额同步回滚
+    run(O, `schedAct("wu", "proj-a"); [...WTM.values()].forEach(f => f()); WTM.clear()`);
+    run(O, `REQS.shift().res({ok: false, json: () => Promise.resolve({error: "写不了"})})`);
+    await drain();
+    ok(wVal() === 4 && /改权重没成：写不了/.test(run(O, "SMSG")), "失败未回滚到上一次确认值 4：" + wVal() + " / " + run(O, "SMSG"));
+    ok(due("proj-a") === "67", "回滚后应得份额应恢复 4 ÷ 6 ≈ 67%：" + due("proj-a"));
+    // 4) 快照同步到 4 后 swCur 自动清理 SWB
+    run(O, `D.sched.projects.find(p => p.id === "proj-a").w = 4`);
+    ok(wVal() === 4 && !run(O, 'SWB.has("proj-a")'), "快照确认后应自动收掉 SWB");
+    // 5) 内联输入自定义权重：点击数值渲染输入框、Esc 取消、非法值拦截、合法值生效
+    run(O, `schedAct("we", "proj-a")`);
+    has(run(O, `schedW(D.sched.projects.find(p => p.id === "proj-a"))`), 'data-win="proj-a"', "点击权重数值应出现内联输入框");
+    run(O, `schedWCancel()`);
+    ok(run(O, "WED") === null && wVal() === 4, "Esc 取消应退出编辑且不改值");
+    run(O, `schedAct("we", "proj-a"); schedWCommit("proj-a", "0")`);
+    ok(wVal() === 4 && /0 到 1000/.test(run(O, "SMSG")), "非法权重 0 应拦截并提示");
+    run(O, `schedAct("we", "proj-a"); schedWCommit("proj-a", "×2.5")`);
+    ok(wVal() === 2.5, "内联输入 2.5 应立即乐观生效：" + wVal());
+    run(O, `[...WTM.values()].forEach(f => f()); WTM.clear()`);
+    ok(run(O, "SF.at(-1)[1].weight") === 2.5, "内联输入防抖后应提交 2.5");
+  });
+
+  t("overview", "写请求经 postJSON：带 JSON 类型与 JSON 请求体，看板只认 application/json 的 POST（#158）；原来没带类型的立即采集（两页）、续租预备、探测也经它", () => {
+    const O2 = ovCtx(OV, RR), P2 = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    const spy = `SF = []; fetch = (u, o) => { SF.push([u, o.method, o.headers?.["Content-Type"], o.body]); return new Promise(() => {}); };`;
+    run(O2, spy + `collectNow(); collectNow(true); renewAct("reserve", "srv-a"); probeNow("srv-a")`);
+    run(P2, spy + `collectNow()`);
+    const got = C => run(C, "JSON.stringify(SF)");
+    ok(got(O2) === JSON.stringify([["collect", "POST", "application/json", "{}"], ["collect?fresh=1", "POST", "application/json", "{}"],
+      ["renew/srv-a/reserve", "POST", "application/json", "{}"], ["fleet/probe/srv-a", "POST", "application/json", "{}"]]), "工作台：" + got(O2));
+    ok(got(P2) === JSON.stringify([["collect", "POST", "application/json", "{}"]]), "项目页：" + got(P2));
+  });
+
+  // 看板服务重启的那几秒（#177）：fetch 抛 TypeError（Safari「Load failed」）。页面上不露原始报错，说人话；
+  // 定时取数只在顶栏标连不上、提早再试，连上自动恢复；立即采集与读数据自动重试；会改状态的写请求只发一次、提示再点
+  const NETFAIL = `fetch = (u, o) => { SF.push(u); return Promise.reject(new TypeError("Load failed")); }`;
+  const NETTIMERS = `T = []; setTimeout = (f, ms) => { T.push(ms); if (ms < 15000 && !NOT) Promise.resolve().then(f); return 0; }; NOT = false;`;
+  ta("overview", "立即探测读响应体时断开，提示等待页面刷新；收到响应后不重发", async () => {
+    const O = ovCtx(OV, RR);
+    run(O, `N = 0; ${NETTIMERS}
+      fetch = () => {
+        if (++N === 1) return Promise.reject(new TypeError("Load failed"));
+        return Promise.resolve({ok: true, json: async () => D.fleet});
+      };`);
+    await run(O, 'probeNow("srv-a")');
+    ok(run(O, 'N === 2 && !PERR["srv-a"] && !PROBING'), "收响应前断开后没有自动恢复");
+    run(O, `N = 0; R = 0; fetch = u => {
+      if (u === "overview.json") { R++; return Promise.resolve({ok: true, json: async () => D}); }
+      N++; return Promise.resolve({ok: true, json: async () => { throw new TypeError("Load failed"); }});
+    };`);
+    await run(O, 'probeNow("srv-a")');
+    ok(run(O, 'N === 1 && R === 1 && PERR["srv-a"] === "探测失败：" + netText("write")'), "读响应体断开后没有刷新概览，重发了探测或露出原始错误");
+    run(O, `N = 0; fetch = () => { N++; return Promise.resolve({ok: false, status: 409, json: async () => ({error: "回到内网再操作"})}); };`);
+    await run(O, 'probeNow("srv-a")');
+    ok(run(O, 'N === 1 && PERR["srv-a"] === "探测失败：回到内网再操作"'), "HTTP 拒绝应直接显示服务端原因");
+  });
+  ta("overview", "看板服务连不上（#177）：顶栏一句人话、提早重试、连上恢复；立即采集与读数自动重试；会改状态的写请求不重发", async () => {
+    const O = ovCtx(OV, RR);
+    run(O, `SF = []; NOT = true; ${NETTIMERS.replace("NOT = false;", "")} ${NETFAIL}`);
+    await run(O, "poll()");
+    const off = run(O, "OFFLINE");
+    ok(off === run(O, 'netText("poll")') && !/Load failed/.test(off), "定时取数连不上：" + off);
+    run(O, "render(true)"); const top = el(O, "top").innerHTML;
+    has(top, run(O, 'netText("poll")'), "顶栏"); ok(!/Load failed/.test(top), "顶栏露了浏览器的原始报错");
+    ok(run(O, "T.some(ms => ms < 15000)"), "连不上时没有提早再取：" + run(O, "JSON.stringify(T)"));
+    run(O, `fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
+    await run(O, "poll()"); ok(run(O, "OFFLINE") === null, "连上了还标着连不上");
+    // 立即采集：连不上两次后连上，自动重试到成
+    run(O, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
+    await run(O, "collectNow()");
+    ok(run(O, "SF.filter(u => u === 'collect').length") === 3 && run(O, "OFFLINE") === null && !run(O, "BUSY"), "立即采集没自动重试到成：" + run(O, "JSON.stringify([SF, OFFLINE])"));
+    // 一直连不上：重试完说一句，不露原始报错
+    run(O, `SF = []; ${NETFAIL}`); await run(O, "collectNow()");
+    ok(run(O, "SF.length") === run(O, "NET_WAIT.length") + 1, "立即采集重试次数：" + run(O, "SF.length"));
+    ok(run(O, "OFFLINE") === "立即采集失败：" + run(O, 'netText("gave")'), "重试完的说法：" + run(O, "OFFLINE"));
+    // 读数据（记录）：连不上一次后连上
+    run(O, `SF = []; N = 0; fetch = u => { SF.push(u); return ++N <= 1 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: () => Promise.resolve({rows: [], more: false})}); }`);
+    await run(O, `loadRecs("host=srv-a")`); ok(run(O, "SF.length") === 2 && !run(O, 'RECS["host=srv-a"].err'), "读记录没自动重试：" + run(O, "JSON.stringify(RECS)"));
+    // 会改状态的写请求：只发一次，说法是 netText("write")
+    const W = run(O, 'netText("write")');
+    run(O, `SF = []; POP = null; ${NETFAIL}`);
+    await run(O, `schedAct("wu", "proj-a")`);
+    await new Promise(r => setImmediate(r));
+    ok(run(O, "SF.filter(u => u.startsWith('sched/')).length") === 1, "改权重连不上时重发了：" + run(O, "JSON.stringify(SF)"));
+    ok(run(O, "SMSG") === "改权重没成：" + W, "改权重的提示：" + run(O, "SMSG"));
+    await run(O, `renewAct("reserve", "srv-a")`);
+    ok(run(O, "SF.filter(u => u.startsWith('renew/')).length") === 1, "预备续租连不上时重发了");
+    ok(run(O, 'RERR["srv-a"]') === W, "预备续租的提示：" + run(O, 'RERR["srv-a"]'));
+    let err = null; try { await run(O, `regPost("rm", {items: []})`); } catch (e) { err = e; }
+    ok(err && err.message === W && run(O, "SF.filter(u => u.startsWith('reg/')).length") === 1, "移除登记连不上时重发了或说法不对");
+    err = null; try { await run(O, `fleetPost("renew", {})`); } catch (e) { err = e; }
+    ok(err && err.message === W && run(O, "SF.filter(u => u.startsWith('fleet/op/')).length") === 1, "平台操作连不上时重发了或说法不对");
+  });
+  ta("project", "项目页：看板服务连不上（#177）时顶栏一句人话、提早重试、连上恢复；立即采集自动重试", async () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    run(P, `SF = []; NOT = true; ${NETTIMERS.replace("NOT = false;", "")} ${NETFAIL}`);
+    await run(P, "poll()");
+    ok(run(P, "OFFLINE") === run(P, 'netText("poll")'), "项目页定时取数连不上：" + run(P, "OFFLINE"));
+    run(P, "render()"); const app = P.document.getElementById("app").innerHTML;
+    has(app, run(P, 'netText("poll")'), "项目页顶栏"); ok(!/Load failed/.test(app), "项目页露了浏览器的原始报错");
+    ok(run(P, "T.some(ms => ms < 15000)"), "项目页连不上时没有提早再取");
+    run(P, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed"))
+      : Promise.resolve({ok: true, json: () => Promise.resolve(u === "collect" ? JSON.parse(JSON.stringify(D)) : {})}); }`);
+    await run(P, "collectNow()");
+    ok(run(P, "SF.filter(u => u === 'collect').length") === 3 && run(P, "OFFLINE") === null, "项目页立即采集没自动重试到成：" + run(P, "JSON.stringify([SF, OFFLINE])"));
+  });
+  ta("project", "项目页打开时 events.json 连不上（#177，Codex 审查 #179）：不等重试，先用页面里的快照画出来；取不到的事件交给下一轮定时取数补", async () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});      // 桩里的 setTimeout 不触发：要是等重试，loadEvents 永远不回来
+    run(P, `SF = []; ${NETFAIL}; DONE = false; loadEvents().then(() => { DONE = true; })`);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    ok(run(P, "DONE"), "events.json 连不上时 loadEvents 在等重试，首次渲染被挡住");
+    run(P, `SF = []; EVJ = ${JSON.stringify(JSON.stringify(EVN))}; fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(u.startsWith("events") ? JSON.parse(EVJ) : JSON.parse(JSON.stringify(D)))}); }`);
+    await run(P, "poll()");
+    ok(run(P, "SF.includes('events.json')") && run(P, "EVOK"), "快照没变时下一轮没补取事件：" + run(P, "JSON.stringify(SF)"));
+  });
+};

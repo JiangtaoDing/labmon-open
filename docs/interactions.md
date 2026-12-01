@@ -176,7 +176,7 @@
 - 告警会唤醒谁：`labmon wait` 收告警与全局快照的 `wake`（`waits.wait_check`），只叫醒相关项目的会话吗（按主机、按项目定向）。
 - 会不会误报：任务之间的空档（上一个跑完、下一个还没占卡、worker 还没拉起保活）、worker 刚重启、本机刚回到内网时会不会报；要连续多久才报。
 - 会不会重复：同一件事几个项目各报一遍、工作台总览列好几遍、条件来回跳时反复报。
-- 页面测试：`tests/pages/snapshots.py` 补字段与分支，`tests/pages/check.js` 补断言。
+- 页面测试：`tests/pages/snapshots.py` 补字段与分支，`tests/pages/checks/` 对应页面模块补断言（入口 `tests/pages/check.js`）。
 
 相关代码：`collect.build`（告警）、`overview.py`、`records.log_events`、`waits.wait_check`、`common.js`。
 

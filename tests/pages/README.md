@@ -3,7 +3,7 @@
 改了页面时怎么测，规则见 [AGENTS.md「怎么测」](../../AGENTS.md#怎么测)；这里写具体做法。
 
 - `tests.test_pages` 会渲染工作台、项目页与登录页、编译脚本，再在 node 的 DOM 桩（`dom.js`）里逐个路由渲染并断言（不漏 NaN/undefined、恶意字符串都转义、各处回归）。
-  快照在 `snapshots.py`，加了字段或页面分支就补进去，断言在 `check.js`。部署脚本的冒烟检查 `smoke.js` 与它共用 `dom.js` 的 `leak`。
+  快照在 `snapshots.py`，加了字段或页面分支就补进去，断言按页面/主题分在 `checks/`（统一入口 `check.js`）。部署脚本的冒烟检查 `smoke.js` 与它共用 `dom.js` 的 `leak`。
 
 ## 离线预览
 
