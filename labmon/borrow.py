@@ -52,7 +52,9 @@ DONE_KEEP_S = 86400              # 还了以后这么久内，wait 还报“已�
 IDLE_S = 1800                    # 借来的主机上没有 labmon 任务在跑、也没有在等的连着这么久，给 labmon wait 一条 borrow_idle（只给会话，#43）
 RESERVE_HALF_S = 86400           # 给对方留的量：样本按时间衰减加权的半衰期
 RESERVE_Q, RESERVE_X = 0.95, 1.15   # 取加权 95 分位再乘这么多（同 Kubernetes VPA recommender 的做法）
-RESERVE_MIN = {"vram": 2.0, "ram": 4.0, "cpu": 1.0}   # 下限：显存 GiB、内存 GiB、CPU 核（VS Code、小实验起步就要这些）
+RESERVE_MIN = {"vram": 2.0, "ram": 4.0, "cpu": 2.0}   # 下限：显存 GiB、内存 GiB、CPU 核（VS Code、小实验起步就要这些）
+RESERVE_ACTIVE_MIN = {"vram": 0.05, "ram": 0.5, "cpu": 0.1}   # 活跃轻用样本底噪门槛：过滤纯 0 空转点，避免稀释 95 分位
+BACK_NOTIFY_COOL_S = 4 * 3600    # 对方来用/快撞上限推送与事件按原因类别的冷却窗口（秒，新借用重置）
 BUMP_X, BUMP_MAX = 1.2, 3.0      # 借用中对方被挤到一次，这次借用的预留乘 BUMP_X，最多 BUMP_MAX 倍
 
 
@@ -284,7 +286,8 @@ def reserve_for(sid: str, t: float | None = None, bump: float = 1.0) -> dict:
     """给对方留的量：组内探测近 7 天里对方空着或轻用（sh）时的样本、对方的实际用量（除保活；内存取不算页缓存的 ma，保活按整棵进程树的 PSS 扣，
     与 worker 比的 other.ram 同口径），
     按时间衰减加权（半衰期 RESERVE_HALF_S）
-    取 RESERVE_Q 分位 ×RESERVE_X，不低于 RESERVE_MIN，再乘 bump。只取轻用时的：借卡只在对方空着或轻用时借，留的是轻用的余量；
+    取活跃轻用样本（过滤低于 RESERVE_ACTIVE_MIN 的纯 0/底噪空转点，无活跃样本时回落全量）的 RESERVE_Q 分位 ×RESERVE_X，不低于 RESERVE_MIN，再乘 bump。
+    只取轻用时的：借卡只在对方空着或轻用时借，留的是轻用的余量；
     对方回来跑大实验就是超出预留，由 worker 不放新任务。借用中的样本不算（带 bw 的）。
     显存是整台合计，worker 按“对方的卡”留（现在都是单卡）。返回 {vram, ram, cpu, peak: 这些样本里的最大值, n: 样本数, bump}。按小时缓存。"""
     t = time.time() if t is None else t
@@ -294,8 +297,9 @@ def reserve_for(sid: str, t: float | None = None, bump: float = 1.0) -> dict:
                 if r.get("t", 0) >= t - 7 * 86400 and (r.get("sh") or r.get("st") in ("idle", "keepalive")) and not r.get("bw")]
         rec, peak = {}, {}
         for k, f in (("vram", lambda r: r["vr"] / 1024 if r.get("vr") is not None else None), ("ram", lambda r: r.get("ma")), ("cpu", lambda r: r.get("cr"))):
-            xs = [(f(r), 0.5 ** ((t - r["t"]) / RESERVE_HALF_S)) for r in rows if f(r) is not None]
-            rec[k] = max(RESERVE_MIN[k], _wq(xs, RESERVE_Q) * RESERVE_X)
+            xs = [(v, 0.5 ** ((t - r["t"]) / RESERVE_HALF_S)) for r in rows if (v := f(r)) is not None]
+            active = [(v, w) for v, w in xs if v > RESERVE_ACTIVE_MIN[k]]
+            rec[k] = max(RESERVE_MIN[k], _wq(active or xs, RESERVE_Q) * RESERVE_X)
             peak[k] = round(max((v for v, _ in xs), default=0.0), 1)
         for k in [k for k in _REC if k[0] == sid]:
             del _REC[k]
@@ -587,6 +591,28 @@ def _say(st: dict, key: str, kind: str, hid: str, who: str | None, msg: str, evs
     msgs.append(msg)
 
 
+def _back_has_gpu(back_kinds: list[str] | None, back: list[str], swap: bool) -> bool:
+    """判断对方超出预留是否涉及 GPU 进程/显存超线：优先读 worker 写的结构化 guest.back_kinds，旧 worker 未带时按文案兼容识别。"""
+    if swap:
+        return bool(back)
+    if back_kinds is not None:
+        return "gpu" in back_kinds
+    return any(str(x).startswith("卡 ") or "显存" in str(x) or "GPU" in str(x) for x in back)
+
+
+def _say_cool(st: dict, cat: str, t: float, kind: str, hid: str, who: str | None, msg: str, evs: list, msgs: list, *, push: bool = True) -> None:
+    """按原因类别（gpu / tight / cpu_ram）+ BACK_NOTIFY_COOL_S 冷却窗口去重：
+    冷却窗内不再重复记录或推送；push=False 时仅记事件、不向用户推送（纯 CPU/内存波动静默处理）。"""
+    nat = st.setdefault("notify_at", {})
+    last = nat.get(cat)
+    if last is not None and t - last < BACK_NOTIFY_COOL_S:
+        return
+    nat[cat] = round(t)
+    evs.append({"kind": kind, "host": hid, "who": who, "msg": msg})
+    if push:
+        msgs.append(msg)
+
+
 def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish, ovr=_ovr) -> tuple[list[str], list[dict]]:
     """每轮全局采集后调用：补齐指令、到点提醒、对方在用时提醒、要还且跑完了就归还；给借来的主机填 e["borrow"]。
     返回 (要弹的通知, wake 条目 [{key, msg, projects}]，projects 为 None 是各项目都报)。"""
@@ -609,11 +635,12 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
         g = ws.get("guest") or {}                    # worker 量的对方用量、超出预留的几项、内核杀了对方进程的时刻
         back = g.get("back") or ([f"PID {p.get('hpid')}（{p.get('comm') or 'labmon 之外'}）" for p in ws.get("gpu_procs") or [] if p.get("owner") == "other"]
                                  if swap else [])    # 换给自己的没有 guest 指令：别人的 GPU 进程就算
+        back_kinds = g.get("back_kinds")
         tight = g.get("tight")                       # 快撞上限：不停正在跑的，提醒用户线下和对方商量
         if ws:
-            st["last"] = {"late": late, "back": back, "tight": tight}
+            st["last"] = {"late": late, "back": back, "back_kinds": back_kinds, "tight": tight}
         else:                                        # 这一轮没拿到 worker 状态（读这台失败、状态读不出、worker 不在）：沿用上次的，
-            late, back, tight = ((st.get("last") or {}).get(k) for k in ("late", "back", "tight"))   # 免得 borrow_cut、borrow_back 消失再出现、labmon wait 重复叫醒
+            late, back, back_kinds, tight = ((st.get("last") or {}).get(k) for k in ("late", "back", "back_kinds", "tight"))   # 免得 borrow_cut、borrow_back 消失再出现、labmon wait 重复叫醒
             late, back = late or [], back or []      # worker 不在时项目探针那边车道没有 held，沿用的 late 不会报出 borrow_cut
         who, name, msgs = b.get("holder") or "原使用人", e.get("label", hid), []
         say = lambda key, kind, msg: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs)   # noqa: E731
@@ -638,6 +665,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
             st["away_back"] = {"t": aw["end"], "msg": f"{who} 说好 {fmt_time(aw['until'])} 前不用，现在回来了（{aw.get('why') or '在用'}）：{hid} 恢复按预留借卡，超出的部分不再放新任务"}
             if back:                                 # 同一件事只提醒一次（下面的“用得比预留多”不再另说）
                 st["back"] = round(t)
+                st.setdefault("notify_at", {})["gpu" if _back_has_gpu(back_kinds, back, swap) else "cpu_ram"] = round(t)
             say(f"away:{aw['end']}", "borrow_back", f"{name} 上 {who} 说好 {fmt_time(aw['until'])} 前不用，现在回来了（{aw.get('why') or '在用'}）："
                 "恢复按预留借卡，超出的部分不再放新任务，" + ("正在跑的照常跑完" if run else "现在没有任务在跑") + f"；和 {who} 商量要不要现在还")
         away_on = bool(b.get("away") and t < b["away"])   # 说好不用还有效：新出现的对方 GPU 进程连着两轮才算回来（worker），一轮的不提醒
@@ -656,17 +684,25 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
             if run and t >= cut + OVER_S:
                 say(f"over:{round(cut)}", "borrow_due", f"{name} 已超过约定时间 {(t - cut) / 3600:.0f} 小时，{_jobs(run)} 还在跑；"
                     + (f"跑完再换回给 {who}" if swap else "要马上还就在看板上点「现在停」"))
-        if back and not st.get("back") and not away_on:
-            st["back"] = round(t)
-            say(f"back:{round(t)}", "borrow_back", f"{name} 上" + (f"有了别人的 GPU 进程（{'、'.join(back[:3])}）：不再放新任务，" if swap else
+        if back and not away_on:
+            if not st.get("back"):
+                st["back"] = round(t)
+            has_gpu = _back_has_gpu(back_kinds, back, swap)
+            cat = "gpu" if has_gpu else "cpu_ram"
+            _say_cool(st, cat, t, "borrow_back", hid, b.get("holder"), f"{name} 上" + (
+                f"有了别人的 GPU 进程（{'、'.join(back[:3])}）：不再放新任务，" if swap else
                 f" {who} 用得比预留多（{'；'.join(back[:3])}）：这部分不再放新任务，") + (
-                "正在跑的照常跑完" if run else "可以还了") + ("" if swap else f"；和 {who} 商量要不要现在还"))
+                "正在跑的照常跑完" if run else "可以还了") + ("" if swap else f"；和 {who} 商量要不要现在还"),
+                evs, msgs, push=has_gpu)
         elif ws and not back:
             st["back"] = None
-        if tight and not st.get("tight"):
-            st["tight"] = round(t)
-            say(f"tight:{round(t)}", "borrow_back", f"{name} 快撞上限（{tight}）：正在跑的{(' ' + _jobs(run)) if run else ''}照常跑完、不放新任务；"
-                + f"要不要停由你和 {who} 商量，要停就在看板上点「现在停」")
+        if tight:
+            if not st.get("tight"):
+                st["tight"] = round(t)
+            _say_cool(st, "tight", t, "borrow_back", hid, b.get("holder"),
+                      f"{name} 快撞上限（{tight}）：正在跑的{(' ' + _jobs(run)) if run else ''}照常跑完、不放新任务；"
+                      + f"要不要停由你和 {who} 商量，要停就在看板上点「现在停」",
+                      evs, msgs, push=True)
         elif ws and not tight:
             st["tight"] = None
         seen = st.get("seen") or 0                   # 对方被挤到：我们的任务被 OOM 挤掉、内核杀了 labmon 之外的进程。这次借用的预留调高
@@ -730,7 +766,8 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
     def merge(cur):                                  # 只并本轮改的几项：命令行、页面可能同时在改 returning（要还、撤销）
         for hid, st in sts.items():
             c = cur.setdefault(hid, {})
-            c.update(warned=st.get("warned", [])[-20:], back=st.get("back"), tight=st.get("tight"), last=st.get("last"), idle=st.get("idle"), **{k: st[k] for k in ("bump", "seen", "away_back") if st.get(k)})
+            c.update(warned=st.get("warned", [])[-20:], back=st.get("back"), tight=st.get("tight"), last=st.get("last"), idle=st.get("idle"),
+                     **{k: st[k] for k in ("bump", "seen", "away_back", "notify_at") if st.get(k)})
             if st.get("done"):
                 c.update(returning=None, done=st["done"])
             elif st.get("returning") and not c.get("returning") and st["returning"] > (c.get("kept") or 0):   # 本轮中途撤销了的不写回

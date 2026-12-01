@@ -2605,6 +2605,76 @@ class GuestTest(UnitBase):
         self.assertIn("内存：对方用 4.2 GiB，预留 4", self.w.guest_block())
         self.assertIn("容器内存（不算页缓存）61 / 64 GiB", self.w.tight)
 
+    def test_guest_cpu_hysteresis_and_headroom_protection(self):
+        """#331：CPU 退让补齐滞回上限（guest_cpu_hi）+ 连续多轮防抖（GUEST_CPU_HOT）+ 整机余量保护：
+        1) 对方未占 GPU 且整机 CPU 充裕、对方非重载时：即使轻度超出滞回上限，也不触发 over["cpu"] 整机退让，仅由 cpu_room() 扣减对方实际 CPU，GPU 任务照常放行；
+        2) 对方单方 CPU 重载（>= 40% 配额）或对方已占 GPU 时：超滞回连续两轮触发整机退让；
+        3) 整机 CPU 紧张（>= 80% 配额或限流）时：硬底线首轮即触发整机退让；
+        4) write_status 输出 guest.back_kinds 结构化类别字段。"""
+        t = time.time()
+        gpus = self.cards(40000)
+        self.guest(dict(self.KEEP, vram=2.0, ram=4.0, cpu=2.0))
+        self.assertAlmostEqual(self.m.guest_cpu_hi(2.0), 2.5)
+        self.assertAlmostEqual(self.m.guest_cpu_hi(4.0), 4.8)
+        self.w.info["cpu_quota"] = 16.0
+        self.w.info["mem"] = {"limit": 64.0, "used": 10.0, "anon": 6.0}
+
+        # 1. 对方未占 GPU 且整机 CPU 充裕（16 核）：对方用 2.4 核（滞回带内）与 3.5 核（超滞回但 < 40% 重载且整机 < 80%），不触发整机退让
+        for i, c in enumerate((2.1, 2.4, 3.5, 3.5, 3.5)):
+            self.w.other = {"vram": {}, "ram": 2.0, "cpu": c, "ka": {}, "gid": {}, "ka_cpu": 0.0}
+            self.w.cpu_n = 2
+            self.w.guest_scan(t + 10 * i)
+            self.assertEqual((self.w.back, self.w.back_last, self.w.guest_block()), ({}, {}, None))
+        # cpu_room 照常扣减对方实测 3.5 核，GPU 任务可正常通过 place 放行
+        self.assertAlmostEqual(self.w.cpu_room(), 16.0 - 3.5)
+        r = self.req(key="slot:1", project="a1", name="g1", ngpu=1, vram=8.0, est_min=10)
+        cards, why, _ = self.m.place(self.w.as_job(r), self.w.snapshot({}, gpus), t + 50)
+        self.assertEqual([c["uuid"] for c in cards], ["GPU-a"])
+        self.assertIsNone(why)
+
+        # 2. 对方 CPU 重载（7.0 / 16 = 43.75% >= 40%）：连续两轮超滞回触发整机退让
+        self.w.other["cpu"] = 7.0
+        self.w.guest_scan(t + 60)
+        self.assertEqual((self.w.back, self.w.cpu_hot), ({}, 1))
+        self.w.guest_scan(t + 70)
+        self.assertIn("cpu", self.w.back)
+        self.assertIn("CPU：对方用 7.0 核，预留 2", self.w.guest_block())
+        # write_status 写入结构化 back_kinds
+        self.w.write_status([], [], {}, self.m.POLICY, {}, t + 70)
+        st = json.loads(Path(self.w.p.status).read_text())
+        self.assertEqual(st["guest"]["back_kinds"], ["cpu"])
+        # 回落至 <= 2.0 核：清零并进入冷却，满 GUEST_QUIET_S 后恢复
+        self.w.other["cpu"] = 1.5
+        self.w.guest_scan(t + 80)
+        self.assertEqual((self.w.back, self.w.cpu_hot), ({}, 0))
+        self.w.guest_scan(t + 70 + self.m.GUEST_QUIET_S)
+        self.assertEqual((self.w.back, self.w.back_last, self.w.guest_block()), ({}, {}, None))
+
+        # 3. 整机 CPU 紧张（cpu_used = 13.5 / 16 = 84.4% >= 80%）：对方仅 2.2 核（超基线 2.0 但在滞回带内），首轮硬底线即触发
+        self.w.info["cpu_used"] = 13.5
+        self.w.other = {"vram": {}, "ram": 2.0, "cpu": 2.2, "ka": {}, "gid": {}, "ka_cpu": 0.0}
+        self.w.guest_scan(t + 1000)
+        self.assertIn("cpu", self.w.back)
+        self.assertIn("CPU：对方用 2.2 核，预留 2", self.w.guest_block())
+        # 清理状态
+        self.w.info["cpu_used"] = 2.0
+        self.w.other["cpu"] = 1.0
+        self.w.guest_scan(t + 1010)
+        self.w.guest_scan(t + 1000 + self.m.GUEST_QUIET_S)
+        self.assertIsNone(self.w.guest_block())
+
+        # 4. 对方占 GPU（1.0 GiB < 预留 2.0 GiB，不触发卡显存超线）且 CPU 贴线 2.3 核不触发，超滞回 2.8 核连续两轮触发
+        self.w.other = {"vram": {"GPU-a": 1024.0}, "ram": 2.0, "cpu": 2.3, "ka": {}, "gid": {"GPU-a": {9001}}, "ka_cpu": 0.0}
+        self.w.guest_scan(t + 2000)
+        self.w.guest_scan(t + 2010)
+        self.assertEqual((self.w.back, self.w.cpu_hot), ({}, 0))
+        self.w.other["cpu"] = 2.8
+        self.w.guest_scan(t + 2020)
+        self.assertEqual((self.w.back, self.w.cpu_hot), ({}, 1))
+        self.w.guest_scan(t + 2030)
+        self.assertIn("cpu", self.w.back)
+        self.assertIn("CPU：对方用 2.8 核，预留 2", self.w.guest_block())
+
     def test_cpu_room_ext_keepalive(self):
         """ka.sh 停不了的保活占的核（other.ka_cpu，#37）另从 cpu_room 扣：不和预留取 max（混在对方用量里时会被预留吃掉），
         不看 labmon 之外连着几轮（cpu_n）；借来时对方空着（不预先留）也扣。"""

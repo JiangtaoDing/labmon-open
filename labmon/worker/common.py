@@ -160,6 +160,21 @@ GUEST_RAM_HYST_MIN = 0.5 # 借来的主机：对方内存超出预留判定的�
 GUEST_RAM_HYST_FRAC = 0.1  # 借来的主机：对方内存超出预留判定的相对滞回比例（相对 keep["ram"]）
 
 
+GUEST_CPU_HOT = 2        # 借来的主机：对方 CPU 连着几轮超出滞回上限才算超出预留（与 GUEST_RAM_HOT 对称，挡住刚停保活等单轮尖峰）
+
+
+GUEST_CPU_HYST_MIN = 0.5 # 借来的主机：对方 CPU 超出预留判定的最小滞回缓冲（核）
+
+
+GUEST_CPU_HYST_FRAC = 0.2  # 借来的主机：对方 CPU 超出预留判定的相对滞回比例（相对 keep["cpu"]）
+
+
+GUEST_CPU_HEAVY_FRAC = 0.4  # 借来的主机：对方未占 GPU 时，单方 CPU 占容器记账上限达到此比例视为重载、触发整机退让
+
+
+GUEST_CPU_TIGHT_FRAC = 0.8  # 借来的主机：整机 CPU 已用占容器记账上限达到此比例（或容器 CPU 限流）视为整机紧张、触发整机退让
+
+
 TIGHT_FREE_MB = 1024     # 借来的主机：对方超出预留、某卡空闲显存不到这么多时算快撞上限（提醒，不停正在跑的）
 
 

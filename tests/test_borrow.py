@@ -107,7 +107,7 @@ class BorrowTest(Base):
         self.assertEqual((s["borrow_until"], s["borrow_for"]), (K.fmt_time(until, year=True), ["a1", "demo-b"]))
         cut = K.parse_time(s["borrow_until"])
         self.assertIn(("add", "guest", SID, "a1,demo-b", None), self.calls)
-        self.assertEqual(self.keeps, [{"vram": 2.0, "ram": 4.0, "cpu": 1.0, "hold": False}])  # 没有历史：下限；对方空着时借的不预先留
+        self.assertEqual(self.keeps, [{"vram": 2.0, "ram": 4.0, "cpu": 2.0, "hold": False}])  # 没有历史：下限；对方空着时借的不预先留
         self.assertIn("借来时对方空着，不预先留", msg)
 
         self.assertIn(("add", "deadline", SID, "borrow", round(cut)), self.calls)
@@ -298,6 +298,25 @@ class BorrowTest(Base):
         k = B.reserve_for(SID, t)
         self.assertEqual((k["ram"], k["peak"]["ram"]), (B.RESERVE_MIN["ram"], 0.0))
 
+    def test_reserve_filters_idle_zeros_and_cold_start(self):
+        """#331：区分活跃轻用样本与纯 0 空转样本，避免大量空转点稀释 95 分位拉回下限；长借样本不足时回落至提升后的 CPU 下限 2.0 核。"""
+        t = time.time()
+        f = self.d / "state" / "overview" / "fleet" / "series" / f"{SID}.jsonl"
+        f.parent.mkdir(parents=True)
+        # 200 条纯 0 空转样本 + 10 条活跃轻用样本（占比不到 5%，旧实现加权 95 分位会被空转稀释到 0 并拉死在下限）
+        rows = [{"t": t - i * 600, "st": "keepalive", "sh": True, "vr": 0, "ma": 0.2, "cr": 0.02} for i in range(200)]
+        rows += [{"t": t - i * 600 - 300, "st": "idle", "sh": True, "vr": 4096, "ma": 7.0, "cr": 2.6} for i in range(10)]
+        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        B._REC.clear()
+        k = B.reserve_for(SID, t)
+        self.assertEqual((k["vram"], k["ram"], k["cpu"], k["n"]), (4.6, 8.0, 3.0, 210))
+        self.assertEqual(k["peak"], {"vram": 4.0, "ram": 7.0, "cpu": 2.6})
+        # 长借导致近 7 天非借用样本极少（仅 1 条纯空转）：回落至下限（CPU 至少 2.0 核）
+        f.write_text(json.dumps({"t": t - 600, "st": "idle", "sh": True, "vr": 0, "ma": 0.1, "cr": 0.0}) + "\n")
+        B._REC.clear()
+        k2 = B.reserve_for(SID, t)
+        self.assertEqual((k2["vram"], k2["ram"], k2["cpu"]), (2.0, 4.0, 2.0))
+
     def test_begin_as_op_shows_progress(self):
         """看板上的借来用在后台跑（fleetops.run_borrow）：每步写进 op.json；开始与完成只记借用那一条，不另记平台操作。"""
         from labmon import fleetops as FO
@@ -381,7 +400,7 @@ class BorrowTest(Base):
             running=[running_job(n, "a1", pid=pid, hold=n.startswith("hold")) for n, pid in running],
             guest={"back": list(back), "hit": hit}, voided=list(voided), overrides=overrides or [], info={"gpus": [{"name": "A6000"}] * 4}))
 
-    KEEP = {"vram": 2.0, "ram": 4.0, "cpu": 1.0, "hold": False}
+    KEEP = {"vram": 2.0, "ram": 4.0, "cpu": 2.0, "hold": False}
 
     def test_idle_borrowed_host_wakes_session(self):
         # #43（维护者 2026-11-18 定只给会话）：借来的主机上没有任务在跑、也没有在等的，连着 IDLE_S 才给 wait 一条 borrow_idle（key 带起点，只报一次）；
@@ -603,6 +622,55 @@ class BorrowTest(Base):
         msgs, _ = B.check([e()], t + 60, ovr=self.ovr)
         self.assertFalse(any("快撞上限" in m for m in msgs))
 
+    def test_back_notify_throttle_and_tiering(self):
+        """#331：对方来用分级推送与按类别冷却节流——
+        1) 纯 CPU/内存超预留仅展示在看板状态与记录，不向用户推送，且门槛上下波动 4 小时内不重复记事件；
+        2) 升级为对方 GPU 占用或触发 tight 时立即高优推送用户，并在冷却窗内去重（back/tight 短暂恢复再触发也不刷屏）；
+        3) 超过冷却窗或重新借用后恢复正常推送。"""
+        t = time.time()
+        self.begin(until=t + 20 * 3600)
+        ov = [{"kind": "guest", "target": None, "keep": self.KEEP}, {"kind": "deadline", "target": "borrow", "at": K.parse_time(self.server()["borrow_until"])}]
+
+        def make_e(back=(), back_kinds=None, tight=None):
+            g = {"back": list(back), "tight": tight}
+            if back_kinds is not None:
+                g["back_kinds"] = list(back_kinds)
+            return dict(self.host_entry(running=[("x1", 5)], overrides=ov),
+                        status=fake_status(running=[running_job("x1", "a1", pid=5)], guest=g, overrides=ov))
+
+        # 1. 纯 CPU/内存超预留：不向用户推送，仅展示在 e["borrow"]["back"] 与记录里
+        e1 = make_e(back=["CPU：对方用 3.2 核，预留 2"], back_kinds=["cpu"])
+        msgs, wake = B.check([e1], t, ovr=self.ovr)
+        self.assertEqual(msgs, [])
+        self.assertEqual(e1["borrow"]["back"], ["CPU：对方用 3.2 核，预留 2"])
+        self.assertIn(f"borrow_back:{SID}:{self.ep()}", [w["key"] for w in wake])
+        ev_cnt_1 = len([r for r in records() if r["kind"] == "borrow_back"])
+        self.assertEqual(ev_cnt_1, 1)
+        # 恢复为空再触发（门槛上下波动）：4 小时内既不推送也不重复刷事件
+        B.check([make_e(back=(), back_kinds=[])], t + 60, ovr=self.ovr)
+        msgs, _ = B.check([make_e(back=["内存：对方用 5.2 GiB，预留 4"], back_kinds=["ram"])], t + 120, ovr=self.ovr)
+        self.assertEqual(msgs, [])
+        self.assertEqual(len([r for r in records() if r["kind"] == "borrow_back"]), 1)
+
+        # 2. 对方新启 GPU 进程（升级为 gpu 类别）：即使在 cpu_ram 冷却窗内，仍立即高优推送用户
+        msgs, _ = B.check([make_e(back=["卡 0：对方用 5.0 GiB 显存，预留 2"], back_kinds=["gpu"])], t + 180, ovr=self.ovr)
+        self.assertTrue(any("用得比预留多（卡 0" in m for m in msgs), msgs)
+        # GPU 短暂消失再出现：在 BACK_NOTIFY_COOL_S 内不再重复推送（消除秒级时间戳绕过去重）
+        B.check([make_e(back=(), back_kinds=[])], t + 240, ovr=self.ovr)
+        msgs, _ = B.check([make_e(back=["卡 0：对方用 5.0 GiB 显存，预留 2"], back_kinds=["gpu"])], t + 300, ovr=self.ovr)
+        self.assertEqual(msgs, [])
+        # 超过 BACK_NOTIFY_COOL_S 后再次触发：允许再次高优推送
+        B.check([make_e(back=(), back_kinds=[])], t + 180 + B.BACK_NOTIFY_COOL_S - 10, ovr=self.ovr)
+        msgs, _ = B.check([make_e(back=["卡 0：对方用 6.0 GiB 显存，预留 2"], back_kinds=["gpu"])], t + 180 + B.BACK_NOTIFY_COOL_S + 10, ovr=self.ovr)
+        self.assertTrue(any("用得比预留多（卡 0" in m for m in msgs), msgs)
+
+        # 3. tight 同样按类别冷却去重：短暂恢复再触发不轰炸
+        msgs, _ = B.check([make_e(tight="卡 0：只剩 500 MB")], t + 400, ovr=self.ovr)
+        self.assertTrue(any("快撞上限" in m for m in msgs), msgs)
+        B.check([make_e(tight=None)], t + 460, ovr=self.ovr)
+        msgs, _ = B.check([make_e(tight="卡 0：只剩 400 MB")], t + 520, ovr=self.ovr)
+        self.assertEqual(msgs, [])
+
     def test_check_squeeze_bumps_keep(self):
         """借用中对方被挤到（我们的任务被 OOM 挤掉、内核杀了对方的进程）：提醒一次，这次借用的预留调高，下一轮按新的量重下 guest。"""
         t = time.time()
@@ -614,7 +682,7 @@ class BorrowTest(Base):
         self.keeps.clear()
         msgs, _ = B.check([self.host_entry(overrides=ov, voided=v)], t + 60, ovr=self.ovr)
         self.assertFalse(any("挤到了" in m for m in msgs))                     # 同一次只算一回
-        self.assertEqual(self.keeps, [{"vram": 2.4, "ram": 4.8, "cpu": 1.2, "hold": False}])
+        self.assertEqual(self.keeps, [{"vram": 2.4, "ram": 4.8, "cpu": 2.4, "hold": False}])
 
     def test_request_return_now_and_finish(self):
         self.begin()

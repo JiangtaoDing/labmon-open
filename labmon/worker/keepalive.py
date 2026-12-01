@@ -356,6 +356,11 @@ def guest_ram_hi(ram_keep):
     return ram_keep + max(_C.GUEST_RAM_HYST_MIN, _C.GUEST_RAM_HYST_FRAC * ram_keep)
 
 
+def guest_cpu_hi(cpu_keep):
+    """借来的主机：对方 CPU 触发退让的滞回上限（核），超出 keep["cpu"] + max(0.5, 0.2 * keep["cpu"]) 才计入连续确认。"""
+    return cpu_keep + max(_C.GUEST_CPU_HYST_MIN, _C.GUEST_CPU_HYST_FRAC * cpu_keep)
+
+
 class KeepaliveMixin:
 
     # ---- 保活 ----
@@ -735,10 +740,38 @@ class KeepaliveMixin:
                 over["ram"] = "内存：对方用 %.1f GiB，预留 %g" % (o["ram"], k["ram"])
         else:
             self.ram_hot = 0
-        # cpu_hot 是“对方 CPU 连着几轮超出预留”这件事本身，说好不用期间照样累计，只是不判超出；作废那一轮起已连着两轮的立刻算超出
-        self.cpu_hot = self.cpu_hot + 1 if k and o["cpu"] is not None and o["cpu"] > k.get("cpu", 0.0) else 0
-        if self.cpu_hot >= 2 and not away:             # 连着两轮才算：刚停的保活那一段的核数会算到对方头上（ka_cores），一轮的尖峰不算
-            over["cpu"] = "CPU：对方用 %.1f 核，预留 %g" % (o["cpu"], k["cpu"])
+        # 对方 CPU：与内存对称的滞回上限（guest_cpu_hi）+ 连续多轮防抖（GUEST_CPU_HOT）；
+        # 结合容器总 CPU 配额与 GPU 状态：对方未占 GPU、非 CPU 重载（< GUEST_CPU_HEAVY_FRAC）且整机 CPU 充裕（< GUEST_CPU_TIGHT_FRAC 且无限流）时，
+        # 不因零点几核轻度波动一刀切整机退让，仅由 cpu_room() 扣减对方实际 CPU 占用（或预留）参与准入；
+        # 整机 CPU 紧张/限流时硬底线首轮即触发（与 mem_tight 对称）。说好不用期间照样累计 cpu_hot，只是不判超出。
+        if k and o["cpu"] is not None:
+            cpu_keep = k.get("cpu", 0.0)
+            cpu_hi = guest_cpu_hi(cpu_keep)
+            cap = _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src"))
+            ka_map = o.get("ka") or {}
+            owner_gpu = any(v - set(ka_map.get(u) or ()) for u, v in (o.get("gid") or {}).items()) or any(
+                mb > 0 and not ka_map.get(u) for u, mb in (o.get("vram") or {}).items())
+            our_cpu = sum(self.acct(j)["cpu"] for j in self.running.values()) + sum(
+                (j.get("use") or {}).get("cores") or 0.0 for j in self.ext.values())
+            used_cpu = max(self.info.get("cpu_used") or 0.0, o["cpu"] + o.get("ka_cpu", 0.0) + our_cpu)
+            cpu_tight = bool(cap and cap > 0 and (used_cpu / cap >= _C.GUEST_CPU_TIGHT_FRAC or getattr(self, "thr_since", None)))
+            cpu_heavy = bool(cap and cap > 0 and o["cpu"] >= cap * _C.GUEST_CPU_HEAVY_FRAC)
+            need_yield = owner_gpu or not (cap and cap > 0) or cpu_heavy or cpu_tight
+            in_cpu = "cpu" in self.back
+            if o["cpu"] <= cpu_keep or not need_yield:
+                self.cpu_hot = 0
+            elif cpu_tight:
+                self.cpu_hot = max(self.cpu_hot + 1, _C.GUEST_CPU_HOT)
+            elif o["cpu"] > cpu_hi:
+                self.cpu_hot += 1
+            elif in_cpu:
+                self.cpu_hot = max(self.cpu_hot, _C.GUEST_CPU_HOT)
+            else:
+                self.cpu_hot = 0
+            if not away and (cpu_tight and o["cpu"] > cpu_keep or self.cpu_hot >= _C.GUEST_CPU_HOT):
+                over["cpu"] = "CPU：对方用 %.1f 核，预留 %g" % (o["cpu"], k["cpu"])
+        else:
+            self.cpu_hot = 0
         for key in over:
             self.back_last[key] = t
         self.back_last = {key: v for key, v in self.back_last.items() if key in over or t - v < _C.GUEST_QUIET_S}
