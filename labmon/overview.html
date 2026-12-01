@@ -231,6 +231,12 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .rr-m > .rr-x:empty { display: none; }
 .rr-k { color: var(--tc); font-weight: 600; font-size: 12px; white-space: nowrap; }
 .rr-d { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.rr-tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; font-size: 12px; color: var(--fg); }
+.rr-ti { font-family: var(--mono); font-weight: 600; color: var(--accent); white-space: nowrap; }
+.rr-tn { overflow-wrap: anywhere; color: var(--fg); }
+.rt-form { display: flex; flex-direction: column; gap: 8px; }
+.rt-form label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+.rt-form select, .rt-form input { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
 .rr > .ico { flex: none; width: 15px; height: 15px; margin-top: 3px; color: var(--faint); opacity: 0; }
 .rr:hover > .ico, .rr:focus-visible > .ico { opacity: 1; }
 .rr.dim { color: var(--muted); }

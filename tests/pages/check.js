@@ -291,17 +291,63 @@ t("overview", "记录：按天分组只写时分，片段写月-日 时分；平
   has(frag, 'href="#/log"', "链到记录页"); has(run(O, "recSlice({host: 'srv-a'}, 40)"), 'href="#/log?host=srv-a"');
   has(h, "worker 新加的事件", "未知种类照样列出");
 });
-t("overview", "问题报告可在记录页逐条查看，现象和多行证据转义", () => {
+t("overview", "问题报告可在记录页逐条查看，现象和多行证据转义，分类徽标、处置回执与管理员弹窗隔离正确", () => {
   const evidence = "<img src=x>\n第二行";
-  const rows = ["R-a", "R-b"].map((report_id, n) => ({kind: "report", report_id, host: "srv-a", project: "proj-a",
-    t: NOW - n, occurred: NOW - H, msg: report_id + " · reporter：<script>", detail: evidence}));
-  const out = page(ovCtx(OV, rows), "#/log?cat=report");
+  const rows = [
+    {kind: "report", report_id: "R-a", reporter: "amy", report_kind: "bug", host: "srv-a", project: "proj-a",
+     t: NOW, occurred: NOW - H, msg: "R-a · reporter：<script>", detail: evidence,
+     triage: {status: "accepted", issue: 379, note: "已采纳 <b>ok</b>", by: "boss", t: NOW - 30}},
+    {kind: "report", report_id: "R-b", reporter: "amy", host: "srv-a", project: "proj-a",
+     t: NOW - 1, occurred: NOW - H, msg: "R-b · reporter：<script>", detail: evidence},
+    {kind: "report", report_id: "R-c", reporter: "amy", report_kind: "idea", project: "proj-a",
+     t: NOW - 2, msg: "R-c · reporter：改进建议", detail: "建议内容",
+     triage: {status: "need_info", note: "请补充日志", by: "boss", t: NOW - 10}},
+  ];
+  // 管理员视角：可见分类徽标、回执状态、单号、转义后说明、待处理，以及「处置 / 改处置」按钮与弹窗
+  const adm = ovCtx(OV, rows);
+  run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+  const out = page(adm, "#/log?cat=report");
   has(out, "问题报告");
   has(out, "R-a · reporter：&lt;script&gt;");
   has(out, "R-b · reporter：&lt;script&gt;");
   has(out, "发生于 ");
   has(out, "&lt;img src=x&gt;\n第二行");
   ok(!out.includes(evidence), "证据必须转义");
+  has(out, ">故障</span>", "bug 分类徽标");
+  has(out, ">建议</span>", "idea 分类徽标");
+  has(out, ">已采纳</span>", "accepted 回执徽标");
+  has(out, "#379", "关联公开单号");
+  has(out, "已采纳 &lt;b&gt;ok&lt;/b&gt;", "处置说明必须转义");
+  ok(!out.includes("<b>ok</b>"), "处置说明未转义");
+  has(out, ">待处理</span>", "历史无处置记录显示待处理");
+  has(out, ">待补充</span>", "need_info 回执徽标");
+  has(out, 'data-rtriage="open" data-rid="R-a">改处置</button>', "已处置显示改处置");
+  has(out, 'data-rtriage="open" data-rid="R-b">处置</button>', "未处置显示处置");
+  run(adm, 'reportTriageAct("open", "R-a")');
+  const popHtml = el(adm, "view").innerHTML;
+  has(popHtml, "处置回执 · R-a", "管理员可打开处置弹窗");
+  has(popHtml, 'data-rtriage="save" data-rid="R-a"', "弹窗含保存按钮");
+  // 全部记录中 report_triage 审计行与同 report_id 的原报告相邻时，不得合并为同一行导致分类/回执/改处置按钮丢失
+  const mixed = [
+    {kind: "report_triage", report_id: "R-a", reporter: "amy", status: "accepted", issue: 379, by: "boss",
+     t: NOW + 10, msg: "R-a · boss 标为已采纳（#379）"},
+    rows[0],
+  ];
+  const admAll = ovCtx(OV, mixed);
+  run(admAll, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+  const allOut = page(admAll, "#/log");
+  has(allOut, "R-a · boss 标为已采纳（#379）", "审计行照常显示");
+  has(allOut, ">故障</span>", "原报告分类徽标未因相邻审计行被合并丢失");
+  has(allOut, 'data-rtriage="open" data-rid="R-a">改处置</button>', "原报告改处置入口未因相邻审计行被合并丢失");
+  // 普通用户视角：可见自己的报告分类与处置回执，但绝无「处置 / 改处置」入口
+  const usr = ovCtx(OV, rows);
+  run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
+  const uout = page(usr, "#/log?cat=report");
+  has(uout, ">故障</span>", "普通用户可见分类徽标");
+  has(uout, ">已采纳</span>", "普通用户可见处置回执");
+  has(uout, "#379", "普通用户可见关联单号");
+  has(uout, ">待处理</span>", "普通用户可见待处理");
+  ok(!uout.includes("data-rtriage="), "普通用户不得出现处置按钮");
 });
 t("overview", "刷新不冲掉输入：焦点在输入框或正文里选着字时定时刷新只记 PENDING", () => {
   O.location.hash = "#/"; run(O, "render(true)");

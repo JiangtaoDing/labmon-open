@@ -770,7 +770,7 @@ function recGroup(rows) {
   for (const e of rows) {
     const o = inOp.get(e);
     if (o) { if (e === (o.end || o.start)) out.push({op: o}); continue; }
-    const p = out.at(-1), k = e.report_id || e.kind + "|" + hostsOf(e).join(",");
+    const p = out.at(-1), k = e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
     if (p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === new Date(e.t * 1000).toDateString()) p.rows.push(e);
     else out.push({k, rows: [e]});
   }
@@ -800,6 +800,59 @@ function recTarget(e) {
   return h && h !== location.hash ? h : null;
 }
 const recNav = h => !h ? "" : `${route().kind === "fleet" && h.startsWith("#/fleet/") ? "data-drw" : "data-go"}="${esc(h)}" tabindex="0" role="link"`;
+function reportTriagePop(e) {
+  if (!LIVE || !ME?.admin || !e.report_id) return "";
+  const rid = e.report_id, open = popIs("rtriage", rid), d = open ? POP.draft : {};
+  const btn = `<button class="mini-btn" data-rtriage="open" data-rid="${esc(rid)}">${e.triage ? "改处置" : "处置"}</button>`;
+  const opts = Object.entries(REPORT_TRIAGE_META).map(([k, [lab]]) => `<option value="${esc(k)}"${d.status === k ? " selected" : ""}>${esc(lab)}</option>`).join("");
+  const body = open ? `<div class="rt-form"><b>处置回执 · ${esc(rid)}</b>
+    <label>状态<select data-pop-field="status">${opts}</select></label>
+    <label>关联公开单号（可选）<input type="number" min="1" step="1" inputmode="numeric" data-pop-field="issue" placeholder="例如 379" value="${esc(d.issue ?? "")}"></label>
+    <label>一句话说明（可选，留空清空）<input type="text" maxlength="200" data-pop-field="note" placeholder="简述原因或处理方式" value="${esc(d.note ?? "")}"></label>
+    ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}</div>` : "";
+  const go = open ? `<button class="btn pri" data-rtriage="save" data-rid="${esc(rid)}" ${POP.busy ? "disabled" : ""}>${POP.busy ? "保存中…" : "保存"}</button>` : "";
+  return popConfirm(btn, open, body, go, true);
+}
+function _findReportRow(rid) {
+  const fromLog = LOG?.rows?.find(x => x.kind === "report" && x.report_id === rid);
+  if (fromLog) return fromLog;
+  for (const c of Object.values(RECS)) {
+    const hit = c?.rows?.find(x => x.kind === "report" && x.report_id === rid);
+    if (hit) return hit;
+  }
+  return null;
+}
+function _patchReportTriage(rid, tr) {
+  if (LOG?.rows) for (const x of LOG.rows) if (x.kind === "report" && x.report_id === rid) x.triage = tr;
+  for (const c of Object.values(RECS)) if (c?.rows) for (const x of c.rows) if (x.kind === "report" && x.report_id === rid) x.triage = tr;
+}
+async function reportTriageAct(act, rid) {
+  if (!LIVE || !ME?.admin || !rid) return;
+  if (act === "open") {
+    const cur = _findReportRow(rid)?.triage;
+    popToggle("rtriage", rid, {draft: {status: cur?.status || "accepted", issue: cur?.issue != null ? String(cur.issue) : "", note: cur?.note || ""}});
+    return render(false);
+  }
+  if (act !== "save" || !popIs("rtriage", rid) || POP.busy) return;
+  const ref = POP, d = ref.draft || {}, rawIssue = String(d.issue ?? "").trim();
+  let issue = null;
+  if (rawIssue) {
+    if (!/^[1-9]\d*$/.test(rawIssue) || +rawIssue > 1e7) { ref.err = "关联单号要是正整数"; return render(false); }
+    issue = Number(rawIssue);
+  }
+  const note = String(d.note ?? "").trim();
+  if (note.length > 200) { ref.err = "说明最多 200 字"; return render(false); }
+  ref.busy = true; ref.err = null; render(false);
+  try {
+    const r = await postJSON("api/report/triage", {report_id: rid, status: d.status || "accepted", issue, note}, {json: true});
+    if (!r.ok) throw new Error(r.body?.error || "HTTP " + r.status);
+    if (r.body?.triage) _patchReportTriage(rid, r.body.triage);
+    if (POP === ref) POP = null;
+  } catch (e) {
+    if (POP === ref) { ref.busy = false; ref.err = e.message || String(e); }
+  }
+  render(false);
+}
 function recList(rows, o = {}) {
   const tm = t => o.day ? tsHM(t) : ts(t);
   const chips = e => o.showHost ? hostsOf(e).map(id => `<button class="rchip" data-rf="${esc(id)}" ${tip(`只看 ${recName(id, e)}（${id}）的记录`)}>${esc(recName(id, e))}</button>`).join("") : "";
@@ -811,7 +864,7 @@ function recList(rows, o = {}) {
     return `<div class="rr ${r.tone}${r.tone === "mute" ? " dim" : ""}" ${go}><span class="rr-tm">${r.time}</span><span class="rr-ic">${icon(RCAT[r.cat] || "list")}</span>
       <div class="rr-b"><div class="rr-m">${r.label ? `<span class="rr-k">${esc(r.label)}</span>` : ""}${r.chips}<span class="rr-x">${r.text}</span>${r.badge || ""}${r.kids
         ? `<button class="rr-n${open ? " on" : ""}" data-rexp="${esc(r.key)}" aria-expanded="${open}">${r.more}${icon("chev")}</button>` : ""}</div>
-      ${r.detail ? `<div class="rr-d">${esc(r.detail)}</div>` : ""}${open ? `<div class="rr-kids">${r.kids}</div>` : ""}</div>${go ? icon("chevr") : ""}</div>`;
+      ${r.extra || ""}${r.detail ? `<div class="rr-d">${esc(r.detail)}</div>` : ""}${open ? `<div class="rr-kids">${r.kids}</div>` : ""}</div>${go ? icon("chevr") : ""}</div>`;
   };
   return `<div class="rl${o.day ? "" : " long"}">` + recGroup(rows).map(it => {
     if (it.op) {
@@ -821,7 +874,11 @@ function recList(rows, o = {}) {
                   time: tm(start.t), key: rowKey(end || start), target: recTarget(start), more: `${rs.length} 条`, kids: kids([...rs].reverse())});
     }
     const e = it.rows[0], [lab, tone, cat] = evk(e.kind), text = recText(e), n = it.rows.length;
-    return row({tone, cat, label: text.startsWith(lab) ? "" : lab, chips: chips(e), text: proj(e) + (e.project ? " " : "") + esc(text), detail: [e.occurred != null ? `发生于 ${ts(e.occurred)}` : "", e.detail].filter(Boolean).join("\n"),
+    const isRep = e.kind === "report";
+    const repBadge = isRep ? `${reportKindBadge(e.report_kind)}${reportTriagePop(e)}` : "";
+    const repExtra = isRep ? `<div class="rr-tr">${reportTriageHtml(e.triage, {showPending: true})}</div>` : "";
+    return row({tone, cat, label: text.startsWith(lab) ? "" : lab, chips: chips(e), text: proj(e) + (e.project ? " " : "") + esc(text), badge: repBadge, extra: repExtra,
+                detail: [e.occurred != null ? `发生于 ${ts(e.occurred)}` : "", e.detail].filter(Boolean).join("\n"),
                 time: tm(e.t), key: rowKey(e), target: recTarget(e),
                 ...(n > 1 ? {more: `×${n} · ${tm(it.rows.at(-1).t)} 起`, kids: kids(it.rows)} : {})});
   }).join("") + `</div>`;

@@ -492,6 +492,11 @@ def records() -> list[dict]:
             r(NOW - 28 * H, "disk", "共享盘只剩 25 GiB"),
             r(NOW - 29 * H, "io_suspect", "读写拥塞嫌疑：alpha_train_s1 已跑 95 分钟，同类历史约 60 分钟（同类近 3 次实际用时）；共享盘此刻 80 ms/次（本机基线 25），5.0 次/秒；"
               "同一物理机上还在跑：srv-c 的 x1", host="srv-a", project="proj-a"),
+            r(NOW - 3 * 60, "report", "R-demo1 · amy：推演预计开始偏晚", report_id="R-demo1", reporter="amy", report_kind="bug",
+              host="srv-a", project="proj-a", occurred=NOW - 10 * 60, detail="实测 2 分钟放行，推演显示 15 分钟后",
+              triage={"status": "accepted", "issue": 379, "note": "已建单跟进", "by": "boss", "t": NOW - 90}),
+            r(NOW - 4 * 60, "report", "R-demo2 · amy：队列新建说明可以更精简", report_id="R-demo2", reporter="amy", report_kind="idea",
+              project="proj-a", detail="建议支持一行示例"),
             r(NOW - 50 * H, "unknown_kind", "worker 新加的事件", host="srv-a")]
     return sorted(rows, key=lambda e: -e["t"])
 

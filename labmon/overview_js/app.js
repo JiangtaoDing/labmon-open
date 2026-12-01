@@ -184,7 +184,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("achost" in d && POP?.k === "acc-hosts") { t.checked ? POP.sel.add(d.achost) : POP.sel.delete(d.achost); return; }
   if ("pushcat" in d && POP?.k === "acc-push") { POP.mute ||= new Set(); t.checked ? POP.mute.delete(d.pushcat) : POP.mute.add(d.pushcat); return; }
   if ("sessproj" in d || "sesshol" in d || "sessall" in d || "sesstime" in d) return sessInput(t);
-  if ("popField" in d && POP?.draft && t.type === "radio") { POP.draft[d.popField] = t.value; return; }
+  if ("popField" in d && POP?.draft && (t.type === "radio" || t.tagName === "SELECT")) { POP.draft[d.popField] = t.value; return; }
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
   if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池
@@ -313,6 +313,8 @@ document.addEventListener("click", e => {
     if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
     return;
   }
+  const rtr = e.target.closest?.("[data-rtriage]");
+  if (rtr) { if (!rtr.disabled) reportTriageAct(rtr.dataset.rtriage, rtr.dataset.rid); return; }
   const rx = e.target.closest?.("[data-rexp]");
   if (rx) { const k = rx.dataset.rexp; REXP.has(k) ? REXP.delete(k) : REXP.add(k); return render("keep"); }     // 合并的记录：展开、收起
   const rf = e.target.closest?.("[data-rf]");
@@ -418,7 +420,7 @@ document.addEventListener("click", e => {
     ST.set("open", [...OPEN].slice(-20)); render(false); return;
   }
   const go = e.target.closest?.("tr[data-go], .rr[data-go]");
-  if (go && !e.target.closest("a, button")) return nav(go.dataset.go);
+  if (go && !e.target.closest("a, button, .popw")) return nav(go.dataset.go);
   const a = e.target.closest?.('a[href^="#/"]');          // 页内链接都经 nav；⌘、Ctrl、Shift 点照常在新标签页、新窗口打开
   if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); nav(a.getAttribute("href"), !!a.closest("#side, #tabbar, #more")); }
 });

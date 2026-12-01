@@ -711,7 +711,8 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(status, 201)
         rid = json.loads(raw)["report_id"]
         rows_url = self.lan + "/records.json?cat=report"
-        self.assertEqual(json.loads(self.call(rows_url, tok=amy)[2])["rows"], [])
+        amy_rows = json.loads(self.call(rows_url, tok=amy)[2])["rows"]
+        self.assertEqual([r["report_id"] for r in amy_rows], [rid])
         self.assertEqual(self.call(rows_url, tok=watcher)[0], 403)
         row, = json.loads(self.call(rows_url + "&q=" + rid, tok=admin)[2])["rows"]
         self.assertEqual((row["reporter"], row["project"], row["host"], row["occurred"], row["detail"]),
@@ -733,6 +734,82 @@ class AuthTest(unittest.TestCase):
             with mock.patch("labmon.records.time.time", return_value=time.time() + 86400 + 60):
                 self.assertEqual(self.call(path, body, tok=amy)[0], 201)       # 过了 24 小时又能交
         self.assertEqual(len(json.loads(self.call(index, tok=watcher)[2])["reports"]), 4)
+
+    def test_report_kind_and_triage_isolation(self):
+        admin = make_token("boss", role="admin", scopes=("admin",))
+        watcher = make_token("boss", role="admin", scopes=("reports",))
+        amy = make_token("amy", role="user", scopes=("project",))
+        bob = make_token("bob", role="user", scopes=("project",))
+        read_amy = make_token("amy", role="user", scopes=("read",))
+        K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy", "bob"]\n')
+        PJ.put_config("owned", 'id = "owned"\n', {}, owner="amy")
+        report_url = self.wan + "/api/report"
+        triage_url = self.wan + "/api/report/triage"
+        # kind 校验与历史缺省兼容
+        for bad_kind in ("other", 123, ["bug"]):
+            self.assertEqual(self.call(report_url, {"title": "异常", "evidence": "日志", "kind": bad_kind}, tok=amy)[0], 400)
+        st1, _, raw1 = self.call(report_url, {"title": "故障报告", "evidence": "e1", "host": "a", "project": "owned", "kind": "bug"}, tok=amy)
+        self.assertEqual(st1, 201)
+        rid1 = json.loads(raw1)["report_id"]
+        st2, _, raw2 = self.call(report_url, {"title": "旧版无分类", "evidence": "e2", "host": "a"}, tok=amy)
+        self.assertEqual(st2, 201)
+        rid2 = json.loads(raw2)["report_id"]
+        st3, _, raw3 = self.call(report_url, {"title": "bob 的建议", "evidence": "e3", "host": "a", "kind": "idea"}, tok=bob)
+        self.assertEqual(st3, 201)
+        rid3 = json.loads(raw3)["report_id"]
+        # 严格跨用户权限隔离：同主机 a 下，amy 仅见自己的报告，bob 仅见自己的报告
+        amy_rep = json.loads(self.call(self.lan + "/records.json?cat=report", tok=amy)[2])["rows"]
+        bob_rep = json.loads(self.call(self.lan + "/records.json?cat=report", tok=bob)[2])["rows"]
+        self.assertEqual({r["report_id"] for r in amy_rep}, {rid1, rid2})
+        self.assertEqual({r["report_id"] for r in bob_rep}, {rid3})
+        by_id = {r["report_id"]: r for r in amy_rep}
+        self.assertEqual(by_id[rid1].get("report_kind"), "bug")
+        self.assertNotIn("report_kind", by_id[rid2])
+        # 普通用户视图的 event_cats 保留 report 分类
+        amy_ident = S.U.check({"Authorization": "Bearer " + amy}, "read")
+        cats = [c[0] for c in S.U.view(amy_ident, {"generated": time.time(), "hosts": [], "projects": []})["event_cats"]]
+        self.assertIn("report", cats)
+        # 处置回执鉴权与参数校验
+        payload = {"report_id": rid1, "status": "accepted", "issue": 379, "note": "已建单跟进"}
+        self.assertEqual(self.call(triage_url, payload)[0], 401)
+        self.assertEqual(self.call(triage_url, payload, tok=amy)[0], 403)
+        self.assertEqual(self.call(triage_url, payload, tok=read_amy)[0], 403)
+        self.assertEqual(self.call(triage_url, payload, tok=watcher)[0], 403)
+        for bad in ({"status": "unknown"}, {"report_id": ""}, {"issue": 0}, {"issue": -5}, {"issue": True},
+                    {"issue": "379"}, {"note": "x" * 201}, {"note": "a\x00b"}):
+            self.assertEqual(self.call(triage_url, {**payload, **bad}, tok=admin)[0], 400)
+        self.assertEqual(self.call(triage_url, {**payload, "report_id": "R-nonexistent"}, tok=admin)[0], 404)
+        # 备用节点拒绝（HTTP _standby 与后端 lease.need 双保险）
+        with mock.patch.object(S.LS, "primary", return_value=False):
+            st_sb, _, raw_sb = self.call(triage_url, payload, tok=admin)
+            self.assertEqual(st_sb, 409)
+            self.assertTrue(json.loads(raw_sb)["standby"])
+            with self.assertRaises(K.ConfigError):
+                RC.triage_report(rid1, "accepted", by="boss", note="x", issue=379)
+        # 管理员写入与更新处置回执，本人可见最新回执且看不到内部审计行，他人完全隔离
+        st_ok, _, raw_ok = self.call(triage_url, payload, tok=admin)
+        self.assertEqual(st_ok, 200)
+        res = json.loads(raw_ok)
+        self.assertEqual((res["report_id"], res["triage"]["status"], res["triage"]["issue"], res["triage"]["note"], res["triage"]["by"]),
+                         (rid1, "accepted", 379, "已建单跟进", "boss"))
+        # 再次更新并清空 note
+        st_upd, _, raw_upd = self.call(triage_url, {"report_id": rid1, "status": "duplicate", "issue": 120, "note": ""}, tok=admin)
+        self.assertEqual(st_upd, 200)
+        amy_after = {r["report_id"]: r for r in json.loads(self.call(self.lan + "/records.json?cat=report", tok=amy)[2])["rows"]}
+        self.assertEqual(amy_after[rid1]["triage"]["status"], "duplicate")
+        self.assertEqual(amy_after[rid1]["triage"]["issue"], 120)
+        self.assertNotIn("note", amy_after[rid1]["triage"])
+        self.assertNotIn("triage", amy_after[rid2])
+        # 普通用户查全部记录看不到 report_triage 审计行，也看不到他人报告
+        amy_all = json.loads(self.call(self.lan + "/records.json", tok=amy)[2])["rows"]
+        self.assertFalse(any(r.get("kind") == "report_triage" for r in amy_all))
+        self.assertFalse(any(r.get("report_id") == rid3 for r in amy_all))
+        bob_all = json.loads(self.call(self.lan + "/records.json", tok=bob)[2])["rows"]
+        self.assertFalse(any(r.get("report_id") in (rid1, rid2) for r in bob_all))
+        # 管理员可以看到 report_triage 审计日志
+        adm_board = json.loads(self.call(self.lan + "/records.json?cat=board", tok=admin)[2])["rows"]
+        triage_audits = [r for r in adm_board if r.get("kind") == "report_triage" and r.get("report_id") == rid1]
+        self.assertEqual(len(triage_audits), 2)
 
     def test_user_project_quota(self):
         # 普通用户名下的项目（含已归档的）最多 USER_PROJECTS 个（#18）：再登记新的回 409；已登记的照常推，管理员不受限

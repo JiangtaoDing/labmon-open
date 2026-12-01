@@ -6,7 +6,7 @@
 
     labmon login [--name 名字] [--admin]                   输口令换一个令牌存进 client.token（--admin：1 小时的 admin 令牌，存 admin.token）
     labmon url <项目 id>                                    看板上这个项目的链接（每个入口一行）
-    labmon report "现象" --evidence "证据" [--project ID] [--host ID] [--at 时刻]  把 labmon 问题报给看板
+    labmon report "现象" --evidence "证据" [--kind bug|friction|idea] [--project ID] [--host ID] [--at 时刻]  把 labmon 问题报给看板；管理员可用 triage 标定处置回执
     labmon notify send "消息" [--project ID] [--title 标题] [-c monitor.toml]      实验会话主动向用户发手机推送（受白名单、时段、中国节假日与限流约束）
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
     labmon collect -c monitor.toml                          让看板立即采集这个项目一次，打出结果与链接
@@ -738,10 +738,28 @@ def cmd_collect(cfg_path: str) -> int:
 
 
 
+def _cmd_report_triage(argv: list[str]) -> int:
+    from .records import REPORT_TRIAGE_STATUSES
+    ap = argparse.ArgumentParser(prog="labmon report triage", description="管理员标记问题报告的处置回执状态")
+    ap.add_argument("report_id", help="问题报告编号（如 R-...）")
+    ap.add_argument("status", choices=REPORT_TRIAGE_STATUSES, help="处置状态：accepted/duplicate/out_of_scope/wontfix/need_info")
+    ap.add_argument("--issue", type=int, help="关联公开 Issue 编号（正整数）")
+    ap.add_argument("--note", help="一句话处置说明（最多 200 字；传空串可清空）")
+    a = ap.parse_args(argv)
+    if a.issue is not None and a.issue < 1:
+        ap.error("--issue 要是正整数")
+    return client.run("POST", "/api/report/triage", {"report_id": a.report_id, "status": a.status,
+                                                      "issue": a.issue, "note": a.note}, admin=True, ap=ap, timeout=30)
+
+
 def cmd_report(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(prog="labmon report", description="将 labmon 的问题提交给看板")
+    if argv[:1] == ["triage"] and "--evidence" not in argv:
+        return _cmd_report_triage(argv[1:])
+    from .records import REPORT_KINDS
+    ap = argparse.ArgumentParser(prog="labmon report", description="将 labmon 的问题提交给看板（管理员处置用 labmon report triage）")
     ap.add_argument("title", nargs="?", help="一句话现象")
     ap.add_argument("--evidence", help="实际与预期、对实验的影响及日志证据")
+    ap.add_argument("--kind", choices=REPORT_KINDS, help="问题分类：bug（故障）/ friction（摩擦）/ idea（建议）")
     ap.add_argument("--project", help="项目 id，缺省取当前目录的 monitor.toml")
     ap.add_argument("--host", help="主机 id")
     ap.add_argument("--at", help="发生时刻，缺省只记录提交时间")
@@ -751,7 +769,7 @@ def cmd_report(argv: list[str]) -> int:
     if a.token_file and not a.list:
         ap.error("--token-file 只用于 --list")
     if a.list:
-        if any(v is not None for v in (a.title, a.evidence, a.project, a.host, a.at)):
+        if any(v is not None for v in (a.title, a.evidence, a.kind, a.project, a.host, a.at)):
             ap.error("--list 不能和提交报告的参数同用")
         try:
             print(json.dumps(client.call("GET", "/api/reports", timeout=8, patience=0, token_path=a.token_file.expanduser() if a.token_file else None), ensure_ascii=False))
@@ -770,8 +788,10 @@ def cmd_report(argv: list[str]) -> int:
         ap.error(str(e))
     if a.at and occurred is None:
         ap.error("认不出发生时刻，请写月-日 时:分")
-    return client.run("POST", "/api/report", {"title": a.title, "evidence": a.evidence, "project": project,
-                                               "host": a.host, "occurred": occurred}, ap=ap, timeout=30)
+    payload = {"title": a.title, "evidence": a.evidence, "project": project, "host": a.host, "occurred": occurred}
+    if a.kind:
+        payload["kind"] = a.kind
+    return client.run("POST", "/api/report", payload, ap=ap, timeout=30)
 
 
 READS = {"status": "项目现状：各主机与卡、各车道、运行中（进度、预计结束、CPU、日志最后一行）、排队的预计开始、失败、计划项、挪法建议、告警",

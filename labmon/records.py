@@ -48,6 +48,7 @@ EVENT_KINDS = {
     "maint": ("计划维护", "mute", "board"),                               # labmon server maint 开关（maint.py，#165）
     "server": ("看板主备", "warn", "board"),                              # 服务租约：这台成为主、转为备用、改本机标记（lease.py，#163）
     "session_notify": ("会话推送", "mute", "board"),                      # 实验会话主动推送审计（含发出与策略拦截，#370）
+    "report_triage": ("报告处置", "mute", "board"),                        # 管理员标定问题报告处置回执的审计（#379）
 }
 
 
@@ -61,6 +62,15 @@ def log_events(evs: list[dict], t: float | None = None) -> None:
 
 
 REPORT_DAY = 10       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events.jsonl
+REPORT_KINDS = ("bug", "friction", "idea")
+REPORT_TRIAGE_STATUSES = ("accepted", "duplicate", "out_of_scope", "wontfix", "need_info")
+REPORT_TRIAGE_LABELS = {
+    "accepted": "已采纳",
+    "duplicate": "重复",
+    "out_of_scope": "超出范围",
+    "wontfix": "暂不做",
+    "need_info": "待补充",
+}
 _REPORT_LOCK = threading.Lock()
 
 
@@ -69,9 +79,12 @@ class ReportQuota(Exception):
 
 
 def report(name: str, title: str, evidence: str, project: str | None, host: str | None,
-           occurred: float | None, *, capped: bool = False) -> str:
+           occurred: float | None, *, capped: bool = False, report_kind: str | None = None) -> str:
     """由看板登记问题报告。记录时间由看板确定，现象与证据按文本保存。capped（普通账号）：24 小时内已交满 REPORT_DAY 份的抛 ReportQuota，
-    数与写在同一把锁里（报告只由看板服务这一个进程写）。"""
+    数与写在同一把锁里（报告只由看板服务这一个进程写）。report_kind 可选（bug/friction/idea），缺省为空以兼容旧客户端与历史记录。"""
+    if report_kind is not None and report_kind != "" and report_kind not in REPORT_KINDS:
+        raise ValueError(f"问题分类只能是 {'、'.join(REPORT_KINDS)}")
+    rk = report_kind or None
     with _REPORT_LOCK:
         t = time.time()
         if capped:
@@ -80,10 +93,55 @@ def report(name: str, title: str, evidence: str, project: str | None, host: str 
                 raise ReportQuota(f"{name} 24 小时内已交了 {len(mine)} 份问题报告（上限 {REPORT_DAY} 份）："
                                   f"约 {max(1, round((min(mine) + 86400 - t) / 3600))} 小时后再交，急的直接找管理员")
         rid = "R-" + uuid.uuid4().hex
-        log_events([{"kind": "report", "report_id": rid, "reporter": name,
+        log_events([{"kind": "report", "report_id": rid, "reporter": name, "report_kind": rk,
                      "project": project, "host": host, "occurred": occurred,
                      "msg": f"{rid} · {name}：{title}", "detail": evidence}], t)
     return rid
+
+
+def triage_report(report_id: str, status: str, *, by: str, note: str | None = None, issue: int | None = None) -> dict:
+    """管理员标定问题报告的处置回执状态（#379）：仅主节点可写（lease.need），在 _REPORT_LOCK 内核对目标报告存在后，
+    追加一条 kind=report_triage 审计事件并返回最新回执对象。"""
+    from . import lease as LS
+    LS.need("标记问题报告处置状态")
+    if status not in REPORT_TRIAGE_STATUSES:
+        raise ValueError(f"处置状态只能是 {'、'.join(REPORT_TRIAGE_STATUSES)}")
+    with _REPORT_LOCK:
+        events = load_rows(state_dir() / "events.jsonl")
+        orig = next((e for e in reversed(events) if e.get("kind") == "report" and e.get("report_id") == report_id), None)
+        if orig is None:
+            raise LookupError(f"找不到问题报告 {report_id}")
+        t = time.time()
+        label = REPORT_TRIAGE_LABELS[status]
+        parts = [f"{report_id} · {by} 标为{label}"]
+        if issue is not None:
+            parts.append(f"（#{issue}）")
+        if note:
+            parts.append(f"：{note}")
+        log_events([{"kind": "report_triage", "report_id": report_id, "reporter": orig.get("reporter"),
+                     "status": status, "note": note, "issue": issue, "by": by, "msg": "".join(parts)}], t)
+    out: dict = {"status": status, "by": by, "t": round(t)}
+    if note:
+        out["note"] = note
+    if issue is not None:
+        out["issue"] = issue
+    return out
+
+
+def _attach_triage(events: list[dict]) -> list[dict]:
+    """将 events.jsonl 中最新的 report_triage 聚合挂载到对应 report 记录的 triage 字段。"""
+    latest: dict[str, dict] = {}
+    for e in events:
+        if e.get("kind") == "report_triage" and e.get("report_id") and e.get("status") in REPORT_TRIAGE_LABELS:
+            tr: dict = {"status": e["status"], "by": e.get("by"), "t": e.get("t")}
+            if e.get("note"):
+                tr["note"] = e["note"]
+            if e.get("issue") is not None:
+                tr["issue"] = e["issue"]
+            latest[e["report_id"]] = tr
+    if not latest:
+        return events
+    return [{**e, "triage": latest[e["report_id"]]} if e.get("kind") == "report" and e.get("report_id") in latest else e for e in events]
 
 
 def report_headers() -> list[dict]:
@@ -187,9 +245,9 @@ def schedule_project(e: dict) -> str | None:
 
 
 def project_mine(e: dict, pid: str) -> bool:
-    """项目 pid 所用主机上的一条记录算不算它的：问题报告不算；带了别的项目的不算（同机别的项目的作废、被挤掉、对它的暂停与优先）；
+    """项目 pid 所用主机上的一条记录算不算它的：问题报告与处置审计不算；带了别的项目的不算（同机别的项目的作废、被挤掉、对它的暂停与优先）；
     暂停与优先只认对 pid 下的。项目页时间线的事件（serve.proj_events）与 labmon records（project_rows）共用。"""
-    if e.get("kind") == "report" or (e.get("project") and e["project"] != pid):
+    if e.get("kind") in ("report", "report_triage") or (e.get("project") and e["project"] != pid):
         return False
     return schedule_project(e) in (None, pid)
 
@@ -220,18 +278,22 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
     q 按空格分词，每个词都要在正文、细节、项目或指令目标里出现（不分大小写；worker 的事件正文里常没有项目名，搜项目 id 靠后两项）；
     see：看的人能看哪些（users.visible 绑好看的人，#160），在截 limit 之前筛。"""
-    rows = load_rows(state_dir() / "events.jsonl")
+    rows = _attach_triage(load_rows(state_dir() / "events.jsonl"))
     hostlogs = () if cat == "report" else sorted((state_dir() / "hostlog").glob("*.jsonl"))
     for f in hostlogs:
         if not host or f.stem == host:
             rows += [{**e, "host": f.stem} for e in load_rows(f)]
     name, words = who and re.compile(rf"(?<![0-9A-Za-z]){re.escape(who)}(?![0-9A-Za-z])"), (q or "").lower().split()
+    def _hay(e: dict) -> str:
+        tr = e.get("triage")
+        extra = f" {tr.get('note') or ''} #{tr['issue']}" if isinstance(tr, dict) and tr.get("issue") is not None else (f" {tr.get('note') or ''}" if isinstance(tr, dict) else "")
+        return f"{e.get('msg') or ''} {e.get('detail') or ''} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
     def keep(e):
         return ((e.get("t") or 0) >= since and (before is None or e["t"] < before)
                 and (not host or e.get("host") == host or host in (e.get("hosts") or []))
                 and (not who or e.get("who") == who or (not e.get("who") and name.search(e.get("msg") or "")))
                 and (not cat or cat_of(e.get("kind")) == cat) and (see is None or see(e))
-                and all(w in f"{e.get('msg') or ''} {e.get('detail') or ''} {e.get('project') or ''} {e.get('target') or ''}".lower() for w in words))
+                and all(w in _hay(e) for w in words))
     out = sorted((e for e in rows[::-1] if e.get("t") and keep(e)), key=lambda e: -e["t"])      # 同一秒的按写入先后倒过来
     return out[:limit] if limit else out
 

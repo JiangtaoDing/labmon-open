@@ -316,4 +316,4 @@ worker 在共享盘上本机状态目录 `hosts/<主机>/press.jsonl` 每 5 分�
 
 ### 问题报告
 
-在 `overview/events.jsonl` 中记为 `kind=report`，沿用事件保留期。字段包括唯一 `report_id`、登录账号 `reporter`、提交时间 `t`、现象 `msg`、证据 `detail`，以及可选的项目 `project`、主机 `host`、发生时刻 `occurred`。只有管理员可以读原文。总控本机在 `issue_watch-reports.json` 记已上报的编号。
+在 `overview/events.jsonl` 中记为 `kind=report`，沿用事件保留期。字段包括唯一 `report_id`、登录账号 `reporter`、提交时间 `t`、现象 `msg`、证据 `detail`，以及可选的报告分类 `report_kind`（`bug` / `friction` / `idea`，缺省为空以兼容历史记录）、项目 `project`、主机 `host`、发生时刻 `occurred`。管理员标定处置回执时，在同一文件追加一条 `kind=report_triage` 审计事件（归入 `board` 分类），字段包括 `report_id`、原报告人 `reporter`、处置状态 `status`（`accepted` / `duplicate` / `out_of_scope` / `wontfix` / `need_info`）、处置人 `by`、处置时间 `t`、审计摘要 `msg`，以及可选的一句话说明 `note`（≤200 字）与关联公开单号 `issue`（正整数）。查询记录时（`records.records`），系统将每条报告的最新 `report_triage` 聚合挂载为对应 `report` 记录的 `triage` 对象（`{status, by, t, note?, issue?}`）。权限隔离上，管理员可读全部报告原文与 `report_triage` 审计行；普通用户经 `users.visible` 仅可读本人提交的报告（严格限定 `reporter == who.name`，不经主机/项目关联）及其聚合后的 `triage` 回执，绝不返回他人报告或 `report_triage` 审计行。总控本机在 `issue_watch-reports.json` 记已上报的编号。

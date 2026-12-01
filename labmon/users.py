@@ -1064,13 +1064,20 @@ def _related(e: dict, acc: Access) -> bool:
 
 
 def visible(who: Ident, acc: Access | None = None):
-    """给 records(see=…) 的筛选：普通用户看不到平台操作、保活、借用、共享盘、账号这几类，看板服务所在机的体检提醒（hostcheck，#166）、计划维护（maint，#165）与看板主备（server，#163），
-    组内服务器的掉线与恢复、与组内某人有关（who）的；剩下的也只留与他的主机或项目有关的（#167，_related）。管理员全看。"""
+    """给 records(see=…) 的筛选：普通用户看不到平台操作、保活、借用、共享盘、账号这几类，看板服务所在机的体检提醒（hostcheck，#166）、计划维护（maint，#165）、看板主备（server，#163）与报告处置审计（report_triage，#379），
+    组内服务器的掉线与恢复、与组内某人有关（who）的；问题报告（report）严格仅放行本人提交的（reporter == who.name，不经 _related 关联他人主机/项目，#379）；
+    剩下的也只留与他的主机或项目有关的（#167，_related）。管理员全看。"""
     if who.role == "admin":
         return None
     acc = acc or access(who)
-    return lambda e: not (cat_of(e.get("kind")) in FLEET_CATS or str(e.get("kind") or "").startswith("fleet_")
-                          or e.get("kind") in ("account", "hostcheck", "maint", "server", "report") or e.get("who")) and _related(e, acc)
+
+    def _see(e: dict) -> bool:
+        k = e.get("kind")
+        if k == "report":
+            return e.get("reporter") == who.name
+        return not (cat_of(k) in FLEET_CATS or str(k or "").startswith("fleet_")
+                    or k in ("account", "hostcheck", "maint", "server", "report_triage") or e.get("who")) and _related(e, acc)
+    return _see
 
 
 # 普通用户的全局快照只取这些（#17、#211）：VIEW_KEYS 原样给，下面 view 里再按 access 与本人绑定过滤几项；不在白名单里的（以后新加的字段也一样）不给。
@@ -1296,7 +1303,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
                     _add_ph(v.get("pool_host") or f"pool:{v['pool']}", v["root"], v["jobs"])
     out = {k: snap[k] for k in VIEW_KEYS if k in snap}
     out.update(notices=[], wake=[], hostcheck=None,
-               event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS and c[0] != "report"],
+               event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
     out["hosts"] = [_ovr_by(h, acc.projects, allow_ph) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids) for p in snap.get("projects") or [] if p.get("id") in acc.projects]

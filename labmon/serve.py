@@ -133,7 +133,8 @@ from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_users, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
-from .records import NotifyQuota, ReportQuota, cat_of, log_events, project_mine, records, report, report_headers, schedule_project, tell
+from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, cat_of, log_events,
+                      project_mine, records, report, report_headers, schedule_project, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import file_sig, load_json, snapshot, state_dir
 
@@ -1641,14 +1642,37 @@ class Handler(BaseHTTPRequestHandler):
             evidence = _report_text(body, "evidence", "证据", 12000, required=True)
             pid = _report_text(body, "project", "项目", 128)
             hid = _report_text(body, "host", "主机", 128)
+            rkind = body.get("kind")
+            if rkind in (None, ""):
+                rkind = None
+            elif not isinstance(rkind, str) or rkind not in REPORT_KINDS:
+                raise U.Denied(400, f"问题分类只能是 {'、'.join(REPORT_KINDS)}")
             occurred = body.get("occurred")
             if occurred is not None and (type(occurred) not in (int, float) or not 0 <= occurred <= time.time() + 300):
                 raise U.Denied(400, "发生时刻要是已过去的时刻")
             try:
-                rid = report(who.name, title, evidence, pid, hid, occurred, capped=who.role != "admin")
+                rid = report(who.name, title, evidence, pid, hid, occurred, capped=who.role != "admin", report_kind=rkind)
             except ReportQuota as x:
                 raise U.Denied(429, str(x)) from x
             return 201, {"rc": 0, "out": f"[labmon] 已提交问题报告 {rid}\n", "report_id": rid}
+        if act == "report/triage":
+            LS.need("标记问题报告处置状态")
+            rid = (_report_text(body, "report_id", "报告编号", 80, required=True) or "").strip()
+            status = body.get("status")
+            if not isinstance(status, str) or status not in REPORT_TRIAGE_STATUSES:
+                raise U.Denied(400, f"处置状态只能是 {'、'.join(REPORT_TRIAGE_STATUSES)}")
+            raw_note = body.get("note")
+            note = None if raw_note in (None, "") else _report_text(body, "note", "说明", 200)
+            issue = body.get("issue")
+            if issue is not None and (type(issue) is not int or not 1 <= issue <= 10**7):
+                raise U.Denied(400, "关联单号要是正整数")
+            try:
+                tr = triage_report(rid, status, by=who.name, note=note, issue=issue)
+            except LookupError as x:
+                raise U.Denied(404, str(x)) from x
+            log(f"问题报告处置：{rid} -> {status}（{who.name}）")
+            return 200, {"rc": 0, "out": f"[labmon] 已更新问题报告 {rid} 处置状态：{REPORT_TRIAGE_LABELS[status]}\n",
+                         "report_id": rid, "triage": tr}
         if act == "wait":
             try:
                 jobs = _strings(body, "jobs")
@@ -2345,6 +2369,7 @@ ROUTES = [
     _R("POST", r"/api/users/public-ops", "admin", admin=True, lan=True),
     _R("GET", r"/api/reports", "reports", admin=True),
     _R("POST", r"/api/report", "project", own="report"),
+    _R("POST", r"/api/report/triage", "admin", admin=True),
     _R("POST", r"/api/notify/send", "project", own="body"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
     _R("POST", r"/api/ephemeral/push", "project", own="body"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
     _R("GET", r"/api/ephemeral/colab", "read"),                         # 个人 Colab 额度摘要读取（#281，仅本人）

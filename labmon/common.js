@@ -803,6 +803,27 @@ function clipNames(names, max = 3, unit = "个前置") {
 }
 // 推演里排在谁后面（[[项目, 任务]]）；self 是本项目时只写任务名，多前置时按上限截断
 const afterText = (af, self, max = 3) => clipNames(af.map(([p, n]) => p === self ? n : `${p} 的 ${n}`), max);
+// 问题报告分类与处置回执状态（#379，唯一实现）：页面上所有报告分类徽标与处置回执文案都经这里生成
+const REPORT_KIND_META = {bug: ["故障", "bad"], friction: ["摩擦", "warn"], idea: ["建议", "ok"]};
+const REPORT_TRIAGE_META = {
+  accepted: ["已采纳", "ok"],
+  duplicate: ["重复", "mute"],
+  out_of_scope: ["超出范围", "mute"],
+  wontfix: ["暂不做", "mute"],
+  need_info: ["待补充", "warn"],
+};
+const reportKindMeta = k => REPORT_KIND_META[k] || null;
+const reportTriageMeta = st => REPORT_TRIAGE_META[st] || null;
+const reportKindBadge = k => { const m = reportKindMeta(k); return m ? `<span class="badge b-${m[1]}">${esc(m[0])}</span>` : ""; };
+function reportTriageHtml(tr, {showPending = false} = {}) {
+  const m = tr && reportTriageMeta(tr.status);
+  if (!m) return showPending ? `<span class="badge b-mute">待处理</span>` : "";
+  const who = [tr.by ? esc(tr.by) : "", tr.t ? ts(tr.t) : ""].filter(Boolean).join(" · ");
+  return `<span class="badge b-${m[1]}">${esc(m[0])}</span>`
+    + (tr.issue != null ? `<span class="rr-ti">#${esc(tr.issue)}</span>` : "")
+    + (tr.note ? `<span class="rr-tn">${esc(tr.note)}</span>` : "")
+    + (who ? `<span class="sm mut nw">${who}</span>` : "");
+}
 // 占用条的图例条目（接进 tlShow 的 items）；pre 是说明前缀
 const occItems = (c, pre = "") => [
   ["occ_done", pre + "已跑", tlSw(jobBar("done", false, 0, 1, 22, 10, c))],
