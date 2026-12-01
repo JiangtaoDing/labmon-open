@@ -882,8 +882,8 @@ a.slc:hover { border-color: var(--accent); }
 .lanbar.bad b { color: var(--bad); }
 .lanbar .sp { flex: 1; }
 /* 详情抽屉：桌面从右侧滑出，窄屏从底部升起；背后的页面不动、不滚 */
-#drw { position: fixed; inset: 0; z-index: 8; pointer-events: none; }
-#drw.on { pointer-events: auto; }
+#drw { position: fixed; inset: 0; z-index: 8; pointer-events: none; overflow: hidden; visibility: hidden; transition: visibility 0s linear .26s; }
+#drw.on { pointer-events: auto; visibility: visible; transition: visibility 0s; }
 #drw .scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, .26); opacity: 0; transition: opacity .24s; }
 #drw.on .scrim { opacity: 1; }
 #drw .pane { position: absolute; top: 0; right: 0; bottom: 0; width: min(600px, 100vw); display: flex; flex-direction: column; background: var(--bg); outline: none;
@@ -911,7 +911,7 @@ html.drw-on { overflow: hidden; }
 .dbars b { display: block; flex: none; min-height: 1px; }
 .dbars b:last-child { border-radius: 2px 2px 0 0; }
 @media (prefers-reduced-motion: reduce) {
-  #drw .pane, #drw .scrim, .fc, .hc, .sw i, .sw i::after { transition: none; }
+  #drw, #drw .pane, #drw .scrim, .fc, .hc, .sw i, .sw i::after { transition: none; }
   .gd.ours .lv { animation: none; opacity: .7; }
   .fc[data-drw]:active, .hc[data-go]:active { transform: none; }
 }

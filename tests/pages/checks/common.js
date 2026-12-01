@@ -56,6 +56,39 @@ module.exports = function register(ctx) {
     ok(JSON.stringify(r) === JSON.stringify(["block", "文字", true, "block", "none", null, "block", "none"]), JSON.stringify(r));
     ok(run(P, 'showTip({clientX: 1, clientY: 1}, "p"); TIP.style.display') === "block");
   });
+  t("common", "触屏（hover: none）下按钮不弹悬停提示、忽略兼容 mousemove，抽屉关闭立即 hideTip 且触屏不渲染 Esc 键盘提示（#411）", () => {
+    const C = ovCtx(OV, RR, "#/");
+    run(C, `matchMedia = () => ({matches: false})`);
+    const deskHead = run(C, 'dHead("", "测试", "")');
+    const deskNav = run(C, 'dNav(["a", "b"], "a")');
+    ok(deskHead.includes('data-tip="关闭（Esc）"'), "桌面端抽屉关闭按钮应保留 Esc 提示");
+    ok(deskNav.includes('data-tip="上一个（←）"') && deskNav.includes('data-tip="下一个（→）"'), "桌面端抽屉翻页按钮应保留方向键提示");
+
+    run(C, `matchMedia = q => ({matches: q === "(hover: none)"}); hideTip()`);
+    const touchHead = run(C, 'dHead("", "测试", "")');
+    const touchNav = run(C, 'dNav(["a", "b"], "a")');
+    ok(!touchHead.includes("关闭（Esc）") && !touchHead.includes("data-tip="), "触屏端抽屉关闭按钮不应渲染 data-tip：" + touchHead);
+    ok(!touchNav.includes("（←）") && !touchNav.includes("（→）"), "触屏端抽屉翻页按钮不应渲染方向键提示：" + touchNav);
+
+    const btn = {dataset: {tip: "关闭（Esc）"}, closest(s) { return s.includes("data-tip") || s.includes("button") ? this : null; }};
+    const badge = {dataset: {tip: "状态说明"}, closest(s) { return s.includes("data-tip") ? this : null; }};
+    fire(C, "mousemove", btn, {clientX: 20, clientY: 20});
+    ok(run(C, "TIP.style.display") === "none", "触屏兼容 mousemove 不应显示 #tip");
+
+    fire(C, "click", badge, {clientX: 20, clientY: 20});
+    ok(run(C, 'TIP.style.display === "block" && TIP.textContent === "状态说明"'), "触屏点非按钮 [data-tip] 仍应 flashTip");
+
+    fire(C, "click", btn, {clientX: 20, clientY: 20});
+    ok(run(C, 'TIP.style.display === "none" && TIPS.el === null && TIPS.t === 0'), "触屏点按钮应隐藏 #tip 且清理定时器");
+
+    // 打开抽屉后显示 #tip，再 closeDrw()：即使 320ms 尚未清空 DOM，#tip 也必须立即隐藏
+    run(C, `history.replaceState = (s, t, h) => { location.hash = h; }; nav("#/colab"); flashTip({clientX: 10, clientY: 10}, "残留检查", {isConnected: true})`);
+    ok(run(C, 'document.getElementById("drw").classList.contains("on") && TIP.style.display === "block"'), "打开抽屉并显示提示前置失败");
+    run(C, "closeDrw()");
+    ok(run(C, 'TIP.style.display === "none" && TIPS.el === null && TIPS.t === 0 && !document.getElementById("drw").classList.contains("on")'), "关闭抽屉应立即隐藏 #tip");
+    ok(/#drw\s*\{[^}]*overflow:\s*hidden[^}]*visibility:\s*hidden/.test(ovHtml), "#drw 关闭态应有 overflow: hidden 与 visibility: hidden");
+    ok(/#drw\.on\s*\{[^}]*visibility:\s*visible/.test(ovHtml), "#drw.on 应切回 visibility: visible");
+  });
   t("common", "租期：「一天内到期」只由 leaseSoon 判，带配色的只由 leaseHtml 出；页面上别处不再算 lease_end - now", () => {
     ok(!/lease_end\s*-\s*(now|D\.generated)\b/.test(ovSrc), "还有自己算租期剩余的：" + (/.{0,60}lease_end\s*-\s*(now|D\.generated).{0,40}/.exec(ovSrc) || [])[0]);
     ok((ovSrc.match(/< 86400/g) || []).length === 1, "「< 86400」出现在 leaseSoon 之外");

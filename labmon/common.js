@@ -252,6 +252,7 @@ function placeTip(e, text) {
 function showTip(e, text, el = null) { TIPS.el = el; placeTip(e, text); }
 function flashTip(e, text, el = null) { clearTimeout(TIPS.t); showTip(e, text, el); TIPS.t = setTimeout(hideTip, 3000); }
 function hideTip() {
+  clearTimeout(TIPS.t); TIPS.t = 0;
   if (TIP.style.display === "none") return;
   TIP.style.display = "none"; TIPS.el = null;
   TIPS.hide?.();
@@ -259,10 +260,12 @@ function hideTip() {
 const tipCheck = () => { if (TIPS.el && !TIPS.el.isConnected) hideTip(); };     // 重画后调：悬停着的元素没了就收起
 // 每页绑一次。o.hover(e)：页面自己的悬停，返回 [文字, 元素] 就显示它，返回空再按 [data-tip] 找；o.hide()：收起时的收尾；o.avoid(e, el)：可选避让矩形列表
 // 收起的时机：移出窗口（relatedTarget 为空）或进了嵌入的 iframe、窗口失焦、切走标签页、滚动（快速移到另一块屏幕时浏览器偶尔不发 mouseout）；
-// 触屏没有悬停：点一下显示 3 秒
+// 触屏没有悬停：忽略兼容 mousemove；点非按钮/链接的 [data-tip] 显示 3 秒，点按钮或链接不弹悬停提示以免操作后闪现/残留
 function tipBind(o = {}) {
   TIPS.hover = o.hover || null; TIPS.hide = o.hide || null; TIPS.avoid = o.avoid || null;
+  const noHover = () => matchMedia("(hover: none)").matches;
   document.addEventListener("mousemove", e => {
+    if (noHover()) return;
     const r = TIPS.hover?.(e);
     if (r) return showTip(e, r[0], r[1]);
     const t = e.target.closest?.("[data-tip]");
@@ -273,7 +276,11 @@ function tipBind(o = {}) {
   window.addEventListener("blur", hideTip);
   document.addEventListener("visibilitychange", hideTip);
   document.addEventListener("scroll", hideTip, true);
-  if (matchMedia("(hover: none)").matches) document.addEventListener("click", e => { const t = e.target.closest?.("[data-tip]"); t ? flashTip(e, t.dataset.tip, t) : hideTip(); });
+  document.addEventListener("click", e => {
+    if (!noHover()) return;
+    const t = e.target.closest?.("[data-tip]");
+    t && !e.target.closest?.("button, a") ? flashTip(e, t.dataset.tip, t) : hideTip();
+  });
 }
 
 /* ---------- 时刻与时长的文字（两个页面只有这一套）：时刻一律是 epoch 秒，空值给“—”；页面不解析时刻字符串 ---------- */

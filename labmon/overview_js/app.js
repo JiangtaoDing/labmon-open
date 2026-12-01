@@ -126,6 +126,7 @@ function drawer(r) {
     if (k.startsWith("pool:")) poolLeave();
     pane.querySelector(".secret")?.remove();
     DKEY = null; DLAST = ""; DBACK = null;
+    hideTip();
     el.classList.remove("on"); el.setAttribute("aria-hidden", "true"); document.documentElement.classList.remove("drw-on");
     setTimeout(() => { if (!DKEY) pane.innerHTML = ""; }, 320);
     const i = k.indexOf(":"), h = DH[k.slice(0, i)](k.slice(i + 1));
