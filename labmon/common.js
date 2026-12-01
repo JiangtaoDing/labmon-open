@@ -420,6 +420,18 @@ function colabExpireInfo(expireAt, nowSec) {
   if (days <= 3) return {text: `${days} 天后到期（${expireAt}）`, level: "warn", tip: `手动填写的到期/刷新日为 ${expireAt}`};
   return {text: `到期 ${expireAt}（剩 ${days} 天）`, level: null, tip: `手动填写的到期/刷新日为 ${expireAt}`};
 }
+// 个人 Colab 额度摘要项（唯一实现，#364）：总览摘要条与「我的账号 → 我的 Colab」共用，避免重复拼接
+function colabStatItems(c, nowSec) {
+  if (!c) return [];
+  const exp = colabExpireInfo(c.expire_at, nowSec);
+  return [
+    c.balance != null ? `剩余 <b>${c.balance} CU</b>` : "",
+    c.rate != null ? `速率 <b>${c.rate} CU/hr</b>` : "",
+    c.active != null ? `活跃 <b>${c.active}</b> 台` : "",
+    exp ? `<span${exp.level ? ` style="color:var(--${exp.level});font-weight:600"` : ""} ${tip(exp.tip)}>${esc(exp.text)}</span>` : "",
+    c.updated ? `<span class="mut">更新于 ${tsNear(c.updated)}</span>` : "",
+  ].filter(Boolean);
+}
 // 车道名：车道的 label（采集时按主机编号的“车道 N”，接可选的用途），后面接清单名（清单文件名去掉扩展名，#47：登记多了好认），
 // 页面上有几台真主机时前面加主机短名。lane {host: 主机 id, label, queue?: 清单路径}，hosts 是页面上的主机表；laneLabel 不带主机（时间线行挂在主机表头下面）。
 // 算力池（#89）不是主机、不算进“几台”：池里待放的车道总写「算力池」在前，免得和真主机的“车道 1”混在一起

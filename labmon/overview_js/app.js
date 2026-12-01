@@ -423,9 +423,24 @@ document.addEventListener("submit", e => {                // 账号表单（回�
   if (!ACC.busy) accAct(f.dataset.accf);
 });
 
+// 将快照里的 D.my_colab 同步回 ME.colab / ACC.me.colab（#364）：关闭时仅更新 enabled=false，保留历史余额与到期日
+function syncColabFromSnap() {
+  if (!ME) return;
+  if (D.my_colab) {
+    if (JSON.stringify(ME.colab ?? null) !== JSON.stringify(D.my_colab)) {
+      ME = {...ME, colab: D.my_colab};
+      if (ACC.me) ACC.me = {...ACC.me, colab: D.my_colab};
+    }
+  } else if (ME.colab?.enabled) {
+    const nextC = {...ME.colab, enabled: false};
+    ME = {...ME, colab: nextC};
+    if (ACC.me) ACC.me = {...ACC.me, colab: nextC};
+  }
+}
 async function poll() {
   if (TL.d) return;                                       // 正拖着时间线：这次不刷新
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
+  const myColab = JSON.stringify(D.my_colab ?? null);
   try {
     const r = await api("overview.json", {cache: "no-store"});
     if (!r.ok) throw new Error("HTTP " + r.status);
@@ -445,9 +460,10 @@ async function poll() {
         if (cur.kind === "p" && !a.own.includes(cur.id)) return nav("#/");
       }
     }
+    syncColabFromSnap();
     if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
   } catch (e) { OFFLINE = pollNet(e, poll); }
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
 async function collectNow(fresh = false) {
@@ -462,6 +478,7 @@ async function collectNow(fresh = false) {
     const [r] = await Promise.all([postJSON(fresh ? "collect?fresh=1" : "collect", {}, {retry: true, onWait: wait}), frameWin()?.collectNow?.()]);
     if (!r.ok) throw new Error("HTTP " + r.status);
     D = await r.json(); OFFLINE = null;
+    syncColabFromSnap();
   } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
   BUSY = false; render(false);
 }

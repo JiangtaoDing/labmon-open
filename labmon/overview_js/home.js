@@ -203,18 +203,11 @@ function home() {
       + `${folded ? `<span class="sm mut">（已折叠）</span>` : ""}</span></td></tr>`
       + (folded ? "" : pg.hosts.map(renderHostRow).join(""));
   }).join("");
-  // 个人 Colab 紧凑摘要（#281）：仅当本人开启且有数据时渲染，未启用或无数据时完全隐藏
+  // 个人 Colab 紧凑摘要（#281、#364）：仅当本人开启且有数据时渲染，未启用或无数据时完全隐藏
   const mc = D.my_colab;
   if (mc?.enabled && (mc.balance != null || mc.rate != null || mc.active != null || mc.expire_at)) {
-    const exp = colabExpireInfo(mc.expire_at, now);
-    const items = [
-      mc.balance != null ? `剩余 <b>${mc.balance} CU</b>` : "",
-      mc.rate != null ? `速率 <b>${mc.rate} CU/hr</b>` : "",
-      mc.active != null ? `活跃 <b>${mc.active}</b> 台` : "",
-      exp ? `<span style="${exp.level ? `color:var(--${exp.level});font-weight:600` : ""}" ${tip(exp.tip)}>${esc(exp.text)}</span>` : "",
-      mc.updated ? `<span class="mut">更新于 ${tsNear(mc.updated)}</span>` : "",
-    ].filter(Boolean);
-    s += `<div class="card strip" style="margin-bottom:10px"><div class="info"><div class="line"><span class="it" ${tip("仅本人可见的个人 Colab 额度摘要，可在「我的账号 → 我的 Colab」开关或修改到期日")}>${icon("cloud")}<span><b>我的 Colab</b> · ${items.join(" · ")}</span></span></div></div><div class="rn"><a class="btn mini-btn" href="#/me">管理</a></div></div>`;
+    const items = colabStatItems(mc, now);
+    s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，可在「我的账号 → 我的 Colab」开关或修改到期日")}>${icon("cloud")}<b>我的 Colab</b></span><a class="btn mini-btn colab-act" href="#/me">管理</a></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
   }
   s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut">点一行看详情</span>${addExtBtn}</div><div class="scroll"><table class="htbl">
     <tr class="m-hd"><th>主机</th><th>worker</th><th style="min-width:180px" ${tip("每张卡一行（≥ 4 卡自动收成 2 列微条）：条是显存，数字是显存占比 · GPU 近 1 小时平均利用率（保活按 0 算）")}>显存 · 利用率</th><th style="min-width:180px">内存（容器）</th><th style="min-width:160px" ${tip("集群主机显示共享盘；独立主机显示本地工作盘（含低水位/配额闸门）；红线是告警/停止线")}>磁盘</th><th class="r">CPU</th><th class="r">运行</th><th class="r">等待</th><th>租期</th></tr>` +

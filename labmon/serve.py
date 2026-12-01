@@ -1092,7 +1092,7 @@ class Handler(BaseHTTPRequestHandler):
                 snap = snapshot()
                 archived = PJ.archived_rows()
                 has_other_ma = any(is_other_member_auto(h, who) for h in (snap or {}).get("hosts") or [])
-                if snap and (has_other_ma or snap.get("archived", []) != archived):
+                if snap and (has_other_ma or snap.get("archived", []) != archived or EP.colab_view(who.name) is not None):
                     html = C.render_page("overview.html", U.view(who, {**snap, "archived": archived}))
                 else:
                     html = f.read_bytes() if f.exists() else None

@@ -33,7 +33,10 @@ async function accLoad(k) {                            // k：me、users
     const r = await api(k === "me" ? "api/me" : "api/users", {cache: "no-store"}, {retry: true}), j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     ACC[k] = j;
-    if (k === "me") ME = j;                            // 角色变了（被撤了管理员）：侧栏、按钮跟着变
+    if (k === "me") {
+      ME = j;                            // 角色变了（被撤了管理员）：侧栏、按钮跟着变
+      if (j.colab?.enabled) D.my_colab = j.colab; else delete D.my_colab;
+    }
     ACC.loadError[k] = null;
   } catch (e) { ACC[k] = null; ACC.loadError[k] = "读不了：" + (e.message || e); }
   ACC.load[k] = false;
@@ -97,16 +100,25 @@ async function accAct(act, d = {}) {
   }
   if (act === "pushrmgo") return accPost("push", {push: null}, "push", "me");
   if (act === "pushtest") return accPost("push/test", {}, "push", "me");
+  const syncColab = j => {
+    const c = j?.colab;
+    if (c) {
+      if (ME) ME = {...ME, colab: c};
+      if (ACC.me) ACC.me = {...ACC.me, colab: c};
+      if (c.enabled) D.my_colab = c; else delete D.my_colab;
+    }
+    poll();
+  };
   if (act === "colab-toggle") {
     const cur = !!(ACC.me || ME)?.colab?.enabled;
-    return accPost("ephemeral/colab", {enabled: !cur}, "colab", "me", () => { poll(); });
+    return accPost("ephemeral/colab", {enabled: !cur}, "colab", "me", syncColab);
   }
   if (act === "colab-save") {
     const exp = v("accolabexp").trim();
-    return accPost("ephemeral/colab", {expire_at: exp || null}, "colab", "me", () => { poll(); });
+    return accPost("ephemeral/colab", {expire_at: exp || null}, "colab", "me", syncColab);
   }
   if (act === "colab-clear-exp") {
-    return accPost("ephemeral/colab", {expire_at: null}, "colab", "me", () => { poll(); });
+    return accPost("ephemeral/colab", {expire_at: null}, "colab", "me", syncColab);
   }
   if (act === "pushgo" && popIs("acc-push", ME.name)) {
     const P = (ACC.me || ME).push || {}, k = POP.kind, target = v("acpushkey").trim(), secret = v("acpushsecret");
@@ -270,21 +282,16 @@ function myColabSec(M) {
   const projArg = selProj || "<项目ID>";
   const cliCmd = `python3 labmon_ephemeral.py run --url ${base} --project ${projArg} --job <任务名> --unassign -- python3 train.py`;
   const syncCmd = "labmon colab sync";
-  const exp = colabExpireInfo(C.expire_at, now);
-  const statParts = [
-    C.balance != null ? `剩余 <b>${C.balance} CU</b>` : "",
-    C.rate != null ? `当前 <b>${C.rate} CU/hr</b>` : "",
-    C.active != null ? `活跃 <b>${C.active}</b> 台` : "",
-    exp ? `<span style="${exp.level ? `color:var(--${exp.level})` : ""}">${esc(exp.text)}</span>` : "",
-    C.updated ? `<span class="mut">更新于 ${tsNear(C.updated)}</span>` : "",
-  ].filter(Boolean);
+  const statParts = colabStatItems(C, now);
   const sumParts = [
     on ? (C.balance != null ? `已开启 · 剩 ${C.balance} CU` : "已开启 · 等待上报") : "默认关闭",
+    C.rate != null ? `${C.rate} CU/hr` : "",
     liveColabs.length ? `在线 ${liveColabs.length} 台` : "",
   ].filter(Boolean);
   const instList = liveColabs.length
     ? `<div class="ulist">${liveColabs.map(h => {
         const up = ephemeralUptime(h, now);
+        const rateHtml = h.cu_rate != null ? ` · 约 ${h.cu_rate} CU/hr` : "";
         const cloud = (h.storage || []).find(x => x.kind === "cloud");
         const driveHtml = cloud
           ? ` · <span style="${cloud.avail_gb < 1 ? "color:var(--bad);font-weight:600" : ""}">${esc(cloud.label)} 剩 ${g1(cloud.avail_gb)}/${g1(cloud.total_gb)} GiB</span>`
@@ -293,7 +300,7 @@ function myColabSec(M) {
         const stopMsg = EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "me" ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "";
         return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
           <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)}${projHtml ? ` <span class="sm mut">· ${projHtml}</span>` : ""}
-          <div class="sm mut" ${tip(up.tip)}>${up.html}${driveHtml}</div>${stopMsg}</div></div>
+          <div class="sm mut" ${tip(up.tip)}>${up.html}${rateHtml}${driveHtml}</div>${stopMsg}</div></div>
           <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephStopPop(h, "me")}</div></div>`;
       }).join("")}</div>`
     : `<div class="sm mut">当前没有在线的 Colab 实例。</div>`;
@@ -307,7 +314,7 @@ function myColabSec(M) {
         <button type="button" class="btn ${on ? "" : "pri"} mini-btn" data-acc="colab-toggle" ${ACC.busy ? "disabled" : ""}>${on ? "关闭总览摘要" : "开启总览摘要"}</button>
         <span class="sm mut">${on ? "已在总览「主机」表上方显示本人 Colab 摘要（其他用户与管理员均不可见）。" : "关闭时总览完全隐藏，零干扰。看板绝不托管个人 Google OAuth 凭据，也不替你抢卡。"}</span>
       </div>
-      <div class="sm">${statParts.length ? statParts.join(" · ") : '<span class="mut">尚未上报个人 CU 摘要（本机执行 <code>labmon colab sync</code> 可一键从 <code>colab usage</code> 同步）。</span>'}</div>
+      <div class="sm colab-stats">${statParts.length ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("") : '<span class="mut">尚未上报个人 CU 摘要（本机执行 <code>labmon colab sync</code> 可一键从 <code>colab usage</code> 同步）。</span>'}</div>
       <div class="row wrap" style="gap:8px;align-items:center">
         <label class="sm" style="display:inline-flex;align-items:center;gap:6px">CU 到期 / 月刷新日（可选）<input id="accolabexp" class="ain" type="date" style="width:auto" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}></label>
         <button type="button" class="btn mini-btn" data-acc="colab-save" ${ACC.busy ? "disabled" : ""}>保存日期</button>

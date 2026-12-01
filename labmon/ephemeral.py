@@ -1087,9 +1087,15 @@ def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
     }
 
 
-_COLAB_BALANCE_RE = re.compile(r"current\s+balance\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
-_COLAB_RATE_RE = re.compile(r"usage\s+rate\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
-_COLAB_ACTIVE_RE = re.compile(r"active\s+assignments\s*[:=]\s*([0-9]+)", re.IGNORECASE)
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_COLAB_BALANCE_RE = re.compile(r"(?:current\s+)?balance(?:\s*\([^)]*\))?\s*[:=]?\s*~?\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_COLAB_RATE_RE = re.compile(
+    r"(?:(?:usage|consumption|burn|compute|current)\s+rate(?:\s*\([^)]*\))?\s*[:=]?"
+    r"|\brate(?:\s*\([^)]*\))?\s*[:=])\s*~?\s*([0-9]+(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
+_COLAB_RATE_UNIT_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:compute\s+units?|cu)\s*/\s*(?:hr|hour|h)\b", re.IGNORECASE)
+_COLAB_ACTIVE_RE = re.compile(r"active\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)", re.IGNORECASE)
 _COLAB_AUTH_ERR_RE = re.compile(
     r"not\s+logged\s+in|login\s+required|please\s+run\s+.*colab\s+login|oauth|unauthorized|unauthenticated|no\s+credentials|credentials\s+not\s+found|invalid_grant",
     re.IGNORECASE,
@@ -1121,15 +1127,16 @@ def find_colab_bin(explicit: str | None = None) -> str:
 
 
 def parse_colab_usage(text: str) -> dict:
-    """解析 `colab usage` 输出中的 Current balance、Usage rate、Active assignments。"""
+    """解析 `colab usage` 输出中的 Current balance、Usage rate、Active assignments（先剥离 ANSI 转义码）。"""
+    clean = _ANSI_RE.sub("", text or "")
     out: dict = {}
-    m = _COLAB_BALANCE_RE.search(text or "")
+    m = _COLAB_BALANCE_RE.search(clean)
     if m:
         out["balance"] = round(float(m.group(1)), 2)
-    m = _COLAB_RATE_RE.search(text or "")
+    m = _COLAB_RATE_RE.search(clean) or _COLAB_RATE_UNIT_RE.search(clean)
     if m:
         out["rate"] = round(float(m.group(1)), 2)
-    m = _COLAB_ACTIVE_RE.search(text or "")
+    m = _COLAB_ACTIVE_RE.search(clean)
     if m:
         out["active"] = int(m.group(1))
     return out
@@ -1150,21 +1157,22 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, ena
         print(f"[labmon] 执行 `{exe} usage` 失败：{e}", file=sys.stderr)
         return 3
     combined = "\n".join(x for x in (proc.stdout, proc.stderr) if x).strip()
+    clean_out = _ANSI_RE.sub("", combined).strip()
     if proc.returncode != 0:
-        if _COLAB_AUTH_ERR_RE.search(combined):
+        if _COLAB_AUTH_ERR_RE.search(clean_out):
             print(
                 "[labmon] 本机 google-colab-cli 尚未登录 Google 账号或登录已过期。\n"
                 "请先在本机终端执行 `colab login` 完成 OAuth 登录后重试（看板绝不托管个人 Google 凭据）。",
                 file=sys.stderr,
             )
-            if combined:
-                print(f"[labmon] 原始输出：{combined[:300]}", file=sys.stderr)
+            if clean_out:
+                print(f"[labmon] 原始输出：{clean_out[:300]}", file=sys.stderr)
             return 3
-        print(f"[labmon] `{exe} usage` 退出码 {proc.returncode}：{combined[:300] or '无输出'}", file=sys.stderr)
+        print(f"[labmon] `{exe} usage` 退出码 {proc.returncode}：{clean_out[:300] or '无输出'}", file=sys.stderr)
         return 3
-    parsed = parse_colab_usage(combined)
+    parsed = parse_colab_usage(clean_out)
     if not parsed:
-        if _COLAB_AUTH_ERR_RE.search(combined):
+        if _COLAB_AUTH_ERR_RE.search(clean_out):
             print(
                 "[labmon] 本机 google-colab-cli 尚未登录 Google 账号。请先执行 `colab login` 登录后重试。",
                 file=sys.stderr,
@@ -1172,10 +1180,17 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, ena
             return 3
         print(
             "[labmon] 无法从 `colab usage` 输出中解析 Current balance / Usage rate / Active assignments。\n"
-            f"[labmon] 原始输出：{combined[:300] or '（空）'}",
+            f"[labmon] 原始输出：{clean_out[:300] or '（空）'}",
             file=sys.stderr,
         )
         return 3
+    if "rate" not in parsed:
+        excerpt = " | ".join(line.strip() for line in clean_out.splitlines() if line.strip())[:240]
+        print(
+            "[labmon] 提示：未从 `colab usage` 输出中解析到消耗速率（CU/hr）；"
+            f"若当前无活跃实例可忽略，否则请检查输出：{excerpt or '（空）'}",
+            file=sys.stderr,
+        )
     payload = dict(parsed)
     if enable:
         payload["enabled"] = True

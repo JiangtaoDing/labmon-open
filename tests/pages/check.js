@@ -3580,11 +3580,13 @@ t("overview", "推模式临时主机与个人 Colab（#213、#281）：Colab 徽
   has(home, "临时离线");
   ok(!run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-t4-01"))').some(a => a.msg.includes("worker 不在")), "在线临时主机不报 worker 不在");
   ok(!run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-l4-down"))').some(a => a.msg.includes("labmon worker start")), "离线临时主机不提示 labmon worker start");
-  // 开启个人 my_colab 且有数据时，主机表上方渲染一行紧凑个人摘要
+  // 开启个人 my_colab 且有数据时，主机表上方渲染独立紧凑 .colab-bar（不复用 .strip，避免窄屏底部孤行）
   const withColab = JSON.parse(JSON.stringify(OVEPH));
   withColab.my_colab = {enabled: true, balance: 85.5, rate: 1.96, active: 1, updated: withColab.generated - 120, expire_at: "2026-12-01"};
   const homeC = page(ovCtx(withColab, RR), "#/"); clean(homeC, "ephemeral my_colab #/");
   has(homeC, "我的 Colab"); has(homeC, "85.5 CU"); has(homeC, "1.96 CU/hr"); has(homeC, "活跃 <b>1</b> 台");
+  has(homeC, 'class="card colab-bar"'); has(homeC, 'class="colab-hd"'); has(homeC, 'class="colab-stats"'); has(homeC, 'class="colab-stat"');
+  ok(!homeC.includes('class="card strip"'), "总览 Colab 摘要条不应再复用 .strip");
   // 主机页：展示紧凑 Colab 运行时信息条（硬件、已跑时长、Drive/本地盘余量、断连续跑提示），隐藏续租/借用/临时指令
   const hp = page(C, "#/host/colab-t4-01"); clean(hp, "ephemeral #/host/colab-t4-01");
   has(hp, "Colab 运行时"); has(hp, "inst-t4-01"); has(hp, "已跑 3.5h / 24h"); has(hp, "约 1.96 CU/hr");
@@ -3624,13 +3626,15 @@ ta("overview", "#288 我的 Colab 在线实例聚合、项目下拉一键复制�
     return {ok: true, status: 200, json: async () => structuredClone(S)};
   };
   const meUser = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "public", entry_name: "公网",
-                  own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"], colab: {enabled: false}};
+                  own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"],
+                  colab: {enabled: false, balance: 85.5, rate: 1.96, active: 1}};
   const A = mkCtx(ovSrc, S, {hash: "#/me", filename: "overview.js", path: "/pfx/", fetch: fakeFetch, me: meUser});
   A.RR = RR;
   const meHtml = page(A, "#/me");
   clean(meHtml, "#288 我的 Colab 聚合");
   has(meHtml, "本人在线 Colab 实例");
-  has(meHtml, "Colab T4 #1"); has(meHtml, "Colab · T4"); has(meHtml, "已跑 3.5h / 24h"); has(meHtml, "Google Drive 剩 12.4/15.0 GiB");
+  has(meHtml, "Colab T4 #1"); has(meHtml, "Colab · T4"); has(meHtml, "已跑 3.5h / 24h"); has(meHtml, "约 1.96 CU/hr"); has(meHtml, "Google Drive 剩 12.4/15.0 GiB");
+  has(meHtml, "默认关闭 · 1.96 CU/hr");
   has(meHtml, 'href="#/host/colab-t4-01"');
   has(meHtml, 'data-ephstop="open"');
   has(meHtml, 'data-colabproj');
@@ -3655,6 +3659,45 @@ ta("overview", "#288 我的 Colab 在线实例聚合、项目下拉一键复制�
   const roUser = {...meUser, write: false, own: []};
   const R = mkCtx(ovSrc, JSON.parse(JSON.stringify(OVEPH)), {hash: "#/host/colab-t4-01", filename: "overview.js", me: roUser});
   ok(!page(R, "#/host/colab-t4-01").includes('data-ephstop="open"'), "无项目写权限用户不应显示停止按钮");
+});
+
+ta("overview", "#364 poll 仅 D.my_colab 变化触发重绘并同步 ME.colab，account 开关保存即时同步 D.my_colab", async () => {
+  const S0 = JSON.parse(JSON.stringify(OVEPH));
+  S0.my_colab = {enabled: true, balance: 85.5, rate: 1.96, active: 1, updated: S0.generated - 60, expire_at: "2026-12-15"};
+  let nextSnap = JSON.parse(JSON.stringify(S0));
+  let savedColab = {...S0.my_colab};
+  const meUser = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网",
+                  own: [], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"], colab: {...S0.my_colab}};
+  const fakeFetch = async (u, o) => {
+    const body = o?.body ? JSON.parse(o.body) : null;
+    if (u === "overview.json") return {ok: true, status: 200, json: async () => structuredClone(nextSnap)};
+    if (u === "api/me") return {ok: true, status: 200, json: async () => ({...structuredClone(meUser), colab: {...savedColab}})};
+    if (u === "api/ephemeral/colab") {
+      savedColab = {...savedColab, ...body};
+      if (savedColab.enabled) nextSnap.my_colab = {...savedColab}; else delete nextSnap.my_colab;
+      return {ok: true, status: 200, json: async () => ({ok: true, colab: {...savedColab}})};
+    }
+    return {ok: true, status: 200, json: async () => ({ok: true})};
+  };
+  const C = mkCtx(ovSrc, S0, {hash: "#/", filename: "overview.js", fetch: fakeFetch, me: meUser});
+  C.RR = RR;
+  has(page(C, "#/"), "85.5 CU");
+  // 1) D.generated 不变，仅 D.my_colab 更新（模拟 labmon colab sync）：poll() 必须触发重绘并同步 ME.colab
+  nextSnap.my_colab = {...S0.my_colab, balance: 71.2, rate: 2.4, active: 2};
+  await run(C, "poll()");
+  has(el(C, "view").innerHTML, "71.2 CU");
+  has(el(C, "view").innerHTML, "2.4 CU/hr");
+  ok(run(C, "ME.colab.balance") === 71.2 && run(C, "ME.colab.rate") === 2.4, "poll 应同步更新 ME.colab");
+  // 2) 另一端关闭总览摘要（D.my_colab 消失）：poll() 隐藏摘要条且保留 ME.colab 历史余额，仅置 enabled=false
+  delete nextSnap.my_colab;
+  await run(C, "poll()");
+  ok(!el(C, "view").innerHTML.includes("我的 Colab"), "关闭后总览应立即隐藏 Colab 摘要条");
+  ok(run(C, "ME.colab.enabled") === false && run(C, "ME.colab.balance") === 71.2, "关闭时应保留 ME.colab 已有余额");
+  // 3) 在「我的账号」点击开启总览摘要：不等下次采集，D.my_colab 与 ME.colab 立即同步，切回总览立刻可见
+  page(C, "#/me");
+  await run(C, `accAct("colab-toggle")`);
+  ok(run(C, "D.my_colab?.enabled") === true && run(C, "ME.colab?.enabled") === true, "colab-toggle 后应即时同步 D.my_colab 与 ME.colab");
+  has(page(C, "#/"), "我的 Colab");
 });
 t("project", "项目页临时主机与云盘存储（#213、#281）：Colab 徽标、资源卡区隔实验室共享盘与云盘、云盘 < 1 GiB 标红、时间线与明细展示 artifact_dir 及三类告警", () => {
   const C = pjCtx(PJEPH, EVN), h = app(C);

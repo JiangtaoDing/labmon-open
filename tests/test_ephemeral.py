@@ -985,6 +985,74 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(EP.get_colab("amy")["enabled"])
 
+    def test_parse_colab_usage_ansi_variants_and_missing_rate_hint(self):
+        """#364：parse_colab_usage 先去 ANSI、放宽速率变体、防误匹配，且缺失 rate 时显式提示。"""
+        ansi_out = (
+            "\x1b[1mCurrent balance:\x1b[0m \x1b[32m85.50\x1b[0m compute units\n"
+            "\x1b[1mUsage rate:\x1b[0m \x1b[33m1.96\x1b[0m compute units/hr\n"
+            "\x1b[1mActive assignments:\x1b[0m \x1b[36m2\x1b[0m\n"
+        )
+        self.assertEqual(EP.parse_colab_usage(ansi_out), {"balance": 85.5, "rate": 1.96, "active": 2})
+        self.assertEqual(
+            EP.parse_colab_usage("Balance: 42.0 CU\nConsumption rate (CU/hr): ~2.5\nActive assignments: 1"),
+            {"balance": 42.0, "rate": 2.5, "active": 1},
+        )
+        self.assertEqual(EP.parse_colab_usage("Current balance: 50 CU\nBurn rate: 1.8 CU/h"), {"balance": 50.0, "rate": 1.8})
+        self.assertEqual(EP.parse_colab_usage("Current balance: 50 CU\nRate: 3.2"), {"balance": 50.0, "rate": 3.2})
+        self.assertEqual(EP.parse_colab_usage("Current balance: 50 CU\nCurrent usage: 4.1 CU/hr"), {"balance": 50.0, "rate": 4.1})
+        # 误匹配防护：rate limit 不应被当成消耗速率
+        self.assertEqual(EP.parse_colab_usage("Current balance: 50 CU\nrate limit: 429"), {"balance": 50.0})
+
+        # 缺失 rate 时，sync_colab_usage 向 stderr 输出显式提示，且 --dry-run stdout 保持合法 JSON
+        fake_no_rate = Path(self.tmp.name) / "colab_no_rate"
+        fake_no_rate.write_text(
+            "#!/bin/sh\n"
+            "printf '\\033[1mCurrent balance:\\033[0m 60.00 CU\\nActive assignments: 0\\n'\n"
+        )
+        fake_no_rate.chmod(0o755)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
+            rc = EP.sync_colab_usage(colab_bin=str(fake_no_rate), dry_run=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out_buf.getvalue()), {"balance": 60.0, "active": 0})
+        self.assertIn("CU/hr", err_buf.getvalue())
+        self.assertIn("Current balance: 60.00 CU", err_buf.getvalue())
+
+    def test_admin_primary_root_includes_my_colab_when_enabled(self):
+        """#364：主节点管理员启用个人 Colab 摘要时，GET / 不走静态 index.html，首屏即带 my_colab。"""
+        base_snap = {
+            "generated": time.time(), "lan": True, "hosts": [], "projects": [], "archived": [],
+            "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "event_kinds": {},
+        }
+        ST.save_json(ST.state_dir() / "snapshot.json", base_snap)
+        static_html = "<!doctype html><script>const DATA = {}; const ME = null;</script><!-- STATIC_INDEX_SENTINEL -->"
+        (ST.state_dir() / "index.html").write_text(static_html, encoding="utf-8")
+
+        def _get_root():
+            req = urlreq.Request(self.base + "/", headers={"Authorization": f"Bearer {self.boss_tok}"}, method="GET")
+            with urlreq.urlopen(req, timeout=5) as r:
+                return r.status, r.read().decode("utf-8")
+
+        # 未启用时走静态 index.html
+        code, body = _get_root()
+        self.assertEqual(code, 200)
+        self.assertIn("STATIC_INDEX_SENTINEL", body)
+
+        # 启用个人 Colab 后必须现渲染注入 my_colab
+        EP.save_colab("boss", {"enabled": True, "balance": 66.5, "rate": 1.96, "active": 1})
+        code, body = _get_root()
+        self.assertEqual(code, 200)
+        self.assertNotIn("STATIC_INDEX_SENTINEL", body)
+        self.assertIn('"my_colab"', body)
+        self.assertIn("66.5", body)
+        self.assertIn("1.96", body)
+
+        # 关闭后恢复走静态 index.html
+        EP.save_colab("boss", {"enabled": False})
+        code, body = _get_root()
+        self.assertEqual(code, 200)
+        self.assertIn("STATIC_INDEX_SENTINEL", body)
+
     def test_client_remote_stop_terminates_child_and_unassigns(self):
         """客户端收到心跳响应 action='stop' 时向子进程发 SIGTERM、等待回写 checkpoint、上报终态并自动尝试 unassign_runtime()。"""
         ckpt = Path(self.tmp.name) / "ckpt.saved"

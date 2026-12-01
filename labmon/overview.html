@@ -151,6 +151,14 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .strip .rn { margin: 0; flex-wrap: nowrap; gap: 6px; }
 .strip .rn .btn { min-height: 28px; padding-top: 2px; padding-bottom: 2px; }
 .strip > .rn-err { grid-column: 1 / -1; margin-top: 0; }
+/* 总览页个人 Colab 紧凑摘要条（#364）：桌面端一行排开，窄屏首行标题+管理两端对齐、次行指标项独立折行无孤行 */
+.colab-bar { display: flex; align-items: center; gap: 8px 14px; font-size: 12.5px; margin-bottom: 10px; }
+.colab-hd { display: contents; }
+.colab-title { order: 1; display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap; }
+.colab-title > .ico { width: 16px; height: 16px; color: var(--muted); flex-shrink: 0; }
+.colab-stats { order: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; flex: 1 1 auto; min-width: 0; }
+.colab-stat { white-space: nowrap; max-width: 100%; overflow-wrap: anywhere; }
+.colab-act { order: 3; flex-shrink: 0; margin-left: auto; }
 /* 任务卡里的占用时间线（common.js 的 tlSvg）：每台主机每张卡一行 */
 #tlbar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; max-width: 100%; }
 #tlbar .btn { min-height: 24px; padding: 1px 9px; }
@@ -985,6 +993,11 @@ body.more-open { overflow: hidden; }
   .strip { grid-template-columns: minmax(0, 1fr); }
   .strip .rn { flex-wrap: wrap; }
   .strip .rn .btn { min-height: 34px; padding: 4px 10px; }
+  .colab-bar { flex-direction: column; align-items: stretch; gap: 6px; }
+  .colab-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .colab-title { order: 0; }
+  .colab-stats { order: 0; gap: 4px 10px; }
+  .colab-act { order: 0; margin-left: 0; }
   .kpis, .kpis.k5 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
   .kpis.k5 > :last-child { grid-column: span 2; }                       /* 5 张两列排：最后一张横跨，不孤零零占半行 */
   .kpi { padding: 7px 10px 8px; }
