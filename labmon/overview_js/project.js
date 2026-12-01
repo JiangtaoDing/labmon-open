@@ -40,7 +40,7 @@ function regTally(x, qs, p) {
 }
 // 项目「管理」抽屉每台主机一行的条与数：按在跑、在等、跑完、没读到分色（颜色与上面的图例同一份 REG_ST）
 const REG_ST = [["run", "在跑", "var(--ok)"], ["wait", "在等", "var(--warn)"], ["done", "跑完", "var(--faint)"], ["unk", "没读到进度", "var(--line)"]];
-const tallyBar = (n, all) => `<div class="bar thin rg-bar">${REG_ST.map(([k, , c]) => n[k] ? `<i style="width:${100 * n[k] / all}%;background:${c}"></i>` : "").join("")}</div>`;
+const tallyBar = (n, all) => segBar(all ? REG_ST.map(([k, , c]) => ({w: 100 * (n[k] || 0) / all, bg: c})) : [], {cls: "bar thin rg-bar"});
 const tallyHtml = (n, all) => `<span class="rg-n">${all} 条清单：${REG_ST.filter(([k]) => n[k]).map(([k, t, c]) => k === "unk" ? `<span class="mut" ${tip("这几条的进度没读到")}>${n[k]} 条${t}</span>`
   : `<span style="color:${k === "done" ? "var(--muted)" : c}">${n[k]} ${t}</span>`).join(" · ")}</span>`;
 // 项目页收起的车道（只在登记里有的、跑完久了没动，collect._quiet；项目快照的 quiet）：抽屉的逐条清单不列
@@ -545,7 +545,7 @@ function cfAlerts(X) {
   const SL = X.c.stale, st = Math.max(0, ok("stale_min")), siv = X.c.interval_fixed ? +SL.iv || iv : iv, floor = SL.runs * siv;
   const lim = X.dirty.has("interval") || X.dirty.has("stale_min") ? Math.max(floor, st * 60) + SL.pad : +SL.s, span = lim * 1.3;
   return row("al-gpu", ["gpu_idle_util", "gpu_idle_min"], "zap", `GPU 利用率（近 10 分钟平均，保活按 0 算）低于 ${n("gpu_idle_util", 52)} % 持续 ${n("gpu_idle_min")} 分钟，算空闲、告警`,
-      `<div class="bar thin"><i style="width:${u}%;background:color-mix(in srgb, var(--warn) 55%, transparent)"></i><b style="left:${u}%"></b></div><span>0 · 低于 ${+u.toFixed(1)}% 算空闲 · 100%</span>`)
+      `${segBar([{w: u, bg: "color-mix(in srgb, var(--warn) 55%, transparent)"}], {cls: "bar thin", marks: `<b style="left:${u}%"></b>`})}<span>0 · 低于 ${+u.toFixed(1)}% 算空闲 · 100%</span>`)
     + row("al-stale", ["stale_min"], "clock", `数据 ${n("stale_min")} 分钟没更新，算过期`,
       `<div class="bar thin tks" style="--st:${(100 * siv / span).toFixed(3)}%"><b style="left:${(100 * lim / span).toFixed(2)}%"></b></div>`
       + `<span ${tip(`labmon wait 的 collector_stale 与项目页顶栏“N 分钟未更新”都按这个门槛：${SL.runs} 次采集与填的值取大，再加 ${cfDur("", SL.pad)}`)}>实际按 ${cfDur("", lim)}：`

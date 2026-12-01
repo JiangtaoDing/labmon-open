@@ -15,13 +15,14 @@ function sharedParts() {
 const dirList = rs => rs.slice(0, 6).map(r => `${r.name} ${g1(r.gb)} GiB`).join("\n") + (rs.length > 6 ? `\n… 共 ${rs.length} 个目录` : "");
 function sharedBar(x, thin) {
   const P = gb => 100 * gb / x.dk.total;
-  let s = Object.entries(x.byP).map(([p, rs]) => seg(P(x.sum(rs)), color(p), `${p}：${g1(x.sum(rs))} GiB\n${dirList(rs)}`, thin ? "" : p)).join("");
-  if (x.common.length) s += seg(P(x.sum(x.common)), "var(--faint)", `公共目录 ${g1(x.sum(x.common))} GiB\n${dirList(x.common)}`, thin ? "" : "公共");
-  if (x.rest.length) s += seg(P(x.sum(x.rest)), "var(--muted)", `我们的其他目录 ${g1(x.sum(x.rest))} GiB（没登记队列的项目、旧目录）\n${dirList(x.rest)}`, thin ? "" : "其他目录");
+  const segs = Object.entries(x.byP).map(([p, rs]) => seg(P(x.sum(rs)), color(p), `${p}：${g1(x.sum(rs))} GiB\n${dirList(rs)}`, thin ? "" : p));
+  if (x.common.length) segs.push(seg(P(x.sum(x.common)), "var(--faint)", `公共目录 ${g1(x.sum(x.common))} GiB\n${dirList(x.common)}`, thin ? "" : "公共"));
+  if (x.rest.length) segs.push(seg(P(x.sum(x.rest)), "var(--muted)", `我们的其他目录 ${g1(x.sum(x.rest))} GiB（没登记队列的项目、旧目录）\n${dirList(x.rest)}`, thin ? "" : "其他目录"));
   const oc = "color-mix(in srgb, var(--muted) 45%, var(--soft))";          // 别人的用量淡一些，突出我们自己的
-  s += x.others == null ? seg(P(Math.max(0, x.used - x.ours)), oc, `其余已用 ${g1(Math.max(0, x.used - x.ours))} GiB（还有 ${x.pending} 个目录没统计完，暂不区分我们的与别人的）`, "", "hatch")
-    : seg(P(x.others), oc, `其他人的 ${g1(x.others)} GiB（总已用 − 我们目录下的）；按人看在组内服务器的「共享盘」`, thin ? "" : "其他人", "hatch");
-  return `<div class="bar ${thin ? "thin" : "big"}" style="flex:1;overflow:hidden">${s}${x.dk.warn_gb ? `<b style="left:${100 - P(x.dk.warn_gb)}%" ${tip(`剩余低于 ${x.dk.warn_gb} GiB 告警`)}></b>` : ""}</div>`;
+  segs.push(x.others == null ? seg(P(Math.max(0, x.used - x.ours)), oc, `其余已用 ${g1(Math.max(0, x.used - x.ours))} GiB（还有 ${x.pending} 个目录没统计完，暂不区分我们的与别人的）`, "", "hatch")
+    : seg(P(x.others), oc, `其他人的 ${g1(x.others)} GiB（总已用 − 我们目录下的）；按人看在组内服务器的「共享盘」`, thin ? "" : "其他人", "hatch"));
+  const marks = x.dk.warn_gb ? `<b style="left:${100 - P(x.dk.warn_gb)}%" ${tip(`剩余低于 ${x.dk.warn_gb} GiB 告警`)}></b>` : "";
+  return segBar(segs, {cls: `bar ${thin ? "thin" : "big"}`, style: "flex:1", marks});
 }
 const G = b => b == null ? "—" : b >= GIB ? g1(b / GIB) + " GiB" : Math.round(b / 2 ** 20) + " MiB";
 
@@ -60,27 +61,29 @@ const lwHeat = L => L?.risk ? {lv: "hi", ic: "", txt: `本地盘 ${g1(lwOut(L))}
 // labmon 之外的各段：扫出的目录一段一段（过门槛用 --heat，否则灰），其余几处、没分到目录的淡一些；P 把 GiB 换成条上的百分比；shm 带上 /dev/shm 一段
 function lwSegs(L, P, shm = false) {
   const sc = L.scan, hot = L.risk ? "var(--heat)" : "var(--muted)", pale = `color-mix(in srgb, ${hot} 45%, var(--soft))`;
-  let s = (sc?.top || []).map(([p, g, m]) => seg(P(g), hot, `${lwPath(p)}\n${G(g * GIB)}${m ? `，最近写入 ${ago(m)}` : ""}`, lwPath(p).split("/").filter(Boolean).pop() || "/", "hatch")).join("");
-  if (sc?.more?.[1] > 0) s += seg(P(sc.more[1]), pale, `其余 ${sc.more[0]} 处 ${G(sc.more[1] * GIB)}`, "", "hatch");
+  const segs = (sc?.top || []).map(([p, g, m]) => seg(P(g), hot, `${lwPath(p)}\n${G(g * GIB)}${m ? `，最近写入 ${ago(m)}` : ""}`, lwPath(p).split("/").filter(Boolean).pop() || "/", "hatch"));
+  if (sc?.more?.[1] > 0) segs.push(seg(P(sc.more[1]), pale, `其余 ${sc.more[0]} 处 ${G(sc.more[1] * GIB)}`, "", "hatch"));
   const rest = L.user - (sc?.b || 0);
-  if (rest > 0.05) s += seg(P(rest), pale, sc ? `没分到目录的 ${G(rest * GIB)}：扫过以后新写的、还没扫到的，或起算以前写的` : `labmon 之外 ${G(rest * GIB)}：还没扫路径`, "", "hatch");
-  if (shm && L.shm) s += seg(P(L.shm), hot, `/dev/shm（容器私有的内存盘）${G(L.shm * GIB)}：续租同样清空`, "/dev/shm", "hatch");
-  return s;
+  if (rest > 0.05) segs.push(seg(P(rest), pale, sc ? `没分到目录的 ${G(rest * GIB)}：扫过以后新写的、还没扫到的，或起算以前写的` : `labmon 之外 ${G(rest * GIB)}：还没扫路径`, "", "hatch"));
+  if (shm && L.shm) segs.push(seg(P(L.shm), hot, `/dev/shm（容器私有的内存盘）${G(L.shm * GIB)}：续租同样清空`, "/dev/shm", "hatch"));
+  return segs;
 }
 // 总量条：labmon 的缓存与单格临时用项目色（loc：worker 的 storage.local，字节，主机才有），labmon 之外的见 lwSegs（斜纹，过门槛变 --heat）；
 // 测不准的（不是有配额的 overlay）其余已用一段灰。资源行（主机页资源卡、组内服务器抽屉）按根盘总量（容器配额）画，与别的资源行一样满了就是满了；
 // whole：明细（lwBlock）里按开机以来写的总量（加 /dev/shm）画，看得出各部分的比例
 function lwBar(L, loc = {}, whole = false) {
   const P = g => 100 * g / (whole ? Math.max(L.used + (L.shm || 0), 0.001) : L.total || 1);
-  let s = "", m = 0;
+  const segs = [];
+  let m = 0;
   for (const [p, v] of Object.entries(loc || {})) {
-    if (v.cache) s += seg(P(v.cache / GIB), color(p), `${p} 缓存 $LABMON_CACHE：${G(v.cache)}`, p);
-    if (v.scratch) s += seg(P(v.scratch / GIB), color(p), `${p} 单格临时 $LABMON_SCRATCH：${G(v.scratch)}`, "", "resv");
+    if (v.cache) segs.push(seg(P(v.cache / GIB), color(p), `${p} 缓存 $LABMON_CACHE：${G(v.cache)}`, p));
+    if (v.scratch) segs.push(seg(P(v.scratch / GIB), color(p), `${p} 单格临时 $LABMON_SCRATCH：${G(v.scratch)}`, "", "resv"));
     m += (v.cache + v.scratch) / GIB;
   }
-  if ((L.own || 0) - m > 0.05) s += seg(P(L.own - m), "var(--faint)", `labmon 的其他文件 ${G((L.own - m) * GIB)}（扫描索引等）`);
-  s += L.ok ? lwSegs(L, P, whole) : seg(P(L.user), "var(--line)", `其余已用 ${G(L.user * GIB)}：根盘不是有配额的 overlay，含镜像自带的，测不准开机以来写了多少`);
-  return `<div class="bar big" style="${whole ? "margin:6px 0" : "flex:1"};overflow:hidden">${s}</div>`;
+  if ((L.own || 0) - m > 0.05) segs.push(seg(P(L.own - m), "var(--faint)", `labmon 的其他文件 ${G((L.own - m) * GIB)}（扫描索引等）`));
+  if (L.ok) segs.push(...lwSegs(L, P, whole));
+  else segs.push(seg(P(L.user), "var(--line)", `其余已用 ${G(L.user * GIB)}：根盘不是有配额的 overlay，含镜像自带的，测不准开机以来写了多少`));
+  return segBar(segs, {cls: "bar big", style: whole ? "margin:6px 0" : "flex:1"});
 }
 // 资源行右边的数字：已用 / 总量，labmon 之外的（过门槛用 --heat）
 const lwVal = L => `${g1(L.used)} / ${Math.round(L.total)} GiB${L.ok ? `<span class="mut">labmon 之外 ${heatNum(lwHeat(L), g1(L.user))}</span>` : `<span class="mut">测不准</span>`}`;
@@ -130,21 +133,22 @@ function mini(pts, c) {
 }
 function diskBar(K) {
   const T = K.df.total, os = K.owners.filter(o => o.b > 0), main = os.slice(0, 7), rest = os.slice(7), rb = rest.reduce((a, o) => a + o.b, 0);
-  let s = main.map(o => seg(100 * o.b / T, DKC(o.name), `${o.name}：${GB(o.b)} GiB（${o.dirs.map(d => d + "/").join("、")}）`, o.name)).join("");
-  if (rb) s += seg(100 * rb / T, "var(--muted)", `其他 ${rest.length} 个：${GB(rb)} GiB\n` + rest.map(o => `${o.name} ${GB(o.b)}`).join("\n"), "其他");
-  if (K.unscanned > GIB) s += seg(100 * K.unscanned / T, "var(--muted)", `未统计 ${GB(K.unscanned)} GiB：df 已用 − 已统计的各目录${K.pending ? `（还有 ${K.pending} 个目录没扫）` : "（统计以后的变化）"}`, "", "hatch");
+  const segs = main.map(o => seg(100 * o.b / T, DKC(o.name), `${o.name}：${GB(o.b)} GiB（${o.dirs.map(d => d + "/").join("、")}）`, o.name));
+  if (rb) segs.push(seg(100 * rb / T, "var(--muted)", `其他 ${rest.length} 个：${GB(rb)} GiB\n` + rest.map(o => `${o.name} ${GB(o.b)}`).join("\n"), "其他"));
+  if (K.unscanned > GIB) segs.push(seg(100 * K.unscanned / T, "var(--muted)", `未统计 ${GB(K.unscanned)} GiB：df 已用 − 已统计的各目录${K.pending ? `（还有 ${K.pending} 个目录没扫）` : "（统计以后的变化）"}`, "", "hatch"));
   const lg = [...main.map(o => [DKC(o.name), `${o.name} ${GB(o.b)}`, ""]), ...(rb ? [["var(--muted)", `其他 ${GB(rb)}`, ""]] : []),
     ...(K.unscanned > GIB ? [["var(--muted)", `未统计 ${GB(K.unscanned)}`, "hatch"]] : []), ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""]];
-  return `<div class="bar big" style="overflow:hidden">${s}<b style="left:${100 - 100 * K.warn_gb * GIB / T}%" ${tip(`剩余低于 ${K.warn_gb} GiB 告警`)}></b></div>
+  return `${segBar(segs, {cls: "bar big", marks: `<b style="left:${100 - 100 * K.warn_gb * GIB / T}%" ${tip(`剩余低于 ${K.warn_gb} GiB 告警`)}></b>`})}
     <div class="legend">${lg.map(([c, t, cl]) => `<span><i class="dot ${cl}" style="background:${c}"></i>${esc(t)}</span>`).join("")}</div>`;
 }
 function diskBarSelf(K, me) {
   const T = K.df.total, myB = me?.b || 0, other = Math.max(0, K.df.used - myB);
-  let s = myB > 0 ? seg(100 * myB / T, DKC(me.name), `${me.name}：${GB(myB)} GiB（${(me.dirs || []).map(d => d + "/").join("、")}）`, me.name) : "";
-  if (other > 0) s += seg(100 * other / T, "var(--muted)", `其他已用：${GB(other)} GiB（总已用 − 本人已统计目录）`, "其他已用", "hatch");
+  const segs = [];
+  if (myB > 0) segs.push(seg(100 * myB / T, DKC(me.name), `${me.name}：${GB(myB)} GiB（${(me.dirs || []).map(d => d + "/").join("、")}）`, me.name));
+  if (other > 0) segs.push(seg(100 * other / T, "var(--muted)", `其他已用：${GB(other)} GiB（总已用 − 本人已统计目录）`, "其他已用", "hatch"));
   const lg = [...(myB > 0 ? [[DKC(me.name), `${me.name} ${GB(myB)} GiB`, ""]] : []),
     ...(other > 0 ? [["var(--muted)", `其他已用 ${GB(other)} GiB`, "hatch"]] : []), ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""]];
-  return `<div class="bar big" style="overflow:hidden">${s}<b style="left:${100 - 100 * K.warn_gb * GIB / T}%" ${tip(`剩余低于 ${K.warn_gb} GiB 告警`)}></b></div>
+  return `${segBar(segs, {cls: "bar big", marks: `<b style="left:${100 - 100 * K.warn_gb * GIB / T}%" ${tip(`剩余低于 ${K.warn_gb} GiB 告警`)}></b>`})}
     <div class="legend">${lg.map(([c, t, cl]) => `<span><i class="dot ${cl}" style="background:${c}"></i>${esc(t)}</span>`).join("")}</div>`;
 }
 function diskTab() {
@@ -179,7 +183,7 @@ function diskTab() {
       <td><i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${o.person || o.public ? "" : ` <span class="sm mut nw">目录</span>`}</td>
       <td colspan="8" class="sm mut">还没扫（${o.pending} 个目录排着）</td></tr>` : `<tr class="link${h ? " heat-" + h.lv : ""}" tabindex="0" data-drw="${esc(DH.person(o.name))}">
       <td><i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${o.person || o.public ? "" : ` <span class="sm mut nw" ${tip("不在人员名单里：按目录名列出；点开可以归给某人或「公共」")}>目录</span>`}${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}</td>
-      <td class="dkb"><div class="row" style="flex-wrap:nowrap"><div class="bar thin" style="flex:1"><i style="width:${100 * o.b / (K.owners[0]?.b || 1)}%;background:${DKC(o.name)}"></i></div><span class="sm num nw">${GB(o.b)}</span></div></td>
+      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / (K.owners[0]?.b || 1), bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw">${GB(o.b)}</span></div></td>
       <td class="r">${heatNum(h, dGB(o.d24))}</td><td class="r hide-sm">${heatNum(h, dGB(o.d7))}</td><td class="hide-sm">${mini(o.spark, DKC(o.name))}</td>
       <td class="r" ${tip("最后修改在 90 天以前的文件")}>${GB(o.cold)}</td><td class="r hide-sm">${o.n.toLocaleString()}</td><td class="r sm hide-sm">${ago(o.m)}</td>
       <td class="r sm mut" ${tip(o.pending ? `还有 ${o.pending} 个目录没扫` : "这人各目录里最久没重扫的那个")}>${o.pending ? `还差 ${o.pending} 个` : ago(o.t0)}</td></tr>`; }).join("");
@@ -226,18 +230,18 @@ function workDiskBar(wd, thin = false) {
   const common = (wd.dirs || []).filter(d => !d.p && COMMON.has(d.name));
   const rest = (wd.dirs || []).filter(d => !d.p && !COMMON.has(d.name));
   const sumB = xs => xs.reduce((a, d) => a + (d.b || 0), 0);
-  let s = projs.map(([p, v]) => seg(P((v.b || 0) / GIB), color(p), `${p}：${GB(v.b)} GiB${v.d24 ? `（24 小时 ${dGB(v.d24)}）` : ""}`, thin ? "" : p)).join("");
+  const segs = projs.map(([p, v]) => seg(P((v.b || 0) / GIB), color(p), `${p}：${GB(v.b)} GiB${v.d24 ? `（24 小时 ${dGB(v.d24)}）` : ""}`, thin ? "" : p));
   const cb = sumB(common);
-  if (cb > 0) s += seg(P(cb / GIB), "var(--faint)", `公共目录 ${GB(cb)} GiB（${common.map(d => d.name).join("、")}）`, thin ? "" : "公共");
+  if (cb > 0) segs.push(seg(P(cb / GIB), "var(--faint)", `公共目录 ${GB(cb)} GiB（${common.map(d => d.name).join("、")}）`, thin ? "" : "公共"));
   const rb = sumB(rest);
-  if (rb > 0) s += seg(P(rb / GIB), "var(--muted)", `工作盘其他目录 ${GB(rb)} GiB`, thin ? "" : "其他");
+  if (rb > 0) segs.push(seg(P(rb / GIB), "var(--muted)", `工作盘其他目录 ${GB(rb)} GiB`, thin ? "" : "其他"));
   const diskUsed = Math.max(0, (wd.total - (wd.free || 0)) / GIB), workUsed = (wd.work_b || 0) / GIB;
   const outside = Math.max(0, diskUsed - workUsed);
-  if (outside > 0.1) s += seg(P(outside), "color-mix(in srgb, var(--muted) 45%, var(--soft))", `盘上其他文件 ${g1(outside)} GiB（工作根目录之外，不扫描）`, thin ? "" : "盘上其他", "hatch");
+  if (outside > 0.1) segs.push(seg(P(outside), "color-mix(in srgb, var(--muted) 45%, var(--soft))", `盘上其他文件 ${g1(outside)} GiB（工作根目录之外，不扫描）`, thin ? "" : "盘上其他", "hatch"));
   let marks = "";
   if (wd.stop_gb > 0 && wd.stop_gb < T) marks += `<b style="left:${100 - P(wd.stop_gb)}%" ${tip(`剩余低于 ${wd.stop_gb} GiB 触发磁盘闸门暂停放新任务`)}></b>`;
   else if (wd.warn_gb > 0 && wd.warn_gb < T) marks += `<b style="left:${100 - P(wd.warn_gb)}%" ${tip(`剩余低于 ${wd.warn_gb} GiB 告警`)}></b>`;
-  return `<div class="bar ${thin ? "thin" : "big"}" style="flex:1;overflow:hidden">${s}${marks}</div>`;
+  return segBar(segs, {cls: `bar ${thin ? "thin" : "big"}`, style: "flex:1", marks});
 }
 let WCLEAN_MSG = null, WCLEAN_T = 0, WCLEAN_SEQ = 0;
 const wcleanMsg = (host, msg) => { WCLEAN_MSG = {host, msg}; clearTimeout(WCLEAN_T); WCLEAN_T = setTimeout(() => { WCLEAN_MSG = null; render(false); }, 30000); };

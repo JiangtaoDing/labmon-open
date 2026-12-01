@@ -97,9 +97,10 @@ function fleetAlertBox(al, btn = true, fold = false) {      // 详情页上工�
   return `<details class="alerts fold fleet-al" data-fold="fleetal" ${open ? "open" : ""}><summary>${icon("chev")}⚠ ${lbl} ${al.length} 条提醒${open ? "" : `<span class="sm mut" style="margin-left:6px">点开看</span>`}</summary>${rows}</details>`;
 }
 const fcr = c => /^\d{4}-\d\d-\d\d /.test(c || "") ? c.slice(5, 16) : c;     // 平台给的 2026-11-05 10:37:52 → 11-05 10:37，与别处一致
-// 分段条：[[值, 颜色, 提示, class]]
-const fbar = (parts, total, cls = "thin") => `<div class="bar ${cls}" style="flex:1;overflow:hidden">${total ? parts.filter(p => p[0] > 0).map(p =>
-  `<i class="${p[3] || ""}" style="width:${Math.min(100, 100 * p[0] / total)}%;background:${p[1]}" ${tip(p[2])}></i>`).join("") : ""}</div>`;
+// 分段条：[[值, 颜色, 提示, class]]（统一走 common.js 的 segBar）
+const fbar = (parts, total, cls = "thin") => segBar(
+  total ? parts.map(p => ({w: 100 * p[0] / total, bg: p[1], tip: p[2], cls: p[3] || ""})) : [],
+  {cls: `bar ${cls}`, style: "flex:1"});
 // 负载里的进程名（"脚本 · 参数"）：同一脚本只是参数不同的合成「脚本 × 个数」，完整列表放悬停提示
 function nameSum(names) {
   const by = new Map();

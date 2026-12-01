@@ -356,7 +356,7 @@ t("overview", "主机页：借来的主机写借用、归还约定与留量；�
 t("overview", "主机压力与任务读写：主机页的限流、共享盘读写与基线、本地盘读写；任务详情与跑完的悬停", () => {
   const a = page(O, "#/host/srv-a"), ta = tips(a);
   has(a, "限流 38.5%"); has(a, "共享盘读写"); has(a, "31.4 ms/次"); has(a, "基线 20.0"); has(a, "本地盘读写"); has(a, "忙 38%");
-  has(a, "background:var(--bad)", "比基线慢标红"); has(ta, "样本 120 / 288 个，还不够，先取 20 ms"); has(ta, "nvme0n1"); has(ta, "192.0.2.7");
+  has(a, "background-color:var(--bad)", "比基线慢标红"); has(ta, "样本 120 / 288 个，还不够，先取 20 ms"); has(ta, "nvme0n1"); has(ta, "192.0.2.7");
   const b = page(O, "#/host/srv-b"), tb = tips(b);
   has(b, "此刻没有读写"); has(b, "基线 26.8"); has(tb, "3900 个样本"); has(tb, "PSI：近 60 秒有任务在等读写的时间占 2.1%");
   ok(!b.includes("本地盘读写"), "没找到本地盘的设备也画了一行"); ok(!b.includes("限流"), "没有限流计数也写了");
@@ -5016,6 +5016,115 @@ t("mobile", "#354 核心表格窄屏免横滑卡片化与主机首屏信息优�
     has(ph, '<table class="jdet">', `${label} 任务明细表应带 .jdet`);
     assertAllTablesInScroll(ph, label);
   }
+});
+
+
+t("overview", "#367 全站分段条定宽 .bar-fill（无 gap/无 0% 细线/多段无溢出）与主机页实测条/记账竖标分离", () => {
+  // 1. 唯一实现与 CSS 规范：segBar 在 common.js 只定义一次；.bar 与 .meter 去掉 gap: 2px，使用 .bar-fill 定宽 + inset 1px 分隔
+  const ovDefs = defs(ovSrc, "segBar"), pgDefs = defs(pgSrc, "segBar");
+  ok(ovDefs.length === 1 && pgDefs.length === 1 && ovDefs[0] === pgDefs[0], "segBar 应只在 common.js 定义一次并内联进两页");
+  ok(!/\.bar\s*\{[^}]*gap:\s*2px/.test(ovHtml), "overview.html .bar 不应再有 gap: 2px");
+  ok(!/\.meter\s*\{[^}]*gap:\s*2px/.test(pgHtml), "page.html .meter 不应再有 gap: 2px");
+  has(ovHtml, ".bar-fill {", "overview.html 应定义 .bar-fill");
+  has(ovHtml, ".bar > b.acct-mark", "overview.html 应定义记账竖标 .bar > b.acct-mark");
+  has(pgHtml, ".meter .bar-fill", "page.html 应定义 .meter .bar-fill");
+
+  // 2. segBar 单元契约：过滤 w <= 0 与非有限值、0% 不渲染 .bar-fill / <i>、总宽严格等于 Math.min(100, sumW)%、35 段总宽封顶不溢出
+  const emptyBar = run(O, `segBar([{w: 0, bg: "red"}, {w: -5, bg: "blue"}, {w: NaN, bg: "green"}], {cls: "bar thin"})`);
+  ok(!emptyBar.includes("bar-fill") && !emptyBar.includes("<i"), "全空/0% 段不应渲染 .bar-fill 或 <i>");
+  const exactBar = run(O, `segBar([{w: 12.5, bg: "#111"}, {w: 0, bg: "#222"}, {w: 25.5, bg: "#333"}], {cls: "bar big"})`);
+  has(exactBar, '<span class="bar-fill" style="width:38%">', "总宽应严格等于有效段之和 38%");
+  has(exactBar, "flex:12.5 1 0", "子段应按 flex 权重分配而非 width:%");
+  has(exactBar, "flex:25.5 1 0", "有效第二段应按 flex 权重分配");
+  has(exactBar, "background-color:#111", "子段应只设 background-color，避免 background 简写覆盖 .ovr/.hatch/.resv 条纹背景图");
+  ok(!exactBar.includes(";background:"), "子段不应使用 background 简写覆盖 background-image");
+  ok((exactBar.match(/<i\b/g) || []).length === 2, "0% 空段应被过滤");
+  const manyBar = run(O, `segBar(Array.from({length: 35}, (_, i) => ({w: 1, bg: "#444"})), {cls: "bar big"})`);
+  has(manyBar, '<span class="bar-fill" style="width:35%">', "35 段各 1% 的总宽应严格为 35%，不因 gap/min-width 撑宽");
+  const capBar = run(O, `segBar([{w: 70, bg: "#111"}, {w: 60, bg: "#222"}], {cls: "bar big"})`);
+  has(capBar, '<span class="bar-fill" style="width:100%">', "段宽之和超过 100% 时 .bar-fill 总宽应封顶 100%");
+
+  // 3. 主机页实测条与记账预留分离（方案 A）：
+  // 构造合成快照：
+  //   - GPU 0：48 GiB，两项目同名任务（alpha/run1 实测 10 GiB、记账 26 GiB；beta/run1 实测 2 GiB、记账 2 GiB）+ 外部 0.5 GiB；
+  //     总实测 12.5 GiB（26.04%），记账 28.5 GiB（59.375%）
+  //   - 内存：100 GiB，任务实测 15 GiB、记账 35 GiB（预留 20 GiB）；先测大页缓存场景（anon=20, used=50 → acctRam=40 <= used=50，不应画 acct-mark）；
+  //     再测低页缓存场景（anon=25, used=30 → acctRam=45 > used=30，应在 45% 画 acct-mark）
+  //   - CPU：16 核，任务实测 2 核、记账 6 核（预留 4 核），cpu_used=2 核（其他进程 0 核应过滤），记账位置 6/16=37.5%
+  const OV367 = structuredClone(OV);
+  const h = OV367.hosts.find(x => x.id === "srv-a");
+  h.status.info.gpus = [{i: 0, uuid: "GPU-367-0", name: "RTX 4090", used: 12800, total: 49152, util: 50}];
+  h.status.gpu_procs = [
+    {hpid: 9001, pid: 1001, mb: 10240, uuid: "GPU-367-0", comm: "python", owner: "job", project: "alpha", job: "same_name"},
+    {hpid: 9002, pid: 1002, mb: 2048, uuid: "GPU-367-0", comm: "python", owner: "job", project: "beta", job: "same_name"},
+  ];
+  h.status.running = [
+    {project: "alpha", name: "same_name", root: "/r/a", queue: "q", src: "worker", t0: NOW - 120, pid: 1001, gpus: ["GPU-367-0"],
+      use: {vram: 10240, vram_peak: 10240, ram: 15, ram_peak: 15, cores: 2.0, nproc: 1},
+      acct: {vram: 26624, ram: 35, cpu: 6.0}, est: {vram: 26, ram: 35, cpus: 6, src: "历史峰值", ram_src: "历史峰值", cpu_src: "清单提示"}},
+    {project: "beta", name: "same_name", root: "/r/b", queue: "q", src: "worker", t0: NOW - 120, pid: 1002, gpus: ["GPU-367-0"],
+      use: {vram: 2048, vram_peak: 2048, ram: 0, ram_peak: 0, cores: 0, nproc: 1},
+      acct: {vram: 2048, ram: 0, cpu: 0}, est: null},
+  ];
+  h.status.external = [];
+  h.status.info.mem = {used: 50, anon: 20, limit: 100, src: "cgroup"};
+  h.status.info.cpu_used = 2.0;
+  h.status.info.cpu_quota = 16;
+  h.status.storage = {local: {}};
+  const O367 = ovCtx(OV367, RR);
+  const hh = page(O367, "#/host/srv-a");
+  clean(hh, "#367 host page high cache");
+
+  // 资源卡图例更新：用竖标标记账位置，不再写「淡色：记账预留、单格临时」
+  has(hh, "竖标：记账位置（含预留）", "主机页图例应改为说明记账竖标");
+  ok(!hh.includes("淡色：记账预留"), "主机页图例不应再写淡色记账预留");
+
+  // GPU 行：无 resv 淡色段；alpha 只算 10 GiB、beta 只算 2 GiB（项目名校验生效，不串算）；存在 acct-mark 在 59.375%
+  const gpuRes = run(O367, `gpuSegs(D.hosts.find(x => x.id === "srv-a"), D.hosts.find(x => x.id === "srv-a").status.info.gpus[0])`);
+  ok(!gpuRes.segs.some(s => s.cls === "resv"), "GPU 实测条不应串联 resv 记账预留段");
+  const gpuSum = gpuRes.segs.reduce((a, s) => a + s.w, 0);
+  ok(Math.abs(gpuSum - 100 * 12800 / 49152) < 0.05, `GPU 实测段总宽应精确等于实际占用占比，实际 ${gpuSum}`);
+  has(gpuRes.mark, 'class="acct-mark"', "GPU 存在记账预留时应渲染 acct-mark 竖标");
+  has(gpuRes.mark, `left:${100 * (12800 + 16384) / 49152}%`, "GPU 记账竖标应定位在 (used + resv) / total");
+  has(gpuRes.mark, "same_name：记账还没占上的", "GPU 记账竖标悬停应含任务预留明细");
+
+  // 内存行（大页缓存 anon=20, used=50, resv=20 → 放行口径 40 <= 实际 50）：不叠加页缓存，且 acctPct <= sumW 不画 acct-mark
+  const memHigh = run(O367, `memSegs(D.hosts.find(x => x.id === "srv-a"))`);
+  ok(!memHigh.segs.some(s => s.cls === "resv"), "内存实测条不应串联 resv 记账预留段");
+  const memHighSum = memHigh.segs.reduce((a, s) => a + s.w, 0);
+  ok(Math.abs(memHighSum - 50) < 0.05, `内存实测段总宽应精确等于 used/limit=50%，实际 ${memHighSum}`);
+  ok(memHigh.mark === "", "内存放行口径 (anon+resv=40) 未超过实际 used(50) 时不应画 acct-mark");
+
+  // 内存行（低页缓存 anon=25, used=30, resv=20 → 放行口径 45 > 实际 30）：在 45% 画 acct-mark（绝不是 used+resv=50%）
+  run(O367, `D.hosts.find(x => x.id === "srv-a").status.info.mem = {used: 30, anon: 25, limit: 100, src: "cgroup"};`);
+  const memLow = run(O367, `memSegs(D.hosts.find(x => x.id === "srv-a"))`);
+  has(memLow.mark, 'class="acct-mark" style="left:45%"', "内存记账竖标应按放行口径 anon+resv=45% 定位（不叠加页缓存）");
+  has(memLow.mark, "不含页缓存", "内存记账竖标提示应说明不含页缓存");
+
+  // CPU 行：过滤 0 核“其他进程”空段，且在 37.5% 画 acct-mark
+  const hhLow = page(O367, "#/host/srv-a");
+  clean(hhLow, "#367 host page low cache");
+  ok(!hhLow.includes("其他进程 0"), "CPU 行应过滤 0 核其他进程空段");
+  has(hhLow, 'class="acct-mark" style="left:37.5%"', "CPU 记账竖标应定位在 (2+4)/16 = 37.5%");
+  has(hhLow, "same_name：记账还没占上的 4.0 核", "CPU 记账竖标悬停应含预留核数明细");
+
+  // 4. 全站其他分段条（fbar / useBar / tallyBar / page.html .meter）均使用 .bar-fill
+  const fleetHtml = page(O, "#/fleet/srv/srv-b");
+  has(fleetHtml, 'class="bar-fill"', "组内服务器抽屉 fbar 应走 .bar-fill");
+  const projHtml = page(O, "#/p/alpha");
+  clean(projHtml, "#367 project overview");
+  const P367 = mkCtx(pgSrc, PJ, {filename: "page.js"});
+  run(P367, `EV = ${JSON.stringify(EVN)}; render();`);
+  const pgOut = el(P367, "app").innerHTML;
+  clean(pgOut, "#367 page.html");
+  has(pgOut, '<div class="meter"', "项目页应渲染 .meter");
+  has(pgOut, 'class="bar-fill"', "项目页 .meter 应走 .bar-fill");
+
+  // 5. 恶意字符串在记账竖标 tip 中转义
+  const OVE367 = structuredClone(OV367);
+  OVE367.hosts.find(x => x.id === "srv-a").status.running[0].name = "job" + BAD;
+  const OE367 = ovCtx(OVE367, RRE);
+  clean(page(OE367, "#/host/srv-a"), "#367 evil job name in acct-mark");
 });
 
 

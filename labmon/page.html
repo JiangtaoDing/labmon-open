@@ -48,13 +48,15 @@ body { margin: 0; padding: 14px 20px 30px; background: var(--bg); color: var(--f
 .kpi .v { font-size: 20px; font-weight: 650; line-height: 1.25; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .kpi .v small { font-size: 12px; font-weight: 400; color: var(--muted); }
 .kpi .s { font-size: 11.5px; color: var(--muted); line-height: 1.4; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-.meter { height: 6px; background: var(--soft); border-radius: 3px; position: relative; margin: 5px 0 4px; display: flex; gap: 2px; }
-.meter > i { display: block; height: 100%; border-radius: 3px; }
+.meter { height: 6px; background: var(--soft); border-radius: 3px; position: relative; margin: 5px 0 4px; display: flex; }
+.meter .bar-fill { display: flex; height: 100%; overflow: hidden; border-radius: inherit; }
+.meter .bar-fill > i { display: block; height: 100%; min-width: 1px; overflow: hidden; box-shadow: inset -1px 0 0 var(--card); }
+.meter .bar-fill > i:last-child { box-shadow: none; }
 .segs { display: flex; gap: 3px; margin: 5px 0 4px; }
 .segs .sg { height: 6px; background: var(--soft); border-radius: 3px; overflow: hidden; min-width: 0; }
 .segs .sg i { display: block; height: 100%; }
-.meter > i.ovr { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.4) 0 4px, transparent 4px 8px); }
-.meter > b { position: absolute; top: -3px; width: 2px; height: 12px; background: var(--bad); border-radius: 1px; }
+.meter .bar-fill > i.ovr { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.4) 0 4px, transparent 4px 8px); }
+.meter > b { position: absolute; top: -3px; width: 2px; height: 12px; background: var(--bad); border-radius: 1px; z-index: 1; }
 .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; }
 .minis { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin-top: 6px; }
 .mini { background: var(--soft); border-radius: 8px; padding: 6px 9px 4px; min-width: 0; }
@@ -440,7 +442,7 @@ function kpis() {
   let meter = "", sub = end ? `剩余约 ${dur(end - NOW)}` : D.no_work_since ? `<span ${tip(noWorkTip(D.no_work_since))}>${NO_WORK}</span>` : "没有未完成的任务";
   if (next && end) {
     const f = (end - NOW) / (next.ts - NOW), late = f > 1;
-    meter = `<div class="meter" ${tip(`现在 → 全部完成 ${ts(end)} → ${next.label} ${ts(next.ts)}`)}><i style="width:${Math.min(100, f * 100)}%;background:${late ? "var(--bad)" : "var(--accent)"}"></i></div>`;
+    meter = segBar([{w: Math.min(100, f * 100), bg: late ? "var(--bad)" : "var(--accent)"}], {cls: "meter", tip: `现在 → 全部完成 ${ts(end)} → ${next.label} ${ts(next.ts)}`});
     sub = late ? `<span style="color:var(--bad)">晚于${esc(next.label)} ${dur(end - next.ts)}</span>` : `距${esc(next.label)}余 ${dur(next.ts - end)}`;
   }
   const busy = D.lanes.filter(l => l.unfinished && l.eta_ts).sort((a, b) => b.eta_ts - a.eta_ts);
@@ -509,7 +511,7 @@ function kpis() {
     if (gl.length > 8) {
       const fullUsed = sum(gl.filter(g => g.mem_total && g.mem_used / g.mem_total > 0.9).map(g => g.mem_used)) / 1024;
       const normUsed = Math.max(0, used - fullUsed);
-      memBar = `<div class="meter">${tot > 0 && fullUsed > 0 ? `<i style="width:${Math.min(100, fullUsed / tot * 100)}%;background:var(--bad)"></i>` : ""}${tot > 0 && normUsed > 0 ? `<i style="width:${Math.min(100, normUsed / tot * 100)}%;background:var(--accent)"></i>` : ""}</div>`;
+      memBar = segBar(tot > 0 ? [{w: fullUsed / tot * 100, bg: "var(--bad)"}, {w: normUsed / tot * 100, bg: "var(--accent)"}] : [], {cls: "meter"});
     } else {
       const segs = gl.map((g, k) => {
         const f = g.mem_used / g.mem_total, c = f > 0.9 ? "var(--bad)" : CC[k % CC.length];
@@ -612,13 +614,12 @@ function kpis() {
   const real = D.jobs.filter(j => !j.hold);
   const n = s => real.filter(j => j.status === s).length, total = real.length;
   if (total) {
-    const seg = (k, c) => n(k) ? `<i style="width:${n(k) / total * 100}%;background:${c}"></i>` : "";
     const actL = D.lanes.filter(l => !l.done_lane), doneL = D.lanes.filter(l => l.done_lane);
     const listL = actL.length || doneL.length > 6 ? actL : D.lanes;
     const lt2 = [...listL.map(l => `${laneName(l, D.hosts)}：完成 ${l.done ?? 0}/${l.total ?? 0} · ${laneState(l)}`),
       ...(doneL.length && listL.length < D.lanes.length ? [`另有 ${doneL.length} 条已跑完的车道（共 ${sum(doneL.map(l => l.total || 0))} 个任务，不占车道编号）`] : [])].join("\n");
     out.push(`<div class="kpi" ${tip(lt2)}><div class="k">任务 · ${actL.length || D.lanes.length} 条车道${actL.length && doneL.length ? ` · ${doneL.length} 已跑完` : ""}</div><div class="v">${n("done")}<small> / ${total} 完成</small></div>
-      <div class="meter">${seg("done", "var(--ok)")}${seg("running", "var(--accent)")}${seg("failed", "var(--bad)")}</div>
+      ${segBar([["done", "var(--ok)"], ["running", "var(--accent)"], ["failed", "var(--bad)"]].map(([k, bg]) => ({w: n(k) / total * 100, bg})), {cls: "meter"})}
       <div class="s">运行 ${n("running")} · 排队 ${n("queued")}${n("failed") ? ` · <span style="color:var(--bad)">失败 ${n("failed")}</span>` : ""}</div></div>`);
   }
   // 磁盘余量：各主机的挂载点（采集给的是 GB，换成 GiB，与主机页同一口径）加上组里共用的共享盘（看板的共享盘统计，项目快照的 storage），显示离告警线最近的一块，悬停列出全部
@@ -629,7 +630,7 @@ function kpis() {
     const low = m.min != null && m.avail < m.min;
     out.push(`<div class="kpi" ${tip(ms.map(x => `${x.host ? x.host.label + " " : ""}${x.label}：剩 ${f1(x.avail)} / ${f1(x.total, 0)} GiB`).join("\n"))}>
       <div class="k">磁盘余量</div><div class="v" style="${low ? "color:var(--bad)" : ""}">${f1(m.avail)}<small> GiB</small></div>
-      <div class="meter"><i style="width:${m.used_pct}%;background:${low ? "var(--bad)" : "var(--muted)"}"></i>${m.min != null ? `<b style="left:${(1 - m.min / m.total) * 100}%"></b>` : ""}</div>
+      ${segBar([{w: m.used_pct, bg: low ? "var(--bad)" : "var(--muted)"}], {cls: "meter", marks: m.min != null ? `<b style="left:${(1 - m.min / m.total) * 100}%"></b>` : ""})}
       <div class="s">${D.hosts.filter(h => !h.pool).length > 1 && m.host ? esc(hostShort(m.host)) + " " : ""}${esc(m.label)}${m.min != null ? ` · 线 ${f1(m.min, 0)} GiB` : ""}</div></div>`);
   }
   return `<div class="kpis">${out.join("")}</div>`;
@@ -1237,13 +1238,13 @@ function groupsCard() {
   const many = D.groups.length > COMPACT.groups;
   const old = g => g.status === "完成" && (many || fin(g) < NOW - 86400);
   const row = g => {
-    const seg = (n, op, c) => n ? `<i style="width:${n / g.total * 100}%;background:${c || g.color};opacity:${op}"></i>` : "";
+    const gBar = segBar([[g.done, 1], [g.running, .5], [g.failed, 1, "var(--bad)"], [g.queued, .16]].map(([cnt, op, c]) => ({w: g.total ? cnt / g.total * 100 : 0, bg: c || g.color, op})), {cls: "meter", style: "margin:0;height:8px"});
     const st = g.status === "有失败" ? badge("有失败", "b-bad") : g.status === "跑完待汇总" ? badge("待汇总", "b-warn") : g.status === "完成" ? badge("完成", "b-ok")
       : g.status === "未排队" ? `<span class="mut sm">未排队</span>` : `<span class="sm num">${tsNear(g.eta_ts)}</span>`;
     return `<div class="grow" data-gid="${esc(g.id)}" ${tip(`${g.label}\n完成 ${g.done} · 运行 ${g.running} · 排队 ${g.queued} · 失败 ${g.failed}` + (g.eta_ts ? `\n预计完成 ${ts(g.eta_ts)}` : "") + (g.ratios.length ? "\n实际 / 估时：\n" + g.ratios.map(ratioText).join("\n") : "")
       + (g.status === "跑完待汇总" && g.done_when ? `\n任务都跑完了；汇总完在 ${g.done_when.file} 里勾上这一项（有一行匹配 ${g.done_when.pattern}）就记完成` : ""))}>
       <span class="row" style="gap:6px"><span class="dot" style="background:${g.color}"></span><span class="ell">${esc(g.label)}</span></span>
-      <div class="meter" style="margin:0;height:8px">${seg(g.done, 1)}${seg(g.running, .5)}${seg(g.failed, 1, "var(--bad)")}${seg(g.queued, .16)}</div>
+      ${gBar}
       <span class="mono num" style="text-align:right">${g.done}/${g.total}</span><span style="text-align:right">${st}</span></div>`;
   };
   const gs = [...D.groups].sort((a, b) => (order[a.status] ?? 4) - (order[b.status] ?? 4)), done = gs.filter(old).sort((a, b) => fin(a) - fin(b));
@@ -1273,7 +1274,7 @@ function runningCard() {
     if (j.suspended) return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n进程被 SIGSTOP 挂起，kill -CONT 恢复\n日志最后更新 ${ts(j.log_mtime)}` + (j.last_line ? "\n" + j.last_line : ""))}>
       <div class="row"><span class="sm" style="color:var(--warn);font-weight:600">⏸ 已挂起</span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
         <span class="sm nw">${j.progress ? j.progress[0] + "/" + j.progress[1] : ""} · 停在 ${tsNear(j.log_mtime)}</span></div>
-      <div class="meter" style="margin:4px 0 0"><i style="width:${jobFrac(j) * 100}%;background:var(--muted)"></i></div></div>`;
+      ${segBar([{w: jobFrac(j) * 100, bg: "var(--muted)"}], {cls: "meter", style: "margin:4px 0 0"})}</div>`;
     if (j.hold) return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已等 ${dur(j.elapsed_min * 60)}${holdLine(j)}` + (j.last_line ? "\n" + j.last_line : ""))}>
       <div class="row"><span class="sm" style="color:var(--warn);font-weight:600">⏸ 暂停中</span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
         <span class="sm nw">已等 <b>${dur(j.elapsed_min * 60)}</b>${j.deps ? ` · 预计 ${tsNear(j.eta_ts)} 放行` : ""}</span></div>
@@ -1282,7 +1283,7 @@ function runningCard() {
     return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已用 ${dur(j.elapsed_min * 60)}\n预计结束依据：${j.eta_source}` + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
       <div class="row"><span class="dot" style="background:${gcolor(j.group)}"></span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
         <span class="sm nw">${j.overrun_min ? `<span style="color:var(--warn)">超估时 <b>+${dur(j.overrun_min * 60)}</b></span> · 估 ${dur(j.dur_min * 60)}` : `剩 <b>${dur(j.remaining_min * 60)}</b> · ${tsNear(j.eta_ts)}`}</span></div>
-      <div class="row" style="margin-top:4px"><div class="meter" style="flex:1;margin:0"><i class="${j.overrun_min ? "ovr" : ""}" style="width:${f * 100}%;background-color:${gcolor(j.group)}"></i></div>
+      <div class="row" style="margin-top:4px">${segBar([{w: f * 100, bg: gcolor(j.group), cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "flex:1;margin:0"})}
         <span class="sm num nw" style="width:92px;text-align:right">${j.progress ? `${j.progress[0]}/${j.progress[1]}` : j.overrun_min ? "超估时" : Math.round(f * 100) + "% 估"}</span></div>
       ${sp.length >= 2 ? speedTile(j, sp)
         : `<div class="sm mut" style="margin-top:2px">${j.progress ? "速度曲线需要两次以上进度采样" : j.overrun_min ? "日志没有进度行，已超出估时，完成时间未知" : "日志没有进度行，按估时推算"}</div>`}</div>`;
@@ -1314,7 +1315,7 @@ function runCompact(run) {
     const right = j.hold ? `<span style="color:var(--warn)">⏸ 已等 ${dur(j.elapsed_min * 60)}</span>` : j.suspended ? `<span style="color:var(--warn)">⏸ 挂起 · 停在 ${tsNear(j.log_mtime)}</span>`
       : j.overrun_min ? `<span style="color:var(--warn)">超估时 +${dur(j.overrun_min * 60)}</span>` : `剩 <b>${dur(j.remaining_min * 60)}</b> · ${tsNear(j.eta_ts)}`;
     return `<div class="jr" ${tip(tt)}><span class="mono ell">${esc(barName(j))}</span><span class="sm mut ell hide-sm">${esc(ln)}</span>
-      <div class="meter" style="margin:0"><i class="${j.overrun_min ? "ovr" : ""}" style="width:${(j.hold ? 0 : f) * 100}%;background-color:${j.suspended ? "var(--muted)" : c}"></i></div>
+      ${segBar([{w: (j.hold ? 0 : f) * 100, bg: j.suspended ? "var(--muted)" : c, cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "margin:0"})}
       <span class="sm num ell" style="text-align:right">${right}</span></div>`;
   };
   let s = "";

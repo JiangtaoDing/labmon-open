@@ -810,3 +810,26 @@ function occBars(items, y, h, c, o) {
   return s;
 }
 
+// 全站唯一分段/单段进度条（#367）：过滤 w <= 0 与非有限值空段，总宽严格等于 Math.min(100, sumW)%；
+// 内层 .bar-fill 定宽，子段按 flex: w 1 0 分配（段间用 inset 1px 阴影分隔、不增额外宽度），与外层 <b> 标线精确对齐；
+// 所有段过滤后为空时不渲染 .bar-fill（消除 0% 细竖线）。
+function segBar(segs, {cls = "bar big", style = "", tip: barTip = "", marks = ""} = {}) {
+  const valid = (segs || []).filter(s => s && Number.isFinite(s.w) && s.w > 0);
+  let fill = "";
+  if (valid.length) {
+    const sumW = Math.min(100, valid.reduce((a, s) => a + s.w, 0));
+    const items = valid.map(s => {
+      const st = [`flex:${s.w} 1 0`, `background-color:${s.bg}`];
+      if (s.op != null && s.op !== 1) st.push(`opacity:${s.op}`);
+      const c = s.cls ? ` class="${s.cls}"` : "";
+      const t = s.tip ? " " + tip(s.tip) : "";
+      const lbl = s.label && s.w >= 12 ? `<span>${esc(s.label)}</span>` : "";
+      return `<i${c} style="${st.join(";")}"${t}>${lbl}</i>`;
+    }).join("");
+    fill = `<span class="bar-fill" style="width:${sumW}%">${items}</span>`;
+  }
+  const stAttr = style ? ` style="${style}"` : "";
+  const tipAttr = barTip ? " " + tip(barTip) : "";
+  return `<div class="${cls}"${stAttr}${tipAttr}>${fill}${marks}</div>`;
+}
+

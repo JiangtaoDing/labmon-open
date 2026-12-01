@@ -204,12 +204,15 @@ body.mini .npool-grp .nav { padding-left: 0; height: auto; }
 .rtab:hover { background: var(--soft); }
 .rtab.on { background: var(--soft); font-weight: 600; }
 .rtab .mut { font-weight: 400; }
-.bar { position: relative; height: 10px; background: var(--soft); border-radius: 4px; display: flex; gap: 2px; }
+.bar { position: relative; height: 10px; background: var(--soft); border-radius: 4px; display: flex; }
 .bar.thin { height: 6px; }
 tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时人那一行（#23） */
 .bar.big { height: 16px; }
-.bar > i > span { display: block; font-size: 10px; line-height: 16px; color: #fff; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.bar > i.resv { opacity: .35; background-image: repeating-linear-gradient(135deg, rgba(255,255,255,.6) 0 2px, transparent 2px 5px); }
+.bar-fill { display: flex; height: 100%; overflow: hidden; border-radius: inherit; }
+.bar-fill > i { display: block; height: 100%; min-width: 1px; overflow: hidden; box-shadow: inset -1px 0 0 var(--card); }
+.bar-fill > i:last-child { box-shadow: none; }
+.bar-fill > i > span { display: block; font-size: 10px; line-height: 16px; color: #fff; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar-fill > i.resv { opacity: .35; background-image: repeating-linear-gradient(135deg, rgba(255,255,255,.6) 0 2px, transparent 2px 5px); }
 /* 记录：一条一行，左边分类图标（按色调着色），例行的淡显，出了错的左边一道红；点一行去看它说的那台 */
 .rl { display: flex; flex-direction: column; gap: 1px; }
 .rr { --tc: var(--muted); position: relative; display: flex; align-items: flex-start; gap: 10px; padding: 6px 8px; margin: 0 -8px; border-radius: 8px; font-size: 13px; line-height: 1.45; min-width: 0; }
@@ -276,11 +279,12 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .rlog .rl { padding: 4px 0 8px; }
 .lgmore { display: flex; justify-content: center; padding: 6px 0 10px; }
 [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.bar > i { display: block; height: 100%; border-radius: 4px; min-width: 2px; }
 .legend .dot.hatch { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.55) 0 2px, transparent 2px 4px); }
-.bar > i.hatch { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.45) 0 3px, transparent 3px 6px); }
-.bar > b { position: absolute; top: -3px; width: 2px; height: calc(100% + 6px); background: var(--bad); border-radius: 1px; }
+.legend .mark-dot { display: inline-block; width: 2px; height: 11px; border-radius: 1px; background: var(--fg); opacity: .75; flex: none; }
+.bar-fill > i.hatch { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.45) 0 3px, transparent 3px 6px); }
+.bar > b { position: absolute; top: -3px; width: 2px; height: calc(100% + 6px); background: var(--bad); border-radius: 1px; z-index: 1; }
 .bar > b.due { background: var(--fg); }            /* 调度卡：应得份额的位置 */
+.bar > b.acct-mark { width: 10px; padding: 0 4px; margin-left: -5px; background: var(--fg); background-clip: content-box; opacity: .75; z-index: 2; cursor: help; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; font-size: 11.5px; color: var(--muted); }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
 .chip { background: var(--soft); border-radius: 6px; padding: 1px 7px; font-size: 11.5px; white-space: nowrap; }

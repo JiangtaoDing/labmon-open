@@ -162,9 +162,9 @@ function home() {
       const t = tip(`GPU ${g.i}：${mb2g(g.used)} / ${mb2g(g.total)} GiB\n${isMps ? "Apple Silicon MPS 逻辑卡" : U.tip}${utip}`);
       const w = g.total ? 100 * g.used / g.total : 0, bg = up ? "var(--warn)" : "var(--accent)";
       if (compact) {
-        return `<div class="gpu-mini" ${t}><span class="mut num">G${g.i}</span><div class="bar thin"><i style="width:${w}%;background:${bg}"></i></div><span class="num nw">${pct(g.used, g.total)}%${isMps ? "" : `<span class="mut">·${U.big}</span>`}</span></div>`;
+        return `<div class="gpu-mini" ${t}><span class="mut num">G${g.i}</span>${segBar([{w, bg}], {cls: "bar thin"})}<span class="num nw">${pct(g.used, g.total)}%${isMps ? "" : `<span class="mut">·${U.big}</span>`}</span></div>`;
       }
-      return `<div class="row" style="flex-wrap:nowrap" ${t}><div class="bar thin" style="flex:1"><i style="width:${w}%;background:${bg}"></i></div><span class="sm num nw">${pct(g.used, g.total)}%${isMps ? "" : `<span class="mut"> · ${U.big}</span>`}${utag}</span></div>`;
+      return `<div class="row" style="flex-wrap:nowrap" ${t}>${segBar([{w, bg}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw">${pct(g.used, g.total)}%${isMps ? "" : `<span class="mut"> · ${U.big}</span>`}${utag}</span></div>`;
     }).join("");
     return compact ? `<div class="gpu-grid">${rows}</div>` : rows;
   };
@@ -179,7 +179,7 @@ function home() {
     const sb = h.ephemeral ? ephSto
       : h.standalone ? (wd ? `<div class="row" style="flex-wrap:nowrap">${workDiskBar(wd, true)}<span class="sm num nw" style="${wd.disk_gate?.on || h.status?.disk_gate?.on || wd.low ? "color:var(--bad)" : ""}">${wd.disk_gate?.on || h.status?.disk_gate?.on ? "闸门 · " : ""}剩 ${Math.round((wd.free || 0) / GIB)}</span></div>` : `<span class="sm mut" ${tip("独立主机不挂集群共享盘，本地工作盘等待首次扫描")}>—</span>`)
       : sx ? `<div class="row" style="flex-wrap:nowrap">${sharedBar(sx, true)}<span class="sm num nw" style="${sx.dk.free < sx.dk.warn_gb ? "color:var(--bad)" : ""}">剩 ${Math.round(sx.dk.free)}${sx.dk.eta_days != null && sx.dk.eta_days < 7 ? ` · ${sx.dk.eta_days} 天满` : ""}</span></div>` : "—";
-    const mb = m ? `<div class="row" style="flex-wrap:nowrap"><div class="bar thin" style="flex:1"><i style="width:${100 * m.used / m.limit}%;background:${m.used / m.limit >= 0.9 ? "var(--bad)" : "var(--accent)"}"></i><b style="left:90%"></b></div><span class="sm num nw">${g1(m.used)} / ${g1(m.limit)}</span></div>` : "—";
+    const mb = m ? `<div class="row" style="flex-wrap:nowrap">${segBar([{w: m.limit ? 100 * m.used / m.limit : 0, bg: m.used / m.limit >= 0.9 ? "var(--bad)" : "var(--accent)"}], {cls: "bar thin", style: "flex:1", marks: `<b style="left:90%"></b>`})}<span class="sm num nw">${g1(m.used)} / ${g1(m.limit)}</span></div>` : "—";
     const poolTag = h.pool_label ? " " + poolBadge(h) : "";
     const autoTag = h.member_auto ? ` <span class="badge b-ok" ${tip("本人名下自动接入调度的组内服务器（不动已有实验与用户自开保活）")}>我的服务器</span>` : "";
     const ephUp = h.ephemeral ? ephemeralUptime(h, now) : null;
@@ -423,8 +423,8 @@ function jobsTable(rows, showHost) {
       : j.src !== "worker" ? `<span class="badge b-mute" ${tip("旧 gpu_queue.sh 在跑：只统计用量，不归 worker 管")}>旧队列</span>`
       : j.kind === "slot" ? `<span class="badge b-mute" ${tip("项目自己的监督进程申请的单元（labmon_worker.py slot）")}>单元</span>` : "";
     const pr = j.prog?.progress, e = etaOf(j);
-    const prog = pr ? `<div class="prog"><div class="bar"><i style="width:${100 * pr[0] / pr[1]}%;background:${color(j.project)}"></i></div><span class="sm num nw">${pr[0]}/${pr[1]}</span></div>`
-      : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}><div class="bar"><i class="hatch" style="width:${Math.min(100, 100 * (D.generated - t0) / (e.ts - t0))}%;background:${color(j.project)}"></i></div><span class="sm mut nw">估</span></div>` : `<span class="mut">—</span>`;
+    const prog = pr ? `<div class="prog">${segBar([{w: pr[1] ? 100 * pr[0] / pr[1] : 0, bg: color(j.project)}], {cls: "bar"})}<span class="sm num nw">${pr[0]}/${pr[1]}</span></div>`
+      : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: color(j.project), cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw">估</span></div>` : `<span class="mut">—</span>`;
     const eta = e ? `<span class="nw" ${tip("依据：" + e.src)}>${e.rem < 0 ? `<span style="color:var(--warn)">超时 ${dur(-e.rem)}</span>` : `剩 ${dur(e.rem)} · ${tsHM(e.ts)}`}</span>` : `<span class="mut">—</span>`;
     let tr = `<tr class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}"><td>${projCell(j)}</td><td><span class="nw">${esc(j.name)}</span> ${old}${ex}</td>
       ${showHost ? `<td class="nw"><a href="#/host/${encodeURIComponent(h.id)}">${esc(hostShort(h))}</a></td>` : ""}
@@ -503,15 +503,15 @@ function doneTable(d, showHost) {
 }
 
 /* ---------- 主机页 ---------- */
-const seg = (w, bg, t, label = "", cls = "") => `<i class="${cls}" style="width:${w}%;background:${bg}" ${tip(t)}>${label && w >= 12 ? `<span>${esc(label)}</span>` : ""}</i>`;
+const seg = (w, bg, t = "", label = "", cls = "") => ({w, bg, tip: t, label, cls});
 // 该卡此刻是否因外部（如宿主机）活跃占卡暂停放新任务（仅读 worker 写进 room.unacct 的判定，页面不另写门槛）
 const unacctPaused = (h, g) => (h.status?.room?.unacct || []).includes(g.uuid);
 
 function gpuSegs(h, g) {
-  // 各任务实测（够宽就写任务名）＋记账还没占上的预留（斜纹淡色）＋labmon 之外的进程＋不可见的外部占卡显存差额
+  // 实测条只画实际占用（各任务实测＋labmon 之外的进程＋不可见的外部占卡显存差额）；记账预留用竖标（acct-mark）标在记账位置
   const procs = h.status.gpu_procs || [], jobs = jobsOf(h), mine = procs.filter(p => p.uuid === g.uuid);
-  let s = "";
-  let accounted = mine.reduce((a, p) => a + p.mb, 0);
+  const segs = [], resvLines = [];
+  let resvSum = 0, accounted = mine.reduce((a, p) => a + p.mb, 0);
   if (h.ephemeral && !mine.length) {
     // 推模式临时主机不采进程级 gpu_procs：按运行中使用该卡的任务显存画彩色段，避免整段画灰误报「没有对应进程的显存」（#365）
     const ephJobs = jobs.filter(j => (j.gpus || []).includes(g.uuid));
@@ -528,20 +528,23 @@ function gpuSegs(h, g) {
         if (mb <= 0) return;
         accounted += mb;
         const pk = j.use?.vram_peak ? `（峰值 ${mb2g(j.use.vram_peak)} GiB）` : "";
-        s += seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB${pk}（临时主机整卡显存）`, j.name);
+        segs.push(seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB${pk}（临时主机整卡显存）`, j.name));
       });
     }
   } else {
     for (const j of jobs) {
-      const ps = mine.filter(p => p.owner === "job" && p.job === j.name), mb = ps.reduce((a, p) => a + p.mb, 0);
+      const ps = mine.filter(p => p.owner === "job" && p.job === j.name && (!p.project || p.project === j.project)), mb = ps.reduce((a, p) => a + p.mb, 0);
       if (!ps.length && !(j.gpus || []).includes(g.uuid)) continue;
-      if (mb) s += seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（PID ${ps.map(p => p.pid).join(",")}，宿主机 ${ps.map(p => p.hpid).join(",")}）`, j.name);
+      if (mb > 0) segs.push(seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（PID ${ps.map(p => p.pid).join(",")}，宿主机 ${ps.map(p => p.hpid).join(",")}）`, j.name));
       const resv = j.acct ? j.acct.vram / Math.max(1, (j.gpus || []).length) - mb : 0;
-      if (resv > 256) s += seg(100 * resv / g.total, color(j.project), `${j.name}：记账还没占上的 ${mb2g(resv)} GiB\n（按估计值预留：${j.est?.src || ""}）`, "", "resv");
+      if (resv > 256) {
+        resvSum += resv;
+        resvLines.push(`${j.name}：记账还没占上的 ${mb2g(resv)} GiB（按估计值预留：${j.est?.src || ""}）`);
+      }
     }
     for (const p of mine.filter(p => p.owner !== "job")) {
       const lab = p.owner === "keepalive" ? "GPU 保活" : `labmon 之外的进程 ${p.comm || ""}（宿主机 PID ${p.hpid}）`;
-      s += seg(100 * p.mb / g.total, p.owner === "keepalive" ? "var(--faint)" : "var(--muted)", `${lab}\n${mb2g(p.mb)} GiB`, p.owner === "keepalive" ? "保活" : p.comm || "", "hatch");
+      segs.push(seg(100 * p.mb / g.total, p.owner === "keepalive" ? "var(--faint)" : "var(--muted)", `${lab}\n${mb2g(p.mb)} GiB`, p.owner === "keepalive" ? "保活" : p.comm || "", "hatch"));
     }
   }
   const rest = g.used - accounted;
@@ -552,30 +555,43 @@ function gpuSegs(h, g) {
       const desc = up
         ? `外部（如宿主机）占卡暂停放行（约 ${mb2g(show)} GiB，本环境不可见其进程）${g.unacct_why ? `\n${g.unacct_why}` : ""}\n默认整卡暂停放新任务且不杀已跑任务，释放后自动恢复`
         : `外部（如宿主机）未归因显存约 ${mb2g(show)} GiB（本环境不可见其进程）\n已从可放显存中扣减${g.unacct_busy ? "（已开启允许与外部共享 GPU）" : ""}`;
-      s += seg(100 * show / g.total, "var(--warn)", desc, "外部占卡", "hatch");
+      segs.push(seg(100 * show / g.total, "var(--warn)", desc, "外部占卡", "hatch"));
     }
   } else if (rest > 256) {
     const restTip = g.backend === "mps"
       ? `系统与其他进程统一内存占用约 ${mb2g(rest)} GiB（按统一内存保守估算）`
       : `没有对应进程的显存 ${mb2g(rest)} GiB（驱动与上下文开销等）`;
-    s += seg(100 * rest / g.total, "var(--line)", restTip);
+    segs.push(seg(100 * rest / g.total, "var(--line)", restTip));
   }
-  return s;
+  const sumW = Math.min(100, segs.filter(x => x.w > 0).reduce((a, x) => a + x.w, 0));
+  const acctMb = g.used + resvSum, acctPct = g.total ? Math.min(100, 100 * acctMb / g.total) : 0;
+  const mark = resvSum > 0 && acctPct > sumW
+    ? `<b class="acct-mark" style="left:${acctPct}%" ${tip(`记账位置 ${mb2g(acctMb)} / ${mb2g(g.total)} GiB（含预留 ${mb2g(resvSum)} GiB）\n${resvLines.join("\n")}`)}></b>` : "";
+  return {segs, mark};
 }
 
 function memSegs(h) {
   const m = h.status.info.mem, jobs = jobsOf(h).filter(j => j.use && (j.use.ram || j.acct));
-  let s = "";
+  const segs = [], resvLines = [];
+  let resvSum = 0;
   for (const j of jobs) {
     const r = j.use.ram || 0;
-    if (r) s += seg(100 * r / m.limit, color(j.project), `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${g1(j.use.ram_peak)}，${j.use.nproc} 个进程，按 PSS 计）`, j.name);
+    if (r > 0) segs.push(seg(100 * r / m.limit, color(j.project), `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${g1(j.use.ram_peak)}，${j.use.nproc} 个进程，按 PSS 计）`, j.name));
     const resv = j.acct ? j.acct.ram - r : 0;
-    if (resv > 0.2) s += seg(100 * resv / m.limit, color(j.project), `${j.name}：记账还没占上的 ${g1(resv)} GiB\n（按估计值预留：${j.est ? ramSrc(j.est) : ""}）`, "", "resv");
+    if (resv > 0.2) {
+      resvSum += resv;
+      resvLines.push(`${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est ? ramSrc(j.est) : ""}）`);
+    }
   }
   const anon = m.anon ?? m.used, rest = anon - jobs.reduce((a, j) => a + (j.use.ram || 0), 0);
-  if (rest > 0.2) s += seg(100 * rest / m.limit, "var(--muted)", `其他进程与内核占用 ${g1(rest)} GiB`, "", "hatch");
-  if (m.used - anon > 0.2) s += seg(100 * (m.used - anon) / m.limit, "var(--line)", `页缓存 ${g1(m.used - anon)} GiB\n读写文件留下的，内核要内存时先回收；放行与内存闸门不算它`);
-  return s;
+  if (rest > 0.2) segs.push(seg(100 * rest / m.limit, "var(--muted)", `其他进程与内核占用 ${g1(rest)} GiB`, "", "hatch"));
+  if (m.used - anon > 0.2) segs.push(seg(100 * (m.used - anon) / m.limit, "var(--line)", `页缓存 ${g1(m.used - anon)} GiB\n读写文件留下的，内核要内存时先回收；放行与内存闸门不算它`));
+  // 记账标线按放行口径（anon + sum(resv)）定位，不叠加页缓存
+  const sumW = Math.min(100, segs.filter(x => x.w > 0).reduce((a, x) => a + x.w, 0));
+  const acctRam = anon + resvSum, acctPct = m.limit ? Math.min(100, 100 * acctRam / m.limit) : 0;
+  const mark = resvSum > 0 && acctPct > sumW
+    ? `<b class="acct-mark" style="left:${acctPct}%" ${tip(`记账位置（按放行口径，不含页缓存）${g1(acctRam)} / ${g1(m.limit)} GiB（含预留 ${g1(resvSum)} GiB）\n${resvLines.join("\n")}`)}></b>` : "";
+  return {segs, mark};
 }
 
 // 小曲线：每种资源一条；鼠标移上去，同组（同一台主机）的小曲线一起显示十字线，提示里给那一刻的全部数值
@@ -608,7 +624,7 @@ function resCard(h) {
     + (r.nfs != null ? `\n共享盘 ${g1(r.nfs)} ms/次` : "") + (r.busy != null ? `\n本地盘忙 ${Math.round(r.busy)}%` : "") : ""; }};
   const sp = (f, opt) => rows.length > 1 ? spark(grp, t0, now, rows.map(r => [r.t, f(r)]), opt) : `<span>数据还不够</span>`;
   const row = (l, bar, v, spk, lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
-  const big = s => `<div class="bar big" style="overflow:hidden">${s}</div>`;
+  const big = (segs, marks = "") => segBar(segs, {cls: "bar big", marks});
   let s = "";
   gs.forEach((g, k) => {
     const isMps = g.backend === "mps", room = st.room?.gpus?.[g.uuid], nm = gs.length > 1 ? `GPU ${g.i} ` : "GPU ";
@@ -620,14 +636,15 @@ function resCard(h) {
       ? ` <span class="badge b-warn" ${tip(`外部（如宿主机）占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}\n不报异常、不杀已跑任务，释放后自动恢复`)}>外部占卡暂停放行</span>`
       : (room != null ? `<span class="mut" ${tip("按记账还能放（空闲 − 运行中任务还没占上的预留）")}>可放 ${mb2g(room)}</span>` : "")
         + (umb >= 512 ? `<span class="mut" ${tip(`外部（如宿主机）未归因显存约 ${mb2g(umb)} GiB，已从可放显存扣减${g.unacct_busy ? "（已开启允许与外部共享 GPU）" : ""}`)}>外部占 ${mb2g(umb)} GiB</span>` : "");
-    s += row(nm + (isMps ? "显存（MPS）" : "显存"), big(gpuSegs(h, g)), `${mb2g(g.used)} / ${mb2g(g.total)} GiB${uNote}`,
+    const gsBar = gpuSegs(h, g);
+    s += row(nm + (isMps ? "显存（MPS）" : "显存"), big(gsBar.segs, gsBar.mark), `${mb2g(g.used)} / ${mb2g(g.total)} GiB${uNote}`,
       sp(r => r.gpu?.[k] ? 100 * r.gpu[k][0] / r.gpu[k][1] : null), `GPU ${g.i}：${g.name || ""}${isMps ? "\nApple Silicon 统一内存保守估算，默认单卡互斥" : ""}`);
     const U = utilText(gpuBusy(h, g.i), g.util);      // 吃满程度（只有保活时按 0，#51）：条与数是近 1 小时平均，小曲线是近 10 分钟平均（series 卡的第 4 项）
     if (isMps) {
-      s += row(nm + "利用率", big(""), `—<span class="mut">MPS 不采集实时利用率</span>`, `<span class="sm mut">—</span>`,
+      s += row(nm + "利用率", big([]), `—<span class="mut">MPS 不采集实时利用率</span>`, `<span class="sm mut">—</span>`,
         `${g.name || "Apple Silicon (MPS)"}\n不依赖 Metal 实时利用率采集，不误报 GPU 空转`);
     } else {
-      s += row(nm + "利用率", big(`<i style="width:${U.v ?? 0}%;background:var(--accent);opacity:.6"></i>`), `${U.big}${U.sub ? `<span class="mut">${esc(U.sub)}</span>` : ""}`,
+      s += row(nm + "利用率", big([{w: U.v ?? 0, bg: "var(--accent)", op: 0.6}]), `${U.big}${U.sub ? `<span class="mut">${esc(U.sub)}</span>` : ""}`,
         sp(r => r.gpu?.[k]?.[3]), `${U.span}平均\n${U.tip}\n小曲线是近 10 分钟平均`);
     }
   });
@@ -635,7 +652,9 @@ function resCard(h) {
   if (m) {
     const extra = [m.peak ? `启动以来峰值 ${g1(m.peak)} GiB` : null, m.failcnt ? `撞上限 ${m.failcnt} 次` : null, m.oom_kill ? `OOM 杀进程 ${m.oom_kill} 次` : null].filter(Boolean);
     const mLbl = m.src === "cgroup" ? "内存（容器）" : m.src === "vm_stat" ? "内存（macOS）" : "内存";
-    s += row(mLbl, `<div class="bar big" style="overflow:hidden">${memSegs(h)}<b style="left:90%" ${tip("90%：内存闸门，收不回的内存超过就停止放行新任务")}></b></div>`,
+    const msBar = memSegs(h);
+    const gateMark = `<b style="left:90%" ${tip("90%：内存闸门，收不回的内存超过就停止放行新任务")}></b>`;
+    s += row(mLbl, big(msBar.segs, msBar.mark + gateMark),
       `${g1(m.used)} / ${g1(m.limit)} GiB${m.anon != null ? `<span class="mut" ${tip("收不回的内存 = 用量 − 页缓存：匿名页、共享内存（/dev/shm、tmpfs）与内核占用；放行与内存闸门看它")}>收不回 ${g1(m.anon)}</span>` : ""}${st.room?.ram != null ? `<span class="mut" ${tip("可放 = 上限 − labmon 之外收不回的内存 − 任务记账")}>可放 ${g1(st.room.ram)}</span>` : ""}${extra.filter(e => !e.startsWith("启动")).length ? ` <span style="color:var(--bad)">${esc(extra.filter(e => !e.startsWith("启动")).join("，"))}</span>` : ""}`,
       sp(r => r.lim ? 100 * (r.anon ?? r.mem) / r.lim : null, {ref: 90}), [m.src === "vm_stat" ? "macOS 统一内存（vm_stat + sysctl hw.memsize）" : "工作集 = 用量 − 不活跃页缓存（与 cgroup 判定 OOM 的口径一致）", "曲线是收不回的内存（旧记录没有时是工作集），红线 90% 是内存闸门", ...extra].join("\n"));
   }
@@ -645,12 +664,27 @@ function resCard(h) {
   if (info.cpu_used != null && q) {
     const js = jobsOf(h), acct = js.reduce((a, j) => a + (j.acct?.cpu || 0), 0), rc = st.room?.cpu;
     const ov = Object.fromEntries((st.throttle?.over || []).map(o => [o.project + "|" + o.name, o]));   // 限流中超核的任务（#39）
-    const cs = js.map(j => (j.use?.cores ? seg(100 * j.use.cores / q, color(j.project), `${j.project} · ${j.name}：${g1(j.use.cores)} 核${ov[j.project + "|" + j.name] ? `\n超核：给 ${ov[j.project + "|" + j.name].give} 核，1 分钟窗口实测 ${g1(ov[j.project + "|" + j.name].cores)} 核` : ""}`, j.name) : "")
-      + (j.acct?.cpu - (j.use?.cores || 0) > 0.05 ? seg(100 * (j.acct.cpu - (j.use?.cores || 0)) / q, color(j.project), `${j.name}：记账还没占上的 ${g1(j.acct.cpu - (j.use?.cores || 0))} 核\n（开跑 10 分钟内按估计值预留：${j.est?.cpu_src || ""}；满 10 分钟后按近 10 分钟窗口核数）`, "", "resv") : "")).join("");
+    const csegs = [], cpuResvLines = [];
+    let cpuResvSum = 0;
+    for (const j of js) {
+      const c = j.use?.cores || 0;
+      if (c > 0) csegs.push(seg(100 * c / q, color(j.project), `${j.project} · ${j.name}：${g1(c)} 核${ov[j.project + "|" + j.name] ? `\n超核：给 ${ov[j.project + "|" + j.name].give} 核，1 分钟窗口实测 ${g1(ov[j.project + "|" + j.name].cores)} 核` : ""}`, j.name));
+      const resv = (j.acct?.cpu || 0) - c;
+      if (resv > 0.05) {
+        cpuResvSum += resv;
+        cpuResvLines.push(`${j.name}：记账还没占上的 ${g1(resv)} 核（开跑 3 分钟内按估计值预留：${j.est?.cpu_src || ""}；满 3 分钟后按近 3 分钟窗口核数）`);
+      }
+    }
+    const otherCpu = info.cpu_used - js.reduce((a, j) => a + (j.use?.cores || 0), 0);
+    if (otherCpu > 0.05) csegs.push(seg(100 * otherCpu / q, "var(--muted)", `其他进程 ${g1(otherCpu)} 核`, "", "hatch"));
+    const cpuSumW = Math.min(100, csegs.filter(x => x.w > 0).reduce((a, x) => a + x.w, 0));
+    const acctCpu = info.cpu_used + cpuResvSum, acctCpuPct = q ? Math.min(100, 100 * acctCpu / q) : 0;
+    const cpuMark = cpuResvSum > 0 && acctCpuPct > cpuSumW
+      ? `<b class="acct-mark" style="left:${acctCpuPct}%" ${tip(`记账位置 ${g1(acctCpu)} / ${g1(q)} 核（含预留 ${g1(cpuResvSum)} 核）\n${cpuResvLines.join("\n")}`)}></b>` : "";
     const cpuHeadTip = info.os === "darwin"
       ? `macOS 本机共 ${info.nproc ?? "—"} 核；当前配额 ${info.cpu_quota ? g1(info.cpu_quota) + " 核" : "未设"}${info.cpu_quota_src === "macos_default" ? "（默认留 2 核给桌面，可在主机配置中调整 cpu_quota）" : ""}`
       : `容器里 nproc 显示 ${info.nproc ?? "—"} 个逻辑核，那是宿主机的；配额${info.cpu_quota ? " " + g1(info.cpu_quota) + " 核" : "读不到，不记 CPU 账"}`;
-    s += row("CPU", big(cs + seg(Math.max(0, 100 * (info.cpu_used - js.reduce((a, j) => a + (j.use?.cores || 0), 0)) / q), "var(--muted)", "其他进程", "", "hatch")),
+    s += row("CPU", big(csegs, cpuMark),
       `${g1(info.cpu_used)} / ${g1(q)} 核${st.room?.cpu_cap != null ? `<span class="mut" ${tip("记账 = 各任务记的核数合计：开跑后 3 分钟内取 max(估计核数（封顶到上限）, 实测核数)，满 3 分钟后估计那份换成近 3 分钟窗口核数的最大值（不超过开跑时给的核数、不低于 1）再与实测取大；上限是配额向下取整（Linux CFS 容器另留约 8%、至少 1 核安全余量）")}>记账 ${g1(acct)} / ${st.room.cpu_cap}</span>` : ""}${rc != null ? `<span class="mut" ${tip("可放 = 记账上限 − labmon 之外的（含旧 gpu_queue.sh 的任务）− 任务记账")}>可放 ${g1(Math.max(0, rc))}</span>` : ""}${thrTag(h, "mut")}`,
       sp(r => r.cpu != null ? 100 * r.cpu / q : null),
       `${cpuHeadTip}\n放行按 CPU 记账：任务要的核数取清单的 cpus=，否则同类近 5 次峰值 ×1.1，都没有按 1 核；放不下的等着，原因写「CPU 不够」\n任务里的 $LABMON_CPUS 是开跑时给它记的核数（估计封顶到上限），不随之后的回收变；没设的 OMP/MKL/OPENBLAS 线程数缺省同它${psiT("cpu")}`);
@@ -663,7 +697,7 @@ function resCard(h) {
       const low = d.kind === "cloud" && d.avail_gb < 1;
       const kindTag = d.kind === "cloud" ? "云盘" : "本地盘";
       s += row(`${esc(d.label)} <span class="mut sm">[${kindTag}]</span>`,
-        big(`<i style="width:${pctUsed}%;background:var(${low ? "--bad" : "--accent"});opacity:.65"></i>`),
+        big([{w: pctUsed, bg: `var(${low ? "--bad" : "--accent"})`, op: 0.65}]),
         `<span style="${low ? "color:var(--bad);font-weight:600" : ""}">剩 ${g1(d.avail_gb)} / ${g1(d.total_gb)} GiB</span>`,
         `<span class="sm mut">${d.kind === "cloud" ? "不计入实验室共享盘" : "实例回收清空"}</span>`,
         `${d.path}\n${d.kind === "cloud" ? "云盘存储（不计入实验室共享盘；剩余低于 1 GiB 标红告警）" : "实例本地高速盘（回收后清空）"}`);
@@ -687,7 +721,7 @@ function resCard(h) {
   const nf = h.standalone ? null : pr.nfs;
   if (nf) {                                       // 共享盘读写延迟：条的一半是近 14 天基线（竖线），超过基线变红
     const hi = 2 * nf.base, w = nf.ms == null ? 0 : Math.min(100, 100 * nf.ms / hi);
-    s += row("共享盘读写", `<div class="bar big" style="overflow:hidden"><i style="width:${w}%;background:var(${nf.slow ? "--bad" : "--accent"});opacity:.6"></i><b style="left:50%" ${tip(`近 14 天基线 ${g1(nf.base)} ms`)}></b></div>`,
+    s += row("共享盘读写", big([{w, bg: `var(${nf.slow ? "--bad" : "--accent"})`, op: 0.6}], `<b style="left:50%" ${tip(`近 14 天基线 ${g1(nf.base)} ms`)}></b>`),
       `${nf.ms == null ? `<span class="mut">此刻没有读写</span>` : `${g1(nf.ms)} ms/次`}<span class="mut">基线 ${g1(nf.base)}</span>`,
       sp(r => r.nfs, {lo: 0, hi: Math.max(hi, ...rows.map(r => r.nfs || 0)), ref: nf.base}),
       `${nf.path}（NFS，客户端 ${nf.addr || "—"}）：READ、WRITE 每次的平均执行时间（含排队），近 1 分钟 ${g1(nf.ops)} 次/秒、${g1(nf.mib)} MiB/s\n`
@@ -702,13 +736,15 @@ function resCard(h) {
       `${LW_TIP}\n$LABMON_CACHE（项目跨格缓存）与 $LABMON_SCRATCH（单格临时，成功后删）在 /tmp/labmon，也在根盘上\n按写的总量画的构成与各目录在下方「记录 · 本地盘」`);
   }
   const dk = pr.disk;
-  if (dk) s += row("本地盘读写", big(`<i style="width:${dk.busy ?? 0}%;background:var(--accent);opacity:.6"></i>`),
+  if (dk) s += row("本地盘读写", big([{w: dk.busy ?? 0, bg: "var(--accent)", op: 0.6}]),
     dk.busy == null ? "—" : `忙 ${Math.round(dk.busy)}%${dk.await != null ? `<span class="mut">${g1(dk.await)} ms/次</span>` : ""}`, sp(r => r.busy),
     `${dk.dev}：容器 /tmp 背后的盘，近 1 分钟有读写在做的时间比例与每次平均用时\n容器里看到的是宿主机的计数，同一物理机的几个容器共用这块盘\n只记录，准入不看${psiT("io")}`);
   const ps = [...new Set([...jobsOf(h).map(j => j.project), ...Object.keys(x?.byP || {}), ...Object.keys(sg.local || {})])];
   const any = k => (st.gpu_procs || []).some(p => p.owner === k);
+  const hasScratch = Object.values(sg.local || {}).some(v => v?.scratch);
   const lg = `<div class="legend">${ps.map(p => `<span><span class="dot" style="background:${color(p)}"></span>${esc(p)}</span>`).join("")}
-    <span><span class="dot" style="background:var(--muted);opacity:.4"></span>淡色：记账预留、单格临时</span>
+    <span><span class="mark-dot"></span>竖标：记账位置（含预留）</span>
+    ${hasScratch ? `<span><span class="dot" style="background:var(--muted);opacity:.4"></span>淡色：单格临时</span>` : ""}
     ${any("keepalive") ? `<span><span class="dot" style="background:var(--faint)"></span>GPU 保活</span>` : ""}
     ${x?.common.length ? `<span><span class="dot" style="background:var(--faint)"></span>公共目录</span>` : ""}
     ${x?.rest.length ? `<span><span class="dot" style="background:var(--muted)"></span>我们的其他目录</span>` : ""}

@@ -151,16 +151,20 @@ const schedPeople = () => schedOn().n > 1;
 function shareBar(p) {
   const {on, su, n, sw} = schedOn(), w = swVal(p), u = su ? 100 * p.use / su : 0, ws = sw(pkOf(p)), d = on.some(x => x.id === p.id) && ws ? 100 / n * w / ws : null;
   const split = n > 1 ? `${who(p)} 应得 1 ÷ ${n} 人，在这人近期在用的项目之间按权重分（${wtxt(w)} ÷ ${wtxt(ws)}）` : `${wtxt(w)} ÷ ${wtxt(ws)}`;
-  return d == null ? `<span class="sm mut">近期没用卡</span>` : `<div class="row" style="flex-wrap:nowrap"><div class="bar thin" style="flex:1;min-width:90px" ${tip(
-    `近期用量 ${g1(p.use)} 卡·时，占 ${Math.round(u)}%；权重 ${wtxt(w)}，应得 ${Math.round(d)}%（${split}）\n先比人：这人几个项目的用量合起来比别人小的先放；同一人的项目之间比用量 ÷ 权重（${g1(p.use / w)}），小的先\n竖线是应得的位置`)}><i style="width:${u}%;background:${color(p.id)}"></i><b class="due" style="left:${d}%"></b></div>
+  return d == null ? `<span class="sm mut">近期没用卡</span>` : `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: color(p.id)}], {
+    cls: "bar thin", style: "flex:1;min-width:90px",
+    tip: `近期用量 ${g1(p.use)} 卡·时，占 ${Math.round(u)}%；权重 ${wtxt(w)}，应得 ${Math.round(d)}%（${split}）\n先比人：这人几个项目的用量合起来比别人小的先放；同一人的项目之间比用量 ÷ 权重（${g1(p.use / w)}），小的先\n竖线是应得的位置`,
+    marks: `<b class="due" style="left:${d}%"></b>`})}
     <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
 // 一个人的「已用 / 应得」（调度卡按人分组时人那一行）：颜色条是这人名下各项目合起来的用量占比（puse：看板按完整的用量算，含已归档、卡上不列的项目，
 // 与 worker 先比人时用的同一个数），竖线是 1 ÷ 近期在用的人数
 function personBar(ps) {
   const {on, su, n} = schedOn(), use = ps[0].puse, u = su ? 100 * use / su : 0, d = ps.some(p => on.includes(p)) ? 100 / n : null;
-  return d == null ? `<span class="sm mut">近期没用卡</span>` : `<div class="row" style="flex-wrap:nowrap"><div class="bar thin" style="flex:1;min-width:90px" ${tip(
-    `${who(ps[0])} 名下近期用量合计 ${g1(use)} 卡·时（含已归档的项目），占 ${Math.round(u)}%；份额按人算，近期在用的 ${n} 人各应得 ${Math.round(d)}%\n竖线是应得的位置`)}><i style="width:${u}%;background:var(--muted)"></i><b class="due" style="left:${d}%"></b></div>
+  return d == null ? `<span class="sm mut">近期没用卡</span>` : `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: "var(--muted)"}], {
+    cls: "bar thin", style: "flex:1;min-width:90px",
+    tip: `${who(ps[0])} 名下近期用量合计 ${g1(use)} 卡·时（含已归档的项目），占 ${Math.round(u)}%；份额按人算，近期在用的 ${n} 人各应得 ${Math.round(d)}%\n竖线是应得的位置`,
+    marks: `<b class="due" style="left:${d}%"></b>`})}
     <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
 // 共有型算力池：总览紧凑卡片（poolSummaryCard）、独立页（poolPage，#/pool）与管理员新建/编辑抽屉（poolDrawer，#/pool/new、#/pool/edit/<id>）。
