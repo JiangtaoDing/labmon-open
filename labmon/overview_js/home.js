@@ -148,78 +148,70 @@ function home() {
     s += `<div class="alerts">${head}${extra}</div>`;
   }
   const addExtBtn = LIVE && ME && (ME.admin ? canOps() : ME.write) ? `<span class="sp"></span><button class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : "";
-  // 总览主机卡片的 GPU 图形区（#404）：复用 common.js 唯一 gpuTiles（竖柱=每卡利用率，底微条=每卡显存）+ 利用率大字 + 总显存 segBar
+  // 总览主机卡片的紧凑 GPU 核心行（#415）：卡数 + 显存已用/总量 + 利用率 + 4px 极细水平显存微条（悬停保留每卡明细与近 1 小时利用率）
   const hostGpuBlock = (h, gs) => {
     if (!gs.length) return `<div class="hc-nogpu sm mut">无 GPU（仅 CPU）</div>`;
     const allMps = gs.every(g => g.backend === "mps");
-    const cards = gs.map(g => {
+    const cardTips = gs.map(g => {
       const isMps = g.backend === "mps", U = utilText(gpuBusy(h, g.i), g.util), up = unacctPaused(h, g), umb = g.unacct_mb || 0;
-      const utip = isMps ? `\n${g.name || "Apple Silicon (MPS)"}（统一内存保守估算，默认单卡互斥，不采集利用率）`
-        : up ? `\n外部（如宿主机）占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}`
-        : umb >= 512 ? `\n外部（如宿主机）未归因显存约 ${mb2g(umb)} GiB（已扣减可放显存）` : "";
-      const vram = g.total ? 100 * g.used / g.total : 0;
-      const bg = up ? "var(--warn)" : isMps ? "color-mix(in srgb, var(--accent) 55%, var(--muted))" : "var(--accent)";
-      const vramBg = up ? "var(--warn)" : vram >= 90 ? "var(--bad)" : "var(--ok)";
-      return {
-        h: isMps ? vram : (U.v || 0),
-        bg,
-        vram,
-        vramBg,
-        tip: `GPU ${g.i}${g.name ? "：" + g.name : ""}\n显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB（${pct(g.used, g.total)}%）\n${isMps ? "Apple Silicon MPS 逻辑卡" : U.tip}${utip}`,
-      };
+      const utip = isMps ? `（${g.name || "Apple Silicon MPS"} 统一内存，默认单卡互斥）`
+        : up ? `；外部占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}`
+        : umb >= 512 ? `；外部未归因显存约 ${mb2g(umb)} GiB` : "";
+      return `GPU ${g.i}${g.name ? " " + g.name : ""}：显存 ${mb2g(g.used)}/${mb2g(g.total)} GiB（${pct(g.used, g.total)}%），${isMps ? "MPS 逻辑卡" : U.tip}${utip}`;
     });
     const vUsed = gs.reduce((a, g) => a + (g.used || 0), 0), vTot = gs.reduce((a, g) => a + (g.total || 0), 0);
     const vPct = vTot ? 100 * vUsed / vTot : 0;
     const anyUp = gs.some(g => unacctPaused(h, g)), sumUmb = gs.reduce((a, g) => a + (g.unacct_mb || 0), 0);
     const hU = allMps ? null : utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util)));
-    const utilCol = allMps
-      ? `<div class="hc-num"><b>MPS</b><span class="sm mut">${gs.length} 卡 · 统一内存</span></div>`
-      : `<div class="hc-num" ${tip(hU.tip)}><b>${hU.big}</b><span class="sm mut">GPU${hU.span ? " · " + esc(hU.span) : ""}</span></div>`;
-    const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: "bar thin"});
-    const extTag = anyUp ? ` <span class="badge b-warn">外部占卡</span>` : sumUmb >= 512 ? ` <span class="sm mut nw">外部 ${mb2g(sumUmb)}G</span>` : "";
-    const vramCol = `<div class="hc-num hc-vram"><div class="hc-vr-top"><b>${vTot ? `${mb2g(vUsed)}<small> / ${mb2g(vTot)} GiB</small>` : "—"}</b>${extTag}</div><div class="hc-vr-bar">${vbar}<span class="sm mut num nw">${pct(vUsed, vTot) ?? "—"}%</span></div></div>`;
-    return `<div class="hc-gpu">${gpuTiles(cards)}${utilCol}${vramCol}</div>`;
+    const gpuTip = [allMps ? `MPS 统一内存（${gs.length} 卡）` : hU.tip, ...cardTips].join("\n");
+    const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs"});
+    const extTag = anyUp ? `<span class="badge b-warn">外部占卡</span>` : sumUmb >= 512 ? `<span class="hc-ext mut nw">外${mb2g(sumUmb)}G</span>` : "";
+    const left = allMps
+      ? `<span class="hc-gl"><b>MPS</b><span class="mut">${gs.length}卡</span><span class="hc-vr num">${vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—"}</span></span>`
+      : `<span class="hc-gl"><span class="hc-cnt">${gs.length}卡</span><span class="hc-vr num">${vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—"}</span>${extTag}</span>`;
+    const right = allMps
+      ? `<span class="hc-gr mut">统一内存</span>`
+      : `<span class="hc-gr num"><span class="mut">利用</span> <b>${hU.big}</b></span>`;
+    return `<div class="hc-gpu" ${tip(gpuTip)}><div class="hc-gt">${left}${right}</div>${vbar}</div>`;
   };
   const renderHostCard = (h, inPoolGrp) => {
     const info = h.status?.info, gs = info?.gpus || [], m = info?.mem;
     const sx = (h.ephemeral || h.standalone) ? null : sharedParts(), wd = h.standalone ? h.work_disk : null;
     const ephSto = h.ephemeral ? (h.storage || []).map(x => {
       const low = x.kind === "cloud" && x.avail_gb < 1;
-      return `<span class="sm nw" style="${low ? "color:var(--bad);font-weight:600" : ""}" ${tip(`${x.kind === "cloud" ? "云盘（不计入实验室共享盘）" : "实例本地盘（回收清空）"}\n${x.path}：剩 ${g1(x.avail_gb)} / ${g1(x.total_gb)} GiB`)}>${esc(x.label)} 剩 ${g1(x.avail_gb)} GiB</span>`;
-    }).join(" · ") || `<span class="sm mut">无共享盘</span>` : null;
-    const diskCell = h.ephemeral
-      ? `<div class="hc-m wide"><span class="hc-mk">存储</span><span class="hc-mv">${ephSto}</span></div>`
+      return `<span class="nw" style="${low ? "color:var(--bad);font-weight:600" : ""}" ${tip(`${x.kind === "cloud" ? "云盘（不计入实验室共享盘）" : "实例本地盘（回收清空）"}\n${x.path}：剩 ${g1(x.avail_gb)} / ${g1(x.total_gb)} GiB`)}>${esc(x.label)} 剩 ${g1(x.avail_gb)} GiB</span>`;
+    }).join(" · ") || `<span class="mut">无盘</span>` : null;
+    const diskSpan = h.ephemeral
+      ? `<span class="hc-rv"><b>盘</b> ${ephSto}</span>`
       : h.standalone
-      ? `<div class="hc-m wide"><span class="hc-mk">本地盘</span>${wd ? `${workDiskBar(wd, true)}<span class="hc-mv num nw" style="${wd.disk_gate?.on || h.status?.disk_gate?.on || wd.low ? "color:var(--bad)" : ""}">${wd.disk_gate?.on || h.status?.disk_gate?.on ? "闸门 · " : ""}剩 ${Math.round((wd.free || 0) / GIB)}G</span>` : `<span class="hc-mv mut" ${tip("独立主机不挂集群共享盘，本地工作盘等待首次扫描")}>—</span>`}</div>`
+      ? `<span class="hc-rv num"><b>盘</b> ${wd ? `<span style="${wd.disk_gate?.on || h.status?.disk_gate?.on || wd.low ? "color:var(--bad)" : ""}">${wd.disk_gate?.on || h.status?.disk_gate?.on ? "闸门 · " : ""}剩 ${Math.round((wd.free || 0) / GIB)}G</span>` : `<span class="mut" ${tip("独立主机不挂集群共享盘，本地工作盘等待首次扫描")}>—</span>`}</span>`
       : sx
-      ? `<div class="hc-m wide"><span class="hc-mk">共享盘</span>${sharedBar(sx, true)}<span class="hc-mv num nw" style="${sx.dk.free < sx.dk.warn_gb ? "color:var(--bad)" : ""}">剩 ${Math.round(sx.dk.free)}G${sx.dk.eta_days != null && sx.dk.eta_days < 7 ? ` · ${sx.dk.eta_days}天满` : ""}</span></div>`
+      ? `<span class="hc-rv num" ${tip(`共享盘：剩 ${Math.round(sx.dk.free)} / ${Math.round(sx.dk.total)} GiB${sx.dk.eta_days != null ? `，约 ${sx.dk.eta_days} 天满` : ""}`)}><b>盘</b> <span style="${sx.dk.free < sx.dk.warn_gb ? "color:var(--bad)" : ""}">剩 ${Math.round(sx.dk.free)}G${sx.dk.eta_days != null && sx.dk.eta_days < 7 ? ` · ${sx.dk.eta_days}天满` : ""}</span></span>`
       : "";
     const cpuTot = info ? (info.cpu_quota || info.nproc || 0) : 0;
-    const cpuPct = info?.cpu_used != null && cpuTot ? Math.min(100, 100 * info.cpu_used / cpuTot) : 0;
     const cpuThr = thrTag(h);
-    const cpuCell = info ? `<div class="hc-m${cpuThr ? " wide" : ""}"><span class="hc-mk">CPU</span>${segBar([{w: cpuPct, bg: cpuThr ? "var(--warn)" : cpuPct >= 90 ? "var(--bad)" : "var(--accent)"}], {cls: "bar thin"})}<span class="hc-mv num nw">${info.cpu_used != null ? g1(info.cpu_used) : "—"}/${cpuTot ? g1(cpuTot) : "—"}</span>${cpuThr ? `<span class="nw">${cpuThr}</span>` : ""}</div>` : "";
-    const memCell = info ? `<div class="hc-m${cpuThr ? " wide" : ""}"><span class="hc-mk">内存</span>${m ? segBar([{w: m.limit ? 100 * m.used / m.limit : 0, bg: m.used / m.limit >= 0.9 ? "var(--bad)" : "var(--accent)"}], {cls: "bar thin", marks: `<b style="left:90%"></b>`}) : ""}<span class="hc-mv num nw">${m ? `${g1(m.used)}/${g1(m.limit)}G` : "—"}</span></div>` : "";
+    const cpuSpan = info ? `<span class="hc-rv num"><b>CPU</b> ${info.cpu_used != null ? g1(info.cpu_used) : "—"}/${cpuTot ? g1(cpuTot) : "—"}${cpuThr ? ` ${cpuThr}` : ""}</span>` : "";
+    const memSpan = info ? `<span class="hc-rv num"><b>内存</b> ${m ? `<span style="${m.limit && m.used / m.limit >= 0.9 ? "color:var(--bad)" : ""}">${g1(m.used)}/${g1(m.limit)}G</span>` : "—"}</span>` : "";
     const poolTag = h.pool_label ? " " + poolBadge(h) : "";
     const autoTag = h.member_auto ? ` <span class="badge b-ok" ${tip("本人名下自动接入调度的组内服务器（不动已有实验与用户自开保活）")}>我的服务器</span>` : "";
     const ephUp = h.ephemeral ? ephemeralUptime(h, now) : null;
     const ephRate = h.ephemeral ? ephemeralRateHtml(h) : "";
     const leaseTip = h.ephemeral ? tip(ephUp.tip)
-      : info?.started ? tip(`${info.os === "darwin" ? "主机" : "容器"} ${ts(info.started)} 启动，已运行 ${dur(now - info.started)}`) : "";
+      : tip([h.lease_end ? `租期到期：${ts(h.lease_end)}` : "", info?.started ? `${info.os === "darwin" ? "主机" : "容器"} ${ts(info.started)} 启动，已运行 ${dur(now - info.started)}` : ""].filter(Boolean).join("\n"));
     const wrkOk = h.worker_up && !h.error && !h.lan_off && !h.ephemeral;
     const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
     const jobSum = runN || waitN
-      ? `<span class="hc-jobs">${runN ? `<b class="hc-run">${runN} 运行</b>` : ""}${runN && waitN ? `<span class="mut"> · </span>` : ""}${waitN ? `<span class="hc-wait">${waitN} 等待</span>` : ""}</span>`
+      ? `<span class="hc-jobs">${runN ? `<b class="hc-run">${runN}运</b>` : ""}${runN && waitN ? `<span class="mut">·</span>` : ""}${waitN ? `<span class="hc-wait">${waitN}等</span>` : ""}</span>`
       : info ? `<span class="hc-jobs mut">空闲</span>` : "";
     const leaseBody = h.ephemeral
-      ? `${ephUp.html}${ephRate ? ` · ${ephRate}` : ""}${!h.worker_up ? ` ${ephCleanPop(h, "home", "清理")}` : ""}`
-      : `${h.lease_end ? `${leaseHtml(h.lease_end, "租期")} <span class="mut">${tsMD(h.lease_end)}</span>` : `<span class="mut">无租期</span>`}${renewChip(h) ? " " + renewChip(h) : ""}`;
+      ? `${ephUp.html}${ephRate ? `·${ephRate}` : ""}${!h.worker_up ? ` ${ephCleanPop(h, "home", "清理")}` : ""}`
+      : `${h.lease_end ? leaseHtml(h.lease_end, "租期") : ""}${renewChip(h) ? " " + renewChip(h) : ""}`;
     const body = info
-      ? `${hostGpuBlock(h, gs)}<div class="hc-res">${cpuCell}${memCell}${diskCell}</div>`
+      ? `${hostGpuBlock(h, gs)}<div class="hc-res">${cpuSpan}${memSpan}${diskSpan}</div>`
       : `<div class="hc-off-msg sm">${h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : `<span class="mut">${h.lan_off ? "不在内网，暂停采集" : "等待首次采集"}</span>`}</div>`;
     return `<div class="hc${!info || !h.worker_up ? " off" : ""}" tabindex="0" role="button" data-go="#/host/${encodeURIComponent(h.id)}" aria-label="${esc(h.label)} 的详情">
-      <div class="hc-hd"><span class="cdot" style="background:${hostDot(h)}"></span><div class="hc-t"><b class="hc-name">${esc(h.label)}</b>${h.ephemeral ? " " + ephemeralBadge(h) : standaloneBadge(h)}${autoTag}${poolTag}</div><div class="hc-st">${wrkOk ? "" : workerBadge(h)}</div>${icon("chev")}</div>
-      ${body}
-      <div class="hc-ft sm">${jobSum}<span class="hc-lease nw" ${leaseTip}>${leaseBody}</span></div></div>`;
+      <div class="hc-hd"><div class="hc-t"><span class="cdot" style="background:${hostDot(h)}"></span><b class="hc-name">${esc(h.label)}</b>${h.ephemeral ? " " + ephemeralBadge(h) : standaloneBadge(h)}${autoTag}${poolTag}</div><div class="hc-st">${wrkOk ? "" : workerBadge(h)}</div><div class="hc-meta">${jobSum}${leaseBody ? `<span class="hc-lease nw" ${leaseTip}>${leaseBody}</span>` : ""}</div></div>
+      ${body}</div>`;
   };
   const releasedEphs = (D.hosts || []).filter(h => h.ephemeral && !h.worker_up && h.released);
   const mainHosts = (D.hosts || []).filter(h => !(h.ephemeral && !h.worker_up && h.released));
@@ -259,7 +251,7 @@ function home() {
     const items = colabStatItems(mc, now);
     s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉开关、改到期日或管理实例")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
   }
-  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("每张 GPU 竖柱高度为近 1 小时平均利用率（保活按 0 算），柱底绿条为该卡显存占比；点击卡片看详情")}>点卡片看详情</span>${addExtBtn}</div>` +
+  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 1 小时利用率；点击卡片看详情")}>点卡片看详情</span>${addExtBtn}</div>` +
     (hostWallHtml || `<div class="empty">${releasedEphs.length
       ? "当前没有在线主机（下方有已释放的临时主机记录）。"
       : selfView

@@ -467,15 +467,15 @@ module.exports = function register(ctx) {
     const homeHtml = el(C, "view").innerHTML;
     clean(homeHtml, "#257 多主机总览");
 
-    // 1. 总览主机卡片墙（#257 + #404）：按算力池分组折叠头（带在线/卡数汇总）+ 复用 common.js gpuTiles（含每卡底部显存微条）
+    // 1. 总览主机卡片墙（#257 + #404 + #415）：按算力池分组折叠头（带在线/卡数汇总）+ 紧凑 3 行卡片与 4px 水平显存微条（不堆竖柱）
     has(homeHtml, 'class="hwall"', "总览应渲染主机卡片墙 .hwall");
     has(homeHtml, 'class="hc"', "总览主机应渲染 .hc 卡片");
     has(homeHtml, 'data-pfold="tbl:alpha"', "alpha 池分组头");
     has(homeHtml, "在线 3/4 台 · 10 卡", "alpha 池汇总");
     has(homeHtml, 'data-pfold="tbl:beta"', "beta 池分组头");
-    has(homeHtml, 'class="gt has-v"', "4 卡主机应复用公共 gpuTiles 柱阵并带每卡显存微条");
-    has(homeHtml, 'class="gt-v"', "每卡底部显存微条");
-    // 补充 8 卡与无 GPU 形态检查：8 卡切为 .gt.many 窄柱，无 GPU 渲染紧凑提示
+    has(homeHtml, 'class="bar xs"', "总览主机 GPU 行应使用 4px 极细水平显存微条");
+    ok(!homeHtml.includes('class="gt'), "总览主机卡片不应再堆叠厚重 gpuTiles 竖柱阵");
+    // 补充 8 卡与无 GPU 形态检查：8 卡紧凑单行卡数+显存+细条，无 GPU 渲染紧凑提示
     const S8 = JSON.parse(JSON.stringify(S));
     S8.hosts = [
       mkHost("srv-8g", "八卡节点", null, null, 8, true),
@@ -483,8 +483,9 @@ module.exports = function register(ctx) {
     ];
     const C8 = mkCtx(ovSrc, S8, {hash: "#/", filename: "overview.js"});
     const h8 = el(C8, "view").innerHTML;
-    clean(h8, "#404 8 卡与无 GPU 主机卡片");
-    has(h8, 'class="gt many has-v"', "8 卡主机应使用 .gt.many 窄柱防止溢出");
+    clean(h8, "#415 8 卡与无 GPU 主机卡片");
+    has(h8, "8卡", "8 卡主机应紧凑展示卡数");
+    has(h8, 'class="bar xs"', "8 卡主机应使用 4px 水平显存微条");
     has(h8, "无 GPU（仅 CPU）", "无 GPU 主机应显示紧凑无 GPU 提示");
     // 点击折叠 alpha 池
     clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
