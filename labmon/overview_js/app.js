@@ -37,8 +37,7 @@ function render(how) {
   // 定时刷新时：用户正选着文字就先不重画，选区一取消再补；内容没变就不动页面
   if (!how && selecting()) {
     PENDING = true;
-    if (popIs("guard-edit", "")) gdSyncSave();
-    if (POP?.k === "auto-cfg") autoSyncSave();
+    if (document.getElementById("fleet-auto-ops")) { gdSyncSave(); autoSyncSave(); }
     return;
   }
   PENDING = false;
@@ -105,88 +104,6 @@ function drawNav(r = route()) {
   if (MORE) { document.getElementById("morep").innerHTML = morePanel(r); if (!open) document.getElementById("morep").focus({preventScroll: true}); }
 }
 // 抽屉只有一个，开关时加减 class 做滑入滑出；内容按 key 重画，同一个抽屉重画时保留它的滚动位置
-// 保活守护（#/fleet/guard）：规则与两个时间、每台的开关、最近的记录。时间写进 [fleet]，开关写进那一台的块（fleet.set_guard）
-let GDERR = null, GDPEND = {};           // GDPEND：拨了还没存好的开关（id → 开或关），先照它画并置灰
-const gdVal = k => popIs("guard-edit", "") ? POP.draft[k] : fops().guard?.[k];
-// 与 fleet.set_guard 的范围一致；探测间隔不是整分钟时，服务端向下取整。
-const gdLimits = () => ({idle_min: [Math.floor(D.fleet.interval / 60), 1440], watch_min: [0, 60]});
-const GD_IN = {idle_min: ["gdidle", "空闲多久开"], watch_min: ["gdwatch", "开后盯多久"]};
-// 草稿的校验（保存按钮、回车与范围提示共用）：bad 是不合法的项，body 是合法且有改动时要提交的
-function gdCheck() {
-  const body = {}, bad = [], current = fops().guard;
-  let changed = false;
-  for (const [k, [lo, hi]] of Object.entries(gdLimits())) {
-    const raw = gdVal(k), value = Number(raw);
-    if (raw == null || String(raw).trim() === "" || !Number.isInteger(value) || value < lo || value > hi) { bad.push(k); continue; }
-    body[k] = value;
-    changed ||= value !== Number(current?.[k]);
-  }
-  return {bad, body: !bad.length && changed ? body : null};
-}
-const gdHint = bad => bad.map(k => `${GD_IN[k][1]}填 ${gdLimits()[k][0]} 到 ${gdLimits()[k][1]} 的整数分钟`).join("；");
-const gdPayload = () => popIs("guard-edit", "") && !POP.busy && canOps() ? gdCheck().body : null;
-function gdSyncSave() {     // 打字时就地更新保存按钮、范围提示与输入框的 aria-invalid，不整页重画（免得打断输入）
-  const {bad} = popIs("guard-edit", "") ? gdCheck() : {bad: []}, hint = document.querySelector("[data-gdhint]");
-  document.querySelector("[data-gdsave]")?.toggleAttribute("disabled", !gdPayload());
-  if (hint) { hint.textContent = gdHint(bad); hint.hidden = !bad.length; }
-  for (const [k, [id]] of Object.entries(GD_IN)) document.getElementById(id)?.setAttribute("aria-invalid", String(bad.includes(k)));
-}
-function guardDrawer() {
-  const F = D.fleet, dis = canOps() ? "" : "disabled", iv = Math.round(F.interval / 60);
-  const open = popIs("guard-edit", ""), limits = gdLimits(), bad = open ? gdCheck().bad : [];
-  const num = (id, name, k) => {
-    const [lo, hi] = limits[k];
-    return `<label>${name}<input id="${id}" class="cap-in gd-in" type="number" inputmode="numeric" min="${lo}" max="${hi}" step="1" value="${esc(gdVal(k) ?? "")}" aria-invalid="${bad.includes(k)}" aria-describedby="gdhint"${POP.busy ? " disabled" : ""}></label>`;
-  };
-  const edit = canOps() ? popConfirm(`<button class="btn" id="open-guard-edit" data-fop="guard-edit" aria-expanded="${open}" aria-haspopup="dialog">修改守护时间</button>`,
-    open, open ? `<div class="aform">${num("gdidle", "空闲多久开（分钟）", "idle_min")}${num("gdwatch", "开后盯多久（分钟）", "watch_min")}</div>
-      <div class="rn-err" id="gdhint" data-gdhint role="status"${bad.length ? "" : " hidden"}>${esc(gdHint(bad))}</div>
-      ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "",
-    `<button class="btn pri" data-gdsave ${!gdPayload() ? "disabled" : ""}>保存</button>`, true) : opsNote();
-  const flow = `<ol class="gd-flow">
-      <li><b>GPU 连着空 ${esc(fops().guard?.idle_min ?? "—")} 分钟</b><span class="sm mut">没有实验也没有保活才算空。约 ${iv} 分钟探一次，有一次没探到就重新计时</span></li>
-      <li><b>开保活</b><span class="sm mut">开之前再看一眼 GPU，有别的进程就不开。正在做平台操作的那台不碰</span></li>
-      <li><b>在服务器上盯 ${esc(fops().guard?.watch_min ?? "—")} 分钟</b><span class="sm mut">每 20 秒看一次 GPU，出现实验或这人自己开的保活就让出。盯完之后靠每次探测，见到别的负载照样让出</span></li></ol>
-    ${GDERR ? `<div class="rn-err">${esc(GDERR)}</div>` : ""}`;
-  const row = x => { const pend = x.id in GDPEND, on = pend ? GDPEND[x.id] : !!x.guard?.on;    // 没开守护的只写 GPU 现在的情况：开关已经说了没开
-    return `<div class="gd-row">${pfav(x.holder, `<span class="cdot" style="background:${fDot(x)}"></span>`)}
-      <div class="fc-t"><b>${esc(x.holder)}</b><span class="sm mut">${esc(x.id)} · ${esc(x.guard?.status === "off" ? gdSit(x) : guardText(x))}</span></div>${gdIcon(x)}
-      <label class="sw" ${tip(on ? "关掉：不再自动开（已开的照样让路）" : "打开：GPU 连着空闲就自动开保活")}><input type="checkbox" role="switch" data-gd="${esc(x.id)}" ${on ? "checked" : ""} ${pend ? "disabled" : dis} aria-label="${esc(x.holder)}（${esc(x.id)}）的保活守护"><i></i></label></div>`; };
-  const list = srvOrder().map(srvById).filter(x => x && !x.mine), mine = F.mine || [];
-  const grp = (t, xs, f = row) => xs.length ? `<div class="gd-h">${t}</div><div class="gd-rows">${xs.map(f).join("")}</div>` : "";
-  const own = x => `<div class="gd-row">${pfav(x.holder)}<div class="fc-t"><b>${esc(x.holder)}</b><span class="sm mut">${esc(x.id)} · worker 在管保活，不用守护</span></div></div>`;
-  const srvs = grp("公用池 · 默认开", list.filter(x => x.public)) + grp("专用池 · 默认关", list.filter(x => !x.public)) + grp("自用", mine, own);
-  return dHead(`<span class="fav">${icon("shield")}</span>`, "保活守护", "GPU 连着空闲就自动开保活，免得服务器因为没保活被平台释放")
-    + `<div class="db">${dSec("规则", flow, edit)}
-      ${dSec("服务器", srvs, `<span class="sm mut">开着 ${list.filter(x => !x.off && x.guard?.on).length} 台 · 用户保活持续空转且归属核实后，切换为看板保活</span>`)}
-      ${dSec("最近记录", recSlice({cat: "keepalive"}, 10, "还没有开保活或让出的记录。"))}</div>`;
-}
-async function gdSet(body) {
-  GDERR = null;
-  if (body.id) { GDPEND[body.id] = body.on; render(false); }
-  try { await fleetPost("guard", body); await collectNow(true); }
-  catch (e) { GDERR = e.message || String(e); }
-  delete GDPEND[body.id];
-  render(false);
-  if (body.id && document.activeElement === document.body) document.querySelector(`[data-gd="${CSS.escape(body.id)}"]`)?.focus({preventScroll: true});   // 重画后光标回到这个开关
-}
-async function gdSave() {
-  const pop = POP, body = gdPayload();
-  if (!body) {               // 不合法：提示照显示，焦点留在第一个不合法的框；没改动就什么也不做
-    const bad = popIs("guard-edit", "") && !pop.busy ? gdCheck().bad : [];
-    if (bad.length) { gdSyncSave(); document.getElementById(GD_IN[bad[0]][0])?.focus({preventScroll: true}); }
-    return;
-  }
-  document.activeElement?.blur();
-  pop.busy = true; pop.err = null; render(false);
-  try {
-    OPS = await fleetPost("guard", body);
-    await collectNow(true);
-    if (POP === pop) { FFOCUS = pop.trigger; popClose(); }
-  } catch (e) { if (POP === pop) pop.err = e.message || String(e); }
-  pop.busy = false;
-  render(false);
-}
 function renewLeave() { RPICK = null; if (FCAP?.pop === "renew") FCAP = null; }     // 离开续租抽屉：勾选与抽屉里取的验证码一起作废，在途的回执经 startOp 的实例比较丢掉
 function canOpenDrawer(r) {
   if (!r.drw) return false;
@@ -203,7 +120,6 @@ function drawer(r) {
     if (!DKEY) return;
     const k = DKEY, back = pane.contains(document.activeElement) || document.activeElement === document.body;
     if (k.startsWith("person:")) { FPED = null; FDK = {}; }
-    if (k.startsWith("guard:")) GDERR = null;
     if (k.startsWith("renew:")) renewLeave();
     if (k.startsWith("assign:")) APICK = null;
     if (k.startsWith("ext:")) extLeave();
@@ -222,7 +138,7 @@ function drawer(r) {
   if (DKEY?.startsWith("assign:") && d.k !== "assign") APICK = null;
   if (DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) extLeave();
   if (DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) poolLeave();
-  const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "guard" ? guardDrawer() : d.k === "renew" ? renewDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
+  const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
     : d.k === "assign" ? assignDrawer(d.id) : d.k === "arch" ? archDrawer() : d.k === "ext" ? extHostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
   const previous = pane.dataset.section;
@@ -256,7 +172,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("dkown" in d) return diskSet({dir: d.dkown, owner: t.value || null});
   if ("cf" in d) return cfgInput(t, "change");                      // 项目配置表单：开关、取色选定、日期框
   if ("gd" in d) return gdSet({id: d.gd, on: t.checked});
-  if ("acsw" in d && POP?.k === "auto-cfg") { POP.draft[d.acsw] = t.checked; return autoSyncSave(); }
+  if ("acsw" in d && canOps()) { autoEnsureDraft(); ACFG.draft[d.acsw] = t.checked; return autoSyncSave(); }
   if (d.lg === "host" || d.lg === "who") return logSet({[d.lg]: t.value});
   if ("pack" in d && POP) { POP.ack = t.checked; return render(false); }
   if ("wack" in d && FWIZ) { FWIZ.ack = t.checked; return render(false); }
@@ -281,15 +197,15 @@ document.addEventListener("change", e => {               // 批量续租的勾�
 });
 let FDK = {};              // 人员抽屉里还没保存的共享盘提醒线（limit → 输入框里的字）
 const FIN = {fwnew: ["W", "newp"], fpname: ["P", "name"], fpimg: ["P", "image"], fpcmd: ["P", "run_cmd"], fpnote: ["P", "note"],
-             gdidle: ["G", "idle_min"], gdwatch: ["G", "watch_min"], dklim: ["K", "limit"]};
-const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft : FPED, G: popIs("guard-edit", "") ? POP.draft : null, K: FDK})[f[0]];     // 输入框的值记在哪个状态里
+             dklim: ["K", "limit"]};
+const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft : FPED, K: FDK})[f[0]];     // 输入框的值记在哪个状态里
 document.addEventListener("input", e => {               // 输入框的值先记下：重画后照样填回去
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
   if (id === "fcapin" && FCAP) FCAP.input = e.target.value;
   if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
   if (o) o[f[1]] = e.target.value;
-  if (f?.[0] === "G") gdSyncSave();
-  if (e.target.dataset?.acnum && POP?.k === "auto-cfg") { POP.draft[e.target.dataset.acnum] = e.target.value; autoSyncSave(); }
+  if ((id === "gdidle" || id === "gdwatch") && canOps()) { gdEnsureDraft(); GDDRAFT[id === "gdidle" ? "idle_min" : "watch_min"] = e.target.value; gdSyncSave(); }
+  if (e.target.dataset?.acnum && canOps()) { autoEnsureDraft(); ACFG.draft[e.target.dataset.acnum] = e.target.value; autoSyncSave(); }
   if (e.target.classList?.contains("when-in")) whenInput(e.target);
   if (e.target.dataset?.cf && e.target.type !== "checkbox") cfgInput(e.target, "input");
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
@@ -337,7 +253,7 @@ document.addEventListener("keydown", e => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return schedWCancel(); }
   }
   if (e.key === "Enter" && e.target.id === "fcapin" && FCAP) { e.preventDefault(); return fopAct("go"); }
-  if (e.key === "Enter" && !e.isComposing && FIN[e.target.id]?.[0] === "G") { e.preventDefault(); return gdSave(); }
+  if (e.key === "Enter" && !e.isComposing && (e.target.id === "gdidle" || e.target.id === "gdwatch")) { e.preventDefault(); return gdSave(); }
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.acnum) { e.preventDefault(); return autoSave(); }
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
@@ -419,6 +335,7 @@ document.addEventListener("click", e => {
   }
   if (e.target.closest?.("[data-gdsave]")) return gdSave();
   if (e.target.closest?.("[data-acsave]")) return autoSave();
+  if (e.target.closest?.("[data-acreset]")) return autoReset();
   const cp = e.target.closest?.("[data-copy]");
   if (cp) {                                      // 复制连接命令
     navigator.clipboard?.writeText(cp.dataset.copy).then(() => { cp.textContent = "已复制"; setTimeout(() => { cp.textContent = "复制"; }, 1500); }).catch(() => {});
@@ -544,7 +461,7 @@ async function collectNow(fresh = false) {
   } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
   BUSY = false; render(false);
 }
-RHASH = location.hash; render(true);
+RHASH = location.hash; if (route().auto) openAutoOps(false); render(true);
 if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
 if (LIVE) setInterval(poll, 15000);

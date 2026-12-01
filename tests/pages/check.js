@@ -63,7 +63,7 @@ function page(O, hash) {                 // 按路由整页渲染（顶栏 + 正
 }
 const ROUTES = ["#/", "#/pool", "#/host/srv-a", "#/host/srv-b", "#/host/没有的主机", "#/log", "#/log?host=srv-a&cat=op&q=x", "#/fleet", "#/fleet/people", "#/fleet/disk",
   "#/fleet/srv/srv-a", "#/fleet/srv/srv-b", "#/fleet/srv/srv-d", "#/fleet/srv/srv-e", "#/fleet/srv/srv-f", "#/fleet/srv/srv-g", "#/fleet/srv/gone",
-  "#/fleet/people/OWNER", "#/fleet/people/ME", "#/fleet/people/NEWBIE", "#/fleet/people/GONE", "#/fleet/people/+", "#/fleet/new/pool-public", "#/fleet/guard",
+  "#/fleet/people/OWNER", "#/fleet/people/ME", "#/fleet/people/NEWBIE", "#/fleet/people/GONE", "#/fleet/people/+", "#/fleet/new/pool-public", "#/fleet/auto", "#/fleet/guard",
   "#/fleet/srv/srv-h", "#/fleet/renew", "#/fleet/renew/srv-d", "#/p/proj-a", "#/p/proj-a/manage", "#/p/proj-b/manage", "#/p/没有的项目/manage", "#/archived"];
 const TABS = ["done", "events", "ovr", "queues", "deps", "lw", "log"];
 
@@ -1194,8 +1194,8 @@ t("manage", "项目配置（#133）：当场校验改了的项（说法与范围
   run(F, `cfgAct("set:interval:300", "proj-a"); cfgInput({dataset: {cf: "title", p: "proj-a"}, value: "x"}, "input")`); ok(!Object.keys(run(F, "CFE")).length, "离线页记了草稿");
 });
 ta("overview", "保活守护时间：草稿有效且有变化才可点保存或按回车，不合法时当场写范围", async () => {
-  const C = accCtx(OV, ADMIN_ME, "#/fleet/guard");
-  run(C, `D.fleet.interval = 635; render(true); fopAct("guard-edit");
+  const C = accCtx(OV, ADMIN_ME, "#/fleet/auto");
+  run(C, `D.fleet.interval = 635; render(true);
     POSTS = []; fleetPost = async (kind, body) => { POSTS.push([kind, body]); throw new Error("测试保存失败"); };
     SAVE = {disabled: true, toggleAttribute(k, on) { if (k === "disabled") this.disabled = on; }};
     HINT = {hidden: true, textContent: ""};
@@ -1216,8 +1216,8 @@ ta("overview", "保活守护时间：草稿有效且有变化才可点保存或�
   run(C, `FOCUSED = null; document.getElementById("gdidle").focus = () => { FOCUSED = "gdidle"; }`);
   enter();
   ok(run(C, "FOCUSED === 'gdidle' && POSTS.length === 0"), "回车没把焦点留在不合法的框");
-  has(run(C, "guardDrawer()"), "空闲多久开填 10 到 1440 的整数分钟</div>", "重画后范围提示没了");
-  has(run(C, "guardDrawer()"), 'min="10" max="1440"');
+  has(run(C, "autoOpsCard()"), "空闲多久开填 10 到 1440 的整数分钟</div>", "重画后范围提示没了");
+  has(run(C, "autoOpsCard()"), 'min="10" max="1440"');
   input("gdidle", "30", false); input("gdwatch", "61", true); input("gdwatch", "5", false);
   focusText(C, 'id: "gdidle",');
   run(C, "fops().guard.idle_min = 30; render(false)");
@@ -1225,10 +1225,10 @@ ta("overview", "保活守护时间：草稿有效且有变化才可点保存或�
   input("gdwatch", "0", false); enter(true);
   ok(run(C, "POSTS.length") === 0, "输入法选词触发了保存");
   enter();
-  ok(run(C, "POSTS.length === 1 && POP.busy && POSTS[0][0] === 'guard' && POSTS[0][1].idle_min === 30 && POSTS[0][1].watch_min === 0"), "有效草稿没有按整数提交");
+  ok(run(C, "POSTS.length === 1 && GDDRAFT.busy && POSTS[0][0] === 'guard' && POSTS[0][1].idle_min === 30 && POSTS[0][1].watch_min === 0"), "有效草稿没有按整数提交");
   enter(); await Promise.resolve();
-  ok(run(C, "POSTS.length === 1 && !POP.busy && POP.err === '测试保存失败'"), "重复提交或丢了失败提示");
-  has(run(C, "guardDrawer()"), 'value="0"', "保存失败后丢草稿");
+  ok(run(C, "POSTS.length === 1 && !GDDRAFT.busy && GDDRAFT.err === '测试保存失败'"), "重复提交或丢了失败提示");
+  has(run(C, "autoOpsCard()"), 'value="0"', "保存失败后丢草稿");
 });
 t("overview", "Safari 点按钮、勾选框不挪焦点：common.js 的点击处理先让输入框失焦，点完当场重画（#129、#131）", () => {
   // 项目配置：焦点在表单的输入框里点下移、保存，抽屉不经整页渲染就重画
@@ -4586,59 +4586,89 @@ t("overview", "#321 异常停机自动拉起单台「不自动拉起」徽标/�
   has(hHostA, ">不自动拉起</button>", "自用主机页概况条应显示「不自动拉起」按钮");
 });
 
-t("overview", "#323 管理员「自动设置」入口、弹窗分组校验与普通用户不可见", () => {
+ta("overview", "#338 组内统一「自动运维」模块渲染、权限控制、保存交互与移动端响应式样式", async () => {
   const OV_AC = structuredClone(OV);
   OV_AC.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
   OV_AC.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
   OV_AC.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
 
-  // 1. 管理员+ops：首页顶栏与组内操作区均可见「自动设置」按钮；默认关闭且未登录时不弹 #sessbar
-  const OA = ovCtx(OV_AC, RR, "#/");
-  run(OA, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+  // 1. 管理员+ops：首页顶栏无 autoCfgPop 表单浮层，仅保留简洁跳转链接 #auto-ops-home；默认关闭且未登录时不弹 #sessbar
+  const OA = accCtx(OV_AC, {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}, "#/");
+  run(OA, "render(true)");
   const topHome = el(OA, "top").innerHTML;
-  clean(topHome, "home topbar autoCfgPop");
-  has(topHome, 'id="auto-cfg-home"', "管理员首页顶栏应显示「自动设置」按钮");
-  has(topHome, "自动设置", "首页顶栏按钮文案应为自动设置");
+  clean(topHome, "home topbar autoOpsLink");
+  has(topHome, 'id="auto-ops-home"', "管理员首页顶栏应显示简洁「自动运维」跳转链接");
+  has(topHome, 'href="#/fleet/auto"', "首页顶栏入口应跳转至组内自动运维模块");
+  ok(!topHome.includes("auto-cfg-") && !topHome.includes("auto-form"), "首页顶栏不应再挂复杂下拉表单浮层");
   ok(!el(OA, "view").innerHTML.includes('id="sessbar"'), "自动续租与自动拉起均关闭且未登录时首页不应显示补登条");
 
+  // 2. 组内服务器页：统一折叠模块 #fleet-auto-ops 整合三块策略，点击入口自动展开
   const hFleet = page(OA, "#/fleet");
-  clean(hFleet, "fleet autoCfgPop");
-  has(hFleet, 'id="auto-cfg-fleet"', "组内服务器操作区应显示「自动设置」按钮");
+  clean(hFleet, "fleet autoOpsCard");
+  has(hFleet, 'id="auto-ops-fleet"', "组内服务器标题行应显示「自动运维」定位按钮");
+  has(hFleet, 'id="fleet-auto-ops"', "组内服务器区应渲染统一「自动运维」折叠模块");
+  ok(!hFleet.includes("auto-cfg-"), "组内操作区不应残留旧 autoCfgPop 按钮");
+  run(OA, 'fopAct("auto-ops")');
+  const openHtml = el(OA, "view").innerHTML;
+  clean(openHtml, "fleet autoOpsCard open");
+  has(openHtml, 'id="fleet-auto-ops" data-fold="fleet:autoops" open', "点击自动运维入口应展开折叠卡片");
+  has(openHtml, 'id="ao-guard"', "自动运维模块应包含保活守护区块");
+  has(openHtml, 'id="ao-renew"', "自动运维模块应包含自动续租区块");
+  has(openHtml, 'id="ao-recover"', "自动运维模块应包含平台异常停机自动拉起区块");
+  has(openHtml, "自动续租（空闲温和 + 临期强续）", "应包含自动续租分组标题");
+  has(openHtml, "平台异常停机自动拉起", "应包含平台异常停机自动拉起分组标题");
+  has(openHtml, "默认关闭，保存后立即热生效，无需重启看板服务", "应说明默认关闭且热生效");
+  has(openHtml, 'data-acsw="auto_renew"', "应包含 auto_renew 开关");
+  has(openHtml, 'data-acsw="auto_renew_ignore_mine_lw"', "应包含自用机本地盘忽略勾选框");
+  has(openHtml, "仅对自用机生效，组内他人机仍严格拦住本地盘大写入", "应说明仅对自用机生效");
+  has(openHtml, 'data-acsw="auto_recover"', "应包含 auto_recover 开关");
+  has(openHtml, 'data-gdsave', "应包含保活守护时间保存按钮");
+  has(openHtml, 'data-acsave', "应包含自动运维保存按钮");
 
-  // 打开弹窗：两组设置完整展示，默认无改动时保存禁用；force_renew_min > force_warn_min 校验拦截
-  run(OA, 'fopAct("auto-cfg", {ids: ["fleet"]})');
-  const popHtml = el(OA, "view").innerHTML;
-  clean(popHtml, "autoCfgPop dialog");
-  has(popHtml, "自动续租（空闲温和 + 临期强续）", "弹窗应包含自动续租分组");
-  has(popHtml, "平台异常停机自动拉起", "弹窗应包含平台异常停机自动拉起分组");
-  has(popHtml, "默认关闭，保存后立即热生效，无需重启看板服务", "弹窗应说明默认关闭且热生效");
-  has(popHtml, 'data-acsw="auto_renew"', "弹窗应包含 auto_renew 开关");
-  has(popHtml, 'data-acsw="auto_renew_ignore_mine_lw"', "弹窗应包含自用机本地盘忽略开关");
-  has(popHtml, "仅对自用机生效，组内他人机仍严格拦住本地盘大写入", "弹窗应说明仅对自用机生效");
-  has(popHtml, 'data-acsw="auto_recover"', "弹窗应包含 auto_recover 开关");
+  // 3. 草稿校验、保存交互（POST /fleet/op/auto_config）与重置
   ok(run(OA, "autoPayload() === null"), "未修改任何配置时保存 payload 应为空");
-  run(OA, 'POP.draft.auto_renew_ignore_mine_lw = true;');
+  fire(OA, "change", {dataset: {acsw: "auto_renew_ignore_mine_lw"}, checked: true});
   ok(run(OA, "autoPayload()?.auto_renew_ignore_mine_lw === true"), "勾选忽略自用机本地盘风险后应产出保存 payload");
-  run(OA, 'POP.draft.auto_renew_ignore_mine_lw = false;');
-  run(OA, 'POP.draft.force_warn_min = 20; POP.draft.force_renew_min = 30;');
+  run(OA, "autoReset()");
+  ok(run(OA, "ACFG === null && autoPayload() === null"), "点击重置应清空未保存草稿");
+  fire(OA, "input", {dataset: {acnum: "force_warn_min"}, value: "20"});
+  fire(OA, "input", {dataset: {acnum: "force_renew_min"}, value: "30"});
   ok(run(OA, 'autoCheck().errs.some(e => e.includes("临期强续门槛不能大于临期强续预警"))'), "强续门槛大于预警时应报错");
   ok(run(OA, "autoPayload() === null"), "强续门槛大于预警时不应允许保存");
-  run(OA, 'POP.draft.auto_renew = true; POP.draft.force_warn_min = 60; POP.draft.force_renew_min = 30;');
+  fire(OA, "change", {dataset: {acsw: "auto_renew"}, checked: true});
+  fire(OA, "input", {dataset: {acnum: "force_warn_min"}, value: "60"});
+  fire(OA, "input", {dataset: {acnum: "force_renew_min"}, value: "30"});
   ok(run(OA, "autoPayload()?.auto_renew === true"), "修正为合法改动后应产出保存 payload");
+  run(OA, `AC_POSTS = []; fleetPost = async (act, body) => { AC_POSTS.push([act, body]); return {...fops(), t: D.generated + 10, auto_renew: {...fops().auto_renew, enabled: true}}; }; collectNow = async () => {};`);
+  await run(OA, "autoSave()");
+  ok(run(OA, "AC_POSTS.length === 1 && AC_POSTS[0][0] === 'auto_config' && AC_POSTS[0][1].auto_renew === true"), "保存应提交至 POST /fleet/op/auto_config");
+  has(el(OA, "view").innerHTML, "自动运维设置已保存并热生效", "保存成功后应展示热生效反馈");
 
-  // 模拟保存后热生效：OPS 更新且跳回首页，未登录平台立即出现补登条
-  run(OA, 'OPS = {...fops(), t: D.generated + 10, auto_renew: {...fops().auto_renew, enabled: true}}; popClose();');
+  // 热生效后跳回首页，未登录平台立即出现补登条
   const hHomeAfter = page(OA, "#/");
   has(hHomeAfter, 'class="lanbar bad" id="sessbar"', "开启自动续租后首页应立即显示平台补登提示条");
 
-  // 2. 普通用户与无 ops 管理员：完全不可见「自动设置」按钮
+  // 4. 权限控制：普通用户完全不可见；无 ops 管理员只读（控件禁用且无保存按钮）
   run(OA, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
-  ok(!el(OA, "top").innerHTML.includes("auto-cfg-"), "普通用户首页顶栏不应看到自动设置按钮");
+  ok(!el(OA, "top").innerHTML.includes("auto-ops-"), "普通用户首页顶栏不应看到自动运维入口");
   const hFleetUser = page(OA, "#/fleet");
-  ok(!hFleetUser.includes("auto-cfg-"), "普通用户组内页不应看到自动设置按钮");
+  ok(!hFleetUser.includes("fleet-auto-ops") && !hFleetUser.includes("auto-ops-"), "普通用户组内页不应看到自动运维模块与入口");
   run(OA, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
-  ok(!el(OA, "top").innerHTML.includes("auto-cfg-"), "无 ops 权限管理员首页顶栏不应看到自动设置按钮");
-  ok(!page(OA, "#/fleet").includes("auto-cfg-"), "无 ops 权限管理员组内页不应看到自动设置按钮");
+  ok(!el(OA, "top").innerHTML.includes("auto-ops-home"), "无 ops 权限管理员首页顶栏不应看到自动运维跳转入口");
+  const hNoOps = page(OA, "#/fleet");
+  has(hNoOps, 'id="fleet-auto-ops"', "无 ops 权限管理员组内页可只读查看自动运维状态");
+  ok(!hNoOps.includes("data-acsave") && !hNoOps.includes("data-gdsave"), "无 ops 权限管理员不应看到保存按钮");
+  ok(run(OA, "autoPayload() === null && gdPayload() === null"), "无 ops 权限管理员不能产出保存 payload");
+
+  // 5. 移动端响应式排版样式断言（@media (max-width: 720px)）
+  const ovHtml = fs.readFileSync(path.join(__dirname, "../../labmon/overview.html"), "utf8");
+  const m720 = ovHtml.slice(ovHtml.indexOf("@media (max-width: 720px)"));
+  has(m720, ".ao-grid { grid-template-columns: minmax(0, 1fr);", "窄屏下自动运维表单网格应为单列纵向布局");
+  has(m720, "text-align: left;", "窄屏下数字输入框应左对齐");
+  has(m720, "width: 100%;", "窄屏下数字输入框应全宽自适应");
+  has(m720, ".ao-body .sw { width: 44px; height: 26px; }", "窄屏下开关应增大触控点击区");
+  has(m720, ".ao-foot-acts .btn { width: 100%; min-height: 42px;", "窄屏下底部保存按钮应增大触控区并整齐排布");
+  ok(!ovHtml.includes(".pop:has(> .auto-form)"), "旧 autoCfgPop 浮层样式应已清理");
 });
 
 t("overview", "#326 窗口内暂未自动续租原因卡片与主机概况条展示", () => {

@@ -102,15 +102,7 @@ async function fopAct(act, body) {
     else if (act === "renewone") popToggle("renew", body.ids[0]);
     else if (act === "renew1") { await dismissDone(); await startOp("renew", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
     else if (act === "rpop") popToggle(body.kind, body.ids[0]);          // 主机页的预备续租、取消预备
-    else if (act === "guard-edit") {
-      popToggle("guard-edit", "", {route: location.hash, trigger: "open-guard-edit", draft: {...fops().guard}});
-      FFOCUS = POP ? "gdidle" : "open-guard-edit";
-    }
-    else if (act === "auto-cfg") {
-      const slot = body?.ids?.[0] || "fleet";
-      popToggle("auto-cfg", slot, {route: location.hash, trigger: `auto-cfg-${slot}`, draft: autoCur()});
-      FFOCUS = POP ? "ac-rwh" : `auto-cfg-${slot}`;
-    }
+    else if (act === "auto-ops") { openAutoOps(true); return; }
     else if (act === "pools") {
       popToggle("pools", "", {route: location.hash, trigger: "fleet-pools"});
     }
@@ -619,7 +611,69 @@ function syncLine() {
   return `<span class="sm mut">${pf ? `<span ${tip(o.pools_t ? `资源池与镜像 ${ts(o.pools_t)} 读的` : "")}>${ts(pf.t)} 核对</span>${bad ? ` · <span style="color:var(--bad)">${bad} 处对不上</span>` : " · 都对得上"}` : "还没与平台核对过"}${canOps()
     ? ` · ${ss.logged_in ? `已登录平台 <button class="lnk" data-fop="logout" ${tip("忘掉看板手里的平台令牌（钥匙串里存的也删掉）")}>退出</button>` : "没登录平台"}` : ""}</span>`;
 }
-// 看板 GUI 自动运维设置（#323）：自动续租（空闲温和 + 临期强续）与平台异常停机自动拉起，仅具 canOps() 的管理员可见
+// 组内统一「自动运维」模块（#338）：整合保活守护（POST /fleet/op/guard）、自动续租与平台异常停机自动拉起（POST /fleet/op/auto_config）
+let GDERR = null, GDPEND = {}, GDDRAFT = null;           // GDPEND：拨了还没存好的开关（id → 开或关）；GDDRAFT：守护时间草稿 {idle_min, watch_min, busy, err, msg}
+const gdVal = k => GDDRAFT && k in GDDRAFT ? GDDRAFT[k] : fops().guard?.[k];
+const gdLimits = () => ({idle_min: [Math.floor((D.fleet?.interval || 600) / 60), 1440], watch_min: [0, 60]});
+const GD_IN = {idle_min: ["gdidle", "空闲多久开"], watch_min: ["gdwatch", "开后盯多久"]};
+function gdEnsureDraft() {
+  const g = fops().guard || {};
+  if (!GDDRAFT) GDDRAFT = {idle_min: g.idle_min, watch_min: g.watch_min, busy: false, err: null, msg: null};
+  else {
+    if (!("idle_min" in GDDRAFT)) GDDRAFT.idle_min = g.idle_min;
+    if (!("watch_min" in GDDRAFT)) GDDRAFT.watch_min = g.watch_min;
+    GDDRAFT.msg = null;
+  }
+}
+function gdCheck() {
+  const body = {}, bad = [], current = fops().guard;
+  let changed = false;
+  for (const [k, [lo, hi]] of Object.entries(gdLimits())) {
+    const raw = gdVal(k), value = Number(raw);
+    if (raw == null || String(raw).trim() === "" || !Number.isInteger(value) || value < lo || value > hi) { bad.push(k); continue; }
+    body[k] = value;
+    changed ||= value !== Number(current?.[k]);
+  }
+  return {bad, body: !bad.length && changed ? body : null};
+}
+const gdHint = bad => bad.map(k => `${GD_IN[k][1]}填 ${gdLimits()[k][0]} 到 ${gdLimits()[k][1]} 的整数分钟`).join("；");
+const gdPayload = () => !GDDRAFT?.busy && canOps() ? gdCheck().body : null;
+function gdSyncSave() {
+  const {bad} = gdCheck(), hint = document.querySelector("[data-gdhint]");
+  document.querySelector("[data-gdsave]")?.toggleAttribute("disabled", !gdPayload());
+  if (hint) { hint.textContent = gdHint(bad); hint.hidden = !bad.length; }
+  for (const [k, [id]] of Object.entries(GD_IN)) document.getElementById(id)?.setAttribute("aria-invalid", String(bad.includes(k)));
+}
+async function gdSet(body) {
+  GDERR = null;
+  if (body.id) { GDPEND[body.id] = body.on; render(false); }
+  try { await fleetPost("guard", body); await collectNow(true); }
+  catch (e) { GDERR = e.message || String(e); }
+  delete GDPEND[body.id];
+  render(false);
+  if (body.id && document.activeElement === document.body) document.querySelector(`[data-gd="${CSS.escape(body.id)}"]`)?.focus({preventScroll: true});
+}
+async function gdSave() {
+  const body = gdPayload();
+  if (!body) {
+    const bad = !GDDRAFT?.busy ? gdCheck().bad : [];
+    if (bad.length) { gdSyncSave(); document.getElementById(GD_IN[bad[0]][0])?.focus({preventScroll: true}); }
+    return;
+  }
+  gdEnsureDraft();
+  const draft = GDDRAFT;
+  document.activeElement?.blur();
+  draft.busy = true; draft.err = null; draft.msg = null; render(false);
+  try {
+    OPS = await fleetPost("guard", body);
+    await collectNow(true);
+    if (GDDRAFT === draft) GDDRAFT = {busy: false, err: null, msg: "保活守护时间已保存"};
+  } catch (e) {
+    if (GDDRAFT === draft) { draft.err = e.message || String(e); draft.busy = false; }
+  }
+  render(false);
+}
+let ACFG = null;          // 自动续租与异常停机自动拉起草稿 {draft, busy, err, msg}
 const AUTO_NUMS = {
   auto_renew_h: {id: "ac-rwh", lo: 1, hi: 72, step: "any", label: "温和自动续租窗口", unit: "小时"},
   force_warn_min: {id: "ac-fwm", lo: 0, hi: 360, step: "1", label: "临期强续预警", unit: "分钟"},
@@ -640,8 +694,13 @@ function autoCur() {
     auto_recover_cool_min: rec.cool_min ?? 30,
   };
 }
+const autoDraft = () => ACFG?.draft || autoCur();
+function autoEnsureDraft() {
+  if (!ACFG) ACFG = {draft: autoCur(), busy: false, err: null, msg: null};
+  else { if (!ACFG.draft) ACFG.draft = autoCur(); ACFG.msg = null; }
+}
 function autoCheck() {
-  const cur = autoCur(), dr = POP?.k === "auto-cfg" ? POP.draft : cur;
+  const cur = autoCur(), dr = autoDraft();
   const body = {auto_renew: !!dr.auto_renew, auto_renew_ignore_mine_lw: !!dr.auto_renew_ignore_mine_lw, auto_recover: !!dr.auto_recover}, bad = [], errs = [];
   let changed = body.auto_renew !== cur.auto_renew || body.auto_renew_ignore_mine_lw !== cur.auto_renew_ignore_mine_lw || body.auto_recover !== cur.auto_recover;
   for (const [k, m] of Object.entries(AUTO_NUMS)) {
@@ -660,62 +719,123 @@ function autoCheck() {
   }
   return {bad, errs, body: !bad.length && changed ? body : null};
 }
-const autoPayload = () => POP?.k === "auto-cfg" && !POP.busy && canOps() ? autoCheck().body : null;
+const autoPayload = () => !ACFG?.busy && canOps() ? autoCheck().body : null;
 function autoSyncSave() {
-  const {bad, errs} = POP?.k === "auto-cfg" ? autoCheck() : {bad: [], errs: []}, hint = document.querySelector("[data-achint]");
+  const {bad, errs} = autoCheck(), hint = document.querySelector("[data-achint]");
   document.querySelector("[data-acsave]")?.toggleAttribute("disabled", !autoPayload());
+  document.querySelector("[data-acreset]")?.toggleAttribute("disabled", !ACFG?.draft || !!ACFG?.busy);
   if (hint) { hint.textContent = errs.join("；"); hint.hidden = !errs.length; }
   for (const [k, m] of Object.entries(AUTO_NUMS)) document.getElementById(m.id)?.setAttribute("aria-invalid", String(bad.includes(k)));
 }
+function autoReset() {
+  if (ACFG?.busy) return;
+  ACFG = null;
+  render(false);
+}
 async function autoSave() {
-  const pop = POP, body = autoPayload();
+  const body = autoPayload();
   if (!body) {
-    const bad = POP?.k === "auto-cfg" && !pop?.busy ? autoCheck().bad : [];
+    const bad = !ACFG?.busy ? autoCheck().bad : [];
     if (bad.length) { autoSyncSave(); document.getElementById(AUTO_NUMS[bad[0]].id)?.focus({preventScroll: true}); }
     return;
   }
+  autoEnsureDraft();
+  const state = ACFG;
   document.activeElement?.blur();
-  pop.busy = true; pop.err = null; render(false);
+  state.busy = true; state.err = null; state.msg = null; render(false);
   try {
-    const res = await fleetPost("auto_config", body);
-    OPS = res;
-    const trig = pop.trigger;
-    if (POP === pop) { FFOCUS = trig; popClose(); }
+    OPS = await fleetPost("auto_config", body);
+    if (ACFG === state) ACFG = {draft: null, busy: false, err: null, msg: "自动运维设置已保存并热生效"};
     await collectNow(true);
-    const btn = trig && document.getElementById(trig);
-    if (btn) {
-      const rc = btn.getBoundingClientRect?.();
-      flashTip({clientX: rc ? rc.left + rc.width / 2 : 120, clientY: rc ? rc.bottom : 48}, "自动运维设置已保存并热生效", btn);
-    }
   } catch (e) {
-    if (POP === pop) pop.err = e.message || String(e);
+    if (ACFG === state) { state.err = e.message || String(e); state.busy = false; }
   }
-  pop.busy = false;
   render(false);
 }
-function autoCfgPop(slot = "fleet") {
-  if (!canOps()) return "";
-  const open = popIs("auto-cfg", slot), cur = autoCur(), dr = open ? POP.draft : cur;
-  const onCnt = (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
-  const {bad, errs} = open ? autoCheck() : {bad: [], errs: []};
-  const num = k => {
-    const m = AUTO_NUMS[k];
-    return `<label>${m.label}（${m.unit}）<input id="${m.id}" class="cap-in gd-in" type="number" inputmode="decimal" min="${m.lo}" max="${m.hi}" step="${m.step}" data-acnum="${k}" value="${esc(dr[k] ?? "")}" aria-invalid="${bad.includes(k)}" aria-describedby="achint"${POP?.busy ? " disabled" : ""}></label>`;
+function openAutoOps(redraw = true) {
+  const f = ST.get("cardOpen", {});
+  f["fleet:autoops"] = true;
+  ST.set("cardOpen", f);
+  FSCROLL = "fleet-auto-ops";
+  if (redraw) render("keep");
+}
+// 顶栏与组内卡片墙的简洁状态入口：只做跳转/展开定位，不挂表单浮层（唯一编辑表单在 autoOpsCard）
+function autoOpsLink(slot = "fleet") {
+  if (!D.fleet || D.fleet.error || (LIVE && ME && !ME.admin)) return "";
+  if (slot === "home" && !canOps()) return "";
+  const cur = autoCur(), onCnt = (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
+  const gdOn = (D.fleet.servers || []).filter(x => !x.off && x.guard?.on).length;
+  if (slot === "home") {
+    return `<a class="btn" id="auto-ops-home" href="${DH.auto()}" ${tip("前往组内服务器「自动运维」模块，统一配置保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}<span class="dsk">自动运维</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</a>`;
+  }
+  return `<button class="btn" id="auto-ops-fleet" data-fop="auto-ops" ${tip("展开并定位到下方「自动运维」模块：统一管理保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}自动运维 <span class="mut">${gdOn}</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</button>`;
+}
+function autoOpsCard() {
+  const F = D.fleet;
+  if (!F || F.error || (LIVE && ME && !ME.admin)) return "";
+  const ops = canOps(), dis = ops ? "" : "disabled", iv = Math.round((F.interval || 600) / 60);
+  const open = !!ST.get("cardOpen", {})["fleet:autoops"];
+  const cur = autoCur(), dr = autoDraft();
+  const gdOn = F.servers.filter(x => !x.off && x.guard?.on).length;
+  const limits = gdLimits(), gdBad = gdCheck().bad;
+  const {bad: acBad, errs: acErrs} = autoCheck();
+  const gdNum = (id, name, k) => {
+    const [lo, hi] = limits[k];
+    return `<label for="${id}">${name}<input id="${id}" class="cap-in ao-in" type="number" inputmode="numeric" min="${lo}" max="${hi}" step="1" value="${esc(gdVal(k) ?? "")}" aria-invalid="${gdBad.includes(k)}" aria-describedby="gdhint"${!ops || GDDRAFT?.busy ? " disabled" : ""}></label>`;
   };
-  const sw = (k, title, sub) => `<div class="ac-hd"><div><b>${title}</b><div class="sm mut">${sub}</div></div>
-    <label class="sw"><input type="checkbox" role="switch" data-acsw="${k}" ${dr[k] ? "checked" : ""}${POP?.busy ? " disabled" : ""} aria-label="${title}"><i></i></label></div>`;
-  const btn = `<button class="btn" id="auto-cfg-${slot}" data-fop="auto-cfg" data-id="${slot}" aria-expanded="${open}" aria-haspopup="dialog" ${tip("配置自动续租（空闲温和 + 临期强续）与平台异常停机自动拉起，保存后立即热生效，无需重启")}>${icon("gear")}<span class="${slot === "home" ? "dsk" : ""}">自动设置</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</button>`;
-  const body = !open ? "" : `<div class="auto-form">
-    <div class="sm mut">默认关闭，保存后立即热生效，无需重启看板服务。</div>
-    <div class="ac-grp">${sw("auto_renew", "自动续租（空闲温和 + 临期强续）", "空闲窗口内温和续租；临期未续且未豁免时按阈值预警并强续保卡")}
-      <div class="aform ac-grid">${num("auto_renew_h")}${num("force_warn_min")}${num("force_renew_min")}</div>
-      <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${POP?.busy ? " disabled" : ""}><span>温和续租忽略自用机本地盘写入风险<span class="sm mut">（仅对自用机生效，组内他人机仍严格拦住本地盘大写入）</span></span></label></div>
-    <div class="ac-grp">${sw("auto_recover", "平台异常停机自动拉起", "连续失联超阈值后核对平台，确认异常停机则自动克隆拉起保卡")}
-      <div class="aform ac-grid">${num("auto_recover_min")}${num("auto_recover_cool_min")}</div></div>
-    <div class="rn-err" id="achint" data-achint role="status"${errs.length ? "" : " hidden"}>${esc(errs.join("；"))}</div>
-    ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}
-  </div>`;
-  return popConfirm(btn, open, body, `<button class="btn pri" data-acsave ${!autoPayload() ? "disabled" : ""}>保存</button>`, true);
+  const acNum = k => {
+    const m = AUTO_NUMS[k];
+    return `<label for="${m.id}">${m.label}（${m.unit}）<input id="${m.id}" class="cap-in ao-in" type="number" inputmode="decimal" min="${m.lo}" max="${m.hi}" step="${m.step}" data-acnum="${k}" value="${esc(dr[k] ?? "")}" aria-invalid="${acBad.includes(k)}" aria-describedby="achint"${!ops || ACFG?.busy ? " disabled" : ""}></label>`;
+  };
+  const acSw = (k, title, sub) => `<div class="ao-sec-hd"><div><b>${title}</b><div class="sm mut">${sub}</div></div>
+    <label class="sw"><input type="checkbox" role="switch" data-acsw="${k}" ${dr[k] ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""} aria-label="${title}"><i></i></label></div>`;
+  const flow = `<ol class="gd-flow">
+      <li><b>GPU 连着空 ${esc(fops().guard?.idle_min ?? "—")} 分钟</b><span class="sm mut">没有实验也没有保活才算空。约 ${iv} 分钟探一次，有一次没探到就重新计时</span></li>
+      <li><b>开保活</b><span class="sm mut">开之前再看一眼 GPU，有别的进程就不开。正在做平台操作的那台不碰</span></li>
+      <li><b>在服务器上盯 ${esc(fops().guard?.watch_min ?? "—")} 分钟</b><span class="sm mut">每 20 秒看一次 GPU，出现实验或这人自己开的保活就让出。盯完之后靠每次探测，见到别的负载照样让出</span></li></ol>`;
+  const gdRow = x => { const pend = x.id in GDPEND, on = pend ? GDPEND[x.id] : !!x.guard?.on;
+    return `<div class="gd-row">${pfav(x.holder, `<span class="cdot" style="background:${fDot(x)}"></span>`)}
+      <div class="fc-t"><b>${esc(x.holder)}</b><span class="sm mut">${esc(x.id)} · ${esc(x.guard?.status === "off" ? gdSit(x) : guardText(x))}</span></div>${gdIcon(x)}
+      <label class="sw" ${tip(on ? "关掉：不再自动开（已开的照样让路）" : "打开：GPU 连着空闲就自动开保活")}><input type="checkbox" role="switch" data-gd="${esc(x.id)}" ${on ? "checked" : ""} ${pend ? "disabled" : dis} aria-label="${esc(x.holder)}（${esc(x.id)}）的保活守护"><i></i></label></div>`; };
+  const list = srvOrder().map(srvById).filter(x => x && !x.mine), mine = F.mine || [];
+  const grp = (t, xs, f = gdRow) => xs.length ? `<div class="gd-h">${t}</div><div class="gd-rows">${xs.map(f).join("")}</div>` : "";
+  const own = x => `<div class="gd-row">${pfav(x.holder)}<div class="fc-t"><b>${esc(x.holder)}</b><span class="sm mut">${esc(x.id)} · worker 在管保活，不用守护</span></div></div>`;
+  const srvs = grp("公用池 · 默认开", list.filter(x => x.public)) + grp("专用池 · 默认关", list.filter(x => !x.public)) + grp("自用", mine, own);
+  return `<details class="card fold auto-ops" id="fleet-auto-ops" data-fold="fleet:autoops"${open ? " open" : ""}>
+    <summary class="chd wrap ao-sum">${icon("chev")}<b>自动运维</b><span class="sm mut">统一配置保活守护、自动续租与异常停机自动拉起</span>
+      <span class="ao-tags"><span class="chip">保活守护 ${gdOn} 台</span><span class="badge ${cur.auto_renew ? "b-ok" : "b-mute"}">自动续租 ${cur.auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_recover ? "b-ok" : "b-mute"}">异常拉起 ${cur.auto_recover ? "已开" : "已关"}</span></span></summary>
+    <div class="ao-body">
+      <section class="ao-sec" id="ao-guard">
+        <div class="ao-sec-hd"><div><b>保活守护</b><div class="sm mut">GPU 连着空闲就自动开保活，免得服务器因为没保活被平台释放；用户保活持续空转且归属核实后，切换为看板保活</div></div><span class="sm mut nw">已开 ${gdOn} 台</span></div>
+        <div class="ao-gd-bar">
+          <div class="ao-grid">${gdNum("gdidle", "空闲多久开（分钟）", "idle_min")}${gdNum("gdwatch", "开后盯多久（分钟）", "watch_min")}</div>
+          ${ops ? `<div class="ao-gd-acts"><button class="btn pri" data-gdsave ${!gdPayload() ? "disabled" : ""}>${GDDRAFT?.busy ? "保存中…" : "保存守护时间"}</button></div>` : ""}
+        </div>
+        <div class="rn-err" id="gdhint" data-gdhint role="status"${gdBad.length ? "" : " hidden"}>${esc(gdHint(gdBad))}</div>
+        ${GDDRAFT?.err ? `<div class="rn-err" role="alert">${esc(GDDRAFT.err)}</div>` : ""}
+        ${GDERR ? `<div class="rn-err" role="alert">${esc(GDERR)}</div>` : ""}
+        ${GDDRAFT?.msg ? `<div class="rn-state" role="status">${esc(GDDRAFT.msg)}</div>` : ""}
+        <details class="rk-more"><summary>规则说明与最近记录</summary>${flow}<div style="margin-top:8px">${recSlice({cat: "keepalive"}, 10, "还没有开保活或让出的记录。")}</div></details>
+        <div>${srvs}</div>
+      </section>
+      <section class="ao-sec" id="ao-renew">
+        ${acSw("auto_renew", "自动续租（空闲温和 + 临期强续）", "空闲窗口内温和续租；临期未续且未豁免时按阈值预警并强续保卡")}
+        <div class="ao-grid">${acNum("auto_renew_h")}${acNum("force_warn_min")}${acNum("force_renew_min")}</div>
+        <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""}><span>温和续租忽略自用机本地盘写入风险<span class="sm mut">（仅对自用机生效，组内他人机仍严格拦住本地盘大写入）</span></span></label>
+      </section>
+      <section class="ao-sec" id="ao-recover">
+        ${acSw("auto_recover", "平台异常停机自动拉起", "连续失联超阈值后核对平台，确认异常停机则自动克隆拉起保卡")}
+        <div class="ao-grid">${acNum("auto_recover_min")}${acNum("auto_recover_cool_min")}</div>
+      </section>
+      <div class="rn-err" id="achint" data-achint role="status"${acErrs.length ? "" : " hidden"}>${esc(acErrs.join("；"))}</div>
+      ${ACFG?.err ? `<div class="rn-err" role="alert">${esc(ACFG.err)}</div>` : ""}
+      ${ACFG?.msg ? `<div class="rn-state" role="status">${esc(ACFG.msg)}</div>` : ""}
+      <div class="ao-foot">
+        <span class="sm mut">${ops ? "默认关闭，保存后立即热生效，无需重启看板服务。" : opsNote()}</span>
+        ${ops ? `<div class="ao-foot-acts"><button class="btn" data-acreset ${!ACFG?.draft || ACFG?.busy ? "disabled" : ""}>重置</button><button class="btn pri" data-acsave ${!autoPayload() ? "disabled" : ""}>${ACFG?.busy ? "保存中…" : "保存自动运维设置"}</button></div>` : ""}
+      </div>
+    </div>
+  </details>`;
 }
 // 平台资源池实时可用余量（#328）：展示所有平台资源池与规格余量，支持复用热登录态只读刷新，绝不触发验证码
 const poolEmptyText = t => t ? `上次查询（${ts(t)}）时该池暂无可用规格（可能已满）` : "还没读过这个池的规格列表：先点「与平台核对」或在「池余量」里点「刷新余量」";

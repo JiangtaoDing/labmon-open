@@ -28,7 +28,7 @@ function route(h = location.hash) {
   if (m) return {kind: m[1], id: dec(m[2])};
   let d = h.match(/^#\/log(?:\?(.*))?$/);
   if (d) return {kind: "log", f: Object.fromEntries(new URLSearchParams(d[1] || ""))};
-  if (h === "#/fleet/guard") return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "guard", id: ""}};
+  if (h === "#/fleet/auto" || h === "#/fleet/guard") return {kind: "fleet", tab: "slots", auto: true};
   if ((d = h.match(/^#\/fleet\/renew(?:\/(.+))?$/))) return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "renew", id: d[1] ? dec(d[1]) : ""}};
   d = h.match(/^#\/fleet\/srv\/(.+)$/);
   if (d) return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "srv", id: dec(d[1])}};
@@ -49,9 +49,10 @@ function onRoute() {                                  // 只开关抽屉（页�
   if (location.hash === RHASH) return;
   RHASH = location.hash;
   if (POP?.route && POP.route !== RHASH) popClose();
-  const keep = rkey(route()) === RKEY, y = history.state?.y;
+  const r = route(), keep = rkey(r) === RKEY, y = history.state?.y;
+  if (r.auto) openAutoOps(false);
   render(keep ? "keep" : true);
-  if (!keep && y) document.getElementById("main").scrollTop = y;
+  if (!keep && !r.auto && y) document.getElementById("main").scrollTop = y;
 }
 function nav(href, bar = false) {                     // bar：从侧栏、底栏、「更多」点的
   const st = history.state || {}, d = st.d || 0, a = route(), b = route(href);
@@ -77,7 +78,7 @@ function closeDrw() {
 }
 function stepDrw(dir) {
   const d = route().drw;
-  if (!d || d.k === "new" || d.k === "guard" || d.k === "renew" || d.k === "proj" || d.k === "arch" || d.k === "assign" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.id === "+") return;
+  if (!d || d.k === "new" || d.k === "renew" || d.k === "proj" || d.k === "arch" || d.k === "assign" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.id === "+") return;
   const ids = d.k === "srv" ? srvOrder() : peopleOrder(), k = ids.indexOf(d.id);
   if (k >= 0 && ids.length > 1) nav(DH[d.k](ids[(k + dir + ids.length) % ids.length]));
 }
@@ -280,7 +281,7 @@ function navModel(r) {
       const fa = fleetAlerts().length, F = D.fleet;
       secs.push({id: "fleet", name: "组内服务器", ct: F.servers.length + F.mine.length, sep: true, items: [{k: "fleet", href: "#/fleet", ico: icon("users"), label: "概况", ab: "组内", on: r.kind === "fleet", bad: fa,
         full: fa ? `组内服务器：${fa} 条提醒` : "组内服务器", sub: `${F.servers.length + F.mine.length} 台`,
-        subs: [["人员", "#/fleet/people", icon("user")], ["共享盘", "#/fleet/disk", icon("db")], ["保活守护", DH.guard(), icon("shield")]]}]});
+        subs: [["人员", "#/fleet/people", icon("user")], ["共享盘", "#/fleet/disk", icon("db")], ["自动运维", DH.auto(), icon("shield")]]}]});
     }
     if (!D.fleet && LIVE && ME?.admin && ME.scopes.includes("admin")) secs.push({id: "fleet", name: "组内", sep: true, items: [
       {k: "fleet", href: "#/fleet/people", ico: icon("users"), label: "人员", ab: "人员", on: r.kind === "fleet", full: "组内人员"}]});
@@ -402,7 +403,7 @@ function topbar(r) {
   return `${crumb ? `<span class="crumb">${crumb} /</span>` : ""}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>
     ${offBadge(off)}
     ${upd}
-    ${r.kind === "home" && D.fleet ? autoCfgPop("home") : ""}
+    ${r.kind === "home" && D.fleet ? autoOpsLink("home") : ""}
     ${canWrite() ? `<button class="btn" data-now ${BUSY ? "disabled" : ""} ${tip("立即采集一次")} aria-label="立即采集">${icon("renew")}<span class="dsk">${BUSY ? "采集中…" : "立即采集"}</span></button>` : ""}
     `;
 }

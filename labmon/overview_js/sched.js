@@ -791,7 +791,7 @@ function recTarget(e) {
   const hs = hostsOf(e), id = hs[0];
   let h = null;
   if (hs.length === 1) h = D.hosts.some(x => x.id === id) ? "#/host/" + encodeURIComponent(id) : D.fleet?.servers.some(x => x.id === id) ? DH.srv(id) : null;
-  else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.guard() : e.who && fops().people?.[e.who] ? DH.person(e.who)
+  else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
     : e.project && D.projects.some(p => p.id === e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
   return h && h !== location.hash ? h : null;
 }
