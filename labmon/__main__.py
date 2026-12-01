@@ -17,7 +17,7 @@
     labmon wait    -c monitor.toml --job 任务 [--job 项目/任务 …]   同时等这些任务跑完（问看板）：都有结果时退出，全成功 0、其余 4；告警照常退出 1；超过 5 个任务时打汇总并仅列变动/异常项；
                                                             连不上看板不退出、连回来报 server_back；连着 1 小时连不上才以 server_unreachable 告警退出（1）
                                                             一个项目只让一个会话等：已有别的会话在等时拒绝（退出码 3）；--take 改由本会话等（那边下一轮退出）
-    labmon host list | return <id> [--at 时间 | --now] | restore <id>  用户级主机清单：查看、标记已归还（借来的：跑完就还）、恢复在用（借来的：撤销跑完就还）；改的要 admin 令牌
+    labmon host list [--project <id>] | return <id> [--at 时间 | --now] | restore <id>  用户级主机清单：查看（可按项目可用算力范围过滤）、标记已归还（借来的：跑完就还）、恢复在用（借来的：撤销跑完就还）；改的要 admin 令牌
     labmon host add <id> --ssh user@host [--port 22] [--platform other|none] [--label 名称] [--until 到期] [--data-root 目录] [--disk-warn 20] [--disk-stop 10] [--disk-quota N]
     labmon host edit|test|rm|key <id> [...]                 外部主机双入口：增删改查、连通测试与专用公钥查看/轮换（零私钥上传）
     labmon borrow [<组内服务器> [--until "明天 18:30"] [--for a1,b] [--away]]   借来给自己的项目跑（见 borrow.py；--away 对方说好约定前不用；要 admin 令牌）；不给参数列出在借的
@@ -119,14 +119,23 @@ def cmd_host(argv: list[str]) -> int:
     sub = argv[0] if argv and not argv[0].startswith("-") else "list"
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
     if sub == "list":
-        ap = argparse.ArgumentParser(prog="labmon host list", description="查看用户级主机清单")
-        ap.parse_args(rest)
-        r = _call("GET", "/api/hosts")
+        ap = argparse.ArgumentParser(prog="labmon host list", description="查看用户级主机清单（可按项目可用算力范围过滤）")
+        ap.add_argument("-p", "--project", help="按项目可用算力范围过滤可用主机、共有算力池与借用机")
+        a = ap.parse_args(rest)
+        path = f"/api/hosts?project={quote(a.project, safe='')}" if a.project else "/api/hosts"
+        r = _call("GET", path)
         if isinstance(r, int):
             return r
         if r.get("missing"):
             print(f"[labmon] 没有用户级主机清单 {r['missing']}")
             return 1
+        cs = r.get("compute_scope") if a.project else None
+        if isinstance(cs, dict):
+            mode_s = "指定范围" if cs.get("restricted") else "不限"
+            print(f"[labmon] 项目 {a.project} 可用算力范围（{mode_s}）：主机 {len(r['hosts'])} 台，共有算力池 {len(r.get('pools') or [])} 个"
+                  + (f"，含借用机 {len(cs.get('borrowed_hosts') or [])} 台" if cs.get("borrowed_hosts") else ""))
+            if cs.get("stale"):
+                print(f"[labmon] 注意：已自动忽略失效项 {'、'.join(cs['stale'])}（可在看板项目「管理 → 主机与队列 → 可用算力」清理）")
         for h in r["hosts"]:
             st = f"已归还 {h['returned']}" if h.get("returned") else "在用"
             extra = borrow_text(h.get("borrow"))
@@ -149,6 +158,8 @@ def cmd_host(argv: list[str]) -> int:
             mode = "独占，仅经池入口提交" if p.get("exclusive", True) else "开放，允许直投单台"
             hs = "、".join(p.get("active_hosts") or []) or "暂无在用主机"
             print(f"  共有算力池 {p['host_id']}（{p.get('label') or p['id']}，{mode}）：主机 {hs}")
+        if a.project and not r["hosts"] and not (r.get("pools") or []):
+            print(f"[labmon] 项目 {a.project} 当前范围内暂无可用主机或算力池：请前往看板项目「管理 → 主机与队列 → 可用算力」开启")
         return 0
     if sub in ("return", "restore"):
         ap = argparse.ArgumentParser(prog=f"labmon host {sub}")

@@ -11,8 +11,6 @@ let BGTAB = null;           // 抽屉背后的选项卡：从哪个选项卡打�
 function route(h = location.hash) {
   const dec = decodeURIComponent, pm = h.match(/^#\/p\/([^/]+)\/manage$/);
   if (pm) return {kind: "p", id: dec(pm[1]), drw: {k: "proj", id: dec(pm[1])}};
-  const ha = h.match(/^#\/host\/([^/]+)\/assign$/);
-  if (ha) return {kind: "host", id: dec(ha[1]), drw: {k: "assign", id: dec(ha[1])}};
   if (h === "#/archived") return {kind: "home", drw: {k: "arch", id: ""}};
   const ext = h.match(/^#\/ext\/([^/]+)$/);
   if (ext) return {kind: "home", drw: {k: "ext", id: ext[1] === "new" ? "" : dec(ext[1])}};
@@ -77,7 +75,7 @@ function closeDrw() {
 }
 function stepDrw(dir) {
   const d = route().drw;
-  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "assign" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.id === "+") return;
+  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.id === "+") return;
   const ids = d.k === "srv" ? srvOrder() : peopleOrder(), k = ids.indexOf(d.id);
   if (k >= 0 && ids.length > 1) nav(DH[d.k](ids[(k + dir + ids.length) % ids.length]));
 }

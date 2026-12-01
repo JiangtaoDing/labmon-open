@@ -23,6 +23,7 @@ from labmon import fleetboot as FB  # noqa: E402
 from labmon import fleetview as FV  # noqa: E402
 from labmon import lease as LS  # noqa: E402
 from labmon import overview as O  # noqa: E402
+from labmon import projects as PJ  # noqa: E402
 from labmon import serve as S  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
@@ -692,7 +693,7 @@ pool = "pool-public"
         self.assertEqual([h["id"] for h in uv["hosts"]], ["srv-alice"])
         self.assertEqual(sorted(uv["occ"]), ["srv-alice"])
 
-        # 3. api.hosts / home_text / fit --list / worker add / override / host_assign / reg_move
+        # 3. api.hosts / home_text / fit --list / worker add / override / set_compute / reg_move
         ah = A.hosts(who=self.admin_id)
         self.assertEqual([h["id"] for h in ah["hosts"]], ["fixed-a", "srv-admin-ma"])
         self.assertNotIn("srv-alice", next(h["home_with"] for h in ah["hosts"] if h["id"] == "fixed-a"))
@@ -703,18 +704,20 @@ pool = "pool-public"
         self.assertNotIn("srv-alice", m_fit.call_args.kwargs["hosts"])
         self.assertIn("srv-admin-ma", m_fit.call_args.kwargs["hosts"])
 
-        # 管理员不能往他人 member_auto 执行 worker add / host_assign / reg_move
+        # 管理员不能往他人 member_auto 执行 worker add / set_compute / reg_move
         r_add = A.worker("add", "srv-alice", ["/tmp", "jobs.txt"], project="p-admin", who=self.admin_id)
         self.assertEqual(r_add["rc"], 2)
         self.assertIn("个人服务器", r_add["err"])
         with self.assertRaises(C.ConfigError):
-            S.host_assign("srv-alice", "p-admin", who=self.admin_id)
+            PJ.set_compute("p-admin", ["srv-alice"], "admin", who=self.admin_id)
         with self.assertRaises(C.ConfigError):
             S.reg_move("srv-alice", [{"root": "/tmp", "jobs": "jobs.txt", "project": "p-admin", "host": "fixed-a"}], who=self.admin_id)
 
-        # 组员本人给自己的 srv-alice 执行 host_assign 照常放行
-        ok_msg = S.host_assign("srv-alice", "p-alice", who=self.alice_id)
-        self.assertIn("已通知 p-alice", ok_msg)
+        # 组员本人给自己的项目 p-alice 配置自己的 srv-alice 照常放行
+        ok_msg = PJ.set_compute("p-alice", ["srv-alice"], "alice", who=self.alice_id)
+        self.assertIn("p-alice", ok_msg)
+        self.assertIn("srv-alice", PJ.compute_scope("p-alice", who=self.alice_id)["hosts"])
+        PJ.set_compute("p-alice", None, "alice", who=self.alice_id)
 
         # 管理员不带 --host 的 pause --now 不连他人 member_auto
         with mock.patch.object(W, "override_each", return_value=[]) as m_ovr:

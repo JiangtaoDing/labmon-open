@@ -4,7 +4,7 @@
     monitor.toml   项目配置，以这份为准（页面上改的改这份；项目目录里的是工作副本，labmon project push|pull、labmon wait 每轮同步，projsync.py）
     files/         done_when 指的文件（随推上传，config.done_key 定位置；采集读这里的）
     out/           输出目录：快照、页面与 .labmon/ 的记忆（monitor.toml 的 out_dir 不再生效）
-    meta.json      {since 登记时刻, owner 项目主人（第一次经接口推的账号；为空的归管理员，#167：普通用户只能动自己的项目；管理员能换，set_owner）, by}
+    meta.json      {since 登记时刻, owner 项目主人（第一次经接口推的账号；为空的归管理员，#167：普通用户只能动自己的项目；管理员能换，set_owner）, by, compute 可选可用算力列表（None/缺省为不限，list[str] 仅存静态主机 id 与 pool:<id>，#357）}
 第一次推就是登记；版本号是文本的哈希（ver_of），推时带上次同步的版本，对不上回 412（put_config）。看板服务按登记加载项目（serve.Server.sync）。
 
 归档：项目做完了在看板上收起，要时再加回；命令行（labmon project archive|restore）与页面（POST /project/<动作>）同用这里。
@@ -32,7 +32,9 @@ from stat import S_ISDIR
 
 from . import lan as L
 from . import workerctl as W
-from .config import HOSTS_LOCK, ConfigError, _expand, _write_checked, done_files, done_key, fmt_dur, fmt_time, load, sched, set_project, set_sched_ovr, set_weight
+from .config import (HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
+                     host_users, is_other_member_auto, is_pool_id, load, member_owner, pool_host_id, pools, resolve_pool, sched,
+                     set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
 from .state import load_json, load_rows, save_json, snapshot, state_dir, state_root, write_atomic
 
@@ -168,6 +170,343 @@ def _set_owner(pid, who, by, *, previous=None):
     log_events([{"kind": "config", "project": pid, "msg": msg}])
     tell(pid, "owner", f"{msg}：之后由 {who or '管理员'} 的账号与令牌管这个项目，别的普通用户的令牌做不了它的写操作")
     return msg
+
+
+def _is_direct_borrow(h: dict | None) -> bool:
+    """是否直接借来的组内服务器（非换给自己借来的自用主机 swap）。"""
+    b = (h or {}).get("borrow")
+    return bool(isinstance(b, dict) and b and not b.get("swap"))
+
+
+def _is_pool_ref(item: str) -> bool:
+    return is_pool_id(item) or item.startswith(POOL_PREFIX)
+
+
+def _scope_actor(pid: str, who=None):
+    """解析 compute_scope 的有效权限主体：显式传入 who 时用 who，后台未传时按项目主人构造虚拟主体。"""
+    if who is not None:
+        return who
+    from . import users as U
+    own = U.owner_of(pid)
+    if not own:
+        return None
+    acc = U.account(own)
+    role = (acc or {}).get("role") or "admin"
+    return U.Ident(own, role if role in ("admin", "user") else "admin", frozenset(), "scope", "")
+
+
+def _actor_can_host(h: dict, actor) -> bool:
+    if actor is None or actor.role == "admin":
+        return not is_other_member_auto(h, actor)
+    return actor.name.lower() in host_users(h)
+
+
+def _actor_can_pool(pool_id: str, actor, pm: dict[str, dict]) -> bool:
+    p = pm.get(pool_id)
+    if not p:
+        return False
+    if actor is None or actor.role == "admin":
+        return True
+    from . import pool as PO
+    return PO.member(actor, pool_id, pm)
+
+
+def compute(pid: str) -> list[str] | None:
+    """meta.json 里记的项目可用算力配置（#357）：None（缺省）表示不限；list[str] 表示显式范围（仅静态主机 id 与 pool:<id>）。"""
+    c = meta(pid).get("compute") if ID_RE.fullmatch(pid or "") else None
+    if not isinstance(c, list):
+        return None
+    out, seen = [], set()
+    for x in c:
+        if isinstance(x, str) and x.strip() and x.strip() not in seen:
+            s = x.strip()
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def compute_scope(pid: str, *, who=None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
+    """项目可用算力范围唯一三层动态求值（#357）：
+    1. 静态自用/外部主机层：与当前在用主机（非直接借用、非独占池单机）及账号权限取交集；已归还/下线项收集进 stale 不报错；
+    2. 共有算力池层：按逻辑引用 pool:<id> 实时展开 config.pools() 并校验 pool.member，自动跟随扩缩容、换机、drain 与撤离；
+    3. 临时借用层（不写入 compute）：由 borrow_for 实时动态派生（借给本项目或未限定项目且借用人有权），借入即现、归还即消。
+    返回 {project, restricted, configured, hosts(set), static_hosts, pools, pool_host_ids(set), pool_hosts, borrowed_hosts, stale}。"""
+    from . import pool as PO
+    configured = compute(pid)
+    restricted = configured is not None
+    if hosts is None:
+        hosts = active_hosts()
+    if pool_map is None:
+        try:
+            pm = pools()
+        except ConfigError:
+            pm = {}
+    else:
+        pm = pool_map
+    actor = _scope_actor(pid, who)
+    act_by_id = {str(h["id"]): h for h in hosts if isinstance(h, dict) and h.get("id") and not h.get("returned") and not h.get("ephemeral")}
+
+    static_hosts: list[str] = []
+    matched_pools: list[str] = []
+    stale: list[str] = []
+
+    if restricted:
+        for item in configured:
+            if _is_pool_ref(item):
+                try:
+                    pcfg = resolve_pool(item, pm)
+                except ConfigError:
+                    pcfg = None
+                if pcfg is None:
+                    stale.append(item)
+                elif _actor_can_pool(pcfg["id"], actor, pm) and pcfg["id"] not in matched_pools:
+                    matched_pools.append(pcfg["id"])
+            else:
+                h = act_by_id.get(item)
+                if h is None or _is_direct_borrow(h) or PO.exclusive_pool(item, pm):
+                    stale.append(item)
+                elif _actor_can_host(h, actor) and item not in static_hosts:
+                    static_hosts.append(item)
+    else:
+        for hid, h in act_by_id.items():
+            if not _is_direct_borrow(h) and not PO.exclusive_pool(hid, pm) and _actor_can_host(h, actor):
+                static_hosts.append(hid)
+        for pool_id in pm:
+            if _actor_can_pool(pool_id, actor, pm):
+                matched_pools.append(pool_id)
+
+    pool_hosts: list[str] = []
+    for pool_id in matched_pools:
+        for hid in pm[pool_id].get("active_hosts") or []:
+            hid_s = str(hid)
+            h = act_by_id.get(hid_s)
+            if h is not None and not is_other_member_auto(h, actor) and hid_s not in pool_hosts:
+                pool_hosts.append(hid_s)
+    pool_host_ids = {pool_host_id(pool_id) for pool_id in matched_pools} | {f"{POOL_PREFIX}{pool_id}" for pool_id in matched_pools}
+    if len(pm) == 1 and matched_pools:
+        pool_host_ids.add(POOL)
+
+    borrowed_hosts: list[str] = []
+    for hid, h in act_by_id.items():
+        if not _is_direct_borrow(h):
+            continue
+        if actor is not None and actor.role != "admin" and actor.name.lower() not in host_users(h):
+            continue
+        bfor = (h.get("borrow") or {}).get("for")
+        if bfor and pid not in bfor:
+            continue
+        borrowed_hosts.append(hid)
+
+    all_hosts_set = set(static_hosts) | set(pool_hosts) | set(borrowed_hosts)
+    return {
+        "project": pid,
+        "restricted": restricted,
+        "configured": configured,
+        "hosts": all_hosts_set,
+        "static_hosts": static_hosts,
+        "pools": matched_pools,
+        "pool_host_ids": pool_host_ids,
+        "pool_hosts": pool_hosts,
+        "borrowed_hosts": borrowed_hosts,
+        "stale": stale,
+    }
+
+
+def compute_view(pid: str, *, who=None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
+    """供全局快照 projects[].compute 与接口 JSON 返回的序列化视图（唯一口径，复用 compute_scope）。
+    当传入普通用户 who 时，configured 仅保留其有权或已失效的项，绝不暴露管理员私有主机 ID。"""
+    sc = compute_scope(pid, who=who, hosts=hosts, pool_map=pool_map)
+    cfg = sc["configured"]
+    if cfg is not None and who is not None:
+        keep_static = set(sc["static_hosts"])
+        keep_pools = {f"{POOL_PREFIX}{x}" for x in sc["pools"]} | {pool_host_id(x) for x in sc["pools"]}
+        keep_stale = set(sc["stale"])
+        if who.role != "admin":
+            cfg = [x for x in cfg if x in keep_static or x in keep_pools or x in keep_stale]
+        else:
+            # 管理员视角同样隐藏他人 member_auto（#236）
+            hs = active_hosts() if hosts is None else hosts
+            other_ma = {str(h["id"]) for h in hs if is_other_member_auto(h, who)}
+            cfg = [x for x in cfg if x not in other_ma]
+    return {
+        "restricted": sc["restricted"],
+        "configured": cfg,
+        "static_hosts": sc["static_hosts"],
+        "pools": sc["pools"],
+        "pool_hosts": sc["pool_hosts"],
+        "borrowed_hosts": sc["borrowed_hosts"],
+        "hosts": sorted(sc["hosts"]),
+        "stale": sc["stale"],
+    }
+
+
+def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> str | None:
+    """登记/搬移目标（物理主机 id 或 pool / pool:<id>）是否满足项目可用算力硬约束（唯一判定，#357）：
+    允许返回 None，拒绝返回清晰提示引导去项目抽屉「管理 → 主机与队列 → 可用算力」开启。"""
+    if not pid or not target:
+        return None
+    if hosts is None:
+        hosts = active_hosts()
+    if pool_map is None:
+        try:
+            pm = pools()
+        except ConfigError:
+            pm = {}
+    else:
+        pm = pool_map
+    sc = compute_scope(pid, who=who, hosts=hosts, pool_map=pm)
+    t = str(target).strip()
+
+    def _allowed_desc() -> str:
+        items = list(sc["static_hosts"]) + [f"{POOL_PREFIX}{x}" for x in sc["pools"]] + [f"{x}（借用）" for x in sc["borrowed_hosts"]]
+        return "、".join(items) if items else "暂未勾选任何主机或算力池"
+
+    if _is_pool_ref(t):
+        try:
+            pcfg = resolve_pool(t, pm)
+        except ConfigError:
+            return None
+        if pcfg is None:
+            return None
+        if pcfg["id"] in sc["pools"]:
+            return None
+        if sc["restricted"]:
+            return (f"算力池「{pcfg['label']}」（{pcfg['host_id']}）不在项目 {pid} 的可用算力范围内（当前可用：{_allowed_desc()}）；"
+                    f"请前往看板项目「管理 → 主机与队列 → 可用算力」勾选该算力池后再试")
+        return None
+
+    if t in sc["hosts"]:
+        return None
+    h = next((x for x in hosts if isinstance(x, dict) and str(x.get("id")) == t and not x.get("returned")), None)
+    if h is not None and _is_direct_borrow(h):
+        bfor = (h.get("borrow") or {}).get("for") or []
+        if bfor and pid not in bfor:
+            return f"借用主机 {t} 当前仅限项目 {'、'.join(bfor)} 使用，不能用于项目 {pid}"
+    if sc["restricted"]:
+        return (f"主机 {t} 不在项目 {pid} 的可用算力范围内（当前可用：{_allowed_desc()}）；"
+                f"请前往看板项目「管理 → 主机与队列 → 可用算力」开启后再试")
+    return None
+
+
+def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_owner=None) -> str:
+    """设置项目可用算力范围（POST /project/compute，#357）：
+    items 为 None 表示切回「不限」（移除 meta.json 的 compute 键）；为 list[str] 表示显式范围（仅存静态主机 id 与 pool:<id>）。
+    仅主服务可写（lease.need）；持 HOSTS_LOCK 与 _reg_locked() 校验并写盘，记 config 事件并经 records.tell 通知实验会话。"""
+    from . import lease as LS
+    from . import pool as PO
+    from . import users as U
+    LS.need("修改项目可用算力范围")
+    _valid(pid)
+    if items is not None and (not isinstance(items, list) or any(not isinstance(x, str) or "\x00" in x for x in items)):
+        raise ConfigError("compute 要是主机/算力池 ID 列表，或为空表示不限")
+    with HOSTS_LOCK, _reg_locked():
+        if check_owner is not None:
+            check_owner()
+        f = root() / pid / "meta.json"
+        if not cfg_file(pid).is_file():
+            raise ConfigError(f"看板上没有项目 {pid}")
+        m = meta(pid)
+        old = compute(pid)
+        old_set = set(old or [])
+        hs = active_hosts()
+        act_by_id = {str(h["id"]): h for h in hs if h.get("id")}
+        try:
+            pm = pools()
+        except ConfigError:
+            pm = {}
+
+        if items is None:
+            new_val: list[str] | None = None
+        else:
+            norm: list[str] = []
+            seen: set[str] = set()
+            proj_owner = U.owner_of(pid)
+            for raw in items:
+                s = raw.strip()
+                if not s:
+                    raise ConfigError("可用算力列表中包含空白项")
+                if _is_pool_ref(s):
+                    try:
+                        pcfg = resolve_pool(s, pm)
+                    except ConfigError:
+                        if s in old_set:
+                            key = s
+                        else:
+                            raise
+                    else:
+                        if pcfg is None:
+                            if s in old_set:
+                                key = s
+                            else:
+                                raise ConfigError(f"未配置共有算力池 {s}")
+                        else:
+                            pool_id = pcfg["id"]
+                            if who is not None and who.role != "admin" and not PO.member(who, pool_id, pm):
+                                raise ConfigError(f"你不是共有算力池 {pcfg['host_id']} 的成员，不能将其加入项目可用算力")
+                            key = f"{POOL_PREFIX}{pool_id}"
+                else:
+                    h = act_by_id.get(s)
+                    if h is None:
+                        if s in old_set:
+                            key = s
+                        else:
+                            raise ConfigError(f"主机清单里没有在用主机 {s}")
+                    elif _is_direct_borrow(h):
+                        if s in old_set:
+                            key = s
+                        else:
+                            raise ConfigError(f"{s} 是借用中的组内服务器：借用机按借用约定自动关联，无需写入项目可用算力")
+                    elif ep := PO.exclusive_pool(s, pm):
+                        if s in old_set:
+                            key = s
+                        else:
+                            raise ConfigError(f"主机 {s} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），请改选算力池 {POOL_PREFIX}{ep['id']}")
+                    else:
+                        if who is not None and who.role != "admin":
+                            if who.name.lower() not in host_users(h):
+                                raise ConfigError(f"主机 {s} 没开给你用，不能加入项目可用算力")
+                        elif h.get("member_auto") and is_other_member_auto(h, who):
+                            # 管理员不能新增他人 member_auto（#236）
+                            if s not in old_set:
+                                holder = h.get("member_holder") or member_owner(h) or "他人"
+                                raise ConfigError(f"{s} 是 {holder} 自动接入的个人服务器，不能由他人加入项目可用算力")
+                        key = s
+                if key not in seen:
+                    seen.add(key)
+                    norm.append(key)
+            # 管理员修改普通用户项目的显式列表时，自动保留原配置中属于该项目主人的不可见 member_auto（避免前端未渲染导致误删）
+            if who is not None and who.role == "admin" and proj_owner:
+                for prev_item in old or []:
+                    if prev_item in seen or _is_pool_ref(prev_item):
+                        continue
+                    ph = act_by_id.get(prev_item)
+                    if ph and ph.get("member_auto") and is_other_member_auto(ph, who) and not is_other_member_auto(ph, proj_owner):
+                        seen.add(prev_item)
+                        norm.append(prev_item)
+            new_val = norm
+
+        if old == new_val:
+            return f"项目 {pid} 的可用算力范围没有改动"
+
+        nm = dict(m)
+        if new_val is None:
+            nm.pop("compute", None)
+        else:
+            nm["compute"] = new_val
+        save_json(f, nm)
+
+        if new_val is None:
+            summary = "不限（继承账号全部可用主机、共有算力池与命中本项目的借用机）"
+        elif new_val:
+            summary = "、".join(new_val)
+        else:
+            summary = "未勾选任何静态主机或算力池（仅自动关联命中本项目的借用机）"
+        msg = f"{by} 更新了项目 {pid} 的可用算力范围：{summary}"
+        log_events([{"kind": "config", "project": pid, "msg": msg}])
+        tell(pid, "compute",
+             f"{msg}。后续排任务前请先运行 labmon host list --project {pid} 核对当前可用主机、算力池与借用机；"
+             f"已有登记不受影响，新登记超出范围的主机或算力池将被拒绝")
+        return msg
 
 
 def registered() -> list[str]:

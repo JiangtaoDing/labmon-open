@@ -1407,6 +1407,9 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         if standalone and not hc.get("allow_outside_root") and hc.get("data_root"):
             data_root = str(hc["data_root"])
 
+    if err := PJ.check_compute_target(project, target_hid, who=who):
+        raise QueueError(403, err)
+
     src_reg = _resolve_env_source(who, project, env_from, root=root, snap=snap) if env_from else None
 
     eff_root = root.strip() if isinstance(root, str) and root.strip() else None

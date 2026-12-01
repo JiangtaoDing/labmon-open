@@ -397,7 +397,7 @@ async function probeNow(id) {
    （#/fleet/srv/<id>、#/fleet/people/<名字>、#/fleet/new/<池>，不记历史），Esc、点空白处、右上角 × 都能关 ---------- */
 const DH = {srv: id => "#/fleet/srv/" + encodeURIComponent(id), person: n => "#/fleet/people/" + encodeURIComponent(n), new: p => "#/fleet/new/" + encodeURIComponent(p), auto: () => "#/fleet/auto",
   renew: (id = "") => "#/fleet/renew" + (id ? "/" + encodeURIComponent(id) : ""),
-            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", assign: id => `#/host/${encodeURIComponent(id)}/assign`,
+            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived",
             ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
             pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new"};
 let DKEY = null, DLAST = "";

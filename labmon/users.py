@@ -1193,6 +1193,37 @@ def _self_fleet(fl: dict | None, person: str | None, snap: dict, acc: Access) ->
             "unknown": unknown, "interval": fl.get("interval"), "share": fl.get("share"), "names": fl.get("names")}
 
 
+def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access | None = None, my_pools: set[str] | None = None) -> dict:
+    """按查看者权限裁剪快照 projects[] 中的 compute 摘要（#357）：
+    管理员仅隐藏他人 member_auto（#236）；普通用户仅保留本人有权/可见的主机、所属共有池与 stale，不泄露他人私有主机。"""
+    c = p.get("compute")
+    if not isinstance(c, dict):
+        return p
+    if hidden is not None:
+        nc = dict(c)
+        for k in ("static_hosts", "pool_hosts", "borrowed_hosts", "hosts"):
+            if isinstance(nc.get(k), list):
+                nc[k] = [x for x in nc[k] if str(x) not in hidden]
+        if isinstance(nc.get("configured"), list):
+            nc["configured"] = [x for x in nc["configured"] if str(x) not in hidden]
+        return {**p, "compute": nc}
+    if acc is None:
+        return p
+    mp = my_pools or set()
+    nc = dict(c)
+    nc["static_hosts"] = [x for x in c.get("static_hosts") or [] if str(x) in acc.allowed]
+    nc["pools"] = [x for x in c.get("pools") or [] if str(x) in mp]
+    nc["pool_hosts"] = [x for x in c.get("pool_hosts") or [] if str(x) in acc.hosts]
+    nc["borrowed_hosts"] = [x for x in c.get("borrowed_hosts") or [] if str(x) in acc.hosts]
+    nc["hosts"] = [x for x in c.get("hosts") or [] if str(x) in acc.hosts]
+    if isinstance(c.get("configured"), list):
+        keep = set(nc["static_hosts"]) | {f"pool:{x}" for x in nc["pools"]} | set(nc["pools"]) | set(c.get("stale") or [])
+        if len(mp) == 1 and nc["pools"]:
+            keep.add("pool")
+        nc["configured"] = [x for x in c["configured"] if str(x) in keep]
+    return {**p, "compute": nc}
+
+
 def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     """看的人能看到的全局快照。管理员默认排除他人自动接入的组员服务器（is_other_member_auto，#236）：
     从 hosts、occ、regs（active）中移除，避免混入管理员自用主机与项目视图；fleet 全量保留（含实时样本与 manage），
@@ -1219,6 +1250,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
             out["my_colab"] = my_colab
         if hidden:
             out["hosts"] = [h for h in snap.get("hosts") or [] if str(h.get("id")) not in hidden]
+            if isinstance(snap.get("projects"), list):
+                out["projects"] = [_clean_proj_compute(p, hidden=hidden) for p in snap["projects"]]
             if isinstance(snap.get("occ"), dict):
                 out["occ"] = {k: v for k, v in snap["occ"].items() if str(k) not in hidden}
             if isinstance(snap.get("regs"), list):
@@ -1266,7 +1299,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS and c[0] != "report"],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
     out["hosts"] = [_ovr_by(h, acc.projects, allow_ph) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
-    out["projects"] = [p for p in snap.get("projects") or [] if p.get("id") in acc.projects]
+    out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["rebalance"] = {k: v for k, v in (snap.get("rebalance") or {}).items() if k in acc.projects}
     out["colors"] = {k: v for k, v in (snap.get("colors") or {}).items() if k in acc.projects}

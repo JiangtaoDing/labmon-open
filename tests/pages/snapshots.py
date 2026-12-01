@@ -424,6 +424,7 @@ def overview() -> dict:
                  "generated": NOW - 120, "no_work_since": None,
                  "lanes": [{"host": "srv-a", "root": "/data/me/proj-a/q1", "queue": "jobs/q1.txt", "label": "车道 1", "unfinished": 4, "run": 2, "returned": None}],
                  "markers": [{"label": "开题", "ts": NOW - 3 * 86400}, {"label": "投稿截止", "ts": NOW + 3 * 86400}], "cfg": CFG_A, "groups": GROUPS_A, "ungrouped": 2,
+                 "compute": {"restricted": False, "configured": None, "static_hosts": ["srv-a"], "pools": ["shared"], "pool_hosts": ["srv-a"], "borrowed_hosts": [], "hosts": ["srv-a"], "stale": []},
                  "archive_block": "还有实验：2 个任务在跑，2 个在等，清单里还有 4 个没跑完"},
                 {"id": "proj-b", "title": "Beta 实验", "alerts": 0, "alert_msgs": [], "generated": NOW - 60, "no_work_since": None,
                  "lanes": [{"host": "srv-a", "root": "/data/me/proj-b/q", "queue": "jobs/b.txt", "label": "车道 2", "unfinished": 1, "run": 1, "returned": None},
@@ -433,6 +434,7 @@ def overview() -> dict:
                            {"host": "srv-old3", "root": "/data/me/proj-b/q8", "queue": "jobs/b8.txt", "label": "车道 1", "unfinished": 0, "run": 0, "returned": NOW - 50 * H},
                            {"host": "srv-gone", "root": "/data/me/proj-b/q7", "queue": "jobs/b7.txt", "label": "车道 1", "unfinished": 0, "run": 0, "returned": NOW - 90 * H}],
                  "markers": [{"label": "组会", "ts": NOW + 86400}], "quiet": [{"host": "srv-a", "root": "/data/me/proj-b/qd", "queue": "jobs/bd.txt", "last": NOW - 3 * 86400, "sleeping": True}],
+                 "compute": {"restricted": True, "configured": ["srv-a", "pool:shared"], "static_hosts": ["srv-a"], "pools": ["shared"], "pool_hosts": ["srv-a"], "borrowed_hosts": ["srv-b"], "hosts": ["srv-a", "srv-b"], "stale": []},
                  "cfg": CFG_B, "groups": [], "ungrouped": 0, "archive_block": None}],
             # 已归档的项目（projects.json，#97）：侧栏「已归档 N 个」与它的抽屉
             "archived": [{"id": "proj-old", "title": "Gamma 旧实验", "t": NOW - 3 * 86400, "revision": "demo-archive-100",

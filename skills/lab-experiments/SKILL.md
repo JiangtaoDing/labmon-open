@@ -65,7 +65,8 @@ description: 本机所有科研项目在实验室 GPU 服务器上跑实验的�
 
 ## 跑和盯
 
-1. 同步代码至服务器后，登记清单：`labmon worker add <主机> <目录> <清单> --project <id>`。
+1. 同步代码至服务器后，先用 `labmon host list --project <id>` 核对项目当前可用算力范围（静态自用/外部机、逻辑算力池 `pool:<id>` 与实时关联的借用机），再登记清单：`labmon worker add <主机或算力池> <目录> <清单> --project <id>`。
+   - **项目可用算力硬约束**：若项目在看板配置了「可用算力」范围，`worker add` / `queue new` 会拒绝范围外的主机或算力池并给出明确提示；此时**不要绕开或自行改投**，请引导用户在看板项目「管理 → 主机与队列 → 可用算力」开启对应主机/算力池后再试。收到 `page:compute:` 唤醒消息时，运行 `labmon host list --project <id>` 重新核对可用范围。
 2. 按 [sessions.md](sessions.md) 在会话后台挂起 `labmon wait -c monitor.toml`（等指定任务加 `--job <任务名>`）。
    - **严禁管道过滤**：不得写 `labmon wait ... 2>&1 | grep ...`，避免掩盖退出码或产生 SIGPIPE。
    - 收到退出信号后，按 [sessions.md](sessions.md) 分辨退出码：退出 1 为一般告警，**先重挂 wait，再逐条处理** [alerts.md](alerts.md) 中的告警；退出 0/4 为所等任务完成；退出 3 为配置或会话冲突；退出 5 为客户端过期（执行 `labmon update`）。
@@ -74,7 +75,7 @@ description: 本机所有科研项目在实验室 GPU 服务器上跑实验的�
 **状态与数据查看**：
 - **综合状态**：`labmon status`（查主机显存、GPU 保活状态、容器 CPU 记账、车道进度与预计结束时间、挪法建议、告警）。
 - **推演结束时间**：以 `labmon status` 和 `labmon worker status` 的系统推演为准，不自行拿 `est_min` 外推。
-- **主机与卡**：`labmon host list` 查看在用、借用及共用目录主机；`labmon worker status <主机>` 查看具体队列与任务。
+- **主机与卡**：`labmon host list [--project <id>]` 查看在用、借用及共用目录主机（带 `--project` 按项目可用算力范围过滤）；`labmon worker status <主机>` 查看具体队列与任务。
 - **磁盘用量**：`labmon disk` 查看本项目共享盘、独立主机本地工作盘及可回收目录，以及各台临时缓存占用（查本人共享盘总占用用 `labmon disk --me`），不跑 du。清理自管缓存用 `labmon worker clean <主机> [--project <id>]`（默认 `--dry-run` 预览，加 `--yes` 才删，绝不触碰 `projects/` 产物）。
 - **历史与事件**：`labmon records [--host <主机>]` 查看拉起、续租、失败及临时指令记录。
 

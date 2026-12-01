@@ -825,6 +825,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
     if lan["ok"]:
         RB.keep_offers(hosts, old, t)                 # 这一轮读失败的主机沿用上一轮的 offers（挪法建议不消失一轮再出现）
     regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg)
+    pm: dict = {}
     try:
         pm = pools()
         for e in hosts:
@@ -844,7 +845,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
         pool_data = {"error": str(ex), "pools": [], "lists": {}}
     wake = wake + _cycle_wakes(hosts, pool_data)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/rebalance/sched_view/regs
-    rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw) if lan["ok"] else old.get("rebalance") or {}
+    rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw, scope_hosts=list(hcfg.values()), pool_map=pm) if lan["ok"] else old.get("rebalance") or {}
     if lan["ok"]:
         wake = wake + RB.dep_chain_wakes(hosts, rebal, t)
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,

@@ -395,8 +395,8 @@ exclusive = false
         self.assertTrue(me_a["pool_member"])
         self.assertEqual(set(me_a["pools"]), {"pool:a100", "pool:rtx4090"})
 
-    def test_exclusive_blocks_direct_add_move_assign(self):
-        # exclusive=true 的 h1：管理员与普通用户均不能直接 worker add h1 / reg_move h1 / host_assign h1
+    def test_exclusive_blocks_direct_add_move_compute(self):
+        # exclusive=true 的 h1：管理员与普通用户均不能直接 worker add h1 / reg_move h1 / set_compute(["h1"])
         for caller in (who("boss", "admin"), who("alice")):
             r = A.worker("add", "h1", ["/data/lab/pa", "jobs/q.txt"], project="pa", who=caller)
             self.assertEqual(r["rc"], 2)
@@ -405,7 +405,7 @@ exclusive = false
             S.reg_move("h1", [{"host": "solo", "project": "pa", "root": "/data/lab/pa", "jobs": "jobs/q.txt"}])
         self.assertIn("pool:a100", str(e.exception))
         with mock.patch.object(LS, "need"), self.assertRaises(CF.ConfigError) as e:
-            S.host_assign("h1", "pa")
+            PJ.set_compute("pa", ["h1"], "boss")
         self.assertIn("pool:a100", str(e.exception))
 
         # 共有池引擎内部传 pool="a100" 允许落机到 h1；开放池 h3（exclusive=false）允许直接 add

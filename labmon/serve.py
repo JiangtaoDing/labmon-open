@@ -72,17 +72,16 @@
     POST /sched/<动作>      调度卡（project 作用域；改权重只给管理员）：weight {"project", "weight"（null 回到 1）}（写主机清单的 [sched.weight]）、
                             focus / pause {"project", "until"（epoch 秒，可省）}、unfocus / resume {"project"}（写主机清单的 [sched.focus] / [sched.pause]，
                             所有主机生效，同不带 --host 的 labmon focus / pause；暂停、恢复给那个项目的实验会话一条消息 records.tell）。成功回 {"msg"}；失败回 409 {"error"}
-    POST /project/<动作>    项目的归档与恢复（project 作用域，见 projects.py）：archive {"project"}（要求暂时没实验；移除登记、撤权重与指令、停止采集）、
+    POST /project/<动作>    项目的归档、恢复与配置（project 作用域，见 projects.py）：archive {"project"}（要求暂时没实验；移除登记、撤权重与指令、停止采集）、
                             restore {"project"}（加回采集，登记不恢复；告诉那个项目的实验会话）、
                             delete {"project", "revision"}（管理员，永久删除已确认的归档项目与看板缓存）、
-                            config {"project", "set": {…}}（改项目的 monitor.toml 里页面能改的那几项，config.set_project；记一条配置改动、告诉实验会话，#122）。
+                            config {"project", "set": {…}}（改项目的 monitor.toml 里页面能改的那几项，config.set_project；记一条配置改动、告诉实验会话，#122）、
+                            compute {"project", "compute": null | [主机或 pool:<id>, …]}（设置项目级可用算力范围，projects.set_compute；写 meta.json 并经 records.tell 通知实验会话，#357）。
                             成功回 {"msg"}；不能做、没做完、校验不过回 409 {"error"}
     POST /reg/<动作>        队列登记（project 作用域，#95，#121 按主机成批）：move {"to", "items": [{"host", "root", "jobs", "project", "stop"}]}（逐条在 to 上 worker add：
-                            别的主机上同一条清单的登记搬过来；--gpus 不带）、rm {"host", "home", "project", "items": [{"root", "jobs"}]}（逐条 worker rm，已不在用的主机经在用主机代办；
+                            别的主机上同一条清单的登记搬过来；--gpus 不带；尊重项目 compute_scope 硬约束）、rm {"host", "home", "project", "items": [{"root", "jobs"}]}（逐条 worker rm，已不在用的主机经在用主机代办；
                             有一条在这台上有任务在跑就整批拒绝）。成功回 {"msg"}；失败回 409 {"error"}（做了几条后失败的，error 里带已做的）。
                             做成的按项目给实验会话一条消息（records.tell → 全局快照的 wake）
-    POST /host/assign       给项目用（project 作用域，#173）：{"host", "project"} 通知该项目的实验会话可以使用这台自用主机（records.tell(project, "host", …)），
-                            不改登记、不替会话挑清单；仅主服务可写，权限按 users.need_host + need_project。成功回 {"msg"}；失败回 400 / 403 / 409 {"error"}
 """
 from __future__ import annotations
 
@@ -330,6 +329,8 @@ class Overview(_Collector):
                         # 项目页收起的只在登记里有的车道（跑完/休眠/已归还/已摘登记/空清单，collect._quiet）：管理抽屉的逐条清单不列（#121、#164）
                         "quiet": s.get("quiet") or [],
                         "cfg": self.cfg_info(p),
+                        # 项目可用算力范围（#357）：唯一三层求值摘要，项目抽屉「主机与队列」上半区展示与校验用
+                        "compute": PJ.compute_view(p.id),
                         # 能不能归档（null 能，否则一句原因）：项目「管理」抽屉的「归档」节照它置灰与写原因（#97）
                         "archive_block": PJ.archive_block(p.id, s, glob, p.interval)})
         return out
@@ -888,10 +889,6 @@ class Handler(BaseHTTPRequestHandler):
                 U.need_project(who, s("project"))
                 if sub == "fit" and body.get("list"):     # fit --list 读这条清单：别的项目名下的清单不给看
                     U.need_list(who, *args, s("project"))
-        elif r.own == "host_assign":                   # 给项目用（#173）：主机要开给他，项目要是他的
-            hid, pid = _assign_args(body)
-            U.need_host(who, hid)
-            U.need_project(who, pid)
         elif r.own == "reg":                           # 页面上搬、移除登记：逐条核
             snap = snapshot()
             items = _reg_items(body, move=path.endswith("/move"))
@@ -1041,7 +1038,18 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/client/install.sh", "/api/client/wheel", "/api/client/ephemeral.py"):
             return self._client(path.rsplit("/", 1)[-1])
         if path == "/api/hosts":
-            got = A.hosts(who=who)
+            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            pid = (qs.get("project") or "").strip() or None
+            if pid:
+                try:
+                    PJ.require(pid)
+                    if who.role != "admin":
+                        U.need_project(who, pid)
+                except (U.Denied, PJ.Refused) as x:
+                    return self._json(x.code, {"error": x.msg})
+                if bad := A.unknown_project(pid, require=True):
+                    return self._json(409, {"error": bad})
+            got = A.hosts(who=who, project=pid)
             if who.role != "admin":                    # 普通用户只列开给他的主机与所属共有池（#167、#212）
                 acc = U.access(who)
                 ok = acc.allowed | PO.user_pool_hosts(who)
@@ -1208,8 +1216,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._project(path[len("/project/"):], who)
         if path.startswith("/reg/"):
             return self._reg(path[len("/reg/"):], who)
-        if path == "/host/assign":
-            return self._host_assign(who)
         if path != "/collect" and (proj is None or rest != "collect"):
             return self._send(404, "{}", "application/json")
         if path == "/collect":
@@ -1917,6 +1923,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(404, {"error": f"没有账号 {o}"})
                 msg = PJ.set_owner(pid, a["name"] if a else None, who.name)
                 self.board.overview.wake.set()
+            elif act == "compute":                     # 项目级可用算力范围（#357）：None 为不限，list[str] 为静态主机与 pool:<id>
+                if "compute" not in body:
+                    return self._json(400, {"error": "缺少 compute 字段（null 为不限，或主机/算力池 ID 列表）"})
+                raw_c = body.get("compute")
+                if raw_c is not None and (not isinstance(raw_c, list) or any(not isinstance(x, str) or "\x00" in x for x in raw_c)):
+                    return self._json(400, {"error": "compute 要是 null 或主机/算力池 ID 字符串列表"})
+                msg = PJ.set_compute(pid, raw_c, who.name, who=who, check_owner=self.guard)
+                self.board.overview.wake.set()
+                log(f"项目：{msg}")
+                return self._json(200, {"msg": msg, "compute": PJ.compute_view(pid, who=who)})
             elif act == "delete":
                 revision = body.get("revision")
                 if not isinstance(revision, str) or not revision:
@@ -1958,22 +1974,6 @@ class Handler(BaseHTTPRequestHandler):
         except ConfigError as x:
             return self._json(409, {"error": str(x)})
         log(f"队列登记：{msg}")
-        return self._json(200, {"msg": msg})
-
-    def _host_assign(self, who: U.Ident):
-        """无登记自用主机页的「给项目用」（#173）：经 records.tell 通知实验会话登记，不改任何登记；做完叫醒全局采集把消息尽快写进快照 wake。"""
-        body = self._body()
-        if body is None:
-            return
-        try:
-            hid, pid = _assign_args(body)
-            msg = host_assign(hid, pid, who=who)
-        except U.Denied as x:
-            return self._json(x.code, {"error": x.msg})
-        except ConfigError as x:
-            return self._json(409, {"error": str(x)})
-        self.board.overview.wake.set()
-        log(f"主机：{msg}（{who.name}）")
         return self._json(200, {"msg": msg})
 
 
@@ -2049,44 +2049,6 @@ def _stop_method(stop: str | None) -> None:
         raise U.Denied(400, str(e)) from e
 
 
-def _assign_args(body: dict) -> tuple[str, str]:
-    """POST /host/assign 的参数核对：host 与 project 都要是非空字符串（不含空字符）。"""
-    out = []
-    for k, label in (("host", "主机"), ("project", "项目")):
-        v = body.get(k)
-        if not isinstance(v, str) or not v.strip() or "\x00" in v:
-            raise U.Denied(400, f"要选定{label}")
-        out.append(v.strip())
-    return out[0], out[1]
-
-
-def host_assign(hid: str, pid: str, *, who: U.Ident | None = None) -> str:
-    """通知项目 pid 的实验会话可以使用自用主机 hid（#173、#236）：仅主服务可写（lease.need），不改登记、不替会话挑清单，
-    复用 records.tell(pid, "host", …) 让会话在下一轮 labmon wait 收到，并记一条配置改动事件。
-    他人的自动接入组员服务器（member_auto）禁止由他人通知给项目，且仅允许通知给归属人本人名下的项目。"""
-    LS.need("通知实验会话使用这台主机")
-    h = next((x for x in active_hosts() if str(x.get("id")) == hid), None)
-    if h is None:
-        raise ConfigError(f"没有在用主机 {hid}")
-    if h.get("borrow") and not h["borrow"].get("swap"):
-        raise ConfigError(f"{hid} 是借来的组内服务器，不是自用主机")
-    if h.get("member_auto"):
-        if is_other_member_auto(h, who):
-            holder = h.get("member_holder") or member_owner(h) or "他人"
-            raise ConfigError(f"{hid} 是 {holder} 自动接入的个人服务器，不能给他人项目使用")
-        allowed = O._host_allowed_projects(h)
-        if allowed is not None and pid not in allowed:
-            raise ConfigError(f"{hid} 仅限持有人本人名下的项目使用，不能通知给项目 {pid}")
-    if ep := PO.exclusive_pool(hid):
-        raise ConfigError(f"{hid} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），请改用 {ep['host_id']} 提交，不要单台直投")
-    with PJ._reg_locked():
-        if reason := A.unknown_project(pid, require=True):
-            raise ConfigError(reason)
-    tell(pid, "host", f"自用主机 {hid} 可以给 {pid} 用：请按 skill 评估并登记清单（labmon worker add {hid} ROOT JOBS --project {pid}）")
-    log_events([{"kind": "config", "host": hid, "project": pid, "msg": f"看板通知 {pid} 的实验会话使用自用主机 {hid}"}])
-    return f"已通知 {pid} 的实验会话使用 {hid}（下一轮 labmon wait 收到）"
-
-
 def _reg_items(body: dict, move: bool) -> list[dict]:
     items = body.get("items")
     keys = ("root", "jobs", "project", "host") if move else ("root", "jobs")
@@ -2157,6 +2119,8 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
                 raise ConfigError("登记缺目录、清单或项目")
             if to_ma_allowed is not None and pid not in to_ma_allowed:
                 raise ConfigError(f"{to} 仅限持有人本人名下的项目使用，不能把项目 {pid} 搬过去")
+            if pool is None and (err := PJ.check_compute_target(pid, to, who=who)):
+                raise ConfigError(err)
             if frm and frm != to:
                 frm_h = known.get(frm)
                 frm_dom = _domain(frm)
@@ -2304,7 +2268,7 @@ class Route(NamedTuple):
 OPEN = ""
 # own（#167，Handler._own）：普通用户的这个请求按什么核。path 地址里的项目要是他的；new 同 path，还没登记的也放（第一次推就登记）；
 # body 请求体的 project；worker、override、init、wait、reg 见 _own；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
-OWN = ("path", "new", "body", "report", "worker", "override", "init", "wait", "reg", "self", "host_assign", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "queue")
+OWN = ("path", "new", "body", "report", "worker", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "queue")
 _R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False: Route(m, re.compile(p), scope, admin, lan, own, ops)   # noqa: E731
 # 看板服务的路由表（#160）：每条路由要什么权限只在这里写；Handler._allow 按它调 users.check。
 # 没登记的路径 GET 按 read、POST 与 PUT 按管理员的 admin（新写路由忘了登记时从严）。平台操作由 ops 核对账号入口许可；部署等纯内网路由用 lan。
@@ -2364,7 +2328,6 @@ ROUTES = [
     _R("POST", r"/project/(owner|delete)", "admin", admin=True),                # 换项目主人（#167）：只给管理员
     _R("POST", r"/(sched|project)/[^/]+", "project", own="body"),
     _R("POST", r"/reg/(move|rm)", "project", own="reg"),
-    _R("POST", r"/host/assign", "project", own="host_assign"),
     _R("POST", r"/p/[^/]+/collect", "project", own="path"),
     _R("POST", r"/collect", ("project", "deploy"), admin=True),         # 部署核对也要立即采集（tools/deploy.py 用 deploy 令牌）
 ]

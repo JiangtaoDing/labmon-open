@@ -1364,65 +1364,66 @@ t("reg", "恶意快照：换到、不用这台的弹窗与接上卡都转义", (
   run(E, "POP = null; D.regs[0].queues = []; D.hosts[0].status.queues = []; D.regs.at(-1).home = D.regs[0].home; ADOPT = null");
   const c = run(E, 'hostPage("srv-a")'); clean(c, "接上卡"); has(c, "坏" + BADESC);
 });
-t("reg", "给项目用（#173）：无登记自用主机显示（多项目进抽屉、单项目走浮窗），借来或有登记的不显示，普通用户按权限过滤，恶意快照转义", () => {
+t("reg", "项目可用算力（#357）：抽屉「主机与队列」上半区展示不限/指定范围、静态机与共有池勾选、借用机只读区、失效项清理、联动 regTo/adoptCard，且旧给项目用入口已删除", () => {
   const S = ovCtx(OV, RR);
-  ok(!run(S, 'hostPage("srv-a")').includes("给项目用"), "有登记时不该出");
+  // 1. 旧「给项目用」卡片与函数已彻底删除
   run(S, "D.regs[0].queues = []; D.hosts[0].status.queues = []");
-  const ha = run(S, 'hostPage("srv-a")');
-  has(ha, "给项目用"); has(ha, 'data-drw="#/host/srv-a/assign"'); clean(ha, "多项目给项目用卡片");
-  const dh = page(S, "#/host/srv-a/assign");
-  has(dh, 'class="dft"'); has(dh, 'data-assignto="proj-a"'); has(dh, 'data-assignto="proj-b"'); clean(dh, "给项目用抽屉");
-  // 直接借来的组内服务器不显示；换人换给自己的自用主机（borrow.swap）显示
-  run(S, "D.regs[1].queues = []; D.hosts[1].status.queues = []");
-  ok(!run(S, 'hostPage("srv-b")').includes("给项目用"), "借来的组内服务器不该出");
-  run(S, "D.hosts[1].borrow.swap = true");
-  has(run(S, 'hostPage("srv-b")'), "给项目用");
-  // 普通用户（只有 1 个项目 proj-a）：有别人登记不显示；无登记时用短确认浮窗（data-assign="open"）；无主机权限时不显示
-  const U = mkCtx(ovSrc, OV, {hash: "#/host/srv-a", filename: "overview.js", me: {...ADMIN_ME, name: "amy", role: "user", admin: false, ops: false, write: true, own: ["proj-a"], hosts: ["srv-a"]}});
-  run(U, "D.regs[0].queues = []");
-  ok(!run(U, 'hostPage("srv-a")').includes("给项目用"), "主机上有别人登记时不该误判为空");
-  run(U, "D.hosts[0].status.queues = []");
-  has(run(U, 'hostPage("srv-a")'), 'data-assign="open"');
-  run(U, 'ME = {...ME, hosts: []}');
-  ok(!run(U, 'hostPage("srv-a")').includes("给项目用"), "无主机权限时不该出");
-  // file:// 离线文件不显示
-  const F = mkCtx(ovSrc, OV, {hash: "#/host/srv-a", filename: "overview.js", protocol: "file:"});
-  run(F, "D.regs[0].queues = []; D.hosts[0].status.queues = []");
-  ok(!run(F, 'hostPage("srv-a")').includes("给项目用"), "file:// 不该出");
-  // 恶意快照转义（抽屉与单项目浮窗）
+  ok(!run(S, 'hostPage("srv-a")').includes("给项目用"), "旧给项目用卡片应已删除");
+  ok(run(S, 'typeof assignCard === "undefined" && typeof assignDrawer === "undefined" && typeof assignSrc === "undefined" && typeof assignAct === "undefined"'), "旧 assign* 函数应全部删除");
+  // 2. proj-a 默认「不限」
+  const da = drw(S, "#/p/proj-a/manage");
+  has(da, "可用算力"); has(da, "不限"); has(da, "已登记清单"); has(da, "labmon host list --project proj-a"); clean(da, "proj-a 可用算力不限");
+  // 3. proj-b「指定范围」：勾选静态机与逻辑池 pool:shared，下方只读展示自动关联的借用机 srv-b 及组内详情链接
+  const db = drw(S, "#/p/proj-b/manage");
+  has(db, "指定 2 项"); has(db, 'data-csel="srv-a"'); has(db, 'data-csel="pool:shared"');
+  has(db, "自动关联的借用主机（只读）"); has(db, "自动关联"); has(db, "#/fleet/srv/srv-b"); clean(db, "proj-b 可用算力指定范围");
+  // 4. 失效项温和提示与清理按钮
+  const S2 = ovCtx(OV, RR);
+  run(S2, 'D.projects[1].compute = {restricted: true, configured: ["srv-a", "srv-dead", "pool:gone"], static_hosts: ["srv-a"], pools: [], pool_hosts: [], borrowed_hosts: ["srv-b"], hosts: ["srv-a", "srv-b"], stale: ["srv-dead", "pool:gone"]}');
+  const dStale = drw(S2, "#/p/proj-b/manage");
+  has(dStale, "已自动忽略失效项"); has(dStale, "srv-dead"); has(dStale, "pool:gone"); has(dStale, 'data-cs="clear-stale"');
+  // 5. regTo 与 adoptCard 联动：主机不在项目 compute 范围内时置灰提示
+  run(S2, 'D.projects[1].compute = {restricted: true, configured: [], static_hosts: [], pools: [], pool_hosts: [], borrowed_hosts: [], hosts: [], stale: []}');
+  const rto = run(S2, 'regTo(D.regs[1], "proj-b")');
+  ok(rto.some(t => t.id === "srv-a" && t.no && t.note.includes("可用算力")), "不在项目可用算力范围的目标机应在 regTo 置灰：" + JSON.stringify(rto));
+  run(S2, "D.regs[0].queues = []; D.hosts[0].status.queues = []; ADOPT = null");
+  const had = run(S2, 'hostPage("srv-a")');
+  has(tips(had), "可用算力范围内");
+  // 6. 离线 file:// 只读态不显示模式切换与保存按钮
+  const F = mkCtx(ovSrc, OV, {hash: "#/p/proj-b/manage", filename: "overview.js", protocol: "file:"});
+  const df = drw(F, "#/p/proj-b/manage");
+  has(df, "可用算力"); ok(!df.includes('data-cs="save"'), "file:// 不应有保存按钮");
+  // 7. 恶意快照转义（含恶意 stale 项）
   const E = ovCtx(OVE, RRE);
-  run(E, 'D.regs[0].queues = []; D.hosts[0].status.queues = []');
-  clean(page(E, "#/host/srv-a/assign"), "恶意快照给项目用抽屉");
-  run(E, 'D.projects = D.projects.slice(0, 1); assignAct("open", {h: "srv-a"})');
-  clean(run(E, 'hostPage("srv-a")'), "恶意快照单项目给项目用浮窗");
+  run(E, `D.projects[0].compute = {restricted: true, configured: ["srv-a", ${JSON.stringify(BAD)}], static_hosts: ["srv-a"], pools: [], pool_hosts: [], borrowed_hosts: [], hosts: ["srv-a"], stale: [${JSON.stringify(BAD)}]}`);
+  clean(drw(E, "#/p/evil/manage"), "恶意快照项目可用算力抽屉");
 });
-ta("reg", "给项目用（#173）：多项目抽屉与单项目浮窗提交 POST host/assign，成功显示回执并关闭，失败报错", async () => {
-  const S = ovCtx(OV, RR, "#/host/srv-a"), sent = [];
-  run(S, "D.regs[0].queues = []; D.hosts[0].status.queues = []");
+ta("reg", "项目可用算力（#357）：切换模式、勾选主机/池、一键清理失效项并提交 POST project/compute", async () => {
+  const S = ovCtx(OV, RR, "#/p/proj-a/manage"), sent = [];
   S.fetch = async (u, o) => {
     const b = JSON.parse(o.body); sent.push([u, b]);
-    return b.project === "proj-b" ? {ok: true, status: 200, json: async () => ({msg: "已通知 proj-b 的实验会话使用 srv-a"})}
-      : {ok: false, status: 409, json: async () => ({error: "项目已归档"})};
+    if (b.compute && b.compute.includes("bad")) return {ok: false, status: 409, json: async () => ({error: "主机不在清单中"})};
+    return {ok: true, status: 200, json: async () => ({msg: "已更新 proj-a 的可用算力范围", compute: {restricted: b.compute !== null, configured: b.compute, static_hosts: b.compute || ["srv-a"], pools: (b.compute || []).includes("pool:shared") ? ["shared"] : [], pool_hosts: [], borrowed_hosts: [], hosts: ["srv-a"], stale: []}})};
   };
-  // 多项目抽屉：默认选中 proj-a，失败时在抽屉底部报错并保持打开
-  page(S, "#/host/srv-a/assign");
-  await run(S, 'assignAct("dgo", {h: "srv-a"})');
-  has(run(S, 'assignDrawer("srv-a")'), "项目已归档");
-  ok(run(S, 'APICK?.host === "srv-a"'), "失败后抽屉选择状态应保留");
-  // 切换选 proj-b 提交成功：关闭抽屉并回到主机页显示回执
-  run(S, 'APICK.to = "proj-b"');
-  await run(S, 'assignAct("dgo", {h: "srv-a"})');
-  ok(sent.length === 2 && sent[1][0] === "host/assign" && sent[1][1].host === "srv-a" && sent[1][1].project === "proj-b", "请求不对：" + JSON.stringify(sent));
-  ok(S.location.hash === "#/host/srv-a" && !run(S, "APICK"), "成功后应关闭抽屉回到主机页");
-  has(run(S, 'hostPage("srv-a")'), "已通知 proj-b 的实验会话使用 srv-a");
-  // 单项目浮窗提交成功
-  const U = mkCtx(ovSrc, OV, {hash: "#/host/srv-a", filename: "overview.js", me: {...ADMIN_ME, name: "amy", role: "user", admin: false, ops: false, write: true, own: ["proj-b"], hosts: ["srv-a"]}});
-  run(U, "D.regs[0].queues = []; D.hosts[0].status.queues = []");
-  U.fetch = S.fetch;
-  run(U, 'assignAct("open", {h: "srv-a"})');
-  await run(U, 'assignAct("go", {h: "srv-a"})');
-  ok(!run(U, "POP"), "单项目浮窗成功后应关闭");
-  has(run(U, 'hostPage("srv-a")'), "已通知 proj-b 的实验会话使用 srv-a");
+  run(S, "collectNow = () => {};");
+  // 从不限切到指定范围，勾选 srv-a 与 pool:shared 并保存
+  drw(S, "#/p/proj-a/manage");
+  run(S, 'csAct("mode:pick", "proj-a")');
+  run(S, 'csInput({dataset: {p: "proj-a", csel: "srv-a"}, checked: true}); csInput({dataset: {p: "proj-a", csel: "pool:shared"}, checked: true})');
+  has(drw(S, "#/p/proj-a/manage"), "保存可用算力");
+  await run(S, 'csAct("save", "proj-a")');
+  ok(sent.length === 1 && sent[0][0] === "project/compute" && sent[0][1].project === "proj-a" && JSON.stringify(sent[0][1].compute) === JSON.stringify(["srv-a", "pool:shared"]), "提交负载不对：" + JSON.stringify(sent));
+  has(drw(S, "#/p/proj-a/manage"), "已更新 proj-a 的可用算力范围");
+  // 清理失效项并保存
+  run(S, 'D.projects[0].compute = {restricted: true, configured: ["srv-a", "bad"], static_hosts: ["srv-a"], pools: [], pool_hosts: [], borrowed_hosts: [], hosts: ["srv-a"], stale: ["bad"]}; delete CSE["proj-a"]');
+  // 直接保存失败时保留草稿并显示错误
+  run(S, 'csEdit(D.projects[0]).sel.add("pool:shared")');
+  await run(S, 'csAct("save", "proj-a")');
+  has(drw(S, "#/p/proj-a/manage"), "主机不在清单中");
+  // 点一键清理失效项后再保存成功
+  run(S, 'csAct("clear-stale", "proj-a")');
+  await run(S, 'csAct("save", "proj-a")');
+  ok(JSON.stringify(sent.at(-1)[1].compute) === JSON.stringify(["srv-a", "pool:shared"]), "清理失效项后不应带 bad：" + JSON.stringify(sent.at(-1)));
 });
 t("manage", "缺省快照（没有 regs、项目没有 cfg）：抽屉照样画、写明还没有数据", () => {
   const S = ovCtx(OVS, RR), h = drw(S, "#/p/proj-a/manage");
@@ -3625,12 +3626,12 @@ ta("auth", "共有型算力池前端权限隔离、独占池屏蔽与首页 noHo
   const emptySnap = {...JSON.parse(JSON.stringify(OVU)), hosts: [], projects: [], pool: null, fleet: null};
   const hpEmpty = page(accCtx(emptySnap, {...OWNER_ME, hosts: [], pools: [], pool_member: false}), "#/");
   has(hpEmpty, "你的账号还没有能用的主机"); has(hpEmpty, "加入共有算力池");
-  // 6. 独占共有池主机：regTo / assignSrc / adoptSrc 全部屏蔽单台直投
+  // 6. 独占共有池主机：regTo / csStaticOpts / adoptSrc 全部屏蔽单台直投
   const exSnap = JSON.parse(JSON.stringify(OV));
   exSnap.hosts[0].pool_id = "shared"; exSnap.hosts[0].pool_label = "共有池"; exSnap.hosts[0].pool_exclusive = true;
   exSnap.hosts[0].status.queues = []; exSnap.regs[0].queues = [];
   const EX = accCtx(exSnap, ADMIN_ME);
-  ok(run(EX, 'assignSrc(D.hosts[0])') === null, "独占池单台主机不应出给项目用");
+  ok(!run(EX, 'csStaticOpts().some(h => h.id === "srv-a")'), "独占池单台主机不应出现在可用算力静态主机勾选列表");
   ok(run(EX, 'adoptSrc(D.hosts[0])') === null, "独占池单台主机不应出接上卡");
   ok(!run(EX, 'regTo(D.regs[1], "proj-b").some(t => t.id === "srv-a")'), "独占池单台主机不应出现在换到目标列表");
   has(page(EX, "#/host/srv-a"), "独占 · 请经池入口提交");
@@ -3829,7 +3830,7 @@ ta("auth", "已开账号的组员服务器自动接入调度、我的服务器�
   clean(page(AC, "#/fleet"), "#224 管理员组内页转义");
   clean(page(AC, "#/fleet/srv/srv-d"), "#224 管理员抽屉转义");
   has(page(AC, "#/fleet/srv/srv-d"), "接入调度");
-  // 7. #236：manage 受阻（manual_stopped）与拉起失败（relaunch_failed）徽标、恢复拉起弹窗，以及他人 member_auto 不进管理员 assignCard/adoptCard/regTo
+  // 7. #236：manage 受阻（manual_stopped）与拉起失败（relaunch_failed）徽标、恢复拉起弹窗，以及他人 member_auto 不进管理员可用算力/adoptCard/regTo
   const S4 = JSON.parse(JSON.stringify(OV));
   S4.fleet.servers.find(x => x.id === "srv-d").manage = {
     on: true, auto: true, opt_out: false, hosted: false, account: "person3", can_toggle: true, worker_up: false,
@@ -3852,8 +3853,8 @@ ta("auth", "已开账号的组员服务器自动接入调度、我的服务器�
   has(page(AC4, "#/fleet/srv/srv-d"), "确认恢复拉起");
   await run(AC4, 'manageAct("go", {id: "srv-d", on: "1", where: "drw"})');
   ok(run(AC4, 'POSTED.length === 1 && POSTED[0][0] === "api/fleet/manage" && JSON.parse(POSTED[0][1]).on === true'), "#236 恢复拉起未提交 on:true");
-  // 前端双保险：他人 member_auto 不出现 assignCard、adoptCard、也不进 regTo
-  ok(run(AC4, 'assignSrc(D.hosts.find(h => h.id === "srv-other-ma")) === null'), "#236 他人 member_auto 不应出现 assignCard");
+  // 前端双保险：他人 member_auto 不出现在可用算力静态机列表、adoptCard、也不进 regTo
+  ok(!run(AC4, 'csStaticOpts().some(h => h.id === "srv-other-ma")'), "#236 他人 member_auto 不应出现在可用算力静态机列表");
   ok(run(AC4, 'adoptSrc(D.hosts.find(h => h.id === "srv-other-ma")) === null'), "#236 他人 member_auto 不应出现 adoptCard");
   ok(!run(AC4, 'regTo(D.regs[0], "proj-a").some(t => t.id === "srv-other-ma")'), "#236 他人 member_auto 不应出现在 regTo");
   // alertsOf 对 stopped_blocks=false（历史纯时间戳）提示将自动拉起，对 stopped_blocks=true（manual:）提示已手动停用
@@ -3967,14 +3968,11 @@ t("overview", "前端 UI 打磨（#237）：分段按钮组、外部机抽屉重
   has(homeP, "按人公平份额自动挑机", "总览算力池副标题应说人话");
   const poolP = page(CP, "#/pool");
   has(poolP, SP.projects[0].title, "共有池待放清单应显示项目标题");
-  // P1-8：主机页「给项目用」紧凑单行与抽屉项目运行/排队简况
-  const SA = JSON.parse(JSON.stringify(OV));
-  SA.hosts[0].status.queues = []; SA.regs = SA.regs.map(r => r.host === "srv-a" ? {...r, queues: []} : r);
-  const CA = accCtx(SA, ADMIN_ME, "#/host/srv-a");
-  const hAsg = page(CA, "#/host/srv-a");
-  has(hAsg, '<div class="card assign"><div class="row wrap"', "给项目用应合并为紧凑单行提示条");
-  const dAsg = page(CA, "#/host/srv-a/assign");
-  ok(/运行 \d+|排队 \d+|空闲|暂时没实验/.test(dAsg), "给项目用抽屉列表应含项目运行/排队简况");
+  // P1-8（已由 #357 项目抽屉「可用算力」取代）：项目抽屉上半区「可用算力」包含模式切换与借用机只读区
+  const CA = accCtx(JSON.parse(JSON.stringify(OV)), ADMIN_ME, "#/p/proj-b/manage");
+  const dCs = drw(CA, "#/p/proj-b/manage");
+  has(dCs, '<div class="cs-box" id="csbox-proj-b">', "项目抽屉应包含可用算力配置区");
+  has(dCs, "自动关联的借用主机（只读）", "项目抽屉应包含借用机只读展示区");
   // P2-10：总览超 5 条告警默认折叠可展开；storage.js 归属 select 补紧凑样式；project.js 归属表单包入 .aform
   const SAL = JSON.parse(JSON.stringify(OV));
   SAL.projects[0].alert_msgs = ["告警1", "告警2", "告警3", "告警4", "告警5", "告警6", "告警7"];

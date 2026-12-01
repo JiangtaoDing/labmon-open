@@ -122,7 +122,6 @@ function drawer(r) {
     if (k.startsWith("person:")) { FPED = null; FDK = {}; }
     if (k.startsWith("renew:")) renewLeave();
     if (k === "auto:") autoOpsLeave();
-    if (k.startsWith("assign:")) APICK = null;
     if (k.startsWith("ext:")) extLeave();
     if (k.startsWith("pool:")) poolLeave();
     pane.querySelector(".secret")?.remove();
@@ -137,11 +136,10 @@ function drawer(r) {
   if (DKEY && DKEY !== key && DKEY.startsWith("person:")) { FDK = {}; if (FPED && !FPED.isNew) FPED = null; }
   if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
   if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
-  if (DKEY?.startsWith("assign:") && d.k !== "assign") APICK = null;
   if (DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) extLeave();
   if (DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) poolLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "assign" ? assignDrawer(d.id) : d.k === "arch" ? archDrawer() : d.k === "ext" ? extHostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "ext" ? extHostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
   const previous = pane.dataset.section;
   if (html !== DLAST || key !== DKEY) {
@@ -187,7 +185,8 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("pushcat" in d && POP?.k === "acc-push") { POP.mute ||= new Set(); t.checked ? POP.mute.delete(d.pushcat) : POP.mute.add(d.pushcat); return; }
   if ("popField" in d && POP?.draft && t.type === "radio") { POP.draft[d.popField] = t.value; return; }
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
-  if ("assignto" in d && APICK && !APICK.busy) { APICK.to = d.assignto; APICK.err = null; return render(false); }   // 给项目用：抽屉内选项目
+  if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
+  if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池
   if ("adopt" in d && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
   if ("extf" in d) return extInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
@@ -367,8 +366,8 @@ document.addEventListener("click", e => {
   const rgb = e.target.closest?.("[data-reg]");
   if (rgb && LANOFF() && rgb.dataset.reg !== "mv" && rgb.dataset.reg !== "rm") return noNet(e, rgb);
   if (rgb) { if (!rgb.disabled) regAct(rgb.dataset.reg, rgb.dataset); return; }
-  const asg = e.target.closest?.("[data-assign]");
-  if (asg) { if (!asg.disabled) assignAct(asg.dataset.assign, asg.dataset); return; }
+  const csb = e.target.closest?.("[data-cs]");
+  if (csb) { if (!csb.disabled) csAct(csb.dataset.cs, csb.dataset.p); return; }
   const exb = e.target.closest?.("[data-ext]");
   if (exb) { if (!exb.disabled) extAct(exb.dataset.ext, exb.dataset); return; }
   const pk = e.target.closest?.("button[data-pushkind]");

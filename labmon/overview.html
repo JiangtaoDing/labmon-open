@@ -540,6 +540,27 @@ svg text { font-size: 11px; fill: var(--muted); }
 .rg-to:hover { background: var(--soft); }
 .rg-to.mut { cursor: default; color: var(--muted); }
 .rg-to input { flex: none; align-self: center; margin: 0; }
+/* 项目「管理」抽屉上半区「可用算力」（#357）：模式切换、静态主机/共有池勾选、借用机只读区与底部保存栏 */
+.cs-box { padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+.cs-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 8px; font-size: 13px; }
+.cs-mode { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--soft); margin-bottom: 8px; }
+.cs-mode label { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; font-size: 12.5px; cursor: pointer; user-select: none; }
+.cs-mode label.on { background: var(--card); color: var(--fg); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .06); }
+.cs-mode input { margin: 0; }
+.cs-grp { margin-top: 6px; }
+.cs-glbl { font-size: 11.5px; color: var(--muted); margin: 4px 0 2px; font-weight: 600; }
+.cs-item { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 5px 6px; border-radius: 7px; cursor: pointer; font-size: 12.5px; }
+.cs-item:hover { background: var(--soft); }
+.cs-item.ro { cursor: default; }
+.cs-item.ro:hover { background: transparent; }
+.cs-item input { flex: none; margin: 0; }
+.cs-item .sp { flex: 1 1 8px; }
+.cs-item code { font-size: 11.5px; }
+.cs-stale { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-top: 8px; padding: 7px 9px; border-radius: 8px; background: color-mix(in srgb, var(--warn) 10%, var(--soft)); font-size: 12px; }
+.cs-bor { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.cs-brow { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 4px 2px; font-size: 12.5px; }
+.cs-save { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.cs-subh { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 6px; font-size: 13px; }
 /* 调度：已用 / 应得条（与调度卡同一个 shareBar）与权重，下面一排优先、暂停 */
 .flags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .flag { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border: 1px solid var(--line); border-radius: 18px; font-size: 12px; }
@@ -1228,7 +1249,9 @@ body.more-open { overflow: hidden; }
   .mk-row .mk-w { margin-left: auto; }
   .mk-row .cf-x { order: 4; }
   .gp-id { display: none; }
-  .cf-save .btn { flex: 1 1 auto; justify-content: center; }
+  .cf-save .btn, .cs-save .btn { flex: 1 1 auto; justify-content: center; }
+  .cs-mode { display: flex; width: 100%; }
+  .cs-mode label { flex: 1 1 0; justify-content: center; }
 }
 @media (max-width: 600px) {          /* 共享盘的两张表（#108）、主机资源行与记录工具栏（#354） */
   .dku tr { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }

@@ -72,28 +72,39 @@ def unknown_project(pid: str, *, require: bool = False) -> str | None:
     return None
 
 
-def hosts(who: U.Ident | None = None) -> dict:
+def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     """GET /api/hosts：用户级主机清单里的主机（labmon host list、labmon borrow 不给参数时列）。没有清单时 missing 是它的路径。
+    传了 project 时经唯一三层求值 projects.compute_scope(project, who=who) 过滤为该项目当前可用主机、共有算力池与借用机，并附 compute_scope 摘要（#357）。
     管理员（或 who=None）默认排除他人私有的 member_auto 主机及其 home_with 引用（#236）；普通用户交由 serve.py 按 access 筛选本人可用主机（含本人 member_auto）。
     worker_home 已补缺省值；home_with 是与它共用 worker_home 的别的在用主机（config.home_peers，#35 A；已归还或独立机为 []）。
     同时返回分类字段与托管公钥指纹（绝不返回私钥路径或原文）。"""
     hf = hosts_file()
     if not hf.exists():
-        return {"missing": str(hf), "hosts": [], "pools": []}
+        res = {"missing": str(hf), "hosts": [], "pools": []}
+        if project:
+            res["project"] = project
+            res["compute_scope"] = PJ.compute_view(project, who=who, hosts=[], pool_map={})
+        return res
     keys = ("id", "returned", "ssh", "port", "label", "borrow", "owner", "lease_until", "python", "cpu_quota", "mps_vram_gb", "allow_shared_gpu")
     filter_other = who is None or who.role == "admin"
-    act = own_hosts(who) if filter_other else active_hosts()
+    act_all = active_hosts()
+    act = own_hosts(who, hosts=act_all) if filter_other else act_all
     full = {str(h["id"]): h for h in all_hosts()}
     try:
         pm = pools()
     except ConfigError:
         pm = {}
+    scope = PJ.compute_scope(project, who=who, hosts=act_all, pool_map=pm) if project else None
+    if scope is not None:
+        act = [h for h in act if str(h.get("id")) in scope["hosts"]]
     snap_hosts = {str(e["id"]): e for e in (snapshot() or {}).get("hosts") or [] if e.get("id")}
     out = []
     for raw in user_hosts():
         if filter_other and is_other_member_auto(raw, who):
             continue
         hid = str(raw.get("id"))
+        if scope is not None and (raw.get("returned") or hid not in scope["hosts"]):
+            continue
         h = full.get(hid) or raw
         sk = host_ssh_key(h)
         fp = None
@@ -127,8 +138,12 @@ def hosts(who: U.Ident | None = None) -> dict:
         })
     p_out = [{"id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
               "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"]}
-             for p in pm.values()]
-    return {"missing": None, "hosts": out, "pools": p_out}
+             for p in pm.values() if scope is None or p["id"] in scope["pools"]]
+    res = {"missing": None, "hosts": out, "pools": p_out}
+    if scope is not None:
+        res["project"] = project
+        res["compute_scope"] = PJ.compute_view(project, who=who, hosts=act_all, pool_map=pm)
+    return res
 
 
 def host(sub: str, target: str, at: float | None = None, now: bool = False) -> dict:
@@ -299,6 +314,9 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     if allowed is not None and project not in allowed:
                         return {"rc": 2, "out": "",
                                 "err": f"[labmon] 主机 {hid} 仅限持有人本人名下的项目使用，不能登记项目 {project}\n"}
+        if sub == "add" and project:
+            if err := PJ.check_compute_target(project, hid, who=who):
+                return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
         if sub == "add" and len(rest) == 2:
             QCTL.check_queue_path(rest[0], rest[1])
             target_pool = QCTL.pool_for_target(hid)

@@ -220,7 +220,7 @@ GPU 长时间没在用（没跑实验也没开保活）的服务器会被平台�
   - 切为「仅监控」：先停该台 worker 并记 `auto:monitor` 标记（运行中任务继续跑完，不再放新任务）再写 `manage = false` 撤出受管列表，保留只读监控；
   - 切回「接入调度」或「恢复拉起」：删掉 `manage` 键、清 `relaunch` 冷却并经 `workerctl.clear_stopped` 清理远端/共享盘 `stopped` 停用标记，由主服务下一轮采集按共享盘已部署 worker 自动拉起。
 - **安全护栏与归属隔离（#224、#236）**：
-  - **严格归属本人，不混入管理员自用/项目**：经 `config.is_other_member_auto` 统一判定，他人名下 `member_auto` 服务器绝不出现在管理员工作台总览「主机」表/KPI/时间线、侧栏、`assignCard`（给项目用）、`adoptCard`、`reg_move` / `host_assign`、`labmon host list` / `fit --list` / `worker status` 及非归属人项目的 `rebalance` 挪法建议中；管理员仅在「组内服务器」看其状态、worker 存活与切换开关（若管理员本人恰好持有某台 `member_auto` 则照常可见可用），组员本人登录、项目与 CLI 照常可见可用；
+  - **严格归属本人，不混入管理员自用/项目**：经 `config.is_other_member_auto` 统一判定，他人名下 `member_auto` 服务器绝不出现在管理员工作台总览「主机」表/KPI/时间线、侧栏、项目抽屉「可用算力」勾选、`adoptCard`、`reg_move` / `projects.set_compute`、`labmon host list` / `fit --list` / `worker status` 及非归属人项目的 `rebalance` 挪法建议中；管理员仅在「组内服务器」看其状态、worker 存活与切换开关（若管理员本人恰好持有某台 `member_auto` 则照常可见可用），组员本人登录、项目与 CLI 照常可见可用；
   - **未开账号严格只读**：未开通或未无误绑定账号的组员服务器绝不自动部署 worker，也拒绝手动开启接入；
   - **不动已有实验与自开保活**：拉起时 `workerctl.worker_env` 下发 `LABMON_NO_KA=1`（不传 `KA_BIN` 与 `--shared`），worker 禁用 `ka.sh` 启停与看门狗冻结，容器内所有非 labmon GPU 进程（含已有实验与用户自开 `keep_alive` 保活）统一按 `owner = "other"` 真实扣减显存/内存/CPU 并在独占检查中避让，绝不抢卡；
   - **借用归还 / 换人队列隔离与项目白名单硬护栏**：借用归还与换人时先清理 `hosts/<id>/queues` 中不属于当前持有人的遗留登记与旧 `sched.json`；普通账号名下的 `member_auto` 主机另带 `LABMON_RESTRICT_PROJECTS=1` 并由看板经 `sched.json` 下发 `allowed_projects`，worker 在 `registry()`、`override_hit()` 与 `offers()` 强制按白名单拦截（收到 `allowed_projects` 前 fail-closed），绝不偷跑或推荐借用方/前任遗留任务；

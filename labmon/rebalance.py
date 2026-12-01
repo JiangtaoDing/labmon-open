@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import re
 
-from .config import STALE_S, fmt_dur, fmt_time, member_owner, pool_host_id
+from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, member_owner, pool_host_id, pools
+from . import projects as PJ
 from .worker.common import GUEST_STUCK_S
 from .worker.pure import is_hold, person_use
 from .worker.sched import fair_key
@@ -294,7 +295,8 @@ def _is_reverse(opt: dict, pdir: dict | None, urgent: set[str]) -> bool:
     return pdir["dst"] in srcs and opt["target"] in pdir["src"]
 
 
-def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = None) -> dict:
+def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = None, *,
+            scope_hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
     """各项目的挪法建议 {项目: 建议}。hosts：工作台这一轮的各主机（worker 状态在 status，借用的 borrow.late 已由 borrow.check 补上）；
     prev：上一轮的结果（滞回用）；sw：当前调度设置（weight、focus、owner，用于全局联合规划排序，缺省时从 hosts 的 share 回退）。
     只读 worker 在跑、状态新鲜、这轮连上了的主机（过期、worker stop 过的不读；本机不在内网时 overview 沿用上一轮的结果）；
@@ -326,6 +328,20 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     if has_ma:
         from . import users as U
         owner_fn, acc_fn = U.owner_of, U.account
+    if scope_hosts is None:
+        cfg_hosts = active_hosts()
+        scope_h = cfg_hosts if cfg_hosts else hosts
+    else:
+        scope_h = scope_hosts
+    scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
+    if pool_map is None:
+        try:
+            pm = pools()
+        except ConfigError:
+            pm = {}
+    else:
+        pm = pool_map
+    scope_cache: dict[str, dict] = {}
     for e in hosts:
         st = e.get("status") or {}
         if e.get("worker_up") and not e.get("lan_off") and not e.get("stopped"):
@@ -336,18 +352,33 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         ma_acc = acc_fn(ma_owner) if (ma_owner and acc_fn) else None
         ma_admin = bool(ma_acc and ma_acc.get("role") == "admin")
         for o in got:
+            proj = o["project"]
             if e.get("member_auto"):
                 # 组员自动接入服务器（member_auto，#236）绝不向非归属人项目产出挪法建议或 why
                 if not ma_owner:
                     continue
-                po = (owner_fn(o["project"]) or "").lower() if owner_fn else ""
+                po = (owner_fn(proj) or "").lower() if owner_fn else ""
                 if ma_admin:
                     if po and po != ma_owner:
                         continue
                 elif po != ma_owner:
                     continue
+            sc = scope_cache.get(proj)
+            if sc is None:
+                sc = scope_cache[proj] = PJ.compute_scope(proj, hosts=scope_h, pool_map=pm)
+            eid = str(e["id"])
+            if sc["restricted"]:
+                if eid not in sc["hosts"]:
+                    continue
+            elif eid in scope_known:
+                if eid not in sc["hosts"]:
+                    continue
+            else:
+                b = e.get("borrow")
+                if isinstance(b, dict) and not b.get("swap") and b.get("for") and proj not in b["for"]:
+                    continue
             fo = _fresh(o, live)
-            offs.setdefault(o["project"], []).append((e["id"], fo))
+            offs.setdefault(proj, []).append((e["id"], fo))
             host_offs.setdefault(e["id"], []).append(fo)
     reserved = {e["id"]: {"slots": [0.0] * _host_cap(e, host_offs.get(e["id"], [])), "used": 0} for e in hosts}
     out = {}

@@ -101,7 +101,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /fleet/pools/refresh`（复用热登录态只读刷新平台资源池余量，#328） | `read`，只给管理员；仅主服务可写，公网入口另须开启账号许可（`users.can_ops`，命令行需 `admin` 令牌）；受 60 秒冷却节流与在途平台操作互斥，绝不自动登录 |
 | `POST /fleet/op/…`、`/fleet/probe/…`、`/renew/…`（平台操作） | `admin`，只给管理员；公网须开启账号许可 |
 | `POST /sched/(weight\|focus\|unfocus)`、`/api/override/(focus\|unfocus)`（调度权重与优先，#16） | `project`，只给管理员 |
-| `POST /sched/…`、`/project/…`、`/reg/…`、`/host/assign`、`/p/<id>/collect`；`PUT /api/project/<id>/config` | `project`（`/host/assign` 按 `users.need_host` 与 `users.need_project` 核） |
+| `POST /sched/…`、`/project/…`、`/reg/…`、`/p/<id>/collect`；`PUT /api/project/<id>/config` | `project`（含 `POST /project/compute` 设置项目可用算力范围，按 `users.need_project` 核，仅主服务可写，#357） |
 | `POST /collect` | `project` 或 `deploy`，只给管理员（普通用户用 `POST /p/<id>/collect` 采自己的项目） |
 | `GET /api/admin/deploy` | `deploy`，只给管理员 |
 | `GET /api/admin/backup`（冷备，回 `.tar.gz`） | `backup`，只给管理员，只在内网入口（#17） |
@@ -143,7 +143,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 - 第一次推一个新项目时成为项目主人。已登记项目的读取、推送、等待、立即采集、项目级暂停与优先、配置、归档和恢复都要核对主人。没有有效主人账号的项目归管理员。管理员改主人后，下一次请求按新主人核对。
 - 主机清单的自用主机项可写 `users = ["账号名"]`，按账号名授权。带主机的调度指令及 `worker status`、`fit`、`project init` 都要通过主机权限核对。只能开放经 SSH 访问的远端主机。本机执行型主机和回环 SSH 主机仅供管理员使用。同一台远端主机上的任务以共享的系统账号运行，只给可以相互信任的人开这台主机。获准的已归还主机可通过代办移除该账号自己项目的登记。
-- 共有型算力池入口 `pool`（默认池或单池自动指向）与 `pool:<id>` 按池成员核对（`pool.member`，[fleet.md「算力池」](fleet.md#算力池)）；池成员同时获准只读查看所属池内主机（`status`/`fit` 与页面主机页），当池为 `exclusive = true`（缺省）时，`worker add <单台>`、`POST /reg/move` 与 `POST /host/assign` 对所有人（含管理员）一律拦截并引导改用池入口。
+- 共有型算力池入口 `pool`（默认池或单池自动指向）与 `pool:<id>` 按池成员核对（`pool.member`，[fleet.md「算力池」](fleet.md#算力池)）；池成员同时获准只读查看所属池内主机（`status`/`fit` 与页面主机页），当池为 `exclusive = true`（缺省）时，`worker add <单台>`、`POST /reg/move` 与 `POST /project/compute` 勾选单台对所有人（含管理员）一律拦截并引导改用池入口。
 - 增加、搬动登记还要核对项目主人、目标主机及清单是否已登记在别的项目名下。移除登记要能在看板上查到这条登记属于自己的项目。刚登记的清单还未采集到时，等下一轮再试。普通用户增加、移除、搬动登记或归档时，远端 worker 也要核对登记归属。旧版 worker 会拒绝这些操作，请管理员更新。
 - 整台主机或全局的操作仍由管理员执行。
 
@@ -302,7 +302,8 @@ labmon url <项目 id>         # 看板上这个项目的链接（每个入口�
 | `DELETE /api/hosts/external/<id> {"force"?}` | 移除外部主机（有在跑/排队任务时非 `force` 回 409），同步断开 ControlMaster、清理独立 `known_hosts` 并销毁专用私钥 |
 | `POST /api/hosts/external/<id>/test` | 单次测试外部主机 SSH 连通性、OS/WSL/GPU、Python 版本与 `data_root` 可用空间（不重试） |
 | `POST /api/hosts/external/<id>/key {"rotate"?}` | 查看或轮换外部主机专用 Ed25519 公钥（`rotate=true` 时断开旧连接），仅返回公钥、指纹与授权命令 |
-| `GET /api/hosts` | `{"missing", "hosts": [{"id", "returned", "ssh", "port", "label", "borrow", "owner", "lease_until", "lease_end", "worker_home", "data_root", "local_dir", "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "platform_kind", "share", "standalone", "ssh_key_mode", "ssh_key_fp", "home_with"}]}`：`labmon host list`、`labmon borrow` 与外部机抽屉共用（`lease_end` 为平台租期动态到期 epoch 秒，无租期或已归还为 null；普通用户只列他能用及名下的主机，他人私有外部机完全不可见） |
+| `GET /api/hosts[?project=<id>]` | `{"missing", "hosts": [{"id", "returned", "ssh", "port", "label", "borrow", "owner", "lease_until", "lease_end", "worker_home", "data_root", "local_dir", "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "platform_kind", "share", "standalone", "ssh_key_mode", "ssh_key_fp", "home_with", "pool_id", "pool_host_id", "pool_exclusive"}], "pools": [...], "project"?, "compute_scope"?}`：`labmon host list [--project <id>]`、`labmon borrow` 与外部机抽屉共用；传 `project=<id>` 时经 `projects.compute_scope` 三层动态求值过滤为该项目当前可用主机、共有算力池与借用机并附 `compute_scope` 摘要（普通用户须核 `users.need_project`，#357） |
+| `POST /project/compute {"project", "compute": null \| [主机或 pool:<id>, …]}` | `{"msg", "compute"}`：设置项目级可用算力范围（`null` 为不限；列表仅允许静态自用/外部主机 ID 与共有算力池逻辑引用 `pool:<id>`，借用机由 `borrow_for` 自动派生不入库），写 `projects/<id>/meta.json`、记 `config` 审计并经 `records.tell(project, "compute", …)` 通知实验会话（`projects.set_compute`，仅主服务可写，#357） |
 | `POST /api/fleet/manage {"id", "on"}` | `{"id", "on", "msg", "manage"}`：将已开账号的组员名下服务器切为「接入本人调度」（`on=true`，删 `manage` 键并清 `relaunch` 冷却，由主服务后台按共享盘已部署代码自动拉起）或「仅监控」（`on=false`，先停 worker 并记 `auto:monitor` 标记再写 `manage = false`，不杀在跑任务）；严格与 worker 代码部署分离（绝不推送或替换 worker 代码）；已在 `[[hosts]]` 配置、关机、借用中或未开账号回 409（`fleet.set_member_manage`，#224） |
 
 | `GET /api/disk` | `{"rc", "out", "err", "data"}`：`out` 是排好的总盘概况与本人共享盘用量，`data` 是 `disk.person_storage` 的脱敏结果（`api.my_disk`，#211） |

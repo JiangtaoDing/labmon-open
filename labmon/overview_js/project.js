@@ -57,8 +57,13 @@ const regMine = (hid, pid) => { const x = (D.regs || []).find(y => y.host === hi
 const freeCards = h => { const gs = h?.status?.info?.gpus || [], busy = new Set(jobsOf(h).flatMap(j => j.gpus || [])); return gs.length ? `空 ${gs.filter(g => !busy.has(g.uuid)).length}/${gs.length} 张卡` : ""; };
 // 能换去的主机：worker 目录相同（同一块共享盘，换过去时才删得掉原来那份）的别的在用主机；借来的只给别的项目用的置灰（worker 也会拒），drain、worker 没在跑的写在后面；
 // info 是给人挑的：空着几张卡、租期
-// 他人自动接入的组员服务器（#236）：前端双保险，不出现在 regTo / adoptCard / assignCard
+// 他人自动接入的组员服务器（#236）：前端双保险，不出现在 regTo / adoptCard / 可用算力勾选
 const isOtherMemberAuto = h => !!(h?.member_auto && (h.member_account ? h.member_account.toLowerCase() !== String(ME?.name || "").toLowerCase() : (!LIVE || !!ME?.admin)));
+// 项目级可用算力范围检查（#357）：未限制或缺字段时放行；指定范围时按后端三层求值的 hosts 判断
+const projAllowsHost = (pid, hid) => {
+  const c = D.projects.find(e => e.id === pid)?.compute;
+  return !c?.restricted || (c.hosts || []).includes(hid);
+};
 function regTo(x, pid) {
   if (x.standalone) return [];
   return (D.regs || []).filter(y => {
@@ -67,7 +72,8 @@ function regTo(x, pid) {
     return !h?.pool_exclusive && !isOtherMemberAuto(h);       // 独占共有算力池与他人 member_auto 不能手动搬过去
   }).map(y => {        // 独立主机不列：不共享 worker 目录
     const h = D.hosts.find(e => e.id === y.host), b = h?.borrow, ov = h?.status?.overrides || [];
-    const no = b?.for?.length && !b.for.includes(pid) ? `借来的，只给 ${b.for.join("、")} 用` : "";
+    const no = b?.for?.length && !b.for.includes(pid) ? `借来的，只给 ${b.for.join("、")} 用`
+      : !projAllowsHost(pid, y.host) ? "不在本项目可用算力范围内，先在上方「可用算力」开启" : "";
     const note = no || [ov.some(o => o.kind === "drain") ? "drain 中，不放行" : "", !h?.worker_up ? "worker 没在跑，拉起后放行" : ""].filter(Boolean).join("，");
     return {id: y.host, name: h ? hostShort(h) : y.label || y.host, no: !!no, note, info: [freeCards(h), h ? leaseText(h) : ""].filter(Boolean).join(" · ")};
   });
@@ -144,9 +150,11 @@ function adoptCard(h) {
   if (ADOPT?.host !== h.id) ADOPT = {host: h.id, sel: {}};
   const only = h.borrow?.for?.length ? h.borrow.for : null;
   const row = (x, q) => {
-    const id = regId(x, q), L = regLeft(x, q, D.projects.find(p => p.id === q.project)), no = only && !only.includes(q.project);
+    const id = regId(x, q), L = regLeft(x, q, D.projects.find(p => p.id === q.project));
+    const bNo = only && !only.includes(q.project), sNo = !projAllowsHost(q.project, h.id), no = bNo || sNo;
+    const why = bNo ? `这台是借来的，只给 ${only.join("、")} 用` : sNo ? "当前主机不在该项目的可用算力范围内，请先在项目「管理 → 主机与队列 → 可用算力」开启" : "";
     if (!(id in ADOPT.sel)) ADOPT.sel[id] = !no && L.left > 0;
-    return `<label class="rg-row ad-row${no ? " mut" : ""}" ${no ? tip(`这台是借来的，只给 ${only.join("、")} 用`) : ""}><input type="checkbox" data-adopt="${esc(id)}"${ADOPT.sel[id] && !no ? " checked" : ""}${no ? " disabled" : ""}>
+    return `<label class="rg-row ad-row${no ? " mut" : ""}" ${why ? tip(why) : ""}><input type="checkbox" data-adopt="${esc(id)}"${ADOPT.sel[id] && !no ? " checked" : ""}${no ? " disabled" : ""}>
       <span class="rq"><code>${esc(nrm(q.root))}/<b>${esc(q.jobs)}</b></code></span><span class="rs">${regState(L)}</span></label>`;
   };
   const host = x => {
@@ -157,7 +165,7 @@ function adoptCard(h) {
   const head = x => `<b>${esc(x.label || x.host)}</b>${x.returned ? `（${esc(ts(x.returned))} 归还）` : x.state === "unlisted" ? "（主机清单里已没有）" : ""}`;
   const [first, ...rest] = A.src, prev = first.host === A.me.prev;
   const top = host(first), more = rest.map(x => `<div class="sm ad-h">${head(x)}</div>${host(x)}`).join("");    // 先画行：没动过的勾选在这里取缺省
-  const picked =A.src.flatMap(x => (x.queues || []).filter(q => q.project && ADOPT.sel[regId(x, q)] && !(only && !only.includes(q.project))));
+  const picked = A.src.flatMap(x => (x.queues || []).filter(q => q.project && ADOPT.sel[regId(x, q)] && !(only && !only.includes(q.project)) && projAllowsHost(q.project, h.id)));
   const nq = xs => xs.reduce((a, x) => a + (x.queues || []).filter(q => q.project).length, 0);
   return `<div class="card adopt"><div class="chd wrap"><b>接上原来的项目</b><span class="sm mut">这台还没有登记队列</span></div>
     <div class="sm">${prev ? `上一台自用主机 ${head(first)} 登记着：` : `已归还的主机 ${head(first)} 上登记着：`}</div>${top}
@@ -175,94 +183,172 @@ function adoptHint(hid) {
 async function adoptGo(hid) {
   const h = D.hosts.find(e => e.id === hid), A = h && adoptSrc(h), only = h?.borrow?.for?.length ? h.borrow.for : null;
   if (!A || ADOPT?.host !== hid) return;
-  const items = A.src.flatMap(x => (x.queues || []).filter(q => q.project && ADOPT.sel[regId(x, q)] && !(only && !only.includes(q.project))).map(q => regItem(x, q)));
+  const items = A.src.flatMap(x => (x.queues || []).filter(q => q.project && ADOPT.sel[regId(x, q)] && !(only && !only.includes(q.project)) && projAllowsHost(q.project, hid)).map(q => regItem(x, q)));
   if (!items.length) return;
   ADOPT.busy = true; ADOPT.err = null; render(false);
   try { await regPost("move", {to: hid, items}); ADOPT = null; return collectNow(true); }
   catch (e) { ADOPT.busy = false; ADOPT.err = e.message || String(e); }
   render(false);
 }
-// 「给项目用」（主机页，#173）：这台在用的自用主机（不是直接借来的组内服务器）还没有任何登记时，选一个自己有权操作的项目，
-// 经 POST /host/assign → records.tell(project, "host", …) 通知该项目的实验会话去 labmon worker add，不改登记、不替会话挑清单。
-// 同时看 h.status.queues 与 D.regs：普通用户的 D.regs 只含自己的项目，用 h.status.queues 避免把已有别人登记的主机误判为空。
-// 单项目用短确认浮窗（popConfirm）；多项目用右侧抽屉（#/host/<id>/assign，窄屏底部升起，底部固定操作栏，AGENTS.md「页面二级操作」）。
-let AMSG = null, APICK = null;                            // AMSG：{host, msg}（一分钟后收起）；APICK：{host, to, busy, err}（抽屉内选择状态）
-function assignSrc(h) {
-  if (h.ephemeral || h.pool_exclusive || isOtherMemberAuto(h) || !LIVE || !canUseHost(h.id) || (h.borrow && !h.borrow.swap) || !h.status) return null;
-  if ((h.status.queues || []).length) return null;
-  const me = (D.regs || []).find(x => x.host === h.id);
-  if (me && (me.state !== "active" || me.stale || (me.queues || []).length)) return null;
-  const ps = (D.projects || []).filter(p => canWrite(p.id));
-  return ps.length ? {h, ps} : null;
+/* 项目级「可用算力」配置（#357，位于「主机与队列」上半区）：
+   - 切换「不限」/「指定范围」；指定范围时勾选静态自用/外部主机与共有算力池 pool:<id>（自动跟随池扩缩容/换机/撤离）；
+   - 下方只读展示由 borrow_for 实时派生的借用中主机（含到期时刻与跳转组内页链接），绝不写入 compute；
+   - 已归还/下线主机或已移除算力池放入 stale 温和提示并支持一键清理；保存经 POST /project/compute 写 meta.json 并经 records.tell 通知实验会话。 */
+let CSE = Object.create(null), CSMSG = null;              // CSE[pid]：{baseMode, baseSel, mode, sel, busy, err}；CSMSG：{pid, msg}
+const csNormPool = s => {
+  if (s !== "pool") return s;
+  const ps = D.pool?.pools || [];
+  return ps.length === 1 ? `pool:${ps[0].id}` : "pool:pool";
+};
+function csBase(p) {
+  const c = p.compute;
+  const mode = c?.restricted ? "pick" : "all";
+  const sel = new Set(c?.restricted ? (c.configured || []).map(csNormPool) : []);
+  return {mode, sel};
 }
-function assignCard(h) {
-  const A = assignSrc(h);
-  if (!A) return "";
-  const ps = A.ps, hn = esc(hostShort(h)), msg = AMSG?.host === h.id ? `<div class="rn-state">${esc(AMSG.msg)}</div>` : "";
-  let ctl;
-  if (ps.length > 1) {
-    ctl = `<button class="btn mini-btn pri" id="assign-${esc(h.id)}" data-drw="${esc(DH.assign(h.id))}" ${tip("打开抽屉选择项目，通知它的实验会话使用这台主机")}>给项目用</button>`;
+const csSetEq = (a, b) => a.size === b.size && [...a].every(x => b.has(x));
+const csDirty = E => !!E && (E.mode !== E.baseMode || (E.mode === "pick" && !csSetEq(E.sel, E.baseSel)));
+function csCur(p) {
+  const E = CSE[p.id];
+  if (E && !E.busy && !E.err && !csDirty(E)) delete CSE[p.id];
+  return CSE[p.id] || null;
+}
+function csEdit(p) {
+  if (!CSE[p.id]) {
+    const b = csBase(p);
+    CSE[p.id] = {baseMode: b.mode, baseSel: new Set(b.sel), mode: b.mode, sel: new Set(b.sel), busy: false, err: null};
+  }
+  return CSE[p.id];
+}
+function csStaticOpts() {
+  return (D.hosts || []).filter(h => !h.ephemeral && !h.pool_exclusive && !(h.borrow && !h.borrow.swap) && !isOtherMemberAuto(h) && (!LIVE || canUseHost(h.id)));
+}
+function csPoolOpts() {
+  return (D.pool?.pools || []).filter(pl => !LIVE || canUseHost(pl.host_id || `pool:${pl.id}`));
+}
+function csBorrowed(p) {
+  const ids = new Set(p.compute?.borrowed_hosts || []);
+  const out = [];
+  for (const h of D.hosts || []) {
+    if (!h.borrow || h.borrow.swap) continue;
+    const hit = ids.has(h.id) || (!h.borrow.for?.length || h.borrow.for.includes(p.id));
+    if (hit) out.push(h);
+  }
+  return out;
+}
+function projComputeSec(p) {
+  const write = canWrite(p.id), dis = write ? "" : " disabled";
+  const E = csCur(p), b = csBase(p);
+  const mode = E ? E.mode : b.mode, sel = E ? E.sel : b.sel, dirty = csDirty(E);
+  const statics = csStaticOpts(), pools = csPoolOpts(), borrowed = csBorrowed(p);
+  const knownKeys = new Set([...statics.map(h => h.id), ...pools.map(pl => `pool:${pl.id}`)]);
+  const regHosts = new Set((D.regs || []).filter(x => (x.queues || []).some(q => q.project === p.id)).map(x => x.host));
+  const stale = mode === "pick" ? [...sel].filter(k => !knownKeys.has(k)) : [];
+  const badge = mode === "all" ? `<span class="badge b-ok">不限</span>`
+    : `<span class="badge b-acc">指定 ${sel.size - stale.length} 项</span>`;
+  const help = "控制本项目允许使用的主机与共有算力池：\n• 不限：继承账号全部可用主机、共有算力池与命中本项目的借用机\n• 指定范围：仅允许勾选的静态主机与共有算力池（pool:<id> 实时展开，自动跟随扩缩容/换机/撤离），未在范围内的排任务、换主机与负载均衡推荐会被拒绝\n• 临时借用机按借用约定自动关联，归还后自动移除，不写入配置";
+  const da = `data-p="${esc(p.id)}"`;
+  const modeBar = write
+    ? `<div class="cs-mode" role="radiogroup" aria-label="可用算力模式">`
+      + `<label class="${mode === "all" ? "on" : ""}"><input type="radio" name="csmode-${esc(p.id)}" value="all" data-csmode ${da}${mode === "all" ? " checked" : ""}${E?.busy ? " disabled" : ""}>不限</label>`
+      + `<label class="${mode === "pick" ? "on" : ""}"><input type="radio" name="csmode-${esc(p.id)}" value="pick" data-csmode ${da}${mode === "pick" ? " checked" : ""}${E?.busy ? " disabled" : ""}>指定范围</label></div>`
+    : "";
+  let pickHtml = "";
+  if (mode === "all") {
+    const sum = [statics.length ? `自用/外部主机 ${statics.length} 台` : "", pools.length ? `共有算力池 ${pools.length} 个` : ""].filter(Boolean).join(" · ") || "当前账号暂无可用静态主机或算力池";
+    pickHtml = `<div class="sm mut">当前继承账号全部可用算力：${esc(sum)}。</div>`;
   } else {
-    const open = popIs("assign", h.id), P = open ? POP : null;
-    const btn = `<button class="btn mini-btn pri" id="assign-${esc(h.id)}" data-assign="open" data-h="${esc(h.id)}" aria-haspopup="dialog" aria-expanded="${open}" ${tip("通知该项目的实验会话使用这台主机")}>给项目用</button>`;
-    const body = !open ? "" : `<div class="rn-note">通知 <b>${esc(ps[0].title || ps[0].id)}</b> 的实验会话使用 <b>${hn}</b>？</div>
-      <div class="sm mut">发送一条消息给该项目的实验会话（下一轮 <code>labmon wait</code> 收到），由会话自行 <code>labmon worker add</code> 登记；看板不改动现有登记。</div>${P.err ? `<div class="rn-err">${esc(P.err)}</div>` : ""}`;
-    const go = `<button class="btn pri" data-assign="go" data-h="${esc(h.id)}" ${P?.busy ? "disabled" : ""}>${P?.busy ? "正在通知…" : "通知实验会话"}</button>`;
-    ctl = popConfirm(btn, open, body, go, true);
+    const hostRows = statics.map(h => {
+      const ck = sel.has(h.id);
+      const tags = [h.standalone ? `<span class="badge b-mute">外部</span>` : "", h.member_auto ? `<span class="badge b-mute">个人</span>` : "",
+        h.pool_id ? `<span class="badge b-mute">开放池</span>` : "", regHosts.has(h.id) ? `<span class="chip">已登记</span>` : ""].filter(Boolean).join(" ");
+      const info = [freeCards(h), leaseText(h), !h.worker_up ? "worker 不在" : ""].filter(Boolean).join(" · ");
+      return `<label class="cs-item${write ? "" : " ro"}"><input type="checkbox" data-csel="${esc(h.id)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
+        + `<b>${esc(hostShort(h))}</b>${tags ? " " + tags : ""}<span class="sp"></span>${info ? `<span class="sm mut nw">${esc(info)}</span>` : ""}</label>`;
+    }).join("");
+    const poolRows = pools.map(pl => {
+      const ref = `pool:${pl.id}`, ck = sel.has(ref), n = (pl.hosts || []).length;
+      const modeTag = pl.exclusive === false ? `<span class="badge b-mute">开放</span>` : `<span class="badge b-acc">独占</span>`;
+      const info = `${n} 台主机 · 空 ${pl.free_gpus ?? 0}/${pl.gpus ?? 0} 卡`;
+      return `<label class="cs-item${write ? "" : " ro"}" ${tip("按逻辑池引用，自动跟随池内扩缩容、换机、drain 与撤离")}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
+        + `<b>${esc(pl.label || pl.id)}</b> <code>${esc(ref)}</code> ${modeTag}<span class="sp"></span><span class="sm mut nw">${esc(info)}</span></label>`;
+    }).join("");
+    pickHtml = (statics.length ? `<div class="cs-grp"><div class="cs-glbl">自用与外部主机</div>${hostRows}</div>` : "")
+      + (pools.length ? `<div class="cs-grp"><div class="cs-glbl">共有算力池（动态展开）</div>${poolRows}</div>` : "")
+      + (!statics.length && !pools.length ? `<div class="sm mut">当前没有可勾选的自用/外部主机或共有算力池。</div>` : "");
+    if (stale.length) {
+      pickHtml += `<div class="cs-stale"><span>已自动忽略失效项（已归还主机或已移除算力池）：${stale.map(x => `<code>${esc(x)}</code>`).join("、")}</span>`
+        + (write ? `<button class="btn mini-btn" data-cs="clear-stale" ${da}${E?.busy ? " disabled" : ""}>清理失效项</button>` : "") + `</div>`;
+    }
   }
-  return `<div class="card assign"><div class="row wrap" style="gap:8px;align-items:center"><b>给项目用</b><span class="sm mut">这台自用主机还没有登记队列，选一个项目通知它的实验会话来登记。</span><span class="sp"></span>${ctl}</div>${msg}</div>`;
+  const borHtml = borrowed.length
+    ? `<div class="cs-bor"><div class="cs-glbl">自动关联的借用主机（只读）</div>${borrowed.map(h => {
+        const b = h.borrow || {};
+        const due = b.until ? `约定 ${ts(b.until)} 还` : h.lease_end ? `租期到 ${ts(h.lease_end)}` : "未约归还时刻";
+        const link = LIVE && srvById(h.id) ? `<a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">组内详情</a>`
+          : LIVE && ME?.admin ? `<a href="#/fleet">组内服务器</a>` : "";
+        return `<div class="cs-brow"><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(hostShort(h))}</b></a>`
+          + `<span class="badge b-acc" ${tip("借用主机由 borrow_for 实时关联，归还后自动消失，不写入项目配置")}>自动关联</span>`
+          + `<span class="sm mut">借 ${esc(b.holder || "?")} · ${esc(due)}</span><span class="sp"></span>${link}</div>`;
+      }).join("")}</div>`
+    : `<div class="cs-bor"><div class="sm mut">当前没有自动关联的借用主机（借给本项目或未限定项目的借用机将自动出现在此，归还即消）。</div></div>`;
+  const msgHtml = CSMSG?.pid === p.id ? `<div class="rn-state">${esc(CSMSG.msg)}</div>` : "";
+  const saveHtml = write && (dirty || E?.err)
+    ? `<div class="cs-save"><span class="sm mut">${mode === "all" ? "将切回「不限」" : `将保存 ${sel.size - stale.length} 项可用算力${stale.length ? `（含 ${stale.length} 项未清理失效项）` : ""}`}</span><span class="sp"></span>`
+      + `<button class="btn" data-cs="reset" ${da}${E?.busy ? " disabled" : ""}>撤销</button>`
+      + `<button class="btn pri" data-cs="save" ${da}${E?.busy ? " disabled" : ""}>${E?.busy ? "正在保存…" : "保存可用算力"}</button>`
+      + (E?.err ? `<div class="rn-err" style="flex-basis:100%">${esc(E.err)}</div>` : "") + `</div>`
+    : "";
+  return `<div class="cs-box" id="csbox-${esc(p.id)}"><div class="cs-hd"><b>可用算力</b>${badge}<span class="ii" ${tip(help)}>ⓘ</span></div>${msgHtml}${modeBar}${pickHtml}${borHtml}${saveHtml}</div>`;
 }
-function assignDrawer(id) {
-  const h = D.hosts.find(e => e.id === id), A = h && assignSrc(h), hn = h ? hostShort(h) : id;
-  if (!A) return dHead(`<span class="fav">${icon("server")}</span>`, `给项目用 · ${esc(hn)}`, "这台主机现在不能通知给项目用")
-    + `<div class="db"><div class="card empty">这台主机已有登记、不是自用主机，或没有可操作的项目。</div></div>`;
-  const ps = A.ps;
-  if (APICK?.host !== id || !ps.some(p => p.id === APICK.to)) APICK = {host: id, to: ps[0].id, busy: false, err: null};
-  const S = APICK;
-  const briefOf = p => {
-    const run = D.hosts.flatMap(e => jobsOf(e)).filter(j => j.project === p.id).length;
-    const sp = D.sched?.projects?.find(o => o.id === p.id);
-    const q = sp ? (sp.queued || 0) : D.hosts.flatMap(e => e.status?.waiting || []).filter(w => w.project === p.id && w.name).length;
-    return [run ? `运行 ${run}` : "", q ? `排队 ${q}` : ""].filter(Boolean).join(" · ") || (p.no_work_since ? NO_WORK : "空闲");
-  };
-  const rows = ps.map(p => `<label class="rg-to"><input type="radio" name="assignto" data-assignto="${esc(p.id)}"${S.to === p.id ? " checked" : ""}${S.busy ? " disabled" : ""}>`
-    + `<span class="dot" style="background:${color(p.id)}"></span><b>${esc(p.title || p.id)}</b>${p.title && p.title !== p.id ? `<span class="sm mut">${esc(p.id)}</span>` : ""}`
-    + `<span class="sp"></span><span class="sm mut nw">${esc(briefOf(p))}</span></label>`).join("");
-  const foot = `<div class="rn"><button class="btn pri" data-assign="dgo" data-h="${esc(id)}" ${S.busy ? "disabled" : ""}>${S.busy ? "正在通知…" : "通知实验会话"}</button>
-    <button class="btn" data-dclose ${S.busy ? "disabled" : ""}>取消</button></div>${S.err ? `<div class="rn-err">${esc(S.err)}</div>` : ""}`;
-  return dHead(`<span class="fav">${icon("server")}</span>`, `给项目用 · ${esc(hn)}`, "通知选定项目的实验会话来登记清单（不改动现有登记）")
-    + `<div class="db">${dSec("选择项目", `<div class="rg-tos">${rows}</div>`, `<span class="sm mut">下一轮 labmon wait 收到</span>`)}</div>`
-    + `<footer class="dft">${foot}</footer>`;
-}
-async function assignAct(act, d) {
-  const h = D.hosts.find(e => e.id === d.h), A = h && assignSrc(h);
-  if (!A) return;
-  if (act === "open") {
-    popToggle("assign", h.id, {to: A.ps[0].id, route: location.hash, trigger: "assign-" + h.id});
-    return render(false);
-  }
-  const drw = act === "dgo";
-  if (!drw && (act !== "go" || !popIs("assign", h.id) || POP.busy)) return;
-  if (drw && (APICK?.host !== h.id || APICK.busy)) return;
-  const S = drw ? APICK : POP;
-  if (!A.ps.some(p => p.id === S.to)) { S.err = "选一个有权操作的项目"; return render(false); }
-  S.busy = true; S.err = null; render(false);
-  try {
-    const r = await postJSON("host/assign", {host: h.id, project: S.to});
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-    const cur = AMSG = {host: h.id, msg: j.msg || "已通知实验会话"};
-    setTimeout(() => { if (AMSG === cur) { AMSG = null; render(false); } }, 60000);
-    if (drw) { if (APICK === S) { APICK = null; closeDrw(); } }
-    else if (POP === S) { FFOCUS = S.trigger; popClose(); }
-  } catch (e) { if ((drw ? APICK : POP) === S) { S.busy = false; S.err = e.message || String(e); } }
+function csInput(t) {
+  const pid = t.dataset.p, p = D.projects.find(x => x.id === pid);
+  if (!p || !canWrite(pid)) return;
+  const E = csEdit(p);
+  if (E.busy) return;
+  E.err = null;
+  if (t.checked) E.sel.add(t.dataset.csel);
+  else E.sel.delete(t.dataset.csel);
   render(false);
 }
-// 「主机与队列」：这个项目的清单登记在哪几台（在用的在前），每台一行（.rg：左边名字与按状态分色的条、右边「换到其他主机」「不用这台」，照 .strip 的两列网格排，按钮不随名字长短折行）；
-// 逐条清单折在「展开 N 条」里只读，项目页收起的（跑完久了没动）不列。monitor.toml 列着、哪台都没登记的车道单列“只显示”；车道所在主机这轮登记没读到（regs 里没有这台，或 queues 为空值）的不算没登记
+async function csAct(act, pid) {
+  const p = D.projects.find(x => x.id === pid);
+  if (!p || !canWrite(pid)) return;
+  if (act === "reset") { delete CSE[pid]; return render(false); }
+  const E = csEdit(p);
+  if (E.busy) return;
+  E.err = null;
+  if (act.startsWith("mode:")) {
+    E.mode = act.slice(5) === "pick" ? "pick" : "all";
+    return render(false);
+  }
+  if (act === "clear-stale") {
+    const known = new Set([...csStaticOpts().map(h => h.id), ...csPoolOpts().map(pl => `pool:${pl.id}`)]);
+    for (const k of [...E.sel]) if (!known.has(k)) E.sel.delete(k);
+    return render(false);
+  }
+  if (act === "save") {
+    const payload = E.mode === "all" ? null : [...E.sel];
+    E.busy = true; render(false);
+    try {
+      const r = await postJSON("project/compute", {project: pid, compute: payload});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      delete CSE[pid];
+      if (j.compute) p.compute = j.compute;
+      const cur = CSMSG = {pid, msg: j.msg || "已更新可用算力范围"};
+      setTimeout(() => { if (CSMSG === cur) { CSMSG = null; render(false); } }, 60000);
+      return collectNow(true);
+    } catch (e) { if (CSE[pid] === E) { E.busy = false; E.err = e.message || String(e); } }
+  }
+  render(false);
+}
+// 「主机与队列」：上半区「可用算力」（项目级三层动态范围配置，#357），下半区「已登记清单」（这个项目的清单登记在哪几台，在用的在前，每台一行 .rg，逐条清单折在「展开 N 条」里只读）。
+// monitor.toml 列着、哪台都没登记的车道单列“只显示”；车道所在主机这轮登记没读到（regs 里没有这台，或 queues 为空值）的不算没登记
 function projRegSec(p) {
-  const R = D.regs, note = `<span class="sm mut">worker 照这些清单放行（labmon worker add / rm）</span>`;
-  if (!R) return dSec("主机与队列", `<div class="empty">还没有登记数据：看板服务下一轮采集后再看。</div>`, note);
+  const R = D.regs, note = `<span class="sm mut">先定可用算力范围，再由实验会话登记清单（labmon host list --project ${esc(p.id)}）</span>`;
+  const top = projComputeSec(p);
+  if (!R) return dSec("主机与队列", top + `<div class="cs-subh"><b>已登记清单</b></div><div class="empty">还没有登记数据：看板服务下一轮采集后再看。</div>`, note);
   const grp = R.map(x => ({x, qs: (x.queues || []).filter(q => q.project === p.id)})).filter(g => g.qs.length);
   const known = l => R.some(x => x.host === l.host && x.queues), reg = l => R.some(x => x.host === l.host && (x.queues || []).some(q => sameQ(l, q.root, q.jobs)));
   const only = (p.lanes || []).filter(l => known(l) && !reg(l)), unk = (p.lanes || []).filter(l => !known(l));
@@ -287,8 +373,8 @@ function projRegSec(p) {
   const lrow = l => `<div class="rg-row"><span class="ln">${esc(l.label)}</span><span class="rq"><code>${esc(nrm(l.root))}/<b>${esc(l.queue)}</b></code></span><span class="sm mut">${esc(hn(l.host))}</span></div>`;
   if (only.length) s += `<details class="dfold rg-more"><summary class="sm" ${tip("项目页照 monitor.toml 的 [[queues]] 显示这几条车道，但哪台主机的 worker 都没收它们：不会放行")}>只显示（monitor.toml 列着、没登记）${only.length} 条</summary>${only.map(lrow).join("")}</details>`;
   if (unk.length) s += `<div class="sm mut" style="margin-top:6px" ${tip(unk.map(l => `${hn(l.host)} ${l.label}`).join("\n"))}>另有 ${unk.length} 条车道所在主机的登记读不到（已归还、又没有与它共用 worker 目录的在用主机）。</div>`;
-  s += `<div class="sm mut" style="margin-top:8px">放哪条清单到哪台由实验会话定：要加一台主机，在会话里 <code>labmon worker add &lt;主机&gt; ROOT JOBS --project ${esc(p.id)}</code>。</div>`;
-  return dSec("主机与队列", regMsg() + legend + s, note);
+  s += `<div class="sm mut" style="margin-top:8px">放哪条清单到哪台由实验会话定：先在会话里 <code>labmon host list --project ${esc(p.id)}</code>，再 <code>labmon worker add &lt;主机&gt; ROOT JOBS --project ${esc(p.id)}</code>（共有算力池填 <code>pool:&lt;id&gt;</code>）。</div>`;
+  return dSec("主机与队列", top + `<div class="cs-subh"><b>已登记清单</b><span class="sm mut">worker 照这些清单放行</span></div>` + regMsg() + legend + s, note);
 }
 // 「调度」：这一个项目的已用 / 应得条（与调度卡同一个 shareBar）、权重、优先、暂停（按钮与调度卡同一套：schedW、schedFlag，POST /sched/…）；优先、暂停照调度卡写范围（所有主机，或只在哪几台），悬停写到期与撤销命令
 const flagCell = (k, x, on) => x[k] ? `<span ${tip(flagTip(k, x))}>${on}${esc(flagText(k, x))}</span>` : `<span class="mut">没有</span>`;
