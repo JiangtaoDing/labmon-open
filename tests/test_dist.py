@@ -64,7 +64,7 @@ class ClientDistTest(unittest.TestCase):
         no_git_env(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.package = self.repo / "labmon"
@@ -367,11 +367,184 @@ class ClientDistTest(unittest.TestCase):
             (claude / "lab-experiments").unlink()
             claude.rmdir()
             claude.write_text("")
-            with patch.object(dist, "_agent_entries", lambda: [claude / "lab-experiments"]):
+            with patch.object(dist, "_skill_entries", lambda: [claude / "lab-experiments"]):
                 notes = dist._link_skill(entry.parent / "x")
             self.assertEqual(entry.parent / "x", entry.readlink())
             self.assertEqual(1, len(notes))
             self.assertIn(f"{claude / 'lab-experiments'} 建不了", notes[0])
+
+    def test_multi_client_skill_status_broken_autofix_and_force_overwrite(self):
+        """#335：无本地仓库用户客户端——多客户端（含 ~/.gemini/config/skills）检测、断链自动修复、旧副本告警与 --force-skill / skill sync --force 一键覆盖。"""
+        from labmon import __main__ as M
+
+        home, data = self.root / "no-repo-home", self.root / "no-repo-data"
+        (home / ".claude").mkdir(parents=True)
+        (home / ".agents").mkdir(parents=True)
+        (home / ".gemini").mkdir(parents=True)
+
+        c = "a" * 40
+        venv = data / "labmon/versions" / c
+        pkg = venv / "lib/python3.11/site-packages/labmon"
+        (pkg / "skills/lab-experiments").mkdir(parents=True)
+        (pkg / "_build.py").write_text(f'COMMIT = "{c}"\n')
+        (pkg / "skills/lab-experiments/SKILL.md").write_text(SKILL_MD)
+        (venv / "bin").mkdir()
+        (venv / "bin/labmon").touch()
+        fixed_bin = data / "labmon/bin/labmon"
+        fixed_bin.parent.mkdir(parents=True)
+        fixed_bin.symlink_to(venv / "bin/labmon")
+        entry = data / "labmon/skills/lab-experiments"
+
+        # 构造各种异常状态：
+        # 1) claude 缺失
+        # 2) agents 是断链（指向已清理的旧版本目录）
+        agents = home / ".agents/skills/lab-experiments"
+        agents.parent.mkdir(parents=True)
+        agents.symlink_to(self.root / "deleted-old-version/skills/lab-experiments")
+        # 3) gemini 是旧静态副本目录
+        gemini = home / ".gemini/config/skills/lab-experiments"
+        gemini.mkdir(parents=True)
+        (gemini / "SKILL.md").write_text("# 旧静态副本\n")
+
+        with patch.dict(os.environ, {"HOME": str(home), "XDG_DATA_HOME": str(data)}), patch.object(dist, "HERE", pkg):
+            st0 = dist.skill_status()
+            self.assertFalse(st0["ok"])
+            self.assertEqual(st0["fixed"]["status"], "missing")
+            by_path = {x["path"]: x["status"] for x in st0["entries"]}
+            self.assertEqual(by_path[str(home / ".claude/skills/lab-experiments")], "missing")
+            self.assertEqual(by_path[str(agents)], "broken")
+            self.assertEqual(by_path[str(gemini)], "stale_copy")
+            hint0 = dist.skill_problem_hint(st0)
+            self.assertIsNotNone(hint0)
+            self.assertIn("--force-skill", hint0)
+
+            # 默认 ensure_skill：自动补建 claude、自动修复 agents 断链；gemini 旧副本不覆盖并输出醒目告警
+            notes = dist.ensure_skill()
+            self.assertEqual(entry, (home / ".claude/skills/lab-experiments").readlink())
+            self.assertEqual(entry, agents.readlink())
+            self.assertTrue(any("已自动修复断链" in n and str(agents) in n for n in notes))
+            self.assertTrue(any("告警" in n and str(gemini) in n and "--force-skill" in n for n in notes))
+            self.assertFalse(gemini.is_symlink())
+
+            st1 = dist.skill_status()
+            self.assertFalse(st1["ok"])
+            self.assertEqual(st1["fixed"]["status"], "ok")
+            by_path1 = {x["path"]: x["status"] for x in st1["entries"]}
+            self.assertEqual(by_path1[str(home / ".claude/skills/lab-experiments")], "ok")
+            self.assertEqual(by_path1[str(agents)], "ok")
+            self.assertEqual(by_path1[str(gemini)], "stale_copy")
+
+            # labmon skill sync --force：一键覆盖旧静态副本指向当前固定入口
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = M.main(["skill", "sync", "--force"])
+            self.assertEqual(rc, 0)
+            self.assertIn("已强制覆盖", buf.getvalue())
+            self.assertTrue(gemini.is_symlink())
+            self.assertEqual(entry, gemini.readlink())
+            self.assertEqual(SKILL_MD, (gemini / "SKILL.md").read_text())
+
+            st2 = dist.skill_status()
+            self.assertTrue(st2["ok"])
+            self.assertIsNone(dist.skill_problem_hint(st2))
+
+            # 固定入口目标缺少 SKILL.md 时体检为 no_skill
+            empty_dir = self.root / "empty-skill"
+            empty_dir.mkdir()
+            entry.unlink()
+            entry.symlink_to(empty_dir)
+            st3 = dist.skill_status()
+            self.assertEqual(st3["fixed"]["status"], "no_skill")
+
+    def test_update_prints_skill_status_and_force_skill_flag(self):
+        """#335：labmon update 结尾显式打印各客户端 skill 入口体检结果，并支持 --force-skill。"""
+        from labmon import __main__ as M, client
+
+        home, data = self.root / "upd-home", self.root / "upd-data"
+        (home / ".gemini").mkdir(parents=True)
+        gemini = home / ".gemini/config/skills/lab-experiments"
+        gemini.mkdir(parents=True)
+        (gemini / "SKILL.md").write_text("# 旧副本\n")
+
+        c = "c" * 40
+        venv = data / "labmon/versions" / c
+        pkg = venv / "lib/python3.11/site-packages/labmon"
+        (pkg / "skills/lab-experiments").mkdir(parents=True)
+        (pkg / "_build.py").write_text(f'COMMIT = "{c}"\n')
+        (pkg / "skills/lab-experiments/SKILL.md").write_text(SKILL_MD)
+        (venv / "bin").mkdir()
+        (venv / "bin/labmon").touch()
+        fixed_bin = data / "labmon/bin/labmon"
+        fixed_bin.parent.mkdir(parents=True)
+        fixed_bin.symlink_to(venv / "bin/labmon")
+        entry = data / "labmon/skills/lab-experiments"
+
+        with patch.dict(os.environ, {"HOME": str(home), "XDG_DATA_HOME": str(data)}), \
+                patch.object(dist, "HERE", pkg), \
+                patch.object(client, "install_update", return_value=(c, None)):
+            buf1 = io.StringIO()
+            with patch("sys.stdout", buf1):
+                rc1 = M.main(["update"])
+            self.assertEqual(rc1, 0)
+            out1 = buf1.getvalue()
+            self.assertIn("skill 固定入口", out1)
+            self.assertIn(str(gemini), out1)
+            self.assertIn("旧副本/外部软链", out1)
+            self.assertIn("--force-skill", out1)
+
+            buf2 = io.StringIO()
+            with patch("sys.stdout", buf2):
+                rc2 = M.main(["update", "--force-skill"])
+            self.assertEqual(rc2, 0)
+            out2 = buf2.getvalue()
+            self.assertIn("已强制覆盖", out2)
+            self.assertIn("[正常]", out2)
+            self.assertTrue(gemini.is_symlink())
+            self.assertEqual(entry, gemini.readlink())
+
+    def test_skill_diff_commits_and_drift_hint(self):
+        """#335：服务端按 commit 比对 skill 变更（复用 skill_changes），客户端 stale_hint / wait 给出防刷屏提醒。"""
+        from labmon import __main__ as M, client
+
+        # 仅改普通文件：skill_diff_commits 返回空
+        (self.package / "unrelated.txt").write_text("无 skill 改动\n")
+        c_no_skill = self.save("无 skill 改动")
+        self.assertEqual([], dist.skill_diff_commits(self.commit, c_no_skill))
+
+        # 改 SKILL.md 某一节：精确返回该节
+        (self.skill / "SKILL.md").write_text(SKILL_MD.replace("挂 wait。", "挂 wait 并重读。"))
+        c_skill = self.save("更新 skill 跑和盯")
+        changes = dist.skill_diff_commits(self.commit, c_skill)
+        self.assertEqual(["SKILL.md「跑和盯」"], changes)
+
+        # stale_hint 在有 skill_changes 时点出变更并提醒重读 SKILL.md
+        with patch.object(dist, "installed", return_value=True), patch.object(dist, "version", return_value=self.commit):
+            hint = client.stale_hint(c_skill, changes)
+            self.assertIsNotNone(hint)
+            self.assertIn("SKILL.md「跑和盯」", hint)
+            self.assertIn("labmon update", hint)
+            self.assertIn("SKILL.md", hint)
+
+        # wait 在未能自动更新但收到 skill_changes 时防刷屏（同一 commit 仅提醒一次）
+        cfg = self.root / "m.toml"
+        cfg.write_text('id = "demo"\ninterval = 60\n')
+        calls = [
+            {"watch": None, "new": {}, "jobs": [], "done": False, "commit": c_skill, "client_status": "outdated", "skill_changes": changes},
+            {"watch": None, "new": {}, "jobs": [], "done": False, "commit": c_skill, "client_status": "outdated", "skill_changes": changes},
+            {"watch": None, "new": {"a": "测试告警"}, "jobs": [], "done": False, "commit": c_skill, "client_status": "outdated", "skill_changes": changes},
+        ]
+        err = io.StringIO()
+        out = io.StringIO()
+        with patch.object(M, "_sync", return_value={"act": "ok"}), \
+                patch.object(client, "call", side_effect=calls), \
+                patch.object(dist, "installed", return_value=False), \
+                patch.object(dist, "version", return_value=self.commit), \
+                patch.object(dist, "skill_problem_hint", return_value=None), \
+                patch.object(M, "GAP", 0), \
+                patch("sys.stderr", err), patch("sys.stdout", out):
+            rc = M.cmd_wait(str(cfg))
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.getvalue().count("含 skill 变更"), 1)
 
     def test_install_address_and_secret(self):
         for base in ("https://user@example.com/", "https://example.com/a/../b", "https://example.com/?a=b",

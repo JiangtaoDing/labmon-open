@@ -956,9 +956,18 @@ class Handler(BaseHTTPRequestHandler):
             token["client_status"] = ("inactive" if seen and now - seen > U.CLIENT_RECENT_S else
                                       DI.client_status(token.get("client_commit"), DP.RUNNING["commit"], self.board.min_client_commit))
 
+    def _client_skill_changes(self, running: str | None) -> list[str]:
+        cli = self.headers.get(CLIENT_HEADER)
+        if not cli or not running or cli == running:
+            return []
+        st = DI.client_status(cli, running, self.board.min_client_commit)
+        return DI.skill_diff_commits(cli, running) if st in ("outdated", "below_minimum") else []
+
     def _me(self, who: U.Ident) -> dict:
         """GET /api/me 与页面上的 ME：users.me 加上在跑的代码是哪个提交、何时启动（deploy.RUNNING；部署脚本等它换成新提交，#164）。"""
         out = U.me(who, self.entry) | {"commit": DP.RUNNING["commit"], "started": DP.RUNNING["started"]}
+        if changes := self._client_skill_changes(DP.RUNNING["commit"]):
+            out["skill_changes"] = changes
         person, perr = U.person_of(who.name)
         out["fleet_person"] = person                   # 本人绑定的组内人员名（#19、#211）；错误详情含冲突账号名，仅给管理员
         if out["admin"]:
@@ -1538,12 +1547,16 @@ class Handler(BaseHTTPRequestHandler):
             except WT.Busy as x:
                 return 503, {"error": str(x)}
             running = DP.RUNNING["commit"]
-            status = DI.client_status(self.headers.get(CLIENT_HEADER), running, self.board.min_client_commit)
-            return 200, {**r, "commit": running, "client_status": status}
+            cli = self.headers.get(CLIENT_HEADER)
+            status = DI.client_status(cli, running, self.board.min_client_commit)
+            extra_skill = {"skill_changes": changes} if (status in ("outdated", "below_minimum") and (changes := DI.skill_diff_commits(cli, running))) else {}
+            return 200, {**r, "commit": running, "client_status": status, **extra_skill}
         m = re.fullmatch(r"project/([^/]+)/check", act)
         if m:
             may = None if who.role == "admin" else lambda hid: U.may_host(who, hid)
-            return 200, {**A.check(unquote(m[1]), s("text"), may, probe=bool(body.get("probe"))), "commit": DP.RUNNING["commit"]}   # 在跑的提交：命令行与自己的不同时提示 labmon update（#167）
+            running = DP.RUNNING["commit"]
+            extra_skill = {"skill_changes": changes} if (changes := self._client_skill_changes(running)) else {}
+            return 200, {**A.check(unquote(m[1]), s("text"), may, probe=bool(body.get("probe"))), "commit": running, **extra_skill}   # 在跑的提交：命令行与自己的不同时提示 labmon update（#167）
         if act.startswith("worker/"):
             sub = act[len("worker/"):]
             args = _worker_args(sub, body)

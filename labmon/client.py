@@ -369,10 +369,21 @@ def login(name: str | None = None, admin: bool = False) -> int:
     return 2
 
 
-def stale_hint(server_commit: str | None) -> str | None:
-    """看板在跑的提交与这份命令行不同时的那句（labmon login、labmon check 打）：看板发的 wheel 装的叫它 labmon update；仓库里直接跑的不提示（维护者自己拉代码）。"""
+def stale_hint(server_commit: str | None, skill_changes: list[str] | None = None) -> str | None:
+    """看板在跑的提交与这份命令行不同时的那句（labmon login、labmon check、labmon wait 共用）：
+    看板发的 wheel 装的叫它 labmon update；含 skill 变更时点出变更节并提醒重读 SKILL.md（仓库直跑模式仅在有 skill 变更时提示）。"""
     mine = dist.version()
-    if not server_commit or not dist.installed() or server_commit == mine:
+    if not server_commit or server_commit == mine:
+        return None
+    changes = [c for c in (skill_changes or []) if isinstance(c, str) and c]
+    if changes:
+        shown = dist.skill_changes_text(changes)
+        if dist.installed():
+            return (f"看板已更新到 {dist.short(server_commit)}，这份命令行是 {dist.short(mine)}"
+                    f"（含 skill 变更：{shown}）：跑 labmon update 更新并重读 {dist.skill_entry()}/SKILL.md")
+        return (f"看板已更新到 {dist.short(server_commit)}，本地版本是 {dist.short(mine)}"
+                f"（含 skill 变更：{shown}）：请更新代码并重读 SKILL.md")
+    if not dist.installed():
         return None
     return f"看板已更新到 {dist.short(server_commit)}，这份命令行是 {dist.short(mine)}：跑 labmon update 换成同一版本"
 
@@ -412,7 +423,7 @@ def _download_wheel() -> tuple[str, bytes, str]:
     raise Unreachable("取不到客户端（试过 " + "；".join(why) + "）" + ca_hint(why))
 
 
-def install_update(expected: str | None = None, auto: bool = False) -> tuple[str, dist.Installed | None]:
+def install_update(expected: str | None = None, auto: bool = False, *, force_skill: bool = False) -> tuple[str, dist.Installed | None]:
     """从看板安装更新包。自动更新时下载必须与刚收到的主看板响应同一版本。已是这一版时回 None（labmon update、wait 共用）。
     auto（wait 的自动更新）：这一版最近装不上、还没到再试的时候（dist.failed_wait），不下载、抛 Unavailable（#18）。装不上记下、装成清掉。"""
     if auto and (why := dist.failed_wait(expected)):
@@ -426,7 +437,7 @@ def install_update(expected: str | None = None, auto: bool = False) -> tuple[str
         wheel_path = Path(d) / name
         wheel_path.write_bytes(data)
         try:
-            got = dist.install_wheel(wheel_path, commit)
+            got = dist.install_wheel(wheel_path, commit, force_skill=force_skill)
         except (OSError, subprocess.SubprocessError, dist.Unavailable) as e:
             dist.note_failure(commit, e)
             raise
@@ -434,13 +445,13 @@ def install_update(expected: str | None = None, auto: bool = False) -> tuple[str
     return commit, got
 
 
-def update() -> int:
-    """从看板取更新包。只在新版本安装成功后切换命令。"""
+def update(*, force_skill: bool = False) -> int:
+    """从看板取更新包。只在新版本安装成功后切换命令，并在结尾显式打印各客户端 skill 入口体检结果。"""
     if not dist.installed():
         print("[labmon] 请先在看板的「我的账号 → 命令行」下载安装脚本。仓库里的版本用 git 更新。", file=sys.stderr)
         return 3
     try:
-        commit, got = install_update()
+        commit, got = install_update(force_skill=force_skill)
     except Unreachable as e:
         print(f"[labmon] {e}", file=sys.stderr)
         return 2
@@ -452,8 +463,10 @@ def update() -> int:
         return 3
     if got is None:
         print(f"[labmon] 已是看板的版本（{dist.short(commit)}）")
-        for note in dist.ensure_skill():               # 旧版本换过来的那次没建 skill 入口：补上
+        for note in dist.ensure_skill(force=force_skill):       # 补齐缺失/修断链；--force-skill 一键覆盖旧副本
             print(f"[labmon] {note}")
+        for line in dist.skill_status_lines():
+            print(f"[labmon] {line}")
         return 0
     print(f"[labmon] 已安装看板的版本 {dist.short(commit)}")
     for note in got.notes:
@@ -463,6 +476,8 @@ def update() -> int:
         print(f"[labmon] {dist.skill_note(changes, dist.version(), commit, '在跑的会话请先重挂 labmon wait')}")
     if not got.path_entry.is_symlink() or got.path_entry.readlink() != got.fixed:
         print(f"[labmon] 请使用 {got.fixed}，{got.path_entry} 仍指向原来的安装")
+    for line in dist.skill_status_lines():
+        print(f"[labmon] {line}")
     return 0
 
 

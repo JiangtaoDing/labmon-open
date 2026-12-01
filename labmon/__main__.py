@@ -589,10 +589,12 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
             return 1
     else:
         print(f"[labmon] 等告警：每轮先同步一次 {cfg_path}，再问看板 {b['id']} 有没有告警（看板那边最多挂 {HOLD_MAX}s）", flush=True)
+    if prob := dist.skill_problem_hint():
+        print(f"[labmon] {prob}", file=sys.stderr, flush=True)
     first, synced, watch = not saved, bool(saved), saved.get("watch")
     wid = None if jobs else (saved.get("wid") if isinstance(saved.get("wid"), str) and saved.get("wid") else uuid.uuid4().hex[:16])
     rid, down, back, sess, told = uuid.uuid4().hex, None, 1.0, client.session_id(), False
-    retry_commit, retry_at, hinted = None, 0.0, False
+    retry_commit, retry_at, hinted, skill_drift_warned = None, 0.0, False, None
     shown_st: dict[str, str | None] = {}
     while True:
         try:
@@ -647,13 +649,22 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
         first = False
         if not new and not done:
             commit = res.get("commit")
+            changes = res.get("skill_changes")
             if res.get("client_status") == "outdated" and isinstance(commit, str) and dist.installed():
                 if commit != retry_commit or time.monotonic() >= retry_at:
                     if err := _wait_update(commit, cfg_path, jobs, watch, wid=wid):
                         print(f"[labmon] 暂时更新不了，继续等待：{err}", file=sys.stderr, flush=True)
                     retry_commit, retry_at = commit, time.monotonic() + WAIT_UPDATE_RETRY_S
+            if changes and isinstance(commit, str) and commit != skill_drift_warned:
+                if hint := client.stale_hint(commit, changes):
+                    skill_drift_warned = commit
+                    print(f"[labmon] {hint}", file=sys.stderr, flush=True)
             time.sleep(GAP)
             continue
+        if (changes := res.get("skill_changes")) and isinstance(res.get("commit"), str) and res["commit"] != skill_drift_warned:
+            if hint := client.stale_hint(res["commit"], changes):
+                skill_drift_warned = res["commit"]
+                print(f"[labmon] {hint}", file=sys.stderr, flush=True)
         if new:
             print(f"[labmon] {fmt_time(time.time())} 新告警 {len(new)} 条", flush=True)
             for k, m in new.items():
@@ -689,9 +700,11 @@ def cmd_check(cfg_path: str, probe: bool = False) -> int:
         print(f"[labmon] 与看板上那份比不了：{e}")
     for m in r.get("after") or []:
         print(m)
-    hint = client.stale_hint(r.get("commit"))
+    hint = client.stale_hint(r.get("commit"), r.get("skill_changes"))
     if hint:
         print(f"[labmon] {hint}")
+    if prob := dist.skill_problem_hint():
+        print(f"[labmon] {prob}")
     return int(r.get("rc") or 0)
 
 
@@ -945,6 +958,32 @@ def cmd_queue(argv: list[str]) -> int:
     return 2
 
 
+def cmd_skill(argv: list[str]) -> int:
+    """labmon skill status|sync：体检或修复固定入口与各客户端的 lab-experiments skill 入口（#335）。"""
+    ap = argparse.ArgumentParser(prog="labmon skill", description="检查或同步各客户端的 lab-experiments skill 入口")
+    sub = ap.add_subparsers(dest="sub", required=True)
+    sub.add_parser("status", help="只读体检固定入口与各客户端 skill 入口状态")
+    sp = sub.add_parser("sync", help="补齐缺失入口并自动修复断链（--force 可一键覆盖旧副本或外部软链）")
+    sp.add_argument("--force", action="store_true", help="一键覆盖旧副本目录或指向其他位置的软链，使其指向当前固定入口")
+    a = ap.parse_args(argv)
+    if a.sub == "status":
+        if not dist.installed():
+            print("[labmon] 当前为源码仓库直跑模式（未走看板 wheel 安装）；以下为各入口现状：")
+        for line in dist.skill_status_lines():
+            print(f"[labmon] {line}")
+        return 0
+    if not dist.installed():
+        print("[labmon] 当前为源码仓库直跑模式，不经固定入口同步；请将客户端 skills 目录软链到仓库的 skills/lab-experiments。", file=sys.stderr)
+        for line in dist.skill_status_lines():
+            print(f"[labmon] {line}")
+        return 3
+    for note in dist.ensure_skill(force=a.force):
+        print(f"[labmon] {note}")
+    for line in dist.skill_status_lines():
+        print(f"[labmon] {line}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     dist.hold_version()                                # 看板装的：这版在用，别的命令更新时不删它（#18）
@@ -977,8 +1016,12 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] and argv[0] in READS:
         return cmd_read(argv)
     if argv[:1] == ["update"]:
-        argparse.ArgumentParser(prog="labmon update", description="从看板下载新版并更新命令行").parse_args(argv[1:])
-        return client.update()
+        up = argparse.ArgumentParser(prog="labmon update", description="从看板下载新版并更新命令行")
+        up.add_argument("--force-skill", action="store_true", help="一键覆盖旧副本或指向其他位置的客户端 skill 入口，使其指向当前固定入口")
+        ua = up.parse_args(argv[1:])
+        return client.update(force_skill=ua.force_skill)
+    if argv[:1] == ["skill"]:
+        return cmd_skill(argv[1:])
     if argv[:1] == ["url"]:
         if len(argv) != 2:
             print("用法：labmon url <项目 id>", file=sys.stderr)
@@ -991,9 +1034,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     ap = argparse.ArgumentParser(prog="labmon", description="本机各项目在实验室 GPU 服务器上跑实验的统一工具（看板、worker、组内服务器）", epilog=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
+    # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
     ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "project", "fleet", "notify", "hostcheck", *OVR, "borrow", "user",
-                                    "server", "secret", "backup", "login", "url", "update", "report", "colab", *READS],
+                                    "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", *READS],
                     help="见下面的用法；pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / status / disk / records 各有自己的 --help")
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
                                                "archive", "push", "pull", "test"],

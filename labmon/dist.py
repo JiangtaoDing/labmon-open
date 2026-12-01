@@ -8,9 +8,10 @@
   不要 setuptools；版本 <pyproject 的版本>+g<提交前 7 位>，另放 labmon/_build.py（COMMIT 是完整提交号）。按提交缓存在内存里。
 - 客户端的版本（version）：装的 wheel 里 _build.COMMIT；从仓库直接跑的是那个 checkout 的 HEAD。命令行每个请求带 X-Labmon-Client: <version>（client.HEADER），
   给 #199（看板认最低客户端版本、wait 自动更新）用；看板的版本是 /api/me 的 commit（在跑的代码）。
-- skill 随客户端分发（#57）：wheel 里照仓库的相对位置带上 skills/lab-experiments，连同它链接到的 README.md、docs/*.md、examples/（MIRROR，放在包目录下，
+- skill 随客户端分发（#57、#335）：wheel 里照仓库的相对位置带上 skills/lab-experiments，连同它链接到的 README.md、docs/*.md、examples/（MIRROR，放在包目录下，
   SKILL 里的 ../../docs/… 在装好的那份里也打得开）。装好后固定入口 <数据目录>/skills/lab-experiments（skill_entry）指到这一版的那份、跟着命令一起切换；
-  ~/.claude/skills、~/.agents/skills 下的入口指着固定入口、只建一次，已有的不覆盖（_link_skill）。wait 换版本时比两版的 skill（skill_changes），改了就叫醒会话一次。
+  ~/.claude/skills、~/.codex/skills（或 ~/.agents/skills）、~/.gemini/config/skills 下的入口指着固定入口（_skill_entries、_link_skill），缺失与断链自动补修，
+  已有旧副本或外部软链默认告警不覆盖，支持 force=True 一键覆盖；skill_status 统一体检各入口状态。wait 换版本及服务端/客户端版本漂移比对均复用 skill_changes。
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ import ssl
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import tomllib
@@ -260,8 +262,17 @@ def _swap(link: Path, target: Path) -> None:
     pending.replace(link)
 
 
-def _agent_entries() -> list[Path]:
-    """给智能体的 skill 入口：装了 Claude Code（有 ~/.claude）、Codex（有 ~/.agents 或 ~/.codex）的才建；已有 ~/.codex/skills 下的就只认那个。"""
+SKILL_STATUS_TEXT = {
+    "ok": "正常",
+    "missing": "缺失",
+    "broken": "断链",
+    "stale_copy": "旧副本/外部软链",
+    "no_skill": "缺少 SKILL.md",
+}
+
+
+def _skill_entries() -> list[Path]:
+    """各客户端的 skill 入口：装了 Claude Code（~/.claude）、Codex（~/.agents 或 ~/.codex）、Gemini/Antigravity（~/.gemini）的才建；已有 ~/.codex/skills 下的就只认那个。"""
     home = Path.home()
     out = [home / ".claude/skills" / SKILL] if (home / ".claude").is_dir() else []
     codex = home / ".codex/skills" / SKILL
@@ -269,28 +280,136 @@ def _agent_entries() -> list[Path]:
         out.append(codex)
     elif (home / ".agents").is_dir() or (home / ".codex").is_dir():
         out.append(home / ".agents/skills" / SKILL)
+    if (home / ".gemini").is_dir():
+        out.append(home / ".gemini/config/skills" / SKILL)
     return out
 
 
-def _link_skill(src: Path) -> list[str]:
-    """固定入口指到 src；智能体的入口没有就建（指着固定入口），已有同名目录或指向别处（如仓库）的不覆盖、只提示。持 install.lock 调。"""
+def _remove_path(p: Path) -> None:
+    if p.is_symlink() or not p.is_dir():
+        p.unlink()
+    else:
+        shutil.rmtree(p)
+
+
+def _entry_state(path: Path, fixed: Path | None) -> dict:
+    """核对单个入口状态：fixed 为 None 时测固定入口本身，否则测客户端入口。"""
+    is_fixed = fixed is None
+    if not os.path.lexists(path):
+        st = "no_skill" if (is_fixed and installed() and not (skill_of(HERE) / "SKILL.md").is_file()) else "missing"
+        return {"path": str(path), "status": st, "target": None}
+    if path.is_symlink():
+        try:
+            target = path.readlink()
+        except OSError:
+            return {"path": str(path), "status": "broken", "target": None}
+        if not path.exists():
+            return {"path": str(path), "status": "broken", "target": str(target)}
+        if not is_fixed and target != fixed:
+            return {"path": str(path), "status": "stale_copy", "target": str(target)}
+        if not (path / "SKILL.md").is_file():
+            return {"path": str(path), "status": "no_skill", "target": str(target)}
+        return {"path": str(path), "status": "ok", "target": str(target)}
+    return {"path": str(path), "status": "stale_copy", "target": None}
+
+
+def skill_status() -> dict:
+    """唯一 skill 入口体检：核对固定入口 skill_entry() 与各已安装客户端入口状态。"""
+    fixed = skill_entry()
+    fixed_info = _entry_state(fixed, None)
+    entries = [_entry_state(e, fixed) for e in _skill_entries()]
+    ok = fixed_info["status"] == "ok" and all(x["status"] == "ok" for x in entries)
+    return {"fixed": fixed_info, "entries": entries, "ok": ok}
+
+
+def skill_status_lines(st: dict | None = None) -> list[str]:
+    """把 skill_status() 排成可读的体检摘要行（labmon update、labmon skill status/sync 共用）。"""
+    st = skill_status() if st is None else st
+    f = st["fixed"]
+    lines = [f"skill 固定入口：{f['path']} [{SKILL_STATUS_TEXT.get(f['status'], f['status'])}]" +
+             (f" -> {f['target']}" if f.get("target") else "")]
+    if not st["entries"]:
+        lines.append("客户端入口：未检测到 ~/.claude、~/.agents、~/.codex 或 ~/.gemini")
+    for e in st["entries"]:
+        extra = f" -> {e['target']}" if e.get("target") else ""
+        lines.append(f"客户端入口：{e['path']} [{SKILL_STATUS_TEXT.get(e['status'], e['status'])}]{extra}")
+    has_stale = f["status"] == "stale_copy" or any(e["status"] == "stale_copy" for e in st["entries"])
+    has_missing_or_broken = (f["status"] in ("missing", "broken") or
+                             any(e["status"] in ("missing", "broken") for e in st["entries"]))
+    if has_stale:
+        lines.append("告警：检测到旧副本或指向其他位置的 skill 入口，运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖为随命令行更新的入口")
+    elif has_missing_or_broken:
+        lines.append("提示：检测到缺失或断链的 skill 入口，运行 labmon skill sync（或 labmon update）自动修复")
+    return lines
+
+
+def skill_problem_hint(st: dict | None = None) -> str | None:
+    """本地 skill 入口有异常时返回一句简短提示；正常返回 None。
+    仓库直跑模式（not installed()）下不要求走固定入口，只对客户端断链给出提醒。"""
+    st = skill_status() if st is None else st
+    if not installed():
+        broken = [e["path"] for e in st["entries"] if e["status"] == "broken"]
+        if not broken:
+            return None
+        return f"检测到断链的 skill 入口（{', '.join(broken)}），请检查软链目标并重读 SKILL.md"
+    bad = []
+    if st["fixed"]["status"] != "ok":
+        bad.append(f"固定入口 {st['fixed']['path']}（{SKILL_STATUS_TEXT.get(st['fixed']['status'], st['fixed']['status'])}）")
+    for e in st["entries"]:
+        if e["status"] != "ok":
+            bad.append(f"{e['path']}（{SKILL_STATUS_TEXT.get(e['status'], e['status'])}）")
+    if not bad:
+        return None
+    need_force = st["fixed"]["status"] == "stale_copy" or any(e["status"] == "stale_copy" for e in st["entries"])
+    fix = "labmon update --force-skill（或 labmon skill sync --force）" if need_force else "labmon skill sync（或 labmon update）"
+    return f"本地 skill 入口异常：{'；'.join(bad)}；运行 {fix} 修复并重读 {skill_entry()}/SKILL.md"
+
+
+def _link_skill(src: Path, *, force: bool = False) -> list[str]:
+    """固定入口指到 src；各客户端入口缺失或断链时自动建/修，已有旧副本或指向别处时默认告警不覆盖、force=True 一键覆盖。持 install.lock 调。"""
     if not (src / "SKILL.md").is_file():
         return []
     fixed = skill_entry()
     if os.path.lexists(fixed) and not fixed.is_symlink():
-        return [f"skill 入口 {fixed} 已被占用，没有更新；移开后跑 labmon update"]
+        if not force:
+            return [f"告警：skill 固定入口 {fixed} 已被占用，没有更新；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖，或移开后跑 labmon update"]
+        try:
+            _remove_path(fixed)
+        except OSError as err:
+            return [f"skill 固定入口 {fixed} 没能覆盖（{err.strerror or err}）"]
     try:
         fixed.parent.mkdir(parents=True, exist_ok=True)
         _swap(fixed, src)
     except OSError as err:
-        return [f"skill 入口 {fixed} 没能更新（{err.strerror or err}）"]
-    entries, notes = _agent_entries(), []
+        return [f"skill 固定入口 {fixed} 没能更新（{err.strerror or err}）"]
+    entries, notes = _skill_entries(), []
     for e in entries:
         if e.is_symlink() and e.readlink() == fixed:
             continue
+        if e.is_symlink() and not e.exists():          # 断链：默认自动修复
+            old_target = e.readlink()
+            try:
+                _swap(e, fixed)
+            except OSError as err:
+                notes.append(f"{e} 断链没能修复（{err.strerror or err}），把 {fixed} 软链到所用客户端的 skills 目录")
+                continue
+            notes.append(f"已自动修复断链 {e}（原指向 {old_target} → 现指向 {fixed}）")
+            continue
         if os.path.lexists(e):
-            now = f"指向 {e.readlink()}" if e.is_symlink() else "是目录或文件"
-            notes.append(f"{e} 已有（{now}），没改；要用随命令行更新的 skill，移开它再跑 labmon update")
+            now = f"指向 {e.readlink()}" if e.is_symlink() else "是旧副本目录或文件"
+            if not force:
+                notes.append(f"告警：{e} 已有（{now}），没改；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖为随命令行更新的入口")
+                continue
+            try:
+                if e.is_symlink():
+                    _swap(e, fixed)
+                else:
+                    _remove_path(e)
+                    e.symlink_to(fixed)
+            except OSError as err:
+                notes.append(f"{e} 强制覆盖失败（{err.strerror or err}）")
+                continue
+            notes.append(f"已强制覆盖 {e}（原为 {now} → 现指向 {fixed}，随命令行更新）")
         else:
             try:
                 e.parent.mkdir(parents=True, exist_ok=True)
@@ -300,25 +419,25 @@ def _link_skill(src: Path) -> list[str]:
                 continue
             notes.append(f"已把 skill 装到 {e}（指向 {fixed}，随命令行更新）")
     if not entries:
-        notes.append(f"skill 在 {fixed}（随命令行更新）：没找到 ~/.claude 或 ~/.agents，把它软链到所用客户端的 skills 目录")
+        notes.append(f"skill 在 {fixed}（随命令行更新）：未检测到 ~/.claude、~/.agents、~/.codex 或 ~/.gemini，把它软链到所用客户端的 skills 目录")
     return notes
 
 
-def ensure_skill() -> list[str]:
-    """命令入口指着这一版时，把 skill 入口也指到这一版：旧版本换过来的那次是旧代码装的、没建 skill 入口（labmon update、wait 换版本后调）。"""
+def ensure_skill(*, force: bool = False) -> list[str]:
+    """命令入口指着这一版时，把 skill 入口也指到这一版：旧版本换过来的那次是旧代码装的、没建 skill 入口（labmon update、wait 换版本、labmon skill sync 调）。"""
     if not installed():
         return []
     root = _data_root()
     try:
         with _install_lock(root):
-            if (root / "bin" / NAME).resolve().parent.parent != HERE.parents[3]:     # HERE = versions/<提交>/lib/pythonX.Y/site-packages/labmon
+            if (root / "bin" / NAME).resolve().parent.parent != HERE.resolve().parents[3]:     # HERE = versions/<提交>/lib/pythonX.Y/site-packages/labmon
                 return []
-            return _link_skill(skill_of(HERE))
+            return _link_skill(skill_of(HERE), force=force)
     except (OSError, IndexError):
         return []
 
 
-def install_wheel(wheel_path: Path, commit: str) -> Installed:
+def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -> Installed:
     """把 wheel 装进独立环境，验证通过后原子切换命令与 skill 的固定入口。"""
     wheel_path = wheel_path.resolve()
     if not wheel_name_ok(wheel_path.name, commit):
@@ -357,7 +476,7 @@ def install_wheel(wheel_path: Path, commit: str) -> Installed:
         _swap(fixed, cmd)
         pkg = next(venv.glob(f"lib/python*/site-packages/{NAME}"), None)
         skill = skill_of(pkg) if pkg and (skill_of(pkg) / "SKILL.md").is_file() else None
-        notes = _link_skill(skill) if skill else []
+        notes = _link_skill(skill, force=force_skill) if skill else []
         try:
             short_path.symlink_to(fixed)
         except FileExistsError:
@@ -493,10 +612,56 @@ def skill_changes(old: Path, new: Path) -> list[str]:
     return out
 
 
+def skill_changes_text(changes: list[str]) -> str:
+    return "、".join(changes[:12]) + (f" 等 {len(changes)} 处" if len(changes) > 12 else "")
+
+
 def skill_note(changes: list[str], old: str, new: str, then: str) -> str:
     """skill 改了的那一句（wait 叫醒会话、labmon update 都打它）。"""
-    shown = "、".join(changes[:12]) + (f" 等 {len(changes)} 处" if len(changes) > 12 else "")
-    return f"skill 已更新（{short(old)} → {short(new)}）：改了 {shown}；{then}，重读 {skill_entry()}/ 里的这几处"
+    return f"skill 已更新（{short(old)} → {short(new)}）：改了 {skill_changes_text(changes)}；{then}，重读 {skill_entry()}/ 里的这几处"
+
+
+@functools.lru_cache(maxsize=32)
+def _skill_diff_cached(old_commit: str, new_commit: str, repo_key: str) -> tuple[str, ...]:
+    skill_rel = f"skills/{SKILL}"
+    try:
+        top = _git("rev-parse", "--show-toplevel")
+        changed_files = _git("diff", "--name-only", f"{old_commit}..{new_commit}", "--", skill_rel, cwd=top)
+    except Unavailable:
+        return ()
+    if not changed_files.strip():
+        return ()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        dirs = []
+        for tag, c in (("old", old_commit), ("new", new_commit)):
+            d = root / tag
+            d.mkdir()
+            try:
+                raw = _git("archive", "--format=tar", f"{c}:{skill_rel}", binary=True, cwd=top)
+                with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
+                    for m in tf.getmembers():
+                        if not m.isfile():
+                            continue
+                        rel = m.name.removeprefix("./")
+                        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                            continue
+                        dest = d / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(tf.extractfile(m).read())
+            except Unavailable:
+                pass
+            dirs.append(d)
+        return tuple(skill_changes(dirs[0], dirs[1]))
+
+
+def skill_diff_commits(old_commit: str | None, new_commit: str | None) -> list[str]:
+    """比较仓库中两个提交间的 skill 变更（复用 skill_changes）：无改动或非 git 环境返回空列表。"""
+    if not old_commit or not new_commit or old_commit == new_commit:
+        return []
+    if not (COMMIT_RE.fullmatch(old_commit) and COMMIT_RE.fullmatch(new_commit)):
+        return []
+    return list(_skill_diff_cached(old_commit, new_commit, str(HERE)))
 
 
 def install_sh(base: str, ca_pem: bytes | None, public: bool, commit: str | None, *, t: float | None = None) -> tuple[str, str]:
