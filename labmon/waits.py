@@ -20,7 +20,7 @@ from . import projects as PJ
 from .config import ConfigError, fmt_dur, fmt_time, stale_limit
 from .overview import USAGE_KEEP_S
 from .state import file_sig, load_json, load_rows, save_json, snapshot, state_dir, usage_file, usage_hosts
-from .worker.pure import job_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 JOB_BAD_RC = 4        # wait --job 都有了结果、但不全是成功（失败、作废、找不到、不会再跑）的退出码；1 是新告警，2、3 已被参数错、配置错占着
@@ -158,16 +158,48 @@ def collector_stale(cfg: dict, snap: dict | None, out: Path) -> str | None:
             if age is not None else f"看板上还没有 {cfg['id']} 的快照：看板服务可能没在跑，告诉用户（看板那台机器上 labmon service status）")
 
 
+def _lane_cycle_alerts(snap: dict | None) -> tuple[dict[str, str], set[str]]:
+    """从项目快照 lanes 提取所有 dep == "cycle" 车道的规范告警 {cycle_wake_key: msg} 及车道 id 集合（#334）。
+    与 overview._cycle_wakes 共用 cycle_wake_key，确保无论 overview/collect 谁先写快照都只唤醒一次。"""
+    if not snap:
+        return {}, set()
+    labels = {h["id"]: h.get("label") or h["id"] for h in snap.get("hosts", [])}
+    out: dict[str, str] = {}
+    lids: set[str] = set()
+    for ln in snap.get("lanes", []):
+        if ln.get("dep") != "cycle":
+            continue
+        if ln.get("id") is not None:
+            lids.add(str(ln["id"]))
+        bad = ln.get("bad") or {}
+        names = sorted(bad.keys()) if bad else ([ln["head"]] if ln.get("head") else [])
+        host = ln.get("host") or ""
+        key = cycle_wake_key(host, ln.get("root"), ln.get("queue"), names)
+        hlabel = labels.get(host, host)
+        q_desc = ln.get("queue") or ln.get("label") or ln.get("id") or "队列"
+        who = "、".join(names[:3]) + (f" 等 {len(names)} 个任务" if len(names) > 3 else "")
+        why = ln.get("waiting") or (next(iter(bad.values())) if bad else "依赖成环")
+        out[key] = f"{hlabel} 的 {q_desc} 出现依赖死锁" + (f"（{who}）" if who else "") + f"：{why}"
+    return out, lids
+
+
 def wait_check(cfg: dict, out: Path, sf: Path, overview: Path | None = None, extra: dict | None = None) -> dict:
     """读一次快照，返回新告警 {key: msg}（只报给会话看的：to 为 agent、both 的；报过的消失后 REWAKE_S 内再出现不再报，_new_alerts）。快照太旧（采集停了）也算一条告警。
-    全局快照的 wake（借到卡、到了约定时间、对方在用、已归还、独占任务作废）里与本项目有关的也当告警报。overview：测试换一份全局快照用。
-    extra：另外要一起报的 {key: msg}（wait --job 的被等项目采集停了 JobWatch.stale；客户端同步配置的冲突、推不上），同样只报一次。"""
+    全局快照的 wake（借到卡、到了约定时间、对方在用、已归还、独占任务作废、依赖死锁 cycle）里与本项目有关的也当告警报。overview：测试换一份全局快照用。
+    extra：另外要一起报的 {key: msg}（wait --job 的被等项目采集停了/死锁 JobWatch.stale；客户端同步配置的冲突、推不上），同样只报一次。"""
     pid = cfg["id"]
     gone = PJ.archived_msg(pid)
     if gone:                                          # 已归档：每次都报、不记账（会话再跑 wait 也立刻知道），不报 collector_stale
         return {"archived": gone}
     snap = load_json(out / "snapshot.json", None)
-    current = {a["key"]: a["msg"] for a in (snap or {}).get("alerts", []) if a.get("to") != "user"}   # 只给用户的（ssh_fail:）不叫醒会话，labmon status 照列（#88）
+    cycle_lanes, cycle_lids = _lane_cycle_alerts(snap)
+    current = {
+        a["key"]: a["msg"] for a in (snap or {}).get("alerts", [])
+        if a.get("to") != "user" and not (
+            a["key"].startswith("dep:") and a["key"].endswith(":cycle") and a["key"].split(":")[1] in cycle_lids
+        )
+    }   # 只给用户的（ssh_fail:）不叫醒会话，labmon status 照列（#88）；与 cycle_lanes 同一车道的 dep:...:cycle 归一到 cycle_wake_key 去重
+    current.update(cycle_lanes)
     hosts = {h["id"] for h in (snap or {}).get("hosts", [])}     # 本项目的主机（与 serve.proj_events 同一口径）：登记所在的都算，车道跑完收起了也算（#117）
     current.update(_wakes(pid, hosts, overview))
     current.update(extra or {})
@@ -193,9 +225,11 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
 
     def stuck(j):
         ln = lanes.get(j["lane"], {})
-        if (ln.get("par") or 1) > 1:         # 并行清单（#147）：只有这一行自己等不来才不会再跑，窗口里别的行照跑
+        if (ln.get("par") or 1) > 1:         # 并行清单（#147）：单行等不来时别的行照跑；但若窗口已被 cycle 死锁占满（#334），窗口外行也不会再跑
             if name in (ln.get("bad") or {}):
                 return f"不会再跑：{where(ln)} 卡在依赖上：{ln['bad'][name]}"
+            if ln.get("dep") == "cycle" and len(ln.get("bad") or {}) >= (ln.get("par") or 1):
+                return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}"
         elif ln.get("dep") in ("failed", "missing", "cycle"):
             return f"不会再跑：{where(ln)} 卡在依赖上：{ln.get('waiting')}"
         if ln.get("returned"):
@@ -299,6 +333,9 @@ class JobWatch:
         stale = collector_stale(cfg, snap, out)
         if stale:
             self.stale[f"collector_stale:{p}"] = f"等的任务所在的项目 {p}：{stale}"
+        cyc, _ = _lane_cycle_alerts(snap)
+        for ck, cm in cyc.items():
+            self.stale[ck] = f"等的任务所在的项目 {p}：{cm}"
         return snap, None
 
     def check(self) -> dict:

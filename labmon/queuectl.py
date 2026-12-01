@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import posixpath
 import shlex
@@ -179,14 +180,18 @@ def validate_line(line: str, *, is_pool: bool = False) -> dict:
     return {"name": name, "cmd": cmd, "line": clean, "job": job}
 
 
-def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, failed: set[str] | None = None) -> str | None:
-    """检查单份清单内未完成任务的 after=/afterany= 依赖是否成环（串行清单含顺序边，并行清单不含顺序边）。
-    复用 worker.queue.parse_jobs / job_of / list_par 与 worker.deps.dep_keys。无环返回 None，成环返回环路径说明。"""
+def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, failed: set[str] | None = None,
+                      running: set[str] | None = None) -> str | None:
+    """检查单份清单内未完成任务的 after=/afterany= 依赖是否成环（串行清单含顺序边，并行清单含窗口占满死锁判定）。
+    复用 worker.queue.parse_jobs / job_of / list_par、worker.deps.dep_keys 与 worker.pure.par_window_blocks。
+    无环返回 None，成环或窗口死锁返回清晰环路与修正提示。"""
     done_set = set(done or ())
     fail_set = set(failed or ())
+    run_set = set(running or ())
     rows = WQ.parse_jobs(text or "")
     par = WQ.list_par(text or "")
-    order: list[str] = []
+    run_order: list[str] = []
+    wait_order: list[str] = []
     jobs_map: dict[str, dict] = {}
     for name, cmd in rows:
         if name in jobs_map:
@@ -194,47 +199,72 @@ def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, 
         if name in done_set or name in fail_set:
             continue
         jobs_map[name] = WQ.job_of(name, cmd)
-        order.append(name)
+        if name in run_set:
+            run_order.append(name)
+        else:
+            wait_order.append(name)
+    order = run_order + wait_order
     active = set(order)
     adj: dict[str, list[str]] = {n: [] for n in order}
-    for n in order:
+    deps_map: dict[str, list[tuple[str, str]]] = {}
+    for n in wait_order:
         for p, dep_n, _ in WD.dep_keys(dict(jobs_map[n], project=project)):
             if p == project and dep_n == n:
                 return f"{n} → {n}（自依赖成环）"
             if p == project and dep_n in active and dep_n not in adj[n]:
                 adj[n].append(dep_n)
+                deps_map.setdefault(n, []).append((p, dep_n))
     if par <= 1:
         for i in range(1, len(order)):
             u, v = order[i], order[i - 1]
             if v not in adj[u]:
                 adj[u].append(v)
-    color: dict[str, int] = {}   # 0 未访，1 栈中，2 已完成
-    stack: list[str] = []
-    pos_in_stack: dict[str, int] = {}
 
-    def dfs(u: str) -> str | None:
-        color[u] = 1
-        pos_in_stack[u] = len(stack)
-        stack.append(u)
-        for v in adj.get(u, ()):
-            c = color.get(v, 0)
-            if c == 1:
-                cycle = stack[pos_in_stack[v]:] + [v]
-                return " → ".join(cycle)
-            if c == 0:
-                res = dfs(v)
+    def find_cycle(graph: dict[str, list[str]]) -> str | None:
+        color: dict[str, int] = {}   # 0 未访，1 栈中，2 已完成
+        stack: list[str] = []
+        pos_in_stack: dict[str, int] = {}
+
+        def dfs(u: str) -> str | None:
+            color[u] = 1
+            pos_in_stack[u] = len(stack)
+            stack.append(u)
+            for v in graph.get(u, ()):
+                c = color.get(v, 0)
+                if c == 1:
+                    cycle = stack[pos_in_stack[v]:] + [v]
+                    return " → ".join(cycle)
+                if c == 0:
+                    res = dfs(v)
+                    if res:
+                        return res
+            stack.pop()
+            pos_in_stack.pop(u, None)
+            color[u] = 2
+            return None
+
+        for n in order:
+            if color.get(n, 0) == 0:
+                res = dfs(n)
                 if res:
                     return res
-        stack.pop()
-        pos_in_stack.pop(u, None)
-        color[u] = 2
         return None
 
-    for n in order:
-        if color.get(n, 0) == 0:
-            res = dfs(n)
-            if res:
-                return res
+    direct = find_cycle(adj)
+    if direct:
+        return direct
+    if par > 1:
+        win_blk = WP.par_window_blocks([(project, order, deps_map, par)], {(project, n) for n in order})
+        if 0 in win_blk:
+            win, outside = win_blk[0]
+            w_adj = {n: list(vs) for n, vs in adj.items()}
+            for o in outside:
+                for w in win:
+                    if w not in w_adj[o]:
+                        w_adj[o].append(w)
+            path = find_cycle(w_adj) or f"{win[0]} → {outside[0]} → {win[0]}"
+            return (f"{path}（并行窗口 par={par} 被占满：窗口内任务 {'、'.join(win)} "
+                    f"均在等窗口外靠后的任务，请将上游行挪到前面）")
     return None
 
 
@@ -432,52 +462,75 @@ _REMOTE_COMMON = (
     "                    p, n = project, a\n"
     "                out.append((p, n))\n"
     "    return out\n"
-    "def _check_cycle(text, project, done, failed):\n"
+    "def _check_cycle(text, project, done, failed, running=()):\n"
     "    m = PAR_RE.search(text or '')\n"
     "    par = max(1, int(m.group(1))) if m else 1\n"
-    "    order, cmds = [], {}\n"
+    "    run_set = set(running or ())\n"
+    "    run_order, wait_order, cmds = [], [], {}\n"
     "    for _, nm, cmd, _ in _parse_lines(text):\n"
     "        if nm in cmds or nm in done or nm in failed:\n"
     "            continue\n"
     "        cmds[nm] = cmd\n"
-    "        order.append(nm)\n"
+    "        if nm in run_set:\n"
+    "            run_order.append(nm)\n"
+    "        else:\n"
+    "            wait_order.append(nm)\n"
+    "    order = run_order + wait_order\n"
     "    active = set(order)\n"
     "    adj = {n: [] for n in order}\n"
-    "    for n in order:\n"
+    "    deps_map = {}\n"
+    "    for n in wait_order:\n"
     "        for p, dn in _dep_keys(cmds[n], project):\n"
     "            if p == project and dn == n:\n"
     "                return '%s → %s（自依赖成环）' % (n, n)\n"
     "            if p == project and dn in active and dn not in adj[n]:\n"
     "                adj[n].append(dn)\n"
+    "                deps_map.setdefault(n, []).append((p, dn))\n"
     "    if par <= 1:\n"
     "        for i in range(1, len(order)):\n"
     "            u, v = order[i], order[i - 1]\n"
     "            if v not in adj[u]:\n"
     "                adj[u].append(v)\n"
-    "    color, stack, pos = {}, [], {}\n"
-    "    def dfs(u):\n"
-    "        color[u] = 1\n"
-    "        pos[u] = len(stack)\n"
-    "        stack.append(u)\n"
-    "        for v in adj.get(u, ()):\n"
-    "            c = color.get(v, 0)\n"
-    "            if c == 1:\n"
-    "                return ' → '.join(stack[pos[v]:] + [v])\n"
-    "            if c == 0:\n"
-    "                r = dfs(v)\n"
+    "    def find_cycle(graph):\n"
+    "        color, stack, pos = {}, [], {}\n"
+    "        def dfs(u):\n"
+    "            color[u] = 1\n"
+    "            pos[u] = len(stack)\n"
+    "            stack.append(u)\n"
+    "            for v in graph.get(u, ()):\n"
+    "                c = color.get(v, 0)\n"
+    "                if c == 1:\n"
+    "                    return ' → '.join(stack[pos[v]:] + [v])\n"
+    "                if c == 0:\n"
+    "                    r = dfs(v)\n"
+    "                    if r:\n"
+    "                        return r\n"
+    "            stack.pop()\n"
+    "            pos.pop(u, None)\n"
+    "            color[u] = 2\n"
+    "            return None\n"
+    "        for n in order:\n"
+    "            if color.get(n, 0) == 0:\n"
+    "                r = dfs(n)\n"
     "                if r:\n"
     "                    return r\n"
-    "        stack.pop()\n"
-    "        pos.pop(u, None)\n"
-    "        color[u] = 2\n"
     "        return None\n"
-    "    for n in order:\n"
-    "        if color.get(n, 0) == 0:\n"
-    "            r = dfs(n)\n"
-    "            if r:\n"
-    "                return r\n"
+    "    direct = find_cycle(adj)\n"
+    "    if direct:\n"
+    "        return direct\n"
+    "    if par > 1:\n"
+    "        win_blk = par_window_blocks([(project, order, deps_map, par)], {(project, n) for n in order})\n"
+    "        if 0 in win_blk:\n"
+    "            win, outside = win_blk[0]\n"
+    "            w_adj = {n: list(vs) for n, vs in adj.items()}\n"
+    "            for o in outside:\n"
+    "                for w in win:\n"
+    "                    if w not in w_adj[o]:\n"
+    "                        w_adj[o].append(w)\n"
+    "            path = find_cycle(w_adj) or ('%s → %s → %s' % (win[0], outside[0], win[0]))\n"
+    "            return '%s（并行窗口 par=%d 被占满：窗口内任务 %s 均在等窗口外靠后的任务，请将上游行挪到前面）' % (path, par, '、'.join(win))\n"
     "    return None\n"
-)
+) + inspect.getsource(WP.par_window_blocks) + "\n"
 
 _REMOTE_LS = _REMOTE_COMMON + (
     "cfg = json.loads(sys.argv[1])\n"
@@ -547,7 +600,7 @@ _REMOTE_ADD = _REMOTE_COMMON + (
     "    else:\n"
     "        merged_lines = raw_lines + ins_lines\n"
     "    merged_txt = '\\n'.join(merged_lines) + ('\\n' if merged_lines else '')\n"
-    "    cyc = _check_cycle(merged_txt, project, done, failed)\n"
+    "    cyc = _check_cycle(merged_txt, project, done, failed, cur)\n"
     "    if cyc:\n"
     "        print(json.dumps({'ok': False, 'code': 400, 'error': '写入后依赖成环，已拒绝落盘：%s' % cyc}, ensure_ascii=False))\n"
     "        sys.exit(2)\n"

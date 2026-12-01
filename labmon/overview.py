@@ -47,7 +47,7 @@ from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import is_hold, person_use
+from .worker.pure import cycle_wake_key, is_hold, list_path, person_use
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -650,6 +650,60 @@ def _voided(hosts: list[dict], t: float) -> list[dict]:
             for e in hosts for v in (e.get("status") or {}).get("voided") or [] if t - v["t"] < 86400]
 
 
+def _cycle_wakes(hosts: list[dict], pool_data: dict | None = None) -> list[dict]:
+    """各在线主机与算力池待放清单中出现 dep == "cycle" 的死锁项，按 (项目, 主机, 清单) 聚合为项目级 wake 消息（#334）。
+    不限 host 过滤条件，确保无论 labmon wait 是否只盯住下游车道或末尾任务，只要项目任意已登记车道出现死锁都能主动唤醒。"""
+    grouped: dict[tuple[str, str, str], dict] = {}
+    for e in hosts:
+        if not e.get("worker_up", True):
+            continue
+        hid = str(e.get("id") or "")
+        hlabel = e.get("label") or hid
+        for w in (e.get("status") or {}).get("waiting") or []:
+            if w.get("dep") != "cycle":
+                continue
+            proj = w.get("project")
+            if not proj:
+                continue
+            root, queue, name = w.get("root"), w.get("queue"), w.get("name")
+            loc = list_path(root, queue) if root and queue else (name or "")
+            gk = (proj, hid, loc)
+            g = grouped.setdefault(gk, {"project": proj, "host": hid, "label": hlabel, "root": root, "queue": queue,
+                                        "names": [], "why": w.get("why") or ""})
+            if name and name not in g["names"]:
+                g["names"].append(name)
+            if not g["why"] and w.get("why"):
+                g["why"] = w["why"]
+    for rec in ((pool_data or {}).get("lists") or {}).values():
+        dep = rec.get("dep")
+        if not (isinstance(dep, (list, tuple)) and dep and dep[0] == "cycle"):
+            continue
+        proj = rec.get("project")
+        if not proj:
+            continue
+        phid = str(rec.get("pool_host") or POOL)
+        root, queue, head = rec.get("root"), rec.get("jobs"), rec.get("head")
+        loc = list_path(root, queue) if root and queue else (head or "")
+        gk = (proj, phid, loc)
+        if gk in grouped:
+            continue
+        why = dep[1] if len(dep) > 1 and dep[1] else (rec.get("why") or "依赖成环")
+        grouped[gk] = {"project": proj, "host": phid, "label": phid, "root": root, "queue": queue,
+                       "names": [head] if head else [], "why": why}
+    out: list[dict] = []
+    for g in grouped.values():
+        names = g["names"]
+        who = "、".join(names[:3]) + (f" 等 {len(names)} 个任务" if len(names) > 3 else "")
+        q_desc = g["queue"] or (names[0] if names else "队列")
+        key = cycle_wake_key(g["host"], g["root"], g["queue"], names)
+        out.append({
+            "key": key,
+            "projects": [g["project"]],
+            "msg": f"{g['label']} 的 {q_desc} 出现依赖死锁" + (f"（{who}）" if who else "") + f"：{g['why']}",
+        })
+    return out
+
+
 def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
     """采完各台后的判定：连通与租期（health）、预备续租、借用、共享盘、组内服务器。后三样出错不影响全局页。
     返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。"""
@@ -776,6 +830,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
     except Exception as ex:  # noqa: BLE001
         notices.append(f"共有算力池调度出错：{ex}")
         pool_data = {"error": str(ex), "pools": [], "lists": {}}
+    wake = wake + _cycle_wakes(hosts, pool_data)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/rebalance/sched_view/regs
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "lan": lan, "wake": wake,
             "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给能用这台的人，#167）

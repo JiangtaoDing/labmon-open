@@ -88,6 +88,12 @@ class JobStateTest(unittest.TestCase):
         lanes = [lane("p", "29", par=2, dep="failed", waiting="等的 x 跑失败了", bad={"y": "等的 x 跑失败了"})]
         self.assertEqual(js(psnap([job("y", "p", "queued"), job("z", "p", "queued")], lanes), "y", [])["st"], "blocked")
         self.assertEqual(js(psnap([job("y", "p", "queued"), job("z", "p", "queued")], lanes), "z", [])["st"], "queued")
+        # #334：par=3 并行窗口被 cycle 死锁占满时，窗口外排队任务 u1 也判为 blocked
+        lanes_dead = [lane("p3", "29", par=3, dep="cycle", waiting="依赖成环：窗口内任务均在等窗口外靠后的任务",
+                           bad={"j1": "死锁", "j2": "死锁", "j3": "死锁"})]
+        st_u1 = js(psnap([job("j1", "p3", "queued"), job("u1", "p3", "queued")], lanes_dead), "u1", [])
+        self.assertEqual(st_u1["st"], "blocked")
+        self.assertIn("并行窗口已死锁", st_u1["text"])
 
     def test_job_key(self):
         self.assertEqual(W.job_key("x", "p1"), ("p1", "x"))
@@ -202,6 +208,56 @@ class JobWatchTest(_Base):
         self.assertEqual((st["st"], st["final"]), ("voided", True))
         self.assertIn("卡上来了别的进程", st["text"])
         self.assertEqual(w.void_keys, {new[0]["key"]})
+
+    def test_cycle_wake_cross_lane_and_dedup(self):
+        # #334：上游车道（含 par=3 窗口死锁与算力池待放清单）出现 cycle 时，经 overview._cycle_wakes 与 waits.wait_check
+        # 主动唤醒 labmon wait（即使只盯住下游车道末尾任务），且 overview.wake 与项目快照 dep:...:cycle 严格去重只唤醒一次
+        hosts = [{
+            "id": "29", "label": "29（A6000）", "worker_up": True,
+            "status": {"waiting": [
+                {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J1", "dep": "cycle", "why": "窗口内任务均在等窗口外靠后的任务"},
+                {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J2", "dep": "cycle", "why": "窗口内任务均在等窗口外靠后的任务"},
+                {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J3", "dep": "cycle", "why": "窗口内任务均在等窗口外靠后的任务"},
+            ]},
+        }]
+        pool_data = {"lists": {
+            "pool|/r/p1|pq.txt": {"pool_host": "pool", "project": "p1", "root": "/r/p1", "jobs": "pq.txt",
+                                  "head": "P1", "dep": ["cycle", "依赖成环：P1 等 P2"]},
+        }}
+        wakes = O._cycle_wakes(hosts, pool_data)
+        self.assertEqual(len(wakes), 2)
+        up_wake = next(w for w in wakes if "up.txt" in w["msg"])
+        self.assertEqual(up_wake["projects"], ["p1"])
+        self.assertNotIn("host", up_wake)
+        self.assertIn("J1、J2、J3", up_wake["msg"])
+
+        # 项目快照只包含下游车道末尾任务 tail_job（正常 queued），但 overview.wake 含上游死锁 -> 立刻唤醒一次，第二轮不重复
+        save_json(self.ov, {"wake": [up_wake]})
+        save_json(self.out / "snapshot.json", psnap([job("tail_job", "down", "queued")], [lane("down", "27")]))
+        sf = self.d / "w.json"
+        first = W.wait_check(self.cfg, self.out, sf, self.ov)
+        self.assertEqual(list(first.keys()), [up_wake["key"]])
+        # 随后项目快照也采到了上游车道的 dep=cycle 与 dep:up:J1:cycle -> 同键去重，不二次唤醒
+        up_lane = lane("up", "29", root="/r/p1", queue="up.txt", par=3, dep="cycle", head="J1",
+                       waiting="窗口内任务均在等窗口外靠后的任务", bad={"J1": "x", "J2": "x", "J3": "x"})
+        save_json(self.out / "snapshot.json", psnap(
+            [job("tail_job", "down", "queued")],
+            [lane("down", "27"), up_lane],
+            alerts=[{"key": "dep:up:J1:cycle", "to": "agent", "msg": "29 车道 up 卡在依赖上"}],
+        ))
+        second = W.wait_check(self.cfg, self.out, sf, self.ov)
+        self.assertEqual(second, {})
+
+        # 跨项目 wait --job p9/tail 时，若 p9 快照某车道出现 dep == "cycle"，JobWatch._snap 一并纳入唤醒
+        other = self.d / "o_cyc"
+        other.mkdir()
+        register(write_config(other, self.d / "q9c", self.d / "p9c"))
+        p9_up = lane("u9", "29", root="/r/p9", queue="q.txt", dep="cycle", head="B", waiting="B 等 A，A 排在 B 后面")
+        save_json(PJ.out_dir("p9c") / "snapshot.json",
+                  psnap([job("tail", "d9", "queued")], [lane("d9", "27"), p9_up]) | {"id": "p9c"})
+        w = W.JobWatch(self.cfg, self.out, ["p9c/tail"], self.ov)
+        w.check()
+        self.assertTrue(any(k.startswith("cycle:29:/r/p9/q.txt:") for k in w.stale), w.stale)
 
 
 class CmdWaitJobTest(_Base):

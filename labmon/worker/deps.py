@@ -288,23 +288,27 @@ class DepsMixin:
         return "%s %s" % (dep_names([k + (False,)], project), "，".join(why)) if why else None
 
     def dep_next(self):
-        """依赖图里一个任务 (项目, 任务) 在等谁：返回 nxt(k) → [(等的任务, "等" 写的依赖里还会跑的 | "排" 同一条清单里排在它前面的（并行清单不算：
-        前面哪一行跑完都腾出一格，不是等某一行，#147） | "组" 与它成组的)]。
+        """依赖图里一个任务 (项目, 任务) 在等谁：返回 nxt(k) → [(等的任务, "等" 写的依赖里还会跑的 | "排" 串行清单里排在它前面的 |
+        "窗" 并行清单窗口全被依赖占满时窗口外任务等窗口内任务腾位（par_window_blocks） | "组" 与它成组的)]。
         清单项取 dep_lanes（本机的与别的主机 todo 里的）。dep_cycle（成环）与 dep_reaches（offers 插行防成环）共用。"""
-        pos, grp = {}, {}
+        pos, grp, lanes_in = {}, {}, []
         for i, (_, _, _, ln) in enumerate(self.dep_lanes):
+            lanes_in.append((ln["project"], ln["jobs"], ln.get("deps") or {}, ln.get("par") or 1))
             for j, n in enumerate(ln["jobs"]):
                 pos.setdefault((ln["project"], n), []).append((i, j))
             for n, (g, _) in (ln.get("gang") or {}).items():
                 grp.setdefault((ln["project"], g), set()).add((ln["project"], n))
         mate = {k: ks for ks in grp.values() for k in ks}
+        win_blk = _P.par_window_blocks(lanes_in, set(self.dep_where), mate)
 
-        def nxt(k):                               # k 在等的：写的依赖里还会跑的、同一条清单里排在它前面的、与它成组的
+        def nxt(k):                               # k 在等的：写的依赖里还会跑的、串行清单里排在它前面的、并行窗口死锁里占满窗口的、与它成组的
             for i, j in pos.get(k, []):
                 ln = self.dep_lanes[i][3]
                 yield from (((p, x), "等") for p, x in (ln.get("deps") or {}).get(k[1], []) if (p, x) in self.dep_where)
-                if (ln.get("par") or 1) <= 1:     # 并行清单（#147）：窗口里的几行不互相排队，前面的哪一行跑完都腾出一格，不算排在谁后面
+                if (ln.get("par") or 1) <= 1:     # 串行清单：排在它前面的都要先跑完
                     yield from (((ln["project"], x), "排") for x in ln["jobs"][:j])
+                elif i in win_blk and k[1] in win_blk[i][1]:   # 并行清单窗口死锁：窗口内全部槽位均被依赖卡住，窗口外任务永远进不了窗口
+                    yield from (((ln["project"], x), "窗") for x in win_blk[i][0])
             yield from ((x, "组") for x in sorted(mate.get(k, ())) if x != k)
         return nxt
 
@@ -374,7 +378,12 @@ class DepsMixin:
             p, how = prev[s]
             steps.append((p[0], how, s[0]))
             s = p
-        say = {"等": "%s 等 %s", "排": "%s 排在 %s 后面", "组": "%s 与 %s 成组（要一起开跑）"}
+        say = {
+            "等": "%s 等 %s",
+            "排": "%s 排在 %s 后面",
+            "窗": "%s 排在并行窗口外，需等窗口内 %s 腾出槽位（窗口内任务均在等窗口外靠后的任务，请将上游行挪到前面）",
+            "组": "%s 与 %s 成组（要一起开跑）",
+        }
         return "，".join(say[how] % (name(a), name(b)) for a, how, b in reversed(steps))
 
     # ---- 成组（清单行尾 gang=组名:人数，#180）：几个成员都留好资源再一起开跑，一个失败或停下其余的跟着停 ----

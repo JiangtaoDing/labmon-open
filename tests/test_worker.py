@@ -3296,6 +3296,46 @@ class DepsTest(UnitBase):
         self.assertNotEqual((blk.get("y") or [None])[0], "cycle", blk)
         self.assertEqual(self.w.todo[0].get("par"), 2)                  # 写进状态的 todo：别的主机认依赖图时同样按窗口
 
+    def test_dep_cycle_par_window_deadlock(self):
+        # #334：par=3 并行清单窗口内前 3 行全部在等窗口外靠后的上游任务 -> 全部检出 cycle，并给出清晰修正提示；
+        # 间接链式依赖窗口外（A after=B, B after=C）同样检出；窗口内另有任务等待他处可解任务时不误报
+        qs = self.hosts.queues({
+            "p3": [
+                "# labmon: par=3",
+                "J1|true   # gpus=0 after=U1",
+                "J2|true   # gpus=0 after=U1",
+                "J3|true   # gpus=0 after=U2",
+                "U1|true   # gpus=0",
+                "U2|true   # gpus=0",
+            ],
+            "p2_chain": [
+                "# labmon: par=2",
+                "A|true   # gpus=0 after=B",
+                "B|true   # gpus=0 after=C",
+                "C|true   # gpus=0",
+            ],
+            "p2_ok": [
+                "# labmon: par=2",
+                "M1|true   # gpus=0 after=M3",
+                "M2|true   # gpus=0 after=Y",
+                "M3|true   # gpus=0",
+            ],
+            "helper": [
+                "Y|true   # gpus=0",
+            ],
+        }, "pa")
+        blk = self.blocked(qs)
+        for name in ("J1", "J2", "J3", "A", "B"):
+            self.assertEqual((blk.get(name) or [None])[0], "cycle", blk)
+            self.assertIn("窗口内任务均在等窗口外靠后的任务，请将上游行挪到前面", blk[name][1])
+        self.assertEqual((blk.get("M1") or [None])[0], "wait", blk)
+        self.assertEqual((blk.get("M2") or [None])[0], "wait", blk)
+        # tick 写出 waiting[].dep == "cycle" 与 dep 事件
+        self.w.tick(qs[:1], True)
+        st = json.loads(Path(self.w.p.status).read_text())
+        self.assertEqual({w["name"]: w["dep"] for w in st["waiting"]}, {"J1": "cycle", "J2": "cycle", "J3": "cycle"})
+        self.assertEqual(sorted(e["name"] for e in self.events("dep")), ["J1", "J2", "J3"])
+
 class CrossHostTest(UnitBase):
     """两台 worker 共享一个 HOME（fixtures.Hosts）：一台 tick 写出的状态与用量记录，另一台按共享盘上的真实路径读；推进时钟看过期。"""
 

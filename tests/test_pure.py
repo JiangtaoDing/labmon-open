@@ -107,6 +107,30 @@ class PureBehaviorTest(unittest.TestCase):
         self.assertIsNone(P.script_arg(["python"], "/w"))
         self.assertIsNone(P.script_arg(["/usr/bin/sleep", "10"], "/w"))
 
+    def test_par_window_blocks_and_cycle_wake_key(self):
+        # par=3 窗口内 3 个任务均依赖窗口外上游 -> 检出窗口死锁
+        lanes = [("p1", ["J1", "J2", "J3", "U1", "U2"],
+                  {"J1": [("p1", "U1")], "J2": [("p1", "U1")], "J3": [("p1", "U2")]}, 3)]
+        act = {("p1", n) for n in ("J1", "J2", "J3", "U1", "U2")}
+        self.assertEqual(P.par_window_blocks(lanes, act), {0: (["J1", "J2", "J3"], ["U1", "U2"])})
+        # par=2 间接链式依赖窗口外（A -> B -> C）-> 检出窗口死锁
+        lanes2 = [("p1", ["A", "B", "C"], {"A": [("p1", "B")], "B": [("p1", "C")]}, 2)]
+        self.assertEqual(P.par_window_blocks(lanes2, {("p1", n) for n in ("A", "B", "C")}), {0: (["A", "B"], ["C"])})
+        # par=2 窗口内 B 等另一条清单可解任务 Y -> 不误报
+        lanes3 = [
+            ("p1", ["A", "B", "U"], {"A": [("p1", "U")], "B": [("p1", "Y")]}, 2),
+            ("p1", ["Y"], {}, 1),
+        ]
+        self.assertEqual(P.par_window_blocks(lanes3, {("p1", n) for n in ("A", "B", "U", "Y")}), {})
+        # par=2 先跑完无依赖行 A 后，剩余 [B, C, D] 窗口死锁 -> 提前检出
+        lanes4 = [("p1", ["A", "B", "C", "D"], {"B": [("p1", "D")], "C": [("p1", "D")]}, 2)]
+        self.assertEqual(P.par_window_blocks(lanes4, {("p1", n) for n in ("A", "B", "C", "D")}), {0: (["B", "C"], ["D"])})
+        # cycle_wake_key 规范化路径与去重排序任务名
+        self.assertEqual(
+            P.cycle_wake_key("h1", "/r/proj/", "./sub/../q.txt", ["J2", "J1", "J2"]),
+            "cycle:h1:/r/proj/q.txt:J1,J2",
+        )
+
 
 class SingleSourceIdentityTest(unittest.TestCase):
     def test_board_and_worker_share_identical_objects(self):
@@ -123,7 +147,9 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertIs(collect.is_hold, P.is_hold)
         self.assertIs(users.same_list, P.same_list)
         self.assertIs(waits.job_key, P.job_key)
+        self.assertIs(waits.cycle_wake_key, P.cycle_wake_key)
         self.assertIs(overview.person_use, P.person_use)
+        self.assertIs(overview.cycle_wake_key, P.cycle_wake_key)
         self.assertIs(fleet.mem_unevictable, P.mem_unevictable)
         self.assertIs(fleet.proc_tree, P.proc_tree)
         self.assertIs(fleet.script_arg, P.script_arg)
@@ -133,6 +159,7 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertIs(worker.mem_unevictable, P.mem_unevictable)
         self.assertIs(worker.proc_tree, P.proc_tree)
         self.assertIs(worker.person_use, P.person_use)
+        self.assertIs(worker.par_window_blocks, P.par_window_blocks)
         self.assertIs(worker.script_arg, P.script_arg)
         self.assertEqual(worker.STATUS_STALE_S, P.STALE_S)
 

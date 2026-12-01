@@ -125,6 +125,83 @@ def job_key(name, project):
     return project, name
 
 
+def par_window_blocks(lanes, active, gangs=None):
+    """并行清单（par > 1）窗口死锁判定（唯一实现：worker/deps.py 与 queuectl.py 共用，Python 3.8 纯函数）。
+
+    参数：
+    - lanes：[(project, jobs, deps, par), ...]
+      - jobs：该清单未完成任务列表（在跑的在前，其余按清单顺序）
+      - deps：{任务名: [(依赖项目, 依赖任务), ...]}（只列仍有未满足依赖的任务；在跑任务不列）
+      - par：清单并行数（>= 1）
+    - active：{(项目, 任务), ...}，当前所有仍在排/在跑的活跃任务集合（仅关心落在此集合内的依赖）
+    - gangs：可选 {(项目, 任务): {(项目, 任务), ...}}，同组成组任务集合
+
+    通过可放行性不动点迭代：每轮将「所有 active 内依赖已解、且在所在每条清单剩余未完成列表中下标 < par
+    （成组时同组活跃成员须同时满足）」的任务移入可解集 ok；收敛后，凡 par > 1 且剩余未完成数 > par 的清单，
+    其前 par 格（窗口）已全部卡住、窗口外任务（索引 >= par）永远无法滑入窗口，返回 {清单下标: (win, outside)}。
+    """
+    act = set(active or ())
+    gang_map = gangs or {}
+    rems = [list(jobs) for _, jobs, _, _ in lanes]
+    node_deps = {}
+    node_lanes = {}
+    for i, (proj, jobs, deps, _par) in enumerate(lanes):
+        dmap = deps or {}
+        for n in jobs:
+            k = (proj, n)
+            node_lanes.setdefault(k, []).append(i)
+            ds = node_deps.setdefault(k, set())
+            for dep in dmap.get(n) or ():
+                dk = (dep[0], dep[1])
+                if dk in act:
+                    ds.add(dk)
+    nodes = set(node_lanes)
+    ok = set()
+    changed = True
+    while changed:
+        changed = False
+        in_win = []
+        for i, (proj, _jobs, _deps, par) in enumerate(lanes):
+            p_eff = par if par and par > 1 else 1
+            in_win.append({(proj, n) for n in rems[i][:p_eff]})
+        ready = set()
+        for k in nodes - ok:
+            if not node_deps.get(k, set()).issubset(ok):
+                continue
+            if all(k in in_win[i] for i in node_lanes[k]):
+                ready.add(k)
+        if not ready:
+            break
+        add = set()
+        for k in ready:
+            mates = gang_map.get(k)
+            if mates:
+                grp = (set(mates) | {k}) & nodes
+                if grp.issubset(ready | ok):
+                    add.add(k)
+            else:
+                add.add(k)
+        if not add:
+            break
+        ok |= add
+        changed = True
+        for i, (proj, _jobs, _deps, _par) in enumerate(lanes):
+            rems[i] = [n for n in rems[i] if (proj, n) not in ok]
+    out = {}
+    for i, (_proj, _jobs, _deps, par) in enumerate(lanes):
+        p_eff = par if par and par > 1 else 1
+        if p_eff > 1 and len(rems[i]) > p_eff:
+            out[i] = (rems[i][:p_eff], rems[i][p_eff:])
+    return out
+
+
+def cycle_wake_key(host, root, queue, names):
+    """项目级依赖死锁（cycle）告警的唯一去重键（overview._cycle_wakes 与 waits.wait_check 共用）。"""
+    uniq = sorted({str(n) for n in (names or ()) if n})
+    loc = list_path(root, queue) if root and queue else (uniq[0] if uniq else "")
+    return "cycle:%s:%s:%s" % (host or "", loc, ",".join(uniq))
+
+
 # ---------- 调度与资源计算 ----------
 def overrun_left(el):
     """剩余时长说不准时的估计（秒）：已跑 el 秒的 OVER_FRAC、至少 OVER_MIN_S，不当“马上结束”。"""

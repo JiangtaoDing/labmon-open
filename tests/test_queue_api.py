@@ -87,11 +87,38 @@ class QueueValidationTest(unittest.TestCase):
         self.assertIsNotNone(QCTL.check_local_cycle("a | echo 1 # after=b\nb | echo 2\n", "p1"))
         # 串行清单正序依赖无环
         self.assertIsNone(QCTL.check_local_cycle("a | echo 1\nb | echo 2 # after=a\n", "p1"))
-        # 并行清单不加顺序边：a 等 b 且 b 无依赖不构成环；显式互环仍成环
+        # 并行清单窗口未被占满时：a 等 b 且 b 无依赖不构成环；显式互环仍成环
         self.assertIsNone(QCTL.check_local_cycle("# labmon: par=2\na | echo 1 # after=b\nb | echo 2\n", "p1"))
         self.assertIsNotNone(QCTL.check_local_cycle("# labmon: par=2\na | echo 1 # after=b\nb | echo 2 # afterany=a\n", "p1"))
         # b 已 done 时 a 等 b 不成环
         self.assertIsNone(QCTL.check_local_cycle("a | echo 1 # after=b\nb | echo 2\n", "p1", done={"b"}))
+        # #334：par=3 窗口内前 3 行均等窗口外上游 -> 拦截并提示挪到前面
+        cyc_p3 = QCTL.check_local_cycle(
+            "# labmon: par=3\n"
+            "j1 | echo 1 # after=u1\n"
+            "j2 | echo 2 # after=u1\n"
+            "j3 | echo 3 # afterany=u2\n"
+            "u1 | echo u1\n"
+            "u2 | echo u2\n",
+            "p1",
+        )
+        self.assertIsNotNone(cyc_p3)
+        self.assertIn("并行窗口 par=3 被占满", cyc_p3)
+        self.assertIn("请将上游行挪到前面", cyc_p3)
+        # #334：par=2 间接依赖窗口外（a -> b -> c）-> 拦截；a 无依赖但后续窗口 [b, c] 等窗口外 d -> 拦截
+        self.assertIsNotNone(QCTL.check_local_cycle(
+            "# labmon: par=2\na | echo 1 # after=b\nb | echo 2 # after=c\nc | echo 3\n", "p1"
+        ))
+        self.assertIsNotNone(QCTL.check_local_cycle(
+            "# labmon: par=2\na | echo 1\nb | echo 2 # after=d\nc | echo 3 # after=d\nd | echo 4\n", "p1"
+        ))
+        # #334：par=2 窗口内至少 1 行可放行（或已在 running 中）-> 不误报
+        self.assertIsNone(QCTL.check_local_cycle(
+            "# labmon: par=2\na | echo 1 # after=c\nb | echo 2\nc | echo 3\n", "p1"
+        ))
+        self.assertIsNone(QCTL.check_local_cycle(
+            "# labmon: par=2\na | echo 1 # after=c\nb | echo 2 # after=c\nc | echo 3\n", "p1", running={"a"}
+        ))
 
     def test_check_queue_path_and_cross_project(self):
         nr, nj = QCTL.check_queue_path("/data/alice/proj/", "queues/a.txt")
@@ -270,6 +297,15 @@ class QueueOpsAndServerTest(unittest.TestCase):
             QCTL.add_jobs(amy, "pa", "h1", "q1.txt", ["jx | echo x  # after=j3"], before="j3", snap=self.snap)
         self.assertEqual(cm.exception.code, 400)
         self.assertEqual((self.pa_root / "q1.txt").read_text(), before_txt)
+
+        # #334：远端 _REMOTE_ADD 对 par=3 并行窗口死锁写前拦截 400、不落盘
+        (self.pa_root / "q2.txt").write_text("# labmon: par=3\na1 | echo 1 # after=u1\na2 | echo 2 # after=u1\na3 | echo 3 # after=u1\n")
+        q2_before = (self.pa_root / "q2.txt").read_text()
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.add_jobs(amy, "pa", "h2", "q2.txt", ["u1 | echo u1"], snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertIn("并行窗口 par=3 被占满", cm.exception.msg)
+        self.assertEqual((self.pa_root / "q2.txt").read_text(), q2_before)
 
         # 禁删运行中任务 409
         with self.assertRaises(QCTL.QueueError) as cm:
