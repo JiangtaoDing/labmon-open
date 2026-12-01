@@ -358,6 +358,68 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("a 不在（状态停在 10 分钟 前）", "\n".join(out))
 
+    def test_ephemeral_hosts_do_not_block_deploy_or_tell(self):
+        """#383：临时主机已释放或心跳超时仅提示、不阻断常驻部署与 deploy/tell；在线临时主机正常显示；常驻主机异常仍阻断。"""
+        hosts = [
+            {"id": "a", "auto": True, "status": {"t": 1}, "worker_up": True, "age": 5},
+            {"id": "colab-ok", "ephemeral": True, "released": False, "auto": False, "status": {"t": 1}, "worker_up": True, "age": 12},
+            {"id": "colab-rel", "ephemeral": True, "released": True, "auto": False, "status": {"t": 1}, "worker_up": False, "age": 600},
+            {"id": "colab-down", "ephemeral": True, "released": False, "auto": False, "error": "临时主机已离线", "status": {"t": 1}, "worker_up": False, "age": 900},
+        ]
+        r = self.rig(files=["labmon/serve.py"], hosts=hosts)
+        rc, out = r.run()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(r.tells), 1)
+        text = "\n".join(out)
+        self.assertNotIn("✗ worker：", text)
+        self.assertIn("✓ worker：", text)
+        self.assertIn("a 在写状态（5 秒前）", text)
+        self.assertIn("colab-ok 在写状态（12 秒前）", text)
+        self.assertIn("colab-rel 临时主机已释放", text)
+        self.assertIn("colab-down 临时主机未在线（临时主机已离线，不阻断）", text)
+
+        # 常驻主机异常时仍按原逻辑标 ✗、退出码 1、不发 deploy/tell
+        bad_hosts = [
+            {"id": "a", "auto": True, "status": {"t": 1}, "worker_up": False, "age": 600},
+            {"id": "colab-down", "ephemeral": True, "released": False, "auto": False, "error": "临时主机已离线", "status": {"t": 1}, "worker_up": False, "age": 900},
+        ]
+        r_bad = self.rig(files=["labmon/serve.py"], hosts=bad_hosts)
+        rc, out = r_bad.run()
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(r_bad.tells, [])
+        text_bad = "\n".join(out)
+        self.assertIn("✗ worker：", text_bad)
+        self.assertIn("a 不在（状态停在 10 分钟 前）", text_bad)
+        self.assertIn("colab-down 临时主机未在线（临时主机已离线，不阻断）", text_bad)
+
+    def test_worker_change_skips_ephemeral_hosts(self):
+        """#383：改了 worker 代码时跳过临时主机（不调 worker_start、不写入 deploy_pending），不阻断部署与 deploy/tell。"""
+        hosts = [
+            {"id": "a", "auto": True, "status": {"t": 1}, "worker_up": True, "age": 5},
+            {"id": "colab-ok", "ephemeral": True, "released": False, "auto": False, "status": {"t": 1}, "worker_up": True, "age": 10},
+            {"id": "colab-down", "ephemeral": True, "released": False, "auto": False, "error": "临时主机已离线", "status": {"t": 1}, "worker_up": False, "age": 900},
+        ]
+        r = self.rig(files=["labmon/labmon_worker.py"], hosts=hosts)
+        rc, out = r.run()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([c for c in r.calls if c.startswith("start")], ["start a"])
+        self.assertFalse(r.pending.exists())
+        self.assertEqual(len(r.tells), 1)
+
+    def test_host_check_ephemeral_stale_heartbeat_only_hints(self):
+        """#383：临时主机心跳超过 AGE_OK 时仅提示不失败；常驻主机同条件仍失败。"""
+        good, text = DP.host_check({"generated": 1000, "hosts": [
+            {"id": "colab-slow", "ephemeral": True, "released": False, "worker_up": True, "age": 120, "status": {"t": 880}},
+        ]}, {})
+        self.assertTrue(good, text)
+        self.assertIn("colab-slow 临时主机未在线（状态停在 2 分钟 前，不阻断）", text)
+
+        good_perm, text_perm = DP.host_check({"generated": 1000, "hosts": [
+            {"id": "perm-slow", "worker_up": True, "age": 120, "status": {"t": 880}},
+        ]}, {})
+        self.assertFalse(good_perm, text_perm)
+        self.assertIn("perm-slow 不在（状态停在 2 分钟 前）", text_perm)
+
     def test_waits_for_platform_op_then_pulls(self):
         """平台操作在做：等它做完再 pull。"""
         r = self.rig(files=["labmon/serve.py"], busy=[{"srv": "renew"}, {"srv": "renew"}])

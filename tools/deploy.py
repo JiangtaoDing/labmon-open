@@ -353,17 +353,24 @@ def settle(mark: float | None, started: dict) -> dict | None:
 
 
 def host_check(snap: dict, started: dict) -> tuple[bool, str]:
-    """各主机 worker 在不在写状态：一行文字。stop 过的不查；拉起过的状态时刻（按 generated − age 换到本机时钟）要晚于拉起时刻。"""
+    """各主机 worker 在不在写状态：一行文字。stop 过的不查；临时主机（ephemeral）已释放或未在线仅提示不阻断；拉起过的状态时刻（按 generated − age 换到本机时钟）要晚于拉起时刻。"""
     good, parts = True, []
     for h in snap.get("hosts") or []:
         hid = h["id"]
         if h.get("stopped"):
             parts.append(f"{hid} stop 过、不查")
             continue
+        ephemeral = bool(h.get("ephemeral"))
+        if ephemeral and h.get("released"):
+            parts.append(f"{hid} 临时主机已释放、不查")
+            continue
         if not h.get("worker_up") or h.get("age") is None or h["age"] > AGE_OK:
-            good = False
             why = h.get("error") or h.get("status_error") or ("没有状态" if not h.get("status") else f"状态停在 {config.fmt_dur(h.get('age') or 0)} 前")
-            parts.append(f"{hid} 不在（{why}）")
+            if ephemeral:
+                parts.append(f"{hid} 临时主机未在线（{why}，不阻断）")
+            else:
+                good = False
+                parts.append(f"{hid} 不在（{why}）")
             continue
         ok = hid not in started or state_after(snap, h, started[hid])
         good &= ok
@@ -583,7 +590,7 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
             bad, left = [], []
             for h in snap.get("hosts") or []:
                 hid = h["id"]
-                if h.get("stopped") or not (h.get("auto") or h.get("status")) or not (wk or hid in pend or "*" in pend):
+                if h.get("stopped") or h.get("ephemeral") or not (h.get("auto") or h.get("status")) or not (wk or hid in pend or "*" in pend):
                     continue
                 if h.get("lan_off") or h.get("error"):
                     bad.append(f"{hid} 连不上、worker 没拉起（{h.get('error') or '不在内网'}）")

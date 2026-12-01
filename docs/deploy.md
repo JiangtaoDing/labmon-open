@@ -84,7 +84,7 @@ C=(--cacert ~/.config/labmon/ca.crt -H "Authorization: Bearer $(cat ~/.config/la
    这时第 3、4 步跳过，第 1、6、7 步照做（核对清单里“快照时刻晚于第 4、5 步”这条不用看），在部署报告里写明。
    远端模式由服务端自己重启（等平台操作做完再交给 systemd）：等 `curl -s "${C[@]}" "$URL/api/me"` 的 `commit` 是新提交、`started` 变了。本机模式：`git diff --stat ORIG_HEAD HEAD` 看改了哪些文件，要重启的 `labmon service restart`。
 4. `curl -s "${C[@]}" -X POST -H 'Content-Type: application/json' -d '{}' "$URL/collect?fresh"` 两次（看板只认带 JSON 类型的 POST，#158；要登录，#160）。页面在采集时才按模板重新生成；带 `fresh` 才不被 10 秒的节流挡掉，等请求之后开始的那一轮做完。
-5. 改了 worker（`labmon/labmon_worker.py` 或 `labmon/worker/`，`deploy.has_worker`）的，各在用主机（没 `worker stop` 过、连得上的）`LABMON_TOKEN=$(cat ~/.config/labmon/deploy.token) labmon worker start <主机>`（单条 ssh 打包部署入口与 `worker/` 包并接管任务、不中断；命令行按 `~/.config/labmon/client.toml` 连看板、经 `POST /api/worker/start`，#162），然后再 `POST /collect?fresh` 一次，下面的核对才读得到拉起之后的状态。
+5. 改了 worker（`labmon/labmon_worker.py` 或 `labmon/worker/`，`deploy.has_worker`）的，各在用常驻主机（没 `worker stop` 过、连得上的；推模式临时主机 `ephemeral` 不由看板拉起，直接跳过）`LABMON_TOKEN=$(cat ~/.config/labmon/deploy.token) labmon worker start <主机>`（单条 ssh 打包部署入口与 `worker/` 包并接管任务、不中断；命令行按 `~/.config/labmon/client.toml` 连看板、经 `POST /api/worker/start`，#162），然后再 `POST /collect?fresh` 一次，下面的核对才读得到拉起之后的状态。
    部署的是看板那份 checkout 里 main 上已提交的版本（`workerctl.committed` / `worker_bundle`），分支上没合并的、工作区里没提交的都不会带上去。
 6. 这次带上去的提交改了 `docs/workflow.html` 或 `docs/intro.html` 的，按[流程总览](../AGENTS.md#流程总览)、[项目介绍页](../AGENTS.md#项目介绍页)核对随源码分发的 HTML 文档（脚本不做，结论里点名）。
 7. 按下面的清单核对。
@@ -96,9 +96,9 @@ C=(--cacert ~/.config/labmon/ca.crt -H "Authorization: Bearer $(cat ~/.config/la
 - 没有进行中的平台操作（照第 1 步看）；服务日志重启以来（没重启就是最后一次「服务启动」以来）没有 Traceback：远端模式看 `GET /api/admin/deploy` 的 `tracebacks`（日志在 dashboard-host 的 `<状态根>/labmon.log`），本机模式看 `~/Library/Logs/labmon.log`。
 - 各主机的 worker 在写状态：按 `overview.json` 看，不只看拉起命令的输出（曾经远端最后一句的退出码恒为 0，worker 启动即崩也报“已拉起”，5497dd9）。
   ```bash
-  curl -s "${C[@]}" "$URL/overview.json" | python3 -c 'import json,sys,time; d=json.load(sys.stdin); hm=lambda t: time.strftime("%H:%M:%S", time.localtime(t)) if t else "—"; print("快照", hm(d.get("generated"))); [print(h["id"], h.get("worker_up"), round(h.get("age") or -1), hm((h.get("status") or {}).get("t")), h.get("stopped") or "", h.get("error") or "") for h in d["hosts"]]'
+  curl -s "${C[@]}" "$URL/overview.json" | python3 -c 'import json,sys,time; d=json.load(sys.stdin); hm=lambda t: time.strftime("%H:%M:%S", time.localtime(t)) if t else "—"; print("快照", hm(d.get("generated"))); [print(h["id"], "ephemeral" if h.get("ephemeral") else "", h.get("worker_up"), round(h.get("age") or -1), hm((h.get("status") or {}).get("t")), h.get("stopped") or ("released" if h.get("released") else ""), h.get("error") or "") for h in d["hosts"]]'
   ```
-  快照时刻晚于第 4、5 步；在用的主机 `worker_up` 为真、`age`（距状态里的 `t`）不超过 90 秒；`worker stop` 过、已归还的除外。
+  快照时刻晚于第 4、5 步；在用的常驻主机 `worker_up` 为真、`age`（距状态里的 `t`）不超过 90 秒；`worker stop` 过、已归还的除外。推模式临时主机（`ephemeral`）短生命周期且不由看板拉起，若已释放（`released`）或心跳超时/未在线仅提示、不阻断常驻部署验收与 `deploy/tell` 广播（在线的正常显示）。
   跑了 `worker start` 的，打印出的 `t` 要晚于拉起的时刻。
 - 页面渲染不报错：脚本把看板上的工作台（`/`、`overview.json`、`records.json`）与各项目页下载下来，用 `tests/pages/smoke.js` 在 node 里装进 `tests/pages` 的 DOM 桩，
   按路由渲染（`#/`、每台主机、`#/log`、`#/fleet` 与它的选项卡、每台组内服务器的抽屉、每个项目页），不抛异常、文字里不漏 NaN/undefined/Infinity
