@@ -52,7 +52,7 @@
     labmon fleet [status [id]] | probe <id>                  组内服务器（只读监控，见 fleet.py）：各台现状；立即探一台并列出 GPU 进程与归类
     labmon fleet boot [id] | import <id> <Json 文件>         组内服务器的开机参数：查看；导入网页作业详情里复制的 Json 文件
     labmon secret set|rm platform [--user 账号]               平台密码：在看板服务这台机器上放一次（macOS 钥匙串，Linux 600 权限的文件；输入不回显，见 platform.py）
-    labmon notify test [文字]                               照 ~/.config/labmon/notify.toml 发一条试推到手机（Bark 或 ntfy，见 service.py）
+    labmon notify test [--user 账号] [文字]                  测试看板服务主机上指定账号（缺省为唯一管理员）的个人推送配置（Bark 或 ntfy，见 service.py）
     labmon hostcheck                                        看板服务跑在 WSL 里时：体检所在的 Windows 机（待装更新、待重启、开机时长、内存、隧道；见 hostcheck.py）
     labmon server maint [30m | 2h | 18:30 | 明天 9:00 | off]  看板服务的计划维护：期间 TX 的看门狗与体检不推提醒（最长 1 天；不给参数看现在；见 maint.py）
     labmon server lease [--take | --release]                服务租约：这台看板服务是主还是备用；强制拿到（租约文件写坏了时）；释放（见 lease.py）
@@ -800,10 +800,11 @@ READS = {"status": "项目现状：各主机与卡、各车道、运行中（进
 
 
 def cmd_notify(argv: list[str]) -> int:
-    """labmon notify test [文字]（本机试推）| labmon notify send <消息> [--project ID] [--title 标题] [-c monitor.toml]（实验会话主动推送，#370）。"""
+    """labmon notify test [--user 账号] [文字]（本机试推）| labmon notify send <消息> [--project ID] [--title 标题] [-c monitor.toml]（实验会话主动推送，#370）。"""
     ap = argparse.ArgumentParser(prog="labmon notify", description="手机推送：本机试推（notify test）或实验会话主动推送（notify send）")
     sub = ap.add_subparsers(dest="sub", required=True)
-    sp_t = sub.add_parser("test", help="在看板服务主机上照 notify.toml 同步发一条试推（也弹窗）")
+    sp_t = sub.add_parser("test", help="在看板服务主机上测试指定账号（缺省为唯一管理员）的个人推送配置（也弹窗）")
+    sp_t.add_argument("--user", help="要测试的看板账号名（缺省为唯一管理员账号）")
     sp_t.add_argument("text", nargs="?", help="试推文字（有空格加引号）")
     sp_s = sub.add_parser("send", help="实验会话主动向用户手机发一条推送（经看板接口，受项目/时段/中国节假日白名单与限流约束）")
     sp_s.add_argument("message", help="推送正文（简洁说明需要用户操作或拍板的阻塞事项）")
@@ -812,7 +813,7 @@ def cmd_notify(argv: list[str]) -> int:
     sp_s.add_argument("-c", "--config", default="monitor.toml", help="项目配置文件（缺省 monitor.toml）")
     a = ap.parse_args(argv)
     if a.sub == "test":
-        return S.notify_test(a.text)
+        return S.notify_test(a.text, user=a.user)
     project = (a.project or "").strip()
     if not project:
         cfg_path = Path(a.config)

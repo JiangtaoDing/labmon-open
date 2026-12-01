@@ -102,7 +102,7 @@ labmon project archive|restore <项目 id>  # 项目做完了收起（要求暂�
 labmon host list | return <id> [--now] | restore <id>    # 主机清单：在用 / 借来的 / 已归还，共用共享盘的几台
 labmon borrow <组内服务器> [--until "明天 18:30"] [--for a1]   # 借来用（约定精确到分；要 admin 令牌）；不给参数列出在借的
 labmon fleet [status <id>] | probe <id> | boot [id] | import <id> <Json 文件>   # 组内服务器（看板那台机器上）
-labmon notify test [文字]               # 照 ~/.config/labmon/notify.toml 试推一条到手机（Bark 或 ntfy）
+labmon notify test [--user 账号] [文字] # 在看板主机测试指定账号（缺省为唯一管理员）的个人推送配置（Bark 或 ntfy）
 labmon server maint 30m | 18:30 | off   # 看板服务的计划维护：期间 TX 的看门狗与体检不推（最长 1 天）
 labmon server lease [--take | --release]   # 服务租约：这台看板服务是主还是备用；强制拿到；释放（docs/deploy.md「主与备用」）
 labmon backup pull --to 看板地址 [--ca 证书] | schedule --to … | list | make   # 冷备：笔记本每天经 API 取一份、留 14 份（不含秘密）
@@ -136,7 +136,7 @@ labmon/serve.py         看板服务：各项目、工作台、组内服务器�
 labmon/users.py         看板的账号、会话与令牌：口令哈希、登录限速、作用域、普通用户看到的快照与记录（docs/api.md）
 labmon/deploy.py        看板服务收部署（快进只放 main 的 checkout、按改动等平台操作做完再重启）、在跑哪个提交；部署脚本与它共用的判断（is_doc、日志 Traceback）
 labmon/service.py       用 launchd（macOS）或 systemd（Linux）托管 serve（service install）；服务日志的一行 log；系统通知 notify（macOS 弹窗、推到手机）
-labmon/push.py          推到手机（Bark、ntfy）：读 notify.toml、推一条；只用标准库，TX 上的看门狗拷它用
+labmon/push.py          推到手机（Bark、ntfy）：读推送配置、个人地址白名单校验、推一条；只用标准库，TX 上的看门狗拷它用
 labmon/maint.py         看板服务的计划维护（labmon server maint）：/healthz、体检与总览小卡读它
 labmon/projects.py      项目的登记（状态根的 projects/<id>/：配置、done_when 的文件、输出目录；推 put_config、取 get_config、页面上改 set_config）与归档、恢复
 labmon/projsync.py      项目目录里的 monitor.toml 与看板上那份同步：labmon project push|pull、labmon wait 每轮的 sync

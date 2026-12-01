@@ -8,7 +8,7 @@
     labmon server restore <备份>                           恢复成这台的看板服务（restore；服务装着的先停）
 
 包里有：状态根（state.state_root）下的全部，去掉 SKIP 那几样；主机清单 hosts.toml；manifest.json（何时、哪台、哪个提交、服务里的项目配置）。
-不含秘密：平台密码与登录令牌、推送配置 notify.toml、ssh 私钥、证书私钥都不在状态根里（各在 ~/.config/labmon、钥匙串、~/.ssh），账号库 users.json 只有哈希；
+不含秘密：平台密码与登录令牌、推送配置 notify.d/、ssh 私钥、证书私钥都不在状态根里（各在 ~/.config/labmon、钥匙串、~/.ssh），账号库 users.json 只有哈希；
 本机身份 server.json（服务租约，lease.py）每台各一份，也不进包；主机清单的 [server] 段（入口绑哪、证书、认哪些 Host）也是每台各一份，恢复时留这台原来的（#197）。状态文件都是整体替换，打包时服务在写也只会读到新的或旧的；JSONL 最后半行读时跳过。
 """
 from __future__ import annotations

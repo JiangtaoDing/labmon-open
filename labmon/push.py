@@ -1,10 +1,11 @@
-"""推到手机（#159）：读 notify.toml、推一条（Bark 或 ntfy，Bark 可加密）。
+"""推到手机（#159、#405）：读推送配置（看板 notify.d/<账号>.toml 与看门狗 notify.toml 共用格式）、推一条（Bark 或 ntfy，Bark 可加密）。
 
 只用标准库、不 import 本包：看板服务（service.notify、notify_test）与 TX 上的看门狗（tools/tx/labmon-watch.py，#165）共用这一个文件，
 TX 上不装 labmon，只把它拷过去。所以出错抛自己的 ConfError（ValueError），由调用方转成各自的说法。
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 import json
 import re
 import secrets
@@ -496,12 +497,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def personal(conf: dict, trusted: dict | None) -> dict:
-    """页面提交的个人配置只能推给官方服务或运维本机配置的同渠道端点。"""
+def personal(conf: dict, trusted: Iterable[str] | None = None) -> dict:
+    """个人推送只能推给官方服务或宿主机管理员配置中声明的同渠道端点。"""
     kind = conf["push"]
     allowed = {_SERVERS[kind]}
-    if trusted and trusted["push"] == kind:
-        allowed.add(trusted["server"])
+    if trusted:
+        allowed.update(s.strip().rstrip("/") for s in trusted if isinstance(s, str) and s.strip())
     if conf["server"] not in allowed:
         raise ConfError("个人推送只能使用该渠道的官方地址或管理员配置的地址")
     return {**conf, "personal": True}

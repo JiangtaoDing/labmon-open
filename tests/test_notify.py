@@ -46,20 +46,34 @@ class _Resp:
 
 
 class NotifyBase(unittest.TestCase):
-    """推送配置写在临时目录；去掉 LABMON_NO_NOTIFY；弹窗与 urlopen 打桩，记下发了什么。"""
+    """推送配置写在临时目录；去掉 LABMON_NO_NOTIFY；弹窗与推送请求打桩，记下发了什么。"""
+
+    REAL_USERS = False
 
     def setUp(self):
+        from labmon import users as U
         self.tmp = tempfile.TemporaryDirectory()
         self.conf = Path(self.tmp.name) / "notify.toml"
         env = {k: v for k, v in os.environ.items() if k != "LABMON_NO_NOTIFY"}
         env["LABMON_NOTIFY_CONF"] = str(self.conf)
         self.popups, self.reqs, self.logs = [], [], []
         self.resp = lambda req, timeout: _Resp()
-        for p in (mock.patch.dict(os.environ, env, clear=True),
-                  mock.patch.object(LS, "primary", return_value=True),
-                  mock.patch.object(S, "_popup", lambda msgs: self.popups.extend(msgs)),
-                  mock.patch.object(S, "log", lambda m: self.logs.append(m)),
-                  mock.patch("urllib.request.urlopen", self._urlopen)):
+        opener = mock.Mock()
+        opener.open.side_effect = self._urlopen
+        self.opener = opener
+        patches = [
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(LS, "primary", return_value=True),
+            mock.patch.object(S, "_popup", lambda msgs: self.popups.extend(msgs)),
+            mock.patch.object(S, "log", lambda m: self.logs.append(m)),
+            mock.patch("urllib.request.urlopen", self._urlopen),
+        ]
+        if not self.REAL_USERS:
+            patches.append(mock.patch.object(U, "admins", return_value=["boss"]))
+        self._op_patch = mock.patch.object(P.urllib.request, "build_opener", return_value=opener)
+        self.build_opener = self._op_patch.start()
+        self.addCleanup(self._op_patch.stop)
+        for p in patches:
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self.tmp.cleanup)
@@ -68,9 +82,12 @@ class NotifyBase(unittest.TestCase):
         self.reqs.append((req, timeout))
         return self.resp(req, timeout)
 
-    def write(self, text: str, mode: int = 0o600) -> None:
-        self.conf.write_text(text)
-        os.chmod(self.conf, mode)
+    def write(self, text: str, mode: int = 0o600, user: str = "boss") -> Path:
+        p = S.user_push_file(user)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        os.chmod(p, mode)
+        return p
 
     def send(self, msgs):
         th = S.notify(msgs)
@@ -81,10 +98,24 @@ class NotifyBase(unittest.TestCase):
 
 class NotifyTest(NotifyBase):
     def test_no_config_only_popup(self):
-        # 没有 notify.toml：只弹窗（同 #159 之前），不推
+        # 管理员没配个人推送：只弹窗，不推
         self.assertIsNone(self.send(["a 掉线"]))
         self.assertEqual(self.popups, ["a 掉线"])
         self.assertEqual(self.reqs, [])
+
+    def test_legacy_global_notify_toml_is_ignored(self):
+        # 即使存在旧的全局 notify.toml，看板服务也不再读取（#405 单一配置源）
+        self.conf.write_text('push = "bark"\n[bark]\nkey = "LEGACY"\n')
+        os.chmod(self.conf, 0o600)
+        self.assertIsNone(self.send(["a 掉线"]))
+        self.assertEqual(self.popups, ["a 掉线"])
+        self.assertEqual(self.reqs, [])
+
+    def test_notify_dir_env_override(self):
+        alt = Path(self.tmp.name) / "alt_cfg"
+        with mock.patch.dict(os.environ, {"LABMON_NOTIFY_DIR": str(alt)}):
+            self.assertEqual(S.user_push_file("Boss"), alt / "notify.d" / "boss.toml")
+            self.assertEqual(S.cn_holidays_file(), alt / "cn_holidays.toml")
 
     def test_no_notify_env_sends_nothing(self):
         # LABMON_NO_NOTIFY 一并管推送：弹窗、推送都不发
@@ -113,6 +144,7 @@ class NotifyTest(NotifyBase):
         self.assertEqual(self.logs, [])
 
     def test_bark_server_override(self):
+        # 宿主机上管理员个人配置文件可写自建 Bark 地址
         self.write('push = "bark"\n[bark]\nkey = "K"\nserver = "https://bark.example.org/"\n')
         self.send(["x"])
         self.assertEqual(self.reqs[0][0].full_url, "https://bark.example.org/push")
@@ -174,13 +206,13 @@ class NotifyTest(NotifyBase):
         self.send(["a", "b"])
         self.assertEqual(len(self.reqs), 2)                              # 每条一次，不重试
         self.assertEqual(len(self.logs), 2)
-        self.assertIn("failed to get device token", self.logs[0])
+        self.assertIn("推送失败", self.logs[0])
         self.assertNotIn("SECRETKEY", "".join(self.logs))                 # 日志里不写密钥
 
     def test_bad_config_still_popup(self):
         # 配错：弹窗照弹、不推，记一行日志说错在哪
         for text, word in (('push = "slack"\n', "push"), ('push = "bark"\n', "key"), ('push = "ntfy"\n[ntfy]\n', "topic"),
-                           ('push = "bark"\n[bark]\nkey = "K"\nencrypt_key = "short"\n', "encrypt_key"), ('push = \n', "notify.toml")):
+                           ('push = "bark"\n[bark]\nkey = "K"\nencrypt_key = "short"\n', "encrypt_key"), ('push = \n', "boss.toml")):
             with self.subTest(text=text):
                 self.popups.clear(), self.reqs.clear(), self.logs.clear()
                 self.write(text)
@@ -197,23 +229,35 @@ class NotifyTest(NotifyBase):
 
 
 class PersonalNotifyTest(NotifyBase):
-    def setUp(self):
-        super().setUp()
-        opener = mock.Mock()
-        opener.open.side_effect = self._urlopen
-        p = mock.patch.object(P.urllib.request, "build_opener", return_value=opener)
-        self.build_opener = p.start()
-        self.opener = opener
-        self.addCleanup(p.stop)
-
     def test_personal_push_rejects_unknown_server_and_malformed_kind(self):
-        for form in ({"push": {"bad": "secret"}},
-                     {"push": "ntfy", "ntfy": {"topic": "secret", "server": "http://127.0.0.1:9000"}}):
-            with self.assertRaises(ConfigError) as cm:
-                S.set_user_push("amy", form)
-            self.assertNotIn("secret", str(cm.exception))
-        self.assertFalse(S.user_push_file("amy").exists())
+        for who in ("amy", "boss"):
+            for form in ({"push": {"bad": "secret"}},
+                         {"push": "ntfy", "ntfy": {"topic": "secret", "server": "http://127.0.0.1:9000"}}):
+                with self.assertRaises(ConfigError) as cm:
+                    S.set_user_push(who, form)
+                self.assertNotIn("secret", str(cm.exception))
+            self.assertFalse(S.user_push_file(who).exists())
         self.build_opener.assert_not_called()
+
+    def test_admin_self_hosted_server_allowlist_and_ssrf_boundary(self):
+        # 宿主机上管理员配置文件声明自建 ntfy 地址（如旧 notify.toml 迁移而来）
+        self.write('push = "ntfy"\n[ntfy]\ntopic = "boss-t"\nserver = "https://ntfy.example.org"\n', user="boss")
+        # 管理员自己可正常读取与改 mute/keep_credentials，且保留 personal=True 防重定向
+        cur = S.user_push("boss")
+        self.assertEqual(cur["server"], "https://ntfy.example.org")
+        self.assertTrue(cur.get("personal"))
+        S.set_user_push("boss", {"mute": ["service"]})
+        self.assertEqual(S.user_push("boss")["server"], "https://ntfy.example.org")
+        # 普通用户同渠道可使用管理员自建地址，但跨渠道或内网地址仍被拦截
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-t", "server": "https://ntfy.example.org"}})
+        self.assertEqual(S.user_push("amy")["server"], "https://ntfy.example.org")
+        with self.assertRaises(ConfigError):
+            S.set_user_push("amy", {"push": "bark", "bark": {"key": "k", "server": "https://ntfy.example.org"}})
+        with self.assertRaises(ConfigError):
+            S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-t", "server": "http://127.0.0.1:9000"}})
+        # 管理员也不能经网页 API 把地址改成未授权内网地址
+        with self.assertRaises(ConfigError):
+            S.set_user_push("boss", {"push": "ntfy", "ntfy": {"topic": "boss-t", "server": "http://127.0.0.1:9000"}})
 
     def test_personal_push_is_private_and_targeted(self):
         form = {"push": "ntfy", "ntfy": {"topic": "topicsecret", "token": "token-secret"}}
@@ -231,9 +275,9 @@ class PersonalNotifyTest(NotifyBase):
 
     def test_admin_target_is_not_pushed_twice(self):
         from labmon import users as U
-        self.write('push = "bark"\n[bark]\nkey = "same"\n')
-        S.set_user_push("boss", {"push": "bark", "bark": {"key": "same"}})
-        with mock.patch.object(U, "admins", return_value=["boss"]):
+        S.set_user_push("boss1", {"push": "bark", "bark": {"key": "same"}})
+        S.set_user_push("boss2", {"push": "bark", "bark": {"key": "same"}})
+        with mock.patch.object(U, "admins", return_value=["boss1", "boss2"]):
             self.send(["一条消息"])
         self.assertEqual(len(self.reqs), 1)
 
@@ -328,7 +372,7 @@ class AudienceTest(NotifyBase):
 
 
 class NotifyTestCommand(NotifyBase):
-    """labmon notify test：照配置同步发一条试推，打印后端、目标（密钥打码）与结果。"""
+    """labmon notify test [--user 账号] [文字]：测试指定账号（缺省为唯一管理员）的个人推送配置。"""
 
     def run_cli(self, *args):
         out = io.StringIO()
@@ -341,6 +385,7 @@ class NotifyTestCommand(NotifyBase):
         rc, out = self.run_cli()
         self.assertEqual(rc, 0, out)
         self.assertEqual(len(self.reqs), 1)
+        self.assertIn("boss", out)
         self.assertIn("Bark", out)
         self.assertIn("已发出", out)
         self.assertNotIn("DEVKEY123456", out)                           # 密钥打码
@@ -353,10 +398,46 @@ class NotifyTestCommand(NotifyBase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads(self.reqs[0][0].data)["message"], "你好")
 
+    def test_explicit_user_flag(self):
+        self.write('push = "ntfy"\n[ntfy]\ntopic = "amy-t"\n', user="amy")
+        rc, out = self.run_cli("--user", "amy", "测试指定账号")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("amy", out)
+        self.assertEqual(json.loads(self.reqs[0][0].data)["topic"], "amy-t")
+        self.assertEqual(json.loads(self.reqs[0][0].data)["message"], "测试指定账号")
+
+    def test_multiple_admins_requires_user_flag(self):
+        from labmon import users as U
+        self.write('push = "ntfy"\n[ntfy]\ntopic = "b2"\n', user="boss2")
+        with mock.patch.object(U, "admins", return_value=["boss1", "boss2"]):
+            rc, out = self.run_cli()
+            self.assertEqual(rc, 1)
+            self.assertIn("--user", out)
+            self.assertEqual(self.reqs, [])
+            rc2, out2 = self.run_cli("--user", "boss2")
+            self.assertEqual(rc2, 0, out2)
+            self.assertEqual(len(self.reqs), 1)
+
+    def test_no_admin_returns_error(self):
+        from labmon import users as U
+        with mock.patch.object(U, "admins", return_value=[]):
+            rc, out = self.run_cli()
+        self.assertEqual(rc, 1)
+        self.assertIn("初始化管理员", out)
+        self.assertEqual(self.reqs, [])
+
     def test_not_configured(self):
         rc, out = self.run_cli()
         self.assertEqual(rc, 1)
-        self.assertIn(str(self.conf), out)
+        self.assertIn("我的账号", out)
+        self.assertIn(str(S.user_push_file("boss")), out)
+        self.assertEqual(self.reqs, [])
+        # 若宿主机仍有旧 notify.toml，给出一次性 mv 迁移提示且不发送
+        self.conf.write_text('push = "ntfy"\n[ntfy]\ntopic = "legacy"\n')
+        rc2, out2 = self.run_cli()
+        self.assertEqual(rc2, 1)
+        self.assertIn("chmod 600", out2)
+        self.assertIn(str(self.conf), out2)
         self.assertEqual(self.reqs, [])
 
     def test_bad_config(self):
@@ -396,14 +477,6 @@ def _cn_ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> float
 
 class SessionPushRuleTest(NotifyBase):
     """Issue #370：实验会话主动推送规则解析、跨午夜、中国节假日/调休/跨年退化与局部保密钥更新。"""
-
-    def setUp(self):
-        super().setUp()
-        opener = mock.Mock()
-        opener.open.side_effect = self._urlopen
-        p = mock.patch.object(P.urllib.request, "build_opener", return_value=opener)
-        p.start()
-        self.addCleanup(p.stop)
 
     def test_session_parse_dump_roundtrip_and_validation(self):
         # 旧配置无 [session] 时 dump 不输出 [session]，不污染 notify.toml
@@ -566,6 +639,8 @@ class SessionPushRuleTest(NotifyBase):
 class SessionNotifyAPITest(NotifyBase):
     """Issue #370：POST /api/notify/send、NotifyQuota 限流、接收对象路由、主备拦截、审计隔离与 labmon notify send CLI。"""
 
+    REAL_USERS = True
+
     def setUp(self):
         super().setUp()
         from labmon import projects as PJ, records as RC, state as ST, users as U
@@ -574,11 +649,6 @@ class SessionNotifyAPITest(NotifyBase):
         p_st = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.root)})
         p_st.start()
         self.addCleanup(p_st.stop)
-        opener = mock.Mock()
-        opener.open.side_effect = self._urlopen
-        self._op_patch = mock.patch.object(P.urllib.request, "build_opener", return_value=opener)
-        self._op_patch.start()
-        self.addCleanup(self._op_patch.stop)
         RC._NOTIFY_INFLIGHT.clear()
         self.addCleanup(RC._NOTIFY_INFLIGHT.clear)
         # 初始化账号：管理员 boss1、boss2，普通用户 amy、bob

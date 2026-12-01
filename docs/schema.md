@@ -295,7 +295,7 @@ worker 在共享盘上本机状态目录 `hosts/<主机>/press.jsonl` 每 5 分�
 - `owner`（可选外部机归属账号）与 `ssh_key`（`"managed" | "system"`，缺省 `"system"`；`"managed"` 走 `LABMON_SECRETS/ssh_keys/<owner>/<host_id>` 专用 Ed25519 私钥，强制 `IdentitiesOnly=yes` 与按机 `ControlPath`/独立 `known_hosts`，私钥不进状态根与冷备包）。
 全局快照 `hosts[]` 每项另带 `platform_kind`、`share`、`standalone`；`GET /api/hosts` 另带分类字段与 `ssh_key_mode` / `ssh_key_fp`（绝不返回私钥路径或原文）。
 
-个人推送配置在看板服务那台机器的 `~/.config/labmon/notify.d/<账号>.toml`（600，账号名小写，字段与 `notify.toml` 一致），由「我的账号」保存和试推，不进冷备。
+看板手机推送配置统一保存在看板服务那台机器的 `~/.config/labmon/notify.d/<账号>.toml`（600，账号名小写，唯一配置源，#405），由「我的账号 → 推送」保存和试推，不进冷备。
 
 ## 项目登记（#161）
 

@@ -190,7 +190,7 @@ dashboard-host 还需将同一份 `ca.crt` 公钥复制到 `[server].ca_cert` �
    ```bash
    install -d /opt/labmon-watch /etc/labmon-watch
    install -m 644 tools/tx/labmon-watch.py labmon/push.py /opt/labmon-watch/
-   install -m 600 notify.toml /etc/labmon-watch/notify.toml       # 与 dashboard-host 上 ~/.config/labmon/notify.toml 同一种写法（Bark 或 ntfy）
+   install -m 600 notify.toml /etc/labmon-watch/notify.toml       # 独立看门狗配置文件（Bark 或 ntfy，格式见 docs/workbench.md「系统通知与推送」）
    sed 's/LABMON_PORT/<端口>/' tools/tx/labmon-watch.service > /etc/systemd/system/labmon-watch.service
    install -m 644 tools/tx/labmon-watch.timer /etc/systemd/system/
    systemctl daemon-reload && systemctl enable --now labmon-watch.timer
@@ -241,7 +241,7 @@ labmon server lease --release    # 释放（是这台的才清空）；本机标
 
 - **包里有**：状态根下的全部（快照、记录、用量、组内服务器的状态、账号库 `users.json`、`projects.json` 等）、主机清单 `hosts.toml`，与 `manifest.json`（何时、哪台、哪个提交、服务里的项目配置路径）。
 - 备份文件与笔记本上的备份目录只给自己读（600、700）：里面有账号库的哈希。
-- **不含秘密**：平台密码与登录令牌、推送配置 `notify.toml` 与 `notify.d/`、ssh 私钥、证书私钥都不在状态根里，不进包；账号库只有口令与令牌的哈希。本机身份 `server.json`、服务日志、锁与临时文件也不进。每台机器的秘密各自放一份（[平台密码](#平台密码)）。
+- **不含秘密**：平台密码与登录令牌、推送配置 `notify.d/`、ssh 私钥、证书私钥都不在状态根里，不进包；账号库只有口令与令牌的哈希。本机身份 `server.json`、服务日志、锁与临时文件也不进。每台机器的秘密各自放一份（[平台密码](#平台密码)）。
 - **取**：经内网入口取（`GET /api/admin/backup` 只在内网入口，公网入口回 404，#17）。看板服务那台的管理员建一个 `backup` 令牌，拷到笔记本：
 
 ```bash

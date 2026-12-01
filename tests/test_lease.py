@@ -218,7 +218,7 @@ class GatesTest(Base):
 
     def test_notify_quiet(self):
         # 备用不发系统通知（主那台发）；租约自己的那条 force 照发
-        with mock.patch.dict(os.environ), mock.patch.object(S, "_popup") as pop, mock.patch.object(S, "push_conf", return_value=None):
+        with mock.patch.dict(os.environ), mock.patch.object(S, "_popup") as pop, mock.patch.object(S, "user_push", return_value=None):
             os.environ.pop("LABMON_NO_NOTIFY", None)
             S.notify(["x 掉线"])
             self.assertFalse(pop.called)

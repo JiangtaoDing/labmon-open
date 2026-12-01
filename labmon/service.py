@@ -12,7 +12,7 @@ macOS 用 launchd（~/Library/LaunchAgents/com.labmon.serve.plist），Linux 用
 
 一台机器一个服务，多个项目共用（各有自己的 /p/<id>/）。日志（LOG）在 macOS 上是 ~/Library/Logs/labmon.log，Linux 上是 <状态根>/labmon.log，
 超过 1 MB 挪成 labmon.log.1（只留一份旧的）。
-系统通知也在这里（notify）：macOS 弹窗；~/.config/labmon/notify.toml 配了的同时推到手机（Bark 或 ntfy，#159，docs/workbench.md「系统通知与推送」）。
+系统通知也在这里（notify）：macOS 弹窗；在网页「我的账号 → 推送」配了个人推送（~/.config/labmon/notify.d/<账号>.toml）的同时推到手机（Bark 或 ntfy，#159、#167、#405，docs/workbench.md「系统通知与推送」）。
 """
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def rotate_log() -> None:
 
 def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, cat: str | None = None) -> threading.Thread | None:
     """系统通知：只收给用户看的文字（掉线与恢复、租期、预备续租、借用、共享盘、平台操作结果；只给实验会话的项目告警与 wake 不进来，#142）。
-    to 为空是给管理员的（现有的提醒都是）：macOS 上弹窗，推到 notify.toml 配的与各管理员自己填的推送（#167，同一个目标只推一次）；
+    to 为空是给管理员的（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一个目标只推一次）；
     to 给了几个账号（#167：主机掉线恢复给能用它的人、普通用户项目的告警给主人），只推到他们各自在「我的账号」填的，不弹窗。
     cat 为推送事件类别（push.EVENT_CATS，#352）：按各配置的 mute 偏好过滤，关闭的类别静默不发；测试推送不经本函数不受过滤影响。
     推送另起一个线程逐条推，不等它：失败只记服务日志、不重试，不挡采集。返回推送线程（没推就是 None）。
@@ -82,10 +82,6 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, ca
     confs = []
     if to is None:
         _popup(msgs)
-        try:
-            confs.append(push_conf())
-        except ConfigError as e:
-            log(f"推送没发：{e}")
         from . import users                             # users 经 projects 间接 import 了 lease 等，延迟 import
         names = users.admins()
     else:
@@ -119,25 +115,22 @@ def _popup(msgs: list[str]) -> None:
         subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
 
 
-# ---------------- 推到手机（#159；推送本身在 push.py，TX 的看门狗共用） ----------------
-def notify_file() -> Path:
-    """推送配置（维护者手写，600 权限，不进仓库与备份）；LABMON_NOTIFY_CONF 改路径（测试夹具指到不存在的文件）。"""
-    return Path(os.environ.get("LABMON_NOTIFY_CONF", "~/.config/labmon/notify.toml")).expanduser()
+# ---------------- 推到手机（#159、#167、#405；推送本身在 push.py，TX 的看门狗共用） ----------------
+def _notify_root() -> Path:
+    """推送与本地节假日配置根目录（缺省 ~/.config/labmon）：优先读 LABMON_NOTIFY_DIR，
+    兼容历史测试夹具设置的 LABMON_NOTIFY_CONF（取其父目录）。"""
+    if d := os.environ.get("LABMON_NOTIFY_DIR"):
+        return Path(d).expanduser()
+    if p := os.environ.get("LABMON_NOTIFY_CONF"):
+        return Path(p).expanduser().parent
+    return Path("~/.config/labmon").expanduser()
 
 
 def cn_holidays_file() -> Path:
-    """可选本地中国法定节假日覆写表（~/.config/labmon/cn_holidays.toml，#370）；测试通过 LABMON_CN_HOLIDAYS 或 LABMON_NOTIFY_CONF 隔离。"""
+    """可选本地中国法定节假日覆写表（~/.config/labmon/cn_holidays.toml，#370）；测试通过 LABMON_CN_HOLIDAYS / LABMON_NOTIFY_DIR / LABMON_NOTIFY_CONF 隔离。"""
     if p := os.environ.get("LABMON_CN_HOLIDAYS"):
         return Path(p).expanduser()
-    return notify_file().with_name("cn_holidays.toml")
-
-
-def push_conf() -> dict | None:
-    """读推送配置（push.load）：没有文件、没写 push 返回 None（只弹窗）；写错抛 ConfigError。每次发都重读，改了不用重启服务。"""
-    try:
-        return P.load(notify_file())
-    except P.ConfError as e:
-        raise ConfigError(str(e)) from None
+    return _notify_root() / "cn_holidays.toml"
 
 
 def _push_all(confs: list[dict], msgs: list[str]) -> None:
@@ -151,9 +144,23 @@ def _push_all(confs: list[dict], msgs: list[str]) -> None:
                 log(f"推送失败（{P.KINDS[conf['push']]}）：{error}；消息：{m[:80]}")
 
 
-# 每人自己的推送（#167）：「我的账号」里填，存在 notify.toml 旁边的 notify.d/<账号>.toml（600，写法同 notify.toml，不进仓库与备份）
+# 每人自己的推送（#167、#405）：「我的账号」里填，存在 ~/.config/labmon/notify.d/<账号>.toml（600，不进仓库与备份）
 def user_push_file(name: str) -> Path:
-    return notify_file().with_name("notify.d") / f"{name.lower()}.toml"
+    return _notify_root() / "notify.d" / f"{name.lower()}.toml"
+
+
+def _trusted_servers(kind: str) -> set[str]:
+    """宿主机上各管理员配置文件中声明的同渠道自建地址白名单（防网页 API 触发 SSRF）。"""
+    from . import users
+    out: set[str] = set()
+    for admin in users.admins():
+        try:
+            c = P.load(user_push_file(admin))
+        except P.ConfError:
+            continue
+        if c and c["push"] == kind:
+            out.add(c["server"])
+    return out
 
 
 def user_push(name: str) -> dict | None:
@@ -166,11 +173,7 @@ def user_push(name: str) -> dict | None:
 
 
 def _personal_push(conf: dict) -> dict:
-    try:
-        trusted = push_conf()
-    except ConfigError:
-        trusted = None
-    return P.personal(conf, trusted)
+    return P.personal(conf, _trusted_servers(conf["push"]))
 
 
 def push_view(name: str, *, admin: bool = False, now: float | None = None) -> dict:
@@ -318,25 +321,41 @@ def user_push_test(name: str) -> str:
     return f"已推到 {P.target(c)}，看手机有没有收到"
 
 
-def notify_test(text: str | None = None) -> int:
-    """labmon notify test：照配置同步发一条试推（也弹窗），打印后端、目标与结果。0 发出去了，1 没配推送或没发出去，3 配置写错。"""
-    path = notify_file()
+def notify_test(text: str | None = None, user: str | None = None) -> int:
+    """labmon notify test [--user 账号] [文字]：在看板服务主机上测试指定账号（缺省为唯一管理员）的个人推送配置（也弹窗）。
+    0 发出去了，1 没配推送/账号不明确或没发出去，3 配置写错。"""
     if os.environ.get("LABMON_NO_NOTIFY"):
         print("[labmon] 设着 LABMON_NO_NOTIFY，弹窗与推送都不发")
         return 1
+    target_user = (user or "").strip()
+    if not target_user:
+        from . import users
+        admins = users.admins()
+        if len(admins) == 1:
+            target_user = admins[0]
+        elif len(admins) > 1:
+            print(f"[labmon] 看板有多个管理员（{', '.join(admins)}），请用 --user <账号> 指定要测试的账号")
+            return 1
+        else:
+            print("[labmon] 尚未初始化管理员账号：请先完成看板初始化并在网页「我的账号 → 推送」配置，或用 --user <账号> 指定")
+            return 1
+    path = user_push_file(target_user)
     try:
-        conf = push_conf()
+        conf = user_push(target_user)
     except ConfigError as e:
         print(f"[labmon] {e}", file=sys.stderr)
         return 3
     if conf is None:
-        print(f"[labmon] 没配推送：在 {path} 写 push = \"bark\" 或 \"ntfy\" 和对应的一节（写法见 docs/workbench.md「系统通知与推送」）")
+        print(f"[labmon] 账号 {target_user} 还没配推送：请在看板网页「我的账号 → 推送」配置并测试（文件：{path}）")
+        legacy = _notify_root() / "notify.toml"
+        if legacy.is_file():
+            print(f"[labmon] 检测到旧的全局配置 {legacy}，可执行：mkdir -p {path.parent} && mv {legacy} {path} && chmod 600 {path}")
         return 1
     if path.stat().st_mode & 0o077:
         print(f"[labmon] {path} 别人也能读，里面有推送密钥：chmod 600 {path}")
     msg = text or f"labmon 试推：收到这条说明手机推送配好了（{fmt_time(time.time(), sec=True)}）"
     _popup([msg])
-    print(f"[labmon] 推到 {P.target(conf)}")
+    print(f"[labmon] 推给 {target_user}（{P.target(conf)}）")
     try:
         P.one(conf, msg)
     except P.ERRORS as e:
