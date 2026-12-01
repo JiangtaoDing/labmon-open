@@ -1039,9 +1039,9 @@ function extHostDrawer(id) {
   const adv = `<details class="dfold" data-extadv${st.advOpen || advDirty ? " open" : ""}>
       <summary>高级选项（工作目录、Python 与磁盘水位）</summary>
       <div class="aform ext-grid" style="margin-top:8px">
-        ${inp("data_root", "工作目录", "~/.local/share/labmon/work", "", "ext-span")}
+        ${inp("data_root", "工作目录", isAg ? "~/.local/share/labmon/work 或 D:/labmon-work" : "~/.local/share/labmon/work", "", "ext-span")}
         ${wslMntWarn}
-        ${inp("python", "远端 Python", "python3")}
+        ${inp("python", "远端 Python", isAg ? "python3 或 C:/Python311/python.exe" : "python3")}
         ${inp("disk_quota_gb", "工作区配额（GiB）", "留空不限", 'type="number" min="1"')}
         ${inp("disk_warn_gb", "磁盘预警线（GiB）", "20", 'type="number" min="0"')}
         ${inp("disk_stop_gb", "磁盘停止线（GiB）", "10", 'type="number" min="0"')}

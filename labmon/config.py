@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 
 from .records import log_events
 from .state import state_root, write_atomic
-from .worker.pure import GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, is_pool_id, pool_host_id, pool_id_of  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_pool_id, norm_path, pool_host_id, pool_id_of  # noqa: F401 — 与 worker 共用唯一实现
 
 # 计划项（分组）、项目、共享盘上各人的配色顺序；配置里写 color 可覆盖
 PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#888780"]
@@ -190,10 +190,15 @@ def host_ssh_key(h: dict | None) -> str:
     return v
 
 
+def _norm_win_path(p: str) -> str:
+    """仅对 Windows 盘符路径或含反斜杠路径复用 worker.pure.norm_path，保持纯 POSIX 路径的符号链接/.. 语义不变。"""
+    return norm_path(p) if ("\\" in p or WIN_DRIVE_RE.match(p)) else p
+
+
 def home_key(h: dict) -> tuple:
     """主机的 worker_home 共享域唯一键（唯一实现）：共享盘主机按路径共用 ("shared", worker_home)；
     独立主机按主机隔离 ("host", id, worker_home)，防止多台独立机默认路径撞名串扰。"""
-    wh = str(h["worker_home"]).rstrip("/")
+    wh = _norm_win_path(str(h["worker_home"])).rstrip("/")
     return ("host", str(h["id"]), wh) if is_standalone(h) else ("shared", wh)
 
 
@@ -236,9 +241,10 @@ def host_defaults(h: dict) -> dict:
     h["share"] = sh
     h["ssh_key"] = sk
     h.setdefault("label", h["id"])
-    h.setdefault("worker_home", h["data_root"].rstrip("/") + "/labmon")
+    dr_base = _norm_win_path(str(h["data_root"])).rstrip("/")
+    h.setdefault("worker_home", dr_base + "/labmon")
     if standalone:
-        h.setdefault("local_dir", h["data_root"].rstrip("/") + "/.tmp")
+        h.setdefault("local_dir", dr_base + "/.tmp")
         h.setdefault("disk_warn_gb", DISK_WARN_GB)
         h.setdefault("disk_stop_gb", DISK_STOP_GB)
     # 与其它主机共用的目录（如 NFS 的 /root/data1）：归还后经别的主机读队列状态；第一个由 worker 按人统计用量（组内服务器的「共享盘」）

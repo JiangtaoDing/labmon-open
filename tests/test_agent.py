@@ -1508,5 +1508,131 @@ class AgentMultiHostIsolationTest(unittest.TestCase):
         self.assertEqual(pub_projs, {"proj-boss", "proj-alice"})
 
 
+class AgentWindowsPathValidationTest(unittest.TestCase):
+    """Issue #413：出站 Agent 外部主机支持合法 Windows 盘符 data_root 与 python 路径，同时守住安全与 SSH 边界。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        fixtures.add_account("boss", "admin", "cli", person="BOSS")
+        self.admin = U.Ident("boss", "admin", frozenset({"admin", "read", "project"}), "token", "k-boss")
+
+    def test_agent_accepts_and_normalizes_windows_paths_and_roundtrips_hosts_toml(self):
+        res = EH.add_external({
+            "id": "win-pc",
+            "label": "Windows 工作站",
+            "transport": "agent",
+            "platform_kind": "none",
+            "data_root": r"c:\labmon-work\\",
+            "python": r"c:\Python311\python.exe",
+        }, self.admin)
+        h = res["host"]
+        self.assertEqual(h["data_root"], "C:/labmon-work")
+        self.assertEqual(h["python"], "C:/Python311/python.exe")
+        self.assertEqual(h["worker_home"], "C:/labmon-work/labmon")
+        self.assertEqual(h["local_dir"], "C:/labmon-work/.tmp")
+
+        # 盘符根目录保留 D:/ 且派生目录正常，支持 MSYS2 风格正斜杠 python 路径
+        res2 = EH.edit_external("win-pc", {
+            "data_root": "d:\\",
+            "python": "C:/msys64/ucrt64/bin/python.exe",
+        }, self.admin)
+        h2 = res2["host"]
+        self.assertEqual(h2["data_root"], "D:/")
+        self.assertEqual(h2["python"], "C:/msys64/ucrt64/bin/python.exe")
+        self.assertEqual(h2["worker_home"], "D:/labmon")
+        self.assertEqual(h2["local_dir"], "D:/.tmp")
+
+        # 重新从 hosts.toml 加载无拦截、字段一致
+        loaded = next(x for x in CF.active_hosts() if x["id"] == "win-pc")
+        self.assertEqual(loaded["data_root"], "D:/")
+        self.assertEqual(loaded["python"], "C:/msys64/ucrt64/bin/python.exe")
+        self.assertEqual(loaded["worker_home"], "D:/labmon")
+        self.assertEqual(loaded["local_dir"], "D:/.tmp")
+
+    def test_config_host_defaults_and_home_key_handle_windows_backslashes(self):
+        h1 = CF.host_defaults({"id": "win-a", "transport": "agent", "standalone": True, "data_root": r"D:\labmon-work\\"})
+        self.assertEqual(h1["worker_home"], "D:/labmon-work/labmon")
+        self.assertEqual(h1["local_dir"], "D:/labmon-work/.tmp")
+        h2 = CF.host_defaults({"id": "win-a", "transport": "agent", "standalone": True, "data_root": "d:/labmon-work"})
+        self.assertEqual(CF.home_key(h1), CF.home_key(h2))
+        h_root = CF.host_defaults({"id": "win-root", "transport": "agent", "standalone": True, "data_root": "D:\\"})
+        self.assertEqual(h_root["worker_home"], "D:/labmon")
+        self.assertEqual(h_root["local_dir"], "D:/.tmp")
+        # 纯 POSIX 路径含符号链接/.. 时保持既有解析语义，不提前折叠
+        h_posix = CF.host_defaults({"id": "posix-a", "ssh": "u@h", "data_root": "/mnt/alias/../work/"})
+        self.assertEqual(h_posix["worker_home"], "/mnt/alias/../work/labmon")
+        self.assertEqual(CF.home_key(h_posix), ("shared", "/mnt/alias/../work/labmon"))
+
+    def test_agent_rejects_unsafe_windows_data_root_and_python(self):
+        bad_roots = [
+            "D:/labmon/../evil",
+            r"C:\labmon\..\evil",
+            "D:/labmon\nwork",
+            "D:/labmon\x00work",
+            "D:/lab<bad>",
+            "D:/lab|bad",
+            "D:/a:b",
+            "C:relative",
+            "C:",
+            r"\\server\share\work",
+        ]
+        for dr in bad_roots:
+            with self.subTest(data_root=dr):
+                with self.assertRaises(U.Denied) as cm:
+                    EH._norm_path(dr, "data_root", allow_win=True)
+                self.assertEqual(cm.exception.code, 400)
+
+        bad_pys = [
+            r"C:\Python311\python.exe;calc",
+            r"C:\Python311\python.exe && whoami",
+            'C:\\Python311\\"python.exe"',
+            "C:/Python311/'python.exe'",
+            "C:/Python311/python.exe\nid",
+            "C:/Python311/python.exe|cat",
+            r"C:\Python311\\",
+            "C:/",
+            "C:python.exe",
+            r"C:\a:b\python.exe",
+            r"C:\Python311\..\evil.exe",
+            r"\\server\share\python.exe",
+        ]
+        for py in bad_pys:
+            with self.subTest(python=py):
+                with self.assertRaises(U.Denied) as cm:
+                    EH._norm_python(py, allow_win=True)
+                self.assertEqual(cm.exception.code, 400)
+
+    def test_ssh_host_keeps_posix_only_constraints(self):
+        with self.assertRaises(U.Denied) as cm1:
+            EH.add_external({
+                "id": "ssh-box", "transport": "ssh", "ssh": "ubuntu@203.0.113.20",
+                "data_root": "D:/labmon-work",
+            }, self.admin)
+        self.assertEqual(cm1.exception.code, 400)
+
+        with self.assertRaises(U.Denied) as cm2:
+            EH.add_external({
+                "id": "ssh-box2", "transport": "ssh", "ssh": "ubuntu@203.0.113.21",
+                "python": r"C:\Python311\python.exe",
+            }, self.admin)
+        self.assertEqual(cm2.exception.code, 400)
+
+        # Agent 切回 SSH 时若未同步替换 Windows 路径也必须拦截
+        EH.add_external({
+            "id": "win-switch", "transport": "agent", "platform_kind": "none",
+            "data_root": "D:/labmon-work", "python": "C:/Python311/python.exe",
+        }, self.admin)
+        with self.assertRaises(U.Denied) as cm3:
+            EH.edit_external("win-switch", {
+                "transport": "ssh", "ssh": "ubuntu@203.0.113.22",
+            }, self.admin)
+        self.assertEqual(cm3.exception.code, 400)
+        ok = EH.edit_external("win-switch", {
+            "transport": "ssh", "ssh": "ubuntu@203.0.113.22", "ssh_key": "system",
+            "data_root": "~/.local/share/labmon/work", "python": "python3",
+        }, self.admin)
+        self.assertEqual(ok["host"]["transport"], "ssh")
+
+
 if __name__ == "__main__":
     unittest.main()

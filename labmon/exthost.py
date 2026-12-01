@@ -33,12 +33,15 @@ from .config import (
     remove_host, server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
-from .worker.pure import is_wsl_mnt, wsl_mnt_warn
+from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
 
 HOST_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 RESERVED_IDS = frozenset({"pool", "new", "all", "local-reserved"})
 SSH_TARGET_RE = re.compile(r"^(?:([A-Za-z0-9._][A-Za-z0-9._-]{0,63})@)?([A-Za-z0-9._][A-Za-z0-9._-]{0,252}|\[[0-9A-Fa-f:.]+\])$")
 PYTHON_RE = re.compile(r"^[A-Za-z0-9._/~@-]+$")
+WIN_PYTHON_RE = re.compile(r"^[A-Za-z]:[\\/][A-Za-z0-9._/\\@-]*[A-Za-z0-9._@-]$")
+_WIN_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_BAD_CHARS = frozenset('<>:"|?*')
 FORBIDDEN_KEY_FIELDS = frozenset({"private_key", "ssh_private_key", "identity_file", "key_pem", "pem", "key_content", "key_file"})
 EXT_PLATFORM_KINDS = tuple(k for k in PLATFORM_KINDS if k != "scm")
 TEST_TIMEOUT_S = 15
@@ -204,24 +207,39 @@ def _norm_num(data: dict, key: str, what: str, *, lo: float = 0.0, hi: float = 1
     return int(x) if x.is_integer() else round(x, 2)
 
 
-def _norm_path(raw, what: str) -> str | None:
+def _norm_path(raw, what: str, *, allow_win: bool = False) -> str | None:
     if raw is None or str(raw).strip() == "":
         return None
     s = str(raw).strip()
-    if any(c in s for c in ("\n", "\r", "\x00")) or not (s.startswith("/") or s == "~" or s.startswith("~/")):
-        raise U.Denied(400, f"{what}必须是绝对路径或以 ~/ 开头（不能含换行）：{raw!r}")
-    if ".." in s.split("/"):
+    if any(ord(c) < 32 or c == "\x7f" for c in s):
+        raise U.Denied(400, f"{what}不能包含换行或控制字符：{raw!r}")
+    if _WIN_ABS_PATH_RE.match(s):
+        if not allow_win:
+            raise U.Denied(400, f"{what}必须是绝对路径或以 ~/ 开头（SSH 主机不支持 Windows 盘符路径）：{raw!r}")
+        if any(c in _WIN_BAD_CHARS for c in s[2:]):
+            raise U.Denied(400, f"{what}包含非法字符：{raw!r}")
+        if ".." in path_parts(s):
+            raise U.Denied(400, f"{what}不能包含 ..：{raw!r}")
+        return norm_path(s)
+    if not (s.startswith("/") or s == "~" or s.startswith("~/")):
+        hint = "或 Windows 盘符绝对路径（如 D:/labmon-work）" if allow_win else ""
+        raise U.Denied(400, f"{what}必须是绝对路径、以 ~/ 开头{hint}（不能含换行）：{raw!r}")
+    if ".." in path_parts(s):
         raise U.Denied(400, f"{what}不能包含 ..：{raw!r}")
-    return s.rstrip("/") or "/"
+    return norm_path(s)
 
 
-def _norm_python(raw) -> str | None:
+def _norm_python(raw, *, allow_win: bool = False) -> str | None:
     if raw is None or str(raw).strip() == "":
         return None
     s = str(raw).strip()
-    if not PYTHON_RE.fullmatch(s):
-        raise U.Denied(400, f"python 路径格式不对：{raw!r}")
-    return s
+    if PYTHON_RE.fullmatch(s):
+        return s
+    if allow_win and WIN_PYTHON_RE.fullmatch(s):
+        if ".." in path_parts(s):
+            raise U.Denied(400, f"python 路径不能包含 ..：{raw!r}")
+        return norm_path(s)
+    raise U.Denied(400, f"python 路径格式不对：{raw!r}")
 
 
 def _norm_lease(raw) -> str | None:
@@ -349,8 +367,11 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
     if len(label) > LABEL_MAX:
         raise U.Denied(400, f"显示名最多 {LABEL_MAX} 个字")
 
-    data_root = _norm_path(data["data_root"], "data_root") if "data_root" in data else (existing.get("data_root") if existing else None)
-    python = _norm_python(data["python"]) if "python" in data else (existing.get("python") if existing else None)
+    win_ok = tr == "agent"
+    raw_dr = data["data_root"] if "data_root" in data else (existing.get("data_root") if existing else None)
+    raw_py = data["python"] if "python" in data else (existing.get("python") if existing else None)
+    data_root = _norm_path(raw_dr, "data_root", allow_win=win_ok)
+    python = _norm_python(raw_py, allow_win=win_ok)
     lease_until = _norm_lease(data["lease_until"]) if "lease_until" in data else (existing.get("lease_until") if existing else None)
 
     warn_gb = _norm_num(data, "disk_warn_gb", "磁盘预警线", lo=0, hi=100000, allow_zero=True) if "disk_warn_gb" in data else (existing.get("disk_warn_gb") if existing else None)
