@@ -2,7 +2,7 @@
 
 [`labmon/worker/`](../labmon/worker/) 与入口脚本 [`labmon/labmon_worker.py`](../labmon/labmon_worker.py) 一起打包部署到服务器上跑（单条 ssh 传 `worker_home/labmon_worker.py` 与 `worker_home/worker/`），取代各项目自带的 `gpu_queue.sh`。每台主机一个 worker，
 统一调度这台主机上登记的所有队列：准入、公平份额、独占、临时指令、保活。只用 Python 3.8 标准库，不 import 本包。
-模块划分：`pure`（看板与 worker 共用的纯常量与纯函数）、`common`（常量、路径与基础读写）、`queue`（登记、清单与本地依赖）、`disk`（共享盘与本地盘扫描）、`measure`（主机与进程采样）、`keepalive`（保活、看门狗与借来主机）、`deps`（任务依赖与成组）、`sched`（估计、时长、记账与准入）、`forecast`（推演）、`offers`（挪法建议）、`core`（`Worker` 主类与主循环）、`fit`（开车道与选台评估）、`cli`（命令行入口）。
+模块划分：`pure`（看板与 worker 共用的纯常量、路径归一化与纯函数）、`osutil`（Linux / macOS / Windows 薄 OS 适配层）、`common`（常量、路径与基础读写）、`queue`（登记、清单与本地依赖）、`disk`（共享盘与本地盘扫描）、`measure`（主机与进程采样）、`keepalive`（保活、看门狗与借来主机）、`deps`（任务依赖与成组）、`sched`（估计、时长、记账与准入）、`forecast`（推演）、`offers`（挪法建议）、`core`（`Worker` 主类与主循环）、`fit`（开车道与选台评估）、`cli`（命令行入口）。
 设计与依据见 [scheduler.md](scheduler.md)；工作台怎么显示它见 [workbench.md](workbench.md)。
 
 ## 命令
@@ -58,6 +58,15 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 - 在无 `/proc` / cgroup / `nvidia-smi` 的 macOS 上，worker 自动回退轻量 POSIX 采集：`ps -ax`（按 `ppid + pgid` 归集，显式置 `sid=None` 避开 macOS `ps -o sess=0`、保留 `rss` 与 `ticks` 差分算 `cpu_used`）+ `vm_stat` + `sysctl`（`hw.memsize` / `hw.ncpu` / `kern.boottime`）+ `os.statvfs`。
 - **桌面留核保护**：macOS 缺省保留 `MACOS_RESERVE_CPUS = 2` 核给系统桌面（`cpu_quota = max(1, nproc - 2)`，`cpu_quota_src = "macos_default"`），可通过主机 `cpu_quota` 配置调大到 `nproc` 或调小（`sched.json` 免重启生效）；小于 `64 GiB` 的机器内存准入余量按 `min(8, max(1, 0.125 × limit))` 适配。
 - **Apple Silicon MPS 单逻辑卡保守准入**：检测到 `Darwin` + `arm64` 且无 `nvidia-smi` 时暴露单逻辑 MPS 卡（`uuid = "mps-0"`, `backend = "mps"`, `util = null`）：保守容量 `min(0.65 × 总内存, max(1, 总内存 − 4 GiB))`（可经 `mps_vram_gb` 覆盖），可用显存按系统统一内存余量 `max(0, total − anon)` 与容量取小，跳过 `unacct_vram` 且不误报 `gpu_idle`；**默认单卡互斥**（`WHY["mps_busy"]`，真放行/推演/`fit`/`offers` 一致；`gpus=0` 纯 CPU 任务照常并发），日志匹配 `MPS backend out of memory` 记为 `vram` OOM；Intel Mac 或无 GPU 时请求 `gpus>0` 报 `本机无可用 GPU（仅支持 gpus=0 纯 CPU 任务）`，不误报 `nvidia-smi`。
+
+**原生 Windows Worker（不依赖 WSL2，#403）**：
+- 同一套 `labmon/worker/` 经薄 OS 适配层 `labmon/worker/osutil.py`（纯 Python 3.8+ 标准库 + `ctypes` + `nvidia-smi`，零第三方依赖）直接运行在原生 Windows（个人机或实验室固定 Windows GPU 服务器）：
+  - **跨平台文件锁与原子写盘**：移除顶层 `import fcntl`，Windows 经 Win32 `LockFileEx`（缺失句柄时回退 `msvcrt.locking`）实现互斥锁，原子替换对短暂共享读冲突做短退避重试；
+  - **进程树与 Win32 Job Object**：队列任务以 `CREATE_NEW_PROCESS_GROUP` 启动并绑定 Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）；优雅停发 `CTRL_BREAK_EVENT`，宽限期满后经 `TerminateJobObject` 原子清理整棵训练子进程树；worker 正常退出或 `--replace` 升级前对存活任务调用 `detach()` 清除 `KILL_ON_JOB_CLOSE` 后释放句柄，保证在跑任务不中断并可由新 worker 无缝接管；`--daemon` 使用 `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW`，`worker stop`/`--replace` 经 `hosts/<主机>/stop.req` + `stopped` 通知后台 worker 优雅退出；
+  - **低优先级防桌面卡顿**：现有 `cpu_only_nice`（纯 CPU 任务降优先级）及环境变量 `LABMON_LOW_PRIORITY=1` 在 Windows 上统一映射为 `BELOW_NORMAL_PRIORITY_CLASS`，与同一套 `sched.py` 配额/内存余量准入协同工作；
+  - **纯 Python `.env` 与 PowerShell / cmd 执行**：摆脱对 `bash -c` 的依赖，纯 Python 解析 `.env`（兼容 `export`、单双引号、转义、注释、变量展开与 CRLF），默认经 PowerShell 执行清单命令并可靠写入 `<名称>.rc`，可设 `LABMON_WIN_SHELL=cmd` 切至 `cmd.exe`；
+  - **Win32 资源、进程与磁盘采集**：GPU 复用 `nvidia-smi`（兜底查找 `System32` / `NVSMI` 目录）；内存、全机 CPU、开机时刻与进程树经 `ctypes` 调用 `GlobalMemoryStatusEx`、`GetSystemTimes`、`GetTickCount64`、`CreateToolhelp32Snapshot`、`GetProcessTimes`、`GetProcessMemoryInfo` 接入 `host_info` / `scan_procs` / `mem_of` / `cpu_since`；磁盘余量统一经 `shutil.disk_usage`，扫描无 `st_blocks` 时回退 `st_size`；`worker.pure.norm_path`/`list_path`/`same_list` 统一规整 `C:\...` 与 `C:/...` 盘符路径；Windows 默认旁路 `keepalive.py`（`no_ka=True`）；
+  - **常驻计划任务**：安装与卸载方式见 [deploy.md「原生 Windows Worker 常驻计划任务」](deploy.md#原生-windows-worker-常驻计划任务不依赖-wsl2)。
 
 ## 清单与状态
 

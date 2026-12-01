@@ -269,3 +269,25 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
 可选 `ka_bin` 指定现有 `ka.env`（保活的配置）所在目录；它经 `KA_BIN` 传给 worker，借来的主机继承既有主机模板中的这一项。未配置时 worker 查找自身目录下的 `keepalive/bin`；没有 `ka.env` 时 worker 不管保活，也不会替部署方创建保活。停启保活的 `ka.sh` 由 labmon 随 worker 发到 `worker_home`（[fleet.md「ka.sh」](fleet.md#kash)，#105），`ka_bin` 里原有的那份不再由 worker 调用。既有 `ka.env` 的 `AGRI_ROOT`、`AGRI_KA_DIR`、`AGRI_KA_SCRIPT` 接口仍受支持。
 
 仓库等待默认指向公开仓库，可用 `python3.11 -I tools/issue_watch.py --repo owner/name wait` 覆盖。各仓库的已见编号分别放在 `<状态根>/issue_watch/<owner>--<name>.json`，不会把旧库的同号 Issue 当成已见；新空库可直接启动等待。
+
+## 原生 Windows Worker 常驻计划任务（不依赖 WSL2）
+
+仅面向被控端 Windows Worker / Agent（看板服务端 `labmon serve` 仍部署于 Linux / WSL2 / macOS，#403）。仓库在 `tools/win/` 下提供安装与卸载脚本（沿用 `install-wu-task.ps1` 的安全规范与 SID ACL 校验）：
+
+1. **个人机登录自启（`-Mode UserLogon`，默认，免管理员权限）**：
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\install-worker-task.ps1 -HostId win-pc
+   ```
+   - 缺省工作目录 `%LOCALAPPDATA%\labmon\work`（`worker_home` 为 `<DataRoot>\labmon`，包装脚本在 `%LOCALAPPDATA%\labmon\service\run-worker-<HostId>.ps1`）；
+   - 当前用户登录 Windows 后隐藏后台常驻运行，默认开启 `LABMON_LOW_PRIORITY=1`（进程优先级 `BELOW_NORMAL_PRIORITY_CLASS`）避免实验影响桌面交互；可传 `-CpuQuota <核数>` 进一步限制 CPU 记账上限，或传 `-LowPriority:$false` 关闭。
+2. **实验室固定 Windows GPU 服务器开机自启（`-Mode MachineBoot`，需“以管理员身份运行”）**：
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\install-worker-task.ps1 -HostId lab-win-01 -Mode MachineBoot
+   ```
+   - 包装脚本落在 `C:\ProgramData\labmon\worker`，实际执行的代码目录（缺省 `C:\ProgramData\labmon\runtime`，与工作区 `DataRoot` 分离）及入口脚本/令牌目录链一并接受严格校验与 ACL 加固（拒绝重解析点、仅允许 `SYSTEM` 与 `Administrators` 写入、普通用户只读）；默认以 `SYSTEM`（可用 `-RunAsUser` 指定服务账号）在开机时自启，默认不开启低优先级以满速利用 GPU/CPU。
+3. **通用稳定性与 `#402` Agent 参数预留**：
+   - 计划任务强制设置 `ExecutionTimeLimit = 0`（避免 Windows 计划任务默认 72 小时强杀长训练）、异常退出每 1 分钟自动重试（最多 999 次）、笔记本插拔电源不中断；
+   - 如需接入 `#402` 出站 HTTPS Agent，可传入 `-AgentScript <labmon_agent.py 路径> -ServerUrl <看板 URL> -TokenFile <主机令牌文件路径> [-CaCert <CA 证书路径>]`（令牌仅经受保护文件读取，绝不写入计划任务命令行）。
+4. **更新与卸载**：
+   - 再次运行 `install-worker-task.ps1` 即幂等更新包装脚本与计划任务；
+   - 卸载运行 `tools\win\uninstall-worker-task.ps1 -HostId <主机id> [-Mode UserLogon|MachineBoot]`，会先触发 worker 优雅退出（保留在跑任务）、注销计划任务并可选清理包装脚本，**绝不删除用户实验数据目录与历史状态**。

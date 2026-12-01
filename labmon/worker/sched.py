@@ -1101,7 +1101,7 @@ def cpu_line(st):
     if not info:
         return None
     q, n = info.get("cpu_quota"), info.get("nproc")
-    if info.get("os") == "darwin":
+    if info.get("os") in ("darwin", "windows"):
         if n and info.get("cpu_quota_src") == "macos_default":
             host = "本机 %d 核（默认留 %d 核给桌面）" % (n, _C.MACOS_RESERVE_CPUS)
         else:
@@ -1109,7 +1109,8 @@ def cpu_line(st):
     else:
         host = "nproc 报的 %d 是宿主机的核数" % n if n else ""
     if not q:
-        return "CPU：容器没设配额，不按核记账" + ("（%s）" % host if host else "")
+        unit = "本机" if info.get("os") in ("darwin", "windows") else "容器"
+        return "CPU：%s没设配额，不按核记账" % unit + ("（%s）" % host if host else "")
     cap = room.get("cpu_cap") or _M.cpu_cap(q, info.get("cpu_quota_src"))
     cards = info.get("gpus") or ()
     rsv = gpu_cpu_reserve(cards, cap)

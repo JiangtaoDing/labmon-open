@@ -63,6 +63,7 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
   - `exclusive=gpu|host`：独占模式。
   - `io=heavy|light`：IO 类型（仅记录）。
 - 同名 `.env` 文件声明 `PY`、`QUEUE_STATE`、`QUEUE_LOGS` 与 `PYTHONPATH`（worker 启动会清空外层 PYTHONPATH）；不同清单的 `QUEUE_STATE` 必须隔离。
+- **原生 Windows 主机注意**：队列命令默认由 PowerShell 执行（无需 WSL2 / `bash`，可设 `LABMON_WIN_SHELL=cmd` 切至 `cmd.exe`）。在 Windows 主机清单里引用环境变量请用 PowerShell 语法（如 `& $env:PY train.py`、`python train.py`，`cmd` 模式下用 `%PY%`），避免写 bash 专属语法（如 `VAR=1 cmd`、`[[ -f ... ]]`）；清单的 `.env` 由纯 Python 解析（兼容常见 `KEY=VAL`、`export`、引号、注释与 `$VAR` 展开），路径使用 `/` 或 `\` 均可（盘符路径如 `C:/work/projects/...` 或 `C:\work\projects\...` 会自动归一化匹配）。
 
 ## 进度行（必须）
 

@@ -1,6 +1,5 @@
 """worker 基础常量、环境变量路径、文件与锁、JSONL 与通用辅助函数（Python 3.8 标准库）。"""
 import contextlib
-import fcntl
 import glob
 import json
 import os
@@ -9,6 +8,7 @@ import subprocess
 import time
 from pathlib import PurePosixPath
 
+from . import osutil as _OS
 from . import pure as _P
 from .pure import (  # noqa: F401 — 经 common 与包顶层兼容导出
     GIB,
@@ -51,13 +51,13 @@ CG = os.environ.get("LABMON_CGROUP", "/sys/fs/cgroup")
 NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
-DATA_ROOT = os.path.expanduser(os.environ.get("LABMON_DATA_ROOT") or os.path.dirname(HOME.rstrip("/")))  # 工作根目录（优先 LABMON_DATA_ROOT，兼容旧反推）
+DATA_ROOT = os.path.expanduser(os.environ.get("LABMON_DATA_ROOT") or os.path.dirname(HOME.rstrip("/\\")))  # 工作根目录（优先 LABMON_DATA_ROOT，兼容旧反推）
 
 
-LOCAL = os.path.expanduser(os.environ.get("LABMON_LOCAL") or "/tmp/labmon")   # 本地临时目录：单格临时、项目缓存、单元申请
+LOCAL = os.path.expanduser(os.environ.get("LABMON_LOCAL") or _OS.default_local_dir())   # 本地临时目录：单格临时、项目缓存、单元申请
 
 
-ROOTFS = os.environ.get("LABMON_ROOTFS", "/")           # 容器根盘（续租、容器重启会清空）：开机以来的新写入按它算、扫它（LocalDisk）；测试指到假目录
+ROOTFS = os.environ.get("LABMON_ROOTFS") or _OS.default_rootfs()           # 容器根盘（续租、容器重启会清空）：开机以来的新写入按它算、扫它（LocalDisk）；测试指到假目录
 
 
 SLOTS = os.environ.get("LABMON_SLOTS", os.path.join(LOCAL, "slots"))   # 单元申请的交换目录：容器本地盘，不走 NFS
@@ -374,17 +374,17 @@ def now_str(t=None):
 
 def read(p, default=None):
     try:
-        with open(p) as f:
+        with open(p, encoding="utf-8", errors="replace") as f:
             return f.read().strip()
     except OSError:
         return default
 
 
 def write(p, s):
-    tmp = p + ".tmp"
-    with open(tmp, "w") as f:
+    tmp = (p + ".tmp.%d" % os.getpid()) if _OS.is_windows() else (p + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(s)
-    os.replace(tmp, p)
+    _OS.atomic_replace(tmp, p)
 
 
 def queue_stop_path(mode, root=None):
@@ -392,12 +392,15 @@ def queue_stop_path(mode, root=None):
     if mode in (None, "", "boundary", "term"):
         return None
     if isinstance(mode, str) and mode.startswith("file:") and "\x00" not in mode:
-        path = PurePosixPath(mode[5:])
+        raw = mode[5:].replace("\\", "/")
+        if _P.WIN_DRIVE_RE.match(raw) or raw.startswith("//"):
+            raise ValueError("stop 要用 boundary、term，或 file: 加清单目录内的相对路径")
+        path = PurePosixPath(raw)
         if path.parts and not path.is_absolute() and ".." not in path.parts:
             if root is None:
                 return path
             base = os.path.realpath(root)
-            parent = os.path.realpath(os.path.join(base, str(path.parent)))
+            parent = os.path.realpath(os.path.join(base, *path.parent.parts)) if path.parent.parts else base
             target = os.path.realpath(os.path.join(parent, path.name))
             if target != base and all(os.path.commonpath((base, p)) == base for p in (parent, target)):
                 # 原有原子替换语义：最终一项是符号链接时，替换链接本身。
@@ -417,14 +420,17 @@ def queue_root_ok(root, data_root=None):
     if not inside:
         raise ValueError(
             "独立主机须在 %s/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
-            "（如确需原地运行，可在 hosts.toml 设 allow_outside_root = true）" % dr.rstrip("/")
+            "（如确需原地运行，可在 hosts.toml 设 allow_outside_root = true）" % dr.rstrip("/\\")
         )
     return target
 
 
 def write_queue_stop(root, mode, text):
-    """沿 ROOT 逐层打开解析后的目录，替换时不跟随符号链接。"""
+    """沿 ROOT 逐层打开解析后的目录，替换时不跟随符号链接（Windows 走安全路径校验与重解析点拦截）。"""
     target = queue_stop_path(mode, root)
+    if _OS.is_windows() or not (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")):
+        _OS.write_queue_stop_win(root, target, text)
+        return
     folders, name = os.path.split(target)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with contextlib.ExitStack() as stack:
@@ -436,7 +442,7 @@ def write_queue_stop(root, mode, text):
         tmp = ".labmon-stop-" + os.urandom(12).hex()
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=directory)
         try:
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
             os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
         except BaseException:
@@ -452,22 +458,29 @@ def read_pid(p):
 
 @contextlib.contextmanager
 def flock(path, *, required=False):
-    """同一文件读改写的互斥（锁在旁边的 .lock 上，write 是整体替换、锁不能加在文件自己上）：
+    """同一文件读改写的互斥（锁在旁边的 .lock 上，write 是整体替换、锁不能加在文件自己上；跨平台经 osutil.lock_file）：
     overrides.json 被命令行 override add/rm 与 worker（到期清理、pause --now 记 applied）同时改，events.jsonl 启动时截断与随时追加。"""
-    with open(path + ".lock", "w") as f:
+    with open(path + ".lock", "a+") as f:
+        tok = None
         try:
-            fcntl.flock(f, fcntl.LOCK_EX)
+            tok = _OS.lock_file(f)
         except OSError:                           # 共享盘没起 lockd 时锁不上：已有操作沿用原口径
             if required:
                 raise
-        yield
+        try:
+            yield
+        finally:
+            _OS.unlock_file(tok)
 
 
 def posix_fallback_ok():
     """无 /proc 时是否启用轻量 POSIX（macOS/BSD）采集回退（#114）：
+    - 原生 Windows 绝不触发 POSIX 回退（走 win_probe_ok）；
     - LABMON_NO_POSIX=1 强制关闭；
     - LABMON_POSIX_PROBE=1 强制开启（单测显式测回退路径用）；
     - 缺省仅当 PROC 指向真实 "/proc" 且该目录不存在时启用（Linux 环境与指向假目录的测试夹具均不触发）。"""
+    if _OS.is_windows():
+        return False
     if os.environ.get("LABMON_NO_POSIX") == "1":
         return False
     if os.environ.get("LABMON_POSIX_PROBE") == "1":
@@ -476,7 +489,9 @@ def posix_fallback_ok():
 
 
 def cmdline(pid):
-    """进程命令行；不存在或已成僵尸返回 None。没有 /proc 时（macOS/BSD 与本机测试）退回 ps。"""
+    """进程命令行；不存在或已成僵尸返回 None。Windows 走 Win32 PEB/映像路径查询；无 /proc 的 POSIX（macOS/BSD）退回 ps。"""
+    if _OS.is_windows():
+        return _OS.win_cmdline(pid)
     if not os.path.isdir("/proc"):
         try:
             r = subprocess.run(["ps", "-p", str(pid), "-o", "stat=,args="], capture_output=True, text=True, timeout=5).stdout.strip()
@@ -526,6 +541,7 @@ class Paths:
         self.sched = os.path.join(self.dir, "sched.json")          # 看板写来的调度设置（用户级主机清单的 [sched]）：policy 读
         self.returned = os.path.join(self.dir, "returned.json")    # 看板写来的已归还主机（含平台上关了机的自用主机）：peers 读，offers 不让它们挡
         self.stopped = os.path.join(self.dir, "stopped")          # 手动停的标记：本机看板见到它就不自动拉起
+        self.stop_req = os.path.join(self.dir, "stop.req")        # Windows 后台 worker 优雅退出请求（含目标 PID，#403）
         self.frozen = os.path.join(self.dir, "frozen.json")        # 借来的主机上暂停着的保活看门狗（还卡时 thaw 恢复）与可能的看门狗
         self.press = os.path.join(self.dir, "press.jsonl")         # 主机的 CPU 与 IO 压力每 5 分钟一行（Worker.press 写，留 14 天；共享盘延迟的基线 io_base 按它算）
         self.gang = os.path.join(self.dir, "gang.json")            # 本机成组成员此刻怎样（gang_publish 写，同组别的主机读；建了不删）
@@ -535,18 +551,32 @@ class Paths:
 
 
 def project_dir(root):
-    """队列所属项目在共享盘上的目录：projects/<项目>/ 或第一级目录。"""
-    rel = os.path.relpath(root, DATA_ROOT) if root.startswith(DATA_ROOT.rstrip("/") + "/") else None
-    parts = [x for x in (rel or "").split("/") if x]
+    """队列所属项目在共享盘/工作盘上的目录：projects/<项目>/ 或第一级目录（兼容 POSIX 与 Windows 盘符路径）。"""
+    if not _P.path_under(root, DATA_ROOT):
+        return None
+    r_norm, d_norm = _P.norm_path(root), _P.norm_path(DATA_ROOT)
+    prefix = d_norm if d_norm.endswith("/") else d_norm + "/"
+    rel = r_norm[len(prefix):] if len(r_norm) > len(prefix) else ""
+    parts = _P.path_parts(rel)
     if not parts:
         return None
-    return os.path.join(DATA_ROOT, *parts[:2]) if parts[0] == "projects" and len(parts) > 1 else os.path.join(DATA_ROOT, parts[0])
+    base = DATA_ROOT.rstrip("/\\")
+    sep = "\\" if ("\\" in DATA_ROOT and "/" not in DATA_ROOT) else "/"
+    sub = parts[:2] if parts[0] == "projects" and len(parts) > 1 else parts[:1]
+    return base + sep + sep.join(sub)
 
 
 def project_of(root):
-    """队列目录属于哪个项目：共享盘根下 projects/<项目>/ 或第一级目录名（与工作台的归属一致）。"""
-    rel = os.path.relpath(root, DATA_ROOT) if root.startswith(DATA_ROOT.rstrip("/") + "/") else root
-    parts = [x for x in rel.split("/") if x]
+    """队列目录属于哪个项目：工作盘根下 projects/<项目>/ 或第一级目录名（与工作台的归属一致，兼容 Windows 路径）。"""
+    if _P.path_under(root, DATA_ROOT):
+        r_norm, d_norm = _P.norm_path(root), _P.norm_path(DATA_ROOT)
+        prefix = d_norm if d_norm.endswith("/") else d_norm + "/"
+        rel = r_norm[len(prefix):] if len(r_norm) > len(prefix) else ""
+    else:
+        rel = _P.norm_path(root)
+        if _P.WIN_DRIVE_RE.match(rel):
+            rel = rel[2:]
+    parts = _P.path_parts(rel)
     return parts[1] if parts[:1] == ["projects"] and len(parts) > 1 else (parts[0] if parts else root)
 
 
@@ -610,12 +640,14 @@ def parse_boottime(text):
 
 
 def pstart(pid):
-    """进程启动时刻（Linux 为时钟滴答，macOS/BSD 无 /proc 回退为整型 epoch 秒）：认 PID 有没有被复用；读不到为 None。"""
+    """进程启动时刻（Linux 为时钟滴答，Windows/macOS 无 /proc 回退为整型 epoch 秒）：认 PID 有没有被复用；读不到为 None。"""
     try:
         with open(os.path.join(PROC, str(pid), "stat")) as f:
             return int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, IndexError, ValueError):
         pass
+    if _OS.win_probe_ok(PROC):
+        return _OS.win_proc_start(pid)
     if not posix_fallback_ok():
         return None
     try:
@@ -630,15 +662,21 @@ def pstart(pid):
 
 def started_at(pid):
     """进程启动时刻（epoch 秒）= Linux `/proc/stat` btime + pstart / SC_CLK_TCK；
+    Windows 无 /proc 时：pid == 1 读 `GetTickCount64`，其余读 `GetProcessTimes`；
     macOS/BSD 无 /proc 时：pid == 1 优先读 `sysctl -n kern.boottime`，其余回退 `pstart(pid)`（epoch 秒）；读不到为 None。
     容器/主机启动时刻（host_info 取 PID 1）、保活进程什么时候起来的（ka_groups）共用。"""
     try:
         with open(os.path.join(PROC, str(pid), "stat")) as f:
             t = int(f.read().rsplit(")", 1)[1].split()[19])
         btime = int(next(ln.split()[1] for ln in (read(os.path.join(PROC, "stat"), "") or "").splitlines() if ln.startswith("btime")))
-        return btime + t / os.sysconf("SC_CLK_TCK")
+        return btime + t / _OS.clk_tck()
     except (OSError, StopIteration, IndexError, ValueError):
         pass
+    if _OS.win_probe_ok(PROC):
+        if pid == 1:
+            return _OS.win_boot_time(time.time())
+        v = _OS.win_proc_start(pid)
+        return float(v) if v is not None else None
     if not posix_fallback_ok():
         return None
     if pid == 1:
@@ -667,12 +705,12 @@ def load_jsonl(path):
 def append_jsonl(path, row, keep_s=None):
     """JSONL 续写一行（用量记录、事件、主机压力历史共用；要互斥的调用方自己加 flock）。
     keep_s：按行里的 t 修剪，第一行早于保留期一天以上时整份重写一次（不是每次追加都重写）。"""
-    with open(path, "a") as f:
+    with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
     if keep_s:
         now = time.time()
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8", errors="replace") as f:
                 first = json.loads(f.readline()).get("t") or 0
         except (OSError, ValueError, AttributeError):
             first = 0

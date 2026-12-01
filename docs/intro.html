@@ -2,7 +2,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>labmon 介绍</title>
 <meta name="claude:viewport-fit-sides" content="cover">
-<meta name="description" content="labmon 是什么、各部分怎么配合、看板上各块的意思、日常怎么用，以及准入、保底 CPU 核、放行顺序、推演、依赖、成组起跑、估时、借用、共有型算力池、普通用户与组员机自动接入、外部独立机（Linux/WSL2/macOS MPS）、Colab 临时主机、保活、续租、掉线判定这些关键机制的图解。">
+<meta name="description" content="labmon 是什么、各部分怎么配合、看板上各块的意思、日常怎么用，以及准入、保底 CPU 核、放行顺序、推演、依赖、成组起跑、估时、借用、共有型算力池、普通用户与组员机自动接入、外部独立机（Linux/WSL2/原生 Windows/macOS MPS）、Colab 临时主机、保活、续租、掉线判定这些关键机制的图解。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+SC:wght@400;500;700&display=swap">
@@ -179,10 +179,10 @@ html { scroll-behavior: smooth; }
 <header>
   <div class="kicker">labmon · 项目介绍 · 内容随当前源码版本维护</div>
   <h1>labmon 介绍</h1>
-  <p class="lede">labmon 让多项目、多角色共用实验室 GPU 服务器、共有型算力池、外租或自有独立机（Linux / WSL2 / macOS MPS）与 Colab 临时实例：每台常驻机一个 worker 统一决定谁什么时候用哪张卡，一个看板把项目、主机、算力池与组内资源收在一处看，实验会话只管写清单和处理告警。</p>
+  <p class="lede">labmon 让多项目、多角色共用实验室 GPU 服务器、共有型算力池、外租或自有独立机（Linux / WSL2 / 原生 Windows / macOS MPS）与 Colab 临时实例：每台常驻机一个 worker 统一决定谁什么时候用哪张卡，一个看板把项目、主机、算力池与组内资源收在一处看，实验会话只管写清单和处理告警。</p>
   <p class="rule"><b>以规则文档为准。</b>本页给人看，概括功能与算法；和 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a> 与 <a href="https://github.com/SmallSpider0/labmon-open/tree/main/docs">docs/</a> 不一致时照它们。文中的数字（阈值、倍数、时长）都从代码里核对过，改了代码以代码为准。</p>
   <ul class="facts" aria-label="几个数">
-    <li><b>每台 1 个 worker · 10 秒一轮</b>单文件，只用 Python 3.8 标准库；支持 Linux / WSL2 / macOS</li>
+    <li><b>每台 1 个 worker · 10 秒一轮</b>单文件，只用 Python 3.8 标准库；支持 Linux / WSL2 / 原生 Windows / macOS</li>
     <li><b>共有算力池 · 即时落机与窃取</b>多池隔离，<code>pool</code> / <code>pool:&lt;id&gt;</code> 入口，空闲窃取与自动撤离</li>
     <li><b>推演往后排 7 天</b>真放行与推演共用同一份准入与公平份额</li>
     <li><b>组内机 10 分钟一探 · 账号隔离</b>未开账号只读；已开账号组员机默认自动接入本人调度</li>
@@ -214,7 +214,7 @@ html { scroll-behavior: smooth; }
   <h2>各部分怎么配合</h2>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 920 540" role="img" aria-label="左侧为使用端与看板服务（实验会话、labmon serve 与管理员/普通用户浏览器）；右侧为实验室共享盘集群（自用与共有池主机、借来与已开账号组员机、未开账号组员机）、外部独立主机（Linux/WSL2/macOS MPS 零私钥 SSH）、Colab 临时实例（HTTPS Push）以及 SCM 平台">
+      <svg viewBox="0 0 920 540" role="img" aria-label="左侧为使用端与看板服务（实验会话、labmon serve 与管理员/普通用户浏览器）；右侧为实验室共享盘集群（自用与共有池主机、借来与已开账号组员机、未开账号组员机）、外部独立主机（Linux/WSL2/原生 Windows/macOS MPS）、Colab 临时实例（HTTPS Push）以及 SCM 平台">
         <defs>
           <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="a1r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -276,8 +276,8 @@ html { scroll-behavior: smooth; }
 
         <rect class="node-r" x="506" y="362" width="194" height="86" rx="6"/>
         <text class="t" x="520" y="384">外部独立主机</text>
-        <text class="s" x="520" y="404">Linux / WSL2 / macOS MPS</text>
-        <text class="s" x="520" y="422">零私钥 SSH · 本地工作盘</text>
+        <text class="s" x="520" y="404">Linux / WSL2 / Windows / macOS</text>
+        <text class="s" x="520" y="422">零私钥 SSH · 原生计划任务</text>
         <text class="s" x="520" y="440">disk_gate · unacct_vram</text>
 
         <rect class="node-c" x="710" y="362" width="194" height="86" rx="6"/>
@@ -308,7 +308,7 @@ html { scroll-behavior: smooth; }
     <figcaption>看板与实验室主机、外部独立机之间统一复用 SSH 长连接（每台一条）；Colab 临时实例无 SSH，改用项目令牌每 30 秒 HTTPS Push 上报。集群内 worker 之间不直连，靠共享盘互读状态；独立机则由看板下发裁剪历史 <code>hist_shared.json</code>。</figcaption>
   </figure>
   <div class="parts">
-    <div class="part"><h3>服务器端 worker</h3><div class="where">labmon/worker/ · labmon_worker.py</div><p>每台常驻主机一个（兼容 Linux、WSL2 与 macOS），调度这台上所有项目的队列：资源估计、准入、GPU 保底核、放行顺序、推演、保活、记用量。worker 被停或升级时任务照跑，新 worker 接管。</p></div>
+    <div class="part"><h3>服务器端 worker</h3><div class="where">labmon/worker/ · labmon_worker.py</div><p>每台常驻主机一个（兼容 Linux、WSL2、原生 Windows 与 macOS），调度这台上所有项目的队列：资源估计、准入、GPU 保底核、放行顺序、推演、保活、记用量。worker 被停或升级时任务照跑，新 worker 接管。</p></div>
     <div class="part"><h3>工作台与共有算力池</h3><div class="where">/ · #/pool · overview.html</div><p>各主机的资源与任务、总览 CPU 折线与纯 CPU 行、共有型算力池多池摘要与内网 GUI 管理、跨项目放行顺序与推演、调度卡、租期与续租、外部机接入抽屉与记录页。</p></div>
     <div class="part"><h3>账号与两个入口</h3><div class="where">users.py · /login · #/fleet/people</div><p>看板一律要登录：浏览器用口令，脚本用令牌。管理员能做全部，并在账号详情可单独开启公网平台操作许可（续租、借还、保活守护；部署、冷备、账号与池管理始终只在内网）。普通用户管理自己的项目（最多 20 个含归档，每天最多 10 份报告，同时最多 8 个 <code>labmon wait</code>）、最多 3 台私有外部机，并在「我的资源」查看本人共享盘、本人持有服务器与所属算力池聚合概况（非池成员不可见；他人服务器、人员管理与平台操作仅管理员可用）。内网入口在实验室内网（可配 HTTPS），公网入口经隧道挂在反代之后（随机路径前缀 + 客户端证书），看门狗每 5 分钟探 <code>/healthz</code>。</p></div>
     <div class="part"><h3>项目看板</h3><div class="where">/p/&lt;id&gt;/ · page.html</div><p>一个项目一张：时间线（已跑、在跑、推演的排队、依赖连线、空档原因、主机行 GPU + 青绿 CPU 双折线与纯 CPU 行）、计划项进度、运行中任务的速度与预计结束、告警与 Colab 引导。</p></div>
@@ -1221,11 +1221,11 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
 
   <!-- 外部独立主机兼容与零私钥接入 -->
   <div class="algo" id="a-ext">
-    <h3>外部独立主机兼容与零私钥接入<span class="tag">Linux · WSL2 · macOS MPS · disk_gate</span></h3>
-    <p class="prose">外租云主机、实验室之外的 Linux / Windows WSL2 工作站或 macOS（含 Apple Silicon MPS）无需挂实验室共享盘即可接入调度。通过总览或「我的账号 → 我的外部主机」抽屉（命令行 <code>labmon host add|edit|test|key|rm</code>）走<strong>零私钥上传</strong>流程：看板生成专用 Ed25519 公钥与一行授权命令，普通用户可自助管理最多 3 台本人私有外部机。</p>
+    <h3>外部独立主机兼容与零私钥接入<span class="tag">Linux · WSL2 · 原生 Windows · macOS MPS · disk_gate</span></h3>
+    <p class="prose">外租云主机、实验室之外的 Linux / Windows（原生免 WSL2 或 WSL2）工作站或 macOS（含 Apple Silicon MPS）无需挂实验室共享盘即可接入调度。通过总览或「我的账号 → 我的外部主机」抽屉（命令行 <code>labmon host add|edit|test|key|rm</code>）走<strong>零私钥上传</strong>流程：看板生成专用 Ed25519 公钥与一行授权命令，普通用户可自助管理最多 3 台本人私有外部机；原生 Windows 还可直接用 <code>tools/win/install-worker-task.ps1</code> 注册登录自启或开机自启常驻计划任务。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 298" role="img" aria-label="上半部分：零私钥接入三步——看板生成专用 Ed25519 密钥对、复制一行 authorized_keys 命令到目标机、单次测试连通并支持轮换与删除销毁；下半部分：独立 Linux、Windows WSL2（unacct_vram 外部占卡暂停与 /mnt/c 9p 预警）、macOS（轻量 POSIX、桌面留 2 核、Apple Silicon MPS 单逻辑卡互斥）三平台适配，底部为本地工作盘 WorkDisk 与 disk_gate 闸门">
+        <svg viewBox="0 0 760 396" role="img" aria-label="上半部分：零私钥接入三步——看板生成专用 Ed25519 密钥对、复制一行 authorized_keys 命令到目标机、单次测试连通并支持轮换与删除销毁；中间部分：独立 Linux、Windows WSL2、原生 Windows（免 WSL2、Win32 Job Object 与计划任务）、macOS / Apple Silicon MPS 四平台适配；底部为本地工作盘 WorkDisk 与 disk_gate 闸门">
           <defs>
             <marker id="ae1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -1246,41 +1246,48 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
           <path class="edge" d="M240,61 H268" marker-end="url(#ae1)"/>
           <path class="edge" d="M490,61 H518" marker-end="url(#ae1)"/>
 
-          <text class="m" x="20" y="114">三平台 worker 兼容</text>
+          <text class="m" x="20" y="114">四平台 worker 兼容（共用唯一 labmon/worker/ 调度核）</text>
 
-          <rect class="node" x="20" y="124" width="224" height="100" rx="6"/>
+          <rect class="node" x="20" y="124" width="352" height="94" rx="6"/>
           <text class="t" x="34" y="146">独立 Linux</text>
-          <text class="s" x="34" y="166">· 完整 nvidia-smi + cgroup</text>
-          <text class="s" x="34" y="184">· 无共享盘依赖，独立记账</text>
-          <text class="s" x="34" y="202">· 看板下发 hist_shared.json</text>
+          <text class="s" x="34" y="166">· 完整 nvidia-smi + cgroup，无共享盘依赖独立记账</text>
+          <text class="s" x="34" y="184">· 看板下发裁剪历史 hist_shared.json 供估计与估时</text>
+          <text class="s" x="34" y="202">· 同一份准入、保底核、推演与 disk_gate 闸门</text>
 
-          <rect class="node-o" x="268" y="124" width="224" height="100" rx="6"/>
-          <text class="t" x="282" y="146">Windows WSL2</text>
-          <text class="s" x="282" y="166">· unacct_vram ≥1.5G / 利用率≥15%</text>
-          <text class="s" x="282" y="184">  整卡暂停放行（不杀任务不告警）</text>
-          <text class="s" x="282" y="202">· /mnt/c 等 9p 路径自动性能预警</text>
+          <rect class="node-o" x="388" y="124" width="352" height="94" rx="6"/>
+          <text class="t" x="402" y="146">Windows WSL2</text>
+          <text class="s" x="402" y="166">· unacct_vram ≥1.5G / 利用率≥15% 整卡暂停放行</text>
+          <text class="s" x="402" y="184">· 不杀已跑任务、不挡纯 CPU、不触发异常告警</text>
+          <text class="s" x="402" y="202">· /mnt/c 等 9p 路径自动提示性能与文件锁风险</text>
 
-          <rect class="node-c" x="516" y="124" width="224" height="100" rx="6"/>
-          <text class="t" x="530" y="146">macOS / Apple Silicon</text>
-          <text class="s" x="530" y="166">· 轻量 POSIX（ps/vm_stat/sysctl）</text>
-          <text class="s" x="530" y="184">· 桌面默认留 2 核 · 小内存缩余量</text>
-          <text class="s" x="530" y="202">· 单逻辑 MPS 卡默认互斥</text>
+          <rect class="node-k" x="20" y="230" width="352" height="94" rx="6"/>
+          <text class="t" x="34" y="252">原生 Windows（免 WSL2）</text>
+          <text class="s" x="34" y="272">· 薄 OS 适配层：LockFileEx · Job Object 整树终止与 detach</text>
+          <text class="s" x="34" y="290">· 纯 Python .env + PowerShell/cmd · Win32 API + nvidia-smi</text>
+          <text class="s" x="34" y="308">· install-worker-task.ps1 登录自启 / MachineBoot 开机常驻</text>
+
+          <rect class="node-c" x="388" y="230" width="352" height="94" rx="6"/>
+          <text class="t" x="402" y="252">macOS / Apple Silicon</text>
+          <text class="s" x="402" y="272">· 轻量 POSIX（ps/vm_stat/sysctl），桌面默认留 2 核</text>
+          <text class="s" x="402" y="290">· 小内存（&lt;64 GiB）按比例缩放安全余量（1–8 GiB）</text>
+          <text class="s" x="402" y="308">· 单逻辑 MPS 卡默认互斥，纯 CPU 照常并发</text>
 
           <!-- 底部本地工作盘与 disk_gate -->
-          <rect class="band" x="20" y="238" width="720" height="46" rx="6"/>
-          <text class="t" x="34" y="258">本地工作盘 WorkDisk 与 disk_gate 防撑爆防污染</text>
-          <text class="s" x="34" y="276">仅扫 data_root（不跟软链）｜ 余量 &lt;20 GiB 预警 · &lt;10 GiB 停放行（+2 GiB 滞回）｜ 主机页预览清理 .tmp/，绝不删 projects/</text>
+          <rect class="band" x="20" y="338" width="720" height="46" rx="6"/>
+          <text class="t" x="34" y="358">本地工作盘 WorkDisk 与 disk_gate 防撑爆防污染</text>
+          <text class="s" x="34" y="376">仅扫 data_root（跳过软链与 Windows junction）｜ 余量 &lt;20 GiB 预警 · &lt;10 GiB 停放行（+2 GiB 滞回）｜ 清理 .tmp/ 绝不删 projects/</text>
         </svg>
       </div>
       <figcaption>独立主机不支持跨主机依赖与成组起跑（会显式提示）；普通用户私有外部机严禁回环/内网保留地址或与组内机冲突，删除时同步销毁服务端私钥。</figcaption>
     </figure>
-    <details><summary>细节：WSL2 外部占卡滞回、macOS MPS 口径与工作盘清理</summary><div class="in">
+    <details><summary>细节：原生 Windows、WSL2 外部占卡滞回、macOS MPS 口径与工作盘清理</summary><div class="in">
       <ul>
+        <li><b>原生 Windows（不依赖 WSL2）</b>：不另写第二套调度器，沿用唯一 <code>labmon/worker/</code> 经薄适配层 <code>osutil.py</code> 运行（Python 3.8+ 标准库 + <code>ctypes</code> + <code>nvidia-smi</code>，零第三方依赖）；文件锁走 <code>LockFileEx</code>/<code>msvcrt</code>，任务进程绑定 Win32 Job Object 可靠终止整树并在 worker 退出/替换前 <code>detach</code> 保运行中任务不中断；纯 Python 解析 <code>.env</code> 并以 PowerShell/cmd 执行队列命令；默认旁路保活（<code>LABMON_NO_KA=1</code>），<code>WorkDisk</code> 显式跳过 NTFS junction/重解析点；个人机与服务器可通过 <code>tools/win/install-worker-task.ps1</code> 注册登录自启（默认 <code>BELOW_NORMAL</code> 低优先级）或 <code>MachineBoot</code> 开机自启常驻计划任务。</li>
         <li><b>WSL2 外部占卡（<code>unacct_vram</code>）</b>：逐卡用总已用显存减可见 <code>compute-apps</code> 显存（过滤 &lt;512 MiB 驱动底噪）；差额 ≥1.5 GiB 或无可见进程时利用率 ≥15% 判外部占卡（滞回 1.0 GiB / 5%），默认整卡暂停放新任务、不成屏障、不挡纯 CPU、不杀已跑任务也不唤醒 <code>labmon wait</code>；确需共享可配 <code>allow_shared_gpu = true</code>（免重启生效）。</li>
         <li><b>macOS 与 Apple Silicon MPS</b>：无 <code>/proc</code>、cgroup 与 <code>nvidia-smi</code>，改用 <code>run --daemon</code> 无 <code>setsid</code> 启动；桌面默认留 2 核（可经 <code>cpu_quota</code> 覆盖）；小内存机（&lt;64 GiB）内存余量按上限 12.5% 缩放（1–8 GiB）；Apple Silicon 暴露单逻辑 MPS 卡，保守容量 <code>min(0.65×总内存, 总内存−4 GiB)</code>（可经 <code>mps_vram_gb</code> 覆盖），默认单卡互斥、纯 CPU 照常并发，放行导出 <code>CUDA_VISIBLE_DEVICES=""</code> 与 <code>LABMON_ACCEL=mps</code>。</li>
-        <li><b>本地工作盘与历史转送</b>：<code>WorkDisk</code> 限速仅扫 <code>data_root</code>，<code>disk_gate</code> 达停放线只停放行不杀任务；主机页「预览清理缓存」只清理 <code>.tmp/{cache,jobs}</code> 且须勾选确认，绝不碰 <code>projects/</code>；看板下发的 <code>hist_shared.json</code> 仅喂资源估计与估时，与公平份额和盘统计隔离。</li>
+        <li><b>本地工作盘与历史转送</b>：<code>WorkDisk</code> 限速仅扫 <code>data_root</code>（不跟随软链与 Windows 目录联接），<code>disk_gate</code> 达停放线只停放行不杀任务；主机页「预览清理缓存」只清理 <code>.tmp/{cache,jobs}</code> 且须勾选确认，绝不碰 <code>projects/</code>；看板下发的 <code>hist_shared.json</code> 仅喂资源估计与估时，与公平份额和盘统计隔离。</li>
       </ul>
-      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md">worker.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">workbench.md</a></p>
+      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md">worker.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#原生-windows-worker-常驻计划任务">deploy.md「原生 Windows Worker 常驻计划任务」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">workbench.md</a></p>
     </div></details>
   </div>
 

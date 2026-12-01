@@ -10,6 +10,7 @@ import sys
 
 from . import common as _C
 from . import disk as _D
+from . import osutil as _OS
 from . import pure as _P
 from . import queue as _Q
 from . import measure as _M
@@ -70,17 +71,22 @@ def slot_main(argv):
                         f.write(str(ok["adj"]))
                 except OSError:
                     pass
-            if ok.get("nice"):                    # GPU 主机上的纯 CPU 单元：降优先级，保障 GPU 进程时间片（#225）
-                try:
-                    os.nice(int(ok["nice"]))
-                except (AttributeError, OSError, ValueError):
-                    pass
+            if ok.get("nice"):                    # GPU 主机上的纯 CPU 单元：降优先级，保障 GPU 进程时间片（#225、#403）
+                if _OS.is_windows():
+                    _OS.set_low_priority()
+                else:
+                    try:
+                        os.nice(int(ok["nice"]))
+                    except (AttributeError, OSError, ValueError):
+                        pass
             os.environ["LABMON_SLOT"] = rid
             os.environ["LABMON_SCRATCH"], os.environ["LABMON_CACHE"] = _Q.scratch_dir(a.project, a.name), _Q.cache_dir(a.project)
             for d in (os.environ["LABMON_SCRATCH"], os.environ["LABMON_CACHE"]):
                 os.makedirs(d, exist_ok=True)
             sys.stdout.flush()
             sys.stderr.flush()
+            if _OS.is_windows():
+                return subprocess.call(cmd)
             os.execvp(cmd[0], cmd)
         if _C.time.time() - last >= 60:
             up = _C.alive(_C.read_pid(wpid), ("labmon_worker",))
@@ -105,19 +111,11 @@ def _fmt_bytes(b):
 
 
 def _job_alive(pid):
-    """检查任务自身进程或进程组是否仍在运行（与 worker 是否退出无关，#114）：
+    """检查任务自身进程或进程组是否仍在运行（与 worker 是否退出无关，#114、#403）：
     Worker.run() 退出时故意保留运行中任务，因此仅凭 worker PID 不在绝不能认定任务已结束。"""
     if not isinstance(pid, int) or pid <= 0:
         return False
-    for fn in (os.kill, os.killpg):
-        try:
-            fn(pid, 0)
-            return True
-        except PermissionError:
-            return True
-        except OSError:
-            continue
-    return False
+    return _OS.is_pid_alive(pid) or _OS.is_pgrp_alive(pid)
 
 
 def _running_scratches(p):
@@ -291,7 +289,7 @@ def main(argv=None):
     ap.add_argument("--hosts", help="fit --list：看哪几台（逗号分隔；看板按共用 worker 目录的在用主机给，缺省只看这台）")
     ap.add_argument("--json", action="store_true", help="fit --list：只看队首，打一行 JSON（算力池往哪台放用，#25）")
     ap.add_argument("--replace", action="store_true", help="run：已有 worker 时让它退出后接管（升级用）")
-    ap.add_argument("--daemon", action="store_true", help="run：以独立会话在后台启动 worker 后立即返回（不依赖 Linux setsid，macOS/Linux 通用）")
+    ap.add_argument("--daemon", action="store_true", help="run：以独立会话/脱离进程组在后台启动 worker 后立即返回（Linux/macOS/Windows 通用）")
     ap.add_argument("--shared", help="run：组里共用的那块盘的挂载点（如 /root/data1），给了就参与统计它的用量")
     ap.add_argument("--standalone", action="store_true", help="run：以独立主机模式运行（不共享 worker_home，扫 <data_root> 工作盘）")
     ap.add_argument("--cache", action="store_true", help="clean：清理 <LOCAL>/cache")
@@ -306,7 +304,7 @@ def main(argv=None):
             entry = ([sys.executable, os.path.abspath(sys.argv[0])]
                      if sys.argv and os.path.isfile(sys.argv[0]) else [sys.executable, "-m", "labmon.worker"])
             subprocess.Popen(entry + child_argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True, close_fds=True)
+                             **_OS.daemon_popen_kwargs())
             return 0
         return _W.Worker(a.host, a.shared, standalone=True if a.standalone else None).run(a.replace)
     if a.cmd == "clean":
@@ -507,7 +505,7 @@ def main(argv=None):
     if a.cmd == "stop":
         _C.write(p.stopped, "manual:" + _C.now_str())   # 手动停的标记（#236）：本机看板见到它就不自动拉起
         if up:
-            os.kill(pid, signal.SIGTERM)
+            _OS.stop_worker_process(p, pid, replace=False)
             print("已通知 worker（PID %d）退出；运行中的任务继续跑" % pid)
         else:
             print("worker 没在运行")

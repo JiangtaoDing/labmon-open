@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 from . import common as _C
+from . import osutil as _OS
 from . import queue as _Q
 from .pure import mem_unevictable, proc_tree
 
@@ -32,7 +33,7 @@ def oom_of(j, rc):
 
 def smi(query, fields, *, strict=False, with_ok=False):
     try:
-        r = subprocess.run(["nvidia-smi", "--query-%s=%s" % (query, fields), "--format=csv,noheader,nounits"],
+        r = subprocess.run([_OS.find_nvidia_smi(), "--query-%s=%s" % (query, fields), "--format=csv,noheader,nounits"],
                            capture_output=True, text=True, timeout=8 if strict else 30, check=strict)
     except (OSError, subprocess.TimeoutExpired):
         if strict:
@@ -113,10 +114,7 @@ def parse_ps_procs(text, clk_tck=None):
     macOS `ps -o sess=` 恒为 0，这里显式置 sid=None，由 job_procs 仅按 ppid + pgid 归集；
     rss（KiB）转字节存入 rss 字段供 mem_of 回退；time 转成与 /proc/<pid>/stat 同口径的 ticks。"""
     if clk_tck is None:
-        try:
-            clk_tck = os.sysconf("SC_CLK_TCK")
-        except (AttributeError, ValueError, OSError):
-            clk_tck = 100
+        clk_tck = _OS.clk_tck()
     out = {}
     for ln in (text or "").splitlines():
         parts = ln.strip().split(None, 6)
@@ -399,12 +397,17 @@ def unacct_lines(st):
 # ---- 用量统计（只读 /proc 与 cgroup；macOS 无 /proc 时经 ps/vm_stat/sysctl 回退；读不到就留空，不影响调度）----
 def scan_procs():
     """主机/容器里的进程：{pid: {comm, state, ppid, pgid, sid, ticks（含已回收子进程的 CPU 时间）, hpid（宿主机 PID）}}。
-    没有 /proc 且启用 POSIX 回退（macOS/BSD）时经 ps 采集并缓存 RSS；否则为空。"""
+    没有 /proc 时：Windows 经 Win32 CreateToolhelp32Snapshot + GetProcessTimes + GetProcessMemoryInfo 采集并缓存 RSS；
+    POSIX 回退（macOS/BSD）经 ps 采集并缓存 RSS；否则为空。"""
     out = {}
     try:
         names = os.listdir(_C.PROC)
     except OSError:
-        if _C.posix_fallback_ok():
+        if _OS.win_probe_ok(_C.PROC):
+            out = _OS.win_scan_procs()
+            _PROC_RSS.clear()
+            _PROC_RSS.update({pid: p["rss"] for pid, p in out.items() if "rss" in p})
+        elif _C.posix_fallback_ok():
             try:
                 r = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,pgid=,stat=,rss=,time=,comm="],
                                    capture_output=True, text=True, timeout=10)
@@ -650,8 +653,9 @@ def cpu_cap(quota, src=None):
 
 
 def host_cpu_ticks():
-    """Linux `/proc/stat` 首行 `cpu` 的全机非空闲累计 ticks（user+nice+system+irq+softirq+steal），读不到为 None。
-    无 cgroup CPU 计数时用于求全机 `cpu_used`，不受子进程退出被父进程回收导致的 `/proc/<pid>/stat` cutime/cstime 重复累计影响。"""
+    """全机非空闲累计 ticks：Linux 读 `/proc/stat` 首行 `cpu`（user+nice+system+irq+softirq+steal），
+    Windows 无 /proc 时走 Win32 `GetSystemTimes`（100Hz 口径）；读不到为 None。
+    无 cgroup CPU 计数时用于求全机 `cpu_used`，不受子进程退出被父进程回收导致的重复累计影响。"""
     for ln in (_C.read(os.path.join(_C.PROC, "stat"), "") or "").splitlines():
         if ln.startswith("cpu "):
             cols = ints(ln.split()[1:])
@@ -663,6 +667,8 @@ def host_cpu_ticks():
                         busy += cols[idx]
                 return busy
             break
+    if _OS.win_probe_ok(_C.PROC):
+        return _OS.win_host_cpu_ticks()
     return None
 
 
@@ -675,7 +681,7 @@ def cpu_quota():
 
 
 def host_info(gpus, data_root):
-    """主机现状：容器内存（cgroup v1 / v2，读不到用 /proc/meminfo）、CPU 配额与累计用时、磁盘、容器启动时间、各卡。
+    """主机现状：容器内存（cgroup v1 / v2，读不到用 /proc/meminfo，Windows 走 GlobalMemoryStatusEx，macOS 走 vm_stat）、CPU 配额与累计用时、磁盘、容器/主机启动时间、各卡。
     内存的 used 是工作集（用量 − 不活跃页缓存，只显示）；anon 是收不回的（用量 − 文件页，mem_unevictable），放行（mem_room）、内存闸门、
     借来的主机上算对方用量与快撞上限都用它：我们的任务读数据留下的活跃页缓存也在工作集里，内存紧时内核先回收它，不能算成别人的内存。"""
     h = {"gpus": gpus, "nproc": os.cpu_count()}
@@ -692,6 +698,10 @@ def host_info(gpus, data_root):
         if mi.get("MemTotal"):
             h["mem"] = {"limit": mi["MemTotal"] / _C.GIB, "used": (mi["MemTotal"] - mi.get("MemAvailable", 0)) / _C.GIB,
                         "anon": (mi.get("AnonPages", 0) + mi.get("Shmem", 0)) / _C.GIB, "src": "meminfo"}
+        elif _OS.win_probe_ok(_C.PROC):
+            wm = _OS.win_mem_info()
+            if wm:
+                h["mem"] = wm
         elif _C.posix_fallback_ok() and is_darwin():
             dm = darwin_mem_info()
             if dm:
@@ -699,7 +709,9 @@ def host_info(gpus, data_root):
     h["cpu_quota"] = cpu_quota()
     if h["cpu_quota"] is not None:
         h["cpu_quota_src"] = "cfs"
-    if _C.posix_fallback_ok() and is_darwin():
+    if _OS.is_windows():
+        h["os"] = "windows"
+    elif _C.posix_fallback_ok() and is_darwin():
         h["os"] = "darwin"
         if not h.get("nproc"):
             nc = sysctl_val("hw.ncpu")
@@ -714,12 +726,12 @@ def host_info(gpus, data_root):
     h["cpu_ns"] = int(usage) if usage and usage.isdigit() else None
     h["disk"] = []
     try:
-        s = os.statvfs(data_root)
-        h["disk"].append({"path": data_root, "free": s.f_bavail * s.f_frsize / _C.GIB, "total": s.f_blocks * s.f_frsize / _C.GIB,
+        du = shutil.disk_usage(data_root)
+        h["disk"].append({"path": data_root, "free": du.free / _C.GIB, "total": du.total / _C.GIB,
                           "kind": "local" if os.environ.get("LABMON_STANDALONE") == "1" else "shared"})
     except OSError:
         pass
-    h["started"] = _C.started_at(1)          # 容器启动时间 = PID 1 的启动时刻（服务器"重启"多半只是重启容器）
+    h["started"] = _C.started_at(1)          # 容器/主机启动时间（Linux 为 PID 1，Windows 为 GetTickCount64，macOS 为 kern.boottime）
     h["rootfs"] = rootfs_info()
     if is_wsl():
         h["wsl"] = True
@@ -728,30 +740,32 @@ def host_info(gpus, data_root):
 
 def rootfs_info():
     """容器根盘（ROOTFS）开机以来的新写入，续租、关机、换人会清空（#149）。单位 GiB：used 已用、total 总量（容器的配额）、fs 文件系统类型。
-    ok：根盘是 overlay、总量比宿主机的盘（/etc/hosts 由宿主机绑定挂进来，statvfs 它得到的是宿主盘）小一成以上，即有项目配额：这时已用只算这个容器
+    ok：根盘是 overlay、总量比宿主机的盘（/etc/hosts 由宿主机绑定挂进来，disk_usage 它得到的是宿主盘）小一成以上，即有项目配额：这时已用只算这个容器
     上层写的东西，就是续租会清掉的量；否则（不是 overlay、看不出宿主盘、没配额）测不准，LocalDisk 也不扫整个根盘。
-    shm：/dev/shm 是容器私有的（挂载来源是 shm）时它的已用（续租同样清掉）；与宿主共用的 tmpfs不算这台的。读不到根盘为 None。"""
+    shm：/dev/shm 是容器私有的（挂载来源是 shm）时它的已用（续租同样清掉）；与宿主共用的 tmpfs不算这台的。Windows 非容器直接为 None。"""
+    if _OS.is_windows():
+        return None
     mounts = {}
     for ln in (_C.read(os.path.join(_C.PROC, "mounts"), "") or "").splitlines():
         f = ln.split()
         if len(f) >= 3:
             mounts[f[1]] = (f[0], f[2])
     try:
-        s = os.statvfs(_C.ROOTFS)
+        s = shutil.disk_usage(_C.ROOTFS)
     except OSError:
         return None
-    total, used = s.f_blocks * s.f_frsize, (s.f_blocks - s.f_bfree) * s.f_frsize
+    total, used = s.total, s.used
     try:
-        e = os.statvfs(os.path.join(_C.ROOTFS, "etc/hosts"))
-        host = e.f_blocks * e.f_frsize
+        e = shutil.disk_usage(os.path.join(_C.ROOTFS, "etc/hosts"))
+        host = e.total
     except OSError:
         host = None
     fs = mounts.get("/", (None, None))[1]
     out = {"used": round(used / _C.GIB, 3), "total": round(total / _C.GIB, 3), "fs": fs, "ok": fs == "overlay" and bool(host) and total < 0.9 * host}
     if mounts.get("/dev/shm", ("",))[0] == "shm":
         try:
-            d = os.statvfs(os.path.join(_C.ROOTFS, "dev/shm"))
-            out["shm"] = round((d.f_blocks - d.f_bfree) * d.f_frsize / _C.GIB, 3)
+            d = shutil.disk_usage(os.path.join(_C.ROOTFS, "dev/shm"))
+            out["shm"] = round(d.used / _C.GIB, 3)
         except OSError:
             pass
     return out
@@ -761,21 +775,24 @@ def cpu_since(ticks, prev):
     """一棵进程树这一段用掉的 CPU 秒：本轮各进程累计（ticks，含已回收子进程的）之和比上一轮之和的增量，负数按 0。
     子进程被回收时它一生的 CPU 并进父进程，按整棵树求和不重不漏；回收者不在树里、整棵树没了时差值为负，按 0。
     任务的用量（measure）与保活进程树的核数（Worker.ka_cores）共用。prev 为 None（上一轮没量过）时是 0。"""
-    return max(0.0, (ticks - prev) / os.sysconf("SC_CLK_TCK")) if prev is not None else 0.0
+    return max(0.0, (ticks - prev) / _OS.clk_tck()) if prev is not None else 0.0
 
 
-def job_procs(procs, jobs, self_pid=None):
+def job_procs(procs, jobs, self_pid=None, extra_pids=None):
     """各任务此刻的进程 {id(任务): [pid]}：统一经 proc_tree 归集，排除 worker 自身子树及其他运行中任务的根树。
     - 单元（slot）先归集：按根进程 PPID 树认；当根拥有独立进程组（pgid == root_pid 且不同于 worker 自身 pgid）时，
       并入同 pgid 进程及其子孙（脱壳/孤儿子进程不漏计；与其他进程共享 pgid 时不按 pgid 合并，避免误拉）。
     - 清单任务（及旧 gpu_queue.sh 的 ext）后归集：按根进程 PPID 树认；根拥有独立会话（sid == root_pid 且不同于 worker 自身 sid）时
       并入同 sid 进程，拥有独立进程组（pgid == root_pid 且不同于 worker 自身 pgid）时并入同 pgid 进程，再统一展开其子孙；
-      已归属单元（如登记成清单任务的监督进程所起的单元）或其他任务的进程不重复记。"""
+      已归属单元（如登记成清单任务的监督进程所起的单元）或其他任务的进程不重复记。
+    - extra_pids（可选，{根 PID: [扩展成员 PID]}，如 Windows WinJob.pids()）：在同一排他规则（跳过 worker_pids、已归属
+      claimed 与其他任务根）内并入根集合再经 proc_tree 展开，确保外层清单的 Job Object 不会把内层 slot 的进程抢回。"""
     wpid = os.getpid() if self_pid is None else self_pid
     wp = procs.get(wpid) or {}
     w_pgid, w_sid = wp.get("pgid"), wp.get("sid")
     all_roots = {j["pid"] for j in jobs}
     worker_pids = set(proc_tree(procs, [wpid], exclude=all_roots - {wpid})) | ({wpid} if wpid is not None else set())
+    extra_map = extra_pids or {}
 
     def collect(j, claimed, use_sid):
         rpid = j["pid"]
@@ -792,6 +809,9 @@ def job_procs(procs, jobs, self_pid=None):
                 pgids = (rpid,)
             if use_sid and rpid != w_sid:
                 roots += [pid for pid, x in procs.items() if x.get("sid") == rpid]
+        for ep in (extra_map.get(rpid) or ()):
+            if ep in procs and ep not in excl:
+                roots.append(ep)
         return proc_tree(procs, roots, pgids=pgids, exclude=excl)
 
     mine, claimed = {}, set()
@@ -957,6 +977,7 @@ class MeasureMixin:
         u = j.setdefault("use", {})
         ram = sum(mem_of(p, procs) for p in pids) / _C.GIB
         ticks = sum(procs[p]["ticks"] for p in pids)
+        cur_pticks = {p: (procs[p].get("start"), procs[p]["ticks"]) for p in pids} if _OS.is_windows() else None
         io = [proc_io(p) for p in pids]
         rd, wr = sum(x[0] for x in io), sum(x[1] for x in io)
         vr = [g for g in gp if g["_j"] is j]
@@ -974,7 +995,20 @@ class MeasureMixin:
         if u.get("t") and t > u["t"]:
             if stopped and u.get("sus_on") and t - u["t"] <= _C.STATUS_STALE_S:
                 u["sus_s"] = round(u.get("sus_s", 0.0) + t - u["t"], 1)
-            dc = cpu_since(ticks, u.get("ticks"))
+            prev_pticks = j.get("_pticks")
+            if cur_pticks is not None and prev_pticks is not None:
+                # Windows GetProcessTimes 不向父进程累加已退出子进程 CPU：按 (pid, start) 逐成员差分再汇总，
+                # 避免 DataLoader 等子进程退出时把父进程或其他成员的真实 CPU 增量扣掉（#403）
+                dticks = 0
+                for p, (pst, ptk) in cur_pticks.items():
+                    prev = prev_pticks.get(p)
+                    if prev is not None and prev[0] == pst:
+                        dticks += max(0, ptk - prev[1])
+                    else:
+                        dticks += max(0, ptk)
+                dc = dticks / _OS.clk_tck()
+            else:
+                dc = cpu_since(ticks, u.get("ticks"))
             u["cores"] = round(dc / (t - u["t"]), 2)
             u["cpu_s"], u["wall_s"] = u.get("cpu_s", 0) + dc, u.get("wall_s", 0) + t - u["t"]
             drd, dwr = max(0, rd - u.get("rchar", rd)), max(0, wr - u.get("wchar", wr))
@@ -1003,6 +1037,8 @@ class MeasureMixin:
             u["sus_on"] = True
         else:
             u.pop("sus_on", None)
+        if cur_pticks is not None:
+            j["_pticks"] = cur_pticks
         u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=round(ram, 2), ram_peak=round(max(ram, u.get("ram_peak") or 0), 2),
                  vram=None if vram_unmeasured else vram,
                  vram_peak=u.get("vram_peak") if vram_unmeasured else max(vram, u.get("vram_peak") or 0),

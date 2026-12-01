@@ -1,10 +1,21 @@
 """worker 共享盘（Disk）与容器本地盘（LocalDisk）的限速轮流扫描。"""
 import json
 import os
+import shutil
 import stat
 import threading
 
 from . import common as _C
+from . import osutil as _OS
+from . import pure as _P
+
+
+def _stat_bytes(st, isdir=False):
+    """按块取文件/目录占用字节（与 du 一致）；Windows 无 st_blocks 时文件回退 st_size、目录为 0。"""
+    blocks = getattr(st, "st_blocks", None)
+    if blocks is not None:
+        return blocks * 512
+    return 0 if isdir else int(getattr(st, "st_size", 0) or 0)
 
 # 容器根盘开机以来的新写入（续租、关机、换人会清空，#149）：LocalDisk 按共享盘扫描同一套调度扫容器自己的根盘，只进开机后动过的目录（见 scan_unit 的 prune）
 LOCAL_IOPS = 1000        # 本地盘每秒最多这么多次列目录、stat（NVMe 上 ionice 多半不起作用，同样自己数）
@@ -75,16 +86,19 @@ class Pace:
 
 
 def dot(d):
-    """目录 d 本层的文件这个扫描单位的键：<目录>/.（根目录是 /.）。"""
-    return d.rstrip("/") + "/."
+    """目录 d 本层的文件这个扫描单位的键：<目录>/.（根目录是 /.，Windows 盘符根是 C:/.）。"""
+    return _P.norm_path(d).rstrip("/") + "/."
 
 
 def scan_units(root, split, pace, prune=None, skip=()):
     """扫描单位 {路径: 目录自身的修改时刻}：一级目录下的各子目录（拆过的再往下一层），以及根、各一级目录（与拆过的目录）本层的文件（键为 <目录>/.）。
     prune（容器根盘，LocalDisk 给开机时刻）：ctime 早于它的目录整棵不要（overlay 上开机以后动过的目录都已复制到上层、ctime 晚于开机，
     早于开机的只在镜像层里，下面没有新写入）；不跨文件系统（共享盘、/proc 等挂载点不进），skip 里的也不进。"""
-    out, base = {}, root.rstrip("/") or "/"
+    out = {}
+    base = _P.norm_path(root) or "/"
     dev = os.stat(base).st_dev if prune is not None else None
+    split_n = {_P.norm_path(x) for x in (split or ())}
+    skip_n = {_P.norm_path(x) for x in (skip or ())}
 
     def walk(d, depth):
         pace()
@@ -101,26 +115,42 @@ def scan_units(root, split, pace, prune=None, skip=()):
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if prune is not None and (e.path in skip or st.st_dev != dev or st.st_ctime < prune):
+            # Windows 上 NTFS junction 的 is_dir(follow_symlinks=False) 仍为真：必须显式过滤重解析点，防越界或回环扫盘（#403）
+            if _OS.is_reparse_point(e.path, st):
                 continue
-            if depth == 0 or e.path in split:
-                walk(e.path, depth + 1)
+            ep = _P.norm_path(e.path)
+            if prune is not None and (ep in skip_n or st.st_dev != dev or st.st_ctime < prune):
+                continue
+            if depth == 0 or ep in split_n:
+                walk(ep, depth + 1)
             else:
-                out[e.path] = st.st_mtime
+                out[ep] = st.st_mtime
     walk(base, 0)
     return out
 
 
 def scan_unit(path, now, pace, prune=None, since=None):
-    """扫一个单位：占用（按块，单位内硬链接只算一次，与 du 一致）、文件数、最新修改、按修改时间分龄的占用、
+    """扫一个单位：占用（按块，单位内硬链接只算一次，与 du 一致；Windows 无 st_blocks 时回退 st_size）、文件数、最新修改、按修改时间分龄的占用、
     直接子项里最大的 10 个 [名字, 占用, 最新修改]。<目录>/. 只看本层的文件。
     prune、since（容器根盘，LocalDisk 给）：ctime 早于 prune 的目录不进（同 scan_units）、不跨文件系统；只数 ctime 不早于 since 的文件
     （开机以来的新写入；借来的主机上 since 是借来的时刻，prune 仍是开机时刻：只按借来时刻剪会漏掉旧目录里新建的文件），
     目录本身的块不算，“最新修改”取 ctime（写进这个容器的时刻）。"""
-    flat = path.endswith("/.")
+    p_norm = _P.norm_path(path) if not str(path).endswith("/.") else (str(path)[:-2].replace("\\", "/") + "/.")
+    flat = p_norm.endswith("/.")
     b = n = 0
     m, age, top, tm, seen = 0.0, [0] * (len(SCAN_AGES) + 1), {}, {}, set()
-    first = (path[:-2] or "/") if flat else path
+    if flat:
+        head_p = p_norm[:-2]
+        if not head_p:
+            first = "/"
+        elif len(head_p) == 2 and head_p[1] == ":":
+            first = head_p + "/"
+        else:
+            first = head_p
+    else:
+        first = p_norm
+    if _OS.is_reparse_point(first):
+        return {"b": 0, "n": 0, "m": None, "age": age, "top": []}
     dev = os.stat(first).st_dev if prune is not None else None
     stack = [(first, None)]
     while stack:
@@ -136,23 +166,27 @@ def scan_unit(path, now, pace, prune=None, since=None):
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
+            # 跳过目录型重解析点（Windows NTFS junction / 挂载点），防止越界扫外部盘或指回祖先死循环
             isdir = stat.S_ISDIR(st.st_mode)
+            if isdir and _OS.is_reparse_point(e.path, st):
+                continue
             if isdir and (flat or prune is not None and (st.st_dev != dev or st.st_ctime < prune)):
                 continue
-            if not isdir and st.st_nlink > 1:
+            if not isdir and st.st_nlink > 1 and st.st_ino:
                 if (st.st_dev, st.st_ino) in seen:
                     continue
                 seen.add((st.st_dev, st.st_ino))
             h = head or e.name
             if isdir:
                 if since is None:
-                    b += st.st_blocks * 512
-                    top[h] = top.get(h, 0) + st.st_blocks * 512
+                    dsz = _stat_bytes(st, isdir=True)
+                    b += dsz
+                    top[h] = top.get(h, 0) + dsz
                 stack.append((e.path, h))
                 continue
             if since is not None and st.st_ctime < since:
                 continue
-            sz, t = st.st_blocks * 512, st.st_mtime if since is None else st.st_ctime
+            sz, t = _stat_bytes(st, isdir=False), st.st_mtime if since is None else st.st_ctime
             b += sz
             n += 1
             m = max(m, t)
@@ -176,7 +210,7 @@ class Disk:
     iops = SCAN_IOPS
 
     def __init__(self, root, host):
-        self.root, self.host = root.rstrip("/"), host
+        self.root, self.host = _P.norm_path(root), host
         self.dir = os.path.join(_C.HOME, "disk")
         self.ixf = os.path.join(self.dir, "index.json")
         self.ix, self.job, self.mine, self.lease_t, self.wait = None, None, False, 0.0, None   # wait：共享盘慢、推迟中的说明
@@ -213,17 +247,22 @@ class Disk:
     def forced(self):
         """want 的项目根要拆开的目录：根下第二级起到项目根本身（第一级本来就进）。不在这块盘上的不管。"""
         out = set()
+        base = _P.norm_path(self.root)
+        prefix = base if base.endswith("/") else base + "/"
         for r in self.roots:
-            rel = os.path.relpath(os.path.normpath(r), self.root)
-            parts = [x for x in rel.split("/") if x and x != "."]
+            if not _P.path_under(r, base):
+                continue
+            rn = _P.norm_path(r)
+            rel = rn[len(prefix):] if len(rn) > len(prefix) else ""
+            parts = _P.path_parts(rel)
             if parts and parts[0] != "..":
-                out.update(os.path.join(self.root, *parts[:k]) for k in range(2, len(parts) + 1))
+                out.update(prefix + "/".join(parts[:k]) for k in range(2, len(parts) + 1))
         return out
 
     def hint(self, d):
         """有任务在 d 下跑完：d 里的单位尽快重扫（仍守 SCAN_COST）。"""
         for u, r in ((self.ix or {}).get("units") or {}).items():
-            if u == d or u.startswith(d.rstrip("/") + "/"):
+            if _P.path_under(u, d):
                 r["due"] = min(r.get("due", 0), r.get("t", 0) + SCAN_COST * r.get("s", 0))
 
     def lister(self, split, pace):
@@ -294,9 +333,8 @@ class Disk:
         """列完单位后对账：对账的量比上次对账变了 slack 以上（大文件追加、原地写入：目录修改时刻看不出），把最近一天有修改的单位提前扫。"""
         ix = self.ix
         try:
-            s = os.statvfs(self.root)
-            ix["df"] = {"total": s.f_blocks * s.f_frsize, "free": s.f_bavail * s.f_frsize,
-                        "used": (s.f_blocks - s.f_bfree) * s.f_frsize, "t": round(now)}
+            du = shutil.disk_usage(self.root)
+            ix["df"] = {"total": du.total, "free": du.free, "used": du.used, "t": round(now)}
         except OSError:
             pass
         used = self.acct_of()
@@ -381,7 +419,7 @@ class LocalDisk(Disk):
         old = (self.ix.get("cfg") or {}).get("since") or 0
         if borrow and prune is not None and since is not None and (self.ix.get("cfg") or {}).get("prune") == prune and prune < old < since:
             since = old
-        cfg = {"root": (_C.ROOTFS.rstrip("/") or "/") if prune is not None else _C.LOCAL.rstrip("/"), "prune": prune, "since": since}
+        cfg = {"root": (_P.norm_path(_C.ROOTFS) or "/") if prune is not None else _P.norm_path(_C.LOCAL), "prune": prune, "since": since}
         if self.ix.get("cfg") != cfg:
             if self.job:                              # 换扫法时正在扫的那件作废（线程跑完自己结束，结果不要）
                 self.job = None
@@ -393,16 +431,19 @@ class LocalDisk(Disk):
 
     def splits(self, split):
         """labmon 目录拆到各项目一级：LOCAL 与它在根下的各级上层、cache、jobs（不拆的话 /tmp/labmon 整个是一个单位）。"""
-        L, top, out = _C.LOCAL.rstrip("/"), self.root.rstrip("/"), set(split)
-        for d in (L, os.path.join(L, "cache"), os.path.join(L, "jobs")):
-            while d != self.root and d.startswith(top + "/"):
+        L, top, out = _P.norm_path(_C.LOCAL), _P.norm_path(self.root), {_P.norm_path(x) for x in split}
+        for d in (L, L.rstrip("/") + "/cache", L.rstrip("/") + "/jobs"):
+            while d != top and _P.path_under(d, top):
                 out.add(d)
-                d = os.path.dirname(d)
+                nxt = d.rsplit("/", 1)[0] or "/"
+                if nxt == d or (len(nxt) == 2 and nxt[1] == ":" and d == nxt + "/"):
+                    break
+                d = nxt + "/" if (len(nxt) == 2 and nxt[1] == ":") else nxt
         return out
 
     def lister(self, split, pace):
         c = self.cfg
-        skip = {os.path.join(c["root"], x) for x in LOCAL_SKIP} if c["prune"] is not None else ()
+        skip = {_P.norm_path(os.path.join(c["root"], x)) for x in LOCAL_SKIP} if c["prune"] is not None else ()
         return scan_units(c["root"], self.splits(split), pace, c["prune"], skip)
 
     def scanner(self, u, now, pace):
@@ -410,8 +451,7 @@ class LocalDisk(Disk):
 
     def own(self, u):
         """这个单位是 labmon 自己的（LOCAL 下）。"""
-        L = _C.LOCAL.rstrip("/")
-        return u == L or u.startswith(L + "/")
+        return _P.path_under(u, _C.LOCAL)
 
     def acct_of(self):
         """对账看 labmon 之外的新写入：根盘已用 − labmon 目录的占用（只扫 labmon 目录时不对账）。"""
@@ -424,16 +464,19 @@ class LocalDisk(Disk):
         """写进状态 storage 的：local 各项目的缓存与单格临时、own labmon 目录的总占用（字节）、wrote labmon 之外的新写入（只扫 LOCAL 时为 None）。
         wrote：since 起算的时刻、b 字节、n 文件数、top 前 LOCAL_TOP 个目录 [路径, 字节, 最近写入]（单位的直接子项；本层的文件写成 <目录>/.；
         子项不止 10 个的，其余合在单位自己的路径上）、more [其余几处, 字节]、pending 还没扫的单位数、t 最近一次扫完一个单位的时刻。"""
-        ix, L = self.ix or {}, _C.LOCAL.rstrip("/")
+        ix, L = self.ix or {}, _P.norm_path(_C.LOCAL)
+        l_pref = L if L.endswith("/") else L + "/"
         units = ix.get("units") or {}
         local, own, rows, pend, b, n = {}, 0, [], 0, 0, 0
         for u, r in units.items():
             if r.get("b") is None:
                 pend += 1
                 continue
+            un = _P.norm_path(u) if not u.endswith("/.") else u
             if self.own(u):
                 own += r["b"]
-                rel = os.path.relpath(u, L).split("/")             # 扫得太慢拆开的（cache/<项目>/models 等更深的单位）按前两段归到所属项目
+                rel_s = un[len(l_pref):] if _P.path_under(un, L) and len(un) > len(l_pref) else ""
+                rel = _P.path_parts(rel_s)             # 扫得太慢拆开的（cache/<项目>/models 等更深的单位）按前两段归到所属项目
                 if len(rel) >= 2 and rel[0] in ("cache", "jobs") and rel[1] != ".":
                     local.setdefault(rel[1], {"cache": 0, "scratch": 0})["cache" if rel[0] == "cache" else "scratch"] += r["b"]
                 continue
@@ -442,7 +485,7 @@ class LocalDisk(Disk):
                 rows.append([u, r["b"], r.get("m")])
                 continue
             tops = [x for x in r.get("top") or [] if x[1]]
-            rows += [[u.rstrip("/") + "/" + x[0], x[1], x[2] if len(x) > 2 else None] for x in tops]
+            rows += [[u.rstrip("/\\") + "/" + x[0], x[1], x[2] if len(x) > 2 else None] for x in tops]
             rest = r["b"] - sum(x[1] for x in tops)
             if rest > 0:
                 rows.append([u, rest, r.get("m")])
@@ -463,7 +506,7 @@ class WorkDisk(Disk):
     slack = LOCAL_DRIFT
 
     def __init__(self, host, root=None):
-        Disk.__init__(self, (root or _C.DATA_ROOT).rstrip("/"), host)
+        Disk.__init__(self, _P.norm_path(root or _C.DATA_ROOT), host)
         self.dir = os.path.join(_C.HOME, "disk")
         self.ixf = os.path.join(self.dir, "index.json")
         self.mine = True
@@ -475,13 +518,16 @@ class WorkDisk(Disk):
 
     def splits(self, split):
         """把 projects/<项目>（经 want/forced）与 .tmp/cache、.tmp/jobs 拆开，按项目与公共目录汇总。"""
-        out = set(split)
-        L, top = _C.LOCAL.rstrip("/"), self.root.rstrip("/")
-        for d in (L, os.path.join(L, "cache"), os.path.join(L, "jobs")):
+        out = {_P.norm_path(x) for x in split}
+        L, top = _P.norm_path(_C.LOCAL), _P.norm_path(self.root)
+        for d in (L, L.rstrip("/") + "/cache", L.rstrip("/") + "/jobs"):
             cur = d
-            while cur != top and cur.startswith(top + "/"):
+            while cur != top and _P.path_under(cur, top):
                 out.add(cur)
-                cur = os.path.dirname(cur)
+                nxt = cur.rsplit("/", 1)[0] or "/"
+                if nxt == cur or (len(nxt) == 2 and nxt[1] == ":" and cur == nxt + "/"):
+                    break
+                cur = nxt + "/" if (len(nxt) == 2 and nxt[1] == ":") else nxt
         return out
 
     def lister(self, split, pace):
@@ -503,26 +549,31 @@ class WorkDisk(Disk):
         避免目录名与 --project 不一致时归到虚构项目或误标可回收。"""
         ix = self.ix or {}
         units = ix.get("units") or {}
-        base = self.root.rstrip("/")
-        L = _C.LOCAL.rstrip("/")
+        base = _P.norm_path(self.root)
+        b_pref = base if base.endswith("/") else base + "/"
+        L = _P.norm_path(_C.LOCAL)
+        l_pref = L if L.endswith("/") else L + "/"
         pmap = sorted(
-            ((os.path.normpath(k).rstrip("/"), v) for k, v in (proj_map or {}).items() if k and v),
+            ((_P.norm_path(k), v) for k, v in (proj_map or {}).items() if k and v),
             key=lambda kv: -len(kv[0]),
         )
 
         def _mapped_pid(u_path):
             # 区分仅统计本层文件的 "/." 平层单位（如 projects/.）与整棵目录：平层单位绝不做后代匹配，避免把父目录当成整个项目目录
-            raw_u = u_path.rstrip("/")
+            raw_u = str(u_path).replace("\\", "/").rstrip("/")
             flat = raw_u.endswith("/.")
-            un = os.path.normpath(raw_u[:-2] or "/") if flat else os.path.normpath(raw_u)
-            un = un.rstrip("/")
+            if flat:
+                hp = raw_u[:-2]
+                un = "/" if not hp else (hp + "/" if len(hp) == 2 and hp[1] == ":" else _P.norm_path(hp))
+            else:
+                un = _P.norm_path(raw_u)
             for root_p, p_id in pmap:
-                if un == root_p or un.startswith(root_p + "/"):
+                if _P.path_under(un, root_p):
                     return p_id, root_p
-            if flat or un == base or un == os.path.join(base, "projects"):
+            if flat or un == base or un == b_pref + "projects":
                 return None, None
             # 仅对 projects/<目录> 及以下的整棵目录允许后代匹配，防止扩大可回收目录范围
-            hits = [p_id for root_p, p_id in pmap if root_p.startswith(un + "/")]
+            hits = [p_id for root_p, p_id in pmap if _P.path_under(root_p, un)]
             if len(set(hits)) == 1:
                 return hits[0], un
             return None, None
@@ -536,27 +587,28 @@ class WorkDisk(Disk):
             b = r["b"]
             m = r.get("m")
             total_b += b
-            if u == L or u.startswith(L + "/"):
+            un_u = _P.norm_path(u) if not str(u).endswith("/.") else str(u).replace("\\", "/")
+            if _P.path_under(un_u, L):
                 common["tmp"] += b
-                rel_l = os.path.relpath(u, L).split("/")
+                rel_l = _P.path_parts(un_u[len(l_pref):] if len(un_u) > len(l_pref) else "")
                 if len(rel_l) >= 2 and rel_l[0] in ("cache", "jobs") and rel_l[1] != ".":
                     ent = local.setdefault(rel_l[1], {"cache": 0, "scratch": 0, "m": None})
                     ent["cache" if rel_l[0] == "cache" else "scratch"] += b
                     if m and (not ent["m"] or m > ent["m"]):
                         ent["m"] = m
                 continue
-            rel = os.path.relpath(u, base) if u.startswith(base + "/") else u
-            parts = [x for x in rel.split("/") if x]
+            rel = un_u[len(b_pref):] if _P.path_under(un_u, base) and len(un_u) > len(b_pref) else un_u
+            parts = _P.path_parts(rel)
             if not parts or parts == ["."]:
                 common["other"] += b
                 continue
-            mpid, mroot = _mapped_pid(u)
+            mpid, mroot = _mapped_pid(un_u)
             top_dir = parts[0]
             if mpid is not None or (top_dir == "projects" and len(parts) >= 2 and parts[1] != "."):
                 pid = mpid if mpid is not None else parts[1]
                 pe = projs.setdefault(pid, {"b": 0, "m": None, "d24": 0, "top": [], "dir": None})
-                real_root = mroot if mroot is not None else os.path.join(base, "projects", parts[1])
-                real_rel = os.path.relpath(real_root, base) if real_root.startswith(base + "/") else real_root
+                real_root = mroot if mroot is not None else (b_pref + "projects/" + parts[1])
+                real_rel = real_root[len(b_pref):] if _P.path_under(real_root, base) and len(real_root) > len(b_pref) else real_root
                 if not pe["dir"] or len(real_rel) < len(pe["dir"]):
                     pe["dir"] = real_rel
                 pe["b"] += b
@@ -565,8 +617,9 @@ class WorkDisk(Disk):
                 if r.get("pb") is not None and r.get("pt") and r.get("t") and r["t"] - r["pt"] <= 86400 * 2:
                     pe["d24"] += b - r["pb"]
                 if mroot is not None:
-                    un = os.path.normpath(u).rstrip("/")
-                    sub = os.path.relpath(un, mroot) if un != mroot else "."
+                    un_clean = _P.norm_path(un_u)
+                    m_pref = mroot if mroot.endswith("/") else mroot + "/"
+                    sub = un_clean[len(m_pref):] if _P.path_under(un_clean, mroot) and len(un_clean) > len(m_pref) else "."
                 else:
                     sub = "/".join(parts[2:]) if len(parts) > 2 else "."
                 pe["top"].append([sub, b, m])

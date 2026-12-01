@@ -8,11 +8,13 @@ import shutil
 import subprocess
 
 from . import common as _C
+from . import osutil as _OS
 from . import pure as _P
 
 def qslug(root, jobs):
     """登记文件名：目录末级名 + 清单路径 + 完整目录的短哈希（两个项目的子目录同名、清单路径也相同时不撞）。"""
-    return _C.NAME_RE.sub("_", os.path.basename(root.rstrip("/")) + "__" + jobs)[:110] + "__" + hashlib.sha1(root.encode()).hexdigest()[:6]
+    tail = os.path.basename(_P.norm_path(root).rstrip("/"))
+    return _C.NAME_RE.sub("_", tail + "__" + str(jobs).replace("\\", "/"))[:110] + "__" + hashlib.sha1(root.encode()).hexdigest()[:6]
 
 
 def regs(qdir, *, cache=None, with_meta=False):
@@ -35,7 +37,7 @@ def regs(qdir, *, cache=None, with_meta=False):
             else:
                 changed = cached is not None
                 try:
-                    with open(f) as fh:
+                    with open(f, encoding="utf-8") as fh:
                         reg = json.load(fh)
                     if not isinstance(reg, dict):
                         raise TypeError("登记文件不是 JSON 对象")
@@ -50,7 +52,7 @@ def regs(qdir, *, cache=None, with_meta=False):
             out.append((f, reg, rsig, mtime, changed) if with_meta else (f, reg))
         else:
             try:
-                with open(f) as fh:
+                with open(f, encoding="utf-8") as fh:
                     reg = json.load(fh)
                 if not isinstance(reg, dict):
                     raise TypeError("登记文件不是 JSON 对象")
@@ -84,7 +86,7 @@ def matching_regs(qdir, root, jobs, *, aliases=False, by_file=False):
     只比文字、不碰文件，目录已经删了的也认得。aliases：另认经符号链接是同一个文件的（文件要还在）。"""
     def same(reg):
         r, j = reg.get("root"), reg.get("jobs")
-        if os.path.normpath(r or "") == os.path.normpath(root) and j == jobs:
+        if _P.path_key(r or "") == _P.path_key(root) and _P.path_key(j or "") == _P.path_key(jobs):
             return True
         if by_file and _P.same_list(reg, root, jobs):
             return True
@@ -122,12 +124,21 @@ def queue_state_conflict(queue, host, directories):
     q_state = queue.get("state")
     if not q_state:
         return None
-    st_norm = os.path.normpath(q_state)
+    st_norm = _P.norm_path(q_state)
+    st_key = _P.path_key(q_state)
     q_path = queue.get("jobs_path") or os.path.join(queue["root"], queue["jobs"])
     for h, directory in directories.items():
         for other in registry(directory)[0]:
             o_state = other.get("state")
-            if not o_state or os.path.normpath(o_state) != st_norm:
+            if not o_state:
+                continue
+            same_state = (_P.path_key(o_state) == st_key)
+            if not same_state:
+                try:
+                    same_state = os.path.samefile(o_state, q_state)
+                except OSError:
+                    same_state = False
+            if not same_state:
                 continue
             same = _P.same_list(other, queue["root"], queue["jobs"])
             if not same:
@@ -165,10 +176,14 @@ def load_queue(reg, *, read_env=True):
         env_raw = _C.read(envf, None)
         env_ok = env_raw is not None or not os.path.exists(envf)
         env_txt = env_raw or ""
+        parsed_env = _OS.parse_dotenv(env_txt)
 
         def env(key, default):
-            m = re.search(r"^%s=(\S+)" % key, env_txt, re.M)
-            return os.path.join(root, (m.group(1) if m else default).strip("\"'"))
+            val = parsed_env.get(key)
+            if not val:
+                m = re.search(r"^(?:export\s+)?%s=(\S+)" % key, env_txt, re.M)
+                val = (m.group(1) if m else default).strip("\"'")
+            return os.path.join(root, val)
 
         ev = envf if os.path.exists(envf) else None
         st, lg = env("QUEUE_STATE", "results/_queue"), env("QUEUE_LOGS", "results/_logs")
@@ -384,21 +399,26 @@ def expand(s, env):
 
 
 def env_of(q):
-    """任务看到的变量（不含单格的 $LABMON_SCRATCH）：标准目录加同名 .env（与启动任务时同样用 bash set -a 读入）。"""
+    """任务看到的变量（不含单格的 $LABMON_SCRATCH）：标准目录加同名 .env。
+    POSIX 有 bash 时与启动任务一致经 bash set -a 读入；Windows 或无 bash 时走纯 Python parse_dotenv。"""
     env = dict(os.environ, QUEUE_ROOT=q["root"], LABMON_CACHE=cache_dir(q["project"]))
     if q["env"]:
+        if _OS.is_windows() or not shutil.which("bash"):
+            txt = _C.read(q["env"], "")
+            return _OS.parse_dotenv(txt, env)
         try:
             out = subprocess.run(["bash", "-c", 'set -a; . "$1" >/dev/null 2>&1; set +a; env -0', "_", q["env"]], cwd=q["root"],
                                  env=env, capture_output=True, timeout=20).stdout
             env = dict(x.split("=", 1) for x in out.decode("utf-8", "replace").split("\0") if "=" in x)
         except (OSError, subprocess.SubprocessError):
-            pass
+            txt = _C.read(q["env"], "")
+            return _OS.parse_dotenv(txt, env)
     return env
 
 
 def masters(p, src):
     """有来源的本地依赖（needs=本地<主副本）：[(共享盘主副本, 本地路径)]。来源是目录、或本地路径带通配符时按文件名对应。"""
-    if src.endswith("/") or os.path.isdir(src) or glob.has_magic(p):
+    if src.endswith(("/", "\\")) or os.path.isdir(src) or glob.has_magic(p):
         d = os.path.dirname(p)
         return [(f, os.path.join(d, os.path.basename(f))) for f in sorted(glob.glob(os.path.join(src, os.path.basename(p)))) if os.path.isfile(f)]
     return [(src, p)]
@@ -440,7 +460,7 @@ def stage(pairs):
 
 def local_deps(queues, data_root, envs):
     """续租会重启容器、清空本地盘：待跑任务（含正在跑的，中断后要重跑）needs= 声明的、此刻在本地盘上的文件。"""
-    shared = os.path.realpath(data_root).rstrip("/") + "/"
+    shared = os.path.realpath(data_root)
     rows = []
     for q in queues:
         for line in (_C.read(q["jobs_path"], "") or "").splitlines():
@@ -451,7 +471,7 @@ def local_deps(queues, data_root, envs):
             if not needs or any(os.path.exists(os.path.join(q["state"], name + ext)) for ext in (".done", ".failed")):
                 continue
             chk = check_needs({"name": name, "cmd": cmd, "needs": needs, "project": q["project"]}, envs(q))
-            files = [f for c in chk for f in c["files"] if not os.path.realpath(f).startswith(shared)]
+            files = [f for c in chk for f in c["files"] if not _P.path_under(os.path.realpath(f), shared)]
             if files:
                 hows = {c["how"] for c in chk}
                 rows.append({"project": q["project"], "queue": q["jobs"], "job": name, "files": files,

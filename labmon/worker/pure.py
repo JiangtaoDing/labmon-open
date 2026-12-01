@@ -100,15 +100,81 @@ def parse_jsonl(text):
 
 
 # ---------- 清单与任务名 ----------
+WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
+
+
+def norm_path(path):
+    """跨平台路径规整（唯一实现）：
+    - 纯 POSIX 路径（不含反斜杠、无 Windows 盘符）：按 posixpath.normpath 原样规整，保持既有语义 100% 不变；
+    - Windows 盘符路径（如 C:\\work\\proj、c:/work/proj/）与 UNC 路径（\\\\srv\\share\\a）：
+      统一分隔符为 `/`、盘符字母大写、保留盘符根（C:/）与 UNC 前导（//），再经 posixpath.normpath 规整。"""
+    s = str(path or "")
+    if not s:
+        return ""
+    if "\\" not in s and not WIN_DRIVE_RE.match(s):
+        return posixpath.normpath(s)
+    unc = s.startswith("\\\\") or s.startswith("//")
+    p = s.replace("\\", "/")
+    if unc:
+        rest = p.lstrip("/")
+        norm = posixpath.normpath("/" + rest) if rest else "/"
+        return "/" + norm if norm.startswith("/") else "//" + norm
+    if WIN_DRIVE_RE.match(p):
+        drv = p[0].upper() + ":"
+        tail = p[2:]
+        if not tail or tail == "/":
+            return drv + "/"
+        norm = posixpath.normpath("/" + tail.lstrip("/"))
+        return drv + (norm if norm.startswith("/") else "/" + norm)
+    return posixpath.normpath(p)
+
+
+def path_parts(path):
+    """将相对或绝对路径按 `/` 或 `\\` 拆为非空路径段（忽略 `.`）。"""
+    return [x for x in re.split(r"[\\/]+", str(path or "")) if x and x != "."]
+
+
+def path_key(path, *, casefold=None):
+    """跨平台路径比较键（唯一实现）：
+    - 先经 norm_path 统一分隔符与盘符大写；
+    - 当 casefold=True，或 casefold=None 且处于 Windows 运行时（os.name == "nt"）或路径本身是 Windows 盘符/UNC 路径时，
+      按大小写不敏感转小写，使 Windows 上不同大小写的同一路径正确判等。"""
+    p = norm_path(path)
+    if not p:
+        return ""
+    fold = (os.name == "nt" or bool(WIN_DRIVE_RE.match(p)) or p.startswith("//")) if casefold is None else bool(casefold)
+    return p.lower() if fold else p
+
+
+def path_under(path, base):
+    """判断 path 是否等于 base 或位于 base 目录之下（兼容 POSIX 与 Windows 盘符/反斜杠及大小写语义）。"""
+    p = path_key(path)
+    b = path_key(base)
+    if not p or not b:
+        return False
+    if p == b:
+        return True
+    prefix = b if b.endswith("/") else b + "/"
+    return p.startswith(prefix)
+
+
 def list_path(root, jobs):
-    """认清单：目录 + 清单路径按 POSIX 规则规整后拼起来。"""
-    return posixpath.normpath(posixpath.join(str(root or ""), str(jobs or "")))
+    """认清单：目录 + 清单路径按跨平台规则规整后拼起来（兼容 POSIX 与 Windows 盘符/反斜杠路径）。"""
+    r = norm_path(root)
+    j = str(jobs or "").replace("\\", "/")
+    if not r:
+        return norm_path(j)
+    if not j:
+        return r
+    if WIN_DRIVE_RE.match(j) or j.startswith("//"):
+        return norm_path(j)
+    return norm_path(posixpath.join(r, j))
 
 
 def same_list(q, root, jobs):
     """登记 q（dict，含 root/jobs）是不是这条清单（ROOT、JOBS）：拼起来规整后是同一个清单文件就算
-    （./q.txt、a/../q.txt 与 q.txt 是同一条，#18；ROOT/JOBS 从哪里断开都一样，#77）。"""
-    return bool(q.get("root") and q.get("jobs")) and list_path(q["root"], q["jobs"]) == list_path(root, jobs)
+    （./q.txt、a/../q.txt 与 q.txt 是同一条，#18；ROOT/JOBS 从哪里断开都一样，#77；Windows 路径不区分大小写，#403）。"""
+    return bool(q.get("root") and q.get("jobs")) and path_key(list_path(q["root"], q["jobs"])) == path_key(list_path(root, jobs))
 
 
 def is_hold(name):

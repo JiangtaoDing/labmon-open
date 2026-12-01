@@ -12,6 +12,7 @@ import threading
 import traceback
 
 from . import common as _C
+from . import osutil as _OS
 from . import pure as _P
 from . import queue as _Q
 from . import disk as _D
@@ -38,6 +39,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.wdisk = _D.WorkDisk(host) if self.standalone else None   # 独立主机隔离工作盘（仅扫 <data_root>，不扫根盘 /，#114）
         self.disk_gate = {"on": False, "why": None, "free_gb": None, "stop_gb": None, "quota_gb": None, "work_gb": None}
         self.running = {}     # 请求 key（run_key：串行清单是队列 key、并行清单是 队列 key|任务名；单元是 slot:<id>）→ 运行中的任务或单元
+        self._win_jobs = {}   # Windows 运行中清单任务 pid → osutil.WinJob（可靠强杀整棵子进程树；退出前 detach 防误杀，#403）
+        self._procs = {}      # Windows Popen 引用表 pid → Popen（供 reap_children 及时回收句柄）
         self.cpu_aff = {}     # 运行中纯 CPU 任务 key → 绑定的逻辑核列表（Linux 未绑 cpuset 的 CFS 容器错峰绑核）
         self._aff_cursor = 0  # 纯 CPU 逻辑核槽位轮转游标
         self.par_t = {}       # 队列 key → 这条清单上次往上加行的时刻（并行清单两次加行至少隔 PAR_STEP_S，par_gate；补位不算，#176）
@@ -135,8 +138,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.ka_wait = None                   # 保活被拉起、看门狗正持着平时不持的锁：{t0: 开始等的时刻, said: 满 LOCK_WAIT_S 记过事件}（#38）
         self.procs, self.mine = {}, set()     # 这一轮的进程表（scan_procs）与 labmon 任务的进程：找看门狗用
         self.watch_t, self.watch_seen = 0.0, set()   # 借来的主机上次找看门狗的时刻、记过事件的可能的看门狗
-        # 保活由 worker 管的前提：未禁用保活（LABMON_NO_KA!=1，#224）、有 ka.env（这台的保活配置）与随 worker 发来的 ka.sh（#105）；缺一样就当这台没配保活（keepalive.ctl 为假）
-        self.no_ka = os.environ.get("LABMON_NO_KA") == "1"
+        # 保活由 worker 管的前提：未禁用保活（LABMON_NO_KA!=1 且非原生 Windows，#224、#403）、有 ka.env（这台的保活配置）与随 worker 发来的 ka.sh（#105）；缺一样就当这台没配保活（keepalive.ctl 为假）
+        self.no_ka = os.environ.get("LABMON_NO_KA") == "1" or _OS.is_windows()
         self.restrict_projects = os.environ.get("LABMON_RESTRICT_PROJECTS") == "1"
         self.foreign_reg = set()              # 已记过事件的不属于当前持有人允许范围的登记文件（#224）
         env = subprocess.run(["bash", "-c", '. "$1" 2>/dev/null; echo "${AGRI_ROOT:-}"; echo "${AGRI_KA_SCRIPT:+${AGRI_KA_DIR:-}/$AGRI_KA_SCRIPT}"', "_", _C.KA_ENV],
@@ -146,7 +149,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if keepalive_demo:
             self.ka_reg = os.path.join(keepalive_demo, "queues", "labmon-" + host)
         elif self.no_ka:
-            self.ka_why = "不接管保活（自动接入的组员服务器）"
+            self.ka_why = "不接管保活（Windows 独立主机）" if _OS.is_windows() else "不接管保活（自动接入的组员服务器）"
         self.ka_ev = os.path.join(keepalive_demo, "keepalive", "events.log") if keepalive_demo else None   # ka.sh 记的停启与调用者
 
     def is_standalone(self):
@@ -175,11 +178,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         d = os.path.dirname(self.p.log)
         if d:
             os.makedirs(d, exist_ok=True)
-        with open(self.p.log, "a") as f:
+        with open(self.p.log, "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (_C.now_str(), msg))
 
     def qlog(self, q, msg):
-        with open(os.path.join(q["state"], "queue.log"), "a") as f:
+        with open(os.path.join(q["state"], "queue.log"), "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (_C.now_str(), msg))
 
     def event(self, kind, msg, **kw):
@@ -196,7 +199,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         返回这些再接上看板写来的项目级暂停、优先（sched_ovr，所有主机生效）。"""
         with _C.flock(self.p.overrides):
             try:
-                with open(self.p.overrides) as f:
+                with open(self.p.overrides, encoding="utf-8") as f:
                     ovr = json.load(f)
             except (OSError, ValueError):
                 ovr = []
@@ -280,19 +283,23 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.event("stop", "暂停：按 %s 停下 %s" % (mode, j["name"]), name=j["name"], project=j.get("project"))
 
     def send_signal(self, j, sig):
-        """向运行中任务发信号（清单任务发给整个会话进程组，单元任务发给进程本身）；严防误伤 worker 自身或 GPU 保活进程组。"""
+        """向运行中任务发信号（POSIX 清单任务发给整个会话进程组，Windows 优雅停发 CTRL_BREAK_EVENT、强杀经 Win32 Job Object / 进程树）；严防误伤 worker 自身或 GPU 保活进程组。"""
         pid = j.get("pid")
         if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
             raise ValueError("非法的目标 PID：%r" % (pid,))
         ka_g = (self.ka_mine or {}).get("g")
         if ka_g and pid == ka_g:
             raise ValueError("拒绝向 GPU 保活进程组（PGID %d）发信号" % pid)
-        if j.get("kind") != "slot":
-            if pid == os.getpgrp():
-                raise ValueError("拒绝向 worker 自身进程组（PGID %d）发信号" % pid)
-            os.killpg(pid, sig)
-        else:
-            os.kill(pid, sig)
+        force = sig == getattr(signal, "SIGKILL", 9)
+        _OS.stop_process_tree(
+            pid,
+            is_slot=(j.get("kind") == "slot"),
+            force=force,
+            job=self._win_jobs.get(pid),
+            procs=self.procs,
+        )
+        if force:
+            self._win_jobs.pop(pid, None)
 
     def send_stop(self, j, mode):
         """发停止请求：term 发 SIGTERM（清单任务发给整个会话的进程组）；file:<路径> 写项目约定的停止请求文件。"""
@@ -391,20 +398,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return handled
 
     def _pgrp_alive(self, j):
-        """检查清单任务进程组（pgid == j['pid']）是否仍有存活成员（捕获/忽略 SIGTERM 的子进程在外层 bash 先退后仍可能活着）。"""
+        """检查清单任务进程组/Job 进程树是否仍有存活成员（捕获/忽略优雅停信号的子进程在外层 shell 先退后仍可能活着）。"""
         if j.get("kind") == "slot":
             return False
         pid = j.get("pid")
         ka_g = (self.ka_mine or {}).get("g")
-        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid() or pid == os.getpgrp() or (ka_g and pid == ka_g):
+        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid() or (ka_g and pid == ka_g):
             return False
-        try:
-            os.killpg(pid, 0)
-            return True
-        except PermissionError:
-            return True
-        except OSError:
+        if not _OS.is_windows() and hasattr(os, "getpgrp") and pid == os.getpgrp():
             return False
+        return _OS.is_pgrp_alive(pid, job=self._win_jobs.get(pid), procs=self.procs)
 
     def poll_kills(self, now=None):
         """异步非阻塞推进正在终止的任务：整棵进程组已退出则通知主循环立即收尾；超过 KILL_GRACE_S 仍存活则升级 SIGKILL。"""
@@ -429,7 +432,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                             ki["t_kill"] = now
                             continue
                 try:
-                    self.send_signal(j, signal.SIGKILL)
+                    self.send_signal(j, getattr(signal, "SIGKILL", 9))
                     ki["t_kill"] = now
                     actor = ki.get("by") or "user"
                     if j.get("kind") != "slot" and not j.get("state_gone") and os.path.isdir(j["q"]["state"]):
@@ -480,7 +483,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         2. 平台支持 os.sched_getaffinity / os.sched_setaffinity；
         3. 容器存在 cgroup CFS 配额（复用 measure.cpu_quota，不含配置软配额或 macOS 默认配额）；
         4. 当前进程可见逻辑核数大于 CFS 配额（未绑 cpuset）。"""
-        if _M.is_darwin() or _M.is_wsl():
+        if _M.is_darwin() or _M.is_wsl() or _OS.is_windows():
             return None, None
         ov = os.environ.get("LABMON_OS")
         if ov:
@@ -561,13 +564,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             _M.cpu_env(env, self.cpus_for(job))     # 给它记账的核数：项目拿它设线程数、DataLoader 进程数（nproc 是宿主机的）；没设的 BLAS/OpenMP 线程数缺省同它
             # 命令放子 shell 里跑：清单行里的 exit 不会跳过写退出码。借来的主机上先调高自己的 oom_score_adj（子进程继承）
             nice_inc = _S.cpu_only_nice(job["ngpu"], self.info.get("gpus") or (), _C.is_hold(job["name"]))
-            use_nice_cmd = bool(nice_inc and shutil.which("nice"))
-            # 外层 Popen 固定起 bash 保持单次 execve，避免 nice 放在 args[0] 时二次 execve bash 的窗口期让 /proc/<pid>/cmdline 读空误判任务死亡
-            body = '( nice -n %d bash -c \'set -a; [ -n "$1" ] && . "$1"; set +a; eval "$2"\' "$0" "$1" "$2" )' % nice_inc \
-                if use_nice_cmd else 'set -a; [ -n "$1" ] && . "$1"; set +a; ( eval "$2" )'
-            script = ("echo %d > /proc/self/oom_score_adj 2>/dev/null; " % _C.GUEST_ADJ if self.guest() else "") \
-                + body + '; echo $? > "$3"'
-            args = ["bash", "-c", script, "labmon-job:" + job["name"], q["env"] or "", job["cmd"], rcf]
+            args, job_env, use_nice_cmd = _OS.build_job_command(
+                job["name"], job["cmd"], q["env"], rcf,
+                env=env, guest_adj=_C.GUEST_ADJ if self.guest() else None, nice_inc=nice_inc,
+            )
             aff_cores, aff_next = self._pick_cpu_affinity(job)
             preexec = None
             if aff_cores:
@@ -579,19 +579,50 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     except OSError:
                         pass
                 preexec = _apply_aff
+            wj = None
+            if _OS.is_windows():
+                try:
+                    wj = _OS.WinJob()
+                    if not wj.handle:
+                        wj.close()
+                        wj = None
+                except OSError as e:
+                    self.wlog("创建 Windows Job Object 失败（将退回进程树终止）：%s" % e)
+                    wj = None
+            use_suspended = bool(wj is not None and wj.handle)
+            popen_kw = _OS.job_popen_kwargs(preexec=preexec, nice_inc=nice_inc, suspended=use_suspended)
             # 与 clean_local 共用 scratch_lock：建单格临时目录、起进程并写 active_scratch 原子互斥，防止 clean 扫描到删除窗口误删新起任务
             with _C.flock(self.p.scratch_lock):
                 for d in (sd, cd):
                     os.makedirs(d, exist_ok=True)
-                with open(os.path.join(lg, job["name"] + ".log"), "a") as out:
-                    g_lbl = ",".join("%d (MPS)" % c["i"] if c.get("backend") == "mps" else str(c["i"]) for c in gpus) or "无"
-                    out.write("===== %s labmon 开始（GPU %s）=====\n" % (_C.now_str(), g_lbl))   # 分隔行，见 START_RE
-                    out.flush()
-                    pr = subprocess.Popen(args,
-                                          cwd=q["root"], env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                          start_new_session=True, preexec_fn=preexec)
+                try:
+                    with open(os.path.join(lg, job["name"] + ".log"), "a", encoding="utf-8") as out:
+                        g_lbl = ",".join("%d (MPS)" % c["i"] if c.get("backend") == "mps" else str(c["i"]) for c in gpus) or "无"
+                        out.write("===== %s labmon 开始（GPU %s）=====\n" % (_C.now_str(), g_lbl))   # 分隔行，见 START_RE
+                        out.flush()
+                        pr = subprocess.Popen(args,
+                                              cwd=q["root"], env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                              **popen_kw)
+                except BaseException:
+                    if wj is not None:
+                        wj.close()
+                    raise
+                if _OS.is_windows():
+                    self._procs[pr.pid] = pr
+                    if wj is not None:
+                        try:
+                            if wj.assign(proc_handle=getattr(pr, "_handle", None), pid=pr.pid):
+                                self._win_jobs[pr.pid] = wj
+                            else:
+                                wj.close()
+                        except OSError as e:
+                            self.wlog("绑定 Windows Job Object 失败（PID %d，将退回进程树终止）：%s" % (pr.pid, e))
+                            wj.close()
+                        finally:
+                            if use_suspended:
+                                _OS.resume_process_threads(pr.pid)
                 self._note_scratch(q["project"], job["name"], pr.pid)
-            if nice_inc and not use_nice_cmd:
+            if not _OS.is_windows() and nice_inc and not use_nice_cmd:
                 try:
                     cur_nice = os.getpriority(os.PRIO_PROCESS, pr.pid)
                     os.setpriority(os.PRIO_PGRP, pr.pid, min(19, cur_nice + nice_inc))
@@ -635,13 +666,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     @staticmethod
     def _pid_alive_fast(pid):
-        try:
-            os.kill(pid, 0)
-            return True
-        except PermissionError:
-            return True
-        except OSError:
-            return False
+        return _OS.is_pid_alive(pid)
+
+    def _detach_win_jobs(self):
+        """worker 正常退出（stop / --replace）前解绑全部 Windows Job Object，防止 KILL_ON_JOB_CLOSE 误杀在跑训练任务。"""
+        for pid in list(self._win_jobs):
+            wj = self._win_jobs.pop(pid, None)
+            if wj is not None:
+                wj.detach()
 
     def grant(self, r, gpus):
         """放行一次单元申请：写 .ok（含选中的卡），申请方据此设 CUDA_VISIBLE_DEVICES 后 exec 原命令。"""
@@ -721,6 +753,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         依赖（dep_state）、估时与看板都只认 rc "0" 为跑成功，别的主机按用量行认它失败。"""
         j = self.running.pop(key)
         self.cpu_aff.pop(key, None)
+        wj = self._win_jobs.pop(j.get("pid"), None)
+        if wj is not None:
+            wj.close()
+        self._procs.pop(j.get("pid"), None)
         name, rc, oom, sq, requeue, failed = j["name"], None, None, None, False, False
         now = _C.time.time()
         mins = round(max(0.0, now - j["t0"] - _M.job_sus(j, now)) / 60, 1)
@@ -761,7 +797,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 else:
                     failed = True
                     if state_ok:
-                        with open(os.path.join(q["state"], name + ".failed"), "w") as ff:
+                        with open(os.path.join(q["state"], name + ".failed"), "w", encoding="utf-8") as ff:
                             ff.write("人工终止（操作人 %s）\n" % actor)
                     if state_ok:
                         self.qlog(q, "人工终止 %s（操作人 %s，退出码 %s，已记 .failed，不自动重拉）" % (name, actor, rc or "未知"))
@@ -862,7 +898,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """读上一个 worker 的状态：接管任务时找回所用的卡、估计值与用量峰值（搬走的清单上手里的任务只靠它找，adopt_left），
         以及近一天的作废记录。构造时读一次；run --replace 等旧 worker 跑完最后一轮退出后再读一次，它最后一轮放的也接得上（Codex 审查 #120）。"""
         try:
-            with open(self.p.status) as f:
+            with open(self.p.status, encoding="utf-8") as f:
                 old = json.load(f)
             self.prev = {(j.get("root"), j.get("queue"), j["name"], j["pid"]): j for j in old.get("running", [])}
             self.voided = [v for v in old.get("voided") or [] if v.get("t", 0) > _C.time.time() - _C.VOID_KEEP_S]
@@ -1031,7 +1067,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if key in self.running:
                 continue
             try:
-                with open(f) as fh:
+                with open(f, encoding="utf-8") as fh:
                     r = json.load(fh)
             except (OSError, ValueError):
                 continue
@@ -1078,10 +1114,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.cpu_prev = (t, h["cpu_ns"])
         else:
             ht = _M.host_cpu_ticks()
-            try:
-                hz = os.sysconf("SC_CLK_TCK")
-            except (AttributeError, ValueError, OSError):
-                hz = 100
+            hz = _OS.clk_tck()
             if ht is not None:
                 # Linux 无 cgroup CPU 计数时优先走 /proc/stat 全机非空闲计数，避免 /proc/<pid>/stat 的 cutime/cstime 在子进程回收时重复累计
                 if self._host_cpu_prev and t > self._host_cpu_prev[0] and ht >= self._host_cpu_prev[1]:
@@ -1107,7 +1140,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self._proc_ticks_prev = None
         self.ext = self.ext_jobs(queues)
         jobs = list(self.running.values()) + list(self.ext.values())
-        mine = _M.job_procs(procs, jobs)
+        extra_pids = {pid: wj.pids() for pid, wj in self._win_jobs.items() if wj is not None and wj.handle} if self._win_jobs else None
+        mine = _M.job_procs(procs, jobs, extra_pids=extra_pids)
         gp = _K.gpu_owners(apps, procs, {pid: j for j in jobs for pid in mine[id(j)]}, self.ka_full if self.guest() else None, no_ka=self.no_ka)
         self.util_window(gpus, gp, t)
         util = {g["uuid"]: g.get("util") for g in gpus}
@@ -1848,13 +1882,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         os.makedirs(self.p.queues, exist_ok=True)
         old = _C.read_pid(self.p.pid)
         if replace and old != os.getpid() and _C.alive(old, ("labmon_worker",)):
-            os.kill(old, signal.SIGTERM)          # 升级：旧 worker 这一轮 tick 结束就退、任务不动，由本进程接管
-            while _C.alive(old, ("labmon_worker",)):   # 一直等到它退出：任何时候只能有一个 worker 在放行（本进程由 workerctl 放在后台，等多久都不卡命令行）
+            _OS.stop_worker_process(self.p, old, replace=True)          # 升级：旧 worker 这一轮 tick 结束就退、任务不动，由本进程接管
+            while _C.alive(old, ("labmon_worker",)):   # 一直等到它退出（含 Windows 等待旧进程走完 finally 解绑 Job Object，绝不强杀以免误杀运行中任务）
                 _C.time.sleep(0.5)
         if old != os.getpid() and _C.alive(old, ("labmon_worker",)):
             print("worker 已在运行（PID %d）" % old)
             return 0
         _C.write(self.p.pid, str(os.getpid()))
+        _OS.clear_stop_request(self.p)
         self.load_prev()                          # 旧 worker 退出前最后一轮可能又放了任务、写了状态：按它最终的状态接管
         if os.path.exists(self.p.stopped):
             os.remove(self.p.stopped)
@@ -1865,34 +1900,42 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         stop = []
         signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
         signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, lambda *_: stop.append(1))
         if hasattr(signal, "SIGHUP"):             # 与 nohup 等价：--daemon 独立会话后不受终端挂断影响
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
         info = self.info or _M.host_info([], _C.DATA_ROOT)
-        kind_s = "主机" if info.get("os") == "darwin" else "容器"
+        kind_s = "主机" if info.get("os") in ("darwin", "windows") else "容器"
         self.event("worker", "worker 启动 PID=%d 主机=%s（%s %s 启动）" % (os.getpid(), self.host, kind_s, _C.now_str(info["started"]) if info.get("started") else "?"))
         first = True
-        while not stop:
-            try:
-                while os.waitpid(-1, os.WNOHANG)[0]:   # 收掉已退出的子进程，免得留僵尸
-                    pass
-            except ChildProcessError:
-                pass
-            try:
-                self.tick(self.registry(), first)
-            except Exception:                     # 输出接的是 /dev/null：崩之前把出错位置记进 worker.log（主机页的 worker 日志），看板再拉起
-                self.wlog("worker 出错退出（运行中的任务继续跑，下次启动时接管）：\n" + traceback.format_exc().rstrip())
-                raise
-            first = False
-            for i in range(int(_C.TICK * 2)):
-                if stop:
+        try:
+            while not stop:
+                _OS.reap_children(self._procs)    # 收掉已退出的子进程，免得留僵尸或泄漏 Windows 句柄
+                try:
+                    self.tick(self.registry(), first)
+                except Exception:                     # 输出接的是 /dev/null：崩之前把出错位置记进 worker.log（主机页的 worker 日志），看板再拉起
+                    self.wlog("worker 出错退出（运行中的任务继续跑，下次启动时接管）：\n" + traceback.format_exc().rstrip())
+                    raise
+                first = False
+                if stop or _OS.stop_requested(self.p):
+                    if not stop:
+                        stop.append(1)
                     break
-                _C.time.sleep(0.5)
-                t_now = _C.time.time()
-                self.scan_chain(t_now)              # 扫描做完一件就接着下一件，不等下一拍
-                if self.poll_kills(t_now):          # 被终止的任务已退出，立即进入下一轮收尾释放卡与槽位
-                    break
-                if i % 4 == 3 and (self.has_kills() or self.new_slot() or self.gang_moved()):   # 受控终止请求、单元申请、成组同伴约 2 秒内处理
-                    break
+                for i in range(int(_C.TICK * 2)):
+                    if stop or _OS.stop_requested(self.p):
+                        if not stop:
+                            stop.append(1)
+                        break
+                    _C.time.sleep(0.5)
+                    t_now = _C.time.time()
+                    self.scan_chain(t_now)              # 扫描做完一件就接着下一件，不等下一拍
+                    if self.poll_kills(t_now):          # 被终止的任务已退出，立即进入下一轮收尾释放卡与槽位
+                        break
+                    if i % 4 == 3 and (self.has_kills() or self.new_slot() or self.gang_moved()):   # 受控终止请求、单元申请、成组同伴约 2 秒内处理
+                        break
+        finally:
+            self._detach_win_jobs()               # 释放 Windows Job 句柄前清除 KILL_ON_JOB_CLOSE，保在跑任务继续运行
+            _OS.clear_stop_request(self.p)
         self.wlog("worker 退出（运行中的任务继续跑，下次启动时接管）")
         if _C.read(self.p.pid) == str(os.getpid()):
             os.remove(self.p.pid)

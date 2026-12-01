@@ -286,7 +286,7 @@ def fit(p, names, project=None):
         row = list_row(lists, n, project)
         if row:
             host, q, cmd = row
-            where = "（清单：%s 上 %s/%s）" % (host, os.path.basename(q["root"].rstrip("/")), q["jobs"])
+            where = "（清单：%s 上 %s/%s）" % (host, os.path.basename(q["root"].rstrip("/\\")), q["jobs"])
             r, e, x = fh.req(dict(q, _host=host), n, cmd, None)
         else:
             proj = project or next((_C.hist_key(h, "name")[1] for h in reversed(hist)
