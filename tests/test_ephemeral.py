@@ -1121,5 +1121,251 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertTrue(unassigned[0])
 
 
+class EphemeralGpuMetricsTest(unittest.TestCase):
+    """#365 临时主机 GPU 滑窗利用率、运行期均值/峰值、finish 冻结、离线只读曲线与 cgroup 限额回归测试。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.hosts_file = Path(self.tmp.name) / "hosts.toml"
+        self.hosts_file.write_text('[[hosts]]\nid = "srv-a"\nssh = "root@192.0.2.1"\n')
+        env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(Path(self.tmp.name) / "state"),
+            "LABMON_HOSTS": str(self.hosts_file),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        p_started = mock.patch.dict(DP.RUNNING, {"started": 0})
+        p_started.start()
+        self.addCleanup(p_started.stop)
+        _reg_project("proj-a", "boss", "项目 A")
+
+    def test_client_sliding_window_and_finish_freeze(self):
+        """客户端 10s 滑窗计算真实 m10/h1/cov 与运行期均值/峰值；finish() 冻结退出前统计，绝不被退出后 0.0 覆盖。"""
+        sent: list[dict] = []
+
+        def fake_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        gpu_seq = [
+            [{"index": 0, "uuid": "GPU-0", "name": "Tesla T4", "util": 70.0, "mem_used": 6000.0, "mem_total": 15360.0}],
+            [{"index": 0, "uuid": "GPU-0", "name": "Tesla T4", "util": 70.0, "mem_used": 6000.0, "mem_total": 15360.0}],
+            [{"index": 0, "uuid": "GPU-0", "name": "Tesla T4", "util": 80.0, "mem_used": 9000.0, "mem_total": 15360.0}],
+            [{"index": 0, "uuid": "GPU-0", "name": "Tesla T4", "util": 90.0, "mem_used": 7500.0, "mem_total": 15360.0}],
+        ]
+        mem_seq = [
+            {"used_gb": 3.0, "limit_gb": 12.7},
+            {"used_gb": 5.2, "limit_gb": 12.7},
+            {"used_gb": 4.5, "limit_gb": 12.7},
+        ]
+        g_idx = [0]
+        m_idx = [0]
+
+        def next_gpu():
+            i = min(g_idx[0], len(gpu_seq) - 1)
+            g_idx[0] += 1
+            return [dict(x) for x in gpu_seq[i]]
+
+        def next_mem():
+            i = min(m_idx[0], len(mem_seq) - 1)
+            m_idx[0] += 1
+            return dict(mem_seq[i])
+
+        t0 = 1_800_000_000.0
+        with mock.patch.object(LE, "collect_gpus", side_effect=next_gpu), \
+                mock.patch.object(LE, "collect_mem", side_effect=next_mem), \
+                mock.patch.object(LE, "collect_storage", return_value=[]):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                job="win_job", interval=30.0, sample_interval=10.0, poster=fake_post,
+            )
+            # 第 1 拍（不足 3 样本）：m10/h1 为 None，cov 为 0
+            tr._sample_once(now=t0)
+            with mock.patch.object(LE.time, "time", return_value=t0):
+                p1 = tr.build_payload(closing=False)
+            self.assertIsNone(p1["gpus"][0]["m10"])
+            self.assertIsNone(p1["gpus"][0]["h1"])
+            self.assertEqual(p1["gpus"][0]["cov"], 0)
+            self.assertEqual(p1["jobs"][0]["util_mean"], 70.0)
+            self.assertEqual(p1["jobs"][0]["vram_peak"], 6000.0)
+            self.assertEqual(p1["jobs"][0]["ram_peak"], 3.0)
+
+            # 第 2、3 拍（间隔各 10s）：满 3 样本后输出真实 m10=80.0, h1=80.0, cov=20，峰值保留 9000 / 5.2
+            tr._sample_once(now=t0 + 10.0)
+            tr._sample_once(now=t0 + 20.0)
+            with mock.patch.object(LE.time, "time", return_value=t0 + 20.0):
+                p3 = tr.build_payload(closing=False)
+            self.assertEqual(p3["gpus"][0]["m10"], 80.0)
+            self.assertEqual(p3["gpus"][0]["h1"], 80.0)
+            self.assertEqual(p3["gpus"][0]["cov"], 20)
+            self.assertEqual(p3["jobs"][0]["util_mean"], 85.0)
+            self.assertEqual(p3["jobs"][0]["vram_peak"], 9000.0)
+            self.assertEqual(p3["jobs"][0]["ram_peak"], 5.2)
+
+        # 模拟子进程已退出，nvidia-smi 返回 0.0：finish() 必须冻结退出前统计，绝不重采覆盖为 0.0
+        zero_gpu = mock.Mock(return_value=[{"index": 0, "uuid": "GPU-0", "name": "Tesla T4", "util": 0.0, "mem_used": 0.0, "mem_total": 15360.0}])
+        with mock.patch.object(LE, "collect_gpus", zero_gpu), \
+                mock.patch.object(LE, "collect_mem", return_value={"used_gb": 0.5, "limit_gb": 12.7}), \
+                mock.patch.object(LE, "collect_storage", return_value=[]):
+            tr.finish(ok=True, rc=0)
+        zero_gpu.assert_not_called()
+        self.assertEqual(len(sent), 1)
+        fin = sent[0]
+        self.assertTrue(fin["closing"])
+        self.assertEqual(fin["jobs"][0]["util_mean"], 85.0)
+        self.assertEqual(fin["jobs"][0]["vram_peak"], 9000.0)
+        self.assertEqual(fin["jobs"][0]["ram_peak"], 5.2)
+        self.assertEqual(fin["gpus"][0]["m10"], 80.0)
+        self.assertEqual(fin["gpus"][0]["util"], 90.0)
+
+    def test_server_metrics_old_client_compat_gpu_mine_collect_busy_and_offline_series(self):
+        """服务端兼容旧客户端不伪造 m10、透传真实滑窗与峰值、gpu_mine 计入运行中/终态、collect 补 hd['busy']、离线保留只读 series。"""
+        t0 = 1_800_000_000.0
+        # 1. 旧客户端（无 m10/h1/cov/util_mean/peak）：m10/h1 必须为 None，绝不伪造 10 分钟均值
+        old_body = _sample_payload(host_id="colab-old", instance_id="inst-old", client_t=t0)
+        EP.push(old_body, who="boss", t=t0)
+        ov_old = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 5)
+        e_old = next(h for h in ov_old if h["id"] == "colab-old")
+        g_uuid_old = e_old["status"]["info"]["gpus"][0]["uuid"]
+        self.assertIsNone(e_old["status"]["gpu_busy"][g_uuid_old]["m10"])
+        self.assertIsNone(e_old["status"]["gpu_busy"][g_uuid_old]["h1"])
+        self.assertEqual(e_old["status"]["gpu_busy"][g_uuid_old]["cov"], 0)
+
+        # 2. 新客户端：带真实滑窗 m10/h1/cov 与运行期 util_mean/vram_peak/ram_peak
+        new_body = _sample_payload(host_id="colab-new", instance_id="inst-new", client_t=t0)
+        new_body["gpus"][0].update(util=92.0, m10=86.5, h1=84.0, cov=1200, mem_used=6144.0)
+        new_body["jobs"][0].update(util_mean=83.0, vram_peak=9216.0, ram_peak=6.8)
+        EP.push(new_body, who="boss", t=t0)
+        ov = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 10)
+        e_new = next(h for h in ov if h["id"] == "colab-new")
+        g_uuid = e_new["status"]["info"]["gpus"][0]["uuid"]
+        self.assertEqual(e_new["status"]["gpu_busy"][g_uuid]["m10"], 86.5)
+        self.assertEqual(e_new["status"]["gpu_busy"][g_uuid]["h1"], 84.0)
+        self.assertEqual(e_new["status"]["gpu_busy"][g_uuid]["cov"], 1200)
+        run_use = e_new["status"]["running"][0]["use"]
+        self.assertEqual(run_use["util_mean"], 83.0)
+        self.assertEqual(run_use["vram_peak"], 9216.0)
+        self.assertEqual(run_use["ram_peak"], 6.8)
+        self.assertTrue(e_new.get("series"))
+        self.assertEqual(e_new["busy"][0]["m10"], 86.5)
+
+        # 运行中：collect.gpu_mine 应计入运行中临时主机任务
+        gm_run = C.gpu_mine("proj-a", ["colab-new"], {"hosts": ov}, t0 + 10)
+        self.assertIsNotNone(gm_run)
+        self.assertEqual(gm_run["util"], 83.0)
+        self.assertEqual(gm_run["n"], 1)
+
+        # 项目采集：collect.build 临时主机分支必须透传 hd["busy"]
+        cfg = PJ.load_cfg("proj-a")
+        cfg["hosts"].append({"id": "colab-new", "label": "Colab T4 #1", "ephemeral": True, "ssh": None, "returned": None})
+        cfg["queues"].append({"id": "ephemeral:colab-new", "host": "colab-new", "root": "ephemeral/colab-new",
+                              "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
+                              "name": "临时 · Colab T4 #1"})
+        probes = {"colab-new": EP.as_probe("colab-new", t0 + 10)}
+        with mock.patch.object(C.time, "time", return_value=t0 + 10):
+            snap = C.build(cfg, probes, Path(self.tmp.name) / "out_proj_a", glob_snap={"hosts": ov})
+        hd = next(h for h in snap["hosts"] if h["id"] == "colab-new")
+        self.assertIn("busy", hd)
+        self.assertEqual(hd["busy"][0]["m10"], 86.5)
+
+        # 3. 结束上报（即使退出瞬间 util=0.0，usage.jsonl 的 u 仍必须记录运行期 util_mean=83.0）
+        fin_body = _sample_payload(host_id="colab-new", instance_id="inst-new", client_t=t0 + 60, closing=True)
+        fin_body["gpus"][0].update(util=0.0, m10=86.5, h1=84.0, cov=1260, mem_used=0.0)
+        fin_body["jobs"][0].update(status="done", end_ts=t0 + 60, rc=0, util_mean=83.0, vram_peak=9216.0, ram_peak=6.8)
+        EP.push(fin_body, who="boss", t=t0 + 60)
+        urows = ST.load_rows(ST.usage_file("colab-new"))
+        self.assertEqual(len(urows), 1)
+        self.assertEqual(urows[0]["u"], 83.0)
+        self.assertEqual(urows[0]["vram_peak"], 9216.0)
+        self.assertEqual(urows[0]["ram_peak"], 6.8)
+
+        # 完成后离线保留期：gpu_mine 仍为 83.0，且 overview_hosts 只读提供历史 series、不追加新点
+        sf = ST.state_dir() / "series" / "colab-new.jsonl"
+        before_n = len(ST.load_rows(sf))
+        ov_down = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 120)
+        e_down = next(h for h in ov_down if h["id"] == "colab-new")
+        self.assertFalse(e_down["worker_up"])
+        self.assertEqual(len(e_down.get("series") or []), before_n)
+        self.assertEqual(len(ST.load_rows(sf)), before_n, "离线保留期只读 series，不得追加新行")
+        gm_done = C.gpu_mine("proj-a", ["colab-new"], {"hosts": ov_down}, t0 + 120)
+        self.assertIsNotNone(gm_done)
+        self.assertEqual(gm_done["util"], 83.0)
+
+    def test_cpu_sampler_short_dt_and_cgroup_limits(self):
+        """_CpuSampler 避开极短 dt 假值；CPU/内存优先读容器 cgroup v2/v1 限额并兼容小数核配额。"""
+        # 1. cgroup v2 CPU 配额（1.5 核）+ CPU 用量差分 + 极短 dt 保护
+        cg2 = Path(self.tmp.name) / "cg2"
+        cg2.mkdir()
+        (cg2 / "cpu.max").write_text("150000 100000\n")
+        (cg2 / "cpu.stat").write_text("usage_usec 1000000\n")
+        (cg2 / "memory.max").write_text(str(8 * (1 << 30)))
+        (cg2 / "memory.current").write_text(str(5 * (1 << 30)))
+        (cg2 / "memory.stat").write_text(f"inactive_file {1 << 30}\n")
+
+        with mock.patch.object(LE.os, "cpu_count", return_value=8), \
+                mock.patch.object(LE, "_proc_meminfo", return_value={"MemTotal": 64 * (1 << 30), "MemAvailable": 32 * (1 << 30)}):
+            self.assertEqual(LE.collect_cpu_count(str(cg2)), 1.5)
+            mem = LE.collect_mem(str(cg2))
+            self.assertEqual(mem, {"used_gb": 4.0, "limit_gb": 8.0})
+
+            with mock.patch.object(LE.time, "monotonic", return_value=100.0):
+                sampler = LE._CpuSampler(cg_root=str(cg2))
+            # 极短 dt（0.05s）：返回 None 且不覆写基准
+            (cg2 / "cpu.stat").write_text("usage_usec 1050000\n")
+            self.assertIsNone(sampler.sample(now_mono=100.05))
+            # 间隔 2.0s，累计用时增加 1.5s，配额 1.5 核 => 50.0%
+            (cg2 / "cpu.stat").write_text("usage_usec 2500000\n")
+            self.assertEqual(sampler.sample(now_mono=102.0), 50.0)
+
+        # 2. cgroup v1 CPU 配额（2 核）+ 内存限额（扣除 total_inactive_file）
+        cg1 = Path(self.tmp.name) / "cg1"
+        (cg1 / "cpu").mkdir(parents=True)
+        (cg1 / "cpuacct").mkdir(parents=True)
+        (cg1 / "memory").mkdir(parents=True)
+        (cg1 / "cpu" / "cpu.cfs_quota_us").write_text("200000\n")
+        (cg1 / "cpu" / "cpu.cfs_period_us").write_text("100000\n")
+        (cg1 / "cpuacct" / "cpuacct.usage").write_text(str(1_000_000_000))
+        (cg1 / "memory" / "memory.limit_in_bytes").write_text(str(12 * (1 << 30)))
+        (cg1 / "memory" / "memory.usage_in_bytes").write_text(str(7 * (1 << 30)))
+        (cg1 / "memory" / "memory.stat").write_text(f"total_inactive_file {2 * (1 << 30)}\n")
+
+        with mock.patch.object(LE.os, "cpu_count", return_value=16), \
+                mock.patch.object(LE, "_proc_meminfo", return_value={"MemTotal": 64 * (1 << 30), "MemAvailable": 32 * (1 << 30)}):
+            self.assertEqual(LE.collect_cpu_count(str(cg1)), 2.0)
+            self.assertEqual(LE.collect_mem(str(cg1)), {"used_gb": 5.0, "limit_gb": 12.0})
+            with mock.patch.object(LE.time, "monotonic", return_value=200.0):
+                s1 = LE._CpuSampler(cg_root=str(cg1))
+            (cg1 / "cpuacct" / "cpuacct.usage").write_text(str(3_000_000_000))  # +2s over 4s with 2 cores = 25%
+            self.assertEqual(s1.sample(now_mono=204.0), 25.0)
+
+        # 3. 服务端接受小数与极小正数 cgroup cpu_count（如 1.5 与 0.05），拒绝 <= 0
+        t0 = 1_800_000_000.0
+        body = _sample_payload(host_id="colab-frac", instance_id="inst-frac", client_t=t0)
+        body["cpu_count"] = 1.5
+        res, _ = EP.push(body, who="boss", t=t0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(ST.load_json(EP._file("colab-frac"), {})["cpu_count"], 1.5)
+
+        (cg2 / "cpu.max").write_text("5000 100000\n")
+        with mock.patch.object(LE.os, "cpu_count", return_value=8):
+            small_c = LE.collect_cpu_count(str(cg2))
+        self.assertEqual(small_c, 0.05)
+        body_small = _sample_payload(host_id="colab-small", instance_id="inst-small", client_t=t0)
+        body_small["cpu_count"] = small_c
+        res_s, _ = EP.push(body_small, who="boss", t=t0)
+        self.assertTrue(res_s["ok"])
+        self.assertEqual(ST.load_json(EP._file("colab-small"), {})["cpu_count"], 0.05)
+
+        body_zero = _sample_payload(host_id="colab-zero", instance_id="inst-zero", client_t=t0)
+        body_zero["cpu_count"] = 0.0
+        with self.assertRaises(EP.EphemeralError) as cm:
+            EP.push(body_zero, who="boss", t=t0)
+        self.assertEqual(cm.exception.code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

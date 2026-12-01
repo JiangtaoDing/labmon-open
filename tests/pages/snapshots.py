@@ -1101,7 +1101,7 @@ def overview_ephemeral() -> dict:
             "tag": None, "hold": False, "stop": None, "cmd": None, "est": None, "acct": None, "log": None,
             "tail": ["PROGRESS 30/100 loss=0.42"], "est_min": 90.0, "excl": None, "wait": 0.0,
             "link": "proj-a", "t0": NOW - 1800, "artifact_dir": art1,
-            "use": {"t": NOW - 12, "nproc": 1, "ram": 5.4, "ram_peak": 5.4, "vram": 8192.0, "vram_peak": 8192.0, "cores": 1.3, "with_host": [], "with_gpu": []},
+            "use": {"t": NOW - 12, "nproc": 1, "ram": 5.4, "ram_peak": 6.1, "vram": 8192.0, "vram_peak": 9216.0, "cores": 1.3, "util_mean": 85.0, "with_host": [], "with_gpu": []},
             "prog": {"progress": [30, 100], "eta_ts": NOW + 3600, "eta_source": "近期速度", "rate_per_min": 1.1, "dur_min": 90.0},
         }],
         "queues": [{"root": root1, "jobs": "ephemeral", "project": "proj-a", "empty": False, "ephemeral": True}],
@@ -1150,6 +1150,7 @@ def overview_ephemeral() -> dict:
         "lan_off": False, "auto": False, "platform": None, "borrow": None, "clock": int(NOW), "stopped": None, "age": 780.0, "worker_up": False,
         "storage": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 9.8}],
         "health": {"state": "down", "fails": 1, "since": NOW - 780, "why": "心跳超时（临时主机可能已失联或被回收）"},
+        "series": _series(6, 12.7, 1),
     }
     d["hosts"].extend([h1, h2, h3])
     d["occ"]["colab-t4-01"] = [
@@ -1170,6 +1171,7 @@ def project_ephemeral() -> dict:
          "started_at": NOW - 3.5 * 3600, "accel": "T4", "cu_rate": 1.96,
          "ok": True, "error": None, "borrow": None, "stale": False, "last_ok": NOW - 12,
          "gpus": [{"index": 0, "name": "Tesla T4", "util": 88.0, "mem_used": 8192.0, "mem_total": 15360.0, "temp": None, "power": None, "power_limit": None}],
+         "busy": [{"i": 0, "now": 88.0, "m10": 86.0, "h1": 84.0, "cov": 1800, "d1": 84.0, "d1cov": 1800}],
          "gpu_procs": [], "cgroup": {"mem_used": int(5.4 * 2 ** 30), "mem_limit": int(12.7 * 2 ** 30), "mem_rss": int(5.4 * 2 ** 30)},
          "cpu": {"used": 1.3, "quota": 2.0, "cpus": 2, "pct": 65.0, "thr": None, "throttled": False, "throttle_alert": False, "throttle_for": 0},
          "cpu_pct": 65.0, "loadavg": None,

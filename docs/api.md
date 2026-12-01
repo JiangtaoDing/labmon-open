@@ -383,9 +383,9 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
       "accel": "T4",                   // 可选，硬件规格标签（如 T4 / A100 / TPU v6e-1 / CPU，最长 32 字符）
       "cu_rate": 1.96,                 // 可选，估算 CU/hr 消耗速率
       "closing": false,                // true 表示优雅退出，立即标 down 且不报 ephemeral_down
-      "gpus": [{"index": 0, "name": "Tesla T4", "mem_used": 8192, "mem_total": 15360, "util": 88}],
-      "cpu_pct": 42.0, "cpu_count": 2,
-      "mem": {"used_gb": 5.4, "limit_gb": 12.7},
+      "gpus": [{"index": 0, "name": "Tesla T4", "mem_used": 8192, "mem_total": 15360, "util": 88, "m10": 86.0, "h1": 84.0, "cov": 1800}], // m10/h1/cov 为客户端 10s 滑窗可选字段，旧客户端缺省时服务端置 None/0
+      "cpu_pct": 42.0, "cpu_count": 2, // 优先读容器 cgroup v2/v1 配额（支持小数核）
+      "mem": {"used_gb": 5.4, "limit_gb": 12.7}, // 优先读容器 cgroup v2/v1 限额与工作集
       "storage": [                     // 可选，最多 4 项，仅 os.statvfs 元数据，绝不写入 disk.py
         {"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 12.4},
         {"path": "/content", "label": "Colab 本地盘", "kind": "local", "total_gb": 78.2, "avail_gb": 52.0}
@@ -394,6 +394,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
         "id": "colab_s1", "status": "running", "gpus": [0],
         "start_ts": 1793774460.0, "end_ts": null, "rc": null, "est_min": 90.0,
         "progress": [30, 100], "last_line": "PROGRESS 30/100 loss=0.42",
+        "util_mean": 85.0, "vram_peak": 9216.0, "ram_peak": 6.1, // 可选运行期累计均值与峰值（finish 时冻结，防退出后 0.0 覆盖）
         "artifact_dir": "/content/drive/MyDrive/labmon/projects/proj-a/runs/colab_s1"   // 可选，最长 256 字符
       }]
     }

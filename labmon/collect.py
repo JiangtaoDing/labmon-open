@@ -631,8 +631,13 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 gp = p.get("gpu") or []
                 cg = p.get("cgroup") or {}
                 hd.update(gpus=gp, gpu_procs=[], cgroup=cg, loadavg=None)
+                bi = {b["i"]: b for b in busy.get(h["id"]) or []}
+                if bi:
+                    hd["busy"] = [bi.get(g.get("index"), {"i": g.get("index")}) for g in gp]
                 if online:
-                    rec.update(util=[g.get("util") for g in gp], busy=[g.get("util") for g in gp],
+                    if any(b.get("m10") is not None for b in bi.values()):
+                        rec["busy"] = [bi.get(g.get("index"), {}).get("m10") for g in gp]
+                    rec.update(util=[g.get("util") for g in gp],
                                mem=[g.get("mem_used") for g in gp], ram=cg.get("mem_rss"))
                     cpu_pct = p.get("cpu_pct")
                     cpu_cnt = p.get("cpu_count")
@@ -640,7 +645,8 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                         rec["cpu_pct"] = round(min(100.0, max(0.0, float(cpu_pct))), 1)
                         used_c = round(rec["cpu_pct"] / 100.0 * cpu_cnt, 2) if cpu_cnt else None
                         hd["cpu"] = {"used": used_c, "quota": float(cpu_cnt) if cpu_cnt else None,
-                                     "cpus": int(cpu_cnt) if cpu_cnt else None, "pct": rec["cpu_pct"]}
+                                     "cpus": (int(cpu_cnt) if cpu_cnt == int(cpu_cnt) else round(float(cpu_cnt), 4)) if cpu_cnt else None,
+                                     "pct": rec["cpu_pct"]}
                         hd["cpu_pct"] = rec["cpu_pct"]
                 hd["mounts"] = []
                 for s in p.get("storage") or []:

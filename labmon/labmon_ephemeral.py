@@ -45,6 +45,11 @@ from typing import Any, Dict, List, Optional, Tuple
 GIB = float(1 << 30)
 PROGRESS_RE = re.compile(r"PROGRESS\s+(\d+)/(\d+)")
 DEFAULT_INTERVAL = 30
+DEFAULT_SAMPLE_INTERVAL = 10.0
+UTIL_WIN_S = 600.0
+BUSY_WIN_S = 3600.0
+WIN_MIN_SAMPLES = 3
+CPU_MIN_DT_S = 0.5
 DEFAULT_TTL = 180
 DEFAULT_GRACE = 15
 LAST_LINE_MAX = 200
@@ -167,14 +172,116 @@ def collect_gpus() -> List[Dict[str, Any]]:
     return out
 
 
-class _CpuSampler:
-    """只读 /proc/stat 两次采样差分计算 CPU 占用百分比。"""
+def _cg_root(explicit: Optional[str] = None) -> str:
+    return explicit if explicit is not None else os.environ.get("LABMON_CGROUP", "/sys/fs/cgroup")
 
-    def __init__(self) -> None:
-        self._prev: Optional[Tuple[int, int]] = self._read()
+
+def _cg_read(root: str, *rels: str) -> Optional[str]:
+    for rel in rels:
+        path = os.path.join(root, rel)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                txt = fh.read().strip()
+            if txt:
+                return txt
+        except OSError:
+            continue
+    return None
+
+
+def _cg_stat_dict(text: Optional[str]) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    if not text:
+        return out
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                out[parts[0]] = int(parts[1])
+            except ValueError:
+                continue
+    return out
+
+
+def _proc_meminfo() -> Dict[str, int]:
+    info: Dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    info[parts[0][:-1]] = int(parts[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return info
+
+
+def collect_cpu_count(cg_root: Optional[str] = None) -> Optional[float]:
+    """优先读取容器 cgroup v2/v1 CPU 配额核数，读不到或无限额时回退 os.cpu_count()。"""
+    root = _cg_root(cg_root)
+    quota: Optional[float] = None
+    # cgroup v2: cpu.max -> "<quota|max> <period>"
+    cmax = _cg_read(root, "cpu.max")
+    if cmax:
+        parts = cmax.split()
+        if parts and parts[0] != "max":
+            try:
+                q_us = int(parts[0])
+                p_us = int(parts[1]) if len(parts) > 1 else 100000
+                if q_us > 0 and p_us > 0:
+                    quota = q_us / float(p_us)
+            except ValueError:
+                pass
+    # cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us
+    if quota is None:
+        q_s = _cg_read(root, "cpu/cpu.cfs_quota_us", "cpu,cpuacct/cpu.cfs_quota_us")
+        p_s = _cg_read(root, "cpu/cpu.cfs_period_us", "cpu,cpuacct/cpu.cfs_period_us")
+        if q_s and p_s:
+            try:
+                q_us, p_us = int(q_s), int(p_s)
+                if q_us > 0 and p_us > 0:
+                    quota = q_us / float(p_us)
+            except ValueError:
+                pass
+    host_n = os.cpu_count()
+    if quota is not None:
+        eff = min(quota, float(host_n)) if host_n else quota
+        eff = round(eff, 4)
+        if eff <= 0.0:
+            eff = 0.0001
+        return float(int(eff)) if eff == int(eff) else eff
+    return float(host_n) if host_n else None
+
+
+class _CpuSampler:
+    """优先读容器 cgroup v2/v1 CPU 累计用时、回退 /proc/stat 两次采样差分计算 CPU 占用百分比。
+
+    两次采样间隔小于 CPU_MIN_DT_S 时不更新基准并返回 None，避免极短 dt 产生 0%/100% 假值。
+    """
+
+    def __init__(self, cg_root: Optional[str] = None) -> None:
+        self._cg_root = cg_root
+        self._prev_t: float = time.monotonic()
+        self._prev_cg: Optional[float] = self._read_cg_s()
+        self._prev_proc: Optional[Tuple[int, int]] = None if self._prev_cg is not None else self._read_proc()
+
+    def _read_cg_s(self) -> Optional[float]:
+        root = _cg_root(self._cg_root)
+        # cgroup v2: cpu.stat 的 usage_usec（微秒）
+        st = _cg_stat_dict(_cg_read(root, "cpu.stat"))
+        if "usage_usec" in st:
+            return st["usage_usec"] / 1e6
+        # cgroup v1: cpuacct.usage（纳秒）
+        raw = _cg_read(root, "cpuacct/cpuacct.usage", "cpu,cpuacct/cpuacct.usage")
+        if raw:
+            try:
+                return int(raw) / 1e9
+            except ValueError:
+                pass
+        return None
 
     @staticmethod
-    def _read() -> Optional[Tuple[int, int]]:
+    def _read_proc() -> Optional[Tuple[int, int]]:
         try:
             with open("/proc/stat", "r", encoding="utf-8") as fh:
                 line = fh.readline()
@@ -187,38 +294,96 @@ class _CpuSampler:
         except (OSError, ValueError, IndexError):
             return None
 
-    def sample(self) -> Optional[float]:
-        cur = self._read()
-        if cur is None:
+    def sample(self, now_mono: Optional[float] = None) -> Optional[float]:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        wall = now - self._prev_t
+        if wall < CPU_MIN_DT_S:
             return None
-        prev = self._prev
-        self._prev = cur
-        if prev is None:
+        cur_cg = self._read_cg_s()
+        if cur_cg is not None:
+            prev_cg = self._prev_cg
+            self._prev_cg = cur_cg
+            self._prev_proc = None
+            self._prev_t = now
+            if prev_cg is None:
+                return None
+            du = cur_cg - prev_cg
+            if du < 0:
+                return None
+            cap = collect_cpu_count(self._cg_root) or 1.0
+            return round(max(0.0, min(100.0, du / (wall * cap) * 100.0)), 1)
+        cur_proc = self._read_proc()
+        if cur_proc is None:
             return None
-        dt = cur[0] - prev[0]
-        di = cur[1] - prev[1]
+        prev_proc = self._prev_proc
+        self._prev_proc = cur_proc
+        self._prev_cg = None
+        self._prev_t = now
+        if prev_proc is None:
+            return None
+        dt = cur_proc[0] - prev_proc[0]
+        di = cur_proc[1] - prev_proc[1]
         if dt <= 0:
             return None
         return round(max(0.0, min(100.0, (dt - di) / float(dt) * 100.0)), 1)
 
 
-def collect_mem() -> Optional[Dict[str, float]]:
-    """只读 /proc/meminfo 或 cgroup 内存统计，返回 {used_gb, limit_gb}。"""
-    try:
-        info: Dict[str, int] = {}
-        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].endswith(":"):
-                    info[parts[0][:-1]] = int(parts[1]) * 1024
-        tot = info.get("MemTotal")
-        avail = info.get("MemAvailable", info.get("MemFree"))
-        if tot and avail is not None:
-            used = max(0, tot - avail)
-            return {"used_gb": round(used / GIB, 2), "limit_gb": round(tot / GIB, 2)}
-    except (OSError, ValueError):
-        pass
+def collect_mem(cg_root: Optional[str] = None) -> Optional[Dict[str, float]]:
+    """优先读取容器 cgroup v2/v1 内存限额与工作集（扣除不活跃页缓存），读不到时回退 /proc/meminfo。"""
+    root = _cg_root(cg_root)
+    mi = _proc_meminfo()
+    host_tot = mi.get("MemTotal")
+
+    def _valid_lim(val: Optional[str]) -> Optional[int]:
+        if not val or val == "max":
+            return None
+        try:
+            n = int(val)
+        except ValueError:
+            return None
+        if n <= 0 or n >= (1 << 50):
+            return None
+        if host_tot and n > host_tot:
+            return None
+        return n
+
+    # cgroup v2
+    lim_b = _valid_lim(_cg_read(root, "memory.max"))
+    cur_s = _cg_read(root, "memory.current")
+    if lim_b is not None and cur_s is not None:
+        try:
+            cur_b = int(cur_s)
+            st = _cg_stat_dict(_cg_read(root, "memory.stat"))
+            inact = st.get("inactive_file", 0)
+            used_b = max(0, cur_b - inact)
+            return {"used_gb": round(used_b / GIB, 2), "limit_gb": round(lim_b / GIB, 2)}
+        except ValueError:
+            pass
+    # cgroup v1
+    lim_b = _valid_lim(_cg_read(root, "memory/memory.limit_in_bytes"))
+    cur_s = _cg_read(root, "memory/memory.usage_in_bytes")
+    if lim_b is not None and cur_s is not None:
+        try:
+            cur_b = int(cur_s)
+            st = _cg_stat_dict(_cg_read(root, "memory/memory.stat"))
+            inact = st.get("total_inactive_file", st.get("inactive_file", 0))
+            used_b = max(0, cur_b - inact)
+            return {"used_gb": round(used_b / GIB, 2), "limit_gb": round(lim_b / GIB, 2)}
+        except ValueError:
+            pass
+    # 回退 /proc/meminfo
+    tot = mi.get("MemTotal")
+    avail = mi.get("MemAvailable", mi.get("MemFree"))
+    if tot and avail is not None:
+        used = max(0, tot - avail)
+        return {"used_gb": round(used / GIB, 2), "limit_gb": round(tot / GIB, 2)}
     return None
+
+
+def _win_mean(w: List[Tuple[float, float]], t: float, span: float, n: int = WIN_MIN_SAMPLES) -> Optional[float]:
+    """与 worker.measure.win_mean 同一口径：近 span 秒样本均值（一位小数），不足 n 个样本返回 None。"""
+    vals = [x[1] for x in w if t - x[0] <= span]
+    return round(sum(vals) / len(vals), 1) if len(vals) >= n else None
 
 
 def _statvfs_entry(kind: str, label: str, path: str) -> Optional[Dict[str, Any]]:
@@ -404,6 +569,7 @@ class EphemeralTracker:
         est_min: Optional[float] = None,
         gpus: Optional[List[int]] = None,
         interval: float = DEFAULT_INTERVAL,
+        sample_interval: float = DEFAULT_SAMPLE_INTERVAL,
         ttl_s: int = DEFAULT_TTL,
         drive_root: Optional[str] = None,
         artifact_dir: Optional[str] = None,
@@ -436,6 +602,7 @@ class EphemeralTracker:
         self.est_min = est_min
         self.job_gpus = list(gpus) if gpus is not None else [g["index"] for g in init_gpus]
         self.interval = max(5.0, float(interval))
+        self.sample_interval = max(1.0, min(float(sample_interval), self.interval))
         self.ttl_s = max(90, min(600, int(ttl_s)))
         self.drive_root = drive_root
         self.artifact_dir = artifact_dir
@@ -457,6 +624,20 @@ class EphemeralTracker:
         self._last_line: Optional[str] = None
         self._log_mtime: Optional[float] = None
         self._warned: set = set()
+        # 10 秒高频轻采滑窗与运行期累计统计（均在 _lock 下维护；finish() 时冻结）
+        self._bwin: Dict[str, List[Tuple[float, float]]] = {}
+        self._last_gpus: List[Dict[str, Any]] = []
+        self._last_cpu_pct: Optional[float] = None
+        self._last_mem: Optional[Dict[str, float]] = None
+        self._last_sample_t: Optional[float] = None
+        self._last_push_mono: float = 0.0
+        self._util_s: float = 0.0
+        self._util_wall: float = 0.0
+        self._util_sum: float = 0.0
+        self._util_cnt: int = 0
+        self._util_prev_t: Optional[float] = None
+        self._vram_peak: Optional[float] = None
+        self._ram_peak: Optional[float] = None
 
     @property
     def stop_requested(self) -> bool:
@@ -488,12 +669,81 @@ class EphemeralTracker:
             self._last_line = clean[:LAST_LINE_MAX]
             self._log_mtime = now
 
-    def build_payload(self, *, closing: bool = False) -> Dict[str, Any]:
+    def _current_util_mean_unlocked(self) -> Optional[float]:
+        if self._util_wall > 0.0:
+            return round(self._util_s / self._util_wall, 1)
+        if self._util_cnt > 0:
+            return round(self._util_sum / self._util_cnt, 1)
+        return None
+
+    def _sample_once(self, now: Optional[float] = None) -> None:
+        """每 10 秒轻采 GPU/CPU/内存写入内存滑窗并累计运行期均值与峰值；finish() 后不再污染统计。"""
+        if self._finished:
+            return
+        ts = time.time() if now is None else float(now)
         gpus = collect_gpus()
         cpu_pct = self._cpu.sample()
         mem = collect_mem()
+        with self._lock:
+            if self._finished:
+                return
+            self._last_gpus = [dict(g) for g in gpus]
+            self._last_cpu_pct = cpu_pct
+            self._last_mem = dict(mem) if mem is not None else None
+            self._last_sample_t = ts
+            for g in gpus:
+                uid = str(g.get("uuid") or "GPU-{}".format(g.get("index", 0)))
+                w = self._bwin.setdefault(uid, [])
+                if g.get("util") is not None:
+                    w.append((ts, float(g["util"])))
+                w[:] = [x for x in w if ts - x[0] <= BUSY_WIN_S]
+            if self._status == "running":
+                if self.job_gpus:
+                    gset = set(self.job_gpus)
+                    matched = [g for g in gpus if g.get("index") in gset]
+                    utils = [float(g["util"]) for g in matched if g.get("util") is not None]
+                    if utils:
+                        u_avg = sum(utils) / float(len(utils))
+                        self._util_sum += u_avg
+                        self._util_cnt += 1
+                        if self._util_prev_t is not None and ts > self._util_prev_t:
+                            dt = ts - self._util_prev_t
+                            self._util_s += u_avg * dt
+                            self._util_wall += dt
+                        self._util_prev_t = ts
+                    if matched:
+                        vram_now = sum(float(g.get("mem_used") or 0.0) for g in matched)
+                        self._vram_peak = max(self._vram_peak or 0.0, vram_now)
+                if mem is not None and mem.get("used_gb") is not None:
+                    ram_now = float(mem["used_gb"])
+                    self._ram_peak = max(self._ram_peak or 0.0, ram_now)
+
+    def build_payload(self, *, closing: bool = False) -> Dict[str, Any]:
+        now = time.time()
+        if not closing:
+            need_sample = False
+            with self._lock:
+                if self._last_sample_t is None or (now - self._last_sample_t) >= min(2.0, self.sample_interval / 2.0):
+                    need_sample = True
+            if need_sample:
+                self._sample_once(now=now)
         storage = collect_storage(self.drive_root, self.local_paths)
         with self._lock:
+            ref_t = self._last_sample_t if (closing and self._last_sample_t is not None) else now
+            gpus: List[Dict[str, Any]] = []
+            for g in self._last_gpus:
+                item = dict(g)
+                uid = str(item.get("uuid") or "GPU-{}".format(item.get("index", 0)))
+                w = self._bwin.get(uid) or []
+                item["m10"] = _win_mean(w, ref_t, UTIL_WIN_S)
+                item["h1"] = _win_mean(w, ref_t, BUSY_WIN_S)
+                item["cov"] = int(round(max(0.0, ref_t - w[0][0]))) if w else 0
+                gpus.append(item)
+            cpu_pct = self._last_cpu_pct
+            mem = dict(self._last_mem) if self._last_mem is not None else None
+            util_mean = self._current_util_mean_unlocked()
+            vram_peak = round(self._vram_peak, 1) if self._vram_peak is not None else None
+            ram_peak = round(self._ram_peak, 2) if self._ram_peak is not None else None
             job = {
                 "id": self.job_id,
                 "status": self._status,
@@ -506,6 +756,9 @@ class EphemeralTracker:
                 "last_line": self._last_line,
                 "log_mtime": round(self._log_mtime, 3) if self._log_mtime is not None else None,
                 "artifact_dir": self.artifact_dir,
+                "util_mean": util_mean,
+                "vram_peak": vram_peak,
+                "ram_peak": ram_peak,
             }
         payload: Dict[str, Any] = {
             "project": self.project,
@@ -514,12 +767,12 @@ class EphemeralTracker:
             "label": self.label,
             "ttl_s": self.ttl_s,
             "closing": closing,
-            "client_t": round(time.time(), 3),
+            "client_t": round(now, 3),
             "started_at": round(self.started_at, 3),
             "accel": self.accel,
             "gpus": gpus,
             "cpu_pct": cpu_pct,
-            "cpu_count": os.cpu_count(),
+            "cpu_count": collect_cpu_count(),
             "mem": mem,
             "storage": storage,
             "jobs": [job],
@@ -573,22 +826,29 @@ class EphemeralTracker:
 
     def start(self) -> None:
         self._finished = False
+        self._sample_once()
         self.push_once(closing=False)
+        self._last_push_mono = time.monotonic()
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="labmon-ephemeral-hb", daemon=True)
         self._thread.start()
 
     def _loop(self) -> None:
-        while not self._stop.wait(self.interval):
+        step = min(self.sample_interval, self.interval)
+        while not self._stop.wait(step):
             if self._finished:
                 break
-            self.push_once(closing=False)
+            self._sample_once()
+            now_m = time.monotonic()
+            if now_m - self._last_push_mono >= self.interval - 1e-6:
+                self.push_once(closing=False)
+                self._last_push_mono = time.monotonic()
 
     def finish(self, *, ok: bool, rc: int = 0, note: Optional[str] = None) -> None:
-        self._finished = True
         self._stop.set()
         eff_note = note if note is not None else self.stop_reason
         with self._lock:
+            self._finished = True
             self._status = "done" if ok else "failed"
             self._rc = int(rc)
             self._end_ts = time.time()

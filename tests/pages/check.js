@@ -3592,6 +3592,8 @@ t("overview", "推模式临时主机与个人 Colab（#213、#281）：Colab 徽
   has(hp, "Colab 运行时"); has(hp, "inst-t4-01"); has(hp, "已跑 3.5h / 24h"); has(hp, "约 1.96 CU/hr");
   has(hp, "断连后挂载 Drive"); has(hp, "临时在线"); has(hp, "Google Drive"); has(hp, "Colab 本地盘");
   has(hp, "colab_s1"); ok(!hp.includes("旧队列"), "临时主机任务不应标成旧队列");
+  has(hp, "临时主机整卡显存");
+  ok(!hp.includes("没有对应进程的显存"), "临时主机有运行中任务时显存条应按任务画彩色段，不得误标灰色无对应进程");
   ok(!hp.includes("续租"), "临时主机页不应出现续租");
   ok(!hp.includes("借用详情"), "临时主机页不应出现借用详情");
   ok(!hp.includes("临时指令"), "临时主机页记录卡不应出现临时指令选项卡");
@@ -3600,6 +3602,7 @@ t("overview", "推模式临时主机与个人 Colab（#213、#281）：Colab 徽
   has(hpLow, "低于 1 GiB");
   const hpDown = page(C, "#/host/colab-l4-down"); clean(hpDown, "ephemeral #/host/colab-l4-down");
   has(hpDown, "临时离线");
+  has(hpDown, "<svg class=\"spark\"", "离线保留期临时主机详情页应展示只读历史小曲线");
   // 任务详情展示产物目录与临时实例来源
   const det = run(C, '(() => { const h = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...h.status.running[0], h}); })()');
   has(det, "产物目录"); has(det, "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1"); has(det, "proj-a 的临时主机上报");
@@ -3708,6 +3711,7 @@ t("project", "项目页临时主机与云盘存储（#213、#281）：Colab 徽�
   // 资源卡：第一台实验室主机（srv-a）仍展示共享盘，临时主机展示云盘与本地盘且 < 1 GiB 标红
   const rc = run(C, "resourcesCard()"); clean(rc, "ephemeral resourcesCard");
   has(rc, "Google Drive"); has(rc, "Colab 本地盘"); has(rc, "云盘"); has(rc, "余 0.6 GiB");
+  has(rc, "84%", "项目页临时主机资源卡应按 hd.busy 展示滑窗平均 GPU 利用率");
   has(rc, 'style="color:var(--bad)">余 0.6 GiB</span>', "云盘低于 1 GiB 标红");
   // 时间线渲染临时车道不报错
   run(C, "drawTimeline()");

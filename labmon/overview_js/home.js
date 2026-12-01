@@ -511,18 +511,40 @@ function gpuSegs(h, g) {
   // 各任务实测（够宽就写任务名）＋记账还没占上的预留（斜纹淡色）＋labmon 之外的进程＋不可见的外部占卡显存差额
   const procs = h.status.gpu_procs || [], jobs = jobsOf(h), mine = procs.filter(p => p.uuid === g.uuid);
   let s = "";
-  for (const j of jobs) {
-    const ps = mine.filter(p => p.owner === "job" && p.job === j.name), mb = ps.reduce((a, p) => a + p.mb, 0);
-    if (!ps.length && !(j.gpus || []).includes(g.uuid)) continue;
-    if (mb) s += seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（PID ${ps.map(p => p.pid).join(",")}，宿主机 ${ps.map(p => p.hpid).join(",")}）`, j.name);
-    const resv = j.acct ? j.acct.vram / Math.max(1, (j.gpus || []).length) - mb : 0;
-    if (resv > 256) s += seg(100 * resv / g.total, color(j.project), `${j.name}：记账还没占上的 ${mb2g(resv)} GiB\n（按估计值预留：${j.est?.src || ""}）`, "", "resv");
+  let accounted = mine.reduce((a, p) => a + p.mb, 0);
+  if (h.ephemeral && !mine.length) {
+    // 推模式临时主机不采进程级 gpu_procs：按运行中使用该卡的任务显存画彩色段，避免整段画灰误报「没有对应进程的显存」（#365）
+    const ephJobs = jobs.filter(j => (j.gpus || []).includes(g.uuid));
+    if (ephJobs.length && g.used > 0 && g.total > 0) {
+      const shares = ephJobs.length === 1 ? [g.used] : ephJobs.map(j => {
+        const ng = Math.max(1, (j.gpus || []).length);
+        const raw = j.use?.vram ? j.use.vram / ng : 0;
+        return raw > 0 ? raw : g.used / ephJobs.length;
+      });
+      const tot = shares.reduce((a, x) => a + x, 0);
+      const scale = tot > 0 ? g.used / tot : 0;
+      ephJobs.forEach((j, idx) => {
+        const mb = shares[idx] * scale;
+        if (mb <= 0) return;
+        accounted += mb;
+        const pk = j.use?.vram_peak ? `（峰值 ${mb2g(j.use.vram_peak)} GiB）` : "";
+        s += seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB${pk}（临时主机整卡显存）`, j.name);
+      });
+    }
+  } else {
+    for (const j of jobs) {
+      const ps = mine.filter(p => p.owner === "job" && p.job === j.name), mb = ps.reduce((a, p) => a + p.mb, 0);
+      if (!ps.length && !(j.gpus || []).includes(g.uuid)) continue;
+      if (mb) s += seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（PID ${ps.map(p => p.pid).join(",")}，宿主机 ${ps.map(p => p.hpid).join(",")}）`, j.name);
+      const resv = j.acct ? j.acct.vram / Math.max(1, (j.gpus || []).length) - mb : 0;
+      if (resv > 256) s += seg(100 * resv / g.total, color(j.project), `${j.name}：记账还没占上的 ${mb2g(resv)} GiB\n（按估计值预留：${j.est?.src || ""}）`, "", "resv");
+    }
+    for (const p of mine.filter(p => p.owner !== "job")) {
+      const lab = p.owner === "keepalive" ? "GPU 保活" : `labmon 之外的进程 ${p.comm || ""}（宿主机 PID ${p.hpid}）`;
+      s += seg(100 * p.mb / g.total, p.owner === "keepalive" ? "var(--faint)" : "var(--muted)", `${lab}\n${mb2g(p.mb)} GiB`, p.owner === "keepalive" ? "保活" : p.comm || "", "hatch");
+    }
   }
-  for (const p of mine.filter(p => p.owner !== "job")) {
-    const lab = p.owner === "keepalive" ? "GPU 保活" : `labmon 之外的进程 ${p.comm || ""}（宿主机 PID ${p.hpid}）`;
-    s += seg(100 * p.mb / g.total, p.owner === "keepalive" ? "var(--faint)" : "var(--muted)", `${lab}\n${mb2g(p.mb)} GiB`, p.owner === "keepalive" ? "保活" : p.comm || "", "hatch");
-  }
-  const rest = g.used - mine.reduce((a, p) => a + p.mb, 0);
+  const rest = g.used - accounted;
   const up = unacctPaused(h, g), umb = g.unacct_mb || 0;
   if (up || umb >= 512 || g.unacct_busy) {
     const show = umb > 0 ? umb : Math.max(0, rest);

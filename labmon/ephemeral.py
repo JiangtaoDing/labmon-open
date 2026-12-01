@@ -158,10 +158,16 @@ def _norm_gpus(raw, hid: str) -> list[dict]:
         temp = _num(g.get("temp"), "GPU temp", lo=-50.0, hi=200.0)
         power = _num(g.get("power"), "GPU power", lo=0.0)
         power_limit = _num(g.get("power_limit"), "GPU power_limit", lo=0.0)
+        m10 = _num(g.get("m10"), "GPU m10", lo=0.0, hi=100.0)
+        h1 = _num(g.get("h1"), "GPU h1", lo=0.0, hi=100.0)
+        cov = _num(g.get("cov"), "GPU cov", lo=0.0, hi=86400.0)
         out.append({
             "index": idx_raw, "uuid": uuid, "name": name, "util": util,
             "mem_used": mem_used or 0.0, "mem_total": mem_total or 0.0,
             "temp": temp, "power": power, "power_limit": power_limit,
+            "m10": round(m10, 1) if m10 is not None else None,
+            "h1": round(h1, 1) if h1 is not None else None,
+            "cov": int(round(cov)) if cov is not None else 0,
         })
     return out
 
@@ -284,6 +290,17 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
         artifact_dir = _clean_text(j.get("artifact_dir"), "artifact_dir", ARTIFACT_DIR_MAX)
         if artifact_dir is None:
             artifact_dir = prev.get("artifact_dir")
+        util_mean = _num(j.get("util_mean"), "util_mean", lo=0.0, hi=100.0)
+        if util_mean is None and st in ("done", "failed") and prev.get("util_mean") is not None:
+            util_mean = float(prev["util_mean"])
+        vram_peak = _num(j.get("vram_peak"), "vram_peak", lo=0.0)
+        prev_vp = prev.get("vram_peak")
+        if prev_vp is not None:
+            vram_peak = max(float(prev_vp), vram_peak) if vram_peak is not None else float(prev_vp)
+        ram_peak = _num(j.get("ram_peak"), "ram_peak", lo=0.0)
+        prev_rp = prev.get("ram_peak")
+        if prev_rp is not None:
+            ram_peak = max(float(prev_rp), ram_peak) if ram_peak is not None else float(prev_rp)
         out.append({
             "id": jid, "status": st, "gpus": gpus,
             "start_ts": round(start_ts, 3) if start_ts is not None else None,
@@ -292,6 +309,9 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
             "last_line": last_line,
             "log_mtime": round(log_mtime, 3) if log_mtime is not None else None,
             "artifact_dir": artifact_dir,
+            "util_mean": round(util_mean, 1) if util_mean is not None else None,
+            "vram_peak": round(vram_peak, 1) if vram_peak is not None else None,
+            "ram_peak": round(ram_peak, 2) if ram_peak is not None else None,
         })
     return out
 
@@ -347,14 +367,20 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             u2i.setdefault(u, gi)
             g_uuids.append(u)
         utils = [i2util[gi] for gi in j.get("gpus") or [] if gi in i2util]
+        gpu_util = j["util_mean"] if j.get("util_mean") is not None else (round(sum(utils) / len(utils), 1) if utils else None)
         rc_str = "0" if j["status"] == "done" else str(j["rc"] if j.get("rc") is not None else 1)
         t0_i = round(s0)
         rep_keys.add((t0_i, j["id"], root, EPHEMERAL_QUEUE))
-        rows.append({
+        row: dict = {
             "t0": t0_i, "t1": round(e1), "name": j["id"], "project": pid,
             "root": root, "queue": EPHEMERAL_QUEUE, "gpus": g_uuids, "rc": rc_str,
-            "wait": 0.0, "gpu_util": round(sum(utils) / len(utils), 1) if utils else None,
-        })
+            "wait": 0.0, "gpu_util": gpu_util,
+        }
+        if j.get("vram_peak") is not None:
+            row["vram_peak"] = j["vram_peak"]
+        if j.get("ram_peak") is not None:
+            row["ram_peak"] = j["ram_peak"]
+        rows.append(row)
     if rows:
         if replace:
             _drop_usage_rows(hid, rep_keys)
@@ -503,7 +529,9 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
 
     gpus = _norm_gpus(body.get("gpus"), hid)
     cpu_pct = _num(body.get("cpu_pct"), "cpu_pct", lo=0.0, hi=100.0)
-    cpu_count = _num(body.get("cpu_count"), "cpu_count", lo=1.0, hi=1024.0)
+    cpu_count = _num(body.get("cpu_count"), "cpu_count", lo=0.0, hi=1024.0)
+    if cpu_count is not None and cpu_count <= 0.0:
+        raise EphemeralError(400, "cpu_count 须大于 0")
     mem = _norm_mem(body.get("mem"))
     storage = _norm_storage(body.get("storage"))
     raw_started_at = _cal_ts(body.get("started_at"), offset, t)
@@ -653,7 +681,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             "client_offset": round(eff_offset, 3),
             "gpus": gpus,
             "cpu_pct": round(cpu_pct, 1) if cpu_pct is not None else None,
-            "cpu_count": int(cpu_count) if cpu_count is not None else None,
+            "cpu_count": (int(cpu_count) if cpu_count == int(cpu_count) else round(cpu_count, 4)) if cpu_count is not None else None,
             "mem": mem,
             "storage": storage,
             "jobs": jobs,
@@ -736,6 +764,10 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                 pj = prog.get((pid, j["id"]))
                 g_uuids = [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []]
                 vram_sum = sum(g["mem_used"] for g in gpus if g["index"] in (j.get("gpus") or []))
+                vram_pk = max(float(j["vram_peak"]), vram_sum) if j.get("vram_peak") is not None else vram_sum
+                ram_now = mem["used_gb"] if mem else None
+                ram_pk = (max(float(j["ram_peak"]), ram_now) if (j.get("ram_peak") is not None and ram_now is not None)
+                          else (float(j["ram_peak"]) if j.get("ram_peak") is not None else ram_now))
                 running_rows.append({
                     "kind": "ephemeral", "root": root, "queue": EPHEMERAL_QUEUE, "project": pid,
                     "name": j["id"], "pid": 0, "gpus": g_uuids, "tag": None, "hold": False,
@@ -747,9 +779,9 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                     "artifact_dir": j.get("artifact_dir"),
                     "use": {
                         "t": rec["last_seen"], "nproc": 1,
-                        "ram": mem["used_gb"] if mem else None, "ram_peak": mem["used_gb"] if mem else None,
-                        "vram": vram_sum if g_uuids else 0.0, "vram_peak": vram_sum if g_uuids else 0.0,
-                        "cores": cpu_used, "with_host": [], "with_gpu": [],
+                        "ram": ram_now, "ram_peak": round(ram_pk, 2) if ram_pk is not None else None,
+                        "vram": vram_sum if g_uuids else 0.0, "vram_peak": round(vram_pk, 1) if g_uuids else 0.0,
+                        "cores": cpu_used, "util_mean": j.get("util_mean"), "with_host": [], "with_gpu": [],
                     },
                     **({"prog": {k: v for k, v in pj.items() if k != "id"}} if pj else {}),
                 })
@@ -777,7 +809,10 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "queues": [{"root": root, "jobs": EPHEMERAL_QUEUE, "project": pid, "empty": not running_rows, "ephemeral": True}],
             "plan": {"t": rec["last_seen"], "lanes": [{"root": root, "queue": EPHEMERAL_QUEUE, "project": pid, "kind": "ephemeral",
                                                        "stuck": None, "stuck_dep": None, "jobs": plan_jobs}]} if plan_jobs else {"t": rec["last_seen"], "lanes": []},
-            "gpu_busy": {g["uuid"]: {"now": g["util"], "m10": g["util"], "h1": None, "cov": 0} for g in gpus if g.get("util") is not None},
+            "gpu_busy": {
+                g["uuid"]: {"now": g["util"], "m10": g.get("m10"), "h1": g.get("h1"), "cov": int(g.get("cov") or 0)}
+                for g in gpus if g.get("util") is not None
+            },
             "share": None, "disk": None, "storage": None, "keepalive": None, "kafight": None, "watchdogs": None, "throttle": None,
         }
         entry = {
@@ -801,6 +836,11 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             entry["series"] = O._thin(rows)
             if gpus:
                 entry["busy"] = O.gpu_busy(st, rows)
+        else:
+            sf = state_dir() / "series" / f"{hid}.jsonl"
+            rows = [r for r in load_rows(sf) if (r.get("t") or 0) >= t - O.SHOW_S] if sf.is_file() else []
+            if rows:
+                entry["series"] = O._thin(rows)
         out.append(entry)
     return out
 
