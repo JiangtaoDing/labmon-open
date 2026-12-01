@@ -20,6 +20,9 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
     cards = []
     for c in S["cards"]:
         cap = max(0.0, c["total"] - c["other"] - c["keep"])
+        vq = c.get("vram_cap")
+        if vq is not None and vq > 0:
+            cap = min(cap, float(vq))
         # 外部活跃占卡整卡暂停放行时，total 保留硬件总显存以免误报 nofit_vram，仍由 unacct 拦截给出“外部占卡暂停放行”
         tot = c["total"] if c["uuid"] in unacct else cap
         cards.append(dict(c, total=tot, free=cap, keep=0.0, other=0.0))

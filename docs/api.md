@@ -106,7 +106,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/admin/deploy` | `deploy`，只给管理员 |
 | `GET /api/admin/backup`（冷备，回 `.tar.gz`） | `backup`，只给管理员，只在内网入口（#17） |
 | `POST /api/admin/deploy`、`/api/deploy/tell`、`/api/worker/start` | `deploy`，只给管理员，只在内网入口（`/api/deploy/tell` 仅主服务可写，备用看板回 409） |
-| `GET /api/hosts`、`GET /api/client/install.sh`、`GET /api/client/wheel`、`GET /api/client/ephemeral.py` | `read` |
+| `GET /api/hosts`、`GET /api/client/install.sh`、`GET /api/client/wheel`、`GET /api/client/ephemeral.py`、`GET /api/client/agent.py` | `read` |
+| `POST /api/agent/sync`、`GET /api/agent/poll`、`POST /api/agent/ack`、`GET /api/agent/bundle`（出站 HTTPS Agent 主机通道，#402） | 专用主机令牌（`lma_...`，绑定单台 `host_id`，与账号会话/用户令牌彻底隔离）；仅主服务可用，备用回 409 `standby`；`sync` 上限 2 MiB、`ack` 上限 512 KiB |
 | `POST /api/fleet/manage`（组员服务器切换接入本人调度 / 仅监控，#224） | `project`；`own="fleet_manage"`：普通用户仅限持有人本人（`users.need_holder`，非持有人或不存在 403），管理员须具平台操作许可（`users.can_ops`）；仅主服务可写 |
 | `POST /api/ephemeral/push`（推模式临时主机心跳上报，#213、#281） | `project`；校验 `project` 归属（`users.need_project`），单请求 ≤ 128 KiB，仅主服务可写 |
 | `GET /api/ephemeral/colab`、`POST /api/ephemeral/colab`（个人 Colab 额度摘要，#281） | `GET` 要 `read`，`POST` 要 `project` 或浏览器会话（`own="self"`，单请求 ≤ 8 KiB，仅主服务可写）；按登录用户严格隔离，仅本人可见 |
@@ -115,11 +116,11 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/ephemeral/cleanup`（清理已结束临时主机记录，#366） | `project` 或浏览器会话（`own="ephemeral_cleanup"`，上限 8 KiB，仅主服务可写）；按所属项目校验写权限（`users.need_project`），活跃在线实例拦截回 409，仅删状态与曲线、保留 `usage.jsonl` |
 | `GET /api/project/<id>/(status\|disk\|records)`（实验会话的只读命令，#52） | `read`；普通用户只看自己的项目（`users.need_project`） |
 | `POST /project/owner`、`/project/delete` | `admin`，只给管理员 |
-| `GET /api/queue/ls`（受控队列查看，#304） | `read`；`own="queue"`：必传 `project`，普通用户仅可查本人项目与有权使用的主机/共有池，备用看板回 409 `standby` |
+| `GET /api/queue/ls`、`GET /api/queue/log`（受控队列查看与受限任务日志尾部读取，#304、#402） | `read`；`own="queue"`：必传 `project`，普通用户仅可查本人项目与有权使用的主机/共有池，备用看板回 409 `standby`；`/api/queue/log` 强制校验已登记队列与日志路径围栏（最多 64 KiB） |
 | `POST /api/queue/(add\|rm\|move\|par\|new\|kill)`（受控队列原子增删挪行、调并行数、新建登记与终止运行中任务，#304、#336、#340） | `project`；`own="queue"`，仅主服务可写，单请求 ≤ 256 KiB；强制核 `users.need_project`、`users.need_host`/池成员、目标登记/运行实例归属 `project` 与共有池可选 `user_root_prefix` 目录围栏，每次写入记入 `queue_edit` / `kill` 审计日志 |
 | `POST /api/wait`、`/api/project/<id>/check`、`/api/project/init`、`/api/worker/(add\|rm\|status\|fit\|clean\|reset-hist)`、`/api/override/(pause\|resume)`（[命令行](#命令行162)） | `project`；普通用户只改自己下的暂停，项目级的与带 `--host` 的同一条（`users.need_pause`，#16、#27）；`worker/clean` 普通用户必须指定本人名下 `--project`；`worker/reset-hist` 必传 `project`（`users.need_project` 校验）且至少传 `tag` 或 `name`（#300） |
 | `POST /api/notify/send`（实验会话主动推送，#370） | `project`；`own="body"`：核 `users.need_project` 与项目已登记，仅主服务可发（`lease.need`，备用回 409），单请求 ≤ 16 KiB；普通用户项目推给项目主人，管理员项目推给触发者本人（不群发全体管理员）；受白名单、时段、中国节假日与 10 分钟冷却 + 24h 30/100 条限流约束 |
-| `POST /api/hosts/external`、`PUT /api/hosts/external/<id>`、`DELETE /api/hosts/external/<id>`、`POST /api/hosts/external/<id>/(test\|key)`（外部主机双入口，#114） | `project`；管理员按 `users.can_ops`（内网或已开公网平台操作，命令行需 `admin` 令牌）；普通用户仅可自助增删改测本人名下私有外部机（上限 `USER_EXT_HOSTS = 3` 台，强制 `standalone=true`、`share="private"`、`ssh_key="managed"`，禁 `ssh=""`、回环/链路本地与组内机冲突，`users.need_external_host`） |
+| `POST /api/hosts/external`、`PUT /api/hosts/external/<id>`、`DELETE /api/hosts/external/<id>`、`POST /api/hosts/external/<id>/(test\|key\|token)`（外部主机双入口，#114、#402） | `project`；支持 `transport = "ssh" \| "agent"` 与防卡顿软上限 `mem_quota_gb` / `vram_quota_gb`。管理员按 `users.can_ops`（内网或已开公网平台操作，命令行需 `admin` 令牌），可配置公共固定机 `users = [...]`；普通用户仅可自助增删改测本人名下私有外部机（上限 `USER_EXT_HOSTS = 3` 台，强制 `standalone=true`、`share="private"`，`ssh` 模式强制 `ssh_key="managed"`、`agent` 模式自动颁发绑定单台的 `lma_` 令牌，禁 `ssh=""`、回环/链路本地与组内机冲突，`users.need_external_host`） |
 | `POST /api/worker/(stop\|limit)`、`/api/override/(drain\|undrain)` | `admin`，只给管理员 |
 | `POST /api/borrow`、`/api/host/(return\|restore)` | `admin`，只给管理员；公网须开启账号许可 |
 | `POST /api/password`、`/api/tokens/add`、`POST /api/revoke`、`/api/push`、`/api/push/test` | 浏览器会话（`account`） |
@@ -416,3 +417,17 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
   - `GET /api/ephemeral/colab`（`read` 作用域）：读取当前登录用户自己的 `{enabled, balance, rate, active, updated, expire_at}`（`GET /api/me` 同样带 `colab` 字段）。
   - `POST /api/ephemeral/colab`（`project` 作用域或浏览器会话，上限 8 KiB，走 `lease.need`）：增量合并保存本人字段（`enabled` 布尔默认 `false`、`balance` 剩余 CU、`rate` 当前 CU/hr、`active` 活跃实例数、`expire_at` 手动到期日/刷新日接受 `YYYY-MM-DD` 或 Unix 时间戳）；当本次同步携带 `active == 1` 且 `rate > 0`，且本人所属项目下恰好仅有 1 台在线临时主机且其 `cu_rate` 为空时，自动将该实测速率回填为该实例的 `cu_rate`（已有显式 `cu_rate` 不覆盖，多台在线或他人项目绝不回填）。本机命令行可直接跑 `labmon colab sync [--colab-bin PATH] [--dry-run] [--enable]` 自动调用 `colab usage` 解析并推送。
   - **严格按人隔离**：全局快照本身不含任何人的 `my_colab`；`users.view` 仅为当前登录用户本人注入 `my_colab`（且仅在 `enabled: true` 时非空），其他用户与管理员均不可见他人的个人 Colab 额度；删除账号时同步清理该状态文件。
+
+### 出站 HTTPS Agent 主机通道（#402）
+
+面向无入站 SSH 条件的常驻算力主机（包括管理员接入并可按 `users = [...]` 共享的实验室固定服务器，以及普通用户自助接入的个人 macOS/Windows/Linux 私有主机）。与 `transport = "ssh"` 共用唯一主机模型（`hosts.toml` + `labmon/worker/`），上层调度、推演、权限、算力范围与看板 UI 零重复实现。
+
+- **独立受限主机令牌**：每台 `transport = "agent"` 主机由服务端颁发绑定单台 `host_id` 的受限令牌（前缀 `lma_`），仅在 `<state_root>/agent_tokens.json`（权限 `0600`，随冷备备份）存 SHA-256 哈希，明文只在新增、切换为 Agent 或轮换（`POST /api/hosts/external/<id>/token {"rotate": true}`）时返回一次，绝不落盘、不进日志；与 `users.py` 的用户会话/令牌彻底隔离（`lma_` 令牌访问任何普通/管理路由回 401，用户令牌访问 `/api/agent/*` 回 401）。
+- **严格白名单控制面（零任意 Shell）**：服务端与零依赖客户端 `labmon/labmon_agent.py`（`GET /api/client/agent.py`）双向硬编码动作白名单 `ALLOWED_OPS`（`ping`、`probe_now`、`worker_start`、`worker_stop`、`worker_cmd`、`override`、`clear_overrides`、`clear_stopped`、`reset_hist`、`project_init`、`queue_ls`、`queue_add`、`queue_rm`、`queue_move`、`queue_par`、`queue_new`、`queue_kill`、`job_log`），所有子进程调用强制 `shell=False`，绝不接受或执行任意命令或远程脚本。
+- **主备租约门禁**：所有 `/api/agent/*` 路由均经过主备租约校验，备用看板统一回 `409 {"standby": true, ...}`，客户端按配置的多入口列表自动切换主看板。
+- **四个协议端点**：
+  - `POST /api/agent/sync`（上限 2 MiB）：客户端每 15 秒上报本地 `status.json`、探针摘要（复用 `probe.py`）、`queues/*.json` 与增量 `events.jsonl`/`usage.jsonl`/`worker.log`；服务端按当前 `hosts.toml` 与全局调度态回传 `sched.json`/`eta.json`/`returned.json`/`hist_shared.json`、`probe_specs`、主机软上限配置（`cpu_quota`/`mem_quota_gb`/`vram_quota_gb`/`mps_vram_gb`/`allow_shared_gpu`）、期望 `bundle_sha` 与待执行指令。超过 `AGENT_STALE_S = 90` 秒未同步判定为心跳超时（离线）。
+  - `GET /api/agent/poll?timeout=25&put_sig=<sig>`：轻量长轮询，看板有控制指令或下发文件更新时立即唤醒客户端，保证网页与 CLI 控制低延迟送达。
+  - `POST /api/agent/ack`（上限 512 KiB）：回报单条白名单指令的结构化结果，唤醒看板侧同步等待的 API/CLI 调用。
+  - `GET /api/agent/bundle`：复用 `workerctl.worker_bundle()` 与 `committed("probe.py")` 返回当前 `main` 已提交版本的压缩包与 SHA-256，供客户端原子更新本地 `labmon_worker.py`、`worker/`、`ka.sh` 与 `probe.py`。
+- **受限任务日志查看**：`GET /api/queue/log?project=<id>&host=<hid>&jobs=<清单>&job=<任务名>[&root=<目录>][&lines=200]`（`read` 作用域，`own="queue"`，备用回 409），通过 `queuectl.read_job_log` 校验项目权限、目标队列已登记与 `realpath` 路径围栏后返回日志尾部（最多 64 KiB），支持 SSH 与 Agent 双通道，CLI 入口为 `labmon queue log`。

@@ -28,11 +28,12 @@ import shlex
 import subprocess
 import tarfile
 import time
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
+from . import agent as AG
 from . import lan as L
 from . import lease as LS
-from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, hosts_file, is_pool_id, is_standalone, pool_home, shell_path, user_hosts
+from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, hosts_file, is_agent, is_pool_id, is_standalone, pool_home, shell_path, user_hosts
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -154,6 +155,10 @@ def worker_env(h: dict) -> str:
         parts.append("LABMON_ALLOW_SHARED_GPU=1")
     if h.get("cpu_quota") is not None:
         parts.append(f"LABMON_CPU_QUOTA={shlex.quote(str(h['cpu_quota']))}")
+    if h.get("mem_quota_gb") is not None:
+        parts.append(f"LABMON_MEM_QUOTA_GB={shlex.quote(str(h['mem_quota_gb']))}")
+    if h.get("vram_quota_gb") is not None:
+        parts.append(f"LABMON_VRAM_QUOTA_GB={shlex.quote(str(h['vram_quota_gb']))}")
     if h.get("mps_vram_gb") is not None:
         parts.append(f"LABMON_MPS_VRAM_GB={shlex.quote(str(h['mps_vram_gb']))}")
     return " ".join(parts)
@@ -163,6 +168,8 @@ def project_init(hid: str, name: str | None) -> tuple[int, str]:
     """一条连接：建规范目录（和 projects/<名称>/），更新根目录 README，列出现有的环境、数据集与权重。返回 (退出码, 输出)。
     独立主机（is_standalone）建立 labmon/.tmp 与 projects/<名称>/{code,queues,runs} 隔离分层并写独立机版 README。"""
     h = host_conf(hid)
+    if is_agent(h):
+        return AG.project_init(h, name)
     root = h["data_root"].rstrip("/")
     rq = shell_path(root)
     if is_standalone(h):
@@ -192,6 +199,9 @@ def override_each(action: str, kind: str, target: str | None, hosts: list[str], 
     out = []
     for hid in hosts:
         h = host_conf(hid)
+        if is_agent(h):
+            out.append(AG.override_one(h, action, kind, target, until=until, now=now, at=at, keep=keep, once=once, by=by, expect_by=expect_by))
+            continue
         w = f"env {worker_env(h)} {shlex.quote(h['python'])} {shell_path(h['worker_home'].rstrip('/') + '/labmon_worker.py')}"
         args = ["override", action, kind] + ([target] if target else [])
         extra = (f" --until {until}" if until else "") + (" --now" if now else "") + (f" --at {at}" if at else "") \
@@ -314,6 +324,8 @@ def stop_managed_worker(h: dict, reason: str, *, ssh_fn=None, timeout: float | N
     - peer worker 仍见 hosts/<id>/stopped 存在，停机期间不会误当在用 peer。"""
     LS.need(f"停用受管 worker（{reason}）")
     hc = host_defaults(dict(h))
+    if ssh_fn is None and is_agent(hc):
+        return AG.stop_managed_worker(hc, reason)
     hid = str(hc["id"])
     we = worker_env(hc)
     w = (f"env {we} " if we else "env ") + f"{shlex.quote(hc['python'])} {shell_path(hc['worker_home'].rstrip('/') + '/labmon_worker.py')}"
@@ -374,6 +386,12 @@ def clear_stopped(hid: str, *, home: str | None = None, skip=(), ssh_fn=None, ta
     cmd = f"rm -f {sf}"
     last_err = ""
     for cand in cands:
+        if ssh_fn is None and is_agent(cand):
+            ok, msg = AG.clear_stopped(cand)
+            if ok:
+                return True, msg
+            last_err = msg
+            continue
         try:
             rc, out = run(cand, cmd, timeout=timeout) if ssh_fn is None else run(cand, cmd)
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -410,6 +428,12 @@ def clear_overrides(hid: str, *, home: str | None = None, borrow_only: bool = Fa
         )
     last_err = ""
     for c in cands:
+        if ssh_fn is None and is_agent(c):
+            ok, msg = AG.clear_overrides(c, borrow_only=borrow_only, clear_queues=clear_queues)
+            if ok:
+                return True, msg
+            last_err = msg
+            continue
         cmd = f"{shlex.quote(c['python'])} -c {_clear_borrow_cmd(ovr)}" if borrow_only else f"rm -f {shell_path(ovr)}"
         if q_extra:
             cmd = f"{cmd} && {shlex.quote(c['python'])} -c {q_extra}"
@@ -516,6 +540,12 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
         rc, out, via_id, wt, wname = 255, "", str(ordered[0]["id"]), None, None
         for cand in ordered:
             via_id = str(cand["id"])
+            if ssh_fn is None and is_agent(cand):
+                r = AG.reset_hist(cand, project, tag=tag, name=name)
+                rc, wt, wname, out = r["rc"], r["t"], r["name"], r["out"]
+                if rc == 0 or rc != 255:
+                    break
+                continue
             cmd = f"{shlex.quote(cand['python'])} -c {_reset_hist_cmd(cand['worker_home'], project, tag, name)}"
             rc, out = run(cand, cmd)
             if rc == 0:
@@ -545,7 +575,7 @@ def _check_standalone_root(h: dict, root: str) -> str | None:
     dr = str(h.get("data_root") or "")
     if not dr:
         return None
-    if not h.get("ssh"):
+    if not h.get("ssh") and not is_agent(h):
         import os as _os
         dr = _os.path.expanduser(dr)
         rt = _os.path.expanduser(root)
@@ -553,17 +583,14 @@ def _check_standalone_root(h: dict, root: str) -> str | None:
         if dr.startswith("~") or root.startswith("~"):
             return None
         rt = root
-    if ".." in PurePosixPath(rt).parts:
-        return (f"独立主机须在 {dr.rstrip('/')}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
+    from .worker import pure as _WP
+    dr_disp = _WP.norm_path(dr).rstrip("/")
+    if ".." in _WP.path_parts(rt):
+        return (f"独立主机须在 {dr_disp}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
                 "（如确需原地运行，可在 hosts.toml 设 allow_outside_root = true）")
-    proj = PurePosixPath(dr.rstrip("/")) / "projects"
-    target = PurePosixPath(rt)
-    try:
-        rel = target.relative_to(proj)
-    except ValueError:
-        rel = None
-    if not rel or not rel.parts:
-        return (f"独立主机须在 {dr.rstrip('/')}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
+    proj = _WP.list_path(dr, "projects")
+    if not _WP.path_under(rt, proj) or _WP.path_key(rt) == _WP.path_key(proj):
+        return (f"独立主机须在 {dr_disp}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
                 "（如确需原地运行，可在 hosts.toml 设 allow_outside_root = true）")
     return None
 
@@ -583,6 +610,8 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     if sub == "add" and not is_pool_id(hid) and args:
         if bad := _check_standalone_root(h, args[0]):
             return 2, bad
+    if is_agent(h):
+        return AG.worker_run_out(h, sub, args, gpus=gpus, **opts)
     hq = shlex.quote(hid)
     def _wcmd(hc: dict) -> str:
         we = worker_env(hc)

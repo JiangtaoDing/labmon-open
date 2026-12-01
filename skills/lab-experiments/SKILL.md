@@ -1,6 +1,6 @@
 ---
 name: lab-experiments
-description: 本机所有科研项目在实验室 GPU 服务器上跑实验的统一做法：用 labmon 接入项目（先一次问清用户）、体检已接入的项目、写任务清单排队、暂停与插队、持续运行 labmon wait 盯看板和告警、等任务跑完、取回结果。凡是要在服务器上跑、续跑、暂停、终止实验，看有哪些卡与主机、GPU 与队列状态、共享盘用量，回答实验何时跑完，或处理 labmon 告警时先读它。不用于已有独立远端管理工具的项目和一般服务器管理。
+description: 本机所有科研项目在已接入 labmon 的算力主机（含实验室 GPU 服务器、固定出站 Agent 服务器及已接入的个人本机 macOS/Windows/Linux）上跑正式实验的统一做法：用 labmon 接入项目（先一次问清用户）、体检已接入的项目、写任务清单排队、暂停与插队、持续运行 labmon wait 盯看板和告警、等任务跑完、取回结果。凡是要在已接入 labmon 的远端服务器或本机上跑正式实验/耗时训练/评测/批处理，续跑、暂停、终止实验，看有哪些卡与主机、GPU 与队列状态、共享盘用量，回答实验何时跑完，或处理 labmon 告警时先读它。秒级短命令（单测、lint、快速调试）可直接本地运行；不用于已有独立远端管理工具的项目和一般服务器管理。
 ---
 
 # 实验室服务器实验
@@ -15,7 +15,7 @@ description: 本机所有科研项目在实验室 GPU 服务器上跑实验的�
 - **不扫盘**：禁止跑 du、find 遍历共享盘（抢 NFS IO）。用量统一用 `labmon disk` 查看。
 - **ssh 不轮询与打包传输**：严禁定时 ssh 查状态；短时间频繁新建连接会被限流约 10 分钟。多文件一条连接 tar：上传 `tar czf - 文件… | ssh … "tar xzf - -C 目标"`，取回 `ssh … 'cd 目录 && tar cf - 文件' | tar xf -`。经 ssh 起后台进程：先 `cd`，再单独执行 `setsid nohup … > /dev/null 2>&1 < /dev/null &`。
 - **禁止自己 SSH kill 正在跑的任务**：手动 SSH kill 容易漏杀 DataLoader/多卡子进程、误杀他人进程或保活，且缺审计与规范记账；确需中止卡死或跑偏的运行中任务时，一律改用 `labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]`（详见「暂停与让路」）。
-- **不绕过 labmon 调度与 CPU 记账**：严禁因排队或资源紧张绕过 labmon 直接 ssh/后台起训练或计算进程，也严禁把耗核任务的清单写成 `cpus=0` 逃避 CPU 记账（`cpus=0` 仅限几乎不占核的轻量监督/等待脚本）；带 GPU 的主机会自动为 GPU 预留保底 CPU 核并将纯 CPU 任务自动封顶、降优先级，遇排队异常用 `labmon report` 上报。
+- **不绕过 labmon 调度与 CPU 记账**：严禁因排队或资源紧张绕过 labmon 直接 ssh/后台起训练或计算进程；**已在 labmon 接入的个人本机（macOS/Windows/Linux）或免 SSH 固定 Agent 服务器上跑正式实验/耗时训练/评测/批处理时，同样必须走 `labmon queue` 排队与 `labmon wait` 盯盘**（免代码同步，但保留资源记账、防卡顿软上限、历史估时、看板监控与通知；仅秒级短命令如单测、lint、快速调试可直接本地执行）。也严禁把耗核任务的清单写成 `cpus=0` 逃避 CPU 记账（`cpus=0` 仅限几乎不占核的轻量监督/等待脚本）；带 GPU 的主机会自动为 GPU 预留保底 CPU 核并将纯 CPU 任务自动封顶、降优先级，遇排队异常用 `labmon report` 上报。
 - **GPU 保活不碰**：由 worker 与看板管理，严禁自行 `ka.sh start / stop` 或 kill 保活进程。
 - **租期、续租、借卡、权重与优先由用户定**：续租由用户在看板操作或经管理员配置的两段式自动续租完成（验证码始终由人工输入）；实验会话不碰平台、不自行借卡、不改 `[sched]`。预备续租期间该主机暂停接新任务，续租完成解除预备后 `labmon wait` 会收到 `renew_ready:` 通知恢复排任务。
 - **服务器重启即容器重启**：标了 `worker = "auto"` 的主机看板自动拉起 worker，中断任务重跑；未标的主机请用户 `labmon worker start <主机>`（需管理员令牌）。
@@ -79,11 +79,15 @@ description: 本机所有科研项目在实验室 GPU 服务器上跑实验的�
 - **磁盘用量**：`labmon disk` 查看本项目共享盘、独立主机本地工作盘及可回收目录，以及各台临时缓存占用（查本人共享盘总占用用 `labmon disk --me`），不跑 du。清理自管缓存用 `labmon worker clean <主机> [--project <id>]`（默认 `--dry-run` 预览，加 `--yes` 才删，绝不触碰 `projects/` 产物）。
 - **历史与事件**：`labmon records [--host <主机>]` 查看拉起、续租、失败及临时指令记录。
 
-## 独立主机（外租 Linux / WSL2 / 本机 Mac）
+## 独立主机（外租 Linux / WSL2 / 本机 Mac / 免 SSH 出站 Agent 主机）
 
-独立主机（`standalone = true`，`labmon host list` 标「外部机」）不挂集群共享盘，各机独立使用本地工作根目录 `data_root`（缺省 `~/.local/share/labmon/work`）：
+独立主机（`standalone = true`，`labmon host list` 标「外部机」或「Agent」）不挂集群共享盘，各机独立使用本地工作根目录 `data_root`（缺省 `~/.local/share/labmon/work`）：
 
-- **接入与密钥红线**：可用 `labmon host add <id> --ssh user@host` / `edit` / `test` / `key` / `rm` 协助用户管理外部主机；**只走零私钥上传路线**（看板生成专用 Ed25519 公钥与一行 `authorized_keys` 授权命令，由用户确认粘贴到目标机）。**严禁读取或上传用户本机 `~/.ssh/id_*` 个人私钥**。
+- **双接入通道（SSH 与出站 Agent）**：
+  - **入站 SSH（`transport = "ssh"`）**：可用 `labmon host add <id> --ssh user@host` / `edit` / `test` / `key` / `rm` 协助用户管理外部主机；**只走零私钥上传路线**（看板生成专用 Ed25519 公钥与一行 `authorized_keys` 授权命令，由用户确认粘贴到目标机）。**严禁读取或上传用户本机 `~/.ssh/id_*` 个人私钥**。
+  - **出站 HTTPS Agent（`transport = "agent"`，免开 SSH / 穿透 NAT）**：适合个人本机（macOS / Windows / Linux）与无入站 SSH 的实验室固定服务器。通过 `labmon host add <id> --transport agent` 或网页「管理 → 外部主机」获取绑定该主机的一次性受限令牌（`lma_...`）与一键常驻安装命令（客户端 `labmon_agent.py` 零第三方依赖，仅执行白名单队列/worker/受限日志动作，绝不开放任意远程 shell；轮换令牌用 `labmon host token <id> --rotate`）。查看免 SSH 主机的任务日志尾部用 `labmon queue log <主机> <清单> <任务名> --project <id>`。
+  - **公共固定机 vs 私人个人机**：管理员接入的固定 Agent 服务器可配 `users = [...]` 供多人共享并纳入项目「可用算力范围」；普通用户自助接入的个人机默认严格私有、仅本人可见。
+  - **防卡顿资源上限**：个人电脑可在主机配置或 `labmon host edit <id> --cpu-quota <核> --mem-quota <GiB> --vram-quota <GiB>` 设定给 labmon 使用的 CPU/内存/单卡显存软上限，免重启实时生效，避免跑实验把本机拖卡。
 - **防开发仓污染（硬规）**：先跑 `labmon project init <主机> <项目>` 在 `<data_root>/projects/<项目>/` 下建目录，**严禁直接对正在编辑的源码仓执行 `worker add`**（默认拦截 `<data_root>` 之外的清单目录）：
   - **本机 Mac（APFS / Apple Silicon MPS）**：在 `<data_root>/projects/<项目>/code` 用 `git worktree add --detach` 或 APFS 零拷贝 `cp -cR` 隔离运行副本；macOS worker 自动走轻量 POSIX 采集并**默认留 2 核给桌面**（避免把笔记本 CPU 吃死，可在主机配置用 `cpu_quota` 调整）；Apple Silicon 自动暴露单逻辑 MPS 卡（默认单卡互斥、统一内存保守估算，可经 `mps_vram_gb` 覆盖），放行时导出 **`CUDA_VISIBLE_DEVICES=""`** 与 **`LABMON_ACCEL=mps`**（纯 CPU 导出 `LABMON_ACCEL=cpu`，CUDA 导出 `LABMON_ACCEL=cuda`），脚本应优先按 `$LABMON_ACCEL` 选择设备（如 `mps` / `cuda` / `cpu`）；Intel Mac 无 GPU 时仅支持 `gpus=0` 纯 CPU 任务；
   - **大数据集与权重**：统一放 `<data_root>/{datasets,weights}`，项目目录内**只读软链接**引用，不重复拷贝；

@@ -10,6 +10,7 @@ import json
 import time
 from contextlib import nullcontext
 
+from . import agent as AG
 from . import borrow as B
 from . import collect as C
 from . import disk as DK
@@ -20,7 +21,7 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
-from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
+from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, host_transport, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
 from .health import lease_end as _lease_end
 from .worker import base_name, cpu_line, ka_lines, unacct_lines
 from .worker.pure import is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
@@ -85,7 +86,8 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
             res["project"] = project
             res["compute_scope"] = PJ.compute_view(project, who=who, hosts=[], pool_map={})
         return res
-    keys = ("id", "returned", "ssh", "port", "label", "borrow", "owner", "lease_until", "python", "cpu_quota", "mps_vram_gb", "allow_shared_gpu")
+    keys = ("id", "returned", "ssh", "port", "label", "borrow", "owner", "lease_until", "python",
+            "cpu_quota", "mem_quota_gb", "vram_quota_gb", "mps_vram_gb", "allow_shared_gpu")
     filter_other = who is None or who.role == "admin"
     act_all = active_hosts()
     act = own_hosts(who, hosts=act_all) if filter_other else act_all
@@ -106,9 +108,10 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         if scope is not None and (raw.get("returned") or hid not in scope["hosts"]):
             continue
         h = full.get(hid) or raw
-        sk = host_ssh_key(h)
+        tr = host_transport(h)
+        sk = None if tr == "agent" else host_ssh_key(h)
         fp = None
-        if sk == "managed":
+        if tr != "agent" and sk == "managed":
             try:
                 info = PF.ssh_key_info(h.get("owner"), hid)
                 fp = info.get("fingerprint") if info else None
@@ -117,8 +120,9 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         hp = host_pool(hid, pm)
         se = snap_hosts.get(hid)
         le = None if raw.get("returned") else ((se.get("lease_end") if se else None) or _lease_end(None, h.get("lease_days"), h.get("lease_until")))
-        out.append({
+        row = {
             **{k: raw.get(k) for k in keys},
+            "transport": tr,
             "lease_end": le,
             "worker_home": h.get("worker_home"),
             "data_root": h.get("data_root"),
@@ -135,7 +139,12 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
             "pool_id": hp["id"] if hp else None,
             "pool_host_id": hp["host_id"] if hp else None,
             "pool_exclusive": bool(hp["exclusive"]) if hp else False,
-        })
+        }
+        if who is None or who.role == "admin":
+            row["users"] = list(raw.get("users") or []) if isinstance(raw.get("users"), list) else []
+        if tr == "agent":
+            row["agent"] = AG.host_runtime_view(hid)
+        out.append(row)
     p_out = [{"id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
               "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"]}
              for p in pm.values() if scope is None or p["id"] in scope["pools"]]

@@ -47,7 +47,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 | `worker.log` | 文字日志（主机页的「worker 日志」）；出错崩掉时出错位置在这里 |
 | `overrides.json` | 临时指令；`overrides.json.lock`、`events.jsonl.lock` 是读改写的文件锁 |
 | `limits.json` | tag 上限（`labmon worker limit`） |
-| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` | 看板写来的（经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，独立机另含 `standalone`、`disk_*`、`cpu_quota`、`allow_shared_gpu` 与 `mps_vram_gb`）；主机清单里已归还的主机（`offers` 不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300） |
+| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` | 看板写来的（SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu` 与 `mps_vram_gb`）；主机清单里已归还的主机（`offers` 不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402） |
 | `../hist_reset.json`（位于 `worker_home` 根） | 显式历史峰值水印（`labmon worker reset-hist`，#300）：按 `(project, tag, base_name)` 记时间戳 `t`，仅在 `estimate` 与 `cpu_hist_rows` 过滤早于水印的旧记录，90 天自动清理陈旧规则；同一共享盘共用一份 |
 | `stopped` | `labmon worker stop` 的标记：看板见到它不自动拉起 |
 
@@ -56,7 +56,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 **macOS 轻量 POSIX 模式与 Apple Silicon MPS（#114）**：
 - `workerctl` 启动 worker 改用 `labmon_worker.py run --daemon`（Python `start_new_session=True` + 忽略 `SIGHUP`），去掉对 Linux `setsid` 的硬依赖，同时兼容 BSD/macOS `base64 -d/-D`。
 - 在无 `/proc` / cgroup / `nvidia-smi` 的 macOS 上，worker 自动回退轻量 POSIX 采集：`ps -ax`（按 `ppid + pgid` 归集，显式置 `sid=None` 避开 macOS `ps -o sess=0`、保留 `rss` 与 `ticks` 差分算 `cpu_used`）+ `vm_stat` + `sysctl`（`hw.memsize` / `hw.ncpu` / `kern.boottime`）+ `os.statvfs`。
-- **桌面留核保护**：macOS 缺省保留 `MACOS_RESERVE_CPUS = 2` 核给系统桌面（`cpu_quota = max(1, nproc - 2)`，`cpu_quota_src = "macos_default"`），可通过主机 `cpu_quota` 配置调大到 `nproc` 或调小（`sched.json` 免重启生效）；小于 `64 GiB` 的机器内存准入余量按 `min(8, max(1, 0.125 × limit))` 适配。
+- **桌面留核保护与主机防卡顿软上限**：macOS 缺省保留 `MACOS_RESERVE_CPUS = 2` 核给系统桌面（`cpu_quota = max(1, nproc - 2)`，`cpu_quota_src = "macos_default"`），可通过主机 `cpu_quota` 配置调大到 `nproc` 或调小（`sched.json` 免重启生效）；小于 `64 GiB` 的机器内存准入余量按 `min(8, max(1, 0.125 × limit))` 适配。个人本机与共享固定机还可配可选软上限 `mem_quota_gb`（封顶 `mem_room()` 内存准入）与 `vram_quota_gb`（封顶 `snapshot()` 单卡可用显存上限），均经 `sched.json` 与环境变量免重启即时生效，避免实验把个人电脑拖卡（#402）。
 - **Apple Silicon MPS 单逻辑卡保守准入**：检测到 `Darwin` + `arm64` 且无 `nvidia-smi` 时暴露单逻辑 MPS 卡（`uuid = "mps-0"`, `backend = "mps"`, `util = null`）：保守容量 `min(0.65 × 总内存, max(1, 总内存 − 4 GiB))`（可经 `mps_vram_gb` 覆盖），可用显存按系统统一内存余量 `max(0, total − anon)` 与容量取小，跳过 `unacct_vram` 且不误报 `gpu_idle`；**默认单卡互斥**（`WHY["mps_busy"]`，真放行/推演/`fit`/`offers` 一致；`gpus=0` 纯 CPU 任务照常并发），日志匹配 `MPS backend out of memory` 记为 `vram` OOM；Intel Mac 或无 GPU 时请求 `gpus>0` 报 `本机无可用 GPU（仅支持 gpus=0 纯 CPU 任务）`，不误报 `nvidia-smi`。
 
 **原生 Windows Worker（不依赖 WSL2，#403）**：

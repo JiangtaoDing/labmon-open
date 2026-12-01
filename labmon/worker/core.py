@@ -1814,6 +1814,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "room": {"ram": _S.ram_free(S), "margin": S["margin"], "gpus": {u: max(0.0, v) for u, v in _S.card_free(S).items()},
                      "cpu": _S.cpu_free(S), "cpu_cap": S["cpu_cap"], "other_cpu": S["cpu"],   # other_cpu：认得准的 labmon 之外的核数（fit 判整机独占，同 intruders）
                      "keep": {c["uuid"]: round(c["keep"]) for c in S["cards"] if c["keep"]},   # 各卡给对方留着的 MB（keep_left）：fit 的整卡封顶 card_need 照它
+                     **({"vram_cap": {c["uuid"]: round(c["vram_cap"]) for c in S["cards"] if c.get("vram_cap")}}
+                        if any(c.get("vram_cap") for c in S["cards"]) else {}),   # 各卡显存软上限 MB（vram_quota_gb，#402）：fit_snapshot 还原后与 place 同口径
                      "owner": sorted(S["owner"]),         # 不放的卡（对方超出预留或刚回落、有停不了的保活）：fit 的快照照它（fit_snapshot）
                      "unacct": sorted(S["unacct"])},      # 外部（如宿主机）活跃占卡暂停放行的卡（#114）：fit 与页面照它
             "queues": [{"root": q["root"], "jobs": q["jobs"], "gpus": q["gpus"], "project": q["project"], "stop": q["stop"], **({"pool": q["pool"]} if q.get("pool") else {}),

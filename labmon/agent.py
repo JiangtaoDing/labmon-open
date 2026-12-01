@@ -1,0 +1,1139 @@
+"""出站 HTTPS Agent 主机接入通道（唯一实现，#402）：免入站 SSH 的常驻主机传输层与控制面。
+
+安全与权限模型：
+- 每台 transport = "agent" 主机绑定唯一受限主机令牌（前缀 lma_），仅在 <state_root>/agent_tokens.json（0600）
+  中存 SHA-256 哈希，明文绝不落盘、不进日志；与 users.py 的账号会话/用户令牌彻底隔离；
+- 双向硬编码控制动作白名单（ALLOWED_OPS），仅允许结构化队列/worker/受限日志操作，绝不开放任意远程 shell 或脚本执行；
+- 所有写动作与同步路由严格遵守主备租约（lease.primary / lease.need），备用看板统一拒绝并提示切换主看板。
+
+协议端点（由 serve.py 统一登记进 serve.ROUTES）：
+- POST /api/agent/sync    周期上报 status.json、探针摘要、增量 worker.log/events.jsonl/usage.jsonl 与 queues/*.json，
+                          响应下发 sched.json/eta.json/returned.json/hist_shared.json、probe_specs、主机配置与待执行指令；
+- GET  /api/agent/poll    轻量长轮询，保证网页/CLI 队列与 worker 控制操作低延迟送达；
+- POST /api/agent/ack     回报结构化控制指令执行结果，唤醒同步等待的上层调用方；
+- GET  /api/agent/bundle  复用 workerctl.worker_bundle() 与 committed("probe.py") 下发 main 已提交代码供安全热更新。
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import re
+import secrets
+import subprocess
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import lease as LS
+from . import users as U
+from .config import (
+    STANDALONE_DATA_ROOT, STALE_S, active_hosts, is_agent, is_standalone,
+)
+from .records import log_events
+from .state import file_sig, load_json, save_json, state_dir, state_root, write_atomic
+
+TOKEN_PREFIX = "lma_"
+AGENT_STALE_S = 90                 # Agent 超过此时长未 sync 视为离线（进入 health.link_step）
+SYNC_INTERVAL_S = 15               # 建议 Agent 周期 sync 间隔（秒）
+POLL_MAX_S = 25                    # 长轮询单次阻塞上限（秒）
+CMD_TIMEOUT_S = 30.0               # 普通结构化控制指令同步等待上限（秒）
+START_TIMEOUT_S = 45.0             # worker_start 含解包与启动核对的等待上限（秒）
+SYNC_MAX_BYTES = 2 * 1024 * 1024   # POST /api/agent/sync 请求体上限（2 MiB）
+ACK_MAX_BYTES = 512 * 1024         # POST /api/agent/ack 请求体上限（512 KiB）
+TOUCH_S = 3600                     # 令牌 last_seen 落盘节流（1 小时）
+LOG_MAX_LINES = 400                # sync 单次保留 worker.log 尾部行数上限
+EVENTS_MAX_ROWS = 400              # sync 单次上报 events 行数上限
+USAGE_MAX_ROWS = 3000              # sync 单次上报 usage 行数上限
+HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+# 双向硬编码白名单：绝不开放任意远程 shell 或脚本执行
+ALLOWED_OPS = frozenset({
+    "ping",
+    "probe_now",
+    "worker_start",
+    "worker_stop",
+    "worker_cmd",
+    "override",
+    "reset_hist",
+    "clear_stopped",
+    "clear_overrides",
+    "project_init",
+    "queue_ls",
+    "queue_add",
+    "queue_rm",
+    "queue_reorder",
+    "queue_extract",
+    "queue_par",
+    "queue_read_env",
+    "queue_new",
+    "queue_rollback_new",
+    "queue_kill",
+    "job_log",
+    "project_worker_state",
+})
+
+ALLOWED_WORKER_SUBS = frozenset({"ls", "status", "add", "rm", "limit", "fit", "clean"})
+
+
+@dataclass
+class AgentIdent:
+    """已通过鉴权的 Agent 身份（严格绑定单台 host_id，无法访问任何用户路由）。"""
+    host_id: str
+    token_hash: str
+    created_by: str
+
+
+# ---------------- 令牌存储（0600 权限，只存 SHA-256 哈希） ----------------
+_TOK_LOCK = threading.Lock()
+_TOK_CACHE: list = [None, None, {"tokens": {}}]   # [path_str, file_sig, data]
+
+
+def token_path() -> Path:
+    return state_root() / "agent_tokens.json"
+
+
+def _h(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _parse_tokens(text: str) -> dict:
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return {"tokens": {}}
+    toks = d.get("tokens") if isinstance(d, dict) and isinstance(d.get("tokens"), dict) else {}
+    return {"tokens": toks}
+
+
+def _read_tokens() -> dict:
+    p = token_path()
+    ps = str(p)
+    try:
+        sig = file_sig(p)
+        c = _TOK_CACHE
+        if c[0] != ps or c[1] != sig:
+            c[:] = [ps, sig, _parse_tokens(p.read_text(encoding="utf-8"))]
+        return c[2]
+    except OSError:
+        return {"tokens": {}}
+
+
+@contextmanager
+def _edit_tokens():
+    with _TOK_LOCK:
+        p = token_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p.with_suffix(".lock"), "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                d = _parse_tokens(p.read_text(encoding="utf-8"))
+            except OSError:
+                d = {"tokens": {}}
+            yield d
+            write_atomic(p, json.dumps(d, ensure_ascii=False, indent=1), mode=0o600)
+            try:
+                _TOK_CACHE[:] = [str(p), file_sig(p), d]
+            except OSError:
+                _TOK_CACHE[:] = [None, None, {"tokens": {}}]
+
+
+def _tok_summary(hkey: str, rec: dict) -> dict:
+    return {
+        "id": hkey[:12],
+        "host_id": rec.get("host_id"),
+        "prefix": rec.get("prefix"),
+        "created_by": rec.get("created_by"),
+        "t": rec.get("t"),
+        "seen": rec.get("seen"),
+        "agent_ver": rec.get("agent_ver"),
+        "os": rec.get("os"),
+        "arch": rec.get("arch"),
+    }
+
+
+def issue_token(hid: str, by: str, *, rotate: bool = False, t: float | None = None) -> tuple[str, dict]:
+    """为单台 host_id 颁发或轮换受限 Agent 令牌；每台主机仅保留 1 个有效令牌，旧令牌即时作废。
+    返回 (明文令牌（仅此处返回一次）, 脱敏摘要)；文件只存 SHA-256 哈希。"""
+    t = time.time() if t is None else t
+    hid = str(hid).strip()
+    if not HOST_ID_RE.fullmatch(hid):
+        raise U.Denied(400, f"主机 id 格式不合法：{hid!r}")
+    raw = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    hkey = _h(raw)
+    rec = {
+        "host_id": hid,
+        "prefix": raw[:12],
+        "created_by": by,
+        "t": round(t),
+        "seen": None,
+        "agent_ver": None,
+        "os": None,
+        "arch": None,
+    }
+    with _edit_tokens() as d:
+        old_n = 0
+        keep = {}
+        for k, v in d["tokens"].items():
+            if isinstance(v, dict) and v.get("host_id") == hid:
+                old_n += 1
+            else:
+                keep[k] = v
+        keep[hkey] = rec
+        d["tokens"] = keep
+    verb = "轮换" if (rotate or old_n) else "颁发"
+    log_events([{"kind": "account", "host": hid, "msg": f"{by} 为 Agent 主机 {hid} {verb}了主机令牌（{rec['prefix']}…）"}])
+    return raw, _tok_summary(hkey, rec)
+
+
+def token_info(hid: str) -> dict | None:
+    """读取主机当前有效 Agent 令牌的脱敏摘要（绝不含明文）。"""
+    d = _read_tokens()
+    for k, v in d["tokens"].items():
+        if isinstance(v, dict) and v.get("host_id") == str(hid):
+            return _tok_summary(k, v)
+    return None
+
+
+def revoke_token(hid: str, by: str = "") -> bool:
+    """吊销主机 hid 的 Agent 令牌，下一次 sync/poll/ack 立即 401 拒绝。"""
+    removed = False
+    with _edit_tokens() as d:
+        keep = {}
+        for k, v in d["tokens"].items():
+            if isinstance(v, dict) and v.get("host_id") == str(hid):
+                removed = True
+            else:
+                keep[k] = v
+        if removed:
+            d["tokens"] = keep
+    if removed and by:
+        log_events([{"kind": "account", "host": hid, "msg": f"{by} 吊销了 Agent 主机 {hid} 的主机令牌"}])
+    return removed
+
+
+def _active_agent_host(hid: str) -> dict | None:
+    """查找在用且 transport == 'agent' 的主机配置；已归还、已删除或切回 ssh 返回 None。"""
+    for h in active_hosts():
+        if str(h.get("id")) == str(hid) and is_agent(h):
+            return h
+    return None
+
+
+def auth(headers, *, t: float | None = None) -> AgentIdent:
+    """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机。"""
+    t = time.time() if t is None else t
+    raw_auth = (headers.get("Authorization") or "").strip()
+    kind, _, raw = raw_auth.partition(" ")
+    if kind.lower() != "bearer" or not raw.strip():
+        raise U.Denied(401, "缺少 Agent 令牌（Authorization: Bearer <令牌>）")
+    tok = raw.strip()
+    if not tok.startswith(TOKEN_PREFIX):
+        raise U.Denied(401, "Agent 通道仅接受主机专用 Agent 令牌")
+    hkey = _h(tok)
+    rec = _read_tokens()["tokens"].get(hkey)
+    if not isinstance(rec, dict) or not rec.get("host_id"):
+        raise U.Denied(401, "Agent 令牌无效或已吊销")
+    hid = str(rec["host_id"])
+    if _active_agent_host(hid) is None:
+        raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道、已归还或已删除")
+    if t - (rec.get("seen") or 0) >= TOUCH_S:
+        with _edit_tokens() as d:
+            cur = d["tokens"].get(hkey)
+            if cur is not None and t - (cur.get("seen") or 0) >= TOUCH_S:
+                cur["seen"] = round(t)
+    return AgentIdent(host_id=hid, token_hash=hkey, created_by=str(rec.get("created_by") or ""))
+
+
+def bootstrap_cmd(hid: str, *, token: str | None = None, base_url: str | None = None) -> str:
+    """生成给用户复制的免 SSH Agent 启动/安装引导命令（不把令牌写死进常驻命令行参数）。"""
+    url = (base_url or "https://<看板地址>").rstrip("/")
+    tok_val = token or "<主机Agent令牌>"
+    return (
+        f"export LABMON_AGENT_TOKEN='{tok_val}' && "
+        f"curl -fsSL '{url}/api/client/agent.py' -H \"Authorization: Bearer <你的read令牌>\" -o ~/.local/bin/labmon_agent.py || "
+        f"python3 -m labmon.labmon_agent install --url '{url}' --host '{hid}'"
+    )
+
+
+def start_guide(hid: str, *, token: str | None = None, base_url: str | None = None) -> dict:
+    """返回结构化接入指引：前台测试命令与常驻安装命令（macOS launchd / Linux systemd）。"""
+    url = (base_url or "https://<看板地址>").rstrip("/")
+    tok_placeholder = token or "<主机Agent令牌>"
+    env_line = f"export LABMON_AGENT_TOKEN='{tok_placeholder}'"
+    run_cmd = f"{env_line}\npython3 ~/.local/share/labmon/labmon_agent.py run --url '{url}' --host '{hid}'"
+    install_cmd = f"{env_line}\npython3 ~/.local/share/labmon/labmon_agent.py install --url '{url}' --host '{hid}'"
+    return {
+        "run_cmd": run_cmd,
+        "install_cmd": install_cmd,
+        "download_path": "/api/client/agent.py",
+    }
+
+
+# ---------------- 磁盘状态与按 state_dir() 隔离的运行时通道 ----------------
+def _agent_dir() -> Path:
+    return state_dir() / "agent"
+
+
+def _state_file(hid: str) -> Path:
+    return _agent_dir() / f"{hid}.json"
+
+
+def _put_file(hid: str) -> Path:
+    return _agent_dir() / f"{hid}.put.json"
+
+
+@dataclass
+class _PendingCmd:
+    cmd_id: str
+    op: str
+    payload: dict
+    created: float
+    done: threading.Event
+    result: dict | None = None
+
+
+class _HostChan:
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.pending: list[dict] = []          # 待投递给 Agent 的控制指令
+        self.inflight: dict[str, _PendingCmd] = {}
+        self.pollers: int = 0
+        self.put_ver: int = 0
+        self.put_sig: str = ""
+        self.probe_specs: dict[str, dict] = {}  # project_id -> probe_spec
+
+
+_HUB_LOCK = threading.Lock()
+_HUBS: dict[tuple[str, str], _HostChan] = {}
+
+
+def _chan(hid: str) -> _HostChan:
+    key = (str(_agent_dir()), str(hid))
+    with _HUB_LOCK:
+        ch = _HUBS.get(key)
+        if ch is None:
+            ch = _HostChan()
+            _HUBS[key] = ch
+        return ch
+
+
+def clear_host(hid: str) -> None:
+    """删机或切回 SSH 时清理服务端缓存状态、待下发文件与在途指令。"""
+    key = (str(_agent_dir()), str(hid))
+    with _HUB_LOCK:
+        ch = _HUBS.pop(key, None)
+    if ch is not None:
+        with ch.cond:
+            ch.pending.clear()
+            for pc in ch.inflight.values():
+                pc.result = {"ok": False, "rc": 1, "error": f"主机 {hid} 已移除或退出 Agent 通道"}
+                pc.done.set()
+            ch.inflight.clear()
+            ch.cond.notify_all()
+    for p in (_state_file(hid), _put_file(hid)):
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+# ---------------- Worker / Probe 代码包缓存（复用 workerctl.worker_bundle） ----------------
+_BUNDLE_LOCK = threading.Lock()
+_BUNDLE_CACHE: dict = {}
+
+
+def bundle() -> dict:
+    """复用 workerctl.worker_bundle() 与 committed('probe.py') 打包 main 上已提交代码，带 SHA-256 摘要。"""
+    from . import workerctl as W
+    head = ""
+    try:
+        r = subprocess.run(["git", "-C", str(W.HERE), "rev-parse", W.DEPLOY_REF], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            head = r.stdout.strip()
+    except OSError:
+        head = ""
+    with _BUNDLE_LOCK:
+        if head and _BUNDLE_CACHE.get("head") == head:
+            return dict(_BUNDLE_CACHE["data"])
+    b64, pkg_names = W.worker_bundle()
+    probe_src = W.committed("probe.py")
+    h = hashlib.sha256()
+    h.update(b64.encode("ascii"))
+    h.update(b"\n--probe--\n")
+    h.update(probe_src.encode("utf-8"))
+    sha = h.hexdigest()
+    data = {
+        "sha256": sha,
+        "bundle_b64": b64,
+        "pkg_names": pkg_names,
+        "probe_py": probe_src,
+    }
+    with _BUNDLE_LOCK:
+        if head:
+            _BUNDLE_CACHE["head"] = head
+            _BUNDLE_CACHE["data"] = data
+    return dict(data)
+
+
+def _bundle_sha() -> str | None:
+    try:
+        return bundle()["sha256"]
+    except Exception:  # noqa: BLE001 — 测试无 git 仓库时降级跳过热更新提示
+        return None
+
+
+# ---------------- 探针规格汇总与 put 文件管理 ----------------
+def _json_sig(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def has_put_file(hid: str, name: str) -> bool:
+    """判断 Agent 主机最近一次待下发/已下发 put 缓存中是否包含指定文件（用于重启后仍触发空 hist_shared 清空）。"""
+    files, _ = _load_put(hid)
+    return name in files
+
+
+def set_put(hid: str, put_files: dict | None) -> bool:
+    """更新待下发给 Agent 的文件集（sched.json/eta.json/returned.json/hist_shared.json），变更时唤醒长轮询。"""
+    if not put_files:
+        return False
+    clean = {}
+    for k, v in put_files.items():
+        if isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9._-]+", k):
+            clean[k] = v
+    if not clean:
+        return False
+    # 对比签名时忽略各文件里的易变时间戳 t（与 overview._sig 同一口径）
+    norm = {k: ({fk: fv for fk, fv in v.items() if fk != "t"} if isinstance(v, dict) else v) for k, v in clean.items()}
+    sig = _json_sig(norm)
+    ch = _chan(hid)
+    with ch.cond:
+        if ch.put_sig == sig and _put_file(hid).is_file():
+            return False
+        ch.put_sig = sig
+        ch.put_ver += 1
+        _agent_dir().mkdir(parents=True, exist_ok=True)
+        save_json(_put_file(hid), {"sig": sig, "ver": ch.put_ver, "files": clean})
+        ch.cond.notify_all()
+        return True
+
+
+def _load_put(hid: str) -> tuple[dict, str]:
+    raw = load_json(_put_file(hid), None)
+    if not isinstance(raw, dict):
+        return {}, ""
+    files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
+    return files, str(raw.get("sig") or "")
+
+
+def register_probe_spec(hid: str, project_id: str, spec: dict) -> None:
+    """登记某项目需要此 Agent 主机本地采集的探针规格（由 collect.py 每轮更新）。"""
+    ch = _chan(hid)
+    with ch.cond:
+        ch.probe_specs[str(project_id)] = spec
+
+
+def unregister_project(project_id: str, keep_hids: set[str] | None = None) -> None:
+    """项目归档、删除或移出主机时，从当前状态目录下不再包含该项目的 Agent 主机注销其探针规格。"""
+    pid = str(project_id)
+    keep = keep_hids or set()
+    ad = str(_agent_dir())
+    with _HUB_LOCK:
+        items = list(_HUBS.items())
+    for (adir, hid), ch in items:
+        if adir != ad or hid in keep:
+            continue
+        with ch.cond:
+            ch.probe_specs.pop(pid, None)
+
+
+def _is_wildcard_queue(q: dict) -> bool:
+    """队列规格是否为通配符自动发现（discover 或 root/jobs 含 glob 通配符）。"""
+    if q.get("discover"):
+        return True
+    s = f"{q.get('root') or ''}{q.get('jobs') or ''}"
+    return any(c in s for c in "*?[")
+
+
+def _merged_queue_id(q: dict) -> str:
+    """为跨项目合并后的探针队列生成基于路径的唯一 ID，杜绝不同项目同名队列（如 train 或 auto）互相覆盖。"""
+    key = f"{q.get('type') or ''}|{q.get('root') or ''}|{q.get('jobs') or ''}|{bool(q.get('discover'))}"
+    return "q:" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _merged_check_id(c: dict) -> str:
+    """为跨项目合并后的自定义检查生成基于完整命令规格的唯一 ID，杜绝不同项目同名检查互相覆盖。"""
+    payload = json.dumps({
+        "if": c.get("if"),
+        "cmd": c.get("cmd"),
+        "detail": list(c.get("detail") or []),
+        "timeout": c.get("timeout", 20),
+    }, sort_keys=True, ensure_ascii=False)
+    return "c:" + hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _merged_probe_spec(hid: str, h: dict) -> dict:
+    """合并该主机上所有活跃项目登记的 probe_spec，供 Agent 本地一次运行 probe 满足全部项目（自动过滤已归档/已删项目）。"""
+    from . import projects as PJ
+    gone = PJ.archived()
+    ch = _chan(hid)
+    with ch.cond:
+        for pid in [k for k in ch.probe_specs if k in gone]:
+            ch.probe_specs.pop(pid, None)
+        specs = list(ch.probe_specs.values())
+    mounts: list[str] = []
+    checks_by_id: dict[str, dict] = {}
+    queues_by_key: dict[tuple, dict] = {}
+    explicit_jobs: set[str] = set()
+    for sp in specs:
+        for m in sp.get("mounts") or []:
+            if m not in mounts:
+                mounts.append(m)
+        for c in sp.get("checks") or []:
+            if isinstance(c, dict) and c.get("id"):
+                mcid = _merged_check_id(c)
+                if mcid not in checks_by_id:
+                    checks_by_id[mcid] = dict(c, id=mcid)
+        for q in sp.get("queues") or []:
+            if not isinstance(q, dict):
+                continue
+            qk = (q.get("type"), q.get("root"), q.get("jobs"), bool(q.get("discover")))
+            # 同一条清单在多个规格中出现时保留完整配置（若某一方未开 sleep_skip 则不短路）
+            # 普通队列与通配符发现队列均分配跨项目唯一的路径探针 ID，避免同名 id（如 train / auto）互覆盖
+            q_copy = dict(q)
+            q_copy["id"] = _merged_queue_id(q_copy)
+            prev = queues_by_key.get(qk)
+            if prev is None:
+                queues_by_key[qk] = q_copy
+            elif prev.get("sleep_skip") and not q_copy.get("sleep_skip"):
+                queues_by_key[qk] = q_copy
+        for ej in sp.get("explicit_jobs") or []:
+            explicit_jobs.add(str(ej))
+    wh = h["worker_home"].rstrip("/")
+    return {
+        "mounts": mounts,
+        "checks": list(checks_by_id.values()),
+        "queues": list(queues_by_key.values()),
+        "explicit_jobs": sorted(explicit_jobs),
+        "worker_status": f"{wh}/hosts/{hid}/status.json",
+        "worker_stale": STALE_S,
+        "host": hid,
+    }
+
+
+def _host_cfg_payload(h: dict) -> dict:
+    """同步响应里发给 Agent 的主机配置摘要（仅本机所需路径与资源策略，绝不含其他主机或用户私密信息）。"""
+    return {
+        "id": str(h["id"]),
+        "data_root": h.get("data_root") or STANDALONE_DATA_ROOT,
+        "worker_home": h["worker_home"],
+        "local_dir": h.get("local_dir"),
+        "python": h.get("python") or "python3",
+        "standalone": is_standalone(h),
+        "auto_worker": h.get("worker") == "auto",
+        "allow_outside_root": bool(h.get("allow_outside_root")),
+        "allow_shared_gpu": bool(h.get("allow_shared_gpu")),
+        "cpu_quota": h.get("cpu_quota"),
+        "mem_quota_gb": h.get("mem_quota_gb"),
+        "vram_quota_gb": h.get("vram_quota_gb"),
+        "mps_vram_gb": h.get("mps_vram_gb"),
+        "disk_warn_gb": h.get("disk_warn_gb"),
+        "disk_stop_gb": h.get("disk_stop_gb"),
+        "disk_quota_gb": h.get("disk_quota_gb"),
+        "ka_bin": h.get("ka_bin"),
+        "member_auto": bool(h.get("member_auto")),
+        "member_restrict": bool(h.get("member_restrict")),
+    }
+
+
+# ---------------- 协议端点核心逻辑：sync / poll / ack ----------------
+def _clean_rows(raw, limit: int) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out = [r for r in raw[-limit:] if isinstance(r, dict)]
+    return out
+
+
+def _clean_lines(raw, limit: int) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [str(x)[:1000] for x in raw[-limit:] if isinstance(x, str) and x.strip()]
+
+
+def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, set[str]]:
+    """处理 POST /api/agent/sync：保存 Agent 上报状态并返回待下发配置、put 文件、探针规格与指令。
+    返回 (响应 JSON, 是否应唤醒 overview 采集, 应唤醒的项目 id 集合)。"""
+    LS.need("Agent 状态同步")
+    t = time.time() if t is None else t
+    h = _active_agent_host(hid)
+    if h is None:
+        raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道或已归还")
+    if not isinstance(body, dict):
+        raise U.Denied(400, "sync 请求体须为 JSON 对象")
+
+    prev = load_json(_state_file(hid), None)
+    was_offline = not isinstance(prev, dict) or (t - float(prev.get("last_sync") or 0)) > AGENT_STALE_S
+
+    status = body.get("status")
+    if status is not None and not isinstance(status, dict):
+        raise U.Denied(400, "status 须为对象或 null")
+    status_error = str(body.get("status_error"))[:300] if body.get("status_error") else None
+    clock_raw = body.get("clock")
+    try:
+        clock = int(clock_raw) if clock_raw is not None and not isinstance(clock_raw, bool) else round(t)
+    except (TypeError, ValueError):
+        clock = round(t)
+    stopped = str(body.get("stopped")).strip()[:200] if body.get("stopped") else None
+    log_lines = _clean_lines(body.get("log_lines"), LOG_MAX_LINES)
+    events = _clean_rows(body.get("events"), EVENTS_MAX_ROWS)
+    usage = _clean_rows(body.get("usage"), USAGE_MAX_ROWS)
+    regs = _clean_rows(body.get("regs"), 500)
+    probe = body.get("probe") if isinstance(body.get("probe"), dict) else None
+    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+    clean_meta = {
+        k: meta.get(k)
+        for k in ("os", "release", "arch", "is_wsl", "py", "gpus", "data_root", "free_gb", "writable", "worker_sha", "agent_ver")
+        if k in meta
+    }
+
+    # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
+    # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
+    if events or usage:
+        from . import overview as OV
+        sd = OV.state_dir()
+        if events:
+            OV._keep_log(sd, hid, events, t)
+        if usage:
+            st_idx = status if isinstance(status, dict) else (prev.get("status") if isinstance(prev, dict) else None)
+            gpu_idx = {
+                g["uuid"]: g["i"]
+                for g in ((st_idx or {}).get("info") or {}).get("gpus") or []
+                if isinstance(g, dict) and g.get("uuid") is not None and g.get("i") is not None
+            }
+            OV._keep_usage(sd, hid, usage, t, gpu_idx)
+
+    # 状态文件仅保留最近窗口供 overview._host_entry 展示 e["done"][-60:]，完整历史已安全落盘
+    prev_events = prev.get("events") if isinstance(prev, dict) and isinstance(prev.get("events"), list) else []
+    prev_usage = prev.get("usage") if isinstance(prev, dict) and isinstance(prev.get("usage"), list) else []
+    recent_events = (prev_events + events)[-60:] if events else prev_events[-60:]
+    recent_usage = (prev_usage + usage)[-60:] if usage else prev_usage[-60:]
+    if not log_lines and isinstance(prev, dict) and isinstance(prev.get("log"), list):
+        log_lines = prev["log"][-LOG_MAX_LINES:]
+
+    rec = {
+        "host_id": hid,
+        "last_sync": round(t, 3),
+        "clock": clock,
+        "status": status,
+        "status_error": status_error,
+        "stopped": stopped,
+        "log": log_lines,
+        "events": recent_events,
+        "usage": recent_usage,
+        "regs": regs,
+        "probe": probe,
+        "meta": clean_meta,
+    }
+    _agent_dir().mkdir(parents=True, exist_ok=True)
+    save_json(_state_file(hid), rec)
+
+    # 同步更新令牌元数据中的 os / arch / agent_ver（仅变化时写盘）
+    _update_token_meta(hid, clean_meta)
+
+    ch = _chan(hid)
+    with ch.cond:
+        cmds = list(ch.pending)
+        ch.pending.clear()
+        proj_ids = set(ch.probe_specs.keys())
+
+    put_files, put_sig = _load_put(hid)
+    client_put_sig = str(body.get("put_sig") or "")
+    send_put = put_files if (put_files and put_sig != client_put_sig) else None
+
+    wake_overview = was_offline or bool(events) or bool(usage)
+    if not wake_overview and isinstance(prev, dict):
+        prev_st = prev.get("status") or {}
+        cur_st = status or {}
+        if (len(prev_st.get("running") or []) != len(cur_st.get("running") or [])
+                or len(prev_st.get("queues") or []) != len(cur_st.get("queues") or [])):
+            wake_overview = True
+
+    resp = {
+        "ok": True,
+        "server_time": round(t, 3),
+        "sync_interval": SYNC_INTERVAL_S,
+        "host_cfg": _host_cfg_payload(h),
+        "probe_spec": _merged_probe_spec(hid, h),
+        "put": send_put,
+        "put_sig": put_sig,
+        "worker_bundle_sha": _bundle_sha(),
+        "commands": cmds,
+    }
+    return resp, wake_overview, (proj_ids if (was_offline or probe is not None) else set())
+
+
+def _update_token_meta(hid: str, meta: dict) -> None:
+    os_v = str(meta.get("os") or "")[:32] or None
+    arch_v = str(meta.get("arch") or "")[:32] or None
+    ver_v = str(meta.get("agent_ver") or "")[:40] or None
+    if not (os_v or arch_v or ver_v):
+        return
+    cur = token_info(hid)
+    if not cur or (cur.get("os") == os_v and cur.get("arch") == arch_v and cur.get("agent_ver") == ver_v):
+        return
+    with _edit_tokens() as d:
+        for v in d["tokens"].values():
+            if isinstance(v, dict) and v.get("host_id") == str(hid):
+                if os_v:
+                    v["os"] = os_v
+                if arch_v:
+                    v["arch"] = arch_v
+                if ver_v:
+                    v["agent_ver"] = ver_v
+
+
+def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "") -> dict:
+    """处理 GET /api/agent/poll：轻量长轮询等待控制指令或 put 文件更新。"""
+    LS.need("Agent 长轮询")
+    wait_s = max(0.0, min(float(timeout), float(POLL_MAX_S)))
+    ch = _chan(hid)
+    deadline = time.monotonic() + wait_s
+    with ch.cond:
+        ch.pollers += 1
+        try:
+            while True:
+                if ch.pending:
+                    cmds = list(ch.pending)
+                    ch.pending.clear()
+                    return {"ok": True, "commands": cmds, "has_put": bool(ch.put_sig and ch.put_sig != since_put_sig),
+                            "put_sig": ch.put_sig, "server_time": round(time.time(), 3)}
+                if since_put_sig and ch.put_sig and ch.put_sig != since_put_sig:
+                    return {"ok": True, "commands": [], "has_put": True, "put_sig": ch.put_sig,
+                            "server_time": round(time.time(), 3)}
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return {"ok": True, "commands": [], "has_put": False, "put_sig": ch.put_sig,
+                            "server_time": round(time.time(), 3)}
+                ch.cond.wait(timeout=rem)
+        finally:
+            ch.pollers = max(0, ch.pollers - 1)
+
+
+def ack(hid: str, body: dict) -> dict:
+    """处理 POST /api/agent/ack：接收 Agent 指令执行结果并唤醒等待中的上层调用。"""
+    LS.need("Agent 指令回执")
+    if not isinstance(body, dict):
+        raise U.Denied(400, "ack 请求体须为 JSON 对象")
+    cid = str(body.get("cmd_id") or "").strip()
+    if not cid:
+        raise U.Denied(400, "缺少 cmd_id")
+    res = {
+        "ok": bool(body.get("ok")),
+        "rc": int(body.get("rc")) if isinstance(body.get("rc"), int) and not isinstance(body.get("rc"), bool) else (0 if body.get("ok") else 1),
+        "out": str(body.get("out") or ""),
+        "data": body.get("data") if isinstance(body.get("data"), (dict, list)) else None,
+        "error": str(body.get("error") or "") or None,
+    }
+    ch = _chan(hid)
+    with ch.cond:
+        pc = ch.inflight.pop(cid, None)
+        if pc is not None:
+            pc.result = res
+            pc.done.set()
+            return {"ok": True, "matched": True}
+    return {"ok": True, "matched": False}
+
+
+# ---------------- 服务端同步派发控制指令 ----------------
+def is_online(hid: str, t: float | None = None) -> bool:
+    """Agent 此刻是否在线（最近 AGENT_STALE_S 秒内有 sync，或正挂着活跃长轮询连接）。"""
+    t = time.time() if t is None else t
+    ch = _chan(hid)
+    with ch.cond:
+        if ch.pollers > 0:
+            return True
+    st = load_json(_state_file(hid), None)
+    if not isinstance(st, dict) or not st.get("last_sync"):
+        return False
+    return (t - float(st["last_sync"])) <= AGENT_STALE_S
+
+
+def host_runtime_view(hid: str, t: float | None = None) -> dict:
+    """脱敏的 Agent 运行态摘要（供 /api/hosts 与外部机抽屉展示）。"""
+    t = time.time() if t is None else t
+    st = load_json(_state_file(hid), None) or {}
+    ti = token_info(hid)
+    last_sync = st.get("last_sync")
+    online = is_online(hid, t)
+    meta = st.get("meta") if isinstance(st.get("meta"), dict) else {}
+    return {
+        "online": online,
+        "last_sync": last_sync,
+        "token_prefix": ti.get("prefix") if ti else None,
+        "token_set": ti is not None,
+        "os": meta.get("os") or (ti.get("os") if ti else None),
+        "arch": meta.get("arch") or (ti.get("arch") if ti else None),
+        "agent_ver": meta.get("agent_ver") or (ti.get("agent_ver") if ti else None),
+    }
+
+
+def dispatch(hid: str, op: str, payload: dict | None = None, *, timeout: float = CMD_TIMEOUT_S,
+             need_primary: bool = True) -> dict:
+    """向在线 Agent 派发一条白名单结构化控制指令并同步等待回执。"""
+    if need_primary:
+        LS.need(f"Agent 控制指令 {op}")
+    if op not in ALLOWED_OPS:
+        raise ValueError(f"禁止派发未在白名单内的 Agent 动作：{op!r}")
+    if _active_agent_host(hid) is None:
+        return {"ok": False, "rc": 255, "out": "", "data": None, "error": f"主机 {hid} 未启用 Agent 通道或已归还"}
+    if not is_online(hid):
+        return {"ok": False, "rc": 255, "out": "", "data": None, "error": f"Agent 主机 {hid} 当前离线，请确认目标机上的 labmon_agent 正在运行"}
+    cid = secrets.token_hex(12)
+    msg = {"cmd_id": cid, "op": op, "payload": payload or {}, "t": round(time.time(), 3)}
+    pc = _PendingCmd(cmd_id=cid, op=op, payload=payload or {}, created=time.time(), done=threading.Event())
+    ch = _chan(hid)
+    with ch.cond:
+        ch.inflight[cid] = pc
+        ch.pending.append(msg)
+        ch.cond.notify_all()
+    if not pc.done.wait(timeout=timeout):
+        with ch.cond:
+            ch.inflight.pop(cid, None)
+            ch.pending[:] = [c for c in ch.pending if c.get("cmd_id") != cid]
+        return {"ok": False, "rc": 255, "out": "", "data": None, "error": f"Agent 主机 {hid} 执行 {op} 超时（{int(timeout)} 秒）"}
+    return pc.result or {"ok": False, "rc": 1, "out": "", "data": None, "error": "Agent 返回空回执"}
+
+
+# ---------------- 上层模块统一传输适配器 ----------------
+def fetch_overview(h: dict, put: dict | None = None, t: float | None = None) -> tuple[dict | None, str | None]:
+    """供 overview.collect 调用：更新待下发 put 文件，并返回 Agent 最近同步的状态字典或离线错误。"""
+    t = time.time() if t is None else t
+    hid = str(h["id"])
+    if put:
+        set_put(hid, put)
+    st = load_json(_state_file(hid), None)
+    if not isinstance(st, dict) or not st.get("last_sync"):
+        return None, "等待 Agent 首次连接"
+    age = t - float(st["last_sync"])
+    if age > AGENT_STALE_S:
+        return None, f"Agent 心跳超时（{round(age)} 秒未同步）"
+    return st, None
+
+
+def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[dict | None, str | None]:
+    """供 collect.py 调用：登记本项目探针规格并取回 Agent 上报的探针结果（缺失目标队列且在线时触发即时探针）。"""
+    from . import collect as C
+    now = time.time() if now is None else now
+    hid = str(host["id"])
+    spec = C.probe_spec(cfg, host)
+    register_probe_spec(hid, str(cfg["id"]), spec)
+
+    st = load_json(_state_file(hid), None)
+    if not isinstance(st, dict) or not st.get("last_sync"):
+        return None, "等待 Agent 首次连接"
+    age = now - float(st["last_sync"])
+    if age > AGENT_STALE_S:
+        return None, f"Agent 心跳超时（{round(age)} 秒未同步）"
+
+    probe = st.get("probe") if isinstance(st.get("probe"), dict) else None
+    want_qs = [q for q in spec.get("queues") or [] if not _is_wildcard_queue(q)]
+    want_cs = [c for c in spec.get("checks") or [] if isinstance(c, dict) and c.get("id")]
+    p_qs = (probe.get("queues") or {}) if probe else {}
+    raw_cs = (probe.get("checks") or []) if probe else []
+    p_cs = {str(x["id"]): x for x in raw_cs if isinstance(x, dict) and x.get("id")} if isinstance(raw_cs, list) else (raw_cs if isinstance(raw_cs, dict) else {})
+
+    def _find_queue_res(q: dict) -> dict | None:
+        """只按唯一探针 ID 或路径键匹配当前项目队列，绝不误拿其他项目同名 id 的结果。"""
+        mid = _merged_queue_id(q)
+        if mid in p_qs and isinstance(p_qs[mid], dict):
+            return p_qs[mid]
+        qk = f"{q.get('root')}|{q.get('jobs')}"
+        for qv in p_qs.values():
+            if isinstance(qv, dict) and qv.get("_key") == qk:
+                return qv
+        # 兼容单项目未合并探针（条目未打 _key 时按原 id 回退）
+        qid = q.get("id")
+        if qid and qid in p_qs and isinstance(p_qs[qid], dict) and not p_qs[qid].get("_key"):
+            return p_qs[qid]
+        return None
+
+    def _find_check_res(c: dict) -> dict | None:
+        """只按完整检查规格生成的唯一探针键匹配，绝不误拿其他项目同名检查的结果。"""
+        mcid = _merged_check_id(c)
+        if mcid in p_cs and isinstance(p_cs[mcid], dict):
+            return p_cs[mcid]
+        # 兼容单项目未合并探针（p_cs 不含任何 c: 合并键时按原 id 回退）
+        cid = str(c.get("id") or "")
+        if cid and cid in p_cs and isinstance(p_cs[cid], dict) and not any(k.startswith("c:") for k in p_cs):
+            return p_cs[cid]
+        return None
+
+    # 若探针结果缺失本项目任一普通队列或自定义检查（例如刚 worker add 或首次采集），在线时同步触发一次 probe_now
+    need_now = probe is None
+    if not need_now and want_qs:
+        for q in want_qs:
+            if _find_queue_res(q) is None:
+                need_now = True
+                break
+    if not need_now and want_cs:
+        for c in want_cs:
+            if _find_check_res(c) is None:
+                need_now = True
+                break
+    if need_now:
+        res = dispatch(hid, "probe_now", {"spec": spec}, timeout=20.0, need_primary=False)
+        if res.get("ok") and isinstance(res.get("data"), dict):
+            return res["data"], None
+        if probe is None:
+            return None, res.get("error") or "Agent 暂未上报探针数据"
+
+    # 只回映当前项目 spec 声明的队列与检查，按本项目自己的 id 索引，不混入其他项目的结果
+    out = dict(probe)
+    mapped_q: dict = {}
+    for q in spec.get("queues") or []:
+        qid = q.get("id")
+        if not qid:
+            continue
+        if _is_wildcard_queue(q):
+            mid = _merged_queue_id(q)
+            prefix_merged = mid + ":"
+            matched_any = False
+            for pk, pv in p_qs.items():
+                if isinstance(pk, str) and pk.startswith(prefix_merged) and isinstance(pv, dict):
+                    item = dict(pv)
+                    if isinstance(item.get("discovered"), dict):
+                        item["discovered"] = dict(item["discovered"], **{"from": qid})
+                    mapped_q[f"{qid}:{pk[len(prefix_merged):]}"] = item
+                    matched_any = True
+            if not matched_any:
+                # 兼容未合并单项目探针直接产出 f"{qid}:{sub}" 的情形
+                prefix_raw = qid + ":"
+                for pk, pv in p_qs.items():
+                    if isinstance(pk, str) and pk.startswith(prefix_raw) and isinstance(pv, dict) and not pv.get("_key"):
+                        mapped_q[pk] = pv
+            continue
+        found = _find_queue_res(q)
+        if found is not None:
+            mapped_q[qid] = found
+    out["queues"] = mapped_q
+    mapped_c: list[dict] = []
+    for c in want_cs:
+        found_c = _find_check_res(c)
+        if found_c is not None:
+            mapped_c.append(dict(found_c, id=str(c["id"])))
+    out["checks"] = mapped_c
+    return out, None
+
+
+def _worker_env_dict(h: dict) -> dict[str, str]:
+    """与 workerctl.worker_env 同口径的结构化环境变量字典（供 Agent 以 shell=False 传给子进程）。"""
+    env: dict[str, str] = {}
+    if not h.get("member_auto") and h.get("ka_bin"):
+        env["KA_BIN"] = str(h["ka_bin"])
+    if h.get("data_root"):
+        env["LABMON_DATA_ROOT"] = str(h["data_root"])
+    if h.get("local_dir"):
+        env["LABMON_LOCAL"] = str(h["local_dir"])
+    if h.get("member_auto"):
+        env["LABMON_NO_KA"] = "1"
+    if h.get("member_restrict"):
+        env["LABMON_RESTRICT_PROJECTS"] = "1"
+    if is_standalone(h):
+        env["LABMON_STANDALONE"] = "1"
+        if h.get("allow_outside_root"):
+            env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
+    if h.get("allow_shared_gpu"):
+        env["LABMON_ALLOW_SHARED_GPU"] = "1"
+    if h.get("cpu_quota") is not None:
+        env["LABMON_CPU_QUOTA"] = str(h["cpu_quota"])
+    if h.get("mem_quota_gb") is not None:
+        env["LABMON_MEM_QUOTA_GB"] = str(h["mem_quota_gb"])
+    if h.get("vram_quota_gb") is not None:
+        env["LABMON_VRAM_QUOTA_GB"] = str(h["vram_quota_gb"])
+    if h.get("mps_vram_gb") is not None:
+        env["LABMON_MPS_VRAM_GB"] = str(h["mps_vram_gb"])
+    return env
+
+
+def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, **opts) -> tuple[int, str]:
+    """供 workerctl.run_out 分发到 Agent 主机的统一实现。"""
+    hid = str(h["id"])
+    env = _worker_env_dict(h)
+    if sub == "start":
+        deploy = opts.pop("deploy", True)
+        payload = {
+            "host": hid,
+            "deploy": deploy,
+            "standalone": is_standalone(h),
+            "worker_home": h["worker_home"],
+            "python": h.get("python") or "python3",
+            "env": env,
+            "bundle_sha": _bundle_sha(),
+        }
+        res = dispatch(hid, "worker_start", payload, timeout=START_TIMEOUT_S)
+        return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
+    if sub == "stop":
+        payload = {
+            "host": hid,
+            "worker_home": h["worker_home"],
+            "python": h.get("python") or "python3",
+            "env": env,
+            "reason": None,
+        }
+        res = dispatch(hid, "worker_stop", payload, timeout=CMD_TIMEOUT_S)
+        return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
+    if sub not in ALLOWED_WORKER_SUBS:
+        return 2, f"不支持经 Agent 执行 worker {sub}"
+    clean_opts = {k: v for k, v in opts.items() if v is not None and v is not False}
+    payload = {
+        "host": hid,
+        "sub": "ls" if sub == "status" else sub,
+        "args": list(args),
+        "gpus": gpus,
+        "opts": clean_opts,
+        "worker_home": h["worker_home"],
+        "python": h.get("python") or "python3",
+        "env": env,
+    }
+    need_p = sub in ("add", "rm", "limit") or (sub == "clean" and bool(opts.get("yes")))
+    res = dispatch(hid, "worker_cmd", payload, timeout=CMD_TIMEOUT_S, need_primary=need_p)
+    return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
+
+
+def override_one(h: dict, action: str, kind: str, target: str | None = None, *,
+                 until: float | None = None, now: bool = False, at: float | None = None,
+                 keep: dict | None = None, once: bool = False, by: str | None = None,
+                 expect_by: str | None = None) -> dict:
+    """供 workerctl.override_each 分发到 Agent 主机。"""
+    hid = str(h["id"])
+    payload = {
+        "host": hid, "action": action, "kind": kind, "target": target,
+        "until": until, "now": bool(now), "at": at, "keep": keep,
+        "once": bool(once), "by": by, "expect_by": expect_by,
+        "worker_home": h["worker_home"], "python": h.get("python") or "python3",
+        "env": _worker_env_dict(h),
+    }
+    res = dispatch(hid, "override", payload, timeout=CMD_TIMEOUT_S)
+    return {"host": hid, "rc": int(res.get("rc", 0 if res.get("ok") else 1)),
+            "out": res.get("out") or res.get("error") or ""}
+
+
+def reset_hist(h: dict, project: str, *, tag: str | None = None, name: str | None = None) -> dict:
+    """供 workerctl.reset_hist 分发到 Agent 主机。"""
+    hid = str(h["id"])
+    res = dispatch(hid, "reset_hist", {
+        "worker_home": h["worker_home"], "project": project, "tag": tag, "name": name,
+    }, timeout=CMD_TIMEOUT_S)
+    d = res.get("data") if isinstance(res.get("data"), dict) else {}
+    return {
+        "hosts": [hid], "via": hid, "home": h["worker_home"],
+        "rc": int(res.get("rc", 0 if res.get("ok") else 1)),
+        "t": d.get("t"), "name": d.get("name"),
+        "out": res.get("out") or res.get("error") or "",
+    }
+
+
+def project_init(h: dict, name: str | None) -> tuple[int, str]:
+    """供 workerctl.project_init 分发到 Agent 主机。"""
+    from . import workerctl as W
+    hid = str(h["id"])
+    if name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
+        return 2, f"项目目录名含非法字符：{name!r}"
+    readme_name = "data_root_standalone_readme.md" if is_standalone(h) else "data_root_readme.md"
+    try:
+        readme = W.committed(readme_name)
+    except Exception:  # noqa: BLE001
+        readme = (W.HERE / readme_name).read_text(encoding="utf-8")
+    res = dispatch(hid, "project_init", {
+        "data_root": h.get("data_root") or STANDALONE_DATA_ROOT,
+        "standalone": is_standalone(h),
+        "name": name,
+        "readme": readme,
+    }, timeout=CMD_TIMEOUT_S)
+    return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
+
+
+def clear_stopped(h: dict) -> tuple[bool, str]:
+    hid = str(h["id"])
+    res = dispatch(hid, "clear_stopped", {"host": hid, "worker_home": h["worker_home"]}, timeout=15.0)
+    if res.get("ok"):
+        return True, f"已清除 {hid} 的停用标记"
+    return False, f"{hid}：{res.get('error') or res.get('out') or '清除失败'}"
+
+
+def clear_overrides(h: dict, *, borrow_only: bool = False, clear_queues: dict | None = None) -> tuple[bool, str]:
+    hid = str(h["id"])
+    cq = None
+    if clear_queues is not None:
+        cq = {
+            "keep": sorted(clear_queues["keep_projects"]) if clear_queues.get("keep_projects") is not None else None,
+            "drop": sorted(clear_queues["drop_projects"]) if clear_queues.get("drop_projects") else None,
+            "since": float(clear_queues["since"]) if clear_queues.get("since") is not None else None,
+            "rm_sched": bool(clear_queues.get("rm_sched", True)),
+        }
+    res = dispatch(hid, "clear_overrides", {
+        "host": hid, "worker_home": h["worker_home"], "borrow_only": bool(borrow_only), "clear_queues": cq,
+    }, timeout=15.0)
+    if res.get("ok"):
+        return True, res.get("out") or "已清理 overrides.json"
+    return False, f"{hid}：{res.get('error') or res.get('out') or '清理失败'}"
+
+
+def stop_managed_worker(h: dict, reason: str) -> tuple[int, str]:
+    hid = str(h["id"])
+    res = dispatch(hid, "worker_stop", {
+        "host": hid, "worker_home": h["worker_home"], "python": h.get("python") or "python3",
+        "env": _worker_env_dict(h), "reason": reason,
+    }, timeout=15.0)
+    return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
+
+
+def queue_op(h: dict, op: str, spec: dict) -> dict:
+    """供 queuectl._run_remote 分发到 Agent 主机（严格传白名单 op + 结构化 spec，绝不传脚本代码）。"""
+    from .queuectl import QueueError
+    hid = str(h["id"])
+    if op not in ALLOWED_OPS:
+        raise QueueError(400, f"不允许经 Agent 执行队列动作：{op}")
+    need_p = op not in ("queue_ls", "queue_read_env", "job_log")
+    res = dispatch(hid, op, spec, timeout=CMD_TIMEOUT_S, need_primary=need_p)
+    if res.get("ok") and isinstance(res.get("data"), dict):
+        return res["data"]
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    code = int(data.get("code") or (502 if res.get("rc") == 255 else 400))
+    err = data.get("error") or res.get("error") or res.get("out") or f"Agent 主机 {hid} 执行 {op} 失败"
+    raise QueueError(code, str(err))
+
+
+def project_worker_state(h: dict) -> tuple[dict | None, str | None]:
+    """供 overview.check_project_idle 核验 Agent 主机的真实登记、status.json 与 overrides.json。"""
+    hid = str(h["id"])
+    res = dispatch(hid, "project_worker_state", {"host": hid, "worker_home": h["worker_home"]}, timeout=20.0, need_primary=False)
+    if res.get("ok") and isinstance(res.get("data"), dict):
+        return res["data"], None
+    return None, res.get("error") or "读不到 Agent 主机 worker 目录"
+
+
+def ping_host(h: dict) -> dict:
+    """供 exthost.test_external 实时测试 Agent 连通性、OS/GPU、Python 与工作目录可写性。"""
+    hid = str(h["id"])
+    if not is_online(hid):
+        st = load_json(_state_file(hid), None)
+        last = st.get("last_sync") if isinstance(st, dict) else None
+        err = f"Agent 离线（上次同步距今 {round(time.time() - last)} 秒）" if last else "Agent 尚未连接看板"
+        return {
+            "ok": False, "id": hid, "error": err,
+            "hint": "请在目标机运行接入引导命令启动 labmon_agent.py，或检查目标机到看板的 HTTPS 连通性与令牌",
+        }
+    res = dispatch(hid, "ping", {
+        "data_root": h.get("data_root") or STANDALONE_DATA_ROOT,
+        "worker_home": h["worker_home"],
+        "host": hid,
+    }, timeout=15.0, need_primary=False)
+    if not res.get("ok") or not isinstance(res.get("data"), dict):
+        return {"ok": False, "id": hid, "error": res.get("error") or "Agent 探活失败",
+                "hint": "检查目标机上 labmon_agent.py 日志与工作目录权限"}
+    return {"ok": True, "id": hid, "info": res["data"]}

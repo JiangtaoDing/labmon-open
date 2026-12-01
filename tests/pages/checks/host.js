@@ -632,4 +632,48 @@ module.exports = function register(ctx) {
     PS.hosts[0].gpus[0].name = "Apple M4 " + BAD;
     clean(run(mkCtx(pgSrc, PS, {filename: "page.js"}), "resourcesCard()"), "项目页 MPS 恶意芯片名转义");
   });
+
+  t("overview", "出站 HTTPS Agent 主机徽章、免 SSH 接入抽屉与资源上限（#402）", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const ag = JSON.parse(JSON.stringify(OV.hosts[0]));
+    Object.assign(ag, {
+      id: "lab-win-01", label: "实验室固定机-1", transport: "agent",
+      platform: null, platform_kind: "none", share: "private", standalone: true,
+      owner: null, lw: null, work_disk: null, lease_end: null, renew: null, auto_res: null, lend: null, borrow: null,
+    });
+    S.hosts.push(ag);
+    const C = ovCtx(S, RR);
+    const home = page(C, "#/");
+    clean(home, "Agent 主机总览页");
+    has(home, "实验室固定机-1");
+    has(home, ">Agent<", "Agent 主机应显示 Agent 徽章");
+    has(tips(home), "出站 Agent（免开入站 SSH）");
+    // 外部主机抽屉切到出站 Agent 模式：隐藏 SSH 输入、展示公共机授权用户、资源上限（防卡顿）与令牌引导
+    const drw = page(C, "#/ext/new");
+    clean(drw, "外部主机新增抽屉");
+    has(drw, 'data-extseg="transport" data-val="agent"');
+    has(drw, "资源上限（防卡顿）");
+    has(drw, 'data-extf="mem_quota_gb"');
+    has(drw, 'data-extf="vram_quota_gb"');
+    run(C, 'EXT.form.transport = "agent"; EXT.agentTok = "lma_demo_token_once"; EXT.agentGuide = {install_cmd: "export LABMON_AGENT_TOKEN=... && python3 labmon_agent.py install"}; render(false)');
+    const agDrw = el(C, "drwp").innerHTML;
+    clean(agDrw, "出站 Agent 模式抽屉");
+    has(agDrw, "保存并生成 Agent 令牌");
+    has(agDrw, "出站 HTTPS Agent 令牌（免入站 SSH）");
+    has(agDrw, "lma_demo_token_once");
+    has(agDrw, 'data-extf="users"', "管理员配置公共固定 Agent 机应显示授权使用账号输入");
+    ok(!agDrw.includes('data-extf="ssh"'), "Agent 模式不应再显示 SSH 地址输入框");
+    // 普通用户切到 Agent 模式：无授权使用账号输入、保持本人私有
+    const U = ovCtx(S, RR);
+    run(U, 'ME = {name: "alice", role: "user", role_name: "普通用户", admin: false, ops: false, write: true, account: true, entry: "public", entry_name: "公网入口", scopes: ["read", "project"], own: ["proj-a"], hosts: []};');
+    page(U, "#/ext/new");
+    run(U, 'EXT.form.transport = "agent"; render(false)');
+    const uDrw = el(U, "drwp").innerHTML;
+    clean(uDrw, "普通用户出站 Agent 抽屉");
+    ok(!uDrw.includes('data-extf="users"'), "普通用户 Agent 机强制私有，不应显示授权他人输入");
+    has(uDrw, "私有，仅本人可见");
+    // 恶意命令字符串转义
+    run(C, 'EXT.agentTok = "lma_" + ' + JSON.stringify(BAD) + '; EXT.agentGuide = {install_cmd: "cmd " + ' + JSON.stringify(BAD) + '}; render(false)');
+    clean(el(C, "drwp").innerHTML, "Agent 抽屉恶意令牌与命令转义");
+  });
 };

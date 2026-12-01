@@ -15,6 +15,10 @@ data_root = "/data/me"             # 必填为你获授权的共享根目录；�
 shared = ["/data"]                # 与其它主机共用的目录（NFS 等）：本机归还后，经共用该目录的在用主机代读队列状态
 # data_root = "/data/me"           # 共享盘上自己的根目录，按目录规范管理（缺省 /data/labmon；labmon project init）
 # worker_home = "/data/me/labmon"  # labmon worker 装在哪（缺省 <data_root>/labmon；放共享盘上一份供各主机共用）
+# transport = "agent"              # 可选：改为 "agent" 启用出站 HTTPS Agent 通道（免开入站 SSH，适合实验室固定服务器与个人本机；缺省 "ssh"）
+# cpu_quota = 8                    # 可选：限制 labmon 最多使用的逻辑 CPU 核数（防个人电脑卡顿，免重启生效）
+# mem_quota_gb = 32                # 可选：限制 labmon 最多使用的主机内存（GiB，免重启生效）
+# vram_quota_gb = 16               # 可选：限制 labmon 单卡最多使用的显存（GiB，免重启生效）
 # returned = "2026-11-04 18:40"   # 已归还：不再连接（用 labmon host return / restore 改，不必手写）
 # 平台上的作业（SCM 平台，见 docs/platform_scm.md）：写了这几项，看板才能判断掉线原因、提醒租期、在主机页上预备续租与续租
 # worker = "auto"                  # 容器重启后本机看板自动拉起 worker（labmon worker stop 过的不拉）

@@ -146,7 +146,9 @@ function thrTag(h, cls = "sm") {
 function standaloneBadge(h) {
   if (!h?.standalone) return "";
   const pk = h.platform_kind === "other" ? "外平台独立主机" : "自有独立主机";
-  return ` <span class="badge b-mute" ${tip(`${pk}：不共享集群盘，不可借用、不可入池、不支持跨机搬登记`)}>独立</span>`;
+  const isAg = h.transport === "agent";
+  const tr = isAg ? " · 出站 Agent（免开入站 SSH）" : "";
+  return ` <span class="badge b-mute" ${tip(`${pk}${tr}：不共享集群盘，不可借用、不可入池、不支持跨机搬登记`)}>${isAg ? "Agent" : "独立"}</span>`;
 }
 function workerBadge(h) {
   if (h.ephemeral) {

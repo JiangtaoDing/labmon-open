@@ -22,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import agent as AG
 from . import disk as DK
 from . import ephemeral as EP
 from . import lan as L
@@ -29,7 +30,7 @@ from . import lease as LS
 from . import pool as PO
 from . import projects as PJ
 from . import users as U
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, with_queues
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, with_queues
 from .fleet import worker_fresh
 from .health import link_step
 from .state import load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
@@ -683,7 +684,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             snap["hosts"].append({"id": h["id"], "label": h["label"], "ok": False, "returned": h["returned"], "error": "已归还"})
             continue
         # 掉线判定与工作台同一处（link_step：连续至少 2 次、持续 DOWN_S 秒连不上才算）；掉线的原因就是探针的错误
-        if link_step(hs, None if lan_off and h["ssh"] else p is not None, t) == "down":
+        if link_step(hs, None if lan_off and h["ssh"] and not is_agent(h) else p is not None, t) == "down":
             hs["down"] = err
         hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "borrow": lent.get(h["id"]) or h.get("borrow")}
         le = (w_hosts.get(h["id"]) or {}).get("lease_end")
@@ -1714,25 +1715,32 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True) -> dic
                         "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
                         "hide_done_hours": cfg["hide_done_hours"], "read_via": None, "label": ""})
         cfg = dict(cfg, hosts=ehs, queues=eqs)
-    live = {h["id"]: h for h in cfg["hosts"] if not h["returned"] and not h.get("pool") and not h.get("ephemeral")}     # 算力池与临时主机都不走 SSH 探测
+    live = {h["id"]: h for h in cfg["hosts"] if not h["returned"] and not h.get("pool") and not h.get("ephemeral") and not is_agent(h)}     # 算力池、临时主机与 Agent 主机都不走 SSH 探测
     lan, probes = L.gather(live, lambda h: run_probe(cfg, h) if (use_ssh or not h["ssh"]) else (None, "未连接（--no-ssh）"),
-                           lambda k: use_ssh and bool(live[k]["ssh"]))     # 本机不在内网：不连，也不算探针失败
+                           lambda k: use_ssh and bool(live[k]["ssh"])) if live else ({"ok": True, "since": None}, {})     # 本机不在内网：不连，也不算探针失败
+    active_agent_hids: set[str] = set()
+    for h in cfg["hosts"]:
+        if not h["returned"] and not h.get("pool") and not h.get("ephemeral") and is_agent(h):
+            active_agent_hids.add(h["id"])
+            probes[h["id"]] = AG.probe_for_project(cfg, h, now)
+    AG.unregister_project(str(cfg["id"]), keep_hids=active_agent_hids)
     probes.update({h["id"]: (None, "已归还") for h in cfg["hosts"] if h["returned"]})     # 不再连接
     probes.update({h["id"]: (None, POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})
     probes.update({h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if h.get("ephemeral")})
     snap = build(cfg, probes, out_dir, lan, glob_snap)
-    if not lan["ok"]:                                  # 数据是离开内网前的：仅过滤依赖内网旧探针的告警，保留在线临时主机的新鲜心跳告警（#213）
-        eph_online_hosts = {h["id"] for h in snap["hosts"] if h.get("ephemeral") and h.get("ok")}
+    if not lan["ok"]:                                  # 数据是离开内网前的：仅过滤依赖内网旧探针的告警，保留在线临时主机与在线 Agent 主机的新鲜告警（#213、#402）
+        agent_ids = {h["id"] for h in cfg["hosts"] if is_agent(h)}
+        push_online_hosts = {h["id"] for h in snap["hosts"] if (h.get("ephemeral") or h["id"] in agent_ids) and h.get("ok")}
         lane_host = {ln["id"]: ln.get("host") for ln in snap["lanes"]}
-        eph_online_jobs = {j["id"] for j in snap["jobs"] if lane_host.get(j.get("lane")) in eph_online_hosts}
+        push_online_jobs = {j["id"] for j in snap["jobs"] if lane_host.get(j.get("lane")) in push_online_hosts}
 
         def _keep_offline(a: dict) -> bool:
             parts = a["key"].split(":")
             kind = parts[0]
             if kind in ("log_silent", "noprogress"):
-                return len(parts) > 1 and parts[1] in eph_online_jobs
+                return len(parts) > 1 and parts[1] in push_online_jobs
             if kind == "gpu_idle":
-                return len(parts) > 1 and parts[1] in eph_online_hosts
+                return len(parts) > 1 and parts[1] in push_online_hosts
             return kind != "ssh_fail"
 
         snap["alerts"] = [a for a in snap["alerts"] if _keep_offline(a)]

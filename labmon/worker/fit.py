@@ -49,10 +49,12 @@ def fit_snapshot(st):
     unacct_info = {g["uuid"]: {"mb": g.get("unacct_mb") or 0.0, "util": g.get("util"), "busy": True,
                                "why": g.get("unacct_why") or "外部（如宿主机）占卡"}
                    for g in info.get("gpus") or [] if g.get("unacct_busy") or g.get("uuid") in unacct_set}
+    vram_caps = room.get("vram_cap") or {}
     cards = [{"i": g["i"], "uuid": g["uuid"], "total": g.get("total") or 0.0, "keep": (room.get("keep") or {}).get(g["uuid"], 0.0),
               "other": g.get("unacct_mb") or 0.0, "ka": False, "backend": g.get("backend"),
               "unacct_mb": g.get("unacct_mb") or 0.0, "unacct_busy": bool(g.get("unacct_busy") or g.get("uuid") in unacct_set),
               "unacct_why": g.get("unacct_why") or "",
+              **({"vram_cap": float(vram_caps[g["uuid"]])} if vram_caps.get(g["uuid"]) else {}),
               "free": (room.get("gpus") or {}).get(g["uuid"], g.get("free") or 0.0) + ka.get(g["uuid"], 0.0)} for g in info.get("gpus") or []]
     return {"cards": cards, "ngpus": len(cards), "os": info.get("os"), "limit": (info.get("mem") or {}).get("limit"),
             "room": None if room.get("ram") is None else room["ram"] + sum(j["ram"] for j in jobs), "margin": room.get("margin") or 0,

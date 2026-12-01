@@ -1,0 +1,1512 @@
+"""出站 HTTPS Agent 主机接入通道测试（#402）：配置与权限模型、安全隔离、协议端到端闭环、混合多主机与资源上限。"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from labmon import agent as AG
+from labmon import api as A
+from labmon import collect as C
+from labmon import config as CF
+from labmon import exthost as EH
+from labmon import labmon_agent as LA
+from labmon import lease as LS
+from labmon import overview as O
+from labmon import projects as PJ
+from labmon import queuectl as QCTL
+from labmon import users as U
+from labmon import workerctl as W
+from labmon.worker.core import Worker
+from tests import fixtures
+
+
+def _isolated(case: unittest.TestCase) -> tuple[Path, Path]:
+    """为单个用例创建独立临时状态目录与 hosts.toml，并隔离环境变量。"""
+    tmp = Path(tempfile.mkdtemp(prefix="labmon-agent-test-"))
+    case.addCleanup(shutil.rmtree, tmp, True)
+    state = tmp / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    hosts = tmp / "hosts.toml"
+    hosts.write_text("", encoding="utf-8")
+    env = mock.patch.dict(os.environ, {
+        "LABMON_STATE": str(state),
+        "LABMON_HOSTS": str(hosts),
+        "LABMON_NO_NOTIFY": "1",
+        "LABMON_NO_KEYCHAIN": "1",
+        "LABMON_LAN": "on",
+    })
+    env.start()
+    case.addCleanup(env.stop)
+    return tmp, hosts
+
+
+class AgentConfigAndPermTest(unittest.TestCase):
+    """配置字段、公共固定服务器 vs 私人个人机双形态权限隔离与 lease 仲裁排除。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        fixtures.add_account("boss", "admin", "cli", person="BOSS")
+        fixtures.add_account("alice", "user", "boss", person="ALICE")
+        fixtures.add_account("bob", "user", "boss", person="BOB")
+        fixtures.add_account("carol", "user", "boss", person="CAROL")
+        self.admin = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "k1")
+        self.alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k2")
+        self.bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k3")
+        self.carol = U.Ident("carol", "user", frozenset({"read", "project"}), "session", "k4")
+
+    def test_transport_defaults_and_validation(self):
+        self.assertEqual(CF.host_transport({"id": "h1"}), "ssh")
+        self.assertFalse(CF.is_agent({"id": "h1"}))
+        self.assertEqual(CF.host_transport({"id": "h2", "transport": "agent"}), "agent")
+        self.assertTrue(CF.is_agent({"id": "h2", "transport": "agent"}))
+        self.assertTrue(CF.is_standalone({"id": "h2", "transport": "agent"}))
+        self.assertTrue(CF.share_host({"id": "h2", "transport": "agent"}))
+        self.assertFalse(CF.share_host({"id": "local", "ssh": ""}))
+        with self.assertRaises(CF.ConfigError):
+            CF.host_transport({"id": "bad", "transport": "grpc"})
+
+    def test_public_fixed_server_vs_private_personal_agent(self):
+        # 1. 公共固定服务器（管理员接入，owner 为空，users 授权给 alice、bob）
+        pub_res = EH.add_external({
+            "id": "lab-gpu-01",
+            "label": "实验室固定机-1",
+            "transport": "agent",
+            "platform_kind": "none",
+            "owner": "",
+            "users": ["alice", "bob"],
+            "cpu_quota": 12,
+            "mem_quota_gb": 48,
+            "vram_quota_gb": 20,
+        }, self.admin)
+        self.assertEqual(pub_res["host"]["transport"], "agent")
+        self.assertTrue(pub_res["agent_token"].startswith(AG.TOKEN_PREFIX))
+        self.assertIsNone(pub_res["pubkey"])
+        self.assertTrue(U.may_host(self.alice, "lab-gpu-01"))
+        self.assertTrue(U.may_host(self.bob, "lab-gpu-01"))
+        self.assertFalse(U.may_host(self.carol, "lab-gpu-01"))
+
+        # 管理员可在「人员」里经 set_host_users 额外把公共 Agent 固定机开给 carol
+        msg = CF.set_host_users("carol", ["lab-gpu-01"], "boss")
+        self.assertIn("lab-gpu-01", msg)
+        self.assertTrue(U.may_host(self.carol, "lab-gpu-01"))
+
+        # 项目可用算力范围（compute_scope）原生包含公共固定 Agent 机
+        PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "A"\n', {}, None, owner="alice")
+        sc = PJ.compute_scope("proj-a", who=self.alice)
+        self.assertIn("lab-gpu-01", sc["static_hosts"])
+
+        # 2. 私人个人机（普通用户 alice 自助接入，免 SSH，严格私有）
+        priv_res = EH.add_external({
+            "id": "alice-mac",
+            "label": "Alice 的 MacBook",
+            "transport": "agent",
+            "platform_kind": "none",
+            "cpu_quota": 6,
+            "mem_quota_gb": 16,
+        }, self.alice)
+        self.assertEqual(priv_res["host"]["owner"], "alice")
+        self.assertEqual(priv_res["host"]["users"], ["alice"])
+        self.assertTrue(U.may_host(self.alice, "alice-mac"))
+        self.assertFalse(U.may_host(self.bob, "alice-mac"))
+        with self.assertRaises(U.Denied) as ctx:
+            EH.edit_external("alice-mac", {"label": "偷改"}, self.bob)
+        self.assertEqual(ctx.exception.code, 403)
+
+        # lease.homes() 排除所有 Agent 主机，不参与共享盘 SSH 租约仲裁
+        self.assertEqual(LS.homes(), {})
+
+        # 3. agent_tokens.json 仅存 SHA-256 哈希，0600 权限，绝不含明文
+        tp = AG.token_path()
+        self.assertTrue(tp.is_file())
+        mode = stat.S_IMODE(tp.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+        raw_txt = tp.read_text(encoding="utf-8")
+        self.assertNotIn(pub_res["agent_token"], raw_txt)
+        self.assertNotIn(priv_res["agent_token"], raw_txt)
+
+        # 4. 删机立即吊销令牌
+        rm_res = EH.remove_external("alice-mac", self.alice)
+        self.assertTrue(rm_res["token_removed"])
+        with self.assertRaises(U.Denied) as ctx2:
+            AG.auth({"Authorization": f"Bearer {priv_res['agent_token']}"})
+        self.assertEqual(ctx2.exception.code, 401)
+
+    def test_worker_mem_and_vram_quota_cap(self):
+        """主机软上限 mem_quota_gb / vram_quota_gb 经唯一 sched.py 生效于 mem_room 与 snapshot。"""
+        wh = self.tmp / "wh"
+        wm = fixtures.worker_module(wh)
+        w = wm.Worker("pc1", str(wh), standalone=True)
+        Path(w.p.sched).parent.mkdir(parents=True, exist_ok=True)
+        Path(w.p.sched).write_text(json.dumps({
+            "standalone": True,
+            "cpu_quota": 4,
+            "mem_quota_gb": 12.0,
+            "vram_quota_gb": 8.0,
+        }), encoding="utf-8")
+        w.info = {
+            "os": "linux", "nproc": 16,
+            "mem": {"limit": 64.0, "used": 8.0, "anon": 4.0},
+            "gpus": [{"i": 0, "uuid": "GPU-0", "name": "RTX 4090", "total": 24576.0, "used": 1024.0, "free": 23552.0, "util": 0}],
+        }
+        pol = w.policy()
+        self.assertEqual(pol.get("mem_quota_gb"), 12.0)
+        self.assertEqual(pol.get("vram_quota_gb"), 8.0)
+        self.assertLessEqual(w.mem_room(), 12.0)
+        snap = w.snapshot({"tags": {}})
+        self.assertAlmostEqual(snap["cards"][0]["free"], 8.0 * 1024.0, places=1)
+        # P2 回归：sim_snapshot 推演快照同样保留 vram_quota_gb 上限，不恢复成 24 GiB
+        sim = wm.sim_snapshot(snap, cut=None)
+        self.assertAlmostEqual(sim["cards"][0]["free"], 8.0 * 1024.0, places=1)
+        self.assertLessEqual(sim["cards"][0]["total"], 8.0 * 1024.0 + 0.1)
+        # 二次 sim_snapshot 幂等
+        sim2 = wm.sim_snapshot(sim, cut=None)
+        self.assertAlmostEqual(sim2["cards"][0]["free"], 8.0 * 1024.0, places=1)
+
+        # P2 回归：64 GiB 物理机配 mem_quota_gb=8.0 时，不应被整机 8 GiB margin 吃光导致 1 GiB 任务放不下
+        Path(w.p.sched).write_text(json.dumps({
+            "standalone": True, "cpu_quota": 4, "mem_quota_gb": 8.0, "vram_quota_gb": 8.0,
+        }), encoding="utf-8")
+        w.policy()
+        snap_small = w.snapshot({"tags": {}})
+        self.assertAlmostEqual(snap_small["room"] - snap_small["margin"], 7.0, places=1)
+        req_1g = {
+            "key": "q1", "kind": "queue", "project": "p1", "name": "j1", "allowed": None,
+            "ngpu": 0, "vram": 0.0, "src": "提示值", "ram": 1.0, "ram_src": "提示值",
+            "cpus": 1, "excl": None, "tag": None, "hold": False, "cards": 0.0, "dur": 10.0,
+        }
+        cs_ok, why_ok, _ = wm.place(req_1g, snap_small, time.time())
+        self.assertIsNotNone(cs_ok, f"8 GiB 配额下 1 GiB 任务应放行，实际拒绝：{why_ok}")
+        # 物理内存真紧缺时（64 GiB 物理机 anon=54 → 物理净可用 64-54-8=2 GiB），仍严守物理安全线
+        w.info["mem"] = {"limit": 64.0, "used": 56.0, "anon": 54.0}
+        snap_tight = w.snapshot({"tags": {}})
+        self.assertAlmostEqual(snap_tight["room"] - snap_tight["margin"], 2.0, places=1)
+
+        # P1 回归：24 GiB 物理卡配 vram_quota_gb=8，显式声明 vram=12 时，真实 place 与推演快照均判 nofit_vram（res=False，不成屏障）
+        w.info["mem"] = {"limit": 64.0, "used": 8.0, "anon": 4.0}
+        snap_vq = w.snapshot({"tags": {}})
+        req_12g = {
+            "key": "q_big", "kind": "queue", "project": "p1", "name": "big_vram", "allowed": None,
+            "ngpu": 1, "vram": 12.0, "src": "提示值", "ram": 1.0, "ram_src": "提示值",
+            "cpus": 1, "excl": None, "tag": None, "hold": False, "cards": 1.0, "dur": 10.0,
+        }
+        cs_real, why_real, res_real = wm.place(req_12g, snap_vq, time.time())
+        self.assertIsNone(cs_real)
+        self.assertFalse(res_real, f"超过 vram_quota_gb 的请求不应成屏障：{why_real}")
+        self.assertIn("8", why_real)
+        sim_vq = wm.sim_snapshot(snap_vq, cut=None)
+        cs_sim, why_sim, res_sim = wm.place(req_12g, sim_vq, time.time())
+        self.assertIsNone(cs_sim)
+        self.assertFalse(res_sim)
+        self.assertIn("放不下", why_sim)
+
+    def test_check_standalone_root_treats_agent_as_remote(self):
+        """P1 回归：Agent 主机默认 data_root 含 ~ 时按远端主机处理，不按看板本机 HOME 误拒目标机路径。"""
+        h = CF.host_defaults({
+            "id": "mac-agent",
+            "transport": "agent",
+            "data_root": "~/.local/share/labmon/work",
+        })
+        err = W._check_standalone_root(h, "/Users/remote_alice/.local/share/labmon/work/projects/demo")
+        self.assertIsNone(err)
+
+
+class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
+    """临时看板 + 真实 LabmonAgent 端到端闭环：鉴权隔离、白名单防注入、长轮询控制、队列/日志/同步。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        self.srv = fixtures.board(self, scopes=("admin", "project", "read"))
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.admin_tok = os.environ["LABMON_TOKEN"]
+        self.work_dir = self.tmp / "agent_work"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.wh_dir = self.work_dir / "labmon"
+
+        # 添加一台 Agent 主机并取一次性令牌
+        code, res = self._req("POST", "/api/hosts/external", {
+            "id": "ag-node",
+            "label": "Agent 节点",
+            "transport": "agent",
+            "platform_kind": "none",
+            "data_root": str(self.work_dir),
+            "cpu_quota": 4,
+            "mem_quota_gb": 16,
+        }, token=self.admin_tok)
+        self.assertEqual(code, 201, res)
+        self.agent_tok = res["agent_token"]
+        self.assertTrue(self.agent_tok.startswith(AG.TOKEN_PREFIX))
+
+        # 登记测试项目 proj-a
+        code, res = self._req("PUT", "/api/project/proj-a/config", {
+            "text": 'id = "proj-a"\ntitle = "测试项目"\n',
+            "files": {},
+        }, token=self.admin_tok)
+        self.assertEqual(code, 200, res)
+
+        self.agent = LA.LabmonAgent(
+            [self.url], "ag-node", self.agent_tok,
+            data_root=str(self.work_dir), worker_home=str(self.wh_dir), interval=5, poll_timeout=1,
+        )
+        self._poll_thread = None
+
+    def tearDown(self):
+        self.agent.stop()
+        if self._poll_thread is not None:
+            self._poll_thread.join(timeout=3)
+
+    def _req(self, method: str, path: str, body=None, *, token: str):
+        import urllib.error
+        import urllib.request
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw = r.read().decode("utf-8", "replace")
+                return r.status, (json.loads(raw) if raw.strip().startswith(("{", "[")) else raw)
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace") if e.fp else ""
+            try:
+                return e.code, json.loads(raw)
+            except ValueError:
+                return e.code, raw
+
+    def _start_poll(self):
+        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+        self._poll_thread.start()
+        # 等待长轮询挂起就绪
+        for _ in range(30):
+            if AG.is_online("ag-node"):
+                return
+            time.sleep(0.05)
+
+    def test_token_isolation_and_standby_gate(self):
+        # Agent 令牌绝不能访问普通看板接口
+        code, _ = self._req("GET", "/api/me", token=self.agent_tok)
+        self.assertEqual(code, 401)
+        code, _ = self._req("GET", "/api/hosts", token=self.agent_tok)
+        self.assertEqual(code, 401)
+
+        # 管理员令牌也不能直接伪装成 Agent 调 sync/poll/ack
+        code, _ = self._req("POST", "/api/agent/sync", {"clock": int(time.time())}, token=self.admin_tok)
+        self.assertEqual(code, 401)
+        code, _ = self._req("GET", "/api/agent/poll?timeout=1", token=self.admin_tok)
+        self.assertEqual(code, 401)
+
+        # 下载客户端脚本 /api/client/agent.py 正常（需用户 read 令牌）
+        code, body = self._req("GET", "/api/client/agent.py", token=self.admin_tok)
+        self.assertEqual(code, 200)
+        self.assertIn("ALLOWED_OPS", body)
+
+        # 备用看板对所有 /api/agent/* 返回 409 standby
+        LS.set_marker(False, "test standby")
+        try:
+            code, res = self._req("POST", "/api/agent/sync", {"clock": int(time.time())}, token=self.agent_tok)
+            self.assertEqual(code, 409)
+            self.assertTrue(res.get("standby"))
+            code, res = self._req("GET", "/api/agent/poll?timeout=1", token=self.agent_tok)
+            self.assertEqual(code, 409)
+            self.assertTrue(res.get("standby"))
+        finally:
+            LS.set_marker(True, "restore primary")
+
+        # 轮换 Agent 令牌后旧令牌立即失效
+        code, rot = self._req("POST", "/api/hosts/external/ag-node/token", {"rotate": True}, token=self.admin_tok)
+        self.assertEqual(code, 200)
+        self.assertTrue(rot["rotated"])
+        new_tok = rot["agent_token"]
+        self.assertNotEqual(new_tok, self.agent_tok)
+        code, _ = self._req("POST", "/api/agent/sync", {"clock": int(time.time())}, token=self.agent_tok)
+        self.assertEqual(code, 401)
+        code, _ = self._req("POST", "/api/agent/sync", {"clock": int(time.time())}, token=new_tok)
+        self.assertEqual(code, 200)
+
+    def test_whitelist_rejects_shell_and_traversal(self):
+        # 服务端拒绝非白名单 op
+        with self.assertRaises(ValueError):
+            AG.dispatch("ag-node", "exec_shell", {"cmd": "id"})
+        # 客户端同样硬拒绝非白名单 op、非法 worker 子命令、日志路径穿越
+        r1 = self.agent.execute_op("shell", {"cmd": "id"})
+        self.assertFalse(r1["ok"])
+        r2 = self.agent.execute_op("worker_cmd", {"sub": "run", "args": []})
+        self.assertFalse(r2["ok"])
+        r3 = self.agent.execute_op("job_log", {"root": str(self.work_dir), "jobs": "q.txt", "job": "../etc/passwd"})
+        self.assertFalse(r3["ok"])
+
+    def test_e2e_sync_overview_control_queue_and_log(self):
+        now = time.time()
+        hdir = self.wh_dir / "hosts" / "ag-node"
+        hdir.mkdir(parents=True, exist_ok=True)
+        proj_root = self.work_dir / "projects" / "proj-a" / "queues"
+        proj_root.mkdir(parents=True, exist_ok=True)
+        q_file = proj_root / "gpu.txt"
+        q_file.write_text("exp1 | echo hi\n", encoding="utf-8")
+        log_dir = proj_root / "results" / "_logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "exp1.log").write_text("line1\nPROGRESS 3/10\nline3\n", encoding="utf-8")
+
+        st_doc = {
+            "t": round(now), "pid": 12345,
+            "info": {
+                "os": "linux", "nproc": 8, "cpu_quota": 4.0, "cpu_used": 1.2, "started": round(now - 3600),
+                "mem": {"used": 4.0, "limit": 16.0, "anon": 2.5},
+                "gpus": [{"i": 0, "uuid": "GPU-AG-0", "name": "RTX 4090", "used": 1000, "total": 24576, "free": 23576, "util": 12}],
+            },
+            "queues": [{"root": str(proj_root), "jobs": "gpu.txt", "project": "proj-a", "stop": "boundary", "gpus": None, "added_t": round(now - 10), "empty": False, "sleeping": False}],
+            "running": [], "external": [], "waiting": [], "overrides": [], "voided": [],
+            "share": {"use": {"proj-a": 0.5}, "run": [], "weight": {"proj-a": 1}, "wait_cap_min": 30, "half_life_h": 24},
+            "plan": {"lanes": []},
+        }
+        (hdir / "status.json").write_text(json.dumps(st_doc, ensure_ascii=False), encoding="utf-8")
+        (hdir / "events.jsonl").write_text(json.dumps({"t": round(now), "kind": "start", "msg": "worker up"}) + "\n", encoding="utf-8")
+        (hdir / "usage.jsonl").write_text(json.dumps({"t0": round(now - 60), "t1": round(now - 10), "name": "exp0", "project": "proj-a", "root": str(proj_root), "queue": "gpu.txt", "gpus": ["GPU-AG-0"], "rc": "0", "wait": 1.0}) + "\n", encoding="utf-8")
+        (hdir / "worker.log").write_text("worker started\n", encoding="utf-8")
+
+        # 启动长轮询线程 + 首次同步（跳过打包以防临时测试仓库无 git 依赖）
+        with mock.patch.object(AG, "_bundle_sha", return_value=None):
+            ok, code = self.agent.sync_once()
+            self.assertTrue(ok and code == 200)
+            self._start_poll()
+
+            # 1. overview.collect 无需 SSH、离网照常采集并生成 sched.json 等 put 下发
+            snap = O.collect([], use_ssh=False)
+            self.assertIsNotNone(snap)
+            he = next(x for x in snap["hosts"] if x["id"] == "ag-node")
+            self.assertEqual(he["transport"], "agent")
+            self.assertTrue(he["worker_up"])
+            self.assertFalse(he["lan_off"])
+            self.assertIsNone(he["error"])
+
+            # 再次 sync 将 sched.json / eta.json / returned.json 落盘到 Agent 本地
+            ok, _ = self.agent.sync_once()
+            self.assertTrue(ok)
+            self.assertTrue((hdir / "sched.json").is_file())
+            sched_written = json.loads((hdir / "sched.json").read_text(encoding="utf-8"))
+            self.assertEqual(sched_written.get("cpu_quota"), 4)
+            self.assertEqual(sched_written.get("mem_quota_gb"), 16)
+
+            # 2. 经长轮询实时测试连通（exthost.test_external）
+            code, tr = self._req("POST", "/api/hosts/external/ag-node/test", {}, token=self.admin_tok)
+            self.assertEqual(code, 200, tr)
+            self.assertTrue(tr["ok"], tr)
+            self.assertIn("连通正常", tr["msg"])
+
+            # 3. 经长轮询执行 project_init
+            rc, out = W.project_init("ag-node", "proj-b")
+            self.assertEqual(rc, 0, out)
+            self.assertTrue((self.work_dir / "projects" / "proj-b" / "queues").is_dir())
+
+            # 4. 受控队列 API（ls / add / par / rm / kill / job_log）全部经 Agent 白名单通道闭环
+            code, ls_r = self._req("GET", "/api/queue/ls?project=proj-a&host=ag-node&jobs=gpu.txt", token=self.admin_tok)
+            self.assertEqual(code, 200, ls_r)
+            self.assertEqual(ls_r["queues"][0]["rows"][0]["name"], "exp1")
+
+            code, add_r = self._req("POST", "/api/queue/add", {
+                "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt",
+                "lines": ["exp2 | echo step2 # after=exp1"],
+            }, token=self.admin_tok)
+            self.assertEqual(code, 200, add_r)
+            self.assertEqual(add_r["added"], ["exp2"])
+
+            # 成环依赖必须被 Agent 本地锁内拒绝
+            code, bad_r = self._req("POST", "/api/queue/add", {
+                "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt",
+                "lines": ["exp3 | echo loop # after=exp3"],
+            }, token=self.admin_tok)
+            self.assertEqual(code, 400, bad_r)
+
+            code, par_r = self._req("POST", "/api/queue/par", {
+                "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt", "par": 2,
+            }, token=self.admin_tok)
+            self.assertEqual(code, 200, par_r)
+            self.assertEqual(par_r["par"], 2)
+
+            code, rm_r = self._req("POST", "/api/queue/rm", {
+                "project": "proj-a", "host": "ag-node", "jobs": "gpu.txt", "names": ["exp2"],
+            }, token=self.admin_tok)
+            self.assertEqual(code, 200, rm_r)
+            self.assertEqual(rm_r["removed"], ["exp2"])
+
+            # 读取受限任务日志尾部
+            code, log_r = self._req("GET", "/api/queue/log?project=proj-a&host=ag-node&jobs=gpu.txt&job=exp1&lines=2", token=self.admin_tok)
+            self.assertEqual(code, 200, log_r)
+            self.assertEqual(log_r["lines"], ["PROGRESS 3/10", "line3"])
+
+            # reset_hist 经 Agent 写 hist_reset.json
+            rs = W.reset_hist([CF.host_defaults({"id": "ag-node", "transport": "agent", "worker_home": str(self.wh_dir)})], "proj-a", tag="train")
+            self.assertEqual(rs[0]["rc"], 0, rs)
+            self.assertTrue((self.wh_dir / "hist_reset.json").is_file())
+
+            # check_project_idle 经 project_worker_state 实时核验（此时无队列登记文件时应放行，有登记时阻断）
+            qdir = hdir / "queues"
+            qdir.mkdir(parents=True, exist_ok=True)
+            (qdir / "q1.json").write_text(json.dumps({"project": "proj-a", "root": str(proj_root), "jobs": "gpu.txt"}), encoding="utf-8")
+            with self.assertRaises(CF.ConfigError) as ctx:
+                O.check_project_idle("proj-a", {"regs": []}, {"hosts": [{"id": "ag-node", "transport": "agent", "worker_home": str(self.wh_dir)}]}, {}, snap)
+            self.assertIn("队列登记", str(ctx.exception))
+
+            # 5. collect.collect 复用 Agent 探针数据产出项目快照（离网也不误过滤在线 Agent 机）
+            probe_stub = {
+                "t": now, "host": "ag-node", "errors": [],
+                "gpu": [{"index": 0, "name": "RTX 4090", "util": 12.0, "mem_used": 1000.0, "mem_total": 24576.0, "temp": 45.0, "power": 50.0, "power_limit": 450.0}],
+                "gpu_procs": [], "cgroup": {}, "loadavg": [0.5, 0.4, 0.3], "mounts": {}, "checks": [],
+                "queues": {
+                    f"queues/gpu.txt": {
+                        "_key": f"{proj_root}|gpu.txt",
+                        "jobs": [{"name": "exp1", "est_min": 10.0, "cmd": "echo hi"}],
+                        "marks": {}, "state_dir": str(proj_root / "results/_queue"),
+                        "logs_dir": str(log_dir), "worker": {"wait": None, "par": 2, "dur": {}, "plan": {}},
+                        "lock_pid": None, "lock_alive": False, "paused": None, "activity": now,
+                        "current": [], "log_tail": [],
+                    }
+                },
+            }
+            with mock.patch.object(self.agent, "_run_probe_spec", return_value=probe_stub):
+                self.agent._probe_spec = {"host": "ag-node", "queues": [{"id": "queues/gpu.txt", "root": str(proj_root), "jobs": "gpu.txt"}]}
+                ok, _ = self.agent.sync_once()
+                self.assertTrue(ok)
+                psnap = C.collect(PJ.load_cfg("proj-a"), PJ.out_dir("proj-a"), use_ssh=False)
+                self.assertTrue(any(h["id"] == "ag-node" and h["ok"] for h in psnap["hosts"]))
+                self.assertTrue(any(j["id"] == "exp1" for j in psnap["jobs"]))
+
+    def test_token_rotate_bundle_update_worker_ops_and_offline(self):
+        """验证令牌轮换吊销旧令牌、worker bundle 热更新、workerctl 控制指令以及掉线超时判定。"""
+        # 1. 拉取 worker bundle 并校验写入客户端本地代码目录
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        self.assertTrue((self.wh_dir / "labmon_worker.py").is_file())
+        self.assertTrue((self.wh_dir / "worker" / "core.py").is_file())
+        self.assertTrue((self.wh_dir / "probe.py").is_file())
+
+        # 2. 启动后台 poll 线程，验证 workerctl 各类控制指令走白名单闭环
+        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+        self._poll_thread.start()
+        time.sleep(0.15)
+
+        hcfg = next(h for h in CF.user_hosts() if h["id"] == "ag-node")
+        # 写 override（临时指令）与清空 override
+        res_ov = W.override_each("add", "pause", "proj-a", ["ag-node"], by="boss")
+        self.assertEqual(len(res_ov), 1)
+        self.assertEqual(res_ov[0]["rc"], 0, res_ov)
+        ovr_file = self.wh_dir / "hosts" / "ag-node" / "overrides.json"
+        self.assertTrue(ovr_file.is_file())
+        self.assertTrue(any(o.get("kind") == "pause" and o.get("target") == "proj-a" for o in json.loads(ovr_file.read_text(encoding="utf-8"))))
+
+        ok_clr, msg_clr = W.clear_overrides("ag-node", target=hcfg)
+        self.assertTrue(ok_clr, msg_clr)
+        self.assertFalse(ovr_file.exists())
+
+        # 重置历史峰值水印（确认写入 hist_reset.json 且返回 rc=0）
+        res_rst = W.reset_hist([hcfg], "proj-a", name="exp1")
+        self.assertEqual(len(res_rst), 1)
+        self.assertEqual(res_rst[0]["rc"], 0, res_rst)
+        self.assertTrue((self.wh_dir / "hist_reset.json").is_file() or (self.wh_dir / "hosts" / "ag-node" / "hist_reset.json").is_file())
+
+        # 3. 轮换令牌：只读查不返明文；rotate=True 后旧令牌立刻 401，新令牌有效
+        c_peek, peek = self._req("POST", "/api/hosts/external/ag-node/token", {"rotate": False}, token=self.admin_tok)
+        self.assertEqual(c_peek, 200, peek)
+        self.assertNotIn("agent_token", peek)
+        code, rot = self._req("POST", "/api/hosts/external/ag-node/token", {"rotate": True}, token=self.admin_tok)
+        self.assertEqual(code, 200, rot)
+        new_tok = rot["agent_token"]
+        self.assertNotEqual(new_tok, self.agent_tok)
+        c_old, _ = self._req("POST", "/api/agent/sync", {"status": {}}, token=self.agent_tok)
+        self.assertEqual(c_old, 401)
+        c_new, _ = self._req("POST", "/api/agent/sync", {"status": {}}, token=new_tok)
+        self.assertEqual(c_new, 200)
+
+        # 4. 超过离线门槛后 overview.collect 判定为心跳超时（离线）
+        sf = AG._state_file("ag-node")
+        st_data = json.loads(sf.read_text(encoding="utf-8"))
+        st_data["last_sync"] = time.time() - (AG.AGENT_STALE_S + 30)
+        sf.write_text(json.dumps(st_data), encoding="utf-8")
+        snap = O.collect([], use_ssh=False)
+        ag_h = next(h for h in snap["hosts"] if h["id"] == "ag-node")
+        self.assertIsNotNone(ag_h.get("error"))
+        self.assertIn("心跳超时", ag_h.get("error") or "")
+
+    def test_public_agent_queue_access_control(self):
+        """公共固定 Agent 机授权普通用户可操作队列与读日志，未授权用户被拒绝。"""
+        fixtures.add_account("alice", "user", "boss", person="ALICE")
+        fixtures.add_account("bob", "user", "boss", person="BOB")
+        alice_tok = fixtures.make_token("alice", "user", ("read", "project"))
+        bob_tok = fixtures.make_token("bob", "user", ("read", "project"))
+        # 把 ag-node 设为公共固定机并只授权给 alice
+        code, res = self._req("PUT", "/api/hosts/external/ag-node", {
+            "owner": "", "users": ["alice"],
+        }, token=self.admin_tok)
+        self.assertEqual(code, 200, res)
+        # alice 的项目，指向 ag-node
+        proj_root = self.work_dir / "alice_proj"
+        (proj_root / "queues").mkdir(parents=True, exist_ok=True)
+        (proj_root / "queues" / "gpu.txt").write_text("a1|echo a1\n", encoding="utf-8")
+        (proj_root / "results" / "_logs").mkdir(parents=True, exist_ok=True)
+        (proj_root / "results" / "_logs" / "a1.log").write_text("alice log ok\n", encoding="utf-8")
+        PJ.put_config("proj-alice", (
+            'id = "proj-alice"\ntitle = "Alice"\n'
+            '[[queues]]\nid = "queues/gpu.txt"\n'
+            f'root = "{proj_root}"\njobs = "queues/gpu.txt"\n'
+        ), {}, None, owner="alice")
+        # 在 worker 本地登记该队列，让 ag-node 上报同步并写入看板快照，然后启动 poll
+        qdir = self.wh_dir / "hosts" / "ag-node" / "queues"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "proj-alice__queues_gpu.txt.json").write_text(json.dumps({
+            "project": "proj-alice", "root": str(proj_root), "jobs": "queues/gpu.txt",
+        }), encoding="utf-8")
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        O.collect([], use_ssh=False)
+        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+        self._poll_thread.start()
+        time.sleep(0.15)
+        # alice 能经 /api/queue/log 读自己项目的日志，bob 被 403 拒绝
+        c_ok, d_ok = self._req("GET", f"/api/queue/log?project=proj-alice&jobs=queues/gpu.txt&job=a1&host=ag-node&root={proj_root}", token=alice_tok)
+        self.assertEqual(c_ok, 200, d_ok)
+        self.assertIn("alice log ok", "\n".join(d_ok["lines"]))
+        c_deny, _ = self._req("GET", f"/api/queue/log?project=proj-alice&jobs=queues/gpu.txt&job=a1&host=ag-node&root={proj_root}", token=bob_tok)
+        self.assertEqual(c_deny, 403)
+
+    def test_sync_failure_preserves_jsonl_offsets_until_200(self):
+        """P1 回归：sync_once 遇到 503/断网失败时不推进 _ev_offset/_usage_offset，恢复后完整重发不丢数据。"""
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        hdir = self.wh_dir / "hosts" / "ag-node"
+        hdir.mkdir(parents=True, exist_ok=True)
+        now = int(time.time())
+        (hdir / "usage.jsonl").write_text(json.dumps({"t0": now - 60, "t1": now, "name": "u1", "project": "proj-a"}) + "\n", encoding="utf-8")
+        (hdir / "events.jsonl").write_text(json.dumps({"t": now, "kind": "start", "msg": "ev1"}) + "\n", encoding="utf-8")
+
+        sent_batches = []
+        orig_req = self.agent.http.request
+
+        def fake_req(method, path, body=None, timeout=30.0):
+            if path == "/api/agent/sync":
+                sent_batches.append((len(body.get("usage") or []), len(body.get("events") or [])))
+                if len(sent_batches) == 1:
+                    return 503, {"error": "unavailable"}
+            return orig_req(method, path, body=body, timeout=timeout)
+
+        with mock.patch.object(self.agent.http, "request", side_effect=fake_req):
+            ok1, c1 = self.agent.sync_once()
+            self.assertFalse(ok1)
+            self.assertEqual(c1, 503)
+            ok2, c2 = self.agent.sync_once()
+            self.assertTrue(ok2)
+            self.assertEqual(c2, 200)
+        # 第一次 503 发了 (1, 1)，第二次恢复 200 必须再次发送 (1, 1) 而非 (0, 0)
+        self.assertEqual(sent_batches, [(1, 1), (1, 1)])
+
+    def test_merged_probe_unique_queue_ids_across_projects(self):
+        """P1 回归：同一 Agent 主机上两个项目有同名队列 id（如 train）但路径不同，合并探针不互覆盖、各项目精准回映。"""
+        root_a = self.work_dir / "proj_a"
+        root_b = self.work_dir / "proj_b"
+        (root_a / "queues").mkdir(parents=True, exist_ok=True)
+        (root_b / "queues").mkdir(parents=True, exist_ok=True)
+        (root_a / "queues" / "train.txt").write_text("job_a|echo a\n", encoding="utf-8")
+        (root_b / "queues" / "train.txt").write_text("job_b|echo b\n", encoding="utf-8")
+        PJ.put_config("proj-m1", (
+            'id = "proj-m1"\ntitle = "M1"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[queues]]\nid = "train"\nhost = "ag-node"\n'
+            f'root = "{root_a}"\njobs = "queues/train.txt"\n'
+        ), {}, None, owner="boss")
+        PJ.put_config("proj-m2", (
+            'id = "proj-m2"\ntitle = "M2"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[queues]]\nid = "train"\nhost = "ag-node"\n'
+            f'root = "{root_b}"\njobs = "queues/train.txt"\n'
+        ), {}, None, owner="boss")
+
+        cfg_a = PJ.load_cfg("proj-m1")
+        cfg_b = PJ.load_cfg("proj-m2")
+        host_a = next(h for h in cfg_a["hosts"] if h["id"] == "ag-node")
+        host_b = next(h for h in cfg_b["hosts"] if h["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-m1", C.probe_spec(cfg_a, host_a))
+        AG.register_probe_spec("ag-node", "proj-m2", C.probe_spec(cfg_b, host_b))
+
+        merged = AG._merged_probe_spec("ag-node", next(h for h in CF.active_hosts() if h["id"] == "ag-node"))
+        qids = [q["id"] for q in merged["queues"]]
+        self.assertEqual(len(qids), 2)
+        self.assertEqual(len(set(qids)), 2)
+
+        # 用真实的 probe.py 采集（通过 sync_once 拉取 bundle 后再跑一次同步）
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+
+        pa, ea = AG.probe_for_project(cfg_a, host_a)
+        pb, eb = AG.probe_for_project(cfg_b, host_b)
+        self.assertIsNone(ea)
+        self.assertIsNone(eb)
+        names_a = [j["name"] for j in pa["queues"]["train"]["jobs"]]
+        names_b = [j["name"] for j in pb["queues"]["train"]["jobs"]]
+        self.assertEqual(names_a, ["job_a"])
+        self.assertEqual(names_b, ["job_b"])
+        # 确认各项目拿到的探针 queues 只含本项目自己的队列，不混入其他项目
+        self.assertEqual(set(pa["queues"].keys()), {"train"})
+        self.assertEqual(set(pb["queues"].keys()), {"train"})
+
+    def test_sliding_par_window_deadlock_matches_worker_pure(self):
+        """P1 回归：par=2 任务顺序 a,b,c,d 且 b,c 都依赖 d（窗口滑动后死锁）必须被 Agent 与 worker.pure 一致拒绝。"""
+        from labmon.worker import pure as WP
+        txt = (
+            "# labmon: par=2\n"
+            "a|echo a\n"
+            "b|echo b # after=d\n"
+            "c|echo c # after=d\n"
+            "d|echo d\n"
+        )
+        # 核对 worker.pure 确实判死锁
+        blk = WP.par_window_blocks([("proj-a", ["a", "b", "c", "d"], {"b": [("proj-a", "d")], "c": [("proj-a", "d")]}, 2)],
+                                   {("proj-a", n) for n in ("a", "b", "c", "d")})
+        self.assertTrue(blk)
+        # 核对 labmon_agent._check_cycle 同样拒绝（共享 worker.pure 与离线 fallback 均一致）
+        cyc = LA._check_cycle(txt, "proj-a", set(), set(), set())
+        self.assertIsNotNone(cyc)
+        self.assertIn("并行窗口 par=2 被占满", cyc)
+        self.assertEqual(
+            LA._par_window_blocks_fallback(
+                [("proj-a", ["a", "b", "c", "d"], {"b": [("proj-a", "d")], "c": [("proj-a", "d")]}, 2)],
+                {("proj-a", n) for n in ("a", "b", "c", "d")},
+            ),
+            blk,
+        )
+
+    def test_worker_home_change_invalidates_put_sig_and_syncs_sched(self):
+        """P1 回归：外部机修改 data_root 切换 worker_home 后，必须使旧 _put_sig 失效并在新目录落盘 sched.json。"""
+        # 给 ag-node 放一份 sched.json 下发数据
+        AG.set_put("ag-node", {"sched.json": {"pause": {"proj-a": True}}})
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        old_sched = self.wh_dir / "hosts" / "ag-node" / "sched.json"
+        self.assertTrue(old_sched.is_file())
+
+        # 通过外部机编辑接口把 data_root 切到新目录（sched 内容不变）
+        new_root = self.tmp / "agent_work_v2"
+        new_root.mkdir(parents=True, exist_ok=True)
+        code, res = self._req("PUT", "/api/hosts/external/ag-node", {
+            "data_root": str(new_root),
+        }, token=self.admin_tok)
+        self.assertEqual(code, 200, res)
+
+        # 下一轮 sync 必须把 sched.json 写进新的 worker_home，而非继续确认旧目录签名
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+        new_sched = new_root / "labmon" / "hosts" / "ag-node" / "sched.json"
+        self.assertTrue(new_sched.is_file(), f"新 worker_home 缺少 sched.json（当前 worker_home={self.agent.worker_home}）")
+        self.assertTrue(json.loads(new_sched.read_text(encoding="utf-8")).get("pause", {}).get("proj-a"))
+
+    def test_agent_reorder_enforces_cross_list_unfinished_dep_before_guard(self):
+        """P1 回归：Agent 重排 --before 复用未完成依赖护栏，拦截跨清单未完成依赖插前并允许已完成依赖插前。"""
+        proj_root = self.work_dir / "reorder_proj"
+        (proj_root / "queues").mkdir(parents=True, exist_ok=True)
+        (proj_root / "queues" / "q1.txt").write_text("c|echo c\na|echo a # after=b\n", encoding="utf-8")
+        (proj_root / "queues" / "q2.txt").write_text("b|echo b # after=c\n", encoding="utf-8")
+        # 两个队列都在 ag-node 上登记
+        qdir = self.wh_dir / "hosts" / "ag-node" / "queues"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "proj-a__q1.json").write_text(json.dumps({
+            "project": "proj-a", "root": str(proj_root), "jobs": "queues/q1.txt",
+        }), encoding="utf-8")
+        (qdir / "proj-a__q2.json").write_text(json.dumps({
+            "project": "proj-a", "root": str(proj_root), "jobs": "queues/q2.txt",
+        }), encoding="utf-8")
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        O.collect([], use_ssh=False)
+        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+        self._poll_thread.start()
+        time.sleep(0.15)
+
+        # b 尚未完成，将 a（after=b）插到 c 前面必须被 400 拒绝且不改盘
+        code_blk, res_blk = self._req("POST", "/api/queue/move", {
+            "project": "proj-a",
+            "from_host": "ag-node", "from_root": str(proj_root), "from_jobs": "queues/q1.txt",
+            "to_host": "ag-node", "to_root": str(proj_root), "to_jobs": "queues/q1.txt",
+            "names": ["a"],
+            "before": "c",
+        }, token=self.admin_tok)
+        self.assertEqual(code_blk, 400, res_blk)
+        self.assertIn("未完成", res_blk.get("error") or "")
+        self.assertEqual((proj_root / "queues" / "q1.txt").read_text(encoding="utf-8").splitlines()[0], "c|echo c")
+
+        # 标记 q2 的 b 已完成（.done）后，再次 --before c 应放行
+        st_q2 = proj_root / "results" / "_queue"
+        st_q2.mkdir(parents=True, exist_ok=True)
+        (st_q2 / "b.done").write_text("", encoding="utf-8")
+        code_ok, res_ok = self._req("POST", "/api/queue/move", {
+            "project": "proj-a",
+            "from_host": "ag-node", "from_root": str(proj_root), "from_jobs": "queues/q1.txt",
+            "to_host": "ag-node", "to_root": str(proj_root), "to_jobs": "queues/q1.txt",
+            "names": ["a"],
+            "before": "c",
+        }, token=self.admin_tok)
+        self.assertEqual(code_ok, 200, res_ok)
+        self.assertTrue((proj_root / "queues" / "q1.txt").read_text(encoding="utf-8").splitlines()[0].startswith("a|"))
+
+    def test_agent_probe_preserves_wildcard_discover_queues(self):
+        """P2 回归：通配符自动发现队列在合并探针展开为 auto:q 后，probe_for_project 正确保留并隔离回映。"""
+        root_w1 = self.work_dir / "wild1"
+        root_w2 = self.work_dir / "wild2"
+        (root_w1 / "queues").mkdir(parents=True, exist_ok=True)
+        (root_w2 / "queues").mkdir(parents=True, exist_ok=True)
+        (root_w1 / "queues" / "s1.txt").write_text("w1_job|echo 1\n", encoding="utf-8")
+        (root_w2 / "queues" / "s1.txt").write_text("w2_job|echo 2\n", encoding="utf-8")
+        (root_w1 / "results" / "_queue").mkdir(parents=True, exist_ok=True)
+        (root_w2 / "results" / "_queue").mkdir(parents=True, exist_ok=True)
+        (root_w1 / "results" / "_queue" / "queue.log").write_text("active\n", encoding="utf-8")
+        (root_w2 / "results" / "_queue" / "queue.log").write_text("active\n", encoding="utf-8")
+        PJ.put_config("proj-w1", (
+            'id = "proj-w1"\ntitle = "W1"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[queues]]\nid = "auto"\nhost = "ag-node"\n'
+            f'root = "{root_w1}"\njobs = "queues/*.txt"\n'
+        ), {}, None, owner="boss")
+        PJ.put_config("proj-w2", (
+            'id = "proj-w2"\ntitle = "W2"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[queues]]\nid = "auto"\nhost = "ag-node"\n'
+            f'root = "{root_w2}"\njobs = "queues/*.txt"\n'
+        ), {}, None, owner="boss")
+        cfg1, cfg2 = PJ.load_cfg("proj-w1"), PJ.load_cfg("proj-w2")
+        h1 = next(h for h in cfg1["hosts"] if h["id"] == "ag-node")
+        h2 = next(h for h in cfg2["hosts"] if h["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-w1", C.probe_spec(cfg1, h1))
+        AG.register_probe_spec("ag-node", "proj-w2", C.probe_spec(cfg2, h2))
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+        p1, e1 = AG.probe_for_project(cfg1, h1)
+        p2, e2 = AG.probe_for_project(cfg2, h2)
+        self.assertIsNone(e1)
+        self.assertIsNone(e2)
+        self.assertIn("auto:s1", p1["queues"], p1["queues"])
+        self.assertIn("auto:s1", p2["queues"], p2["queues"])
+        self.assertEqual([j["name"] for j in p1["queues"]["auto:s1"]["jobs"]], ["w1_job"])
+        self.assertEqual([j["name"] for j in p2["queues"]["auto:s1"]["jobs"]], ["w2_job"])
+        self.assertEqual(p1["queues"]["auto:s1"]["discovered"]["from"], "auto")
+        self.assertEqual(p2["queues"]["auto:s1"]["discovered"]["from"], "auto")
+
+    def test_linux_install_restarts_systemd_and_http_reloads_token_file(self):
+        """P2 回归：Linux 重新安装服务显式 restart 加载新令牌，且 _HttpClient 遇 401 自动从 token_file 重载。"""
+        import argparse
+        import subprocess
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        args = argparse.Namespace(
+            url=self.url, host="ag-node", token=self.agent_tok, token_file=None,
+            ca=None, data_root=str(self.work_dir), worker_home=str(self.wh_dir),
+            python=None, interval=15,
+        )
+        fake_home = self.tmp / "linux_home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(LA.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}), \
+                mock.patch.object(LA.subprocess, "run", side_effect=fake_run):
+            rc = LA._install_service(args)
+            self.assertEqual(rc, 0)
+        self.assertTrue(
+            any("restart" in c and "labmon-agent-ag-node.service" in c for c in calls),
+            f"Linux 重新安装必须执行 systemctl --user restart 以加载新令牌，实际命令：{calls}",
+        )
+
+        # 同时验证运行中 _HttpClient 遇 401 时可从 token_file 热重载新令牌并成功
+        code, rot = self._req("POST", "/api/hosts/external/ag-node/token", {"rotate": True}, token=self.admin_tok)
+        self.assertEqual(code, 200, rot)
+        new_tok = rot["agent_token"]
+        tf = self.tmp / "live.token"
+        tf.write_text(new_tok + "\n", encoding="utf-8")
+        hc = LA._HttpClient([self.url], self.agent_tok, token_file=str(tf))
+        c_ok, _ = hc.request("POST", "/api/agent/sync", body={"status": {}}, timeout=10.0)
+        self.assertEqual(c_ok, 200)
+
+    def test_merged_probe_unique_check_ids_across_projects(self):
+        """P2 回归：同一 Agent 主机上两个项目配置同名自定义检查（如 ready）但命令不同，互不覆盖并各自精准回映。"""
+        PJ.put_config("proj-c1", (
+            'id = "proj-c1"\ntitle = "C1"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[hosts.checks]]\nid = "ready"\nlabel = "检查1"\ncmd = "true"\n'
+        ), {}, None, owner="boss")
+        PJ.put_config("proj-c2", (
+            'id = "proj-c2"\ntitle = "C2"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[hosts.checks]]\nid = "ready"\nlabel = "检查2"\ncmd = "false"\n'
+        ), {}, None, owner="boss")
+        cfg1, cfg2 = PJ.load_cfg("proj-c1"), PJ.load_cfg("proj-c2")
+        h1 = next(h for h in cfg1["hosts"] if h["id"] == "ag-node")
+        h2 = next(h for h in cfg2["hosts"] if h["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-c1", C.probe_spec(cfg1, h1))
+        AG.register_probe_spec("ag-node", "proj-c2", C.probe_spec(cfg2, h2))
+
+        merged = AG._merged_probe_spec("ag-node", next(h for h in CF.active_hosts() if h["id"] == "ag-node"))
+        cids = [c["id"] for c in merged["checks"]]
+        self.assertEqual(len(cids), 2)
+        self.assertEqual(len(set(cids)), 2)
+
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+
+        p1, e1 = AG.probe_for_project(cfg1, h1)
+        p2, e2 = AG.probe_for_project(cfg2, h2)
+        self.assertIsNone(e1)
+        self.assertIsNone(e2)
+        c1_map = {x["id"]: x for x in p1["checks"]}
+        c2_map = {x["id"]: x for x in p2["checks"]}
+        self.assertEqual(set(c1_map.keys()), {"ready"})
+        self.assertEqual(set(c2_map.keys()), {"ready"})
+        self.assertEqual(c1_map["ready"]["state"], "ok", p1["checks"])
+        self.assertEqual(c2_map["ready"]["state"], "fail", p2["checks"])
+
+    def test_incremental_jsonl_batched_without_skipping_rows(self):
+        """P2 回归：两次同步间新增超过 max_rows（如 121 条）usage 时，分批发送且游标只推到本批末尾，第 1 条永不丢失。"""
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        hdir = self.wh_dir / "hosts" / "ag-node"
+        hdir.mkdir(parents=True, exist_ok=True)
+        now = int(time.time())
+        lines = [json.dumps({"t0": now - 10, "t1": now, "name": f"job_{i:03d}", "project": "proj-a"}) for i in range(125)]
+        (hdir / "usage.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        got_names = []
+        orig_req = self.agent.http.request
+
+        def spy_req(method, path, body=None, timeout=30.0):
+            if path == "/api/agent/sync":
+                got_names.extend([r["name"] for r in (body.get("usage") or [])])
+            return orig_req(method, path, body=body, timeout=timeout)
+
+        with mock.patch.object(self.agent.http, "request", side_effect=spy_req):
+            ok1, _ = self.agent.sync_once()
+            self.assertTrue(ok1)
+            ok2, _ = self.agent.sync_once()
+            self.assertTrue(ok2)
+        # 第一批 120 条（job_000..job_119），第二批 5 条（job_120..job_124），全部 125 条按序无遗漏
+        self.assertEqual(len(got_names), 125)
+        self.assertEqual(got_names[0], "job_000")
+        self.assertEqual(got_names[-1], "job_124")
+
+    def test_poll_loop_does_not_tight_loop_while_put_pending_sync(self):
+        """P2 回归：服务端有新 put 但 sync 线程尚未落盘时，长轮询记录已见 put_sig 并阻塞等待，不退化为紧密高频循环。"""
+        AG.set_put("ag-node", {"sched.json": {"pause": {"proj-a": False}}})
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        # 服务端更新 put，但此时不跑 sync_once，只跑 _poll_loop
+        AG.set_put("ag-node", {"sched.json": {"pause": {"proj-a": True}}})
+        poll_calls = []
+        orig_req = self.agent.http.request
+
+        def spy_poll(method, path, body=None, timeout=30.0):
+            if path.startswith("/api/agent/poll"):
+                poll_calls.append(path)
+            return orig_req(method, path, body=body, timeout=timeout)
+
+        with mock.patch.object(self.agent.http, "request", side_effect=spy_poll):
+            self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+            self._poll_thread.start()
+            time.sleep(0.35)
+            self.agent.stop()
+            self._poll_thread.join(timeout=3)
+            self._poll_thread = None
+        # 首次立即收到 has_put=True 唤醒 sync，第二次携带已获知 put_sig 阻塞等待（poll_timeout=1s），0.35s 内最多 2 次请求
+        self.assertLessEqual(len(poll_calls), 3, f"长轮询疑似退化为紧密循环：{len(poll_calls)} 次")
+        self.assertTrue(self.agent._wake_sync.is_set())
+
+    def test_job_log_rejects_cross_project_job_sharing_queue_logs_dir(self):
+        """P1 回归：同 root 共用 QUEUE_LOGS 时，alice 持自己清单读 bob 项目的任务日志必须被 403 拒绝（Agent 与 SSH 同口径）。"""
+        fixtures.add_account("alice", "user", "boss", person="ALICE")
+        fixtures.add_account("bob", "user", "boss", person="BOB")
+        alice_tok = fixtures.make_token("alice", "user", ("read", "project"))
+        code, res = self._req("PUT", "/api/hosts/external/ag-node", {
+            "owner": "", "users": ["alice", "bob"],
+        }, token=self.admin_tok)
+        self.assertEqual(code, 200, res)
+
+        shared_root = self.work_dir / "shared_proj_root"
+        (shared_root / "queues").mkdir(parents=True, exist_ok=True)
+        (shared_root / "queues" / "alice.txt").write_text("a1|echo a1\n", encoding="utf-8")
+        (shared_root / "queues" / "alice.env").write_text("QUEUE_STATE=state_a\nQUEUE_LOGS=results/_logs\n", encoding="utf-8")
+        (shared_root / "queues" / "bob.txt").write_text("b1|echo b1\n", encoding="utf-8")
+        (shared_root / "queues" / "bob.env").write_text("QUEUE_STATE=state_b\nQUEUE_LOGS=results/_logs\n", encoding="utf-8")
+        (shared_root / "results" / "_logs").mkdir(parents=True, exist_ok=True)
+        (shared_root / "results" / "_logs" / "a1.log").write_text("alice secret\n", encoding="utf-8")
+        (shared_root / "results" / "_logs" / "b1.log").write_text("bob top secret\n", encoding="utf-8")
+
+        PJ.put_config("proj-alice-log", 'id = "proj-alice-log"\ntitle = "A"\n', {}, None, owner="alice")
+        PJ.put_config("proj-bob-log", 'id = "proj-bob-log"\ntitle = "B"\n', {}, None, owner="bob")
+        qdir = self.wh_dir / "hosts" / "ag-node" / "queues"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "proj-alice-log__alice.json").write_text(json.dumps({
+            "project": "proj-alice-log", "root": str(shared_root), "jobs": "queues/alice.txt",
+        }), encoding="utf-8")
+        (qdir / "proj-bob-log__bob.json").write_text(json.dumps({
+            "project": "proj-bob-log", "root": str(shared_root), "jobs": "queues/bob.txt",
+        }), encoding="utf-8")
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        O.collect([], use_ssh=False)
+        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+        self._poll_thread.start()
+        time.sleep(0.15)
+
+        # Agent 路径：alice 读自己清单的 a1 允许，读同目录 bob 的 b1 必须 403 拒绝
+        c_ok, d_ok = self._req("GET", f"/api/queue/log?project=proj-alice-log&jobs=queues/alice.txt&job=a1&host=ag-node&root={shared_root}", token=alice_tok)
+        self.assertEqual(c_ok, 200, d_ok)
+        self.assertIn("alice secret", "\n".join(d_ok["lines"]))
+        c_cross, d_cross = self._req("GET", f"/api/queue/log?project=proj-alice-log&jobs=queues/alice.txt&job=b1&host=ag-node&root={shared_root}", token=alice_tok)
+        self.assertEqual(c_cross, 403, d_cross)
+
+        # SSH 远端脚本 _REMOTE_JOB_LOG 同口径校验：拒绝不属于该清单的 b1，放行 a1
+        import subprocess, sys
+        p_deny = subprocess.run(
+            [sys.executable, "-c", QCTL._REMOTE_JOB_LOG],
+            input=json.dumps({"root": str(shared_root), "jobs": "queues/alice.txt", "job": "b1"}),
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(p_deny.returncode, 0)
+        self.assertEqual(json.loads(p_deny.stdout.strip())["code"], 403)
+        p_ok = subprocess.run(
+            [sys.executable, "-c", QCTL._REMOTE_JOB_LOG],
+            input=json.dumps({"root": str(shared_root), "jobs": "queues/alice.txt", "job": "a1"}),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+    def test_first_sync_respects_byte_budget_and_shrinks_on_413(self):
+        """P1 回归：大量历史 usage 首次同步按字节分批不超 2 MiB，且遇 413 自动缩批恢复不死循环。"""
+        hdir = self.wh_dir / "hosts" / "ag-node"
+        hdir.mkdir(parents=True, exist_ok=True)
+        now = int(time.time())
+        pad = "x" * 700
+        # 写入 3000 条大体积 usage（总计 ~2.4 MiB，单次全发必超 2 MiB 触发 413）
+        lines = [json.dumps({"t0": now - 10, "t1": now, "name": f"big_{i:04d}", "project": "proj-a", "cmd": pad}) for i in range(3000)]
+        (hdir / "usage.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # 全新 Agent 首次同步必须成功返回 200（不再一次性塞 3000 条炸 413）
+        fresh = LA.LabmonAgent(
+            [self.url], "ag-node", self.agent_tok,
+            data_root=str(self.work_dir), worker_home=str(self.wh_dir), interval=5, poll_timeout=1,
+        )
+        ok, code = fresh.sync_once()
+        self.assertTrue(ok, f"首次同步大历史应按字节分批成功，实际 HTTP {code}")
+        self.assertEqual(code, 200)
+
+        # 模拟服务端因超严上限首次回 413，第二次应自动缩批后恢复 200
+        (hdir / "usage.jsonl").write_text("\n".join(lines[:400]) + "\n", encoding="utf-8")
+        fresh2 = LA.LabmonAgent(
+            [self.url], "ag-node", self.agent_tok,
+            data_root=str(self.work_dir), worker_home=str(self.wh_dir), interval=5, poll_timeout=1,
+        )
+        orig_req = fresh2.http.request
+        sizes = []
+
+        def fake_413_once(method, path, body=None, timeout=30.0):
+            if path == "/api/agent/sync":
+                sizes.append(len(body.get("usage") or []))
+                if len(sizes) == 1:
+                    return 413, {"error": "too large"}
+            return orig_req(method, path, body=body, timeout=timeout)
+
+        with mock.patch.object(fresh2.http, "request", side_effect=fake_413_once):
+            ok_fail, c_fail = fresh2.sync_once()
+            self.assertFalse(ok_fail)
+            self.assertEqual(c_fail, 413)
+            ok_rec, c_rec = fresh2.sync_once()
+            self.assertTrue(ok_rec)
+            self.assertEqual(c_rec, 200)
+        self.assertLess(sizes[1], sizes[0], f"收到 413 后下一轮必须缩小批次：{sizes}")
+
+    def test_agent_hist_shared_cleared_when_history_expires(self):
+        """P2 回归：Agent 已下发过 hist_shared.json 后历史全部过期，下轮必须下发空 rows 清空旧文件。"""
+        now = time.time()
+        sd = O.state_dir()
+        # 模拟另一台主机 srv-other 上有 proj-a 的近期用量
+        O._keep_usage(sd, "srv-other", [
+            {"t0": round(now - 300), "t1": round(now - 100), "name": "hist_job", "project": "proj-a", "ram_peak": 8.0, "gpus": ["G0"], "rc": "0"},
+        ], now, {"G0": 0})
+        O.collect([{"id": "proj-a", "lanes": []}], use_ssh=False)
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        hf = self.wh_dir / "hosts" / "ag-node" / "hist_shared.json"
+        self.assertTrue(hf.is_file())
+        self.assertEqual(len(json.loads(hf.read_text(encoding="utf-8")).get("rows") or []), 1)
+
+        # 清掉 srv-other 的全部历史（模拟全部过期），再次采集并同步
+        (sd / "usage" / "srv-other.jsonl").unlink()
+        O.collect([{"id": "proj-a", "lanes": []}], use_ssh=False)
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+        self.assertEqual(json.loads(hf.read_text(encoding="utf-8")).get("rows"), [], "历史全部过期后必须下发空 rows 覆盖旧 hist_shared.json")
+
+    def test_owner_transfer_rotates_agent_token_immediately(self):
+        """P1 回归：管理员变更 Agent 主机归属（alice -> bob）时必须立即吊销旧令牌并颁发新令牌。"""
+        fixtures.add_account("alice", "user", "boss", person="ALICE")
+        fixtures.add_account("bob", "user", "boss", person="BOB")
+        code, created = self._req("POST", "/api/hosts/external", {
+            "id": "transfer-ag", "label": "可转交机", "transport": "agent",
+            "platform_kind": "none", "owner": "alice", "users": ["alice"],
+        }, token=self.admin_tok)
+        self.assertEqual(code, 201, created)
+        old_tok = created["agent_token"]
+
+        # 管理员把主机转交给 bob 并收窄 users 为仅 bob
+        c_edit, edited = self._req("PUT", "/api/hosts/external/transfer-ag", {
+            "owner": "bob", "users": ["bob"],
+        }, token=self.admin_tok)
+        self.assertEqual(c_edit, 200, edited)
+        new_tok = edited.get("agent_token")
+        self.assertTrue(new_tok and new_tok != old_tok, f"变更归属必须轮换并下发新令牌：{edited}")
+
+        # alice 持有的旧令牌立刻 401，新令牌 200 生效
+        c_old, _ = self._req("POST", "/api/agent/sync", {"status": {}}, token=old_tok)
+        self.assertEqual(c_old, 401)
+        c_new, _ = self._req("POST", "/api/agent/sync", {"status": {}}, token=new_tok)
+        self.assertEqual(c_new, 200)
+
+    def test_archived_project_unregisters_agent_probe_spec(self):
+        """P2 回归：项目归档后必须从 Agent 合并探针规格中注销，不再继续执行已归档项目的检查命令。"""
+        PJ.put_config("proj-arch-ag", (
+            'id = "proj-arch-ag"\ntitle = "Arch"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[hosts.checks]]\nid = "arch_chk"\nlabel = "归档检查"\ncmd = "true"\n'
+        ), {}, None, owner="boss")
+        cfg = PJ.load_cfg("proj-arch-ag")
+        h = next(x for x in cfg["hosts"] if x["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-arch-ag", C.probe_spec(cfg, h))
+        self.srv.sync()
+        self.assertIn("proj-arch-ag", self.srv.projects)
+
+        # 归档项目并同步服务状态
+        now = time.time()
+        PJ.archive(
+            "proj-arch-ag",
+            {"generated": now, "lanes": [], "no_work_since": now - 60},
+            {"generated": now, "hosts": [], "regs": []},
+            by="boss",
+        )
+        self.srv.sync()
+        self.assertNotIn("proj-arch-ag", self.srv.projects)
+
+        merged = AG._merged_probe_spec("ag-node", next(x for x in CF.active_hosts() if x["id"] == "ag-node"))
+        self.assertEqual(merged["checks"], [], f"已归档项目的检查不应继续出现在合并探针中：{merged['checks']}")
+
+    def test_unregister_project_keeps_active_agent_host_specs(self):
+        """P1 回归：unregister_project 解包 _HUBS 的 (state_root, hid) 元组键，保留 keep_hids 内的活跃主机规格。"""
+        PJ.put_config("proj-keep-ag", (
+            'id = "proj-keep-ag"\ntitle = "Keep"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[hosts.checks]]\nid = "keep_chk"\nlabel = "保留检查"\ncmd = "true"\n'
+        ), {}, None, owner="boss")
+        cfg = PJ.load_cfg("proj-keep-ag")
+        h = next(x for x in cfg["hosts"] if x["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-keep-ag", C.probe_spec(cfg, h))
+        # 模拟 collect.collect() 每轮以字符串主机 ID 集合调用 unregister_project
+        AG.unregister_project("proj-keep-ag", keep_hids={"ag-node"})
+        merged = AG._merged_probe_spec("ag-node", h)
+        self.assertEqual(len(merged["checks"]), 1, f"仍在采集的 ag-node 规格不应被误删：{merged}")
+        # 项目移出 ag-node 后才应注销
+        AG.unregister_project("proj-keep-ag", keep_hids=set())
+        merged2 = AG._merged_probe_spec("ag-node", h)
+        self.assertEqual(merged2["checks"], [])
+
+    def test_overview_keep_usage_and_log_dedup_above_500_rows(self):
+        """P1 回归：Agent 重放超过 500 条 usage 与 400 条 events 连续多轮采集时，去重覆盖完整窗口绝不重复追加。"""
+        now = round(time.time())
+        usage_rows = [
+            {"t0": now - 2000 + i, "t1": now - 1000 + i, "name": f"job_{i}", "project": "p1",
+             "root": "/tmp/r", "queue": "q.jobs", "rc": "0", "gpus": []}
+            for i in range(600)
+        ]
+        ev_rows = [
+            {"t": now - 2000 + i, "kind": "wait", "msg": f"ev_{i}"}
+            for i in range(400)
+        ]
+        c_sync, _ = self._req("POST", "/api/agent/sync", {
+            "status": {"t": now, "running": [], "waiting": [], "queues": [], "info": {"gpus": []}},
+            "clock": now,
+            "usage": usage_rows,
+            "events": ev_rows,
+        }, token=self.agent_tok)
+        self.assertEqual(c_sync, 200)
+
+        sd = O.state_dir()
+        # 预先写入另外 150 条较晚事件使 hostlog 总数超 400，再连续 3 轮重放 400 条旧事件也不得重复追加
+        O._keep_log(sd, "ag-node", [{"t": now - 500 + i, "kind": "wait", "msg": f"extra_{i}"} for i in range(150)], now)
+        h = next(x for x in CF.active_hosts() if x["id"] == "ag-node")
+        for _ in range(3):
+            raw, err = AG.fetch_overview(h, t=now + 1)
+            self.assertIsNone(err)
+            O._host_entry(h, raw, err, False, None, sd, now + 1)
+
+        saved_usage = O.load_rows(O.usage_file("ag-node"))
+        self.assertEqual(len(saved_usage), 600, f"连续 3 轮采集后 usage 行数应严格等于 600，实际 {len(saved_usage)}")
+        saved_events = (sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(saved_events), 550, f"连续 3 轮采集后 events 行数应严格等于 550，实际 {len(saved_events)}")
+
+    def test_agent_strips_token_from_worker_and_probe_child_env(self):
+        """P1 回归：Agent 启动 worker 与执行探针检查时必须彻底移除 LABMON_AGENT_TOKEN，防止凭据流入子进程或实验日志。"""
+        import sys
+        secret = "lma_synthetic_do_not_leak_999"
+        old_env = os.environ.get("LABMON_AGENT_TOKEN")
+        os.environ["LABMON_AGENT_TOKEN"] = secret
+        try:
+            agent = LA.LabmonAgent(
+                [self.url], "ag-node", self.agent_tok,
+                data_root=str(self.work_dir),
+                worker_home=str(self.wh_dir),
+                python_bin=sys.executable,
+            )
+            wenv = agent._build_worker_env(extra_env={"LABMON_AGENT_TOKEN": secret, "LABMON_TEST_FLAG": "1"})
+            self.assertNotIn("LABMON_AGENT_TOKEN", wenv)
+            self.assertEqual(wenv.get("LABMON_TEST_FLAG"), "1")
+
+            # 真实拉取 probe.py 并运行自定义检查输出 LABMON_AGENT_TOKEN，核实子进程环境为空
+            ok, msg = agent.ensure_bundle(force=True)
+            self.assertTrue(ok, msg)
+            out = agent._run_probe_spec({
+                "mounts": [],
+                "queues": [],
+                "checks": [{"id": "leak_chk", "cmd": "printf '%s' \"${LABMON_AGENT_TOKEN:-CLEAN}\""}],
+            })
+            self.assertIsNotNone(out)
+            chk = next((c for c in (out.get("checks") or []) if c.get("id") == "leak_chk"), None)
+            self.assertIsNotNone(chk, out)
+            self.assertEqual(chk.get("out"), "CLEAN")
+            self.assertNotIn(secret, json.dumps(out))
+        finally:
+            if old_env is None:
+                os.environ.pop("LABMON_AGENT_TOKEN", None)
+            else:
+                os.environ["LABMON_AGENT_TOKEN"] = old_env
+
+    def test_agent_cli_compat_with_windows_task_flags(self):
+        """兼容 #403 Windows 计划任务脚本的 --server / 省略 run 写法，并验证 main 解析后抹除 LABMON_AGENT_TOKEN。"""
+        tf = self.work_dir / "tok.secret"
+        tf.write_text(self.agent_tok + "\n", encoding="utf-8")
+        # 1. --token-file + --server + 省略 run
+        os.environ.pop("LABMON_AGENT_TOKEN", None)
+        rc1 = LA.main([
+            "--host", "ag-node",
+            "--server", self.url,
+            "--token-file", str(tf),
+            "--data-root", str(self.work_dir),
+            "--once",
+        ])
+        self.assertEqual(rc1, 0)
+        # 2. 经环境变量传入令牌时，main() 解析后必须立即从 os.environ 抹除
+        os.environ["LABMON_AGENT_TOKEN"] = self.agent_tok
+        try:
+            rc2 = LA.main([
+                "run", "--host", "ag-node", "--url", self.url,
+                "--data-root", str(self.work_dir), "--once",
+            ])
+            self.assertEqual(rc2, 0)
+            self.assertNotIn("LABMON_AGENT_TOKEN", os.environ)
+        finally:
+            os.environ.pop("LABMON_AGENT_TOKEN", None)
+
+    def test_probe_py_runs_without_posix_uname_statvfs_getloadavg(self):
+        """P1 回归：原生 Windows 缺少 os.uname / os.statvfs / os.getloadavg 时，probe.py 正常采集挂载点、队列与检查。"""
+        import base64
+        import subprocess
+        import sys
+        qdir = self.work_dir / "win_proj"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "q.txt").write_text("j1|echo ok est_min=5\n", encoding="utf-8")
+        spec = {
+            "host": "win-node",
+            "mounts": [str(self.work_dir)],
+            "checks": [{"id": "c1", "cmd": "echo win_ok"}],
+            "queues": [{"id": "q1", "type": "gpu_queue", "root": str(qdir), "jobs": "q.txt"}],
+        }
+        arg = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
+        probe_path = Path(LA.__file__).resolve().parent / "probe.py"
+        # 在隔离 Python 子进程中删去 POSIX 专属 API 并屏蔽 /proc/loadavg，模拟原生 Windows 执行 probe.py
+        runner = (
+            "import builtins, os, runpy, shutil, sys\n"
+            "_real_open = builtins.open\n"
+            "def _open(path, *a, **kw):\n"
+            "    if str(path) == '/proc/loadavg': raise FileNotFoundError(path)\n"
+            "    return _real_open(path, *a, **kw)\n"
+            "builtins.open = _open\n"
+            "_real_du = shutil.disk_usage(sys.argv[3])\n"
+            "shutil.disk_usage = lambda _p: _real_du\n"
+            "for attr in ('uname', 'statvfs', 'getloadavg'):\n"
+            "    if hasattr(os, attr): delattr(os, attr)\n"
+            "p = sys.argv[1]\n"
+            "sys.argv = [p, sys.argv[2]]\n"
+            "runpy.run_path(p, run_name='__main__')\n"
+        )
+        r = subprocess.run(
+            [sys.executable, "-c", runner, str(probe_path), arg, str(self.work_dir)],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        self.assertEqual(r.returncode, 0, f"Windows 模拟下 probe.py 失败：stderr={r.stderr}")
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertTrue(out.get("host"))
+        self.assertEqual(out.get("loadavg"), [])
+        self.assertIn(str(self.work_dir), out.get("mounts") or {})
+        self.assertGreater(out["mounts"][str(self.work_dir)]["total"], 0)
+        self.assertEqual([j["name"] for j in out["queues"]["q1"]["jobs"]], ["j1"])
+        self.assertEqual(out["checks"][0]["state"], "ok")
+
+    def test_agent_file_lock_reuses_worker_osutil_when_no_fcntl(self):
+        """P1 回归：无 fcntl 时 _FileLock 必须复用唯一 worker.osutil.lock_file/unlock_file，与独立 worker 跨进程互斥。"""
+        from unittest import mock
+        # 先验证 _load_worker_osutil 能从仓库同级 worker/ 加载真实模块
+        osutil = LA._load_worker_osutil(None)
+        self.assertIsNotNone(osutil)
+        self.assertTrue(callable(osutil.lock_file))
+        self.assertTrue(callable(osutil.unlock_file))
+
+        calls = []
+
+        class _FakeOsUtil:
+            @staticmethod
+            def lock_file(fh):
+                calls.append(("lock", fh.name, fh.mode))
+                return ("win32_tok", fh.name)
+
+            @staticmethod
+            def unlock_file(tok):
+                calls.append(("unlock", tok))
+
+        lock_path = str(self.work_dir / "kills.json.lock")
+        with mock.patch.object(LA, "fcntl", None), mock.patch.object(LA, "_load_worker_osutil", return_value=_FakeOsUtil):
+            with LA._FileLock(lock_path, worker_home=str(self.wh_dir)):
+                self.assertEqual(calls, [("lock", lock_path, "a+")])
+        self.assertEqual(calls, [
+            ("lock", lock_path, "a+"),
+            ("unlock", ("win32_tok", lock_path)),
+        ])
+
+    def test_vram_quota_propagated_to_status_and_fit_snapshot(self):
+        """P2 回归：vram_quota_gb 写入 status.json 的 room.vram_cap，fit_snapshot 还原后与真实 place 同口径。"""
+        from labmon.worker import common as WC
+        from labmon.worker import core as WK
+        from labmon.worker import sched as WS
+        from labmon.worker.fit import fit_snapshot
+        old_home = WC.HOME
+        WC.HOME = str(self.wh_dir)
+        try:
+            w = WK.Worker("ag-node", standalone=True)
+            Path(w.p.status).parent.mkdir(parents=True, exist_ok=True)
+            w.info = {
+                "os": "linux",
+                "mem": {"limit": 64.0, "used": 8.0, "anon": 4.0},
+                "gpus": [{"i": 0, "uuid": "G0", "total": 24576.0, "free": 24000.0, "used": 576.0}],
+                "cpus": 16,
+                "cpu_quota": 16.0,
+            }
+            w._vram_quota_gb = 8.0
+
+            now = time.time()
+            w.write_status([], [], {"tags": {}}, {"cap": 3600, "hl": 3600, "w": {}}, {}, now)
+            st = json.loads(Path(w.p.status).read_text(encoding="utf-8"))
+            self.assertEqual((st.get("room") or {}).get("vram_cap"), {"G0": 8192})
+
+            S_real = w.snapshot({"tags": {}})
+            S_fit = fit_snapshot(st)
+            self.assertEqual(S_fit["cards"][0].get("vram_cap"), 8192.0)
+
+            # 1. 历史估计 12 GiB：在 8 GiB 配额下应按有效上限封顶为整卡放行，真实 place 与 fit_snapshot 一致放行
+            req_hist = {
+                "key": "q_hist", "kind": "queue", "project": "proj-a", "name": "hist_12g", "allowed": None,
+                "ngpu": 1, "vram": 12.0, "src": "历史", "ram": 1.0, "ram_src": "提示值",
+                "cpus": 1, "cpu_src": "提示值", "excl": None, "tag": None, "hold": False, "cards": 1.0, "dur": 10.0,
+            }
+            cs_real, why_real, _ = WS.place(req_hist, S_real, now)
+            cs_fit, why_fit, _ = WS.place(req_hist, S_fit, now)
+            self.assertIsNotNone(cs_real, why_real)
+            self.assertIsNotNone(cs_fit, f"fit_snapshot 应与真实 place 一致放行历史估计任务：{why_fit}")
+
+            # 2. 显式提示值 12 GiB：超过 8 GiB 配额，fit_snapshot 与真实 place 同样判 nofit_vram 且 res=False
+            req_hint = dict(req_hist, key="q_hint", name="hint_12g", src="提示值")
+            cs_h_real, why_h_real, res_h_real = WS.place(req_hint, S_real, now)
+            cs_h_fit, why_h_fit, res_h_fit = WS.place(req_hint, S_fit, now)
+            self.assertIsNone(cs_h_real)
+            self.assertIsNone(cs_h_fit)
+            self.assertFalse(res_h_real)
+            self.assertFalse(res_h_fit)
+        finally:
+            WC.HOME = old_home
+
+    def test_queuectl_accepts_windows_drive_paths_on_agent(self):
+        """P2 回归：原生 Windows Agent 登记的盘符路径（C:/... 或 C:\\...）在 queuectl 与 workerctl 校验全链路通过。"""
+        from labmon import queuectl as QC
+        from labmon import workerctl as WCtl
+        nr, nj = QC.check_queue_path(r"C:\Users\alice\work\projects\proj-a", r"jobs\q1.txt")
+        self.assertEqual(nr, "C:/Users/alice/work/projects/proj-a")
+        self.assertEqual(nj, "jobs/q1.txt")
+        # 绝对 jobs 与 .. 穿越仍被 400 拒绝
+        with self.assertRaises(QC.QueueError):
+            QC.check_queue_path("C:/Users/alice/work", "C:/other/q.txt")
+        with self.assertRaises(QC.QueueError):
+            QC.check_queue_path("C:/Users/alice/work", r"..\escape.txt")
+        # 独立主机边界校验兼容 Windows 盘符与大小写
+        wh = CF.host_defaults({
+            "id": "win-ag", "transport": "agent",
+            "data_root": r"C:\Users\alice\work",
+        })
+        self.assertIsNone(WCtl._check_standalone_root(wh, "c:/users/alice/work/projects/proj-a"))
+        self.assertIsNotNone(WCtl._check_standalone_root(wh, "C:/Users/alice/other/proj-a"))
+        # _resolve_reg 匹配 Windows 盘符登记并放行
+        snap = {"regs": [{
+            "host": "ag-node", "home": None, "standalone": True,
+            "queues": [{"root": "C:/Users/alice/work/projects/proj-a", "jobs": "jobs/q1.txt", "project": "proj-a"}],
+        }]}
+        reg = QC._resolve_reg(None, "proj-a", "ag-node", "jobs/q1.txt", snap=snap)
+        self.assertEqual(reg["root"], "C:/Users/alice/work/projects/proj-a")
+        self.assertEqual(reg["jobs"], "jobs/q1.txt")
+
+    def test_worker_cmd_overrides_inherited_labmon_home_and_enforces_utf8(self):
+        """P1 回归：父进程继承外部 LABMON_HOME 与非 UTF-8 PYTHONIOENCODING=cp1252 时，worker 子进程仍用 Agent 目录且 UTF-8 输出中文正常。"""
+        other_home = self.tmp / "inherited_other_home"
+        other_home.mkdir(parents=True, exist_ok=True)
+        old_lh = os.environ.get("LABMON_HOME")
+        old_io = os.environ.get("PYTHONIOENCODING")
+        os.environ["LABMON_HOME"] = str(other_home)
+        os.environ["PYTHONIOENCODING"] = "cp1252"
+        try:
+            ok, msg = self.agent.ensure_bundle(force=True)
+            self.assertTrue(ok, msg)
+            # 1. worker_cmd limit 必须把 limits.json 写入 Agent 自己的 worker_home，而不是继承来的 other_home
+            r_lim = self.agent._op_worker_cmd({"sub": "limit", "args": ["tagA", "2"]})
+            self.assertTrue(r_lim.get("ok"), r_lim)
+            self.assertTrue((self.wh_dir / "hosts" / "ag-node" / "limits.json").is_file(), "limits.json 应写入 Agent 自己的 worker_home")
+            self.assertFalse((other_home / "hosts" / "ag-node" / "limits.json").exists(), "不应写入外部继承的 LABMON_HOME")
+            # 2. worker_cmd ls 输出中文，在父进程 PYTHONIOENCODING=cp1252 下也不得报 UnicodeEncodeError
+            r_ls = self.agent._op_worker_cmd({"sub": "ls"})
+            self.assertEqual(r_ls.get("rc"), 0, r_ls)
+            self.assertIn("worker", r_ls.get("out") or "")
+        finally:
+            if old_lh is None:
+                os.environ.pop("LABMON_HOME", None)
+            else:
+                os.environ["LABMON_HOME"] = old_lh
+            if old_io is None:
+                os.environ.pop("PYTHONIOENCODING", None)
+            else:
+                os.environ["PYTHONIOENCODING"] = old_io
+
+    def test_agent_dotenv_reuses_worker_parse_dotenv_for_export_and_spaces(self):
+        """P1 回归：.env 使用 export 与带空格引号路径时，Agent 复用 worker.osutil.parse_dotenv 正确识别已完成任务与日志目录。"""
+        qroot = self.work_dir / "projects" / "proj-a"
+        qroot.mkdir(parents=True, exist_ok=True)
+        (qroot / "q.txt").write_text("donejob|echo 1\npendingjob|echo 2\n", encoding="utf-8")
+        (qroot / "q.env").write_text(
+            'export QUEUE_STATE="results/my queue"\n'
+            'export QUEUE_LOGS="results/my logs"\n',
+            encoding="utf-8",
+        )
+        st_dir = qroot / "results" / "my queue"
+        lg_dir = qroot / "results" / "my logs"
+        st_dir.mkdir(parents=True, exist_ok=True)
+        lg_dir.mkdir(parents=True, exist_ok=True)
+        (st_dir / "donejob.done").write_text("0\n", encoding="utf-8")
+        (lg_dir / "donejob.log").write_text("line1\ndone_ok\n", encoding="utf-8")
+
+        # 1. queue_extract 必须认出 donejob 已完成并拒绝迁移（不可误当成 pending）
+        r_ext = self.agent._op_queue_extract({
+            "root": str(qroot), "jobs": "q.txt", "names": ["donejob"],
+        })
+        self.assertFalse(r_ext.get("ok"), f"已完成任务 donejob 不应被误提取：{r_ext}")
+        # 2. job_log 必须从带空格的 QUEUE_LOGS 目录正确读出日志
+        r_log = self.agent._op_job_log({
+            "root": str(qroot), "jobs": "q.txt", "job": "donejob", "lines": 20, "max_bytes": 4096,
+        })
+        self.assertTrue(r_log.get("ok"), r_log)
+        self.assertIn("done_ok", (r_log.get("data") or {}).get("lines") or [])
+
+    def test_sync_persists_all_backfill_events_and_usage_before_overview_consumes(self):
+        """P2 回归：连续多批补传超过旧缓冲上限（3×200 条 events、4×900 条 usage）时，即使 overview 尚未消费也全部可靠落盘不丢一行。"""
+        now = round(time.time())
+        st = {"t": now, "running": [], "waiting": [], "queues": [], "info": {"gpus": [{"i": 0, "uuid": "G0"}]}}
+        # 连续 3 批各 200 条 events = 600 条（超旧 400 上限）
+        for batch in range(3):
+            evs = [{"t": now - 1000 + batch * 200 + i, "kind": "wait", "msg": f"bf_ev_{batch}_{i}"} for i in range(200)]
+            code, _ = self._req("POST", "/api/agent/sync", {"status": st, "clock": now, "events": evs}, token=self.agent_tok)
+            self.assertEqual(code, 200)
+        # 连续 4 批各 900 条 usage = 3600 条（超旧 3000 上限）
+        for batch in range(4):
+            us = [
+                {"t0": now - 5000 + batch * 900 + i, "t1": now - 4900 + batch * 900 + i,
+                 "name": f"bf_job_{batch}_{i}", "project": "proj-a", "root": "/tmp/r", "queue": "q.txt",
+                 "rc": "0", "gpus": ["G0"]}
+                for i in range(900)
+            ]
+            code, _ = self._req("POST", "/api/agent/sync", {"status": st, "clock": now, "usage": us}, token=self.agent_tok)
+            self.assertEqual(code, 200)
+
+        # 此时 overview.collect 一次都未运行，但 600 条 events 与 3600 条 usage 必须已完整落盘
+        sd = O.state_dir()
+        ev_lines = (sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(ev_lines), 600, f"未消费前应完整落盘全部 600 条 events，实际 {len(ev_lines)}")
+        us_rows = O.load_rows(O.usage_file("ag-node"))
+        self.assertEqual(len(us_rows), 3600, f"未消费前应完整落盘全部 3600 条 usage，实际 {len(us_rows)}")
+
+        # 随后 overview._host_entry 连续跑 2 轮，行数严格不变、零重复
+        h = next(x for x in CF.active_hosts() if x["id"] == "ag-node")
+        for _ in range(2):
+            raw, err = AG.fetch_overview(h, t=now + 1)
+            self.assertIsNone(err)
+            O._host_entry(h, raw, err, False, None, sd, now + 1)
+        self.assertEqual(len((sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()), 600)
+        self.assertEqual(len(O.load_rows(O.usage_file("ag-node"))), 3600)
+
+
+class AgentMultiHostIsolationTest(unittest.TestCase):
+    """混合多主机（集群 SSH + 公共 Agent + 普通用户私有 Agent）跨机历史裁剪与隐私隔离。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        fixtures.add_account("boss", "admin", "cli", person="BOSS")
+        fixtures.add_account("alice", "user", "boss", person="ALICE")
+        PJ.put_config("proj-boss", 'id = "proj-boss"\ntitle = "Boss"\n', {}, None, owner="boss")
+        PJ.put_config("proj-alice", 'id = "proj-alice"\ntitle = "Alice"\n', {}, None, owner="alice")
+
+    def test_hist_shared_privacy_between_public_and_private_agents(self):
+        now = time.time()
+        sd = O.state_dir()
+        # 模拟集群 SSH 主机 srv-a 上有两个项目的历史用量
+        O._keep_usage(sd, "srv-a", [
+            {"t0": round(now - 300), "t1": round(now - 100), "name": "secret_job", "project": "proj-boss", "ram_peak": 10.0, "gpus": ["G0"], "rc": "0"},
+            {"t0": round(now - 200), "t1": round(now - 50), "name": "alice_job", "project": "proj-alice", "ram_peak": 5.0, "gpus": ["G0"], "rc": "0"},
+        ], now, {"G0": 0})
+        projects = [{"id": "proj-boss", "lanes": []}, {"id": "proj-alice", "lanes": []}]
+
+        priv_ag = CF.host_defaults({"id": "alice-pc", "transport": "agent", "owner": "alice", "users": ["alice"]})
+        pub_ag = CF.host_defaults({"id": "lab-fixed", "transport": "agent", "users": ["alice"]})
+
+        hp_priv = O._hist_payload(priv_ag, projects, now, {})
+        self.assertIsNotNone(hp_priv)
+        priv_projs = {r["project"] for r in hp_priv["rows"]}
+        self.assertEqual(priv_projs, {"proj-alice"})
+        self.assertNotIn("proj-boss", priv_projs)
+
+        hp_pub = O._hist_payload(pub_ag, projects, now, {})
+        self.assertIsNotNone(hp_pub)
+        pub_projs = {r["project"] for r in hp_pub["rows"]}
+        self.assertEqual(pub_projs, {"proj-boss", "proj-alice"})
+
+
+if __name__ == "__main__":
+    unittest.main()

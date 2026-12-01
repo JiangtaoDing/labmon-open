@@ -1221,8 +1221,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
 
   <!-- 外部独立主机兼容与零私钥接入 -->
   <div class="algo" id="a-ext">
-    <h3>外部独立主机兼容与零私钥接入<span class="tag">Linux · WSL2 · 原生 Windows · macOS MPS · disk_gate</span></h3>
-    <p class="prose">外租云主机、实验室之外的 Linux / Windows（原生免 WSL2 或 WSL2）工作站或 macOS（含 Apple Silicon MPS）无需挂实验室共享盘即可接入调度。通过总览或「我的账号 → 我的外部主机」抽屉（命令行 <code>labmon host add|edit|test|key|rm</code>）走<strong>零私钥上传</strong>流程：看板生成专用 Ed25519 公钥与一行授权命令，普通用户可自助管理最多 3 台本人私有外部机；原生 Windows 还可直接用 <code>tools/win/install-worker-task.ps1</code> 注册登录自启或开机自启常驻计划任务。</p>
+    <h3>外部独立主机兼容与零私钥接入<span class="tag">Linux · WSL2 · 原生 Windows · macOS MPS · HTTPS Agent · disk_gate</span></h3>
+    <p class="prose">外租云主机、实验室固定 GPU 服务器或个人 Linux / Windows（原生免 WSL2 或 WSL2）/ macOS（含 Apple Silicon MPS）无需挂实验室共享盘即可接入调度。通过总览或「我的账号 → 我的外部主机」抽屉（命令行 <code>labmon host add|edit|test|key|token|rm</code>）支持两种接入方式：<strong>入站 SSH（零私钥上传）</strong>由看板生成专用 Ed25519 公钥与一行授权命令；<strong>出站 HTTPS Agent（免开 SSH / 穿透 NAT）</strong>颁发绑定单台的受限令牌与一键常驻安装命令（macOS/Linux 内置 <code>launchd</code>/<code>systemd</code>，原生 Windows 配合 <code>tools/win/install-worker-task.ps1</code>），双向白名单动作且绝不开放任意远程 shell。管理员接入的固定 Agent 服务器可按 <code>users</code> 共享给多人，普通用户可自助管理最多 3 台本人私有外部机，并可在抽屉里配置 <code>cpu_quota</code> / <code>mem_quota_gb</code> / <code>vram_quota_gb</code> 防卡顿软上限。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 396" role="img" aria-label="上半部分：零私钥接入三步——看板生成专用 Ed25519 密钥对、复制一行 authorized_keys 命令到目标机、单次测试连通并支持轮换与删除销毁；中间部分：独立 Linux、Windows WSL2、原生 Windows（免 WSL2、Win32 Job Object 与计划任务）、macOS / Apple Silicon MPS 四平台适配；底部为本地工作盘 WorkDisk 与 disk_gate 闸门">

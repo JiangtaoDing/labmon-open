@@ -100,6 +100,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from . import agent as AG
 from . import backup as BK
 from . import borrow as B
 from . import collect as C
@@ -482,6 +483,7 @@ class Server(ThreadingHTTPServer):
             for p in [p for p in self.projects.values() if p.id in gone]:
                 p.stop = True
                 p.wake.set()
+                AG.unregister_project(p.id)
                 self.held.add(p.id)
                 self.leaving[p.id] = p
                 self.projects = {k: v for k, v in self.projects.items() if k != p.id}
@@ -534,6 +536,7 @@ class Server(ThreadingHTTPServer):
 
         with self.lock:
             msg = PJ.delete(pid, revision, who, check_collector)
+            AG.unregister_project(pid)
             self.held.discard(pid)
             self.leaving.pop(pid, None)
             self.bad.pop(pid, None)
@@ -654,6 +657,23 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if r.scope == OPEN:
             return None
+        if r.scope == AGENT:
+            if self._standby(path):
+                return False
+            if path in ("/api/agent/sync", "/api/agent/ack") and self.command == "POST":
+                limit = AG.SYNC_MAX_BYTES if path == "/api/agent/sync" else AG.ACK_MAX_BYTES
+                try:
+                    size = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    size = -1
+                if size < 0 or size > limit:
+                    self._json(400 if size < 0 else 413, {"error": f"Agent 请求体长度无效或超过 {limit // 1024} KiB 上限"})
+                    return False
+            try:
+                return AG.auth(self.headers)
+            except U.Denied as x:
+                self._json(x.code, {"error": x.msg})
+                return False
         try:
             who = U.check(self.headers, r.scope, admin=r.admin)
         except U.Denied as x:
@@ -1078,7 +1098,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(409, {"error": str(x)})
         if path == "/api/admin/deploy":
             return self._json(200, DP.status())
-        if path in ("/api/client/install.sh", "/api/client/wheel", "/api/client/ephemeral.py"):
+        if path == "/api/agent/poll":
+            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            try:
+                timeout = float(qs.get("timeout") or AG.POLL_MAX_S)
+            except ValueError:
+                timeout = float(AG.POLL_MAX_S)
+            try:
+                out = AG.poll(who.host_id, timeout=timeout, since_put_sig=(qs.get("put_sig") or "").strip())
+            except ConfigError as x:
+                return self._json(409, {"error": str(x), "standby": True})
+            return self._json(200, out)
+        if path == "/api/agent/bundle":
+            try:
+                out = AG.bundle()
+            except Exception as x:  # noqa: BLE001
+                return self._json(503, {"error": f"打包 worker 代码失败：{x}"})
+            return self._json(200, out)
+        if path in ("/api/client/install.sh", "/api/client/wheel", "/api/client/ephemeral.py", "/api/client/agent.py"):
             return self._client(path.rsplit("/", 1)[-1])
         if path == "/api/hosts":
             qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -1110,6 +1147,26 @@ class Handler(BaseHTTPRequestHandler):
                     host=(qs.get("host") or "").strip() or None,
                     jobs=(qs.get("jobs") or "").strip() or None,
                     root=(qs.get("root") or "").strip() or None,
+                    snap=snapshot(),
+                )
+            except QCTL.QueueError as x:
+                return self._json(x.code, {"error": x.msg})
+            return self._json(200, out)
+        if path == "/api/queue/log":
+            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            raw_lines = (qs.get("lines") or "200").strip()
+            try:
+                lines_n = int(raw_lines)
+            except ValueError:
+                return self._json(400, {"error": "lines 必须是整数"})
+            try:
+                out = QCTL.read_job_log(
+                    who, (qs.get("project") or "").strip(),
+                    (qs.get("host") or "").strip(),
+                    (qs.get("jobs") or "").strip(),
+                    (qs.get("job") or "").strip(),
+                    root=(qs.get("root") or "").strip() or None,
+                    lines=lines_n,
                     snap=snapshot(),
                 )
             except QCTL.QueueError as x:
@@ -1275,6 +1332,13 @@ class Handler(BaseHTTPRequestHandler):
             snap = {**snap, "cached": True}
         return self._json(200, snap)
 
+    def _req_base_url(self) -> str | None:
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            return None
+        scheme = "https" if (self.entry == "public" or self.server.secure) else "http"
+        return f"{scheme}://{host}"
+
     def do_PUT(self):
         """推项目配置（PUT /api/project/<id>/config）与修改外部主机（PUT /api/hosts/external/<id>）。"""
         if not self._gate():
@@ -1290,7 +1354,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             hid = unquote(em[1])
             try:
-                out = EH.edit_external(hid, body, who)
+                out = EH.edit_external(hid, body, who, base_url=self._req_base_url())
             except U.Denied as x:
                 return self._json(x.code, {"error": x.msg})
             except ConfigError as x:
@@ -1468,16 +1532,32 @@ class Handler(BaseHTTPRequestHandler):
                 self.board.overview.wake.set()
                 log(f"算力池：{msg}（{who.name}）")
                 return self._json(200, {"msg": msg})
+            if act == "agent/sync":
+                res, wake_ov, wake_ps = AG.sync(who.host_id, body)
+                if wake_ov:
+                    self.board.overview.wake.set()
+                for pid in wake_ps:
+                    if p := self.board.projects.get(pid):
+                        p.wake.set()
+                return self._json(200, res)
+            if act == "agent/ack":
+                res = AG.ack(who.host_id, body)
+                return self._json(200, res)
             if act == "hosts/external":
-                out = EH.add_external(body, who)
+                out = EH.add_external(body, who, base_url=self._req_base_url())
                 self.board.overview.wake.set()
                 log(f"外部主机：{who.name} 添加了 {out['host']['id']}")
                 return self._json(201, out)
-            em = re.fullmatch(r"hosts/external/([^/]+)/(test|key)", act)
+            em = re.fullmatch(r"hosts/external/([^/]+)/(test|key|token)", act)
             if em:
                 hid, what = unquote(em[1]), em[2]
                 if what == "test":
                     out = EH.test_external(hid, who)
+                    return self._json(200, out)
+                if what == "token":
+                    out = EH.token_external(hid, who, rotate=bool(body.get("rotate")), base_url=self._req_base_url())
+                    if out.get("rotated"):
+                        log(f"外部主机：{who.name} 轮换了 {hid} 的 Agent 令牌")
                     return self._json(200, out)
                 out = EH.key_external(hid, who, rotate=bool(body.get("rotate")))
                 if body.get("rotate"):
@@ -1761,6 +1841,9 @@ class Handler(BaseHTTPRequestHandler):
             if what == "ephemeral.py":
                 data = (C.HERE / "labmon_ephemeral.py").read_bytes()
                 return self._send(200, data, "text/x-python; charset=utf-8", extra={"Content-Disposition": 'attachment; filename="labmon_ephemeral.py"'})
+            if what == "agent.py":
+                data = (C.HERE / "labmon_agent.py").read_bytes()
+                return self._send(200, data, "text/x-python; charset=utf-8", extra={"Content-Disposition": 'attachment; filename="labmon_agent.py"'})
             if what == "wheel":
                 name, data, commit = DI.wheel(DP.RUNNING["commit"])
                 return self._send(200, data, "application/zip", extra={"Content-Disposition": f'attachment; filename="{name}"', "X-Labmon-Commit": commit})
@@ -2343,9 +2426,9 @@ def live_snapshot() -> dict:
 PROJECT_CONFIG_PATH = re.compile(r"/api/project/([^/]+)/config")
 PROJECT_READ_PATH = re.compile(r"/api/project/([^/]+)/(status|disk|records)")   # 实验会话的只读命令（#52）：labmon status、disk、records
 EXT_HOST_PATH = re.compile(r"/api/hosts/external/([^/]+)")                      # 外部主机改/删（#114）：PUT / DELETE
-EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key)")            # 外部主机测试/密钥（#114）：POST
+EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      # 外部主机测试/密钥/Agent令牌（#114、#402）：POST
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
-CLI_READS = re.compile(r"/api/(hosts|disk|queue/ls|project/[^/]+/(config|status|disk|records)|client/wheel|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
+CLI_READS = re.compile(r"/api/(hosts|disk|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
 
 
@@ -2367,6 +2450,7 @@ class Route(NamedTuple):
 
 
 OPEN = ""
+AGENT = "__agent__"   # 出站 HTTPS Agent 专用鉴权（#402）：走 agent.auth，绑定单台 host_id，与用户会话/令牌彻底隔离
 # own（#167，Handler._own）：普通用户的这个请求按什么核。path 地址里的项目要是他的；new 同 path，还没登记的也放（第一次推就登记）；
 # body 请求体的 project；worker、override、init、wait、reg 见 _own；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
 OWN = ("path", "new", "body", "report", "worker", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "ephemeral_cleanup", "queue")
@@ -2396,7 +2480,9 @@ ROUTES = [
     # 命令行（#162，api.py）：会改整台主机、借卡、改主机清单在用不在用的要 admin 令牌（实验会话的 project 令牌做不了，交给用户）
     _R("POST", r"/api/worker/(stop|limit)", "admin", admin=True),
     _R("POST", r"/api/worker/(add|rm|status|fit|clean|reset-hist)", "project", own="worker"),
-    _R("GET", r"/api/queue/ls", "read", own="queue"),                  # 受控队列查询（#304）：普通用户仅看本人项目与可用主机/池
+    _R("POST", r"/api/agent/(sync|ack)", AGENT),                       # 出站 HTTPS Agent 周期同步与指令回执（#402，绑定单台 host_id）
+    _R("GET", r"/api/agent/(poll|bundle)", AGENT),                     # 出站 HTTPS Agent 长轮询与 worker 代码包拉取（#402）
+    _R("GET", r"/api/queue/(ls|log)", "read", own="queue"),            # 受控队列查询与受限任务日志读取（#304、#402）：普通用户仅看本人项目与可用主机/池
     _R("POST", r"/api/queue/(add|rm|move|par|new|kill)", "project", own="queue"),   # 受控队列增删挪行、调并行度、新建登记与终止任务（#304、#336、#340）：严格权限隔离、路径围栏与 flock 原子写
     _R("POST", r"/api/hosts/external", "project", own="ext_host"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
     _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host"),
@@ -2416,7 +2502,7 @@ ROUTES = [
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new"),     # 推项目配置（#161）：第一次推的人是主人（#167）
     _R("POST", r"/api/(password|tokens/add|revoke|push|push/test)", U.ACCOUNT, own="self"),   # 自己的口令、令牌、推送（#167）：只认浏览器会话
-    _R("GET", r"/api/client/(install\.sh|wheel|ephemeral\.py)", "read"),   # 由看板发客户端（#167，dist.py）与临时主机上报脚本（#213）
+    _R("GET", r"/api/client/(install\.sh|wheel|ephemeral\.py|agent\.py)", "read"),   # 由看板发客户端（#167，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
     _R("GET", r"/api/users", "admin", admin=True, lan=True),          # 账号管理只在内网入口（#17）；自己的口令、令牌照常
     _R("POST", r"/api/users/(add|role|reset|revoke|remove|hosts)", "admin", admin=True, lan=True),
     _R("GET", r"/api/pools/options", "admin", admin=True, lan=True),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放

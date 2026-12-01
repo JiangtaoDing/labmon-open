@@ -787,26 +787,30 @@ function myExtHostsSec(M) {
   const lim = M.admin ? "" : ` <span class="sm mut">（${exts.length} / 3 台）</span>`;
   const btn = canAdd ? `<span class="sp"></span><button class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : "";
   const body = exts.length ? `<div class="ulist">${exts.map(h => `<div class="urow sm-row"><div class="u">${icon("server")}<div class="t">
-      <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> <span class="sm mut">${esc(h.id)}${h.owner ? ` · ${esc(h.owner)}` : ""}</span>
-      <div class="sm mut">${h.work_disk ? `本地工作盘剩 ${GB(h.work_disk.free)} / ${GB(h.work_disk.total)} GiB` : "独立主机"}</div></div></div>
+      <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> <span class="sm mut">${esc(h.id)}${h.transport === "agent" ? " · 出站 Agent" : ""}${h.owner ? ` · ${esc(h.owner)}` : ""}</span>
+      <div class="sm mut">${h.work_disk ? `本地工作盘剩 ${GB(h.work_disk.free)} / ${GB(h.work_disk.total)} GiB` : (h.transport === "agent" ? "出站 HTTPS Agent 独立主机（免入站 SSH）" : "独立主机")}</div></div></div>
       <div class="acts">${canEditExt(h) ? `<button class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">管理</button>` : ""}</div></div>`).join("")}</div>`
-    : `<div class="empty">还没有添加外部主机（支持外租 GPU 服务器、WSL2 与自有 Linux 机；零私钥上传，自动生成专用公钥）。</div>`;
+    : `<div class="empty">还没有添加外部主机（支持外租 GPU 服务器、WSL2、本机 Mac 与固定服务器；支持免入站 SSH 的出站 Agent 与零私钥上传 SSH）。</div>`;
   return dSec("我的外部主机", body, lim + btn);
 }
 
-/* ---------- 外部主机右侧抽屉（#/ext/new、#/ext/<id>）：零私钥上传，API/CLI + GUI 共用 /api/hosts/external* ---------- */
-let EXT = null;   // {id, isNew, visit, loading, busy, testing, form, key, test, msg, err, forceDel, advOpen}
+/* ---------- 外部主机右侧抽屉（#/ext/new、#/ext/<id>）：支持出站 Agent（免开 SSH）与零私钥上传 SSH，API/CLI + GUI 共用 /api/hosts/external* ---------- */
+let EXT = null;   // {id, isNew, visit, loading, busy, testing, form, key, agentTok, agentInfo, agentGuide, test, msg, err, forceDel, advOpen}
 function extLeave() { if (POP?.k === "ext-del") popClose(); EXT = null; }
 function extDefaultForm(h = null) {
   return {
-    id: h?.id || "", label: h?.label || "", ssh: h?.ssh || "", port: h?.port != null ? String(h.port) : "22",
+    id: h?.id || "", label: h?.label || "", transport: h?.transport || "ssh",
+    ssh: h?.ssh || "", port: h?.port != null ? String(h.port) : "22",
     platform_kind: h?.platform_kind || "other", ssh_key: h?.ssh_key_mode || (ME?.admin && h && !h.ssh ? "system" : "managed"),
-    owner: h?.owner || "", lease_until: h?.lease_until || "", data_root: h?.data_root || "~/.local/share/labmon/work",
+    owner: h?.owner || "", users: Array.isArray(h?.users) ? h.users.join(", ") : "",
+    lease_until: h?.lease_until || "", data_root: h?.data_root || "~/.local/share/labmon/work",
     python: h?.python || "python3",
     disk_warn_gb: h?.disk_warn_gb != null ? String(h.disk_warn_gb) : "20",
     disk_stop_gb: h?.disk_stop_gb != null ? String(h.disk_stop_gb) : "10",
     disk_quota_gb: h?.disk_quota_gb != null ? String(h.disk_quota_gb) : "",
     cpu_quota: h?.cpu_quota != null ? String(h.cpu_quota) : "",
+    mem_quota_gb: h?.mem_quota_gb != null ? String(h.mem_quota_gb) : "",
+    vram_quota_gb: h?.vram_quota_gb != null ? String(h.vram_quota_gb) : "",
     mps_vram_gb: h?.mps_vram_gb != null ? String(h.mps_vram_gb) : "",
     allow_shared_gpu: !!h?.allow_shared_gpu,
   };
@@ -822,7 +826,17 @@ async function extLoad(id) {
     if (!h) { st.err = `找不到外部主机 ${id}（或无权访问）`; st.loading = false; return render(false); }
     st.form = extDefaultForm(h);
     st.fp = h.ssh_key_fp || null;
-    if (h.ssh && h.ssh_key_mode === "managed") {
+    st.agentRT = h.agent || null;
+    if (h.transport === "agent") {
+      const tr = await postJSON(`api/hosts/external/${encodeURIComponent(id)}/token`, {rotate: false});
+      const tj = await tr.json().catch(() => ({}));
+      if (EXT === st && st.visit === visit && tr.ok) {
+        st.agentInfo = tj.token_info || null;
+        st.agentGuide = tj.agent_guide || null;
+        if (tj.agent) st.agentRT = tj.agent;
+        if (tj.agent_token) st.agentTok = tj.agent_token;
+      }
+    } else if (h.ssh && h.ssh_key_mode === "managed") {
       const kr = await postJSON(`api/hosts/external/${encodeURIComponent(id)}/key`, {rotate: false});
       const kj = await kr.json().catch(() => ({}));
       if (EXT === st && st.visit === visit && kr.ok) st.key = {pubkey: kj.pubkey, fingerprint: kj.fingerprint, auth_cmd: kj.auth_cmd};
@@ -835,21 +849,28 @@ function extInput(el, ev) {
   const k = el.dataset.extf;
   if (k === "forceDel") { EXT.forceDel = !!el.checked; return render(false); }
   EXT.form[k] = el.type === "checkbox" ? !!el.checked : el.value;
-  if (ev === "change" && (k === "ssh_key" || k === "platform_kind" || k === "allow_shared_gpu" || k === "data_root")) render(false);
+  if (ev === "change" && (k === "ssh_key" || k === "platform_kind" || k === "transport" || k === "allow_shared_gpu" || k === "data_root")) render(false);
 }
 async function extAct(act, d = {}) {
   if (!EXT || EXT.busy) return;
   const st = EXT, visit = st.visit, f = st.form;
   if (act === "delask") { popToggle("ext-del", st.id); st.err = null; return render(false); }
   if (act === "save") {
+    const isAg = f.transport === "agent";
     const body = {
       ...(st.isNew ? {id: (f.id || "").trim()} : {}),
       label: (f.label || "").trim() || (f.id || "").trim(),
-      ssh: (f.ssh || "").trim(),
-      port: f.port ? Number(f.port) : 22,
-      platform_kind: f.platform_kind || "other",
-      ssh_key: ME?.admin ? (f.ssh_key || "managed") : "managed",
-      ...(ME?.admin ? {owner: (f.owner || "").trim()} : {}),
+      transport: isAg ? "agent" : "ssh",
+      ...(isAg ? {} : {
+        ssh: (f.ssh || "").trim(),
+        port: f.port ? Number(f.port) : 22,
+        ssh_key: ME?.admin ? (f.ssh_key || "managed") : "managed",
+      }),
+      platform_kind: f.platform_kind || (isAg ? "none" : "other"),
+      ...(ME?.admin ? {
+        owner: (f.owner || "").trim(),
+        ...((f.users || "").trim() ? {users: (f.users || "").trim()} : (isAg && !(f.owner || "").trim() ? {users: []} : {})),
+      } : {}),
       lease_until: (f.lease_until || "").trim() || null,
       data_root: (f.data_root || "").trim() || "~/.local/share/labmon/work",
       python: (f.python || "").trim() || "python3",
@@ -857,11 +878,13 @@ async function extAct(act, d = {}) {
       disk_stop_gb: f.disk_stop_gb === "" ? null : Number(f.disk_stop_gb),
       disk_quota_gb: f.disk_quota_gb === "" ? null : Number(f.disk_quota_gb),
       cpu_quota: f.cpu_quota === "" ? null : Number(f.cpu_quota),
+      mem_quota_gb: f.mem_quota_gb === "" ? null : Number(f.mem_quota_gb),
+      vram_quota_gb: f.vram_quota_gb === "" ? null : Number(f.vram_quota_gb),
       mps_vram_gb: f.mps_vram_gb === "" ? null : Number(f.mps_vram_gb),
       allow_shared_gpu: !!f.allow_shared_gpu,
     };
     if (st.isNew && !body.id) { st.err = "请填写主机 id（小写字母、数字、- 或 _）"; return render(false); }
-    if (!ME?.admin && !body.ssh) { st.err = "请填写 SSH 地址（如 user@203.0.113.10）"; return render(false); }
+    if (!isAg && !ME?.admin && !body.ssh) { st.err = "请填写 SSH 地址（如 user@203.0.113.10），或切换为出站 Agent 模式"; return render(false); }
     st.busy = true; st.err = st.msg = null; render(false);
     try {
       const url = st.isNew ? "api/hosts/external" : `api/hosts/external/${encodeURIComponent(st.id)}`;
@@ -872,6 +895,10 @@ async function extAct(act, d = {}) {
       st.isNew = false; st.id = j.host?.id || st.id;
       if (j.host) st.form = extDefaultForm({...j.host, ssh_key_mode: j.host.ssh_key});
       if (j.pubkey) st.key = {pubkey: j.pubkey, fingerprint: j.fingerprint, auth_cmd: j.auth_cmd};
+      if (j.agent_token) st.agentTok = j.agent_token;
+      if (j.agent_token_info) st.agentInfo = j.agent_token_info;
+      if (j.agent_guide) st.agentGuide = j.agent_guide;
+      if (j.host?.agent) st.agentRT = j.host.agent;
       st.msg = j.msg || "已保存";
       if (ME?.admin) collectNow(true); else poll();
     } catch (e) { if (EXT === st && st.visit === visit) st.err = e.message || String(e); }
@@ -903,6 +930,22 @@ async function extAct(act, d = {}) {
     if (EXT === st && st.visit === visit) { st.busy = false; render(false); }
     return;
   }
+  if (act === "rotate_token" && !st.isNew) {
+    st.busy = true; st.err = st.msg = null; render(false);
+    try {
+      const r = await postJSON(`api/hosts/external/${encodeURIComponent(st.id)}/token`, {rotate: true});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      if (EXT === st && st.visit === visit) {
+        st.agentTok = j.agent_token || null;
+        st.agentInfo = j.token_info || null;
+        st.agentGuide = j.agent_guide || null;
+        st.msg = j.msg || "已轮换 Agent 令牌";
+      }
+    } catch (e) { if (EXT === st && st.visit === visit) st.err = e.message || String(e); }
+    if (EXT === st && st.visit === visit) { st.busy = false; render(false); }
+    return;
+  }
   if (act === "delgo" && !st.isNew) {
     st.busy = true; st.err = null; render(false);
     try {
@@ -922,40 +965,68 @@ function extHostDrawer(id) {
   if (!EXT || (isNew ? !EXT.isNew && EXT.origNew !== true : EXT.id !== id)) {
     const snapH = !isNew ? (D.hosts || []).find(x => x.id === id) : null;
     EXT = {id, isNew, origNew: isNew, visit: Date.now(), loading: false, busy: false, testing: false,
-      form: extDefaultForm(snapH), key: null, test: null, msg: null, err: null, forceDel: false, advOpen: false};
+      form: extDefaultForm(snapH), key: null, agentTok: null, agentInfo: null, agentGuide: null, agentRT: null,
+      test: null, msg: null, err: null, forceDel: false, advOpen: false};
     if (!isNew && LIVE) extLoad(id);
   }
-  const st = EXT, f = st.form, dis = st.busy || st.loading ? "disabled" : "";
+  const st = EXT, f = st.form, isAg = f.transport === "agent", dis = st.busy || st.loading ? "disabled" : "";
   const can = LIVE && ME && (ME.admin ? canOps() : ME.write);
   const inp = (k, label, ph = "", extra = "", cls = "") => `<label${cls ? ` class="${cls}"` : ""}>${label}<input class="ain" data-extf="${k}" value="${esc(f[k] ?? "")}" placeholder="${esc(ph)}" autocomplete="off" ${extra} ${dis}></label>`;
-  const keyCard = st.key ? `<div class="secret" role="status">
+  const agentCard = isAg ? (st.agentTok || st.agentInfo ? `<div class="secret" role="status">
+      <div class="row wrap"><b>出站 HTTPS Agent 令牌（免入站 SSH）</b>
+        <span class="sm mut">${st.agentRT?.online ? "当前在线" : st.agentInfo?.prefix ? `前缀 ${esc(st.agentInfo.prefix)}…` : "等待首次连接"}</span><span class="sp"></span>
+        ${st.agentTok ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentTok)}">复制令牌</button>` : ""}
+        ${st.agentGuide?.install_cmd ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.install_cmd)}">复制常驻安装命令</button>` : ""}
+        ${can && !st.isNew ? `<button class="btn mini-btn" type="button" data-ext="rotate_token" ${dis}>轮换令牌</button>` : ""}</div>
+      ${st.agentTok
+        ? `<div class="sm mut" style="margin:4px 0">一次性主机令牌原文（仅显示这一次，看板只存哈希，仅绑定此主机且绝不开放任意 shell）：</div>
+           <code class="v" style="word-break:break-all">${esc(st.agentTok)}</code>`
+        : `<div class="sm mut" style="margin:4px 0">看板只存令牌哈希不保留明文；如需在目标机重新配置请点右上角「轮换令牌」。</div>`}
+      ${st.agentGuide?.install_cmd ? `<div class="sm mut" style="margin:6px 0 4px">在目标机（macOS / Linux）先下载 <code>/api/client/agent.py</code> 到 <code>~/.local/share/labmon/labmon_agent.py</code>，再执行：</div>
+        <code class="v" style="word-break:break-all">${esc(st.agentGuide.install_cmd)}</code>` : ""}
+    </div>`
+    : `<div class="sm mut" style="margin-top:8px">保存后将自动颁发绑定此主机的受限 Agent 令牌与 macOS/Linux 常驻启动命令（无需开放入站 SSH，仅接受白名单队列与 worker 控制动作）。</div>`) : "";
+  const keyCard = isAg ? agentCard : (st.key ? `<div class="secret" role="status">
       <div class="row wrap"><b>看板专用公钥（零私钥上传）</b><span class="sm mut">${esc(st.key.fingerprint || "")}</span><span class="sp"></span>
         <button class="btn mini-btn" type="button" data-copy="${esc(st.key.pubkey)}">复制公钥</button>
         <button class="btn mini-btn" type="button" data-copy="${esc(st.key.auth_cmd)}">复制授权命令</button>
         ${can ? `<button class="btn mini-btn" type="button" data-ext="rotate" ${dis}>轮换密钥</button>` : ""}</div>
       <div class="sm mut" style="margin:4px 0">将下面命令粘贴到目标机执行一次，授权看板公钥登录（私钥仅留看板本机隔离目录，绝不索要个人私钥）：</div>
       <code class="v" style="word-break:break-all">${esc(st.key.auth_cmd)}</code></div>`
-    : `<div class="sm mut" style="margin-top:8px">${f.ssh_key === "system" ? "使用看板宿主机的默认 SSH 密钥（仅管理员可用）。" : "保存后将自动为这台主机生成专属 Ed25519 公钥与一行 authorized_keys 授权命令（零私钥上传）。"}</div>`;
+    : `<div class="sm mut" style="margin-top:8px">${f.ssh_key === "system" ? "使用看板宿主机的默认 SSH 密钥（仅管理员可用）。" : "保存后将自动为这台主机生成专属 Ed25519 公钥与一行 authorized_keys 授权命令（零私钥上传）。"}</div>`);
   const testRes = st.test ? (st.test.ok
     ? `<div class="rn-state">${esc(st.test.msg || "连通正常")}</div>`
     : `<div class="rn-err">${esc(st.test.error || "连通失败")}${st.test.hint ? `<div class="sm mut" style="margin-top:4px">建议：${esc(st.test.hint)}</div>` : ""}</div>`) : "";
   const mainForm = `<div class="aform ext-grid">
-      ${inp("id", "主机 ID", "ext-4090", st.isNew ? "" : "readonly")}
-      ${inp("label", "显示名称", "外租 4090 / WSL2-本机")}
+      <div class="field ext-span"><span>接入方式</span><div class="seg form-seg" role="radiogroup" aria-label="接入方式">
+        <button type="button" role="radio" aria-checked="${!isAg}" class="${!isAg ? "on" : ""}" data-extseg="transport" data-val="ssh" ${dis}>入站 SSH</button>
+        <button type="button" role="radio" aria-checked="${isAg}" class="${isAg ? "on" : ""}" data-extseg="transport" data-val="agent" ${dis}>出站 Agent（免开 SSH）</button>
+      </div><div class="sm mut">${isAg ? "目标机主动经 HTTPS 连看板，适合个人电脑与 NAT 后/免开 sshd 的固定服务器" : "看板经专用 Ed25519 公钥连目标机（零私钥上传）"}</div></div>
+      ${inp("id", "主机 ID", isAg ? "mac-studio" : "ext-4090", st.isNew ? "" : "readonly")}
+      ${inp("label", "显示名称", isAg ? "MacBook / 实验室固定机" : "外租 4090 / WSL2-本机")}
       <div class="field ext-span"><span>平台类型</span><div class="seg form-seg" role="radiogroup" aria-label="平台类型">
         <button type="button" role="radio" aria-checked="${f.platform_kind === "other"}" class="${f.platform_kind === "other" ? "on" : ""}" data-extseg="platform_kind" data-val="other" ${dis}>外租平台</button>
         <button type="button" role="radio" aria-checked="${f.platform_kind === "none"}" class="${f.platform_kind === "none" ? "on" : ""}" data-extseg="platform_kind" data-val="none" ${dis}>自有机器</button>
-      </div><div class="sm mut">${f.platform_kind === "other" ? "只做租期提醒，不做平台操作" : "WSL2 / 个人主机 / 本机 Mac"}</div></div>
+      </div><div class="sm mut">${f.platform_kind === "other" ? "只做租期提醒，不做平台操作" : "个人电脑（Mac/Windows/Linux）或实验室固定独立服务器"}</div></div>
       ${f.platform_kind === "other" ? inp("lease_until", "租期到期（可选）", "2026-12-01 18:00") : ""}
-      ${ME?.admin ? inp("owner", "归属账号（留空归管理员）", "如 alice", "", f.platform_kind === "other" ? "" : "ext-span")
+      ${ME?.admin ? inp("owner", "归属账号（留空为公共/管理员）", "如 alice", "", f.platform_kind === "other" ? "" : "ext-span")
         : `<div class="sm mut ext-span">归属：<b>${esc(ME?.name || "本人")}</b>（私有，仅本人可见，最多 3 台）</div>`}
-      ${inp("ssh", ME?.admin ? "SSH 地址（留空为看板本机）" : "SSH 地址（user@host）", "ubuntu@203.0.113.10")}
+      ${ME?.admin && isAg ? inp("users", "授权使用账号（公共固定机，逗号分隔）", "如 alice, bob（留空按归属或人员页分配）", "", "ext-span") : ""}
+      ${isAg ? "" : `${inp("ssh", ME?.admin ? "SSH 地址（留空为看板本机）" : "SSH 地址（user@host）", "ubuntu@203.0.113.10")}
       ${inp("port", "SSH 端口", "22", 'type="number" min="1" max="65535"')}
       ${ME?.admin ? `<div class="field ext-span"><span>SSH 密钥</span><div class="seg form-seg" role="radiogroup" aria-label="SSH 密钥">
         <button type="button" role="radio" aria-checked="${f.ssh_key !== "system"}" class="${f.ssh_key !== "system" ? "on" : ""}" data-extseg="ssh_key" data-val="managed" ${dis}>看板专用</button>
         <button type="button" role="radio" aria-checked="${f.ssh_key === "system"}" class="${f.ssh_key === "system" ? "on" : ""}" data-extseg="ssh_key" data-val="system" ${dis}>宿主机默认</button>
-      </div></div>` : ""}
+      </div></div>` : ""}`}
     </div>${keyCard}`;
+  const quotaSec = dSec("资源上限（防卡顿）", `<div class="sm mut" style="margin-bottom:8px">设置该主机允许 labmon 使用的资源上限，避免实验抢占个人电脑日常交互（修改后无需重启 worker 自动生效；macOS 默认保留 2 核，外部占卡默认暂停放行）。</div>
+    <div class="aform ext-grid">
+      ${inp("cpu_quota", "CPU 核数上限", "留空自动（Mac 留 2 核）", 'type="number" min="1"')}
+      ${inp("mem_quota_gb", "内存上限（GiB）", "留空按宿主机自动", 'type="number" min="1"')}
+      ${inp("vram_quota_gb", "单卡显存上限（GiB）", "留空按卡满额", 'type="number" min="1"')}
+      ${inp("mps_vram_gb", "MPS 显存上限（GiB）", "仅 Apple Silicon 用", 'type="number" min="1"')}
+      <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_shared_gpu" ${f.allow_shared_gpu ? "checked" : ""} ${dis}> 外部（如宿主机桌面/游戏）占卡时允许按剩余显存共享放行（默认整卡暂停，个人电脑与 WSL2 建议关闭）</label>
+    </div>`);
   const hasWslWarn = /^\/mnt\/[a-zA-Z](?:\/|$)/.test((f.data_root || "").trim());
   const wslMntWarn = hasWslWarn
     ? `<div class="sm ext-span" style="color:var(--warn)">⚠ 路径指向 Windows 盘（WSL2 9p 挂载），大量小文件、日志与检查点读写极慢；WSL2 下建议改到 Linux ext4 盘（如 ~/.local/share/labmon/work）</div>` : "";
@@ -964,12 +1035,9 @@ function extHostDrawer(id) {
     || (f.data_root || "~/.local/share/labmon/work").trim() !== "~/.local/share/labmon/work"
     || String(f.disk_warn_gb ?? "20") !== "20"
     || String(f.disk_stop_gb ?? "10") !== "10"
-    || String(f.disk_quota_gb ?? "").trim() !== ""
-    || String(f.cpu_quota ?? "").trim() !== ""
-    || String(f.mps_vram_gb ?? "").trim() !== ""
-    || !!f.allow_shared_gpu;
+    || String(f.disk_quota_gb ?? "").trim() !== "";
   const adv = `<details class="dfold" data-extadv${st.advOpen || advDirty ? " open" : ""}>
-      <summary>高级选项（工作目录、Python、磁盘水位与资源配额）</summary>
+      <summary>高级选项（工作目录、Python 与磁盘水位）</summary>
       <div class="aform ext-grid" style="margin-top:8px">
         ${inp("data_root", "工作目录", "~/.local/share/labmon/work", "", "ext-span")}
         ${wslMntWarn}
@@ -977,26 +1045,25 @@ function extHostDrawer(id) {
         ${inp("disk_quota_gb", "工作区配额（GiB）", "留空不限", 'type="number" min="1"')}
         ${inp("disk_warn_gb", "磁盘预警线（GiB）", "20", 'type="number" min="0"')}
         ${inp("disk_stop_gb", "磁盘停止线（GiB）", "10", 'type="number" min="0"')}
-        ${inp("cpu_quota", "CPU 配额（核）", "留空自动检测", 'type="number" min="1"')}
-        ${inp("mps_vram_gb", "MPS 显存上限（GiB）", "仅 Mac 用", 'type="number" min="1"')}
-        <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_shared_gpu" ${f.allow_shared_gpu ? "checked" : ""} ${dis}> 外部（如宿主机）占卡时允许按剩余显存共享放行（默认整卡暂停，WSL2 建议关闭）</label>
       </div></details>`;
   const delOpen = popIs("ext-del", st.id);
+  const delHint = isAg ? "将从主机清单移除并同步吊销 Agent 主机令牌、清理服务端状态。" : "将从主机清单移除并同步销毁看板专用私钥、断开 SSH 长连接。";
   const delPop = !st.isNew && can ? popConfirm(
     `<button class="btn danger" type="button" data-ext="delask" ${dis}>删除外部主机</button>`,
     delOpen,
-    !delOpen ? "" : `<b>确认删除外部主机 ${esc(st.id)}？</b><div class="sm mut">将从主机清单移除并同步销毁看板专用私钥、断开 SSH 长连接。</div>
+    !delOpen ? "" : `<b>确认删除外部主机 ${esc(st.id)}？</b><div class="sm mut">${delHint}</div>
       <label class="sm pop-ck"><input type="checkbox" data-extf="forceDel" ${st.forceDel ? "checked" : ""}> 强制删除（即使仍有排队或在跑任务）</label>${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}`,
     `<button class="btn pri dz" type="button" data-ext="delgo" ${dis}>确认删除</button>`, true) : "";
-  const dangerSec = delPop ? `<section class="card dz"><div class="dz-r"><div><b>删除外部主机</b><div class="sm mut">从主机清单移除、销毁看板专用私钥并断开 SSH 长连接。</div></div><span class="pop-l">${delPop}</span></div></section>` : "";
+  const dangerSec = delPop ? `<section class="card dz"><div class="dz-r"><div><b>删除外部主机</b><div class="sm mut">${delHint}</div></div><span class="pop-l">${delPop}</span></div></section>` : "";
+  const saveTxt = st.busy ? "保存中…" : st.isNew ? (isAg ? "保存并生成 Agent 令牌" : "保存并生成公钥") : "保存修改";
   const foot = can ? `<footer class="dft"><div class="rn">
-      <button class="btn pri" type="button" data-ext="save" ${dis}>${st.busy ? "保存中…" : st.isNew ? "保存并生成公钥" : "保存修改"}</button>
+      <button class="btn pri" type="button" data-ext="save" ${dis}>${saveTxt}</button>
       ${!st.isNew ? `<button class="btn" type="button" data-ext="test" ${st.testing || st.busy ? "disabled" : ""}>${st.testing ? "测试中…" : "测试连通"}</button>` : ""}
       <button class="btn" type="button" data-dclose ${dis}>关闭</button></div></footer>` : `<footer class="dft">${opsNote()}</footer>`;
   return dHead(`<span class="fav">${icon("server")}</span>`, st.isNew ? "添加外部主机" : `外部主机 · ${esc(st.id)}`,
-      "独立工作盘 · 零私钥上传 · 绝不碰平台操作")
+      isAg ? "独立工作盘 · 出站 HTTPS Agent · 免入站 SSH" : "独立工作盘 · 零私钥上传 · 绝不碰平台操作")
     + `<div class="db">${st.loading ? `<div class="empty">正在读取配置…</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}
-      ${dSec("基本信息与连接", mainForm)}<section class="card">${adv}</section>${dangerSec}</div>${foot}`;
+      ${dSec("基本信息与连接", mainForm)}${quotaSec}<section class="card">${adv}</section>${dangerSec}</div>${foot}`;
 }
 function mePage(tab) {
   if (!LIVE || !ME) return `<div class="card"><div class="empty">账号要经看板服务（labmon serve）打开才看得到。</div></div>`;

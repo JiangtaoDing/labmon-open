@@ -20,6 +20,7 @@ import shlex
 import socket
 import subprocess
 
+from . import agent as AG
 from . import fleet as F
 from . import lan
 from . import lease as LS
@@ -27,9 +28,9 @@ from . import platform as PF
 from . import users as U
 from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
-    STANDALONE_DATA_ROOT, ConfigError, add_host, edit_host, fmt_time,
-    host_defaults, host_platform, host_ssh_key, parse_time, remove_host,
-    server as server_conf, shell_path, user_hosts,
+    STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, add_host, edit_host, fmt_time,
+    host_defaults, host_platform, host_ssh_key, host_transport, is_agent, parse_time,
+    remove_host, server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
 from .worker.pure import is_wsl_mnt, wsl_mnt_warn
@@ -116,6 +117,8 @@ def _existing_endpoints(exclude_id: str | None = None) -> set[tuple[str, int]]:
     for h in user_hosts():
         hid = str(h.get("id") or "")
         if exclude_id is not None and hid == exclude_id:
+            continue
+        if is_agent(h):
             continue
         raw_ssh = str(h.get("ssh") or "").strip()
         if raw_ssh:
@@ -239,9 +242,17 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
         if not HOST_ID_RE.fullmatch(hid) or hid in RESERVED_IDS:
             raise U.Denied(400, "主机 id 要由小写字母、数字、- 或 _ 组成（1–32 位，字母或数字开头，不能用保留词）")
 
-    ssh_in = data["ssh"] if "ssh" in data else (existing.get("ssh") if existing else "")
-    port_in = data["port"] if "port" in data else (existing.get("port", 22) if existing else 22)
-    ssh, port = validate_target(ssh_in, port_in, is_admin=is_admin, exclude_id=hid if existing else None)
+    tr_in = data.get("transport") if "transport" in data else (host_transport(existing) if existing else "ssh")
+    tr = str(tr_in or "ssh").strip().lower()
+    if tr not in TRANSPORT_MODES:
+        raise U.Denied(400, f"transport 只能选 {' / '.join(TRANSPORT_MODES)}，写的是 {tr_in!r}")
+
+    if tr == "agent":
+        ssh, port = "", 22
+    else:
+        ssh_in = data["ssh"] if "ssh" in data else (existing.get("ssh") if existing else "")
+        port_in = data["port"] if "port" in data else (existing.get("port", 22) if existing else 22)
+        ssh, port = validate_target(ssh_in, port_in, is_admin=is_admin, exclude_id=hid if existing else None)
 
     pk_in = data.get("platform_kind") if "platform_kind" in data else (host_platform(existing) if existing else None)
     if pk_in is None or pk_in == "":
@@ -258,25 +269,29 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
             raise U.Denied(403 if not is_admin else 400, "独立外部主机目前只支持 private（私有）模式")
     sh = "private"
 
-    key_in = data.get("ssh_key") if "ssh_key" in data else data.get("key_mode")
-    if key_in == "generate":
-        key_in = "managed"
-    if not ssh:
-        ssh_key = "system"
-    elif key_in is None or key_in == "":
-        ssh_key = host_ssh_key(existing) if existing and existing.get("ssh") else "managed"
+    if tr == "agent":
+        ssh_key = None
     else:
-        ssh_key = str(key_in).strip().lower()
-        if ssh_key not in ("managed", "system"):
-            raise U.Denied(400, f"ssh_key 只能是 managed（看板专用密钥）或 system（宿主机默认密钥），写的是 {key_in!r}")
+        key_in = data.get("ssh_key") if "ssh_key" in data else data.get("key_mode")
+        if key_in == "generate":
+            key_in = "managed"
+        if not ssh:
+            ssh_key = "system"
+        elif key_in is None or key_in == "":
+            ssh_key = host_ssh_key(existing) if existing and existing.get("ssh") else "managed"
+        else:
+            ssh_key = str(key_in).strip().lower()
+            if ssh_key not in ("managed", "system"):
+                raise U.Denied(400, f"ssh_key 只能是 managed（看板专用密钥）或 system（宿主机默认密钥），写的是 {key_in!r}")
     # 确定最终字段后统一执行普通用户权限边界校验（覆盖继承自已有配置的值，防止省略 ssh_key 继承 system 绕过）
     if not is_admin:
-        if not ssh:
-            raise U.Denied(403, "普通用户只能添加远端 SSH 外部主机，不能将 ssh 留空")
+        if tr != "agent":
+            if not ssh:
+                raise U.Denied(403, "普通用户只能添加远端 SSH 或出站 Agent 外部主机，不能将 ssh 留空")
+            if ssh_key != "managed":
+                raise U.Denied(403, "普通用户只能使用看板生成的专用密钥（managed），不能修改使用宿主机默认密钥（system）的主机")
         if sh != "private":
             raise U.Denied(403, "普通用户外部主机强制为私有模式（private）")
-        if ssh_key != "managed":
-            raise U.Denied(403, "普通用户只能使用看板生成的专用密钥（managed），不能修改使用宿主机默认密钥（system）的主机")
 
     if not is_admin:
         owner = who.name
@@ -297,14 +312,27 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
             raw_u = data.get("users")
             if raw_u is None:
                 users = [owner] if owner else None
-            elif isinstance(raw_u, list):
+            elif isinstance(raw_u, str):
+                items = [x.strip() for x in raw_u.replace("，", ",").split(",") if x.strip()]
                 users = []
-                for x in raw_u:
-                    acc = U.account(str(x))
+                for x in items:
+                    acc = U.account(x)
                     if not acc:
                         raise U.Denied(400, f"users 里的账号 {x} 不存在")
                     if acc["name"] not in users:
                         users.append(acc["name"])
+                if not users:
+                    users = [owner] if owner else None
+            elif isinstance(raw_u, list):
+                users = []
+                for x in raw_u:
+                    acc = U.account(str(x).strip())
+                    if not acc:
+                        raise U.Denied(400, f"users 里的账号 {x} 不存在")
+                    if acc["name"] not in users:
+                        users.append(acc["name"])
+                if not users:
+                    users = [owner] if owner else None
             else:
                 raise U.Denied(400, "users 要是账号名列表")
         elif existing:
@@ -329,6 +357,8 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
     stop_gb = _norm_num(data, "disk_stop_gb", "磁盘停止线", lo=0, hi=100000, allow_zero=True) if "disk_stop_gb" in data else (existing.get("disk_stop_gb") if existing else None)
     quota_gb = _norm_num(data, "disk_quota_gb", "磁盘软配额", lo=0, hi=100000) if "disk_quota_gb" in data else (existing.get("disk_quota_gb") if existing else None)
     cpu_quota = _norm_num(data, "cpu_quota", "CPU 核数配额", lo=0, hi=4096) if "cpu_quota" in data else (existing.get("cpu_quota") if existing else None)
+    mem_quota_gb = _norm_num(data, "mem_quota_gb", "内存上限", lo=0, hi=65536) if "mem_quota_gb" in data else (existing.get("mem_quota_gb") if existing else None)
+    vram_quota_gb = _norm_num(data, "vram_quota_gb", "单卡显存上限", lo=0, hi=4096) if "vram_quota_gb" in data else (existing.get("vram_quota_gb") if existing else None)
     mps_vram_gb = _norm_num(data, "mps_vram_gb", "Apple Silicon 显存上限", lo=0, hi=4096) if "mps_vram_gb" in data else (existing.get("mps_vram_gb") if existing else None)
     if "allow_shared_gpu" in data:
         raw_asg = data.get("allow_shared_gpu")
@@ -349,12 +379,13 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
     return {
         "id": hid,
         "label": label,
-        "ssh": ssh,
-        "port": port,
+        "transport": "agent" if tr == "agent" else None,
+        "ssh": ssh if tr != "agent" else None,
+        "port": port if tr != "agent" else None,
         "platform_kind": pk,
         "standalone": True,
         "share": sh,
-        "ssh_key": ssh_key if ssh else None,
+        "ssh_key": ssh_key if (tr != "agent" and ssh) else None,
         "owner": owner,
         "users": users or None,
         "data_root": data_root or STANDALONE_DATA_ROOT,
@@ -364,16 +395,19 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
         "disk_stop_gb": stop_gb,
         "disk_quota_gb": quota_gb,
         "cpu_quota": cpu_quota,
+        "mem_quota_gb": mem_quota_gb,
+        "vram_quota_gb": vram_quota_gb,
         "mps_vram_gb": mps_vram_gb,
         "allow_shared_gpu": True if allow_shared_gpu else None,
     }
 
 
 def _host_view(h: dict, key_info: dict | None = None) -> dict:
-    """对外返回的脱敏主机对象（绝不含私钥路径或私钥原文）。"""
+    """对外返回的脱敏主机对象（绝不含私钥路径、私钥原文或 Agent 令牌原文）。"""
     d = host_defaults(h)
+    tr = host_transport(d)
     info = key_info
-    if info is None and d.get("ssh") and host_ssh_key(d) == "managed":
+    if tr != "agent" and info is None and d.get("ssh") and host_ssh_key(d) == "managed":
         try:
             info = PF.ssh_key_info(d.get("owner"), d["id"])
         except PF.PlatformError:
@@ -381,12 +415,13 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
     out = {
         "id": d["id"],
         "label": d.get("label") or d["id"],
-        "ssh": d.get("ssh") or "",
+        "transport": tr,
+        "ssh": "" if tr == "agent" else (d.get("ssh") or ""),
         "port": d.get("port", 22),
         "platform_kind": d["platform_kind"],
         "standalone": True,
         "share": d["share"],
-        "ssh_key": d["ssh_key"],
+        "ssh_key": None if tr == "agent" else d["ssh_key"],
         "owner": d.get("owner"),
         "users": d.get("users") or [],
         "data_root": d["data_root"],
@@ -398,10 +433,14 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
         "disk_stop_gb": d.get("disk_stop_gb"),
         "disk_quota_gb": d.get("disk_quota_gb"),
         "cpu_quota": d.get("cpu_quota"),
+        "mem_quota_gb": d.get("mem_quota_gb"),
+        "vram_quota_gb": d.get("vram_quota_gb"),
         "mps_vram_gb": d.get("mps_vram_gb"),
         "allow_shared_gpu": bool(d.get("allow_shared_gpu")),
         "ssh_key_fp": info.get("fingerprint") if info else None,
     }
+    if tr == "agent":
+        out["agent"] = AG.host_runtime_view(d["id"])
     return out
 
 
@@ -410,8 +449,8 @@ def _user_ext_count(username: str) -> int:
     return sum(1 for h in user_hosts() if U.is_external_host(h) and (str(h.get("owner") or "").strip().lower() == low))
 
 
-def add_external(data: dict, who: U.Ident) -> dict:
-    """新增外部主机（过 lease.need 与 HOSTS_LOCK）；若用托管密钥自动生成专用 Ed25519 公钥。"""
+def add_external(data: dict, who: U.Ident, *, base_url: str | None = None) -> dict:
+    """新增外部主机（过 lease.need 与 HOSTS_LOCK）；SSH 托管模式生成专用 Ed25519 公钥，Agent 模式颁发绑定单台主机的受限令牌。"""
     LS.need()
     with HOSTS_LOCK:
         if who.role != "admin":
@@ -420,9 +459,12 @@ def add_external(data: dict, who: U.Ident) -> dict:
                 raise U.Denied(409, f"你名下已有 {n} 台外部主机（上限 {U.USER_EXT_HOSTS} 台）：删掉不用的再加")
         entry = _norm_fields(data, who)
         hid = entry["id"]
+        is_ag = entry.get("transport") == "agent"
         created_key = False
         key_info = None
-        if entry["ssh"] and entry["ssh_key"] == "managed":
+        agent_tok = None
+        agent_tok_info = None
+        if not is_ag and entry.get("ssh") and entry.get("ssh_key") == "managed":
             try:
                 had = PF.ssh_key_info(entry.get("owner"), hid) is not None
                 key_info = PF.ensure_ssh_key(entry.get("owner"), hid)
@@ -430,29 +472,43 @@ def add_external(data: dict, who: U.Ident) -> dict:
             except PF.PlatformError as e:
                 raise U.Denied(409, str(e)) from e
         try:
-            add_host(entry, f"{who.name} 添加了外部主机 {hid}（{entry['ssh'] or '本机'}:{entry['port']}）")
+            where = "出站 Agent" if is_ag else f"{entry.get('ssh') or '本机'}:{entry.get('port') or 22}"
+            add_host(entry, f"{who.name} 添加了外部主机 {hid}（{where}）")
         except ConfigError as e:
             if created_key:
                 PF.del_ssh_key(entry.get("owner"), hid)
             raise U.Denied(409, str(e)) from e
-    return {
+        if is_ag:
+            agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
+    out = {
         "host": _host_view(entry, key_info),
         "pubkey": key_info["pubkey"] if key_info else None,
         "fingerprint": key_info["fingerprint"] if key_info else None,
         "auth_cmd": key_info["auth_cmd"] if key_info else None,
-        "msg": f"已添加外部主机 {hid}" + ("；请复制授权命令到目标机执行后再点「测试连通」" if key_info else ""),
+        "msg": (
+            f"已添加出站 Agent 主机 {hid}；请保存一次性主机令牌并在目标机运行启动命令"
+            if is_ag else
+            f"已添加外部主机 {hid}" + ("；请复制授权命令到目标机执行后再点「测试连通」" if key_info else "")
+        ),
     }
+    if is_ag:
+        out["agent_token"] = agent_tok
+        out["agent_token_info"] = agent_tok_info
+        out["agent_guide"] = AG.start_guide(hid, token=agent_tok, base_url=base_url)
+    return out
 
 
-def edit_external(hid: str, data: dict, who: U.Ident) -> dict:
-    """修改外部主机配置；改 ssh/port 自动断开旧 ControlMaster 并清旧 known_hosts。"""
+def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = None) -> dict:
+    """修改外部主机配置；改 ssh/port 自动断开旧 ControlMaster 并清旧 known_hosts；切换 transport 同步处理 SSH 密钥与 Agent 令牌。"""
     LS.need()
     with HOSTS_LOCK:
         old = U.need_external_host(who, hid)
         new = _norm_fields(data, who, existing=old)
-        old_managed = bool(old.get("ssh")) and host_ssh_key(old) == "managed"
-        new_managed = bool(new.get("ssh")) and new.get("ssh_key") == "managed"
-        conn_changed = (old.get("ssh") or "") != (new.get("ssh") or "") or int(old.get("port") or 22) != int(new.get("port") or 22)
+        old_ag = is_agent(old)
+        new_ag = new.get("transport") == "agent"
+        old_managed = (not old_ag) and bool(old.get("ssh")) and host_ssh_key(old) == "managed"
+        new_managed = (not new_ag) and bool(new.get("ssh")) and new.get("ssh_key") == "managed"
+        conn_changed = (old_ag != new_ag) or (old.get("ssh") or "") != (new.get("ssh") or "") or int(old.get("port") or 22) != int(new.get("port") or 22)
         dir_changed = (old.get("data_root") or "") != (new.get("data_root") or "") or (old.get("worker_home") or "") != (new.get("worker_home") or "")
         owner_changed = (old.get("owner") or "") != (new.get("owner") or "")
         key_info = None
@@ -466,24 +522,38 @@ def edit_external(hid: str, data: dict, who: U.Ident) -> dict:
             edit_host(hid, updates, f"{who.name} 修改了外部主机 {hid} 的配置")
         except ConfigError as e:
             raise U.Denied(409, str(e)) from e
-        if conn_changed or dir_changed:
+        if conn_changed or dir_changed or owner_changed:
             from . import overview as OV
             OV.clear_sent(hid)
-        if conn_changed or owner_changed or (old_managed and not new_managed):
+        if (not old_ag) and (conn_changed or owner_changed or (old_managed and not new_managed)):
             lan.close_host_ssh(old, drop_known_hosts=conn_changed)
         if old_managed and (not new_managed or owner_changed):
             PF.del_ssh_key(old.get("owner"), hid)
-    return {
+        agent_tok = None
+        agent_tok_info = None
+        if old_ag and not new_ag:
+            AG.revoke_token(hid, who.name)
+            AG.clear_host(hid)
+        elif new_ag and (not old_ag or owner_changed or AG.token_info(hid) is None):
+            # 切入 Agent 或变更归属时立即吊销旧令牌并颁发新令牌，防止旧持有人继续访问新主人配置
+            agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
+    out = {
         "host": _host_view(new, key_info),
         "pubkey": key_info["pubkey"] if key_info else None,
         "fingerprint": key_info["fingerprint"] if key_info else None,
         "auth_cmd": key_info["auth_cmd"] if key_info else None,
-        "msg": f"已更新外部主机 {hid}",
+        "msg": f"已更新外部主机 {hid}" + ("（已自动颁发新 Agent 令牌，请复制保存）" if agent_tok else ""),
     }
+    if new_ag:
+        out["agent_token_info"] = agent_tok_info or AG.token_info(hid)
+        out["agent_guide"] = AG.start_guide(hid, token=agent_tok, base_url=base_url)
+        if agent_tok:
+            out["agent_token"] = agent_tok
+    return out
 
 
 def remove_external(hid: str, who: U.Ident, *, force: bool = False) -> dict:
-    """移除外部主机：核无在跑/排队任务（非 force 拒删）、从 hosts.toml 移除、断长连接、清独立 known_hosts、销毁专用私钥。"""
+    """移除外部主机：核无在跑/排队任务（非 force 拒删）、从 hosts.toml 移除、清 SSH 连接/密钥或吊销 Agent 令牌。"""
     LS.need()
     with HOSTS_LOCK:
         h = U.need_external_host(who, hid)
@@ -511,12 +581,23 @@ def remove_external(hid: str, who: U.Ident, *, force: bool = False) -> dict:
             raise U.Denied(409, str(e)) from e
         from . import overview as OV
         OV.clear_sent(hid)
-        lan.close_host_ssh(h, drop_known_hosts=True)
-        key_removed = PF.del_ssh_key(h.get("owner"), hid) if host_ssh_key(h) == "managed" else False
+        is_ag = is_agent(h)
+        key_removed = False
+        token_removed = False
+        if is_ag:
+            token_removed = AG.revoke_token(hid, who.name)
+            AG.clear_host(hid)
+        else:
+            lan.close_host_ssh(h, drop_known_hosts=True)
+            key_removed = PF.del_ssh_key(h.get("owner"), hid) if host_ssh_key(h) == "managed" else False
     return {
         "id": hid,
         "key_removed": key_removed,
-        "msg": f"已删除外部主机 {hid}" + ("（已同步销毁专用私钥并断开 SSH 连接）" if key_removed else ""),
+        "token_removed": token_removed,
+        "msg": f"已删除外部主机 {hid}" + (
+            "（已同步吊销 Agent 令牌并清理状态）" if token_removed else
+            "（已同步销毁专用私钥并断开 SSH 连接）" if key_removed else ""
+        ),
     }
 
 
@@ -524,6 +605,8 @@ def key_external(hid: str, who: U.Ident, *, rotate: bool = False) -> dict:
     """查看或轮换外部机专用 Ed25519 公钥（零私钥上传：只回显公钥、指纹与授权命令）。"""
     LS.need()
     h = U.need_external_host(who, hid)
+    if is_agent(h):
+        raise U.Denied(409, f"主机 {hid} 使用出站 Agent 通道，请使用令牌管理（/token）而非 SSH 公钥")
     if not h.get("ssh") or host_ssh_key(h) != "managed":
         raise U.Denied(409, f"主机 {hid} 当前不是托管专用密钥模式（ssh_key=managed），无需生成专用公钥")
     try:
@@ -542,14 +625,60 @@ def key_external(hid: str, who: U.Ident, *, rotate: bool = False) -> dict:
     }
 
 
-def test_external(hid: str, who: U.Ident) -> dict:
-    """单次测试外部机连通性、OS/GPU、Python 版本与 data_root 可写性（绝不重试）。"""
+def token_external(hid: str, who: U.Ident, *, rotate: bool = False, base_url: str | None = None) -> dict:
+    """查看或轮换出站 Agent 主机的专用受限令牌：非轮换只返回脱敏摘要与接入模板，绝不回显已落盘旧明文；轮换返回一次性新明文。"""
     LS.need()
     h = U.need_external_host(who, hid)
+    if not is_agent(h):
+        raise U.Denied(409, f"主机 {hid} 当前不是出站 Agent 模式（transport=agent），无需 Agent 令牌")
+    raw = None
+    if rotate or AG.token_info(hid) is None:
+        raw, info = AG.issue_token(hid, who.name, rotate=rotate)
+        rotated = True
+    else:
+        info = AG.token_info(hid)
+        rotated = False
+    out = {
+        "id": hid,
+        "rotated": rotated,
+        "token_info": info,
+        "agent": AG.host_runtime_view(hid),
+        "agent_guide": AG.start_guide(hid, token=raw, base_url=base_url),
+        "msg": f"已为 {hid} 轮换 Agent 令牌（旧令牌立即失效，请更新目标机配置）" if rotated else f"已读取 {hid} 的 Agent 令牌状态",
+    }
+    if raw is not None:
+        out["agent_token"] = raw
+    return out
+
+
+def _format_probe_result(hid: str, dr: str, info: dict) -> dict:
+    gpus = info.get("gpus") or []
+    os_name = "WSL2 (Linux)" if info.get("is_wsl") else f"{info.get('os', '?')} ({info.get('arch', '?')})"
+    dr_eff = info.get("data_root") or dr
+    warn = wsl_mnt_warn(dr_eff, hid) if info.get("is_wsl") and is_wsl_mnt(dr_eff) else None
+    msg = (f"连通正常：{os_name}，Python {info.get('py', '?')}，"
+           f"GPU：{('、'.join(gpus) if gpus else '无 / 未检测到')}，"
+           f"工作目录 {dr_eff} 可用 {info.get('free_gb')} GiB"
+           + ("" if info.get("writable", True) else "（警告：不可写！）")
+           + (f"\n提示：{warn}" if warn else ""))
+    return {"ok": bool(info.get("writable", True)), "id": hid, "info": info, "msg": msg,
+            **({"warn": warn} if warn else {}),
+            **({} if info.get("writable", True) else {"error": f"工作目录 {dr_eff} 不可写"})}
+
+
+def test_external(hid: str, who: U.Ident) -> dict:
+    """单次测试外部机连通性、OS/GPU、Python 版本与 data_root 可写性（SSH / Agent 统一实现，绝不重试）。"""
+    LS.need()
+    h = U.need_external_host(who, hid)
+    dr = h.get("data_root") or STANDALONE_DATA_ROOT
+    if is_agent(h):
+        res = AG.ping_host(h)
+        if not res.get("ok"):
+            return res
+        return _format_probe_result(hid, dr, res["info"])
     # 发起连接前再次做 SSRF/目标校验（防 DNS 重绑定）
     validate_target(h.get("ssh") or "", h.get("port", 22), is_admin=who.role == "admin", exclude_id=hid)
     py = h.get("python") or "python3"
-    dr = h.get("data_root") or STANDALONE_DATA_ROOT
     try:
         if not h.get("ssh"):
             r = subprocess.run([py, "-c", _TEST_PY, dr], capture_output=True, text=True, timeout=TEST_TIMEOUT_S)
@@ -573,15 +702,4 @@ def test_external(hid: str, who: U.Ident) -> dict:
         info = json.loads((r.stdout or "").strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {"ok": False, "id": hid, "error": f"探测返回无法解析：{(r.stdout or '')[:200]}", "hint": "检查远端 shell 启动脚本是否打印了额外输出"}
-    gpus = info.get("gpus") or []
-    os_name = "WSL2 (Linux)" if info.get("is_wsl") else f"{info.get('os', '?')} ({info.get('arch', '?')})"
-    dr_eff = info.get("data_root") or dr
-    warn = wsl_mnt_warn(dr_eff, hid) if info.get("is_wsl") and is_wsl_mnt(dr_eff) else None
-    msg = (f"连通正常：{os_name}，Python {info.get('py', '?')}，"
-           f"GPU：{('、'.join(gpus) if gpus else '无 / 未检测到')}，"
-           f"工作目录 {info.get('data_root')} 可用 {info.get('free_gb')} GiB"
-           + ("" if info.get("writable") else "（警告：不可写！）")
-           + (f"\n提示：{warn}" if warn else ""))
-    return {"ok": bool(info.get("writable", True)), "id": hid, "info": info, "msg": msg,
-            **({"warn": warn} if warn else {}),
-            **({} if info.get("writable", True) else {"error": f"工作目录 {info.get('data_root')} 不可写"})}
+    return _format_probe_result(hid, dr, info)

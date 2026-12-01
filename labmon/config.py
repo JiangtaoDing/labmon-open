@@ -31,6 +31,7 @@ POOL_LABEL = "算力池"
 PLATFORM_KINDS = ("scm", "other", "none")          # 主机平台分类：SCM 集群平台 / 外部平台租用 / 自有机器
 SHARE_MODES = ("pool", "borrow", "private")        # 主机共享分类：可入算力池 / 仅手动借用 / 仅自用
 SSH_KEY_MODES = ("managed", "system")              # 主机 SSH 密钥模式：看板托管专用密钥 / 宿主机默认密钥
+TRANSPORT_MODES = ("ssh", "agent")                 # 主机传输通道：入站 SSH / 出站 HTTPS Agent（免入站 SSH，#402）
 STANDALONE_DATA_ROOT = "~/.local/share/labmon/work"  # 独立主机缺省隔离工作根目录
 DISK_WARN_GB = 20                                  # 独立主机本地盘预警线（GiB）
 DISK_STOP_GB = 10                                  # 独立主机本地盘准入停止线（GiB，0 关闭）
@@ -126,10 +127,26 @@ def host_platform(h: dict | None) -> str:
     return "none"
 
 
+def host_transport(h: dict | None) -> str:
+    """主机的传输通道（唯一实现，#402）：ssh（入站 SSH，缺省）或 agent（出站 HTTPS Agent，免入站 SSH）。"""
+    h = h or {}
+    v = h.get("transport")
+    if v is None or v == "":
+        return "ssh"
+    if not isinstance(v, str) or v not in TRANSPORT_MODES:
+        raise ConfigError(f"主机 {h.get('id', '?')} 的 transport 只能写 {' / '.join(TRANSPORT_MODES)}，写的是 {v!r}")
+    return v
+
+
+def is_agent(h: dict | None) -> bool:
+    """主机是否经出站 HTTPS Agent 通道接入（唯一实现，#402）。"""
+    return host_transport(h) == "agent"
+
+
 def is_standalone(h: dict | None) -> bool:
     """这台主机是不是独立主机（不共享集群 worker_home，唯一实现）。
-    显式写了 standalone 时直接按它；未写时：声明了 shared 共享盘的不是独立机，否则显式标了 platform_kind=other|none、
-    写了外平台 lease_until（且无 SCM 字段）、归属 owner 或托管密钥 ssh_key=managed 的判为独立机；旧式集群配置缺省 False。"""
+    显式写了 standalone 时直接按它；未写时：声明了 shared 共享盘的不是独立机，否则显式标了 transport=agent、
+    platform_kind=other|none、写了外平台 lease_until（且无 SCM 字段）、归属 owner 或托管密钥 ssh_key=managed 的判为独立机；旧式集群配置缺省 False。"""
     if not h:
         return False
     if "standalone" in h and h["standalone"] is not None:
@@ -138,6 +155,8 @@ def is_standalone(h: dict | None) -> bool:
         return h["standalone"]
     if h.get("shared"):
         return False
+    if host_transport(h) == "agent":
+        return True
     pk_raw = h.get("platform_kind")
     if pk_raw is not None:
         return host_platform(h) != "scm"
@@ -187,10 +206,11 @@ def _check_num(hid: str, key: str, v, *, positive: bool = False) -> None:
 
 
 def host_defaults(h: dict) -> dict:
-    """一台主机的缺省值（项目配置的 [[hosts]] 与用户级主机清单共用）：端口、Python、分类与共享域、
+    """一台主机的缺省值（项目配置的 [[hosts]] 与用户级主机清单共用）：端口、Python、分类、传输通道与共享域、
     工作根目录（data_root：集群主机缺省 /data/labmon，独立主机缺省 ~/.local/share/labmon/work）、
     与其它主机共用的目录（shared）、worker 目录、本地临时目录（local_dir）、水位与名称。"""
     hid = str(h["id"])
+    tr = host_transport(h)
     pk = host_platform(h)
     standalone = is_standalone(h)
     sh = host_share(h)
@@ -199,7 +219,8 @@ def host_defaults(h: dict) -> dict:
     if raw_until is not None and raw_until != "":
         if parse_time(str(raw_until)) is None:
             raise ConfigError(f"主机 {hid} 的 lease_until「{raw_until}」认不出：写成 2026-12-01 18:00 这样")
-    for k, pos in (("disk_warn_gb", False), ("disk_stop_gb", False), ("disk_quota_gb", True), ("cpu_quota", True), ("mps_vram_gb", True)):
+    for k, pos in (("disk_warn_gb", False), ("disk_stop_gb", False), ("disk_quota_gb", True),
+                   ("cpu_quota", True), ("mem_quota_gb", True), ("vram_quota_gb", True), ("mps_vram_gb", True)):
         _check_num(hid, k, h.get(k), positive=pos)
     for k in ("allow_outside_root", "allow_shared_gpu"):
         if k in h and h[k] is not None and not isinstance(h[k], bool):
@@ -209,6 +230,7 @@ def host_defaults(h: dict) -> dict:
     default_root = STANDALONE_DATA_ROOT if standalone else "/data/labmon"
     h = {"port": 22, "python": "python3", "data_root": default_root, **h}
     h["id"] = hid
+    h["transport"] = tr
     h["platform_kind"] = pk
     h["standalone"] = standalone
     h["share"] = sh
@@ -631,7 +653,10 @@ def home_peers(hid: str, hosts: list[dict] | None = None) -> list[str]:
 
 
 def share_host(h: dict | None) -> bool:
-    """普通用户的清单由主机上的系统账号执行。看板本机和回环 SSH 只给管理员。"""
+    """普通用户的清单由主机上的系统账号执行。看板本机和回环 SSH 只给管理员；
+    出站 HTTPS Agent 主机（transport=agent，#402）走独立主机令牌与受限控制面，支持管理员经 users 分配公共固定机或普通用户绑定本人私有个人机。"""
+    if is_agent(h):
+        return True
     ssh = str((h or {}).get("ssh") or "").strip().rsplit("@", 1)[-1].lower().strip("[]").rstrip(".")
     return bool(ssh and not ssh.startswith("127.") and ssh not in {"localhost", "::1", "0.0.0.0", "::"})
 

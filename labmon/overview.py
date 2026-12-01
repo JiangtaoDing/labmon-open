@@ -21,10 +21,12 @@ import json
 import re
 import shlex
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
 
+from . import agent as AG
 from . import borrow as B
 from . import disk as DK
 from . import ephemeral as EP
@@ -41,7 +43,7 @@ from . import renew as R
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
@@ -188,6 +190,15 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     files, read = {}, set()                          # 主机 → (worker_home, 登记)；这一轮读到了的 home_key
     for hid, h in by.items():
         raw = got[hid][0] if h.get("regs") is not None else None
+        if isinstance(raw, dict):
+            if isinstance(raw.get("regs"), list):
+                files[hid] = (h["worker_home"], [
+                    {**{k: r.get(k) for k in REG_KEYS}, **_pool_mark(r), "added": r.get("added"),
+                     "added_t": r.get("added_t"), "key": r.get("key")}
+                    for r in raw["regs"] if isinstance(r, dict)
+                ])
+                read.add(home_key(h))
+            continue
         parts = raw.split(SEP + "\n") if raw else []
         if len(parts) > 7:
             files.update({k: (h["worker_home"], v) for k, v in _parse_regs(parts[7]).items()})
@@ -320,7 +331,28 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
             home = key[-1]
             raise ConfigError(f"worker 目录 {home} 没有在用主机代读，暂时无法确认任务和登记已收尾")
         targets[key] = h
-    _, readings = L.gather(targets, _project_worker_state, lambda key: bool(targets[key].get("ssh")))
+    ssh_targets = {k: v for k, v in targets.items() if not is_agent(v)}
+    agent_targets = {k: v for k, v in targets.items() if is_agent(v)}
+    readings = {}
+    if ssh_targets:
+        _, ssh_readings = L.gather(ssh_targets, _project_worker_state, lambda key: bool(ssh_targets[key].get("ssh")))
+        readings.update(ssh_readings)
+    for key, h in agent_targets.items():
+        data, err = AG.project_worker_state(h)
+        home = key[-1]
+        if err or not isinstance(data, dict):
+            raise ConfigError(f"未能核实 Agent 主机 {h['id']}（{home}）的任务和登记（{err or '读不到状态'}），请恢复连接后重试")
+        regs_list = data.get("regs") if isinstance(data.get("regs"), list) else []
+        if any(isinstance(q, dict) and q.get("project") == pid for q in regs_list):
+            raise ConfigError("项目仍有队列登记，请先移除登记")
+        ovrs = data.get("overrides") if isinstance(data.get("overrides"), list) else []
+        if any(isinstance(o, dict) and o.get("target") == pid and o.get("kind") in {"pause", "focus"}
+               and (not o.get("until") or o["until"] > time.time()) for o in ovrs):
+            raise ConfigError("项目仍有主机上的暂停或优先设置，请先撤销")
+        st_row = data.get("status")
+        if isinstance(st_row, dict):
+            if any(j.get("project") == pid for skey in states for j in st_row.get(skey, []) if isinstance(j, dict)):
+                raise ConfigError("worker 仍有本项目在跑或等待的任务，请先确认已收尾")
     for key, (raw, error) in readings.items():
         home = key[-1]
         try:
@@ -466,8 +498,9 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     target_pids = reg_pids or {p["id"] for p in projects}
     if allowed is not None:
         target_pids = target_pids & allowed
+    had_hist = (hid, "hist_shared.json") in _SENT or (is_agent(h) and AG.has_put_file(hid, "hist_shared.json"))
     if not target_pids:
-        return {"t": round(t), "rows": []} if (hid, "hist_shared.json") in _SENT else None
+        return {"t": round(t), "rows": []} if had_hist else None
     resets = [r for r in load_board_hist_resets(now=t) if r.get("project") in target_pids]
     cands = []
     for src_hid in usage_hosts():
@@ -512,7 +545,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
         if len(rows) >= HIST_SHARED_MAX:
             break
     rows.sort(key=lambda x: (x.get("t1") or 0, x.get("host") or "", x.get("name") or ""))
-    if not rows and not resets and (hid, "hist_shared.json") not in _SENT:
+    if not rows and not resets and not had_hist:
         return None
     payload = {"t": round(t), "rows": rows}
     if resets:
@@ -554,9 +587,13 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         for k in ("disk_warn_gb", "disk_stop_gb", "disk_quota_gb"):
             if h.get(k) is not None:
                 sh[k] = h[k]
-        # 独立主机或配置了 cpu_quota 时显式下发 cpu_quota（清空为 null 也能覆盖启动环境变量 LABMON_CPU_QUOTA）
+        # 独立主机或配置了 cpu_quota/mem_quota_gb/vram_quota_gb 时显式下发（清空为 null 也能覆盖启动环境变量）
         if standalone or h.get("cpu_quota") is not None:
             sh["cpu_quota"] = h.get("cpu_quota")
+        if standalone or h.get("mem_quota_gb") is not None:
+            sh["mem_quota_gb"] = h.get("mem_quota_gb")
+        if standalone or h.get("vram_quota_gb") is not None:
+            sh["vram_quota_gb"] = h.get("vram_quota_gb")
         # 独立主机或显式配置了 allow_shared_gpu / mps_vram_gb 时随 sched.json 下发（改配置免重启 worker 即时生效，#114）
         if standalone or "allow_shared_gpu" in h:
             sh["allow_shared_gpu"] = bool(h.get("allow_shared_gpu"))
@@ -571,13 +608,13 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     return prog, for_host
 
 
-def _host_entry(h: dict, raw: str | None, err: str | None, lan_off: bool, prev: dict | None, sd: Path, t: float) -> dict:
-    """一台主机这轮采到的：拆 fetch 读回的几段（状态、日志尾、用量尾、时钟、事件、stopped、共享盘索引；第 8 段别的主机目录里的登记由 _regs 拆），事件与用量存进本机记录。
+def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool, prev: dict | None, sd: Path, t: float) -> dict:
+    """一台主机这轮采到的：拆 fetch 读回的几段（或 Agent 同步的结构化字典），事件与用量存进本机记录。
     error 是连不上（进掉线判定）；status_error 是连上了但 status.json 读不出（半行、坏文件），页面另标，不算掉线；
     lan_off 是这轮没连（远程主机、本机不在内网），error 里是给页面看的那句话，状态沿用上一次采到的 prev。"""
     pk, standalone = host_platform(h), is_standalone(h)
     is_ma = bool(h.get("member_auto"))
-    e = {"id": h["id"], "label": h.get("label", h["id"]), "error": err, "status_error": None, "status": None, "log": [], "done": [],
+    e = {"id": h["id"], "label": h.get("label", h["id"]), "transport": host_transport(h), "error": err, "status_error": None, "status": None, "log": [], "done": [],
          "lan_off": lan_off, "auto": h.get("worker") == "auto", "member_auto": is_ma,
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
@@ -588,6 +625,21 @@ def _host_entry(h: dict, raw: str | None, err: str | None, lan_off: bool, prev: 
         e.update({k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "stopped", "series")})
     if raw is None:
         e["stopped_blocks"] = stopped_blocks_relaunch(e.get("stopped"), member_auto=is_ma)
+        return e
+    if isinstance(raw, dict):
+        e["status"] = raw.get("status") if isinstance(raw.get("status"), dict) else None
+        e["status_error"] = raw.get("status_error")
+        e["log"] = [l for l in (raw.get("log") or []) if isinstance(l, str) and l.strip()]
+        e["done"] = [r for r in (raw.get("usage") or []) if isinstance(r, dict)]
+        clk = raw.get("clock")
+        e["clock"] = int(clk) if isinstance(clk, int) and not isinstance(clk, bool) else None
+        if e["clock"]:
+            _CLOCK[h["id"]] = e["clock"] - round(t)
+        e["stopped"] = (raw.get("stopped") or "").strip() or None
+        e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], member_auto=is_ma)
+        _keep_log(sd, h["id"], [r for r in (raw.get("events") or []) if isinstance(r, dict)], t)
+        _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e["status"] or {}).get("info") or {}).get("gpus") or []})
+        e["done"] = e["done"][-60:]
         return e
     parts = raw.split(SEP + "\n")
     try:
@@ -782,17 +834,25 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
         pick["regs"] = [pick["id"]] if hk[0] == "host" else list(by)
         reg_pick[hk] = pick
     by_lease = {k: v for k, v in by.items() if k in lease_ids}
-    by_other = {k: v for k, v in by.items() if k not in lease_ids}
+    by_other_ssh = {k: v for k, v in by.items() if k not in lease_ids and not is_agent(v)}
+    by_other_agent = {k: v for k, v in by.items() if k not in lease_ids and is_agent(v)}
     lan, got = L.gather(by_lease, fetch, lambda k: bool(by_lease[k].get("ssh")), t) if by_lease else ({"ok": True, "since": None}, {})
     readings = {home: [lease_part(got[h["id"]][0]) for h in g] for home, g in homes.items()}
     if LS.decide(readings, list(homes), t) != "primary":   # 租约在别人手里（#163）：这一轮到此为止，先确认主租约再碰不参与仲裁的独立主机
         reset_sent()
         return None
-    if by_other:                                           # 已确认本轮持主租约后，再采集并向不参与仲裁的独立主机下发 put（#114）
-        lan2, got2 = L.gather(by_other, fetch, lambda k: bool(by_other[k].get("ssh")), t)
+    if by_other_ssh:                                       # 已确认本轮持主租约后，再采集并向不参与仲裁的独立 SSH 主机下发 put（#114）
+        lan2, got2 = L.gather(by_other_ssh, fetch, lambda k: bool(by_other_ssh[k].get("ssh")), t)
         got.update(got2)
         if not by_lease or (lan["ok"] and not lan2["ok"]):
             lan = lan2
+    for hid, h in by_other_agent.items():                  # 出站 HTTPS Agent 主机（#402）：不走入站 SSH，直接取同步状态并更新待下发 put
+        put_map = h.get("put")
+        got[hid] = AG.fetch_overview(h, put=put_map, t=t)
+        if isinstance(put_map, dict):
+            for pn, pv in put_map.items():
+                if _PUT_NAME_RE.fullmatch(str(pn)) and isinstance(pv, dict):
+                    _SENT[(hid, pn)] = _sig(pv)
     if lan["ok"]:                                          # 共享域首选登记代读节点本轮失联时，立即切换到同域本轮可达节点补读登记（#212）
         for hk, group in by_key.items():
             if hk[0] == "host":
@@ -812,7 +872,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
     prev = {} if lan["ok"] else {x["id"]: x for x in old.get("hosts", [])}
     hosts = []
     for h in by.values():
-        e = _host_entry(h, *got[h["id"]], not lan["ok"] and bool(h.get("ssh")), prev.get(h["id"]), sd, t)
+        e = _host_entry(h, *got[h["id"]], not lan["ok"] and bool(h.get("ssh")) and not is_agent(h), prev.get(h["id"]), sd, t)
         _annotate(e, h, projects, prog, colors, t)
         hosts.append(e)
     for p in projects:                                # 看板上的项目都有配色，还没跑过任务的也有（以前灰色，与“labmon 之外”分不开）
@@ -1074,25 +1134,30 @@ def relaunch(snap: dict, start=None) -> list[str]:
 
 LOG_KEEP_S = 30 * 86400
 LOG_SKIP = {"start", "grant", "done", "end", "failed"}   # 这几类项目快照里已有（任务起止），不重复存
+_KEEP_LOCK = threading.Lock()                            # Agent sync 线程与 overview 采集线程并发写 hostlog/usage 时的互斥锁
 
 
 def _keep_log(sd: Path, hid: str, events: list[dict], t: float) -> None:
-    """把 worker 事件（只取最近 100 条）续写进本机 hostlog/<主机>.jsonl，存 30 天：
+    """把 worker 事件续写进本机 hostlog/<主机>.jsonl，存 30 天：
     worker 重启只留 2000 行、换容器会丢，项目页时间线要靠这里解释空档（drain、等待原因、队列结束等）。"""
-    f = sd / "hostlog" / f"{hid}.jsonl"
-    old = f.read_text().splitlines() if f.exists() else []
-    seen = set(old[-400:])
-    new = [json.dumps(e, ensure_ascii=False, sort_keys=True) for e in events if e.get("kind") not in LOG_SKIP and e.get("t")]
-    new = [l for l in dict.fromkeys(new) if l not in seen]
-    if not new:
+    if not events:
         return
-    f.parent.mkdir(exist_ok=True)
-    if len(old) > 3000:                               # 偶尔整理一次：去掉 30 天前的；写到一半的坏行（服务被杀时）一并丢掉
-        keep = [l for l in old + new for r in parse_rows(l) if (r.get("t") or 0) >= t - LOG_KEEP_S]
-        write_atomic(f, "\n".join(keep) + "\n")
-    else:
-        with open(f, "a") as fh:
-            fh.write("\n".join(new) + "\n")
+    with _KEEP_LOCK:
+        f = sd / "hostlog" / f"{hid}.jsonl"
+        old = f.read_text().splitlines() if f.exists() else []
+        seen = set(old)
+        new = [json.dumps(e, ensure_ascii=False, sort_keys=True) for e in events
+               if e.get("kind") not in LOG_SKIP and (e.get("t") or 0) >= t - LOG_KEEP_S]
+        new = [l for l in dict.fromkeys(new) if l not in seen]
+        if not new:
+            return
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if len(old) > 3000:                               # 偶尔整理一次：去掉 30 天前的；写到一半的坏行（服务被杀时）一并丢掉
+            keep = [l for l in old + new for r in parse_rows(l) if (r.get("t") or 0) >= t - LOG_KEEP_S]
+            write_atomic(f, "\n".join(keep) + "\n")
+        else:
+            with open(f, "a") as fh:
+                fh.write("\n".join(new) + "\n")
 
 
 USAGE_KEEP_S = 30 * 86400
@@ -1100,27 +1165,31 @@ USAGE_KEEP_S = 30 * 86400
 
 def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> None:
     """worker 的用量记录（任务结束时一行）续写进本机 usage/<主机>.jsonl，存 30 天，只留时间线与调度卡要的几项：
-    worker 那边的 usage.jsonl 每次只取最后 60 行，时间线画已跑的占用要更长的。按 开始|任务|目录|清单 去重（同目录的两条清单可以有同名任务）。起止 s、t 是 epoch 秒（worker 行的 t0、t1）。
+    SSH 每次取最后 60 行，Agent 同步返回 200 前即直落本文件；去重集合覆盖完整已落盘 30 天文件，绝不丢失也不重复追加。
+    按 开始|任务|目录|清单 去重（同目录的两条清单可以有同名任务）。起止 s、t 是 epoch 秒（worker 行的 t0、t1）。
     idx：这台此刻各卡 uuid → 序号；用的卡除了 uuid（g）也存下序号（gi），换容器后 uuid 全变了还能按序号画。"""
-    f = usage_file(hid)
-    old = load_rows(f)
-    seen = {(r["s"], r["n"], r.get("root"), r.get("queue")) for r in old[-500:]}
-    for r in rows:
-        s0, e = r.get("t0"), r.get("t1")
-        if s0 is None or e is None or (s0, r.get("name"), r.get("root"), r.get("queue")) in seen or e < t - USAGE_KEEP_S:
-            continue
-        st = "stop" if r.get("requeued") or r.get("void") else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
-        g = r.get("gpus") or []
-        row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
-               "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
-               "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
-        # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）
-        for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate"):
-            if r.get(k) is not None:
-                row[k] = r[k]
-        row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
-        append_row(f, row, USAGE_KEEP_S, t)
-        seen.add((s0, r.get("name"), r.get("root"), r.get("queue")))
+    if not rows:
+        return
+    with _KEEP_LOCK:
+        f = usage_file(hid)
+        old = load_rows(f)
+        seen = {(r["s"], r["n"], r.get("root"), r.get("queue")) for r in old}
+        for r in rows:
+            s0, e = r.get("t0"), r.get("t1")
+            if s0 is None or e is None or (s0, r.get("name"), r.get("root"), r.get("queue")) in seen or e < t - USAGE_KEEP_S:
+                continue
+            st = "stop" if r.get("requeued") or r.get("void") else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
+            g = r.get("gpus") or []
+            row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
+                   "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
+                   "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
+            # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）
+            for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate"):
+                if r.get(k) is not None:
+                    row[k] = r[k]
+            row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
+            append_row(f, row, USAGE_KEEP_S, t)
+            seen.add((s0, r.get("name"), r.get("root"), r.get("queue")))
 
 
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:

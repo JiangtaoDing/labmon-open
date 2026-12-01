@@ -103,6 +103,14 @@ def parse_jsonl(text):
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
 
 
+def is_abs_path(path):
+    """跨平台绝对路径判定（唯一实现）：POSIX `/...`、Windows 盘符 `C:/...`/`C:\\...` 或 UNC `//...`/`\\\\...`。"""
+    s = str(path or "").strip()
+    if not s:
+        return False
+    return s.startswith("/") or s.startswith("\\") or bool(WIN_DRIVE_RE.match(s))
+
+
 def norm_path(path):
     """跨平台路径规整（唯一实现）：
     - 纯 POSIX 路径（不含反斜杠、无 Windows 盘符）：按 posixpath.normpath 原样规整，保持既有语义 100% 不变；

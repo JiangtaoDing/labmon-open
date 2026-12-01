@@ -15,11 +15,20 @@ import glob
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import time
 
-OUT = {"t": time.time(), "host": os.uname().nodename, "errors": []}
+
+def _hostname():
+    if hasattr(os, "uname"):
+        return os.uname().nodename
+    return socket.gethostname()
+
+
+OUT = {"t": time.time(), "host": _hostname(), "errors": []}
 START_RE = re.compile(r"===== .* 开始（")   # 任务日志里每次开跑的分隔行（worker 的 START_RE，同一条；本文件不 import worker）
 
 
@@ -27,7 +36,7 @@ def sh(cmd, timeout=20):
     """运行 shell 命令，返回 (退出码, 标准输出)；出错记入 errors。"""
     try:
         r = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=timeout, universal_newlines=True)
+                           timeout=timeout, universal_newlines=True, encoding="utf-8", errors="replace")
         return r.returncode, r.stdout
     except Exception as e:  # noqa: BLE001
         OUT["errors"].append("%s: %s" % (cmd.split()[0] if cmd.split() else cmd, e))
@@ -36,7 +45,7 @@ def sh(cmd, timeout=20):
 
 def read(path, default=None):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             return f.read().strip()
     except (OSError, UnicodeDecodeError):
         return default
@@ -103,12 +112,15 @@ def mounts(paths):
     out = {}
     for m in paths:
         try:
-            s = os.statvfs(m)
+            if hasattr(os, "statvfs"):
+                s = os.statvfs(m)
+                out[m] = {"total": s.f_blocks * s.f_frsize, "avail": s.f_bavail * s.f_frsize,
+                          "used": (s.f_blocks - s.f_bfree) * s.f_frsize}
+            else:
+                du = shutil.disk_usage(m)
+                out[m] = {"total": du.total, "avail": du.free, "used": du.used}
         except OSError as e:
             OUT["errors"].append("statvfs %s: %s" % (m, e))
-            continue
-        out[m] = {"total": s.f_blocks * s.f_frsize, "avail": s.f_bavail * s.f_frsize,
-                  "used": (s.f_blocks - s.f_bfree) * s.f_frsize}
     return out
 
 
@@ -170,8 +182,35 @@ def _tree_stopped(pid):
     return False
 
 
+def _win_osutil():
+    """原生 Windows 上按需复用同级 worker/osutil.py 的进程存活与命令行查询，不另写第二份 Win32 ctypes。"""
+    if os.name != "nt":
+        return None
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if os.path.isfile(os.path.join(here, "worker", "osutil.py")):
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            from worker import osutil as _wos
+            return _wos
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def _pid_alive(pid, match=None):
-    if not pid or not os.path.exists("/proc/%d" % pid) and not _ps_alive(pid):
+    if not pid:
+        return False
+    if os.name == "nt":
+        wos = _win_osutil()
+        alive = wos.is_pid_alive(pid) if wos is not None else _ps_alive(pid)
+        if not alive:
+            return False
+        if match:
+            args = wos.win_cmdline(pid) if (wos is not None and hasattr(wos, "win_cmdline")) else ""
+            return match in (args or "")
+        return True
+    if not os.path.exists("/proc/%d" % pid) and not _ps_alive(pid):
         return False
     if match:
         args = read("/proc/%d/cmdline" % pid, None)
@@ -187,7 +226,7 @@ def _ps_alive(pid):
         return True
     except PermissionError:         # 进程在，但属于别的用户
         return True
-    except OSError:
+    except (OSError, SystemError):
         return False
 
 
@@ -346,7 +385,7 @@ def expand_queues(qs, explicit_jobs=()):
                     continue
                 name = os.path.splitext(os.path.basename(jf))[0]
                 if len(roots) > 1:
-                    name = os.path.basename(r.rstrip("/")) + "/" + name
+                    name = os.path.basename(r.rstrip("/\\")) + "/" + name
                 sub = dict(q, root=r, jobs=os.path.relpath(jf, r), id="%s:%s" % (q["id"], name))
                 sub["discovered"] = {"from": q["id"], "name": name, "mtime": os.path.getmtime(jf)}
                 out.append(sub)
@@ -371,7 +410,7 @@ def worker_view(path, stale):
         return {}
 
     def key(root, jobs):
-        return os.path.normpath(os.path.join(root or "", jobs or ""))
+        return os.path.normcase(os.path.normpath(os.path.join(root or "", jobs or "")))
     out = {key(q.get("root"), q.get("jobs")): {"wait": None, "held": None, "held_t": None, "dep": None, "head": None, "cpu": None,
                                                "dur": q.get("dur") or {}, "plan": {}, "stuck": None, "par": q.get("par") or 1,
                                                "sleeping": bool(q.get("sleeping")), "empty_since": q.get("empty_since")}
@@ -399,11 +438,24 @@ def worker_view(path, stale):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
     spec = json.loads(base64.b64decode(sys.argv[1]).decode()) if len(sys.argv) > 1 else {}
     OUT["gpu"], OUT["gpu_procs"] = gpus()
     OUT["cgroup"] = cgroup()
     la = read("/proc/loadavg", "")
-    OUT["loadavg"] = [float(x) for x in la.split()[:3]] if la else list(os.getloadavg())
+    if la:
+        OUT["loadavg"] = [float(x) for x in la.split()[:3]]
+    elif hasattr(os, "getloadavg"):
+        try:
+            OUT["loadavg"] = list(os.getloadavg())
+        except OSError:
+            OUT["loadavg"] = []
+    else:
+        OUT["loadavg"] = []
     OUT["mounts"] = mounts(spec.get("mounts", []))
     OUT["checks"] = checks(spec.get("checks", []))
     OUT["queues"] = {}
@@ -413,7 +465,7 @@ def main():
         if fn is None:
             OUT["errors"].append("未知队列类型 %s" % q.get("type"))
             continue
-        k = os.path.normpath(os.path.join(q["root"], q.get("jobs", "")))
+        k = os.path.normcase(os.path.normpath(os.path.join(q["root"], q.get("jobs", ""))))
         if not q.get("readonly") and k in wv:
             q = dict(q, worker=wv[k])
         q = dict(q, me=spec.get("host"))         # 这台主机的 id：current 里放行的主机不是它时不查 PID

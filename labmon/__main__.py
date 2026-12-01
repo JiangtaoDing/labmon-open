@@ -141,13 +141,14 @@ def cmd_host(argv: list[str]) -> int:
             st = f"已归还 {h['returned']}" if h.get("returned") else "在用"
             extra = borrow_text(h.get("borrow"))
             if h.get("standalone"):
-                tag = "外部机" + (f" · {h['owner']}" if h.get("owner") else "")
+                tag = ("外部机·Agent" if h.get("transport") == "agent" else "外部机") + (f" · {h['owner']}" if h.get("owner") else "")
                 extra = f"{tag}{' ' + extra if extra else ''}"
             if not h.get("returned") and h.get("lease_end"):
                 lt = f"租期到 {fmt_time(h['lease_end'])}"
                 extra = f"{extra}  {lt}" if extra else lt
             ptag = f"  [共有池 {h['pool_host_id']}{'·独占' if h.get('pool_exclusive') else ''}]" if h.get("pool_host_id") else ""
-            print(f"  {h['id']:<10} {st:<22} {h.get('ssh') or '本机'}:{h.get('port', 22)}  {h.get('label') or ''}  {extra}{ptag}".rstrip())
+            addr = "agent(出站HTTPS)" if h.get("transport") == "agent" else f"{h.get('ssh') or '本机'}:{h.get('port', 22)}"
+            print(f"  {h['id']:<10} {st:<22} {addr}  {h.get('label') or ''}  {extra}{ptag}".rstrip())
         groups: dict = {}                   # 共用 worker 目录的在用主机按目录分组（#35 A；旧看板没有 home_with 时不打）
         for h in r["hosts"]:
             if h.get("home_with") and not h.get("returned"):
@@ -177,14 +178,16 @@ def cmd_host(argv: list[str]) -> int:
                 return 3
         return client.run("POST", f"/api/host/{sub}", {"id": a.id, "at": at, "now": bool(getattr(a, "now", False))}, admin=True, ap=ap)
     if sub in ("add", "edit"):
-        ap = argparse.ArgumentParser(prog=f"labmon host {sub}", description="新增或修改外部主机（零私钥上传，走看板专用 Ed25519 公钥）")
+        ap = argparse.ArgumentParser(prog=f"labmon host {sub}", description="新增或修改外部主机（支持入站 SSH 零私钥上传或出站 HTTPS Agent）")
         ap.add_argument("id", help="主机 id（小写字母/数字/-/_，如 ext-4090）")
-        ap.add_argument("--ssh", help="SSH 地址，如 user@203.0.113.10（管理员留空表示看板本机）")
+        ap.add_argument("--transport", choices=["ssh", "agent"], help="接入方式：ssh（入站 SSH，缺省）或 agent（出站 HTTPS，免开入站 SSH）")
+        ap.add_argument("--ssh", help="SSH 地址，如 user@203.0.113.10（transport=agent 时不填；管理员留空表示看板本机）")
         ap.add_argument("--port", type=int, help="SSH 端口（缺省 22）")
         ap.add_argument("--label", help="页面显示名称")
         ap.add_argument("--platform", dest="platform_kind", choices=["other", "none"], help="平台分类：other（外租平台）或 none（自有机器）")
         ap.add_argument("--key-mode", dest="ssh_key", choices=["managed", "system"], help="密钥模式：managed（看板专用密钥，缺省）或 system（仅管理员）")
-        ap.add_argument("--owner", help="归属看板账号（仅管理员可代指）")
+        ap.add_argument("--owner", help="归属看板账号（仅管理员可代指；留空表示公共固定主机）")
+        ap.add_argument("--users", help="授权使用的普通账号列表，逗号分隔（仅管理员配公共固定主机用）")
         ap.add_argument("--until", dest="lease_until", help="到期时间（外租平台提醒用，空串清除）")
         ap.add_argument("--data-root", dest="data_root", help="独立工作根目录（缺省 ~/.local/share/labmon/work）")
         ap.add_argument("--python", help="远端 python 路径（缺省 python3）")
@@ -192,6 +195,8 @@ def cmd_host(argv: list[str]) -> int:
         ap.add_argument("--disk-stop", dest="disk_stop_gb", type=float, help="磁盘准入停止线 GiB（缺省 10，0 关闭）")
         ap.add_argument("--disk-quota", dest="disk_quota_gb", type=float, help="工作目录软配额 GiB")
         ap.add_argument("--cpu-quota", dest="cpu_quota", type=float, help="允许占用的 CPU 核数上限")
+        ap.add_argument("--mem-quota", dest="mem_quota_gb", type=float, help="允许占用的内存上限 GiB（防卡顿）")
+        ap.add_argument("--vram-quota", dest="vram_quota_gb", type=float, help="单卡显存上限 GiB（防卡顿）")
         ap.add_argument("--mps-vram", dest="mps_vram_gb", type=float, help="Apple Silicon 统一内存显存上限 GiB")
         ap.add_argument("--allow-shared-gpu", dest="allow_shared_gpu", action=argparse.BooleanOptionalAction, default=None,
                         help="检测到宿主机等外部活跃占卡时，允许按剩余显存共享放行而非默认整卡暂停（可用 --no-allow-shared-gpu 关闭）")
@@ -200,14 +205,20 @@ def cmd_host(argv: list[str]) -> int:
         body: dict = {}
         if sub == "add":
             body["id"] = a.id
+            if a.transport:
+                body["transport"] = a.transport
             if a.ssh is not None:
                 body["ssh"] = a.ssh
-            elif not a.admin:
-                ap.error("labmon host add 需要 --ssh user@host")
-        elif a.ssh is not None:
-            body["ssh"] = a.ssh
-        for k in ("port", "label", "platform_kind", "ssh_key", "owner", "lease_until", "data_root", "python",
-                  "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "cpu_quota", "mps_vram_gb", "allow_shared_gpu"):
+            elif a.transport != "agent" and not a.admin:
+                ap.error("labmon host add 需要 --ssh user@host 或 --transport agent")
+        else:
+            if a.transport is not None:
+                body["transport"] = a.transport
+            if a.ssh is not None:
+                body["ssh"] = a.ssh
+        for k in ("port", "label", "platform_kind", "ssh_key", "owner", "users", "lease_until", "data_root", "python",
+                  "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "cpu_quota", "mem_quota_gb", "vram_quota_gb",
+                  "mps_vram_gb", "allow_shared_gpu"):
             v = getattr(a, k)
             if v is not None:
                 body[k] = v
@@ -220,6 +231,27 @@ def cmd_host(argv: list[str]) -> int:
             print(f"  公钥指纹：{r.get('fingerprint') or '-'}")
             print(f"  专用公钥：{r['pubkey']}")
             print(f"  目标机一行授权命令：\n    {r.get('auth_cmd')}")
+        if r.get("agent_token"):
+            print(f"  一次性 Agent 主机令牌（仅显示这一次，请妥善保存）：\n    {r['agent_token']}")
+        if isinstance(r.get("agent_guide"), dict):
+            print(f"  目标机常驻安装命令：\n    {r['agent_guide'].get('install_cmd')}")
+        return 0
+    if sub == "token":
+        ap = argparse.ArgumentParser(prog="labmon host token", description="查看或轮换出站 Agent 主机的专用受限令牌")
+        ap.add_argument("id", help="Agent 主机 id")
+        ap.add_argument("--rotate", action="store_true", help="轮换生成新 Agent 令牌（旧令牌立即失效）")
+        ap.add_argument("--admin", action="store_true", help="使用管理员令牌")
+        a = ap.parse_args(rest)
+        r = _call("POST", f"/api/hosts/external/{quote(a.id, safe='')}/token", {"rotate": a.rotate}, admin=a.admin)
+        if isinstance(r, int):
+            return r
+        print(f"[labmon] {r.get('msg') or 'Agent 令牌'}")
+        if r.get("agent_token"):
+            print(f"  一次性 Agent 主机令牌（仅显示这一次）：\n    {r['agent_token']}")
+        elif isinstance(r.get("token_info"), dict):
+            print(f"  当前令牌前缀：{r['token_info'].get('prefix') or '-'}…（明文不落盘，如需重新获取请加 --rotate）")
+        if isinstance(r.get("agent_guide"), dict):
+            print(f"  目标机常驻安装命令：\n    {r['agent_guide'].get('install_cmd')}")
         return 0
     if sub == "test":
         ap = argparse.ArgumentParser(prog="labmon host test", description="单次测试外部主机 SSH 连通性、GPU、Python 与工作目录")
@@ -971,6 +1003,16 @@ def cmd_queue(argv: list[str]) -> int:
     p_kill.add_argument("--root", help="清单所在目录（同主机/池多条目录跑同名任务时消歧）")
     p_kill.add_argument("--json", action="store_true", help="输出原始 JSON")
 
+    p_log = sub.add_parser("log", help="读取已登记队列下指定任务的受限日志尾部")
+    p_log.add_argument("host", help="目标主机 id 或共有池入口（如 mac-dev、29、pool）")
+    p_log.add_argument("jobs", help="清单相对路径（如 jobs/gpu.txt）")
+    p_log.add_argument("job", help="任务名")
+    p_log.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
+    p_log.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
+    p_log.add_argument("--root", help="清单目录绝对路径（同名清单歧义时指定）")
+    p_log.add_argument("-n", "--lines", type=int, default=200, help="读取末尾行数（1..1000，缺省 200）")
+    p_log.add_argument("--json", action="store_true", help="输出结构化 JSON")
+
     a = ap.parse_args(argv)
     pid = _queue_project(a.project, a.config)
     if not pid:
@@ -1082,6 +1124,20 @@ def cmd_queue(argv: list[str]) -> int:
             print(json.dumps(r, ensure_ascii=False, indent=2))
         else:
             sys.stdout.write(r.get("out") or "")
+        return 0
+
+    if a.sub == "log":
+        qs = [f"project={quote(pid, safe='')}", f"host={quote(a.host, safe='')}",
+              f"jobs={quote(a.jobs, safe='')}", f"job={quote(a.job, safe='')}", f"lines={int(a.lines)}"]
+        if a.root:
+            qs.append(f"root={quote(a.root, safe='')}")
+        r = _call("GET", "/api/queue/log?" + "&".join(qs))
+        if isinstance(r, int):
+            return r
+        if a.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            sys.stdout.write(r.get("text") or "")
         return 0
     return 2
 

@@ -59,12 +59,21 @@ def need_mb(vram_gib):
     return (vram_gib + 1) * 1024
 
 
+def _card_cap(c):
+    """单张卡的有效显存上限（MB）：配置了 vram_quota_gb（vram_cap）时取 min(total, vram_cap)，card_need 与 nofit 共用。"""
+    vcap = c.get("vram_cap")
+    if vcap and c["total"]:
+        return min(c["total"], vcap)
+    return vcap or c["total"]
+
+
 def card_need(x, c):
     """请求 x 在卡 c 上要有多少空闲显存（MB）才放（place、nofit 用）：need_mb；按历史估的（不是清单写的提示值）超过这张卡腾空后能给的
-    （总显存 − 给对方留的 − 1 GiB，1 GiB 盖过驱动保留的几百 MB），按整卡算：卡上没有别的任务就放，不因为 ×1.1 的余量永远排不上
+    （总显存 − 给对方留的 − 1 GiB，1 GiB 盖过驱动保留的几百 MB；配了 vram_quota_gb 时以配额为上限），按整卡算：卡上没有别的任务就放，不因为 ×1.1 的余量永远排不上
     （一次 OOM 的峰值就是整张卡）；配置没改的会再 OOM 一次、记失败。运行中的记账照估计值（整卡以上），这张卡上不再放别的。"""
     n = need_mb(x["vram"])
-    return n if x["src"] == "提示值" or not c["total"] else min(n, c["total"] - c["keep"] - 1024)
+    cap_tot = _card_cap(c)
+    return n if x["src"] == "提示值" or not cap_tot else min(n, cap_tot - c["keep"] - 1024)
 
 
 def ram_need(x, S):
@@ -423,11 +432,11 @@ def nofit(x, S):
                     available = f"这台检测到 {len(cards)} 张，清单限制后只有 {count} 张可选"
                     advice = "调整清单的选卡范围"
                 return why_of(S, "nofit_gpu_count", ngpu=ngpu, count=count, available=available, advice=advice)
-            enough = sum(c["total"] >= card_need(x, c) for c in cs)
+            enough = sum(_card_cap(c) >= card_need(x, c) for c in cs)
             if enough < ngpu:
                 if enough:
                     return why_of(S, "nofit_vram_count", vram=x["vram"], src=x["src"], ngpu=ngpu, count=enough)
-                return why_of(S, "nofit_vram", vram=x["vram"], src=x["src"], ngpu=ngpu, max=max(c["total"] for c in cs) / 1024)
+                return why_of(S, "nofit_vram", vram=x["vram"], src=x["src"], ngpu=ngpu, max=max(_card_cap(c) for c in cs) / 1024)
     room_cpu = cpu_room_for(x, S)
     n, src = cpu_need(x, S) if room_cpu is not None else (0, None)
     if n > 0 and n > room_cpu + 1e-6:           # 要的比配额还多才是真放不下；没超配额、只是 labmon 之外、预留或 GPU 保底核占着的另说（cpu_other：等它们退下）
@@ -1309,17 +1318,34 @@ class SchedMixin:
         至少 1（写 cpus=0 的不记账，也给 1）。"""
         return cpus_export(cpu_threads(j["est"]), _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), job_ngpu(j), self.info.get("gpus") or ())
 
-    def mem_room(self):
-        """labmon 的任务全停时容器内存还能放多少（GiB）：上限 − labmon 之外收不回的内存 − 借来的主机上给对方留着、对方还没用上的部分。
-        labmon 之外 = 收不回的内存（mem.anon，不算页缓存）− 我们任务的实测：读数据留下的页缓存内核会先回收，不算别人的（#4 维护者定）。
-        读不到上限时为 None。在跑任务的记账由快照（snapshot）里的 jobs 扣（ram_free）。"""
+    def _mem_bounds(self):
+        """统一计算内存可用上限与安全余量 (room, margin)（GiB）：
+        - 未配 mem_quota_gb 或配额不低于物理上限时，按物理上限与 ram_margin(limit) 计算；
+        - 配了小于物理上限的 mem_quota_gb 时，余量按 ram_margin(mem_quota_gb) 缩放到配额口径（避免整机大余量吃光小配额），
+          同时 room 受 phys_room - phys_margin + eff_margin 封顶，保证物理紧张时仍严守物理安全线。"""
         m = self.info.get("mem")
         if not m or not m.get("limit"):
-            return None
+            return None, None
+        limit = float(m["limit"])
         obs = sum((j.get("use") or {}).get("ram") or 0.0 for j in self.running.values())
         k = self.keep() or {}
         left = max(0.0, k["ram"] - (self.other["ram"] or 0.0)) if k.get("ram") and self.held() else 0.0
-        return m["limit"] - max(0.0, m["anon"] - obs) - left
+        phys_room = limit - max(0.0, m["anon"] - obs) - left
+        phys_margin = ram_margin(limit)
+        mq = getattr(self, "_mem_quota_gb", None)
+        if mq is not None and mq > 0 and float(mq) < limit:
+            mq_f = float(mq)
+            eff_margin = ram_margin(mq_f)
+            room = min(mq_f, phys_room - phys_margin + eff_margin)
+            return room, eff_margin
+        return phys_room, phys_margin
+
+    def mem_room(self):
+        """labmon 的任务全停时容器内存还能放多少（GiB）：上限 − labmon 之外收不回的内存 − 借来的主机上给对方留着、对方还没用上的部分。
+        labmon 之外 = 收不回的内存（mem.anon，不算页缓存）− 我们任务的实测：读数据留下的页缓存内核会先回收，不算别人的（#4 维护者定）。
+        若主机配置了 mem_quota_gb（个人电脑/独立机防卡顿软上限，#402），由 _mem_bounds 与安全余量统一协调口径。
+        读不到上限时为 None。在跑任务的记账由快照（snapshot）里的 jobs 扣（ram_free）。"""
+        return self._mem_bounds()[0]
 
     def cpu_room(self):
         """labmon 的任务全停时还能给多少核（与 mem_room 同构）：记账上限（配额向下取整）− labmon 之外的 − 给对方留的 − ka.sh 停不了的保活。
@@ -1359,15 +1385,23 @@ class SchedMixin:
         unacct = self.other.get("unacct") or {}
         unacct_busy = {u for u, v in unacct.items() if v.get("busy")}
         block_unacct = set() if self.allow_shared_gpu() else unacct_busy
-        cards = [{"i": i, "uuid": u, "total": (info.get(u) or {}).get("total") or 0.0, "keep": self.keep_left(i, u),
-                  "other": self.other["vram"].get(u, 0.0) + stuck.get(u, 0.0), "free": f - self.keep_left(i, u) + seen.get(u, 0.0),
-                  "ka": bool(self.other["ka"].get(u)),
-                  "backend": (info.get(u) or {}).get("backend"),
-                  "unacct_mb": (unacct.get(u) or {}).get("deduct") or 0.0,
-                  "unacct_busy": u in unacct_busy,
-                  "unacct_why": (unacct.get(u) or {}).get("why") or ""}
-                 for i, u, f in gpus]
-        return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "room": self.mem_room(), "margin": ram_margin(m["limit"]) if m.get("limit") else None,
+        vq_gb = getattr(self, "_vram_quota_gb", None)
+        vq_mb = float(vq_gb) * 1024.0 if (vq_gb is not None and vq_gb > 0) else None
+        cards = []
+        for i, u, f in gpus:
+            eff_free = f - self.keep_left(i, u) + seen.get(u, 0.0)
+            if vq_mb is not None:
+                eff_free = min(eff_free, vq_mb)
+            cards.append({"i": i, "uuid": u, "total": (info.get(u) or {}).get("total") or 0.0, "keep": self.keep_left(i, u),
+                          "other": self.other["vram"].get(u, 0.0) + stuck.get(u, 0.0), "free": eff_free,
+                          "vram_cap": vq_mb,
+                          "ka": bool(self.other["ka"].get(u)),
+                          "backend": (info.get(u) or {}).get("backend"),
+                          "unacct_mb": (unacct.get(u) or {}).get("deduct") or 0.0,
+                          "unacct_busy": u in unacct_busy,
+                          "unacct_why": (unacct.get(u) or {}).get("why") or ""})
+        mem_room, mem_margin = self._mem_bounds()
+        return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "room": mem_room, "margin": mem_margin,
                 "cpu_cap": _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
                 "jobs": jobs, "ext": list(self.ext.values()), "gp": list(gp), "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
                 "holds": self.excl_hold, "tags": limits.get("tags") or {}, "owner": {u for u in self.back_last if u not in ("ram", "cpu")},
@@ -1558,24 +1592,40 @@ class SchedMixin:
             ap = d.get("allowed_projects")
             out["allowed_projects"] = [str(x) for x in ap] if isinstance(ap, list) else None
         env_cq = os.environ.get("LABMON_CPU_QUOTA")
+        env_mq = _M.num(os.environ.get("LABMON_MEM_QUOTA_GB"))
+        env_vq = _M.num(os.environ.get("LABMON_VRAM_QUOTA_GB"))
         env_sg = os.environ.get("LABMON_ALLOW_SHARED_GPU") == "1"
         env_mv = _M.num(os.environ.get("LABMON_MPS_VRAM_GB"))
         if "allow_shared_gpu" in d:
             self._allow_shared_gpu = bool(d.get("allow_shared_gpu"))
         else:
             self._allow_shared_gpu = env_sg
+        if "mem_quota_gb" in d:
+            mq = _opt_num("mem_quota_gb", None)
+            self._mem_quota_gb = mq if mq is not None and mq > 0 else None
+        else:
+            self._mem_quota_gb = env_mq if env_mq is not None and env_mq > 0 else None
+        if "vram_quota_gb" in d:
+            vq = _opt_num("vram_quota_gb", None)
+            self._vram_quota_gb = vq if vq is not None and vq > 0 else None
+        else:
+            self._vram_quota_gb = env_vq if env_vq is not None and env_vq > 0 else None
         if "mps_vram_gb" in d:
             mv = _opt_num("mps_vram_gb", None)
             self._mps_vram_gb = mv if mv is not None and mv > 0 else None
         else:
             self._mps_vram_gb = env_mv if env_mv is not None and env_mv > 0 else None
-        if st or any(k in d for k in ("standalone", "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "cpu_quota", "allow_shared_gpu", "mps_vram_gb")) or env_cq or env_sg or env_mv:
+        if st or any(k in d for k in ("standalone", "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "cpu_quota", "mem_quota_gb", "vram_quota_gb", "allow_shared_gpu", "mps_vram_gb")) or env_cq or env_mq or env_vq or env_sg or env_mv:
             out["standalone"] = st
             out["disk_warn_gb"] = _opt_num("disk_warn_gb", _C.DISK_WARN_GB if st else None)
             out["disk_stop_gb"] = _opt_num("disk_stop_gb", _C.DISK_STOP_GB if st else None)
             out["disk_quota_gb"] = _opt_num("disk_quota_gb", None)
             if "allow_shared_gpu" in d or env_sg:
                 out["allow_shared_gpu"] = bool(self._allow_shared_gpu)
+            if self._mem_quota_gb is not None:
+                out["mem_quota_gb"] = self._mem_quota_gb
+            if self._vram_quota_gb is not None:
+                out["vram_quota_gb"] = self._vram_quota_gb
             if self._mps_vram_gb is not None:
                 out["mps_vram_gb"] = self._mps_vram_gb
             # 区分看板显式清除（"cpu_quota" in d 且为 null）与尚未收到下发（回退启动时的 LABMON_CPU_QUOTA）
