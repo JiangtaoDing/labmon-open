@@ -756,15 +756,11 @@ function autoOpsLeave() {
   if (GDDRAFT && !GDDRAFT.busy) GDDRAFT = null;
   if (ACFG && !ACFG.busy) ACFG = null;
 }
-// 顶栏与组内卡片墙的简洁状态入口：直接打开右侧「自动运维」抽屉（唯一编辑表单在 autoOpsDrawer）
-function autoOpsLink(slot = "fleet") {
+// 组内卡片墙标题行的简洁状态入口：直接打开右侧「自动运维」抽屉（唯一编辑表单在 autoOpsDrawer）
+function autoOpsLink() {
   if (!D.fleet || D.fleet.error || (LIVE && ME && !ME.admin)) return "";
-  if (slot === "home" && !canOps()) return "";
   const cur = autoCur(), onCnt = (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
   const gdOn = (D.fleet.servers || []).filter(x => !x.off && x.guard?.on).length;
-  if (slot === "home") {
-    return `<a class="btn" id="auto-ops-home" href="${DH.auto()}" ${tip("打开组内服务器「自动运维」抽屉，统一配置保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}<span class="dsk">自动运维</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</a>`;
-  }
   return `<button class="btn" id="auto-ops-fleet" data-drw="${DH.auto()}" ${tip("打开「自动运维」抽屉：统一管理保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}自动运维 <span class="mut">${gdOn}</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</button>`;
 }
 function autoOpsDrawer() {

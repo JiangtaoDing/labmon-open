@@ -343,7 +343,7 @@ function fleetPage() {
   s += `<div class="card"><div class="chd wrap"><b>服务器</b><span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
     ${syncLine()}
     ${poolsPop()}
-    ${autoOpsLink("fleet")}
+    ${autoOpsLink()}
     ${canOps() ? `${syncPop(`<button class="btn" data-fop="sync" id="fleet-sync" ${act} ${tip("读作业列表，逐台核对作业名、资源池、端口 22→port，更新开机参数，补存克隆配置；再读资源池规格、挂载卷与镜像。只读，不改平台上的作业。对不上的进提醒条，改了的进事件")}>${icon("cloud")}与平台核对</button>`)}
       <button class="btn" data-drw="${DH.renew()}" ${act} ${tip("选几台一起续租：只登录一次，逐台停旧作业、提交新作业、等运行，再 ssh 上去开保活")}>${icon("hourglass")}续租</button>` : opsNote()}</div>
     ${pools.map(poolGroup).join("") || `<div class="empty">[fleet] 里还没有服务器。</div>`}${fLegend()}</div>`;

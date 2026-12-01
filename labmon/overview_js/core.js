@@ -401,7 +401,6 @@ function topbar(r) {
   return `${crumb ? `<span class="crumb">${crumb} /</span>` : ""}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>
     ${offBadge(off)}
     ${upd}
-    ${r.kind === "home" && D.fleet ? autoOpsLink("home") : ""}
     ${canWrite() ? `<button class="btn" data-now ${BUSY ? "disabled" : ""} ${tip("立即采集一次")} aria-label="立即采集">${icon("renew")}<span class="dsk">${BUSY ? "采集中…" : "立即采集"}</span></button>` : ""}
     `;
 }

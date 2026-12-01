@@ -4761,14 +4761,14 @@ ta("overview", "#356 组内统一「自动运维」右侧抽屉渲染、权限�
   OV_AC.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
   OV_AC.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
 
-  // 1. 管理员+ops：首页顶栏无 autoCfgPop 表单浮层，保留简洁跳转链接 #auto-ops-home；默认关闭且未登录时不弹 #sessbar
+  // 1. 管理员+ops：首页顶栏不再渲染自动运维入口（#388），导航模型保留「组内 → 自动运维」子入口；默认关闭且未登录时不弹 #sessbar
   const OA = accCtx(OV_AC, {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}, "#/");
   run(OA, "render(true)");
   const topHome = el(OA, "top").innerHTML;
-  clean(topHome, "home topbar autoOpsLink");
-  has(topHome, 'id="auto-ops-home"', "管理员首页顶栏应显示简洁「自动运维」跳转链接");
-  has(topHome, 'href="#/fleet/auto"', "首页顶栏入口应跳转至组内自动运维抽屉");
+  clean(topHome, "home topbar without auto-ops-home");
+  ok(!topHome.includes('id="auto-ops-home"') && !topHome.includes("auto-ops-"), "管理员首页顶栏不应再显示「自动运维」按钮");
   ok(!topHome.includes("auto-cfg-") && !topHome.includes("auto-form"), "首页顶栏不应再挂复杂下拉表单浮层");
+  ok(run(OA, 'navModel({kind: "home"}).secs.find(s => s.id === "fleet")?.items?.[0]?.subs?.some(x => x[0] === "自动运维" && x[1] === "#/fleet/auto")'), "导航模型应保留「组内 → 自动运维」入口");
   ok(!el(OA, "view").innerHTML.includes('id="sessbar"'), "自动续租与自动拉起均关闭且未登录时首页不应显示补登条");
 
   // 2. 组内服务器页：删除旧页内折叠卡片，点击标题行「自动运维」按钮走通用抽屉机制（#/fleet/auto 与 #/fleet/guard 均打开右侧抽屉）
