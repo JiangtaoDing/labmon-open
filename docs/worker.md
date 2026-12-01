@@ -66,7 +66,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
   - **低优先级防桌面卡顿**：现有 `cpu_only_nice`（纯 CPU 任务降优先级）及环境变量 `LABMON_LOW_PRIORITY=1` 在 Windows 上统一映射为 `BELOW_NORMAL_PRIORITY_CLASS`，与同一套 `sched.py` 配额/内存余量准入协同工作；
   - **纯 Python `.env` 与 PowerShell / cmd 执行**：摆脱对 `bash -c` 的依赖，纯 Python 解析 `.env`（兼容 `export`、单双引号、转义、注释、变量展开与 CRLF），默认经 PowerShell 执行清单命令并可靠写入 `<名称>.rc`，可设 `LABMON_WIN_SHELL=cmd` 切至 `cmd.exe`；
   - **Win32 资源、进程与磁盘采集**：GPU 复用 `nvidia-smi`（兜底查找 `System32` / `NVSMI` 目录）；内存、全机 CPU、开机时刻与进程树经 `ctypes` 调用 `GlobalMemoryStatusEx`、`GetSystemTimes`、`GetTickCount64`、`CreateToolhelp32Snapshot`、`GetProcessTimes`、`GetProcessMemoryInfo` 接入 `host_info` / `scan_procs` / `mem_of` / `cpu_since`；磁盘余量统一经 `shutil.disk_usage`，扫描无 `st_blocks` 时回退 `st_size`；`worker.pure.norm_path`/`list_path`/`same_list` 统一规整 `C:\...` 与 `C:/...` 盘符路径；Windows 默认旁路 `keepalive.py`（`no_ka=True`）；
-  - **常驻计划任务**：安装与卸载方式见 [deploy.md「原生 Windows Worker 常驻计划任务」](deploy.md#原生-windows-worker-常驻计划任务不依赖-wsl2)。
+  - **常驻计划任务与出站 Agent 衔接**：安装与卸载方式见 [deploy.md「原生 Windows Worker 常驻计划任务」](deploy.md#原生-windows-worker-常驻计划任务不依赖-wsl2)；`labmon_agent.py` 支持可选 `--tls-server-name <主机名或 IP>`（或 `LABMON_TLS_SERVER_NAME`，`install` 自动透传）在不降低 CA 与 `check_hostname=True` 校验的前提下指定 HTTPS 握手与 SAN 校验名。
 
 ## 清单与状态
 

@@ -5,6 +5,7 @@ labmon：原生 Windows Worker（及 #402 出站 Agent）常驻计划任务安�
 1. 个人机登录自启（默认，-Mode UserLogon，免管理员权限）：
      powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\install-worker-task.ps1 -HostId win-pc
    当前用户登录 Windows 后自动在后台常驻运行，默认启用低优先级（BELOW_NORMAL_PRIORITY_CLASS）避免影响桌面交互。
+   无桌面登录的固定 Windows 机可在 UserLogon 下加 -AtStartupS4U，以当前账号 AtStartup + S4U 开机常驻并复用当前账号 Python/CUDA 环境。
 
 2. 实验室固定 Windows GPU 服务器开机自启（-Mode MachineBoot，需“以管理员身份运行”）：
      powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\install-worker-task.ps1 -HostId lab-win-01 -Mode MachineBoot
@@ -12,7 +13,7 @@ labmon：原生 Windows Worker（及 #402 出站 Agent）常驻计划任务安�
    SYSTEM 与 Administrators 修改、普通用户只读，拒绝目录或文件为符号链接/重解析点或被非管理员提前占位。
 
 前向兼容 #402（出站 HTTPS Agent）：
-  可传入 -AgentScript <labmon_agent.py 路径> -ServerUrl <看板 URL> -TokenFile <主机令牌文件路径> [-CaCert <CA 证书路径>]；
+  可传入 -AgentScript <labmon_agent.py 路径> -ServerUrl <看板 URL> -TokenFile <主机令牌文件路径> [-CaCert <CA 证书路径>] [-TlsServerName <证书 SAN 主机名或 IP>]；
   令牌一律经受保护文件传入，绝不把明文令牌写入计划任务命令行。
 
 再次运行本脚本即幂等更新（覆盖包装脚本、重建计划任务）。
@@ -48,6 +49,8 @@ param(
   [string]$ServerUrl = '',
   [string]$TokenFile = '',
   [string]$CaCert = '',
+  [string]$TlsServerName = '',
+  [switch]$AtStartupS4U,
   [string[]]$ExtraArgs = @(),
 
   [switch]$NoStart
@@ -57,6 +60,11 @@ $ErrorActionPreference = 'Stop'
 
 if ($HostId -notmatch '^[A-Za-z0-9_.-]{1,64}$') {
   throw "HostId 不合法：$HostId（仅允许字母、数字、_、.、-，长度 1-64）"
+}
+if ($TlsServerName) {
+  if (($TlsServerName -match '[\r\n\s]') -or ($TlsServerName -notmatch '^[A-Za-z0-9._:\[\]-]{1,253}$')) {
+    throw "TlsServerName 不合法：$TlsServerName（仅允许主机名或 IP 字符，禁止空白与换行）"
+  }
 }
 
 if (-not $TaskName) {
@@ -375,6 +383,10 @@ if ($useAgent) {
     $argTokens += "'--ca'"
     $argTokens += (PsQuote $CaCert)
   }
+  if ($TlsServerName) {
+    $argTokens += "'--tls-server-name'"
+    $argTokens += (PsQuote $TlsServerName)
+  }
 } else {
   $argTokens += (PsQuote $WorkerScript)
   $argTokens += "'run'"
@@ -419,9 +431,14 @@ if ($isMachine) {
     $principal = New-ScheduledTaskPrincipal -UserId $RunAsUser -LogonType S4U -RunLevel Highest
   }
 } else {
-  $curUser = if ($env:USERDOMAIN) { "$($env:USERDOMAIN)\$($env:USERNAME)" } else { $env:USERNAME }
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $curUser
-  $principal = New-ScheduledTaskPrincipal -UserId $curUser -LogonType Interactive -RunLevel Limited
+  $curUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+  if ($AtStartupS4U) {
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $principal = New-ScheduledTaskPrincipal -UserId $curUser -LogonType S4U -RunLevel Highest
+  } else {
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $curUser
+    $principal = New-ScheduledTaskPrincipal -UserId $curUser -LogonType Interactive -RunLevel Limited
+  }
 }
 
 $settings = New-ScheduledTaskSettingsSet `

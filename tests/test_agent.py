@@ -1634,5 +1634,186 @@ class AgentWindowsPathValidationTest(unittest.TestCase):
         self.assertEqual(ok["host"]["transport"], "ssh")
 
 
+class AgentTlsServerNameTest(unittest.TestCase):
+    """Issue #416：Agent --tls-server-name / LABMON_TLS_SERVER_NAME 支持与严格 TLS 校验回归测试。"""
+
+    def test_validate_tls_server_name(self):
+        self.assertIsNone(LA._validate_tls_server_name(None))
+        self.assertIsNone(LA._validate_tls_server_name("   "))
+        self.assertEqual(LA._validate_tls_server_name("192.0.2.10"), "192.0.2.10")
+        self.assertEqual(LA._validate_tls_server_name("board.example.test"), "board.example.test")
+        self.assertEqual(LA._validate_tls_server_name("[::1]"), "::1")
+        for bad in ("192.0.2.10\nfoo", "192.0.2.10\r", "host name", "a;b", "a[b]c", "[]"):
+            with self.assertRaises(ValueError, msg=f"应拒绝非法 tls_server_name: {bad!r}"):
+                LA._validate_tls_server_name(bad)
+
+    def test_https_connection_overrides_server_hostname_without_weakening_tls(self):
+        """验证 _HttpClient 使用 _ServerNameHTTPSHandler 透传 server_hostname 且严格保持 check_hostname=True。"""
+        import ssl
+
+        hc = LA._HttpClient(["https://127.0.0.1:8443"], "lma_dummy", tls_server_name="192.0.2.10")
+        https_handlers = [h for h in hc._opener.handlers if isinstance(h, LA._ServerNameHTTPSHandler)]
+        self.assertEqual(len(https_handlers), 1)
+        h = https_handlers[0]
+        self.assertEqual(h._tls_server_name, "192.0.2.10")
+        self.assertTrue(h._context.check_hostname)
+        self.assertEqual(h._context.verify_mode, ssl.CERT_REQUIRED)
+
+        # 验证 connect() 将 server_hostname 传给 wrap_socket，且不修改上下文校验开关
+        fake_sock = mock.Mock()
+        fake_ctx = mock.Mock()
+        fake_ctx.wrap_socket.return_value = "wrapped"
+        conn = LA._ServerNameHTTPSConnection("127.0.0.1", 8443, context=fake_ctx, tls_server_name="192.0.2.10")
+        with mock.patch.object(conn, "_create_connection", return_value=fake_sock):
+            conn.connect()
+        fake_ctx.wrap_socket.assert_called_once_with(fake_sock, server_hostname="192.0.2.10")
+        self.assertEqual(conn.sock, "wrapped")
+
+    def test_real_https_handshake_with_san_ip_override_and_strict_verify(self):
+        """端到端真实 TLS 握手：监听 127.0.0.1、证书 SAN=192.0.2.10，仅当 --tls-server-name 匹配 SAN 且 CA 信任时通过。"""
+        import http.server
+        import shutil
+        import ssl
+        import subprocess
+        import urllib.error
+
+        openssl = shutil.which("openssl")
+        if not openssl:
+            self.skipTest("当前环境缺少 openssl，跳过真实 TLS 握手端到端测试")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            ca_key = d / "ca.key"
+            ca_crt = d / "ca.crt"
+            srv_key = d / "srv.key"
+            srv_csr = d / "srv.csr"
+            srv_crt = d / "srv.crt"
+            ext = d / "ext.cnf"
+            ext.write_text(
+                "basicConstraints=CA:FALSE\n"
+                "keyUsage=digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\n"
+                "subjectAltName=IP:192.0.2.10\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "1", "-subj", "/CN=labmon-test-ca"],
+                check=True, capture_output=True,
+            )
+            subprocess.run(
+                [openssl, "req", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", "/CN=192.0.2.10"],
+                check=True, capture_output=True,
+            )
+            subprocess.run(
+                [openssl, "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+                 "-CAcreateserial", "-out", str(srv_crt), "-days", "1", "-extfile", str(ext)],
+                check=True, capture_output=True,
+            )
+
+            class _OkHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    body = b'{"ok": true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_args):
+                    pass
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+            sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            sctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
+            srv.socket = sctx.wrap_socket(srv.socket, server_side=True)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"https://127.0.0.1:{port}"
+                # 1. 不指定 tls_server_name：按 127.0.0.1 校验必失败
+                hc_plain = LA._HttpClient([base], "lma_test", ca_path=str(ca_crt))
+                with self.assertRaises((urllib.error.URLError, ssl.SSLError)):
+                    hc_plain.request("GET", "/ping", timeout=5.0)
+
+                # 2. 指定匹配证书 SAN 的 tls_server_name：校验通过返回 200
+                hc_ok = LA._HttpClient([base], "lma_test", ca_path=str(ca_crt), tls_server_name="192.0.2.10")
+                code, data = hc_ok.request("GET", "/ping", timeout=5.0)
+                self.assertEqual(code, 200)
+                self.assertEqual(data, {"ok": True})
+
+                # 3. 指定不匹配 SAN 的 tls_server_name：严格校验依然拒绝
+                hc_bad = LA._HttpClient([base], "lma_test", ca_path=str(ca_crt), tls_server_name="192.0.2.99")
+                with self.assertRaises((urllib.error.URLError, ssl.SSLError)):
+                    hc_bad.request("GET", "/ping", timeout=5.0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_cli_env_and_install_forward_tls_server_name(self):
+        """验证 CLI --tls-server-name / LABMON_TLS_SERVER_NAME 解析与 launchd/systemd 安装透传。"""
+        import argparse
+        import plistlib
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            tf = d / "tok"
+            tf.write_text("lma_demo\n", encoding="utf-8")
+
+            # 1. CLI run：支持 --tls-server-name 与 LABMON_TLS_SERVER_NAME 环境变量
+            captured = []
+
+            def fake_agent_init(self_obj, urls, host_id, token, **kw):
+                captured.append(kw)
+                self_obj.sync_once = lambda: (True, 200)
+
+            with mock.patch.object(LA.LabmonAgent, "__init__", fake_agent_init):
+                rc1 = LA.main([
+                    "run", "--url", "https://127.0.0.1:8443", "--host", "win-box",
+                    "--token-file", str(tf), "--tls-server-name", "192.0.2.10", "--once",
+                ])
+                self.assertEqual(rc1, 0)
+                with mock.patch.dict(os.environ, {"LABMON_TLS_SERVER_NAME": "192.0.2.20"}, clear=False):
+                    rc2 = LA.main([
+                        "run", "--url", "https://127.0.0.1:8443", "--host", "win-box",
+                        "--token-file", str(tf), "--once",
+                    ])
+                self.assertEqual(rc2, 0)
+            self.assertEqual(captured[0]["tls_server_name"], "192.0.2.10")
+            self.assertEqual(captured[1]["tls_server_name"], "192.0.2.20")
+
+            # 2. Linux systemd install 透传 --tls-server-name
+            linux_home = d / "linux_home"
+            linux_home.mkdir()
+            args = argparse.Namespace(
+                url="https://127.0.0.1:8443", host="ag-tls", token="lma_demo", token_file=None,
+                ca=None, tls_server_name="192.0.2.10", data_root=str(d / "work"),
+                worker_home=None, python=None, interval=15,
+            )
+            with mock.patch.object(LA.sys, "platform", "linux"), \
+                    mock.patch.dict(os.environ, {"HOME": str(linux_home)}), \
+                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                self.assertEqual(LA._install_service(args), 0)
+            unit_txt = (linux_home / ".config" / "systemd" / "user" / "labmon-agent-ag-tls.service").read_text(encoding="utf-8")
+            self.assertIn('"--tls-server-name" "192.0.2.10"', unit_txt)
+
+            # 3. macOS launchd install 透传 --tls-server-name
+            mac_home = d / "mac_home"
+            mac_home.mkdir()
+            with mock.patch.object(LA.sys, "platform", "darwin"), \
+                    mock.patch.dict(os.environ, {"HOME": str(mac_home)}), \
+                    mock.patch.object(LA.os, "getuid", return_value=501, create=True), \
+                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                self.assertEqual(LA._install_service(args), 0)
+            plist_path = mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.ag-tls.plist"
+            plist_obj = plistlib.loads(plist_path.read_bytes())
+            prog_args = plist_obj["ProgramArguments"]
+            self.assertIn("--tls-server-name", prog_args)
+            self.assertEqual(prog_args[prog_args.index("--tls-server-name") + 1], "192.0.2.10")
+
+
 if __name__ == "__main__":
     unittest.main()

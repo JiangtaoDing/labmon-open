@@ -279,7 +279,8 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\install-worker-task.ps1 -HostId win-pc
    ```
    - 缺省工作目录 `%LOCALAPPDATA%\labmon\work`（`worker_home` 为 `<DataRoot>\labmon`，包装脚本在 `%LOCALAPPDATA%\labmon\service\run-worker-<HostId>.ps1`）；
-   - 当前用户登录 Windows 后隐藏后台常驻运行，默认开启 `LABMON_LOW_PRIORITY=1`（进程优先级 `BELOW_NORMAL_PRIORITY_CLASS`）避免实验影响桌面交互；可传 `-CpuQuota <核数>` 进一步限制 CPU 记账上限，或传 `-LowPriority:$false` 关闭。
+   - 当前用户通过 `[System.Security.Principal.WindowsIdentity]::GetCurrent().Name` 解析（兼容非域控机器 OpenSSH 会话），登录 Windows 后隐藏后台常驻运行，默认开启 `LABMON_LOW_PRIORITY=1`（进程优先级 `BELOW_NORMAL_PRIORITY_CLASS`）避免实验影响桌面交互；可传 `-CpuQuota <核数>` 进一步限制 CPU 记账上限，或传 `-LowPriority:$false` 关闭；
+   - 无桌面登录会话的固定 Windows 机可在 `UserLogon` 下加 `-AtStartupS4U`，以当前账号注册 `AtStartup` + `S4U`（`-RunLevel Highest`）开机常驻任务，复用当前账号的 Python/CUDA 环境。
 2. **实验室固定 Windows GPU 服务器开机自启（`-Mode MachineBoot`，需“以管理员身份运行”）**：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\install-worker-task.ps1 -HostId lab-win-01 -Mode MachineBoot
@@ -287,7 +288,7 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
    - 包装脚本落在 `C:\ProgramData\labmon\worker`，实际执行的代码目录（缺省 `C:\ProgramData\labmon\runtime`，与工作区 `DataRoot` 分离）及入口脚本/令牌目录链一并接受严格校验与 ACL 加固（拒绝重解析点、仅允许 `SYSTEM` 与 `Administrators` 写入、普通用户只读）；默认以 `SYSTEM`（可用 `-RunAsUser` 指定服务账号）在开机时自启，默认不开启低优先级以满速利用 GPU/CPU。
 3. **通用稳定性与 `#402` Agent 参数预留**：
    - 计划任务强制设置 `ExecutionTimeLimit = 0`（避免 Windows 计划任务默认 72 小时强杀长训练）、异常退出每 1 分钟自动重试（最多 999 次）、笔记本插拔电源不中断；
-   - 如需接入 `#402` 出站 HTTPS Agent，可传入 `-AgentScript <labmon_agent.py 路径> -ServerUrl <看板 URL> -TokenFile <主机令牌文件路径> [-CaCert <CA 证书路径>]`（令牌仅经受保护文件读取，绝不写入计划任务命令行）。
+   - 如需接入 `#402` 出站 HTTPS Agent，可传入 `-AgentScript <labmon_agent.py 路径> -ServerUrl <看板 URL> -TokenFile <主机令牌文件路径> [-CaCert <CA 证书路径>] [-TlsServerName <证书 SAN 主机名或 IP>]`（令牌仅经受保护文件读取，绝不写入计划任务命令行；`-TlsServerName` 透传给 `labmon_agent.py --tls-server-name`，适用于同机经 `https://127.0.0.1:<端口>` 访问证书 SAN 为局域网 IP 的 WSL2 看板，严格保持 CA 与 `check_hostname=True` 全开）。
 4. **更新与卸载**：
    - 再次运行 `install-worker-task.ps1` 即幂等更新包装脚本与计划任务；
    - 卸载运行 `tools\win\uninstall-worker-task.ps1 -HostId <主机id> [-Mode UserLogon|MachineBoot]`，会先触发 worker 优雅退出（保留在跑任务）、注销计划任务并可选清理包装脚本，**绝不删除用户实验数据目录与历史状态**。

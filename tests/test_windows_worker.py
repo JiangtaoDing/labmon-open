@@ -1035,7 +1035,7 @@ class WindowsTaskScriptContractTest(unittest.TestCase):
             "Assert-NoReparseChain", "Protect-TrustedDir", "Grant-ServiceStateDir", "$svcSid", r"C:\ProgramData\labmon\runtime",
             "ExecutionTimeLimit ([TimeSpan]::Zero)", "RestartCount 999",
             "DontStopIfGoingOnBatteries", "LABMON_NO_KA", "LABMON_LOW_PRIORITY",
-            "-AgentScript", "-ServerUrl", "-TokenFile", "-CaCert",
+            "-AgentScript", "-ServerUrl", "-TokenFile", "-CaCert", "-TlsServerName", "-AtStartupS4U",
         ):
             self.assertIn(needle, inst, f"install-worker-task.ps1 缺少关键配置：{needle}")
         for needle in (
@@ -1045,6 +1045,25 @@ class WindowsTaskScriptContractTest(unittest.TestCase):
         ):
             self.assertIn(needle, uninst, f"uninstall-worker-task.ps1 缺少关键逻辑：{needle}")
         self.assertNotIn("Start-Sleep -Seconds 2", uninst)
+
+    def test_install_script_fixes_openssh_identity_tls_sni_and_s4u_startup(self):
+        """Issue #416 回归：UserLogon 改用 WindowsIdentity 解析当前账户，支持 -TlsServerName 校验透传与 -AtStartupS4U。"""
+        inst = (REPO_ROOT / "tools" / "win" / "install-worker-task.ps1").read_text(encoding="utf-8")
+        # 1. 不再拼 $env:USERDOMAIN\$env:USERNAME，避免 OpenSSH 下 WORKGROUP 触发 0x80070534
+        self.assertNotIn("$env:USERDOMAIN", inst)
+        self.assertIn("[System.Security.Principal.WindowsIdentity]::GetCurrent().Name", inst)
+        # 2. -TlsServerName 参数校验（禁换行/空白）并透传 --tls-server-name
+        self.assertIn("[string]$TlsServerName = ''", inst)
+        self.assertIn(r"($TlsServerName -match '[\r\n\s]')", inst)
+        self.assertIn("'--tls-server-name'", inst)
+        self.assertIn("(PsQuote $TlsServerName)", inst)
+        # 3. -AtStartupS4U 在 UserLogon 下配置 AtStartup + S4U + RunLevel Highest
+        self.assertIn("[switch]$AtStartupS4U", inst)
+        m = re.search(r"if\s*\(\$AtStartupS4U\)\s*\{(.+?)\}\s*else\s*\{", inst, re.S)
+        self.assertIsNotNone(m, "install-worker-task.ps1 缺少 -AtStartupS4U 分支")
+        s4u_block = m.group(1)
+        self.assertIn("New-ScheduledTaskTrigger -AtStartup", s4u_block)
+        self.assertIn("New-ScheduledTaskPrincipal -UserId $curUser -LogonType S4U -RunLevel Highest", s4u_block)
 
     def test_write_mask_excludes_read_and_execute_bits_and_intro_synced(self):
         """$writeMask 绝不并入含读取/执行位的 Modify/FullControl，且介绍页同步原生 Windows 支持。"""

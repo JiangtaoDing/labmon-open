@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import io
 import json
 import os
@@ -601,15 +602,72 @@ def _safe_inside_projects(data_root: str, root: str) -> bool:
         return False
 
 
-# ---------------- HTTP 客户端（直连不走代理，支持自定义 CA 与多地址切换） ----------------
+# ---------------- HTTP 客户端（直连不走代理，支持自定义 CA、TLS server_hostname 与多地址切换） ----------------
+TLS_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}$")
+
+
+def _validate_tls_server_name(name: Optional[str]) -> Optional[str]:
+    """校验可选 TLS server_hostname（主机名或 IP），拒绝空白、换行与非法字符。"""
+    if name is None:
+        return None
+    raw = str(name)
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError("tls_server_name 不合法：禁止包含换行或控制字符")
+    val = raw.strip()
+    if not val:
+        return None
+    if not TLS_SERVER_NAME_RE.match(val):
+        raise ValueError("tls_server_name 不合法：%s（仅允许主机名或 IP 字符）" % val)
+    if val.startswith("[") and val.endswith("]"):
+        val = val[1:-1]
+    if not val or "[" in val or "]" in val:
+        raise ValueError("tls_server_name 不合法：%s（仅允许主机名或 IP 字符）" % raw.strip())
+    return val
+
+
+class _ServerNameHTTPSConnection(http.client.HTTPSConnection):
+    """覆盖 TLS 握手 server_hostname（SNI 与证书 SAN 校验名），严格保留 cafile 与 check_hostname=True。"""
+
+    def __init__(self, host: str, port: Optional[int] = None, *, context: Optional[ssl.SSLContext] = None,
+                 tls_server_name: Optional[str] = None, **kwargs: Any) -> None:
+        super().__init__(host, port=port, context=context, **kwargs)
+        self._tls_server_name = tls_server_name
+
+    def connect(self) -> None:
+        sock = self._create_connection(
+            (self.host, self.port), self.timeout, self.source_address
+        )
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+        server_hostname = self._tls_server_name or (self._tunnel_host or self.host)
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+class _ServerNameHTTPSHandler(urllib.request.HTTPSHandler):
+    """仅作用于 https:// 的自定义 HTTPSHandler，将 server_hostname 透传给 _ServerNameHTTPSConnection。"""
+
+    def __init__(self, context: Optional[ssl.SSLContext] = None,
+                 tls_server_name: Optional[str] = None, **kwargs: Any) -> None:
+        super().__init__(context=context, **kwargs)
+        self._tls_server_name = tls_server_name
+
+    def https_open(self, req: urllib.request.Request):
+        return self.do_open(self._make_connection, req, context=self._context)
+
+    def _make_connection(self, host: str, **kwargs: Any) -> _ServerNameHTTPSConnection:
+        return _ServerNameHTTPSConnection(host, tls_server_name=self._tls_server_name, **kwargs)
+
+
 class _HttpClient:
     def __init__(self, urls: List[str], token: str, ca_path: Optional[str] = None,
-                 token_file: Optional[str] = None) -> None:
+                 token_file: Optional[str] = None, tls_server_name: Optional[str] = None) -> None:
         self.urls = [u.rstrip("/") for u in urls if u.strip()]
         if not self.urls:
             raise RuntimeError("至少需要一个看板地址（--url）")
         self._token = token
         self._token_file = _expand(token_file) if token_file else None
+        self._tls_server_name = _validate_tls_server_name(tls_server_name)
         self._idx = 0
         self._lock = threading.Lock()
         ctx: Optional[ssl.SSLContext] = None
@@ -617,8 +675,16 @@ class _HttpClient:
             ctx = ssl.create_default_context(cafile=_expand(ca_path))
             if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
                 ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
-        handlers: List[Any] = [urllib.request.ProxyHandler({})]
+        elif self._tls_server_name:
+            ctx = ssl.create_default_context()
         if ctx is not None:
+            # 严格保持证书链与主机名/SAN 校验全开，绝不因自定义 tls_server_name 降级 TLS 校验
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+        handlers: List[Any] = [urllib.request.ProxyHandler({})]
+        if self._tls_server_name:
+            handlers.append(_ServerNameHTTPSHandler(context=ctx, tls_server_name=self._tls_server_name))
+        elif ctx is not None:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         self._opener = urllib.request.build_opener(*handlers)
 
@@ -710,9 +776,12 @@ class LabmonAgent:
         interval: int = DEFAULT_INTERVAL,
         poll_timeout: int = POLL_TIMEOUT_S,
         token_file: Optional[str] = None,
+        tls_server_name: Optional[str] = None,
     ) -> None:
         self.host_id = host_id
-        self.http = _HttpClient(urls, token, ca_path=ca_path, token_file=token_file)
+        self.http = _HttpClient(
+            urls, token, ca_path=ca_path, token_file=token_file, tls_server_name=tls_server_name
+        )
         self.data_root = _expand(data_root)
         self.worker_home = _expand(worker_home) if worker_home else os.path.join(self.data_root, "labmon")
         self.python_bin = python_bin or sys.executable or "python3"
@@ -2054,6 +2123,9 @@ def _install_service(args: argparse.Namespace) -> int:
             "--data-root", _expand(args.data_root), "--interval", str(args.interval)]
     if args.ca:
         argv.extend(["--ca", _expand(args.ca)])
+    tls_sni = _validate_tls_server_name(getattr(args, "tls_server_name", None))
+    if tls_sni:
+        argv.extend(["--tls-server-name", tls_sni])
     log_dir = _expand("~/.local/state/labmon")
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, "agent-%s.log" % hid)
@@ -2145,6 +2217,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--token", help="主机 Agent 令牌（推荐改用环境变量 LABMON_AGENT_TOKEN 或 --token-file）")
         p.add_argument("--token-file", help="存放主机 Agent 令牌的 600 权限文件")
         p.add_argument("--ca", help="自定义服务端 CA 证书 PEM 路径")
+        p.add_argument(
+            "--tls-server-name",
+            default=os.environ.get("LABMON_TLS_SERVER_NAME") or None,
+            help="HTTPS 握手与证书 SAN 校验使用的目标主机名或 IP（缺省读 LABMON_TLS_SERVER_NAME）",
+        )
         p.add_argument("--data-root", default=os.environ.get("LABMON_DATA_ROOT") or DEFAULT_DATA_ROOT, help="独立主机工作根目录")
         p.add_argument("--worker-home", default=os.environ.get("LABMON_HOME") or None, help="worker 目录（缺省 <data-root>/labmon）")
         p.add_argument("--python", help="启动 worker 与探针使用的 Python 路径")
@@ -2178,6 +2255,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         python_bin=args.python,
         interval=args.interval,
         token_file=tok_file,
+        tls_server_name=args.tls_server_name,
     )
     if args.once:
         ok, code = agent.sync_once()
