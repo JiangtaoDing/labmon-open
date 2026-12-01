@@ -11181,5 +11181,172 @@ class TestAdoptOrphanStateGone(UnitBase):
         self.assertFalse(os.path.exists(q["state"]))
 
 
+class BorrowEvacTest(unittest.TestCase):
+    """#333：借用机持续 guest_block / GPU back 纳入推演、热重启恢复 back_since、受阻关键上游豁免 waiters 拦截。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.h = Hosts(self.d / "hosts")
+        self.m = self.h.m
+
+    def tearDown(self):
+        self.h.close()
+        self.tmp.cleanup()
+
+    def _borrow_worker(self, host, ngpus=1, rows=None):
+        qs = self.h.queues({"pa": rows or ["u1|true   # gpus=1 est_min=30", "u2|true   # gpus=1 est_min=30"]})
+        os.makedirs(qs[0]["state"], exist_ok=True)
+        w = self.h.worker(host)
+        w.info = {
+            "gpus": [{"i": i, "uuid": "G%d" % i, "total": 24576, "free": 24576, "util": 0} for i in range(ngpus)],
+            "mem": {"total": 128.0, "limit": 128.0, "anon": 4.0, "avail": 120.0},
+            "cpu_quota": 16.0, "cpu_quota_src": "cgroup",
+        }
+        w.ovr = [{"kind": "guest", "target": "", "keep": {"vram": 2.0, "ram": 4.0, "cpu": 2.0, "hold": True}}]
+        w.queue_durs(qs)
+        w.list_state(qs)
+        return w, qs
+
+    def test_sustained_guest_block_marks_plan_stuck_and_persists_back_since(self):
+        w, qs = self._borrow_worker("b1", ngpus=1)
+        t0 = self.h.now()
+        # 模拟对方内存超出滞回上限持续两轮触发 guest_block
+        w.other["ram"] = 10.0
+        w.guest_scan(t0)
+        w.guest_scan(t0 + 10)
+        self.assertIn("ram", w.back)
+        self.assertEqual(w.back_since.get("ram"), t0 + 10)
+
+        _, reqs = w.requests(qs, False)
+        for r in reqs:
+            w.prep(r, t0 + 10, {"tags": {}})
+        # 未满 GUEST_STUCK_S（短抖动）：不标为持续受阻，推演照常排
+        self.assertEqual(w.guest_stuck(t0 + 100)[0], None)
+        w.forecast(qs, reqs, {"tags": {}}, t0 + 100, self.m.POLICY)
+        lanes = w.plan["lanes"]
+        self.assertTrue(lanes and not lanes[0].get("stuck"))
+        self.assertEqual([j["name"] for j in lanes[0]["jobs"]], ["u1", "u2"])
+
+        # 推进到满 GUEST_STUCK_S：整机持续受阻，推演车道标 stuck，且不再排未开跑行
+        t_stuck = self.h.advance(10 + self.m.GUEST_STUCK_S + 1)
+        w.guest_scan(t_stuck)
+        gw, gg, gs = w.guest_stuck(t_stuck)
+        self.assertIsNotNone(gw)
+        self.assertEqual(gg, set())
+        self.assertEqual(gs, t0 + 10)
+        w.forecast(qs, reqs, {"tags": {}}, t_stuck, self.m.POLICY)
+        lanes2 = w.plan["lanes"]
+        self.assertEqual(len(lanes2), 1)
+        self.assertTrue(lanes2[0]["stuck"])
+        self.assertEqual(lanes2[0]["jobs"], [])
+
+        # 写状态后重启新 worker（fresh）：load_prev 恢复 back_since，不重置持续计时
+        w.write_status(qs, [dict(r, why=r.get("why") or "") for r in reqs], {"tags": {}}, self.m.POLICY, {}, t_stuck)
+        st = json.loads(Path(w.p.status).read_text())
+        self.assertTrue(st["guest"]["stuck"])
+        self.assertEqual(st["guest"]["back_since"]["ram"], round(t0 + 10))
+        self.h.advance(5)
+        w2 = self.h.worker("b1")
+        self.assertEqual(w2.back_since.get("ram"), float(round(t0 + 10)))
+
+    def test_sustained_gpu_back_partial_vs_all_cards(self):
+        w, qs = self._borrow_worker("b2", ngpus=2)
+        t0 = self.h.now()
+        # 2 卡借用机仅卡 0 持续被对方占满 GUEST_STUCK_S：卡 1 仍可正常推演
+        w.other["vram"] = {"G0": 8192.0}
+        w.guest_scan(t0)
+        t_stuck = t0 + self.m.GUEST_STUCK_S + 5
+        w.guest_scan(t_stuck)
+        gw, gg, _ = w.guest_stuck(t_stuck)
+        self.assertIsNone(gw)
+        self.assertEqual(gg, {"G0"})
+        _, reqs = w.requests(qs, False)
+        for r in reqs:
+            w.prep(r, t_stuck, {"tags": {}})
+        w.forecast(qs, reqs, {"tags": {}}, t_stuck, self.m.POLICY)
+        self.assertFalse(w.plan["lanes"][0].get("stuck"))
+        self.assertTrue(all(j["gpus"] == [1] for j in w.plan["lanes"][0]["jobs"]))
+
+        # 两张卡全部持续被占满 GUEST_STUCK_S：推演排不上，标 stuck
+        w.other["vram"] = {"G0": 8192.0, "G1": 8192.0}
+        w.guest_scan(t_stuck)
+        t_all = t_stuck + self.m.GUEST_STUCK_S + 5
+        w.guest_scan(t_all)
+        w.forecast(qs, reqs, {"tags": {}}, t_all, self.m.POLICY)
+        self.assertTrue(w.plan["lanes"][0].get("stuck"))
+        self.assertEqual(w.plan["lanes"][0]["jobs"], [])
+
+    def test_trapped_upstream_bypasses_waiters_and_stuck_target_refuses(self):
+        # 借用机 b1 上有 u0（先跑 60m）和队尾关键上游 u1；自用机 h_down 上有 s1、s2 通过 after=u1 等着它；空闲机 h_free 算 offers
+        w_src, qs_src = self._borrow_worker("b1", ngpus=1, rows=["u0|true   # gpus=1 est_min=60", "u1|true   # gpus=1 est_min=30"])
+        t0 = self.h.now()
+        # 1) 源车道正常（ok）时：h_free 因 h_down 上有 waiters 拦截 u1，不挪
+        _, reqs0 = w_src.requests(qs_src, False)
+        for r in reqs0:
+            w_src.prep(r, t0, {"tags": {}})
+        w_src.forecast(qs_src, reqs0, {"tags": {}}, t0, self.m.POLICY)
+        w_src.write_status(qs_src, [dict(r, why=r.get("why") or "") for r in reqs0], {"tags": {}}, self.m.POLICY, {}, t0)
+        # h_down 上跑的是下游项目 pb，通过 after=pa/u1 等待 b1 上的 u1（这样 h_free 对 pa 只需看 b1）
+        self.h.status("h_down", todo=[{
+            "project": "pb", "root": "/proj_down", "queue": "jobs/down.txt",
+            "jobs": ["s1", "s2"], "deps": {"s1": [["pa", "u1"]], "s2": [["pa", "u1"]]},
+        }], plan={"lanes": []})
+        w_free = self.h.worker("h_free")
+        w_free.info = {
+            "gpus": [{"i": 0, "uuid": "GF0", "total": 24576, "free": 24576, "util": 0}],
+            "mem": {"total": 128.0, "limit": 128.0, "anon": 4.0, "avail": 120.0},
+            "cpu_quota": 16.0, "cpu_quota_src": "cgroup",
+        }
+        w_free.peers(t0)
+        w_free.dep_state([], t0)
+        w_free.forecast([], [], {"tags": {}}, t0, self.m.POLICY)
+        off_ok = next(o for o in w_free.offer if o["project"] == "pa")
+        self.assertEqual(off_ok["jobs"], [])
+        self.assertIn("after=", off_ok["why"])
+
+        # 2) 借用机 b1 持续 guest_block 受阻（trapped）：h_free 豁免 waiters 拦截，挑出 u1 并带上 blocks/blocks_n
+        w_src.other["ram"] = 10.0
+        w_src.guest_scan(t0)
+        w_src.guest_scan(t0 + 10)
+        t_stuck = self.h.advance(10 + self.m.GUEST_STUCK_S + 5)
+        w_src.guest_scan(t_stuck)
+        _, reqs_src = w_src.requests(qs_src, False)
+        for r in reqs_src:
+            w_src.prep(r, t_stuck, {"tags": {}})
+        w_src.forecast(qs_src, reqs_src, {"tags": {}}, t_stuck, self.m.POLICY)
+        w_src.write_status(qs_src, [dict(r, why=r.get("why") or "") for r in reqs_src], {"tags": {}}, self.m.POLICY, {}, t_stuck)
+        self.h.status("h_down", todo=[{
+            "project": "pb", "root": "/proj_down", "queue": "jobs/down.txt",
+            "jobs": ["s1", "s2"], "deps": {"s1": [["pa", "u1"]], "s2": [["pa", "u1"]]},
+        }], plan={"lanes": []})
+        w_free.peer_t = 0
+        w_free.peers(t_stuck)
+        w_free.dep_state([], t_stuck)
+        w_free.plan_key = None
+        w_free.forecast([], [], {"tags": {}}, t_stuck, self.m.POLICY)
+        off_trapped = next(o for o in w_free.offer if o["project"] == "pa")
+        self.assertIn("u1", [j["name"] for j in off_trapped["jobs"]])
+        u1_job = next(j for j in off_trapped["jobs"] if j["name"] == "u1")
+        self.assertEqual(u1_job["blocks_n"], 2)
+        self.assertEqual(u1_job["blocks"], ["pb/s1", "pb/s2"])
+
+        # 3) 目标机自身处于整机持续 guest_block 时拒绝接单
+        w_free.ovr = [{"kind": "guest", "target": "", "keep": {"vram": 2.0, "ram": 4.0, "cpu": 2.0, "hold": True}}]
+        w_free.other["ram"] = 10.0
+        w_free.guest_scan(t_stuck)
+        w_free.guest_scan(t_stuck + 10)
+        t_free_stuck = self.h.advance(10 + self.m.GUEST_STUCK_S + 5)
+        w_free.guest_scan(t_free_stuck)
+        w_src.write_status(qs_src, [dict(r, why=r.get("why") or "") for r in reqs_src], {"tags": {}}, self.m.POLICY, {}, t_free_stuck)
+        w_free.peer_t = 0
+        w_free.peers(t_free_stuck)
+        w_free.plan_key = None
+        w_free.forecast([], [], {"tags": {}}, t_free_stuck, self.m.POLICY)
+        off_refuse = next(o for o in w_free.offer if o["project"] == "pa")
+        self.assertEqual(off_refuse["jobs"], [])
+        self.assertIn("借来的主机", off_refuse["why"])
+
+
 if __name__ == "__main__":
     unittest.main()

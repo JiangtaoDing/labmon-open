@@ -61,7 +61,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.other = {"vram": {}, "ram": None, "cpu": None, "ka": {}, "gid": {}, "ka_cpu": 0.0, "unacct": {}}   # labmon 之外的用量：各卡显存 MB、内存 GiB（收不回的，不算页缓存）、CPU 核
         # （内存与 CPU 不含任何保活的进程树：借来的主机上就是对方干活的用量，与算预留的组内探针同口径，#37）、各卡上 ka.sh 停不了的保活（宿主机 PID，只在借来的主机上认）、
         # 各卡上 labmon 之外的 GPU 进程（宿主机 PID）、ka.sh 停不了的保活进程树占的核（cpu_room 另扣；只在 worker 内存里，不写进状态）
-        self.back, self.back_last = {}, {}    # 借来的主机：对方此刻超出预留的几项（卡 UUID、ram、cpu → 说明），各项最近一次超出的时刻
+        self.back, self.back_last, self.back_since = {}, {}, {}    # 借来的主机：对方此刻超出预留的几项（卡 UUID、ram、cpu → 说明），各项最近一次超出的时刻，各项这一段起算时刻（#333）
         self.cpu_hot = 0                      # 借来的主机：对方的 CPU 连着几轮超出预留（两轮才算超出，一轮的尖峰不算）
         self.ram_hot = 0                      # 借来的主机：对方的内存连着几轮超出滞回上限（两轮才算超出，贴线抖动不重置冷却窗）
         self.ka_ticks = {}                    # 上一轮保活进程树的 CPU 累计之和 {树: (时刻, ticks)}（ka_cores；"all" 所有保活合起来，(pid, 启动时刻) 各棵保活树分开记）
@@ -707,6 +707,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             km = (old.get("keepalive") or {}).get("mine")   # 自己开的保活：停多久都沿用，按出生时钟认（ka_groups 对不上就清掉，换了容器不会认错）
             self.ka_mine = km if isinstance(km, dict) and {"g", "born"} <= set(km) else None
             self.thr_since = (old.get("throttle") or {}).get("since") if fresh else None   # 限流的起算时刻：升级、重启不从头计时
+            g_old = old.get("guest") if fresh and isinstance(old.get("guest"), dict) else {}
+            bs_old = g_old.get("back_since") if isinstance(g_old.get("back_since"), dict) else {}
+            self.back_since = {str(k): float(v) for k, v in bs_old.items() if isinstance(v, (int, float))}
             dg = old.get("disk_gate")
             if fresh and isinstance(dg, dict):
                 self.disk_gate = {k: dg.get(k) for k in ("on", "why", "free_gb", "stop_gb", "quota_gb", "work_gb")}
@@ -1582,13 +1585,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                           "stuck": self.ka_stuck(),                           # 要卡时停不了它（#102）：ka_lines、看板告警、fit 照它说、照它占着算
                           "mine": self.ka_mine},                              # worker 自己开的、此刻还在的保活（#102）：归还时 borrow.finish 据此登记成看板保活
             "watchdogs": _K.load_frozen(self.p),
-            "guest": {"keep": self.keep(), "other": {"vram": self.other["vram"], "ram": self.other["ram"] and round(self.other["ram"], 2),
+            "guest": (lambda gw, gg, gs: {"keep": self.keep(), "other": {"vram": self.other["vram"], "ram": self.other["ram"] and round(self.other["ram"], 2),
                                                      "cpu": self.other["cpu"] and round(self.other["cpu"], 2)},
                       "back": list(self.back.values()),
                       "back_kinds": sorted({("gpu" if k not in ("ram", "cpu") else k) for k in self.back}),
+                      "back_since": {k: round(v) for k, v in sorted(self.back_since.items())},
                       "quiet": sorted(set(self.back_last) - set(self.back)), "tight": self.tight,
                       "hit": self.hit, "away": self.away_state(),
-                      "block": self.guest_block()} if self.guest() else None,        # 整台不放新任务的原因（guest_block）：fit 照它挡整台
+                      "block": self.guest_block(),
+                      "stuck": bool(gw or gg),
+                      "stuck_gpus": sorted(gg),
+                      "stuck_since": round(gs) if gs is not None else None})(*self.guest_stuck(now)) if self.guest() else None,        # 整台不放新任务的原因（guest_block）：fit 照它挡整台；stuck 给推演/挪法与看板识别持续受阻（#333）
             "util10": u10,                        # 「在用时多高」（fit 用）
             "gpu_busy": self.busy_view(now),      # 「吃满程度」（只有保活时按 0；页面上的利用率，#51）
             "disk": self.disk.brief() if self.disk else None,

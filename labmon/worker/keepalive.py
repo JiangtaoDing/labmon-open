@@ -694,7 +694,7 @@ class KeepaliveMixin:
         连着两轮都在才算对方回来了（end_away），这一轮起按普通规则；新起的 ka.sh 停不了的保活不算回来，只挡它那张卡（#37）。勾上前已记的超出（back_last 里早于这次开始的，卡也算）这一轮起不挡。
         基线在这次第一轮读到 GPU 表时取；到点、作废、指令不带 away 时清掉，下次重新取（约定时间相同也一样）。worker 重启后以重启时对方已有的进程为准。"""
         if not self.guest():
-            self.back, self.back_last, self.tight, self.cpu_hot, self.ram_hot, self.away_base = {}, {}, None, 0, 0, None
+            self.back, self.back_last, self.back_since, self.tight, self.cpu_hot, self.ram_hot, self.away_base = {}, {}, {}, None, 0, 0, None
             return
         k, o, over = self.keep(), self.other, {}
         new = set()                                    # 说好不用开始以后新出现对方 GPU 进程的卡
@@ -774,9 +774,11 @@ class KeepaliveMixin:
             self.cpu_hot = 0
         for key in over:
             self.back_last[key] = t
+            self.back_since.setdefault(key, t)
         self.back_last = {key: v for key, v in self.back_last.items() if key in over or t - v < _C.GUEST_QUIET_S}
         if away and self.away_base:                    # 说好不用：开始以前的超出（卡、内存、CPU）不再挡（guest_block 与快照的 owner 都看 back_last），这一轮起就放行
             self.back_last = {key: v for key, v in self.back_last.items() if key in over or v > self.away_base["t0"]}
+        self.back_since = {key: self.back_since.get(key, t) for key in self.back_last}
         if bool(over) != bool(self.back):
             self.event("guest", "借来的主机上对方用得比预留多（%s）：这部分不再放新任务" % "；".join(over.values()) if over else
                        "对方说好 %s 前不用：不再按预留挡，照常放行" % _C.now_str(away)[5:16] if away else
@@ -790,6 +792,18 @@ class KeepaliveMixin:
             return None
         return "借来的主机：" + "；".join(self.back.get(k) or "对方的%s %d 分钟前超出预留" % (
             {"ram": "内存", "cpu": "CPU"}[k], (_C.time.time() - self.back_last[k]) / 60) for k in hit) + "，暂不放行"
+
+    def guest_stuck(self, now=None):
+        """借来的主机持续受阻判定（#333）：某项超出预留（含冷却期）持续满 GUEST_STUCK_S 才算持续受阻，过滤短抖动。
+        返回 (whole_why 整机持续受阻原因或 None, stuck_gpus 持续受阻的卡 UUID 集合, stuck_since 最早起始时刻或 None)。"""
+        if not self.guest():
+            return None, set(), None
+        t = _C.time.time() if now is None else now
+        whole_keys = [k for k in ("ram", "cpu") if k in self.back_last and k in self.back_since and t - self.back_since[k] >= _C.GUEST_STUCK_S]
+        stuck_gpus = {u for u in self.back_last if u not in ("ram", "cpu") and u in self.back_since and t - self.back_since[u] >= _C.GUEST_STUCK_S}
+        ts = [self.back_since[k] for k in whole_keys] + [self.back_since[u] for u in stuck_gpus]
+        whole_why = (self.guest_block() or "借来的主机：对方持续超出预留，暂不放行") if whole_keys else None
+        return whole_why, stuck_gpus, (min(ts) if ts else None)
 
     def guest_tight(self, t):
         """借来的主机快撞上限：对方超出预留，且那张卡空闲显存不到 TIGHT_FREE_MB、或容器内存到 TIGHT_MEM。不停正在跑的

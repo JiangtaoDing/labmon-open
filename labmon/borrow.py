@@ -728,7 +728,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
         ps = b.get("for")
         ep = f"{hid}:{round(b['since'])}" if b.get("since") else hid      # wake 的 key 带这一次借用（#109）：还了又借是新的一次，6 小时内也叫醒；换给自己的没有起点
         kp = None if swap else _keep(hid, t)
-        e["borrow"] = {**b, "cutoff": cut, "why": why, "returning": st.get("returning"), "now": bool(st.get("returning") and st.get("now")), "back": back, "tight": tight,
+        e["borrow"] = {**b, "cutoff": cut, "why": why, "returning": st.get("returning"), "now": bool(st.get("returning") and st.get("now")), "back": back, "back_since": st.get("back"), "tight": tight,
                        "overdue": bool(cut and t >= cut and run), "keep": kp, "other": g.get("other"),
                        "late": late, "late_do": late_do(why) if late else None, "late_say": late_do(why, user=True) if late else None}
         if st.get("returning") or (cut and t >= cut):           # 要还的原因照实写：到点、用户点了跑完就还、现在停

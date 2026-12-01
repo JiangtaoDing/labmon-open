@@ -81,7 +81,7 @@ class OffersMixin:
                         "par_dep_win": par_dep_win})
         return out
 
-    def offers(self, qs, base, now, pol, focus, use, info, held=(), card_cap=None):
+    def offers(self, qs, base, now, pol, focus, use, info, held=(), card_cap=None, guest_whole=None, owner_extra=None):
         """这台能接别的主机上哪些任务、接来后几点跑完（写进状态的 offers，看板汇总成挪法建议；labmon 不改清单、不改放行）。
         每个项目（别的在用主机上有没跑完的清单的）一项。挪哪些：从别的主机上这个项目排得最晚的清单（跑不了的算最晚）取队尾还没开跑的一行，
         那条清单的完工随之提前到它前一行的预计结束，再取此刻最晚的，至多 MOVE_MAX 行，挪来的已比原处剩下的晚跑完就不再往下试（moved_past）；队尾是占位任务、
@@ -118,7 +118,8 @@ class OffersMixin:
                                "state": "unknown", "dep": False, "unread": False,
                                "why": "%s 的 worker 不在（状态 %d 分钟没更新），那里的 %s 不知道何时跑完" % (h, age / 60, ln["queue"])})
         renew = [o for o in self.ovr if o["kind"] == "deadline" and o.get("target") != "borrow"]
-        cx = {"qs": qs, "base": base, "now": now, "pol": pol, "focus": focus, "use": use, "info": info, "mine": mine, "held": held, "card_cap": card_cap}
+        cx = {"qs": qs, "base": base, "now": now, "pol": pol, "focus": focus, "use": use, "info": info, "mine": mine, "held": held,
+              "card_cap": card_cap, "owner_extra": owner_extra}
         idle = self.idle(now)
         out = []
         allowed = self.allowed_projects()
@@ -133,8 +134,9 @@ class OffersMixin:
             out.append(o)
             hit = self.override_hit({"project": p, "name": ""}, ("drain", "guest", "pause"), lasting=True)
             # 本机清单只是停在依赖上（等别处的任务，常是等这些候选本身，#167）不挡：挪来后一起重推，own 说得出就有整批
-            if hit or renew or any(ln["end"] is None and not ln["dep"] for ln in mine_p):
-                o["why"] = (hit[1] if hit else "这台在预备续租（%s），不接别处的任务" % _C.ovr_text(renew[0]) if renew
+            if hit or guest_whole or renew or any(ln["end"] is None and not ln["dep"] for ln in mine_p):
+                o["why"] = (hit[1] if hit else guest_whole if guest_whole
+                            else "这台在预备续租（%s），不接别处的任务" % _C.ovr_text(renew[0]) if renew
                             else "这台上本项目的清单推演不出何时跑完")
                 continue
             cands, o["why"] = self.move_cands(lns, now, waiters, skip=idle)
@@ -161,7 +163,8 @@ class OffersMixin:
                 src[(c["host"], c["root"], c["queue"])] = c["rest"]
                 if self.moved_past(got[0], list(src.values())):
                     break
-        out += self.local_offers(own, others, now, waiters, renew, cx)
+        if not guest_whole:
+            out += self.local_offers(own, others, now, waiters, renew, cx)
         return out
 
     def _trim_for_target(self, p, cands, q, tgt_end):
@@ -322,7 +325,7 @@ class OffersMixin:
                 if end[i] is None:
                     return out, "%s 上 %s 在原处跑不了的超过 %d 行，一次只挑这么多" % (ln["host"], ln["queue"], _C.MOVE_MAX)
                 break
-            stop, nmiss = self.cant_move(ln, n, h, t0, out, now, waiters)
+            stop, nmiss, blocks = self.cant_move(ln, n, h, t0, out, now, waiters)
             if stop:
                 if not skip:
                     return out, stop
@@ -335,6 +338,9 @@ class OffersMixin:
                     "rest": end[i] and round(end[i]), "h": h, "i": len(left[i]), "lane": i}
             if nmiss:
                 cand["needs_miss"] = nmiss
+            if blocks:
+                cand["blocks"] = blocks[:50]
+                cand["blocks_n"] = len(blocks)
             win = ln.get("par_dep_win") or 0
             if win and len(left[i]) >= win:       # 落在并行窗口外且窗口此刻被等依赖的行占满：原处推演因占格推后于自身依赖满足时标出（#166）
                 dk = _DP.dep_keys(dict(h, project=ln["project"])) if h else []
@@ -346,31 +352,37 @@ class OffersMixin:
 
     def cant_move(self, ln, n, h, t0, out, now, waiters):
         """清单 ln 的队尾 n（资源提示 h、原处推演的开始 t0）为什么不挪到这批 out 里（move_cands 用）：
-        返回 (不能挪的原因（能挪为 None）, 目标主机当前缺失但可自补（redo/copy）的 needs= 路径摘要（去重、至多 3 个）)。"""
+        返回 (不能挪的原因（能挪为 None）, 目标主机当前缺失但可自补（redo/copy）的 needs= 路径摘要（去重、至多 3 个）,
+        受阻源车道豁免放行时该任务挡住的下游依赖任务名列表（平时为空）)。"""
         if out and self.list_env(ln["root"], ln["queue"]) != self.list_env(out[0]["root"], out[0]["queue"]):
-            return "再往前是 %s 上另一个目录或环境（.env）的清单 %s，一次只挪一种" % (ln["host"], ln["queue"]), []
+            return "再往前是 %s 上另一个目录或环境（.env）的清单 %s，一次只挪一种" % (ln["host"], ln["queue"]), [], []
         if _C.is_hold(n):
-            return "%s 上 %s 的队尾 %s 是占位任务，不挪" % (ln["host"], ln["queue"], n), []
+            return "%s 上 %s 的队尾 %s 是占位任务，不挪" % (ln["host"], ln["queue"], n), [], []
         if h is None:
             return ("这台读不到 %s 上的 %s，不挪" % (ln["host"], os.path.join(ln["root"], ln["queue"])) if ln["unread"]
-                    else "%s 不在 %s 里（刚剪过？），不挪" % (n, os.path.join(ln["root"], ln["queue"]))), []
+                    else "%s 不在 %s 里（刚剪过？），不挪" % (n, os.path.join(ln["root"], ln["queue"]))), [], []
         if h.get("gang"):
-            return "%s 上 %s 的队尾 %s 是成组的（gang=%s），挪了要连同组的一起看，不挪" % (ln["host"], ln["queue"], n, h["gang"]), []
+            return "%s 上 %s 的队尾 %s 是成组的（gang=%s），挪了要连同组的一起看，不挪" % (ln["host"], ln["queue"], n, h["gang"]), [], []
         if t0 is not None and t0 - now < _C.MOVE_LEAD_S:
-            return "%s 上的 %s %d 分钟内就开跑，不挪" % (ln["host"], n, _C.MOVE_LEAD_S / 60), []
+            return "%s 上的 %s %d 分钟内就开跑，不挪" % (ln["host"], n, _C.MOVE_LEAD_S / 60), [], []
         ws = waiters.get((ln["project"], n), set()) - {(ln["project"], x["name"]) for x in out}
+        blocks = []
         if ws:
-            return "%s 有 %s 写了 after= 等着它，不挪" % (n, "、".join(sorted(x for _, x in ws))[:200]), []
+            # 平时对有下游 after= 等待者的行不挪；但源车道处于跨机持续受阻态（trapped：持续 guest_block/GPU back、borrow_cut、drain 等）时豁免解堵（#333）
+            if ln.get("state") == "trapped" and ln.get("host") != self.host:
+                blocks = sorted(("%s/%s" % (p_, x_) if p_ != ln["project"] else x_) for p_, x_ in ws)
+            else:
+                return "%s 有 %s 写了 after= 等着它，不挪" % (n, "、".join(sorted(x for _, x in ws))[:200]), [], []
         if h["needs"]:
             q = _Q.load_queue({"_slug": _Q.qslug(ln["root"], ln["queue"]), "root": ln["root"], "jobs": ln["queue"], "project": ln["project"]})
             job = dict(h, name=n, project=ln["project"], cmd=_Q.job_cmd(q, n) or "")
             chk = _Q.check_needs(job, self.qenv(q))
             miss = [c["pat"] for c in chk if not c["files"] and not c["heal"]]
             if miss:
-                return "%s 缺本地文件：%s（这台上没有，也补不了）" % (n, "、".join(miss[:3])), []
+                return "%s 缺本地文件：%s（这台上没有，也补不了）" % (n, "、".join(miss[:3])), [], []
             heal = list(dict.fromkeys(c["pat"] for c in chk if c["heal"] and (not c["files"] or c["copy"])))
-            return None, heal[:3]
-        return None, []
+            return None, heal[:3], blocks
+        return None, [], blocks
 
     def try_move(self, p, cs, tgt, cx, local=False, before=None):
         """假设把项目 p 的候选 cs 挪到这台推演一遍（同一份 simulate，本机的快照、截止、公平份额与依赖都照真推演）：
@@ -409,7 +421,7 @@ class OffersMixin:
         if not tgt:
             qs.append({"key": key, "kind": "queue", "project": p, "allowed": None if local is False else local, "since": cx["now"], "jobs": jobs})
         out, stuck = _FC.simulate(cx["now"], cx["base"], qs, cx["focus"], self.cutoff(), pol=cx["pol"], use=cx["use"], ends=self.ends, dead=self.dead, gangs=self.gsim,
-                                  card_cap=cx.get("card_cap"))
+                                  card_cap=cx.get("card_cap"), owner_extra=cx.get("owner_extra"))
         moved = sorted((e for e in out if e["lane"] == key and n0 <= e["_i"] < n0 + len(jobs)), key=lambda e: e["_i"])   # 按在车道里的位置（并行车道可能不按顺序开跑，#147）
         bad = next((i for i, e in enumerate(moved) if e["t1"] is None), len(moved) if len(moved) < len(jobs) else None)
         if bad is not None:

@@ -6,11 +6,12 @@ from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
 
-def sim_snapshot(S, cut, gangs=None, first=None):
+def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
     """推演用的快照：从真放行的快照（Worker.snapshot）换成推演口径。与真放行不同、且本来就该不同的只有这几处：
     - 卡的上限与空闲都按 总显存 − labmon 之外的占用 − 给对方留的 算：推演不模拟对方、外来进程何时退出，当它们一直占着；
       keep 已扣进去，不再单算（多卡时“先挑没给对方留的”在推演里不起作用）；内存的 room 与 CPU 的 cpu_room 同理，照搬此刻的（labmon 之外的当常量）；
-    - 不放的卡（owner）只留有停不了的保活的（卡的 ka）：它不会自己走，真放行一直不放，推演也不放（#45）；对方超出预留、刚回落是此刻才有的，不模拟（#25）。
+    - 不放的卡（owner）默认留有停不了的保活的（卡的 ka）：它不会自己走，真放行一直不放，推演也不放（#45）；
+      对方持续超出预留满 GUEST_STUCK_S 的卡经 owner_extra 并入 owner（#333），短抖动不模拟（#25）。
       对自己的输出再换一次不变（shadow 在推演里再调 simulate）；
     - 没有旧 gpu_queue.sh 的任务、GPU 进程与外来 CPU 占用（它们是此刻的实况，不在时间轴上）；独占留卡与成组留的资源从空的开始，各自推各自的；
       成组的组（gangs，同 Worker.gsim；不给为没有）照真放行的给，成员最早何时放得下记进 first（gfirst，place 写）；
@@ -22,8 +23,11 @@ def sim_snapshot(S, cut, gangs=None, first=None):
         # 外部活跃占卡整卡暂停放行时，total 保留硬件总显存以免误报 nofit_vram，仍由 unacct 拦截给出“外部占卡暂停放行”
         tot = c["total"] if c["uuid"] in unacct else cap
         cards.append(dict(c, total=tot, free=cap, keep=0.0, other=0.0))
+    owner = {c["uuid"] for c in S["cards"] if c["ka"]}
+    if owner_extra:
+        owner |= set(owner_extra)
     return dict(S, cards=cards,
-                jobs=[dict(j) for j in S["jobs"]], ext=[], gp=[], cpu=None, holds={}, owner={c["uuid"] for c in S["cards"] if c["ka"]},
+                jobs=[dict(j) for j in S["jobs"]], ext=[], gp=[], cpu=None, holds={}, owner=owner,
                 unacct=unacct, unacct_info=dict(S.get("unacct_info") or {}), cut=cut, brief=True,
                 gholds={}, gangs=gangs or {}, gfirst={} if first is None else first)
 
@@ -56,7 +60,7 @@ def card_cap_allowed(r, S, card_cap):
     return None, False
 
 
-def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None):
+def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None):
     """推演：从 now 起按 admit 的规则一轮轮放行（place，与真放行同一份），在跑的到预计结束时腾出资源、队列接着取下一个，直到排完或超出 horizon（秒）。
     只模拟显存（各卡按估计值记账；借来的主机上有停不了的保活的卡不放，同真放行）、内存、CPU（按估计核数记账）、独占（留卡与回填）、tag 上限、截止前的准入与公平份额；
     缺本地文件、拷本地依赖（含共享盘慢时推迟）、内存闸门、对方超出预留这类此刻才有的原因不模拟。
@@ -78,7 +82,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
       等的是同伴，挪走的行带着同样的 gang=，同 after=）。offers 据此不把这条清单当“原处跑不了”（#183、#180）。
     返回 (排上的 [{key, lane（队列 key）, name, project, t0, t1, gpus, after（等到谁跑完才轮到它 [[项目, 任务]]）, gang（成组的组名）}], 排不上的 {队列 key: 原因})。"""
     horizon, pol, use0, ends, gangs = _C.FORECAST_S if horizon is None else horizon, pol or _C.POLICY, use or {}, dict(ends or {}), gangs or {}
-    S = sim_snapshot(snap, cut, gangs, first)
+    S = sim_snapshot(snap, cut, gangs, first, owner_extra=owner_extra)
     out, freed, last, blocked = [], [], {}, {}
     gstuck = {}             # 队列 key → 停在它这里的成组的行（同组还排不上，place 的 gang_unk）：同依赖，记进 on_dep
     stuck_res = {}          # 队列 key → 最后一次是不是卡在资源上（等时长不明的任务腾资源时据此解释）
@@ -95,7 +99,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
 
     def shadow(r):          # 屏障最早何时放行：从此刻的在跑的起，只排它一个（成组的按它自己最早何时放得下算）
         q = {"key": r["key"], "kind": r["kind"], "project": r["project"], "allowed": r["allowed"], "since": r["since"], "jobs": [dict(r, gang=None, lane=None)]}
-        o, _ = simulate(t, S, [q], focus, cut, now + horizon - t, pol, ends=ends, dead=dead)
+        o, _ = simulate(t, S, [q], focus, cut, now + horizon - t, pol, ends=ends, dead=dead, owner_extra=owner_extra)
         return o[0]["t0"] if o else None
 
     def launch(r, cs):
@@ -274,11 +278,13 @@ class ForecastMixin:
         cards, shut = self.local_cards()         # 并行清单加行的门槛（par_gate）：推演里区分瞬态 CFS 限流与持久卡吃满（#147、#297）
         throttled = bool(self.throttle(now))
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
-        key += (bool(shut), throttled, tuple(cards or ()), tuple(sorted(lvl.items())))
+        g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
+        key += (bool(shut), throttled, tuple(cards or ()), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus))
         if key == self.plan_key and now - self.plan["t"] < _C.FORECAST_EVERY:
             return
         self.plan_key = key
-        # 只排除被持久的挡法挡住的队列：对方此刻超出预留（guest_block）真放行挡、推演不模拟，照常排（#25）
+        # 排除被持久的挡法挡住的队列：对方短抖动（未满 GUEST_STUCK_S）真放行挡、推演不模拟，照常排（#25）；
+        # 持续满 GUEST_STUCK_S 的整机 guest_block 将未开跑行标进 stuck，持续 GPU back 经 owner_extra 并入 sim_snapshot（#333）
         # 并行清单（#147）窗口里只是某一行截止前跑不完的不排除整条：截止由推演逐行判（simulate 的 cutoff），别的行照排
         held = {_C.lane_key(r) for r in wait if r["held"] for h in [self.override_hit(r, lasting=True)]
                 if h and not (h[0] == "deadline" and ((r.get("q") or {}).get("par") or 1) > 1)}
@@ -293,7 +299,7 @@ class ForecastMixin:
                         for u in y["gpus"]:
                             card_n[u] = card_n.get(u, 0) + 1
                 card_cap = {c["uuid"]: max(1, card_n.get(c["uuid"], 0)) for c in full_cards}
-        qs, info = [], {}
+        qs, info, guest_stuck_lanes = [], {}, {}
         heads, lanes = {}, {}                     # 各车道等着的行里开始等得最早的（并行清单窗口里有几行，#147）、在跑的行
         for r in sorted(wait, key=lambda r: -r["since"]):
             heads[_C.lane_key(r)] = r
@@ -311,6 +317,10 @@ class ForecastMixin:
             hit = cur and pend and self.override_hit(dict(pend[0][1], q=q, key=k, kind="queue", name=pend[0][0], project=q["project"]), lasting=True)
             if hit and hit[0] != "deadline":
                 pend = []
+            if g_whole and pend:                  # 整机持续 guest_block（#333）：未开跑任务标为受阻，不再按“原处很快跑完”推演
+                guest_stuck_lanes[k] = g_whole
+                info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue"}
+                continue
             jobs = [self.job_spec(n, h, self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None)),
                                   self.req_dur(x), self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"])), self.req_dur(x, cut=True))
                     for n, h in pend for x in [{"key": k, "name": n, "project": q["project"], "gang": None if _C.is_hold(n) else h["gang"]}]]
@@ -351,7 +361,7 @@ class ForecastMixin:
             on_dep = {}
             first = {}                            # 成组成员最早何时放得下（place 记）：写进 gang.json 给同伴，只看本机，几台互相引用也不会越推越晚
             out, stuck = simulate(now, base, qs, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, on_dep=on_dep,
-                                  gangs=gangs, first=first, card_cap=card_cap)
+                                  gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus)
             new_local = {(e["project"], e["name"]): e["t1"] for e in out}
             new_run = {(y["project"], y["name"]): y["t1"] for y in base["jobs"]}
             ends_out = dict(base_ends)
@@ -365,11 +375,14 @@ class ForecastMixin:
             local_ends, run_ends = new_local, new_run
             gangs = {gk: dict(g, local={x: first.get(x) if e is None else e for x, e in g["local"].items()}) for gk, g in gangs.items()}
             base = self.snapshot(limits)
+        for k, why in guest_stuck_lanes.items():
+            stuck.setdefault(k, why)
         self.plan = {"t": now, "lanes": self.plan_lanes(base["jobs"], out, stuck, info, waits, on_dep)}
         self.starts = {(e["key"], e["name"]): round(e["t0"]) for e in out}
         self.gang_eta = first
         try:                                      # 只是提示：出错不拖垮放行与推演；沿用上一次的（最多 STATUS_STALE_S），免得建议消失一轮再出现（#25）
-            self.offer, self.offer_t = self.offers(qs, base, now, pol, focus, use, info, {(r.get("root"), r.get("queue")) for r in wait if r["held"]}, card_cap=card_cap), now
+            self.offer, self.offer_t = self.offers(qs, base, now, pol, focus, use, info, {(r.get("root"), r.get("queue")) for r in wait if r["held"]},
+                                                   card_cap=card_cap, guest_whole=g_whole, owner_extra=g_gpus), now
         except Exception as e:  # noqa: BLE001
             if now - self.offer_t > _C.STATUS_STALE_S:
                 self.offer = []

@@ -356,6 +356,122 @@ class GlobalRebalanceTest(unittest.TestCase):
         self.assertNotIn("key", out.get("pb", {}))
         self.assertEqual(out["pa"]["target"], "A")
 
+    def test_guest_stuck_bypasses_reverse_cooldown_and_mentions_blocked_downstream(self):
+        """#333：借用机持续 guest_block 受阻时豁免反向冷却，且关键上游挪法文案明确指出挡住下游依赖任务数。"""
+        hb = _host("B", [_offer("pa", "A", src_end_h=10, step_h=2, n=2, idle=True)])
+        prev = RB.suggest([hb], None, NOW)
+        self.assertEqual(prev["pa"]["target"], "B")
+
+        # 5 分钟后借用机 B 持续 guest_block 受阻，且队尾 u1 挡住了下游 30 个依赖任务
+        hb_stuck = _host(
+            "B",
+            [],
+            todo=[{"project": "pa", "root": "/proj", "queue": "q.txt", "jobs": ["u1"]}],
+        )
+        hb_stuck["status"]["guest"] = {"stuck": True, "block": "借来的主机：内存超预留，暂不放行", "stuck_gpus": [], "stuck_since": NOW - 700}
+        hb_stuck["status"]["plan"] = {
+            "lanes": [{"kind": "queue", "root": "/proj", "queue": "q.txt", "project": "pa", "jobs": [], "stuck": "借来的主机：内存超预留，暂不放行", "stuck_dep": None}]
+        }
+        off_a = {
+            "project": "pa",
+            "local": False,
+            "lane": None,
+            "free": NOW,
+            "ends": {"B|/proj|q.txt": None},
+            "jobs": [
+                {
+                    "host": "B",
+                    "root": "/proj",
+                    "queue": "q.txt",
+                    "name": "u1",
+                    "there": None,
+                    "rest": 0,
+                    "end": NOW + 1800,
+                    "own": NOW,
+                    "dep": False,
+                    "blocks": [f"down_{i}" for i in range(30)],
+                    "blocks_n": 30,
+                }
+            ],
+            "why": None,
+            "stop": None,
+            "idle": True,
+        }
+        ha = _host("A", [off_a], ngpus=1)
+        out = RB.suggest([hb_stuck, ha], prev, NOW + 300)
+        self.assertEqual(out["pa"]["target"], "A")
+        self.assertIn("它挡住了下游 30 个依赖任务", out["pa"]["text"])
+
+    def test_dep_chain_wakes_detects_blocked_upstream_and_respects_free_capacity(self):
+        """#333：上游卡在持续受阻借用机/掉线/drain 导致下游 after= 链路空等，且集群有空位时生成 dep_blocked wake；无空位或纯串行不误报。"""
+        from labmon import waits as WT
+
+        hb_stuck = _host(
+            "B",
+            [],
+            todo=[{"project": "pa", "root": "/proj", "queue": "up.txt", "jobs": ["u1"]}],
+        )
+        hb_stuck["status"]["guest"] = {"stuck": True, "block": "借来的主机：内存超预留，暂不放行", "stuck_gpus": [], "stuck_since": NOW - 700}
+        hb_stuck["status"]["plan"] = {
+            "lanes": [{"kind": "queue", "root": "/proj", "queue": "up.txt", "project": "pa", "jobs": [], "stuck": "借来的主机：内存超预留，暂不放行", "stuck_dep": None}]
+        }
+        # 自用机 A 上有汇总任务 s1 after=u1，后面串行跟着 s2..s30（共 30 个受阻下游）
+        hc_down = _host(
+            "A",
+            [],
+            ngpus=1,
+            running=[{"name": "busy0", "gpus": ["G0"]}],
+            todo=[{
+                "project": "pa",
+                "root": "/proj",
+                "queue": "down.txt",
+                "jobs": [f"s{i}" for i in range(1, 31)],
+                "deps": {"s1": [["pa", "u1"]]},
+            }],
+        )
+        # 无空闲机且无 rebalance 跨机建议时：不发 dep_blocked
+        self.assertEqual(RB.dep_chain_wakes([hb_stuck, hc_down], {}, NOW), [])
+
+        # 有第三台空闲机 C 时：穿透识别全部 30 个下游并定向唤醒 pa
+        hc_free = _host("C", [], ngpus=2, running=[])
+        wakes = RB.dep_chain_wakes([hb_stuck, hc_down, hc_free], {}, NOW)
+        self.assertEqual(len(wakes), 1)
+        w = wakes[0]
+        self.assertEqual(w["key"], "dep_blocked:pa:B:u1")
+        self.assertEqual(w["projects"], ["pa"])
+        self.assertIn("30 个下游任务", w["msg"])
+        self.assertIn("C", w["msg"])
+
+        # waits._wakes 定向给 pa，不唤醒无关项目 pb
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            ov = Path(td) / "snapshot.json"
+            ov.write_text(json.dumps({"wake": wakes}))
+            self.assertIn("dep_blocked:pa:B:u1", WT._wakes("pa", {"A"}, overview=ov))
+            self.assertNotIn("dep_blocked:pa:B:u1", WT._wakes("pb", {"A"}, overview=ov))
+
+        # 源机掉线（health.down）同样能穿透唤醒
+        hb_down = _host(
+            "B",
+            [],
+            todo=[{"project": "pa", "root": "/proj", "queue": "up.txt", "jobs": ["u1"]}],
+        )
+        hb_down["health"] = {"state": "down", "since": NOW - 600}
+        wakes_down = RB.dep_chain_wakes([hb_down, hc_down, hc_free], {}, NOW)
+        self.assertEqual(len(wakes_down), 1)
+        self.assertIn("主机掉线", wakes_down[0]["msg"])
+
+        # 纯串行清单（无 after= 依赖）不误报 dep_blocked
+        hb_serial = _host(
+            "B",
+            [],
+            todo=[{"project": "pa", "root": "/proj", "queue": "up.txt", "jobs": ["u1", "u2", "u3"]}],
+        )
+        hb_serial["status"]["guest"] = {"stuck": True, "block": "借来的主机：内存超预留，暂不放行"}
+        self.assertEqual(RB.dep_chain_wakes([hb_serial, hc_free], {}, NOW), [])
+
 
 if __name__ == "__main__":
     unittest.main()

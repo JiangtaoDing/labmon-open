@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 
 from .config import STALE_S, fmt_dur, fmt_time, member_owner, pool_host_id
+from .worker.common import GUEST_STUCK_S
 from .worker.pure import is_hold, person_use
 from .worker.sched import fair_key
 
@@ -77,6 +78,13 @@ def _needs_miss(jobs: list) -> list[str]:
     return list(seen)
 
 
+def _blocked_count(jobs: list) -> int:
+    """受阻源车道豁免放行的关键上游任务挡住的下游依赖任务去重总数（#333）。"""
+    names = {x for j in jobs for x in j.get("blocks") or ()}
+    max_n = max((int(j.get("blocks_n") or 0) for j in jobs), default=0)
+    return max(len(names), max_n)
+
+
 def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = None) -> str:
     """建议的一句话（告警与两个页面都用它）：把哪台哪条清单（写全目录：同项目几个目录下常有同名清单）的哪几行挪到哪台、接在哪
     （要新建的写出原清单的目录与项目 id：任务在清单的目录下跑、读这条清单的 .env，挪来的一批同一种环境）、整批从何时提前到何时、
@@ -95,6 +103,8 @@ def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = 
         when = f"整批预计从 {fmt_time(p['from'])} 提前到 {fmt_time(p['to'])}（早 {fmt_dur(p['from'] - p['to'])}）"
     else:
         when = f"整批预计 {fmt_time(p['to'])} 跑完（现在有任务在原处跑不了，整批何时跑完推不出）"
+    blk_n = _blocked_count(p.get("jobs") or [])
+    blk = f"；它挡住了下游 {blk_n} 个依赖任务" if blk_n > 0 else ""
     par_dep = "；原清单的并行窗口被等依赖的行占满" if p.get("par_dep_full") or any(j.get("par_dep_full") for j in p.get("jobs") or ()) else ""
     miss = p.get("needs_miss") or _needs_miss(p.get("jobs") or [])
     if miss:
@@ -110,17 +120,17 @@ def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = 
              else f"接在 {lane} 后面" if lane else None)
     add_to = (pool_target or {}).get(tid)
     if p.get("local") and lane:        # 同机挪到另一条早跑完的清单（#110）：车道数不变，原清单在同一台排到别的清单跑完后才跑完
-        return f"把 {what} 挪到同一台上另一条早跑完的清单（{where}{tail}）：{when}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}"
+        return f"把 {what} 挪到同一台上另一条早跑完的清单（{where}{tail}）：{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}"
     if p.get("local"):                 # 同机多开一条车道（#43）：剪到新的长期清单，与原清单同目录、同环境
         # 推演只在没吃满的卡上排（offer 的 gpus）：单机登记时照样限卡，否则真放行可能放到吃满的卡上（Codex 审 #63）；
         # 独占共有池（add_to）须经池入口提交，不带单机专属的 --gpus
         gp = f" --gpus {','.join(map(str, p['gpus']))}" if p.get("gpus") and not add_to else ""
         return (f"在 {label.get(tid, tid)} 上多开一条车道：把 {what} 剪到同目录新清单（独立 QUEUE_STATE/QUEUE_LOGS，见 alerts.md）并 "
                 f"labmon worker add {add_to or tid} {p['jobs'][0]['root']} 新清单 --project {proj}{gp}{tail}："
-                f"{when}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
+                f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
     where = where or (f"新建同目录清单（独立 QUEUE_STATE/QUEUE_LOGS，见 alerts.md）并 "
                       f"labmon worker add {add_to or tid} {p['jobs'][0]['root']} 新清单 --project {proj}")
-    return f"把 {what} 挪到 {label.get(tid, tid)}（{where}{tail}）：{when}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}"
+    return f"把 {what} 挪到 {label.get(tid, tid)}（{where}{tail}）：{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}"
 
 
 def log_text(msg: str) -> str:
@@ -261,11 +271,24 @@ def _prev_dir(was: dict | None, t: float) -> dict | None:
     return None
 
 
-def _is_reverse(opt: dict, pdir: dict | None, late: set[str]) -> bool:
-    """候选跨主机挪法是否在冷却窗内与最近一次建议反向（原目标成源、原源成目标），且非 borrow_cut 紧急抢救（#297）。"""
+def _guest_stuck_lanes(hosts: list[dict]) -> set[str]:
+    """借用机持续受阻（guest.stuck 为真且推演车道标为非依赖卡住）的车道键集合（#333）：与 borrow_cut 一并豁免反向冷却。"""
+    out: set[str] = set()
+    for e in hosts:
+        st = e.get("status") or {}
+        if not (st.get("guest") or {}).get("stuck"):
+            continue
+        for ln in (st.get("plan") or {}).get("lanes") or []:
+            if ln.get("kind") == "queue" and ln.get("stuck") and not ln.get("stuck_dep") and ln.get("root") and ln.get("queue"):
+                out.add(f"{e['id']}|{ln['root']}|{ln['queue']}")
+    return out
+
+
+def _is_reverse(opt: dict, pdir: dict | None, urgent: set[str]) -> bool:
+    """候选跨主机挪法是否在冷却窗内与最近一次建议反向（原目标成源、原源成目标），且非 borrow_cut / 持续 guest_block 紧急抢救（#297、#333）。"""
     if not pdir or opt.get("local"):
         return False
-    if {_lane(j) for j in opt["jobs"]} & late:
+    if {_lane(j) for j in opt["jobs"]} & urgent:
         return False
     srcs = {j["host"] for j in opt["jobs"]}
     return pdir["dst"] in srcs and opt["target"] in pdir["src"]
@@ -294,6 +317,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     label = {e["id"]: e.get("label") or e["id"] for e in hosts}
     pool_target = {e["id"]: pool_host_id(e["pool_id"]) for e in hosts if e.get("pool_exclusive") and e.get("pool_id")}
     late = {f"{e['id']}|{x.get('root')}|{x.get('queue')}" for e in hosts for x in (e.get("borrow") or {}).get("late") or []}
+    urgent = late | _guest_stuck_lanes(hosts)
     offs: dict = {}
     host_offs: dict[str, list[dict]] = {}
     live = _live(hosts)
@@ -347,7 +371,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                        "before": None if any(j.get("dep") for j in o["jobs"][:k]) else o.get("before"),
                        "jobs": o["jobs"][:k], "from": f, "to": new,
                        "local": bool(o.get("local")), "gpus": o.get("gpus"), "_orig": orig_o}
-                if _is_reverse(opt, pdir, late):
+                if _is_reverse(opt, pdir, urgent):
                     continue
                 there = _idle_gain(o["jobs"][:k], GAIN_MIN_S * half) if o.get("idle") and not o.get("local") else False
                 if there is not False:
@@ -464,3 +488,145 @@ def _est_text(est: list, proj: str, label: dict) -> str:
     where = "；".join(f"{label.get(h, h)}" + ("（同机多开一条车道）" if o.get("local") else " ") + f"接 {o['stop']} 时" for h, o in est)
     return (f"有主机有空，但推演算不出挪过去能提前多少：{where}没有估时（同类没跑过，清单也没写 est_min）。"
             f"给这类行写 est_min=（分钟，粗估就行），或 labmon worker fit <主机> <目录> <清单> --list --project {proj} 看此刻能再开几条车道")
+
+
+def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float) -> list[dict]:
+    """全局穿透识别「上游滞留在持续受阻车道导致下游 after= 链路空等」并生成去重 wake（#333）：
+    - 受阻源：掉线（health.down）、worker 停止（stopped）、drain、借用约定截止（borrow.late）、借用机持续对方用回（guest.stuck 或 borrow.back 满 GUEST_STUCK_S）；
+    - 下游穿透：沿全集群未暂停车道的 todo[].deps 与串行顺序 BFS 收集受阻下游任务；
+    - 仅当集群存在其他可用空位（本轮 rebalance 跨机建议或其他可达非受阻主机有空闲卡/完全空闲）时发出，key 按 dep_blocked:<项目>:<上游主机>:<上游任务> 去重。"""
+    rebal = rebal or {}
+    label = {e["id"]: e.get("label") or e["id"] for e in hosts}
+    pool_target = {e["id"]: pool_host_id(e["pool_id"]) for e in hosts if e.get("pool_exclusive") and e.get("pool_id")}
+    blocked_up: dict[tuple[str, str], dict] = {}
+    direct_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    serial_next: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    free_cands: list[tuple[dict, int]] = []
+    has_ma = any(e.get("member_auto") for e in hosts)
+    owner_fn = acc_fn = None
+    if has_ma:
+        from . import users as U
+        owner_fn, acc_fn = U.owner_of, U.account
+
+    for e in hosts:
+        if e.get("ephemeral") or e.get("lan_off"):
+            continue
+        hid, st = e["id"], e.get("status") or {}
+        run_set = {(j.get("root"), j.get("queue"), j.get("name")) for j in st.get("running") or []}
+        bw = e.get("borrow") or {}
+        g = st.get("guest") or {}
+        ovrs = st.get("overrides") or []
+        host_why = None
+        if (e.get("health") or {}).get("state") == "down":
+            host_why = "主机掉线"
+        elif e.get("stopped"):
+            host_why = "worker 已停止"
+        elif any(o.get("kind") == "drain" for o in ovrs):
+            host_why = "主机 drain 中"
+        elif g.get("stuck") and g.get("block"):
+            host_why = "借用机对方持续用回暂停放行"
+        elif bw.get("back") and bw.get("back_since") and t - float(bw["back_since"]) >= GUEST_STUCK_S:
+            host_why = "借用机对方持续用回暂停放行"
+
+        late_lanes = {(x.get("root"), x.get("queue")) for x in bw.get("late") or []}
+        plan_stuck = {(ln.get("root"), ln.get("queue")): ln.get("stuck") for ln in (st.get("plan") or {}).get("lanes") or []
+                      if ln.get("kind") == "queue" and ln.get("stuck") and not ln.get("stuck_dep")}
+        guest_stuck_flag = bool(g.get("stuck"))
+        for ln in st.get("todo") or []:
+            proj, root, queue = ln.get("project"), ln.get("root"), ln.get("queue")
+            if not proj or not root or not queue or ln.get("held") in ("paused", "pause"):
+                continue
+            lkey = (root, queue)
+            why = (host_why or ("车道 drain 中" if ln.get("held") == "drain" else
+                                "借用约定截止挡住" if lkey in late_lanes else
+                                "借用机对方持续用回暂停放行" if guest_stuck_flag and lkey in plan_stuck else None))
+            if why:
+                for n in ln.get("jobs") or []:
+                    if not is_hold(n) and (root, queue, n) not in run_set:
+                        blocked_up.setdefault((proj, n), {"host": hid, "label": label.get(hid, hid), "root": root,
+                                                          "queue": queue, "why": why, "proj": proj, "name": n})
+            if e.get("worker_up") and not e.get("stopped"):
+                pend = [n for n in ln.get("jobs") or [] if (root, queue, n) not in run_set]
+                for n, ds in (ln.get("deps") or {}).items():
+                    if (root, queue, n) in run_set:
+                        continue
+                    for d in ds or ():
+                        if isinstance(d, (list, tuple)) and len(d) >= 2:
+                            direct_deps.setdefault((d[0], d[1]), set()).add((proj, n))
+                if (ln.get("par") or 1) <= 1 and len(pend) > 1:
+                    for prev_n, cur_n in zip(pend, pend[1:]):
+                        serial_next.setdefault((proj, prev_n), set()).add((proj, cur_n))
+
+        if e.get("worker_up") and not e.get("stopped") and not host_why and not bw.get("returning") and not g.get("stuck"):
+            gpus = (st.get("info") or {}).get("gpus") or []
+            running_non_hold = [j for j in st.get("running") or [] if not is_hold(j.get("name"))]
+            if gpus:
+                busy_g = {u for j in running_non_hold for u in (j.get("gpus") or ())}
+                idle_cards = max(0, len(gpus) - len(busy_g))
+                if idle_cards > 0 or not running_non_hold:
+                    free_cands.append((e, idle_cards))
+            elif not running_non_hold:
+                free_cands.append((e, 0))
+
+    if not blocked_up or not direct_deps:
+        return []
+
+    def can_use(e: dict, proj: str) -> bool:
+        if not e.get("member_auto"):
+            return True
+        mo = member_owner(e)
+        if not mo:
+            return False
+        ma = acc_fn(mo) if acc_fn else None
+        po = (owner_fn(proj) or "").lower() if owner_fn else ""
+        if ma and ma.get("role") == "admin":
+            return not po or po == mo
+        return po == mo
+
+    out: list[dict] = []
+    for up_key, up in sorted(blocked_up.items()):
+        roots = direct_deps.get(up_key)
+        if not roots:
+            continue
+        seen = {up_key}
+        stack = []
+        affected: set[tuple[str, str]] = set()
+        for r in roots:
+            if r not in seen:
+                seen.add(r)
+                affected.add(r)
+                stack.append(r)
+        while stack:
+            cur = stack.pop()
+            for nxt in (direct_deps.get(cur) or set()) | (serial_next.get(cur) or set()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    affected.add(nxt)
+                    stack.append(nxt)
+        if not affected:
+            continue
+        by_proj: dict[str, list[str]] = {}
+        for dp, dn in sorted(affected):
+            by_proj.setdefault(dp, []).append(dn)
+        for proj, ns in sorted(by_proj.items()):
+            rb = rebal.get(proj) or {}
+            rb_target = rb.get("target") if (rb.get("target") and not rb.get("local") and rb.get("target") != up["host"]) else None
+            avail = [(e, ic) for e, ic in free_cands if e["id"] != up["host"] and can_use(e, proj)]
+            if not rb_target and not avail:
+                continue
+            if rb_target:
+                tgt_s = pool_target.get(rb_target) or rb_target
+                hint = f"已有跨机挪法建议指向 {label.get(rb_target, rb_target)}（目标 {tgt_s}），请尽快挪走该上游任务解堵"
+            else:
+                top = [f"{label.get(e['id'], e['id'])}" + (f"（空 {ic} 卡）" if ic > 0 else "（空闲）") for e, ic in avail[:3]]
+                first_id = pool_target.get(avail[0][0]["id"]) or avail[0][0]["id"]
+                hint = (f"集群仍有空闲主机：{'、'.join(top)}；建议把 {up['name']} 挪过去跑"
+                        f"（labmon worker add {first_id} {up['root']} 新清单 --project {up['proj']}）")
+            sample = "、".join(ns[:3]) + (f" 等 {len(ns)} 个" if len(ns) > 3 else "")
+            out.append({
+                "key": f"dep_blocked:{proj}:{up['host']}:{up['name']}",
+                "projects": [proj],
+                "msg": (f"下游依赖链空等：{up['label']} 上 {up['root'].rstrip('/')}/{up['queue']} 的上游任务 {up['name']} "
+                        f"因{up['why']}滞留未跑，导致本项目 {len(ns)} 个下游任务（{sample}）空等；{hint}"),
+            })
+    return out
