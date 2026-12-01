@@ -835,6 +835,7 @@ class RemoteTest(unittest.TestCase):
         self.assertIn("已重启看板", d["text"])
         self.assertIn("已更新 worker", d["text"])
         self.assertIn("已更新 skill", d["text"])
+        self.assertIn("；skill 已更新（改了 SKILL.md），请重读对应文件", d["text"])
         self.assertIn("labmon update", d["text"])
         self.assertIn("c5 提交标题 5", d["text"])
         self.assertNotIn("c6 提交标题 6", d["text"])
@@ -855,6 +856,7 @@ class RemoteTest(unittest.TestCase):
         self.assertEqual(len(deploy_keys), 1, got1)
         self.assertIn("部署 ", got1[deploy_keys[0]])
         self.assertIn("abcdef1", got1[deploy_keys[0]])
+        self.assertIn("skill 已更新（改了 SKILL.md），请重读对应文件", got1[deploy_keys[0]])
         # 第二轮不重报
         self.assertEqual(WT.wait_check(cfg1, out1, sf1, overview=ov), {})
 
@@ -868,6 +870,8 @@ class RemoteTest(unittest.TestCase):
         self.assertEqual(code, 200, d)
         self.assertEqual(d["notified"], ["p-active-2"])
         self.assertEqual(d["skipped"], ["p-archived", "no-such"])
+        self.assertEqual(d["text"], "看板已部署到 fedcba9（已重启看板）：fedcba9 fix: 定向通知")
+        self.assertNotIn("请重读对应文件", d["text"])
 
     def test_worker_start_route(self):
         """部署后拉起 worker 经 POST /api/worker/start（服务端 workerctl.run_out）。"""
@@ -1106,6 +1110,54 @@ feature/untracked|
             del_count = DP.auto_clean_branches()
             self.assertEqual(del_count, 0)
             self.assertTrue(any("自动清理分支跳过（不影响部署）" in e for e in errs))
+
+
+class TellSkillTest(unittest.TestCase):
+    """#373：deploy/tell 含 skills/lab-experiments/ 改动时列出具体变更文件并提醒重读，不含时保持原样。"""
+
+    def test_tell_text_with_skill_files(self):
+        from labmon import deploy as LD, dist as DI
+
+        files = [
+            "labmon/serve.py",
+            "skills/lab-experiments/references/guide.md",
+            "skills/lab-experiments/SKILL.md",
+            "skills/lab-experiments/SKILL.md",
+            "skills/lab-experiments/",
+        ]
+        self.assertEqual(DI.skill_files(files), ["SKILL.md", "references/guide.md"])
+
+        text = LD.tell_text("abcdef1234567", ["abcdef1 feat: 更新 skill"], files, restart=True, worker=False)
+        self.assertEqual(
+            text,
+            "看板已部署到 abcdef1（已重启看板、已更新 skill）：abcdef1 feat: 更新 skill；"
+            "skill 已更新（改了 SKILL.md、references/guide.md），请重读对应文件",
+        )
+
+        # 无 commits 摘要且仅改 skill 文件（不重启看板）
+        only_skill = LD.tell_text("abcdef1", [], ["skills/lab-experiments/SKILL.md"], restart=False, worker=False)
+        self.assertEqual(
+            only_skill,
+            "看板已部署到 abcdef1（已更新 skill）；skill 已更新（改了 SKILL.md），请重读对应文件",
+        )
+
+        # 超过 12 个文件时复用 dist.skill_changes_text 截断
+        many = [f"skills/lab-experiments/f{i:02d}.md" for i in range(13)]
+        many_text = LD.tell_text("abcdef1", [], many, restart=False, worker=False)
+        self.assertIn("等 13 处），请重读对应文件", many_text)
+
+    def test_tell_text_without_skill_files(self):
+        from labmon import deploy as LD
+
+        text = LD.tell_text("fedcba9876543", ["fedcba9 fix: 常规修复"], ["labmon/serve.py"], restart=True, worker=False)
+        self.assertEqual(text, "看板已部署到 fedcba9（已重启看板）：fedcba9 fix: 常规修复")
+        self.assertNotIn("skill 已更新", text)
+        self.assertNotIn("请重读对应文件", text)
+
+        # 仅含其他 skills/ 子目录时，不附带空的重读文件提示
+        other = LD.tell_text("fedcba9", [], ["skills/other-skill/README.md"], restart=False, worker=False)
+        self.assertEqual(other, "看板已部署到 fedcba9（已更新 skill）")
+        self.assertNotIn("请重读对应文件", other)
 
 
 if __name__ == "__main__":

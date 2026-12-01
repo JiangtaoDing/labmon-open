@@ -44,7 +44,8 @@ from .workerctl import DEPLOY_REF
 HERE = Path(__file__).resolve().parent
 NAME = "labmon"
 SKILL = "lab-experiments"
-MIRROR = ("README.md", "docs", "examples", f"skills/{SKILL}")   # 照仓库的相对位置放进包目录；docs 只取一级的 .md
+SKILL_REL = f"skills/{SKILL}"
+MIRROR = ("README.md", "docs", "examples", SKILL_REL)   # 照仓库的相对位置放进包目录；docs 只取一级的 .md
 _CACHE: dict = {}
 _LOCK = threading.Lock()
 
@@ -633,6 +634,13 @@ def skill_changes(old: Path, new: Path) -> list[str]:
     return out
 
 
+def skill_files(files: list[str]) -> list[str]:
+    """从仓库相对路径列表里提取 skill 目录下的相对文件，去重且 SKILL.md 排第一。"""
+    prefix = f"{SKILL_REL}/"
+    seen = {f[len(prefix):] for f in files if isinstance(f, str) and f.startswith(prefix) and f[len(prefix):]}
+    return sorted(seen, key=lambda n: (n != "SKILL.md", n))
+
+
 def skill_changes_text(changes: list[str]) -> str:
     return "、".join(changes[:12]) + (f" 等 {len(changes)} 处" if len(changes) > 12 else "")
 
@@ -644,7 +652,7 @@ def skill_note(changes: list[str], old: str, new: str, then: str) -> str:
 
 @functools.lru_cache(maxsize=32)
 def _skill_diff_cached(old_commit: str, new_commit: str, repo_key: str) -> tuple[str, ...]:
-    skill_rel = f"skills/{SKILL}"
+    skill_rel = SKILL_REL
     try:
         top = _git("rev-parse", "--show-toplevel")
         changed_files = _git("diff", "--name-only", f"{old_commit}..{new_commit}", "--", skill_rel, cwd=top)

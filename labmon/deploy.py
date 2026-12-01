@@ -78,6 +78,8 @@ def should_notify(files: list[str]) -> bool:
 def tell_text(commit: str, commits: list[str], files: list[str], *,
               restart: bool | None = None, worker: bool | None = None) -> str:
     """拼出部署验收通过后经 records.tell 发给实验会话的中文提示。"""
+    from . import dist as DI
+
     short = commit.strip()[:7]
     restarted = any(not is_doc(f) for f in files) if restart is None else bool(restart)
     wk = has_worker(files) if worker is None else bool(worker)
@@ -95,7 +97,10 @@ def tell_text(commit: str, commits: list[str], files: list[str], *,
     summary = "；".join(clean[:TELL_COMMITS_MAX])
     if len(clean) > TELL_COMMITS_MAX:
         summary += f" 等共 {len(clean)} 条"
-    return f"看板已部署到 {short}{scope}：{summary}" if summary else f"看板已部署到 {short}{scope}"
+    base = f"看板已部署到 {short}{scope}：{summary}" if summary else f"看板已部署到 {short}{scope}"
+    if (sf := DI.skill_files(files)):
+        return f"{base}；skill 已更新（改了 {DI.skill_changes_text(sf)}），请重读对应文件"
+    return base
 
 
 def tell_sessions(commit: str, commits: list[str] = (), files: list[str] = (), *,
