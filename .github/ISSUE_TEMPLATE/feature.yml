@@ -1,10 +1,13 @@
 name: 功能 / 改行为
 description: 新功能，或改现有行为（调度、保活、借用、平台操作、数据契约、页面）
-labels: [enhancement]
+labels: [enhancement, needs-triage]
 body:
   - type: markdown
     attributes:
       value: |
+        **职责边界**：labmon 负责实验室 GPU 服务器的算力调度（排队、准入、依赖、算力池）、运行监控、告警与权限管理。
+        **非目标**：代码同步/版本管理/源码快照、Python/conda 环境管理、具体训练逻辑编排不在本仓库职责范围内。
+
         此仓库公开。请只提供合成复现或脱敏摘要，用示例人物、主机、地址与项目名。
         不上传生产日志、原始截图、配置、身份、私有报告编号与关联或秘密；原始证据留在受权看板或私有维护记录。
   - type: markdown

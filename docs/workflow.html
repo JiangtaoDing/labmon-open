@@ -168,8 +168,8 @@ html { scroll-behavior: smooth; }
         <!-- 第一行：左到右 -->
         <g>
           <rect class="node" x="20" y="24" width="200" height="96" rx="6"/><rect class="tab-main" x="20" y="24" width="6" height="96" rx="2"/>
-          <text class="n" x="38" y="46">1</text><text class="t" x="54" y="47">开 Issue、定档</text>
-          <text class="s" x="38" y="72">实验会话报给看板</text><text class="s" x="38" y="90">总控转成 Issue</text><text class="s" x="38" y="108">拿不准往高一档放</text>
+          <text class="n" x="38" y="46">1</text><text class="t" x="54" y="47">分诊、开 Issue、定档</text>
+          <text class="s" x="38" y="72">新报告/外部单先只读分诊</text><text class="s" x="38" y="90">四步核查、五态裁决并留痕</text><text class="s" x="38" y="108">仅 ACCEPT_AUTO 自动开工</text>
         </g>
         <g>
           <rect class="node" x="260" y="24" width="200" height="96" rx="6"/><rect class="tab-agent" x="260" y="24" width="6" height="96" rx="2"/>
@@ -226,7 +226,7 @@ html { scroll-behavior: smooth; }
           <marker id="ahnb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head back" d="M0,0 L10,5 L0,10 z"/></marker>
         </defs>
         <g><rect class="node" x="8" y="8" width="290" height="62" rx="6"/><rect class="tab-main" x="8" y="8" width="6" height="62" rx="2"/>
-          <text class="n" x="24" y="32">1</text><text class="t" x="40" y="33">开 Issue、定档</text><text class="s" x="24" y="56">总控会话；拿不准往高一档放</text></g>
+          <text class="n" x="24" y="32">1</text><text class="t" x="40" y="33">分诊、开 Issue、定档</text><text class="s" x="24" y="56">新报告/外部单先只读分诊；定档往高放</text></g>
         <g><rect class="node" x="8" y="94" width="290" height="62" rx="6"/><rect class="tab-agent" x="8" y="94" width="6" height="62" rx="2"/>
           <text class="n" x="24" y="118">2</text><text class="t" x="40" y="119">设计说明</text><text class="s" x="24" y="142">第 2 档根因 + 改法；问题分三类</text></g>
         <g><rect class="node" x="8" y="180" width="290" height="62" rx="6"/><rect class="tab-human" x="8" y="180" width="6" height="62" rx="2"/>
@@ -263,7 +263,7 @@ html { scroll-behavior: smooth; }
   <p class="prose"><b>用 Goal 接续跨阶段任务。</b>总控对已授权的跨阶段任务主动开 Goal，写清交付、所需部署和验收。已有同一任务的活动 Goal 就接着用，短问答与单步操作当场完成。没有 Goal 工具或已有其他活动 Goal 时，用现有 Issue 检查点接续。途中提问简短回应后继续，并纳入新信息。明确暂停、取消或改变目标时按最新指令处理。完成所需交付、部署与验收后再标记完成。</p>
 
   <ol class="steps prose">
-    <li><div><b>开 Issue、定档。</b>总控会话开 Issue，并凭正文定档、决定合不合批，拿不准就往高一档放；实验会话撞上 labmon 的问题用 <code>labmon report</code> 报给看板（<a href="#experiment">见下</a>）。改工作流本身的打 <code>workflow</code> 标签。实现者发现超出本档时在 Issue 上写一句再升档，只升不降。</div></li>
+    <li><div><b>分诊、开 Issue、定档。</b>总控会话开 Issue 并凭正文定档、决定合不合批，拿不准就往高一档放。凡 <code>issue_watch.py</code> 捕获的新问题报告（<a href="#experiment">见下</a>）或非维护者提交的新 GitHub Issue（默认带 <code>needs-triage</code>），总控先按需派发一只只读<b>分诊子代理（Triage）</b>（单条或整批一次审完即回收，不常驻）执行 4 步核查：三处查重（公开仓库 open/近期 closed Issue 与在途 PR、本地私有台账 <code>triage.jsonl</code>、同批互查）、只读事实核实、范围门槛裁决、输出五态裁决（<code>ACCEPT_AUTO</code> / <code>ACCEPT_NEED_APPROVAL</code> / <code>DUPLICATE</code> / <code>OUT_OF_SCOPE</code>（含 <code>WONTFIX</code>）/ <code>NEED_INFO</code>）并落账。仅 <code>ACCEPT_AUTO</code> 自动开工；功能/边界类走 <code>ACCEPT_NEED_APPROVAL</code> 等维护者拍板；拦截项私有留痕并一行简报维护者。改工作流本身的打 <code>workflow</code> 标签；实现者发现超出本档时在 Issue 上写一句再升档，只升不降。</div></li>
     <li><div><b>设计说明。</b>第 2 档每个 Issue 写一条“根因 + 改法”评论。第 3、4 档按 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#设计说明模板">模板</a> 写：目标与证据、参考的现有做法、方案、通用机制还是个案适配、失败与边界场景（先用测试桩试）、<a href="#dims">14 维</a>影响（第 3 档只展开涉及的维度，其余一行“无关：维度号 + 理由”）。问题分<a href="#lists">三类</a>：自己定、按推荐先做、必须等。</div></li>
     <li><div><b>维护者定。</b>只有“必须等”的停在这里，不设超时自动通过；自己定的写证据，按推荐先做的接着实现、在 PR 正文列出。第 3 档没有“必须等”的就不停。批复由总控会话把原话贴回 Issue。</div></li>
     <li><div><b>worktree 实现。</b>第 3 档由同一个 agent 从设计做到实现，第 4 档的设计者定了也接着实现，不中途换人。主 checkout 只放 main。代码、测试、文档在同一个分支改；概念先查<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/concepts.md">唯一实现表</a>（<code>docs/concepts.md</code>，不随 AGENTS.md 自动加载），取代旧做法时同一次提交删掉旧的。一批里每个 Issue 一个提交，提交信息带号。</div></li>
@@ -296,7 +296,7 @@ html { scroll-behavior: smooth; }
   <h2>角色、子 agent 分工与强度档</h2>
   <p class="prose"><b>总控会话</b>是仓库主目录里和维护者对话的那个会话：开 Issue、定档与合批、派子 agent、转达维护者的决定、读几行的报告，PR 合并后把它从会话的 PR 栏关掉，不自己读整份代码与日志，不改代码，不部署。例外只有第 0 档急修。worktree 里另起的会话与派出的子 agent 照自己 brief 的分工做。</p>
   <p class="prose"><b>部署 agent 不在 worktree 里派</b>（不加 worktree 隔离，直接在主 checkout 派工）：worktree 里的 agent 对主 checkout 执行不了 git，拉不了代码、重启不了看板。直接提交 main 的改动也一样，在 worktree 里改完推到 <code>origin main</code>，随下一批由部署 agent 在主 checkout 收尾。</p>
-  <p class="prose"><b>总控的等待</b>：总控自己在主 checkout 后台挂 <code>python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token</code>，输出不重定向。每 5 分钟查 GitHub Issue 和看板报告；退出码 0 先重挂再处理新条目，报告只输出编号、报告人和时刻。非 0 或出现 Traceback 时不重挂，看最后几行查原因。查报告原文在看板「记录 → 问题报告」或经接口 <code>/records.json?cat=report</code>（用管理员 <code>client.token</code>，不用 <code>admin.token</code>；<code>labmon records</code> 不含问题报告）。续接、应用重启后总控重新挂上。</p>
+  <p class="prose"><b>总控的等待与按需只读分诊</b>：总控自己在主 checkout 后台挂 <code>python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token</code>，输出不重定向。每 5 分钟查 GitHub Issue 和看板报告；退出码 0 先重挂再处理新条目，报告只输出编号、报告人和时刻。非 0 或出现 Traceback 时不重挂，看最后几行查原因。查报告原文在看板「记录 → 问题报告」或经接口 <code>/records.json?cat=report</code>（用管理员 <code>client.token</code>，不用 <code>admin.token</code>；<code>labmon records</code> 不含问题报告）。捕获到新报告或非维护者新 Issue 时，先按需派只读分诊子代理（单条或整批一次审完即回收）做三处查重、事实核实、范围门槛裁决并输出五态结论，经 <code>python3 -I tools/issue_watch.py triage add/list/find</code> 读写本地私有台账 <code>$LABMON_STATE/issue_watch/triage.jsonl</code>（不入库不公开）。仅 <code>ACCEPT_AUTO</code> 自动按档开工，<code>ACCEPT_NEED_APPROVAL</code> 等维护者拍板，拦截项私有留痕并一行简报维护者。续接、应用重启后总控重新挂上。</p>
   <p class="prose"><b>自己开的 Issue 不报</b>（Issue #50）：总控或子 agent 用 <code>gh issue create</code> 开了 Issue，紧接着跑一次 <code>python3 -I tools/issue_watch.py mark N</code> 把它记为已见。脚本每轮查之前重读已见列表、与内存里的取并集，中途 mark 的号不报、也不会被覆盖掉；还没有已见列表时 mark 不写，首次 wait 会把现有的全记为已见。</p>
   <p class="prose">总控按派工环境选择对应列，各环境共用分档、分工和检查点。GitHub 上的 Codex PR 主审仍在 PR 上单独触发。</p>
   <div class="tbl">
@@ -304,6 +304,7 @@ html { scroll-behavior: smooth; }
       <thead><tr><th>做什么</th><th>Antigravity 模型 / 强度（默认 Gemini 池）</th><th>Claude 模型 / 强度</th><th>Codex 模型 / 推理强度</th></tr></thead>
       <tbody>
         <tr><td>Swarm <code>monitor</code>（防卡顿）</td><td><code>gemini-3.8-flash-low</code></td><td>—</td><td>—</td></tr>
+        <tr><td>分诊子代理（Triage，按需只读，单条或整批审完即回收）</td><td><code>gemini-3.8-flash-medium</code>（复杂查重/边界用 <code>gemini-4-neon-medium</code>）</td><td>Sonnet medium</td><td><code>gpt-6.1-sol</code> medium</td></tr>
         <tr><td>机械活、查状态、纯文档（第 1 档文档小修）</td><td><code>gemini-3.8-flash-medium</code></td><td>Sonnet medium</td><td><code>gpt-6.1-sol</code> medium</td></tr>
         <tr><td>部署，每批一个；脚本跑不了才手工走七步</td><td><code>gemini-3.8-flash-medium</code> 跑脚本；手工 <code>gemini-4-neon-medium</code></td><td>Sonnet low；手工 Sonnet medium</td><td><code>gpt-6.1-sol</code> low；手工 medium</td></tr>
         <tr><td>总控（<code>coordinator</code>）</td><td><code>gemini-4-neon-medium</code></td><td>Sonnet medium / Opus medium</td><td><code>gpt-6.1-sol</code> medium</td></tr>
@@ -426,8 +427,8 @@ html { scroll-behavior: smooth; }
   <ol class="chain" aria-label="报问题的四步">
     <li>实验会话向看板报告<small>写现象、证据、主机、时刻；原因写成“猜测”</small></li>
     <li>总控的等待发现报告<small>只读报告编号与报告人</small></li>
-    <li>总控评估，值得跟进的开单<small>查原文、核实、查重、判影响；开 <code>from-experiment</code> Issue 写评估结论，不派实现；只写脱敏摘要或合成复现，原报告与关联留私有；不值得开的记私有并告诉维护者</small></li>
-    <li>维护者说要做，再按档修<small>总控定档：单点小修直接提交 main，局部 bug 走小改，改行为的走设计说明</small></li>
+    <li>按需只读分诊并落私有台账<small>查原文脱敏后派只读分诊子代理做三处查重、事实核实与范围门槛裁决，结论经 <code>issue_watch.py triage add</code> 写入本地私有 <code>triage.jsonl</code>；原报告与关联不公开</small></li>
+    <li>按五态裁决推进或拦截<small><code>ACCEPT_AUTO</code> 脱敏开 <code>from-experiment</code> 单并按档自动修；<code>ACCEPT_NEED_APPROVAL</code> 等维护者拍板；重复/越界/缺信息拦截留痕并一行简报维护者</small></li>
   </ol>
 <pre><code>labmon report "&lt;一句话现象&gt;" --host "&lt;主机 id&gt;" --at "11-13 14:30" \
   --evidence "&lt;实际与预期、对实验的影响、日志证据&gt;"</code></pre>

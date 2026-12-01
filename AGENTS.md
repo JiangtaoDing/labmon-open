@@ -185,15 +185,26 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
 
 - 在主 checkout 里后台跑 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`，用安装好的 `labmon` 和 [报告令牌](docs/api.md#问题报告)。输出不重定向。脚本每 5 分钟查仓库 Issue 与看板报告，任一路失败不影响另一条，连续失败满 1 小时才往 stderr 提示。首次运行把现有 Issue 记为已见，首次看到的报告照报。两路的已见列表分别落盘。
 - 脚本退出码 0 时，总控先用相同命令重新挂上，再处理新 Issue（号、标题、标签与作者）与新报告（编号、报告人和时刻）。脚本非 0 或打出 Traceback 时**不重挂**，总控看最后几行查原因。
-- 等待只读报告元数据。总控在看板「记录 → 问题报告」或经接口 `/records.json?cat=report`（可带 `q=<编号>`，用管理员账号的 `client.token`，不用 `admin.token`；项目只读命令 `labmon records` 不含问题报告）按编号查原文，只做评估（现象是否属实、是否重复、影响多大），不派人实现（维护者 2026-11-20 定，#135）。值得跟进的用 `from-experiment` 标签开单并写评估结论，公开 Issue 只写脱敏后的现象摘要和合成复现；不值得开的记进私有记录并告诉维护者。是否做、什么时候做由维护者定，说要做时再按[「怎么开发」](#怎么开发)派人。只管问题报告：维护者在对话里直接交代的事、仓库里新来的 Issue 照原规则。原报告、报告人、报告编号与 Issue 的关联只留在受权看板或私有维护记录，不贴到公开仓库。开单前在私有记录核对关联以免重复。
+- 等待只读报告元数据。凡捕获到新问题报告，或非维护者提交的新 GitHub Issue（如带 `needs-triage` 标签的外部 Issue），总控不直接建单或派开发，先按需派一只**只读分诊子代理（Triage）**（单条或同一批新条目一次审完即回收，不常驻；按角色表选轻量/常规只读档）做 4 步核查：
+  1. **三处查重**：查公开仓库 open / 近期 closed Issue 与在途 PR；查本地私有分诊台账（`python3 -I tools/issue_watch.py triage find <关键词>` / `list`）；同批多条报告或 Issue 互查归并。
+  2. **事实核实**：总控先在看板「记录 → 问题报告」或经接口 `/records.json?cat=report`（可带 `q=<编号>`，用管理员账号的 `client.token`，不用 `admin.token`；项目只读命令 `labmon records` 不含问题报告）取脱敏必要上下文，分诊子代理只读查相关代码与文档，核验前提与现象是否成立、是否已修复。
+  3. **范围门槛裁决**：逐条对照「沟通与主动推进」的范围门槛与效率优先红线（labmon 只负责算力调度、监控、告警与权限；不接代码同步、环境管理、源码快照/哈希、版本服务或池内实验依赖编排）。
+  4. **五态裁决输出**：
+     - `ACCEPT_AUTO`：确认属实 bug、第 1 档文档纠错或明确范围内的低风险小修 → 总控脱敏开单（必要时打 `from-experiment` 标签）并按[「怎么开发」](#怎么开发)自动派工推进；
+     - `ACCEPT_NEED_APPROVAL`：有价值但属第 3–4 档新功能、新配置、改已有用法或边界灰度项 → 不自动开工，脱敏整理摘要/建单后等维护者拍板；
+     - `DUPLICATE`：与已有 Issue/PR 或近期已处理项重复 → 不建新单，有新证据时脱敏追加到原单；
+     - `OUT_OF_SCOPE`（或 `WONTFIX`）：超出职责边界或已明确不做 → 不建公开单（外部 Issue 则礼貌说明边界后关闭），私有留痕并一行简报维护者；
+     - `NEED_INFO`：现象模糊或缺少复现/关键证据 → 挂起待补充，不急于建单或派工。
+  每条分诊结果经 `python3 -I tools/issue_watch.py triage add` 写入本地私有台账 `$LABMON_STATE/issue_watch/triage.jsonl`（不入库、不公开）。原报告、报告人、报告编号与公开 Issue 的关联只留在受权看板或本地私有台账，公开 Issue 只写脱敏后的现象摘要和合成复现；拦截项（`DUPLICATE` / `OUT_OF_SCOPE` / `WONTFIX` / `NEED_INFO`）不派开发，留痕后向维护者做一行简报。维护者在对话里直接交代的事、维护者自己开的 Issue 照原规则。
 - **自己开的 Issue 不报**（Issue #50）：总控或子 agent 用 `gh issue create` 开了 Issue，紧接着跑一次 `python3 -I tools/issue_watch.py mark N`（在哪个 worktree 跑都行，已见列表在状态根目录）。`wait` 每轮查之前重读已见列表、与内存里的取并集，所以中途 mark 的号它不报、也不会被它覆盖掉。还没有已见列表时（首次 `wait` 之前）`mark` 什么都不写：首次 `wait` 会把现有的全记为已见。
-- 小工具：`issue_watch.py mark N…` 把这几个号记为已见；`issue_watch.py seen` 列出已见的号；`issue_watch.py forget N…` 把某几个号标回未见（试脚本用，只对下一次启动的 `wait` 生效）；`wait --every 秒` 改查询间隔。
+- 小工具：`issue_watch.py mark N…` 把这几个号记为已见；`issue_watch.py seen` 列出已见的号；`issue_watch.py forget N…` 把某几个号标回未见（试脚本用，只对下一次启动的 `wait` 生效）；`wait --every 秒` 改查询间隔；`issue_watch.py triage add/list/find` 读写本地私有分诊台账 `$LABMON_STATE/issue_watch/triage.jsonl`（跨会话查重与追溯）。
 
 按发起派工的环境选下面对应的列，分档、分工和检查点共用。GitHub 上的 Codex PR 审查单独触发，不走子 agent 选型。
 
 | 角色 | Antigravity 模型 / 强度（默认 Gemini 池） | Claude 模型 / 强度 | Codex 模型 / 推理强度（默认选择） |
 |---|---|---|---|
 | Swarm `monitor`（防卡顿） | `gemini-3.8-flash-low` | — | — |
+| 分诊子代理（Triage，按需只读，单条或整批审完即回收） | `gemini-3.8-flash-medium`（复杂查重/边界用 `gemini-4-neon-medium`） | Sonnet medium | `gpt-6.1-sol` medium |
 | 机械活、查状态、纯文档（第 1 档文档小修） | `gemini-3.8-flash-medium` | Sonnet medium | `gpt-6.1-sol` medium |
 | 部署（每批一个） | `gemini-3.8-flash-medium` 跑 [部署脚本](#部署到本机看板)；手工走七步用 `gemini-4-neon-medium` | Sonnet low 跑 [部署脚本](#部署到本机看板)；脚本跑不了时 Sonnet medium 手工走七步 | `gpt-6.1-sol` low 跑脚本；手工走七步用 `gpt-6.1-sol` medium |
 | 总控（`coordinator`） | `gemini-4-neon-medium` | Sonnet medium / Opus medium | `gpt-6.1-sol` medium |

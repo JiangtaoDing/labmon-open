@@ -235,5 +235,195 @@ class CliTest(unittest.TestCase):
             self.assertFalse(p.exists())
 
 
+class TriageTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict("os.environ", {"LABMON_STATE": self.tmp.name})
+        self.env.start()
+        self.t = 1700000000.0
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(IW, "_now", lambda: self.t), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = IW.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_triage_file_uses_labmon_state_root(self):
+        self.assertEqual(IW.triage_file(), Path(self.tmp.name) / "issue_watch" / "triage.jsonl")
+        custom = Path(self.tmp.name) / "custom" / "seen.json"
+        self.assertEqual(IW.triage_file(custom), Path(self.tmp.name) / "custom" / "triage.jsonl")
+
+    def test_empty_list_and_find(self):
+        rc, out, _ = self._run_cli(["triage", "list"])
+        self.assertEqual(rc, 0)
+        self.assertIn("暂无分诊记录", out)
+        rc, out, _ = self._run_cli(["triage", "find", "调度"])
+        self.assertEqual(rc, 0)
+        self.assertIn("未找到匹配的分诊记录", out)
+
+    def test_add_list_find_and_dedup(self):
+        rid = "R-" + "a" * 32
+        rc, out, _ = self._run_cli([
+            "triage", "add",
+            "--report", rid,
+            "--decision", "ACCEPT_AUTO",
+            "--issue", "#380",
+            "--reporter", "alice",
+            "--summary", "单卡显存估计偏高",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已记录", out)
+        self.assertIn("ACCEPT_AUTO", out)
+        self.assertIn("-> #380", out)
+
+        # 完全相同的记录再次写入应幂等跳过
+        self.t += 60
+        rc, out, _ = self._run_cli([
+            "triage", "add",
+            "--report", rid,
+            "--decision", "ACCEPT_AUTO",
+            "--issue", "380",
+            "--reporter", "alice",
+            "--summary", "单卡显存估计偏高",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已存在相同分诊记录", out)
+
+        # 外部 Issue 越界拦截记录
+        self.t += 120
+        rc, out, _ = self._run_cli([
+            "triage", "add",
+            "--ext-issue", "99",
+            "--decision", "OUT_OF_SCOPE",
+            "--reporter", "bob",
+            "--summary", "希望内置 Conda 环境自动同步",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("ext#99", out)
+
+        # 同一报告裁决变更允许追加新行
+        self.t += 120
+        rc, out, _ = self._run_cli([
+            "triage", "add",
+            "--report", rid,
+            "--decision", "DUPLICATE",
+            "--issue", "380",
+            "--reporter", "alice",
+            "--summary", "确认与 #380 重复",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已记录", out)
+
+        # list 默认倒序、支持 --decision 与 --limit 与 --json
+        rc, out, _ = self._run_cli(["triage", "list", "--json"])
+        self.assertEqual(rc, 0)
+        rows = json.loads(out)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([r["decision"] for r in rows], ["DUPLICATE", "OUT_OF_SCOPE", "ACCEPT_AUTO"])
+
+        rc, out, _ = self._run_cli(["triage", "list", "--decision", "OUT_OF_SCOPE", "--limit", "5"])
+        self.assertEqual(rc, 0)
+        self.assertIn("ext#99", out)
+        self.assertNotIn("ACCEPT_AUTO", out)
+
+        rc, out, _ = self._run_cli(["triage", "list", "--limit", "1", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(json.loads(out)), 1)
+
+        # find 大小写不敏感、多词全部命中、支持按编号/人/摘要查
+        rc, out, _ = self._run_cli(["triage", "find", "conda", "bob", "--json"])
+        self.assertEqual(rc, 0)
+        found = json.loads(out)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["ext_issue"], 99)
+
+        rc, out, _ = self._run_cli(["triage", "find", "#380", "--decision", "ACCEPT_AUTO", "--json"])
+        self.assertEqual(rc, 0)
+        found = json.loads(out)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["report_id"], rid)
+
+    def test_add_allows_state_revert_after_intermediate_decision(self):
+        """A→B→A 裁决回转且沿用原摘要时必须追加落账，仅对同一来源最新记录做幂等去重。"""
+        rid = "R-" + "c" * 32
+        rc, out, _ = self._run_cli([
+            "triage", "add", "--report", rid, "--decision", "NEED_INFO", "--summary", "缺少复现步骤",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已记录", out)
+
+        self.t += 60
+        rc, out, _ = self._run_cli([
+            "triage", "add", "--report", rid, "--decision", "ACCEPT_AUTO", "--issue", "385", "--summary", "已补复现并确认 bug",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已记录", out)
+
+        # 撤回为 NEED_INFO 并沿用原摘要：应追加新行而非命中历史 A 跳过
+        self.t += 60
+        rc, out, _ = self._run_cli([
+            "triage", "add", "--report", rid, "--decision", "NEED_INFO", "--summary", "缺少复现步骤",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已记录", out)
+
+        rc, out, _ = self._run_cli(["triage", "list", "--limit", "1", "--json"])
+        self.assertEqual(rc, 0)
+        latest = json.loads(out)
+        self.assertEqual(len(latest), 1)
+        self.assertEqual(latest[0]["decision"], "NEED_INFO")
+
+        # 紧接着再提交一次完全相同的最新裁决，才幂等跳过
+        self.t += 60
+        rc, out, _ = self._run_cli([
+            "triage", "add", "--report", rid, "--decision", "NEED_INFO", "--summary", "缺少复现步骤",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已存在相同分诊记录", out)
+
+    def test_triage_validation_errors(self):
+        bad_argvs = [
+            # 缺少 --report / --ext-issue
+            ["triage", "add", "--decision", "NEED_INFO", "--summary", "缺少来源"],
+            # 同时传 --report 和 --ext-issue
+            ["triage", "add", "--report", "R-" + "b" * 32, "--ext-issue", "12", "--decision", "NEED_INFO", "--summary", "冲突"],
+            # 非法裁决
+            ["triage", "add", "--ext-issue", "12", "--decision", "UNKNOWN", "--summary", "非法"],
+            # 空摘要
+            ["triage", "add", "--ext-issue", "12", "--decision", "NEED_INFO", "--summary", "   "],
+            # 非正整数单号
+            ["triage", "add", "--ext-issue", "0", "--decision", "NEED_INFO", "--summary", "零号"],
+            ["triage", "add", "--ext-issue", "12", "--issue", "-1", "--decision", "DUPLICATE", "--summary", "负号"],
+            # 空白关键词
+            ["triage", "find", "   "],
+        ]
+        for argv in bad_argvs:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    IW.main(argv)
+            self.assertNotEqual(cm.exception.code, 0, argv)
+
+    def test_state_append_row_without_keep_does_not_prune(self):
+        from labmon import state
+        p = Path(self.tmp.name) / "issue_watch" / "triage.jsonl"
+        state.append_row(p, {"ts": 100, "summary": "old"})
+        state.append_row(p, {"ts": 2000000000, "summary": "new"})
+        rows = state.load_rows(p)
+        self.assertEqual([r["summary"] for r in rows], ["old", "new"])
+
+    def test_issue_templates_have_boundary_and_needs_triage(self):
+        tpl_dir = Path(__file__).resolve().parent.parent / ".github" / "ISSUE_TEMPLATE"
+        for name in ("bug.yml", "feature.yml", "from-experiment.yml"):
+            text = (tpl_dir / name).read_text(encoding="utf-8")
+            self.assertIn("needs-triage", text, name)
+            self.assertIn("职责边界", text, name)
+            self.assertIn("算力调度", text, name)
+
+
 if __name__ == "__main__":
     unittest.main()

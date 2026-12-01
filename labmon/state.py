@@ -89,13 +89,15 @@ def load_rows(path: Path) -> list[dict]:
     return parse_rows(path.read_text()) if path.exists() else []
 
 
-def append_row(path: Path, row: dict, keep: float, t: float, slack: float = 86400) -> None:
-    """续写一行；首行比保留期还早 slack 秒时整理一次，去掉保留期以前的（按 t，小时累计按 h）。
+def append_row(path: Path, row: dict, keep: float | None = None, t: float = 0, slack: float = 86400) -> None:
+    """续写一行；keep 不为 None 时按保留期整理（首行比保留期还早 slack 秒时去掉保留期以前的，按 t，小时累计按 h）。
     同一文件的续写与整理在进程内按路径互斥：整理是“读全文 → 修剪 → 覆盖”，不锁的话别的线程同时追加的那行会丢。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     with _lock(path):
         with open(path, "a") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if keep is None:
+            return
         with open(path) as fh:
             r0 = parse_rows(fh.readline())
         t0 = r0[0].get("t", r0[0].get("h")) if r0 else None

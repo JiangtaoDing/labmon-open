@@ -1,10 +1,12 @@
 name: 实验会话发现的问题
 description: 跑实验时遇到 labmon 的问题（实验会话开，不直接改 main；见 skills/lab-experiments/SKILL.md「主动提报 labmon 问题与改进建议」）
-labels: [from-experiment]
+labels: [from-experiment, needs-triage]
 body:
   - type: markdown
     attributes:
       value: |
+        **职责边界**：仅提交 labmon 算力调度、监控、告警与权限相关问题；代码同步、环境管理与训练逻辑编排由实验会话自行处理。
+
         此仓库公开。请只提供合成复现或脱敏摘要，用示例人物、主机、地址与项目名。
         不上传生产日志、原始截图、配置、身份、私有报告编号与关联或秘密；原始证据留在受权看板或私有维护记录。
   - type: input

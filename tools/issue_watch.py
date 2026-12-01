@@ -5,6 +5,7 @@
     python3 -I tools/issue_watch.py mark 48 49           # 把这几个号记为已见（自己 gh issue create 开的，紧接着跑）
     python3 -I tools/issue_watch.py seen                 # 列出已见的 Issue 号
     python3 -I tools/issue_watch.py forget 43 44         # 把这几个号标回未见（测试用：下一次 wait 会报它们）
+    python3 -I tools/issue_watch.py triage add/list/find # 读写本地私有分诊台账（$LABMON_STATE/issue_watch/triage.jsonl）
 
 - 每 --every 秒用 `gh issue list --state all` 查一次，与已见列表比；没有新的就接着睡，什么都不输出。
 - 新 Issue 每条一行：号、标签、标题、作者、链接，已经关了的标“已关”；打印前先记为已见，下次不再报。
@@ -30,12 +31,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from labmon import state  # noqa: E402
-from labmon.state import load_json, save_json  # noqa: E402
+from labmon.state import append_row, load_json, load_rows, save_json  # noqa: E402
 
 REPO = "SmallSpider0/labmon-open"
 EVERY = 300          # 缺省多久查一次（秒）
 FAIL_SAY = 3600      # gh 连续失败多久才说一句（秒）；说过之后再满这么久才说下一句
 GH_TIMEOUT = 60
+TRIAGE_DECISIONS = (
+    "ACCEPT_AUTO",
+    "ACCEPT_NEED_APPROVAL",
+    "DUPLICATE",
+    "OUT_OF_SCOPE",
+    "WONTFIX",
+    "NEED_INFO",
+)
 
 _now = time.time      # 测试打桩
 _sleep = time.sleep
@@ -43,6 +52,12 @@ _sleep = time.sleep
 
 def state_file() -> Path:
     return state.state_root() / "issue_watch" / (REPO.lower().replace("/", "--") + ".json")
+
+
+def triage_file(state_path: Path | None = None) -> Path:
+    """本地私有分诊台账路径；未传 --state 时固定在 $LABMON_STATE/issue_watch/triage.jsonl。"""
+    base = state_path.parent if state_path else (state.state_root() / "issue_watch")
+    return base / "triage.jsonl"
 
 
 def load_seen(path: Path):
@@ -175,6 +190,165 @@ def wait(every: float, path: Path, report_token: Path | None = None) -> int:
         _sleep(every)
 
 
+def _parse_issue_num(raw: str) -> int:
+    s = raw.strip()
+    if s.startswith("#"):
+        s = s[1:]
+    if not s.isdigit() or int(s) <= 0:
+        raise argparse.ArgumentTypeError("Issue 号须为正整数")
+    return int(s)
+
+
+def _triage_source(row: dict) -> tuple:
+    return (row.get("report_id") or "", row.get("ext_issue"))
+
+
+def _triage_key(row: dict) -> tuple:
+    return (
+        row.get("report_id") or "",
+        row.get("ext_issue"),
+        row.get("decision") or "",
+        row.get("issue"),
+        row.get("summary") or "",
+    )
+
+
+def triage_add(
+    path: Path,
+    *,
+    decision: str,
+    summary: str,
+    report_id: str = "",
+    ext_issue: int | None = None,
+    issue: int | None = None,
+    reporter: str = "",
+) -> tuple:
+    """向本地私有分诊台账追加一条记录；完全相同的记录幂等跳过并返回 (existing, False)。"""
+    report_id = (report_id or "").strip()
+    reporter = (reporter or "").strip()
+    summary = (summary or "").strip()
+    if decision not in TRIAGE_DECISIONS:
+        raise ValueError(f"非法裁决：{decision}")
+    if bool(report_id) == (ext_issue is not None):
+        raise ValueError("必须且只能指定 --report 或 --ext-issue 之一")
+    if ext_issue is not None and (type(ext_issue) is not int or ext_issue <= 0):
+        raise ValueError("外部 Issue 号须为正整数")
+    if issue is not None and (type(issue) is not int or issue <= 0):
+        raise ValueError("关联 Issue 号须为正整数")
+    if not summary:
+        raise ValueError("摘要不能为空")
+    row = {
+        "ts": int(_now()),
+        "report_id": report_id,
+        "ext_issue": ext_issue,
+        "reporter": reporter,
+        "decision": decision,
+        "issue": issue,
+        "summary": summary,
+    }
+    src = _triage_source(row)
+    key = _triage_key(row)
+    for existing in reversed(load_rows(path)):
+        if _triage_source(existing) == src:
+            if _triage_key(existing) == key:
+                return existing, False
+            break
+    append_row(path, row)
+    return row, True
+
+
+def triage_list(path: Path, *, limit: int = 20, decision: str | None = None) -> list:
+    """按最新优先列出分诊记录。"""
+    rows = load_rows(path)
+    if decision:
+        rows = [r for r in rows if r.get("decision") == decision]
+    rows = list(reversed(rows))
+    if limit and limit > 0:
+        rows = rows[:limit]
+    return rows
+
+
+def _triage_haystack(row: dict) -> str:
+    parts = [
+        str(row.get("report_id") or ""),
+        f"ext#{row['ext_issue']} {row['ext_issue']}" if row.get("ext_issue") is not None else "",
+        f"#{row['issue']} {row['issue']}" if row.get("issue") is not None else "",
+        str(row.get("reporter") or ""),
+        str(row.get("decision") or ""),
+        str(row.get("summary") or ""),
+    ]
+    return " ".join(parts).lower()
+
+
+def triage_find(path: Path, terms: list, *, limit: int = 20, decision: str | None = None) -> list:
+    """按关键词（全部命中、大小写不敏感）检索分诊记录，最新优先。"""
+    words = [w.strip().lower() for w in terms if w and w.strip()]
+    if not words:
+        raise ValueError("关键词不能为空")
+    rows = load_rows(path)
+    if decision:
+        rows = [r for r in rows if r.get("decision") == decision]
+    matched = [r for r in reversed(rows) if all(w in _triage_haystack(r) for w in words)]
+    if limit and limit > 0:
+        matched = matched[:limit]
+    return matched
+
+
+def triage_line(row: dict) -> str:
+    ts = row.get("ts")
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if isinstance(ts, (int, float)) else "????-??-?? ??:??"
+    src = row.get("report_id") or (f"ext#{row['ext_issue']}" if row.get("ext_issue") is not None else "?")
+    linked = f" -> #{row['issue']}" if row.get("issue") is not None else ""
+    who = f" ({row['reporter']})" if row.get("reporter") else ""
+    return f"{when} [{row.get('decision', '?')}] {src}{linked}{who} {row.get('summary', '')}".rstrip()
+
+
+def _cmd_triage(a, ap: argparse.ArgumentParser) -> int:
+    tpath = triage_file(a.state)
+    if a.triage_cmd == "add":
+        try:
+            row, added = triage_add(
+                tpath,
+                decision=a.decision,
+                summary=a.summary,
+                report_id=a.report or "",
+                ext_issue=a.ext_issue,
+                issue=a.issue,
+                reporter=a.reporter or "",
+            )
+        except ValueError as e:
+            ap.error(str(e))
+        if added:
+            print(f"已记录：{triage_line(row)}")
+        else:
+            print(f"已存在相同分诊记录，跳过：{triage_line(row)}")
+        return 0
+    if a.triage_cmd == "list":
+        rows = triage_list(tpath, limit=a.limit, decision=a.decision)
+        if a.as_json:
+            print(json.dumps(rows, ensure_ascii=False))
+        elif not rows:
+            print("暂无分诊记录")
+        else:
+            for r in rows:
+                print(triage_line(r))
+        return 0
+    if a.triage_cmd == "find":
+        try:
+            rows = triage_find(tpath, a.query, limit=a.limit, decision=a.decision)
+        except ValueError as e:
+            ap.error(str(e))
+        if a.as_json:
+            print(json.dumps(rows, ensure_ascii=False))
+        elif not rows:
+            print("未找到匹配的分诊记录")
+        else:
+            for r in rows:
+                print(triage_line(r))
+        return 0
+    return 1
+
+
 def main(argv=None) -> int:
     global REPO
     ap = argparse.ArgumentParser(description="总控的常驻等待：出现新 Issue 才退出")
@@ -190,10 +364,31 @@ def main(argv=None) -> int:
     sub.add_parser("seen", help="列出已见的 Issue 号")
     f = sub.add_parser("forget", help="把这几个号标回未见（只对下一次启动的 wait 生效）")
     f.add_argument("nums", type=int, nargs="+")
+    tr = sub.add_parser("triage", help="读写本地私有分诊台账（$LABMON_STATE/issue_watch/triage.jsonl）")
+    tr_sub = tr.add_subparsers(dest="triage_cmd", required=True)
+    ta = tr_sub.add_parser("add", help="追加一条分诊裁决记录")
+    ta_src = ta.add_mutually_exclusive_group(required=True)
+    ta_src.add_argument("--report", help="看板问题报告编号（如 R-...）")
+    ta_src.add_argument("--ext-issue", type=_parse_issue_num, help="外部 GitHub Issue 编号")
+    ta.add_argument("--decision", required=True, choices=TRIAGE_DECISIONS, help="分诊裁决结论")
+    ta.add_argument("--issue", type=_parse_issue_num, help="关联的公开仓库 Issue 号（可选）")
+    ta.add_argument("--reporter", default="", help="报告人或外部作者（可选）")
+    ta.add_argument("--summary", required=True, help="一句话脱敏摘要")
+    tl = tr_sub.add_parser("list", help="列出近期分诊台账")
+    tl.add_argument("--limit", type=int, default=20, help="最多显示条数（<=0 显示全部，缺省 20）")
+    tl.add_argument("--decision", choices=TRIAGE_DECISIONS, help="按裁决筛选")
+    tl.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 数组输出")
+    tf = tr_sub.add_parser("find", help="按关键词检索分诊台账")
+    tf.add_argument("query", nargs="+", help="检索关键词（多词全部命中）")
+    tf.add_argument("--limit", type=int, default=20, help="最多显示条数（<=0 显示全部，缺省 20）")
+    tf.add_argument("--decision", choices=TRIAGE_DECISIONS, help="按裁决筛选")
+    tf.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 数组输出")
     a = ap.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", a.repo):
         ap.error("仓库要写成 owner/name")
     REPO = a.repo
+    if a.cmd == "triage":
+        return _cmd_triage(a, ap)
     path = a.state or state_file()
     if a.cmd == "wait":
         return wait(a.every, path, a.reports_token.expanduser() if a.reports_token else None)
