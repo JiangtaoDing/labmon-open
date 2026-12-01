@@ -109,7 +109,7 @@ svg rect.j { cursor: pointer; }
 #tlbox.drag, #tlbox.drag * { cursor: grabbing; }
 .ch { width: 100%; cursor: crosshair; }
 #tip { position: fixed; z-index: 9; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
-       font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(520px, calc(100vw - 32px)); display: none; }
+       font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(60vh, 360px); overflow: hidden; display: none; }
 .tlkey { margin-top: 6px; }
 .tlkey-l { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 11.5px; color: var(--muted); }
 .tlkey-l > span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
@@ -704,20 +704,47 @@ function hostBands(hid) {
   for (const x of iv) if (x.k !== "ret") x.text = x.text.replace(/^(\S+ \S+)( 临时指令)/, (s, a, b) => `${a} → ${ts(x.t1)}${b}`);
   return {iv, ticks};
 }
-// 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件
+// 精简等待/依赖单条原因中的长前置任务名列表与过长补充说明（复用 common.js 的 clipNames）
+const GAP_TIP_MAX = 5;
+function clipWaitWhy(s) {
+  if (!s) return "";
+  let t = String(s).replace(/(等(?:的)?\s*)([^，；：\n（()）]+?)(?=\s*(?:跑完|跑失败|已失败|没跑|（|\(|；|$))/g, (_, pre, list) => {
+    const items = list.split("、").map(x => x.trim()).filter(Boolean);
+    return items.length > 3 ? pre + clipNames(items) : _;
+  });
+  t = t.replace(/([^、，；：\s（()）]+(?:、[^、，；：\s（()）]+){3,})/g, m => clipNames(m.split("、")));
+  const ps = t.split("；");
+  if (ps.length > 3) t = ps.slice(0, 2).join("；") + `；其余 ${ps.length - 2} 条说明已略`;
+  return t.length > 160 ? t.slice(0, 159) + "…" : t;
+}
+function gapTip(g) {
+  const head = `${g.future ? "预计空档" : "空档"} ${ts(g.a)} → ${g.now ? "现在" : ts(g.b)}（${dur(g.b - g.a)}）`;
+  if (!g.why.length) return head + "\n原因未记录：这段时间没有掉线、重启、drain 或等待记录（较早的事件 labmon 还没开始存）";
+  const lines = g.why.slice(0, GAP_TIP_MAX).map(x => x.text);
+  if (g.why.length > GAP_TIP_MAX) lines.push(`其余 ${g.why.length - GAP_TIP_MAX} 条已略`);
+  return head + "\n" + lines.join("\n");
+}
+// 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；重复的等待原因按内容去重并保留最新时刻
 function gapWhy(l, a, b, hb) {
-  const out = [], mine = e => e.root && e.root === l.root && e.queue === l.queue;
+  const out = [], waits = new Map(), mine = e => e.root && e.root === l.root && e.queue === l.queue;
   for (const x of hb.iv) if (x.t0 < b && x.t1 > a) out.push(x);
   for (const x of hb.ticks) if (x.short && x.t >= a - 60 && x.t <= b) out.push(x);
   for (const e of evs(l.host)) {
     if (!mine(e) || e.t < a - 120 || e.t > b) continue;
-    if (e.kind === "qend") out.push({p: 6, short: "队列空", text: `${ts(e.t)} 队列跑完，清单里没有待办（之后新加的任务才接着跑）`});
-    else if (e.kind === "wait") out.push({p: 5, short: "等待：" + e.why, text: `${ts(e.t)} 等待${e.name ? " " + e.name : ""}：${e.why}`});
+    if (e.kind === "qend") out.push({p: 6, t: e.t, short: "队列空", text: `${ts(e.t)} 队列跑完，清单里没有待办（之后新加的任务才接着跑）`});
+    else if (e.kind === "wait") {
+      const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
+      if (prev) { prev.t = Math.max(prev.t, e.t); prev.n++; }
+      else waits.set(key, {t: e.t, name: e.name || "", why, n: 1});
+    }
+  }
+  for (const w of waits.values()) {
+    out.push({p: 5, t: w.t, short: "等待：" + w.why, text: `${ts(w.t)} 等待${w.name ? " " + w.name : ""}：${w.why}${w.n > 1 ? `（共 ${w.n} 次）` : ""}`});
   }
   const fa = (D.attempts || []).filter(x => x.lane === l.id && x.t1 > a && x.t0 < b);
-  if (fa.length) out.push({p: 5.5, short: `${fa.length} 次失败`, text: `${fa.length} 次失败尝试：` + [...new Set(fa.map(x => x.name))].slice(0, 4).join("、") + (fa.length > 4 ? " 等" : "")});
+  if (fa.length) out.push({p: 5.5, t: Math.max(...fa.map(x => x.t1 || 0)), short: `${fa.length} 次失败`, text: `${fa.length} 次失败尝试：` + [...new Set(fa.map(x => x.name))].slice(0, 4).join("、") + (fa.length > 4 ? " 等" : "")});
   const seen = new Set();
-  return out.sort((x, y) => x.p - y.p).filter(x => !seen.has(x.text) && seen.add(x.text));
+  return out.sort((x, y) => (x.p - y.p) || ((y.t ?? y.t1 ?? 0) - (x.t ?? x.t1 ?? 0))).filter(x => !seen.has(x.text) && seen.add(x.text));
 }
 function laneGaps(l, js, hb) {
   const run = [...js.filter(j => j.status !== "queued" && j.start_ts).map(j => [j.start_ts, j.status === "running" ? NOW : j.end_ts || NOW]),
@@ -899,7 +926,7 @@ function drawTimeline() {
 // 悬停一格（触屏点一下，depHover）时它的整条上下游（depChain）上的条与线高亮（类 on，#tlbox 加 dh），链上在依赖里也是传递边的（类 t）仍不画。
 // 线压在条下面（tlSvg 的 under），直角折线：从结束处往右一点竖到等它的那格靠这边的行缝，沿行缝横走，从那格开头的上沿（或下沿）进去；
 // 同一格的几条依赖共用最后那根竖干、自然成束
-const DEPH = {id: null, ch: null};      // 高亮的是哪一格，它的上下游（drawTimeline 与 depHover 算）
+const DEPH = {id: null, ch: null, pos: null, edges: null};      // 高亮的是哪一格、它的上下游，以及当前时间线的块/折线几何（depLines 填，depAvoid 读）
 const JTAP = {id: null, t: 0};          // 触屏点任务条：第一次高亮，再点才跳到任务明细（tapTwice）
 const depEdges = () => D.jobs.flatMap(j => (j.deps || []).filter(([p]) => p === D.id).map(([, n]) => [n, j.id]));
 const depNext = es => { const m = new Map(); for (const [a, b] of es) (m.get(a) || m.set(a, []).get(a)).push(b); return m; };
@@ -920,15 +947,23 @@ function depVia(g, a, b) {
   while (st.length) { const x = st.pop(); if (x === b) return true; for (const y of g.get(x) || []) if (!seen.has(y)) { seen.add(y); st.push(y); } }
   return false;
 }
-// 一条线怎么走：[折线, 箭头]。mid：同一行、中间隔着别的格
-function depRoute(A, B, mid) {
-  if (A.r === B.r && !mid) return [`M${A.x1},${A.y}H${B.x0}`, `M${B.x0 - 4},${B.y - 3}L${B.x0},${B.y}L${B.x0 - 4},${B.y + 3}Z`];     // 同一行紧挨着：直连，箭头朝右
+// 一条依赖折线的顶点与末端方向（depRoute 画线与 depAvoid 避让共用）。mid：同一行、中间隔着别的格
+function depPts(A, B, mid) {
+  if (A.r === B.r && !mid) return {pts: [[A.x1, A.y], [B.x0, B.y]], right: true};     // 同一行紧挨着：直连，箭头朝右
   const up = A.r === B.r || B.y < A.y, sx = A.x1 + 3, ex = Math.max(sx, Math.min(B.x0 + 4, (B.x0 + B.x1) / 2));
-  const cy = A.r === B.r ? A.yb + 1 : up ? B.yb + 1 : B.yt - 1, ey = up ? B.yb - 3 : B.yt + 3, k = up ? 4 : -4;     // cy：行缝；ey：那格的下沿或上沿
+  const cy = A.r === B.r ? A.yb + 1 : up ? B.yb + 1 : B.yt - 1, ey = up ? B.yb - 3 : B.yt + 3;     // cy：行缝；ey：那格的下沿或上沿
+  return {pts: [[A.x1, A.y], [sx, A.y], [sx, cy], [ex, cy], [ex, ey]], up};
+}
+// 一条线怎么走：[折线, 箭头]
+function depRoute(A, B, mid) {
+  const g = depPts(A, B, mid);
+  if (g.right) return [`M${A.x1},${A.y}H${B.x0}`, `M${B.x0 - 4},${B.y - 3}L${B.x0},${B.y}L${B.x0 - 4},${B.y + 3}Z`];
+  const [, [sx], , [ex, cy], [, ey]] = g.pts, k = g.up ? 4 : -4;
   return [`M${A.x1},${A.y}H${sx}V${cy}H${ex}V${ey}`, `M${ex - 3},${ey + k}L${ex},${ey}L${ex + 3},${ey + k}Z`];
 }
 function depLines(c) {
   const P = c.pos || {}, key = new Set();
+  DEPH.pos = P; DEPH.edges = [];
   const E = depEdges().filter(([a, b]) => P[a] && P[b] && P[b].x0 >= P[a].x1 - 1 && !key.has(a + "\n" + b) && key.add(a + "\n" + b));
   if (!E.length) return "";
   c.seen.add("dep");
@@ -939,10 +974,34 @@ function depLines(c) {
   let s = "";
   for (const [a, b] of E) {
     const A = P[a], B = P[b], t = depVia(gE, a, b), k = A.r !== B.r && !depVia(gEL, a, b);
-    const [d, ar] = depRoute(A, B, A.r === B.r && rows[A.r].some(([x]) => x > A.x0 && x < B.x0));      // 同一行、中间隔着别的格：走这一行下沿的行缝
+    const mid = A.r === B.r && rows[A.r].some(([x]) => x > A.x0 && x < B.x0);      // 同一行、中间隔着别的格：走这一行下沿的行缝
+    const [d, ar] = depRoute(A, B, mid);
+    DEPH.edges.push({a, b, t, pts: depPts(A, B, mid).pts});
     s += `<g class="dl${k ? " k" : ""}${t ? " t" : ""}${depOn(DEPH.ch, a, b, t) ? " on" : ""}" data-a="${esc(a)}" data-b="${esc(b)}"><path d="${d}"/><path class="ar" d="${ar}"/></g>`;
   }
   return `<g clip-path="url(#tlclip)" style="pointer-events:none">${s}</g>`;
+}
+// 悬停时间线有依赖链的任务条时，返回高亮折线段与关联任务块的视口矩形供 placeTip 避让
+function depAvoid(e, el) {
+  const jg = el?.closest?.("#tlbox [data-j]");
+  if (!jg || !DEPH.pos) return null;
+  const id = jg.dataset.j, ch = DEPH.id === id ? DEPH.ch : depChain(id);
+  if (!ch) return null;
+  const r = document.querySelector("#tlbox svg")?.getBoundingClientRect?.();
+  if (!r) return null;
+  const ox = r.left, oy = r.top, out = [];
+  for (const cid of ch) {
+    const p = DEPH.pos[cid];
+    if (p) out.push({x0: ox + p.x0 - 2, y0: oy + p.yt, x1: ox + p.x1 + 2, y1: oy + p.yb, w: cid === id ? 1 : 1.5});
+  }
+  for (const ed of DEPH.edges || []) {
+    if (!depOn(ch, ed.a, ed.b, ed.t)) continue;
+    for (let i = 1; i < ed.pts.length; i++) {
+      const [x0, y0] = ed.pts[i - 1], [x1, y1] = ed.pts[i];
+      out.push({x0: ox + Math.min(x0, x1) - 5, y0: oy + Math.min(y0, y1) - 5, x1: ox + Math.max(x0, x1) + 5, y1: oy + Math.max(y0, y1) + 5, w: 2});
+    }
+  }
+  return out;
 }
 // 悬停（触屏点一下）一格：只换类名，不整张重画；离开任务条给 null
 function depHover(id) {
@@ -1088,12 +1147,12 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
       s += `<rect x="${(xa + xb) / 2 - tw / 2}" y="${y + h / 2 - 7}" width="${tw}" height="14" rx="3" fill="var(--card)"/>
         <text x="${(xa + xb) / 2}" y="${y + h / 2 + 3.5}" text-anchor="middle" style="font-size:10.5px;pointer-events:none;fill:${top1 ? "var(--muted)" : "var(--faint)"}">${esc(t)}</text>`;
     }
-    s += `<rect x="${xa}" y="${y + 4}" width="${Math.max(4, gw)}" height="${h - 8}" fill="transparent" ${tip(`${g.future ? "预计空档" : "空档"} ${ts(g.a)} → ${g.now ? "现在" : ts(g.b)}（${dur(g.b - g.a)}）\n` + (g.why.length ? g.why.slice(0, 8).map(x => x.text).join("\n") : "原因未记录：这段时间没有掉线、重启、drain 或等待记录（较早的事件 labmon 还没开始存）"))}/>`;
+    s += `<rect x="${xa}" y="${y + 4}" width="${Math.max(4, gw)}" height="${h - 8}" fill="transparent" ${tip(gapTip(g))}/>`;
   }
   const drawJob = (j, a0, e0, k) => {
     const xa = c.X(Math.max(a0, c.t0)), xe = c.X(Math.min(e0, c.t1)), w = Math.max(1.5, xe - xa - 1.5);
     const col = j.status === "failed" ? (j.killed ? "var(--warn)" : "var(--bad)") : gcolor(j.group);
-    const tt = `${j.id}\n${stOf(j)[0]} · ${ts(a0)} → ${ts(e0)}` + (j.hold && j.status !== "done" ? `（${j.deps ? j.dur_src : "时长按估时猜"}）` : "")
+    const tt = `${j.id}\n${stOf(j)[0]} · ${ts(a0)} → ${ts(e0)}` + (j.hold && j.status !== "done" ? `（${j.deps ? clipWaitWhy(j.dur_src) : "时长按估时猜"}）` : "")
       + (j.deps && !j.hold ? `\n${j.status === "queued" ? `等 ${afterText(j.deps, D.id)} 跑完才开始` : "依赖 " + afterText(j.deps, D.id)}` : "") + (j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
       + (j.dur_min ? `\n预计 ${dur(j.dur_min * 60)}` : "") + (j.overrun_min ? ` · 已超 ${dur(j.overrun_min * 60)}` : "") + (j.actual_min != null ? ` · 实际 ${dur(j.actual_min * 60)}` : "")
       + (j.status === "running" && !j.hold && j.eta_source ? `\n预计结束依据：${j.eta_source}` : "") + (j.host ? `\n${awayText(j)}（${l.pool ? "清单已交回算力池" : "清单已搬到 " + hostShort(hostOf(l.host))}）` : "")
@@ -1234,7 +1293,7 @@ function runningCard() {
     ${compact ? runCompact(run) : items || `<div class="sm mut">没有正在运行的任务</div>`}</div>`;
 }
 // 运行中占位任务悬停里放行的那一句（详细视图与紧凑行共用）：写了依赖的是推演的放行时刻，没写的给估时
-const holdLine = j => j.deps ? `\n预计 ${ts(j.eta_ts)} 放行（${j.dur_src}；放不放仍看它自己的条件）` : j.est_min ? "\n估时 " + dur(j.est_min * 60) + "（等条件放行，实际可长可短）" : "";
+const holdLine = j => j.deps ? `\n预计 ${ts(j.eta_ts)} 放行（${clipWaitWhy(j.dur_src)}；放不放仍看它自己的条件）` : j.est_min ? "\n估时 " + dur(j.est_min * 60) + "（等条件放行，实际可长可短）" : "";
 // 紧凑视图：按计划项分组（组按最早结束排，没分组的归「未分组」），组头一行汇总、可收起；组内一个任务一行，速度与依据放悬停；没在跑的车道合成一行
 function runCompact(run) {
   const by = new Map();
@@ -1463,6 +1522,7 @@ tipBind({
     if (th) { const t = tlHostHover(th, e); if (t) return [t, th]; }
   },
   hide: xhHide,
+  avoid: depAvoid,
 });
 function saveView() {
   SS.set("scroll", window.scrollY);

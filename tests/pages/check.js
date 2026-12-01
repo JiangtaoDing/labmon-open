@@ -912,6 +912,7 @@ t("overview", "时间线：里程碑在视野内画线、在视野外写「远�
 });
 t("overview", "afterText / occItems / borrowBadge / hostShort / noWorkBadge", () => {
   ok(run(O, 'afterText([["proj-b", "x"], ["proj-a", "y"]], "proj-a")') === "proj-b 的 x、y");
+  ok(run(O, 'afterText([["proj-a", "a"], ["proj-a", "b"], ["proj-a", "c"], ["proj-a", "d"], ["proj-a", "e"], ["proj-a", "f"]], "proj-a")') === "a、b、c 等 6 个前置");
   ok(run(O, "hostShort(D.hosts[1])") === "借 OWNER" && run(O, "hostShort(D.hosts[0])") === "srv-a");
   const b = run(O, "borrowBadge(D.hosts[1].borrow, D.generated)"); clean(b, "borrowBadge"); has(b, "OWNER");
   const nw = run(O, `noWorkBadge(${NOW - 86400})`); has(nw, run(O, "NO_WORK")); has(nw, run(O, `ts(${NOW - 86400})`));
@@ -1760,6 +1761,81 @@ t("project", "依赖多、跨两台主机（#111）：平时只画跨车道、�
   run(A, "DEPH.id = null; drawTimeline()");
   ok(!el(A, "tlbox").classList.contains("dh"), "移开后取消高亮");
 });
+t("project", "时间线悬停提示自适应避让依赖线与视口边界（#362）", () => {
+  const A = pjCtx(J("project_deps.json"), EVN); app(A);
+  run(A, `TL.v = {a: ${-10 * H}, b: ${8 * H}}; drawTimeline()`);
+  // 1) 项目页依赖链：dp_prep2 的下游与高亮折线分布在右下方，悬停时应自适应避开默认右下象限且不越界
+  const res = run(A, `(() => {
+    const prevW = innerWidth, prevH = innerHeight, prevQs = document.querySelector;
+    innerWidth = 1200; innerHeight = 800;
+    TIP.offsetWidth = 220; TIP.offsetHeight = 80;
+    document.querySelector = s => s === "#tlbox svg" ? {getBoundingClientRect: () => ({left: 0, top: 260})} : prevQs.call(document, s);
+    try {
+      DEPH.id = "dp_prep2"; DEPH.ch = depChain("dp_prep2");
+      const p = DEPH.pos.dp_prep2, e = {clientX: Math.round(p.x1), clientY: Math.round(260 + p.y)};
+      const el = {closest: s => s === "#tlbox [data-j]" ? {dataset: {j: "dp_prep2"}} : null};
+      const av = depAvoid(e, el);
+      showTip(e, "dp_prep2", el);
+      const x = parseFloat(TIP.style.left), y = parseFloat(TIP.style.top);
+      // 精确象限避让：右下被占选右上，右下+右上都被占选左上，无避让贴边不越界
+      const prevAv = TIPS.avoid;
+      TIPS.avoid = () => [{x0: 410, y0: 310, x1: 660, y1: 420, w: 2}];
+      showTip({clientX: 400, clientY: 300}, "t1", null);
+      const r1 = [parseFloat(TIP.style.left), parseFloat(TIP.style.top)];
+      TIPS.avoid = () => [{x0: 410, y0: 190, x1: 660, y1: 420, w: 2}];
+      showTip({clientX: 400, clientY: 300}, "t2", null);
+      const r2 = [parseFloat(TIP.style.left), parseFloat(TIP.style.top)];
+      TIPS.avoid = null;
+      showTip({clientX: 1180, clientY: 780}, "t3", null);
+      const r3 = [parseFloat(TIP.style.left), parseFloat(TIP.style.top)];
+      TIPS.avoid = prevAv;
+      return {avN: av ? av.length : 0, e, x, y, r1, r2, r3};
+    } finally {
+      innerWidth = prevW; innerHeight = prevH; document.querySelector = prevQs;
+    }
+  })()`);
+  ok(res.avN > 0, "有依赖链时 depAvoid 应返回高亮折线与关联块避让矩形");
+  ok(res.x >= 4 && res.x + 220 <= 1196 && res.y >= 4 && res.y + 80 <= 796, `提示框越界：${JSON.stringify(res)}`);
+  ok(res.y !== res.e.clientY + 14 || res.x !== res.e.clientX + 12, `右下有依赖线时不应仍停在默认右下角：${JSON.stringify(res)}`);
+  ok(res.r1[0] > 400 && res.r1[1] < 300, `右下被挡应切到右上，实际 ${JSON.stringify(res.r1)}`);
+  ok(res.r2[0] < 400 && res.r2[1] < 300, `右侧上下都被挡应切到左上，实际 ${JSON.stringify(res.r2)}`);
+  ok(res.r3[0] >= 4 && res.r3[0] + 220 <= 1196 && res.r3[1] >= 4 && res.r3[1] + 80 <= 796, `贴边时应不越界，实际 ${JSON.stringify(res.r3)}`);
+});
+t("project", "时间线长等待与多前置依赖提示去重截断且不撑满屏（#362）", () => {
+  const N = JSON.parse(JSON.stringify(PJ));
+  const lane = N.lanes[0];
+  const j0 = N.jobs.find(j => j.lane === lane.id && j.status === "done");
+  const j1 = N.jobs.find(j => j.lane === lane.id && j.status === "running");
+  // 构造明确空档：j0 结束后隔 2 小时 j1 才开始
+  j0.start_ts = NOW - 5 * H; j0.end_ts = NOW - 4 * H;
+  j1.start_ts = NOW - 2 * H; j1.eta_ts = NOW + H;
+  // 给排队任务设置 6 个前置依赖（含 1 个重复）
+  const jq = N.jobs.find(j => j.status === "queued");
+  jq.deps = ["job_a", "job_b", "job_c", "job_d", "job_e", "job_f", "job_a"].map(n => [N.id, n]);
+  const ev = JSON.parse(JSON.stringify(EVN));
+  ev.events = {[lane.host]: []};
+  // 8 条重复的长前置等待事件（同一任务、同一原因，不同时间戳）+ 7 条不同的等待事件
+  for (let i = 0; i < 8; i++) {
+    ev.events[lane.host].push({t: NOW - 3.9 * H + i * 300, kind: "wait", root: lane.root, queue: lane.queue, name: "train_s9",
+      why: "等 dep_1、dep_2、dep_3、dep_4、dep_5、dep_6 跑完（预计 12-01 18:00）"});
+  }
+  for (let i = 0; i < 7; i++) {
+    ev.events[lane.host].push({t: NOW - 3.5 * H + i * 200, kind: "wait", root: lane.root, queue: lane.queue, name: `other_${i}`,
+      why: `等显存空出（轮次 ${i}）`});
+  }
+  const A = pjCtx(N, ev); app(A);
+  run(A, `TL.v = {a: ${-6 * H}, b: ${3 * H}}; drawTimeline()`);
+  const tp = tips(el(A, "tlbox").innerHTML);
+  has(tp, "等 job_a、job_b、job_c 等 6 个前置 跑完才开始", "任务条多前置依赖应去重并截断");
+  ok(!tp.includes("job_d"), "被截断的前置任务名不应完整展开");
+  has(tp, "等 dep_1、dep_2、dep_3 等 6 个前置 跑完", "空档等待原因中的长前置列表应截断");
+  ok(!tp.includes("dep_4"), "空档等待原因中被截断的前置不应展开");
+  has(tp, "（共 8 次）", "同原因重复等待事件应去重合并并标次数");
+  has(tp, "其余 3 条已略", "超过 5 条的空档等待列表应折叠并注明剩余条数");
+  for (const [html, what] of [[pgHtml, "项目页"], [ovHtml, "工作台"]]) {
+    ok(/#tip\s*\{[^}]*max-height:\s*min\(60vh,\s*360px\)/.test(html) && /#tip\s*\{[^}]*overflow:\s*hidden/.test(html), what + " #tip 缺少高度与溢出防护");
+  }
+});
 t("project", "占位任务写了 after=：卡片写预计放行、提示写等谁，时间线与 KPI 不再说按估时猜；没写的照旧", () => {
   const A = pjCtx(PJ, EVN), h = app(A), tp = tips(h), who = "等 alpha_train_s1、proj-b 的 beta_eval_s7 跑完";
   has(h, `已等 <b>${run(A, "dur(30 * 60)")}</b> · 预计 ${run(A, `tsNear(${NOW + H})`)} 放行`, "运行中卡片");
@@ -2407,7 +2483,7 @@ t("sparse", "车道都收起了（#117：清单都跑完一天以上，快照里
 const defs = (src, name) => src.split("\n").filter(l => new RegExp(`^(?:function ${name}\\b|(?:const|let) ${name} =)`).test(l));
 const once = name => { const a = defs(ovSrc, name), b = defs(pgSrc, name); ok(a.length === 1 && b.length === 1 && a[0] === b[0], `${name} 的定义：工作台 ${a.length} 处、项目页 ${b.length} 处，或两页不一样`); };
 t("common", "悬停提示的外壳只在 common.js：showTip / hideTip / flashTip / tipCheck / tipBind，两页不再各自定义，tipGuards、TOUCH、TIPEL 已删", () => {
-  for (const n of ["placeTip", "showTip", "hideTip", "flashTip", "tipCheck", "tipBind", "TIP", "TIPS"]) once(n);
+  for (const n of ["placeTip", "showTip", "hideTip", "flashTip", "tipCheck", "tipBind", "TIP", "TIPS", "clipNames"]) once(n);
   for (const [src, what] of [[ovSrc, "工作台"], [pgSrc, "项目页"]]) {
     ok(!/tipGuards|\bTIPEL\b|\bTOUCH\b|\btipT\b/.test(src), what + " 还有旧外壳的名字");
     ok((src.match(/addEventListener\("mousemove"/g) || []).length === 1, what + " mousemove 绑了不止一次");

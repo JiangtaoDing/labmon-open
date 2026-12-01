@@ -213,12 +213,40 @@ const mkStore = (prefix, sto = localStorage) => ({
 
 /* ---------- 悬停提示（两个页面同一套外壳）：#tip 元素、显示与收起、鼠标与触屏的绑定；页面只在 tipBind 里给自己的悬停（曲线十字线、嵌着的另一页） ---------- */
 const TIP = document.getElementById("tip") || document.body.appendChild(Object.assign(document.createElement("div"), {id: "tip"}));
-const TIPS = {el: null, t: 0, hover: null, hide: null};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器
+const TIPS = {el: null, t: 0, hover: null, hide: null, avoid: null};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器；avoid：避让矩形回调
 function placeTip(e, text) {
   TIP.textContent = text; TIP.style.display = "block";
-  const w = TIP.offsetWidth, hgt = TIP.offsetHeight;
-  TIP.style.left = Math.max(4, Math.min(innerWidth - w - 8, e.clientX + 12)) + "px";
-  TIP.style.top = (e.clientY + 14 + hgt > innerHeight ? e.clientY - hgt - 10 : e.clientY + 14) + "px";
+  const w = TIP.offsetWidth, hgt = TIP.offsetHeight, vw = innerWidth, vh = innerHeight, pad = 4, dx = 12, dy = 14;
+  const cx = x => Math.max(pad, Math.min(Math.max(pad, vw - w - pad), x));
+  const cy = y => Math.max(pad, Math.min(Math.max(pad, vh - hgt - pad), y));
+  const av = TIPS.avoid?.(e, TIPS.el);
+  if (!av?.length) {
+    TIP.style.left = cx(e.clientX + dx) + "px";
+    TIP.style.top = cy(e.clientY + dy + hgt > vh - pad && e.clientY - hgt - 10 >= pad ? e.clientY - hgt - 10 : e.clientY + dy) + "px";
+    return;
+  }
+  const cands = [
+    [e.clientX + dx, e.clientY + dy],
+    [e.clientX + dx, e.clientY - hgt - dy],
+    [e.clientX - w - dx, e.clientY - hgt - dy],
+    [e.clientX - w - dx, e.clientY + dy],
+  ];
+  let best = null, bestS = Infinity;
+  for (let i = 0; i < cands.length; i++) {
+    const [rx, ry] = cands[i], x = cx(rx), y = cy(ry);
+    const ov = Math.max(0, pad - rx) + Math.max(0, rx + w - (vw - pad)) + Math.max(0, pad - ry) + Math.max(0, ry + hgt - (vh - pad));
+    let hit = 0;
+    for (const b of av) {
+      const ox = Math.max(0, Math.min(x + w, b.x1) - Math.max(x, b.x0));
+      const oy = Math.max(0, Math.min(y + hgt, b.y1) - Math.max(y, b.y0));
+      if (ox && oy) hit += ox * oy * (b.w || 1);
+    }
+    const cur = e.clientX >= x - 2 && e.clientX <= x + w + 2 && e.clientY >= y - 2 && e.clientY <= y + hgt + 2 ? 1e6 : 0;
+    const sc = hit + cur + (ov > 0 ? 500 + ov * 20 : 0) + i * 0.01;
+    if (sc < bestS) { bestS = sc; best = [x, y]; }
+  }
+  TIP.style.left = best[0] + "px";
+  TIP.style.top = best[1] + "px";
 }
 // showTip 显示（el 记下是谁的）；flashTip 显示 3 秒后收起（触屏点一下、不在内网时点了按钮）；hideTip 收起，再做页面自己的收尾（o.hide）
 function showTip(e, text, el = null) { TIPS.el = el; placeTip(e, text); }
@@ -229,11 +257,11 @@ function hideTip() {
   TIPS.hide?.();
 }
 const tipCheck = () => { if (TIPS.el && !TIPS.el.isConnected) hideTip(); };     // 重画后调：悬停着的元素没了就收起
-// 每页绑一次。o.hover(e)：页面自己的悬停，返回 [文字, 元素] 就显示它，返回空再按 [data-tip] 找；o.hide()：收起时的收尾
+// 每页绑一次。o.hover(e)：页面自己的悬停，返回 [文字, 元素] 就显示它，返回空再按 [data-tip] 找；o.hide()：收起时的收尾；o.avoid(e, el)：可选避让矩形列表
 // 收起的时机：移出窗口（relatedTarget 为空）或进了嵌入的 iframe、窗口失焦、切走标签页、滚动（快速移到另一块屏幕时浏览器偶尔不发 mouseout）；
 // 触屏没有悬停：点一下显示 3 秒
 function tipBind(o = {}) {
-  TIPS.hover = o.hover || null; TIPS.hide = o.hide || null;
+  TIPS.hover = o.hover || null; TIPS.hide = o.hide || null; TIPS.avoid = o.avoid || null;
   document.addEventListener("mousemove", e => {
     const r = TIPS.hover?.(e);
     if (r) return showTip(e, r[0], r[1]);
@@ -727,8 +755,13 @@ function tlMoreBar(xa, y, w, h, lines) {
 const OCC_BAR = {done: "done", failed: "failed", stop: "failed", run: "running", plan: "queued"};
 const OCC_ST = {done: "完成", failed: "失败", stop: "停下重排", run: "在跑（预计结束）", plan: "预计（推演）"};
 const occState = x => OCC_ST[x.st];
-// 推演里排在谁后面（[[项目, 任务]]）；self 是本项目时只写任务名
-const afterText = (af, self) => af.map(([p, n]) => p === self ? n : `${p} 的 ${n}`).join("、");
+// 名字列表去重截断（超过上限只保留前 max 项并标注总数，afterText 与等待原因共用）
+function clipNames(names, max = 3, unit = "个前置") {
+  const uniq = [...new Set(names.filter(Boolean))];
+  return uniq.length <= max ? uniq.join("、") : `${uniq.slice(0, max).join("、")} 等 ${uniq.length} ${unit}`;
+}
+// 推演里排在谁后面（[[项目, 任务]]）；self 是本项目时只写任务名，多前置时按上限截断
+const afterText = (af, self, max = 3) => clipNames(af.map(([p, n]) => p === self ? n : `${p} 的 ${n}`), max);
 // 占用条的图例条目（接进 tlShow 的 items）；pre 是说明前缀
 const occItems = (c, pre = "") => [
   ["occ_done", pre + "已跑", tlSw(jobBar("done", false, 0, 1, 22, 10, c))],
