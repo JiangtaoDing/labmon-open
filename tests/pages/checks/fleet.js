@@ -1009,6 +1009,9 @@ module.exports = function register(ctx) {
     clean(admPool, "#455 管理员算力池页");
     has(admPool, "成员调度份额"); has(admPool, "加权分配");
     has(admPool, "OWNER"); has(admPool, "×2"); has(admPool, "PERSON3");
+    const wbarM = admPool.match(/<div class="bar pool-wbar[^"]*"[^>]*>[\s\S]*?<\/div>/);
+    ok(wbarM && !wbarM[0].includes("<span>"),
+       "成员调度份额分段条内不应再强塞 <span> 截断文字");
     has(admPool, 'data-drw="#/pool/edit/shared">调权重</button>');
 
     // 2. 本池普通成员（OVUP）算力池页：只读可见本池权重分布条与「你」标示，绝无编辑/调权重按钮，仍无他人项目泄露

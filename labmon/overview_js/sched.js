@@ -278,7 +278,7 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
     const whoLabel = r.name || r.user || "?";
     const acctNote = r.user && whoLabel.toLowerCase() !== String(r.user).toLowerCase() ? `（${r.user}）` : "";
     const tipStr = `${whoLabel}${acctNote}：权重 ×${wtxt(w)} · 占 ${pctV.toFixed(1)}%${gpus > 0 ? `（约 ${(gpus * w / totW).toFixed(1)} / ${gpus} 卡）` : ""}\n按人公平公式：近期用量 ÷ 权重，越小越先放行`;
-    segs.push({w: pctV, bg, label: pctV >= (compact ? 18 : 14) ? `${whoLabel} ×${wtxt(w)}` : "", tip: tipStr});
+    segs.push({w: pctV, bg, tip: tipStr});
     leg.push(`<span ${tip(tipStr)}><i class="dot" style="background:${bg}"></i><b>${esc(whoLabel)}</b>${isMe ? `<span class="badge b-ok">你</span>` : ""}<span class="num">×${wtxt(w)}</span><span class="mut num">（${pctTxt}${estCards ? ` · ${estCards}` : ""}）</span></span>`);
   });
   const barTip = `${rows.length} 位成员调度份额（总权重 ${wtxt(totW)}${gpus > 0 ? ` · ${gpus} 卡` : ""}）`;
