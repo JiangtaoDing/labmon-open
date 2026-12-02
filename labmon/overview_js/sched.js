@@ -1004,7 +1004,7 @@ function recTarget(e) {
     : e.project && D.projects.some(p => p.id === e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
   return h && h !== location.hash ? h : null;
 }
-const recNav = h => !h ? "" : `${route().kind === "fleet" && h.startsWith("#/fleet/") ? "data-drw" : "data-go"}="${esc(h)}" tabindex="0" role="link"`;
+const recNav = h => !h ? "" : `${parseDrw(h) ? "data-drw" : "data-go"}="${esc(h)}" tabindex="0" role="link"`;
 function reportTriagePop(e) {
   if (!LIVE || !ME?.admin || !e.report_id) return "";
   const rid = e.report_id, open = popIs("rtriage", rid), d = open ? POP.draft : {};

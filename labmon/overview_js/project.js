@@ -716,7 +716,7 @@ async function pjAct(act, pid) {
         const p = D.projects.find(x => x.id === pid);
         if (p) p.owner = P.owner;
       }
-      if (act === "ago") { frameEl(pid)?.remove(); nav(DH.arch()); }       // 项目页没了：回到总览，打开已归档的抽屉看回执
+      if (act === "ago") { frameEl(pid)?.remove(); BG = null; nav(DH.arch()); }       // 项目页没了：回到总览，打开已归档的抽屉看回执
       return collectNow(true);
     } catch (e) { if (POP === P) { P.busy = false; P.err = e.message || String(e); } }
   }

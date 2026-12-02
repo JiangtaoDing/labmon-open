@@ -178,7 +178,7 @@
 | 169 | 页面上的租期文字 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（overview_js/core.js） |
 | 170 | 悬停提示 | common.js 的 `TIP`、`placeTip`、`showTip`、`flashTip`、`hideTip`、`tipCheck`、`tipBind` |
 | 171 | 工作台的导航 | `navModel`（overview_js/core.js），`side`、`tabbar`、`morePanel` 只管画 |
-| 172 | 换地址与浏览器历史 | `nav`（overview_js/core.js），链接与行的点击都经它；例外是换人后抽屉跟到新的那台 `srvMoved`（overview_js/fleet.js，`history.replaceState`） |
+| 172 | 换地址、浏览器历史与抽屉底页叠加 | `nav`、`route`、`parsePage`、`parseDrw`、`pageHref`、`baseRoute`、`BG`、`closeDrw`（overview_js/core.js），`canOpenDrawer`、`drawer`（overview_js/app.js），链接、抽屉与行的点击都经 `nav`（抽屉就地叠加当前底页、直达无底页回退默认底页、`history.state.bg` 还原前进/后退）；例外是换人后抽屉跟到新的那台 `srvMoved`（overview_js/fleet.js，`history.replaceState`） |
 | 173 | 测试里的多主机；不读本机 /proc 与 cgroup；不连 ssh；用闸门看运行中状态；git 不认继承的 `GIT_*` | `tests/fixtures.Hosts`（`Clock`）；`tests/fixtures.no_host`（`worker_env`、`worker_module`）；`tests/bin/ssh`（`fixtures.SSH_GUARD`）；`tests/fixtures.gate`、`release`（`WorkerBase.usage`）；`tests/fixtures.no_git_env`（`setUp`、`setUpModule`） |
 | 174 | 测试里起的看板服务要登录；离线预览按身份看 | `tests/fixtures.make_token`、`login`、`bearer_opener`；`tests/pages/preview.py --as`（`accounts`），页面测试的身份 `ADMIN_ME`（`tests/pages/dom.js`） |
 | 175 | 部署到看板；哪些改动不用重启、要拉起 worker 或要浏览器核对页面；一次启动以来的 Traceback；页面文字漏 NaN/undefined/Infinity | `tools/deploy.py` 的 `deploy`（`_update_remote`、`make_bundle`、`wait_new`）；服务端与两种模式共用的判断在 `labmon/deploy.py`：`is_doc`、`is_worker`、`has_worker`、`is_page`、`log_text`、`tracebacks`、`apply`、`status`、在跑哪个提交 `RUNNING`；`leak`（`tests/pages/dom.js`、`check.js`、`smoke.js`） |

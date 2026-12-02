@@ -5,19 +5,50 @@ const pct = (a, b) => b ? Math.round(100 * a / b) : null;
 const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h.status ? [...h.status.running.map(j => ({...j, src: "worker"})), ...h.status.external.map(j => ({...j, src: "gpu_queue"}))] : [];
 
-/* ---------- 路由：#/、#/log[?筛选]、#/host/<id>、#/p/<id>、#/fleet[/<选项卡>]、#/me（我的账号）；组内服务器的抽屉 #/fleet/srv/<id>、#/fleet/people/<名字>、#/fleet/new/<池>；
-   项目的「管理」抽屉 #/p/<id>/manage；已归档的项目 #/archived（总览上的抽屉） ---------- */
-let BGTAB = null;           // 抽屉背后的选项卡：从哪个选项卡打开就留在哪个（直接打开链接时按抽屉的种类）
-function route(h = location.hash) {
-  const dec = decodeURIComponent, pm = h.match(/^#\/p\/([^/]+)\/manage$/);
-  if (pm) return {kind: "p", id: dec(pm[1]), drw: {k: "proj", id: dec(pm[1])}};
-  if (h === "#/archived") return {kind: "home", drw: {k: "arch", id: ""}};
-  if (h === "#/colab") return {kind: "home", drw: {k: "colab", id: ""}};
-  const ext = h.match(/^#\/ext\/([^/]+)$/);
-  if (ext) return {kind: "home", drw: {k: "ext", id: ext[1] === "new" ? "" : dec(ext[1])}};
-  if (h === "#/pool/new") return {kind: "pool", drw: {k: "pool", id: ""}};
-  const pe = h.match(/^#\/pool\/edit\/([^/]+)$/);
-  if (pe) return {kind: "pool", drw: {k: "pool", id: dec(pe[1])}};
+/* ---------- 路由：#/、#/log[?筛选]、#/host/<id>、#/p/<id>、#/fleet[/<选项卡>]、#/me（我的账号）；
+   全站右侧抽屉（#/fleet/*、#/ext/*、#/colab、#/pool/new|edit/*、#/archived、#/p/<id>/manage）统一在当前底页上就地叠加，
+   直达书签无底页时优雅回退到各抽屉默认底页 ---------- */
+let BG = null;              // 当前底页路由（不含 drw）：打开抽屉时保留原背景页与滚动位置，直达抽屉书签时为 null
+function baseRoute(r) {
+  if (!r) return null;
+  const o = {kind: r.kind};
+  if (r.id) o.id = r.id;
+  if (r.tab) o.tab = r.tab;
+  if (r.f) o.f = {...r.f};
+  return o;
+}
+function pageHref(r) {
+  if (!r || r.kind === "home") return "#/";
+  if (r.kind === "host") return "#/host/" + encodeURIComponent(r.id);
+  if (r.kind === "p") return "#/p/" + encodeURIComponent(r.id);
+  if (r.kind === "pool") return "#/pool";
+  if (r.kind === "me") return !r.tab || r.tab === "overview" ? "#/me" : "#/me/" + encodeURIComponent(r.tab);
+  if (r.kind === "log") {
+    const q = new URLSearchParams(r.f || {}).toString();
+    return q ? "#/log?" + q : "#/log";
+  }
+  if (r.kind === "fleet") return !r.tab || r.tab === "slots" ? "#/fleet" : "#/fleet/" + encodeURIComponent(r.tab);
+  return "#/";
+}
+function parseDrw(h) {
+  const dec = decodeURIComponent;
+  let d = h.match(/^#\/p\/([^/]+)\/manage$/);
+  if (d) return {drw: {k: "proj", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
+  if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
+  if (h === "#/colab") return {drw: {k: "colab", id: ""}, fallback: {kind: "home"}};
+  if ((d = h.match(/^#\/ext\/edit\/([^/]+)$/))) return {drw: {k: "ext", id: dec(d[1])}, fallback: {kind: "home"}};
+  if ((d = h.match(/^#\/ext\/([^/]+)$/))) return {drw: {k: "ext", id: d[1] === "new" ? "" : dec(d[1])}, fallback: {kind: "home"}};
+  if (h === "#/pool/new") return {drw: {k: "pool", id: ""}, fallback: {kind: "pool"}};
+  if ((d = h.match(/^#\/pool\/edit\/([^/]+)$/))) return {drw: {k: "pool", id: dec(d[1])}, fallback: {kind: "pool"}};
+  if (h === "#/fleet/auto" || h === "#/fleet/guard") return {drw: {k: "auto", id: ""}, fallback: {kind: "fleet", tab: "slots"}};
+  if ((d = h.match(/^#\/fleet\/renew(?:\/(.+))?$/))) return {drw: {k: "renew", id: d[1] ? dec(d[1]) : ""}, fallback: {kind: "fleet", tab: "slots"}};
+  if ((d = h.match(/^#\/fleet\/srv\/(.+)$/))) return {drw: {k: "srv", id: dec(d[1])}, fallback: {kind: "fleet", tab: "slots"}};
+  if ((d = h.match(/^#\/fleet\/new\/(.+)$/))) return {drw: {k: "new", id: dec(d[1])}, fallback: {kind: "fleet", tab: "slots"}};
+  if ((d = h.match(/^#\/fleet\/people\/([^/]+)(?:\/(account))?$/))) return {drw: {k: "person", id: dec(d[1]), section: d[2]}, fallback: {kind: "fleet", tab: "people"}};
+  return null;
+}
+function parsePage(h) {
+  const dec = decodeURIComponent;
   if (h === "#/pool") return {kind: "pool"};
   const account = h.match(/^#\/me(?:\/(security|tokens|push))?$/);
   if (account) return {kind: "me", tab: account[1] || "overview"};
@@ -25,25 +56,29 @@ function route(h = location.hash) {
   if (user) return {kind: "fleet", tab: "people", oldAccount: user[1] ? dec(user[1]) : "", oldUsage: Boolean(user[2])};
   const m = h.match(/^#\/(host|p)\/(.+)$/);
   if (m) return {kind: m[1], id: dec(m[2])};
-  let d = h.match(/^#\/log(?:\?(.*))?$/);
+  const d = h.match(/^#\/log(?:\?(.*))?$/);
   if (d) return {kind: "log", f: Object.fromEntries(new URLSearchParams(d[1] || ""))};
-  if (h === "#/fleet/auto" || h === "#/fleet/guard") return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "auto", id: ""}};
-  if ((d = h.match(/^#\/fleet\/renew(?:\/(.+))?$/))) return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "renew", id: d[1] ? dec(d[1]) : ""}};
-  d = h.match(/^#\/fleet\/srv\/(.+)$/);
-  if (d) return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "srv", id: dec(d[1])}};
-  if ((d = h.match(/^#\/fleet\/new\/(.+)$/))) return {kind: "fleet", tab: BGTAB || "slots", drw: {k: "new", id: dec(d[1])}};
-  if ((d = h.match(/^#\/fleet\/people\/([^/]+)(?:\/(account))?$/))) return {kind: "fleet", tab: BGTAB || "people", drw: {k: "person", id: dec(d[1]), section: d[2]}};
   const f = h.match(/^#\/fleet(?:\/(people|disk))?$/);
   return f ? {kind: "fleet", tab: f[1] || "slots"} : {kind: "home"};
+}
+function route(h = location.hash, bg = BG) {
+  const dr = parseDrw(h);
+  if (dr) return {...(!dr.pin && bg ? bg : dr.fallback), drw: dr.drw};
+  return parsePage(h);
 }
 // 换地址只走 nav。地址总写全（刷新、发链接照样打开），记不记历史看怎么来的，返回键回到“上一页”：
 //   同一页里换视图（选项卡、记录的筛选与搜索、抽屉）替换当前这条；
 //   侧栏、底栏、「更多」换栏目先退回第一层再换，历史里最多是「总览 → 这一栏」，点总览就退回总览那一条；
 //   正文里点进去（主机行、记录行、链接）记一条，返回时滚回离开时的位置。
-// history.state：d 是这条在第几层（打开看板的那条是 0），b 是第 0 层是不是总览，y 是离开时的滚动位置
+// history.state：d 是这条在第几层（打开看板的那条是 0），b 是第 0 层是不是总览，y 是离开时的滚动位置，bg 是抽屉叠加的底页地址
 let RKEY = "", RHASH = null, NAVTO = null;            // RHASH：正显示的地址；NAVTO：退回第一层后要换成的地址
-const rkey = r => `${r.kind}:${r.tab || r.id || ""}`;
+const rkey = r => pageHref(r);
 const samePage = (a, b) => a.kind === b.kind && (a.id || "") === (b.id || "");
+const withBg = (st, r) => {
+  const o = {...st};
+  if (r.drw) o.bg = pageHref(r); else delete o.bg;
+  return o;
+};
 function onRoute() {                                  // 只开关抽屉（页面与选项卡不变）时不滚回顶上
   if (location.hash === RHASH) return;
   RHASH = location.hash;
@@ -54,25 +89,27 @@ function onRoute() {                                  // 只开关抽屉（页�
 }
 function nav(href, bar = false) {                     // bar：从侧栏、底栏、「更多」点的
   const st = history.state || {}, d = st.d || 0, a = route(), b = route(href);
-  if (samePage(a, b)) { history.replaceState(st, "", href); return onRoute(); }
+  if (samePage(a, b)) { history.replaceState(withBg(st, b), "", href); return onRoute(); }
   const base = d ? st.b : a.kind === "home", lv = base && b.kind !== "home" ? 1 : 0;
   history.replaceState({...st, y: document.getElementById("main").scrollTop}, "");
-  if (!bar) history.pushState({d: d + 1, b: base}, "", href);
+  if (!bar) history.pushState(withBg({d: d + 1, b: base}, b), "", href);
   else if (d > lv) { NAVTO = href; return history.go(lv - d); }
-  else if (d === lv) history.replaceState({d, b: base}, "", href);
-  else history.pushState({d: 1, b: true}, "", href);
+  else if (d === lv) history.replaceState(withBg({d, b: base}, b), "", href);
+  else history.pushState(withBg({d: 1, b: true}, b), "", href);
   onRoute();
 }
 addEventListener("popstate", () => {
   const st = history.state || {}, h = NAVTO;
   NAVTO = null;
-  if (h && h !== location.hash) history.replaceState({d: st.d, b: st.b}, "", h);
+  if (h && h !== location.hash) history.replaceState(withBg({d: st.d, b: st.b}, route(h)), "", h);
+  const cur = history.state || {};
+  if (parseDrw(location.hash)) BG = cur.bg ? parsePage(cur.bg) : null;
   onRoute();
 });
 addEventListener("hashchange", onRoute);              // 地址栏里改的
 function closeDrw() {
   const r = route();
-  if (r.drw) nav(r.kind === "p" ? "#/p/" + encodeURIComponent(r.id) : r.kind === "host" ? "#/host/" + encodeURIComponent(r.id) : r.kind === "pool" ? "#/pool" : r.kind === "home" ? "#/" : r.tab === "slots" ? "#/fleet" : "#/fleet/" + r.tab);
+  if (r.drw) nav(pageHref(r));
 }
 function stepDrw(dir) {
   const d = route().drw;

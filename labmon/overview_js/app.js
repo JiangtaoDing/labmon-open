@@ -52,7 +52,7 @@ function render(how) {
       return render(how);
     }
   }
-  RKEY = rkey(r); BGTAB = r.kind === "fleet" ? r.tab : null;
+  RKEY = rkey(r); BG = baseRoute(r);
   accLeave(r);
   document.getElementById("side").innerHTML = side(r);
   drawNav(r);
@@ -82,7 +82,7 @@ function render(how) {
   FRAME = null; view.hidden = false; frames.hidden = true; TLH = null;
   const html = standbyBar() + lanBar() + (r.kind === "home" ? sessionBar() : "") + (r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "fleet" ? fleetPage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab)}</div>` : home());
-  if (how || html !== LAST) {
+  if (how === true || html !== LAST) {
     const m = document.getElementById("main"), y = m.scrollTop;
     view.innerHTML = LAST = html;
     m.scrollTop = how === true ? 0 : y;
@@ -107,11 +107,12 @@ function drawNav(r = route()) {
 function renewLeave() { RPICK = null; if (FCAP?.pop === "renew") FCAP = null; }     // 离开续租抽屉：勾选与抽屉里取的验证码一起作废，在途的回执经 startOp 的实例比较丢掉
 function canOpenDrawer(r) {
   if (!r.drw) return false;
-  if (r.kind === "p" || r.kind === "home" || r.kind === "host") return true;
-  if (r.kind === "pool") return LIVE && !!ME?.admin;
-  if (r.kind !== "fleet") return false;
-  if (!LIVE || ME?.admin) return (D.fleet && !D.fleet.error) || (r.drw.k === "person" && ME?.scopes.includes("admin"));
-  if (r.drw.k === "srv") return !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
+  const k = r.drw.k;
+  if (k === "proj" || k === "arch" || k === "colab" || k === "ext") return true;
+  if (k === "pool") return LIVE && !!ME?.admin;
+  if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
+  if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
+  if (k === "auto" || k === "renew" || k === "new") return (!LIVE || ME?.admin) && !!(D.fleet && !D.fleet.error);
   return false;
 }
 function drawer(r) {
@@ -491,6 +492,7 @@ async function collectNow(fresh = false) {
   } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
   BUSY = false; render(false);
 }
+if (history.state?.bg) BG = parsePage(history.state.bg);
 RHASH = location.hash; render(true);
 if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度

@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {vm, W, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, PJ, RR, EVN, mkCtx, run, fire, ovCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
+  const {vm, W, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, EVN, mkCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
 
   /* ---------- 语法：与 node --check 同一件事（vm.Script 只编译不执行） ---------- */
   t("syntax", "overview.html 的脚本能编译", () => new vm.Script(ovSrc, {filename: "overview.js"}));
@@ -88,6 +88,83 @@ module.exports = function register(ctx) {
     ok(run(C, 'TIP.style.display === "none" && TIPS.el === null && TIPS.t === 0 && !document.getElementById("drw").classList.contains("on")'), "关闭抽屉应立即隐藏 #tip");
     ok(/#drw\s*\{[^}]*overflow:\s*hidden[^}]*visibility:\s*hidden/.test(ovHtml), "#drw 关闭态应有 overflow: hidden 与 visibility: hidden");
     ok(/#drw\.on\s*\{[^}]*visibility:\s*visible/.test(ovHtml), "#drw.on 应切回 visibility: visible");
+  });
+  t("common", "全站右侧抽屉在当前页就地叠加不跳转背景页、保留滚动位置、关闭回原页，直达书签优雅回退默认底页（#446）", () => {
+    const installHist = C => run(C, `(() => {
+      const st0 = history.state;
+      const stack = [{h: location.hash, s: st0}];
+      let idx = 0;
+      Object.defineProperty(history, "state", {get: () => stack[idx].s, configurable: true});
+      history.replaceState = (s, t, h) => { stack[idx] = {h: h ?? stack[idx].h, s}; if (h != null) location.hash = h; };
+      history.pushState = (s, t, h) => { stack.splice(idx + 1); stack.push({h, s}); idx = stack.length - 1; location.hash = h; };
+      globalThis.__histBack = () => { if (idx > 0) { idx--; location.hash = stack[idx].h; firePop(); } };
+      globalThis.__histFwd = () => { if (idx + 1 < stack.length) { idx++; location.hash = stack[idx].h; firePop(); } };
+      globalThis.__stack = stack;
+    })()`);
+    // 1) 在主机页 #/host/srv-a（含滚动位置）打开多类抽屉：背景始终为主机页、不丢滚动、关闭回 #/host/srv-a
+    const C = accCtx(OV, ADMIN_ME, "#/host/srv-a");
+    installHist(C);
+    run(C, `document.getElementById("main").scrollTop = 260`);
+    for (const [href, dk] of [["#/ext/srv-a", "ext:srv-a"], ["#/ext/edit/srv-a", "ext:srv-a"], ["#/colab", "colab:"], ["#/fleet/auto", "auto:"], ["#/archived", "arch:"], ["#/pool/new", "pool:"]]) {
+      run(C, `nav(${JSON.stringify(href)})`);
+      ok(run(C, `route().kind === "host" && route().id === "srv-a"`), `${href} 不应跳走主机底页`);
+      ok(run(C, `DKEY === ${JSON.stringify(dk)} && document.getElementById("drw").classList.contains("on")`), `${href} 未打开抽屉 ${dk}`);
+      ok(run(C, `document.getElementById("main").scrollTop === 260`), `${href} 打开时丢失滚动位置`);
+      ok(run(C, `history.state?.bg === "#/host/srv-a"`), `${href} 未在 history.state 记底页`);
+      run(C, "closeDrw()");
+      ok(run(C, `location.hash === "#/host/srv-a" && !DKEY && !document.getElementById("drw").classList.contains("on")`), `${href} 关闭后未停回原主机页`);
+      ok(run(C, `document.getElementById("main").scrollTop === 260`), `${href} 关闭后丢失滚动位置`);
+    }
+    // 2) 在 #/me/tokens 打开 #/ext/new 与 #/fleet/srv/srv-a：背景保持 #/me/tokens，关闭回 #/me/tokens
+    run(C, `nav("#/me/tokens"); nav("#/ext/new")`);
+    ok(run(C, `route().kind === "me" && route().tab === "tokens" && DKEY === "ext:"`), "我的账号页打开外部机抽屉不应跳走");
+    run(C, "closeDrw()");
+    ok(run(C, `location.hash === "#/me/tokens" && !DKEY`), "关闭外部机抽屉应回到 #/me/tokens");
+    run(C, `nav("#/fleet/srv/srv-a")`);
+    ok(run(C, `route().kind === "me" && route().tab === "tokens" && DKEY === "srv:srv-a"`), "我的账号页打开服务器详情抽屉不应跳走");
+    run(C, "closeDrw()");
+    ok(run(C, `location.hash === "#/me/tokens" && !DKEY`), "关闭服务器详情抽屉应回到 #/me/tokens");
+    // 3) 在总览 #/ 打开 #/pool/new：背景保持总览，关闭回 #/
+    run(C, `nav("#/"); nav("#/pool/new")`);
+    ok(run(C, `route().kind === "home" && DKEY === "pool:"`), "总览页新建算力池不应跳到 #/pool");
+    run(C, "closeDrw()");
+    ok(run(C, `location.hash === "#/" && !DKEY`), "总览页关闭算力池抽屉应回到 #/");
+    // 4) 在 #/fleet/people 打开 #/fleet/auto：背景保持人员选项卡，关闭回 #/fleet/people
+    run(C, `nav("#/fleet/people"); nav("#/fleet/auto")`);
+    ok(run(C, `route().kind === "fleet" && route().tab === "people" && DKEY === "auto:"`), "人员页打开自动运维不应切回服务器选项卡");
+    run(C, "closeDrw()");
+    ok(run(C, `location.hash === "#/fleet/people" && !DKEY`), "关闭自动运维抽屉应回到 #/fleet/people");
+    // 5) 在项目页 #/p/proj-a 打开 #/archived：背景保持项目页 iframe，关闭回 #/p/proj-a
+    run(C, `nav("#/p/proj-a"); nav("#/archived")`);
+    ok(run(C, `route().kind === "p" && route().id === "proj-a" && FRAME === "proj-a" && DKEY === "arch:"`), "项目页打开已归档抽屉不应跳走");
+    run(C, "closeDrw()");
+    ok(run(C, `location.hash === "#/p/proj-a" && FRAME === "proj-a" && !DKEY`), "关闭已归档抽屉应留在项目页");
+    // 6) 直达抽屉书签（无底页 BG===null）：回退各自默认底页，不白屏，关闭停在默认底页
+    for (const [href, kind, tab, back] of [
+      ["#/ext/srv-a", "home", undefined, "#/"],
+      ["#/colab", "home", undefined, "#/"],
+      ["#/fleet/auto", "fleet", "slots", "#/fleet"],
+      ["#/pool/new", "pool", undefined, "#/pool"],
+      ["#/fleet/people/OWNER", "fleet", "people", "#/fleet/people"],
+    ]) {
+      const D0 = accCtx(OV, ADMIN_ME, href);
+      installHist(D0);
+      ok(run(D0, `route().kind === ${JSON.stringify(kind)} && route().tab === ${JSON.stringify(tab)} && !!DKEY`), `直达 ${href} 应回退默认底页 ${kind}`);
+      run(D0, "closeDrw()");
+      ok(run(D0, `location.hash === ${JSON.stringify(back)} && !DKEY`), `直达 ${href} 关闭后应停在 ${back}`);
+    }
+    // 7) 权限按抽屉类型校验，不因底页是 home 而绕过
+    const U = accCtx(OVU, USER_ME, "#/");
+    installHist(U);
+    run(U, `nav("#/pool/new")`);
+    ok(run(U, `!DKEY && !document.getElementById("drw").classList.contains("on")`), "普通用户在总览打开 #/pool/new 不应绕过管理员校验");
+    run(U, `nav("#/fleet/auto")`);
+    ok(run(U, `!DKEY && !document.getElementById("drw").classList.contains("on")`), "普通用户在总览打开 #/fleet/auto 不应绕过管理员校验");
+    // 8) 在非 fleet 底页打开人员账号抽屉时，accLeave 同样按抽屉类型追踪并清理一次性设置码原文
+    const P1 = accCtx(OV, ADMIN_ME, "#/host/srv-a");
+    installHist(P1);
+    run(P1, `nav("#/fleet/people/OWNER/account"); ACC.show = {page: "users", k: "code", where: "list", name: "amy", v: "host-bg-secret"}; const v0 = ACC.visit; closeDrw(); globalThis.__v1 = ACC.visit; nav("#/fleet/people/OWNER/account"); globalThis.__v2 = ACC.visit; globalThis.__v0 = v0;`);
+    ok(run(P1, `ACC.show === null && __v1 > __v0 && __v2 > __v1`), "非 fleet 底页关闭人员账号抽屉应清理 ACC.show 并推进 ACC.visit");
   });
   t("common", "租期：「一天内到期」只由 leaseSoon 判，带配色的只由 leaseHtml 出；页面上别处不再算 lease_end - now", () => {
     ok(!/lease_end\s*-\s*(now|D\.generated)\b/.test(ovSrc), "还有自己算租期剩余的：" + (/.{0,60}lease_end\s*-\s*(now|D\.generated).{0,40}/.exec(ovSrc) || [])[0]);

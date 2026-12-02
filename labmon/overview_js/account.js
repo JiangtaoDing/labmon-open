@@ -11,7 +11,7 @@ function uaName(ua) {                                  // 会话的浏览器写�
 }
 const accLine = k => (ACC.msg?.k === k ? `<div class="rn-state">${esc(ACC.msg.m)}</div>` : "") + (ACC.err?.k === k ? `<div class="rn-err">${esc(ACC.err.m)}</div>` : "");
 function accLeave(r) {
-  const directory = r.kind === "fleet" && (r.tab === "people" || r.drw?.k === "person");
+  const directory = (r.kind === "fleet" && r.tab === "people") || r.drw?.k === "person";
   const colabDrw = r.drw?.k === "colab";
   const view = directory || r.kind === "me" || colabDrw ? location.hash : null;
   if (ACC.view === view) return;
@@ -966,8 +966,10 @@ async function extAct(act, d = {}) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (EXT === st && st.visit === visit) {
+        const onDeleted = BG?.kind === "host" && BG.id === st.id;
         extLeave();
         if (ME?.admin) collectNow(true); else poll();
+        if (onDeleted) { BG = null; return nav("#/"); }
         return closeDrw();
       }
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); st.busy = false; render(false); } }
