@@ -524,14 +524,54 @@ function colabExpireInfo(expireAt, nowSec) {
   if (days <= 3) return {text: `${days} 天后到期（${expireAt}）`, level: "warn", tip: `手动填写的到期/刷新日为 ${expireAt}`};
   return {text: `到期 ${expireAt}（剩 ${days} 天）`, level: null, tip: `手动填写的到期/刷新日为 ${expireAt}`};
 }
-// 个人 Colab 额度摘要项（唯一实现，#364）：总览摘要条与「我的账号 → 我的 Colab」共用，避免重复拼接
-function colabStatItems(c, nowSec) {
+// 个人 Colab 同步快照陈旧判定（唯一实现，#520）：
+// 仅当 c?.updated 存在且历史速率或活跃数非零时判定（已归零的静止快照不标过时）：
+// - 条件 A（释机后未同步）：当前在线本人 Colab 实例数为 0，且本人 Colab 实例最大结束时间晚于 c.updated；
+// - 条件 B（时间兜底）：距上次同步已满 COLAB_SYNC_STALE_S（30 分钟）。
+const COLAB_SYNC_STALE_S = 1800;
+function colabSyncStale(c, hosts, nowSec) {
+  if (!c || c.updated == null) return null;
+  const upd = Number(c.updated);
+  if (!Number.isFinite(upd) || upd <= 0) return null;
+  const rate = c.rate != null ? Number(c.rate) : 0;
+  const active = c.active != null ? Number(c.active) : 0;
+  if (!(rate > 0 || active > 0)) return null;
+  const colabs = (hosts || []).filter(h => isColabHost(h));
+  const liveN = colabs.filter(h => !!(h.worker_up ?? h.ok)).length;
+  let lastEnd = c.last_ended_at != null && Number.isFinite(Number(c.last_ended_at)) ? Number(c.last_ended_at) : 0;
+  for (const h of colabs) {
+    if (h.worker_up ?? h.ok) continue;
+    const et = Number(h.health?.since || h.down_at || h.status?.t || 0);
+    if (Number.isFinite(et) && et > lastEnd) lastEnd = et;
+  }
+  const now = Number(nowSec || Date.now() / 1000);
+  const ageS = Math.max(0, now - upd);
+  const byEnded = liveN === 0 && lastEnd > upd;
+  const byAge = Number.isFinite(now) && ageS >= COLAB_SYNC_STALE_S;
+  if (!byEnded && !byAge) return null;
+  const hist = [
+    c.rate != null ? `速率 ${c.rate} CU/hr` : "",
+    c.active != null ? `活跃 ${c.active} 台` : "",
+  ].filter(Boolean).join("，");
+  const reason = byEnded ? "ended" : "age";
+  const tipText = byEnded
+    ? `上次同步于 ${tsNear(upd)}${hist ? `（当时记录：${hist}）` : ""}，此后 Colab 实例已结束且当前无在线实例；运行 labmon colab sync 刷新（如浏览器另开独立运行时以实际为准）`
+    : `上次同步于 ${tsNear(upd)}（已过 ${dur(ageS)}${hist ? `，当时记录：${hist}` : ""}）；运行 labmon colab sync 刷新真实余额与速率`;
+  return {stale: true, reason, tip: tipText, lastEndedAt: lastEnd || null, ageS};
+}
+// 个人 Colab 额度摘要项（唯一实现，#364、#520）：总览摘要条与「我的 Colab」抽屉/子页共用，避免重复拼接
+function colabStatItems(c, nowSec, opts = {}) {
   if (!c) return [];
   const exp = colabExpireInfo(c.expire_at, nowSec);
+  const st = colabSyncStale(c, opts?.hosts, nowSec);
+  const balHtml = c.balance != null
+    ? (st ? `<span ${tip(`上次同步于 ${tsNear(c.updated)} 的余额`)}>剩余 <b>${c.balance} CU</b></span>` : `剩余 <b>${c.balance} CU</b>`)
+    : "";
   return [
-    c.balance != null ? `剩余 <b>${c.balance} CU</b>` : "",
-    c.rate != null ? `速率 <b>${c.rate} CU/hr</b>` : "",
-    c.active != null ? `活跃 <b>${c.active}</b> 台` : "",
+    balHtml,
+    st ? `<span class="mut" ${tip(st.tip)}>快照已过时 · 运行 <code>labmon colab sync</code> 刷新</span>`
+       : (c.rate != null ? `速率 <b>${c.rate} CU/hr</b>` : ""),
+    st ? "" : (c.active != null ? `活跃 <b>${c.active}</b> 台` : ""),
     exp ? `<span${exp.level ? ` style="color:var(--${exp.level});font-weight:600"` : ""} ${tip(exp.tip)}>${esc(exp.text)}</span>` : "",
     c.updated ? `<span class="mut">更新于 ${tsNear(c.updated)}</span>` : "",
   ].filter(Boolean);

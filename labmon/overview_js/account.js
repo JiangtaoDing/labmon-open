@@ -692,15 +692,18 @@ function clientSec(M) {
 const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at));
 function colabSummaryParts(M) {
   const C = M?.colab || {};
+  const now = D.generated || Date.now() / 1000;
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
   const active = colabHasData(C) || liveColabs.length > 0;
+  const stale = colabSyncStale(C, D.hosts, now);
   const parts = [
     C.balance != null ? `剩 ${C.balance} CU` : "",
-    C.rate != null ? `${C.rate} CU/hr` : "",
+    !stale && C.rate != null ? `${C.rate} CU/hr` : "",
+    stale ? "快照已过时" : "",
     liveColabs.length ? `在线 ${liveColabs.length} 台` : "",
   ].filter(Boolean);
   if (!parts.length) parts.push("尚未同步余额");
-  return {active, liveColabs, parts};
+  return {active, liveColabs, parts, stale};
 }
 const COLAB_USAGE_TTL_MS = 60000;
 async function colabUsageLoad(days = 7) {
@@ -840,7 +843,7 @@ function myColabBody(M, where = "me", opts = {}) {
   const isPage = !!opts.page;
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
   const endedEphs = (D.hosts || []).filter(h => h.ephemeral && !h.worker_up);
-  const statParts = colabStatItems(C, now);
+  const statParts = colabStatItems(C, now, {hosts: D.hosts});
   const statHtml = statParts.length
     ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("")
     : '<span class="mut">尚未上报个人 CU 摘要（在终端运行 <code>labmon colab sync</code> 即可同步）。</span>';
@@ -880,8 +883,8 @@ function myColabBody(M, where = "me", opts = {}) {
         <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephCleanPop(h, where, "清理")}</div></div>`;
     }).join("")}</div></div>` : "";
   if (isPage) {
-    const {active, parts} = colabSummaryParts(M);
-    const badge = `<span class="badge ${active ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
+    const {active, parts, stale} = colabSummaryParts(M);
+    const badge = `<span class="badge ${active && !stale ? "b-ok" : "b-mute"}"${stale ? ` ${tip(stale.tip)}` : ""}>${esc(parts.join(" · "))}</span>`;
     return `<section class="card colab-overview-card">
         <div class="chd wrap"><b>我的 Colab</b>${helpTip("colab_cu")}${badge}<span class="sm mut">仅本人可见</span></div>
         <div class="colab-ov-grid">
@@ -919,8 +922,8 @@ function colabDrawer() {
     return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub)
       + `<div class="db"><div class="card"><div class="empty">个人 Colab 设置要经看板服务（labmon serve）打开才看得到。</div></div></div>`;
   }
-  const {active, parts} = colabSummaryParts(M);
-  const mark = ` <span class="badge ${active ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
+  const {active, parts, stale} = colabSummaryParts(M);
+  const mark = ` <span class="badge ${active && !stale ? "b-ok" : "b-mute"}"${stale ? ` ${tip(stale.tip)}` : ""}>${esc(parts.join(" · "))}</span>`;
   return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub, "", mark)
     + `<div class="db">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}<section class="card">${myColabBody(M, "colab")}</section></div>`;
 }

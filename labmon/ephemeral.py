@@ -537,9 +537,12 @@ def _expire_unlocked(t: float) -> list[dict]:
                     rec["down_reason"] = None
                     rec["lost_jobs"] = []
                 save_json(_file(hid), rec)
+                _record_colab_ended_unlocked(rec, rec["down_at"])
         if rec.get("state") == "down":
             down_t = float(rec.get("down_at") or rec.get("last_seen") or 0)
             if t - down_t >= PURGE_S:
+                if down_t > 0:
+                    _record_colab_ended_unlocked(rec, down_t)
                 _unlink_ephemeral_state(hid)
                 continue
         kept.append(rec)
@@ -811,6 +814,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             "pushed_by": who,
         }
         save_json(_file(hid), rec)
+        if closing and down_at is not None:
+            _record_colab_ended_unlocked(rec, float(down_at))
         _record_usage(rec, jobs, t, replace=bool(settled_to_drop))
 
         dups = _dup_running_unlocked([r for r in recs if r["host_id"].lower() != hid.lower()], pid, iid, jobs) if state == "online" else []
@@ -1069,6 +1074,9 @@ def remove_project(pid: str) -> None:
     with _locked():
         for rec in _load_all_unlocked():
             if rec.get("project") == pid and rec.get("state") != "online":
+                end_t = float(rec.get("down_at") or rec.get("last_seen") or 0)
+                if end_t > 0:
+                    _record_colab_ended_unlocked(rec, end_t)
                 _unlink_ephemeral_state(rec["host_id"])
 
 
@@ -1089,6 +1097,7 @@ def _blank_colab() -> dict:
         "active": None,
         "updated": None,
         "expire_at": None,
+        "last_ended_at": None,
     }
 
 
@@ -1135,9 +1144,8 @@ def _norm_expire_at(raw) -> str | None:
     raise EphemeralError(400, "expire_at 须为 YYYY-MM-DD 日期字符串或时间戳")
 
 
-def get_colab(user: str) -> dict:
-    """读取指定登录用户的个人 Colab 状态（ephemeral/users/<user>.json）；绝不写入 hosts.toml。
-    按路径与 file_sig 做进程内只读缓存，返回浅拷贝防调用方原地污染；历史落盘 JSON 中可能残留的 enabled 字段安全忽略。"""
+def _read_colab_file(user: str) -> dict:
+    """按路径与 file_sig 无锁读取 ephemeral/users/<user>.json（返回浅拷贝防调用方原地污染；历史残留 enabled 字段安全忽略）。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return _blank_colab()
     p = _user_colab_file(user)
@@ -1156,7 +1164,7 @@ def get_colab(user: str) -> dict:
     if not isinstance(raw, dict):
         return _blank_colab()
     base = _blank_colab()
-    for k in ("balance", "rate", "updated"):
+    for k in ("balance", "rate", "updated", "last_ended_at"):
         v = raw.get(k)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
             base[k] = float(v)
@@ -1173,6 +1181,50 @@ def get_colab(user: str) -> dict:
             while len(_COLAB_FILE_CACHE) > 128:
                 _COLAB_FILE_CACHE.popitem(last=False)
     return dict(base)
+
+
+def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
+    """在写锁内把已结束 Colab 实例的最大结束时间戳单调持久化到归属用户的 ephemeral/users/<user>.json（不改动 balance/rate/active）。"""
+    if not _is_colab_rec(rec) or not isinstance(ended_at, (int, float)) or isinstance(ended_at, bool):
+        return
+    et = round(float(ended_at), 3)
+    if not math.isfinite(et) or et <= 0:
+        return
+    pid = rec.get("project")
+    if not pid:
+        return
+    from . import users as U
+    cands: list[str] = []
+    owner = U.owner_of(pid)
+    if owner:
+        cands.append(owner)
+    pushed_by = rec.get("pushed_by")
+    if isinstance(pushed_by, str) and pushed_by:
+        cands.append(pushed_by)
+    ud = _user_colab_dir()
+    if ud.is_dir():
+        for uf in ud.glob("*.json"):
+            cands.append(uf.stem)
+    seen: set[str] = set()
+    targets: list[str] = []
+    for cand in cands:
+        acc = U.account(cand)
+        if acc is None or acc["name"] in seen:
+            continue
+        seen.add(acc["name"])
+        if _belongs_to_user(rec, acc):
+            targets.append(acc["name"])
+    for u in targets:
+        if not isinstance(u, str) or not USER_ID_RE.fullmatch(u):
+            continue
+        p = _user_colab_file(u)
+        cur = _read_colab_file(u)
+        prev = cur.get("last_ended_at")
+        if prev is not None and prev >= et:
+            continue
+        cur["last_ended_at"] = et
+        p.parent.mkdir(parents=True, exist_ok=True)
+        save_json(p, cur)
 
 
 _USAGE_COLAB_CACHE: dict[str, tuple[tuple[int, int, int], frozenset[str]]] = {}
@@ -1210,18 +1262,34 @@ def _usage_colab_projects(hid: str) -> frozenset[str]:
     return res
 
 
-def _user_used_colab_hosts(user: str) -> bool:
-    """只读检查是否存在归属该用户的 Colab 临时主机（在线或近期记录）或 Colab 用量历史（全程无 flock，#518）。"""
+def _user_colab_hosts_info(user: str) -> tuple[bool, float | None]:
+    """无锁扫描缓存中的临时主机记录，返回 (是否存在归属该用户的 Colab 实例, 已结束 Colab 实例的最大结束时间戳)。"""
+    from . import users as U
+
+    acc = U.account(user)
+    if acc is None:
+        return False, None
+    has_host = False
+    max_ended: float | None = None
+    for rec in _load_all_cached():
+        if _is_colab_rec(rec) and _belongs_to_user(rec, acc):
+            has_host = True
+            if rec.get("state") != "online":
+                end_t = rec.get("down_at") or rec.get("last_seen")
+                if isinstance(end_t, (int, float)) and not isinstance(end_t, bool) and math.isfinite(float(end_t)) and float(end_t) > 0:
+                    val = float(end_t)
+                    if max_ended is None or val > max_ended:
+                        max_ended = val
+    return has_host, max_ended
+
+
+def _user_used_colab_usage(user: str) -> bool:
+    """无锁检查 usage/<host_id>.jsonl 中是否存在归属该用户的 Colab 用量历史（全程无 flock，#518）。"""
     from . import users as U
 
     acc = U.account(user)
     if acc is None:
         return False
-    # 1) 检查当前或近期保留的临时主机记录（走 file_sig 无锁只读缓存，不争抢跨进程 flock 排他锁）
-    for rec in _load_all_cached():
-        if _is_colab_rec(rec) and _belongs_to_user(rec, acc):
-            return True
-    # 2) 检查 usage/<host_id>.jsonl 中的 Colab 用量历史（经 file_sig + cached_rows 缓存）
     is_admin = acc.get("role") == "admin"
     me = acc["name"]
     for hid in usage_hosts():
@@ -1232,14 +1300,32 @@ def _user_used_colab_hosts(user: str) -> bool:
     return False
 
 
+def _colab_with_context(user: str) -> tuple[dict, bool]:
+    """get_colab() 与 colab_view() 共用的无锁只读内部实现（#520）：
+    合并落盘与现存已结束 Colab 实例的最大结束时间戳，派生只读 last_ended_at（绝不覆写 rate/active）。"""
+    if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
+        return _blank_colab(), False
+    d = _read_colab_file(user)
+    has_host, rec_ended = _user_colab_hosts_info(user)
+    stored_end = d.get("last_ended_at")
+    if rec_ended is not None:
+        d["last_ended_at"] = round(max(stored_end, rec_ended), 3) if stored_end is not None else round(rec_ended, 3)
+    return d, has_host
+
+
+def get_colab(user: str) -> dict:
+    """读取指定登录用户的个人 Colab 状态（ephemeral/users/<user>.json）并派生只读 last_ended_at；绝不写入 hosts.toml，全程无 flock。"""
+    return _colab_with_context(user)[0]
+
+
 def colab_sig(user: str) -> tuple:
-    """个人 colab_view(user) 依赖文件的轻量签名（零 flock，供 /overview.json 响应缓存键精确失效，#518）。"""
+    """个人 colab_view(user) 依赖文件的轻量签名（零 flock，供 /overview.json 响应缓存键精确失效，#518、#520）。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return ("invalid",)
     uf_sig = file_sig(_user_colab_file(user))
-    if uf_sig is not None and _has_colab_data(get_colab(user)):
-        return ("file", uf_sig)
     ep_sig = _load_all_cached_with_sig()[0]
+    if uf_sig is not None and _has_colab_data(_read_colab_file(user)):
+        return ("file", uf_sig, ep_sig)
     ud = state_dir() / "usage"
     ud_sig = file_sig(ud)
     usigs = tuple((hid, file_sig(usage_file(hid))) for hid in usage_hosts()) if ud_sig is not None else ()
@@ -1250,10 +1336,8 @@ def colab_view(user: str) -> dict | None:
     """供 users.view 注入快照的个人 my_colab 字段：仅本人可见。
     自动判断该用户是否使用过 Colab（存在已保存的有效个人数据，或存在归属该用户的 Colab 临时主机/用量历史）；
     从未用过 Colab 的用户返回 None（总览自动隐藏）。"""
-    d = get_colab(user)
-    if _has_colab_data(d):
-        return d
-    if _user_used_colab_hosts(user):
+    d, has_host = _colab_with_context(user)
+    if _has_colab_data(d) or has_host or _user_used_colab_usage(user):
         return d
     return None
 
@@ -1288,7 +1372,7 @@ def save_colab(user: str, body: dict, *, t: float | None = None, backfilled: lis
     p = _user_colab_file(user)
 
     with _locked():
-        cur = get_colab(user)
+        cur = _read_colab_file(user)
         usage_touched = False
         if "balance" in body:
             v = _num(body["balance"], "balance", lo=0.0, hi=1_000_000.0)
@@ -1331,7 +1415,7 @@ def save_colab(user: str, body: dict, *, t: float | None = None, backfilled: lis
                     save_json(_file(rec["host_id"]), rec)
                     if backfilled is not None and rec.get("project"):
                         backfilled.append(rec["project"])
-    return cur
+    return get_colab(user)
 
 
 def remove_user_colab(user: str) -> None:
@@ -1426,6 +1510,8 @@ def cleanup(
                 raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
             if rec.get("state") == "online":
                 raise EphemeralError(409, f"临时主机 {hid} 当前仍在线，请先停止或等待释放后再清理")
+            end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
+            _record_colab_ended_unlocked(rec, end_t)
             _unlink_ephemeral_state(hid)
             label = rec.get("label") or hid
             log_events([{
@@ -1460,6 +1546,8 @@ def cleanup(
             if rec.get("state") == "online":
                 skipped_online.append(rhid)
                 continue
+            end_t = float(rec.get("down_at") or rec.get("last_seen") or t)
+            _record_colab_ended_unlocked(rec, end_t)
             _unlink_ephemeral_state(rhid)
             removed.append(rhid)
             if rpid:

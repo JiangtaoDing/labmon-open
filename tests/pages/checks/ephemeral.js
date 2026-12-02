@@ -463,4 +463,72 @@ module.exports = function register(ctx) {
     run(C, "drawTimeline()");
     clean(el(C, "tlbox").innerHTML, "#466 timeline");
   });
+  t("overview", "#520 Colab 实例释放后或同步快照过时时弱化历史速率与活跃数并提示重新 labmon colab sync", () => {
+    const base = JSON.parse(JSON.stringify(OVEPH));
+    const now = base.generated;
+    // 仅保留已释放/已离线实例（无在线 Colab）模拟释机后未 sync
+    const endedHosts = base.hosts.filter(h => !h.ephemeral || !h.worker_up);
+    const snapEnded = {...JSON.parse(JSON.stringify(base)), hosts: endedHosts};
+    const tSync = now - 300;
+    const tEnd = now - 60;
+    snapEnded.my_colab = {balance: 85.5, rate: 1.96, active: 1, updated: tSync, expire_at: "2026-12-15", last_ended_at: tEnd};
+    const meStale = {
+      name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "lan", entry_name: "内网",
+      own: ["proj-a"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"],
+      colab: {...snapEnded.my_colab},
+    };
+    const C = mkCtx(ovSrc, snapEnded, {hash: "#/", filename: "overview.js", me: meStale});
+    C.RR = RR;
+    // 1) 纯函数 colabSyncStale 边界：条件 A、有在线不触发条件 A、条件 B（>=1800s）、已归零不标过时
+    const rA = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${tSync}, last_ended_at: ${tEnd}}, [], ${now})`);
+    ok(rA && rA.stale && rA.reason === "ended" && rA.tip.includes("1.96 CU/hr") && rA.tip.includes("活跃 1 台"), "仅靠 last_ended_at（实例隐去/清理后）也应命中条件 A");
+    const rLive = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${tSync}, last_ended_at: ${tEnd}}, [{id: "colab-t4-01", ephemeral: true, worker_up: true, accel: "T4"}], ${now})`);
+    ok(rLive === null, "仍有在线 Colab 实例且未满 30 分钟时不命中过时");
+    const rB = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${now - 1800}, last_ended_at: null}, [{id: "colab-t4-01", ephemeral: true, worker_up: true, accel: "T4"}], ${now})`);
+    ok(rB && rB.stale && rB.reason === "age", "同步满 30 分钟应命中条件 B 兜底");
+    const rZero = run(C, `colabSyncStale({balance: 85.5, rate: 0, active: 0, updated: ${now - 7200}, last_ended_at: ${tEnd}}, [], ${now})`);
+    ok(rZero === null, "已归零的静止快照（rate=0, active=0）绝不标过时");
+
+    // 2) 总览 .colab-bar：保留余额（hover 注明时间），弱化隐藏过期速率与活跃数
+    const homeHtml = page(C, "#/");
+    clean(homeHtml, "#520 home stale");
+    has(homeHtml, "剩余 <b>85.5 CU</b>");
+    has(homeHtml, "快照已过时 · 运行 <code>labmon colab sync</code> 刷新");
+    has(homeHtml, "上次同步于");
+    ok(!homeHtml.includes("速率 <b>1.96 CU/hr</b>"), "过时态总览 .colab-bar 不应粗体展示过期速率");
+    ok(!homeHtml.includes("活跃 <b>1</b> 台"), "过时态总览 .colab-bar 不应粗体展示过期活跃数");
+
+    // 3) #/colab 抽屉与 #/fleet/colab 子页及标题徽标同步弱化
+    page(C, "#/");
+    const dHtml = drw(C, "#/colab");
+    clean(dHtml, "#520 drawer stale");
+    has(dHtml, "快照已过时 · 运行 <code>labmon colab sync</code> 刷新");
+    has(dHtml, 'class="badge b-mute"');
+    has(dHtml, "剩 85.5 CU · 快照已过时");
+    ok(!dHtml.includes("剩 85.5 CU · 1.96 CU/hr"), "过时态抽屉标题徽标不应展示过期速率");
+    ok(!dHtml.includes("速率 <b>1.96 CU/hr</b>"), "过时态抽屉主体不应粗体展示过期速率");
+
+    const subHtml = page(C, "#/fleet/colab");
+    clean(subHtml, "#520 fleet/colab stale");
+    has(subHtml, "快照已过时 · 运行 <code>labmon colab sync</code> 刷新");
+    has(subHtml, "剩 85.5 CU · 快照已过时");
+    ok(!subHtml.includes("剩 85.5 CU · 1.96 CU/hr"), "过时态子页标题徽标不应展示过期速率");
+    ok(!subHtml.includes("活跃 <b>1</b> 台"), "过时态子页主体不应粗体展示过期活跃数");
+
+    // 4) 重新 labmon colab sync 归零后立即恢复正常展示（总览、抽屉、子页一致）
+    const freshColab = {balance: 82.0, rate: 0, active: 0, updated: now, expire_at: "2026-12-15", last_ended_at: tEnd};
+    run(C, `D.my_colab = ${JSON.stringify(freshColab)}; ME = {...ME, colab: ${JSON.stringify(freshColab)}}; ACC.me = {...ME};`);
+    const homeOk = page(C, "#/");
+    clean(homeOk, "#520 home recovered");
+    has(homeOk, "剩余 <b>82 CU</b>");
+    has(homeOk, "速率 <b>0 CU/hr</b>");
+    has(homeOk, "活跃 <b>0</b> 台");
+    ok(!homeOk.includes("快照已过时"), "归零同步后总览不应再提示快照已过时");
+
+    const subOk = page(C, "#/fleet/colab");
+    clean(subOk, "#520 fleet/colab recovered");
+    has(subOk, 'class="badge b-ok"');
+    has(subOk, "剩 82 CU · 0 CU/hr");
+    ok(!subOk.includes("快照已过时"), "归零同步后子页标题徽标应恢复正常");
+  });
 };

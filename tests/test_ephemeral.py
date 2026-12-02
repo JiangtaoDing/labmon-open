@@ -1279,7 +1279,7 @@ class EphemeralColabV2Test(unittest.TestCase):
     def test_user_colab_storage_isolation_and_validation(self):
         # 从未用过 Colab：返回空字段且 colab_view 为 None（总览自动隐藏）
         self.assertEqual(EP.get_colab("alice"), {
-            "balance": None, "rate": None, "active": None, "updated": None, "expire_at": None,
+            "balance": None, "rate": None, "active": None, "updated": None, "expire_at": None, "last_ended_at": None,
         })
         self.assertIsNone(EP.colab_view("alice"))
 
@@ -1359,6 +1359,92 @@ class EphemeralColabV2Test(unittest.TestCase):
         cuf = ST.usage_file("colab-adm-hist")
         cuf.write_text(json.dumps({"p": "proj-adm-colab", "queue": EP.EPHEMERAL_QUEUE, "accel": "T4", "s": 100, "t": 200}) + "\n")
         self.assertIsNotNone(EP.colab_view("boss"))
+
+    def test_colab_last_ended_at_lifecycle_and_lock_free_read(self):
+        """#520：释机/超时/隐去/清理后派生只读 last_ended_at、绝不覆写 rate/active、零 flock 读路径与 colab_sig 失效。"""
+        FX.make_token("alice", role="user", scopes=("read", "project"))
+        FX.make_token("bob", role="user", scopes=("read", "project"))
+        FX.make_token("boss", role="admin", scopes=("read", "project", "admin"))
+        PJ.put_config("proj-alice-520", 'id = "proj-alice-520"\ntitle = "Alice 520"\n', by="alice")
+        ST.save_json(PJ.cfg_file("proj-alice-520").parent / "meta.json", {"owner": "alice"})
+
+        t0 = 1_800_100_000.0
+        # 1) 实例在线 + 同步正数 rate/active：此时无已结束实例，last_ended_at 为 None
+        EP.push({**_sample_payload(host_id="colab-a-520", instance_id="inst-1", project="proj-alice-520"), "accel": "T4", "cu_rate": 1.96}, who="alice", t=t0)
+        EP.save_colab("alice", {"balance": 92.5, "rate": 1.96, "active": 1}, t=t0 + 10.0)
+        sig_online = EP.colab_sig("alice")
+        c0 = EP.get_colab("alice")
+        self.assertEqual(c0["rate"], 1.96)
+        self.assertEqual(c0["active"], 1)
+        self.assertIsNone(c0["last_ended_at"])
+
+        # 2) 实例正常释机（closing=True）且未执行 labmon colab sync：
+        # 落盘 rate/active 绝不归零，同时 get_colab / colab_view / users.view 均派生 last_ended_at == t_rel > updated
+        t_rel = t0 + 120.0
+        EP.push({
+            "project": "proj-alice-520", "host_id": "colab-a-520", "instance_id": "inst-1",
+            "label": "Colab T4", "accel": "T4", "closing": True, "released": True,
+            "release_reason": "任务完成并释放（--unassign）",
+            "gpus": [{"index": 0, "name": "Tesla T4", "mem_used": 0, "mem_total": 15360, "util": 0}],
+            "jobs": [{"id": "j1", "status": "done", "gpus": [0], "start_ts": t0, "end_ts": t_rel, "rc": 0}],
+        }, who="alice", t=t_rel)
+        sig_rel = EP.colab_sig("alice")
+        self.assertNotEqual(sig_online, sig_rel, "释机后 colab_sig 必须变化以触发 /overview.json 缓存失效")
+
+        c_rel = EP.get_colab("alice")
+        v_rel = EP.colab_view("alice")
+        self.assertEqual(c_rel, v_rel)
+        self.assertEqual(c_rel["rate"], 1.96, "释机绝不能覆写或归零落盘 rate")
+        self.assertEqual(c_rel["active"], 1, "释机绝不能覆写或归零落盘 active")
+        self.assertEqual(c_rel["last_ended_at"], t_rel)
+        self.assertGreater(c_rel["last_ended_at"], c_rel["updated"])
+        # 按账号隔离：bob 与 boss 绝不见 alice 的 last_ended_at
+        self.assertIsNone(EP.get_colab("bob")["last_ended_at"])
+        self.assertIsNone(EP.colab_view("bob"))
+        self.assertIsNone(EP.get_colab("boss")["last_ended_at"])
+
+        # 真实上游集成：users.view(alice) 透传 my_colab.last_ended_at
+        base_snap = {"generated": t_rel + 30.0, "lan": True, "hosts": EP.overview_hosts([{"id": "proj-alice-520"}], {}, {}, t_rel + 30.0),
+                     "projects": [], "archived": [], "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "event_kinds": {}}
+        alice_id = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+        va = U.view(alice_id, base_snap)
+        self.assertEqual(va["my_colab"]["last_ended_at"], t_rel)
+
+        # 3) 离线超过 1 小时从 overview_hosts() 隐去后，get_colab / colab_view 依然保留 last_ended_at
+        t_hidden = t_rel + EP.OVERVIEW_HIDE_S + 60.0
+        self.assertEqual(EP.overview_hosts([{"id": "proj-alice-520"}], {}, {}, t_hidden), [])
+        self.assertEqual(EP.get_colab("alice")["last_ended_at"], t_rel)
+        self.assertEqual(EP.colab_view("alice")["last_ended_at"], t_rel)
+
+        # 4) 执行 cleanup() 删除状态文件后，get_colab / colab_view 依然保留 last_ended_at
+        EP.cleanup(host_id="colab-a-520", who="alice", who_role="user", owned_projects={"proj-alice-520"}, t=t_hidden + 10.0)
+        self.assertFalse(EP._file("colab-a-520").exists())
+        self.assertEqual(EP.get_colab("alice")["last_ended_at"], t_rel)
+        self.assertEqual(EP.colab_view("alice")["last_ended_at"], t_rel)
+
+        # 5) 另一台实例心跳超时（_expire_unlocked）后，last_ended_at 单调推进到超时时刻
+        t_up2 = t_hidden + 100.0
+        EP.push({**_sample_payload(host_id="colab-b-520", instance_id="inst-2", project="proj-alice-520"), "accel": "L4", "ttl_s": 120}, who="alice", t=t_up2)
+        t_exp = t_up2 + 200.0
+        EP.tick(t_exp)
+        self.assertEqual(EP.get_colab("alice")["last_ended_at"], t_exp)
+
+        # 6) 重新执行 labmon colab sync 归零恢复：updated > last_ended_at 且 rate=0/active=0，不丢 last_ended_at
+        t_sync = t_exp + 30.0
+        saved = EP.save_colab("alice", {"balance": 88.0, "rate": 0.0, "active": 0}, t=t_sync)
+        self.assertEqual(saved["balance"], 88.0)
+        self.assertEqual(saved["rate"], 0.0)
+        self.assertEqual(saved["active"], 0)
+        self.assertEqual(saved["updated"], t_sync)
+        self.assertEqual(saved["last_ended_at"], t_exp)
+        self.assertGreater(saved["updated"], saved["last_ended_at"])
+
+        # 7) 严守 #518 无 flock 读路径：get_colab / colab_view / colab_sig 全程不得获取 flock
+        if EP.fcntl is not None:
+            with mock.patch.object(EP.fcntl, "flock", side_effect=AssertionError("读路径不得获取 flock")):
+                self.assertEqual(EP.get_colab("alice")["last_ended_at"], t_exp)
+                self.assertEqual(EP.colab_view("alice")["last_ended_at"], t_exp)
+                self.assertIsInstance(EP.colab_sig("alice"), tuple)
 
     def test_push_started_at_accel_cu_rate_passthrough(self):
         cfg_toml = 'id = "proj-v2"\ntitle = "V2"\n'

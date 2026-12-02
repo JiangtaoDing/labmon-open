@@ -264,7 +264,7 @@ function home() {
   // 个人 Colab 紧凑摘要（#281、#364、#386、#468）：用过 Colab 时由后端自动注入 my_colab 并渲染，点「管理」直接打开右侧抽屉
   const mc = D.my_colab;
   if (mc) {
-    const items = colabStatItems(mc, now);
+    const items = colabStatItems(mc, now, {hosts: D.hosts});
     if (!items.length) {
       const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up).length;
       if (liveColabs) items.push(`在线 <b>${liveColabs}</b> 台`);

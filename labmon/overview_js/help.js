@@ -131,7 +131,7 @@ const HELP_SECTIONS = [
       {
         h: "个人余额摘要与隐私边界",
         items: [
-          "在终端执行 labmon colab sync 可同步本人 CU 余额，并在「我的 Colab」设置月刷新/到期日与总览卡片开关。",
+          "在终端执行 labmon colab sync 可同步本人 CU 余额与速率，并在「我的 Colab」设置月刷新/到期日；用过 Colab 后总览会自动展示个人摘要，实例释放后未同步或快照满 30 分钟时会自动弱化历史速率与活跃数并提示重新同步。",
           "Colab 摘要与在线实例仅本人可见，看板绝不托管你的 Google OAuth 凭据，也不会替你抢卡。",
         ],
       },
@@ -368,7 +368,7 @@ const HELP_TIPS = {
     title: "我的 Colab 摘要与防回收",
     def: "个人 Colab 额度与在线实例监控仅本人可见，看板不托管 Google 凭据也不替你抢卡。",
     pts: [
-      "终端运行 labmon colab sync 即可同步 CU 余额；支持免挂载 Google Drive 的短任务宽限期。",
+      "终端运行 labmon colab sync 即可同步 CU 余额；实例释放后未重新同步或快照满 30 分钟会自动弱化历史速率并提示刷新。",
       "长任务建议脱离 notebook kernel 运行并保持心跳上报，减少页面断连导致的回收风险。",
     ],
     sec: "colab",
