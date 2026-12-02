@@ -49,7 +49,11 @@ module.exports = function register(ctx) {
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.btn:hover:not\(:disabled\)/.test(ovHtml), ".btn:hover 须限定在 @media (hover: hover) and (pointer: fine)");
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.rtab:hover/.test(ovHtml), ".rtab:hover 须限定在 @media (hover: hover) and (pointer: fine)");
     ok(/a,\s*button,\s*summary,[^}]*-webkit-tap-highlight-color:\s*transparent/.test(ovHtml), "全站可交互元素须统一设置 -webkit-tap-highlight-color: transparent");
-    ok(/\.pooltbl:not\(\.phstbl\):not\(\.plistbl\)\s*tr:not\(\.m-hd\):not\(\.m-empty\)\s*\{\s*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/.test(ovHtml), "手机端算力池表 5 个短指标应同行 5 列紧凑排布");
+    ok(/\.pooltbl tr:not\(\.m-hd\):not\(\.m-empty\)\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/.test(ovHtml), "手机端算力池表 5 个短指标应同行 5 列紧凑排布");
+    ok(!ovHtml.includes(".phstbl") && !ovHtml.includes(".plistbl"), "overview.html 应已清理旧 .phstbl / .plistbl 表格死样式");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.prc\[data-go\]:hover/.test(ovHtml), ".prc[data-go]:hover 须限定在 @media (hover: hover) and (pointer: fine)");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.pslot:hover/.test(ovHtml), ".pslot:hover 须限定在 @media (hover: hover) and (pointer: fine)");
+    ok(!/\n\.prc\[data-go\]:hover\b/.test(ovHtml) && !/\n\.pslot:hover\b/.test(ovHtml), ".prc / .pslot 的 :hover 不得暴露在顶层");
     ok(/\.hc\s*\{[^}]*-webkit-tap-highlight-color:\s*transparent/.test(ovHtml), ".hc 须设置 -webkit-tap-highlight-color: transparent");
     ok(/tr\.link\s*\{[^}]*-webkit-tap-highlight-color:\s*transparent/.test(ovHtml), "tr.link 须设置 -webkit-tap-highlight-color: transparent");
     ok(/\.dku\.wdt tr\s*\{\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/.test(ovHtml), "独立主机工作盘表应匹配 3 列网格");

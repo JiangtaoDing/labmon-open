@@ -763,4 +763,106 @@ module.exports = function register(ctx) {
     has(hNoForce, "暂未自动续租：本地盘写入 4.2 GiB", "force_renew_min 为 0 时仍应展示未触发原因");
     ok(!hNoForce.includes("将于到期前 0 分钟强续"), "force_renew_min 为 0 时不应出现强续尾巴");
   });
+
+  t("overview", "#437 算力池页可视化改版（全池水位条 + 实体 GPU 卡槽矩阵 + 紧凑待放流 + 池外候选条 + 普通用户隐私隔离）", () => {
+    // 构造多形态算力池快照：单池含 2 卡主机（在跑 + 外部进程）、4 卡全忙主机（带 until 预计空出）、8 卡主机、无 GPU 主机、离线主机、池外常驻主机，以及带 nofit 的待放清单
+    const S = JSON.parse(JSON.stringify(OV));
+    const hA = S.hosts[0];
+    hA.pool_id = "shared"; hA.pool_label = "共有算力池";
+    // 4 卡全忙主机（含他人项目 proj-other，用于检验普通用户隐私脱敏）
+    const mkGpu = (i, prefix, name, used, total, util) => ({i, uuid: `${prefix}-${i}`, name, used, total, free: total - used, util});
+    const h4 = {
+      id: "srv-4g", label: "srv-4g（4卡）", pool_id: "shared", pool_label: "共有算力池",
+      worker_up: true, error: null, lease_end: NOW + 48 * 3600,
+      status: {
+        t: NOW - 5,
+        info: {gpus: [0, 1, 2, 3].map(i => mkGpu(i, "GPU-4G", "NVIDIA A100-SXM4-80GB", 60000, 81920, 92))},
+        running: [
+          {project: "proj-a", name: "alpha_4g_0", gpus: ["GPU-4G-0"], hold: false, t0: NOW - 1800, est_min: 60},
+          {project: "proj-secret", name: "secret_job_1", gpus: ["GPU-4G-1", "GPU-4G-2"], hold: false, t0: NOW - 1200, est_min: 90},
+          {project: "proj-b", name: "beta_4g_3", gpus: ["GPU-4G-3"], hold: false, t0: NOW - 600, est_min: 45},
+        ],
+        external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+      },
+      busy: [0, 1, 2, 3].map(i => ({i, now: 92, m10: 90, h1: 88, cov: 3600})),
+    };
+    const h8 = {
+      id: "srv-8g", label: "srv-8g（8卡）", pool_id: "shared", pool_label: "共有算力池",
+      worker_up: true, error: null, lease_end: null,
+      status: {
+        t: NOW - 5,
+        info: {gpus: [0, 1, 2, 3, 4, 5, 6, 7].map(i => mkGpu(i, "GPU-8G", "NVIDIA H100 80GB HBM3", i < 2 ? 40000 : 800, 81920, i < 2 ? 80 : 0))},
+        running: [{project: "proj-a", name: "alpha_h100", gpus: ["GPU-8G-0", "GPU-8G-1"], hold: false, t0: NOW - 600, est_min: 30}],
+        external: [], gpu_procs: [{uuid: "GPU-8G-2", owner: "keepalive", mb: 700, comm: "python"}], queues: [], waiting: [], overrides: [],
+      },
+      busy: [],
+    };
+    const h0 = {
+      id: "srv-cpu", label: "srv-cpu（无卡）", pool_id: "shared", pool_label: "共有算力池",
+      worker_up: true, error: null, lease_end: null,
+      status: {t: NOW - 5, info: {gpus: []}, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: []},
+      busy: [],
+    };
+    const hOut = {
+      id: "srv-free-cand", label: "srv-free-cand（未入池）", pool_id: null, pool_label: null,
+      worker_up: true, error: null, ephemeral: false, borrow: null, standalone: false,
+      status: {t: NOW - 5, info: {gpus: [mkGpu(0, "GPU-C", "NVIDIA RTX A6000", 0, 46068, 0)]}, running: [], external: [], gpu_procs: []},
+    };
+    S.hosts.push(h4, h8, h0, hOut);
+    S.colors["proj-secret"] = "#22aa88";
+    S.pool.pools[0].online = 4; S.pool.pools[0].total = 5; S.pool.pools[0].gpus = 14; S.pool.pools[0].free_gpus = 6;
+    S.pool.pools[0].hosts = [
+      S.pool.pools[0].hosts[0],
+      {id: "srv-4g", label: h4.label, online: true, returned: false, drain: false, deadline: false, gpus: 4, free_gpus: 0, running: 3, queued: 2, until: NOW + 18 * 60, lease_end: h4.lease_end},
+      {id: "srv-8g", label: h8.label, online: true, returned: false, drain: false, deadline: false, gpus: 8, free_gpus: 6, running: 1, queued: 0, until: null, lease_end: null},
+      {id: "srv-cpu", label: h0.label, online: true, returned: false, drain: true, deadline: false, gpus: 0, free_gpus: 0, running: 0, queued: 0, until: null, lease_end: null},
+      {id: "srv-off-p", label: "srv-off-p（离线）", online: false, returned: false, drain: false, deadline: false, gpus: 2, free_gpus: 0, running: 0, queued: 0, until: null, lease_end: null},
+    ];
+    S.pool.lists["/data/me/proj-a/pq2|jobs/big.txt"] = {
+      pool: "shared", pool_host: "pool", project: "proj-a", root: "/data/me/proj-a/pq2",
+      jobs: "jobs/big.txt", head: "alpha_big_s0", n: 3, since: NOW - 900, why: "全池单机显存不足 80G", nofit: true, done: false,
+    };
+
+    // 1. 管理员视角：完整水位条、机架卡与卡槽矩阵、until 空出时间、紧凑待放流与池外候选条，且无旧表格类名
+    const A = accCtx(S, ADMIN_ME);
+    const hAdmin = page(A, "#/pool");
+    clean(hAdmin, "#437 管理员算力池页");
+    ok(!hAdmin.includes("phstbl") && !hAdmin.includes("plistbl"), "算力池页不应再渲染旧 .phstbl / .plistbl 表格");
+    has(hAdmin, 'class="bar big pool-bar"', "池顶应复用 segBar 渲染全池 GPU 水位条");
+    has(hAdmin, "pool-leg", "全池水位条下方应带紧凑图例");
+    has(hAdmin, 'class="pracks"', "池内主机应渲染自适应机架卡网格");
+    has(hAdmin, 'data-go="#/host/srv-4g"', "机架卡应支持整卡点击跳主机页");
+    has(hAdmin, "A100 ×4", "机架卡头应展示 GPU 型号简写与卡数");
+    has(hAdmin, "H100 ×8", "8 卡机架卡应展示 H100 ×8");
+    has(hAdmin, "忙约 18 分钟", "全忙且有 until 的主机应明确展示整机预计忙至时长");
+    has(tips(hAdmin), "整机预计忙至：", "until 悬停应写明整机预计忙至口径（含在跑与排队推演）");
+    has(hAdmin, 'class="bar ps-bar"', "卡槽显存微条必须复用 segBar（class=bar ps-bar）");
+    ok(!hAdmin.includes('<span class="ps-bar">'), "卡槽显存微条不得手写平行 .ps-bar DOM");
+    has(hAdmin, 'class="pslots c4"', "4 卡主机应使用 2x2 矩阵类 .c4");
+    has(hAdmin, 'class="pslots c8"', "8 卡主机应使用 4 列矩阵类 .c8");
+    has(hAdmin, 'class="pslot run"', "在跑卡应渲染 .pslot.run");
+    has(hAdmin, 'class="pslot free"', "空闲卡应渲染 .pslot.free");
+    has(hAdmin, 'class="pslot ext"', "外部/占位卡应渲染 .pslot.ext");
+    has(hAdmin, "无 GPU（仅 CPU）", "无 GPU 主机应优雅展示无 GPU 提示");
+    has(hAdmin, "离线 · 暂不可调度", "离线主机应优雅展示离线灰态");
+    has(hAdmin, "proj-secret", "管理员应能看到所有项目占卡");
+    has(hAdmin, 'class="pqlist"', "待放清单应渲染为紧凑队列流 .pqlist");
+    has(hAdmin, 'class="badge b-bad">放不下</span>', "nofit 待放项应标红胶囊");
+    has(tips(hAdmin), "/data/me/proj-a/pq2/jobs/big.txt", "待放队列短名悬停应显示完整路径");
+    has(hAdmin, 'class="card pool-cand"', "管理员应看到池外候选资源轻量条");
+    has(hAdmin, "srv-free-cand", "池外候选条应列出未入池常驻主机");
+
+    // 2. 普通池成员视角：他人项目（proj-secret、proj-b）严格脱敏为「他人占用」，不泄露他人项目/任务名，且隐藏池外候选条
+    const SU = JSON.parse(JSON.stringify(S));
+    SU.projects = SU.projects.filter(p => p.id === "proj-a");
+    SU.colors = {"proj-a": "#7F77DD"};
+    delete SU.pool.pools[0].members;
+    const U = accCtx(SU, {...OWNER_ME, admin: false, own: ["proj-a"], pools: ["pool"], pool_member: true});
+    const hUser = page(U, "#/pool");
+    clean(hUser, "#437 普通池成员算力池页");
+    has(hUser, "他人占用", "普通用户看他人项目占卡应归为「他人占用」");
+    has(hUser, 'class="pslot other"', "普通用户看他人占卡槽应使用柔和中性 .pslot.other");
+    ok(!hUser.includes("proj-secret") && !hUser.includes("secret_job_1"), "普通用户页面与悬停绝不能泄露他人项目名或任务名");
+    ok(!hUser.includes("pool-cand"), "普通用户不应看到管理员池外候选资源条");
+  });
 };
