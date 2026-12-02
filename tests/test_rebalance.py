@@ -163,6 +163,102 @@ class GlobalRebalanceTest(unittest.TestCase):
         self.assertIn("pb", out)
         self.assertNotIn("pa2", out)
 
+    def test_person_weights_scoped_by_target_pool_independent_of_report_order(self):
+        """#455 回归：多池不同权重与池外共享机共存时，各目标机只应用所属池的人员权重，绝不受其他主机上报先后影响。"""
+        # 用量相等：alice(10) 与 bob(10)；竞争同一目标机时，权重高者优先拿到该目标机的唯一槽位
+        use = {"pa": 10.0, "pb": 10.0, "pc": 10.0, "pd": 10.0}
+        sw = {"owner": {"pa": "alice", "pb": "bob", "pc": "alice", "pd": "bob"}, "weight": {}, "focus": {}}
+
+        # 场景 A：池 p1（alice=3, bob=1）与池外机 h_out（无权重）共存；仅改变两机上报时刻 t，结果必须完全一致
+        for t_p1, t_out in ((NOW, NOW + 30), (NOW + 30, NOW)):
+            # 1 卡目标机，src_end_h=8, step_h=5, n=1：先选者挪 1 行占 5h（早 3h），后选者 5+5=10h > 8h 必然退出
+            o_pa = _offer("z_a", "s1", src_end_h=8, step_h=5, n=1)
+            o_pb = _offer("a_b", "s2", src_end_h=8, step_h=5, n=1)
+            o_pc = _offer("z_c", "s3", src_end_h=8, step_h=5, n=1)
+            o_pd = _offer("a_d", "s4", src_end_h=8, step_h=5, n=1)
+            sw_a = {"owner": {"z_a": "alice", "a_b": "bob", "z_c": "alice", "a_d": "bob"}, "weight": {}, "focus": {}}
+            use_a = {"z_a": 10.0, "a_b": 10.0, "z_c": 10.0, "a_d": 10.0}
+            h1 = _host("h1", [o_pa, o_pb], ngpus=1, t=t_p1,
+                       share={"use": use_a, "weight": {}, "person_weight": {"alice": 3.0}})
+            h1["pool_id"] = "p1"
+            h_out = _host("h_out", [o_pc, o_pd], ngpus=1, t=t_out,
+                          share={"use": use_a, "weight": {}})
+            out = RB.suggest([h1, h_out], None, NOW, sw=sw_a, scope_hosts=[], pool_map={})
+            # h1 属于加权池（alice=3）：z_a(10/3) 必须赢过 ID 更小的 a_b(10/1)
+            self.assertEqual(out.get("z_a", {}).get("target"), "h1", f"t_p1={t_p1}, t_out={t_out}")
+            self.assertNotIn("a_b", out, f"t_p1={t_p1}, t_out={t_out}")
+            # h_out 为池外机（无权重均分）：z_c(10/1) 与 a_d(10/1) 打平，ID 更小的 a_d 获胜，绝不被 h1 的 alice=3 污染
+            self.assertEqual(out.get("a_d", {}).get("target"), "h_out", f"t_p1={t_p1}, t_out={t_out}")
+            self.assertNotIn("z_c", out, f"t_p1={t_p1}, t_out={t_out}")
+
+        # 场景 B：池 p1（alice=3）与池 p2（bob=3）与池外 h_out（均分，py 项目权重=2 压过 px=1）共存；
+        # 无论哪台主机最后上报：p1 始终 pa1 赢、p2 始终 pb2 赢、h_out 始终不受两池权重污染
+        sw_b = {
+            "owner": {"pa1": "alice", "pb1": "bob", "pa2": "alice", "pb2": "bob", "px": "alice", "py": "bob"},
+            "weight": {"px": 1, "py": 2},
+            "focus": {},
+        }
+        use_b = {k: 10.0 for k in sw_b["owner"]}
+        for ts in ((NOW + 30, NOW + 20, NOW + 10), (NOW + 10, NOW + 30, NOW + 20), (NOW + 10, NOW + 20, NOW + 30)):
+            h1 = _host("h1", [_offer("pa1", "s1", src_end_h=8, step_h=5, n=1),
+                              _offer("pb1", "s2", src_end_h=8, step_h=5, n=1)],
+                       ngpus=1, t=ts[0], share={"use": use_b, "weight": {}, "person_weight": {"alice": 3.0}})
+            h2 = _host("h2", [_offer("pa2", "s3", src_end_h=8, step_h=5, n=1),
+                              _offer("pb2", "s4", src_end_h=8, step_h=5, n=1)],
+                       ngpus=1, t=ts[1], share={"use": use_b, "weight": {}, "person_weight": {"bob": 3.0}})
+            h3 = _host("h3", [_offer("px", "s5", src_end_h=8, step_h=5, n=1),
+                              _offer("py", "s6", src_end_h=8, step_h=5, n=1)],
+                       ngpus=1, t=ts[2], share={"use": use_b, "weight": {}})
+            out = RB.suggest([h1, h2, h3], None, NOW, sw=sw_b, scope_hosts=[], pool_map={})
+            self.assertEqual(out.get("pa1", {}).get("target"), "h1", f"ts={ts}")
+            self.assertNotIn("pb1", out, f"ts={ts}")
+            self.assertEqual(out.get("pb2", {}).get("target"), "h2", f"ts={ts}")
+            self.assertNotIn("pa2", out, f"ts={ts}")
+            # h3 池外均分（alice=10/1 == bob=10/1），次级按项目用量/权重：py(10/2=5) < px(10/1=10)，故 py 稳赢
+            self.assertEqual(out.get("py", {}).get("target"), "h3", f"ts={ts}")
+            self.assertNotIn("px", out, f"ts={ts}")
+
+        # 场景 C：通过 pool_map 配置池级 member_weights（覆盖生产路径 _host_person_weights 的 pm 分支）
+        import tempfile
+        from unittest import mock
+        from labmon import fleet as F, fleetboot as FB, users as U
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ", {"LABMON_STATE": td}):
+            FB.set_person("BOSS", create=True, roster_only=True)
+            FB.set_person("AMY", create=True, roster_only=True)
+            FB.set_person("BOB", create=True, roster_only=True)
+            U.add("boss", "admin", "cli", person="BOSS")
+            U.add("amy", "user", "boss", person="AMY")
+            U.add("bob", "user", "boss", person="BOB")
+            ka, kb = F.share_key("AMY"), F.share_key("BOB")
+            pm = {
+                "p1": {"id": "p1", "hosts": ["h1"], "members": ["amy", "bob"], "member_weights": {"amy": 3}},
+                "p2": {"id": "p2", "hosts": ["h2"], "members": ["amy", "bob"], "member_weights": {"bob": 3}},
+            }
+            sw_c = {"owner": {"za": ka, "ab": kb, "pa2": ka, "pb2": kb, "zc": ka, "ad": kb}, "weight": {}, "focus": {}}
+            use_c = {k: 10.0 for k in sw_c["owner"]}
+            h1 = _host("h1", [_offer("za", "s1", src_end_h=8, step_h=5, n=1),
+                              _offer("ab", "s2", src_end_h=8, step_h=5, n=1)],
+                       ngpus=1, t=NOW, share={"use": use_c, "weight": {}})
+            h1["pool_id"] = "p1"
+            h2 = _host("h2", [_offer("pa2", "s3", src_end_h=8, step_h=5, n=1),
+                              _offer("pb2", "s4", src_end_h=8, step_h=5, n=1)],
+                       ngpus=1, t=NOW + 10, share={"use": use_c, "weight": {}})
+            h2["pool_id"] = "p2"
+            h3 = _host("h3", [_offer("zc", "s5", src_end_h=8, step_h=5, n=1),
+                              _offer("ad", "s6", src_end_h=8, step_h=5, n=1)],
+                       ngpus=1, t=NOW + 20, share={"use": use_c, "weight": {}})
+            out_c = RB.suggest([h1, h2, h3], None, NOW, sw=sw_c, scope_hosts=[], pool_map=pm)
+            self.assertEqual(out_c.get("za", {}).get("target"), "h1")
+            self.assertNotIn("ab", out_c)
+            self.assertEqual(out_c.get("pb2", {}).get("target"), "h2")
+            self.assertNotIn("pa2", out_c)
+            self.assertEqual(out_c.get("ad", {}).get("target"), "h3")
+            self.assertNotIn("zc", out_c)
+            # [fleet] 配置有错时降级 fcfg=None 照常完成建议，不抛 ConfigError
+            with mock.patch.object(F, "conf", side_effect=RB.ConfigError("bad fleet")):
+                out_bad = RB.suggest([h1, h2, h3], None, NOW, sw=sw_c, scope_hosts=[], pool_map=pm)
+            self.assertEqual(out_bad.get("za", {}).get("target"), "h1")
+
     def test_idle_and_room_cleared_after_high_priority_takes_host(self):
         """目标机原本 idle / room 被高优项目占掉后，低优项目不再按 idle 或 room 放宽门槛误报。"""
         # 场景 A：idle 放宽门槛（整批被原处另一条长清单撑到 20h 无法提前，单项目靠 idle 按行比成立）

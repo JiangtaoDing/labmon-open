@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, OV, OVE, RR, OVU, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O} = ctx;
+  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O} = ctx;
 
   // #72：换人登记了新的一台、旧的从列表去掉后，开着旧那台的抽屉跟到新的那台（地址原地换掉），不停在“已经没有这一台”
   t("overview", "换人后抽屉跟到新的那台", () => {
@@ -980,5 +980,107 @@ module.exports = function register(ctx) {
     clean(uMeHtml, "#448 我的账号收口");
     ok(!uMeHtml.includes("我的外部主机") && !uMeHtml.includes("我的 Colab"), "#/me 应移除重复的外部主机与 Colab 区块");
     has(uMeHtml, "命令行");
+  });
+
+  ta("overview", "#455 算力池多用户调度权重可视化 GUI（抽屉实时调权、池卡片只读/管理份额条与调度卡加权）", async () => {
+    const OPTS = {
+      pools: [{id: "shared", host_id: "pool", label: "共有算力池", hosts: ["srv-a"], members: ["amy", "bob"],
+               member_weights: {amy: 2}, exclusive: false, worker_home: "/root/data1/labmon", pending: 0, placed: 1}],
+      hosts: [
+        {id: "srv-a", label: "srv-a（A6000）", worker_home: "/root/data1/labmon", gpus: 4, returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "shared", pool_label: "共有算力池"},
+        {id: "srv-c", label: "srv-c（A6000）", worker_home: "/root/data1/labmon", gpus: 4, returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null},
+      ],
+      fleet_servers: [],
+      users: [{name: "amy", fleet_person: "OWNER"}, {name: "bob", fleet_person: "PERSON3"}],
+      admins: [{name: "boss", fleet_person: "BOSS"}],
+      error: null,
+    };
+
+    // 1. 管理员算力池页：展示紧凑成员份额分布条（加权分配、折算卡数）与「调权重」按钮
+    const A = accCtx(OV, ADMIN_ME);
+    run(A, `POSTED = []; collectNow = () => {};`);
+    A.fetch = (u, o) => {
+      if (u.startsWith("api/pools/options")) return Promise.resolve({ok: true, json: async () => OPTS});
+      A.POSTED.push([u, o?.body ? JSON.parse(o.body) : null]);
+      return Promise.resolve({ok: true, json: async () => ({msg: "已保存"})});
+    };
+    const admPool = page(A, "#/pool");
+    clean(admPool, "#455 管理员算力池页");
+    has(admPool, "成员调度份额"); has(admPool, "加权分配");
+    has(admPool, "OWNER"); has(admPool, "×2"); has(admPool, "PERSON3");
+    has(admPool, 'data-drw="#/pool/edit/shared">调权重</button>');
+
+    // 2. 本池普通成员（OVUP）算力池页：只读可见本池权重分布条与「你」标示，绝无编辑/调权重按钮，仍无他人项目泄露
+    const UM = accCtx(OVUP, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});
+    const uPool = page(UM, "#/pool");
+    clean(uPool, "#455 普通池成员算力池页");
+    has(uPool, "成员调度份额"); has(uPool, "OWNER"); has(uPool, "×2"); has(uPool, ">你</span>");
+    ok(!uPool.includes("调权重") && !uPool.includes('data-drw="#/pool/edit/'), "普通池成员不应出现编辑或调权重按钮");
+    ok(!uPool.includes("beta_secret_job") && !uPool.includes("jobs/pb.txt"), "普通池成员仍不得看到他人待放任务");
+
+    // 3. 管理员打开编辑抽屉：多用户调度权重可视化区完整交互（快捷档、步进、滑块、点击直输、管理员纳入、恢复均分与保存载荷）
+    page(A, "#/pool/edit/shared");
+    await new Promise(r => setTimeout(r, 0));
+    const drw0 = el(A, "drwp").innerHTML;
+    clean(drw0, "#455 编辑抽屉权重区");
+    has(drw0, "多用户调度权重"); has(drw0, 'id="plwbar"'); has(drw0, "约 2.7 卡"); has(drw0, "约 1.3 卡");
+    has(drw0, 'data-pl="pwreset"'); has(drw0, 'data-pl="pwaddadm" data-v="boss"');
+    // 勾上 srv-c 变 8 卡，折算卡数即时联动（67% * 8 ≈ 5.3 卡）
+    run(A, `poolInput({dataset: {plf: "host", v: "srv-c"}, checked: true}, "change")`);
+    has(el(A, "drwp").innerHTML, "约 5.3 卡");
+    // 点击快捷档把 bob 设为 ×2（变 2:2 即 50% / 约 4.0 卡）
+    run(A, `poolAct("pwset", {v: "bob", w: "2"})`);
+    has(el(A, "drwp").innerHTML, "约 4.0 卡");
+    // 步进调高 amy（2 → 3），滑块调低 bob（下标 1 → ×0.5），点击直输 amy 为 4.5
+    run(A, `poolAct("pwu", {v: "amy"})`);
+    ok(run(A, `PM.form.weights.amy === 3`), "步进调高应从 2 到 3");
+    run(A, `poolInput({dataset: {plf: "pwrange", v: "bob"}, value: "1"}, "change")`);
+    ok(run(A, `PM.form.weights.bob === 0.5`), "滑块档位 1 应为 0.5");
+    run(A, `poolAct("pwe", {v: "amy"})`);
+    has(el(A, "drwp").innerHTML, 'data-plwin="amy"');
+    run(A, `poolWCommit("amy", "4.5")`);
+    ok(run(A, `PM.form.weights.amy === 4.5`), "直输提交 4.5 应生效");
+    // 纳入管理员 boss 并设权重 ×2
+    run(A, `poolAct("pwaddadm", {v: "boss"})`);
+    run(A, `poolAct("pwset", {v: "boss", w: "2"})`);
+    has(el(A, "drwp").innerHTML, "BOSS");
+    // 提交保存：载荷含准确 member_weights
+    await run(A, `poolAct("save", {})`);
+    const req1 = run(A, "POSTED[0]");
+    ok(req1 && req1[0] === "api/pools/save"
+       && req1[1].member_weights?.amy === 4.5 && req1[1].member_weights?.bob === 0.5 && req1[1].member_weights?.boss === 2,
+       "保存载荷 member_weights 不对：" + JSON.stringify(req1));
+    // 重新打开抽屉，测试一键恢复均分（传 {}）
+    run(A, "POSTED = []");
+    page(A, "#/pool/edit/shared");
+    await new Promise(r => setTimeout(r, 0));
+    run(A, `poolAct("pwreset", {})`);
+    ok(/data-pl="pwreset"[^>]*disabled/.test(el(A, "drwp").innerHTML), "恢复均分后恢复均分按钮应禁用");
+    await run(A, `poolAct("save", {})`);
+    const req2 = run(A, "POSTED[0]");
+    ok(req2 && JSON.stringify(req2[1].member_weights) === "{}", "恢复均分保存应提交空对象 {}：" + JSON.stringify(req2));
+
+    // 4. 调度卡加权应得份额：管理员多用户按 pw / totW 计算；普通用户按后端纯匿名 people_w 分母计算
+    const SW = JSON.parse(JSON.stringify(OV));
+    SW.sched.projects = [
+      {...OV.sched.projects[0], id: "proj-a", person: "AMY", pk: "k1", puse: 10, pw: 2, w: 1, use: 10, cards: 1, queued: 0, waiting: 0},
+      {...OV.sched.projects[1], id: "proj-b", person: "BOB", pk: "k2", puse: 5, pw: 1, w: 1, use: 5, cards: 1, queued: 0, waiting: 0},
+    ];
+    SW.sched.use_sum = 15;
+    const AW = accCtx(SW, ADMIN_ME);
+    const scAdmin = run(AW, "schedCard()");
+    clean(scAdmin, "#455 管理员加权调度卡");
+    has(scAdmin, "/ 67%", "权重 2/(2+1) 应得 67%");
+    has(scAdmin, "/ 33%", "权重 1/(2+1) 应得 33%");
+    has(scAdmin, "×2");
+    const SWU = JSON.parse(JSON.stringify(OVU));
+    SWU.sched.projects = [{...SW.sched.projects[0]}];
+    SWU.sched.people_n = 2;
+    SWU.sched.people_w = 3;
+    SWU.sched.use_sum = 15;
+    const UW = accCtx(SWU, OWNER_ME);
+    const scUser = run(UW, "shareBar(D.sched.projects[0])");
+    has(scUser, "/ 67%", "普通用户按 people_w=3 与本人 pw=2 应得 67%");
+    has(tips(scUser), "总权重 3");
   });
 };

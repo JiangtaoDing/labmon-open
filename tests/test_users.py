@@ -795,6 +795,74 @@ class ViewTest(UsersBase):
         self.assertEqual(ve["sched"]["people_n"], 3)
         self.assertNotIn("secret-other", json.dumps(ve, ensure_ascii=False))
 
+    def test_user_view_weighted_sched_and_pool_shares_readonly(self):
+        """#455：普通用户调度卡带匿名总权重分母 people_w 且不泄露他人；本池成员只读可见本池权重分布 shares/member_weights，非成员不可见。"""
+        from labmon import config as CF
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
+        carol = U.Ident("carol", "user", frozenset({"read"}), "session", "k")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
+        snap = {
+            "generated": T0,
+            "hosts": [{
+                "id": "srv-a",
+                "status": {
+                    "running": [{"project": "p1", "name": "j1"}],
+                    "share": {"use": {"p1": 6.0, "secret-other": 14.0}, "weight": {"p1": 1, "secret-other": 3},
+                              "person_weight": {"pk-amy": 2.0, "pk-bob": 1.0},
+                              "run": [["p1", 1.0], ["secret-other", 2.0]], "wait_cap_min": 30, "half_life_h": 24},
+                },
+            }],
+            "sched": {
+                "cap_min": 30.0, "hl_h": 24.0, "use_sum": 20.0,
+                "projects": [
+                    {"id": "p1", "person": "AMY", "pk": "pk-amy", "puse": 6.0, "pw": 2, "w": 1, "use": 6.0,
+                     "cards": 1.0, "queued": 0, "waiting": 0, "wait_avg": None, "wait_n": 0, "focus": None, "paused": None},
+                    {"id": "secret-other", "person": "BOB", "pk": "pk-bob", "puse": 14.0, "pw": 1, "w": 1, "use": 14.0,
+                     "cards": 1.0, "queued": 0, "waiting": 0, "wait_avg": None, "wait_n": 0, "focus": None, "paused": None},
+                ],
+            },
+            "pool": {
+                "pools": [{
+                    "id": "a100", "host_id": "pool:a100", "label": "A100 池", "exclusive": True,
+                    "members": ["amy", "bob"],
+                    "member_weights": {"amy": 2},
+                    "shares": [
+                        {"user": "amy", "name": "AMY", "weight": 2, "pct": 66.7, "admin": False},
+                        {"user": "bob", "name": "BOB", "weight": 1, "pct": 33.3, "admin": False},
+                    ],
+                    "hosts": [{"id": "srv-a", "online": True, "gpus": 4, "free_gpus": 2}],
+                    "online": 1, "total": 1, "gpus": 4, "free_gpus": 2, "running": 2, "queued": 0, "pending": 1, "placed": 1,
+                }],
+                "lists": {
+                    "/d/p1|q.txt": {"pool": "a100", "project": "p1", "root": "/d/p1", "jobs": "q.txt"},
+                    "/d/secret|q.txt": {"pool": "a100", "project": "secret-other", "root": "/d/secret", "jobs": "q.txt"},
+                },
+            },
+        }
+        pm = {"a100": {"id": "a100", "host_id": "pool:a100", "label": "A100 池", "hosts": ["srv-a"], "active_hosts": ["srv-a"],
+                       "members": ["amy", "bob"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/labmon"}}
+        with mock.patch.object(CF, "pools", return_value=pm):
+            va = U.view(boss, snap)
+            vu = U.view(amy, snap, U.Access({"p1"}, {"srv-a"}, {"srv-a"}))
+            vc = U.view(carol, snap, U.Access(set(), set(), set()))
+        # 1. 管理员全量保留
+        self.assertEqual(va["pool"]["pools"][0]["member_weights"], {"amy": 2})
+        self.assertEqual(len(va["pool"]["lists"]), 2)
+        # 2. 本池普通成员 amy：调度卡带纯匿名 people_w=3.0、绝不含他人项目；主机 status.share 剥离 person_weight；
+        #    本池 pool 只读保留 shares 与 member_weights，剥离原始 members，待放清单只留本人 p1
+        self.assertEqual([p["id"] for p in vu["sched"]["projects"]], ["p1"])
+        self.assertEqual((vu["sched"]["people_n"], vu["sched"]["people_w"]), (2, 3.0))
+        self.assertNotIn("secret-other", json.dumps(vu["sched"], ensure_ascii=False))
+        self.assertNotIn("person_weight", vu["hosts"][0]["status"]["share"])
+        self.assertNotIn("members", vu["pool"]["pools"][0])
+        self.assertEqual(vu["pool"]["pools"][0]["member_weights"], {"amy": 2})
+        self.assertEqual([s["user"] for s in vu["pool"]["pools"][0]["shares"]], ["amy", "bob"])
+        self.assertEqual(list(vu["pool"]["lists"]), ["/d/p1|q.txt"])
+        # 3. 非池成员 carol：pool 严格为 None，彻底不可见池权重与成员
+        self.assertIsNone(vc["pool"])
+        self.assertEqual(vc["sched"]["people_w"], 3.0)
+        self.assertNotIn("a100", json.dumps(vc, ensure_ascii=False))
+
     def test_user_view_clean_host_full_isolation(self):
         """#442：普通用户共享主机快照经唯一 _clean_host 彻底隔离他人项目/任务/命令/路径/日志/份额/存储/进程明细。"""
         from labmon.worker.pure import other_load

@@ -347,10 +347,49 @@ def _dep_wait_why(dep: list, dep_end: float | None) -> str:
     return why
 
 
+# ---------- 池成员权重份额分布 ----------
+def pool_shares(pcfg: dict, *, users_map: dict | None = None, links: dict | None = None) -> list[dict]:
+    """计算共有算力池的完整成员权重份额分布（tick 与前端份额条唯一后端来源，#455）：
+    返回 [{"user": 小写账号, "name": 展示名（绑定人员名或账号名）, "weight": 正数权重, "pct": 占比百分比, "admin": bool}, ...]。
+    成员范围：显式 members（或 "*" 展开为全部已开通普通账号）+ member_weights 中配置了非 1 权重的管理员账号。"""
+    um = (U._read().get("users") or {}) if users_map is None else users_map
+    nmap = U.people_of(um) if links is None else links
+    info: dict[str, tuple[str, bool, str]] = {}
+    for k, u in um.items():
+        low = k.lower()
+        person = nmap.get(k, (None, None))[0]
+        info[low] = (k, u.get("role") == "admin", person or k)
+    mw_raw = pcfg.get("member_weights") or {}
+    mw = {str(k).strip().lower(): v for k, v in mw_raw.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
+    mems = list(pcfg.get("members") or [])
+    ordered: list[str] = []
+    if "*" in mems:
+        ordered = sorted(low for low, (_, is_adm, _) in info.items() if not is_adm)
+    else:
+        ordered = [m.strip().lower() for m in mems if isinstance(m, str) and m.strip() and m.strip() != "*"]
+    seen = set(ordered)
+    for k in sorted(mw):
+        if k not in seen and (not info or k in info):
+            ordered.append(k)
+            seen.add(k)
+    if not ordered:
+        return []
+    rows = []
+    for low in ordered:
+        w = mw.get(low, 1)
+        orig, is_adm, disp = info.get(low, (low, False, low))
+        rows.append({"user": low, "name": disp, "weight": w, "admin": is_adm})
+    tot = sum(float(r["weight"]) for r in rows)
+    for r in rows:
+        r["pct"] = round(100.0 * float(r["weight"]) / tot, 1) if tot > 0 else 0.0
+    rows.sort(key=lambda r: (-float(r["weight"]), r["admin"], r["user"]))
+    return rows
+
+
 # ---------- 每轮调度主循环 ----------
 def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
          lan_ok: bool = True, use_ssh: bool = True, move_fn=None, fit_fn=None,
-         pool_map: dict[str, dict] | None = None) -> dict | None:
+         pool_map: dict[str, dict] | None = None, fcfg: dict | None = None) -> dict | None:
     """共有型算力池每轮调度（overview.collect 调，仅持主租约 LS.primary() 时落机/搬移）：
     返回写进全局快照 snap["pool"] 的字典 {pools: [...], lists: {...}}；未配置任何池返回 None。"""
     if pool_map is None:
@@ -360,6 +399,14 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
             return {"error": str(e), "pools": [], "lists": {}}
     if not pool_map:
         return None
+    from . import fleet as F
+    if fcfg is None:
+        try:
+            fcfg = F.conf() or {}
+        except Exception:  # noqa: BLE001
+            fcfg = {}
+    users_map = U._read().get("users") or {}
+    links = U.people_of(users_map)
 
     sw = sw or {}
     paused_projs = set((sw.get("pause") or {}).keys())
@@ -431,11 +478,12 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
 
         has_idle_host = any(_free_gpu_count((by_host[h].get("status") or {})) > 0 for h in healthy)
 
-        # 收集本池共享盘最新 share（供公平份额 fair_key）
+        # 收集本池共享盘最新 share（供公平份额 fair_key，含本池 member_weights → person_weight）
         pool_sts = [(by_host[h].get("status") or {}) for h in pcfg["active_hosts"]
                     if h in by_host and (by_host[h].get("status") or {}).get("share")]
         sh = max(pool_sts, key=lambda s: s.get("t", 0))["share"] if pool_sts else {}
-        pol = {"own": sw.get("owner") or {}, "w": {**(sw.get("weight") or {}), **(sh.get("weight") or {})}}
+        pw = F.pool_person_weights(pcfg.get("member_weights") or {}, fcfg, users_map=users_map, names=links)
+        pol = {"own": sw.get("owner") or {}, "w": {**(sw.get("weight") or {}), **(sh.get("weight") or {})}, "pw": pw}
         use = dict(sh.get("use") or {})
 
         cands: list[dict] = []
@@ -700,6 +748,8 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
             "label": pcfg["label"],
             "exclusive": pcfg["exclusive"],
             "members": list(pcfg["members"]),
+            "member_weights": dict(pcfg.get("member_weights") or {}),
+            "shares": pool_shares(pcfg, users_map=users_map, links=links),
             "hosts": hviews,
             "online": sum(1 for h in hviews if h["online"]),
             "total": sum(1 for h in hviews if not h["returned"]),
@@ -1025,6 +1075,7 @@ def manage_data(snap: dict | None = None) -> dict:
     fleet_raw = [dict(s) for s in (raw.get("fleet") or {}).get("servers") or [] if isinstance(s, dict) and s.get("id")]
     fleet_by_id = {str(s["id"]): s for s in fleet_raw}
     raw_hosts = [dict(h) for h in raw.get("hosts") or [] if isinstance(h, dict) and h.get("id")]
+    snap_by_id = {str(e["id"]): e for e in (snap or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
     hosts_out: list[dict] = []
     for raw_h in raw_hosts:
         h = dict(raw_h)
@@ -1056,10 +1107,13 @@ def manage_data(snap: dict | None = None) -> dict:
                 demote_why = f"{busy_why}，暂不可撤回常驻"
             else:
                 can_demote = True
+        se_info = ((snap_by_id.get(hid) or {}).get("status") or {}).get("info")
+        ngpus = len(se_info.get("gpus") or []) if isinstance(se_info, dict) else None
         hosts_out.append({
             "id": hid,
             "label": hd.get("label") or hid,
             "worker_home": hd["worker_home"],
+            "gpus": ngpus,
             "returned": returned,
             "standalone": standalone,
             "borrow": borrowed,
@@ -1082,6 +1136,7 @@ def manage_data(snap: dict | None = None) -> dict:
             "label": pcfg["label"],
             "hosts": list(pcfg["hosts"]),
             "members": list(pcfg["members"]),
+            "member_weights": dict(pcfg.get("member_weights") or {}),
             "exclusive": bool(pcfg["exclusive"]),
             "worker_home": pcfg["worker_home"],
             "user_root_prefix": pcfg.get("user_root_prefix"),
@@ -1095,11 +1150,15 @@ def manage_data(snap: dict | None = None) -> dict:
         for k, u in sorted(users_map.items(), key=lambda x: x[0].lower())
         if u.get("role") != "admin"
     ]
+    admins_out = [
+        {"name": k, "fleet_person": links.get(k, (None, None))[0]}
+        for k, u in sorted(users_map.items(), key=lambda x: x[0].lower())
+        if u.get("role") == "admin"
+    ]
     fleet_out: list[dict] = []
     if fleet_raw:
         from . import fleet as F
         off = F.off_servers()
-        snap_by_id = {str(e["id"]): e for e in (snap or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
         for s in fleet_raw:
             sid = str(s["id"])
             ms = CF.member_manage_state(s, raw_hosts, links=links, off=off, snap_e=snap_by_id.get(sid))
@@ -1136,15 +1195,15 @@ def manage_data(snap: dict | None = None) -> dict:
                 "can_manage": bool(ms.get("can_toggle")),
                 "can_promote": can_promote,
             })
-    return {"pools": pools_out, "hosts": hosts_out, "fleet_servers": fleet_out, "users": users_out, "error": pool_error}
+    return {"pools": pools_out, "hosts": hosts_out, "fleet_servers": fleet_out, "users": users_out, "admins": admins_out, "error": pool_error}
 
 
 # ---------- 权限裁剪与命令行状态排版 ----------
 def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             pool_map: dict[str, dict] | None = None) -> dict | None:
     """按查看者身份投影全局快照的 pool 字段（users.view 唯一实现）：
-    - 管理员原样看到所有共有池、成员列表、各主机明细与全部待放清单；
-    - 普通池成员仅看到所属共有池聚合概况与池内主机只读摘要（剥离 members 列表），待放清单仅留本人项目；
+    - 管理员原样看到所有共有池、成员列表、权重分布、各主机明细与全部待放清单；
+    - 普通池成员仅看到所属共有池聚合概况、池内主机只读摘要与本池成员权重分布（member_weights / shares 只读透明，剥离原始 members 列表），待放清单仅留本人项目；
     - 非池成员返回 None（不可见池概况）。"""
     if not isinstance(snap_pool, dict):
         return None

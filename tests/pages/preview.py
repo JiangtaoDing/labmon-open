@@ -122,12 +122,25 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     out.mkdir(parents=True, exist_ok=True)
     me = None
     if who:
-        from labmon import fleet as F, users as U
+        from labmon import config as CF, fleet as F, users as U
         ident, entry = who
         from unittest.mock import patch
         hosts = [{"id": "srv-a", "label": "主机 A", "users": ["amy"]}, {"id": "srv-b", "label": "主机 B"},
                  {"id": "srv-old2", "label": "旧主机", "returned": True}]
-        with patch.object(U, "user_hosts", return_value=hosts):
+        snap_pools = (snap.get("pool") or {}).get("pools") or []
+        pm_mock = {
+            p["id"]: {
+                "id": p["id"], "host_id": p["host_id"], "label": p["label"],
+                "hosts": [h["id"] for h in p.get("hosts") or []],
+                "active_hosts": [h["id"] for h in p.get("hosts") or [] if not h.get("returned")],
+                "members": list(p.get("members") or []),
+                "member_weights": dict(p.get("member_weights") or {}),
+                "exclusive": bool(p.get("exclusive")),
+                "worker_home": "/root/data1/labmon",
+            }
+            for p in snap_pools if isinstance(p, dict) and p.get("id")
+        }
+        with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
             acc = U.access(ident, snap) if ident.role != "admin" else None
             snap, me = U.view(ident, snap, acc), U.me(ident, entry)
             listing = U.listing(directory=True) if ident.role == "admin" else None
@@ -179,23 +192,24 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                 pool_opts = {
                     "pools": [{"id": p["id"], "host_id": p["host_id"], "label": p["label"],
                                "hosts": [h["id"] for h in p.get("hosts") or []], "members": list(p.get("members") or []),
+                               "member_weights": dict(p.get("member_weights") or {}),
                                "exclusive": bool(p.get("exclusive")), "worker_home": "/root/data1/labmon",
                                "user_root_prefix": "/root/data1/{user}",
                                "pending": p.get("pending", 0), "placed": p.get("placed", 0)} for p in p_list],
                     "hosts": [
-                        {"id": "srv-a", "label": "srv-a（A6000）", "worker_home": "/root/data1/labmon", "returned": False,
+                        {"id": "srv-a", "label": "srv-a（A6000）", "worker_home": "/root/data1/labmon", "gpus": 2, "returned": False,
                          "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
                          "pool_id": p_list[0]["id"] if p_list else None, "pool_label": p_list[0]["label"] if p_list else None,
                          "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
-                        {"id": "srv-c", "label": "srv-c（A6000 备用）", "worker_home": "/root/data1/labmon", "returned": False,
+                        {"id": "srv-c", "label": "srv-c（A6000 备用）", "worker_home": "/root/data1/labmon", "gpus": 4, "returned": False,
                          "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
                          "pool_id": None, "pool_label": None,
                          "from_fleet": True, "fleet_holder": "OWNER", "can_demote": True, "demote_why": ""},
-                        {"id": "srv-other", "label": "srv-other（异域集群）", "worker_home": "/data/other/labmon", "returned": False,
+                        {"id": "srv-other", "label": "srv-other（异域集群）", "worker_home": "/data/other/labmon", "gpus": 4, "returned": False,
                          "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
                          "pool_id": None, "pool_label": None,
                          "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
-                        {"id": "srv-ext", "label": "ext-4090（独立机）", "worker_home": "~/.local/share/labmon/work/labmon", "returned": False,
+                        {"id": "srv-ext", "label": "ext-4090（独立机）", "worker_home": "~/.local/share/labmon/work/labmon", "gpus": 1, "returned": False,
                          "standalone": True, "borrow": False, "share_host": True, "eligible": False, "why": "独立主机不共享集群 worker_home，不可入池",
                          "pool_id": None, "pool_label": None,
                          "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
@@ -209,6 +223,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                          "why": "借用中，不可入池（共有算力池仅支持常驻主机，与借卡解耦）", "can_manage": False, "can_promote": False},
                     ],
                     "users": [{"name": u["name"], "fleet_person": u.get("fleet_person")} for u in listing["users"] if u.get("role") != "admin"],
+                    "admins": [{"name": u["name"], "fleet_person": u.get("fleet_person")} for u in listing["users"] if u.get("role") == "admin"],
                     "error": None,
                 }
                 (out / "api" / "pools").mkdir(parents=True, exist_ok=True)

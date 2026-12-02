@@ -1583,7 +1583,7 @@ class AdmissionUnitTest(UnitBase):
             self.assertIsNotNone(w["start"])                                      # 推演里 b1 跑完就轮到它
             self.assertEqual(st["running"][0]["wait"], 0.0)                        # 一来就放行
             Path(self.w.p.sched).write_text(json.dumps({"weight": {"a": 100}, "wait_cap_min": 10}))
-            self.assertEqual(self.w.policy(), {"cap": 600.0, "hl": 86400.0, "w": {"a": 100.0}, "own": {}})
+            self.assertEqual(self.w.policy(), {"cap": 600.0, "hl": 86400.0, "w": {"a": 100.0}, "own": {}, "pw": {}})
             Path(self.w.p.sched).write_text(json.dumps({"owner": {"a": "k1", "b": "k1", "c": ""}}))      # 看板写的人员键（#23）；空的当没写
             self.assertEqual(self.w.policy()["own"], {"a": "k1", "b": "k1"})
         finally:

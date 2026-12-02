@@ -155,35 +155,48 @@ function schedFlag(p, k) {
       ${whenPick("schp", "到期", POP.until, "无期限", "无期限：用完点「恢复」", {fresh: POP.wnow})}${err()}`, go("pgo", "暂停"), true);
 }
 const schedBtns = p => { const bs = [schedFlag(p, "focus"), schedFlag(p, "paused")].filter(Boolean); return bs.length ? `<span class="sched-acts">${bs.join("")}</span>` : ""; };
-// 份额（调度卡与项目「管理」抽屉共用；#23 按人）：近期在用的项目 on（用过卡、占着卡、排着队）；su 是所有项目的用量和（use_sum，含已归档、卡上不列的）；同一人（pk，看板上没有的项目 pk 为 null、合起来算一份）
-// 的几个项目合起来算一份，应得是 1 ÷ 近期在用的人数 n，再按权重分给这人的项目（sw(pk) 是这人在用项目的权重和）；who 是这人的名字（普通用户看别人的为 null）
+// 份额（调度卡与项目「管理」抽屉共用；#23 按人，#455 按池成员权重加权）：近期在用的项目 on（用过卡、占着卡、排着队）；su 是所有项目的用量和（use_sum，含已归档、卡上不列的）；
+// 同一人（pk，看板上没有的项目 pk 为 null、合起来算一份）的几个项目合起来算一份，应得是 该人权重 pw ÷ 在用人员总权重 totW（未配自定义权重时退化为 1 ÷ n），
+// 再按项目权重分给这人的项目（sw(pk) 是这人在用项目的权重和）；who 是这人的名字（普通用户看别人的为 null）
 const pkOf = p => p.pk ?? null;
+const pwOf = p => (typeof p?.pw === "number" && Number.isFinite(p.pw) && p.pw > 0) ? p.pw : 1;
 const who = p => p.person || (p.pk ? "其他人" : "看板上没有的项目");
 function schedOn() {
   const on = (D.sched?.projects || []).filter(p => p.use > 0.005 || p.cards || p.queued || p.waiting);
-  const localN = new Set(on.map(pkOf)).size;
+  const byPk = new Map();
+  for (const p of on) { const k = pkOf(p); if (!byPk.has(k)) byPk.set(k, pwOf(p)); }
+  const localN = byPk.size;
+  const localW = [...byPk.values()].reduce((a, v) => a + v, 0);
   const n = Number.isInteger(D.sched?.people_n) && D.sched.people_n > 0 ? Math.max(D.sched.people_n, localN) : localN;
-  return {on, su: D.sched?.use_sum || 0, n,
+  const totW = typeof D.sched?.people_w === "number" && Number.isFinite(D.sched.people_w) && D.sched.people_w > 0
+    ? Math.max(D.sched.people_w, localW) : (n > localN ? localW + (n - localN) : localW);
+  return {on, su: D.sched?.use_sum || 0, n, totW,
           sw: pk => on.filter(p => pkOf(p) === pk).reduce((a, p) => a + swVal(p), 0)};
 }
 // 几个人在用卡（调度卡按人分组、排位解释写不写人都看它）：近期在用的人超过一个
 const schedPeople = () => schedOn().n > 1;
 function shareBar(p) {
-  const {on, su, n, sw} = schedOn(), w = swVal(p), u = su ? 100 * p.use / su : 0, ws = sw(pkOf(p)), d = on.some(x => x.id === p.id) && ws ? 100 / n * w / ws : null;
-  const split = n > 1 ? `${who(p)} 应得 1 ÷ ${n} 人，在这人近期在用的项目之间按权重分（${wtxt(w)} ÷ ${wtxt(ws)}）` : `${wtxt(w)} ÷ ${wtxt(ws)}`;
+  const {on, su, n, totW, sw} = schedOn(), w = swVal(p), pw = pwOf(p), u = su ? 100 * p.use / su : 0, ws = sw(pkOf(p));
+  const weighted = Math.abs(pw - 1) > 1e-6 || (n > 0 && Math.abs(totW - n) > 1e-6);
+  const d = on.some(x => x.id === p.id) && ws && totW ? (100 * pw / totW) * w / ws : null;
+  const pSplit = weighted ? `${who(p)} 权重 ×${wtxt(pw)} ÷ 总权重 ${wtxt(totW)}` : `${who(p)} 应得 1 ÷ ${n} 人`;
+  const split = n > 1 ? `${pSplit}，在这人近期在用的项目之间按权重分（${wtxt(w)} ÷ ${wtxt(ws)}）` : `${wtxt(w)} ÷ ${wtxt(ws)}`;
   return d == null ? `<span class="sm mut">近期没用卡</span>` : `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: color(p.id)}], {
     cls: "bar thin", style: "flex:1;min-width:90px",
-    tip: `近期用量 ${g1(p.use)} 卡·时，占 ${Math.round(u)}%；权重 ${wtxt(w)}，应得 ${Math.round(d)}%（${split}）\n先比人：这人几个项目的用量合起来比别人小的先放；同一人的项目之间比用量 ÷ 权重（${g1(p.use / w)}），小的先\n竖线是应得的位置`,
+    tip: `近期用量 ${g1(p.use)} 卡·时，占 ${Math.round(u)}%；权重 ${wtxt(w)}，应得 ${Math.round(d)}%（${split}）\n先比人：这人几个项目的用量合起来${weighted ? `除以人员权重（×${wtxt(pw)}）` : ""}比别人小的先放；同一人的项目之间比用量 ÷ 权重（${g1(p.use / w)}），小的先\n竖线是应得的位置`,
     marks: `<b class="due" style="left:${d}%"></b>`})}
     <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
 // 一个人的「已用 / 应得」（调度卡按人分组时人那一行）：颜色条是这人名下各项目合起来的用量占比（puse：看板按完整的用量算，含已归档、卡上不列的项目，
-// 与 worker 先比人时用的同一个数），竖线是 1 ÷ 近期在用的人数
+// 与 worker 先比人时用的同一个数），竖线是 该人权重 ÷ 在用人员总权重（无自定义权重时退化为 1 ÷ n）
 function personBar(ps) {
-  const {on, su, n} = schedOn(), use = ps[0].puse, u = su ? 100 * use / su : 0, d = ps.some(p => on.includes(p)) ? 100 / n : null;
+  const {on, su, n, totW} = schedOn(), use = ps[0].puse, pw = pwOf(ps[0]), u = su ? 100 * use / su : 0;
+  const d = ps.some(p => on.includes(p)) && totW ? 100 * pw / totW : null;
+  const weighted = Math.abs(pw - 1) > 1e-6 || (n > 0 && Math.abs(totW - n) > 1e-6);
+  const rule = weighted ? `人员权重 ×${wtxt(pw)}（占在用 ${n} 人总权重 ${wtxt(totW)} 的 ${Math.round(d)}%）` : `份额按人算，近期在用的 ${n} 人各应得 ${Math.round(d)}%`;
   return d == null ? `<span class="sm mut">近期没用卡</span>` : `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: "var(--muted)"}], {
     cls: "bar thin", style: "flex:1;min-width:90px",
-    tip: `${who(ps[0])} 名下近期用量合计 ${g1(use)} 卡·时（含已归档的项目），占 ${Math.round(u)}%；份额按人算，近期在用的 ${n} 人各应得 ${Math.round(d)}%\n竖线是应得的位置`,
+    tip: `${who(ps[0])} 名下近期用量合计 ${g1(use)} 卡·时（含已归档的项目），占 ${Math.round(u)}%；${rule}\n竖线是应得的位置`,
     marks: `<b class="due" style="left:${d}%"></b>`})}
     <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
@@ -229,6 +242,50 @@ function poolSummaryCard() {
   }).join("");
   return `<div class="card"><div class="chd wrap"><b>共有算力池</b><span class="sm mut" ${tip("向算力池提交实验清单后，系统按公平份额自动分配至空闲主机")}>按人公平份额自动挑机，空闲主机自动接管待放任务</span><span class="sp"></span><a class="sm" href="#/pool">详情 →</a></div>
     <div class="scroll"><table class="pooltbl"><tr class="m-hd"><th>算力池</th><th class="r">在线主机</th><th class="r">空闲 / 总 GPU</th><th class="r">运行 / 排队</th><th class="r">已落机清单</th><th class="r">待放清单</th></tr>${rows}</table></div></div>`;
+}
+
+// 算力池多用户调度权重可视化唯一实现（#455）：成员配色、分段份额预览条（算力池页卡片与抽屉共用）、滑块刻度与快捷档
+const POOL_PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#0E8A9B"];
+const PW_SLIDER_MARKS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5, 6, 8, 10];
+const PW_QUICK = [0.5, 1, 2, 3];
+function poolMemColor(name, idx = 0) {
+  const s = String(name || "");
+  if (s && D.disk?.colors?.[s]) return D.disk.colors[s];
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return POOL_PALETTE[(s ? h : idx) % POOL_PALETTE.length];
+}
+function pwSliderIdx(w) {
+  let best = 0, dist = Infinity;
+  for (let i = 0; i < PW_SLIDER_MARKS.length; i++) {
+    const d = Math.abs(PW_SLIDER_MARKS[i] - w);
+    if (d < dist) { dist = d; best = i; }
+  }
+  return best;
+}
+function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "", id = ""} = {}) {
+  if (!Array.isArray(rows) || !rows.length) return "";
+  const totW = rows.reduce((a, r) => a + (r.weight > 0 ? r.weight : 1), 0);
+  if (totW <= 0) return "";
+  const meLow = String(meName || "").toLowerCase();
+  const hasCustom = rows.some(r => Math.abs((r.weight || 1) - 1) > 1e-6);
+  const segs = [], leg = [];
+  rows.forEach((r, i) => {
+    const w = r.weight > 0 ? r.weight : 1, pctV = 100 * w / totW, pctTxt = `${Math.round(pctV)}%`;
+    const bg = poolMemColor(r.name || r.user, i);
+    const estCards = gpus > 0 ? `约 ${(gpus * w / totW).toFixed(1)} 卡` : "";
+    const isMe = meLow && String(r.user || "").toLowerCase() === meLow;
+    const whoLabel = r.name || r.user || "?";
+    const acctNote = r.user && whoLabel.toLowerCase() !== String(r.user).toLowerCase() ? `（${r.user}）` : "";
+    const tipStr = `${whoLabel}${acctNote}：权重 ×${wtxt(w)} · 占 ${pctV.toFixed(1)}%${gpus > 0 ? `（约 ${(gpus * w / totW).toFixed(1)} / ${gpus} 卡）` : ""}\n按人公平公式：近期用量 ÷ 权重，越小越先放行`;
+    segs.push({w: pctV, bg, label: pctV >= (compact ? 18 : 14) ? `${whoLabel} ×${wtxt(w)}` : "", tip: tipStr});
+    leg.push(`<span ${tip(tipStr)}><i class="dot" style="background:${bg}"></i><b>${esc(whoLabel)}</b>${isMe ? `<span class="badge b-ok">你</span>` : ""}<span class="num">×${wtxt(w)}</span><span class="mut num">（${pctTxt}${estCards ? ` · ${estCards}` : ""}）</span></span>`);
+  });
+  const barTip = `${rows.length} 位成员调度份额（总权重 ${wtxt(totW)}${gpus > 0 ? ` · ${gpus} 卡` : ""}）`;
+  const hd = compact
+    ? `<div class="pw-hd"><b>成员调度份额</b><span class="badge ${hasCustom ? "b-ok" : "b-mute"}">${hasCustom ? "加权分配" : "均分"}</span>${gpus > 0 ? `<span class="sm mut num">${gpus} 卡</span>` : ""}<span class="sp"></span>${actionHtml}</div>`
+    : `<div class="pw-hd"><b>份额预览</b><span class="sm mut num">${rows.length} 人 · 总权重 ${wtxt(totW)}${gpus > 0 ? ` · ${gpus} 卡` : ""}</span><span class="sp"></span>${actionHtml}</div>`;
+  return `<div class="pw-box${compact ? " compact" : ""}"${id ? ` id="${id}"` : ""}>${hd}${segBar(segs, {cls: `bar pool-wbar${compact ? " compact" : ""}`, tip: barTip})}<div class="pw-leg">${leg.join("")}</div></div>`;
 }
 
 // 算力池可视化辅助（#437）：型号简写、逐卡归属、全池水位条、机架卡、紧凑待放行、池外候选轻量条
@@ -450,6 +507,9 @@ function poolPage() {
       : `<span class="badge b-ok" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放 · 允许直投</span>`;
     const cardsByHost = new Map();
     for (const h of p.hosts || []) cardsByHost.set(h.id, poolCardStates(h, hostsById.get(h.id), showFull));
+    const shareAct = canPoolManage() ? `<button class="btn mini-btn" type="button" data-drw="${esc(DH.pool(p.id))}">调权重</button>` : "";
+    const weightHtml = Array.isArray(p.shares) && p.shares.length
+      ? poolWeightBar(p.shares, p.gpus, {compact: true, meName: ME?.name || "", actionHtml: shareAct}) : "";
     const waterHtml = poolWaterBar(p, cardsByHost, showFull);
     const racksHtml = (p.hosts || []).length
       ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), showFull, now)).join("")}</div>`
@@ -461,7 +521,7 @@ function poolPage() {
     s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}<span class="sp"></span>
       <span class="sm mut num">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡</span>${poolEditBtn(p.id)}</div>
       <div class="row wrap" style="gap:4px 12px;margin:-4px 0 8px">${metaParts.join("")}</div>
-      ${waterHtml}${racksHtml}${queueHtml}</div>`;
+      ${weightHtml}${waterHtml}${racksHtml}${queueHtml}</div>`;
   }
   return s + poolCandBar(admin) + schedCard();
 }
@@ -474,6 +534,15 @@ function poolFillForm(st, p) {
   const mems = Array.isArray(p?.members) ? p.members.map(x => String(x).toLowerCase()) : [];
   const all = mems.includes("*");
   const hs = (p?.hosts || []).map(h => typeof h === "string" ? h : h.id).filter(Boolean);
+  const weights = {};
+  if (p?.member_weights && typeof p.member_weights === "object") {
+    for (const [k, v] of Object.entries(p.member_weights)) {
+      const n = Number(v);
+      if (k && Number.isFinite(n) && n > 0 && n <= 1000 && Math.abs(n - 1) >= 1e-9) weights[String(k).toLowerCase()] = +(n.toFixed(3));
+    }
+  }
+  const admSet = new Set((st.opts?.admins || []).map(a => a.name.toLowerCase()));
+  const weightAdmins = new Set(Object.keys(weights).filter(k => admSet.has(k)));
   st.form = {
     id: p ? p.id : "",
     label: p ? (p.label || "") : "",
@@ -482,10 +551,104 @@ function poolFillForm(st, p) {
     hosts: new Set(hs),
     members: new Set(all ? [] : mems),
     allMembers: all,
+    weights,
+    weightAdmins,
+    editW: null,
     forceDel: false,
     promAck: false,
   };
   st.origHosts = new Set(hs);
+}
+function poolSelectedGpus(st) {
+  const optMap = new Map((st.opts?.hosts || []).map(h => [h.id, h]));
+  const snapMap = new Map((D.hosts || []).map(h => [h.id, h]));
+  let tot = 0;
+  for (const hid of st.form.hosts) {
+    const oh = optMap.get(hid), sh = snapMap.get(hid);
+    const n = typeof oh?.gpus === "number" ? oh.gpus : (sh?.status?.info?.gpus?.length || 0);
+    if (n > 0) tot += n;
+  }
+  return tot;
+}
+function poolWeightItems(st) {
+  const f = st.form, users = st.opts?.users || [], admins = st.opts?.admins || [];
+  const byLow = new Map();
+  for (const u of users) byLow.set(u.name.toLowerCase(), {user: u.name.toLowerCase(), raw: u.name, name: u.fleet_person || u.name, admin: false});
+  for (const a of admins) byLow.set(a.name.toLowerCase(), {user: a.name.toLowerCase(), raw: a.name, name: a.fleet_person || a.name, admin: true});
+  const list = [];
+  const seen = new Set();
+  const add = low => {
+    if (!low || seen.has(low)) return;
+    seen.add(low);
+    const meta = byLow.get(low) || {user: low, raw: low, name: low, admin: false};
+    const w = f.weights[low] > 0 ? f.weights[low] : 1;
+    list.push({...meta, weight: w});
+  };
+  if (f.allMembers) for (const u of users) add(u.name.toLowerCase());
+  else for (const m of f.members) add(m);
+  for (const a of admins) {
+    const low = a.name.toLowerCase();
+    if (f.weightAdmins.has(low) || (f.weights[low] > 0 && Math.abs(f.weights[low] - 1) >= 1e-9)) add(low);
+  }
+  const tot = list.reduce((acc, r) => acc + r.weight, 0);
+  for (const r of list) r.pct = tot > 0 ? +(100 * r.weight / tot).toFixed(1) : 0;
+  return list;
+}
+function poolWeightSyncDom() {
+  if (!PM || typeof document === "undefined") return;
+  const rows = poolWeightItems(PM), gpus = poolSelectedGpus(PM), tot = rows.reduce((a, r) => a + r.weight, 0);
+  const wrap = document.getElementById("plwbar");
+  if (wrap) {
+    const html = poolWeightBar(rows, gpus, {id: "plwbar"});
+    wrap.outerHTML = html;
+  }
+  const anyCustom = rows.some(r => Math.abs(r.weight - 1) >= 1e-9);
+  const rst = document.querySelector('[data-pl="pwreset"]');
+  if (rst) rst.disabled = !canPoolManage() || PM.busy || PM.loading || !anyCustom;
+  for (const r of rows) {
+    const pctTxt = tot > 0 ? `${Math.round(100 * r.weight / tot)}%` : "0%";
+    const est = gpus > 0 && tot > 0 ? ` · 约 ${(gpus * r.weight / tot).toFixed(1)} 卡` : "";
+    const escU = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(r.user) : r.user;
+    const sh = document.querySelector(`[data-pw-share="${escU}"]`);
+    if (sh) sh.textContent = pctTxt + est;
+    const valBtn = document.querySelector(`button[data-pl="pwe"][data-v="${escU}"]`);
+    if (valBtn) valBtn.textContent = `×${wtxt(r.weight)}`;
+    const dn = document.querySelector(`button[data-pl="pwd"][data-v="${escU}"]`);
+    if (dn) dn.disabled = !canPoolManage() || PM.busy || wStep(r.weight, -1) == null;
+    const up = document.querySelector(`button[data-pl="pwu"][data-v="${escU}"]`);
+    if (up) up.disabled = !canPoolManage() || PM.busy || wStep(r.weight, 1) == null;
+    for (const q of document.querySelectorAll(`button[data-pl="pwset"][data-v="${escU}"]`)) {
+      q.classList.toggle("on", Math.abs(Number(q.dataset.w) - r.weight) < 1e-9);
+    }
+  }
+}
+function poolWeightSet(user, w, {domOnly = false} = {}) {
+  if (!PM) return;
+  const low = String(user || "").toLowerCase(), n = +(Number(w).toFixed(3));
+  if (!low || !Number.isFinite(n) || n <= 0 || n > 1000) return;
+  if (Math.abs(n - 1) < 1e-9) delete PM.form.weights[low];
+  else PM.form.weights[low] = n;
+  PM.dirty = true;
+  PM.err = null;
+  if (domOnly) { PENDING = true; poolWeightSyncDom(); }
+  else render(false);
+}
+function poolWCancel() {
+  if (!PM?.form?.editW) return;
+  PM.form.editW = null;
+  render(false);
+}
+function poolWCommit(user, raw) {
+  if (!PM?.form?.editW || PM.form.editW.user !== user) return;
+  PM.form.editW = null;
+  const s = String(raw ?? "").trim().replace(/^[×xX]\s*/, "");
+  if (!s) return render(false);
+  const v = Number(s);
+  if (!Number.isFinite(v) || v <= 0 || v > 1000) {
+    PM.err = "成员调度权重要写 0 到 1000 之间的正数";
+    return render(false);
+  }
+  poolWeightSet(user, v);
 }
 async function poolLoadOpts(st, quiet = false) {
   const visit = st.visit;
@@ -664,6 +827,42 @@ function poolDrawer(id) {
          ${memRows || `<div class="empty">还没有已开通的普通用户账号（可在「组内服务器 → 人员」开通）。</div>`}
        </div>`;
 
+  // 多用户调度权重可视化区（#455）：选好成员后实时预览彩色分段条，支持步进、点击直输、滑块、快捷档与一键恢复均分
+  const wRows = !st.loading && can ? poolWeightItems(st) : [];
+  const selGpus = poolSelectedGpus(st);
+  const totW = wRows.reduce((a, r) => a + r.weight, 0);
+  const anyCustomW = wRows.some(r => Math.abs(r.weight - 1) >= 1e-9);
+  const adminsLeft = (st.opts?.admins || []).filter(a => !wRows.some(r => r.user === a.name.toLowerCase()));
+  const admAddHtml = can && !st.loading && adminsLeft.length
+    ? `<div class="pw-adms">${adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-pl="pwaddadm" data-v="${esc(a.name.toLowerCase())}"${dis}>+ 为管理员 ${esc(a.fleet_person || a.name)} 设权重</button>`).join("")}</div>` : "";
+  const wListHtml = wRows.map((r, i) => {
+    const c = poolMemColor(r.name, i), w = r.weight, pctTxt = totW > 0 ? `${Math.round(100 * w / totW)}%` : "0%";
+    const est = selGpus > 0 && totW > 0 ? ` · 约 ${(selGpus * w / totW).toFixed(1)} 卡` : "";
+    const av = `<span class="fav sm" style="--pc:${esc(c)}" aria-hidden="true">${esc(pabbr(r.name))}</span>`;
+    const ed = f.editW?.user === r.user;
+    const dnTo = wStep(w, -1), upTo = wStep(w, 1);
+    const mid = ed
+      ? `<input type="text" inputmode="decimal" class="num win" data-plwin="${esc(r.user)}" value="${esc(f.editW.val)}" aria-label="${esc(r.name)} 的权重（0 到 1000）" autocomplete="off">`
+      : `<button type="button" class="num wval" data-pl="pwe" data-v="${esc(r.user)}" aria-label="输入 ${esc(r.name)} 权重"${dis} ${tip("点击直接输入自定义权重（0–1000，不含 0）")}>×${wtxt(w)}</button>`;
+    const cap = `<span class="flag wcap pw-cap"><button type="button" class="btn wb" data-pl="pwd" data-v="${esc(r.user)}" aria-label="调低权重"${!can || st.busy || dnTo == null ? " disabled" : ""} ${tip(dnTo == null ? "已是最低一档" : `调低到 ×${wtxt(dnTo)}`)}>−</button>${mid}<button type="button" class="btn wb" data-pl="pwu" data-v="${esc(r.user)}" aria-label="调高权重"${!can || st.busy || upTo == null ? " disabled" : ""} ${tip(upTo == null ? "已是最高一档" : `调高到 ×${wtxt(upTo)}`)}>+</button></span>`;
+    const rng = `<input type="range" class="pw-rng" min="0" max="${PW_SLIDER_MARKS.length - 1}" step="1" value="${pwSliderIdx(w)}" data-plf="pwrange" data-v="${esc(r.user)}" aria-label="${esc(r.name)} 权重滑块"${dis}>`;
+    const qks = `<span class="pw-qks">${PW_QUICK.map(q => `<button type="button" class="pw-qk${Math.abs(w - q) < 1e-9 ? " on" : ""}" data-pl="pwset" data-v="${esc(r.user)}" data-w="${q}"${dis}>×${wtxt(q)}</button>`).join("")}</span>`;
+    const rmAdm = r.admin ? `<button type="button" class="btn mini-btn" data-pl="pwrmadm" data-v="${esc(r.user)}"${dis} ${tip("移除管理员自定义权重并恢复默认 ×1")}>移除</button>` : "";
+    return `<div class="pw-row">
+      <div class="pw-top"><span class="pw-who">${av}<span class="pw-nm">${esc(r.name)}</span>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}${r.admin ? `<span class="badge b-mute">管理员</span>` : ""}</span>
+        <span class="pw-share num" data-pw-share="${esc(r.user)}">${pctTxt}${est}</span>${rmAdm}</div>
+      <div class="pw-ctrl">${cap}${rng}${qks}</div></div>`;
+  }).join("");
+  const weightResetBtn = can && !st.loading && wRows.length
+    ? `<button type="button" class="btn mini-btn" data-pl="pwreset"${st.busy || !anyCustomW ? " disabled" : ""} ${tip(anyCustomW ? "把本池所有成员权重重置为 ×1（均分）" : "当前已全部均分")}>恢复均分</button>` : "";
+  const weightBody = st.loading ? `<div class="empty">正在读取成员列表…</div>`
+    : !can ? `<div class="empty">${POOL_LAN_TIP}</div>`
+    : !wRows.length ? `<div class="sm mut">选择池成员后可按人配置调度权重（未设置或等于 1 默认均分）。</div>${admAddHtml}`
+    : `<div class="sm mut" style="margin-bottom:6px">仅对本算力池生效：按「近期用量 ÷ 权重」比较先后，权重越大分得卡时越多（省略或 1 为均分，范围 0–1000）。</div>`
+      + poolWeightBar(wRows, selGpus, {id: "plwbar"})
+      + `<div class="pw-list">${wListHtml}</div>`
+      + admAddHtml;
+
   // 固定底栏 + 编辑态 popConfirm 删除确认
   const vErr = can && !st.loading ? poolValidation(st) : "";
   const delOpen = !isNew && popIs("pl-del", id);
@@ -684,7 +883,7 @@ function poolDrawer(id) {
     : `<div class="rn"><button class="btn" type="button" data-dclose>关闭</button><span class="sm mut">${POOL_LAN_TIP}</span></div>`;
   return dHead(`<span class="fav">${icon("zap")}</span>`, isNew ? "新建算力池" : `编辑算力池 · ${esc(curPool?.label || id)}`,
       isNew ? "组合同共享盘常驻集群主机，提供统一公平调度入口" : `${esc(entryPreview)} · 改完自动写入 hosts.toml 并唤醒采集`)
-    + `<div class="db">${dSec("基本设置", basic)}${dSec("池内主机", hostsBody, hostsExtra)}${dSec("池成员", memBody)}</div>`
+    + `<div class="db">${dSec("基本设置", basic)}${dSec("池内主机", hostsBody, hostsExtra)}${dSec("池成员", memBody)}${dSec("多用户调度权重", weightBody, weightResetBtn)}</div>`
     + `<footer class="dft">${foot}</footer>`;
 }
 function poolInput(t, how) {
@@ -712,6 +911,10 @@ function poolInput(t, how) {
     const v = t.dataset.v;
     t.checked ? f.members.add(v) : f.members.delete(v);
     PM.dirty = true;
+  } else if (k === "pwrange") {
+    const v = t.dataset.v, idx = Number(t.value), val = PW_SLIDER_MARKS[idx];
+    if (v && val != null) poolWeightSet(v, val, {domOnly: how === "input"});
+    return;
   } else if (k === "forceDel") {
     f.forceDel = t.checked;
   } else if (k === "promAck") {
@@ -724,6 +927,46 @@ async function poolAct(act, d) {
   const st = PM, f = st.form, visit = st.visit;
   if (act === "mode") {
     f.exclusive = d.v === "1"; st.dirty = true; st.err = null;
+    return render(false);
+  }
+  if (act === "pwe" && d.v) {
+    const low = String(d.v).toLowerCase(), cur = f.weights[low] > 0 ? f.weights[low] : 1;
+    f.editW = {user: low, val: wtxt(cur)};
+    render(false);
+    const escU = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(low) : low;
+    const inp = document.querySelector?.(`input[data-plwin="${escU}"]`);
+    if (inp) { inp.focus?.(); inp.select?.(); }
+    return;
+  }
+  if ((act === "pwd" || act === "pwu") && d.v) {
+    const low = String(d.v).toLowerCase(), cur = f.weights[low] > 0 ? f.weights[low] : 1;
+    f.editW = null;
+    const to = wStep(cur, act === "pwd" ? -1 : 1);
+    if (to != null) poolWeightSet(low, to);
+    return;
+  }
+  if (act === "pwset" && d.v && d.w != null) {
+    f.editW = null;
+    poolWeightSet(d.v, Number(d.w));
+    return;
+  }
+  if (act === "pwreset") {
+    f.editW = null;
+    f.weights = {};
+    st.dirty = true; st.err = null;
+    return render(false);
+  }
+  if (act === "pwaddadm" && d.v) {
+    f.weightAdmins.add(String(d.v).toLowerCase());
+    st.dirty = true;
+    return render(false);
+  }
+  if (act === "pwrmadm" && d.v) {
+    const low = String(d.v).toLowerCase();
+    f.weightAdmins.delete(low);
+    delete f.weights[low];
+    if (f.editW?.user === low) f.editW = null;
+    st.dirty = true;
     return render(false);
   }
   if (act === "delask" && !st.isNew) {
@@ -799,11 +1042,16 @@ async function poolAct(act, d) {
     if (verr) { st.err = verr; return render(false); }
     st.busy = true; st.err = null; render(false);
     try {
+      const mw = {};
+      for (const r of poolWeightItems(st)) {
+        if (Math.abs(r.weight - 1) >= 1e-9) mw[r.user] = r.weight;
+      }
       const payload = {
         id: st.isNew ? f.id.trim() : st.id,
         label: f.label.trim() || null,
         hosts: [...f.hosts],
         members: f.allMembers ? ["*"] : [...f.members],
+        member_weights: mw,
         exclusive: !!f.exclusive,
         user_root_prefix: f.user_root_prefix.trim() || null,
         create: st.isNew,
@@ -857,15 +1105,15 @@ function schedCard() {
   for (const p of ps) { const g = groups.find(g => pkOf(g[0]) === pkOf(p)); g ? g.push(p) : groups.push([p]); }
   const grouped = many && groups.length > 1;
   const gUse = g => g[0].puse;
-  if (grouped) groups.sort((a, b) => gUse(a) - gUse(b));
+  if (grouped) groups.sort((a, b) => gUse(a) / pwOf(a[0]) - gUse(b) / pwOf(b[0]));
   const list = g => (g.some(p => on.includes(p)) ? g.filter(p => on.includes(p)) : g).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join("、");
   // 标题行只留短句（谁优先、按份额轮流、谁暂停），算法细节在旁边的 ⓘ 里
   const activeGroups = groups.filter(g => g.some(p => on.includes(p)));
   const rule = [fo.length ? `${fo.map(p => esc(pname(p.id) + flagText("focus", p))).join("、")} 优先${many ? "（在各自主人的项目里）" : ""}` : "",
-    grouped && activeGroups.length ? `按人轮流（${activeGroups.map(g => `${esc(who(g[0]))}：${list(g)}`).join("；")}）`
+    grouped && activeGroups.length ? `按人轮流（${activeGroups.map(g => `${esc(who(g[0]))}${Math.abs(pwOf(g[0]) - 1) > 1e-6 ? ` ×${wtxt(pwOf(g[0]))}` : ""}：${list(g)}`).join("；")}）`
       : `${fo.length ? "其余" : ""}按份额轮流（${(on.length ? on : ps).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join("、")}）`,
     pa.length ? `${pa.map(p => esc(pname(p.id) + flagText("paused", p))).join("、")} 暂停中` : ""].filter(Boolean).join("；");
-  const how = `份额按人算：先比人，同一人的几个项目的近期 GPU 用量合起来算一份，小的先放；同一人的项目之间优先的先，再比用量 ÷ 权重，小的先（用量是所有主机上的卡·时，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`;
+  const how = `份额按人算：先比人，同一人的几个项目的近期 GPU 用量合起来除以人员权重（默认 1，可在算力池按成员调整），小的先放；同一人的项目之间优先的先，再比用量 ÷ 项目权重，小的先（用量是所有主机上的卡·时，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`;
   const edit = ps.some(p => canWrite(p.id));
   const row = p => {
     const now = [p.cards ? `占 ${wtxt(p.cards)} 张卡` : "", p.queued ? `排队 ${p.queued}` : "", p.waiting ? `${p.waiting} 个在等` : ""].filter(Boolean).join(" · ");
@@ -876,8 +1124,12 @@ function schedCard() {
       <td class="sm nw" ${p.wait_n ? tip(`近 1 天开始的 ${p.wait_n} 个任务，从排到队首（单元：申请）到放行平均等的时间`) : ""}>${p.wait_avg == null ? `<span class="mut">—</span>` : dur(p.wait_avg * 60)}</td>
       ${edit ? `<td class="r nw">${canWrite(p.id) ? schedBtns(p) : ""}</td>` : ""}</tr>`;
   };
-  const head = g => `<tr class="sch-pp"><td><b>${esc(who(g[0]))}</b> <span class="sm mut">${g.length} 个项目</span></td><td></td><td style="min-width:170px">${personBar(g)}</td>
+  const head = g => {
+    const pw = pwOf(g[0]);
+    const pwBadge = Math.abs(pw - 1) > 1e-6 ? ` <span class="badge b-ok" ${tip(`该成员在算力池中的调度权重为 ×${wtxt(pw)}`)}>×${wtxt(pw)}</span>` : "";
+    return `<tr class="sch-pp"><td><b>${esc(who(g[0]))}</b>${pwBadge} <span class="sm mut">${g.length} 个项目</span></td><td></td><td style="min-width:170px">${personBar(g)}</td>
       <td class="sm mut" colspan="${edit ? 3 : 2}">合计 ${g1(gUse(g))} 卡·时</td></tr>`;
+  };
   return `<div class="card"><div class="chd wrap"><b>调度</b><span class="sm mut">${rule}
       <span class="ii" ${tip(how + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。")}>ⓘ</span></span></div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
@@ -1003,12 +1255,14 @@ function rankTip(x, ws) {
   const mate = !!prev && (prev.project === x.project || (!!sx && !!sprev && pkOf(sprev) === pkOf(sx)));
   const ahead = !prev ? "没有排在它前面的"
     : !mate && (prev.pos.puse ?? 0) < (P.puse ?? 0) - 1e-9
-      ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`
-               : `前面的 ${pname(prev.project)} 所属人员近期用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`)
+      ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期${prev.pos.pw || P.pw ? "按权重折算" : ""}用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`
+               : `前面的 ${pname(prev.project)} 所属人员近期${P.pw ? "按权重折算" : ""}用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`)
     : prev.pos.focus && !P.focus ? `前面的 ${pname(prev.project)} 优先`
     : prev.project === x.project ? `前面的 ${prev.name} 是同一项目、先来的` : prev.pos.ratio < P.ratio ? `前面的 ${pname(prev.project)} 是 ${prev.pos.ratio}，更小` : `前面的 ${pname(prev.project)} 也是 ${prev.pos.ratio}，它先来`;
   return [`${hostShort(x.h)} 上在等的 ${same.length} 个里排第 ${P.n}`,
-    ...(many && P.puse != null ? [`先比人：${sx ? who(sx) : "所属人员"}名下几个项目的用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),
+    ...(many && P.puse != null ? [P.pw && Math.abs(P.pw - 1) > 1e-9
+      ? `先比人：${sx ? who(sx) : "所属人员"}名下用量 ÷ 人员权重（×${wtxt(P.pw)}）= ${g1(P.puse)} 卡·时，比别人小的先`
+      : `先比人：${sx ? who(sx) : "所属人员"}名下几个项目的用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),
     P.focus ? `${pname(x.project)} 优先（focus），排在${many ? "同一人" : ""}不优先的项目前面` : "没有优先（focus）",
     `轮到它时 ${pname(x.project)} 的用量 ÷ 权重 = ${P.ratio}${sx ? `（权重 ${wtxt(swVal(sx))}）` : ""}；${ahead}`,
     `已等 ${x.since ? dur(D.generated - x.since) : "—"}` + (P.barrier ? `，等满 ${cap} 分钟又卡在资源上，成了屏障：后面的只放它放行前跑得完的`

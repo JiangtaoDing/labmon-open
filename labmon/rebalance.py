@@ -186,25 +186,72 @@ def _fresh(o: dict, live: dict) -> dict:
     return o
 
 
-def _order_projects(projs: list[str], hosts: list[dict], sw: dict | None, t: float) -> list[str]:
-    """全局联合规划的项目评估顺序（#289）：复用 worker.sched.fair_key 与 worker.pure.person_use，
-    按个人近期用量、同人内 focus 优先、项目近期用量 ÷ 权重从小到大排；打平时权重高者优先，再按项目 ID 稳定排序。
-    share 口径与 overview.sched_view 一致（排除 ephemeral，优先非 standalone 的最新 share）；无 share/sw 时稳定回退按项目 ID 排。"""
+def _host_person_weights(hosts: list[dict], pm: dict[str, dict], sw: dict | None) -> dict[str, dict[str, float]]:
+    """每台目标主机各自生效的人员权重映射（#455）：
+    - 属于配置算力池的主机严格取该池的 member_weights 映射（未配为空 dict 即均分）；
+    - 存在配置算力池时的池外主机严格按均分（仅叠加显式 sw.person_weight，不借用任何算力池权重）；
+    - 未配置算力池（或主机不属于 pm 中的池）时，仅读取该目标主机自身上报的 status.share.person_weight（叠加显式 sw.person_weight），
+      绝不跨主机借用全站最新上报的 person_weight，避免上报先后影响排序或跨池污染。"""
+    sw_pw = dict((sw or {}).get("person_weight") or {})
+    host_pool = {e["id"]: e["pool_id"] for e in hosts if e.get("id") and e.get("pool_id")}
+    for pid, pcfg in (pm or {}).items():
+        for hid in pcfg.get("hosts") or []:
+            host_pool.setdefault(hid, pid)
+    pool_pw: dict[str, dict[str, float]] = {}
+    if pm:
+        has_mw = any(pcfg.get("member_weights") for pcfg in pm.values())
+        if has_mw:
+            from . import fleet as F, users as U
+            try:
+                fcfg = F.conf()
+            except ConfigError:
+                fcfg = None
+            users_map = U._read().get("users") or {}
+            names = U.people_of(users_map)
+            for pid, pcfg in pm.items():
+                mw = pcfg.get("member_weights") or {}
+                pool_pw[pid] = F.pool_person_weights(mw, fcfg, users_map=users_map, names=names) if mw else {}
+        else:
+            pool_pw = {pid: {} for pid in pm}
+    out: dict[str, dict[str, float]] = {}
+    for e in hosts:
+        hid = e["id"]
+        pid = host_pool.get(hid)
+        if pid and pid in pool_pw:
+            out[hid] = pool_pw[pid]
+        elif pm:
+            out[hid] = dict(sw_pw)
+        else:
+            own_pw = ((e.get("status") or {}).get("share") or {}).get("person_weight") or {}
+            out[hid] = {**own_pw, **sw_pw}
+    return out
+
+
+def _rank_ctx(hosts: list[dict], sw: dict | None, t: float, pm: dict[str, dict] | None = None):
+    """构造全局联合规划复用的 fair_key 上下文（#289/#455）：
+    share 用量/项目权重口径与 overview.sched_view 一致（排除 ephemeral，优先非 standalone 的最新 share）；
+    人员权重按各目标主机所属算力池独立解析（_host_person_weights），不跨主机/跨池串用。"""
     valid = [h for h in hosts if not h.get("ephemeral")]
     cluster = [h["status"] for h in valid if not h.get("standalone") and (h.get("status") or {}).get("share")]
     sts = cluster or [h["status"] for h in valid if (h.get("status") or {}).get("share")]
     sh = max(sts, key=lambda s: s.get("t", 0))["share"] if sts else {}
     sw = sw or {}
     w = {**(sh.get("weight") or {}), **(sw.get("weight") or {})}
-    pol = {"own": dict(sw.get("owner") or {}), "w": w}
+    own = dict(sw.get("owner") or {})
     use = dict(sh.get("use") or {})
     focus = set(sw.get("focus") or ())
     for h in valid:
         for o in (h.get("status") or {}).get("overrides") or []:
             if o.get("kind") == "focus" and o.get("target") and (o.get("until") is None or o["until"] > t):
                 focus.add(o["target"])
-    tot = person_use(pol, use)
-    return sorted(projs, key=lambda p: (fair_key({"project": p, "since": 0.0}, focus, pol, use, tot), -float(w.get(p) or 1.0), p))
+    tot = person_use({"own": own}, use)
+    pw_by_host = _host_person_weights(hosts, pm or {}, sw)
+
+    def proj_key(proj: str, target_hid: str | None):
+        pol = {"own": own, "w": w, "pw": pw_by_host.get(target_hid) or {} if target_hid else {}}
+        return (fair_key({"project": proj, "since": 0.0}, focus, pol, use, tot), -float(w.get(proj) or 1.0), proj)
+
+    return proj_key
 
 
 def _host_cap(e: dict, host_offers: list[dict]) -> int:
@@ -301,9 +348,9 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     prev：上一轮的结果（滞回用）；sw：当前调度设置（weight、focus、owner，用于全局联合规划排序，缺省时从 hosts 的 share 回退）。
     只读 worker 在跑、状态新鲜、这轮连上了的主机（过期、worker stop 过的不读；本机不在内网时 overview 沿用上一轮的结果）；
     这轮读失败的读 keep_offers 沿用的 offers_kept。offers 里已不在原处的行按这一轮读到的来源状态截掉（_fresh）。
-    多项目全局联合规划（#289）：按 _order_projects（复用 fair_key + person_use）确定先后顺序，高优项目选定目标机后，
-    通过 _reserve_target / _apply_reserved 扣减该机并发槽位、平移后续低优项目发往同一目标机的 end/own 并清除/扣减 idle/room，
-    消除多项目同时瞄准同一空闲机互相打架。
+    多项目全局联合规划（#289/#455）：通过 _rank_ctx（复用 fair_key + person_use，并按竞争目标机所属算力池独立解析人员权重）
+    逐轮在各目标机上决出胜出项目，高优项目选定目标机后经 _reserve_target / _apply_reserved 扣减该机并发槽位、
+    平移后续低优项目发往同一目标机的 end/own 并清除/扣减 idle/room，消除多项目同时瞄准同一空闲机互相打架，同时避免跨池权重串扰。
     key 带挪法（move_key：目标与第一行，#109）：同一挪法一直在、推演在抖时只叫醒一次，换目标、换清单、第一行换了算新的。
     报过建议的项目门槛减半（滞回）；上一轮的目标主机仍够门槛、跑完的时刻比最优的晚不到 STICK_S 时沿用它，免得几台一样空时每轮换一句。
     建议 {key 告警 key, target 挪到哪台, lane 接在它哪条清单后面, before 插在那条清单里哪一行前面（它写了依赖；None 接在末尾）,
@@ -381,8 +428,10 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             offs.setdefault(proj, []).append((e["id"], fo))
             host_offs.setdefault(e["id"], []).append(fo)
     reserved = {e["id"]: {"slots": [0.0] * _host_cap(e, host_offs.get(e["id"], [])), "used": 0} for e in hosts}
+    proj_key = _rank_ctx(hosts, sw, t, pm)
     out = {}
-    for proj in _order_projects(list(offs), hosts, sw, t):
+
+    def _eval_proj(proj: str):
         raw_xs = offs[proj]
         xs_pairs = [(hid, _apply_reserved(o, reserved.get(hid), t), o) for hid, o in raw_xs]
         xs = [(hid, o) for hid, o, _ in xs_pairs]
@@ -433,27 +482,11 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                 best, same = min(idles, key=rank), [x for x in idles if x["target"] == was.get("target") and not was.get("local")]
             best = dict(min(same or [best], key=rank))
             orig_o = best.pop("_orig")
-            best["key"] = move_key(proj, best)
-            best["cut"] = sorted({_lane(j) for j in best["jobs"]} & late)
-            miss = _needs_miss(best["jobs"])
-            if miss:
-                best["needs_miss"] = miss
-            if any(j.get("par_dep_full") for j in best["jobs"]):
-                best["par_dep_full"] = True
-            best["text"] = _text(best, proj, label, t, pool_target)
-            if under:                  # 有吃不满的主机（#145）：句首写合计还能开几条、还有多少行排队；不是按整批门槛收下的，key 按吃不满的那几台
-                best["room"] = {"hosts": {h: r["lanes"] for h, r in sorted(under.items())}, "busy": {h: r["busy"] for h, r in sorted(under.items())},
-                                "lanes": sum(r["lanes"] for r in under.values()), "rows": _queued(hosts, proj)}
-                best["text"] = _room_text(best, proj, label, pool_target) + best["text"]
-                if best.get("loose") or best.get("idle"):
-                    best["key"] = f"rebalance:{proj}:room:{','.join(sorted(under))}"
-            if not best.get("local"):
-                best["dir"] = {"src": sorted({j["host"] for j in best["jobs"]}), "dst": best["target"], "t": t}
-            elif pdir:
-                best["dir"] = pdir
-            _reserve_target(reserved, best["target"], best, orig_o, t)
-            out[proj] = best
-        elif why or est:
+            return best, orig_o, under, xs, why, est, pdir
+        return None, None, under, xs, why, est, pdir
+
+    def _finish_none(proj: str, xs, why, est, pdir):
+        if why or est:
             out[proj] = {"why": why, "from": _top([_top(list(o["ends"].values()) + [o["free"]]) for _, o in xs])}
             if est:
                 out[proj].update(key=f"rebalance:{proj}:est", est=True, text=_est_text(est, proj, label))
@@ -461,6 +494,57 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                 out[proj]["dir"] = pdir
         elif pdir:
             out[proj] = {"dir": pdir}
+
+    pending = {}
+    proj_targets = {p: {hid for hid, _ in raw_xs} for p, raw_xs in offs.items()}
+    for proj in offs:
+        res = _eval_proj(proj)
+        if res[0] is not None:
+            pending[proj] = res
+        else:
+            _finish_none(proj, res[3], res[4], res[5], res[6])
+
+    while pending:
+        by_tid: dict[str, list[str]] = {}
+        for proj, res in pending.items():
+            by_tid.setdefault(res[0]["target"], []).append(proj)
+        # 对每台被竞争的目标机，严格按该目标机所属池的人员权重选出第 1 名；再从各目标机第 1 名中取最优先者定案
+        winners = []
+        for tid, ps in by_tid.items():
+            win_p = min(ps, key=lambda p: proj_key(p, tid))
+            winners.append((proj_key(win_p, tid), win_p, tid))
+        _, proj, pick_tid = min(winners, key=lambda item: item[0])
+        best, orig_o, under, xs, why, est, pdir = pending.pop(proj)
+        best["key"] = move_key(proj, best)
+        best["cut"] = sorted({_lane(j) for j in best["jobs"]} & late)
+        miss = _needs_miss(best["jobs"])
+        if miss:
+            best["needs_miss"] = miss
+        if any(j.get("par_dep_full") for j in best["jobs"]):
+            best["par_dep_full"] = True
+        best["text"] = _text(best, proj, label, t, pool_target)
+        if under:                  # 有吃不满的主机（#145）：句首写合计还能开几条、还有多少行排队；不是按整批门槛收下的，key 按吃不满的那几台
+            best["room"] = {"hosts": {h: r["lanes"] for h, r in sorted(under.items())}, "busy": {h: r["busy"] for h, r in sorted(under.items())},
+                            "lanes": sum(r["lanes"] for r in under.values()), "rows": _queued(hosts, proj)}
+            best["text"] = _room_text(best, proj, label, pool_target) + best["text"]
+            if best.get("loose") or best.get("idle"):
+                best["key"] = f"rebalance:{proj}:room:{','.join(sorted(under))}"
+        if not best.get("local"):
+            best["dir"] = {"src": sorted({j["host"] for j in best["jobs"]}), "dst": best["target"], "t": t}
+        elif pdir:
+            best["dir"] = pdir
+        _reserve_target(reserved, best["target"], best, orig_o, t)
+        out[proj] = best
+        # 仅重算候选目标包含 pick_tid 的剩余项目
+        if not (best.get("local") and best.get("lane")):
+            for other in list(pending):
+                if pick_tid in proj_targets[other]:
+                    res = _eval_proj(other)
+                    if res[0] is not None:
+                        pending[other] = res
+                    else:
+                        pending.pop(other)
+                        _finish_none(other, res[3], res[4], res[5], res[6])
     for proj, was in prev.items():
         if proj not in out:
             pdir = _prev_dir(was, t)

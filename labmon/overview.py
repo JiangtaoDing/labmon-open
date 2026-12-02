@@ -553,21 +553,35 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     return payload
 
 
-def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = None):
+def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = None, *,
+               pool_map: dict[str, dict] | None = None, fcfg: dict | None = None):
     """给 worker 的文件（eta.json、sched.json、returned.json；独立机另带 hist_shared.json；overview.fetch 变了才写）：运行中任务的预计结束（项目看板按日志进度算的）给 worker 推演，
     整分钟取整，免得每轮都写。写的时刻 t 是 worker 拿来与任务开始时刻（服务器时钟）比的，按这台的时钟差换算（第一轮还不知道，按本机的）。
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：worker 不在时负载均衡的提示不让它们挡（#25）。
     sched.json 是这一轮读的调度设置 sw（config.sched：权重与项目级的暂停、优先；collect 加上 owner：各项目算在谁名下，#23）；
+    属于配了 member_weights 共有算力池的主机另带该池的 person_weight（键为 share_key 短哈希，与 owner 对齐，#455），池外主机维持均分不下发；
     独立主机（或配了磁盘水位/配额的主机）另随 sched.json 下发 standalone、disk_warn_gb、disk_stop_gb、disk_quota_gb（改配置免重启 worker 即时生效）。"""
     prog = {(p["id"], j["id"]): j for p in projects for j in p.get("running") or []}
     jobs = {f"{p}|{j}": round(x["eta_ts"] / 60) * 60 for (p, j), x in prog.items() if x.get("eta_ts")}
     by_prog = sorted(f"{p}|{j}" for (p, j), x in prog.items() if x.get("eta_ts") and eta_by_progress(x.get("eta_source")))
     gone = {"hosts": sorted({str(h["id"]) for h in user_hosts() if h.get("returned")})}
+    if pool_map is None:
+        try:
+            pool_map = pools()
+        except ConfigError:
+            pool_map = {}
+    pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights") or {}, fcfg)
+                  for pid, p in (pool_map or {}).items() if p.get("member_weights")}
 
     def for_host(h: dict) -> dict:
         sh = dict(sw)
+        sh.pop("person_weight", None)
         standalone = is_standalone(h)
         member_auto = bool(h.get("member_auto"))
+        if not standalone and not member_auto and pw_by_pool:
+            hp = host_pool(h["id"], pool_map)
+            if hp and pw_by_pool.get(hp["id"]):
+                sh["person_weight"] = dict(pw_by_pool[hp["id"]])
         allowed = _host_allowed_projects(h) if (standalone or member_auto) else None
         if allowed is not None:
             # 普通用户归属外部机 / 自动接入的组员服务器：eta.json 与 sched.json 仅保留本人获准项目，绝不泄露他人项目名、任务名或预计结束时刻
@@ -820,8 +834,13 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
         fcfg = {}
     people = F.project_people(sorted({*registered(), *(p["id"] for p in projects)}), fcfg)
     sw = dict(sw, owner={p: F.share_key(n) for p, n in people.items()}) if people else sw
+    pm_init: dict = {}
+    try:
+        pm_init = pools()
+    except ConfigError:
+        pm_init = {}
     old = snapshot()                                  # 上一轮的全局快照：不在内网时沿用各台的状态；挪法建议的滞回；独立机历史筛选登记项目
-    prog, put = _to_worker(projects, t, sw, old)
+    prog, put = _to_worker(projects, t, sw, old, pool_map=pm_init, fcfg=fcfg)
     hcfg = {h["id"]: h for h in active_hosts()}
     homes = LS.homes(list(hcfg.values()))
     lease_ids = {h["id"] for g in homes.values() for h in g}
@@ -902,7 +921,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
             hp = host_pool(e["id"], pm)
             if hp:
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
-        pool_data = PO.tick(hosts, regs, sw, t, lan_ok=lan["ok"], use_ssh=use_ssh, pool_map=pm)
+        pool_data = PO.tick(hosts, regs, sw, t, lan_ok=lan["ok"], use_ssh=use_ssh, pool_map=pm, fcfg=fleet_cfg or fcfg)
     except ConfigError as ex:
         msg = f"共有算力池配置错误：{ex}"
         notices.append(msg)
@@ -924,7 +943,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
             "rebalance": rebal,
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
             "fleet": fleet, "disk": disk, "pool": pool_data, "occ": occupancy(all_view_hosts, projects, t - KEEP_S),
-            "sched": sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people),
+            "sched": sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people, pool_map=pm, fcfg=fleet_cfg or fcfg),
             "regs": regs,   # 登记的全局视图：项目「管理」抽屉的主机与队列
             # 各项目的摘要：页面要的字段只在 serve.Overview.proj_info 一处定，这里照带；running 只给 _to_worker 写 eta.json，不进快照（#139）
             "projects": [{k: v for k, v in p.items() if k != "running"} for p in projects],
@@ -939,10 +958,67 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
 WAIT_WINDOW_S = 86400
 
 
-def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | None = None, people: dict | None = None) -> dict | None:
+def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, fcfg: dict | None,
+                          sh_pw: dict | None) -> dict[str, float]:
+    """计算全局调度卡展示用的一致人员权重 {pk: pw}（#455）：
+    优先读取 hosts.toml 的 [pools.*].member_weights（保存后立即所见即所得）；
+    同一人员在全局调度卡所有项目中统一使用其跨所属算力池按在线 GPU 数（无在线按主机数）加权折算的唯一权重
+    （所属池未显式设权时该池按默认 1.0 参与折算），保证分子/分母与 users.view 的 people_w 严格一致且与项目顺序无关；
+    全站未配任何算力池权重时回退 worker 上报的 share.person_weight（兼容单测夹具）。"""
+    if pool_map is None:
+        try:
+            pool_map = pools()
+        except ConfigError:
+            pool_map = {}
+    by_pool: dict[str, dict[str, float]] = {}
+    mem_by_pool: dict[str, set[str]] = {}
+    star_pools: set[str] = set()
+    cap_by_pool: dict[str, float] = {}
+    by_host = {h.get("id"): h for h in hosts if h.get("id")}
+    has_any_mw = any(pcfg.get("member_weights") for pcfg in (pool_map or {}).values())
+    users_map = (U._read().get("users") or {}) if has_any_mw else None
+    names = U.people_of(users_map) if users_map is not None else None
+    for pid, pcfg in (pool_map or {}).items():
+        mw = pcfg.get("member_weights") or {}
+        pw_map = F.pool_person_weights(mw, fcfg, users_map=users_map, names=names) if mw else {}
+        by_pool[pid] = {k: float(v) for k, v in pw_map.items()}
+        gpus = sum(len(((by_host.get(hid) or {}).get("status") or {}).get("info", {}).get("gpus") or [])
+                   for hid in pcfg.get("hosts") or [])
+        cap_by_pool[pid] = float(gpus or len(pcfg.get("active_hosts") or pcfg.get("hosts") or []) or 1)
+        mems = pcfg.get("members") or []
+        if "*" in mems:
+            star_pools.add(pid)
+            mem_by_pool[pid] = set(by_pool[pid])
+        else:
+            pks = set(by_pool[pid])
+            if has_any_mw:
+                for u in mems:
+                    p = F.account_person(u, fcfg, users_map=users_map, names=names)
+                    if p:
+                        pks.add(F.share_key(p))
+            mem_by_pool[pid] = pks
+    if not any(by_pool.values()):
+        return {str(k): float(v) for k, v in (sh_pw or {}).items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
+    pks = {pk for m in by_pool.values() for pk in m}
+    eff: dict[str, float] = {}
+    for pk in pks:
+        hits = [(by_pool[pid].get(pk, 1.0), cap_by_pool[pid])
+                for pid in by_pool if pk in mem_by_pool[pid] or pid in star_pools]
+        if len(hits) == 1:
+            eff[pk] = hits[0][0]
+        elif hits:
+            tot_c = sum(c for _, c in hits)
+            eff[pk] = sum(w * c for w, c in hits) / tot_c if tot_c > 0 else hits[0][0]
+    return eff
+
+
+def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | None = None, people: dict | None = None,
+               pool_map: dict[str, dict] | None = None, fcfg: dict | None = None) -> dict | None:
     """工作台的调度卡：生效的设置与各项目的用量取最新一份 worker 状态的 share（各 worker 都按所有主机算，缺省值只在 worker）；
     各项目算在谁名下（people：fleet.project_people，缺省现算；#23 份额按人）：person 是名字、pk 是 sched.json 里的人员键（同一个 pk 的合起来算一份），
     看板上没有的项目两者都为 None（worker 里它们合起来算一份）；puse 是这人名下各项目的用量合计，取完整的 share.use（含已归档、卡上不列的项目），
+    pw 是这人当前生效的算力池调度权重（未配为 1，#455），
     与 worker 放行顺序共用 pure.person_use；use_sum 是 share.use 的总和（页面各占比的分母）；
     各项目此刻占几张卡（各主机 share.run 加起来）、排队几个（推演里还没开始的）、在等几个（有排位的）、
     近 1 天平均等多久（放行时记的 wait，按开始时刻取窗口：跑完的取本机存的用量记录 _keep_usage，在跑的取状态）、
@@ -982,12 +1058,15 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
                 **({"by": {h: o.get("by") for h, o in on if not o.get("once")}} if kind == "pause" else {})}
     keys = {p: F.share_key(n) for p, n in people.items() if n}
     puse = person_use({"own": keys}, sh["use"])
+    eff_pw = _sched_person_weights(hosts, pool_map, fcfg, sh.get("person_weight"))
     out = []
     for pid in ids:
         waits = [w for p, w in recent if p == pid and w is not None]
         who, pk = people.get(pid), keys.get(pid)
         w = cfg_w.get(pid, 1) if cfg_w is not None else sh["weight"].get(pid, 1)
-        out.append({"id": pid, "person": who, "pk": pk, "puse": round(puse.get(pk, 0.0), 3), "w": w, "use": sh["use"].get(pid, 0.0),
+        pw_v = eff_pw.get(pk, 1.0) if pk is not None else 1.0
+        pw_out = int(round(pw_v)) if abs(pw_v - round(pw_v)) < 1e-9 else round(pw_v, 3)
+        out.append({"id": pid, "person": who, "pk": pk, "puse": round(puse.get(pk, 0.0), 3), "pw": pw_out, "w": w, "use": sh["use"].get(pid, 0.0),
                     "cards": round(sum(r[1] for st in allst for r in (st.get("share") or {}).get("run") or [] if r[0] == pid), 2),
                     "queued": sum(1 for st in allst for ln in (st.get("plan") or {}).get("lanes") or [] if ln.get("project") == pid
                                   for j in ln["jobs"] if not j.get("run")),

@@ -89,6 +89,95 @@ class PersonShareTest(unittest.TestCase):
         self.assertEqual(v["use_sum"], 11.5)                                               # 各项目占比的分母也是完整的合计
         self.assertEqual(F.share_key("amy"), sp["pa"]["pk"])
 
+    def test_sched_view_person_weights_single_and_multi_pool(self):
+        """#455：sched_view 同步算力池 member_weights 到项目 pw（单池直取、池外为 1、跨多池按池在线 GPU 加权）。"""
+        from labmon import fleet as F
+        people = {"pa": "AMY", "pb": "BOB"}
+        hosts = [
+            fake_host("h1", pool_id="p1", status=dict(
+                info={"gpus": [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]},
+                running=[{"project": "pa", "name": "j1"}],
+                share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {"pa": 4.0, "pb": 2.0}, "run": []},
+            )),
+            fake_host("h2", pool_id="p2", status=dict(
+                info={"gpus": [{"i": 0}, {"i": 1}]},
+                running=[],
+                share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {"pa": 4.0, "pb": 2.0}, "run": []},
+            )),
+        ]
+        # 单池配置：amy=2，bob 缺省 1
+        pm1 = {"p1": {"id": "p1", "hosts": ["h1"], "active_hosts": ["h1"], "members": ["amy", "bob"], "member_weights": {"amy": 2}}}
+        with mock.patch.object(F, "pool_person_weights", side_effect=lambda mw, *a, **kw: {F.share_key("AMY"): mw["amy"]} if "amy" in mw else {}):
+            v1 = O.sched_view(hosts, [{"id": "pa"}, {"id": "pb"}], time.time(), {}, people, pool_map=pm1)
+        sp1 = {p["id"]: p for p in v1["projects"]}
+        self.assertEqual((sp1["pa"]["pw"], sp1["pb"]["pw"]), (2, 1))
+        # 无池权重时全部为 1
+        v0 = O.sched_view(hosts, [{"id": "pa"}, {"id": "pb"}], time.time(), {}, people, pool_map={})
+        self.assertEqual({p["id"]: p["pw"] for p in v0["projects"]}, {"pa": 1, "pb": 1})
+        # 多池不同权重且项目无单池活跃绑定时：按池 GPU 数加权（p1 4 卡权 3 + p2 2 卡权 1.5 → (4*3+2*1.5)/6 = 2.5）
+        pm2 = {
+            "p1": {"id": "p1", "hosts": ["h1"], "active_hosts": ["h1"], "members": ["amy", "bob"], "member_weights": {"amy": 3}},
+            "p2": {"id": "p2", "hosts": ["h2"], "active_hosts": ["h2"], "members": ["amy", "bob"], "member_weights": {"amy": 1.5}},
+        }
+        hosts_idle = [
+            fake_host("h1", pool_id="p1", status=dict(
+                info={"gpus": [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]},
+                share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {"pa": 4.0, "pb": 2.0}, "run": []},
+            )),
+            fake_host("h2", pool_id="p2", status=dict(
+                info={"gpus": [{"i": 0}, {"i": 1}]},
+                share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {"pa": 4.0, "pb": 2.0}, "run": []},
+            )),
+        ]
+        with mock.patch.object(F, "pool_person_weights", side_effect=lambda mw, *a, **kw: {F.share_key("AMY"): mw["amy"]} if "amy" in mw else {}):
+            v2 = O.sched_view(hosts_idle, [{"id": "pa"}, {"id": "pb"}], time.time(), {}, people, pool_map=pm2)
+        self.assertEqual({p["id"]: p["pw"] for p in v2["projects"]}, {"pa": 2.5, "pb": 1})
+
+    def test_sched_view_person_weight_consistent_across_projects_and_pools(self):
+        """#455 回归：同一人的多个项目分别活跃在权重不同的池时，全局调度卡中该人员各项目必须使用统一折算权重 pw，
+        使分子/分母与 users.view 的 people_w 严格一致且与项目排列顺序无关。"""
+        from labmon import fleetboot as FB, users as U
+        FB.set_person("BOSS", create=True, roster_only=True)
+        FB.set_person("AMY", create=True, roster_only=True)
+        FB.set_person("BOB", create=True, roster_only=True)
+        U.add("boss", "admin", "cli", person="BOSS")
+        U.add("amy", "user", "boss", person="AMY")
+        U.add("bob", "user", "boss", person="BOB")
+        people = {"pa1": "AMY", "pa2": "AMY", "pb": "BOB"}
+        hosts = [
+            fake_host("h1", pool_id="p1", status=dict(
+                info={"gpus": [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]},
+                running=[{"project": "pa1", "name": "j1"}],
+                share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {"pa1": 4.0, "pa2": 2.0, "pb": 2.0}, "run": []},
+            )),
+            fake_host("h2", pool_id="p2", status=dict(
+                info={"gpus": [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]},
+                running=[{"project": "pa2", "name": "j2"}],
+                share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": {"pa1": 4.0, "pa2": 2.0, "pb": 2.0}, "run": []},
+            )),
+        ]
+        # p1（4 卡）：amy=4；p2（4 卡）：均分（amy 默认 1）；amy 同时是两池成员，统一折算权重 = (4*4 + 4*1)/8 = 2.5
+        pm = {
+            "p1": {"id": "p1", "hosts": ["h1"], "active_hosts": ["h1"], "members": ["amy", "bob"], "member_weights": {"amy": 4}},
+            "p2": {"id": "p2", "hosts": ["h2"], "active_hosts": ["h2"], "members": ["amy", "bob"], "member_weights": {}},
+        }
+        v_ab = O.sched_view(hosts, [{"id": "pa1"}, {"id": "pa2"}, {"id": "pb"}], time.time(), {}, people, pool_map=pm, fcfg={})
+        v_ba = O.sched_view(hosts, [{"id": "pa2"}, {"id": "pa1"}, {"id": "pb"}], time.time(), {}, people, pool_map=pm, fcfg={})
+        for v in (v_ab, v_ba):
+            sp = {p["id"]: p for p in v["projects"]}
+            self.assertEqual(sp["pa1"]["pw"], sp["pa2"]["pw"])
+            self.assertEqual((sp["pa1"]["pw"], sp["pb"]["pw"]), (2.5, 1))
+            # 分子之和（按人员份额拆项目）严格等于分母（应得之和 = 100%）
+            tot_w = 2.5 + 1.0
+            share_sum = (sp["pa1"]["pw"] / tot_w) * 0.5 + (sp["pa2"]["pw"] / tot_w) * 0.5 + (sp["pb"]["pw"] / tot_w)
+            self.assertAlmostEqual(share_sum, 1.0, places=6)
+        # users.view 投影给普通用户时，无论项目顺序如何，people_w 恒为 3.5
+        who_bob = U.Ident("bob", "user", frozenset({"read"}), "session", "k")
+        acc_bob = U.Access(projects={"pb"}, allowed=set(), hosts=set())
+        pv1 = U.view(who_bob, {"generated": 1.0, "hosts": [], "projects": [], "sched": v_ab}, acc_bob)["sched"]
+        pv2 = U.view(who_bob, {"generated": 1.0, "hosts": [], "projects": [], "sched": v_ba}, acc_bob)["sched"]
+        self.assertEqual((pv1["people_w"], pv2["people_w"]), (3.5, 3.5))
+
     def test_collect_survives_bad_fleet_conf(self):
         # [fleet] 写错了（无效正则）：认人按没有 [fleet] 降级，整轮采集照样出快照、写调度设置；错误仍由 _notices 报出来
         hf = Path(self.tmp.name) / "hosts.toml"

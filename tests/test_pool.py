@@ -1908,5 +1908,175 @@ members = ["alice"]
         self.assertEqual(moves[0][0], "h1")
 
 
+class PoolMemberWeightsTest(Base):
+    """#455：按算力池独立配置多用户调度权重 [[pools]].member_weights（配置解析/校验/写回/删人清理/pool.tick 挑机/sched.json 下发/HTTP 权限）。"""
+
+    def setUp(self):
+        super().setUp()
+        (self.d / "hosts.toml").write_text(
+            '[[hosts]]\nid = "h1"\nlabel = "主机 1"\nssh = "root@10.0.0.1"\nworker_home = "/data/lab/labmon"\n\n'
+            '[[hosts]]\nid = "h2"\nlabel = "主机 2"\nssh = "root@10.0.0.2"\nworker_home = "/data/lab/labmon"\n\n'
+            '[[hosts]]\nid = "h3"\nlabel = "池外共享机"\nssh = "root@10.0.0.3"\nworker_home = "/data/lab/labmon"\n'
+        )
+
+    def test_parse_validate_save_subtable_and_remove_user(self):
+        # 1. save_pool 校验、归一化（移除非池成员 carol 与等于 1 的默认项 bob，保留池成员 alice 与管理员 boss）并原子写回
+        res = CF.save_pool(
+            "a100", label="A100 池", hosts=["h1", "h2"], members=["alice", "bob"],
+            member_weights={"Alice": 2.0, "bob": 1, "carol": 5, "boss": 1.5},
+            create=True, by="boss",
+        )
+        self.assertTrue(res["changed"])
+        self.assertEqual(res["pool"]["member_weights"], {"alice": 2, "boss": 1.5})
+        self.assertEqual(CF.pools()["a100"]["member_weights"], {"alice": 2, "boss": 1.5})
+        # 2. 非法 member_weights 被强校验拒绝（非 dict、*、<=0、>1000、bool、大小写重复）
+        for bad in (
+            "not-a-dict",
+            {"*": 2},
+            {"alice": 0},
+            {"alice": -1},
+            {"alice": 1000.1},
+            {"alice": True},
+            {"alice": float("nan")},
+            {"Alice": 2, "alice": 3},
+            {"": 2},
+        ):
+            with self.assertRaises(CF.ConfigError, msg=f"应拒绝非法 member_weights={bad!r}"):
+                CF.save_pool("a100", label="A100 池", hosts=["h1", "h2"], members=["alice", "bob"],
+                             member_weights=bad, create=False, by="boss")
+        # 3. 编辑移出成员 alice 且未传 member_weights 时，自动裁剪已不在池内的普通成员权重（保留管理员 boss）
+        res2 = CF.save_pool("a100", label="A100 池", hosts=["h1", "h2"], members=["bob"], create=False, by="boss")
+        self.assertEqual(res2["pool"]["member_weights"], {"boss": 1.5})
+        # 4. 手写 TOML 子表 [pools.a100.member_weights] 也能正常解析，经 save_pool 写回时自动清理子表不出现重复键
+        hf = self.d / "hosts.toml"
+        hf.write_text(hf.read_text().replace("member_weights = { boss = 1.5 }\n", "") + "\n[pools.a100.member_weights]\nbob = 3\n")
+        self.assertEqual(CF.pools()["a100"]["member_weights"], {"bob": 3})
+        res3 = CF.save_pool("a100", label="A100 池", hosts=["h1", "h2"], members=["alice", "bob"],
+                            member_weights={"alice": 2.5, "bob": 0.5}, create=False, by="boss")
+        self.assertEqual(res3["pool"]["member_weights"], {"alice": 2.5, "bob": 0.5})
+        self.assertNotIn("[pools.a100.member_weights]", hf.read_text())
+        # 5. 恢复均分（传 {}）删掉 member_weights 行
+        res4 = CF.save_pool("a100", label="A100 池", hosts=["h1", "h2"], members=["alice", "bob"],
+                            member_weights={}, create=False, by="boss")
+        self.assertEqual(res4["pool"]["member_weights"], {})
+        self.assertNotIn("member_weights", hf.read_text())
+        # 6. 删除账号同步清理 member_weights（即使在 members = ["*"] 池中）
+        CF.save_pool("a100", label="A100 池", hosts=["h1", "h2"], members=["*"],
+                     member_weights={"alice": 3, "bob": 2}, create=False, by="boss")
+        U.remove("alice", "boss")
+        self.assertEqual(CF.pools()["a100"]["member_weights"], {"bob": 2})
+
+    def test_tick_weighted_fair_pick_and_to_worker_sched_json(self):
+        from labmon import fleet as F
+        from labmon import overview as O
+        CF.save_pool("a100", label="A100 池", hosts=["h1"], members=["alice", "bob"],
+                     member_weights={"alice": 2}, create=True, by="boss")
+        t = 1764000000.0
+        pk_alice = F.share_key(F.account_person("alice"))
+        pk_bob = F.share_key(F.account_person("bob"))
+        # 1. overview._to_worker 仅给池内主机 h1 下发 person_weight，池外主机 h3 不下发
+        sw = {"owner": {"pa": pk_alice, "pb": pk_bob}}
+        _, put = O._to_worker([], t, sw)
+        h1_cfg = CF.host_defaults({"id": "h1", "ssh": "root@10.0.0.1", "worker_home": "/data/lab/labmon"})
+        h3_cfg = CF.host_defaults({"id": "h3", "ssh": "root@10.0.0.3", "worker_home": "/data/lab/labmon"})
+        self.assertEqual(put(h1_cfg)["sched.json"].get("person_weight"), {pk_alice: 2})
+        self.assertNotIn("person_weight", put(h3_cfg)["sched.json"])
+        # 2. pool.tick 挑机：alice 已用 3.0（权重 2 → 1.5）< bob 已用 2.0（权重 1 → 2.0），仅 1 台健康机 h1，应优先落 alice 的清单 pa
+        hosts = [{
+            "id": "h1", "label": "主机 1", "worker_up": True, "error": None,
+            "status": {
+                "t": t,
+                "info": {"gpus": [{"i": 0, "uuid": "g0"}, {"i": 1, "uuid": "g1"}]},
+                "running": [], "external": [], "gpu_procs": [], "waiting": [], "overrides": [],
+                "share": {"use": {"pa": 3.0, "pb": 2.0}, "weight": {}, "run": []},
+                "pool_t": t,
+                "pool_heads": {
+                    "pool:a100|/data/pa|q.txt": {"pool": "pool:a100", "head": "ja", "n": 1},
+                    "pool:a100|/data/pb|q.txt": {"pool": "pool:a100", "head": "jb", "n": 1},
+                },
+            },
+        }]
+        regs = [{"host": "pool:a100", "queues": [
+            {"root": "/data/pa", "jobs": "q.txt", "project": "pa"},
+            {"root": "/data/pb", "jobs": "q.txt", "project": "pb"},
+        ]}]
+        moves = []
+        fit_ok = lambda pcfg, item, eval_h: {"head": item["head"], "need": {"ngpu": 1}, "dur": 60,
+                                             "hosts": {"h1": {"ok": True, "load": {"running": 0, "queued": 0, "until": 0}, "free_cards": 2, "free_vram": 80000}}}
+        with mock.patch.object(P.LS, "primary", return_value=True), \
+                mock.patch.object(P, "_proj_member", return_value=True):
+            res = P.tick(hosts, regs, sw, t, lan_ok=True, use_ssh=True,
+                         move_fn=lambda to, it, pid, rsn: moves.append((to, it["project"])), fit_fn=fit_ok)
+        self.assertEqual(moves, [("h1", "pa")])
+        self.assertEqual(res["pools"][0]["member_weights"], {"alice": 2})
+        self.assertEqual([(r["user"], r["weight"]) for r in res["pools"][0]["shares"]], [("alice", 2), ("bob", 1)])
+        # 3. 恢复均分后，_to_worker 不再下发 person_weight，同场景下 bob(2.0) 优先于 alice(3.0)
+        CF.save_pool("a100", label="A100 池", hosts=["h1"], members=["alice", "bob"],
+                     member_weights={}, create=False, by="boss")
+        _, put2 = O._to_worker([], t, sw)
+        self.assertNotIn("person_weight", put2(h1_cfg)["sched.json"])
+        moves2 = []
+        with mock.patch.object(P.LS, "primary", return_value=True), \
+                mock.patch.object(P, "_proj_member", return_value=True):
+            P.tick(hosts, regs, sw, t, lan_ok=True, use_ssh=True,
+                   move_fn=lambda to, it, pid, rsn: moves2.append((to, it["project"])), fit_fn=fit_ok)
+        self.assertEqual(moves2, [("h1", "pb")])
+
+    def test_http_save_member_weights_security_and_manage_data(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from fixtures import board
+
+        srv = board(self, scopes=("admin",), name="boss", role="admin")
+        pub = S.Listener(("127.0.0.1", 0), srv)
+        threading.Thread(target=pub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(pub.server_close)
+        self.addCleanup(pub.shutdown)
+
+        admin_tok = make_token("boss", role="admin", scopes=("admin",))
+        user_tok = make_token("alice", role="user", scopes=("read", "project"))
+        lan_base = f"http://127.0.0.1:{srv.server_address[1]}"
+        pub_base = f"http://127.0.0.1:{pub.server_address[1]}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def call(base: str, method: str, path: str, tok: str, body: dict | None = None):
+            data = json.dumps(body).encode() if body is not None else None
+            hdr = {"Authorization": f"Bearer {tok}"}
+            if method == "POST":
+                hdr["Content-Type"] = "application/json"
+            req = urllib.request.Request(base + path, data=data, method=method, headers=hdr)
+            try:
+                with opener.open(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode())
+
+        # 内网管理员带 member_weights 新建池成功，manage_data 返回 member_weights 与 admins
+        code, body = call(lan_base, "POST", "/api/pools/save", admin_tok, {
+            "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
+            "members": ["alice", "bob"], "member_weights": {"alice": 3, "bob": 1}, "exclusive": True, "create": True,
+        })
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["pool"]["member_weights"], {"alice": 3})
+        code_o, opts = call(lan_base, "GET", "/api/pools/options", admin_tok)
+        self.assertEqual(code_o, 200)
+        self.assertEqual(opts["pools"][0]["member_weights"], {"alice": 3})
+        self.assertEqual([a["name"] for a in opts["admins"]], ["boss"])
+        # 普通用户 POST /api/pools/save 返回 403，公网管理员返回 404，非法类型返回 400
+        c_u, _ = call(lan_base, "POST", "/api/pools/save", user_tok, {
+            "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": {"alice": 5}, "create": False,
+        })
+        self.assertEqual(c_u, 403)
+        c_p, _ = call(pub_base, "POST", "/api/pools/save", admin_tok, {
+            "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": {"alice": 5}, "create": False,
+        })
+        self.assertEqual(c_p, 404)
+        c_bad, _ = call(lan_base, "POST", "/api/pools/save", admin_tok, {
+            "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": [1, 2], "create": False,
+        })
+        self.assertEqual(c_bad, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

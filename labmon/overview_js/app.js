@@ -170,6 +170,10 @@ document.addEventListener("focusout", e => {
     const pid = e.target.dataset.win, val = e.target.value;
     setTimeout(() => { if (WED?.pid === pid) schedWCommit(pid, val); }, 0);
   }
+  if (e.target?.dataset?.plwin && PM?.form?.editW?.user === e.target.dataset.plwin) {
+    const u = e.target.dataset.plwin, val = e.target.value;
+    setTimeout(() => { if (PM?.form?.editW?.user === u) poolWCommit(u, val); }, 0);
+  }
   setTimeout(() => { if (PENDING && !selecting()) render(false); });
 });
 document.addEventListener("change", e => {               // 批量续租的勾选、弹窗里的「可以中断」与借用表单、向导里的勾选与镜像、共享盘目录归属、保活守护的开关
@@ -222,6 +226,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.sesstime) sessInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;
+  if (e.target.dataset?.plwin && PM?.form?.editW?.user === e.target.dataset.plwin) PM.form.editW.val = e.target.value;
 });
 
 // 悬停提示的外壳在 common.js（tipBind）；这里只管小曲线的十字线（XH：正画着十字线的组）与嵌着的项目页
@@ -261,6 +266,10 @@ document.addEventListener("keydown", e => {
   if (e.target.dataset?.win) {
     if (e.key === "Enter") { e.preventDefault(); return schedWCommit(e.target.dataset.win, e.target.value); }
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return schedWCancel(); }
+  }
+  if (e.target.dataset?.plwin) {
+    if (e.key === "Enter") { e.preventDefault(); return poolWCommit(e.target.dataset.plwin, e.target.value); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return poolWCancel(); }
   }
   if (e.key === "Enter" && e.target.id === "fcapin" && FCAP) { e.preventDefault(); return fopAct("go"); }
   if (e.key === "Enter" && !e.isComposing && (e.target.id === "gdidle" || e.target.id === "gdwatch")) { e.preventDefault(); return gdSave(); }

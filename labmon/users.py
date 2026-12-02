@@ -1907,10 +1907,19 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     sv = snap.get("server")
     out["server"] = {"role": sv.get("role"), "say": STANDBY_SAY if sv.get("role") == "standby" else ""} if isinstance(sv, dict) else None
     sc = snap.get("sched")
-    if isinstance(sc, dict):                          # 调度卡仅留本人项目（#441），附纯匿名全站活跃人数 people_n 供计算应得份额
+    if isinstance(sc, dict):                          # 调度卡仅留本人项目（#441/#455），附纯匿名全站活跃人数 people_n 与总权重分母 people_w 供计算应得份额
         all_ps = [p for p in (sc.get("projects") or []) if isinstance(p, dict)]
-        people_n = len({p.get("pk") for p in all_ps if (p.get("use") or 0) > 0.005 or p.get("cards") or p.get("queued") or p.get("waiting")})
-        out["sched"] = {**sc, "projects": [p for p in all_ps if p.get("id") in acc.projects], "people_n": people_n}
+        act_pw: dict = {}
+        for p in all_ps:
+            if (p.get("use") or 0) > 0.005 or p.get("cards") or p.get("queued") or p.get("waiting"):
+                pk = p.get("pk")
+                if pk not in act_pw:
+                    v = p.get("pw", 1)
+                    act_pw[pk] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 1.0
+        people_n = len(act_pw)
+        has_pw = any(abs(v - 1.0) >= 1e-6 for v in act_pw.values())
+        extra_sc = {"people_w": round(sum(act_pw.values()), 3)} if has_pw else {}
+        out["sched"] = {**sc, "projects": [p for p in all_ps if p.get("id") in acc.projects], "people_n": people_n, **extra_sc}
     dk = snap.get("disk")
     out["disk"] = DK.person_storage(person, snap)
     if isinstance(out["disk"], dict) and isinstance(dk, dict):

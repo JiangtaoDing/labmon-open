@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import math
 import os
 import re
 import shlex
@@ -240,15 +241,62 @@ def share_key(person: str) -> str:
     return hashlib.sha256(person.encode()).hexdigest()[:12]
 
 
+def account_person(account: str | None, cfg: dict | None = None, *,
+                   names: dict | None = None, users_map: dict | None = None) -> str:
+    """账号名 → 公平份额归属人员名（project_people 与 pool_person_weights 共用唯一实现，#23/#455）：
+    - account 为 None（无主项目）归 legacy_person(cfg) or ADMIN_PERSON；
+    - 否则按账号库原名查 people_of：已绑定取人员名，未绑定按账号自己算一人（「账号 <原账号名>」）。"""
+    from .users import _key, _read, people_of              # 与 users 互相用到，放在函数里 import
+    if not account:
+        return legacy_person(cfg) or ADMIN_PERSON
+    um = _read().get("users") if users_map is None else users_map
+    k = _key(um or {}, account) or account
+    nmap = people_of(um) if names is None else names
+    return nmap.get(k, (None, None))[0] or f"账号 {k}"
+
+
 def project_people(pids, cfg: dict | None = None) -> dict[str, str]:
     """各项目算在谁名下（按人的公平份额，#23；同一人的几个项目合起来算一份）：项目主人（users.owner_of）绑着的组内人员（users.people_of）；
     没关联人员的账号按账号自己算一人（「账号 名字」）；没有主人的（归管理员，#167 之前的项目、主人账号已删的）取 legacy_person，再没有就是 ADMIN_PERSON。"""
-    from .users import owner_of, people_of                 # 与 users 互相用到，放在函数里 import
+    from .users import _read, owner_of, people_of          # 与 users 互相用到，放在函数里 import
     cfg = conf() if cfg is None else cfg
     owners = {p: owner_of(p) for p in pids}
-    names = people_of() if any(owners.values()) else {}
-    admin = legacy_person(cfg) or ADMIN_PERSON
-    return {p: (names.get(a, (None, None))[0] or f"账号 {a}") if a else admin for p, a in owners.items()}
+    um = _read().get("users") if any(owners.values()) else {}
+    names = people_of(um) if um else {}
+    return {p: account_person(a, cfg, names=names, users_map=um) for p, a in owners.items()}
+
+
+def pool_person_weights(member_weights: dict | None, cfg: dict | None = None, *,
+                        users_map: dict | None = None, names: dict | None = None) -> dict[str, int | float]:
+    """算力池 member_weights（{账号名: 权重}）→ sched.json/fair_key 的 person_weight（{share_key: 权重}）唯一实现（#455）：
+    - 复用 account_person + share_key，确保键与 sched.json 的 owner 100% 一致；
+    - 忽略无效或等于 1 的默认项；
+    - 单管理员账号未绑定 fleet_person 且显式配置了权重时，若无其他账号占用管理员默认归属（legacy_person / ADMIN_PERSON），
+      一并映射该默认归属的 share_key，使无 meta.owner 的历史管理员项目同样生效。"""
+    if not isinstance(member_weights, dict) or not member_weights:
+        return {}
+    from .users import _key, _read, people_of
+    um = (_read().get("users") or {}) if users_map is None else users_map
+    nmap = people_of(um) if names is None else names
+    admins = [k for k, u in um.items() if u.get("role") == "admin"]
+    admin_p = legacy_person(cfg) or ADMIN_PERSON
+    bound_people = {p for p, _ in nmap.values() if p}
+    out: dict[str, int | float] = {}
+    for acct, w in member_weights.items():
+        if not isinstance(w, (int, float)) or isinstance(w, bool) or not math.isfinite(w) or w <= 0 or w > 1000:
+            continue
+        fw = float(w)
+        if abs(fw - 1.0) < 1e-9:
+            continue
+        nv = int(round(fw)) if abs(fw - round(fw)) < 1e-9 else round(fw, 3)
+        k = _key(um, str(acct)) or str(acct).strip()
+        if not k:
+            continue
+        person = account_person(k, cfg, names=nmap, users_map=um)
+        out[share_key(person)] = nv
+        if len(admins) == 1 and k == admins[0] and person != admin_p and admin_p not in bound_people:
+            out.setdefault(share_key(admin_p), nv)
+    return out
 
 
 # ---------- 探测 ----------

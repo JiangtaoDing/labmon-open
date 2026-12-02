@@ -444,7 +444,13 @@ def overview() -> dict:
             "hostcheck": hostcheck(), "server": {"role": "primary", "id": "dashboard-host-a1b2c3", "since": NOW - 86400, "holder": None, "renew": None,
                                                  "until": None, "bad": None, "home": None, "say": ""},
             "pool": {"pools": [{"id": "shared", "host_id": "pool", "label": "共有算力池", "exclusive": False,
-                                "members": ["amy", "bob"], "online": 1, "total": 1, "gpus": 2, "free_gpus": 1,
+                                "members": ["amy", "bob"],
+                                "member_weights": {"amy": 2},
+                                "shares": [
+                                    {"user": "amy", "name": "OWNER", "weight": 2, "pct": 66.7, "admin": False},
+                                    {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 33.3, "admin": False},
+                                ],
+                                "online": 1, "total": 1, "gpus": 2, "free_gpus": 1,
                                 "running": 3, "queued": 5, "pending": 1, "placed": 1,
                                 "hosts": [{"id": "srv-a", "label": a["label"], "online": True, "returned": False,
                                            "drain": False, "deadline": False, "gpus": 2, "free_gpus": 1,
@@ -547,7 +553,12 @@ def overview_evil() -> dict:
     d["rebalance"]["proj-a"]["text"] = "挪" + BAD
     d["rebalance"]["proj-b"]["why"] = ["因" + BAD]
     d["sched"]["use_sum"] += 1.0
-    d["sched"]["projects"].append({"id": "evil", "person": "人" + BAD, "pk": "e" + BAD, "puse": 1.0, "w": 2, "use": 1.0, "cards": 0, "queued": 1, "waiting": 1, "wait_avg": None, "wait_n": 0, "focus": {"until": None, "hosts": None}, "paused": {"until": None, "hosts": None, "by": "人" + BAD}})
+    d["sched"]["projects"].append({"id": "evil", "person": "人" + BAD, "pk": "e" + BAD, "puse": 1.0, "pw": 2, "w": 2, "use": 1.0, "cards": 0, "queued": 1, "waiting": 1, "wait_avg": None, "wait_n": 0, "focus": {"until": None, "hosts": None}, "paused": {"until": None, "hosts": None, "by": "人" + BAD}})
+    if isinstance(d.get("pool"), dict) and d["pool"].get("pools"):
+        d["pool"]["pools"][0]["shares"] = [
+            {"user": "u" + BAD, "name": "人" + BAD, "weight": 2, "pct": 66.7, "admin": False},
+            {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 33.3, "admin": False},
+        ]
     F = d["fleet"]
     F["servers"][1].update(holder="人" + BAD, job="作业" + BAD)
     F["servers"][1]["sample"]["work"][0].update(label="负载" + BAD, names=["名" + BAD], cwd="/d/" + BAD, chain=["链" + BAD])

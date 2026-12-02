@@ -69,6 +69,46 @@ class AdmitTest(UnitBase):
         self.assertEqual([(r["key"], pos["puse"]) for r, _, pos in out], [("z1", 0.5), ("a1", 2.0)])
         self.assertEqual(self.m.fair_key(self.rq("z1", "z", 1), set(), pol, {"a": 1.0, "y": 0.25, "z": 0.5})[0], 0.75)
 
+    def test_fair_key_person_weights_and_simulate(self):
+        """#455：fair_key 第一项按 person_use / pw 排序，真放行 admit 与推演 simulate 共用唯一实现，无 pw 时 100% 退化均分。"""
+        pol = dict(self.m.POLICY, own={"a": "k_amy", "b": "k_amy", "c": "k_bob"}, pw={"k_amy": 2.0})
+        order = []
+        place = lambda r: order.append(r["key"]) and None
+        reqs = [self.rq("a1", "a", 100), self.rq("b1", "b", 50), self.rq("c1", "c", 10)]
+        # amy 合计 3.0 卡·时，权重 2 → 3.0/2 = 1.5；bob 2.0 卡·时，默认权重 1 → 2.0/1 = 2.0；amy 先放！
+        use = {"a": 2.0, "b": 1.0, "c": 2.0}
+        self.m.admit(reqs, set(), pol, use, self.NOW, place)
+        self.assertEqual(order, ["b1", "a1", "c1"])
+        # 权重恢复为空（默认 1.0）时，bob 2.0 < amy 3.0，bob 先放
+        order.clear()
+        self.m.admit(reqs, set(), dict(pol, pw={}), use, self.NOW, place)
+        self.assertEqual(order, ["c1", "b1", "a1"])
+        # focus 仍只在同人项目内排前，不越过加权后更低的人
+        order.clear()
+        self.m.admit(reqs, {"c"}, pol, use, self.NOW, place)
+        self.assertEqual(order, ["b1", "a1", "c1"])
+        # 排位 pos：非 1 人员权重附 pw 且 puse 反映加权有效用量（1.5），默认权重不附 pw
+        out = self.m.admit([self.rq("a1", "a", 100), self.rq("c1", "c", 10)], set(), pol, use, self.NOW, lambda r: ("显存不够", True))
+        self.assertEqual([r["key"] for r, _, _ in out], ["a1", "c1"])
+        self.assertEqual((out[0][2]["puse"], out[0][2].get("pw")), (1.5, 2.0))
+        self.assertEqual((out[1][2]["puse"], "pw" in out[1][2]), (2.0, False))
+        # 非法 pw（0 / 负 / NaN / bool）安全回退 1.0 不除零
+        bad_pol = dict(pol, pw={"k_amy": 0, "k_bob": -2})
+        self.assertAlmostEqual(self.m.fair_key(self.rq("a1", "a", 100), set(), bad_pol, use)[0], 3.0)
+        self.assertAlmostEqual(self.m.fair_key(self.rq("c1", "c", 10), set(), bad_pol, use)[0], 2.0)
+        # 推演 simulate 走同一份 fair_key + pol["pw"]：单卡只能先放一个，amy(3.0/2=1.5) 先于 bob(2.0/1=2.0)
+        snap = {"cards": [{"i": 0, "uuid": "GPU-0", "total": 40000.0, "free": 40000.0, "keep": 0.0, "other": 0.0, "ka": False}],
+                "room": None, "margin": 8.0, "limit": None, "cpu_cap": None, "cpu_room": None,
+                "jobs": [], "ext": [], "gp": [], "cpu": 0.0, "holds": {}, "tags": {}, "owner": set(),
+                "who": "对方", "kept": False, "cut": None, "brief": True}
+        mkq = lambda k, p, n: {"key": k, "lane": k, "kind": "queue", "project": p, "allowed": None, "par": 1, "since": self.NOW - 60,
+                               "jobs": [{"key": k, "lane": k, "project": p, "name": n, "ngpu": 1, "vram": 30.0,
+                               "ram": 1.0, "cpus": 1, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值", "excl": None, "tag": None,
+                               "hold": False, "allowed": None, "dur": 30.0, "cut": 36.0, "cards": 1.0, "charge": 0.5, "since": self.NOW - 60}]}
+        sim_out, _ = self.m.simulate(self.NOW, snap, [mkq("qa", "a", "ja"), mkq("qc", "c", "jc")], set(), pol=pol, use=use)
+        starts = {j["name"]: j["t0"] for j in sim_out}
+        self.assertLess(starts["ja"], starts["jc"])
+
     def test_barrier_backfill_and_pos(self):
         cap, shadows = self.m.POLICY["cap"], []
         place = lambda r: ("显存不够", True) if r["key"] == "big" else None
@@ -138,6 +178,35 @@ class ShareTest(UnitBase):
         self.assertEqual(self.w.peers(now), [("x", 1.0, now - 3600, now + 3600)])
         w("o2", [["z", 2.0, now, now + 60]], reread=False)
         self.assertEqual(len(self.w.peers(now + 10)), 1)                                   # PEER_EVERY 内不重读
+
+    def test_cross_host_person_weights(self):
+        """#455 多主机用例（tests/fixtures.Hosts）：共享 HOME 两台主机经 peers 合并用量后，按 sched.json 下发的 person_weight 公平排序。"""
+        now = time.time()
+        # 另一台池主机 peer1 上正在跑 amy 的项目 pa（3 张卡跑 1 小时 → 约 3.0 卡·时）和 bob 的项目 pb（2 张卡跑 1 小时 → 约 2.0 卡·时）
+        self.hosts.status("peer1", age=0, reread=True, share={
+            "run": [["pa", 3.0, now - 1800, now + 1800], ["pb", 2.0, now - 1800, now + 1800]],
+        })
+        # 本机收到看板下发的 sched.json：owner + person_weight（amy 权重 2，bob 缺省 1）
+        Path(self.w.p.sched).write_text(json.dumps({
+            "owner": {"pa": "pk_amy", "pb": "pk_bob"},
+            "person_weight": {"pk_amy": 2, "pk_one": 1, "pk_bad": -3},
+        }))
+        pol = self.w.policy()
+        self.assertEqual(pol["pw"], {"pk_amy": 2.0})
+        use = self.w.share(now, pol)
+        self.assertGreater(use["pa"], use["pb"])
+        ka = self.m.fair_key({"project": "pa", "since": now - 10}, set(), pol, use)
+        kb = self.m.fair_key({"project": "pb", "since": now - 10}, set(), pol, use)
+        # 跨主机合计 pa 约 3.0 / 2 = 1.5 < pb 约 2.0 / 1 = 2.0 → amy 在本机优先放行
+        self.assertLess(ka[0], kb[0])
+        # 清空 person_weight 后立即恢复按人均分（pb 2.0 < pa 3.0）
+        Path(self.w.p.sched).write_text(json.dumps({"owner": {"pa": "pk_amy", "pb": "pk_bob"}}))
+        pol_eq = self.w.policy()
+        self.assertEqual(pol_eq["pw"], {})
+        self.assertGreater(
+            self.m.fair_key({"project": "pa", "since": now - 10}, set(), pol_eq, use)[0],
+            self.m.fair_key({"project": "pb", "since": now - 10}, set(), pol_eq, use)[0],
+        )
         self.assertEqual(len(self.w.peers(now + self.m.PEER_EVERY)), 2)
 
     def test_run_end_uses_dashboard_eta(self):

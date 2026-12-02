@@ -486,6 +486,37 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .pl-ops { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
 .pl-m { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .pl-t { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+/* 算力池多用户调度权重可视化（#455）：分段份额条 + 抽屉成员逐行调节 */
+.pw-box { margin: 2px 0 10px; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--bg) 42%, var(--card)); border: 1px solid var(--line); }
+.pw-box.compact { margin: 0 0 10px; padding: 7px 10px; }
+.pw-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 6px; font-size: 12px; }
+.pw-hd b { font-weight: 600; color: var(--fg); }
+.bar.pool-wbar { height: 14px; border-radius: 7px; background: var(--soft); }
+.bar.pool-wbar.compact { height: 10px; border-radius: 5px; }
+.bar.pool-wbar .bar-fill > i { font-style: normal; transition: width .16s ease; }
+.bar.pool-wbar .bar-fill > i + i { box-shadow: inset 1px 0 0 color-mix(in srgb, var(--card) 72%, transparent); }
+.bar.pool-wbar .bar-fill > i > span { line-height: 14px; font-size: 10.5px; font-weight: 600; padding: 0 5px; }
+.pw-leg { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 6px; font-size: 11.5px; color: var(--muted); }
+.pw-leg > span { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; }
+.pw-leg b { color: var(--fg); font-weight: 600; }
+.pw-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.pw-row { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); }
+.pw-top { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.pw-who { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 120px; }
+.pw-nm { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pw-share { font-size: 12px; font-weight: 600; color: var(--fg); white-space: nowrap; padding: 1px 7px; border-radius: 10px; background: var(--soft); }
+.pw-ctrl { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+.pw-cap { flex: none; }
+.pw-rng { flex: 1 1 110px; min-width: 84px; height: 22px; accent-color: var(--accent); cursor: pointer; margin: 0; }
+.pw-qks { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.pw-qk { border: 1px solid var(--line); background: var(--card); color: var(--muted); font: inherit; font-size: 11.5px; line-height: 18px;
+         padding: 1px 7px; border-radius: 10px; cursor: pointer; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pw-qk.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--card)); color: var(--accent); font-weight: 600; }
+.pw-qk:disabled { opacity: .5; cursor: default; }
+.pw-adms { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+@media (hover: hover) and (pointer: fine) {
+  .pw-qk:hover:not(:disabled):not(.on) { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--fg); }
+}
 /* 算力池页可视化改版（#437）：全池 GPU 水位条 + 主机实体卡槽矩阵 + 紧凑待放流 + 池外候选轻量条 */
 .pool-wb { margin: 2px 0 12px; }
 .bar.big.pool-bar { height: 20px; border-radius: 6px; background: color-mix(in srgb, var(--ok) 14%, var(--soft)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 26%, transparent); }

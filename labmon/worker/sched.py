@@ -642,28 +642,41 @@ def _place(x, S, t, pre=None):
                    owner="；对方在用卡 %s（超出预留或刚回落，%d 分钟内不放）" % (owner, _C.GUEST_QUIET_S / 60) if owner else "", note=ext_s), True
 
 
+def _person_weight(pol, pk):
+    """取人员键 pk 的调度权重（pol["pw"] 没写或非法时缺省 1.0，Python 3.8 兼容）。"""
+    if pk is None:
+        return 1.0
+    v = (pol.get("pw") or {}).get(pk, 1.0)
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+        return float(v)
+    return 1.0
+
+
 def fair_key(r, focus, pol, use, tot=None):
-    """放行的先后（admit 逐个比；真放行与推演同一份，#23）：
-    (这人的用量, 项目不在 focus 里, 项目的用量 ÷ 权重, 开始等的时刻)，小的先。
-    - 这人的用量：pol["own"] 里同一个人员键的各项目的 use（衰减后的卡·时）之和。所以先比人，一人一份。看板给它上的每个项目都写人员键；
-      没写的（看板上没有的项目、旧看板没写 owner）合起来算一份；
+    """放行的先后（admit 逐个比；真放行、推演、算力池挑机与全局均衡共用这一份，#23/#455）：
+    (这人的用量 ÷ 人员权重, 项目不在 focus 里, 项目的用量 ÷ 项目权重, 开始等的时刻)，小的先。
+    - 这人的用量：pol["own"] 里同一个人员键的各项目的 use（衰减后的卡·时）之和。先比人：
+      未配人员权重（pol["pw"] 缺省 1.0）时一人一份均分；算力池配了 member_weights 时按 mine / pw 竞争；
+      看板给它上的每个项目都写人员键，没写的（看板上没有的项目、旧看板没写 owner）合起来算一份（权重 1.0）；
     - 同一人的项目之间：focus 的先（维护者 2026-11-17 定：优先只在同一人的项目之间排前，不越过别人），再比用量 ÷ 权重（pol["w"] 里没写的为 1）；
     - 项目内先来先跑。所有项目属于同一人（或都没写人员键）时第一项都相同，顺序与按项目比时（#23 之前）一样。
     tot：person_use(pol, use) 先算好的（admit 一次挑选里各请求共用），不给时现算。"""
     p = r["project"]
-    mine = (person_use(pol, use) if tot is None else tot).get((pol.get("own") or {}).get(p), 0.0)
-    return (mine, p not in focus, use.get(p, 0.0) / (pol["w"].get(p) or 1.0), r["since"])
+    pk = (pol.get("own") or {}).get(p)
+    mine = (person_use(pol, use) if tot is None else tot).get(pk, 0.0)
+    pw = _person_weight(pol, pk)
+    return (mine / pw, p not in focus, use.get(p, 0.0) / (pol["w"].get(p) or 1.0), r["since"])
 
 
 def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None):
-    """一轮放行的规则（tick 真放行与 simulate 推演共用，规则只在这一处）。每次取排在最前的一个（fair_key）：先比人（同一人的几个项目的用量合起来）；
+    """一轮放行的规则（tick 真放行与 simulate 推演共用，规则只在这一处）。每次取排在最前的一个（fair_key）：先比人（同一人的几个项目的用量合起来 ÷ 人员权重）；
     同一人的项目之间 focus 的先，再比衰减后的 GPU 用量 ÷ 权重（use，卡·时；pol["w"] 里没写的为 1），小的先，放行一个就记上它预计的卡·时（r["charge"]），
     成组成员留下资源（place 的原因代码 gang_hold，记在 r["code"]）同样记上：留着就占着，后面的按记上之后的排；
     项目内先来先跑。独占任务不另排前面，轮到它时才留卡（place 里）。等得久不另排前面（否则单卡跑长任务时轮到的总是等了一整个任务的那个，
     权重不起作用），只防被越过：place(r) 放行返回 None，否则返回 (原因, 是否卡在资源上)；按这个顺序第一个卡在资源上又等满 pol["cap"] 的
     成为屏障，shadow(r) 给它预计最早能放行的时刻，排在它后面的（占位任务除外）只有预计在那之前跑完的才放（回填，fits_before），其余让位。
     before(r, left) 可选：在调用 place(r) 前传入当前剩余待评估请求列表 left（供真放行与推演统一计算动态 GPU 核预留）。
-    返回没放行的 [(请求, 原因, 排位)]：排位 {n 在没放行的里排第几, puse 轮到它时这人（项目主人）的用量, focus, ratio 轮到它时项目的 用量÷权重, barrier 是屏障,
+    返回没放行的 [(请求, 原因, 排位)]：排位 {n 在没放行的里排第几, puse 轮到它时这人的有效用量（用量 ÷ 人员权重）, pw 人员权重（仅非 1 时附带）, focus, ratio 轮到它时项目的 用量÷权重, barrier 是屏障,
     behind 被哪个屏障挡着 [项目, 任务]}，看板的等待表据此逐条解释。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
     while left:
@@ -671,7 +684,11 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None)
         key = lambda r: fair_key(r, focus, pol, use, tot)
         r = left.pop(min(range(len(left)), key=lambda i: key(left[i])))
         k = key(r)
+        pk = (pol.get("own") or {}).get(r["project"])
+        pw = _person_weight(pol, pk)
         pos = {"n": len(out) + 1, "puse": round(k[0], 3), "focus": not k[1], "ratio": round(k[2], 3)}
+        if abs(pw - 1.0) >= 1e-9:
+            pos["pw"] = round(pw, 3)
         if barrier and not (r["kind"] == "queue" and _C.is_hold(r["name"])):
             if until is False:
                 until = shadow(barrier)            # 后面有请求才推（推演里只排屏障一个时不再往下推）
@@ -1566,8 +1583,9 @@ class SchedMixin:
     # ---- 调度设置与公平份额 ----
     def policy(self):
         """调度设置：看板写来的 sched.json（用户级主机清单的 [sched]），没写的用缺省（POLICY）。返回 {cap 秒, hl 秒, w {项目: 权重}, own {项目: 人员键},
-        standalone, disk_warn_gb, disk_stop_gb, disk_quota_gb}。
-        own 是看板按项目主人写的（owner，#23；人员名的短哈希，不是名字）：同一个键的几个项目在 fair_key 里合起来算一份。"""
+        pw {人员键: 权重}, standalone, disk_warn_gb, disk_stop_gb, disk_quota_gb}。
+        own 是看板按项目主人写的（owner，#23；人员名的短哈希，不是名字）：同一个键的几个项目在 fair_key 里合起来算一份；
+        pw 是算力池按成员配置的权重映射（person_weight，#455；键同 own 的短哈希，未写为 1.0）。"""
         try:
             d = json.loads(_C.read(self.p.sched, "{}") or "{}")
         except ValueError:
@@ -1576,6 +1594,13 @@ class SchedMixin:
             self._sched_standalone = bool(d.get("standalone"))
         st = self.is_standalone()
         own = d.get("owner") if isinstance(d.get("owner"), dict) else {}
+        pw_raw = d.get("person_weight") if isinstance(d.get("person_weight"), dict) else {}
+        pw = {}
+        for k, v in pw_raw.items():
+            if k and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 < v <= 1000:
+                fv = float(v)
+                if abs(fv - 1.0) >= 1e-9:
+                    pw[str(k)] = fv
         def _opt_num(k, default=None):
             v = d.get(k)
             if v is None:
@@ -1587,7 +1612,8 @@ class SchedMixin:
         out = {"cap": float(d["wait_cap_min"]) * 60 if d.get("wait_cap_min") else _C.POLICY["cap"],
                "hl": float(d["half_life_h"]) * 3600 if d.get("half_life_h") else _C.POLICY["hl"],
                "w": {str(k): float(v) for k, v in (d.get("weight") or {}).items()},
-               "own": {str(k): str(v) for k, v in own.items() if v}}
+               "own": {str(k): str(v) for k, v in own.items() if v},
+               "pw": pw}
         if "allowed_projects" in d:
             ap = d.get("allowed_projects")
             out["allowed_projects"] = [str(x) for x in ap] if isinstance(ap, list) else None

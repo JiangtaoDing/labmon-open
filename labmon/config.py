@@ -764,10 +764,35 @@ def _find_pool_block(lines: list[str], pid: str) -> list[tuple[int, int, str | N
             or _blocks(lines, f"[pools.'{pid}']"))
 
 
+def _strip_pool_subtable(block: list[str], pid: str, sub: str) -> list[str]:
+    """移除 [pools.<pid>] 块体内的 [pools.<pid>.<sub>] 子表（兼容引号写法），避免与顶层内联表冲突。"""
+    heads = {
+        f"[pools.{pid}.{sub}]",
+        f'[pools."{pid}".{sub}]',
+        f"[pools.'{pid}'.{sub}]",
+        f'[pools.{pid}."{sub}"]',
+        f'[pools."{pid}"."{sub}"]',
+    }
+    out: list[str] = []
+    skip = False
+    for ln in block:
+        h = re.sub(r"\s*#.*$", "", ln.strip())
+        if h.startswith("["):
+            if h in heads:
+                skip = True
+                while out and not out[-1].strip():
+                    out.pop()
+                continue
+            skip = False
+        if not skip:
+            out.append(ln)
+    return out
+
+
 @_hosts_edit
 def remove_pool_member(name: str, by: str) -> list[str]:
-    """删除账号时同步移除主机清单 [pools.*].members 里显式列出的该账号（#212，users.remove 调）：
-    不触碰 "*" 通配项；无改动时不写文件。返回移除过该账号的共有池 id 列表。"""
+    """删除账号时同步移除主机清单 [pools.*].members 与 [pools.*].member_weights 里显式列出的该账号（#212/#455，users.remove 调）：
+    不触碰 "*" 通配项；无改动时不写文件。返回改动过的共有池 id 列表。"""
     p, low = hosts_file(), name.strip().lower()
     if not low or not p.exists():
         return []
@@ -775,27 +800,46 @@ def remove_pool_member(name: str, by: str) -> list[str]:
     if not isinstance(raw_pools, dict) or not raw_pools:
         return []
     lines = p.read_text().splitlines(keepends=True)
-    targets: list[tuple[int, int, str, list[str]]] = []
+    targets: list[tuple[int, int, str, dict]] = []
     for pid, cfg in raw_pools.items():
-        if not isinstance(cfg, dict) or not isinstance(cfg.get("members"), list):
+        if not isinstance(cfg, dict):
             continue
-        cur = [str(x) for x in cfg["members"]]
-        new = [x for x in cur if x.strip().lower() != low]
-        if len(new) == len(cur):
+        updates: dict = {}
+        if isinstance(cfg.get("members"), list):
+            cur = [str(x) for x in cfg["members"]]
+            new = [x for x in cur if x.strip().lower() != low]
+            if len(new) != len(cur):
+                updates["members"] = new
+        if isinstance(cfg.get("member_weights"), dict):
+            cur_mw = cfg["member_weights"]
+            if any(str(k).strip().lower() == low for k in cur_mw):
+                kept: dict[str, int | float] = {}
+                for k, v in cur_mw.items():
+                    kl = str(k).strip().lower()
+                    if kl == low:
+                        continue
+                    nv = _norm_weight_val(v, f"[pools.{pid}] 中 {k} 的权重")
+                    if nv is not None:
+                        kept[kl] = nv
+                updates["member_weights"] = kept or None
+        if not updates:
             continue
         bl = _find_pool_block(lines, str(pid))
         if not bl:
             continue
         s, end, _ = bl[0]
-        targets.append((s, end, str(pid), new))
+        targets.append((s, end, str(pid), updates))
     if not targets:
         return []
     rm: list[str] = []
-    for s, end, pid, new in sorted(targets, key=lambda x: -x[0]):
-        lines = lines[:s + 1] + _set_keys(lines[s + 1:end], {"members": new}) + lines[end:]
+    for s, end, pid, updates in sorted(targets, key=lambda x: -x[0]):
+        body = lines[s + 1:end]
+        if "member_weights" in updates:
+            body = _strip_pool_subtable(body, pid, "member_weights")
+        lines = lines[:s + 1] + _set_keys(body, updates, p) + lines[end:]
         rm.append(pid)
     rm.sort()
-    _write_checked(p, "".join(lines), f"{by} 删账号 {name} 时移除共有池成员：{'、'.join(rm)}")
+    _write_checked(p, "".join(lines), f"{by} 删账号 {name} 时移除共有池成员与权重：{'、'.join(rm)}")
     return rm
 
 
@@ -958,13 +1002,50 @@ def _sched_set(sec: str, project: str, val, why: str, ev: dict | None = None, al
     return main
 
 
+def _norm_weight_val(w, what: str = "权重") -> int | float | None:
+    """校验并规整调度权重（set_weight 与 check_member_weights 共用唯一实现，#455）：
+    允许 (0, 1000] 的有限正数；等于 1 返回 None（默认均分，省略落盘），其余整数去小数点、小数保留 3 位。"""
+    if w is None:
+        return None
+    if not (isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) and 0 < w <= 1000):
+        raise ConfigError(f"{what}要写 0 到 1000 之间的正数")
+    fw = float(w)
+    if abs(fw - 1.0) < 1e-9:
+        return None
+    return int(round(fw)) if abs(fw - round(fw)) < 1e-9 else round(fw, 3)
+
+
+def check_member_weights(raw, where: str) -> dict[str, int | float]:
+    """校验并归一化共有算力池的 member_weights = { user = weight }（pools 与 save_pool 共用唯一实现，#455）：
+    - None 返回 {}；否则须为映射，键为非空、非 "*" 的账号名（转小写，拒绝大小写重名）；
+    - 值经 _norm_weight_val 校验（0 < w <= 1000），等于 1 的默认项自动省略。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} 的 member_weights 要写成 {{ 账号名 = 正数权重 }} 映射")
+    out: dict[str, int | float] = {}
+    seen: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ConfigError(f"{where} 的 member_weights 账号名不能为空")
+        raw_k = k.strip()
+        low = raw_k.lower()
+        if low == "*":
+            raise ConfigError(f"{where} 的 member_weights 不能使用通配符 \"*\"")
+        if low in seen:
+            raise ConfigError(f"{where} 的 member_weights 账号名重复：{seen[low]} 与 {raw_k}")
+        seen[low] = raw_k
+        nv = _norm_weight_val(v, f"{where} 中 {raw_k} 的权重")
+        if nv is not None:
+            out[low] = nv
+    return out
+
+
 @_hosts_edit
 def set_weight(project: str, w: float | None) -> str:
     """页面上改项目的调度权重：只改 [sched.weight] 里这一行；w 为 None 或 1 删掉这一行（没写的就是 1）。
     改完看板下一轮采集写进各主机的 sched.json，worker 再下一轮生效。返回说明。"""
-    if w is not None and not (isinstance(w, (int, float)) and not isinstance(w, bool) and 0 < w <= 1000):
-        raise ConfigError("权重要写 0 到 1000 之间的正数")
-    w = None if w is None or w == 1 else int(w) if float(w).is_integer() else round(float(w), 3)
+    w = _norm_weight_val(w, "权重")
     msg = f"把 {project} 的调度权重改成 {w or 1}"
     if not _sched_set("weight", project, w, msg):
         return f"{project} 的权重本来就是 1"
@@ -1028,7 +1109,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix")
+POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove"})
 _UNSET = object()
 
@@ -1054,12 +1135,13 @@ def _last_pool_end(lines: list[str]) -> int:
 
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
-              exclusive: bool = True, user_root_prefix=_UNSET, create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
-    """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330，唯一落盘入口）：
+              exclusive: bool = True, user_root_prefix=_UNSET, member_weights=_UNSET,
+              create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
+    """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330/#455，唯一落盘入口）：
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
-    单机单池互斥、禁独立机/借用机/本机入池、可选 user_root_prefix 路径校验）并校验显式成员账号存在；
+    单机单池互斥、禁独立机/借用机/本机入池、可选 user_root_prefix 路径校验、可选 member_weights 校验与归一化）并校验显式成员账号存在；
     编辑已有池且仍有未完成清单时禁止切换到另一共享域。返回 {"pool", "changed", "msg"}。"""
-    from .users import account as _account
+    from .users import _read as _read_users, account as _account
     pid = str(pid or "").strip()
     if not POOL_ID_RE.fullmatch(pid):
         raise ConfigError("算力池 ID 不合法：须字母开头，仅含字母、数字、_ 或 -，最多 32 位")
@@ -1094,6 +1176,10 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
             norm_urp = user_root_prefix.strip() or None
         else:
             raise ConfigError("成员项目目录围栏 user_root_prefix 要是字符串")
+    users_map = _read_users().get("users") or {}
+    all_accts = {k.lower() for k in users_map}
+    admin_accts = {k.lower() for k, u in users_map.items() if u.get("role") == "admin"}
+    allowed_weight_users = all_accts if norm_members == ["*"] else (set(norm_members) | admin_accts)
     p = hosts_file()
     raw = _read_toml(p) if p.exists() else {}
     raw_pools = raw.get("pools")
@@ -1104,6 +1190,17 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         raise ConfigError(f"算力池 {pid} 已存在")
     if not create and pid not in existing:
         raise ConfigError(f"找不到算力池 {pid}")
+    norm_mw = _UNSET
+    if member_weights is not _UNSET:
+        checked_mw = check_member_weights(member_weights, f"算力池 {pid}")
+        norm_mw = {k: v for k, v in checked_mw.items() if k in allowed_weight_users} or None
+    elif not create:
+        prev_mw_raw = (existing.get(pid) or {}).get("member_weights")
+        if isinstance(prev_mw_raw, dict) and prev_mw_raw:
+            prev_checked = check_member_weights(prev_mw_raw, f"算力池 {pid}")
+            pruned = {k: v for k, v in prev_checked.items() if k in allowed_weight_users}
+            if pruned != prev_checked:
+                norm_mw = pruned or None
     raw_hosts = raw.get("hosts") or []
     prev_hosts = set((existing.get(pid) or {}).get("hosts") or []) if not create else set()
     returned_ids = {str(h["id"]) for h in raw_hosts if isinstance(h, dict) and h.get("id") and h.get("returned")}
@@ -1114,14 +1211,16 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     lines = old_text.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
-    kv = {"label": label, "hosts": norm_hosts, "members": norm_members, "exclusive": exclusive}
+    kv: dict = {"label": label, "hosts": norm_hosts, "members": norm_members, "exclusive": exclusive}
     if norm_urp is not _UNSET:
         kv["user_root_prefix"] = norm_urp
+    if norm_mw is not _UNSET:
+        kv["member_weights"] = norm_mw
     if create:
         if any(re.match(r"\s*%s\s*=" % re.escape(pid), l) for s, end, _ in _blocks(lines, "[pools]") for l in lines[s + 1:end]):
             raise ConfigError(f"{p} 里 [pools] 已含 {pid} 内联定义，请先清理或改写成 [pools.{pid}] 段")
         at = _last_pool_end(lines)
-        block = [f"[pools.{pid}]\n"] + [f"{k} = {_toml_val(v)}\n" for k, v in kv.items() if v is not None]
+        block = [f"[pools.{pid}]\n"] + [f"{k} = {_toml_val(v)}\n" for k, v in kv.items() if _toml_val(v) is not None]
         before = ["\n"] if at > 0 and lines[at - 1].strip() else []
         after = ["\n"] if at < len(lines) and lines[at].strip() else []
         new_lines = lines[:at] + before + block + after + lines[at:]
@@ -1130,7 +1229,10 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         if not bl:
             raise ConfigError(f"{p} 里的算力池 {pid} 写成了内联表，请改写成 [pools.{pid}] 段后再在页面上编辑")
         s, end, _ = bl[0]
-        new_lines = lines[:s + 1] + _set_keys(lines[s + 1:end], kv, p) + lines[end:]
+        body = lines[s + 1:end]
+        if norm_mw is not _UNSET:
+            body = _strip_pool_subtable(body, pid, "member_weights")
+        new_lines = lines[:s + 1] + _set_keys(body, kv, p) + lines[end:]
     new_text = "".join(new_lines)
     parsed = _check_pools_toml(new_text)
     saved = pools(parsed)[pid]
@@ -1156,7 +1258,9 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     action = "新建" if create else "修改"
     mode_txt = "独占" if exclusive else "开放"
     mem_txt = "全部用户" if norm_members == ["*"] else ("、".join(norm_members) if norm_members else "仅管理员")
-    why = f"{by} {action}了共有算力池「{saved['label']}」（{saved['host_id']}，{mode_txt}，主机：{'、'.join(norm_hosts)}，成员：{mem_txt}）"
+    mw_saved = saved.get("member_weights") or {}
+    mw_txt = f"，权重：{'、'.join(f'{k}×{v:g}' for k, v in sorted(mw_saved.items()))}" if mw_saved else ""
+    why = f"{by} {action}了共有算力池「{saved['label']}」（{saved['host_id']}，{mode_txt}，主机：{'、'.join(norm_hosts)}，成员：{mem_txt}{mw_txt}）"
     _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
     removed_hosts = [h for h in (existing.get(pid) or {}).get("hosts", []) if h not in norm_hosts] if not create else []
     extra = f"；移出主机 {'、'.join(removed_hosts)} 上待跑的本池清单将在下一轮自动撤离（不中断在跑任务）" if removed_hosts else ""
@@ -1299,6 +1403,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             raise ConfigError(f"{hf} 的 [pools.{pid}] label 要写非空字符串")
         label = lbl.strip() if isinstance(lbl, str) else (POOL_LABEL if pid == POOL else pid)
         urp = check_user_root_prefix(sec.get("user_root_prefix"), f"{hf} 的 [pools.{pid}]", allow_tilde=False)
+        mw = check_member_weights(sec.get("member_weights"), f"{hf} 的 [pools.{pid}]")
         out[pid] = {
             "id": pid,
             "host_id": pool_host_id(pid),
@@ -1306,6 +1411,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             "hosts": hids,
             "active_hosts": active_hids,
             "members": members,
+            "member_weights": mw,
             "exclusive": excl,
             "worker_home": wh,
             "user_root_prefix": urp,
@@ -1688,10 +1794,24 @@ def remove_host(hid: str, why: str) -> Path:
 TOML_DT = r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})?"   # 原生日期时间（日期与时刻之间可以是空格）
 
 
+def _toml_key(k: str) -> str:
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k, ensure_ascii=False)
+
+
 def _toml_val(v) -> str | None:
-    """一个值写成 TOML（_set_keys 与 _append_blocks 共用）：布尔、数、单行数组；字符串按 JSON 转义写成基本字符串；None 为 None。"""
-    return None if v is None else str(v).lower() if isinstance(v, bool) else str(v) if isinstance(v, (int, float)) else \
-        "[" + ", ".join(json.dumps(x, ensure_ascii=False) for x in v) + "]" if isinstance(v, list) else json.dumps(str(v), ensure_ascii=False)
+    """一个值写成 TOML（_set_keys 与 _append_blocks 共用）：布尔、数、单行数组、单行扁平内联表（空 dict 为 None）；字符串按 JSON 转义写成基本字符串；None 为 None。"""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return str(v).lower()
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(json.dumps(x, ensure_ascii=False) for x in v) + "]"
+    if isinstance(v, dict):
+        items = [f"{_toml_key(str(k))} = {_toml_val(val)}" for k, val in sorted(v.items()) if _toml_val(val) is not None]
+        return "{ " + ", ".join(items) + " }" if items else None
+    return json.dumps(str(v), ensure_ascii=False)
 
 
 def _set_keys(block: list[str], keys: dict, path: Path | None = None) -> list[str]:
@@ -1707,12 +1827,17 @@ def _set_keys(block: list[str], keys: dict, path: Path | None = None) -> list[st
                 at = next((n for n, l in enumerate(head) if re.match(r"\s*id\s*=", l)), -1) + 1
                 head.insert(at, f"{k} = {val}\n")
         elif val is None:
+            if re.match(r"\s*%s\s*=\s*(\{[^}]*$|\[[^\]]*$)" % re.escape(k), head[i]):
+                raise ConfigError(f"{path or hosts_file()} 里 {k} 写成了多行表或数组，改成单行再试：{head[i].strip()}")
             head.pop(i)
         else:
-            if re.match(r"\s*%s\s*=\s*(\{|\[[^\]]*$)" % re.escape(k), head[i]):      # 内联表、跨行的数组：这里只改单行的值
+            if isinstance(v, dict):
+                if re.match(r"\s*%s\s*=\s*\{[^}]*$" % re.escape(k), head[i]):
+                    raise ConfigError(f"{path or hosts_file()} 里 {k} 写成了多行内联表，改成单行再试：{head[i].strip()}")
+            elif re.match(r"\s*%s\s*=\s*(\{|\[[^\]]*$)" % re.escape(k), head[i]):      # 内联表、跨行的数组：这里只改单行的值
                 raise ConfigError(f"{path or hosts_file()} 里 {k} 写成了内联表或多行数组，改成单行再试：{head[i].strip()}")
-            # 旧值按整个 TOML 值认：基本字符串里的转义（\" 等）不算结尾，中间有空格的原生日期时间整个算（Codex 审查 #128）
-            m = re.match(r"""(\s*%s\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*'|\[[^\]]*\]|%s|[^\s#]+)(.*)$""" % (re.escape(k), TOML_DT), head[i].rstrip("\n"))
+            # 旧值按整个 TOML 值认：基本字符串里的转义（\" 等）不算结尾，中间有空格的原生日期时间与单行内联表整个算（Codex 审查 #128）
+            m = re.match(r"""(\s*%s\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*'|\[[^\]]*\]|\{[^}]*\}|%s|[^\s#]+)(.*)$""" % (re.escape(k), TOML_DT), head[i].rstrip("\n"))
             head[i] = f"{m.group(1)}{val}{m.group(3)}\n"
     return head + rest
 

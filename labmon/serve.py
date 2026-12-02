@@ -1671,6 +1671,11 @@ class Handler(BaseHTTPRequestHandler):
                     if urp is not None and not isinstance(urp, str):
                         raise U.Denied(400, "user_root_prefix 要是字符串")
                     extra_kw["user_root_prefix"] = urp
+                if "member_weights" in body:
+                    mw = body.get("member_weights")
+                    if mw is not None and not isinstance(mw, dict):
+                        raise U.Denied(400, "member_weights 要是对象映射")
+                    extra_kw["member_weights"] = mw
                 snap = snapshot()
                 old_pm = {}
                 if not create:
