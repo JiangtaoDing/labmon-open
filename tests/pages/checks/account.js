@@ -49,16 +49,39 @@ module.exports = function register(ctx) {
     ok(!/data-now|立即采集/.test(el(P, "app").innerHTML), "项目页还有立即采集");
   });
 
-  t("auth", "普通用户只改自己的项目，调度保留其他项目行和份额", () => {
+  t("auth", "普通用户只改自己的项目，调度卡严格隔离他人项目并按 people_n 算应得份额（#441）", () => {
     const U = accCtx(OVU, OWNER_ME);
     const h = page(U, "#/"); clean(h, "普通用户总览");
     const sched = run(U, "schedCard()");
     has(sched, 'href="#/p/proj-a"');
-    has(sched, " proj-b</span>");
-    ok(!sched.includes('href="#/p/proj-b"') && !/data-sch="[^"]*" data-p="proj-b"/.test(sched), "有别人项目的链接或写按钮");
+    ok(!sched.includes("proj-b"), "普通用户调度卡绝不能出现他人项目 ID：" + sched);
+    ok(!OVU.sched.projects.some(p => p.id === "proj-b"), "users.view 输出的 sched.projects 绝不能含他人项目");
     ok(/data-sch="[^"]*" data-p="proj-a"/.test(sched), "自己的项目没有调度按钮");
     ok(!/data-sch="(wu|wd)"|data-now/.test(sched + el(U, "top").innerHTML), "普通用户可以改权重或采集全局");
     ok(!/data-sch="(f|uf)"/.test(sched + drw(U, "#/p/proj-a/manage")), "普通用户可以加撤优先（#16：只给管理员）");
+    // 全站多人参与时（people_n = 2），普通用户只见自己项目行、不渲染多余分组头，但应得份额准确按 1 ÷ people_n 计算
+    const multi = run(U, `(() => { const old = D.sched.people_n; D.sched.people_n = 2; const out = [schedCard(), shareBar(D.sched.projects[0])]; D.sched.people_n = old; return out; })()`);
+    ok(!multi[0].includes("sch-pp"), "普通用户仅 1 组本人项目时不渲染按人分组头");
+    ok(!multi[0].includes("proj-b"), "多人场景下普通用户调度卡仍不得含他人项目");
+    has(multi[0], "按份额轮流（");
+    has(multi[1], "/ 50%", "people_n=2 时本人单项目应得份额应为 50%");
+    has(tips(multi[1]), "应得 1 ÷ 2 人");
+    // 共享主机上他人等待任务的 rankTip（#441）：他人调度条目不在 D.sched.projects 时，省略不可见的权重与归属，不误写「权重 1」或「看板上没有的项目」
+    const rt = run(U, `(() => { const old = D.sched.people_n, h = D.hosts[0]; D.sched.people_n = 2;
+      const other1 = {project: "proj-b", name: "b1", h, pos: {n: 1, puse: 0.5, focus: false, ratio: 0.2}, since: D.generated - 60, why: "放不下"};
+      const mine = {project: "proj-a", name: "a1", h, pos: {n: 2, puse: 1.0, focus: false, ratio: 1.0}, since: D.generated - 60, why: "放不下"};
+      const out = [rankTip(other1, [other1, mine]), rankTip(mine, [other1, mine])]; D.sched.people_n = old; return out; })()`);
+    ok(!rt[0].includes("权重 1") && !rt[0].includes("看板上没有的项目"), "他人任务的 rankTip 不应回退写权重 1 或看板上没有的项目：" + rt[0]);
+    has(rt[0], "所属人员名下几个项目的用量合计 0.5 卡·时");
+    ok(!rt[1].includes("看板上没有的项目"), "排在他人后面的本人任务 rankTip 不应把他人项目标成看板上没有的项目：" + rt[1]);
+    has(rt[1], "前面的 proj-b 所属人员近期用得更少（0.5 < 1.0 卡·时）");
+    has(rt[1], "（权重 1）", "本人项目元数据可见时仍显示准确权重");
+    // 名下无任何调度项目的普通用户：总览页与算力池页均隐藏调度卡
+    const U0 = accCtx({...JSON.parse(JSON.stringify(OVU)), projects: [], sched: {...OVU.sched, projects: [], people_n: 2}}, {...OWNER_ME, own: []});
+    ok(run(U0, "schedCard()") === "", "无项目的普通用户应隐藏调度卡");
+    ok(!page(U0, "#/").includes("schtbl"), "无项目普通用户总览页不应渲染调度表");
+    const UP0 = accCtx({...JSON.parse(JSON.stringify(OVUP)), projects: [], sched: {...OVUP.sched, projects: [], people_n: 2}}, {...OWNER_ME, own: [], pools: ["pool"], pool_member: true});
+    ok(!page(UP0, "#/pool").includes("schtbl"), "无项目普通用户算力池页不应渲染调度表");
     const paused = by => run(U, `(() => { const x = D.sched.projects[0], p0 = x.paused; x.paused = {until: null, hosts: null, by: ${JSON.stringify(by)}};
       const r = schedCard() + projSchedSec(D.projects[0]); x.paused = p0; return r; })()`);
     const theirs = paused(null), mine = paused("AMY");

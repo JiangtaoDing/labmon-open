@@ -1095,8 +1095,9 @@ STANDBY_SAY = "这台看板服务是备用：页面上的数据可能不是最�
 
 
 def _ovr_by(h: dict, own, allow_ph: set[str] | None = None) -> dict:
-    """一台主机项给普通用户：worker 状态里别人项目的临时指令去掉谁下的（by，#27），同调度卡上别人项目的暂停（#16）；
-    同时按 allow_ph 裁剪 status.pool_heads，只留本人所属共有池且属于本人项目的待放清单，防同 worker_home 跨池/跨人泄露（#212）。"""
+    """一台主机项给普通用户：worker 状态里别人项目的临时指令去掉谁下的（by，#27）；
+    按 allow_ph 裁剪 status.pool_heads，只留本人所属共有池且属于本人项目的待放清单（#212）；
+    并剥离跨主机全站份额快照 status.share，防止经可见主机泄露全站他人项目名与权重（#441）。"""
     st = h.get("status")
     if not isinstance(st, dict):
         return h
@@ -1104,13 +1105,16 @@ def _ovr_by(h: dict, own, allow_ph: set[str] | None = None) -> dict:
     chg_ovr = any(o.get("by") and o.get("target") not in own for o in ovrs)
     ph = st.get("pool_heads")
     chg_ph = isinstance(ph, dict) and allow_ph is not None and any(k not in allow_ph for k in ph)
-    if not chg_ovr and not chg_ph:
+    chg_sh = "share" in st
+    if not chg_ovr and not chg_ph and not chg_sh:
         return h
     nst = dict(st)
     if chg_ovr:
         nst["overrides"] = [o if o.get("target") in own else {k: v for k, v in o.items() if k != "by"} for o in ovrs]
     if chg_ph:
         nst["pool_heads"] = {k: v for k, v in ph.items() if k in allow_ph}
+    if chg_sh:
+        nst.pop("share", None)
     return {**h, "status": nst}
 
 
@@ -1242,8 +1246,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     服务器经 _self_fleet 仅保留持有人是本人的服务器（scope="self"，借用中脱敏对方进程并保留借用人名）；
     共有型算力池经 pool.summary 仅保留所属池聚合概况与本人待放清单（非成员为 None，#212）；
     主备只给 role 与一句通用的话；提醒（notices）、给实验会话的消息（wake）、看板服务所在机的体检（hostcheck，#166）给空值，记录的分类去掉组内的那几类。
-    调度卡各项目的行照留（份额跨项目比；按钮页面上只在他自己的项目上），别人项目的暂停去掉谁下的（by），主人名去掉、只留分组用的 pk（#23）；
-    主机状态里别人项目的临时指令同样去掉 by（_ovr_by，#27）。"""
+    调度卡（sched，#441）只留本人项目（projects 仅保留 id in acc.projects），移除所有他人项目条目，并附全站活跃人数 people_n 供前端准确计算本人应得份额；
+    主机状态里别人项目的临时指令去掉 by，同时剥离跨主机全站份额 status.share（_ovr_by，#27、#441）。"""
     if not snap:
         return snap
     from . import ephemeral as EP
@@ -1317,11 +1321,10 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     sv = snap.get("server")
     out["server"] = {"role": sv.get("role"), "say": STANDBY_SAY if sv.get("role") == "standby" else ""} if isinstance(sv, dict) else None
     sc = snap.get("sched")
-    if isinstance(sc, dict):                          # 调度卡各项目的行照留；别人的项目不给看暂停是谁下的（#16）、主人是谁（#23，留分组用的 pk）
-        def other(p):
-            pa = p.get("paused") or {}
-            return {**p, "person": None, **({"paused": {k: v for k, v in pa.items() if k != "by"}} if "by" in pa else {})}
-        out["sched"] = {**sc, "projects": [p if p.get("id") in acc.projects else other(p) for p in sc.get("projects") or []]}
+    if isinstance(sc, dict):                          # 调度卡仅留本人项目（#441），附纯匿名全站活跃人数 people_n 供计算应得份额
+        all_ps = [p for p in (sc.get("projects") or []) if isinstance(p, dict)]
+        people_n = len({p.get("pk") for p in all_ps if (p.get("use") or 0) > 0.005 or p.get("cards") or p.get("queued") or p.get("waiting")})
+        out["sched"] = {**sc, "projects": [p for p in all_ps if p.get("id") in acc.projects], "people_n": people_n}
     dk = snap.get("disk")
     out["disk"] = DK.person_storage(person, snap)
     if isinstance(out["disk"], dict) and isinstance(dk, dict):

@@ -69,12 +69,12 @@ class PersonShareTest(unittest.TestCase):
         self.assertNotEqual(sp["pa"]["pk"], sp["pc"]["pk"])
         self.assertEqual((sp["pa"]["pk"], sp["zz"]["pk"]), (F.share_key("amy"), None))   # 看板上没有的项目没有人员键（worker 里合起来算一份）
         self.assertNotIn("amy", F.share_key("amy"))                                      # 共享盘上写的是短哈希，不是名字
-        # 普通用户：别人项目的主人名去掉，分组用的 pk 照留
+        # 普通用户（#441）：仅留本人项目，彻底移除他人项目条目，附纯匿名活跃人数 people_n
         amy = U.Ident("amy", "user", frozenset({"read", "project"}), "token", "k")
         out = U.view(amy, {"sched": v, "hosts": [], "projects": []}, U.Access({"pa", "pb"}, set(), set()))
         sv = {p["id"]: p for p in out["sched"]["projects"]}
-        self.assertEqual({k: p["person"] for k, p in sv.items()}, {"pa": "amy", "pb": "amy", "pc": None, "pd": None, "zz": None})
-        self.assertEqual(sv["pc"]["pk"], sp["pc"]["pk"])
+        self.assertEqual({k: p["person"] for k, p in sv.items()}, {"pa": "amy", "pb": "amy"})
+        self.assertEqual(out["sched"]["people_n"], 3)                                      # pa(amy)、pc(bob)、zz(None) 共 3 组活跃
         self.assertEqual(v["projects"][2]["person"], "bob")                                # 不改原快照
 
     def test_person_total_counts_hidden_projects(self):
@@ -1503,7 +1503,7 @@ class AuthTest(unittest.TestCase):
                             [{"id": "exp"}, {"id": "other"}], time.time())
         self.assertEqual(snap["projects"][1]["paused"]["by"], "boss")
         seen = U.view(U.Ident("amy", "user", frozenset({"project"}), "token", "k"), {"sched": snap, "projects": [], "hosts": []})
-        self.assertNotIn("by", seen["sched"]["projects"][1]["paused"])        # 别人项目的暂停：普通用户看不到是谁下的
+        self.assertEqual([p["id"] for p in seen["sched"]["projects"]], ["exp"])    # #441：普通用户调度卡彻底不返回他人项目
         self.assertIn("by", seen["sched"]["projects"][0]["paused"])
 
     def test_host_pause_records_who_and_user_cannot_undo_admin_pause(self):

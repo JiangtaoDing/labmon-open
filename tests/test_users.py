@@ -733,6 +733,59 @@ class ViewTest(UsersBase):
         self.assertNotIn("secret_other_job", json.dumps(sm, ensure_ascii=False))
         self.assertNotIn("lend", sm)
 
+    def test_user_view_isolates_sched_and_host_share(self):
+        """#441：普通用户的 sched.projects 仅保留本人项目，附纯匿名活跃人数 people_n；同时剥离可见主机 status.share。"""
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
+        carol = U.Ident("carol", "user", frozenset({"read"}), "session", "k")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
+        snap = {
+            "generated": T0,
+            "hosts": [{
+                "id": "srv-a",
+                "status": {
+                    "running": [{"project": "p1", "name": "j1"}],
+                    "share": {"use": {"p1": 6.0, "secret-other": 14.0}, "weight": {"p1": 1, "secret-other": 3},
+                              "run": [["p1", 1.0], ["secret-other", 2.0]], "wait_cap_min": 30, "half_life_h": 24},
+                },
+            }],
+            "sched": {
+                "cap_min": 30.0, "hl_h": 24.0, "use_sum": 20.0,
+                "projects": [
+                    {"id": "p1", "person": "AMY", "pk": "pk-amy", "puse": 6.0, "w": 1, "use": 6.0,
+                     "cards": 1.0, "queued": 1, "waiting": 0, "wait_avg": 5.0, "wait_n": 1, "focus": None, "paused": None},
+                    {"id": "secret-other", "person": "BOB", "pk": "pk-bob", "puse": 14.0, "w": 3, "use": 14.0,
+                     "cards": 2.0, "queued": 3, "waiting": 1, "wait_avg": 12.0, "wait_n": 2,
+                     "focus": {"until": None, "hosts": None}, "paused": {"until": None, "hosts": None, "by": "boss"}},
+                    {"id": "idle-third", "person": "DAVE", "pk": "pk-dave", "puse": 0.0, "w": 1, "use": 0.0,
+                     "cards": 0, "queued": 0, "waiting": 0, "wait_avg": None, "wait_n": 0, "focus": None, "paused": None},
+                    {"id": "unlisted-proj", "person": None, "pk": None, "puse": 0.0, "w": 1, "use": 0.0,
+                     "cards": 0, "queued": 0, "waiting": 1, "wait_avg": None, "wait_n": 0, "focus": None, "paused": None},
+                ],
+            },
+        }
+        # 管理员保持全量不变
+        va = U.view(boss, snap)
+        self.assertEqual([p["id"] for p in va["sched"]["projects"]], ["p1", "secret-other", "idle-third", "unlisted-proj"])
+        self.assertIn("share", va["hosts"][0]["status"])
+
+        # 有项目的普通用户：仅留本人项目，绝不含他人项目 ID/状态；people_n = 3（pk-amy, pk-bob, None；idle-third 不活跃不计入）
+        vu = U.view(amy, snap, U.Access({"p1"}, {"srv-a"}, {"srv-a"}))
+        self.assertEqual([p["id"] for p in vu["sched"]["projects"]], ["p1"])
+        self.assertEqual(vu["sched"]["people_n"], 3)
+        self.assertEqual(vu["sched"]["use_sum"], 20.0)
+        sched_json = json.dumps(vu["sched"], ensure_ascii=False)
+        for leaked in ("secret-other", "idle-third", "unlisted-proj", "BOB", "pk-bob", "DAVE"):
+            self.assertNotIn(leaked, sched_json)
+        # 可见主机的跨机全站 status.share 必须剥离
+        self.assertNotIn("share", vu["hosts"][0]["status"])
+        self.assertNotIn("secret-other", json.dumps(vu["hosts"], ensure_ascii=False))
+
+        # 名下无任何项目的普通用户：projects 为空，people_n 仍为纯匿名数字 3，绝不泄露任何他人项目
+        ve = U.view(carol, snap, U.Access(set(), set(), set()))
+        self.assertEqual(ve["sched"]["projects"], [])
+        self.assertEqual(ve["sched"]["people_n"], 3)
+        self.assertNotIn("secret-other", json.dumps(ve, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()

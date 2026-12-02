@@ -434,7 +434,7 @@
 105. **放行前等了多久**：放行前等了多久（从排到队首到放行；被临时指令挡住的时间不算，解除后重新起算）
    实现：worker 的 `tick` 定 `since`、`launch` 记 `wait`（运行中状态与 `usage.jsonl`）；调度卡的平均等待 `overview.sched_view`
 106. **调度卡**：调度卡（规则一句话、各项目已用 / 应得、占卡、排队、平均等待；按人分组；改权重、优先）
-   实现：`overview.sched_view`（快照的 `sched`；各项目的 `person`、`pk`，普通用户看别人的去掉 `person`：`users.view`；平均等待从本机存的用量记录 `overview/usage/<主机>.jsonl` 按 24 小时窗口算，在跑的取状态）；页面上 `schedCard`、`schedAct`，一个项目的权重胶囊 `schedW`（「权重 − ×1 +」，档 `W_STEPS`、`wStep`，#143）与按钮 `schedBtns`（优先、暂停各一个 `schedFlag`），已用 / 应得条 `shareBar`（近期在用的项目、用量和与人数 `schedOn`，按人分组时人那一行 `personBar`，几个人在用 `schedPeople`，人员键 `pkOf`、名字 `who`）（项目「管理」抽屉的 `projSchedSec` 共用，回执 `SMSG`；overview_js/sched.js，`projSchedSec` 在 overview_js/project.js）；`POST /sched/…`（`serve._sched`；暂停、恢复经 `records.tell` 告诉会话）
+   实现：`overview.sched_view`（快照的 `sched`；各项目的 `person`、`pk`，普通用户经 `users.view` 仅保留本人项目并附全站活跃人数 `people_n`，#441；平均等待从本机存的用量记录 `overview/usage/<主机>.jsonl` 按 24 小时窗口算，在跑的取状态）；页面上 `schedCard`、`schedAct`，一个项目的权重胶囊 `schedW`（「权重 − ×1 +」，档 `W_STEPS`、`wStep`，#143）与按钮 `schedBtns`（优先、暂停各一个 `schedFlag`），已用 / 应得条 `shareBar`（近期在用的项目、用量和与人数 `schedOn`，按人分组时人那一行 `personBar`，几个人在用 `schedPeople`，人员键 `pkOf`、名字 `who`）（项目「管理」抽屉的 `projSchedSec` 共用，回执 `SMSG`；overview_js/sched.js，`projSchedSec` 在 overview_js/project.js）；`POST /sched/…`（`serve._sched`；暂停、恢复经 `records.tell` 告诉会话）
 107. **公平份额**：公平份额（各项目衰减的 GPU 卡·时，跨主机：各主机 `usage.jsonl` + 别的主机状态里的 `share.run` + 本机在跑的；占几张卡；按人合起来的见「放行顺序」）
    实现：worker 的 `usage`、`card_share`（`cards`）、`share`、`own_runs`、`peers`（状态里的 `share`）；一个人名下各项目的合计共用 `worker.pure.person_use`（worker `fair_key` 与调度卡 `overview.sched_view` 按完整的 `share.use` 算 `puse`）
 108. **调度设置**：调度设置（hosts.toml 的 `[sched]`：半衰期、等待上限、权重；缺省值只在 worker）

@@ -134,14 +134,14 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 ## 普通用户看到的
 
-- `/` 与 `/overview.json`：按白名单取（`users.view`，#17、#211），快照以后新加的字段默认不给普通用户。原样给 `generated`、`lan`、`event_kinds`、`sched`；`hosts`、`projects`、`archived`、`rebalance`、`regs`、`occ` 按可见范围过滤；`colors` 只留自己的项目；`server` 只给 `role` 和一句通用的备用提示；
+- `/` 与 `/overview.json`：按白名单取（`users.view`，#17、#211、#441），快照以后新加的字段默认不给普通用户。原样给 `generated`、`lan`、`event_kinds`；`hosts`、`projects`、`archived`、`rebalance`、`regs`、`occ` 按可见范围过滤；`sched` 仅留本人项目并附全站活跃人数 `people_n`（不泄露他人项目名、权重或排队状态）；可见主机剥离跨主机全站份额 `status.share` 及他人临时指令的 `by`；`colors` 只留自己的项目；`server` 只给 `role` 和一句通用的备用提示；
   - `disk`（`disk.person_storage`）：保留总盘概况、历史、提醒线、扫描进度与总盘告警（`low`、`soon`），并补充本人名下目录（`owners`）、本人颜色与本人告警（`burst:<人>`、`over:<人>`）；`ours` 只留自己项目的目录与按项目的汇总（`ours.projects`，#53），扫盘的主机可见时才给 `scanner`；屏蔽他人目录、公共目录明细、全组名单 `names`、归属表 `owners_set` 与正在扫的路径 `now`；
   - `fleet`（`users._self_fleet`）：账号绑定了组内人员且名下持有服务器时，下发 `scope = "self"`、仅含本人持有的 `servers`（含每台 `manage` 接入状态）与 `mine`，`ops = None`、`holders = []`、`quota = None`；借出期间保留借用人名（`borrow.by`）及时间，屏蔽对方项目（`borrow.for`）、`away`、`reserve`、`using`、`lease_cut`，并脱敏借用方任务的进程命令行、路径与 PID；未绑人或名下无服务器时为 `null`；
   - `pool`（`pool.summary`，#212）：账号属于至少一个共有型算力池时，下发所属池的聚合概况（在线主机/GPU/运行排队/已落机与待放数，剥离 `members` 列表）与本人项目的待放清单；非池成员为 `null`；
   - `notices`（给系统通知的提醒）、`wake`（给实验会话的消息）、`hostcheck`（看板服务所在机的体检，#166）给空值。`/` 现渲染（`collect.render_page`），不发磁盘上带全量数据的 `index.html`。
 - 可见主机的主机项整项照给，包括这台上别人任务的命令行、日志末尾与资源用量。同一台主机上的任务用共享的系统账号跑，能在这台上跑任务的人本来就能看到这些；所以开一台主机给谁，就等于让谁看到这台上所有任务的命令行与日志。不想让人看到的任务，不要放在开给这人的主机上。
 - `/records.json`：去掉平台操作、保活、借用、共享盘、账号、看板服务体检这几类，组内服务器的掉线与恢复，以及与组内某人有关（`who`）的（`users.visible`）；其中共有池调度事件（`kind = "pool"`，归入 `sched` 调度分类）严格按 `project` 归属本人项目过滤，绝不经池内主机泄露他人的迁移记录。
-- 工作台只列自己的项目（含已归档的项目）和获准使用、所属共有池或自己的项目有车道的主机。登记视图只列自己的清单。调度卡保留各项目的份额行，按钮和项目链接只在自己的行上；可见主机上别人的任务照常显示。
+- 工作台只列自己的项目（含已归档的项目）和获准使用、所属共有池或自己的项目有车道的主机。登记视图只列自己的清单。调度卡仅列自己的项目（附匿名全站活跃人数 `people_n` 算应得份额，名下无调度项目时隐藏调度卡）；可见主机上别人的任务照常显示。
 - 记录再按相关项目或主机过滤。两样都未标记的全局记录仅供管理员查看。
 
 ### 普通用户的对象权限

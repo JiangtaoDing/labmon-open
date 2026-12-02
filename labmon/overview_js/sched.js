@@ -161,7 +161,9 @@ const pkOf = p => p.pk ?? null;
 const who = p => p.person || (p.pk ? "其他人" : "看板上没有的项目");
 function schedOn() {
   const on = (D.sched?.projects || []).filter(p => p.use > 0.005 || p.cards || p.queued || p.waiting);
-  return {on, su: D.sched?.use_sum || 0, n: new Set(on.map(pkOf)).size,
+  const localN = new Set(on.map(pkOf)).size;
+  const n = Number.isInteger(D.sched?.people_n) && D.sched.people_n > 0 ? Math.max(D.sched.people_n, localN) : localN;
+  return {on, su: D.sched?.use_sum || 0, n,
           sw: pk => on.filter(p => pkOf(p) === pk).reduce((a, p) => a + swVal(p), 0)};
 }
 // 几个人在用卡（调度卡按人分组、排位解释写不写人都看它）：近期在用的人超过一个
@@ -755,17 +757,20 @@ async function poolAct(act, d) {
 
 function schedCard() {
   const S = D.sched;
-  if (!S) return "";
+  if (!S || !(S.projects || []).length) return "";
   const ps = S.projects, {on} = schedOn(), fo = ps.filter(p => p.focus), pa = ps.filter(p => p.paused), many = schedPeople();
   // 按人分组（#23）：pk 相同的排在一起，组按这人近期用量合计从小到大（与放行的先后一致），组内照原顺序
+  // 普通用户只下发本人项目（#441），groups.length <= 1 时不再渲染多余的人分组头与空「按人轮流」副标题
   const groups = [];
   for (const p of ps) { const g = groups.find(g => pkOf(g[0]) === pkOf(p)); g ? g.push(p) : groups.push([p]); }
+  const grouped = many && groups.length > 1;
   const gUse = g => g[0].puse;
-  if (many) groups.sort((a, b) => gUse(a) - gUse(b));
+  if (grouped) groups.sort((a, b) => gUse(a) - gUse(b));
   const list = g => (g.some(p => on.includes(p)) ? g.filter(p => on.includes(p)) : g).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join("、");
   // 标题行只留短句（谁优先、按份额轮流、谁暂停），算法细节在旁边的 ⓘ 里
+  const activeGroups = groups.filter(g => g.some(p => on.includes(p)));
   const rule = [fo.length ? `${fo.map(p => esc(pname(p.id) + flagText("focus", p))).join("、")} 优先${many ? "（在各自主人的项目里）" : ""}` : "",
-    many ? `按人轮流（${groups.filter(g => g.some(p => on.includes(p))).map(g => `${esc(who(g[0]))}：${list(g)}`).join("；")}）`
+    grouped && activeGroups.length ? `按人轮流（${activeGroups.map(g => `${esc(who(g[0]))}：${list(g)}`).join("；")}）`
       : `${fo.length ? "其余" : ""}按份额轮流（${(on.length ? on : ps).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join("、")}）`,
     pa.length ? `${pa.map(p => esc(pname(p.id) + flagText("paused", p))).join("、")} 暂停中` : ""].filter(Boolean).join("；");
   const how = `份额按人算：先比人，同一人的几个项目的近期 GPU 用量合起来算一份，小的先放；同一人的项目之间优先的先，再比用量 ÷ 权重，小的先（用量是所有主机上的卡·时，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`;
@@ -785,7 +790,7 @@ function schedCard() {
       <span class="ii" ${tip(how + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。")}>ⓘ</span></span></div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("颜色条：近期用量（衰减后的卡·时）占的比例；竖线：应得的比例（份额按人算，再按权重分给这人的项目）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>
-    ${many ? groups.map(g => head(g) + g.map(row).join("")).join("") : ps.map(row).join("")}</table></div></div>`;
+    ${grouped ? groups.map(g => head(g) + g.map(row).join("")).join("") : ps.map(row).join("")}</table></div></div>`;
 }
 // 调度的写回（POST /sched/<what>）：回执写进 SMSG（smsg），1 分钟后收起
 let SMT = 0;
@@ -898,18 +903,22 @@ async function schedAct(act, pid) {
   render(false);
 }
 // 等待表的排位解释：worker 的 admit 逐条比的（fair_key：这人的用量、同一人里的优先、用量 ÷ 权重、先来先跑；屏障），同一台主机上排在它前面的是谁
+// 普通用户视角下 D.sched.projects 不含他人项目（#441）：元数据不可见时省略权重与归属，不误写默认「权重 1」或「看板上没有的项目」
 function rankTip(x, ws) {
   if (!x.pos) return x.held ? "被临时指令挡住，不参与排队" : x.dep ? "依赖还没满足，不参与排队（满足后从那时起排）" : "";
   const P = x.pos, cap = D.sched?.cap_min ?? 30, same = ws.filter(y => y.h === x.h && y.pos), prev = same.find(y => y.pos.n === P.n - 1);
-  const sp = y => D.sched?.projects.find(p => p.id === y.project), w = sp(x) ? swVal(sp(x)) : 1, many = schedPeople();
-  const mate = prev && pkOf(sp(prev) || {}) === pkOf(sp(x) || {});      // 前面那个与它同一人（或都不知道是谁）
-  const ahead = !prev ? "没有排在它前面的" : !mate && (prev.pos.puse ?? 0) < (P.puse ?? 0) - 1e-9 ? `前面的 ${pname(prev.project)} 是${who(sp(prev) || {})}的，这人近期用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`
+  const sp = y => D.sched?.projects?.find(p => p.id === y.project), sx = sp(x), sprev = prev && sp(prev), many = schedPeople();
+  const mate = !!prev && (prev.project === x.project || (!!sx && !!sprev && pkOf(sprev) === pkOf(sx)));
+  const ahead = !prev ? "没有排在它前面的"
+    : !mate && (prev.pos.puse ?? 0) < (P.puse ?? 0) - 1e-9
+      ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`
+               : `前面的 ${pname(prev.project)} 所属人员近期用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`)
     : prev.pos.focus && !P.focus ? `前面的 ${pname(prev.project)} 优先`
     : prev.project === x.project ? `前面的 ${prev.name} 是同一项目、先来的` : prev.pos.ratio < P.ratio ? `前面的 ${pname(prev.project)} 是 ${prev.pos.ratio}，更小` : `前面的 ${pname(prev.project)} 也是 ${prev.pos.ratio}，它先来`;
   return [`${hostShort(x.h)} 上在等的 ${same.length} 个里排第 ${P.n}`,
-    ...(many && P.puse != null ? [`先比人：${who(sp(x) || {})}名下几个项目的用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),
+    ...(many && P.puse != null ? [`先比人：${sx ? who(sx) : "所属人员"}名下几个项目的用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),
     P.focus ? `${pname(x.project)} 优先（focus），排在${many ? "同一人" : ""}不优先的项目前面` : "没有优先（focus）",
-    `轮到它时 ${pname(x.project)} 的用量 ÷ 权重 = ${P.ratio}（权重 ${wtxt(w)}）；${ahead}`,
+    `轮到它时 ${pname(x.project)} 的用量 ÷ 权重 = ${P.ratio}${sx ? `（权重 ${wtxt(swVal(sx))}）` : ""}；${ahead}`,
     `已等 ${x.since ? dur(D.generated - x.since) : "—"}` + (P.barrier ? `，等满 ${cap} 分钟又卡在资源上，成了屏障：后面的只放它放行前跑得完的`
       : P.behind ? `；${pname(P.behind[0])} 的 ${P.behind[1]} 等满 ${cap} 分钟成了屏障，这个在它放行前跑不完，让它先` : D.generated - x.since < cap * 60 ? `，还没等满 ${cap} 分钟` : ""),
     `在等：${x.why}`].join("\n");
