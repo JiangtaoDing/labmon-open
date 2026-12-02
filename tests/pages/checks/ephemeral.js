@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {path, J, R, ok, t, ta, BAD, clean, has, ovSrc, RR, EVN, mkCtx, run, ovCtx, pjCtx, el, app, drw, page} = ctx;
+  const {path, J, R, ok, t, ta, BAD, clean, has, ovSrc, OV, ADMIN_ME, RR, EVN, mkCtx, run, ovCtx, pjCtx, el, app, drw, page} = ctx;
 
   /* ---------- #213 推模式临时主机与云盘存储 ---------- */
   const OVEPH = J("overview_ephemeral.json"), PJEPH = J("project_ephemeral.json");
@@ -120,7 +120,9 @@ module.exports = function register(ctx) {
     has(meHtml, "近期使用情况");
     has(meHtml, "近 7 天"); has(meHtml, "近 30 天");
     has(meHtml, "6.5</b> 卡·时"); has(meHtml, "14.8</b> CU"); has(meHtml, "另 0.5 卡·时未计入速率");
-    has(meHtml, 'class="colab-usage-svg"');
+    has(meHtml, 'class="colab-usage-chart"');
+    has(meHtml, 'class="colab-bar-fill"');
+    ok(!meHtml.includes('class="colab-usage-svg"'), "柱状图应改用纯 CSS Flex 实现，不再使用等比拉伸 SVG");
     has(meHtml, "colab-t4-01"); has(meHtml, "colab-l4-rel");
     ok(calls.some(([u]) => u === "api/ephemeral/usage?days=7"), "进入我的 Colab 应自动请求近 7 天用量");
     // 切换近 30 天应请求 api/ephemeral/usage?days=30 并刷新汇总与柱状图
@@ -259,7 +261,8 @@ module.exports = function register(ctx) {
     has(drwHtml, "我的 Colab"); has(drwHtml, "关闭总览摘要"); has(drwHtml, 'id="accolabexp"');
     has(drwHtml, "85.5 CU"); has(drwHtml, "约 1.96 CU/hr"); has(drwHtml, "约 4.82 CU/hr");
     ok(!drwHtml.includes("google-colab-cli 无头接入"), "抽屉内不应再显示无头 CLI 接入命令块");
-    has(drwHtml, "近期使用情况"); has(drwHtml, 'class="colab-usage-svg"');
+    has(drwHtml, "近期使用情况"); has(drwHtml, 'class="colab-usage-chart"'); has(drwHtml, 'class="colab-bar-fill"');
+    ok(!drwHtml.includes('class="colab-usage-svg"'), "抽屉内柱状图应复用纯 CSS Flex 实现");
     has(drwHtml, 'data-ephstop="open"'); has(drwHtml, 'data-ephclean="open"');
     // 保持抽屉打开时，快照更新（D.generated 变化）应自动刷新近期用量（Codex P2 回归）
     const usageCallsBefore = calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length;
@@ -285,6 +288,128 @@ module.exports = function register(ctx) {
     // 关闭抽屉回到总览
     run(C, "closeDrw()");
     ok(run(C, "DKEY") === null && !el(C, "drw").classList.contains("on"), "closeDrw 应关闭 #/colab 抽屉");
+  });
+  ta("overview", "#453 服务器子页顶栏选项卡去重、Colab PC 宽屏卡片化与独立主机/Colab 就地右侧详情抽屉", async () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const pubExt = JSON.parse(JSON.stringify(OV.hosts[0]));
+    Object.assign(pubExt, {
+      id: "ext-pub-1", label: "公共固定机-1", standalone: true, transport: "agent", worker_up: true, error: null,
+      owner: null, platform: null, platform_kind: "none", lw: null, lease_end: null, borrow: null,
+      status: {
+        ...pubExt.status,
+        running: [{name: "secret-job", project: "", other: true, t0: S.generated - 300, gpus: [pubExt.status.info.gpus[0].uuid]}],
+        waiting: [{name: "other-wait", project: "", other: true}],
+      },
+    });
+    const ownExt = JSON.parse(JSON.stringify(OV.hosts[0]));
+    Object.assign(ownExt, {
+      id: "ext-own-1", label: "我的本机-1", standalone: true, transport: "ssh", worker_up: true, error: null,
+      owner: "alice", platform: null, platform_kind: "other", lease_end: S.generated + 7200,
+    });
+    const colabLive = {
+      id: "colab-t4-live", label: "Colab T4 在线", ephemeral: true, kind: "colab", accel: "T4", cu_rate: 1.96,
+      instance_id: "inst-453", project: "proj-a", started_at: S.generated - 3600, worker_up: true, error: null,
+      storage: [{kind: "cloud", label: "Google Drive", path: "/content/drive", total_gb: 15, avail_gb: 10.5}],
+      status: {
+        t: S.generated - 10,
+        info: {gpus: [{i: 0, uuid: "GPU-453", name: "Tesla T4", used: 4096, total: 15360, util: 62}], nproc: 2, cpu_quota: 2, cpu_used: 0.8, mem: {used: 3.2, limit: 12.7}},
+        running: [{name: "train-453", project: "proj-a", t0: S.generated - 1200, gpus: ["GPU-453"]}],
+        external: [],
+        waiting: [],
+      },
+    };
+    S.hosts.push(pubExt, ownExt, colabLive);
+    S.my_colab = {enabled: true, balance: 66.5, rate: 1.96, active: 1, expire_at: "2026-12-31"};
+    const usageResp = {
+      days: 7, total_gpu_hours: 4.5, total_cu: 8.8, unrated_hours: 0, jobs_done: 3, jobs_failed: 0, jobs_running: 1, instance_count: 1,
+      daily: [{date: "2026-11-26", label: "11-26", gpu_hours: 1.5, cu: 2.9, unrated_hours: 0, jobs: 1}, {date: "2026-11-27", label: "11-27", gpu_hours: 3.0, cu: 5.9, unrated_hours: 0, jobs: 2}],
+      instances: [{host_id: "colab-t4-live", accel: "T4", gpu_hours: 4.5, cu: 8.8, unrated_hours: 0, jobs_done: 3, jobs_failed: 0, jobs_running: 1, projects: ["proj-a"], last_active: S.generated - 10}],
+    };
+    let hostMetaCalls = 0;
+    const mkFetch = (isAdm) => async u => {
+      if (u.startsWith("api/ephemeral/usage")) return {ok: true, status: 200, json: async () => structuredClone(usageResp)};
+      if (u === "api/hosts") { hostMetaCalls++; return {ok: true, status: 200, json: async () => ({hosts: [{id: "ext-pub-1", standalone: true, users: isAdm ? ["alice", "bob"] : undefined}, {id: "ext-own-1", standalone: true, ssh: "u@h.test", port: 2222}]})}; }
+      if (u === "api/users") return {ok: true, status: 200, json: async () => ({users: [], people: [], roles: {}})};
+      if (u === "api/me") return {ok: true, status: 200, json: async () => isAdm ? {...ADMIN_ME, colab: S.my_colab} : {name: "alice", role: "user", account: true, admin: false, write: true, own: ["proj-a"], colab: S.my_colab}};
+      return {ok: true, status: 200, json: async () => structuredClone(S)};
+    };
+    // 1. 管理员顶栏选项卡去重：SCM / 共享盘仅含「服务器」「共享盘」；standalone / colab / people 无 ftabs
+    const Adm = mkCtx(ovSrc, S, {hash: "#/fleet", filename: "overview.js", path: "/pfx/", fetch: mkFetch(true), me: ADMIN_ME});
+    page(Adm, "#/fleet");
+    const topScm = el(Adm, "top").innerHTML;
+    has(topScm, 'class="ftabs"'); has(topScm, ">服务器<"); has(topScm, ">共享盘<");
+    ok(!topScm.includes(">独立主机<") && !topScm.includes(">Colab<") && !topScm.includes(">人员与账号<"), "SCM 顶栏不应重复展示跨页选项卡");
+    page(Adm, "#/fleet/disk");
+    const topDisk = el(Adm, "top").innerHTML;
+    has(topDisk, 'class="ftabs"'); has(topDisk, ">服务器<"); has(topDisk, ">共享盘<");
+    for (const [r, t] of [["#/fleet/standalone", "独立主机"], ["#/fleet/colab", "Colab"], ["#/fleet/people", "人员与账号"]]) {
+      page(Adm, r);
+      const tp = el(Adm, "top").innerHTML;
+      ok(!tp.includes('class="ftabs"'), `${r} 顶栏不应展示跨页选项卡`);
+      has(tp, `<h1>${t}</h1>`);
+    }
+    // 2. 普通用户只有共享盘无 SCM 机：进入 #/fleet/disk 不显示多余单选项卡
+    const SNoScm = JSON.parse(JSON.stringify(S));
+    SNoScm.fleet = {servers: [], mine: [], interval: 600};
+    const Usr = mkCtx(ovSrc, SNoScm, {
+      hash: "#/fleet/disk", filename: "overview.js", path: "/pfx/", fetch: mkFetch(false),
+      me: {name: "alice", role: "user", account: true, admin: false, write: true, own: ["proj-a"], hosts: [], scopes: ["read", "project"], colab: S.my_colab},
+    });
+    page(Usr, "#/fleet/disk");
+    ok(!el(Usr, "top").innerHTML.includes('class="ftabs"'), "普通用户仅共享盘无 SCM 机时顶栏不应重复显示单选项卡");
+    page(Usr, "#/fleet/standalone");
+    ok(!el(Usr, "top").innerHTML.includes('class="ftabs"'), "普通用户独立主机页顶栏不应显示选项卡");
+    // 3. Colab 独立子页 PC 宽屏卡片化分区 + 抽屉仍复用单列紧凑
+    page(Usr, "#/fleet/colab");
+    await new Promise(r => setTimeout(r, 0));
+    const colabPageHtml = el(Usr, "view").innerHTML;
+    clean(colabPageHtml, "#453 Colab 独立页");
+    has(colabPageHtml, 'class="colab-page"');
+    has(colabPageHtml, "colab-overview-card");
+    has(colabPageHtml, "colab-inst-card");
+    has(colabPageHtml, "colab-usage-card");
+    has(colabPageHtml, 'class="colab-usage-chart"');
+    has(colabPageHtml, 'data-drw="#/host-drw/colab-t4-live"');
+    // 4. Colab 在线实例卡片就地弹出右侧详情抽屉，关闭回原页 #/fleet/colab
+    run(Usr, 'nav("#/host-drw/colab-t4-live")');
+    ok(el(Usr, "drw").classList.contains("on"), "点击 Colab 实例应打开右侧详情抽屉");
+    const colabDrw = el(Usr, "drwp").innerHTML;
+    clean(colabDrw, "#453 Colab 实例抽屉");
+    has(colabDrw, "Colab T4 在线"); has(colabDrw, "<b>T4</b>"); has(colabDrw, "train-453");
+    has(colabDrw, 'href="#/host/colab-t4-live"'); has(colabDrw, "打开完整主机页");
+    has(colabDrw, 'data-ephstop="open"');
+    run(Usr, "closeDrw()");
+    ok(Usr.location.hash === "#/fleet/colab", "关闭 Colab 实例抽屉应留在 #/fleet/colab：" + Usr.location.hash);
+    // 5. 独立主机卡片就地弹出右侧详情抽屉：管理员可见 users 授权与启停/编辑，普通用户对公共机脱敏且隐藏无权按钮
+    page(Adm, "#/fleet/standalone");
+    await new Promise(r => setTimeout(r, 10));
+    has(el(Adm, "view").innerHTML, 'data-drw="#/host-drw/ext-pub-1"');
+    run(Adm, 'nav("#/host-drw/ext-pub-1")');
+    await new Promise(r => setTimeout(r, 10));
+    const admHostDrw = el(Adm, "drwp").innerHTML;
+    clean(admHostDrw, "#453 管理员独立主机抽屉");
+    has(admHostDrw, "公共固定机-1"); has(admHostDrw, "alice、bob");
+    has(admHostDrw, "打开完整主机页"); has(admHostDrw, "#/ext/edit/ext-pub-1");
+    run(Adm, "closeDrw()");
+    ok(Adm.location.hash === "#/fleet/standalone", "关闭独立主机抽屉应留在 #/fleet/standalone：" + Adm.location.hash);
+    page(Usr, "#/fleet/standalone");
+    await new Promise(r => setTimeout(r, 0));
+    run(Usr, 'nav("#/host-drw/ext-pub-1")');
+    const usrHostDrw = el(Usr, "drwp").innerHTML;
+    clean(usrHostDrw, "#453 普通用户公共机抽屉脱敏");
+    has(usrHostDrw, "公共固定机（只读）"); has(usrHostDrw, "他人占用");
+    ok(!usrHostDrw.includes("bob") && !usrHostDrw.includes("secret-job") && !usrHostDrw.includes("编辑配置"), "普通用户查看公共固定机抽屉不得泄露授权名单、他人任务或编辑按钮");
+    run(Usr, "closeDrw()");
+    ok(Usr.location.hash === "#/fleet/standalone", "普通用户关闭抽屉应留在 #/fleet/standalone");
+    // 6. Codex P2 回归：在总览等非 #/fleet/standalone 底页打开 #/host-drw/<id> 时，standaloneLeave 不得反复清空缓存导致 api/hosts 请求循环
+    page(Adm, "#/");
+    hostMetaCalls = 0;
+    run(Adm, 'nav("#/host-drw/ext-pub-1")');
+    await new Promise(r => setTimeout(r, 30));
+    ok(hostMetaCalls === 1, `非独立主机底页打开主机抽屉 api/hosts 应只请求 1 次，实际 ${hostMetaCalls} 次`);
+    has(el(Adm, "drwp").innerHTML, "alice、bob");
+    run(Adm, "closeDrw()");
+    ok(Adm.location.hash === "#/", "从总览打开的抽屉关闭后应留在 #/");
   });
   t("project", "项目页临时主机与云盘存储（#213、#281、#366）：Colab 徽标、已释放与已离线区分、资源卡区隔实验室共享盘与云盘、云盘 < 1 GiB 标红、时间线与明细展示 artifact_dir 及三类告警", () => {
     const C = pjCtx(PJEPH, EVN), h = app(C);

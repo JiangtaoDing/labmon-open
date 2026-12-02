@@ -563,44 +563,35 @@ const colabNum = v => {
   return n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(1).replace(/\.0$/, "") : n.toFixed(2).replace(/\.?0+$/, "");
 };
 function colabUsageChart(daily, days) {
-  const W = 420, H = 118, padL = 6, padR = 6, padT = 14, padB = 22;
-  const chartW = W - padL - padR, chartH = H - padT - padB;
   const n = Math.max(daily.length, 1);
   const maxH = Math.max(...daily.map(x => Number(x.gpu_hours) || 0), 0);
   if (maxH <= 0) return "";
-  const step = chartW / n;
-  const barW = Math.max(4, Math.min(28, step * (days > 7 ? 0.68 : 0.52)));
-  const bars = daily.map((x, i) => {
+  const dense = days > 7 || n > 10;
+  const cols = daily.map((x, i) => {
     const gh = Number(x.gpu_hours) || 0;
     const cu = Number(x.cu) || 0;
     const unr = Number(x.unrated_hours) || 0;
     const jobs = Number(x.jobs) || 0;
-    const bh = gh > 0 ? Math.max(3, Math.round((gh / maxH) * chartH)) : 0;
-    const bx = padL + i * step + (step - barW) / 2;
-    const by = padT + chartH - bh;
+    const pct = gh > 0 ? Math.max(3, Math.round((gh / maxH) * 1000) / 10) : 0;
     const tipParts = [`${x.date || x.label || ""}`];
     tipParts.push(`${colabNum(gh)} 卡·时`);
     if (cu > 0) tipParts.push(`约 ${colabNum(cu)} CU`);
     if (unr > 0) tipParts.push(`另 ${colabNum(unr)} 卡·时未计入速率`);
     tipParts.push(`${jobs} 个任务`);
-    const fillOp = gh > 0 && cu <= 0 && unr > 0 ? ' opacity="0.55"' : "";
-    const showLbl = days <= 7 || i === 0 || i === n - 1 || i % 5 === 0;
-    const cx = (padL + i * step + step / 2).toFixed(1);
-    return `<g ${tip(tipParts.join(" · "))}>
-      <rect x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${chartH}" fill="transparent"/>
-      ${bh > 0 ? `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh}" rx="2" fill="var(--accent)"${fillOp}/>` : ""}
-      ${showLbl ? `<text x="${cx}" y="${H - 6}" text-anchor="middle" font-size="9.5" fill="var(--muted)">${esc(x.label || "")}</text>` : ""}
-    </g>`;
+    const unratedCls = gh > 0 && cu <= 0 && unr > 0 ? " unrated" : "";
+    const showLbl = !dense || i === 0 || i === n - 1 || i % 5 === 0;
+    const edgeCls = i === 0 ? " edge-l" : i === n - 1 ? " edge-r" : "";
+    return `<div class="colab-bar-col" ${tip(tipParts.join(" · "))}>
+      <div class="colab-bar-track">${pct > 0 ? `<span class="colab-bar-fill${unratedCls}" style="height:${pct}%"></span>` : ""}</div>
+      <div class="colab-bar-lbl">${showLbl ? `<span class="colab-bar-txt${edgeCls}">${esc(x.label || "")}</span>` : ""}</div>
+    </div>`;
   }).join("");
-  return `<div class="colab-usage-chart">
-    <svg class="colab-usage-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="近 ${days} 天每日临时实例卡时柱状图">
-      <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--line)" stroke-dasharray="2 3"/>
-      <text x="${W - padR}" y="${padT - 3}" text-anchor="end" font-size="9.5" fill="var(--muted)">峰值 ${esc(colabNum(maxH))} 卡·时</text>
-      <line x1="${padL}" y1="${padT + chartH}" x2="${W - padR}" y2="${padT + chartH}" stroke="var(--line)"/>
-      ${bars}
-    </svg></div>`;
+  return `<div class="colab-usage-chart" role="img" aria-label="近 ${days} 天每日临时实例卡时柱状图">
+    <div class="colab-chart-hd"><span>每日卡·时</span><span>峰值 ${esc(colabNum(maxH))} 卡·时</span></div>
+    <div class="colab-chart-plot${dense ? " dense" : ""}">${cols}</div>
+  </div>`;
 }
-function colabUsageSec() {
+function colabUsageSec(opts = {}) {
   const days = ACC.colabUsageDays === 30 ? 30 : 7;
   const at = ACC.colabUsageAt;
   const stale = !at || at.days !== days
@@ -664,18 +655,36 @@ function colabUsageSec() {
       body = `${errInline}${kpis}${chart}${instRows}`;
     }
   }
+  if (opts.card) {
+    return `<section class="card colab-usage-card">
+      <div class="chd wrap"><b>近期使用情况</b><span class="sm mut">每日卡·时与历史实例明细</span><span class="sp"></span>${seg}</div>
+      ${body}
+    </section>`;
+  }
   return `<div class="colab-usage" style="border-top:1px solid var(--line);padding-top:8px">
     <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">近期使用情况</b><span class="sp"></span>${seg}</div>
     ${body}
   </div>`;
 }
-function myColabBody(M, where = "me") {
+function myColabBody(M, where = "me", opts = {}) {
   const C = M.colab || {}, on = !!C.enabled, now = D.generated || Date.now() / 1000;
+  const isPage = !!opts.page;
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
   const endedEphs = (D.hosts || []).filter(h => h.ephemeral && !h.worker_up);
   const statParts = colabStatItems(C, now);
+  const statHtml = statParts.length
+    ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("")
+    : '<span class="mut">尚未上报个人 CU 摘要（在终端运行 <code>labmon colab sync</code> 即可同步）。</span>';
+  const toggleBtn = `<button type="button" class="btn ${on ? "" : "pri"} mini-btn" data-acc="colab-toggle" ${ACC.busy ? "disabled" : ""}>${on ? "关闭总览摘要" : "开启总览摘要"}</button>`;
+  const expForm = `<label class="sm colab-exp-lbl">CU 到期 / 月刷新日<input id="accolabexp" class="ain" type="date" style="width:auto" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}></label>
+    <button type="button" class="btn mini-btn" data-acc="colab-save" ${ACC.busy ? "disabled" : ""}>保存日期</button>
+    ${C.expire_at ? `<button type="button" class="btn mini-btn" data-acc="colab-clear-exp" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}`;
+  const hintTxt = on
+    ? "已在总览「主机」表上方显示本人 Colab 摘要（其他用户与管理员均不可见）。"
+    : "关闭时总览完全隐藏，零干扰。看板绝不托管个人 Google OAuth 凭据，也不替你抢卡。";
+  const curDrw = route().drw;
   const instList = liveColabs.length
-    ? `<div class="ulist">${liveColabs.map(h => {
+    ? `<div class="ulist colab-inst-list">${liveColabs.map(h => {
         const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, "");
         const cloud = (h.storage || []).find(x => x.kind === "cloud");
         const driveHtml = cloud
@@ -684,17 +693,19 @@ function myColabBody(M, where = "me") {
         const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "";
         const stopMsg = EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === where ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "";
         const stopErr = EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === where ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "";
-        return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
+        const dh = DH.host(h.id);
+        const sel = curDrw?.k === "host" && curDrw.id === h.id ? " sel" : "";
+        return `<div class="urow sm-row colab-row-click${sel}" data-drw="${esc(dh)}" tabindex="0" role="button" aria-label="${esc(h.label || h.id)} 的详情"><div class="u">${icon("cloud")}<div class="t">
           <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)}${projHtml ? ` <span class="sm mut">· ${projHtml}</span>` : ""}
           <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${driveHtml}</div>${stopMsg}${stopErr}</div></div>
           <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephStopPop(h, where)}</div></div>`;
       }).join("")}</div>`
     : `<div class="sm mut">当前没有在线的 Colab 实例。</div>`;
-  const endedSec = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding-top:8px">
+  const endedSec = endedEphs.length ? `<div class="colab-ended-sec">
     <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">已结束的临时实例</b><span class="sm mut">${endedEphs.length} 台</span>${ephCleanAllPop(endedEphs, where)}</div>
     ${EPH_CLEAN_MSG?.where === where ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
     ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
-    <div class="ulist">${endedEphs.map(h => {
+    <div class="ulist colab-inst-list">${endedEphs.map(h => {
       const st = ephemeralState(h), up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, "");
       const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "";
       const note = h.released ? (h.release_reason || "已正常释放") : (h.health?.why || h.error || "已离线");
@@ -703,17 +714,34 @@ function myColabBody(M, where = "me") {
         <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""} · ${esc(note)}</div></div></div>
         <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephCleanPop(h, where, "清理")}</div></div>`;
     }).join("")}</div></div>` : "";
+  if (isPage) {
+    const {parts} = colabSummaryParts(M);
+    const badge = `<span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
+    return `<section class="card colab-overview-card">
+        <div class="chd wrap"><b>我的 Colab</b>${badge}<span class="sm mut">仅本人可见</span></div>
+        <div class="colab-ov-grid">
+          <div class="colab-ov-main">
+            <div class="sm colab-stats">${statHtml}</div>
+            <div class="sm mut colab-ov-hint">${hintTxt}</div>
+          </div>
+          <div class="colab-ov-ctl">${toggleBtn}<span class="colab-exp-grp">${expForm}</span></div>
+        </div>
+        ${accLine("colab")}
+      </section>
+      <section class="card colab-inst-card">
+        <div class="chd wrap"><b>本人在线 Colab 实例</b><span class="sm mut">${liveColabs.length} 台在线</span></div>
+        ${instList}
+        ${endedSec}
+      </section>
+      ${colabUsageSec({card: true})}`;
+  }
   return `<div style="display:flex;flex-direction:column;gap:10px">
       <div class="row wrap" style="gap:8px;align-items:center">
-        <button type="button" class="btn ${on ? "" : "pri"} mini-btn" data-acc="colab-toggle" ${ACC.busy ? "disabled" : ""}>${on ? "关闭总览摘要" : "开启总览摘要"}</button>
-        <span class="sm mut">${on ? "已在总览「主机」表上方显示本人 Colab 摘要（其他用户与管理员均不可见）。" : "关闭时总览完全隐藏，零干扰。看板绝不托管个人 Google OAuth 凭据，也不替你抢卡。"}</span>
+        ${toggleBtn}
+        <span class="sm mut">${hintTxt}</span>
       </div>
-      <div class="sm colab-stats">${statParts.length ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("") : '<span class="mut">尚未上报个人 CU 摘要（在终端运行 <code>labmon colab sync</code> 即可同步）。</span>'}</div>
-      <div class="row wrap" style="gap:8px;align-items:center">
-        <label class="sm" style="display:inline-flex;align-items:center;gap:6px">CU 到期 / 月刷新日（可选）<input id="accolabexp" class="ain" type="date" style="width:auto" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}></label>
-        <button type="button" class="btn mini-btn" data-acc="colab-save" ${ACC.busy ? "disabled" : ""}>保存日期</button>
-        ${C.expire_at ? `<button type="button" class="btn mini-btn" data-acc="colab-clear-exp" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}
-      </div>
+      <div class="sm colab-stats">${statHtml}</div>
+      <div class="row wrap" style="gap:8px;align-items:center">${expForm}</div>
       ${accLine("colab")}
       <div style="border-top:1px solid var(--line);padding-top:8px">
         <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">本人在线 Colab 实例</b><span class="sm mut">${liveColabs.length} 台在线</span></div>

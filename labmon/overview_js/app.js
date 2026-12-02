@@ -112,7 +112,7 @@ function renewLeave() { RPICK = null; if (FCAP?.pop === "renew") FCAP = null; } 
 function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
-  if (k === "proj" || k === "arch" || k === "colab" || k === "ext") return true;
+  if (k === "proj" || k === "arch" || k === "colab" || k === "ext" || k === "host") return true;
   if (k === "pool") return LIVE && !!ME?.admin;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
@@ -145,7 +145,7 @@ function drawer(r) {
   if (DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) extLeave();
   if (DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) poolLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
   const previous = pane.dataset.section;
   if (html !== DLAST || key !== DKEY) {

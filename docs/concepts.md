@@ -177,7 +177,7 @@
 | 168 | 页面渲染；往页面里填一块数据 | `collect.render_page`（`_inline_js` 按 `/*__JS:…__*/` 内联 `common.js` 与 `overview_js/*.js`）、`collect.write_page`；`collect.fill` |
 | 169 | 页面上的租期文字 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（overview_js/core.js） |
 | 170 | 悬停提示 | common.js 的 `TIP`、`placeTip`、`showTip`、`flashTip`、`hideTip`、`tipCheck`、`tipBind` |
-| 171 | 工作台的导航与手机端可编辑底栏 | `navModel`、`tabbarCatalog`、`tabbarSlots`、`tabbarEditAct`、`projPop`（overview_js/core.js），`side`、`tabbar`、`morePanel` 只管画；独立主机与 Colab 子页 `standaloneHosts`、`standaloneTab`、`colabTab`（overview_js/fleet.js） |
+| 171 | 工作台的导航与手机端可编辑底栏 | `navModel`、`tabbarCatalog`、`tabbarSlots`、`tabbarEditAct`、`projPop`（overview_js/core.js），`side`、`tabbar`、`morePanel` 只管画；独立主机与 Colab 子页、页内选项卡、共享字段与独立主机/Colab 就地详情抽屉 `standaloneHosts`、`standaloneMetaNeed`、`standaloneKv`、`standaloneFeedback`、`standaloneTab`、`colabTab`、`fleetTabs`、`hostDrawer`（overview_js/fleet.js） |
 | 172 | 换地址、浏览器历史与抽屉底页叠加 | `nav`、`route`、`parsePage`、`parseDrw`、`pageHref`、`baseRoute`、`BG`、`closeDrw`（overview_js/core.js），`canOpenDrawer`、`drawer`（overview_js/app.js），链接、抽屉与行的点击都经 `nav`（抽屉就地叠加当前底页、直达无底页回退默认底页、`history.state.bg` 还原前进/后退）；例外是换人后抽屉跟到新的那台 `srvMoved`（overview_js/fleet.js，`history.replaceState`） |
 | 173 | 测试里的多主机；不读本机 /proc 与 cgroup；不连 ssh；用闸门看运行中状态；git 不认继承的 `GIT_*` | `tests/fixtures.Hosts`（`Clock`）；`tests/fixtures.no_host`（`worker_env`、`worker_module`）；`tests/bin/ssh`（`fixtures.SSH_GUARD`）；`tests/fixtures.gate`、`release`（`WorkerBase.usage`）；`tests/fixtures.no_git_env`（`setUp`、`setUpModule`） |
 | 174 | 测试里起的看板服务要登录；离线预览按身份看 | `tests/fixtures.make_token`、`login`、`bearer_opener`；`tests/pages/preview.py --as`（`accounts`），页面测试的身份 `ADMIN_ME`（`tests/pages/dom.js`） |
