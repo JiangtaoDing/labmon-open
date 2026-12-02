@@ -74,10 +74,13 @@ def wsl_mnt_warn(path, host=None):
             "强烈建议改配到 WSL2 Linux ext4 目录（如 ~/.local/share/labmon/work）" % (who, path))
 
 
+USER_PREFIX_PLACEHOLDERS = ("{user}", "{user_lower}", "{person}", "{disk_dir}")
+
+
 def _match_user_prefix_tmpl(rt, tmpl):
-    """判定已规整路径 rt 是否落在用户目录围栏模板 tmpl 下（支持 {user}/{person} 占位符或无占位符父目录）。"""
+    """判定已规整路径 rt 是否落在用户目录围栏模板 tmpl 下（支持 {user}/{user_lower}/{person}/{disk_dir} 占位符或无占位符父目录）。"""
     nt = norm_path(tmpl)
-    has_ph = ("{user}" in nt) or ("{person}" in nt)
+    has_ph = any(ph in nt for ph in USER_PREFIX_PLACEHOLDERS)
     if not has_ph:
         return path_key(rt) != path_key(nt) and path_under(rt, nt)
     t_segs = path_parts(nt)
@@ -87,8 +90,10 @@ def _match_user_prefix_tmpl(rt, tmpl):
     win = bool(WIN_DRIVE_RE.match(rt) or WIN_DRIVE_RE.match(nt))
     for i, ts in enumerate(t_segs):
         rs = r_segs[i]
-        if "{user}" in ts or "{person}" in ts:
-            pat = re.escape(ts).replace(re.escape("{user}"), ".+").replace(re.escape("{person}"), ".+")
+        if any(ph in ts for ph in USER_PREFIX_PLACEHOLDERS):
+            pat = re.escape(ts)
+            for ph in USER_PREFIX_PLACEHOLDERS:
+                pat = pat.replace(re.escape(ph), ".+")
             flags = re.I if win else 0
             if not rs or not re.fullmatch(pat, rs, flags):
                 return False
@@ -109,7 +114,7 @@ def realpath_user_prefix(tmpl):
         return None
     cut = len(segs)
     for i, s in enumerate(segs):
-        if "{user}" in s or "{person}" in s:
+        if any(ph in s for ph in USER_PREFIX_PLACEHOLDERS):
             cut = i
             break
     if cut == 0:
@@ -182,7 +187,7 @@ def standalone_project_root(root, data_root, user_root_prefix=None):
         if path_under(urp, d_norm) and _match_user_prefix_tmpl(r_norm, urp):
             u_rel = urp[len(prefix):] if len(urp) > len(prefix) else ""
             u_segs = path_parts(u_rel)
-            has_ph = ("{user}" in urp) or ("{person}" in urp)
+            has_ph = any(ph in urp for ph in USER_PREFIX_PLACEHOLDERS)
             n = len(u_segs) if has_ph else (len(u_segs) + 1)
             if len(parts) > n:
                 if parts[n] == "projects" and len(parts) > n + 1:

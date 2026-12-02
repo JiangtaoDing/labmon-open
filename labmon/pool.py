@@ -1281,10 +1281,10 @@ def status_text(pcfg: dict, snap: dict | None, *, own: bool = False, projects: s
             why = v.get("why") or "等待下一轮落机"
             tag = " [放不下]" if v.get("nofit") else ""
             lines.append(f"  {v['project']} {v['root']}/{v['jobs']}（队首 {v.get('head') or '—'}，等 {waited or '—'}）：{why}{tag}")
-        if other_pend > 0 and not own:
+        if other_pend > 0:
             other_nofit = sum(1 for v in all_pending if v not in pending and v.get("nofit"))
             lines.append(f"  （另有 {other_pend} 条他人待放清单" + (f"，其中 {other_nofit} 条放不下" if other_nofit else "") + "）")
-    elif other_pend > 0 and not own:
+    elif other_pend > 0:
         other_nofit = sum(1 for v in all_pending if v.get("nofit"))
         lines.append(f"待放清单：{other_pend} 条（他人待放" + (f"，其中 {other_nofit} 条放不下" if other_nofit else "") + "）")
     else:

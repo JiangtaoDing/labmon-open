@@ -221,7 +221,7 @@ def check_user_root_prefix(urp, ctx: str, *, allow_tilde: bool = False) -> str |
     if urp is None:
         return None
     if not isinstance(urp, str) or not urp.strip():
-        raise ConfigError(f"{ctx} user_root_prefix 要写非空绝对路径（可含 {{user}} 或 {{person}} 占位符）")
+        raise ConfigError(f"{ctx} user_root_prefix 要写非空绝对路径（可含 {{user}}、{{user_lower}}、{{person}} 或 {{disk_dir}} 占位符）")
     urp = urp.strip()
     abs_ok = (urp.startswith("~/") or is_abs_path(urp)) if allow_tilde else urp.startswith("/")
     if "\x00" in urp or "\n" in urp or "\r" in urp or not abs_ok or ".." in path_parts(urp):
@@ -1475,28 +1475,65 @@ def pools(data: dict | None = None) -> dict[str, dict]:
     return out
 
 
-def resolve_pool(hid: str, pool_map: dict[str, dict] | None = None) -> dict | None:
+def resolve_pool(hid: str, pool_map: dict[str, dict] | None = None, *, who=None) -> dict | None:
     """将命令行/接口中的池入口（pool 或 pool:<id>）解析为共有池配置 dict；非池入口返回 None。
-    全配置仅 1 个池时，默认入口 pool 自动指向该池；多池且未配 [pools.pool] 时报错提示显式写 pool:<id>。"""
+    全配置仅 1 个池时，默认入口 pool 自动指向该池；多池且未配 [pools.pool] 时报错提示显式写 pool:<id>。
+    传入普通用户 who（role != "admin"）时先经 pool.user_pools(who, pm) 筛出该用户有权使用的池集合再解析：
+    仅属 1 个池时 pool 自动指向该唯一有权池；属多个池时报错仅列出有权池、绝不泄露无权池 ID；
+    属 0 个池或显式指定无权命名池时返回 None（由鉴权路径统一 403，防枚举）。"""
     if not isinstance(hid, str):
         return None
     if hid != POOL and not hid.startswith(POOL_PREFIX):
         return None
     pm = pools() if pool_map is None else pool_map
+    scoped = who is not None and getattr(who, "role", None) != "admin"
+    if scoped:
+        from . import pool as _PO
+        pm = _PO.user_pools(who, pm)
     if hid == POOL:
         if POOL in pm:
             return pm[POOL]
         if len(pm) == 1:
             return next(iter(pm.values()))
         if len(pm) > 1:
-            choices = "、".join(p["host_id"] for p in pm.values())
+            choices = "、".join(p.get("host_id") or pool_host_id(k) for k, p in pm.items())
             raise ConfigError(f"当前配置了多个算力池，请明确指定池入口：{choices}")
         return None
     pid = pool_id_of(hid)
     if not pid or pid not in pm:
-        known = f"（可用：{'、'.join(p['host_id'] for p in pm.values())}）" if pm else "（hosts.toml 尚未配置 [pools.<id>]）"
+        if scoped:
+            return None
+        known = f"（可用：{'、'.join(p.get('host_id') or pool_host_id(k) for k, p in pm.items())}）" if pm else "（hosts.toml 尚未配置 [pools.<id>]）"
         raise ConfigError(f"找不到算力池 {hid}{known}")
     return pm[pid]
+
+
+def expand_pool_hosts(host_ids: list[str], *, who=None) -> list[str]:
+    """将主机列表中的共有池入口（pool / pool:<id>）经 resolve_pool(..., who=who) 展开为该池 active_hosts（去重保序，唯一实现）。
+    普通用户无权或未配置该池时保留原串交调用方鉴权（403）；池有效但当前无在用主机时抛 ConfigError 提示。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in host_ids:
+        hid = str(raw)
+        if is_pool_id(hid) or hid.startswith(POOL_PREFIX):
+            pcfg = resolve_pool(hid, who=who)
+            if pcfg is None:
+                if hid not in seen:
+                    seen.add(hid)
+                    out.append(hid)
+                continue
+            act = [str(x) for x in (pcfg.get("active_hosts") or [])]
+            if not act:
+                raise ConfigError(f"算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机")
+            for x in act:
+                if x not in seen:
+                    seen.add(x)
+                    out.append(x)
+        else:
+            if hid not in seen:
+                seen.add(hid)
+                out.append(hid)
+    return out
 
 
 def host_pool(hid: str, pool_map: dict[str, dict] | None = None) -> dict | None:
@@ -1588,7 +1625,13 @@ def _resolve_hosts(cfg: dict, owner=_UNSET) -> None:
     for h in cfg.get("hosts", []):
         if "id" not in h:
             raise ConfigError("[[hosts]] 缺 id")
-        raw = user.get(str(h["id"]), {})
+        hid = str(h["id"])
+        if is_pool_id(hid) or hid.startswith(POOL_PREFIX):
+            raise ConfigError(
+                f"monitor.toml 的 [[hosts]] 不能写算力池入口 {hid}："
+                "共有算力池由看板统一管理，无需写进 [[hosts]]（删除该段后重推即可，队列直接用 labmon queue new / worker add 提交到算力池）"
+            )
+        raw = user.get(hid, {})
         base = project_host_for_owner(raw, eff_owner)
         if base is not raw:
             merged = _merge_host(base, {k: v for k, v in h.items() if k not in ("ssh", "port", "checks", "mounts", "worker", "returned")})

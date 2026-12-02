@@ -1528,11 +1528,14 @@ class AuthTest(unittest.TestCase):
                 ("/api/worker/status", {"host": "a", "args": "--host=b"}, 400),
                 ("/api/project/init", {"host": "a", "name": "../x"}, 400),
                 ("/api/override/pause", {"target": "exp", "hosts": ["a"], "until": "1; false"}, 400),
-                ("/api/override/pause", {"target": "exp", "now": True}, 403),
                 ("/api/override/pause", {"target": "exp", "hosts": ["b"]}, 403),
             ):
                 self.assertEqual(self.call(self.lan + path, data, tok=amy)[0], expected, path)
             run.assert_not_called()
+            # #501：普通用户 pause --now（不带 --host）仅对有权主机 ["a"] 下发，不因无权主机 "b" 误报 403
+            with mock.patch.object(S.W, "override_each", return_value=[{"host": "a", "rc": 0, "out": "生效中：暂停 exp\n"}]) as ovr:
+                self.assertEqual(self.call(self.lan + "/api/override/pause", {"target": "exp", "now": True}, tok=amy)[0], 200)
+            self.assertEqual(ovr.call_args.args[3], ["a"])
             self.assertEqual(self.call(self.lan + "/api/worker/rm", {"host": "a", "args": ["/root", "own.txt"]}, tok=amy)[0], 200)
             self.assertEqual(run.call_args.kwargs["expect_project"], "exp")
             self.assertEqual(self.call(self.lan + "/api/worker/rm", {"host": "a", "args": ["/", "root/own.txt"]}, tok=amy)[0], 200)   # #77

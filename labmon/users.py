@@ -42,7 +42,7 @@ from pathlib import Path
 from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_users, is_other_private_host, is_pool_id, pause_by, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_users, is_other_private_host, is_pool_id, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import is_hold, other_load, pool_id_of, same_list  # noqa: F401 — 与 worker 共用唯一实现
@@ -1087,6 +1087,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
     """人员详情的「账号与权限」（管理员）：各账号的角色、口令设了没有、设置码到何时、锁到何时、最后用，会话与令牌（只有 id 与摘要）。"""
     t = time.time() if t is None else t
     d = _read()
+    from . import pool as PO
     out, host_error = [], None
     try:
         hs = user_hosts()
@@ -1094,6 +1095,10 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         if not directory:
             raise
         hs, host_error = [], str(e)
+    try:
+        pm = pools()
+    except ConfigError:
+        pm = {}
     owners = {pid: owner_of(pid, d["users"]) for pid in PJ.registered()}
     arch_by_owner: dict[str, list[dict]] = {}
     for pid, e in PJ.archived().items():
@@ -1107,6 +1112,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         ss = [_sess_view(h, r) for h, r in d["sessions"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
         ts = [_tok_view(h, r) for h, r in d["tokens"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
         setup_until = (u.get("setup") or {}).get("until")
+        u_ident = Ident(name=k, role=u.get("role") or "user", scopes=frozenset(), via="", key="")
         out.append({"name": k, "role": u.get("role"), "public_ops": u.get("public_ops") is True, "t": u.get("t"), "by": u.get("by"), "pw": bool(u.get("pw")),
                     "avatar_v": u.get("avatar_v"),
                     "setup": setup_until, "lock": u["lock"] if (u.get("lock") or 0) > t else None,
@@ -1115,6 +1121,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                     # 能用的主机（主机清单 [[hosts]] 里列着这人的，#167/#479；排除个人私有主机与自动接入组员服务器，避免暴露私有机或分配保存时误改）
                     "hosts": [str(h["id"]) for h in hs if not is_other_private_host(h, None) and k.lower() in host_users(h)] if u.get("role") != "admin" else None,
                     "member_hosts": [str(h["id"]) for h in hs if h.get("member_auto") and k.lower() in host_users(h)],
+                    "pools": list(PO.user_pools(u_ident, pm)),
                     "projects": sorted(p for p, o in owners.items() if o == k),
                     "archived": sorted(arch_by_owner.get(k, []), key=lambda x: x["id"])})
     pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]), "returned": bool(h.get("returned"))}
@@ -1189,9 +1196,9 @@ def may_host(who: Ident, hid: str) -> bool:
         raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
         return not is_other_private_host(raw, who)
     from .pool import member, user_pool_hosts         # pool 在顶层 import 本模块
-    if is_pool_id(str(hid)):
+    if is_pool_id(str(hid)) or str(hid).startswith("pool:"):
         try:
-            p = resolve_pool(str(hid))
+            p = resolve_pool(str(hid), who=who)
         except ConfigError:
             return False
         return bool(p) and member(who, p["id"])

@@ -21,7 +21,7 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
-from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, host_transport, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
+from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, host_transport, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
 from .health import lease_end as _lease_end
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
 from .worker.pure import is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
@@ -152,8 +152,16 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         if tr == "agent":
             row["agent"] = AG.host_runtime_view(hid)
         out.append(row)
+    def _pool_data_root(p: dict) -> str | None:
+        for hid in list(p.get("active_hosts") or []) + list(p.get("hosts") or []):
+            hc = full.get(str(hid))
+            if hc and hc.get("data_root"):
+                return str(hc["data_root"])
+        return None
+
     p_out = [{"id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
-              "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"]}
+              "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"],
+              "data_root": _pool_data_root(p), "user_root": QCTL.user_root_prefix_for(who, pool_cfg=p)[0]}
              for p in pm.values() if scope is None or p["id"] in scope["pools"]]
     res = {"missing": None, "hosts": out, "pools": p_out}
     if scope is not None:
@@ -250,10 +258,17 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                     U.need_host(who, target)
                 hs, tgt = [target], None
             else:
-                if who is not None and host_ids:
-                    for h in host_ids:
+                exp_ids = expand_pool_hosts(host_ids, who=who) if host_ids else None
+                if who is not None and exp_ids:
+                    for h in exp_ids:
                         U.need_host(who, h)
-                hs, tgt = host_ids or [h["id"] for h in own_hosts(who)], target
+                if exp_ids:
+                    hs = exp_ids
+                elif who is not None and who.role != "admin":
+                    hs = [str(h["id"]) for h in own_hosts(who) if U.may_host(who, str(h["id"]))]
+                else:
+                    hs = [str(h["id"]) for h in own_hosts(who)]
+                tgt = target
                 if action == "add" and (bad := unknown_project(tgt, require=True)):
                     o.err(f"[labmon] {bad}")
                     return o.done(3)
@@ -301,7 +316,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                 return usage(f"算力池入口只支持 worker add / rm / status / fit --list（不支持 worker {sub}）")
             pcfg, res_err = None, None
             try:
-                pcfg = resolve_pool(hid)
+                pcfg = resolve_pool(hid, who=who)
             except ConfigError as e:
                 if sub != "rm":
                     raise
@@ -316,6 +331,8 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     hid = target_h
                 elif res_err is not None:
                     raise res_err
+                elif who is not None and who.role != "admin":
+                    return {"rc": 3, "out": "", "err": f"[labmon] 你没有使用算力池 {hid} 的权限或尚未配置可用算力池\n"}
                 else:
                     return {"rc": 3, "out": "", "err": "[labmon] 主机清单（hosts.toml）尚未配置共有型算力池（[pools.<id>]）\n"}
             else:
@@ -329,7 +346,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                         return {"rc": 3, "out": "", "err": f"[labmon] 算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机\n"}
                     if project and (reason := unknown_project(project, require=False)):
                         return usage(reason)
-                    # 优先选全局快照里在线且 worker 运行中的池主机；若 SSH 不可达或读清单失败，依次回退其余在用主机
+                    # 优先选全局快照里在线且 worker 运行中的池主机；仅 SSH 不可达（rc == 255）时回退其余在用主机，业务错立即返回
                     snap_hosts = {e.get("id"): e for e in (snapshot() or {}).get("hosts") or []}
                     cands = sorted(
                         pcfg["active_hosts"],
@@ -339,7 +356,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     rc, out = 3, ""
                     for via in cands:
                         rc, out = W.run_out("fit", via, rest, project=project, list=True, hosts=hosts_arg)
-                        if rc == 0:
+                        if rc != 255:
                             break
                     return {"rc": rc, "out": out, "err": ""}
                 if sub == "rm" and len(rest) == 2:
@@ -382,7 +399,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
         add_fence: dict = {}
         if sub == "add" and len(rest) == 2:
             QCTL.check_queue_path(rest[0], rest[1])
-            target_pool = QCTL.pool_for_target(hid)
+            target_pool = QCTL.pool_for_target(hid, who=who)
             if project:
                 if target_pool and (is_pool_id(hid) or hid.startswith("pool:")):
                     t_home, t_sa = target_pool.get("worker_home"), False
@@ -438,9 +455,12 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
                 o.err("[labmon] 没有可用的在用主机可写入历史峰值水印")
                 return o.done(3)
         elif is_pool_id(hid) or hid.startswith("pool:"):
-            pcfg = resolve_pool(hid)
+            pcfg = resolve_pool(hid, who=who)
             if pcfg is None:
-                o.err("[labmon] 主机清单（hosts.toml）尚未配置共有型算力池（[pools.<id>]）")
+                if who is not None and who.role != "admin":
+                    o.err(f"[labmon] 你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
+                else:
+                    o.err("[labmon] 主机清单（hosts.toml）尚未配置共有型算力池（[pools.<id>]）")
                 return o.done(3)
             act = {str(h["id"]): h for h in active_hosts()}
             targets = [act[x] for x in pcfg["active_hosts"] if x in act and (may is None or may(x))]
@@ -537,8 +557,11 @@ def check(pid: str, text: str, may=None, *, probe: bool = False) -> dict:
                 continue
             ok_ids.append(h["id"])
             n_queues += len(C.probe_spec(cfg, h)["queues"])
-        hosts_s = f"：{'、'.join(ok_ids)}" if ok_ids else ""
-        o.p(f"[labmon] 校验通过：{pid}（{len(ok_ids)} 台主机{hosts_s}，{n_queues} 条清单）；加 --probe 看探针规格")
+        if not ok_ids and not denied:
+            o.p(f"[labmon] 校验通过：{pid}（尚无已登记清单；可用主机与共有算力池将在 labmon queue new / worker add 登记后自动关联，查看可用资源请运行 labmon host list）")
+        else:
+            hosts_s = f"：{'、'.join(ok_ids)}" if ok_ids else ""
+            o.p(f"[labmon] 校验通过：{pid}（{len(ok_ids)} 台主机{hosts_s}，{n_queues} 条清单）；加 --probe 看探针规格")
         for hid in denied:
             o.p(f"# {hid}（没开给你用：不列连接信息与探针规格，要用找管理员开）")
     if ign:
@@ -905,16 +928,32 @@ def my_disk(who: U.Ident, snap: dict | None = None) -> dict:
     return o.done(0, data=d)
 
 
-def records(pid: str, host: str | None = None, cat: str | None = None, q: str | None = None, limit: int = 30, see=None) -> dict:
-    """labmon records（#52）：本项目所用主机上算它的记录（records.project_rows，与项目页时间线的事件同一规则），新的在前，最多 limit 条。
+def records(pid: str, host: str | None = None, cat: str | None = None, q: str | None = None, limit: int = 30, see=None, *, who: U.Ident | None = None) -> dict:
+    """labmon records（#52）：本项目所用主机（含 compute_scope 可用共有池入口）上算它的记录（records.project_rows，与项目页时间线的事件同一规则），新的在前，最多 limit 条。
     see：看的人能看哪些（users.visible）。data 是记录行。"""
     o = Out()
     psnap = load_json(PJ.out_dir(pid) / "snapshot.json", None) or {}
-    hosts = [h["id"] for h in psnap.get("hosts") or []]
-    if host and host not in hosts:
-        o.err(f"[labmon] 主机 {host} 不在项目 {pid} 用的主机里（{'、'.join(hosts) or '还没有'}）")
-        return o.done(3, data=[])
-    rows = project_rows(pid, hosts, host, cat, q, limit, see)
+    sc = PJ.compute_scope(pid, who=who)
+    pool_hids = sorted(sc.get("pool_host_ids") or ())
+    hosts = list(dict.fromkeys([*(h["id"] for h in psnap.get("hosts") or [] if h.get("id")), *pool_hids]))
+    host_filter: str | set[str] | None = host
+    if host:
+        if is_pool_id(host) or host.startswith("pool:"):
+            try:
+                pcfg = resolve_pool(host, who=who)
+            except ConfigError as e:
+                o.err(f"[labmon] {e}")
+                return o.done(3, data=[])
+            cand = {host} | ({pcfg["host_id"], f"pool:{pcfg['id']}"} if pcfg else set())
+            matched = cand & set(hosts)
+            if not matched:
+                o.err(f"[labmon] 主机 {host} 不在项目 {pid} 用的主机里（{'、'.join(hosts) or '还没有'}）")
+                return o.done(3, data=[])
+            host_filter = matched
+        elif host not in hosts:
+            o.err(f"[labmon] 主机 {host} 不在项目 {pid} 用的主机里（{'、'.join(hosts) or '还没有'}）")
+            return o.done(3, data=[])
+    rows = project_rows(pid, hosts, host_filter, cat, q, limit, see)
     if not rows:
         o.p("[labmon] 没有符合的记录")
     for e in rows:

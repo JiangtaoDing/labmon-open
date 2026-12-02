@@ -36,7 +36,7 @@ from stat import S_ISDIR
 from . import lan as L
 from . import workerctl as W
 from .config import (HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
-                     host_users, is_admin_private_host, is_other_private_host, is_pool_id, load, member_owner, pool_host_id, pools, resolve_pool, sched,
+                     host_users, is_admin_private_host, is_other_private_host, is_pool_id, load, member_owner, pool_host_id, pool_id_of, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
 from .state import load_json, load_rows, save_json, snapshot, state_dir, state_root, write_atomic
@@ -259,11 +259,13 @@ def compute_scope(pid: str, *, who=None, hosts: list[dict] | None = None, pool_m
         for item in configured:
             if _is_pool_ref(item):
                 try:
-                    pcfg = resolve_pool(item, pm)
+                    pcfg = resolve_pool(item, pm, who=actor)
                 except ConfigError:
                     pcfg = None
                 if pcfg is None:
-                    stale.append(item)
+                    pid_raw = pool_id_of(item) if item.startswith(POOL_PREFIX) else None
+                    if not (pid_raw and pid_raw in pm):
+                        stale.append(item)
                 elif _actor_can_pool(pcfg["id"], actor, pm) and pcfg["id"] not in matched_pools:
                     matched_pools.append(pcfg["id"])
             else:
@@ -288,8 +290,13 @@ def compute_scope(pid: str, *, who=None, hosts: list[dict] | None = None, pool_m
             if h is not None and not is_other_private_host(h, actor) and hid_s not in pool_hosts:
                 pool_hosts.append(hid_s)
     pool_host_ids = {pool_host_id(pool_id) for pool_id in matched_pools} | {f"{POOL_PREFIX}{pool_id}" for pool_id in matched_pools}
-    if len(pm) == 1 and matched_pools:
-        pool_host_ids.add(POOL)
+    if matched_pools:
+        try:
+            rp = resolve_pool(POOL, pm, who=actor)
+        except ConfigError:
+            rp = None
+        if rp and rp["id"] in matched_pools:
+            pool_host_ids.add(POOL)
 
     borrowed_hosts: list[str] = []
     for hid, h in act_by_id.items():
@@ -368,7 +375,7 @@ def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] |
 
     if _is_pool_ref(t):
         try:
-            pcfg = resolve_pool(t, pm)
+            pcfg = resolve_pool(t, pm, who=who)
         except ConfigError:
             return None
         if pcfg is None:
@@ -435,7 +442,7 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_o
                     raise ConfigError("可用算力列表中包含空白项")
                 if _is_pool_ref(s):
                     try:
-                        pcfg = resolve_pool(s, pm)
+                        pcfg = resolve_pool(s, pm, who=who)
                     except ConfigError:
                         if s in old_set:
                             key = s
@@ -445,6 +452,8 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_o
                         if pcfg is None:
                             if s in old_set:
                                 key = s
+                            elif who is not None and who.role != "admin":
+                                raise ConfigError(f"你不是共有算力池 {s} 的成员或该算力池不存在，不能将其加入项目可用算力")
                             else:
                                 raise ConfigError(f"未配置共有算力池 {s}")
                         else:
@@ -642,7 +651,8 @@ def put_config(pid: str, text: str, files: dict | None = None, base: str | None 
         if not p.is_file() and base is not None:
             raise Refused(412, f"看板上没有项目 {pid}：要重新登记，请去掉上次同步的版本再推")
         if not ops and _guarded(text) != _guarded(p.read_text() if p.is_file() else ""):
-            raise Refused(403, "这次推改了 [[hosts]] 或 [[queues]]（连哪台主机、在主机上跑什么检查、读哪些文件）：经接口改这两段要管理员的 admin 令牌从内网入口推"
+            raise Refused(403, "这次推改了 [[hosts]] 或 [[queues]]（连哪台主机、在主机上跑什么检查、读哪些文件）：普通用户无需在 monitor.toml 里写主机与队列，"
+                               "删除 [[hosts]] / [[queues]] 后重推即可，看板会自动关联可用主机与算力池；管理员经接口改这两段需用 admin 令牌从内网入口推"
                                "（labmon login --admin 后 labmon project push --admin）；别的项照常能推")
         return dict(_store(pid, text, files, cfg, owner, by), archived=gone)
 

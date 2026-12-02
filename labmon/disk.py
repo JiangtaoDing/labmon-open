@@ -125,6 +125,78 @@ def settings() -> dict:
     return {"owners": s.get("owners") or {}, "limits": s.get("limits") or {}}
 
 
+def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None = None) -> str:
+    """解析账号在共享盘上对应的一级目录名（供 user_root_prefix 的 {disk_dir} 占位符使用，不新增扫盘或 SSH）：
+    - 候选来源：① owners.json 中归属等于 person（若有）或 user（不分大小写）的一级目录名；
+      ② 全局快照 disk.owners 中非公共且 name 匹配 person（或 user，不分大小写）条目的 dirs；
+      过滤掉空串、.、.. 与含 /、\\、\\x00 的非法段。
+    - 优先级：候选中与 user.lower() 同名优先 → 其次与 person.lower() 同名 → 否则按字母序取第一个有效候选；
+      若均无，回退返回 user.lower()。"""
+    u_low = (user or "").strip().lower()
+    p_clean = person.strip() if isinstance(person, str) else ""
+    p_low = p_clean.lower()
+    want_owners = {x for x in (p_low, u_low) if x}
+
+    def _valid_seg(seg) -> str | None:
+        if not isinstance(seg, str):
+            return None
+        s = seg.strip()
+        if not s or s in (".", "..") or "/" in s or "\\" in s or "\x00" in s:
+            return None
+        return s
+
+    cands: list[str] = []
+    seen: set[str] = set()
+
+    def _add(seg) -> None:
+        s = _valid_seg(seg)
+        if s and s not in seen:
+            seen.add(s)
+            cands.append(s)
+
+    try:
+        owners_map = settings().get("owners") or {}
+    except Exception:
+        owners_map = {}
+    explicit_owners: dict[str, str] = {}
+    for top, own in owners_map.items():
+        if not (isinstance(top, str) and isinstance(own, str) and own.strip()):
+            continue
+        ts = _valid_seg(top)
+        os_val = own.strip()
+        if ts:
+            explicit_owners[ts] = os_val
+            if os_val != PUBLIC and os_val.lower() in want_owners:
+                _add(ts)
+
+    cur_snap = snapshot() if snap is None else snap
+    dk = (cur_snap or {}).get("disk") if isinstance(cur_snap, dict) else None
+    for entry in (dk.get("owners") or []) if isinstance(dk, dict) else []:
+        if not isinstance(entry, dict) or entry.get("public"):
+            continue
+        ename = entry.get("name")
+        if isinstance(ename, str) and ename.strip().lower() in want_owners:
+            for d in entry.get("dirs") or []:
+                ds = _valid_seg(d)
+                if not ds:
+                    continue
+                # 若 owners.json 已将该目录显式重新分配给他人或公共目录，忽略尚未刷新的旧快照条目
+                cur_own = explicit_owners.get(ds)
+                if cur_own is not None and (cur_own == PUBLIC or cur_own.lower() not in want_owners):
+                    continue
+                _add(ds)
+
+    if not cands:
+        return u_low
+    for target in (u_low, p_low):
+        if not target:
+            continue
+        hit = next((c for c in cands if c.lower() == target), None)
+        if hit is not None:
+            return hit
+    return sorted(cands)[0]
+
+
 def set_owner(top: str, owner: str | None) -> dict:
     """一级目录归给谁（人名或「公共」）；owner 为空就回到缺省（与名字对得上的人，否则目录名本身）。"""
     top = (top or "").strip().strip("/")
@@ -306,15 +378,20 @@ def _ours(hosts: list[dict], units: dict, ser: dict, grow: dict, gone: dict, t: 
         roots.setdefault(p, set()).add(d.rstrip("/"))
     of = lambda u: next((p for d, p in projects.items() if u == d.rstrip("/") or u.startswith(d.rstrip("/") + "/")), None)   # noqa: E731
     dirs, pend = [], {}
+    root_p = (v.get("root") or "").rstrip("/")
     for u, r in units.items():
-        if not u.startswith(base + "/"):
-            continue
         p = of(u)
+        if not u.startswith(base + "/") and p is None:
+            continue
         if r.get("b") is None:
             pend[p] = pend.get(p, 0) + 1
             continue
         d24, d7 = grow.get(u, (0, 0))
-        dirs.append({"u": u, "name": u[len(base) + 1:], "b": r["b"], "t": r.get("t"), "p": p, "d24": d24, "d7": d7,
+        if u.startswith(base + "/"):
+            uname = u[len(base) + 1:]
+        else:
+            uname = u[len(root_p) + 1:] if root_p and u.startswith(root_p + "/") else u
+        dirs.append({"u": u, "name": uname, "b": r["b"], "t": r.get("t"), "p": p, "d24": d24, "d7": d7,
                      "n": r.get("n"), "m": r.get("m"), "top": (r.get("top") or [])[:5]})
     rows = [dict(r, host=e["id"]) for e in sh for r in load_rows(usage_file(e["id"]))
             if r.get("t", 0) >= t - JOBS_S and r.get("p") in roots and r.get("root")]          # 只认清单任务：单元申请没有 root

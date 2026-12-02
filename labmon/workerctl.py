@@ -33,7 +33,7 @@ from pathlib import Path
 from . import agent as AG
 from . import lan as L
 from . import lease as LS
-from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, hosts_file, is_agent, is_other_private_host, is_pool_id, is_standalone, pool_home, shell_path, user_hosts
+from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_other_private_host, is_pool_id, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -51,13 +51,40 @@ def host_conf(hid: str) -> dict:
     return h
 
 
-def via_candidates(hid: str, home: str | tuple | None = None) -> list[dict]:
-    """返回可代办 hid 登记操作的主机候选列表（在线且 worker 运行中的排最前，供 via 与 run_out 连接失败回退共用）：
-    - 在用主机返回它自己；
-    - 已归还、清单已无或共有池入口（is_pool_id）返回同共享域的所有在用主机（非独立主机），优先按全局快照把在线主机排前。"""
+def _rank_online(cands: list[dict]) -> list[dict]:
+    """按全局快照把在线且 worker 运行中的候选主机排前（稳定排序）。"""
+    snap_hosts = {str(e.get("id")): e for e in (snapshot() or {}).get("hosts") or []}
+    if snap_hosts:
+        cands.sort(key=lambda h: 0 if (snap_hosts.get(str(h["id"])) and not snap_hosts[str(h["id"])].get("error")
+                                       and snap_hosts[str(h["id"])].get("worker_up")) else 1)
+    return cands
+
+
+def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers: bool = False, who=None) -> list[dict]:
+    """返回可代办 hid 登记/共享盘操作的主机候选列表（在线且 worker 运行中的排最前，供 via、run_out、project_init 与 queuectl 共用）：
+    - 在用主机返回它自己；当 fallback_peers=True 且为非独立共享盘主机时，将同 worker_home 其余在用非独立主机按在线健康排前作为 rc==255 备选
+      （严格排除他人个人私有主机，对普通用户还须满足 users.may_host 权限边界）；
+    - 已归还、清单已无或共有池入口（is_pool_id）返回同共享域的非私有在用主机（非独立主机），优先按全局快照把在线主机排前。"""
+    from . import users as U
     act = active_hosts()
+    non_admin = who is not None and getattr(who, "role", None) != "admin"
     if any(str(h["id"]) == hid for h in act):
-        return [host_conf(hid)]
+        h0 = host_conf(hid)
+        if not fallback_peers or is_standalone(h0):
+            return [h0]
+        key = home_key(h0)
+        rest = [
+            x for x in act
+            if str(x["id"]) != hid
+            and not is_standalone(x)
+            and not is_other_private_host(x, who)
+            and (not non_admin or U.may_host(who, str(x["id"])))
+        ]
+        peers = []
+        while (o := home_host(key, rest)) is not None:
+            peers.append(host_conf(str(o["id"])))
+            rest.remove(o)
+        return [h0, *_rank_online(peers)]
     if is_pool_id(hid) and home is None:                 # 共有型算力池（#24、#212）：登记在对应池的 worker_home 下，经共用该目录的在用主机代办
         home = pool_home(hid)
         if home is None:
@@ -66,7 +93,7 @@ def via_candidates(hid: str, home: str | tuple | None = None) -> list[dict]:
     if old_h and is_standalone(old_h):
         raise ConfigError(f"{hid} 是独立主机且已不在用，没有共享盘代办主机：它的登记现在动不了")
     key = home_key(old_h) if old_h else (("shared", home.rstrip("/")) if isinstance(home, str) else home)
-    cands, rest = [], list(act)
+    cands, rest = [], [x for x in act if not is_other_private_host(x, who)]
     if key:
         while (o := home_host(key, rest)) is not None:
             cands.append(host_conf(str(o["id"])))
@@ -74,11 +101,7 @@ def via_candidates(hid: str, home: str | tuple | None = None) -> list[dict]:
     if not cands:
         show = key[-1] if isinstance(key, tuple) else (key or "不知道在哪")
         raise ConfigError(f"{hid} 已不在用，又没有与它共用 worker 目录（{show}）的在用主机：它的登记现在动不了")
-    snap_hosts = {str(e.get("id")): e for e in (snapshot() or {}).get("hosts") or []}
-    if snap_hosts:
-        cands.sort(key=lambda h: 0 if (snap_hosts.get(str(h["id"])) and not snap_hosts[str(h["id"])].get("error")
-                                       and snap_hosts[str(h["id"])].get("worker_up")) else 1)
-    return cands
+    return _rank_online(cands)
 
 
 def via(hid: str, home: str | tuple | None = None) -> dict:
@@ -166,29 +189,60 @@ def worker_env(h: dict) -> str:
     return " ".join(parts)
 
 
+def _ssh_hint(h: dict) -> str:
+    """格式化一条主机用于传代码提示的 SSH 目标写法。"""
+    s = h.get("ssh")
+    if not s:
+        return str(h.get("id") or "")
+    port = h.get("port", 22)
+    return f"{s}（端口 {port}）" if port and int(port) != 22 else str(s)
+
+
 def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
     """一条连接：建规范目录（和 projects/<名称>/），更新根目录 README，列出现有的环境、数据集与权重。返回 (退出码, 输出)。
-    独立主机（is_standalone）建立 labmon/.tmp 与 projects/<名称>/{code,queues,runs} 隔离分层并写独立机版 README；
-    公共固定独立主机对普通用户按唯一 user_root_prefix_for 建到其受控目录（缺省 <data_root>/users/<账号>/projects/<名称>/），管理员不受限。"""
+    - 支持共有算力池入口 pool / pool:<id>（按 resolve_pool(..., who=who) 解析，经 via_candidates 优先选池内在线健康机，SSH 255 回退同池下一台）；
+    - 独立主机（is_standalone）建立 labmon/.tmp 与 projects/<名称>/{code,queues,runs} 隔离分层并写独立机版 README；
+    - 公共固定独立主机或配置了 user_root_prefix 围栏的共有池主机，对普通用户按唯一 queuectl.user_root_prefix_for 建到其受控目录
+      （<user_pref>/projects/<名称>/，若 user_pref 已以 /projects 结尾则 <user_pref>/<名称>/）；共有池受控目录模式绝不覆写公共 README.md；管理员不受限。"""
     from . import queuectl as QCTL
-    h = host_conf(hid)
-    if who is not None and is_other_private_host(h, who):
-        raise ConfigError(f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
-    root = h["data_root"].rstrip("/")
-    proj_rel: str | None = None
-    proj_base: str | None = None
-    if is_standalone(h):
-        user_pref, _, _ = QCTL.user_root_prefix_for(who, host_cfg=h)
+
+    want_pool = is_pool_id(hid) or str(hid).startswith("pool:")
+    pcfg: dict | None = None
+    if want_pool:
+        pcfg = resolve_pool(hid, who=who)
+        if pcfg is None:
+            if who is not None and getattr(who, "role", None) != "admin":
+                raise ConfigError(f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
+            raise ConfigError("主机清单（hosts.toml）尚未配置共有型算力池（[pools.<id>]）")
+        active = [str(x) for x in (pcfg.get("active_hosts") or [])]
+        if not active:
+            raise ConfigError(f"算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机")
+        active_set = set(active)
+        cands = [c for c in via_candidates(pcfg["host_id"], pcfg.get("worker_home"), who=who) if str(c["id"]) in active_set]
+        if not cands:
+            cands = _rank_online([host_conf(x) for x in active])
+    else:
+        h = host_conf(hid)
+        if who is not None and is_other_private_host(h, who):
+            raise ConfigError(f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
+        pcfg = host_pool(hid)
+        cands = [h]
+
+    h0 = cands[0]
+    if not want_pool and is_standalone(h0):
+        root = h0["data_root"].rstrip("/")
+        proj_rel: str | None = None
+        proj_base: str | None = None
+        user_pref, _, _ = QCTL.user_root_prefix_for(who, host_cfg=h0)
         if user_pref:
-            if h.get("user_root_prefix"):
+            if h0.get("user_root_prefix"):
                 base = user_pref.rstrip("/")
                 proj_base = base if base.endswith("/projects") else f"{base}/projects"
             else:
                 proj_rel = f"users/{who.name}/projects"
-    if is_agent(h):
-        return AG.project_init(h, name, proj_rel=proj_rel, proj_base=proj_base)
-    rq = shell_path(root)
-    if is_standalone(h):
+        if is_agent(h0):
+            return AG.project_init(h0, name, proj_rel=proj_rel, proj_base=proj_base)
+        rq = shell_path(root)
         if proj_base:
             pbq = shell_path(proj_base)
             proj_cmd = (
@@ -203,7 +257,7 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
                       f"cat > README.md.new && mv README.md.new README.md && "
                       f"for d in envs datasets weights; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
                       f" && echo {shlex.quote(done_msg)}")
-            return ssh(h, remote, committed("data_root_standalone_readme.md"))
+            return ssh(h0, remote, committed("data_root_standalone_readme.md"))
         rel_base = proj_rel or "projects"
         rel_q = "/".join(shlex.quote(seg) for seg in rel_base.split("/"))
         proj = (f"{rel_q}/{shlex.quote(name)}/code {rel_q}/{shlex.quote(name)}/queues {rel_q}/{shlex.quote(name)}/runs"
@@ -216,13 +270,49 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
                   f"cat > README.md.new && mv README.md.new README.md && "
                   f"for d in envs datasets weights; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
                   + (f" && echo {shlex.quote(done_msg)}" if done_msg else ""))
-        return ssh(h, remote, committed("data_root_standalone_readme.md"))
-    proj = f"projects/{shlex.quote(name)}" if name else "projects"
-    remote = (f"cd {rq} && mkdir -p envs datasets weights archive {proj} && "
-              f"cat > README.md.new && mv README.md.new README.md && "
-              f"for d in envs datasets weights; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
-              + (f" && echo {shlex.quote(f'已建 {root}/projects/{name}/')}" if name else ""))
-    return ssh(h, remote, committed("data_root_readme.md"))
+        return ssh(h0, remote, committed("data_root_standalone_readme.md"))
+
+    def _run_shared(hc: dict) -> tuple[int, str]:
+        root = hc["data_root"].rstrip("/")
+        rq = shell_path(root)
+        user_pref, _, _ = QCTL.user_root_prefix_for(who, pool_cfg=pcfg, host_cfg=hc)
+        via_note = f"（本次经 {hc['id']} 执行）" if (want_pool or pcfg) else ""
+        tip_msg = (
+            f"共享盘同池各机互通，可通过 {_ssh_hint(hc)} 传代码{via_note}，共用资源位于 {root}/{{envs,datasets,weights}}"
+            if (want_pool or pcfg) else ""
+        )
+        if user_pref:
+            base = user_pref.rstrip("/")
+            proj_base = base if base.endswith("/projects") else f"{base}/projects"
+            target_dir = f"{proj_base}/{name}" if name else proj_base
+            tq = shell_path(target_dir)
+            done_msg = f"已建 {target_dir}/" if name else f"个人项目目录：{target_dir}/"
+            remote = (
+                f"mkdir -p {tq} && "
+                f"for d in envs datasets weights; do if [ -d {rq}/\"$d\" ]; then echo \"$d/：$(ls {rq}/\"$d\" | tr '\\n' ' ')\"; fi; done && "
+                f"echo {shlex.quote(done_msg)}"
+                + (f" && echo {shlex.quote(tip_msg)}" if tip_msg else "")
+            )
+            return ssh(hc, remote)
+        proj = f"projects/{shlex.quote(name)}" if name else "projects"
+        done_msg = f"已建 {root}/projects/{name}/" if name else (f"项目目录：{root}/projects/" if (want_pool or pcfg) else "")
+        remote = (
+            f"cd {rq} && mkdir -p envs datasets weights archive {proj} && "
+            f"cat > README.md.new && mv README.md.new README.md && "
+            f"for d in envs datasets weights; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
+            + (f" && echo {shlex.quote(done_msg)}" if done_msg else "")
+            + (f" && echo {shlex.quote(tip_msg)}" if tip_msg else "")
+        )
+        return ssh(hc, remote, committed("data_root_readme.md"))
+
+    last_rc, last_out = 255, ""
+    for hc in cands:
+        rc, out = _run_shared(hc)
+        if rc == 255 and len(cands) > 1:
+            last_rc, last_out = rc, out
+            continue
+        return rc, out
+    return last_rc, last_out
 
 
 def override_each(action: str, kind: str, target: str | None, hosts: list[str], until: float | None = None, now: bool = False,
@@ -654,7 +744,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
             return 2, str(e)
     if sub in CHANGE or (sub == "clean" and opts.get("yes")):
         LS.need(f"worker {sub}")
-    cands = via_candidates(hid, home) if (sub == "rm" or is_pool_id(hid)) else [host_conf(hid)]
+    cands = via_candidates(hid, home, who=who) if (sub == "rm" or is_pool_id(hid)) else [host_conf(hid)]
     h = cands[0]
     if who is not None and not is_pool_id(hid):
         target_h = next((x for x in all_hosts() if str(x.get("id")) == str(hid)), None) or h

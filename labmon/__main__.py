@@ -37,7 +37,7 @@
     labmon queue kill <host|pool> <job> [--project P] [--requeue] [--root R] [--json]  受控终止单个运行中任务（进程组优雅 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）
     labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
-    labmon project init <主机> [项目名]                     按共享盘目录规范建目录（给了项目名连 projects/<项目名>/ 一起建），列出可共用的环境与数据集
+    labmon project init <主机|pool|pool:<id>> [项目名]      按共享盘/算力池/独立机目录规范建目录（给了项目名连项目目录一起建），列出可共用的环境与数据集
     labmon project push|pull [-c monitor.toml]               把项目目录里的配置推到看板上（第一次推就是登记）/ 拉回看板上的（页面上改的；见 projsync.py）
     labmon project push --admin [-c monitor.toml]            改了 [[hosts]]、[[queues]] 时：用 labmon login --admin 建的管理员令牌推
     labmon project archive|restore <项目 id>                 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回（见 projects.py）
@@ -160,6 +160,12 @@ def cmd_host(argv: list[str]) -> int:
             mode = "独占，仅经池入口提交" if p.get("exclusive", True) else "开放，允许直投单台"
             hs = "、".join(p.get("active_hosts") or []) or "暂无在用主机"
             print(f"  共有算力池 {p['host_id']}（{p.get('label') or p['id']}，{mode}）：主机 {hs}")
+            u_root = p.get("user_root")
+            d_root = p.get("data_root")
+            if u_root:
+                print(f"    你的项目目录：{u_root}（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
+            elif d_root:
+                print(f"    共享盘目录：{str(d_root).rstrip('/')}/projects/（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
         if a.project and not r["hosts"] and not (r.get("pools") or []):
             print(f"[labmon] 项目 {a.project} 当前范围内暂无可用主机或算力池：请前往看板项目「管理 → 主机与队列 → 可用算力」开启")
         return 0
@@ -1245,7 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
                                                "archive", "push", "pull"],
                     help="service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），"
                          "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（push/pull/init/archive/restore），fleet 的动作（status/probe/boot/import）")
-    ap.add_argument("target", nargs="?", help="host / worker / fleet 的主机 id；project init 的主机；project archive / restore 的项目 id；notify test 的文字")
+    ap.add_argument("target", nargs="?", help="host / worker / fleet 的主机 id；project init 的主机或算力池（<主机|pool|pool:<id>>）；project archive / restore 的项目 id；notify test 的文字")
     ap.add_argument("rest", nargs="*", help="worker add / rm 的 ROOT JOBS；worker fit 的任务名；project init 的项目名；fleet import 的 Json 文件")
     ap.add_argument("--gpus", help="worker add：这条队列只用这些卡（nvidia-smi 序号，逗号分隔）")
     ap.add_argument("--project", help="worker add / reset-hist 必写（worker clean 可选）：看板的项目 id（monitor.toml 里的 id；pause、focus、借卡的“只给谁用”都按它认）")
@@ -1313,7 +1319,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[labmon] {e}", file=sys.stderr)
                 return 2
         if a.sub not in ("init", "archive", "restore") or not a.target or len(a.rest) > (a.sub == "init"):
-            ap.error("用法：labmon project push|pull [-c monitor.toml] | labmon project init <主机> [项目名] | labmon project archive|restore <项目 id>")
+            ap.error("用法：labmon project push|pull [-c monitor.toml] | labmon project init <主机|pool|pool:<id>> [项目名] | labmon project archive|restore <项目 id>")
         if a.sub == "init":
             return client.run("POST", "/api/project/init", {"host": a.target, "name": a.rest[0] if a.rest else None}, ap=ap)
         r = _call("POST", f"/project/{a.sub}", {"project": a.target})

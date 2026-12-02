@@ -135,7 +135,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_share, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_pair, host_share, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, cat_of, log_events,
                       project_host_events, records, report, report_headers, tell, triage_report)
@@ -1091,7 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if is_pool_id(hid) or hid.startswith("pool:"):
                     try:
-                        p = resolve_pool(hid)
+                        p = resolve_pool(hid, who=who)
                     except ConfigError as e:
                         raise U.Denied(400, str(e)) from e
                     U.need_host(who, p["host_id"] if p else hid)
@@ -1138,13 +1138,26 @@ class Handler(BaseHTTPRequestHandler):
                     U.need_pause(who, pid)
             self._guard(guard)
         elif r.own == "init":
-            U.need_host(who, s("host"))
+            hid = s("host")
+            if is_pool_id(hid) or hid.startswith("pool:"):
+                try:
+                    p = resolve_pool(hid, who=who)
+                except ConfigError as e:
+                    raise U.Denied(400, str(e)) from e
+                U.need_host(who, p["host_id"] if p else hid)
+            else:
+                U.need_host(who, hid)
         elif r.own == "wait":                          # 等的任务（项目/任务）也只许他自己项目的
             U.need_project(who, s("project"))
             for j in _strings(body, "jobs"):
                 U.need_project(who, WT.job_key(j, s("project"))[0])
-        elif r.own == "override":                      # 暂停：项目是他的，--host 只许他能用的，暂停与恢复要是他下的（项目级、逐台，users.need_pause，#16、#27）
+        elif r.own == "override":                      # 暂停：项目是他的，--host 只许他能用的（支持 pool[:<id>] 展开），暂停与恢复要是他下的（项目级、逐台，users.need_pause，#16、#27）
             pid, pause, hosts = s("target"), path.rsplit("/", 1)[-1] in ("pause", "resume"), _strings(body, "hosts")
+            if hosts:
+                try:
+                    hosts = expand_pool_hosts(hosts, who=who)
+                except ConfigError as e:
+                    raise U.Denied(400, str(e)) from e
             for h in hosts:
                 U.need_host(who, h)
 
@@ -1163,7 +1176,7 @@ class Handler(BaseHTTPRequestHandler):
             elif is_pool_id(hid) or hid.startswith("pool:"):
                 res_err = None
                 try:
-                    p = resolve_pool(hid)
+                    p = resolve_pool(hid, who=who)
                 except ConfigError as e:
                     res_err = e
                 if sub == "rm" and p is None and len(args) == 2:
@@ -1208,7 +1221,15 @@ class Handler(BaseHTTPRequestHandler):
             snap = snapshot()
             items = _reg_items(body, move=path.endswith("/move"))
             if path.endswith("/move"):
-                U.need_host(who, s("to"))
+                to_h = s("to")
+                if is_pool_id(to_h) or to_h.startswith("pool:"):
+                    try:
+                        p = resolve_pool(to_h, who=who)
+                    except ConfigError as e:
+                        raise U.Denied(400, str(e)) from e
+                    U.need_host(who, p["host_id"] if p else to_h)
+                else:
+                    U.need_host(who, to_h)
                 for it in items:
                     pid, root, jobs, host = (it[k] for k in ("project", "root", "jobs", "host"))
                     U.need_project(who, pid)
@@ -1567,7 +1588,7 @@ class Handler(BaseHTTPRequestHandler):
             n = max(1, min(int(q.get("limit") or 30), 1000))
         except ValueError:
             return self._json(400, {"error": "limit 要写数字"})
-        return self._json(200, A.records(pid, q.get("host") or None, q.get("cat") or None, q.get("q") or None, n, U.visible(who)))
+        return self._json(200, A.records(pid, q.get("host") or None, q.get("cat") or None, q.get("q") or None, n, U.visible(who), who=who))
 
     def _standby(self, path: str) -> bool:
         """备用（#163）：写请求（POST、PUT）到主那台做，回 409；登录、账号、部署照收（standby_ok）。回了就是 True。
@@ -2151,13 +2172,16 @@ class Handler(BaseHTTPRequestHandler):
             if verb in ("drain", "undrain") and s("target"):
                 U.need_host(who, s("target"))
             elif hosts:
-                for h in hosts:
-                    U.need_host(who, h)
+                try:
+                    exp_hosts = expand_pool_hosts(hosts, who=who)
+                except ConfigError:
+                    exp_hosts = None
+                if exp_hosts is not None:
+                    for h in exp_hosts:
+                        U.need_host(who, h)
             allowed = None
             if who.role != "admin" and verb == "pause" and now and not hosts:
-                allowed = [str(h["id"]) for h in own_hosts(who)]
-                for hid in allowed:
-                    U.need_host(who, hid)
+                allowed = [str(h["id"]) for h in own_hosts(who) if U.may_host(who, str(h["id"]))]
             r, what = A.override(verb, s("target"), hosts or None, num("until"), now, immediate_hosts=allowed,
                                  by=who.name, check=self.guard, own=who.role != "admin", who=who), f"{verb} {s('target')}"
         elif act == "project/init":
@@ -2630,10 +2654,12 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
     if not to or not items:
         raise ConfigError("没说搬到哪台、搬哪几条")
     if is_pool_id(to) or str(to).startswith("pool:"):
-        pcfg = resolve_pool(str(to))
+        pcfg = resolve_pool(str(to), who=who)
         if pcfg:
             to = pcfg["host_id"]
         elif pool is None:
+            if who is not None and who.role != "admin":
+                raise ConfigError(f"你没有使用算力池 {to} 的权限或未配置该算力池")
             raise ConfigError(f"未配置算力池 {to}（先在 hosts.toml 里定义 [pools.<id>]）")
     elif pool is None:
         if ep := PO.exclusive_pool(to):

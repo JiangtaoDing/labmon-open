@@ -319,11 +319,14 @@ def project_mine(e: dict, pid: str) -> bool:
     return schedule_project(e) in (None, pid)
 
 
-def project_rows(pid: str, hosts, host: str | None = None, cat: str | None = None, q: str | None = None,
+def project_rows(pid: str, hosts, host: str | set[str] | list[str] | tuple[str, ...] | None = None, cat: str | None = None, q: str | None = None,
                  limit: int | None = None, see=None) -> list[dict]:
-    """labmon records（#52）：项目 pid 的记录，新的在前。hosts 是它所用的主机（项目快照里的）；给了 host 只看那台（不是它用的就没有）。
+    """labmon records（#52）：项目 pid 的记录，新的在前。hosts 是它所用的主机（项目快照里的，含可用共有池入口）；给了 host 只看命中它的（不是它用的就没有）。
     取 hosts 上算它的（project_mine），加上对它下的项目级暂停与优先（记录里没有主机）。see 同 records。"""
-    hs = {host} & set(hosts) if host else set(hosts)
+    if isinstance(host, (set, list, tuple)):
+        hs = {str(x) for x in host} & set(hosts)
+    else:
+        hs = {host} & set(hosts) if host else set(hosts)
 
     def keep(e):
         on = {e.get("host"), *(e.get("hosts") or [])} - {None}
