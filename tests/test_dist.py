@@ -928,3 +928,144 @@ raise SystemExit(main(["host", "list"]))
             )
             rel_conf = tomllib.loads((rel_home / ".config/labmon/client.toml").read_text(encoding="utf-8"))
             self.assertTrue(Path(rel_conf["servers"][0]["ca"]).is_file())
+
+    def test_skill_probe_handles_untrusted_mount_oserror(self):
+        """#499：Windows 下遇到不受信任装入点（如 WinError 448）或 EACCES OSError 时，skill 体检与同步不中断主命令。"""
+        import errno
+
+        home, data = self.root / "win448-home", self.root / "win448-data"
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".agents/skills").mkdir(parents=True)
+        (home / ".gemini/config/skills").mkdir(parents=True)
+
+        c = "d" * 40
+        venv = data / "labmon/versions" / c
+        pkg = venv / "lib/python3.11/site-packages/labmon"
+        src = pkg / "skills/lab-experiments"
+        src.mkdir(parents=True)
+        (pkg / "_build.py").write_text(f'COMMIT = "{c}"\n', encoding="utf-8")
+        (src / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
+        fixed = data / "labmon/skills/lab-experiments"
+        fixed.parent.mkdir(parents=True)
+        fixed.symlink_to(src)
+
+        err_448 = OSError(errno.EACCES, "无法遍历不受信任的装入点")
+        err_perm = OSError(errno.EACCES, "权限不足")
+
+        # 1) _entry_state：软链 exists() 抛 OSError -> broken + error
+        claude_link = home / ".claude/skills/lab-experiments"
+        claude_link.symlink_to(fixed)
+        orig_exists = Path.exists
+
+        def bad_exists(p):
+            if p == claude_link:
+                raise err_448
+            return orig_exists(p)
+
+        with patch.object(Path, "exists", bad_exists):
+            st = dist._entry_state(claude_link, fixed)
+        self.assertEqual(st["status"], "broken")
+        self.assertEqual(st["target"], str(fixed))
+        self.assertIn("无法遍历不受信任的装入点", st["error"])
+
+        # 2) _entry_state：软链子文件 SKILL.md 的 is_file() 抛 OSError -> broken + error
+        orig_is_file = Path.is_file
+
+        def bad_skill_is_file(p):
+            if p == claude_link / "SKILL.md":
+                raise err_perm
+            return orig_is_file(p)
+
+        with patch.object(Path, "is_file", bad_skill_is_file):
+            st = dist._entry_state(claude_link, fixed)
+        self.assertEqual(st["status"], "broken")
+        self.assertIn("权限不足", st["error"])
+
+        # 3) _entry_state：非软链 NTFS Junction（is_symlink=False）上 is_dir() 抛 OSError -> broken + error
+        bad_junc = home / ".agents/skills/lab-experiments"
+        bad_junc.mkdir()
+        orig_is_dir = Path.is_dir
+
+        def bad_junc_is_dir(p):
+            if p == bad_junc:
+                raise err_448
+            return orig_is_dir(p)
+
+        with patch.object(Path, "is_dir", bad_junc_is_dir):
+            st = dist._entry_state(bad_junc, fixed)
+        self.assertEqual(st["status"], "broken")
+        self.assertIsNone(st["target"])
+        self.assertIn("无法遍历不受信任的装入点", st["error"])
+
+        # 4) _entry_state：Windows 托管副本在 _managed_sig() 读取/遍历抛 OSError -> broken + error
+        win_copy = home / ".gemini/config/skills/lab-experiments"
+        win_copy.mkdir()
+        (win_copy / dist.MANAGED_SKILL_MARK).write_text("sig\n", encoding="utf-8")
+        (win_copy / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
+        with patch.object(dist, "_is_win", return_value=True), \
+                patch.object(dist, "_managed_sig", side_effect=err_perm):
+            st = dist._entry_state(win_copy, fixed)
+        self.assertEqual(st["status"], "broken")
+        self.assertEqual(st["target"], str(fixed))
+        self.assertIn("权限不足", st["error"])
+
+        # 5) _skill_entries：单个客户端目录 is_dir() 抛 OSError 时跳过，不影响其余客户端
+        def bad_claude_root(p):
+            if p == home / ".claude":
+                raise err_448
+            return orig_is_dir(p)
+
+        with patch.object(Path, "home", return_value=home), patch.object(Path, "is_dir", bad_claude_root):
+            found = dist._skill_entries()
+        self.assertNotIn(claude_link, found)
+        self.assertIn(win_copy, found)
+
+        # 6) _link_skill：单入口 OSError 隔离——软链 exists() 抛 OSError 按断链自动修复，非软链坏装入点输出可读提示并继续同步其余入口
+        shutil.rmtree(win_copy)
+        claude_link.unlink()
+        claude_link.symlink_to(self.root / "untrusted-target")
+        repaired = {"done": False}
+
+        def bad_link_exists(p):
+            if p == claude_link and not repaired["done"]:
+                raise err_448
+            return orig_exists(p)
+
+        orig_sync_dir = dist._sync_dir
+
+        def track_sync(dst, s):
+            if dst == claude_link:
+                repaired["done"] = True
+            return orig_sync_dir(dst, s)
+
+        with patch.dict(os.environ, {"HOME": str(home), "XDG_DATA_HOME": str(data)}), \
+                patch.object(Path, "home", return_value=home), \
+                patch.object(Path, "exists", bad_link_exists), \
+                patch.object(Path, "is_dir", bad_junc_is_dir), \
+                patch.object(dist, "_sync_dir", track_sync):
+            notes = dist._link_skill(src)
+        self.assertEqual(claude_link.readlink(), fixed)
+        self.assertTrue(any("已自动修复断链" in n and str(claude_link) in n and "无法遍历不受信任的装入点" in n for n in notes))
+        self.assertTrue(any("无法访问" in n and str(bad_junc) in n and "无法遍历不受信任的装入点" in n for n in notes))
+        self.assertEqual(win_copy.readlink(), fixed)
+
+        # 7) skill_status_lines / skill_problem_hint 透出简短 error 原因，且外层对意外 OSError 兜底不抛出
+        sample = {
+            "fixed": {"path": str(fixed), "status": "ok", "target": str(src)},
+            "entries": [{"path": str(bad_junc), "status": "broken", "target": None, "error": "无法遍历不受信任的装入点"}],
+            "ok": False,
+        }
+        lines = dist.skill_status_lines(sample)
+        self.assertTrue(any("断链：无法遍历不受信任的装入点" in line for line in lines))
+        with patch.object(dist, "installed", return_value=True):
+            hint_inst = dist.skill_problem_hint(sample)
+        self.assertIn("断链：无法遍历不受信任的装入点", hint_inst)
+        with patch.object(dist, "installed", return_value=False):
+            hint_dev = dist.skill_problem_hint(sample)
+        self.assertIn("无法遍历不受信任的装入点", hint_dev)
+
+        with patch.object(dist, "skill_status", side_effect=err_448):
+            fb_lines = dist.skill_status_lines()
+            fb_hint = dist.skill_problem_hint()
+        self.assertTrue(any("体检失败" in line and "无法遍历不受信任的装入点" in line for line in fb_lines))
+        self.assertIn("无法遍历不受信任的装入点", fb_hint)

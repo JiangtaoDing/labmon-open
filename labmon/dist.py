@@ -406,22 +406,43 @@ SKILL_STATUS_TEXT = {
 }
 
 
+def _os_err(err: OSError) -> str:
+    return err.strerror or str(err)
+
+
+def _probe(path: Path, attr: str):
+    """安全调用 Path 探测方法（exists/is_dir/is_file/is_symlink/readlink），捕获 Windows WinError 448/1920 或 EACCES 等 OSError。"""
+    try:
+        return getattr(path, attr)(), None
+    except OSError as err:
+        return None, err
+
+
+def _path_is(path: Path, attr: str) -> bool:
+    return bool(_probe(path, attr)[0])
+
+
+def _entry_label(info: dict) -> str:
+    text = SKILL_STATUS_TEXT.get(info["status"], info["status"])
+    return f"{text}：{info['error']}" if info.get("error") else text
+
+
 def _skill_entries() -> list[Path]:
     """各客户端的 skill 入口：装了 Claude Code（~/.claude）、Codex（~/.agents 或 ~/.codex）、Gemini/Antigravity（~/.gemini）的才建；已有 ~/.codex/skills 下的就只认那个。"""
     home = Path.home()
-    out = [home / ".claude/skills" / SKILL] if (home / ".claude").is_dir() else []
+    out = [home / ".claude/skills" / SKILL] if _path_is(home / ".claude", "is_dir") else []
     codex = home / ".codex/skills" / SKILL
     if os.path.lexists(codex):
         out.append(codex)
-    elif (home / ".agents").is_dir() or (home / ".codex").is_dir():
+    elif _path_is(home / ".agents", "is_dir") or _path_is(home / ".codex", "is_dir"):
         out.append(home / ".agents/skills" / SKILL)
-    if (home / ".gemini").is_dir():
+    if _path_is(home / ".gemini", "is_dir"):
         out.append(home / ".gemini/config/skills" / SKILL)
     return out
 
 
 def _remove_path(p: Path) -> None:
-    if p.is_symlink() or not p.is_dir():
+    if _path_is(p, "is_symlink") or not _path_is(p, "is_dir"):
         p.unlink()
     else:
         shutil.rmtree(p)
@@ -431,25 +452,52 @@ def _entry_state(path: Path, fixed: Path | None) -> dict:
     """核对单个入口状态：fixed 为 None 时测固定入口本身，否则测客户端入口。"""
     is_fixed = fixed is None
     if not os.path.lexists(path):
-        st = "no_skill" if (is_fixed and installed() and not (skill_of(HERE) / "SKILL.md").is_file()) else "missing"
+        st = "no_skill" if (is_fixed and installed() and not _path_is(skill_of(HERE) / "SKILL.md", "is_file")) else "missing"
         return {"path": str(path), "status": st, "target": None}
-    if path.is_symlink():
-        try:
-            target = path.readlink()
-        except OSError:
-            return {"path": str(path), "status": "broken", "target": None}
-        if not path.exists():
+    is_link, err = _probe(path, "is_symlink")
+    if err is not None:
+        return {"path": str(path), "status": "broken", "target": None, "error": _os_err(err)}
+    if is_link:
+        target, err = _probe(path, "readlink")
+        if err is not None:
+            return {"path": str(path), "status": "broken", "target": None, "error": _os_err(err)}
+        exists, err = _probe(path, "exists")
+        if err is not None:
+            return {"path": str(path), "status": "broken", "target": str(target), "error": _os_err(err)}
+        if not exists:
             return {"path": str(path), "status": "broken", "target": str(target)}
         if not is_fixed and target != fixed:
             return {"path": str(path), "status": "stale_copy", "target": str(target)}
-        if not (path / "SKILL.md").is_file():
+        has_skill, err = _probe(path / "SKILL.md", "is_file")
+        if err is not None:
+            return {"path": str(path), "status": "broken", "target": str(target), "error": _os_err(err)}
+        if not has_skill:
             return {"path": str(path), "status": "no_skill", "target": str(target)}
         return {"path": str(path), "status": "ok", "target": str(target)}
-    if _is_win() and path.is_dir() and (path / MANAGED_SKILL_MARK).is_file() and (path / "SKILL.md").is_file():
-        if is_fixed:
-            return {"path": str(path), "status": "ok", "target": None}
-        if fixed is not None and fixed.exists() and _managed_sig(path) == _managed_sig(fixed):
-            return {"path": str(path), "status": "ok", "target": str(fixed)}
+    is_dir, err = _probe(path, "is_dir")
+    if err is not None:
+        return {"path": str(path), "status": "broken", "target": None, "error": _os_err(err)}
+    if _is_win() and is_dir:
+        has_mark, err = _probe(path / MANAGED_SKILL_MARK, "is_file")
+        if err is not None:
+            return {"path": str(path), "status": "broken", "target": None, "error": _os_err(err)}
+        has_skill, err = _probe(path / "SKILL.md", "is_file")
+        if err is not None:
+            return {"path": str(path), "status": "broken", "target": None, "error": _os_err(err)}
+        if has_mark and has_skill:
+            if is_fixed:
+                return {"path": str(path), "status": "ok", "target": None}
+            if fixed is not None:
+                fixed_ok, err = _probe(fixed, "exists")
+                if err is not None:
+                    return {"path": str(path), "status": "broken", "target": str(fixed), "error": _os_err(err)}
+                if fixed_ok:
+                    try:
+                        same = _managed_sig(path) == _managed_sig(fixed)
+                    except OSError as err:
+                        return {"path": str(path), "status": "broken", "target": str(fixed), "error": _os_err(err)}
+                    if same:
+                        return {"path": str(path), "status": "ok", "target": str(fixed)}
     return {"path": str(path), "status": "stale_copy", "target": None}
 
 
@@ -464,15 +512,18 @@ def skill_status() -> dict:
 
 def skill_status_lines(st: dict | None = None) -> list[str]:
     """把 skill_status() 排成可读的体检摘要行（labmon update、labmon skill status/sync 共用）。"""
-    st = skill_status() if st is None else st
+    try:
+        st = skill_status() if st is None else st
+    except OSError as err:
+        return [f"提示：skill 入口体检失败（{_os_err(err)}），不影响主命令执行"]
     f = st["fixed"]
-    lines = [f"skill 固定入口：{f['path']} [{SKILL_STATUS_TEXT.get(f['status'], f['status'])}]" +
+    lines = [f"skill 固定入口：{f['path']} [{_entry_label(f)}]" +
              (f" -> {f['target']}" if f.get("target") else "")]
     if not st["entries"]:
         lines.append("客户端入口：未检测到 ~/.claude、~/.agents、~/.codex 或 ~/.gemini")
     for e in st["entries"]:
         extra = f" -> {e['target']}" if e.get("target") else ""
-        lines.append(f"客户端入口：{e['path']} [{SKILL_STATUS_TEXT.get(e['status'], e['status'])}]{extra}")
+        lines.append(f"客户端入口：{e['path']} [{_entry_label(e)}]{extra}")
     has_stale = f["status"] == "stale_copy" or any(e["status"] == "stale_copy" for e in st["entries"])
     has_missing_or_broken = (f["status"] in ("missing", "broken") or
                              any(e["status"] in ("missing", "broken") for e in st["entries"]))
@@ -486,82 +537,122 @@ def skill_status_lines(st: dict | None = None) -> list[str]:
 def skill_problem_hint(st: dict | None = None) -> str | None:
     """本地 skill 入口有异常时返回一句简短提示；正常返回 None。
     仓库直跑模式（not installed()）下不要求走固定入口，只对客户端断链给出提醒。"""
-    st = skill_status() if st is None else st
-    if not installed():
-        broken = [e["path"] for e in st["entries"] if e["status"] == "broken"]
-        if not broken:
+    try:
+        st = skill_status() if st is None else st
+        if not installed():
+            broken = [f"{e['path']}（{e['error']}）" if e.get("error") else e["path"]
+                      for e in st["entries"] if e["status"] == "broken"]
+            if not broken:
+                return None
+            return f"检测到断链的 skill 入口（{', '.join(broken)}），请检查软链目标并重读 SKILL.md"
+        bad = []
+        if st["fixed"]["status"] != "ok":
+            bad.append(f"固定入口 {st['fixed']['path']}（{_entry_label(st['fixed'])}）")
+        for e in st["entries"]:
+            if e["status"] != "ok":
+                bad.append(f"{e['path']}（{_entry_label(e)}）")
+        if not bad:
             return None
-        return f"检测到断链的 skill 入口（{', '.join(broken)}），请检查软链目标并重读 SKILL.md"
-    bad = []
-    if st["fixed"]["status"] != "ok":
-        bad.append(f"固定入口 {st['fixed']['path']}（{SKILL_STATUS_TEXT.get(st['fixed']['status'], st['fixed']['status'])}）")
-    for e in st["entries"]:
-        if e["status"] != "ok":
-            bad.append(f"{e['path']}（{SKILL_STATUS_TEXT.get(e['status'], e['status'])}）")
-    if not bad:
-        return None
-    need_force = st["fixed"]["status"] == "stale_copy" or any(e["status"] == "stale_copy" for e in st["entries"])
-    fix = "labmon update --force-skill（或 labmon skill sync --force）" if need_force else "labmon skill sync（或 labmon update）"
-    return f"本地 skill 入口异常：{'；'.join(bad)}；运行 {fix} 修复并重读 {skill_entry()}/SKILL.md"
+        need_force = st["fixed"]["status"] == "stale_copy" or any(e["status"] == "stale_copy" for e in st["entries"])
+        fix = "labmon update --force-skill（或 labmon skill sync --force）" if need_force else "labmon skill sync（或 labmon update）"
+        return f"本地 skill 入口异常：{'；'.join(bad)}；运行 {fix} 修复并重读 {skill_entry()}/SKILL.md"
+    except OSError as err:
+        return f"本地 skill 入口体检失败（{_os_err(err)}），请检查客户端 skills 目录权限或装入点"
 
 
 def _link_skill(src: Path, *, force: bool = False) -> list[str]:
     """固定入口指到 src；各客户端入口缺失或断链时自动建/修，已有旧副本或指向别处时默认告警不覆盖、force=True 一键覆盖。持 install.lock 调。"""
-    if not (src / "SKILL.md").is_file():
+    if not _path_is(src / "SKILL.md", "is_file"):
         return []
     fixed = skill_entry()
-    if os.path.lexists(fixed) and not fixed.is_symlink():
-        managed_fixed = _is_win() and fixed.is_dir() and (fixed / MANAGED_SKILL_MARK).is_file()
+    fixed_link, err = _probe(fixed, "is_symlink")
+    if err is not None:
+        return [f"skill 固定入口 {fixed} 检查失败（{_os_err(err)}）"]
+    if os.path.lexists(fixed) and not fixed_link:
+        fixed_dir, dir_err = _probe(fixed, "is_dir")
+        if dir_err is not None and not force:
+            return [f"告警：skill 固定入口 {fixed} 无法访问（{_os_err(dir_err)}），没有更新；请检查装入点或权限，或运行 labmon update --force-skill（或 labmon skill sync --force）尝试覆盖"]
+        managed_fixed = _is_win() and bool(fixed_dir) and _path_is(fixed / MANAGED_SKILL_MARK, "is_file")
         if not force and not managed_fixed:
             return [f"告警：skill 固定入口 {fixed} 已被占用，没有更新；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖，或移开后跑 labmon update"]
         try:
             _remove_path(fixed)
         except OSError as err:
-            return [f"skill 固定入口 {fixed} 没能覆盖（{err.strerror or err}）"]
+            return [f"skill 固定入口 {fixed} 没能覆盖（{_os_err(err)}）"]
     try:
         fixed.parent.mkdir(parents=True, exist_ok=True)
         _sync_dir(fixed, src)
     except OSError as err:
-        return [f"skill 固定入口 {fixed} 没能更新（{err.strerror or err}）"]
+        return [f"skill 固定入口 {fixed} 没能更新（{_os_err(err)}）"]
     entries, notes = _skill_entries(), []
     for e in entries:
-        if e.is_symlink() and e.readlink() == fixed:
+        is_link, link_err = _probe(e, "is_symlink")
+        if link_err is not None:
+            notes.append(f"告警：{e} 检查失败（{_os_err(link_err)}），已跳过")
             continue
-        if e.is_symlink() and not e.exists():          # 断链：默认自动修复
-            old_target = e.readlink()
-            try:
-                _sync_dir(e, fixed)
-            except OSError as err:
-                notes.append(f"{e} 断链没能修复（{err.strerror or err}），把 {fixed} 软链到所用客户端的 skills 目录")
+        if is_link:
+            target, target_err = _probe(e, "readlink")
+            exists, exists_err = _probe(e, "exists")
+            if target_err is None and target == fixed and exists_err is None and exists:
                 continue
-            notes.append(f"已自动修复断链 {e}（原指向 {old_target} → 现指向 {fixed}）")
-            continue
-        if os.path.lexists(e):
-            if _is_win() and not e.is_symlink() and e.is_dir() and (e / MANAGED_SKILL_MARK).is_file():
+            if target_err is not None or exists_err is not None or not exists:          # 断链或目标不可访问：默认自动修复
+                if target_err is not None:
+                    old_desc = f"原链接异常：{_os_err(target_err)}"
+                elif exists_err is not None:
+                    old_desc = f"原指向 {target}，{_os_err(exists_err)}"
+                else:
+                    old_desc = f"原指向 {target}"
                 try:
                     _sync_dir(e, fixed)
                 except OSError as err:
-                    notes.append(f"{e} 同步更新失败（{err.strerror or err}）")
+                    notes.append(f"{e} 断链没能修复（{_os_err(err)}），把 {fixed} 软链到所用客户端的 skills 目录")
                     continue
+                notes.append(f"已自动修复断链 {e}（{old_desc} → 现指向 {fixed}）")
                 continue
-            now = f"指向 {e.readlink()}" if e.is_symlink() else "是旧副本目录或文件"
-            if not force:
-                notes.append(f"告警：{e} 已有（{now}），没改；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖为随命令行更新的入口")
-                continue
-            try:
-                _remove_path(e)
-                _sync_dir(e, fixed)
-            except OSError as err:
-                notes.append(f"{e} 强制覆盖失败（{err.strerror or err}）")
-                continue
-            notes.append(f"已强制覆盖 {e}（原为 {now} → 现指向 {fixed}，随命令行更新）")
+            now = f"指向 {target}"
+        elif os.path.lexists(e):
+            is_dir, dir_err = _probe(e, "is_dir")
+            if dir_err is not None:
+                if not force:
+                    notes.append(f"告警：{e} 无法访问（{_os_err(dir_err)}），没改；请检查装入点或权限，或运行 labmon update --force-skill（或 labmon skill sync --force）尝试覆盖")
+                    continue
+                now = f"无法访问：{_os_err(dir_err)}"
+            else:
+                if _is_win() and is_dir:
+                    has_mark, mark_err = _probe(e / MANAGED_SKILL_MARK, "is_file")
+                    if mark_err is not None:
+                        if not force:
+                            notes.append(f"告警：{e} 无法访问（{_os_err(mark_err)}），没改；请检查装入点或权限，或运行 labmon update --force-skill（或 labmon skill sync --force）尝试覆盖")
+                            continue
+                        now = f"无法访问：{_os_err(mark_err)}"
+                    elif has_mark:
+                        try:
+                            _sync_dir(e, fixed)
+                        except OSError as err:
+                            notes.append(f"{e} 同步更新失败（{_os_err(err)}）")
+                        continue
+                    else:
+                        now = "是旧副本目录或文件"
+                else:
+                    now = "是旧副本目录或文件"
         else:
             try:
                 _sync_dir(e, fixed)
             except OSError as err:                     # 建不了只提示：命令已切换好，不能因此报成装失败
-                notes.append(f"{e} 建不了（{err.strerror or err}），把 {fixed} 软链到所用客户端的 skills 目录")
+                notes.append(f"{e} 建不了（{_os_err(err)}），把 {fixed} 软链到所用客户端的 skills 目录")
                 continue
             notes.append(f"已把 skill 装到 {e}（指向 {fixed}，随命令行更新）")
+            continue
+        if not force:
+            notes.append(f"告警：{e} 已有（{now}），没改；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖为随命令行更新的入口")
+            continue
+        try:
+            _remove_path(e)
+            _sync_dir(e, fixed)
+        except OSError as err:
+            notes.append(f"{e} 强制覆盖失败（{_os_err(err)}）")
+            continue
+        notes.append(f"已强制覆盖 {e}（原为 {now} → 现指向 {fixed}，随命令行更新）")
     if not entries:
         notes.append(f"skill 在 {fixed}（随命令行更新）：未检测到 ~/.claude、~/.agents、~/.codex 或 ~/.gemini，把它软链到所用客户端的 skills 目录")
     return notes
