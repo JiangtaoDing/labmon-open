@@ -6,7 +6,7 @@ const {mkCtx, run, fire, freezeClock, leak, ADMIN_ME} = require("../dom.js");
 const BAD = "<i id=x>&\"'<!--<script>alert(1)</script>";
 const BADESC = "&lt;i id=x&gt;&amp;&quot;&#39;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;";
 const ROUTES = [
-  "#/", "#/pool", "#/host/srv-a", "#/host/srv-b", "#/host/没有的主机", "#/log", "#/log?host=srv-a&cat=op&q=x", "#/fleet", "#/fleet/people", "#/fleet/disk",
+  "#/", "#/pool", "#/host/srv-a", "#/host/srv-b", "#/host/没有的主机", "#/log", "#/log?host=srv-a&cat=op&q=x", "#/fleet", "#/fleet/standalone", "#/fleet/colab", "#/fleet/people", "#/fleet/disk",
   "#/fleet/srv/srv-a", "#/fleet/srv/srv-b", "#/fleet/srv/srv-d", "#/fleet/srv/srv-e", "#/fleet/srv/srv-f", "#/fleet/srv/srv-g", "#/fleet/srv/gone",
   "#/fleet/people/OWNER", "#/fleet/people/ME", "#/fleet/people/NEWBIE", "#/fleet/people/GONE", "#/fleet/people/+", "#/fleet/new/pool-public", "#/fleet/auto", "#/fleet/guard",
   "#/fleet/srv/srv-h", "#/fleet/renew", "#/fleet/renew/srv-d", "#/p/proj-a", "#/p/proj-a/manage", "#/p/proj-b/manage", "#/p/没有的项目/manage", "#/archived",

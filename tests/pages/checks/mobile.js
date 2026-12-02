@@ -105,4 +105,103 @@ module.exports = function register(ctx) {
       assertAllTablesInScroll(ph, label);
     }
   });
+
+  t("mobile", "#448 手机端 4 主 + 1 窄更多底栏、项目浮层与可编辑底栏持久化及越权过滤", () => {
+    const {ovSrc, OV, OVU, ADMIN_ME, OWNER_ME, accCtx} = ctx;
+    has(ovHtml, ".tb.tb-more", "overview.html 须为稍窄「更多」定义 .tb.tb-more");
+    has(ovHtml, 'id="projpop"', "overview.html 须包含底栏多项目浮层容器 #projpop");
+
+    // 1. 管理员默认 4 主 + 1 窄更多：总览 / 项目 / SCM / 独立机 + 更多
+    const A = accCtx(OV, ADMIN_ME, "#/");
+    page(A, "#/");
+    const aBar = el(A, "tabbar").innerHTML;
+    clean(aBar, "#448 管理员手机底栏");
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>SCM</span>", "<span>独立机</span>", "<span>更多</span>"]) {
+      has(aBar, lbl, `管理员默认底栏应包含 ${lbl}`);
+    }
+    has(aBar, 'class="tb tb-more"', "最右「更多」应使用稍窄样式 .tb-more");
+    ok((aBar.match(/class="tb\b/g) || []).length === 5, "管理员默认底栏应为 4 主 + 1 更多共 5 格");
+
+    // 2. 普通用户默认 4 主 + 1 窄更多：总览 / 项目 / 主机 / Colab + 更多
+    const U = accCtx(OVU, OWNER_ME, "#/");
+    page(U, "#/");
+    const uBar = el(U, "tabbar").innerHTML;
+    clean(uBar, "#448 普通用户手机底栏");
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>主机</span>", "<span>Colab</span>", "<span>更多</span>"]) {
+      has(uBar, lbl, `普通用户默认底栏应包含 ${lbl}`);
+    }
+    ok(!uBar.includes("人员"), "普通用户底栏不得出现人员与账号");
+
+    // 3. 「项目」多项目浮层（管理员有 2 个项目）与单项目直达（普通用户有 1 个项目）
+    run(A, `PROJ_POP = true; drawNav();`);
+    const pp = el(A, "projpop").innerHTML;
+    clean(pp, "#448 多项目浮层");
+    has(pp, "选择项目"); has(pp, 'href="#/p/proj-a"'); has(pp, 'href="#/p/proj-b"');
+    ok(run(U, `tabbarCatalog(route()).find(x => x.id === "projects").href`) === "#/p/proj-a", "单可见项目时「项目」槽位应直达该项目");
+
+    // 4. 编辑底栏：进入编辑态、增删、满 4 提示、调序、持久化、恢复默认
+    run(A, `tabbarEditAct("edit")`);
+    const ed0 = el(A, "morep").innerHTML;
+    clean(ed0, "#448 底栏编辑态");
+    has(ed0, "编辑底栏"); has(ed0, "恢复默认"); has(ed0, "完成"); has(ed0, "固定");
+    // 满 4 个时再加入应提示
+    run(A, `tabbarEditAct("toggle", "pool")`);
+    has(el(A, "morep").innerHTML, "底栏最多放 4 项");
+    // 移出 fleet:slots，加入 pool，左移 pool 调序
+    run(A, `tabbarEditAct("rm", "fleet:slots")`);
+    run(A, `tabbarEditAct("toggle", "pool")`);
+    run(A, `tabbarEditAct("left", "pool")`);
+    const saved = run(A, `ST.get(tabbarKey())`);
+    ok(JSON.stringify(saved) === JSON.stringify(["home", "projects", "pool", "fleet:standalone"]), "调序与增删结果应持久化进 ST：" + JSON.stringify(saved));
+    has(el(A, "tabbar").innerHTML, "<span>算力池</span>");
+    // 恢复默认
+    run(A, `tabbarEditAct("reset")`);
+    ok(run(A, `ST.get(tabbarKey())`) === null, "恢复默认应清空自定义槽位");
+    has(el(A, "tabbar").innerHTML, "<span>SCM</span>");
+
+    // 5. 越权/失效槽位自动过滤：普通用户若本地存了 fleet:people 与已删除项目，渲染时自动剔除；全失效则回退默认
+    run(U, `ST.set(tabbarKey(), ["fleet:people", "p:deleted-proj", "host:gone"])`);
+    const uFallback = run(U, `tabbarSlots(route()).ids`);
+    ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "fleet:standalone", "fleet:colab"]), "失效或越权槽位应自动过滤并回退默认：" + JSON.stringify(uFallback));
+
+    // 6. Codex P1 回归：tabbarCatalog 必须直接复用 navModel 的主机状态（lan_off=true 且保留旧 worker_up=true 时必须显示「本机不在内网」而非「运行中」）
+    const SLan = JSON.parse(JSON.stringify(OV));
+    SLan.hosts[0].lan_off = true;
+    SLan.hosts[0].worker_up = true;
+    const ALan = accCtx(SLan, ADMIN_ME, "#/");
+    const navSub = run(ALan, `navModel(route()).secs.find(g => g.id === "host").items[0].sub`);
+    const catSub = run(ALan, `tabbarCatalog(route()).find(x => x.id === "host:" + D.hosts[0].id).sub`);
+    ok(catSub === navSub && catSub.includes("本机不在内网"), `tabbarCatalog 主机状态应与 navModel 唯一一致：got=${catSub} want=${navSub}`);
+
+    // 7. Codex P2 回归：点击 #projpop 中项目链接后虽先重画清掉浮层，但仍须保留 fromBar=true 传给 nav(href, true)
+    const {fire} = ctx;
+    const AP = accCtx(OV, ADMIN_ME, "#/");
+    page(AP, "#/");
+    run(AP, `
+      globalThis.__navCalls = [];
+      const __origNav = nav;
+      nav = (href, bar) => { globalThis.__navCalls.push([href, !!bar]); return __origNav(href, bar); };
+      globalThis.__mkProjLink = href => {
+        let detached = false;
+        const a = {
+          getAttribute: k => k === "href" ? href : null,
+          closest: sel => {
+            if (sel === "#projpop a") return detached ? null : a;
+            if (sel === 'a[href^="#/"]') return a;
+            if (sel.includes("#projpop")) return detached ? null : a;
+            return null;
+          },
+        };
+        const origDraw = drawNav;
+        drawNav = (...args) => { detached = true; drawNav = origDraw; return origDraw(...args); };
+        return a;
+      };
+      PROJ_POP = true;
+    `);
+    fire(AP, "click", run(AP, `__mkProjLink("#/p/proj-a")`));
+    run(AP, `PROJ_POP = true;`);
+    fire(AP, "click", run(AP, `__mkProjLink("#/p/proj-b")`));
+    const navCalls = run(AP, `globalThis.__navCalls`);
+    ok(JSON.stringify(navCalls) === JSON.stringify([["#/p/proj-a", true], ["#/p/proj-b", true]]), "点击 #projpop 链接须以 bar=true 调用 nav：" + JSON.stringify(navCalls));
+  });
 };

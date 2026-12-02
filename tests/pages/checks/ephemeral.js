@@ -102,9 +102,9 @@ module.exports = function register(ctx) {
     const meUser = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "public", entry_name: "公网",
                     own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"],
                     colab: {enabled: false, balance: 85.5, rate: 1.96, active: 1}};
-    const A = mkCtx(ovSrc, S, {hash: "#/me", filename: "overview.js", path: "/pfx/", fetch: fakeFetch, me: meUser});
+    const A = mkCtx(ovSrc, S, {hash: "#/fleet/colab", filename: "overview.js", path: "/pfx/", fetch: fakeFetch, me: meUser});
     A.RR = RR;
-    page(A, "#/me");
+    page(A, "#/fleet/colab");
     await new Promise(r => setTimeout(r, 0));
     const meHtml = el(A, "view").innerHTML;
     clean(meHtml, "#288/#395 我的 Colab 聚合与近期用量");
@@ -201,8 +201,8 @@ module.exports = function register(ctx) {
     await run(C, "poll()");
     ok(!el(C, "view").innerHTML.includes("我的 Colab"), "关闭后总览应立即隐藏 Colab 摘要条");
     ok(run(C, "ME.colab.enabled") === false && run(C, "ME.colab.balance") === 71.2, "关闭时应保留 ME.colab 已有余额");
-    // 3) 在「我的账号」点击开启总览摘要：不等下次采集，D.my_colab 与 ME.colab 立即同步，切回总览立刻可见
-    page(C, "#/me");
+    // 3) 在「Colab」独立子页点击开启总览摘要：不等下次采集，D.my_colab 与 ME.colab 立即同步，切回总览立刻可见
+    page(C, "#/fleet/colab");
     await run(C, `accAct("colab-toggle")`);
     ok(run(C, "D.my_colab?.enabled") === true && run(C, "ME.colab?.enabled") === true, "colab-toggle 后应即时同步 D.my_colab 与 ME.colab");
     has(page(C, "#/"), "我的 Colab");

@@ -628,6 +628,8 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
          "owner": h.get("owner"), "data_root": h.get("data_root"),
          "allow_outside_root": bool(h.get("allow_outside_root")),
          "disk_warn_gb": h.get("disk_warn_gb"), "disk_stop_gb": h.get("disk_stop_gb"), "disk_quota_gb": h.get("disk_quota_gb"),
+         **({"cpu_quota": h.get("cpu_quota"), "mem_quota_gb": h.get("mem_quota_gb"), "vram_quota_gb": h.get("vram_quota_gb"),
+             "mps_vram_gb": h.get("mps_vram_gb"), "allow_shared_gpu": bool(h.get("allow_shared_gpu"))} if standalone else {}),
          "platform": {"job": h.get("platform_job")} if pk == "scm" and h.get("platform") else None}
     if lan_off and prev:
         e.update({k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "stopped", "series")})

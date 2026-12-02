@@ -40,7 +40,7 @@ module.exports = function register(ctx) {
       ok(!h.includes("请从内网入口操作，或为此管理员开启公网平台操作"), r + "：普通用户不该看到入口的说法");
     }
     has(side(U), 'href="#/me"', "侧栏的「我」");
-    has(page(U, "#/fleet"), "你名下当前没有持有的服务器");
+    has(page(U, "#/fleet"), "你名下当前没有持有的 SCM 服务器");
     has(page(U, "#/fleet/people"), "组内人员与账号管理只有管理员看得到");
     has(page(U, "#/admin/users"), "组内人员与账号管理只有管理员看得到");
     page(U, "#/log"); ok(!/平台操作/.test(el(U, "top").innerHTML), "记录的分类里还有平台操作");
@@ -570,9 +570,9 @@ module.exports = function register(ctx) {
   ta("auth", "普通用户入口开放（#211，无池数据时安全降级）：我的资源侧栏、本人服务器/抽屉、本人共享盘与防泄密；poll 带 D.fleet 不误刷", async () => {
     const MEMBER_ME = {...OWNER_ME, fleet_person: "OWNER", pool_member: false};
     const U = accCtx(OVUM, MEMBER_ME);
-    // 1. 侧栏有「我的资源」两项（我的服务器、共享盘），无池数据时安全降级不报错，不含「人员」「保活守护」
+    // 1. 侧栏有「我的服务器」分组（SCM 平台、独立主机、Colab），无池数据时安全降级不报错，不含「人员」「保活守护」
     const sd = side(U);
-    has(sd, 'data-sec="myres"'); has(sd, "我的资源"); has(sd, 'href="#/fleet"'); has(sd, 'href="#/fleet/disk"');
+    has(sd, 'data-sec="myres"'); has(sd, "我的服务器"); has(sd, 'href="#/fleet"'); has(sd, 'href="#/fleet/standalone"'); has(sd, 'href="#/fleet/colab"');
     ok(!sd.includes("#/fleet/people") && !sd.includes("#/fleet/guard") && !sd.includes("#/fleet/pool"), "普通用户侧栏出现了人员、保活守护或旧算力池");
     // 2. 我的服务器页：含本人 srv-b、保留借用人名 ME、屏蔽对方项目 proj-b 与他人服务器、无平台操作与旧入池按钮
     const fl = page(U, "#/fleet"); clean(fl, "普通用户我的服务器");
@@ -739,13 +739,16 @@ module.exports = function register(ctx) {
     has(alMan, "已手动停用"); ok(!alMan.includes("看板会自动拉起"), "手动停用不应提示自动拉起");
   });
   ta("overview", "#241/#395 补齐前端实用入口：我的 Colab 近期用量、本地工作盘清理、单机指令撤销与普通用户空态导航", async () => {
-    // 1. 「我的账号 → 概览」的默认折叠「我的 Colab」区：#395 移除无头 CLI 接入命令块，改为近期使用情况空态
-    const meHtml = page(mkCtx(ovSrc, OV, {hash: "#/me", filename: "overview.js", path: "/pfx/"}), "#/me");
-    clean(meHtml, "我的账号 Colab 区");
-    has(meHtml, "我的 Colab"); has(meHtml, "默认关闭");
-    has(meHtml, "近期使用情况"); has(meHtml, "近 7 天"); has(meHtml, "近 30 天");
-    ok(!meHtml.includes("google-colab-cli 无头接入"), "我的 Colab 不应再保留 google-colab-cli 无头接入命令块");
-    ok(!meHtml.includes('href="api/client/ephemeral.py"'), "我的 Colab 不应再保留 labmon_ephemeral.py 下载链接");
+    // 1. 「Colab」独立子页（#/fleet/colab）：复用唯一 myColabBody，无头 CLI 命令块已移除；「我的账号（#/me）」不再重复展示 Colab
+    const colabCtx = mkCtx(ovSrc, OV, {hash: "#/fleet/colab", filename: "overview.js", path: "/pfx/"});
+    const colabHtml = page(colabCtx, "#/fleet/colab");
+    clean(colabHtml, "Colab 独立子页");
+    has(colabHtml, "我的 Colab"); has(colabHtml, "默认关闭");
+    has(colabHtml, "近期使用情况"); has(colabHtml, "近 7 天"); has(colabHtml, "近 30 天");
+    ok(!colabHtml.includes("google-colab-cli 无头接入"), "我的 Colab 不应再保留 google-colab-cli 无头接入命令块");
+    ok(!colabHtml.includes('href="api/client/ephemeral.py"'), "我的 Colab 不应再保留 labmon_ephemeral.py 下载链接");
+    const meHtml = page(colabCtx, "#/me");
+    ok(!meHtml.includes("我的 Colab"), "#/me 收口后不应再重复渲染我的 Colab");
 
     // 2. 独立主机本地工作盘缓存预览与清理（POST /api/worker/clean）
     const S = JSON.parse(JSON.stringify(OV));
@@ -909,12 +912,14 @@ module.exports = function register(ctx) {
     clean(admH, "#352 admin push popup xss");
     has(admH, 'data-pushcat="fleet_ops"'); has(admH, 'data-pushcat="service"');
 
-    // 3. 令牌页灰字提示 & 我的 Colab 用途说明
+    // 3. 令牌页灰字提示 & Colab 独立子页说明（#/me 不再重复 Colab 与外部主机）
     const tokH = page(U, "#/me/tokens");
     has(tokH, "labmon login", "令牌页应提示日常用 labmon login 自动生成");
     has(tokH, "一般无需手动新建", "令牌页应提示一般无需手动新建");
     const ovMeH = page(U, "#/me");
-    has(ovMeH, "Google Colab", "我的 Colab 应补一句简短用途说明");
+    ok(!ovMeH.includes("我的 Colab") && !ovMeH.includes("我的外部主机"), "#/me 收口后不应再包含 Colab 或外部主机区块");
+    const colabPageH = page(U, "#/fleet/colab");
+    has(colabPageH, "Google OAuth", "Colab 独立子页应说明不托管个人 Google OAuth 凭据");
 
     // 4. 普通用户无项目空首页引导卡片
     const emptySnap = JSON.parse(JSON.stringify(OVU));

@@ -490,11 +490,13 @@ module.exports = function register(ctx) {
     has(drw, "添加外部主机");
     has(drw, "保存并生成公钥");
     has(drw, "零私钥上传");
-    // 「我的账号」概览展示我的外部主机
+    // 「独立主机」子页（#/fleet/standalone）集中展示独立主机；「我的账号（#/me）」不再重复外部主机区块
+    const stPage = page(C, "#/fleet/standalone");
+    clean(stPage, "独立主机子页");
+    has(stPage, "ext-4090（外租）");
     const me = page(C, "#/me");
-    clean(me, "我的账号含外部主机");
-    has(me, "我的外部主机");
-    has(me, "ext-4090（外租）");
+    clean(me, "我的账号收口");
+    ok(!me.includes("我的外部主机"), "#/me 收口后不应再包含我的外部主机区块");
     // 恶意字符串转义检查
     const SE = JSON.parse(JSON.stringify(S));
     SE.hosts.find(x => x.id === "ext-4090").work_disk.root = "/work/" + BAD;

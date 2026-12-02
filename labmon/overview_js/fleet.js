@@ -290,15 +290,172 @@ function poolGroup([p, priv]) {
   return `<div class="pg"><div class="pg-hd"><b>${esc(p || "没写资源池")}</b><span class="chip">${priv ? "专用" : "公用"}</span><span class="sm mut">${head}</span></div>
     <div class="fwall">${poolMembers(p).map(fleetCard).join("")}${add}</div></div>`;
 }
-// 组内服务器页：指标与提醒条在上，下面分选项卡；当前选项卡写在地址里（#/fleet/people），刷新后不变
-const FTABS = [["slots", "服务器"], ["people", "人员"], ["disk", "共享盘"]];
+// 独立主机唯一列表与元数据缓存（#/fleet/standalone 与侧栏/顶栏共用；LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置）
+const standaloneHosts = () => (D.hosts || []).filter(h => h.standalone);
+const isOwnStandalone = h => !!(h?.standalone && ME?.name && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase());
+const STANDALONE_META = {byId: {}, at: 0, gen: 0, load: false, err: null};
+let SWK_MSG = null, SWK_ERR = null, SWK_T = 0;
+function standaloneLeave(r) {
+  if (r.kind !== "fleet" || r.tab !== "standalone") {
+    STANDALONE_META.at = 0;
+    if (POP?.k === "swk-stop") popClose();
+  }
+}
+async function standaloneLoad() {
+  if (STANDALONE_META.load || !LIVE || !ME) return;
+  STANDALONE_META.load = true;
+  STANDALONE_META.at = Date.now();
+  STANDALONE_META.gen = D.generated || 0;
+  try {
+    const r = await api("api/hosts", {cache: "no-store"}, {retry: true}), j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    const byId = {};
+    for (const h of j.hosts || []) if (h?.id && h.standalone && !h.returned) byId[h.id] = h;
+    STANDALONE_META.byId = byId;
+    STANDALONE_META.err = null;
+  } catch (e) { STANDALONE_META.err = e.message || String(e); }
+  STANDALONE_META.load = false;
+  render(false);
+}
+// 独立主机 worker 启停：启动直接复用 storage.js 的唯一 workerStartBtn；停止走 POST /api/worker/stop（admin=True）
+function standaloneWkBtn(h) {
+  if (!LIVE || !ME?.admin) return "";
+  if (!h.worker_up) return workerStartBtn(h);
+  const open = popIs("swk-stop", h.id);
+  const btn = `<button type="button" class="btn mini-btn danger" data-swk="open-stop" data-id="${esc(h.id)}" aria-haspopup="dialog" aria-expanded="${open}">停止 worker</button>`;
+  const body = !open ? "" : `<b>停止 ${esc(h.label || h.id)} 的 worker？</b><div class="rn-note">将向该主机发送 <code>worker stop</code>，停止后不再自动拉起，运行中任务不受影响。</div>${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
+  const go = `<button type="button" class="btn pri dz" data-swk="go-stop" data-id="${esc(h.id)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "执行中…" : "确认停止"}</button>`;
+  return popConfirm(btn, open, body, go, true);
+}
+async function standaloneWkAct(act, id) {
+  const h = standaloneHosts().find(x => x.id === id);
+  if (!h || !LIVE || !ME?.admin) return;
+  if (act === "open-stop") {
+    popToggle("swk-stop", id, {busy: false, err: null});
+    SWK_ERR = null;
+    return render(false);
+  }
+  if (act === "go-stop" && popIs("swk-stop", id) && !POP.busy) {
+    const pop = POP;
+    pop.busy = true; pop.err = null; render(false);
+    try {
+      const r = await postJSON("api/worker/stop", {host: id});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || (j.rc != null && j.rc !== 0)) throw new Error(j.error || j.out || "HTTP " + r.status);
+      if (POP === pop) popClose();
+      SWK_ERR = null;
+      SWK_MSG = {id, m: j.msg || "已停止 worker"};
+      clearTimeout(SWK_T);
+      SWK_T = setTimeout(() => { SWK_MSG = null; render(false); }, 15000);
+      render(false);
+      collectNow(true);
+    } catch (e) {
+      if (POP === pop) { pop.busy = false; pop.err = e.message || String(e); }
+      else SWK_ERR = {id, m: e.message || String(e)};
+      render(false);
+    }
+  }
+}
+function standaloneQuotaTags(h, meta) {
+  const src = {...h, ...(meta || {})}, tags = [];
+  if (src.cpu_quota != null) tags.push(`CPU ≤ ${src.cpu_quota} 核`);
+  if (src.mem_quota_gb != null) tags.push(`内存 ≤ ${src.mem_quota_gb} GiB`);
+  if (src.vram_quota_gb != null) tags.push(`单卡显存 ≤ ${src.vram_quota_gb} GiB`);
+  if (src.mps_vram_gb != null) tags.push(`MPS ≤ ${src.mps_vram_gb} GiB`);
+  tags.push(src.allow_shared_gpu ? "外部占卡时共享放行" : "外部占卡暂停放行");
+  return tags;
+}
+function standaloneTab() {
+  const stale = !STANDALONE_META.at || (D.generated && STANDALONE_META.gen !== D.generated);
+  if (LIVE && ME && !STANDALONE_META.load && stale) standaloneLoad();
+  const hs = standaloneHosts();
+  const selfView = LIVE && ME && !ME.admin;
+  const isAdm = !LIVE || !!ME?.admin;
+  const ownList = selfView ? hs.filter(isOwnStandalone) : hs;
+  const canAdd = LIVE && ME && (ME.admin ? canOps() : ME.write);
+  const upN = hs.filter(h => h.worker_up).length;
+  const agN = hs.filter(h => h.transport === "agent").length;
+  const sshN = hs.length - agN;
+  const it = (k, v, t = "") => `<span class="fs" ${t ? tip(t) : ""}><span class="mut">${k}</span><b>${v}</b></span>`;
+  const sum = `<div class="fsum">${[
+    it("独立主机", `${upN} / ${hs.length} 台在线`, `共 ${hs.length} 台（Agent ${agN} · SSH ${sshN}）`),
+    it("接入方式", `Agent ${agN} · SSH ${sshN}`),
+    selfView ? it("本人私有配额", `${ownList.length} / 3 台`, "普通用户最多接入 3 台私有独立主机；公共固定机不占配额") : "",
+  ].filter(Boolean).join("")}</div>`;
+  const addBtn = canAdd ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>` : "";
+  const cards = hs.map(h => {
+    const meta = STANDALONE_META.byId[h.id] || null;
+    const isAg = h.transport === "agent";
+    const own = isOwnStandalone(h);
+    const editable = canEditExt(h);
+    const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
+    const pkText = h.platform_kind === "other" ? "外租平台" : "自有机器";
+    const trBadge = `<span class="badge b-mute">${isAg ? "出站 Agent" : "入站 SSH"}</span>`;
+    const roleBadge = selfView
+      ? `<span class="badge ${own ? "b-ok" : "b-mute"}">${own ? "本人私有" : "公共固定机（只读）"}</span>`
+      : (h.owner ? `<span class="badge b-mute">归属 ${esc(h.owner)}</span>` : `<span class="badge b-mute">公共/管理员</span>`);
+    const kv = [
+      ["接入方式", `${isAg ? "出站 HTTPS Agent（免开 SSH）" : `入站 SSH${meta?.ssh ? ` · <code>${esc(meta.ssh)}${meta.port && meta.port !== 22 ? ":" + esc(meta.port) : ""}</code>` : ""}`} · ${pkText}`],
+      ["worker 状态", `${workerBadge(h)}${h.worker_up ? ` <span class="sm mut">· 运行 ${runN} · 等待 ${waitN}</span>` : ""}`],
+      ["防卡顿上限", standaloneQuotaTags(h, meta).map(x => `<span class="chip">${esc(x)}</span>`).join(" ")],
+    ];
+    if (isAdm) {
+      const users = Array.isArray(meta?.users) ? meta.users : null;
+      const ownTxt = h.owner ? `归属 <b>${esc(h.owner)}</b>` : "公共/管理员";
+      const usrTxt = users ? (users.length ? ` · 授权：${users.map(esc).join("、")}` : " · 授权：未单独指定") : "";
+      kv.splice(1, 0, ["归属与授权", `${ownTxt}${usrTxt}`]);
+    }
+    if (h.lease_end) {
+      kv.push(["租期", `<span ${tip(`${ts(h.lease_end)} 到期`)}>${leaseHtml(h.lease_end)}</span> <span class="sm mut">${ts(h.lease_end)} 到期</span>`]);
+    }
+    if (h.work_disk) {
+      const wd = h.work_disk;
+      kv.push(["本地工作盘", `<span style="${wd.low ? "color:var(--bad);font-weight:600" : ""}">剩 ${GB(wd.free)} / ${GB(wd.total)} GiB</span> <span class="sm mut">（${esc(wd.root || h.data_root || "")}）</span>`]);
+    }
+    const msg = (SWK_MSG?.id === h.id ? `<div class="rn-state">${esc(SWK_MSG.m)}</div>` : "")
+      + (WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "");
+    const err = (SWK_ERR?.id === h.id ? `<div class="rn-err">${esc(SWK_ERR.m)}</div>` : "")
+      + (WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : "");
+    const acts = [
+      `<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>`,
+      isAdm ? standaloneWkBtn(h) : "",
+      editable ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑</button>` : "",
+    ].filter(Boolean).join("");
+    return `<div class="scard" id="sc-${esc(h.id)}">
+      <div class="scard-hd">
+        <div class="scard-t"><span class="cdot" style="background:${hostDot(h)}"></span><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a><span class="sm mut">${esc(h.id)}</span>${trBadge}${roleBadge}</div>
+        <div class="scard-acts">${acts}</div>
+      </div>
+      ${kvHtml(kv)}${msg}${err}
+    </div>`;
+  }).join("");
+  const body = hs.length
+    ? `<div class="swall">${cards}</div>`
+    : `<div class="empty">还没有接入独立主机（支持实验室固定自有服务器、外租短租机、个人 Mac/WSL2/Linux；支持免入站 SSH 的出站 Agent 与零私钥上传 SSH）。</div>`;
+  return sum + `<section class="card"><div class="chd wrap"><b>独立主机</b><span class="sm mut">${selfView ? "本人私有独立主机可自助管理；管理员分配的公共固定机仅只读查看" : "集中管理全部非 SCM 独立主机（固定机 / 外租机 / 个人本机）"}</span><span class="sp"></span>${addBtn}</div>${body}</section>`;
+}
+function colabTab() {
+  if (LIVE && ME && !ACC.at.me) accLoad("me");
+  const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab, admin: true, own: []} : null);
+  if (!M) {
+    return `<section class="card"><div class="chd wrap"><b>我的 Colab</b><span class="sm mut">仅本人可见</span></div><div class="empty">个人 Colab 设置要经看板服务（labmon serve）打开才看得到。</div></section>`;
+  }
+  const {on, liveColabs, parts} = colabSummaryParts(M);
+  const badge = `<span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
+  return `<section class="card"><div class="chd wrap"><b>我的 Colab</b>${badge}<span class="sm mut">仅本人可见 · 余额、近 7/30 天用量图表与实例管理</span></div>
+    ${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}${myColabBody(M, "colab-page")}</section>`;
+}
+// 组内服务器页：指标与提醒条在上，下面分独立子页；当前子页写在地址里（#/fleet、#/fleet/standalone、#/fleet/colab、#/fleet/people、#/fleet/disk），刷新后不变
+const FTABS = [["slots", "SCM 平台"], ["standalone", "独立主机"], ["colab", "Colab"], ["people", "人员与账号"], ["disk", "共享盘"]];
 function fleetPage() {
   const F = D.fleet, r = route(), tab = r.tab;
   const it = (k, v, t = "", bad = false) => `<span class="fs" ${t ? tip(t) : ""}><span class="mut">${k}</span><b style="${bad ? "color:var(--bad)" : ""}">${v}</b></span>`;
   if (LIVE && ME && !ME.admin) {
     if (tab === "people") return '<div class="card empty">组内人员与账号管理只有管理员看得到。</div>';
+    if (tab === "standalone") return standaloneTab();
+    if (tab === "colab") return colabTab();
     if (tab === "disk") return (F && !F.error ? fleetAlertBox(fleetAlerts(), false, true) : "") + diskTab();
-    if (!F || F.error) return `<div class="card empty">你名下当前没有持有的服务器。${D.disk?.df ? ' <a href="#/fleet/disk">查看共享盘</a>' : ""}</div>`;
+    if (!F || F.error) return `<div class="card empty">你名下当前没有持有的 SCM 服务器。${D.disk?.df ? ' <a href="#/fleet/disk">查看共享盘</a>' : ""}</div>`;
     const all = [...F.servers, ...F.mine], al = fleetAlerts(), cnt = k => all.filter(x => x.state === k).length;
     const due = fleetDue(), dueIds = new Set(due.map(x => x.id));
     const lease = all.filter(x => x.lease_end && !x.off && !dueIds.has(x.id)).sort((a, b) => a.lease_end - b.lease_end)[0];
@@ -316,11 +473,13 @@ function fleetPage() {
         <td class="sm" ${tip((w.chain || []).join("\n"))}>${esc(w.label)}${(w.names || []).length ? nameSum(w.names) : ""}</td><td class="r">${mb2g(w.mb)} GiB</td><td class="sm"><code>${esc(w.cwd || "—")}</code></td></tr>`).join("")}</table></div></div>`;
     return s;
   }
+  if (tab === "standalone") return standaloneTab();
+  if (tab === "colab") return colabTab();
   if ((!F || F.error) && tab === "people") {
     const note = F?.error ? fleetAlertBox(fleetAlerts()) : '<div class="card empty">还没有配置组内服务器。可以管理已登记人员的账号；如需新增人员，请管理员在看板主机登记。</div>';
     return note + peopleTab();
   }
-  if (!F) return `<div class="card empty">尚未配置组内服务器管理，请管理员完成组内服务器配置后再查看。</div>`;
+  if (!F) return `<div class="card empty">尚未配置 SCM 平台服务器管理，请管理员完成组内服务器配置后再查看。</div>`;
   if (F.error) return fleetAlertBox(fleetAlerts()) + (tab === "disk" ? diskTab()          // 兜底只有 error：共享盘另有数据照样看
     : `<div class="card empty">这一轮组内服务器的数据没读出来（原因见上），下一轮采集通常就好。</div>`);
   const q = F.quota || {}, all = [...F.servers, ...F.mine], al = fleetAlerts();
@@ -331,7 +490,7 @@ function fleetPage() {
   const other = ["keepalive", "unknown", "idle", "down"].filter(k => cnt(k)).map(k => `${FSN[k]} ${cnt(k)}`).join("，");
   const pubFull = q.public_max != null && q.public >= q.public_max;
   const o = fops(), P = fPanel(), pools = fPools(), act = o.op?.active ? "disabled" : "";
-  // 指标条与完整的提醒条只在「服务器」选项卡（#15）；人员、共享盘只留一行可展开的提醒，共享盘有自己的指标
+  // 指标条与完整的提醒条只在「SCM 平台」子页（#15）；人员、共享盘只留一行可展开的提醒，共享盘有自己的指标
   let s = tab === "people" || tab === "disk" ? fleetAlertBox(al, true, true) : `<div class="fsum">${[
     it("专用池", `${q.private} / ${q.private_max ?? "—"} 台`, (q.private_pools || []).join("\n")),
     it("公用池", `${q.public} / ${q.public_max ?? "—"} 台${pubFull && q.public <= q.public_max ? " · 已满" : ""}`, q.public_max == null ? "没写上限" : q.public > q.public_max ? "超过全组上限，可能被强制关机" : pubFull ? "到全组上限了，再开会被警告" : `全组还能开 ${q.public_max - q.public} 台`, q.public_max != null && q.public > q.public_max),
@@ -346,7 +505,7 @@ function fleetPage() {
   if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
   if (tab === "people") return s + peopleTab();
   if (tab === "disk") return s + diskTab();
-  s += `<div class="card"><div class="chd wrap"><b>服务器</b><span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
+  s += `<div class="card"><div class="chd wrap"><b>SCM 平台</b><span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
     ${syncLine()}
     ${poolsPop()}
     ${autoOpsLink()}
@@ -358,18 +517,29 @@ function fleetPage() {
       <td class="sm" ${tip((w.chain || []).join("\n"))}>${esc(w.label)}${(w.names || []).length ? nameSum(w.names) : ""}</td><td class="r">${mb2g(w.mb)} GiB</td><td class="sm"><code>${esc(w.cwd || "—")}</code></td></tr>`).join("")}</table></div></div>`;
   return s;
 }
-// 选项卡放在顶栏里（顶栏吸顶，滚下去也能切）；数字：台数、人数、核对对不上的、最近 24 小时的事件
+// 选项卡放在顶栏里（顶栏吸顶，滚下去也能切）；数字：台数、人数、共享盘用量
 function fleetTabs(tab) {
   const F = D.fleet, o = fops(), K = D.disk;
+  const stN = standaloneHosts().length;
+  const colabN = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up).length;
   const diskCt = K?.df ? `<span class="ct${(K.alerts || []).some(a => a.notify) ? " bad" : ""}" ${tip(`已用 ${GB(K.df.used)} / ${GB(K.df.total)} GiB`)}>${Math.round(100 * K.df.used / K.df.total)}%</span>` : "";
   if (LIVE && ME && !ME.admin) {
     const tabs = [];
-    if (F && !F.error) tabs.push(["slots", "我的服务器", `<span class="ct">${F.servers.length + F.mine.length}</span>`]);
+    if (F && !F.error && (F.servers.length + F.mine.length > 0)) tabs.push(["slots", "SCM 平台", `<span class="ct">${F.servers.length + F.mine.length}</span>`]);
+    tabs.push(["standalone", "独立主机", stN ? `<span class="ct">${stN}</span>` : ""]);
+    tabs.push(["colab", "Colab", colabN ? `<span class="ct">${colabN}</span>` : ""]);
     if (K?.df) tabs.push(["disk", "共享盘", diskCt]);
     return tabs.length ? `<nav class="ftabs">${tabs.map(([k, n, c]) => `<a class="ftab${k === tab ? " on" : ""}" href="#/fleet${k === "slots" ? "" : "/" + k}">${n}${c}</a>`).join("")}</nav>` : "";
   }
-  const ct = {slots: `<span class="ct">${F.servers.length + F.mine.length}</span>`, people: `<span class="ct">${Object.keys(o.people || {}).length}</span>`, disk: diskCt};
-  return `<nav class="ftabs">${FTABS.map(([k, n]) => `<a class="ftab${k === tab ? " on" : ""}" href="#/fleet${k === "slots" ? "" : "/" + k}">${n}${ct[k]}</a>`).join("")}</nav>`;
+  const ct = {
+    slots: F && !F.error ? `<span class="ct">${F.servers.length + F.mine.length}</span>` : "",
+    standalone: stN ? `<span class="ct">${stN}</span>` : "",
+    colab: colabN ? `<span class="ct">${colabN}</span>` : "",
+    people: Object.keys(o.people || {}).length ? `<span class="ct">${Object.keys(o.people || {}).length}</span>` : "",
+    disk: diskCt,
+  };
+  const visible = FTABS.filter(([k]) => k !== "disk" || !!K?.df);
+  return `<nav class="ftabs">${visible.map(([k, n]) => `<a class="ftab${k === tab ? " on" : ""}" href="#/fleet${k === "slots" ? "" : "/" + k}">${n}${ct[k]}</a>`).join("")}</nav>`;
 }
 // 操作面板在某个抽屉里而那个抽屉没开着：页面顶上缩成一条，点「查看」打开它
 function opStrip(P, h) {

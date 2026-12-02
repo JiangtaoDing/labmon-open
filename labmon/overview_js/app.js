@@ -53,7 +53,9 @@ function render(how) {
     }
   }
   RKEY = rkey(r); BG = baseRoute(r);
+  if (how === true && PROJ_POP) PROJ_POP = false;
   accLeave(r);
+  standaloneLeave(r);
   document.getElementById("side").innerHTML = side(r);
   drawNav(r);
   document.getElementById("top").innerHTML = topbar(r);
@@ -95,10 +97,12 @@ function render(how) {
   fitPops();
   drawTimeline();
 }
-// 窄屏的底栏与「更多」面板：开关面板只重画这两处
+// 窄屏的底栏、多项目浮层与「更多」面板：开关面板只重画这三处
 function drawNav(r = route()) {
   const m = document.getElementById("more"), open = MORE && !m.hidden;
   document.getElementById("tabbar").innerHTML = tabbar(r);
+  const pp = document.getElementById("projpop");
+  if (pp) { const ph = projPop(r); pp.hidden = !ph; pp.innerHTML = ph; }
   m.hidden = !MORE;
   document.body.classList.toggle("more-open", MORE);
   if (MORE) { document.getElementById("morep").innerHTML = morePanel(r); if (!open) document.getElementById("morep").focus({preventScroll: true}); }
@@ -263,7 +267,8 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
   if (e.key === "Escape" && document.querySelector(".pop")) { e.preventDefault(); closePop(); return; }     // 先关弹窗（有输入的也关），不连带关抽屉
-  if (e.key === "Escape" && MORE) { MORE = false; return drawNav(); }
+  if (e.key === "Escape" && PROJ_POP) { e.preventDefault(); PROJ_POP = false; return drawNav(); }
+  if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
   if (e.key === "Escape" && e.target.id === "fcapin" && FCAP) { e.target.blur(); return fopAct("close"); }
   if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
   if (e.key === "Escape" && e.target.id === "lgq" && e.target.value) { e.preventDefault(); LGQ = ""; return logSet({q: ""}); }
@@ -279,6 +284,7 @@ document.addEventListener("keydown", e => {
   if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[data-sec],[data-pfold]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("click", e => {
+  const fromBar = !!e.target.closest?.("#side, #tabbar, #more, #projpop");
   if (!e.target.closest?.(".popw")) closePop(false);     // 点弹窗外面：等于取消（里面有输入的不关）
   if (e.target.closest?.("[data-now]")) return collectNow();
   const tz = e.target.closest?.("#tlbox [data-tz], #tlbar [data-tl], #tlbar [data-tz], #tlkey [data-tlkey]");
@@ -299,8 +305,22 @@ document.addEventListener("click", e => {
     }
     return;
   }
-  if (e.target.closest?.("[data-more]")) { e.preventDefault(); MORE = !MORE; return drawNav(); }      // 窄屏底栏的「更多」
-  if (MORE && e.target.closest?.("#tabbar a, #more a")) { MORE = false; drawNav(); }                  // 点了一项：收起面板（同一页不触发换页，这里先收）
+  if (LP_FIRED && e.target.closest?.("#tabbar")) { LP_FIRED = false; e.preventDefault(); return; }
+  const tb = e.target.closest?.("[data-tb]");
+  if (tb) { e.preventDefault(); if (!tb.disabled) tabbarEditAct(tb.dataset.tb, tb.dataset.id); return; }
+  const tbp = e.target.closest?.("[data-tbproj]");
+  if (tbp) {
+    e.preventDefault();
+    if (tbp.dataset.tbproj === "close") { PROJ_POP = false; return drawNav(); }
+    const ps = D.projects || [];
+    if (!ps.length) { PROJ_POP = false; drawNav(); flashTip(e, "暂无可见项目", tbp); return nav("#/", true); }
+    if (ps.length === 1) { PROJ_POP = false; MORE = false; MORE_EDIT = false; drawNav(); return nav(`#/p/${encodeURIComponent(ps[0].id)}`, true); }
+    MORE = false; MORE_EDIT = false; PROJ_POP = !PROJ_POP; return drawNav();
+  }
+  if (PROJ_POP && e.target.closest?.("#projpop a")) { PROJ_POP = false; drawNav(); }
+  if (e.target.closest?.("[data-more]")) { e.preventDefault(); PROJ_POP = false; MORE = !MORE; if (!MORE) { MORE_EDIT = false; MORE_ERR = ""; } return drawNav(); }      // 窄屏底栏的「更多」
+  if (MORE && e.target.closest?.("#tabbar a, #more a")) { MORE = false; MORE_EDIT = false; MORE_ERR = ""; drawNav(); }                  // 点了一项：收起面板（同一页不触发换页，这里先收）
+  if (PROJ_POP && !e.target.closest?.("#projpop, [data-tbproj]")) { PROJ_POP = false; drawNav(); }
   if (e.target.closest?.("[data-dback]")) { const h = DBACK; DBACK = null; return nav(h); }
   if (e.target.closest?.("[data-dclose]")) return closeDrw();
   const wq = e.target.closest?.("[data-when]");
@@ -381,6 +401,8 @@ document.addEventListener("click", e => {
   if (csb) { if (!csb.disabled) csAct(csb.dataset.cs, csb.dataset.p); return; }
   const exb = e.target.closest?.("[data-ext]");
   if (exb) { if (!exb.disabled) extAct(exb.dataset.ext, exb.dataset); return; }
+  const swk = e.target.closest?.("[data-swk]");
+  if (swk) { if (!swk.disabled) standaloneWkAct(swk.dataset.swk, swk.dataset.id); return; }
   const pk = e.target.closest?.("button[data-pushkind]");
   if (pk && POP?.k === "acc-push") { POP.kind = pk.dataset.pushkind; ACC.err = null; return render(false); }
   const es = e.target.closest?.("button[data-extseg]");
@@ -425,8 +447,22 @@ document.addEventListener("click", e => {
   const go = e.target.closest?.("tr[data-go], .rr[data-go], .hc[data-go], .prc[data-go]");
   if (go && !e.target.closest("a, button, .popw") && !selecting()) return nav(go.dataset.go);
   const a = e.target.closest?.('a[href^="#/"]');          // 页内链接都经 nav；⌘、Ctrl、Shift 点照常在新标签页、新窗口打开
-  if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); nav(a.getAttribute("href"), !!a.closest("#side, #tabbar, #more")); }
+  if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); nav(a.getAttribute("href"), fromBar); }
 });
+// 手机端长按底栏任意项（500ms）直接打开「更多」并进入底栏编辑态
+let LP_T = 0, LP_X = 0, LP_Y = 0, LP_FIRED = false;
+const lpClear = () => { if (LP_T) { clearTimeout(LP_T); LP_T = 0; } };
+document.addEventListener("pointerdown", e => {
+  const tb = e.target.closest?.("#tabbar .tb");
+  if (!tb || (e.button != null && e.button !== 0)) return;
+  lpClear(); LP_FIRED = false; LP_X = e.clientX || 0; LP_Y = e.clientY || 0;
+  LP_T = setTimeout(() => { LP_T = 0; LP_FIRED = true; tabbarEditAct("edit"); }, 500);
+});
+document.addEventListener("pointermove", e => {
+  if (LP_T && (Math.abs((e.clientX || 0) - LP_X) > 10 || Math.abs((e.clientY || 0) - LP_Y) > 10)) lpClear();
+});
+document.addEventListener("pointerup", lpClear);
+document.addEventListener("pointercancel", lpClear);
 document.addEventListener("submit", e => {                // 账号表单（回车也能提交；浏览器的口令管理认得出）
   const f = e.target.closest?.("[data-accf]");
   if (!f) return;

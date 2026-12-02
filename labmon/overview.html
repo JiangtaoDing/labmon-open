@@ -1002,13 +1002,26 @@ html.drw-on { overflow: hidden; }
           box-shadow: 0 6px 24px rgba(0, 0, 0, .12); }
 body:has(:is(input:not([type=checkbox]):not([type=radio]), textarea):focus) #tabbar { display: none; }
 .tb { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; border-radius: 17px;
-      color: var(--muted); font-size: 11px; -webkit-tap-highlight-color: transparent; }
+      color: var(--muted); font-size: 11px; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+.tb.tb-more { flex: 0 0 56px; }
 .tb.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); font-weight: 600; }
 .tbi { position: relative; display: flex; }
 .tbi .ico { width: 22px; height: 22px; }
 .tbb { position: absolute; top: -4px; left: 15px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--bad); color: #fff;
        font-size: 10px; font-weight: 700; line-height: 16px; text-align: center; box-shadow: 0 0 0 2px var(--card); }
 .tbb.dot { min-width: 9px; width: 9px; height: 9px; padding: 0; top: -1px; left: 18px; }
+/* 底栏「项目」多项目轻量浮层（#448） */
+#projpop { position: fixed; inset: 0; z-index: 6; }
+#projpop[hidden] { display: none; }
+.pp-scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, .18); }
+.pp-card { position: absolute; left: calc(14px + env(safe-area-inset-left)); right: calc(14px + env(safe-area-inset-right)); bottom: calc(var(--tabh) + 4px);
+           max-height: 54vh; overflow-y: auto; background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+           box-shadow: 0 10px 30px rgba(0, 0, 0, .18); padding: 8px; }
+.pp-hd { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px 6px; border-bottom: 1px solid var(--line); }
+.pp-list { display: flex; flex-direction: column; padding-top: 4px; }
+.pp-row { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 6px 10px; border-radius: 10px; color: var(--fg); font-size: 14px; }
+.pp-row.on { background: var(--soft); font-weight: 600; color: var(--accent); }
+.pp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 「更多」：从底部滑出，按侧栏的分组排成卡片；底栏仍在它上面，可直接切换 */
 #more { position: fixed; inset: 0; z-index: 6; }
 #more[hidden] { display: none; }
@@ -1018,7 +1031,21 @@ body:has(:is(input:not([type=checkbox]):not([type=radio]), textarea):focus) #tab
          animation: mup .2s ease-out; }
 @keyframes mup { from { transform: translateY(30%); opacity: 0; } }
 body.more-open { overflow: hidden; }
-.mhd { display: flex; align-items: center; justify-content: space-between; padding: 6px 2px 2px; font-size: 15px; }
+.mhd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 2px 2px; font-size: 15px; }
+.mhd-acts { display: flex; align-items: center; gap: 6px; }
+.tbed-slots { padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.tbed-slot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 10px; background: var(--soft); }
+.tbed-slot.locked { opacity: .65; }
+.tbed-sn { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tbed-mv { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.tbed-mv .ib { width: 30px; height: 30px; }
+.tbed-cand { width: 100%; border: 0; background: transparent; text-align: left; font: inherit; cursor: pointer; }
+/* 独立主机子页卡片墙（#/fleet/standalone，#448） */
+.swall { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(380px, 100%), 1fr)); gap: 10px; }
+.scard { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--card); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.scard-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.scard-t { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.scard-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .mgrp { margin: 12px 4px 6px; font-size: 12px; color: var(--muted); }
 .mcard { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
 .mrow { display: flex; align-items: center; gap: 12px; min-height: 54px; padding: 8px 12px; color: var(--fg); }
@@ -1433,6 +1460,7 @@ body.more-open { overflow: hidden; }
 <nav id="side"></nav>
 <main id="main"><div class="bar-top" id="top"></div><div id="view"></div><div id="frames" hidden></div></main>
 <nav id="tabbar" aria-label="导航"></nav>
+<div id="projpop" hidden></div>
 <div id="more" hidden><div class="scrim" data-more></div><section id="morep" class="mpane" tabindex="-1" role="dialog" aria-label="全部导航"></section></div>
 <div id="drw" aria-hidden="true"><div class="scrim" data-dclose></div><section id="drwp" class="pane" tabindex="-1" role="dialog" aria-modal="true" aria-label="详情"></section></div>
 <div id="tip"></div>

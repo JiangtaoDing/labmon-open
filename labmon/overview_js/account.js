@@ -12,14 +12,14 @@ function uaName(ua) {                                  // 会话的浏览器写�
 const accLine = k => (ACC.msg?.k === k ? `<div class="rn-state">${esc(ACC.msg.m)}</div>` : "") + (ACC.err?.k === k ? `<div class="rn-err">${esc(ACC.err.m)}</div>` : "");
 function accLeave(r) {
   const directory = (r.kind === "fleet" && r.tab === "people") || r.drw?.k === "person";
-  const colabDrw = r.drw?.k === "colab";
-  const view = directory || r.kind === "me" || colabDrw ? location.hash : null;
+  const colabView = r.drw?.k === "colab" || (r.kind === "fleet" && r.tab === "colab");
+  const view = directory || r.kind === "me" || colabView ? location.hash : null;
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
   ACC.show = ACC.msg = ACC.err = ACC.sess = null;
   if (POP?.k.startsWith("acc-")) popClose();
   if (!directory) delete ACC.at.users;
-  if (r.kind !== "me" && !colabDrw) {
+  if (r.kind !== "me" && !colabView) {
     delete ACC.at.me;
     ACC.colabUsageAt = null;
     ACC.colabUsageErr = null;
@@ -521,7 +521,7 @@ function clientSec(M) {
   return dSec("命令行", inner,
     M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : "");
 }
-// 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395）：总览右侧抽屉（#/colab）与「我的账号 → 概览」（#/me）共用同一份实现与交互
+// 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448）：总览右侧抽屉（#/colab）与「Colab」独立子页（#/fleet/colab）共用同一份实现与交互
 function colabSummaryParts(M) {
   const C = M?.colab || {}, on = !!C.enabled;
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
@@ -723,13 +723,6 @@ function myColabBody(M, where = "me") {
       ${colabUsageSec()}
     </div>`;
 }
-function myColabSec(M) {
-  const {on, liveColabs, parts} = colabSummaryParts(M);
-  const myColabOpen = !!(ST.get("cardOpen", {}).myColab || ((POP?.k === "eph-clean" || POP?.k === "eph-stop") && String(POP?.id || "").endsWith(":me")));
-  return `<section class="card"><details class="dfold" data-fold="myColab"${myColabOpen ? " open" : ""}>
-    <summary class="row wrap" style="gap:8px;align-items:center"><b>我的 Colab</b><span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span><span class="sm mut">仅本人可见 · 查看个人 Google Colab 额度、实例与近期用量，不用可忽略</span></summary>
-    <div style="margin-top:10px">${myColabBody(M, "me")}</div></details></section>`;
-}
 function colabDrawer() {
   if (LIVE && ME && !ACC.at.me) accLoad("me");
   const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab, admin: true, own: []} : null);
@@ -779,19 +772,6 @@ function myServersSec(M) {
         <button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(x.id))}">详情</button>${managePop(x, "me")}</div></div>`;
   }).join("")}</div>${note}`;
   return dSec("我的服务器", body, `<span class="sm mut">${srvs.length} 台 · 默认自动接入本人调度，可单台切为仅监控</span>`);
-}
-// 「我的账号 → 概览」的「我的外部主机」：本人名下（管理员见全部）的独立外部主机，直接打开右侧抽屉增删改测
-function myExtHostsSec(M) {
-  const exts = (D.hosts || []).filter(h => h.standalone && (M.admin || (h.owner && h.owner.toLowerCase() === M.name.toLowerCase())));
-  const canAdd = LIVE && (M.admin ? canOps() : M.write);
-  const lim = M.admin ? "" : ` <span class="sm mut">（${exts.length} / 3 台）</span>`;
-  const btn = canAdd ? `<span class="sp"></span><button class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : "";
-  const body = exts.length ? `<div class="ulist">${exts.map(h => `<div class="urow sm-row"><div class="u">${icon("server")}<div class="t">
-      <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> <span class="sm mut">${esc(h.id)}${h.transport === "agent" ? " · 出站 Agent" : ""}${h.owner ? ` · ${esc(h.owner)}` : ""}</span>
-      <div class="sm mut">${h.work_disk ? `本地工作盘剩 ${GB(h.work_disk.free)} / ${GB(h.work_disk.total)} GiB` : (h.transport === "agent" ? "出站 HTTPS Agent 独立主机（免入站 SSH）" : "独立主机")}</div></div></div>
-      <div class="acts">${canEditExt(h) ? `<button class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">管理</button>` : ""}</div></div>`).join("")}</div>`
-    : `<div class="empty">还没有添加外部主机（支持外租 GPU 服务器、WSL2、本机 Mac 与固定服务器；支持免入站 SSH 的出站 Agent 与零私钥上传 SSH）。</div>`;
-  return dSec("我的外部主机", body, lim + btn);
 }
 
 /* ---------- 外部主机右侧抽屉（#/ext/new、#/ext/<id>）：支持出站 Agent（免开 SSH）与零私钥上传 SSH，API/CLI + GUI 共用 /api/hosts/external* ---------- */
@@ -913,6 +893,7 @@ async function extAct(act, d = {}) {
       if (j.agent_guide) st.agentGuide = j.agent_guide;
       if (j.host?.agent) st.agentRT = j.host.agent;
       st.msg = j.msg || "已保存";
+      if (typeof STANDALONE_META !== "undefined") STANDALONE_META.at = 0;
       if (ME?.admin) collectNow(true); else poll();
     } catch (e) { if (EXT === st && st.visit === visit) st.err = e.message || String(e); }
     if (EXT === st && st.visit === visit) { st.busy = false; render(false); }
@@ -968,6 +949,7 @@ async function extAct(act, d = {}) {
       if (EXT === st && st.visit === visit) {
         const onDeleted = BG?.kind === "host" && BG.id === st.id;
         extLeave();
+        if (typeof STANDALONE_META !== "undefined") STANDALONE_META.at = 0;
         if (ME?.admin) collectNow(true); else poll();
         if (onDeleted) { BG = null; return nav("#/"); }
         return closeDrw();
@@ -1120,7 +1102,7 @@ function mePage(tab) {
     ["我的项目", accountList(M.own)],
     ["能用的主机", (M.hosts?.length ? accountList(M.hosts) : "没有单独分配") + (seen.length ? `<span class="sm mut">；你的项目还在 ${accountList(seen)} 上有任务</span>` : "")]
   ]));
-  return head + myServersSec(M) + myExtHostsSec(M) + myColabSec(M) + clientSec(M) + own;
+  return head + myServersSec(M) + clientSec(M) + own;
 }
 function accStatus(u, brief = false) {
   if (u.lock) return `<span class="badge b-bad">${brief ? "已锁定" : `锁到 ${tsNear(u.lock)}`}</span>`;
