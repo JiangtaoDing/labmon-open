@@ -364,7 +364,7 @@
 69. **服务器的池类型文字**：服务器的池类型文字（自用 / 公用 / 专用）
    实现：`fKind`（overview_js/fleet.js）
 70. **人的缩写与头像；账号名换成组内人员名**：人的缩写与头像（末尾带数字取首字母 + 数字，多段名取各段首字母，否则前两个字；颜色沿用共享盘上这人的配色 `D.disk.colors`（disk.py 经 `config.pick_color` 定），没有的用主色；角上的状态点由调用方传）；账号名换成组内人员名（账号库的 `fleet_person`，读不到写账号名，#15）
-   实现：`users.parse_avatar`（纯标准库魔数与真实宽高纵深校验，≤ 128 KiB、1..512 px 静态 PNG/JPEG/WebP）、`users.set_avatar` / `users.clear_avatar`（过 `lease.need`，落盘至 `state_root()/avatars/<sha256>.<ext>`）、`users.read_avatar` / `users.avatars_map`（显式区分 `users`/`people` 命名空间防同名歧义，普通用户仅限本人防枚举）；页面上 `pabbr`、`avatarInfo`、`avatarUrl`、`avatarInner`、`pfav`（人员卡、人员抽屉、服务器卡与抽屉、保活守护、分配一台）、`accAv`（侧栏与个人页，图片加载失败自动回退文字缩写）、`syncAvatarFromSnap`（轮询同步本人最新头像版本）、`avatarPickFile`（`#/me` `<canvas>` 自动居中裁切缩放 `160×160` 预览上传）；`acctPerson`（项目归属）
+   实现：`users.parse_avatar`（纯标准库魔数与真实宽高纵深校验，≤ 128 KiB、1..512 px 静态 PNG/JPEG/WebP）、`users.set_avatar` / `users.clear_avatar`（过 `lease.need`，落盘至 `state_root()/avatars/<sha256>.<ext>`）、`users.read_avatar` / `users.avatars_map`（显式区分 `users`/`people` 命名空间防同名歧义，对所有已登录用户共享全站已设头像并按账号名大小写不敏感解析，#487）；页面上 `pabbr`、`avatarInfo`（大小写不敏感匹配）、`avatarUrl`、`avatarInner`、`pfav`（人员卡、人员抽屉、服务器卡与抽屉、保活守护、分配一台）、`accAv`（侧栏、个人页与算力池成员权重，图片加载失败自动回退文字缩写）、`syncAvatarFromSnap`（轮询同步本人最新头像版本）、`avatarPickFile`（`#/me` `<canvas>` 自动居中裁切缩放 `160×160` 预览上传）；`acctPerson`（项目归属）
 71. **普通用户此刻能用的主机**：普通用户此刻能用的主机（单独分配的 `ME.hosts` 加上快照里给他看的、他的项目有车道的主机；总览「开始使用」与「我的账号」的「能用的主机」同一口径，#15）
    实现：`myHosts`（overview_js/home.js）
 72. **组内服务器页面的数据、详情曲线、人员详情；命令行 `labmon fleet status` / `probe`**：组内服务器页面的数据（各台现状、逐小时状态、统计、按人、配额）、详情曲线、人员详情；命令行 `labmon fleet status` / `probe`

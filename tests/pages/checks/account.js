@@ -1067,6 +1067,18 @@ module.exports = function register(ctx) {
     const pfNone = run(A, `pfav("NOBODY")`);
     ok(!pfNone.includes("<img") && pfNone.includes("NO"), "未设头像应回退文字缩写");
 
+    // 1b. 大小写不敏感匹配与全站共享（#487）：小写成员名（xzc/djt）命中大写账号（XZC/DJT），普通用户可见他人共享头像，算力池成员份额条正常渲染
+    const snapCI = {...OV, avatars: {users: {boss: "abc123def456", XZC: "xzc111", DJT: "djt222"}, people: {XZC: ["XZC", "xzc111"], DJT: ["DJT", "djt222"]}}};
+    const U_CI = accCtx(snapCI, {...USER_ME, name: "XZC", fleet_person: "XZC", avatar_v: "xzc111"}, "#/");
+    has(run(U_CI, `accAv("xzc")`), 'src="api/avatar/XZC?v=xzc111"', "小写账号名 xzc 应大小写不敏感命中大写 ME.name XZC");
+    has(run(U_CI, `pfav("xzc")`), 'src="api/avatar/XZC?v=xzc111"', "小写人员名 xzc 应大小写不敏感命中大写 ME.fleet_person XZC");
+    has(run(U_CI, `accAv("djt")`), 'src="api/avatar/DJT?v=djt222"', "普通用户应可通过小写成员名 djt 命中他人大写账号 DJT 的共享头像");
+    has(run(U_CI, `pfav("djt")`), 'src="api/avatar/DJT?v=djt222"', "普通用户 pfav 应通过小写人员名 djt 命中他人大写人员 DJT 的共享头像");
+    has(run(U_CI, `accAv("BOSS")`), 'src="api/avatar/boss?v=abc123def456"', "大写账号名 BOSS 应大小写不敏感命中共享的小写账号 boss");
+    const pwBar = run(U_CI, `poolWeightBar([{user: "xzc", name: "XZC", weight: 2}, {user: "djt", name: "DJT", weight: 1}], 8, {compact: true, meName: "XZC"})`);
+    has(pwBar, 'src="api/avatar/XZC?v=xzc111"', "算力池成员调度份额图例应以小写 user 命中大写账号 XZC 头像");
+    has(pwBar, 'src="api/avatar/DJT?v=djt222"', "算力池成员调度份额图例应显示他人共享头像 DJT");
+
     // 2. #/me 卡片操作按钮：有头像时显示「更换头像」与「恢复默认」
     const hMe = page(A, "#/me");
     clean(hMe, "#/me with avatar");

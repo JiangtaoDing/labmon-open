@@ -2732,7 +2732,7 @@ ROUTES = [
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new"),     # 推项目配置（#161）：第一次推的人是主人（#167）
     _R("POST", r"/api/(password|tokens/add|revoke|push|push/test|account/avatar)", U.ACCOUNT, own="self"),   # 自己的口令、令牌、推送、头像（#167、#458）：只认浏览器会话
     _R("DELETE", r"/api/account/avatar", U.ACCOUNT, own="self"),       # 清除本人自定义头像（#458）：只认浏览器会话
-    _R("GET", AVATAR_PATH.pattern, "read"),                            # 读取自定义头像（#458）：必须已登录，未设或无权统一 404
+    _R("GET", AVATAR_PATH.pattern, "read"),                            # 读取自定义头像（#458、#487）：必须已登录，所有已登录用户共享，未设或不存在统一 404
     _R("GET", r"/api/client/(install\.sh|ca\.crt|wheel|ephemeral\.py|agent\.py)", "read"),   # 由看板发客户端（#167、#477，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
     _R("GET", r"/api/users", "admin", admin=True, lan=True),          # 账号管理只在内网入口（#17）；自己的口令、令牌照常
     _R("POST", r"/api/users/(add|role|reset|revoke|remove|hosts)", "admin", admin=True, lan=True),

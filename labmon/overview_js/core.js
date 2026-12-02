@@ -269,17 +269,28 @@ const abbr = p => { const ps = String(p).split(/[-_\s]+/).filter(Boolean); retur
 const pabbr = n => { const s = String(n || "?"), m = /^(.*?)[-_\s]*(\d+)$/.exec(s);
   if (m && m[1]) return (m[1][0] + m[2]).slice(0, 3).toUpperCase();
   const ps = s.split(/[-_\s.]+/).filter(Boolean); return (ps.length > 1 ? ps.map(x => x[0]).join("") : s).slice(0, 3 - (ps.length < 2)).toUpperCase(); };
-// 人的自定义头像唯一解析与渲染辅助（#458）：pfav（组内人员名）与 accAv（账号名）共用，显式区分命名空间防同名歧义
+// 人的自定义头像唯一解析与渲染辅助（#458、#487）：pfav（组内人员名）与 accAv（账号名）共用，显式区分命名空间并做大小写不敏感匹配
+function _ciKey(obj, n) {
+  if (!obj || !n) return null;
+  if (Object.prototype.hasOwnProperty.call(obj, n)) return n;
+  const low = String(n).toLowerCase();
+  for (const k of Object.keys(obj)) if (k.toLowerCase() === low) return k;
+  return null;
+}
 function avatarInfo(n, kind = "user") {
   if (!LIVE || !n) return null;
+  const low = String(n).toLowerCase();
   if (kind === "person") {
-    if (ME && ME.fleet_person === n && "avatar_v" in ME) return ME.avatar_v ? {acct: ME.name, v: ME.avatar_v} : null;
-    const hit = D.avatars?.people?.[n];
+    if (ME && ME.fleet_person && ME.fleet_person.toLowerCase() === low && "avatar_v" in ME)
+      return ME.avatar_v ? {acct: ME.name, v: ME.avatar_v} : null;
+    const pk = _ciKey(D.avatars?.people, n);
+    const hit = pk ? D.avatars.people[pk] : null;
     return Array.isArray(hit) && hit[0] && hit[1] ? {acct: hit[0], v: hit[1]} : null;
   }
-  if (ME && n === ME.name && "avatar_v" in ME) return ME.avatar_v ? {acct: ME.name, v: ME.avatar_v} : null;
-  const v = D.avatars?.users?.[n];
-  return v ? {acct: n, v} : null;
+  if (ME && ME.name && ME.name.toLowerCase() === low && "avatar_v" in ME)
+    return ME.avatar_v ? {acct: ME.name, v: ME.avatar_v} : null;
+  const uk = _ciKey(D.avatars?.users, n);
+  return uk && D.avatars.users[uk] ? {acct: uk, v: D.avatars.users[uk]} : null;
 }
 const avatarUrl = (acct, v) => `api/avatar/${encodeURIComponent(acct)}?v=${encodeURIComponent(v)}`;
 function avatarInner(n, extra = "", kind = "user") {

@@ -532,13 +532,12 @@ def clear_avatar(name: str) -> dict:
 
 
 def read_avatar(name: str, viewer: Ident | None = None) -> tuple[bytes, str, str] | None:
-    """按账号名读取头像字节与真实 MIME（前端人员头像经 avatars.people 映射为明确账号名，消除账号/人员同名歧义，#458）；
-    不存在、未设头像、或普通用户访问他人头像统一返回 None（路由层回 404 防枚举）。"""
+    """按账号名读取头像字节与真实 MIME（前端人员头像经 avatars.people 映射为明确账号名，消除账号/人员同名歧义，#458、#487）；
+    所有已登录用户共享读取已设头像（按账号名大小写不敏感解析），不存在或未设头像返回 None（路由层回 404）。"""
+    _ = viewer
     users = _read()["users"]
     k = _key(users, name)
     if not k:
-        return None
-    if viewer is not None and viewer.role != "admin" and k != viewer.name:
         return None
     u = users.get(k) or {}
     ver, ext = u.get("avatar_v"), u.get("avatar_ext")
@@ -554,30 +553,21 @@ def read_avatar(name: str, viewer: Ident | None = None) -> tuple[bytes, str, str
 def avatars_map(who: Ident | None = None) -> dict:
     """下发给前端的头像版本映射 {"users": {账号名: avatar_v}, "people": {人员名: [账号名, avatar_v]}}（无头像时返回空字典）：
     显式区分账号名与组内人员名，彻底消除跨命名空间碰撞；
-    管理员可见全站已设头像的人员；普通用户严格仅包含本人账号名与本人绑定的组内人员名，不泄露任何无关账号名。"""
+    对所有已登录用户（普通用户与管理员一致）统一返回全站已设头像用户的映射（#487）。"""
+    _ = who
     users = _read()["users"]
     links = people_of(users)
     u_map: dict[str, str] = {}
     p_map: dict[str, list[str]] = {}
-    if who is None or who.role == "admin":
-        for k, u in users.items():
-            ver = u.get("avatar_v")
-            if not ver or u.get("avatar_ext") not in AVATAR_MIME:
-                continue
-            v = str(ver)
-            u_map[k] = v
-            person, err = links.get(k, (None, None))
-            if person and not err:
-                p_map[person] = [k, v]
-    else:
-        u = users.get(who.name) or {}
+    for k, u in users.items():
         ver = u.get("avatar_v")
-        if ver and u.get("avatar_ext") in AVATAR_MIME:
-            v = str(ver)
-            u_map[who.name] = v
-            person, err = links.get(who.name, (None, None))
-            if person and not err:
-                p_map[person] = [who.name, v]
+        if not ver or u.get("avatar_ext") not in AVATAR_MIME:
+            continue
+        v = str(ver)
+        u_map[k] = v
+        person, err = links.get(k, (None, None))
+        if person and not err:
+            p_map[person] = [k, v]
     if not u_map and not p_map:
         return {}
     return {"users": u_map, "people": p_map}

@@ -3976,11 +3976,30 @@ class AvatarServeTest(unittest.TestCase):
                 self.assertEqual(self._req(base, "GET", "/api/avatar/..%2Fusers.json", boss_ck)[0], 404)
                 self.assertEqual(self._req(base, "GET", "/api/avatar/nobody", boss_ck)[0], 404)
 
-                # 5. 普通用户隔离：overview.json 不泄露 boss；读 boss 头像统一 404；本人上传与删除正常
+                # 5. 所有已登录用户共享已设头像（#487）：普通用户 overview.json 可见全站已设头像并可读他人头像（大小写不敏感 + ETag/304），未设/不存在仍 404；本人上传与删除正常
                 st, _, ov_alice = self._req(base, "GET", "/overview.json", alice_ck)
                 self.assertEqual(st, 200)
-                self.assertFalse(json.loads(ov_alice).get("avatars"))
-                self.assertEqual(self._req(base, "GET", "/api/avatar/boss", alice_ck)[0], 404)
+                av_a1 = json.loads(ov_alice).get("avatars") or {}
+                self.assertEqual(set(av_a1.get("users") or {}), {"boss"})
+                st, hdrs, got = self._req(base, "GET", "/api/avatar/boss", alice_ck)
+                self.assertEqual(st, 200)
+                self.assertTrue(len(got) > 0)
+                lh = {k.lower(): v for k, v in hdrs.items()}
+                self.assertEqual(lh["content-type"], "image/webp")
+                self.assertEqual(lh["x-content-type-options"], "nosniff")
+                self.assertEqual(lh["content-security-policy"], "default-src 'none'; sandbox")
+                self.assertEqual(lh["cache-control"], "private, max-age=86400")
+                self.assertIn("etag", lh)
+                # 大小写不敏感解析 + If-None-Match 304
+                st_ci, _, got_ci = self._req(base, "GET", "/api/avatar/BOSS", alice_ck)
+                self.assertEqual(st_ci, 200)
+                self.assertEqual(got_ci, got)
+                st_304, _, body_304 = self._req(base, "GET", "/api/avatar/boss", {**alice_ck, "If-None-Match": lh["etag"]})
+                self.assertEqual(st_304, 304)
+                self.assertEqual(body_304, b"")
+                # 未设头像与不存在账号仍 404
+                self.assertEqual(self._req(base, "GET", "/api/avatar/bob", alice_ck)[0], 404)
+                self.assertEqual(self._req(base, "GET", "/api/avatar/nobody", alice_ck)[0], 404)
 
                 st, _, body = self._req(base, "POST", "/api/account/avatar", alice_ck, {"data": png_b64})
                 self.assertEqual(st, 200, body)
@@ -3988,8 +4007,7 @@ class AvatarServeTest(unittest.TestCase):
                 self.assertEqual(json.loads(me_alice)["avatar_v"], json.loads(body)["avatar_v"])
                 st, _, ov_alice2 = self._req(base, "GET", "/overview.json", alice_ck)
                 av_a2 = json.loads(ov_alice2)["avatars"]
-                self.assertEqual(set(av_a2["users"]), {"alice"})
-                self.assertEqual(list(av_a2["people"]), ["Alice"])
+                self.assertEqual(set(av_a2["users"]), {"boss", "alice"})
                 self.assertEqual(av_a2["people"]["Alice"][0], "alice")
                 self.assertEqual(self._req(base, "GET", "/api/avatar/alice", alice_ck)[0], 200)
 

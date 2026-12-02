@@ -507,7 +507,8 @@ function syncColabFromSnap() {
 // 将快照里的 D.avatars 同步回本人 ME.avatar_v / ACC.me.avatar_v（#458）：多标签页或换设备更新/清除头像后，轮询即自动生效
 function syncAvatarFromSnap() {
   if (!ME) return;
-  const nextV = D.avatars?.users?.[ME.name] || null;
+  const uk = _ciKey(D.avatars?.users, ME.name);
+  const nextV = (uk && D.avatars.users[uk]) || null;
   if ((ME.avatar_v || null) !== nextV) {
     ME = {...ME, avatar_v: nextV};
     if (ACC.me) ACC.me = {...ACC.me, avatar_v: nextV};

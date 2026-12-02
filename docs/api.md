@@ -97,7 +97,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 |---|---|
 | `GET /login`、`GET /healthz`、`POST /api/login`、`/api/setup`、`/api/logout` | 不要登录 |
 | `GET /assets/<name>`（带内容哈希的静态 JS/CSS 白名单资源，#460） | `read`（须登录，未登录回 401，不匿名暴露；仅查内存白名单，绝不访问任意文件系统路径） |
-| `GET /`、`/overview.json`、`/records.json`、`/p/…`、`/api/me`、`/api/disk`、`/api/avatar/<name>`、`/api/project/<id>/config` | `read`（`/api/disk` 返回总盘概况与本人共享盘目录，#211；`/api/avatar/<name>` 必须已登录，普通用户仅可读本人头像，不存在/未设/无权统一 `404` 防枚举，#458） |
+| `GET /`、`/overview.json`、`/records.json`、`/p/…`、`/api/me`、`/api/disk`、`/api/avatar/<name>`、`/api/project/<id>/config` | `read`（`/api/disk` 返回总盘概况与本人共享盘目录，#211；`/api/avatar/<name>` 必须已登录，所有已登录用户共享已设头像并按账号名大小写不敏感解析，不存在或未设统一 `404`，#458、#487） |
 | `GET /fleet/<id>.json`（单台服务器 7 天曲线，#211） | `read`；管理员全部可读，普通用户仅本人持有的服务器可读（`own="fleet_srv"`，核 `users.need_holder`；他人或不存在统一 403） |
 | `GET /fleet/(op\|plan\|pools).json`、`GET /fleet/person/….json` 与其余 `GET /fleet/…` | `read`，只给管理员 |
 | `POST /fleet/pools/refresh`（复用热登录态只读刷新平台资源池余量，#328） | `read`，只给管理员；仅主服务可写，公网入口另须开启账号许可（`users.can_ops`，命令行需 `admin` 令牌）；受 60 秒冷却节流与在途平台操作互斥，绝不自动登录 |
@@ -176,7 +176,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/password {"old", "new"}` | 改口令：别的浏览器都要重新登录，这个不用；令牌不受影响 |
 | `POST /api/account/avatar {"data"}` | 上传或更新本人自定义头像（#458，仅浏览器会话且过 `lease.need`）：`data` 为 Base64（可带 `data:...;base64,` 前缀，服务端忽略客户端 MIME）；纯标准库校验体积 ≤ `128 KiB`、魔数仅放行静态 PNG / JPEG / WebP、解析真实帧头强制 `1 <= w, h <= 512`（严拒 SVG/HTML/GIF/动图/截断图）；原子落盘到状态目录 `avatars/<sha256>.<ext>`（权限 `600`），返回 `{"avatar_v", "ext", "width", "height", "msg"}` |
 | `DELETE /api/account/avatar {}` | 清除本人自定义头像并恢复默认文字缩写（#458，仅浏览器会话且过 `lease.need`）：同步删除磁盘文件并清空 `avatar_v`/`avatar_ext` |
-| `GET /api/avatar/<name>` | 按账号名读取自定义头像（#458，必须已登录；`/overview.json` 的 `avatars` 显式区分 `users` 与 `people` 映射以消除账号名与人员名同名歧义）：普通用户仅可读本人头像，无权、不存在或未设头像统一 `404` 防枚举；成功返回服务端识别真实 `Content-Type` 与 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`、`Cache-Control: private, max-age=86400`、`ETag` |
+| `GET /api/avatar/<name>` | 按账号名大小写不敏感读取自定义头像（#458、#487，必须已登录；`/overview.json` 的 `avatars` 显式区分 `users` 与 `people` 映射以消除账号名与人员名同名歧义，对所有已登录用户共享全站已设头像映射）：所有已登录用户均可读取任意已设头像账号的头像，未登录 `401`，不存在或未设头像统一 `404`；成功返回服务端识别真实 `Content-Type` 与 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`、`Cache-Control: private, max-age=86400`、`ETag`（支持 `304`） |
 | `POST /api/tokens/add {"name", "scopes": [...]}` | `{"token"（原文，只这一次）, "id", "name", "scopes", "until", "msg", "commit"}` |
 | `POST /api/revoke {"id"}` | 吊销自己的一个会话或令牌（`id` 是列表里给的前 12 位） |
 | `GET /api/users` | 各账号：角色、口令设了没有、设置码到何时、锁到何时、最后用、会话与令牌（只有 id 与摘要）、项目、能用的主机、推送是否已配置、组内人员对应 `fleet_person`（只认账号库的绑定，没关联的为 null，#19）与对应错误 `fleet_person_error`（两个账号绑了同一人、名字不合法），以及名册与已匹配的当前人员 `people`、可开通账号的人员 `person_choices`。清单读取失败时返回 `people_error`，已有明确关联仍可管理 |

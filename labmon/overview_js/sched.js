@@ -279,7 +279,10 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
     const acctNote = r.user && whoLabel.toLowerCase() !== String(r.user).toLowerCase() ? `（${r.user}）` : "";
     const tipStr = `${whoLabel}${acctNote}：权重 ×${wtxt(w)} · 占 ${pctV.toFixed(1)}%${gpus > 0 ? `（约 ${(gpus * w / totW).toFixed(1)} / ${gpus} 卡）` : ""}\n按人公平公式：近期用量 ÷ 权重，越小越先放行`;
     segs.push({w: pctV, bg, tip: tipStr});
-    leg.push(`<span ${tip(tipStr)}><i class="dot" style="background:${bg}"></i><b>${esc(whoLabel)}</b>${isMe ? `<span class="badge b-ok">你</span>` : ""}<span class="num">×${wtxt(w)}</span><span class="mut num">（${pctTxt}${estCards ? ` · ${estCards}` : ""}）</span></span>`);
+    const avHtml = r.raw || r.user
+      ? (avatarInfo(r.raw || r.user, "user") ? accAv(r.raw || r.user, " xs") : "")
+      : (avatarInfo(r.name, "person") ? pfav(r.name, "", "uav xs") : "");
+    leg.push(`<span ${tip(tipStr)}><i class="dot" style="background:${bg}"></i>${avHtml}<b>${esc(whoLabel)}</b>${isMe ? `<span class="badge b-ok">你</span>` : ""}<span class="num">×${wtxt(w)}</span><span class="mut num">（${pctTxt}${estCards ? ` · ${estCards}` : ""}）</span></span>`);
   });
   const barTip = `${rows.length} 位成员调度份额（总权重 ${wtxt(totW)}${gpus > 0 ? ` · ${gpus} 卡` : ""}）`;
   const hd = compact
@@ -838,7 +841,8 @@ function poolDrawer(id) {
   const wListHtml = wRows.map((r, i) => {
     const c = poolMemColor(r.name, i), w = r.weight, pctTxt = totW > 0 ? `${Math.round(100 * w / totW)}%` : "0%";
     const est = selGpus > 0 && totW > 0 ? ` · 约 ${(selGpus * w / totW).toFixed(1)} 卡` : "";
-    const av = `<span class="fav sm" style="--pc:${esc(c)}" aria-hidden="true">${esc(pabbr(r.name))}</span>`;
+    const avIn = avatarInner(r.raw || r.user);
+    const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
     const ed = f.editW?.user === r.user;
     const dnTo = wStep(w, -1), upTo = wStep(w, 1);
     const mid = ed

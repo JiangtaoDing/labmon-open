@@ -1327,19 +1327,21 @@ class AvatarTest(unittest.TestCase):
         self.assertEqual(U.read_avatar("boss", viewer=admin_id)[1], "image/jpeg")
         self.assertEqual(U.read_avatar("alice", viewer=admin_id)[1], "image/png")
         self.assertEqual(U.read_avatar("alice", viewer=alice_id)[1], "image/png")
-        self.assertIsNone(U.read_avatar("boss", viewer=alice_id))  # 普通用户不能读他人头像
+        # 所有已登录用户共享已设头像，且按账号名大小写不敏感解析（#487）
+        self.assertEqual(U.read_avatar("boss", viewer=alice_id)[1], "image/jpeg")
+        self.assertEqual(U.read_avatar("BOSS", viewer=alice_id)[1], "image/jpeg")
+        self.assertIsNone(U.read_avatar("bob", viewer=alice_id))  # 未设头像返回 None
         self.assertIsNone(U.read_avatar("../users.json", viewer=admin_id))
 
-        # avatars_map 显式区分 users 与 people，普通用户零泄露
+        # avatars_map 显式区分 users 与 people，普通用户与管理员一致可见全站已设头像映射（#487）
         amap_admin = U.avatars_map(admin_id)
         self.assertEqual(set(amap_admin["users"]), {"boss", "alice", "carol_acct"})
         self.assertEqual(amap_admin["people"]["Boss"][0], "boss")
         self.assertEqual(amap_admin["people"]["Alice"][0], "alice")
         self.assertEqual(amap_admin["people"]["Carol"][0], "carol_acct")
         amap_alice = U.avatars_map(alice_id)
-        self.assertEqual(set(amap_alice["users"]), {"alice"})
-        self.assertEqual(amap_alice["people"], {"Alice": ["alice", amap_alice["users"]["alice"]]})
-        self.assertEqual(U.avatars_map(bob_id), {})
+        self.assertEqual(amap_alice, amap_admin)
+        self.assertEqual(U.avatars_map(bob_id), amap_admin)
 
         # 进一步验证真实跨命名空间碰撞：账号 dave -> 人员 Bob（而账号 bob 存在且绑定人员 Bob2）
         FB.set_person("Eve", create=True, roster_only=True)
