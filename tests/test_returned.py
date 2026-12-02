@@ -93,9 +93,14 @@ jobs = "jobs/q.txt"
     def test_no_shared_disk(self):
         cfg = self.setup_hosts(shared=False)
         self.assertIsNone(cfg["queues"][0]["read_via"])
+        # 直接 build（未走范围裁剪）：没有归还前数据时车道标 missing 且无告警
+        snap_raw = C.build(cfg, {"here": ({"t": time.time(), "queues": {}}, None), "gone": (None, "已归还")}, self.d / "out")
+        self.assertTrue(snap_raw["lanes"][0]["missing"])    # 没有归还前的数据可显示
+        self.assertEqual(snap_raw["alerts"], [])
+        # collect 经项目可用算力范围收口（#417、#431）：无活跃任务的已归还范围外主机及其孤儿车道同步裁剪，且无告警
         snap = C.collect(cfg)
-        lane = snap["lanes"][0]
-        self.assertTrue(lane["missing"])                    # 没有归还前的数据可显示
+        self.assertEqual([h["id"] for h in snap["hosts"]], ["here"])
+        self.assertEqual(snap["lanes"], [])
         self.assertEqual(snap["alerts"], [])
 
     def test_set_returned(self):
@@ -851,3 +856,70 @@ class RegLanesTest(Base):
         self.assertIn(f"{self.d}/p2/jobs/z.txt", C.probe_spec(e, e["hosts"][0])["explicit_jobs"])
         self.assertEqual([h["id"] for h in e["hosts"]], ["here", "gone"])
         self.assertEqual(next(q for q in e["queues"] if q["id"] == "p2/jobs/z.txt")["read_via"], "here")
+
+    def test_removed_reg_with_deleted_dir_quiet_and_pruned(self):
+        """#431：已移除登记并删除目录的空队列应立即收起并从 reg_lanes.json 提前淘汰，同时保护在管清单、在跑已摘登记与探针失败旧缓存。"""
+        import shutil
+        from labmon.state import load_json, save_json, state_dir
+
+        now = time.time()
+        q_base = {"id": "tmp/jobs/q.txt", "host": "here", "root": str(self.d / "tmp"), "jobs": "jobs/q.txt",
+                  "type": "gpu_queue", "discover": False, "hide_done_hours": 24, "read_via": None}
+        # 1) _quiet 边界矩阵
+        self.assertTrue(C._quiet(dict(q_base, reg=True, reg_live=False), {"jobs": [], "jobs_err": True, "lock_alive": False}, False, now))
+        self.assertFalse(C._quiet(dict(q_base, reg=True, reg_live=False), {"jobs": [], "jobs_err": True, "lock_alive": True}, False, now))
+        self.assertFalse(C._quiet(dict(q_base, reg=True, reg_live=False),
+                                  {"jobs": [{"name": "j1", "cmd": "echo 1"}], "marks": {}, "log_tail": [], "lock_alive": False, "current": []}, False, now))
+        self.assertFalse(C._quiet(dict(q_base, reg=True, reg_live=True), {"jobs": [], "jobs_err": True, "lock_alive": False}, False, now))
+        self.assertFalse(C._quiet(dict(q_base, reg=False), {"jobs": [], "jobs_err": True, "lock_alive": False}, False, now))
+
+        # 2) 端到端：登记临时队列 → 移除登记并删目录 → 立即收起且淘汰 reg_lanes.json，下一轮退出 queues 与 explicit_jobs
+        tmp_root = self.done_list("tmpq", 10, jobs=1, done=True)
+        q_key = C.list_path(str(tmp_root), "jobs/tmpq.txt")
+        self.regs(("here", "active", [("p1", str(tmp_root), "jobs/tmpq.txt")]))
+        cfg = self.cfg()
+        sd = PJ.out_dir("p1") / ".labmon"
+        snap1 = C.collect(cfg)
+        self.assertIn("tmpq/jobs/tmpq.txt", [ln["id"] for ln in snap1["lanes"]])
+        self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
+
+        # 模拟 worker rm + 删除整个临时目录
+        save_json(state_dir() / "snapshot.json", {"regs": [{"host": "here", "state": "active", "stale": False, "t": 0, "queues": []}]})
+        shutil.rmtree(tmp_root)
+
+        # 2a) 若本轮实时探针失败（仅回退旧缓存 last_probe），不得误淘汰 reg_lanes.json
+        cfg_rm = C.lanes_cfg(cfg, load_json(state_dir() / "snapshot.json", {}), sd, now + 5)
+        C.build(cfg_rm, {"here": (None, "探针超时")}, PJ.out_dir("p1"), glob_snap=load_json(state_dir() / "snapshot.json", {}))
+        self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
+
+        # 2b) 本轮实时探针正常返回（目录已删 → jobs_err=True）：立即收起并从 reg_lanes.json 淘汰
+        snap2 = C.collect(cfg)
+        self.assertEqual([ln["id"] for ln in snap2["lanes"]], [])
+        self.assertNotIn(q_key, load_json(sd / "reg_lanes.json", {}))
+
+        # 2c) 下一轮 lanes_cfg 与 probe_spec 彻底不再包含该队列与 explicit_jobs
+        cfg_next = C.lanes_cfg(cfg, load_json(state_dir() / "snapshot.json", {}), sd, now + 60, save=False)
+        self.assertEqual(cfg_next["queues"], [])
+        spec_next = C.probe_spec(cfg_next, cfg_next["hosts"][0])
+        self.assertEqual(spec_next["queues"], [])
+        self.assertNotIn(q_key, spec_next["explicit_jobs"])
+
+    def test_prune_out_of_scope_hosts_drops_orphan_lanes(self):
+        """#431：_prune_out_of_scope_hosts 删除范围外无活跃任务主机时，同步过滤 snap['lanes'] 消除孤儿车道。"""
+        snap = {
+            "hosts": [
+                {"id": "srv-in", "ok": True},
+                {"id": "srv-oos", "ok": True, "out_of_scope": True},
+            ],
+            "lanes": [
+                {"id": "in/q.txt", "host": "srv-in", "unfinished": 1, "total": 1, "done": 0},
+                {"id": "oos/q.txt", "host": "srv-oos", "unfinished": 0, "total": 0, "done": 0, "managed": False},
+            ],
+            "jobs": [],
+            "history": [{"host": "srv-in", "t": 1}, {"host": "srv-oos", "t": 1}],
+            "alerts": [],
+        }
+        C._prune_out_of_scope_hosts(snap, "p1", {})
+        self.assertEqual([h["id"] for h in snap["hosts"]], ["srv-in"])
+        self.assertEqual([ln["id"] for ln in snap["lanes"]], ["in/q.txt"])
+        self.assertEqual([x["host"] for x in snap["history"]], ["srv-in"])

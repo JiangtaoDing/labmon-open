@@ -33,7 +33,7 @@ from . import users as U
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, user_hosts, with_queues
 from .fleet import worker_fresh
 from .health import link_step
-from .state import load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
 from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
@@ -147,9 +147,10 @@ def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True,
     """这一轮采集用的配置：按全局快照的登记拼好车道（reg_queues），并统一按项目级可用算力范围（projects.compute_scope，#417）收口主机列表（config.with_queues）。
     sd：项目状态目录（.labmon/，reg_lanes.json 在这里）；save=False 只看不记（labmon check）；apply_scope=False 保留 monitor.toml 原写主机供 labmon check 校验权限。"""
     f = sd / "reg_lanes.json"
-    qs, mem = reg_queues(cfg, glob_snap.get("regs"), load_json(f, {}) or {}, t)
-    if save:
-        save_json(f, mem)
+    with _state_lock(f):
+        qs, mem = reg_queues(cfg, glob_snap.get("regs"), load_json(f, {}) or {}, t)
+        if save:
+            save_json(f, mem)
     scope_hosts: list[str] | None = None
     running_hosts: set[str] | None = None
     pid = cfg.get("id")
@@ -329,15 +330,15 @@ def _sleeping_of(q: dict, raw: dict | None, pool: dict | None = None) -> bool:
 
 
 def _quiet(q: dict, raw: dict | None, returned: bool, t: float, pool: dict | None = None) -> bool:
-    """不是 monitor.toml 写明的车道（只在登记里有的、通配符自动发现的）收不收起（#117、#164）：
+    """不是 monitor.toml 写明的车道（只在登记里有的、通配符自动发现的）收不收起（#117、#164、#431）：
     - 这一轮没有这条清单的数据（刚登记、探针还没读到）：不收；
     - 探针已确认休眠短路（raw.sleeping）或已归还且确认全跑完短路（readonly_done）：立即收起；
     - 队列进程还在跑（已归还无代读除外）：不收；
     - 清单里还有在跑或排队的任务（现场读到的待办优先于任何旧休眠标记）：不收；
     - 其余情况下若已休眠（含算力池休眠）：立即收起；
-    - 探针正文读取失败（jobs_err）：不误判为空清单或已跑完而收起；
+    - 已摘登记（worker rm，reg_live 为 False）且无锁、无未完成任务（含目录已删导致的 jobs_err）：立即收起；
+    - 探针正文读取失败（jobs_err）：对在管清单与自动发现队列不误判为空清单或已跑完而收起；
     - 0 个任务的空清单：不出车道，立即收起；
-    - 已摘登记（worker rm，reg_live 为 False）且无未完成任务：立即收起；
     - 已归还主机上没有未完成也没有失败任务：立即收起；
     - 其余（在用主机上登记还在、有任务的，或有失败任务的，或自动发现的）：最后一次活动早于 hide_done_hours 的收起。"""
     if raw is None:
@@ -351,11 +352,11 @@ def _quiet(q: dict, raw: dict | None, returned: bool, t: float, pool: dict | Non
         return False
     if _sleeping_of(q, raw, pool):
         return True
+    if q.get("reg") and not q.get("reg_live", True):
+        return True
     if raw.get("jobs_err"):
         return False
     if "jobs" in raw and not jobs:
-        return True
-    if q.get("reg") and not q.get("reg_live", True):
         return True
     if returned and "jobs" in raw and not any(j["status"] == "failed" for j in jobs):
         return True
@@ -418,32 +419,69 @@ def _sync_returned_done(cfg: dict, raw_by_host: dict, sd: Path, t: float) -> Non
     f = sd / "reg_lanes.json"
     if not f.exists():
         return
-    mem = load_json(f, {}) or {}
     returned = {h["id"]: bool(h["returned"]) for h in cfg["hosts"]}
-    changed = False
-    for q in cfg["queues"]:
-        if not (q.get("reg") and q.get("read_via") and returned.get(q["host"])):
-            continue
-        k = list_path(q.get("root"), q.get("jobs"))
-        m = mem.get(k)
-        if not isinstance(m, dict) or m.get("host") != q["host"]:
-            continue
-        raw = ((raw_by_host.get(q["read_via"]) or {}).get("queues") or {}).get(q["id"])
-        if raw is None or raw.get("readonly_done") or raw.get("jobs_err"):
-            continue
-        sig = raw.get("jobs_sig")
-        jobs = QUEUE_PARSERS[q["type"]](raw, t)[1]
-        done = not any(j["status"] in ("running", "queued", "failed") for j in jobs)
-        if done and sig:
-            act = round(_last_act(q, raw))
-            if m.get("done_sig") != sig or m.get("done_act") != act:
-                mem[k] = dict(m, done_sig=sig, done_act=act)
+    with _state_lock(f):
+        if not f.exists():
+            return
+        mem = load_json(f, {}) or {}
+        changed = False
+        for q in cfg["queues"]:
+            if not (q.get("reg") and q.get("read_via") and returned.get(q["host"])):
+                continue
+            k = list_path(q.get("root"), q.get("jobs"))
+            m = mem.get(k)
+            if not isinstance(m, dict) or m.get("host") != q["host"]:
+                continue
+            raw = ((raw_by_host.get(q["read_via"]) or {}).get("queues") or {}).get(q["id"])
+            if raw is None or raw.get("readonly_done") or raw.get("jobs_err"):
+                continue
+            sig = raw.get("jobs_sig")
+            jobs = QUEUE_PARSERS[q["type"]](raw, t)[1]
+            done = not any(j["status"] in ("running", "queued", "failed") for j in jobs)
+            if done and sig:
+                act = round(_last_act(q, raw))
+                if m.get("done_sig") != sig or m.get("done_act") != act:
+                    mem[k] = dict(m, done_sig=sig, done_act=act)
+                    changed = True
+            elif not done and "done_sig" in m:
+                mem[k] = {kk: vv for kk, vv in m.items() if kk not in ("done_sig", "done_act")}
                 changed = True
-        elif not done and "done_sig" in m:
-            mem[k] = {kk: vv for kk, vv in m.items() if kk not in ("done_sig", "done_act")}
-            changed = True
-    if changed:
-        save_json(f, mem)
+        if changed:
+            save_json(f, mem)
+
+
+def _prune_dead_reg_lanes(cfg: dict, probes: dict, sd: Path, t: float, pool: dict | None = None) -> None:
+    """采集收尾及时淘汰 reg_lanes.json（#431）：对本轮已确认 reg=True、reg_live=False、
+    本轮实时探针（probes[src][0]）读到结果且被 _quiet() 收起的条目直接移除，使其下一轮彻底退出 queues/explicit_jobs 与范围外主机探测。"""
+    f = sd / "reg_lanes.json"
+    if not f.exists():
+        return
+    returned = {h["id"]: bool(h["returned"]) for h in cfg["hosts"]}
+    dead: dict[str, str] = {}
+    for q in cfg["queues"]:
+        if not (q.get("reg") and not q.get("reg_live", True)):
+            continue
+        src = q.get("read_via") or q["host"]
+        p = (probes.get(src) or (None,))[0]
+        raw = ((p or {}).get("queues") or {}).get(q["id"])
+        if raw is None:
+            continue
+        if _quiet(q, raw, returned.get(q["host"], False), t, pool):
+            dead[list_path(q.get("root"), q.get("jobs"))] = q["host"]
+    if not dead:
+        return
+    with _state_lock(f):
+        if not f.exists():
+            return
+        mem = load_json(f, {}) or {}
+        changed = False
+        for k, hid in dead.items():
+            m = mem.get(k)
+            if isinstance(m, dict) and m.get("host") == hid:
+                del mem[k]
+                changed = True
+        if changed:
+            save_json(f, mem)
 
 
 KEEP_LONG_S = 30 * 86400
@@ -532,6 +570,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
     ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t)
     _prune_out_of_scope_hosts(snap, cfg["id"], glob_snap)
     _sync_returned_done(cfg, raw_by_host, sd, t)
+    _prune_dead_reg_lanes(cfg, probes, sd, t, snap.get("pool"))
     _groups(cfg, snap, state, ratios)
     _host_alerts(cfg, snap, state, hist, glob_snap, t)
     _ephemeral_alerts(cfg, snap, raw_by_host, t)
@@ -834,7 +873,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> t
 def _prune_out_of_scope_hosts(snap: dict, pid: str | None = None, glob_snap: dict | None = None) -> None:
     """仅在范围外主机仍有未完成车道、跨机在跑/排队任务、全局 worker 状态中的本项目运行中任务（含单元申请 slot），
     或在用主机因探针失败未读到车道状态（missing 且非 returned）时保留在 snap['hosts'] 中，
-    彻底清除已确认无活跃任务的历史僵尸主机（#417）。"""
+    彻底清除已确认无活跃任务的历史僵尸主机及其孤儿车道（#417、#431）。"""
     active_job_hosts = {
         ln["host"] for ln in snap["lanes"]
         if ln.get("host") and (ln.get("unfinished") or (ln.get("missing") and not ln.get("returned")))
@@ -849,6 +888,7 @@ def _prune_out_of_scope_hosts(snap: dict, pid: str | None = None, glob_snap: dic
     if not drop:
         return
     snap["hosts"] = [h for h in snap["hosts"] if h["id"] not in drop]
+    snap["lanes"] = [ln for ln in snap["lanes"] if ln.get("host") not in drop]
     snap["history"] = [x for x in snap.get("history", []) if x.get("host") not in drop]
     snap["alerts"] = [a for a in snap["alerts"]
                       if not any(a["key"] == f"ssh_fail:{hid}" or a["key"].startswith(f"disk_low:{hid}:") for hid in drop)]
