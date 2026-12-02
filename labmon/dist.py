@@ -35,7 +35,7 @@ import tomllib
 import zipfile
 from pathlib import Path
 from typing import NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from .config import COMMIT_RE, fmt_time
 from .state import load_json, save_json
@@ -643,6 +643,53 @@ def skill_files(files: list[str]) -> list[str]:
 
 def skill_changes_text(changes: list[str]) -> str:
     return "、".join(changes[:12]) + (f" 等 {len(changes)} 处" if len(changes) > 12 else "")
+
+
+SKILL_HEADER_MAX = 512
+
+
+def encode_skill_header(changes: list[str] | None, *, limit: int = SKILL_HEADER_MAX) -> str:
+    """把 skill_changes 项压成 ASCII 安全、逗号分隔的相对文件名列表（#432）：去重保序，总长不超过 limit 字节。"""
+    if not changes or limit <= 0:
+        return ""
+    seen: set[str] = set()
+    parts: list[str] = []
+    total = 0
+    for item in changes:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        for prefix in ("新增 ", "删了 "):
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+                break
+        for sep in ("「", "（"):
+            idx = name.find(sep)
+            if idx != -1:
+                name = name[:idx]
+        name = name.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        enc = quote(name, safe="/._-")
+        add_len = len(enc) + (1 if parts else 0)
+        if total + add_len > limit:
+            break
+        parts.append(enc)
+        total += add_len
+    return ",".join(parts)
+
+
+def decode_skill_header(raw: str | None) -> list[str]:
+    """解析服务端 X-Labmon-Skill-Changed 响应头，还原为相对文件名列表（#432）。"""
+    if not raw or not isinstance(raw, str):
+        return []
+    out: list[str] = []
+    for part in raw.split(","):
+        p = unquote(part.strip()).strip()
+        if p and p not in out:
+            out.append(p)
+    return out
 
 
 def skill_note(changes: list[str], old: str, new: str, then: str) -> str:

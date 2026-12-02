@@ -15,6 +15,7 @@ labmon update（update）：从看板取与它同一版本的 wheel 装上（GET
 """
 from __future__ import annotations
 
+import contextlib
 import getpass
 import hashlib
 import http.client
@@ -42,6 +43,11 @@ NOT_SENT = (502, 503)          # 网关说后端不在、服务说忙：请求�
 RETRY = (502, 503, 504)        # 做两遍也没事的请求：这几个都重试
 ADMIN_HINT = "这类事要管理员在内网入口做（看板页面上，或 labmon login --admin 后再跑）"
 HEADER = config.CLIENT_HEADER
+COMMIT_HEADER = config.COMMIT_HEADER
+SKILL_CHANGED_HEADER = config.SKILL_CHANGED_HEADER
+
+_STALE_HINTED = False          # 同一进程内经响应头自动提示客户端/skill 落后最多打印一次（#432）
+_SUPPRESS_STALE = 0            # wait / check / update 等显式处理更新提示的入口嵌套抑制计数
 
 CLIENT_OUTDATED = 426
 CLIENT_OUTDATED_RC = 5
@@ -213,7 +219,7 @@ def opener(ctx: ssl.SSLContext | None = None, *handlers) -> urllib.request.Opene
 
 
 def _once(srv: dict, method: str, path: str, body, headers: dict, timeout: float, op=None):
-    """发一次：返回 (状态码, JSON 或 None)；请求没送到抛 _Down(sent=False)，发出去之后回话断了、超时了抛 _Down(sent=True)。"""
+    """发一次：返回 (状态码, JSON 或 None, 响应头)；请求没送到抛 _Down(sent=False)，发出去之后回话断了、超时了抛 _Down(sent=True)。"""
     hd = {"Accept": "application/json", HEADER: dist.version(), **headers}
     data = None
     if method in ("POST", "PUT", "DELETE"):
@@ -222,9 +228,9 @@ def _once(srv: dict, method: str, path: str, body, headers: dict, timeout: float
     req = urllib.request.Request(srv["url"] + path, data=data, method=method, headers=hd)
     try:
         with (op or opener(srv["ctx"])).open(req, timeout=timeout) as r:
-            raw, code = r.read(), r.status
+            raw, code, rh = r.read(), r.status, r.headers
     except urllib.error.HTTPError as e:
-        code = e.code
+        code, rh = e.code, e.headers or {}
         try:
             raw = e.read()
         except (http.client.HTTPException, OSError):    # 错误的回话体没收全：状态码已经拿到，照它处理（502/503 退避重试），只是没有原因那句
@@ -237,7 +243,32 @@ def _once(srv: dict, method: str, path: str, body, headers: dict, timeout: float
         js = json.loads(raw) if raw else None
     except ValueError:
         js = None
-    return code, js
+    return code, js, rh
+
+
+@contextlib.contextmanager
+def suppress_stale_hint():
+    """在已显式处理更新提示的入口（wait / check / update）内抑制 call() 的自动 stderr 提示，避免重复打印两遍（#432）。"""
+    global _SUPPRESS_STALE
+    _SUPPRESS_STALE += 1
+    try:
+        yield
+    finally:
+        _SUPPRESS_STALE -= 1
+
+
+def _maybe_stale_hint(headers) -> None:
+    """从服务端统一响应头检测版本与 skill 落后，复用 stale_hint() 仅在 stderr 打印一次（绝不污染 stdout）。"""
+    global _STALE_HINTED
+    if _STALE_HINTED or _SUPPRESS_STALE > 0 or not headers:
+        return
+    commit = headers.get(COMMIT_HEADER)
+    if not commit:
+        return
+    changes = dist.decode_skill_header(headers.get(SKILL_CHANGED_HEADER))
+    if hint := stale_hint(commit, changes):
+        _STALE_HINTED = True
+        print(f"[labmon] {hint}", file=sys.stderr)
 
 
 class _Down(Exception):
@@ -270,7 +301,7 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
         standby = None
         for s in srvs:
             try:
-                code, js = _once(s, method, path, body, hd, timeout)
+                code, js, rh = _once(s, method, path, body, hd, timeout)
             except _Down as d:
                 if d.sent and not idem:
                     raise Unreachable(f"请求发到了 {s['url']}，回话断在半路（{d.why}）：不知道做成没有，看一眼再决定要不要重做", lost=True) from d
@@ -284,6 +315,7 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
                 why[s["url"]] = f"HTTP {code}" + (f"：{js.get('error')}" if isinstance(js, dict) and js.get("error") else "")
                 continue
             if 200 <= code < 300:
+                _maybe_stale_hint(rh)
                 return js if isinstance(js, dict) else {}
             msg = js.get("error") if isinstance(js, dict) and js.get("error") else f"HTTP {code}"
             if code == 401 and token_path is None:
@@ -335,7 +367,7 @@ def login(name: str | None = None, admin: bool = False) -> int:
         jar = http.cookiejar.CookieJar()
         op = opener(s["ctx"], urllib.request.HTTPCookieProcessor(jar))
         try:
-            code, js = _once(s, "POST", "/api/login", {"name": name, "password": pw}, {}, 30, op)
+            code, js, _ = _once(s, "POST", "/api/login", {"name": name, "password": pw}, {}, 30, op)
         except _Down as d:
             why.append(f"{s['url']}：{d.why}")
             continue
@@ -344,7 +376,7 @@ def login(name: str | None = None, admin: bool = False) -> int:
             return 3
         try:
             label = f"命令行（{socket.gethostname()}）" + ("（管理员）" if admin else "")
-            code, js = _once(s, "POST", "/api/tokens/add", {"name": label, "scopes": ["admin" if admin else "project"]}, {}, 30, op)
+            code, js, _ = _once(s, "POST", "/api/tokens/add", {"name": label, "scopes": ["admin" if admin else "project"]}, {}, 30, op)
             if code != 200:
                 print(f"[labmon] 建令牌没成：{(js or {}).get('error') or f'HTTP {code}'}", file=sys.stderr)
                 return 3
@@ -408,7 +440,7 @@ def _download_wheel() -> tuple[str, bytes, str]:
         try:
             with opener(srv["ctx"], _NoRedirect()).open(req, timeout=60) as r:
                 name = r.headers.get_filename() or ""
-                commit = r.headers.get("X-Labmon-Commit") or ""
+                commit = r.headers.get(COMMIT_HEADER) or ""
                 if not dist.wheel_name_ok(name, commit):
                     raise Failed(0, "看板给的更新包文件名或版本不对")
                 return name, r.read(), commit
@@ -450,17 +482,18 @@ def update(*, force_skill: bool = False) -> int:
     if not dist.installed():
         print("[labmon] 请先在看板的「我的账号 → 命令行」下载安装脚本。仓库里的版本用 git 更新。", file=sys.stderr)
         return 3
-    try:
-        commit, got = install_update(force_skill=force_skill)
-    except Unreachable as e:
-        print(f"[labmon] {e}", file=sys.stderr)
-        return 2
-    except Failed as e:
-        print(f"[labmon] {e.msg}", file=sys.stderr)
-        return 3
-    except (OSError, subprocess.SubprocessError, dist.Unavailable) as e:
-        print(f"[labmon] 安装更新失败：{e}", file=sys.stderr)
-        return 3
+    with suppress_stale_hint():
+        try:
+            commit, got = install_update(force_skill=force_skill)
+        except Unreachable as e:
+            print(f"[labmon] {e}", file=sys.stderr)
+            return 2
+        except Failed as e:
+            print(f"[labmon] {e.msg}", file=sys.stderr)
+            return 3
+        except (OSError, subprocess.SubprocessError, dist.Unavailable) as e:
+            print(f"[labmon] 安装更新失败：{e}", file=sys.stderr)
+            return 3
     if got is None:
         print(f"[labmon] 已是看板的版本（{dist.short(commit)}）")
         for note in dist.ensure_skill(force=force_skill):       # 补齐缺失/修断链；--force-skill 一键覆盖旧副本

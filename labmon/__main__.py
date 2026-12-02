@@ -647,23 +647,24 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
     shown_st: dict[str, str | None] = {}
     while True:
         try:
-            r = _sync(cfg_path)
-            if r.get("code") == client.CLIENT_OUTDATED:
-                return _wait_outdated(r["msg"], None, cfg_path, jobs, watch, take, wid)
-            if r["act"] in ("unregistered", "denied"):
-                print(f"[labmon] {r['msg']}", file=sys.stderr)
-                return 3
-            if r["act"] == "error" and not synced and r.get("code") == 400:     # 第一轮配置就不对：同以前读配置出错
-                print(f"[labmon] 配置错误：{r['msg']}", file=sys.stderr)
-                return 3
-            synced = True
-            if r["act"] in ("push", "pull"):
-                print(f"[labmon] {fmt_time(time.time())} {r['msg']}", flush=True)
-                b = brief(cfg_path)                    # 推上去、拉回来的采集间隔、stale_min 改了：连不上的门槛跟着变
-                limit = stale_limit(b["interval"], b["stale_min"])
-            extra = {r["key"]: r["msg"]} if r.get("key") else {}
-            res = client.call("POST", "/api/wait", {"project": b["id"], "jobs": jobs or [], "watch": watch, "hold": 0 if first else HOLD_MAX,
-                                                    "extra": extra, "rid": rid, "session": sess, "wid": wid, "take": take}, timeout=HOLD_MAX + 20, patience=0, idem=True)
+            with client.suppress_stale_hint():
+                r = _sync(cfg_path)
+                if r.get("code") == client.CLIENT_OUTDATED:
+                    return _wait_outdated(r["msg"], None, cfg_path, jobs, watch, take, wid)
+                if r["act"] in ("unregistered", "denied"):
+                    print(f"[labmon] {r['msg']}", file=sys.stderr)
+                    return 3
+                if r["act"] == "error" and not synced and r.get("code") == 400:     # 第一轮配置就不对：同以前读配置出错
+                    print(f"[labmon] 配置错误：{r['msg']}", file=sys.stderr)
+                    return 3
+                synced = True
+                if r["act"] in ("push", "pull"):
+                    print(f"[labmon] {fmt_time(time.time())} {r['msg']}", flush=True)
+                    b = brief(cfg_path)                    # 推上去、拉回来的采集间隔、stale_min 改了：连不上的门槛跟着变
+                    limit = stale_limit(b["interval"], b["stale_min"])
+                extra = {r["key"]: r["msg"]} if r.get("key") else {}
+                res = client.call("POST", "/api/wait", {"project": b["id"], "jobs": jobs or [], "watch": watch, "hold": 0 if first else HOLD_MAX,
+                                                        "extra": extra, "rid": rid, "session": sess, "wid": wid, "take": take}, timeout=HOLD_MAX + 20, patience=0, idem=True)
         except client.Failed as e:
             if e.code == client.CLIENT_OUTDATED:
                 return _wait_outdated(e.msg, e.data.get("commit"), cfg_path, jobs, watch, take, wid)
@@ -734,19 +735,20 @@ def cmd_check(cfg_path: str, probe: bool = False) -> int:
     except (ConfigError, OSError) as e:
         print(f"[labmon] 配置错误：{e}", file=sys.stderr)
         return 3
-    try:
-        r = client.call("POST", f"/api/project/{quote(b['id'], safe='')}/check", {"text": text, **({"probe": True} if probe else {})})
-    except client.Failed as e:
-        print(f"[labmon] 配置错误：{e.msg}" if e.code == 400 else f"[labmon] {e.msg}", file=sys.stderr)
-        return 3
-    except client.Unreachable as e:
-        print(f"[labmon] {e}", file=sys.stderr)
-        return 2
-    sys.stdout.write(r.get("out") or "")
-    try:
-        print(f"[labmon] {PS.say(PS.status(cfg_path), cfg_path)}")
-    except (ConfigError, PJ.Refused, client.Unreachable) as e:
-        print(f"[labmon] 与看板上那份比不了：{e}")
+    with client.suppress_stale_hint():
+        try:
+            r = client.call("POST", f"/api/project/{quote(b['id'], safe='')}/check", {"text": text, **({"probe": True} if probe else {})})
+        except client.Failed as e:
+            print(f"[labmon] 配置错误：{e.msg}" if e.code == 400 else f"[labmon] {e.msg}", file=sys.stderr)
+            return 3
+        except client.Unreachable as e:
+            print(f"[labmon] {e}", file=sys.stderr)
+            return 2
+        sys.stdout.write(r.get("out") or "")
+        try:
+            print(f"[labmon] {PS.say(PS.status(cfg_path), cfg_path)}")
+        except (ConfigError, PJ.Refused, client.Unreachable) as e:
+            print(f"[labmon] 与看板上那份比不了：{e}")
     for m in r.get("after") or []:
         print(m)
     hint = client.stale_hint(r.get("commit"), r.get("skill_changes"))

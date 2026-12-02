@@ -129,7 +129,7 @@ from . import workerctl as W
 from .worker import queue_stop_path
 from . import api as A
 from . import client as CL
-from .config import CLIENT_HEADER, server as server_conf
+from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_users, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
@@ -608,7 +608,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "SAMEORIGIN")         # 工作台把项目页嵌在 iframe 里；别的网站不能嵌（点击劫持）
-        for k, v in (extra or {}).items():
+        extra_out = dict(extra or {})
+        if getattr(self, "_authed", False) and self.headers.get(CLIENT_HEADER):
+            existing = {k.lower() for k in extra_out}
+            running = DP.RUNNING.get("commit")
+            if running:
+                if COMMIT_HEADER.lower() not in existing:
+                    extra_out[COMMIT_HEADER] = running
+                if SKILL_CHANGED_HEADER.lower() not in existing:
+                    if changed := DI.encode_skill_header(self._client_skill_changes(running)):
+                        extra_out[SKILL_CHANGED_HEADER] = changed
+        for k, v in extra_out.items():
             self.send_header(k, v)
         for c in self.cookies:
             self.send_header("Set-Cookie", c)
@@ -629,6 +639,7 @@ class Handler(BaseHTTPRequestHandler):
         登录、改口令也是 JSON POST，一样过这道。"""
         self.cookies: list[str] = []         # 这次回话要带的 Set-Cookie（登录、退出、会话续期）
         self._b, self._got = None, False     # 请求体只读一遍（_body）：_own 核对象时先读，路由里再用同一份
+        self._authed = False                 # 仅 _allow 鉴权与对象校验通过后置 True，防连接复用串态与未鉴权泄露提交号（#432）
         h = self.headers.get("Host") or ""
         if not host_ok(h, self.server.dport, self.server.hosts):
             ok = "、".join(sorted(_host_text(x, self.server.dport) for x in self.server.hosts))
@@ -753,6 +764,8 @@ class Handler(BaseHTTPRequestHandler):
         except U.Denied as x:
             self._json(x.code, {"error": x.msg})
             return False
+        if ok:
+            self._authed = True
         return who if ok else False
 
     def _own(self, r: Route, path: str, who: U.Ident) -> bool:
@@ -1846,7 +1859,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, data, "text/x-python; charset=utf-8", extra={"Content-Disposition": 'attachment; filename="labmon_agent.py"'})
             if what == "wheel":
                 name, data, commit = DI.wheel(DP.RUNNING["commit"])
-                return self._send(200, data, "application/zip", extra={"Content-Disposition": f'attachment; filename="{name}"', "X-Labmon-Commit": commit})
+                return self._send(200, data, "application/zip", extra={"Content-Disposition": f'attachment; filename="{name}"', COMMIT_HEADER: commit})
             base = parse_qs(urlsplit(self.path).query).get("base", [""])[0].strip()
             m = DI.parse_base(base)
             scheme = "https" if self.server.secure else "http"

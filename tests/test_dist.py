@@ -749,3 +749,26 @@ raise SystemExit(main(["host", "list"]))
                     rc = cli_main.main([flag])
                 self.assertEqual(0, rc)
                 self.assertEqual(f"labmon {self.commit}\n", buf.getvalue())
+
+    def test_skill_header_codec_and_limit(self):
+        """#432：X-Labmon-Skill-Changed 头只含 ASCII 安全、去重保序的相对文件名且受长度上限保护。"""
+        changes = [
+            "SKILL.md「排任务」「告警」",
+            "新增 colab.md",
+            "删了 old.md",
+            "SKILL.md（删了「旧节」）",
+            "docs/中文,名.md「一节」",
+        ]
+        encoded = dist.encode_skill_header(changes)
+        encoded.encode("ascii")
+        self.assertEqual("SKILL.md,colab.md,old.md,docs/%E4%B8%AD%E6%96%87%2C%E5%90%8D.md", encoded)
+        self.assertEqual(["SKILL.md", "colab.md", "old.md", "docs/中文,名.md"], dist.decode_skill_header(encoded))
+        self.assertEqual([], dist.decode_skill_header(""))
+        self.assertEqual([], dist.decode_skill_header(None))
+
+        # 超过上限时按项截断，不产生超长头
+        many = [f"file_{i:03d}.md" for i in range(200)]
+        capped = dist.encode_skill_header(many, limit=64)
+        self.assertLessEqual(len(capped), 64)
+        self.assertTrue(capped.startswith("file_000.md,"))
+        self.assertEqual(dist.decode_skill_header(capped)[0], "file_000.md")

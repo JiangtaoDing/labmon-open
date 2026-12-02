@@ -188,7 +188,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 - `[server].min_client_commit` 可选，取运行版本或其祖先的完整提交号。配置后，带版本头的命令行确认低于最低版本时，操作前回 426，正文含 `reason: "client_outdated"`、`minimum`、在跑的提交 `commit` 和更新提示。比不出先后的（`unknown`：不在运行版本的祖先链上，如比看板新、从分支跑、冷备回退后）不拦，只在账号详情标“版本待确认”，`labmon wait` 在 stderr 提示一次（#17）。浏览器与没有版本头的旧脚本照常。登录、账号、更新包、部署与备份入口仍可用。主备切换先于最低版本判定。
 - `POST /api/wait` 成功时追加 `commit` 与 `client_status`，当客户端 commit 落后且其间存在 `skills/lab-experiments/` 变更时再追加 `skill_changes`（`GET /api/me` 与 `POST /api/project/<id>/check` 同样附加）。用看板安装的客户端发现自己在运行版本的祖先链上且可更新时，会在两次轮询间下载、安装并接着等。该轮有新告警或任务已有终态时，先照原规则退出。收到 426 时，用看板安装的 `labmon wait` 也先下载、安装一次（按 426 给的 `commit` 核对版本），装好接着等；装不成或不是看板安装的，以 5 退出，原因 `client_outdated`（#17）。若本地 skill 入口异常或未能立即换版但存在服务端 `skill_changes`，`labmon wait` 在 stderr 给出简短防刷屏提示引导更新并重读 `SKILL.md`（#335）。自动更新装不上的同一版（venv、pip 出错，装出来的版本不对）记在数据根的 `update_failed.json`，隔 1 小时再试、每再失败一次翻倍、最多隔 1 天，没到时候不下载、照报上次的原因；手动 `labmon update` 照常试，装成了清掉（#18）。
 - 接口演进优先新增字段和路由。已有接口的删改留到各客户端都更新后进行，客户端应容忍附加字段。
-- 命令行请求带 `X-Labmon-Client`，值为客户端提交号。`labmon login` 和 `labmon check` 发现版本不同时提示运行 `labmon update`。
+- 命令行请求带 `X-Labmon-Client`，值为客户端提交号。服务端对已鉴权且带 `X-Labmon-Client` 的响应统一附带响应头 `X-Labmon-Commit: <running_commit>`，并在 `_client_skill_changes()` 返回非空变更时附带 `X-Labmon-Skill-Changed`（ASCII 安全编码、逗号分隔的相对文件名，上限 512 字节；未鉴权与公开/静态端点不返回）。客户端在唯一 `client.call()` 收到响应头后复用 `client.stale_hint()`，落后时在 `stderr` 打印 1 行 `[labmon] ...`（同进程最多 1 次，不污染 `stdout` / `--json`）；`labmon wait`、`labmon check`、`labmon update` 等显式处理更新提示的入口通过 `client.suppress_stale_hint()` 避免重复输出。`labmon login` 和 `labmon check` 发现版本不同时照常提示运行 `labmon update`。
 
 ## 部署接口
 

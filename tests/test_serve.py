@@ -878,6 +878,116 @@ class AuthTest(unittest.TestCase):
         with mock.patch("labmon.serve.DI.client_status", return_value="unknown"):
             self.assertEqual(self.call(self.lan + "/api/hosts", tok=raw, headers={"X-Labmon-Client": "c" * 40})[0], 200)
 
+    def test_cli_version_response_headers_and_hint(self):
+        # #432：已鉴权 CLI 响应统一附带 X-Labmon-Commit 与 X-Labmon-Skill-Changed；未鉴权与公开端点不泄露；
+        # client.call / client.run 在 stderr 打印 1 行且同进程去重、stdout/--json 干净，wait/check/update 不重复。
+        import io
+        from labmon import __main__ as cli_main
+        from labmon import client as CL
+        from labmon import dist as DI
+
+        raw = make_token(scopes=("project",))
+        old_commit = "1" * 40
+        srv_commit = "2" * 40
+        cli_hdr = {"X-Labmon-Client": old_commit}
+
+        with mock.patch.dict(S.DP.RUNNING, {"commit": srv_commit}), \
+                mock.patch("labmon.serve.DI.client_status", return_value="outdated"), \
+                mock.patch("labmon.serve.DI.skill_diff_commits", return_value=["SKILL.md「排任务」", "新增 colab.md"]):
+            # 1) 未鉴权（401）与公开端点（/healthz、/login）绝不泄露 X-Labmon-Commit / X-Labmon-Skill-Changed
+            for url in (self.lan + "/api/hosts", self.lan + "/healthz", self.lan + "/login"):
+                _, h, _ = self.call(url, headers=cli_hdr)
+                self.assertIsNone(h.get("X-Labmon-Commit"), url)
+                self.assertIsNone(h.get("X-Labmon-Skill-Changed"), url)
+
+            # 2) 已鉴权但未带 X-Labmon-Client 的请求（浏览器）不附带 CLI 响应头
+            st, h, _ = self.call(self.lan + "/api/hosts", tok=raw)
+            self.assertEqual(st, 200)
+            self.assertIsNone(h.get("X-Labmon-Commit"))
+            self.assertIsNone(h.get("X-Labmon-Skill-Changed"))
+
+            # 3) 已鉴权且带 X-Labmon-Client 的普通 CLI 请求附带完整提交号与 ASCII 安全 skill 变更文件名
+            st, h, _ = self.call(self.lan + "/api/hosts", tok=raw, headers=cli_hdr)
+            self.assertEqual(st, 200)
+            self.assertEqual(h.get("X-Labmon-Commit"), srv_commit)
+            self.assertEqual(h.get("X-Labmon-Skill-Changed"), "SKILL.md,colab.md")
+
+            # 4) 经 client.run(--json) / client.call 触发：stderr 打 1 行含 skill 文件名，stdout/--json 干净，同进程最多 1 次
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
+                    mock.patch.object(CL, "token", return_value=raw), \
+                    mock.patch.object(DI, "version", return_value=old_commit), \
+                    mock.patch.object(DI, "installed", return_value=True), \
+                    mock.patch.object(CL, "_STALE_HINTED", False), \
+                    mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
+                    mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                rc = CL.run("GET", "/api/hosts", as_json=True)
+                self.assertEqual(rc, 0)
+                # stdout 是合法 JSON，不含 [labmon] 提示
+                json.loads(out.getvalue())
+                self.assertNotIn("[labmon]", out.getvalue())
+                # stderr 恰好 1 行提示且包含 skill 变更文件名
+                lines = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+                self.assertEqual(len(lines), 1, err.getvalue())
+                self.assertIn("SKILL.md", lines[0])
+                self.assertIn("colab.md", lines[0])
+                self.assertIn("labmon update", lines[0])
+                # 同一进程内第二次 client.call 不重复打印
+                CL.call("GET", "/api/hosts")
+                lines2 = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+                self.assertEqual(len(lines2), 1, err.getvalue())
+
+            # 5) cmd_check 与 cmd_wait（suppress_stale_hint）内不经响应头重复打印
+            cfg = Path(self.tmp.name) / "monitor.toml"
+            cfg.write_text('id = "demo"\ninterval = 60\n')
+            out_c, err_c = io.StringIO(), io.StringIO()
+            with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
+                    mock.patch.object(CL, "token", return_value=raw), \
+                    mock.patch.object(DI, "version", return_value=old_commit), \
+                    mock.patch.object(DI, "installed", return_value=True), \
+                    mock.patch.object(DI, "skill_problem_hint", return_value=None), \
+                    mock.patch.object(CL, "_STALE_HINTED", False), \
+                    mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
+                    mock.patch("labmon.serve.A.check", return_value={"rc": 0, "out": "ok\n", "after": []}), \
+                    mock.patch("labmon.__main__.PS.status", return_value={"act": "same"}), \
+                    mock.patch("labmon.__main__.PS.say", return_value="一致"), \
+                    mock.patch("sys.stdout", out_c), mock.patch("sys.stderr", err_c):
+                rc = cli_main.cmd_check(str(cfg))
+                self.assertEqual(rc, 0)
+                self.assertEqual(out_c.getvalue().count("labmon update"), 1)
+                self.assertEqual(err_c.getvalue(), "")
+
+            out_w, err_w = io.StringIO(), io.StringIO()
+            with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
+                    mock.patch.object(CL, "token", return_value=raw), \
+                    mock.patch.object(DI, "version", return_value=old_commit), \
+                    mock.patch.object(DI, "installed", return_value=False), \
+                    mock.patch.object(DI, "skill_problem_hint", return_value=None), \
+                    mock.patch.object(CL, "_STALE_HINTED", False), \
+                    mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
+                    mock.patch("labmon.__main__._sync", return_value={"act": "ok"}), \
+                    mock.patch("labmon.serve.WT.wait", return_value={"watch": None, "new": {"a": "告警"}, "jobs": [], "done": False}), \
+                    mock.patch("sys.stdout", out_w), mock.patch("sys.stderr", err_w):
+                rc = cli_main.cmd_wait(str(cfg))
+                self.assertEqual(rc, 1)
+                self.assertEqual(err_w.getvalue().count("含 skill 变更"), 1, err_w.getvalue())
+
+            # 6) client.update() 内也不触发响应头重复提示
+            out_u, err_u = io.StringIO(), io.StringIO()
+            with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
+                    mock.patch.object(CL, "token", return_value=raw), \
+                    mock.patch.object(DI, "version", return_value=old_commit), \
+                    mock.patch.object(DI, "installed", return_value=True), \
+                    mock.patch.object(DI, "ensure_skill", return_value=[]), \
+                    mock.patch.object(DI, "skill_status_lines", return_value=[]), \
+                    mock.patch.object(CL, "_STALE_HINTED", False), \
+                    mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
+                    mock.patch.object(CL, "install_update", side_effect=lambda **kw: (CL.call("GET", "/api/hosts"), (srv_commit, None))[1]), \
+                    mock.patch("sys.stdout", out_u), mock.patch("sys.stderr", err_u):
+                rc = CL.update()
+                self.assertEqual(rc, 0)
+                self.assertEqual(err_u.getvalue(), "")
+
     def test_login_required_even_from_localhost(self):
         # 以前本机来的请求一律放行（trust_local）：现在两个入口都要登录
         for base in (self.lan, self.wan):
