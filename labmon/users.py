@@ -831,6 +831,28 @@ def person_of(name: str | None) -> tuple[str | None, str | None]:
     return people_of(users)[k] if k else (None, None)
 
 
+def person_notify_accounts(person: str | None) -> list[str]:
+    """组内人员名 → 需定向推送的非管理员账号列表（唯一实现，fleet / fleetops / disk 共用，#486/#489）：
+    - 经 people_of() 不分大小写匹配人员名；
+    - 排除管理员账号（role == admin），避免「持有人/当事人即管理员」收到两份推送；
+    - 按账号名小写去重返回原账号名。"""
+    if not person or not isinstance(person, str) or not person.strip():
+        return []
+    want = person.strip().casefold()
+    users = _read()["users"]
+    adm = {k.lower() for k, u in users.items() if u.get("role") == "admin"}
+    seen, out = set(), []
+    for acct, (p, _) in people_of(users).items():
+        if not p or p.casefold() != want:
+            continue
+        low = acct.strip().lower()
+        if not low or low in adm or low in seen:
+            continue
+        seen.add(low)
+        out.append(acct)
+    return out
+
+
 def _wake_member_hosts(acct: str) -> None:
     """新开通账号或补绑定持有人后（#224），清除其名下自动接入组员服务器的 relaunch 冷却与已下发缓存，
     避免此前删账号留下的冷却或缓存拖延自动恢复拉起（auto:account_removed 由 overview.relaunch 自动放行）。"""
@@ -2048,7 +2070,9 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
         if isinstance(snap.get("notice_groups"), dict):
             out["notice_groups"] = {k: [m for m in (v or []) if m not in hidden_msgs] for k, v in snap["notice_groups"].items()}
         out.pop("host_notices", None)
+        out.pop("host_active_projects", None)
         out.pop("user_notices", None)
+        out.pop("user_notice_groups", None)
         if isinstance(snap.get("wake"), list):
             out["wake"] = _clean_admin_wake(snap["wake"], adm_projs, hidden)
         return out

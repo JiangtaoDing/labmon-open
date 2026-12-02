@@ -1309,13 +1309,58 @@ def set_member_manage(sid: str, on: bool, by: str, *, stop_fn=None, clear_relaun
     return {"id": sid, "on": True, "msg": msg, "manage": member_manage_state(s_on, hosts_raw, snap_e=snap_e)}
 
 
+def holder_notify_accounts(s: dict) -> list[str]:
+    """未入共有算力池的组内服务器持有人定向推送账号（唯一实现，fleet / fleetops 共用，#486/#489）：
+    - 自用机（mine）由管理员全局通知覆盖，不重复定向发；
+    - 已加入共有算力池（config.host_pool）的服务器由管理员统一运维，绝不打扰普通成员；
+    - 经 users.person_notify_accounts 排除管理员账号，避免「持有人即管理员」收到两份推送。"""
+    if not s or s.get("mine"):
+        return []
+    from .config import host_pool
+    try:
+        if host_pool(str(s["id"])) is not None:
+            return []
+    except ConfigError:
+        pass
+    from .users import person_notify_accounts
+    return person_notify_accounts(s.get("holder"))
+
+
+def _managed_private_host(sid: str) -> bool:
+    """该组内服务器是否已作为个人私有主机接入 active_hosts（如 member_auto 或私人 [[hosts]]），
+    其掉线/恢复已由 overview.health -> per_host -> push_host_users 推给机主本人，fleet.tick 不重复推（#489）。"""
+    from .config import active_hosts, is_other_private_host
+    try:
+        for h in active_hosts():
+            if str(h.get("id")) == str(sid):
+                return is_other_private_host(h, None)
+    except ConfigError:
+        pass
+    return False
+
+
+def notify_tick(groups: dict[str, list[str]], per_user: dict[str, list[str]]) -> None:
+    """组内服务器一轮 tick 产出的通知唯一分发入口（serve.Fleet.tick / fleetops._probe / fleetview.show 共用，#489）：
+    - host_lease（掉线/恢复/租期）与 fleet_ops（保活守护失败/接管异常）按类别分别推给管理员；
+    - per_user（未入池机持有人定向提醒）按 host_lease 推给对应非管理员账号。"""
+    from .service import notify
+    for cat in ("host_lease", "fleet_ops"):
+        msgs = (groups or {}).get(cat) or []
+        if msgs:
+            notify(msgs, cat=cat)
+    for acct, umsgs in (per_user or {}).items():
+        if umsgs:
+            notify(umsgs, to=[acct], cat="host_lease")
+
+
 def lease_end(st: dict, cfg: dict) -> float | None:
     return _lease_end(st.get("started"), cfg.get("lease_days"))
 
 
-def lease_notices(cfg: dict, sts: dict, t: float, off=()) -> list[str]:
+def lease_notices(cfg: dict, sts: dict, t: float, off=(), per_user: dict[str, list[str]] | None = None) -> list[str]:
     """组内服务器的租期提醒（判定在 health.lease_due，与看板主机共用：到期前 24、6 小时各一次，已进 6 小时内的不再报 24；
-    同一轮里相近到期（MERGE_S 内）的合成一条）。关机的服务器不提醒。"""
+    同一轮里相近到期（MERGE_S 内）的合成一条）。关机的服务器不提醒。
+    per_user 非空时，对未入共有算力池的组内服务器按单台生成独立提醒写入 per_user[持有人非管理员账号]（不泄露他人主机，#489）。"""
     srv = [s for s in cfg["servers"] if s["id"] not in off]
     ends = [(sts.get(s["id"]) or {}, lease_end(sts.get(s["id"]) or {}, cfg)) for s in srv]
     out = []
@@ -1323,6 +1368,12 @@ def lease_notices(cfg: dict, sts: dict, t: float, off=()) -> list[str]:
         msg = "组内服务器租期将到：" + "、".join(f"{srv[i]['holder']} 约剩 {(ends[i][1] - t) / 3600:.0f} 小时（{fmt_time(ends[i][1])}）" for i in grp)
         for i in grp:
             _event("lease", srv[i]["id"], msg, t, srv[i]["holder"])
+            if per_user is not None:
+                accts = holder_notify_accounts(srv[i])
+                if accts:
+                    hmsg = f"{srv[i]['holder']}（{srv[i]['id']}）租期约剩 {(ends[i][1] - t) / 3600:.0f} 小时（{fmt_time(ends[i][1])} 到期），请及时联系管理员续租"
+                    for acct in accts:
+                        per_user.setdefault(acct, []).append(hmsg)
         out.append(msg)
     return out
 
@@ -1336,9 +1387,10 @@ def _save_state(sts: dict) -> None:
     save_json(state_dir() / "state.json", sts)
 
 
-def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: str | None = None, ssh_fn=None, busy=()) -> list[str]:
+def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: str | None = None, ssh_fn=None, busy=(),
+         *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None) -> list[str]:
     """看板每分钟调一次：最多探一台（到期最久的；刚连不上的隔一分钟再试，确认掉线后回到正常间隔），探完按保活守护开保活或让出，
-    再看租期提醒。返回要弹的通知。
+    再看租期提醒。返回要弹的通知（保持 list[str] 兼容）；groups / per_user 给了时同步按类别（host_lease / fleet_ops）与持有人定向拆分（#489）。
     force：立即探这一台（页面上点的）。busy：正在做平台操作的服务器（fleetops.busy()，调用方给）：不探（停机那几分钟不算掉线），
     守护也不动它。fetch_fn、ssh_fn：测试替换用（只换了 fetch_fn 时不动手）。
     这台看板服务是备用（服务租约，#163）时什么都不做：看板线程、命令行 labmon fleet probe、平台操作后的探测都经这里。"""
@@ -1352,7 +1404,7 @@ def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: 
     with open(state_dir() / "lock", "w") as lk:      # 看板线程与命令行 labmon fleet probe 不同时改状态
         fcntl.flock(lk, fcntl.LOCK_EX)
         return _tick(time.time() if t is None else t, fetch_fn or fetch, cfg, force, probe, fetch_fn is None,
-                     ssh_fn or (ssh if fetch_fn is None else None), busy)
+                     ssh_fn or (ssh if fetch_fn is None else None), busy, groups=groups, per_user=per_user)
 
 
 def off_servers() -> dict:
@@ -1360,11 +1412,22 @@ def off_servers() -> dict:
     return {k: e["off"] for k, e in load_json(state_file("boot.json"), {}).items() if e.get("off")}
 
 
-def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, lan: bool = False, ssh_fn=None, busy=()) -> list[str]:
+def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, lan: bool = False, ssh_fn=None, busy=(),
+          *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None) -> list[str]:
     sts = _load_state()
     for k in [k for k in sts if k not in {s["id"] for s in cfg["servers"]}]:
         sts.pop(k)                                   # 清单里删掉的服务器
     out = []
+
+    def _emit_link(srv: dict, msgs: list[str]) -> None:
+        if not msgs:
+            return
+        out.extend(msgs)
+        if groups is not None:
+            groups.setdefault("host_lease", []).extend(msgs)
+        if per_user is not None and not _managed_private_host(srv["id"]):
+            for acct in holder_notify_accounts(srv):
+                per_user.setdefault(acct, []).extend(msgs)
 
     def due(s):
         st = sts.get(s["id"]) or {}
@@ -1378,13 +1441,20 @@ def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, 
         raw, err = fetch_fn(pick, scan) if scan else fetch_fn(pick)
         if raw is not None or not lan or L.check(t)["ok"]:        # 连不上时先看是不是刚离开内网：是就不记
             st = sts.setdefault(pick["id"], {})
-            out += record({**pick, "off": pick["id"] in off}, raw, err, cfg, st, t)
+            _emit_link(pick, record({**pick, "off": pick["id"] in off}, raw, err, cfg, st, t))
             if ssh_fn and raw is not None:
                 act, more = guard_act(pick, st, cfg, t, pick["id"] in busy, ssh_fn)
-                out += more
+                if more:
+                    out.extend(more)
+                    if groups is not None:
+                        groups.setdefault("fleet_ops", []).extend(more)
                 if act in ("start", "already", "adopt"):   # 已确认保活占 GPU、登记了：再探一次，页面马上看到
                     raw, err = fetch_fn(pick)
-                    out += record(pick, raw, err, cfg, st, t + 1)
-    out += lease_notices(cfg, sts, t, off)
+                    _emit_link(pick, record(pick, raw, err, cfg, st, t + 1))
+    lmsgs = lease_notices(cfg, sts, t, off, per_user=per_user)
+    if lmsgs:
+        out.extend(lmsgs)
+        if groups is not None:
+            groups.setdefault("host_lease", []).extend(lmsgs)
     _save_state(sts)
     return out

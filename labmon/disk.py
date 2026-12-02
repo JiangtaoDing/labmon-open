@@ -38,6 +38,7 @@ RECLAIM_MIN_B = GIB     # 独立主机闲置可回收提示最小体积（1 GiB�
 SCANS_KEEP = 35 * 86400
 HOURS_KEEP = 366 * 86400
 LIST_S = 600            # worker 多久列一次目录（删掉的目录在两次之间消失）
+USER_ALERT_COOL_S = 6 * 3600   # 共享盘个人超线/暴涨定向推送冷却（秒，#489）：恢复后短时间内再次越线不重复轰炸
 PUBLIC = "公共"
 _CACHE: dict = {}
 
@@ -140,7 +141,7 @@ def set_owner(top: str, owner: str | None) -> dict:
 
 
 def set_limit(name: str, gb) -> dict:
-    """这人的提醒线（GiB）：超过只标红、记事件，不弹通知；gb 为空就去掉。"""
+    """这人的提醒线（GiB）：超过时标红、记事件，并定向提醒本人非管理员账号（带冷却去重，#489）；gb 为空就去掉。"""
     s = settings()
     was = s["limits"].get(name)
     s["limits"].pop(name, None) if gb in (None, "") else s["limits"].__setitem__(name, float(gb))
@@ -212,8 +213,10 @@ def _eta(rows: list[dict], df: dict, since: float) -> float | None:
     return round(df["free"] / slope, 1) if slope > 0.05 * GIB else None
 
 
-def update(hosts: list[dict], t: float | None = None, cfg: dict | None = None) -> tuple[dict | None, list[str]]:
-    """页面数据（snapshot 的 disk）与要弹通知的消息。每小时记一行历史；告警只在刚出现时报，恢复后再报。"""
+def update(hosts: list[dict], t: float | None = None, cfg: dict | None = None,
+           per_user: dict[str, list[str]] | None = None) -> tuple[dict | None, list[str]]:
+    """页面数据（snapshot 的 disk）与要弹通知的消息。每小时记一行历史；告警只在刚出现时报，恢复后再报。
+    per_user 非空时，将 burst:<人> / over:<人> 首次触发定向写入对应非管理员账号（带冷却防抖，#489）。"""
     t = time.time() if t is None else t
     cfg = cfg if cfg is not None else (F.conf() or {})
     ix = load_json(_f("index.json"), {})
@@ -282,7 +285,7 @@ def update(hosts: list[dict], t: float | None = None, cfg: dict | None = None) -
     if len(cols) > k:
         save_json(_f("state.json"), st)
     v["colors"] = cols
-    msgs = _alerts(v, t)
+    msgs = _alerts(v, t, per_user=per_user)
     return v, msgs
 
 
@@ -386,8 +389,9 @@ def _job_writes(p: str, roots: list[str], ser: dict, units: dict, rows: list[dic
     return sorted(out, key=lambda x: -x["t1"])[:30]
 
 
-def _alerts(v: dict, t: float) -> list[str]:
-    """快满、某人暴涨弹通知；超过提醒线只记事件。都记进组内事件，同一件事恢复以前不重报。v["alerts"] 是此刻还成立的。"""
+def _alerts(v: dict, t: float, per_user: dict[str, list[str]] | None = None) -> list[str]:
+    """快满、某人暴涨弹管理员通知；超过提醒线记事件。burst:<人> 与 over:<人> 首次触发时经 users.person_notify_accounts 定向提醒本人非管理员账号
+    （带 USER_ALERT_COOL_S 冷却防阈值边界抖动轰炸，同一人不重复，#489）。都记进组内事件，同一件事恢复以前不重报。v["alerts"] 是此刻还成立的。"""
     df, free = v["df"], v["df"]["free"]
     cur = {}
     if free < v["warn_gb"] * GIB:
@@ -403,6 +407,28 @@ def _alerts(v: dict, t: float) -> list[str]:
     was = set(st.get("alerts") or [])
     evs = [{"kind": "disk", "who": k.split(":", 1)[1] if ":" in k else None, "msg": m} for k, (m, _) in cur.items() if k not in was]
     log_events(evs, t)
+    if per_user is not None:
+        from .users import person_notify_accounts
+        raw_un = st.get("user_notified")
+        un: dict[str, float] = {k: float(ts) for k, ts in raw_un.items()
+                                if isinstance(ts, (int, float)) and t - float(ts) < USER_ALERT_COOL_S} if isinstance(raw_un, dict) else {}
+        for k, (m, _) in cur.items():
+            if k in was or ":" not in k:
+                continue
+            kind, who = k.split(":", 1)
+            if kind not in ("burst", "over"):
+                continue
+            if k in un and t - un[k] < USER_ALERT_COOL_S:
+                continue
+            accts = person_notify_accounts(who)
+            if accts:
+                for acct in accts:
+                    per_user.setdefault(acct, []).append(m)
+                un[k] = round(t)
+        if un:
+            st["user_notified"] = un
+        else:
+            st.pop("user_notified", None)
     st["alerts"] = sorted(cur)
     save_json(_f("state.json"), st)
     v["alerts"] = [{"key": k, "msg": m, "notify": n} for k, (m, n) in cur.items()]

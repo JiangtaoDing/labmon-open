@@ -135,7 +135,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_share, host_users, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_share, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, cat_of, log_events,
                       project_mine, records, report, report_headers, schedule_project, tell, triage_report)
@@ -339,18 +339,22 @@ class Project(_Collector):
             log(f"{self.id}：采集出错\n{err}")
 
     def push_owner(self, alerts: list[dict], t: float | None = None) -> list[str]:
-        """普通用户的项目（#167）：新出现的给用户的告警（collect.user_alerts，连不上主机的不算：掉线另推给能用那台的人）推给项目主人。
-        同一条（按 key）一直在、或消失不到 PUSH_AGAIN_S 又出现的不重推；服务重启后的第一轮只记不推。返回推了的文字（测试看）。
-        管理员的项目不推（管理员看工作台）。"""
+        """项目的给用户告警（collect.user_alerts，连不上主机的不算：掉线另推给相关成员）推给项目主人（#167/#489）。
+        - 有明确主人的项目（含普通用户与管理员本人名下项目）推给主人本人，遵循其个人推送 mute 开关；
+        - 无主项目（历史遗留或原主人账号已删）推给管理员（多管理员按各自 mute 与推送端点去重）；
+        同一条（按 key）一直在、或消失不到 PUSH_AGAIN_S 又出现的不重推；服务重启后的第一轮只记不推。返回推了的文字（测试看）。"""
         t = time.time() if t is None else t
         cur = [(k, m) for k, m in C.user_alerts(alerts, keys=True) if not k.startswith("ssh_fail:")]
         first, seen = self.pushed is None, {k: v for k, v in (self.pushed or {}).items() if v > t - PUSH_AGAIN_S}
         new = [m for k, m in cur if k not in seen]
         self.pushed = seen | {k: t for k, _ in cur}
-        a = U.account(U.owner_of(self.id))
-        if first or not new or not a or a["role"] == "admin":
+        if first or not new:
             return []
-        notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new], to=[a["name"]], cat="project_alert")
+        a = U.account(U.owner_of(self.id))
+        to = [a["name"]] if a else U.admins()
+        if not to:
+            return []
+        notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new], to=to, cat="project_alert")
         return new
 
     def snapshot(self) -> dict | None:
@@ -441,7 +445,8 @@ class Overview(_Collector):
                 notify(snap["notices"], cat="host_lease")
             if auto_msgs:
                 notify(auto_msgs, cat="fleet_ops")
-            push_host_users(snap.get("host_notices") or {}, snap.get("user_notices") or {})
+            push_host_users(snap.get("host_notices") or {}, snap.get("user_notices") or {},
+                            snap=snap, user_groups=snap.get("user_notice_groups") or {})
             for msg in snap["notices"] + auto_msgs + O.relaunch(snap):   # 容器重启后自动拉起 worker（主机清单 worker = "auto"）
                 log("全局页：" + msg)
             trouble("工作台", None)
@@ -465,12 +470,52 @@ class Overview(_Collector):
         return woke
 
 
-def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str]] | None = None) -> None:
-    """一台主机的掉线、恢复、租期提醒（overview.health 的 per_host）与定向任务告警（per_user）另推给相关用户（#167/#479）：
+def _active_host_projects(hid: str, snap: dict | None) -> set[str]:
+    """公共主机或共有算力池物理机上当前有活跃任务（含 slot 单元申请）或未完成队列（含运行中/排队）的项目集合（唯一实现，#489）。
+    同时结合 hosts[].status（在线/刚恢复）、host_active_projects（health.json 保留的掉线前最后一次在线活跃项目，覆盖无清单登记的 slot 任务）、
+    regs（掉线时沿用的未完成登记队列）与 projects[].lanes（项目快照未完成/在跑车道），
+    确保主机连续多轮连不上触发掉线时仍能精准定位正在该机跑实验的成员。"""
+    if not isinstance(snap, dict):
+        return set()
+    pids: set[str] = set()
+    has_live_status = False
+    for e in snap.get("hosts") or []:
+        if not isinstance(e, dict) or str(e.get("id")) != hid:
+            continue
+        st = e.get("status")
+        if isinstance(st, dict):
+            has_live_status = True
+            pids.update(O.status_active_projects(st))
+    if not has_live_status:
+        # 掉线当轮 status 为 None：回退至 health.json 记录的掉线前最后一次在线活跃项目（含 slot 单元申请）
+        cached = (snap.get("host_active_projects") or {}).get(hid)
+        if isinstance(cached, list):
+            pids.update(str(p) for p in cached if p)
+    for r in snap.get("regs") or []:
+        if not isinstance(r, dict) or str(r.get("host")) != hid:
+            continue
+        for q in r.get("queues") or []:
+            if isinstance(q, dict) and q.get("project") and not q.get("empty") and not q.get("sleeping"):
+                pids.add(str(q["project"]))
+    for p in snap.get("projects") or []:
+        if not isinstance(p, dict) or not p.get("id"):
+            continue
+        for ln in p.get("lanes") or []:
+            if (isinstance(ln, dict) and str(ln.get("host")) == hid and not ln.get("returned")
+                    and ((ln.get("run") or 0) > 0 or (ln.get("unfinished") or 0) > 0)):
+                pids.add(str(p["id"]))
+                break
+    return pids
+
+
+def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str]] | None = None,
+                    snap: dict | None = None, user_groups: dict[str, dict[str, list[str]]] | None = None) -> None:
+    """一台主机的掉线、恢复、租期提醒（overview.health 的 per_host）与定向用户告警（per_user / user_groups）另推给相关用户（#167/#479/#489）：
     - 个人私有主机（member_auto 与私人独立机）精准推给机主本人（不论其角色为 user 还是 admin，因不再进全局 notices）；
-    - 公共主机另推给主机清单 users 列着的普通用户（管理员照旧经全局 notices 收到）；
-    - 公共主机上属于普通用户项目的缺文件任务告警（per_user）定向推给项目主人本人，不泄露给管理员或其他用户。"""
+    - 公共主机与共有算力池物理机：不再按静态 users 全员广播，改为仅推给当前在该主机有活跃任务或未完成队列的非管理员成员（管理员照旧经全局 notices 收到）；
+    - 公共主机上属于普通用户项目的缺文件任务告警（per_user）与共享盘个人超线/暴涨提醒（user_groups）按对应类别定向推给本人。"""
     hs = {str(h.get("id")): h for h in user_hosts()}
+    cur_snap = snap
     for hid, msgs in (per_host or {}).items():
         if not msgs:
             continue
@@ -480,7 +525,17 @@ def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str
             acc = U.account(owner) if owner else None
             who = [acc["name"]] if acc else []
         else:
-            who = [n for n in host_users(h) if (U.account(n) or {}).get("role") == "user"]
+            if cur_snap is None:
+                cur_snap = snapshot()
+            who, seen = [], set()
+            for pid in sorted(_active_host_projects(str(hid), cur_snap)):
+                owner = U.owner_of(pid)
+                acc = U.account(owner) if owner else None
+                if acc and acc.get("role") == "user":
+                    low = acc["name"].lower()
+                    if low not in seen:
+                        seen.add(low)
+                        who.append(acc["name"])
         if who:
             notify(msgs, to=who, cat="host_lease")
     for uname, msgs in (per_user or {}).items():
@@ -489,6 +544,13 @@ def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str
         acc = U.account(uname)
         if acc:
             notify(msgs, to=[acc["name"]], cat="host_lease")
+    for cat, by_user in (user_groups or {}).items():
+        for uname, msgs in (by_user or {}).items():
+            if not msgs:
+                continue
+            acc = U.account(uname)
+            if acc:
+                notify(msgs, to=[acc["name"]], cat=cat)
 
 
 class Fleet:
@@ -508,9 +570,11 @@ class Fleet:
             time.sleep(F.TICK)
 
     def tick(self, force: str | None = None) -> None:
+        groups: dict[str, list[str]] = {}
+        per_user: dict[str, list[str]] = {}
         with self.lock:                              # 备用（#163）时 fleet.tick 什么都不做
-            msgs = F.tick(force=force, busy=FO.busy())
-        notify(msgs, cat="host_lease")              # 只有掉线、恢复、租期将到弹通知
+            msgs = F.tick(force=force, busy=FO.busy(), groups=groups, per_user=per_user)
+        F.notify_tick(groups, per_user)              # 掉线/恢复/租期归 host_lease、保活守护归 fleet_ops，未入池机另推非管理员持有人
         for m in msgs:
             log("组内服务器：" + m)
 

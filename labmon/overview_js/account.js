@@ -349,9 +349,11 @@ function accItem(x, info, owner = "") {
     ${btn ? `<div class="acts">${btn}</div>` : ""}</div>`;
 }
 const PUSH_CATS_DEF = [
-  {id: "project_alert", label: "项目异常与告警", desc: "项目任务、磁盘、等待会话等给用户的告警"},
-  {id: "host_lease", label: "主机掉线与租期", desc: "可用主机与本人服务器的掉线、恢复、租期到期及保卡提醒"},
-  {id: "session_action", label: "实验会话请求操作", desc: "实验会话遇到必须人工操作或拍板的阻塞事项时主动发起的推送"},
+  {id: "project_alert", label: "项目异常与告警", desc: "项目任务、磁盘、等待会话等给用户的告警", admin: false},
+  {id: "host_lease", label: "主机掉线与租期", desc: "可用主机与本人服务器的掉线、恢复、租期到期及保卡提醒", admin: false},
+  {id: "session_action", label: "实验会话请求操作", desc: "实验会话遇到必须人工操作或拍板的阻塞事项时主动发起的推送", admin: false},
+  {id: "fleet_ops", label: "组内运维与平台操作", desc: "续租、开关机、换节点、开机、借用、保活守护与共享盘告警", admin: true},
+  {id: "service", label: "看板服务与主备", desc: "看板宿主机体检与主备服务租约切换", admin: true},
 ];
 const SESS_DAYS = [[1, "一"], [2, "二"], [3, "三"], [4, "四"], [5, "五"], [6, "六"], [7, "日"]];
 const SESS_DAY_KIND = {holiday: "中国法定节假日", workday_makeup: "调休补班日", weekday: "工作日", weekend: "周末"};
@@ -577,7 +579,7 @@ function sessionPushSec(M) {
 }
 function pushSec(M) {
   const P = M.push || {}, name = M.name, open = popIs("acc-push", name), bark = POP?.kind !== "ntfy";
-  const cats = Array.isArray(P.cats) && P.cats.length ? P.cats : PUSH_CATS_DEF;
+  const cats = Array.isArray(P.cats) && P.cats.length ? P.cats : PUSH_CATS_DEF.filter(c => M.admin || !c.admin);
   const sameSet = !!(P.set && P.kind === (POP?.kind || "bark"));
   const b = (act, title) => `<button class="btn" data-acc="${act}" ${ACC.busy ? "disabled" : ""}>${title}</button>`;
   const guide = bark

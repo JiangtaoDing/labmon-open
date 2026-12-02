@@ -14,7 +14,6 @@ from . import fleetops as FO
 from . import lease as LS
 from . import users as U
 from .config import POOL_LABEL, ConfigError, _read_toml, active_hosts, fmt_time, hosts_file, member_manage_state, parse_time
-from .service import notify
 from .state import file_sig, load_json, load_rows, state_dir
 
 _CACHE: dict[str, tuple[tuple | None, list]] = {}
@@ -235,8 +234,10 @@ def show(sid: str | None = None, probe: bool = False) -> int:
             return 2
         if not LS.primary():                       # 备用的看板服务不探（#163，fleet.tick 里同样挡）：列的是当主时的最后一次
             print(f"[labmon] 没探：{LS.text()}")
-        msgs = F.tick(force=sid, cfg=cfg, busy=FO.busy())
-        notify(msgs, cat="host_lease")             # 与看板一样弹通知（已提醒过的看板不会再弹）
+        groups: dict[str, list[str]] = {}
+        per_user: dict[str, list[str]] = {}
+        msgs = F.tick(force=sid, cfg=cfg, busy=FO.busy(), groups=groups, per_user=per_user)
+        F.notify_tick(groups, per_user)            # 与看板一样按类别与持有人弹通知（已提醒过的看板不会再弹）
         for m in msgs:
             print("  通知：" + m)
     v = view(cfg=cfg)

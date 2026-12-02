@@ -47,7 +47,7 @@ from .health import lease_end
 from .records import log_events
 from .service import log, notify
 from .state import load_json, save_json, snapshot
-from .users import people_of, person_of
+from .users import person_of
 from .workerctl import clear_overrides
 
 LOCK = threading.Lock()
@@ -703,7 +703,10 @@ def _srv(sid: str, **flags) -> None:
 
 def _probe(sid: str) -> tuple[str | None, str]:
     """现在探一次这一台（与看板共用状态与锁），返回 (状态, 在跑什么)；连不上算 down。"""
-    notify(F.tick(force=sid, busy=busy()), cat="host_lease")
+    groups: dict[str, list[str]] = {}
+    per_user: dict[str, list[str]] = {}
+    F.tick(force=sid, busy=busy(), groups=groups, per_user=per_user)
+    F.notify_tick(groups, per_user)
     st = F._load_state().get(sid) or {}
     if st.get("fails"):
         return "down", st.get("error") or "连不上"
@@ -1360,35 +1363,9 @@ def _same_period(end1, end2) -> bool:
     return bool(end1 and end2 and abs(float(end1) - float(end2)) < LEASE_PERIOD_TOL_S)
 
 
-def _holder_accounts(holder: str | None) -> list[str]:
-    """组内人员名 → 绑定的看板账号名列表（发通知给持有人用）。"""
-    if not holder:
-        return []
-    return [acct for acct, (person, _) in people_of().items() if person == holder]
-
-
 def _holder_notify_accounts(s: dict) -> list[str]:
-    """发给组内服务器持有人的定向推送账号（#486）：
-    - 自用机（mine）由管理员全局通知覆盖，不重复定向发；
-    - 已加入共有算力池（config.host_pool）的服务器由管理员统一运维，自动续租/异常停机自动拉起均不再打扰普通成员；
-    - 排除管理员账号（role == admin），避免「持有人即管理员」收到两份推送。"""
-    if s.get("mine"):
-        return []
-    try:
-        if C.host_pool(str(s["id"])) is not None:
-            return []
-    except C.ConfigError:
-        pass
-    from . import users as U
-    admins = {a.lower() for a in U.admins()}
-    seen, out = set(), []
-    for acct in _holder_accounts(s.get("holder")):
-        low = acct.strip().lower()
-        if not low or low in admins or low in seen:
-            continue
-        seen.add(low)
-        out.append(acct)
-    return out
+    """复用 fleet.holder_notify_accounts 唯一实现（#486/#489）。"""
+    return F.holder_notify_accounts(s)
 
 
 def _fleet_low_load(smp: dict, cfg: dict) -> bool:

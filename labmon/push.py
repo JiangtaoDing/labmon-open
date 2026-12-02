@@ -28,7 +28,7 @@ EVENT_CATS: tuple[tuple[str, str, str, bool], ...] = (
     ("project_alert", "项目异常与告警", "项目任务、磁盘、等待会话等给用户的告警", False),
     ("host_lease", "主机掉线与租期", "可用主机与本人服务器的掉线、恢复、租期到期及保卡提醒", False),
     ("session_action", "实验会话请求操作", "实验会话遇到必须人工操作或拍板的阻塞事项时主动发起的推送", False),
-    ("fleet_ops", "组内运维与平台操作", "续租、开关机、换节点、开机、借用与共享盘告警", True),
+    ("fleet_ops", "组内运维与平台操作", "续租、开关机、换节点、开机、借用、保活守护与共享盘告警", True),
     ("service", "看板服务与主备", "看板宿主机体检与主备服务租约切换", True),
 )
 EVENT_CAT_IDS: frozenset[str] = frozenset(c[0] for c in EVENT_CATS)

@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -836,6 +837,359 @@ class SessionNotifyAPITest(NotifyBase):
                 code, js = post("/api/notify/send", {"project": "proj-adm", "message": "恢复发送"}, tok_boss)
                 self.assertEqual(code, 200)
                 self.assertTrue(js["sent"])
+
+
+class NotifyMatrixIntegrationTest(NotifyBase):
+    """Issue #489：普通成员与管理员全站推送矩阵端到端集成测试（真实上游 fleet.tick / disk.update / overview._notices / serve 入口）。"""
+
+    REAL_USERS = True
+
+    def setUp(self):
+        super().setUp()
+        from labmon import projects as PJ, users as U
+        self.root = Path(self.tmp.name) / "state"
+        self.root.mkdir()
+        self.hf = Path(self.tmp.name) / "hosts.toml"
+        p_env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.root), "LABMON_HOSTS": str(self.hf)})
+        p_env.start()
+        self.addCleanup(p_env.stop)
+        self.U, self.PJ = U, PJ
+        with mock.patch("labmon.fleet.registered_people", return_value={"BOSS1": {}, "BOSS2": {}, "AMY": {}, "BOB": {}}):
+            for name, role, by, person in (
+                ("boss1", "admin", "cli", "BOSS1"),
+                ("boss2", "admin", "boss1", "BOSS2"),
+                ("amy", "user", "boss1", "AMY"),
+                ("bob", "user", "boss1", "BOB"),
+            ):
+                code = U.add(name, role, by, person=person)
+                U.setup(name, code, "pass12345", "lan", "ua")
+        for u in ("boss1", "boss2", "amy", "bob"):
+            S.set_user_push(u, {"push": "ntfy", "ntfy": {"topic": f"{u}-topic"}})
+
+    def _sent_topics_msgs(self) -> list[tuple[str, str]]:
+        out = []
+        for req, _ in self.reqs:
+            d = json.loads(req.data)
+            out.append((d["topic"], d["message"]))
+        return out
+
+    def test_unpooled_fleet_lease_and_link_dedup_and_guard_category(self):
+        from labmon import fleet as F, serve as SV
+        from fixtures import KA_PROBE, probe_out
+        t0 = 1_800_000_000
+        # 4 台组内服务器：
+        # s_off_mgr: AMY 未入池且 manage=false（不在 active_hosts）
+        # s_auto:    BOB 未入池且 member_auto 开启（在 active_hosts）
+        # s_pool:    AMY 已入共有算力池
+        # s_boss:    BOSS1 管理员本人未入池
+        self.hf.write_text(
+            '[fleet]\ninterval = 600\nlease_days = 7\nguard_idle_min = 60\nkeepalive_cmd = "bash /fake/ka.sh"\n\n'
+            '[[hosts]]\nid = "s_pool"\nlabel = "池机"\nssh = "root@192.0.2.10"\nport = 15010\n\n'
+            '[[fleet.servers]]\nid = "s_off_mgr"\nholder = "AMY"\nssh = "root@192.0.2.11"\nport = 15011\npool = "pub"\nmanage = false\n\n'
+            '[[fleet.servers]]\nid = "s_auto"\nholder = "BOB"\nssh = "root@192.0.2.12"\nport = 15012\npool = "pub"\n\n'
+            '[[fleet.servers]]\nid = "s_pool"\nholder = "AMY"\nssh = "root@192.0.2.10"\nport = 15010\npool = "pub"\n\n'
+            '[[fleet.servers]]\nid = "s_boss"\nholder = "BOSS1"\nssh = "root@192.0.2.13"\nport = 15013\npool = "pub"\nmanage = false\n\n'
+            '[pools.gpu]\nlabel = "共有池"\nhosts = ["s_pool"]\nmembers = ["*"]\n'
+        )
+        cfg = F.conf()
+        # 1. 常规租期提醒（24h 档）：未入池机按单台定向推给非管理员持有人，已入池与管理员本人不进 per_user
+        started = t0 - 6 * 86400 - 6 * 3600
+        sts = {sid: {"started": started, "warned": []} for sid in ("s_off_mgr", "s_auto", "s_pool", "s_boss")}
+        per_user: dict[str, list[str]] = {}
+        admin_msgs = F.lease_notices(cfg, sts, t0, per_user=per_user)
+        self.assertEqual(len(admin_msgs), 1)
+        self.assertEqual(sorted(per_user), ["amy", "bob"])
+        # amy 只收到未入池的 s_off_mgr 1 条（不收到 s_pool，且消息绝不含 BOB / s_auto）
+        self.assertEqual(len(per_user["amy"]), 1)
+        self.assertIn("s_off_mgr", per_user["amy"][0])
+        self.assertNotIn("s_pool", per_user["amy"][0])
+        self.assertNotIn("BOB", per_user["amy"][0])
+        # bob 收到未入池的 member_auto 机 s_auto 1 条（overview.health 跳过 in_fleet 租期，不重不漏）
+        self.assertEqual(len(per_user["bob"]), 1)
+        self.assertIn("s_auto", per_user["bob"][0])
+        self.assertNotIn("boss1", per_user)
+
+        # 2. 掉线与恢复去重：
+        #    - s_off_mgr（未入池 manage=false）：fleet.tick 推给管理员 + 定向推给 amy
+        #    - s_auto（未入池 member_auto）：fleet.tick 只推管理员，不进 per_user（避免与 overview.health 重复）
+        #    - s_pool（已入池）：fleet.tick 只推管理员，不进 per_user
+        F._save_state({sid: {"started": started, "warned": [24, 6]} for sid in ("s_off_mgr", "s_auto", "s_pool", "s_boss")})
+        for sid, want_user in (("s_off_mgr", "amy"), ("s_auto", None), ("s_pool", None)):
+            g_down, u_down = {}, {}
+            F.tick(t0, lambda s: (None, "timeout"), cfg, force=sid, groups=g_down, per_user=u_down)
+            F.tick(t0 + 200, lambda s: (None, "timeout"), cfg, force=sid, groups=g_down, per_user=u_down)
+            self.assertEqual(len(g_down.get("host_lease") or []), 1)
+            if want_user:
+                self.assertEqual(list(u_down), [want_user])
+                self.assertIn(sid, u_down[want_user][0])
+            else:
+                self.assertEqual(u_down, {})
+            # 恢复连接
+            g_up, u_up = {}, {}
+            F.tick(t0 + 400, lambda s: (KA_PROBE, None), cfg, force=sid, groups=g_up, per_user=u_up)
+            self.assertEqual(len(g_up.get("host_lease") or []), 1)
+            if want_user:
+                self.assertEqual(list(u_up), [want_user])
+                self.assertIn("恢复连接", u_up[want_user][0])
+            else:
+                self.assertEqual(u_up, {})
+
+        # 3. 保活守护失败拆回 fleet_ops，不再归在 host_lease
+        idle_raw = probe_out(clock=t0 + 5000, started=started)
+        F._save_state({"s_off_mgr": {"started": started, "warned": [24, 6], "idle_since": t0 + 1000, "last": t0 + 4900}})
+        g_guard, u_guard = {}, {}
+        ret = F.tick(t0 + 5000, lambda s: (idle_raw, None), cfg, force="s_off_mgr",
+                     ssh_fn=lambda s, cmd, input=None, timeout=60: (0, "fail ka.sh 启动失败", ""),
+                     groups=g_guard, per_user=u_guard)
+        self.assertTrue(any("保活守护" in m for m in ret))
+        self.assertEqual(g_guard.get("host_lease", []), [])
+        self.assertEqual(len(g_guard.get("fleet_ops") or []), 1)
+        self.assertIn("保活守护", g_guard["fleet_ops"][0])
+        self.assertEqual(u_guard, {})
+        # 通过真实 notify_tick 验证：boss1 静音 fleet_ops 后收不到保活守护告警，boss2 正常收到
+        S.set_user_push("boss1", {"mute": ["fleet_ops"]})
+        threads = []
+        orig_notify = S.notify
+        with mock.patch.object(S, "notify", side_effect=lambda *a, **kw: (th := orig_notify(*a, **kw), threads.append(th))[0]):
+            F.notify_tick(g_guard, u_guard)
+        for th in threads:
+            if th:
+                th.join(5)
+        self.assertEqual([t for t, _ in self._sent_topics_msgs()], ["boss2-topic"])
+        # serve.Fleet.tick 同样走 notify_tick 分发
+        with mock.patch.object(SV.F, "tick", side_effect=lambda **kw: (
+            kw["groups"].setdefault("fleet_ops", []).append("保活守护失败测试"),
+            kw["per_user"].setdefault("amy", []).append("未入池租期测试"),
+            ["保活守护失败测试"],
+        )[2]), mock.patch.object(SV, "log", lambda m: None):
+            self.reqs.clear()
+            threads.clear()
+            with mock.patch.object(S, "notify", side_effect=lambda *a, **kw: (th := orig_notify(*a, **kw), threads.append(th))[0]):
+                SV.Fleet().tick()
+            for th in threads:
+                if th:
+                    th.join(5)
+        sent = self._sent_topics_msgs()
+        self.assertIn(("boss2-topic", "保活守护失败测试"), sent)
+        self.assertNotIn(("boss1-topic", "保活守护失败测试"), sent)
+        self.assertIn(("amy-topic", "未入池租期测试"), sent)
+
+    def test_shared_disk_personal_over_and_burst_alerts(self):
+        from labmon import disk as DK, overview as O, serve as SV
+        from labmon.state import save_json
+        G = 2 ** 30
+        t0 = 1_800_000_000
+        (self.root / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
+        save_json(self.root / "overview" / "fleet" / "people.json", {"AMY": {}, "BOSS1": {}})
+        self.hf.write_text('[fleet]\ninterval = 600\n\n[[hosts]]\nid = "h1"\nlabel = "共享机"\nssh = "u@192.0.2.20"\n')
+        cfg = {"servers": [], "disk": {}}
+        u = lambda b, t, **k: {"b": b * G, "n": 2, "m": t, "age": [b * G, 0, 0, 0, 0], "t": t, "s": 5, **k}
+        hosts = lambda free, t: [{"id": "h1", "label": "共享机", "status": {"t": t, "info": {"disk": [{"path": "/r/amy", "free": free, "total": 1000}]}}}]
+
+        # 初始扫描：amy 10 GiB，boss1 10 GiB
+        ix0 = {"root": "/r", "host": "h1", "t": t0, "listed": t0, "split": [],
+               "units": {"/r/amy/d1": u(10, t0), "/r/boss1/d1": u(10, t0)}}
+        DK.absorb("100\n" + json.dumps(ix0), t0)
+        DK.set_limit("AMY", 20)
+        DK.set_limit("BOSS1", 20)
+        pu0: dict[str, list[str]] = {}
+        _, m0 = DK.update(hosts(200, t0), t0, cfg, per_user=pu0)
+        self.assertEqual((m0, pu0), ([], {}))
+
+        # 1. AMY 与 BOSS1 同时越过个人提醒线（25 > 20）：管理员全局 msgs 为空，仅非管理员 amy 收到 over 提醒
+        t1 = t0 + 600
+        ix1 = {**ix0, "t": t1, "listed": t1, "units": {"/r/amy/d1": u(25, t1), "/r/boss1/d1": u(25, t1)}}
+        DK.absorb("101\n" + json.dumps(ix1), t1)
+        pu1: dict[str, list[str]] = {}
+        _, m1 = DK.update(hosts(200, t1), t1, cfg, per_user=pu1)
+        self.assertEqual(m1, [])
+        self.assertEqual(list(pu1), ["amy"])
+        self.assertIn("超过提醒线 20 GiB", pu1["amy"][0])
+
+        # 2. 持续超线下一轮（15 秒后）不重复推送
+        pu2: dict[str, list[str]] = {}
+        DK.update(hosts(200, t1 + 15), t1 + 15, cfg, per_user=pu2)
+        self.assertEqual(pu2, {})
+
+        # 3. 边界抖动：先降到提醒线以下再立刻涨回（< 6 小时冷却），不重复轰炸；满 6 小时后恢复再越线才重新推送
+        t2 = t1 + 60
+        DK.absorb("102\n" + json.dumps({**ix0, "t": t2, "listed": t2, "units": {"/r/amy/d1": u(15, t2), "/r/boss1/d1": u(15, t2)}}), t2)
+        DK.update(hosts(200, t2), t2, cfg, per_user={})
+        t3 = t2 + 60
+        DK.absorb("103\n" + json.dumps({**ix0, "t": t3, "listed": t3, "units": {"/r/amy/d1": u(25, t3), "/r/boss1/d1": u(25, t3)}}), t3)
+        pu3: dict[str, list[str]] = {}
+        DK.update(hosts(200, t3), t3, cfg, per_user=pu3)
+        self.assertEqual(pu3, {}, "冷却期内边界抖动不得重复推送")
+
+        t4 = t1 + DK.USER_ALERT_COOL_S + 120
+        DK.absorb("104\n" + json.dumps({**ix0, "t": t4, "listed": t4, "units": {"/r/amy/d1": u(15, t4), "/r/boss1/d1": u(15, t4)}}), t4)
+        DK.update(hosts(200, t4), t4, cfg, per_user={})
+        t5 = t4 + 60
+        DK.absorb("105\n" + json.dumps({**ix0, "t": t5, "listed": t5, "units": {"/r/amy/d1": u(25, t5), "/r/boss1/d1": u(25, t5)}}), t5)
+        pu5: dict[str, list[str]] = {}
+        DK.update(hosts(200, t5), t5, cfg, per_user=pu5)
+        self.assertEqual(list(pu5), ["amy"])
+
+        # 4. burst 集成（经 overview._notices -> user_notice_groups -> serve.push_host_users）：
+        #    AMY 与 BOSS1 24h 各暴涨 +60 GiB（剩余 100 GiB）：管理员在 fleet_ops 收到两条，amy 在 project_alert 收到本人 1 条，boss1 不重复
+        t6 = t5 + 3600
+        DK.absorb("106\n" + json.dumps({**ix0, "t": t6, "listed": t6, "units": {"/r/amy/d1": u(85, t6), "/r/boss1/d1": u(85, t6)}}), t6)
+        groups, user_groups = {}, {}
+        O._notices(hosts(100, t6), {"h1": {"id": "h1", "label": "共享机"}}, t6, groups=groups, user_groups=user_groups)
+        self.assertTrue(any("AMY 近 24 小时共享盘" in m for m in groups.get("fleet_ops") or []))
+        self.assertTrue(any("BOSS1 近 24 小时共享盘" in m for m in groups.get("fleet_ops") or []))
+        self.assertEqual(list((user_groups.get("project_alert") or {}).keys()), ["amy"])
+        self.assertIn("AMY 近 24 小时共享盘", user_groups["project_alert"]["amy"][0])
+        # 端到端推送校验：amy 收到 project_alert（静音后不收）
+        threads = []
+        orig_notify = S.notify
+        with mock.patch.object(S, "notify", side_effect=lambda *a, **kw: (th := orig_notify(*a, **kw), threads.append(th))[0]):
+            SV.push_host_users({}, {}, user_groups=user_groups)
+        for th in threads:
+            if th:
+                th.join(5)
+        self.assertEqual([t for t, _ in self._sent_topics_msgs()], ["amy-topic"])
+        # users.view() 剔除 user_notice_groups，不泄露到前端快照
+        ident_boss = self.U.Ident("boss1", "admin", frozenset(self.U.SCOPES), "session", "k")
+        v_adm = self.U.view(ident_boss, {"generated": t6, "lan": {"ok": True}, "hosts": [], "projects": [], "user_notice_groups": user_groups})
+        self.assertNotIn("user_notice_groups", v_adm)
+
+    def test_public_and_pool_host_on_demand_push(self):
+        from labmon import serve as SV
+        self.hf.write_text(
+            '[[hosts]]\nid = "pub1"\nlabel = "公共机"\nssh = "u@192.0.2.30"\nusers = ["amy", "bob"]\n\n'
+            '[[hosts]]\nid = "pool1"\nlabel = "池物理机"\nssh = "u@192.0.2.31"\n\n'
+            '[[hosts]]\nid = "priv_bob"\nlabel = "Bob私有机"\nssh = "u@203.0.113.32"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob"]\n\n'
+            '[pools.gpu]\nlabel = "共有池"\nhosts = ["pool1"]\nmembers = ["*"]\n'
+        )
+        self.PJ.put_config("p-amy", 'title = "Amy实验"\nid = "p-amy"\n', {}, None, owner="amy", by="test", ops=True)
+        self.PJ.put_config("p-bob", 'title = "Bob实验"\nid = "p-bob"\n', {}, None, owner="bob", by="test", ops=True)
+        self.PJ.put_config("p-boss", 'title = "Boss实验"\nid = "p-boss"\n', {}, None, owner="boss1", by="test", ops=True)
+
+        # 场景 A：掉线当轮 hosts[].status=None，靠 regs（未完成队列）与 projects[].lanes 精准识别在跑/排队成员
+        snap_down = {
+            "hosts": [
+                {"id": "pub1", "label": "公共机", "error": "timeout", "status": None},
+                {"id": "pool1", "label": "池物理机", "error": "timeout", "status": None},
+                {"id": "priv_bob", "label": "Bob私有机", "error": "timeout", "status": None},
+            ],
+            "regs": [
+                {"host": "pub1", "queues": [
+                    {"project": "p-amy", "empty": False, "sleeping": False},
+                    {"project": "p-bob", "empty": True, "sleeping": False},     # bob 已跑完的空队列不算活跃
+                    {"project": "p-boss", "empty": False, "sleeping": False},   # 管理员项目走全局 notices，不重推
+                ]},
+                {"host": "pool1", "queues": [{"project": "p-amy", "empty": False, "sleeping": False}]},
+            ],
+            "projects": [],
+        }
+        pushed = []
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: pushed.append((tuple(to or ()), list(msgs), cat))):
+            SV.push_host_users({"pub1": ["公共机 掉线"], "pool1": ["池物理机 掉线"], "priv_bob": ["Bob私有机 掉线"]}, snap=snap_down)
+        self.assertEqual(pushed, [
+            (("amy",), ["公共机 掉线"], "host_lease"),
+            (("amy",), ["池物理机 掉线"], "host_lease"),
+            (("bob",), ["Bob私有机 掉线"], "host_lease"),
+        ])
+
+        # 场景 B：恢复连接时 hosts[].status 有 running/waiting，无活跃任务的公共机与池机不打扰任何人
+        snap_up = {
+            "hosts": [
+                {"id": "pub1", "label": "公共机", "status": {"running": [], "waiting": [], "queues": []}},
+                {"id": "pool1", "label": "池物理机", "status": {"running": [{"project": "p-bob", "name": "j1"}], "waiting": [], "queues": []}},
+            ],
+            "regs": [],
+            "projects": [],
+        }
+        pushed.clear()
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: pushed.append((tuple(to or ()), list(msgs), cat))):
+            SV.push_host_users({"pub1": ["公共机 恢复连接"], "pool1": ["池物理机 恢复连接"]}, snap=snap_up)
+        self.assertEqual(pushed, [(("bob",), ["池物理机 恢复连接"], "host_lease")])
+
+        # 场景 C（Codex P2 回归）：仅通过 labmon_worker.py slot 运行实验（无 regs 登记、无项目清单车道），
+        # 主机连续多轮失联触发掉线时 hosts[].status=None，经 health.json -> host_active_projects 仍精准推给该成员，且 users.view() 不外泄
+        from labmon import config as CF, overview as O
+        hcfg = {h["id"]: CF.host_defaults(h) for h in CF.active_hosts()}
+        t_slot = 1_800_005_000
+        # 第 1 轮在线：amy 在 pool1 上仅跑一个 slot 任务（无 queues/regs）
+        ha1: dict[str, list[str]] = {}
+        O.health([{"id": "pool1", "label": "池物理机", "error": None,
+                   "status": {"running": [{"project": "p-amy", "name": "slot-1", "kind": "slot"}], "waiting": [], "queues": []}}],
+                 hcfg, t_slot, host_active=ha1)
+        self.assertEqual(ha1.get("pool1"), ["p-amy"])
+        # 第 2、3 轮连续失联（status=None）：第 3 轮触发掉线，host_active 仍保留掉线前的 ["p-amy"]
+        ph_down, ha_down = {}, {}
+        O.health([{"id": "pool1", "label": "池物理机", "error": "timeout", "status": None}], hcfg, t_slot + 60, per_host=ph_down, host_active=ha_down)
+        self.assertEqual(ph_down, {})
+        O.health([{"id": "pool1", "label": "池物理机", "error": "timeout", "status": None}], hcfg, t_slot + 240, per_host=ph_down, host_active=ha_down)
+        self.assertEqual(len(ph_down.get("pool1") or []), 1)
+        self.assertEqual(ha_down.get("pool1"), ["p-amy"])
+        snap_slot_down = {
+            "hosts": [{"id": "pool1", "label": "池物理机", "error": "timeout", "status": None}],
+            "host_active_projects": ha_down,
+            "regs": [],
+            "projects": [],
+        }
+        pushed.clear()
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: pushed.append((tuple(to or ()), list(msgs), cat))):
+            SV.push_host_users(ph_down, snap=snap_slot_down)
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0][0], ("amy",))
+        self.assertIn("掉线", pushed[0][1][0])
+        ident_boss = self.U.Ident("boss1", "admin", frozenset(self.U.SCOPES), "session", "k")
+        v_adm = self.U.view(ident_boss, {"generated": t_slot + 240, "lan": {"ok": True}, **snap_slot_down})
+        self.assertNotIn("host_active_projects", v_adm)
+
+    def test_admin_project_alert_real_switch_and_frontend_cats_sync(self):
+        from labmon import serve as SV
+        self.PJ.put_config("p-boss1", 'title = "管理员项目"\nid = "p-boss1"\n', {}, None, owner="boss1", by="test", ops=True)
+        self.PJ.put_config("p-unowned", 'title = "无主项目"\nid = "p-unowned"\n', {}, None, owner=None, by="test", ops=True)
+        self.PJ.put_config("p-amy", 'title = "成员项目"\nid = "p-amy"\n', {}, None, owner="amy", by="test", ops=True)
+
+        orig_notify = S.notify
+        threads = []
+
+        def run_push(proj, alerts, t):
+            with mock.patch.object(SV, "notify", side_effect=lambda *a, **kw: (th := orig_notify(*a, **kw), threads.append(th))[0]):
+                res = proj.push_owner(alerts, t=t)
+            for th in threads:
+                if th:
+                    th.join(5)
+            threads.clear()
+            return res
+
+        # 1. 管理员本人项目：开启 project_alert 时收到推送，不群发 boss2
+        p1 = SV.Project("p-boss1")
+        p1.push_owner([], t=1000)                                            # 首轮基线
+        self.assertEqual(run_push(p1, [{"key": "disk_low:h1", "msg": "磁盘不足"}], 1060), ["磁盘不足"])
+        self.assertEqual(self._sent_topics_msgs(), [("boss1-topic", "管理员项目：磁盘不足")])
+
+        # 2. 管理员静音 project_alert 后静默不发
+        self.reqs.clear()
+        S.set_user_push("boss1", {"mute": ["project_alert"]})
+        self.assertEqual(run_push(p1, [{"key": "wait_gone:w1", "msg": "等待会话断开"}], 1120), ["等待会话断开"])
+        self.assertEqual(self.reqs, [])
+
+        # 3. 无主项目：推给所有未静音的管理员（boss1 静音不收，boss2 正常收）；恢复 boss1 且配置同端点时去重只发 1 条
+        p_u = SV.Project("p-unowned")
+        p_u.push_owner([], t=1000)
+        self.assertEqual(run_push(p_u, [{"key": "ephemeral_down:e1", "msg": "临时机掉线"}], 1060), ["临时机掉线"])
+        self.assertEqual(self._sent_topics_msgs(), [("boss2-topic", "无主项目：临时机掉线")])
+        self.reqs.clear()
+        S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "shared-adm-topic"}, "mute": []})
+        S.set_user_push("boss2", {"push": "ntfy", "ntfy": {"topic": "shared-adm-topic"}, "mute": []})
+        self.assertEqual(run_push(p_u, [{"key": "disk_low:h2", "msg": "空间告急"}], 1120), ["空间告急"])
+        self.assertEqual(self._sent_topics_msgs(), [("shared-adm-topic", "无主项目：空间告急")])
+
+        # 4. 校验前端 account.js 的 PUSH_CATS_DEF 与后端 push.EVENT_CATS 严格一致
+        js_src = (ROOT / "labmon" / "overview_js" / "account.js").read_text(encoding="utf-8")
+        m = re.search(r"const PUSH_CATS_DEF = \[(.*?)\];", js_src, re.S)
+        self.assertIsNotNone(m, "account.js 中未找到 PUSH_CATS_DEF")
+        entries = re.findall(r'\{id:\s*"([^"]+)",\s*label:\s*"([^"]+)",\s*desc:\s*"([^"]+)",\s*admin:\s*(true|false)\}', m.group(1))
+        self.assertEqual(
+            [(cid, lb, ds, adm == "true") for cid, lb, ds, adm in entries],
+            list(P.EVENT_CATS),
+        )
 
 
 if __name__ == "__main__":
