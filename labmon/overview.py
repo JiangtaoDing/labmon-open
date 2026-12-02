@@ -1053,6 +1053,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                     out.append(msg)
                 if per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
+                clear_relaunch(e["id"])
             ev = container_step(hs, started, label)
             if ev:
                 evs.append({"host": e["id"], **ev})

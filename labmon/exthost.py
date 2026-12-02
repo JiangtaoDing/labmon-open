@@ -435,10 +435,26 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
     if eff_stop > 0 and eff_warn > 0 and eff_stop >= eff_warn:
         raise U.Denied(400, f"磁盘停止线（{eff_stop} GiB）要小于预警线（{eff_warn} GiB）")
 
+    if "worker" in data:
+        raw_wk = data.get("worker")
+        if raw_wk is None or str(raw_wk).strip() == "":
+            worker_mode = "auto" if tr == "agent" else None
+        else:
+            worker_mode = str(raw_wk).strip().lower()
+            if worker_mode not in ("auto", "manual"):
+                raise U.Denied(400, f"worker 只能写 auto 或 manual，写的是 {raw_wk!r}")
+    elif existing and existing.get("worker"):
+        worker_mode = existing.get("worker")
+    elif tr == "agent":
+        worker_mode = "auto"
+    else:
+        worker_mode = None
+
     return {
         "id": hid,
         "label": label,
         "transport": "agent" if tr == "agent" else None,
+        "worker": worker_mode,
         "ssh": ssh if tr != "agent" else None,
         "port": port if tr != "agent" else None,
         "platform_kind": pk,

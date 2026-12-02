@@ -283,7 +283,7 @@ Issue #95（#71 的单元 3），#121 改成按主机：维护者只管哪个项
 工作台数据来自各在用主机上 worker 写的 `status.json`、`worker.log`、`usage.jsonl` 与 `events.jsonl`（每台主机每分钟一次 ssh，各台并行、各走自己的长连接），曲线存在本机 `~/.local/state/labmon/overview/`（`LABMON_STATE` 可改），保留 7 天：`series/<主机>.jsonl` 每分钟一行（字段见 [schema.md](schema.md)）。
 看板写给 worker 的 `eta.json`（运行中任务的预计结束 `jobs` 与其中真正按日志进度外推的任务键 `prog`，#149）、`sched.json`（调度设置）与 `returned.json`（主机清单里已归还的主机，负载均衡的提示不让它们挡）内容变了才写，与读状态同一条 ssh；worker 目录刚建好（第一次 `worker start`）那一轮还没有，下一轮补写。
 
-主机清单里标了 `worker = "auto"` 的主机，看板每轮发现它连得上而 worker 不在（多半是容器重启），就执行 `labmon worker start <主机>`（10 分钟内最多一次），事件里记“拉起”（命令输出放 `detail`；拉起后 3 秒内就退出的记“拉起失败”，`detail` 带 worker.log 末尾的出错位置）；`labmon worker stop` 过的不拉，连得上但 `status.json` 读不出的（`status_error`，worker 多半还在）也不拉。本机关机或睡眠期间不会拉起，醒来后下一轮补上。
+主机清单里标了 `worker = "auto"` 的主机（出站 `transport = "agent"` 主机默认启用 `worker = "auto"`，显式写 `worker = "manual"` 可关闭），看板主节点每轮发现它在线而 worker 不在（多半是容器或宿主机重启），就执行 `labmon worker start <主机>`（Agent 主机走受限 `worker_start` 白名单指令；10 分钟内最多一次，掉线恢复上线时清冷却），事件里记“拉起”（命令输出放 `detail`；拉起后 3 秒内就退出的记“拉起失败”，`detail` 带 worker.log 末尾的出错位置）；经网页或 CLI 手动 `labmon worker stop` 写下 `stopped`（`manual:*`）标记的不拉，连得上但 `status.json` 读不出的（`status_error`，worker 多半还在）也不拉。在主机页概况条操作区，当 worker 未运行且当前为内网管理员时，也会直接提供「启动 worker」按钮（调用 `POST /api/worker/start` 并刷新状态），避免手动停用或异常后缺少入口。本机关机或睡眠期间不会拉起，醒来后下一轮补上。
 
 ## 项目看板（`/p/<id>/`）
 

@@ -691,4 +691,41 @@ module.exports = function register(ctx) {
     run(C, 'EXT.agentTok = "lma_" + ' + JSON.stringify(BAD) + '; EXT.agentGuide = {install_cmd: "cmd " + ' + JSON.stringify(BAD) + '}; render(false)');
     clean(el(C, "drwp").innerHTML, "Agent 抽屉恶意令牌与命令转义");
   });
+
+  t("overview", "主机页 worker 未运行时内网管理员显示「启动 worker」按钮与权限边界（#445）", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const h0 = S.hosts[0];
+    // 1. worker_up=true 时不显示「启动 worker」按钮
+    const C0 = ovCtx(S, RR);
+    run(C0, 'ME = {name: "boss", role: "admin", role_name: "管理员", admin: true, ops: true, write: true, account: true, entry: "lan", entry_name: "内网入口", scopes: ["read", "project", "deploy", "admin"], own: [], hosts: []};');
+    const upHtml = page(C0, `#/host/${h0.id}`);
+    clean(upHtml, "worker 运行中主机页");
+    ok(!upHtml.includes('data-wstart='), "worker 运行中不应显示启动 worker 按钮");
+
+    // 2. worker_up=false 且无 status（重启后尚未拉起）：内网管理员可见可点
+    const S1 = JSON.parse(JSON.stringify(OV));
+    S1.hosts[0].worker_up = false;
+    S1.hosts[0].status = null;
+    S1.hosts[0].error = null;
+    S1.hosts[0].lan_off = false;
+    const C1 = ovCtx(S1, RR);
+    run(C1, 'ME = {name: "boss", role: "admin", role_name: "管理员", admin: true, ops: true, write: true, account: true, entry: "lan", entry_name: "内网入口", scopes: ["read", "project", "deploy", "admin"], own: [], hosts: []};');
+    const downHtml = page(C1, `#/host/${h0.id}`);
+    clean(downHtml, "worker 未运行主机页（内网管理员）");
+    has(downHtml, `data-wstart="${h0.id}"`, "内网管理员在 worker 未运行时应看到启动 worker 按钮");
+    has(downHtml, ">启动 worker</button>");
+    ok(!downHtml.includes(`data-wstart="${h0.id}" disabled`), "主机在线时启动 worker 按钮应可点击");
+
+    // 3. 主机离线时按钮存在但置灰禁用，防止误点
+    run(C1, 'D.hosts[0].error = "Agent 心跳超时";');
+    const offHtml = page(C1, `#/host/${h0.id}`);
+    clean(offHtml, "主机离线时启动 worker 按钮");
+    has(offHtml, `data-wstart="${h0.id}" disabled`, "主机离线时启动 worker 按钮应禁用");
+
+    // 4. 公网入口管理员与普通用户均不显示（对齐后端 POST /api/worker/start admin=True, lan=True）
+    run(C1, 'D.hosts[0].error = null; ME.entry = "public"; ME.entry_name = "公网入口";');
+    ok(!page(C1, `#/host/${h0.id}`).includes('data-wstart='), "公网入口管理员不应显示启动 worker 按钮");
+    run(C1, 'ME = {name: "alice", role: "user", role_name: "普通用户", admin: false, ops: false, write: true, account: true, entry: "lan", entry_name: "内网入口", scopes: ["read", "project"], own: ["proj-a"], hosts: []};');
+    ok(!page(C1, `#/host/${h0.id}`).includes('data-wstart='), "普通用户不应显示启动 worker 按钮");
+  });
 };

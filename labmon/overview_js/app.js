@@ -364,6 +364,8 @@ document.addEventListener("click", e => {
   if (ov) { if (!ov.disabled) ovrUndoAct(ov.dataset.ovr, ov.dataset); return; }
   const wc = e.target.closest?.("[data-wclean]");
   if (wc) { if (!wc.disabled) wcleanAct(wc.dataset.wclean, wc.dataset); return; }
+  const wst = e.target.closest?.("button[data-wstart]");
+  if (wst) { if (!wst.disabled) startWorkerAct(wst.dataset.wstart); return; }
   const ep = e.target.closest?.("[data-ephstop]");
   if (ep) { if (!ep.disabled) ephStopAct(ep.dataset.ephstop, ep.dataset); return; }
   const ec = e.target.closest?.("[data-ephclean]");

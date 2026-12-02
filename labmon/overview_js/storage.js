@@ -352,6 +352,41 @@ function workDiskBlock(wd, h) {
     + foot;
 }
 const canEditExt = h => !!(h?.standalone && LIVE && ME && (ME.admin ? canOps() : ME.write && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase()));
+// 主机页手动拉起 worker（POST /api/worker/start，#445）：与后端 admin=True, lan=True + deploy 作用域严格对齐
+let WSTART_BUSY = null, WSTART_MSG = null, WSTART_ERR = null, WSTART_T = 0;
+const canStartWorker = h => !!(h && !h.ephemeral && !h.worker_up && LIVE && ME?.admin && ME.entry === "lan" && (ME.scopes?.includes("deploy") || ME.scopes?.includes("admin")));
+function workerStartBtn(h) {
+  if (!canStartWorker(h)) return "";
+  const busy = WSTART_BUSY === h.id, off = !!(h.error || h.lan_off);
+  const why = off ? (h.lan_off ? "看板当前不在内网，暂无法启动 worker" : `主机当前不可达（${h.error}），连上后可启动 worker`)
+    : "调用看板拉起这台主机的 labmon_worker（手动停用过也会恢复）";
+  return `<button type="button" class="btn mini-btn pri" data-wstart="${esc(h.id)}" ${busy || off ? "disabled" : ""} ${tip(why)}>${busy ? "启动中…" : "启动 worker"}</button>`;
+}
+async function startWorkerAct(hid) {
+  const h = (D.hosts || []).find(x => x.id === hid);
+  if (!h || !canStartWorker(h) || h.error || h.lan_off || WSTART_BUSY) return;
+  WSTART_BUSY = hid; WSTART_MSG = null; WSTART_ERR = null;
+  render("keep");
+  try {
+    const r = await postJSON("api/worker/start", {host: hid});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    if (j.rc && j.rc !== 0) {
+      const tail = String(j.out || "").trim().split("\n").filter(Boolean).pop() || `启动失败（退出码 ${j.rc}）`;
+      WSTART_ERR = {host: hid, m: tail};
+    } else {
+      WSTART_MSG = {host: hid, m: "已启动 worker，正在刷新状态…"};
+      clearTimeout(WSTART_T);
+      WSTART_T = setTimeout(() => { WSTART_MSG = null; render(false); }, 15000);
+      await collectNow(true);
+    }
+  } catch (e) {
+    WSTART_ERR = {host: hid, m: e.message || String(e)};
+  } finally {
+    WSTART_BUSY = null;
+    render("keep");
+  }
+}
 // 临时主机单向远程安全停止（POST /api/ephemeral/<id>/stop，#288）：主机详情页与「我的 Colab」共用唯一实现
 let EPH_STOP_MSG = null, EPH_STOP_ERR = null, EPH_STOP_T = 0;
 function canStopEphemeral(h) {
@@ -532,9 +567,13 @@ function hostStrip(h) {
   const lent = h.borrow && !h.borrow.swap && LIVE && srvById(h.id);     // 借来的组内服务器：改约定、还，以及在线时可直接续租
   const scm = h.platform && (!h.platform_kind || h.platform_kind === "scm");
   const extBtn = canEditExt(h) ? `<button class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}管理外部机</button>` : "";
-  const b = scm ? renewBtns(h) : lent ? borrowBtns(lent) + (canOps() && !lent.off && lent.state !== "down" ? goRenew(lent) : "") : extBtn, btn = b ? `<div class="rn">${b}</div>` : "";
-  if (!s && !btn) return "";
-  return `<div class="card strip"><div class="info"><div class="line">${s}</div></div>${btn}${RERR[h.id] ? `<div class="rn-err">${esc(RERR[h.id])}</div>` : b && !extBtn ? fErr() : ""}</div>`;
+  const wStartBtn = workerStartBtn(h);
+  const baseBtn = scm ? renewBtns(h) : lent ? borrowBtns(lent) + (canOps() && !lent.off && lent.state !== "down" ? goRenew(lent) : "") : extBtn;
+  const b = baseBtn + wStartBtn, btn = b ? `<div class="rn">${b}</div>` : "";
+  const wMsg = WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "";
+  const wErr = WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : "";
+  if (!s && !btn && !wMsg && !wErr) return "";
+  return `<div class="card strip"><div class="info"><div class="line">${s}</div></div>${btn}${wMsg}${wErr}${RERR[h.id] ? `<div class="rn-err">${esc(RERR[h.id])}</div>` : baseBtn && !extBtn ? fErr() : ""}</div>`;
 }
 function depsTable(h) {
   const deps = h.status?.local?.jobs || [], miss = missW(h);

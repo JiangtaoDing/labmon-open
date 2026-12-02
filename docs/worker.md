@@ -632,7 +632,7 @@ labmon undrain 29
 ## 接管与重启
 
 - worker 被停或升级时任务照跑，新 worker 启动后接管并照常记完成（已放行的单元也接着盯；`current` 有几行接管几行）。升级（`worker start` 已在跑时，`--replace`）是让旧 worker 在它这一轮 tick 结束时退出，新 worker 一直等它退了才接管，任何时候只有一个在放行；拷本地依赖、扫共享盘与本地盘这类慢 IO 在后台线程做，不拖住调度。
-- 服务器重启就是容器重启：任务与 worker 都没了，容器盘重置。主机清单标了 `worker = "auto"` 的主机由看板自动拉起（见 [workbench.md](workbench.md#工作台数据与自动拉起)），否则手动 `labmon worker start`；中断的任务从头重跑（`queue.log` 记“中断”），任务内部的断点续跑由各实验自己负责。容器重启后 PID 会被复用，worker 按任务名核对进程，不会认错。
+- 服务器重启就是容器重启：任务与 worker 都没了，容器盘重置。主机清单标了 `worker = "auto"` 的主机（含默认启用 `worker = "auto"` 的出站 `transport = "agent"` 主机，显式写 `worker = "manual"` 可关闭）由看板自动拉起（见 [workbench.md](workbench.md#工作台数据与自动拉起)），否则手动 `labmon worker start`；中断的任务从头重跑（`queue.log` 记“中断”），任务内部的断点续跑由各实验自己负责。容器重启后 PID 会被复用，worker 按任务名核对进程，不会认错。
 - 监督进程本身也随容器消失：项目的续跑命令可以直接重跑时，把监督进程登记成一条 `gpus=0` 的清单任务，容器重启后由 worker 自动续跑。
 - 与旧 `gpu_queue.sh` 共存：某条队列的 `lock` 指向存活的 `gpu_queue.sh` 时，worker 不碰这条队列，只在状态里写明在等它。
 

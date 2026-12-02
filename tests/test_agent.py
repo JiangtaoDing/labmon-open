@@ -2035,5 +2035,91 @@ class AgentTlsServerNameTest(unittest.TestCase):
             self.assertEqual(parsed["FOO"], "bar")
 
 
+class AgentAutoRelaunchTest(unittest.TestCase):
+    """出站 Agent 主机默认 worker=auto、重启后自动拉起 worker、冷却防抖与尊重 stopped/manual 标记（#445）。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        fixtures.add_account("boss", "admin", "cli", person="BOSS")
+        self.admin = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "k1")
+
+    def test_agent_defaults_to_auto_and_respects_manual(self):
+        # 1. host_defaults 对未写 worker 的 Agent 主机默认补 auto，显式 manual 保留，SSH 主机不受影响
+        self.assertEqual(CF.host_defaults({"id": "ag-old", "transport": "agent"}).get("worker"), "auto")
+        self.assertEqual(CF.host_defaults({"id": "ag-man", "transport": "agent", "worker": "manual"}).get("worker"), "manual")
+        self.assertIsNone(CF.host_defaults({"id": "ssh-1", "ssh": "u@host"}).get("worker"))
+
+        # 2. exthost.add_external 添加 Agent 主机默认落盘 worker = "auto"
+        EH.add_external({"id": "ag-new", "label": "Agent 新机", "transport": "agent"}, self.admin)
+        raw_toml = self.hosts.read_text(encoding="utf-8")
+        self.assertIn('worker = "auto"', raw_toml)
+
+        # 3. 手动在 hosts.toml 改为 worker = "manual" 后，edit_external 修改其他字段不覆盖它
+        self.hosts.write_text(raw_toml.replace('worker = "auto"', 'worker = "manual"'), encoding="utf-8")
+        EH.edit_external("ag-new", {"label": "Agent 新机改名"}, self.admin)
+        h_after = next(h for h in CF.active_hosts() if h["id"] == "ag-new")
+        self.assertEqual(h_after.get("worker"), "manual")
+
+    def test_reboot_relaunch_cooldown_and_stopped_or_manual_blocks(self):
+        # 1. 老格式 Agent 主机（未显式写 worker）+ 显式 manual Agent 主机
+        self.hosts.write_text(
+            '[[hosts]]\nid = "ag-auto"\nlabel = "自动拉起机"\ntransport = "agent"\n'
+            '[[hosts]]\nid = "ag-manual"\nlabel = "手动机"\ntransport = "agent"\nworker = "manual"\n',
+            encoding="utf-8",
+        )
+        now = time.time()
+
+        # 模拟宿主机重启后 Agent 自启上线：ag-auto 留有重启前已过期 status 且无 stopped；ag-manual 无 status 无 stopped
+        AG.sync("ag-auto", {"clock": int(now), "status": {"t": int(now - CF.STALE_S - 60), "running": [], "external": [], "waiting": []}, "stopped": None}, t=now)
+        AG.sync("ag-manual", {"clock": int(now), "status": None, "stopped": None}, t=now)
+
+        snap = O.collect([])
+        by_id = {h["id"]: h for h in snap["hosts"]}
+        self.assertTrue(by_id["ag-auto"]["auto"])
+        self.assertFalse(by_id["ag-auto"].get("worker_up"))
+        self.assertTrue(CF.relaunch_state(by_id["ag-auto"])["can_relaunch"])
+        self.assertFalse(by_id["ag-manual"]["auto"])
+        self.assertEqual(CF.relaunch_state(by_id["ag-manual"])["code"], "not_auto")
+
+        # 2. overview.relaunch 走 workerctl.run_out("start") -> AG.dispatch("worker_start")，仅拉起 ag-auto，不拉 ag-manual
+        dispatched: list[tuple[str, str, dict]] = []
+
+        def fake_dispatch(hid, op, payload=None, **kw):
+            dispatched.append((hid, op, payload or {}))
+            return {"ok": True, "rc": 0, "out": "worker：运行中 (pid 12345)\n"}
+
+        with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch), \
+             mock.patch.object(AG, "_bundle_sha", return_value="sha-test"):
+            msgs = O.relaunch(snap)
+            self.assertEqual(len(msgs), 1)
+            self.assertEqual([(d[0], d[1]) for d in dispatched], [("ag-auto", "worker_start")])
+            # 冷却防抖：RELAUNCH_GAP 内再次巡检不重复触发
+            msgs2 = O.relaunch(snap)
+            self.assertEqual(msgs2, [])
+            self.assertEqual(len(dispatched), 1)
+
+        # 3. 写入 manual:* stopped 标记并清除冷却后，重启/巡检绝不误拉起
+        O.clear_relaunch("ag-auto")
+        t2 = time.time()
+        AG.sync("ag-auto", {"clock": int(t2), "status": None, "stopped": "manual:2026-12-02 10:00:00"}, t=t2)
+        snap_stop = O.collect([])
+        h_stop = next(h for h in snap_stop["hosts"] if h["id"] == "ag-auto")
+        self.assertTrue(h_stop["stopped_blocks"])
+        self.assertEqual(CF.relaunch_state(h_stop)["code"], "manual_stopped")
+        with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch):
+            self.assertEqual(O.relaunch(snap_stop), [])
+            self.assertEqual(len(dispatched), 1)
+
+    def test_agent_op_worker_stop_writes_stopped_even_when_uninstalled(self):
+        wh = self.tmp / "wh"
+        wh.mkdir(parents=True, exist_ok=True)
+        ag = LA.LabmonAgent(["https://127.0.0.1:8765"], "ag-stop", "lma_test", worker_home=str(wh))
+        res = ag._op_worker_stop({"worker_home": str(wh)})
+        self.assertTrue(res["ok"])
+        sf = wh / "hosts" / "ag-stop" / "stopped"
+        self.assertTrue(sf.is_file())
+        self.assertTrue(sf.read_text(encoding="utf-8").strip().startswith("manual:"))
+
+
 if __name__ == "__main__":
     unittest.main()

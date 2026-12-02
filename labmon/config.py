@@ -257,6 +257,8 @@ def host_defaults(h: dict) -> dict:
     h["standalone"] = standalone
     h["share"] = sh
     h["ssh_key"] = sk
+    if tr == "agent" and not h.get("worker"):
+        h["worker"] = "auto"
     h.setdefault("label", h["id"])
     dr_base = _norm_win_path(str(h["data_root"])).rstrip("/")
     h.setdefault("worker_home", dr_base + "/labmon")

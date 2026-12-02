@@ -1431,10 +1431,14 @@ class LabmonAgent:
         wh, py, env = self._worker_script(p)
         hid = self.host_id
         wpath = os.path.join(wh, "labmon_worker.py")
+        reason = p.get("reason")
         if not os.path.isfile(wpath):
+            hdir = os.path.join(wh, "hosts", hid)
+            os.makedirs(hdir, exist_ok=True)
+            tag = ("auto:%s %s" % (reason, time.strftime("%Y-%m-%d %H:%M:%S"))) if reason else ("manual:%s" % time.strftime("%Y-%m-%d %H:%M:%S"))
+            _write_atomic(os.path.join(hdir, "stopped"), tag + "\n")
             return {"ok": True, "rc": 0, "out": "worker 未安装"}
         r = subprocess.run([py, wpath, "stop", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False)
-        reason = p.get("reason")
         if r.returncode == 0 or reason:
             hdir = os.path.join(wh, "hosts", hid)
             os.makedirs(hdir, exist_ok=True)
