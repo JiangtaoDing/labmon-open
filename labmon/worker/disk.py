@@ -517,9 +517,12 @@ class WorkDisk(Disk):
         return True
 
     def splits(self, split):
-        """把 projects/<项目>（经 want/forced）与 .tmp/cache、.tmp/jobs 拆开，按项目与公共目录汇总。"""
+        """把 projects/<项目>（经 want/forced）、runs/<项目>（外置运行目录，#422）与 .tmp/cache、.tmp/jobs 拆开，按项目与公共目录汇总。"""
         out = {_P.norm_path(x) for x in split}
         L, top = _P.norm_path(_C.LOCAL), _P.norm_path(self.root)
+        runs_dir = top.rstrip("/") + "/runs"
+        if os.path.isdir(runs_dir):
+            out.add(runs_dir)
         for d in (L, L.rstrip("/") + "/cache", L.rstrip("/") + "/jobs"):
             cur = d
             while cur != top and _P.path_under(cur, top):
@@ -570,7 +573,7 @@ class WorkDisk(Disk):
             for root_p, p_id in pmap:
                 if _P.path_under(un, root_p):
                     return p_id, root_p
-            if flat or un == base or un == b_pref + "projects":
+            if flat or un == base or un in (b_pref + "projects", b_pref + "runs"):
                 return None, None
             # 仅对 projects/<目录> 及以下的整棵目录允许后代匹配，防止扩大可回收目录范围
             hits = [p_id for root_p, p_id in pmap if _P.path_under(root_p, un)]
@@ -604,12 +607,13 @@ class WorkDisk(Disk):
                 continue
             mpid, mroot = _mapped_pid(un_u)
             top_dir = parts[0]
-            if mpid is not None or (top_dir == "projects" and len(parts) >= 2 and parts[1] != "."):
+            if mpid is not None or (top_dir in ("projects", "runs") and len(parts) >= 2 and parts[1] != "."):
                 pid = mpid if mpid is not None else parts[1]
                 pe = projs.setdefault(pid, {"b": 0, "m": None, "d24": 0, "top": [], "dir": None})
-                real_root = mroot if mroot is not None else (b_pref + "projects/" + parts[1])
+                real_root = mroot if mroot is not None else (b_pref + top_dir + "/" + parts[1])
                 real_rel = real_root[len(b_pref):] if _P.path_under(real_root, base) and len(real_root) > len(b_pref) else real_root
-                if not pe["dir"] or len(real_rel) < len(pe["dir"]):
+                if not pe["dir"] or (top_dir == "projects" and pe["dir"].startswith("runs/")) or (
+                        not (top_dir == "runs" and pe["dir"].startswith("projects/")) and len(real_rel) < len(pe["dir"])):
                     pe["dir"] = real_rel
                 pe["b"] += b
                 if m and (not pe["m"] or m > pe["m"]):
@@ -620,6 +624,8 @@ class WorkDisk(Disk):
                     un_clean = _P.norm_path(un_u)
                     m_pref = mroot if mroot.endswith("/") else mroot + "/"
                     sub = un_clean[len(m_pref):] if _P.path_under(un_clean, mroot) and len(un_clean) > len(m_pref) else "."
+                elif top_dir == "runs":
+                    sub = "runs/" + "/".join(parts[2:]) if len(parts) > 2 else "runs"
                 else:
                     sub = "/".join(parts[2:]) if len(parts) > 2 else "."
                 pe["top"].append([sub, b, m])

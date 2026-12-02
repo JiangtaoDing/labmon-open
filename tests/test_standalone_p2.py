@@ -680,6 +680,52 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
         EH.edit_external("ext-py", {"data_root": str(self.root / "dr_new")}, self.boss)
         self.assertNotIn(("ext-py", "sched.json"), O._SENT)
 
+    def test_allow_outside_root_config_permissions_and_cli(self):
+        """#422：allow_outside_root 开关在 exthost / api.hosts / CLI 的权限边界与公共主机复位。"""
+        from labmon import __main__ as CLI
+        from labmon import api as API
+
+        # 1. 私有个人独立主机：普通用户本人可开启与关闭
+        r = EH.add_external({"id": "mac-amy", "transport": "agent", "allow_outside_root": True}, self.amy)
+        self.assertTrue(r["host"]["allow_outside_root"])
+        hs = API.hosts(self.amy)["hosts"]
+        row = next(h for h in hs if h["id"] == "mac-amy")
+        self.assertTrue(row["allow_outside_root"])
+
+        # 非布尔值被 400 拒绝
+        with self.assertRaises(U.Denied) as cm:
+            EH.edit_external("mac-amy", {"allow_outside_root": "yes"}, self.amy)
+        self.assertEqual(cm.exception.code, 400)
+
+        # 本人可关闭
+        r2 = EH.edit_external("mac-amy", {"allow_outside_root": False}, self.amy)
+        self.assertFalse(r2["host"]["allow_outside_root"])
+
+        # 2. 公共多人共享主机：默认关闭，仅管理员可配；私有转公共且未显式开启时自动复位为关闭
+        EH.edit_external("mac-amy", {"allow_outside_root": True}, self.amy)
+        r_pub = EH.edit_external("mac-amy", {"owner": "", "users": ["amy", "bob"]}, self.boss)
+        self.assertFalse(r_pub["host"]["allow_outside_root"])
+        # 管理员可显式为公共主机开启
+        r_pub_on = EH.edit_external("mac-amy", {"allow_outside_root": True}, self.boss)
+        self.assertTrue(r_pub_on["host"]["allow_outside_root"])
+        # 普通用户无法修改公共主机（403）
+        with self.assertRaises(U.Denied) as cm:
+            EH.edit_external("mac-amy", {"allow_outside_root": False}, self.amy)
+        self.assertEqual(cm.exception.code, 403)
+
+        # 3. CLI labmon host add/edit --allow-outside-root / --no-allow-outside-root 透传
+        calls = []
+
+        def fake_call(method, path, body=None, admin=False):
+            calls.append((method, path, body, admin))
+            return {"msg": "ok"}
+
+        with mock.patch.object(CLI, "_call", side_effect=fake_call):
+            self.assertEqual(CLI.cmd_host(["add", "my-mac", "--transport", "agent", "--allow-outside-root"]), 0)
+            self.assertEqual(CLI.cmd_host(["edit", "my-mac", "--no-allow-outside-root"]), 0)
+        self.assertTrue(calls[0][2]["allow_outside_root"])
+        self.assertFalse(calls[1][2]["allow_outside_root"])
+
     def test_http_routes_and_standby_and_worker_clean_auth(self):
         """走真实 HTTP Server 验证 /api/hosts/external* 与 /api/worker/clean 路由、鉴权与备用拒写。"""
         srv = SV.Server(("127.0.0.1", 0), interval=3600)

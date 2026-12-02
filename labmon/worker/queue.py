@@ -181,9 +181,9 @@ def load_queue(reg, *, read_env=True):
         def env(key, default):
             val = parsed_env.get(key)
             if not val:
-                m = re.search(r"^(?:export\s+)?%s=(\S+)" % key, env_txt, re.M)
+                m = re.search(r'^(?:export\s+)?%s=("[^"]*"|\'[^\']*\'|\S+)' % key, env_txt, re.M)
                 val = (m.group(1) if m else default).strip("\"'")
-            return os.path.join(root, val)
+            return os.path.join(root, os.path.expanduser(val))
 
         ev = envf if os.path.exists(envf) else None
         st, lg = env("QUEUE_STATE", "results/_queue"), env("QUEUE_LOGS", "results/_logs")

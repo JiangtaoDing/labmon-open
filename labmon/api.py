@@ -87,7 +87,7 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
             res["compute_scope"] = PJ.compute_view(project, who=who, hosts=[], pool_map={})
         return res
     keys = ("id", "returned", "ssh", "port", "label", "borrow", "owner", "lease_until", "python",
-            "cpu_quota", "mem_quota_gb", "vram_quota_gb", "mps_vram_gb", "allow_shared_gpu")
+            "cpu_quota", "mem_quota_gb", "vram_quota_gb", "mps_vram_gb", "allow_shared_gpu", "allow_outside_root")
     filter_other = who is None or who.role == "admin"
     act_all = active_hosts()
     act = own_hosts(who, hosts=act_all) if filter_other else act_all

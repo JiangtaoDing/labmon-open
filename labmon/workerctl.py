@@ -569,8 +569,20 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
 
 def _check_standalone_root(h: dict, root: str) -> str | None:
     """看板侧独立主机路径边界前置校验（与 worker/common.py:queue_root_ok 同口径，防旧 worker 绕过）：
-    仅当 data_root 与 root 均为明确路径（或本机无 ssh 可展开）时校验；远端含 ~ 的另由远端 worker 经 realpath 校验。"""
-    if not is_standalone(h) or h.get("allow_outside_root"):
+    - 始终执行敏感系统目录、根目录、.. 与控制字符校验（worker.pure.sensitive_root_reason）；
+    - 未开 allow_outside_root 时，若 data_root 与 root 均为明确路径（或本机无 ssh 可展开）则校验位于 <data_root>/projects/<项目>/ 内；
+      远端含 ~ 的另由远端 worker 经 realpath 校验。"""
+    if not is_standalone(h):
+        return None
+    from .worker import pure as _WP
+    if not h.get("ssh") and not is_agent(h):
+        import os as _os
+        rt = _os.path.expanduser(root)
+    else:
+        rt = root
+    if bad := _WP.sensitive_root_reason(rt):
+        return bad
+    if h.get("allow_outside_root"):
         return None
     dr = str(h.get("data_root") or "")
     if not dr:
@@ -578,20 +590,13 @@ def _check_standalone_root(h: dict, root: str) -> str | None:
     if not h.get("ssh") and not is_agent(h):
         import os as _os
         dr = _os.path.expanduser(dr)
-        rt = _os.path.expanduser(root)
-    else:
-        if dr.startswith("~") or root.startswith("~"):
-            return None
-        rt = root
-    from .worker import pure as _WP
+    elif dr.startswith("~") or root.startswith("~"):
+        return None
     dr_disp = _WP.norm_path(dr).rstrip("/")
-    if ".." in _WP.path_parts(rt):
-        return (f"独立主机须在 {dr_disp}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
-                "（如确需原地运行，可在 hosts.toml 设 allow_outside_root = true）")
     proj = _WP.list_path(dr, "projects")
     if not _WP.path_under(rt, proj) or _WP.path_key(rt) == _WP.path_key(proj):
         return (f"独立主机须在 {dr_disp}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
-                "（如确需原地运行，可在 hosts.toml 设 allow_outside_root = true）")
+                "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）")
     return None
 
 

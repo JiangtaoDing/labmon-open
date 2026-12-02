@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import re
@@ -64,6 +65,8 @@ def check_queue_path(root: str, jobs: str) -> tuple[str, str]:
     if ".." in WP.path_parts(j_raw):
         raise QueueError(400, f"清单文件 jobs 不允许包含 .. 路径穿越：{j_raw}")
     nr = WP.norm_path(r_raw)
+    if bad := WP.sensitive_root_reason(nr):
+        raise QueueError(400, bad)
     nj = WP.norm_path(j_raw)
     if nj in ("", ".", "/"):
         raise QueueError(400, f"清单文件 jobs 路径无效：{j_raw}")
@@ -234,44 +237,34 @@ def validate_new_queue_name(jobs: str) -> str:
     return nj
 
 
-def build_env_text(jobs: str, base_env: str | None = None) -> tuple[str, str, str]:
-    """生成新清单配套 .env 内容与独立的 QUEUE_STATE / QUEUE_LOGS 相对路径。
+def external_run_dirs(data_root: str, project: str, root: str, jobs: str) -> tuple[str, str, str]:
+    """独立主机原地直跑外置运行目录（唯一实现，#422）：
+    返回 (<data_root>/runs/<project>/<slug>/state, <data_root>/runs/<project>/<slug>/logs, <slug>)，
+    其中 slug = <stem>_<hash6>（按规整后的清单全路径取 6 位摘要，避免同项目不同原地目录的同名清单撞目录）。"""
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", jobs[:-4]).strip("_") or "queue"
+    digest = hashlib.sha1(WP.path_key(WP.list_path(root, jobs)).encode("utf-8")).hexdigest()[:6]
+    slug = f"{stem}_{digest}"
+    base = WP.list_path(data_root, f"runs/{project}/{slug}")
+    return WP.list_path(base, "state"), WP.list_path(base, "logs"), slug
+
+
+def build_env_text(jobs: str, base_env: str | None = None, *,
+                   state_dir: str | None = None, logs_dir: str | None = None) -> tuple[str, str, str]:
+    """生成新清单配套 .env 内容与独立的 QUEUE_STATE / QUEUE_LOGS 路径（复用唯一实现 worker.pure.rewrite_queue_env）。
     若提供 base_env（--env-from），复用其余环境变量并强制重写为与原清单隔离的新目录。"""
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", jobs[:-4]).strip("_") or "queue"
-    state_rel = f"results/_queue_{stem}"
-    logs_rel = f"results/_logs_{stem}"
-    if not base_env:
-        return f"QUEUE_STATE={state_rel}\nQUEUE_LOGS={logs_rel}\n", state_rel, logs_rel
-
-    old_st_m = re.search(r"^QUEUE_STATE=(\S+)", base_env, re.M)
-    old_lg_m = re.search(r"^QUEUE_LOGS=(\S+)", base_env, re.M)
-    old_st = old_st_m.group(1).strip("\"'") if old_st_m else None
-    old_lg = old_lg_m.group(1).strip("\"'") if old_lg_m else None
-    if old_st and WP.norm_path(old_st) == WP.norm_path(state_rel):
-        state_rel = f"{state_rel}_new"
-    if old_lg and WP.norm_path(old_lg) == WP.norm_path(logs_rel):
-        logs_rel = f"{logs_rel}_new"
-
-    out_lines: list[str] = []
-    seen_st = False
-    seen_lg = False
-    for ln in base_env.splitlines():
-        if re.match(r"^QUEUE_STATE=", ln):
-            if not seen_st:
-                out_lines.append(f"QUEUE_STATE={state_rel}")
-                seen_st = True
-            continue
-        if re.match(r"^QUEUE_LOGS=", ln):
-            if not seen_lg:
-                out_lines.append(f"QUEUE_LOGS={logs_rel}")
-                seen_lg = True
-            continue
-        out_lines.append(ln)
-    if not seen_st:
-        out_lines.append(f"QUEUE_STATE={state_rel}")
-    if not seen_lg:
-        out_lines.append(f"QUEUE_LOGS={logs_rel}")
-    return "\n".join(out_lines) + "\n", state_rel, logs_rel
+    state_rel = state_dir or f"results/_queue_{stem}"
+    logs_rel = logs_dir or f"results/_logs_{stem}"
+    if base_env:
+        old_st_m = re.search(r'^(?:export\s+)?QUEUE_STATE=("[^"]*"|\'[^\']*\'|\S+)', base_env, re.M)
+        old_lg_m = re.search(r'^(?:export\s+)?QUEUE_LOGS=("[^"]*"|\'[^\']*\'|\S+)', base_env, re.M)
+        old_st = old_st_m.group(1).strip("\"'") if old_st_m else None
+        old_lg = old_lg_m.group(1).strip("\"'") if old_lg_m else None
+        if old_st and WP.path_key(old_st) == WP.path_key(state_rel):
+            state_rel = f"{state_rel}_new"
+        if old_lg and WP.path_key(old_lg) == WP.path_key(logs_rel):
+            logs_rel = f"{logs_rel}_new"
+    return WP.rewrite_queue_env(base_env, state_rel, logs_rel)
 
 
 def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, failed: set[str] | None = None,
@@ -617,9 +610,9 @@ _REMOTE_COMMON = (
     "            txt = open(envf).read()\n"
     "        except OSError:\n"
     "            txt = ''\n"
-    "    m = re.search(r'^QUEUE_STATE=(\\S+)', txt, re.M)\n"
+    "    m = re.search(r'^QUEUE_STATE=(\"[^\"]*\"|\\'[^\\']*\\'|\\S+)', txt, re.M)\n"
     "    rel = m.group(1).strip('\"\\'') if m else 'results/_queue'\n"
-    "    return os.path.join(root, rel)\n"
+    "    return os.path.join(root, os.path.expanduser(rel))\n"
     "def _read_state(st_dir):\n"
     "    cur, done, failed = set(), set(), set()\n"
     "    cf = os.path.join(st_dir, 'current')\n"
@@ -1047,25 +1040,50 @@ _REMOTE_READ_ENV = (
 )
 
 _REMOTE_NEW = (
-    "import fcntl, json, os, re, sys\n"
+    "import fcntl, json, os, posixpath, re, sys\n"
+    "WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:(?:[\\\\/]|$)')\n"
+    f"_SENSITIVE_POSIX_ROOTS = {WP._SENSITIVE_POSIX_ROOTS!r}\n"
+    f"_SENSITIVE_WIN_TAILS = {WP._SENSITIVE_WIN_TAILS!r}\n"
+    f"_SENSITIVE_SEGMENTS = frozenset({sorted(WP._SENSITIVE_SEGMENTS)!r})\n"
+) + inspect.getsource(WP.norm_path) + "\n" + inspect.getsource(WP.path_parts) + "\n" + inspect.getsource(WP.sensitive_root_reason) + "\n" + inspect.getsource(WP.rewrite_queue_env) + "\n" + (
     "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs = cfg['root'], cfg['jobs']\n"
     "jobs_text, env_text = cfg['jobs_text'], cfg['env_text']\n"
     "data_root = cfg.get('data_root')\n"
+    "ext_runs = cfg.get('external_runs')\n"
     "if not os.path.isdir(root):\n"
     "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单目录不存在：%s（请先确认项目目录已初始化）' % root}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "real_root = os.path.realpath(os.path.expanduser(root))\n"
+    "bad_root = sensitive_root_reason(real_root)\n"
+    "if bad_root:\n"
+    "    print(json.dumps({'ok': False, 'code': 400, 'error': bad_root}, ensure_ascii=False))\n"
     "    sys.exit(2)\n"
     "if data_root:\n"
     "    dr = os.path.expanduser(data_root)\n"
     "    proj_base = os.path.realpath(os.path.join(dr, 'projects'))\n"
-    "    real_root = os.path.realpath(os.path.expanduser(root))\n"
     "    try:\n"
     "        inside = real_root != proj_base and os.path.commonpath((proj_base, real_root)) == proj_base\n"
     "    except ValueError:\n"
     "        inside = False\n"
     "    if not inside:\n"
-    "        print(json.dumps({'ok': False, 'code': 400, 'error': '独立主机须在 %s/projects/<项目>/ 下创建清单，避免污染原代码仓库' % dr.rstrip('/')}, ensure_ascii=False))\n"
+    "        print(json.dumps({'ok': False, 'code': 400, 'error': '独立主机须在 %s/projects/<项目>/ 下创建清单，避免污染原代码仓库（如确需原地运行，可开启 allow_outside_root）' % dr.rstrip('/\\\\')}, ensure_ascii=False))\n"
     "        sys.exit(2)\n"
+    "final_state, final_logs = None, None\n"
+    "if isinstance(ext_runs, dict) and ext_runs.get('data_root'):\n"
+    "    dr_exp = os.path.expanduser(ext_runs['data_root'])\n"
+    "    proj_base = os.path.realpath(os.path.join(dr_exp, 'projects'))\n"
+    "    try:\n"
+    "        inside_proj = real_root != proj_base and os.path.commonpath((proj_base, real_root)) == proj_base\n"
+    "    except ValueError:\n"
+    "        inside_proj = False\n"
+    "    if inside_proj:\n"
+    "        env_text = ext_runs.get('fallback_env_text', env_text)\n"
+    "        final_state = ext_runs.get('fallback_state')\n"
+    "        final_logs = ext_runs.get('fallback_logs')\n"
+    "    else:\n"
+    "        run_base = os.path.join(dr_exp, 'runs', ext_runs['project'], ext_runs['slug'])\n"
+    "        env_text, final_state, final_logs = rewrite_queue_env(env_text, os.path.join(run_base, 'state'), os.path.join(run_base, 'logs'))\n"
     "jp = os.path.join(root, jobs)\n"
     "ep = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
     "parent = os.path.dirname(jp)\n"
@@ -1091,7 +1109,12 @@ _REMOTE_NEW = (
     "    with open(jtmp, 'w') as f:\n"
     "        f.write(jobs_text)\n"
     "    os.replace(jtmp, jp)\n"
-    "print(json.dumps({'ok': True, 'jobs_path': jp, 'env_path': ep}, ensure_ascii=False))\n"
+    "out = {'ok': True, 'jobs_path': jp, 'env_path': ep}\n"
+    "if final_state:\n"
+    "    out['queue_state'] = final_state\n"
+    "if final_logs:\n"
+    "    out['queue_logs'] = final_logs\n"
+    "print(json.dumps(out, ensure_ascii=False))\n"
 )
 
 _REMOTE_ROLLBACK_NEW = (
@@ -1650,6 +1673,8 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     snap = snapshot() if snap is None else snap
     want_pool = WP.is_pool_id(hid) or hid.startswith("pool:")
     data_root: str | None = None
+    host_data_root: str | None = None
+    allow_outside = False
     if want_pool:
         try:
             pcfg = CF.resolve_pool(hid)
@@ -1685,8 +1710,11 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         target_home = hc.get("worker_home")
         standalone = CF.is_standalone(hc)
         eff_pool = pool_for_target(target_hid)
-        if standalone and not hc.get("allow_outside_root") and hc.get("data_root"):
-            data_root = str(hc["data_root"])
+        if standalone and hc.get("data_root"):
+            host_data_root = str(hc["data_root"])
+            allow_outside = bool(hc.get("allow_outside_root"))
+            if not allow_outside:
+                data_root = host_data_root
 
     if err := PJ.check_compute_target(project, target_hid, who=who):
         raise QueueError(403, err)
@@ -1725,7 +1753,11 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         proj_base = WP.list_path(data_root, "projects")
         if WP.path_key(nr) == WP.path_key(proj_base) or not WP.path_under(nr, proj_base):
             dr_disp = WP.norm_path(data_root).rstrip("/")
-            raise QueueError(400, f"独立主机须在 {dr_disp}/projects/<项目>/ 下创建清单，避免污染原代码仓库")
+            raise QueueError(
+                400,
+                f"独立主机须在 {dr_disp}/projects/<项目>/ 下创建清单，避免污染原代码仓库"
+                "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）",
+            )
     check_cross_project(nr, nj, project, snap, home=target_home, host=target_hid, standalone=standalone)
     check_user_root_fence(who, nr, eff_pool)
 
@@ -1736,13 +1768,36 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         }, ssh_fn=ssh_fn, op="queue_read_env")
         base_env = env_res.get("text") if env_res.get("exists") else None
 
-    env_text, state_rel, logs_rel = build_env_text(nj, base_env)
+    external_runs: dict | None = None
+    if standalone and allow_outside and host_data_root:
+        fb_env, fb_st, fb_lg = build_env_text(nj, base_env)
+        ext_st, ext_lg, ext_slug = external_run_dirs(host_data_root, project, nr, nj)
+        # 无论 data_root 是绝对路径还是 ~，一律交由执行端按 os.path.realpath 精确判定是否在 projects/ 之外（防符号链接误判）
+        env_text, state_rel, logs_rel = build_env_text(nj, base_env, state_dir=ext_st, logs_dir=ext_lg)
+        external_runs = {
+            "data_root": host_data_root,
+            "project": project,
+            "slug": ext_slug,
+            "fallback_env_text": fb_env,
+            "fallback_state": fb_st,
+            "fallback_logs": fb_lg,
+        }
+    else:
+        env_text, state_rel, logs_rel = build_env_text(nj, base_env)
     jobs_text = f"# labmon: par={par_val}\n" if par_val > 1 else ""
     env_rel = re.sub(r"\.txt$", ".env", nj)
 
-    _run_remote(target_hid, target_home, _REMOTE_NEW, {
+    new_spec: dict = {
         "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text, "data_root": data_root,
-    }, ssh_fn=ssh_fn, op="queue_new")
+    }
+    if external_runs is not None:
+        new_spec["external_runs"] = external_runs
+    new_res = _run_remote(target_hid, target_home, _REMOTE_NEW, new_spec, ssh_fn=ssh_fn, op="queue_new")
+    if isinstance(new_res, dict):
+        if new_res.get("queue_state"):
+            state_rel = str(new_res["queue_state"])
+        if new_res.get("queue_logs"):
+            logs_rel = str(new_res["queue_logs"])
 
     def _rollback():
         try:
@@ -1950,8 +2005,32 @@ _REMOTE_JOB_LOG = (
     "    except OSError:\n"
     "        txt = ''\n"
     "def _env_rel(key, default):\n"
-    "    m = re.search(r'^%s=(\\S+)' % key, txt, re.M)\n"
+    "    m = re.search(r'^%s=(\"[^\"]*\"|\\'[^\\']*\\'|\\S+)' % key, txt, re.M)\n"
     "    return m.group(1).strip('\"\\'') if m else default\n"
+    "ext_run_real = None\n"
+    "if cfg.get('data_root') and cfg.get('ext_run_rel'):\n"
+    "    rel_parts = [x for x in str(cfg['ext_run_rel']).replace('\\\\', '/').split('/') if x and x != '.']\n"
+    "    if rel_parts and '..' not in rel_parts and rel_parts[0] == 'runs' and len(rel_parts) >= 3:\n"
+    "        runs_base = os.path.realpath(os.path.join(os.path.expanduser(cfg['data_root']), 'runs'))\n"
+    "        cand_run = os.path.realpath(os.path.join(os.path.expanduser(cfg['data_root']), *rel_parts))\n"
+    "        try:\n"
+    "            if cand_run != runs_base and os.path.commonpath((runs_base, cand_run)) == runs_base:\n"
+    "                ext_run_real = cand_run\n"
+    "        except ValueError:\n"
+    "            pass\n"
+    "def _dir_allowed(d):\n"
+    "    try:\n"
+    "        if os.path.commonpath((root_real, d)) == root_real:\n"
+    "            return True\n"
+    "    except ValueError:\n"
+    "        pass\n"
+    "    if ext_run_real:\n"
+    "        try:\n"
+    "            if d != ext_run_real and os.path.commonpath((ext_run_real, d)) == ext_run_real:\n"
+    "                return True\n"
+    "        except ValueError:\n"
+    "            pass\n"
+    "    return False\n"
     "# 强制核对 job 属于目标清单正文或该清单专属 QUEUE_STATE，防止同 root 共用 QUEUE_LOGS 时跨项目越权读日志\n"
     "allowed_jobs = set()\n"
     "try:\n"
@@ -1961,11 +2040,8 @@ _REMOTE_JOB_LOG = (
     "            allowed_jobs.add(s.split('|', 1)[0].strip())\n"
     "except OSError:\n"
     "    pass\n"
-    "st_dir = os.path.realpath(os.path.join(root_real, _env_rel('QUEUE_STATE', 'results/_queue')))\n"
-    "try:\n"
-    "    st_ok = os.path.commonpath((root_real, st_dir)) == root_real\n"
-    "except ValueError:\n"
-    "    st_ok = False\n"
+    "st_dir = os.path.realpath(os.path.join(root_real, os.path.expanduser(_env_rel('QUEUE_STATE', 'results/_queue'))))\n"
+    "st_ok = _dir_allowed(st_dir)\n"
     "if st_ok and os.path.isdir(st_dir):\n"
     "    cf = os.path.join(st_dir, 'current')\n"
     "    if os.path.isfile(cf):\n"
@@ -1987,12 +2063,8 @@ _REMOTE_JOB_LOG = (
     "if job not in allowed_jobs:\n"
     "    print(json.dumps({'ok': False, 'code': 403, 'error': '任务 %s 不属于清单 %s，拒绝读取日志' % (job, jobs)}, ensure_ascii=False))\n"
     "    sys.exit(2)\n"
-    "logs_dir = os.path.realpath(os.path.join(root_real, _env_rel('QUEUE_LOGS', 'results/_logs')))\n"
-    "try:\n"
-    "    inside = os.path.commonpath((root_real, logs_dir)) == root_real\n"
-    "except ValueError:\n"
-    "    inside = False\n"
-    "if not inside:\n"
+    "logs_dir = os.path.realpath(os.path.join(root_real, os.path.expanduser(_env_rel('QUEUE_LOGS', 'results/_logs'))))\n"
+    "if not _dir_allowed(logs_dir):\n"
     "    print(json.dumps({'ok': False, 'code': 403, 'error': 'QUEUE_LOGS 越出队列目录边界'}, ensure_ascii=False))\n"
     "    sys.exit(2)\n"
     "lf = os.path.realpath(os.path.join(logs_dir, job + '.log'))\n"
@@ -2025,10 +2097,16 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
     if isinstance(lines, bool) or not isinstance(lines, int) or lines < 1 or lines > 1000:
         raise QueueError(400, "lines 必须是 1..1000 之间的整数")
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
-    res = _run_remote(target["host"], target["home"], _REMOTE_JOB_LOG, {
+    log_spec: dict = {
         "root": target["root"], "jobs": target["jobs"], "job": job_name,
         "lines": lines, "max_bytes": JOB_LOG_MAX_BYTES,
-    }, ssh_fn=ssh_fn, op="job_log")
+    }
+    hc = next((h for h in CF.all_hosts() if str(h.get("id")) == target["host"]), None)
+    if hc and CF.is_standalone(hc) and hc.get("data_root"):
+        _, _, slug = external_run_dirs(str(hc["data_root"]), project, target["root"], target["jobs"])
+        log_spec["data_root"] = str(hc["data_root"])
+        log_spec["ext_run_rel"] = f"runs/{project}/{slug}"
+    res = _run_remote(target["host"], target["home"], _REMOTE_JOB_LOG, log_spec, ssh_fn=ssh_fn, op="job_log")
     out_lines = res.get("lines") if isinstance(res.get("lines"), list) else []
     return {
         "ok": True,

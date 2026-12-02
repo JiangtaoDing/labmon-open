@@ -857,7 +857,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 failed = True
                 if state_ok:
                     open(os.path.join(q["state"], name + ".failed"), "w").close()
-                log = "见 %s/%s.log" % (os.path.relpath(q["logs"], q["root"]), name)
+                try:
+                    rel_lg = os.path.relpath(q["logs"], q["root"])
+                    lg_disp = q["logs"] if rel_lg.startswith("..") else rel_lg
+                except ValueError:
+                    lg_disp = q["logs"]
+                log = "见 %s/%s.log" % (lg_disp.rstrip("/\\"), name)
                 if gs:                            # 同组的失败了，按停法停下
                     why = "%s，已按停法停下（退出码 %s），%s" % (gs["why"], rc or "未知", log)
                 elif j.get("void"):               # 成组的被作废：同伴跟着停下，两边都记失败

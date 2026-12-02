@@ -291,7 +291,7 @@ worker 在共享盘上本机状态目录 `hosts/<主机>/press.jsonl` 每 5 分�
 `[[hosts]]` 还支持主机分类与独立主机隔离字段（#114，全部可选且向后兼容）：
 - `platform_kind`：`scm`（SCM 平台）/ `other`（外平台租用，只做租期提醒、不做平台操作与预备续租）/ `none`（自有机器）；缺省按已有 `platform*` / `lease_*` 推断。
 - `share`：`pool`（可入算力池）/ `borrow`（仅手动借用）/ `private`（仅自用）；SCM 共享集群主机缺省 `pool`，独立机与非 SCM 主机强制缺省 `private`。
-- `standalone`：是否独立主机（不共享集群 `worker_home`），经 `config.home_key` 按 `("host", id, worker_home)` 严格隔离；独立主机缺省 `data_root = "~/.local/share/labmon/work"`、`local_dir = "<data_root>/.tmp"`、`disk_warn_gb = 20`、`disk_stop_gb = 10`（可设 `0` 关闭）、可选 `disk_quota_gb`、`allow_outside_root = false`（默认拒绝登记 `<data_root>/projects/` 之外的目录）、可选 `allow_shared_gpu = false`（检测到外部活跃占卡时默认整卡暂停放新任务；设为 `true` 时随 `sched.json` 免重启即时切换为按剩余显存共享调度）。
+- `standalone`：是否独立主机（不共享集群 `worker_home`），经 `config.home_key` 按 `("host", id, worker_home)` 严格隔离；独立主机缺省 `data_root = "~/.local/share/labmon/work"`、`local_dir = "<data_root>/.tmp"`、`disk_warn_gb = 20`、`disk_stop_gb = 10`（可设 `0` 关闭）、可选 `disk_quota_gb`、`allow_outside_root = false`（默认拒绝登记 `<data_root>/projects/` 之外的目录；私有个人独立主机可由本人或管理员经 `labmon host edit --allow-outside-root` 或网页外部主机抽屉开启，公共多人共享主机默认关闭且仅管理员可配；开启后仍拦截敏感系统目录，且 `labmon queue new` 在外部原地目录建清单时自动将 `QUEUE_STATE`/`QUEUE_LOGS` 外置至 `<data_root>/runs/<project>/<slug>/{state,logs}`，#422）、可选 `allow_shared_gpu = false`（检测到外部活跃占卡时默认整卡暂停放新任务；设为 `true` 时随 `sched.json` 免重启即时切换为按剩余显存共享调度）。
 - `lease_until`：带年份的绝对到期时刻（外平台租机用，`health.lease_end` 优先取它）。
 - `owner`（可选外部机归属账号）与 `ssh_key`（`"managed" | "system"`，缺省 `"system"`；`"managed"` 走 `LABMON_SECRETS/ssh_keys/<owner>/<host_id>` 专用 Ed25519 私钥，强制 `IdentitiesOnly=yes` 与按机 `ControlPath`/独立 `known_hosts`，私钥不进状态根与冷备包）。
 全局快照 `hosts[]` 每项另带 `platform_kind`、`share`、`standalone`；`GET /api/hosts` 另带分类字段与 `ssh_key_mode` / `ssh_key_fp`（绝不返回私钥路径或原文）。

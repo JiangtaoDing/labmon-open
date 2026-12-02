@@ -1814,6 +1814,96 @@ class AgentTlsServerNameTest(unittest.TestCase):
             self.assertIn("--tls-server-name", prog_args)
             self.assertEqual(prog_args[prog_args.index("--tls-server-name") + 1], "192.0.2.10")
 
+    def test_agent_queue_new_external_runs_and_job_log_fence(self):
+        """#422：Agent 端 _op_queue_new 严格复用 worker.pure.sensitive_root_reason（缺失时 fail-closed）、展开 external_runs，且 _op_job_log 严守项目+清单级外置围栏。"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            dr = d / "work"
+            dr.mkdir()
+            repo = d / "repo"
+            repo.mkdir()
+            wh = dr / "labmon"
+            ag = LA.LabmonAgent(["http://127.0.0.1:1"], "ag-mac", "lma_test", data_root=str(dr), worker_home=str(wh))
+            ag.ensure_bundle = lambda *_a, **_kw: (True, "ok")
+
+            # 0. 未同步 worker/pure.py（且独立运行无包可导入）时 fail-closed，不启用手写第二套黑名单
+            with mock.patch.object(LA, "_load_worker_pure", return_value=None):
+                r_nobundle = ag._op_queue_new({"root": str(repo), "jobs": "q.txt", "jobs_text": "", "env_text": ""})
+            self.assertFalse(r_nobundle["ok"])
+            self.assertEqual(r_nobundle["data"]["code"], 400)
+            self.assertIn("worker.pure.sensitive_root_reason", r_nobundle["data"]["error"])
+
+            # 安装真实的 worker/pure.py 到 worker_home/worker/
+            (wh / "worker").mkdir(parents=True, exist_ok=True)
+            real_pure = Path(LA.__file__).resolve().parent / "worker" / "pure.py"
+            (wh / "worker" / "pure.py").write_text(real_pure.read_text(encoding="utf-8"), encoding="utf-8")
+
+            # 1. 敏感目录被唯一实现拦截
+            r_bad = ag._op_queue_new({"root": "/etc", "jobs": "q.txt", "jobs_text": "", "env_text": ""})
+            self.assertFalse(r_bad["ok"])
+            self.assertEqual(r_bad["data"]["code"], 400)
+
+            # 2. external_runs 展开写入绝对路径
+            r_new = ag._op_queue_new({
+                "root": str(repo),
+                "jobs": "q.txt",
+                "jobs_text": "j1 | echo ok\n",
+                "env_text": "QUEUE_STATE=placeholder\nQUEUE_LOGS=placeholder\n",
+                "external_runs": {
+                    "data_root": str(dr),
+                    "project": "pa",
+                    "slug": "q_123456",
+                    "fallback_env_text": "QUEUE_STATE=results/_queue_q\nQUEUE_LOGS=results/_logs_q\n",
+                    "fallback_state": "results/_queue_q",
+                    "fallback_logs": "results/_logs_q",
+                },
+            })
+            self.assertTrue(r_new["ok"], r_new)
+            exp_logs = str(dr / "runs" / "pa" / "q_123456" / "logs")
+            self.assertEqual(r_new["data"]["queue_logs"], exp_logs)
+            Path(exp_logs).mkdir(parents=True, exist_ok=True)
+            (Path(exp_logs) / "j1.log").write_text("agent log ok\n", encoding="utf-8")
+
+            # 3. _op_job_log 仅在匹配 ext_run_rel 时放行本清单外置目录
+            r_log = ag._op_job_log({"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
+            self.assertTrue(r_log["ok"], r_log)
+            self.assertEqual(r_log["data"]["lines"], ["agent log ok"])
+
+            # 4. 跨项目越权：将空清单指向另一项目 runs/pb/other_999999，即使同在 data_root/runs/ 下也被 403 拒绝
+            pb_st = dr / "runs" / "pb" / "other_999999" / "state"
+            pb_lg = dr / "runs" / "pb" / "other_999999" / "logs"
+            pb_st.mkdir(parents=True)
+            pb_lg.mkdir(parents=True)
+            (pb_st / "other_j.done").write_text("", encoding="utf-8")
+            (pb_lg / "other_j.log").write_text("secret\n", encoding="utf-8")
+            (repo / "q.txt").write_text("", encoding="utf-8")
+            (repo / "q.env").write_text(f"QUEUE_STATE={pb_st}\nQUEUE_LOGS={pb_lg}\n", encoding="utf-8")
+            r_cross = ag._op_job_log({"root": str(repo), "jobs": "q.txt", "job": "other_j", "ext_run_rel": "runs/pa/q_123456"})
+            self.assertFalse(r_cross["ok"])
+            self.assertEqual(r_cross["data"]["code"], 403)
+
+            # 5. 篡改 QUEUE_LOGS 到 data_root/runs 之外时 403 拒绝
+            (repo / "q.txt").write_text("j1 | echo ok\n", encoding="utf-8")
+            evil = d / "evil"
+            evil.mkdir()
+            (evil / "j1.log").write_text("nope\n", encoding="utf-8")
+            (repo / "q.env").write_text(f"QUEUE_STATE={dr}/runs/pa/q_123456/state\nQUEUE_LOGS={evil}\n", encoding="utf-8")
+            r_deny = ag._op_job_log({"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
+            self.assertFalse(r_deny["ok"])
+            self.assertEqual(r_deny["data"]["code"], 403)
+
+            # 6. Windows 含空格反斜杠路径经唯一 rewrite_queue_env 序列化为正斜杠，osutil.parse_dotenv 还原不触发 \r/\t 转义
+            from labmon.worker import osutil as WOS
+            win_st = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\state"
+            win_lg = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\logs"
+            env_txt, norm_st, norm_lg = LA._rewrite_queue_env("FOO=bar\nQUEUE_STATE=old\n", win_st, win_lg, worker_home=str(wh))
+            self.assertEqual(norm_st, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/state")
+            self.assertEqual(norm_lg, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/logs")
+            parsed = WOS.parse_dotenv(env_txt)
+            self.assertEqual(parsed["QUEUE_STATE"], norm_st)
+            self.assertEqual(parsed["QUEUE_LOGS"], norm_lg)
+            self.assertEqual(parsed["FOO"], "bar")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -408,11 +408,21 @@ def queue_stop_path(mode, root=None):
     raise ValueError("stop 要用 boundary、term，或 file: 加清单目录内的相对路径")
 
 
-def queue_root_ok(root, data_root=None):
-    """校验独立主机登记的清单目录 ROOT 位于 <data_root>/projects/<项目>/ 内（经 realpath 防符号链接越界）。"""
+def queue_root_ok(root, data_root=None, *, allow_outside=False):
+    """校验独立主机登记的清单目录 ROOT（经 realpath 防符号链接越界）：
+    - 无论是否开启 allow_outside_root，始终拦截敏感系统目录、根目录、.. 与控制字符（worker.pure.sensitive_root_reason）；
+    - 默认（allow_outside=False）另要求位于 <data_root>/projects/<项目>/ 内。"""
+    bad_raw = _P.sensitive_root_reason(str(root or ""))
+    if bad_raw:
+        raise ValueError(bad_raw)
+    target = os.path.realpath(os.path.expanduser(root))
+    bad_real = _P.sensitive_root_reason(target)
+    if bad_real:
+        raise ValueError(bad_real)
+    if allow_outside:
+        return target
     dr = os.path.expanduser(data_root or DATA_ROOT)
     proj = os.path.realpath(os.path.join(dr, "projects"))
-    target = os.path.realpath(os.path.expanduser(root))
     try:
         inside = target != proj and os.path.commonpath((proj, target)) == proj
     except ValueError:
@@ -420,7 +430,7 @@ def queue_root_ok(root, data_root=None):
     if not inside:
         raise ValueError(
             "独立主机须在 %s/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
-            "（如确需原地运行，可在 hosts.toml 设 allow_outside_root = true）" % dr.rstrip("/\\")
+            "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）" % dr.rstrip("/\\")
         )
     return target
 

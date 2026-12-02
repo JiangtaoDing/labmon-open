@@ -251,6 +251,27 @@ def _norm_lease(raw) -> str | None:
     return fmt_time(ts, year=True)
 
 
+def _is_personal_private(owner: str | None, users: list[str] | None, share: str) -> bool:
+    """是否属于单人私有独立主机（有明确归属账号，share=private，且未授权给他人/多人）。"""
+    if share != "private" or not owner:
+        return False
+    low = str(owner).strip().lower()
+    if not users:
+        return True
+    return all(str(u).strip().lower() == low for u in users if str(u).strip())
+
+
+def _norm_bool_flag(data: dict, key: str, *, default: bool = False) -> bool:
+    if key not in data:
+        return default
+    raw = data.get(key)
+    if raw is None or raw == "":
+        return False
+    if isinstance(raw, bool):
+        return raw
+    raise U.Denied(400, f"{key} 必须是布尔值（true 或 false）")
+
+
 def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> dict:
     """校验并规范化外部主机字段（新增与修改共用）。"""
     _reject_private_key_upload(data)
@@ -381,16 +402,21 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
     mem_quota_gb = _norm_num(data, "mem_quota_gb", "内存上限", lo=0, hi=65536) if "mem_quota_gb" in data else (existing.get("mem_quota_gb") if existing else None)
     vram_quota_gb = _norm_num(data, "vram_quota_gb", "单卡显存上限", lo=0, hi=4096) if "vram_quota_gb" in data else (existing.get("vram_quota_gb") if existing else None)
     mps_vram_gb = _norm_num(data, "mps_vram_gb", "Apple Silicon 显存上限", lo=0, hi=4096) if "mps_vram_gb" in data else (existing.get("mps_vram_gb") if existing else None)
-    if "allow_shared_gpu" in data:
-        raw_asg = data.get("allow_shared_gpu")
-        if raw_asg is None or raw_asg == "":
-            allow_shared_gpu = False
-        elif isinstance(raw_asg, bool):
-            allow_shared_gpu = raw_asg
-        else:
-            raise U.Denied(400, "allow_shared_gpu 必须是布尔值（true 或 false）")
+    allow_shared_gpu = _norm_bool_flag(
+        data, "allow_shared_gpu",
+        default=bool(existing.get("allow_shared_gpu")) if existing else False,
+    )
+    personal_private = _is_personal_private(owner, users, sh)
+    if "allow_outside_root" in data:
+        allow_outside_root = _norm_bool_flag(data, "allow_outside_root")
+    elif existing:
+        was_personal = _is_personal_private(existing.get("owner"), existing.get("users"), existing.get("share") or "private")
+        # 管理员将原私有主机改为公共多人共享主机且未显式开启时，自动复位为关闭
+        allow_outside_root = False if (was_personal and not personal_private) else bool(existing.get("allow_outside_root"))
     else:
-        allow_shared_gpu = bool(existing.get("allow_shared_gpu")) if existing else False
+        allow_outside_root = False
+    if allow_outside_root and not is_admin and not personal_private:
+        raise U.Denied(403, "公共多人共享主机默认关闭 allow_outside_root，仅管理员可配置")
 
     eff_warn = DISK_WARN_GB if warn_gb is None else warn_gb
     eff_stop = DISK_STOP_GB if stop_gb is None else stop_gb
@@ -420,6 +446,7 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
         "vram_quota_gb": vram_quota_gb,
         "mps_vram_gb": mps_vram_gb,
         "allow_shared_gpu": True if allow_shared_gpu else None,
+        "allow_outside_root": True if allow_outside_root else None,
     }
 
 
@@ -458,6 +485,7 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
         "vram_quota_gb": d.get("vram_quota_gb"),
         "mps_vram_gb": d.get("mps_vram_gb"),
         "allow_shared_gpu": bool(d.get("allow_shared_gpu")),
+        "allow_outside_root": bool(d.get("allow_outside_root")),
         "ssh_key_fp": info.get("fingerprint") if info else None,
     }
     if tr == "agent":

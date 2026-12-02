@@ -200,6 +200,8 @@ def cmd_host(argv: list[str]) -> int:
         ap.add_argument("--mps-vram", dest="mps_vram_gb", type=float, help="Apple Silicon 统一内存显存上限 GiB")
         ap.add_argument("--allow-shared-gpu", dest="allow_shared_gpu", action=argparse.BooleanOptionalAction, default=None,
                         help="检测到宿主机等外部活跃占卡时，允许按剩余显存共享放行而非默认整卡暂停（可用 --no-allow-shared-gpu 关闭）")
+        ap.add_argument("--allow-outside-root", dest="allow_outside_root", action=argparse.BooleanOptionalAction, default=None,
+                        help="允许在工作目录 <data_root>/projects/ 之外原地运行项目，queue new 自动将状态与日志外置到 data_root/runs/（可用 --no-allow-outside-root 关闭）")
         ap.add_argument("--admin", action="store_true", help="使用管理员令牌（管理员操作或内网管理他人/本机外部主机时使用）")
         a = ap.parse_args(rest)
         body: dict = {}
@@ -218,7 +220,7 @@ def cmd_host(argv: list[str]) -> int:
                 body["ssh"] = a.ssh
         for k in ("port", "label", "platform_kind", "ssh_key", "owner", "users", "lease_until", "data_root", "python",
                   "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "cpu_quota", "mem_quota_gb", "vram_quota_gb",
-                  "mps_vram_gb", "allow_shared_gpu"):
+                  "mps_vram_gb", "allow_shared_gpu", "allow_outside_root"):
             v = getattr(a, k)
             if v is not None:
                 body[k] = v

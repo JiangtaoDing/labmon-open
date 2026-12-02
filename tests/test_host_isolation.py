@@ -368,6 +368,74 @@ class WorkerPathAndInitTest(unittest.TestCase):
                                  env={**env, "LABMON_ALLOW_OUTSIDE_ROOT": "1"}, capture_output=True, text=True)
         self.assertEqual(r_allow.returncode, 0, r_allow.stderr)
 
+    def test_sensitive_root_blocked_even_with_allow_outside_root(self):
+        """#422：即使开启 allow_outside_root，敏感系统目录、根目录、.. 与 .ssh 仍由三层统一拦截。"""
+        from labmon.worker import pure as WP
+        for bad in (
+            "/", "/etc", "/etc/nginx", "/private/etc", "/System/Library", "/usr/local",
+            "/Users/alice/.ssh", "/home/bob/.gnupg", "C:/", "C:/Windows/System32",
+            "D:/Program Files/App", "/Users/alice/../etc", "/Users/alice/bad\nline",
+        ):
+            self.assertIsNotNone(WP.sensitive_root_reason(bad), f"应拦截：{bad}")
+        for good in ("/Users/alice/code/myproj", "D:/code/myproj", "/tmp/myproj"):
+            self.assertIsNone(WP.sensitive_root_reason(good), f"应放行：{good}")
+
+        dr = self.d / "work"
+        dr.mkdir()
+        self.hf.write_text(f'[[hosts]]\nid = "mac1"\nplatform_kind = "none"\ndata_root = "{dr}"\nallow_outside_root = true\n')
+        # 1) 看板前置 workerctl._check_standalone_root 拦截敏感目录
+        with mock.patch.object(W, "ssh") as ssh_fn:
+            rc, out = W.run_out("add", "mac1", ["/etc", "q.txt"], project="demo")
+        self.assertEqual(rc, 2)
+        self.assertIn("敏感系统目录", out)
+        ssh_fn.assert_not_called()
+
+        # 2) worker.common.queue_root_ok(allow_outside=True) 拦截敏感目录与指向 /etc 的符号链接
+        with self.assertRaises(ValueError):
+            WMOD.queue_root_ok("/etc", str(dr), allow_outside=True)
+        sym_etc = self.d / "link_etc"
+        sym_etc.symlink_to("/etc")
+        with self.assertRaises(ValueError):
+            WMOD.queue_root_ok(str(sym_etc), str(dr), allow_outside=True)
+
+        # 3) worker/cli.py 即使带 LABMON_ALLOW_OUTSIDE_ROOT=1 仍拦截指向 /etc 的符号链接
+        wh = dr / "labmon"
+        wh.mkdir(parents=True, exist_ok=True)
+        env = {
+            **os.environ,
+            "LABMON_HOME": str(wh), "LABMON_DATA_ROOT": str(dr),
+            "LABMON_STANDALONE": "1", "LABMON_ALLOW_OUTSIDE_ROOT": "1",
+        }
+        r_sym = subprocess.run(
+            [sys.executable, str(Path(W.__file__).resolve().parent / "labmon_worker.py"),
+             "add", str(sym_etc), "q.txt", "--project", "demo", "--host", "mac1"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_sym.returncode, 2)
+        self.assertIn("敏感系统目录", r_sym.stderr)
+
+    def test_workdisk_attributes_external_runs_to_project(self):
+        """#422：独立主机 WorkDisk 将 <data_root>/runs/<project> 外置运行目录归属到对应项目，不漏入 common.other。"""
+        from labmon.worker import disk as WDK
+        dr = self.d / "work_runs"
+        (dr / "runs" / "pa" / "train_123456").mkdir(parents=True)
+        (dr / "labmon").mkdir(parents=True)
+        with mock.patch.object(WMOD, "LOCAL", str(dr / ".tmp")), \
+             mock.patch.object(WMOD, "HOME", str(dr / "labmon")):
+            wd = WDK.WorkDisk("mac1", str(dr))
+            self.assertIn(f"{dr}/runs", wd.splits(set()))
+            wd.ix = {
+                "t": 1700000000,
+                "units": {
+                    f"{dr}/runs/pa": {"b": 4096, "m": 1700000000, "t": 1700000000},
+                },
+            }
+            work, _ = wd.summary({})
+        self.assertIn("pa", work["projects"])
+        self.assertEqual(work["projects"]["pa"]["b"], 4096)
+        self.assertEqual(work["projects"]["pa"]["dir"], "runs/pa")
+        self.assertEqual(work["common"]["other"], 0)
+
     def test_via_refuses_returned_standalone_host(self):
         self.hf.write_text(
             '[[hosts]]\nid = "c1"\nplatform_job = "A"\ndata_root = "/data/labmon"\n\n'
