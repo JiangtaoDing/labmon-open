@@ -460,22 +460,14 @@ class DepsMixin:
         return out
 
     def gang_doomed(self, reqs, now):
-        """gang_lost 找出的成员（还在队首等着）记失败：.failed、failed 事件、gang.json 的 fail、一行 0 分钟的用量行（rc 为 null：别的主机的依赖按它认失败），
-        从这一轮的请求里去掉（留着的资源随之放掉），清单接着往下走。返回剩下的请求。"""
+        """gang_lost 找出的成员（还在队首等着）经 fail_unstarted 记失败，从这一轮的请求里去掉（留着的资源随之放掉），清单接着往下走。返回剩下的请求。"""
         out = []
         for r in reqs:
             why = r.get("gang") and r["kind"] == "queue" and self.gang_doom.get((r["project"], r["name"]))
             if not why:
                 out.append(r)
                 continue
-            q = r["q"]
-            open(os.path.join(q["state"], r["name"] + ".failed"), "w").close()
-            self.qlog(q, "失败 %s（%s）" % (r["name"], why))
-            self.event("failed", "失败 %s（%s）" % (r["name"], why), name=r["name"], project=r["project"])
-            j = dict(r, t0=now, gpus=[], use={}, est=None, excl=None, wait=None, void=None)
-            self.gang_end(j, "fail")
-            with _C.flock(self.p.usage):
-                _C.append_jsonl(self.p.usage, self.usage_rec(j, None, None, False))
+            self.fail_unstarted(r["q"], r, why, now=now)
         return out
 
     def gang_when(self, k, v, now):
@@ -571,7 +563,7 @@ class DepsMixin:
             if (not loc or not ctx["now"] or len(loc) != sum(v["host"] is None for v in ctx["mem"].values())
                     or any(h is None or h["name"] != r["name"] for h, r in zip(hs, loc))):
                 continue
-            for r, h in zip(loc, hs):
+            for idx, (r, h) in enumerate(zip(loc, hs)):
                 del self.gang_hold[r["key"]]
                 # 同伴 [主机, 任务, 它最近一次结束的时刻（gang_last：那之后的结束才算这一次的，gang_peer、gang_when 认同一次用）]
                 r["gang_with"] = [[v["host"] or self.host, k[1], gang_last(self.gang_ends if v["host"] is None else (self.gpeer.get(v["host"]) or {}).get("members"), *k)]
@@ -579,6 +571,16 @@ class DepsMixin:
                 got = self.launch(r, h["cards"])
                 if got is None:
                     done.add(r["key"])
+                    # launch 返回 None 但未进入 running：启动阶段遇 OSError 已记 .failed 与 gang_end("fail")，
+                    # 立即阻断并经 fail_unstarted 记失败同组剩余本机成员，绝不继续放行已失败组的其余成员（#508）。
+                    rk = _Q.run_key(r["q"], r["name"]) if r["kind"] == "queue" else r["key"]
+                    if rk not in self.running:
+                        for rem in loc[idx + 1:]:
+                            self.gang_hold.pop(rem["key"], None)
+                            if rem["kind"] == "queue":
+                                self.fail_unstarted(rem["q"], rem, "同组的 %s 启动失败了" % r["name"], now=now)
+                            done.add(rem["key"])
+                        break
                 else:
                     self.wlog("成组 %s：%s 没放成（%s）" % (gk[1], r["name"], got[0]))
         waiting[:] = [w for w in waiting if w["key"] not in done]

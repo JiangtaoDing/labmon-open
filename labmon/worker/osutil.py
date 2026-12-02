@@ -9,7 +9,6 @@
 5. Win32 资源与进程树采集（GlobalMemoryStatusEx / GetSystemTimes / GetTickCount64 / CreateToolhelp32Snapshot / GetProcessMemoryInfo）；
 6. Windows 安全停止请求文件写入（write_queue_stop_win，校验路径围栏并防符号链接/重解析点）。
 """
-import base64
 import ctypes
 import os
 import re
@@ -945,11 +944,24 @@ def _ps_single_quote(s):
     return "'" + str(s).replace("'", "''") + "'"
 
 
-def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nice_inc=0, shell=None):
+def cleanup_job_files(paths):
+    """安全删除任务启动前生成的临时脚本文件；容忍文件已被脚本自删或不存在。"""
+    for p in paths or ():
+        if not p:
+            continue
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nice_inc=0, shell=None, cleanup=None):
     """构造启动清单任务的 (argv, env, use_nice_cmd)（跨平台唯一实现）：
     - POSIX：保持既有 `bash -c` + `labmon-job:<name>` 作 $0 + source `.env` + 写 `.rc`；
-    - Windows：纯 Python 加载 `.env` 合并入 env（覆写默认线程变量），默认用 PowerShell（或 cmd）执行命令并写 `.rc`，
-      且命令行显式携带 `labmon-job:<name>` 注释标识，供 `alive_job` / 重启接管识别。"""
+    - Windows：纯 Python 加载 `.env` 合并入 env（覆写默认线程变量），默认用 PowerShell 临时 `.ps1` 文件
+      （UTF-8 with BOM，避免 CreateProcess 32KB 命令行上限与 PS 5.1 中文乱码；finally 自动清理；
+      也可经 `cleanup` 列表带出临时脚本路径供 Popen 失败时清理）或 cmd 执行命令并写 `.rc`，
+      且进程命令行显式携带 `labmon-job:<name>` 标识，供 `alive_job` / 重启接管识别。"""
     job_env = dict(env) if env is not None else dict(os.environ)
     safe_name = re.sub(r"[\r\n]+", " ", str(name or ""))
     if not is_windows():
@@ -986,11 +998,13 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
     exe = shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
     rc_ps = _ps_single_quote(rcf)
     exe_ps = _ps_single_quote(exe)
-    # 独立子 PowerShell 执行用户命令（UTF-16LE Base64 传给 -EncodedCommand）：
-    # 1) 用户命令内执行 `exit 0` / `exit N` 仅退出内层子进程，绝不跳过外层写 `.rc`；
-    # 2) 命令与闭合花括号分置独立行，行尾 `# gpus=0 cpus=2` 资源提示不会注释掉 `}`；
-    # 3) 外层保留 `# labmon-job:<name>` 标识，且父子进程同属外层 WinJob 便于统一归集与终止；
-    # 4) 外层与内层统一关闭进度流并设无 BOM UTF-8 输出编码，避免日志开头被 `#< CLIXML` 刷屏及中文 GBK 乱码。
+    # 独立子 PowerShell 执行落盘临时 .ps1 脚本（UTF-8 with BOM）：
+    # 1) 彻底绕开 CreateProcessW 32,767 字符命令行上限，避免长命令触发 WinError 206；
+    # 2) UTF-8 with BOM（utf-8-sig）确保 Windows PowerShell 5.1 正确解码中文而不按 GBK 误读；
+    # 3) 用户命令内执行 `exit 0` / `exit N` 仅退出内层子进程，绝不跳过外层写 `.rc`；
+    # 4) 命令与闭合花括号分置独立行，行尾 `# gpus=0 cpus=2` 资源提示不会注释掉 `}`；
+    # 5) 外层命令行显式带 `labmon-job:<name>` 供 alive_job / 重启接管识别，finally 中自删临时脚本；
+    # 6) 外层与内层统一关闭进度流并设无 BOM UTF-8 输出编码，避免日志开头被 `#< CLIXML` 刷屏及中文 GBK 乱码。
     ps_utf8_head = (
         "$ProgressPreference = 'SilentlyContinue'\n"
         "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
@@ -1013,21 +1027,50 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
         "  $__lec = $LASTEXITCODE\n"
         "  if ($null -ne $__lec -and $__lec -ne 0) { exit [int]$__lec }\n"
         "  exit 1\n"
-        "}"
+        "}\n"
     ) % cmd
-    enc = base64.b64encode(inner_ps.encode("utf-16-le")).decode("ascii")
-    ps_script = (
+    rc_dir = os.path.dirname(str(rcf or ""))
+    script_dir = rc_dir if rc_dir and os.path.isdir(rc_dir) else tempfile.gettempdir()
+    tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", safe_name)[:48] or "job"
+    tok = os.urandom(8).hex()
+    inner_ps1 = os.path.join(script_dir, ".labmon-ps-%s-%s.inner.ps1" % (tag, tok))
+    outer_ps1 = os.path.join(script_dir, ".labmon-ps-%s-%s.outer.ps1" % (tag, tok))
+    outer_ps = (
         "# labmon-job:%s\n"
         "%s"
         "$__exe = %s\n"
-        "& $__exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand '%s'\n"
-        "$__ok = $?\n"
-        "$__lec = $LASTEXITCODE\n"
-        "$__rc = if ($null -ne $__lec) { [int]$__lec } elseif ($__ok) { 0 } else { 1 }\n"
-        "[System.IO.File]::WriteAllText(%s, \"$__rc`n\")\n"
-        "exit $__rc"
-    ) % (safe_name, ps_utf8_head, exe_ps, enc, rc_ps)
-    return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-Command", ps_script], job_env, False
+        "$__inner = %s\n"
+        "$__outer = %s\n"
+        "$__rc = 1\n"
+        "try {\n"
+        "  & $__exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -File $__inner\n"
+        "  $__ok = $?\n"
+        "  $__lec = $LASTEXITCODE\n"
+        "  $__rc = if ($null -ne $__lec) { [int]$__lec } elseif ($__ok) { 0 } else { 1 }\n"
+        "  [System.IO.File]::WriteAllText(%s, \"$__rc`n\")\n"
+        "} finally {\n"
+        "  Remove-Item -LiteralPath $__inner, $__outer -Force -ErrorAction SilentlyContinue\n"
+        "}\n"
+        "exit $__rc\n"
+    ) % (safe_name, ps_utf8_head, exe_ps, _ps_single_quote(inner_ps1), _ps_single_quote(outer_ps1), rc_ps)
+    written = []
+    try:
+        with open(inner_ps1, "w", encoding="utf-8-sig", newline="\n") as f:
+            f.write(inner_ps)
+        written.append(inner_ps1)
+        with open(outer_ps1, "w", encoding="utf-8-sig", newline="\n") as f:
+            f.write(outer_ps)
+        written.append(outer_ps1)
+    except BaseException:
+        cleanup_job_files(written)
+        raise
+    if cleanup is not None:
+        cleanup.extend(written)
+    args = [
+        exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-OutputFormat", "Text", "-File", outer_ps1, "labmon-job:" + safe_name,
+    ]
+    return args, job_env, False
 
 
 # ---------- Windows 重解析点判定与安全写停止请求文件 ----------

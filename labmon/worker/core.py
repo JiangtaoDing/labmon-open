@@ -554,11 +554,55 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         picked.sort()
         return picked, (start + k) % n
 
+    def fail_unstarted(self, q, job, why, *, now=None):
+        """未开跑任务的失败收尾唯一实现（供 start 启动异常与 deps.gang_doomed / gang_commit 共用）：
+        写 .failed、qlog、failed 事件、0 分钟用量行（rc 为 null），成组任务同步写 gang_end("fail")。"""
+        st, name = q["state"], job["name"]
+        state_ok = os.path.isdir(st)
+        if state_ok:
+            try:
+                open(os.path.join(st, name + ".failed"), "w").close()
+            except OSError:
+                pass
+            self.qlog(q, "失败 %s（%s）" % (name, why))
+        self.event("failed", "失败 %s（%s）" % (name, why), name=name, project=q["project"])
+        j = dict(job, kind="queue", q=q, project=q["project"],
+                 t0=_C.time.time() if now is None else now,
+                 gpus=[], use={}, est=None, excl=None, wait=job.get("wait"), void=None)
+        if job.get("gang"):
+            self.gang_end(j, "fail")
+        with _C.flock(self.p.usage):
+            _C.append_jsonl(self.p.usage, self.usage_rec(j, None, None, False))
+
+    def _fail_start(self, q, job, err, *, log_written=False):
+        """单条任务启动阶段（写临时脚本 / 打开日志 / Popen）遇 OSError 时的隔离收尾（#508）：
+        不留僵尸 current、不进 running，补写任务日志后复用 fail_unstarted 记失败，
+        让 worker 进程继续存活并调度同机其他正常任务。"""
+        lg, name = q["logs"], job["name"]
+        if not log_written:
+            try:
+                os.makedirs(lg, exist_ok=True)
+                with open(os.path.join(lg, name + ".log"), "a", encoding="utf-8") as out:
+                    out.write("===== %s labmon 启动失败：%s =====\n" % (_C.now_str(), err))
+            except OSError:
+                pass
+        try:
+            rel_lg = os.path.relpath(lg, q["root"])
+            lg_disp = lg if rel_lg.startswith("..") else rel_lg
+        except ValueError:
+            lg_disp = lg
+        log = "见 %s/%s.log" % (lg_disp.rstrip("/\\"), name)
+        why = "启动失败：%s，%s" % (err, log)
+        self.wlog("启动 %s 失败（已记 .failed）：%s" % (name, err))
+        self.fail_unstarted(q, job, why)
+        return None
+
     def start(self, q, job, gpus):
         """开跑清单里的一个任务；返回 None。开跑前再核一次归属：这一轮收请求之后登记被 worker add 搬到别的主机或被移除（#95），
         或别的主机已放了这条清单（current 已在，#88），这次不放，返回 (等待原因, False)，下一轮按新的登记与 current 重来。
         核归属、起进程、写 current 在登记归属的锁里（reg_lock，与 worker add 同一把）。"""
         st, lg = q["state"], q["logs"]
+        tmp_scripts = []
         with _Q.reg_lock():                          # 核归属到写下 current 一气做完：搬登记（worker add）插不进来（Codex 审查 #120）
             if q.get("file") and not os.path.exists(q["file"]):
                 return "这条清单的登记刚搬到别的主机或被移除，这次不放", False
@@ -579,10 +623,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             _M.cpu_env(env, self.cpus_for(job))     # 给它记账的核数：项目拿它设线程数、DataLoader 进程数（nproc 是宿主机的）；没设的 BLAS/OpenMP 线程数缺省同它
             # 命令放子 shell 里跑：清单行里的 exit 不会跳过写退出码。借来的主机上先调高自己的 oom_score_adj（子进程继承）
             nice_inc = _S.cpu_only_nice(job["ngpu"], self.info.get("gpus") or (), _C.is_hold(job["name"]))
-            args, job_env, use_nice_cmd = _OS.build_job_command(
-                job["name"], job["cmd"], q["env"], rcf,
-                env=env, guest_adj=_C.GUEST_ADJ if self.guest() else None, nice_inc=nice_inc,
-            )
+            try:
+                args, job_env, use_nice_cmd = _OS.build_job_command(
+                    job["name"], job["cmd"], q["env"], rcf,
+                    env=env, guest_adj=_C.GUEST_ADJ if self.guest() else None, nice_inc=nice_inc,
+                    cleanup=tmp_scripts,
+                )
+            except OSError as e:
+                _OS.cleanup_job_files(tmp_scripts)
+                return self._fail_start(q, job, e)
             aff_cores, aff_next = self._pick_cpu_affinity(job)
             preexec = None
             if aff_cores:
@@ -607,36 +656,52 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             use_suspended = bool(wj is not None and wj.handle)
             popen_kw = _OS.job_popen_kwargs(preexec=preexec, nice_inc=nice_inc, suspended=use_suspended)
             # 与 clean_local 共用 scratch_lock：建单格临时目录、起进程并写 active_scratch 原子互斥，防止 clean 扫描到删除窗口误删新起任务
+            start_err, log_written = None, False
             with _C.flock(self.p.scratch_lock):
-                for d in (sd, cd):
-                    os.makedirs(d, exist_ok=True)
                 try:
+                    for d in (sd, cd):
+                        os.makedirs(d, exist_ok=True)
                     with open(os.path.join(lg, job["name"] + ".log"), "a", encoding="utf-8") as out:
                         g_lbl = ",".join("%d (MPS)" % c["i"] if c.get("backend") == "mps" else str(c["i"]) for c in gpus) or "无"
                         out.write("===== %s labmon 开始（GPU %s）=====\n" % (_C.now_str(), g_lbl))   # 分隔行，见 START_RE
                         out.flush()
-                        pr = subprocess.Popen(args,
-                                              cwd=q["root"], env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                              **popen_kw)
+                        try:
+                            pr = subprocess.Popen(args,
+                                                  cwd=q["root"], env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                                  **popen_kw)
+                        except OSError as e:
+                            out.write("===== %s labmon 启动失败：%s =====\n" % (_C.now_str(), e))
+                            out.flush()
+                            start_err, log_written = e, True
+                except OSError as e:
+                    start_err = e
                 except BaseException:
                     if wj is not None:
                         wj.close()
+                    _OS.cleanup_job_files(tmp_scripts)
                     raise
-                if _OS.is_windows():
-                    self._procs[pr.pid] = pr
+                if start_err is not None:
                     if wj is not None:
-                        try:
-                            if wj.assign(proc_handle=getattr(pr, "_handle", None), pid=pr.pid):
-                                self._win_jobs[pr.pid] = wj
-                            else:
+                        wj.close()
+                    _OS.cleanup_job_files(tmp_scripts)
+                else:
+                    if _OS.is_windows():
+                        self._procs[pr.pid] = pr
+                        if wj is not None:
+                            try:
+                                if wj.assign(proc_handle=getattr(pr, "_handle", None), pid=pr.pid):
+                                    self._win_jobs[pr.pid] = wj
+                                else:
+                                    wj.close()
+                            except OSError as e:
+                                self.wlog("绑定 Windows Job Object 失败（PID %d，将退回进程树终止）：%s" % (pr.pid, e))
                                 wj.close()
-                        except OSError as e:
-                            self.wlog("绑定 Windows Job Object 失败（PID %d，将退回进程树终止）：%s" % (pr.pid, e))
-                            wj.close()
-                        finally:
-                            if use_suspended:
-                                _OS.resume_process_threads(pr.pid)
-                self._note_scratch(q["project"], job["name"], pr.pid)
+                            finally:
+                                if use_suspended:
+                                    _OS.resume_process_threads(pr.pid)
+                    self._note_scratch(q["project"], job["name"], pr.pid)
+            if start_err is not None:
+                return self._fail_start(q, job, start_err, log_written=log_written)
             if not _OS.is_windows() and nice_inc and not use_nice_cmd:
                 try:
                     cur_nice = os.getpriority(os.PRIO_PROCESS, pr.pid)
@@ -653,7 +718,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.qlog(q, "开始 %s" % job["name"] + ("（%s）" % "；".join(notes) if notes else ""))
         k = _Q.run_key(q, job["name"])
         self.running[k] = dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, q=q, gpus=[c["uuid"] for c in gpus], use={},
-                                      project=q["project"], stop=q["stop"], oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")))
+                                      project=q["project"], stop=q["stop"], oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")),
+                                      tmp_scripts=list(tmp_scripts))
         if aff_cores:
             self.cpu_aff[k] = aff_cores
             self._aff_cursor = aff_next
@@ -772,6 +838,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if wj is not None:
             wj.close()
         self._procs.pop(j.get("pid"), None)
+        _OS.cleanup_job_files(j.get("tmp_scripts"))
         name, rc, oom, sq, requeue, failed = j["name"], None, None, None, False, False
         now = _C.time.time()
         mins = round(max(0.0, now - j["t0"] - _M.job_sus(j, now)) / 60, 1)

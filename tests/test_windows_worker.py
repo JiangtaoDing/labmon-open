@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import ast
-import base64
 import contextlib
 import ctypes
 import json
@@ -538,11 +537,14 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ef = Path(td) / "q.env"
             ef.write_text("OMP_NUM_THREADS=8\nCUSTOM_X=42\n", encoding="utf-8")
-            rcf = r"C:\work\proj\state\j'1.rc"
+            st_dir = Path(td) / "state"
+            st_dir.mkdir()
+            rcf = str(st_dir / "j'1.rc")
+            cleanup = []
             with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "powershell"}, clear=False):
                 argv, env, use_nice = OS.build_job_command(
                     "j1", "python train.py --lr 1e-3; exit 0   # gpus=0 cpus=2", str(ef), rcf,
-                    env={"OMP_NUM_THREADS": "2"}, nice_inc=10,
+                    env={"OMP_NUM_THREADS": "2"}, nice_inc=10, cleanup=cleanup,
                 )
             self.assertFalse(use_nice)
             self.assertEqual(env["OMP_NUM_THREADS"], "8")   # .env 覆盖默认线程数
@@ -550,17 +552,30 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertIn("-NoProfile", argv)
             self.assertIn("-OutputFormat", argv)
             self.assertEqual(argv[argv.index("-OutputFormat") + 1], "Text")
-            self.assertIn("-Command", argv)
-            script = argv[-1]
+            self.assertIn("-File", argv)
+            self.assertNotIn("-EncodedCommand", argv)
+            self.assertNotIn("-Command", argv)
+            self.assertEqual(argv[-1], "labmon-job:j1")
+            outer_ps1 = argv[argv.index("-File") + 1]
+            self.assertEqual(len(cleanup), 2)
+            inner_ps1 = [p for p in cleanup if p != outer_ps1][0]
+            self.assertEqual(Path(outer_ps1).parent, st_dir)
+            self.assertEqual(Path(inner_ps1).parent, st_dir)
+            # 两个临时 .ps1 均以 UTF-8 with BOM 落盘，防止 PowerShell 5.1 按 GBK 误读中文
+            self.assertTrue(Path(outer_ps1).read_bytes().startswith(b"\xef\xbb\xbf"))
+            self.assertTrue(Path(inner_ps1).read_bytes().startswith(b"\xef\xbb\xbf"))
+            script = Path(outer_ps1).read_text(encoding="utf-8-sig")
+            inner = Path(inner_ps1).read_text(encoding="utf-8-sig")
             self.assertIn("# labmon-job:j1", script)
             self.assertIn("$ProgressPreference = 'SilentlyContinue'", script)
             self.assertIn("[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false", script)
             self.assertIn("$OutputEncoding = [Console]::OutputEncoding", script)
-            self.assertIn("-OutputFormat Text -EncodedCommand", script)
-            # 外层以独立子 PowerShell（-EncodedCommand）执行用户命令，确保 `exit 0` 不跳过写 .rc
-            m_enc = re.search(r"-EncodedCommand '([A-Za-z0-9+/=]+)'", script)
-            self.assertIsNotNone(m_enc)
-            inner = base64.b64decode(m_enc.group(1)).decode("utf-16-le")
+            self.assertIn("-OutputFormat Text -File $__inner", script)
+            self.assertNotIn("-EncodedCommand", script)
+            self.assertIn("Remove-Item -LiteralPath $__inner, $__outer -Force -ErrorAction SilentlyContinue", script)
+            self.assertIn("j''1.rc'", script)
+            self.assertIn("WriteAllText", script)
+            self.assertIn("  $__ok = $?\n  $__lec = $LASTEXITCODE\n", script)
             self.assertIn("$ProgressPreference = 'SilentlyContinue'", inner)
             self.assertIn("[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false", inner)
             self.assertIn("$OutputEncoding = [Console]::OutputEncoding", inner)
@@ -568,9 +583,10 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertIn("& {\npython train.py --lr 1e-3; exit 0   # gpus=0 cpus=2\n  }", inner)
             # 在求值任何条件前先保存 $?，确保失败的 cmdlet 不会丢失非终止错误状态
             self.assertIn("  }\n  $__ok = $?\n  $__lec = $LASTEXITCODE\n", inner)
-            self.assertIn("'C:\\work\\proj\\state\\j''1.rc'", script)
-            self.assertIn("WriteAllText", script)
-            self.assertIn("$__ok = $?\n$__lec = $LASTEXITCODE\n", script)
+            # cleanup_job_files 可安全删除临时脚本
+            OS.cleanup_job_files(cleanup)
+            self.assertFalse(os.path.exists(outer_ps1))
+            self.assertFalse(os.path.exists(inner_ps1))
 
             # cmd 模式：不用 rem 吞掉整行 `&`，剥离行尾 `#` 提示并经独立子 cmd.exe（LABMON_CMD）隔离 exit /b 0
             with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "cmd"}, clear=False):
@@ -584,6 +600,27 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertEqual(env_cmd["LABMON_CMD"], "python train.py & exit /b 0")
             self.assertNotIn("# gpus=0", env_cmd["LABMON_CMD"])
             self.assertIn("!ERRORLEVEL!", argv_cmd[-1])
+
+    def test_build_job_command_long_powershell_avoids_winerror_206(self):
+        """Windows PowerShell 超长命令（>25 KB，含中文与行尾注释）改走临时 .ps1 后 argv 长度远小于 32,767。"""
+        with tempfile.TemporaryDirectory() as td:
+            st_dir = Path(td) / "state"
+            st_dir.mkdir()
+            rcf = str(st_dir / "long_cn_job.rc")
+            long_arg = "中文参数_" + ("a1b2c3d4" * 3300)   # >26 KB
+            cmd = f'python train.py --payload "{long_arg}"   # gpus=0 cpus=2'
+            self.assertGreater(len(cmd), 25000)
+            cleanup = []
+            with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "powershell"}, clear=False):
+                argv, _, _ = OS.build_job_command("long_cn_job", cmd, "", rcf, env={}, cleanup=cleanup)
+            cmdline_len = sum(len(x) + 1 for x in argv)
+            self.assertLess(cmdline_len, 2048)
+            self.assertIn("labmon-job:long_cn_job", argv)
+            self.assertEqual(len(cleanup), 2)
+            inner_ps1 = [p for p in cleanup if p.endswith(".inner.ps1")][0]
+            self.assertTrue(Path(inner_ps1).read_bytes().startswith(b"\xef\xbb\xbf"))
+            self.assertIn(cmd, Path(inner_ps1).read_text(encoding="utf-8-sig"))
+            OS.cleanup_job_files(cleanup)
 
     def test_write_queue_stop_windows_and_reparse_guard(self):
         k32 = _FakeKernel32()
@@ -723,7 +760,8 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             self.assertTrue(kw["creationflags"] & OS.BELOW_NORMAL_PRIORITY_CLASS)
             self.assertEqual(order, ["popen", "assign", ("resume", 4567)])
             self.assertEqual(kw["env"]["FOO"], "bar")
-            self.assertIn("# labmon-job:cpu1", argv[-1])
+            self.assertIn("labmon-job:cpu1", argv)
+            self.assertIn("-File", argv)
             self.assertIn(4567, w._win_jobs)
             jh = w._win_jobs[4567].handle
             self.assertEqual(k32.job_flags[jh], OS.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
@@ -735,6 +773,127 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             self.assertEqual(k32.job_flags[jh], 0)
             self.assertIn(jh, k32.closed)
             self.assertEqual(k32.terminated_jobs, [])
+
+    def test_start_isolates_popen_oserror_and_continues_queue(self):
+        """单条任务在 Popen 阶段抛 OSError（如 WinError 206）时记 .failed、清理临时脚本与 WinJob，不拖垮 worker 且继续放行下一条。"""
+        k32 = _FakeKernel32()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "powershell",
+                                             "LABMON_HOME": td, "LABMON_LOCAL": os.path.join(td, "loc"),
+                                             "LABMON_NO_WIN": "1"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(W.common, "HOME", td), \
+                mock.patch.object(W.common, "LOCAL", os.path.join(td, "loc")):
+            root = Path(td) / "proj"
+            st = root / "state"
+            lg = root / "logs"
+            st.mkdir(parents=True)
+            lg.mkdir(parents=True)
+            ef = root / "q.env"
+            ef.write_text("", encoding="utf-8")
+            w = W.Worker("winbox")
+            os.makedirs(w.p.dir, exist_ok=True)
+            w.info = {"gpus": [], "cpus": 8, "mem": {"limit": 16.0, "used": 2.0, "anon": 2.0}}
+            q = {"key": "k1", "root": str(root), "jobs": "jobs.txt", "state": str(st), "logs": str(lg),
+                 "env": str(ef), "project": "demo", "stop": "term"}
+            job_bad = {"name": "bad1", "cmd": "python bad.py", "ngpu": 0, "excl": None, "cpus": 1, "est": {"cpus": 1}}
+            job_ok = {"name": "ok2", "cmd": "python ok.py", "ngpu": 0, "excl": None, "cpus": 1, "est": {"cpus": 1}}
+
+            calls = []
+
+            def fake_popen(argv, **kw):
+                calls.append(argv)
+                if len(calls) == 1:
+                    raise FileNotFoundError(206, "文件名或扩展名太长")
+                pr = mock.Mock()
+                pr.pid = 5678
+                pr._handle = 8765
+                return pr
+
+            k32.alive_pids.add(5678)
+            with mock.patch.object(OS, "resume_process_threads", return_value=1), \
+                 mock.patch.object(W.core.subprocess, "Popen", side_effect=fake_popen):
+                ret1 = w.start(q, job_bad, [])
+                # 第一条失败被隔离：返回 None，写 .failed、任务日志、events、usage，不留 current/running/WinJob/临时脚本
+                self.assertIsNone(ret1)
+                self.assertTrue((st / "bad1.failed").exists())
+                self.assertFalse((st / "current").exists())
+                self.assertEqual(w.running, {})
+                self.assertEqual(w._win_jobs, {})
+                self.assertEqual(len(k32.closed), 1)
+                self.assertEqual(list(st.glob(".labmon-ps-*.ps1")), [])
+                log_txt = (lg / "bad1.log").read_text(encoding="utf-8")
+                self.assertIn("labmon 启动失败", log_txt)
+                self.assertIn("文件名或扩展名太长", log_txt)
+                ev_rows = [json.loads(l) for l in Path(w.p.events).read_text(encoding="utf-8").splitlines() if l.strip()]
+                self.assertTrue(any(e.get("kind") == "failed" and e.get("name") == "bad1" for e in ev_rows))
+                usage_rows = [json.loads(l) for l in Path(w.p.usage).read_text(encoding="utf-8").splitlines() if l.strip()]
+                self.assertTrue(any(u.get("name") == "bad1" and u.get("rc") is None for u in usage_rows))
+
+                # worker 仍存活，继续正常放行下一条任务
+                ret2 = w.start(q, job_ok, [])
+                self.assertIsNone(ret2)
+                self.assertIn("k1", w.running)
+                self.assertEqual(w.running["k1"]["name"], "ok2")
+                self.assertIn("ok2 5678 ", (st / "current").read_text(encoding="utf-8"))
+                self.assertIn(5678, w._win_jobs)
+                # 正常启动后临时 .ps1 存在，若被强杀/中止未跑到 PS finally，finish() 必须兜底清理
+                self.assertEqual(len(list(st.glob(".labmon-ps-*.ps1"))), 2)
+                w.finish("k1")
+                self.assertEqual(list(st.glob(".labmon-ps-*.ps1")), [])
+                self.assertEqual(w._win_jobs, {})
+
+    def test_gang_commit_stops_remaining_members_when_first_start_fails(self):
+        """同机双成员成组任务首成员 Popen 抛 OSError 时，阻断次成员放行并复用 fail_unstarted 双双记 .failed。"""
+        k32 = _FakeKernel32()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "powershell",
+                                             "LABMON_HOME": td, "LABMON_LOCAL": os.path.join(td, "loc"),
+                                             "LABMON_NO_WIN": "1"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(W.common, "HOME", td), \
+                mock.patch.object(W.common, "LOCAL", os.path.join(td, "loc")):
+            root = Path(td) / "proj"
+            q1_st, q1_lg = root / "st1", root / "lg1"
+            q2_st, q2_lg = root / "st2", root / "lg2"
+            for d in (q1_st, q1_lg, q2_st, q2_lg):
+                d.mkdir(parents=True)
+            ef = root / "q.env"
+            ef.write_text("", encoding="utf-8")
+            w = W.Worker("winbox")
+            os.makedirs(w.p.dir, exist_ok=True)
+            w.info = {"gpus": [], "cpus": 8, "mem": {"limit": 16.0, "used": 2.0, "anon": 2.0}}
+            q1 = {"key": "k1", "root": str(root), "jobs": "q1.txt", "state": str(q1_st), "logs": str(q1_lg),
+                  "env": str(ef), "project": "demo", "stop": "term"}
+            q2 = {"key": "k2", "root": str(root), "jobs": "q2.txt", "state": str(q2_st), "logs": str(q2_lg),
+                  "env": str(ef), "project": "demo", "stop": "term"}
+            r1 = {"key": "k1", "kind": "queue", "q": q1, "project": "demo", "name": "m1", "cmd": "python m1.py",
+                  "ngpu": 0, "excl": None, "cpus": 1, "est": {"cpus": 1}, "gang": "g1", "gn": 2}
+            r2 = {"key": "k2", "kind": "queue", "q": q2, "project": "demo", "name": "m2", "cmd": "python m2.py",
+                  "ngpu": 0, "excl": None, "cpus": 1, "est": {"cpus": 1}, "gang": "g1", "gn": 2}
+            w.gctx = {("demo", "g1"): {"now": True, "mem": {("demo", "m1"): {"host": None, "n": 2},
+                                                            ("demo", "m2"): {"host": None, "n": 2}}}}
+            w.gang_hold = {"k1": {"name": "m1", "cards": []}, "k2": {"name": "m2", "cards": []}}
+            waiting = [{"key": "k1", "name": "m1"}, {"key": "k2", "name": "m2"}]
+            popen_calls = []
+
+            def fail_popen(argv, **kw):
+                popen_calls.append(argv)
+                raise FileNotFoundError(206, "文件名或扩展名太长")
+
+            with mock.patch.object(W.core.subprocess, "Popen", side_effect=fail_popen):
+                w.gang_commit([r1, r2], waiting, 1000.0)
+
+            self.assertEqual(len(popen_calls), 1)   # 首成员启动失败后绝不再拉起次成员
+            self.assertEqual(w.running, {})
+            self.assertEqual(w.gang_hold, {})
+            self.assertEqual(waiting, [])
+            self.assertTrue((q1_st / "m1.failed").exists())
+            self.assertTrue((q2_st / "m2.failed").exists())
+            self.assertFalse((q1_st / "current").exists())
+            self.assertFalse((q2_st / "current").exists())
+            self.assertEqual(list(q1_st.glob(".labmon-ps-*.ps1")), [])
+            self.assertEqual(list(q2_st.glob(".labmon-ps-*.ps1")), [])
 
     def test_win_probe_gate_isolation(self):
         """假 PROC 目录且未设 LABMON_WIN_PROBE 时绝不误触宿主 Win32 采集；LABMON_NO_WIN=1 强制关闭。"""
