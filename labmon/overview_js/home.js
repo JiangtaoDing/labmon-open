@@ -132,7 +132,7 @@ function home() {
   const na = al.length + fal.length + pal.length;
   const selfView = LIVE && ME && !ME.admin, fLbl = selfView ? (D.fleet ? "我的服务器" : "共享盘") : "组内", fHref = selfView && !D.fleet ? "#/fleet/disk" : "#/fleet";
   let s = intro + `<div class="kpis k5">
-    <div class="kpi"><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
+    <div class="kpi"><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
     <div class="kpi"><div class="k">显存</div><div class="v">${pct(gUsed, gTot) ?? "—"}<small>%</small></div><div class="s">${mb2g(gUsed)} / ${mb2g(gTot)} GiB，${gu.length} 张卡${U.v != null ? `，<span ${tip(U.tip)}>${U.span}利用率 ${U.big}</span>` : ""}</div></div>
     <div class="kpi"><div class="k">最早到期的租期</div><div class="v">${lease ? leaseHtml(lease.lease_end) : "—"}</div><div class="s">${lease ? `${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期` : "没有登记租期"}</div></div>
     <div class="kpi"><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
@@ -386,13 +386,13 @@ function drawTimeline() {
         idleCount++;
         if (hideIdle) { hiddenIdle++; continue; }
       }
-      xs.forEach(x => { if (x.t1 > t0 && x.t0 < t1) used.add(x.p); });
+      xs.forEach(x => { if (x.t1 > t0 && x.t0 < t1) used.add(x.other || !x.p ? "__other__" : x.p); });
       const lay = tlRowLayout(tlPack(xs), OCC_CARD_LAY);
       rows.push({key, h: lay.h, gap: 0, sep: sep && first, draw: (y, hh, c) => cardRow(h, g, xs, lay, y, hh, c)});
       first = false;
     }
     if (cpu.length) {
-      cpu.forEach(x => { if (x.t1 > t0 && x.t0 < t1) used.add(x.p); });
+      cpu.forEach(x => { if (x.t1 > t0 && x.t0 < t1) used.add(x.other || !x.p ? "__other__" : x.p); });
       const lay = tlRowLayout(tlPack(cpu), OCC_CARD_LAY);
       rows.push({key: `cpu:${h.id}`, h: lay.h, gap: 0, sep: sep && first, draw: (y, hh, c) => cardRow(h, null, cpu, lay, y, hh, c)});
     }
@@ -410,10 +410,13 @@ function drawTimeline() {
   const marks = [...new Map(D.projects.flatMap(p => p.markers || []).map(m => [m.label + m.ts, m])).values()];
   const more = !rows.length && hiddenIdle
     ? `<div class="empty">当前时间段共 ${hiddenIdle} 张空闲卡已隐藏，<button type="button" class="lnk" data-tlidle>点此展开</button></div>` : "";
-  tlShow(box, rows, {markers: marks, sepGap: 5, more, items: () => [...occItems(color([...used][0])),
+  const firstProj = [...used].find(p => p !== "__other__");
+  tlShow(box, rows, {markers: marks, sepGap: 5, more, items: () => [...occItems(firstProj ? color(firstProj) : "var(--faint)"),
     ["lease", "租期到期", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-dasharray="3 2" stroke-width="1.5"/>`, 12)]]});
   const lg = document.getElementById("tllegend");
-  if (lg) lg.innerHTML = [...used].map(p => projName(p, {always: true})).join(" &nbsp;");     // 只列这段时间图上有的
+  if (lg) lg.innerHTML = [...used].map(p => p === "__other__"
+    ? `<span class="nw"><span class="dot" style="background:var(--faint)"></span> 他人占用</span>`
+    : projName(p, {always: true})).join(" &nbsp;");     // 只列这段时间图上有的
 }
 function cardRow(h, g, xs, lay, y, hh, c) {
   const info = h.status?.info, q = info?.cpu_quota || info?.nproc;
@@ -422,8 +425,9 @@ function cardRow(h, g, xs, lay, y, hh, c) {
   const lab = (TLH.showHost ? hostShort(h) + " " : "") + (g ? "卡 " + g.i : "CPU");
   let s = `<text x="0" y="${y + hh / 2 + 3.5}" style="font-size:10.5px" ${tip(rowTip)}>${esc(fit(lab, c.L - 6))}</text>`;
   s += `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
-  s += occBars(xs, y, hh, c, {layout: lay, color, label: x => x.n,
-    text: x => `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n}\n${occState(x)} · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
+  s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)", label: x => x.other || !x.p ? "他人占用" : x.n,
+    text: x => (x.other || !x.p ? "他人占用" : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n}`)
+      + `\n${occState(x)} · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
       + (x.after ? `\n等 ${afterText(x.after)} 跑完才轮到` : "")});
   if (h.lease_end >= c.t0 && h.lease_end <= c.t1) {
     c.seen.add("lease");
@@ -446,8 +450,13 @@ const jobKey = j => [j.h?.id, j.root, j.queue, j.name].join("|");
 
 function etaOf(j) {
   // 先用项目看板按日志算的进度；没有就用 worker 推演里这条在跑的（plan 的 run 条）；再按 worker 给这条清单行的预计时长（状态 queues[].dur，
-  // 同类历史、实际/估时比值，#140）；都没有才按清单估时
+  // 同类历史、实际/估时比值，#140）；都没有才按清单估时；匿名他人任务仅看 t1 / est_min
   const p = j.prog || {}, t0 = j.t0, at = (ts, src) => ({ts, rem: ts - D.generated, src});
+  if (isOtherJob(j)) {
+    if (j.t1) return at(j.t1, "预计结束");
+    if (j.est_min && t0) return at(t0 + j.est_min * 60, "清单估时");
+    return null;
+  }
   if (p.eta_ts) return at(p.eta_ts, p.eta_source || "项目看板");
   const r = planLanes(j.h || {}).flatMap(l => l.jobs).find(x => x.run && x.name === j.name);
   if (r?.t1) return at(r.t1, "worker 推演");
@@ -463,17 +472,21 @@ function jobsTable(rows, showHost) {
   return `<div class="scroll"><table class="jobtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>进度</th><th>预计结束</th><th class="r">已运行</th><th>GPU</th>
     <th class="r">显存 GiB</th><th class="r">内存 GiB</th><th class="r">核</th></tr>` + rows.map(j => {
     const h = j.h, idx = Object.fromEntries((h?.status?.info?.gpus || []).map(g => [g.uuid, g.i]));
-    const u = j.use || {}, t0 = j.t0, wg = u.with_gpu || [], key = jobKey(j), open = OPEN.has(key);
+    const u = j.use || {}, t0 = j.t0, wg = u.with_gpu || [], anon = isOtherJob(j);
+    const key = anon ? "" : jobKey(j), open = !anon && OPEN.has(key);
     const ex = j.excl ? (wg.length ? `<span class="badge b-bad" ${tip("独占任务运行期间同卡出现过：" + wg.join("、"))}>独占被打扰</span>`
                                    : `<span class="badge b-ok">独占${j.excl === "host" ? "整机" : "卡"}</span>`) : "";
-    const old = j.kind === "ephemeral" ? ""
+    const old = anon ? ""
+      : j.kind === "ephemeral" ? ""
       : j.src !== "worker" ? `<span class="badge b-mute" ${tip("旧 gpu_queue.sh 在跑：只统计用量，不归 worker 管")}>旧队列</span>`
       : j.kind === "slot" ? `<span class="badge b-mute" ${tip("项目自己的监督进程申请的单元（labmon_worker.py slot）")}>单元</span>` : "";
-    const pr = j.prog?.progress, e = etaOf(j);
-    const prog = pr ? `<div class="prog">${segBar([{w: pr[1] ? 100 * pr[0] / pr[1] : 0, bg: color(j.project)}], {cls: "bar"})}<span class="sm num nw">${pr[0]}/${pr[1]}</span></div>`
-      : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: color(j.project), cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw">估</span></div>` : `<span class="mut">—</span>`;
+    const pr = anon ? null : j.prog?.progress, e = etaOf(j), barBg = anon ? "var(--faint)" : color(j.project);
+    const prog = pr ? `<div class="prog">${segBar([{w: pr[1] ? 100 * pr[0] / pr[1] : 0, bg: barBg}], {cls: "bar"})}<span class="sm num nw">${pr[0]}/${pr[1]}</span></div>`
+      : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: barBg, cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw">估</span></div>` : `<span class="mut">—</span>`;
     const eta = e ? `<span class="nw" ${tip("依据：" + e.src)}>${e.rem < 0 ? `<span style="color:var(--warn)">超时 ${dur(-e.rem)}</span>` : `剩 ${dur(e.rem)} · ${tsHM(e.ts)}`}</span>` : `<span class="mut">—</span>`;
-    let tr = `<tr class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}"><td>${projCell(j)}</td><td><span class="nw">${esc(j.name)}</span> ${old}${ex}</td>
+    const nameHtml = anon ? `<span class="nw mut">他人占用</span>` : `<span class="nw">${esc(j.name)}</span>`;
+    const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}"`;
+    let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameHtml} ${old}${ex}</td>
       ${showHost ? `<td class="nw"><a href="#/host/${encodeURIComponent(h.id)}">${esc(hostShort(h))}</a></td>` : ""}
       <td>${prog}</td><td class="sm">${eta}</td><td class="r">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm">${(j.gpus || []).map(x => idx[x] ?? "?").join(",") || "—"}</td>
       <td class="r">${mb2g(u.vram)} <span class="mut">/ ${mb2g(u.vram_peak)}</span></td>
@@ -579,7 +592,12 @@ function gpuSegs(h, g) {
       });
     }
   } else {
+    let otherAcctVram = 0;
     for (const j of jobs) {
+      if (isOtherJob(j)) {
+        if ((j.gpus || []).includes(g.uuid) && j.acct?.vram) otherAcctVram += j.acct.vram / Math.max(1, (j.gpus || []).length);
+        continue;
+      }
       const ps = mine.filter(p => p.owner === "job" && p.job === j.name && (!p.project || p.project === j.project)), mb = ps.reduce((a, p) => a + p.mb, 0);
       if (!ps.length && !(j.gpus || []).includes(g.uuid)) continue;
       if (mb > 0) segs.push(seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（PID ${ps.map(p => p.pid).join(",")}，宿主机 ${ps.map(p => p.hpid).join(",")}）`, j.name));
@@ -589,8 +607,16 @@ function gpuSegs(h, g) {
         resvLines.push(`${j.name}：记账还没占上的 ${mb2g(resv)} GiB（按估计值预留：${j.est?.src || ""}）`);
       }
     }
-    for (const p of mine.filter(p => p.owner !== "job")) {
-      const lab = p.owner === "keepalive" ? "GPU 保活" : `labmon 之外的进程 ${p.comm || ""}（宿主机 PID ${p.hpid}）`;
+    const otherJobMb = mine.filter(p => p.owner === "other_job").reduce((a, p) => a + p.mb, 0);
+    if (otherJobMb > 0) segs.push(seg(100 * otherJobMb / g.total, "var(--faint)", `他人占用\n${mb2g(otherJobMb)} GiB`, "他人占用"));
+    const otherResv = otherAcctVram - otherJobMb;
+    if (otherResv > 256) {
+      resvSum += otherResv;
+      resvLines.push(`他人占用：记账还没占上的 ${mb2g(otherResv)} GiB`);
+    }
+    for (const p of mine.filter(p => p.owner !== "job" && p.owner !== "other_job")) {
+      const lab = p.owner === "keepalive" ? "GPU 保活"
+        : p.comm || p.hpid != null ? `labmon 之外的进程 ${p.comm || ""}（宿主机 PID ${p.hpid}）` : "labmon 之外的进程";
       segs.push(seg(100 * p.mb / g.total, p.owner === "keepalive" ? "var(--faint)" : "var(--muted)", `${lab}\n${mb2g(p.mb)} GiB`, p.owner === "keepalive" ? "保活" : p.comm || "", "hatch"));
     }
   }
@@ -622,12 +648,15 @@ function memSegs(h) {
   const segs = [], resvLines = [];
   let resvSum = 0;
   for (const j of jobs) {
-    const r = j.use.ram || 0;
-    if (r > 0) segs.push(seg(100 * r / m.limit, color(j.project), `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${g1(j.use.ram_peak)}，${j.use.nproc} 个进程，按 PSS 计）`, j.name));
+    const r = j.use.ram || 0, anon = isOtherJob(j);
+    if (r > 0) segs.push(seg(100 * r / m.limit, anon ? "var(--faint)" : color(j.project),
+      anon ? `他人占用\n${g1(r)} GiB` : `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${g1(j.use.ram_peak)}，${j.use.nproc} 个进程，按 PSS 计）`,
+      anon ? "他人占用" : j.name));
     const resv = j.acct ? j.acct.ram - r : 0;
     if (resv > 0.2) {
       resvSum += resv;
-      resvLines.push(`${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est ? ramSrc(j.est) : ""}）`);
+      resvLines.push(anon ? `他人占用：记账还没占上的 ${g1(resv)} GiB`
+        : `${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est ? ramSrc(j.est) : ""}）`);
     }
   }
   const anon = m.anon ?? m.used, rest = anon - jobs.reduce((a, j) => a + (j.use.ram || 0), 0);
@@ -714,12 +743,16 @@ function resCard(h) {
     const csegs = [], cpuResvLines = [];
     let cpuResvSum = 0;
     for (const j of js) {
-      const c = j.use?.cores || 0;
-      if (c > 0) csegs.push(seg(100 * c / q, color(j.project), `${j.project} · ${j.name}：${g1(c)} 核${ov[j.project + "|" + j.name] ? `\n超核：给 ${ov[j.project + "|" + j.name].give} 核，1 分钟窗口实测 ${g1(ov[j.project + "|" + j.name].cores)} 核` : ""}`, j.name));
+      const c = j.use?.cores || 0, anon = isOtherJob(j);
+      if (c > 0) csegs.push(seg(100 * c / q, anon ? "var(--faint)" : color(j.project),
+        anon ? `他人占用：${g1(c)} 核`
+          : `${j.project} · ${j.name}：${g1(c)} 核${ov[j.project + "|" + j.name] ? `\n超核：给 ${ov[j.project + "|" + j.name].give} 核，1 分钟窗口实测 ${g1(ov[j.project + "|" + j.name].cores)} 核` : ""}`,
+        anon ? "他人占用" : j.name));
       const resv = (j.acct?.cpu || 0) - c;
       if (resv > 0.05) {
         cpuResvSum += resv;
-        cpuResvLines.push(`${j.name}：记账还没占上的 ${g1(resv)} 核（开跑 3 分钟内按估计值预留：${j.est?.cpu_src || ""}；满 3 分钟后按近 3 分钟窗口核数）`);
+        cpuResvLines.push(anon ? `他人占用：记账还没占上的 ${g1(resv)} 核`
+          : `${j.name}：记账还没占上的 ${g1(resv)} 核（开跑 3 分钟内按估计值预留：${j.est?.cpu_src || ""}；满 3 分钟后按近 3 分钟窗口核数）`);
       }
     }
     const otherCpu = info.cpu_used - js.reduce((a, j) => a + (j.use?.cores || 0), 0);
@@ -786,10 +819,12 @@ function resCard(h) {
   if (dk) s += row("本地盘读写", big([{w: dk.busy ?? 0, bg: "var(--accent)", op: 0.6}]),
     dk.busy == null ? "—" : `忙 ${Math.round(dk.busy)}%${dk.await != null ? `<span class="mut">${g1(dk.await)} ms/次</span>` : ""}`, sp(r => r.busy),
     `${dk.dev}：容器 /tmp 背后的盘，近 1 分钟有读写在做的时间比例与每次平均用时\n容器里看到的是宿主机的计数，同一物理机的几个容器共用这块盘\n只记录，准入不看${psiT("io")}`);
-  const ps = [...new Set([...jobsOf(h).map(j => j.project), ...Object.keys(x?.byP || {}), ...Object.keys(sg.local || {})])];
+  const ps = [...new Set([...jobsOf(h).map(j => j.project).filter(Boolean), ...Object.keys(x?.byP || {}), ...Object.keys(sg.local || {})])];
   const any = k => (st.gpu_procs || []).some(p => p.owner === k);
+  const hasOtherOcc = jobsOf(h).some(isOtherJob) || any("other_job");
   const hasScratch = Object.values(sg.local || {}).some(v => v?.scratch);
   const lg = `<div class="legend">${ps.map(p => `<span><span class="dot" style="background:${color(p)}"></span>${esc(p)}</span>`).join("")}
+    ${hasOtherOcc ? `<span><span class="dot" style="background:var(--faint)"></span>他人占用</span>` : ""}
     <span><span class="mark-dot"></span>竖标：记账位置（含预留）</span>
     ${hasScratch ? `<span><span class="dot" style="background:var(--muted);opacity:.4"></span>淡色：单格临时</span>` : ""}
     ${any("keepalive") ? `<span><span class="dot" style="background:var(--faint)"></span>GPU 保活</span>` : ""}

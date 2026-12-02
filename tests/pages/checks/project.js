@@ -886,4 +886,25 @@ module.exports = function register(ctx) {
     has(tlRemoved, ">srv-removed</text>", "已从 D.hosts 移除但保留历史车道的主机应在时间线中可见");
     has(tlRemoved, "done_job", "历史车道已完成任务应在时间线中可见");
   });
+  t("project", "项目页时间线 othersRow 兼容普通用户脱敏 occ（#442）：无 null/undefined 且显示他人占用", () => {
+    const anonEv = {
+      events: {},
+      occ: {
+        "srv-a": [
+          {p: null, n: "他人占用", lane: null, t0: NOW - 1800, t1: NOW + 900, g: [0], st: "run", other: true},
+          {p: null, n: "他人占用", lane: null, t0: NOW + 900, t1: NOW + 2400, g: [], st: "plan", other: true},
+        ],
+      },
+      colors: {"proj-a": "#378ADD"},
+    };
+    const C = pjCtx(PJ, anonEv);
+    run(C, "drawTimeline()");
+    const tl = el(C, "tlbox").innerHTML;
+    clean(tl, "项目页脱敏 othersRow 时间线");
+    has(tl, "他人占用", "项目页 othersRow 应显示「他人占用」");
+    const tipStr = tips(tl);
+    has(tipStr, "他人占用", "项目页 othersRow 提示应含他人占用");
+    ok(!tipStr.includes("null ·") && !tipStr.includes("null [CPU]") && !tipStr.includes("null 他人占用") && !tipStr.includes("情况：null"), "项目页脱敏 othersRow 提示不得拼出 null：" + tipStr);
+    ok(!tl.includes("null ·") && !tl.includes("null [CPU]") && !tl.includes("null 他人占用"), "项目页脱敏 othersRow 标签不得拼出 null");
+  });
 };

@@ -1632,7 +1632,7 @@ class AuthTest(unittest.TestCase):
                                        for h, o in ov.items()], [{"id": "exp"}], time.time())["projects"][0]["paused"],
                          {"until": None, "hosts": ["a", "b"], "by": {"a": "boss"}})
         seen = U.view(U.Ident("amy", "user", frozenset({"project"}), "token", "k"), {"hosts": [{"id": h, "status": {"overrides": o}} for h, o in ov.items()]})
-        self.assertEqual([o.get("by") for o in seen["hosts"][0]["status"]["overrides"]], ["boss", None])   # 自己项目的照给，别人项目的去掉
+        self.assertEqual([(o.get("target"), o.get("by")) for o in seen["hosts"][0]["status"]["overrides"]], [("exp", "boss")])   # 自己项目的照给，别人项目的彻底过滤（#442）
 
     def test_check_hides_hosts_not_opened_to_user(self):
         """普通用户的 labmon check（#16、#200）：默认打紧凑校验摘要，--probe 才打完整探针规格；
@@ -1778,6 +1778,97 @@ class AuthTest(unittest.TestCase):
                 self.assertCountEqual([(r["okind"], r["act"], r["target"]) for r in rows], [
                     ("pause", "add", "own"), ("pause", "rm", "own"), ("focus", "add", "own"), ("focus", "expire", "own"),
                 ])
+
+    def test_user_events_records_and_hosts_borrow_isolation(self):
+        """#442：验证普通用户经 HTTP 访问 /p/<id>/events.json、/records.json、/api/hosts 时彻底隔离他人项目数据。"""
+        from labmon import api as A
+        amy = make_token("amy", role="user", scopes=("read", "project"))
+        admin = make_token("boss", role="admin", scopes=("admin", "read", "project"))
+        PJ.put_config("own", 'id = "own"\n', owner="amy")
+        PJ.put_config("secret-proj", 'id = "secret-proj"\n', owner="bob")
+        now = time.time()
+        K.hosts_file().write_text(
+            '[[hosts]]\nid = "h-shared"\nssh = "remote-h"\nusers = ["amy", "bob"]\n'
+            f'[hosts.borrow]\nsince = {int(now - 3600)}\nuntil = {int(now + 3600)}\n'
+            'by = "boss"\nholder = "OTHER"\nfor = ["secret-proj"]\naway = true\n'
+        )
+        self.srv.projects["own"] = Project("own")
+        save_json(PJ.out_dir("own") / "snapshot.json", {"hosts": [{"id": "h-shared"}]})
+        save_json(state_dir() / "snapshot.json", {
+            "generated": now,
+            "hosts": [{
+                "id": "h-shared", "worker_up": True,
+                "status": {
+                    "t": now,
+                    "info": {"gpus": [{"i": 0, "uuid": "G0"}]},
+                    "running": [
+                        {"project": "secret-proj", "name": "secret_gpu_job", "gpus": ["G0"], "t0": now - 60, "t1": now + 300},
+                    ],
+                    "plan": {"t": now, "lanes": [
+                        {"project": "secret-proj", "root": "/data/bob/sec", "queue": "jobs/s.txt",
+                         "jobs": [{"name": "secret_cpu_plan", "t0": now + 60, "t1": now + 400, "gpus": [], "after": ["secret-proj/pre_sec"]}]},
+                    ]},
+                },
+            }],
+            "projects": [{"id": "secret-proj", "lanes": [{"host": "h-shared", "root": "/data/bob/sec", "queue": "jobs/s.txt", "label": "秘密车道"}]}],
+            "colors": {"own": "#111111", "secret-proj": "#222222"},
+        })
+        # 1. GET /p/own/events.json：普通用户 occ 脱敏 + colors 仅含本人项目；管理员完整保留
+        st_u, _, bd_u = self.call(self.lan + "/p/own/events.json", tok=amy)
+        self.assertEqual(st_u, 200, bd_u)
+        ev_u = json.loads(bd_u)
+        self.assertEqual(ev_u["colors"], {"own": "#111111"})
+        self.assertEqual(len(ev_u["occ"]["h-shared"]), 2)
+        for item in ev_u["occ"]["h-shared"]:
+            self.assertIsNone(item["p"])
+            self.assertEqual(item["n"], "他人占用")
+            self.assertIsNone(item["lane"])
+            self.assertTrue(item["other"])
+            self.assertNotIn("after", item)
+        for leak in ("secret-proj", "secret_gpu_job", "secret_cpu_plan", "pre_sec", "秘密车道"):
+            self.assertNotIn(leak, bd_u.decode())
+        st_a, _, bd_a = self.call(self.lan + "/p/own/events.json", tok=admin)
+        self.assertEqual(st_a, 200, bd_a)
+        ev_a = json.loads(bd_a)
+        self.assertEqual(ev_a["colors"], {"own": "#111111", "secret-proj": "#222222"})
+        self.assertEqual({x["p"] for x in ev_a["occ"]["h-shared"]}, {"secret-proj"})
+
+        # 2. GET /records.json：共享主机上他人项目事件全部拦截，纯主机事件与本人项目事件放行
+        log_events([
+            {"kind": "host_down", "host": "h-shared", "msg": "h-shared 掉线"},
+            {"kind": "start", "host": "h-shared", "project": "own", "msg": "开始 own_job"},
+            {"kind": "start", "host": "h-shared", "project": "secret-proj", "msg": "开始 secret_start"},
+            {"kind": "done", "host": "h-shared", "project": "secret-proj", "msg": "完成 secret_done"},
+            {"kind": "failed", "host": "h-shared", "project": "secret-proj", "msg": "失败 secret_fail"},
+            {"kind": "kill", "host": "h-shared", "project": "secret-proj", "msg": "终止 secret_kill"},
+            {"kind": "queue_edit", "host": "h-shared", "project": "secret-proj", "msg": "改队列 secret_q"},
+            {"kind": "override", "okind": "pause", "target": "secret-proj", "host": "h-shared", "msg": "暂停 secret-proj"},
+        ], t=now)
+        rc_u, _, rbd_u = self.call(self.lan + "/records.json", tok=amy)
+        self.assertEqual(rc_u, 200, rbd_u)
+        msgs_u = [r["msg"] for r in json.loads(rbd_u)["rows"]]
+        self.assertCountEqual(msgs_u, ["h-shared 掉线", "开始 own_job"])
+        self.assertNotIn("secret", rbd_u.decode())
+        rc_a, _, rbd_a = self.call(self.lan + "/records.json", tok=admin)
+        self.assertEqual(rc_a, 200, rbd_a)
+        self.assertIn("完成 secret_done", [r["msg"] for r in json.loads(rbd_a)["rows"]])
+
+        # 3. GET /api/hosts：普通用户按 SELF_BORROW_KEYS 裁剪 borrow（剔除 for/away/holder），且 borrow_text 不报错
+        hc_u, _, hbd_u = self.call(self.lan + "/api/hosts", tok=amy)
+        self.assertEqual(hc_u, 200, hbd_u)
+        hosts_u = json.loads(hbd_u)["hosts"]
+        self.assertEqual([h["id"] for h in hosts_u], ["h-shared"])
+        bu = hosts_u[0]["borrow"]
+        self.assertTrue(set(bu).issubset(set(U.SELF_BORROW_KEYS)))
+        self.assertNotIn("for", bu)
+        self.assertNotIn("away", bu)
+        self.assertNotIn("secret-proj", hbd_u.decode())
+        self.assertIn("借用主机", A.borrow_text(bu))
+        hc_a, _, hbd_a = self.call(self.lan + "/api/hosts", tok=admin)
+        self.assertEqual(hc_a, 200, hbd_a)
+        ba = json.loads(hbd_a)["hosts"][0]["borrow"]
+        self.assertEqual(ba["for"], ["secret-proj"])
+        self.assertTrue(ba["away"])
 
     def test_standby_precedes_object_permissions(self):
         amy = make_token("amy", role="user", scopes=("project",))

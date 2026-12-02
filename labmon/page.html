@@ -1106,12 +1106,14 @@ function hostRow(host, hb, ev, y, h, c) {
 }
 // 同机别的项目的占用情况（工作台 occupancy：已跑的、在跑的、worker 推演的排队，含 GPU 与纯 CPU 任务，#244），重叠的分道；本项目的车道空着时看这一行就知道资源被谁占着
 function othersRow(host, oc, lay, y, h, c, all = oc) {
-  const who = [...new Set((oc.length ? oc : all).map(x => x.p))];
+  const isOth = x => !!(x.other || !x.p);
+  const who = [...new Set((oc.length ? oc : all).map(x => isOth(x) ? "他人占用" : x.p))];
   let s = `<text x="10" y="${y + h / 2 + 4}" style="font-size:10.5px" ${tip(`${host.label} 上别的项目占用情况（含 GPU 与纯 CPU 任务）：${who.join("、")}\n实色已跑，描边在跑，淡色是 worker 按同一套放行规则推演的排队；本项目车道上的“让位”就是在等它们`)}>${esc(fit("别的项目", c.L - 16))}</text>`;
   s += `<rect x="${c.L}" y="${y + h / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
-  return s + occBars(oc, y, h, c, {layout: lay, color: p => EV.colors?.[p] || "var(--faint)", label: x => x.n,
-    pre: x => x.p + (x.g?.length ? " " : " [CPU] "),
-    text: x => `${x.p}${x.lane ? " " + x.lane : ""} · ${x.n}\n${occState(x)} · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
+  return s + occBars(oc, y, h, c, {layout: lay, color: p => (p && EV.colors?.[p]) || "var(--faint)",
+    label: x => isOth(x) ? "他人占用" : x.n,
+    pre: x => (isOth(x) ? "" : x.p + " ") + (x.g?.length ? "" : "[CPU] "),
+    text: x => (isOth(x) ? "他人占用" : `${x.p}${x.lane ? " " + x.lane : ""} · ${x.n}`) + `\n${occState(x)} · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
       + (x.after ? `\n等 ${afterText(x.after, D.id)} 跑完才轮到` : "")});
 }
 // 一条车道：任务条、空档（标原因）、失败的尝试。gs 是车道名右边画圆点的计划项 id（图上只有一个计划项时为空）

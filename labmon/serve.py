@@ -1279,9 +1279,13 @@ class Handler(BaseHTTPRequestHandler):
             f = proj.out / "snapshot.json"
             return self._send(200, f.read_bytes(), "application/json") if f.exists() else self._send(503, "{}", "application/json")
         if rest == "events.json":
-            ev, see = proj_events(proj), U.visible(who)
-            if see:
+            ev = proj_events(proj)
+            if who.role != "admin":
+                acc = U.access(who)
+                see = U.visible(who, acc)
                 ev["events"] = {h: [e for e in es if see(e)] for h, es in ev["events"].items()}
+                ev["occ"] = U.clean_occ(ev.get("occ"), acc.projects)
+                ev["colors"] = {k: v for k, v in (ev.get("colors") or {}).items() if k in acc.projects}
             return self._json(200, ev)
         return self._send(404, "not found", "text/plain; charset=utf-8")
 

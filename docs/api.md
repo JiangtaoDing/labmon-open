@@ -134,15 +134,16 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 ## 普通用户看到的
 
-- `/` 与 `/overview.json`：按白名单取（`users.view`，#17、#211、#441），快照以后新加的字段默认不给普通用户。原样给 `generated`、`lan`、`event_kinds`；`hosts`、`projects`、`archived`、`rebalance`、`regs`、`occ` 按可见范围过滤；`sched` 仅留本人项目并附全站活跃人数 `people_n`（不泄露他人项目名、权重或排队状态）；可见主机剥离跨主机全站份额 `status.share` 及他人临时指令的 `by`；`colors` 只留自己的项目；`server` 只给 `role` 和一句通用的备用提示；
+- `/` 与 `/overview.json`：按白名单取（`users.view`，#17、#211、#441、#442），快照以后新加的字段默认不给普通用户。原样给 `generated`、`lan`、`event_kinds`；`projects`、`archived`、`rebalance`、`regs` 按可见范围过滤；`sched` 仅留本人项目并附全站活跃人数 `people_n`（不泄露他人项目名、权重或排队状态，#441）；`colors` 只留自己的项目；`server` 只给 `role` 和一句通用的备用提示；
+  - `hosts`（`users._clean_host`，#442）：仅保留可见主机并彻底裁剪他人项目明细：`running`/`external` 中的非本人任务脱敏为匿名资源占位（`other: true`、`project: null`、`name: null`，仅留卡位、资源用量、记账、起跑时刻与独占/占位标记供页面画「他人占用」与水位，剥离命令、路径、日志与链接）；`waiting`/`queues`/`todo`/`plan.lanes`/`voided`/`dep_miss`/`offers`/`reg_idle`/`throttle.over`/`local.jobs`/`overrides`（他人 `pause`/`focus`）仅留本人项目（本人条目的 `with_gpu`/`with_host`/`pos.behind`/`plan.lanes[].jobs[].after` 中的他人任务名同步脱敏）；`share` 仅留本人项目并附匿名分母 `use_total`；`storage` 与 `work_disk` 仅留本人项目、公共目录与汇总数字；`log` 置空、`done` 仅留本人项目、`status.disk.now` 置空、`watchdogs` 置空、`borrow` 裁剪他人项目与 `away`、`gpu_procs` 仅保留保活与本人任务进程（他人任务标 `other_job`、外部进程剥离进程名与 PID）；另附纯数字 `status.other_load` 供 `labmon status` 汇总他项负载；
+  - `occ`（`users.clean_occ`，#442）：`/overview.json` 与 `/p/<id>/events.json` 共用唯一脱敏入口，本人条目原样保留（`after` 中的他人前置任务脱敏），非本人条目仅保留时间区间、卡位与状态，`p`/`n`/`lane` 脱敏为 `null`/`"他人占用"`/`null`（`other: true`）并剥离 `after`；`/p/<id>/events.json` 同时按本人项目过滤 `colors`；
   - `disk`（`disk.person_storage`）：保留总盘概况、历史、提醒线、扫描进度与总盘告警（`low`、`soon`），并补充本人名下目录（`owners`）、本人颜色与本人告警（`burst:<人>`、`over:<人>`）；`ours` 只留自己项目的目录与按项目的汇总（`ours.projects`，#53），扫盘的主机可见时才给 `scanner`；屏蔽他人目录、公共目录明细、全组名单 `names`、归属表 `owners_set` 与正在扫的路径 `now`；
   - `fleet`（`users._self_fleet`）：账号绑定了组内人员且名下持有服务器时，下发 `scope = "self"`、仅含本人持有的 `servers`（含每台 `manage` 接入状态）与 `mine`，`ops = None`、`holders = []`、`quota = None`；借出期间保留借用人名（`borrow.by`）及时间，屏蔽对方项目（`borrow.for`）、`away`、`reserve`、`using`、`lease_cut`，并脱敏借用方任务的进程命令行、路径与 PID；未绑人或名下无服务器时为 `null`；
   - `pool`（`pool.summary`，#212）：账号属于至少一个共有型算力池时，下发所属池的聚合概况（在线主机/GPU/运行排队/已落机与待放数，剥离 `members` 列表）与本人项目的待放清单；非池成员为 `null`；
   - `notices`（给系统通知的提醒）、`wake`（给实验会话的消息）、`hostcheck`（看板服务所在机的体检，#166）给空值。`/` 现渲染（`collect.render_page`），不发磁盘上带全量数据的 `index.html`。
-- 可见主机的主机项整项照给，包括这台上别人任务的命令行、日志末尾与资源用量。同一台主机上的任务用共享的系统账号跑，能在这台上跑任务的人本来就能看到这些；所以开一台主机给谁，就等于让谁看到这台上所有任务的命令行与日志。不想让人看到的任务，不要放在开给这人的主机上。
-- `/records.json`：去掉平台操作、保活、借用、共享盘、账号、看板服务体检这几类，组内服务器的掉线与恢复，以及与组内某人有关（`who`）的（`users.visible`）；其中共有池调度事件（`kind = "pool"`，归入 `sched` 调度分类）严格按 `project` 归属本人项目过滤，绝不经池内主机泄露他人的迁移记录。
-- 工作台只列自己的项目（含已归档的项目）和获准使用、所属共有池或自己的项目有车道的主机。登记视图只列自己的清单。调度卡仅列自己的项目（附匿名全站活跃人数 `people_n` 算应得份额，名下无调度项目时隐藏调度卡）；可见主机上别人的任务照常显示。
-- 记录再按相关项目或主机过滤。两样都未标记的全局记录仅供管理员查看。
+- `/records.json`：去掉平台操作、保活、借用、共享盘、账号、看板服务体检这几类，组内服务器的掉线与恢复，以及与组内某人有关（`who`）的（`users.visible`）；在 `users._related` 中，凡带有非空项目归属（`project`、`schedule_project`、`projects`、`override` 的 `guest` 目标）的记录以及共有池事件（`kind = "pool"`），必须命中本人项目才放行，严禁仅凭共享主机放行他人的 `start`/`done`/`failed`/`kill`/`queue_edit`/`override` 等事件；无项目归属的纯主机事件（如 `host_down`/`host_up`/`container_new`/`gate`）按可见主机放行；两样都未标记的全局记录仅供管理员查看（#442）。
+- `/api/hosts`：普通用户仅列获准使用与所属共有池的主机及所属池定义，且共享/借用主机的 `borrow` 按 `SELF_BORROW_KEYS` 裁剪（剔除 `for`/`away` 等他人明细，#442）。
+- 工作台只列自己的项目（含已归档的项目）和获准使用、所属共有池或自己的项目有车道的主机。登记视图只列自己的清单；调度卡仅列自己的项目（附匿名全站活跃人数 `people_n` 算应得份额，名下无调度项目时隐藏调度卡，#441）；可见主机上的他人任务在页面表格、资源条与时间线中统一显示为「他人占用」，不暴露他人项目名、任务名、命令与日志（#442）。
 
 ### 普通用户的对象权限
 

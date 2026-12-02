@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {path, W, ok, t, ta, BAD, tips, clean, has, pgSrc, ovHtml, OV, OVE, OVS, PJ, RR, RRE, NOW, H, mkCtx, run, leak, ovCtx, el, drw, clickOn, page, O} = ctx;
+  const {path, W, ok, t, ta, BAD, tips, clean, has, pgSrc, ovHtml, OV, OVE, OVS, OVU, USER_ME, PJ, RR, RRE, NOW, H, mkCtx, run, leak, ovCtx, el, drw, clickOn, page, O} = ctx;
 
   t("overview", "主机页：worker 停着（没有 GPU、曲线）、没有状态、连不上各有说明", () => {
     const S = ovCtx(OVS, RR);
@@ -691,7 +691,6 @@ module.exports = function register(ctx) {
     run(C, 'EXT.agentTok = "lma_" + ' + JSON.stringify(BAD) + '; EXT.agentGuide = {install_cmd: "cmd " + ' + JSON.stringify(BAD) + '}; render(false)');
     clean(el(C, "drwp").innerHTML, "Agent 抽屉恶意令牌与命令转义");
   });
-
   t("overview", "主机页 worker 未运行时内网管理员显示「启动 worker」按钮与权限边界（#445）", () => {
     const S = JSON.parse(JSON.stringify(OV));
     const h0 = S.hosts[0];
@@ -727,5 +726,38 @@ module.exports = function register(ctx) {
     ok(!page(C1, `#/host/${h0.id}`).includes('data-wstart='), "公网入口管理员不应显示启动 worker 按钮");
     run(C1, 'ME = {name: "alice", role: "user", role_name: "普通用户", admin: false, ops: false, write: true, account: true, entry: "lan", entry_name: "内网入口", scopes: ["read", "project"], own: ["proj-a"], hosts: []};');
     ok(!page(C1, `#/host/${h0.id}`).includes('data-wstart='), "普通用户不应显示启动 worker 按钮");
+  });
+
+  t("overview", "普通用户共享主机脱敏渲染与他人占用展示（#442）", () => {
+    const U = mkCtx(ctx.ovSrc, OVU, {hash: "#/", filename: "overview.js", me: USER_ME});
+    U.RR = RR; U.RTAB = "done";
+    run(U, `recs = q => ({rows: RR, gen: D.generated, more: true});
+      ST.get = (k, d) => k === "cardOpen" ? {"rec:home": 1, "rec:host": 1} : k === "recTab" ? {home: RTAB, host: RTAB} : d;`);
+    const homeH = page(U, "#/");
+    clean(homeH, "普通用户脱敏总览页");
+    has(homeH, "他人占用", "普通用户总览页应展示他人匿名占用占位");
+    const tlHome = el(U, "tlbox").innerHTML;
+    clean(tlHome, "普通用户脱敏总览时间线");
+    has(el(U, "tllegend").innerHTML, "他人占用", "时间线图例应展示他人占用");
+    // 主机页：GPU/内存/CPU 分段条、任务表、记录卡均脱敏且不出现他人任务名或 PID undefined
+    const hostH = page(U, "#/host/srv-a");
+    clean(hostH, "普通用户脱敏主机页");
+    has(hostH, "他人占用", "主机页资源条与任务表应展示他人占用");
+    ok(!hostH.includes("PID undefined"), "脱敏外部进程不应出现 PID undefined");
+    ok(!hostH.includes("beta_eval"), "主机页不应泄露他人任务名 beta_eval");
+    ok(!hostH.includes("beta_train"), "主机页不应泄露他人任务名 beta_train");
+    ok(!hostH.includes("beta_wait"), "主机页不应泄露他人等待任务名 beta_wait");
+    // 匿名他人任务行不可展开（无 data-job 属性）
+    const anonRows = (hostH.match(/<tr[^>]*><td><span class="nw"><span class="dot" style="background:var\(--faint\)"><\/span> <span class="mut">他人占用<\/span><\/span><\/td>/g) || []);
+    ok(anonRows.length >= 1, "主机页运行表应含他人占用行");
+    for (const row of anonRows) ok(!row.includes("data-job="), "匿名他人任务行不应有展开详情 data-job：" + row);
+    // 展开记录卡各选项卡：done / ovr / queues / log 均不含他人项目/日志泄露
+    for (const tab of ["done", "ovr", "queues", "log"]) {
+      U.RTAB = tab;
+      run(U, "render(false)");
+      const h = el(U, "view").innerHTML;
+      clean(h, "普通用户主机页记录卡 " + tab);
+      ok(!h.includes("beta_eval") && !h.includes("beta_train"), `记录卡 ${tab} 不应泄露他人任务名`);
+    }
   });
 };

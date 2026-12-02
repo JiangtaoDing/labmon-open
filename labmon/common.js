@@ -808,8 +808,8 @@ function clipNames(names, max = 3, unit = "个前置") {
   const uniq = [...new Set(names.filter(Boolean))];
   return uniq.length <= max ? uniq.join("、") : `${uniq.slice(0, max).join("、")} 等 ${uniq.length} ${unit}`;
 }
-// 推演里排在谁后面（[[项目, 任务]]）；self 是本项目时只写任务名，多前置时按上限截断
-const afterText = (af, self, max = 3) => clipNames(af.map(([p, n]) => p === self ? n : `${p} 的 ${n}`), max);
+// 推演里排在谁后面（[[项目, 任务]]）；self 是本项目时只写任务名，匿名他人前置（p 为 null）直接写任务占位，多前置时按上限截断
+const afterText = (af, self, max = 3) => clipNames(af.map(([p, n]) => !p ? (n || "他人任务") : p === self ? n : `${p} 的 ${n}`), max);
 // 问题报告分类与处置回执状态（#379，唯一实现）：页面上所有报告分类徽标与处置回执文案都经这里生成
 const REPORT_KIND_META = {bug: ["故障", "bad"], friction: ["摩擦", "warn"], idea: ["建议", "ok"]};
 const REPORT_TRIAGE_META = {

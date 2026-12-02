@@ -118,7 +118,9 @@ function stepDrw(dir) {
   if (k >= 0 && ids.length > 1) nav(DH[d.k](ids[(k + dir + ids.length) % ids.length]));
 }
 
+const isOtherJob = j => !!(j?.other || !j?.project);
 function projCell(j, {title = false} = {}) {
+  if (isOtherJob(j)) return `<span class="nw"><span class="dot" style="background:var(--faint)"></span> <span class="mut">他人占用</span></span>`;
   const lbl = title ? pname(j.project) : j.project;
   const ht = title && lbl !== j.project ? " " + tip(j.project) : "";
   const name = visibleProject(j.link) ? `<a href="#/p/${encodeURIComponent(j.link)}"${ht}>${esc(lbl)}</a>` : ht ? `<span${ht}>${esc(lbl)}</span>` : esc(lbl);

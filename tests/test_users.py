@@ -589,7 +589,13 @@ class ViewTest(UsersBase):
         v = U.view(amy, snap, U.Access({"p"}, {"h"}, {"h"}))
         self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "rebalance", "regs", "occ",
                                   "colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access"})
-        self.assertEqual(v["hosts"], [snap["hosts"][0]])                     # 可见主机照整项给：别人任务的命令行照常显示（docs/api.md）
+        self.assertEqual(len(v["hosts"]), 1)
+        self.assertEqual(v["hosts"][0]["id"], "h")
+        self.assertEqual(v["hosts"][0]["status"]["running"], [{
+            "other": True, "kind": "queue", "project": None, "name": None,
+            "gpus": [], "gpu_n": 0, "t0": None, "hold": False, "excl": None, "use": {}, "acct": None,
+        }])
+        self.assertNotIn("python train.py", json.dumps(v["hosts"], ensure_ascii=False))
         self.assertEqual(v["colors"], {"p": "#111"})
         self.assertEqual(v["server"], {"role": "standby", "say": U.STANDBY_SAY})
         self.assertEqual(set(v["disk"]), {"root", "df", "eta", "hist", "warn_gb", "at", "units", "pending", "yield", "owners", "ours", "alerts"})
@@ -734,7 +740,7 @@ class ViewTest(UsersBase):
         self.assertNotIn("lend", sm)
 
     def test_user_view_isolates_sched_and_host_share(self):
-        """#441：普通用户的 sched.projects 仅保留本人项目，附纯匿名活跃人数 people_n；同时剥离可见主机 status.share。"""
+        """#441/#442：普通用户的 sched.projects 仅保留本人项目，附纯匿名活跃人数 people_n；可见主机 status.share 仅留本人项目 + 匿名分母 use_total。"""
         amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
         carol = U.Ident("carol", "user", frozenset({"read"}), "session", "k")
         boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
@@ -776,8 +782,11 @@ class ViewTest(UsersBase):
         sched_json = json.dumps(vu["sched"], ensure_ascii=False)
         for leaked in ("secret-other", "idle-third", "unlisted-proj", "BOB", "pk-bob", "DAVE"):
             self.assertNotIn(leaked, sched_json)
-        # 可见主机的跨机全站 status.share 必须剥离
-        self.assertNotIn("share", vu["hosts"][0]["status"])
+        # 可见主机的 status.share 仅留本人项目与匿名汇总分母，绝不泄露全集群他人项目名
+        self.assertEqual(vu["hosts"][0]["status"]["share"], {
+            "wait_cap_min": 30, "half_life_h": 24,
+            "weight": {"p1": 1}, "use": {"p1": 6.0}, "use_total": 20.0, "run": [["p1", 1.0]],
+        })
         self.assertNotIn("secret-other", json.dumps(vu["hosts"], ensure_ascii=False))
 
         # 名下无任何项目的普通用户：projects 为空，people_n 仍为纯匿名数字 3，绝不泄露任何他人项目
@@ -785,6 +794,327 @@ class ViewTest(UsersBase):
         self.assertEqual(ve["sched"]["projects"], [])
         self.assertEqual(ve["sched"]["people_n"], 3)
         self.assertNotIn("secret-other", json.dumps(ve, ensure_ascii=False))
+
+    def test_user_view_clean_host_full_isolation(self):
+        """#442：普通用户共享主机快照经唯一 _clean_host 彻底隔离他人项目/任务/命令/路径/日志/份额/存储/进程明细。"""
+        from labmon.worker.pure import other_load
+        from labmon.worker.queue import qslug
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
+        own_qkey = qslug("/data/amy/my-proj", "jobs/a.txt")
+        oth_qkey = qslug("/data/bob/secret-proj", "jobs/b.txt")
+        snap = {
+            "generated": T0,
+            "hosts": [{
+                "id": "shared-1",
+                "label": "共享机 1",
+                "worker_up": True,
+                "log": ["[10:00] launch secret-proj secret_train_job python secret_train.py --lr 1e-4"],
+                "done": [
+                    {"project": "my-proj", "name": "my_done", "t1": T0 - 10, "min": 5, "rc": "0",
+                     "with_gpu": ["GPU 保活", "secret_train_job", "my_run"], "with_host": ["secret_other_done"]},
+                    {"project": "secret-proj", "name": "secret_done_job", "t1": T0 - 5, "min": 8, "rc": "0",
+                     "cmd": "python secret_done.py", "root": "/data/bob/secret-proj"},
+                ],
+                "work_disk": {
+                    "root": "/work", "total": 1000, "free": 400, "used": 600, "work_b": 500,
+                    "warn_gb": 50, "stop_gb": 10, "quota_gb": 800, "low": False, "quota_warn": False,
+                    "projects": {
+                        "my-proj": {"b": 100, "dir": "projects/my-proj"},
+                        "secret-proj": {"b": 300, "dir": "projects/secret-proj"},
+                    },
+                    "dirs": [
+                        {"u": "projects/my-proj", "name": "my-proj", "p": "my-proj", "b": 100},
+                        {"u": "projects/secret-proj", "name": "secret-proj", "p": "secret-proj", "b": 300},
+                        {"u": "datasets", "name": "datasets", "p": None, "b": 50},
+                        {"u": "secret_unreg_dir", "name": "secret_unreg_dir", "p": None, "b": 50},
+                    ],
+                    "reclaimable": [
+                        {"u": "projects/my-proj", "project": "my-proj", "b": 100},
+                        {"u": "projects/secret-proj", "project": "secret-proj", "b": 300},
+                    ],
+                },
+                "borrow": {
+                    "holder": "OWNER", "since": T0 - 3600, "until": T0 + 3600, "by": "boss",
+                    "for": ["my-proj", "secret-proj"], "away": T0 + 3600,
+                    "back": ["PID 9999 (python secret_user_proc.py)"],
+                    "late": [
+                        {"project": "my-proj", "root": "/data/amy/my-proj", "queue": "jobs/a.txt", "n": 1, "why": "来不及"},
+                        {"project": "secret-proj", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt", "n": 2, "why": "来不及"},
+                    ],
+                },
+                "lw": {
+                    "total": 100.0, "used": 10.0, "own": 2.0, "user": 8.0, "shm": 0.0, "ok": True, "risk": True,
+                    "scan": {"b": 8.0, "since": T0 - 3600, "t": T0 - 60,
+                             "top": [["/tmp/bob_secret_cache", 6.0, T0 - 120]], "more": [1, 2.0]},
+                },
+                "status": {
+                    "t": T0,
+                    "info": {"gpus": [{"i": 0, "uuid": "G0", "used": 20000, "total": 46068},
+                                      {"i": 1, "uuid": "G1", "used": 15000, "total": 46068}]},
+                    "running": [
+                        {"project": "my-proj", "name": "my_run", "pid": 1001, "gpus": ["G0"], "t0": T0 - 100,
+                         "root": "/data/amy/my-proj", "queue": "jobs/a.txt", "cmd": "python my_train.py",
+                         "log": "logs/my_run.log", "tail": ["step 10"], "link": "my-proj",
+                         "use": {"vram": 8000, "ram": 4.0, "cores": 2.0, "with_gpu": ["secret_train_job", "GPU 保活"],
+                                 "with_host": ["secret_train_job"]},
+                         "acct": {"ram": 6.0, "vram": 10000, "cpu": 4.0}},
+                        {"project": "secret-proj", "name": "secret_train_job", "pid": 2002, "gpus": ["G0", "G1"], "t0": T0 - 200,
+                         "root": "/data/bob/secret-proj", "queue": "jobs/b.txt", "cmd": "python secret_train.py --key xyz",
+                         "log": "logs/secret.log", "tail": ["secret_loss=0.1"], "link": "secret-proj",
+                         "tag": "secret-tag", "stop": "term", "excl": "gpu", "est_min": 60,
+                         "use": {"vram": 16000, "vram_peak": 18000, "ram": 12.0, "ram_peak": 14.0, "cores": 4.0,
+                                 "with_gpu": ["my_run"], "with_host": ["my_run"]},
+                         "acct": {"ram": 16.0, "vram": 20000, "cpu": 4.0}},
+                        {"project": "secret-proj", "name": "hold_secret", "pid": 2003, "gpus": [], "t0": T0 - 50,
+                         "cmd": "sleep 3600", "root": "/data/bob/secret-proj"},
+                    ],
+                    "external": [
+                        {"project": "secret-proj", "name": "secret_ext_job", "pid": 2004, "gpus": ["G1"], "t0": T0 - 80,
+                         "root": "/data/bob/secret-proj", "queue": "old.txt", "cmd": "bash secret_ext.sh",
+                         "log": "secret_ext.log", "tail": ["ext secret"], "link": "secret-proj",
+                         "use": {"vram": 4000, "ram": 2.0, "cores": 1.0}},
+                    ],
+                    "waiting": [
+                        {"project": "my-proj", "name": "my_wait", "root": "/data/amy/my-proj", "queue": "jobs/a.txt",
+                         "why": "显存不够", "since": T0 - 60,
+                         "pos": {"n": 2, "ratio": 1.2, "barrier": False, "behind": ["secret-proj", "secret_wait_job"]}},
+                        {"project": "secret-proj", "name": "secret_wait_job", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt",
+                         "why": "等 secret-proj/prev_secret", "since": T0 - 300,
+                         "pos": {"n": 1, "ratio": 0.5, "barrier": True}},
+                    ],
+                    "queues": [
+                        {"project": "my-proj", "root": "/data/amy/my-proj", "jobs": "jobs/a.txt", "empty": False},
+                        {"project": "secret-proj", "root": "/data/bob/secret-proj", "jobs": "jobs/b.txt", "empty": False},
+                    ],
+                    "todo": [
+                        {"project": "my-proj", "root": "/data/amy/my-proj", "queue": "jobs/a.txt", "jobs": ["my_run", "my_wait"]},
+                        {"project": "secret-proj", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt",
+                         "jobs": ["secret_train_job", "secret_wait_job", "secret_q2"]},
+                    ],
+                    "plan": {"t": T0, "lanes": [
+                        {"project": "my-proj", "root": "/data/amy/my-proj", "queue": "jobs/a.txt",
+                         "jobs": [{"name": "my_wait", "t0": T0 + 100, "t1": T0 + 500, "gpus": [0],
+                                   "after": [["secret-proj", "secret_train_job"], ["my-proj", "my_run"]]}]},
+                        {"project": "secret-proj", "root": "/data/bob/secret-proj", "queue": "jobs/b.txt",
+                         "jobs": [{"name": "secret_wait_job", "t0": T0 + 200, "t1": T0 + 900, "gpus": [1]}]},
+                    ]},
+                    "voided": [
+                        {"project": "my-proj", "name": "my_void", "why": "打扰", "t": T0 - 10},
+                        {"project": "secret-proj", "name": "secret_void", "why": "打扰", "t": T0 - 10},
+                    ],
+                    "dep_miss": [["my-proj", "my_dep", int(T0)], ["secret-proj", "secret_dep", int(T0)]],
+                    "offers": [
+                        {"project": "my-proj", "jobs": ["my_wait"]},
+                        {"project": "secret-proj", "jobs": ["secret_wait_job"]},
+                    ],
+                    "reg_idle": {
+                        own_qkey: {"since": int(T0 - 60), "sleep": False},
+                        oth_qkey: {"since": int(T0 - 120), "sleep": True},
+                    },
+                    "throttle": {
+                        "thr": 35.0, "for": 600, "alert": True, "other": 0.2,
+                        "over": [
+                            {"project": "my-proj", "name": "my_run", "cores": 5.0, "give": 4},
+                            {"project": "secret-proj", "name": "secret_train_job", "cores": 8.0, "give": 4},
+                        ],
+                    },
+                    "overrides": [
+                        {"kind": "drain", "target": "shared-1", "by": "boss"},
+                        {"kind": "pause", "target": "my-proj", "by": "amy"},
+                        {"kind": "pause", "target": "secret-proj", "by": "bob"},
+                        {"kind": "focus", "target": "secret-proj", "by": "boss"},
+                        {"kind": "guest", "target": "my-proj,secret-proj", "by": "boss"},
+                    ],
+                    "pool_heads": {
+                        "pool|/data/amy/my-proj|jobs/a.txt": {"project": "my-proj"},
+                        "pool|/data/bob/secret-proj|jobs/b.txt": {"project": "secret-proj"},
+                    },
+                    "local": {"t": T0, "jobs": [
+                        {"project": "my-proj", "job": "my_wait", "files": ["/tmp/my.bin"], "bytes": 100, "heal": True},
+                        {"project": "secret-proj", "job": "secret_wait_job", "files": ["/tmp/secret_weights.pt"], "bytes": 999, "heal": False},
+                    ]},
+                    "share": {
+                        "wait_cap_min": 30, "half_life_h": 24,
+                        "weight": {"my-proj": 1.0, "secret-proj": 2.0, "third-proj": 1.5},
+                        "use": {"my-proj": 10.5, "secret-proj": 20.0, "third-proj": 5.5},
+                        "run": {"my-proj": 1.0, "secret-proj": 2.0},
+                    },
+                    "storage": {
+                        "t": T0, "own": 1024,
+                        "local": {"my-proj": {"cache": 10, "scratch": 5}, "secret-proj": {"cache": 99, "scratch": 88}},
+                        "projects": {"/data/amy/my-proj": "my-proj", "/data/bob/secret-proj": "secret-proj"},
+                        "work": {"root": "/work", "t": T0, "b": 500, "pending": 0, "common": {"datasets": {"b": 50}},
+                                 "projects": {"my-proj": {"b": 100}, "secret-proj": {"b": 300}}},
+                        "wrote": {"since": T0 - 3600, "b": 8000, "n": 10, "pending": 0, "t": T0,
+                                  "top": [["/tmp/bob_secret_cache", 6000, T0 - 120]], "more": [1, 2000]},
+                    },
+                    "disk": {"root": "/data", "units": 10, "pending": 1, "now": "/data/bob/secret-proj/checkpoints"},
+                    "gpu_procs": [
+                        {"uuid": "G0", "mb": 500, "owner": "keepalive", "hpid": 100, "pid": 10, "t0": T0 - 1000},
+                        {"uuid": "G0", "mb": 8000, "owner": "job", "project": "my-proj", "job": "my_run", "hpid": 10010, "pid": 1001, "comm": "python"},
+                        {"uuid": "G0", "mb": 9000, "owner": "job", "project": "secret-proj", "job": "secret_train_job", "hpid": 20020, "pid": 2002, "comm": "secret_bin"},
+                        {"uuid": "G1", "mb": 3000, "owner": "job", "project": "secret-proj", "job": "my_run", "hpid": 20021, "pid": 2099, "comm": "collision_bin"},
+                        {"uuid": "G1", "mb": 2000, "owner": "other", "hpid": 30030, "pid": 3003, "comm": "secret_manual_proc"},
+                    ],
+                    "watchdogs": {"frozen": [{"pid": 4242, "cmd": "bash /data/bob/secret_ka_watch.sh", "cwd": "/data/bob"}], "seen": []},
+                    "guest": {"keep": {"vram": 4096}, "back": ["PID 8888 (secret_owner_proc)"]},
+                },
+            }],
+            "occ": {
+                "shared-1": [
+                    {"p": "my-proj", "n": "my_run", "lane": "车道 1", "t0": T0 - 100, "t1": T0 + 100, "g": [0], "st": "run"},
+                    {"p": "secret-proj", "n": "secret_train_job", "lane": "秘密车道", "t0": T0 - 200, "t1": T0 + 200,
+                     "g": [1], "st": "plan", "after": ["secret-proj/prev_secret"]},
+                ],
+            },
+            "colors": {"my-proj": "#111", "secret-proj": "#222"},
+        }
+        # 管理员视图原样保留
+        self.assertIs(U.view(boss, snap), snap)
+
+        acc = U.Access({"my-proj"}, {"shared-1"}, {"shared-1"})
+        v = U.view(amy, snap, acc)
+        host = v["hosts"][0]
+        st = host["status"]
+
+        # 1. 全文序列化零泄露断言（严禁包含任何他人项目 ID、任务名、命令、路径、日志或进程名）
+        dumped = json.dumps({"hosts": v["hosts"], "occ": v["occ"], "colors": v["colors"]}, ensure_ascii=False)
+        for secret in (
+            "secret-proj", "third-proj", "secret_train_job", "secret_train.py", "secret_ext_job", "secret_ext.sh",
+            "secret_wait_job", "prev_secret", "secret_done_job", "secret_done.py", "secret_void", "secret_dep",
+            "secret_q2", "hold_secret", "secret-tag", "secret_loss", "secret_unreg_dir", "secret_weights.pt",
+            "secret_bin", "collision_bin", "secret_manual_proc", "secret_ka_watch", "secret_owner_proc",
+            "secret_user_proc", "bob_secret_cache", "/data/bob", "秘密车道", "checkpoints", "secret_other_done",
+        ):
+            self.assertNotIn(secret, dumped, f"泄露了敏感串: {secret}")
+
+        # 2. 正向验证：匿名资源占位与本人明细完整可用
+        self.assertEqual(host["log"], [])
+        self.assertEqual([r["name"] for r in host["done"]], ["my_done"])
+        self.assertEqual(host["done"][0]["with_gpu"], ["GPU 保活", "他人任务", "my_run"])
+        self.assertEqual(host["done"][0]["with_host"], ["他人任务"])
+        self.assertEqual(host["borrow"]["for"], ["my-proj"])
+        self.assertNotIn("away", host["borrow"])
+        self.assertEqual(len(host["borrow"]["late"]), 1)
+        self.assertEqual(host["borrow"]["back"], ["对方正在使用"])
+        self.assertEqual(list(host["work_disk"]["projects"]), ["my-proj"])
+        self.assertEqual([d["name"] for d in host["work_disk"]["dirs"]], ["my-proj", "datasets"])
+        self.assertEqual([r["project"] for r in host["work_disk"]["reclaimable"]], ["my-proj"])
+
+        # running / external
+        self.assertEqual(len(st["running"]), 3)
+        self.assertEqual(st["running"][0]["name"], "my_run")
+        self.assertEqual(st["running"][0]["use"]["with_gpu"], ["他人任务", "GPU 保活"])
+        anon = st["running"][1]
+        self.assertTrue(anon["other"])
+        self.assertIsNone(anon["project"])
+        self.assertIsNone(anon["name"])
+        self.assertEqual((anon["gpus"], anon["gpu_n"], anon["excl"], anon["hold"]), (["G0", "G1"], 2, "gpu", False))
+        self.assertEqual(anon["use"]["vram"], 16000)
+        self.assertEqual(anon["acct"]["cpu"], 4.0)
+        self.assertTrue(st["running"][2]["hold"])
+        self.assertTrue(st["external"][0]["other"])
+        self.assertIsNone(st["external"][0]["project"])
+
+        # waiting / queues / todo / plan / voided / dep_miss / offers / reg_idle / throttle / overrides / local
+        self.assertEqual([w["name"] for w in st["waiting"]], ["my_wait"])
+        self.assertEqual(st["waiting"][0]["pos"]["behind"], [None, "他人任务"])
+        self.assertEqual([q["project"] for q in st["queues"]], ["my-proj"])
+        self.assertEqual([t["project"] for t in st["todo"]], ["my-proj"])
+        self.assertEqual([l["project"] for l in st["plan"]["lanes"]], ["my-proj"])
+        self.assertEqual(st["plan"]["lanes"][0]["jobs"][0]["after"], [[None, "他人任务"], ["my-proj", "my_run"]])
+        self.assertEqual([x["project"] for x in st["voided"]], ["my-proj"])
+        self.assertEqual(st["dep_miss"], [["my-proj", "my_dep", int(T0)]])
+        self.assertEqual([o["project"] for o in st["offers"]], ["my-proj"])
+        self.assertEqual(list(st["reg_idle"]), [own_qkey])
+        self.assertEqual([o["project"] for o in st["throttle"]["over"]], ["my-proj"])
+        self.assertEqual([(o["kind"], o.get("target")) for o in st["overrides"]],
+                         [("drain", "shared-1"), ("pause", "my-proj"), ("guest", "my-proj")])
+        self.assertEqual(st["pool_heads"], {})
+        self.assertEqual([r["project"] for r in st["local"]["jobs"]], ["my-proj"])
+
+        # share / storage / disk / gpu_procs / watchdogs / guest
+        self.assertEqual(st["share"]["use"], {"my-proj": 10.5})
+        self.assertEqual(st["share"]["use_total"], 36.0)
+        self.assertEqual(st["share"]["weight"], {"my-proj": 1.0})
+        self.assertEqual(st["share"]["run"], {"my-proj": 1.0})
+        self.assertEqual(list(st["storage"]["local"]), ["my-proj"])
+        self.assertEqual(list(st["storage"]["projects"].values()), ["my-proj"])
+        self.assertEqual(list(st["storage"]["work"]["projects"]), ["my-proj"])
+        self.assertNotIn("top", st["storage"]["wrote"])
+        self.assertIsNone(st["disk"]["now"])
+        self.assertEqual([(p["owner"], p.get("job"), p.get("mb")) for p in st["gpu_procs"]], [
+            ("keepalive", None, 500),
+            ("job", "my_run", 8000),
+            ("other_job", None, 9000),
+            ("other_job", None, 3000),
+            ("other", None, 2000),
+        ])
+        self.assertIsNone(st["watchdogs"])
+        self.assertEqual(st["guest"]["back"], ["对方正在使用"])
+
+        # other_load 经脱敏状态仍能准确汇总他项 1 跑/2 排（排除 hold_secret）
+        self.assertEqual(other_load(st, "my-proj"), {"running": 1, "queued": 2, "until": float(T0 + 900)})
+
+        # occ 经 clean_occ 脱敏
+        self.assertEqual(len(v["occ"]["shared-1"]), 2)
+        self.assertEqual(v["occ"]["shared-1"][0]["p"], "my-proj")
+        self.assertEqual(v["occ"]["shared-1"][1], {
+            "p": None, "n": "他人占用", "lane": None, "t0": T0 - 200, "t1": T0 + 200,
+            "g": [1], "st": "plan", "other": True,
+        })
+
+    def test_clean_occ_isolates_other_projects(self):
+        """#442：唯一 clean_occ 保留本人条（脱敏其中非本人 after）、脱敏他人条（GPU 与纯 CPU 均保留区间与卡位，剥离 p/n/lane/after）。"""
+        raw = {
+            "h1": [
+                {"p": "mine", "n": "j1", "lane": "车道 1", "t0": 100, "t1": 200, "g": [0], "st": "plan",
+                 "after": [["other", "sec_gpu"], ["mine", "j0"]]},
+                {"p": "other", "n": "sec_gpu", "lane": "他车道", "t0": 150, "t1": 300, "g": [0, 1], "st": "run", "after": [["other", "pre"]]},
+                {"p": "other", "n": "sec_cpu", "lane": "纯CPU车道", "t0": 200, "t1": 400, "g": [], "st": "plan"},
+            ],
+        }
+        got = U.clean_occ(raw, {"mine"})
+        self.assertEqual(got["h1"][0]["after"], [[None, "他人任务"], ["mine", "j0"]])
+        self.assertEqual(got["h1"][1], {"p": None, "n": "他人占用", "lane": None, "t0": 150, "t1": 300, "g": [0, 1], "st": "run", "other": True})
+        self.assertEqual(got["h1"][2], {"p": None, "n": "他人占用", "lane": None, "t0": 200, "t1": 400, "g": [], "st": "plan", "other": True})
+        self.assertEqual(U.clean_occ(None, {"mine"}), {})
+
+    def test_related_blocks_other_project_events_on_shared_host(self):
+        """#442：_related 对带项目归属的记录强制校验命中 acc.projects，严禁仅凭 host in acc.hosts 放行他人事件。"""
+        amy = U.Ident("amy", "user", frozenset({"read"}), "session", "k")
+        acc = U.Access({"mine"}, {"shared-1"}, {"shared-1"})
+        see = U.visible(amy, acc)
+        rows = [
+            # 纯主机事件：无项目归属，按 acc.hosts 放行
+            {"kind": "host_down", "host": "shared-1", "msg": "shared-1 掉线"},
+            {"kind": "host_up", "host": "shared-1", "msg": "shared-1 恢复"},
+            {"kind": "container_new", "host": "shared-1", "msg": "换了新容器"},
+            {"kind": "gate", "host": "shared-1", "msg": "内存闸门关闭"},
+            {"kind": "worker", "host": "shared-1", "msg": "worker 启动"},
+            # 本人项目事件：放行
+            {"kind": "start", "host": "shared-1", "project": "mine", "msg": "开始 my_job"},
+            {"kind": "done", "host": "shared-1", "project": "mine", "msg": "完成 my_job"},
+            {"kind": "override", "okind": "pause", "target": "mine", "host": "shared-1", "msg": "暂停 mine"},
+            {"kind": "config", "host": "shared-1", "projects": ["other", "mine"], "msg": "多项目配置"},
+            # 他人项目事件（即便在共享主机 shared-1 上也必须拦截）
+            {"kind": "start", "host": "shared-1", "project": "other", "msg": "开始 secret_job"},
+            {"kind": "done", "host": "shared-1", "project": "other", "msg": "完成 secret_job"},
+            {"kind": "failed", "host": "shared-1", "project": "other", "msg": "失败 secret_job"},
+            {"kind": "kill", "host": "shared-1", "project": "other", "msg": "终止 secret_job"},
+            {"kind": "queue_edit", "host": "shared-1", "project": "other", "msg": "改队列 secret_job"},
+            {"kind": "worker", "host": "shared-1", "project": "other", "msg": "跳过 secret_job"},
+            {"kind": "override", "okind": "pause", "target": "other", "host": "shared-1", "msg": "暂停 other"},
+            {"kind": "override", "okind": "focus", "target": "other", "host": "shared-1", "msg": "优先 other"},
+            {"kind": "override", "okind": "guest", "target": "other", "host": "shared-1", "msg": "借用 guest other"},
+            {"kind": "config", "host": "shared-1", "projects": ["other"], "msg": "仅他人项目配置"},
+        ]
+        kept = [r["msg"] for r in rows if see(r)]
+        self.assertEqual(kept, [
+            "shared-1 掉线", "shared-1 恢复", "换了新容器", "内存闸门关闭", "worker 启动",
+            "开始 my_job", "完成 my_job", "暂停 mine", "多项目配置",
+        ])
 
 
 if __name__ == "__main__":

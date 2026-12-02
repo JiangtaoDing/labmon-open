@@ -40,7 +40,8 @@ from . import projects as PJ
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_users, is_other_member_auto, is_pool_id, pause_by, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import pool_id_of, same_list  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import is_hold, other_load, pool_id_of, same_list  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.queue import qslug
 
 CLIENT_RECENT_S = 30 * 86400
 
@@ -1052,15 +1053,24 @@ def need_reg(who: Ident, hid: str, root: str, jobs: str, pid: str | None = None,
     return next(iter(ps))
 
 
-# ---------- 普通用户看到的（#160 去掉组内，#167 只留自己的主机与项目） ----------
+# ---------- 普通用户看到的（#160 去掉组内，#167 只留自己的主机与项目，#442 彻底收紧多用户投影） ----------
 def _related(e: dict, acc: Access) -> bool:
-    """一条记录与他有没有关系：共有池事件（kind=pool）严格按 project 归属本人项目过滤，绝不经池主机泄露他人迁移；
-    其余记录按主机（host、hosts）或项目（project、projects、暂停与优先的 target）判定。"""
+    """一条记录与他有没有关系：
+    - 共有池事件（kind=pool）严格按 project 归属本人项目过滤，绝不经池主机泄露他人迁移；
+    - 凡带有非空项目归属（project、schedule_project(e)、projects，或 override 的 guest 目标项目列表）的记录，
+      必须至少命中一个 acc.projects 才放行，严禁仅凭 host in acc.hosts 放行他人项目事件（#442）；
+    - 无项目归属的纯主机事件（如 host_down/host_up/container_new/gate 等）继续按 host/hosts 命中 acc.hosts 放行。"""
     if e.get("kind") == "pool":
         return e.get("project") in acc.projects
-    hs = [e.get("host")] + list(e.get("hosts") or [])
-    ps = [e.get("project"), schedule_project(e)] + list(e.get("projects") or [])
-    return any(h in acc.hosts for h in hs if h) or any(p in acc.projects for p in ps if p)
+    ps = [p for p in [e.get("project"), schedule_project(e), *(e.get("projects") or [])] if p]
+    if e.get("kind") == "override" and e.get("okind") == "guest":
+        gt = e.get("target")
+        if isinstance(gt, str) and gt.strip():
+            ps.extend(x.strip() for x in gt.split(",") if x.strip())
+    if ps:
+        return any(p in acc.projects for p in ps)
+    hs = [h for h in [e.get("host"), *(e.get("hosts") or [])] if h]
+    return any(h in acc.hosts for h in hs)
 
 
 def visible(who: Ident, acc: Access | None = None):
@@ -1094,28 +1104,343 @@ SELF_BORROW_KEYS = ("since", "until", "returning", "returned", "by")
 STANDBY_SAY = "这台看板服务是备用：页面上的数据可能不是最新的，要动东西到主看板做"
 
 
-def _ovr_by(h: dict, own, allow_ph: set[str] | None = None) -> dict:
-    """一台主机项给普通用户：worker 状态里别人项目的临时指令去掉谁下的（by，#27）；
-    按 allow_ph 裁剪 status.pool_heads，只留本人所属共有池且属于本人项目的待放清单（#212）；
-    并剥离跨主机全站份额快照 status.share，防止经可见主机泄露全站他人项目名与权重（#441）。"""
+_COMMON_WORK_DIRS = frozenset({"envs", "datasets", "weights", "archive", "labmon"})
+_ANON_USE_KEYS = ("vram", "vram_peak", "ram", "ram_peak", "cores", "cores_peak", "nproc")
+_WORK_DISK_SUMMARY_KEYS = ("root", "total", "free", "used", "work_b", "warn_gb", "stop_gb", "quota_gb",
+                           "low", "quota_warn", "disk_gate", "pending", "t")
+
+
+def _clean_with(items: list | None, own_names: set[str]) -> list:
+    """脱敏 with_gpu / with_host 列表：保留本人任务名与系统固定文案，其余（他人任务名）统一替换为「他人任务」并保序去重。"""
+    out: list = []
+    for x in items or []:
+        if not isinstance(x, str):
+            continue
+        if x in own_names or x == "GPU 保活" or x.startswith(("labmon 之外", "外部（")):
+            v = x
+        else:
+            v = "他人任务"
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def _anon_job(j: dict) -> dict:
+    """将非本人项目的 running/external 条目脱敏为匿名资源占位（#442）：
+    保留卡位、资源用量、记账、起跑时刻与独占/占位标记，彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 等明细。"""
+    u = j.get("use") if isinstance(j.get("use"), dict) else {}
+    clean_u = {k: u[k] for k in _ANON_USE_KEYS if k in u}
+    gpus = list(j.get("gpus") or [])
+    out = {
+        "other": True,
+        "kind": j.get("kind", "queue"),
+        "project": None,
+        "name": None,
+        "gpus": gpus,
+        "gpu_n": j.get("gpu_n") if j.get("gpu_n") is not None else len(gpus),
+        "t0": j.get("t0"),
+        "hold": bool(j.get("hold") or is_hold(j.get("name"))),
+        "excl": j.get("excl"),
+        "use": clean_u,
+        "acct": dict(j["acct"]) if isinstance(j.get("acct"), dict) else None,
+    }
+    if j.get("est_min") is not None:
+        out["est_min"] = j["est_min"]
+    if j.get("t1") is not None:
+        out["t1"] = j["t1"]
+    return out
+
+
+def _clean_own_job(j: dict, own_names: set[str]) -> dict:
+    """本人项目运行中任务保留全量字段，仅清洗 use.with_gpu / use.with_host 中的他人任务名。"""
+    u = j.get("use")
+    if not isinstance(u, dict) or ("with_gpu" not in u and "with_host" not in u):
+        return j
+    nu = dict(u)
+    if "with_gpu" in u:
+        nu["with_gpu"] = _clean_with(u.get("with_gpu"), own_names)
+    if "with_host" in u:
+        nu["with_host"] = _clean_with(u.get("with_host"), own_names)
+    return {**j, "use": nu}
+
+
+def _clean_done_row(r: dict, own_names: set[str]) -> dict:
+    """本人项目已完成任务保留全量字段，仅清洗 with_gpu / with_host 中的他人任务名。"""
+    if "with_gpu" not in r and "with_host" not in r:
+        return r
+    nr = dict(r)
+    if "with_gpu" in r:
+        nr["with_gpu"] = _clean_with(r.get("with_gpu"), own_names)
+    if "with_host" in r:
+        nr["with_host"] = _clean_with(r.get("with_host"), own_names)
+    return nr
+
+
+def _clean_after(after: list | None, own: set) -> list:
+    """脱敏推演 after 列表（[[项目, 任务]]）：非本人前置任务替换为 [None, '他人任务'] 并保序去重，
+    供 _clean_host（status.plan.lanes[].jobs[].after）与 clean_occ（本人 occ[].after）共用（#442）。"""
+    out: list = []
+    for item in after or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            v = [item[0], item[1]] if item[0] in own else [None, "他人任务"]
+        elif isinstance(item, str):
+            p = item.split("/", 1)[0] if "/" in item else None
+            v = item if p in own else [None, "他人任务"]
+        else:
+            continue
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def _clean_plan_lane(ln: dict, own: set) -> dict:
+    """本人项目推演车道清洗每条 job 的 after 字段，防止经推演让位列表泄露同机他人任务名。"""
+    jobs = ln.get("jobs")
+    if not isinstance(jobs, list):
+        return ln
+    clean_jobs = [{**j, "after": _clean_after(j["after"], own)} if isinstance(j, dict) and j.get("after") else j for j in jobs]
+    return {**ln, "jobs": clean_jobs}
+
+
+def _clean_waiting_row(w: dict, own: set) -> dict:
+    """本人项目等待条目清洗 pos.behind：若屏障属于他人项目，脱敏为 [None, '他人任务']。"""
+    pos = w.get("pos")
+    if not isinstance(pos, dict) or not isinstance(pos.get("behind"), (list, tuple)) or not pos["behind"]:
+        return w
+    if pos["behind"][0] in own:
+        return w
+    return {**w, "pos": {**pos, "behind": [None, "他人任务"]}}
+
+
+def _clean_overrides(ovrs: list, own: set) -> list:
+    """裁剪主机 overrides：保留主机级指令（drain/deadline）与本人 pause/focus；过滤他人 pause/focus；guest 仅留本人项目目标。"""
+    out = []
+    for o in ovrs:
+        if not isinstance(o, dict):
+            continue
+        k = o.get("kind")
+        if k in ("pause", "focus"):
+            if o.get("target") in own:
+                out.append(o)
+        elif k == "guest":
+            no = {fk: fv for fk, fv in o.items() if fk != "by"}
+            tgt = no.get("target")
+            if isinstance(tgt, str) and tgt.strip():
+                kept = [p.strip() for p in tgt.split(",") if p.strip() in own]
+                no["target"] = ",".join(kept) if kept else None
+            out.append(no)
+        else:
+            out.append({fk: fv for fk, fv in o.items() if fk != "by"} if o.get("by") and o.get("target") not in own else o)
+    return out
+
+
+def _clean_work_disk(wd: dict, own: set) -> dict:
+    """裁剪独立主机本地工作盘：保留总盘/阈值汇总，projects/dirs/reclaimable 仅留本人项目与公共目录。"""
+    out = {k: wd[k] for k in _WORK_DISK_SUMMARY_KEYS if k in wd}
+    if isinstance(wd.get("projects"), dict):
+        out["projects"] = {k: v for k, v in wd["projects"].items() if k in own}
+    if isinstance(wd.get("dirs"), list):
+        out["dirs"] = [d for d in wd["dirs"]
+                       if isinstance(d, dict) and (d.get("p") in own or (not d.get("p") and d.get("name") in _COMMON_WORK_DIRS))]
+    if isinstance(wd.get("reclaimable"), list):
+        out["reclaimable"] = [r for r in wd["reclaimable"] if isinstance(r, dict) and r.get("project") in own]
+    return out
+
+
+def _clean_host_borrow(b: dict, own: set) -> dict:
+    """裁剪快照主机项上的 borrow：for/late 仅留本人项目，剔除 away，脱敏 back 进程明细。"""
+    out = {k: v for k, v in b.items() if k != "away"}
+    if isinstance(out.get("for"), list):
+        kept = [p for p in out["for"] if p in own]
+        if kept:
+            out["for"] = kept
+        else:
+            out.pop("for", None)
+    if isinstance(out.get("late"), list):
+        out["late"] = [w for w in out["late"] if isinstance(w, dict) and w.get("project") in own]
+    if isinstance(out.get("back"), list) and out["back"]:
+        out["back"] = ["对方正在使用"]
+    return out
+
+
+def _clean_host(h: dict, own, allow_ph: set[str] | None = None) -> dict:
+    """普通用户的唯一主机投影函数（#442，取代 _ovr_by）：
+    彻底裁剪共享/算力池主机快照中的他人项目名、任务名、命令、路径、日志与目录明细，
+    同时为前端总览/主机页/算力池页保留匿名资源占位（GPU/内存/CPU 水位、记账预留）与他项聚合数（other_load）。"""
+    own_set = set(own or ())
+    nh = dict(h)
     st = h.get("status")
+    raw_run = [j for j in (st.get("running") or []) if isinstance(j, dict)] if isinstance(st, dict) else []
+    raw_ext = [j for j in (st.get("external") or []) if isinstance(j, dict)] if isinstance(st, dict) else []
+    raw_done = [r for r in (h.get("done") or []) if isinstance(r, dict)]
+    own_run_names = {j["name"] for j in raw_run + raw_ext if j.get("project") in own_set and j.get("name")}
+    other_run_names = {j["name"] for j in raw_run + raw_ext if j.get("project") not in own_set and j.get("name")}
+    own_run_pids = {j["pid"] for j in raw_run + raw_ext if j.get("project") in own_set and j.get("pid") is not None}
+    own_all_names = own_run_names | {r["name"] for r in raw_done if r.get("project") in own_set and r.get("name")}
+
+    if "log" in nh:
+        nh["log"] = []
+    if "done" in nh and isinstance(nh["done"], list):
+        nh["done"] = [_clean_done_row(r, own_all_names) for r in raw_done if r.get("project") in own_set]
+    if isinstance(nh.get("work_disk"), dict):
+        nh["work_disk"] = _clean_work_disk(nh["work_disk"], own_set)
+    if isinstance(nh.get("borrow"), dict):
+        nh["borrow"] = _clean_host_borrow(nh["borrow"], own_set)
+    if not nh.get("standalone") and isinstance(nh.get("lw"), dict) and isinstance(nh["lw"].get("scan"), dict):
+        sc = nh["lw"]["scan"]
+        nh["lw"] = {**nh["lw"], "scan": {k: ([] if k == "top" else v) for k, v in sc.items() if k != "more"}}
+
     if not isinstance(st, dict):
-        return h
-    ovrs = st.get("overrides") or []
-    chg_ovr = any(o.get("by") and o.get("target") not in own for o in ovrs)
-    ph = st.get("pool_heads")
-    chg_ph = isinstance(ph, dict) and allow_ph is not None and any(k not in allow_ph for k in ph)
-    chg_sh = "share" in st
-    if not chg_ovr and not chg_ph and not chg_sh:
-        return h
+        return nh
+
     nst = dict(st)
-    if chg_ovr:
-        nst["overrides"] = [o if o.get("target") in own else {k: v for k, v in o.items() if k != "by"} for o in ovrs]
-    if chg_ph:
-        nst["pool_heads"] = {k: v for k, v in ph.items() if k in allow_ph}
-    if chg_sh:
-        nst.pop("share", None)
-    return {**h, "status": nst}
+    # 预先通过唯一实现 worker.pure.other_load 算出他项纯数字聚合（queued/until），供普通用户 labmon status 零泄露汇总
+    ol = other_load(st, own_set)
+    if ol["queued"] > 0 or ol["until"] is not None:
+        nst["other_load"] = {"queued": ol["queued"], "until": ol["until"]}
+    else:
+        nst.pop("other_load", None)
+
+    if isinstance(st.get("running"), list):
+        nst["running"] = [_clean_own_job(j, own_all_names) if j.get("project") in own_set else _anon_job(j) for j in raw_run]
+    if isinstance(st.get("external"), list):
+        nst["external"] = [_clean_own_job(j, own_all_names) if j.get("project") in own_set else _anon_job(j) for j in raw_ext]
+    if isinstance(st.get("waiting"), list):
+        nst["waiting"] = [_clean_waiting_row(w, own_set) for w in st["waiting"] if isinstance(w, dict) and w.get("project") in own_set]
+    if isinstance(st.get("queues"), list):
+        own_qs = [q for q in st["queues"] if isinstance(q, dict) and q.get("project") in own_set]
+        nst["queues"] = own_qs
+    else:
+        own_qs = []
+    if isinstance(st.get("todo"), list):
+        nst["todo"] = [t for t in st["todo"] if isinstance(t, dict) and t.get("project") in own_set]
+    if isinstance(st.get("plan"), dict):
+        pl = dict(st["plan"])
+        if isinstance(pl.get("lanes"), list):
+            pl["lanes"] = [_clean_plan_lane(ln, own_set) for ln in pl["lanes"] if isinstance(ln, dict) and ln.get("project") in own_set]
+        nst["plan"] = pl
+    if isinstance(st.get("voided"), list):
+        nst["voided"] = [v for v in st["voided"] if isinstance(v, dict) and v.get("project") in own_set]
+    if isinstance(st.get("dep_miss"), list):
+        nst["dep_miss"] = [d for d in st["dep_miss"] if isinstance(d, (list, tuple)) and len(d) >= 1 and d[0] in own_set]
+    if isinstance(st.get("offers"), list):
+        nst["offers"] = [o for o in st["offers"] if isinstance(o, dict) and o.get("project") in own_set]
+    if isinstance(st.get("reg_idle"), dict):
+        own_qkeys = {qslug(q["root"], q["jobs"]) for q in own_qs if q.get("root") and q.get("jobs")}
+        nst["reg_idle"] = {k: v for k, v in st["reg_idle"].items() if k in own_qkeys}
+    if isinstance(st.get("throttle"), dict):
+        th = dict(st["throttle"])
+        if isinstance(th.get("over"), list):
+            th["over"] = [o for o in th["over"] if isinstance(o, dict) and o.get("project") in own_set]
+        nst["throttle"] = th
+    if isinstance(st.get("overrides"), list):
+        nst["overrides"] = _clean_overrides(st["overrides"], own_set)
+    if isinstance(st.get("pool_heads"), dict):
+        ph_allow = allow_ph or set()
+        nst["pool_heads"] = {k: v for k, v in st["pool_heads"].items() if k in ph_allow}
+    if isinstance(st.get("local"), dict):
+        loc = dict(st["local"])
+        if isinstance(loc.get("jobs"), list):
+            loc["jobs"] = [r for r in loc["jobs"] if isinstance(r, dict) and r.get("project") in own_set]
+        nst["local"] = loc
+    if isinstance(st.get("share"), dict):
+        sh = st["share"]
+        nsh = {k: sh[k] for k in ("wait_cap_min", "half_life_h") if k in sh}
+        if isinstance(sh.get("weight"), dict):
+            nsh["weight"] = {k: v for k, v in sh["weight"].items() if k in own_set}
+        if isinstance(sh.get("use"), dict):
+            nsh["use"] = {k: v for k, v in sh["use"].items() if k in own_set}
+            nsh["use_total"] = round(sum(v for v in sh["use"].values() if isinstance(v, (int, float)) and not isinstance(v, bool)), 3)
+        if isinstance(sh.get("run"), list):
+            nsh["run"] = [r for r in sh["run"] if isinstance(r, (list, tuple)) and r and r[0] in own_set]
+        elif isinstance(sh.get("run"), dict):
+            nsh["run"] = {k: v for k, v in sh["run"].items() if k in own_set}
+        nst["share"] = nsh
+    if isinstance(st.get("storage"), dict):
+        sg = st["storage"]
+        nsg = {k: sg[k] for k in ("t", "own") if k in sg}
+        if isinstance(sg.get("local"), dict):
+            nsg["local"] = {k: v for k, v in sg["local"].items() if k in own_set}
+        if isinstance(sg.get("projects"), dict):
+            nsg["projects"] = {k: v for k, v in sg["projects"].items() if v in own_set}
+        if isinstance(sg.get("work"), dict):
+            wk = sg["work"]
+            nwk = {k: wk[k] for k in ("root", "t", "b", "pending", "common") if k in wk}
+            if isinstance(wk.get("projects"), dict):
+                nwk["projects"] = {k: v for k, v in wk["projects"].items() if k in own_set}
+            nsg["work"] = nwk
+        if isinstance(sg.get("wrote"), dict):
+            wr = sg["wrote"]
+            nsg["wrote"] = {k: wr[k] for k in ("since", "b", "n", "pending", "t") if k in wr}
+        nst["storage"] = nsg
+    if isinstance(st.get("disk"), dict):
+        nst["disk"] = {**st["disk"], "now": None}
+    if isinstance(st.get("gpu_procs"), list):
+        clean_gp = []
+        for p in st["gpu_procs"]:
+            if not isinstance(p, dict):
+                continue
+            owner = p.get("owner")
+            if owner == "keepalive":
+                clean_gp.append(p)
+            elif owner == "job":
+                proj = p.get("project")
+                jname = p.get("job")
+                is_own = (proj in own_set) if proj else (
+                    bool(jname) and jname in own_run_names and (jname not in other_run_names or p.get("pid") in own_run_pids)
+                )
+                if is_own:
+                    clean_gp.append(p)
+                else:
+                    clean_gp.append({"uuid": p.get("uuid"), "mb": p.get("mb"), "owner": "other_job"})
+            else:
+                item = {"uuid": p.get("uuid"), "mb": p.get("mb"), "owner": "other"}
+                if p.get("ka"):
+                    item["ka"] = True
+                    for kf in ("hpid", "pid", "t0"):
+                        if kf in p:
+                            item[kf] = p[kf]
+                clean_gp.append(item)
+        nst["gpu_procs"] = clean_gp
+    if "watchdogs" in nst:
+        nst["watchdogs"] = None
+    if isinstance(st.get("guest"), dict) and isinstance(st["guest"].get("back"), list) and st["guest"]["back"]:
+        nst["guest"] = {**st["guest"], "back": ["对方正在使用"]}
+
+    nh["status"] = nst
+    return nh
+
+
+def clean_occ(occ: dict | None, own_projects) -> dict:
+    """时间线占卡/纯 CPU 占用投影的唯一实现（#442，/overview.json 与 /p/<id>/events.json 共用）：
+    本人项目条目原样保留；非本人项目条目仅保留时间区间、卡位与状态供时间线画占位，
+    将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名。"""
+    if not isinstance(occ, dict):
+        return {}
+    own = set(own_projects or ())
+    out: dict = {}
+    for hid, rows in occ.items():
+        if not isinstance(rows, list):
+            continue
+        cleaned = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if r.get("p") in own:
+                cleaned.append({**r, "after": _clean_after(r["after"], own)} if r.get("after") else r)
+            else:
+                cleaned.append({
+                    "p": None,
+                    "n": "他人占用",
+                    "lane": None,
+                    "t0": r.get("t0"),
+                    "t1": r.get("t1"),
+                    "g": list(r.get("g") or []),
+                    "st": r.get("st"),
+                    "other": True,
+                })
+        out[hid] = cleaned
+    return out
 
 
 def _is_other_work(w: dict, person: str, borrowed: bool, other_jobs: set[str]) -> bool:
@@ -1239,15 +1564,15 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     """看的人能看到的全局快照。管理员默认排除他人自动接入的组员服务器（is_other_member_auto，#236）：
     从 hosts、occ、regs（active）中移除，避免混入管理员自用主机与项目视图；fleet 全量保留（含实时样本与 manage），
     若管理员本人恰好是某台 member_auto 的归属人则照常保留。
-    普通用户按白名单取（#17、#211）：VIEW_KEYS 原样；主机只留给他看的（他能用的、他的项目有车道的），
-    整项照给（同一台上别人任务的命令行与日志末尾也在里面：一台主机开给谁，谁就看得到这台上的所有任务，docs/api.md「普通用户看到的」）；
+    普通用户按白名单取（#17、#211、#442）：VIEW_KEYS 原样；主机只留给他看的（他能用的、所属共有池的、他的项目有车道的），
+    并经唯一主机投影 _clean_host 彻底裁剪他人项目/任务/命令/路径/日志/存储/份额明细（仅留匿名资源占位供页面画水位与他项聚合数）；
+    时间线占用 occ 经唯一 clean_occ 脱敏他人项目/任务/车道名；
     项目、已归档的、挪法建议、配色只留他的，登记只留那些主机上他项目的清单（#167）；
     共享盘经 disk.person_storage 仅保留总盘概况与本人目录/告警（叠加可见 scanner 与本人项目的 ours）；
     服务器经 _self_fleet 仅保留持有人是本人的服务器（scope="self"，借用中脱敏对方进程并保留借用人名）；
     共有型算力池经 pool.summary 仅保留所属池聚合概况与本人待放清单（非成员为 None，#212）；
     主备只给 role 与一句通用的话；提醒（notices）、给实验会话的消息（wake）、看板服务所在机的体检（hostcheck，#166）给空值，记录的分类去掉组内的那几类。
-    调度卡（sched，#441）只留本人项目（projects 仅保留 id in acc.projects），移除所有他人项目条目，并附全站活跃人数 people_n 供前端准确计算本人应得份额；
-    主机状态里别人项目的临时指令去掉 by，同时剥离跨主机全站份额 status.share（_ovr_by，#27、#441）。"""
+    调度卡（sched，#441）只留本人项目（projects 仅保留 id in acc.projects），移除所有他人项目条目，并附全站活跃人数 people_n 供前端准确计算本人应得份额。"""
     if not snap:
         return snap
     from . import ephemeral as EP
@@ -1309,7 +1634,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
-    out["hosts"] = [_ovr_by(h, acc.projects, allow_ph) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
+    out["hosts"] = [_clean_host(h, acc.projects, allow_ph) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["rebalance"] = {k: v for k, v in (snap.get("rebalance") or {}).items() if k in acc.projects}
@@ -1317,7 +1642,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     out["regs"] = [{**x, "queues": None if x.get("queues") is None else [q for q in x["queues"] if q.get("project") in acc.projects]}
                    for x in snap.get("regs") or [] if x.get("host") in acc.hosts or any(q.get("project") in acc.projects for q in x.get("queues") or [])]
     occ = snap.get("occ")
-    out["occ"] = {k: v for k, v in occ.items() if k in acc.hosts} if isinstance(occ, dict) else {}
+    out["occ"] = clean_occ({k: v for k, v in occ.items() if k in acc.hosts}, acc.projects) if isinstance(occ, dict) else {}
     sv = snap.get("server")
     out["server"] = {"role": sv.get("role"), "say": STANDBY_SAY if sv.get("role") == "standby" else ""} if isinstance(sv, dict) else None
     sc = snap.get("sched")

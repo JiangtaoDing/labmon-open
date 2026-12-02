@@ -599,7 +599,7 @@ def script_arg(args, cwd):
 
 # ---------- 他项聚合负载（#197：fit --list 与 labmon status 共用，绝不暴露他人项目名/任务名） ----------
 def _match_proj(p, project):
-    if project is None:
+    if p is None or project is None:
         return False
     if isinstance(project, (set, frozenset, tuple, list)):
         return p in project
@@ -609,7 +609,8 @@ def _match_proj(p, project):
 def other_load(st, project):
     """统计一台主机 status.json 上除 project（单个项目 id、项目集合或 None）外其他项目的聚合负载：
     返回 {"running": 在跑数（不含占位）, "queued": 排队数（不含占位、不含暂停清单）, "until": 预计最晚忙到时刻（epoch 秒或 None）}。
-    只读已有 status.json 的 running、todo、waiting、plan，不暴露他人项目名或任务名。"""
+    project 可为单个项目 id、None（统计全部）或项目 id 集合（供 users._clean_host / worker.cli.format_status 计算普通用户脱敏汇总）。
+    支持读取已脱敏状态中的匿名聚合字段 status.other_load（仅含 queued/until 纯数字），绝不暴露他人项目名或任务名。"""
     if not isinstance(st, dict):
         return {"running": 0, "queued": 0, "until": None}
     run_n = 0
@@ -659,9 +660,12 @@ def other_load(st, project):
             q_todo += 1
     q_plan, until = 0, None
     for ln in (st.get("plan") or {}).get("lanes") or []:
-        if not isinstance(ln, dict) or _match_proj(ln.get("project"), project):
+        if not isinstance(ln, dict):
             continue
-        is_paused = (ln.get("project"), ln.get("root"), ln.get("queue")) in paused_lanes
+        lp = ln.get("project")
+        if _match_proj(lp, project):
+            continue
+        is_paused = (lp, ln.get("root"), ln.get("queue")) in paused_lanes
         for j in ln.get("jobs") or []:
             if not isinstance(j, dict) or is_hold(j.get("name")):
                 continue
@@ -682,7 +686,16 @@ def other_load(st, project):
         if (p, w.get("root"), w.get("queue")) in paused_lanes:
             continue
         q_wait += 1
-    return {"running": run_n, "queued": max(q_todo, q_plan, q_wait), "until": until}
+    queued = max(q_todo, q_plan, q_wait)
+    agg = st.get("other_load")
+    if isinstance(agg, dict):
+        q_extra = int(agg.get("queued") or 0)
+        if q_extra > 0:
+            queued += q_extra
+        au = agg.get("until")
+        if isinstance(au, (int, float)) and not isinstance(au, bool) and au > 0:
+            until = float(au) if until is None or float(au) > until else until
+    return {"running": run_n, "queued": queued, "until": until}
 
 
 def other_load_text(load, now=None, show_until=False):

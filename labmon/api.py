@@ -58,7 +58,12 @@ def borrow_text(b: dict | None) -> str:
     """借来的主机那一句（labmon host list、labmon borrow 列表、labmon status 的主机行共用）。"""
     if not b:
         return ""
-    return ("换给自己借来的" if b.get("swap") else f"借 {b['holder']}（{fmt_time(b['since'])} 起）") + (f"，约定 {fmt_time(b['until'])} 还" if b.get("until") else "") \
+    if b.get("swap"):
+        head = "换给自己借来的"
+    else:
+        who = f"借 {b['holder']}" if b.get("holder") else "借用主机"
+        head = f"{who}（{fmt_time(b['since'])} 起）" if b.get("since") else who
+    return head + (f"，约定 {fmt_time(b['until'])} 还" if b.get("until") else "") \
         + (f"，只给 {'、'.join(b['for'])} 用" if b.get("for") else "")
 
 
@@ -142,6 +147,8 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         }
         if who is None or who.role == "admin":
             row["users"] = list(raw.get("users") or []) if isinstance(raw.get("users"), list) else []
+        elif isinstance(row.get("borrow"), dict):
+            row["borrow"] = {k: row["borrow"][k] for k in U.SELF_BORROW_KEYS if k in row["borrow"]} or None
         if tr == "agent":
             row["agent"] = AG.host_runtime_view(hid)
         out.append(row)
