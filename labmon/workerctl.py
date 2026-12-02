@@ -33,7 +33,7 @@ from pathlib import Path
 from . import agent as AG
 from . import lan as L
 from . import lease as LS
-from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_other_private_host, is_pool_id, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
+from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_other_private_host, is_personal_host, is_pool_id, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -168,7 +168,7 @@ def worker_env(h: dict) -> str:
     parts = [f"{name}={shell_path(str(value))}" for name, value in pairs if value]
     if h.get("member_auto"):
         parts.append("LABMON_NO_KA=1")
-    if h.get("member_restrict"):
+    if h.get("member_restrict") or (is_personal_host(h) and is_standalone(h)):
         parts.append("LABMON_RESTRICT_PROJECTS=1")
     if is_standalone(h):
         parts.append("LABMON_STANDALONE=1")
@@ -694,10 +694,11 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
     return results
 
 
-def _check_standalone_root(h: dict, root: str) -> str | None:
+def _check_standalone_root(h: dict, root: str, *, who=None) -> str | None:
     """看板侧独立主机路径边界前置校验（复用 worker.pure.sensitive_root_reason 与 standalone_root_inside，与 worker/common.py:queue_root_ok 同口径，防旧 worker 绕过）：
     - 始终执行敏感系统目录、根目录、.. 与控制字符校验；
-    - 未开 allow_outside_root 时，若 data_root 与 root 均为明确路径（或本机无 ssh 可展开）则校验位于合法项目边界内；远端含 ~ 的另由远端 worker 经 realpath 校验。"""
+    - 未开 allow_outside_root 时（以及个人共享独立机上的非机主，含被共享管理员，绝不受机主 allow_outside_root 豁免），
+      若 data_root 与 root 均为明确路径（或本机无 ssh 可展开）则校验位于合法项目边界内；远端含 ~ 的另由远端 worker 经 realpath 校验。"""
     if not is_standalone(h):
         return None
     from .worker import pure as _WP
@@ -708,7 +709,8 @@ def _check_standalone_root(h: dict, root: str) -> str | None:
         rt = root
     if bad := _WP.sensitive_root_reason(rt):
         return bad
-    if h.get("allow_outside_root"):
+    from . import users as _U
+    if h.get("allow_outside_root") and not _U.is_non_owner_personal(who, h):
         return None
     dr = str(h.get("data_root") or "")
     if not dr:
@@ -750,8 +752,8 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         target_h = next((x for x in all_hosts() if str(x.get("id")) == str(hid)), None) or h
         if is_other_private_host(target_h, who):
             return 2, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用"
-    if sub == "add" and not is_pool_id(hid) and args:
-        if bad := _check_standalone_root(h, args[0]):
+    if (sub == "add" or (sub == "fit" and opts.get("list"))) and not is_pool_id(hid) and args:
+        if bad := _check_standalone_root(h, args[0], who=who):
             return 2, bad
     user_fence = opts.pop("user_fence", None)
     user_fence_child = bool(opts.pop("user_fence_child", False))
@@ -767,7 +769,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     hq = shlex.quote(hid)
     def _wcmd(hc: dict) -> str:
         we = worker_env(hc)
-        if sub == "add" and isinstance(user_fence, str) and user_fence.strip():
+        if sub in ("add", "fit") and isinstance(user_fence, str) and user_fence.strip():
             extra_f = f"LABMON_USER_FENCE={shell_path(user_fence.strip())}"
             if user_fence_child:
                 extra_f += " LABMON_USER_FENCE_CHILD=1"

@@ -43,7 +43,7 @@ from . import renew as R
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_other_private_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
@@ -452,22 +452,41 @@ def _expire(t: float) -> None:
 
 
 def _host_allowed_projects(h: dict) -> set[str] | None:
-    """个人私有独立主机或自动接入组员服务器（#224/#479）有明确归属人时，返回其允许下发历史/eta/sched 及放行的项目集合：
-    - 归属普通用户：仅限该用户本人名下项目；
-    - 归属管理员：仅限该管理员本人名下与历史无主项目（不包含他人私人项目）；
-    - 无归属人（公共主机）：返回 None（不限）。"""
-    owner = h.get("owner")
-    if not owner and h.get("member_auto"):
-        us = h.get("users") or []
-        owner = us[0] if us else None
-    if not owner:
+    """个人主机（个人独立主机或自动接入组员服务器，#224/#479/#481）允许下发历史/eta/sched 及放行的项目集合：
+    - 非个人主机（公共集群机、公共固定独立机、借用机）：返回 None（不限）；
+    - 自动接入组员服务器（member_auto）：仅限持有人本人名下项目；
+    - 个人独立主机（含已共享给他人/管理员的个人机）：取机主本人与 host_users(h) 全部授权账号名下项目并集
+      （普通账号含其名下项目；管理员账号含其名下与历史无主项目，绝不含未授权他人的私人项目）。"""
+    if not is_personal_host(h):
         return None
-    acc = U.account(owner)
-    if acc and acc.get("role") == "admin":
-        want = acc["name"]
-        return {pid for pid in registered() if U.owner_of(pid) in (None, want)}
-    want = acc["name"] if acc else owner
-    return {pid for pid in registered() if U.owner_of(pid) == want}
+    owner = host_owner(h)
+    accts: set[str] = set()
+    if owner:
+        accts.add(owner)
+    if not h.get("member_auto"):
+        accts.update(host_users(h))
+    if not accts:
+        return set()
+    want_names: set[str] = set()
+    allow_unowned = False
+    for u in accts:
+        acc = U.account(u)
+        if acc:
+            want_names.add(acc["name"])
+            if acc.get("role") == "admin":
+                allow_unowned = True
+        else:
+            want_names.add(u)
+    want_low = {x.lower() for x in want_names}
+    allowed: set[str] = set()
+    for pid in registered():
+        po = U.owner_of(pid)
+        if po is None:
+            if allow_unowned:
+                allowed.add(pid)
+        elif po in want_names or po.lower() in want_low:
+            allowed.add(pid)
+    return allowed
 
 
 def load_board_hist_resets(now: float | None = None) -> list[dict]:
@@ -590,19 +609,20 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                 sh["pool"] = hp["id"]
                 if pw_by_pool.get(hp["id"]):
                     sh["person_weight"] = dict(pw_by_pool[hp["id"]])
-        allowed = _host_allowed_projects(h) if (standalone or member_auto) else None
+        is_pers = is_personal_host(h)
+        allowed = _host_allowed_projects(h) if is_pers else None
         if allowed is not None:
-            # 普通用户归属外部机 / 自动接入的组员服务器：eta.json 与 sched.json 仅保留本人获准项目，绝不泄露他人项目名、任务名或预计结束时刻
+            # 个人独立主机 / 自动接入组员服务器：eta.json 与 sched.json 仅保留机主及授权成员获准项目，并随 sched.json 下发 allowed_projects 硬隔离
             for k in ("weight", "pause", "focus", "owner"):
                 if isinstance(sh.get(k), dict):
                     sh[k] = {p: v for p, v in sh[k].items() if p in allowed}
             h_jobs = {k: v for k, v in jobs.items() if k.partition("|")[0] in allowed}
             h_prog = [k for k in by_prog if k.partition("|")[0] in allowed]
-            if member_auto:
+            if is_pers:
                 sh["allowed_projects"] = sorted(allowed)
         else:
             h_jobs, h_prog = jobs, by_prog
-            if member_auto:
+            if standalone or member_auto:
                 sh["allowed_projects"] = None
         if standalone:
             sh["standalone"] = True
@@ -647,7 +667,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
          "lan_off": lan_off, "auto": h.get("worker") == "auto", "member_auto": is_ma,
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
-         "public_standalone": is_public_standalone(h),
+         "host_kind": host_kind(h), "shared_count": len(host_shared_users(h)),
          "owner": h.get("owner"), "data_root": h.get("data_root"),
          "allow_outside_root": bool(h.get("allow_outside_root")),
          "disk_warn_gb": h.get("disk_warn_gb"), "disk_stop_gb": h.get("disk_stop_gb"), "disk_quota_gb": h.get("disk_quota_gb"),
@@ -1177,7 +1197,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
         in_fleet = bool(c.get("member_auto")) or str(e["id"]) in fids
         pk = host_platform(c, fleet_ids=fids)
-        is_priv = is_other_private_host(c, None)
+        is_priv = is_personal_host(c)
         if e.get("lan_off"):
             pass
         elif e.get("error"):
@@ -1240,8 +1260,22 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                 elif proj_is_user and not is_priv:
                     if per_user is not None and proj_owner:
                         per_user.setdefault(proj_owner, []).append(msg)
-                elif is_priv and per_host is not None:
-                    per_host.setdefault(e["id"], []).append(msg)
+                elif is_priv:
+                    # 个人主机（含已共享个人机）的项目缺文件告警定向推给项目主人；无主项目归管理员，仅推给获权使用该机的管理员，绝不泄露给普通机主
+                    if proj_owner and per_user is not None:
+                        per_user.setdefault(proj_owner, []).append(msg)
+                    elif proj_owner is None and per_user is not None:
+                        adm_targets = [
+                            acc["name"] for u in dict.fromkeys(x for x in [host_owner(c), *host_shared_users(c)] if x)
+                            if (acc := U.account(u)) and acc.get("role") == "admin"
+                        ]
+                        if adm_targets:
+                            for an in adm_targets:
+                                per_user.setdefault(an, []).append(msg)
+                        elif per_host is not None:
+                            per_host.setdefault(e["id"], []).append(msg)
+                    elif per_host is not None:
+                        per_host.setdefault(e["id"], []).append(msg)
         if e.get("status") is not None:
             hs["miss"] = list(miss)
             hs["active_projects"] = sorted(status_active_projects(e["status"]))

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 
-from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, is_other_private_host, member_owner, pool_host_id, pools
+from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
 from .worker.common import GUEST_STUCK_S
 from .worker.pure import is_hold, person_use
@@ -342,6 +342,16 @@ def _is_reverse(opt: dict, pdir: dict | None, urgent: set[str]) -> bool:
     return pdir["dst"] in srcs and opt["target"] in pdir["src"]
 
 
+def _priv_host_allows_project(cfg_h: dict, proj: str, owner_fn) -> bool:
+    """个人主机（含已共享的个人独立主机与 member_auto）是否允许项目 proj 参与负载均衡/链路建议（#236/#479/#481）。"""
+    if not is_personal_host(cfg_h):
+        return True
+    po = owner_fn(proj) if owner_fn else None
+    if po:
+        return not is_other_private_host(cfg_h, po)
+    return is_admin_private_host(cfg_h)
+
+
 def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = None, *,
             scope_hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
     """各项目的挪法建议 {项目: 建议}。hosts：工作台这一轮的各主机（worker 状态在 status，借用的 borrow.late 已由 borrow.check 补上）；
@@ -376,11 +386,11 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     else:
         scope_h = scope_hosts
     cfg_by_id = {str(x["id"]): x for x in scope_h if isinstance(x, dict) and x.get("id")}
-    has_priv = any(is_other_private_host(cfg_by_id.get(str(e["id"]), e), None) for e in hosts)
-    owner_fn = acc_fn = None
+    has_priv = any(is_personal_host(cfg_by_id.get(str(e["id"]), e)) for e in hosts)
+    owner_fn = None
     if has_priv:
         from . import users as U
-        owner_fn, acc_fn = U.owner_of, U.account
+        owner_fn = U.owner_of
     scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
     if pool_map is None:
         try:
@@ -404,11 +414,8 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             got = st.get("offers") or []
         else:
             got = (e.get("offers_kept") or {}).get("offers") or []
-        priv_h = is_other_private_host(cfg_by_id.get(str(e["id"]), e), None)
-        ma_owner = (member_owner(e) or str(e.get("owner") or "").strip().lower() or None) if priv_h else None
-        ma_acc = acc_fn(ma_owner) if (ma_owner and acc_fn) else None
-        ma_admin = bool(ma_acc and ma_acc.get("role") == "admin")
         eid = str(e["id"])
+        cfg_h = cfg_by_id.get(eid, e)
         tgt_pool = host_pool_id.get(eid)
         tgt_excl = eid in excl_hosts
         for o in got:
@@ -419,16 +426,8 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                 # 共有算力池清单的分流建议只允许指向池外可用主机（#498）：双保险拒绝同机、独占池主机与同池兄弟主机，防配置切换瞬间或旧版 worker 误报
                 if o.get("local") or tgt_excl or (tgt_pool and (tgt_pool in src_pools or "pool" in src_pools)):
                     continue
-            if priv_h:
-                # 个人私有主机（member_auto 与私人独立机，#236/#479）绝不向非归属人项目产出挪法建议或 why
-                if not ma_owner:
-                    continue
-                po = (owner_fn(proj) or "").lower() if owner_fn else ""
-                if ma_admin:
-                    if po and po != ma_owner:
-                        continue
-                elif po != ma_owner:
-                    continue
+            if not _priv_host_allows_project(cfg_h, proj, owner_fn):
+                continue
             sc = scope_cache.get(proj)
             if sc is None:
                 sc = scope_cache[proj] = PJ.compute_scope(proj, hosts=scope_h, pool_map=pm)
@@ -635,11 +634,12 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float) -> list[dic
     direct_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
     serial_next: dict[tuple[str, str], set[tuple[str, str]]] = {}
     free_cands: list[tuple[dict, int]] = []
-    has_priv = any(is_other_private_host(e, None) for e in hosts)
-    owner_fn = acc_fn = None
+    cfg_by_id = {str(x["id"]): x for x in active_hosts() if isinstance(x, dict) and x.get("id")}
+    has_priv = any(is_personal_host(cfg_by_id.get(str(e["id"]), e)) for e in hosts)
+    owner_fn = None
     if has_priv:
         from . import users as U
-        owner_fn, acc_fn = U.owner_of, U.account
+        owner_fn = U.owner_of
 
     for e in hosts:
         if e.get("ephemeral") or e.get("lan_off"):
@@ -705,16 +705,7 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float) -> list[dic
         return []
 
     def can_use(e: dict, proj: str) -> bool:
-        if not is_other_private_host(e, None):
-            return True
-        mo = member_owner(e) or str(e.get("owner") or "").strip().lower() or None
-        if not mo:
-            return False
-        ma = acc_fn(mo) if acc_fn else None
-        po = (owner_fn(proj) or "").lower() if owner_fn else ""
-        if ma and ma.get("role") == "admin":
-            return not po or po == mo
-        return po == mo
+        return _priv_host_allows_project(cfg_by_id.get(str(e["id"]), e), proj, owner_fn)
 
     out: list[dict] = []
     for up_key, up in sorted(blocked_up.items()):

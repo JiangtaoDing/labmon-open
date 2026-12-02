@@ -424,6 +424,16 @@ def main(argv=None):
         if a.list:
             if len(a.args) != 2:
                 ap.error("fit --list 需要 ROOT JOBS")
+            if os.environ.get("LABMON_USER_FENCE"):
+                try:
+                    uf = os.environ.get("LABMON_USER_FENCE")
+                    uf_child = os.environ.get("LABMON_USER_FENCE_CHILD") == "1"
+                    root = os.path.abspath(a.args[0])
+                    _C.queue_user_fence_ok(root, uf, require_child=uf_child)
+                    _C.queue_user_fence_ok(os.path.join(root, a.args[1]), uf, require_child=uf_child)
+                except (OSError, ValueError) as e:
+                    print(str(e), file=sys.stderr)
+                    return 2
             return _FT.fit_list(p, a.args[0], a.args[1], a.project, [h for h in (a.hosts or "").split(",") if h], a.json)
         if not a.args:
             ap.error("fit 需要任务名")

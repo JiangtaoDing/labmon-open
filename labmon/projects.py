@@ -36,7 +36,7 @@ from stat import S_ISDIR
 from . import lan as L
 from . import workerctl as W
 from .config import (HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
-                     host_users, is_admin_private_host, is_other_private_host, is_pool_id, load, member_owner, pool_host_id, pool_id_of, pools, resolve_pool, sched,
+                     host_owner, host_users, is_admin_private_host, is_other_private_host, is_pool_id, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
 from .state import load_json, load_rows, save_json, snapshot, state_dir, state_root, write_atomic
@@ -485,7 +485,7 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_o
                         elif is_other_private_host(h, who):
                             # 管理员不能新增他人个人私有主机（#236/#479）
                             if s not in old_set:
-                                holder = h.get("member_holder") or member_owner(h) or h.get("owner") or "他人"
+                                holder = h.get("member_holder") or host_owner(h) or "他人"
                                 raise ConfigError(f"{s} 是 {holder} 的个人私有主机，不能由他人加入项目可用算力")
                         key = s
                 if key not in seen:

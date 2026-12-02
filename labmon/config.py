@@ -423,39 +423,86 @@ def is_other_member_auto(h: dict | None, who=None) -> bool:
     return not owner or owner != name
 
 
-def is_other_private_host(h: dict | None, who=None) -> bool:
-    """判断主机 h 是否属于他人（非 who 本人）的个人私有主机（唯一实现，#479）：
-    - 自动接入的组员服务器（member_auto）：复用 is_other_member_auto(h, who)；
-    - 独立私有主机（is_standalone(h) 且 host_share(h) == "private"）：有明确归属账号 owner 时，
-      who 为 None（全局/非本人视角）视为他人私有返回 True；
-      who 为账号名或带 .name 的 Ident 时，归属账号与 who 一致返回 False，其余返回 True；
-      未设 owner（公共独立机或无主独立机）返回 False。
-    个人私有主机默认严格仅归 owner 本人独占使用与管理，即便管理员也不应可见、可用或代管。"""
+def host_owner(h: dict | None) -> str | None:
+    """主机归属账号（小写，唯一实现，#481）：
+    - 自动接入组员服务器（member_auto）：复用 member_owner(h)；
+    - 非借用独立主机（is_standalone）：取 h["owner"]（小写）；
+    - 其余（公共集群机、借用机、未填 owner 的公共固定独立机）：返回 None。
+    配置态与 overview._host_entry() 快照态 100% 等价。"""
+    if not h:
+        return None
+    if h.get("member_auto"):
+        return member_owner(h)
+    if is_standalone(h) and not h.get("borrow"):
+        return str(h.get("owner") or "").strip().lower() or None
+    return None
+
+
+def is_personal_host(h: dict | None) -> bool:
+    """判断主机 h 是否属于个人主机（所有权与管理权的唯一判定，#481）：
+    自动接入组员服务器（member_auto）或填了 owner 的非借用独立主机。
+    配置态与 overview._host_entry() 快照态 100% 等价（不依赖 users 或 user_root_prefix）。"""
     if not h:
         return False
-    if is_other_member_auto(h, who):
-        return True
-    if not is_standalone(h) or host_share(h) != "private" or is_public_standalone(h):
-        return False
-    owner = str(h.get("owner") or "").strip().lower()
-    if not owner:
+    return bool(h.get("member_auto")) or (is_standalone(h) and not h.get("borrow") and bool(host_owner(h)))
+
+
+def host_shared_users(h: dict | None) -> list[str]:
+    """个人独立主机已显式共享的他人账号列表（小写去重，不含机主本人，唯一实现，#481）。
+    仅对非 member_auto 的个人独立主机返回 [u for u in host_users(h) if u != host_owner(h)]，其余返回 []。"""
+    if not h or h.get("member_auto") or not is_personal_host(h):
+        return []
+    owner = host_owner(h)
+    return [u for u in host_users(h) if u != owner]
+
+
+def host_kind(h: dict | None) -> str:
+    """主机三态分类标签（唯一实现，#481）："public" | "personal" | "owner_shared"。
+    - 非个人主机（公共固定独立机、集群机、借用机）："public"；
+    - 个人主机未共享（含 member_auto）："personal"；
+    - 个人独立主机已共享给他人（配置态 host_shared_users 非空，或快照态透传 host_kind="owner_shared" / shared_count>0）："owner_shared"。
+    配置态与 overview._host_entry() 快照态 100% 等价。"""
+    if not is_personal_host(h):
+        return "public"
+    if h.get("member_auto"):
+        return "personal"
+    if host_shared_users(h):
+        return "owner_shared"
+    if h.get("host_kind") == "owner_shared" or (isinstance(h.get("shared_count"), int) and h["shared_count"] > 0):
+        return "owner_shared"
+    return "personal"
+
+
+def is_other_private_host(h: dict | None, who=None) -> bool:
+    """判断主机 h 对 who 而言是否属于他人不可见的个人私有主机（唯一实现，#479/#481）：
+    - who 为 None（全局/非本人视角）：等价于 is_personal_host(h)；
+    - 给了 who 时：
+      * member_auto 复用 is_other_member_auto(h, who)；
+      * 个人独立主机返回 name != owner and name not in host_users(h)（管理员与普通用户一视同仁，未显式列入 users 均不可见不可用）；
+      * 非个人主机（含 owner 留空的公共固定独立机与集群机）返回 False。"""
+    if not h:
         return False
     if who is None:
-        return True
+        return is_personal_host(h)
+    if h.get("member_auto"):
+        return is_other_member_auto(h, who)
+    if not is_personal_host(h):
+        return False
+    owner = host_owner(h)
     name = (who.name if hasattr(who, "name") else str(who)).strip().lower()
-    return owner != name
+    return name != owner and name not in host_users(h)
 
 
 def is_admin_private_host(h: dict) -> bool:
-    """判断主机 h 是否属于管理员账号的个人私有主机（供历史无主项目后台采集与前台管理员权限对齐，#479）。"""
-    if not h or not is_other_private_host(h, None):
+    """判断主机 h 是否属于管理员可使用的个人主机（机主为管理员，或已显式共享给某管理员账号的个人独立主机），
+    供历史无主项目（owner=None）前后台采集、compute_scope 与 rebalance 权限对齐（#479/#481）。"""
+    if not h or not is_personal_host(h):
         return False
-    owner = member_owner(h) if h.get("member_auto") else str(h.get("owner") or "").strip().lower()
-    if not owner:
+    accts = [x for x in [host_owner(h), *host_shared_users(h)] if x]
+    if not accts:
         return False
     from .users import account as _account
-    acc = _account(owner)
-    return bool(acc and acc.get("role") == "admin")
+    return any((acc := _account(u)) is not None and acc.get("role") == "admin" for u in accts)
 
 
 def own_hosts(who=None, *, hosts: list[dict] | None = None) -> list[dict]:
@@ -752,30 +799,20 @@ def host_users(h: dict | None) -> list[str]:
 
 
 def is_public_standalone(h: dict | None) -> bool:
-    """判定是否为需按用户目录围栏隔离的公共固定独立主机（唯一实现，#423）：
-    独立主机且非借用/非个人自动接入，满足显式配置了主机级 user_root_prefix，
-    或已授权普通用户（host_users 非空）且非单一 owner 私有个人机。"""
+    """判定是否为公共固定独立主机（唯一实现，#423/#481）：
+    独立主机、非借用、非自动接入组员服务器，且 owner 留空（凡填了 owner 的独立机一律为个人独立主机）。
+    配置态与 overview._host_entry() 快照态 100% 等价。"""
     if not h or not is_standalone(h) or h.get("borrow") or h.get("member_auto"):
         return False
-    if h.get("public_standalone"):
-        return True
-    if h.get("user_root_prefix"):
-        return True
-    us = host_users(h)
-    if not us:
-        return False
-    owner = str(h.get("owner") or "").strip().lower()
-    if owner and us == [owner]:
-        return False
-    return True
+    return not host_owner(h)
 
 
 @_hosts_edit
 def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = False) -> str:
-    """「组内服务器 → 人员」里改一个普通用户能用哪些主机（#167/#479）：主机清单各 [[hosts]] 块的 users 里加上或去掉 name，只改动到的那几块的这一行
+    """「组内服务器 → 人员」里改一个普通用户能用哪些主机（#167/#479/#481）：主机清单各 [[hosts]] 块的 users 里加上或去掉 name，只改动到的那几块的这一行
     （去空了删掉这一行）。hosts 里不在主机清单的报错。
-    removing=False（常规分配）：禁止将他人个人私有主机分配给 name，且跳过 name 本人私有独立机避免前端未展示时误删其 users；
-    removing=True（users.remove 删号清理）：照常清空 name 在所有主机中的 users 项。返回说明。"""
+    removing=False（常规公共主机分配）：禁止分配任何个人主机，且写回循环一律跳过 is_personal_host(rh)，防止管理员保存公共机分配时误删个人机主或共享授权；
+    removing=True（users.remove 删号清理）：照常清空 name 在所有主机（含他人共享的个人主机）中的 users 项。返回说明。"""
     p, low = hosts_file(), name.strip().lower()
     lines = p.read_text().splitlines(keepends=True) if p.exists() else []
     bl = _blocks(lines, "[[hosts]]")
@@ -788,20 +825,20 @@ def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = Fal
     if local:
         raise ConfigError(f"看板本机不能开给普通用户：{'、'.join(local)}")
     if not removing:
-        priv = sorted(hid for hid in hosts if is_other_private_host(raw.get(hid), name))
+        priv = sorted(hid for hid in hosts if is_personal_host(raw.get(hid)))
         if priv:
-            raise ConfigError(f"他人个人私有主机不能分配给 {name}：{'、'.join(priv)}")
+            raise ConfigError(f"个人私有主机不能经账号主机分配修改（由机主独立管理共享）：{'、'.join(priv)}")
     add, rm = [], []
     for s, end, bid in reversed(bl):
         if not bid:
             continue
         rh = raw.get(bid, {})
+        if not removing and is_personal_host(rh):
+            continue
         cur = [str(x) for x in rh.get("users") or []] if isinstance(rh.get("users"), list) else []
         has = low in [x.strip().lower() for x in cur]
         want = bid in hosts
         if has == want:
-            continue
-        if not removing and not want and is_other_private_host(rh, None) and not is_other_private_host(rh, name):
             continue
         new = cur + [name] if want else [x for x in cur if x.strip().lower() != low]
         (add if want else rm).append(bid)

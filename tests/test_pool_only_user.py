@@ -465,9 +465,10 @@ exclusive = true
         self.assertIn("labmon project init pool:a100 pa", qe.exception.msg)
 
         # 5e. api.worker fit 仅在 rc == 255 时回退下一台，遇业务错（rc == 2）立即返回
+        alice_root = f"{self.shared / 'alice_work'}/projects/pa"
         fit_calls = []
         with mock.patch.object(W, "run_out", side_effect=lambda *a, **k: fit_calls.append(a[1]) or (2, "清单不存在\n")):
-            rf = A.worker("fit", "pool:a100", ["/r", "q.txt"], project="pa", lst=True, who=self.alice)
+            rf = A.worker("fit", "pool:a100", [alice_root, "q.txt"], project="pa", lst=True, who=self.alice)
         self.assertEqual(rf["rc"], 2)
         self.assertEqual(len(fit_calls), 1)
 
@@ -478,7 +479,7 @@ exclusive = true
             return (255, "ssh fail") if len(fit_calls2) == 1 else (0, "ok\n")
 
         with mock.patch.object(W, "run_out", side_effect=fit_255_then_ok):
-            rf2 = A.worker("fit", "pool:a100", ["/r", "q.txt"], project="pa", lst=True, who=self.alice)
+            rf2 = A.worker("fit", "pool:a100", [alice_root, "q.txt"], project="pa", lst=True, who=self.alice)
         self.assertEqual(rf2["rc"], 0)
         self.assertEqual(len(fit_calls2), 2)
 

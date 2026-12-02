@@ -33,7 +33,7 @@ from pathlib import Path
 from . import lease as LS
 from . import users as U
 from .config import (
-    STANDALONE_DATA_ROOT, STALE_S, active_hosts, is_agent, is_standalone,
+    STANDALONE_DATA_ROOT, STALE_S, active_hosts, is_agent, is_personal_host, is_standalone,
 )
 from .records import log_events
 from .state import file_sig, load_json, save_json, state_dir, state_root, write_atomic
@@ -550,7 +550,8 @@ def _host_cfg_payload(h: dict) -> dict:
         "disk_quota_gb": h.get("disk_quota_gb"),
         "ka_bin": h.get("ka_bin"),
         "member_auto": bool(h.get("member_auto")),
-        "member_restrict": bool(h.get("member_restrict")),
+        "member_restrict": bool(h.get("member_restrict")) or (is_personal_host(h) and is_standalone(h)),
+        "restrict_projects": bool(h.get("member_restrict")) or (is_personal_host(h) and is_standalone(h)),
     }
 
 
@@ -956,7 +957,7 @@ def _worker_env_dict(h: dict) -> dict[str, str]:
         env["LABMON_LOCAL"] = str(h["local_dir"])
     if h.get("member_auto"):
         env["LABMON_NO_KA"] = "1"
-    if h.get("member_restrict"):
+    if h.get("member_restrict") or (is_personal_host(h) and is_standalone(h)):
         env["LABMON_RESTRICT_PROJECTS"] = "1"
     if is_standalone(h):
         env["LABMON_STANDALONE"] = "1"
@@ -983,7 +984,7 @@ def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, 
     env = _worker_env_dict(h)
     user_fence = opts.pop("user_fence", None)
     user_fence_child = bool(opts.pop("user_fence_child", False))
-    if sub == "add" and isinstance(user_fence, str) and user_fence.strip():
+    if sub in ("add", "fit") and isinstance(user_fence, str) and user_fence.strip():
         env["LABMON_USER_FENCE"] = user_fence.strip()
         if user_fence_child:
             env["LABMON_USER_FENCE_CHILD"] = "1"

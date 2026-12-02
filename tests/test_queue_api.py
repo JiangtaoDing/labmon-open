@@ -966,7 +966,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         pub_root = self.base / "pub_work"
         pub_root.mkdir(parents=True, exist_ok=True)
 
-        # 1. is_public_standalone 判定：公共多人 / 管理员加 users 独立机为 True，私有单人机与管理员独用机为 False
+        # 1. is_public_standalone 判定（#481 新模型）：owner 留空的独立机一律为公共固定独立机，填了 owner 的一律为个人独立机
         pub_host = CF.host_defaults({
             "id": "pub-gpu", "transport": "agent", "standalone": True,
             "data_root": str(pub_root), "users": ["amy", "bob"], "label": "公共固定机",
@@ -979,8 +979,12 @@ class QueueOpsAndServerTest(unittest.TestCase):
             "id": "priv-mac", "transport": "agent", "standalone": True,
             "data_root": str(pub_root), "owner": "amy", "users": ["amy"],
         })
-        admin_only = CF.host_defaults({
+        admin_personal = CF.host_defaults({
             "id": "adm-box", "transport": "agent", "standalone": True,
+            "data_root": str(pub_root), "owner": "boss", "users": ["boss"],
+        })
+        pub_no_users = CF.host_defaults({
+            "id": "pub-empty", "transport": "agent", "standalone": True,
             "data_root": str(pub_root),
         })
         custom_urp_host = CF.host_defaults({
@@ -990,8 +994,9 @@ class QueueOpsAndServerTest(unittest.TestCase):
         })
         self.assertTrue(CF.is_public_standalone(pub_host))
         self.assertTrue(CF.is_public_standalone(pub_single_u))
+        self.assertTrue(CF.is_public_standalone(pub_no_users))
         self.assertFalse(CF.is_public_standalone(priv_host))
-        self.assertFalse(CF.is_public_standalone(admin_only))
+        self.assertFalse(CF.is_public_standalone(admin_personal))
         self.assertTrue(CF.is_public_standalone(custom_urp_host))
 
         # 非法主机级 user_root_prefix 被 host_defaults 拦截

@@ -42,7 +42,7 @@ from pathlib import Path
 from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_users, is_other_private_host, is_pool_id, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_owner, host_users, is_other_private_host, is_personal_host, is_pool_id, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import is_hold, other_load, pool_id_of, same_list  # noqa: F401 — 与 worker 共用唯一实现
@@ -1118,14 +1118,14 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                     "setup": setup_until, "lock": u["lock"] if (u.get("lock") or 0) > t else None,
                     "seen": max([x["seen"] or 0 for x in ss + ts] or [0]) or None,
                     "sessions": sorted(ss, key=lambda x: -(x["seen"] or 0)), "tokens": sorted(ts, key=lambda x: -(x["t"] or 0)),
-                    # 能用的主机（主机清单 [[hosts]] 里列着这人的，#167/#479；排除个人私有主机与自动接入组员服务器，避免暴露私有机或分配保存时误改）
-                    "hosts": [str(h["id"]) for h in hs if not is_other_private_host(h, None) and k.lower() in host_users(h)] if u.get("role") != "admin" else None,
+                    # 能用的主机（主机清单 [[hosts]] 里列着这人的，#167/#479/#481；排除所有个人主机与自动接入组员服务器，避免暴露私有机或分配保存时误改他人共享）
+                    "hosts": [str(h["id"]) for h in hs if not is_personal_host(h) and k.lower() in host_users(h)] if u.get("role") != "admin" else None,
                     "member_hosts": [str(h["id"]) for h in hs if h.get("member_auto") and k.lower() in host_users(h)],
                     "pools": list(PO.user_pools(u_ident, pm)),
                     "projects": sorted(p for p, o in owners.items() if o == k),
                     "archived": sorted(arch_by_owner.get(k, []), key=lambda x: x["id"])})
     pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]), "returned": bool(h.get("returned"))}
-            for h in hs if "id" in h and share_host(h) and not h.get("borrow") and not is_other_private_host(h, None)]
+            for h in hs if "id" in h and share_host(h) and not h.get("borrow") and not is_personal_host(h)]
     result = {"users": out, "admins": len(_admins(d)), "roles": ROLES, "scope_info": scope_info(), "hosts": pick}
     if directory:
         from . import fleet as F
@@ -1288,21 +1288,80 @@ def is_external_host(h: dict | None) -> bool:
     return host_platform(h) != "scm" and is_standalone(h)
 
 
+def can_manage_host(who: Ident | None, h: dict | None) -> bool:
+    """主机管理权唯一判定（管理权与使用权彻底解耦，#481）：
+    - 个人主机（is_personal_host，含已共享的个人独立机与 member_auto）：严格仅机主本人（host_owner == who.name）可管理，
+      即便管理员被机主显式列入 users 白名单也一律无管理权；
+    - 非个人主机（公共固定独立机、集群机、借用机）：仅管理员可管理。"""
+    if who is None:
+        return True
+    if is_personal_host(h):
+        return _is(host_owner(h), who.name)
+    return who.role == "admin"
+
+
+def is_non_owner_personal(who: Ident | str | None, h: dict | None) -> bool:
+    """who 是否为某台个人主机的非机主使用者（含被共享普通成员与被共享管理员，唯一判定，#481）。
+    接受 Ident 或账号名字符串；who 为空或 h 非个人主机时返回 False。"""
+    if who is None or h is None or not is_personal_host(h):
+        return False
+    if isinstance(who, str):
+        name = who.strip()
+        return bool(name) and not _is(host_owner(h), name)
+    return not can_manage_host(who, h)
+
+
+def can_host_project(who: Ident | None, h: dict | None, pid: str, *, own_projs: set[str] | None = None) -> bool:
+    """who 在主机 h 上是否允许操作项目 pid（唯一判定，#481）：
+    - 非个人主机、who 为 None 或 who 为该机机主本人：返回 True；
+    - who 为该个人主机的非机主使用者（含被共享管理员）：仅当 pid 归属 who 本人项目（管理员为 admin_projects，普通用户为 access.projects）返回 True。"""
+    if who is None or not is_non_owner_personal(who, h):
+        return True
+    allowed = own_projs if own_projs is not None else (admin_projects(who) if who.role == "admin" else access(who).projects)
+    return bool(pid) and pid in allowed
+
+
+def need_host_project(who: Ident | None, hid: str, pid: str, *, host_cfg: dict | None = None,
+                      own_projs: set[str] | None = None,
+                      msg: str = "在他人共享的个人主机上只能操作你自己名下的项目") -> None:
+    """在他人共享的个人主机上，强制要求操作对象 pid 归属 who 本人项目（复用 can_host_project，唯一实现，#481）。
+    非个人主机或机主本人不额外限制。"""
+    if who is None:
+        return
+    h = host_cfg if host_cfg is not None else next((x for x in user_hosts() if str(x.get("id")) == str(hid)), None)
+    if not can_host_project(who, h, pid, own_projs=own_projs):
+        raise Denied(403, msg)
+
+
+def need_host_manage(who: Ident, hid: str) -> None:
+    """要求 who 对主机 hid 拥有管理权（worker start/stop/limit、整机 drain/undrain、host return/restore 共用，#481）：
+    个人主机严格仅放行 owner 本人（含被共享管理员在内一律 403）；非个人主机仅放行管理员。"""
+    raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
+    if raw is None:
+        if who.role != "admin":
+            raise Denied(403, f"主机 {hid} 不属于你管理")
+        return
+    if not can_manage_host(who, raw):
+        if is_personal_host(raw):
+            raise Denied(403, f"主机 {hid} 是他人的个人主机，仅归机主本人独占管理")
+        raise Denied(403, f"主机 {hid} 仅限管理员管理")
+
+
 def need_external_host(who: Ident, hid: str) -> dict:
-    """外部主机改、删、测、换钥的对象鉴权（唯一实现，#114/#479）：
-    普通用户仅可管理本人名下（owner == who.name）的外部主机（越权或不存在统一 403，不暴露他人主机名）；
-    管理员仅可管理公共外部主机（owner 为空）或本人名下外部主机，他人个人私有独立主机仅归机主本人独占管理（403），
+    """外部主机改、删、测、换钥的对象鉴权（唯一实现，#114/#479/#481）：
+    普通用户仅可管理本人名下（host_owner == who.name）的外部主机（越权或不存在统一 403，不暴露他人主机名）；
+    管理员仅可管理公共外部主机（owner 为空）或本人名下外部主机，他人个人独立主机（即便已共享给该管理员）一律 403，
     且不可经外部机接口改删 SCM 平台或借用主机。返回补全后的主机配置字典。"""
     from .config import host_defaults
     raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
     if who.role != "admin":
-        if not raw or not is_external_host(raw) or not _is(raw.get("owner"), who.name):
+        if not raw or not is_external_host(raw) or not _is(host_owner(raw), who.name):
             raise Denied(403, "只能管理你自己名下的外部主机")
         return host_defaults(raw)
     if not raw:
         raise Denied(404, f"主机清单里没有主机 {hid}")
-    if is_other_private_host(raw, who):
-        raise Denied(403, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占管理")
+    if not can_manage_host(who, raw):
+        raise Denied(403, f"主机 {hid} 是他人的个人主机，仅归机主本人独占管理")
     if not is_external_host(raw):
         raise Denied(409, f"{hid} 不是独立外部主机（属于集群或借用主机），不能经外部主机接口修改或删除")
     return host_defaults(raw)

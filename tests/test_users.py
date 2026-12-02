@@ -1528,12 +1528,13 @@ class AdminIsolation479Test(UsersBase):
         for secret in ("alice_secret_job", "alice_secret.py", "alice_wait", "ext-a", "ma-a", "colab-alice"):
             self.assertNotIn(secret, dumped_work)
 
-        # 4. listing / set_host_users / 无主项目前后台一致 / remove 清理私有独立主机（且不误删多人公共独立主机）
+        # 4. listing / set_host_users / 无主项目前后台一致 / remove 清理个人独立主机（公共固定独立机一律 owner 留空，#481）
         hf = CF.hosts_file()
         hf.write_text(
             '[[hosts]]\nid = "pub-1"\nssh = "u@192.0.2.1"\nusers = ["alice"]\n\n'
-            '[[hosts]]\nid = "pub-sa-multi"\nssh = "u@203.0.113.12"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice", "bob"]\n\n'
+            '[[hosts]]\nid = "pub-sa-multi"\nssh = "u@203.0.113.12"\nstandalone = true\nshare = "private"\nusers = ["alice", "bob"]\n\n'
             '[[hosts]]\nid = "ext-a"\nssh = "u@203.0.113.10"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "ext-a-shared"\nssh = "u@203.0.113.13"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice", "bob"]\n\n'
             '[[hosts]]\nid = "ext-boss"\nssh = "u@203.0.113.11"\nstandalone = true\nshare = "private"\nowner = "boss"\nusers = ["boss"]\n'
         )
         # 4a. 归档项目在 U.listing() 中仍可查到（含 revision 及历史无 revision 回退 t，供管理员在人员管理中恢复/永久删除），绝不进工作台 D.archived
@@ -1565,37 +1566,45 @@ class AdminIsolation479Test(UsersBase):
         cfg_leg = CF.load(PJ.cfg_file("p-legacy-h"), owner=None)
         self.assertEqual([h["id"] for h in cfg_leg["hosts"]], ["ext-boss"])
         self.assertFalse(cfg_leg["hosts"][0].get("returned"))
-        # 4c. 已授权多人使用的公共固定独立机（is_public_standalone）不被误判为个人私有独占机（含 _host_entry 真实快照输出）
+        # 4c. 公共固定独立机（owner 留空）与个人已共享独立机（owner 非空 + users 含他人）配置态 vs _host_entry 真实快照输出等价（#481）
         pub_multi = {"id": "pub-sa", "ssh": "u@203.0.113.12", "standalone": True, "share": "private",
-                     "owner": "alice", "users": ["alice", "bob"]}
+                     "users": ["alice", "bob"]}
         self.assertTrue(CF.is_public_standalone(pub_multi))
+        self.assertFalse(CF.is_personal_host(pub_multi))
         self.assertFalse(CF.is_other_private_host(pub_multi, boss))
         self.assertFalse(CF.is_other_private_host(pub_multi, "bob"))
         self.assertIs(CF.project_host_for_owner(pub_multi, "bob"), pub_multi)
         he_pub = OV._host_entry(pub_multi, None, None, False, None, Path(self.tmp.name), T0)
-        self.assertTrue(he_pub.get("public_standalone"))
+        self.assertNotIn("public_standalone", he_pub)
+        self.assertEqual(he_pub.get("host_kind"), "public")
+        self.assertEqual(he_pub.get("shared_count"), 0)
+        self.assertTrue(CF.is_public_standalone(he_pub))
         self.assertFalse(CF.is_other_private_host(he_pub, None))
         self.assertFalse(CF.is_other_private_host(he_pub, "bob"))
         va_pub_sa = U.view(boss, {
             "generated": T0, "lan": {"ok": True}, "projects": [],
             "hosts": [
-                {"id": "pub-sa-multi", "label": "多人公共独立机", "standalone": True, "share": "private", "owner": "alice", "status": {}},
-                {"id": "ext-a", "label": "A私有独立机", "standalone": True, "share": "private", "owner": "alice", "status": {}},
+                OV._host_entry(raw_map["pub-sa-multi"], None, None, False, None, Path(self.tmp.name), T0),
+                OV._host_entry(raw_map["ext-a"], None, None, False, None, Path(self.tmp.name), T0),
+                OV._host_entry(raw_map["ext-a-shared"], None, None, False, None, Path(self.tmp.name), T0),
             ],
         })
         self.assertEqual([h["id"] for h in va_pub_sa["hosts"]], ["pub-sa-multi"])
 
         with self.assertRaises(CF.ConfigError):
             CF.set_host_users("bob", ["ext-a"], "boss")
-        # 管理员取消 alice 的 pub-1 授权时，不得误删 ext-a 里的 alice
+        # 管理员保存公共机分配时，一律跳过个人主机（不得误删 ext-a 本人或 ext-a-shared 对 bob 的共享授权）
         CF.set_host_users("alice", [], "boss")
+        CF.set_host_users("bob", ["pub-sa-multi"], "boss")
         raw_after = {h["id"]: h for h in CF.user_hosts()}
         self.assertEqual(raw_after["ext-a"].get("users"), ["alice"])
-        # 删号 users.remove 同步移除遗留个人私有独立主机 ext-a，但不误删多人公共独立主机 pub-sa-multi
+        self.assertEqual(raw_after["ext-a-shared"].get("users"), ["alice", "bob"])
+        # 删号 users.remove 同步移除遗留个人独立主机 ext-a 与 ext-a-shared，但不误删公共固定独立主机 pub-sa-multi
         U.remove("alice", "boss")
         self.assertNotIn("alice", U._read()["users"])
         rem_map = {h["id"]: h for h in CF.user_hosts()}
         self.assertNotIn("ext-a", rem_map)
+        self.assertNotIn("ext-a-shared", rem_map)
         self.assertIn("pub-1", rem_map)
         self.assertIn("ext-boss", rem_map)
         self.assertIn("pub-sa-multi", rem_map)

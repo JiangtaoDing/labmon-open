@@ -29,8 +29,9 @@ from . import users as U
 from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
     STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, add_host, check_user_root_prefix,
-    edit_host, fmt_time, host_defaults, host_platform, host_ssh_key, host_transport,
-    is_agent, is_other_private_host, parse_time, remove_host, server as server_conf, shell_path, user_hosts,
+    edit_host, fmt_time, host_defaults, host_kind, host_owner, host_platform, host_shared_users,
+    host_ssh_key, host_transport, is_agent, is_personal_host, parse_time, remove_host,
+    server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
 from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
@@ -251,16 +252,6 @@ def _norm_lease(raw) -> str | None:
     return fmt_time(ts, year=True)
 
 
-def _is_personal_private(owner: str | None, users: list[str] | None, share: str) -> bool:
-    """是否属于单人私有独立主机（有明确归属账号，share=private，且未授权给他人/多人）。"""
-    if share != "private" or not owner:
-        return False
-    low = str(owner).strip().lower()
-    if not users:
-        return True
-    return all(str(u).strip().lower() == low for u in users if str(u).strip())
-
-
 def _norm_bool_flag(data: dict, key: str, *, default: bool = False) -> bool:
     if key not in data:
         return default
@@ -334,7 +325,13 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
 
     if not is_admin:
         owner = who.name
-        users = [who.name]
+        if existing and isinstance(existing.get("users"), list):
+            cur_u = [str(x).strip() for x in existing["users"] if str(x).strip()]
+            if not any(x.lower() == who.name.lower() for x in cur_u):
+                cur_u.insert(0, who.name)
+            users = cur_u
+        else:
+            users = [who.name]
     else:
         if "owner" in data:
             o = str(data.get("owner") or "").strip()
@@ -406,17 +403,17 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
         data, "allow_shared_gpu",
         default=bool(existing.get("allow_shared_gpu")) if existing else False,
     )
-    personal_private = _is_personal_private(owner, users, sh)
+    is_personal = is_personal_host({"standalone": True, "owner": owner})
     if "allow_outside_root" in data:
         allow_outside_root = _norm_bool_flag(data, "allow_outside_root")
     elif existing:
-        was_personal = _is_personal_private(existing.get("owner"), existing.get("users"), existing.get("share") or "private")
-        # 管理员将原私有主机改为公共多人共享主机且未显式开启时，自动复位为关闭
-        allow_outside_root = False if (was_personal and not personal_private) else bool(existing.get("allow_outside_root"))
+        was_personal = is_personal_host(existing)
+        # 管理员将原个人独立主机改为公共固定独立主机（清空 owner）且未显式开启时，自动复位为关闭
+        allow_outside_root = False if (was_personal and not is_personal) else bool(existing.get("allow_outside_root"))
     else:
         allow_outside_root = False
-    if allow_outside_root and not is_admin and not personal_private:
-        raise U.Denied(403, "公共多人共享主机默认关闭 allow_outside_root，仅管理员可配置")
+    if allow_outside_root and not is_admin and not is_personal:
+        raise U.Denied(403, "公共固定独立主机默认关闭 allow_outside_root，仅管理员可配置")
 
     if is_admin and "user_root_prefix" in data:
         raw_urp = data.get("user_root_prefix")
@@ -497,6 +494,8 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
         "port": d.get("port", 22),
         "platform_kind": d["platform_kind"],
         "standalone": True,
+        "host_kind": host_kind(d),
+        "shared_count": len(host_shared_users(d)),
         "share": d["share"],
         "ssh_key": None if tr == "agent" else d["ssh_key"],
         "owner": d.get("owner"),
@@ -658,8 +657,8 @@ def cleanup_user_private_hosts(user: str, by: str) -> list[str]:
             return []
         targets = [
             h for h in hs
-            if not h.get("member_auto") and is_other_private_host(h, None)
-            and str(h.get("owner") or "").strip().lower() == low
+            if not h.get("member_auto") and is_personal_host(h)
+            and host_owner(h) == low
         ]
         for h in targets:
             hid = str(h["id"])

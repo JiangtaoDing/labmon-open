@@ -937,7 +937,7 @@ class LabmonAgent:
             env["LABMON_ALLOW_SHARED_GPU"] = "1"
         if hc.get("member_auto"):
             env["LABMON_NO_KA"] = "1"
-        if hc.get("member_restrict"):
+        if hc.get("restrict_projects") or hc.get("member_restrict"):
             env["LABMON_RESTRICT_PROJECTS"] = "1"
         if hc.get("cpu_quota") is not None:
             env["LABMON_CPU_QUOTA"] = str(hc["cpu_quota"])
