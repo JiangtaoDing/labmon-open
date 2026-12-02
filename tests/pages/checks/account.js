@@ -743,7 +743,8 @@ module.exports = function register(ctx) {
     const colabCtx = mkCtx(ovSrc, OV, {hash: "#/fleet/colab", filename: "overview.js", path: "/pfx/"});
     const colabHtml = page(colabCtx, "#/fleet/colab");
     clean(colabHtml, "Colab 独立子页");
-    has(colabHtml, "我的 Colab"); has(colabHtml, "默认关闭");
+    has(colabHtml, "我的 Colab"); has(colabHtml, "尚未同步余额");
+    ok(!colabHtml.includes("默认关闭") && !colabHtml.includes("开启总览摘要"), "Colab 独立子页不应再显示手动开关与默认关闭字样");
     has(colabHtml, "近期使用情况"); has(colabHtml, "近 7 天"); has(colabHtml, "近 30 天");
     ok(!colabHtml.includes("google-colab-cli 无头接入"), "我的 Colab 不应再保留 google-colab-cli 无头接入命令块");
     ok(!colabHtml.includes('href="api/client/ephemeral.py"'), "我的 Colab 不应再保留 labmon_ephemeral.py 下载链接");
@@ -919,7 +920,8 @@ module.exports = function register(ctx) {
     const ovMeH = page(U, "#/me");
     ok(!ovMeH.includes("我的 Colab") && !ovMeH.includes("我的外部主机"), "#/me 收口后不应再包含 Colab 或外部主机区块");
     const colabPageH = page(U, "#/fleet/colab");
-    has(colabPageH, "Google OAuth", "Colab 独立子页应说明不托管个人 Google OAuth 凭据");
+    has(colabPageH, "我的 Colab", "Colab 独立子页应正常渲染");
+    ok(!colabPageH.includes("开启总览摘要") && !colabPageH.includes("Google OAuth"), "Colab 独立子页已移除手动开关与冗余 OAuth 说明");
 
     // 4. 普通用户无项目空首页引导卡片
     const emptySnap = JSON.parse(JSON.stringify(OVU));

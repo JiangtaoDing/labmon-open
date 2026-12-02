@@ -916,7 +916,7 @@ module.exports = function register(ctx) {
       if (u === "api/hosts") return {ok: true, status: 200, json: async () => isAdm ? adminApiHosts : userApiHosts};
       if (u === "api/worker/stop") return {ok: true, status: 200, json: async () => ({rc: 0, msg: "已停止 worker"})};
       if (u === "api/worker/start") return {ok: true, status: 200, json: async () => ({rc: 0, out: "started"})};
-      if (u === "api/me") return {ok: true, status: 200, json: async () => ({...(isAdm ? ADMIN_ME : {...OWNER_ME, name: "alice"}), colab: {enabled: false}})};
+      if (u === "api/me") return {ok: true, status: 200, json: async () => ({...(isAdm ? ADMIN_ME : {...OWNER_ME, name: "alice"}), colab: {balance: null, rate: null, active: null, updated: null, expire_at: null}})};
       if (u.startsWith("api/ephemeral/usage")) return {ok: true, status: 200, json: async () => ({days: 7, total_gpu_hours: 0, total_cu: 0, unrated_hours: 0, jobs_done: 0, jobs_failed: 0, jobs_running: 0, instance_count: 0, daily: [], instances: []})};
       if (u === "collect?fresh=1") return {ok: true, status: 200, json: async () => structuredClone(S)};
       return {ok: true, status: 200, json: async () => ({ok: true})};
@@ -953,7 +953,7 @@ module.exports = function register(ctx) {
     const SU = JSON.parse(JSON.stringify(S));
     SU.fleet = null;
     SU.access = {own: ["proj-a"], hosts: ["mac-alice", "lab-fix-1"], pools: []};
-    const uMe = {...OWNER_ME, name: "alice", admin: false, write: true, hosts: ["mac-alice", "lab-fix-1"], colab: {enabled: false}};
+    const uMe = {...OWNER_ME, name: "alice", admin: false, write: true, hosts: ["mac-alice", "lab-fix-1"], colab: {balance: null, rate: null, active: null, updated: null, expire_at: null}};
     const U = mkCtx(ovSrc, SU, {hash: "#/fleet/standalone", filename: "overview.js", me: uMe, fetch: mkFetch(false)});
     U.RR = RR;
     page(U, "#/fleet/standalone");
@@ -961,6 +961,7 @@ module.exports = function register(ctx) {
     const uSide = el(U, "side").innerHTML;
     has(uSide, "我的服务器");
     has(uSide, 'href="#/fleet/standalone"'); has(uSide, 'href="#/fleet/colab"');
+    ok(!uSide.includes("未开启摘要"), "侧栏 Colab 副标题不应再出现「未开启摘要」");
     ok(!uSide.includes('href="#/fleet"'), "普通用户无 SCM 服务器时侧栏应隐藏 SCM 平台");
     ok(!uSide.includes("#/fleet/people"), "普通用户侧栏绝不能出现人员与账号");
     const uStand = el(U, "view").innerHTML;

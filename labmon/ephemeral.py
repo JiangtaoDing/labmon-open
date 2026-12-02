@@ -1006,13 +1006,30 @@ def _user_colab_file(user: str) -> Path:
 
 def _blank_colab() -> dict:
     return {
-        "enabled": False,
         "balance": None,
         "rate": None,
         "active": None,
         "updated": None,
         "expire_at": None,
     }
+
+
+def _has_colab_data(d: dict) -> bool:
+    """判断个人 Colab 摘要字典是否包含有效已同步数据或到期日。"""
+    return (
+        d.get("balance") is not None
+        or d.get("rate") is not None
+        or (d.get("active") is not None and d["active"] > 0)
+        or d.get("updated") is not None
+        or bool(d.get("expire_at"))
+    )
+
+
+def _is_colab_rec(rec: dict) -> bool:
+    """判断临时主机记录是否为 Colab 实例（与前端 common.js isColabHost 口径一致）。"""
+    hid = str(rec.get("host_id") or "")
+    label = str(rec.get("label") or "")
+    return hid.lower().startswith("colab") or "colab" in label.lower() or bool(rec.get("accel"))
 
 
 def _norm_expire_at(raw) -> str | None:
@@ -1041,14 +1058,14 @@ def _norm_expire_at(raw) -> str | None:
 
 
 def get_colab(user: str) -> dict:
-    """读取指定登录用户的个人 Colab 状态（ephemeral/users/<user>.json）；绝不写入 hosts.toml。"""
+    """读取指定登录用户的个人 Colab 状态（ephemeral/users/<user>.json）；绝不写入 hosts.toml。
+    历史落盘 JSON 中可能残留的 enabled 字段安全忽略，不再产出。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return _blank_colab()
     raw = load_json(_user_colab_file(user), None)
     if not isinstance(raw, dict):
         return _blank_colab()
     base = _blank_colab()
-    base["enabled"] = bool(raw.get("enabled", False))
     for k in ("balance", "rate", "updated"):
         v = raw.get(k)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
@@ -1062,10 +1079,73 @@ def get_colab(user: str) -> dict:
     return base
 
 
+_USAGE_COLAB_CACHE: dict[str, tuple[int, int, frozenset[str]]] = {}
+
+
+def _usage_colab_projects(hid: str) -> frozenset[str]:
+    """按文件 (mtime_ns, size) 缓存单个 usage/<hid>.jsonl 中的 Colab 项目集合，避免轮询反复解析普通服务器历史。"""
+    p = usage_file(hid)
+    key = str(p)
+    try:
+        st = p.stat()
+    except OSError:
+        _USAGE_COLAB_CACHE.pop(key, None)
+        return frozenset()
+    sig = (st.st_mtime_ns, st.st_size)
+    hit = _USAGE_COLAB_CACHE.get(key)
+    if hit is not None and hit[0] == sig[0] and hit[1] == sig[1]:
+        return hit[2]
+    hid_is_colab = hid.lower().startswith("colab")
+    projs: set[str] = set()
+    for r in load_rows(p):
+        if r.get("queue") != EPHEMERAL_QUEUE:
+            continue
+        if not (hid_is_colab or r.get("accel")):
+            continue
+        pid = str(r.get("p") or "").strip()
+        if pid:
+            projs.add(pid)
+    res = frozenset(projs)
+    if len(_USAGE_COLAB_CACHE) > 256:
+        _USAGE_COLAB_CACHE.clear()
+    _USAGE_COLAB_CACHE[key] = (sig[0], sig[1], res)
+    return res
+
+
+def _user_used_colab_hosts(user: str) -> bool:
+    """只读检查是否存在归属该用户的 Colab 临时主机（在线或近期记录）或 Colab 用量历史。"""
+    from . import users as U
+
+    acc = U.account(user)
+    if acc is None:
+        return False
+    # 1) 检查当前或近期保留的临时主机记录
+    with _locked():
+        recs = _load_all_unlocked()
+    for rec in recs:
+        if _is_colab_rec(rec) and _belongs_to_user(rec, acc):
+            return True
+    # 2) 检查 usage/<host_id>.jsonl 中的 Colab 用量历史（经 mtime/size 元数据缓存避免轮询重读）
+    is_admin = acc.get("role") == "admin"
+    me = acc["name"]
+    for hid in usage_hosts():
+        for pid in _usage_colab_projects(hid):
+            owner = U.owner_of(pid)
+            if owner == me or (owner is None and is_admin):
+                return True
+    return False
+
+
 def colab_view(user: str) -> dict | None:
-    """供 users.view 注入快照的个人 my_colab 字段：仅本人可见，未启用时返回 None。"""
+    """供 users.view 注入快照的个人 my_colab 字段：仅本人可见。
+    自动判断该用户是否使用过 Colab（存在已保存的有效个人数据，或存在归属该用户的 Colab 临时主机/用量历史）；
+    从未用过 Colab 的用户返回 None（总览自动隐藏）。"""
     d = get_colab(user)
-    return d if d["enabled"] else None
+    if _has_colab_data(d):
+        return d
+    if _user_used_colab_hosts(user):
+        return d
+    return None
 
 
 def _belongs_to_user(rec: dict, acc: dict) -> bool:
@@ -1100,10 +1180,6 @@ def save_colab(user: str, body: dict, *, t: float | None = None, backfilled: lis
     with _locked():
         cur = get_colab(user)
         usage_touched = False
-        if "enabled" in body:
-            if not isinstance(body["enabled"], bool):
-                raise EphemeralError(400, "enabled 须为布尔值")
-            cur["enabled"] = body["enabled"]
         if "balance" in body:
             v = _num(body["balance"], "balance", lo=0.0, hi=1_000_000.0)
             cur["balance"] = round(v, 2) if v is not None else None
@@ -1354,7 +1430,7 @@ def parse_colab_usage(text: str) -> dict:
     return out
 
 
-def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, enable: bool = False) -> int:
+def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False) -> int:
     """本机 CLI `labmon colab sync`：调用 `colab usage` 并推送个人 CU 摘要到看板（绝不上传 Google 凭据）。"""
     from . import client
 
@@ -1404,20 +1480,17 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, ena
             file=sys.stderr,
         )
     payload = dict(parsed)
-    if enable:
-        payload["enabled"] = True
     if dry_run:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     try:
-        res = client.call("POST", "/api/ephemeral/colab", payload)
+        client.call("POST", "/api/ephemeral/colab", payload)
     except client.Failed as e:
         print(f"[labmon] 同步个人 Colab 摘要失败：{e.msg}", file=sys.stderr)
         return 3
     except client.Unreachable as e:
         print(f"[labmon] {e}", file=sys.stderr)
         return 2
-    colab = res.get("colab") if isinstance(res, dict) else {}
     parts = []
     if "balance" in parsed:
         parts.append(f"剩余 {parsed['balance']} CU")
@@ -1426,10 +1499,7 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, ena
     if "active" in parsed:
         parts.append(f"活跃 {parsed['active']} 台")
     summary = "，".join(parts)
-    if isinstance(colab, dict) and not colab.get("enabled"):
-        print(f"[labmon] 已同步个人 Colab 摘要（{summary}）；总览摘要当前为关闭，可加 --enable 或在「我的账号 → 我的 Colab」开启。")
-    else:
-        print(f"[labmon] 已同步个人 Colab 摘要（{summary}）。")
+    print(f"[labmon] 已同步个人 Colab 摘要（{summary}）。")
     return 0
 
 

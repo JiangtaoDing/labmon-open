@@ -324,7 +324,9 @@ function navModel(r) {
   const stHs = standaloneHosts(), stUp = stHs.filter(h => h.worker_up).length, stBad = stHs.reduce((a, h) => a + hal(h), 0);
   const colabLive = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up).length;
   const colabC = (ACC.me || ME)?.colab || D.my_colab || {};
-  const colabSub = colabC.enabled ? (colabC.balance != null ? `剩 ${colabC.balance} CU${colabLive ? ` · 在线 ${colabLive} 台` : ""}` : colabLive ? `在线 ${colabLive} 台` : "已开启") : (colabLive ? `在线 ${colabLive} 台` : "未开启摘要");
+  const colabSub = colabC.balance != null
+    ? `剩 ${colabC.balance} CU${colabLive ? ` · 在线 ${colabLive} 台` : ""}`
+    : colabLive ? `在线 ${colabLive} 台` : "";
   const hasDisk = !!D.disk?.df, diskSub = hasDisk ? [["共享盘", "#/fleet/disk", icon("db")]] : [];
   if (selfView) {               // 普通用户（#211、#448）：「我的服务器」仅展示有权子页（SCM 平台无则隐藏、独立主机、Colab），彻底隐藏人员与账号
     const F = D.fleet && !D.fleet.error ? D.fleet : null, nSrv = F ? F.servers.length + F.mine.length : 0;
@@ -342,7 +344,7 @@ function navModel(r) {
       subs: !nSrv ? diskSub : []});
     items.push({k: "fleet:colab", href: "#/fleet/colab", ico: icon("cloud"), label: "Colab", ab: "Colab",
       on: r.kind === "fleet" && r.tab === "colab", bad: 0,
-      full: `我的 Colab（${colabSub}）`, sub: colabSub});
+      full: colabSub ? `我的 Colab（${colabSub}）` : "我的 Colab", sub: colabSub});
     secs.push({id: "myres", name: "我的服务器", ct: nSrv + stHs.length || "", sep: true, items});
   } else {
     const F = D.fleet && !D.fleet.error ? D.fleet : null, nSrv = F ? F.servers.length + F.mine.length : 0;
@@ -359,7 +361,7 @@ function navModel(r) {
         full: `独立主机：${stUp}/${stHs.length} 台在线`, sub: stHs.length ? `${stUp}/${stHs.length} 台在线` : "固定机 / 外租机 / 本机"},
       {k: "fleet:colab", href: "#/fleet/colab", ico: icon("cloud"), label: "Colab", ab: "Colab",
         on: r.kind === "fleet" && r.tab === "colab", bad: 0,
-        full: `我的 Colab（${colabSub}）`, sub: colabSub},
+        full: colabSub ? `我的 Colab（${colabSub}）` : "我的 Colab", sub: colabSub},
       {k: "fleet:people", href: "#/fleet/people", ico: icon("users"), label: "人员与账号", ab: "人员",
         on: r.kind === "fleet" && r.tab === "people", bad: 0,
         full: "人员与账号管理", sub: pplN ? `${pplN} 人` : "组内人员与账号"},

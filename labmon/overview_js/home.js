@@ -245,11 +245,16 @@ function home() {
     </div></details></div>` : "";
   const cleanBanner = (EPH_CLEAN_MSG?.where === "home" ? `<div class="rn-state" style="padding:4px 14px">${esc(EPH_CLEAN_MSG.m)}</div>` : "")
     + (EPH_CLEAN_ERR?.where === "home" ? `<div class="rn-err" style="padding:4px 14px">${esc(EPH_CLEAN_ERR.m)}</div>` : "");
-  // 个人 Colab 紧凑摘要（#281、#364、#386）：仅当本人开启且有数据时渲染，点「管理」直接打开右侧抽屉
+  // 个人 Colab 紧凑摘要（#281、#364、#386、#468）：用过 Colab 时由后端自动注入 my_colab 并渲染，点「管理」直接打开右侧抽屉
   const mc = D.my_colab;
-  if (mc?.enabled && (mc.balance != null || mc.rate != null || mc.active != null || mc.expire_at)) {
+  if (mc) {
     const items = colabStatItems(mc, now);
-    s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉开关、改到期日或管理实例")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
+    if (!items.length) {
+      const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up).length;
+      if (liveColabs) items.push(`在线 <b>${liveColabs}</b> 台`);
+      items.push('<span class="mut">运行 <code>labmon colab sync</code> 同步余额</span>');
+    }
+    s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
   }
   s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 1 小时利用率；点击卡片看详情")}>点卡片看详情</span>${addExtBtn}</div>` +
     (hostWallHtml || `<div class="empty">${releasedEphs.length

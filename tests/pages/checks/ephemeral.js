@@ -17,7 +17,7 @@ module.exports = function register(ctx) {
     has(home, '<span class="mut">约 1.96 CU/hr</span>', "总览在线临时主机行应直接显示 CU/hr");
     has(home, '<span class="mut">约 2.4 CU/hr</span>', "总览在线 TPU 临时主机行应直接显示 CU/hr");
     has(home, "共跑 0.8h</span> · <span>约 4.82 CU/hr</span>", "总览已释放临时主机折叠行应直接显示 CU/hr");
-    ok(!home.includes("我的 Colab"), "未启用 my_colab 时总览完全隐藏个人摘要");
+    ok(!home.includes("我的 Colab"), "从未用过 Colab（无 my_colab）时总览完全隐藏个人摘要");
     has(home, "Google Drive 剩 12.4 GiB");
     has(home, 'style="color:var(--bad);font-weight:600"', "云盘 < 1 GiB 标红");
     has(home, "Google Drive 剩 0.6 GiB");
@@ -27,9 +27,9 @@ module.exports = function register(ctx) {
     ok(!run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-t4-01"))').some(a => a.msg.includes("worker 不在")), "在线临时主机不报 worker 不在");
     ok(!run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-l4-down"))').some(a => a.msg.includes("labmon worker start")), "离线临时主机不提示 labmon worker start");
     ok(run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-l4-rel")).length') === 0, "已释放临时主机不应产生任何告警");
-    // 开启个人 my_colab 且有数据时，主机表上方渲染独立紧凑 .colab-bar（不复用 .strip，避免窄屏底部孤行）
+    // 用过 Colab（快照带 my_colab，无需 enabled 字段）时，主机表上方自动渲染独立紧凑 .colab-bar（不复用 .strip，避免窄屏底部孤行）
     const withColab = JSON.parse(JSON.stringify(OVEPH));
-    withColab.my_colab = {enabled: true, balance: 85.5, rate: 1.96, active: 1, updated: withColab.generated - 120, expire_at: "2026-12-01"};
+    withColab.my_colab = {balance: 85.5, rate: 1.96, active: 1, updated: withColab.generated - 120, expire_at: "2026-12-01"};
     const homeC = page(ovCtx(withColab, RR), "#/"); clean(homeC, "ephemeral my_colab #/");
     has(homeC, "我的 Colab"); has(homeC, "85.5 CU"); has(homeC, "1.96 CU/hr"); has(homeC, "活跃 <b>1</b> 台");
     has(homeC, 'class="card colab-bar"'); has(homeC, 'class="colab-hd"'); has(homeC, 'class="colab-stats"'); has(homeC, 'class="colab-stat"');
@@ -101,7 +101,7 @@ module.exports = function register(ctx) {
     };
     const meUser = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "public", entry_name: "公网",
                     own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"],
-                    colab: {enabled: false, balance: 85.5, rate: 1.96, active: 1}};
+                    colab: {balance: 85.5, rate: 1.96, active: 1}};
     const A = mkCtx(ovSrc, S, {hash: "#/fleet/colab", filename: "overview.js", path: "/pfx/", fetch: fakeFetch, me: meUser});
     A.RR = RR;
     page(A, "#/fleet/colab");
@@ -110,7 +110,7 @@ module.exports = function register(ctx) {
     clean(meHtml, "#288/#395 我的 Colab 聚合与近期用量");
     has(meHtml, "本人在线 Colab 实例");
     has(meHtml, "Colab T4 #1"); has(meHtml, "Colab · T4"); has(meHtml, "已跑 3.5h / 24h"); has(meHtml, "约 1.96 CU/hr"); has(meHtml, "Google Drive 剩 12.4/15.0 GiB");
-    has(meHtml, "默认关闭 · 1.96 CU/hr");
+    has(meHtml, "剩 85.5 CU · 1.96 CU/hr");
     has(meHtml, 'href="#/host/colab-t4-01"');
     has(meHtml, 'data-ephstop="open"');
     // #395：彻底移除无头 CLI 接入命令块，原地替换为近期使用情况图表与实例明细
@@ -169,9 +169,9 @@ module.exports = function register(ctx) {
     ok(!page(R, "#/host/colab-t4-01").includes('data-ephstop="open"'), "无项目写权限用户不应显示停止按钮");
     ok(!page(R, "#/host/colab-l4-rel").includes('data-ephclean="open"'), "无项目写权限用户不应显示清理按钮");
   });
-  ta("overview", "#364 poll 仅 D.my_colab 变化触发重绘并同步 ME.colab，account 开关保存即时同步 D.my_colab", async () => {
+  ta("overview", "#364 #468 poll 仅 D.my_colab 变化触发重绘并同步 ME.colab，去掉手动开关后按实际数据自动展示", async () => {
     const S0 = JSON.parse(JSON.stringify(OVEPH));
-    S0.my_colab = {enabled: true, balance: 85.5, rate: 1.96, active: 1, updated: S0.generated - 60, expire_at: "2026-12-15"};
+    S0.my_colab = {balance: 85.5, rate: 1.96, active: 1, updated: S0.generated - 60, expire_at: "2026-12-15"};
     let nextSnap = JSON.parse(JSON.stringify(S0));
     let savedColab = {...S0.my_colab};
     const meUser = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网",
@@ -184,7 +184,7 @@ module.exports = function register(ctx) {
       if (u === "api/ephemeral/usage?days=30") return {ok: true, status: 200, json: async () => ({...structuredClone(S0.ephemeral_usage), days: 30, total_gpu_hours: 12.0})};
       if (u === "api/ephemeral/colab") {
         savedColab = {...savedColab, ...body};
-        if (savedColab.enabled) nextSnap.my_colab = {...savedColab}; else delete nextSnap.my_colab;
+        if (savedColab.balance != null || savedColab.expire_at) nextSnap.my_colab = {...savedColab}; else delete nextSnap.my_colab;
         return {ok: true, status: 200, json: async () => ({ok: true, colab: {...savedColab}})};
       }
       return {ok: true, status: 200, json: async () => ({ok: true})};
@@ -198,21 +198,26 @@ module.exports = function register(ctx) {
     has(el(C, "view").innerHTML, "71.2 CU");
     has(el(C, "view").innerHTML, "2.4 CU/hr");
     ok(run(C, "ME.colab.balance") === 71.2 && run(C, "ME.colab.rate") === 2.4, "poll 应同步更新 ME.colab");
-    // 2) 另一端关闭总览摘要（D.my_colab 消失）：poll() 隐藏摘要条且保留 ME.colab 历史余额，仅置 enabled=false
+    // 2) 另一端清空个人摘要（D.my_colab 消失）：poll() 自动隐藏摘要条并同步清空 ME.colab / ACC.me.colab 缓存
+    run(C, "ACC.me = {...ME};");
     delete nextSnap.my_colab;
     await run(C, "poll()");
-    ok(!el(C, "view").innerHTML.includes("我的 Colab"), "关闭后总览应立即隐藏 Colab 摘要条");
-    ok(run(C, "ME.colab.enabled") === false && run(C, "ME.colab.balance") === 71.2, "关闭时应保留 ME.colab 已有余额");
-    // 3) 在「Colab」独立子页点击开启总览摘要：不等下次采集，D.my_colab 与 ME.colab 立即同步，切回总览立刻可见
-    page(C, "#/fleet/colab");
-    await run(C, `accAct("colab-toggle")`);
-    ok(run(C, "D.my_colab?.enabled") === true && run(C, "ME.colab?.enabled") === true, "colab-toggle 后应即时同步 D.my_colab 与 ME.colab");
+    ok(!el(C, "view").innerHTML.includes("我的 Colab"), "无 my_colab 时总览应自动隐藏 Colab 摘要条");
+    ok(run(C, "ME.colab?.balance === null && ME.colab?.expire_at === null"), "my_colab 消失时应清空 ME.colab 缓存");
+    ok(run(C, "ACC.me?.colab?.balance === null && ACC.me?.colab?.expire_at === null"), "my_colab 消失时应清空 ACC.me.colab 缓存");
+    // 3) 在「Colab」独立子页不再出现手动开关与冗余说明；保存到期日后 D.my_colab 与 ME.colab 立即同步，切回总览立刻可见
+    const colabSub = page(C, "#/fleet/colab");
+    ok(!colabSub.includes("colab-toggle") && !colabSub.includes("开启总览摘要") && !colabSub.includes("关闭总览摘要"), "Colab 子页不应再显示手动开关");
+    ok(!colabSub.includes("关闭时总览完全隐藏") && !colabSub.includes("也不替你抢卡"), "Colab 子页不应再显示冗余说明文字");
+    savedColab = {balance: null, rate: null, active: null, updated: null, expire_at: null};
+    await run(C, 'accPost("ephemeral/colab", {expire_at: "2026-12-28"}, "colab", "me", j => { if (j?.colab) { ME = {...ME, colab: j.colab}; D.my_colab = j.colab; } poll(); })');
+    ok(run(C, "D.my_colab?.expire_at") === "2026-12-28", "保存到期日后应即时同步 D.my_colab");
     has(page(C, "#/"), "我的 Colab");
   });
   ta("overview", "#386 全站统一 CU/hr 速率辅助函数与总览「我的 Colab」右侧抽屉（按需加载、共享交互与即时同步）", async () => {
     const S0 = JSON.parse(JSON.stringify(OVEPH));
     S0.access = {own: ["proj-a", "proj-b"], hosts: [], pools: []};
-    S0.my_colab = {enabled: true, balance: 85.5, rate: 1.96, active: 1, updated: S0.generated - 60, expire_at: "2026-12-15"};
+    S0.my_colab = {balance: 85.5, rate: 1.96, active: 1, updated: S0.generated - 60, expire_at: "2026-12-15"};
     let savedColab = {...S0.my_colab};
     const calls = [];
     const meUser = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "lan", entry_name: "内网",
@@ -238,7 +243,7 @@ module.exports = function register(ctx) {
         return {ok: true, status: 200, json: async () => ({ok: true, removed: rem, projects: ["proj-a"], skipped_online: ["colab-t4-01"], msg: "已清理临时主机记录"})};
       }
       const nextSnap = JSON.parse(JSON.stringify(S0));
-      if (savedColab.enabled) nextSnap.my_colab = {...savedColab}; else delete nextSnap.my_colab;
+      nextSnap.my_colab = {...savedColab};
       return {ok: true, status: 200, json: async () => nextSnap};
     };
     const C = mkCtx(ovSrc, S0, {hash: "#/", filename: "overview.js", fetch: fakeFetch, me: meUser});
@@ -258,7 +263,9 @@ module.exports = function register(ctx) {
     ok(el(C, "drw").classList.contains("on"), "打开 #/colab 后抽屉应展开");
     const drwHtml = el(C, "drwp").innerHTML;
     clean(drwHtml, "#386 #/colab drawer");
-    has(drwHtml, "我的 Colab"); has(drwHtml, "关闭总览摘要"); has(drwHtml, 'id="accolabexp"');
+    has(drwHtml, "我的 Colab"); has(drwHtml, 'id="accolabexp"');
+    ok(!drwHtml.includes("colab-toggle") && !drwHtml.includes("开启总览摘要") && !drwHtml.includes("关闭总览摘要"), "抽屉内不应再显示手动开关按钮");
+    ok(!drwHtml.includes("关闭时总览完全隐藏") && !drwHtml.includes("也不替你抢卡"), "抽屉内不应再显示冗余说明");
     has(drwHtml, "85.5 CU"); has(drwHtml, "约 1.96 CU/hr"); has(drwHtml, "约 4.82 CU/hr");
     ok(!drwHtml.includes("google-colab-cli 无头接入"), "抽屉内不应再显示无头 CLI 接入命令块");
     has(drwHtml, "近期使用情况"); has(drwHtml, 'class="colab-usage-chart"'); has(drwHtml, 'class="colab-bar-fill"');
@@ -269,11 +276,6 @@ module.exports = function register(ctx) {
     run(C, "D.generated += 15; render(false);");
     await new Promise(r => setTimeout(r, 0));
     ok(calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length > usageCallsBefore, "快照更新后保持打开的抽屉应自动刷新近期用量");
-    // 抽屉内切换开关：即时同步 D.my_colab 并隐藏背景总览 .colab-bar，抽屉保持打开
-    await run(C, 'accAct("colab-toggle")');
-    ok(!run(C, "D.my_colab"), "抽屉关闭总览摘要后应立即清除 D.my_colab");
-    ok(!el(C, "view").innerHTML.includes('class="card colab-bar"'), "背景总览 .colab-bar 应即时隐藏");
-    has(el(C, "drwp").innerHTML, "开启总览摘要");
     // 抽屉内停机与清理使用 where="colab"
     run(C, 'ephStopAct("open", {host: "colab-t4-01", where: "colab"})');
     has(el(C, "drwp").innerHTML, "确认停止");
@@ -319,7 +321,7 @@ module.exports = function register(ctx) {
       },
     };
     S.hosts.push(pubExt, ownExt, colabLive);
-    S.my_colab = {enabled: true, balance: 66.5, rate: 1.96, active: 1, expire_at: "2026-12-31"};
+    S.my_colab = {balance: 66.5, rate: 1.96, active: 1, expire_at: "2026-12-31"};
     const usageResp = {
       days: 7, total_gpu_hours: 4.5, total_cu: 8.8, unrated_hours: 0, jobs_done: 3, jobs_failed: 0, jobs_running: 1, instance_count: 1,
       daily: [{date: "2026-11-26", label: "11-26", gpu_hours: 1.5, cu: 2.9, unrated_hours: 0, jobs: 1}, {date: "2026-11-27", label: "11-27", gpu_hours: 3.0, cu: 5.9, unrated_hours: 0, jobs: 2}],

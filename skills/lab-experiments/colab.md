@@ -3,7 +3,7 @@
 [SKILL.md](SKILL.md)「临时算力」的展开指南。面向 Google Colab 等**无 SSH 入口、无实验室共享盘、最长连续运行约 24 小时且可能随时被回收**的临时 GPU / TPU 节点。
 
 **职责分工（硬边界）**：
-- **labmon 只做轻量监控与按用户隔离的个人额度展示**：接收 `labmon_ephemeral.py` 的心跳、画统一时间线、发 `labmon wait` 唤醒、展示本人开启的 CU 摘要。
+- **labmon 只做轻量监控与按用户隔离的个人额度展示**：接收 `labmon_ephemeral.py` 的心跳、画统一时间线、发 `labmon wait` 唤醒、按用户是否用过 Colab 自动展示本人 CU 摘要。
 - **绝不**把个人 Google OAuth 凭据交给看板、**绝不**让看板替用户抢卡、**绝不**把 labmon 当代码同步或文件传输服务。抢卡、挂载 Drive、环境与数据准备、断连续跑与停机收尾全部由实验会话按本指南完成。
 
 ---
@@ -16,11 +16,10 @@
 1. 先看实验室卡况（`labmon status` / `labmon host list`）：仅当实验室 GPU 排队拥堵、需要 A100/L4/TPU 突发算力或短跑消融时才分流到 Colab；长周期多卡训练仍优先实验室主机。
 2. 查个人 Colab 余额与活跃实例，并一键同步到看板（**仅本人可见**，绝不向看板上传 Google OAuth 凭据）：
    ```bash
-   labmon colab sync           # 本机调用 colab usage 解析并推送到 POST /api/ephemeral/colab
-   labmon colab sync --enable  # 同步并顺手开启总览「我的 Colab」个人摘要
+   labmon colab sync           # 本机调用 colab usage 解析并推送到 POST /api/ephemeral/colab（同步后总览自动展示个人摘要）
    labmon colab sync --dry-run # 仅打印解析结果，不推送
    ```
-   若本机未装或未登录 `google-colab-cli`，命令会返回非零并打印安装/登录指引（`colab login`）。也可在看板「我的账号 → 概览 → 我的 Colab」直接复制按本人项目生成的接入命令并查看在线实例。
+   若本机未装或未登录 `google-colab-cli`，命令会返回非零并打印安装/登录指引（`colab login`）。也可在看板侧栏「Colab」子页或总览「我的 Colab → 管理」抽屉查看在线实例与近期用量。
 
 ### 步骤 2：规格选择与本机后台静默轮询抢卡（防空烧与防卡死）
 1. 按任务显存需求选目标规格（例如 `A100` / `L4` / `G4` / `T4`，或 TPU `v6e-1`）；**开抢前必须先询问用户确认**是否允许按阶梯降级（如 `A100` → `L4`/`G4`）或回退实验室队列，不得未经用户同意擅自降级。

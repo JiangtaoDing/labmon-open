@@ -488,16 +488,12 @@ document.addEventListener("submit", e => {                // 账号表单（回�
   if (!ACC.busy) accAct(f.dataset.accf);
 });
 
-// 将快照里的 D.my_colab 同步回 ME.colab / ACC.me.colab（#364）：关闭时仅更新 enabled=false，保留历史余额与到期日
+const BLANK_COLAB = {balance: null, rate: null, active: null, updated: null, expire_at: null};
+// 将快照里的 D.my_colab 同步回 ME.colab / ACC.me.colab（#364、#468）：my_colab 消失时同步清空缓存防残留旧日期
 function syncColabFromSnap() {
   if (!ME) return;
-  if (D.my_colab) {
-    if (JSON.stringify(ME.colab ?? null) !== JSON.stringify(D.my_colab)) {
-      ME = {...ME, colab: D.my_colab};
-      if (ACC.me) ACC.me = {...ACC.me, colab: D.my_colab};
-    }
-  } else if (ME.colab?.enabled) {
-    const nextC = {...ME.colab, enabled: false};
+  const nextC = D.my_colab || BLANK_COLAB;
+  if (JSON.stringify(ME.colab ?? null) !== JSON.stringify(nextC)) {
     ME = {...ME, colab: nextC};
     if (ACC.me) ACC.me = {...ACC.me, colab: nextC};
   }

@@ -147,7 +147,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 ## 临时算力（Colab 等无共享盘主机）
 
 Google Colab 等无 SSH 入口、无实验室共享盘的短生命周期 GPU / TPU 实例，首选官方 `google-colab-cli` 无头工作流并走推模式监控上报（浏览器 Notebook 退为兜底），详细流程与目录规范见 [colab.md](colab.md)：
-- **分流与查余额**：先核实验室队列，需分流时用 `colab usage` 查余量（若本人开启了「我的 Colab」可顺手推 `POST /api/ephemeral/colab`）；目标规格无货时推荐按 [colab.md](colab.md) 起本机后台零 token 静默轮询脚本（默认每 30 秒轮询一次、先核活跃数为 0、套子进程超时、抢到打印 `ALLOCATED` 立即退出、结束或取消必停进程；是否允许按阶梯降级或回退实验室队列须在开抢前先问用户确认），并发实例用独立 `--config` + `-s` 隔离。
+- **分流与查余额**：先核实验室队列，需分流时用 `colab usage` 查余量（可顺手跑 `labmon colab sync` 同步到看板，用过 Colab 后总览自动展示本人摘要）；目标规格无货时推荐按 [colab.md](colab.md) 起本机后台零 token 静默轮询脚本（默认每 30 秒轮询一次、先核活跃数为 0、套子进程超时、抢到打印 `ALLOCATED` 立即退出、结束或取消必停进程；是否允许按阶梯降级或回退实验室队列须在开抢前先问用户确认），并发实例用独立 `--config` + `-s` 隔离。
 - **Google Drive 两层存储与免 Drive 模式**：热数据与代码放 `/content/work/`，Drive 按常驻共享层（`datasets/`、`weights/`、`envs/`、`cache/`）与项目隔离层（`projects/<proj>/runs/<job>/`，原子 `os.replace` 回写）组织；严禁把 `.git/`、碎图解压目录、高频日志或令牌放进 Drive；`colab drivemount` 授权仅绑定当前 VM（换新实例需重新确认），挂载后必带 `--drive-root` 与 `--artifact-dir` 启动。几小时内可跑完、无需跨实例续跑的短任务可跳过 `colab drivemount` 并省略 `--drive-root`，直接在 `/content/work/` 运行并推荐加 `--unassign-delay 300`（先上报终态唤醒 `labmon wait`，留宽限期供 `colab pull` 拉回产物，断网时超时远端自动释放兜底），拉完再 `colab stop`（全程 0 弹窗）；大产物/长任务不想点 OAuth 或占高价卡直拉可自行用 `rclone`/对象存储免交互同步（凭据不交看板、不入库）。
 - **监控与防空烧**：从 `GET /api/client/ephemeral.py` 下载 `labmon_ephemeral.py`（自签名 CA 加 `--ca` / `LABMON_CA`），用 `labmon_ephemeral.py run --unassign` 包装训练并挂本地 `labmon wait --job`；若经无头 CLI 后台脱离 kernel 启动，须按 [colab.md](colab.md) 维持极低频 kernel 活跃以防闲置回收，任务结束、异常或 `labmon wait` 返回后立刻停掉本机保活并复核 `colab stop` 与活跃实例归零。
 - **断连与告警**：遇 `ephemeral_down:` 按提示中的 `artifact_dir` 在新实例 `--resume` 续跑；遇 `ephemeral_dup:` 立刻停掉重复实例；遇 `ephemeral_disk_low:` 定向清理 Drive 旧 `runs/`（严禁对 Drive 跑 `du`/`find`）。

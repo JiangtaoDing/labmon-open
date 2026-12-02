@@ -872,14 +872,13 @@ def cmd_colab(argv: list[str]) -> int:
     sp = sub.add_parser("sync", help="调用本机 `colab usage` 解析剩余 CU / 消耗速率 / 活跃数并同步到看板")
     sp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
-    sp.add_argument("--enable", action="store_true", help="同步时顺手开启总览「我的 Colab」个人摘要开关（缺省保持现有开关状态）")
     cp = sub.add_parser("cleanup", help="清理已结束（已释放或已离线）的临时主机看板记录，保留 30 天用量历史")
     cp.add_argument("host_id", nargs="?", default=None, help="要清理的临时主机标识（省略时需指定 --project 或 --all）")
     cp.add_argument("--project", default=None, help="仅清理指定项目下已结束的临时主机")
     cp.add_argument("--all", action="store_true", dest="all_ended", help="清理当前账号有权清理的全部已结束临时主机（跳过在线实例）")
     a = ap.parse_args(argv)
     if a.sub == "sync":
-        return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run, enable=a.enable)
+        return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run)
     if a.sub == "cleanup":
         return EP.cleanup_cli(host_id=a.host_id, project=a.project, all_ended=a.all_ended)
     return 2

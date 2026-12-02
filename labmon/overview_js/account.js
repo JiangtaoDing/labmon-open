@@ -41,7 +41,7 @@ async function accLoad(k) {                            // k：me、users
     ACC[k] = j;
     if (k === "me") {
       ME = j;                            // 角色变了（被撤了管理员）：侧栏、按钮跟着变
-      if (j.colab?.enabled) D.my_colab = j.colab; else delete D.my_colab;
+      if (j.colab && (colabHasData(j.colab) || D.my_colab)) D.my_colab = j.colab;
     }
     ACC.loadError[k] = null;
   } catch (e) { ACC[k] = null; ACC.loadError[k] = "读不了：" + (e.message || e); }
@@ -212,14 +212,10 @@ async function accAct(act, d = {}) {
     if (c) {
       if (ME) ME = {...ME, colab: c};
       if (ACC.me) ACC.me = {...ACC.me, colab: c};
-      if (c.enabled) D.my_colab = c; else delete D.my_colab;
+      if (colabHasData(c)) D.my_colab = c; else delete D.my_colab;
     }
     poll();
   };
-  if (act === "colab-toggle") {
-    const cur = !!(ACC.me || ME)?.colab?.enabled;
-    return accPost("ephemeral/colab", {enabled: !cur}, "colab", "me", syncColab);
-  }
   if (act === "colab-save") {
     const exp = v("accolabexp").trim();
     return accPost("ephemeral/colab", {expire_at: exp || null}, "colab", "me", syncColab);
@@ -622,18 +618,19 @@ function clientSec(M) {
   return dSec("命令行", inner,
     M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : "");
 }
-// 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448）：总览右侧抽屉（#/colab）与「Colab」独立子页（#/fleet/colab）共用同一份实现与交互
+// 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448、#468）：总览右侧抽屉（#/colab）与「Colab」独立子页（#/fleet/colab）共用同一份实现与交互
+const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at));
 function colabSummaryParts(M) {
-  const C = M?.colab || {}, on = !!C.enabled;
+  const C = M?.colab || {};
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
-  return {
-    on, liveColabs,
-    parts: [
-      on ? (C.balance != null ? `已开启 · 剩 ${C.balance} CU` : "已开启 · 等待上报") : "默认关闭",
-      C.rate != null ? `${C.rate} CU/hr` : "",
-      liveColabs.length ? `在线 ${liveColabs.length} 台` : "",
-    ].filter(Boolean),
-  };
+  const active = colabHasData(C) || liveColabs.length > 0;
+  const parts = [
+    C.balance != null ? `剩 ${C.balance} CU` : "",
+    C.rate != null ? `${C.rate} CU/hr` : "",
+    liveColabs.length ? `在线 ${liveColabs.length} 台` : "",
+  ].filter(Boolean);
+  if (!parts.length) parts.push("尚未同步余额");
+  return {active, liveColabs, parts};
 }
 const COLAB_USAGE_TTL_MS = 30000;
 async function colabUsageLoad(days = 7) {
@@ -768,7 +765,7 @@ function colabUsageSec(opts = {}) {
   </div>`;
 }
 function myColabBody(M, where = "me", opts = {}) {
-  const C = M.colab || {}, on = !!C.enabled, now = D.generated || Date.now() / 1000;
+  const C = M.colab || {}, now = D.generated || Date.now() / 1000;
   const isPage = !!opts.page;
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
   const endedEphs = (D.hosts || []).filter(h => h.ephemeral && !h.worker_up);
@@ -776,13 +773,9 @@ function myColabBody(M, where = "me", opts = {}) {
   const statHtml = statParts.length
     ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("")
     : '<span class="mut">尚未上报个人 CU 摘要（在终端运行 <code>labmon colab sync</code> 即可同步）。</span>';
-  const toggleBtn = `<button type="button" class="btn ${on ? "" : "pri"} mini-btn" data-acc="colab-toggle" ${ACC.busy ? "disabled" : ""}>${on ? "关闭总览摘要" : "开启总览摘要"}</button>`;
   const expForm = `<label class="sm colab-exp-lbl">CU 到期 / 月刷新日<input id="accolabexp" class="ain" type="date" style="width:auto" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}></label>
     <button type="button" class="btn mini-btn" data-acc="colab-save" ${ACC.busy ? "disabled" : ""}>保存日期</button>
     ${C.expire_at ? `<button type="button" class="btn mini-btn" data-acc="colab-clear-exp" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}`;
-  const hintTxt = on
-    ? "已在总览「主机」表上方显示本人 Colab 摘要（其他用户与管理员均不可见）。"
-    : "关闭时总览完全隐藏，零干扰。看板绝不托管个人 Google OAuth 凭据，也不替你抢卡。";
   const curDrw = route().drw;
   const instList = liveColabs.length
     ? `<div class="ulist colab-inst-list">${liveColabs.map(h => {
@@ -816,16 +809,15 @@ function myColabBody(M, where = "me", opts = {}) {
         <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephCleanPop(h, where, "清理")}</div></div>`;
     }).join("")}</div></div>` : "";
   if (isPage) {
-    const {parts} = colabSummaryParts(M);
-    const badge = `<span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
+    const {active, parts} = colabSummaryParts(M);
+    const badge = `<span class="badge ${active ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
     return `<section class="card colab-overview-card">
         <div class="chd wrap"><b>我的 Colab</b>${badge}<span class="sm mut">仅本人可见</span></div>
         <div class="colab-ov-grid">
           <div class="colab-ov-main">
             <div class="sm colab-stats">${statHtml}</div>
-            <div class="sm mut colab-ov-hint">${hintTxt}</div>
           </div>
-          <div class="colab-ov-ctl">${toggleBtn}<span class="colab-exp-grp">${expForm}</span></div>
+          <div class="colab-ov-ctl"><span class="colab-exp-grp">${expForm}</span></div>
         </div>
         ${accLine("colab")}
       </section>
@@ -837,10 +829,6 @@ function myColabBody(M, where = "me", opts = {}) {
       ${colabUsageSec({card: true})}`;
   }
   return `<div style="display:flex;flex-direction:column;gap:10px">
-      <div class="row wrap" style="gap:8px;align-items:center">
-        ${toggleBtn}
-        <span class="sm mut">${hintTxt}</span>
-      </div>
       <div class="sm colab-stats">${statHtml}</div>
       <div class="row wrap" style="gap:8px;align-items:center">${expForm}</div>
       ${accLine("colab")}
@@ -855,13 +843,13 @@ function myColabBody(M, where = "me", opts = {}) {
 function colabDrawer() {
   if (LIVE && ME && !ACC.at.me) accLoad("me");
   const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab, admin: true, own: []} : null);
-  const sub = "仅本人可见 · 开关总览摘要、到期日、实例与近期用量";
+  const sub = "仅本人可见 · 到期日、实例与近期用量";
   if (!M) {
     return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub)
       + `<div class="db"><div class="card"><div class="empty">个人 Colab 设置要经看板服务（labmon serve）打开才看得到。</div></div></div>`;
   }
-  const {on, liveColabs, parts} = colabSummaryParts(M);
-  const mark = ` <span class="badge ${on || liveColabs.length ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
+  const {active, parts} = colabSummaryParts(M);
+  const mark = ` <span class="badge ${active ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
   return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub, "", mark)
     + `<div class="db">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}<section class="card">${myColabBody(M, "colab")}</section></div>`;
 }

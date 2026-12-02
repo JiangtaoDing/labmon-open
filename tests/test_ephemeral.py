@@ -514,29 +514,30 @@ class EphemeralServerApiTest(unittest.TestCase):
     def test_colab_http_api_auth_isolation_and_standby(self):
         """#281：GET/POST /api/ephemeral/colab 与 /api/me 用户隔离、只读拒写、8 KiB 上限与备用拒写。"""
         # 未登录 401
-        code, _ = self._req("/api/ephemeral/colab", {"enabled": True}, token=None)
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 10.0}, token=None)
         self.assertEqual(code, 401)
         # read 令牌 403
-        code, _ = self._req("/api/ephemeral/colab", {"enabled": True}, token=self.read_tok)
+        code, _ = self._req("/api/ephemeral/colab", {"balance": 10.0}, token=self.read_tok)
         self.assertEqual(code, 403)
         # 超 8 KiB 回 413
         code, _ = self._req("/api/ephemeral/colab", {"pad": "x" * 9000}, token=self.amy_tok)
         self.assertEqual(code, 413)
-        # amy 开启并上报
+        # amy 上报余额与到期日（无需手动开关）
         code, raw = self._req(
             "/api/ephemeral/colab",
-            {"enabled": True, "balance": 42.5, "rate": 1.5, "active": 1, "expire_at": "2026-12-20"},
+            {"balance": 42.5, "rate": 1.5, "active": 1, "expire_at": "2026-12-20"},
             token=self.amy_tok,
         )
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw)["colab"]["balance"], 42.5)
+        self.assertNotIn("enabled", json.loads(raw)["colab"])
         # GET /api/ephemeral/colab 与 /api/me 按用户严格隔离（管理员也看不到 amy 的个人 Colab 额度）
         code, raw_a = self._req("/api/ephemeral/colab", method="GET", token=self.amy_tok)
         self.assertEqual((code, json.loads(raw_a)["balance"]), (200, 42.5))
         code, raw_adm = self._req("/api/ephemeral/colab", method="GET", token=self.boss_tok)
-        self.assertEqual((code, json.loads(raw_adm)["balance"], json.loads(raw_adm)["enabled"]), (200, None, False))
+        self.assertEqual((code, json.loads(raw_adm)["balance"]), (200, None))
         code, raw_me = self._req("/api/me", method="GET", token=self.boss_tok)
-        self.assertEqual((code, json.loads(raw_me)["colab"]["enabled"]), (200, False))
+        self.assertEqual((code, json.loads(raw_me)["colab"]["balance"]), (200, None))
         # 备用看板拒绝写入
         with mock.patch.object(LS, "primary", return_value=False), mock.patch.object(LS, "text", return_value="备用"):
             code, raw_sb = self._req("/api/ephemeral/colab", {"balance": 10.0}, token=self.amy_tok)
@@ -594,11 +595,11 @@ class EphemeralServerApiTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIsNone(ST.load_json(EP._file("colab-a2"), {}).get("cu_rate"))
 
-        # 7. 释放 colab-a1 后仅剩 colab-a2 在线：仅修改 enabled/expire_at（未携带 rate/active）不借旧摘要回填
+        # 7. 释放 colab-a1 后仅剩 colab-a2 在线：仅修改 expire_at（未携带 rate/active）不借旧摘要回填
         rel = _sample_payload(host_id="colab-a1", instance_id="inst-a1", project="proj-a", closing=True, jobs=[])
         code, _ = self._req("/api/ephemeral/push", rel, token=self.amy_tok)
         self.assertEqual(code, 200)
-        code, _ = self._req("/api/ephemeral/colab", {"enabled": True}, token=self.amy_tok)
+        code, _ = self._req("/api/ephemeral/colab", {"expire_at": "2026-12-31"}, token=self.amy_tok)
         self.assertEqual(code, 200)
         self.assertIsNone(ST.load_json(EP._file("colab-a2"), {}).get("cu_rate"))
 
@@ -1276,24 +1277,34 @@ class EphemeralColabV2Test(unittest.TestCase):
         self.td.cleanup()
 
     def test_user_colab_storage_isolation_and_validation(self):
-        # 默认关闭
+        # 从未用过 Colab：返回空字段且 colab_view 为 None（总览自动隐藏）
         self.assertEqual(EP.get_colab("alice"), {
-            "enabled": False, "balance": None, "rate": None, "active": None, "updated": None, "expire_at": None,
+            "balance": None, "rate": None, "active": None, "updated": None, "expire_at": None,
         })
         self.assertIsNone(EP.colab_view("alice"))
 
-        # 增量保存：先由 CLI 推余额（不自动开启），再由前端开启并设到期日，两边互不覆盖
+        # 增量保存：同步余额后无需手动开关，colab_view 立即自动返回个人摘要
         s1 = EP.save_colab("alice", {"balance": 88.5, "rate": 1.96, "active": 1}, t=1700001000.0)
-        self.assertFalse(s1["enabled"])
+        self.assertNotIn("enabled", s1)
         self.assertEqual(s1["balance"], 88.5)
         self.assertEqual(s1["updated"], 1700001000.0)
-        self.assertIsNone(EP.colab_view("alice"))
+        self.assertIsNotNone(EP.colab_view("alice"))
 
-        s2 = EP.save_colab("alice", {"enabled": True, "expire_at": "2026-12-15"}, t=1700001050.0)
-        self.assertTrue(s2["enabled"])
+        # 再设到期日（含旧客户端可能传入的 enabled 字段安全忽略，互不覆盖）
+        s2 = EP.save_colab("alice", {"enabled": False, "expire_at": "2026-12-15"}, t=1700001050.0)
+        self.assertNotIn("enabled", s2)
         self.assertEqual(s2["balance"], 88.5)
         self.assertEqual(s2["expire_at"], "2026-12-15")
         self.assertEqual(s2["updated"], 1700001000.0)
+        self.assertIsNotNone(EP.colab_view("alice"))
+
+        # 历史落盘 JSON 中残留的 enabled: false 读取时安全忽略，不阻止展示
+        ST.save_json(EP._user_colab_file("alice"), {
+            "enabled": False, "balance": 88.5, "rate": 1.96, "active": 1, "updated": 1700001000.0, "expire_at": "2026-12-15",
+        })
+        g_legacy = EP.get_colab("alice")
+        self.assertNotIn("enabled", g_legacy)
+        self.assertEqual(g_legacy["balance"], 88.5)
         self.assertIsNotNone(EP.colab_view("alice"))
 
         # 接受 Unix 时间戳作为 expire_at，拒绝非法日期
@@ -1301,8 +1312,6 @@ class EphemeralColabV2Test(unittest.TestCase):
         self.assertRegex(s3["expire_at"], r"^\d{4}-\d{2}-\d{2}$")
         with self.assertRaises(EP.EphemeralError):
             EP.save_colab("alice", {"expire_at": "2026-02-31"})
-        with self.assertRaises(EP.EphemeralError):
-            EP.save_colab("alice", {"enabled": "yes"})
 
         # 绝不写 hosts.toml
         self.assertEqual((self.root / "hosts.toml").read_text(), "")
@@ -1325,7 +1334,31 @@ class EphemeralColabV2Test(unittest.TestCase):
         # 删除账号同步清理个人 Colab 状态文件
         EP.remove_user_colab("alice")
         self.assertIsNone(EP.colab_view("alice"))
-        self.assertFalse(EP.get_colab("alice")["enabled"])
+        self.assertIsNone(EP.get_colab("alice")["balance"])
+
+        # 未同步过余额但存在归属该用户的 Colab 临时主机时，colab_view 也自动返回（仍按人严格隔离）
+        FX.make_token("alice", role="user", scopes=("project",))
+        FX.make_token("boss", role="admin", scopes=("read", "project", "admin"))
+        PJ.put_config("proj-alice-colab", 'id = "proj-alice-colab"\ntitle = "Alice Colab"\n', by="alice")
+        ST.save_json(PJ.cfg_file("proj-alice-colab").parent / "meta.json", {"owner": "alice"})
+        EP.push(_sample_payload(host_id="colab-alice-1", instance_id="inst-a", project="proj-alice-colab"), who="alice", t=1700002000.0)
+        self.assertIsNotNone(EP.colab_view("alice"))
+        self.assertIsNone(EP.colab_view("boss"), "管理员绝不把普通用户的 Colab 主机计为自己的 my_colab")
+
+        # 用量历史缓存：普通服务器 usage/*.jsonl 首次扫描后命中 mtime/size 缓存，后续轮询不重读文件内容；追加后自动失效
+        uf = ST.usage_file("srv-regular")
+        uf.parent.mkdir(parents=True, exist_ok=True)
+        uf.write_text(json.dumps({"p": "proj-alice-colab", "queue": "gpu_0", "s": 100, "t": 200}) + "\n")
+        EP._USAGE_COLAB_CACHE.clear()
+        self.assertIsNone(EP.colab_view("boss"))
+        with mock.patch.object(EP, "load_rows", wraps=EP.load_rows) as m_load:
+            self.assertIsNone(EP.colab_view("boss"))
+            m_load.assert_not_called()
+        # 写入一条归属管理员无主项目的 Colab 用量历史，文件变更后自动失效并命中
+        PJ.put_config("proj-adm-colab", 'id = "proj-adm-colab"\ntitle = "Adm Colab"\n', by="boss")
+        cuf = ST.usage_file("colab-adm-hist")
+        cuf.write_text(json.dumps({"p": "proj-adm-colab", "queue": EP.EPHEMERAL_QUEUE, "accel": "T4", "s": 100, "t": 200}) + "\n")
+        self.assertIsNotNone(EP.colab_view("boss"))
 
     def test_push_started_at_accel_cu_rate_passthrough(self):
         cfg_toml = 'id = "proj-v2"\ntitle = "V2"\n'
@@ -1575,7 +1608,7 @@ class EphemeralSelfService288Test(unittest.TestCase):
         mcall.assert_not_called()
         self.assertEqual(json.loads(out_buf.getvalue()), {"balance": 72.25, "rate": 1.96, "active": 1})
 
-        # 走真实 CLI labmon colab sync 推送到测试看板：缺省不强开 enabled；带 --enable 顺手开启
+        # 走真实 CLI labmon colab sync 推送到测试看板：同步后自动可在总览展示（无需 --enable）
         from labmon import __main__ as MAIN
         client_toml = Path(self.tmp.name) / "client.toml"
         client_toml.write_text(f'[[servers]]\nurl = "{self.base}"\n')
@@ -1588,14 +1621,9 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertEqual(st["balance"], 72.25)
         self.assertEqual(st["rate"], 1.96)
         self.assertEqual(st["active"], 1)
-        self.assertFalse(st["enabled"])
-
-        out_buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(client_toml), "LABMON_TOKEN": self.amy_tok}), \
-                mock.patch("sys.stdout", out_buf):
-            rc = MAIN.main(["colab", "sync", "--colab-bin", str(fake_ok), "--enable"])
-        self.assertEqual(rc, 0)
-        self.assertTrue(EP.get_colab("amy")["enabled"])
+        self.assertNotIn("enabled", st)
+        self.assertIsNotNone(EP.colab_view("amy"))
+        self.assertNotIn("--enable", out_buf.getvalue())
 
     def test_parse_colab_usage_ansi_variants_and_missing_rate_hint(self):
         """#364：parse_colab_usage 先去 ANSI、放宽速率变体、防误匹配，且缺失 rate 时显式提示。"""
@@ -1630,8 +1658,8 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertIn("CU/hr", err_buf.getvalue())
         self.assertIn("Current balance: 60.00 CU", err_buf.getvalue())
 
-    def test_admin_primary_root_includes_my_colab_when_enabled(self):
-        """#364：主节点管理员启用个人 Colab 摘要时，GET / 不走静态 index.html，首屏即带 my_colab。"""
+    def test_admin_primary_root_includes_my_colab_when_used(self):
+        """#364、#468：主节点管理员用过 Colab 时，GET / 首屏即带 my_colab；从未用过则隐藏。"""
         base_snap = {
             "generated": time.time(), "lan": True, "hosts": [], "projects": [], "archived": [],
             "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "event_kinds": {},
@@ -1645,15 +1673,15 @@ class EphemeralSelfService288Test(unittest.TestCase):
             with urlreq.urlopen(req, timeout=5) as r:
                 return r.status, r.read().decode("utf-8")
 
-        # 未启用时现渲染外链轻量壳（不走离线静态 index.html，#460），且首屏不含 my_colab
+        # 从未用过 Colab 时现渲染外链轻量壳（不走离线静态 index.html，#460），且首屏不含 my_colab
         code, body = _get_root()
         self.assertEqual(code, 200)
         self.assertNotIn("STATIC_INDEX_SENTINEL", body)
         self.assertIn('src="assets/common.', body)
         self.assertNotIn('"my_colab"', body)
 
-        # 启用个人 Colab 后首屏即带 my_colab
-        EP.save_colab("boss", {"enabled": True, "balance": 66.5, "rate": 1.96, "active": 1})
+        # 同步个人 Colab 余额后（无需手动开关）首屏即带 my_colab
+        EP.save_colab("boss", {"balance": 66.5, "rate": 1.96, "active": 1})
         code, body = _get_root()
         self.assertEqual(code, 200)
         self.assertNotIn("STATIC_INDEX_SENTINEL", body)
@@ -1661,8 +1689,8 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertIn("66.5", body)
         self.assertIn("1.96", body)
 
-        # 关闭后首屏不再含 my_colab
-        EP.save_colab("boss", {"enabled": False})
+        # 清理个人 Colab 状态后首屏不再含 my_colab
+        EP.remove_user_colab("boss")
         code, body = _get_root()
         self.assertEqual(code, 200)
         self.assertNotIn("STATIC_INDEX_SENTINEL", body)
