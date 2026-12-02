@@ -221,8 +221,16 @@ const canOps = () => LIVE && !!ME?.ops;
 const canWrite = pid => LIVE && !!ME?.write && (!!ME.admin || !!ME.own?.includes(pid));
 const canWeight = () => canWrite();
 const isPoolId = id => id === "pool" || String(id || "").startsWith("pool:");
+const canUsePool = id => ME?.pools ? ME.pools.includes(id) || (id === "pool" && ME.pools.length === 1) : !!ME?.pool_member;
+const hostInMyPool = id => {
+  if (!id || isPoolId(id) || typeof D === "undefined") return false;
+  const h = (D?.hosts || []).find(x => x.id === id);
+  if (!h?.pool_id) return false;
+  const pid = String(h.pool_id);
+  return canUsePool(`pool:${pid}`) || (pid === "pool" && canUsePool("pool"));
+};
 const canUseHost = id => LIVE && (!!ME?.admin || !!ME?.hosts?.includes(id)
-  || (isPoolId(id) && (ME?.pools ? ME.pools.includes(id) || (id === "pool" && ME.pools.length === 1) : !!ME?.pool_member)));   // 共有型算力池（#212）：池成员能交、能撤
+  || (isPoolId(id) && canUsePool(id)) || hostInMyPool(id));   // 共有型算力池（#212、#501）：池成员能交、能撤，也能对落机物理机撤登记/撤销单机暂停
 const OPS_NOTE = "请从内网入口操作，或为此管理员开启公网平台操作";
 const opsNote = (cls = "sm mut") => LIVE && ME?.admin && !ME.ops ? `<span class="${cls} opsn">${OPS_NOTE}</span>` : "";
 function toLogin() {

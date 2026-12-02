@@ -29,9 +29,9 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 
 ## 接入一个项目
 
-**第 0 步：一次问清。** 先查 `labmon host list` 与 `labmon project init <主机>`（无项目名时只建规范目录并列出共享资源）。在**一条消息**中向用户确认：
+**第 0 步：一次问清。** 先查 `labmon host list`（纯算力池用户可直接查到所属 `pool[:<id>]` 入口与展开后的个人受控目录 `user_root`）与 `labmon project init <主机|pool[:<id>]>`（无项目名时只建规范目录并列出共享资源）。在**一条消息**中向用户确认：
 1. 看板标题与 id：推荐标题为项目名，id 为小写短名。
-2. 用哪些主机：推荐全部自用主机；是否借卡由用户定。
+2. 用哪些主机：推荐全部自用主机（纯算力池用户用 `pool[:<id>]`）；是否借卡由用户定。
 3. 截止与里程碑：换算为北京时间（AoE 换算：北京时间 = AoE + 20 小时）。
 4. 本机取回路径：推荐项目内按日期新建目录。
 5. 调度权重：推荐 1。
@@ -39,8 +39,8 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 *显存、内存、时长、依赖、进度行、cpus、tag 等会话自行查定，不问用户。*
 
 **接入步骤**：
-1. `labmon project init <主机> <项目>` 创建目录结构。
-2. 项目根目录建 `monitor.toml`（参考 `examples/monitor.toml`）：填写 `title`、`id` 与 `[[markers]]` 截止（北京时间）。**不写 `[[queues]]`**（车道由 `worker add` 自动生成）与 `out_dir`。
+1. `labmon project init <主机|pool[:<id>]> <项目>` 创建目录结构（纯算力池用户自动按池目录围栏建在个人受控目录 `user_root` 下，并列出共享盘共用 `envs/datasets/weights`）。
+2. 项目根目录建 `monitor.toml`（参考 `examples/monitor.toml`）：最小写法仅需填写 `title`、`id` 与 `[[markers]]` 截止（北京时间）。**普通用户/纯算力池用户切勿填写 `[[hosts]]` 与 `[[queues]]`**（写 `[[hosts]]` 在 `project push` 时会因无权自定义主机报 403；看板会自动关联账号可用算力，车道由 `worker add` 自动生成），也不写 `out_dir`。
 3. `labmon check -c monitor.toml` 校验，`labmon project push -c monitor.toml` 推送登记。项目页 `/p/<id>/` 供用户查看；会话统一通过命令查数据（[docs/api.md](../../docs/api.md)）。
 4. **同步配置**：以看板登记版本为准。`labmon wait` 每轮自动双向同步；若遇 `sync_conflict:`，执行 `labmon project pull -c monitor.toml` 拉回后重新应用本地修改，wait 下一轮自动推送。
 
@@ -69,7 +69,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
    - **项目可用算力硬约束**：若项目在看板配置了「可用算力」范围，`worker add` / `queue new` 会拒绝范围外的主机或算力池并给出明确提示；此时**不要绕开或自行改投**，请引导用户在看板项目「管理 → 主机与队列 → 可用算力」开启对应主机/算力池后再试。收到 `page:compute:` 唤醒消息时，运行 `labmon host list --project <id>` 重新核对可用范围。
 2. 按 [sessions.md](sessions.md) 在会话后台挂起 `labmon wait -c monitor.toml`（等指定任务加 `--job <任务名>`）。
    - **严禁管道过滤**：不得写 `labmon wait ... 2>&1 | grep ...`，避免掩盖退出码或产生 SIGPIPE。
-   - 收到退出信号后，按 [sessions.md](sessions.md) 分辨退出码：退出 1 为一般告警，**先重挂 wait，再逐条处理** [alerts.md](alerts.md) 中的告警；退出 0/4 为所等任务完成；退出 3 为配置或会话冲突；退出 5 为客户端过期（执行 `labmon update`）。
+   - 收到退出信号后，按 [sessions.md](sessions.md) 分辨退出码：退出 1 为一般告警，**先重挂 wait，再逐条处理** [alerts.md](alerts.md) 中的告警；退出 0/4 为所等任务完成；退出 3 为配置或会话冲突；退出 5 为客户端过期（**优先由实验会话直接自主执行 `labmon update`**，若提示 skill 变更则重读对应章节并重挂 wait；仅当提示“仓库里的版本用 git 更新”或更新失败时通知用户）。平时运行任意 `labmon` 命令若在 stderr 收到版本/skill 落后提示，也可在合适时机自主执行 `labmon update`。
 3. 取回结果：实验完成后按约定的本机新目录 tar 回，不覆盖已有产物。
 
 **状态与数据查看**：
@@ -139,9 +139,15 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 ## 交给算力池
 
 用户授权且为共有算力池成员时，统一经池入口提交：`labmon worker add pool <目录> <清单> --project <id>`（多池时用 `pool:<id>`；单池时 `pool` 自动指向该池），由看板按人公平份额即时落机与空闲窃取（[docs/fleet.md「算力池」](../../docs/fleet.md#算力池)）。
+- **纯算力池普通用户（无直分单机）完整流程**：
+  1. `labmon host list` 查看所属算力池入口（`pool` / `pool:<id>`）与展开后的个人受控目录 `user_root`；
+  2. `labmon project init pool[:<id>] <项目名>` 自动在池目录围栏下建好规范目录并列出共享盘共用 `envs/datasets/weights`；
+  3. 项目根目录 `monitor.toml` 仅写 `id`、`title`（及可选 `[[markers]]`），**不要写 `[[hosts]]` 与 `[[queues]]`**，执行 `labmon check` 与 `labmon project push` 完成登记；
+  4. 上传代码、配置环境与拉回结果经管理员提供的同共享盘入口机 SSH（打包传输、绝不直跑训练）；其余建队列、调并行、加删挪行、查看日志与清理缓存全走 `pool[:<id>]`（如 `labmon queue new/add/rm/move/log pool[:<id>] ...`、`labmon worker clean pool[:<id>]`）；
+  5. 遇 `pool_wait:` 且名下无自用主机时，先跑 `labmon worker status pool[:<id>]` 与 `labmon worker fit pool[:<id>] <目录> <清单> --list --project <id>` 核对硬件/资源需求，按需调低资源配置、拆分任务或联系管理员。
 - 仅禁止 `--gpus` 与成组起跑 `gang=`（默认 `--stop boundary` 与占位任务 `hold_*` 均可入池）；代码与数据须放在该池共用的共享盘。
 - 独占共有池（缺省 `exclusive = true`）禁止直接对池内单台主机执行 `worker add`；可通过 `labmon worker status pool[:<id>]`、`labmon worker fit pool[:<id>] <目录> <清单> --list --project <id>` 与 `labmon host list` 查看池状态。
-- 交付后照常挂 `labmon wait`，池内自动落机、窃取与撤离不打扰会话；若全池放不下（`pool_wait:...:nofit`）或等待超 2 小时（`pool_wait:`），再按需转回自用主机。池内清单的新建、调并行度与增删挪行一律走 `labmon queue ls / new / par / add / rm / move`，不直接手改 `.txt` / `.env`。
+- 交付后照常挂 `labmon wait`，池内自动落机、窃取与撤离不打扰会话；若全池放不下（`pool_wait:...:nofit`）或等待超 2 小时（`pool_wait:`），有自用主机可按需转回，无自用主机则按上文第 5 步核对并调整。池内清单的新建、调并行度与增删挪行一律走 `labmon queue ls / new / par / add / rm / move`，不直接手改 `.txt` / `.env`。
 - 撤回用 `labmon worker rm pool[:<id>] <目录> <清单>`；转回自用主机直接在自用主机 `worker add`。
 
 ## 临时算力（Colab 等无共享盘主机）

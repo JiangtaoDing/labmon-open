@@ -183,6 +183,10 @@ module.exports = function register(ctx) {
       "labmon login",
       "绝不要向我索要看板口令",
       "lab-experiments",
+      "labmon host list",
+      "共有算力池",
+      "pool[:<id>]",
+      "labmon update",
       "nohup",
       "tmux",
       "不再绕过 labmon",
@@ -192,7 +196,7 @@ module.exports = function register(ctx) {
     for (const stale of ["~/Downloads/labmon-install.sh", "bash ~/Downloads", "申请客户端证书", "客户端证书私钥"]) {
       ok(!prompt.includes(stale), "通用跨平台 AI 上手指令不应包含过时或绑定 POSIX 的细节：" + stale);
     }
-    for (const dup of ["labmon host list", "labmon project init", "labmon project push", "labmon queue", "labmon wait"]) {
+    for (const dup of ["labmon project init", "labmon project push", "labmon queue", "labmon wait"]) {
       ok(!prompt.includes(dup), "精简后 AI 上手指令不应重复 SKILL.md 子命令：" + dup);
     }
     for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token="]) {
@@ -1124,5 +1128,59 @@ module.exports = function register(ctx) {
     ok(sentDel.some(x => x[0] === "DELETE" && x[1] === "api/account/avatar"), "确认恢复默认应发 DELETE api/account/avatar");
     ok(run(A, "ME.avatar_v") === null && !run(A, `!!D.avatars?.users?.boss`), "恢复默认后应清除 ME.avatar_v 与 D.avatars.users");
     ok(!el(A, "view").innerHTML.includes('data-acc="av-rm"'), "恢复默认后不应再显示恢复默认按钮");
+  });
+
+  t("auth", "纯算力池用户前端交互、#/me 与人员页展示、全归还空态及接入指引（#501 PR 2）", () => {
+    // 1. canUseHost 识别所属共有池物理机，恢复「不用这台」与单机暂停「撤销」，且独占池仍禁止单机直投/搬入
+    const snap = JSON.parse(JSON.stringify(OVUP));
+    snap.hosts = [
+      {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-p1", label: "池机 1", pool_id: "gpu", pool_label: "GPU 池", pool_exclusive: true},
+      {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-other", label: "他池机", pool_id: "other", pool_label: "其他池", pool_exclusive: true},
+    ];
+    snap.hosts[0].status = {...(snap.hosts[0].status || {}), overrides: [{kind: "pause", target: "proj-a", by: "owner", global: false}]};
+    const basePool = {...JSON.parse(JSON.stringify(OVUP.pool.pools[0])), id: "gpu", host_id: "pool:gpu", label: "GPU 池", exclusive: true, online: 1, total: 1, gpus_free: 2, gpus_total: 4, hosts: [{id: "srv-p1", returned: false}]};
+    snap.pool = {pools: [basePool], lists: {}};
+    snap.regs = [{host: "srv-p1", state: "active", home: "/data/w", queues: [{project: "proj-a", root: "/data/u/p", jobs: "jobs/a.txt", running: 0, left: 1}]}];
+    const P_ONLY = {...OWNER_ME, name: "owner", hosts: [], pools: ["pool:gpu"], pool_member: true, own: ["proj-a"], write: true, admin: false};
+    const U = accCtx(snap, P_ONLY);
+    run(U, "ACC.at.me = 1");
+    ok(run(U, 'canUseHost("srv-p1")'), "纯池成员对所属共有池落机物理机 canUseHost 应为 true");
+    ok(!run(U, 'canUseHost("srv-other")'), "纯池成员对非所属池物理机 canUseHost 应为 false");
+    ok(!run(U, 'csStaticOpts().some(h => h.id === "srv-p1")'), "独占池物理机仍不应出现在项目可用算力静态主机选项");
+    ok(!run(U, 'regTo(D.regs[0], "proj-a").some(t => t.id === "srv-p1")'), "独占池物理机仍不应出现在换到目标列表");
+    const btns = run(U, 'regHostBtns(D.regs[0], D.regs[0].queues, D.projects[0])');
+    has(btns, "不用这台", "纯池用户已落机清单应恢复「不用这台」按钮");
+    ok(run(U, 'canOvrUndo({kind: "pause", target: "proj-a", by: "owner", global: false, h: D.hosts[0]})'), "纯池用户池内物理机单机暂停应恢复可撤销");
+
+    // 2. #/me 展示「所属算力池」，剔除所属池物理机不误报「你的项目还在 X 上有任务」
+    const meHtml = page(U, "#/me"); clean(meHtml, "纯池用户 #/me");
+    has(meHtml, "所属算力池"); has(meHtml, "GPU 池"); has(meHtml, "pool:gpu");
+    has(meHtml, "通过所属算力池使用");
+    ok(!meHtml.includes("你的项目还在 srv-p1 上有任务"), "纯池用户 #/me 不应把所属池物理机误报为额外占用");
+
+    // 3. 管理员人员页展示 u.pools，不再误报「未分配主机」
+    const A = accCtx(snap, ADMIN_ME, "#/admin/users");
+    const ULIST = {...USERS, users: USERS.users.map(u => u.name === "amy" ? {...u, hosts: [], member_hosts: [], pools: ["gpu"]} : u)};
+    run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify(ULIST)};`);
+    const amyDrw = page(A, "#/admin/users/amy"); clean(amyDrw, "人员页展示 u.pools");
+    has(amyDrw, "所属算力池"); has(amyDrw, "GPU 池"); has(amyDrw, "pool:gpu");
+    ok(!amyDrw.includes("未分配主机"), "有所属算力池的账号不应再显示误导性的「未分配主机」");
+
+    // 4. 设置码面板提供「复制接入指引」（动态 URL、不含设置码原文、提醒勿发给 AI）
+    run(A, 'ACC.show = {page:"users", k:"code", where:"list", name:"amy", v:"SECRET-CODE-9999"}');
+    const codeDrw = page(A, "#/admin/users/amy"); clean(codeDrw, "设置码面板接入指引");
+    has(codeDrw, "复制设置码"); has(codeDrw, "复制接入指引");
+    const guide = run(A, 'setupGuideText("amy", "https://board.example/pfx/")');
+    has(guide, "https://board.example/pfx"); has(guide, "用设置码设口令"); has(guide, "切勿把口令或设置码发给 AI");
+    ok(!guide.includes("SECRET-CODE-9999"), "接入指引不应包含设置码原文");
+
+    // 5. 所属算力池主机均已归还（total === 0）时，首页给出准确提示，不误报「你的账号还没有能用的主机」
+    const retSnap = JSON.parse(JSON.stringify(snap));
+    retSnap.hosts = [];
+    retSnap.projects = [];
+    retSnap.pool = {pools: [{...basePool, online: 0, total: 0, gpus_free: 0, gpus_total: 0, pending: 0, hosts: [{id: "srv-p1", returned: true}]}], lists: {}};
+    const hpRet = page(accCtx(retSnap, {...P_ONLY, own: []}), "#/"); clean(hpRet, "纯池全归还首页");
+    has(hpRet, "所属算力池当前暂无在用主机");
+    ok(!hpRet.includes("你的账号还没有能用的主机"), "池主机全归还时不应误报未分配主机");
   });
 };

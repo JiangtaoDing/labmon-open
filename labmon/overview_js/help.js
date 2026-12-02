@@ -28,8 +28,9 @@ const HELP_SECTIONS = [
       {
         h: "第 3 步：写清单排队与值守",
         items: [
+          "先用 labmon host list 查看可用主机、共有算力池入口（pool[:<id>]）与个人受控目录；纯算力池用户经管理员提供的共享盘入口机 SSH 传代码与配环境，初始化目录（labmon project init pool[:<id>]）、建队列与跑任务一律走 pool[:<id>]。",
           "用 labmon queue 往指定主机或算力池写入任务清单，worker 会按显存、内存、CPU 与公平份额自动放行。",
-          "用 labmon wait 持续盯看板和告警；在项目页可查看时间线、依赖连线、等待原因与日志末尾。",
+          "用 labmon wait 持续盯看板和告警；平时若提示客户端或 skill 落后，可直接运行 labmon update 原地更新。",
         ],
       },
     ],

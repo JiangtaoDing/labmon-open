@@ -185,7 +185,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/avatar/<name>` | 按账号名大小写不敏感读取自定义头像（#458、#487，必须已登录；`/overview.json` 的 `avatars` 显式区分 `users` 与 `people` 映射以消除账号名与人员名同名歧义，对所有已登录用户共享全站已设头像映射）：所有已登录用户均可读取任意已设头像账号的头像，未登录 `401`，不存在或未设头像统一 `404`；成功返回服务端识别真实 `Content-Type` 与 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`、`Cache-Control: private, max-age=86400`、`ETag`（支持 `304`） |
 | `POST /api/tokens/add {"name", "scopes": [...]}` | `{"token"（原文，只这一次）, "id", "name", "scopes", "until", "msg", "commit"}` |
 | `POST /api/revoke {"id"}` | 吊销自己的一个会话或令牌（`id` 是列表里给的前 12 位） |
-| `GET /api/users` | 各账号：角色、口令设了没有、设置码到何时、锁到何时、最后用、会话与令牌（只有 id 与摘要）、项目、能用的主机、推送是否已配置、组内人员对应 `fleet_person`（只认账号库的绑定，没关联的为 null，#19）与对应错误 `fleet_person_error`（两个账号绑了同一人、名字不合法），以及名册与已匹配的当前人员 `people`、可开通账号的人员 `person_choices`。清单读取失败时返回 `people_error`，已有明确关联仍可管理 |
+| `GET /api/users` | 各账号：角色、口令设了没有、设置码到何时、锁到何时、最后用、会话与令牌（只有 id 与摘要）、项目、能用的主机、所属共有算力池 `pools`、推送是否已配置、组内人员对应 `fleet_person`（只认账号库的绑定，没关联的为 null，#19）与对应错误 `fleet_person_error`（两个账号绑了同一人、名字不合法），以及名册与已匹配的当前人员 `people`、可开通账号的人员 `person_choices`。清单读取失败时返回 `people_error`，已有明确关联仍可管理 |
 | `POST /api/users/add {"name", "admin", "person"}` | 必须给出已登记、尚未绑定的人员 `person`，成功时返回一次性设置码 `code` 和提示 `msg`。重复绑定返回 409 |
 | `POST /api/users/role {"name", "admin"}` | 设为或撤销管理员 |
 | `POST /api/users/reset {"name"}` | `{"code", "msg"}`：原口令与这人的会话、令牌立即失效（#18） |

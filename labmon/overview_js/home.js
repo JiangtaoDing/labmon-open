@@ -94,26 +94,34 @@ const projName = (id, {always = false, plain = false} = {}) => {
 };
 let AL_EXP = false;                // 总览告警超 5 条时默认折叠，点击展开/收起
 function home() {
+  const myPoolList = D.pool?.pools || [];
+  const inAnyPool = !!(ME?.pools?.length || myPoolList.length);
+  const poolActiveN = myPoolList.reduce((a, p) => a + (p.total ?? p.hosts?.length ?? 0), 0);
+  const poolAllReturned = inAnyPool && myPoolList.length > 0 && poolActiveN === 0;
   const noHost = !myHosts().length && !hasPoolCompute();      // 确实没有可用主机且不在任何有主机的共有池才提（#15、#212、#224）
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
   const optOutN = fleetSrvs.filter(s => s.manage?.opt_out).length;
   const offN = fleetSrvs.filter(s => s.off).length;
-  const noHostMsg = !noHost ? "" : optOutN
+  const noHostMsg = !myHosts().length && poolAllReturned
+    ? `<p>你所属的共有算力池当前暂无在用主机（池内主机均已归还或暂未上线）：可在<a href="#/pool">算力池</a>查看状态，或联系管理员补充池内主机。</p>`
+    : !noHost ? "" : optOutN
     ? `<p>你名下有 ${optOutN} 台服务器当前处于仅监控状态：可在<a href="#/fleet">我的服务器</a>或<a href="#/me">我的账号</a>一键重新接入本人调度，也可请管理员分配其他主机或加入共有算力池。</p>`
     : fleetN
     ? `<p>你名下有 ${fleetN} 台组内服务器（${offN === fleetN ? "当前均已关机" : "当前暂未接入调度"}，可在<a href="#/fleet">我的服务器</a>查看）：开机并空闲后会自动接入本人调度，也可请管理员分配主机或加入共有算力池。</p>`
     : '<p>你的账号还没有能用的主机：请管理员在「组内服务器 → 人员」里打开你，在「账号与权限」给你分配主机，或将你加入共有算力池。</p>';
-  const noHostActs = !noHost || !LIVE || !ME || ME.admin ? "" : [
+  const noHostActs = (!noHost && !(!myHosts().length && poolAllReturned)) || !LIVE || !ME || ME.admin ? "" : [
+    poolAllReturned ? `<a class="btn mini-btn" href="#/pool">查看算力池</a>` : "",
     fleetN ? `<a class="btn mini-btn" href="#/fleet">前往我的服务器</a>` : "",
     ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : "",
   ].filter(Boolean).join(" ");
-  const noProjHtml = D.projects.length ? "" : `<p>名下还没有项目，3 步快速上手：① 前往<a href="#/me">我的账号</a>复制一键安装命令并在本机运行；② 本机终端执行 <code>labmon login</code> 登录；③ 把上手指令发给 AI 助手完成项目接入。</p>
+  const homeBase = typeof location !== "undefined" ? new URL(".", location.href).href : "";
+  const noProjHtml = D.projects.length ? "" : `<p>名下还没有项目，3 步快速上手：① 前往<a href="#/me">我的账号</a>复制一键安装命令并在本机运行；② 本机终端执行 <code>labmon login</code> 登录；③ 把上手指令发给 AI 助手完成项目接入（仅用共有算力池时经入口机 SSH 传代码，计算走算力池）。</p>
     <div class="row wrap" style="gap:8px;margin-top:6px">
       <a class="btn pri mini-btn" href="#/me">前往我的账号下载脚本</a>
-      <button type="button" class="btn mini-btn" data-copy="${esc(aiOnboardPrompt())}">复制给 AI 的上手指令</button>
+      <button type="button" class="btn mini-btn" data-copy="${esc(aiOnboardPrompt(homeBase, ME?.entry))}">复制给 AI 的上手指令</button>
       <a class="btn mini-btn" href="#/me/push">设置手机推送</a>
     </div>`;
-  const intro = LIVE && ME && !ME.admin && (!D.projects.length || noHost) ? dSec("开始使用", `
+  const intro = LIVE && ME && !ME.admin && (!D.projects.length || noHost || (!myHosts().length && poolAllReturned)) ? dSec("开始使用", `
     ${noHostMsg}
     ${noHostActs ? `<div class="row wrap" style="gap:8px;margin:6px 0">${noHostActs}</div>` : ""}
     ${noProjHtml}`) : "";
@@ -260,8 +268,11 @@ function home() {
     (hostWallHtml || `<div class="empty">${releasedEphs.length
       ? "当前没有在线主机（下方有已释放的临时主机记录）。"
       : selfView
-      ? (() => { const ls = [fleetN ? `<a href="#/fleet">前往我的服务器</a>接入名下组员机` : "", ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : ""].filter(Boolean);
-        return `当前没有可用主机${ls.length ? "：" + ls.join("，或 ") : "。"}`; })()
+      ? (() => {
+        if (poolAllReturned) return `所属算力池当前暂无在用主机（可在<a href="#/pool">算力池</a>查看状态）${ME.write ? `，或 <button type="button" class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : ""}。`;
+        const ls = [fleetN ? `<a href="#/fleet">前往我的服务器</a>接入名下组员机` : "", ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : ""].filter(Boolean);
+        return `当前没有可用主机${ls.length ? "：" + ls.join("，或 ") : "。"}`;
+      })()
       : "主机清单里没有在用的主机。"}</div>`) + `${cleanBanner}${releasedFold}</div>`;
   s += poolSummaryCard() + schedCard() + tasksCard(D.hosts, jobs, allw, true);
   const pEnd = id => Math.max(0, ...D.hosts.flatMap(h => planLanes(h).filter(l => l.project === id).flatMap(l => l.jobs.map(j => j.t1 || 0))));   // 这个项目在各主机推演里最晚的结束

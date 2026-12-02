@@ -305,16 +305,28 @@ async function accAct(act, d = {}) {
   if (act === "prestore" && d.p) return projPost("project/restore", {project: d.p});
   if (act === "pdelgo" && popIs("acc-pdel", d.p)) return projPost("project/delete", {project: d.p, revision: POP.rev || d.rev || ""});
 }
+// 管理员发给新成员的接入指引（不含设置码本身，动态取当前看板网址，绝不硬编码真实域名）
+function setupGuideText(name, base) {
+  const url = String(base || (typeof location !== "undefined" ? new URL(".", location.href).href : "")).trim().replace(/\/+$/, "");
+  const openPart = url ? `打开看板网址：${url}` : "打开看板网址";
+  return [
+    `labmon 账号接入指引（登录名：${name}）：`,
+    `1. ${openPart}`,
+    `2. 在登录页点「用设置码设口令」，填写登录名 ${name}、管理员另发的一次性设置码与新口令（24 小时有效、用一次作废，切勿把口令或设置码发给 AI）。`,
+    "3. 登录后进入「我的账号 → 命令行」，安装命令行并把「给 AI 的上手指令」发给 AI 助手（按提示在本机终端亲自运行 labmon login）。",
+    "4. 若仅使用共有算力池，请配合管理员提供的共享盘入口机 SSH 上传代码/配环境，初始化目录、建队列与跑任务统一走算力池。",
+  ].join("\n");
+}
 // 只显示这一次的令牌原文、设置码：复制、知道了
 function accShow(k, where, name) {
   const S = ACC.show;
   if (S?.k !== k || (where && S.where !== where) || (name && S.name !== name)) return "";
   const tok = k === "tok";
-  return `<div class="secret" role="status"><div class="row"><b>${tok ? `令牌「${esc(S.name)}」` : `${esc(S.name)} 的设置码`}</b><span class="sp"></span>
-      <button class="btn mini-btn" data-copy="${esc(S.v)}">复制</button><button class="btn mini-btn" data-acc="showx">知道了</button></div>
+  return `<div class="secret" role="status"><div class="row wrap"><b>${tok ? `令牌「${esc(S.name)}」` : `${esc(S.name)} 的设置码`}</b><span class="sp"></span>
+      <button class="btn mini-btn" data-copy="${esc(S.v)}">复制${tok ? "" : "设置码"}</button>${tok ? "" : `<button class="btn mini-btn" data-copy="${esc(setupGuideText(S.name))}">复制接入指引</button>`}<button class="btn mini-btn" data-acc="showx">知道了</button></div>
     <code class="v">${esc(S.v)}</code>
     <div class="sm mut">${tok ? `只显示这一次，关掉或离开这页就看不到了（看板只存哈希）。脚本里带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>${S.until ? `；${tsNear(S.until)} 过期` : ""}。`
-      : `24 小时内有效、用一次就作废，只显示这一次。交给这人：打开看板，登录页点「用设置码设口令」，填名字 <b>${esc(S.name)}</b>、设置码与新口令。`}</div></div>`;
+      : `24 小时内有效、用一次就作废，只显示这一次（切勿把口令或设置码发给 AI）。交给这人：打开看板，登录页点「用设置码设口令」，填名字 <b>${esc(S.name)}</b>、设置码与新口令；登录后进「我的账号」安装命令行并把 AI 上手指令发给 AI 助手。`}</div></div>`;
 }
 const accGo = (act, n, text, danger = false) => `<button class="btn pri${danger ? " dz" : ""}" data-acc="${act}" data-n="${esc(n)}" ${ACC.busy ? "disabled" : ""}>${text}</button>`;
 const accScopes = (ss, info) => ss.map(s => `<span class="chip" ${tip(info?.[s]?.[1] || "")}>${esc(info?.[s]?.[0] || s)}</span>`).join(" ");
@@ -628,8 +640,10 @@ function aiOnboardPrompt(base, entry) {
     "2. 停下来让我本人登录（安全红线）：",
     "   - 停下来提示我自己在本机终端运行 `labmon login` 完成登录。",
     "   - 绝不要向我索要看板口令、设置码、访问令牌或任何私钥；我也不会把任何口令或令牌发给你。",
-    "3. 读取 skill 并接入当前项目：",
-    "   - 我登录完成后，读取已安装的 `lab-experiments` skill（`SKILL.md`），按其中流程检查可用主机并接入当前项目。",
+    "3. 读取 skill、核对算力并接入当前项目：",
+    "   - 我登录完成后，读取已安装的 `lab-experiments` skill（`SKILL.md`），先运行 `labmon host list` 查看可用主机、共有算力池及个人受控项目目录，再按 skill 流程接入当前项目。",
+    "   - 若仅有共有算力池（无直分单机），通过管理员提供的共享盘入口机 SSH 上传代码/配环境，初始化目录、建队列与跑任务一律走 `pool[:<id>]`。",
+    "   - 平时如 CLI 提示客户端或 skill 落后，可直接自主执行 `labmon update` 并重读变更章节。",
     "4. 彻底切换到仅用 labmon 跑实验，绝不绕过：",
     "   - 检查并清理当前项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 偷跑流程、自管 GPU 保活脚本及旧直连说明。",
     "   - 后续所有实验严格按 `lab-experiments` skill 经 labmon 排队与值守，不再绕过 labmon 直接上卡。",
@@ -910,6 +924,12 @@ function colabDrawer() {
     + `<div class="db">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}<section class="card">${myColabBody(M, "colab")}</section></div>`;
 }
 const accountList = xs => xs?.length ? xs.map(esc).join("、") : "没有";
+const poolEntryHtml = pid => {
+  const s = String(pid || "");
+  const p = (D.pool?.pools || []).find(x => (x.host_id || (x.id === "pool" ? "pool" : `pool:${x.id}`)) === s || x.id === s);
+  const entry = p?.host_id || (s === "pool" || s.startsWith("pool:") ? s : `pool:${s}`);
+  return p?.label && p.label !== entry ? `${esc(p.label)}（<code>${esc(entry)}</code>）` : `<code>${esc(entry)}</code>`;
+};
 const ME_TABS = [["overview", "概览"], ["security", "登录与安全"], ["tokens", "令牌"], ["push", "推送"]];
 function meTabs(tab) {
   return `<nav class="ftabs" aria-label="账号设置">${ME_TABS.map(([k, label]) =>
@@ -1280,11 +1300,14 @@ function mePage(tab) {
       <label>名称<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="如：部署脚本" maxlength="40" autocomplete="off"></label>
       <div class="field"><span>能做什么</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="能做什么">${opts}</div></div>`)}`);
   if (tab === "tokens") return head + toks;
-  // 没单独分配主机、但自己的项目在别的主机上有车道的，照实说在哪几台（与总览「开始使用」同一口径：myHosts）
-  const seen = myHosts().filter(id => !(M.hosts || []).includes(id));
+  // 没单独分配主机、但自己的项目在别的主机上有车道的，照实说在哪几台（排除所属共有池物理机，避免对纯池用户误报）
+  const myPoolItems = (M.pools || []).map(poolEntryHtml);
+  const seen = myHosts().filter(id => !(M.hosts || []).includes(id) && !hostInMyPool(id));
   const own = M.admin ? "" : dSec("项目与主机", kvHtml([
     ["我的项目", accountList(M.own)],
-    ["能用的主机", (M.hosts?.length ? accountList(M.hosts) : "没有单独分配") + (seen.length ? `<span class="sm mut">；你的项目还在 ${accountList(seen)} 上有任务</span>` : "")]
+    ...(myPoolItems.length ? [["所属算力池", myPoolItems.join("、")]] : []),
+    ["能用的主机", (M.hosts?.length ? accountList(M.hosts) : myPoolItems.length ? "通过所属算力池使用" : "没有单独分配")
+      + (seen.length ? `<span class="sm mut">；你的项目还在 ${accountList(seen)} 上有任务</span>` : "")]
   ]));
   return head + myServersSec(M) + clientSec(M) + own;
 }
@@ -1362,8 +1385,11 @@ function accountSections(u, L) {
       `<button class="btn pri dz" data-acc="pdelgo" data-n="${n}" data-p="${eid}" data-rev="${erev}" ${ACC.busy ? "disabled" : ""}>确认删除</button>`);
     return `<span class="row wrap" style="gap:4px;display:inline-flex;align-items:center">${ttl}${rBtn}${dPop}</span>`;
   }).join(" ");
+  const poolDisp = (u.pools || []).map(poolEntryHtml);
+  const hasExtra = !!(u.member_hosts?.length || poolDisp.length);
   const hosts = adm ? "全部主机 · 管理员权限" : L.hosts_error ? hostHint
-    : (u.hosts?.length ? accountList(u.hosts) : u.member_hosts?.length ? "未单独分配" : "未分配主机")
+    : (u.hosts?.length ? accountList(u.hosts) : hasExtra ? "未单独分配" : "未分配主机")
+      + (poolDisp.length ? `<span class="sm mut">（所属算力池：${poolDisp.join("、")}）</span>` : "")
       + (u.member_hosts?.length ? `<span class="sm mut">（自动接入本人服务器：${accountList(u.member_hosts)}）</span>` : "");
   const access = permissionRow("账号角色", esc(L.roles[u.role] || u.role), role)
     + (adm ? permissionRow("公网平台操作", u.public_ops ? "已开启" : "未开启", publicops) : "")

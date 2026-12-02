@@ -11,6 +11,8 @@ history_hours = 24             # 历史记录保留时长
 # hide_done_hours = 24         # 不是这里写明的车道（只在登记里有的、自动发现的）跑完这么久没动就收起；[[queues]] 里单条写的优先
 
 # ---- 主机：每台一个 [[hosts]]。不写 ssh 即本机（直接用本机 Python 跑探针）----
+# 提醒：普通用户 / 纯算力池用户接入项目时请直接删掉整个 [[hosts]] 与 [[queues]] 段（仅保留上面的 title、id 与下方的 [[markers]] 等即可），
+# 看板会自动关联账号可用主机与共有算力池；普通用户在 monitor.toml 中自定义 [[hosts]] 会在 labmon project push 时报 403。
 # 多个项目共用的主机建议写进用户级主机清单 ~/.config/labmon/hosts.toml（见 examples/hosts.toml），
 # 这里只写 id 和本项目特有的 checks，或干脆不写、在队列里 host = "…" 直接引用。
 [[hosts]]
