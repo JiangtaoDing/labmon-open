@@ -35,7 +35,7 @@ _EXPORTS = (
     (offers, ['OffersMixin']),
     (core, ['Worker']),
     (fit, ['FitHost', 'fit', 'fit_deps', 'fit_eta', 'fit_head', 'fit_list', 'fit_snapshot', 'fit_status', 'known_lists', 'list_row']),
-    (cli, ['clean_local', 'main', 'slot_main']),
+    (cli, ['clean_local', 'format_status', 'main', 'slot_main']),
 )
 
 _OWNER = {"time": common}

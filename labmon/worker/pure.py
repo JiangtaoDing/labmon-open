@@ -598,8 +598,16 @@ def script_arg(args, cwd):
 
 
 # ---------- 他项聚合负载（#197：fit --list 与 labmon status 共用，绝不暴露他人项目名/任务名） ----------
+def _match_proj(p, project):
+    if project is None:
+        return False
+    if isinstance(project, (set, frozenset, tuple, list)):
+        return p in project
+    return p == project
+
+
 def other_load(st, project):
-    """统计一台主机 status.json 上除 project 外其他项目的聚合负载：
+    """统计一台主机 status.json 上除 project（单个项目 id、项目集合或 None）外其他项目的聚合负载：
     返回 {"running": 在跑数（不含占位）, "queued": 排队数（不含占位、不含暂停清单）, "until": 预计最晚忙到时刻（epoch 秒或 None）}。
     只读已有 status.json 的 running、todo、waiting、plan，不暴露他人项目名或任务名。"""
     if not isinstance(st, dict):
@@ -610,7 +618,7 @@ def other_load(st, project):
         if not isinstance(j, dict):
             continue
         p, n = j.get("project"), j.get("name")
-        if p == project or j.get("hold") or is_hold(n):
+        if _match_proj(p, project) or j.get("hold") or is_hold(n):
             continue
         run_n += 1
         lk = (p, j.get("root"), j.get("queue"), n)
@@ -624,7 +632,7 @@ def other_load(st, project):
         if not isinstance(item, dict):
             continue
         p = item.get("project")
-        if p == project:
+        if _match_proj(p, project):
             continue
         if item.get("held") in ("paused", "pause"):
             paused_lanes.add((p, item.get("root"), item.get("queue")))
@@ -651,7 +659,7 @@ def other_load(st, project):
             q_todo += 1
     q_plan, until = 0, None
     for ln in (st.get("plan") or {}).get("lanes") or []:
-        if not isinstance(ln, dict) or ln.get("project") == project:
+        if not isinstance(ln, dict) or _match_proj(ln.get("project"), project):
             continue
         is_paused = (ln.get("project"), ln.get("root"), ln.get("queue")) in paused_lanes
         for j in ln.get("jobs") or []:
@@ -669,7 +677,7 @@ def other_load(st, project):
         if not isinstance(w, dict):
             continue
         p, n = w.get("project"), w.get("name")
-        if not n or p == project or w.get("held") in ("paused", "pause") or is_hold(n):
+        if not n or _match_proj(p, project) or w.get("held") in ("paused", "pause") or is_hold(n):
             continue
         if (p, w.get("root"), w.get("queue")) in paused_lanes:
             continue

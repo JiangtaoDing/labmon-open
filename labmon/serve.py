@@ -793,14 +793,15 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             U.need_holder(who, str(body.get("id") or ""))
             return True
-        if r.own == "ephemeral_stop":                  # 临时主机单向远程停止（#288）：管理员或该实例所属项目的主人
+        if r.own == "ephemeral_stop":                  # 临时主机单向远程停止（#288、#444）：管理员或该实例所属项目的主人；不存在或非本人统一 403 防枚举
             if who.role == "admin":
                 return True
             m = EPHEMERAL_STOP_PATH.fullmatch(path)
             hid = unquote(m[1]) if m else ""
             pid = EP.owner_project(hid)
-            if pid is not None:
-                U.need_project(who, pid)
+            if pid is None:
+                raise U.Denied(403, "只能停止自己项目的临时主机")
+            U.need_project(who, pid)
             return True
         if r.own == "ephemeral_cleanup":               # 清理已结束临时主机记录（#366）：管理员或所属项目主人
             if who.role == "admin":
@@ -949,12 +950,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not body.get("project"):
                     raise U.Denied(403, "普通用户运行 worker clean 必须通过 --project 指定自己的项目")
                 U.need_project(who, s("project"))
+            elif sub == "fit":
+                pid = s("project").strip()
+                if not pid:
+                    raise U.Denied(403, "普通用户运行 worker fit 必须通过 --project 指定自己的项目")
+                U.need_project(who, pid)
+                if body.get("list"):     # fit --list 读这条清单：别的项目名下的清单不给看
+                    U.need_list(who, *args, pid)
             elif sub == "reset-hist":
                 U.need_project(who, s("project"))
             elif body.get("project"):
                 U.need_project(who, s("project"))
-                if sub == "fit" and body.get("list"):     # fit --list 读这条清单：别的项目名下的清单不给看
-                    U.need_list(who, *args, s("project"))
         elif r.own == "reg":                           # 页面上搬、移除登记：逐条核
             snap = snapshot()
             items = _reg_items(body, move=path.endswith("/move"))

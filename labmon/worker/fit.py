@@ -281,7 +281,7 @@ def fit(p, names, project=None):
     if not fh.cards:
         print("看不到 GPU")
         return 2
-    for x in fh.card_lines():
+    for x in fh.card_lines(project):
         print(x)
     lists = known_lists(p)
     for n in names:
@@ -380,7 +380,7 @@ def fit_list(p, root, jobs, project, hosts, as_json=False):
     for n, c in pend:
         h = _Q.job_of(n, c)
         dep = dw.dep_block(dict(h, project=q["project"], name=n), now)    # 前置都满足了（after= 跑成功、afterany= 跑完）的照常分，同真放行
-        ws = sorted(x if p_ == q["project"] else "%s/%s" % (p_, x) for p_, x in waiters.get((q["project"], n), ()))
+        ws = sorted(set(x if p_ == q["project"] else ("他项任务" if project else "%s/%s" % (p_, x)) for p_, x in waiters.get((q["project"], n), ())))
         what = ("占位" if _C.is_hold(n) else "成组 gang=%s" % h["gang"] if h["gang"] else dep[1] if dep
                 else "%s 写了 after= 等着它" % "、".join(ws)[:200] if ws else None)
         (apart if what else todo).append((n, c, what))

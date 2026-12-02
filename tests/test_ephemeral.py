@@ -1381,12 +1381,14 @@ class EphemeralSelfService288Test(unittest.TestCase):
             return e.code, json.loads(e.read().decode("utf-8") or "{}")
 
     def test_stop_endpoint_auth_and_want_stop_lifecycle(self):
-        # 1. 不存在返 404；未登录 401；只读令牌 403
+        # 1. 不存在：未登录 401；只读令牌 403；普通用户统一 403（防枚举）；管理员仍返 404
         code, _ = self._req("/api/ephemeral/colab-missing/stop", {}, token=None)
         self.assertEqual(code, 401)
         code, _ = self._req("/api/ephemeral/colab-missing/stop", {}, token=self.read_tok)
         self.assertEqual(code, 403)
         code, _ = self._req("/api/ephemeral/colab-missing/stop", {}, token=self.amy_tok)
+        self.assertEqual(code, 403)
+        code, _ = self._req("/api/ephemeral/colab-missing/stop", {}, token=self.boss_tok)
         self.assertEqual(code, 404)
 
         # 2. amy 上报在线实例 colab-a1（属于 proj-a）
@@ -1446,6 +1448,43 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertNotIn("action", new_res)
         ohs2 = [h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, time.time() + 1) if h["id"] == "colab-a2"]
         self.assertFalse(ohs2[0]["want_stop"])
+
+    def test_push_conflict_hides_other_project_for_non_admin(self):
+        """#444：非管理员上报临时主机重名/大小写冲突统一返回 409 模糊提示，不带出他人项目名或真实 host_id。"""
+        from labmon import config as CF
+        # 1. 与 hosts.toml 已有主机重名：非管理员不暴露 hosts.toml 详情
+        CF.hosts_file().write_text('[[hosts]]\nid = "srv-priv"\nssh = "priv"\n', encoding="utf-8")
+        code, err = self._req("/api/ephemeral/push", _sample_payload(host_id="SRV-PRIV", project="proj-b"), token=self.bob_tok)
+        self.assertEqual(code, 409, err)
+        self.assertNotIn("hosts.toml", err.get("error") or "")
+
+        # 2. amy 上报在线主机 Colab-SecretA（属 proj-a）；bob 尝试同大小写/不同大小写重名 → 均 409 且不含 proj-a / Colab-SecretA
+        p_sec = _sample_payload(host_id="Colab-SecretA", instance_id="inst-sec", project="proj-a")
+        self.assertEqual(self._req("/api/ephemeral/push", p_sec, token=self.amy_tok)[0], 200)
+        for bad_hid in ("Colab-SecretA", "colab-secreta"):
+            code, err = self._req("/api/ephemeral/push", _sample_payload(host_id=bad_hid, instance_id="inst-b", project="proj-b"), token=self.bob_tok)
+            self.assertEqual(code, 409, err)
+            msg = err.get("error") or ""
+            self.assertNotIn("proj-a", msg)
+            if bad_hid != "Colab-SecretA":
+                self.assertNotIn("Colab-SecretA", msg)
+
+        # 管理员 boss 仍保留精确报错（含 proj-a）
+        code, err = self._req("/api/ephemeral/push", _sample_payload(host_id="colab-secreta", instance_id="inst-admin", project="proj-b"), token=self.boss_tok)
+        self.assertEqual(code, 409, err)
+        self.assertIn("proj-a", err.get("error") or "")
+
+        # 3. amy 释放后（离线），bob 尝试同大小写/不同大小写复用 → 仍统一 409 且不含 proj-a / Colab-SecretA（防在线/离线状态枚举）
+        p_sec_close = _sample_payload(host_id="Colab-SecretA", instance_id="inst-sec", project="proj-a", closing=True)
+        p_sec_close["jobs"][0]["status"] = "done"
+        self.assertEqual(self._req("/api/ephemeral/push", p_sec_close, token=self.amy_tok)[0], 200)
+        for bad_hid in ("Colab-SecretA", "colab-secreta"):
+            code, err = self._req("/api/ephemeral/push", _sample_payload(host_id=bad_hid, instance_id="inst-b2", project="proj-b"), token=self.bob_tok)
+            self.assertEqual(code, 409, err)
+            msg = err.get("error") or ""
+            self.assertNotIn("proj-a", msg)
+            if bad_hid != "Colab-SecretA":
+                self.assertNotIn("Colab-SecretA", msg)
 
     def test_colab_sync_parse_errors_dry_run_and_push(self):
         sample = (

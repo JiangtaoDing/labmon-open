@@ -163,6 +163,86 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertIs(worker.script_arg, P.script_arg)
         self.assertEqual(worker.STATUS_STALE_S, P.STALE_S)
 
+    def test_other_load_supports_project_set_and_cli_fit_isolation(self):
+        """#444：other_load 支持项目集合；worker fit 带 project 脱敏他人任务；worker override 带 --expect-by 仅回显目标项目。"""
+        import io
+        import json
+        import tempfile
+        import time
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from labmon.worker import cli as WC
+        from labmon.worker import common as WCM
+        from labmon.worker import fit as WFT
+
+        now = time.time()
+        st = {
+            "t": now,
+            "info": {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "A100", "total": 40000.0, "free": 20000.0}]},
+            "room": {"gpus": {"GPU-0": 20000.0}, "ram": 64.0, "cpu": 8.0, "cpu_cap": 16.0},
+            "running": [
+                {"project": "p1", "name": "my_a", "gpus": ["GPU-0"], "acct": {"ram": 4.0, "cpu": 2.0}},
+                {"project": "p2", "name": "my_b", "gpus": ["GPU-0"], "acct": {"ram": 4.0, "cpu": 2.0}},
+                {"project": "p_other", "name": "secret_run", "gpus": ["GPU-0"], "acct": {"ram": 4.0, "cpu": 2.0}},
+            ],
+            "waiting": [
+                {"project": "p1", "name": "my_w"},
+                {"project": "p_other", "name": "secret_wait"},
+            ],
+            "todo": [
+                {"project": "p1", "root": "/r1", "queue": "q1", "jobs": ["my_a", "my_w"]},
+                {"project": "p_other", "root": "/r2", "queue": "q2", "jobs": ["secret_run", "secret_wait"]},
+            ],
+            "plan": {"lanes": [{"project": "p_other", "jobs": [{"name": "secret_wait", "run": False, "t1": now + 600}]}]},
+        }
+        ld = P.other_load(st, {"p1", "p2"})
+        self.assertEqual((ld["running"], ld["queued"]), (1, 1))
+        self.assertEqual(ld["until"], now + 600)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(WCM, "HOME", d):
+            p = WCM.Paths("h1")
+            Path(p.dir).mkdir(parents=True, exist_ok=True)
+            Path(p.status).write_text(json.dumps(st), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = WFT(p, ["new_job"], project="p1")
+            self.assertEqual(rc, 0)
+            out_proj = buf.getvalue()
+            self.assertIn("my_a", out_proj)
+            self.assertIn("他项 2 跑", out_proj)
+            self.assertNotIn("secret_run", out_proj)
+
+            # worker override：带 --expect-by 仅回显目标项目，不打印他人项目指令
+            Path(p.overrides).write_text(json.dumps([
+                {"kind": "pause", "target": "p_other", "until": None, "by": "bob"},
+            ]), encoding="utf-8")
+            buf_u = io.StringIO()
+            with redirect_stdout(buf_u):
+                rc_u = WC.main(["override", "add", "pause", "p1", "--host", "h1", "--by", "amy", "--expect-by", "amy"])
+            self.assertEqual(rc_u, 0)
+            self.assertIn("暂停 p1", buf_u.getvalue())
+            self.assertNotIn("p_other", buf_u.getvalue())
+
+            buf_a = io.StringIO()
+            with redirect_stdout(buf_a):
+                rc_a = WC.main(["override", "add", "pause", "p1", "--host", "h1", "--by", "boss"])
+            self.assertEqual(rc_a, 0)
+            self.assertIn("p_other", buf_a.getvalue())
+
+            # 共用 format_status：全量与按 projects 集合脱敏同一份实现
+            st_full = dict(st, running=[
+                {"project": "p1", "name": "my_a", "queue": "q1", "pid": 11, "t0": now - 10, "gpus": ["GPU-0"]},
+                {"project": "p_other", "name": "secret_run", "queue": "q2", "pid": 22, "t0": now - 20, "gpus": ["GPU-0"]},
+            ])
+            full_txt = WC.format_status(st_full, up=True, pid=999, now=now)
+            scoped_txt = WC.format_status(st_full, up=True, pid=999, projects={"p1"}, now=now)
+            self.assertIn("PID 999", full_txt)
+            self.assertIn("secret_run", full_txt)
+            self.assertNotIn("PID 999", scoped_txt)
+            self.assertNotIn("secret_run", scoped_txt)
+            self.assertIn("my_a", scoped_txt)
+            self.assertIn("其他项目负载：", scoped_txt)
+
     def test_standalone_worker_import_has_no_labmon_dependency(self):
         """模拟服务器上脱离 labmon 包直接导入 labmon_worker 与 worker.pure，不导入 labmon 其余模块。"""
         pkg_dir = Path(__file__).resolve().parent.parent / "labmon"

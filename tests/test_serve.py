@@ -1468,6 +1468,106 @@ class AuthTest(unittest.TestCase):
         self.assertNotIn("focus", K.sched())
         self.assertEqual(self.call(self.lan + "/sched/focus", {"project": "exp"}, tok=admin)[0], 200)
         self.assertIn("exp", K.sched()["focus"])
+
+    def test_issue444_cli_echo_and_fit_isolation(self):
+        """#444：普通用户调用 worker/status、worker/fit 与 override/(pause|resume) 的回显隔离与参数收紧。"""
+        from labmon import state as ST
+        amy = make_token("amy", role="user", scopes=("project",))
+        admin = make_token("boss", role="admin", scopes=("admin", "project"))
+        PJ.put_config("exp", 'id = "exp"\n', owner="amy")
+        PJ.put_config("secret-bob", 'id = "secret-bob"\n', owner="bob")
+        K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy", "bob"]\n')
+        now = time.time()
+        ST.save_json(ST.state_dir() / "snapshot.json", {
+            "t": now,
+            "hosts": [{
+                "id": "a",
+                "worker_up": True,
+                "status": {
+                    "t": now,
+                    "overrides": [
+                        {"kind": "pause", "target": "exp", "until": None, "by": "amy"},
+                        {"kind": "pause", "target": "secret-bob", "until": None, "by": "bob_secret_op"},
+                        {"kind": "guest", "target": "secret-bob", "keep": {"vram": 4, "ram": 8, "cpu": 2}},
+                        {"kind": "drain", "target": None, "until": None},
+                    ],
+                    "throttle": {
+                        "thr": 35, "since": now - 600, "for": 600, "alert": False,
+                        "over": [
+                            {"project": "exp", "name": "amy_job", "cores": 6.0, "give": 4},
+                            {"project": "secret-bob", "name": "bob_secret_job", "cores": 8.0, "give": 4},
+                        ],
+                    },
+                    "queues": [
+                        {"project": "exp", "root": "/data/amy", "jobs": "amy_q.txt"},
+                        {"project": "secret-bob", "root": "/data/bob/secret_dir", "jobs": "bob_q.txt"},
+                    ],
+                    "running": [
+                        {"project": "exp", "name": "amy_job", "root": "/data/amy", "queue": "amy_q.txt", "pid": 101, "t0": now - 60, "gpus": ["GPU-0"]},
+                        {"project": "secret-bob", "name": "bob_secret_job", "root": "/data/bob/secret_dir", "queue": "bob_q.txt", "pid": 202, "t0": now - 120, "gpus": ["GPU-1"]},
+                    ],
+                    "waiting": [
+                        {"project": "exp", "name": "amy_wait", "queue": "amy_q.txt", "why": "显存不够"},
+                        {"project": "secret-bob", "name": "bob_wait_job", "queue": "bob_q.txt", "why": "显存不够"},
+                    ],
+                    "todo": [
+                        {"project": "exp", "root": "/data/amy", "queue": "amy_q.txt", "jobs": ["amy_job", "amy_wait"]},
+                        {"project": "secret-bob", "root": "/data/bob/secret_dir", "queue": "bob_q.txt", "jobs": ["bob_secret_job", "bob_wait_job"]},
+                    ],
+                    "plan": {"lanes": [
+                        {"project": "exp", "queue": "amy_q.txt", "jobs": [{"name": "amy_dep", "t0": now + 300, "t1": now + 900, "deps": [["exp", "amy_job"]]}]},
+                        {"project": "secret-bob", "queue": "bob_q.txt", "jobs": [{"name": "bob_dep_job", "t0": now + 300, "t1": now + 1800, "deps": [["secret-bob", "bob_secret_job"]]}]},
+                    ]},
+                },
+            }],
+            "regs": {"a": [{"project": "exp", "root": "/data/amy", "jobs": "amy_q.txt"}]},
+        })
+
+        # 1. POST /api/worker/status：普通用户不调远端 W.run_out，返回脱敏单机状态（本人队列/任务 + 他项匿名聚合负载）
+        with mock.patch.object(S.W, "run_out", return_value=(0, "RAW_ADMIN_OUT")) as run:
+            code, _, payload = self.call(self.lan + "/api/worker/status", {"host": "a"}, tok=amy)
+            self.assertEqual(code, 200, payload)
+            run.assert_not_called()
+            out = json.loads(payload)["out"]
+            self.assertIn("amy_job", out)
+            self.assertIn("amy_wait", out)
+            self.assertIn("/data/amy/amy_q.txt", out)
+            self.assertIn("暂停 exp", out)
+            self.assertIn("drain 主机", out)
+            self.assertIn("另有 1 个他项任务超核", out)
+            self.assertIn("其他项目负载：他项 1 跑/1 排", out)
+            for forbidden in ("secret-bob", "bob_secret_job", "bob_wait_job", "bob_dep_job", "/data/bob/secret_dir", "bob_q.txt", "bob_secret_op"):
+                self.assertNotIn(forbidden, out)
+            # 管理员照常走远端原样输出
+            code_a, _, payload_a = self.call(self.lan + "/api/worker/status", {"host": "a"}, tok=admin)
+            self.assertEqual(code_a, 200, payload_a)
+            self.assertIn("RAW_ADMIN_OUT", json.loads(payload_a)["out"])
+            run.assert_called_once()
+
+        # 2. POST /api/worker/fit：普通用户强制要求必填本人 project；管理员可省略
+        with mock.patch.object(S.W, "run_out", return_value=(0, "FIT_OK")) as run:
+            self.assertEqual(self.call(self.lan + "/api/worker/fit", {"host": "a", "args": ["task1"]}, tok=amy)[0], 403)
+            self.assertEqual(self.call(self.lan + "/api/worker/fit", {"host": "a", "args": ["/data/amy", "amy_q.txt"], "list": True}, tok=amy)[0], 400)
+            self.assertEqual(self.call(self.lan + "/api/worker/fit", {"host": "a", "project": "secret-bob", "args": ["task1"]}, tok=amy)[0], 403)
+            run.assert_not_called()
+            self.assertEqual(self.call(self.lan + "/api/worker/fit", {"host": "a", "project": "exp", "args": ["task1"]}, tok=amy)[0], 200)
+            self.assertEqual(self.call(self.lan + "/api/worker/fit", {"host": "a", "args": ["task1"]}, tok=admin)[0], 200)
+
+        # 3. POST /api/override/(pause|resume)：普通用户仅回显当前 target 项目指令，屏蔽他人指令（兼容旧 worker 原样输出）
+        raw_ovr = "生效中：暂停 exp，无期限；暂停 secret-bob，无期限；优先 secret-bob，无期限；借来的主机：只给 secret-bob 用，对方有 GPU 进程的卡不放新任务"
+        with mock.patch.object(S.W, "override_each", return_value=[{"host": "a", "rc": 0, "out": raw_ovr}]):
+            code, _, payload = self.call(self.lan + "/api/override/pause", {"target": "exp", "hosts": ["a"]}, tok=amy)
+            self.assertEqual(code, 200, payload)
+            out = json.loads(payload)["out"]
+            self.assertEqual(out.strip(), "[a] 生效中：暂停 exp，无期限")
+            self.assertNotIn("secret-bob", out)
+            code_r, _, payload_r = self.call(self.lan + "/api/override/resume", {"target": "exp", "hosts": ["a"]}, tok=amy)
+            self.assertEqual(code_r, 200, payload_r)
+            self.assertNotIn("secret-bob", json.loads(payload_r)["out"])
+            # 管理员保留全部指令回显
+            code_a, _, payload_a = self.call(self.lan + "/api/override/pause", {"target": "exp", "hosts": ["a"]}, tok=admin)
+            self.assertEqual(code_a, 200, payload_a)
+            self.assertIn("secret-bob", json.loads(payload_a)["out"])
         self.assertEqual(self.call(self.lan + "/api/override/unfocus", {"target": "exp"}, tok=admin)[0], 200)
         self.assertNotIn("focus", K.sched())
 

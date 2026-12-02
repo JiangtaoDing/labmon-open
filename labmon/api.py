@@ -23,7 +23,7 @@ from . import users as U
 from . import workerctl as W
 from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, host_transport, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
 from .health import lease_end as _lease_end
-from .worker import base_name, cpu_line, ka_lines, unacct_lines
+from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
 from .worker.pure import is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
 from .records import EVENT_KINDS, log_events, project_rows
 from .state import load_json, snapshot
@@ -198,6 +198,31 @@ def borrow(sid: str, until: float | None, projects: str | None, holder: str | No
     return o.done(0)
 
 
+def _filter_override_out(text: str, target: str) -> str:
+    """普通用户单机 override 回显脱敏兜底（#444）：仅保留当前 target 项目的生效指令，兼容未升级旧 worker。"""
+    s = (text or "").strip()
+    if not s.startswith("生效中："):
+        return s
+    body = s[len("生效中："):]
+    if not body or body == "无":
+        return "生效中：无"
+    prefixes = (f"暂停 {target}，", f"优先 {target}，")
+    kept = [part for part in body.split("；") if part.startswith(prefixes)]
+    return "生效中：" + ("；".join(kept) or "无")
+
+
+def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: float | None = None) -> str:
+    """普通用户查看具体单机 `labmon worker status <主机>` 的脱敏视图（#444）：
+    从全局快照取状态并复用唯一实现 `worker.cli.format_status(..., projects=projects)`。"""
+    snap = snap or {}
+    e = next((x for x in snap.get("hosts") or [] if str(x.get("id")) == str(hid) and not x.get("ephemeral")), None)
+    if e is None:
+        return f"worker：暂无快照状态（主机 {hid} 等待看板采集）\n"
+    if e.get("error"):
+        return f"worker：连不上（{e['error']}）\n"
+    return format_status(e.get("status") or {}, up=bool(e.get("worker_up")), projects=projects, now=now)
+
+
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
              by: str | None = None, check=None, own: bool = False, who: U.Ident | None = None) -> dict:
     """labmon pause|resume|focus|unfocus|drain|undrain：项目的不带 --host 记在主机清单（所有主机，含之后加入的，#96），带 --host 的、drain 与 --now
@@ -236,7 +261,10 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
         return o.done(3)
     rc = 0
     for r in rs:
-        o.p(f"[{r['host']}] {r['out'].strip() or ('完成' if r['rc'] == 0 else '退出码 %d' % r['rc'])}")
+        text = r["out"].strip()
+        if own and r["rc"] == 0 and tgt:
+            text = _filter_override_out(text, tgt)
+        o.p(f"[{r['host']}] {text or ('完成' if r['rc'] == 0 else '退出码 %d' % r['rc'])}")
         rc |= r["rc"]
     return o.done(rc)
 
@@ -305,6 +333,13 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     rm_home = P.reg_home(hid, rest[0], rest[1]) or (pcfg.get("worker_home") if hid == pcfg["host_id"] else None)
                 else:
                     hid = pcfg["host_id"]
+        elif sub == "status" and own:
+            projs = U.access(who).projects if who else set()
+            out = _worker_status_text(hid, snapshot(), projs)
+            extra = home_text(hid, may, who=who)
+            if extra:
+                out = out.rstrip("\n") + "\n" + extra
+            return {"rc": 0, "out": out, "err": ""}
         elif sub == "add":
             if ep := P.exclusive_pool(hid):
                 return {"rc": 2, "out": "",

@@ -525,6 +525,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     if not HOST_ID_RE.fullmatch(hid) or hid.lower() in RESERVED_HOSTS:
         raise EphemeralError(400, f"host_id {hid!r} 不合法：仅允许字母、数字及 _ . -，字母或数字开头，最长 64 字符且不能用保留名")
     if any(str(h.get("id")).lower() == hid.lower() for h in all_hosts()):
+        if who_role != "admin":
+            raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
         raise EphemeralError(409, f"host_id {hid} 与主机清单 hosts.toml 中的已有主机重名，请换一个临时主机标识")
 
     iid = _clean_text(body.get("instance_id"), "instance_id", 64, required=True)
@@ -563,23 +565,22 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         # 按大小写不敏感语义检查标识冲突（兼容 macOS 大小写不敏感状态卷，防跨项目覆盖）
         if old and old["host_id"] != hid:
             if old.get("project") != pid:
-                if old.get("state") == "online":
-                    raise EphemeralError(409, f"临时主机 {hid} 与项目 {old['project']} 在线主机 {old['host_id']} 标识冲突（大小写不同），不能重名上报")
                 if who_role != "admin":
                     from . import users as U
                     if U.owner_of(old["project"]) != who:
-                        raise EphemeralError(403, f"临时主机 {hid} 与他人项目 {old['project']} 的临时主机 {old['host_id']} 冲突")
+                        raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
+                elif old.get("state") == "online":
+                    raise EphemeralError(409, f"临时主机 {hid} 与项目 {old['project']} 在线主机 {old['host_id']} 标识冲突（大小写不同），不能重名上报")
             raise EphemeralError(409, f"临时主机标识 {hid} 与已有主机 {old['host_id']} 仅大小写不同，请保持一致或换一个标识")
 
         # 防止跨项目抢占 host_id
         if old and old.get("project") != pid:
-            if old.get("state") == "online":
-                raise EphemeralError(409, f"临时主机 {hid} 正归属项目 {old['project']} 在线使用，不能重名上报")
             if who_role != "admin":
                 from . import users as U
-                old_owner = U.owner_of(old["project"])
-                if old_owner != who:
-                    raise EphemeralError(403, f"临时主机 {hid} 曾归属项目 {old['project']}，不能复用他人项目的临时主机名")
+                if U.owner_of(old["project"]) != who:
+                    raise EphemeralError(409, f"临时主机标识 {hid} 不可用，请换一个标识")
+            if old.get("state") == "online":
+                raise EphemeralError(409, f"临时主机 {hid} 正归属项目 {old['project']} 在线使用，不能重名上报")
             old = None
 
         # 单项目活跃临时主机配额（5 台）
