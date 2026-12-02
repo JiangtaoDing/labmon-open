@@ -28,6 +28,7 @@ import os
 import posixpath
 import re
 import secrets
+import struct
 import threading
 import time
 from contextlib import contextmanager
@@ -36,6 +37,7 @@ from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 
 from . import disk as DK
+from . import lease as LS
 from . import projects as PJ
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_users, is_other_member_auto, is_pool_id, pause_by, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, cat_of, log_events, schedule_project
@@ -67,6 +69,10 @@ NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,31}")
 NAME_RULE = "名字要字母开头，只用字母、数字与 _ . -，最多 32 个"
 CODE_ABC = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"      # 设置码去掉易混的 0 O 1 I
 FLEET_CATS = {"op", "keepalive", "borrow", "disk"}  # 普通用户看不到的记录分类（平台操作、保活、借用、共享盘：都是组内服务器的事）
+AVATAR_MAX_BYTES = 128 * 1024                        # 头像文件体积上限（128 KiB，#458）
+AVATAR_MAX_DIM = 512                                 # 头像宽高硬上限（1..512 像素，防像素炸弹）
+AVATAR_MIME = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 
 class Denied(Exception):
@@ -326,6 +332,254 @@ def logout(headers, t: float | None = None) -> None:
             d["sessions"].pop(_h(raw), None)
 
 
+# ---------- 自定义头像（#458）：纯标准库纵深校验 + 哈希路径隔离存储 ----------
+def avatar_dir() -> Path:
+    return state_root() / "avatars"
+
+
+def avatar_path(name: str, ext: str) -> Path:
+    """头像磁盘路径：用账号名小写 SHA-256 拼文件名，绝不用原始用户名拼路径（防路径遍历）。"""
+    if ext not in AVATAR_MIME:
+        raise Denied(400, "不支持的头像格式")
+    return avatar_dir() / f"{_h(name.lower())}.{ext}"
+
+
+def _remove_avatar_files(name: str) -> None:
+    for ext in AVATAR_MIME:
+        try:
+            avatar_path(name, ext).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def _parse_png(raw: bytes) -> tuple[int, int]:
+    if len(raw) < 33 or raw[:8] != _PNG_SIG:
+        raise Denied(400, "头像不是有效的 PNG 图片")
+    ihdr_len = struct.unpack(">I", raw[8:12])[0]
+    if ihdr_len != 13 or raw[12:16] != b"IHDR":
+        raise Denied(400, "PNG 头部（IHDR）无效或已损坏")
+    w, h = struct.unpack(">II", raw[16:24])
+    pos, n, seen_iend = 8, len(raw), False
+    while pos < n:
+        if pos + 12 > n:
+            raise Denied(400, "PNG 图片数据已截断或损坏")
+        clen = struct.unpack(">I", raw[pos:pos + 4])[0]
+        ctype = raw[pos + 4:pos + 8]
+        if ctype in (b"acTL", b"fcTL", b"fdAT"):
+            raise Denied(400, "不支持动态 PNG（APNG）头像，请上传静态图片")
+        end = pos + 12 + clen
+        if end > n:
+            raise Denied(400, "PNG 数据块越界或已截断")
+        pos = end
+        if ctype == b"IEND":
+            if clen != 0 or pos != n:
+                raise Denied(400, "PNG 结尾无效")
+            seen_iend = True
+            break
+    if not seen_iend:
+        raise Denied(400, "PNG 缺少 IEND 结束块")
+    return w, h
+
+
+def _parse_jpeg(raw: bytes) -> tuple[int, int]:
+    n = len(raw)
+    if n < 4 or raw[:2] != b"\xff\xd8":
+        raise Denied(400, "头像不是有效的 JPEG 图片")
+    pos, dims = 2, None
+    while pos < n:
+        if raw[pos] != 0xff:
+            raise Denied(400, "JPEG 结构无效")
+        while pos < n and raw[pos] == 0xff:
+            pos += 1
+        if pos >= n:
+            raise Denied(400, "JPEG 数据已截断")
+        marker = raw[pos]
+        pos += 1
+        if marker == 0xd9:
+            break
+        if marker == 0xda:
+            break
+        if marker == 0x01 or 0xd0 <= marker <= 0xd7:
+            continue
+        if pos + 2 > n:
+            raise Denied(400, "JPEG 分段已截断")
+        seg_len = struct.unpack(">H", raw[pos:pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            raise Denied(400, "JPEG 分段长度越界")
+        if marker in (0xc0, 0xc1, 0xc2):
+            if seg_len < 7:
+                raise Denied(400, "JPEG 帧头（SOF）无效")
+            h, w = struct.unpack(">HH", raw[pos + 3:pos + 7])
+            dims = (w, h)
+        pos += seg_len
+    if dims is None:
+        raise Denied(400, "JPEG 缺少有效的帧头（SOF0/SOF1/SOF2）")
+    if not raw.rstrip(b"\x00").endswith(b"\xff\xd9"):
+        raise Denied(400, "JPEG 数据不完整（缺少 EOI）")
+    return dims
+
+
+def _parse_webp(raw: bytes) -> tuple[int, int]:
+    n = len(raw)
+    if n < 20 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+        raise Denied(400, "头像不是有效的 WebP 图片")
+    riff_size = struct.unpack("<I", raw[4:8])[0]
+    if riff_size < 12 or 8 + riff_size != n:
+        raise Denied(400, "WebP 文件长度与头部不符")
+    fourcc = raw[12:16]
+    csize = struct.unpack("<I", raw[16:20])[0]
+    if 20 + csize > n:
+        raise Denied(400, "WebP 数据块越界或已截断")
+    payload = raw[20:20 + csize]
+    if fourcc == b"VP8 ":
+        if csize < 10 or (payload[0] & 1) != 0 or payload[3:6] != b"\x9d\x01\x2a":
+            raise Denied(400, "WebP（VP8）帧头无效")
+        w = struct.unpack("<H", payload[6:8])[0] & 0x3fff
+        h = struct.unpack("<H", payload[8:10])[0] & 0x3fff
+    elif fourcc == b"VP8L":
+        if csize < 5 or payload[0] != 0x2f:
+            raise Denied(400, "WebP（VP8L）帧头无效")
+        bits = struct.unpack("<I", payload[1:5])[0]
+        w = (bits & 0x3fff) + 1
+        h = ((bits >> 14) & 0x3fff) + 1
+    elif fourcc == b"VP8X":
+        if csize < 10:
+            raise Denied(400, "WebP（VP8X）头部无效")
+        if payload[0] & 0x02:
+            raise Denied(400, "不支持动态 WebP 头像，请上传静态图片")
+        w = int.from_bytes(payload[4:7], "little") + 1
+        h = int.from_bytes(payload[7:10], "little") + 1
+        pos = 20 + csize + (csize & 1)
+        while pos < n:
+            if pos + 8 > n:
+                raise Denied(400, "WebP 扩展块已截断")
+            sub_cc = raw[pos:pos + 4]
+            if sub_cc in (b"ANIM", b"ANMF"):
+                raise Denied(400, "不支持动态 WebP 头像，请上传静态图片")
+            sub_sz = struct.unpack("<I", raw[pos + 4:pos + 8])[0]
+            end = pos + 8 + sub_sz
+            if end > n:
+                raise Denied(400, "WebP 扩展块长度越界")
+            pos = end + (sub_sz & 1)
+    else:
+        raise Denied(400, "不支持的 WebP 子格式")
+    return w, h
+
+
+def parse_avatar(raw: bytes) -> tuple[str, int, int]:
+    """自定义头像的唯一纵深安全校验（纯标准库，不信任客户端扩展名与 MIME，#458）：
+    限制体积 <= 128 KiB，按魔数与内部帧头仅放行静态 PNG / JPEG / WebP，强制 1 <= width, height <= 512。"""
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        raise Denied(400, "头像图片不能为空")
+    raw = bytes(raw)
+    if len(raw) > AVATAR_MAX_BYTES:
+        raise Denied(413, f"头像图片不能超过 {AVATAR_MAX_BYTES // 1024} KiB")
+    if raw.startswith(_PNG_SIG):
+        ext, (w, h) = "png", _parse_png(raw)
+    elif raw.startswith(b"\xff\xd8"):
+        ext, (w, h) = "jpg", _parse_jpeg(raw)
+    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        ext, (w, h) = "webp", _parse_webp(raw)
+    else:
+        raise Denied(400, "仅支持 PNG、JPEG 或 WebP 格式的静态图片")
+    if not (1 <= w <= AVATAR_MAX_DIM and 1 <= h <= AVATAR_MAX_DIM):
+        raise Denied(400, f"头像尺寸须在 1×1 到 {AVATAR_MAX_DIM}×{AVATAR_MAX_DIM} 像素之间（当前 {w}×{h}）")
+    return ext, w, h
+
+
+def set_avatar(name: str, raw: bytes) -> dict:
+    """上传或更新本人自定义头像（#458）：受 lease.need 保护，经 parse_avatar 校验后原子落盘并记录 avatar_v / avatar_ext。"""
+    LS.need("更新头像")
+    ext, w, h = parse_avatar(raw)
+    raw = bytes(raw)
+    ver = hashlib.sha256(raw).hexdigest()[:12]
+    with _edit() as d:
+        k = _key(d["users"], name)
+        if not k:
+            raise Denied(404, f"没有账号 {name}")
+        u = d["users"][k]
+        old_ext = u.get("avatar_ext")
+        write_atomic(avatar_path(k, ext), raw, mode=0o600)
+        if old_ext in AVATAR_MIME and old_ext != ext:
+            try:
+                avatar_path(k, old_ext).unlink()
+            except OSError:
+                pass
+        u["avatar_v"] = ver
+        u["avatar_ext"] = ext
+    _log(f"账号 {k} 更新了头像（{ext.upper()} {w}×{h}）")
+    return {"avatar_v": ver, "ext": ext, "width": w, "height": h, "msg": "头像已更新"}
+
+
+def clear_avatar(name: str) -> dict:
+    """清除本人自定义头像并恢复默认文字缩写（#458）：受 lease.need 保护，同步清理磁盘文件。"""
+    LS.need("清除头像")
+    with _edit() as d:
+        k = _key(d["users"], name)
+        if not k:
+            raise Denied(404, f"没有账号 {name}")
+        u = d["users"][k]
+        u.pop("avatar_v", None)
+        u.pop("avatar_ext", None)
+        _remove_avatar_files(k)
+    _log(f"账号 {k} 恢复了默认头像")
+    return {"avatar_v": None, "msg": "已恢复默认头像"}
+
+
+def read_avatar(name: str, viewer: Ident | None = None) -> tuple[bytes, str, str] | None:
+    """按账号名读取头像字节与真实 MIME（前端人员头像经 avatars.people 映射为明确账号名，消除账号/人员同名歧义，#458）；
+    不存在、未设头像、或普通用户访问他人头像统一返回 None（路由层回 404 防枚举）。"""
+    users = _read()["users"]
+    k = _key(users, name)
+    if not k:
+        return None
+    if viewer is not None and viewer.role != "admin" and k != viewer.name:
+        return None
+    u = users.get(k) or {}
+    ver, ext = u.get("avatar_v"), u.get("avatar_ext")
+    if not ver or ext not in AVATAR_MIME:
+        return None
+    try:
+        data = avatar_path(k, ext).read_bytes()
+    except OSError:
+        return None
+    return data, AVATAR_MIME[ext], str(ver)
+
+
+def avatars_map(who: Ident | None = None) -> dict:
+    """下发给前端的头像版本映射 {"users": {账号名: avatar_v}, "people": {人员名: [账号名, avatar_v]}}（无头像时返回空字典）：
+    显式区分账号名与组内人员名，彻底消除跨命名空间碰撞；
+    管理员可见全站已设头像的人员；普通用户严格仅包含本人账号名与本人绑定的组内人员名，不泄露任何无关账号名。"""
+    users = _read()["users"]
+    links = people_of(users)
+    u_map: dict[str, str] = {}
+    p_map: dict[str, list[str]] = {}
+    if who is None or who.role == "admin":
+        for k, u in users.items():
+            ver = u.get("avatar_v")
+            if not ver or u.get("avatar_ext") not in AVATAR_MIME:
+                continue
+            v = str(ver)
+            u_map[k] = v
+            person, err = links.get(k, (None, None))
+            if person and not err:
+                p_map[person] = [k, v]
+    else:
+        u = users.get(who.name) or {}
+        ver = u.get("avatar_v")
+        if ver and u.get("avatar_ext") in AVATAR_MIME:
+            v = str(ver)
+            u_map[who.name] = v
+            person, err = links.get(who.name, (None, None))
+            if person and not err:
+                p_map[person] = [who.name, v]
+    if not u_map and not p_map:
+        return {}
+    return {"users": u_map, "people": p_map}
+
+
 # ---------- 每次请求：是谁、能不能做 ----------
 def cookie_of(headers) -> str | None:
     c = SimpleCookie()
@@ -423,9 +677,11 @@ def me(who: Ident, entry: str) -> dict:
     """GET /api/me 与页面上的 ME（看板服务发页面时填进去）：谁、角色、实际作用域、从哪个入口来、能不能做平台操作（ops）与项目的写操作（write）；
     浏览器会话另给自己的会话与令牌（「我的账号」页）。"""
     d = _read()
+    u = d["users"].get(who.name) or {}
     out = {"name": who.name, "role": who.role, "role_name": ROLES[who.role], "scopes": sorted(who.scopes - {ACCOUNT}), "via": who.via,
            "entry": entry, "entry_name": ENTRIES.get(entry, entry), "admin": who.role == "admin",
-           "ops": can_ops(who, entry), "write": "project" in who.scopes, "account": ACCOUNT in who.scopes}
+           "ops": can_ops(who, entry), "write": "project" in who.scopes, "account": ACCOUNT in who.scopes,
+           "avatar_v": u.get("avatar_v")}
     if who.role != "admin":                           # 普通用户：自己的项目与能用的主机（#167；页面上按项目判能不能改，canWrite(pid)）
         acc = access(who)
         out["own"], out["hosts"] = sorted(acc.projects), sorted(acc.allowed)
@@ -783,6 +1039,7 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
             PJ._set_owner(pid, None, by, previous=k)
         set_user_push(k, None)
         EP.remove_user_colab(k)
+        _remove_avatar_files(k)
         del d["users"][k]
         for kind in ("sessions", "tokens"):
             d[kind] = {h: r for h, r in d[kind].items() if r.get("user") != k}
@@ -826,6 +1083,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         ts = [_tok_view(h, r) for h, r in d["tokens"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
         setup_until = (u.get("setup") or {}).get("until")
         out.append({"name": k, "role": u.get("role"), "public_ops": u.get("public_ops") is True, "t": u.get("t"), "by": u.get("by"), "pw": bool(u.get("pw")),
+                    "avatar_v": u.get("avatar_v"),
                     "setup": setup_until, "lock": u["lock"] if (u.get("lock") or 0) > t else None,
                     "seen": max([x["seen"] or 0 for x in ss + ts] or [0]) or None,
                     "sessions": sorted(ss, key=lambda x: -(x["seen"] or 0)), "tokens": sorted(ts, key=lambda x: -(x["t"] or 0)),
@@ -1577,11 +1835,14 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
         return snap
     from . import ephemeral as EP
     my_colab = EP.colab_view(who.name)
+    av_map = avatars_map(who)
     if who.role == "admin":
         hidden = {str(h.get("id")) for h in snap.get("hosts") or [] if is_other_member_auto(h, who)}
-        if not hidden and my_colab is None:
+        if not hidden and my_colab is None and not av_map:
             return snap
         out = dict(snap)
+        if av_map:
+            out["avatars"] = av_map
         if my_colab is not None:
             out["my_colab"] = my_colab
         if hidden:
@@ -1660,6 +1921,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
                                    "projects": {k: v for k, v in (dk["ours"].get("projects") or {}).items() if k in acc.projects}}
     out["fleet"] = _self_fleet(snap.get("fleet"), person, snap, acc)
     out["pool"] = pool_view
+    if av_map:
+        out["avatars"] = av_map
     if my_colab is not None:
         out["my_colab"] = my_colab
     return out

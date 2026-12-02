@@ -1014,4 +1014,70 @@ module.exports = function register(ctx) {
     run(UR, `location.hash = "#/"; ME_CALLS = [];`);
     ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 180) * 1000})`) === false && run(UR, "ME_CALLS.length") === 0, "离开推送页后不应触发状态条刷新");
   });
+
+  ta("auth", "自定义头像渲染收口、#/me 裁剪预览上传与恢复默认（#458）", async () => {
+    const snapAv = {...OV, avatars: {users: {boss: "abc123def456", bob: "ff0011223344", alice: "aa11bb22"}, people: {boss: ["boss", "abc123def456"], OWNER: ["bob", "ff0011223344"], Alice: ["bob", "ff0011223344"]}}};
+    const meWithAv = {...ADMIN_ME, avatar_v: "abc123def456"};
+    const A = accCtx(snapAv, meWithAv, "#/me");
+    // 1. 全站头像收口：侧栏、个人页、人员页、SCM 卡片均复用 avatarInner 渲染 .av-img 且带版本参数与 lazy；跨命名空间（账号 alice vs 人员 Alice->bob）无歧义
+    has(side(A), 'class="uav nv has-av"', "侧栏本人头像有 avatar_v 时应带 has-av");
+    has(side(A), 'src="api/avatar/boss?v=abc123def456"', "侧栏头像应带版本号查询参数");
+    has(side(A), 'loading="lazy"', "头像图片应懒加载");
+    const pf = run(A, `pfav("OWNER", '<span class="cdot"></span>')`);
+    has(pf, 'class="fav has-av"', "pfav 有头像时应带 has-av");
+    has(pf, 'src="api/avatar/bob?v=ff0011223344"', "pfav 应按 avatars.people 指向归属账号 bob");
+    has(pf, '<span class="cdot"></span>', "pfav 应保留角标状态点");
+    const pfCol = run(A, `pfav("Alice")`);
+    has(pfCol, 'src="api/avatar/bob?v=ff0011223344"', "人员名 Alice 与账号名 alice 重合时，pfav 仍应精确指向归属账号 bob");
+    const avUser = run(A, `accAv("alice")`);
+    has(avUser, 'src="api/avatar/alice?v=aa11bb22"', "accAv 按账号命名空间应指向账号 alice");
+    const pfNone = run(A, `pfav("NOBODY")`);
+    ok(!pfNone.includes("<img") && pfNone.includes("NO"), "未设头像应回退文字缩写");
+
+    // 2. #/me 卡片操作按钮：有头像时显示「更换头像」与「恢复默认」
+    const hMe = page(A, "#/me");
+    clean(hMe, "#/me with avatar");
+    has(hMe, 'data-acc="av-pick"', "应有更换头像按钮");
+    has(hMe, 'data-acc="av-rm"', "已有头像时应有恢复默认按钮");
+    has(hMe, 'id="acavfile"', "应有隐藏文件选择器");
+
+    // 3. 前端拦截 SVG、非图片与超大文件
+    run(A, `avatarPickFile({name: "evil.svg", type: "image/svg+xml", size: 128})`);
+    has(el(A, "view").innerHTML, "不支持 SVG 或非图片文件", "前端应拦截 SVG 上传");
+    run(A, `avatarPickFile({name: "big.png", type: "image/png", size: 12 * 1024 * 1024})`);
+    has(el(A, "view").innerHTML, "超过 10 MiB", "前端应拦截超大文件");
+
+    // 4. 预览条渲染与保存上传（POST api/account/avatar）
+    const fakeData = "data:image/png;base64,iVBORw0KGgo=";
+    run(A, `ACC.err = null; ACC.av = {data: ${JSON.stringify(fakeData)}, bytes: 4096}; render(false)`);
+    const hPrev = el(A, "view").innerHTML;
+    clean(hPrev, "#/me avatar preview");
+    has(hPrev, "已居中裁剪为 160×160", "预览条应提示裁剪尺寸");
+    has(hPrev, 'data-acc="av-save"', "预览条应有保存按钮");
+    run(A, `SF = []; fetch = (u, o) => { SF.push([o?.method || "GET", u, o?.body ? JSON.parse(o.body) : null]);
+      return Promise.resolve({ok: true, status: 200, json: async () => u === "api/me" ? {...ME, avatar_v: "newver999"} : {avatar_v: "newver999", msg: "头像已更新"}}); };`);
+    await run(A, `accAct("av-save")`);
+    const sentSave = run(A, "SF");
+    ok(sentSave.some(x => x[0] === "POST" && x[1] === "api/account/avatar" && x[2]?.data === fakeData), "保存头像应 POST api/account/avatar");
+    ok(run(A, "ME.avatar_v") === "newver999" && run(A, "D.avatars.users.boss") === "newver999", "保存后应即时同步 ME 与 D.avatars.users");
+    ok(run(A, "ACC.av") === null, "保存后应清空预览草稿");
+
+    // 5. 跨标签页轮询同步本人头像更新与清除（syncAvatarFromSnap）
+    run(A, `D = {...D, avatars: {users: {boss: "otherTabV2"}, people: {}}}; syncAvatarFromSnap(); render(false)`);
+    ok(run(A, "ME.avatar_v") === "otherTabV2", "轮询拿到新头像版本应同步到 ME.avatar_v");
+    has(side(A), 'src="api/avatar/boss?v=otherTabV2"', "侧栏本人头像应切换为轮询最新版本号");
+    run(A, `D = {...D, avatars: null}; syncAvatarFromSnap(); render(false)`);
+    ok(run(A, "ME.avatar_v") === null && !side(A).includes("<img"), "他端清除头像后轮询应回退文字缩写");
+
+    // 6. 恢复默认（popConfirm + DELETE api/account/avatar）
+    run(A, `syncMyAvatar("v3"); render(false); accAct("av-rm")`);
+    has(el(A, "view").innerHTML, "恢复默认头像？", "点击恢复默认应弹出确认浮窗");
+    run(A, `SF = []; fetch = (u, o) => { SF.push([o?.method || "GET", u]);
+      return Promise.resolve({ok: true, status: 200, json: async () => u === "api/me" ? {...ME, avatar_v: null} : {avatar_v: null, msg: "已恢复默认头像"}}); };`);
+    await run(A, `accAct("av-rmgo")`);
+    const sentDel = run(A, "SF");
+    ok(sentDel.some(x => x[0] === "DELETE" && x[1] === "api/account/avatar"), "确认恢复默认应发 DELETE api/account/avatar");
+    ok(run(A, "ME.avatar_v") === null && !run(A, `!!D.avatars?.users?.boss`), "恢复默认后应清除 ME.avatar_v 与 D.avatars.users");
+    ok(!el(A, "view").innerHTML.includes('data-acc="av-rm"'), "恢复默认后不应再显示恢复默认按钮");
+  });
 };

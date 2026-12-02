@@ -197,6 +197,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("adopt" in d && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
   if ("extf" in d) return extInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
+  if ("avfile" in d) { const f = t.files?.[0]; t.value = ""; if (f) avatarPickFile(f); return; }
   const sel = d.rsel, ack = d.rack;
   if (!RPICK || (!sel && !ack) || FCAP?.pop === "renew" || RPICK.busy) return;      // 输验证码、提交中不改（同 renewDrawer 的 lock）
   const set = sel ? RPICK.sel : RPICK.ack, id = sel || ack;
@@ -463,6 +464,14 @@ document.addEventListener("pointermove", e => {
 });
 document.addEventListener("pointerup", lpClear);
 document.addEventListener("pointercancel", lpClear);
+document.addEventListener("error", e => {
+  const img = e.target;
+  if (!img || img.tagName !== "IMG" || !img.classList?.contains("av-img")) return;
+  const p = img.parentElement;
+  if (!p) return;
+  p.classList.remove("has-av");
+  img.replaceWith(document.createTextNode(img.dataset.avfb || "?"));
+}, true);
 document.addEventListener("submit", e => {                // 账号表单（回车也能提交；浏览器的口令管理认得出）
   const f = e.target.closest?.("[data-accf]");
   if (!f) return;
@@ -484,10 +493,19 @@ function syncColabFromSnap() {
     if (ACC.me) ACC.me = {...ACC.me, colab: nextC};
   }
 }
+// 将快照里的 D.avatars 同步回本人 ME.avatar_v / ACC.me.avatar_v（#458）：多标签页或换设备更新/清除头像后，轮询即自动生效
+function syncAvatarFromSnap() {
+  if (!ME) return;
+  const nextV = D.avatars?.users?.[ME.name] || null;
+  if ((ME.avatar_v || null) !== nextV) {
+    ME = {...ME, avatar_v: nextV};
+    if (ACC.me) ACC.me = {...ACC.me, avatar_v: nextV};
+  }
+}
 async function poll() {
   if (TL.d) return;                                       // 正拖着时间线：这次不刷新
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
-  const myColab = JSON.stringify(D.my_colab ?? null);
+  const myColab = JSON.stringify(D.my_colab ?? null), avatars = JSON.stringify(D.avatars ?? null);
   let unchanged = false;
   try {
     const res = await etagFetch("overview.json");
@@ -512,6 +530,7 @@ async function poll() {
         }
       }
       syncColabFromSnap();
+      syncAvatarFromSnap();
       if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
     }
   } catch (e) { OFFLINE = pollNet(e, poll); }
@@ -520,7 +539,7 @@ async function poll() {
     if (OFFLINE !== was || PENDING) render(false);
     return;
   }
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.avatars ?? null) !== avatars || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
 async function collectNow(fresh = false) {
@@ -536,6 +555,7 @@ async function collectNow(fresh = false) {
     if (!r.ok) throw new Error("HTTP " + r.status);
     D = await r.json(); OFFLINE = null; etagClear("overview.json");
     syncColabFromSnap();
+    syncAvatarFromSnap();
   } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
   BUSY = false; render(false);
 }

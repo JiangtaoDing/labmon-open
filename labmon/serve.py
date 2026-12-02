@@ -85,6 +85,7 @@
 """
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import json
@@ -846,6 +847,14 @@ class Handler(BaseHTTPRequestHandler):
             if size < 0 or size > EP.CLEANUP_MAX_BYTES:
                 self._json(400 if size < 0 else 413, {"error": "临时主机清理请求体长度无效或超过 8 KiB 上限"})
                 return False
+        if path == "/api/account/avatar" and self.command == "POST":
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                size = -1
+            if size < 0 or size > AVATAR_BODY_MAX_BYTES:
+                self._json(400 if size < 0 else 413, {"error": f"头像上传请求体长度无效或超过 {AVATAR_BODY_MAX_BYTES // 1024} KiB 上限"})
+                return False
         if path in ("/api/queue/add", "/api/queue/rm", "/api/queue/move", "/api/queue/par", "/api/queue/new", "/api/queue/kill") and self.command == "POST":
             try:
                 size = int(self.headers.get("Content-Length") or 0)
@@ -1194,6 +1203,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"reports": report_headers()})
         if path == "/api/me":
             return self._json(200, self._me(who))
+        am = AVATAR_PATH.fullmatch(path)
+        if am:
+            got = U.read_avatar(unquote(am[1]), viewer=who)
+            if not got:
+                return self._json(404, {"error": "头像不存在"})
+            data, mime, ver = got
+            return self._send(200, data, mime, cache="private, max-age=86400", extra={
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "ETag": f'"{ver}"',
+            }, etag=True)
         if path == "/api/ephemeral/colab":
             return self._json(200, EP.get_colab(who.name))
         if path == "/api/ephemeral/usage":
@@ -1514,13 +1533,23 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, json.dumps({**r, "msg": msg}, ensure_ascii=False), "application/json", extra={"ETag": f'"{r["ver"]}"'})
 
     def do_DELETE(self):
-        """删除外部主机（DELETE /api/hosts/external/<id>）。"""
+        """删除外部主机（DELETE /api/hosts/external/<id>）或清除本人自定义头像（DELETE /api/account/avatar）。"""
         if not self._gate():
             return
         path = urlsplit(self.path).path
         who = self._allow(path)
         if who is False:
             return
+        if path == "/api/account/avatar":
+            if self._body() is None:
+                return
+            try:
+                out = U.clear_avatar(who.name)
+            except U.Denied as x:
+                return self._json(x.code, {"error": x.msg})
+            except ConfigError as x:
+                return self._json(409, {"error": str(x)})
+            return self._json(200, out)
         em = EXT_HOST_PATH.fullmatch(path)
         if not em:
             return self._json(404, {"error": "没有这个接口"})
@@ -1558,6 +1587,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"msg": "已退出"})
             if act == "password":
                 return self._json(200, {"msg": U.change_pw(who, s("old"), s("new"))})
+            if act == "account/avatar":
+                raw_data = body.get("data")
+                if not isinstance(raw_data, str) or not raw_data.strip():
+                    return self._json(400, {"error": "请提供头像图片数据"})
+                b64 = raw_data.strip()
+                if b64.startswith("data:"):
+                    if "," not in b64:
+                        return self._json(400, {"error": "头像数据格式无效"})
+                    b64 = b64.split(",", 1)[1]
+                try:
+                    raw = base64.b64decode(b64, validate=True)
+                except ValueError:
+                    return self._json(400, {"error": "头像数据不是有效的 Base64 编码"})
+                try:
+                    return self._json(200, U.set_avatar(who.name, raw))
+                except ConfigError as x:
+                    return self._json(409, {"error": str(x)})
             if act == "tokens/add":
                 raw, tok = U.token_add(who.name, s("name"), body.get("scopes") if isinstance(body.get("scopes"), list) else [])
                 return self._json(200, {"token": raw, **tok, "commit": DP.RUNNING["commit"], "msg": f"建好了令牌「{tok['name']}」：原文只显示这一次，现在复制"})
@@ -2572,6 +2618,8 @@ PROJECT_READ_PATH = re.compile(r"/api/project/([^/]+)/(status|disk|records)")   
 EXT_HOST_PATH = re.compile(r"/api/hosts/external/([^/]+)")                      # 外部主机改/删（#114）：PUT / DELETE
 EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      # 外部主机测试/密钥/Agent令牌（#114、#402）：POST
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
+AVATAR_PATH = re.compile(r"/api/avatar/([^/]+)")                                # 自定义头像读取（#458）：GET，必须已登录
+AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
 CLI_READS = re.compile(r"/api/(hosts|disk|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
 
@@ -2645,7 +2693,9 @@ ROUTES = [
     _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="path"),
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new"),     # 推项目配置（#161）：第一次推的人是主人（#167）
-    _R("POST", r"/api/(password|tokens/add|revoke|push|push/test)", U.ACCOUNT, own="self"),   # 自己的口令、令牌、推送（#167）：只认浏览器会话
+    _R("POST", r"/api/(password|tokens/add|revoke|push|push/test|account/avatar)", U.ACCOUNT, own="self"),   # 自己的口令、令牌、推送、头像（#167、#458）：只认浏览器会话
+    _R("DELETE", r"/api/account/avatar", U.ACCOUNT, own="self"),       # 清除本人自定义头像（#458）：只认浏览器会话
+    _R("GET", AVATAR_PATH.pattern, "read"),                            # 读取自定义头像（#458）：必须已登录，未设或无权统一 404
     _R("GET", r"/api/client/(install\.sh|wheel|ephemeral\.py|agent\.py)", "read"),   # 由看板发客户端（#167，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
     _R("GET", r"/api/users", "admin", admin=True, lan=True),          # 账号管理只在内网入口（#17）；自己的口令、令牌照常
     _R("POST", r"/api/users/(add|role|reset|revoke|remove|hosts)", "admin", admin=True, lan=True),

@@ -10,7 +10,7 @@
 | 1 | ssh 参数与执行；按主机隔离长连接与专用密钥 | `lan.ssh_argv`（`ctl_path`、`ext_known_hosts`）、`lan.host_ssh_argv`、`lan.close_host_ssh`、`lan.ssh_run` |
 | 2 | 传到服务器上留着用的文件只取 main 上已提交的版本 | `workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`） |
 | 3 | 本机在不在内网；按主机并行探测 | `lan.check`、`lan.gather` |
-| 4 | 整文件覆盖写 | `state.write_atomic`；`save_json`、`collect.write_page`、`users.json` 都经它 |
+| 4 | 整文件覆盖写 | `state.write_atomic`（支持 `str \| bytes`）；`save_json`、`collect.write_page`、`users.json`、自定义头像落盘都经它 |
 | 5 | 本机状态根目录与其下的状态目录 `overview/` | `state.state_root`、`state.state_dir` |
 | 6 | 按文件缓存读出的内容时判文件变没变 | `worker.pure.file_sig`（看板 `state.file_sig` 直接复用：`disk._rows`、`fleetview._hours`、`users._read`、`waits._sig`、`serve.Project._mtimes`；worker `fsig` 传 `strict=True`：`load_hist`、`queue_durs`、`load_eta`、`list_of`、`list_env`、`qenv`） |
 | 7 | JSON 状态文件；工作台的全局快照 | `state.load_json`、`state.save_json`；`state.snapshot()` |
@@ -76,7 +76,7 @@
 | 67 | 平台操作在不在做；哪些服务器正在做 | `fleetops._live`；`fleetops.busy()` |
 | 68 | 自用主机当成组内的一台；worker 侧平台操作口径状态 | `fleetboot.mine`、`fleetboot.worker_probe_state`（`fleetboot.mine` 与 `fleetops._probe_mine` 共用）；自用主机的「worker」节 `workerSec`（overview_js/fleet.js） |
 | 69 | 服务器的池类型文字 | `fKind`（overview_js/fleet.js） |
-| 70 | 人的缩写与头像；账号名换成组内人员名 | `pabbr`、`pfav`（`accAv`、`pabbr`）；`acctPerson`（`pabbr`/`pfav` 在 overview_js/core.js、`accAv` 在 overview_js/account.js、`acctPerson` 在 overview_js/project.js） |
+| 70 | 人的缩写与自定义头像；账号名换成组内人员名 | 后端唯一校验与存储：`users.parse_avatar`、`users.set_avatar`、`users.clear_avatar`、`users.read_avatar`、`users.avatars_map`、`users.avatar_path`（删号经 `users.remove` 同步清盘）；前端唯一渲染：`pabbr`、`avatarInfo`、`avatarUrl`、`avatarInner`、`pfav`（overview_js/core.js）、`accAv`、`avatarPickFile`（overview_js/account.js）、`syncAvatarFromSnap`（overview_js/app.js）；`acctPerson`（overview_js/project.js） |
 | 71 | 普通用户此刻能用的主机 | `myHosts`（overview_js/home.js） |
 | 72 | 组内服务器页面的数据、详情曲线、人员详情；命令行 `labmon fleet status` / `probe` | `fleetview.view`、`fleetview.detail`、`fleetview.person`；`fleetview.show` |
 | 73 | 使用记录；按人统计 | 记 `fleet._hour`（`fleet.accs`）；拆 `fleetview._parts`、汇总 `fleetview._by_person`、`fleetview._stats`、借来借出 `fleetview._lending`；页面上 `useBar`、`perHist`（`PKS`、`PSN`、`PSC`、`lendLines`、overview_js/fleetops.js） |
@@ -363,7 +363,7 @@
 69. **服务器的池类型文字**：服务器的池类型文字（自用 / 公用 / 专用）
    实现：`fKind`（overview_js/fleet.js）
 70. **人的缩写与头像；账号名换成组内人员名**：人的缩写与头像（末尾带数字取首字母 + 数字，多段名取各段首字母，否则前两个字；颜色沿用共享盘上这人的配色 `D.disk.colors`（disk.py 经 `config.pick_color` 定），没有的用主色；角上的状态点由调用方传）；账号名换成组内人员名（账号库的 `fleet_person`，读不到写账号名，#15）
-   实现：`pabbr`、`pfav`（人员卡、人员抽屉、服务器卡与抽屉、保活守护、分配一台；「我」的头像 `accAv` 取 `pabbr`）；`acctPerson`（项目归属）（`pabbr`/`pfav` 在 overview_js/core.js、`accAv` 在 overview_js/account.js、`acctPerson` 在 overview_js/project.js）
+   实现：`users.parse_avatar`（纯标准库魔数与真实宽高纵深校验，≤ 128 KiB、1..512 px 静态 PNG/JPEG/WebP）、`users.set_avatar` / `users.clear_avatar`（过 `lease.need`，落盘至 `state_root()/avatars/<sha256>.<ext>`）、`users.read_avatar` / `users.avatars_map`（显式区分 `users`/`people` 命名空间防同名歧义，普通用户仅限本人防枚举）；页面上 `pabbr`、`avatarInfo`、`avatarUrl`、`avatarInner`、`pfav`（人员卡、人员抽屉、服务器卡与抽屉、保活守护、分配一台）、`accAv`（侧栏与个人页，图片加载失败自动回退文字缩写）、`syncAvatarFromSnap`（轮询同步本人最新头像版本）、`avatarPickFile`（`#/me` `<canvas>` 自动居中裁切缩放 `160×160` 预览上传）；`acctPerson`（项目归属）
 71. **普通用户此刻能用的主机**：普通用户此刻能用的主机（单独分配的 `ME.hosts` 加上快照里给他看的、他的项目有车道的主机；总览「开始使用」与「我的账号」的「能用的主机」同一口径，#15）
    实现：`myHosts`（overview_js/home.js）
 72. **组内服务器页面的数据、详情曲线、人员详情；命令行 `labmon fleet status` / `probe`**：组内服务器页面的数据（各台现状、逐小时状态、统计、按人、配额）、详情曲线、人员详情；命令行 `labmon fleet status` / `probe`

@@ -1117,5 +1117,199 @@ class ViewTest(UsersBase):
         ])
 
 
+def _make_png(w: int, h: int, *, extra_tail: bytes = b"", drop_iend: bool = False, extra_chunks: list[tuple[bytes, bytes]] | None = None) -> bytes:
+    import struct
+    import zlib
+
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xffffffff
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    mid = b"".join(chunk(ct, dt) for ct, dt in (extra_chunks or ()))
+    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + mid + chunk(b"IDAT", idat)
+    if not drop_iend:
+        out += chunk(b"IEND", b"")
+    return out + extra_tail
+
+
+def _make_jpeg(w: int, h: int, *, sof: int = 0xc0, drop_eoi: bool = False) -> bytes:
+    import struct
+    sof_body = struct.pack(">BHHB", 8, h, w, 1) + b"\x01\x11\x00"
+    sof_seg = bytes([0xff, sof]) + struct.pack(">H", len(sof_body) + 2) + sof_body
+    sos_seg = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00"
+    return b"\xff\xd8" + sof_seg + sos_seg + (b"" if drop_eoi else b"\xff\xd9")
+
+
+def _make_webp_vp8(w: int, h: int) -> bytes:
+    import struct
+    payload = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", w & 0x3fff, h & 0x3fff)
+    chunk = b"VP8 " + struct.pack("<I", len(payload)) + payload
+    return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
+
+
+def _make_webp_vp8l(w: int, h: int) -> bytes:
+    import struct
+    bits = ((w - 1) & 0x3fff) | (((h - 1) & 0x3fff) << 14)
+    payload = b"\x2f" + struct.pack("<I", bits)
+    chunk = b"VP8L" + struct.pack("<I", len(payload)) + payload + (b"\x00" if len(payload) % 2 else b"")
+    return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
+
+
+def _make_webp_vp8x(w: int, h: int, *, anim: bool = False) -> bytes:
+    import struct
+    flags = bytes([0x02 if anim else 0x00, 0, 0, 0])
+    payload = flags + (w - 1).to_bytes(3, "little") + (h - 1).to_bytes(3, "little")
+    chunk = b"VP8X" + struct.pack("<I", len(payload)) + payload
+    return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
+
+
+class AvatarTest(unittest.TestCase):
+    """#458：纯标准库头像纵深校验、哈希路径隔离、删号清理与多用户投影隔离。"""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("LABMON_STATE")
+        self.old_hosts = os.environ.get("LABMON_HOSTS")
+        self.old_iter = U.ITER
+        os.environ["LABMON_STATE"] = self.td.name
+        os.environ["LABMON_HOSTS"] = str(Path(self.td.name) / "hosts.toml")
+        U.ITER = 1000
+        U._CACHE[:] = [None, U._blank()]
+
+    def tearDown(self):
+        U.ITER = self.old_iter
+        if self.old_state is None:
+            os.environ.pop("LABMON_STATE", None)
+        else:
+            os.environ["LABMON_STATE"] = self.old_state
+        if self.old_hosts is None:
+            os.environ.pop("LABMON_HOSTS", None)
+        else:
+            os.environ["LABMON_HOSTS"] = self.old_hosts
+        U._CACHE[:] = [None, U._blank()]
+        self.td.cleanup()
+
+    def test_parse_avatar_valid_formats(self):
+        self.assertEqual(U.parse_avatar(_make_png(160, 160)), ("png", 160, 160))
+        self.assertEqual(U.parse_avatar(_make_jpeg(256, 128, sof=0xc0)), ("jpg", 256, 128))
+        self.assertEqual(U.parse_avatar(_make_jpeg(512, 512, sof=0xc2)), ("jpg", 512, 512))
+        self.assertEqual(U.parse_avatar(_make_webp_vp8(160, 160)), ("webp", 160, 160))
+        self.assertEqual(U.parse_avatar(_make_webp_vp8l(64, 96)), ("webp", 64, 96))
+        self.assertEqual(U.parse_avatar(_make_webp_vp8x(320, 320)), ("webp", 320, 320))
+
+    def test_parse_avatar_rejects_malicious_and_invalid(self):
+        bad_cases = [
+            (b"", 400),
+            (b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>", 400),
+            (b"<html><body>hi</body></html>", 400),
+            (b"GIF89a\x01\x00\x01\x00\x00\x00\x00;", 400),
+            (b"plain text file", 400),
+            (_make_png(160, 160, drop_iend=True), 400),
+            (_make_png(160, 160, extra_tail=b"<script>x</script>"), 400),
+            (_make_png(160, 160, extra_chunks=[(b"acTL", b"\x00\x00\x00\x02\x00\x00\x00\x00")]), 400),
+            (_make_png(160, 160, extra_chunks=[(b"fcTL", b"\x00" * 26)]), 400),
+            (_make_png(160, 160, extra_chunks=[(b"fdAT", b"\x00\x00\x00\x01data")]), 400),
+            (_make_png(513, 160), 400),
+            (_make_png(0, 160), 400),
+            (_make_jpeg(600, 160), 400),
+            (_make_jpeg(160, 160, drop_eoi=True), 400),
+            (_make_webp_vp8x(160, 160, anim=True), 400),
+            (_make_webp_vp8l(513, 100), 400),
+            (b"\x89PNG\r\n\x1a\n" + b"0" * (U.AVATAR_MAX_BYTES + 1), 413),
+        ]
+        for raw, code in bad_cases:
+            with self.assertRaises(U.Denied) as cm:
+                U.parse_avatar(raw)
+            self.assertEqual(cm.exception.code, code)
+
+    def test_avatar_lifecycle_isolation_and_cleanup(self):
+        from labmon import fleetboot as FB, lease as LS
+        from labmon.config import ConfigError
+        for p in ("Boss", "Alice", "Bob"):
+            FB.set_person(p, create=True, roster_only=True)
+        U.add("boss", "admin", "cli", person="Boss")
+        U.add("alice", "user", "cli", person="Alice")
+        U.add("bob", "user", "cli", person="Bob")
+
+        png = _make_png(160, 160)
+        jpg = _make_jpeg(128, 128)
+        res = U.set_avatar("boss", png)
+        self.assertEqual((res["ext"], res["width"], res["height"]), ("png", 160, 160))
+        p_png = U.avatar_path("boss", "png")
+        self.assertTrue(p_png.is_file())
+        self.assertNotIn("boss", p_png.name)  # 哈希文件名，不含原始账号名
+
+        # 替换格式时自动清理旧扩展名文件
+        res2 = U.set_avatar("boss", jpg)
+        self.assertEqual(res2["ext"], "jpg")
+        self.assertFalse(p_png.exists())
+        self.assertTrue(U.avatar_path("boss", "jpg").is_file())
+
+        # 账号与人员跨命名空间碰撞（alice -> Carol, bob -> Alice）无歧义映射与读取
+        for p in ("Carol",):
+            FB.set_person(p, create=True, roster_only=True)
+        U.add("carol_acct", "user", "cli", person="Carol")
+        U.set_avatar("alice", png)
+        U.set_avatar("carol_acct", jpg)
+        admin_id = U.Ident("boss", "admin", frozenset({"read", "admin"}), "session", "k1")
+        alice_id = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k2")
+        bob_id = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k3")
+        self.assertEqual(U.read_avatar("boss", viewer=admin_id)[1], "image/jpeg")
+        self.assertEqual(U.read_avatar("alice", viewer=admin_id)[1], "image/png")
+        self.assertEqual(U.read_avatar("alice", viewer=alice_id)[1], "image/png")
+        self.assertIsNone(U.read_avatar("boss", viewer=alice_id))  # 普通用户不能读他人头像
+        self.assertIsNone(U.read_avatar("../users.json", viewer=admin_id))
+
+        # avatars_map 显式区分 users 与 people，普通用户零泄露
+        amap_admin = U.avatars_map(admin_id)
+        self.assertEqual(set(amap_admin["users"]), {"boss", "alice", "carol_acct"})
+        self.assertEqual(amap_admin["people"]["Boss"][0], "boss")
+        self.assertEqual(amap_admin["people"]["Alice"][0], "alice")
+        self.assertEqual(amap_admin["people"]["Carol"][0], "carol_acct")
+        amap_alice = U.avatars_map(alice_id)
+        self.assertEqual(set(amap_alice["users"]), {"alice"})
+        self.assertEqual(amap_alice["people"], {"Alice": ["alice", amap_alice["users"]["alice"]]})
+        self.assertEqual(U.avatars_map(bob_id), {})
+
+        # 进一步验证真实跨命名空间碰撞：账号 dave -> 人员 Bob（而账号 bob 存在且绑定人员 Bob2）
+        FB.set_person("Eve", create=True, roster_only=True)
+        U.add("eve", "user", "cli", person="Eve")
+        FB.set_person("Dave", create=True, roster_only=True)
+        U.add("dave", "user", "cli", person="Dave")
+        # 模拟账号名与另一账号绑定的组内人员名重合：账号 bob2 绑定人员 eve（与账号 eve 同名）
+        U.remove("eve", "boss")
+        FB.set_person("eve_person", create=True, roster_only=True)
+        U.add("eve", "user", "cli", person="eve_person")
+        U.add("bob2", "user", "cli", person="Eve")
+        U.set_avatar("eve", png)
+        U.set_avatar("bob2", jpg)
+        amap_col = U.avatars_map(admin_id)
+        self.assertEqual(amap_col["people"]["Eve"][0], "bob2")
+        self.assertEqual(U.read_avatar(amap_col["people"]["Eve"][0], viewer=admin_id)[1], "image/jpeg")
+        self.assertEqual(U.read_avatar("eve", viewer=admin_id)[1], "image/png")
+        bob2_id = U.Ident("bob2", "user", frozenset({"read", "project"}), "session", "k4")
+        amap_bob2 = U.avatars_map(bob2_id)
+        self.assertEqual(amap_bob2["people"]["Eve"][0], "bob2")
+        self.assertEqual(U.read_avatar(amap_bob2["people"]["Eve"][0], viewer=bob2_id)[1], "image/jpeg")
+
+        # 备用机拒写（过 lease.need）
+        with mock.patch.object(LS, "need", side_effect=ConfigError("standby")):
+            with self.assertRaises(ConfigError):
+                U.set_avatar("alice", png)
+            with self.assertRaises(ConfigError):
+                U.clear_avatar("alice")
+
+        # 清除头像清理文件；删号清理文件
+        U.clear_avatar("boss")
+        self.assertFalse(U.avatar_path("boss", "jpg").exists())
+        self.assertIsNone(U.read_avatar("boss", viewer=admin_id))
+
+        self.assertTrue(U.avatar_path("alice", "png").is_file())
+        U.remove("alice", "boss")
+        self.assertFalse(U.avatar_path("alice", "png").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

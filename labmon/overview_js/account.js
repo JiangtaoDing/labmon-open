@@ -1,9 +1,9 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null,
+const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null,
              colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
-const accAv = (n, cls = "") => `<span class="uav${cls}" aria-hidden="true">${esc(pabbr(n))}</span>`;
+const accAv = (n, cls = "") => { const av = avatarInner(n); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
 function uaName(ua) {                                  // 会话的浏览器写成「Safari · macOS」，全文在悬停里
   const s = ua || "", b = /Edg\//.test(s) ? "Edge" : /Firefox\//.test(s) ? "Firefox" : /Chrome\//.test(s) ? "Chrome" : /Safari\//.test(s) ? "Safari" : s ? "其他客户端" : "浏览器";
   const o = /iPhone/.test(s) ? "iPhone" : /iPad/.test(s) ? "iPad" : /Android/.test(s) ? "Android" : /Mac OS X|Macintosh/.test(s) ? "macOS" : /Windows/.test(s) ? "Windows" : /Linux/.test(s) ? "Linux" : "";
@@ -16,7 +16,7 @@ function accLeave(r) {
   const view = directory || r.kind === "me" || colabView ? location.hash : null;
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
-  ACC.show = ACC.msg = ACC.err = ACC.sess = null;
+  ACC.show = ACC.msg = ACC.err = ACC.sess = ACC.av = null;
   if (POP?.k.startsWith("acc-")) popClose();
   if (!directory) delete ACC.at.users;
   if (r.kind !== "me" && !colabView) {
@@ -68,6 +68,80 @@ async function accPost(path, body, k, reload, after) {
   render(false);
   if (ok) { accLoad(reload); if (reload !== "me" && body?.name === ME?.name) accLoad("me"); }
 }
+const AV_SIZE = 160, AV_MAX_FILE = 10 * 1024 * 1024, AV_MAX_OUT = 120 * 1024;
+function syncMyAvatar(v) {
+  const val = v || null;
+  if (ME) ME = {...ME, avatar_v: val};
+  if (ACC.me) ACC.me = {...ACC.me, avatar_v: val};
+  const users = {...(D.avatars?.users || {})}, people = {...(D.avatars?.people || {})};
+  if (ME?.name) { if (val) users[ME.name] = val; else delete users[ME.name]; }
+  if (ME?.fleet_person) { if (val) people[ME.fleet_person] = [ME.name, val]; else delete people[ME.fleet_person]; }
+  D.avatars = Object.keys(users).length || Object.keys(people).length ? {users, people} : null;
+}
+function avatarPickFile(file) {
+  if (!file) return;
+  ACC.err = ACC.msg = null;
+  const name = String(file.name || "").toLowerCase(), type = String(file.type || "").toLowerCase();
+  if (type === "image/svg+xml" || name.endsWith(".svg") || name.endsWith(".svgz") || (type && !type.startsWith("image/"))) {
+    ACC.av = null; ACC.err = {k: "av", m: "仅支持 PNG、JPEG、WebP 等静态图片，不支持 SVG 或非图片文件"}; return render(false);
+  }
+  if (file.size > AV_MAX_FILE) {
+    ACC.av = null; ACC.err = {k: "av", m: "所选图片超过 10 MiB，请换一张小一点的图片"}; return render(false);
+  }
+  const visit = ACC.visit, reader = new FileReader();
+  reader.onerror = () => {
+    if (visit !== ACC.visit) return;
+    ACC.av = null; ACC.err = {k: "av", m: "读取图片文件失败，请重试"}; render(false);
+  };
+  reader.onload = () => {
+    const img = new Image();
+    img.onerror = () => {
+      if (visit !== ACC.visit) return;
+      ACC.av = null; ACC.err = {k: "av", m: "无法解析该图片，请换一张 PNG、JPEG 或 WebP 图片"}; render(false);
+    };
+    img.onload = () => {
+      if (visit !== ACC.visit) return;
+      const w = img.naturalWidth || 0, h = img.naturalHeight || 0;
+      if (!w || !h) { ACC.av = null; ACC.err = {k: "av", m: "图片尺寸无效"}; return render(false); }
+      const s = Math.min(w, h), sx = Math.floor((w - s) / 2), sy = Math.floor((h - s) / 2);
+      const cv = document.createElement("canvas");
+      cv.width = AV_SIZE; cv.height = AV_SIZE;
+      const ctx = cv.getContext("2d");
+      if (!ctx) { ACC.av = null; ACC.err = {k: "av", m: "当前浏览器不支持画布裁剪"}; return render(false); }
+      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+      const draw = bg => {
+        ctx.clearRect(0, 0, AV_SIZE, AV_SIZE);
+        if (bg) { ctx.fillStyle = bg; ctx.fillRect(0, 0, AV_SIZE, AV_SIZE); }
+        ctx.drawImage(img, sx, sy, s, s, 0, 0, AV_SIZE, AV_SIZE);
+      };
+      const estBytes = u => Math.floor(((u.split(",")[1] || "").length * 3) / 4);
+      let out = "";
+      draw(null);
+      const tryEnc = (mime, bg) => {
+        if (bg) draw(bg);
+        for (const q of [0.86, 0.72, 0.56]) {
+          const u = cv.toDataURL(mime, q);
+          if (!u.startsWith(`data:${mime};`)) return "";
+          if (estBytes(u) <= AV_MAX_OUT) return u;
+        }
+        return "";
+      };
+      out = tryEnc("image/webp", null) || tryEnc("image/jpeg", "#ffffff");
+      if (!out) {
+        draw(null);
+        const png = cv.toDataURL("image/png");
+        if (png.startsWith("data:image/png;") && estBytes(png) <= AV_MAX_OUT) out = png;
+      }
+      if (!out) {
+        ACC.av = null; ACC.err = {k: "av", m: "裁剪后图片仍超过 128 KiB 上限，请换一张细节更简洁的图片"}; return render(false);
+      }
+      ACC.av = {data: out, bytes: estBytes(out)};
+      render(false);
+    };
+    img.src = String(reader.result || "");
+  };
+  reader.readAsDataURL(file);
+}
 async function accAct(act, d = {}) {
   const v = id => document.getElementById(id)?.value || "", n = d.n;
   if (act === "reload") return accLoad("users");
@@ -106,6 +180,33 @@ async function accAct(act, d = {}) {
   }
   if (act === "pushrmgo") return accPost("push", {push: null}, "push", "me");
   if (act === "pushtest") return accPost("push/test", {}, "push", "me");
+  if (act === "av-pick") { document.getElementById("acavfile")?.click(); return; }
+  if (act === "av-cancel") { ACC.av = null; ACC.err = null; return render(false); }
+  if (act === "av-save") {
+    if (!ACC.av?.data) return;
+    return accPost("account/avatar", {data: ACC.av.data}, "av", "me", j => { ACC.av = null; syncMyAvatar(j.avatar_v); });
+  }
+  if (act === "av-rm") { popToggle("acc-avrm", ME.name); ACC.err = null; return render(false); }
+  if (act === "av-rmgo" && popIs("acc-avrm", ME.name)) {
+    const popup = POP, visit = ACC.visit;
+    ACC.busy = true; ACC.err = ACC.msg = null; render(false);
+    let ok = false;
+    try {
+      const r = await sendJSON("DELETE", "api/account/avatar", {}), j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      ok = true;
+      if (visit === ACC.visit && (!popup || POP === popup)) {
+        if (popup) { FFOCUS = popup.trigger || FFOCUS; popClose(); }
+        ACC.av = null; syncMyAvatar(null);
+        ACC.msg = {k: "av", m: j.msg || "已恢复默认头像"};
+        clearTimeout(ACC.mt); ACC.mt = setTimeout(() => { ACC.msg = null; render(false); }, 60000);
+      }
+    } catch (e) { if (visit === ACC.visit && (!popup || POP === popup)) ACC.err = {k: popup ? "pop" : "av", m: e.message || String(e)}; }
+    ACC.busy = false;
+    render(false);
+    if (ok) accLoad("me");
+    return;
+  }
   const syncColab = j => {
     const c = j?.colab;
     if (c) {
@@ -1104,10 +1205,21 @@ function mePage(tab) {
     <label>新口令<input class="ain" id="acpn" type="password" autocomplete="new-password" required></label>
     <label>确认新口令<input class="ain" id="acpn2" type="password" autocomplete="new-password" required></label>
     <p class="sm mut">修改后，其他浏览器需要重新登录。</p>`) : "";
-  const head = `<section class="card"><div class="acc-hd">${accAv(M.name)}<div class="who"><div class="acc-name"><b>${esc(M.name)}</b>
+  const avEl = ACC.av ? `<span class="uav has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>` : accAv(M.name);
+  const avPick = M.account ? `<input type="file" id="acavfile" data-avfile accept="image/png,image/jpeg,image/webp" hidden><button type="button" class="btn" data-acc="av-pick" ${ACC.busy ? "disabled" : ""}>更换头像</button>` : "";
+  const avRm = M.account && M.avatar_v ? popConfirm(
+    `<button type="button" class="btn" data-acc="av-rm" ${ACC.busy ? "disabled" : ""}>恢复默认</button>`,
+    popIs("acc-avrm", M.name),
+    `<b>恢复默认头像？</b><div class="rn-note">将删除当前自定义图片头像，改回文字缩写圆章。</div>${accLine("pop")}`,
+    `<button type="button" class="btn pri dz" data-acc="av-rmgo" ${ACC.busy ? "disabled" : ""}>确认恢复</button>`) : "";
+  const avPrev = M.account && ACC.av ? `<div class="av-prev" role="status"><span class="uav s has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>
+      <span class="sm">已居中裁剪为 ${AV_SIZE}×${AV_SIZE}（约 ${Math.max(1, Math.round(ACC.av.bytes / 1024))} KiB），确认后生效</span><span class="sp"></span>
+      <button type="button" class="btn pri mini-btn" data-acc="av-save" ${ACC.busy ? "disabled" : ""}>${ACC.busy ? "上传中…" : "保存头像"}</button>
+      <button type="button" class="btn mini-btn" data-acc="av-cancel" ${ACC.busy ? "disabled" : ""}>取消</button></div>` : "";
+  const head = `<section class="card"><div class="acc-hd">${avEl}<div class="who"><div class="acc-name"><b>${esc(M.name)}</b>
       <span class="badge ${M.admin ? "b-ok" : "b-mute"}">${esc(M.role_name)}</span><span class="badge b-mute">从${esc(M.entry_name)}来</span></div>
       <div class="sm mut acc-can">${esc(meCan(M, info))}</div></div>
-      ${M.account ? `<div class="acc-hd-actions">${pw}<button class="btn" data-acc="out">${icon("power")}退出登录</button></div>` : ""}</div>${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
+      ${M.account ? `<div class="acc-hd-actions">${avPick}${avRm}${pw}<button class="btn" data-acc="out">${icon("power")}退出登录</button></div>` : ""}</div>${avPrev}${accLine("av")}${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
   if (!M.account) return head + clientSec(M) + `<div class="card"><div class="empty">用令牌打开的页面不能改账号：在浏览器里登录后再来。</div></div>`;
   if (tab === "push") return head + pushSec(M) + sessionPushSec(M);
   const ss = M.sessions || [], tk = M.tokens || [];

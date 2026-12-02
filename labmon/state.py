@@ -54,19 +54,23 @@ def snapshot() -> dict:
     return load_json(state_dir() / "snapshot.json", {}) or {}
 
 
-def write_atomic(path: Path, text: str, mode: int | None = None) -> None:
-    """整文件覆盖写（状态文件、JSONL 修剪、主机清单、页面）：先写临时文件再改名，读的一方不会读到半截，
-    进程被杀在半途也不会丢整个文件。目录没有就建。mode：临时文件一建出来就是这个权限（账号文件 users.json 写 0o600，
+def write_atomic(path: Path, text: str | bytes, mode: int | None = None) -> None:
+    """整文件覆盖写（状态文件、JSONL 修剪、主机清单、页面、头像等二进制文件）：先写临时文件再改名，读的一方不会读到半截，
+    进程被杀在半途也不会丢整个文件。目录没有就建。mode：临时文件一建出来就是这个权限（账号文件 users.json、头像写 0o600，
     不先以缺省权限落盘再改）。临时文件名带随机串、以点开头：不占同目录里别的文件的名字（推上来的 done_when 文件可以叫 x.tmp，#161），
     两个线程同时写同一个文件也各用各的。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    raw = isinstance(text, (bytes, bytearray))
     if mode is None:
-        tmp.write_text(text)
+        if raw:
+            tmp.write_bytes(text)
+        else:
+            tmp.write_text(text)
     else:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         os.fchmod(fd, mode)                       # umask 会削掉 os.open 给的权限，这里按 mode 定死
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "wb" if raw else "w") as f:
             f.write(text)
     os.replace(tmp, path)
 

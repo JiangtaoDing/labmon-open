@@ -260,9 +260,29 @@ const abbr = p => { const ps = String(p).split(/[-_\s]+/).filter(Boolean); retur
 const pabbr = n => { const s = String(n || "?"), m = /^(.*?)[-_\s]*(\d+)$/.exec(s);
   if (m && m[1]) return (m[1][0] + m[2]).slice(0, 3).toUpperCase();
   const ps = s.split(/[-_\s.]+/).filter(Boolean); return (ps.length > 1 ? ps.map(x => x[0]).join("") : s).slice(0, 3 - (ps.length < 2)).toUpperCase(); };
-// 人的头像：缩写 + 共享盘上这人的配色（disk.py 经 config.pick_color 定的，与共享盘的图一致；没有的用主色）；extra 是角上的状态点
-const pfav = (n, extra = "", cls = "fav") => { const c = D.disk?.colors?.[n];
-  return `<span class="${cls}"${c ? ` style="--pc:${esc(c)}"` : ""} aria-hidden="true">${esc(pabbr(n))}${extra}</span>`; };
+// 人的自定义头像唯一解析与渲染辅助（#458）：pfav（组内人员名）与 accAv（账号名）共用，显式区分命名空间防同名歧义
+function avatarInfo(n, kind = "user") {
+  if (!LIVE || !n) return null;
+  if (kind === "person") {
+    if (ME && ME.fleet_person === n && "avatar_v" in ME) return ME.avatar_v ? {acct: ME.name, v: ME.avatar_v} : null;
+    const hit = D.avatars?.people?.[n];
+    return Array.isArray(hit) && hit[0] && hit[1] ? {acct: hit[0], v: hit[1]} : null;
+  }
+  if (ME && n === ME.name && "avatar_v" in ME) return ME.avatar_v ? {acct: ME.name, v: ME.avatar_v} : null;
+  const v = D.avatars?.users?.[n];
+  return v ? {acct: n, v} : null;
+}
+const avatarUrl = (acct, v) => `api/avatar/${encodeURIComponent(acct)}?v=${encodeURIComponent(v)}`;
+function avatarInner(n, extra = "", kind = "user") {
+  const info = avatarInfo(n, kind), fb = pabbr(n);
+  if (!info) return {has: false, html: `${esc(fb)}${extra}`};
+  return {has: true, html: `<img class="av-img" src="${esc(avatarUrl(info.acct, info.v))}" alt="" loading="lazy" decoding="async" data-avfb="${esc(fb)}">${extra}`};
+}
+// 人的头像：有自定义头像用图片，否则缩写 + 共享盘上这人的配色（disk.py 经 config.pick_color 定的，与共享盘的图一致；没有的用主色）；extra 是角上的状态点
+const pfav = (n, extra = "", cls = "fav") => {
+  const c = D.disk?.colors?.[n], av = avatarInner(n, extra, "person");
+  return `<span class="${cls}${av.has ? " has-av" : ""}"${c ? ` style="--pc:${esc(c)}"` : ""} aria-hidden="true">${av.html}</span>`;
+};
 const inkOn = hex => { const m = /^#(..)(..)(..)$/.exec(hex || ""); if (!m) return "#fff";
   const [r, g, b] = m.slice(1).map(x => parseInt(x, 16) / 255); return 0.299 * r + 0.587 * g + 0.114 * b > 0.62 ? "#1d2330" : "#fff"; };
 // 标签页图标：有告警时右上角加红点，切到别的标签页也看得到

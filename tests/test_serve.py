@@ -3771,3 +3771,105 @@ class CacheGzipEtagTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class AvatarServeTest(unittest.TestCase):
+    """#458：头像上传、清除、安全读取响应头、防枚举与普通用户隔离的端到端 HTTP 回归。"""
+
+    def _req(self, base, method, path, headers=None, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        hdrs = dict(headers or {})
+        if method in ("POST", "PUT", "DELETE"):
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, dict(r.headers.items()), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers.items()), e.read()
+
+    def test_avatar_http_flow_security_and_isolation(self):
+        import base64
+        from fixtures import board
+        from tests.test_users import _make_jpeg, _make_png, _make_webp_vp8l
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {"LABMON_STATE": td, "LABMON_HOSTS": str(Path(td) / "hosts.toml")}
+            with mock.patch.dict(os.environ, env):
+                U._CACHE[:] = [None, U._blank()]
+                srv = board(self, scopes=("admin",), name="boss", role="admin")
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                save_json(Path(td) / "overview" / "snapshot.json", {"generated": 1_800_000_000, "hosts": [], "projects": [], "colors": {}, "notices": [], "wake": []})
+                from labmon import fleetboot as FB
+                FB.set_person("Alice", create=True, roster_only=True)
+                FB.set_person("Bob", create=True, roster_only=True)
+                c_boss = U.reset("boss", "cli", self_ok=True)
+                s_boss, _ = U.setup("boss", c_boss, "boss-pass-123", "lan")
+                c_alice = U.add("alice", "user", "cli", person="Alice")
+                s_alice, _ = U.setup("alice", c_alice, "alice-pass-123", "lan")
+                c_bob = U.add("bob", "user", "cli", person="Bob")
+                U.setup("bob", c_bob, "bob-pass-123", "lan")
+                tok_boss, _ = U.token_add("boss", "cli", ["admin"])
+
+                boss_ck = {"Cookie": f"{U.COOKIE}={s_boss}"}
+                alice_ck = {"Cookie": f"{U.COOKIE}={s_alice}"}
+                tok_hdr = {"Authorization": f"Bearer {tok_boss}"}
+
+                # 1. 未登录一律 401
+                self.assertEqual(self._req(base, "GET", "/api/avatar/boss")[0], 401)
+                self.assertEqual(self._req(base, "POST", "/api/account/avatar", body={"data": ""})[0], 401)
+                self.assertEqual(self._req(base, "DELETE", "/api/account/avatar", body={})[0], 401)
+
+                # 2. Bearer 令牌不能改头像（必须浏览器会话 U.ACCOUNT）
+                png = _make_png(160, 160)
+                png_b64 = "data:image/png;base64," + base64.b64encode(png).decode()
+                self.assertEqual(self._req(base, "POST", "/api/account/avatar", tok_hdr, {"data": png_b64})[0], 403)
+
+                # 3. 管理员上传 PNG / JPEG / WebP 成功并验证严格安全响应头
+                for raw, want_mime in ((png, "image/png"), (_make_jpeg(160, 160), "image/jpeg"), (_make_webp_vp8l(160, 160), "image/webp")):
+                    payload = {"data": "data:text/html;base64," + base64.b64encode(raw).decode()}  # 故意伪造前端 MIME，服务端只信字节魔数
+                    st, _, body = self._req(base, "POST", "/api/account/avatar", boss_ck, payload)
+                    self.assertEqual(st, 200, body)
+                    ver = json.loads(body)["avatar_v"]
+                    st, hdrs, got = self._req(base, "GET", f"/api/avatar/boss?v={ver}", boss_ck)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(got, raw)
+                    lh = {k.lower(): v for k, v in hdrs.items()}
+                    self.assertEqual(lh["content-type"], want_mime)
+                    self.assertEqual(lh["x-content-type-options"], "nosniff")
+                    self.assertEqual(lh["content-security-policy"], "default-src 'none'; sandbox")
+                    self.assertEqual(lh["cache-control"], "private, max-age=86400")
+
+                # 4. 恶意格式、APNG、超尺寸、超体积、路径遍历拦截
+                svg_b64 = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>").decode()
+                self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": svg_b64})[0], 400)
+                apng_b64 = base64.b64encode(_make_png(160, 160, extra_chunks=[(b"acTL", b"\x00\x00\x00\x02\x00\x00\x00\x00")])).decode()
+                self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": apng_b64})[0], 400)
+                big_dim = base64.b64encode(_make_png(600, 600)).decode()
+                self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": big_dim})[0], 400)
+                too_big = base64.b64encode(b"A" * (U.AVATAR_MAX_BYTES + 100)).decode()
+                self.assertEqual(self._req(base, "POST", "/api/account/avatar", boss_ck, {"data": too_big})[0], 413)
+                self.assertEqual(self._req(base, "GET", "/api/avatar/..%2Fusers.json", boss_ck)[0], 404)
+                self.assertEqual(self._req(base, "GET", "/api/avatar/nobody", boss_ck)[0], 404)
+
+                # 5. 普通用户隔离：overview.json 不泄露 boss；读 boss 头像统一 404；本人上传与删除正常
+                st, _, ov_alice = self._req(base, "GET", "/overview.json", alice_ck)
+                self.assertEqual(st, 200)
+                self.assertFalse(json.loads(ov_alice).get("avatars"))
+                self.assertEqual(self._req(base, "GET", "/api/avatar/boss", alice_ck)[0], 404)
+
+                st, _, body = self._req(base, "POST", "/api/account/avatar", alice_ck, {"data": png_b64})
+                self.assertEqual(st, 200, body)
+                st, _, me_alice = self._req(base, "GET", "/api/me", alice_ck)
+                self.assertEqual(json.loads(me_alice)["avatar_v"], json.loads(body)["avatar_v"])
+                st, _, ov_alice2 = self._req(base, "GET", "/overview.json", alice_ck)
+                av_a2 = json.loads(ov_alice2)["avatars"]
+                self.assertEqual(set(av_a2["users"]), {"alice"})
+                self.assertEqual(list(av_a2["people"]), ["Alice"])
+                self.assertEqual(av_a2["people"]["Alice"][0], "alice")
+                self.assertEqual(self._req(base, "GET", "/api/avatar/alice", alice_ck)[0], 200)
+
+                st, _, del_body = self._req(base, "DELETE", "/api/account/avatar", alice_ck, {})
+                self.assertEqual(st, 200, del_body)
+                self.assertIsNone(json.loads(del_body)["avatar_v"])
+                self.assertEqual(self._req(base, "GET", "/api/avatar/alice", alice_ck)[0], 404)

@@ -48,6 +48,26 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
 
 
+def _demo_avatar_png(rgb: tuple[int, int, int], size: int = 32) -> bytes:
+    """生成纯标准库合成的圆形渐变 PNG 头像，仅用于离线预览（#458）。"""
+    import struct
+    import zlib
+
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xffffffff
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    r, g, b = rgb
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)
+        for x in range(size):
+            f = 0.78 + 0.22 * (x + y) / max(1, 2 * size - 2)
+            rows.extend((min(255, int(r * f)), min(255, int(g * f)), min(255, int(b * f))))
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
+
+
 def accounts(who: str):
     """在当前 LABMON_STATE（main 已指到临时目录）里建几个假账号、会话与令牌，返回 (who 的 Ident, 入口)。口令哈希的轮数调低，只为快。"""
     from labmon import users as U
@@ -79,6 +99,9 @@ def _accounts(U, who: str):
             U.login("bob", "错的", "lan")
         except U.Denied:
             pass
+    U.set_avatar("boss", _demo_avatar_png((55, 138, 221)))  # 合成预览头像（#458）
+    if who == "user":
+        U.set_avatar("amy", _demo_avatar_png((93, 202, 165)))
     from labmon import projects as PJ
     from labmon.state import save_json
     for pid, owner in (("proj-a", "amy"), ("proj-b", "bob"), ("proj-old", "amy")):
@@ -130,6 +153,12 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                 (fdir / f"{s['id']}.json").write_text(json.dumps({"id": s["id"], "series": S._series(30, 61.0, 1)}, ensure_ascii=False))
         (out / "api").mkdir(exist_ok=True)
         (out / "api" / "me.json").write_text(json.dumps(me, ensure_ascii=False))
+        av_dir = out / "api" / "avatar"
+        av_dir.mkdir(exist_ok=True)
+        for av_name in ((snap.get("avatars") or {}).get("users") or {}):
+            got = U.read_avatar(av_name, viewer=ident)
+            if got:
+                (av_dir / f"{av_name}.png").write_bytes(got[0])
         (out / "api" / "ephemeral").mkdir(exist_ok=True)
         eph_usage = snap.get("ephemeral_usage") or {
             "days": 7, "since": int(snap["generated"] - 6 * 86400), "until": int(snap["generated"]),
@@ -231,7 +260,12 @@ class Handler(SimpleHTTPRequestHandler):
     def translate_path(self, path):
         p = urlsplit(path).path
         al = {self.prefix + k: self.prefix + v for k, v in self.ALIAS.items()}
-        return super().translate_path(al.get(p, path))
+        if p in al:
+            return super().translate_path(al[p])
+        av_pfx = self.prefix + "/api/avatar/"
+        if p.startswith(av_pfx) and "." not in p[len(av_pfx):]:
+            return super().translate_path(p + ".png")
+        return super().translate_path(path)
 
 
 def main() -> None:
