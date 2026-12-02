@@ -20,6 +20,7 @@ import getpass
 import hashlib
 import http.client
 import http.cookiejar
+import ipaddress
 import json
 import os
 import socket
@@ -32,6 +33,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import config
 from . import dist
@@ -514,6 +516,54 @@ def update(*, force_skill: bool = False) -> int:
     return 0
 
 
-def urls(pid: str) -> list[str]:
-    """labmon url：看板上这个项目的链接，每个入口一个（client.toml 的顺序）。"""
-    return [f"{s['url']}/p/{pid}/" for s in servers()]
+_PRIVATE_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_LOCAL_SUFFIXES = (".local", ".lan", ".lab", ".internal", ".home.arpa")
+
+
+def _is_public_url(url: str) -> bool:
+    """判断 client.toml 中的入口根地址是否为公网 HTTPS 入口（供 labmon url 拼接 Colab LABMON_URL 兜底，排除回环/私网/内网主机名）。"""
+    if not url.startswith("https://"):
+        return False
+    host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost":
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." in host and not host.endswith(_LOCAL_SUFFIXES)
+    return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or any(ip in net for net in _PRIVATE_NETS))
+
+
+def urls(pid: str | None = None, *, srvs: list[dict] | None = None) -> list[str]:
+    """看板入口链接的唯一生成实现（每个入口一个，按 client.toml 顺序）：传入 pid 返回项目页链接，省略则返回看板根地址。"""
+    items = servers() if srvs is None else srvs
+    return [f"{s['url']}/p/{pid}/" for s in items] if pid else [f"{s['url']}/" for s in items]
+
+
+def url_info(pid: str | None = None) -> dict:
+    """labmon url [project] 的完整入口信息（#435）：复用 urls() 生成本地入口链接，再合并服务端下发的推模式边缘入口与主备 LABMON_URL。
+    若本机有令牌，以短超时（patience=0）拉取 GET /api/me 读取 ephemeral_urls；连不上或未登录时静默降级为 []，保持离线可用。
+    labmon_url 按「ephemeral_urls 在前、本地公网 HTTPS 入口根地址在后」保序去重拼接。"""
+    srvs = servers()
+    page_urls = urls(pid, srvs=srvs)
+    ephemeral: list[str] = []
+    if token():
+        try:
+            me = call("GET", "/api/me", timeout=3, patience=0)
+        except (Unreachable, Failed):
+            me = {}
+        raw = me.get("ephemeral_urls") if isinstance(me, dict) else None
+        if isinstance(raw, list):
+            ephemeral = list(dict.fromkeys(
+                x.strip().rstrip("/") for x in raw
+                if isinstance(x, str) and x.strip().startswith("https://") and "?" not in x and "#" not in x and "," not in x
+            ))
+    pub_urls = [s["url"].rstrip("/") for s in srvs if _is_public_url(s["url"])]
+    merged = list(dict.fromkeys([*ephemeral, *pub_urls]))
+    return {"project": pid, "urls": page_urls, "ephemeral_urls": ephemeral, "labmon_url": ",".join(merged)}

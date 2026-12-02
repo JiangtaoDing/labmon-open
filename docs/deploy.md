@@ -146,6 +146,7 @@ tls_key  = "tls/dashboard-host.key"
 ca_cert  = "tls/ca.crt"            # dashboard-host 的私有 CA 公钥，内网客户端安装包随附
 lan_hosts = ["<dashboard-host 内网 IP>:8443"]
 public_hosts = ["<TX 公网 IP>"]
+# ephemeral_urls = ["https://edge.example.com"]   # 可选：海外推模式边缘入口（#435），经 /api/me 下发给 labmon url 自动拼接 Colab LABMON_URL
 ```
 
 内网入口的证书与下面 TX 的客户端证书用同一个小 CA 签（维护者的机器上做，CA 私钥不离开那台）：
@@ -199,6 +200,7 @@ dashboard-host 还需将同一份 `ca.crt` 公钥复制到 `[server].ca_cert` �
             service: http://127.0.0.1:LABMON_PORT
           - service: http_status:404
         ```
+     4. **向实验会话自动下发边缘入口（#435）**：在看板主机清单 `[server]` 增加 `ephemeral_urls = ["https://edge.example.com"]`（合法 `https://` URL 列表，重启看板后生效；该入口只走推模式 3 条路径，**不要**写入客户端 `client.toml` 的 `[[servers]]`）。服务端经 `GET /api/me` 下发该列表后，成员或实验会话执行 `labmon url [project]`（或 `labmon url --json`）即可自动拿到按「边缘入口在前、原公网入口在后」拼接好的 Colab `LABMON_URL`。
 4. **fail2ban**（TX）：`tools/tx/fail2ban-labmon.conf` 拆成 filter 与 jail 两个文件（注释里写着放哪），日志路径按 TX 的 nginx 改（jail 里的 `backend = auto` 不能删：Debian/Ubuntu 缺省读 journal）；10 分钟里同一 IP 被拒 10 次封 1 小时。
 5. **看门狗**（TX，要 Python 3.11 起，TX 自带 3.12）：
    ```bash

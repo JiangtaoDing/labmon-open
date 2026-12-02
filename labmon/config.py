@@ -19,6 +19,7 @@ import threading
 import time
 import tomllib
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 from .records import log_events
 from .state import state_root, write_atomic
@@ -801,7 +802,29 @@ CLIENT_HEADER = "X-Labmon-Client"
 COMMIT_HEADER = "X-Labmon-Commit"
 SKILL_CHANGED_HEADER = "X-Labmon-Skill-Changed"
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
-SERVER_KEYS = ("lan_bind", "tls_cert", "tls_key", "lan_hosts", "public_hosts", "ca_cert", "min_client_commit")
+SERVER_KEYS = ("lan_bind", "tls_cert", "tls_key", "lan_hosts", "public_hosts", "ca_cert", "min_client_commit", "ephemeral_urls")
+
+
+def _check_ephemeral_urls(hf: Path, raw) -> list[str]:
+    """校验 [server].ephemeral_urls（#435）：可选字符串列表，每项须为合法 https:// URL（拒绝凭据、query/fragment、控制字符、空白与逗号），去尾斜杠并保序去重。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ConfigError(f"{hf} 的 [server] ephemeral_urls 要写成 [\"https://...\"] 字符串列表，写的是 {raw!r}")
+    out: list[str] = []
+    for x in raw:
+        if not isinstance(x, str) or not x:
+            raise ConfigError(f"{hf} 的 [server] ephemeral_urls 每项都要是非空 https:// URL，写的是 {x!r}")
+        if any(ord(c) < 0x20 or ord(c) == 0x7f or c.isspace() for c in x) or "," in x:
+            raise ConfigError(f"{hf} 的 [server] ephemeral_urls 不能含空白、控制字符或逗号：{x!r}")
+        if not x.startswith("https://"):
+            raise ConfigError(f"{hf} 的 [server] ephemeral_urls 只接受 https:// 入口：{x!r}")
+        u = urlsplit(x)
+        hp = host_pair(u.netloc, 443)
+        if "?" in x or "#" in x or u.username is not None or u.password is not None or u.query or u.fragment or hp is None or not (1 <= hp[1] <= 65535):
+            raise ConfigError(f"{hf} 的 [server] ephemeral_urls 须为不含凭据与查询串的合法 https:// URL：{x!r}")
+        out.append(x.rstrip("/"))
+    return list(dict.fromkeys(out))
 
 
 def server() -> dict:
@@ -810,6 +833,7 @@ def server() -> dict:
     ca_cert：签这些证书的小 CA 的公钥证书（不是私钥），看板发客户端时随包附上（#167，dist.py），没写不附。没有这一段时与以前一样：只绑本机、明文、只认 127.0.0.1 与 localhost。
     写错抛 ConfigError：不认识的键（拼错的安全设置不能悄悄不生效）、证书只给了一半、内网入口绑到非本机地址却没配证书（口令不在内网上明文传）。
     min_client_commit：可选的最低客户端提交号（启动时再核对提交历史，#199）。
+    ephemeral_urls：可选的海外推模式边缘入口 https:// URL 列表（#435），经 GET /api/me 下发供 labmon url 自动拼接 Colab LABMON_URL。
     端口不在这里：只在命令行（--port、--public-port），由 labmon service 写进托管配置。入口设置在启动时读取，改了要重启服务；安装下载每次请求都读取 ca_cert。"""
     hf = hosts_file()
     d = (_read_toml(hf).get("server") or {}) if hf.exists() else {}
@@ -823,6 +847,7 @@ def server() -> dict:
     if minimum is not None and (not isinstance(minimum, str) or not COMMIT_RE.fullmatch(minimum)):
         raise ConfigError(f"{hf} 的 [server] min_client_commit 要写完整的 40 位小写提交号")
     out["min_client_commit"] = minimum
+    out["ephemeral_urls"] = _check_ephemeral_urls(hf, d.get("ephemeral_urls"))
     for k in ("tls_cert", "tls_key", "ca_cert"):
         if d.get(k):
             out[k] = _expand(str(d[k]), hf.parent)

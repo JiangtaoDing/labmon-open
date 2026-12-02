@@ -459,6 +459,7 @@ class Server(ThreadingHTTPServer):
         conf = conf or {}
         self.board = self
         self.min_client_commit = conf.get("min_client_commit")
+        self.ephemeral_urls = list(conf.get("ephemeral_urls") or [])
         self.secure = tls_wrap(self, conf.get("tls_cert"), conf.get("tls_key"))    # 有 TLS：会话 Cookie 加 Secure，Host 不带端口的按 443
         self.dport = 443 if self.secure else 80
         port, bind = self.server_address[1], conf.get("lan_bind") or "127.0.0.1"
@@ -1046,6 +1047,7 @@ class Handler(BaseHTTPRequestHandler):
             self._client_tokens(out["tokens"])
             out["push"] = S.push_view(who.name, admin=out["admin"])
         out["colab"] = EP.get_colab(who.name)          # 个人 Colab 额度状态（#281，仅本人可见）
+        out["ephemeral_urls"] = list(self.board.ephemeral_urls)   # 可选海外推模式边缘入口（#435，不含凭据）
         return out
 
     def _page(self, html: str | bytes, who: U.Ident):

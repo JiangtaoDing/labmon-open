@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -22,11 +23,12 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS, board, register  # noqa: E402
+from fixtures import NO_HOSTS, board, make_token, register  # noqa: E402
 
 from labmon import __main__ as M  # noqa: E402
 from labmon import backup  # noqa: E402
 from labmon import client  # noqa: E402
+from labmon import config  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import waits as W  # noqa: E402
 from labmon.state import save_json  # noqa: E402
@@ -285,6 +287,7 @@ class CallTest(_Base):
         (self.d / "admin.token").write_text("adm\n")
         self.assertEqual((client.token(), client.token(admin=True)), ("proj", "adm"))
         self.assertEqual(client.urls("p1"), ["http://127.0.0.1:1/p/p1/"])
+        self.assertEqual(client.urls(), ["http://127.0.0.1:1/"])
 
 
 class SessionIdTest(unittest.TestCase):
@@ -552,6 +555,193 @@ class BoardTest(_Base):
             self.assertEqual(M.cmd_wait(str(self.cfg)), 1)
         self.assertNotIn("server_back", out.getvalue())
         self.assertIn("[a] 一", out.getvalue())
+
+
+class EphemeralUrlsTest(unittest.TestCase):
+    """#435：[server].ephemeral_urls 校验、GET /api/me 下发与 labmon url 自动拼接展示及离线降级。"""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="labmon_ephemeral_urls_"))
+        self.old = dict(os.environ)
+        os.environ["LABMON_STATE"] = str(self.d / "state")
+        os.environ["LABMON_HOSTS"] = str(self.d / "hosts.toml")
+        os.environ["LABMON_CLIENT"] = str(self.d / "client.toml")
+        os.environ.pop("LABMON_TOKEN", None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.old)
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def _write_hosts(self, text: str):
+        (self.d / "hosts.toml").write_text(text, encoding="utf-8")
+
+    def _write_client(self, *urls: str):
+        (self.d / "client.toml").write_text("".join(f'[[servers]]\nurl = "{u}"\n' for u in urls), encoding="utf-8")
+
+    def test_config_server_ephemeral_urls(self):
+        # 1. 未写时默认空列表
+        self._write_hosts("[server]\n")
+        self.assertEqual(config.server()["ephemeral_urls"], [])
+
+        # 2. 合法 https:// URL：去尾斜杠、保留路径前缀、保序去重
+        self._write_hosts(
+            '[server]\n'
+            'ephemeral_urls = [\n'
+            '  "https://edge1.example.com/",\n'
+            '  "https://edge2.example.com/pfx///",\n'
+            '  "https://edge1.example.com",\n'
+            '  "https://203.0.113.9:8443/ep",\n'
+            ']\n'
+        )
+        self.assertEqual(
+            config.server()["ephemeral_urls"],
+            ["https://edge1.example.com", "https://edge2.example.com/pfx", "https://203.0.113.9:8443/ep"],
+        )
+
+        # 3. 各类非法输入均抛 ConfigError
+        bad_cases = [
+            'ephemeral_urls = "https://edge.example.com"\n',                 # 非列表
+            'ephemeral_urls = [123]\n',                                      # 非字符串元素
+            'ephemeral_urls = [""]\n',                                       # 空串
+            'ephemeral_urls = ["http://edge.example.com"]\n',                # 非 https
+            'ephemeral_urls = [" https://edge.example.com"]\n',              # 含空白
+            'ephemeral_urls = ["https://edge.example.com/a b"]\n',           # 含空格
+            'ephemeral_urls = ["https://edge.example.com\\n"]\n',            # 含控制字符
+            'ephemeral_urls = ["https://a.example.com,https://b.example.com"]\n',  # 含逗号
+            'ephemeral_urls = ["https://user:pass@edge.example.com"]\n',     # 含凭据
+            'ephemeral_urls = ["https://edge.example.com?a=1"]\n',           # 含 query
+            'ephemeral_urls = ["https://edge.example.com/pfx?"]\n',          # 含空 query 分隔符
+            'ephemeral_urls = ["https://edge.example.com#frag"]\n',          # 含 fragment
+            'ephemeral_urls = ["https://edge.example.com/pfx#"]\n',          # 含空 fragment 分隔符
+            'ephemeral_urls = ["https://edge.example.com:70000"]\n',         # 端口越界
+            'ephemeral_urls = ["https://"]\n',                               # 缺主机名
+        ]
+        for body in bad_cases:
+            with self.subTest(body=body.strip()):
+                self._write_hosts("[server]\n" + body)
+                with self.assertRaises(config.ConfigError):
+                    config.server()
+
+    def test_api_me_ephemeral_urls(self):
+        from labmon import serve as SV
+
+        self._write_hosts(
+            '[server]\n'
+            'ephemeral_urls = ["https://edge.example.com/", "https://edge2.example.com/pfx"]\n'
+        )
+        boss_tok = make_token("boss", role="admin", scopes=("read",))
+        amy_tok = make_token("amy", role="user", scopes=("read",))
+
+        def start_srv(conf):
+            srv = SV.Server(("127.0.0.1", 0), conf=conf)
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            return f"http://127.0.0.1:{srv.server_address[1]}"
+
+        with mock.patch.object(SV, "log", lambda msg: None):
+            # 配置了 ephemeral_urls：管理员与普通用户均可获取，未登录拒 401
+            base = start_srv(config.server())
+            self._write_client(base)
+            for tok in (boss_tok, amy_tok):
+                os.environ["LABMON_TOKEN"] = tok
+                me = client.call("GET", "/api/me", patience=0)
+                self.assertEqual(me["ephemeral_urls"], ["https://edge.example.com", "https://edge2.example.com/pfx"])
+            os.environ.pop("LABMON_TOKEN", None)
+            with self.assertRaises(client.Failed) as ctx:
+                client.call("GET", "/api/me", patience=0)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # 未配置 ephemeral_urls：返回 []
+            base_empty = start_srv({})
+            self._write_client(base_empty)
+            os.environ["LABMON_TOKEN"] = boss_tok
+            me_empty = client.call("GET", "/api/me", patience=0)
+            self.assertEqual(me_empty["ephemeral_urls"], [])
+
+    def test_labmon_url_ephemeral_and_json(self):
+        # 服务端下发 ephemeral_urls，客户端同时配了内网入口与公网入口：
+        # 边缘入口在前、原公网入口根地址在后，排除内网入口并去重
+        self._write_client(
+            "https://10.0.0.5:8443",
+            "https://dashboard-host.lab:8443",
+            "https://edge.example.com",
+            "https://tx.example/pfx",
+            "https://203.0.113.7/lab",
+        )
+        os.environ["LABMON_TOKEN"] = "tok"
+        fake_me = {"ephemeral_urls": ["https://edge.example.com/", "https://edge2.example.com"]}
+        with mock.patch.object(client, "call", return_value=fake_me):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(M.main(["url", "proj-a"]), 0)
+            lines = out.getvalue().strip().splitlines()
+            self.assertEqual(lines[0], "https://10.0.0.5:8443/p/proj-a/")
+            self.assertEqual(lines[3], "https://tx.example/pfx/p/proj-a/")
+            self.assertEqual(
+                lines[-1],
+                "推模式入口（Colab LABMON_URL）：https://edge.example.com,https://edge2.example.com,https://tx.example/pfx,https://203.0.113.7/lab",
+            )
+
+            # 省略 project 且使用 --json
+            out_j = io.StringIO()
+            with contextlib.redirect_stdout(out_j):
+                self.assertEqual(M.main(["url", "--json"]), 0)
+            data = json.loads(out_j.getvalue())
+            self.assertIsNone(data["project"])
+            self.assertEqual(data["urls"][0], "https://10.0.0.5:8443/")
+            self.assertEqual(data["ephemeral_urls"], ["https://edge.example.com", "https://edge2.example.com"])
+            self.assertEqual(
+                data["labmon_url"],
+                "https://edge.example.com,https://edge2.example.com,https://tx.example/pfx,https://203.0.113.7/lab",
+            )
+
+        # 服务端未配置 ephemeral_urls：文本不打印推模式行，--json 仍给出原公网入口
+        with mock.patch.object(client, "call", return_value={"ephemeral_urls": []}):
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                self.assertEqual(M.main(["url", "proj-a"]), 0)
+            self.assertNotIn("推模式入口", out2.getvalue())
+
+            out2_j = io.StringIO()
+            with contextlib.redirect_stdout(out2_j):
+                self.assertEqual(M.main(["url", "proj-a", "--json"]), 0)
+            data2 = json.loads(out2_j.getvalue())
+            self.assertEqual(data2["project"], "proj-a")
+            self.assertEqual(data2["ephemeral_urls"], [])
+            self.assertEqual(data2["labmon_url"], "https://edge.example.com,https://tx.example/pfx,https://203.0.113.7/lab")
+
+    def test_labmon_url_offline_degrade(self):
+        # 1. 连不上看板：静默降级、退出码 0、stderr 为空
+        self._write_client(f"http://127.0.0.1:{closed_port()}", "https://tx.example/pfx")
+        os.environ["LABMON_TOKEN"] = "tok"
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(client, "call", side_effect=client.Unreachable("连不上")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(M.main(["url", "p1"]), 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertIn("https://tx.example/pfx/p/p1/", out.getvalue())
+        self.assertNotIn("推模式入口", out.getvalue())
+
+        # 2. 令牌 401：同样静默降级
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(client, "call", side_effect=client.Failed(401, "未登录")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(M.main(["url", "p1", "--json"]), 0)
+        self.assertEqual(err.getvalue(), "")
+        data = json.loads(out.getvalue())
+        self.assertEqual(data["ephemeral_urls"], [])
+        self.assertEqual(data["labmon_url"], "https://tx.example/pfx")
+
+        # 3. 无令牌：不发请求直接离线返回
+        os.environ.pop("LABMON_TOKEN", None)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(client, "call", side_effect=AssertionError("无令牌不应发起网络请求")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(M.main(["url", "p1"]), 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertIn("https://tx.example/pfx/p/p1/", out.getvalue())
 
 
 if __name__ == "__main__":

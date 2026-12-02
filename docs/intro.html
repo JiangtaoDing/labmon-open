@@ -1477,8 +1477,9 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
         <li><b>心跳单向远程停机</b>：有项目写权限的用户在主机页或「我的 Colab」点击「停止实例」（<code>POST /api/ephemeral/&lt;host_id&gt;/stop</code>）后，看板标记 <code>want_stop</code> 并在下次心跳响应返回 <code>action: "stop"</code>，客户端向子进程发送 <code>SIGTERM</code>、等 <code>--grace</code> 回写 checkpoint、上报终态并自动尝试 <code>google.colab.runtime.unassign()</code> 释放实例止损。</li>
         <li><b>个人 CU 摘要同步、近期用量图表与右侧抽屉管理</b>：<code>labmon colab sync</code> 先剥离终端 ANSI 码并兼容多种速率写法，未解析到 <code>CU/hr</code> 时显式提示；开启个人摘要后，主节点管理员打开 <code>/</code> 首屏即现渲染带入 <code>my_colab</code>，点击总览摘要条「管理」直接滑出右侧抽屉（<code>#/colab</code>，窄屏底部升起，与「我的账号 → 我的 Colab」共用同一渲染与交互实现），无需跳离总览即可开关、改到期日、停机/清理并查看近 7/30 天每日卡时/估算 CU 柱状图与近期实例明细（复用 <code>GET /api/ephemeral/usage</code>，严格按登录用户有权查看的项目过滤，历史无速率行单列不瞎估）；单实例 <code>CU/hr</code> 速率在总览主表与已释放折叠行、主机详情页顶部信息栏、项目页临时主机条目及「我的 Colab」在线/已结束实例行统一展示。</li>
         <li><b>云盘隔离与防呆</b>：启动前强制校验 <code>--drive-root</code> 确为独立挂载点，防止未挂载时把 checkpoint 误写进会随回收清空的 <code>/content</code> 本地盘；<code>storage[]</code> 仅用 <code>os.statvfs</code> 读 4 项以内元数据，绝不写入实验室共享盘统计 <code>disk.py</code>。</li>
+        <li><b>海外边缘入口自动发现与主备拼接</b>：看板可在主机清单 <code>[server].ephemeral_urls</code> 配置仅放行推模式 3 条路径的海外 443 边缘入口（经 <code>GET /api/me</code> 下发给已登录客户端，不含凭据）；本机执行 <code>labmon url [项目 id]</code> 或 <code>labmon url --json</code> 自动按「边缘入口在前、原公网入口在后」拼接去重输出 Colab <code>LABMON_URL</code>（离线或未登录时静默降级保持可用）。</li>
       </ul>
-      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机213">api.md「推模式临时主机」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
+      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机213">api.md「推模式临时主机」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>
   </div>
 </section>

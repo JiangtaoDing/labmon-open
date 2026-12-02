@@ -41,7 +41,12 @@
 2. **禁止裸写未挂载路径**：使用 Drive 模式时，启动训练前由 `labmon_ephemeral.py --drive-root /content/drive/MyDrive/labmon` 自动校验挂载点确为非根独立文件系统，未挂载直接退出码 2 拒绝启动，防止 checkpoint 悄悄写进 `/content` 容器盘在回收后丢失。
 
 ### 步骤 5：启动训练（自动套 `labmon_ephemeral.py run --unassign` + 本地 `labmon wait`）
-1. 获取零依赖客户端 `labmon_ephemeral.py`（Python 3.8+ 纯标准库；若公网入口使用自签名 CA，加 `--ca <ca.pem>` 或设 `LABMON_CA`）：
+1. **自动获取含海外边缘入口的 `LABMON_URL`**：若看板 `[server]` 配置了海外推模式边缘入口（`ephemeral_urls`），先在本机跑 `labmon url <proj>`（或 `labmon url --json`）即可自动拿到按「边缘入口在前、原公网入口在后」拼接好的 `LABMON_URL`（无需手工记忆或口头核对）：
+   ```bash
+   labmon url proj-a             # 若服务端配了 ephemeral_urls，自动输出「推模式入口（Colab LABMON_URL）：...」
+   LABMON_URL=$(labmon url --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["labmon_url"])')
+   ```
+2. 获取零依赖客户端 `labmon_ephemeral.py`（Python 3.8+ 纯标准库；若公网入口使用自签名 CA，加 `--ca <ca.pem>` 或设 `LABMON_CA`）：
    - **常规（远端直连下载）**：在远端实例用 Python 标准库从看板拉取：
      ```bash
      python3 -c '
@@ -68,8 +73,8 @@
          f.write(r.read())
      '
      ```
-2. 按需把本次运行所需的最小代码包传到 `/content/work/src`（**不要把 git 仓库放进 Google Drive**），并把只读数据压缩包从 Drive 解压到热盘 `/content/work/data`。
-3. 统一用 `labmon_ephemeral.py run --unassign` 包装训练命令；若部署了海外边缘入口，可传多个 `--url`（或用逗号分隔 `--url` / `LABMON_URL`）开启主备自动回退：
+3. 按需把本次运行所需的最小代码包传到 `/content/work/src`（**不要把 git 仓库放进 Google Drive**），并把只读数据压缩包从 Drive 解压到热盘 `/content/work/data`。
+4. 统一用 `labmon_ephemeral.py run --unassign` 包装训练命令；若部署了海外边缘入口，直接将步骤 1 经 `labmon url` 获取的主备 `LABMON_URL` 传给 `--url`（或设为 `LABMON_URL` 环境变量）即可开启主备自动回退：
    ```bash
    python3 /content/labmon_ephemeral.py run \
      --url "https://edge.example.com/LABMON_PREFIX" \
@@ -90,8 +95,8 @@
    - 自动上报 `started_at`（看板显示 `已跑 Xh / 24h`）、`accel`（兼容 GPU / TPU / 纯 CPU）、`PROGRESS k/N` 进度与 `os.statvfs` 磁盘余量；
    - 收到 `SIGTERM` 透传子进程并等待 `--grace`（默认 15s）回写最后一次 checkpoint；
    - `--unassign` 在子进程结束并上报终态心跳后自动尝试 `google.colab.runtime.unassign()`，防止异常退出后实例空转烧 CU。
-4. 实例启动后，顺手在本机执行一次 `labmon colab sync` 刷新个人余额与单实例实时速率（本人仅 1 台在线且未显式传 `--cu-rate` 时，看板会自动将实测 `CU/hr` 回填到该实例）。
-5. 本地实验会话照常挂 `labmon wait --project proj-a --job exp1_s0` 等待完成或断连唤醒。
+5. 实例启动后，顺手在本机执行一次 `labmon colab sync` 刷新个人余额与单实例实时速率（本人仅 1 台在线且未显式传 `--cu-rate` 时，看板会自动将实测 `CU/hr` 回填到该实例）。
+6. 本地实验会话照常挂 `labmon wait --project proj-a --job exp1_s0` 等待完成或断连唤醒。
 
 ### 步骤 6：断连续跑、网页远程安全停机与强制 `colab stop` 收尾
 1. **断连 / 被回收后续跑**：超过 180s 无心跳看板自动标 `down`、把残留 `running` 结转 `failed` 并触发 `ephemeral_down:`（含 `artifact_dir`）唤醒 `labmon wait`。开新实例、挂载 Drive、核对 `<artifact_dir>/ckpt.pt` 完整性后，用相同 `--job` / `--artifact-dir` 和 `--resume` 续跑即可。

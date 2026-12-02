@@ -29,6 +29,7 @@ tls_key  = "tls/dashboard-host.key"
 ca_cert  = "tls/ca.crt"                   # 可选，随命令行安装脚本附上的 CA 公钥证书
 lan_hosts = ["dashboard-host.lab:8443", "192.0.2.2:8443"]   # 内网入口另认的 Host：浏览器地址栏里的主机与端口
 public_hosts = ["203.0.113.7"]            # 公网入口另认的 Host：nginx 用 proxy_set_header Host $host 传进来的（TX 的 IP 或域名）
+ephemeral_urls = ["https://edge.example.com"]               # 可选：海外推模式边缘入口列表（合法 https:// URL，去尾斜杠去重，#435），经 /api/me 下发供 labmon url 拼接 Colab LABMON_URL
 ```
 
 - 写错（不认识的键、证书只给了一半、`lan_bind` 不是 IPv4、绑到非本机地址却没证书）或证书读不了、端口占着：服务不起来，日志里一行原因（退出码 2），不退回明文、不只开一半。
@@ -160,7 +161,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/login {"name", "password"}` | 种会话 Cookie，`{"name", "msg"}` |
 | `POST /api/setup {"name", "code", "password"}` | 用设置码设口令并登录，同上 |
 | `POST /api/logout` | 删掉这个会话、清 Cookie |
-| `GET /api/me` | `{"name", "role", "role_name", "scopes", "via", "entry", "entry_name", "admin", "ops", "write", "account", "fleet_person"（本账号绑定的组内人员名，#211）, "commit"（在跑的代码是哪个提交，#164）, "started"（服务启动时刻）}`；普通用户另有 `own`（项目 id）、`hosts`（获准使用的主机 id）、`pools`（所属有主机共有池的入口列表，如 `["pool"]` 或 `["pool:a100"]`）与 `pool_member`（是否为算力池成员）；浏览器会话另有 `sessions`、`tokens`、`token_scopes`、`scope_info`、`push`（打码的推送摘要，含当前静音类别 `mute`、按角色过滤的可选类别元数据 `cats`、实验会话主动推送规则 `session` 与实时命中/节假日状态 `session_status`，#352、#370） |
+| `GET /api/me` | `{"name", "role", "role_name", "scopes", "via", "entry", "entry_name", "admin", "ops", "write", "account", "fleet_person"（本账号绑定的组内人员名，#211）, "commit"（在跑的代码是哪个提交，#164）, "started"（服务启动时刻）, "ephemeral_urls"（可选海外推模式边缘入口列表，未配置时为 `[]`，不含任何凭据，#435）}`；普通用户另有 `own`（项目 id）、`hosts`（获准使用的主机 id）、`pools`（所属有主机共有池的入口列表，如 `["pool"]` 或 `["pool:a100"]`）与 `pool_member`（是否为算力池成员）；浏览器会话另有 `sessions`、`tokens`、`token_scopes`、`scope_info`、`push`（打码的推送摘要，含当前静音类别 `mute`、按角色过滤的可选类别元数据 `cats`、实验会话主动推送规则 `session` 与实时命中/节假日状态 `session_status`，#352、#370） |
 | `POST /api/password {"old", "new"}` | 改口令：别的浏览器都要重新登录，这个不用；令牌不受影响 |
 | `POST /api/tokens/add {"name", "scopes": [...]}` | `{"token"（原文，只这一次）, "id", "name", "scopes", "until", "msg", "commit"}` |
 | `POST /api/revoke {"id"}` | 吊销自己的一个会话或令牌（`id` 是列表里给的前 12 位） |
@@ -275,7 +276,7 @@ key = "~/.config/labmon/tx-client.key"
 ```bash
 labmon login                 # 问名字与口令（不回显），建一个 project 令牌存进 client.toml 旁边的 client.token（600）
 labmon login --admin         # 另建 1 小时的 admin 令牌存进 admin.token（不覆盖 client.token）
-labmon url <项目 id>         # 看板上这个项目的链接（每个入口一行）
+labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；服务端配置了 ephemeral_urls 时自动拼接输出 Colab LABMON_URL（连不上静默降级离线可用，#435）
 ```
 
 - 用哪个令牌：环境变量 `LABMON_TOKEN` › 要管理员的命令（与 `labmon project push --admin`）先用 `admin.token` › `client.token`。令牌只放在 `Authorization` 头里。

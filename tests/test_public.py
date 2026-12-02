@@ -68,7 +68,7 @@ class _Env(unittest.TestCase):
 
 class ServerConfTest(_Env):
     def test_defaults_without_section(self):
-        self.assertEqual(K.server(), {"lan_bind": "127.0.0.1", "tls_cert": None, "tls_key": None, "ca_cert": None, "min_client_commit": None, "lan_hosts": [], "public_hosts": []})
+        self.assertEqual(K.server(), {"lan_bind": "127.0.0.1", "tls_cert": None, "tls_key": None, "ca_cert": None, "min_client_commit": None, "ephemeral_urls": [], "lan_hosts": [], "public_hosts": []})
 
     def test_reads_and_expands(self):
         self.hosts('[server]\nlan_bind = "0.0.0.0"\ntls_cert = "tls/dashboard-host.crt"\ntls_key = "~/k.pem"\n'

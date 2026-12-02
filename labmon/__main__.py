@@ -5,7 +5,7 @@
 连不上看板服务退出码 2，看板拒绝（没登录、令牌没这个权限、配置不对）退出码 3。
 
     labmon login [--name 名字] [--admin]                   输口令换一个令牌存进 client.token（--admin：1 小时的 admin 令牌，存 admin.token）
-    labmon url <项目 id>                                    看板上这个项目的链接（每个入口一行）
+    labmon url [项目 id] [--json]                           看板链接（每个入口一行；服务端配置了推模式边缘入口时自动输出 Colab LABMON_URL）
     labmon report "现象" --evidence "证据" [--kind bug|friction|idea] [--project ID] [--host ID] [--at 时刻]  把 labmon 问题报给看板；管理员可用 triage 标定处置回执
     labmon notify send "消息" [--project ID] [--title 标题] [-c monitor.toml]      实验会话主动向用户发手机推送（受白名单、时段、中国节假日与限流约束）
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
@@ -1216,14 +1216,22 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["skill"]:
         return cmd_skill(argv[1:])
     if argv[:1] == ["url"]:
-        if len(argv) != 2:
-            print("用法：labmon url <项目 id>", file=sys.stderr)
-            return 2
+        up = argparse.ArgumentParser(prog="labmon url", description="看板入口链接（服务端配置了推模式边缘入口时一并输出 Colab LABMON_URL）")
+        up.add_argument("project", nargs="?", help="项目 id（省略时输出看板根地址）")
+        up.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 输出 urls、ephemeral_urls 与 labmon_url")
+        ua = up.parse_args(argv[1:])
         try:
-            print("\n".join(client.urls(argv[1])))
+            info = client.url_info(ua.project)
         except ConfigError as e:
             print(f"[labmon] {e}", file=sys.stderr)
             return 3
+        if ua.as_json:
+            print(json.dumps(info, ensure_ascii=False, indent=1))
+        else:
+            for u in info["urls"]:
+                print(u)
+            if info["ephemeral_urls"]:
+                print(f"推模式入口（Colab LABMON_URL）：{info['labmon_url']}")
         return 0
     ap = argparse.ArgumentParser(prog="labmon", description="本机各项目在实验室 GPU 服务器上跑实验的统一工具（看板、worker、组内服务器）", epilog=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)

@@ -28,7 +28,7 @@
 | 19 | 看板服务的计划维护 | `maint.until`、`maint.start`、`maint.stop`（`overview/maint.json`）；读它的：`serve.health`、`hostcheck.loop`（`tick`）、`hostcheck.view` |
 | 20 | 服务租约（这台是主还是备用；备用时不做的主动动作都先过它） | `lease.remote_sh`（`overview.fetch`、`overview.lease_part`）、`lease.decide`、`lease.tick`、`lease.release`、`lease.take`、`lease.set_marker`；门 `lease.primary`（`fleet.tick`、`labmon fleet probe`）、`lease.need`（`collect.collect`、`labmon collect`、`workerctl.run_out`、`CHANGE`、`override_each`、`borrow.begin`）；看板的写请求 `serve.Handler._standby`、`lease.flag`（`/healthz`）；页面与快照的 `lease.view`、那句话 `lease.text`（`standbyBar`、overview_js/app.js）；备用时照收的写请求 `serve.standby_ok`、发页面时现填 `serve.live_snapshot` |
 | 21 | 冷备与恢复 | `backup.make`、`backup.make_bytes`、`backup.pull`、`backup.schedule`、`backup.restore`（`labmon backup`、`labmon server restore`、`config.keep_section`、`backup.MINE`） |
-| 22 | 看板服务的两个入口绑哪、内网入口的 TLS、各认哪些 `Host`；`Host` 写法的解析 | `config.server`；`config.host_pair`；本机命令行与部署脚本怎么连内网入口`config.lan_url`（`config.pinned`、`ca`）；`serve.allowed_hosts`、`serve.host_ok`、`serve.tls_wrap`（`Handler.setup`） |
+| 22 | 看板服务的两个入口绑哪、内网入口的 TLS、各认哪些 `Host`、`Host` 写法的解析与可选推模式边缘入口 | `config.server`（含 `ephemeral_urls`）；`config.host_pair`；本机命令行与部署脚本怎么连内网入口`config.lan_url`（`config.pinned`、`ca`）；`serve.allowed_hosts`、`serve.host_ok`、`serve.tls_wrap`（`Handler.setup`） |
 | 23 | 探活；TX 上探它、异常 15 分钟推、恢复再推的看门狗 | `serve.health`；`tools/tx/labmon-watch.py`（`judge`、`step`、`commit`） |
 | 24 | 服务端写的跳转与链接回看板根的相对地址 | `serve.root_rel`（`serve.login_url`） |
 | 25 | PID 文件；状态目录的 `current`；别的主机放的这台不动 | worker 的 `read_pid`、`read_current`、`drop_current`、`run_elsewhere`（`requests`、`Worker.pool_todo` 调）；探针另读一份 `current`（probe.py） |
@@ -96,7 +96,7 @@
 | 87 | 运行中的那一格与交回算力池车道上的任务实际在哪台跑 | `probe.py` 的 `current.host`、`collect._lane`；`collect._attempts`；`waits.job_state`；页面上 `rowJobs`、`awayText`、`jobLane`（page.html） |
 | 88 | 给 labmon wait 的全局消息 | 全局快照的 `wake`（`borrow.check`、`renew.wakes`、`overview._voided`、`overview._cycle_wakes`、`records.told`、`overview.collect`），`waits.wait_check` 合并（`waits._wakes`、`waits._lane_cycle_alerts`、唯一死锁去重键 `worker.pure.cycle_wake_key`、`labmon check`、`waits.check_told`、`api.check`） |
 | 89 | 看板侧按名字认一个任务此刻的状态与结果；任务名 `项目/任务` 的写法 | `waits.job_state`、`waits.JobWatch`（`JOB_CONFIRM`、`state`、`restore`）；名字 `worker.pure.job_key`（`waits.job_key` 与 worker `dep_keys` 共用）；按 id 找项目的配置与输出目录 `projects.load_cfg`、`projects.out_dir`（`labmon project archive`） |
-| 90 | 看板接口的客户端；连看板一律直连、不走环境变量与系统设置里的代理 | `client.call`（`servers`、`token`）、一条命令的回话打出与退出码 `client.run`；连不上时证书校验没过的那句 `client.ca_hint`；`client.login`、`client.urls`；直连的 opener `client.opener` |
+| 90 | 看板接口的客户端；连看板一律直连、不走环境变量与系统设置里的代理 | `client.call`（`servers`、`token`）、一条命令的回话打出与退出码 `client.run`；连不上时证书校验没过的那句 `client.ca_hint`；`client.login`、`client.urls`、`client.url_info`；直连的 opener `client.opener` |
 | 91 | 命令行的命令在看板那边的做法 | `api.host`、`api.borrow`、`api.override`（`OVR`）、`api.worker`、`api.project_init`、`api.check`、`api.hosts`（`GET /api/hosts`）；实验会话的只读命令 `api.status`、`api.disk`、`api.records`（`GET /api/project/<id>/status|disk|records`，回 `{rc, out, err, data}`，`--json` 打 `data`：`client.run` 的 `as_json`；借来的主机那一句 `api.borrow_text` |
 | 92 | `labmon wait` 的长轮询 | `waits.wait`（`POST /api/wait`）；命令行一轮 `__main__.cmd_wait` |
 | 93 | 项目最后一次有 wait 来等的时刻；会话的 wait 断了；一个项目只让一个会话等与会话标识 | `waits.state_file`、`waits.gone_since`、`waits._claim`、`waits.dup_refused`；告警 `collect._wait_gone`（`wait_gone:`、`wait_dup:`）；客户端 `client.session_id` |

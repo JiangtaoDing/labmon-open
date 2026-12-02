@@ -287,7 +287,7 @@ worker 在共享盘上本机状态目录 `hosts/<主机>/press.jsonl` 每 5 分�
 
 项目看板不再写 `out_dir/.labmon/durations.jsonl`（11-07 起）：失败的尝试取工作台的用量记录，已落盘的旧文件不再读，可以删。
 
-自用的远端 SSH 主机 `[[hosts]]` 可用 `users = ["账号名"]` 保存普通用户的主机授权；缺省为空。`[server].ca_cert` 可选，指向随命令行安装脚本附带的 CA 公钥证书。
+自用的远端 SSH 主机 `[[hosts]]` 可用 `users = ["账号名"]` 保存普通用户的主机授权；缺省为空。`[server].ca_cert` 可选，指向随命令行安装脚本附带的 CA 公钥证书；`[server].ephemeral_urls` 可选（合法 `https://` URL 字符串列表，去尾斜杠、去重、拒绝控制字符/空白/逗号与凭据，#435），经 `GET /api/me` 下发给已登录客户端供 `labmon url` 自动拼接 Colab `LABMON_URL`。
 `[[hosts]]` 还支持主机分类与独立主机隔离字段（#114，全部可选且向后兼容）：
 - `platform_kind`：`scm`（SCM 平台）/ `other`（外平台租用，只做租期提醒、不做平台操作与预备续租）/ `none`（自有机器）；缺省按已有 `platform*` / `lease_*` 推断。
 - `share`：`pool`（可入算力池）/ `borrow`（仅手动借用）/ `private`（仅自用）；SCM 共享集群主机缺省 `pool`，独立机与非 SCM 主机强制缺省 `private`。
