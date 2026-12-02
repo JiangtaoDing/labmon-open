@@ -50,7 +50,7 @@ IDLE_GRACE_S = 5 * 60         # 保活与任务都不在要连续这么久才报
 # user 要用户处理（只有用户能做，或机器出了要人看的事）；agent 只给实验会话（会话自己能处理）；both 两边都要（page 给用户写人话，msg 给会话写操作）
 AUDIENCE = ("user", "agent", "both")
 POOL_WAIT = "在算力池里等着放到某台"   # 池车道的等待原因（#24；放到哪台由看板定，C 之后会写具体原因）
-REG_KEEP_S = 24 * 3600        # 登记没了（worker rm、快照里这轮没有）的车道再按上次见到的主机留这么久（有在跑任务的防闪丢，monitor.toml 写的到期回原主机；跑完的已摘登记立即收起，#164）
+REG_KEEP_S = 24 * 3600        # 登记没了（worker rm、快照里这轮没有）的车道再按上次见到的主机留这么久（有活跃队列进程或在跑任务的防闪丢，monitor.toml 写的到期回原主机；无活跃进程与在跑任务的已摘登记立即收起并淘汰，#164、#431、#463）
 
 
 # ---------------- 探针 ----------------
@@ -121,7 +121,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float) -> tuple[list[
                 lid += "@" + hashlib.sha1(os.path.normpath(m["root"]).encode()).hexdigest()[:6]
             ids.add(lid)
             new[k] = m = dict(m, id=lid)
-        # reg：只在登记里有的车道，收起由 _quiet 判；reg_live：这一轮登记还在（登记没了、已 worker rm 为 False，跑完立即收起，#164；
+        # reg：只在登记里有的车道，收起由 _quiet 判；reg_live：这一轮登记还在（登记没了、已 worker rm 为 False，无活跃进程与在跑任务时立即收起并淘汰，#164、#431、#463；
         # 全局快照缺 regs 或该主机没读到时不误标为已摘）；reg_sleeping：worker 已将该登记转休眠
         live = k in found or regs is None or m["host"] in unread
         out.append({"id": m["id"], "host": m["host"], "root": m["root"], "jobs": m["jobs"], "reg": True, "reg_t": m.get("reg_t"), "reg_live": live,
@@ -330,13 +330,14 @@ def _sleeping_of(q: dict, raw: dict | None, pool: dict | None = None) -> bool:
 
 
 def _quiet(q: dict, raw: dict | None, returned: bool, t: float, pool: dict | None = None) -> bool:
-    """不是 monitor.toml 写明的车道（只在登记里有的、通配符自动发现的）收不收起（#117、#164、#431）：
+    """不是 monitor.toml 写明的车道（只在登记里有的、通配符自动发现的）收不收起（#117、#164、#431、#463）：
     - 这一轮没有这条清单的数据（刚登记、探针还没读到）：不收；
     - 探针已确认休眠短路（raw.sleeping）或已归还且确认全跑完短路（readonly_done）：立即收起；
     - 队列进程还在跑（已归还无代读除外）：不收；
-    - 清单里还有在跑或排队的任务（现场读到的待办优先于任何旧休眠标记）：不收；
+    - 清单里还有在跑的任务：不收；
+    - 已摘登记（worker rm，reg_live 为 False）且无锁、无在跑任务（即便磁盘残留废弃清单仍有 queued/failed 行或目录已删导致 jobs_err）：立即收起；
+    - 清单里还有排队的任务（现场读到的待办优先于任何旧休眠标记）：不收；
     - 其余情况下若已休眠（含算力池休眠）：立即收起；
-    - 已摘登记（worker rm，reg_live 为 False）且无锁、无未完成任务（含目录已删导致的 jobs_err）：立即收起；
     - 探针正文读取失败（jobs_err）：对在管清单与自动发现队列不误判为空清单或已跑完而收起；
     - 0 个任务的空清单：不出车道，立即收起；
     - 已归还主机上没有未完成也没有失败任务：立即收起；
@@ -348,11 +349,13 @@ def _quiet(q: dict, raw: dict | None, returned: bool, t: float, pool: dict | Non
     if raw.get("lock_alive") and not (returned and not q.get("read_via")):
         return False
     jobs = QUEUE_PARSERS[q["type"]](raw, t)[1]
-    if any(j["status"] in ("running", "queued") for j in jobs):
+    if any(j["status"] == "running" for j in jobs):
+        return False
+    if q.get("reg") and not q.get("reg_live", True):
+        return True
+    if any(j["status"] == "queued" for j in jobs):
         return False
     if _sleeping_of(q, raw, pool):
-        return True
-    if q.get("reg") and not q.get("reg_live", True):
         return True
     if raw.get("jobs_err"):
         return False

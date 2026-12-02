@@ -868,10 +868,19 @@ class RegLanesTest(Base):
         # 1) _quiet 边界矩阵
         self.assertTrue(C._quiet(dict(q_base, reg=True, reg_live=False), {"jobs": [], "jobs_err": True, "lock_alive": False}, False, now))
         self.assertFalse(C._quiet(dict(q_base, reg=True, reg_live=False), {"jobs": [], "jobs_err": True, "lock_alive": True}, False, now))
+        # #463：已摘登记且无锁无在跑时，即便磁盘残留 queued / failed 行也立即收起；但仍有 running 任务时不收起
+        self.assertTrue(C._quiet(dict(q_base, reg=True, reg_live=False),
+                                 {"jobs": [{"name": "j1", "cmd": "echo 1"}, {"name": "j2", "cmd": "echo 2"}],
+                                  "marks": {"j2.failed": now - 60}, "log_tail": [], "lock_alive": False, "current": []}, False, now))
         self.assertFalse(C._quiet(dict(q_base, reg=True, reg_live=False),
+                                  {"jobs": [{"name": "j1", "cmd": "echo 1"}], "marks": {}, "log_tail": [],
+                                   "lock_alive": False, "current": [{"name": "j1", "alive": True, "t0": now - 30}]}, False, now))
+        self.assertFalse(C._quiet(dict(q_base, reg=True, reg_live=True),
                                   {"jobs": [{"name": "j1", "cmd": "echo 1"}], "marks": {}, "log_tail": [], "lock_alive": False, "current": []}, False, now))
         self.assertFalse(C._quiet(dict(q_base, reg=True, reg_live=True), {"jobs": [], "jobs_err": True, "lock_alive": False}, False, now))
         self.assertFalse(C._quiet(dict(q_base, reg=False), {"jobs": [], "jobs_err": True, "lock_alive": False}, False, now))
+        self.assertFalse(C._quiet(dict(q_base, reg=False),
+                                  {"jobs": [{"name": "j1", "cmd": "echo 1"}], "marks": {}, "log_tail": [], "lock_alive": False, "current": []}, False, now))
 
         # 2) 端到端：登记临时队列 → 移除登记并删目录 → 立即收起且淘汰 reg_lanes.json，下一轮退出 queues 与 explicit_jobs
         tmp_root = self.done_list("tmpq", 10, jobs=1, done=True)
@@ -903,6 +912,70 @@ class RegLanesTest(Base):
         spec_next = C.probe_spec(cfg_next, cfg_next["hosts"][0])
         self.assertEqual(spec_next["queues"], [])
         self.assertNotIn(q_key, spec_next["explicit_jobs"])
+
+    def test_removed_reg_with_queued_and_failed_quiet_and_pruned(self):
+        """#463：已 worker rm 撤除的废弃清单（磁盘仍有未跑完 queued / failed 行且无活跃进程）应立即收起并淘汰 reg_lanes.json，
+        项目进入 no_work 不再误报 lock_dead / gpu_idle / wait_gone；同时守住已归还保留 returned_unfinished 与未读主机不误收起边界。"""
+        from labmon import deploy as DP
+        from labmon import waits as WT
+        from labmon.state import load_json, save_json, state_dir
+
+        now = time.time()
+        # 构造一条包含 1 个 failed + 1 个 queued 且曾启动过队列锁（lock 指向已退出进程）的废弃清单
+        abandoned = self.done_list("abandoned", 120, jobs=2, done=False)
+        (abandoned / "state" / "j0.failed").write_text("")
+        (abandoned / "state" / "lock").write_text("999999\n")
+        q_key = C.list_path(str(abandoned), "jobs/abandoned.txt")
+        self.regs(("here", "active", [("p1", str(abandoned), "jobs/abandoned.txt")]))
+        cfg = self.cfg()
+        sd = PJ.out_dir("p1") / ".labmon"
+
+        # 准备已超期的 wait_state，使有未完成任务时会触发 wait_gone
+        prev_started = DP.RUNNING.get("started")
+        DP.RUNNING["started"] = round(now) - 86400
+        try:
+            WT.state_file(PJ.out_dir("p1")).parent.mkdir(parents=True, exist_ok=True)
+            WT.state_file(PJ.out_dir("p1")).write_text(json.dumps({"wait_t": now - WT.WAIT_GONE_S - 120, "t": now - WT.WAIT_GONE_S - 120}))
+
+            # 1) 登记仍在时：正常显示车道、存在未完成任务，报 lock_dead 与 wait_gone
+            snap1 = C.collect(cfg)
+            self.assertEqual([ln["id"] for ln in snap1["lanes"]], ["abandoned/jobs/abandoned.txt"])
+            self.assertIsNone(snap1["no_work_since"])
+            self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
+            self.assertTrue(any(a["key"].startswith("wait_gone:") for a in snap1["alerts"]))
+
+            # 2) 主机本轮未读到（queues=None / unread）或全局快照缺 regs：reg_live 保持 True，绝不误收起
+            save_json(state_dir() / "snapshot.json", {"regs": [{"host": "here", "state": "active", "stale": True, "t": 0, "queues": None}]})
+            snap_unread = C.collect(cfg)
+            self.assertEqual([ln["id"] for ln in snap_unread["lanes"]], ["abandoned/jobs/abandoned.txt"])
+            self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
+
+            # 3) 模拟 labmon worker rm（here 的 queues 为空），磁盘废弃清单文件仍留着 queued / failed 行：
+            #    立即收起并从 reg_lanes.json 淘汰，项目进入 no_work，不再报 lock_dead / gpu_idle / wait_gone
+            save_json(state_dir() / "snapshot.json", {"regs": [{"host": "here", "state": "active", "stale": False, "t": 0, "queues": []}]})
+            snap2 = C.collect(cfg)
+            self.assertEqual(snap2["lanes"], [])
+            self.assertIsNotNone(snap2["no_work_since"])
+            self.assertNotIn(q_key, load_json(sd / "reg_lanes.json", {}))
+            alert_kinds = {a["key"].split(":")[0] for a in snap2["alerts"]}
+            self.assertFalse(alert_kinds & {"lock_dead", "gpu_idle", "wait_gone"})
+
+            # 4) 边界：已归还主机上登记记录仍在（state == "returned"，reg_live == True）且有未完成任务：仍保留展示并照常报 returned_unfinished
+            (self.d / "hosts.toml").write_text(
+                f'[[hosts]]\nid = "here"\ndata_root = "{self.d / "data"}"\nshared = ["{self.d}"]\n\n'
+                f'[[hosts]]\nid = "gone"\nssh = "nobody@invalid.example"\nreturned = "2026-11-04 18:40"\nshared = ["{self.d}"]\n'
+            )
+            ret_root = self.done_list("retq", 0, jobs=1, done=False)
+            save_json(state_dir() / "snapshot.json", {"regs": [
+                {"host": "here", "state": "active", "stale": False, "t": 0, "queues": []},
+                {"host": "gone", "state": "returned", "stale": False, "t": 0,
+                 "queues": [{"root": str(ret_root), "jobs": "jobs/retq.txt", "project": "p1", "added": "2026-11-01 10:00"}]},
+            ]})
+            snap_ret = C.collect(self.cfg())
+            self.assertEqual([ln["id"] for ln in snap_ret["lanes"]], ["retq/jobs/retq.txt"])
+            self.assertTrue(any(a["key"].startswith("returned_unfinished:retq/jobs/retq.txt:gone:") for a in snap_ret["alerts"]))
+        finally:
+            DP.RUNNING["started"] = prev_started
 
     def test_prune_out_of_scope_hosts_drops_orphan_lanes(self):
         """#431：_prune_out_of_scope_hosts 删除范围外无活跃任务主机时，同步过滤 snap['lanes'] 消除孤儿车道。"""
