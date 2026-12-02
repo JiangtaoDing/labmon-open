@@ -29,8 +29,27 @@ const frameEl = id => [...document.querySelectorAll("#frames iframe")].find(f =>
 const frameWin = () => { try { return FRAME ? frameEl(FRAME)?.contentWindow || null : null; } catch (e) { return null; } };
 const frameState = () => { try { return frameWin()?.embedState?.() || null; } catch (e) { return null; } };
 // 项目页数据变了（它每 15 秒取一次）：顶栏上的更新时间、连不上的提示跟着它
-function frameChanged() { if (FRAME) document.getElementById("top").innerHTML = topbar(route()); }
-let LAST = "", PENDING = false;
+let LAST = "", SIDE_LAST = "", TAB_LAST = "", TOP_LAST = "", PENDING = false;
+function syncTopHeight() {
+  const el = document.getElementById("top");
+  if (el) document.documentElement.style.setProperty("--toph", el.offsetHeight + "px");     // 记录页的日期标题吸在顶栏下面
+}
+function setTop(html) {
+  if (html === TOP_LAST) return false;
+  document.getElementById("top").innerHTML = TOP_LAST = html;
+  syncTopHeight();
+  return true;
+}
+function frameChanged() { if (FRAME) setTop(topbar(route())); }
+function syncFrameActive(activeFrame) {
+  const frames = document.getElementById("frames");
+  if (!frames) return;
+  for (const x of frames.children) {
+    const vis = x === activeFrame;
+    x.hidden = !vis;
+    try { x.contentWindow?.setActive?.(vis); } catch (e) {}
+  }
+}
 const selecting = () => editing("main", "drw");          // 正在操作：输入框里，或正文、抽屉里选着文字（common.js）
 function render(how) {
   // how：true 是换了页（滚回顶上），"keep" 是只开关了抽屉，false 是定时刷新。
@@ -56,13 +75,17 @@ function render(how) {
   if (how === true && PROJ_POP) PROJ_POP = false;
   accLeave(r);
   standaloneLeave(r);
-  document.getElementById("side").innerHTML = side(r);
-  drawNav(r);
-  document.getElementById("top").innerHTML = topbar(r);
-  tipCheck();                                           // 侧边栏、顶栏每次都重画：悬停着的元素没了就收起提示
+  const nm = navModel(r);
+  const sideHtml = side(r, nm);
+  const sideChanged = sideHtml !== SIDE_LAST;
+  if (sideChanged) document.getElementById("side").innerHTML = SIDE_LAST = sideHtml;
+  drawNav(r, nm);
+  const topChanged = setTop(topbar(r));
+  if (sideChanged || topChanged) tipCheck();            // 侧边栏、顶栏实际重画后：悬停着的元素没了就收起提示
   document.title = (r.kind === "home" ? "调度总览" : document.querySelector(".bar-top h1")?.textContent) + " · labmon";
-  setIcon(allAlerts().length + fleetAlerts().length + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
+  setIcon(nm.alN + nm.flN + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
   if (r.kind === "p" && !visibleProject(r.id) && !(D.archived || []).some(p => p.id === r.id)) {
+    syncFrameActive(null);
     view.hidden = false; frames.hidden = true; FRAME = null;
     view.innerHTML = LAST = '<div class="card empty">看板上没有这个项目，或你的账号无权查看。</div>';
     return drawer(r);
@@ -75,12 +98,13 @@ function render(how) {
       frames.append(f);
     }
     const back = f.hidden || frames.hidden;
-    for (const x of frames.children) x.hidden = x !== f;
     view.hidden = true; frames.hidden = false; FRAME = r.id; LAST = "";
+    syncFrameActive(f);
     if (back) try { f.contentWindow?.drawTimeline?.(); } catch (e) {}       // 隐藏期间它的时间线没画
     drawer(r);
     return fitPops();                                   // 项目页的「管理」抽屉里也有弹窗（#143：以前这条路不量，靠右的伸出屏幕）
   }
+  syncFrameActive(null);
   FRAME = null; view.hidden = false; frames.hidden = true; TLH = null;
   const html = standbyBar() + lanBar() + (r.kind === "home" ? sessionBar() : "") + (r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "fleet" ? fleetPage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab)}</div>` : home());
@@ -91,21 +115,21 @@ function render(how) {
   }
   drawer(r);
   if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); if (el?.type === "search") el.selectionStart = el.selectionEnd = el.value.length; FFOCUS = null; }
-  document.documentElement.style.setProperty("--toph", document.getElementById("top").offsetHeight + "px");     // 记录页的日期标题吸在顶栏下面
   if (FSCROLL) { const el = document.getElementById(FSCROLL); FSCROLL = null; el?.scrollIntoView({block: "nearest"}); }      // 不用平滑滚动：预览回来再重画会把它打断
   tipCheck();
   fitPops();
   drawTimeline();
 }
 // 窄屏的底栏、多项目浮层与「更多」面板：开关面板只重画这三处
-function drawNav(r = route()) {
+function drawNav(r = route(), nm = navModel(r)) {
   const m = document.getElementById("more"), open = MORE && !m.hidden;
-  document.getElementById("tabbar").innerHTML = tabbar(r);
+  const tabHtml = tabbar(r, nm);
+  if (tabHtml !== TAB_LAST) document.getElementById("tabbar").innerHTML = TAB_LAST = tabHtml;
   const pp = document.getElementById("projpop");
   if (pp) { const ph = projPop(r); pp.hidden = !ph; pp.innerHTML = ph; }
   m.hidden = !MORE;
   document.body.classList.toggle("more-open", MORE);
-  if (MORE) { document.getElementById("morep").innerHTML = morePanel(r); if (!open) document.getElementById("morep").focus({preventScroll: true}); }
+  if (MORE) { document.getElementById("morep").innerHTML = morePanel(r, nm); if (!open) document.getElementById("morep").focus({preventScroll: true}); }
 }
 // 抽屉只有一个，开关时加减 class 做滑入滑出；内容按 key 重画，同一个抽屉重画时保留它的滚动位置
 function renewLeave() { RPICK = null; if (FCAP?.pop === "renew") FCAP = null; }     // 离开续租抽屉：勾选与抽屉里取的验证码一起作废，在途的回执经 startOp 的实例比较丢掉
@@ -251,6 +275,7 @@ tipBind({
 });
 document.addEventListener("toggle", e => {
   if (e.target.matches?.("details.agal")) ST.set("agal", e.target.open);        // 主机页「给实验会话的提示」的开合（common.js 的 alertBox）
+  if (e.target.matches?.("details[data-aorec]")) { if (AO_REC_OPEN !== e.target.open) { AO_REC_OPEN = e.target.open; render(false); } }
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
   if (e.target.matches?.("details[data-extadv]") && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
   if (e.target.matches?.("details.fold")) {
@@ -561,19 +586,27 @@ async function poll() {
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
 async function collectNow(fresh = false) {
   if (!canWrite()) {
-    if (canWrite(FRAME)) await frameWin()?.collectNow?.();
+    if (canWrite(FRAME)) frameWin()?.collectNow?.();
     if (fresh) await poll();
     return;
   }
   BUSY = true; render(false);
-  try {                                                   // 在项目页上：项目那边也采一次
+  // 在项目页上：工作台与项目各自完成后立即更新，不互相死等（#519）
+  try { frameWin()?.collectNow?.(); } catch (e) {}
+  try {
     const wait = () => { OFFLINE = netText("poll"); render(false); };           // 立即采集做两遍也没事：连不上自动重试，等的时候顶栏说一句
-    const [r] = await Promise.all([postJSON(fresh ? "collect?fresh=1" : "collect", {}, {retry: true, onWait: wait}), frameWin()?.collectNow?.()]);
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    D = await r.json(); OFFLINE = null; etagClear("overview.json");
-    syncColabFromSnap();
-    syncAvatarFromSnap();
-  } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
+    const r = await postJSON(fresh ? "collect?fresh=1" : "collect", {}, {retry: true, timeoutMs: 50000, onWait: wait});
+    if (r.status === 504) {
+      const j = await r.json().catch(() => ({}));
+      OFFLINE = j.error || "后台仍在采集，页面将自动刷新";
+    } else if (!r.ok) {
+      throw new Error("HTTP " + r.status);
+    } else {
+      D = await r.json(); OFFLINE = null; etagClear("overview.json");
+      syncColabFromSnap();
+      syncAvatarFromSnap();
+    }
+  } catch (e) { OFFLINE = e?.timeout ? e.message : "立即采集失败：" + (e.message || e); }
   BUSY = false; render(false);
 }
 if (history.state?.bg) BG = parsePage(history.state.bg);
@@ -582,7 +615,7 @@ if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
 if (LIVE) visPoll(poll, 15000);
 else setTimeout(() => location.reload(), 60000);
-let rzT; window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); clearTimeout(rzT); rzT = setTimeout(drawTimeline, 150); });
+let rzT; window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); syncTopHeight(); clearTimeout(rzT); rzT = setTimeout(drawTimeline, 150); });
 document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);

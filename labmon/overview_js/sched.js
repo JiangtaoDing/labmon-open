@@ -1501,12 +1501,17 @@ function recs(q) {
 }
 async function loadRecs(q) {
   RECS[q] = {...(RECS[q] || {}), busy: true};
+  let unchanged = false;
   try {
-    const r = await api("records.json?" + q, {cache: "no-store"}, {retry: true});
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    RECS[q] = {...await r.json(), gen: D.generated};
+    const res = await etagFetch("records.json?" + q, "recs:" + q, {retry: true});
+    if (res.notModified) {
+      unchanged = true;
+      RECS[q] = {...(RECS[q] || {}), gen: D.generated, busy: false, err: null};
+    } else {
+      RECS[q] = {...res.body, gen: D.generated};
+    }
   } catch (e) { RECS[q] = {rows: RECS[q].rows || [], err: "记录读不了：" + (e.message || e), gen: D.generated}; }
-  render(false);
+  if (!unchanged) render(false);
 }
 // 一段记录（总览的记录卡、主机页、服务器与人员的抽屉）：最近 n 条，末尾链到记录页的同一筛选
 function recSlice(f, n, empty = "还没有记录。") {
@@ -1516,7 +1521,8 @@ function recSlice(f, n, empty = "还没有记录。") {
   return (c.rows.length ? recList(c.rows, {showHost: !f.host}) : `<div class="empty">${esc(empty)}</div>`)
     + `<div class="sm" style="margin-top:6px"><a href="#/log${qs ? "?" + qs : ""}">全部记录 →</a>${c.err ? ` <span class="rn-err">${esc(c.err)}</span>` : ""}</div>`;
 }
-const recNote = (f, n) => { const r = recs(recQ(f, n)).rows; return r?.length ? tsHM(r[0].t) : r ? "无" : "…"; };
+// 折叠态仅读已有缓存不发请求（#519），展开后由 recSlice 按需拉取
+const recNote = (f, n) => { const r = RECS[recQ(f, n)]?.rows; return r?.length ? tsHM(r[0].t) : r ? "无" : ""; };
 // 一串记录（记录页、总览的记录卡、主机页、抽屉里的片段同用）。合成事：一次平台操作（开始到完成或停下；平台操作一次只做一个）
 // 连同期间与结束后 5 分钟里这几台的连接、平台类记录合成一条；挨着的同一类、同一台的合成一条（×N）。点 ×N 展开
 const RCAT = {link: "wifi", op: "cloud", config: "gear", lease: "hourglass", keepalive: "shield", disk: "db", sched: "zap", queue: "list", board: "dash"};

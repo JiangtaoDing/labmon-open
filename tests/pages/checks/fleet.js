@@ -68,6 +68,9 @@ module.exports = function register(ctx) {
     has(page(O, "#/fleet"), "fc-hs", "卡片墙"); ok((page(O, "#/fleet").match(/class="fc-hs"/g) || []).length === 6, "自用主机的卡也有逐小时条（关机的那台没有）");
     const sa = page(O, "#/fleet/srv/srv-a"); has(sa, "近 7 天"); has(sa, "近 30 天");
     has(run(O, 'hourStrip(D.fleet.servers[0], true)'), "借给 ME");
+    const hsCard = run(O, 'hourStrip(D.fleet.servers[0], false)');
+    has(hsCard, '<svg class="hs-svg" viewBox="0 0 168 10" preserveAspectRatio="none"', "#519 卡片态 hourStrip 应输出合并段 SVG");
+    ok(!hsCard.includes("<i ") && (hsCard.match(/<rect /g) || []).length < 40, "#519 卡片态 hourStrip 应大幅压缩 DOM 节点数：" + (hsCard.match(/<rect /g) || []).length);
     const ph = run(O, `perHist({d: {name: "ME", days: [{t: ${NOW - 86400}, h: {job: 20, lent: 0}, util_job: 90}], total: {...D.fleet.holders.find(h => h.holder === "ME")},
       servers: [{id: "srv-b", from: "OWNER", first: ${NOW - 86400}, last: ${NOW}, hours: 16, frac: {job: 1}, util_job: 95}, {id: "srv-a", first: ${NOW - 86400}, last: ${NOW}, hours: 46, frac: {job: 0.9}, util_job: 90}]}})`);
     has(ph, "借 OWNER 的"); has(ph, "借来 / 借出"); clean(ph, "人员抽屉的近 30 天");

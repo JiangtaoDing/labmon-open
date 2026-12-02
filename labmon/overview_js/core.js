@@ -349,7 +349,9 @@ function setIcon(n) {
 // me 是「我的账号」（侧栏底部、「更多」最后一组；file:// 打开时没有）
 // 每项 {href, ico, label, on, bad（告警数）, full（悬停全名）, ab（收起时的简写）, sub（「更多」里的一行说明）}
 function navModel(r) {
-  const n = allAlerts().length + projAlerts().length;
+  const alN = allAlerts().length;
+  const n = alN + projAlerts().length;
+  const flN = D.fleet && !D.fleet.error ? fleetAlerts().length : 0;
   const hal = h => forUser(alertsOf(h)).length;
   const hostState = h => h.ephemeral ? ephemeralState(h).label : h.lan_off ? "本机不在内网" : h.error ? "连不上" : !h.status || !h.worker_up ? "worker 不在" : hal(h) ? "有告警" : "正常";
   const top = [{k: "home", href: "#/", ico: icon("dash"), label: "总览", on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : "总览"}];
@@ -383,7 +385,7 @@ function navModel(r) {
     const F = D.fleet && !D.fleet.error ? D.fleet : null, nSrv = F ? F.servers.length + F.mine.length : 0;
     const items = [];
     if (nSrv) {
-      const fa = fleetAlerts().length;
+      const fa = flN;
       items.push({k: "fleet:slots", href: "#/fleet", ico: icon("server"), label: "SCM 平台", ab: "SCM",
         on: r.kind === "fleet" && r.tab === "slots", bad: fa,
         full: fa ? `SCM 平台：${fa} 条提醒` : "SCM 平台（本人名下服务器）", sub: `${nSrv} 台`,
@@ -399,7 +401,7 @@ function navModel(r) {
     secs.push({id: "myres", name: "我的服务器", ct: nSrv + stHs.length || "", sep: true, items});
   } else {
     const F = D.fleet && !D.fleet.error ? D.fleet : null, nSrv = F ? F.servers.length + F.mine.length : 0;
-    const fa = F ? fleetAlerts().length : 0;
+    const fa = flN;
     const pplN = Object.keys(fops(false).people || {}).length;
     const scmSubs = [...diskSub, ...(F ? [["自动运维", DH.auto(), icon("shield")]] : [])];
     const items = [
@@ -421,7 +423,7 @@ function navModel(r) {
   }
   const me = LIVE && ME ? {k: "me", href: "#/me", ico: accAv(ME.name, " nv"), label: ME.name, ab: "我", on: r.kind === "me", cls: "me",
     full: `我的账号：${ME.name}（${ME.role_name}，从${ME.entry_name}来）`, sub: `${ME.role_name} · ${ME.entry_name} · 口令、令牌、登录的浏览器`} : null;
-  return {top, secs, me};
+  return {top, secs, me, alN, flN};
 }
 // 项目段末尾的「已归档 N 个」（有归档的项目时才有）：打开已归档的抽屉，在那里恢复（#97）
 function archItem(r) {
@@ -443,8 +445,8 @@ function groupHostsByPool(hosts) {
   }
   return out;
 }
-function side(r) {
-  const {top, secs, me} = navModel(r), fold = ST.get("fold", {});
+function side(r, nm = navModel(r)) {
+  const {top, secs, me} = nm, fold = ST.get("fold", {});
   const mini = document.body.classList.contains("mini");
   const sec = (id, name, n, body) => `<div class="nsec ${fold[id] ? "fold" : ""}" data-sec="${id}" role="button" tabindex="0"
     aria-expanded="${!fold[id]}">${icon("chev")}${name}<span class="ct">${n}</span></div><div class="grp">${body}</div>`;
@@ -486,8 +488,8 @@ const tabbarKey = () => `tabbar:${LIVE && ME ? `${ME.admin ? "admin" : "user"}:$
 const tabbarDefaults = () => LIVE && ME && !ME.admin
   ? ["home", "projects", "fleet:standalone", "fleet:colab"]
   : ["home", "projects", "fleet:slots", "fleet:standalone"];
-function tabbarCatalog(r) {
-  const {top, secs, me} = navModel(r), selfView = LIVE && ME && !ME.admin;
+function tabbarCatalog(r, nm = navModel(r)) {
+  const {top, secs, me} = nm, selfView = LIVE && ME && !ME.admin;
   const fsec = secs.find(g => g.id === "fleet" || g.id === "myres");
   const pBad = (D.projects || []).reduce((a, p) => a + (p.alerts || 0), 0);
   const items = [];
@@ -522,8 +524,8 @@ function tabbarCatalog(r) {
   }
   return items;
 }
-function tabbarSlots(r) {
-  const cat = tabbarCatalog(r), byId = new Map(cat.map(x => [x.id, x]));
+function tabbarSlots(r, nm = navModel(r)) {
+  const cat = tabbarCatalog(r, nm), byId = new Map(cat.map(x => [x.id, x]));
   const saved = ST.get(tabbarKey(), null);
   let ids = Array.isArray(saved) ? saved.filter((id, i, arr) => typeof id === "string" && arr.indexOf(id) === i && byId.has(id)).slice(0, TABBAR_MAX) : [];
   if (!ids.length) ids = tabbarDefaults().filter(id => byId.has(id)).slice(0, TABBAR_MAX);
@@ -571,8 +573,8 @@ function projPop(r) {
       <span class="dot" style="background:${color(p.id)}"></span><span class="pp-name">${esc(p.title || p.id)}</span>
       ${p.alerts ? `<span class="badge b-bad">${p.alerts}</span>` : ""}</a>`).join("")}</div></div>`;
 }
-function tabbar(r) {
-  const {items, cat} = tabbarSlots(r), inBar = new Set(items.map(x => x.id));
+function tabbar(r, nm = navModel(r)) {
+  const {items, cat} = tabbarSlots(r, nm), inBar = new Set(items.map(x => x.id));
   const rest = cat.filter(x => !inBar.has(x.id) && !x.isProjAgg);
   const tab = (x, attr, extraCls = "") => `<a class="tb${extraCls}${x.on ? " on" : ""}" ${attr} ${x.on ? 'aria-current="page"' : ""}>
     <span class="tbi">${x.ico}${x.bad ? `<span class="tbb">${x.bad > 99 ? "99+" : x.bad}</span>` : x.dot ? `<span class="tbb dot"></span>` : ""}</span><span>${esc(x.tbLabel || x.label)}</span></a>`;
@@ -587,9 +589,9 @@ function tabbar(r) {
   tabs.push(tab({ico: icon("dots"), label: "更多", tbLabel: "更多", on: moreOn, dot: rest.some(x => x.bad)}, `href="#" data-more role="button" aria-expanded="${MORE}"`, " tb-more"));
   return tabs.join("");
 }
-function morePanel(r) {
+function morePanel(r, nm = navModel(r)) {
   if (MORE_EDIT) {
-    const {ids, items, cat} = tabbarSlots(r), picked = new Set(ids);
+    const {ids, items, cat} = tabbarSlots(r, nm), picked = new Set(ids);
     const slotChips = items.map((x, i) => `<div class="tbed-slot">
       <span class="tbed-sn">${esc(x.tbLabel || x.label)}</span>
       <span class="tbed-mv">
@@ -615,7 +617,7 @@ function morePanel(r) {
       ${MORE_ERR ? `<div class="rn-err" style="margin-top:6px">${esc(MORE_ERR)}</div>` : ""}
       ${groups.map(([g, xs]) => `<div class="mgrp">${esc(g)}</div><div class="mcard">${xs.map(candRow).join("")}</div>`).join("")}`;
   }
-  const {top, secs, me} = navModel(r);
+  const {top, secs, me} = nm;
   const row = x => `<a class="mrow${x.on ? " on" : ""}" href="${x.href}"><span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b>${x.sub ? `<span class="sm mut">${esc(x.sub)}</span>` : ""}</span>
     ${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : ""}${icon("chevr")}</a>`;
   const grp = (name, rows) => rows.length ? `<div class="mgrp">${name}</div><div class="mcard">${rows.join("")}</div>` : "";

@@ -90,7 +90,7 @@ module.exports = function register(ctx) {
     has(h, "1 条车道暂停，未计入");
   });
   t("project", "任务明细（全部）：预计时长、已用 / 实际、开始与结束按 tsNear", () => {
-    run(P, 'LS.get = (k, d) => k === "filter" ? "all" : d; render()'); const h = app(P); clean(h, "任务明细");
+    run(P, 'SS.set("jobsOpen", true); LS.get = (k, d) => k === "filter" ? "all" : d; render()'); const h = app(P); clean(h, "任务明细");
     has(h, `<td class="r">${run(P, "dur(28.5 * 60)")}</td>`, "实际");
     has(h, `<td class="r hide-sm">${run(P, `tsNear(${NOW - 5 * H})`)}</td><td class="r">${run(P, `tsNear(${NOW - 4.5 * H})`)}</td>`, "开始 / 结束");
     has(h, `<td class="r">${run(P, "dur(120 * 60)")}</td>`, "已用"); has(h, `清单估时 ${run(P, "dur(300 * 60)")}，预计按同 tag alpha-train 近 11 个`, "估时提示");
@@ -109,6 +109,7 @@ module.exports = function register(ctx) {
       id: `job_${i}`, est_min: 10, status: "queued", lane: M.lanes[0].id, hold: false, group: g.id, dur_min: 10,
     }));
     const A = pjCtx(M, EVN);
+    run(A, 'SS.set("jobsOpen", true); render()');
     const h = app(A); clean(h, "多计划项任务明细");
     const i0 = h.indexOf('<div class="gfilt">'), i1 = h.indexOf("</div>", i0);
     ok(i0 >= 0 && i1 > i0, "计划项筛选条应使用 .gfilt 容器");
@@ -119,19 +120,19 @@ module.exports = function register(ctx) {
     has(bar, '<span class="dot" style="background:#2f6fdd"></span>', "应保留各组色点");
     has(bar, "超长计划项&lt;tag&gt;&amp;&quot;", "计划项标签应经 esc() 转义");
     ok(!bar.includes("<tag>"), "不能出现未转义标签");
-    // 点击筛选某个计划项
+    // 点击筛选某个计划项（#519：走 patchJobDetails 局部刷新 #jdet-body，不整页 rerender）
     const btn = {dataset: {g: "plan_5_"}, matches: s => s.includes("[data-g]"), closest(s) { return s.includes("[data-g]") ? this : null; }};
     fire(A, "click", btn);
-    const h2 = app(A); clean(h2, "筛选单计划项");
-    has(h2, '<button data-g="plan_5_" class="on">', "点击后应高亮对应计划项");
-    has(h2, 'id="job-job_5"', "应保留所选计划项的任务");
-    ok(!h2.includes('id="job-job_0"'), "其他计划项任务应被筛掉");
+    const body2 = el(A, "jdet-body").innerHTML; clean(body2, "筛选单计划项");
+    ok(run(A, 'LS.get("gfilter", "")') === "plan_5_", "点击后应保存所选计划项筛选");
+    has(body2, 'id="job-job_5"', "应保留所选计划项的任务");
+    ok(!body2.includes('id="job-job_0"'), "其他计划项任务应被筛掉");
     // 点回全部计划项
     const allBtn = {dataset: {g: ""}, matches: s => s.includes("[data-g]"), closest(s) { return s.includes("[data-g]") ? this : null; }};
     fire(A, "click", allBtn);
-    const h3 = app(A);
-    has(h3, '<button data-g="" class="on">全部计划项</button>', "点回后应恢复全部计划项选中态");
-    has(h3, 'id="job-job_0"', "恢复后应显示全部计划项任务");
+    const body3 = el(A, "jdet-body").innerHTML;
+    ok(run(A, 'LS.get("gfilter", "")') === "", "点回后应清空计划项筛选");
+    has(body3, 'id="job-job_0"', "恢复后应显示全部计划项任务");
   });
   t("project", "已跑完的无编号车道（done_lane，#164）：KPI 标注已跑完数量、时间线默认折起可展开、任务明细折进 dlane-more", () => {
     const N = JSON.parse(JSON.stringify(PJ));
@@ -140,7 +141,7 @@ module.exports = function register(ctx) {
     N.jobs.push({id: "done_j1", est_min: 10, status: "done", start_ts: NOW - 2 * H, end_ts: NOW - 1.5 * H, lane: "done/jobs/d.txt", hold: false, group: "alpha_", dur_min: 10, actual_min: 30},
       {id: "done_j2", est_min: 10, status: "done", start_ts: NOW - 1.5 * H, end_ts: NOW - H, lane: "done/jobs/d.txt", hold: false, group: "alpha_", dur_min: 10, actual_min: 30});
     const A = pjCtx(N, EVN);
-    run(A, 'LS.set("filter", "all"); render()');
+    run(A, 'SS.set("jobsOpen", true); LS.set("filter", "all"); render()');
     const h = app(A);
     has(h, "· 1 已跑完", "KPI 标出已跑完车道数");
     has(h, 'class="dlane-more"', "任务明细折起已跑完车道");
@@ -352,8 +353,8 @@ module.exports = function register(ctx) {
     has(tips(tl), "在 srv-a 上跑完（清单已搬到 借 OWNER）", "条的悬停");
     has(tips(tl), "这一格是登记搬走前 srv-a（A6000） 放行的，在这台跑完", "行名的悬停");
     const h = app(A); clean(h, "项目页");
-    has(h, "借 OWNER 车道 1 · b2（在 srv-a 上跑完）", "运行中卡片"); has(h, "在 srv-z 上跑完", "运行中卡片");
-    run(A, 'SS.set("jobsOpen", true); render()'); has(app(A), '<span class="sm mut nw">在 srv-a 上跑完</span>', "任务明细");
+    has(h, "借 OWNER 车道 1 · b2（在 srv-a 上跑完）", "运行中卡片");
+    run(A, 'SS.set("jobsOpen", true); render()'); has(app(A), '<span class="sm mut nw">在 srv-a 上跑完</span>', "任务明细"); has(app(A), "在 srv-z 上跑完", "任务明细");
   });
   t("project", "#99 清单交回算力池后：跑过、在跑的任务与失败的尝试画在实际跑的那台下（另起一行），还没放的不进时间线，视图范围也算上它们", () => {
     const A = pjCtx(J("project_pool_back.json"), EVN); run(A, `TL.v = {a: ${-6 * H}, b: ${6 * H}}; drawTimeline()`);
@@ -518,14 +519,17 @@ module.exports = function register(ctx) {
     ok(!sumTip.includes("p1_v"), "整行悬停不再列各项");
   });
   t("gsq", "按跑完时刻从早到晚排，展开后的列表同一顺序", () => {
-    const A = pjCtx(PJM, EVN), {ids, rows} = sqOf(app(A));
+    const A = pjCtx(PJM, EVN), folded = sqOf(app(A));
+    ok(folded.rows.length === 0, "折叠态 .gdl 应懒渲染为空");
+    run(A, 'SS.set("gdone", true); render()');
+    const {ids, rows} = sqOf(app(A));
     const want = PJM.groups.filter(g => g.status === "完成").sort((a, b) => finOf(PJM, a) - finOf(PJM, b)).map(g => g.id);
     ok(JSON.stringify(ids) === JSON.stringify(want), "方块顺序：" + ids.slice(0, 5).join(","));
     ok(JSON.stringify(rows) === JSON.stringify(want), "列表顺序：" + rows.slice(0, 5).join(","));
     ok(JSON.stringify(ids) !== JSON.stringify([...ids].sort()), "快照里跑完的先后应与编号错开");
   });
   t("gsq", "多于上限只画最近跑完的那些，最前面一个“…”写着更早的几项", () => {
-    const A = pjCtx(PJM, EVN); run(A, "COMPACT.sq = 10; render()");
+    const A = pjCtx(PJM, EVN); run(A, 'COMPACT.sq = 10; SS.set("gdone", true); render()');
     const {sm, ids, rows} = sqOf(app(A));
     ok(ids.length === 10 && JSON.stringify(ids) === JSON.stringify(rows.slice(-10)), "应是最后 10 个：" + ids.join(","));
     ok(rows.length === 26, "展开列表照样列全"); has(tips(sm), "更早跑完的还有 16 项，点开看");
@@ -852,7 +856,7 @@ module.exports = function register(ctx) {
     ok(run(A, 'HIST("node-1").length === 1 && HIST("node-2").length === 0'), "setData 应重建 HIST_MAP");
 
     // 7. 独立项目页 ≥ 4 台主机时底部资源卡默认折叠并提示告警主机；< 4 台保持展开
-    has(h, '<details class="res" ><summary>资源 · 10 台主机', "独立页 ≥ 4 台主机资源卡应默认折叠");
+    has(h, '<details class="res" data-lazy="res"><summary>资源 · 10 台主机', "独立页 ≥ 4 台主机资源卡应默认折叠且懒渲染");
     has(h, "3 台有告警（node-7、node-8、node-off）", "折叠摘要应标出告警台数与主机名");
     ok(!h2.includes('<details class="res"'), "独立页 < 4 台主机资源卡保持默认展开");
   });
@@ -862,7 +866,7 @@ module.exports = function register(ctx) {
     const mkPool = i => ({...PJ.hosts[0], id: `p-${i}`, label: `p-${i}`, pool_id: "shared", pool_label: "A6000 共有池", borrow: null});
     const S = {...PJ, hosts: [oosHost, deadRet, ...[1, 2, 3, 4, 5].map(mkPool)]};
     const C = pjCtx(S, EVN);
-    const top = run(C, "topline()"), rc = run(C, "resourcesCard()");
+    const top = run(C, "topline()"), rc = run(C, 'SS.set("resOpen", true); resourcesCard()');
     clean(top, "范围外顶栏"); clean(rc, "范围外资源卡");
     has(top, '<span class="badge b-warn"', "顶栏范围外活跃主机应有警告徽章");
     has(top, ">范围外</span>", "顶栏范围外活跃主机应标「范围外」");
@@ -940,7 +944,7 @@ module.exports = function register(ctx) {
     has(top, "> 34</span>", "顶栏单机应去掉括号内长备注");
     ok(!top.includes("RTX 3090 原生 Win</span>"), "顶栏正文不应出现括号备注");
     has(tips(top), "34（RTX 3090 原生 Win）", "完整 h.label 应保留在顶栏悬停 tip 中");
-    has(h.split('id="res-sec"')[1], "34（RTX 3090 原生 Win）", "下方资源区仍保留完整主机名");
+    has(run(C, 'SS.set("resOpen", true); resourcesCard()'), "34（RTX 3090 原生 Win）", "下方资源区展开后仍保留完整主机名");
     // 3. 点击聚合药丸自动展开 details.res 并定位
     let scrolled = false;
     run(C, 'document.querySelector = s => s === "details.res" ? {open: false} : null; document.querySelectorAll = () => [{dataset: {pool: "共有池A"}, scrollIntoView() { globalThis._sc473 = true; }}];');
@@ -978,6 +982,8 @@ module.exports = function register(ctx) {
       hosts: [PJ.hosts[0]], lanes, jobs, history: [], attempts: [],
     };
     const C = pjCtx(S, {events: {}, occ: {}, colors: {}});
+    ok(!app(C).includes('id="jdet-body"'), "默认折叠态不应构建任务明细重型 DOM");
+    run(C, 'SS.set("jobsOpen", true); render()');
     const h0 = app(C); clean(h0, "任务明细默认未完成视图");
     // 1. 状态按钮补计数 + 隐藏 0 匹配车道（lane-b 全是 done，在 open 视图下应隐藏）
     has(h0, 'data-f="open" class="on">未完成 (4)<', "未完成按钮应带计数");
@@ -1011,17 +1017,41 @@ module.exports = function register(ctx) {
     has(hAll1, 'data-more="lane-a">再显示 50 个（剩余 56）<', "默认 12 条，68 条任务应提示再显示 50 个（剩余 56）");
     ok(!hAll1.includes('data-less="lane-a"'), "未展开时不应显示收起按钮");
     const moreBtn = {dataset: {more: "lane-a"}, matches: s => s.includes("[data-more]"), closest(s) { return s.includes("[data-more]") ? this : null; }};
+    let rrCount = 0;
+    run(C, 'const _rr519 = rerender; globalThis._rr519Cnt = 0; rerender = () => { globalThis._rr519Cnt++; return _rr519(); };');
     fire(C, "click", moreBtn);
-    const hAll2 = app(C);
-    has(hAll2, 'data-more="lane-a">再显示 6 个（剩余 6）<', "点击一次 +50 后应显示 62 条，剩余 6 条");
+    const hAll2 = el(C, "jdet-body").innerHTML;
+    has(hAll2, 'data-more="lane-a">再显示 6 个（剩余 6）<', "点击一次 +50 后应局部刷新 #jdet-body 显示 62 条，剩余 6 条");
     has(hAll2, 'data-less="lane-a">收起<', "展开后应提供收起按钮");
+    ok(run(C, "globalThis._rr519Cnt === 0"), "分页按钮应走 patchJobDetails 局部刷新，不触发整页 rerender");
     fire(C, "click", moreBtn);
-    const hAll3 = app(C);
+    const hAll3 = el(C, "jdet-body").innerHTML;
     ok(!hAll3.includes('data-more="lane-a"'), "全部展开后不再显示再显示按钮");
     has(hAll3, 'data-less="lane-a">收起<', "全部展开后仍保留收起按钮");
     const lessBtn = {dataset: {less: "lane-a"}, matches: s => s.includes("[data-less]"), closest(s) { return s.includes("[data-less]") ? this : null; }};
     fire(C, "click", lessBtn);
-    has(app(C), 'data-more="lane-a">再显示 50 个（剩余 56）<', "点击收起后应还原为默认 12 条");
+    has(el(C, "jdet-body").innerHTML, 'data-more="lane-a">再显示 50 个（剩余 56）<', "点击收起后应还原为默认 12 条");
+    ok(run(C, "globalThis._rr519Cnt === 0"), "收起按钮同样不触发整页 rerender");
+    // 5. #519：JOBS_BY_LANE 索引、CH 清理、折叠区 toggle 展开补渲染与搜索 150ms debounce
+    ok(run(C, 'JOBS_BY_LANE instanceof Map && jobsOf("lane-a").length === 68'), "setData/初始化应预建 JOBS_BY_LANE 索引");
+    run(C, 'CH.staleKey = {dummy: true}; render();');
+    ok(run(C, '!("staleKey" in CH)'), "render() 应清空旧 CH 引用");
+    run(C, `
+      globalThis._jqTimers = [];
+      setTimeout = (fn, ms) => { globalThis._jqTimers.push({fn, ms}); return globalThis._jqTimers.length; };
+      clearTimeout = () => {};
+    `);
+    const inp = {value: "needle_dir", closest: s => s.includes("[data-jq]") ? inp : null};
+    fire(C, "input", inp);
+    ok(run(C, 'globalThis._jqTimers.length === 1 && globalThis._jqTimers[0].ms === 150'), "搜索框 input 应走 150ms debounce");
+    run(C, 'globalThis._jqTimers[0].fn()');
+    has(el(C, "jdet-body").innerHTML, 'id="job-hist_done_56"', "debounce 到期后应局部刷新匹配结果");
+    // 折叠区展开补渲染（hydrateLazy）
+    const lazyJobs = {open: true, dataset: {lazy: "jobs"}, removed: false, body: {innerHTML: ""}, matches: s => s === "details",
+      removeAttribute(k) { if (k === "data-lazy") { delete this.dataset.lazy; this.removed = true; } },
+      querySelector(s) { return s.includes(".lazy-body") ? this.body : null; }};
+    fire(C, "toggle", lazyJobs);
+    ok(lazyJobs.removed && lazyJobs.body.innerHTML.includes('id="jdet-body"'), "details.jobs 首次展开 toggle 应按需补渲染内部 DOM");
   });
 
   t("project", "降采样快照带 history_step 时，chart/summaryChart/hostSeries 按 history_step 计算断档门槛不误断且真实掉线仍断开（#504）", () => {

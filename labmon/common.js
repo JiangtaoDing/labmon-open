@@ -143,13 +143,23 @@ const NET_WAIT = [1, 2, 3, 5, 8];          // 自动重试前等的秒数，合�
 const NET_SAY = {down: "", poll: "，几秒后自动重试", write: "：这一下不知道做成没有，过几秒看页面，没变再点一次",
                  gave: `：自动重试了 ${NET_WAIT.length} 次还没连上，过一会再试`};
 const netText = (how = "down") => "看板服务连不上，可能正在重启" + NET_SAY[how];
-async function api(url, opt = {}, {retry = false, onWait, json = false} = {}) {
+async function api(url, opt = {}, {retry = false, onWait, json = false, timeoutMs = 0} = {}) {
   let r;
   for (let i = 0; ; i++) {
+    let ac = null, tid = 0;
     try {
-      r = await fetch(url, opt);
+      let reqOpt = opt;
+      if (timeoutMs > 0 && typeof AbortController === "function" && !opt.signal) {
+        ac = new AbortController();
+        tid = setTimeout(() => ac.abort(), timeoutMs);
+        reqOpt = {...opt, signal: ac.signal};
+      }
+      r = await fetch(url, reqOpt);
+      clearTimeout(tid);
       break;
     } catch (e) {
+      clearTimeout(tid);
+      if (e?.name === "AbortError" && ac) throw Object.assign(new Error("后台仍在采集，页面将自动刷新"), {timeout: true});
       if (e?.name !== "TypeError") throw e;                   // HTTP 错误码照常返回
       if (!retry || i >= NET_WAIT.length) throw Object.assign(new Error(netText(retry ? "gave" : opt.method === "POST" ? "write" : "down")), {down: true});
       onWait?.(i);
@@ -191,14 +201,15 @@ function etagClear(key) {
   if (key == null) { for (const k of Object.keys(ETAGS)) delete ETAGS[k]; }
   else delete ETAGS[key];
 }
-// 后台标签页暂停定时轮询，切回前台立即补拉并恢复（#460，工作台与项目页共用）；不干扰在途平台操作轮询与手动立即采集
-function visPoll(fn, ms) {
+// 后台标签页或隐藏 iframe 暂停定时轮询，切回前台/可见时立即补拉并恢复（#460、#519，工作台与项目页共用）；不干扰在途平台操作轮询与手动立即采集
+function visPoll(fn, ms, isActive) {
   let tid = 0;
+  const active = () => !document.hidden && (!isActive || isActive());
   const stop = () => { if (tid) { clearInterval(tid); tid = 0; } clearTimeout(NETT); };
-  const start = () => { if (!tid && !document.hidden) tid = setInterval(() => { if (!document.hidden) fn(); }, ms); };
+  const start = () => { if (!tid && active()) tid = setInterval(() => { if (active()) fn(); }, ms); };
   start();
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) stop();
+    if (!active()) stop();
     else { fn(); start(); }
   });
   return {stop, start};
@@ -252,10 +263,14 @@ const mkStore = (prefix, sto = localStorage) => ({
 
 /* ---------- 悬停提示（两个页面同一套外壳）：#tip 元素、显示与收起、鼠标与触屏的绑定；页面只在 tipBind 里给自己的悬停（曲线十字线、嵌着的另一页） ---------- */
 const TIP = document.getElementById("tip") || document.body.appendChild(Object.assign(document.createElement("div"), {id: "tip"}));
-const TIPS = {el: null, t: 0, hover: null, hide: null, avoid: null};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器；avoid：避让矩形回调
+const TIPS = {el: null, t: 0, hover: null, hide: null, avoid: null, txt: null, w: 0, h: 0, raf: 0, ev: null};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器；avoid：避让矩形回调；txt/w/h：同文本宽高缓存防 60Hz 布局抖动（#519）
 function placeTip(e, text) {
-  TIP.textContent = text; TIP.style.display = "block";
-  const w = TIP.offsetWidth, hgt = TIP.offsetHeight, vw = innerWidth, vh = innerHeight, pad = 4, dx = 12, dy = 14;
+  const same = TIP.style.display === "block" && TIPS.txt === text && TIPS.w > 0 && TIPS.h > 0;
+  if (!same) {
+    TIP.textContent = text; TIP.style.display = "block";
+    TIPS.txt = text; TIPS.w = TIP.offsetWidth; TIPS.h = TIP.offsetHeight;
+  }
+  const w = TIPS.w, hgt = TIPS.h, vw = innerWidth, vh = innerHeight, pad = 4, dx = 12, dy = 14;
   const cx = x => Math.max(pad, Math.min(Math.max(pad, vw - w - pad), x));
   const cy = y => Math.max(pad, Math.min(Math.max(pad, vh - hgt - pad), y));
   const av = TIPS.avoid?.(e, TIPS.el);
@@ -292,6 +307,8 @@ function showTip(e, text, el = null) { TIPS.el = el; placeTip(e, text); }
 function flashTip(e, text, el = null) { clearTimeout(TIPS.t); showTip(e, text, el); TIPS.t = setTimeout(hideTip, 3000); }
 function hideTip() {
   clearTimeout(TIPS.t); TIPS.t = 0;
+  if (TIPS.raf) { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(TIPS.raf); TIPS.raf = 0; }
+  TIPS.ev = null; TIPS.txt = null; TIPS.w = 0; TIPS.h = 0;
   if (TIP.style.display === "none") return;
   TIP.style.display = "none"; TIPS.el = null;
   TIPS.hide?.();
@@ -302,13 +319,22 @@ const tipCheck = () => { if (TIPS.el && !TIPS.el.isConnected) hideTip(); };     
 // 触屏没有悬停：忽略兼容 mousemove；点非按钮/链接的 [data-tip] 显示 3 秒，点按钮或链接不弹悬停提示以免操作后闪现/残留
 function tipBind(o = {}) {
   TIPS.hover = o.hover || null; TIPS.hide = o.hide || null; TIPS.avoid = o.avoid || null;
-  const noHover = () => matchMedia("(hover: none)").matches;
-  document.addEventListener("mousemove", e => {
-    if (noHover()) return;
+  const mq = typeof matchMedia === "function" ? matchMedia("(hover: none)") : null;
+  let noHover = !!mq?.matches;
+  mq?.addEventListener?.("change", e => { noHover = e.matches; });
+  const flushMove = () => {
+    TIPS.raf = 0;
+    const e = TIPS.ev; TIPS.ev = null;
+    if (!e || noHover) return;
     const r = TIPS.hover?.(e);
     if (r) return showTip(e, r[0], r[1]);
     const t = e.target.closest?.("[data-tip]");
     t ? showTip(e, t.dataset.tip, t) : hideTip();
+  };
+  document.addEventListener("mousemove", e => {
+    if (noHover) return;
+    TIPS.ev = e;
+    if (!TIPS.raf) TIPS.raf = requestAnimationFrame(flushMove);
   });
   document.addEventListener("mouseout", e => { if (!e.relatedTarget || e.relatedTarget.tagName === "IFRAME") hideTip(); });
   document.documentElement.addEventListener("mouseleave", hideTip);
@@ -316,7 +342,7 @@ function tipBind(o = {}) {
   document.addEventListener("visibilitychange", hideTip);
   document.addEventListener("scroll", hideTip, true);
   document.addEventListener("click", e => {
-    if (!noHover()) return;
+    if (!(noHover || (typeof matchMedia === "function" && matchMedia("(hover: none)").matches))) return;
     const t = e.target.closest?.("[data-tip]");
     t && !e.target.closest?.("button, a") ? flashTip(e, t.dataset.tip, t) : hideTip();
   });

@@ -66,7 +66,7 @@ function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:"
     localStorage: mkStorage(), sessionStorage: mkStorage(),
     matchMedia: () => ({matches: false, addEventListener() {}}), getSelection: () => ({isCollapsed: true, anchorNode: null}),
     addEventListener() {}, removeEventListener() {}, navigator: {}, innerWidth: 1200, innerHeight: 800, scrollY: 0, scrollTo() {},
-    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {},
     fetch: fetch || (() => new Promise(() => {})),
   };
   ctx.window = ctx.top = ctx.self = ctx.parent = ctx.globalThis = ctx;

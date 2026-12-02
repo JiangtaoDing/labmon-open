@@ -370,6 +370,7 @@ module.exports = function register(ctx) {
     ok(run(P, "DONE"), "events.json 连不上时 loadEvents 在等重试，首次渲染被挡住");
     run(P, `SF = []; EVJ = ${JSON.stringify(JSON.stringify(EVN))}; fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(u.startsWith("events") ? JSON.parse(EVJ) : JSON.parse(JSON.stringify(D)))}); }`);
     await run(P, "poll()");
+    await run(P, "EV_PROM");
     ok(run(P, "SF.some(u => u.startsWith('events.json?days='))") && run(P, "EVOK"), "快照没变时下一轮没补取事件：" + run(P, "JSON.stringify(SF)"));
   });
 
@@ -499,5 +500,81 @@ module.exports = function register(ctx) {
     run(P, "document.hidden = true");
     fire(P, "visibilitychange", P.document);
     ok(run(P, "IVS.size") === 0, "项目页再次切后台应暂停轮询");
+  });
+
+  ta("project", "#519 隐藏项目 iframe 暂停 15s 轮询、切回超 15s 立即补拉、poll/collectNow 异步刷新 events 不阻塞 UI", async () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    run(P, `
+      IVS = new Map(); NID = 0; CALLS = []; REDRAWS = 0; EVOK = true;
+      setInterval = (fn, ms) => { const id = ++NID; IVS.set(id, {fn, ms}); return id; };
+      clearInterval = id => { IVS.delete(id); };
+      const _rd0 = redraw; redraw = () => { REDRAWS++; return _rd0(); };
+      let evResolve;
+      globalThis._evPending = new Promise(r => { evResolve = r; });
+      globalThis._evResolve = evResolve;
+      fetch = (u, o) => {
+        CALLS.push(u);
+        if (u.startsWith("events.json")) return globalThis._evPending;
+        if (u === "collect") return Promise.resolve({ok: true, status: 200, json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 20})});
+        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 10})});
+      };
+      POLL_CTL = visPoll(poll, 15000, frameVisible);
+    `);
+    ok(run(P, "IVS.size") === 1, "可见 iframe 应开启轮询");
+    run(P, "window.setActive(false)");
+    ok(run(P, "IVS.size") === 0, "隐藏 iframe 应暂停 15s 轮询");
+    await run(P, "poll()");
+    ok(run(P, "CALLS.length") === 0, "隐藏态直接调 poll() 不应发请求");
+    run(P, "lastPollOk = Date.now() - 20000; window.setActive(true)");
+    await new Promise(r => setImmediate(r));
+    ok(run(P, "IVS.size") === 1 && run(P, "CALLS.includes('snapshot.json')") && run(P, "REDRAWS >= 1"),
+      "切回可见且超 15s 应立即补拉并完成 redraw（不死等挂起的 events.json）");
+    // collectNow 拿到新快照后立即解除 BUSY，不死等 events.json
+    await run(P, "collectNow()");
+    ok(run(P, "BUSY === false"), "collectNow 收到快照后应立即解除 BUSY，不等待 events.json");
+  });
+
+  ta("overview", "#519 折叠记录卡不偷跑 /records.json、记录页 etagFetch 304 跳过重绘与顶栏/侧栏 diff 防回流", async () => {
+    const reqs = [];
+    const O = mkCtx(ovSrc, OV, {
+      hash: "#/", filename: "overview.js",
+      fetch: (u, o) => {
+        reqs.push([u, o?.headers?.["If-None-Match"] || null]);
+        if (u.startsWith("records.json")) {
+          if (o?.headers?.["If-None-Match"] === '"log-v1"') {
+            return Promise.resolve({ok: false, status: 304, headers: {get: () => '"log-v1"'}, json: async () => { throw new Error("304"); }});
+          }
+          return Promise.resolve({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? '"log-v1"' : null},
+            json: async () => ({rows: RR.rows || [], more: false, cats: RR.cats || {}})});
+        }
+        return new Promise(() => {});
+      },
+    });
+    ok(!reqs.some(([u]) => u.startsWith("records.json")), "首页记录卡默认折叠时不应发 /records.json：" + JSON.stringify(reqs));
+    // 切到记录页：首次拉取带 cats=1，定时刷新（mode="new"）60s 内不带 cats=1，超 60s 定期刷新 cats=1；换筛选 A→B→A 清除旧 ETag 不因 304 错留 B 的数据
+    run(O, 'location.hash = "#/log"; render(true)');
+    await new Promise(r => setImmediate(r));
+    const firstLog = reqs.find(([u]) => u.startsWith("records.json"));
+    ok(firstLog && firstLog[0].includes("cats=1"), "首次进记录页应带 cats=1：" + JSON.stringify(firstLog));
+    run(O, 'D.generated += 15; render(false)');
+    await new Promise(r => setImmediate(r));
+    const nextLog = reqs.filter(([u]) => u.startsWith("records.json")).at(-1);
+    ok(nextLog && !nextLog[0].includes("cats=1"), "记录页 60s 内定时增量刷新不应重复带 cats=1：" + JSON.stringify(nextLog));
+    run(O, 'LOG.catsAt -= LOG_CATS_TTL_MS + 1000; D.generated += 15; render(false)');
+    await new Promise(r => setImmediate(r));
+    const catsRefresh = reqs.filter(([u]) => u.startsWith("records.json")).at(-1);
+    ok(catsRefresh && catsRefresh[0].includes("cats=1"), "超过 60s 后定时刷新应限频补刷 cats=1：" + JSON.stringify(catsRefresh));
+    run(O, 'location.hash = "#/log?cat=op"; render(true)');
+    await new Promise(r => setImmediate(r));
+    run(O, 'location.hash = "#/log"; render(true)');
+    await new Promise(r => setImmediate(r));
+    const backA = reqs.filter(([u]) => u.startsWith("records.json")).at(-1);
+    ok(backA && backA[1] === null, "A→B→A 切回原筛选应清除旧 ETag 重新拉取，避免 304 误显 B 的记录：" + JSON.stringify(backA));
+    // 重复渲染同一路由时不重复读取 #top.offsetHeight
+    let reads = 0;
+    const topEl = el(O, "top");
+    Object.defineProperty(topEl, "offsetHeight", {get() { reads++; return 48; }, configurable: true});
+    run(O, "render(false); render(false);");
+    ok(reads === 0, "顶栏内容未变化时不应重复读 offsetHeight 触发强制回流：" + reads);
   });
 };

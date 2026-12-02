@@ -761,8 +761,10 @@ async function autoSave() {
   }
   render(false);
 }
+let AO_REC_OPEN = false;
 function autoOpsLeave() {
   GDERR = null;
+  AO_REC_OPEN = false;
   if (GDDRAFT && !GDDRAFT.busy) GDDRAFT = null;
   if (ACFG && !ACFG.busy) ACFG = null;
 }
@@ -816,7 +818,7 @@ function autoOpsDrawer() {
         ${GDDRAFT?.err ? `<div class="rn-err" role="alert">${esc(GDDRAFT.err)}</div>` : ""}
         ${GDERR ? `<div class="rn-err" role="alert">${esc(GDERR)}</div>` : ""}
         ${GDDRAFT?.msg ? `<div class="rn-state" role="status">${esc(GDDRAFT.msg)}</div>` : ""}
-        <details class="rk-more"><summary>规则说明与最近记录</summary>${flow}<div style="margin-top:8px">${recSlice({cat: "keepalive"}, 10, "还没有开保活或让出的记录。")}</div></details>
+        <details class="rk-more" data-aorec ${AO_REC_OPEN ? "open" : ""}><summary>规则说明与最近记录</summary>${flow}${AO_REC_OPEN ? `<div style="margin-top:8px">${recSlice({cat: "keepalive"}, 10, "还没有开保活或让出的记录。")}</div>` : ""}</details>
         <div>${srvs}</div>
       </section>
       <section class="ao-sec" id="ao-renew">

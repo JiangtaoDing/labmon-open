@@ -1,26 +1,34 @@
 /* ---------- 记录 ---------- */
 // 筛选（分类、服务器、人、关键字）都在地址里，刷新、分享照样打开；改筛选只换地址、不记历史。
 // 分类是顶栏的选项卡（带条数），搜索边打边筛；按天分组，先取 LOGN 条，往下「加载更早」再取
-const LOGN = 200;
-let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
+const LOGN = 200, LOG_CATS_TTL_MS = 60000;
+let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
 const rowKey = e => `${e.t}|${e.kind}|${e.host || ""}|${e.msg}`;
 const logHref = f => { const q = new URLSearchParams(Object.entries(f).filter(([, v]) => v)).toString(); return "#/log" + (q ? "?" + q : ""); };
 async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是采集了新的一轮（新的接在前面），"old" 是加载更早
   const L = LOG, q = {...f, limit: LOGN};
   if (mode === "old") q.before = L.rows.at(-1).t + 1;          // 同一秒的可能跨页：含上这一秒、去重
-  else q.cats = 1;
+  else if (mode !== "new" || !L.cats || (Date.now() - (L.catsAt || 0) >= LOG_CATS_TTL_MS)) q.cats = 1;  // 换筛选或每 60s 限频刷新分类统计，避免每 15s 全扫（#519）
+  const qs = new URLSearchParams(q).toString();
+  if (!mode) etagClear("log:" + qs);                           // 换筛选时 L.rows 仍是旧筛选的淡显数据，清旧 ETag 确保 A→B→A 不因 304 误留 B 的列表
   L.busy = true; L.gen = D.generated;
+  let unchanged = false;
   try {
-    const r = await api("records.json?" + new URLSearchParams(q), {cache: "no-store"}, {retry: true});
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const j = await r.json(), seen = new Set(), all = mode === "old" ? [...L.rows, ...j.rows] : mode === "new" ? [...j.rows, ...L.rows] : j.rows;
-    L.rows = all.filter(e => !seen.has(rowKey(e)) && seen.add(rowKey(e))).sort((a, b) => b.t - a.t);
-    if (mode !== "new") L.more = j.more;
-    if (j.cats) L.cats = j.cats;
-    L.err = null;
+    const res = await etagFetch("records.json?" + qs, "log:" + qs, {retry: true});
+    if (res.notModified) {
+      unchanged = true;
+      if (q.cats) L.catsAt = Date.now();
+      L.err = null;
+    } else {
+      const j = res.body, seen = new Set(), all = mode === "old" ? [...L.rows, ...j.rows] : mode === "new" ? [...j.rows, ...L.rows] : j.rows;
+      L.rows = all.filter(e => !seen.has(rowKey(e)) && seen.add(rowKey(e))).sort((a, b) => b.t - a.t);
+      if (mode !== "new") L.more = j.more;
+      if (j.cats) { L.cats = j.cats; L.catsAt = Date.now(); }
+      L.err = null;
+    }
   } catch (e) { L.err = "记录读不了：" + (e.message || e); L.rows ||= []; }
   L.busy = L.stale = false;
-  if (LOG !== L) return;
+  if (LOG !== L || unchanged) return;
   if (document.activeElement?.id === "lgq") { FFOCUS = "lgq"; render("keep"); }     // 正在搜索框里打字：照样重画，光标放回去
   else render(false);
 }

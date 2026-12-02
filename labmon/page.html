@@ -222,7 +222,17 @@ const laneState = l => ({
 let GROUPS = Object.fromEntries((D?.groups || []).map(g => [g.id, g]));
 const gcolor = id => GROUPS[id]?.color || "#888780";
 const badge = (t, c) => `<span class="badge ${c}">${esc(t)}</span>`;
-const jobsOf = lane => D.jobs.filter(j => j.lane === lane);
+let JOBS_BY_LANE = new Map();
+function indexJobs(d) {
+  JOBS_BY_LANE = new Map();
+  for (const j of d?.jobs || []) {
+    let a = JOBS_BY_LANE.get(j.lane);
+    if (!a) JOBS_BY_LANE.set(j.lane, a = []);
+    a.push(j);
+  }
+}
+indexJobs(D);
+const jobsOf = lane => JOBS_BY_LANE.get(lane) || [];
 // 运行中、在车道之外的主机上跑的那一格（#100：清单搬走前那台放行的，在那台跑完，任务的 host 是那台）：时间线按格子实际在哪台分行（rowJobs），
 // 车道名后面标「在 X 上跑完」（jobLane）；主机不在本项目的主机表里的（那台已没有本项目的登记）只写 id
 const hostOf = id => D.hosts.find(h => h.id === id) || {id, label: id};
@@ -1262,35 +1272,42 @@ function gsqClick(id) {
   if (!tapTwice(GSQ, id)) return false;
   const d = document.querySelector("details.gdone"); if (!d) return false;
   d.open = true; SS.set("gdone", true);
+  hydrateLazy(d);
   const row = d.querySelector(`[data-gid="${CSS.escape(id)}"]`); if (!row) return false;
   row.classList.add("hl"); row.scrollIntoView({block: "center"}); setTimeout(() => row.classList.remove("hl"), 2500);
   return true;
 }
-function groupsCard() {
-  if (!D.groups.length) return "";
-  const order = {"运行中": 0, "排队中": 1, "有失败": 2, "跑完待汇总": 3, "未排队": 4, "完成": 5};   // 未完成的在上，完成的沉到下面
+function groupRowHtml(g) {
+  const gBar = segBar([[g.done, 1], [g.running, .5], [g.failed, 1, "var(--bad)"], [g.queued, .16]].map(([cnt, op, c]) => ({w: g.total ? cnt / g.total * 100 : 0, bg: c || g.color, op})), {cls: "meter", style: "margin:0;height:8px"});
+  const st = g.status === "有失败" ? badge("有失败", "b-bad") : g.status === "跑完待汇总" ? badge("待汇总", "b-warn") : g.status === "完成" ? badge("完成", "b-ok")
+    : g.status === "未排队" ? `<span class="mut sm">未排队</span>` : `<span class="sm num">${tsNear(g.eta_ts)}</span>`;
+  return `<div class="grow" data-gid="${esc(g.id)}" ${tip(`${g.label}\n完成 ${g.done} · 运行 ${g.running} · 排队 ${g.queued} · 失败 ${g.failed}` + (g.eta_ts ? `\n预计完成 ${ts(g.eta_ts)}` : "") + (g.ratios.length ? "\n实际 / 估时：\n" + g.ratios.map(ratioText).join("\n") : "")
+    + (g.status === "跑完待汇总" && g.done_when ? `\n任务都跑完了；汇总完在 ${g.done_when.file} 里勾上这一项（有一行匹配 ${g.done_when.pattern}）就记完成` : ""))}>
+    <span class="row" style="gap:6px"><span class="dot" style="background:${g.color}"></span><span class="ell">${esc(g.label)}</span></span>
+    ${gBar}
+    <span class="mono num" style="text-align:right">${g.done}/${g.total}</span><span style="text-align:right">${st}</span></div>`;
+}
+function groupsDoneList() {
   const fin = g => Math.max(0, ...D.jobs.filter(j => j.group === g.id).map(j => j.end_ts || 0));
   const many = D.groups.length > COMPACT.groups;
   const old = g => g.status === "完成" && (many || fin(g) < NOW - 86400);
-  const row = g => {
-    const gBar = segBar([[g.done, 1], [g.running, .5], [g.failed, 1, "var(--bad)"], [g.queued, .16]].map(([cnt, op, c]) => ({w: g.total ? cnt / g.total * 100 : 0, bg: c || g.color, op})), {cls: "meter", style: "margin:0;height:8px"});
-    const st = g.status === "有失败" ? badge("有失败", "b-bad") : g.status === "跑完待汇总" ? badge("待汇总", "b-warn") : g.status === "完成" ? badge("完成", "b-ok")
-      : g.status === "未排队" ? `<span class="mut sm">未排队</span>` : `<span class="sm num">${tsNear(g.eta_ts)}</span>`;
-    return `<div class="grow" data-gid="${esc(g.id)}" ${tip(`${g.label}\n完成 ${g.done} · 运行 ${g.running} · 排队 ${g.queued} · 失败 ${g.failed}` + (g.eta_ts ? `\n预计完成 ${ts(g.eta_ts)}` : "") + (g.ratios.length ? "\n实际 / 估时：\n" + g.ratios.map(ratioText).join("\n") : "")
-      + (g.status === "跑完待汇总" && g.done_when ? `\n任务都跑完了；汇总完在 ${g.done_when.file} 里勾上这一项（有一行匹配 ${g.done_when.pattern}）就记完成` : ""))}>
-      <span class="row" style="gap:6px"><span class="dot" style="background:${g.color}"></span><span class="ell">${esc(g.label)}</span></span>
-      ${gBar}
-      <span class="mono num" style="text-align:right">${g.done}/${g.total}</span><span style="text-align:right">${st}</span></div>`;
-  };
-  const gs = [...D.groups].sort((a, b) => (order[a.status] ?? 4) - (order[b.status] ?? 4)), done = gs.filter(old).sort((a, b) => fin(a) - fin(b));
+  return {fin, many, old, done: D.groups.filter(old).sort((a, b) => fin(a) - fin(b))};
+}
+const groupsDoneRowsHtml = () => groupsDoneList().done.map(groupRowHtml).join("");
+function groupsCard() {
+  if (!D.groups.length) return "";
+  const order = {"运行中": 0, "排队中": 1, "有失败": 2, "跑完待汇总": 3, "未排队": 4, "完成": 5};   // 未完成的在上，完成的沉到下面
+  const {fin, many, old, done} = groupsDoneList();
+  const gs = [...D.groups].sort((a, b) => (order[a.status] ?? 4) - (order[b.status] ?? 4));
   // 收起的那一行（#115）：每项一个配色小方块，按跑完时刻从早到晚、与展开的列表同序；每格自己的悬停，点一格定位到列表里那一行（gsqClick）
   // 多于 COMPACT.sq 项时只画最近跑完的那些，最前面一个“…”
   const hov = !matchMedia("(hover: none)").matches, cut = Math.max(0, done.length - COMPACT.sq);
   const sq = (cut ? `<span class="mut" ${tip(`更早跑完的还有 ${cut} 项，点开看`)}>…</span>` : "")
     + done.slice(cut).map(g => `<span class="gsq" data-gsq="${esc(g.id)}" style="background:${g.color}" ${tip(`${g.label}\n完成 ${g.done}/${g.total}${fin(g) ? ` · ${ts(fin(g))} 跑完` : ""}\n${hov ? "点一下" : "再点一下"}定位到下面那一行`)}></span>`).join("");
   const dtip = (many ? `计划项多于 ${COMPACT.groups} 个，完成的都收在这里` : "一天前就跑完的收在这里") + `：${hov ? "移到" : "点"}小方块上看那一项，点这一行展开全部`;
-  const rows = gs.filter(g => !old(g)).map(row).join("") + (done.length ? `<details class="gdone" ${SS.get("gdone", false) ? "open" : ""}>
-    <summary class="sm mut" style="cursor:pointer;padding:4px 0" ${tip(dtip)}>已完成 ${done.length} 项 · ${sum(done.map(g => g.total))} 个任务${many ? "" : "（一天前就跑完的）"}<span class="sqs">${sq}</span></summary><div class="gdl">${done.map(row).join("")}</div></details>` : "");
+  const gdoneOpen = !!SS.get("gdone", false);
+  const rows = gs.filter(g => !old(g)).map(groupRowHtml).join("") + (done.length ? `<details class="gdone" ${gdoneOpen ? "open" : 'data-lazy="gdone"'}>
+    <summary class="sm mut" style="cursor:pointer;padding:4px 0" ${tip(dtip)}>已完成 ${done.length} 项 · ${sum(done.map(g => g.total))} 个任务${many ? "" : "（一天前就跑完的）"}<span class="sqs">${sq}</span></summary><div class="gdl">${gdoneOpen ? done.map(groupRowHtml).join("") : ""}</div></details>` : "");
   const ks = g => (g.ratios.some(x => x.open) ? g.ratios.filter(x => x.open) : g.ratios).map(x => x.k);   // 范围只算还有任务没跑完的类
   const span = g => Math.min(...ks(g)) === Math.max(...ks(g)) ? f1(ks(g)[0], 2) : `${f1(Math.min(...ks(g)), 2)}–${f1(Math.max(...ks(g)), 2)}`;
   const withR = D.groups.filter(g => g.ratios.length && !old(g));
@@ -1381,7 +1398,7 @@ function speedTile(j, sp) {
 }
 
 /* ---------- 资源小图 ---------- */
-function resourcesCard() {
+function resourcesCardInner() {
   const hrs = LS.get("rw", 6), t0 = NOW - hrs * 3600;
   const tile = (label, val, ch, tt) => `<div class="mini" ${tt ? tip(tt) : ""}><div class="row sm"><span class="mut ell">${label}</span><span class="sp"></span><b class="num nw">${val}</b></div>${ch}</div>`;
   const line = (pts, ymax, fmt, o = {}) => chart({series: [{name: "", color: o.color || "var(--accent)", pts}], t0, t1: NOW, ymax, fmt, thr: o.thr});
@@ -1450,11 +1467,14 @@ function resourcesCard() {
     const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : h.error || "失败")}></span> ${esc(h.label)}${h.ephemeral ? " " + ephemeralBadge(h) + (h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}${h.stale ? ` <span class="sm" style="color:var(--bad)">（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
     out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">没有数据</div>`], h.pool_label || ""));
   }
-  const card = `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">资源</span><span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>
+  return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">资源</span><span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>
     <div class="seg">${[6, 24].map(v => `<button data-rw="${v}" class="${v === hrs ? "on" : ""}">${v} 小时</button>`).join("")}</div></div>
     ${out.length ? out.join("") : `<div class="sm mut" style="margin-top:8px">当前可用算力范围内暂无活跃主机。</div>`}</div>`;
-  // 嵌在工作台里时主机资源与主机页重复，默认收起；独立项目页主机数 ≥ 4 时也默认折叠，并提示告警台数（#259）
-  if (EMBED) return `<details class="res" ${SS.get("resOpen", false) ? "open" : ""}><summary>资源（主机按任务的明细见工作台的主机页）</summary>${card}</details>`;
+}
+function resourcesCard() {
+  const open = !!SS.get("resOpen", false);
+  // 嵌在工作台里时主机资源与主机页重复，默认收起；独立项目页主机数 ≥ 4 时也默认折叠，并提示告警台数（#259）；折叠态懒渲染跳过重型 SVG 构建（#519）
+  if (EMBED) return `<details class="res" ${open ? "open" : 'data-lazy="res"'}><summary>资源（主机按任务的明细见工作台的主机页）</summary><div class="lazy-body">${open ? resourcesCardInner() : ""}</div></details>`;
   const activeHosts = D.hosts.filter(h => !h.pool && (!h.returned || retShown(h)));
   if (activeHosts.length >= 4) {
     const hostWarn = h => !h.ok || !!h.stale || !!cpuView(h).level
@@ -1464,9 +1484,9 @@ function resourcesCard() {
     const wtxt = warnHosts.length
       ? ` · <span style="color:var(--bad)">${warnHosts.length} 台有告警（${warnHosts.slice(0, 3).map(h => esc(hostShort(h))).join("、")}${warnHosts.length > 3 ? " 等" : ""}）</span>`
       : "";
-    return `<details class="res" ${SS.get("resOpen", false) ? "open" : ""}><summary>资源 · ${activeHosts.length} 台主机${wtxt}（点此展开/收起）</summary>${card}</details>`;
+    return `<details class="res" ${open ? "open" : 'data-lazy="res"'}><summary>资源 · ${activeHosts.length} 台主机${wtxt}（点此展开/收起）</summary><div class="lazy-body">${open ? resourcesCardInner() : ""}</div></details>`;
   }
-  return card;
+  return resourcesCardInner();
 }
 
 // 项目根下一个目录的叫法（storage.dirs 的 name）：「.」是项目根本层的文件，空串是还没拆开时的整个项目目录（collect.dir_name 同一口径）
@@ -1588,23 +1608,38 @@ function patchJobDetails() {
   const labels = {open: `未完成 (${cnt.open})`, all: `全部 (${cnt.all})`, failed: `失败 (${cnt.failed})`};
   for (const [k, v] of Object.entries(labels)) {
     const b = document.querySelector(`[data-f="${k}"]`);
-    if (b) b.textContent = v;
+    if (b) { b.textContent = v; b.classList.toggle("on", k === filt); }
   }
+  for (const b of document.querySelectorAll("[data-g]")) b.classList.toggle("on", (b.dataset.g || "") === gf);
   const clr = document.querySelector("[data-jq-clear]");
   if (clr) clr.style.display = jq ? "" : "none";
   body.innerHTML = jobDetailsBody(filt, gf, q);
   tipCheck();
 }
-function jobDetails() {
-  if (!D.jobs.length) return "";
+function jobDetailsInner() {
   const filt = LS.get("filter", "open"), gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
   const cnt = jobDetailsCounts(gf, q);
-  const s = `<div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px"><div class="seg">${[["open", `未完成 (${cnt.open})`], ["all", `全部 (${cnt.all})`], ["failed", `失败 (${cnt.failed})`]].map(([k, v]) =>
+  return `<div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px"><div class="seg">${[["open", `未完成 (${cnt.open})`], ["all", `全部 (${cnt.all})`], ["failed", `失败 (${cnt.failed})`]].map(([k, v]) =>
     `<button data-f="${k}" class="${k === filt ? "on" : ""}">${v}</button>`).join("")}</div>
     <div class="jsearch"><input type="search" data-jq value="${esc(jq)}" placeholder="搜任务 / 目录 / 输出" aria-label="搜索任务明细"><button type="button" class="jsearch-x" data-jq-clear title="清空搜索" aria-label="清空搜索" style="${jq ? "" : "display:none"}">×</button></div>
     ${D.groups.length ? `<div class="gfilt"><button data-g="" class="${gf ? "" : "on"}">全部计划项</button>${D.groups.map(g => `<button data-g="${esc(g.id)}" class="${gf === g.id ? "on" : ""}"><span class="dot" style="background:${esc(g.color)}"></span>${esc(g.label)}</button>`).join("")}</div>` : ""}</div>
     <div id="jdet-body">${jobDetailsBody(filt, gf, q)}</div>`;
-  return `<details class="jobs" ${SS.get("jobsOpen", false) ? "open" : ""}><summary>任务明细（${D.jobs.length}）</summary>${s}</details>`;
+}
+function jobDetails() {
+  if (!D.jobs.length) return "";
+  const open = !!SS.get("jobsOpen", false);
+  return `<details class="jobs" ${open ? "open" : 'data-lazy="jobs"'}><summary>任务明细（${D.jobs.length}）</summary><div class="lazy-body">${open ? jobDetailsInner() : ""}</div></details>`;
+}
+function hydrateLazy(det) {
+  const kind = det?.dataset?.lazy;
+  if (!kind) return false;
+  det.removeAttribute?.("data-lazy");
+  const box = det.querySelector?.(".gdl, .lazy-body");
+  if (!box) return false;
+  if (kind === "gdone") box.innerHTML = groupsDoneRowsHtml();
+  else if (kind === "res") box.innerHTML = resourcesCardInner();
+  else if (kind === "jobs") box.innerHTML = jobDetailsInner();
+  return true;
 }
 
 const EMBED = (() => { try { return window.top !== window.self; } catch (e) { return true; } })();
@@ -1612,6 +1647,7 @@ function render() {
   const app = document.getElementById("app");
   if (!D) { app.textContent = "没有数据"; return; }
   chN = 0;
+  for (const k of Object.keys(CH)) delete CH[k];
   let h = topline() + kpis();
   if (D.lanes.length) h += timelineCard();
   if (D.groups.length || D.lanes.length) h += `<div class="cols">${groupsCard()}${D.lanes.length ? runningCard() : ""}</div>`;
@@ -1661,11 +1697,13 @@ function redraw() {
 }
 document.addEventListener("selectionchange", () => { if (PENDING) redraw(); });
 document.addEventListener("focusout", () => setTimeout(() => { if (PENDING) redraw(); }));
+let JQ_T = 0;
 document.addEventListener("input", e => {
   const t = e.target?.closest?.("[data-jq]");
   if (!t) return;
   SS.set("jq", t.value);
-  patchJobDetails();
+  clearTimeout(JQ_T);
+  JQ_T = setTimeout(() => { JQ_T = 0; patchJobDetails(); }, 150);
 });
 document.addEventListener("click", e => {
   const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-rw],[data-rv],[data-f],[data-g],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
@@ -1674,7 +1712,7 @@ document.addEventListener("click", e => {
   else if (t.matches("[data-now]")) collectNow();
   else if (t.matches("[data-pool-jump]")) {
     const res = document.querySelector("details.res");
-    if (res) { res.open = true; SS.set("resOpen", true); }
+    if (res) { res.open = true; SS.set("resOpen", true); hydrateLazy(res); }
     const poolName = t.dataset.poolJump;
     const target = (poolName && [...document.querySelectorAll("#res-sec .hgrp")].find(x => x.dataset.pool === poolName)) || res || document.getElementById("res-sec");
     target?.scrollIntoView?.({behavior: "smooth", block: "start"});
@@ -1685,11 +1723,12 @@ document.addEventListener("click", e => {
   else if (t.dataset.tlhf) { LS.set("tlhost", t.dataset.tlhf); drawTimeline(); }
   else if (t.dataset.rw) { LS.set("rw", +t.dataset.rw); rerender(); }
   else if (t.dataset.rv) { LS.set("runview", t.dataset.rv); rerender(); }
-  else if (t.dataset.f) { LS.set("filter", t.dataset.f); rerender(); }
-  else if (t.matches("[data-g]")) { LS.set("gfilter", t.dataset.g); rerender(); }
-  else if (t.dataset.more) { const m = SS.get("more", {}); m[t.dataset.more] = Math.max(JDET_INIT, Number(m[t.dataset.more]) || JDET_INIT) + JDET_STEP; SS.set("more", m); rerender(); }
-  else if (t.dataset.less) { const m = SS.get("more", {}); delete m[t.dataset.less]; SS.set("more", m); rerender(); }
+  else if (t.dataset.f) { LS.set("filter", t.dataset.f); patchJobDetails(); }
+  else if (t.matches("[data-g]")) { LS.set("gfilter", t.dataset.g); patchJobDetails(); }
+  else if (t.dataset.more) { const m = SS.get("more", {}); m[t.dataset.more] = Math.max(JDET_INIT, Number(m[t.dataset.more]) || JDET_INIT) + JDET_STEP; SS.set("more", m); patchJobDetails(); }
+  else if (t.dataset.less) { const m = SS.get("more", {}); delete m[t.dataset.less]; SS.set("more", m); patchJobDetails(); }
   else if (t.matches("[data-jq-clear]")) {
+    clearTimeout(JQ_T); JQ_T = 0;
     SS.set("jq", "");
     const inp = document.querySelector("[data-jq]");
     if (inp) inp.value = "";
@@ -1724,7 +1763,12 @@ document.addEventListener("change", e => {
   const t = e.target.closest?.("[data-tlhsel]");
   if (t) { LS.set("tlhost", t.value || "all"); drawTimeline(); }
 });
-document.addEventListener("toggle", e => { if (e.target.matches?.("details")) saveView(); }, true);
+document.addEventListener("toggle", e => {
+  if (e.target.matches?.("details")) {
+    if (e.target.open) hydrateLazy(e.target);
+    saveView();
+  }
+}, true);
 // 鼠标悬停任务条高亮它的上下游（depHover）；触屏、触控笔由点击（tapTwice）管，拖动平移时不换
 document.addEventListener("pointerover", e => {
   if (e.pointerType !== "mouse" || TL.d?.moved) return;
@@ -1733,8 +1777,19 @@ document.addEventListener("pointerover", e => {
 });
 window.addEventListener("beforeunload", saveView);
 let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(drawTimeline, 150); });
-function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); rebuildHist(d); }
-let lastDraw = Date.now();
+function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d); rebuildHist(d); }
+let lastDraw = Date.now(), lastPollOk = Date.now();
+let FRAME_ACTIVE = (() => { try { return !window.frameElement?.hidden; } catch (e) { return true; } })();
+let POLL_CTL = null;
+const frameVisible = () => { try { return FRAME_ACTIVE && !window.frameElement?.hidden; } catch (e) { return FRAME_ACTIVE; } };
+window.setActive = function setActive(on) {
+  const next = !!on;
+  if (FRAME_ACTIVE === next) return;
+  FRAME_ACTIVE = next;
+  if (!next) { POLL_CTL?.stop(); return; }
+  if (Date.now() - lastPollOk >= 15000) poll();
+  POLL_CTL?.start();
+};
 // 不自动重试：首屏同步渲染不等它，后台按当前时间线窗口异步拉取；连不上就先用页面里的快照画，没取到（EVOK 为假）由下一轮定时取数补（#177、#509）
 let EVOK = false, EV_DAYS = 0, EV_INFLIGHT = 0, EV_REQ = 0, EV_PROM = null;
 function evNeedDays() {
@@ -1779,38 +1834,48 @@ function ensureEvents() {
   }
 }
 async function poll() {
+  if (!frameVisible()) return;
   const was = OFFLINE, gen = NOW;
   let unchanged = false;
   try {
     const res = await etagFetch("snapshot.json");
     OFFLINE = pollNet(null);
+    lastPollOk = Date.now();
     if (res.notModified) unchanged = true;
     else setData(res.body);
   } catch (e) { OFFLINE = pollNet(e, poll); }
-  const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
-  if (!unchanged && NOW !== gen) await loadEvents(evNeedDays(), {force: true});
-  else if (evMiss) await loadEvents();
   if (NOW !== gen || OFFLINE !== was) tellTop();
-  if (TL.d) return;                                 // 正在拖时间线：等松手后的下一轮再重画
-  // 有新数据（含补到的事件）、连通状态变了、上一次被挡住没画（选区放久了也照画，见 editing），或过了一分钟（刷新“几分钟未更新”的提示）才重画
-  if ((!unchanged && NOW !== gen) || (evMiss && EVOK) || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000) redraw();
+  const hasNew = !unchanged && NOW !== gen;
+  const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
+  if (!TL.d && (hasNew || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000)) redraw();
+  // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
+  if (hasNew) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed && !TL.d) drawTimeline(); });
+  else if (evMiss) loadEvents().then(changed => { if (changed && !TL.d) drawTimeline(); });
 }
 async function collectNow() {
   BUSY = true; rerender(); tellTop();
+  let gotNew = false;
   try {
-    const r = await postJSON("collect", {}, {retry: true, onWait: () => { OFFLINE = netText("poll"); rerender(); tellTop(); }});     // 做两遍也没事：连不上自动重试
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const j = await r.json();
-    setData(j); OFFLINE = null; etagClear("snapshot.json"); etagClear("events.json");
-    await loadEvents(evNeedDays(), {force: true});
-  } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
+    const r = await postJSON("collect", {}, {retry: true, timeoutMs: 50000, onWait: () => { OFFLINE = netText("poll"); rerender(); tellTop(); }});     // 做两遍也没事：连不上自动重试
+    if (r.status === 504) {
+      const j = await r.json().catch(() => ({}));
+      OFFLINE = j.error || "后台仍在采集，页面将自动刷新";
+    } else if (!r.ok) {
+      throw new Error("HTTP " + r.status);
+    } else {
+      const j = await r.json();
+      setData(j); OFFLINE = null; lastPollOk = Date.now(); etagClear("snapshot.json"); etagClear("events.json");
+      gotNew = true;
+    }
+  } catch (e) { OFFLINE = e?.timeout ? e.message : "立即采集失败：" + (e.message || e); }
   BUSY = false; rerender(); lastDraw = Date.now(); tellTop();
+  if (gotNew) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed && !TL.d) drawTimeline(); });
 }
 // 嵌在看板里：看板顶栏显示这里的更新时间、采集中与连不上的提示（经 embedState 取），立即采集也由看板调 collectNow
 function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
 function tellTop() { if (EMBED) try { parent.frameChanged?.(); } catch (e) {} }
 function first() { render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
-if (LIVE) { first(); visPoll(poll, 15000); loadEvents().then(changed => { if (changed && !TL.d) drawTimeline(); }); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
+if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(changed => { if (changed && !TL.d) drawTimeline(); }); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
 else { first(); setTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }
 </script>
 </body>

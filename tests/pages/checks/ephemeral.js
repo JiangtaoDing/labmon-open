@@ -271,11 +271,14 @@ module.exports = function register(ctx) {
     has(drwHtml, "近期使用情况"); has(drwHtml, 'class="colab-usage-chart"'); has(drwHtml, 'class="colab-bar-fill"');
     ok(!drwHtml.includes('class="colab-usage-svg"'), "抽屉内柱状图应复用纯 CSS Flex 实现");
     has(drwHtml, 'data-ephstop="open"'); has(drwHtml, 'data-ephclean="open"');
-    // 保持抽屉打开时，快照更新（D.generated 变化）应自动刷新近期用量（Codex P2 回归）
+    // #519：近期用量按 60s TTL + ETag 刷新，快照生成时间戳每 15s 变化时不强刷，超 TTL 后自动刷新
     const usageCallsBefore = calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length;
     run(C, "D.generated += 15; render(false);");
     await new Promise(r => setTimeout(r, 0));
-    ok(calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length > usageCallsBefore, "快照更新后保持打开的抽屉应自动刷新近期用量");
+    ok(calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length === usageCallsBefore, "TTL 内快照更新不应强刷近期用量");
+    run(C, "ACC.colabUsageAt.ts -= COLAB_USAGE_TTL_MS + 1000; render(false);");
+    await new Promise(r => setTimeout(r, 0));
+    ok(calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length > usageCallsBefore, "超过 TTL 后保持打开的抽屉应自动刷新近期用量");
     // 抽屉内停机与清理使用 where="colab"
     run(C, 'ephStopAct("open", {host: "colab-t4-01", where: "colab"})');
     has(el(C, "drwp").innerHTML, "确认停止");
@@ -421,8 +424,8 @@ module.exports = function register(ctx) {
     has(h, "Colab L4 已释放"); has(h, "已释放");
     has(h, "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1");
     has(h, "临时主机 Colab L4 离线（colab-l4-down）心跳超时离线");
-    // 资源卡：第一台实验室主机（srv-a）仍展示共享盘，临时主机展示云盘与本地盘且 < 1 GiB 标红
-    const rc = run(C, "resourcesCard()"); clean(rc, "ephemeral resourcesCard");
+    // 资源卡：第一台实验室主机（srv-a）仍展示共享盘，临时主机展示云盘与本地盘且 < 1 GiB 标红（4 台默认折叠懒渲染，展开后核对）
+    const rc = run(C, 'SS.set("resOpen", true); resourcesCard()'); clean(rc, "ephemeral resourcesCard");
     has(rc, "Google Drive"); has(rc, "Colab 本地盘"); has(rc, "云盘"); has(rc, "余 0.6 GiB");
     has(rc, "84%", "项目页临时主机资源卡应按 hd.busy 展示滑窗平均 GPU 利用率");
     has(rc, 'style="color:var(--bad)">余 0.6 GiB</span>', "云盘低于 1 GiB 标红");

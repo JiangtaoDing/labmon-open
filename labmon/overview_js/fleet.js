@@ -109,16 +109,35 @@ function nameSum(names) {
   return `<div class="mut" ${names.length > by.size ? tip(names.join("\n")) : ""}>${esc(txt)}</div>`;
 }
 const KA = "color-mix(in srgb, var(--muted) 45%, transparent)";
-// 近 7 天逐小时：上排是这一小时占多数的状态，下排绿色深浅是可共享的比例
+// 近 7 天逐小时：上排是这一小时占多数的状态，下排绿色深浅是可共享的比例；卡片态（!big）合并相邻同状态/同透明度段为单张轻量 SVG（#519）
 function hourStrip(x, big) {
   if (!x.strip) return "—";
-  const cell = (c, k) => { const t = x.h0 + k * 3600;     // c[2]：这一小时借给了谁（借出的小时不改色，只在悬停里写）
-    return `<i style="background:${c ? FSC[c[0]] : "var(--soft)"}" ${big ? tip(`${ts(t)} 起的一小时\n${c ? FSN[c[0]] + (c[1] ? `，可共享 ${Math.round(100 * c[1])}%` : "") + (c[2] ? `\n借给 ${c[2].join("、")}` : "") : "没有数据"}`) : ""}></i>`; };
+  if (big) {
+    const cell = (c, k) => { const t = x.h0 + k * 3600;     // c[2]：这一小时借给了谁（借出的小时不改色，只在悬停里写）
+      return `<i style="background:${c ? FSC[c[0]] : "var(--soft)"}" ${tip(`${ts(t)} 起的一小时\n${c ? FSN[c[0]] + (c[1] ? `，可共享 ${Math.round(100 * c[1])}%` : "") + (c[2] ? `\n借给 ${c[2].join("、")}` : "") : "没有数据"}`)}></i>`; };
+    return `<div><div class="hs big">${x.strip.map(cell).join("")}</div>
+      <div class="hs sh">${x.strip.map(c => `<i style="background:var(--ok);opacity:${c ? c[1] : 0}"></i>`).join("")}</div></div>`;
+  }
+  const st = x.strip, n = st.length || 168;
+  let rects = "";
+  for (let i = 0; i < st.length; ) {
+    const fill = st[i] ? FSC[st[i][0]] : "var(--soft)";
+    let j = i + 1;
+    while (j < st.length && (st[j] ? FSC[st[j][0]] : "var(--soft)") === fill) j++;
+    rects += `<rect x="${i}" y="0" width="${j - i}" height="7" fill="${fill}"/>`;
+    i = j;
+  }
+  for (let i = 0; i < st.length; ) {
+    const op = st[i] && st[i][1] ? Number(st[i][1]) : 0;
+    let j = i + 1;
+    while (j < st.length && ((st[j] && st[j][1] ? Number(st[j][1]) : 0) === op)) j++;
+    if (op > 0) rects += `<rect x="${i}" y="8.2" width="${j - i}" height="1.8" fill="var(--ok)" opacity="${op}"/>`;
+    i = j;
+  }
   const s7 = x.s7 || {}, f = s7.frac || {};
   const sum = s7.n ? `近 7 天（有数据 ${s7.hours} 小时）：` + Object.keys(FSN).filter(k => f[k]).map(k => `${FSN[k]} ${Math.round(100 * f[k])}%`).join("，")
     + `\n可共享 ${Math.round(100 * s7.share)}%` : "近 7 天还没有数据";
-  return `<div ${big ? "" : tip(sum + "\n上排：每小时占多数的状态；下排：可共享的比例")}><div class="hs${big ? " big" : ""}">${x.strip.map(cell).join("")}</div>
-    <div class="hs sh">${x.strip.map(c => `<i style="background:var(--ok);opacity:${c ? c[1] : 0}"></i>`).join("")}</div></div>`;
+  return `<div ${tip(sum + "\n上排：每小时占多数的状态；下排：可共享的比例")}><svg class="hs-svg" viewBox="0 0 ${n} 10" preserveAspectRatio="none" aria-hidden="true">${rects}</svg></div>`;
 }
 const fLegend = (extra = "") => `<div class="legend">${Object.keys(FSN).map(k => `<span><span class="dot" style="background:${FSC[k]}"></span>${FSN[k]}</span>`).join("")}${extra}
   <span><span class="dot" style="background:var(--soft);border:1px solid var(--line)"></span>没有数据</span><span><span class="dot" style="background:var(--ok)"></span>下排：可共享（越深越多）</span></div>`;
@@ -292,7 +311,8 @@ function poolGroup([p, priv]) {
 }
 // 独立主机唯一列表与元数据缓存（#/fleet/standalone 与侧栏/顶栏共用；LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置）
 const standaloneHosts = () => (D.hosts || []).filter(h => h.standalone);
-const STANDALONE_META = {byId: {}, at: 0, gen: 0, load: false, err: null};
+const STANDALONE_META = {byId: {}, at: 0, load: false, err: null};
+const STANDALONE_META_TTL_MS = 60000;
 let SWK_MSG = null, SWK_ERR = null, SWK_T = 0;
 function standaloneLeave(r) {
   const inStandalone = (r.kind === "fleet" && r.tab === "standalone") || r.drw?.k === "host";
@@ -302,24 +322,28 @@ function standaloneLeave(r) {
   }
 }
 function standaloneMetaNeed() {
-  const stale = !STANDALONE_META.at || (D.generated && STANDALONE_META.gen !== D.generated);
+  const stale = !STANDALONE_META.at || (Date.now() - STANDALONE_META.at >= STANDALONE_META_TTL_MS);
   if (LIVE && ME && !STANDALONE_META.load && stale) standaloneLoad();
 }
 async function standaloneLoad() {
   if (STANDALONE_META.load || !LIVE || !ME) return;
   STANDALONE_META.load = true;
   STANDALONE_META.at = Date.now();
-  STANDALONE_META.gen = D.generated || 0;
+  let unchanged = false;
   try {
-    const r = await api("api/hosts", {cache: "no-store"}, {retry: true}), j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-    const byId = {};
-    for (const h of j.hosts || []) if (h?.id && h.standalone && !h.returned) byId[h.id] = h;
-    STANDALONE_META.byId = byId;
-    STANDALONE_META.err = null;
+    const res = await etagFetch("api/hosts", "api/hosts", {retry: true});
+    if (res.notModified) {
+      unchanged = true;
+      STANDALONE_META.err = null;
+    } else {
+      const byId = {};
+      for (const h of res.body?.hosts || []) if (h?.id && h.standalone && !h.returned) byId[h.id] = h;
+      STANDALONE_META.byId = byId;
+      STANDALONE_META.err = null;
+    }
   } catch (e) { STANDALONE_META.err = e.message || String(e); }
   STANDALONE_META.load = false;
-  render(false);
+  if (!unchanged) render(false);
 }
 // 独立主机 worker 启停（#448、#483、#481）：启动直接复用 storage.js 的唯一 workerStartBtn；停止严格排除他人个人主机
 const canStopStandaloneWorker = h => !!(h && h.standalone && h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (ME.admin || canCtrlOwnExtWorker(h)));

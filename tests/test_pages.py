@@ -128,6 +128,26 @@ class PagesTest(unittest.TestCase):
         self.assertIn(sentinel, pg_ext)
         self.assertLess(len(ov_ext), len(self.html["overview"]) // 3)
         self.assertLess(len(pg_ext), len(self.html["page"]) // 2)
+        # #519：<head> 预加载顺序（CSS + defer JS 均在 </head> 与 application/json DATA 之前）+ 紧凑 JSON
+        for label, html, css_n, js_n in (
+            ("overview", ov_ext, f"assets/{ov_css}", f"assets/{ov_js}"),
+            ("page", pg_ext, f"../../assets/{pg_css}", f"../../assets/{pg_js}"),
+        ):
+            head_end = html.index("</head>")
+            data_pos = html.index('<script id="labmon-data" type="application/json">')
+            css_pos = html.index(f'href="{css_n}"')
+            c_pos = html.index(f'src="{css_n.rsplit("/", 1)[0]}/{common_js}" defer')
+            j_pos = html.index(f'src="{js_n}" defer')
+            self.assertTrue(css_pos < c_pos < j_pos < head_end < data_pos, f"{label} <head> 预加载顺序不对")
+            self.assertIn('JSON.parse(document.getElementById("labmon-data").textContent)', html)
+        # #519：HTTP 拆分模式 fill(..., compact=True) 输出紧凑 JSON（无冗余空格）且 login.html 保持内联并复用内存模板缓存
+        compact = C.fill("/*__DATA__*/null", "DATA", {"a": 1, "b": ["x", "<tag>"]}, compact=True)
+        self.assertEqual(compact, '{"a":1,"b":["x","\\u003ctag>"]}')
+        self.assertIn(f'"sentinel":"{sentinel}"', ov_ext)
+        self.assertNotIn("login.", " ".join(assets))
+        lg1 = C._inline_template("login.html")
+        lg2 = C._inline_template("login.html")
+        self.assertIs(lg1, lg2)
 
     def test_overview_js_split_and_inlining(self):
         """#168 第 3 步：overview_js/*.js 全部内联进 overview.html、可单独通过语法检查，且数据里的占位符不被二次展开。"""

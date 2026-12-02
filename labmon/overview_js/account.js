@@ -702,28 +702,30 @@ function colabSummaryParts(M) {
   if (!parts.length) parts.push("尚未同步余额");
   return {active, liveColabs, parts};
 }
-const COLAB_USAGE_TTL_MS = 30000;
+const COLAB_USAGE_TTL_MS = 60000;
 async function colabUsageLoad(days = 7) {
   const d = Number(days) === 30 ? 30 : 7;
   const seq = ++ACC.colabUsageReq;
-  const gen = D.generated || 0;
   ACC.colabUsageLoad = true;
   ACC.colabUsageErr = null;
+  let unchanged = false;
   try {
-    const r = await api(`api/ephemeral/usage?days=${d}`, {cache: "no-store"}, {retry: true});
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    const res = await etagFetch(`api/ephemeral/usage?days=${d}`, `ephemeral:usage:${d}`, {retry: true});
     if (seq !== ACC.colabUsageReq) return;
-    ACC.colabUsage = j;
-    ACC.colabUsageAt = {days: d, ts: Date.now(), gen};
+    if (res.notModified) {
+      unchanged = true;
+    } else {
+      ACC.colabUsage = res.body;
+    }
+    ACC.colabUsageAt = {days: d, ts: Date.now()};
     ACC.colabUsageErr = null;
   } catch (e) {
     if (seq !== ACC.colabUsageReq) return;
-    ACC.colabUsageAt = {days: d, ts: Date.now(), gen};
+    ACC.colabUsageAt = {days: d, ts: Date.now()};
     ACC.colabUsageErr = "读取近期用量失败：" + (e.message || e);
   }
   ACC.colabUsageLoad = false;
-  render(false);
+  if (!unchanged) render(false);
 }
 const colabNum = v => {
   const n = Number(v);
@@ -763,7 +765,6 @@ function colabUsageSec(opts = {}) {
   const days = ACC.colabUsageDays === 30 ? 30 : 7;
   const at = ACC.colabUsageAt;
   const stale = !at || at.days !== days
-    || (D.generated && at.gen !== D.generated)
     || (Date.now() - at.ts >= COLAB_USAGE_TTL_MS);
   if (LIVE && ME && !ACC.colabUsageLoad && stale) colabUsageLoad(days);
   const U = (ACC.colabUsage && Number(ACC.colabUsage.days) === days)
