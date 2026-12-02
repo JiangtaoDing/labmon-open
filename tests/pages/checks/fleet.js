@@ -894,6 +894,163 @@ module.exports = function register(ctx) {
     ok(!hUser.includes("pool-cand"), "普通用户不应看到管理员池外候选资源条");
   });
 
+  t("overview", "#496 算力池页区分 GPU 与 CPU 占用：双水位条、卡槽算力/显存双微条、机架卡 CPU 栏与纯 CPU 任务脱敏", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const mkGpu = (i, prefix, name, used, total, util) => ({i, uuid: `${prefix}-${i}`, name, used, total, free: total - used, util});
+    // 1. 混跑主机：1 张 GPU 被 proj-a 占用（算力 62%、显存 12/48G）+ 2 个纯 CPU 任务（1 个 proj-a、1 个他人匿名）
+    const hMix = {
+      id: "srv-mix", label: "srv-mix（混跑）", pool_id: "shared", pool_label: "共有算力池",
+      worker_up: true, error: null, lease_end: NOW + 24 * 3600,
+      status: {
+        t: NOW - 5,
+        info: {
+          cpu_quota: 17, nproc: 32, cpu_used: 8.2,
+          gpus: [
+            mkGpu(0, "GPU-M", "NVIDIA RTX A6000", 12288, 49152, 62),
+            mkGpu(1, "GPU-M", "NVIDIA RTX A6000", 0, 49152, 0),
+          ],
+        },
+        running: [
+          {project: "proj-a", name: "alpha_gpu", gpus: ["GPU-M-0"], hold: false, t0: NOW - 1200, est_min: 40, use: {cores: 2.0}},
+          {project: "proj-a", name: "alpha_cpu_prep", gpus: [], hold: false, t0: NOW - 600, est_min: 20, use: {cores: 3.1}},
+          {project: "proj-secret", name: "secret_cpu_etl", gpus: [], hold: false, t0: NOW - 500, est_min: 30, use: {cores: 2.5}},
+          {project: "proj-a", name: "hold_wait", gpus: [], hold: true, t0: NOW - 100},
+        ],
+        external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+      },
+      busy: [{i: 0, now: 62, m10: 62, h1: 62, cov: 3600}, {i: 1, now: 0, m10: 0, h1: 0, cov: 3600}],
+    };
+    // 2. 纯 CPU 无卡主机：高核数超过配额，检验总宽 clamp 不溢出
+    const hCpuOnly = {
+      id: "srv-cpu-only", label: "srv-cpu-only（纯CPU）", pool_id: "shared", pool_label: "共有算力池",
+      worker_up: true, error: null, lease_end: null,
+      status: {
+        t: NOW - 5,
+        info: {cpu_quota: 8, nproc: 16, cpu_used: 9.5, gpus: []},
+        running: [
+          {other: true, project: null, name: null, gpus: [], hold: false, t0: NOW - 300, use: {cores: 10.2}},
+        ],
+        external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+      },
+      busy: [],
+    };
+    // 3. 8 卡主机：检验 8 卡紧凑显存与算力双微条
+    const h8 = {
+      id: "srv-8c", label: "srv-8c（8卡）", pool_id: "shared", pool_label: "共有算力池",
+      worker_up: true, error: null, lease_end: null,
+      status: {
+        t: NOW - 5,
+        info: {cpu_quota: 64, nproc: 128, cpu_used: 16.0, gpus: [0, 1, 2, 3, 4, 5, 6, 7].map(i => mkGpu(i, "GPU-8C", "NVIDIA H100 80GB HBM3", i === 0 ? 40960 : 0, 81920, i === 0 ? 75 : 0))},
+        running: [{project: "proj-a", name: "alpha_h100_0", gpus: ["GPU-8C-0"], hold: false, t0: NOW - 300, use: {cores: 4.0}}],
+        external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+      },
+      busy: [{i: 0, now: 75, m10: 75, h1: 75, cov: 3600}],
+    };
+    S.hosts = [hMix, hCpuOnly, h8];
+    S.pool.pools[0].online = 3; S.pool.pools[0].total = 3; S.pool.pools[0].gpus = 10; S.pool.pools[0].free_gpus = 8;
+    S.pool.pools[0].hosts = [
+      {id: "srv-mix", label: hMix.label, online: true, returned: false, drain: false, deadline: false, gpus: 2, free_gpus: 1, running: 3, queued: 1, until: null, lease_end: hMix.lease_end},
+      {id: "srv-cpu-only", label: hCpuOnly.label, online: true, returned: false, drain: false, deadline: false, gpus: 0, free_gpus: 0, running: 1, queued: 0, until: null, lease_end: null},
+      {id: "srv-8c", label: h8.label, online: true, returned: false, drain: false, deadline: false, gpus: 8, free_gpus: 7, running: 1, queued: 0, until: null, lease_end: null},
+    ];
+
+    // 管理员视角（LIVE 下仅本人项目可见，proj-secret 严格脱敏）
+    const A = accCtx(S, ADMIN_ME);
+    const hAdmin = page(A, "#/pool");
+    clean(hAdmin, "#496 管理员算力池页");
+    has(hAdmin, '<span class="pool-wb-lbl">GPU</span>', "池顶应有 GPU 标签行");
+    has(hAdmin, '<span class="pool-wb-lbl">CPU</span>', "池顶应有 CPU 标签行");
+    has(hAdmin, 'class="bar pool-bar pool-bar-cpu"', "池顶应渲染纤细 CPU 水位条");
+    has(hAdmin, "pool-leg-cpu", "池顶 CPU 水位条下方应带图例");
+    has(tips(hAdmin), "srv-mix（混跑）：8.2 / 17.0 核（纯 CPU 2：", "CPU 水位条悬停应包含逐机核数与纯 CPU 任务明细");
+    has(hAdmin, 'class="bar ps-bar ps-bar-u"', "已占用 GPU 卡槽应渲染算力利用率微条");
+    has(hAdmin, '<span class="ps-blbl">算</span>', "已占用 GPU 卡槽应标示算力微条");
+    has(hAdmin, '<span class="ps-blbl">存</span>', "已占用 GPU 卡槽应标示显存微条");
+    has(hAdmin, '<span class="ps-bval num">62%</span>', "已占用 GPU 卡槽应展示去保活算力百分比");
+    has(hAdmin, '<span class="ps-bval num">12/48G</span>', "2/4 卡槽应展示显存已用/总量");
+    has(hAdmin, '<span class="ps-bval num">40G</span>', "8 卡槽应紧凑展示显存用量避免压字");
+    has(hAdmin, 'class="prc-cpu"', "在线机架卡应渲染紧凑 CPU 占用栏");
+    has(hAdmin, 'class="bar prc-cpu-bar"', "机架卡 CPU 栏应复用 segBar");
+    has(hAdmin, "8.2/17.0 核", "混跑主机应展示 CPU 已用/总核数");
+    has(hAdmin, "他人纯 CPU ×1", "他人纯 CPU 任务在机架卡上应匿名显示");
+    has(hAdmin, "GPU 1 · CPU 2 · 排队 1", "存在纯 CPU 任务时底部应明确区分 GPU 与 CPU 运行数");
+    has(hAdmin, "GPU 1 · 排队 0", "无纯 CPU 任务但有 GPU 任务时底部保持紧凑");
+    ok(!hAdmin.includes("proj-secret") && !hAdmin.includes("secret_cpu_etl"), "管理员算力池页与悬停不得泄露非本人纯 CPU 任务或项目名");
+    // 总宽 clamp 核验：所有 bar-fill width 不得超过 100%
+    for (const m of hAdmin.matchAll(/class="bar-fill" style="width:([\d.]+)%"/g)) {
+      ok(parseFloat(m[1]) <= 100.0001, "进度条总宽溢出 100%：" + m[0]);
+    }
+
+    // 普通池成员视角：他人纯 CPU 任务严格脱敏零泄露
+    const SU = JSON.parse(JSON.stringify(S));
+    SU.projects = SU.projects.filter(p => p.id === "proj-a");
+    SU.colors = {"proj-a": "#7F77DD"};
+    delete SU.pool.pools[0].members;
+    const U = accCtx(SU, {...OWNER_ME, admin: false, own: ["proj-a"], pools: ["pool"], pool_member: true});
+    const hUser = page(U, "#/pool");
+    clean(hUser, "#496 普通池成员算力池页");
+    has(hUser, 'class="bar pool-bar pool-bar-cpu"', "普通成员应看到全池 CPU 水位条");
+    has(hUser, "他人纯 CPU ×1", "普通成员应看到匿名他人纯 CPU 徽标");
+    has(hUser, "他人占用", "普通成员悬停与图例中他人纯 CPU 应统一脱敏为他人占用");
+    ok(!hUser.includes("proj-secret") && !hUser.includes("secret_cpu_etl"), "普通成员页面与悬停绝不能泄露他人纯 CPU 项目名或任务名");
+
+    // 无 CPU 数据回退：在线主机无 cpu_quota / nproc 时不报错并优雅降级
+    const SN = JSON.parse(JSON.stringify(S));
+    SN.hosts = [{
+      id: "srv-nocpu", label: "srv-nocpu", pool_id: "shared", pool_label: "共有算力池",
+      worker_up: true, error: null, lease_end: null,
+      status: {t: NOW - 5, info: {gpus: []}, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: []},
+      busy: [],
+    }];
+    SN.pool.pools[0].online = 1; SN.pool.pools[0].total = 1; SN.pool.pools[0].gpus = 0; SN.pool.pools[0].free_gpus = 0;
+    SN.pool.pools[0].hosts = [{id: "srv-nocpu", label: "srv-nocpu", online: true, returned: false, drain: false, deadline: false, gpus: 0, free_gpus: 0, running: 0, queued: 0, until: null, lease_end: null}];
+    const N = accCtx(SN, ADMIN_ME);
+    const hNoCpu = page(N, "#/pool");
+    clean(hNoCpu, "#496 无 CPU 数据回退");
+    has(hNoCpu, "暂无 CPU 数据", "无 CPU 数据时池顶应优雅回退提示");
+    has(hNoCpu, "运行 0 · 排队 0", "无任务时底部应保持运行 0 · 排队 0");
+    ok(!hNoCpu.includes('class="prc-cpu"'), "无 CPU 配额/核数时单机架卡不渲染空 CPU 栏");
+
+    // Codex P2 回归：1) 逐机归一化后再汇总全池 CPU；2) 尚未上报 cpu_used 的主机核数记为「待采集」而不计为空闲
+    const SP = JSON.parse(JSON.stringify(S));
+    SP.hosts = [
+      {
+        id: "srv-n1", label: "srv-n1", pool_id: "shared", pool_label: "共有算力池",
+        worker_up: true, error: null, lease_end: null,
+        status: {
+          t: NOW - 5,
+          info: {cpu_quota: 10, nproc: 10, cpu_used: 2.0, gpus: []},
+          running: [{project: "proj-a", name: "alpha_burst", gpus: [], hold: false, t0: NOW - 60, use: {cores: 4.0}}],
+          external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+        },
+        busy: [],
+      },
+      {
+        id: "srv-n2", label: "srv-n2", pool_id: "shared", pool_label: "共有算力池",
+        worker_up: true, error: null, lease_end: null,
+        status: {t: NOW - 5, info: {cpu_quota: 10, nproc: 10, cpu_used: 8.0, gpus: []}, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: []},
+        busy: [],
+      },
+      {
+        id: "srv-n3", label: "srv-n3", pool_id: "shared", pool_label: "共有算力池",
+        worker_up: true, error: null, lease_end: null,
+        status: {t: NOW - 5, info: {cpu_quota: 10, nproc: 10, cpu_used: null, gpus: []}, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: []},
+        busy: [],
+      },
+    ];
+    SP.pool.pools[0].online = 3; SP.pool.pools[0].total = 3; SP.pool.pools[0].gpus = 0; SP.pool.pools[0].free_gpus = 0;
+    SP.pool.pools[0].hosts = SP.hosts.map(x => ({id: x.id, label: x.label, online: true, returned: false, drain: false, deadline: false, gpus: 0, free_gpus: 0, running: 0, queued: 0, until: null, lease_end: null}));
+    const P = accCtx(SP, ADMIN_ME);
+    const hNorm = page(P, "#/pool");
+    clean(hNorm, "#496 逐机归一化与待采集核数回归");
+    // srv-n1 归一化后纯 CPU 为 2.0 核（非 4.0），srv-n2 系统 8.0 核，srv-n3 10.0 核待采集 -> 已知空闲 10.0 / 30.0 核（非 20.0），bar-fill 总宽 = (2+8+10)/30 = 66.67%
+    has(hNorm, "待采集 <b class=\"num\">10.0</b>", "未上报 cpu_used 的主机核数应标示为待采集");
+    has(hNorm, "空闲 <b class=\"num\">10.0</b><span class=\"mut\"> / 30.0 核</span>", "未知用量主机核数不得计为空闲");
+    has(hNorm, 'class="bar prc-cpu-bar empty-bar"', "单机暂无用量时 CPU 条应使用灰色空态");
+    const cpuBarM = hNorm.match(/class="bar pool-bar pool-bar-cpu"[\s\S]*?class="bar-fill" style="width:([\d.]+)%"/);
+    ok(cpuBarM && Math.abs(parseFloat(cpuBarM[1]) - (20 / 30 * 100)) < 0.2, "全池 CPU 条应先逐机归一化并含待采集段，实际宽：" + (cpuBarM?.[1] || "none"));
+  });
+
   ta("overview", "#448/#483 组内服务器侧栏平级子页、独立主机权限隔离、本人主机 worker 启停、Colab 子页与 #/me 收口", async () => {
     const S = JSON.parse(JSON.stringify(OV));
     const baseH = JSON.parse(JSON.stringify(OV.hosts[0]));
