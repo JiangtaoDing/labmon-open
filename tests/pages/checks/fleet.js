@@ -427,16 +427,16 @@ module.exports = function register(ctx) {
       pools: [{id: "shared", host_id: "pool", label: "共有算力池", hosts: ["srv-a"], members: ["amy", "bob"], exclusive: false, worker_home: "/data/me/labmon", user_root_prefix: "/data/{user}", pending: 1, placed: 1},
               {id: "otherp", host_id: "pool:otherp", label: "另一个池", hosts: ["srv-busy"], members: ["bob"], exclusive: true, worker_home: "/data/me/labmon", user_root_prefix: null, pending: 0, placed: 0}],
       hosts: [
-        {id: "srv-a", label: "srv-a（A6000）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "shared", pool_label: "共有算力池"},
-        {id: "srv-c", label: "srv-c（同域空闲）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null},
-        {id: "srv-busy", label: "srv-busy（他池）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "otherp", pool_label: "另一个池"},
-        {id: "srv-diff", label: "srv-diff（异域）", worker_home: "/data/other/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null},
-        {id: "srv-ind", label: "srv-ind（独立）", worker_home: "~/.local/work/labmon", returned: false, standalone: true, borrow: false, share_host: true, eligible: false, why: "独立主机不共享集群 worker_home，不可入池", pool_id: null, pool_label: null},
+        {id: "srv-a", label: "srv-a（A6000）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "shared", pool_label: "共有算力池", from_fleet: false, fleet_holder: "", can_demote: false, demote_why: ""},
+        {id: "srv-c", label: "srv-c（同域空闲）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null, from_fleet: true, fleet_holder: "OWNER", can_demote: true, demote_why: ""},
+        {id: "srv-busy", label: "srv-busy（他池）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "otherp", pool_label: "另一个池", from_fleet: false, fleet_holder: "", can_demote: false, demote_why: ""},
+        {id: "srv-diff", label: "srv-diff（异域）", worker_home: "/data/other/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null, from_fleet: true, fleet_holder: "PERSON3", can_demote: false, demote_why: "主机上仍有 1 个在跑任务，暂不可撤回常驻"},
+        {id: "srv-ind", label: "srv-ind（独立）", worker_home: "~/.local/work/labmon", returned: false, standalone: true, borrow: false, share_host: true, eligible: false, why: "独立主机不共享集群 worker_home，不可入池", pool_id: null, pool_label: null, from_fleet: false, fleet_holder: "", can_demote: false, demote_why: ""},
       ],
       fleet_servers: [
-        {id: "srv-d", label: "srv-d", holder: "OWNER", pool: "pool-public", state: "monitor_only", status: "仅监控", why: "仅监控，未接入调度（需先在组内页接入调度并登记为常驻 [[hosts]] 才能入池）", can_manage: true},
-        {id: "srv-e", label: "srv-e", holder: "PERSON2", pool: "pool-public", state: "borrowed", status: "借用中", why: "借用中，不可入池（共有算力池仅支持常驻 [[hosts]]，与借卡解耦）", can_manage: false},
-        {id: "srv-off", label: "srv-off", holder: "PERSON3", pool: "pool-priv", state: "off", status: "已关机", why: "已关机，暂不可入池（需先在组内页开机并登记为常驻 [[hosts]]）", can_manage: false},
+        {id: "srv-d", label: "srv-d", holder: "OWNER", pool: "pool-public", state: "monitor_only", status: "仅监控", why: "仅监控，尚未登记为常驻主机（可点击右侧「登记为常驻」以加入算力池）", can_manage: true, can_promote: true},
+        {id: "srv-e", label: "srv-e", holder: "PERSON2", pool: "pool-public", state: "borrowed", status: "借用中", why: "借用中，不可入池（共有算力池仅支持常驻主机，与借卡解耦）", can_manage: false, can_promote: false},
+        {id: "srv-off", label: "srv-off", holder: "PERSON3", pool: "pool-priv", state: "off", status: "已关机", why: "已关机，暂不可登记入池（请先在组内页开机）", can_manage: false, can_promote: false},
       ],
       users: [{name: "amy", fleet_person: "OWNER"}, {name: "bob", fleet_person: "PERSON3"}],
       error: null,
@@ -493,13 +493,38 @@ module.exports = function register(ctx) {
     has(drwNew, '<footer class="dft">');
     has(drwNew, "已归属「另一个池」"); has(drwNew, "独立主机不共享集群 worker_home");
     has(drwNew, "管理员默认有权使用所有算力池"); has(drwNew, "全部普通用户");
-    // #330：明确区分 worker_home 与 user_root_prefix，分节展示其他组内服务器与去组内页引导
+    // #330 / #434：明确区分 worker_home 与 user_root_prefix，分节展示组内服务器并提供一键登记/撤回常驻按钮
     ok(!drwNew.includes("已锁定共享目录"), "不应再出现易混淆的「已锁定共享目录」文案");
+    ok(!drwNew.includes("请先在 hosts.toml 登记为常驻"), "旧静态提示文案应已移除");
     has(drwNew, "池内调度元数据目录"); has(drwNew, "user_root_prefix"); has(drwNew, "{user}"); has(drwNew, "{person}");
-    has(drwNew, "可选调度主机"); has(drwNew, "其他组内服务器（暂不可直接入池 · 3 台）");
-    has(drwNew, "仅监控，未接入调度"); has(drwNew, "借用中，不可入池"); has(drwNew, "已关机，暂不可入池");
+    has(drwNew, "可选调度主机"); has(drwNew, "组内服务器（未登记为常驻 · 3 台）");
+    has(drwNew, "借用中，不可入池"); has(drwNew, "已关机，暂不可登记入池");
+    has(drwNew, 'data-pl="promask" data-v="srv-d"');
+    ok(!drwNew.includes('data-pl="promask" data-v="srv-e"'), "借用中组内服务器不应出现登记为常驻按钮");
+    ok(!drwNew.includes('data-pl="promask" data-v="srv-off"'), "已关机组内服务器不应出现登记为常驻按钮");
+    has(drwNew, 'data-pl="demask" data-v="srv-c"', "源自组内且未入池空闲主机应出现撤回常驻按钮");
+    has(tips(drwNew), "主机上仍有 1 个在跑任务，暂不可撤回常驻");
     has(drwNew, 'href="#/fleet/srv/srv-d"'); has(drwNew, 'href="#/fleet"');
     has(drwNew, "检测到多个不同");
+    // #434：测试「登记为常驻」二次确认勾选与提交后刷新 options，以及「撤回常驻」流程
+    run(A, `poolAct("promask", {v: "srv-d"})`);
+    const drwProm = el(A, "drwp").innerHTML;
+    clean(drwProm, "#434 登记为常驻二次确认弹窗");
+    has(drwProm, "已与持有人（OWNER）说好");
+    ok(/data-pl="promgo"[^>]*disabled/.test(drwProm), "未勾选已与持有人说好时确认登记按钮应禁用");
+    run(A, `poolInput({dataset: {plf: "promAck"}, checked: true}, "change")`);
+    ok(!/data-pl="promgo"[^>]*disabled/.test(el(A, "drwp").innerHTML), "勾选确认后应可提交登记");
+    await run(A, `poolAct("promgo", {v: "srv-d"})`);
+    const promReq = run(A, "POSTED.find(x => x[0] === 'api/fleet/promote')");
+    ok(promReq && promReq[1]?.id === "srv-d" && promReq[1]?.confirmed === true, "登记载荷不对：" + JSON.stringify(promReq));
+    run(A, `poolAct("demask", {v: "srv-c"})`);
+    const drwDem = el(A, "drwp").innerHTML;
+    clean(drwDem, "#434 撤回常驻确认弹窗");
+    has(drwDem, 'data-pl="demgo" data-v="srv-c"');
+    await run(A, `poolAct("demgo", {v: "srv-c"})`);
+    const demReq = run(A, "POSTED.find(x => x[0] === 'api/fleet/demote')");
+    ok(demReq && demReq[1]?.id === "srv-c", "撤回载荷不对：" + JSON.stringify(demReq));
+    run(A, "POSTED = []");
     // 勾选 srv-c 后，异域 srv-diff 自动标灰并显示 worker_home 不同原因；测试 user_root_prefix 校验与保存
     run(A, `poolInput({dataset: {plf: "id"}, value: "gpu2"}, "change");
       poolInput({dataset: {plf: "label"}, value: "GPU 池 2"}, "change");

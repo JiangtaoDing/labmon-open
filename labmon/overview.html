@@ -432,10 +432,13 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .dft > .rn:first-child { margin-top: 0; }
 .dft .pop { top: auto; bottom: calc(100% + 6px); }
 .pl-list { display: flex; flex-direction: column; gap: 2px; }
-.pl-row { display: flex; align-items: flex-start; gap: 8px; padding: 7px 8px; border-radius: 7px; cursor: pointer; }
+.pl-row { display: flex; align-items: flex-start; gap: 8px; padding: 7px 8px; border-radius: 7px; cursor: pointer; flex-wrap: wrap; }
 .pl-row:hover:not(.mut) { background: var(--soft); }
 .pl-row.mut { cursor: default; opacity: .68; }
 .pl-row input { margin: 3px 0 0; flex: none; }
+.pl-lbl { display: flex; align-items: flex-start; gap: 8px; flex: 1 1 200px; min-width: 0; cursor: pointer; }
+.pl-row.mut .pl-lbl { cursor: default; }
+.pl-ops { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
 .pl-m { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .pl-t { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 /* 算力池页可视化改版（#437）：全池 GPU 水位条 + 主机实体卡槽矩阵 + 紧凑待放流 + 池外候选轻量条 */

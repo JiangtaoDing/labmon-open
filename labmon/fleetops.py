@@ -355,6 +355,17 @@ def steps_of(kind: str, cfg: dict, ids: list[str], person: str | None = None) ->
     return SYNC_STEPS
 
 
+def _check_hosted_fleet(cfg: dict, ids, kind: str) -> None:
+    """源自 [[fleet.servers]] 且已登记为常驻 [[hosts]] 的服务器，关机/换人/换节点前须先移出算力池并撤回常驻登记（#434）。"""
+    if kind not in ("off", "swap", "move") or not ids:
+        return
+    hf = C.hosts_file()
+    raw_hosts = [dict(h) for h in (C._read_toml(hf).get("hosts") or []) if isinstance(h, dict)] if hf.exists() else []
+    hosted = [s["id"] for s in cfg.get("servers") or [] if s["id"] in ids and C.member_manage_state(s, raw_hosts).get("hosted")]
+    if hosted:
+        raise P.PlatformError(f"{'、'.join(hosted)} 已登记为常驻主机 [[hosts]]：请先在算力池管理中移出算力池并撤回常驻登记，再{OP_NAMES[kind]}")
+
+
 def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:
     """开始前的本地检查（不连平台）：选的服务器、人、池、规格。续租、开保活、关机、换人、换节点也可以选自用主机。"""
     known, off = {x["id"] for x in (cfg["servers"] if kind == "open" else FB.slots(cfg))}, F.off_servers()
@@ -366,6 +377,7 @@ def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:
         lent = [s["id"] for s in cfg["servers"] if s["id"] in ids and F.borrowed(s)]
         if lent:
             raise P.PlatformError(f"{'、'.join(lent)} 正借来在用：先在它的「借用」里还掉（若已被平台停掉连不上，先点「与平台核对」，确认作业不在运行后会自动归还），再{OP_NAMES[kind]}")
+    _check_hosted_fleet(cfg, ids, kind)
     if kind in ("off", "swap", "move", "open", "recover") and len(ids) > 1:
         raise P.PlatformError("关机、换人、换节点、开机与自动拉起一次一台")
     if kind == "open":
@@ -1264,6 +1276,7 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
     name = old["holder"] if kind == "move" and old else (person or (prev or {}).get("holder"))
     r = _Run(pace)
     try:
+        _check_hosted_fleet(cfg, ids, kind)
         url, user = platform_conf(cfg)
         login(r, cli, code, user, password)
         notes, oj, roles, plan = [], None, [], None

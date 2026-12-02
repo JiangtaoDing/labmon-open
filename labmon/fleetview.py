@@ -168,7 +168,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
                                    "away": parse_time(s.get("borrow_away")), "returned": parse_time(s.get("borrow_returned"))} if s.get("borrow_since") else None,   # 时刻都是 epoch 秒
                         # 借得了（对方空着或轻用）的：对方在用什么、借来用时给对方留的量（按对方近 7 天轻用时的用量推荐）
                         "using": B.using(smp) if smp else "",
-                        "reserve": B.reserve_for(s["id"], t) if smp and not o and not st.get("down") and not F.borrowed(s) and B.can_borrow(smp) else None})
+                        "reserve": B.reserve_for(s["id"], t) if smp and not o and not st.get("down") and not F.borrowed(s) and not ms.get("hosted") and B.can_borrow(smp) else None})
     mine = []
     for x in FB.mine(cfg, hosts or []):                  # 自用主机：使用记录与组内服务器同一套（fleet.record_mine 记的）
         rows = _rows(x["id"], accs.get(x["id"]))

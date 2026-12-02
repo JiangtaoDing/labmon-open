@@ -1557,6 +1557,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.board.overview.wake.set()
                 log(f"算力池：{msg}（{who.name}）")
                 return self._json(200, {"msg": msg})
+            if act == "fleet/promote":                 # 组内服务器一键登记为常驻主机（#434）：仅内网管理员，严格 admin=True, lan=True
+                sid = s("id").strip()
+                confirmed = body.get("confirmed", False)
+                if not isinstance(confirmed, bool):
+                    raise U.Denied(400, "confirmed 要是布尔值")
+                out = PO.promote_fleet_server(sid, confirmed=confirmed, by=who.name, snap=snapshot())
+                self.board.overview.wake.set()
+                log(f"算力池：{out['msg']}（{who.name}）")
+                return self._json(200, out)
+            if act == "fleet/demote":                  # 撤回源自组内服务器的常驻主机登记（#434）：仅内网管理员，严格 admin=True, lan=True
+                sid = s("id").strip()
+                out = PO.demote_fleet_server(sid, by=who.name, snap=snapshot())
+                self.board.overview.wake.set()
+                log(f"算力池：{out['msg']}（{who.name}）")
+                return self._json(200, out)
             if act == "agent/sync":
                 res, wake_ov, wake_ps = AG.sync(who.host_id, body)
                 if wake_ov:
@@ -2536,6 +2551,7 @@ ROUTES = [
     _R("POST", r"/api/users/(add|role|reset|revoke|remove|hosts)", "admin", admin=True, lan=True),
     _R("GET", r"/api/pools/options", "admin", admin=True, lan=True),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放
     _R("POST", r"/api/pools/(save|remove)", "admin", admin=True, lan=True),
+    _R("POST", r"/api/fleet/(promote|demote)", "admin", admin=True, lan=True),  # 组内服务器一键登记/撤回常驻主机（#434），仅内网管理员
     _R("GET", r"/|/index\.html|/overview\.json|/records\.json", "read"),   # 普通用户只看到自己的（users.view、users.visible）
     _R("GET", r"/p/.*", "read", own="path"),                           # 项目页：普通用户只看自己的项目（#167）
     _R("GET", r"/fleet/(op|plan|pools)\.json", "read", admin=True),   # 平台操作进度、向导预览与资源池余量只给管理员

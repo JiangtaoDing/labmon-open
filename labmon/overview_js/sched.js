@@ -468,7 +468,7 @@ function poolPage() {
 
 function poolLeave() {
   PM = null;
-  if (POP?.k === "pl-del") popClose();
+  if (POP?.k === "pl-del" || POP?.k === "pl-prom" || POP?.k === "pl-dem") popClose();
 }
 function poolFillForm(st, p) {
   const mems = Array.isArray(p?.members) ? p.members.map(x => String(x).toLowerCase()) : [];
@@ -483,12 +483,14 @@ function poolFillForm(st, p) {
     members: new Set(all ? [] : mems),
     allMembers: all,
     forceDel: false,
+    promAck: false,
   };
   st.origHosts = new Set(hs);
 }
-async function poolLoadOpts(st) {
+async function poolLoadOpts(st, quiet = false) {
   const visit = st.visit;
-  st.loading = true; st.optsErr = null;
+  if (!quiet) st.loading = true;
+  st.optsErr = null;
   try {
     const r = await api("api/pools/options", {cache: "no-store"});
     const j = await r.json().catch(() => ({}));
@@ -525,7 +527,7 @@ function poolDrawer(id) {
   const isNew = !id;
   if (!PM || PM.isNew !== isNew || PM.id !== id) {
     const snapP = !isNew ? (D.pool?.pools || []).find(x => x.id === id) : null;
-    PM = {id, isNew, visit: Date.now(), loading: false, opts: null, optsErr: null, busy: false, err: null, dirty: false, form: null, origHosts: new Set()};
+    PM = {id, isNew, visit: Date.now(), loading: false, opts: null, optsErr: null, busy: false, err: null, note: null, dirty: false, form: null, origHosts: new Set()};
     poolFillForm(PM, snapP);
     if (canPoolManage()) poolLoadOpts(PM);
   }
@@ -581,10 +583,23 @@ function poolDrawer(id) {
   const sortedHosts = [...allHosts].sort((a, b) => hostState(a).ord - hostState(b).ord || a.id.localeCompare(b.id));
   const hostRows = sortedHosts.map(h => {
     const s = hostState(h), lock = !can || st.busy || s.disabled;
-    return `<label class="pl-row${s.disabled ? " mut" : ""}">
-      <input type="checkbox" data-plf="host" data-v="${esc(h.id)}"${s.checked ? " checked" : ""}${lock ? " disabled" : ""}>
-      <span class="pl-m"><span class="pl-t"><b>${esc(h.label || h.id)}</b><code class="sm">${esc(h.id)}</code><span class="chip">${esc(h.worker_home || "—")}</span></span>
-      ${s.why ? `<span class="sm mut">${esc(s.why)}</span>` : ""}</span></label>`;
+    const demOpen = can && h.from_fleet && !h.pool_id && h.can_demote && popIs("pl-dem", h.id);
+    const demBtn = can && h.from_fleet && !h.pool_id
+      ? (h.can_demote
+        ? popConfirm(
+          `<button class="btn mini-btn" type="button" data-pl="demask" data-v="${esc(h.id)}"${st.busy ? " disabled" : ""}>撤回常驻</button>`,
+          demOpen,
+          !demOpen ? "" : `<div class="rk-say"><b>撤回常驻主机「${esc(h.label || h.id)}」（<code>${esc(h.id)}</code>）</b>：将从 <code>hosts.toml</code> 的 <code>[[hosts]]</code> 移除，恢复按组内服务器管理。</div>
+            ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
+          `<button class="btn pri dz" type="button" data-pl="demgo" data-v="${esc(h.id)}"${st.busy ? " disabled" : ""}>${st.busy ? "撤回中…" : "确认撤回"}</button>`,
+          true
+        )
+        : `<button class="btn mini-btn" type="button" disabled ${tip(h.demote_why || "当前不可撤回常驻")}>撤回常驻</button>`)
+      : "";
+    return `<div class="pl-row${s.disabled ? " mut" : ""}">
+      <label class="pl-lbl"><input type="checkbox" data-plf="host" data-v="${esc(h.id)}"${s.checked ? " checked" : ""}${lock ? " disabled" : ""}>
+      <span class="pl-m"><span class="pl-t"><b>${esc(h.label || h.id)}</b><code class="sm">${esc(h.id)}</code><span class="chip">${esc(h.worker_home || "—")}</span>${h.from_fleet ? `<span class="badge b-mute">源自组内</span>` : ""}</span>
+      ${s.why ? `<span class="sm mut">${esc(s.why)}</span>` : ""}</span></label>${demBtn ? `<span class="pl-ops">${demBtn}</span>` : ""}</div>`;
   }).join("");
   const multiHomes = new Set(allHosts.filter(h => h.eligible && h.worker_home).map(h => h.worker_home)).size > 1;
   const multiHomeTip = multiHomes
@@ -595,20 +610,32 @@ function poolDrawer(id) {
     : `<span class="badge b-mute">${esc(fs.status || "仅监控")}</span>`;
   const fleetRows = fleetSrvs.map(fs => {
     const h = DH.srv(fs.id);
-    return `<div class="pl-row mut">
+    const canProm = can && !!fs.can_promote;
+    const promOpen = canProm && popIs("pl-prom", fs.id);
+    const promPop = canProm ? popConfirm(
+      `<button class="btn mini-btn" type="button" data-pl="promask" data-v="${esc(fs.id)}"${st.busy ? " disabled" : ""}>登记为常驻</button>`,
+      promOpen,
+      !promOpen ? "" : `<div class="rk-say"><b>将「${esc(fs.label || fs.id)}」（<code>${esc(fs.id)}</code>）登记为常驻主机</b>：将写入 <code>hosts.toml</code>（<code>worker = "auto"</code>、<code>share = "pool"</code>）并唤醒采集，随后可在上方勾选入池。</div>
+        <div class="rk-need"><label class="sm pop-ck"><input type="checkbox" data-plf="promAck"${f.promAck ? " checked" : ""}${st.busy ? " disabled" : ""}> 已与持有人${fs.holder ? `（${esc(fs.holder)}）` : ""}说好，同意纳入常驻调度</label></div>
+        ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
+      `<button class="btn pri" type="button" data-pl="promgo" data-v="${esc(fs.id)}"${st.busy || !f.promAck ? " disabled" : ""}>${st.busy ? "登记中…" : "确认登记"}</button>`,
+      true
+    ) : "";
+    return `<div class="pl-row${canProm ? "" : " mut"}" style="cursor:default">
       <span class="pl-m"><span class="pl-t"><b>${esc(fs.label || fs.id)}</b><code class="sm">${esc(fs.id)}</code>${fleetBadge(fs)}${fs.holder ? `<span class="sm mut">${esc(fs.holder)}</span>` : ""}${fs.pool ? `<span class="chip">${esc(fs.pool)}</span>` : ""}</span>
       <span class="sm mut">${esc(fs.why || "暂不可直接入池")}</span></span>
-      <a class="btn mini-btn" href="${esc(h)}" data-drw="${esc(h)}">去组内页</a></div>`;
+      <span class="pl-ops">${promPop}<a class="btn mini-btn" href="${esc(h)}" data-drw="${esc(h)}">去组内页</a></span></div>`;
   }).join("");
   const fleetSec = fleetSrvs.length
-    ? `<div class="sub" style="margin-top:12px;display:flex;align-items:center;gap:8px"><span>其他组内服务器（暂不可直接入池 · ${fleetSrvs.length} 台）</span><span class="sp"></span><a class="btn mini-btn" href="#/fleet">打开组内页</a></div>
+    ? `<div class="sub" style="margin-top:12px;display:flex;align-items:center;gap:8px"><span>组内服务器（未登记为常驻 · ${fleetSrvs.length} 台）</span><span class="sp"></span><a class="btn mini-btn" href="#/fleet">打开组内页</a></div>
        <div class="pl-list">${fleetRows}</div>` : "";
   const removedHosts = !isNew ? [...st.origHosts].filter(x => !f.hosts.has(x)) : [];
   const homeIntro = `<div class="sm mut" style="margin-bottom:6px">池内调度元数据目录 <code>worker_home</code>（同池主机须共用；建议设为多用户公共路径如 <code>/root/data1/labmon</code>，各成员项目代码与数据目录由上方 <code>user_root_prefix</code> 按用户各自隔离）。</div>`;
   const hostsBody = st.loading ? `<div class="empty">正在读取主机清单…</div>`
     : st.optsErr ? `<div class="rn-err">${esc(st.optsErr)}</div>`
     : !can ? `<div class="empty">${POOL_LAN_TIP}</div>`
-    : homeIntro
+    : (st.note ? `<div class="rn-state" style="margin-bottom:8px">${esc(st.note)}</div>` : "")
+      + homeIntro
       + (fleetSrvs.length ? `<div class="sub" style="margin-top:4px">可选调度主机（<code>[[hosts]]</code>）</div>` : "")
       + (hostRows ? `<div class="pl-list">${hostRows}</div>` : `<div class="empty">主机清单里还没有可加入算力池的常驻集群主机。</div>`)
       + multiHomeTip
@@ -687,6 +714,8 @@ function poolInput(t, how) {
     PM.dirty = true;
   } else if (k === "forceDel") {
     f.forceDel = t.checked;
+  } else if (k === "promAck") {
+    f.promAck = t.checked;
   }
   render(false);
 }
@@ -701,6 +730,69 @@ async function poolAct(act, d) {
     f.forceDel = false;
     popToggle("pl-del", st.id);
     return render(false);
+  }
+  if (act === "promask" && d.v) {
+    f.promAck = false; st.err = null;
+    popToggle("pl-prom", d.v);
+    return render(false);
+  }
+  if (act === "demask" && d.v) {
+    st.err = null;
+    popToggle("pl-dem", d.v);
+    return render(false);
+  }
+  if (act === "promgo" && d.v) {
+    if (!f.promAck) return;
+    st.busy = true; st.err = null;
+    if (POP?.k === "pl-prom") POP.err = null;
+    render(false);
+    try {
+      const r = await postJSON("api/fleet/promote", {id: d.v, confirmed: true});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      if (PM === st && st.visit === visit) {
+        popClose();
+        f.promAck = false;
+        st.busy = false;
+        st.note = j.msg || `已将 ${d.v} 登记为常驻主机`;
+        await poolLoadOpts(st, true);
+        collectNow(true);
+      }
+    } catch (e) {
+      if (PM === st && st.visit === visit) {
+        st.busy = false;
+        if (POP?.k === "pl-prom") POP.err = e.message || String(e);
+        else st.err = e.message || String(e);
+        render(false);
+      }
+    }
+    return;
+  }
+  if (act === "demgo" && d.v) {
+    st.busy = true; st.err = null;
+    if (POP?.k === "pl-dem") POP.err = null;
+    render(false);
+    try {
+      const r = await postJSON("api/fleet/demote", {id: d.v});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      if (PM === st && st.visit === visit) {
+        popClose();
+        f.hosts.delete(d.v);
+        st.busy = false;
+        st.note = j.msg || `已撤回 ${d.v} 的常驻主机登记`;
+        await poolLoadOpts(st, true);
+        collectNow(true);
+      }
+    } catch (e) {
+      if (PM === st && st.visit === visit) {
+        st.busy = false;
+        if (POP?.k === "pl-dem") POP.err = e.message || String(e);
+        else st.err = e.message || String(e);
+        render(false);
+      }
+    }
+    return;
   }
   if (act === "save") {
     const verr = poolValidation(st);

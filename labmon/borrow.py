@@ -36,7 +36,7 @@ import time
 from . import fleet as F
 from . import fleetops as FO
 from . import lease as LS
-from .config import GIB, HOSTS_LOCK, ConfigError, _member_account, _read_toml, check_future, fmt_time, guest_host, host_defaults, hosts_file, parse_time, set_fleet_keys, user_hosts
+from .config import GIB, HOSTS_LOCK, ConfigError, _member_account, _read_toml, check_future, fmt_time, guest_host, host_defaults, hosts_file, member_manage_state, parse_time, set_fleet_keys, user_hosts
 from . import projects as PJ
 from .records import log_events, tell
 from .renew import eta_of
@@ -147,6 +147,9 @@ def begin(sid: str, until: float | None = None, projects=None, fetch=None, ssh=N
         raise ConfigError(error or f"账号 {account} 尚未关联组内人员")
     if sid in F.off_servers():
         raise ConfigError(f"{label(s)} 已关机")
+    raw_hosts = [dict(h) for h in (_read_toml(hosts_file()).get("hosts") or []) if isinstance(h, dict)]
+    if member_manage_state(s, raw_hosts).get("hosted"):
+        raise ConfigError(f"{label(s)} 已登记为常驻主机 [[hosts]]，不能个人借用（如需借用请先移出算力池并撤回常驻登记）")
     if s.get("share") == "private":
         raise ConfigError(f"{label(s)} 设为只自用（share = private）：不能借用")
     if sid in FO.busy() and not via_op:            # 看板上的借来用本身就是这台的操作（fleetops.start 已排过别的操作）
@@ -181,6 +184,9 @@ def begin(sid: str, until: float | None = None, projects=None, fetch=None, ssh=N
     step()
     with HOSTS_LOCK:
         _, current = _server(sid)
+        cur_hosts = [dict(h) for h in (_read_toml(hosts_file()).get("hosts") or []) if isinstance(h, dict)]
+        if member_manage_state(current, cur_hosts).get("hosted"):
+            raise ConfigError(f"{label(current)} 已登记为常驻主机 [[hosts]]，不能个人借用（如需借用请先移出算力池并撤回常驻登记）")
         if F.borrowed(current) or current["holder"] != s["holder"] or current["job"] != s["job"]:
             raise ConfigError(f"{label(s)} 的登记已变，请刷新后再试")
         set_fleet_keys({"borrow_since": fmt_time(time.time(), year=True), "borrow_returned": None, "borrow_by": person, "borrow_light": True if use else None,
