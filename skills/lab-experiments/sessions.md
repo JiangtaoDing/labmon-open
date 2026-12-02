@@ -26,6 +26,8 @@
 
 > **严禁管道过滤**：不得将 `labmon wait`（含带 `--job`）输出通过管道重定向过滤（如 `2>&1 | grep ...`）。在无 `pipefail` 的环境中，管道命令退出码会掩盖真实退出码，且提前退出可能触发 SIGPIPE 异常中断。读取输出应直接读 stdout/stderr 或重定向到文件。
 
+> **勿用非 shell 包装脚本嵌套启动**：不要通过 `python`/`node` 等非 shell 脚本（如 `subprocess.Popen`）嵌套拉起 `labmon wait`。未设置会话环境变量时，`labmon wait` 会取首个非 shell 祖先进程的 PID 与启动时刻作为会话标识；每次重挂新起包装进程会被看板误判为另一会话，返回退出码 3 拦截并推送 `wait_dup:` 告警。正确做法是直接以客户端后台命令独立运行 `labmon wait`（低频保活等伴随进程另起独立后台任务）；确需脚本编排启动时，必须在同会话内透传固定的 `LABMON_SESSION` 环境变量。
+
 - 一个项目仅由一个会话挂 `labmon wait`。
 - 断网时 wait 会自动退避重试，连接恢复后报 `server_back`；失联满 1 小时报 `server_unreachable` 退出，此时通知用户并重新挂起。
 

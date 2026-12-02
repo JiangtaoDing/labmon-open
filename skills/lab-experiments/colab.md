@@ -101,7 +101,7 @@
 6. 本地实验会话照常挂 `labmon wait --project proj-a --job exp1_s0` 等待完成或断连唤醒。
 7. **无头 CLI 后台脱离 kernel 启动的空闲回收避坑**：
    - **现象与风险**：经 `colab exec` 以独立后台会话（如 `start_new_session=True` / `setsid`）脱离 Jupyter kernel 启动训练后，若本机随后仅挂 `labmon wait` 而不再向该 session 发送任何 `colab exec`，即使 GPU 满载且 `labmon_ephemeral.py` 心跳正常，Colab 仍可能在约 20 分钟后判定 kernel 闲置并直接回收实例（约 3 分钟后看板触发 `ephemeral_down:`）。
-   - **推荐做法**：常规情况优先保持 `colab exec` 前台附着执行（必要时本机另挂 `labmon wait`）；若确需后台脱离启动并配合 `labmon wait`，由实验会话在本机另附极低频（如每 5 分钟一次）的轻量无副作用 `colab exec` 维持该 session 的 kernel 活跃。
+   - **推荐做法**：常规情况优先保持 `colab exec` 前台附着执行（必要时本机另挂 `labmon wait`）；若确需后台脱离启动并配合 `labmon wait`，由实验会话在本机另附极低频（如每 5 分钟一次）的轻量无副作用 `colab exec` 维持该 session 的 kernel 活跃。低频 `colab exec` 保活应与 `labmon wait` 分别独立运行，不要在同一个 Python 保活脚本中嵌套拉起 `labmon wait`（确需脚本编排须透传固定 `LABMON_SESSION`，见 [sessions.md](sessions.md)）。
    - **护栏约束**：严禁高频轮询刷 `colab exec` 触发平台风控；任务结束、异常退出或 `labmon wait` 返回后，**必须立即终止该本机 keepalive** 并核实 `colab stop` 与活跃实例数归零，避免空烧计算单元。
 
 ### 步骤 6：断连续跑、网页远程安全停机与强制 `colab stop` 收尾
