@@ -79,23 +79,34 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 - **磁盘用量**：`labmon disk` 查看本项目共享盘、独立主机本地工作盘及可回收目录，以及各台临时缓存占用（查本人共享盘总占用用 `labmon disk --me`），不跑 du。清理自管缓存用 `labmon worker clean <主机> [--project <id>]`（默认 `--dry-run` 预览，加 `--yes` 才删，绝不触碰 `projects/` 产物）。
 - **历史与事件**：`labmon records [--host <主机>]` 查看拉起、续租、失败及临时指令记录。
 
-## 独立主机：常驻本机 vs 外租短租机
+## 四类主机与独立主机规范
 
-独立主机（`standalone = true`，`labmon host list` 标「外部机」或「Agent」）不挂集群共享盘，各机独立使用本地工作根目录 `data_root`（缺省 `~/.local/share/labmon/work`）。先分清两类形态再干活：
+运行前先经 `labmon host list [--project <id>]` 确认目标主机归属哪一类（对照表与路径细则见 [lists.md](lists.md#文件放哪)）：
+
+1. **自用集群机 / 共有算力池**（实验室常驻共享盘主机，`standalone = false`）：共用 NFS 共享盘，代码/产物放共享盘 `projects/<项目>/`（或共有池 `user_root_prefix` 指定用户前缀），只读共用 `envs/datasets/weights`，可重算缓存放容器 `$LABMON_CACHE`（续租清空，下游务必写 `needs=`）。
+2. **个人常驻本机**（macOS / Windows / WSL2 / 个人 Linux，私有 Agent 或 SSH）：单人独占，隔离目录在 `<data_root>/projects/<项目>/{code,queues,runs}`（默认 `~/.local/share/labmon/work`）；可配 `cpu_quota`/`mem_quota_gb`/`vram_quota_gb` 防把本机拖卡，**免代码同步但正式耗时实验仍须走 `labmon queue` 排队**。
+3. **公共固定独立机**（管理员接入、配置 `users = [...]` 多人共用的实验室固定 Linux/Windows GPU 服务器）：无集群共享盘，**普通用户自动按账号隔离到 `<data_root>/users/<账号>/projects/<项目>/`**（或管理员配置的主机级 `user_root_prefix`，管理员不受限）；`labmon project init <主机> <项目>` 自动建到本人受控目录下，同时所有用户继续只读共用 `<data_root>/{envs,datasets,weights}`。
+4. **外租短租机**（AutoDL / 云 GPU 等独立 SSH/Agent 机）与 **Colab 临时算力**：外租机沿用独立机 `<data_root>/projects/<项目>/`（到期前自动 `deadline` 保护并取回产物），Colab 无 SSH 与共享盘、走推模式与 Drive 两层存储（见下方「临时算力」与 [colab.md](colab.md)）。
+
+独立主机（第 2–4 类，`standalone = true`，`labmon host list` 标「外部机」或「Agent」）细则如下：
 
 ### 1. 常驻本机 / 固定独立机（`platform_kind = "none"`：本机 Mac / WSL2 / 固定 Agent 服务器）
 
 长期在线、无租期到期销毁风险，重点是防卡顿与防开发仓污染：
 - **双接入通道（SSH 与出站 Agent）**：
   - **入站 SSH（`transport = "ssh"`）**：可用 `labmon host add <id> --ssh user@host` / `edit` / `test` / `key` / `rm` 协助用户管理外部主机；**只走零私钥上传路线**（看板生成专用 Ed25519 公钥与一行 `authorized_keys` 授权命令，由用户确认粘贴到目标机）。**严禁读取或上传用户本机 `~/.ssh/id_*` 个人私钥**。
-  - **出站 HTTPS Agent（`transport = "agent"`，免开 SSH / 穿透 NAT）**：适合个人本机（macOS / Windows / Linux）与无入站 SSH 的实验室固定服务器。通过 `labmon host add <id> --transport agent` 或网页「管理 → 外部主机」获取绑定该主机的一次性受限令牌（`lma_...`）与一键常驻安装命令（客户端 `labmon_agent.py` 零第三方依赖，仅执行白名单队列/worker/受限日志动作，绝不开放任意远程 shell；轮换令牌用 `labmon host token <id> --rotate`）。查看免 SSH 主机的任务日志尾部用 `labmon queue log <主机> <清单> <任务名> --project <id>`。
-  - **公共固定机 vs 私人个人机**：管理员接入的固定 Agent 服务器可配 `users = [...]` 供多人共享并纳入项目「可用算力范围」；普通用户自助接入的个人机默认严格私有、仅本人可见。
+  - **出站 HTTPS Agent（`transport = "agent"`，免开 SSH / 穿透 NAT）**：适合个人本机（macOS / Windows / Linux）与无入站 SSH 的实验室固定服务器。通过 `labmon host add <id> --transport agent` 或网页「管理 → 外部主机」获取绑定该主机的一次性受限令牌（`lma_...`）与一键常驻安装命令（客户端 `labmon_agent.py` 零第三方依赖，仅执行白名单队列/worker/受限日志动作，绝不开放任意远程 shell；Linux 安装自动尝试 `loginctl enable-linger` 保障无人登录开机自启，失败打印提示；轮换令牌用 `labmon host token <id> --rotate`）。查看免 SSH 主机的任务日志尾部用 `labmon queue log <主机> <清单> <任务名> --project <id>`。
+  - **公共固定机 vs 私人个人机**：管理员接入的固定 Agent 服务器可配 `users = [...]`（及可选 `user_root_prefix`）供多人共享并纳入项目「可用算力范围」；普通用户自助接入的个人机默认严格私有、仅本人可见。
   - **防卡顿资源上限**：个人电脑可在主机配置或 `labmon host edit <id> --cpu-quota <核> --mem-quota <GiB> --vram-quota <GiB>` 设定给 labmon 使用的 CPU/内存/单卡显存软上限，免重启实时生效，避免跑实验把本机拖卡。
-- **防开发仓污染与个人本机原地直跑**：独立主机默认要求在 `<data_root>/projects/<项目>/` 下建目录与运行（先跑 `labmon project init <主机> <项目>`），默认拦截 `<data_root>/projects/` 之外的清单目录；**若用户的私有个人本机（macOS / Windows / Linux）希望零拷贝原地直跑当前开发目录**，可经 `labmon host edit <主机> --allow-outside-root` 或网页外部主机抽屉「高级选项」开启 `allow_outside_root`（公共多人共享主机默认关闭且仅管理员可配，仍禁止敏感系统目录）。开启后用 `labmon queue new <主机> <清单>.txt --project <项目> --root <原地目录>` 创建清单时，labmon 会自动将 `.env` 中的 `QUEUE_STATE` 与 `QUEUE_LOGS` 外置到 `<data_root>/runs/<项目>/<slug>/{state,logs}`，既免拷贝代码又不写脏 Git 工作区；未开启该开关时仍按隔离目录运行：
-  - **本机 Mac（APFS / Apple Silicon MPS）**：在 `<data_root>/projects/<项目>/code` 用 `git worktree add --detach` 或 APFS 零拷贝 `cp -cR` 隔离运行副本；macOS worker 自动走轻量 POSIX 采集并**默认留 2 核给桌面**（避免把笔记本 CPU 吃死，可在主机配置用 `cpu_quota` 调整）；Apple Silicon 自动暴露单逻辑 MPS 卡（默认单卡互斥、统一内存保守估算，可经 `mps_vram_gb` 覆盖），放行时导出 **`CUDA_VISIBLE_DEVICES=""`** 与 **`LABMON_ACCEL=mps`**（纯 CPU 导出 `LABMON_ACCEL=cpu`，CUDA 导出 `LABMON_ACCEL=cuda`），脚本应优先按 `$LABMON_ACCEL` 选择设备（如 `mps` / `cuda` / `cpu`）；Intel Mac 无 GPU 时仅支持 `gpus=0` 纯 CPU 任务；
+- **防开发仓污染与个人本机原地直跑**：独立主机默认要求先跑 `labmon project init <主机> <项目>` 建隔离目录（私有/外租机落 `<data_root>/projects/<项目>/`，公共固定机普通用户自动落 `<data_root>/users/<账号>/projects/<项目>/`），默认拦截边界外目录；**若用户的私有个人本机（macOS / Windows / Linux）希望零拷贝原地直跑当前开发目录**，可经 `labmon host edit <主机> --allow-outside-root` 或网页外部主机抽屉「高级选项」开启 `allow_outside_root`（公共多人共享主机默认关闭且仅管理员可配，仍禁止敏感系统目录）。开启后用 `labmon queue new <主机> <清单>.txt --project <项目> --root <原地目录>` 创建清单时，labmon 会自动将 `.env` 中的 `QUEUE_STATE` 与 `QUEUE_LOGS` 外置到 `<data_root>/runs/<项目>/<slug>/{state,logs}`，既免拷贝代码又不写脏 Git 工作区：
   - **大数据集与权重**：统一放 `<data_root>/{datasets,weights}`，项目目录内**只读软链接**引用，不重复拷贝；
-  - **WSL2**：`data_root` 必须落在 Linux ext4（如 `~/.local/share/labmon/work`），禁止放 `/mnt/c` 等 Windows 9p 盘（IO 极慢且锁语义不完整；`labmon check` / `worker status` / `host test` 命中 `/mnt/[a-z]/` 会提示风险）；当 Windows 宿主机在用 GPU 时，worker 通过未归因显存差额（`unacct_vram`）识别外部活跃占卡并**默认整卡暂停放新任务**（等待原因写「外部（如宿主机）占卡暂停放行」），**属于正常让路、不是异常**，不杀在跑任务、不报异常也不唤醒 `labmon wait`，宿主机释放后下一轮自动恢复；若用户明确希望按剩余显存共享，可在主机设置开 `allow_shared_gpu = true`（`labmon host edit <id> --allow-shared-gpu`）；
-  - **产物与日志**：实验输出统一落 `<data_root>/projects/<项目>/runs/` 与 `logs/`，不写回源码仓。
+  - **多项目环境速装（轻量建议）**：先查 `<data_root>/envs/` 复用已有环境；需新建时首选 `uv venv` + `uv pip install`（显著快于 conda），并在外租机/公共机把 `UV_CACHE_DIR` / `PIP_CACHE_DIR` 指向本机缓存（如 `$LABMON_CACHE` 或 `<data_root>/.tmp/cache`），有公共离线 wheelhouse 时加 `--find-links <wheelhouse>`，避免重复下载与撑爆共享盘/系统盘；
+  - **产物与日志**：实验输出统一落项目隔离目录下的 `runs/` 与 `logs/`，不写回源码仓。
+- **跨 OS 差异注意**：
+  - **本机 Mac（APFS / Apple Silicon MPS）**：在 `code/` 用 `git worktree add --detach` 或 APFS 零拷贝 `cp -cR` 隔离运行副本；macOS worker 自动走轻量 POSIX 采集并**默认留 2 核给桌面**（可用 `cpu_quota` 调整）；Apple Silicon 暴露单逻辑 MPS 卡（默认单卡互斥、统一内存保守估算，可经 `mps_vram_gb` 覆盖），放行时导出 **`CUDA_VISIBLE_DEVICES=""`** 与 **`LABMON_ACCEL=mps`**（纯 CPU 导出 `LABMON_ACCEL=cpu`，CUDA 导出 `LABMON_ACCEL=cuda`），脚本应优先按 `$LABMON_ACCEL` 选择设备；Intel Mac 无 GPU 时仅支持 `gpus=0` 纯 CPU 任务；
+  - **原生 Windows（Agent）**：队列命令默认由 PowerShell 执行（`LABMON_WIN_SHELL=cmd` 可切 `cmd.exe`），引用变量用 `$env:PY`（不用 bash 语法如 `VAR=1 cmd`、`[[ -f ... ]]`）；盘符路径如 `D:/work/...` 自动归一化；
+  - **WSL2**：`data_root` 必须落在 Linux ext4（如 `~/.local/share/labmon/work`），禁止放 `/mnt/c` 等 Windows 9p 盘（IO 极慢且锁语义不完整）；当 Windows 宿主机在用 GPU 时，worker 通过 `unacct_vram` 识别外部占卡并**默认整卡暂停放新任务**（属正常让路，不报异常、不唤醒 `labmon wait`），释放后自动恢复；确需按剩余显存共享时开 `allow_shared_gpu = true`（`labmon host edit <id> --allow-shared-gpu`）；
+  - **固定 Linux 服务器**：Agent 安装走 `systemd --user` 并尝试开启 `linger`，确保机器重启无人登录也能自动拉起。
 
 ### 2. 外租短租机（`platform_kind = "other"`，配置 `lease_until`）
 
@@ -107,7 +118,6 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
   2. 确认产物已回传核对无误后，通知用户在外平台释放实例，并在看板执行 `labmon host return <主机>`（或 `labmon host rm <主机>`）避免退租后反复离线告警。
 
 ### 3. 独立主机通用约束（空间与跨机）
-
 - **空间防爆与清理**：独立主机默认剩 `20 GiB` 预警、剩 `10 GiB` 触发 `disk_gate` 磁盘闸门（停止放新任务，不杀在跑任务，含 `+2 GiB` 滞回恢复）。查看占用与 14 天闲置可回收目录用 `labmon disk`；清自管缓存与已结束单格临时用 `labmon worker clean <主机> [--project <id>]`（默认预览，显式 `--yes` 才删）；`projects/` 下的旧产物由用户确认后手动删除。
 - **跨机语义限制**：独立主机不支持跨主机 `after=` 依赖、`gang=` 多机成组、借用、算力池与跨盘「搬登记」；但看板会自动把同名项目的历史用量裁剪下发（`hist_shared.json`），新机首次即可复用估时与显存/内存估计。
 

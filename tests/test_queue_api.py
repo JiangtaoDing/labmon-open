@@ -890,6 +890,222 @@ class QueueOpsAndServerTest(unittest.TestCase):
         with self.assertRaises(CF.ConfigError):
             CF.pools(bad_toml)
 
+    def test_public_standalone_user_root_fence_and_project_init(self):
+        """#423：公共固定独立主机复用 check_user_root_fence 与 project_init 按用户目录隔离，管理员与私有单人机不受限。"""
+        from labmon import workerctl as WCTL
+        from labmon.worker import common as WCOM
+        from labmon.worker import pure as WP
+
+        amy = self._ident("amy", "user")
+        bob = self._ident("bob", "user")
+        boss = self._ident("boss", "admin")
+        pub_root = self.base / "pub_work"
+        pub_root.mkdir(parents=True, exist_ok=True)
+
+        # 1. is_public_standalone 判定：公共多人 / 管理员加 users 独立机为 True，私有单人机与管理员独用机为 False
+        pub_host = CF.host_defaults({
+            "id": "pub-gpu", "transport": "agent", "standalone": True,
+            "data_root": str(pub_root), "users": ["amy", "bob"], "label": "公共固定机",
+        })
+        pub_single_u = CF.host_defaults({
+            "id": "pub-1u", "transport": "agent", "standalone": True,
+            "data_root": str(pub_root), "users": ["amy"],
+        })
+        priv_host = CF.host_defaults({
+            "id": "priv-mac", "transport": "agent", "standalone": True,
+            "data_root": str(pub_root), "owner": "amy", "users": ["amy"],
+        })
+        admin_only = CF.host_defaults({
+            "id": "adm-box", "transport": "agent", "standalone": True,
+            "data_root": str(pub_root),
+        })
+        custom_urp_host = CF.host_defaults({
+            "id": "pub-custom", "transport": "agent", "standalone": True,
+            "data_root": str(pub_root), "users": ["amy"],
+            "user_root_prefix": str(pub_root / "team" / "{user}"),
+        })
+        self.assertTrue(CF.is_public_standalone(pub_host))
+        self.assertTrue(CF.is_public_standalone(pub_single_u))
+        self.assertFalse(CF.is_public_standalone(priv_host))
+        self.assertFalse(CF.is_public_standalone(admin_only))
+        self.assertTrue(CF.is_public_standalone(custom_urp_host))
+
+        # 非法主机级 user_root_prefix 被 host_defaults 拦截
+        with self.assertRaises(CF.ConfigError):
+            CF.host_defaults({"id": "bad", "standalone": True, "user_root_prefix": "relative/path"})
+        with self.assertRaises(CF.ConfigError):
+            CF.host_defaults({"id": "bad2", "standalone": True, "user_root_prefix": "/srv/../etc"})
+
+        # 2. 默认围栏：<data_root>/users/<账号>/projects/<项目>/ 放行；越界、他人目录与 projects 根本身 403；管理员放行
+        QCTL.check_user_root_fence(amy, str(pub_root / "users" / "amy" / "projects" / "pa"), host_cfg=pub_host)
+        QCTL.check_user_root_fence(amy, str(pub_root / "users" / "amy" / "projects" / "pa" / "queues"), host_cfg=pub_host)
+        for bad_dir in (
+            pub_root / "projects" / "pa",
+            pub_root / "users" / "bob" / "projects" / "pa",
+            pub_root / "users" / "amy" / "projects",
+            pub_root / "users" / "amy2" / "projects" / "pa",
+        ):
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.check_user_root_fence(amy, str(bad_dir), host_cfg=pub_host)
+            self.assertEqual(cm.exception.code, 403)
+        # 管理员不受限
+        QCTL.check_user_root_fence(boss, str(pub_root / "projects" / "pa"), host_cfg=pub_host)
+        QCTL.check_user_root_fence(boss, str(pub_root / "users" / "bob" / "projects" / "pb"), host_cfg=pub_host)
+        # 私有单人机普通用户不受公共围栏拦截
+        QCTL.check_user_root_fence(amy, str(pub_root / "projects" / "pa"), host_cfg=priv_host)
+
+        # 3. 显式主机级 user_root_prefix 围栏
+        QCTL.check_user_root_fence(amy, str(pub_root / "team" / "amy" / "proj1"), host_cfg=custom_urp_host)
+        with self.assertRaises(QCTL.QueueError) as cm_c:
+            QCTL.check_user_root_fence(amy, str(pub_root / "users" / "amy" / "projects" / "pa"), host_cfg=custom_urp_host)
+        self.assertEqual(cm_c.exception.code, 403)
+        QCTL.check_user_root_fence(boss, str(pub_root / "projects" / "pa"), host_cfg=custom_urp_host)
+
+        # 4. data_root 含 ~/ 时不拿看板本机 HOME 误展开，按路径段比对
+        tilde_host = CF.host_defaults({
+            "id": "pub-tilde", "ssh": "lab@10.0.0.8", "standalone": True,
+            "data_root": "~/.local/share/labmon/work", "users": ["amy"],
+        })
+        QCTL.check_user_root_fence(amy, "/home/lab/.local/share/labmon/work/users/amy/projects/pa", host_cfg=tilde_host)
+        with self.assertRaises(QCTL.QueueError) as cm_t:
+            QCTL.check_user_root_fence(amy, "/home/lab/.local/share/labmon/work/users/bob/projects/pa", host_cfg=tilde_host)
+        self.assertEqual(cm_t.exception.code, 403)
+
+        # 5. workerctl._check_standalone_root 与 worker 独立主机边界校验同步放行 users/<账号>/projects/<项目>/ 及显式 user_root_prefix，并拦截越界与符号链接逃逸
+        u_proj = pub_root / "users" / "amy" / "projects" / "pa"
+        u_proj.mkdir(parents=True, exist_ok=True)
+        self.assertIsNone(WCTL._check_standalone_root(pub_host, str(u_proj)))
+        self.assertIsNotNone(WCTL._check_standalone_root(pub_host, str(pub_root / "users" / "amy" / "projects")))
+        self.assertIsNotNone(WCTL._check_standalone_root(pub_host, str(self.base / "outside_repo")))
+        self.assertTrue(WP.standalone_root_inside(str(u_proj), str(pub_root)))
+        self.assertFalse(WP.standalone_root_inside(str(pub_root / "users" / "amy" / "projects"), str(pub_root)))
+        self.assertFalse(WP.standalone_root_inside(str(pub_root / "users" / "amy" / "other" / "pa"), str(pub_root)))
+        WCOM.queue_root_ok(str(u_proj), str(pub_root))
+
+        # 自定义 user_root_prefix 同步通过 _check_standalone_root、standalone_root_inside、queue_root_ok 与 _REMOTE_NEW
+        custom_proj = pub_root / "team" / "amy" / "projects" / "demo"
+        custom_proj.mkdir(parents=True, exist_ok=True)
+        self.assertIsNone(WCTL._check_standalone_root(custom_urp_host, str(custom_proj)))
+        self.assertIsNotNone(WCTL._check_standalone_root(custom_urp_host, str(pub_root / "team")))
+        self.assertIsNotNone(WCTL._check_standalone_root(custom_urp_host, str(pub_root / "other" / "amy")))
+        self.assertIn("LABMON_USER_ROOT_PREFIX=", WCTL.worker_env(custom_urp_host))
+        WCOM.queue_root_ok(str(custom_proj), str(pub_root), user_root_prefix=custom_urp_host["user_root_prefix"])
+
+        outside = self.base / "outside_repo"
+        outside.mkdir(parents=True, exist_ok=True)
+        escape_link = pub_root / "users" / "amy" / "projects" / "escape"
+        escape_link.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            WCOM.queue_root_ok(str(escape_link), str(pub_root))
+        escape_custom = pub_root / "team" / "amy" / "projects" / "escape"
+        escape_custom.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            WCOM.queue_root_ok(str(escape_custom), str(pub_root), user_root_prefix=custom_urp_host["user_root_prefix"])
+
+        # 5b. 跨用户符号链接逃逸拦截（users/amy/projects/alias -> users/bob/projects/victim）：worker 与 _REMOTE_NEW 均按真实路径拦 403
+        bob_victim = pub_root / "users" / "bob" / "projects" / "victim"
+        bob_victim.mkdir(parents=True, exist_ok=True)
+        amy_alias = pub_root / "users" / "amy" / "projects" / "alias"
+        amy_alias.symlink_to(bob_victim)
+        amy_fence = str(pub_root / "users" / "amy" / "projects")
+        with self.assertRaises(ValueError):
+            WCOM.queue_user_fence_ok(str(amy_alias), amy_fence, require_child=True)
+        WCOM.queue_user_fence_ok(str(u_proj), amy_fence, require_child=True)
+        import subprocess, sys
+        r_sym = subprocess.run(
+            [sys.executable, "-c", QCTL._REMOTE_NEW],
+            input=json.dumps({
+                "root": str(amy_alias), "jobs": "queues/hijack.txt",
+                "jobs_text": "", "env_text": "",
+                "data_root": str(pub_root), "user_fence": amy_fence, "user_fence_child": True,
+            }),
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_sym.returncode, 0)
+        self.assertEqual(json.loads(r_sym.stdout.strip())["code"], 403)
+        self.assertFalse((bob_victim / "queues" / "hijack.txt").exists())
+
+        # 5c. project_dir / project_of 与 WorkDisk.summary 对多用户 users/<账号>/projects/<项目>/ 独立映射不互覆盖
+        from labmon.worker import disk as WDISK
+        with mock.patch.object(WCOM, "DATA_ROOT", str(pub_root)):
+            pd_a = WCOM.project_dir(str(u_proj / "queues"))
+            pd_b = WCOM.project_dir(str(bob_victim / "queues"))
+            self.assertEqual(pd_a, str(pub_root / "users" / "amy" / "projects" / "pa"))
+            self.assertEqual(pd_b, str(pub_root / "users" / "bob" / "projects" / "victim"))
+            self.assertEqual(WCOM.project_of(str(u_proj / "queues")), "pa")
+            self.assertEqual(WCOM.project_of(str(bob_victim / "queues")), "victim")
+        pmap = {pd_a: "proj-a", pd_b: "proj-b"}
+        wd = WDISK.WorkDisk("pub-gpu", root=str(pub_root))
+        wd.ix = {
+            "t": 1700000000.0,
+            "units": {
+                str(u_proj): {"b": 1000, "m": 1700000000.0, "t": 1700000000.0},
+                str(bob_victim): {"b": 2500, "m": 1700000000.0, "t": 1700000000.0},
+            },
+        }
+        wk, _ = wd.summary(pmap)
+        self.assertEqual(wk["projects"]["proj-a"]["b"], 1000)
+        self.assertEqual(wk["projects"]["proj-b"]["b"], 2500)
+        self.assertEqual(wk["projects"]["proj-a"]["dir"], "users/amy/projects/pa")
+        self.assertEqual(wk["projects"]["proj-b"]["dir"], "users/bob/projects/victim")
+
+        # 5d. 显式自定义 user_root_prefix（如 <data_root>/team/{user}）下 project_dir / WorkDisk.summary 同样按各自项目根独立映射，不归并为 team/
+        bob_team_proj = pub_root / "team" / "bob" / "projects" / "demo2"
+        bob_team_proj.mkdir(parents=True, exist_ok=True)
+        urp_team = custom_urp_host["user_root_prefix"]
+        with mock.patch.object(WCOM, "DATA_ROOT", str(pub_root)), \
+                mock.patch.dict(os.environ, {"LABMON_USER_ROOT_PREFIX": urp_team}):
+            pd_ta = WCOM.project_dir(str(custom_proj / "queues"))
+            pd_tb = WCOM.project_dir(str(bob_team_proj / "queues"))
+            self.assertEqual(pd_ta, str(custom_proj))
+            self.assertEqual(pd_tb, str(bob_team_proj))
+            self.assertEqual(WCOM.project_of(str(custom_proj / "queues")), "demo")
+            self.assertEqual(WCOM.project_of(str(bob_team_proj / "queues")), "demo2")
+        pmap_t = {pd_ta: "proj-ta", pd_tb: "proj-tb"}
+        wd2 = WDISK.WorkDisk("pub-custom", root=str(pub_root))
+        wd2.ix = {
+            "t": 1700000000.0,
+            "units": {
+                str(pub_root / "team"): {"b": 0, "m": 1700000000.0, "t": 1700000000.0},
+                str(custom_proj): {"b": 1200, "m": 1700000000.0, "t": 1700000000.0},
+                str(bob_team_proj): {"b": 3400, "m": 1700000000.0, "t": 1700000000.0},
+            },
+        }
+        wk2, _ = wd2.summary(pmap_t)
+        self.assertEqual(wk2["projects"]["proj-ta"]["b"], 1200)
+        self.assertEqual(wk2["projects"]["proj-tb"]["b"], 3400)
+        self.assertEqual(wk2["projects"]["proj-ta"]["dir"], "team/amy/projects/demo")
+        self.assertEqual(wk2["projects"]["proj-tb"]["dir"], "team/bob/projects/demo2")
+
+        # 6. workerctl.project_init（本机模拟 SSH 路径）为普通用户建到 users/<账号>/projects/<项目>/，管理员建到 projects/<项目>/
+        ssh_pub_root = self.base / "ssh_pub_work"
+        old_hosts = self.hosts_path.read_text()
+        try:
+            self.hosts_path.write_text(
+                old_hosts + (
+                    '\n[[hosts]]\nid = "pub-ssh"\nstandalone = true\n'
+                    f'data_root = "{ssh_pub_root}"\n'
+                    'users = ["amy", "bob"]\n'
+                )
+            )
+            with mock.patch.object(CF, "share_host", return_value=True):
+                rc_u, out_u = WCTL.project_init("pub-ssh", "demo-x", who=amy)
+                rc_a, out_a = WCTL.project_init("pub-ssh", "demo-x", who=boss)
+            self.assertEqual(rc_u, 0, out_u)
+            self.assertEqual(rc_a, 0, out_a)
+            self.assertTrue((ssh_pub_root / "users" / "amy" / "projects" / "demo-x" / "queues").is_dir())
+            self.assertTrue((ssh_pub_root / "projects" / "demo-x" / "queues").is_dir())
+            self.assertTrue((ssh_pub_root / "envs").is_dir())
+            self.assertIn("users/amy/projects/demo-x/", out_u)
+            self.assertIn("projects/demo-x/", out_a)
+            self.assertNotIn("users/", out_a)
+            # bob 越界到 amy 的目录被拦 403
+            with self.assertRaises(QCTL.QueueError) as cm_b:
+                QCTL.check_user_root_fence(bob, str(ssh_pub_root / "users" / "amy" / "projects" / "demo-x"), host_cfg=pub_host)
+            self.assertEqual(cm_b.exception.code, 403)
+        finally:
+            self.hosts_path.write_text(old_hosts)
+
     def test_kill_job_single_pool_errors_lease_and_audit(self):
         """#340：单机与共有池定位终止、幂等去重、排队中 409 / 不存在 404 / 离线 409 / 越权 403 / 备节点 409 与审计记录。"""
         amy = self._ident("amy")

@@ -573,12 +573,15 @@ class WorkDisk(Disk):
             for root_p, p_id in pmap:
                 if _P.path_under(un, root_p):
                     return p_id, root_p
-            if flat or un == base or un in (b_pref + "projects", b_pref + "runs"):
+            if flat or un == base or un in (b_pref + "projects", b_pref + "runs", b_pref + "users"):
                 return None, None
-            # 仅对 projects/<目录> 及以下的整棵目录允许后代匹配，防止扩大可回收目录范围
-            hits = [p_id for root_p, p_id in pmap if _P.path_under(root_p, un)]
-            if len(set(hits)) == 1:
-                return hits[0], un
+            if _P.path_under(un, b_pref + "users"):
+                u_rel = un[len(b_pref):] if len(un) > len(b_pref) else ""
+                u_parts = _P.path_parts(u_rel)
+                if len(u_parts) <= 3:
+                    return None, None
+            if any(_P.path_key(un) != _P.path_key(root_p) and _P.path_under(root_p, un) for root_p, _ in pmap):
+                return None, None
             return None, None
 
         local, projs, common = {}, {}, {"envs": 0, "datasets": 0, "weights": 0, "labmon": 0, "archive": 0, "tmp": 0, "other": 0}
@@ -607,10 +610,13 @@ class WorkDisk(Disk):
                 continue
             mpid, mroot = _mapped_pid(un_u)
             top_dir = parts[0]
-            if mpid is not None or (top_dir in ("projects", "runs") and len(parts) >= 2 and parts[1] != "."):
-                pid = mpid if mpid is not None else parts[1]
+            is_user_proj = top_dir == "users" and len(parts) >= 4 and parts[2] == "projects" and parts[3] != "."
+            if mpid is not None or (top_dir in ("projects", "runs") and len(parts) >= 2 and parts[1] != ".") or is_user_proj:
+                pid = mpid if mpid is not None else (f"{parts[1]}/{parts[3]}" if is_user_proj else parts[1])
                 pe = projs.setdefault(pid, {"b": 0, "m": None, "d24": 0, "top": [], "dir": None})
-                real_root = mroot if mroot is not None else (b_pref + top_dir + "/" + parts[1])
+                real_root = mroot if mroot is not None else (
+                    (b_pref + f"users/{parts[1]}/projects/{parts[3]}") if is_user_proj else (b_pref + top_dir + "/" + parts[1])
+                )
                 real_rel = real_root[len(b_pref):] if _P.path_under(real_root, base) and len(real_root) > len(b_pref) else real_root
                 if not pe["dir"] or (top_dir == "projects" and pe["dir"].startswith("runs/")) or (
                         not (top_dir == "runs" and pe["dir"].startswith("projects/")) and len(real_rel) < len(pe["dir"])):
@@ -626,6 +632,8 @@ class WorkDisk(Disk):
                     sub = un_clean[len(m_pref):] if _P.path_under(un_clean, mroot) and len(un_clean) > len(m_pref) else "."
                 elif top_dir == "runs":
                     sub = "runs/" + "/".join(parts[2:]) if len(parts) > 2 else "runs"
+                elif is_user_proj:
+                    sub = "/".join(parts[4:]) if len(parts) > 4 else "."
                 else:
                     sub = "/".join(parts[2:]) if len(parts) > 2 else "."
                 pe["top"].append([sub, b, m])

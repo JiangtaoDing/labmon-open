@@ -151,6 +151,8 @@ def worker_env(h: dict) -> str:
         parts.append("LABMON_STANDALONE=1")
         if h.get("allow_outside_root"):
             parts.append("LABMON_ALLOW_OUTSIDE_ROOT=1")
+        if h.get("user_root_prefix"):
+            parts.append(f"LABMON_USER_ROOT_PREFIX={shell_path(str(h['user_root_prefix']))}")
     if h.get("allow_shared_gpu"):
         parts.append("LABMON_ALLOW_SHARED_GPU=1")
     if h.get("cpu_quota") is not None:
@@ -164,21 +166,54 @@ def worker_env(h: dict) -> str:
     return " ".join(parts)
 
 
-def project_init(hid: str, name: str | None) -> tuple[int, str]:
+def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
     """一条连接：建规范目录（和 projects/<名称>/），更新根目录 README，列出现有的环境、数据集与权重。返回 (退出码, 输出)。
-    独立主机（is_standalone）建立 labmon/.tmp 与 projects/<名称>/{code,queues,runs} 隔离分层并写独立机版 README。"""
+    独立主机（is_standalone）建立 labmon/.tmp 与 projects/<名称>/{code,queues,runs} 隔离分层并写独立机版 README；
+    公共固定独立主机对普通用户按唯一 user_root_prefix_for 建到其受控目录（缺省 <data_root>/users/<账号>/projects/<名称>/），管理员不受限。"""
+    from . import queuectl as QCTL
     h = host_conf(hid)
-    if is_agent(h):
-        return AG.project_init(h, name)
     root = h["data_root"].rstrip("/")
+    proj_rel: str | None = None
+    proj_base: str | None = None
+    if is_standalone(h):
+        user_pref, _, _ = QCTL.user_root_prefix_for(who, host_cfg=h)
+        if user_pref:
+            if h.get("user_root_prefix"):
+                base = user_pref.rstrip("/")
+                proj_base = base if base.endswith("/projects") else f"{base}/projects"
+            else:
+                proj_rel = f"users/{who.name}/projects"
+    if is_agent(h):
+        return AG.project_init(h, name, proj_rel=proj_rel, proj_base=proj_base)
     rq = shell_path(root)
     if is_standalone(h):
-        proj = (f"projects/{shlex.quote(name)}/code projects/{shlex.quote(name)}/queues projects/{shlex.quote(name)}/runs"
-                if name else "projects")
+        if proj_base:
+            pbq = shell_path(proj_base)
+            proj_cmd = (
+                f"mkdir -p {pbq}/{shlex.quote(name)}/code {pbq}/{shlex.quote(name)}/queues {pbq}/{shlex.quote(name)}/runs"
+                if name else f"mkdir -p {pbq}"
+            )
+            done_msg = (
+                f"已建 {proj_base}/{name}/（含 code/、queues/、runs/）"
+                if name else f"个人项目目录：{proj_base}/"
+            )
+            remote = (f"mkdir -p {rq} && cd {rq} && mkdir -p labmon envs datasets weights archive .tmp && {proj_cmd} && "
+                      f"cat > README.md.new && mv README.md.new README.md && "
+                      f"for d in envs datasets weights; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
+                      f" && echo {shlex.quote(done_msg)}")
+            return ssh(h, remote, committed("data_root_standalone_readme.md"))
+        rel_base = proj_rel or "projects"
+        rel_q = "/".join(shlex.quote(seg) for seg in rel_base.split("/"))
+        proj = (f"{rel_q}/{shlex.quote(name)}/code {rel_q}/{shlex.quote(name)}/queues {rel_q}/{shlex.quote(name)}/runs"
+                if name else rel_q)
+        done_msg = (
+            f"已建 {root}/{rel_base}/{name}/（含 code/、queues/、runs/）"
+            if name else (f"个人项目目录：{root}/{rel_base}/" if proj_rel else "")
+        )
         remote = (f"mkdir -p {rq} && cd {rq} && mkdir -p labmon envs datasets weights archive .tmp {proj} && "
                   f"cat > README.md.new && mv README.md.new README.md && "
                   f"for d in envs datasets weights; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
-                  + (f" && echo {shlex.quote(f'已建 {root}/projects/{name}/（含 code/、queues/、runs/）')}" if name else ""))
+                  + (f" && echo {shlex.quote(done_msg)}" if done_msg else ""))
         return ssh(h, remote, committed("data_root_standalone_readme.md"))
     proj = f"projects/{shlex.quote(name)}" if name else "projects"
     remote = (f"cd {rq} && mkdir -p envs datasets weights archive {proj} && "
@@ -568,10 +603,9 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
 
 
 def _check_standalone_root(h: dict, root: str) -> str | None:
-    """看板侧独立主机路径边界前置校验（与 worker/common.py:queue_root_ok 同口径，防旧 worker 绕过）：
-    - 始终执行敏感系统目录、根目录、.. 与控制字符校验（worker.pure.sensitive_root_reason）；
-    - 未开 allow_outside_root 时，若 data_root 与 root 均为明确路径（或本机无 ssh 可展开）则校验位于 <data_root>/projects/<项目>/ 内；
-      远端含 ~ 的另由远端 worker 经 realpath 校验。"""
+    """看板侧独立主机路径边界前置校验（复用 worker.pure.sensitive_root_reason 与 standalone_root_inside，与 worker/common.py:queue_root_ok 同口径，防旧 worker 绕过）：
+    - 始终执行敏感系统目录、根目录、.. 与控制字符校验；
+    - 未开 allow_outside_root 时，若 data_root 与 root 均为明确路径（或本机无 ssh 可展开）则校验位于合法项目边界内；远端含 ~ 的另由远端 worker 经 realpath 校验。"""
     if not is_standalone(h):
         return None
     from .worker import pure as _WP
@@ -587,16 +621,23 @@ def _check_standalone_root(h: dict, root: str) -> str | None:
     dr = str(h.get("data_root") or "")
     if not dr:
         return None
+    urp = h.get("user_root_prefix")
     if not h.get("ssh") and not is_agent(h):
         import os as _os
         dr = _os.path.expanduser(dr)
-    elif dr.startswith("~") or root.startswith("~"):
-        return None
+        urp_eff = _os.path.expanduser(str(urp)) if isinstance(urp, str) and urp.strip() else None
+    else:
+        if dr.startswith("~") or root.startswith("~"):
+            return None
+        if isinstance(urp, str) and urp.strip().startswith("~"):
+            return None
+        urp_eff = str(urp).strip() if isinstance(urp, str) and urp.strip() else None
     dr_disp = _WP.norm_path(dr).rstrip("/")
-    proj = _WP.list_path(dr, "projects")
-    if not _WP.path_under(rt, proj) or _WP.path_key(rt) == _WP.path_key(proj):
-        return (f"独立主机须在 {dr_disp}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
-                "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）")
+    if not _WP.standalone_root_inside(rt, dr, user_root_prefix=urp_eff):
+        return (
+            f"独立主机须在 {dr_disp}/projects/<项目>/（公共独立机普通用户在 {dr_disp}/users/<账号>/projects/<项目>/）下运行，避免日志与产物污染原代码仓库"
+            "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）"
+        )
     return None
 
 
@@ -615,11 +656,18 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     if sub == "add" and not is_pool_id(hid) and args:
         if bad := _check_standalone_root(h, args[0]):
             return 2, bad
+    user_fence = opts.pop("user_fence", None)
+    user_fence_child = bool(opts.pop("user_fence_child", False))
     if is_agent(h):
-        return AG.worker_run_out(h, sub, args, gpus=gpus, **opts)
+        return AG.worker_run_out(h, sub, args, gpus=gpus, user_fence=user_fence, user_fence_child=user_fence_child, **opts)
     hq = shlex.quote(hid)
     def _wcmd(hc: dict) -> str:
         we = worker_env(hc)
+        if sub == "add" and isinstance(user_fence, str) and user_fence.strip():
+            extra_f = f"LABMON_USER_FENCE={shell_path(user_fence.strip())}"
+            if user_fence_child:
+                extra_f += " LABMON_USER_FENCE_CHILD=1"
+            we = f"{we} {extra_f}".strip()
         return (f"env {we} " if we else "env ") + f"{shlex.quote(hc['python'])} {shell_path(hc['worker_home'].rstrip('/') + '/labmon_worker.py')}"
     if sub == "start":
         deploy = opts.pop("deploy", True)

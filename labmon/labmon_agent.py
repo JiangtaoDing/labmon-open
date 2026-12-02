@@ -235,8 +235,8 @@ class _FileLock:
 _PURE_MOD_CACHE: Dict[str, Any] = {}
 
 
-def _load_worker_pure(worker_home: Optional[str] = None):
-    """优先复用唯一共享模块 worker/pure.py（已部署到 worker_home 或与本文件同目录）。"""
+def _load_worker_pure(worker_home: Optional[str] = None, *, require: Optional[str] = None):
+    """优先复用唯一共享模块 worker/pure.py（已部署到 worker_home 或与本文件同目录）；若旧包缺 require 属性则顺延下一候选。"""
     import importlib.util
     cands = []
     if worker_home:
@@ -248,16 +248,19 @@ def _load_worker_pure(worker_home: Optional[str] = None):
         try:
             st = os.stat(p)
             key = "%s:%d:%d" % (p, st.st_mtime_ns, st.st_size)
-            cached = _PURE_MOD_CACHE.get(key)
-            if cached is not None:
-                return cached
-            spec = importlib.util.spec_from_file_location("_labmon_agent_worker_pure", p)
-            if spec and spec.loader:
+            mod = _PURE_MOD_CACHE.get(key)
+            if mod is None:
+                spec = importlib.util.spec_from_file_location("_labmon_agent_worker_pure", p)
+                if not (spec and spec.loader):
+                    continue
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
-                _PURE_MOD_CACHE.clear()
+                if len(_PURE_MOD_CACHE) > 8:
+                    _PURE_MOD_CACHE.clear()
                 _PURE_MOD_CACHE[key] = mod
-                return mod
+            if require and not hasattr(mod, require):
+                continue
+            return mod
         except Exception:  # noqa: BLE001
             continue
     return None
@@ -592,7 +595,12 @@ def _safe_join(root: str, rel: str) -> Optional[str]:
     return target
 
 
-def _safe_inside_projects(data_root: str, root: str) -> bool:
+def _safe_inside_projects(data_root: str, root: str, user_root_prefix: Optional[str] = None, *,
+                          worker_home: Optional[str] = None) -> bool:
+    """复用唯一 worker/pure.py 的 standalone_root_inside(resolve=True)；未部署 worker 包时退回最简 projects/ 边界。"""
+    mod = _load_worker_pure(worker_home, require="standalone_root_inside")
+    if mod is not None:
+        return bool(mod.standalone_root_inside(root, data_root, user_root_prefix=user_root_prefix, resolve=True))
     dr = os.path.expanduser(data_root)
     proj_base = os.path.realpath(os.path.join(dr, "projects"))
     real_root = os.path.realpath(os.path.expanduser(root))
@@ -604,7 +612,7 @@ def _safe_inside_projects(data_root: str, root: str) -> bool:
 
 def _sensitive_root_reason(path: str, *, worker_home: Optional[str] = None) -> Optional[str]:
     """独立主机清单目录安全底线校验：严格调用唯一实现 worker.pure.sensitive_root_reason（缺失时 fail-closed，绝不另写第二套黑名单）。"""
-    mod = _load_worker_pure(worker_home)
+    mod = _load_worker_pure(worker_home, require="sensitive_root_reason")
     fn = getattr(mod, "sensitive_root_reason", None) if mod is not None else None
     if not callable(fn):
         return "尚未同步最新 worker 代码包（缺少 worker.pure.sensitive_root_reason），无法校验清单目录安全边界"
@@ -613,11 +621,25 @@ def _sensitive_root_reason(path: str, *, worker_home: Optional[str] = None) -> O
 
 def _rewrite_queue_env(txt: str, st: str, lg: str, *, worker_home: Optional[str] = None) -> Tuple[str, str, str]:
     """重写清单 .env 的 QUEUE_STATE / QUEUE_LOGS：严格复用唯一实现 worker.pure.rewrite_queue_env。"""
-    mod = _load_worker_pure(worker_home)
+    mod = _load_worker_pure(worker_home, require="rewrite_queue_env")
     fn = getattr(mod, "rewrite_queue_env", None) if mod is not None else None
     if not callable(fn):
         raise RuntimeError("尚未同步最新 worker 代码包（缺少 worker.pure.rewrite_queue_env）")
     return fn(txt, st, lg)
+
+
+def _user_fence_inside(root: str, user_fence: str, require_child: bool = False, *,
+                       worker_home: Optional[str] = None) -> bool:
+    """复用唯一 worker/pure.py 的 user_fence_inside。"""
+    mod = _load_worker_pure(worker_home, require="user_fence_inside")
+    if mod is not None:
+        return bool(mod.user_fence_inside(root, user_fence, require_child=require_child))
+    rf = os.path.realpath(_expand(user_fence.strip()))
+    rr_f = os.path.realpath(_expand(root))
+    try:
+        return os.path.commonpath((rf, rr_f)) == rf and (not require_child or rr_f != rf)
+    except ValueError:
+        return False
 
 
 # ---------------- HTTP 客户端（直连不走代理，支持自定义 CA、TLS server_hostname 与多地址切换） ----------------
@@ -896,6 +918,8 @@ class LabmonAgent:
             env["LABMON_STANDALONE"] = "1"
             if hc.get("allow_outside_root"):
                 env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
+            if hc.get("user_root_prefix"):
+                env["LABMON_USER_ROOT_PREFIX"] = _expand(str(hc["user_root_prefix"]))
         if hc.get("allow_shared_gpu"):
             env["LABMON_ALLOW_SHARED_GPU"] = "1"
         if hc.get("member_auto"):
@@ -917,7 +941,7 @@ class LabmonAgent:
                 if k in ("LABMON_AGENT_TOKEN", "LABMON_HOME"):
                     continue
                 if isinstance(k, str) and isinstance(v, str) and (k.startswith("LABMON_") or k == "KA_BIN"):
-                    if k in ("LABMON_DATA_ROOT", "LABMON_LOCAL", "KA_BIN"):
+                    if k in ("LABMON_DATA_ROOT", "LABMON_LOCAL", "LABMON_USER_ROOT_PREFIX", "LABMON_USER_FENCE", "KA_BIN"):
                         env[k] = _expand(v)
                     else:
                         env[k] = v
@@ -1615,22 +1639,36 @@ class LabmonAgent:
         name = p.get("name")
         if name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(name)):
             return {"ok": False, "rc": 2, "error": "非法项目名"}
+        proj_rel = p.get("proj_rel")
+        proj_base = p.get("proj_base")
+        pbase = os.path.join(dr, "projects")
+        custom_base = False
+        if standalone and isinstance(proj_base, str) and proj_base.strip():
+            raw_pb = proj_base.strip()
+            if any(c in raw_pb for c in ("\x00", "\r", "\n")) or ".." in raw_pb.replace("\\", "/").split("/"):
+                return {"ok": False, "rc": 2, "error": "非法项目根目录"}
+            pbase = _expand(raw_pb)
+            custom_base = True
+        elif standalone and isinstance(proj_rel, str) and proj_rel.strip():
+            raw_pr = proj_rel.strip()
+            if any(c in raw_pr for c in ("\x00", "\r", "\n")) or os.path.isabs(raw_pr) or ".." in raw_pr.replace("\\", "/").split("/"):
+                return {"ok": False, "rc": 2, "error": "非法项目相对目录"}
+            pbase = os.path.join(dr, *raw_pr.replace("\\", "/").split("/"))
+            custom_base = True
         os.makedirs(dr, exist_ok=True)
         dirs = ["envs", "datasets", "weights", "archive"]
         if standalone:
             dirs.extend(["labmon", ".tmp"])
-            if name:
-                dirs.extend([
-                    os.path.join("projects", name, "code"),
-                    os.path.join("projects", name, "queues"),
-                    os.path.join("projects", name, "runs"),
-                ])
-            else:
-                dirs.append("projects")
-        else:
-            dirs.append(os.path.join("projects", name) if name else "projects")
         for d in dirs:
             os.makedirs(os.path.join(dr, d), exist_ok=True)
+        if standalone:
+            if name:
+                for sub in ("code", "queues", "runs"):
+                    os.makedirs(os.path.join(pbase, name, sub), exist_ok=True)
+            else:
+                os.makedirs(pbase, exist_ok=True)
+        else:
+            os.makedirs(os.path.join(pbase, name) if name else pbase, exist_ok=True)
         if isinstance(p.get("readme"), str) and p["readme"]:
             _write_atomic(os.path.join(dr, "README.md"), p["readme"])
         lines = []
@@ -1638,11 +1676,14 @@ class LabmonAgent:
             sd = os.path.join(dr, sub)
             items = sorted(os.listdir(sd)) if os.path.isdir(sd) else []
             lines.append("%s/：%s" % (sub, " ".join(items)))
+        pbase_disp = pbase.rstrip("/\\")
         if name:
             if standalone:
-                lines.append("已建 %s/projects/%s/（含 code/、queues/、runs/）" % (dr.rstrip("/"), name))
+                lines.append("已建 %s/%s/（含 code/、queues/、runs/）" % (pbase_disp, name))
             else:
-                lines.append("已建 %s/projects/%s/" % (dr.rstrip("/"), name))
+                lines.append("已建 %s/%s/" % (pbase_disp, name))
+        elif custom_base:
+            lines.append("个人项目目录：%s/" % pbase_disp)
         return {"ok": True, "rc": 0, "out": "\n".join(lines) + "\n"}
 
     def _op_project_worker_state(self, p: dict) -> dict:
@@ -1924,6 +1965,9 @@ class LabmonAgent:
         root, jobs = p["root"], p["jobs"]
         jobs_text, env_text = p.get("jobs_text", ""), p.get("env_text", "")
         data_root = p.get("data_root")
+        user_root_prefix = p.get("user_root_prefix")
+        user_fence = p.get("user_fence")
+        user_fence_child = bool(p.get("user_fence_child"))
         ext_runs = p.get("external_runs")
         if not os.path.isdir(root):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单目录不存在：%s（请先确认项目目录已初始化）" % root}}
@@ -1933,11 +1977,16 @@ class LabmonAgent:
         bad_root = _sensitive_root_reason(real_root, worker_home=self.worker_home)
         if bad_root:
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": bad_root}}
-        if data_root and not _safe_inside_projects(data_root, root):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "独立主机须在 %s/projects/<项目>/ 下创建清单，避免污染原代码仓库（如确需原地运行，可开启 allow_outside_root）" % _expand(data_root).rstrip("/\\")}}
+        if isinstance(user_fence, str) and user_fence.strip():
+            if not _user_fence_inside(root, user_fence, require_child=user_fence_child, worker_home=self.worker_home):
+                rf = os.path.realpath(_expand(user_fence.strip()))
+                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "清单目录真实路径越出你的受控用户目录 %s（请检查是否存在指向他人目录的符号链接）" % rf}}
+        if data_root and not _safe_inside_projects(data_root, root, user_root_prefix=user_root_prefix, worker_home=self.worker_home):
+            dr_disp = _expand(data_root).rstrip("/\\")
+            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "独立主机须在 %s/projects/<项目>/（公共独立机普通用户在 %s/users/<账号>/projects/<项目>/）下创建清单，避免污染原代码仓库（如确需原地运行，可开启 allow_outside_root）" % (dr_disp, dr_disp)}}
         final_state, final_logs = None, None
         if isinstance(ext_runs, dict) and ext_runs.get("data_root"):
-            if _safe_inside_projects(ext_runs["data_root"], root):
+            if _safe_inside_projects(ext_runs["data_root"], root, user_root_prefix=user_root_prefix, worker_home=self.worker_home):
                 env_text = ext_runs.get("fallback_env_text", env_text)
                 final_state = ext_runs.get("fallback_state")
                 final_logs = ext_runs.get("fallback_logs")
@@ -2182,6 +2231,23 @@ def _resolve_token(explicit: Optional[str], token_file: Optional[str], host_id: 
     raise RuntimeError("未找到 Agent 令牌：请设置 LABMON_AGENT_TOKEN 或提供 --token-file")
 
 
+def _ensure_linux_linger() -> Optional[str]:
+    """Linux：确保当前账号已开启 systemd linger（无人登录也能开机自启，参考 service.linger_hint）；失败返回温和提示。"""
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or (str(os.getuid()) if hasattr(os, "getuid") else "")
+    if not user:
+        return "未能识别当前用户名：若需无人登录时开机自启，请执行 sudo loginctl enable-linger <用户名>"
+    try:
+        r = subprocess.run(["loginctl", "show-user", user, "--property=Linger"], capture_output=True, text=True, timeout=10, shell=False)
+        if r.returncode == 0 and r.stdout.strip() == "Linger=yes":
+            return None
+        r2 = subprocess.run(["loginctl", "enable-linger", user], capture_output=True, text=True, timeout=10, shell=False)
+        if r2.returncode == 0:
+            return None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "未能自动开启 linger（无人登录时开机可能不会自启）；如需开机常驻，请管理员运行：sudo loginctl enable-linger %s" % user
+
+
 def _install_service(args: argparse.Namespace) -> int:
     hid = args.host.strip()
     tok = _resolve_token(args.token, args.token_file, hid)
@@ -2246,6 +2312,9 @@ def _install_service(args: argparse.Namespace) -> int:
             _log("systemctl --user restart 失败：%s" % (r.stderr or r.stdout).strip())
             return 1
         print("[labmon-agent] 已安装并重启 systemd 用户服务：%s" % unit_name)
+        hint = _ensure_linux_linger()
+        if hint:
+            print("[labmon-agent] 提示：%s" % hint)
         return 0
 
     print("[labmon-agent] 当前平台（%s）请使用对应平台任务计划运行：%s" % (sys.platform, " ".join(argv)))

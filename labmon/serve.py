@@ -1823,7 +1823,7 @@ class Handler(BaseHTTPRequestHandler):
             name = body.get("name") or None
             if name is not None and (not isinstance(name, str) or "/" in name or name in (".", "..") or "\x00" in name):
                 raise U.Denied(400, "项目目录名称要是单个目录名")
-            r, what = A.project_init(s("host"), name), f"project init {s('host')} {s('name')}"
+            r, what = A.project_init(s("host"), name, who=who), f"project init {s('host')} {s('name')}"
         elif act == "borrow":
             r, what = A.borrow(s("id"), num("until"), body.get("for") or None, body.get("from") or None, bool(body.get("away")), account=who.name), f"borrow {s('id')}"
         elif act.startswith("host/"):

@@ -74,6 +74,130 @@ def wsl_mnt_warn(path, host=None):
             "强烈建议改配到 WSL2 Linux ext4 目录（如 ~/.local/share/labmon/work）" % (who, path))
 
 
+def _match_user_prefix_tmpl(rt, tmpl):
+    """判定已规整路径 rt 是否落在用户目录围栏模板 tmpl 下（支持 {user}/{person} 占位符或无占位符父目录）。"""
+    nt = norm_path(tmpl)
+    has_ph = ("{user}" in nt) or ("{person}" in nt)
+    if not has_ph:
+        return path_key(rt) != path_key(nt) and path_under(rt, nt)
+    t_segs = path_parts(nt)
+    r_segs = path_parts(rt)
+    if not t_segs or len(r_segs) < len(t_segs):
+        return False
+    win = bool(WIN_DRIVE_RE.match(rt) or WIN_DRIVE_RE.match(nt))
+    for i, ts in enumerate(t_segs):
+        rs = r_segs[i]
+        if "{user}" in ts or "{person}" in ts:
+            pat = re.escape(ts).replace(re.escape("{user}"), ".+").replace(re.escape("{person}"), ".+")
+            flags = re.I if win else 0
+            if not rs or not re.fullmatch(pat, rs, flags):
+                return False
+        else:
+            if (rs.lower() != ts.lower()) if win else (rs != ts):
+                return False
+    return True
+
+
+def realpath_user_prefix(tmpl):
+    """将 user_root_prefix 的静态父目录部分做 realpath（防符号链接越界），保留占位符段原样（唯一实现）。"""
+    if not isinstance(tmpl, str) or not tmpl.strip():
+        return None
+    raw = os.path.expanduser(tmpl.strip())
+    nt = norm_path(raw)
+    segs = path_parts(nt)
+    if not segs:
+        return None
+    cut = len(segs)
+    for i, s in enumerate(segs):
+        if "{user}" in s or "{person}" in s:
+            cut = i
+            break
+    if cut == 0:
+        return None
+    if WIN_DRIVE_RE.match(nt):
+        static_base = segs[0] + "/" + "/".join(segs[1:cut])
+    else:
+        static_base = "/" + "/".join(segs[:cut])
+    real_base = os.path.realpath(static_base)
+    rest = segs[cut:]
+    return list_path(real_base, "/".join(rest)) if rest else norm_path(real_base)
+
+
+def user_fence_inside(root, user_fence, require_child=False):
+    """远端真实路径校验：目标目录经 realpath 解析符号链接后是否位于当前用户的受控前缀 user_fence 内（唯一实现）。"""
+    if not isinstance(user_fence, str) or not user_fence.strip():
+        return True
+    rf = os.path.realpath(os.path.expanduser(user_fence.strip()))
+    target = os.path.realpath(os.path.expanduser(root))
+    try:
+        return os.path.commonpath((rf, target)) == rf and (not require_child or target != rf)
+    except ValueError:
+        return False
+
+
+def standalone_root_inside(root, data_root, user_root_prefix=None, *, resolve=False):
+    """判定目录 root 是否位于独立主机合法项目边界内（<data_root>/projects/<项目>/、公共独立机 <data_root>/users/<账号>/projects/<项目>/ 或显式 user_root_prefix，唯一实现）。
+    resolve=True 时对目标与基目录均做 os.path.realpath(expanduser) 解析以防符号链接越界。"""
+    if resolve:
+        dr_exp = os.path.expanduser(data_root)
+        rt = norm_path(os.path.realpath(os.path.expanduser(root)))
+        proj_base = norm_path(os.path.realpath(os.path.join(dr_exp, "projects")))
+        users_base = norm_path(os.path.realpath(os.path.join(dr_exp, "users")))
+        urp_eff = realpath_user_prefix(user_root_prefix) if (isinstance(user_root_prefix, str) and user_root_prefix.strip()) else None
+    else:
+        dr = norm_path(data_root)
+        rt = norm_path(root)
+        proj_base = list_path(dr, "projects")
+        users_base = list_path(dr, "users")
+        urp_raw = user_root_prefix.strip() if isinstance(user_root_prefix, str) and user_root_prefix.strip() else None
+        urp_eff = urp_raw if (urp_raw and not urp_raw.startswith("~")) else None
+    if path_key(rt) != path_key(proj_base) and path_under(rt, proj_base):
+        return True
+    if path_key(rt) != path_key(users_base) and path_under(rt, users_base):
+        ub_pref = users_base if users_base.endswith("/") else users_base + "/"
+        rel = rt[len(ub_pref):] if len(rt) > len(ub_pref) else ""
+        segs = path_parts(rel)
+        if len(segs) >= 3 and segs[1] == "projects":
+            return True
+    if urp_eff and _match_user_prefix_tmpl(rt, urp_eff):
+        return True
+    return False
+
+
+def standalone_project_root(root, data_root, user_root_prefix=None):
+    """解析队列目录 root 所属项目根路径（唯一实现，供 worker.common.project_dir/project_of 与 WorkDisk 共用）：
+    兼容 <data_root>/projects/<项目>、<data_root>/users/<账号>/projects/<项目> 与显式 user_root_prefix（如 /srv/work/team/{user}）。"""
+    if not path_under(root, data_root):
+        return None
+    r_norm, d_norm = norm_path(root), norm_path(data_root)
+    base = data_root.rstrip("/\\")
+    sep = "\\" if ("\\" in data_root and "/" not in data_root) else "/"
+    prefix = d_norm if d_norm.endswith("/") else d_norm + "/"
+    rel = r_norm[len(prefix):] if len(r_norm) > len(prefix) else ""
+    parts = path_parts(rel)
+    if not parts:
+        return None
+    if isinstance(user_root_prefix, str) and user_root_prefix.strip():
+        urp = norm_path(os.path.expanduser(user_root_prefix.strip()))
+        if path_under(urp, d_norm) and _match_user_prefix_tmpl(r_norm, urp):
+            u_rel = urp[len(prefix):] if len(urp) > len(prefix) else ""
+            u_segs = path_parts(u_rel)
+            has_ph = ("{user}" in urp) or ("{person}" in urp)
+            n = len(u_segs) if has_ph else (len(u_segs) + 1)
+            if len(parts) > n:
+                if parts[n] == "projects" and len(parts) > n + 1:
+                    return base + sep + sep.join(parts[:n + 2])
+                return base + sep + sep.join(parts[:n + 1])
+            return base + sep + sep.join(parts[:n])
+    if parts[0] == "users" and len(parts) >= 4 and parts[2] == "projects":
+        sub = parts[:4]
+    elif parts[0] == "projects" and len(parts) > 1:
+        sub = parts[:2]
+    else:
+        sub = parts[:1]
+    return base + sep + sep.join(sub)
+
+
 # ---------- 文件签名与 JSONL ----------
 def file_sig(path, *, strict=False):
     """文件变没变的签名 (inode, 修改时刻纳秒, 大小)。按文件缓存读出内容的都拿它比：

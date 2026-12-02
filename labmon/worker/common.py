@@ -408,10 +408,17 @@ def queue_stop_path(mode, root=None):
     raise ValueError("stop 要用 boundary、term，或 file: 加清单目录内的相对路径")
 
 
-def queue_root_ok(root, data_root=None, *, allow_outside=False):
+def queue_user_fence_ok(root, user_fence, require_child=False):
+    """远端真实路径校验：直接复用 worker.pure.user_fence_inside 唯一实现。"""
+    if not _P.user_fence_inside(root, user_fence, require_child=require_child):
+        rf = os.path.realpath(os.path.expanduser(str(user_fence).strip()))
+        raise ValueError("清单目录真实路径越出你的受控用户目录 %s（请检查是否存在指向他人目录的符号链接）" % rf)
+
+
+def queue_root_ok(root, data_root=None, *, allow_outside=False, user_root_prefix=None):
     """校验独立主机登记的清单目录 ROOT（经 realpath 防符号链接越界）：
     - 无论是否开启 allow_outside_root，始终拦截敏感系统目录、根目录、.. 与控制字符（worker.pure.sensitive_root_reason）；
-    - 默认（allow_outside=False）另要求位于 <data_root>/projects/<项目>/ 内。"""
+    - 默认（allow_outside=False）另经唯一 worker.pure.standalone_root_inside(resolve=True) 校验合法项目边界。"""
     bad_raw = _P.sensitive_root_reason(str(root or ""))
     if bad_raw:
         raise ValueError(bad_raw)
@@ -422,15 +429,11 @@ def queue_root_ok(root, data_root=None, *, allow_outside=False):
     if allow_outside:
         return target
     dr = os.path.expanduser(data_root or DATA_ROOT)
-    proj = os.path.realpath(os.path.join(dr, "projects"))
-    try:
-        inside = target != proj and os.path.commonpath((proj, target)) == proj
-    except ValueError:
-        inside = False
-    if not inside:
+    if not _P.standalone_root_inside(root, dr, user_root_prefix=user_root_prefix, resolve=True):
+        dr_disp = dr.rstrip("/\\")
         raise ValueError(
-            "独立主机须在 %s/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
-            "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）" % dr.rstrip("/\\")
+            "独立主机须在 %s/projects/<项目>/（公共独立机普通用户在 %s/users/<账号>/projects/<项目>/）下运行，避免日志与产物污染原代码仓库"
+            "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）" % (dr_disp, dr_disp)
         )
     return target
 
@@ -560,33 +563,25 @@ class Paths:
         self.active_scratch = os.path.join(self.dir, "active_scratch.json")  # 锁内登记的运行中单格临时 {proj/job: pid}
 
 
-def project_dir(root):
-    """队列所属项目在共享盘/工作盘上的目录：projects/<项目>/ 或第一级目录（兼容 POSIX 与 Windows 盘符路径）。"""
-    if not _P.path_under(root, DATA_ROOT):
-        return None
-    r_norm, d_norm = _P.norm_path(root), _P.norm_path(DATA_ROOT)
-    prefix = d_norm if d_norm.endswith("/") else d_norm + "/"
-    rel = r_norm[len(prefix):] if len(r_norm) > len(prefix) else ""
-    parts = _P.path_parts(rel)
-    if not parts:
-        return None
-    base = DATA_ROOT.rstrip("/\\")
-    sep = "\\" if ("\\" in DATA_ROOT and "/" not in DATA_ROOT) else "/"
-    sub = parts[:2] if parts[0] == "projects" and len(parts) > 1 else parts[:1]
-    return base + sep + sep.join(sub)
+def project_dir(root, user_root_prefix=None):
+    """队列所属项目在共享盘/工作盘上的目录（直接复用 worker.pure.standalone_project_root 唯一实现）。"""
+    urp = user_root_prefix if user_root_prefix is not None else (os.environ.get("LABMON_USER_ROOT_PREFIX") or None)
+    return _P.standalone_project_root(root, DATA_ROOT, user_root_prefix=urp)
 
 
-def project_of(root):
-    """队列目录属于哪个项目：工作盘根下 projects/<项目>/ 或第一级目录名（与工作台的归属一致，兼容 Windows 路径）。"""
-    if _P.path_under(root, DATA_ROOT):
-        r_norm, d_norm = _P.norm_path(root), _P.norm_path(DATA_ROOT)
-        prefix = d_norm if d_norm.endswith("/") else d_norm + "/"
-        rel = r_norm[len(prefix):] if len(r_norm) > len(prefix) else ""
-    else:
-        rel = _P.norm_path(root)
-        if _P.WIN_DRIVE_RE.match(rel):
-            rel = rel[2:]
+def project_of(root, user_root_prefix=None):
+    """队列目录属于哪个项目（复用 project_dir 唯一口径，兼容 Windows 路径、users/<账号>/projects/<项目> 与显式 user_root_prefix）。"""
+    pd = project_dir(root, user_root_prefix=user_root_prefix)
+    if pd:
+        parts = _P.path_parts(_P.norm_path(pd))
+        if parts:
+            return parts[-1]
+    rel = _P.norm_path(root)
+    if _P.WIN_DRIVE_RE.match(rel):
+        rel = rel[2:]
     parts = _P.path_parts(rel)
+    if parts[:1] == ["users"] and len(parts) >= 4 and parts[2] == "projects":
+        return parts[3]
     return parts[1] if parts[:1] == ["projects"] and len(parts) > 1 else (parts[0] if parts else root)
 
 

@@ -32,15 +32,18 @@ labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]  # 受�
 
 ## 文件放哪
 
-NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或平台重启时会被清空。
+NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或平台重启时会被清空。四类主机及 Colab 临时算力目录对照如下：
 
-| 类别 | 集群共享盘主机 | 独立主机（外租 Linux / WSL2 / 本机 Mac） | 要求 |
-|---|---|---|---|
-| 代码、结果、日志与长期产物 | 共享盘 `projects/<项目>/` | `<data_root>/projects/<项目>/`（持久，默认 `~/.local/share/labmon/work`） | 独立机严禁直接指向源码开发仓；Mac 用 `git worktree add --detach` / `cp -cR`，产物落 `runs/` |
-| 共用环境、数据集、权重 | 共享盘 `envs/`、`datasets/`、`weights/` | `<data_root>/{envs,datasets,weights}` | 只读引用/软链，不另存副本 |
-| 跨任务可重算中间缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，持久） | 行尾声明 `needs=`；可用 `labmon worker clean` 按需清理 |
-| 需跨机复用且重算代价中等的文件 | `$LABMON_CACHE` + 共享盘主副本（`needs=本地<主副本`） | 独立机不共享集群盘，直接放本机 `$LABMON_CACHE` | 独立机无跨机共享主副本 |
-| 单任务运行中临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | 任务成功后自动清理；残留可用 `labmon worker clean --scratch --yes` |
+| 类别 | 自用集群机 / 共有算力池 | 个人常驻本机 / 外租短租机 | 公共固定独立主机（多人共用） | Colab 临时算力 |
+|---|---|---|---|---|
+| 代码、队列、日志与长期产物 | 共享盘 `projects/<项目>/`（池可配 `user_root_prefix` 隔离） | `<data_root>/projects/<项目>/{code,queues,runs}`（默认 `~/.local/share/labmon/work`） | 普通用户隔离在 `<data_root>/users/<账号>/projects/<项目>/`（或主机 `user_root_prefix`）；管理员不受限 | 热副本 `/content/work/`，持久化回写 Drive `projects/<项目>/runs/` |
+| 共用环境、数据集、权重 | 共享盘 `envs/`、`datasets/`、`weights/` | `<data_root>/{envs,datasets,weights}` | `<data_root>/{envs,datasets,weights}`（所有用户只读共用） | Drive 共享层 `{datasets,weights,envs}` |
+| 跨任务可重算中间缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，须写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，持久） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，持久） | `/content/work/` 本地盘（随 VM 销毁） |
+| 单任务运行中临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随 VM 销毁） |
+
+- **独立机边界**：私有/外租机与公共固定独立机均严禁直接指向正在编辑的源码开发仓；`labmon project init <主机> <项目>` 会按主机类型与账号自动建好对应隔离目录（Mac 用 `git worktree add --detach` / `cp -cR`，产物落 `runs/`）。
+- **多项目环境速装**：优先复用 `envs/` 下已有环境；确需新建时首选 `uv venv` + `uv pip install`，并把 `UV_CACHE_DIR` / `PIP_CACHE_DIR` 指向 `$LABMON_CACHE` 或 `<data_root>/.tmp/cache`（有公共 wheelhouse 时加 `--find-links`），避免重复下载与膨胀共享盘。
+- **跨 OS 差异**：Windows 原生 Agent 默认 PowerShell（变量用 `$env:PY`，不用 bash 语法）；WSL2 必须用 Linux ext4（禁止 `/mnt/c`）；macOS 默认留 2 核给桌面，Apple Silicon 导出 `LABMON_ACCEL=mps`；Linux 固定机 Agent 安装自动尝试 `loginctl enable-linger` 保障无人登录开机自启。
 
 “共享盘各机可读”仅适用于集群主机上的代码、数据集与最终结果。可重算的缓存放 `$LABMON_CACHE`；下游用完的中间产物在清单中编写收尾任务删除（行尾 `after=<下游任务>`），或通过 `labmon disk` 查看并在用户确认后清理。
 

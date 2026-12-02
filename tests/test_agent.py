@@ -547,8 +547,8 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             "owner": "", "users": ["alice"],
         }, token=self.admin_tok)
         self.assertEqual(code, 200, res)
-        # alice 的项目，指向 ag-node
-        proj_root = self.work_dir / "alice_proj"
+        # alice 的项目，指向 ag-node 受控用户隔离目录（#423）
+        proj_root = self.work_dir / "users" / "alice" / "projects" / "alice_proj"
         (proj_root / "queues").mkdir(parents=True, exist_ok=True)
         (proj_root / "queues" / "gpu.txt").write_text("a1|echo a1\n", encoding="utf-8")
         (proj_root / "results" / "_logs").mkdir(parents=True, exist_ok=True)
@@ -837,6 +837,136 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         c_ok, _ = hc.request("POST", "/api/agent/sync", body={"status": {}}, timeout=10.0)
         self.assertEqual(c_ok, 200)
 
+    def test_linux_install_linger_enable_and_fallback(self):
+        """#423：Linux Agent 安装自动检测/开启 loginctl linger，失败时打印温和提示且不阻断安装。"""
+        import argparse
+        import io
+        import subprocess
+        from contextlib import redirect_stdout
+
+        args = argparse.Namespace(
+            url=self.url, host="ag-node", token=self.agent_tok, token_file=None,
+            ca=None, data_root=str(self.work_dir), worker_home=str(self.wh_dir),
+            python=None, interval=15,
+        )
+        fake_home = self.tmp / "linux_linger_home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+
+        # 场景 1：Linger=no 时自动调 loginctl enable-linger 成功，无提示
+        calls1 = []
+
+        def run_enable_ok(argv, **kw):
+            calls1.append(list(argv))
+            if argv[:2] == ["loginctl", "show-user"]:
+                return subprocess.CompletedProcess(argv, 0, "Linger=no\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        buf1 = io.StringIO()
+        with mock.patch.object(LA.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"HOME": str(fake_home), "USER": "labuser"}), \
+                mock.patch.object(LA.subprocess, "run", side_effect=run_enable_ok), \
+                redirect_stdout(buf1):
+            rc1 = LA._install_service(args)
+        self.assertEqual(rc1, 0)
+        self.assertIn(["loginctl", "enable-linger", "labuser"], calls1)
+        self.assertNotIn("sudo loginctl enable-linger", buf1.getvalue())
+
+        # 场景 2：loginctl enable-linger 失败或缺少命令时仍返回 0，并打印温和提示
+        def run_linger_fail(argv, **kw):
+            if argv[0] == "loginctl":
+                raise FileNotFoundError("loginctl")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        buf2 = io.StringIO()
+        with mock.patch.object(LA.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"HOME": str(fake_home), "USER": "labuser"}), \
+                mock.patch.object(LA.subprocess, "run", side_effect=run_linger_fail), \
+                redirect_stdout(buf2):
+            rc2 = LA._install_service(args)
+        self.assertEqual(rc2, 0)
+        self.assertIn("sudo loginctl enable-linger labuser", buf2.getvalue())
+
+    def test_agent_public_standalone_project_init_and_queue_new(self):
+        """#423：公共固定 Agent 主机上普通用户 project_init 自动建到 users/<账号>/projects/<项目>/，并允许在此新建清单。"""
+        (self.work_dir / "envs" / "torch-cu12").mkdir(parents=True, exist_ok=True)
+        res_u = self.agent._op_project_init({
+            "data_root": str(self.work_dir),
+            "standalone": True,
+            "name": "exp-a",
+            "proj_rel": "users/alice/projects",
+            "readme": "# standalone\n",
+        })
+        self.assertTrue(res_u["ok"], res_u)
+        self.assertIn("envs/：torch-cu12", res_u["out"])
+        self.assertIn("users/alice/projects/exp-a/", res_u["out"])
+        u_proj = self.work_dir / "users" / "alice" / "projects" / "exp-a"
+        self.assertTrue((u_proj / "queues").is_dir())
+        self.assertTrue((u_proj / "code").is_dir())
+        self.assertTrue((u_proj / "runs").is_dir())
+
+        # 在该受控用户项目目录下通过 _op_queue_new 新建清单应放行
+        qn = self.agent._op_queue_new({
+            "root": str(u_proj),
+            "jobs": "queues/train.txt",
+            "jobs_text": "",
+            "env_text": "QUEUE_STATE=results/_queue_train\nQUEUE_LOGS=results/_logs_train\n",
+            "data_root": str(self.work_dir),
+        })
+        self.assertTrue(qn["ok"], qn)
+        self.assertTrue((u_proj / "queues" / "train.txt").is_file())
+        # 越界到 users/alice 根目录本身应被拦截
+        qn_bad = self.agent._op_queue_new({
+            "root": str(self.work_dir / "users" / "alice"),
+            "jobs": "queues/bad.txt",
+            "jobs_text": "",
+            "env_text": "",
+            "data_root": str(self.work_dir),
+        })
+        self.assertFalse(qn_bad["ok"])
+
+        # 显式主机级 user_root_prefix 同步在 _op_queue_new 中放行并拦截越界
+        urp_tmpl = str(self.work_dir / "team" / "{user}")
+        custom_proj = self.work_dir / "team" / "alice" / "projects" / "exp-c"
+        custom_proj.mkdir(parents=True, exist_ok=True)
+        qn_urp = self.agent._op_queue_new({
+            "root": str(custom_proj),
+            "jobs": "queues/run.txt",
+            "jobs_text": "",
+            "env_text": "QUEUE_STATE=results/_q\nQUEUE_LOGS=results/_l\n",
+            "data_root": str(self.work_dir),
+            "user_root_prefix": urp_tmpl,
+        })
+        self.assertTrue(qn_urp["ok"], qn_urp)
+        other_dir = self.work_dir / "other" / "alice"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        qn_urp_bad = self.agent._op_queue_new({
+            "root": str(other_dir),
+            "jobs": "queues/bad.txt",
+            "jobs_text": "",
+            "env_text": "",
+            "data_root": str(self.work_dir),
+            "user_root_prefix": urp_tmpl,
+        })
+        self.assertFalse(qn_urp_bad["ok"])
+
+        # 跨用户符号链接逃逸（users/alice/projects/alias -> users/bob/projects/victim）必须被 403 拦截
+        bob_victim = self.work_dir / "users" / "bob" / "projects" / "victim"
+        bob_victim.mkdir(parents=True, exist_ok=True)
+        alice_alias = self.work_dir / "users" / "alice" / "projects" / "alias"
+        alice_alias.symlink_to(bob_victim)
+        qn_sym = self.agent._op_queue_new({
+            "root": str(alice_alias),
+            "jobs": "queues/hijack.txt",
+            "jobs_text": "",
+            "env_text": "",
+            "data_root": str(self.work_dir),
+            "user_fence": str(self.work_dir / "users" / "alice" / "projects"),
+            "user_fence_child": True,
+        })
+        self.assertFalse(qn_sym["ok"])
+        self.assertEqual(qn_sym["data"]["code"], 403)
+        self.assertFalse((bob_victim / "queues" / "hijack.txt").exists())
+
     def test_merged_probe_unique_check_ids_across_projects(self):
         """P2 回归：同一 Agent 主机上两个项目配置同名自定义检查（如 ready）但命令不同，互不覆盖并各自精准回映。"""
         PJ.put_config("proj-c1", (
@@ -940,7 +1070,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         }, token=self.admin_tok)
         self.assertEqual(code, 200, res)
 
-        shared_root = self.work_dir / "shared_proj_root"
+        shared_root = self.work_dir / "users" / "alice" / "projects" / "shared_proj_root"
         (shared_root / "queues").mkdir(parents=True, exist_ok=True)
         (shared_root / "queues" / "alice.txt").write_text("a1|echo a1\n", encoding="utf-8")
         (shared_root / "queues" / "alice.env").write_text("QUEUE_STATE=state_a\nQUEUE_LOGS=results/_logs\n", encoding="utf-8")

@@ -127,23 +127,88 @@ def pool_for_target(hid: str) -> dict | None:
         return None
 
 
-def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None) -> None:
-    """共有池可选用户目录前缀围栏（[pools.<id>].user_root_prefix）：
-    仅对普通用户且池配置了 user_root_prefix 时生效，支持 {user} 与 {person} 占位符；越界抛 403。"""
-    if who is None or who.role == "admin" or not pool_cfg:
-        return
-    tmpl = pool_cfg.get("user_root_prefix")
-    if not tmpl:
-        return
+def _host_cfg_for(hid: str | None) -> dict | None:
+    if not hid or WP.is_pool_id(hid) or str(hid).startswith("pool:"):
+        return None
+    for h in CF.all_hosts():
+        if str(h.get("id")) == str(hid):
+            return h
+    return None
+
+
+def _expand_user_prefix(tmpl: str, who: U.Ident) -> str:
     person, _ = U.person_of(who.name)
     if "{user}" in tmpl or "{person}" in tmpl:
-        expanded = tmpl.replace("{user}", who.name).replace("{person}", person or who.name)
-    else:
-        expanded = WP.list_path(tmpl, who.name)
-    pref = WP.norm_path(expanded)
+        return tmpl.replace("{user}", who.name).replace("{person}", person or who.name)
+    return WP.list_path(tmpl, who.name)
+
+
+def _tilde_prefix_ok(nr: str, tilde_pref: str, require_child: bool) -> bool:
+    """当受控前缀含 ~/（远端 HOME 未知）时按路径段严格比对，绝不用看板本机 HOME 展开远端路径。"""
+    rel_segs = WP.path_parts(tilde_pref[2:])
+    nr_segs = WP.path_parts(nr)
+    if not rel_segs or len(nr_segs) < len(rel_segs) + 1:
+        return False
+    win = bool(WP.WIN_DRIVE_RE.match(nr))
+    norm = (lambda s: s.lower()) if win else (lambda s: s)
+    want = [norm(s) for s in rel_segs]
+    got = [norm(s) for s in nr_segs]
+    min_after = 1 if require_child else 0
+    # 前置至少 1 段 HOME（如 /root、/home/lab、C:/Users/lab），且后置满足 require_child
+    max_start = len(got) - len(want) - min_after
+    for i in range(1, max_start + 1):
+        if got[i:i + len(want)] == want:
+            return True
+    return False
+
+
+def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
+                         host_cfg: dict | None = None, hid: str | None = None) -> tuple[str | None, str, bool]:
+    """解析普通用户在共有算力池或公共固定独立主机上的受控目录前缀（唯一实现，#423）。
+    返回 (prefix_path, target_desc, require_child)；管理员或无围栏主机返回 (None, "", False)。"""
+    if who is None or who.role == "admin":
+        return None, "", False
+    if pool_cfg and pool_cfg.get("user_root_prefix"):
+        pref = WP.norm_path(_expand_user_prefix(str(pool_cfg["user_root_prefix"]), who))
+        return pref, f"共有算力池「{pool_cfg['label']}」", False
+    hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
+    if hc and CF.is_public_standalone(hc):
+        label = str(hc.get("label") or hc.get("id") or hid or "公共主机")
+        if hc.get("user_root_prefix"):
+            expanded = _expand_user_prefix(str(hc["user_root_prefix"]), who)
+            if expanded.startswith("~/"):
+                pref = "~/" + WP.norm_path(expanded[2:]).lstrip("/")
+            else:
+                pref = WP.norm_path(expanded)
+            return pref, f"公共固定主机「{label}」", False
+        dr = str(hc.get("data_root") or CF.STANDALONE_DATA_ROOT)
+        if dr.startswith("~/") and CF.is_agent(hc):
+            rep = AG.reported_data_root(str(hc["id"]))
+            if rep and WP.is_abs_path(rep):
+                dr = rep
+        if dr.startswith("~/"):
+            pref = "~/" + WP.list_path(WP.norm_path(dr[2:]).lstrip("/"), f"users/{who.name}/projects")
+        else:
+            pref = WP.norm_path(WP.list_path(dr, f"users/{who.name}/projects"))
+        return pref, f"公共固定主机「{label}」", True
+    return None, "", False
+
+
+def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None = None, *,
+                          host_cfg: dict | None = None, hid: str | None = None) -> None:
+    """用户目录前缀围栏（唯一实现）：覆盖共有算力池 [pools.<id>].user_root_prefix 与公共固定独立主机（#423）。
+    仅对普通用户生效，管理员不受限；越界抛 403。"""
+    pref, desc, req_child = user_root_prefix_for(who, pool_cfg=pool_cfg, host_cfg=host_cfg, hid=hid)
+    if not pref:
+        return
     nr = WP.norm_path(root)
-    if not WP.path_under(nr, pref):
-        raise QueueError(403, f"共有算力池「{pool_cfg['label']}」要求普通用户的清单目录位于 {pref}/ 下（当前：{nr}）")
+    if pref.startswith("~/"):
+        ok = _tilde_prefix_ok(nr, pref, req_child)
+    else:
+        ok = WP.path_under(nr, pref) and (not req_child or WP.path_key(nr) != WP.path_key(pref))
+    if not ok:
+        hint = f"{pref}/<项目>/" if req_child else f"{pref}/"
+        raise QueueError(403, f"{desc}要求普通用户的清单目录位于 {hint} 下（当前：{nr}）")
 
 
 # ---------- 写前强校验（复用 worker/queue.py 与 worker/deps.py） ----------
@@ -443,7 +508,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     chosen["root"], chosen["jobs"] = nr, nj
     check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
     eff_pool = pcfg or (pool_for_target(f"pool:{chosen['pool']}") if chosen["pool"] else None)
-    check_user_root_fence(who, nr, eff_pool)
+    check_user_root_fence(who, nr, eff_pool, hid=chosen["host"])
     return chosen
 
 
@@ -1045,11 +1110,18 @@ _REMOTE_NEW = (
     f"_SENSITIVE_POSIX_ROOTS = {WP._SENSITIVE_POSIX_ROOTS!r}\n"
     f"_SENSITIVE_WIN_TAILS = {WP._SENSITIVE_WIN_TAILS!r}\n"
     f"_SENSITIVE_SEGMENTS = frozenset({sorted(WP._SENSITIVE_SEGMENTS)!r})\n"
-) + inspect.getsource(WP.norm_path) + "\n" + inspect.getsource(WP.path_parts) + "\n" + inspect.getsource(WP.sensitive_root_reason) + "\n" + inspect.getsource(WP.rewrite_queue_env) + "\n" + (
+) + "\n".join(inspect.getsource(fn) for fn in (
+    WP.norm_path, WP.path_parts, WP.path_key, WP.path_under, WP.list_path,
+    WP.sensitive_root_reason, WP.rewrite_queue_env,
+    WP._match_user_prefix_tmpl, WP.realpath_user_prefix, WP.user_fence_inside, WP.standalone_root_inside,
+)) + "\n" + (
     "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs = cfg['root'], cfg['jobs']\n"
     "jobs_text, env_text = cfg['jobs_text'], cfg['env_text']\n"
     "data_root = cfg.get('data_root')\n"
+    "user_root_prefix = cfg.get('user_root_prefix')\n"
+    "user_fence = cfg.get('user_fence')\n"
+    "user_fence_child = bool(cfg.get('user_fence_child'))\n"
     "ext_runs = cfg.get('external_runs')\n"
     "if not os.path.isdir(root):\n"
     "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单目录不存在：%s（请先确认项目目录已初始化）' % root}, ensure_ascii=False))\n"
@@ -1059,24 +1131,20 @@ _REMOTE_NEW = (
     "if bad_root:\n"
     "    print(json.dumps({'ok': False, 'code': 400, 'error': bad_root}, ensure_ascii=False))\n"
     "    sys.exit(2)\n"
+    "if isinstance(user_fence, str) and user_fence.strip():\n"
+    "    if not user_fence_inside(root, user_fence, require_child=user_fence_child):\n"
+    "        rf = os.path.realpath(os.path.expanduser(user_fence.strip()))\n"
+    "        print(json.dumps({'ok': False, 'code': 403, 'error': '清单目录真实路径越出你的受控用户目录 %s（请检查是否存在指向他人目录的符号链接）' % rf}, ensure_ascii=False))\n"
+    "        sys.exit(2)\n"
     "if data_root:\n"
-    "    dr = os.path.expanduser(data_root)\n"
-    "    proj_base = os.path.realpath(os.path.join(dr, 'projects'))\n"
-    "    try:\n"
-    "        inside = real_root != proj_base and os.path.commonpath((proj_base, real_root)) == proj_base\n"
-    "    except ValueError:\n"
-    "        inside = False\n"
-    "    if not inside:\n"
-    "        print(json.dumps({'ok': False, 'code': 400, 'error': '独立主机须在 %s/projects/<项目>/ 下创建清单，避免污染原代码仓库（如确需原地运行，可开启 allow_outside_root）' % dr.rstrip('/\\\\')}, ensure_ascii=False))\n"
+    "    if not standalone_root_inside(root, data_root, user_root_prefix=user_root_prefix, resolve=True):\n"
+    "        dr_disp = os.path.expanduser(data_root).rstrip('/\\\\')\n"
+    "        print(json.dumps({'ok': False, 'code': 400, 'error': '独立主机须在 %s/projects/<项目>/（公共独立机普通用户在 %s/users/<账号>/projects/<项目>/）下创建清单，避免污染原代码仓库（如确需原地运行，可开启 allow_outside_root）' % (dr_disp, dr_disp)}, ensure_ascii=False))\n"
     "        sys.exit(2)\n"
     "final_state, final_logs = None, None\n"
     "if isinstance(ext_runs, dict) and ext_runs.get('data_root'):\n"
     "    dr_exp = os.path.expanduser(ext_runs['data_root'])\n"
-    "    proj_base = os.path.realpath(os.path.join(dr_exp, 'projects'))\n"
-    "    try:\n"
-    "        inside_proj = real_root != proj_base and os.path.commonpath((proj_base, real_root)) == proj_base\n"
-    "    except ValueError:\n"
-    "        inside_proj = False\n"
+    "    inside_proj = standalone_root_inside(root, dr_exp, user_root_prefix=user_root_prefix, resolve=True)\n"
     "    if inside_proj:\n"
     "        env_text = ext_runs.get('fallback_env_text', env_text)\n"
     "        final_state = ext_runs.get('fallback_state')\n"
@@ -1644,7 +1712,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
         raise QueueError(400, f"匹配到多条源清单 {raw}（目录：{dirs}），请用 --root 或 <主机>:<清单> 明确指定")
     chosen = next(iter(uniq.values()))
     eff_pool = pool_for_target(f"pool:{chosen['pool']}") if chosen["pool"] else pool_for_target(chosen["host"])
-    check_user_root_fence(who, chosen["root"], eff_pool)
+    check_user_root_fence(who, chosen["root"], eff_pool, hid=chosen["host"])
     return chosen
 
 
@@ -1749,17 +1817,19 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             raise QueueError(400, f"请用 --root 明确指定新清单所在目录{hint}")
 
     nr, nj = check_queue_path(eff_root, nj_raw)
+    check_user_root_fence(who, nr, eff_pool, host_cfg=None if want_pool else hc, hid=target_hid)
+    host_urp = (None if want_pool else (hc.get("user_root_prefix") if hc else None))
     if data_root and WP.is_abs_path(data_root):
-        proj_base = WP.list_path(data_root, "projects")
-        if WP.path_key(nr) == WP.path_key(proj_base) or not WP.path_under(nr, proj_base):
-            dr_disp = WP.norm_path(data_root).rstrip("/")
-            raise QueueError(
-                400,
-                f"独立主机须在 {dr_disp}/projects/<项目>/ 下创建清单，避免污染原代码仓库"
-                "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）",
-            )
+        urp_chk = host_urp if (isinstance(host_urp, str) and not host_urp.strip().startswith("~")) else None
+        if not (isinstance(host_urp, str) and host_urp.strip().startswith("~")):
+            if not WP.standalone_root_inside(nr, data_root, user_root_prefix=urp_chk):
+                dr_disp = WP.norm_path(data_root).rstrip("/")
+                raise QueueError(
+                    400,
+                    f"独立主机须在 {dr_disp}/projects/<项目>/（公共独立机普通用户在 {dr_disp}/users/<账号>/projects/<项目>/）下创建清单，避免污染原代码仓库"
+                    "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）",
+                )
     check_cross_project(nr, nj, project, snap, home=target_home, host=target_hid, standalone=standalone)
-    check_user_root_fence(who, nr, eff_pool)
 
     base_env: str | None = None
     if src_reg:
@@ -1787,8 +1857,11 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     jobs_text = f"# labmon: par={par_val}\n" if par_val > 1 else ""
     env_rel = re.sub(r"\.txt$", ".env", nj)
 
+    user_fence, _, user_fence_child = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid)
     new_spec: dict = {
-        "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text, "data_root": data_root,
+        "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text,
+        "data_root": data_root, "user_root_prefix": host_urp,
+        "user_fence": user_fence, "user_fence_child": bool(user_fence_child),
     }
     if external_runs is not None:
         new_spec["external_runs"] = external_runs
@@ -1936,7 +2009,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
 
     if chosen["root"]:
         eff_pool = pcfg or pool_for_target(th)
-        check_user_root_fence(who, chosen["root"], eff_pool)
+        check_user_root_fence(who, chosen["root"], eff_pool, hid=th)
 
     hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None)
     target_home = (hc or {}).get("worker_home") or e.get("home") or (pcfg.get("worker_home") if pcfg else None)

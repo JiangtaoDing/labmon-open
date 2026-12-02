@@ -16,5 +16,5 @@ projects/<项目>/     项目独立运行根（worker add 的合法边界）
 archive/<日期>/      归档记录
 ```
 
-- 新项目：`labmon project init <主机> <项目>` 建立 `projects/<项目>/{code,queues,runs}` 并列出现有环境、数据集与权重。
+- 新项目：`labmon project init <主机> <项目>` 建立 `projects/<项目>/{code,queues,runs}`（多人共用的公共固定独立主机对普通用户自动建在 `users/<账号>/projects/<项目>/` 下，管理员不受限）并列出现有只读共用的环境、数据集与权重。
 - labmon 绝不自动删除 `projects/` 下的运行产物与日志；请定期经 `labmon disk` 查看余量并人工清理旧目录。

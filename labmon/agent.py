@@ -536,6 +536,7 @@ def _host_cfg_payload(h: dict) -> dict:
         "standalone": is_standalone(h),
         "auto_worker": h.get("worker") == "auto",
         "allow_outside_root": bool(h.get("allow_outside_root")),
+        "user_root_prefix": h.get("user_root_prefix"),
         "allow_shared_gpu": bool(h.get("allow_shared_gpu")),
         "cpu_quota": h.get("cpu_quota"),
         "mem_quota_gb": h.get("mem_quota_gb"),
@@ -762,6 +763,18 @@ def is_online(hid: str, t: float | None = None) -> bool:
     return (t - float(st["last_sync"])) <= AGENT_STALE_S
 
 
+def reported_data_root(hid: str) -> str | None:
+    """返回 Agent 最近一次同步上报的已展开工作根目录绝对路径；未上报返回 None。"""
+    st = load_json(_state_file(hid), None)
+    if not isinstance(st, dict):
+        return None
+    meta = st.get("meta")
+    if not isinstance(meta, dict):
+        return None
+    dr = meta.get("data_root")
+    return str(dr).strip() if isinstance(dr, str) and dr.strip() else None
+
+
 def host_runtime_view(hid: str, t: float | None = None) -> dict:
     """脱敏的 Agent 运行态摘要（供 /api/hosts 与外部机抽屉展示）。"""
     t = time.time() if t is None else t
@@ -946,6 +959,8 @@ def _worker_env_dict(h: dict) -> dict[str, str]:
         env["LABMON_STANDALONE"] = "1"
         if h.get("allow_outside_root"):
             env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
+        if h.get("user_root_prefix"):
+            env["LABMON_USER_ROOT_PREFIX"] = str(h["user_root_prefix"])
     if h.get("allow_shared_gpu"):
         env["LABMON_ALLOW_SHARED_GPU"] = "1"
     if h.get("cpu_quota") is not None:
@@ -963,6 +978,12 @@ def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, 
     """供 workerctl.run_out 分发到 Agent 主机的统一实现。"""
     hid = str(h["id"])
     env = _worker_env_dict(h)
+    user_fence = opts.pop("user_fence", None)
+    user_fence_child = bool(opts.pop("user_fence_child", False))
+    if sub == "add" and isinstance(user_fence, str) and user_fence.strip():
+        env["LABMON_USER_FENCE"] = user_fence.strip()
+        if user_fence_child:
+            env["LABMON_USER_FENCE_CHILD"] = "1"
     if sub == "start":
         deploy = opts.pop("deploy", True)
         payload = {
@@ -1037,7 +1058,7 @@ def reset_hist(h: dict, project: str, *, tag: str | None = None, name: str | Non
     }
 
 
-def project_init(h: dict, name: str | None) -> tuple[int, str]:
+def project_init(h: dict, name: str | None, *, proj_rel: str | None = None, proj_base: str | None = None) -> tuple[int, str]:
     """供 workerctl.project_init 分发到 Agent 主机。"""
     from . import workerctl as W
     hid = str(h["id"])
@@ -1048,12 +1069,17 @@ def project_init(h: dict, name: str | None) -> tuple[int, str]:
         readme = W.committed(readme_name)
     except Exception:  # noqa: BLE001
         readme = (W.HERE / readme_name).read_text(encoding="utf-8")
-    res = dispatch(hid, "project_init", {
+    payload: dict = {
         "data_root": h.get("data_root") or STANDALONE_DATA_ROOT,
         "standalone": is_standalone(h),
         "name": name,
         "readme": readme,
-    }, timeout=CMD_TIMEOUT_S)
+    }
+    if proj_rel:
+        payload["proj_rel"] = proj_rel
+    if proj_base:
+        payload["proj_base"] = proj_base
+    res = dispatch(hid, "project_init", payload, timeout=CMD_TIMEOUT_S)
     return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
 
 

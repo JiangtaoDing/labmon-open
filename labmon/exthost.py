@@ -28,9 +28,9 @@ from . import platform as PF
 from . import users as U
 from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
-    STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, add_host, edit_host, fmt_time,
-    host_defaults, host_platform, host_ssh_key, host_transport, is_agent, parse_time,
-    remove_host, server as server_conf, shell_path, user_hosts,
+    STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, add_host, check_user_root_prefix,
+    edit_host, fmt_time, host_defaults, host_platform, host_ssh_key, host_transport,
+    is_agent, parse_time, remove_host, server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
 from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
@@ -418,6 +418,18 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
     if allow_outside_root and not is_admin and not personal_private:
         raise U.Denied(403, "公共多人共享主机默认关闭 allow_outside_root，仅管理员可配置")
 
+    if is_admin and "user_root_prefix" in data:
+        raw_urp = data.get("user_root_prefix")
+        if raw_urp is None or (isinstance(raw_urp, str) and not raw_urp.strip()):
+            user_root_prefix = None
+        else:
+            try:
+                user_root_prefix = check_user_root_prefix(raw_urp, f"主机 {hid} 的", allow_tilde=True)
+            except ConfigError as e:
+                raise U.Denied(400, str(e)) from e
+    else:
+        user_root_prefix = existing.get("user_root_prefix") if existing else None
+
     eff_warn = DISK_WARN_GB if warn_gb is None else warn_gb
     eff_stop = DISK_STOP_GB if stop_gb is None else stop_gb
     if eff_stop > 0 and eff_warn > 0 and eff_stop >= eff_warn:
@@ -435,6 +447,7 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
         "ssh_key": ssh_key if (tr != "agent" and ssh) else None,
         "owner": owner,
         "users": users or None,
+        "user_root_prefix": user_root_prefix,
         "data_root": data_root or STANDALONE_DATA_ROOT,
         "python": python,
         "lease_until": lease_until,
@@ -472,6 +485,7 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
         "ssh_key": None if tr == "agent" else d["ssh_key"],
         "owner": d.get("owner"),
         "users": d.get("users") or [],
+        "user_root_prefix": d.get("user_root_prefix"),
         "data_root": d["data_root"],
         "worker_home": d["worker_home"],
         "local_dir": d.get("local_dir"),

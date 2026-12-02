@@ -326,6 +326,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
         if sub == "add" and project:
             if err := PJ.check_compute_target(project, hid, who=who):
                 return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
+        add_fence: dict = {}
         if sub == "add" and len(rest) == 2:
             QCTL.check_queue_path(rest[0], rest[1])
             target_pool = QCTL.pool_for_target(hid)
@@ -337,7 +338,10 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     t_home = th.get("worker_home") if th else None
                     t_sa = bool(th and is_standalone(th))
                 QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
-            QCTL.check_user_root_fence(who, rest[0], target_pool)
+            QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid)
+            uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid)
+            if uf:
+                add_fence = {"user_fence": uf, "user_fence_child": uf_child}
         with PJ._reg_locked() if sub == "add" else nullcontext():
             if project and sub not in ("rm", "clean") and (reason := unknown_project(project, require=sub == "add")):
                 return usage(reason)
@@ -346,7 +350,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             cl = {"cache": cache, "scratch": scratch, "dry_run": dry_run, "yes": yes} if sub == "clean" else {}
             rc, out = W.run_out(sub, hid, rest, gpus, project=project if sub != "rm" else None, stop=stop,
                                 **({"home": rm_home} if sub == "rm" and rm_home else {}),
-                                **({"expect_project": project} if own and sub in ("add", "rm") else {}), **fl, **cl)
+                                **({"expect_project": project} if own and sub in ("add", "rm") else {}), **fl, **cl, **add_fence)
             if sub == "add" and rc != 0:
                 QCTL.raise_add_conflict(out)
     except ConfigError as e:
@@ -438,10 +442,10 @@ def home_text(hid: str, may=None, *, who: U.Ident | None = None) -> str:
     return f"  与 {'、'.join(ids)} 共用 worker 目录 {home}（同一块共享盘：放在这块盘上的文件各台都读得到）\n"
 
 
-def project_init(hid: str, name: str | None) -> dict:
-    """labmon project init：按共享盘目录规范建目录，列出可共用的环境、数据集与权重。"""
+def project_init(hid: str, name: str | None, *, who: U.Ident | None = None) -> dict:
+    """labmon project init：按共享盘或独立主机目录规范建目录，列出可共用的环境、数据集与权重。"""
     try:
-        rc, out = W.project_init(hid, name)
+        rc, out = W.project_init(hid, name, who=who)
     except ConfigError as e:
         return {"rc": 3, "out": "", "err": f"[labmon] {e}\n"}
     return {"rc": rc, "out": out, "err": ""}

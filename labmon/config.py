@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 
 from .records import log_events
 from .state import state_root, write_atomic
-from .worker.pure import GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_pool_id, norm_path, pool_host_id, pool_id_of  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, norm_path, path_parts, pool_host_id, pool_id_of  # noqa: F401 — 与 worker 共用唯一实现
 
 # 计划项（分组）、项目、共享盘上各人的配色顺序；配置里写 color 可覆盖
 PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#888780"]
@@ -210,6 +210,19 @@ def _check_num(hid: str, key: str, v, *, positive: bool = False) -> None:
         raise ConfigError(f"主机 {hid} 的 {key} 要写{want}，写的是 {v!r}")
 
 
+def check_user_root_prefix(urp, ctx: str, *, allow_tilde: bool = False) -> str | None:
+    """校验用户目录围栏 user_root_prefix（[pools.<id>] 与公共固定独立主机 [[hosts]] 共用唯一实现）。"""
+    if urp is None:
+        return None
+    if not isinstance(urp, str) or not urp.strip():
+        raise ConfigError(f"{ctx} user_root_prefix 要写非空绝对路径（可含 {{user}} 或 {{person}} 占位符）")
+    urp = urp.strip()
+    abs_ok = (urp.startswith("~/") or is_abs_path(urp)) if allow_tilde else urp.startswith("/")
+    if "\x00" in urp or "\n" in urp or "\r" in urp or not abs_ok or ".." in path_parts(urp):
+        raise ConfigError(f"{ctx} user_root_prefix 必须是绝对路径且不能含 .. 或换行")
+    return urp
+
+
 def host_defaults(h: dict) -> dict:
     """一台主机的缺省值（项目配置的 [[hosts]] 与用户级主机清单共用）：端口、Python、分类、传输通道与共享域、
     工作根目录（data_root：集群主机缺省 /data/labmon，独立主机缺省 ~/.local/share/labmon/work）、
@@ -232,8 +245,11 @@ def host_defaults(h: dict) -> dict:
             raise ConfigError(f"主机 {hid} 的 {k} 要写 true 或 false，写的是 {h[k]!r}")
     if "owner" in h and h["owner"] is not None and (not isinstance(h["owner"], str) or not h["owner"].strip()):
         raise ConfigError(f"主机 {hid} 的 owner 要写非空账号名")
+    urp = check_user_root_prefix(h.get("user_root_prefix"), f"主机 {hid} 的", allow_tilde=True)
     default_root = STANDALONE_DATA_ROOT if standalone else "/data/labmon"
     h = {"port": 22, "python": "python3", "data_root": default_root, **h}
+    if urp is not None:
+        h["user_root_prefix"] = urp
     h["id"] = hid
     h["transport"] = tr
     h["platform_kind"] = pk
@@ -677,6 +693,23 @@ def host_users(h: dict | None) -> list[str]:
     if isinstance(owner, str) and owner.strip():
         out.append(owner.strip().lower())
     return list(dict.fromkeys(out))
+
+
+def is_public_standalone(h: dict | None) -> bool:
+    """判定是否为需按用户目录围栏隔离的公共固定独立主机（唯一实现，#423）：
+    独立主机且非借用/非个人自动接入，满足显式配置了主机级 user_root_prefix，
+    或已授权普通用户（host_users 非空）且非单一 owner 私有个人机。"""
+    if not h or not is_standalone(h) or h.get("borrow") or h.get("member_auto"):
+        return False
+    if h.get("user_root_prefix"):
+        return True
+    us = host_users(h)
+    if not us:
+        return False
+    owner = str(h.get("owner") or "").strip().lower()
+    if owner and us == [owner]:
+        return False
+    return True
 
 
 @_hosts_edit
@@ -1228,13 +1261,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         if lbl is not None and (not isinstance(lbl, str) or not lbl.strip()):
             raise ConfigError(f"{hf} 的 [pools.{pid}] label 要写非空字符串")
         label = lbl.strip() if isinstance(lbl, str) else (POOL_LABEL if pid == POOL else pid)
-        urp = sec.get("user_root_prefix")
-        if urp is not None:
-            if not isinstance(urp, str) or not urp.strip():
-                raise ConfigError(f"{hf} 的 [pools.{pid}] user_root_prefix 要写非空绝对路径（可含 {{user}} 或 {{person}} 占位符）")
-            urp = urp.strip()
-            if "\x00" in urp or "\n" in urp or "\r" in urp or not urp.startswith("/") or ".." in PurePosixPath(urp).parts:
-                raise ConfigError(f"{hf} 的 [pools.{pid}] user_root_prefix 必须是绝对路径且不能含 .. 或换行")
+        urp = check_user_root_prefix(sec.get("user_root_prefix"), f"{hf} 的 [pools.{pid}]", allow_tilde=False)
         out[pid] = {
             "id": pid,
             "host_id": pool_host_id(pid),
