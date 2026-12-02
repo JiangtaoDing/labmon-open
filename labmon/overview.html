@@ -9,11 +9,13 @@
 :root {
   --bg: #f4f5f7; --card: #ffffff; --fg: #1d2330; --muted: #6b7280; --faint: #9aa1ab; --line: #e4e7ec; --soft: #eef0f3;
   --ok: #1a7f4b; --warn: #a86400; --bad: #c62828; --accent: #2f6fdd; --heat: #6a3fd0;
+  --tl-alt: rgba(15, 23, 42, .032); --tl-hov: rgba(47, 111, 221, .065); --tl-ind: #cbd5e1;
   --side: #1d2330; --side-fg: #c9ced8; --side-mut: #8a93a3; --side-on: #2c3442; --side-line: #2c3442;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #121519; --card: #1b1f26; --fg: #e6e8ec; --muted: #9aa3ae; --faint: #6b7380; --line: #2b3139; --soft: #242a32;
           --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --heat: #b39dff;
+          --tl-alt: rgba(255, 255, 255, .035); --tl-hov: rgba(110, 160, 255, .10); --tl-ind: #3d4654;
           --side: #0d1014; --side-fg: #c9ced8; --side-mut: #7d8696; --side-on: #1f252e; --side-line: #1f252e; }
 }
 * { box-sizing: border-box; }
@@ -214,13 +216,26 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 #drw .colab-bar-fill { max-width: 24px; }
 #drw .colab-chart-plot.dense .colab-bar-fill { max-width: 12px; }
 /* 任务卡里的占用时间线（common.js 的 tlSvg）：每台主机每张卡一行 */
-#tlbar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; max-width: 100%; }
-#tlbar .btn { min-height: 24px; padding: 1px 9px; }
+#tlbar { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-left: auto; max-width: 100%; }
+#tlbar .btn { min-height: 24px; padding: 1px 9px; white-space: nowrap; flex: none; }
 #tlbar .seg { margin-left: 0; }
 .tl-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 0 6px; }
 .tl-ctl:empty { display: none; }
 .tl-ctl .seg { margin-left: 0; }
 #tllegend { margin: -2px 0 2px; }
+#tlbox .tl-hbg { fill: transparent; transition: fill .12s ease; }
+#tlbox .tl-hgrp.alt .tl-hbg { fill: var(--tl-alt); }
+#tlbox .tl-hind { fill: var(--tl-ind); transition: fill .12s ease, opacity .12s ease; }
+#tlbox .tl-hgrp.off .tl-hind { opacity: .45; }
+#tlbox text.tl-lbl { font-size: 10.5px; }
+#tlbox .tl-hn { fill: var(--fg); font-weight: 600; }
+#tlbox .tl-hn-sub { fill: var(--muted); font-weight: 500; opacity: .78; }
+#tlbox .tl-hs { fill: var(--muted); font-weight: 400; }
+@media (hover: hover) and (pointer: fine) {
+  #tlbox .tl-hgrp:hover .tl-hbg { fill: var(--tl-hov); }
+  #tlbox .tl-hgrp:hover .tl-hind { fill: var(--accent); opacity: 1; }
+  #tlbox .tl-hgrp:hover .tl-hn-sub { fill: var(--fg); opacity: 1; }
+}
 /* 总览主机卡片墙（#404 + #415）：按算力池分组折叠 + 高密度紧凑 3 行卡片（去厚重竖柱，保留 4px 水平显存微条） */
 .hpool + .hpool { margin-top: 8px; }
 .hpool-gh { display: flex; align-items: center; padding: 4px 8px; margin-bottom: 6px; border-radius: 6px; background: var(--soft); cursor: pointer;

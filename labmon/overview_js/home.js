@@ -380,9 +380,11 @@ function drawTimeline() {
   const totalRows = hostRows.reduce((a, r) => a + r.n, 0);
   const canHideIdle = totalRows > 12, hideIdle = canHideIdle && ST.get("tlIdle", true);
   let idleCount = 0, hiddenIdle = 0;
-  const sep = visHs.length > 1 && hostRows.some(r => r.n > 1);     // 有主机不止一行（多卡或含 CPU 行）时，每台的第一行上面画分隔线
+  const grp = TLH.showHost;
+  const sep = visHs.length > 1;     // 多台主机时每台第一行上面画淡分隔线
   for (const {h, oc, gs, cpu} of hostRows) {
     let first = true;
+    const hGrp = grp ? h.id : "", hCls = h.online === false ? "off" : "";
     for (const g of gs) {
       const xs = oc.filter(x => x.g?.includes(g.i)).map(x => ({...x}));     // 多卡任务每张卡各画一条，各自分道
       const active = xs.some(x => x.t1 > t0 && x.t0 < t1);
@@ -392,14 +394,14 @@ function drawTimeline() {
         if (hideIdle) { hiddenIdle++; continue; }
       }
       xs.forEach(x => { if (x.t1 > t0 && x.t0 < t1) used.add(x.other || !x.p ? "__other__" : x.p); });
-      const lay = tlRowLayout(tlPack(xs), OCC_CARD_LAY);
-      rows.push({key, h: lay.h, gap: 0, sep: sep && first, draw: (y, hh, c) => cardRow(h, g, xs, lay, y, hh, c)});
+      const lay = tlRowLayout(tlPack(xs), OCC_CARD_LAY), isFirst = first;
+      rows.push({key, h: lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => cardRow(h, g, xs, lay, y, hh, c, isFirst)});
       first = false;
     }
     if (cpu.length) {
       cpu.forEach(x => { if (x.t1 > t0 && x.t0 < t1) used.add(x.other || !x.p ? "__other__" : x.p); });
-      const lay = tlRowLayout(tlPack(cpu), OCC_CARD_LAY);
-      rows.push({key: `cpu:${h.id}`, h: lay.h, gap: 0, sep: sep && first, draw: (y, hh, c) => cardRow(h, null, cpu, lay, y, hh, c)});
+      const lay = tlRowLayout(tlPack(cpu), OCC_CARD_LAY), isFirst = first;
+      rows.push({key: `cpu:${h.id}`, h: lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => cardRow(h, null, cpu, lay, y, hh, c, isFirst)});
     }
   }
   const ctl = document.getElementById("tlctl");
@@ -416,19 +418,27 @@ function drawTimeline() {
   const more = !rows.length && hiddenIdle
     ? `<div class="empty">当前时间段共 ${hiddenIdle} 张空闲卡已隐藏，<button type="button" class="lnk" data-tlidle>点此展开</button></div>` : "";
   const firstProj = [...used].find(p => p !== "__other__");
-  tlShow(box, rows, {markers: marks, sepGap: 5, more, items: () => [...occItems(firstProj ? color(firstProj) : "var(--faint)"),
+  tlShow(box, rows, {markers: marks, sepGap: grp ? 6 : 5, grpBar: grp, lw: grp ? (box.clientWidth < 600 ? 90 : 124) : 0, more,
+    items: () => [...occItems(firstProj ? color(firstProj) : "var(--faint)"),
     ["lease", "租期到期", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-dasharray="3 2" stroke-width="1.5"/>`, 12)]]});
   const lg = document.getElementById("tllegend");
   if (lg) lg.innerHTML = [...used].map(p => p === "__other__"
     ? `<span class="nw"><span class="dot" style="background:var(--faint)"></span> 他人占用</span>`
     : projName(p, {always: true})).join(" &nbsp;");     // 只列这段时间图上有的
 }
-function cardRow(h, g, xs, lay, y, hh, c) {
+function cardRow(h, g, xs, lay, y, hh, c, isFirst = true) {
   const info = h.status?.info, q = info?.cpu_quota || info?.nproc;
   const rowTip = g ? `${h.label} GPU ${g.i}：现在 ${mb2g(g.used)} / ${mb2g(g.total)} GiB`
     : `${h.label} 纯 CPU 任务${info?.cpu_used != null && q ? `：现在 CPU ${g1(info.cpu_used)} / ${g1(q)} 核` : ""}`;
-  const lab = (TLH.showHost ? hostShort(h) + " " : "") + (g ? "卡 " + g.i : "CPU");
-  let s = `<text x="0" y="${y + hh / 2 + 3.5}" style="font-size:10.5px" ${tip(rowTip)}>${esc(fit(lab, c.L - 6))}</text>`;
+  const suf = g ? "卡 " + g.i : "CPU";
+  let s;
+  if (TLH.showHost) {
+    const hn = hostShort(h), fullLab = `${hn} ${suf}`, tx = 9;
+    const fitHn = fit(hn, Math.max(24, c.L - tx - 6 - textW(" " + suf)));
+    s = `<text class="tl-lbl" x="${tx}" y="${y + hh / 2 + 3.5}" aria-label="${esc(fullLab)}" ${tip(rowTip)}><tspan class="tl-hn${isFirst ? "" : " tl-hn-sub"}">${esc(fitHn)}</tspan><tspan class="tl-hs"> ${esc(suf)}</tspan></text>`;
+  } else {
+    s = `<text x="0" y="${y + hh / 2 + 3.5}" style="font-size:10.5px" ${tip(rowTip)}>${esc(fit(suf, c.L - 6))}</text>`;
+  }
   s += `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
   s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)", label: x => x.other || !x.p ? "他人占用" : x.n,
     text: x => (x.other || !x.p ? "他人占用" : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n}`)

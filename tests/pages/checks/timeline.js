@@ -222,8 +222,14 @@ module.exports = function register(ctx) {
     page(O, "#/");
     const tl = el(O, "tlbox").innerHTML;
     clean(tl, "总览含纯 CPU 时间线");
-    has(tl, ">srv-a CPU</text>", "总览有纯 CPU 任务的主机应画 CPU 行");
-    ok(!tl.includes("借 OWNER CPU</text>"), "总览无纯 CPU 任务的主机不该画 CPU 行");
+    has(tl, 'aria-label="srv-a CPU"', "总览有纯 CPU 任务的主机应画 CPU 行");
+    ok(!tl.includes('aria-label="借 OWNER CPU"'), "总览无纯 CPU 任务的主机不该画 CPU 行");
+    has(tl, 'class="tl-hgrp"', "总览时间线应按主机分组渲染");
+    has(tl, 'class="tl-hgrp alt"', "总览多主机时间线应有交替斑马底纹分组");
+    has(tl, 'class="tl-hbg"', "总览主机分组应含整组底纹矩形");
+    has(tl, 'class="tl-hind"', "总览主机分组应含左侧竖向指示条");
+    has(tl, 'class="tl-hn"', "总览主机短名应有主文字层级");
+    has(tl, 'class="tl-hs"', "总览轨道后缀应有次级文字层级");
     const tp = tips(tl);
     has(tp, "cpu_eval_s1", "总览 CPU 行应画在跑的纯 CPU 任务");
     has(tp, "· 纯 CPU", "纯 CPU 任务悬停应写「纯 CPU」");

@@ -740,12 +740,28 @@ function tlSvg(box, rows, o = {}) {
       + (dual ? tickLab(X(t), top - 6, lab, sty, "top") : "")
       + tickLab(X(t), H - 3, lab, sty, "bot");
   }
-  let body = "";
-  for (let i = 0; i < rows.length; i++) {
+  let body = "", gi = 0;
+  for (let i = 0; i < rows.length; ) {
     const r = rows[i], g = rowGap(r, i);
     y += g;
     if (r.sep && i) body += `<line x1="0" x2="${W}" y1="${y - g / 2}" y2="${y - g / 2}" stroke="var(--muted)" stroke-opacity=".4"/>`;
-    body += r.draw(y, r.h, c); y += r.h;
+    if (r.grp) {
+      const grp = r.grp, cls = r.grpCls ? " " + r.grpCls : "", gy0 = y;
+      let gBody = "";
+      while (i < rows.length && rows[i].grp === grp) {
+        if (i > 0 && rows[i - 1].grp === grp) y += rowGap(rows[i], i);
+        gBody += rows[i].draw(y, rows[i].h, c);
+        y += rows[i].h;
+        i++;
+      }
+      const gy1 = y, bg = `<rect class="tl-hbg" x="0" y="${gy0 - 2}" width="${W}" height="${gy1 - gy0 + 4}" rx="4"/>`;
+      const ind = o.grpBar ? `<rect class="tl-hind" x="1" y="${gy0 + 1}" width="3" height="${Math.max(8, gy1 - gy0 - 2)}" rx="1.5"/>` : "";
+      body += `<g class="tl-hgrp${gi % 2 ? " alt" : ""}${cls}">${bg}${ind}${gBody}</g>`;
+      gi++;
+    } else {
+      body += r.draw(y, r.h, c); y += r.h;
+      i++;
+    }
   }
   s += (o.under ? o.under(c) : "") + body;     // 压在各行下面的（项目页的依赖连线：行里把条的位置记进 c，画完各行再连，插到各行前面，条盖住线）
   const ms = o.markers || [], off = ms.filter(m => m.ts > t1);
@@ -762,7 +778,7 @@ function tlSvg(box, rows, o = {}) {
 // 只列图上出现了的（seen）；里程碑与现在线各页都有，接在最后
 function tlShow(box, rows, o = {}) {
   const seen = new Set();
-  box.innerHTML = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap}) + (o.more || "");
+  box.innerHTML = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar}) + (o.more || "");
   const items = [...(o.items ? o.items(seen) : []),
     ["marker", "里程碑", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--fg)" stroke-dasharray="4 3" stroke-opacity=".6"/>`, 12)],
     ["now", "现在", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-width="1.5"/>`, 12)]];
