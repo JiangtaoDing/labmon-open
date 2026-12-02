@@ -839,12 +839,88 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
     return raw_by_host
 
 
+HISTORY_WINDOW_S = 24 * 3600
+HISTORY_MAX_PTS = 360
+HISTORY_KEYS = ("t", "host", "ok", "util", "busy", "mem", "cpu_pct", "ram", "disk")
+
+
+def _downsample_history(rows: list[dict], t: float, *, window_s: int = HISTORY_WINDOW_S, max_pts: int = HISTORY_MAX_PTS) -> tuple[list[dict], int | None]:
+    """对项目快照 snap["history"] 按主机保真降采样（#504）：
+    - 先按 window_s（默认 24h）过滤并裁剪到 HISTORY_KEYS；
+    - 所有主机点数均 <= max_pts 时原样返回 (recent, None)，零损失；
+    - 任一主机点数超过 max_pts 时，仅对超限主机按 step = max(60, window_s // max_pts) 分桶：
+      同桶内 ok!=False 正常点合并为 1 条（t 取桶末点，util/busy/mem 按同卡位、cpu_pct 与 disk 按同挂载点求 1 位小数均值，ram 取整型均值）；
+      仅含 ok==False 的掉线桶保留 1 条 ok=False 断档点；每台主机始终保留最新 1 条原始采样。"""
+    recent = [{k: x[k] for k in HISTORY_KEYS if x.get(k) is not None}
+              for x in rows if x.get("t") is not None and t - x["t"] <= window_s]
+    by_host: dict[str, list[dict]] = {}
+    for x in recent:
+        by_host.setdefault(x.get("host"), []).append(x)
+    if not any(len(pts) > max_pts for pts in by_host.values()):
+        return recent, None
+
+    step = max(60, int(window_s // max_pts))
+    out: list[dict] = []
+    for h, pts in by_host.items():
+        pts = sorted(pts, key=lambda x: x["t"])
+        if len(pts) <= max_pts:
+            out.extend(pts)
+            continue
+        buckets: dict[int, list[dict]] = {}
+        for p in pts:
+            buckets.setdefault(int(p["t"] // step), []).append(p)
+        h_out: list[dict] = []
+        for b in sorted(buckets):
+            bpts = buckets[b]
+            ok_pts = [p for p in bpts if p.get("ok") is not False]
+            if not ok_pts:
+                h_out.append({"t": bpts[-1]["t"], "host": h, "ok": False})
+                continue
+            agg: dict = {"t": ok_pts[-1]["t"], "host": h, "ok": True}
+            for lk in ("util", "busy", "mem"):
+                lists = [p[lk] for p in ok_pts if isinstance(p.get(lk), list) and p[lk]]
+                if lists:
+                    width = max(len(v) for v in lists)
+                    avg_list = []
+                    for i in range(width):
+                        vals = [v[i] for v in lists if i < len(v) and v[i] is not None]
+                        avg_list.append(round(sum(vals) / len(vals), 1) if vals else 0.0)
+                    agg[lk] = avg_list
+            cpus = [p["cpu_pct"] for p in ok_pts if p.get("cpu_pct") is not None]
+            if cpus:
+                agg["cpu_pct"] = round(sum(cpus) / len(cpus), 1)
+            rams = [p["ram"] for p in ok_pts if p.get("ram") is not None]
+            if rams:
+                agg["ram"] = int(round(sum(rams) / len(rams)))
+            disks = [p["disk"] for p in ok_pts if isinstance(p.get("disk"), dict) and p["disk"]]
+            if disks:
+                m_vals: dict[str, list[float]] = {}
+                for d in disks:
+                    for mp, val in d.items():
+                        if val is not None:
+                            m_vals.setdefault(mp, []).append(val)
+                if m_vals:
+                    agg["disk"] = {mp: round(sum(vs) / len(vs), 1) for mp, vs in m_vals.items()}
+            h_out.append(agg)
+        last = pts[-1]
+        if h_out and h_out[-1]["t"] == last["t"]:
+            h_out[-1] = last
+        else:
+            h_out.append(last)
+        out.extend(h_out)
+    out.sort(key=lambda x: x["t"])
+    return out, step
+
+
 def _history(cfg: dict, snap: dict, state: dict, hist: list, hist_path: Path, t: float) -> None:
-    """采样历史：写回 history.jsonl（只留 history_hours），长期的区间与每小时利用率（_long_term），快照里带近 24 小时的。"""
+    """采样历史：写回 history.jsonl（只留 history_hours），长期的区间与每小时利用率（_long_term），快照里带近 24 小时的（超限时保真降采样）。"""
     write_atomic(hist_path, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in hist))
     _long_term(state, snap, hist, cfg, t)
-    keys = ("t", "host", "ok", "util", "busy", "mem", "cpu_pct", "ram", "disk")
-    snap["history"] = [{k: x[k] for k in keys if x.get(k) is not None} for x in hist if t - x["t"] <= 24 * 3600]
+    snap["history"], hist_step = _downsample_history(hist, t)
+    if hist_step is not None:
+        snap["history_step"] = hist_step
+    else:
+        snap.pop("history_step", None)
 
 
 def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> tuple[dict, float]:

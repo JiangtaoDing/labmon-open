@@ -4,13 +4,80 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
+from pathlib import Path
 import re
 import threading
 import time
 import uuid
 
-from .state import append_row, load_rows, state_dir
+from .state import append_row, file_sig, load_rows, state_dir
+
+_ROWS_CACHE_LOCK = threading.Lock()
+_ROWS_CACHE_MAX = 256
+_EVENTS_CACHE_MAX = 32
+_ROWS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[dict, ...]]] = OrderedDict()
+_EVENTS_TRIAGE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[dict, ...]]] = OrderedDict()
+
+
+def _copy_event(e: dict) -> dict:
+    """浅拷贝事件字典（同时拷贝嵌套的 triage 字典与 hosts 列表），防止调用方原地修改污染缓存。"""
+    out = dict(e)
+    if isinstance(out.get("triage"), dict):
+        out["triage"] = dict(out["triage"])
+    if isinstance(out.get("hosts"), list):
+        out["hosts"] = list(out["hosts"])
+    return out
+
+
+def _cached_rows(path: Path) -> tuple[dict, ...]:
+    """按路径与 file_sig 缓存 JSONL 已解析行（线程安全、有上限、文件变更或删除立即失效）。"""
+    key = str(path)
+    sig = file_sig(path)
+    if sig is None:
+        with _ROWS_CACHE_LOCK:
+            _ROWS_CACHE.pop(key, None)
+        return ()
+    with _ROWS_CACHE_LOCK:
+        hit = _ROWS_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            _ROWS_CACHE.move_to_end(key)
+            return hit[1]
+    rows = tuple(load_rows(path))
+    if file_sig(path) == sig:
+        with _ROWS_CACHE_LOCK:
+            _ROWS_CACHE[key] = (sig, rows)
+            _ROWS_CACHE.move_to_end(key)
+            while len(_ROWS_CACHE) > _ROWS_CACHE_MAX:
+                _ROWS_CACHE.popitem(last=False)
+    return rows
+
+
+def _cached_events() -> tuple[dict, ...]:
+    """按 events.jsonl 的 file_sig 缓存已挂载 triage 回执的事件列表。"""
+    path = state_dir() / "events.jsonl"
+    key = str(path)
+    sig = file_sig(path)
+    if sig is None:
+        with _ROWS_CACHE_LOCK:
+            _EVENTS_TRIAGE_CACHE.pop(key, None)
+            _ROWS_CACHE.pop(key, None)
+        return ()
+    with _ROWS_CACHE_LOCK:
+        hit = _EVENTS_TRIAGE_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            _EVENTS_TRIAGE_CACHE.move_to_end(key)
+            return hit[1]
+    raw = _cached_rows(path)
+    attached = tuple(_attach_triage(list(raw)))
+    if file_sig(path) == sig:
+        with _ROWS_CACHE_LOCK:
+            _EVENTS_TRIAGE_CACHE[key] = (sig, attached)
+            _EVENTS_TRIAGE_CACHE.move_to_end(key)
+            while len(_EVENTS_TRIAGE_CACHE) > _EVENTS_CACHE_MAX:
+                _EVENTS_TRIAGE_CACHE.popitem(last=False)
+    return attached
 
 EVENT_KEEP_S = 365 * 86400
 # 记录里每种事件的中文名、色调与分类（页面上的标签与筛选都按这张表）
@@ -107,7 +174,7 @@ def triage_report(report_id: str, status: str, *, by: str, note: str | None = No
     if status not in REPORT_TRIAGE_STATUSES:
         raise ValueError(f"处置状态只能是 {'、'.join(REPORT_TRIAGE_STATUSES)}")
     with _REPORT_LOCK:
-        events = load_rows(state_dir() / "events.jsonl")
+        events = _cached_rows(state_dir() / "events.jsonl")
         orig = next((e for e in reversed(events) if e.get("kind") == "report" and e.get("report_id") == report_id), None)
         if orig is None:
             raise LookupError(f"找不到问题报告 {report_id}")
@@ -169,7 +236,7 @@ def reserve_session_notify(to_user: str, project: str, *, admin: bool = False, n
         t = time.time() if now is None else now
         to_k = to_user.lower()
         since_day = t - 86400
-        rows = load_rows(state_dir() / "events.jsonl")
+        rows = _cached_rows(state_dir() / "events.jsonl")
         day_ts: list[float] = []
         proj_ts: list[float] = []
         for e in rows:
@@ -272,29 +339,91 @@ def cat_of(kind: str | None) -> str:
     return EVENT_KINDS.get(kind, ("", "", "queue"))[2]
 
 
+def project_host_events(pid: str, hosts: list[str], since: float) -> dict[str, list[dict]]:
+    """项目页时间线所需的各主机事件（serve.proj_events 唯一实现）：单遍扫描 events.jsonl 与仅限于 hosts 集合的 hostlog/<h>.jsonl，
+    收集本项目的全局暂停/优先（无 host/hosts，标 glob=True）与各主机上属于本项目的事件（project_mine），按 t 升序返回（同秒保序）。"""
+    host_list = list(hosts)
+    host_set = set(host_list)
+    by_host: dict[str, list[dict]] = {h: [] for h in host_list}
+    glob: list[dict] = []
+    for e in _cached_events():
+        et = e.get("t")
+        if not et or et < since:
+            continue
+        eh, ehs = e.get("host"), e.get("hosts")
+        if not eh and not ehs:
+            if cat_of(e.get("kind")) == "queue" and schedule_project(e) == pid:
+                g = _copy_event(e)
+                g["glob"] = True
+                glob.append(g)
+            continue
+        if not host_set or not project_mine(e, pid):
+            continue
+        matched: set[str] = set()
+        if eh in host_set:
+            matched.add(eh)
+        if ehs:
+            for h in ehs:
+                if h in host_set:
+                    matched.add(h)
+        for h in matched:
+            by_host[h].append(_copy_event(e))
+    hostlog_dir = state_dir() / "hostlog"
+    for h in dict.fromkeys(host_list):
+        if Path(h).name != h:
+            continue
+        for e in _cached_rows(hostlog_dir / f"{h}.jsonl"):
+            et = e.get("t")
+            if not et or et < since or not project_mine(e, pid):
+                continue
+            ev = _copy_event(e)
+            ev["host"] = h
+            by_host[h].append(ev)
+    if not glob:
+        return {h: sorted(by_host[h], key=lambda e: e["t"]) for h in host_list}
+    return {h: sorted(by_host[h] + [_copy_event(g) for g in glob], key=lambda e: e["t"]) for h in host_list}
+
+
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,
             since: float = 0, before: float | None = None, limit: int | None = None, see=None) -> list[dict]:
     """记录：看板的 events.jsonl 加各主机 worker 的 hostlog（补上 host），新的在前。
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
     q 按空格分词，每个词都要在正文、细节、项目或指令目标里出现（不分大小写；worker 的事件正文里常没有项目名，搜项目 id 靠后两项）；
     see：看的人能看哪些（users.visible 绑好看的人，#160），在截 limit 之前筛。"""
-    rows = _attach_triage(load_rows(state_dir() / "events.jsonl"))
-    hostlogs = () if cat == "report" else sorted((state_dir() / "hostlog").glob("*.jsonl"))
-    for f in hostlogs:
-        if not host or f.stem == host:
-            rows += [{**e, "host": f.stem} for e in load_rows(f)]
     name, words = who and re.compile(rf"(?<![0-9A-Za-z]){re.escape(who)}(?![0-9A-Za-z])"), (q or "").lower().split()
+
     def _hay(e: dict) -> str:
         tr = e.get("triage")
         extra = f" {tr.get('note') or ''} #{tr['issue']}" if isinstance(tr, dict) and tr.get("issue") is not None else (f" {tr.get('note') or ''}" if isinstance(tr, dict) else "")
         return f"{e.get('msg') or ''} {e.get('detail') or ''} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
-    def keep(e):
-        return ((e.get("t") or 0) >= since and (before is None or e["t"] < before)
-                and (not host or e.get("host") == host or host in (e.get("hosts") or []))
-                and (not who or e.get("who") == who or (not e.get("who") and name.search(e.get("msg") or "")))
-                and (not cat or cat_of(e.get("kind")) == cat) and (see is None or see(e))
-                and all(w in _hay(e) for w in words))
-    out = sorted((e for e in rows[::-1] if e.get("t") and keep(e)), key=lambda e: -e["t"])      # 同一秒的按写入先后倒过来
+
+    def keep(e: dict) -> bool:
+        et = e.get("t")
+        return bool(et and et >= since and (before is None or et < before)
+                    and (not host or e.get("host") == host or host in (e.get("hosts") or []))
+                    and (not who or e.get("who") == who or (not e.get("who") and name.search(e.get("msg") or "")))
+                    and (not cat or cat_of(e.get("kind")) == cat) and (see is None or see(e))
+                    and all(w in _hay(e) for w in words))
+
+    matched: list[dict] = []
+    # 与原 rows[::-1] 一致：先倒序扫 hostlog（按文件名倒序、各文件内倒序），再倒序扫 events.jsonl，保证同一秒按写入先后倒过来
+    hostlogs = () if cat == "report" else sorted((state_dir() / "hostlog").glob("*.jsonl"))
+    for f in reversed(hostlogs):
+        if host and f.stem != host:
+            continue
+        stem = f.stem
+        for e in reversed(_cached_rows(f)):
+            et = e.get("t")
+            if not et or et < since or (before is not None and et >= before):
+                continue
+            ev = _copy_event(e)
+            ev["host"] = stem
+            if keep(ev):
+                matched.append(ev)
+    for e in reversed(_cached_events()):
+        if keep(e):
+            matched.append(_copy_event(e))
+    out = sorted(matched, key=lambda e: -e["t"])
     return out[:limit] if limit else out
 
 

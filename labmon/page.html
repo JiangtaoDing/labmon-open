@@ -296,9 +296,10 @@ function clipTipLines(items, {sortKey = null, unit = "项", max = TIP_MAX_N} = {
   if (arr.length <= max) return arr.map(x => typeof x === "string" ? x : x.text);
   return [...arr.slice(0, max).map(x => typeof x === "string" ? x : x.text), `… 另 ${arr.length - max} ${unit}，其余见下方资源区`];
 }
+const histStep = () => Math.max(D.interval || 120, D.history_step || 0);
 // 单条曲线的面积用渐变：贴着曲线最深、往下淡到透明（数据平稳时不会成一块实心方块）；底部一条淡的基线；mean 画这段的平均虚线；band 画多机最小/最大半透明包络带
 function chart({series, t0, t1, ymax, ymin = 0, fmt = v => f1(v), H = 46, thr = null, area = true, mean = false, band = null, hoverSeries = null}) {
-  const W = 300, id = "ch" + chN++, gap = (D.interval || 120) * 3.5;
+  const W = 300, id = "ch" + chN++, gap = histStep() * 3.5;
   ymax = Math.max(ymax ?? 0, ...series.flatMap(s => s.pts.map(p => p[1])), ...(band?.pts || []).map(p => p[2]), thr ?? 0, ymin + 1e-9);
   const X = t => (t - t0) / (t1 - t0) * W, Y = v => H - 2 - (H - 6) * (v - ymin) / (ymax - ymin);
   let s = "";
@@ -338,7 +339,7 @@ function chart({series, t0, t1, ymax, ymin = 0, fmt = v => f1(v), H = 46, thr = 
 }
 // 多机摘要折线图（GPU 与 CPU 共用唯一实现，#259）：按时间桶聚合为 最小/最大包络带 + 平均线，异常时额外叠画最多 2 条异常线
 function summaryChart(allSeries, {t0, t1, ymax = 100, H = 22, fmt = v => f1(v, 0) + "%", color = "var(--accent)", extras = []} = {}) {
-  const step = Math.max(D.interval || 120, Math.floor((t1 - t0) / 60));
+  const step = Math.max(histStep(), Math.floor((t1 - t0) / 60));
   const buckets = new Map();
   for (let i = 0; i < allSeries.length; i++) {
     for (const p of allSeries[i].pts) {
@@ -1048,7 +1049,7 @@ function depHover(id) {
 function hostSeries(hs, hourly, valFn, c, long) {
   const first = hs.length ? hs[0].t : Infinity;
   const hr = (hourly || []).filter(p => long || p[0] + 3600 <= first).map(p => [p[0] + 1800, p[1], 5400]);
-  const pts = [...hr, ...(long ? [] : hs.map(p => [p.t, valFn(p), (D.interval || 120) * 3.5]))]
+  const pts = [...hr, ...(long ? [] : hs.map(p => [p.t, valFn(p), histStep() * 3.5]))]
     .filter(p => p[0] >= c.t0 - 3600 && p[0] <= c.t1 + 3600 && p[1] != null)
     .map(p => [p[0], Math.min(100, Math.max(0, p[1])), p[2]]);
   const segs = []; let cur = [];

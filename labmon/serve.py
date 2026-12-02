@@ -138,7 +138,7 @@ from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_share, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, cat_of, log_events,
-                      project_mine, records, report, report_headers, schedule_project, tell, triage_report)
+                      project_host_events, records, report, report_headers, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import file_sig, load_json, snapshot, state_dir
 
@@ -589,10 +589,7 @@ def proj_events(proj: Project, days: int = 30) -> dict:
     ov = snapshot()
     occ = O.occupancy([h for h in ov.get("hosts", []) if h["id"] in hosts and not is_other_private_host(h, owner)],
                       ov.get("projects", []), since, skip=proj.id, cpu=True)
-    glob = [{**e, "glob": True} for e in records(cat="queue", since=since)          # glob：时间线与单台的同种指令分开配对增撤（Codex P2）
-            if schedule_project(e) == proj.id and not e.get("host") and not e.get("hosts")]
-    return {"events": {h: sorted([e for e in records(host=h, since=since)[::-1] if project_mine(e, proj.id)] + glob[::-1], key=lambda e: e["t"]) for h in hosts},
-            "occ": occ, "colors": ov.get("colors") or {}}
+    return {"events": project_host_events(proj.id, hosts, since), "occ": occ, "colors": ov.get("colors") or {}}
 
 
 class Server(ThreadingHTTPServer):

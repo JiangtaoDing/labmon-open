@@ -1023,4 +1023,27 @@ module.exports = function register(ctx) {
     fire(C, "click", lessBtn);
     has(app(C), 'data-more="lane-a">再显示 50 个（剩余 56）<', "点击收起后应还原为默认 12 条");
   });
+
+  t("project", "降采样快照带 history_step 时，chart/summaryChart/hostSeries 按 history_step 计算断档门槛不误断且真实掉线仍断开（#504）", () => {
+    const t0 = NOW - 3600;
+    // interval=30 但 history_step=240：相邻点间隔 240s（远大于 30*3.5=105s，但小于 240*3.5=840s）应连续不断；间隔 1000s 应断开
+    const hist = [
+      {t: t0, host: "srv-a", ok: true, util: [80], busy: [80], cpu_pct: 40},
+      {t: t0 + 240, host: "srv-a", ok: true, util: [82], busy: [82], cpu_pct: 42},
+      {t: t0 + 480, host: "srv-a", ok: true, util: [84], busy: [84], cpu_pct: 44},
+      {t: t0 + 1480, host: "srv-a", ok: true, util: [60], busy: [60], cpu_pct: 30},
+      {t: t0 + 1720, host: "srv-a", ok: true, util: [62], busy: [62], cpu_pct: 32},
+    ];
+    const DS = {...PJ, interval: 30, history_step: 240, history: hist};
+    const A = pjCtx(DS, EVN);
+    ok(run(A, "histStep()") === 240, "histStep 应取 max(interval, history_step)");
+    const svg = run(A, `chart({series: [{name: "g", color: "#2f6fdd", pts: HIST("srv-a").map(p => [p.t, p.busy[0]])}], t0: ${t0}, t1: ${NOW}, ymax: 100, area: false})`);
+    const m = svg.match(/<path d="([^"]+)" fill="none"/);
+    ok(m && (m[1].match(/M/g) || []).length === 2, `应恰有 2 段折线（前 3 点连续、1000s 后真实断档另起一段），实际：${m?.[1]}`);
+    const hs = run(A, `hostSeries(HIST("srv-a"), [], p => p.busy[0], {t0: ${t0}, t1: ${NOW}}, false)`);
+    ok(hs.segs.length === 2 && hs.segs[0].length === 3 && hs.segs[1].length === 2, `hostSeries 分段不对：${JSON.stringify(hs.segs.map(s => s.length))}`);
+    const sumSvg = run(A, `summaryChart([{name: "srv-a", pts: HIST("srv-a").map(p => [p.t, p.busy[0]])}], {t0: ${t0}, t1: ${NOW}})`);
+    clean(sumSvg, "降采样 summaryChart");
+    has(sumSvg, "<path", "降采样 summaryChart 应正常产出路径");
+  });
 };

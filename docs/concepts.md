@@ -12,7 +12,7 @@
 | 3 | 本机在不在内网；按主机并行探测 | `lan.check`、`lan.gather` |
 | 4 | 整文件覆盖写 | `state.write_atomic`（支持 `str \| bytes`）；`save_json`、`collect.write_page`、`users.json`、自定义头像落盘都经它 |
 | 5 | 本机状态根目录与其下的状态目录 `overview/` | `state.state_root`、`state.state_dir` |
-| 6 | 按文件缓存读出的内容时判文件变没变 | `worker.pure.file_sig`（看板 `state.file_sig` 直接复用：`disk._rows`、`fleetview._hours`、`users._read`、`waits._sig`、`serve.Project._mtimes`；worker `fsig` 传 `strict=True`：`load_hist`、`queue_durs`、`load_eta`、`list_of`、`list_env`、`qenv`） |
+| 6 | 按文件缓存读出的内容时判文件变没变 | `worker.pure.file_sig`（看板 `state.file_sig` 直接复用：`disk._rows`、`fleetview._hours`、`users._read`、`waits._sig`、`serve.Project._mtimes`、`records._cached_rows`、`records._cached_events`；worker `fsig` 传 `strict=True`：`load_hist`、`queue_durs`、`load_eta`、`list_of`、`list_env`、`qenv`） |
 | 7 | JSON 状态文件；工作台的全局快照 | `state.load_json`、`state.save_json`；`state.snapshot()` |
 | 8 | JSONL | 逐行解析共用 `worker.pure.parse_jsonl`（看板 `state.parse_rows`、`load_rows`、`append_row`（`_lock`，`keep=None` 时不修剪）；worker `load_jsonl`、`append_jsonl`（`flock`）） |
 | 9 | 组内服务器状态目录里一个 JSON 的读改写 | `fleet.edit_state` |
@@ -35,7 +35,7 @@
 | 26 | overrides.json、events.jsonl 读改写的互斥 | worker 的 `flock`（底层跨平台锁在 `worker.osutil.lock_file` / `unlock_file`） |
 | 27 | 告警给谁看与给谁的那份文字；页面上显眼列哪些；`labmon wait` 叫不叫醒会话；长静默任务阶梯升级 | `collect.alert`（`AUDIENCE`）、`collect.user_alerts`（`serve.proj_info`）、`collect._silent_tier`（`SILENT_TIERS`、`NOPROG_OVER_MULT`、`NOPROG_OVER_CAP_S`，`noprogress` 与 `log_silent` 共用）；`waits.wait_check`、`waits._new_alerts`（`REWAKE_S`、`EACH_TIME`）；页面上 `forUser`、`forAgent`、`alertBox`（common.js）；工作台主机告警 `alertsOf` 返回 `{to, msg}`（overview_js/core.js） |
 | 28 | 问题报告、分类、处置回执与普通账号的每日份数；本地私有分诊台账 | `__main__.cmd_report`（`_cmd_report_triage`）、`records.report`（`REPORT_KINDS`、`records.ReportQuota`）、`records.triage_report`（`REPORT_TRIAGE_STATUSES`、`REPORT_TRIAGE_LABELS`、`_attach_triage`）、`records.report_headers`、`tools/issue_watch.py`（`wait`、`triage`：`triage_file` / `$LABMON_STATE/issue_watch/triage.jsonl`）；页面上 `reportKindMeta`、`reportTriageMeta`、`reportKindBadge`、`reportTriageHtml`（common.js）、`reportTriagePop`、`reportTriageAct`（overview_js/sched.js） |
-| 29 | 记录；事件种类与分类表；从暂停与优先记录取项目 id | `records.log_events`、`records.records`（`records.EVENT_KINDS`、`records.EVENT_CATS`）、`records.schedule_project`；项目所用主机上哪些记录算它的（`serve.proj_events`、`labmon records`）`records.project_mine`、`labmon records` 取的 `records.project_rows`；项目要登记过`projects.require`；页面上 `recSlice`、`recList`（`recGroup`）、`logPage`（overview_js/sched.js、`logPage` 在 overview_js/home.js） |
+| 29 | 记录；事件种类与分类表；从暂停与优先记录取项目 id | `records.log_events`、`records.records`（`records._cached_rows`、`records._cached_events`、`records.EVENT_KINDS`、`records.EVENT_CATS`）、`records.schedule_project`；项目所用主机上哪些记录算它的（`serve.proj_events`、`labmon records`）`records.project_mine`、项目页单遍事件分桶 `records.project_host_events`、`labmon records` 取的 `records.project_rows`；项目要登记过`projects.require`；页面上 `recSlice`、`recList`（`recGroup`）、`logPage`（overview_js/sched.js、`logPage` 在 overview_js/home.js） |
 | 30 | 主机缺省值；缺省端口；worker 多久没写状态算不在 | `config.host_defaults`；`config.PORT`；`worker.pure.STALE_S`（`config.STALE_S`、worker `STATUS_STALE_S` 共用；`ka_bin`、`workerctl.worker_env`、`config.guest_host`） |
 | 31 | 用户级主机清单里的主机；其中在用的 | `config.user_hosts`（`config.guest_host`、`config.member_host`、`config.fleet_host_label`）；`config.active_hosts`；在用的在前、已归还的在后的全部 `config.all_hosts` |
 | 32 | 项目 id | `config.load`（`cfg["id"]`）；看板只认 worker 状态里的 `project`；`projects.project_ids`；命令行核对 `api.unknown_project` |
