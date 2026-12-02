@@ -623,9 +623,10 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
                                   fail_reason="同名临时主机已被新实例接替") for j in old_running]
                 _record_usage(old, finalized, t, replace=True)
 
-        # 超时转 down 后同一 instance_id 重连：允许在未 closing 时恢复 online，并撤销此前超时误结转的 usage 记录；
-        # 若超时后曾被清理（old is None），后续同任务重连或上报终态时亦从 usage.jsonl 识别同起点 rc=-1 误结转行并替换。
-        reconnected = same_inst and old.get("state") == "down" and not closing
+        # 超时转 down 后重连或新实例复用同名 host_id 上线：允许在未 closing 时恢复 online；
+        # 同 instance_id 重连时撤销此前超时误结转的 usage 记录；若超时后曾被清理（old is None），
+        # 后续同任务重连或上报终态时亦从 usage.jsonl 识别同起点 rc=-1 误结转行并替换。
+        came_up = old is not None and old.get("state") == "down" and not closing
         settled_to_drop: set[tuple[int, str, str, str]] = set()
         root = _root_for(hid)
         if same_inst:
@@ -648,9 +649,10 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
                             settled_to_drop.add((round(float(r.get("s") or 0)), j["id"], root, EPHEMERAL_QUEUE))
         if settled_to_drop:
             _drop_usage_rows(hid, settled_to_drop)
-        if reconnected:
+        if came_up:
             wake = True
-            log_events([{"kind": "host_up", "host": hid, "project": pid, "msg": f"临时主机 {label}（{iid}）恢复心跳"}], t)
+            up_msg = f"临时主机 {label}（{iid}）恢复心跳" if same_inst else f"临时主机 {label}（{iid}）新实例上线"
+            log_events([{"kind": "host_up", "host": hid, "project": pid, "msg": up_msg}], t)
 
         down_at = None
         down_reason = None

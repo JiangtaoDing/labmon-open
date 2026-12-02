@@ -223,6 +223,50 @@ class EphemeralUnitTest(unittest.TestCase):
         self.assertFalse(series_f.exists())
         self.assertTrue(ST.usage_file("colab-1").exists())
 
+    def test_new_instance_reusing_host_id_logs_host_up(self):
+        """#466：旧实例心跳超时离线写 host_down 后，新 instance_id 复用同名 host_id 上线也应写 host_up 闭合掉线事件，且不误撤旧实例超时 usage。"""
+        t0 = 1_800_000_000.0
+        ev_file = ST.state_dir() / "events.jsonl"
+        # 1) 旧实例超时离线 → 写 host_down 并结转 usage
+        b_old = _sample_payload(host_id="colab-reuse", label="Colab 复用", instance_id="inst-old", ttl_s=180, client_t=t0)
+        b_old["jobs"][0]["start_ts"] = t0 - 120.0
+        EP.push(b_old, who="boss", t=t0)
+        EP.tick(t=t0 + 200.0)
+        evs1 = [r for r in ST.load_rows(ev_file) if r.get("host") == "colab-reuse"]
+        self.assertEqual([r["kind"] for r in evs1], ["host_down"])
+        self.assertEqual(len(ST.load_rows(ST.usage_file("colab-reuse"))), 1)
+
+        # 2) closing=True 上报到已 down 的 host_id 不应误写 host_up
+        EP.push(_sample_payload(host_id="colab-reuse", label="Colab 复用", instance_id="inst-close", closing=True, jobs=[]), who="boss", t=t0 + 210.0)
+        evs_c = [r for r in ST.load_rows(ev_file) if r.get("host") == "colab-reuse"]
+        self.assertEqual([r["kind"] for r in evs_c], ["host_down"])
+
+        # 3) 新实例复用同名 host_id 上线 → 写 host_up（新实例上线）、wake=True，且保留旧实例超时 usage
+        b_new = _sample_payload(host_id="colab-reuse", label="Colab 复用", instance_id="inst-new", ttl_s=180, client_t=t0 + 220.0, jobs=[])
+        _, wake = EP.push(b_new, who="boss", t=t0 + 220.0)
+        self.assertTrue(wake)
+        evs2 = [r for r in ST.load_rows(ev_file) if r.get("host") == "colab-reuse"]
+        self.assertEqual([r["kind"] for r in evs2], ["host_down", "host_up"])
+        self.assertEqual(evs2[1]["project"], "proj-a")
+        self.assertIn("inst-new", evs2[1]["msg"])
+        self.assertIn("新实例上线", evs2[1]["msg"])
+        self.assertEqual(len(ST.load_rows(ST.usage_file("colab-reuse"))), 1)
+
+        # 4) 同一 instance_id 超时后重连 → 仍写「恢复心跳」并撤销该实例误结转的 usage
+        b_same = _sample_payload(host_id="colab-same", label="Colab 重连", instance_id="inst-same", ttl_s=180, client_t=t0 + 300.0)
+        b_same["jobs"][0]["start_ts"] = t0 + 250.0
+        EP.push(b_same, who="boss", t=t0 + 300.0)
+        EP.tick(t=t0 + 500.0)
+        self.assertEqual(len(ST.load_rows(ST.usage_file("colab-same"))), 1)
+        b_same_back = _sample_payload(host_id="colab-same", label="Colab 重连", instance_id="inst-same", ttl_s=180, client_t=t0 + 510.0)
+        b_same_back["jobs"][0]["start_ts"] = t0 + 250.0
+        _, wake_same = EP.push(b_same_back, who="boss", t=t0 + 510.0)
+        self.assertTrue(wake_same)
+        evs_same = [r for r in ST.load_rows(ev_file) if r.get("host") == "colab-same"]
+        self.assertEqual([r["kind"] for r in evs_same], ["host_down", "host_up"])
+        self.assertIn("恢复心跳", evs_same[1]["msg"])
+        self.assertEqual(ST.load_rows(ST.usage_file("colab-same")), [])
+
     def test_duplicate_job_drive_low_disk_isolation_and_collect_wait_status(self):
         t0 = time.time() - 200.0
         # 两台在线实例同时跑同一个 colab_s1，且第二台云盘剩 0.5 GiB（< 1 GiB）

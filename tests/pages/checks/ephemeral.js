@@ -434,4 +434,28 @@ module.exports = function register(ctx) {
     badPj.jobs.find(j => j.id === "colab_s1").artifact_dir = "/p/" + BAD;
     clean(app(pjCtx(badPj, EVN)), "ephemeral evil project");
   });
+  t("project", "#466 临时主机存量缺 host_up 时 hostBands 按新实例 started_at 收口旧掉线带、离线临时主机与常驻主机不受影响", () => {
+    const pj = JSON.parse(JSON.stringify(PJEPH));
+    const hOnline = pj.hosts.find(x => x.id === "colab-t4-01");
+    const ev = JSON.parse(JSON.stringify(EVN));
+    const downT = hOnline.started_at - 7200;
+    ev.events["colab-t4-01"] = [{t: downT, kind: "host_down", host: "colab-t4-01", msg: "临时主机 Colab T4 #1 心跳超时离线，中断任务：old_job"}];
+    ev.events["colab-l4-down"] = [{t: pj.generated - 1800, kind: "host_down", host: "colab-l4-down", msg: "临时主机 Colab L4 离线 心跳超时离线，中断任务：colab_lost_1"}];
+    ev.events["srv-a"] = [{t: pj.generated - 3600, kind: "host_down", host: "srv-a", msg: "srv-a 掉线：连不上"}];
+    const C = pjCtx(pj, ev);
+    app(C);
+    const bOn = run(C, 'hostBands("colab-t4-01").iv.filter(x => x.k === "down")');
+    ok(bOn.length === 1, "在线临时主机旧掉线事件应保留历史区间");
+    ok(bOn[0].t0 === downT && bOn[0].t1 === hOnline.started_at, `在线临时主机旧掉线区间应收口到 started_at (${hOnline.started_at})，实际 t1=${bOn[0].t1}`);
+    ok(bOn[0].text.includes("离线：") && !bOn[0].text.includes("起连不上"), "收口后文案应标明起止离线而非持续连不上：" + bOn[0].text);
+    // 仍处于离线的临时主机继续画到 NOW
+    const bDown = run(C, 'hostBands("colab-l4-down").iv.filter(x => x.k === "down")');
+    ok(bDown.length === 1 && bDown[0].t1 === pj.generated && bDown[0].text.includes("起连不上"), "离线临时主机未闭合掉线仍应画到 NOW");
+    // 非临时常驻主机不受该兜底影响
+    const bSrv = run(C, 'hostBands("srv-a").iv.filter(x => x.k === "down")');
+    ok(bSrv.length === 1 && bSrv[0].t1 === pj.generated && bSrv[0].text.includes("起连不上"), "常驻主机未闭合掉线仍应画到 NOW");
+    // 渲染时间线无泄露且不报错
+    run(C, "drawTimeline()");
+    clean(el(C, "tlbox").innerHTML, "#466 timeline");
+  });
 };

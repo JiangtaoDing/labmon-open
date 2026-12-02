@@ -669,7 +669,12 @@ function hostBands(hid) {
     else if (e.kind === "renew" || e.kind === "relaunch" || e.kind === "interrupt" || e.kind === "void" || e.kind === "squeeze")
       ticks.push({k: "renew", t: e.t, p: 3, short: {interrupt: "中断重跑", void: "作废重排", squeeze: "被挤重排"}[e.kind] || "续租", text: `${ts(e.t)} ${e.msg}`});
   }
-  if (down) iv.push({k: "down", t0: down.t, t1: NOW, p: 0, short: "掉线", text: `${ts(down.t)} 起连不上：${down.msg}`});
+  if (down) {
+    const h = (D.hosts || []).find(x => x.id === hid);
+    const upT = h && h.ephemeral && h.ok && h.started_at ? Math.min(NOW, h.started_at) : 0;
+    if (upT > down.t) iv.push({k: "down", t0: down.t, t1: upT, p: 0, short: "掉线", text: `${ts(down.t)} → ${ts(upT)} 离线：${down.msg}`});
+    else iv.push({k: "down", t0: down.t, t1: NOW, p: 0, short: "掉线", text: `${ts(down.t)} 起连不上：${down.msg}`});
+  }
   const open = {};
   const close = (key, t) => { const a = open[key], t1 = Math.min(t, a.until || t); if (t1 > a.t0) iv.push({...a, t1}); delete open[key]; };
   for (const e of E.filter(e => e.kind === "override" || e.kind === "borrow_return")) {
