@@ -2408,6 +2408,32 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
             if hasattr(time, "tzset"):
                 time.tzset()
 
+    def test_colab_view_read_path_never_takes_flock_and_invalidates(self):
+        """#518：ephemeral.colab_view() 与 colab_sig() 读路径彻底脱离 flock(LOCK_EX)，并随文件增删改实时失效。"""
+        # 1) 未用过 Colab 的用户：mock fcntl.flock 抛错，验证 colab_view / colab_sig 全程零 flock
+        with mock.patch.object(EP.fcntl, "flock", side_effect=AssertionError("读路径绝不可拿 flock")):
+            self.assertIsNone(EP.colab_view("amy"))
+            sig0 = EP.colab_sig("amy")
+            self.assertIsInstance(sig0, tuple)
+
+        # 2) 写路径（push）正常持锁写入一台归属 proj-a（amy）的 Colab 主机后，读路径无锁立即可见且 colab_sig 变化
+        EP.push(_sample_payload(host_id="colab-amy-1", instance_id="inst-a1", project="proj-a"), who="amy", who_role="user", t=1700001000.0)
+        with mock.patch.object(EP.fcntl, "flock", side_effect=AssertionError("读路径绝不可拿 flock")):
+            sig1 = EP.colab_sig("amy")
+            self.assertNotEqual(sig1, sig0)
+            v = EP.colab_view("amy")
+            self.assertIsNotNone(v)
+            # 修改返回值不得污染 get_colab 缓存
+            v["balance"] = 9999.0
+            self.assertIsNone(EP.get_colab("amy")["balance"])
+
+        # 3) save_colab 保存个人额度后，无锁读取立即可见且签名切换为 ("file", sig)
+        EP.save_colab("amy", {"balance": 42.5, "rate": 1.25}, t=1700001010.0)
+        with mock.patch.object(EP.fcntl, "flock", side_effect=AssertionError("读路径绝不可拿 flock")):
+            sig2 = EP.colab_sig("amy")
+            self.assertEqual(sig2[0], "file")
+            self.assertEqual(EP.colab_view("amy")["balance"], 42.5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,11 +6,12 @@
         其余文件见 overview.py、fleet.py、records.py 的说明
 
 - 按文件缓存读出的内容：file_sig 判文件变没变（来自 worker.pure）；
-- JSON 状态文件：load_json、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）；
-- JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
+- JSON 状态文件：load_json、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）、snapshot（带 file_sig 进程内缓存）；
+- JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、cached_rows / cached_rows_state（按路径与 file_sig 缓存，同 inode 尾部追加经 seek(offset) 增量追读）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import os
 import secrets
@@ -18,6 +19,17 @@ import threading
 from pathlib import Path
 
 from .worker.pure import file_sig, parse_jsonl as parse_rows  # noqa: F401 — 与 worker 共用唯一实现
+
+_SNAP_CACHE_LOCK = threading.Lock()
+_SNAP_CACHE_MAX = 16
+# path -> (sig, parsed_dict)
+_SNAP_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
+
+_ROWS_CACHE_LOCK = threading.Lock()
+_ROWS_CACHE_MAX = 256
+# path -> (sig, offset, base_rows, all_rows)
+# offset 恒落在最后一个 b"\n" 之后（或 0），base_rows 为 [0, offset) 完整行，all_rows 另含末尾未换行残片（若有）
+_ROWS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, tuple[dict, ...], tuple[dict, ...]]] = OrderedDict()
 
 
 def state_root() -> Path:
@@ -50,8 +62,29 @@ def load_json(path: Path, default):
 
 
 def snapshot() -> dict:
-    """工作台的全局快照（overview.collect 上一轮写的）；还没有就是空字典。"""
-    return load_json(state_dir() / "snapshot.json", {}) or {}
+    """工作台的全局快照（overview.collect 上一轮写的）；还没有就是空字典。
+    按完整路径与 file_sig 做进程内只读缓存，返回顶层浅拷贝防止 live_snapshot() 等调用方顶层赋值污染缓存。"""
+    p = state_dir() / "snapshot.json"
+    key = str(p)
+    sig = file_sig(p)
+    if sig is None:
+        with _SNAP_CACHE_LOCK:
+            _SNAP_CACHE.pop(key, None)
+        return {}
+    with _SNAP_CACHE_LOCK:
+        hit = _SNAP_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            _SNAP_CACHE.move_to_end(key)
+            return dict(hit[1])
+    raw = load_json(p, None)
+    data = raw if isinstance(raw, dict) else {}
+    if isinstance(raw, dict) and file_sig(p) == sig:
+        with _SNAP_CACHE_LOCK:
+            _SNAP_CACHE[key] = (sig, data)
+            _SNAP_CACHE.move_to_end(key)
+            while len(_SNAP_CACHE) > _SNAP_CACHE_MAX:
+                _SNAP_CACHE.popitem(last=False)
+    return dict(data)
 
 
 def write_atomic(path: Path, text: str | bytes, mode: int | None = None) -> None:
@@ -77,8 +110,8 @@ def write_atomic(path: Path, text: str | bytes, mode: int | None = None) -> None
 
 
 def save_json(path: Path, obj) -> None:
-    """写状态文件（原子写入，见 write_atomic）。"""
-    write_atomic(path, json.dumps(obj, ensure_ascii=False))
+    """写状态文件（紧凑 JSON + 原子写入，见 write_atomic）。"""
+    write_atomic(path, json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
 
 _LOCKS: dict[str, threading.Lock] = {}          # 续写 JSONL 的进程内锁，按路径（看板的几个线程会同时记事件）
@@ -92,6 +125,107 @@ def _lock(path: Path) -> threading.Lock:
 
 def load_rows(path: Path) -> list[dict]:
     return parse_rows(path.read_text(encoding="utf-8")) if path.exists() else []
+
+
+def _parse_jsonl_chunk(chunk: bytes, offset: int) -> tuple[int, tuple[dict, ...], tuple[dict, ...]]:
+    """解析从字节偏移 offset 起读到的 JSONL 块，返回 (new_offset, complete_rows, tail_rows)。
+    半行保护：若尾部不以 b"\\n" 结尾，new_offset 仅推进到最后一个 b"\\n" 之后，绝不越过半行；
+    末尾残片仅临时解析进 tail_rows 参与本次返回，下轮追读仍从 new_offset 重读。"""
+    if not chunk:
+        return offset, (), ()
+    last_nl = chunk.rfind(b"\n")
+    if last_nl >= 0:
+        new_offset = offset + last_nl + 1
+        complete = tuple(parse_rows(chunk[:last_nl + 1].decode("utf-8", errors="replace")))
+        rem = chunk[last_nl + 1:]
+    else:
+        new_offset = offset
+        complete = ()
+        rem = chunk
+    tail = tuple(parse_rows(rem.decode("utf-8", errors="replace"))) if rem else ()
+    return new_offset, complete, tail
+
+
+def _read_jsonl_from(path: Path, offset: int = 0, expect_ino: int | None = None) -> tuple[tuple[int, int, int] | None, bytes | None, bool]:
+    """以二进制模式从 offset 起读取 JSONL 字节块，返回 (sig, chunk, stable)。
+    - expect_ino 指定且打开后 inode 变化或文件小于 offset 时，返回 (sig, None, False) 指示回退全量重读；
+    - stable 为真表示读前读后 fstat 一致，可安全写入缓存。"""
+    try:
+        with open(path, "rb") as f:
+            st1 = os.fstat(f.fileno())
+            sig1 = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
+            if expect_ino is not None and (st1.st_ino != expect_ino or st1.st_size < offset):
+                return sig1, None, False
+            if offset > 0:
+                f.seek(offset)
+            chunk = f.read()
+            st2 = os.fstat(f.fileno())
+            sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
+            return sig2, chunk, (sig1 == sig2)
+    except OSError:
+        return None, None, False
+
+
+def cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[dict, ...], tuple[dict, ...], bool]:
+    """JSONL 增量追读缓存唯一实现（#509/#518）：按路径与 file_sig 缓存已解析行，同 inode 尾部追加时经 seek(offset) 增量追读。
+    返回 (sig, base_rows, all_rows, stable)；仅当 stable 为真时读取窗口内文件未发生并发变动，可安全缓存。
+    注意：返回元组中的字典为只读共享视图，调用方绝不可原地修改。"""
+    key = str(path)
+    sig = file_sig(path)
+    if sig is None:
+        with _ROWS_CACHE_LOCK:
+            _ROWS_CACHE.pop(key, None)
+        return None, (), (), False
+    with _ROWS_CACHE_LOCK:
+        hit = _ROWS_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            _ROWS_CACHE.move_to_end(key)
+            return sig, hit[2], hit[3], True
+
+    # 命中条件 2（安全尾部追加）：同 inode、size 增长、mtime_ns 非倒退且 offset 合法
+    can_inc = (
+        hit is not None
+        and hit[0][0] == sig[0]
+        and sig[2] > hit[0][2]
+        and sig[1] >= hit[0][1]
+        and hit[1] <= sig[2]
+    )
+    if can_inc:
+        sig_now, chunk, stable = _read_jsonl_from(path, hit[1], expect_ino=hit[0][0])
+        if sig_now is None:
+            with _ROWS_CACHE_LOCK:
+                _ROWS_CACHE.pop(key, None)
+            return None, (), (), False
+        if chunk is not None:
+            new_offset, comp, tail = _parse_jsonl_chunk(chunk, hit[1])
+            new_base = hit[2] + comp
+            new_all = new_base + tail if tail else new_base
+        else:
+            can_inc = False
+
+    if not can_inc:
+        sig_now, chunk, stable = _read_jsonl_from(path, 0)
+        if sig_now is None or chunk is None:
+            with _ROWS_CACHE_LOCK:
+                _ROWS_CACHE.pop(key, None)
+            return None, (), (), False
+        new_offset, new_base, tail = _parse_jsonl_chunk(chunk, 0)
+        new_all = new_base + tail if tail else new_base
+
+    cacheable = stable and file_sig(path) == sig_now
+    if cacheable:
+        with _ROWS_CACHE_LOCK:
+            _ROWS_CACHE[key] = (sig_now, new_offset, new_base, new_all)
+            _ROWS_CACHE.move_to_end(key)
+            while len(_ROWS_CACHE) > _ROWS_CACHE_MAX:
+                _ROWS_CACHE.popitem(last=False)
+    return sig_now, new_base, new_all, cacheable
+
+
+def cached_rows(path: Path) -> tuple[dict, ...]:
+    """按路径与 file_sig 缓存 JSONL 已解析行（线程安全、支持尾部增量追读、文件改写/替换/删除立即失效）。
+    返回只读元组，调用方不得原地修改其中元素。"""
+    return cached_rows_state(path)[2]
 
 
 def append_rows(path: Path, rows: list[dict], keep: float | None = None, t: float = 0, slack: float = 86400) -> None:

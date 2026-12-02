@@ -1102,7 +1102,7 @@ class ViewTest(UsersBase):
         self.assertTrue(st["external"][0]["other"])
         self.assertIsNone(st["external"][0]["project"])
 
-        # waiting / queues / todo / plan / voided / dep_miss / offers / reg_idle / throttle / overrides / local
+        # waiting / queues / todo / plan / voided / throttle / overrides / local；前端零消费的后端内部字段彻底剔除（#518）
         self.assertEqual([w["name"] for w in st["waiting"]], ["my_wait"])
         self.assertEqual(st["waiting"][0]["pos"]["behind"], [None, "他人任务"])
         self.assertEqual([q["project"] for q in st["queues"]], ["my-proj"])
@@ -1110,13 +1110,11 @@ class ViewTest(UsersBase):
         self.assertEqual([l["project"] for l in st["plan"]["lanes"]], ["my-proj"])
         self.assertEqual(st["plan"]["lanes"][0]["jobs"][0]["after"], [[None, "他人任务"], ["my-proj", "my_run"]])
         self.assertEqual([x["project"] for x in st["voided"]], ["my-proj"])
-        self.assertEqual(st["dep_miss"], [["my-proj", "my_dep", int(T0)]])
-        self.assertEqual([o["project"] for o in st["offers"]], ["my-proj"])
-        self.assertEqual(list(st["reg_idle"]), [own_qkey])
+        for internal_key in ("dep_miss", "offers", "reg_idle", "pool_heads"):
+            self.assertNotIn(internal_key, st, internal_key)
         self.assertEqual([o["project"] for o in st["throttle"]["over"]], ["my-proj"])
         self.assertEqual([(o["kind"], o.get("target")) for o in st["overrides"]],
                          [("drain", "shared-1"), ("pause", "my-proj"), ("guest", "my-proj")])
-        self.assertEqual(st["pool_heads"], {})
         self.assertEqual([r["project"] for r in st["local"]["jobs"]], ["my-proj"])
 
         # share / storage / disk / gpu_procs / watchdogs / guest
@@ -1665,8 +1663,52 @@ class AdminIsolation479Test(UsersBase):
             "user_notices": per_user,
         })
         self.assertEqual(va_miss["notices"], ["公共机 掉线"])
-        self.assertEqual(va_miss["notice_groups"]["host_lease"], ["公共机 掉线"])
+        self.assertNotIn("notice_groups", va_miss)
         self.assertNotIn("user_notices", va_miss)
+
+    def test_view_trims_queue_dur_and_done_without_mutating_snapshot(self):
+        """#518：users.view() 仅保留在跑本人任务的 queues[].dur、截留最近 20 条 done，且不原地修改落盘快照对象。"""
+        self.admin()
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
+        fixtures.add_account("amy", "user", "boss", t=T0)
+        amy = U.Ident("amy", "user", frozenset({"read"}), "session", "k")
+        # 构造 25 条本人 done + 10 条他人 done，以及包含非在跑任务的大 dur 字典
+        raw_done = [{"project": "my-proj", "name": f"j{i}", "t1": int(T0) + i} for i in range(25)]
+        raw_done += [{"project": "other-proj", "name": f"o{i}", "t1": int(T0) + 100 + i} for i in range(10)]
+        raw_dur = {"run_now": 12.5, "old_done": 30.0, "queued_1": 45.0}
+        snap = {
+            "generated": T0, "lan": {"ok": True},
+            "projects": [{"id": "my-proj"}],
+            "hosts": [{
+                "id": "h1",
+                "done": raw_done,
+                "status": {
+                    "running": [{"project": "my-proj", "name": "run_now", "gpus": ["G0"]}],
+                    "queues": [{"project": "my-proj", "root": "/r", "jobs": "j.txt", "dur": dict(raw_dur)}],
+                    "offers": [{"project": "my-proj"}],
+                    "pool_heads": {"pool|/r|j.txt": {"project": "my-proj"}},
+                    "reg_idle": {"k": {"since": int(T0)}},
+                    "dep_miss": [["my-proj", "d1", int(T0)]],
+                },
+            }],
+            "notice_groups": {"host_lease": ["通知"]},
+        }
+        v_user = U.view(amy, snap, U.Access({"my-proj"}, {"h1"}, {"h1"}))
+        h = v_user["hosts"][0]
+        self.assertEqual(len(h["done"]), 20)
+        self.assertEqual([r["name"] for r in h["done"]], [f"j{i}" for i in range(5, 25)])
+        self.assertEqual(h["status"]["queues"][0]["dur"], {"run_now": 12.5})
+        for k in ("offers", "pool_heads", "reg_idle", "dep_miss"):
+            self.assertNotIn(k, h["status"])
+        # 原始快照未被原地修改
+        self.assertEqual(len(snap["hosts"][0]["done"]), 35)
+        self.assertEqual(snap["hosts"][0]["status"]["queues"][0]["dur"], raw_dur)
+        self.assertIn("offers", snap["hosts"][0]["status"])
+        # 管理员视图同样剔除 notice_groups 与后端内部字段
+        v_adm = U.view(boss, snap)
+        self.assertNotIn("notice_groups", v_adm)
+        for k in ("offers", "pool_heads", "reg_idle", "dep_miss"):
+            self.assertNotIn(k, v_adm["hosts"][0]["status"])
 
 
 if __name__ == "__main__":

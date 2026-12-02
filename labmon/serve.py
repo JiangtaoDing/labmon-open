@@ -98,8 +98,9 @@ import sys
 import threading
 import time
 import traceback
-from collections import Counter
+from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -137,16 +138,58 @@ from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
-from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, cat_of, log_events,
+from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, log_events,
                       project_host_events, records, report, report_headers, tell, triage_report)
 from .service import log, notify, rotate_log
-from .state import file_sig, load_json, snapshot, state_dir
+from .state import file_sig, load_json, snapshot, state_dir, usage_file
 
 OFFLINE = "本机不在内网：平台与各服务器都连不上，回到内网再操作"
 MIN_GAP = 10                   # 两次“立即采集”至少相隔这么多秒，更频繁的请求直接返回现有快照（页面改了配置后的那次除外）
 PUSH_AGAIN_S = 6 * 3600        # 推给项目主人的同一条告警，消失这么久以内又出现的不重推（#167）
 GZIP_MIN_BYTES = 1024          # 小于此字节数不做 gzip 压缩（#460）
+KEEP_ALIVE_TIMEOUT = 15        # HTTP/1.1 Keep-Alive 空闲连接读超时（秒，防闲置连接长期占死线程，#518）
+COLLECT_HTTP_TIMEOUT = 45      # POST /collect 与 /p/<id>/collect 等待采集的上限（秒，小于公网反代 60s 超时，#518）
+HTML_WRITE_EVERY_S = 600       # serve 常驻模式下离线 overview/index.html 节流写入间隔（秒，#518）
 _COMPRESSIBLE_TYPES = {"application/json", "application/javascript", "image/svg+xml"}
+_ASSET_HASH_RE = re.compile(r"\.([0-9a-f]{12})\.(?:js|css)$")
+_ASSETS_LOCK = threading.Lock()
+_RESP_CACHE_LOCK = threading.Lock()
+_OVERVIEW_CACHE_MAX = 64
+_PROJ_SNAP_CACHE_MAX = 64
+_EVENTS_CACHE_MAX = 32
+# key -> (raw_bytes, gz_bytes_or_none, etag_raw, etag_gz_or_none)
+_OVERVIEW_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
+# path -> (file_sig, raw_bytes, gz_bytes_or_none, etag_raw, etag_gz_or_none)
+_PROJ_SNAP_CACHE: OrderedDict[str, tuple[tuple[int, int, int], bytes, bytes | None, str, str | None]] = OrderedDict()
+# key -> {"events": ..., "occ": ..., "colors": ...}（只读缓存，路由层按用户权限投影生成新 dict）
+_EVENTS_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+
+
+def _pack_response(raw: bytes, *, etag_base: str | None = None) -> tuple[bytes, bytes | None, str, str | None]:
+    """预计算响应体、强 ETag 与 gzip 压缩字节，供热点路由 304 零开销短路与 200 直接发送（#518）。"""
+    base = etag_base or hashlib.sha256(raw).hexdigest()[:16]
+    etag_raw = f'"{base}"'
+    if len(raw) >= GZIP_MIN_BYTES:
+        return raw, gzip.compress(raw, compresslevel=5), etag_raw, f'"{base}-gzip"'
+    return raw, None, etag_raw, None
+
+
+def _overview_cache_key(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple:
+    """构造 /overview.json 响应缓存键：覆盖所有影响 users.view(who, live_snapshot()) 的状态文件与权限维度。"""
+    sd = state_dir()
+    return (
+        str(sd),
+        snap_sig,
+        who.name,
+        who.role,
+        file_sig(hosts_file()),
+        file_sig(U.path()),
+        file_sig(PJ._file()),
+        PJ.registry_sig(),
+        EP.colab_sig(who.name),
+        file_sig(LS._file()),
+        file_sig(F.state_dir() / "off.json"),
+    )
 
 
 def _compressible(ctype: str) -> bool:
@@ -226,7 +269,7 @@ def trouble(who: str, err: str | None) -> None:
 
 class _Collector:
     """定时采集的线程骨架：每轮 once()，轮与轮之间等 interval 秒；collect_now 叫醒它并等这一轮做完。"""
-    TIMEOUT = 120
+    TIMEOUT = COLLECT_HTTP_TIMEOUT
 
     def __init__(self):
         self.wake = threading.Event()
@@ -282,12 +325,12 @@ class _Collector:
                 return "cached"
             n = self.started if fresh else self.runs           # 要等到完成的轮数超过它
             self.wake.set()
-            return "done" if self.cond.wait_for(lambda: self.runs > n, timeout or self.TIMEOUT * (1 + (n > self.runs))) else None
+            return "done" if self.cond.wait_for(lambda: self.runs > n, timeout if timeout is not None else self.TIMEOUT) else None
 
 
 class Project(_Collector):
     """一个登记了的项目（projects.py）：自己的采集线程，配置与输出目录都在登记目录里。"""
-    TIMEOUT = 150
+    TIMEOUT = COLLECT_HTTP_TIMEOUT
 
     def __init__(self, pid: str, interval: int | None = None):
         super().__init__()
@@ -370,6 +413,7 @@ class Overview(_Collector):
         self.interval = interval
         self.sync = None             # 每轮采集前按 projects.json 对齐项目（Server.sync，摘下归档的、加回恢复的）
         self.regs_seen: dict | None = None   # 上一轮各项目的登记在哪（collect.reg_sig）：变了的项目当场叫醒（wake_moved）
+        self._last_html = 0.0        # 上次写入离线 overview/index.html 的时刻（每 HTML_WRITE_EVERY_S 写一次，避免每分钟渲染 2MB HTML 占满 GIL，#518）
 
     def proj_info(self) -> list[dict]:
         """各项目的摘要：给 overview.collect，除 running 外原样进全局快照的 projects（页面要的字段只在这里定，#139）。"""
@@ -430,10 +474,18 @@ class Overview(_Collector):
                 if LS.tick() != "primary":
                     trouble("工作台", None)
                     return
-            snap = O.collect(self.proj_info())
+            now_h = time.time()
+            need_html = (
+                self._last_html == 0.0
+                or now_h - self._last_html >= HTML_WRITE_EVERY_S
+                or not (state_dir() / "index.html").exists()
+            )
+            snap = O.collect(self.proj_info(), write_html=need_html)
             if snap is None:                    # 这一轮读出租约在别人手里：已转为备用，什么都不做
                 trouble("工作台", None)
                 return
+            if need_html:
+                self._last_html = now_h
             self.wake_moved(snap)
             auto_msgs = FO.auto_tick(snap)      # 平台登录态低频探活、临期推送与两段式自动续租（#319，仅主节点且默认关闭自动续租）
             groups = snap.get("notice_groups")
@@ -602,23 +654,63 @@ class Fleet:
 def proj_events(proj: Project, days: int | float = 30) -> dict:
     """项目页时间线要的主机事件（30 天）、同机别的项目的占用（occupancy，已跑的、在跑的与推演的排队，含 GPU 与纯 CPU 任务，#244）与配色（本项目的存储在项目快照的 storage，#53）：
     主机按项目快照里的主机（monitor.toml 写的加上登记所在的，collect.lanes_cfg；他人 member_auto 主机不带入实时占用）。同机别的项目的事件（它的任务作废、被挤掉，对它的暂停、优先）不给：会画进本项目的事件带、被当成本项目空档的原因；
-    它们占卡与纯 CPU 任务的情况画在“同机别的项目”一行。本项目的项目级暂停、优先（所有主机的，记录里没有 host）并进每台主机的事件，暂停区间照画（#96）。"""
+    它们占卡与纯 CPU 任务的情况画在“同机别的项目”一行。本项目的项目级暂停、优先（所有主机的，记录里没有 host）并进每台主机的事件，暂停区间照画（#96）。
+    days <= 7 且全局快照已有完整 ov["occ"] 覆盖目标主机与时间窗时直接切片复用，跳过重算 O.occupancy()；并按输入文件签名与 15s 时间窗缓存结果（#518）。"""
     now = time.time()
     since = now - days * 86400
     carry_since = now - 30 * 86400 if days < 30 else None
-    hosts = [h["id"] for h in (proj.snapshot() or {}).get("hosts", [])]
+    ps = proj.snapshot() or {}
+    hosts = [h["id"] for h in ps.get("hosts", [])]
     owner = U.owner_of(proj.id)
+    sd = state_dir()
+    ov_sig = file_sig(sd / "snapshot.json")
+    out_dir = getattr(proj, "out", None)
+    ps_sig = file_sig(out_dir / "snapshot.json") if out_dir else None
+    hf_sig = file_sig(hosts_file())
+    ev_sig = file_sig(sd / "events.jsonl")
+    hl_sigs = tuple((h, file_sig(sd / "hostlog" / f"{h}.jsonl")) for h in hosts if Path(h).name == h)
+    us_sigs = tuple((h, file_sig(usage_file(h))) for h in hosts)
+    ckey = (str(sd), proj.id, owner, tuple(hosts), round(float(days), 3), int(now // 15), ps_sig, ov_sig, hf_sig, ev_sig, hl_sigs, us_sigs)
+    with _RESP_CACHE_LOCK:
+        hit = _EVENTS_CACHE.get(ckey)
+        if hit is not None:
+            _EVENTS_CACHE.move_to_end(ckey)
+            return hit
     ov = snapshot()
     cfg_by_id = {str(h["id"]): h for h in user_hosts() if h.get("id")}
-    occ = O.occupancy([h for h in ov.get("hosts", []) if h["id"] in hosts and not is_other_private_host(cfg_by_id.get(str(h["id"]), h), owner)],
-                      ov.get("projects", []), since, skip=proj.id, cpu=True)
-    return {"events": project_host_events(proj.id, hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
+    vis_hosts = [h for h in ov.get("hosts", []) if h["id"] in hosts and not is_other_private_host(cfg_by_id.get(str(h["id"]), h), owner)]
+    ov_occ = ov.get("occ")
+    ov_gen = ov.get("generated")
+    if (
+        days <= 7
+        and isinstance(ov_occ, dict)
+        and isinstance(ov_gen, (int, float))
+        and since >= ov_gen - O.KEEP_S
+        and all(isinstance(ov_occ.get(h["id"]), list) for h in vis_hosts)
+    ):
+        occ = {
+            h["id"]: [
+                r for r in ov_occ[h["id"]]
+                if isinstance(r, dict) and r.get("p") != proj.id and (r.get("st") in ("run", "plan") or (r.get("t1") or 0) >= since)
+            ]
+            for h in vis_hosts
+        }
+    else:
+        occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True)
+    res = {"events": project_host_events(proj.id, hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
+    with _RESP_CACHE_LOCK:
+        _EVENTS_CACHE[ckey] = res
+        _EVENTS_CACHE.move_to_end(ckey)
+        while len(_EVENTS_CACHE) > _EVENTS_CACHE_MAX:
+            _EVENTS_CACHE.popitem(last=False)
+    return res
 
 
 class Server(ThreadingHTTPServer):
     """内网入口（#160）：持有项目、采集线程与组内服务器这些状态（board 是自己），平台操作由账号和入口许可控制。
     conf：主机清单的 [server]（config.server，#165）：配了证书就只说 HTTPS（tls_wrap），lan_hosts 是另认的 Host；绑哪由调用方按 lan_bind 给 addr。"""
     daemon_threads = True
+    request_queue_size = 64
     entry = "lan"
 
     def __init__(self, addr, projects: list[Project] = (), interval: int | None = None, conf: dict | None = None):
@@ -722,6 +814,7 @@ class Listener(ThreadingHTTPServer):
     会话 Cookie 加 Secure（它只经 HTTPS 反代用）。hosts：另认的 Host（[server] 的 public_hosts，#165：nginx 用 Host $host 传进来的，
     不带端口的按 443）；127.0.0.1、localhost 加这个端口照旧认（TX 上的看门狗经隧道直接探 /healthz）。"""
     daemon_threads = True
+    request_queue_size = 64
     entry = "public"
     secure = True
     dport = 443
@@ -737,6 +830,8 @@ class Listener(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     server: Server | Listener
     server_version = "labmon"
+    protocol_version = "HTTP/1.1"
+    timeout = KEEP_ALIVE_TIMEOUT
 
     @property
     def board(self) -> Server:
@@ -749,15 +844,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         """有 TLS 的入口（#165）：握手在这个处理线程里做、限时 HANDSHAKE_S（tls_wrap 不让 accept 握手：一个不说话的连接会挡住所有请求）。
-        握手失败抛出去，Server.handle_error 不记。"""
+        握手失败抛出去，Server.handle_error 不记；握手完成后 super().setup() 会设置 KEEP_ALIVE_TIMEOUT。"""
         if isinstance(self.request, ssl.SSLSocket):
             self.request.settimeout(HANDSHAKE_S)
             self.request.do_handshake()
             self.request.settimeout(None)
         super().setup()
 
+    def handle_one_request(self):
+        """每轮 Keep-Alive 读新请求前恢复空闲超时（上一轮长轮询或采集可能放宽了超时，#518）。"""
+        if self.timeout is not None:
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
+        super().handle_one_request()
+
     def log_message(self, fmt, *args):  # 只记出错的请求，带上回给页面的原因（请求行里没有口令与令牌：令牌只走 Authorization 头，登录走请求体）
-        if args and str(args[1])[:1] in "45":
+        if len(args) >= 2 and str(args[1])[:1] in "45":
             log(f"{self.entry} {self.client_address[0]} {fmt % args}" + (f"：{self.why}" if getattr(self, "why", None) else ""))
 
     def _send(
@@ -770,6 +874,7 @@ class Handler(BaseHTTPRequestHandler):
         cache: str = "no-store",
         etag: bool = False,
         gz_body: bytes | None = None,
+        etag_val: str | None = None,
     ):
         if isinstance(body, str):
             body = body.encode()
@@ -781,14 +886,23 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         extra_out = dict(extra or {})
         existing = {k.lower() for k in extra_out}
-        can_gz = code == 200 and "content-encoding" not in existing and _compressible(ctype) and len(body) >= GZIP_MIN_BYTES
+        # 写请求若在 _gate/_allow 提前拒绝且未读完请求体，关闭 Keep-Alive 连接防止未消费请求体错位为下个请求（#518）
+        if self.command in ("POST", "PUT", "PATCH", "DELETE") and not getattr(self, "_got", False):
+            cl = (self.headers.get("Content-Length") or "").strip() if self.headers else ""
+            te = (self.headers.get("Transfer-Encoding") or "").strip() if self.headers else ""
+            if te or (cl and cl != "0"):
+                self.close_connection = True
+                if "connection" not in existing:
+                    extra_out["Connection"] = "close"
+                    existing.add("connection")
+        can_gz = code == 200 and "content-encoding" not in existing and _compressible(ctype) and (gz_body is not None or len(body) >= GZIP_MIN_BYTES)
         use_gz = can_gz and _accepts_gzip(self.headers.get("Accept-Encoding"))
         if can_gz or (etag and code == 200 and _compressible(ctype)):
             _add_vary(extra_out, "Accept-Encoding")
             existing.add("vary")
         not_modified = False
         if etag and code == 200:
-            tag = extra_out.get("ETag") or _make_etag(body, encoded="gzip" if use_gz else "")
+            tag = etag_val or extra_out.get("ETag") or _make_etag(body, encoded="gzip" if use_gz else "")
             extra_out["ETag"] = tag
             existing.add("etag")
             if self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), tag):
@@ -801,8 +915,9 @@ class Handler(BaseHTTPRequestHandler):
                 extra_out["Content-Encoding"] = "gzip"
                 existing.add("content-encoding")
             self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            if code != 204:
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -820,11 +935,25 @@ class Handler(BaseHTTPRequestHandler):
         for c in self.cookies:
             self.send_header("Set-Cookie", c)
         self.end_headers()
-        if not not_modified and self.command != "HEAD":
+        if not not_modified and code != 204 and self.command != "HEAD":
             self.wfile.write(body)
 
+    def _send_packed(
+        self,
+        packed: tuple[bytes, bytes | None, str, str | None],
+        ctype: str,
+        *,
+        cache: str = "private, no-cache",
+        extra: dict | None = None,
+    ):
+        """发送预计算好的 (raw, gz, etag_raw, etag_gz)：命中 If-None-Match 零压缩/零哈希秒回 304，未命中直接发预压缩字节（#518）。"""
+        raw, gz, etag_raw, etag_gz = packed
+        use_gz = gz is not None and _compressible(ctype) and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        tag = etag_gz if (use_gz and etag_gz) else etag_raw
+        return self._send(200, raw, ctype, extra=extra, cache=cache, etag=True, gz_body=gz, etag_val=tag)
+
     def _json(self, code: int, obj, *, cache: str = "no-store", etag: bool = False):
-        return self._send(code, json.dumps(obj, ensure_ascii=False), "application/json", cache=cache, etag=etag)
+        return self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), "application/json", cache=cache, etag=etag)
 
     def _gate(self) -> bool:
         """看板服务接受哪些请求（#158）；不接受时回了错、返回 False，请求不进路由。所有请求：
@@ -1470,12 +1599,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._login_page()
         if path == "/favicon.ico":                     # 页面自带图标；浏览器照样来要，回个空的，不进日志
             return self._send(204, b"", "image/x-icon")
-        if path.startswith("/assets/"):                # 带内容哈希的静态资源（#460）：只查内存白名单，绝不碰文件系统路径
+        if path.startswith("/assets/"):                # 带内容哈希的静态资源（#460/#518）：只查内存白名单，直接复用文件名 12 位哈希作 ETag 免重算 sha256
             name = path[len("/assets/"):]
-            asset = C.static_assets().get(name) if "/" not in name else None
+            if "/" in name:
+                asset = None
+            else:
+                with _ASSETS_LOCK:
+                    asset = C.static_assets().get(name)
             if asset is None:
                 return self._send(404, "not found", "text/plain; charset=utf-8")
             raw, gz, ctype = asset
+            hm = _ASSET_HASH_RE.search(name)
+            if hm:
+                h12 = hm.group(1)
+                packed = (raw, gz if len(raw) >= GZIP_MIN_BYTES else None, f'"{h12}"', f'"{h12}-gzip"' if len(raw) >= GZIP_MIN_BYTES else None)
+                return self._send_packed(packed, ctype, cache="private, max-age=31536000, immutable")
             return self._send(200, raw, ctype, cache="private, max-age=31536000, immutable", etag=True, gz_body=gz)
         if path == "/healthz":
             return self._json(200, health())
@@ -1485,14 +1623,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, self._me(who))
         am = AVATAR_PATH.fullmatch(path)
         if am:
-            got = U.read_avatar(unquote(am[1]), viewer=who)
-            if not got:
+            # 先按内存 users._read() 的 avatar_v 判 304，未命中再 read_bytes() 避免多余读盘（#518）
+            meta = U.avatar_meta(unquote(am[1]))
+            if not meta:
                 return self._json(404, {"error": "头像不存在"})
-            data, mime, ver = got
-            return self._send(200, data, mime, cache="private, max-age=86400", extra={
-                "Content-Security-Policy": "default-src 'none'; sandbox",
-                "ETag": f'"{ver}"',
-            }, etag=True)
+            _, mime, ver, fpath = meta
+            tag = f'"{ver}"'
+            av_extra = {"Content-Security-Policy": "default-src 'none'; sandbox", "ETag": tag}
+            if self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), tag) and fpath.is_file():
+                return self._send(200, b"", mime, cache="private, max-age=86400", extra=av_extra, etag=True, etag_val=tag)
+            try:
+                data = fpath.read_bytes()
+            except OSError:
+                return self._json(404, {"error": "头像不存在"})
+            return self._send(200, data, mime, cache="private, max-age=86400", extra=av_extra, etag=True, etag_val=tag)
         if path == "/api/ephemeral/colab":
             return self._json(200, EP.get_colab(who.name))
         if path == "/api/ephemeral/usage":
@@ -1520,6 +1664,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/admin/deploy":
             return self._json(200, DP.status())
         if path == "/api/agent/poll":
+            try:
+                self.connection.settimeout(None)       # 长轮询期间取消空闲连接读超时，防止误杀（#518）
+            except OSError:
+                pass
             qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             try:
                 timeout = float(qs.get("timeout") or AG.POLL_MAX_S)
@@ -1559,7 +1707,7 @@ class Handler(BaseHTTPRequestHandler):
                 my_pids = set(PO.user_pools(who))
                 got["hosts"] = [dict(h, home_with=[x for x in h["home_with"] if x in ok]) for h in got["hosts"] if str(h.get("id")) in ok]
                 got["pools"] = [p for p in got.get("pools") or [] if p.get("id") in my_pids]
-            return self._json(200, got)
+            return self._json(200, got, cache="private, no-cache", etag=True)
         if path == "/api/disk":
             return self._json(200, A.my_disk(who, snapshot()))
         if path == "/api/queue/ls":
@@ -1601,7 +1749,7 @@ class Handler(BaseHTTPRequestHandler):
                 got = PJ.get_config(unquote(m[1]))
             except PJ.Refused as x:
                 return self._json(x.code, {"error": x.msg})
-            return self._send(200, json.dumps(got, ensure_ascii=False), "application/json", extra={"ETag": f'"{got["ver"]}"'})
+            return self._send(200, json.dumps(got, ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{got["ver"]}"'})
         m = PROJECT_READ_PATH.fullmatch(path)
         if m:
             return self._project_read(unquote(m[1]), m[2], who)
@@ -1622,14 +1770,29 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json(400, {"error": "limit、before 要写数字"})
             f = dict(host=q.get("host") or None, who=q.get("who") or None, q=q.get("q") or None, see=U.visible(who))
-            rows = records(**f, cat=q.get("cat") or None, before=before, limit=n + 1)
-            cats = Counter(cat_of(e.get("kind")) for e in records(**f)) if "cats" in q else None
+            cats = Counter() if "cats" in q else None
+            rows = records(**f, cat=q.get("cat") or None, before=before, limit=n + 1, out_cats=cats)
             return self._json(200, {"rows": rows[:n], "more": len(rows) > n, "cats": cats}, cache="private, no-cache", etag=True)
         if path == "/overview.json":
             f = state_dir() / "snapshot.json"
-            if not f.exists():
+            snap_sig = file_sig(f)
+            if snap_sig is None:
                 return self._send(503, "{}", "application/json")
-            return self._json(200, U.view(who, live_snapshot()), cache="private, no-cache", etag=True)
+            ckey = _overview_cache_key(who, snap_sig)
+            with _RESP_CACHE_LOCK:
+                packed = _OVERVIEW_CACHE.get(ckey)
+                if packed is not None:
+                    _OVERVIEW_CACHE.move_to_end(ckey)
+            if packed is None:
+                raw = json.dumps(U.view(who, live_snapshot()), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                packed = _pack_response(raw)
+                if file_sig(f) == snap_sig:
+                    with _RESP_CACHE_LOCK:
+                        _OVERVIEW_CACHE[ckey] = packed
+                        _OVERVIEW_CACHE.move_to_end(ckey)
+                        while len(_OVERVIEW_CACHE) > _OVERVIEW_CACHE_MAX:
+                            _OVERVIEW_CACHE.popitem(last=False)
+            return self._send_packed(packed, "application/json", cache="private, no-cache")
         if path == "/fleet/op.json":
             return self._json(200, FO.view())
         if path == "/fleet/pools.json":
@@ -1648,7 +1811,7 @@ class Handler(BaseHTTPRequestHandler):
             name = unquote(path[len("/fleet/person/"):-len(".json")])
             if not PF.NAME_RE.match(name):
                 return self._send(404, "{}", "application/json")
-            return self._json(200, FV.person(name))
+            return self._json(200, FV.person(name), cache="private, no-cache", etag=True)
         if path.startswith("/fleet/") and path.endswith(".json"):
             sid = unquote(path[len("/fleet/"):-len(".json")])
             try:
@@ -1657,7 +1820,7 @@ class Handler(BaseHTTPRequestHandler):
                 ok = False
             if not ok:
                 return self._send(404, "{}", "application/json")
-            return self._json(200, FV.detail(sid))
+            return self._json(200, FV.detail(sid), cache="private, no-cache", etag=True)
         if proj is None:
             return self._send(404, f"<meta charset=utf-8><p>没有这个项目。<a href='{root_rel(path)}'>返回</a>")
         if not path.endswith("/") and rest == "":
@@ -1673,7 +1836,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._page(html, who)
         if rest == "snapshot.json":
             f = proj.out / "snapshot.json"
-            return self._send(200, f.read_bytes(), "application/json", cache="private, no-cache", etag=True) if f.exists() else self._send(503, "{}", "application/json")
+            psig = file_sig(f)
+            if psig is None:
+                return self._send(503, "{}", "application/json")
+            pkey = str(f)
+            with _RESP_CACHE_LOCK:
+                hit = _PROJ_SNAP_CACHE.get(pkey)
+                if hit is not None and hit[0] == psig:
+                    _PROJ_SNAP_CACHE.move_to_end(pkey)
+                    packed = hit[1:]
+                else:
+                    packed = None
+            if packed is None:
+                try:
+                    raw = f.read_bytes()
+                except OSError:
+                    return self._send(503, "{}", "application/json")
+                packed = _pack_response(raw)
+                if file_sig(f) == psig:
+                    with _RESP_CACHE_LOCK:
+                        _PROJ_SNAP_CACHE[pkey] = (psig, *packed)
+                        _PROJ_SNAP_CACHE.move_to_end(pkey)
+                        while len(_PROJ_SNAP_CACHE) > _PROJ_SNAP_CACHE_MAX:
+                            _PROJ_SNAP_CACHE.popitem(last=False)
+            return self._send_packed(packed, "application/json", cache="private, no-cache")
         if rest == "events.json":
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             days: int | float = 30
@@ -1692,10 +1878,12 @@ class Handler(BaseHTTPRequestHandler):
                 acc = U.access(who)
                 own_projs = acc.projects
                 see = U.visible(who, acc)
-            ev["events"] = {h: [e for e in es if see(e)] for h, es in ev["events"].items()}
-            ev["occ"] = U.clean_occ(ev.get("occ"), own_projs)
-            ev["colors"] = {k: v for k, v in (ev.get("colors") or {}).items() if k in own_projs}
-            return self._json(200, ev, cache="private, no-cache", etag=True)
+            out_ev = {
+                "events": {h: [e for e in es if see(e)] for h, es in ev["events"].items()},
+                "occ": U.clean_occ(ev.get("occ"), own_projs),
+                "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in own_projs},
+            }
+            return self._json(200, out_ev, cache="private, no-cache", etag=True)
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
     def _project_read(self, pid: str, what: str, who: U.Ident):
@@ -1752,6 +1940,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._reg(path[len("/reg/"):], who)
         if path != "/collect" and (proj is None or rest != "collect"):
             return self._send(404, "{}", "application/json")
+        try:
+            self.connection.settimeout(None)           # 立即采集等待期间取消 15s 空闲读超时，避免写回时误杀（#518）
+        except OSError:
+            pass
         if path == "/collect":
             done = self.board.overview.collect_now(fresh="fresh" in parse_qs(urlsplit(self.path).query, keep_blank_values=True))
             snap = snapshot() or None
@@ -1761,7 +1953,7 @@ class Handler(BaseHTTPRequestHandler):
             done = proj.collect_now()
             snap = proj.snapshot()
         if not done or snap is None:
-            return self._json(504, {"error": "采集超时"})
+            return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
         if done == "cached":                                   # 离上一轮不到 MIN_GAP 秒：没采，回的是现有快照，页面据此提示
             snap = {**snap, "cached": True}
         return self._json(200, snap)
@@ -1841,7 +2033,7 @@ class Handler(BaseHTTPRequestHandler):
         msg = (f"登记了项目 {pid}" if r["created"] else f"推上来了 {pid}：" + ("、".join(r["changed"]) or "没有改动"))
         if r["created"] or r["changed"]:
             log(f"项目：{msg}（{who.name}）")
-        return self._send(200, json.dumps({**r, "msg": msg}, ensure_ascii=False), "application/json", extra={"ETag": f'"{r["ver"]}"'})
+        return self._send(200, json.dumps({**r, "msg": msg}, ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{r["ver"]}"'})
 
     def do_DELETE(self):
         """删除外部主机（DELETE /api/hosts/external/<id>）或清除本人自定义头像（DELETE /api/account/avatar）。"""
@@ -2267,6 +2459,10 @@ class Handler(BaseHTTPRequestHandler):
             return 200, {"rc": 0, "out": f"[labmon] 已更新问题报告 {rid} 处置状态：{REPORT_TRIAGE_LABELS[status]}\n",
                          "report_id": rid, "triage": tr}
         if act == "wait":
+            try:
+                self.connection.settimeout(None)       # labmon wait 长轮询期间取消空闲读超时，防止误杀（#518）
+            except OSError:
+                pass
             try:
                 jobs = _strings(body, "jobs")
                 extra = body.get("extra")

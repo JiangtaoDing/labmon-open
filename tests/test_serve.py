@@ -4222,3 +4222,261 @@ class WorkerCtrlAuthTest(unittest.TestCase):
                 st, r = self._post(self.wan, "/api/worker/start", {"host": "ext-alice"}, tok=self.tok_alice_proj)
                 self.assertEqual(st, 409)
                 self.assertTrue(r.get("standby"))
+
+
+class ServePerf518Test(unittest.TestCase):
+    """#518：多级缓存与 304 零重算短路、/assets 哈希 ETag、/api/avatar 304 零读盘、/fleet 与 /api/hosts ETag、
+    proj_events 复用 ov['occ']、Overview 离线 HTML 节流、POST /collect 45s 上限与 HTTP/1.1 Keep-Alive 端到端回归。"""
+
+    def _req(self, base, path, *, method="GET", tok=None, headers=None, body=None):
+        hd = {"Accept-Encoding": "identity", **(headers or {})}
+        if tok:
+            hd["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(base + path, data=body, method=method, headers=hd)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+    def test_304_short_circuit_caches_etag_and_occ_reuse(self):
+        import base64
+        import gzip
+        from labmon import ephemeral as EP
+        from labmon import fleet as F
+        from labmon import fleetview as FV
+        from labmon import overview as O
+        from labmon import projects as PJ
+        from labmon import state as ST
+
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\n'
+                '[fleet]\n[[fleet.servers]]\nid = "s1"\nholder = "Alice"\nssh = "u@203.0.113.11"\nport = 22\npool = "pub"\n',
+                encoding="utf-8",
+            )
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
+                tok, _ = U.token_add("boss", "t", ["read", "project", "admin"])
+                pid = "proj-cache"
+                PJ.put_config(pid, f'id = "{pid}"\ntitle = "缓存测试"\n', owner="boss", by="test")
+                now = time.time()
+                snap_ov = {
+                    "generated": now - 10,
+                    "hosts": [{"id": "h1", "label": "H1", "status": {"t": now - 10, "info": {"gpus": [{"i": 0, "uuid": "G0"}]}, "running": [], "plan": {"lanes": []}}}],
+                    "projects": [{"id": pid, "title": "缓存测试"}],
+                    "colors": {pid: "#378ADD", "other": "#D85A30"},
+                    "notices": [],
+                    "wake": [],
+                    "occ": {
+                        "h1": [
+                            {"p": pid, "n": "self_job", "lane": None, "t0": now - 7200, "t1": now - 3600, "g": [0], "st": "done"},
+                            {"p": "other", "n": "other_recent", "lane": None, "t0": now - 7200, "t1": now - 3600, "g": [0], "st": "done"},
+                            {"p": "other", "n": "other_old_5d", "lane": None, "t0": now - 5 * 86400 - 3600, "t1": now - 5 * 86400, "g": [0], "st": "done"},
+                            {"p": "other", "n": "other_run", "lane": None, "t0": now - 60, "t1": now + 600, "g": [], "st": "run"},
+                        ],
+                    },
+                }
+                save_json(state_dir() / "snapshot.json", snap_ov)
+                psnap = {
+                    "id": pid, "title": "缓存测试", "generated": now - 10,
+                    "hosts": [{"id": "h1"}], "lanes": [], "jobs": [], "groups": [], "alerts": [], "pad": "x" * 2048,
+                }
+                save_json(PJ.out_dir(pid) / "snapshot.json", psnap)
+                ST.append_rows(F.state_dir() / "series" / "s1.jsonl", [{"t": round(now) - 60, "util": 33}])
+                ST.append_rows(F.state_dir() / "hours" / "s1.jsonl", [
+                    {"h": int(now // 3600 * 3600) - 3600, "holder": "Alice", "n": 4, "c": {"job": 4}, "sh": 0, "uj": 200, "vj": 4000, "nr": 4, "cr": 4, "mr": 8},
+                ])
+                # 上传真实 1x1 PNG 头像
+                png_1x1 = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+                U.set_avatar("boss", png_1x1)
+
+                proj = S.Project(pid)
+                srv = S.Server(("127.0.0.1", 0), [proj])
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                try:
+                    # 1. /overview.json 命中缓存后 304 零投影、零序列化短路，且改任意依赖文件立即失效
+                    st, hd1, b1 = self._req(base, "/overview.json", tok=tok, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st, 200)
+                    raw1 = gzip.decompress(b1) if hd1.get("content-encoding") == "gzip" else b1
+                    self.assertNotIn(b": ", raw1)  # 紧凑 JSON
+                    with mock.patch.object(U, "view", side_effect=AssertionError("命中缓存不应重算 users.view")):
+                        st304, _, b304 = self._req(base, "/overview.json", tok=tok,
+                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
+                        self.assertEqual((st304, b304), (304, b""))
+                        st200, _, _ = self._req(base, "/overview.json", tok=tok, headers={"Accept-Encoding": "gzip"})
+                        self.assertEqual(st200, 200)
+                    # 修改个人 Colab 状态 → /overview.json 缓存立即失效返回新 ETag
+                    EP.save_colab("boss", {"balance": 55.0}, t=now)
+                    st_new, hd_new, b_new = self._req(base, "/overview.json", tok=tok,
+                                                      headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
+                    self.assertEqual(st_new, 200)
+                    self.assertNotEqual(hd_new["etag"], hd1["etag"])
+                    dec_new = json.loads(gzip.decompress(b_new) if hd_new.get("content-encoding") == "gzip" else b_new)
+                    self.assertEqual(dec_new["my_colab"]["balance"], 55.0)
+
+                    # 2. /p/<id>/snapshot.json 命中缓存后 304 零读盘短路，写盘后失效
+                    st_p, hd_p, _ = self._req(base, f"/p/{pid}/snapshot.json", tok=tok, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st_p, 200)
+                    with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("命中缓存不应重读 snapshot.json")):
+                        st_p304, _, b_p304 = self._req(base, f"/p/{pid}/snapshot.json", tok=tok,
+                                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
+                        self.assertEqual((st_p304, b_p304), (304, b""))
+                    save_json(PJ.out_dir(pid) / "snapshot.json", {**psnap, "generated": now})
+                    st_p2, hd_p2, _ = self._req(base, f"/p/{pid}/snapshot.json", tok=tok,
+                                                headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
+                    self.assertEqual(st_p2, 200)
+                    self.assertNotEqual(hd_p2["etag"], hd_p["etag"])
+
+                    # 3. /assets/* 直接复用文件名 12 位哈希作 ETag，不调 _make_etag 重算 sha256
+                    assets = C.static_assets()
+                    common_js = next(k for k in assets if k.startswith("common.") and k.endswith(".js"))
+                    h12 = common_js.split(".")[1]
+                    with mock.patch.object(S, "_make_etag", side_effect=AssertionError("/assets 不应重算 sha256")):
+                        st_a, hd_a, _ = self._req(base, f"/assets/{common_js}", tok=tok, headers={"Accept-Encoding": "gzip"})
+                        self.assertEqual(st_a, 200)
+                        self.assertEqual(hd_a["etag"], f'"{h12}-gzip"')
+                        st_a304, _, b_a304 = self._req(base, f"/assets/{common_js}", tok=tok,
+                                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd_a["etag"]})
+                        self.assertEqual((st_a304, b_a304), (304, b""))
+
+                    # 4. /api/avatar/* 先按内存 avatar_v 判 304，零 read_bytes()
+                    st_av, hd_av, b_av = self._req(base, "/api/avatar/boss", tok=tok)
+                    self.assertEqual((st_av, b_av), (200, png_1x1))
+                    with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("头像 304 不应 read_bytes")):
+                        st_av304, _, b_av304 = self._req(base, "/api/avatar/boss", tok=tok, headers={"If-None-Match": hd_av["etag"]})
+                        self.assertEqual((st_av304, b_av304), (304, b""))
+
+                    # 5. /fleet/<id>.json、/fleet/person/<name>.json、/api/hosts 均支持 ETag + 304
+                    for ep in ("/fleet/s1.json", "/fleet/person/Alice.json", "/api/hosts"):
+                        st_e, hd_e, _ = self._req(base, ep, tok=tok)
+                        self.assertEqual(st_e, 200, ep)
+                        self.assertEqual(hd_e.get("cache-control"), "private, no-cache", ep)
+                        self.assertTrue(hd_e.get("etag"), ep)
+                        st_e3, _, b_e3 = self._req(base, ep, tok=tok, headers={"If-None-Match": hd_e["etag"]})
+                        self.assertEqual((st_e3, b_e3), (304, b""), ep)
+
+                    # 6. proj_events(days <= 7) 直接复用 ov["occ"] 跳过 O.occupancy()；days > 7 走 O.occupancy()
+                    with mock.patch.object(O, "occupancy", side_effect=AssertionError("days<=7 应直接复用 ov['occ']")) as spy_occ:
+                        ev2 = S.proj_events(proj, days=2)
+                        spy_occ.assert_not_called()
+                    # 验证已过滤掉自身 proj 和超过 2 天的 done，保留 2 天内 done 与 run（含纯 CPU）
+                    occ_names = [r["n"] for r in ev2["occ"]["h1"]]
+                    self.assertEqual(occ_names, ["other_recent", "other_run"])
+                    with mock.patch.object(O, "occupancy", wraps=O.occupancy) as spy_occ30:
+                        S.proj_events(proj, days=30)
+                        self.assertEqual(spy_occ30.call_count, 1)
+
+                    # 7. Overview.once() 离线 overview/index.html 按 HTML_WRITE_EVERY_S 节流写入
+                    ov_col = S.Overview([proj])
+                    html_flags: list[bool] = []
+                    def fake_collect(projs, *, write_html=True):
+                        html_flags.append(write_html)
+                        if write_html:
+                            (state_dir() / "index.html").write_text("ok", encoding="utf-8")
+                        return {"generated": time.time(), "notices": [], "hosts": [], "projects": [], "regs": []}
+                    with mock.patch.object(O, "collect", side_effect=fake_collect), \
+                            mock.patch.object(S.FO, "auto_tick", return_value=[]), \
+                            mock.patch.object(O, "relaunch", return_value=[]):
+                        ov_col.once()
+                        ov_col.once()
+                        ov_col._last_html -= S.HTML_WRITE_EVERY_S + 1
+                        ov_col.once()
+                    self.assertEqual(html_flags, [True, False, True])
+
+                    # 8. POST /collect 与 _Collector 默认超时上限收紧至 COLLECT_HTTP_TIMEOUT (45s)
+                    self.assertEqual(srv.overview.TIMEOUT, S.COLLECT_HTTP_TIMEOUT)
+                    self.assertEqual(proj.TIMEOUT, S.COLLECT_HTTP_TIMEOUT)
+                    self.assertLessEqual(S.COLLECT_HTTP_TIMEOUT, 45)
+                    with mock.patch.object(srv.overview, "collect_now", return_value=None) as spy_cn:
+                        st_c, _, b_c = self._req(base, "/collect?fresh", method="POST", tok=tok,
+                                                 headers={"Content-Type": "application/json"}, body=b"{}")
+                        self.assertEqual(st_c, 504)
+                        self.assertIn("后台仍在采集中", json.loads(b_c)["error"])
+                        spy_cn.assert_called_once_with(fresh=True)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_http11_keep_alive_pipeline_and_long_poll(self):
+        """#518：HTTP/1.1 Keep-Alive 单连接多请求复用（200/304/HEAD/204）、提前拒绝带体写请求安全关连接，且不误杀长轮询。"""
+        import http.client
+        from labmon import projects as PJ
+
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text("", encoding="utf-8")
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
+                tok, _ = U.token_add("boss", "t", ["read", "project"])
+                PJ.put_config("p1", 'id = "p1"\ntitle = "P1"\n', owner="boss", by="test")
+                save_json(state_dir() / "snapshot.json", {"generated": time.time(), "hosts": [], "projects": [], "colors": {}, "notices": [], "wake": []})
+                srv = S.Server(("127.0.0.1", 0), [S.Project("p1")])
+                self.assertEqual(srv.request_queue_size, 64)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                port = srv.server_address[1]
+                try:
+                    # 1. 同一 TCP 连接连续发送 5 个不同类型请求（200 / 200 / 304 / HEAD / 204），sock fileno 保持一致
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/healthz")
+                    r1 = conn.getresponse()
+                    self.assertEqual((r1.version, r1.status), (11, 200))
+                    self.assertTrue(json.loads(r1.read())["ok"])
+                    sock_id = id(conn.sock)
+
+                    conn.request("GET", "/overview.json", headers={"Authorization": f"Bearer {tok}"})
+                    r2 = conn.getresponse()
+                    self.assertEqual(r2.status, 200)
+                    etag = r2.getheader("ETag")
+                    self.assertTrue(etag)
+                    r2.read()
+                    self.assertEqual(id(conn.sock), sock_id)
+
+                    conn.request("GET", "/overview.json", headers={"Authorization": f"Bearer {tok}", "If-None-Match": etag})
+                    r3 = conn.getresponse()
+                    self.assertEqual((r3.status, r3.read()), (304, b""))
+                    self.assertEqual(id(conn.sock), sock_id)
+
+                    conn.request("HEAD", "/overview.json", headers={"Authorization": f"Bearer {tok}"})
+                    r4 = conn.getresponse()
+                    self.assertEqual((r4.status, r4.read()), (200, b""))
+                    self.assertEqual(id(conn.sock), sock_id)
+
+                    conn.request("GET", "/favicon.ico")
+                    r5 = conn.getresponse()
+                    self.assertEqual((r5.status, r5.read()), (204, b""))
+                    self.assertIsNone(r5.getheader("Content-Length"))
+                    self.assertEqual(id(conn.sock), sock_id)
+
+                    # 2. 提前拒绝带请求体的 POST（401 未登录）：服务端须返回 Connection: close 防止连接错位
+                    conn.request("POST", "/api/users/add", body=b'{"name":"x","person":"y"}', headers={"Content-Type": "application/json"})
+                    r6 = conn.getresponse()
+                    self.assertEqual(r6.status, 401)
+                    self.assertEqual((r6.getheader("Connection") or "").lower(), "close")
+                    r6.read()
+                    conn.close()
+
+                    # 3. 长轮询 /api/wait 耗时超过空闲读超时时不被误杀
+                    with mock.patch.object(S.Handler, "timeout", 0.2), \
+                            mock.patch.object(S.WT, "wait", side_effect=lambda *a, **kw: (time.sleep(0.35), {"wake": [], "done": []})[1]):
+                        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn2.request("POST", "/api/wait", body=json.dumps({"project": "p1"}).encode(),
+                                      headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
+                        rw = conn2.getresponse()
+                        self.assertEqual(rw.status, 200)
+                        got_w = json.loads(rw.read())
+                        self.assertEqual((got_w["wake"], got_w["done"]), ([], []))
+                        conn2.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()

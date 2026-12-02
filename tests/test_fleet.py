@@ -1841,5 +1841,59 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(urllib.request.urlopen(self.base + "/favicon.ico", timeout=10).status, 204)
 
 
+class FleetViewCacheAndPersonBucketTest(unittest.TestCase):
+    """#518：fleetview.detail 复用 state.cached_rows 与 fleetview.person 单遍定向分桶等价性。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_state = os.environ.get("LABMON_STATE")
+        os.environ["LABMON_STATE"] = self.tmp.name
+
+    def tearDown(self):
+        if self._old_state is None:
+            os.environ.pop("LABMON_STATE", None)
+        else:
+            os.environ["LABMON_STATE"] = self._old_state
+        self.tmp.cleanup()
+
+    def test_detail_uses_cached_rows_and_person_single_pass_equivalence(self):
+        from unittest import mock
+        from labmon import state as ST
+        t = 1700500000
+        # 1) detail 复用 state.cached_rows，且修改返回值不污染缓存
+        sf = F.state_dir() / "series" / "s1.jsonl"
+        ST.append_rows(sf, [
+            {"t": t - 3600, "util": 50},
+            {"t": t - 1800, "util": 80},
+        ])
+        d1 = FV.detail("s1", days=7, t=t)
+        self.assertEqual(len(d1["series"]), 2)
+        d1["series"][0]["util"] = 999
+        self.assertEqual(FV.detail("s1", days=7, t=t)["series"][0]["util"], 50)
+
+        # 2) person(name) 定向过滤与 O(H) 日期分桶结果与全量 _by_person + O(30*H) 完全一致
+        h0 = int((t - 5 * 86400) // 3600 * 3600)
+        ST.append_rows(F.state_dir() / "hours" / "s1.jsonl", [
+            {"h": h0, "holder": "Alice", "n": 4, "c": {"job": 3, "idle": 1}, "sh": 1, "uj": 180, "vj": 4000, "nr": 4, "cr": 8, "mr": 16},
+            {"h": h0 + 86400, "holder": "Alice", "n": 4, "c": {"job": 2, "keepalive": 2}, "sh": 2, "uj": 120, "vj": 3000, "nr": 4, "cr": 6, "mr": 12,
+             "bw": {"Bob": {"n": 2, "c": {"job": 2}, "sh": 0, "uj": 120, "vj": 3000, "nr": 2, "cr": 3, "mr": 6}}},
+            {"h": h0 + 2 * 86400, "holder": "Carol", "n": 4, "c": {"idle": 4}, "sh": 4, "uj": 0, "vj": 0, "nr": 4, "cr": 0, "mr": 0},
+        ])
+        with mock.patch.object(FV, "_parts", wraps=FV._parts) as spy_parts:
+            p_bob = FV.person("Bob", days=7, t=t)
+        # Carol 与 Alice 未借出给 Bob 的小时行应被跳过，仅拆出含 Bob 的那 1 行
+        self.assertEqual(spy_parts.call_count, 1)
+        self.assertEqual(p_bob["name"], "Bob")
+        self.assertEqual(len(p_bob["servers"]), 1)
+        self.assertEqual(p_bob["servers"][0]["from"], "Alice")
+        self.assertEqual(p_bob["total"]["hours"], 0.5)
+        self.assertEqual(round(sum(d["h"].get("job", 0) for d in p_bob["days"]), 2), 0.5)
+
+        p_alice = FV.person("Alice", days=7, t=t)
+        self.assertEqual(p_alice["total"]["hours"], 2.0)
+        self.assertEqual(p_alice["total"]["lent"][0]["to"], "Bob")
+        self.assertEqual(round(sum(sum(d["h"].values()) for d in p_alice["days"]), 2), 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

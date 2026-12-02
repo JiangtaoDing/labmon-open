@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import getpass
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -202,12 +203,45 @@ def ssh_auth_cmd(pubkey: str) -> str:
     return f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\\n' {q} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 
 
+_SSH_KEY_TYPES = (
+    "ssh-ed25519", "ssh-rsa", "ssh-dss",
+    "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+)
+
+
 def _ssh_fingerprint(pub_path: Path) -> str | None:
-    r = subprocess.run(["ssh-keygen", "-lf", str(pub_path)], capture_output=True, text=True, timeout=15)
-    if r.returncode != 0:
+    """纯 Python 计算 OpenSSH 公钥 SHA256 指纹（与 ssh-keygen -lf 输出格式 SHA256:<base64去尾=> 100% 一致，免子进程 fork，#518）。"""
+    try:
+        text = pub_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
         return None
-    parts = r.stdout.strip().split()
-    return parts[1] if len(parts) >= 2 else (r.stdout.strip() or None)
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        blob_b64: str | None = None
+        if parts[0] in _SSH_KEY_TYPES or parts[0].startswith(("ssh-", "ecdsa-", "sk-")):
+            blob_b64 = parts[1]
+        else:
+            for i, tok in enumerate(parts[:-1]):
+                if tok in _SSH_KEY_TYPES or tok.startswith(("ssh-", "ecdsa-", "sk-")):
+                    blob_b64 = parts[i + 1]
+                    break
+        if not blob_b64:
+            continue
+        try:
+            blob = base64.b64decode(blob_b64, validate=True)
+        except ValueError:
+            return None
+        if not blob:
+            return None
+        digest = hashlib.sha256(blob).digest()
+        return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+    return None
 
 
 def ssh_key_info(owner: str | None, host_id: str) -> dict | None:

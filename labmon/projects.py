@@ -21,6 +21,7 @@ try:
     import fcntl
 except ImportError:
     fcntl = None  # type: ignore[assignment]
+from collections import OrderedDict
 import hashlib
 import json
 import re
@@ -39,10 +40,29 @@ from .config import (HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write
                      host_owner, host_users, is_admin_private_host, is_other_private_host, is_pool_id, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
-from .state import load_json, load_rows, save_json, snapshot, state_dir, state_root, write_atomic
+from .state import file_sig, load_json, load_rows, save_json, snapshot, state_dir, state_root, write_atomic
 
 FRESH_S = 600                 # 项目看板与工作台的快照超过这么久（且超过 3 个采集间隔）没更新，不让归档：说不准还有没有实验
 _LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+_ARCH_CACHE_MAX = 16
+_META_CACHE_MAX = 256
+_REG_CACHE_MAX = 16
+# path -> (sig, archived_dict, sorted_rows_tuple)
+_ARCH_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict, tuple[dict, ...]]] = OrderedDict()
+# path -> (sig, meta_dict)
+_META_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
+# root_path -> (root_sig, sub_sigs: tuple[(name, dir_sig, meta_sig), ...], sorted_ids: tuple[str, ...])
+_REG_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None], ...], tuple[str, ...]]] = OrderedDict()
+
+
+def _clone_json(v):
+    """递归克隆 JSON 容器（dict/list），防止调用方原地修改污染进程内缓存（#518）。"""
+    if isinstance(v, dict):
+        return {k: _clone_json(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_clone_json(x) for x in v]
+    return v
 
 
 def _file():
@@ -60,11 +80,36 @@ def _locked():
             yield
 
 
+def _archived_cached() -> tuple[dict, tuple[dict, ...]]:
+    p = _file()
+    key = str(p)
+    sig = file_sig(p)
+    if sig is None:
+        with _CACHE_LOCK:
+            _ARCH_CACHE.pop(key, None)
+        return {}, ()
+    with _CACHE_LOCK:
+        hit = _ARCH_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            _ARCH_CACHE.move_to_end(key)
+            return hit[1], hit[2]
+    d = load_json(p, {})
+    a = d.get("archived") if isinstance(d, dict) else None
+    arch = a if isinstance(a, dict) else {}
+    rows = tuple(sorted(arch.values(), key=lambda e: -(e.get("t") or 0)))
+    if file_sig(p) == sig:
+        with _CACHE_LOCK:
+            _ARCH_CACHE[key] = (sig, arch, rows)
+            _ARCH_CACHE.move_to_end(key)
+            while len(_ARCH_CACHE) > _ARCH_CACHE_MAX:
+                _ARCH_CACHE.popitem(last=False)
+    return arch, rows
+
+
 def archived() -> dict:
     """已归档的项目 {id: {id, title, t（归档时刻）, by（谁做的：看板页面上 / 用命令行；#121 之前的没有）, regs（归档时移除的登记 [{host, root, jobs}]）, skipped（没移除成的说明）}}。"""
-    d = load_json(_file(), {})
-    a = d.get("archived") if isinstance(d, dict) else None
-    return a if isinstance(a, dict) else {}
+    arch, _ = _archived_cached()
+    return _clone_json(arch)
 
 
 def archived_msg(pid: str) -> str | None:
@@ -78,7 +123,8 @@ def archived_msg(pid: str) -> str | None:
 
 def archived_rows() -> list[dict]:
     """当前归档列表，新归档的在前；工作台页面与快照的顺序一致。"""
-    return sorted(archived().values(), key=lambda e: -(e.get("t") or 0))
+    _, rows = _archived_cached()
+    return [_clone_json(e) for e in rows]
 
 
 def _save(a: dict) -> None:
@@ -141,7 +187,27 @@ def _reg_locked():
 
 
 def meta(pid: str) -> dict:
-    return load_json(root() / pid / "meta.json", {})
+    p = root() / pid / "meta.json"
+    key = str(p)
+    sig = file_sig(p)
+    if sig is None:
+        with _CACHE_LOCK:
+            _META_CACHE.pop(key, None)
+        return {}
+    with _CACHE_LOCK:
+        hit = _META_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            _META_CACHE.move_to_end(key)
+            return _clone_json(hit[1])
+    raw = load_json(p, None)
+    data = raw if isinstance(raw, dict) else {}
+    if isinstance(raw, dict) and file_sig(p) == sig:
+        with _CACHE_LOCK:
+            _META_CACHE[key] = (sig, data)
+            _META_CACHE.move_to_end(key)
+            while len(_META_CACHE) > _META_CACHE_MAX:
+                _META_CACHE.popitem(last=False)
+    return _clone_json(data)
 
 
 def owner(pid: str) -> str | None:
@@ -526,12 +592,60 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_o
         return msg
 
 
+def _registered_cached() -> tuple[tuple | None, tuple[str, ...]]:
+    """按登记根目录、各子目录与 meta.json 的 file_sig 缓存已登记项目 id 列表，返回 (registry_sig, sorted_ids)（#518）。"""
+    r = root()
+    key = str(r)
+    rsig = file_sig(r)
+    if rsig is None or not r.is_dir():
+        with _CACHE_LOCK:
+            _REG_CACHE.pop(key, None)
+        return None, ()
+    with _CACHE_LOCK:
+        hit = _REG_CACHE.get(key)
+    if hit is not None and hit[0] == rsig:
+        same = True
+        for name, dsig, msig in hit[1]:
+            d = r / name
+            if file_sig(d) != dsig or file_sig(d / "meta.json") != msig:
+                same = False
+                break
+        if same:
+            with _CACHE_LOCK:
+                if key in _REG_CACHE:
+                    _REG_CACHE.move_to_end(key)
+            return (rsig, hit[1]), hit[2]
+    try:
+        entries = sorted(r.iterdir(), key=lambda x: x.name)
+    except OSError:
+        return None, ()
+    sub_sigs: list[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None]] = []
+    ids: list[str] = []
+    for d in entries:
+        if not d.is_dir():
+            continue
+        sub_sigs.append((d.name, file_sig(d), file_sig(d / "meta.json")))
+        if (d / "monitor.toml").is_file():
+            ids.append(d.name)
+    sorted_ids = tuple(sorted(ids, key=lambda i: (meta(i).get("since") or 0, i)))
+    sub_t = tuple(sub_sigs)
+    if file_sig(r) == rsig:
+        with _CACHE_LOCK:
+            _REG_CACHE[key] = (rsig, sub_t, sorted_ids)
+            _REG_CACHE.move_to_end(key)
+            while len(_REG_CACHE) > _REG_CACHE_MAX:
+                _REG_CACHE.popitem(last=False)
+    return (rsig, sub_t), sorted_ids
+
+
+def registry_sig():
+    """项目登记目录与各项目 meta.json 的轻量签名（供 /overview.json 响应缓存键判定项目增删与 owner 变更，#518）。"""
+    return _registered_cached()[0]
+
+
 def registered() -> list[str]:
     """登记了的项目 id（有 monitor.toml 的子目录，含已归档的），按登记先后。"""
-    if not root().is_dir():
-        return []
-    ids = [d.name for d in root().iterdir() if (d / "monitor.toml").is_file()]
-    return sorted(ids, key=lambda i: (meta(i).get("since") or 0, i))
+    return list(_registered_cached()[1])
 
 
 def project_ids() -> list[str]:

@@ -490,13 +490,12 @@ members = ["alice"]
             ],
             "occ": {}, "pool": None,
         }
-        # bob 仅属于 rtx4090（h3），无权访问 a100（h1）与 pa
+        # bob 仅属于 rtx4090（h3），无权访问 a100（h1）与 pa；且前端零消费的 status.pool_heads 在视图层彻底剔除（#518）
         v_bob = U.view(who("bob"), snap)
         self.assertEqual([h["id"] for h in v_bob["hosts"]], ["h3"])
-        got_ph = v_bob["hosts"][0]["status"]["pool_heads"]
-        self.assertNotIn(k_a, got_ph)
-        self.assertNotIn(k_b_other, got_ph)
-        self.assertIn(k_b, got_ph)
+        self.assertNotIn("pool_heads", v_bob["hosts"][0]["status"])
+        self.assertNotIn("secret_a1", json.dumps(v_bob, ensure_ascii=False))
+        self.assertNotIn("other_a1", json.dumps(v_bob, ensure_ascii=False))
 
     def test_remove_user_clears_pool_member(self):
         """Codex P1：删除账号时同步清理 [pools.*].members 显式成员；重建同名账号绝不继承旧池权限。"""

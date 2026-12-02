@@ -47,7 +47,7 @@ from .collect import eta_by_progress, write_page
 from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
-from .state import _lock as _state_lock, append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, append_row, cached_rows, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
 from .worker.pure import cycle_wake_key, is_hold, list_path, person_use
@@ -951,7 +951,7 @@ def push_host_sched(h: dict, *, ssh_fn=None, timeout: int = 20) -> tuple[bool, s
         return False, str(e)
 
 
-def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | None:
+def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_html: bool = True) -> dict | None:
     """工作台的一轮采集：各台并行 fetch（本机不在内网：不连、不算连不上，页面沿用上一次采到的；顺带续服务租约）→ 按读回的租约定主备（lease.decide，#163），
     不是主就停在这里、返回 None（不写快照）→ 到期的暂停、优先（_expire）→ 拆读回的几段（_host_entry）→ 补页面要的（_annotate）→ 判定与提醒（_notices）→ 快照与页面。
     projects：看板里各项目的摘要（serve.Overview.proj_info：id、title、告警、车道、里程碑、计划项、cfg 等），用来把任务链到项目页、给车道起名，
@@ -1086,7 +1086,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
         from . import queuectl as QCTL
         QCTL.merge_recent_regs(snap["regs"], t, prune=False)
         save_json(snap_path, snap)
-    write_page("overview.html", snap, sd / "index.html")
+    if write_html:
+        write_page("overview.html", snap, sd / "index.html")
     return snap
 
 
@@ -1173,7 +1174,7 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         for j in st.get("running", []) + st.get("waiting", []):
             if j.get("project") and j.get("name") and j["project"] not in ids:
                 ids.append(j["project"])
-    recent = [(r.get("p"), r.get("wait")) for h in hosts for r in load_rows(usage_file(h["id"])) if r["s"] >= t - WAIT_WINDOW_S]
+    recent = [(r.get("p"), r.get("wait")) for h in hosts for r in cached_rows(usage_file(h["id"])) if r["s"] >= t - WAIT_WINDOW_S]
     recent += [(r.get("project"), r.get("wait")) for st in allst for r in st.get("running") or [] if (r.get("t0") or 0) >= t - WAIT_WINDOW_S]
     sw_given = sw is not None
     sw = sched(t) if sw is None else sw
@@ -1493,7 +1494,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
         st = h.get("status") or {}
         idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or []}
         rows = []
-        for r in load_rows(usage_file(h["id"])):
+        for r in cached_rows(usage_file(h["id"])):
             if r["t"] < since or r.get("p") == skip:
                 continue
             raw_g = r.get("g") or []

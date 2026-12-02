@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import datetime
 try:
     import fcntl
@@ -32,7 +33,7 @@ from . import lease as LS
 from . import projects as PJ
 from .config import GIB, POOL, all_hosts, pick_color
 from .records import log_events
-from .state import load_json, load_rows, save_json, state_dir, usage_file, usage_hosts, write_atomic
+from .state import cached_rows, file_sig, load_json, load_rows, save_json, state_dir, usage_file, usage_hosts, write_atomic
 from .worker.pure import overrun_left
 
 EPHEMERAL_QUEUE = "ephemeral"
@@ -68,6 +69,10 @@ JOB_STATUSES = frozenset({"running", "done", "failed", "queued"})
 STORAGE_KINDS = frozenset({"cloud", "local"})
 
 _LOCK = threading.Lock()
+_READ_CACHE_LOCK = threading.Lock()
+_EP_DIR_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[tuple[str, tuple[int, int, int] | None], ...], tuple[dict, ...]]] = OrderedDict()
+_EP_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict | None]] = OrderedDict()
+_COLAB_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
 
 
 class EphemeralError(Exception):
@@ -408,6 +413,76 @@ def _load_all_unlocked() -> list[dict]:
         if isinstance(rec, dict) and rec.get("host_id") and rec.get("project"):
             out.append(rec)
     return out
+
+
+def _load_all_cached_with_sig() -> tuple[tuple | None, tuple[dict, ...]]:
+    """无锁只读缓存（绝不争抢 flock 排他锁，#518）：
+    写路径均经 write_atomic 原子替换，读路径仅按目录与单文件 file_sig 缓存，返回 (dir_and_files_sig, recs_tuple)。"""
+    d = _dir()
+    dkey = str(d)
+    dsig = file_sig(d)
+    if dsig is None or not d.is_dir():
+        with _READ_CACHE_LOCK:
+            _EP_DIR_CACHE.pop(dkey, None)
+        return None, ()
+    with _READ_CACHE_LOCK:
+        hit = _EP_DIR_CACHE.get(dkey)
+    if hit is not None and hit[0] == dsig:
+        same = True
+        for fname, fsig in hit[1]:
+            if file_sig(d / fname) != fsig:
+                same = False
+                break
+        if same:
+            with _READ_CACHE_LOCK:
+                if dkey in _EP_DIR_CACHE:
+                    _EP_DIR_CACHE.move_to_end(dkey)
+            return (dsig, hit[1]), hit[2]
+    try:
+        files = sorted(d.glob("*.json"))
+    except OSError:
+        return None, ()
+    fsigs: list[tuple[str, tuple[int, int, int] | None]] = []
+    recs: list[dict] = []
+    for f in files:
+        fkey = str(f)
+        fsig = file_sig(f)
+        fsigs.append((f.name, fsig))
+        if fsig is None:
+            continue
+        with _READ_CACHE_LOCK:
+            fhit = _EP_FILE_CACHE.get(fkey)
+            if fhit is not None and fhit[0] == fsig:
+                _EP_FILE_CACHE.move_to_end(fkey)
+                rec = fhit[1]
+            else:
+                fhit = None
+                rec = None
+        if fhit is None:
+            raw = load_json(f, None)
+            rec = raw if isinstance(raw, dict) and raw.get("host_id") and raw.get("project") else None
+            if file_sig(f) == fsig:
+                with _READ_CACHE_LOCK:
+                    _EP_FILE_CACHE[fkey] = (fsig, rec)
+                    _EP_FILE_CACHE.move_to_end(fkey)
+                    while len(_EP_FILE_CACHE) > 256:
+                        _EP_FILE_CACHE.popitem(last=False)
+        if rec is not None:
+            recs.append(rec)
+    fsigs_t = tuple(fsigs)
+    recs_t = tuple(recs)
+    if file_sig(d) == dsig:
+        with _READ_CACHE_LOCK:
+            _EP_DIR_CACHE[dkey] = (dsig, fsigs_t, recs_t)
+            _EP_DIR_CACHE.move_to_end(dkey)
+            while len(_EP_DIR_CACHE) > 16:
+                _EP_DIR_CACHE.popitem(last=False)
+    return (dsig, fsigs_t), recs_t
+
+
+def _load_all_cached() -> tuple[dict, ...]:
+    """只读读取全部临时主机记录（走目录与文件 file_sig 缓存，零 flock）。"""
+    return _load_all_cached_with_sig()[1]
 
 
 def _unlink_ephemeral_state(hid: str) -> None:
@@ -1062,10 +1137,22 @@ def _norm_expire_at(raw) -> str | None:
 
 def get_colab(user: str) -> dict:
     """读取指定登录用户的个人 Colab 状态（ephemeral/users/<user>.json）；绝不写入 hosts.toml。
-    历史落盘 JSON 中可能残留的 enabled 字段安全忽略，不再产出。"""
+    按路径与 file_sig 做进程内只读缓存，返回浅拷贝防调用方原地污染；历史落盘 JSON 中可能残留的 enabled 字段安全忽略。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return _blank_colab()
-    raw = load_json(_user_colab_file(user), None)
+    p = _user_colab_file(user)
+    key = str(p)
+    sig = file_sig(p)
+    if sig is None:
+        with _READ_CACHE_LOCK:
+            _COLAB_FILE_CACHE.pop(key, None)
+        return _blank_colab()
+    with _READ_CACHE_LOCK:
+        hit = _COLAB_FILE_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            _COLAB_FILE_CACHE.move_to_end(key)
+            return dict(hit[1])
+    raw = load_json(p, None)
     if not isinstance(raw, dict):
         return _blank_colab()
     base = _blank_colab()
@@ -1079,28 +1166,34 @@ def get_colab(user: str) -> dict:
     exp = raw.get("expire_at")
     if isinstance(exp, str) and DATE_RE.fullmatch(exp):
         base["expire_at"] = exp
-    return base
+    if file_sig(p) == sig:
+        with _READ_CACHE_LOCK:
+            _COLAB_FILE_CACHE[key] = (sig, base)
+            _COLAB_FILE_CACHE.move_to_end(key)
+            while len(_COLAB_FILE_CACHE) > 128:
+                _COLAB_FILE_CACHE.popitem(last=False)
+    return dict(base)
 
 
-_USAGE_COLAB_CACHE: dict[str, tuple[int, int, frozenset[str]]] = {}
+_USAGE_COLAB_CACHE: dict[str, tuple[tuple[int, int, int], frozenset[str]]] = {}
 
 
 def _usage_colab_projects(hid: str) -> frozenset[str]:
-    """按文件 (mtime_ns, size) 缓存单个 usage/<hid>.jsonl 中的 Colab 项目集合，避免轮询反复解析普通服务器历史。"""
+    """按 file_sig 缓存单个 usage/<hid>.jsonl 中的 Colab 项目集合（复用 state.cached_rows 唯一实现，#518）。"""
     p = usage_file(hid)
     key = str(p)
-    try:
-        st = p.stat()
-    except OSError:
-        _USAGE_COLAB_CACHE.pop(key, None)
+    sig = file_sig(p)
+    if sig is None:
+        with _READ_CACHE_LOCK:
+            _USAGE_COLAB_CACHE.pop(key, None)
         return frozenset()
-    sig = (st.st_mtime_ns, st.st_size)
-    hit = _USAGE_COLAB_CACHE.get(key)
-    if hit is not None and hit[0] == sig[0] and hit[1] == sig[1]:
-        return hit[2]
+    with _READ_CACHE_LOCK:
+        hit = _USAGE_COLAB_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
     hid_is_colab = hid.lower().startswith("colab")
     projs: set[str] = set()
-    for r in load_rows(p):
+    for r in cached_rows(p):
         if r.get("queue") != EPHEMERAL_QUEUE:
             continue
         if not (hid_is_colab or r.get("accel")):
@@ -1109,26 +1202,26 @@ def _usage_colab_projects(hid: str) -> frozenset[str]:
         if pid:
             projs.add(pid)
     res = frozenset(projs)
-    if len(_USAGE_COLAB_CACHE) > 256:
-        _USAGE_COLAB_CACHE.clear()
-    _USAGE_COLAB_CACHE[key] = (sig[0], sig[1], res)
+    if file_sig(p) == sig:
+        with _READ_CACHE_LOCK:
+            if len(_USAGE_COLAB_CACHE) > 256:
+                _USAGE_COLAB_CACHE.clear()
+            _USAGE_COLAB_CACHE[key] = (sig, res)
     return res
 
 
 def _user_used_colab_hosts(user: str) -> bool:
-    """只读检查是否存在归属该用户的 Colab 临时主机（在线或近期记录）或 Colab 用量历史。"""
+    """只读检查是否存在归属该用户的 Colab 临时主机（在线或近期记录）或 Colab 用量历史（全程无 flock，#518）。"""
     from . import users as U
 
     acc = U.account(user)
     if acc is None:
         return False
-    # 1) 检查当前或近期保留的临时主机记录
-    with _locked():
-        recs = _load_all_unlocked()
-    for rec in recs:
+    # 1) 检查当前或近期保留的临时主机记录（走 file_sig 无锁只读缓存，不争抢跨进程 flock 排他锁）
+    for rec in _load_all_cached():
         if _is_colab_rec(rec) and _belongs_to_user(rec, acc):
             return True
-    # 2) 检查 usage/<host_id>.jsonl 中的 Colab 用量历史（经 mtime/size 元数据缓存避免轮询重读）
+    # 2) 检查 usage/<host_id>.jsonl 中的 Colab 用量历史（经 file_sig + cached_rows 缓存）
     is_admin = acc.get("role") == "admin"
     me = acc["name"]
     for hid in usage_hosts():
@@ -1137,6 +1230,20 @@ def _user_used_colab_hosts(user: str) -> bool:
             if owner == me or (owner is None and is_admin):
                 return True
     return False
+
+
+def colab_sig(user: str) -> tuple:
+    """个人 colab_view(user) 依赖文件的轻量签名（零 flock，供 /overview.json 响应缓存键精确失效，#518）。"""
+    if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
+        return ("invalid",)
+    uf_sig = file_sig(_user_colab_file(user))
+    if uf_sig is not None and _has_colab_data(get_colab(user)):
+        return ("file", uf_sig)
+    ep_sig = _load_all_cached_with_sig()[0]
+    ud = state_dir() / "usage"
+    ud_sig = file_sig(ud)
+    usigs = tuple((hid, file_sig(usage_file(hid))) for hid in usage_hosts()) if ud_sig is not None else ()
+    return ("hosts", uf_sig, ep_sig, ud_sig, usigs)
 
 
 def colab_view(user: str) -> dict | None:

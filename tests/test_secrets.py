@@ -126,5 +126,39 @@ class KeychainTest(unittest.TestCase):
         self.assertEqual(calls[1], ["security", "add-generic-password", "-U", "-s", "labmon-platform", "-a", "demo-tag", "-w"])
 
 
+class PurePythonSshFingerprintTest(unittest.TestCase):
+    """#518：platform._ssh_fingerprint() 纯 Python Base64+SHA256 与真实 ssh-keygen -lf 100% 一致，零子进程 fork。"""
+
+    def test_matches_ssh_keygen_without_subprocess(self):
+        with tempfile.TemporaryDirectory() as td:
+            for ktype, extra in (("ed25519", []), ("rsa", ["-b", "2048"])):
+                priv = Path(td) / f"id_{ktype}"
+                pub = Path(td) / f"id_{ktype}.pub"
+                gen = subprocess.run(
+                    ["ssh-keygen", "-t", ktype, *extra, "-N", "", "-C", f"test:{ktype}", "-f", str(priv), "-q"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(gen.returncode, 0, gen.stderr)
+                ref = subprocess.run(["ssh-keygen", "-lf", str(pub)], capture_output=True, text=True, timeout=15)
+                self.assertEqual(ref.returncode, 0, ref.stderr)
+                want_fp = ref.stdout.strip().split()[1]
+                # 纯 Python 实现零 subprocess.run 调用，且与 ssh-keygen -lf 完全一致
+                with mock.patch.object(P.subprocess, "run", side_effect=AssertionError("不应再 fork ssh-keygen")):
+                    got_fp = P._ssh_fingerprint(pub)
+                self.assertEqual(got_fp, want_fp, ktype)
+                self.assertTrue(got_fp.startswith("SHA256:") and not got_fp.endswith("="))
+                # 含注释空行与 authorized_keys options 前缀同样正确解析
+                raw_line = pub.read_text(encoding="utf-8").strip()
+                opt_pub = Path(td) / f"opt_{ktype}.pub"
+                opt_pub.write_text(f"# comment\n\nno-pty,no-agent-forwarding {raw_line}\n", encoding="utf-8")
+                with mock.patch.object(P.subprocess, "run", side_effect=AssertionError("不应再 fork ssh-keygen")):
+                    self.assertEqual(P._ssh_fingerprint(opt_pub), want_fp)
+            # 非法文件与不存在文件安全返回 None
+            bad = Path(td) / "bad.pub"
+            bad.write_text("ssh-ed25519 !!!not-base64!!! comment\n", encoding="utf-8")
+            self.assertIsNone(P._ssh_fingerprint(bad))
+            self.assertIsNone(P._ssh_fingerprint(Path(td) / "missing.pub"))
+
+
 if __name__ == "__main__":
     unittest.main()

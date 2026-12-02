@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import difflib
 try:
     import fcntl
@@ -25,7 +26,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from .records import log_events
-from .state import state_root, write_atomic
+from .state import file_sig, state_root, write_atomic
 from .worker.pure import GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, norm_path, path_parts, pool_host_id, pool_id_of  # noqa: F401 — 与 worker 共用唯一实现
 
 # 计划项（分组）、项目、共享盘上各人的配色顺序；配置里写 color 可覆盖
@@ -343,12 +344,55 @@ def hosts_file() -> Path:
     return Path(os.environ.get("LABMON_HOSTS", "~/.config/labmon/hosts.toml")).expanduser()
 
 
+_TOML_CACHE_LOCK = threading.Lock()
+_TOML_CACHE_MAX = 64
+# path -> (file_sig, parsed_dict)
+_TOML_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
+
+_POOLS_CACHE_LOCK = threading.Lock()
+_POOLS_CACHE_MAX = 16
+# path -> (file_sig, parsed_pools)
+_POOLS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict[str, dict]]] = OrderedDict()
+
+
+def _clone_toml(v):
+    """递归克隆 dict/list，彻底防止调用方原地修改污染 TOML/pools 进程内缓存（#518）。"""
+    if isinstance(v, dict):
+        return {k: _clone_toml(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_clone_toml(x) for x in v]
+    return v
+
+
 def _read_toml(path: Path) -> dict:
+    """按完整路径与 file_sig 缓存 TOML 解析结果，返回递归克隆以防调用方原地污染（#518）。"""
+    key = str(path)
+    sig = file_sig(path)
+    if sig is not None:
+        with _TOML_CACHE_LOCK:
+            hit = _TOML_CACHE.get(key)
+            if hit is not None and hit[0] == sig:
+                _TOML_CACHE.move_to_end(key)
+                return _clone_toml(hit[1])
+    else:
+        with _TOML_CACHE_LOCK:
+            _TOML_CACHE.pop(key, None)
     try:
         with open(path, "rb") as f:
-            return tomllib.load(f)
+            st1 = os.fstat(f.fileno())
+            sig1 = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
+            data = tomllib.load(f)
+            st2 = os.fstat(f.fileno())
+            sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise ConfigError(f"读不了配置 {path}：{e}") from e
+    if sig1 == sig2 and file_sig(path) == sig2:
+        with _TOML_CACHE_LOCK:
+            _TOML_CACHE[key] = (sig2, data)
+            _TOML_CACHE.move_to_end(key)
+            while len(_TOML_CACHE) > _TOML_CACHE_MAX:
+                _TOML_CACHE.popitem(last=False)
+    return _clone_toml(data)
 
 
 LEGACY_POOL_KEYS = ("lend", "lend_hours", "borrow_pool")
@@ -1418,12 +1462,29 @@ def pools(data: dict | None = None) -> dict[str, dict]:
     - 同池所有主机必须共用同一个 worker_home（同一共享盘域）；
     - 一台主机至多属于一个共有池（互斥）。"""
     hf = hosts_file()
+    cache_key: str | None = None
+    cache_sig: tuple[int, int, int] | None = None
     if data is None:
-        if not hf.exists():
+        cache_key = str(hf)
+        cache_sig = file_sig(hf)
+        if cache_sig is None:
+            with _POOLS_CACHE_LOCK:
+                _POOLS_CACHE.pop(cache_key, None)
             return {}
+        with _POOLS_CACHE_LOCK:
+            hit = _POOLS_CACHE.get(cache_key)
+            if hit is not None and hit[0] == cache_sig:
+                _POOLS_CACHE.move_to_end(cache_key)
+                return _clone_toml(hit[1])
         data = _read_toml(hf)
     raw_pools = data.get("pools")
     if raw_pools is None:
+        if cache_key is not None and cache_sig is not None and file_sig(hf) == cache_sig:
+            with _POOLS_CACHE_LOCK:
+                _POOLS_CACHE[cache_key] = (cache_sig, {})
+                _POOLS_CACHE.move_to_end(cache_key)
+                while len(_POOLS_CACHE) > _POOLS_CACHE_MAX:
+                    _POOLS_CACHE.popitem(last=False)
         return {}
     if not isinstance(raw_pools, dict):
         raise ConfigError(f"{hf} 的 [pools] 要写成 [pools.<id>] 表")
@@ -1509,6 +1570,12 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             "worker_home": wh,
             "user_root_prefix": urp,
         }
+    if cache_key is not None and cache_sig is not None and file_sig(hf) == cache_sig:
+        with _POOLS_CACHE_LOCK:
+            _POOLS_CACHE[cache_key] = (cache_sig, _clone_toml(out))
+            _POOLS_CACHE.move_to_end(cache_key)
+            while len(_POOLS_CACHE) > _POOLS_CACHE_MAX:
+                _POOLS_CACHE.popitem(last=False)
     return out
 
 

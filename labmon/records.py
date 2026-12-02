@@ -4,23 +4,25 @@
 """
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+import heapq
 import math
-import os
 from pathlib import Path
 import re
 import threading
 import time
 import uuid
 
-from .state import append_row, file_sig, load_rows, parse_rows, state_dir
+from .state import (
+    _ROWS_CACHE_LOCK,
+    append_row,
+    cached_rows as _cached_rows,
+    cached_rows_state as _cached_rows_state,
+    file_sig,
+    state_dir,
+)
 
-_ROWS_CACHE_LOCK = threading.Lock()
-_ROWS_CACHE_MAX = 256
 _EVENTS_CACHE_MAX = 32
-# path -> (sig, offset, base_rows, all_rows)
-# offset 恒落在最后一个 b"\n" 之后（或 0），base_rows 为 [0, offset) 完整行，all_rows 另含末尾未换行残片（若有）
-_ROWS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, tuple[dict, ...], tuple[dict, ...]]] = OrderedDict()
 # path -> (sig, base_len, latest_triage, attached_base, attached_all)
 _EVENTS_TRIAGE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, dict[str, dict], tuple[dict, ...], tuple[dict, ...]]] = OrderedDict()
 
@@ -33,105 +35,6 @@ def _copy_event(e: dict) -> dict:
     if isinstance(out.get("hosts"), list):
         out["hosts"] = list(out["hosts"])
     return out
-
-
-def _parse_jsonl_chunk(chunk: bytes, offset: int) -> tuple[int, tuple[dict, ...], tuple[dict, ...]]:
-    """解析从字节偏移 offset 起读到的 JSONL 块，返回 (new_offset, complete_rows, tail_rows)。
-    半行保护：若尾部不以 b"\\n" 结尾，new_offset 仅推进到最后一个 b"\\n" 之后，绝不越过半行；
-    末尾残片仅临时解析进 tail_rows 参与本次返回，下轮追读仍从 new_offset 重读。"""
-    if not chunk:
-        return offset, (), ()
-    last_nl = chunk.rfind(b"\n")
-    if last_nl >= 0:
-        new_offset = offset + last_nl + 1
-        complete = tuple(parse_rows(chunk[:last_nl + 1].decode("utf-8", errors="replace")))
-        rem = chunk[last_nl + 1:]
-    else:
-        new_offset = offset
-        complete = ()
-        rem = chunk
-    tail = tuple(parse_rows(rem.decode("utf-8", errors="replace"))) if rem else ()
-    return new_offset, complete, tail
-
-
-def _read_jsonl_from(path: Path, offset: int = 0, expect_ino: int | None = None) -> tuple[tuple[int, int, int] | None, bytes | None, bool]:
-    """以二进制模式从 offset 起读取 JSONL 字节块，返回 (sig, chunk, stable)。
-    - expect_ino 指定且打开后 inode 变化或文件小于 offset 时，返回 (sig, None, False) 指示回退全量重读；
-    - stable 为真表示读前读后 fstat 一致，可安全写入缓存。"""
-    try:
-        with open(path, "rb") as f:
-            st1 = os.fstat(f.fileno())
-            sig1 = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
-            if expect_ino is not None and (st1.st_ino != expect_ino or st1.st_size < offset):
-                return sig1, None, False
-            if offset > 0:
-                f.seek(offset)
-            chunk = f.read()
-            st2 = os.fstat(f.fileno())
-            sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
-            return sig2, chunk, (sig1 == sig2)
-    except OSError:
-        return None, None, False
-
-
-def _cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[dict, ...], tuple[dict, ...], bool]:
-    """按路径与 file_sig 缓存 JSONL 已解析行，同 inode 尾部追加时经 seek(offset) 增量追读（#509）。
-    返回 (sig, base_rows, all_rows, stable)；仅当 stable 为真时读取窗口内文件未发生并发变动，可安全缓存。"""
-    key = str(path)
-    sig = file_sig(path)
-    if sig is None:
-        with _ROWS_CACHE_LOCK:
-            _ROWS_CACHE.pop(key, None)
-        return None, (), (), False
-    with _ROWS_CACHE_LOCK:
-        hit = _ROWS_CACHE.get(key)
-        if hit is not None and hit[0] == sig:
-            _ROWS_CACHE.move_to_end(key)
-            return sig, hit[2], hit[3], True
-
-    # 命中条件 2（安全尾部追加）：同 inode、size 增长、mtime_ns 非倒退且 offset 合法
-    can_inc = (
-        hit is not None
-        and hit[0][0] == sig[0]
-        and sig[2] > hit[0][2]
-        and sig[1] >= hit[0][1]
-        and hit[1] <= sig[2]
-    )
-    if can_inc:
-        sig_now, chunk, stable = _read_jsonl_from(path, hit[1], expect_ino=hit[0][0])
-        if sig_now is None:
-            with _ROWS_CACHE_LOCK:
-                _ROWS_CACHE.pop(key, None)
-            return None, (), (), False
-        if chunk is not None:
-            new_offset, comp, tail = _parse_jsonl_chunk(chunk, hit[1])
-            new_base = hit[2] + comp
-            new_all = new_base + tail if tail else new_base
-        else:
-            can_inc = False
-
-    if not can_inc:
-        sig_now, chunk, stable = _read_jsonl_from(path, 0)
-        if sig_now is None or chunk is None:
-            with _ROWS_CACHE_LOCK:
-                _ROWS_CACHE.pop(key, None)
-            return None, (), (), False
-        new_offset, new_base, tail = _parse_jsonl_chunk(chunk, 0)
-        new_all = new_base + tail if tail else new_base
-
-    cacheable = stable and file_sig(path) == sig_now
-    if cacheable:
-        with _ROWS_CACHE_LOCK:
-            _ROWS_CACHE[key] = (sig_now, new_offset, new_base, new_all)
-            _ROWS_CACHE.move_to_end(key)
-            while len(_ROWS_CACHE) > _ROWS_CACHE_MAX:
-                _ROWS_CACHE.popitem(last=False)
-    return sig_now, new_base, new_all, cacheable
-
-
-def _cached_rows(path: Path) -> tuple[dict, ...]:
-    """按路径与 file_sig 缓存 JSONL 已解析行（线程安全、支持尾部增量追读、文件改写/替换/删除立即失效）。"""
-    return _cached_rows_state(path)[2]
 
 
 def _cached_events() -> tuple[dict, ...]:
@@ -577,46 +480,87 @@ def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since
 
 
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,
-            since: float = 0, before: float | None = None, limit: int | None = None, see=None) -> list[dict]:
+            since: float = 0, before: float | None = None, limit: int | None = None, see=None,
+            out_cats: Counter | None = None) -> list[dict]:
     """记录：看板的 events.jsonl 加各主机 worker 的 hostlog（补上 host），新的在前。
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
     q 按空格分词，每个词都要在正文、细节、项目或指令目标里出现（不分大小写；worker 的事件正文里常没有项目名，搜项目 id 靠后两项）；
-    see：看的人能看哪些（users.visible 绑好看的人，#160），在截 limit 之前筛。"""
-    name, words = who and re.compile(rf"(?<![0-9A-Za-z]){re.escape(who)}(?![0-9A-Za-z])"), (q or "").lower().split()
+    see：看的人能看哪些（users.visible 绑好看的人，#160），在截 limit 之前筛；
+    out_cats：可选 Counter，提供时在同一遍扫描中顺带统计不限 cat / before / limit、相同 host/who/q/since/see 条件下的各分类条数（#518）。"""
+    name = who and re.compile(rf"(?<![0-9A-Za-z]){re.escape(who)}(?![0-9A-Za-z])")
+    words = (q or "").lower().split()
+    use_heap = bool(limit and limit > 0)
+    heap: list[tuple[float, int, dict, str | None]] = []
+    matched: list[tuple[float, int, dict, str | None]] = []
+    seq = 0
 
     def _hay(e: dict) -> str:
         tr = e.get("triage")
         extra = f" {tr.get('note') or ''} #{tr['issue']}" if isinstance(tr, dict) and tr.get("issue") is not None else (f" {tr.get('note') or ''}" if isinstance(tr, dict) else "")
         return f"{e.get('msg') or ''} {e.get('detail') or ''} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
 
-    def keep(e: dict) -> bool:
-        et = e.get("t")
-        return bool(et and et >= since and (before is None or et < before)
-                    and (not host or e.get("host") == host or host in (e.get("hosts") or []))
-                    and (not who or e.get("who") == who or (not e.get("who") and name.search(e.get("msg") or "")))
-                    and (not cat or cat_of(e.get("kind")) == cat) and (see is None or see(e))
-                    and all(w in _hay(e) for w in words))
+    def _push(et: float, order_neg: int, e: dict, stem: str | None) -> None:
+        if use_heap:
+            if len(heap) < limit:
+                heapq.heappush(heap, (et, order_neg, e, stem))
+            elif (et, order_neg) > (heap[0][0], heap[0][1]):
+                heapq.heapreplace(heap, (et, order_neg, e, stem))
+        else:
+            matched.append((et, order_neg, e, stem))
 
-    matched: list[dict] = []
+    def _scan(rows, stem: str | None) -> None:
+        nonlocal seq
+        for e in reversed(rows):
+            order_neg = -seq
+            seq += 1
+            et = e.get("t")
+            if not et or et < since:
+                continue
+            if out_cats is None:
+                if before is not None and et >= before:
+                    continue
+                if cat and cat_of(e.get("kind")) != cat:
+                    continue
+                if use_heap and len(heap) >= limit and (et, order_neg) <= (heap[0][0], heap[0][1]):
+                    continue
+            if stem is None and host and e.get("host") != host and host not in (e.get("hosts") or []):
+                continue
+            if who and e.get("who") != who and (e.get("who") or not name.search(e.get("msg") or "")):
+                continue
+            if words:
+                hay = _hay(e)
+                if not all(w in hay for w in words):
+                    continue
+            if see is not None:
+                ev_chk = e if (stem is None or e.get("host") == stem) else {**e, "host": stem}
+                if not see(ev_chk):
+                    continue
+            ev_cat = cat_of(e.get("kind"))
+            if out_cats is not None:
+                out_cats[ev_cat] += 1
+                if before is not None and et >= before:
+                    continue
+                if cat and ev_cat != cat:
+                    continue
+            _push(et, order_neg, e, stem)
+
     # 与原 rows[::-1] 一致：先倒序扫 hostlog（按文件名倒序、各文件内倒序），再倒序扫 events.jsonl，保证同一秒按写入先后倒过来
-    hostlogs = () if cat == "report" else sorted((state_dir() / "hostlog").glob("*.jsonl"))
+    hostlogs = () if (cat == "report" and out_cats is None) else sorted((state_dir() / "hostlog").glob("*.jsonl"))
     for f in reversed(hostlogs):
         if host and f.stem != host:
             continue
-        stem = f.stem
-        for e in reversed(_cached_rows(f)):
-            et = e.get("t")
-            if not et or et < since or (before is not None and et >= before):
-                continue
-            ev = _copy_event(e)
+        _scan(_cached_rows(f), f.stem)
+    _scan(_cached_events(), None)
+
+    picked = heap if use_heap else matched
+    picked.sort(key=lambda item: (-item[0], -item[1]))
+    out: list[dict] = []
+    for _, _, e, stem in picked:
+        ev = _copy_event(e)
+        if stem is not None:
             ev["host"] = stem
-            if keep(ev):
-                matched.append(ev)
-    for e in reversed(_cached_events()):
-        if keep(e):
-            matched.append(_copy_event(e))
-    out = sorted(matched, key=lambda e: -e["t"])
-    return out[:limit] if limit else out
+        out.append(ev)
+    return out
 
 
 TELL_KEEP_S = 7 * 86400
@@ -642,4 +586,4 @@ def told(t: float | None = None) -> list[dict]:
     不带 host：搬走、移除后那台可能已不在项目快照里，按主机定向会漏掉。"""
     t = time.time() if t is None else t
     return [{"key": f"page:{r['what']}:{r['project']}:{int(r['t'] * 1000)}", "projects": [r["project"]], "msg": r["msg"]}
-            for r in load_rows(_tell_file()) if r.get("t") and t - r["t"] <= TELL_KEEP_S and r.get("project") and r.get("what")]
+            for r in _cached_rows(_tell_file()) if r.get("t") and t - r["t"] <= TELL_KEEP_S and r.get("project") and r.get("what")]

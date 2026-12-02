@@ -4,6 +4,7 @@
 详情页的曲线 detail（组内服务器与自用主机：known），人员详情 person，命令行 labmon fleet [status | probe] 的 show。不连 ssh，只读状态目录。"""
 from __future__ import annotations
 
+from bisect import bisect_right
 import time
 
 from . import borrow as B
@@ -14,18 +15,12 @@ from . import fleetops as FO
 from . import lease as LS
 from . import users as U
 from .config import POOL_LABEL, ConfigError, _read_toml, active_hosts, fmt_time, hosts_file, member_manage_state, parse_time
-from .state import file_sig, load_json, load_rows, state_dir
-
-_CACHE: dict[str, tuple[tuple | None, list]] = {}
+from .state import cached_rows, load_json, state_dir
 
 
 def _hours(sid: str) -> list[dict]:
     f = F.state_dir() / "hours" / f"{sid}.jsonl"
-    m = file_sig(f)
-    c = _CACHE.get(str(f))
-    if not c or c[0] != m:
-        _CACHE[str(f)] = c = (m, load_rows(f))
-    return c[1]
+    return list(cached_rows(f))
 
 
 def _stats(rows: list[dict], since: float) -> dict:
@@ -65,17 +60,23 @@ def _rows(sid: str, acc: dict | None) -> list[dict]:
     return _hours(sid) + ([acc] if acc else [])
 
 
-def _by_person(since: float) -> dict[str, dict[str, list[dict]]]:
-    """近期所有小时行（组内服务器、自用主机，含已换人、已删掉的、已归还的）按人拆开：{名字: {服务器: [份]}}。"""
+def _by_person(since: float, *, only: str | None = None) -> dict[str, dict[str, list[dict]]]:
+    """近期所有小时行（组内服务器、自用主机，含已换人、已删掉的、已归还的）按人拆开：{名字: {服务器: [份]}}。
+    only 指定时先按 holder / bw 过滤再拆份，避免人员详情页为所有人重复拆分（#518）。"""
     accs, d, out = F.accs(), F.state_dir() / "hours", {}
     ids = {f.stem for f in d.glob("*.jsonl")} if d.exists() else set()
     for sid in sorted(ids | set(accs)):
         for r in _rows(sid, accs.get(sid)):
-            if r["h"] >= since:
-                for name, part in _parts(r):
-                    # 兼容 2026-11-27 #212 部署前 30 天内已落盘的 hours/*.jsonl 里的 bw["算力池"]，不再产生，2026-12-28 后可删
-                    if name != POOL_LABEL:
-                        out.setdefault(name, {}).setdefault(sid, []).append(part)
+            if r["h"] < since:
+                continue
+            if only is not None and r.get("holder") != only and only not in (r.get("bw") or ()):
+                continue
+            for name, part in _parts(r):
+                if only is not None and name != only:
+                    continue
+                # 兼容 2026-11-27 #212 部署前 30 天内已落盘的 hours/*.jsonl 里的 bw["算力池"]，不再产生，2026-12-28 后可删
+                if name != POOL_LABEL:
+                    out.setdefault(name, {}).setdefault(sid, []).append(part)
     return out
 
 
@@ -195,7 +196,8 @@ def known(sid: str, cfg: dict | None) -> bool:
 def detail(sid: str, days: float = 7, t: float | None = None) -> dict:
     """详情页要的曲线：近 days 天每次探测一行（页面点开详情页时再取，不放进每分钟生成的总览页）。"""
     t = time.time() if t is None else t
-    return {"id": sid, "series": [r for r in load_rows(F.state_dir() / "series" / f"{sid}.jsonl") if r.get("t", 0) >= t - days * 86400]}
+    cutoff = t - days * 86400
+    return {"id": sid, "series": [dict(r) for r in cached_rows(F.state_dir() / "series" / f"{sid}.jsonl") if r.get("t", 0) >= cutoff]}
 
 
 def person(name: str, days: int = 30, t: float | None = None) -> dict:
@@ -203,14 +205,29 @@ def person(name: str, days: int = 30, t: float | None = None) -> dict:
     servers 每台一行：借来的带 from（主人），借出过的带 lent（借出的小时数，按借的人分在 lent_to）。"""
     t = time.time() if t is None else t
     since = t - days * 86400
-    by = _by_person(since).get(name, {})
-    day0 = time.mktime(time.localtime(since)[:3] + (0, 0, 0, 0, 0, -1))
+    by = _by_person(since, only=name).get(name, {})
+    cur = time.mktime(time.localtime(since)[:3] + (0, 0, 0, 0, 0, -1))
+    starts: list[float] = []
+    ends: list[float] = []
+    while cur < t:
+        nxt = time.mktime(time.localtime(cur + 36 * 3600)[:3] + (0, 0, 0, 0, 0, -1))
+        starts.append(cur)
+        ends.append(nxt)
+        cur = nxt
+    all_rows = [r for v in by.values() for r in v]
+    buckets: list[list[dict]] = [[] for _ in starts]
+    if starts:
+        d_min, d_max = starts[0], ends[-1]
+        for r in all_rows:
+            rh = r["h"]
+            if d_min <= rh < d_max:
+                idx = bisect_right(starts, rh) - 1
+                if 0 <= idx < len(buckets) and starts[idx] <= rh < ends[idx]:
+                    buckets[idx].append(r)
     out = []
-    while day0 < t:
-        nxt = time.mktime(time.localtime(day0 + 36 * 3600)[:3] + (0, 0, 0, 0, 0, -1))
-        st = _stats([r for v in by.values() for r in v if day0 <= r["h"] < nxt], 0)
-        out.append({"t": round(day0), "h": st.get("h") or {k: 0 for k in F.STATES}, "util_job": st.get("util_job")})
-        day0 = nxt
+    for d0, rows_d in zip(starts, buckets):
+        st = _stats(rows_d, 0)
+        out.append({"t": round(d0), "h": st.get("h") or {k: 0 for k in F.STATES}, "util_job": st.get("util_job")})
     srv = []
     for k, v in by.items():                              # 一台一行；借来的与自己占着的分开（同一台先占后借给别人、或换人后借来都可能）
         for frm in sorted({p.get("from") for p in v}, key=lambda x: x or ""):
@@ -219,7 +236,7 @@ def person(name: str, days: int = 30, t: float | None = None) -> dict:
             srv.append({"id": k, "first": min(p["h"] for p in ps), "last": max(p["h"] for p in ps), **_stats(ps, since),
                         **({"from": frm} if frm else {}), **({"lent": round(sum(x["h"] for x in lend), 1), "lent_to": lend} if lend else {})})
     return {"name": name, "days": out, "servers": sorted(srv, key=lambda x: -x["last"]),
-            "total": {**_stats([r for v in by.values() for r in v], since), **_lending(by)}}
+            "total": {**_stats(all_rows, since), **_lending(by)}}
 
 
 def show(sid: str | None = None, probe: bool = False) -> int:

@@ -45,8 +45,7 @@ from . import projects as PJ
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_owner, host_users, is_other_private_host, is_personal_host, is_pool_id, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import is_hold, other_load, pool_id_of, same_list  # noqa: F401 — 与 worker 共用唯一实现
-from .worker.queue import qslug
+from .worker.pure import is_hold, other_load, same_list  # noqa: F401 — 与 worker 共用唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
 
@@ -531,10 +530,9 @@ def clear_avatar(name: str) -> dict:
     return {"avatar_v": None, "msg": "已恢复默认头像"}
 
 
-def read_avatar(name: str, viewer: Ident | None = None) -> tuple[bytes, str, str] | None:
-    """按账号名读取头像字节与真实 MIME（前端人员头像经 avatars.people 映射为明确账号名，消除账号/人员同名歧义，#458、#487）；
-    所有已登录用户共享读取已设头像（按账号名大小写不敏感解析），不存在或未设头像返回 None（路由层回 404）。"""
-    _ = viewer
+def avatar_meta(name: str) -> tuple[str, str, str, Path] | None:
+    """只读查内存 users._read() 返回账号头像元数据 (canonical_name, mime, ver, path)，零磁盘文件读取（#518）；
+    不存在或未设头像返回 None，供 /api/avatar/<name> 优先判 304 与 read_avatar 共用。"""
     users = _read()["users"]
     k = _key(users, name)
     if not k:
@@ -543,11 +541,22 @@ def read_avatar(name: str, viewer: Ident | None = None) -> tuple[bytes, str, str
     ver, ext = u.get("avatar_v"), u.get("avatar_ext")
     if not ver or ext not in AVATAR_MIME:
         return None
+    return k, AVATAR_MIME[ext], str(ver), avatar_path(k, ext)
+
+
+def read_avatar(name: str, viewer: Ident | None = None) -> tuple[bytes, str, str] | None:
+    """按账号名读取头像字节与真实 MIME（前端人员头像经 avatars.people 映射为明确账号名，消除账号/人员同名歧义，#458、#487）；
+    所有已登录用户共享读取已设头像（按账号名大小写不敏感解析），不存在或未设头像返回 None（路由层回 404）。"""
+    _ = viewer
+    meta = avatar_meta(name)
+    if meta is None:
+        return None
+    _, mime, ver, fpath = meta
     try:
-        data = avatar_path(k, ext).read_bytes()
+        data = fpath.read_bytes()
     except OSError:
         return None
-    return data, AVATAR_MIME[ext], str(ver)
+    return data, mime, ver
 
 
 def avatars_map(who: Ident | None = None) -> dict:
@@ -1703,10 +1712,14 @@ def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
     return out
 
 
-def _clean_host(h: dict, own, allow_ph: set[str] | None = None, *, admin: bool = False) -> dict:
-    """共享/算力池/公共主机快照的唯一投影函数（#442/#479，管理员与普通用户共用）：
-    彻底裁剪快照中的他人项目名、任务名、命令、路径、日志与目录明细，
-    同时为前端总览/主机页/算力池页保留匿名资源占位（GPU/内存/CPU 水位、记账预留）与他项聚合数（other_load）；
+VIEW_DONE_MAX = 20          # 视图层每台主机最多下发最近 20 条已完成记录（覆盖首页 10 条与主机页 15 条，不改落盘快照，#518）
+
+
+def _clean_host(h: dict, own, *, admin: bool = False) -> dict:
+    """共享/算力池/公共主机快照的唯一投影函数（#442/#479/#518，管理员与普通用户共用）：
+    彻底裁剪快照中的他人项目名、任务名、命令、路径、日志与目录明细，剔除前端零消费的后端内部字段
+    （status.offers / status.pool_heads / status.reg_idle / status.dep_miss），裁剪 queues[].dur 至当前在跑本人任务、
+    截留最近 VIEW_DONE_MAX 条 done，同时保留匿名资源占位与他项聚合数（other_load）；
     管理员仅在借用中组内服务器（borrow 为字典）上保留借用抽屉所需的 borrow.away / watchdogs / guest.back。"""
     own_set = set(own or ())
     nh = dict(h)
@@ -1723,7 +1736,13 @@ def _clean_host(h: dict, own, allow_ph: set[str] | None = None, *, admin: bool =
     if "log" in nh:
         nh["log"] = []
     if "done" in nh and isinstance(nh["done"], list):
-        nh["done"] = [_clean_done_row(r, own_all_names) for r in raw_done if r.get("project") in own_set]
+        own_done = [_clean_done_row(r, own_all_names) for r in raw_done if r.get("project") in own_set]
+        if len(own_done) > VIEW_DONE_MAX:
+            if all((own_done[i].get("t1") or 0) <= (own_done[i + 1].get("t1") or 0) for i in range(len(own_done) - 1)):
+                own_done = own_done[-VIEW_DONE_MAX:]
+            else:
+                own_done = sorted(own_done, key=lambda r: r.get("t1") or 0)[-VIEW_DONE_MAX:]
+        nh["done"] = own_done
     if isinstance(nh.get("work_disk"), dict):
         nh["work_disk"] = _clean_work_disk(nh["work_disk"], own_set)
     if isinstance(nh.get("borrow"), dict):
@@ -1750,10 +1769,15 @@ def _clean_host(h: dict, own, allow_ph: set[str] | None = None, *, admin: bool =
     if isinstance(st.get("waiting"), list):
         nst["waiting"] = [_clean_waiting_row(w, own_set) for w in st["waiting"] if isinstance(w, dict) and w.get("project") in own_set]
     if isinstance(st.get("queues"), list):
-        own_qs = [q for q in st["queues"] if isinstance(q, dict) and q.get("project") in own_set]
-        nst["queues"] = own_qs
-    else:
         own_qs = []
+        for q in st["queues"]:
+            if not isinstance(q, dict) or q.get("project") not in own_set:
+                continue
+            if isinstance(q.get("dur"), dict):
+                own_qs.append({**q, "dur": {k: v for k, v in q["dur"].items() if k in own_run_names}})
+            else:
+                own_qs.append(q)
+        nst["queues"] = own_qs
     if isinstance(st.get("todo"), list):
         nst["todo"] = [t for t in st["todo"] if isinstance(t, dict) and t.get("project") in own_set]
     if isinstance(st.get("plan"), dict):
@@ -1763,13 +1787,11 @@ def _clean_host(h: dict, own, allow_ph: set[str] | None = None, *, admin: bool =
         nst["plan"] = pl
     if isinstance(st.get("voided"), list):
         nst["voided"] = [v for v in st["voided"] if isinstance(v, dict) and v.get("project") in own_set]
-    if isinstance(st.get("dep_miss"), list):
-        nst["dep_miss"] = [d for d in st["dep_miss"] if isinstance(d, (list, tuple)) and len(d) >= 1 and d[0] in own_set]
-    if isinstance(st.get("offers"), list):
-        nst["offers"] = [o for o in st["offers"] if isinstance(o, dict) and o.get("project") in own_set]
-    if isinstance(st.get("reg_idle"), dict):
-        own_qkeys = {qslug(q["root"], q["jobs"]) for q in own_qs if q.get("root") and q.get("jobs")}
-        nst["reg_idle"] = {k: v for k, v in st["reg_idle"].items() if k in own_qkeys}
+    # 前端零消费的后端内部字段在视图层彻底剔除（落盘 snapshot.json 不受影响，#518）
+    nst.pop("dep_miss", None)
+    nst.pop("offers", None)
+    nst.pop("reg_idle", None)
+    nst.pop("pool_heads", None)
     if isinstance(st.get("throttle"), dict):
         th = dict(st["throttle"])
         if isinstance(th.get("over"), list):
@@ -1777,9 +1799,6 @@ def _clean_host(h: dict, own, allow_ph: set[str] | None = None, *, admin: bool =
         nst["throttle"] = th
     if isinstance(st.get("overrides"), list):
         nst["overrides"] = _clean_overrides(st["overrides"], own_set)
-    if isinstance(st.get("pool_heads"), dict):
-        ph_allow = allow_ph or set()
-        nst["pool_heads"] = {k: v for k, v in st["pool_heads"].items() if k in ph_allow}
     if isinstance(st.get("local"), dict):
         loc = dict(st["local"])
         if isinstance(loc.get("jobs"), list):
@@ -2021,41 +2040,6 @@ def _clean_sched(sc: dict | None, own_projects: set[str]) -> dict | None:
     return {**sc, "projects": [p for p in all_ps if p.get("id") in own_projects], "people_n": people_n, **extra_sc}
 
 
-def _allow_pool_heads(snap: dict, pool_ids: set[str], own_projects: set[str], pool_view: dict | None) -> set[str]:
-    """计算允许在 _clean_host 中保留的 status.pool_heads 键集合（管理员与普通用户共用）。"""
-    allow_ph: set[str] = set()
-    if not pool_ids or not own_projects:
-        return allow_ph
-
-    def _add_ph(phid: str, root: str, jobs: str) -> None:
-        nr, nj = _nrm(root), _nrm(jobs)
-        for j in {jobs, nj}:
-            allow_ph.add(f"{phid}|{nr}|{j}")
-            allow_ph.add(f"{nr}|{j}")
-
-    for x in snap.get("regs") or []:
-        phid = str(x.get("host") or "")
-        if not is_pool_id(phid):
-            continue
-        pid = pool_id_of(phid)
-        if not pid:
-            try:
-                rp = resolve_pool(phid)
-                pid = rp["id"] if rp else None
-            except ConfigError:
-                pid = None
-        if pid not in pool_ids:
-            continue
-        for q in x.get("queues") or []:
-            if q.get("project") in own_projects and q.get("root") and q.get("jobs"):
-                _add_ph(phid, q["root"], q["jobs"])
-    if isinstance(pool_view, dict):
-        for v in (pool_view.get("lists") or {}).values():
-            if v.get("pool") in pool_ids and v.get("project") in own_projects and v.get("root") and v.get("jobs"):
-                _add_ph(v.get("pool_host") or f"pool:{v['pool']}", v["root"], v["jobs"])
-    return allow_ph
-
-
 def _clean_admin_wake(wake: list | None, adm_projs: set[str], hidden: set[str]) -> list:
     """管理员快照 wake 裁剪：仅保留系统级及命中 admin_projects 且不在隐藏主机上的唤醒消息。"""
     out: list = []
@@ -2098,15 +2082,13 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
         hidden = _admin_hidden_hosts(who, snap, adm_projs)
         vis_hosts = {str(h.get("id")) for h in snap.get("hosts") or [] if isinstance(h, dict) and h.get("id") and str(h.get("id")) not in hidden}
         pool_view = PO.summary(snap.get("pool"), who, own_projects=adm_projs)
-        pool_ids = {str(p["id"]) for p in (pool_view or {}).get("pools") or [] if isinstance(p, dict) and p.get("id")}
-        allow_ph = _allow_pool_heads(snap, pool_ids, adm_projs, pool_view)
 
-        out = {k: v for k, v in snap.items() if k not in ("access", "host_notices")}
+        out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
         if av_map:
             out["avatars"] = av_map
         if my_colab is not None:
             out["my_colab"] = my_colab
-        out["hosts"] = [_clean_host(h, adm_projs, allow_ph, admin=True) for h in snap.get("hosts") or []
+        out["hosts"] = [_clean_host(h, adm_projs, admin=True) for h in snap.get("hosts") or []
                         if isinstance(h, dict) and str(h.get("id")) not in hidden]
         if isinstance(snap.get("projects"), list):
             out["projects"] = [_clean_proj_compute(p, hidden=hidden) for p in snap["projects"]
@@ -2152,8 +2134,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
                     hidden_msgs.add(f"{hlbl} 的 {w['name']} {w.get('why') or ''}")
         if isinstance(snap.get("notices"), list):
             out["notices"] = [m for m in snap["notices"] if m not in hidden_msgs]
-        if isinstance(snap.get("notice_groups"), dict):
-            out["notice_groups"] = {k: [m for m in (v or []) if m not in hidden_msgs] for k, v in snap["notice_groups"].items()}
+        out.pop("notice_groups", None)
         out.pop("host_notices", None)
         out.pop("host_active_projects", None)
         out.pop("user_notices", None)
@@ -2170,12 +2151,11 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
         pool_view = PO.summary(snap.get("pool"), who, acc)
     except ConfigError:
         my_pool_ids, my_pools, pool_view = set(), [], None
-    allow_ph = _allow_pool_heads(snap, my_pool_ids, acc.projects, pool_view)
     out = {k: snap[k] for k in VIEW_KEYS if k in snap}
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
-    out["hosts"] = [_clean_host(h, acc.projects, allow_ph) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
+    out["hosts"] = [_clean_host(h, acc.projects) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["rebalance"] = {k: v for k, v in (snap.get("rebalance") or {}).items() if k in acc.projects}

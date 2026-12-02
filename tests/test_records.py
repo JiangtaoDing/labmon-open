@@ -1,4 +1,5 @@
 """records.py 缓存与单遍项目事件分桶、collect._downsample_history() 保真降采样测试（#504）。"""
+from collections import Counter
 import json
 import os
 import sys
@@ -16,6 +17,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from labmon import collect as C  # noqa: E402
+from labmon import config as CF  # noqa: E402
+from labmon import projects as PJ  # noqa: E402
 from labmon import records as RC  # noqa: E402
 from labmon import serve as S  # noqa: E402
 from labmon import state as ST  # noqa: E402
@@ -30,8 +33,8 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self._old_state = os.environ.get("LABMON_STATE")
         os.environ["LABMON_STATE"] = self.tmp.name
-        with RC._ROWS_CACHE_LOCK:
-            RC._ROWS_CACHE.clear()
+        with ST._ROWS_CACHE_LOCK:
+            ST._ROWS_CACHE.clear()
             RC._EVENTS_TRIAGE_CACHE.clear()
 
     def tearDown(self):
@@ -54,7 +57,7 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         ])
         _write_jsonl(hl_file, [{"t": t0 + 3, "kind": "start", "project": "p1", "msg": "开始"}])
 
-        with mock.patch.object(RC, "_read_jsonl_from", wraps=RC._read_jsonl_from) as spy:
+        with mock.patch.object(ST, "_read_jsonl_from", wraps=ST._read_jsonl_from) as spy:
             r1 = RC.records()
             self.assertEqual(spy.call_count, 2)  # events.jsonl + hostlog/h1.jsonl
             self.assertTrue(all((c.args[1] if len(c.args) > 1 else c.kwargs.get("offset", 0)) == 0 for c in spy.call_args_list))
@@ -115,9 +118,9 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         init_size = ev_file.stat().st_size
 
         # 首次冷读：全量读取
-        rows1 = RC._cached_rows(ev_file)
+        rows1 = ST.cached_rows(ev_file)
         self.assertEqual(len(rows1), 2)
-        self.assertEqual(RC._ROWS_CACHE[str(ev_file)][1], init_size)
+        self.assertEqual(ST._ROWS_CACHE[str(ev_file)][1], init_size)
 
         # 1. 同 inode 尾部追加：验证确实从 init_size 起 seek，返回块长度仅等于新增字节
         line3 = json.dumps({"t": t0 + 2, "kind": "config", "host": "h1", "msg": "改配置"}, ensure_ascii=False) + "\n"
@@ -126,15 +129,15 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
             f.write(line3_b)
 
         seen_chunks: list[tuple[int, int]] = []
-        orig_read = RC._read_jsonl_from
+        orig_read = ST._read_jsonl_from
 
         def spy_read(path, offset=0, expect_ino=None):
             sig, chunk, stable = orig_read(path, offset, expect_ino)
             seen_chunks.append((offset, len(chunk) if chunk is not None else -1))
             return sig, chunk, stable
 
-        with mock.patch.object(RC, "_read_jsonl_from", side_effect=spy_read):
-            rows2 = RC._cached_rows(ev_file)
+        with mock.patch.object(ST, "_read_jsonl_from", side_effect=spy_read):
+            rows2 = ST.cached_rows(ev_file)
         self.assertEqual(len(rows2), 3)
         self.assertEqual(rows2[-1]["msg"], "改配置")
         self.assertEqual(seen_chunks, [(init_size, len(line3_b))])
@@ -146,30 +149,30 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         half1, half2 = full_line4_b[:18], full_line4_b[18:]
         with open(ev_file, "ab") as f:
             f.write(half1)
-        rows_half = RC._cached_rows(ev_file)
+        rows_half = ST.cached_rows(ev_file)
         self.assertEqual(len(rows_half), 3)
-        self.assertEqual(RC._ROWS_CACHE[str(ev_file)][1], size_before_half)  # offset 未越过半行
+        self.assertEqual(ST._ROWS_CACHE[str(ev_file)][1], size_before_half)  # offset 未越过半行
 
         with open(ev_file, "ab") as f:
             f.write(half2)
-        rows_done = RC._cached_rows(ev_file)
+        rows_done = ST.cached_rows(ev_file)
         self.assertEqual(len(rows_done), 4)
         self.assertEqual(rows_done[-1]["msg"], "半行测试")
-        self.assertEqual(RC._ROWS_CACHE[str(ev_file)][1], size_before_half + len(full_line4_b))
+        self.assertEqual(ST._ROWS_CACHE[str(ev_file)][1], size_before_half + len(full_line4_b))
 
         # 2b. 末尾无 \n 但本身是合法 JSON：当轮可读到，补写 \n + 下一行后不重复不丢失
         size_before_nonl = ev_file.stat().st_size
         line5_no_nl = json.dumps({"t": t0 + 4, "kind": "lease", "host": "h3", "msg": "无换行合法行"}, ensure_ascii=False).encode("utf-8")
         with open(ev_file, "ab") as f:
             f.write(line5_no_nl)
-        rows_nonl = RC._cached_rows(ev_file)
+        rows_nonl = ST.cached_rows(ev_file)
         self.assertEqual(len(rows_nonl), 5)
         self.assertEqual(rows_nonl[-1]["msg"], "无换行合法行")
-        self.assertEqual(RC._ROWS_CACHE[str(ev_file)][1], size_before_nonl)
+        self.assertEqual(ST._ROWS_CACHE[str(ev_file)][1], size_before_nonl)
         line6 = (json.dumps({"t": t0 + 5, "kind": "lease", "host": "h4", "msg": "紧接下一行"}, ensure_ascii=False) + "\n").encode("utf-8")
         with open(ev_file, "ab") as f:
             f.write(b"\n" + line6)
-        rows_after_nonl = RC._cached_rows(ev_file)
+        rows_after_nonl = ST.cached_rows(ev_file)
         self.assertEqual([r["msg"] for r in rows_after_nonl[-2:]], ["无换行合法行", "紧接下一行"])
         self.assertEqual(len(rows_after_nonl), 6)
 
@@ -221,7 +224,7 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         ev_file.parent.mkdir(parents=True, exist_ok=True)
         ev_file.write_bytes(line1)
 
-        orig_read = RC._read_jsonl_from
+        orig_read = ST._read_jsonl_from
         injected = {"done": False}
 
         def racy_read(path, offset=0, expect_ino=None):
@@ -234,7 +237,7 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
                 return sig_new, line1, False
             return orig_read(path, offset, expect_ino)
 
-        with mock.patch.object(RC, "_read_jsonl_from", side_effect=racy_read):
+        with mock.patch.object(ST, "_read_jsonl_from", side_effect=racy_read):
             ev_racy = RC._cached_events()
             self.assertEqual([e["msg"] for e in ev_racy], ["第一条"])
             self.assertNotIn(str(ev_file), RC._EVENTS_TRIAGE_CACHE)
@@ -307,13 +310,13 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
 
         # 验证单遍分桶不触碰无关主机 hostlog/unrelated.jsonl
         read_paths: list[str] = []
-        orig_read = RC._read_jsonl_from
+        orig_read = ST._read_jsonl_from
 
         def tracking_read(p, offset=0, expect_ino=None):
             read_paths.append(Path(p).name)
             return orig_read(p, offset, expect_ino)
 
-        with mock.patch.object(RC, "_read_jsonl_from", side_effect=tracking_read):
+        with mock.patch.object(ST, "_read_jsonl_from", side_effect=tracking_read):
             got = RC.project_host_events("p1", hosts, since)
 
         self.assertEqual(read_paths, ["events.jsonl", "h1.jsonl", "h2.jsonl"])
@@ -462,6 +465,111 @@ class HistoryDownsampleTest(unittest.TestCase):
             self.assertEqual(snap.get("history_step"), 240)
             self.assertLess(len(snap["history"]), 100)
             self.assertEqual(snap["history"][-1]["t"], t_now)
+
+
+class SinglePassRecordsAndLayerCachesTest(unittest.TestCase):
+    """#518：单遍 records(out_cats=...) 等价性、top-K 排序稳定性与 state/config/projects 热文件缓存回归。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_state = os.environ.get("LABMON_STATE")
+        self._old_hosts = os.environ.get("LABMON_HOSTS")
+        os.environ["LABMON_STATE"] = self.tmp.name
+        os.environ["LABMON_HOSTS"] = str(Path(self.tmp.name) / "hosts.toml")
+        with ST._ROWS_CACHE_LOCK:
+            ST._ROWS_CACHE.clear()
+            RC._EVENTS_TRIAGE_CACHE.clear()
+
+    def tearDown(self):
+        if self._old_state is None:
+            os.environ.pop("LABMON_STATE", None)
+        else:
+            os.environ["LABMON_STATE"] = self._old_state
+        if self._old_hosts is None:
+            os.environ.pop("LABMON_HOSTS", None)
+        else:
+            os.environ["LABMON_HOSTS"] = self._old_hosts
+        self.tmp.cleanup()
+
+    def test_records_single_pass_out_cats_and_topk_stability(self):
+        t0 = 1700010000
+        _write_jsonl(ST.state_dir() / "events.jsonl", [
+            {"t": t0 + 1, "kind": "lease", "host": "h1", "msg": "租期1"},
+            {"t": t0 + 5, "kind": "report", "report_id": "R-1", "reporter": "amy", "msg": "报告1"},
+            {"t": t0 + 5, "kind": "config", "host": "h1", "msg": "配置同秒A"},
+            {"t": t0 + 5, "kind": "config", "host": "h1", "msg": "配置同秒B"},
+            {"t": t0 + 9, "kind": "host_down", "host": "h2", "msg": "掉线"},
+        ])
+        _write_jsonl(ST.state_dir() / "hostlog" / "h1.jsonl", [
+            {"t": t0 + 2, "kind": "start", "project": "p1", "msg": "启动1"},
+            {"t": t0 + 5, "kind": "done", "project": "p1", "msg": "完成同秒"},
+            {"t": t0 + 8, "kind": "failed", "project": "p1", "msg": "失败"},
+        ])
+        # 1) out_cats 与独立全量扫描等价（含 cat="report" + before + limit 组合）
+        cats = Counter()
+        rows = RC.records(cat="report", before=t0 + 8, limit=5, out_cats=cats)
+        ref_rows = RC.records(cat="report", before=t0 + 8, limit=5)
+        ref_cats = Counter(RC.cat_of(e.get("kind")) for e in RC.records())
+        self.assertEqual(rows, ref_rows)
+        self.assertEqual(cats, ref_cats)
+        self.assertEqual(cats["queue"], 3)  # cat="report" 时仍扫描 hostlog 以准确统计 out_cats
+
+        # 2) top-K 最小堆严格保持同秒稳定顺序（与全量切片逐条一致）
+        full = RC.records()
+        for lim in (1, 2, 3, 4, 5, 6, 8):
+            self.assertEqual(RC.records(limit=lim), full[:lim], f"limit={lim}")
+
+    def test_snapshot_toml_projects_file_sig_cache_and_isolation(self):
+        # 1) state.snapshot() 缓存命中、防顶层污染、写盘失效与切 LABMON_STATE 隔离
+        snap_path = ST.state_dir() / "snapshot.json"
+        ST.save_json(snap_path, {"generated": 100, "hosts": []})
+        self.assertNotIn(": ", snap_path.read_text(encoding="utf-8"))  # 紧凑 JSON
+        with mock.patch.object(ST, "load_json", wraps=ST.load_json) as spy_load:
+            s1 = ST.snapshot()
+            s2 = ST.snapshot()
+            self.assertEqual(spy_load.call_count, 1)
+            s1["archived"] = [{"id": "polluted"}]
+            self.assertNotIn("archived", ST.snapshot())
+            ST.save_json(snap_path, {"generated": 200, "hosts": []})
+            self.assertEqual(ST.snapshot()["generated"], 200)
+            self.assertEqual(spy_load.call_count, 2)
+
+        # 2) config._read_toml() 与 pools() 缓存命中、深克隆防污染与更新失效
+        hf = Path(os.environ["LABMON_HOSTS"])
+        ST.write_atomic(hf, '[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\n'
+                            '[pools.p1]\nhosts = ["h1"]\nmembers = ["alice"]\n')
+        d1 = CF._read_toml(hf)
+        d1["hosts"].append({"id": "evil"})
+        d2 = CF._read_toml(hf)
+        self.assertEqual([h["id"] for h in d2["hosts"]], ["h1"])
+        p1 = CF.pools()
+        p1["p1"]["members"].append("mallory")
+        self.assertEqual(CF.pools()["p1"]["members"], ["alice"])
+        ST.write_atomic(hf, '[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\n'
+                            '[pools.p1]\nhosts = ["h1"]\nmembers = ["alice", "bob"]\n')
+        self.assertEqual(CF.pools()["p1"]["members"], ["alice", "bob"])
+
+        # 3) projects.registered() / meta() / archived() / archived_rows() 缓存命中、防污染与动态变更失效
+        pdir = PJ.root() / "proj-a"
+        ST.write_atomic(pdir / "monitor.toml", 'id = "proj-a"\n')
+        ST.save_json(pdir / "meta.json", {"since": 100, "owner": "alice", "compute": ["h1"]})
+        self.assertEqual(PJ.registered(), ["proj-a"])
+        m1 = PJ.meta("proj-a")
+        m1["compute"].append("evil")
+        self.assertEqual(PJ.meta("proj-a")["compute"], ["h1"])
+        # 新增项目与改 meta.json 均立即反映
+        pdir2 = PJ.root() / "proj-b"
+        ST.write_atomic(pdir2 / "monitor.toml", 'id = "proj-b"\n')
+        ST.save_json(pdir2 / "meta.json", {"since": 50, "owner": "bob"})
+        self.assertEqual(PJ.registered(), ["proj-b", "proj-a"])
+        # archived() 与 archived_rows() 防原地修改
+        ST.save_json(PJ._file(), {"archived": {"proj-a": {"id": "proj-a", "t": 100}}})
+        a1 = PJ.archived()
+        a1["injected"] = {"id": "injected", "t": 999}
+        self.assertNotIn("injected", PJ.archived())
+        rows = PJ.archived_rows()
+        rows[0]["id"] = "mutated"
+        self.assertEqual(PJ.archived_rows()[0]["id"], "proj-a")
 
 
 if __name__ == "__main__":
