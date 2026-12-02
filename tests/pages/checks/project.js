@@ -38,7 +38,7 @@ module.exports = function register(ctx) {
     const h = app(P), i0 = h.lastIndexOf('<div class="kpi"', h.indexOf("GPU 利用率 · ")), kpi = h.slice(i0, h.indexOf('<div class="kpi"', i0 + 1));
     has(kpi, "GPU 利用率 · 4 卡 · 整机"); has(kpi, '62<small>% 近 1 小时 平均');                 // (72.3 + 4.2 + 90 + 80) / 4：srv-b 没有 busy，按探针此刻值逐卡补进平均（#54 审查）
     has(kpi, 'class="ch-band"', "≥ 4 卡应画包络带");
-    has(kpi, "最高 借 OWNER 90% · 最低 srv-a·1 4%"); has(kpi, "本项目近 24 小时 63%");
+    has(kpi, "高 借 OWNER 90% · 低 srv-a·1 4%"); has(kpi, "本项目近 24 小时 63%");
     const tt = tips(kpi); has(tt, "近 1 小时平均 62%"); has(tt, "其中 1 张卡没有 worker 数据"); has(tt, "只有保活（顶到 99%）"); has(tt, "保活按 0 算"); has(tt, "14.5 卡·时，平均把所用的卡用到 63%");
     has(tt, "GPU0"); has(tt, "利用率 72%"); has(tt, "利用率 4%"); has(tt, "利用率 90%"); has(tt, "利用率 80%");
     // ≤ 3 卡保持逐卡展示
@@ -140,7 +140,7 @@ module.exports = function register(ctx) {
     N.jobs.push({id: "done_j1", est_min: 10, status: "done", start_ts: NOW - 2 * H, end_ts: NOW - 1.5 * H, lane: "done/jobs/d.txt", hold: false, group: "alpha_", dur_min: 10, actual_min: 30},
       {id: "done_j2", est_min: 10, status: "done", start_ts: NOW - 1.5 * H, end_ts: NOW - H, lane: "done/jobs/d.txt", hold: false, group: "alpha_", dur_min: 10, actual_min: 30});
     const A = pjCtx(N, EVN);
-    run(A, 'LS.get = (k, d) => k === "filter" ? "all" : d; render()');
+    run(A, 'LS.set("filter", "all"); render()');
     const h = app(A);
     has(h, "· 1 已跑完", "KPI 标出已跑完车道数");
     has(h, 'class="dlane-more"', "任务明细折起已跑完车道");
@@ -149,11 +149,12 @@ module.exports = function register(ctx) {
     const tl1 = el(A, "tlbox").innerHTML;
     ok(!tl1.includes("done_j1"), "有未完成车道时时间线默认折起 done_lane");
     has(tl1, "另有 1 条已跑完的车道，显示", "时间线展开提示");
-    run(A, 'LS.get = (k, d) => k === "tlall" ? true : d; drawTimeline()');
+    run(A, 'LS.set("tlall", true); drawTimeline()');
     const tl2 = el(A, "tlbox").innerHTML;
     has(tl2, "done_j1", "点展开后显示已跑完车道");
     has(tl2, "收起已跑完与这段时间没有任务的车道", "展开后收起文案");
     // 第四轮主审意见 #2：点击时间线里的已跑完任务条时，必须同时展开外层 details.dlane-more，不能让目标行仍藏在折叠里
+    run(A, 'LS.set("filter", "open"); render()');
     const jrect = {dataset: {id: "done_j1"}, matches: s => s.includes("rect.j"), closest(s) { return s.includes("rect.j") ? this : null; }};
     fire(A, "click", jrect);
     has(app(A), '<details class="dlane-more" open', "点击已跑完任务条应展开外层 dlane-more");
@@ -761,11 +762,11 @@ module.exports = function register(ctx) {
     // 1. 顶栏按池聚合：pool-alpha 有 7 台正常在线（node-1..6 + node-8，node-7 因 throttle_alert 前置），离线/借用/限流告警前置单列
     const top = h.split('<div class="kpis">')[0];
     has(top, 'class="badge b-pool"', "聚合摘要应复用 poolBadge 紧凑角标");
-    has(top, "pool-alpha（7 台在线）", "同池 > 4 台正常在线应按池聚合");
+    has(top, "pool-alpha · 7台", "同池 >= 2 台正常在线应按池聚合为紧凑药丸");
     has(tips(top), "共有算力池：pool-alpha（7 台在线）", "聚合悬停含池摘要");
     has(tips(top), "node-1：在线", "聚合悬停含完整主机清单");
     has(tips(top), "node-6：在线", "聚合悬停含完整主机清单");
-    const idxOff = top.indexOf("node-off"), idxBrw = top.indexOf("node-brw"), idxThr = top.indexOf("node-7"), idxAgg = top.indexOf("pool-alpha（7 台在线）");
+    const idxOff = top.indexOf("node-off"), idxBrw = top.indexOf("借 PEER"), idxThr = top.indexOf("node-7"), idxAgg = top.indexOf("pool-alpha · 7台");
     ok(idxOff > 0 && idxBrw > 0 && idxThr > 0 && idxAgg > 0, "离线、借用、限流告警与聚合胶囊都应出现");
     ok(idxOff < idxAgg && idxBrw < idxAgg && idxThr < idxAgg, "离线、借用与限流告警主机应排在聚合胶囊之前");
 
@@ -779,7 +780,7 @@ module.exports = function register(ctx) {
 
     // GPU 卡：包络带 + 极值摘要 + 24h 本项目利用率保底
     has(gpuCard, 'class="ch-band"', "GPU 卡 16 卡应画包络带");
-    has(gpuCard, "最高 node-8·0 74% · 最低 node-1·0 18%", "GPU 卡应给最高/最低极值摘要");
+    has(gpuCard, "高 node-8·0 74% · 低 node-1·0 18%", "GPU 卡应给精简极值摘要");
     has(gpuCard, "本项目近 24 小时 71%", "GPU 卡必须保底保留本项目近 24 小时利用率");
     has(tips(gpuCard), "… 另 4 卡，其余见下方资源区", "GPU 卡悬停超 12 卡应截断");
 
@@ -790,11 +791,12 @@ module.exports = function register(ctx) {
     has(hIdle, "本项目没有任务在跑：是别的项目或进程在用", "多机摘要模式下必须保底保留非本项目在跑提示");
     has(hIdle, "本项目近 24 小时 71%", "多机摘要模式下非本项目在跑与 24h 利用率共存于 2 行内");
 
-    // 显存卡：16 卡（> 8 卡）用总进度条 .meter 而非 .segs，且展示分桶摘要与最紧/最多余量
-    ok(!memCard.includes('class="segs"') && memCard.includes('class="meter"'), "> 8 卡显存卡应切换总进度条而非逐卡分段条");
-    has(memCard, "满载(>90%) 3", "显存卡应统计满载(>90%)卡数");
-    has(memCard, "在用 6 · 空闲 7", "显存卡应统计在用与空闲卡数");
-    has(memCard, "最紧 ", "显存卡应显示余量最紧");
+    // 显存卡：16 卡（> 4 卡）用总进度条 .meter 而非 .segs，且展示紧凑分桶摘要与紧/宽余量
+    ok(!memCard.includes('class="segs"') && memCard.includes('class="meter"'), "> 4 卡显存卡应切换总进度条而非逐卡分段条");
+    has(memCard, "满 3", "显存卡应统计满载(>90%)卡数");
+    has(memCard, "用 6 · 闲 7", "显存卡应统计在用与空闲卡数");
+    has(memCard, "紧 ", "显存卡应显示余量最紧");
+    has(tips(memCard), "满载(&gt;90%) 3 · 在用 6 · 空闲 7", "显存卡悬停应写明分桶完整口径");
     has(tips(memCard), "… 另 4 卡，其余见下方资源区", "显存卡悬停超 12 卡应截断");
     has(tips(memCard), "… 另 4 个进程，其余见下方资源区", "显存卡进程列表超 12 个应截断");
 
@@ -804,7 +806,7 @@ module.exports = function register(ctx) {
     has(cpuCard, 'stroke="var(--warn)"', "CPU 高占用主机应叠画橙色异常线");
     has(cpuCard, "1 台限流（node-7）", "限流主机必须前置显示");
     has(cpuCard, "1 台高占用（node-8）", "高占用主机必须前置显示");
-    has(cpuCard, "最高 node-7 95% · 最低 借 PEER 12%", "CPU 卡第二行应给极值摘要");
+    has(cpuCard, "高 node-7 95% · 低 借 PEER 12%", "CPU 卡第二行应给精简极值摘要");
 
     // 3. chartHover 悬停收敛：16 卡超 12 行截断 + 平均/最小/最大摘要行
     const svgId = /svg class="ch" id="(ch\d+)"/.exec(gpuCard)[1];
@@ -864,7 +866,7 @@ module.exports = function register(ctx) {
     clean(top, "范围外顶栏"); clean(rc, "范围外资源卡");
     has(top, '<span class="badge b-warn"', "顶栏范围外活跃主机应有警告徽章");
     has(top, ">范围外</span>", "顶栏范围外活跃主机应标「范围外」");
-    has(top, "A6000 共有池（5 台在线）", "正常池主机 > 4 台照常聚合，范围外主机不计入正常池聚合");
+    has(top, "A6000 共有池 · 5台", "正常池主机 >= 2 台照常聚合，范围外主机不计入正常池聚合");
     ok(!top.includes("已还 1 台"), "顶栏不再展示旧的「已还 N 台」僵尸尾巴");
     has(rc, "srv-oos（范围外）", "资源卡展示范围外活跃主机");
     has(rc, ">范围外</span>", "资源卡范围外活跃主机同样复用「范围外」徽章");
@@ -906,5 +908,119 @@ module.exports = function register(ctx) {
     has(tipStr, "他人占用", "项目页 othersRow 提示应含他人占用");
     ok(!tipStr.includes("null ·") && !tipStr.includes("null [CPU]") && !tipStr.includes("null 他人占用") && !tipStr.includes("情况：null"), "项目页脱敏 othersRow 提示不得拼出 null：" + tipStr);
     ok(!tl.includes("null ·") && !tl.includes("null [CPU]") && !tl.includes("null 他人占用"), "项目页脱敏 othersRow 标签不得拼出 null");
+  });
+  t("project", "项目页多机顶栏同池 >= 2 折叠、单机短名与 KPI 显存 > 4 卡摘要（#473）", () => {
+    const mkG = (i, used, tot = 49152) => ({index: i, name: "SimGPU-48G", util: 20 + i * 10, mem_used: used, mem_total: tot, temp: 55, power: 180, power_limit: 300});
+    const hosts = [
+      {id: "win-34", label: "34（RTX 3090 原生 Win）", ok: true, gpus: [mkG(0, 45000)], busy: [{i: 0, now: 61, m10: 61, h1: 61, cov: 3600}], cpu: {used: 4, quota: 16, pct: 25}, mounts: []},
+      {id: "pool-1", label: "pool-1（A100 节点）", ok: true, pool_label: "共有池A", gpus: [mkG(0, 20000), mkG(1, 2000)], busy: [{i: 0, now: 40, m10: 40, h1: 40, cov: 3600}, {i: 1, now: 10, m10: 10, h1: 10, cov: 3600}], cpu: {used: 6, quota: 16, pct: 38}, mounts: []},
+      {id: "pool-2", label: "pool-2（A100 节点）", ok: true, pool_label: "共有池A", gpus: [mkG(0, 20000), mkG(1, 1000)], busy: [{i: 0, now: 30, m10: 30, h1: 30, cov: 3600}, {i: 1, now: 0, m10: 0, h1: 0, cov: 3600}], cpu: {used: 5, quota: 16, pct: 31}, mounts: []},
+      {id: "pool-3", label: "pool-3（A100 节点）", ok: false, error: "SSH 断线", pool_label: "共有池A", gpus: [], mounts: []},
+      {id: "brw-1", label: "brw-1（借自 PEER）", ok: true, borrow: {holder: "PEER", until: NOW + 3600}, pool_label: "共有池A", gpus: [], cpu: {used: 1, quota: 8, pct: 12}, mounts: []},
+    ];
+    const S = {
+      id: "proj-473", title: "多机精简测试", generated: NOW, interval: 120, refresh: 60,
+      thresholds: {stale_s: 420}, alerts: [], markers: [], groups: [], hosts,
+      lanes: [{id: "l1", label: "车道 1", host: "win-34", type: "gpu_queue", alive: true, pid: 2345, managed: true, total: 1, done: 0, failed: 0, unfinished: 1}],
+      jobs: [{id: "j1", lane: "l1", status: "running", hold: false, start_ts: NOW - 600, eta_ts: NOW + 1800, est_min: 40, dur_min: 40, elapsed_min: 10, remaining_min: 30, eta_source: "清单估时"}],
+      history: [], attempts: [],
+    };
+    const C = pjCtx(S, {events: {}, occ: {}, colors: {}});
+    const h = app(C); clean(h, "#473 顶栏与 KPI");
+    const top = h.split('<div class="kpis">')[0];
+    // 1. 同池仅 2 台正常在线即折叠为紧凑药丸；离线与借用仍前置单列
+    has(top, 'data-pool-jump="共有池A"', "同池 2 台正常在线即应折叠为可点击药丸");
+    has(top, "共有池A · 2台", "折叠药丸文案应为紧凑格式");
+    has(tips(top), "共有算力池：共有池A（2 台在线）", "折叠药丸悬停应含逐台在线摘要");
+    has(tips(top), "pool-1（A100 节点）：在线", "折叠药丸悬停应含完整主机名");
+    ok(!top.includes("pool-1（A100 节点）</span>"), "折叠后的同池正常主机不应再单列在顶栏");
+    ok(top.indexOf("pool-3") < top.indexOf("共有池A · 2台") && top.indexOf("借 PEER") < top.indexOf("共有池A · 2台"), "离线与借用主机应前置在折叠药丸之前，且借用主机顶栏统一用 hostShort 的「借 PEER」");
+    has(tips(top), "brw-1（借自 PEER）", "借用主机完整 h.label 仍保留在悬停 tip 中");
+    // 2. 顶栏单机用短名去掉括号备注，完整 h.label 放 tip，资源卡仍显示完整 h.label
+    has(top, "> 34</span>", "顶栏单机应去掉括号内长备注");
+    ok(!top.includes("RTX 3090 原生 Win</span>"), "顶栏正文不应出现括号备注");
+    has(tips(top), "34（RTX 3090 原生 Win）", "完整 h.label 应保留在顶栏悬停 tip 中");
+    has(h.split('id="res-sec"')[1], "34（RTX 3090 原生 Win）", "下方资源区仍保留完整主机名");
+    // 3. 点击聚合药丸自动展开 details.res 并定位
+    let scrolled = false;
+    run(C, 'document.querySelector = s => s === "details.res" ? {open: false} : null; document.querySelectorAll = () => [{dataset: {pool: "共有池A"}, scrollIntoView() { globalThis._sc473 = true; }}];');
+    const jumpBtn = {dataset: {poolJump: "共有池A"}, matches: s => s.includes("[data-pool-jump]"), closest(s) { return s.includes("[data-pool-jump]") ? this : null; }};
+    fire(C, "click", jumpBtn);
+    ok(run(C, 'SS.get("resOpen", false) === true && globalThis._sc473 === true'), "点击聚合药丸应展开资源区并滚动定位");
+    // 4. 5 卡（> 4 卡）显存 KPI 切换为总进度条 + 紧凑分桶摘要 + 紧/宽极值
+    const kpiHtml = h.slice(h.indexOf('<div class="kpis">'), h.indexOf('<details class="res"'));
+    const memCard = kpiHtml.split('<div class="kpi"').slice(1).map(s => '<div class="kpi"' + s).find(c => c.includes("显存 · 5 卡"));
+    ok(memCard && !memCard.includes('class="segs"') && memCard.includes('class="meter"'), "5 卡（> 4 卡）显存卡应切换为总进度条");
+    has(memCard, "满 1", "5 卡显存卡应展示紧凑分桶摘要");
+    has(memCard, "用 2 · 闲 2", "5 卡显存卡应展示在用与空闲数");
+    has(memCard, "紧 win-34 4G · 宽 pool-2·1 47G", "显存极值副标题应精简为「紧/宽」");
+    const gpuCard = kpiHtml.split('<div class="kpi"').slice(1).map(s => '<div class="kpi"' + s).find(c => c.includes("GPU 利用率 · 5 卡"));
+    has(gpuCard, "高 win-34 61% · 低 pool-2·1 0%", "GPU 极值副标题应精简为「高/低」");
+  });
+  t("project", "项目页任务明细优化（#473）：空车道隐藏、状态计数与关键词搜索、排障信息、分批展开/收起", () => {
+    const lanes = [
+      {id: "lane-a", label: "车道 A", host: "srv-a", type: "gpu_queue", alive: true, pid: 1234, managed: true, total: 68, done: 64, failed: 2, unfinished: 4},
+      {id: "lane-b", label: "车道 B", host: "srv-a", type: "gpu_queue", alive: false, managed: true, total: 2, done: 2, failed: 0, unfinished: 0},
+    ];
+    const jobs = [
+      {id: "train_run_1", lane: "lane-a", group: "g1", status: "running", progress: [120, 500], start_ts: NOW - 600, eta_ts: NOW + 1800, est_min: 40, dur_min: 40, elapsed_min: 10, remaining_min: 30, eta_source: "清单估时", artifact_dir: "out/run1", last_line: "step 120 loss=0.31"},
+      {id: "train_fail_reason", lane: "lane-a", group: "g1", status: "failed", end_ts: NOW - 300, est_min: 20, dur_min: 20, fail_reason: "CUDA OOM at batch 8", last_line: "RuntimeError: out of memory"},
+      {id: "train_fail_rc", lane: "lane-a", group: "g1", status: "failed", end_ts: NOW - 200, est_min: 20, dur_min: 20, rc: 137, last_line: "Killed"},
+      {id: "train_wait_dep", lane: "lane-a", group: "g1", status: "queued", plan_start_ts: NOW + 1800, eta_ts: NOW + 3600, est_min: 30, dur_min: 30, after: [["proj-det", "train_run_1"], ["other-p", "prep_data"]]},
+      ...Array.from({length: 64}, (_, i) => ({id: `hist_done_${String(i + 1).padStart(2, "0")}`, lane: "lane-a", group: "g1", status: "done", start_ts: NOW - (i + 2) * 600, end_ts: NOW - (i + 1) * 600, est_min: 10, dur_min: 10, actual_min: 10, artifact_dir: i === 55 ? "out/needle_dir" : ""})),
+      {id: "b_done_1", lane: "lane-b", group: "g1", status: "done", start_ts: NOW - 3600, end_ts: NOW - 3000, est_min: 10, dur_min: 10, actual_min: 10},
+      {id: "b_done_2", lane: "lane-b", group: "g1", status: "done", start_ts: NOW - 3000, end_ts: NOW - 2400, est_min: 10, dur_min: 10, actual_min: 10},
+    ];
+    const S = {
+      id: "proj-det", title: "任务明细测试", generated: NOW, interval: 120, refresh: 60,
+      thresholds: {stale_s: 420}, alerts: [], markers: [],
+      groups: [{id: "g1", label: "主实验", color: "#2f6fdd", status: "运行中", total: 70, done: 66, running: 1, queued: 1, failed: 2, ratios: []}],
+      hosts: [PJ.hosts[0]], lanes, jobs, history: [], attempts: [],
+    };
+    const C = pjCtx(S, {events: {}, occ: {}, colors: {}});
+    const h0 = app(C); clean(h0, "任务明细默认未完成视图");
+    // 1. 状态按钮补计数 + 隐藏 0 匹配车道（lane-b 全是 done，在 open 视图下应隐藏）
+    has(h0, 'data-f="open" class="on">未完成 (4)<', "未完成按钮应带计数");
+    has(h0, 'data-f="all" class="">全部 (70)<', "全部按钮应带计数");
+    has(h0, 'data-f="failed" class="">失败 (2)<', "失败按钮应带计数");
+    has(h0, 'data-lane="lane-a"', "有匹配任务的车道应渲染");
+    ok(!h0.includes('data-lane="lane-b"'), "0 匹配车道应被隐藏，不空表刷屏");
+    has(h0, "另有 1 条车道无匹配", "应展示隐藏车道数提示");
+    // 2. 现有列内补齐排障信息：progress、fail_reason、退出码、after 依赖
+    has(h0, "120/500", "运行中有 progress 应在状态旁展示 step/total");
+    has(h0, "CUDA OOM at batch 8", "失败行应优先展示 fail_reason");
+    has(h0, "退出码 137 · Killed", "无 fail_reason 的失败行应展示退出码");
+    has(h0, "等 train_run_1、other-p 的 prep_data", "排队带 after 依赖的行应展示「等 <依赖>」");
+    // 3. 关键词搜索（按产物目录匹配）+ 局部刷新 + 0 匹配统一空态
+    run(C, 'SS.set("jq", "needle_dir"); LS.set("filter", "all"); render()');
+    const hSearch = app(C);
+    has(hSearch, 'data-f="all" class="on">全部 (1)<', "关键词搜索应同步更新状态按钮计数");
+    has(hSearch, 'id="job-hist_done_56"', "关键词搜索应匹配产物目录");
+    ok(!hSearch.includes('id="job-train_run_1"'), "不匹配关键词的任务应被过滤");
+    run(C, 'SS.set("jq", "no_such_keyword_xyz"); render()');
+    const hEmpty = app(C);
+    has(hEmpty, "没有符合条件的任务（可切换状态或清空搜索）", "全无匹配时应展示统一空态");
+    ok(!hEmpty.includes("另有 "), "全无匹配时不应再拼隐藏车道尾巴");
+    // 搜索框聚焦时受 editing("app") 保护，15 秒轮询 redraw() 暂缓重绘
+    run(C, 'document.activeElement = {tagName: "INPUT", type: "search", closest(s) { return s.includes("input") ? this : null; }}; PENDING = false; redraw();');
+    ok(run(C, 'PENDING === true'), "搜索框聚焦时 redraw 应被 editing 拦住并记 PENDING");
+    run(C, 'document.activeElement = null;');
+    // 4. 分批展开（默认 12，每次 +50）与收起
+    run(C, 'SS.set("jq", ""); LS.set("filter", "all"); render()');
+    const hAll1 = app(C);
+    has(hAll1, 'data-more="lane-a">再显示 50 个（剩余 56）<', "默认 12 条，68 条任务应提示再显示 50 个（剩余 56）");
+    ok(!hAll1.includes('data-less="lane-a"'), "未展开时不应显示收起按钮");
+    const moreBtn = {dataset: {more: "lane-a"}, matches: s => s.includes("[data-more]"), closest(s) { return s.includes("[data-more]") ? this : null; }};
+    fire(C, "click", moreBtn);
+    const hAll2 = app(C);
+    has(hAll2, 'data-more="lane-a">再显示 6 个（剩余 6）<', "点击一次 +50 后应显示 62 条，剩余 6 条");
+    has(hAll2, 'data-less="lane-a">收起<', "展开后应提供收起按钮");
+    fire(C, "click", moreBtn);
+    const hAll3 = app(C);
+    ok(!hAll3.includes('data-more="lane-a"'), "全部展开后不再显示再显示按钮");
+    has(hAll3, 'data-less="lane-a">收起<', "全部展开后仍保留收起按钮");
+    const lessBtn = {dataset: {less: "lane-a"}, matches: s => s.includes("[data-less]"), closest(s) { return s.includes("[data-less]") ? this : null; }};
+    fire(C, "click", lessBtn);
+    has(app(C), 'data-more="lane-a">再显示 50 个（剩余 56）<', "点击收起后应还原为默认 12 条");
   });
 };

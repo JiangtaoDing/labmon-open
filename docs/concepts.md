@@ -89,7 +89,7 @@
 | 80 | 平台操作确认的风险分层；会中断什么的那句 | `riskSay`、`riskNeed`、`riskMore`；`busyText`（`renewWarn`、overview_js/fleetops.js） |
 | 81 | 批量续租 | `renewDrawer`（`rpList`、`rpBody`、`DH.renew`、overview_js/fleetops.js） |
 | 82 | 弹窗里选一个将来的时刻 | `whenPick`（缺省 `whenInit`、`whenNow`，小签 `whenTap`、`whenAdd`（`WHEN_ADD`）、点前失焦 `whenBlur`，控件改了 `whenInput`、`whenRead`、`whenSync`，说明 `whenSay`，`whenT`、`whenPast`、`whenHalf`，提交前 `whenStop`；epoch 秒换成控件的值 `dtLocal`，overview_js/fleet.js） |
-| 83 | 主机的名字只有三种写法：短名、全名、组内服务器「使用人」 | `hostShort`（common.js）；`h.label` 直接取；`fName`（overview_js/fleet.js） |
+| 83 | 主机的名字只有三种写法：短名、全名、组内服务器「使用人」 | `hostShort`（common.js，支持 `{top: true}` 供项目页顶栏去括号备注）；`h.label` 直接取；`fName`（overview_js/fleet.js） |
 | 84 | 工作台上的项目名与整台主机的操作波及哪些项目 | `projName`、`affects`（`projName` 在 overview_js/home.js、`affects` 在 overview_js/sched.js） |
 | 85 | 项目的车道从哪来；不是 monitor.toml 写明的车道收起；跑空登记自动休眠 | `collect.reg_queues`（`REG_KEEP_S`、`.labmon/reg_lanes.json`、`collect.reg_sig`、`serve.Overview.wake_moved`）、`collect.lanes_cfg`（按 `projects.compute_scope` 唯一收口项目主机列表，`labmon check` 传 `apply_scope=False` 保留待校验主机）、`collect._prune_out_of_scope_hosts`（无活跃任务的范围外僵尸主机及其孤儿车道不进项目快照）；补主机与队列 `config.with_queues`（`load`、`_norm_host`、`_norm_queue`、`scope_hosts`）；收起 `collect._quiet`（`_lane_specs`、`quiet`、`_is_done_lane`、`_sync_returned_done`、`_prune_dead_reg_lanes`）；自动休眠 `worker.pure.IDLE_REG_S`（`Worker.registry`、`Worker.requests`、`Worker._idle_start`、`Worker.pool_todo`、`probe.queue_gpu_queue` 的 `sleeping`/`done_sig` 短路） |
 | 86 | 车道名与车道跑的计划项 | `collect._lane_specs`（`collect._is_done_lane` 不占“车道 N”号）；页面上 `laneName(lane, hosts)`（`laneLabel`、`laneFit`、common.js）、`laneGroups`（page.html），工作台经快照取：worker 状态里的队列（`borrow.late`）按 host、root、queue 找快照车道 `laneOf`（overview_js/home.js） |

@@ -418,10 +418,13 @@ function alertBox(al, open = false) {
       + `${tip("实验会话经 labmon wait 收到、自己处理的事（重跑失败的任务、补依赖、挪清单等），不算告警数")}>给实验会话的提示 ${g.length} 条</summary>`
       + `${g.map(m => `<div style="padding:2px 0 2px 14px">· ${esc(m)}</div>`).join("")}</details>` : "");
 }
-// 主机的名字只有三种写法：短名 hostShort（表格的主机列、小图与时间线的行名、车道名、KPI 的注；直接借来的叫「借 EVA」，其余用 id）；
+// 主机的名字只有三种写法：短名 hostShort（表格的主机列、小图与时间线的行名、车道名、KPI 的注、项目页顶栏（top:true 去 h.label 末尾括号备注）；直接借来的叫「借 EVA」，其余用 id）；
 // 全名 h.label（主机清单里写的，借来的是「节点（借 EVA）」：告警、标题、悬停里的整句话）；组内服务器 fName「使用人（id）」（overview.html）
-// pool：项目快照里的算力池；ephemeral：推模式临时主机（#213、#281）
-const hostShort = h => h.pool ? h.label || "算力池" : h.ephemeral ? `临时 ${h.id}` : h.borrow && !h.borrow.swap ? `借 ${h.borrow.holder}` : h.id;
+// pool：项目快照里的算力池；ephemeral：推模式临时主机（#213、#281）；top:true 供项目页顶栏缩短单机宽度（#473）
+const hostShort = (h, {top = false} = {}) => h.pool ? h.label || "算力池"
+  : h.borrow && !h.borrow.swap ? `借 ${h.borrow.holder}`
+  : h.ephemeral ? (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : `临时 ${h.id}`)
+  : top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : h.id;
 const isColabHost = h => !!(h?.ephemeral && (/^colab/i.test(h.id || "") || /colab/i.test(h.label || "") || h.accel));
 // 临时主机统一终态判定（两页共用，#366）：区分在线 / 已释放（主动结束或 --unassign）/ 意外离线
 function ephemeralState(h) {
