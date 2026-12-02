@@ -54,7 +54,7 @@
 | 45 | 等待放行的请求：字段、清单行 → 任务 → 请求、按名字找清单行与资源提示、`.env` 路径、按主机现状补全 | worker 的 `new_req`；`hints`、`job_of`、`queue_req`；`job_cmd`；`first_rows`；`env_path`；`Worker.prep` |
 | 46 | 并行清单 | worker 的 `list_par`（`PAR_RE`、`list_jobs`、`q["par"]`）、`next_jobs`、`run_key`、车道 key `lane_key`、这条清单在跑的 `Worker.lane`、接管时不撞 key 的 `Worker.free_key`、门槛 `Worker.par_gate`（`place`、`Worker.par_t`、补位 `Worker.par_hi`）；推演 `simulate` 的窗口（`put`、`gpar_until`、`GPAR_TRANSIENT_S`、`card_cap_allowed`、`card_cap`）、`forecast` 的 `par`；`collect.parse_gpu_queue`、`collect._queued_times` 的 `par`；页面上 `parPack`、`laneTail`（page.html），`api.status` 的车道行 |
 | 47 | 挡住一个请求的临时指令；其中持久的 | worker 的 `override_hit`（`lasting=True`） |
-| 48 | 项目暂时没实验 | worker 状态里队列的 `empty`（`requests`、`next_jobs`）；`collect._no_work` 算 `no_work_since` 与那条告警（`NO_WORK_WAKE_S`）；借来的主机 `borrow.check`（`IDLE_S`）；页面上 `NO_WORK`、`noWorkTip`、`noWorkBadge`（common.js） |
+| 48 | 项目暂时没实验 | worker 状态里队列的 `empty`（`requests`、`next_jobs`）；`collect._no_work` 算 `no_work_since` 与那条告警（`NO_WORK_WAKE_S`）；页面上 `NO_WORK`、`noWorkTip`、`noWorkBadge`（common.js） |
 | 49 | 改配置文件 | `config._blocks`、`config._set_keys`、`config._write_checked`（`check`、`config.load(path, text)`）；锁 `config.HOSTS_LOCK`（`hosts.lock`），改配置文件的函数都加 `config._hosts_edit` |
 | 50 | 占位任务的认定 | `worker.pure.is_hold`、`worker.pure.HOLD_RE`（worker 与看板 `config.HOLD_RE`、`collect.is_hold` 共用） |
 | 51 | 登录账号在组内人员表里的名字、主机上的使用人；后台与历史记录按已登记的人员统计 | `users.person_of`、`users.people_of`、开通与补绑定前的核对 `users._check_bind`、开通时可选的人 `users.free_people`、`users.add`、`users.bind_person`、名册删人前 `users.removing_person`；删人时唯一的清理入口 `users.remove`（同步调 `config.set_host_users` 与 `config.remove_pool_member`）；`fleet.host_holder`；旧数据 `fleet.legacy_person`；项目算在谁名下`fleet.project_people`，写进 `sched.json` 的人员键 `fleet.share_key`；登记人员 `fleet.registered_people`、`fleetboot.set_person`，人员卡与账号详情共用 `personCard`、`directoryDrawer`（overview_js/fleetops.js） |
@@ -317,8 +317,8 @@
    实现：worker 的 `list_par`（`PAR_RE`，`list_jobs` 写进 `q["par"]`）、`next_jobs`、`run_key`、车道 key `lane_key`、这条清单在跑的 `Worker.lane`、接管时不撞 key 的 `Worker.free_key`、门槛 `Worker.par_gate`（`place` 调，往上加行的时刻 `Worker.par_t`，跑到过的行数 `Worker.par_hi`：`Worker.par_level`、`Worker.par_note`）；推演 `simulate` 的窗口（`put`）、`forecast` 的 `par`；`collect.parse_gpu_queue`（多个在跑）、`collect._queued_times` 的 `par`；页面上 `parPack`、`laneTail`（page.html），`api.status` 的车道行
 47. **挡住一个请求的临时指令；其中持久的**：挡住一个请求的临时指令（暂停、drain、截止、借来的主机只给谁用与对方超出预留）；其中持久的（不算对方此刻超出预留：推演排除哪些队列、offers 判这台接不接都只看它，此刻才有的原因推演不模拟）
    实现：worker 的 `override_hit`（`lasting=True`）
-48. **项目暂时没实验**：项目暂时没实验（队列清单跑空标“空着”、项目标“暂时没实验”，这时不报主机的事；跑空时给会话一条 `no_work:<起点>`，借来的主机空着给 `borrow_idle`，#43）
-   实现：worker 状态里队列的 `empty`（`requests` 里 `next_jobs` 为空、也没有在跑的时标）；`collect._no_work` 算 `no_work_since` 与那条告警（`NO_WORK_WAKE_S`）；借来的主机 `borrow.check`（`IDLE_S`）；页面上 `NO_WORK`、`noWorkTip`、`noWorkBadge`（common.js）
+48. **项目暂时没实验**：项目暂时没实验（队列清单跑空标“空着”、项目标“暂时没实验”，这时不报主机的事；跑空时给会话一条 `no_work:<起点>`，#43）
+   实现：worker 状态里队列的 `empty`（`requests` 里 `next_jobs` 为空、也没有在跑的时标）；`collect._no_work` 算 `no_work_since` 与那条告警（`NO_WORK_WAKE_S`）；页面上 `NO_WORK`、`noWorkTip`、`noWorkBadge`（common.js）
 49. **改配置文件**：改配置文件（用户级主机清单与项目的 monitor.toml：只改相关行、改完校验再写；读 → 改 → 写整段互斥）
    实现：`config._blocks`、`config._set_keys`、`config._write_checked`（项目配置传 `check` 用 `config.load(path, text)` 整套校验）；锁 `config.HOSTS_LOCK`（线程之间 RLock，进程之间状态根 `hosts.lock` 上的 flock，同一线程可重入，#18），改配置文件的函数都加 `config._hosts_edit`
 50. **占位任务的认定**：占位任务的认定（名字里按词含 hold / pause）

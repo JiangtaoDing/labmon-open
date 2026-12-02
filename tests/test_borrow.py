@@ -402,24 +402,24 @@ class BorrowTest(Base):
 
     KEEP = {"vram": 2.0, "ram": 4.0, "cpu": 2.0, "hold": False}
 
-    def test_idle_borrowed_host_wakes_session(self):
-        # #43（维护者 2026-11-18 定只给会话）：借来的主机上没有任务在跑、也没有在等的，连着 IDLE_S 才给 wait 一条 borrow_idle（key 带起点，只报一次）；
-        # 有任务在跑就清掉起点
+    def test_idle_borrowed_host_does_not_wake_session(self):
+        # #457：移除 borrow_idle 提醒——借来的主机持续空置超过 30 分钟也不再生成 borrow_idle: 唤醒消息，
+        # 且旧 borrow.json 中残留的 idle 键不报错并在写回时清理。
         t = time.time()
         self.begin(projects="a1")
+        bf = self.d / "state" / "overview" / "borrow.json"
+        st = json.loads(bf.read_text()) if bf.exists() else {}
+        st.setdefault(SID, {})["idle"] = round(t - 3600)
+        bf.parent.mkdir(parents=True, exist_ok=True)
+        bf.write_text(json.dumps(st))
         ov = [{"kind": "guest", "target": "a1", "keep": self.KEEP}]
         fin = lambda hid, **k: "已还"
         keys = lambda wake: [w["key"] for w in wake if w["key"].startswith("borrow_idle:")]
         _, wake = B.check([self.host_entry(overrides=ov)], t, finish_fn=fin, ovr=self.ovr)
         self.assertEqual(keys(wake), [])
-        _, wake = B.check([self.host_entry(overrides=ov)], t + B.IDLE_S + 1, finish_fn=fin, ovr=self.ovr)
-        w = next(w for w in wake if w["key"].startswith("borrow_idle:"))
-        self.assertEqual((w["key"], w["projects"]), (f"borrow_idle:{SID}:{round(t)}", ["a1"]))
-        self.assertIn("空着", w["msg"])
-        _, wake = B.check([self.host_entry(running=[("x1", 5)], overrides=ov)], t + B.IDLE_S + 2, finish_fn=fin, ovr=self.ovr)
+        _, wake = B.check([self.host_entry(overrides=ov)], t + 3600, finish_fn=fin, ovr=self.ovr)
         self.assertEqual(keys(wake), [])
-        _, wake = B.check([self.host_entry(overrides=ov)], t + B.IDLE_S + 3, finish_fn=fin, ovr=self.ovr)
-        self.assertEqual(keys(wake), [])                                     # 新的起点，还不到 IDLE_S
+        self.assertNotIn("idle", json.loads(bf.read_text()).get(SID, {}))
 
     def test_check_due_then_return(self):
         t = time.time()
