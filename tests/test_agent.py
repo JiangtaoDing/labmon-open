@@ -1187,17 +1187,17 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertEqual(json.loads(hf.read_text(encoding="utf-8")).get("rows"), [], "历史全部过期后必须下发空 rows 覆盖旧 hist_shared.json")
 
     def test_owner_transfer_rotates_agent_token_immediately(self):
-        """P1 回归：管理员变更 Agent 主机归属（alice -> bob）时必须立即吊销旧令牌并颁发新令牌。"""
-        fixtures.add_account("alice", "user", "boss", person="ALICE")
+        """P1 回归：管理员将公共/本人 Agent 主机转交给普通用户（boss -> bob）时必须立即吊销旧令牌并颁发新令牌，
+        且转交为他人私有机后管理员再无权编辑或轮换令牌（#479）。"""
         fixtures.add_account("bob", "user", "boss", person="BOB")
         code, created = self._req("POST", "/api/hosts/external", {
             "id": "transfer-ag", "label": "可转交机", "transport": "agent",
-            "platform_kind": "none", "owner": "alice", "users": ["alice"],
+            "platform_kind": "none", "owner": "boss", "users": ["boss"],
         }, token=self.admin_tok)
         self.assertEqual(code, 201, created)
         old_tok = created["agent_token"]
 
-        # 管理员把主机转交给 bob 并收窄 users 为仅 bob
+        # 管理员把自己名下的主机转交给 bob 并收窄 users 为仅 bob
         c_edit, edited = self._req("PUT", "/api/hosts/external/transfer-ag", {
             "owner": "bob", "users": ["bob"],
         }, token=self.admin_tok)
@@ -1205,11 +1205,17 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         new_tok = edited.get("agent_token")
         self.assertTrue(new_tok and new_tok != old_tok, f"变更归属必须轮换并下发新令牌：{edited}")
 
-        # alice 持有的旧令牌立刻 401，新令牌 200 生效
+        # 旧令牌立刻 401，新令牌 200 生效
         c_old, _ = self._req("POST", "/api/agent/sync", {"status": {}}, token=old_tok)
         self.assertEqual(c_old, 401)
         c_new, _ = self._req("POST", "/api/agent/sync", {"status": {}}, token=new_tok)
         self.assertEqual(c_new, 200)
+
+        # #479：已成为 bob 个人私有主机后，管理员不得再编辑或轮换令牌
+        c_again, _ = self._req("PUT", "/api/hosts/external/transfer-ag", {"label": "越权改"}, token=self.admin_tok)
+        self.assertEqual(c_again, 403)
+        c_rot, _ = self._req("POST", "/api/hosts/external/transfer-ag/token", {"rotate": True}, token=self.admin_tok)
+        self.assertEqual(c_rot, 403)
 
     def test_archived_project_unregisters_agent_probe_spec(self):
         """P2 回归：项目归档后必须从 Agent 合并探针规格中注销，不再继续执行已归档项目的检查命令。"""

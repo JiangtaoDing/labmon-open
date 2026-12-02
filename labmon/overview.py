@@ -43,7 +43,7 @@ from . import renew as R
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_other_private_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
@@ -452,7 +452,10 @@ def _expire(t: float) -> None:
 
 
 def _host_allowed_projects(h: dict) -> set[str] | None:
-    """外部主机或自动接入的组员服务器（#224）归属普通用户时，返回其名下允许下发历史/eta/sched 及放行的项目集合；管理员或无普通归属主返回 None（不限）。"""
+    """个人私有独立主机或自动接入组员服务器（#224/#479）有明确归属人时，返回其允许下发历史/eta/sched 及放行的项目集合：
+    - 归属普通用户：仅限该用户本人名下项目；
+    - 归属管理员：仅限该管理员本人名下与历史无主项目（不包含他人私人项目）；
+    - 无归属人（公共主机）：返回 None（不限）。"""
     owner = h.get("owner")
     if not owner and h.get("member_auto"):
         us = h.get("users") or []
@@ -461,7 +464,8 @@ def _host_allowed_projects(h: dict) -> set[str] | None:
         return None
     acc = U.account(owner)
     if acc and acc.get("role") == "admin":
-        return None
+        want = acc["name"]
+        return {pid for pid in registered() if U.owner_of(pid) in (None, want)}
     want = acc["name"] if acc else owner
     return {pid for pid in registered() if U.owner_of(pid) == want}
 
@@ -640,6 +644,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
          "lan_off": lan_off, "auto": h.get("worker") == "auto", "member_auto": is_ma,
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
+         "public_standalone": is_public_standalone(h),
          "owner": h.get("owner"), "data_root": h.get("data_root"),
          "allow_outside_root": bool(h.get("allow_outside_root")),
          "disk_warn_gb": h.get("disk_warn_gb"), "disk_stop_gb": h.get("disk_stop_gb"), "disk_quota_gb": h.get("disk_quota_gb"),
@@ -782,7 +787,8 @@ def _cycle_wakes(hosts: list[dict], pool_data: dict | None = None) -> list[dict]
 
 
 def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = None,
-             groups: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
+             groups: dict[str, list[str]] | None = None,
+             per_user: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
     """采完各台后的判定：连通与租期（health）、预备续租、借用、共享盘、组内服务器。后三样出错不影响全局页。
     返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。
     groups（可选）：按推送类别拆分（host_lease / fleet_ops），供 serve.Overview.once 按类别推送。"""
@@ -792,7 +798,7 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     except Exception as x:  # noqa: BLE001 — fleet 配置异常降级，不影响工作台主流程
         cfg_err = x
     fleet_ids = {str(s["id"]) for s in (cfg or {}).get("servers") or [] if s.get("id")}
-    host_msgs = health(hosts, hcfg, t, per_host=per_host, fleet_ids=fleet_ids)
+    host_msgs = health(hosts, hcfg, t, per_host=per_host, fleet_ids=fleet_ids, per_user=per_user)
     host_msgs += R.check(hosts, hcfg, t, busy=set(FO.busy()))     # 预备续租：到期前自动预备、判断能否续租（正在做平台操作的不预备）
     ops_msgs: list[str] = []
     try:
@@ -916,8 +922,9 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
     eph_hosts = EP.overview_hosts(projects, prog, colors, t)
     save_json(sd / "colors.json", colors)
     per_host: dict[str, list[str]] = {}
+    per_user: dict[str, list[str]] = {}
     notice_groups: dict[str, list[str]] = {}
-    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups)
+    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user)
     if lan["ok"]:
         RB.keep_offers(hosts, old, t)                 # 这一轮读失败的主机沿用上一轮的 offers（挪法建议不消失一轮再出现）
     regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg)
@@ -946,6 +953,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
         wake = wake + RB.dep_chain_wakes(hosts, rebal, t)
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
             "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给能用这台的人，#167）
+            "user_notices": per_user,                 # 公共主机上属于特定普通用户的任务告警（仅定向推给项目主人，#479）
             # 各项目的挪法建议（worker 的 offers 汇的；项目看板据此告警）；不在内网时沿用上一轮的，回来后不重复叫醒
             "rebalance": rebal,
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
@@ -1096,7 +1104,8 @@ def platform_ok(url: str) -> bool:
 
 
 def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: dict | None = None,
-           fleet_ids: set[str] | frozenset[str] | None = None) -> list[str]:
+           fleet_ids: set[str] | frozenset[str] | None = None,
+           per_user: dict[str, list[str]] | None = None) -> list[str]:
     """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 events.jsonl。
     返回要弹系统通知的消息。per_host 给了的，掉线、恢复的消息另按主机记进去（{主机: [消息]}：另推给主机清单里这台 users 列着的人，#167）。判定在 health.py（link_step、container_step、lease_due），与组内服务器、项目页共用。
 
@@ -1129,6 +1138,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
         in_fleet = bool(c.get("member_auto")) or str(e["id"]) in fids
         pk = host_platform(c, fleet_ids=fids)
+        is_priv = is_other_private_host(c, None)
         if e.get("lan_off"):
             pass
         elif e.get("error"):
@@ -1145,7 +1155,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                 hs["down"] = why
                 msg = f"{label} 掉线（{fmt_time(hs['since'], date=False)} 起连不上）：{why}"
                 evs.append({"host": e["id"], "kind": "host_down", "msg": msg})
-                if not in_fleet:                     # 同时在 [[fleet.servers]] 的主机由 fleet.tick 统一给管理员报掉线，不重复发全局通知；普通用户仍走 per_host
+                if not in_fleet and not is_priv:     # 组内服务器由 fleet.tick 统一报给管理员（#486），个人私有主机只走 per_host 给机主本人（#479）
                     out.append(msg)
                 if per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
@@ -1153,7 +1163,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
             if step == "up":
                 msg = f"{label} 恢复连接（离线 {round((t - hs['since']) / 60)} 分钟）"
                 evs.append({"host": e["id"], "kind": "host_up", "msg": msg})
-                if not in_fleet:
+                if not in_fleet and not is_priv:
                     out.append(msg)
                 if per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
@@ -1172,15 +1182,26 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                 hint = "请在外平台手动续租或提前迁移任务" if pk == "other" else "可在看板主机页点「预备续租」，等这格跑完再续"
                 msg = f"{label} 租期约剩 {(end - t) / 3600:.0f} 小时（{fmt_time(end)} 到期），{hint}"
                 evs.append({"host": e["id"], "kind": "lease", "msg": msg})
-                out.append(msg)
-        miss = {w["name"]: w["why"] for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
-        for n, why in miss.items():               # 声明的本地依赖缺了：任务挡在队首不放行，通知一次
-            if n not in hs.setdefault("miss", []):
-                msg = f"{label} 的 {n} {why}"
-                evs.append({"host": e["id"], "kind": "missing", "msg": msg})
-                if not c.get("member_auto"):
+                if not is_priv:
                     out.append(msg)
                 elif per_host is not None:
+                    per_host.setdefault(e["id"], []).append(msg)
+        miss = {w["name"]: (w["why"], w.get("project")) for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
+        for n, (why, proj) in miss.items():               # 声明的本地依赖缺了：任务挡在队首不放行，通知一次
+            if n not in hs.setdefault("miss", []):
+                msg = f"{label} 的 {n} {why}"
+                ev = {"host": e["id"], "kind": "missing", "msg": msg}
+                if proj:
+                    ev["project"] = proj
+                evs.append(ev)
+                proj_owner = U.owner_of(str(proj)) if proj else None
+                proj_is_user = bool(proj_owner and (U.account(proj_owner) or {}).get("role") != "admin")
+                if not is_priv and not proj_is_user:
+                    out.append(msg)
+                elif proj_is_user and not is_priv:
+                    if per_user is not None and proj_owner:
+                        per_user.setdefault(proj_owner, []).append(msg)
+                elif is_priv and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
         if e.get("status") is not None:
             hs["miss"] = list(miss)

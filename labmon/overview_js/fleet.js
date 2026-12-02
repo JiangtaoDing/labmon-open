@@ -452,7 +452,7 @@ function standaloneTab() {
   const body = hs.length
     ? `<div class="swall">${cards}</div>`
     : `<div class="empty">还没有接入独立主机（支持实验室固定自有服务器、外租短租机、个人 Mac/WSL2/Linux；支持免入站 SSH 的出站 Agent 与零私钥上传 SSH）。</div>`;
-  return sum + `<section class="card"><div class="chd wrap"><b>独立主机</b><span class="sm mut">${selfView ? "本人私有独立主机可自助管理；管理员分配的公共固定机仅只读查看" : "集中管理全部非 SCM 独立主机（固定机 / 外租机 / 个人本机）"}</span><span class="sp"></span>${addBtn}</div>${body}</section>`;
+  return sum + `<section class="card"><div class="chd wrap"><b>独立主机</b><span class="sm mut">${selfView ? "本人私有独立主机可自助管理；管理员分配的公共固定机仅只读查看" : "管理公共固定机与本人独立主机"}</span><span class="sp"></span>${addBtn}</div>${body}</section>`;
 }
 function colabTab() {
   if (LIVE && ME && !ACC.at.me) accLoad("me");

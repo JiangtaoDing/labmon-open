@@ -21,7 +21,7 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
-from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, host_transport, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
+from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, host_transport, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
 from .health import lease_end as _lease_end
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
 from .worker.pure import is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
@@ -107,7 +107,7 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     snap_hosts = {str(e["id"]): e for e in (snapshot() or {}).get("hosts") or [] if e.get("id")}
     out = []
     for raw in user_hosts():
-        if filter_other and is_other_member_auto(raw, who):
+        if filter_other and is_other_private_host(raw, who):
             continue
         hid = str(raw.get("id"))
         if scope is not None and (raw.get("returned") or hid not in scope["hosts"]):
@@ -162,7 +162,7 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     return res
 
 
-def host(sub: str, target: str, at: float | None = None, now: bool = False) -> dict:
+def host(sub: str, target: str, at: float | None = None, now: bool = False, *, who: U.Ident | None = None) -> dict:
     """labmon host return|restore：标记已归还、恢复在用。归还后各项目的看板不再连接它，下一轮采集自动生效。
     直接借来的组内服务器（borrow.py）：return 是要还（不再放新任务，跑完自动归还），restore 是还掉之前撤销（已经还了的再借用 labmon borrow）。
     at：归还时刻（epoch 秒，客户端解析；缺省现在），清单里写带年份的绝对时刻。"""
@@ -170,6 +170,8 @@ def host(sub: str, target: str, at: float | None = None, now: bool = False) -> d
     if sub not in ("return", "restore") or not target:
         return usage("用法：labmon host list | labmon host return <id> [--at 时间 | --now] | labmon host restore <id>（借来的：撤销跑完就还）")
     h = next((x for x in user_hosts() if str(x.get("id")) == target), None)
+    if who is not None and is_other_private_host(h, who):
+        raise U.Denied(403, f"主机 {target} 是他人的个人私有主机，仅归机主本人独占管理")
     try:
         if h and h.get("borrow") and not h["borrow"].get("swap"):
             if sub == "restore":                       # 借来的：撤销跑完就还（已经还了的要再借）
@@ -244,8 +246,13 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
             if kind == "drain":
                 if host_ids:
                     return usage("drain / undrain 的主机写在位置参数上（labmon drain 29），不用 --host")
+                if who is not None:
+                    U.need_host(who, target)
                 hs, tgt = [target], None
             else:
+                if who is not None and host_ids:
+                    for h in host_ids:
+                        U.need_host(who, h)
                 hs, tgt = host_ids or [h["id"] for h in own_hosts(who)], target
                 if action == "add" and (bad := unknown_project(tgt, require=True)):
                     o.err(f"[labmon] {bad}")
@@ -313,7 +320,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     return {"rc": 3, "out": "", "err": "[labmon] 主机清单（hosts.toml）尚未配置共有型算力池（[pools.<id>]）\n"}
             else:
                 if sub == "status":
-                    projs = U.access(who).projects if own and who else None
+                    projs = (U.access(who).projects if own else U.admin_projects(who)) if who else None
                     return {"rc": 0, "out": P.status_text(pcfg, snapshot(), own=own, projects=projs), "err": ""}
                 if sub == "fit":
                     if not lst:
@@ -340,26 +347,30 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     rm_home = P.reg_home(hid, rest[0], rest[1]) or (pcfg.get("worker_home") if hid == pcfg["host_id"] else None)
                 else:
                     hid = pcfg["host_id"]
-        elif sub == "status" and own:
-            projs = U.access(who).projects if who else set()
-            out = _worker_status_text(hid, snapshot(), projs)
-            extra = home_text(hid, may, who=who)
-            if extra:
-                out = out.rstrip("\n") + "\n" + extra
-            return {"rc": 0, "out": out, "err": ""}
-        elif sub == "add":
-            if ep := P.exclusive_pool(hid):
+        else:
+            hc_any = next((h for h in all_hosts() if str(h["id"]) == str(hid)), None)
+            if who is not None and is_other_private_host(hc_any, who):
                 return {"rc": 2, "out": "",
-                        "err": f"[labmon] 主机 {hid} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），禁止直接登记到单台；"
-                               f"请改用：labmon worker add {ep['host_id']} ROOT JOBS --project <项目>"
-                               "（如需允许直投，在 hosts.toml 对应池下设 exclusive = false）\n"}
-            hc = next((h for h in active_hosts() if str(h["id"]) == str(hid)), None)
-            if hc and hc.get("member_auto"):
-                if is_other_member_auto(hc, who):
-                    holder = hc.get("member_holder") or member_owner(hc) or "他人"
+                        "err": f"[labmon] 主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用\n"}
+            if sub == "status" and own:
+                projs = U.access(who).projects if who else set()
+                out = _worker_status_text(hid, snapshot(), projs)
+                extra = home_text(hid, may, who=who)
+                if extra:
+                    out = out.rstrip("\n") + "\n" + extra
+                return {"rc": 0, "out": out, "err": ""}
+            if sub == "add":
+                if ep := P.exclusive_pool(hid):
                     return {"rc": 2, "out": "",
-                            "err": f"[labmon] 主机 {hid} 是 {holder} 自动接入的个人服务器，不能给他人项目使用\n"}
-                if project:
+                            "err": f"[labmon] 主机 {hid} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），禁止直接登记到单台；"
+                                   f"请改用：labmon worker add {ep['host_id']} ROOT JOBS --project <项目>"
+                                   "（如需允许直投，在 hosts.toml 对应池下设 exclusive = false）\n"}
+                hc = next((h for h in active_hosts() if str(h["id"]) == str(hid)), None)
+                if hc and is_other_private_host(hc, who):
+                    holder = hc.get("member_holder") or member_owner(hc) or hc.get("owner") or "他人"
+                    return {"rc": 2, "out": "",
+                            "err": f"[labmon] 主机 {hid} 是 {holder} 的个人私有主机，不能给他人项目使用\n"}
+                if hc and (hc.get("member_auto") or (is_standalone(hc) and host_share(hc) == "private" and hc.get("owner"))) and project:
                     from . import overview as O
                     allowed = O._host_allowed_projects(hc)
                     if allowed is not None and project not in allowed:
@@ -387,7 +398,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
         with PJ._reg_locked() if sub == "add" else nullcontext():
             if project and sub not in ("rm", "clean") and (reason := unknown_project(project, require=sub == "add")):
                 return usage(reason)
-            peer_pool = [h for h in active_hosts() if str(h["id"]) == str(hid) or not is_other_member_auto(h, who)] if (who is None or who.role == "admin") else None
+            peer_pool = [h for h in active_hosts() if str(h["id"]) == str(hid) or not is_other_private_host(h, who)] if (who is None or who.role == "admin") else None
             fl = {"list": True, "hosts": ",".join(h for h in home_peers(hid, peer_pool) if h == hid or may is None or may(h))} if lst and sub == "fit" else {}
             cl = {"cache": cache, "scratch": scratch, "dry_run": dry_run, "yes": yes} if sub == "clean" else {}
             rc, out = W.run_out(sub, hid, rest, gpus, project=project if sub != "rm" else None, stop=stop,
@@ -437,7 +448,11 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
                 o.err(f"[labmon] 算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有可用的在用主机")
                 return o.done(3)
         else:
-            targets = [W.host_conf(hid)]
+            hc = W.host_conf(hid)
+            if who is not None and is_other_private_host(hc, who):
+                o.err(f"[labmon] 主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
+                return o.done(2)
+            targets = [hc]
         res = W.reset_hist(targets, proj, tag=tg, name=nm)
     except ConfigError as e:
         o.err(f"[labmon] {e}")
@@ -476,7 +491,7 @@ def home_text(hid: str, may=None, *, who: U.Ident | None = None) -> str:
     me = next((h for h in act if str(h["id"]) == hid), None)
     if me and is_standalone(me):
         return f"  独立主机（不共享集群盘；工作根目录 {me['data_root']}）\n"
-    peer_pool = [h for h in act if str(h["id"]) == str(hid) or not is_other_member_auto(h, who)] if (who is None or who.role == "admin") else act
+    peer_pool = [h for h in act if str(h["id"]) == str(hid) or not is_other_private_host(h, who)] if (who is None or who.role == "admin") else act
     ids = [x for x in home_peers(hid, peer_pool) if x != hid and (may is None or may(x))]
     if not ids:
         return ""

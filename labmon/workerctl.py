@@ -33,7 +33,7 @@ from pathlib import Path
 from . import agent as AG
 from . import lan as L
 from . import lease as LS
-from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, hosts_file, is_agent, is_pool_id, is_standalone, pool_home, shell_path, user_hosts
+from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, hosts_file, is_agent, is_other_private_host, is_pool_id, is_standalone, pool_home, shell_path, user_hosts
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -172,6 +172,8 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
     公共固定独立主机对普通用户按唯一 user_root_prefix_for 建到其受控目录（缺省 <data_root>/users/<账号>/projects/<名称>/），管理员不受限。"""
     from . import queuectl as QCTL
     h = host_conf(hid)
+    if who is not None and is_other_private_host(h, who):
+        raise ConfigError(f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
     root = h["data_root"].rstrip("/")
     proj_rel: str | None = None
     proj_base: str | None = None
@@ -644,6 +646,7 @@ def _check_standalone_root(h: dict, root: str) -> str | None:
 def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: str | None = None, **opts) -> tuple[int, str]:
     """worker 的部署拉起、停、看状态、登记队列：返回 (退出码, 输出)。add 登记到这台（别的主机上同一条清单的登记搬过来，页面上的「搬到…」就是它）；
     rm 对已归还的主机经共用 worker_home 的在用主机代办（via；home 同 via）；算力池（pool）的 add、rm 都经 via 代办。备用的看板服务上只许看（status、fit），改 worker 的到主那台做（#163）。"""
+    who = opts.pop("who", None)
     if sub == "add":
         try:
             queue_stop_path(opts.get("stop"))
@@ -653,6 +656,10 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         LS.need(f"worker {sub}")
     cands = via_candidates(hid, home) if (sub == "rm" or is_pool_id(hid)) else [host_conf(hid)]
     h = cands[0]
+    if who is not None and not is_pool_id(hid):
+        target_h = next((x for x in all_hosts() if str(x.get("id")) == str(hid)), None) or h
+        if is_other_private_host(target_h, who):
+            return 2, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用"
     if sub == "add" and not is_pool_id(hid) and args:
         if bad := _check_standalone_root(h, args[0]):
             return 2, bad

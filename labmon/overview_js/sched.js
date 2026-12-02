@@ -231,7 +231,7 @@ function poolSummaryCard() {
   const ps = P.pools || [];
   if (!ps.length) return "";
   const rows = ps.map(p => {
-    const nofit = Object.values(P.lists || {}).filter(v => v.pool === p.id && !v.done && v.nofit).length;
+    const nofit = p.nofit != null ? p.nofit : Object.values(P.lists || {}).filter(v => v.pool === p.id && !v.done && v.nofit).length;
     return `<tr class="link" tabindex="0" data-go="#/pool">
       <td><b>${esc(p.label)}</b> <code class="sm">${esc(p.host_id)}</code> ${p.exclusive ? `<span class="badge b-mute" ${tip("独占模式：禁止向池内单台主机直投，请经算力池统一提交")}>独占</span>` : `<span class="badge b-ok" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放</span>`}</td>
       <td class="r">${p.online} / ${p.total}</td>
@@ -309,7 +309,8 @@ function poolCardStates(h, eh, admin) {
   return gs.map(g => {
     const runs = running.filter(j => !j.hold && (j.gpus || []).includes(g.uuid));
     const exts = external.filter(j => (j.gpus || []).includes(g.uuid));
-    const otherP = gprocs.filter(p => p.uuid === g.uuid && p.owner !== "keepalive" && p.owner !== "job");
+    const otherP = gprocs.filter(p => p.uuid === g.uuid && p.owner !== "keepalive" && p.owner !== "job" && p.owner !== "other_job");
+    const otherJobP = gprocs.filter(p => p.uuid === g.uuid && p.owner === "other_job");
     const hasKa = gprocs.some(p => p.uuid === g.uuid && p.owner === "keepalive");
     const unacct = typeof unacctPaused === "function" && unacctPaused(eh, g);
     const u = utilText(gpuBusy(eh, g.i), g.util);
@@ -317,7 +318,7 @@ function poolCardStates(h, eh, admin) {
     const headLine = `GPU ${g.i}${g.name ? " · " + g.name : ""}`;
     const statLine = `显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB（${vPct}%）· 利用率 ${u.big}${u.span ? `（${u.span}）` : ""}`;
     if (runs.length) {
-      const vis = admin ? runs : runs.filter(j => visibleProject(j.project));
+      const vis = runs.filter(j => !isOtherJob(j) && visibleProject(j.project));
       const etas = runs.map(j => etaOf({...j, h: eh})?.ts).filter(t => t != null);
       const maxEta = etas.length ? Math.max(...etas) : null;
       if (vis.length) {
@@ -334,12 +335,21 @@ function poolCardStates(h, eh, admin) {
       return {i: g.i, name: g.name, kind: "other_proj", pid: null, label: "他人占用", bg: "var(--faint)", used: g.used, total: g.total, vPct,
         tip: lines.join("\n")};
     }
-    if (exts.length || otherP.length || unacct) {
-      const lbl = exts.length ? "旧队列" : "外部";
-      const det = admin
-        ? (exts.length ? `旧队列：${exts.map(j => j.name).join("、")}`
-          : otherP.length ? `外部进程：${otherP.map(p => `${p.comm || "进程"}(${Math.round((p.mb || 0) / 1024 * 10) / 10}G)`).join("、")}`
-          : `外部占卡${g.unacct_why ? "：" + g.unacct_why : ""}`)
+    if (exts.length || otherJobP.length || otherP.length || unacct) {
+      const ownExts = exts.filter(j => !isOtherJob(j) && visibleProject(j.project));
+      if (exts.length && !ownExts.length) {
+        return {i: g.i, name: g.name, kind: "other_proj", pid: null, label: "他人占用", bg: "var(--faint)", used: g.used, total: g.total, vPct,
+          tip: [headLine, "他人占用", statLine].join("\n")};
+      }
+      if (!ownExts.length && otherJobP.length && !otherP.length && !unacct) {
+        return {i: g.i, name: g.name, kind: "other_proj", pid: null, label: "他人占用", bg: "var(--faint)", used: g.used, total: g.total, vPct,
+          tip: [headLine, "他人占用", statLine].join("\n")};
+      }
+      const lbl = ownExts.length ? "旧队列" : "外部";
+      const namedOther = otherP.filter(p => p.comm);
+      const det = ownExts.length ? `旧队列：${ownExts.map(j => j.name || "任务").join("、")}`
+        : (admin && namedOther.length) ? `外部进程：${namedOther.map(p => `${p.comm}(${Math.round((p.mb || 0) / 1024 * 10) / 10}G)`).join("、")}`
+        : (unacct && g.unacct_why) ? `外部占卡：${g.unacct_why}`
         : "外部 / 占位占用";
       return {i: g.i, name: g.name, kind: "ext", pid: null, label: lbl, bg: "var(--muted)", used: g.used, total: g.total, vPct,
         tip: [headLine, det, statLine].join("\n")};
@@ -490,12 +500,13 @@ function poolPage() {
   if (P.error) return msg + `<div class="alerts"><div>⚠ 共有算力池配置错误：${esc(P.error)}</div></div>`
     + (admin ? `<div class="card"><div class="rn">${poolNewBtn("pri")}<span class="sm mut">${canPoolManage() ? "可在内网新建或修复算力池配置。" : POOL_LAN_TIP}</span></div></div>` : "");
   const ps = P.pools || [], lists = Object.values(P.lists || {}).filter(v => !v.done), now = D.generated;
-  const showFull = !(LIVE && ME && !ME.admin);
+  const showFull = !LIVE;
   const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
   const totOnline = ps.reduce((a, p) => a + (p.online || 0), 0), totHosts = ps.reduce((a, p) => a + (p.total || 0), 0);
   const totFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), totGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
   const totRun = ps.reduce((a, p) => a + (p.running || 0), 0), totQ = ps.reduce((a, p) => a + (p.queued || 0), 0);
-  const totPend = lists.length, nofitN = lists.filter(v => v.nofit).length;
+  const totPend = ps.reduce((a, p) => a + (p.pending != null ? p.pending : lists.filter(v => v.pool === p.id).length), 0);
+  const nofitN = ps.reduce((a, p) => a + (p.nofit != null ? p.nofit : lists.filter(v => v.pool === p.id && v.nofit).length), 0);
   let s = msg + `<div class="kpis">
     <div class="kpi"><div class="k">共有算力池</div><div class="v">${ps.length}<small> 个</small></div><div class="s">${ps.map(p => esc(p.host_id)).join(" · ")}</div></div>
     <div class="kpi"><div class="k">在线主机</div><div class="v">${totOnline}<small> / ${totHosts} 台</small></div><div class="s">运行 ${totRun} · 排队 ${totQ}</div></div>
@@ -517,8 +528,14 @@ function poolPage() {
     const racksHtml = (p.hosts || []).length
       ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), showFull, now)).join("")}</div>`
       : `<div class="empty">这个池里还没有配置主机。</div>`;
-    const queueHtml = pLists.length
-      ? `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">待放清单（${pLists.length} 条）</span></div><div class="pqlist">${pLists.map(v => poolQueueRow(v, now)).join("")}</div></div>`
+    const pPend = p.pending != null ? p.pending : pLists.length;
+    const pNofit = p.nofit != null ? p.nofit : pLists.filter(v => v.nofit).length;
+    const otherPend = Math.max(0, pPend - pLists.length);
+    const otherNofit = Math.max(0, pNofit - pLists.filter(v => v.nofit).length);
+    const otherNote = otherPend > 0
+      ? `<div class="pq-empty sm mut">另有 ${otherPend} 条他人待放清单${otherNofit ? `（含 <span class="badge b-bad">${otherNofit} 放不下</span>）` : ""}</div>` : "";
+    const queueHtml = (pLists.length || otherPend > 0)
+      ? `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">待放清单（${pPend} 条）</span></div>${pLists.length ? `<div class="pqlist">${pLists.map(v => poolQueueRow(v, now)).join("")}</div>` : ""}${otherNote}</div>`
       : `<div class="pq-empty sm mut">当前无待放清单 · 可向 <code>${esc(p.host_id)}</code> 提交实验清单，看板按公平份额自动分配主机</div>`;
     const metaParts = [memTag, `<span class="sm mut">已落机 ${p.placed} 条 · 待放 ${p.pending} 条</span>`].filter(Boolean);
     s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}<span class="sp"></span>

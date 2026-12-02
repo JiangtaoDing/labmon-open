@@ -433,16 +433,31 @@ members = ["alice"]
                 "/data/lab/pb|jobs/b.txt": {"pool": "a100", "project": "pb", "root": "/data/lab/pb", "jobs": "jobs/b.txt"},
             },
         }
-        # 管理员全量可见（含 members 与全部 lists）
+        # #479：管理员保留完整池管理（含 members 与聚合 pending/nofit），但 lists 剥离他人项目路径与任务名，仅保留本人/无主项目
+        snap_pool["lists"]["/data/lab/pb|jobs/b.txt"]["nofit"] = True
         adm = P.summary(snap_pool, who("boss", "admin"))
-        self.assertEqual(len(adm["lists"]), 2)
+        self.assertEqual(adm["lists"], {})
         self.assertEqual(adm["pools"][0]["members"], ["alice"])
+        self.assertEqual(adm["pools"][0]["pending"], 2)
+        self.assertEqual(adm["pools"][0]["nofit"], 1)
         # 池成员 alice：看不到 members，lists 只留本人 pa
         mem = P.summary(snap_pool, who("alice"))
         self.assertNotIn("members", mem["pools"][0])
         self.assertEqual(list(mem["lists"]), ["/data/lab/pa|jobs/a.txt"])
         # 非池成员 bob：返回 None
         self.assertIsNone(P.summary(snap_pool, who("bob")))
+
+        # #479：manage_data 自动排除他人个人私有独立机
+        CF.hosts_file().write_text(
+            '[[hosts]]\nid = "h1"\nssh = "u@h1"\nworker_home = "/data/lab/labmon"\n'
+            '[[hosts]]\nid = "ext-alice"\nssh = "u@203.0.113.55"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice"]\n'
+            '[[hosts]]\nid = "pub-sa"\nssh = "u@203.0.113.56"\nstandalone = true\nshare = "private"\n'
+        )
+        md = P.manage_data({}, who=who("boss", "admin"))
+        md_ids = [h["id"] for h in md["hosts"]]
+        self.assertIn("h1", md_ids)
+        self.assertIn("pub-sa", md_ids)
+        self.assertNotIn("ext-alice", md_ids)
 
         # kind="pool" 事件归入 sched 分类，且普通池成员仅见自己项目的迁移记录，不因能看池内主机 h1 而泄露他人 pb
         self.assertEqual(RC.cat_of("pool"), "sched")

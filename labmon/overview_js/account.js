@@ -282,6 +282,28 @@ async function accAct(act, d = {}) {
   if (act === "resetgo") return accPost("users/reset", {name: n}, "list", "users", j => { ACC.show = {page: "users", k: "code", where: "list", name: n, v: j.code}; ACC.msg = null; });
   if (act === "urvgo") return accPost("users/revoke", {name: n}, "list", "users");
   if (act === "rmgo") return accPost("users/remove", {name: n}, "list", "users", closeDrw);
+  // #479：在人员与账号管理中保留被隔离项目的管理员后台管理入口（移交、恢复归档、永久删除归档）
+  const projPost = async (path, body) => {
+    const popup = POP, visit = ACC.visit;
+    ACC.busy = true; ACC.err = ACC.msg = null; render(false);
+    let ok = false;
+    try {
+      const r = await postJSON(path, body), j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      ok = true;
+      if (visit === ACC.visit && (!popup || POP === popup)) {
+        if (popup) { FFOCUS = popup.trigger || FFOCUS; popClose(); }
+        ACC.msg = {k: "list", m: j.msg || "已完成"};
+        clearTimeout(ACC.mt); ACC.mt = setTimeout(() => { ACC.msg = null; render(false); }, 60000);
+      }
+    } catch (e) { if (visit === ACC.visit && (!popup || POP === popup)) ACC.err = {k: popup ? "pop" : "list", m: e.message || String(e)}; }
+    ACC.busy = false; render(false);
+    if (ok) { accLoad("users"); poll(); }
+  };
+  if (act === "powner" || act === "pdel") { popToggle("acc-" + act, d.p, {name: n, rev: d.rev || ""}); ACC.err = null; return render(false); }
+  if (act === "pownergo" && popIs("acc-powner", d.p)) return projPost("project/owner", {project: d.p, owner: v("acpo-u") || null});
+  if (act === "prestore" && d.p) return projPost("project/restore", {project: d.p});
+  if (act === "pdelgo" && popIs("acc-pdel", d.p)) return projPost("project/delete", {project: d.p, revision: POP.rev || d.rev || ""});
 }
 // 只显示这一次的令牌原文、设置码：复制、知道了
 function accShow(k, where, name) {
@@ -1319,14 +1341,33 @@ function accountSections(u, L) {
     open, open ? `<div class="rg-tos">${pick.map(h => `<label class="rg-to"><input type="checkbox" data-achost="${esc(h.id)}"${POP.sel.has(h.id) ? " checked" : ""}>
       <b>${esc(h.label)}</b><span class="sm mut">${esc(h.id)}${h.returned ? " · 已归还" : ""}</span></label>`).join("")}</div>${err}` : "",
     accGo("hostsgo", u.name, "保存"), true);
-  const projects = (u.projects || []).map(id => D.projects.some(p => p.id === id)
-    ? `<a href="#/p/${encodeURIComponent(id)}">${esc(pname(id))}</a>` : esc(id)).join("、") || "暂无直接归属项目";
+  const ownerOpts = `<option value="">归管理员（无特定主人）</option>` + (L.users || []).map(x => `<option value="${esc(x.name)}"${x.name === u.name ? " selected" : ""}>${esc(x.name)}${x.role === "admin" ? "（管理员）" : ""}</option>`).join("");
+  const projects = (u.projects || []).map(id => {
+    const eid = esc(id);
+    const lbl = D.projects.some(p => p.id === id) ? `<a href="#/p/${encodeURIComponent(id)}">${esc(pname(id))}</a>` : `<code>${eid}</code>`;
+    const poOpen = popIs("acc-powner", id);
+    const poBtn = `<button class="btn mini-btn" data-acc="powner" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>移交</button>`;
+    const poPop = popConfirm(poBtn, poOpen, poOpen ? `<b>移交项目 ${eid}</b><label class="field"><span>新主人</span><select class="ain" id="acpo-u">${ownerOpts}</select></label>${err}` : "",
+      `<button class="btn pri" data-acc="pownergo" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>确认移交</button>`);
+    return `<span class="row wrap" style="gap:4px;display:inline-flex;align-items:center">${lbl}${poPop}</span>`;
+  }).join(" ") || "暂无直接归属项目";
+  const archRows = (u.archived || []).map(a => {
+    const eid = esc(a.id), erev = esc(a.revision || ""), ttl = a.title && a.title !== a.id ? `${esc(a.title)}（<code>${eid}</code>）` : `<code>${eid}</code>`;
+    const rBtn = `<button class="btn mini-btn" data-acc="prestore" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>恢复</button>`;
+    const dOpen = popIs("acc-pdel", a.id);
+    const dBtn = `<button class="btn mini-btn danger" data-acc="pdel" data-n="${n}" data-p="${eid}" data-rev="${erev}" ${ACC.busy ? "disabled" : ""}>永久删除</button>`;
+    const dPop = popConfirm(dBtn, dOpen, dOpen ? `<b>永久删除已归档项目 ${eid}</b><p class="sm mut">仅删除看板登记目录与归档记录，不动共享盘实验文件与用量日志；删完无法从已归档恢复。</p>${err}` : "",
+      `<button class="btn pri dz" data-acc="pdelgo" data-n="${n}" data-p="${eid}" data-rev="${erev}" ${ACC.busy ? "disabled" : ""}>确认删除</button>`);
+    return `<span class="row wrap" style="gap:4px;display:inline-flex;align-items:center">${ttl}${rBtn}${dPop}</span>`;
+  }).join(" ");
   const hosts = adm ? "全部主机 · 管理员权限" : L.hosts_error ? hostHint
     : (u.hosts?.length ? accountList(u.hosts) : u.member_hosts?.length ? "未单独分配" : "未分配主机")
       + (u.member_hosts?.length ? `<span class="sm mut">（自动接入本人服务器：${accountList(u.member_hosts)}）</span>` : "");
   const access = permissionRow("账号角色", esc(L.roles[u.role] || u.role), role)
     + (adm ? permissionRow("公网平台操作", u.public_ops ? "已开启" : "未开启", publicops) : "")
-    + permissionRow("直接归属项目", projects) + permissionRow("主机使用权限", hosts, edit);
+    + permissionRow("直接归属项目", projects)
+    + (archRows ? permissionRow("已归档项目", archRows) : "")
+    + permissionRow("主机使用权限", hosts, edit);
   const items = xs => xs.length ? `<div class="ulist">${xs.map(x => accItem(x, L.scope_info, u.name)).join("")}</div>` : '<div class="empty">没有。</div>';
   const meta = [u.by ? `${esc(u.by)} ${tsNear(u.t)} 添加` : "", u.seen ? `最后用 ${tsNear(u.seen)}` : "还没用过"].filter(Boolean);
   const created = `<p class="account-created sm mut">${meta.join(" · ")}</p>`;

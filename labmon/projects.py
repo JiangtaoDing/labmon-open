@@ -36,7 +36,7 @@ from stat import S_ISDIR
 from . import lan as L
 from . import workerctl as W
 from .config import (HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
-                     host_users, is_other_member_auto, is_pool_id, load, member_owner, pool_host_id, pools, resolve_pool, sched,
+                     host_users, is_admin_private_host, is_other_private_host, is_pool_id, load, member_owner, pool_host_id, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
 from .state import load_json, load_rows, save_json, snapshot, state_dir, state_root, write_atomic
@@ -199,8 +199,10 @@ def _scope_actor(pid: str, who=None):
 
 
 def _actor_can_host(h: dict, actor) -> bool:
-    if actor is None or actor.role == "admin":
-        return not is_other_member_auto(h, actor)
+    if actor is None:
+        return not is_other_private_host(h, None) or is_admin_private_host(h)
+    if actor.role == "admin":
+        return not is_other_private_host(h, actor)
     return actor.name.lower() in host_users(h)
 
 
@@ -283,7 +285,7 @@ def compute_scope(pid: str, *, who=None, hosts: list[dict] | None = None, pool_m
         for hid in pm[pool_id].get("active_hosts") or []:
             hid_s = str(hid)
             h = act_by_id.get(hid_s)
-            if h is not None and not is_other_member_auto(h, actor) and hid_s not in pool_hosts:
+            if h is not None and not is_other_private_host(h, actor) and hid_s not in pool_hosts:
                 pool_hosts.append(hid_s)
     pool_host_ids = {pool_host_id(pool_id) for pool_id in matched_pools} | {f"{POOL_PREFIX}{pool_id}" for pool_id in matched_pools}
     if len(pm) == 1 and matched_pools:
@@ -327,10 +329,10 @@ def compute_view(pid: str, *, who=None, hosts: list[dict] | None = None, pool_ma
         if who.role != "admin":
             cfg = [x for x in cfg if x in keep_static or x in keep_pools or x in keep_stale]
         else:
-            # 管理员视角同样隐藏他人 member_auto（#236）
+            # 管理员视角同样隐藏他人个人私有主机（#236/#479）
             hs = active_hosts() if hosts is None else hosts
-            other_ma = {str(h["id"]) for h in hs if is_other_member_auto(h, who)}
-            cfg = [x for x in cfg if x not in other_ma]
+            other_priv = {str(h["id"]) for h in hs if is_other_private_host(h, who)}
+            cfg = [x for x in cfg if x not in other_priv]
     return {
         "restricted": sc["restricted"],
         "configured": cfg,
@@ -381,6 +383,9 @@ def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] |
     if t in sc["hosts"]:
         return None
     h = next((x for x in hosts if isinstance(x, dict) and str(x.get("id")) == t and not x.get("returned")), None)
+    actor = _scope_actor(pid, who)
+    if h is not None and is_other_private_host(h, actor):
+        return f"主机 {t} 是他人的个人私有主机，不能用于项目 {pid}"
     if h is not None and _is_direct_borrow(h):
         bfor = (h.get("borrow") or {}).get("for") or []
         if bfor and pid not in bfor:
@@ -468,22 +473,22 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_o
                         if who is not None and who.role != "admin":
                             if who.name.lower() not in host_users(h):
                                 raise ConfigError(f"主机 {s} 没开给你用，不能加入项目可用算力")
-                        elif h.get("member_auto") and is_other_member_auto(h, who):
-                            # 管理员不能新增他人 member_auto（#236）
+                        elif is_other_private_host(h, who):
+                            # 管理员不能新增他人个人私有主机（#236/#479）
                             if s not in old_set:
-                                holder = h.get("member_holder") or member_owner(h) or "他人"
-                                raise ConfigError(f"{s} 是 {holder} 自动接入的个人服务器，不能由他人加入项目可用算力")
+                                holder = h.get("member_holder") or member_owner(h) or h.get("owner") or "他人"
+                                raise ConfigError(f"{s} 是 {holder} 的个人私有主机，不能由他人加入项目可用算力")
                         key = s
                 if key not in seen:
                     seen.add(key)
                     norm.append(key)
-            # 管理员修改普通用户项目的显式列表时，自动保留原配置中属于该项目主人的不可见 member_auto（避免前端未渲染导致误删）
+            # 管理员修改普通用户项目的显式列表时，自动保留原配置中属于该项目主人的不可见私有机（避免前端未渲染导致误删）
             if who is not None and who.role == "admin" and proj_owner:
                 for prev_item in old or []:
                     if prev_item in seen or _is_pool_ref(prev_item):
                         continue
                     ph = act_by_id.get(prev_item)
-                    if ph and ph.get("member_auto") and is_other_member_auto(ph, who) and not is_other_member_auto(ph, proj_owner):
+                    if ph and is_other_private_host(ph, who) and not is_other_private_host(ph, proj_owner):
                         seen.add(prev_item)
                         norm.append(prev_item)
             new_val = norm

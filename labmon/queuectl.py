@@ -632,6 +632,16 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     want_pool_entry = WP.is_pool_id(hid) or str(hid).startswith("pool:")
     if want_pool_entry and pcfg is None:
         raise QueueError(404, f"未配置算力池 {hid}")
+    if who is not None and not want_pool_entry:
+        if who.role == "admin":
+            try:
+                U.need_host(who, hid)
+            except U.Denied as e:
+                raise QueueError(e.code, e.msg) from e
+        else:
+            hc = next((h for h in CF.user_hosts() if str(h.get("id")) == str(hid)), None)
+            if CF.is_other_private_host(hc, who):
+                raise QueueError(403, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
 
     norm_j = WP.norm_path(jobs.strip())
     matches: list[dict] = []
@@ -676,6 +686,16 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         raise QueueError(400, f"匹配到多条同名清单 {jobs}（目录：{dirs}），请用 --root 明确指定目录")
 
     chosen = next(iter(uniq.values()))
+    if who is not None and not WP.is_pool_id(chosen["host"]):
+        if who.role == "admin":
+            try:
+                U.need_host(who, chosen["host"])
+            except U.Denied as e:
+                raise QueueError(e.code, e.msg) from e
+        else:
+            hc = next((h for h in CF.user_hosts() if str(h.get("id")) == str(chosen["host"])), None)
+            if CF.is_other_private_host(hc, who):
+                raise QueueError(403, f"主机 {chosen['host']} 是他人的个人私有主机，仅归机主本人独占使用")
     nr, nj = check_queue_path(chosen["root"], chosen["jobs"])
     chosen["root"], chosen["jobs"] = nr, nj
     check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
@@ -1427,6 +1447,16 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     want_pool = bool(host and (WP.is_pool_id(host) or str(host).startswith("pool:")))
     if want_pool and pcfg is None:
         raise QueueError(404, f"未配置算力池 {host}")
+    if who is not None and host and not want_pool:
+        if who.role == "admin":
+            try:
+                U.need_host(who, host)
+            except U.Denied as e:
+                raise QueueError(e.code, e.msg) from e
+        else:
+            hc = next((h for h in CF.user_hosts() if str(h.get("id")) == str(host)), None)
+            if CF.is_other_private_host(hc, who):
+                raise QueueError(403, f"主机 {host} 是他人的个人私有主机，仅归机主本人独占使用")
 
     norm_j = WP.norm_path(jobs.strip()) if jobs else None
     norm_r = WP.norm_path(root.strip()) if root else None
@@ -1442,9 +1472,9 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                 continue
             if host and not _host_matches(xh, q, host, pcfg if want_pool else None):
                 continue
-            if who is not None and who.role != "admin" and not U.may_host(who, xh):
+            if who is not None and not U.may_host(who, xh):
                 qp = _reg_pool_id(q)
-                if not (qp and PO.member(who, qp)):
+                if who.role == "admin" or not (qp and PO.member(who, qp)):
                     continue
             if norm_r and norm_j:
                 if not WP.same_list(q, norm_r, norm_j):
@@ -1938,10 +1968,10 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         hc = next((h for h in CF.active_hosts() if str(h["id"]) == hid), None)
         if hc is None:
             raise QueueError(404, f"主机清单中没有在用主机 {hid}")
-        if hc.get("member_auto"):
-            if CF.is_other_member_auto(hc, who):
-                holder = hc.get("member_holder") or CF.member_owner(hc) or "他人"
-                raise QueueError(403, f"主机 {hid} 是 {holder} 自动接入的个人服务器，不能给他人项目使用")
+        if CF.is_other_private_host(hc, who):
+            holder = hc.get("member_holder") or CF.member_owner(hc) or hc.get("owner") or "他人"
+            raise QueueError(403, f"主机 {hid} 是 {holder} 的个人私有主机，不能给他人项目使用")
+        if hc.get("member_auto") or (CF.is_standalone(hc) and CF.host_share(hc) == "private" and hc.get("owner")):
             from . import overview as O
             allowed = O._host_allowed_projects(hc)
             if allowed is not None and project not in allowed:
@@ -2134,9 +2164,10 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         target_hosts = [hid]
         target_label = f"主机 {hid}"
 
-    if who is not None and who.role != "admin":
+    if who is not None:
         try:
-            U.need_project(who, project)
+            if who.role != "admin":
+                U.need_project(who, project)
             if want_pool:
                 U.need_host(who, pcfg["host_id"])
             else:

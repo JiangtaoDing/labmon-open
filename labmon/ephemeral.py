@@ -1312,7 +1312,10 @@ def cleanup(
             rec = next((r for r in recs if r["host_id"] == hid), None)
             if rec is None or (pid is not None and rec.get("project") != pid):
                 raise EphemeralError(404, f"找不到临时主机 {hid}")
-            if who_role != "admin" and (owned_projects is None or rec.get("project") not in owned_projects):
+            if owned_projects is not None:
+                if rec.get("project") not in owned_projects:
+                    raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
+            elif who_role != "admin":
                 raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
             if rec.get("state") == "online":
                 raise EphemeralError(409, f"临时主机 {hid} 当前仍在线，请先停止或等待释放后再清理")
@@ -1341,7 +1344,10 @@ def cleanup(
             rpid = rec.get("project")
             if pid is not None and rpid != pid:
                 continue
-            if who_role != "admin" and (owned_projects is None or rpid not in owned_projects):
+            if owned_projects is not None:
+                if rpid not in owned_projects:
+                    continue
+            elif who_role != "admin":
                 continue
             rhid = rec["host_id"]
             if rec.get("state") == "online":
@@ -1571,7 +1577,7 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
         raise EphemeralError(400, "days 只接受 7 或 30")
     t = float(time.time() if now is None else now)
     is_admin = getattr(who, "role", None) == "admin"
-    allowed_projects = None if is_admin else set(U.access(who).projects)
+    allowed_projects = U.admin_projects(who) if is_admin else set(U.access(who).projects)
 
     today = datetime.datetime.fromtimestamp(t).date()
     start_day = today - datetime.timedelta(days=days - 1)

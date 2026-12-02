@@ -498,7 +498,10 @@ class ServeSyncTest(unittest.TestCase):
             self.assertEqual(ex.exception.code, code)
         with delete(boss, "p1", "10") as response:
             self.assertEqual(response.status, 200)
+        # #479：管理员工作台 archived 仅保留本人/无主已归档项目（p1 已删故为空），他人项目 owner 仅在普通用户本人视图与后台账号列表可见
         with bearer_opener(boss).open(f"{base}/overview.json") as response:
+            self.assertEqual([e["id"] for e in json.load(response)["archived"]], [])
+        with bearer_opener(member).open(f"{base}/overview.json") as response:
             self.assertEqual([e["id"] for e in json.load(response)["archived"]], ["owner"])
 
     def test_stale_move_and_worker_add_after_last_project_deleted(self):

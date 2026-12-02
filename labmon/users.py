@@ -42,7 +42,7 @@ from pathlib import Path
 from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_users, is_other_member_auto, is_pool_id, pause_by, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_users, is_other_private_host, is_pool_id, pause_by, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import is_hold, other_load, pool_id_of, same_list  # noqa: F401 — 与 worker 共用唯一实现
@@ -1026,7 +1026,7 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
             auto_hosts = []
         from . import ephemeral as EP
         from .service import set_user_push
-        set_host_users(k, [], by)
+        set_host_users(k, [], by, removing=True)
         remove_pool_member(k, by)
         for pid in PJ.registered():
             PJ._set_owner(pid, None, by, previous=k)
@@ -1036,6 +1036,8 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
         del d["users"][k]
         for kind in ("sessions", "tokens"):
             d[kind] = {h: r for h, r in d[kind].items() if r.get("user") != k}
+    from . import exthost as EH
+    EH.cleanup_user_private_hosts(k, by)
     if auto_hosts:
         from . import lan as L
         from . import lease as LS
@@ -1071,6 +1073,14 @@ def listing(t: float | None = None, *, directory=False) -> dict:
             raise
         hs, host_error = [], str(e)
     owners = {pid: owner_of(pid, d["users"]) for pid in PJ.registered()}
+    arch_by_owner: dict[str, list[dict]] = {}
+    for pid, e in PJ.archived().items():
+        own = owner_of(pid, d["users"])
+        if pid and own and isinstance(e, dict):
+            arch_by_owner.setdefault(own, []).append({
+                "id": pid, "title": str(e.get("title") or pid),
+                "revision": str(e.get("revision") or e.get("t") or ""),
+            })
     for k, u in sorted(d["users"].items(), key=lambda x: (x[1].get("role") != "admin", x[0].lower())):
         ss = [_sess_view(h, r) for h, r in d["sessions"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
         ts = [_tok_view(h, r) for h, r in d["tokens"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
@@ -1080,12 +1090,13 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                     "setup": setup_until, "lock": u["lock"] if (u.get("lock") or 0) > t else None,
                     "seen": max([x["seen"] or 0 for x in ss + ts] or [0]) or None,
                     "sessions": sorted(ss, key=lambda x: -(x["seen"] or 0)), "tokens": sorted(ts, key=lambda x: -(x["t"] or 0)),
-                    # 能用的主机（主机清单 [[hosts]] 里列着这人的，#167；自动接入的组员服务器另列在 member_hosts，避免回传给 set_host_users 冲突）
-                    "hosts": [str(h["id"]) for h in hs if not h.get("member_auto") and k.lower() in host_users(h)] if u.get("role") != "admin" else None,
+                    # 能用的主机（主机清单 [[hosts]] 里列着这人的，#167/#479；排除个人私有主机与自动接入组员服务器，避免暴露私有机或分配保存时误改）
+                    "hosts": [str(h["id"]) for h in hs if not is_other_private_host(h, None) and k.lower() in host_users(h)] if u.get("role") != "admin" else None,
                     "member_hosts": [str(h["id"]) for h in hs if h.get("member_auto") and k.lower() in host_users(h)],
-                    "projects": sorted(p for p, o in owners.items() if o == k)})
+                    "projects": sorted(p for p, o in owners.items() if o == k),
+                    "archived": sorted(arch_by_owner.get(k, []), key=lambda x: x["id"])})
     pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]), "returned": bool(h.get("returned"))}
-            for h in hs if "id" in h and share_host(h) and not h.get("borrow") and not h.get("member_auto")]
+            for h in hs if "id" in h and share_host(h) and not h.get("borrow") and not is_other_private_host(h, None)]
     result = {"users": out, "admins": len(_admins(d)), "roles": ROLES, "scope_info": scope_info(), "hosts": pick}
     if directory:
         from . import fleet as F
@@ -1132,17 +1143,29 @@ def owner_of(pid: str, users: dict | None = None) -> str | None:
     return _key(_read()["users"] if users is None else users, o) if o else None
 
 
+def admin_projects(who: Ident, users: dict | None = None) -> set[str]:
+    """管理员日常工作台可见的项目集合（唯一实现，#479）：
+    仅包含本人名下项目（owner_of == who.name）与历史无主项目（owner_of is None），
+    绝不包含其他用户（含其他管理员）名下的私人项目。"""
+    u_map = _read()["users"] if users is None else users
+    return {pid for pid in PJ.registered() if owner_of(pid, u_map) in (None, who.name)}
+
+
 def owns(who: Ident, pid: str) -> bool:
     """能不能动这个项目：管理员都能；普通用户要是它的主人（owner_of）。"""
     return who.role == "admin" or owner_of(pid) == who.name
 
 
 def may_host(who: Ident, hid: str) -> bool:
-    """能不能用这台主机（worker add、status、fit、project init，只给某几台的暂停与优先）：管理员都能；普通用户要主机清单里这台的 users 列着他，
-    或是该主机所属共有型算力池的成员（只读查看/status/fit/rm；独占池直投 add 由 api.worker/reg_move 统一拦截）；
-    保留池入口 pool / pool:<id> 按 pool.member(who, pid) 判定。"""
+    """能不能用这台主机（worker add、status、fit、project init，只给某几台的暂停与优先，队列 API）：
+    - 管理员可用公共/算力池/本人主机，但不可使用他人个人私有主机（is_other_private_host，#479）；
+    - 普通用户要主机清单里这台的 users 列着他，或是该主机所属共有型算力池的成员；
+    - 保留池入口 pool / pool:<id> 按 pool.member(who, pid) 判定。"""
     if who.role == "admin":
-        return True
+        if is_pool_id(str(hid)) or str(hid).startswith("pool:"):
+            return True
+        raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
+        return not is_other_private_host(raw, who)
     from .pool import member, user_pool_hosts         # pool 在顶层 import 本模块
     if is_pool_id(str(hid)):
         try:
@@ -1220,6 +1243,8 @@ def need_room(who: Ident, pid: str) -> None:
 
 def need_host(who: Ident, hid: str) -> None:
     if not may_host(who, hid):
+        if who.role == "admin":
+            raise Denied(403, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
         raise Denied(403, f"主机 {hid} 没开给你用：找管理员在「组内服务器 → 人员」里给你开（主机清单这台的 users）")
 
 
@@ -1235,9 +1260,10 @@ def is_external_host(h: dict | None) -> bool:
 
 
 def need_external_host(who: Ident, hid: str) -> dict:
-    """外部主机改、删、测、换钥的对象鉴权（唯一实现，#114）：
+    """外部主机改、删、测、换钥的对象鉴权（唯一实现，#114/#479）：
     普通用户仅可管理本人名下（owner == who.name）的外部主机（越权或不存在统一 403，不暴露他人主机名）；
-    管理员可管理任意外部主机，但不可经外部机接口改删 SCM 平台或借用主机。返回补全后的主机配置字典。"""
+    管理员仅可管理公共外部主机（owner 为空）或本人名下外部主机，他人个人私有独立主机仅归机主本人独占管理（403），
+    且不可经外部机接口改删 SCM 平台或借用主机。返回补全后的主机配置字典。"""
     from .config import host_defaults
     raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
     if who.role != "admin":
@@ -1246,6 +1272,8 @@ def need_external_host(who: Ident, hid: str) -> dict:
         return host_defaults(raw)
     if not raw:
         raise Denied(404, f"主机清单里没有主机 {hid}")
+    if is_other_private_host(raw, who):
+        raise Denied(403, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占管理")
     if not is_external_host(raw):
         raise Denied(409, f"{hid} 不是独立外部主机（属于集群或借用主机），不能经外部主机接口修改或删除")
     return host_defaults(raw)
@@ -1304,32 +1332,85 @@ def need_reg(who: Ident, hid: str, root: str, jobs: str, pid: str | None = None,
     return next(iter(ps))
 
 
-# ---------- 普通用户看到的（#160 去掉组内，#167 只留自己的主机与项目，#442 彻底收紧多用户投影） ----------
-def _related(e: dict, acc: Access) -> bool:
-    """一条记录与他有没有关系：
-    - 共有池事件（kind=pool）严格按 project 归属本人项目过滤，绝不经池主机泄露他人迁移；
-    - 凡带有非空项目归属（project、schedule_project(e)、projects，或 override 的 guest 目标项目列表）的记录，
-      必须至少命中一个 acc.projects 才放行，严禁仅凭 host in acc.hosts 放行他人项目事件（#442）；
-    - 无项目归属的纯主机事件（如 host_down/host_up/container_new/gate 等）继续按 host/hosts 命中 acc.hosts 放行。"""
-    if e.get("kind") == "pool":
-        return e.get("project") in acc.projects
+# ---------- 视角投影与记录隔离（#160、#167、#442、#479） ----------
+def _event_projects(e: dict) -> list[str]:
+    """提取一条记录携带的全部非空项目归属（project、schedule_project、projects 及 override.guest 目标列表），供 _related 与 visible 共用。"""
     ps = [p for p in [e.get("project"), schedule_project(e), *(e.get("projects") or [])] if p]
     if e.get("kind") == "override" and e.get("okind") == "guest":
         gt = e.get("target")
         if isinstance(gt, str) and gt.strip():
             ps.extend(x.strip() for x in gt.split(",") if x.strip())
+    return ps
+
+
+def _related(e: dict, acc: Access) -> bool:
+    """一条记录与普通用户有没有关系：
+    - 共有池事件（kind=pool）严格按 project 归属本人项目过滤，绝不经池主机泄露他人迁移；
+    - 凡带有非空项目归属的记录，必须至少命中一个 acc.projects 才放行，严禁仅凭 host in acc.hosts 放行他人项目事件（#442）；
+    - 无项目归属的纯主机事件（如 host_down/host_up/container_new/gate 等）继续按 host/hosts 命中 acc.hosts 放行。"""
+    if e.get("kind") == "pool":
+        return e.get("project") in acc.projects
+    ps = _event_projects(e)
     if ps:
         return any(p in acc.projects for p in ps)
     hs = [h for h in [e.get("host"), *(e.get("hosts") or [])] if h]
     return any(h in acc.hosts for h in hs)
 
 
+def _admin_hidden_hosts(who: Ident, snap: dict | None, adm_projs: set[str]) -> set[str]:
+    """管理员视角下需要隐藏的主机 ID 集合（唯一实现，#479）：
+    他人个人私有主机（member_auto 与 standalone+private+他人 owner）+ 非管理员项目的临时主机（ephemeral）。
+    对已知存在于主机清单的主机优先使用完整配置判定，避免快照条目省略 users/user_root_prefix 误伤公共固定独立机。"""
+    hidden: set[str] = set()
+    cfg_by_id: dict[str, dict] = {}
+    try:
+        for h in user_hosts():
+            if h.get("id"):
+                hid = str(h["id"])
+                cfg_by_id[hid] = h
+                if is_other_private_host(h, who):
+                    hidden.add(hid)
+    except ConfigError:
+        pass
+    for h in (snap or {}).get("hosts") or []:
+        if not isinstance(h, dict) or not h.get("id"):
+            continue
+        hid = str(h["id"])
+        if h.get("ephemeral") and h.get("project") not in adm_projs:
+            hidden.add(hid)
+        elif hid not in cfg_by_id and is_other_private_host(h, who):
+            hidden.add(hid)
+    return hidden
+
+
+_ADMIN_OPS_KINDS = frozenset({"report", "report_triage", "account", "hostcheck", "maint", "server", "disk"})
+_ADMIN_OPS_CATS = frozenset({"op", "keepalive", "borrow"})
+
+
 def visible(who: Ident, acc: Access | None = None):
-    """给 records(see=…) 的筛选：普通用户看不到平台操作、保活、借用、共享盘、账号这几类，看板服务所在机的体检提醒（hostcheck，#166）、计划维护（maint，#165）、看板主备（server，#163）与报告处置审计（report_triage，#379），
-    组内服务器的掉线与恢复、与组内某人有关（who）的；问题报告（report）严格仅放行本人提交的（reporter == who.name，不经 _related 关联他人主机/项目，#379）；
-    剩下的也只留与他的主机或项目有关的（#167，_related）。管理员全看。"""
+    """给 records(see=…) 的筛选（#167、#379、#479）：
+    - 普通用户看不到平台操作、保活、借用、共享盘、账号、hostcheck/maint/server/report_triage、组内服务器掉线恢复及带 who 的记录；
+      问题报告（report）仅看本人提交；其余仅留与本人主机或项目有关的（_related）。
+    - 管理员保留运维/系统/组内/平台/账号/报告/共享盘类事件；凡带项目归属的队列/调度/池/会话/配置事件仅放行 admin_projects，
+      他人个人私有主机与他人临时主机的事件一律过滤。"""
     if who.role == "admin":
-        return None
+        adm_projs = admin_projects(who)
+        hidden = _admin_hidden_hosts(who, snapshot(), adm_projs)
+
+        def _see_admin(e: dict) -> bool:
+            k = e.get("kind")
+            if k in _ADMIN_OPS_KINDS or cat_of(k) in _ADMIN_OPS_CATS or str(k or "").startswith("fleet_"):
+                return True
+            hs = [str(h) for h in [e.get("host"), *(e.get("hosts") or [])] if h]
+            if any(h in hidden for h in hs):
+                return False
+            if k == "pool":
+                return e.get("project") in adm_projs
+            ps = _event_projects(e)
+            if ps:
+                return any(p in adm_projs for p in ps)
+            return True
+        return _see_admin
     acc = acc or access(who)
 
     def _see(e: dict) -> bool:
@@ -1498,9 +1579,10 @@ def _clean_work_disk(wd: dict, own: set) -> dict:
     return out
 
 
-def _clean_host_borrow(b: dict, own: set) -> dict:
-    """裁剪快照主机项上的 borrow：for/late 仅留本人项目，剔除 away，脱敏 back 进程明细。"""
-    out = {k: v for k, v in b.items() if k != "away"}
+def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
+    """裁剪快照主机项上的 borrow：for/late 仅留可见项目；普通用户剔除 away 并脱敏 back 进程明细；
+    管理员借用抽屉保留 away 与 back 供借用运维。"""
+    out = dict(b) if admin else {k: v for k, v in b.items() if k != "away"}
     if isinstance(out.get("for"), list):
         kept = [p for p in out["for"] if p in own]
         if kept:
@@ -1509,18 +1591,20 @@ def _clean_host_borrow(b: dict, own: set) -> dict:
             out.pop("for", None)
     if isinstance(out.get("late"), list):
         out["late"] = [w for w in out["late"] if isinstance(w, dict) and w.get("project") in own]
-    if isinstance(out.get("back"), list) and out["back"]:
+    if not admin and isinstance(out.get("back"), list) and out["back"]:
         out["back"] = ["对方正在使用"]
     return out
 
 
-def _clean_host(h: dict, own, allow_ph: set[str] | None = None) -> dict:
-    """普通用户的唯一主机投影函数（#442，取代 _ovr_by）：
-    彻底裁剪共享/算力池主机快照中的他人项目名、任务名、命令、路径、日志与目录明细，
-    同时为前端总览/主机页/算力池页保留匿名资源占位（GPU/内存/CPU 水位、记账预留）与他项聚合数（other_load）。"""
+def _clean_host(h: dict, own, allow_ph: set[str] | None = None, *, admin: bool = False) -> dict:
+    """共享/算力池/公共主机快照的唯一投影函数（#442/#479，管理员与普通用户共用）：
+    彻底裁剪快照中的他人项目名、任务名、命令、路径、日志与目录明细，
+    同时为前端总览/主机页/算力池页保留匿名资源占位（GPU/内存/CPU 水位、记账预留）与他项聚合数（other_load）；
+    管理员仅在借用中组内服务器（borrow 为字典）上保留借用抽屉所需的 borrow.away / watchdogs / guest.back。"""
     own_set = set(own or ())
     nh = dict(h)
     st = h.get("status")
+    is_admin_borrow = admin and isinstance(h.get("borrow"), dict)
     raw_run = [j for j in (st.get("running") or []) if isinstance(j, dict)] if isinstance(st, dict) else []
     raw_ext = [j for j in (st.get("external") or []) if isinstance(j, dict)] if isinstance(st, dict) else []
     raw_done = [r for r in (h.get("done") or []) if isinstance(r, dict)]
@@ -1536,8 +1620,8 @@ def _clean_host(h: dict, own, allow_ph: set[str] | None = None) -> dict:
     if isinstance(nh.get("work_disk"), dict):
         nh["work_disk"] = _clean_work_disk(nh["work_disk"], own_set)
     if isinstance(nh.get("borrow"), dict):
-        nh["borrow"] = _clean_host_borrow(nh["borrow"], own_set)
-    if not nh.get("standalone") and isinstance(nh.get("lw"), dict) and isinstance(nh["lw"].get("scan"), dict):
+        nh["borrow"] = _clean_host_borrow(nh["borrow"], own_set, admin=admin)
+    if not admin and not nh.get("standalone") and isinstance(nh.get("lw"), dict) and isinstance(nh["lw"].get("scan"), dict):
         sc = nh["lw"]["scan"]
         nh["lw"] = {**nh["lw"], "scan": {k: ([] if k == "top" else v) for k, v in sc.items() if k != "more"}}
 
@@ -1653,9 +1737,9 @@ def _clean_host(h: dict, own, allow_ph: set[str] | None = None) -> dict:
                             item[kf] = p[kf]
                 clean_gp.append(item)
         nst["gpu_procs"] = clean_gp
-    if "watchdogs" in nst:
+    if "watchdogs" in nst and not is_admin_borrow:
         nst["watchdogs"] = None
-    if isinstance(st.get("guest"), dict) and isinstance(st["guest"].get("back"), list) and st["guest"]["back"]:
+    if not is_admin_borrow and isinstance(st.get("guest"), dict) and isinstance(st["guest"].get("back"), list) and st["guest"]["back"]:
         nst["guest"] = {**st["guest"], "back": ["对方正在使用"]}
 
     nh["status"] = nst
@@ -1811,45 +1895,165 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
     return {**p, "compute": nc}
 
 
+def _clean_sched(sc: dict | None, own_projects: set[str]) -> dict | None:
+    """调度卡投影的唯一实现（#441/#455/#479，管理员与普通用户共用）：
+    projects 仅保留 id in own_projects，并基于全站活跃人员附纯匿名 people_n 与（有自定义权重时）people_w 供准确计算应得份额。"""
+    if not isinstance(sc, dict):
+        return sc
+    all_ps = [p for p in (sc.get("projects") or []) if isinstance(p, dict)]
+    act_pw: dict = {}
+    for p in all_ps:
+        if (p.get("use") or 0) > 0.005 or p.get("cards") or p.get("queued") or p.get("waiting"):
+            pk = p.get("pk")
+            if pk not in act_pw:
+                v = p.get("pw", 1)
+                act_pw[pk] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 1.0
+    people_n = len(act_pw)
+    has_pw = any(abs(v - 1.0) >= 1e-6 for v in act_pw.values())
+    extra_sc = {"people_w": round(sum(act_pw.values()), 3)} if has_pw else {}
+    return {**sc, "projects": [p for p in all_ps if p.get("id") in own_projects], "people_n": people_n, **extra_sc}
+
+
+def _allow_pool_heads(snap: dict, pool_ids: set[str], own_projects: set[str], pool_view: dict | None) -> set[str]:
+    """计算允许在 _clean_host 中保留的 status.pool_heads 键集合（管理员与普通用户共用）。"""
+    allow_ph: set[str] = set()
+    if not pool_ids or not own_projects:
+        return allow_ph
+
+    def _add_ph(phid: str, root: str, jobs: str) -> None:
+        nr, nj = _nrm(root), _nrm(jobs)
+        for j in {jobs, nj}:
+            allow_ph.add(f"{phid}|{nr}|{j}")
+            allow_ph.add(f"{nr}|{j}")
+
+    for x in snap.get("regs") or []:
+        phid = str(x.get("host") or "")
+        if not is_pool_id(phid):
+            continue
+        pid = pool_id_of(phid)
+        if not pid:
+            try:
+                rp = resolve_pool(phid)
+                pid = rp["id"] if rp else None
+            except ConfigError:
+                pid = None
+        if pid not in pool_ids:
+            continue
+        for q in x.get("queues") or []:
+            if q.get("project") in own_projects and q.get("root") and q.get("jobs"):
+                _add_ph(phid, q["root"], q["jobs"])
+    if isinstance(pool_view, dict):
+        for v in (pool_view.get("lists") or {}).values():
+            if v.get("pool") in pool_ids and v.get("project") in own_projects and v.get("root") and v.get("jobs"):
+                _add_ph(v.get("pool_host") or f"pool:{v['pool']}", v["root"], v["jobs"])
+    return allow_ph
+
+
+def _clean_admin_wake(wake: list | None, adm_projs: set[str], hidden: set[str]) -> list:
+    """管理员快照 wake 裁剪：仅保留系统级及命中 admin_projects 且不在隐藏主机上的唤醒消息。"""
+    out: list = []
+    for w in wake or []:
+        if not isinstance(w, dict):
+            continue
+        if w.get("host") and str(w["host"]) in hidden:
+            continue
+        job = w.get("job")
+        if isinstance(job, (list, tuple)) and job and job[0] and job[0] not in adm_projs:
+            continue
+        ps = w.get("projects")
+        if isinstance(ps, list) and ps:
+            kept = [p for p in ps if p in adm_projs]
+            if not kept:
+                continue
+            out.append({**w, "projects": kept})
+        else:
+            out.append(w)
+    return out
+
+
 def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
-    """看的人能看到的全局快照。管理员默认排除他人自动接入的组员服务器（is_other_member_auto，#236）：
-    从 hosts、occ、regs（active）中移除，避免混入管理员自用主机与项目视图；fleet 全量保留（含实时样本与 manage），
-    若管理员本人恰好是某台 member_auto 的归属人则照常保留。
-    普通用户按白名单取（#17、#211、#442）：VIEW_KEYS 原样；主机只留给他看的（他能用的、所属共有池的、他的项目有车道的），
-    并经唯一主机投影 _clean_host 彻底裁剪他人项目/任务/命令/路径/日志/存储/份额明细（仅留匿名资源占位供页面画水位与他项聚合数）；
-    时间线占用 occ 经唯一 clean_occ 脱敏他人项目/任务/车道名；
-    项目、已归档的、挪法建议、配色只留他的，登记只留那些主机上他项目的清单（#167）；
-    共享盘经 disk.person_storage 仅保留总盘概况与本人目录/告警（叠加可见 scanner 与本人项目的 ours）；
-    服务器经 _self_fleet 仅保留持有人是本人的服务器（scope="self"，借用中脱敏对方进程并保留借用人名）；
-    共有型算力池经 pool.summary 仅保留所属池聚合概况与本人待放清单（非成员为 None，#212）；
-    主备只给 role 与一句通用的话；提醒（notices）、给实验会话的消息（wake）、看板服务所在机的体检（hostcheck，#166）给空值，记录的分类去掉组内的那几类。
-    调度卡（sched，#441）只留本人项目（projects 仅保留 id in acc.projects），移除所有他人项目条目，并附全站活跃人数 people_n 供前端准确计算本人应得份额。"""
+    """看的人能看到的全局快照（#17、#211、#236、#442、#479）：
+    - 管理员保留运维管理字段（fleet、disk（仅 ours 按本人/无主项目裁剪）、pool（保留全池架构/成员/权重/主机水位与聚合待放/nofit 计数，待放明细仅本人/无主项目）、
+      hostcheck、server、event_cats、event_kinds、lan、generated、avatars、my_colab），
+      日常工作台数据严格按 admin_projects(who) 与可见主机（排除他人个人私有主机与非管理员项目 ephemeral 主机）投影脱敏：
+      projects / archived / rebalance / colors / regs / sched / occ / wake / notices 均收口，剩余公共/池主机经 _clean_host 脱敏他人任务；
+      管理员快照严禁写入 access 字段（与 overview_js/app.js 角色切换判定严格对应，避免无限刷新）。
+    - 普通用户按白名单取（VIEW_KEYS 原样；主机只留给他看的并经 _clean_host 投影；occ 经 clean_occ 脱敏；
+      共享盘经 disk.person_storage；服务器经 _self_fleet；共有池经 pool.summary；调度卡经 _clean_sched）。"""
     if not snap:
         return snap
     from . import ephemeral as EP
+    from . import pool as PO
     my_colab = EP.colab_view(who.name)
     av_map = avatars_map(who)
     if who.role == "admin":
-        hidden = {str(h.get("id")) for h in snap.get("hosts") or [] if is_other_member_auto(h, who)}
-        if not hidden and my_colab is None and not av_map:
-            return snap
-        out = dict(snap)
+        adm_projs = admin_projects(who)
+        hidden = _admin_hidden_hosts(who, snap, adm_projs)
+        vis_hosts = {str(h.get("id")) for h in snap.get("hosts") or [] if isinstance(h, dict) and h.get("id") and str(h.get("id")) not in hidden}
+        pool_view = PO.summary(snap.get("pool"), who, own_projects=adm_projs)
+        pool_ids = {str(p["id"]) for p in (pool_view or {}).get("pools") or [] if isinstance(p, dict) and p.get("id")}
+        allow_ph = _allow_pool_heads(snap, pool_ids, adm_projs, pool_view)
+
+        out = {k: v for k, v in snap.items() if k not in ("access", "host_notices")}
         if av_map:
             out["avatars"] = av_map
         if my_colab is not None:
             out["my_colab"] = my_colab
-        if hidden:
-            out["hosts"] = [h for h in snap.get("hosts") or [] if str(h.get("id")) not in hidden]
-            if isinstance(snap.get("projects"), list):
-                out["projects"] = [_clean_proj_compute(p, hidden=hidden) for p in snap["projects"]]
-            if isinstance(snap.get("occ"), dict):
-                out["occ"] = {k: v for k, v in snap["occ"].items() if str(k) not in hidden}
-            if isinstance(snap.get("regs"), list):
-                out["regs"] = [x for x in snap["regs"] if not (x.get("state") == "active" and str(x.get("host")) in hidden)]
+        out["hosts"] = [_clean_host(h, adm_projs, allow_ph, admin=True) for h in snap.get("hosts") or []
+                        if isinstance(h, dict) and str(h.get("id")) not in hidden]
+        if isinstance(snap.get("projects"), list):
+            out["projects"] = [_clean_proj_compute(p, hidden=hidden) for p in snap["projects"]
+                               if isinstance(p, dict) and p.get("id") in adm_projs]
+        if isinstance(snap.get("archived"), list):
+            out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
+        if isinstance(snap.get("rebalance"), dict):
+            out["rebalance"] = {k: v for k, v in snap["rebalance"].items() if k in adm_projs}
+        if isinstance(snap.get("colors"), dict):
+            out["colors"] = {k: v for k, v in snap["colors"].items() if k in adm_projs}
+        if isinstance(snap.get("regs"), list):
+            out["regs"] = [
+                {**x, "queues": None if x.get("queues") is None else [q for q in x["queues"] if q.get("project") in adm_projs]}
+                for x in snap["regs"]
+                if isinstance(x, dict) and str(x.get("host")) not in hidden
+            ]
+        if isinstance(snap.get("occ"), dict):
+            out["occ"] = clean_occ({k: v for k, v in snap["occ"].items() if str(k) in vis_hosts}, adm_projs)
+        if "sched" in snap:
+            out["sched"] = _clean_sched(snap.get("sched"), adm_projs)
+        if "pool" in snap:
+            out["pool"] = pool_view
+        dk = snap.get("disk")
+        if isinstance(dk, dict) and isinstance(dk.get("ours"), dict):
+            ours = dk["ours"]
+            out["disk"] = {
+                **dk,
+                "ours": {
+                    **ours,
+                    "dirs": [x for x in ours.get("dirs") or [] if isinstance(x, dict) and x.get("p") in adm_projs],
+                    "projects": {k: v for k, v in (ours.get("projects") or {}).items() if k in adm_projs},
+                },
+            }
+        hidden_msgs = {m for hid, ms in (snap.get("host_notices") or {}).items()
+                       if str(hid) in hidden for m in (ms or [])}
+        # 过滤可见公共/算力池主机上属于他人项目的缺文件任务告警，避免在 notices/notice_groups 泄露他人任务名与路径（#479）
+        for h in (snap.get("hosts") or []):
+            if not isinstance(h, dict):
+                continue
+            hlbl = h.get("label") or h.get("id") or ""
+            for w in ((h.get("status") or {}).get("waiting") or []):
+                if isinstance(w, dict) and w.get("miss") and w.get("name") and w.get("project") and w.get("project") not in adm_projs:
+                    hidden_msgs.add(f"{hlbl} 的 {w['name']} {w.get('why') or ''}")
+        if isinstance(snap.get("notices"), list):
+            out["notices"] = [m for m in snap["notices"] if m not in hidden_msgs]
+        if isinstance(snap.get("notice_groups"), dict):
+            out["notice_groups"] = {k: [m for m in (v or []) if m not in hidden_msgs] for k, v in snap["notice_groups"].items()}
+        out.pop("host_notices", None)
+        out.pop("user_notices", None)
+        if isinstance(snap.get("wake"), list):
+            out["wake"] = _clean_admin_wake(snap["wake"], adm_projs, hidden)
         return out
     acc = acc or access(who, snap)
     person, _ = person_of(who.name)
-    from . import pool as PO
     try:
         u_pools = PO.user_pools(who)
         my_pool_ids = set(u_pools)
@@ -1857,33 +2061,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
         pool_view = PO.summary(snap.get("pool"), who, acc)
     except ConfigError:
         my_pool_ids, my_pools, pool_view = set(), [], None
-    allow_ph: set[str] = set()
-    if my_pool_ids and acc.projects:
-        def _add_ph(phid: str, root: str, jobs: str) -> None:
-            nr, nj = _nrm(root), _nrm(jobs)
-            for j in {jobs, nj}:
-                allow_ph.add(f"{phid}|{nr}|{j}")
-                allow_ph.add(f"{nr}|{j}")
-        for x in snap.get("regs") or []:
-            phid = str(x.get("host") or "")
-            if not is_pool_id(phid):
-                continue
-            pid = pool_id_of(phid)
-            if not pid:
-                try:
-                    rp = resolve_pool(phid)
-                    pid = rp["id"] if rp else None
-                except ConfigError:
-                    pid = None
-            if pid not in my_pool_ids:
-                continue
-            for q in x.get("queues") or []:
-                if q.get("project") in acc.projects and q.get("root") and q.get("jobs"):
-                    _add_ph(phid, q["root"], q["jobs"])
-        if isinstance(pool_view, dict):
-            for v in (pool_view.get("lists") or {}).values():
-                if v.get("pool") in my_pool_ids and v.get("project") in acc.projects and v.get("root") and v.get("jobs"):
-                    _add_ph(v.get("pool_host") or f"pool:{v['pool']}", v["root"], v["jobs"])
+    allow_ph = _allow_pool_heads(snap, my_pool_ids, acc.projects, pool_view)
     out = {k: snap[k] for k in VIEW_KEYS if k in snap}
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
@@ -1899,20 +2077,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     out["occ"] = clean_occ({k: v for k, v in occ.items() if k in acc.hosts}, acc.projects) if isinstance(occ, dict) else {}
     sv = snap.get("server")
     out["server"] = {"role": sv.get("role"), "say": STANDBY_SAY if sv.get("role") == "standby" else ""} if isinstance(sv, dict) else None
-    sc = snap.get("sched")
-    if isinstance(sc, dict):                          # 调度卡仅留本人项目（#441/#455），附纯匿名全站活跃人数 people_n 与总权重分母 people_w 供计算应得份额
-        all_ps = [p for p in (sc.get("projects") or []) if isinstance(p, dict)]
-        act_pw: dict = {}
-        for p in all_ps:
-            if (p.get("use") or 0) > 0.005 or p.get("cards") or p.get("queued") or p.get("waiting"):
-                pk = p.get("pk")
-                if pk not in act_pw:
-                    v = p.get("pw", 1)
-                    act_pw[pk] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 1.0
-        people_n = len(act_pw)
-        has_pw = any(abs(v - 1.0) >= 1e-6 for v in act_pw.values())
-        extra_sc = {"people_w": round(sum(act_pw.values()), 3)} if has_pw else {}
-        out["sched"] = {**sc, "projects": [p for p in all_ps if p.get("id") in acc.projects], "people_n": people_n, **extra_sc}
+    if isinstance(snap.get("sched"), dict):
+        out["sched"] = _clean_sched(snap.get("sched"), acc.projects)
     dk = snap.get("disk")
     out["disk"] = DK.person_storage(person, snap)
     if isinstance(out["disk"], dict) and isinstance(dk, dict):

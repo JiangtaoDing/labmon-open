@@ -1919,9 +1919,9 @@ class AuthTest(unittest.TestCase):
         st_a, _, bd_a = self.call(self.lan + "/p/own/events.json", tok=admin)
         self.assertEqual(st_a, 200, bd_a)
         ev_a = json.loads(bd_a)
-        self.assertEqual(ev_a["colors"], {"own": "#111111", "secret-proj": "#222222"})
+        # #479：管理员视角同样按 admin_projects 裁剪 colors 与 clean_occ（own 属 amy 被隐藏，secret-proj 因 bob 未开账号算无主项目保留）
+        self.assertEqual(ev_a["colors"], {"secret-proj": "#222222"})
         self.assertEqual({x["p"] for x in ev_a["occ"]["h-shared"]}, {"secret-proj"})
-
         # 2. GET /records.json：共享主机上他人项目事件全部拦截，纯主机事件与本人项目事件放行
         log_events([
             {"kind": "host_down", "host": "h-shared", "msg": "h-shared 掉线"},
@@ -1940,7 +1940,9 @@ class AuthTest(unittest.TestCase):
         self.assertNotIn("secret", rbd_u.decode())
         rc_a, _, rbd_a = self.call(self.lan + "/records.json", tok=admin)
         self.assertEqual(rc_a, 200, rbd_a)
-        self.assertIn("完成 secret_done", [r["msg"] for r in json.loads(rbd_a)["rows"]])
+        msgs_a = [r["msg"] for r in json.loads(rbd_a)["rows"]]
+        self.assertIn("完成 secret_done", msgs_a)
+        self.assertNotIn("开始 own_job", msgs_a)
 
         # 3. GET /api/hosts：普通用户按 SELF_BORROW_KEYS 裁剪 borrow（剔除 for/away/holder），且 borrow_text 不报错
         hc_u, _, hbd_u = self.call(self.lan + "/api/hosts", tok=amy)
@@ -1958,6 +1960,44 @@ class AuthTest(unittest.TestCase):
         ba = json.loads(hbd_a)["hosts"][0]["borrow"]
         self.assertEqual(ba["for"], ["secret-proj"])
         self.assertTrue(ba["away"])
+
+    def test_admin_blocked_from_other_private_host_and_no_static_index_fallback(self):
+        """#479：GET / 移除未过滤静态 index.html 回退；管理员经 HTTP 对他人个人私有主机执行队列/worker/override/init/host/reg 操作一律 403 硬拦截。"""
+        admin = make_token("boss", role="admin", scopes=("admin", "read", "project", "deploy"))
+        PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
+        K.hosts_file().write_text(
+            '[[hosts]]\nid = "ext-amy"\nssh = "u@203.0.113.88"\nstandalone = true\nshare = "private"\nowner = "amy"\nusers = ["amy"]\n'
+        )
+        # 1. GET / 无 snapshot.json 时即使存在未过滤 index.html 也返回 503，绝不回退泄露静态页
+        (state_dir() / "index.html").write_text("<html>UNFILTERED_SECRET_STATIC</html>")
+        snap_f = state_dir() / "snapshot.json"
+        if snap_f.exists():
+            snap_f.unlink()
+        st_idx, _, bd_idx = self.call(self.lan + "/", tok=admin)
+        self.assertEqual(st_idx, 503)
+        self.assertNotIn("UNFILTERED_SECRET_STATIC", bd_idx.decode())
+
+        # 2. 管理员对他人个人私有主机 ext-amy 的所有使用与运维路由均 403 拒绝
+        for path, body in (
+            ("/api/worker/start", {"host": "ext-amy"}),
+            ("/api/worker/stop", {"host": "ext-amy"}),
+            ("/api/worker/status", {"host": "ext-amy"}),
+            ("/api/worker/add", {"host": "ext-amy", "args": ["/tmp/p", "q.txt"], "project": "p-boss"}),
+            ("/api/queue/new", {"project": "p-boss", "host": "ext-amy", "jobs": "q.txt"}),
+            ("/api/queue/add", {"project": "p-boss", "host": "ext-amy", "jobs": "q.txt", "lines": ["j1 | echo hi"]}),
+            ("/api/queue/kill", {"project": "p-boss", "host": "ext-amy", "job": "j1"}),
+            ("/api/override/drain", {"target": "ext-amy"}),
+            ("/api/override/pause", {"target": "p-boss", "hosts": ["ext-amy"]}),
+            ("/api/project/init", {"host": "ext-amy", "name": "p-boss"}),
+            ("/api/host/return", {"id": "ext-amy"}),
+            ("/reg/move", {"to": "ext-amy", "items": [{"project": "p-boss", "root": "/tmp/p", "jobs": "q.txt", "host": "pub-1"}]}),
+            ("/reg/rm", {"host": "ext-amy", "project": "p-boss", "items": [{"root": "/tmp/p", "jobs": "q.txt"}]}),
+        ):
+            with self.subTest(path=path):
+                st, _, bd = self.call(self.lan + path, body=body, tok=admin)
+                self.assertEqual(st, 403, f"{path} 应 403 硬拦截他人私有机，实际 {st}: {bd}")
+        st_qls, _, bd_qls = self.call(self.lan + "/api/queue/ls?project=p-boss&host=ext-amy", tok=admin)
+        self.assertEqual(st_qls, 403, bd_qls)
 
     def test_standby_precedes_object_permissions(self):
         amy = make_token("amy", role="user", scopes=("project",))
@@ -3690,14 +3730,19 @@ class ResetHistApiTest(unittest.TestCase):
                     self.assertEqual((rf["rules"][0]["project"], rf["rules"][0]["tag"], rf["rules"][0]["name"]),
                                      ("p_alice", "heavy", "train"))
 
-                    # 4. all 目标：管理员对 p_bob 写入，bob 独立/共享目录写入；随后核对 ext1（属 alice）的 _hist_payload 只透传 p_alice 的 resets，不泄露 p_bob
+                    # 4. all 目标（#479）：管理员 reset-hist all 自动排除他人私有机 ext1（绝不写入 alice 私有机），同时核对 ext1 的 _hist_payload 只透传 p_alice 的 resets
                     with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
                         st, out = self._post(base, "/api/worker/reset-hist", admin_tok, {
                             "host": "all", "project": "p_bob", "tag": "t_bob",
                         })
                     self.assertEqual(st, 200, out)
                     self.assertEqual(out["rc"], 0, out)
-                    self.assertTrue((ext_home / "hist_reset.json").is_file())
+                    self.assertFalse((ext_home / "hist_reset.json").is_file(), "#479 管理员 reset-hist all 绝不得写入他人个人私有主机")
+                    # 管理员指定单台他人私有机 ext1 也必须 403 硬拦截
+                    st_priv, _ = self._post(base, "/api/worker/reset-hist", admin_tok, {
+                        "host": "ext1", "project": "p_bob", "tag": "t_bob",
+                    })
+                    self.assertEqual(st_priv, 403)
                     ext_h = {"id": "ext1", "standalone": True, "owner": "alice"}
                     hp = OV._hist_payload(ext_h, [{"id": "p_alice", "lanes": []}, {"id": "p_bob", "lanes": []}], time.time(), {})
                     self.assertIsNotNone(hp)

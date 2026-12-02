@@ -86,7 +86,7 @@ const projAlerts = () => { const by = new Map(); for (const p of D.projects) for
 const myHosts = () => [...new Set([...(ME?.hosts || []), ...D.hosts.map(h => h.id)])];
 // 普通用户是否属于至少一个有主机的共有型算力池（#212）：算作已有可用算力，不再弹无可用主机提示
 const hasPoolCompute = () => !!(ME?.pools?.length || (D.pool?.pools || []).some(p => (p.total ?? p.hosts?.length ?? 0) > 0));
-const visibleProject = id => !!id && (!LIVE || !!ME?.admin || D.projects.some(p => p.id === id));
+const visibleProject = id => !!id && (!LIVE || D.projects.some(p => p.id === id));
 const projName = (id, {always = false, plain = false} = {}) => {
   if (!id || !always && D.projects.length < 2 && (!LIVE || ME?.admin)) return "";
   const t = D.projects.find(p => p.id === id)?.title || id;

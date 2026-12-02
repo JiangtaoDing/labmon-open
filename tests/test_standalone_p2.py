@@ -668,12 +668,21 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
         self.assertIn("cpu_quota", for_host2(h_py2)["sched.json"])
         self.assertIsNone(for_host2(h_py2)["sched.json"]["cpu_quota"])
 
-        # 5. 回归：管理员清空外部主机 owner="" 后归属归零且原用户失去可见性
+        # 5. 回归（#479）：他人个人私有外部主机仅归本人独占管理（管理员 403 硬拦截），管理员本人私有机仍可清空 owner 转为公共机
         EH.add_external({"id": "ext-own", "ssh": "u@203.0.113.91", "owner": "amy"}, self.boss)
         self.assertIn("ext-own", U.access(self.amy, {}).allowed)
-        r_clr = EH.edit_external("ext-own", {"owner": ""}, self.boss)
+        for fn in (
+            lambda: EH.edit_external("ext-own", {"owner": ""}, self.boss),
+            lambda: EH.remove_external("ext-own", self.boss, force=True),
+            lambda: EH.test_external("ext-own", self.boss),
+            lambda: EH.key_external("ext-own", self.boss),
+        ):
+            with self.assertRaises(U.Denied) as cm:
+                fn()
+            self.assertEqual(cm.exception.code, 403)
+        EH.add_external({"id": "ext-boss", "ssh": "u@203.0.113.92", "owner": "boss"}, self.boss)
+        r_clr = EH.edit_external("ext-boss", {"owner": ""}, self.boss)
         self.assertIsNone(r_clr["host"]["owner"])
-        self.assertNotIn("ext-own", U.access(self.amy, {}).allowed)
 
         # 6. 回归：切换外部主机 data_root 后 overview._SENT 缓存失效，新目录能完整收到 sched.json
         O._SENT[("ext-py", "sched.json")] = {"standalone": True}
@@ -701,16 +710,20 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
         r2 = EH.edit_external("mac-amy", {"allow_outside_root": False}, self.amy)
         self.assertFalse(r2["host"]["allow_outside_root"])
 
-        # 2. 公共多人共享主机：默认关闭，仅管理员可配；私有转公共且未显式开启时自动复位为关闭
+        # 2. 管理员无法修改他人私有外部机 mac-amy（#479：403 拦截）；管理员本人私有外部机转公共多人共享机且未显式开启时自动复位 allow_outside_root=False
         EH.edit_external("mac-amy", {"allow_outside_root": True}, self.amy)
-        r_pub = EH.edit_external("mac-amy", {"owner": "", "users": ["amy", "bob"]}, self.boss)
+        with self.assertRaises(U.Denied) as cm:
+            EH.edit_external("mac-amy", {"owner": "", "users": ["amy", "bob"]}, self.boss)
+        self.assertEqual(cm.exception.code, 403)
+        EH.add_external({"id": "mac-boss", "transport": "agent", "owner": "boss", "allow_outside_root": True}, self.boss)
+        r_pub = EH.edit_external("mac-boss", {"owner": "", "users": ["amy", "bob"]}, self.boss)
         self.assertFalse(r_pub["host"]["allow_outside_root"])
         # 管理员可显式为公共主机开启
-        r_pub_on = EH.edit_external("mac-amy", {"allow_outside_root": True}, self.boss)
+        r_pub_on = EH.edit_external("mac-boss", {"allow_outside_root": True}, self.boss)
         self.assertTrue(r_pub_on["host"]["allow_outside_root"])
         # 普通用户无法修改公共主机（403）
         with self.assertRaises(U.Denied) as cm:
-            EH.edit_external("mac-amy", {"allow_outside_root": False}, self.amy)
+            EH.edit_external("mac-boss", {"allow_outside_root": False}, self.amy)
         self.assertEqual(cm.exception.code, 403)
 
         # 3. CLI labmon host add/edit --allow-outside-root / --no-allow-outside-root 透传

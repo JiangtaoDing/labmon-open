@@ -1890,8 +1890,16 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertTrue(EP._file("colab-live").is_file(), "批量清理必须跳过在线实例")
         self.assertTrue(EP._file("colab-bob").is_file(), "普通用户批量清理不得影响他人项目")
 
-        # 管理员可清理任意项目的已结束临时主机（colab-bob）
+        # #479：管理员工作台批量/单台清理均按 admin_projects 过滤，绝不误删他人项目（proj-b）的 colab-bob
         code, body = self._req("/api/ephemeral/cleanup", {"host_id": "colab-bob"}, token=self.boss_tok)
+        self.assertEqual(code, 403)
+        self.assertTrue(EP._file("colab-bob").is_file())
+        code, body = self._req("/api/ephemeral/cleanup", {}, token=self.boss_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["removed"], [])
+        self.assertTrue(EP._file("colab-bob").is_file(), "管理员批量清理绝不得误删他人 Colab 记录")
+        # bob 本人可清理自己项目的 colab-bob
+        code, body = self._req("/api/ephemeral/cleanup", {"host_id": "colab-bob"}, token=self.bob_tok)
         self.assertEqual(code, 200)
         self.assertFalse(EP._file("colab-bob").is_file())
 
@@ -2328,11 +2336,11 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
         self.assertEqual(dbob["total_gpu_hours"], 0.0)
         self.assertEqual(dbob["instances"], [])
 
-        # 管理员 boss 可见全部项目（含 proj-a 与 proj-b）
+        # #479：管理员 boss 的 Colab 用量统计仅汇总本人/无主项目（proj-b），绝不混入 amy 的 proj-a
         code, dboss = self._get("/api/ephemeral/usage?days=7", token=self.boss_tok)
         self.assertEqual(code, 200)
-        self.assertAlmostEqual(dboss["total_gpu_hours"], 3.5, delta=0.05)
-        self.assertIn("colab-l4-b", {x["host_id"] for x in dboss["instances"]})
+        self.assertAlmostEqual(dboss["total_gpu_hours"], 1.0, delta=0.05)
+        self.assertEqual({x["host_id"] for x in dboss["instances"]}, {"colab-l4-b"})
 
     def test_cpu_only_zero_gpu_hours_concurrent_cu_union_and_dst_boundary(self):
         """Codex P2 回归：纯 CPU 保留 0 GPU 卡时、同实例并发任务按并集计 CU 不重复计费、跨夏令时自然日边界准确。"""

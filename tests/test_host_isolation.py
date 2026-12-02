@@ -624,13 +624,17 @@ class SshKeyIsolationTest(unittest.TestCase):
         self.assertFalse(kh1.exists())
 
     def test_private_key_never_enters_backup_or_api_hosts(self):
+        from labmon import users as U
         info = P.ensure_ssh_key("alice", "ext-1")
         self.hf.write_text(
             '[[hosts]]\nid = "ext-1"\nssh = "u@203.0.113.1"\nplatform_kind = "other"\n'
             'owner = "alice"\nssh_key = "managed"\nlease_until = "2026-12-20 18:00"\n'
         )
+        # #479：他人个人私有机不对管理员/全局暴露，仅机主本人可见
+        self.assertEqual(A.hosts()["hosts"], [])
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k")
         # api.hosts 只含逻辑模式与指纹，不含私钥路径或原文
-        got = A.hosts()["hosts"][0]
+        got = A.hosts(who=alice)["hosts"][0]
         self.assertEqual(got["ssh_key_mode"], "managed")
         self.assertEqual(got["ssh_key_fp"], info["fingerprint"])
         self.assertEqual((got["platform_kind"], got["share"], got["standalone"]), ("other", "private", True))

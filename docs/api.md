@@ -114,17 +114,17 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/fleet/manage`（组员服务器切换接入本人调度 / 仅监控，#224） | `project`；`own="fleet_manage"`：普通用户仅限持有人本人（`users.need_holder`，非持有人或不存在 403），管理员须具平台操作许可（`users.can_ops`）；仅主服务可写 |
 | `POST /api/ephemeral/push`（推模式临时主机心跳上报，#213、#281） | `project`；校验 `project` 归属（`users.need_project`），单请求 ≤ 128 KiB，仅主服务可写 |
 | `GET /api/ephemeral/colab`、`POST /api/ephemeral/colab`（个人 Colab 额度摘要，#281） | `GET` 要 `read`，`POST` 要 `project` 或浏览器会话（`own="self"`，单请求 ≤ 8 KiB，仅主服务可写）；按登录用户严格隔离，仅本人可见 |
-| `GET /api/ephemeral/usage`（临时主机近期用量汇总，#395） | `read`；仅支持 `days=7\|30`（默认 7，非法回 400）；普通用户严格按有权查看的项目（`users.access(who).projects`）过滤历史与实时任务，管理员可见全部项目 |
+| `GET /api/ephemeral/usage`（临时主机近期用量汇总，#395、#479） | `read`；仅支持 `days=7\|30`（默认 7，非法回 400）；普通用户按 `users.access(who).projects`、管理员按 `users.admin_projects(who)`（本人名下 + 无主项目）过滤历史与实时任务，不汇总他人私人项目的临时主机 |
 | `POST /api/ephemeral/<host_id>/stop`（临时主机单向远程安全停机，#288、#444） | `project` 或浏览器会话（`own="ephemeral_stop"`，仅主服务可写）；普通用户对不存在或非本人项目统一回 403 防枚举，已离线回 409；管理员不存在回 404 |
-| `POST /api/ephemeral/cleanup`（清理已结束临时主机记录，#366） | `project` 或浏览器会话（`own="ephemeral_cleanup"`，上限 8 KiB，仅主服务可写）；按所属项目校验写权限（`users.need_project`），活跃在线实例拦截回 409，仅删状态与曲线、保留 `usage.jsonl` |
+| `POST /api/ephemeral/cleanup`（清理已结束临时主机记录，#366、#479） | `project` 或浏览器会话（`own="ephemeral_cleanup"`，上限 8 KiB，仅主服务可写）；普通用户按本人项目、管理员批量清理按 `users.admin_projects(who)` 过滤（不误删他人临时主机记录），活跃在线实例拦截回 409，仅删状态与曲线、保留 `usage.jsonl` |
 | `GET /api/project/<id>/(status\|disk\|records)`（实验会话的只读命令，#52） | `read`；普通用户只看自己的项目（`users.need_project`） |
 | `POST /project/owner`、`/project/delete` | `admin`，只给管理员 |
 | `GET /api/queue/ls`、`GET /api/queue/log`（受控队列查看与受限任务日志尾部读取，#304、#402） | `read`；`own="queue"`：必传 `project`，普通用户仅可查本人项目与有权使用的主机/共有池，备用看板回 409 `standby`；`/api/queue/log` 强制校验已登记队列与日志路径围栏（最多 64 KiB） |
 | `POST /api/queue/(add\|rm\|move\|par\|new\|kill)`（受控队列原子增删挪行、调并行数、新建登记与终止运行中任务，#304、#336、#340） | `project`；`own="queue"`，仅主服务可写，单请求 ≤ 256 KiB；强制核 `users.need_project`、`users.need_host`/池成员、目标登记/运行实例归属 `project` 与共有池可选 `user_root_prefix` 目录围栏，每次写入记入 `queue_edit` / `kill` 审计日志 |
 | `POST /api/wait`、`/api/project/<id>/check`、`/api/project/init`、`/api/worker/(add\|rm\|status\|fit\|clean\|reset-hist)`、`/api/override/(pause\|resume)`（[命令行](#命令行162)） | `project`；普通用户只改自己下的暂停，项目级的与带 `--host` 的同一条（`users.need_pause`，#16、#27），且仅回显当前目标项目指令（#444）；`worker/status` 普通用户查具体单机按本人项目集合脱敏并复用 `other_load` 匿名聚合他人负载；`worker/fit` 与 `worker/clean` 普通用户必须指定本人名下 `--project`（`users.need_project` 校验）；`worker/reset-hist` 必传 `project` 且至少传 `tag` 或 `name`（#300） |
 | `POST /api/notify/send`（实验会话主动推送，#370） | `project`；`own="body"`：核 `users.need_project` 与项目已登记，仅主服务可发（`lease.need`，备用回 409），单请求 ≤ 16 KiB；普通用户项目推给项目主人，管理员项目推给触发者本人（不群发全体管理员）；受白名单、时段、中国节假日与 10 分钟冷却 + 24h 30/100 条限流约束 |
-| `POST /api/hosts/external`、`PUT /api/hosts/external/<id>`、`DELETE /api/hosts/external/<id>`、`POST /api/hosts/external/<id>/(test\|key\|token)`（外部主机双入口，#114、#402） | `project`；支持 `transport = "ssh" \| "agent"` 与防卡顿软上限 `mem_quota_gb` / `vram_quota_gb`。管理员按 `users.can_ops`（内网或已开公网平台操作，命令行需 `admin` 令牌），可配置公共固定机 `users = [...]`；普通用户仅可自助增删改测本人名下私有外部机（上限 `USER_EXT_HOSTS = 3` 台，强制 `standalone=true`、`share="private"`，`ssh` 模式强制 `ssh_key="managed"`、`agent` 模式自动颁发绑定单台的 `lma_` 令牌，禁 `ssh=""`、回环/链路本地与组内机冲突，`users.need_external_host`） |
-| `POST /api/worker/(stop\|limit)` | 双路径鉴权（`own="worker_ctrl"`，#483）：管理员须具 `admin` 作用域；普通用户可用 `project` 令牌或浏览器会话对本人名下独立外部主机（`users.need_external_host`）自助停止与限流 worker，非本人主机一律 403 |
+| `POST /api/hosts/external`、`PUT /api/hosts/external/<id>`、`DELETE /api/hosts/external/<id>`、`POST /api/hosts/external/<id>/(test\|key\|token)`（外部主机双入口，#114、#402、#479） | `project`；支持 `transport = "ssh" \| "agent"` 与防卡顿软上限 `mem_quota_gb` / `vram_quota_gb`。管理员按 `users.can_ops`（内网或已开公网平台操作，命令行需 `admin` 令牌），可配置公共固定机 `users = [...]` 与本人名下私有独立机，**不可查看、修改、删除、测连通或轮换他人个人私有主机**；普通用户仅可自助增删改测本人名下私有外部机（上限 `USER_EXT_HOSTS = 3` 台，强制 `standalone=true`、`share="private"`，`ssh` 模式强制 `ssh_key="managed"`、`agent` 模式自动颁发绑定单台的 `lma_` 令牌，禁 `ssh=""`、回环/链路本地与组内机冲突，`users.need_external_host`） |
+| `POST /api/worker/(stop\|limit)` | 双路径鉴权（`own="worker_ctrl"`，#483、#479）：管理员须具 `admin` 作用域（且不可操作他人个人私有主机）；普通用户可用 `project` 令牌或浏览器会话对本人名下独立外部主机（`users.need_external_host`）自助停止与限流 worker，非本人主机一律 403 |
 | `POST /api/override/(drain\|undrain)` | `admin`，只给管理员 |
 | `POST /api/borrow`、`/api/host/(return\|restore)` | `admin`，只给管理员；公网须开启账号许可 |
 | `POST /api/password`、`/api/tokens/add`、`POST /api/revoke`、`/api/push`、`/api/push/test`、`POST /api/account/avatar`、`DELETE /api/account/avatar` | 浏览器会话（`account`；头像写操作另过 `lease.need`，仅主服务可写，#458） |
@@ -160,6 +160,12 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 - 第一次推一个新项目时成为项目主人。已登记项目的读取、推送、等待、立即采集、项目级暂停与优先、配置、归档和恢复都要核对主人。没有有效主人账号的项目归管理员。管理员改主人后，下一次请求按新主人核对。
 - 主机清单的自用主机项可写 `users = ["账号名"]`，按账号名授权。带主机的调度指令及 `worker status`、`fit`、`project init` 都要通过主机权限核对。只能开放经 SSH 访问的远端主机。本机执行型主机和回环 SSH 主机仅供管理员使用。同一台远端主机上的任务以共享的系统账号运行，只给可以相互信任的人开这台主机。获准的已归还主机可通过代办移除该账号自己项目的登记。
 - 共有型算力池入口 `pool`（默认池或单池自动指向）与 `pool:<id>` 按池成员核对（`pool.member`，[fleet.md「算力池」](fleet.md#算力池)）；池成员同时获准只读查看所属池内主机（`status`/`fit` 与页面主机页），当池为 `exclusive = true`（缺省）时，`worker add <单台>`、`POST /reg/move` 与 `POST /project/compute` 勾选单台对所有人（含管理员）一律拦截并引导改用池入口。
+
+## 管理员工作台隔离与个人私有主机边界（#479）
+
+- **管理员日常工作台（`/`、`/overview.json`、`/records.json`、`/p/<id>/events.json`）**：按 `users.admin_projects(who)`（本人名下项目 + 历史无主项目）裁剪 `projects`、`archived`、`rebalance`、`colors`、`regs`、`sched`（保留匿名 `people_n`/`people_w`）、`disk.ours`、`notices` 与 `wake`；排除他人个人私有主机（`config.is_other_private_host`）与非管理员项目的临时/Colab 主机；公共与算力池主机与普通用户共用 `users._clean_host`、`users.clean_occ` 脱敏他人任务明细（仅借用中组内服务器保留借用抽屉字段）。`/` 一律现渲染，不再回退读取磁盘上未过滤的静态 `index.html`。
+- **完整保留管理员运维视图**：`fleet`（SCM 组内服务器全量）、`pool`（共有算力池管理、成员与权重，他人待放清单仅暴露聚合 `pending`/`nofit` 计数而不暴露路径与任务名）、`disk`（共享盘全局）、`hostcheck`、`server`、`avatars`、人员与账号管理（`GET /api/users`、`#/fleet/people`，含账号名下项目汇总与项目移交/删归档等后台操作）、问题报告与部署体检均完整保留。
+- **他人个人私有主机严格独占**：他人名下 `standalone=true, share="private"` 独立主机与他人 `member_auto` 主机经唯一判定 `config.is_other_private_host(h, who)` 对管理员同样不可见、不可用（`/api/hosts`、`/api/pools/options`、`/api/users` 分配主机下拉均排除；`POST /project/compute`、`/api/queue/*`、`/api/worker/*`、`/api/override/*`、`/api/hosts/external/<id>*` 均硬拦截回 403，仅 `users.remove` 删号清理不受阻断）；其掉线/恢复/租期提醒仅经 `per_host` 推给机主本人，绝不进全局 `notices`。
 - 增加、搬动登记还要核对项目主人、目标主机及清单是否已登记在别的项目名下。移除登记要能在看板上查到这条登记属于自己的项目。刚登记的清单还未采集到时，等下一轮再试。普通用户增加、移除、搬动登记或归档时，远端 worker 也要核对登记归属。旧版 worker 会拒绝这些操作，请管理员更新。
 - 整台主机或全局的操作仍由管理员执行。
 

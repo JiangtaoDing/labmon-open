@@ -192,12 +192,19 @@ borrow_since = "2026-12-01 08:00"
 borrow_returned = "2026-12-01 09:30"
 borrow_for = ["p1"]
 """)
-        sc_stale = PJ.compute_scope("p1", who=self.admin_id)
+        sc_stale = PJ.compute_scope("p1", who=self.amy_id)
         self.assertEqual(sc_stale["static_hosts"], ["ext-1"])
         self.assertEqual(sc_stale["pools"], [])
         self.assertEqual(sc_stale["borrowed_hosts"], [])
         self.assertEqual(sc_stale["stale"], ["srv-a", "pool:gpu"])
         self.assertEqual(sc_stale["hosts"], {"ext-1"})
+        # #479：管理员视角不可见也不得使用他人私有独立主机 ext-1
+        sc_adm_stale = PJ.compute_scope("p1", who=self.admin_id)
+        self.assertEqual(sc_adm_stale["static_hosts"], [])
+        self.assertNotIn("ext-1", sc_adm_stale["hosts"])
+        self.assertIsNotNone(PJ.check_compute_target("p2", "ext-1", who=self.admin_id))
+        with self.assertRaises(C.ConfigError):
+            PJ.set_compute("p2", ["ext-1"], "boss", who=self.admin_id)
 
         # 5. 一键清理失效项（仅传有效项）成功落盘并清空 stale
         PJ.set_compute("p1", ["ext-1"], "amy", who=self.amy_id)

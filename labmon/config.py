@@ -423,10 +423,45 @@ def is_other_member_auto(h: dict | None, who=None) -> bool:
     return not owner or owner != name
 
 
+def is_other_private_host(h: dict | None, who=None) -> bool:
+    """判断主机 h 是否属于他人（非 who 本人）的个人私有主机（唯一实现，#479）：
+    - 自动接入的组员服务器（member_auto）：复用 is_other_member_auto(h, who)；
+    - 独立私有主机（is_standalone(h) 且 host_share(h) == "private"）：有明确归属账号 owner 时，
+      who 为 None（全局/非本人视角）视为他人私有返回 True；
+      who 为账号名或带 .name 的 Ident 时，归属账号与 who 一致返回 False，其余返回 True；
+      未设 owner（公共独立机或无主独立机）返回 False。
+    个人私有主机默认严格仅归 owner 本人独占使用与管理，即便管理员也不应可见、可用或代管。"""
+    if not h:
+        return False
+    if is_other_member_auto(h, who):
+        return True
+    if not is_standalone(h) or host_share(h) != "private" or is_public_standalone(h):
+        return False
+    owner = str(h.get("owner") or "").strip().lower()
+    if not owner:
+        return False
+    if who is None:
+        return True
+    name = (who.name if hasattr(who, "name") else str(who)).strip().lower()
+    return owner != name
+
+
+def is_admin_private_host(h: dict) -> bool:
+    """判断主机 h 是否属于管理员账号的个人私有主机（供历史无主项目后台采集与前台管理员权限对齐，#479）。"""
+    if not h or not is_other_private_host(h, None):
+        return False
+    owner = member_owner(h) if h.get("member_auto") else str(h.get("owner") or "").strip().lower()
+    if not owner:
+        return False
+    from .users import account as _account
+    acc = _account(owner)
+    return bool(acc and acc.get("role") == "admin")
+
+
 def own_hosts(who=None, *, hosts: list[dict] | None = None) -> list[dict]:
-    """在用主机中排除他人私有的 member_auto 主机（唯一实现，#236）：管理员总览/CLI 默认主机列表共用。"""
+    """在用主机中排除他人个人私有主机（唯一实现，#236/#479）：管理员总览/CLI 默认主机列表共用。"""
     src = active_hosts() if hosts is None else hosts
-    return [h for h in src if not is_other_member_auto(h, who)]
+    return [h for h in src if not is_other_private_host(h, who)]
 
 
 _UNSET = object()
@@ -443,11 +478,11 @@ def _project_owner(pid: str | None, owner=_UNSET):
 
 
 def project_host_for_owner(h: dict, owner=None) -> dict:
-    """将用户级主机清单里的主机适配为某项目（主人为 owner）视角的主机条目（唯一实现，#244）：
-    - 非他人 member_auto 主机原样返回；
-    - 属于他人的 member_auto 主机（例如项目历史上曾借用、现已归还并由持有人自动接入）一律降级为已归还态，
+    """将用户级主机清单里的主机适配为某项目（主人为 owner）视角的主机条目（唯一实现，#244/#479）：
+    - 非他人个人私有主机原样返回；历史无主项目（owner is None）归管理员使用，同步放行管理员名下的个人私有主机；
+    - 属于他人的个人私有主机（含 member_auto 与他人私有独立机）一律降级为已归还态，
       剥离 SSH/探针/实时字段（保留历史 borrow_returned 与共享盘代读所需字段），绝不当成本项目在用主机采集或计入 KPI。"""
-    if not is_other_member_auto(h, owner):
+    if not is_other_private_host(h, owner) or (owner is None and is_admin_private_host(h)):
         return h
     out = {
         "id": str(h["id"]),
@@ -722,6 +757,8 @@ def is_public_standalone(h: dict | None) -> bool:
     或已授权普通用户（host_users 非空）且非单一 owner 私有个人机。"""
     if not h or not is_standalone(h) or h.get("borrow") or h.get("member_auto"):
         return False
+    if h.get("public_standalone"):
+        return True
     if h.get("user_root_prefix"):
         return True
     us = host_users(h)
@@ -734,9 +771,11 @@ def is_public_standalone(h: dict | None) -> bool:
 
 
 @_hosts_edit
-def set_host_users(name: str, hosts: list[str], by: str) -> str:
-    """「组内服务器 → 人员」里改一个普通用户能用哪些主机（#167）：主机清单各 [[hosts]] 块的 users 里加上或去掉 name，只改动到的那几块的这一行
-    （去空了删掉这一行）。hosts 里不在主机清单的报错。返回说明。"""
+def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = False) -> str:
+    """「组内服务器 → 人员」里改一个普通用户能用哪些主机（#167/#479）：主机清单各 [[hosts]] 块的 users 里加上或去掉 name，只改动到的那几块的这一行
+    （去空了删掉这一行）。hosts 里不在主机清单的报错。
+    removing=False（常规分配）：禁止将他人个人私有主机分配给 name，且跳过 name 本人私有独立机避免前端未展示时误删其 users；
+    removing=True（users.remove 删号清理）：照常清空 name 在所有主机中的 users 项。返回说明。"""
     p, low = hosts_file(), name.strip().lower()
     lines = p.read_text().splitlines(keepends=True) if p.exists() else []
     bl = _blocks(lines, "[[hosts]]")
@@ -748,14 +787,21 @@ def set_host_users(name: str, hosts: list[str], by: str) -> str:
     local = sorted(hid for hid in hosts if not share_host(raw.get(hid)))
     if local:
         raise ConfigError(f"看板本机不能开给普通用户：{'、'.join(local)}")
+    if not removing:
+        priv = sorted(hid for hid in hosts if is_other_private_host(raw.get(hid), name))
+        if priv:
+            raise ConfigError(f"他人个人私有主机不能分配给 {name}：{'、'.join(priv)}")
     add, rm = [], []
     for s, end, bid in reversed(bl):
         if not bid:
             continue
-        cur = [str(x) for x in raw.get(bid, {}).get("users") or []] if isinstance(raw.get(bid, {}).get("users"), list) else []
+        rh = raw.get(bid, {})
+        cur = [str(x) for x in rh.get("users") or []] if isinstance(rh.get("users"), list) else []
         has = low in [x.strip().lower() for x in cur]
         want = bid in hosts
         if has == want:
+            continue
+        if not removing and not want and is_other_private_host(rh, None) and not is_other_private_host(rh, name):
             continue
         new = cur + [name] if want else [x for x in cur if x.strip().lower() != low]
         (add if want else rm).append(bid)
@@ -1543,8 +1589,8 @@ def _resolve_hosts(cfg: dict, owner=_UNSET) -> None:
         if "id" not in h:
             raise ConfigError("[[hosts]] 缺 id")
         raw = user.get(str(h["id"]), {})
-        if is_other_member_auto(raw, eff_owner):
-            base = project_host_for_owner(raw, eff_owner)
+        base = project_host_for_owner(raw, eff_owner)
+        if base is not raw:
             merged = _merge_host(base, {k: v for k, v in h.items() if k not in ("ssh", "port", "checks", "mounts", "worker", "returned")})
             merged["returned"] = base["returned"]
             hosts.append(merged)
@@ -2227,7 +2273,7 @@ def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[s
     scope_hosts 非 None 时（#417）：按项目级可用算力范围（projects.compute_scope）唯一收口——范围内主机按 scope_hosts 顺序补全并前置，
     不在范围内但仍有队列或仍在跑跨机任务（extra_hosts）的主机保留并标 out_of_scope=True（仅代读的标 reader_only=True），无队列的历史僵尸主机直接丢弃。"""
     eff_owner = _project_owner(cfg.get("id"), owner)
-    hosts = [_norm_host(project_host_for_owner(h, eff_owner)) if is_other_member_auto(h, eff_owner) else h for h in cfg["hosts"]]
+    hosts = [_norm_host(project_host_for_owner(h, eff_owner)) if is_other_private_host(h, eff_owner) else h for h in cfg["hosts"]]
     ids = {h["id"] for h in hosts}
     pool: list = []                                   # 用户级主机清单里、项目还没有的主机（补全过），要用时才读
 

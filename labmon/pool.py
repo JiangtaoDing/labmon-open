@@ -1056,10 +1056,10 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
     }
 
 
-def manage_data(snap: dict | None = None) -> dict:
+def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict:
     """管理员 GUI 新建/编辑算力池所需的候选数据（GET /api/pools/options，仅内网管理员调用，绝不下发给普通用户）。
-    实时读取 hosts.toml 与 users.json，返回当前池定义（含 user_root_prefix）、候选 [[hosts]]（含 worker_home、已归属池、是否源自组内及可撤回状态）、
-    尚未接入 [[hosts]] 的 [[fleet.servers]] 组内服务器只读摘要与可登记状态（复用 config.member_manage_state，零 SSH）与已开通普通账号列表。"""
+    实时读取 hosts.toml 与 users.json，返回当前池定义（含 user_root_prefix）、候选 [[hosts]]（含 worker_home、已归属池、是否源自组内及可撤回状态；
+    自动排除他人个人私有主机，#479）、尚未接入 [[hosts]] 的 [[fleet.servers]] 组内服务器只读摘要与可登记状态（复用 config.member_manage_state，零 SSH）与已开通普通账号列表。"""
     snap = snapshot() if snap is None else snap
     hf = CF.hosts_file()
     raw = CF._read_toml(hf) if hf.exists() else {}
@@ -1082,6 +1082,8 @@ def manage_data(snap: dict | None = None) -> dict:
         if h.get("borrow_until"):
             h["borrow"] = {"holder": h.get("borrow_from"), "swap": True}
         hd = CF.host_defaults(h)
+        if CF.is_other_private_host(hd, who):
+            continue
         hid = hd["id"]
         returned = bool(hd.get("returned"))
         standalone = CF.is_standalone(hd)
@@ -1200,15 +1202,30 @@ def manage_data(snap: dict | None = None) -> dict:
 
 # ---------- 权限裁剪与命令行状态排版 ----------
 def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
-            pool_map: dict[str, dict] | None = None) -> dict | None:
-    """按查看者身份投影全局快照的 pool 字段（users.view 唯一实现）：
-    - 管理员原样看到所有共有池、成员列表、权重分布、各主机明细与全部待放清单；
+            pool_map: dict[str, dict] | None = None, *, own_projects: set[str] | None = None) -> dict | None:
+    """按查看者身份投影全局快照的 pool 字段（users.view 唯一实现，#212/#479）：
+    - 管理员保留所有共有池的完整管理视图（主机水位、成员列表、权重分布与聚合 pending/nofit 计数），
+      待放清单 lists 仅保留管理员本人/无主项目（admin_projects），绝不泄露他人待放清单路径与任务名；
     - 普通池成员仅看到所属共有池聚合概况、池内主机只读摘要与本池成员权重分布（member_weights / shares 只读透明，剥离原始 members 列表），待放清单仅留本人项目；
     - 非池成员返回 None（不可见池概况）。"""
     if not isinstance(snap_pool, dict):
         return None
+    raw_lists = snap_pool.get("lists") if isinstance(snap_pool.get("lists"), dict) else {}
     if who.role == "admin":
-        return snap_pool
+        if snap_pool.get("error"):
+            return snap_pool
+        adm_projs = U.admin_projects(who) if own_projects is None else set(own_projects)
+        nofit_by_pool: dict[str, int] = {}
+        for v in raw_lists.values():
+            if isinstance(v, dict) and not v.get("done") and v.get("nofit") and v.get("pool"):
+                pid = str(v["pool"])
+                nofit_by_pool[pid] = nofit_by_pool.get(pid, 0) + 1
+        pools_out = [
+            {**p, "nofit": nofit_by_pool.get(str(p.get("id")), 0)} if isinstance(p, dict) else p
+            for p in snap_pool.get("pools") or []
+        ]
+        lists_out = {k: v for k, v in raw_lists.items() if isinstance(v, dict) and v.get("project") in adm_projs}
+        return {"pools": pools_out, "lists": lists_out}
     if snap_pool.get("error"):
         return None
     pm = CF.pools() if pool_map is None else pool_map
@@ -1220,14 +1237,14 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
                  for p in snap_pool.get("pools") or [] if p.get("id") in allowed_ids]
     if not pools_out:
         return None
-    lists_out = {k: v for k, v in (snap_pool.get("lists") or {}).items()
-                 if v.get("pool") in allowed_ids and v.get("project") in acc.projects}
+    lists_out = {k: v for k, v in raw_lists.items()
+                 if isinstance(v, dict) and v.get("pool") in allowed_ids and v.get("project") in acc.projects}
     return {"pools": pools_out, "lists": lists_out}
 
 
 def status_text(pcfg: dict, snap: dict | None, *, own: bool = False, projects: set[str] | None = None, now: float | None = None) -> str:
     """`labmon worker status pool[:<id>]` 排版输出：池摘要、各主机在线/空卡/负载、待放清单与原因、当前份额摘要。
-    own=True（普通用户）时只列本人项目的待放清单，主机负载用脱敏 other_load_text，绝不泄露他人项目名。"""
+    own=True 或传了 projects 时只列允许项目的待放清单（他人待放仅列聚合计数），主机负载用脱敏 other_load_text，绝不泄露他人项目名与路径。"""
     now = time.time() if now is None else now
     snap = snap or {}
     pid, phid = pcfg["id"], pcfg["host_id"]
@@ -1253,8 +1270,10 @@ def status_text(pcfg: dict, snap: dict | None, *, own: bool = False, projects: s
         ld_txt = other_load_text(ld, now=now, show_until=True) or "空闲"
         lines.append(f"  主机 {hid}：在线，空 {free_g}/{len(gs)} 张卡{drain}；{ld_txt}")
     pl = ((snap.get("pool") or {}).get("lists") or {})
-    pending = [v for v in pl.values() if v.get("pool") == pid and not v.get("done")
-               and (not own or v.get("project") in (projects or set()))]
+    all_pending = [v for v in pl.values() if v.get("pool") == pid and not v.get("done")]
+    restrict = own or projects is not None
+    pending = [v for v in all_pending if not restrict or v.get("project") in (projects or set())]
+    other_pend = len(all_pending) - len(pending)
     if pending:
         lines.append(f"待放清单（{len(pending)} 条）：")
         for v in pending:
@@ -1262,12 +1281,18 @@ def status_text(pcfg: dict, snap: dict | None, *, own: bool = False, projects: s
             why = v.get("why") or "等待下一轮落机"
             tag = " [放不下]" if v.get("nofit") else ""
             lines.append(f"  {v['project']} {v['root']}/{v['jobs']}（队首 {v.get('head') or '—'}，等 {waited or '—'}）：{why}{tag}")
+        if other_pend > 0 and not own:
+            other_nofit = sum(1 for v in all_pending if v not in pending and v.get("nofit"))
+            lines.append(f"  （另有 {other_pend} 条他人待放清单" + (f"，其中 {other_nofit} 条放不下" if other_nofit else "") + "）")
+    elif other_pend > 0 and not own:
+        other_nofit = sum(1 for v in all_pending if v.get("nofit"))
+        lines.append(f"待放清单：{other_pend} 条（他人待放" + (f"，其中 {other_nofit} 条放不下" if other_nofit else "") + "）")
     else:
         lines.append("待放清单：无")
     sc = snap.get("sched") or {}
     projs = sc.get("projects") or []
     if projs:
-        if own:
+        if restrict:
             mine = [p for p in projs if p.get("id") in (projects or set())]
             if mine:
                 bits = "；".join(f"{p['id']} 近期 {p.get('use', 0):.1f} 卡·时（占 {p.get('cards', 0):g} 卡）" for p in mine)

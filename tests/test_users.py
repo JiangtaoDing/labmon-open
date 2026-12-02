@@ -549,7 +549,12 @@ class ViewTest(UsersBase):
                 "event_cats": [["link", "连接"], ["op", "平台操作"], ["queue", "队列"]],
                 "disk": {"df": {"free": 1}, "owners": [{"name": "zz"}], "names": ["zz"], "owners_set": {}, "colors": {"zz": "#000"},
                          "alerts": [{"key": "low"}, {"key": "burst:zz"}, {"key": "over:zz"}]}}
-        self.assertIs(U.view(boss, snap), snap)
+        va = U.view(boss, snap)
+        self.assertEqual(va["fleet"], snap["fleet"])
+        self.assertEqual(va["notices"], snap["notices"])
+        self.assertEqual(va["wake"], snap["wake"])
+        self.assertEqual(va["hostcheck"], snap["hostcheck"])
+        self.assertNotIn("access", va)
         acc = U.Access({"p"}, {"h"}, {"h"})
         v = U.view(amy, snap, acc)
         self.assertEqual((v["fleet"], v["notices"], v["wake"], v["hosts"]), (None, [], [], [{"id": "h"}]))
@@ -558,10 +563,14 @@ class ViewTest(UsersBase):
         self.assertIsNone(v["pool"])
         self.assertEqual([c[0] for c in v["event_cats"]], ["link", "queue"])
         see = U.visible(amy, acc)
-        self.assertIsNone(U.visible(boss))
+        see_boss = U.visible(boss)
+        self.assertIsNotNone(see_boss)
         rows = [{"kind": "host_down", "host": "h"}, {"kind": "fleet_down"}, {"kind": "fleet_renew"}, {"kind": "guard_start"}, {"kind": "borrow"},
                 {"kind": "disk"}, {"kind": "account"}, {"kind": "hostcheck"}, {"kind": "config", "who": "zz"}, {"kind": "config"}, {"kind": "config", "host": "h"}, {"kind": "done", "project": "p"}]
         self.assertEqual([r["kind"] for r in rows if see(r)], ["host_down", "config", "done"])
+        # 管理员保留全部运维/系统记录，仅过滤非本人项目记录（p 未登记给 boss）
+        self.assertEqual([r["kind"] for r in rows if see_boss(r)],
+                         ["host_down", "fleet_down", "fleet_renew", "guard_start", "borrow", "disk", "account", "hostcheck", "config", "config", "config"])
 
     def test_user_view_drops_old_pool_observed(self):
         # #12 删了算力池，但部署前写的 snapshot.json 里还有 pool_observed（各项目的节点观测与尝试回执）；
@@ -769,9 +778,11 @@ class ViewTest(UsersBase):
                 ],
             },
         }
-        # 管理员保持全量不变
+        # #479：管理员同样只看本人/无主项目（这里均未归属 boss 故 projects=[]），保留匿名 people_n=3，且公共机 status.share 不泄露他人项目
         va = U.view(boss, snap)
-        self.assertEqual([p["id"] for p in va["sched"]["projects"]], ["p1", "secret-other", "idle-third", "unlisted-proj"])
+        self.assertEqual(va["sched"]["projects"], [])
+        self.assertEqual(va["sched"]["people_n"], 3)
+        self.assertNotIn("secret-other", json.dumps(va, ensure_ascii=False))
         self.assertIn("share", va["hosts"][0]["status"])
 
         # 有项目的普通用户：仅留本人项目，绝不含他人项目 ID/状态；people_n = 3（pk-amy, pk-bob, None；idle-third 不活跃不计入）
@@ -845,9 +856,12 @@ class ViewTest(UsersBase):
             va = U.view(boss, snap)
             vu = U.view(amy, snap, U.Access({"p1"}, {"srv-a"}, {"srv-a"}))
             vc = U.view(carol, snap, U.Access(set(), set(), set()))
-        # 1. 管理员全量保留
+        # 1. #479：管理员保留完整池管理（members/member_weights/shares/pending），但待放明细 lists 剥离非本人项目
         self.assertEqual(va["pool"]["pools"][0]["member_weights"], {"amy": 2})
-        self.assertEqual(len(va["pool"]["lists"]), 2)
+        self.assertEqual(va["pool"]["pools"][0]["members"], ["amy", "bob"])
+        self.assertEqual(va["pool"]["lists"], {})
+        self.assertEqual(va["sched"]["people_w"], 3.0)
+        self.assertNotIn("secret-other", json.dumps(va["sched"], ensure_ascii=False))
         # 2. 本池普通成员 amy：调度卡带纯匿名 people_w=3.0、绝不含他人项目；主机 status.share 剥离 person_weight；
         #    本池 pool 只读保留 shares 与 member_weights，剥离原始 members，待放清单只留本人 p1
         self.assertEqual([p["id"] for p in vu["sched"]["projects"]], ["p1"])
@@ -1038,8 +1052,11 @@ class ViewTest(UsersBase):
             },
             "colors": {"my-proj": "#111", "secret-proj": "#222"},
         }
-        # 管理员视图原样保留
-        self.assertIs(U.view(boss, snap), snap)
+        # #479：管理员公共主机视图同样经 _clean_host 彻底脱敏他人任务/命令/路径/日志，且绝不含 access
+        v_boss = U.view(boss, snap)
+        self.assertNotIn("access", v_boss)
+        self.assertNotIn("secret_train.py", json.dumps(v_boss["hosts"], ensure_ascii=False))
+        self.assertNotIn("secret_train_job", json.dumps(v_boss["occ"], ensure_ascii=False))
 
         acc = U.Access({"my-proj"}, {"shared-1"}, {"shared-1"})
         v = U.view(amy, snap, acc)
@@ -1379,6 +1396,268 @@ class AvatarTest(unittest.TestCase):
         self.assertTrue(U.avatar_path("alice", "png").is_file())
         U.remove("alice", "boss")
         self.assertFalse(U.avatar_path("alice", "png").exists())
+
+
+class AdminIsolation479Test(UsersBase):
+    """#479：多用户与管理员视角彻底隔离 + 他人个人私有主机默认即便管理员也不可见、不可用。"""
+
+    def test_is_other_private_host_and_admin_projects_and_view_projection(self):
+        from labmon import config as CF, overview as OV, projects as PJ, serve as SV
+        self.admin()
+        fixtures.add_account("alice", "user", "boss", t=T0)
+        fixtures.add_account("bob", "user", "boss", t=T0)
+        fixtures.add_account("boss2", "admin", "boss", t=T0)
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k1")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k2")
+
+        # 1. is_other_private_host 唯一判定
+        h_alice = {"id": "ext-a", "standalone": True, "share": "private", "owner": "alice", "ssh": "u@203.0.113.10"}
+        h_boss = {"id": "ext-boss", "standalone": True, "share": "private", "owner": "boss", "ssh": "u@203.0.113.11"}
+        h_pub = {"id": "pub-sa", "standalone": True, "share": "private", "ssh": "u@203.0.113.12"}
+        h_ma = {"id": "ma-a", "member_auto": True, "member_account": "alice", "users": ["alice"]}
+        self.assertTrue(CF.is_other_private_host(h_alice, boss))
+        self.assertFalse(CF.is_other_private_host(h_alice, alice))
+        self.assertTrue(CF.is_other_private_host(h_alice, None))
+        self.assertFalse(CF.is_other_private_host(h_boss, boss))
+        self.assertTrue(CF.is_other_private_host(h_boss, None))
+        self.assertFalse(CF.is_other_private_host(h_pub, boss))
+        self.assertFalse(CF.is_other_private_host(h_pub, None))
+        self.assertTrue(CF.is_other_private_host(h_ma, boss))
+        self.assertFalse(CF.is_other_private_host(h_ma, alice))
+
+        # 2. admin_projects：本人 + 历史无主，排除 alice / bob / boss2
+        PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
+        PJ.put_config("p-legacy", 'id = "p-legacy"\n', owner=None)
+        PJ.put_config("p-alice", 'id = "p-alice"\n', owner="alice")
+        PJ.put_config("p-boss2", 'id = "p-boss2"\n', owner="boss2")
+        self.assertEqual(U.admin_projects(boss), {"p-boss", "p-legacy"})
+
+        # 3. users.view 管理员分支全字段隔离 + 严禁写 access + 保留运维字段
+        snap = {
+            "generated": T0, "lan": {"ok": True}, "event_kinds": {"done": "跑完"}, "event_cats": [["link", "连接"], ["op", "平台操作"]],
+            "fleet": {"servers": [{"id": "s1", "holder": "ALICE"}], "mine": []},
+            "hostcheck": {"t": T0}, "server": {"role": "primary", "id": "main"},
+            "hosts": [
+                {"id": "pub-1", "label": "公共机 1", "worker_up": True, "status": {
+                    "running": [
+                        {"project": "p-boss", "name": "boss_run", "gpus": ["G0"], "cmd": "python boss.py"},
+                        {"project": "p-alice", "name": "alice_secret_job", "gpus": ["G1"], "cmd": "python alice_secret.py"},
+                    ],
+                    "waiting": [{"project": "p-alice", "name": "alice_wait"}],
+                }},
+                h_alice,
+                h_boss,
+                h_ma,
+                {"id": "colab-alice", "ephemeral": True, "project": "p-alice"},
+                {"id": "colab-boss", "ephemeral": True, "project": "p-boss"},
+            ],
+            "projects": [
+                {"id": "p-boss", "compute": {"hosts": ["pub-1", "ext-a"], "static_hosts": ["pub-1", "ext-a"], "configured": ["pub-1", "ext-a"]}},
+                {"id": "p-legacy"},
+                {"id": "p-alice"},
+            ],
+            "archived": [{"id": "p-boss"}, {"id": "p-alice"}],
+            "rebalance": {"p-boss": {"text": "ok"}, "p-alice": {"text": "secret"}},
+            "colors": {"p-boss": "#111", "p-alice": "#222"},
+            "regs": [
+                {"host": "pub-1", "state": "active", "queues": [
+                    {"project": "p-boss", "root": "/d/b", "jobs": "q.txt"},
+                    {"project": "p-alice", "root": "/d/a", "jobs": "secret.txt"},
+                ]},
+                {"host": "ext-a", "state": "active", "queues": [{"project": "p-alice", "root": "/a", "jobs": "q.txt"}]},
+            ],
+            "occ": {
+                "pub-1": [
+                    {"p": "p-boss", "n": "boss_run", "lane": "L1", "t0": T0 - 10, "t1": T0 + 10, "g": [0], "st": "run"},
+                    {"p": "p-alice", "n": "alice_secret_job", "lane": "秘密", "t0": T0 - 10, "t1": T0 + 10, "g": [1], "st": "run"},
+                ],
+                "ext-a": [{"p": "p-alice", "n": "alice_ext", "lane": "L", "t0": T0 - 10, "t1": T0 + 10, "g": [0], "st": "run"}],
+            },
+            "sched": {
+                "cap_min": 30, "hl_h": 24, "use_sum": 10.0,
+                "projects": [
+                    {"id": "p-boss", "pk": "pk-boss", "pw": 1, "use": 4.0, "cards": 1},
+                    {"id": "p-alice", "pk": "pk-alice", "pw": 2, "use": 6.0, "cards": 1},
+                ],
+            },
+            "disk": {
+                "df": {"free": 100}, "owners": [{"name": "ALICE", "b": 10}],
+                "ours": {"dirs": [{"p": "p-boss", "b": 1}, {"p": "p-alice", "b": 2}],
+                         "projects": {"p-boss": {"b": 1}, "p-alice": {"b": 2}}},
+            },
+            "pool": {
+                "pools": [{"id": "gpu", "host_id": "pool:gpu", "members": ["alice"], "pending": 2, "placed": 0}],
+                "lists": {
+                    "/d/b|q.txt": {"pool": "gpu", "project": "p-boss", "root": "/d/b", "jobs": "q.txt", "nofit": False},
+                    "/d/a|s.txt": {"pool": "gpu", "project": "p-alice", "root": "/d/a", "jobs": "secret.txt", "nofit": True},
+                },
+            },
+            "notices": ["公共机 1 掉线", "ext-a 掉线"],
+            "host_notices": {"ext-a": ["ext-a 掉线"], "pub-1": ["公共机 1 掉线"]},
+            "wake": [
+                {"key": "k1", "projects": ["p-boss"], "msg": "boss wake"},
+                {"key": "k2", "projects": ["p-alice"], "msg": "alice wake"},
+                {"key": "k3", "host": "ext-a", "msg": "ext-a wake"},
+                {"key": "k4", "msg": "sys wake"},
+            ],
+        }
+        va = U.view(boss, snap)
+        self.assertNotIn("access", va, "管理员快照绝不可写 access，否则触发 app.js 无限刷新")
+        self.assertNotIn("host_notices", va)
+        self.assertEqual([h["id"] for h in va["hosts"]], ["pub-1", "ext-boss", "colab-boss"])
+        self.assertEqual([p["id"] for p in va["projects"]], ["p-boss", "p-legacy"])
+        self.assertEqual(va["projects"][0]["compute"]["hosts"], ["pub-1"])
+        self.assertEqual([a["id"] for a in va["archived"]], ["p-boss"])
+        self.assertEqual(list(va["rebalance"]), ["p-boss"])
+        self.assertEqual(list(va["colors"]), ["p-boss"])
+        self.assertEqual([x["host"] for x in va["regs"]], ["pub-1"])
+        self.assertEqual([q["project"] for q in va["regs"][0]["queues"]], ["p-boss"])
+        self.assertEqual(list(va["occ"]), ["pub-1"])
+        self.assertEqual(va["occ"]["pub-1"][1]["n"], "他人占用")
+        self.assertEqual([p["id"] for p in va["sched"]["projects"]], ["p-boss"])
+        self.assertEqual((va["sched"]["people_n"], va["sched"]["people_w"]), (2, 3.0))
+        self.assertEqual(va["fleet"]["servers"][0]["id"], "s1")
+        self.assertEqual(va["disk"]["owners"][0]["name"], "ALICE")
+        self.assertEqual(list(va["disk"]["ours"]["projects"]), ["p-boss"])
+        self.assertEqual(va["pool"]["pools"][0]["members"], ["alice"])
+        self.assertEqual(va["pool"]["pools"][0]["nofit"], 1)
+        self.assertEqual(list(va["pool"]["lists"]), ["/d/b|q.txt"])
+        self.assertEqual(va["notices"], ["公共机 1 掉线"])
+        self.assertEqual([w["key"] for w in va["wake"]], ["k1", "k4"])
+        dumped_work = json.dumps({k: va[k] for k in ("hosts", "projects", "archived", "rebalance", "colors", "regs", "occ", "sched", "notices", "wake")}, ensure_ascii=False)
+        for secret in ("alice_secret_job", "alice_secret.py", "alice_wait", "ext-a", "ma-a", "colab-alice"):
+            self.assertNotIn(secret, dumped_work)
+
+        # 4. listing / set_host_users / 无主项目前后台一致 / remove 清理私有独立主机（且不误删多人公共独立主机）
+        hf = CF.hosts_file()
+        hf.write_text(
+            '[[hosts]]\nid = "pub-1"\nssh = "u@192.0.2.1"\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "pub-sa-multi"\nssh = "u@203.0.113.12"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice", "bob"]\n\n'
+            '[[hosts]]\nid = "ext-a"\nssh = "u@203.0.113.10"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "ext-boss"\nssh = "u@203.0.113.11"\nstandalone = true\nshare = "private"\nowner = "boss"\nusers = ["boss"]\n'
+        )
+        # 4a. 归档项目在 U.listing() 中仍可查到（含 revision 及历史无 revision 回退 t，供管理员在人员管理中恢复/永久删除），绝不进工作台 D.archived
+        PJ.put_config("p-a-arch", 'id = "p-a-arch"\ntitle = "A归档"\n', owner="alice")
+        PJ.put_config("p-a-old", 'id = "p-a-old"\ntitle = "A旧归档"\n', owner="alice")
+        PJ._save({
+            "p-a-arch": {"id": "p-a-arch", "title": "A归档", "t": T0, "revision": "rev123"},
+            "p-a-old": {"id": "p-a-old", "title": "A旧归档", "t": T0},
+        })
+        lst = U.listing()
+        self.assertEqual([h["id"] for h in lst["hosts"]], ["pub-1", "pub-sa-multi"])
+        u_alice = next(u for u in lst["users"] if u["name"] == "alice")
+        self.assertEqual(u_alice["hosts"], ["pub-1", "pub-sa-multi"])
+        self.assertEqual(u_alice["archived"], [
+            {"id": "p-a-arch", "title": "A归档", "revision": "rev123"},
+            {"id": "p-a-old", "title": "A旧归档", "revision": str(T0)},
+        ])
+        # 4b. 历史无主项目 p-legacy 在前台管理员身份与后台无身份（who=None）下对 ext-boss/ext-a 权限判定完全一致，且 config.load 不崩溃
+        sc_fg = PJ.compute_scope("p-legacy", who=boss)
+        sc_bg = PJ.compute_scope("p-legacy", who=None)
+        self.assertIn("ext-boss", sc_fg["hosts"])
+        self.assertIn("ext-boss", sc_bg["hosts"])
+        self.assertNotIn("ext-a", sc_fg["hosts"])
+        self.assertNotIn("ext-a", sc_bg["hosts"])
+        raw_map = {h["id"]: h for h in CF.active_hosts()}
+        self.assertFalse(CF.project_host_for_owner(raw_map["ext-boss"], None).get("returned"))
+        self.assertTrue(CF.project_host_for_owner(raw_map["ext-a"], None).get("returned"))
+        PJ.put_config("p-legacy-h", 'id = "p-legacy-h"\n[[hosts]]\nid = "ext-boss"\n', owner=None)
+        cfg_leg = CF.load(PJ.cfg_file("p-legacy-h"), owner=None)
+        self.assertEqual([h["id"] for h in cfg_leg["hosts"]], ["ext-boss"])
+        self.assertFalse(cfg_leg["hosts"][0].get("returned"))
+        # 4c. 已授权多人使用的公共固定独立机（is_public_standalone）不被误判为个人私有独占机（含 _host_entry 真实快照输出）
+        pub_multi = {"id": "pub-sa", "ssh": "u@203.0.113.12", "standalone": True, "share": "private",
+                     "owner": "alice", "users": ["alice", "bob"]}
+        self.assertTrue(CF.is_public_standalone(pub_multi))
+        self.assertFalse(CF.is_other_private_host(pub_multi, boss))
+        self.assertFalse(CF.is_other_private_host(pub_multi, "bob"))
+        self.assertIs(CF.project_host_for_owner(pub_multi, "bob"), pub_multi)
+        he_pub = OV._host_entry(pub_multi, None, None, False, None, Path(self.tmp.name), T0)
+        self.assertTrue(he_pub.get("public_standalone"))
+        self.assertFalse(CF.is_other_private_host(he_pub, None))
+        self.assertFalse(CF.is_other_private_host(he_pub, "bob"))
+        va_pub_sa = U.view(boss, {
+            "generated": T0, "lan": {"ok": True}, "projects": [],
+            "hosts": [
+                {"id": "pub-sa-multi", "label": "多人公共独立机", "standalone": True, "share": "private", "owner": "alice", "status": {}},
+                {"id": "ext-a", "label": "A私有独立机", "standalone": True, "share": "private", "owner": "alice", "status": {}},
+            ],
+        })
+        self.assertEqual([h["id"] for h in va_pub_sa["hosts"]], ["pub-sa-multi"])
+
+        with self.assertRaises(CF.ConfigError):
+            CF.set_host_users("bob", ["ext-a"], "boss")
+        # 管理员取消 alice 的 pub-1 授权时，不得误删 ext-a 里的 alice
+        CF.set_host_users("alice", [], "boss")
+        raw_after = {h["id"]: h for h in CF.user_hosts()}
+        self.assertEqual(raw_after["ext-a"].get("users"), ["alice"])
+        # 删号 users.remove 同步移除遗留个人私有独立主机 ext-a，但不误删多人公共独立主机 pub-sa-multi
+        U.remove("alice", "boss")
+        self.assertNotIn("alice", U._read()["users"])
+        rem_map = {h["id"]: h for h in CF.user_hosts()}
+        self.assertNotIn("ext-a", rem_map)
+        self.assertIn("pub-1", rem_map)
+        self.assertIn("ext-boss", rem_map)
+        self.assertIn("pub-sa-multi", rem_map)
+        self.assertEqual(rem_map["pub-sa-multi"].get("users"), ["bob"])
+
+        # 5. overview.health() 与 serve.push_host_users()：个人私有机租期提醒只进 per_host 推机主本人，公共主机租期提醒只进全局 notices 不进 per_host
+        fixtures.add_account("carol", "user", "boss", t=T0)
+        hf.write_text(
+            '[[hosts]]\nid = "ext-c"\nlabel = "Carol私有机"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "carol"\nusers = ["carol"]\nlease_until = "2026-12-03 12:00"\n\n'
+            '[[hosts]]\nid = "ext-boss"\nlabel = "Boss私有机"\nssh = "u@203.0.113.21"\nstandalone = true\nshare = "private"\nowner = "boss"\nusers = ["boss"]\nlease_until = "2026-12-03 12:00"\n\n'
+            '[[hosts]]\nid = "pub-lease"\nlabel = "公共机"\nssh = "u@192.0.2.30"\nusers = ["carol"]\nlease_until = "2026-12-03 12:00"\n'
+        )
+        t_due = CF.parse_time("2026-12-03 10:00")
+        cfg_map = {h["id"]: h for h in CF.active_hosts()}
+        per_host: dict[str, list[str]] = {}
+        global_msgs = OV.health(
+            [{"id": "ext-c", "label": "Carol私有机", "error": None, "status": {"info": {"started": t_due - 3600}}},
+             {"id": "ext-boss", "label": "Boss私有机", "error": None, "status": {"info": {"started": t_due - 3600}}},
+             {"id": "pub-lease", "label": "公共机", "error": None, "status": {"info": {"started": t_due - 3600}}}],
+            cfg_map, t_due, per_host=per_host,
+        )
+        self.assertEqual(len(global_msgs), 1, "仅公共机租期提醒进全局 notices，个人私有机绝不进")
+        self.assertIn("公共机", global_msgs[0])
+        self.assertNotIn("pub-lease", per_host, "公共主机租期提醒不得写进 per_host 推给无权续租的普通成员")
+        self.assertTrue(per_host.get("ext-c") and per_host.get("ext-boss"))
+        pushed: list[tuple] = []
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: pushed.append((tuple(to or ()), msgs, cat))):
+            SV.push_host_users(per_host)
+        by_to = {to: msgs for to, msgs, _ in pushed}
+        self.assertIn(("carol",), by_to)
+        self.assertIn(("boss",), by_to)
+        # 5b. 公共主机上普通用户项目的缺文件任务告警绝不进全局 notices / notice_groups，改为经 per_user 定向推给项目主人
+        PJ.put_config("p-carol", 'id = "p-carol"\n', owner="carol")
+        per_user: dict[str, list[str]] = {}
+        miss_msgs = OV.health(
+            [{"id": "pub-lease", "label": "公共机", "error": None, "status": {
+                "info": {"started": t_due - 3600},
+                "waiting": [{"name": "carol-secret-train", "project": "p-carol", "miss": True, "why": "缺少 /data/carol/private/model.pt"}],
+            }}],
+            cfg_map, t_due + 10, per_host={}, per_user=per_user,
+        )
+        self.assertFalse(any("carol-secret-train" in m for m in miss_msgs), miss_msgs)
+        self.assertEqual(list(per_user), ["carol"])
+        self.assertTrue(any("carol-secret-train" in m for m in per_user["carol"]))
+        pushed_u: list[tuple] = []
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: pushed_u.append((tuple(to or ()), msgs, cat))):
+            SV.push_host_users({}, per_user)
+        self.assertEqual(len(pushed_u), 1)
+        self.assertEqual(pushed_u[0][0], ("carol",))
+        va_miss = U.view(boss, {
+            "generated": T0, "lan": {"ok": True},
+            "hosts": [{"id": "pub-lease", "label": "公共机", "status": {
+                "waiting": [{"name": "carol-secret-train", "project": "p-carol", "miss": True, "why": "缺少 /data/carol/private/model.pt"}],
+            }}],
+            "projects": [],
+            "notices": ["公共机 掉线", "公共机 的 carol-secret-train 缺少 /data/carol/private/model.pt"],
+            "notice_groups": {"host_lease": ["公共机 掉线", "公共机 的 carol-secret-train 缺少 /data/carol/private/model.pt"]},
+            "user_notices": per_user,
+        })
+        self.assertEqual(va_miss["notices"], ["公共机 掉线"])
+        self.assertEqual(va_miss["notice_groups"]["host_lease"], ["公共机 掉线"])
+        self.assertNotIn("user_notices", va_miss)
 
 
 if __name__ == "__main__":

@@ -871,7 +871,9 @@ module.exports = function register(ctx) {
     has(hAdmin, 'class="pslot ext"', "外部/占位卡应渲染 .pslot.ext");
     has(hAdmin, "无 GPU（仅 CPU）", "无 GPU 主机应优雅展示无 GPU 提示");
     has(hAdmin, "离线 · 暂不可调度", "离线主机应优雅展示离线灰态");
-    has(hAdmin, "proj-secret", "管理员应能看到所有项目占卡");
+    has(hAdmin, "他人占用", "#479 管理员看非本人项目占卡应同样脱敏为「他人占用」");
+    has(hAdmin, 'class="pslot other"', "#479 管理员看他人占卡槽应使用中性 .pslot.other");
+    ok(!hAdmin.includes("proj-secret") && !hAdmin.includes("secret_job_1"), "#479 管理员算力池页不得泄露非本人项目名或任务名");
     has(hAdmin, 'class="pqlist"', "待放清单应渲染为紧凑队列流 .pqlist");
     has(hAdmin, 'class="badge b-bad">放不下</span>', "nofit 待放项应标红胶囊");
     has(tips(hAdmin), "/data/me/proj-a/pq2/jobs/big.txt", "待放队列短名悬停应显示完整路径");
@@ -936,6 +938,8 @@ module.exports = function register(ctx) {
     }
     const aStand = el(A, "view").innerHTML;
     clean(aStand, "#448 管理员独立主机页");
+    has(aStand, "管理公共固定机与本人独立主机", "#479 管理员独立主机页副标题应明确为公共固定机与本人独立主机");
+    ok(!aStand.includes("集中管理全部非 SCM 独立主机"), "#479 旧副标题文案应移除");
     has(aStand, "+ 接入主机");
     has(aStand, "出站 Agent"); has(aStand, "入站 SSH");
     has(aStand, "CPU ≤ 6 核"); has(aStand, "MPS ≤ 16 GiB"); has(aStand, "外部占卡暂停放行");

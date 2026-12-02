@@ -707,7 +707,7 @@ pool = "pool-public"
         # 管理员不能往他人 member_auto 执行 worker add / set_compute / reg_move
         r_add = A.worker("add", "srv-alice", ["/tmp", "jobs.txt"], project="p-admin", who=self.admin_id)
         self.assertEqual(r_add["rc"], 2)
-        self.assertIn("个人服务器", r_add["err"])
+        self.assertIn("个人私有主机", r_add["err"])
         with self.assertRaises(C.ConfigError):
             PJ.set_compute("p-admin", ["srv-alice"], "admin", who=self.admin_id)
         with self.assertRaises(C.ConfigError):

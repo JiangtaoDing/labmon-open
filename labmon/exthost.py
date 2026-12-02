@@ -30,7 +30,7 @@ from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
     STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, add_host, check_user_root_prefix,
     edit_host, fmt_time, host_defaults, host_platform, host_ssh_key, host_transport,
-    is_agent, parse_time, remove_host, server as server_conf, shell_path, user_hosts,
+    is_agent, is_other_private_host, parse_time, remove_host, server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
 from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
@@ -631,6 +631,50 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
     return out
 
 
+def _cleanup_host_resources(h: dict, by: str) -> tuple[bool, bool]:
+    """清理外部主机关联的发送缓存、Agent 令牌/状态或 SSH 长连接/专用密钥，返回 (key_removed, token_removed)。"""
+    hid = str(h["id"])
+    from . import overview as OV
+    OV.clear_sent(hid)
+    if is_agent(h):
+        token_removed = AG.revoke_token(hid, by)
+        AG.clear_host(hid)
+        return False, token_removed
+    lan.close_host_ssh(h, drop_known_hosts=True)
+    key_removed = PF.del_ssh_key(h.get("owner"), hid) if host_ssh_key(h) == "managed" else False
+    return key_removed, False
+
+
+def cleanup_user_private_hosts(user: str, by: str) -> list[str]:
+    """删除账号时清理其名下遗留的个人私有独立主机（#479），避免残留无人可管的孤儿主机配置。"""
+    low = str(user or "").strip().lower()
+    if not low:
+        return []
+    removed: list[str] = []
+    with HOSTS_LOCK:
+        try:
+            hs = user_hosts()
+        except ConfigError:
+            return []
+        targets = [
+            h for h in hs
+            if not h.get("member_auto") and is_other_private_host(h, None)
+            and str(h.get("owner") or "").strip().lower() == low
+        ]
+        for h in targets:
+            hid = str(h["id"])
+            try:
+                remove_host(hid, f"{by} 删账号 {low} 同步移除个人私有主机 {hid}")
+            except ConfigError:
+                continue
+            try:
+                _cleanup_host_resources(h, by)
+            except Exception:  # noqa: BLE001 — 资源清理失败不阻塞删号
+                pass
+            removed.append(hid)
+    return removed
+
+
 def remove_external(hid: str, who: U.Ident, *, force: bool = False) -> dict:
     """移除外部主机：核无在跑/排队任务（非 force 拒删）、从 hosts.toml 移除、清 SSH 连接/密钥或吊销 Agent 令牌。"""
     LS.need()
@@ -658,17 +702,7 @@ def remove_external(hid: str, who: U.Ident, *, force: bool = False) -> dict:
             remove_host(hid, f"{who.name} 删除了外部主机 {hid}")
         except ConfigError as e:
             raise U.Denied(409, str(e)) from e
-        from . import overview as OV
-        OV.clear_sent(hid)
-        is_ag = is_agent(h)
-        key_removed = False
-        token_removed = False
-        if is_ag:
-            token_removed = AG.revoke_token(hid, who.name)
-            AG.clear_host(hid)
-        else:
-            lan.close_host_ssh(h, drop_known_hosts=True)
-            key_removed = PF.del_ssh_key(h.get("owner"), hid) if host_ssh_key(h) == "managed" else False
+        key_removed, token_removed = _cleanup_host_resources(h, who.name)
     return {
         "id": hid,
         "key_removed": key_removed,
