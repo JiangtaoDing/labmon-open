@@ -1248,10 +1248,21 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         # 每次采样看各卡近 10 分钟的吃满程度（busy：只有保活时按 0，#51），不看瞬时值：数据加载的空档不会误报，保活也挡不住；
         # 没有 worker 的主机（采样里没有 busy）只有探针的瞬时值
         hs = hstate.setdefault(hd["id"], {})
+        # 记录主机从空闲（无待办要卡任务）切入有要卡任务的时刻（#491）：刚切入未满 win 秒时不拿提交前空闲保活历史顶锅；
+        # 旧状态缺键时 hs.get("work_since") 为 None（非 0），ws==0 → work_long==True，不压制已持续空转的老项目首轮告警
+        if not unfinished:
+            hs["work_since"] = 0
+        elif hs.get("work_since") == 0:
+            hs["work_since"] = round(t)
+        ws = hs.get("work_since") or 0
+        work_long = not ws or t - ws >= win
+        # 去保活实时利用率守门（#491）：仅跑保活时 worker 的 now==0，不会被保活绕过；无 worker 数据时 hd.get("busy") 为空，退回原路径
+        now_active = any((b.get("now") or 0) >= al_cfg["gpu_idle_util"] for b in hd.get("busy") or ())
         # 外部活跃占卡默认整卡暂停放新任务，或全为 MPS 逻辑卡（不采集实时利用率，util 为 None，#114）：不报 gpu_idle 异常，免得反复叫醒 labmon wait
         all_unacct = bool(hd.get("gpus")) and all(g.get("unacct_paused") for g in hd["gpus"])
         all_mps = bool(hd.get("gpus")) and all(g.get("backend") == "mps" for g in hd["gpus"])
-        idle_gpu = bool(unfinished and hd.get("gpus") and not all_unacct and not all_mps and recent and t - recent[0]["t"] >= win - 150 and
+        idle_gpu = bool(unfinished and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and
+                        recent and t - recent[0]["t"] >= win - 150 and
                         all(max([u or 0 for u in x.get("busy") or x.get("util") or [0]]) < al_cfg["gpu_idle_util"] for x in recent))
         used = bool(recent) and max([u or 0 for u in recent[-1].get("busy") or recent[-1].get("util") or [0]]) >= al_cfg["gpu_idle_util"]
         since = _idle_stretch(hs, idle_gpu, used, win, t)

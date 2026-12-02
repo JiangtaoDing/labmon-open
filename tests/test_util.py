@@ -112,9 +112,12 @@ class CollectTest(Tmp):
     def cfg(self):
         return {"id": "p", "alerts": {"gpu_idle_util": 5.0, "gpu_idle_min": 15}, "hosts": [{"id": "h", "checks": []}]}
 
-    def idle(self, recs, lanes=None, jobs=()):
+    def idle(self, recs, lanes=None, jobs=(), busy=None, gpus=None):
         t = time.time()
-        snap = {"hosts": [{"id": "h", "label": "h", "ok": True, "gpus": [{}]}], "lanes": lanes or [{"id": "l", "host": "h", "label": "车道 1", "unfinished": 1}],
+        hd = {"id": "h", "label": "h", "ok": True, "gpus": gpus or [{}]}
+        if busy is not None:
+            hd["busy"] = busy
+        snap = {"hosts": [hd], "lanes": lanes or [{"id": "l", "host": "h", "label": "车道 1", "unfinished": 1}],
                 "jobs": list(jobs), "alerts": []}
         hist = [dict(r, t=t - 900 + 120 * k, host="h", ok=True) for k, r in enumerate(recs)]
         C._host_alerts(self.cfg(), snap, {}, hist, {"hosts": []}, t)
@@ -176,6 +179,53 @@ class CollectTest(Tmp):
         self.assertIn("还有 2 个要用卡的任务未完成", a[0]["msg"])
         self.assertIn("gj 日志", a[0]["msg"])
         self.assertNotIn("cj", a[0]["msg"])
+
+    def test_idle_startup_now_active_skips_alert(self):
+        """#491：刚从保活起跑飙至 99% 时，即使历史 m10 仍为 0%，去保活实时利用率 now 达标也不误报 gpu_idle。"""
+        a = self.idle([{"util": [98], "busy": [0.0]}] * 8,
+                      busy=[{"i": 0, "now": 99.0, "m10": 3.3}])
+        self.assertEqual(a, [])
+
+    def test_idle_keepalive_only_still_alerts(self):
+        """#491：仅保活占卡时 worker 的去保活实时利用率 now=0、ka=98，绝不被保活绕过，照常报 gpu_idle。"""
+        a = self.idle([{"util": [98], "busy": [0.0]}] * 8,
+                      busy=[{"i": 0, "now": 0.0, "m10": 0.0, "ka": 98.0}])
+        self.assertEqual(len(a), 1)
+
+    def test_idle_work_since_transition(self):
+        """#491：主机先空闲 15+ 分钟（unfinished=0），再切入新任务（unfinished=1）且 now=0：
+        切入前 win 分钟内不拿提交前空闲保活历史顶锅；持续 0% 满 win 后准时触发 gpu_idle。"""
+        state, t0 = {}, 1_800_000_000.0
+
+        def step(dt, unfinished, now_val=0.0):
+            t = t0 + dt
+            hd = {"id": "h", "label": "h", "ok": True, "gpus": [{}],
+                  "busy": [{"i": 0, "now": now_val, "m10": 0.0, "ka": 98.0}]}
+            snap = {"hosts": [hd], "lanes": [{"id": "l", "host": "h", "label": "车道 1", "unfinished": unfinished}],
+                    "jobs": [], "alerts": []}
+            hist = [{"t": t - 900 + 120 * i, "host": "h", "ok": True, "util": [98], "busy": [0.0]} for i in range(8)]
+            C._host_alerts(self.cfg(), snap, state, hist, {"hosts": []}, t)
+            return [a for a in snap["alerts"] if a["key"].startswith("gpu_idle:h:")]
+
+        # 空闲 15 分钟：work_since=0，不报警
+        self.assertEqual(step(0, 0), [])
+        self.assertEqual(step(900, 0), [])
+        self.assertEqual(state["hosts"]["h"]["work_since"], 0)
+        # t0+960 切入新任务，此时 now=0，但刚切入未满 15 分钟（900s）：不报
+        self.assertEqual(step(960, 1), [])
+        self.assertEqual(state["hosts"]["h"]["work_since"], round(t0 + 960))
+        self.assertEqual(step(960 + 600, 1), [])            # 10 分钟 < 15 分钟：仍不报
+        self.assertEqual(step(960 + 899, 1), [])            # 差 1 秒：仍不报
+        # 持续 0% 满 15 分钟（900s）：准时报警
+        a = step(960 + 900, 1)
+        self.assertEqual(len(a), 1)
+
+    def test_idle_multigpu_single_active_skips_alert(self):
+        """#491：多卡机中单卡去保活实时利用率达标、其余卡仅保活（now=0, ka=98）时不误报 gpu_idle。"""
+        a = self.idle([{"util": [98, 98], "busy": [0.0, 0.0]}] * 8,
+                      gpus=[{}, {}],
+                      busy=[{"i": 0, "now": 50.0, "m10": 2.0}, {"i": 1, "now": 0.0, "m10": 0.0, "ka": 98.0}])
+        self.assertEqual(a, [])
 
     def test_gpu_mine(self):
         """本项目近 24 小时的平均利用率：跑完的取用量记录的 u、在跑的取 use.util_mean，按 卡数 × 落在窗口里的秒数 加权；别的项目、窗口外、没有 u 的不算。"""
