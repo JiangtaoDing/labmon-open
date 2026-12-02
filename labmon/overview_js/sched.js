@@ -283,8 +283,8 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
   });
   const barTip = `${rows.length} 位成员调度份额（总权重 ${wtxt(totW)}${gpus > 0 ? ` · ${gpus} 卡` : ""}）`;
   const hd = compact
-    ? `<div class="pw-hd"><b>成员调度份额</b><span class="badge ${hasCustom ? "b-ok" : "b-mute"}">${hasCustom ? "加权分配" : "均分"}</span>${gpus > 0 ? `<span class="sm mut num">${gpus} 卡</span>` : ""}<span class="sp"></span>${actionHtml}</div>`
-    : `<div class="pw-hd"><b>份额预览</b><span class="sm mut num">${rows.length} 人 · 总权重 ${wtxt(totW)}${gpus > 0 ? ` · ${gpus} 卡` : ""}</span><span class="sp"></span>${actionHtml}</div>`;
+    ? `<div class="pw-hd"><b>成员调度份额</b>${helpTip("pool_weight")}<span class="badge ${hasCustom ? "b-ok" : "b-mute"}">${hasCustom ? "加权分配" : "均分"}</span>${gpus > 0 ? `<span class="sm mut num">${gpus} 卡</span>` : ""}<span class="sp"></span>${actionHtml}</div>`
+    : `<div class="pw-hd"><b>份额预览</b>${helpTip("pool_weight")}<span class="sm mut num">${rows.length} 人 · 总权重 ${wtxt(totW)}${gpus > 0 ? ` · ${gpus} 卡` : ""}</span><span class="sp"></span>${actionHtml}</div>`;
   return `<div class="pw-box${compact ? " compact" : ""}"${id ? ` id="${id}"` : ""}>${hd}${segBar(segs, {cls: `bar pool-wbar${compact ? " compact" : ""}`, tip: barTip})}<div class="pw-leg">${leg.join("")}</div></div>`;
 }
 
@@ -518,7 +518,7 @@ function poolPage() {
       ? `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">待放清单（${pLists.length} 条）</span></div><div class="pqlist">${pLists.map(v => poolQueueRow(v, now)).join("")}</div></div>`
       : `<div class="pq-empty sm mut">当前无待放清单 · 可向 <code>${esc(p.host_id)}</code> 提交实验清单，看板按公平份额自动分配主机</div>`;
     const metaParts = [memTag, `<span class="sm mut">已落机 ${p.placed} 条 · 待放 ${p.pending} 条</span>`].filter(Boolean);
-    s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}<span class="sp"></span>
+    s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}<span class="sp"></span>
       <span class="sm mut num">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡</span>${poolEditBtn(p.id)}</div>
       <div class="row wrap" style="gap:4px 12px;margin:-4px 0 8px">${metaParts.join("")}</div>
       ${weightHtml}${waterHtml}${racksHtml}${queueHtml}</div>`;
@@ -1130,7 +1130,7 @@ function schedCard() {
     return `<tr class="sch-pp"><td><b>${esc(who(g[0]))}</b>${pwBadge} <span class="sm mut">${g.length} 个项目</span></td><td></td><td style="min-width:170px">${personBar(g)}</td>
       <td class="sm mut" colspan="${edit ? 3 : 2}">合计 ${g1(gUse(g))} 卡·时</td></tr>`;
   };
-  return `<div class="card"><div class="chd wrap"><b>调度</b><span class="sm mut">${rule}
+  return `<div class="card"><div class="chd wrap"><b>调度</b>${helpTip("sched")}<span class="sm mut">${rule}
       <span class="ii" ${tip(how + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。")}>ⓘ</span></span></div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("颜色条：近期用量（衰减后的卡·时）占的比例；竖线：应得的比例（份额按人算，再按权重分给这人的项目）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>

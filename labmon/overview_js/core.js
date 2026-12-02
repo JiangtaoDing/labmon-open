@@ -36,6 +36,7 @@ function parseDrw(h) {
   if (d) return {drw: {k: "proj", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
   if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
   if (h === "#/colab") return {drw: {k: "colab", id: ""}, fallback: {kind: "home"}};
+  if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/host-drw\/([^/]+)$/))) return {drw: {k: "host", id: dec(d[1])}, fallback: {kind: "fleet", tab: "standalone"}};
   if ((d = h.match(/^#\/ext\/edit\/([^/]+)$/))) return {drw: {k: "ext", id: dec(d[1])}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/ext\/([^/]+)$/))) return {drw: {k: "ext", id: d[1] === "new" ? "" : dec(d[1])}, fallback: {kind: "home"}};
@@ -83,6 +84,7 @@ const withBg = (st, r) => {
 function onRoute() {                                  // 只开关抽屉（页面与选项卡不变）时不滚回顶上
   if (location.hash === RHASH) return;
   RHASH = location.hash;
+  if (typeof helpTipClose === "function") helpTipClose();
   if (POP?.route && POP.route !== RHASH) popClose();
   const r = route(), keep = rkey(r) === RKEY, y = history.state?.y;
   render(keep ? "keep" : true);
@@ -114,7 +116,7 @@ function closeDrw() {
 }
 function stepDrw(dir) {
   const d = route().drw;
-  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "colab" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.id === "+") return;
+  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "colab" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.k === "help" || d.id === "+") return;
   const ids = d.k === "srv" ? srvOrder() : peopleOrder(), k = ids.indexOf(d.id);
   if (k >= 0 && ids.length > 1) nav(DH[d.k](ids[(k + dir + ids.length) % ids.length]));
 }
@@ -250,6 +252,7 @@ const ICONS = {
   search: '<path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0-14 0M21 21l-6-6"/>',
   lock: '<path d="M5 13a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2zM11 16a1 1 0 1 0 2 0a1 1 0 1 0-2 0M8 11V7a4 4 0 1 1 8 0v4"/>',
   cloud: '<path d="M6.66 18.6C4.1 18.6 2 16.6 2 14.1c0-2.4 2.1-4.4 4.66-4.4.4-1.92 1.86-3.48 3.84-4.1 1.97-.62 4.15-.2 5.7 1.1 1.55 1.3 2.24 3.25 1.8 5.13h1c1.93 0 3.5 1.57 3.5 3.5s-1.57 3.5-3.5 3.5H6.66z"/>',
+  help: '<path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 17v.01M12 13.5a1.5 1.5 0 0 1 1-1.5a2.6 2.6 0 1 0-3-4"/>',
 };
 const icon = k => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICONS[k]}</svg>`;
 // Logo：卡上三个任务占位，右上角的点是还能放
@@ -423,7 +426,9 @@ function side(r) {
   s += `<div class="top1">${top.map(item).join("")}</div>`;
   for (const g of secs) s += (g.sep ? `<div class="zsep"></div>` : "") + sec(g.id, g.name, g.ct,
     g.id === "host" ? hostBody(g) : g.items.map(item).join("") || `<div class="nav" style="cursor:default;color:var(--side-mut)"><span class="lbl">${g.empty}</span></div>`);
-  if (me) s += `<div class="sfoot">${item(me)}</div>`;
+  const helpItem = {href: "#/help", ico: icon("help"), label: "使用说明", ab: "说明", on: r.drw?.k === "help", cls: "help-nav",
+    full: "使用说明：查看当前角色对应的功能与流程指南"};
+  s += `<div class="sfoot">${me ? item(me) : ""}${item(helpItem)}</div>`;
   return s;
 }
 // 窄屏可编辑底栏（#448）：4 个常规主按钮 + 1 个稍窄「更多」；支持「项目」单项目直达/多项目浮层、「编辑底栏」与长按底栏进入编辑态，按角色/账号键存 ST
@@ -566,9 +571,10 @@ function morePanel(r) {
   const row = x => `<a class="mrow${x.on ? " on" : ""}" href="${x.href}"><span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b>${x.sub ? `<span class="sm mut">${esc(x.sub)}</span>` : ""}</span>
     ${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : ""}${icon("chevr")}</a>`;
   const grp = (name, rows) => rows.length ? `<div class="mgrp">${name}</div><div class="mcard">${rows.join("")}</div>` : "";
+  const helpRow = row({href: "#/help", ico: icon("help"), label: "使用说明", on: r.drw?.k === "help", sub: "按角色整理的快速上手与功能说明"});
   return `<div class="mhd"><b>全部</b><div class="mhd-acts"><button type="button" class="btn mini-btn" data-tb="edit">编辑底栏</button><button class="ib" data-more aria-label="收起">${icon("x")}</button></div></div>`
     + grp("工作台", top.map(row)) + secs.map(g => grp(g.name, g.items.flatMap(x => [row(x), ...(x.subs || []).map(([label, href, ico]) => row({label, href, ico, on: location.hash === href}))]))).join("")
-    + (me ? grp("我", [row(me)]) : "");
+    + grp(me ? "我与帮助" : "帮助", me ? [row(me), helpRow] : [helpRow]);
 }
 document.body.classList.toggle("mini", ST.get("mini", false));
 

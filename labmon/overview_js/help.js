@@ -1,0 +1,516 @@
+/* ---------- 两层内嵌使用说明（#456）：第一层就地 ? 问号微提示 helpTip(key)，第二层角色感知就地右侧抽屉 #/help[/<section>] ---------- */
+// 所有 ? 气泡与 #/help 指南章节集中维护于此（单一真相源，见 docs/concepts.md 第 200 条），由 CI 校验零死 key / 零孤儿 key、路由有效及权限隔离。
+const helpIsAdmin = () => !LIVE || !!ME?.admin;
+
+const HELP_SECTIONS = [
+  {
+    id: "quickstart",
+    title: "3 步快速跑实验",
+    short: "快速上手",
+    admin: false,
+    pages: ["home", "p"],
+    intro: "实验代码、环境和依赖由本地终端或 AI 会话按 skill 准备，labmon 负责排队、资源准入与实时监控。",
+    blocks: [
+      {
+        h: "第 1 步：安装客户端与配套 skill",
+        items: [
+          "到「我的账号」下载安装脚本，在本地终端执行一次即可装好 labmon 命令行、内网证书与 lab-experiments skill。",
+          "使用 AI 编码助手时，可直接点「复制给 AI 的上手指令」，让它按 skill 接入当前项目，不绕过看板直接 SSH 跑实验。",
+        ],
+      },
+      {
+        h: "第 2 步：本机终端登录",
+        items: [
+          "在自己电脑的终端执行 labmon login，按提示输入账号与口令，工具会自动保存受限访问令牌。",
+          "不要把口令、设置码或令牌发给任何对话或脚本；需要换设备或吊销时在「我的账号」处理。",
+        ],
+      },
+      {
+        h: "第 3 步：写清单排队与值守",
+        items: [
+          "用 labmon queue 往指定主机或算力池写入任务清单，worker 会按显存、内存、CPU 与公平份额自动放行。",
+          "用 labmon wait 持续盯看板和告警；在项目页可查看时间线、依赖连线、等待原因与日志末尾。",
+        ],
+      },
+    ],
+    links: [
+      ["回到调度总览", "#/"],
+      ["前往我的账号", "#/me"],
+    ],
+  },
+  {
+    id: "overview",
+    title: "总览与调度",
+    short: "总览与调度",
+    admin: false,
+    pages: ["home", "log", "host"],
+    intro: "总览页汇总你当前可用的主机负载、项目进度、时间线与调度规则，便于判断任务何时放行以及为何等待。",
+    blocks: [
+      {
+        h: "公平份额与放行顺序",
+        items: [
+          "同一主机的放行按近期卡·时用量（带半衰期衰减）除以权重计算，用量低的一方先放，不抢占已在运行的任务。",
+          "等满屏障门槛的任务会成为屏障，后面只放行在它开跑前就能结束的短任务，避免长等饿死。",
+          "可在调度卡里调整自己项目的权重、设为优先或临时暂停；暂停只挡新任务放行，正在跑的不中断。",
+        ],
+      },
+      {
+        h: "算力池只读份额与项目时间线",
+        items: [
+          "若你属于共有算力池，可在「算力池」页查看池内空闲卡数、待放清单及本人的调度权重与公平份额。",
+          "点进任意项目页可看近景/全时段时间线、任务依赖连线与每条车道的预计完成时刻；任务放不下时会明确写出等待原因（显存、内存、CPU 或依赖）。",
+        ],
+      },
+      {
+        h: "记录与告警",
+        items: [
+          "「记录」页按时间倒序列出与你相关的任务事件、调度调整与主机异常，支持按主机和关键词筛选。",
+          "主机或项目出现红/黄告警时，优先看第一句结论与建议动作，无需反复手动登录服务器排查。",
+        ],
+      },
+    ],
+    links: [
+      ["打开调度总览", "#/"],
+      ["查看事件记录", "#/log"],
+    ],
+  },
+  {
+    id: "standalone",
+    title: "独立主机与个人电脑",
+    short: "独立主机",
+    admin: false,
+    pages: ["fleet:standalone"],
+    intro: "把自己的 Mac / Windows / Linux 电脑或外租短租机接入看板统一排队，不依赖实验室共享盘，也不触碰外平台账号。",
+    blocks: [
+      {
+        h: "两种接入方式",
+        items: [
+          "出站 Agent（推荐用于个人电脑和 NAT 后机器）：目标机主动经 HTTPS 连看板，免开入站 SSH，仅接受白名单队列与 worker 控制动作。",
+          "入站 SSH（零私钥上传）：看板自动生成专属 Ed25519 公钥，只需在目标机执行一行 authorized_keys 授权命令。",
+          "普通用户最多接入 3 台本人私有独立主机；若可使用公共固定机，在列表中以只读方式展示且不占私有配额。",
+        ],
+      },
+      {
+        h: "防卡顿软上限与原地直跑",
+        items: [
+          "在编辑抽屉设置 CPU 核数、内存、单卡显存或 Apple Silicon MPS 上限，避免实验把个人电脑卡死（保存后免重启生效）。",
+          "默认检测到外部桌面或游戏占卡时会暂停该卡放行；勾选「原地直跑」后，可在工作目录外直接跑项目，状态与日志自动外置到 runs/，不污染 Git 仓库。",
+        ],
+      },
+      {
+        h: "外租短租保护",
+        items: [
+          "外租平台主机填写「租期到期」后，看板会在临近到期前自动提醒，并在到期窗口前停止放行跑不完的新任务，避免任务跑到一半被回收。",
+          "看板只做租期提醒与准入截止，绝不登录或操作你的外租平台账号。",
+        ],
+      },
+    ],
+    links: [
+      ["打开独立主机页", "#/fleet/standalone"],
+      ["接入新独立主机", "#/ext/new"],
+    ],
+  },
+  {
+    id: "colab",
+    title: "Colab 临时算力",
+    short: "Colab",
+    admin: false,
+    pages: ["fleet:colab"],
+    intro: "将个人 Colab 运行时以推模式接入看板监控，统一查看在线状态、运行时长、估算耗电与个人 CU 余额。",
+    blocks: [
+      {
+        h: "个人余额摘要与隐私边界",
+        items: [
+          "在终端执行 labmon colab sync 可同步本人 CU 余额，并在「我的 Colab」设置月刷新/到期日与总览卡片开关。",
+          "Colab 摘要与在线实例仅本人可见，看板绝不托管你的 Google OAuth 凭据，也不会替你抢卡。",
+        ],
+      },
+      {
+        h: "免 Drive 宽限期与脱离 kernel 防回收",
+        items: [
+          "运行短实验时可不挂载 Google Drive，在宽限期内直接上报心跳与结果，减少反复授权和 I/O 卡顿。",
+          "推荐把长任务放到脱离 notebook kernel 的子进程中并配合客户端心跳上报，避免页面断连导致任务丢失或被误判空转回收。",
+        ],
+      },
+      {
+        h: "停止与清理",
+        items: [
+          "在「我的 Colab」页面或抽屉可随时给在线实例发送停止信号；已结束的历史实例可一键清理，保持列表整洁。",
+        ],
+      },
+    ],
+    links: [
+      ["打开我的 Colab", "#/fleet/colab"],
+      ["打开 Colab 快速抽屉", "#/colab"],
+    ],
+  },
+  {
+    id: "account",
+    title: "账号、令牌与推送",
+    short: "账号与推送",
+    admin: false,
+    pages: ["me"],
+    intro: "在「我的账号」管理登录安全、自定义头像、命令行访问令牌以及手机端告警推送。",
+    blocks: [
+      {
+        h: "安全与自定义头像",
+        items: [
+          "支持上传自定义图片头像，会同步显示在侧栏与各处人员标识中；也可随时清除恢复为字母缩写。",
+          "在「登录与安全」可修改登录口令，并查看或吊销已登录的浏览器会话。",
+        ],
+      },
+      {
+        h: "令牌作用域与安全规范",
+        items: [
+          "日常命令行和 AI 助手请用 labmon login 自动签发令牌，一般无需手动创建；仅无头脚本或临时集成时按最小作用域手动新建。",
+          "令牌原文只在创建瞬间显示一次，看板只保存哈希；怀疑泄露时立即吊销。",
+        ],
+      },
+      {
+        h: "手机推送与实验会话主动通知",
+        items: [
+          "支持 Bark（iOS，支持端到端加密）与 ntfy（安卓/多端），可按事件类别静音不需要的提醒，并用「测试推送」即时验证。",
+          "「实验会话推送」可单独设置允许时段、节假日与静默规则，且带冷却与每日上限，防止频繁打扰。",
+        ],
+      },
+    ],
+    links: [
+      ["打开我的账号", "#/me"],
+      ["管理访问令牌", "#/me/tokens"],
+      ["配置手机推送", "#/me/push"],
+    ],
+  },
+  {
+    id: "scm",
+    title: "SCM 平台与自动运维",
+    short: "SCM 与运维",
+    admin: true,
+    pages: ["fleet:slots", "fleet:disk"],
+    intro: "集中管理组内 SCM 平台服务器的状态探测、保活守护、借用协作、批量续租与异常停机自动拉起。",
+    blocks: [
+      {
+        h: "只读探测、核对与续租原则",
+        items: [
+          "看板按周期只读探测组内服务器负载、显存与本地盘写入；「与平台核对」只读同步作业列表与克隆配置，不改动在跑作业。",
+          "平台操作遵守像人操作原则：验证码由人工输入，出错不自动重试，操作他人正在跑实验的机器需先确认已沟通并勾选风险项。",
+        ],
+      },
+      {
+        h: "保活守护与借用",
+        items: [
+          "开启保活守护后，GPU 持续空闲达阈值时自动开启看板保活，见到实验或这人自己的负载立即让路；核实空转用户保活后可安全接管。",
+          "借用他人空卡或轻用机器前需勾选已和这人说好；借用中按约定给对方留出资源并在到期前停止放行，归还时仅清理本次临时目录与占位。",
+        ],
+      },
+      {
+        h: "自动续租与异常停机自动拉起",
+        items: [
+          "两段式自动续租支持空闲窗口温和续租与临期强续保卡（支持单台按期号设置「本期不续」豁免），登录态失效时立即推紧急告警而不自动尝试登录。",
+          "平台异常停机自动拉起仅在连续失联达门槛且只读核对确认作业已停后，复用克隆配置单次拉起保卡，失败即熔断转人工。",
+        ],
+      },
+    ],
+    links: [
+      ["打开 SCM 平台", "#/fleet"],
+      ["打开自动运维抽屉", "#/fleet/auto"],
+      ["打开批量续租", "#/fleet/renew"],
+      ["查看共享盘", "#/fleet/disk"],
+    ],
+  },
+  {
+    id: "pool",
+    title: "算力池与成员权重",
+    short: "算力池",
+    admin: true,
+    pages: ["pool"],
+    intro: "将多台同共享域主机编排为逻辑算力池，统一管理独占策略、成员调度权重与空闲窃取。",
+    blocks: [
+      {
+        h: "独占模式与开放模式",
+        items: [
+          "独占模式禁止向池内单台主机直投清单，所有实验必须经算力池统一提交，由看板按公平份额和负载自动落机。",
+          "开放模式既允许经算力池提交，也允许直投单台主机，适合过渡期或混用场景。",
+        ],
+      },
+      {
+        h: "成员调度权重与公平份额",
+        items: [
+          "在算力池编辑抽屉或卡片「调权重」入口可为各成员设置权重（默认 ×1，可一键恢复均分），实时同步到池内各台主机的 sched.json。",
+          "普通成员在算力池页只读查看自己的权重和全池份额，不能修改权重或调整池配置。",
+        ],
+      },
+      {
+        h: "空闲窃取与失联撤离",
+        items: [
+          "当池内某台主机出现空闲 GPU 时，看板会自动触发空闲窃取把待放清单落到空卡上；主机掉线时按阈值自动撤离待放清单避免卡死。",
+        ],
+      },
+    ],
+    links: [
+      ["打开算力池页", "#/pool"],
+      ["新建算力池", "#/pool/new"],
+    ],
+  },
+  {
+    id: "people",
+    title: "人员与公网权限",
+    short: "人员与权限",
+    admin: true,
+    pages: ["fleet:people"],
+    intro: "统一管理组内人员名册、看板登录账号绑定、主机授权以及管理员公网操作许可。",
+    blocks: [
+      {
+        h: "人员绑定与账号隔离",
+        items: [
+          "把登录账号绑定到组内人员名后，这人名下的 SCM 服务器、项目归属、共享盘目录与调度份额会自动关联。",
+          "普通用户仅能看到本人项目、已授权主机和本人名下服务器，看不到他人明细与管理员入口。",
+        ],
+      },
+      {
+        h: "公网入口与操作许可",
+        items: [
+          "内网管理员默认具备平台操作权限；公网入口额外要求为该管理员单独开启「公网平台操作许可」（默认关闭，降级自动清除，仅可在内网或本机命令行开启）。",
+          "算力池管理、部署、worker 代码推送与账号管理始终仅限内网管理员，不随公网平台操作许可放开。",
+        ],
+      },
+    ],
+    links: [
+      ["打开人员与账号", "#/fleet/people"],
+      ["查看操作记录", "#/log"],
+    ],
+  },
+];
+
+const HELP_TIPS = {
+  sched: {
+    title: "调度与公平份额",
+    def: "按近期卡·时用量除以权重决定谁先放行，用量少的一方优先，绝不抢占正在跑的任务。",
+    pts: [
+      "同一人名下多个项目合并计用量；单项目权重、优先与暂停可在此调整，对所有主机生效。",
+      "因资源不足等满屏障门槛的任务会成为屏障，后面只放行在它开跑前能结束的短任务。",
+    ],
+    sec: "overview",
+  },
+  pool_mode: {
+    title: "算力池独占 / 开放模式",
+    def: "决定成员是否必须经算力池统一提交清单，还是允许直投池内单台主机。",
+    pts: [
+      "独占模式：禁止直投单台，所有任务经算力池统一落机与空闲窃取。",
+      "开放模式：既可经算力池提交，也可直接投给单台主机。",
+    ],
+    sec: "pool",
+    userSec: "overview",
+  },
+  pool_weight: {
+    title: "算力池成员权重",
+    def: "成员调度权重决定多人在同一算力池竞争卡时的目标份额比例，默认每人 ×1 均分。",
+    pts: [
+      "放行时按「近期用量 ÷ 成员权重」从小到大排序，权重越高可获得的长期卡·时越多。",
+      "空闲卡仍会立即放行给有任务的人，不浪费算力。",
+    ],
+    sec: "pool",
+    userSec: "overview",
+  },
+  ext_transport: {
+    title: "独立主机接入方式",
+    def: "按目标机网络环境选择「出站 Agent」或「入站 SSH」，两种方式都不依赖集群共享盘。",
+    pts: [
+      "出站 Agent：目标机主动经 HTTPS 连看板，免开入站 SSH，适合个人电脑和 NAT 后主机。",
+      "入站 SSH：看板自动生成专属 Ed25519 公钥，只需粘贴一行授权命令，零私钥上传。",
+    ],
+    sec: "standalone",
+  },
+  ext_quota: {
+    title: "资源软上限（防卡顿）",
+    def: "限制 labmon 在这台主机上最多可占用的 CPU、内存、单卡显存或 MPS 显存。",
+    pts: [
+      "修改保存后免重启 worker 自动生效，避免实验把个人电脑日常交互卡死。",
+      "默认检测到外部桌面或游戏占卡时暂停该卡放行，个人电脑建议保持关闭共享放行。",
+    ],
+    sec: "standalone",
+  },
+  ext_outside: {
+    title: "工作目录外原地直跑",
+    def: "开启后允许直接在已有代码目录里建清单跑实验，无需把代码搬进工作目录。",
+    pts: [
+      "运行状态与日志会自动外置到工作目录的 runs/ 下，不污染原 Git 仓库。",
+      "敏感系统目录仍会被硬边界拦截；公共多人主机建议保持关闭。",
+    ],
+    sec: "standalone",
+  },
+  ext_lease: {
+    title: "外租平台短租保护",
+    def: "登记外租机器的到期时刻后，看板自动做临期提醒与到期前准入截止。",
+    pts: [
+      "到期窗口前不再放行预计跑不完的新任务，减少任务中途被回收的风险。",
+      "看板只读不操作你的外租平台账号，续租或迁移仍由你本人处理。",
+    ],
+    sec: "standalone",
+  },
+  colab_cu: {
+    title: "我的 Colab 摘要与防回收",
+    def: "个人 Colab 额度与在线实例监控仅本人可见，看板不托管 Google 凭据也不替你抢卡。",
+    pts: [
+      "终端运行 labmon colab sync 即可同步 CU 余额；支持免挂载 Google Drive 的短任务宽限期。",
+      "长任务建议脱离 notebook kernel 运行并保持心跳上报，减少页面断连导致的回收风险。",
+    ],
+    sec: "colab",
+  },
+  scm_ops: {
+    title: "SCM 平台管理与核对",
+    def: "按周期只读探测组内服务器状态与本地盘写入，所有平台写操作均遵守像人操作原则。",
+    pts: [
+      "「与平台核对」只读拉取作业列表与克隆配置，不中断正在运行的作业。",
+      "验证码始终由人工输入，出错不自动重试；动他人正在跑实验的机器前须确认已沟通。",
+    ],
+    sec: "scm",
+  },
+  scm_borrow: {
+    title: "组内服务器借用",
+    def: "经沟通确认后临时借用他人空闲或轻用服务器跑自己的项目，还卡时自动清理边界。",
+    pts: [
+      "仅在对方空卡、只有受管保活或轻用且另勾「也借」时放行，并按约定给对方留出资源。",
+      "归还时只停本次 worker、占位与受管保活并清理临时目录，不动对方其它进程与文件。",
+    ],
+    sec: "scm",
+  },
+  scm_auto: {
+    title: "自动运维（保活 / 续租 / 拉起）",
+    def: "统一管理保活守护、两段式自动续租与平台异常停机自动拉起三项保卡能力。",
+    pts: [
+      "保活守护：持续空闲自动开保活、见到实验立刻让路；两段式自动续租支持单台按期豁免。",
+      "异常拉起仅在连续失联且只读核对确认已停后单次重开，登录态失效绝不自动填验证码。",
+    ],
+    sec: "scm",
+  },
+  acc_tokens: {
+    title: "访问令牌与作用域",
+    def: "供命令行与自动化脚本经 Authorization: Bearer 请求头访问看板接口。",
+    pts: [
+      "日常终端和 AI 会话用 labmon login 自动管理，一般无需手动新建。",
+      "令牌原文只在建好时显示一次，看板只存哈希，按最小作用域分配并可随时吊销。",
+    ],
+    sec: "account",
+  },
+  acc_push: {
+    title: "手机推送与时段规则",
+    def: "通过 Bark 或 ntfy 将主机掉线、租期提醒与实验完成消息推送到手机。",
+    pts: [
+      "可按事件类别自由开关静音，并用「测试推送」即时检查通道是否连通。",
+      "实验会话主动推送支持独立时段、节假日过滤与频率上限，避免夜间刷屏。",
+    ],
+    sec: "account",
+  },
+};
+
+function helpVisibleSections() {
+  const adm = helpIsAdmin();
+  return HELP_SECTIONS.filter(s => !s.admin || adm);
+}
+
+function helpSecFor(key) {
+  const t = HELP_TIPS[key];
+  if (!t) return null;
+  const vis = helpVisibleSections();
+  const pick = id => id && vis.some(s => s.id === id) ? id : null;
+  if (!helpIsAdmin() && t.userSec) return pick(t.userSec);
+  return pick(t.sec) || pick(t.userSec);
+}
+
+function helpDefaultSection(r) {
+  const vis = helpVisibleSections();
+  const key = r?.kind === "fleet" ? `fleet:${r.tab || "slots"}` : (r?.kind || "home");
+  const hit = vis.find(s => (s.pages || []).includes(key));
+  return hit ? hit.id : (vis[0]?.id || "quickstart");
+}
+
+function helpTip(key) {
+  const t = HELP_TIPS[key];
+  if (!t) return "";
+  return `<button type="button" class="htip-btn" data-help="${esc(key)}" aria-label="${esc(t.title)} 说明" aria-expanded="false" aria-haspopup="dialog">?</button>`;
+}
+
+let HTIP = null;   // 当前打开的问号微提示：{key, btn}
+
+function helpTipClose() {
+  const el = document.getElementById("htip");
+  if (el) { el.hidden = true; el.innerHTML = ""; }
+  if (HTIP?.btn) HTIP.btn.setAttribute("aria-expanded", "false");
+  HTIP = null;
+}
+
+function helpTipPlace() {
+  if (!HTIP) return;
+  const el = document.getElementById("htip"), btn = HTIP.btn;
+  if (!el || el.hidden || !btn || btn.isConnected === false) return helpTipClose();
+  const vw = window.innerWidth || 1280, vh = window.innerHeight || 900;
+  const pad = 10;
+  if (vw <= 600) {
+    el.style.left = `${pad}px`;
+    el.style.right = `${pad}px`;
+    el.style.top = "";
+    el.style.bottom = "";
+    const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {bottom: 120, top: 96};
+    const h = el.offsetHeight || 180;
+    const below = r.bottom + 8 + h <= vh - pad;
+    const top = below ? Math.max(pad, r.bottom + 8) : Math.max(pad, Math.min(vh - h - pad, r.top - h - 8));
+    el.style.top = `${Math.round(top)}px`;
+    return;
+  }
+  el.style.right = "";
+  el.style.bottom = "";
+  const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {left: 100, right: 120, top: 80, bottom: 100};
+  const w = el.offsetWidth || 320, h = el.offsetHeight || 160;
+  let left = r.left - 8;
+  if (left + w > vw - pad) left = vw - w - pad;
+  if (left < pad) left = pad;
+  let top = r.bottom + 8;
+  if (top + h > vh - pad && r.top - h - 8 >= pad) top = r.top - h - 8;
+  else if (top + h > vh - pad) top = Math.max(pad, vh - h - pad);
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+}
+
+function helpTipToggle(btn) {
+  const key = btn?.dataset?.help;
+  if (!key || !HELP_TIPS[key]) return;
+  if (HTIP && HTIP.btn === btn) return helpTipClose();
+  helpTipClose();
+  const t = HELP_TIPS[key], sec = helpSecFor(key);
+  const el = document.getElementById("htip");
+  if (!el) return;
+  const pts = (t.pts || []).map(x => `<li>${esc(x)}</li>`).join("");
+  const more = sec ? `<div class="htip-ft"><a class="htip-more" href="${esc(DH.help(sec))}" data-help-go="${esc(sec)}">查看详细说明 →</a></div>` : "";
+  el.innerHTML = `<div class="htip-hd"><b>${esc(t.title)}</b><button type="button" class="ib htip-x" data-help-close aria-label="关闭说明">${icon("x")}</button></div>`
+    + `<p class="htip-def">${esc(t.def)}</p>`
+    + (pts ? `<ul class="htip-pts">${pts}</ul>` : "")
+    + more;
+  el.hidden = false;
+  btn.setAttribute("aria-expanded", "true");
+  HTIP = {key, btn};
+  helpTipPlace();
+}
+
+function helpDrawer(secId) {
+  const vis = helpVisibleSections();
+  const cur = vis.find(s => s.id === secId) || vis.find(s => s.id === helpDefaultSection(BG || route())) || vis[0];
+  const adm = helpIsAdmin();
+  const tabs = vis.map(s => {
+    const on = s.id === cur.id;
+    return `<a class="help-tab${on ? " on" : ""}" href="${esc(DH.help(s.id))}"${on ? ' aria-current="page"' : ""}>${esc(s.short || s.title)}</a>`;
+  }).join("");
+  const blocks = (cur.blocks || []).map(b => `<section class="help-blk"><h3>${esc(b.h)}</h3><ul>${b.items.map(x => `<li>${esc(x)}</li>`).join("")}</ul></section>`).join("");
+  const links = (cur.links || []).length
+    ? `<div class="help-links">${cur.links.map(([lbl, href]) => `<a class="btn mini-btn" href="${esc(href)}">${esc(lbl)}</a>`).join("")}</div>` : "";
+  const idx = vis.findIndex(s => s.id === cur.id);
+  const prev = idx > 0 ? vis[idx - 1] : null, next = idx >= 0 && idx < vis.length - 1 ? vis[idx + 1] : null;
+  const pager = (prev || next)
+    ? `<div class="help-pager">${prev ? `<a class="btn mini-btn" href="${esc(DH.help(prev.id))}">← ${esc(prev.short || prev.title)}</a>` : "<span></span>"}${next ? `<a class="btn mini-btn" href="${esc(DH.help(next.id))}">${esc(next.short || next.title)} →</a>` : ""}</div>`
+    : "";
+  return dHead(`<span class="fav">${icon("help")}</span>`, "使用说明", adm ? "实验流程、算力池与平台运维指南" : "常用流程、独立主机与账号指南")
+    + `<div class="db help-db" id="help-drawer" data-help-sec="${esc(cur.id)}">`
+    + `<nav class="help-tabs" aria-label="使用说明目录">${tabs}</nav>`
+    + `<div class="card help-card"><div class="help-chd"><h2>${esc(cur.title)}</h2><p class="sm mut">${esc(cur.intro)}</p></div>${blocks}${links}</div>`
+    + pager
+    + `</div>`;
+}

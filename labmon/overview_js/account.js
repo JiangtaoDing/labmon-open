@@ -576,7 +576,7 @@ function pushSec(M) {
   const mutedNames = (P.mute || []).map(id => cats.find(c => c.id === id)?.label || id);
   const prefNote = P.set ? `<div class="sm mut" style="margin-top:6px">${mutedNames.length ? `已关闭类别：${mutedNames.map(esc).join("、")}` : "已开启全部可选推送类别"}</div>` : "";
   return dSec("推送", `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(P.target) : "还没设置推送"}</span>
-    ${edit}${P.set ? b("pushtest", "测试推送") : ""}${rm}</div>${prefNote}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`);
+    ${edit}${P.set ? b("pushtest", "测试推送") : ""}${rm}</div>${prefNote}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`, helpTip("acc_push"));
 }
 function aiOnboardPrompt() {
   return [
@@ -812,7 +812,7 @@ function myColabBody(M, where = "me", opts = {}) {
     const {active, parts} = colabSummaryParts(M);
     const badge = `<span class="badge ${active ? "b-ok" : "b-mute"}">${esc(parts.join(" · "))}</span>`;
     return `<section class="card colab-overview-card">
-        <div class="chd wrap"><b>我的 Colab</b>${badge}<span class="sm mut">仅本人可见</span></div>
+        <div class="chd wrap"><b>我的 Colab</b>${helpTip("colab_cu")}${badge}<span class="sm mut">仅本人可见</span></div>
         <div class="colab-ov-grid">
           <div class="colab-ov-main">
             <div class="sm colab-stats">${statHtml}</div>
@@ -1112,13 +1112,13 @@ function extHostDrawer(id) {
     ? `<div class="rn-state">${esc(st.test.msg || "连通正常")}</div>`
     : `<div class="rn-err">${esc(st.test.error || "连通失败")}${st.test.hint ? `<div class="sm mut" style="margin-top:4px">建议：${esc(st.test.hint)}</div>` : ""}</div>`) : "";
   const mainForm = `<div class="aform ext-grid">
-      <div class="field ext-span"><span>接入方式</span><div class="seg form-seg" role="radiogroup" aria-label="接入方式">
+      <div class="field ext-span"><span>接入方式 ${helpTip("ext_transport")}</span><div class="seg form-seg" role="radiogroup" aria-label="接入方式">
         <button type="button" role="radio" aria-checked="${!isAg}" class="${!isAg ? "on" : ""}" data-extseg="transport" data-val="ssh" ${dis}>入站 SSH</button>
         <button type="button" role="radio" aria-checked="${isAg}" class="${isAg ? "on" : ""}" data-extseg="transport" data-val="agent" ${dis}>出站 Agent（免开 SSH）</button>
       </div><div class="sm mut">${isAg ? "目标机主动经 HTTPS 连看板，适合个人电脑与 NAT 后/免开 sshd 的固定服务器" : "看板经专用 Ed25519 公钥连目标机（零私钥上传）"}</div></div>
       ${inp("id", "主机 ID", isAg ? "mac-studio" : "ext-4090", st.isNew ? "" : "readonly")}
       ${inp("label", "显示名称", isAg ? "MacBook / 实验室固定机" : "外租 4090 / WSL2-本机")}
-      <div class="field ext-span"><span>平台类型</span><div class="seg form-seg" role="radiogroup" aria-label="平台类型">
+      <div class="field ext-span"><span>平台类型 ${helpTip("ext_lease")}</span><div class="seg form-seg" role="radiogroup" aria-label="平台类型">
         <button type="button" role="radio" aria-checked="${f.platform_kind === "other"}" class="${f.platform_kind === "other" ? "on" : ""}" data-extseg="platform_kind" data-val="other" ${dis}>外租平台</button>
         <button type="button" role="radio" aria-checked="${f.platform_kind === "none"}" class="${f.platform_kind === "none" ? "on" : ""}" data-extseg="platform_kind" data-val="none" ${dis}>自有机器</button>
       </div><div class="sm mut">${f.platform_kind === "other" ? "只做租期提醒，不做平台操作" : "个人电脑（Mac/Windows/Linux）或实验室固定独立服务器"}</div></div>
@@ -1140,7 +1140,7 @@ function extHostDrawer(id) {
       ${inp("vram_quota_gb", "单卡显存上限（GiB）", "留空按卡满额", 'type="number" min="1"')}
       ${inp("mps_vram_gb", "MPS 显存上限（GiB）", "仅 Apple Silicon 用", 'type="number" min="1"')}
       <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_shared_gpu" ${f.allow_shared_gpu ? "checked" : ""} ${dis}> 外部（如宿主机桌面/游戏）占卡时允许按剩余显存共享放行（默认整卡暂停，个人电脑与 WSL2 建议关闭）</label>
-    </div>`);
+    </div>`, helpTip("ext_quota"));
   const hasWslWarn = /^\/mnt\/[a-zA-Z](?:\/|$)/.test((f.data_root || "").trim());
   const wslMntWarn = hasWslWarn
     ? `<div class="sm ext-span" style="color:var(--warn)">⚠ 路径指向 Windows 盘（WSL2 9p 挂载），大量小文件、日志与检查点读写极慢；WSL2 下建议改到 Linux ext4 盘（如 ~/.local/share/labmon/work）</div>` : "";
@@ -1157,7 +1157,7 @@ function extHostDrawer(id) {
       <div class="aform ext-grid" style="margin-top:8px">
         ${inp("data_root", "工作目录", isAg ? "~/.local/share/labmon/work 或 D:/labmon-work" : "~/.local/share/labmon/work", "", "ext-span")}
         ${wslMntWarn}
-        <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_outside_root" ${f.allow_outside_root ? "checked" : ""} ${dis}> 允许在工作目录外原地运行项目（<code>labmon queue new</code> 自动将状态与日志外置到工作目录 <code>runs/</code>，不污染 Git 仓库；仍禁止敏感系统目录）</label>
+        <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_outside_root" ${f.allow_outside_root ? "checked" : ""} ${dis}> 允许在工作目录外原地运行项目（<code>labmon queue new</code> 自动将状态与日志外置到工作目录 <code>runs/</code>，不污染 Git 仓库；仍禁止敏感系统目录） ${helpTip("ext_outside")}</label>
         ${isSharedHost ? `<div class="sm mut ext-span">当前为公共多人共享主机，默认关闭且仅管理员可配；建议保持关闭，仅个人专用本机按需开启。</div>` : ""}
         ${inp("python", "远端 Python", isAg ? "python3 或 C:/Python311/python.exe" : "python3")}
         ${inp("disk_quota_gb", "工作区配额（GiB）", "留空不限", 'type="number" min="1"')}
@@ -1220,7 +1220,7 @@ function mePage(tab) {
   const toks = dSec("令牌", `<div class="sm mut" style="margin-bottom:8px">日常命令行/AI 用 <code>labmon login</code> 自动生成，一般无需手动新建；仅独立脚本（部署、备份、Colab 无头接入）才需手动创建。请求头带 <code>Authorization: Bearer &lt;令牌&gt;</code>，原文只在建好时显示一次，看板只存哈希。</div>
       ${tk.length ? `<div class="ulist">${tk.map(x => accItem(x, info)).join("")}</div>` : `<div class="empty">还没有令牌。</div>`}
       ${accShow("tok")}${accLine("tok")}`,
-    `<span class="sm mut">${tk.length} 个 · 日常用 <code>labmon login</code> 自动生成，一般无需手动新建</span><span class="sp"></span>${accountFormPop("tok", M.name, "创建令牌", `
+    `${helpTip("acc_tokens")}<span class="sm mut">${tk.length} 个 · 日常用 <code>labmon login</code> 自动生成，一般无需手动新建</span><span class="sp"></span>${accountFormPop("tok", M.name, "创建令牌", `
       <label>名称<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="如：部署脚本" maxlength="40" autocomplete="off"></label>
       <div class="field"><span>能做什么</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="能做什么">${opts}</div></div>`)}`);
   if (tab === "tokens") return head + toks;

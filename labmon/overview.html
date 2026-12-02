@@ -1240,6 +1240,33 @@ body.more-open { overflow: hidden; }
 
 #tip { position: fixed; z-index: 9; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
        font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(60vh, 360px); overflow: hidden; display: none; }
+/* 两层内嵌使用说明（#456）：就地 ? 微提示按钮、视口气泡与 #/help 抽屉 */
+.htip-btn { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; margin: 0 2px; border-radius: 999px; border: 1px solid var(--line); background: var(--soft); color: var(--muted); font: 600 11px/1 var(--sans); cursor: pointer; vertical-align: middle; flex: none; transition: border-color .15s, color .15s, background .15s; }
+.htip-btn:hover, .htip-btn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
+.htip-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.htip-pop { position: fixed; z-index: 120; width: min(340px, calc(100vw - 20px)); max-height: calc(100vh - 20px); overflow-y: auto; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); box-shadow: 0 10px 30px rgba(15, 23, 42, .18); font-size: 13px; line-height: 1.55; }
+.htip-pop[hidden] { display: none; }
+.htip-hd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.htip-hd b { font-size: 13.5px; flex: 1; min-width: 0; }
+.htip-x { width: 24px; height: 24px; flex: none; }
+.htip-def { margin: 0 0 6px; color: var(--fg); }
+.htip-pts { margin: 0; padding-left: 16px; color: var(--muted); font-size: 12.5px; display: flex; flex-direction: column; gap: 4px; }
+.htip-ft { margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; }
+.htip-more { font-size: 12.5px; font-weight: 600; color: var(--accent); text-decoration: none; }
+.htip-more:hover { text-decoration: underline; }
+.help-db { gap: 12px; }
+.help-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.help-tab { display: inline-flex; align-items: center; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--muted); font-size: 12.5px; font-weight: 500; text-decoration: none; white-space: nowrap; }
+.help-tab:hover { border-color: var(--accent); color: var(--fg); }
+.help-tab.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.help-card { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+.help-chd h2 { margin: 0 0 4px; font-size: 16px; }
+.help-chd p { margin: 0; }
+.help-blk { border-top: 1px solid var(--line); padding-top: 10px; }
+.help-blk h3 { margin: 0 0 6px; font-size: 13.5px; color: var(--fg); }
+.help-blk ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); line-height: 1.55; }
+.help-links { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.help-pager { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 @media (max-width: 860px) {
   body { flex-direction: column; }
   #side { display: none; }                                               /* 侧栏换成底栏 + 「更多」 */
@@ -1549,11 +1576,13 @@ body.more-open { overflow: hidden; }
 <div id="more" hidden><div class="scrim" data-more></div><section id="morep" class="mpane" tabindex="-1" role="dialog" aria-label="全部导航"></section></div>
 <div id="drw" aria-hidden="true"><div class="scrim" data-dclose></div><section id="drwp" class="pane" tabindex="-1" role="dialog" aria-modal="true" aria-label="详情"></section></div>
 <div id="tip"></div>
+<div id="htip" class="htip-pop" role="dialog" aria-label="功能说明" hidden></div>
 <script>
 let ME = /*__ME__*/null;        // 看板账号（#160）：看板服务发页面时填，见 common.js 的 canOps
 let D = /*__DATA__*/null;
 /*__JS:common.js__*/
 /*__JS:overview_js/core.js__*/
+/*__JS:overview_js/help.js__*/
 /*__JS:overview_js/account.js__*/
 /*__JS:overview_js/home.js__*/
 /*__JS:overview_js/sched.js__*/

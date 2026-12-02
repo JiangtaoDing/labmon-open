@@ -621,7 +621,7 @@ function fleetPage() {
   if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
   if (tab === "people") return s + peopleTab();
   if (tab === "disk") return s + diskTab();
-  s += `<div class="card"><div class="chd wrap"><b>SCM 平台</b><span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
+  s += `<div class="card"><div class="chd wrap"><b>SCM 平台</b>${helpTip("scm_ops")}<span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
     ${syncLine()}
     ${poolsPop()}
     ${autoOpsLink()}
@@ -682,7 +682,8 @@ const DH = {srv: id => "#/fleet/srv/" + encodeURIComponent(id), person: n => "#/
             proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", colab: () => "#/colab",
             host: id => "#/host-drw/" + encodeURIComponent(id),
             ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
-            pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new"};
+            pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new",
+            help: (sec = "") => sec ? "#/help/" + encodeURIComponent(sec) : "#/help"};
 let DKEY = null, DLAST = "";
 const dHead = (av, title, sub, right = "", mark = "", status = "") => { const b = dBack(), hov = !matchMedia("(hover: none)").matches;
   return `<header class="dh">${b ? `<button class="ib" data-dback aria-label="返回${esc(b)}"${hov ? " " + tip(`返回「${b}」`) : ""}>${icon("chevl")}</button>` : ""}${av}
@@ -754,7 +755,7 @@ function borrowSec(x) {
   const btns = !LIVE ? "" : `<div class="rn"><a class="btn" href="#/host/${encodeURIComponent(x.id)}">主机页</a>${borrowBtns(x)}</div>`;
   const downTip = x.state === "down" ? `<div class="rn-state bad">这台已掉线，ssh 连不上时无法直接归还或续租：若怀疑作业已被平台停掉，先在组内服务器页点「与平台核对」，确认作业不在运行后会自动按已停归还，之后即可续租。</div>` : "";
   return dSec("借用", `<div class="rn-state${hb.back?.length || hb.overdue ? " bad" : ""}">${esc(borrowText(hb, D.generated))}</div>`
-    + downTip + (BMSG?.id === x.id ? `<div class="sm mut">${esc(BMSG.msg)}</div>` : "") + kvHtml(kv) + btns);
+    + downTip + (BMSG?.id === x.id ? `<div class="sm mut">${esc(BMSG.msg)}</div>` : "") + kvHtml(kv) + btns, helpTip("scm_borrow"));
 }
 // 按钮旁的小弹窗：点按钮在它下面弹出说明与「确认 / 取消」，同一时间只开一个（POP 记着是哪个）。点外面或按 Esc 等于取消（closePop）；
 // 里面有输入的（表单、验证码：keep）点外面不关，只认 Esc 与「取消」。btn：触发按钮；open：开着；body：说明或表单；go：确认按钮。

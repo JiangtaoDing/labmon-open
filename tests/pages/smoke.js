@@ -52,7 +52,7 @@ t("工作台装载", () => {
 });
 if (O) {
   const F = D.fleet || {}, enc = encodeURIComponent;
-  const routes = ["#/", ...(D.hosts || []).map(h => "#/host/" + enc(h.id)), "#/log"];
+  const routes = ["#/", ...(D.hosts || []).map(h => "#/host/" + enc(h.id)), "#/log", "#/help"];
   if (D.fleet) {
     routes.push("#/fleet", "#/fleet/people", "#/fleet/disk", "#/fleet/guard");
     for (const s of [...(F.servers || []), ...(F.mine || [])]) routes.push("#/fleet/srv/" + enc(s.id));

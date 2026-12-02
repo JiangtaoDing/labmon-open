@@ -112,7 +112,7 @@ function renewLeave() { RPICK = null; if (FCAP?.pop === "renew") FCAP = null; } 
 function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
-  if (k === "proj" || k === "arch" || k === "colab" || k === "ext" || k === "host") return true;
+  if (k === "proj" || k === "arch" || k === "colab" || k === "ext" || k === "host" || k === "help") return true;
   if (k === "pool") return LIVE && !!ME?.admin;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
@@ -131,7 +131,7 @@ function drawer(r) {
     if (k.startsWith("pool:")) poolLeave();
     pane.querySelector(".secret")?.remove();
     DKEY = null; DLAST = ""; DBACK = null;
-    hideTip();
+    hideTip(); helpTipClose();
     el.classList.remove("on"); el.setAttribute("aria-hidden", "true"); document.documentElement.classList.remove("drw-on");
     setTimeout(() => { if (!DKEY) pane.innerHTML = ""; }, 320);
     const i = k.indexOf(":"), h = DH[k.slice(0, i)](k.slice(i + 1));
@@ -145,7 +145,7 @@ function drawer(r) {
   if (DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) extLeave();
   if (DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) poolLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
   const previous = pane.dataset.section;
   if (html !== DLAST || key !== DKEY) {
@@ -160,7 +160,7 @@ function drawer(r) {
   if (!DKEY) {
     void pane.offsetWidth;                                       // 先排一次版，滑入动画才有起点
     el.classList.add("on"); el.setAttribute("aria-hidden", "false"); document.documentElement.classList.add("drw-on");
-    pane.focus({preventScroll: true}); hideTip();
+    pane.focus({preventScroll: true}); hideTip(); helpTipClose();
   }
   DKEY = key;
 }
@@ -276,6 +276,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.acnum) { e.preventDefault(); return autoSave(); }
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
+  if (e.key === "Escape" && HTIP) { e.preventDefault(); return helpTipClose(); }
   if (e.key === "Escape" && document.querySelector(".pop")) { e.preventDefault(); closePop(); return; }     // 先关弹窗（有输入的也关），不连带关抽屉
   if (e.key === "Escape" && PROJ_POP) { e.preventDefault(); PROJ_POP = false; return drawNav(); }
   if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
@@ -295,6 +296,11 @@ document.addEventListener("keydown", e => {
 });
 document.addEventListener("click", e => {
   const fromBar = !!e.target.closest?.("#side, #tabbar, #more, #projpop");
+  const hb = e.target.closest?.("[data-help]");
+  if (hb) { e.preventDefault(); e.stopPropagation(); return helpTipToggle(hb); }
+  if (e.target.closest?.("[data-help-close]")) { e.preventDefault(); return helpTipClose(); }
+  if (e.target.closest?.("[data-help-go]")) helpTipClose();
+  else if (HTIP && !e.target.closest?.("#htip")) helpTipClose();
   if (!e.target.closest?.(".popw")) closePop(false);     // 点弹窗外面：等于取消（里面有输入的不关）
   if (e.target.closest?.("[data-now]")) return collectNow();
   const tz = e.target.closest?.("#tlbox [data-tz], #tlbar [data-tl], #tlbar [data-tz], #tlkey [data-tlkey]");
@@ -570,7 +576,8 @@ if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
 if (LIVE) visPoll(poll, 15000);
 else setTimeout(() => location.reload(), 60000);
-let rzT; window.addEventListener("resize", () => { clearTimeout(rzT); rzT = setTimeout(drawTimeline, 150); });
+let rzT; window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); clearTimeout(rzT); rzT = setTimeout(drawTimeline, 150); });
+document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);
 window.visualViewport?.addEventListener("scroll", vvFit);

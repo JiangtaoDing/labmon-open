@@ -803,7 +803,7 @@ function autoOpsDrawer() {
   const grp = (t, xs, f = gdRow) => xs.length ? `<div class="gd-h">${t}</div><div class="gd-rows">${xs.map(f).join("")}</div>` : "";
   const own = x => `<div class="gd-row">${pfav(x.holder)}<div class="fc-t"><b>${esc(x.holder)}</b><span class="sm mut">${esc(x.id)} · worker 在管保活，不用守护</span></div></div>`;
   const srvs = grp("公用池 · 默认开", list.filter(x => x.public)) + grp("专用池 · 默认关", list.filter(x => !x.public)) + grp("自用", mine, own);
-  return dHead(`<span class="fav">${icon("shield")}</span>`, "自动运维", "统一配置保活守护、自动续租与平台异常停机自动拉起")
+  return dHead(`<span class="fav">${icon("shield")}</span>`, "自动运维", "统一配置保活守护、自动续租与平台异常停机自动拉起", "", helpTip("scm_auto"))
     + `<div class="db ao-body" id="fleet-auto-ops">
       <div class="ao-tags"><span class="chip">保活守护 ${gdOn} 台</span><span class="badge ${cur.auto_renew ? "b-ok" : "b-mute"}">自动续租 ${cur.auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_recover ? "b-ok" : "b-mute"}">异常拉起 ${cur.auto_recover ? "已开" : "已关"}</span></div>
       <section class="ao-sec" id="ao-guard">

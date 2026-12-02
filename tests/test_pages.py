@@ -241,6 +241,37 @@ class PagesTest(unittest.TestCase):
         """移动端防溢出与首屏优先级回归（Issue #354）：全局 overflow-x: clip、.rchip 截断、所有表格包裹 .scroll、核心表格卡片化与主机表首屏顺序。"""
         self._group("mobile")
 
+    def test_help(self):
+        """看板两层内嵌使用说明（Issue #456）：问号微提示、#/help 抽屉、路由有效性与普通用户权限隔离。"""
+        self._group("help")
+
+    def test_help_source_contract(self):
+        """#456 防过时静态契约：页面所有 helpTip(key) 引用与 help.js 字典双向匹配（零死 key、零孤儿 key），且登记进 docs/concepts.md 与 AGENTS.md。"""
+        pkg = Path(ROOT, "labmon")
+        help_src = (pkg / "overview_js" / "help.js").read_text(encoding="utf-8")
+        m = re.search(r"const HELP_TIPS\s*=\s*\{(.*?)\n\};", help_src, re.S)
+        self.assertIsNotNone(m, "help.js 缺少 HELP_TIPS 字典定义")
+        defined = set(re.findall(r"^\s{2}([a-zA-Z0-9_]+)\s*:\s*\{", m.group(1), re.M))
+        self.assertTrue(defined, "HELP_TIPS 不应为空")
+
+        used = set()
+        for p in sorted((pkg / "overview_js").glob("*.js")):
+            if p.name == "help.js":
+                continue
+            src = p.read_text(encoding="utf-8")
+            used.update(re.findall(r"""\bhelpTip\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", src))
+
+        dead = sorted(used - defined)
+        orphan = sorted(defined - used)
+        self.assertEqual(dead, [], f"页面引用了未在 help.js 定义的微提示 key：{dead}")
+        self.assertEqual(orphan, [], f"help.js 中存在未被页面引用的孤儿微提示 key：{orphan}")
+
+        concepts = Path(ROOT, "docs", "concepts.md").read_text(encoding="utf-8")
+        self.assertIn("overview_js/help.js", concepts, "docs/concepts.md 唯一实现表未登记 overview_js/help.js")
+        self.assertIn("helpTip", concepts, "docs/concepts.md 唯一实现表未登记 helpTip")
+        agents = Path(ROOT, "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("help.js", agents, "AGENTS.md 审查清单未写入同步核对 help.js 的约束")
+
     def test_zz_report_elapsed(self):
         """整组用时（渲染 + node 一个进程）控制在几秒内。"""
         self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")
