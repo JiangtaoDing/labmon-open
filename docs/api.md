@@ -107,7 +107,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /collect` | `project` 或 `deploy`，只给管理员（普通用户用 `POST /p/<id>/collect` 采自己的项目） |
 | `GET /api/admin/deploy` | `deploy`，只给管理员 |
 | `GET /api/admin/backup`（冷备，回 `.tar.gz`） | `backup`，只给管理员，只在内网入口（#17） |
-| `POST /api/admin/deploy`、`/api/deploy/tell`、`/api/worker/start` | `deploy`，只给管理员，只在内网入口（`/api/deploy/tell` 仅主服务可写，备用看板回 409） |
+| `POST /api/admin/deploy`、`/api/deploy/tell` | `deploy`，只给管理员，只在内网入口（`/api/deploy/tell` 仅主服务可写，备用看板回 409） |
+| `POST /api/worker/start` | 双路径鉴权（`own="worker_ctrl"`，#483）：管理员须在内网入口且具 `deploy`（或 `admin`）作用域（公网回 404）；普通用户可用 `project` 令牌或浏览器会话对本人名下独立外部主机（`users.need_external_host`）自助启动 worker（不限内网/公网入口），非本人主机/集群机/公共固定机一律 403；仅主服务可写（备用回 409） |
 | `GET /api/hosts`、`GET /api/client/ca.crt`、`GET /api/client/install.sh`、`GET /api/client/wheel`、`GET /api/client/ephemeral.py`、`GET /api/client/agent.py` | `read` |
 | `POST /api/agent/sync`、`GET /api/agent/poll`、`POST /api/agent/ack`、`GET /api/agent/bundle`（出站 HTTPS Agent 主机通道，#402） | 专用主机令牌（`lma_...`，绑定单台 `host_id`，与账号会话/用户令牌彻底隔离）；仅主服务可用，备用回 409 `standby`；`sync` 上限 2 MiB、`ack` 上限 512 KiB |
 | `POST /api/fleet/manage`（组员服务器切换接入本人调度 / 仅监控，#224） | `project`；`own="fleet_manage"`：普通用户仅限持有人本人（`users.need_holder`，非持有人或不存在 403），管理员须具平台操作许可（`users.can_ops`）；仅主服务可写 |
@@ -123,7 +124,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/wait`、`/api/project/<id>/check`、`/api/project/init`、`/api/worker/(add\|rm\|status\|fit\|clean\|reset-hist)`、`/api/override/(pause\|resume)`（[命令行](#命令行162)） | `project`；普通用户只改自己下的暂停，项目级的与带 `--host` 的同一条（`users.need_pause`，#16、#27），且仅回显当前目标项目指令（#444）；`worker/status` 普通用户查具体单机按本人项目集合脱敏并复用 `other_load` 匿名聚合他人负载；`worker/fit` 与 `worker/clean` 普通用户必须指定本人名下 `--project`（`users.need_project` 校验）；`worker/reset-hist` 必传 `project` 且至少传 `tag` 或 `name`（#300） |
 | `POST /api/notify/send`（实验会话主动推送，#370） | `project`；`own="body"`：核 `users.need_project` 与项目已登记，仅主服务可发（`lease.need`，备用回 409），单请求 ≤ 16 KiB；普通用户项目推给项目主人，管理员项目推给触发者本人（不群发全体管理员）；受白名单、时段、中国节假日与 10 分钟冷却 + 24h 30/100 条限流约束 |
 | `POST /api/hosts/external`、`PUT /api/hosts/external/<id>`、`DELETE /api/hosts/external/<id>`、`POST /api/hosts/external/<id>/(test\|key\|token)`（外部主机双入口，#114、#402） | `project`；支持 `transport = "ssh" \| "agent"` 与防卡顿软上限 `mem_quota_gb` / `vram_quota_gb`。管理员按 `users.can_ops`（内网或已开公网平台操作，命令行需 `admin` 令牌），可配置公共固定机 `users = [...]`；普通用户仅可自助增删改测本人名下私有外部机（上限 `USER_EXT_HOSTS = 3` 台，强制 `standalone=true`、`share="private"`，`ssh` 模式强制 `ssh_key="managed"`、`agent` 模式自动颁发绑定单台的 `lma_` 令牌，禁 `ssh=""`、回环/链路本地与组内机冲突，`users.need_external_host`） |
-| `POST /api/worker/(stop\|limit)`、`/api/override/(drain\|undrain)` | `admin`，只给管理员 |
+| `POST /api/worker/(stop\|limit)` | 双路径鉴权（`own="worker_ctrl"`，#483）：管理员须具 `admin` 作用域；普通用户可用 `project` 令牌或浏览器会话对本人名下独立外部主机（`users.need_external_host`）自助停止与限流 worker，非本人主机一律 403 |
+| `POST /api/override/(drain\|undrain)` | `admin`，只给管理员 |
 | `POST /api/borrow`、`/api/host/(return\|restore)` | `admin`，只给管理员；公网须开启账号许可 |
 | `POST /api/password`、`/api/tokens/add`、`POST /api/revoke`、`/api/push`、`/api/push/test`、`POST /api/account/avatar`、`DELETE /api/account/avatar` | 浏览器会话（`account`；头像写操作另过 `lease.need`，仅主服务可写，#458） |
 | `GET /api/users`、`POST /api/users/…`（账号管理） | `admin`，只给管理员，只在内网入口（#17）；管理员从公网入口来时，人员页的「账号与权限」只说一句要从内网入口管理 |
@@ -299,7 +301,7 @@ labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；�
 - 看板这台机器上不想输口令的：`labmon user token <名字> --scope project --out ~/.config/labmon/client.token`。
 - 没带令牌、令牌不认（看板回 401）：命令行在看板说的原因后面接一句这两条路（交给用户做，路径按 `LABMON_CLIENT` 取；要管理员的命令指到 `labmon login --admin`；设了 `LABMON_TOKEN` 的说换掉或去掉它），退出码 3（`client.login_hint`，#191）。
 - `admin.token` 过期提示（#136）：`labmon login --admin` 会在同目录旁记 `admin.token.meta`（权限 600，仅记录到期时刻与 `admin.token` 的修改时间，不存令牌原文）；过期后要管理员的命令直接提示过期时刻与重跑 `labmon login --admin`，不再先发一次请求拿到含糊的 401（设了 `LABMON_TOKEN` 或外部替换了 `admin.token` 时不拦截）。
-- **`project` 令牌做不了的**（403，打一句“这类事要管理员在内网入口做（看板页面上，或 `labmon login --admin` 后再跑）”）：`borrow`、`host return|restore`、`drain|undrain`、`worker start|stop|limit`，推改了 `[[hosts]]`、`[[queues]]` 的配置。实验会话的令牌是 `project` 的，这些交给用户。
+- **`project` 令牌做不了的**（403，打一句“这类事要管理员在内网入口做（看板页面上，或 `labmon login --admin` 后再跑）”）：`borrow`、`host return|restore`、`drain|undrain`、对集群机/公共固定机/他人主机的 `worker start|stop|limit`，以及推改了 `[[hosts]]`、`[[queues]]` 的配置。普通用户对自己名下的个人/外租独立外部主机可直接用常规 `project` 令牌执行 `worker start|stop|limit`（#483）。
 
 ### 命令行用的接口
 

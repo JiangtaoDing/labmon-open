@@ -3997,3 +3997,133 @@ class AvatarServeTest(unittest.TestCase):
                 self.assertEqual(st, 200, del_body)
                 self.assertIsNone(json.loads(del_body)["avatar_v"])
                 self.assertEqual(self._req(base, "GET", "/api/avatar/alice", alice_ck)[0], 404)
+
+
+class WorkerCtrlAuthTest(unittest.TestCase):
+    """#483：POST /api/worker/(start|stop|limit) 双路径对象鉴权与越权隔离。"""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.root = Path(self.td.name)
+        self.env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.root / "state"),
+            "LABMON_SECRETS": str(self.root / "secrets"),
+            "LABMON_HOSTS": str(self.root / "hosts.toml"),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        })
+        self.env.start()
+        from labmon import fleet as FL
+        from labmon import lease as LS
+        from labmon import users as U
+        self.U = U
+        self.LS = LS
+        (self.root / "hosts.toml").write_text(
+            '[[hosts]]\nid = "srv-cluster"\nssh = "u@192.0.2.10"\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "pub-fix"\nssh = "u@192.0.2.11"\nstandalone = true\nshare = "private"\nusers = ["alice", "bob"]\n',
+            encoding="utf-8",
+        )
+        FL.conf.cache_clear() if hasattr(FL.conf, "cache_clear") else None
+        from labmon import fleetboot as FB
+        FB.set_person("Boss", create=True, roster_only=True)
+        FB.set_person("Alice", create=True, roster_only=True)
+        FB.set_person("Bob", create=True, roster_only=True)
+        c_boss = U.add("boss", "admin", "cli", person="Boss")
+        U.setup("boss", c_boss, "boss-pass-123", "lan")
+        c_a = U.add("alice", "user", "boss", person="Alice")
+        self.s_alice, _ = U.setup("alice", c_a, "alice-pass-123", "lan")
+        c_b = U.add("bob", "user", "boss", person="Bob")
+        U.setup("bob", c_b, "bob-pass-123", "lan")
+        self.tok_alice_proj, _ = U.token_add("alice", "alice", ["project"])
+        self.tok_alice_read, _ = U.token_add("alice", "alice", ["read"])
+        self.tok_bob_proj, _ = U.token_add("bob", "bob", ["project"])
+        self.tok_boss_adm, _ = U.token_add("boss", "boss", ["admin"])
+        self.tok_boss_dep, _ = U.token_add("boss", "boss", ["deploy"])
+        self.tok_boss_proj, _ = U.token_add("boss", "boss", ["project"])
+
+        self.srv_lan = Server(("127.0.0.1", 0), [])
+        self.srv_wan = Listener(("127.0.0.1", 0), self.srv_lan)
+        self.lan = f"http://127.0.0.1:{self.srv_lan.server_address[1]}"
+        self.wan = f"http://127.0.0.1:{self.srv_wan.server_address[1]}"
+        self.t_lan = threading.Thread(target=self.srv_lan.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.t_wan = threading.Thread(target=self.srv_wan.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.t_lan.start()
+        self.t_wan.start()
+
+    def tearDown(self):
+        for s in (self.srv_lan, self.srv_wan):
+            s.shutdown()
+            s.server_close()
+        self.env.stop()
+        self.td.cleanup()
+
+    def _post(self, base: str, path: str, body: dict, *, tok: str | None = None, cookie: str | None = None):
+        hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        if cookie:
+            hdrs["Cookie"] = f"{self.U.COOKIE}={cookie}"
+        req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def test_worker_ctrl_self_external_host_and_isolation(self):
+        from labmon import serve as SV
+        # 普通用户自助添加本人外部主机（SSH 与 Agent 模式），并核验自动进入 access(who).allowed
+        with mock.patch("labmon.exthost.PF.ssh_key_info", return_value=None), \
+             mock.patch("labmon.exthost.PF.ensure_ssh_key", return_value={"pubkey": "ssh-ed25519 AAAA test", "fingerprint": "SHA256:test", "auth_cmd": "echo ok"}):
+            st, r = self._post(self.wan, "/api/hosts/external", {"id": "ext-alice", "ssh": "u@203.0.113.51"}, tok=self.tok_alice_proj)
+            self.assertEqual(st, 201, r)
+            st, r = self._post(self.lan, "/api/hosts/external", {"id": "ext-bob", "transport": "agent"}, tok=self.tok_bob_proj)
+            self.assertEqual(st, 201, r)
+
+        alice_ident = self.U.Ident("alice", "user", frozenset({"read", "project"}), "token", "")
+        self.assertIn("ext-alice", self.U.access(alice_ident).allowed)
+        self.assertNotIn("ext-bob", self.U.access(alice_ident).allowed)
+
+        with mock.patch.object(SV.W, "run_out", return_value=(0, "ok\n")) as ro:
+            # 1. 普通用户用 project 令牌与浏览器会话，在公网和内网均可对本人外部主机 start/stop/limit
+            for base in (self.lan, self.wan):
+                for path, payload in (
+                    ("/api/worker/start", {"host": "ext-alice"}),
+                    ("/api/worker/stop", {"host": "ext-alice"}),
+                    ("/api/worker/limit", {"host": "ext-alice", "args": ["heavy=2"]}),
+                ):
+                    st, r = self._post(base, path, payload, tok=self.tok_alice_proj)
+                    self.assertEqual(st, 200, (base, path, r))
+                    self.assertEqual(r["rc"], 0)
+            st, r = self._post(self.wan, "/api/worker/start", {"host": "ext-alice"}, cookie=self.s_alice)
+            self.assertEqual(st, 200, r)
+            self.assertEqual(ro.call_count, 7)
+
+            # 2. 只读令牌无权操作本人外部主机
+            for path in ("/api/worker/start", "/api/worker/stop", "/api/worker/limit"):
+                st, _ = self._post(self.lan, path, {"host": "ext-alice"}, tok=self.tok_alice_read)
+                self.assertEqual(st, 403, path)
+
+            # 3. 普通用户对集群机、公共固定机、他人私有机、不存在主机一律 403
+            for bad_host in ("srv-cluster", "pub-fix", "ext-bob", "no-such-host", ""):
+                for path in ("/api/worker/start", "/api/worker/stop", "/api/worker/limit"):
+                    st, _ = self._post(self.lan, path, {"host": bad_host}, tok=self.tok_alice_proj)
+                    self.assertEqual(st, 403, (bad_host, path))
+                    st, _ = self._post(self.wan, path, {"host": bad_host}, tok=self.tok_alice_proj)
+                    self.assertEqual(st, 403, (bad_host, path))
+
+            # 4. 管理员红线不变：公网 /api/worker/start 仍 404，project 令牌仍 403，内网 deploy/admin 令牌正常
+            self.assertEqual(self._post(self.wan, "/api/worker/start", {"host": "srv-cluster"}, tok=self.tok_boss_adm)[0], 404)
+            self.assertEqual(self._post(self.wan, "/api/worker/start", {"host": "ext-alice"}, tok=self.tok_boss_dep)[0], 404)
+            self.assertEqual(self._post(self.lan, "/api/worker/start", {"host": "srv-cluster"}, tok=self.tok_boss_proj)[0], 403)
+            self.assertEqual(self._post(self.lan, "/api/worker/stop", {"host": "srv-cluster"}, tok=self.tok_boss_proj)[0], 403)
+            self.assertEqual(self._post(self.lan, "/api/worker/limit", {"host": "srv-cluster", "args": ["t=1"]}, tok=self.tok_boss_proj)[0], 403)
+            self.assertEqual(self._post(self.lan, "/api/worker/start", {"host": "srv-cluster"}, tok=self.tok_boss_dep)[0], 200)
+            self.assertEqual(self._post(self.lan, "/api/worker/stop", {"host": "srv-cluster"}, tok=self.tok_boss_adm)[0], 200)
+            self.assertEqual(self._post(self.lan, "/api/worker/limit", {"host": "srv-cluster", "args": ["t=1"]}, tok=self.tok_boss_adm)[0], 200)
+
+            # 5. 备用看板拒绝普通用户启动 worker（409 standby）
+            with mock.patch.object(self.LS, "primary", return_value=False):
+                st, r = self._post(self.wan, "/api/worker/start", {"host": "ext-alice"}, tok=self.tok_alice_proj)
+                self.assertEqual(st, 409)
+                self.assertTrue(r.get("standby"))

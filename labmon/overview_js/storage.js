@@ -351,10 +351,16 @@ function workDiskBlock(wd, h) {
     + (rows ? `<div class="scroll" style="margin-top:8px"><table class="dku wdt"><tr><th>工作目录</th><th class="r">大小</th><th class="r">24 小时</th><th class="r">最近修改</th></tr>${rows}</table></div>` : `<div class="empty" style="margin-top:6px">工作目录下还没有已统计的子目录。</div>`)
     + foot;
 }
-const canEditExt = h => !!(h?.standalone && LIVE && ME && (ME.admin ? canOps() : ME.write && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase()));
-// 主机页手动拉起 worker（POST /api/worker/start，#445）：与后端 admin=True, lan=True + deploy 作用域严格对齐
+const isOwnStandalone = h => !!(h?.standalone && ME?.name && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase());
+const canEditExt = h => !!(h?.standalone && LIVE && ME && (ME.admin ? canOps() : ME.write && isOwnStandalone(h)));
+// 本人名下独立外部主机可自助启停 worker（#483，不限内网入口）；管理员仍受原内网 + deploy/admin 规则约束
+const canCtrlOwnExtWorker = h => !!(h && !h.ephemeral && isOwnStandalone(h) && LIVE && ME && !ME.admin && (ME.write || ME.account));
+// 主机页手动拉起 worker（POST /api/worker/start，#445、#483）：与后端双路径鉴权严格对齐
 let WSTART_BUSY = null, WSTART_MSG = null, WSTART_ERR = null, WSTART_T = 0;
-const canStartWorker = h => !!(h && !h.ephemeral && !h.worker_up && LIVE && ME?.admin && ME.entry === "lan" && (ME.scopes?.includes("deploy") || ME.scopes?.includes("admin")));
+const canStartWorker = h => !!(h && !h.ephemeral && !h.worker_up && LIVE && ME && (
+  (ME.admin && ME.entry === "lan" && (ME.scopes?.includes("deploy") || ME.scopes?.includes("admin")))
+  || canCtrlOwnExtWorker(h)
+));
 function workerStartBtn(h) {
   if (!canStartWorker(h)) return "";
   const busy = WSTART_BUSY === h.id, off = !!(h.error || h.lan_off);

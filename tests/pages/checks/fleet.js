@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O} = ctx;
+  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O} = ctx;
 
   // #72：换人登记了新的一台、旧的从列表去掉后，开着旧那台的抽屉跟到新的那台（地址原地换掉），不停在“已经没有这一台”
   t("overview", "换人后抽屉跟到新的那台", () => {
@@ -892,7 +892,7 @@ module.exports = function register(ctx) {
     ok(!hUser.includes("pool-cand"), "普通用户不应看到管理员池外候选资源条");
   });
 
-  ta("fleet", "#448 组内服务器侧栏平级子页、独立主机权限隔离、Colab 子页与 #/me 收口", async () => {
+  ta("overview", "#448/#483 组内服务器侧栏平级子页、独立主机权限隔离、本人主机 worker 启停、Colab 子页与 #/me 收口", async () => {
     const S = JSON.parse(JSON.stringify(OV));
     const baseH = JSON.parse(JSON.stringify(OV.hosts[0]));
     const ownExt = {...baseH, id: "mac-alice", label: "Alice 的 Mac", standalone: true, transport: "agent", platform_kind: "none",
@@ -919,7 +919,7 @@ module.exports = function register(ctx) {
       if (u === "api/worker/start") return {ok: true, status: 200, json: async () => ({rc: 0, out: "started"})};
       if (u === "api/me") return {ok: true, status: 200, json: async () => ({...(isAdm ? ADMIN_ME : {...OWNER_ME, name: "alice"}), colab: {balance: null, rate: null, active: null, updated: null, expire_at: null}})};
       if (u.startsWith("api/ephemeral/usage")) return {ok: true, status: 200, json: async () => ({days: 7, total_gpu_hours: 0, total_cu: 0, unrated_hours: 0, jobs_done: 0, jobs_failed: 0, jobs_running: 0, instance_count: 0, daily: [], instances: []})};
-      if (u === "collect?fresh=1") return {ok: true, status: 200, json: async () => structuredClone(S)};
+      if (u.startsWith("collect") || u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(S)};
       return {ok: true, status: 200, json: async () => ({ok: true})};
     };
 
@@ -972,7 +972,19 @@ module.exports = function register(ctx) {
     has(uStand, 'data-drw="#/ext/mac-alice"', "本人私有独立主机应允许编辑");
     ok(!uStand.includes('data-drw="#/ext/lab-fix-1"'), "公共固定机绝不能给普通用户编辑按钮");
     ok(!uStand.includes("bob") && !uStand.includes("charlie") && !uStand.includes("归属与授权"), "普通用户绝不能看到公共固定机 users 授权名单");
-    ok(!uStand.includes('data-swk=') && !uStand.includes('data-wstart='), "普通用户不应看到 worker 启停按钮");
+    // #483：普通用户对本人私有独立主机可自助启停 worker，公共固定机严格无启停按钮
+    has(uStand, 'data-swk="open-stop" data-id="mac-alice"', "普通用户对本人在线私有独立机应看到停止 worker 按钮");
+    ok(!uStand.includes('data-wstart="lab-fix-1"') && !uStand.includes('data-id="lab-fix-1"'), "公共固定机绝不能给普通用户 worker 启停按钮");
+    run(U, `standaloneWkAct("open-stop", "mac-alice")`);
+    has(el(U, "view").innerHTML, "确认停止");
+    calls.length = 0;
+    await run(U, `standaloneWkAct("go-stop", "mac-alice")`);
+    ok(calls.some(([u, b]) => u === "api/worker/stop" && b?.host === "mac-alice"), "普通用户停止本人主机应调用 POST api/worker/stop");
+    // 本人私有独立主机未启动时，独立主机页与主机抽屉均应显示「启动 worker」按钮（公网入口同样可用）
+    run(U, `D.hosts[0].worker_up = false; ME.entry = "public"; render(false);`);
+    has(el(U, "view").innerHTML, 'data-wstart="mac-alice"', "普通用户对本人未启动独立主机应看到启动 worker 按钮");
+    has(drw(U, "#/host-drw/mac-alice"), 'data-wstart="mac-alice"', "普通用户在本人独立主机抽屉应看到启动 worker 按钮");
+    ok(!drw(U, "#/host-drw/lab-fix-1").includes('data-wstart="lab-fix-1"'), "普通用户在公共固定机抽屉绝不能看到启动 worker 按钮");
     // 彻底拦截 #/fleet/people 与 #/fleet/people/OWNER
     has(page(U, "#/fleet/people"), "组内人员与账号管理只有管理员看得到");
     page(U, "#/fleet/people/OWNER");

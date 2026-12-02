@@ -1262,7 +1262,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-c", "--config", action="append", help="项目目录里的配置文件（缺省 monitor.toml）")
     ap.add_argument("--probe", action="store_true", help="check：打印各主机的完整探针规格 JSON")
     ap.add_argument("--out", help="render 的输出目录（缺省看板上这个项目的输出目录）")
-    ap.add_argument("--admin", action="store_true", help="project push：用 labmon login --admin 建的管理员令牌推（改了 [[hosts]]、[[queues]] 时要）")
+    ap.add_argument("--admin", action="store_true", help="使用 labmon login --admin 建的管理员令牌（project push 改 [[hosts]]/[[queues]] 或管理员 worker start/stop/limit 时用）")
     ap.add_argument("--job", action="append", help="wait：同时等这个任务跑完（可多次、也可逗号分隔；写法同清单 after=，别的项目的写 项目/任务）")
     ap.add_argument("--take", action="store_true", help="wait：改由本会话等这个项目（另一个会话正挂着的 wait 下一轮退出，#142）")
     ap.add_argument("--interval", type=int, help="serve / service install 的采集间隔（秒，缺省取配置）")
@@ -1350,10 +1350,11 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"worker {a.sub} 需要 ROOT JOBS")
         if a.sub == "add" and not a.project:            # worker 缺省取共享盘目录名，与看板的项目 id 常不一样：暂停、优先、借卡的“只给谁用”就对不上
             ap.error("worker add 需要 --project <项目 id>（monitor.toml 里的 id）")
+        use_admin = a.admin or (a.sub in ("start", "stop", "limit") and client.has_valid_admin_token())
         return client.run("POST", f"/api/worker/{a.sub}", {"host": a.target, "args": a.rest, "gpus": a.gpus, "project": a.project, "stop": a.stop,
                                                            **({"list": True} if a.list else {}),
                                                            **({"cache": a.cache, "scratch": a.scratch, "dry_run": a.dry_run, "yes": a.yes} if a.sub == "clean" else {})},
-                          admin=a.sub in ("start", "stop", "limit"), ap=ap)
+                          admin=use_admin, ap=ap)
     if a.cmd == "serve":                              # -c 只给迁移用（可删：#161 部署后 labmon service install 去掉了 plist 里的 -c 就删）
         return serve(a.port or PORT, a.interval, a.public_port or None, legacy=a.config or [])
     if a.cmd == "service":

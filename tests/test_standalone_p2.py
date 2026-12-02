@@ -776,6 +776,49 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_cli_worker_ctrl_token_selection(self):
+        """#483：labmon worker start/stop/limit 不强制要求管理员令牌，且兼容未过期的 admin.token。"""
+        from labmon import __main__ as CLI
+        from labmon import client as CL
+        cfg_dir = self.root / "cli_cfg"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cli_toml = cfg_dir / "client.toml"
+        cli_toml.write_text("", encoding="utf-8")
+        (cfg_dir / "client.token").write_text("user-tok\n", encoding="utf-8")
+        calls = []
+
+        def fake_run(method, path, body=None, *, admin=False, ap=None, **kw):
+            calls.append((method, path, body, admin))
+            return 0
+
+        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(cli_toml), "LABMON_TOKEN": ""}), \
+             mock.patch.object(CL, "run", side_effect=fake_run):
+            # 1. 普通用户无 admin.token：worker start/stop/limit 默认 admin=False
+            for sub, extra in (("start", []), ("stop", []), ("limit", ["heavy=2"])):
+                self.assertEqual(CLI.main(["worker", sub, "ext-amy", *extra]), 0)
+            self.assertEqual([(p, adm) for _, p, _, adm in calls], [
+                ("/api/worker/start", False),
+                ("/api/worker/stop", False),
+                ("/api/worker/limit", False),
+            ])
+            calls.clear()
+
+            # 2. 存在已过期的 admin.token 时不阻断普通用户（自动退回 admin=False）
+            adm_f = cfg_dir / "admin.token"
+            adm_f.write_text("old-admin-tok\n", encoding="utf-8")
+            CL._save_admin_meta(adm_f, time.time() - 60)
+            self.assertFalse(CL.has_valid_admin_token())
+            self.assertEqual(CLI.main(["worker", "start", "ext-amy"]), 0)
+            self.assertFalse(calls[-1][3])
+
+            # 3. 显式 --admin 或存在未过期 admin.token 时优先使用 admin=True
+            self.assertEqual(CLI.main(["worker", "start", "srv-a", "--admin"]), 0)
+            self.assertTrue(calls[-1][3])
+            CL._save_admin_meta(adm_f, time.time() + 3600)
+            self.assertTrue(CL.has_valid_admin_token())
+            self.assertEqual(CLI.main(["worker", "stop", "srv-a"]), 0)
+            self.assertTrue(calls[-1][3])
+
 
 if __name__ == "__main__":
     unittest.main()

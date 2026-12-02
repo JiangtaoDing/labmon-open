@@ -292,7 +292,6 @@ function poolGroup([p, priv]) {
 }
 // 独立主机唯一列表与元数据缓存（#/fleet/standalone 与侧栏/顶栏共用；LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置）
 const standaloneHosts = () => (D.hosts || []).filter(h => h.standalone);
-const isOwnStandalone = h => !!(h?.standalone && ME?.name && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase());
 const STANDALONE_META = {byId: {}, at: 0, gen: 0, load: false, err: null};
 let SWK_MSG = null, SWK_ERR = null, SWK_T = 0;
 function standaloneLeave(r) {
@@ -322,10 +321,12 @@ async function standaloneLoad() {
   STANDALONE_META.load = false;
   render(false);
 }
-// 独立主机 worker 启停：启动直接复用 storage.js 的唯一 workerStartBtn；停止走 POST /api/worker/stop（admin=True）
+// 独立主机 worker 启停（#448、#483）：启动直接复用 storage.js 的唯一 workerStartBtn；停止允许管理员或本人名下独立外部主机
+const canStopStandaloneWorker = h => !!(h && h.standalone && h.worker_up && LIVE && ME && (ME.admin || canCtrlOwnExtWorker(h)));
 function standaloneWkBtn(h) {
-  if (!LIVE || !ME?.admin) return "";
+  if (!LIVE || !ME) return "";
   if (!h.worker_up) return workerStartBtn(h);
+  if (!canStopStandaloneWorker(h)) return "";
   const open = popIs("swk-stop", h.id);
   const btn = `<button type="button" class="btn mini-btn danger" data-swk="open-stop" data-id="${esc(h.id)}" aria-haspopup="dialog" aria-expanded="${open}">停止 worker</button>`;
   const body = !open ? "" : `<b>停止 ${esc(h.label || h.id)} 的 worker？</b><div class="rn-note">将向该主机发送 <code>worker stop</code>，停止后不再自动拉起，运行中任务不受影响。</div>${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
@@ -334,7 +335,7 @@ function standaloneWkBtn(h) {
 }
 async function standaloneWkAct(act, id) {
   const h = standaloneHosts().find(x => x.id === id);
-  if (!h || !LIVE || !ME?.admin) return;
+  if (!h || !canStopStandaloneWorker(h)) return;
   if (act === "open-stop") {
     popToggle("swk-stop", id, {busy: false, err: null});
     SWK_ERR = null;
@@ -435,7 +436,7 @@ function standaloneTab() {
       : (h.owner ? `<span class="badge b-mute">归属 ${esc(h.owner)}</span>` : `<span class="badge b-mute">公共/管理员</span>`);
     const acts = [
       `<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>`,
-      isAdm ? standaloneWkBtn(h) : "",
+      standaloneWkBtn(h),
       editable ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑</button>` : "",
     ].filter(Boolean).join("");
     const dh = DH.host(h.id);
@@ -653,10 +654,8 @@ function hostDrawer(id) {
     if (EPH_CLEAN_ERR?.where === "host-drw") feedback += `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>`;
   } else if (isStandalone) {
     kv.push(...standaloneKv(h, meta, {showSelfOwner: true}));
-    if (isAdm) {
-      const wb = standaloneWkBtn(h);
-      if (wb) acts.push(wb);
-    }
+    const wb = standaloneWkBtn(h);
+    if (wb) acts.push(wb);
     if (canEditExt(h)) {
       acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc("#/ext/edit/" + encodeURIComponent(h.id))}">${icon("gear")}编辑配置</button>`);
     }

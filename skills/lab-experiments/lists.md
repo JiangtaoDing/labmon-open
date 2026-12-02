@@ -5,7 +5,7 @@
 ## 命令
 
 ```bash
-labmon worker start 29                                   # 部署并拉起 worker（已在跑则无缝替换；需管理员令牌，交由用户操作）
+labmon worker start 29                                   # 部署并拉起 worker（已在跑则无缝替换；本人名下个人/外租外部主机可直接自助启停，集群机/公共机需管理员令牌）
 labmon worker add 29 /root/data1/alice/projects/<项目>/<目录> jobs/<名>.txt --project <id> [--stop term]   # --project 必填
 labmon worker status 29                                  # 查看队列状态、运行中与排队任务详情
 labmon worker fit 29 <目录> <清单> --list --project <id>   # 评估该清单在共用 worker 目录的各主机上可新开几条车道

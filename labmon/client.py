@@ -174,6 +174,19 @@ def admin_expired_hint(now: float | None = None) -> str | None:
     return f"admin.token 已于 {config.fmt_time(until)} 过期，重跑 labmon login --admin（1 小时的 admin 令牌，写到 {f}）后再跑"
 
 
+def has_valid_admin_token(now: float | None = None) -> bool:
+    """本地是否存在非空且未过期的 admin.token（供 worker start/stop/limit 等双路径命令自动兼容管理员习惯，不误拦普通用户）。"""
+    if os.environ.get("LABMON_TOKEN"):
+        return False
+    f = token_file(True)
+    try:
+        if not f.read_text().strip():
+            return False
+    except OSError:
+        return False
+    return admin_expired_hint(now) is None
+
+
 def servers() -> list[dict]:
     """要试的地址 [{url, ctx}]，按 client.toml 的顺序；没有 client.toml 时是本机的内网入口。写错抛 config.ConfigError。"""
     f = conf_file()

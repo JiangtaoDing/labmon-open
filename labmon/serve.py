@@ -28,7 +28,7 @@
     GET  /api/admin/deploy  在跑的提交（commit）、checkout 现在的（head）、启动时刻、正在做的平台操作（busy）、这次启动以来日志里的 Traceback
     POST /api/admin/deploy {"bundle": git bundle 的 base64}  只在内网入口：快进 checkout 的 main（不是快进、平台操作在做时 409），改了代码的等平台操作做完后重启
     POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}  只在内网入口（仅主服务，#275）：部署验收通过后经 records.tell 通知未归档活跃实验会话
-    POST /api/worker/start {"host"}  只在内网入口：部署后拉起这台的 worker（workerctl.run_out），回 {"rc", "out"}
+    POST /api/worker/start {"host"}  双路径鉴权（#483）：管理员限内网入口 + deploy/admin 作用域，普通用户限本人名下独立外部主机（不限入口），回 {"rc", "out"}
     GET  /api/me 另带 commit、started：在跑的代码是哪个提交、何时启动
 
 项目配置（#161，projects.py；docs/api.md）：
@@ -885,6 +885,23 @@ class Handler(BaseHTTPRequestHandler):
             m = EXT_HOST_PATH.fullmatch(path) or EXT_HOST_ACT.fullmatch(path)
             if m:
                 U.need_external_host(who, unquote(m[1]))
+            return True
+        if r.own == "worker_ctrl":                     # worker start/stop/limit 双路径鉴权（#483）：管理员沿原规则，普通用户仅限本人名下独立外部主机
+            sub = path.rsplit("/", 1)[-1]
+            if who.role == "admin":
+                if sub == "start":
+                    if self.entry != "lan":
+                        raise U.Denied(404, "这项操作要在内网入口做")
+                    if "deploy" not in who.scopes:
+                        raise U.Denied(403, "这个令牌没有「部署」或「管理员」权限：请在内网入口使用管理员令牌（labmon login --admin）")
+                elif "admin" not in who.scopes:
+                    raise U.Denied(403, "这个令牌没有「管理员」权限：请使用管理员令牌（labmon login --admin）")
+                return True
+            body = self._body()
+            if body is None:
+                return False
+            hid = str(body.get("host") or "").strip()
+            U.need_external_host(who, hid)
             return True
         if r.own == "fleet_manage":                    # 组员服务器切换接入调度 / 仅监控（#224）：持有人本人或具平台操作许可的管理员
             if who.role == "admin":
@@ -2665,7 +2682,7 @@ OPEN = ""
 AGENT = "__agent__"   # 出站 HTTPS Agent 专用鉴权（#402）：走 agent.auth，绑定单台 host_id，与用户会话/令牌彻底隔离
 # own（#167，Handler._own）：普通用户的这个请求按什么核。path 地址里的项目要是他的；new 同 path，还没登记的也放（第一次推就登记）；
 # body 请求体的 project；worker、override、init、wait、reg 见 _own；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
-OWN = ("path", "new", "body", "report", "worker", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "ephemeral_cleanup", "queue")
+OWN = ("path", "new", "body", "report", "worker", "worker_ctrl", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "ephemeral_cleanup", "queue")
 _R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False: Route(m, re.compile(p), scope, admin, lan, own, ops)   # noqa: E731
 # 看板服务的路由表（#160）：每条路由要什么权限只在这里写；Handler._allow 按它调 users.check。
 # 没登记的路径 GET 按 read、POST 与 PUT 按管理员的 admin（新写路由忘了登记时从严）。平台操作由 ops 核对账号入口许可；部署等纯内网路由用 lan。
@@ -2688,9 +2705,9 @@ ROUTES = [
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
     _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口
     _R("POST", r"/api/deploy/tell", "deploy", admin=True, lan=True),   # 部署验收通过后经 records.tell 通知活跃实验会话（#275）
-    _R("POST", r"/api/worker/start", "deploy", admin=True, lan=True),  # 拉起 worker（部署后、labmon worker start）：要连服务器、推代码，仍只在内网入口
-    # 命令行（#162，api.py）：会改整台主机、借卡、改主机清单在用不在用的要 admin 令牌（实验会话的 project 令牌做不了，交给用户）
-    _R("POST", r"/api/worker/(stop|limit)", "admin", admin=True),
+    _R("POST", r"/api/worker/start", ("deploy", "project", U.ACCOUNT), own="worker_ctrl"),  # 拉起 worker（#483）：管理员限内网+deploy，普通用户限本人名下外部主机（不限入口）
+    # 命令行（#162，api.py）：会改整台主机、借卡、改主机清单在用不在用的要 admin 令牌（实验会话的 project 令牌做不了，交给用户）；本人外部主机可自助启停限流（#483）
+    _R("POST", r"/api/worker/(stop|limit)", ("admin", "project", U.ACCOUNT), own="worker_ctrl"),
     _R("POST", r"/api/worker/(add|rm|status|fit|clean|reset-hist)", "project", own="worker"),
     _R("POST", r"/api/agent/(sync|ack)", AGENT),                       # 出站 HTTPS Agent 周期同步与指令回执（#402，绑定单台 host_id）
     _R("GET", r"/api/agent/(poll|bundle)", AGENT),                     # 出站 HTTPS Agent 长轮询与 worker 代码包拉取（#402）

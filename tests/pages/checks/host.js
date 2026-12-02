@@ -723,11 +723,27 @@ module.exports = function register(ctx) {
     clean(offHtml, "主机离线时启动 worker 按钮");
     has(offHtml, `data-wstart="${h0.id}" disabled`, "主机离线时启动 worker 按钮应禁用");
 
-    // 4. 公网入口管理员与普通用户均不显示（对齐后端 POST /api/worker/start admin=True, lan=True）
+    // 4. 公网入口管理员与普通用户对非本人外部主机均不显示（对齐后端 POST /api/worker/start 双路径鉴权）
     run(C1, 'D.hosts[0].error = null; ME.entry = "public"; ME.entry_name = "公网入口";');
     ok(!page(C1, `#/host/${h0.id}`).includes('data-wstart='), "公网入口管理员不应显示启动 worker 按钮");
     run(C1, 'ME = {name: "alice", role: "user", role_name: "普通用户", admin: false, ops: false, write: true, account: true, entry: "lan", entry_name: "内网入口", scopes: ["read", "project"], own: ["proj-a"], hosts: []};');
-    ok(!page(C1, `#/host/${h0.id}`).includes('data-wstart='), "普通用户不应显示启动 worker 按钮");
+    ok(!page(C1, `#/host/${h0.id}`).includes('data-wstart='), "普通用户对集群主机不应显示启动 worker 按钮");
+
+    // 5. #483：普通用户对本人名下未启动的独立外部主机（内网与公网入口）应显示「启动 worker」按钮；他人私有机与公共固定机严格隐藏
+    const S2 = JSON.parse(JSON.stringify(S1));
+    S2.hosts[0].standalone = true;
+    S2.hosts[0].owner = "alice";
+    S2.hosts[0].error = null;
+    S2.hosts[0].lan_off = false;
+    const C2 = ovCtx(S2, RR);
+    run(C2, 'ME = {name: "alice", role: "user", role_name: "普通用户", admin: false, ops: false, write: true, account: true, entry: "public", entry_name: "公网入口", scopes: ["read", "project"], own: ["proj-a"], hosts: [D.hosts[0].id]};');
+    const ownExtHtml = page(C2, `#/host/${h0.id}`);
+    clean(ownExtHtml, "#483 普通用户本人外部主机页（公网）");
+    has(ownExtHtml, `data-wstart="${h0.id}"`, "普通用户公网入口对本人未启动外部主机应显示启动 worker 按钮");
+    run(C2, 'D.hosts[0].owner = "bob";');
+    ok(!page(C2, `#/host/${h0.id}`).includes('data-wstart='), "普通用户对他人私有外部主机绝不能显示启动 worker 按钮");
+    run(C2, 'D.hosts[0].owner = null;');
+    ok(!page(C2, `#/host/${h0.id}`).includes('data-wstart='), "普通用户对公共固定机绝不能显示启动 worker 按钮");
   });
 
   t("overview", "普通用户共享主机脱敏渲染与他人占用展示（#442）", () => {
