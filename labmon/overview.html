@@ -34,10 +34,19 @@ a, button, summary, [role="button"], [tabindex], [data-go], [data-drw], [data-jo
 /* ---------- 框架：左侧导航 + 右侧工作区 ---------- */
 #side { width: 216px; flex: none; background: var(--side); color: var(--side-fg); display: flex; flex-direction: column;
         height: 100vh; position: sticky; top: 0; overflow-y: auto; }
-.brand { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--side-line); color: #fff; }
+.brand-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 10px 10px 10px 14px; border-bottom: 1px solid var(--side-line); }
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; color: #fff; }
 .brand svg { flex: none; }
-.brand b { display: block; font-size: 14.5px; font-weight: 650; }
-.brand small { display: block; font-size: 11.5px; color: var(--side-mut); }
+.brand .lbl { min-width: 0; overflow: hidden; }
+.brand b { display: block; font-size: 14.5px; font-weight: 650; line-height: 1.25; }
+.brand small { display: block; font-size: 11.5px; color: var(--side-mut); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.side-tgl { width: 28px; height: 28px; flex: none; display: inline-flex; align-items: center; justify-content: center; padding: 0;
+            border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--side-mut); cursor: pointer;
+            transition: background-color .16s ease, border-color .16s ease, color .16s ease, transform .16s ease; }
+.side-tgl .ico { width: 16px; height: 16px; transition: transform .18s ease; }
+.side-tgl:hover { background: var(--side-on); border-color: color-mix(in srgb, var(--side-fg) 22%, transparent); color: #fff; transform: scale(1.06); }
+.side-tgl:hover .ico { transform: translateX(-1.5px); }
+.side-tgl:active { transform: scale(.94); }
 .ico { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .nsec { display: flex; align-items: center; gap: 6px; height: 30px; margin: 6px 6px 0; padding: 0 10px; border-radius: 6px;
         font-size: 12px; color: var(--side-mut); cursor: pointer; user-select: none; }
@@ -65,13 +74,15 @@ a, button, summary, [role="button"], [tabindex], [data-go], [data-drw], [data-jo
 .sfoot { margin-top: auto; border-top: 1px solid var(--side-line); padding: 4px 0; }
 .sfoot .nav { color: var(--side-mut); font: inherit; width: calc(100% - 12px); border: 0; background: transparent; text-align: left; }
 .sfoot .nav:hover { color: var(--side-fg); background: var(--side-on); }
-.kbd { margin-left: auto; font-size: 11px; border: 1px solid var(--side-line); border-radius: 4px; padding: 0 5px; line-height: 16px; }
 #side :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 #side, #main { transition: width .15s; }
 /* 收起：只留图标与项目色块，悬停看全名 */
 body.mini #side { width: 60px; }
-body.mini .brand { justify-content: center; padding: 12px 0; }
-body.mini .brand .lbl, body.mini .nav .lbl, body.mini .nav .ct:not(.bad), body.mini .kbd { display: none; }
+body.mini .brand-bar { flex-direction: column; justify-content: center; gap: 6px; padding: 10px 0 8px; }
+body.mini .brand { flex: none; justify-content: center; }
+body.mini .side-tgl { width: 34px; height: 26px; }
+body.mini .side-tgl:hover .ico { transform: translateX(1.5px); }
+body.mini .brand .lbl, body.mini .nav .lbl, body.mini .nav .ct:not(.bad) { display: none; }
 body.mini .nsec { height: 0; margin: 8px 15px; padding: 0; border-top: 1px solid var(--side-line); border-radius: 0; font-size: 0; cursor: default; }
 body.mini .nsec .ico, body.mini .nsec .ct { display: none; }
 body.mini .nsec:hover { background: none; }

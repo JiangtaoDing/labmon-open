@@ -395,13 +395,13 @@ function side(r) {
         + `<div class="npool-grp">${xs.map(item).join("")}</div>`;
     }).join("");
   };
-  let s = `<a class="brand" href="#/" aria-label="labmon 工作台">${LOGO()}<span class="lbl"><b>labmon</b><small>调度与实验工作台</small></span></a>`;
+  let s = `<div class="brand-bar"><a class="brand" href="#/" aria-label="labmon 工作台">${LOGO()}<span class="lbl"><b>labmon</b><small>调度与实验工作台</small></span></a>`
+    + `<button type="button" class="side-tgl" data-side title="${mini ? "展开侧边栏（[）" : "收起侧边栏（[）"}" aria-label="${mini ? "展开侧边栏" : "收起侧边栏"}">${icon(mini ? "expand" : "collapse")}</button></div>`;
   // 上段是我们自己的实验（总览、主机、项目），分隔线下是组内服务器；总览单独一项，不另起组
   s += `<div class="top1">${top.map(item).join("")}</div>`;
   for (const g of secs) s += (g.sep ? `<div class="zsep"></div>` : "") + sec(g.id, g.name, g.ct,
     g.id === "host" ? hostBody(g) : g.items.map(item).join("") || `<div class="nav" style="cursor:default;color:var(--side-mut)"><span class="lbl">${g.empty}</span></div>`);
-  s += `<div class="sfoot">${me ? item(me) : ""}<button class="nav" data-side ${mini ? tip("展开侧边栏（[）") : ""} aria-label="${mini ? "展开侧边栏" : "收起侧边栏"}">
-    ${icon(mini ? "expand" : "collapse")}<span class="lbl">收起侧边栏</span><span class="kbd">[</span></button></div>`;
+  if (me) s += `<div class="sfoot">${item(me)}</div>`;
   return s;
 }
 // 窄屏可编辑底栏（#448）：4 个常规主按钮 + 1 个稍窄「更多」；支持「项目」单项目直达/多项目浮层、「编辑底栏」与长按底栏进入编辑态，按角色/账号键存 ST
