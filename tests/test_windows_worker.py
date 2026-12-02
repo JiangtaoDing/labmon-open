@@ -547,11 +547,17 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertIn("-Command", argv)
             script = argv[-1]
             self.assertIn("# labmon-job:j1", script)
+            self.assertIn("$ProgressPreference = 'SilentlyContinue'", script)
+            self.assertIn("[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false", script)
+            self.assertIn("$OutputEncoding = [Console]::OutputEncoding", script)
             self.assertIn("-OutputFormat Text -EncodedCommand", script)
             # 外层以独立子 PowerShell（-EncodedCommand）执行用户命令，确保 `exit 0` 不跳过写 .rc
             m_enc = re.search(r"-EncodedCommand '([A-Za-z0-9+/=]+)'", script)
             self.assertIsNotNone(m_enc)
             inner = base64.b64decode(m_enc.group(1)).decode("utf-16-le")
+            self.assertIn("$ProgressPreference = 'SilentlyContinue'", inner)
+            self.assertIn("[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false", inner)
+            self.assertIn("$OutputEncoding = [Console]::OutputEncoding", inner)
             # 闭合花括号必须位于独立行，绝不被行尾 `# gpus=0 cpus=2` 注释吞掉
             self.assertIn("& {\npython train.py --lr 1e-3; exit 0   # gpus=0 cpus=2\n  }", inner)
             # 在求值任何条件前先保存 $?，确保失败的 cmdlet 不会丢失非终止错误状态

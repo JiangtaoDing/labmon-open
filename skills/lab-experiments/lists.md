@@ -43,7 +43,7 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
 
 - **独立机边界**：私有/外租机与公共固定独立机均严禁直接指向正在编辑的源码开发仓；`labmon project init <主机> <项目>` 会按主机类型与账号自动建好对应隔离目录（Mac 用 `git worktree add --detach` / `cp -cR`，产物落 `runs/`）。
 - **多项目环境速装**：优先复用 `envs/` 下已有环境；确需新建时首选 `uv venv` + `uv pip install`，并把 `UV_CACHE_DIR` / `PIP_CACHE_DIR` 指向 `$LABMON_CACHE` 或 `<data_root>/.tmp/cache`（有公共 wheelhouse 时加 `--find-links`），避免重复下载与膨胀共享盘。
-- **跨 OS 差异**：Windows 原生 Agent 默认 PowerShell（变量用 `$env:PY`，不用 bash 语法）；WSL2 必须用 Linux ext4（禁止 `/mnt/c`）；macOS 默认留 2 核给桌面，Apple Silicon 导出 `LABMON_ACCEL=mps`；Linux 固定机 Agent 安装自动尝试 `loginctl enable-linger` 保障无人登录开机自启。
+- **跨 OS 差异**：已接入原生 Windows Agent 的主机（`os = windows`）一律直接在原生 Windows PowerShell 下经 `labmon queue` 跑实验，严禁擅自切进 WSL2 或经 `wsl` 命令绕开原生 Windows worker（仅显式接入的 WSL2 主机走 WSL2 流程）；Windows 原生 Agent 默认 PowerShell（变量用 `$env:PY`，不用 bash 语法）；WSL2 必须用 Linux ext4（禁止 `/mnt/c`）；macOS 默认留 2 核给桌面，Apple Silicon 导出 `LABMON_ACCEL=mps`；Linux 固定机 Agent 安装自动尝试 `loginctl enable-linger` 保障无人登录开机自启。
 
 “共享盘各机可读”仅适用于集群主机上的代码、数据集与最终结果。可重算的缓存放 `$LABMON_CACHE`；下游用完的中间产物在清单中编写收尾任务删除（行尾 `after=<下游任务>`），或通过 `labmon disk` 查看并在用户确认后清理。
 
@@ -66,7 +66,7 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
   - `exclusive=gpu|host`：独占模式。
   - `io=heavy|light`：IO 类型（仅记录）。
 - 同名 `.env` 文件声明 `PY`、`QUEUE_STATE`、`QUEUE_LOGS` 与 `PYTHONPATH`（worker 启动会清空外层 PYTHONPATH）；不同清单的 `QUEUE_STATE` 必须隔离。
-- **原生 Windows 主机注意**：队列命令默认由 PowerShell 执行（无需 WSL2 / `bash`，可设 `LABMON_WIN_SHELL=cmd` 切至 `cmd.exe`）。在 Windows 主机清单里引用环境变量请用 PowerShell 语法（如 `& $env:PY train.py`、`python train.py`，`cmd` 模式下用 `%PY%`），避免写 bash 专属语法（如 `VAR=1 cmd`、`[[ -f ... ]]`）；**PowerShell 5.1 不支持 `&&` / `||`**，多步命令请拆为带 `after=` 的独立任务行、封装进 Python 脚本，或在 PowerShell 中用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }` 衔接。清单 `.env` 由纯 Python 按大小写不敏感合并解析（兼容 `export`、引号、注释与 `$PATH`/`$Path` 展开，保留系统 `Path` 键不冲突）；设 `PY=<路径>\python.exe`（conda / venv / uv 均可）时，worker 会自动将 `dirname(PY)` 及同级存在的 `Scripts`、`Library\bin` 去重前置注入任务进程 `Path`（无需 `conda activate`）。多项目共用数据/权重/缓存目录时，推荐在 `.env` 中通过 `DATA_DIR`、`WEIGHTS_DIR`、`HF_HOME`、`TORCH_HOME` 等环境变量传递路径，替代需要管理员提权的 `mklink` 软链接（详见 [docs/worker.md](../../docs/worker.md#装在哪写什么)）；路径使用 `/` 或 `\` 均可。
+- **原生 Windows 主机注意**：已接入原生 Windows Agent 的主机（`os = windows`）**一律直接在原生 Windows PowerShell 下经 `labmon queue` 跑实验，严禁实验会话擅自切进 WSL2 或经 `wsl` 命令绕开原生 Windows worker 跑实验**（仅当主机本身是显式接入的 WSL2 主机时才走 WSL2 流程）。队列命令默认由 PowerShell 执行（无需 WSL2 / `bash`，可设 `LABMON_WIN_SHELL=cmd` 切至 `cmd.exe`）。在 Windows 主机清单里引用环境变量请用 PowerShell 语法（如 `& $env:PY train.py`、`python train.py`，`cmd` 模式下用 `%PY%`），避免写 bash 专属语法（如 `VAR=1 cmd`、`[[ -f ... ]]`）；**PowerShell 5.1 不支持 `&&` / `||`**，多步命令请拆为带 `after=` 的独立任务行、封装进 Python 脚本，或在 PowerShell 中用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }` 衔接。清单 `.env` 由纯 Python 按大小写不敏感合并解析（兼容 `export`、引号、注释与 `$PATH`/`$Path` 展开，保留系统 `Path` 键不冲突）；设 `PY=<路径>\python.exe`（conda / venv / uv 均可）时，worker 会自动将 `dirname(PY)` 及同级存在的 `Scripts`、`Library\bin` 去重前置注入任务进程 `Path`（无需 `conda activate`）。多项目共用数据/权重/缓存目录时，推荐在 `.env` 中通过 `DATA_DIR`、`WEIGHTS_DIR`、`HF_HOME`、`TORCH_HOME` 等环境变量传递路径，替代需要管理员提权的 `mklink` 软链接（详见 [docs/worker.md](../../docs/worker.md#装在哪写什么)）；路径使用 `/` 或 `\` 均可。
 
 ## 进度行（必须）
 

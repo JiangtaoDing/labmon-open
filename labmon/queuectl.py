@@ -10,6 +10,7 @@ import inspect
 import json
 import re
 import shlex
+import threading
 import time
 import uuid
 
@@ -421,6 +422,177 @@ def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, 
 
 
 # ---------- 已登记队列解析与远端执行 ----------
+_RECENT_REG_TTL = 90.0
+_RECENT_REGS_LOCK = threading.Lock()
+_RECENT_REGS: dict[tuple[str, str, str], dict] = {}   # (state_dir, host, list_path_key) -> entry
+
+
+def _merge_reg_into_regs(regs: list, entry: dict) -> None:
+    """将单条新建队列登记原地合入快照 regs 列表（去重，不破坏既有条目）。"""
+    hid = str(entry["host"])
+    q = dict(entry["queue"])
+    nr, nj = q["root"], q["jobs"]
+    row = next((x for x in regs if isinstance(x, dict) and str(x.get("host") or "") == hid), None)
+    if row is not None:
+        qs = row.get("queues")
+        if not isinstance(qs, list):
+            qs = []
+            row["queues"] = qs
+        for i, cur in enumerate(qs):
+            if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
+                qs[i] = {**cur, **q}
+                return
+        qs.append(q)
+        return
+    new_row: dict = {
+        "host": hid,
+        "label": entry.get("label") or hid,
+        "state": "pool" if entry.get("is_pool") else "active",
+        "returned": None,
+        "home": entry.get("home"),
+        "standalone": bool(entry.get("standalone")),
+        "stale": False,
+        "t": q.get("added_t"),
+        "queues": [q],
+    }
+    if entry.get("is_pool") and entry.get("pool_id"):
+        new_row["pool_id"] = entry["pool_id"]
+    elif entry.get("platform_pool"):
+        new_row["pool"] = entry["platform_pool"]
+    regs.append(new_row)
+
+
+def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: str,
+               home: str | None = None, standalone: bool = False, label: str | None = None,
+               is_pool: bool = False, pool_id: str | None = None,
+               platform_pool: str | None = None, stop: str | None = None,
+               now: float | None = None) -> None:
+    """queue new 登记成功后立即同步写入内存快照、磁盘 snapshot.json 与短期保护窗口（#471），
+    确保紧随其后的 queue add / par / rm / ls / move / log 零延迟命中，且不被远端未刷新前的旧采集覆盖。"""
+    t = time.time() if now is None else float(now)
+    nr, nj = WP.norm_path(root), WP.norm_path(jobs)
+    q_entry: dict = {
+        "root": nr,
+        "jobs": nj,
+        "project": project,
+        "stop": stop,
+        "gpus": None,
+        "empty": True,
+        "sleeping": False,
+        "added_t": int(t),
+    }
+    if is_pool and pool_id:
+        q_entry["pool"] = pool_id
+    sd_key = str(ST.state_dir())
+    entry = {
+        "t": t,
+        "host": str(host),
+        "label": label or str(host),
+        "home": home,
+        "standalone": bool(standalone),
+        "is_pool": bool(is_pool),
+        "pool_id": pool_id,
+        "platform_pool": platform_pool,
+        "queue": q_entry,
+    }
+    k = (sd_key, str(host), WP.path_key(WP.list_path(nr, nj)))
+    with _RECENT_REGS_LOCK:
+        _RECENT_REGS[k] = entry
+
+    if isinstance(snap, dict):
+        regs = snap.get("regs")
+        if not isinstance(regs, list):
+            regs = []
+            snap["regs"] = regs
+        _merge_reg_into_regs(regs, entry)
+
+    snap_path = ST.state_dir() / "snapshot.json"
+    with ST._lock(snap_path):
+        if snap_path.exists():
+            disk = ST.load_json(snap_path, None)
+            if isinstance(disk, dict):
+                regs = disk.get("regs")
+                if not isinstance(regs, list):
+                    regs = []
+                    disk["regs"] = regs
+                _merge_reg_into_regs(regs, entry)
+                ST.save_json(snap_path, disk)
+
+
+def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer_only: bool = False) -> None:
+    """撤登记（worker rm）或同共享盘搬移登记（worker add，peer_only=True）后清除短期保护窗口中的对应条目。
+    清单身份复用 worker.pure.same_list（docs/concepts.md 第 33 项），主机/共享盘域严格隔离，不误伤独立主机。"""
+    try:
+        nr, nj = WP.norm_path(root), WP.norm_path(jobs)
+    except Exception:
+        return
+    sd_key = str(ST.state_dir())
+    h_norm = home.rstrip("/") if isinstance(home, str) and home else None
+    with _RECENT_REGS_LOCK:
+        for k, entry in list(_RECENT_REGS.items()):
+            if k[0] != sd_key or not WP.same_list(entry["queue"], nr, nj):
+                continue
+            if peer_only:
+                if not h_norm or entry.get("standalone"):
+                    continue
+                eh = entry.get("home")
+                eh_norm = eh.rstrip("/") if isinstance(eh, str) and eh else None
+                if eh_norm == h_norm and k[1] != str(host):
+                    _RECENT_REGS.pop(k, None)
+            elif k[1] == str(host):
+                _RECENT_REGS.pop(k, None)
+
+
+def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool = True) -> list[dict]:
+    """供 overview 合并短期新登记：仅当 prune=True 且本轮非 stale 真实远端读取已确认该登记（本机已上报，
+    或非独立共享盘清单已出现在同 worker_home 其他非独立主机）时清除保护项；stale 旧快照与落盘锁内 prune=False 均不提前消费。"""
+    t = time.time() if now is None else float(now)
+    sd_key = str(ST.state_dir())
+    with _RECENT_REGS_LOCK:
+        for k, entry in list(_RECENT_REGS.items()):
+            if t - float(entry.get("t") or 0) > _RECENT_REG_TTL:
+                _RECENT_REGS.pop(k, None)
+                continue
+            if k[0] != sd_key:
+                continue
+            hid = str(entry["host"])
+            q = entry["queue"]
+            nr, nj = q["root"], q["jobs"]
+            e_sa = bool(entry.get("standalone"))
+            eh = entry.get("home")
+            eh_norm = eh.rstrip("/") if isinstance(eh, str) and eh else None
+            already = False
+            fresh = False
+            moved_elsewhere = False
+            for x in regs:
+                if not isinstance(x, dict):
+                    continue
+                xh = str(x.get("host") or "")
+                x_stale = bool(x.get("stale"))
+                if xh == hid:
+                    for cur in x.get("queues") or []:
+                        if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
+                            already = True
+                            if not x_stale:
+                                fresh = True
+                            break
+                elif prune and not e_sa and eh_norm and not x_stale and not x.get("standalone"):
+                    xhm = x.get("home")
+                    if isinstance(xhm, str) and xhm and xhm.rstrip("/") == eh_norm:
+                        for cur in x.get("queues") or []:
+                            if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
+                                moved_elsewhere = True
+                                break
+            if already:
+                if prune and fresh:
+                    _RECENT_REGS.pop(k, None)
+            elif moved_elsewhere:
+                _RECENT_REGS.pop(k, None)
+            else:
+                _merge_reg_into_regs(regs, entry)
+    return regs
+
+
 def _reg_pool_id(q: dict) -> str | None:
     v = q.get("pool")
     if isinstance(v, str) and v:
@@ -1891,6 +2063,21 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         raise_add_conflict(detail)
         code = 400 if (isinstance(wres, dict) and wres.get("usage")) else 409
         raise QueueError(code, f"新建清单后自动登记失败，已回滚清理新建文件：{detail}")
+
+    record_reg(
+        snap,
+        host=target_hid,
+        root=nr,
+        jobs=nj,
+        project=project,
+        home=target_home,
+        standalone=standalone,
+        label=(eff_pool["label"] if want_pool else (hc.get("label") or target_hid)),
+        is_pool=want_pool,
+        pool_id=(eff_pool["id"] if want_pool and eff_pool else None),
+        platform_pool=(None if want_pool else (hc.get("platform_pool") if hc else None)),
+        stop=stop,
+    )
 
     actor = who.name if who else "system"
     src_desc = f"{src_reg['host']}:{src_reg['jobs']}" if src_reg else None

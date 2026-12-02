@@ -981,9 +981,16 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
     # 独立子 PowerShell 执行用户命令（UTF-16LE Base64 传给 -EncodedCommand）：
     # 1) 用户命令内执行 `exit 0` / `exit N` 仅退出内层子进程，绝不跳过外层写 `.rc`；
     # 2) 命令与闭合花括号分置独立行，行尾 `# gpus=0 cpus=2` 资源提示不会注释掉 `}`；
-    # 3) 外层保留 `# labmon-job:<name>` 标识，且父子进程同属外层 WinJob 便于统一归集与终止。
+    # 3) 外层保留 `# labmon-job:<name>` 标识，且父子进程同属外层 WinJob 便于统一归集与终止；
+    # 4) 外层与内层统一关闭进度流并设无 BOM UTF-8 输出编码，避免日志开头被 `#< CLIXML` 刷屏及中文 GBK 乱码。
+    ps_utf8_head = (
+        "$ProgressPreference = 'SilentlyContinue'\n"
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
+        "$OutputEncoding = [Console]::OutputEncoding\n"
+    )
     inner_ps = (
-        "$ErrorActionPreference = 'Continue'\n"
+        ps_utf8_head
+        + "$ErrorActionPreference = 'Continue'\n"
         "$global:LASTEXITCODE = 0\n"
         "try {\n"
         "  & {\n"
@@ -1003,6 +1010,7 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
     enc = base64.b64encode(inner_ps.encode("utf-16-le")).decode("ascii")
     ps_script = (
         "# labmon-job:%s\n"
+        "%s"
         "$__exe = %s\n"
         "& $__exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand '%s'\n"
         "$__ok = $?\n"
@@ -1010,7 +1018,7 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
         "$__rc = if ($null -ne $__lec) { [int]$__lec } elseif ($__ok) { 0 } else { 1 }\n"
         "[System.IO.File]::WriteAllText(%s, \"$__rc`n\")\n"
         "exit $__rc"
-    ) % (safe_name, exe_ps, enc, rc_ps)
+    ) % (safe_name, ps_utf8_head, exe_ps, enc, rc_ps)
     return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-Command", ps_script], job_env, False
 
 

@@ -725,6 +725,70 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(evs[0]["par"], 3)
         self.assertEqual(evs[0]["env_from"], "h1:q1.txt")
 
+    def test_new_queue_immediate_add_par_ls_and_recent_reg_merge(self):
+        """#471：queue new 登记成功后立即同步刷新快照 regs，紧接着 queue add/par/ls 零延迟命中，且不被未刷新的旧采集覆盖。"""
+        amy = self._ident("amy", "user")
+        bob = self._ident("bob", "user")
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+
+        def ok_worker(sub, hid, rest, **kw):
+            return {"rc": 0, "out": "added\n", "err": ""}
+
+        # 1. 新建清单（走磁盘 snapshot.json，不经过 overview.collect）
+        r_new = QCTL.new_queue(amy, "pa", "h1", "queues/immediate.txt", worker_fn=ok_worker)
+        self.assertEqual(r_new["jobs"], "queues/immediate.txt")
+
+        # 2. 紧接着立刻 queue add / par / ls：必须零延迟命中（修复前会 404/403）
+        r_add = QCTL.add_jobs(amy, "pa", "h1", "queues/immediate.txt", ["t1 | echo ok # gpus=0"])
+        self.assertEqual(r_add["added"], ["t1"])
+        r_par = QCTL.set_par(amy, "pa", "h1", "queues/immediate.txt", 2)
+        self.assertEqual(r_par["par"], 2)
+        r_ls = QCTL.ls_queues(amy, "pa", host="h1", jobs="queues/immediate.txt")
+        self.assertEqual(len(r_ls["queues"]), 1)
+        self.assertEqual([r["name"] for r in r_ls["queues"][0]["rows"]], ["t1"])
+
+        # 3. 跨项目隔离校验仍严格生效
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.add_jobs(bob, "pb", "h1", "queues/immediate.txt", ["t2 | echo x # gpus=0"])
+        self.assertEqual(cm.exception.code, 403)
+
+        # 4. 模拟连接失败沿用 stale 旧快照、落盘前 prune=False 二次合并与远端未刷新前的旧采集：保护项均不被提前消费
+        h1_home = self.snap["regs"][0].get("home")
+        prev_fallback = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": True,
+                          "queues": [{"root": str(self.pa_root), "jobs": "queues/immediate.txt", "project": "pa"}]}]
+        QCTL.merge_recent_regs(prev_fallback)
+        stale_regs = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": False, "queues": []}]
+        QCTL.merge_recent_regs(stale_regs)
+        QCTL.merge_recent_regs(stale_regs, prune=False)
+        self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in stale_regs[0]["queues"]))
+        stale_regs_round2 = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": False, "queues": []}]
+        QCTL.merge_recent_regs(stale_regs_round2)
+        self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in stale_regs_round2[0]["queues"]))
+
+        # 5. 共享盘搬移（同 worker_home 另一台非独立主机已上报该清单）：原主机保护项自动失效，不影响独立主机同名路径
+        QCTL.record_reg(None, host="mac1", root=str(self.pa_root), jobs="queues/immediate.txt",
+                        project="pa", home="/mac/wh", standalone=True)
+        moved_regs = [
+            {"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": False, "queues": []},
+            {"host": "h2", "label": "H2", "state": "active", "home": h1_home, "standalone": False, "stale": False,
+             "queues": [{"root": str(self.pa_root), "jobs": "queues/immediate.txt", "project": "pa"}]},
+            {"host": "mac1", "label": "Mac1", "state": "active", "home": "/mac/wh", "standalone": True, "stale": False, "queues": []},
+        ]
+        QCTL.merge_recent_regs(moved_regs)
+        self.assertEqual(moved_regs[0]["queues"], [])
+        self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in moved_regs[2]["queues"]))
+
+        # 6. 算力池撤登记不误伤独立主机同名路径；且改写 ROOT/JOBS 分界（same_list 等价）能准确清除对应保护项
+        QCTL.forget_reg("pool:lab", str(self.pa_root), "queues/immediate.txt")
+        still_mac = [{"host": "mac1", "label": "Mac1", "state": "active", "home": "/mac/wh", "standalone": True, "stale": False, "queues": []}]
+        QCTL.merge_recent_regs(still_mac)
+        self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in still_mac[0]["queues"]))
+
+        QCTL.forget_reg("mac1", str(self.pa_root / "queues"), "immediate.txt")
+        stale_regs2 = [{"host": "mac1", "label": "Mac1", "state": "active", "home": "/mac/wh", "standalone": True, "stale": False, "queues": []}]
+        QCTL.merge_recent_regs(stale_regs2)
+        self.assertEqual(stale_regs2[0]["queues"], [])
+
     def test_standalone_allow_outside_root_externalizes_runs_and_reads_logs(self):
         """#422：独立主机开 allow_outside_root 时，原地目录 queue new 外置 QUEUE_STATE/QUEUE_LOGS 到 data_root/runs/，且 queue logs 放行外置目录。"""
         amy = self._ident("amy", "user")
