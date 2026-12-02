@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import difflib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import functools
 import ipaddress

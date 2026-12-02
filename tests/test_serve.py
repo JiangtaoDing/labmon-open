@@ -1999,6 +1999,41 @@ class AuthTest(unittest.TestCase):
             self.assertEqual(status, 409)
             self.assertTrue(json.loads(response)["standby"])
 
+    def test_client_ca_crt_endpoint(self):
+        """#477：/api/client/ca.crt 鉴权、未配置 404、已配置返回纯 PEM 公钥且拒绝私钥；/api/me 返回 has_ca。"""
+        import shutil
+        import subprocess
+        tok = make_token("amy", role="user", scopes=("read",))
+        # 未登录 401
+        self.assertEqual(self.call(self.lan + "/api/client/ca.crt")[0], 401)
+        # 未配置 ca_cert 返回 404，且 /api/me has_ca 为 False
+        self.assertEqual(self.call(self.lan + "/api/client/ca.crt", tok=tok)[0], 404)
+        me0 = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
+        self.assertFalse(me0["has_ca"])
+        if not shutil.which("openssl"):
+            return
+        with tempfile.TemporaryDirectory() as td:
+            ca_crt = Path(td) / "ca.crt"
+            ca_key = Path(td) / "ca.key"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=test-ca", "-keyout", str(ca_key), "-out", str(ca_crt)],
+                check=True, capture_output=True,
+            )
+            pem = ca_crt.read_text(encoding="ascii")
+            K.hosts_file().write_text(f'[server]\nca_cert = "{ca_crt}"\n')
+            status, head, body = self.call(self.lan + "/api/client/ca.crt", tok=tok)
+            self.assertEqual(status, 200)
+            self.assertEqual(head["Content-Type"], "application/x-pem-file")
+            self.assertEqual(head["Content-Disposition"], 'attachment; filename="labmon-ca.crt"')
+            self.assertEqual(body.decode("ascii") if isinstance(body, bytes) else body, pem)
+            self.assertNotIn("PRIVATE KEY", body.decode("ascii", errors="replace") if isinstance(body, bytes) else body)
+            me1 = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
+            self.assertTrue(me1["has_ca"])
+            # 误配私钥文件时服务端拒绝分发（503）
+            K.hosts_file().write_text(f'[server]\nca_cert = "{ca_key}"\n')
+            self.assertEqual(self.call(self.lan + "/api/client/ca.crt", tok=tok)[0], 503)
+
     def test_removed_account_does_not_inherit_old_grants(self):
         admin = make_token()
         amy = make_token("amy", role="user", scopes=("project",))

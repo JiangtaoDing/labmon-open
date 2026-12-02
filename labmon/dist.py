@@ -17,10 +17,14 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import functools
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -38,7 +42,8 @@ from typing import NamedTuple
 from urllib.parse import quote, unquote, urlsplit
 
 from .config import COMMIT_RE, fmt_time
-from .state import load_json, save_json
+from .state import load_json, save_json, write_atomic
+from .worker import osutil
 from .workerctl import DEPLOY_REF
 
 HERE = Path(__file__).resolve().parent
@@ -207,6 +212,12 @@ def _ca_name(pem: bytes) -> str:
     return f"labmon-ca-{hashlib.sha256(pem).hexdigest()[:16]}.crt"
 
 
+def ca_cert(pem: bytes) -> bytes:
+    """校验并返回纯 PEM 公钥证书字节（/api/client/ca.crt 与离线脚本共用唯一校验规则，绝不含私钥）。"""
+    _ca_name(pem)
+    return pem
+
+
 def _server_entries(base: str, public: bool, peer_base: str | None = None) -> list[tuple[str, bool]]:
     """把当前入口与可选另一入口排成 [(url, is_public), ...]：内网在前、公网在后，按规范化地址去重。"""
     if not parse_base(base) or (public and not base.startswith("https://")):
@@ -255,12 +266,31 @@ class Installed(NamedTuple):
     notes: list[str]            # skill 入口的提示（已有的没改、新建了哪个）
 
 
+def _is_win() -> bool:
+    return os.name == "nt" or sys.platform == "win32"
+
+
 def _data_root() -> Path:
-    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / NAME
+    if os.environ.get("XDG_DATA_HOME"):
+        return Path(os.environ["XDG_DATA_HOME"]) / NAME
+    if _is_win():
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        return base / NAME
+    return Path.home() / ".local/share" / NAME
+
+
+def _venv_root(pkg: Path) -> Path | None:
+    """从包目录（HERE）反推所属 versions/<commit> 目录，兼容 POSIX 与 Windows venv 布局。"""
+    p = pkg.resolve()
+    for idx in (2, 3):
+        if len(p.parents) > idx and (p.parents[idx] / "ready").exists():
+            return p.parents[idx]
+    idx = 2 if _is_win() else 3
+    return p.parents[idx] if len(p.parents) > idx else None
 
 
 def skill_entry() -> Path:
-    """skill 的固定入口：软链，指着当前版本里的那份（随命令一起切换）。"""
+    """skill 的固定入口：软链（Windows 无软链权限时为目录副本），指着当前版本里的那份（随命令一起切换）。"""
     return _data_root() / "skills" / SKILL
 
 
@@ -272,16 +302,99 @@ def skill_of(pkg: Path) -> Path:
 def _install_lock(root: Path):
     root.mkdir(parents=True, exist_ok=True)
     with (root / "install.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        tok = osutil.lock_file(lock)
+        try:
+            yield
+        finally:
+            osutil.unlock_file(tok)
 
 
 def _swap(link: Path, target: Path) -> None:
     """先建好再改名：别的进程看到的入口要么是旧的、要么是新的。"""
     pending = link.with_name(f".{link.name}.next")
     pending.unlink(missing_ok=True)
-    pending.symlink_to(target)
+    pending.symlink_to(target, target_is_directory=target.is_dir())
     pending.replace(link)
+
+
+MANAGED_SKILL_MARK = ".labmon-managed"
+
+
+def resolve_fixed(fixed: Path) -> Path:
+    """解析固定命令入口对应的实际可执行文件（POSIX 软链 / Windows .cmd 包装统一返回 versions/<commit>/{bin,Scripts}/labmon）。"""
+    if fixed.is_symlink():
+        return fixed.resolve()
+    if fixed.suffix.lower() == ".cmd" and fixed.is_file():
+        text = fixed.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r'"([^"]+(?:labmon(?:\.exe)?))"', text, re.IGNORECASE)
+        if m:
+            return Path(m.group(1)).resolve()
+    return fixed.resolve()
+
+
+def _managed_sig(src: Path) -> str:
+    """生成 skill 目录的托管签名（用于 Windows 无软链权限回退复制后的版本比对与自动刷新）。"""
+    mark = src / MANAGED_SKILL_MARK
+    if mark.is_file():
+        return mark.read_text(encoding="utf-8", errors="ignore").strip()
+    h = hashlib.sha256()
+    for p in sorted(src.rglob("*")):
+        if not p.is_file() or p.name == MANAGED_SKILL_MARK:
+            continue
+        rel = p.relative_to(src).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+_DOC_LINK_RE = re.compile(r"\.\./\.\./(README\.md|docs/|examples/)")
+
+
+def _materialize_refs(dst: Path, src: Path) -> None:
+    """Windows 回退复制 skill 目录时，一并保留 SKILL.md 引用的 README/docs/examples 相对文档布局。"""
+    if (dst / "_refs").is_dir():
+        return
+    pkg = src.parent.parent
+    refs = dst / "_refs"
+    copied = False
+    for name in ("README.md", "docs", "examples"):
+        item = pkg / name
+        if not item.exists():
+            continue
+        refs.mkdir(parents=True, exist_ok=True)
+        out = refs / name
+        if item.is_dir():
+            shutil.copytree(item, out, dirs_exist_ok=True)
+        else:
+            shutil.copy2(item, out)
+        copied = True
+    if not copied:
+        return
+    for md in dst.rglob("*.md"):
+        if "_refs" in md.relative_to(dst).parts:
+            continue
+        text = md.read_text(encoding="utf-8")
+        rewritten = _DOC_LINK_RE.sub(r"_refs/\1", text)
+        if rewritten != text:
+            md.write_text(rewritten, encoding="utf-8")
+
+
+def _sync_dir(dst: Path, src: Path) -> None:
+    """尽量原子软链 dst -> src；Windows 无目录软链权限时安全回退为受托管目录复制（带 .labmon-managed 签名与 _refs 文档）。"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _swap(dst, src)
+    except OSError:
+        if not _is_win():
+            raise
+        sig = _managed_sig(src)
+        if os.path.lexists(dst):
+            _remove_path(dst)
+        shutil.copytree(src, dst)
+        _materialize_refs(dst, src)
+        (dst / MANAGED_SKILL_MARK).write_text(sig + "\n", encoding="utf-8")
 
 
 SKILL_STATUS_TEXT = {
@@ -332,6 +445,11 @@ def _entry_state(path: Path, fixed: Path | None) -> dict:
         if not (path / "SKILL.md").is_file():
             return {"path": str(path), "status": "no_skill", "target": str(target)}
         return {"path": str(path), "status": "ok", "target": str(target)}
+    if _is_win() and path.is_dir() and (path / MANAGED_SKILL_MARK).is_file() and (path / "SKILL.md").is_file():
+        if is_fixed:
+            return {"path": str(path), "status": "ok", "target": None}
+        if fixed is not None and fixed.exists() and _managed_sig(path) == _managed_sig(fixed):
+            return {"path": str(path), "status": "ok", "target": str(fixed)}
     return {"path": str(path), "status": "stale_copy", "target": None}
 
 
@@ -393,7 +511,8 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
         return []
     fixed = skill_entry()
     if os.path.lexists(fixed) and not fixed.is_symlink():
-        if not force:
+        managed_fixed = _is_win() and fixed.is_dir() and (fixed / MANAGED_SKILL_MARK).is_file()
+        if not force and not managed_fixed:
             return [f"告警：skill 固定入口 {fixed} 已被占用，没有更新；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖，或移开后跑 labmon update"]
         try:
             _remove_path(fixed)
@@ -401,7 +520,7 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
             return [f"skill 固定入口 {fixed} 没能覆盖（{err.strerror or err}）"]
     try:
         fixed.parent.mkdir(parents=True, exist_ok=True)
-        _swap(fixed, src)
+        _sync_dir(fixed, src)
     except OSError as err:
         return [f"skill 固定入口 {fixed} 没能更新（{err.strerror or err}）"]
     entries, notes = _skill_entries(), []
@@ -411,31 +530,34 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
         if e.is_symlink() and not e.exists():          # 断链：默认自动修复
             old_target = e.readlink()
             try:
-                _swap(e, fixed)
+                _sync_dir(e, fixed)
             except OSError as err:
                 notes.append(f"{e} 断链没能修复（{err.strerror or err}），把 {fixed} 软链到所用客户端的 skills 目录")
                 continue
             notes.append(f"已自动修复断链 {e}（原指向 {old_target} → 现指向 {fixed}）")
             continue
         if os.path.lexists(e):
+            if _is_win() and not e.is_symlink() and e.is_dir() and (e / MANAGED_SKILL_MARK).is_file():
+                try:
+                    _sync_dir(e, fixed)
+                except OSError as err:
+                    notes.append(f"{e} 同步更新失败（{err.strerror or err}）")
+                    continue
+                continue
             now = f"指向 {e.readlink()}" if e.is_symlink() else "是旧副本目录或文件"
             if not force:
                 notes.append(f"告警：{e} 已有（{now}），没改；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖为随命令行更新的入口")
                 continue
             try:
-                if e.is_symlink():
-                    _swap(e, fixed)
-                else:
-                    _remove_path(e)
-                    e.symlink_to(fixed)
+                _remove_path(e)
+                _sync_dir(e, fixed)
             except OSError as err:
                 notes.append(f"{e} 强制覆盖失败（{err.strerror or err}）")
                 continue
             notes.append(f"已强制覆盖 {e}（原为 {now} → 现指向 {fixed}，随命令行更新）")
         else:
             try:
-                e.parent.mkdir(parents=True, exist_ok=True)
-                e.symlink_to(fixed)
+                _sync_dir(e, fixed)
             except OSError as err:                     # 建不了只提示：命令已切换好，不能因此报成装失败
                 notes.append(f"{e} 建不了（{err.strerror or err}），把 {fixed} 软链到所用客户端的 skills 目录")
                 continue
@@ -452,7 +574,14 @@ def ensure_skill(*, force: bool = False) -> list[str]:
     root = _data_root()
     try:
         with _install_lock(root):
-            if (root / "bin" / NAME).resolve().parent.parent != HERE.resolve().parents[3]:     # HERE = versions/<提交>/lib/pythonX.Y/site-packages/labmon
+            cur = _venv_root(HERE)
+            if cur is None:
+                return []
+            if _is_win():
+                shim = root / "bin" / f"{NAME}.cmd"
+                if not shim.is_file() or resolve_fixed(shim).parent.parent != cur:
+                    return []
+            elif resolve_fixed(root / "bin" / NAME).parent.parent != cur:
                 return []
             return _link_skill(skill_of(HERE), force=force)
     except (OSError, IndexError):
@@ -460,7 +589,7 @@ def ensure_skill(*, force: bool = False) -> list[str]:
 
 
 def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -> Installed:
-    """把 wheel 装进独立环境，验证通过后原子切换命令与 skill 的固定入口。"""
+    """把 wheel 装进独立环境，验证通过后原子切换命令与 skill 的固定入口（兼容 POSIX 与 Windows）。"""
     wheel_path = wheel_path.resolve()
     if not wheel_name_ok(wheel_path.name, commit):
         raise Unavailable("安装包文件名或版本不对")
@@ -468,17 +597,18 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
     root = _data_root()
     versions = root / "versions"
     versions.mkdir(parents=True, exist_ok=True)
-    fixed = root / "bin" / NAME
-    short_path = home / ".local/bin" / NAME
+    win = _is_win()
+    fixed = root / "bin" / (f"{NAME}.cmd" if win else NAME)
+    short_path = fixed if win else (home / ".local/bin" / NAME)
     fixed.parent.mkdir(parents=True, exist_ok=True)
     short_path.parent.mkdir(parents=True, exist_ok=True)
     with _install_lock(root):
-        if fixed.exists() and not fixed.is_symlink():
+        if not win and fixed.exists() and not fixed.is_symlink():
             raise Unavailable(f"命令入口 {fixed} 已被占用，请先移开原文件")
         venv = versions / commit
         ready = venv / "ready"
-        python = venv / "bin/python"
-        cmd = venv / "bin" / NAME
+        python = venv / ("Scripts/python.exe" if win else "bin/python")
+        cmd = venv / ("Scripts" if win else "bin") / (f"{NAME}.exe" if win else NAME)
         if not (ready.is_file() and python.is_file() and cmd.is_file()):
             if venv.exists():
                 shutil.rmtree(venv)
@@ -494,15 +624,22 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
             except (OSError, subprocess.SubprocessError, Unavailable):
                 shutil.rmtree(venv, ignore_errors=True)
                 raise
-        prev = _version_dir(fixed, versions)
-        _swap(fixed, cmd)
-        pkg = next(venv.glob(f"lib/python*/site-packages/{NAME}"), None)
+        prev = None
+        if win:
+            prev = _version_dir(resolve_fixed(fixed), versions) if fixed.is_file() else None
+            write_atomic(fixed, f'@echo off\r\n"{cmd}" %*\r\n')
+            pkg = venv / "Lib/site-packages" / NAME
+        else:
+            prev = _version_dir(fixed, versions)
+            _swap(fixed, cmd)
+            pkg = next(venv.glob(f"lib/python*/site-packages/{NAME}"), None)
         skill = skill_of(pkg) if pkg and (skill_of(pkg) / "SKILL.md").is_file() else None
         notes = _link_skill(skill, force=force_skill) if skill else []
-        try:
-            short_path.symlink_to(fixed)
-        except FileExistsError:
-            pass
+        if not win:
+            try:
+                short_path.symlink_to(fixed)
+            except FileExistsError:
+                pass
         _prune(versions, {commit, prev, _version_dir(skill_entry(), versions), _version_dir(HERE, versions)})
     return Installed(fixed, short_path, skill, notes)
 
@@ -523,11 +660,14 @@ def hold_version() -> None:
     """看板装的命令行一起来就对自己这版的 ready 加共享锁，持到进程结束（exec 换版本时随 O_CLOEXEC 放掉；__main__.main 调）：
     清旧版本（_prune）跳过有进程在用的，别的会话里退避中的旧 wait 不会被删掉自己那版（#18）。加不上（ready 正被删）就算了。"""
     global _HOLD
-    if _HOLD is not None or not installed():
+    if _HOLD is not None or not installed() or fcntl is None:
+        return
+    vr = _venv_root(HERE)
+    if vr is None:
         return
     try:
-        fh = open(HERE.parents[3] / "ready", "rb")      # HERE = versions/<提交>/lib/pythonX.Y/site-packages/labmon
-    except (OSError, IndexError):
+        fh = open(vr / "ready", "rb")
+    except OSError:
         return
     try:
         fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -550,10 +690,11 @@ def _prune(versions: Path, keep: set) -> None:
             shutil.rmtree(d, ignore_errors=True)
             continue
         with fh:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                continue
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
             shutil.rmtree(d, ignore_errors=True)
 
 
@@ -813,3 +954,115 @@ LABMON_INSTALL
 echo "[labmon] 安装完成（提交 {short(commit)}）。下一步：labmon login。"
 """
     return "labmon-install.sh", sh
+
+
+def upsert_client_toml(*, url: str = "", public_url: str = "", ca_file: str = "",
+                       conf_path: Path | None = None, source: str = "install") -> list[str]:
+    """唯一客户端增量配置写入（install.sh / install.ps1 共用）：复用 parse_base、ca_cert、_ca_name 与 write_atomic，
+    不覆盖已有证书/私钥及其他 [[servers]] 条目，按规范化 URL 去重。"""
+    board_url = str(url or "").strip()
+    pub_url = str(public_url or "").strip()
+    ca_arg = str(ca_file or "").strip()
+    if not board_url and not pub_url:
+        return []
+    for label, u in (("url", board_url), ("public_url", pub_url)):
+        if u and not parse_base(u):
+            raise Unavailable(f"{label} 不是合法的看板根地址：{u}")
+    target = (conf_path or Path(os.environ.get("LABMON_CLIENT") or "~/.config/labmon/client.toml")).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    notes: list[str] = []
+    ca_dest: Path | None = None
+    if ca_arg:
+        src_ca = Path(ca_arg).expanduser()
+        if not src_ca.is_file():
+            raise Unavailable(f"找不到 CA 证书文件：{src_ca}")
+        pem = ca_cert(src_ca.read_bytes())
+        ca_name = _ca_name(pem)
+        ca_dest = target.parent / "ca" / ca_name
+        ca_dest.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(ca_dest, pem.decode("ascii"), mode=0o600)
+        notes.append(f"已保存 CA 公钥证书：{ca_dest}")
+
+    def _norm(u: str) -> str:
+        return u.strip().rstrip("/")
+
+    new_items: list[tuple[str, str | None]] = []
+    if board_url:
+        new_items.append((_norm(board_url), str(ca_dest) if (ca_dest and board_url.startswith("https://")) else None))
+    if pub_url and _norm(pub_url).lower() != _norm(board_url).lower():
+        new_items.append((_norm(pub_url), None))
+
+    if not target.exists():
+        lines = [f"# labmon 命令行看板配置（由 {source} 生成）"]
+        for i, (u, ca_p) in enumerate(new_items):
+            if i:
+                lines.append("")
+            lines += ["[[servers]]", f"url = {json.dumps(u)}"]
+            if ca_p:
+                lines.append(f"ca = {json.dumps(ca_p)}")
+        write_atomic(target, "\n".join(lines) + "\n", mode=0o600)
+        notes.append(f"已写入客户端配置：{target}")
+        return notes
+
+    raw = target.read_text(encoding="utf-8")
+    try:
+        parsed = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        raise Unavailable(f"现有配置 {target} 解析失败（未改动）：{exc}") from exc
+    existing = parsed.get("servers") or []
+    existing_urls = {_norm(str(s.get("url") or "")).lower() for s in existing if isinstance(s, dict)}
+    add_blocks: list[str] = []
+    for u, ca_p in new_items:
+        if u.lower() in existing_urls:
+            if ca_p:
+                notes.append(f"提示：{target} 已包含 {u}；如需启用新 CA，请确认该段 ca = {json.dumps(ca_p)}")
+            else:
+                notes.append(f"客户端配置已包含 {u}，保留现有配置（未覆盖证书/私钥）。")
+            continue
+        blk = ["[[servers]]", f"url = {json.dumps(u)}"]
+        if ca_p:
+            blk.append(f"ca = {json.dumps(ca_p)}")
+        add_blocks.append("\n".join(blk))
+    if not add_blocks:
+        return notes
+    bak = target.with_name(target.name + ".bak")
+    write_atomic(bak, raw, mode=0o600)
+    merged = raw.rstrip("\n") + "\n\n" + "\n\n".join(add_blocks) + "\n"
+    write_atomic(target, merged, mode=0o600)
+    notes.append(f"已增量更新客户端配置：{target}（原配置已备份至 {bak}，未覆盖已有条目）")
+    return notes
+
+
+def bootstrap_install(commit: str, *, url: str = "", public_url: str = "", ca_file: str = "",
+                      fixed_out: Path | None = None, source: str = "install") -> Installed:
+    """跨平台一键引导安装入口（install.sh / install.ps1 共用）：复用 wheel + install_wheel + upsert_client_toml。"""
+    whl_name, whl_bytes, built_commit = wheel(commit)
+    with tempfile.TemporaryDirectory() as td:
+        whl_path = Path(td) / whl_name
+        whl_path.write_bytes(whl_bytes)
+        got = install_wheel(whl_path, built_commit)
+    for note in got.notes:
+        print(f"[labmon] {note}", file=sys.stderr)
+    for note in upsert_client_toml(url=url, public_url=public_url, ca_file=ca_file, source=source):
+        print(f"[labmon] {note}", file=sys.stderr)
+    if fixed_out is not None:
+        Path(fixed_out).write_text(str(got.fixed), encoding="utf-8")
+    return got
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--bootstrap-json":
+        cfg = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8-sig"))
+        try:
+            bootstrap_install(
+                str(cfg.get("commit") or "").strip(),
+                url=str(cfg.get("url") or ""),
+                public_url=str(cfg.get("public_url") or ""),
+                ca_file=str(cfg.get("ca_file") or ""),
+                fixed_out=Path(cfg["fixed_out"]) if cfg.get("fixed_out") else None,
+                source=str(cfg.get("source") or "install"),
+            )
+        except (Unavailable, OSError, subprocess.SubprocessError) as exc:
+            sys.exit(f"[labmon] 安装失败：{exc}")
+    else:
+        sys.exit("用法：python -m labmon.dist --bootstrap-json <json>")

@@ -16,7 +16,10 @@ macOS 用 launchd（~/Library/LaunchAgents/com.labmon.serve.plist），Linux 用
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import plistlib

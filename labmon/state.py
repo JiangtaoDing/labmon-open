@@ -44,7 +44,7 @@ def usage_hosts() -> list[str]:
 def load_json(path: Path, default):
     """读状态文件；没有或坏了返回 default。"""
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return default
 
@@ -66,11 +66,12 @@ def write_atomic(path: Path, text: str | bytes, mode: int | None = None) -> None
         if raw:
             tmp.write_bytes(text)
         else:
-            tmp.write_text(text)
+            tmp.write_text(text, encoding="utf-8")
     else:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-        os.fchmod(fd, mode)                       # umask 会削掉 os.open 给的权限，这里按 mode 定死
-        with os.fdopen(fd, "wb" if raw else "w") as f:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)                   # umask 会削掉 os.open 给的权限，这里按 mode 定死（Windows 无 fchmod 时跳过）
+        with os.fdopen(fd, "wb" if raw else "w", encoding=None if raw else "utf-8") as f:
             f.write(text)
     os.replace(tmp, path)
 
@@ -90,7 +91,7 @@ def _lock(path: Path) -> threading.Lock:
 
 
 def load_rows(path: Path) -> list[dict]:
-    return parse_rows(path.read_text()) if path.exists() else []
+    return parse_rows(path.read_text(encoding="utf-8")) if path.exists() else []
 
 
 def append_row(path: Path, row: dict, keep: float | None = None, t: float = 0, slack: float = 86400) -> None:

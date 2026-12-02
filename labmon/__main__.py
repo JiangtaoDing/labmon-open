@@ -571,7 +571,7 @@ def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict
         got, inst = client.install_update(commit, auto=True)
         if inst is None:
             return None
-        executable = inst.fixed.resolve()
+        executable = dist.resolve_fixed(inst.fixed)
         if executable.parent.parent.name != got:
             raise dist.Unavailable("另一条命令已换了客户端版本，等下一轮再试")
         env = dict(os.environ)
@@ -587,6 +587,8 @@ def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict
         if take:
             args.append("--take")
         print(f"[labmon] 已安装 {dist.short(got)}，准备继续等待", flush=True)
+        if dist._is_win():
+            raise SystemExit(subprocess.call([str(executable), *args[1:]], env=env))
         os.execve(executable, args, env)
     except (client.Failed, client.Unreachable, dist.Unavailable, OSError, subprocess.SubprocessError) as e:
         return str(getattr(e, "msg", None) or e)

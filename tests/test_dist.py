@@ -772,3 +772,159 @@ raise SystemExit(main(["host", "list"]))
         self.assertLessEqual(len(capped), 64)
         self.assertTrue(capped.startswith("file_000.md,"))
         self.assertEqual(dist.decode_skill_header(capped)[0], "file_000.md")
+
+    def test_ca_cert_validation_and_root_install_scripts(self):
+        """#477：dist.ca_cert 仅放行纯 PEM 公钥；根目录 install.sh 语法与参数解析正确，install.ps1 与 client.toml 路径一致。"""
+        repo_root = Path(__file__).resolve().parent.parent
+        sh_path = repo_root / "install.sh"
+        ps_path = repo_root / "install.ps1"
+        self.assertTrue(sh_path.is_file(), "缺少根目录 install.sh")
+        self.assertTrue(ps_path.is_file(), "缺少根目录 install.ps1")
+        # bash -n 语法检查与 --help 参数解析
+        subprocess.run(["bash", "-n", str(sh_path)], check=True, capture_output=True)
+        h = subprocess.run(["bash", str(sh_path), "--help"], check=True, capture_output=True, text=True)
+        self.assertIn("--url", h.stdout)
+        self.assertIn("--ca-file", h.stdout)
+        bad = subprocess.run(["bash", str(sh_path), "--unknown-flag"], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+        # install.ps1 关键跨平台契约核对（JSON 传参免疫 PS 5.1 空参数/引号问题，并复用唯一 labmon.dist --bootstrap-json）
+        ps_text = ps_path.read_text(encoding="utf-8")
+        for kw in ("[string]$Url", "[string]$CaFile", "ConvertTo-Json", "--bootstrap-json", "labmon.dist", "labmon login"):
+            self.assertIn(kw, ps_text)
+        # 端到端执行 install.sh：验证复用 dist.wheel + dist.install_wheel 后 installed() == True、version() == commit、skill sync 成功、已有 client.toml 不被覆盖
+        home = self.root / "sh_home"
+        (home / ".claude").mkdir(parents=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update({"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
+                    "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "PYTHON": sys.executable})
+        env.pop("LABMON_CLIENT", None)
+        res = subprocess.run(
+            ["bash", str(sh_path), "--repo", str(self.repo), "--url", "https://192.0.2.10:8443/"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn(f"labmon {self.commit}", res.stdout)
+        cli = home / ".local/bin/labmon"
+        self.assertTrue(cli.is_symlink())
+        chk = subprocess.run(
+            [str(cli.resolve().parent / "python"), "-Ic",
+             "from labmon import dist; print(dist.installed(), dist.version())"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(chk.stdout.strip(), f"True {self.commit}")
+        self.assertTrue((home / ".claude/skills/lab-experiments/SKILL.md").is_file())
+        conf = home / ".config/labmon/client.toml"
+        self.assertIn('url = "https://192.0.2.10:8443"', conf.read_text(encoding="utf-8"))
+        # 已有证书配置时二次运行增量保留，绝不覆盖
+        conf.write_text('[[servers]]\nurl = "https://192.0.2.10:8443"\ncert = "/tmp/my.crt"\nkey = "/tmp/my.key"\n', encoding="utf-8")
+        subprocess.run(
+            ["bash", str(sh_path), "--repo", str(self.repo), "--url", "https://192.0.2.10:8443/", "--public-url", "https://board.example/pfx/"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        merged = tomllib.loads(conf.read_text(encoding="utf-8"))
+        self.assertEqual(len(merged["servers"]), 2)
+        self.assertEqual(merged["servers"][0]["cert"], "/tmp/my.crt")
+        self.assertEqual(merged["servers"][1]["url"], "https://board.example/pfx")
+        # 模拟 Windows 无 fcntl 环境：labmon.__main__ 可导入且 --version 正常返回 0
+        win_probe = subprocess.run(
+            [sys.executable, "-c",
+             "import builtins, io, contextlib\n"
+             "orig = builtins.__import__\n"
+             "def hook(name, *a, **kw):\n"
+             "    if name == 'fcntl': raise ImportError('no fcntl on win')\n"
+             "    return orig(name, *a, **kw)\n"
+             "builtins.__import__ = hook\n"
+             "import labmon.__main__ as m\n"
+             "buf = io.StringIO()\n"
+             "with contextlib.redirect_stdout(buf): rc = m.main(['--version'])\n"
+             "assert rc == 0 and buf.getvalue().startswith('labmon ')\n"],
+            env={**env, "PYTHONPATH": str(repo_root)}, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(win_probe.returncode, 0)
+        # dist.resolve_fixed 解析 Windows .cmd 固定入口返回实际版本可执行文件
+        fake_exe = self.root / "versions" / self.commit / "Scripts" / "labmon.exe"
+        fake_exe.parent.mkdir(parents=True, exist_ok=True)
+        fake_exe.write_text("exe", encoding="utf-8")
+        fake_cmd = self.root / "bin" / "labmon.cmd"
+        fake_cmd.parent.mkdir(parents=True, exist_ok=True)
+        fake_cmd.write_text(f'@echo off\r\n"{fake_exe}" %*\r\n', encoding="utf-8")
+        resolved = dist.resolve_fixed(fake_cmd)
+        self.assertEqual(resolved, fake_exe.resolve())
+        self.assertEqual(resolved.parent.parent.name, self.commit)
+        # Windows 无软链权限回退复制：托管副本随版本自动更新、保留相对文档引用、不覆盖非托管固定入口，且漂移时 skill_status 报 stale_copy
+        win_home = self.root / "win_home"
+        (win_home / ".claude").mkdir(parents=True)
+        pkg1 = self.root / "pkg_v1"
+        pkg2 = self.root / "pkg_v2"
+        for pkg, tag in ((pkg1, "v1"), (pkg2, "v2")):
+            (pkg / "skills/lab-experiments").mkdir(parents=True)
+            (pkg / "docs").mkdir(parents=True)
+            (pkg / "README.md").write_text(f"# README {tag}\n", encoding="utf-8")
+            (pkg / "docs/api.md").write_text(f"# API {tag}\n", encoding="utf-8")
+            (pkg / "skills/lab-experiments/SKILL.md").write_text(
+                f"# {tag}\n参见 [接口](../../docs/api.md) 与 [总览](../../README.md)\n", encoding="utf-8"
+            )
+        v1 = pkg1 / "skills/lab-experiments"
+        v2 = pkg2 / "skills/lab-experiments"
+        with (patch.object(dist, "_is_win", return_value=True),
+              patch.object(Path, "home", return_value=win_home),
+              patch.dict(os.environ, {"XDG_DATA_HOME": str(win_home / "data")}),
+              patch.object(Path, "symlink_to", side_effect=OSError("no symlink privilege"))):
+            # 非托管固定入口在未传 force 时绝不被覆盖
+            fixed_dir = win_home / "data/labmon/skills/lab-experiments"
+            fixed_dir.mkdir(parents=True)
+            (fixed_dir / "custom.txt").write_text("user-owned", encoding="utf-8")
+            warn_notes = dist._link_skill(v1)
+            self.assertTrue(any("已被占用" in n for n in warn_notes))
+            self.assertTrue((fixed_dir / "custom.txt").is_file())
+            shutil.rmtree(fixed_dir)
+            # 正常安装与自动更新
+            dist._link_skill(v1)
+            client_skill = win_home / ".claude/skills/lab-experiments"
+            self.assertIn("_refs/docs/api.md", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertTrue((client_skill / "_refs/docs/api.md").is_file())
+            self.assertTrue((client_skill / "_refs/README.md").is_file())
+            self.assertTrue(dist.skill_status()["ok"])
+            # 更新为 v2：无需 force 自动同步刷新固定入口与客户端托管副本
+            dist._link_skill(v2)
+            self.assertIn("# v2", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertIn("# API v2", (client_skill / "_refs/docs/api.md").read_text(encoding="utf-8"))
+            self.assertTrue(dist.skill_status()["ok"])
+            # 若客户端副本停留在旧版本，skill_status 报告 stale_copy
+            (client_skill / dist.MANAGED_SKILL_MARK).write_text("outdated-sig\n", encoding="utf-8")
+            st_drift = dist.skill_status()
+            self.assertFalse(st_drift["ok"])
+            self.assertEqual(st_drift["entries"][0]["status"], "stale_copy")
+        # 模拟 Windows 无 os.fchmod：write_atomic(..., mode=0o600) 与 upsert_client_toml 正常写入
+        import types
+        from labmon import state as ST
+        win_conf = self.root / "win_conf/client.toml"
+        fake_os = types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if k != "fchmod"})
+        with patch.object(ST, "os", fake_os):
+            dist.upsert_client_toml(url="https://board.example/pfx/", conf_path=win_conf, source="install.ps1")
+        self.assertIn('url = "https://board.example/pfx"', win_conf.read_text(encoding="utf-8"))
+        # client.servers() 显式按 UTF-8 读取含中文注释的 client.toml（即使默认 locale 非 UTF-8）
+        from labmon import client as CL
+        with patch.dict(os.environ, {"LABMON_CLIENT": str(win_conf)}):
+            self.assertEqual([s["url"] for s in CL.servers()], ["https://board.example/pfx"])
+        # dist.ca_cert 拒绝私钥与非法内容
+        with self.assertRaises(dist.Unavailable):
+            dist.ca_cert(b"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")
+        if shutil.which("openssl"):
+            ca_crt = self.root / "ca_only.crt"
+            ca_key = self.root / "ca_only.key"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=test-ca", "-keyout", str(ca_key), "-out", str(ca_crt)],
+                check=True, capture_output=True,
+            )
+            pem = ca_crt.read_bytes()
+            self.assertEqual(dist.ca_cert(pem), pem)
+            # 相对路径 --ca-file ./ca_only.crt 在切换目录前正确解析
+            rel_home = self.root / "rel_ca_home"
+            rel_env = {**env, "HOME": str(rel_home), "XDG_DATA_HOME": str(rel_home / ".local/share")}
+            subprocess.run(
+                ["bash", str(sh_path), "--repo", str(self.repo), "--url", "https://192.0.2.10:8443/", "--ca-file", "./ca_only.crt"],
+                cwd=str(self.root), env=rel_env, capture_output=True, text=True, check=True,
+            )
+            rel_conf = tomllib.loads((rel_home / ".config/labmon/client.toml").read_text(encoding="utf-8"))
+            self.assertTrue(Path(rel_conf["servers"][0]["ca"]).is_file())

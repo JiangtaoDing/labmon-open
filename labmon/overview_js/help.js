@@ -14,7 +14,7 @@ const HELP_SECTIONS = [
       {
         h: "第 1 步：安装客户端与配套 skill",
         items: [
-          "到「我的账号」下载安装脚本，在本地终端执行一次即可装好 labmon 命令行、内网证书与 lab-experiments skill。",
+          "到「我的账号」复制对应系统的一键安装命令在本地终端运行（内网自签 HTTPS 可顺手下载 ca.crt），即可装好 labmon 命令行与 lab-experiments skill。",
           "使用 AI 编码助手时，可直接点「复制给 AI 的上手指令」，让它按 skill 接入当前项目，不绕过看板直接 SSH 跑实验。",
         ],
       },

@@ -137,9 +137,12 @@ module.exports = function register(ctx) {
     has(tips(m), "看板版本 a1b2c3d");
     // 新用户（无项目且无令牌）命令行安装区默认展开；老用户（有项目或令牌）默认折叠（#396）
     has(m, '<details class="dfold client-fold" open>', "新用户命令行区应默认展开");
-    const oldMe = page(accCtx(OVU, {...OWNER_ME, own: ["proj-a"], tokens: [{id: "t1", name: "cli", scopes: ["read"]}]}), "#/me");
+    const oldU = accCtx(OVU, {...OWNER_ME, own: ["proj-a"], tokens: [{id: "t1", name: "cli", scopes: ["read"]}]});
+    const oldMe = page(oldU, "#/me");
     has(oldMe, '<details class="dfold client-fold">', "老用户命令行区应默认折叠");
     ok(!oldMe.includes('<details class="dfold client-fold" open>'), "老用户命令行区不应默认展开");
+    run(oldU, 'accAct("cli-os", {os: "win"})');
+    has(page(oldU, "#/me"), '<details class="dfold client-fold" open>', "老用户切换操作系统时应保持命令行区展开");
     // accClient 正常未落后状态 commit hash 收入 tooltip，落后状态保留提示
     const okCli = run(U, 'accClient({client_commit: "a1b2c3d4e5", client_status: "ok", client_seen: D.generated - 60})');
     ok(!okCli.includes("<code>a1b2c3d</code>"), "正常未落后客户端不应裸露 7 位 commit hash");
@@ -147,12 +150,34 @@ module.exports = function register(ctx) {
     const push = page(U, "#/me/push"); has(push, "Bark · abc…xyz"); has(push, 'data-acc="pushtest"');
     ok(!push.includes("cn_holidays.toml"), "节假日说明不应暴露宿主机路径 cn_holidays.toml");
     has(m, "api/client/install.sh?base=http%3A%2F%2F127.0.0.1%3A8765%2Fpfx%2F");
-    has(m, "公网连接需向管理员申请客户端证书");
+    has(m, "无 GitHub / 离线环境备用");
+    has(m, "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.sh");
+    has(m, 'data-acc="cli-os" data-os="win"');
+    ok(!m.includes("公网连接需向管理员申请客户端证书"), "公网入口不应再出现过时的申请客户端证书提示");
+    ok(!m.includes("api/client/ca.crt"), "公网入口不应展示内网自签 CA 下载链接");
+    // 切换为 Windows PowerShell 命令
+    run(U, 'accAct("cli-os", {os: "win"})');
+    const mw = page(U, "#/me");
+    has(mw, "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.ps1");
+    has(mw, '-Url &quot;http://127.0.0.1:8765/pfx&quot;');
+    // 内网入口且 has_ca 时展示轻量 ca.crt 下载链接
+    const lanU = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: true});
+    run(lanU, "ACC.at.me = 1");
+    const mLan = page(lanU, "#/me");
+    has(mLan, 'href="api/client/ca.crt"');
+    has(mLan, "下载内网 CA 证书（ca.crt）");
+    // 内网入口但 has_ca === false 时不展示 ca.crt 下载链接
+    const lanNoCa = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: false});
+    run(lanNoCa, "ACC.at.me = 1");
+    ok(!page(lanNoCa, "#/me").includes("api/client/ca.crt"), "服务端未配置 CA 时不应展示 ca.crt 下载链接");
     has(m, "复制给 AI 的上手指令");
     has(m, "account-ai-preview");
-    const prompt = run(U, "aiOnboardPrompt()");
+    const prompt = run(U, 'aiOnboardPrompt("https://board.example/pfx/", "public")');
     for (const kw of [
-      "bash ~/Downloads/labmon-install.sh",
+      "https://board.example/pfx",
+      "macOS / Linux / Windows",
+      "https://github.com/SmallSpider0/labmon-open",
+      "独立虚拟环境",
       "labmon --version",
       "labmon skill status",
       "labmon login",
@@ -164,12 +189,18 @@ module.exports = function register(ctx) {
     ]) {
       ok(prompt.includes(kw), "AI 上手指令缺少关键内容：" + kw);
     }
+    for (const stale of ["~/Downloads/labmon-install.sh", "bash ~/Downloads", "申请客户端证书", "客户端证书私钥"]) {
+      ok(!prompt.includes(stale), "通用跨平台 AI 上手指令不应包含过时或绑定 POSIX 的细节：" + stale);
+    }
     for (const dup of ["labmon host list", "labmon project init", "labmon project push", "labmon queue", "labmon wait"]) {
       ok(!prompt.includes(dup), "精简后 AI 上手指令不应重复 SKILL.md 子命令：" + dup);
     }
     for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token="]) {
       ok(!prompt.includes(bad), "AI 上手指令不应包含敏感凭据字样：" + bad);
     }
+    const lanPrompt = run(U, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan")');
+    has(lanPrompt, "本地 CA 公钥证书");
+    ok(!prompt.includes("本地 CA 公钥证书"), "公网入口上手指令不应提本地 CA 证书");
   });
 
   ta("auth", "同一轮概览刷新更新项目和主机权限", async () => {
@@ -284,7 +315,7 @@ module.exports = function register(ctx) {
     run(U, "ACC.at.me = 1");
     const h = page(U, "#/me"); clean(h, "#/me");
     has(h, "普通用户"); has(h, "从内网入口来"); has(h, "他人服务器、人员管理与平台操作只有管理员看得到"); has(el(U, "top").innerHTML, "我的账号");
-    has(h, "下载安装脚本"); has(h, 'data-acc="open-pw"'); has(h, 'data-acc="out"'); ok(!h.includes("acpo") && !h.includes("acn"), "概览展开了表单");
+    has(h, "一键安装命令与 AI 上手指令"); has(h, "复制命令"); has(h, 'data-acc="open-pw"'); has(h, 'data-acc="out"'); ok(!h.includes("acpo") && !h.includes("acn"), "概览展开了表单");
     let sec = page(U, "#/me/security"); has(sec, "Safari · macOS"); has(sec, "这个浏览器");
     ok(!sec.includes('data-id="s1"') && !sec.includes("acpo"), "当前会话不吊销，口令表单按需展开");
     run(U, 'accAct("open-pw")');

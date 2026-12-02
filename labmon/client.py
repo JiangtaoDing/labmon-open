@@ -158,10 +158,10 @@ def admin_expired_hint(now: float | None = None) -> str | None:
     """admin.token 已过期时返回明确提示；未过期、无旁记、或 admin.token 已被外部替换（mtime_ns 不一致）返回 None。"""
     f = token_file(True)
     try:
-        if not f.read_text().strip():
+        if not f.read_text(encoding="utf-8").strip():
             return None
         mtime = f.stat().st_mtime_ns
-        meta = json.loads(admin_meta_file().read_text())
+        meta = json.loads(admin_meta_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(meta, dict) or meta.get("mtime") != mtime:
@@ -181,8 +181,8 @@ def servers() -> list[dict]:
         url, ctx = config.lan_url(config.PORT)
         return [{"url": url, "ctx": ctx}]
     try:
-        d = tomllib.loads(f.read_text())
-    except (OSError, tomllib.TOMLDecodeError) as e:
+        d = tomllib.loads(f.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as e:
         raise config.ConfigError(f"读不了 {f}：{e}") from e
     out = []
     for s in d.get("servers") or []:
@@ -205,7 +205,7 @@ def token(admin: bool = False) -> str | None:
         return os.environ["LABMON_TOKEN"].strip()
     for f in ([token_file(True)] if admin else []) + [token_file()]:
         try:
-            t = f.read_text().strip()
+            t = f.read_text(encoding="utf-8").strip()
         except OSError:
             continue
         if t:
@@ -289,7 +289,7 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
         if expired := admin_expired_hint():
             raise Failed(401, expired)
     try:
-        tok = token(admin) if token_path is None else token_path.read_text().strip()
+        tok = token(admin) if token_path is None else token_path.read_text(encoding="utf-8").strip()
     except OSError as e:
         raise Failed(0, f"读不了令牌文件 {token_path}：{e.strerror}") from e
     if tok:

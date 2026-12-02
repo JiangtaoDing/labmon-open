@@ -60,7 +60,10 @@ GPU 进程（宿主机 PID 经 /proc/<pid>/sched 对回容器 PID）与其父进
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import math
 import os

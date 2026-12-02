@@ -1157,6 +1157,10 @@ class Handler(BaseHTTPRequestHandler):
             out["push"] = S.push_view(who.name, admin=out["admin"])
         out["colab"] = EP.get_colab(who.name)          # 个人 Colab 额度状态（#281，仅本人可见）
         out["ephemeral_urls"] = list(self.board.ephemeral_urls)   # 可选海外推模式边缘入口（#435，不含凭据）
+        try:
+            out["has_ca"] = bool(server_conf().get("ca_cert"))    # 是否配置了内网自签 CA 公钥（#477，不含路径）
+        except ConfigError:
+            out["has_ca"] = False
         return out
 
     def _page(self, html: str | bytes, who: U.Ident):
@@ -1256,7 +1260,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as x:  # noqa: BLE001
                 return self._json(503, {"error": f"打包 worker 代码失败：{x}"})
             return self._json(200, out)
-        if path in ("/api/client/install.sh", "/api/client/wheel", "/api/client/ephemeral.py", "/api/client/agent.py"):
+        if path in ("/api/client/install.sh", "/api/client/ca.crt", "/api/client/wheel", "/api/client/ephemeral.py", "/api/client/agent.py"):
             return self._client(path.rsplit("/", 1)[-1])
         if path == "/api/hosts":
             qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -2035,6 +2039,17 @@ class Handler(BaseHTTPRequestHandler):
             if what == "agent.py":
                 data = (C.HERE / "labmon_agent.py").read_bytes()
                 return self._send(200, data, "text/x-python; charset=utf-8", extra={"Content-Disposition": 'attachment; filename="labmon_agent.py"'})
+            if what == "ca.crt":
+                ca = server_conf()["ca_cert"]
+                if not ca:
+                    return self._json(404, {"error": "看板未配置内网 CA 证书（[server] ca_cert）"})
+                try:
+                    with open(ca, "rb") as f:
+                        pem = f.read()
+                except OSError as e:
+                    return self._json(503, {"error": f"主机清单 [server] ca_cert 读不了：{e}"})
+                data = DI.ca_cert(pem)
+                return self._send(200, data, "application/x-pem-file", extra={"Content-Disposition": 'attachment; filename="labmon-ca.crt"'})
             if what == "wheel":
                 name, data, commit = DI.wheel(DP.RUNNING["commit"])
                 return self._send(200, data, "application/zip", extra={"Content-Disposition": f'attachment; filename="{name}"', COMMIT_HEADER: commit})
@@ -2701,7 +2716,7 @@ ROUTES = [
     _R("POST", r"/api/(password|tokens/add|revoke|push|push/test|account/avatar)", U.ACCOUNT, own="self"),   # 自己的口令、令牌、推送、头像（#167、#458）：只认浏览器会话
     _R("DELETE", r"/api/account/avatar", U.ACCOUNT, own="self"),       # 清除本人自定义头像（#458）：只认浏览器会话
     _R("GET", AVATAR_PATH.pattern, "read"),                            # 读取自定义头像（#458）：必须已登录，未设或无权统一 404
-    _R("GET", r"/api/client/(install\.sh|wheel|ephemeral\.py|agent\.py)", "read"),   # 由看板发客户端（#167，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
+    _R("GET", r"/api/client/(install\.sh|ca\.crt|wheel|ephemeral\.py|agent\.py)", "read"),   # 由看板发客户端（#167、#477，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
     _R("GET", r"/api/users", "admin", admin=True, lan=True),          # 账号管理只在内网入口（#17）；自己的口令、令牌照常
     _R("POST", r"/api/users/(add|role|reset|revoke|remove|hosts)", "admin", admin=True, lan=True),
     _R("GET", r"/api/pools/options", "admin", admin=True, lan=True),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放

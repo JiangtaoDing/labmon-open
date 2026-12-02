@@ -107,7 +107,7 @@ function home() {
     fleetN ? `<a class="btn mini-btn" href="#/fleet">前往我的服务器</a>` : "",
     ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : "",
   ].filter(Boolean).join(" ");
-  const noProjHtml = D.projects.length ? "" : `<p>名下还没有项目，3 步快速上手：① 前往<a href="#/me">我的账号</a>下载安装脚本并在本机运行；② 本机终端执行 <code>labmon login</code> 登录；③ 把上手指令发给 AI 助手完成项目接入。</p>
+  const noProjHtml = D.projects.length ? "" : `<p>名下还没有项目，3 步快速上手：① 前往<a href="#/me">我的账号</a>复制一键安装命令并在本机运行；② 本机终端执行 <code>labmon login</code> 登录；③ 把上手指令发给 AI 助手完成项目接入。</p>
     <div class="row wrap" style="gap:8px;margin-top:6px">
       <a class="btn pri mini-btn" href="#/me">前往我的账号下载脚本</a>
       <button type="button" class="btn mini-btn" data-copy="${esc(aiOnboardPrompt())}">复制给 AI 的上手指令</button>

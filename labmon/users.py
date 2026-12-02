@@ -19,7 +19,10 @@ backup 备份（#163），含 read；reports 只读问题报告元数据（#200�
 from __future__ import annotations
 
 import base64
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import hmac
 import json
