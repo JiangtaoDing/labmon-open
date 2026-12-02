@@ -653,40 +653,47 @@ def _person_weight(pol, pk):
 
 
 def fair_key(r, focus, pol, use, tot=None):
-    """放行的先后（admit 逐个比；真放行、推演、算力池挑机与全局均衡共用这一份，#23/#455）：
-    (这人的用量 ÷ 人员权重, 项目不在 focus 里, 项目的用量 ÷ 项目权重, 开始等的时刻)，小的先。
+    """放行的先后（admit 逐个比；真放行、推演、算力池挑机与全局均衡共用这一份，#23/#455/#481）：
+    (机主非抢占优先位, 这人的用量 ÷ 人员权重, 项目不在 focus 里, 项目的用量 ÷ 项目权重, 开始等的时刻)，小的先。
+    - 机主非抢占优先位（个人共享独立机，#481）：pol["owner_projects"] 非空时，属于机主本人项目为 0、其余被共享成员项目为 1；
+      仅影响有空资源时的放行顺序，绝不抢占已在跑任务；未配置 owner_projects 时全为 0，退化为完全公平份额；
     - 这人的用量：pol["own"] 里同一个人员键的各项目的 use（衰减后的卡·时）之和。先比人：
       未配人员权重（pol["pw"] 缺省 1.0）时一人一份均分；算力池配了 member_weights 时按 mine / pw 竞争；
       看板给它上的每个项目都写人员键，没写的（看板上没有的项目、旧看板没写 owner）合起来算一份（权重 1.0）；
     - 同一人的项目之间：focus 的先（维护者 2026-11-17 定：优先只在同一人的项目之间排前，不越过别人），再比用量 ÷ 权重（pol["w"] 里没写的为 1）；
-    - 项目内先来先跑。所有项目属于同一人（或都没写人员键）时第一项都相同，顺序与按项目比时（#23 之前）一样。
+    - 项目内先来先跑。所有项目属于同一人（或都没写人员键）时前两项都相同，顺序与按项目比时（#23 之前）一样。
     tot：person_use(pol, use) 先算好的（admit 一次挑选里各请求共用），不给时现算。"""
     p = r["project"]
+    op = pol.get("owner_projects")
+    not_owner = (0 if p in op else 1) if op else 0
     pk = (pol.get("own") or {}).get(p)
     mine = (person_use(pol, use) if tot is None else tot).get(pk, 0.0)
     pw = _person_weight(pol, pk)
-    return (mine / pw, p not in focus, use.get(p, 0.0) / (pol["w"].get(p) or 1.0), r["since"])
+    return (not_owner, mine / pw, p not in focus, use.get(p, 0.0) / (pol["w"].get(p) or 1.0), r["since"])
 
 
 def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None):
-    """一轮放行的规则（tick 真放行与 simulate 推演共用，规则只在这一处）。每次取排在最前的一个（fair_key）：先比人（同一人的几个项目的用量合起来 ÷ 人员权重）；
+    """一轮放行的规则（tick 真放行与 simulate 推演共用，规则只在这一处）。每次取排在最前的一个（fair_key）：个人共享机上先放机主项目（非抢占优先），再比人（同一人的几个项目的用量合起来 ÷ 人员权重）；
     同一人的项目之间 focus 的先，再比衰减后的 GPU 用量 ÷ 权重（use，卡·时；pol["w"] 里没写的为 1），小的先，放行一个就记上它预计的卡·时（r["charge"]），
     成组成员留下资源（place 的原因代码 gang_hold，记在 r["code"]）同样记上：留着就占着，后面的按记上之后的排；
     项目内先来先跑。独占任务不另排前面，轮到它时才留卡（place 里）。等得久不另排前面（否则单卡跑长任务时轮到的总是等了一整个任务的那个，
     权重不起作用），只防被越过：place(r) 放行返回 None，否则返回 (原因, 是否卡在资源上)；按这个顺序第一个卡在资源上又等满 pol["cap"] 的
     成为屏障，shadow(r) 给它预计最早能放行的时刻，排在它后面的（占位任务除外）只有预计在那之前跑完的才放（回填，fits_before），其余让位。
     before(r, left) 可选：在调用 place(r) 前传入当前剩余待评估请求列表 left（供真放行与推演统一计算动态 GPU 核预留）。
-    返回没放行的 [(请求, 原因, 排位)]：排位 {n 在没放行的里排第几, puse 轮到它时这人的有效用量（用量 ÷ 人员权重）, pw 人员权重（仅非 1 时附带）, focus, ratio 轮到它时项目的 用量÷权重, barrier 是屏障,
+    返回没放行的 [(请求, 原因, 排位)]：排位 {n 在没放行的里排第几, puse 轮到它时这人的有效用量（用量 ÷ 人员权重）, pw 人员权重（仅非 1 时附带）, owner_prio 机主非抢占优先（仅生效且命中时为 True）, focus, ratio 轮到它时项目的 用量÷权重, barrier 是屏障,
     behind 被哪个屏障挡着 [项目, 任务]}，看板的等待表据此逐条解释。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
+    has_owner_prio = bool(pol.get("owner_projects"))
     while left:
         tot = person_use(pol, use)
         key = lambda r: fair_key(r, focus, pol, use, tot)
         r = left.pop(min(range(len(left)), key=lambda i: key(left[i])))
-        k = key(r)
+        not_owner, puse, not_focus, ratio, _ = key(r)
         pk = (pol.get("own") or {}).get(r["project"])
         pw = _person_weight(pol, pk)
-        pos = {"n": len(out) + 1, "puse": round(k[0], 3), "focus": not k[1], "ratio": round(k[2], 3)}
+        pos = {"n": len(out) + 1, "puse": round(puse, 3), "focus": not not_focus, "ratio": round(ratio, 3)}
+        if has_owner_prio and not_owner == 0:
+            pos["owner_prio"] = True
         if abs(pw - 1.0) >= 1e-9:
             pos["pw"] = round(pw, 3)
         if barrier and not (r["kind"] == "queue" and _C.is_hold(r["name"])):
@@ -1620,6 +1627,11 @@ class SchedMixin:
         if "allowed_projects" in d:
             ap = d.get("allowed_projects")
             out["allowed_projects"] = [str(x) for x in ap] if isinstance(ap, list) else None
+        op = d.get("owner_projects")
+        if isinstance(op, list):
+            op_list = sorted({str(x) for x in op if x})
+            if op_list:
+                out["owner_projects"] = op_list
         env_cq = os.environ.get("LABMON_CPU_QUOTA")
         env_mq = _M.num(os.environ.get("LABMON_MEM_QUOTA_GB"))
         env_vq = _M.num(os.environ.get("LABMON_VRAM_QUOTA_GB"))

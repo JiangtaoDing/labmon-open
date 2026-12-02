@@ -3,7 +3,7 @@
 const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, cliOpen: false,
              colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
-const accAv = (n, cls = "") => { const av = avatarInner(n); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
+const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
 function uaName(ua) {                                  // 会话的浏览器写成「Safari · macOS」，全文在悬停里
   const s = ua || "", b = /Edg\//.test(s) ? "Edge" : /Firefox\//.test(s) ? "Firefox" : /Chrome\//.test(s) ? "Chrome" : /Safari\//.test(s) ? "Safari" : s ? "其他客户端" : "浏览器";
   const o = /iPhone/.test(s) ? "iPhone" : /iPad/.test(s) ? "iPad" : /Android/.test(s) ? "Android" : /Mac OS X|Macintosh/.test(s) ? "macOS" : /Windows/.test(s) ? "Windows" : /Linux/.test(s) ? "Linux" : "";
@@ -967,15 +967,184 @@ function myServersSec(M) {
   return dSec("我的服务器", body, `<span class="sm mut">${srvs.length} 台 · 默认自动接入本人调度，可单台切为仅监控</span>`);
 }
 
-/* ---------- 外部主机右侧抽屉（#/ext/new、#/ext/<id>）：支持出站 Agent（免开 SSH）与零私钥上传 SSH，API/CLI + GUI 共用 /api/hosts/external* ---------- */
-let EXT = null;   // {id, isNew, visit, loading, busy, testing, form, key, agentTok, agentInfo, agentGuide, test, msg, err, forceDel, advOpen}
+/* ---------- 外部主机右侧抽屉（#/ext/new、#/ext/<id>、#/ext/share/<id>）：
+   公共固定机与私有机统一带头像成员芯片选人 UI、撤回共享轻量确认框、出站 Agent 与零私钥 SSH ---------- */
+const EXT_CANDS = {list: null, at: 0, load: false, err: null};
+function extCandsList() {
+  if (Array.isArray(EXT_CANDS.list)) return EXT_CANDS.list;
+  if (Array.isArray(D.share_candidates)) return D.share_candidates;
+  return null;
+}
+async function extCandsNeed(force = false) {
+  if (!LIVE || !ME || EXT_CANDS.load) return;
+  const now = Date.now();
+  if (!force && EXT_CANDS.err) return;
+  if (!force && EXT_CANDS.at && now - EXT_CANDS.at < 30000 && Array.isArray(EXT_CANDS.list)) return;
+  EXT_CANDS.load = true;
+  EXT_CANDS.at = now;
+  EXT_CANDS.err = null;
+  try {
+    const r = await api("api/hosts/external/candidates", {cache: "no-store"}, {retry: true});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    EXT_CANDS.list = Array.isArray(j.candidates) ? j.candidates : [];
+    EXT_CANDS.at = Date.now();
+    EXT_CANDS.err = null;
+  } catch (e) {
+    EXT_CANDS.err = e.message || String(e);
+    EXT_CANDS.at = Date.now();
+  }
+  EXT_CANDS.load = false;
+  if (EXT) render(false);
+}
+function userPickerFiltered(list, {exclude = "", query = "", selected = []} = {}) {
+  const exLow = String(exclude || "").trim().toLowerCase();
+  const q = String(query || "").trim().toLowerCase();
+  const base = [];
+  const seen = new Set();
+  for (const u of list || []) {
+    if (!u?.name) continue;
+    const low = String(u.name).toLowerCase();
+    if (exLow && low === exLow) continue;
+    if (seen.has(low)) continue;
+    seen.add(low);
+    base.push({name: String(u.name), person: u.person ? String(u.person) : null, avatar_v: u.avatar_v || null});
+  }
+  // 保留已选但尚未出现在候选列表中的历史项（防止失真）
+  for (const s of Array.isArray(selected) ? selected : (selected ? [selected] : [])) {
+    const nm = String(s || "").trim(), low = nm.toLowerCase();
+    if (!nm || (exLow && low === exLow) || seen.has(low)) continue;
+    seen.add(low);
+    base.push({name: nm, person: null, avatar_v: null});
+  }
+  if (!q) return base;
+  return base.filter(u => u.name.toLowerCase().includes(q) || (u.person && u.person.toLowerCase().includes(q)));
+}
+function userPickerChipsHtml({key, mode = "multi", selected, exclude = "", query = "", disabled = false, emptyText = "没有匹配的成员"} = {}) {
+  const list = extCandsList();
+  if (list === null) {
+    if (EXT_CANDS.err) {
+      return `<div class="rn-err">加载成员列表失败：${esc(EXT_CANDS.err)} <button type="button" class="lnk" data-upick-act="reload">重试</button></div>`;
+    }
+    return `<div class="upick-empty">${EXT_CANDS.load ? "正在加载成员列表…" : "暂无成员数据"}</div>`;
+  }
+  const selArr = Array.isArray(selected) ? selected : (selected ? [selected] : []);
+  const selLow = new Set(selArr.map(x => String(x || "").toLowerCase()));
+  const items = userPickerFiltered(list, {exclude, query, selected: selArr});
+  if (!items.length) return `<div class="upick-empty">${esc(emptyText)}</div>`;
+  return items.map(u => {
+    const on = selLow.has(u.name.toLowerCase());
+    return `<button type="button" class="upick-chip${on ? " on" : ""}" role="${mode === "single" ? "radio" : "checkbox"}" aria-checked="${on}" data-upick="${esc(key)}" data-upick-mode="${mode}" data-u="${esc(u.name)}" ${disabled ? "disabled" : ""}>
+      ${accAv(u.name, " xs", u.avatar_v)}
+      <span class="upick-name">${esc(u.name)}</span>
+      ${u.person && u.person !== u.name ? `<span class="upick-sub">${esc(u.person)}</span>` : ""}
+      ${on ? `<span class="upick-ck" aria-hidden="true">✓</span>` : ""}
+    </button>`;
+  }).join("");
+}
+function renderUserPicker({key, mode = "multi", selected, exclude = "", query = "", disabled = false, emptyText = "没有匹配的成员"} = {}) {
+  const selArr = Array.isArray(selected) ? selected : (selected ? [selected] : []);
+  const cnt = selArr.length;
+  const barTools = mode === "multi"
+    ? `<span class="sm mut upick-cnt" data-upick-cnt="${esc(key)}">已选 ${cnt} 人</span>
+       <button type="button" class="btn mini-btn" data-upick-act="all" data-upick-key="${esc(key)}" ${disabled ? "disabled" : ""}>全选</button>
+       <button type="button" class="btn mini-btn" data-upick-act="clear" data-upick-key="${esc(key)}" ${disabled || !cnt ? "disabled" : ""}>清空</button>`
+    : `<span class="sm mut upick-cnt" data-upick-cnt="${esc(key)}">${selArr[0] ? `已选：${esc(selArr[0])}` : "未选择"}</span>`;
+  return `<div class="upick" data-upick-box="${esc(key)}" data-upick-mode="${mode}" data-upick-ex="${esc(exclude || "")}">
+    <div class="upick-bar">
+      <input class="ain upick-q" type="search" data-upick-q="${esc(key)}" value="${esc(query || "")}" placeholder="按账号或姓名筛选…" autocomplete="off" ${disabled ? "disabled" : ""}>
+      ${barTools}
+    </div>
+    <div class="upick-grid" role="${mode === "single" ? "radiogroup" : "group"}" aria-label="${mode === "single" ? "选择机主账号" : "选择成员"}">${userPickerChipsHtml({key, mode, selected: selArr, exclude, query, disabled, emptyText})}</div>
+  </div>`;
+}
+function userPickerSearch(el) {
+  if (!EXT) return;
+  const key = el.dataset.upickQ || "";
+  EXT.pickQ[key] = el.value;
+  const box = el.closest?.(".upick");
+  const grid = box?.querySelector?.(".upick-grid");
+  if (!grid) return;
+  const f = EXT.form;
+  const dis = EXT.busy || EXT.loading;
+  if (key === "owner") {
+    grid.innerHTML = userPickerChipsHtml({key: "owner", mode: "single", selected: f.owner, query: el.value, disabled: dis});
+  } else if (key === "users") {
+    const ex = f.host_mode === "personal" ? (f.owner || ME?.name || "") : "";
+    grid.innerHTML = userPickerChipsHtml({key: "users", mode: "multi", selected: f.users, exclude: ex, query: el.value, disabled: dis});
+  }
+}
+function userPickerToggle(key, u, mode) {
+  if (!EXT || EXT.busy || EXT.loading) return;
+  const f = EXT.form;
+  EXT.revokeConfirm = null;
+  const low = String(u || "").toLowerCase();
+  if (key === "owner" && mode === "single") {
+    f.owner = u;
+    f.host_mode = "personal";
+    f.users = (f.users || []).filter(x => String(x).toLowerCase() !== low);
+    return render(false);
+  }
+  if (key === "users") {
+    const wasShared = extIsShared(f);
+    const cur = Array.isArray(f.users) ? [...f.users] : [];
+    const idx = cur.findIndex(x => String(x).toLowerCase() === low);
+    if (idx >= 0) cur.splice(idx, 1);
+    else cur.push(u);
+    f.users = cur;
+    if (ME?.admin && !wasShared && extIsShared(f) && f.allow_outside_root) f.allow_outside_root = false;
+    return render(false);
+  }
+}
+function userPickerAct(act, key) {
+  if (act === "reload") { extCandsNeed(true); return; }
+  if (!EXT || EXT.busy || EXT.loading) return;
+  const f = EXT.form;
+  EXT.revokeConfirm = null;
+  if (key === "users") {
+    if (act === "clear") {
+      f.users = [];
+      return render(false);
+    }
+    if (act === "all") {
+      const wasShared = extIsShared(f);
+      const ex = f.host_mode === "personal" ? (f.owner || ME?.name || "") : "";
+      const list = userPickerFiltered(extCandsList() || [], {exclude: ex, query: EXT.pickQ.users || "", selected: f.users});
+      const cur = Array.isArray(f.users) ? [...f.users] : [];
+      const seen = new Set(cur.map(x => String(x).toLowerCase()));
+      for (const item of list) {
+        const low = item.name.toLowerCase();
+        if (!seen.has(low)) { cur.push(item.name); seen.add(low); }
+      }
+      f.users = cur;
+      if (ME?.admin && !wasShared && extIsShared(f) && f.allow_outside_root) f.allow_outside_root = false;
+      return render(false);
+    }
+  }
+}
+
+let EXT = null;   // {id, mode, isNew, origNew, visit, loading, busy, testing, form, origShared, userActivity, revokeConfirm, pickQ, key, agentTok, agentInfo, agentGuide, agentRT, test, msg, err, forceDel, advOpen}
 function extLeave() { if (POP?.k === "ext-del") popClose(); EXT = null; }
+function extSharedFromHost(h) {
+  const raw = Array.isArray(h?.users) ? h.users.map(x => String(x).trim()).filter(Boolean) : [];
+  const ownerLow = String(h?.owner || "").trim().toLowerCase();
+  const out = [], seen = new Set();
+  for (const u of raw) {
+    const low = u.toLowerCase();
+    if (ownerLow && low === ownerLow) continue;
+    if (!seen.has(low)) { out.push(u); seen.add(low); }
+  }
+  return out;
+}
 function extDefaultForm(h = null) {
+  const isAdm = !!ME?.admin;
+  const owner = h ? (h.owner || "") : (isAdm ? "" : (ME?.name || ""));
+  const host_mode = owner ? "personal" : "public";
   return {
     id: h?.id || "", label: h?.label || "", transport: h?.transport || "ssh",
     ssh: h?.ssh || "", port: h?.port != null ? String(h.port) : "22",
-    platform_kind: h?.platform_kind || "other", ssh_key: h?.ssh_key_mode || (ME?.admin && h && !h.ssh ? "system" : "managed"),
-    owner: h?.owner || "", users: Array.isArray(h?.users) ? h.users.join(", ") : "",
+    platform_kind: h?.platform_kind || "other", ssh_key: h?.ssh_key_mode || (isAdm && h && !h.ssh ? "system" : "managed"),
+    host_mode, owner, users: extSharedFromHost(h),
     lease_until: h?.lease_until || "", data_root: h?.data_root || "~/.local/share/labmon/work",
     python: h?.python || "python3",
     disk_warn_gb: h?.disk_warn_gb != null ? String(h.disk_warn_gb) : "20",
@@ -999,6 +1168,9 @@ async function extLoad(id) {
     const h = (j.hosts || []).find(x => x.id === id);
     if (!h) { st.err = `找不到外部主机 ${id}（或无权访问）`; st.loading = false; return render(false); }
     st.form = extDefaultForm(h);
+    st.origShared = [...st.form.users];
+    st.userActivity = h.user_activity || {};
+    st.revokeConfirm = null;
     st.fp = h.ssh_key_fp || null;
     st.agentRT = h.agent || null;
     if (h.transport === "agent") {
@@ -1019,29 +1191,84 @@ async function extLoad(id) {
   if (EXT === st && st.visit === visit) { st.loading = false; render(false); }
 }
 function extIsShared(f) {
-  const owner = (f?.owner || "").trim().toLowerCase();
-  if (!owner) return true;
-  const users = (f?.users || "").split(/[,，]/).map(x => x.trim().toLowerCase()).filter(Boolean);
-  return users.some(u => u !== owner);
+  if (f?.host_mode === "public" || !(f?.owner || "").trim()) return true;
+  const owner = (f.owner || "").trim().toLowerCase();
+  return (f.users || []).some(u => String(u).trim().toLowerCase() !== owner);
+}
+function extSegAct(k, val) {
+  if (!EXT || EXT.busy || EXT.loading) return;
+  const f = EXT.form;
+  EXT.revokeConfirm = null;
+  if (k === "host_mode" && ME?.admin) {
+    const wasPublic = f.host_mode === "public";
+    f.host_mode = val === "personal" ? "personal" : "public";
+    if (f.host_mode === "public") {
+      f.owner = "";
+      if (!wasPublic && f.allow_outside_root) f.allow_outside_root = false;
+    } else {
+      f.owner = f.owner || ME.name || "";
+      const oLow = f.owner.toLowerCase();
+      f.users = (f.users || []).filter(u => String(u).toLowerCase() !== oLow);
+    }
+    return render(false);
+  }
+  f[k] = val;
+  render(false);
+}
+function extRevokedInfo(st) {
+  if (!st || st.isNew) return {revoked: [], running: 0, queued: 0, queues: 0, byUser: []};
+  const f = st.form;
+  const curSet = new Set((f.users || []).map(u => String(u).toLowerCase()));
+  const newOwnerLow = f.host_mode === "personal" ? String(f.owner || ME?.name || "").trim().toLowerCase() : "";
+  const revoked = (st.origShared || []).filter(u => {
+    const low = String(u).toLowerCase();
+    return low && low !== newOwnerLow && !curSet.has(low);
+  });
+  const actMap = st.userActivity || {};
+  let running = 0, queued = 0, queues = 0;
+  const byUser = [];
+  for (const u of revoked) {
+    const k = _ciKey(actMap, u);
+    const a = k ? actMap[k] : null;
+    const r = Number(a?.running) || 0, q = Number(a?.queued) || 0, qs = Number(a?.queues) || 0;
+    running += r; queued += q; queues += qs;
+    if (r || q || qs) byUser.push({name: u, running: r, queued: q, queues: qs});
+  }
+  return {revoked, running, queued, queues, byUser};
 }
 function extInput(el, ev) {
   if (!EXT) return;
   const k = el.dataset.extf;
   if (k === "forceDel") { EXT.forceDel = !!el.checked; return render(false); }
-  const wasShared = extIsShared(EXT.form);
-  EXT.form[k] = el.type === "checkbox" ? !!el.checked : el.value;
-  // 管理员把单人私有主机切换为公共多人共享时，自动复位继承来的 allow_outside_root，避免无意沿用开启态
-  if (ME?.admin && (k === "owner" || k === "users") && !wasShared && extIsShared(EXT.form) && EXT.form.allow_outside_root) {
-    EXT.form.allow_outside_root = false;
+  if (k === "forceStopRevoked") {
+    if (EXT.revokeConfirm) EXT.revokeConfirm.forceStop = !!el.checked;
+    return render(false);
   }
-  if (ev === "change" && (k === "ssh_key" || k === "platform_kind" || k === "transport" || k === "allow_shared_gpu" || k === "allow_outside_root" || k === "data_root" || k === "owner" || k === "users")) render(false);
+  EXT.form[k] = el.type === "checkbox" ? !!el.checked : el.value;
+  if (ev === "change" && (k === "ssh_key" || k === "platform_kind" || k === "transport" || k === "allow_shared_gpu" || k === "allow_outside_root" || k === "data_root")) render(false);
 }
 async function extAct(act, d = {}) {
   if (!EXT || EXT.busy) return;
   const st = EXT, visit = st.visit, f = st.form;
   if (act === "delask") { popToggle("ext-del", st.id); st.err = null; return render(false); }
-  if (act === "save") {
+  if (act === "save-cancel") { st.revokeConfirm = null; return render(false); }
+  if (act === "save" || act === "save-confirm") {
+    const confirmed = act === "save-confirm";
+    if (!confirmed && !st.isNew) {
+      const rev = extRevokedInfo(st);
+      if (rev.revoked.length && (rev.running > 0 || rev.queued > 0 || rev.queues > 0)) {
+        st.revokeConfirm = {...rev, forceStop: false};
+        st.err = null;
+        return render(false);
+      }
+    }
     const isAg = f.transport === "agent";
+    const ownerVal = ME?.admin ? (f.host_mode === "personal" ? (f.owner || ME.name || "").trim() : "") : (ME?.name || "");
+    const usersVal = Array.isArray(f.users) ? f.users.filter(Boolean) : [];
+    if (ME?.admin && f.host_mode === "personal" && !ownerVal) {
+      st.err = "请先为个人私有主机选择一位机主账号";
+      return render(false);
+    }
     const body = {
       ...(st.isNew ? {id: (f.id || "").trim()} : {}),
       label: (f.label || "").trim() || (f.id || "").trim(),
@@ -1052,10 +1279,9 @@ async function extAct(act, d = {}) {
         ssh_key: ME?.admin ? (f.ssh_key || "managed") : "managed",
       }),
       platform_kind: f.platform_kind || (isAg ? "none" : "other"),
-      ...(ME?.admin ? {
-        owner: (f.owner || "").trim(),
-        ...((f.users || "").trim() ? {users: (f.users || "").trim()} : (isAg && !(f.owner || "").trim() ? {users: []} : {})),
-      } : {}),
+      ...(ME?.admin ? {owner: ownerVal} : {}),
+      users: usersVal,
+      ...(confirmed && st.revokeConfirm?.forceStop ? {force_stop_revoked: true} : {}),
       lease_until: (f.lease_until || "").trim() || null,
       data_root: (f.data_root || "").trim() || "~/.local/share/labmon/work",
       python: (f.python || "").trim() || "python3",
@@ -1074,12 +1300,16 @@ async function extAct(act, d = {}) {
     st.busy = true; st.err = st.msg = null; render(false);
     try {
       const url = st.isNew ? "api/hosts/external" : `api/hosts/external/${encodeURIComponent(st.id)}`;
-      const r = await sendJSON(st.isNew ? "POST" : "PUT", url, body);
+      const r = await sendJSON(st.isNew ? "POST" : "PATCH", url, body);
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (EXT !== st || st.visit !== visit) return;
       st.isNew = false; st.id = j.host?.id || st.id;
-      if (j.host) st.form = extDefaultForm({...j.host, ssh_key_mode: j.host.ssh_key});
+      st.revokeConfirm = null;
+      if (j.host) {
+        st.form = extDefaultForm({...j.host, ssh_key_mode: j.host.ssh_key});
+        st.origShared = [...st.form.users];
+      }
       if (j.pubkey) st.key = {pubkey: j.pubkey, fingerprint: j.fingerprint, auth_cmd: j.auth_cmd};
       if (j.agent_token) st.agentTok = j.agent_token;
       if (j.agent_token_info) st.agentInfo = j.agent_token_info;
@@ -1150,18 +1380,64 @@ async function extAct(act, d = {}) {
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); st.busy = false; render(false); } }
   }
 }
-function extHostDrawer(id) {
+function extRevokeConfirmBox(st, dis) {
+  const rc = st.revokeConfirm;
+  if (!rc) return "";
+  const names = rc.revoked.map(esc).join("、");
+  const details = rc.byUser.map(x => {
+    const bits = [x.running ? `${x.running} 个在跑任务` : "", x.queued ? `${x.queued} 个待跑任务` : "", !x.queued && x.queues ? `${x.queues} 条已登记队列` : ""].filter(Boolean);
+    return `${esc(x.name)}：${bits.join("、")}`;
+  }).join("；");
+  return `<div class="ext-rev-box" role="alertdialog" aria-label="确认撤回共享">
+    <b>确认撤回 ${names} 的共享授权？</b>
+    <div class="sm mut">将立即停止在该机为其放行新任务，并向受影响项目发送通知；当前在跑任务默认自然跑完。</div>
+    ${rc.running > 0 ? `<label class="sm pop-ck"><input type="checkbox" data-extf="forceStopRevoked" ${rc.forceStop ? "checked" : ""} ${dis}> 同时立即终止其在本机运行中的任务（共 ${rc.running} 个，经 worker 受控停止）</label>` : ""}
+    ${details ? `<div class="sm mut">当前本机占用明细：${details}</div>` : ""}
+    <div class="ext-rev-acts">
+      <button type="button" class="btn pri${rc.forceStop ? " dz" : ""}" data-ext="save-confirm" ${dis}>${rc.forceStop ? "确认撤回并终止在跑任务" : "确认撤回（温和收尾）"}</button>
+      <button type="button" class="btn" data-ext="save-cancel" ${dis}>取消</button>
+    </div>
+  </div>`;
+}
+function extHostDrawer(id, mode = "") {
   const isNew = !id;
   if (!EXT || (isNew ? !EXT.isNew && EXT.origNew !== true : EXT.id !== id)) {
     const snapH = !isNew ? (D.hosts || []).find(x => x.id === id) : null;
-    EXT = {id, isNew, origNew: isNew, visit: Date.now(), loading: false, busy: false, testing: false,
-      form: extDefaultForm(snapH), key: null, agentTok: null, agentInfo: null, agentGuide: null, agentRT: null,
+    const initForm = extDefaultForm(snapH);
+    EXT = {id, mode: mode || "", isNew, origNew: isNew, visit: Date.now(), loading: false, busy: false, testing: false,
+      form: initForm, origShared: [...initForm.users], userActivity: snapH?.user_activity || {}, revokeConfirm: null,
+      pickQ: {owner: "", users: ""},
+      key: null, agentTok: null, agentInfo: null, agentGuide: null, agentRT: null,
       test: null, msg: null, err: null, forceDel: false, advOpen: false};
     if (!isNew && LIVE) extLoad(id);
+  } else if (EXT.mode !== (mode || "")) {
+    EXT.mode = mode || "";
   }
+  if (LIVE && ME) extCandsNeed();
   const st = EXT, f = st.form, isAg = f.transport === "agent", dis = st.busy || st.loading ? "disabled" : "";
+  const isShareMode = st.mode === "share" && !st.isNew;
   const can = LIVE && ME && (ME.admin ? canOps() : ME.write);
+  const isPersonal = !ME?.admin || f.host_mode === "personal";
+  const effOwner = isPersonal ? (f.owner || ME?.name || "") : "";
   const inp = (k, label, ph = "", extra = "", cls = "") => `<label${cls ? ` class="${cls}"` : ""}>${label}<input class="ain" data-extf="${k}" value="${esc(f[k] ?? "")}" placeholder="${esc(ph)}" autocomplete="off" ${extra} ${dis}></label>`;
+
+  // 归属与可视化成员选择区块（管理员公共/私有二选一 + 带头像芯片选人；普通用户直选共享成员）
+  const ownerSec = ME?.admin
+    ? `<div class="field ext-span"><span>主机归属</span><div class="seg form-seg" role="radiogroup" aria-label="主机归属">
+        <button type="button" role="radio" aria-checked="${!isPersonal}" class="${!isPersonal ? "on" : ""}" data-extseg="host_mode" data-val="public" ${dis}>实验室公共固定机</button>
+        <button type="button" role="radio" aria-checked="${isPersonal}" class="${isPersonal ? "on" : ""}" data-extseg="host_mode" data-val="personal" ${dis}>个人私有主机</button>
+      </div><div class="sm mut">${!isPersonal ? "归属实验室公共固定机（由管理员统一管理），可在下方勾选授权使用成员" : "归属指定机主本人管理（支持再共享给其他成员，有空资源时机主项目非抢占优先）"}</div></div>
+      ${isPersonal ? `<div class="field ext-span"><span>选择机主</span>${renderUserPicker({key: "owner", mode: "single", selected: effOwner, query: st.pickQ.owner, disabled: !!dis, emptyText: "没有匹配的账号"})}</div>` : ""}`
+    : `<div class="sm mut ext-span">归属：<b>${esc(ME?.name || "本人")}</b>（个人主机，最多 3 台；可在下方选择共享给指定成员）</div>`;
+
+  const sharePickerTitle = isPersonal ? "共享给其他成员（可选）" : "授权使用成员（可选）";
+  const sharePickerHint = isPersonal
+    ? "留空为纯个人私有；被共享成员（含管理员）仅可用本人项目与目录围栏，无主机管理权；有空资源时机主项目非抢占优先。撤回共享默认温和收尾。"
+    : "勾选后对应成员可在工作台与命令行使用这台实验室公共固定机（留空则仅管理员可用或按人员页分配）。";
+  const sharePickerHtml = `<div class="field ext-span"><span>${sharePickerTitle}</span>
+      ${renderUserPicker({key: "users", mode: "multi", selected: f.users, exclude: isPersonal ? effOwner : "", query: st.pickQ.users, disabled: !!dis, emptyText: isPersonal ? "暂无其他可共享成员" : "没有匹配的成员"})}
+      <div class="sm mut">${sharePickerHint}</div></div>`;
+
   const agentCard = isAg ? (st.agentTok || st.agentInfo ? `<div class="secret" role="status">
       <div class="row wrap"><b>出站 HTTPS Agent 令牌（免入站 SSH）</b>
         <span class="sm mut">${st.agentRT?.online ? "当前在线" : st.agentInfo?.prefix ? `前缀 ${esc(st.agentInfo.prefix)}…` : "等待首次连接"}</span><span class="sp"></span>
@@ -1198,10 +1474,7 @@ function extHostDrawer(id) {
         <button type="button" role="radio" aria-checked="${f.platform_kind === "other"}" class="${f.platform_kind === "other" ? "on" : ""}" data-extseg="platform_kind" data-val="other" ${dis}>外租平台</button>
         <button type="button" role="radio" aria-checked="${f.platform_kind === "none"}" class="${f.platform_kind === "none" ? "on" : ""}" data-extseg="platform_kind" data-val="none" ${dis}>自有机器</button>
       </div><div class="sm mut">${f.platform_kind === "other" ? "只做租期提醒，不做平台操作" : "个人电脑（Mac/Windows/Linux）或实验室固定独立服务器"}</div></div>
-      ${f.platform_kind === "other" ? inp("lease_until", "租期到期（可选）", "2026-12-01 18:00") : ""}
-      ${ME?.admin ? inp("owner", "归属账号（留空为公共/管理员）", "如 alice", "", f.platform_kind === "other" ? "" : "ext-span")
-        : `<div class="sm mut ext-span">归属：<b>${esc(ME?.name || "本人")}</b>（私有，仅本人可见，最多 3 台）</div>`}
-      ${ME?.admin && isAg ? inp("users", "授权使用账号（公共固定机，逗号分隔）", "如 alice, bob（留空按归属或人员页分配）", "", "ext-span") : ""}
+      ${f.platform_kind === "other" ? inp("lease_until", "租期到期（可选）", "2026-12-01 18:00", "", "ext-span") : ""}
       ${isAg ? "" : `${inp("ssh", ME?.admin ? "SSH 地址（留空为看板本机）" : "SSH 地址（user@host）", "ubuntu@203.0.113.10")}
       ${inp("port", "SSH 端口", "22", 'type="number" min="1" max="65535"')}
       ${ME?.admin ? `<div class="field ext-span"><span>SSH 密钥</span><div class="seg form-seg" role="radiogroup" aria-label="SSH 密钥">
@@ -1209,6 +1482,8 @@ function extHostDrawer(id) {
         <button type="button" role="radio" aria-checked="${f.ssh_key === "system"}" class="${f.ssh_key === "system" ? "on" : ""}" data-extseg="ssh_key" data-val="system" ${dis}>宿主机默认</button>
       </div></div>` : ""}`}
     </div>${keyCard}`;
+  const shareSec = dSec(isPersonal ? "归属与共享成员" : "归属与授权成员", `<div class="aform ext-grid">${ownerSec}${sharePickerHtml}</div>`,
+    isShareMode ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(st.id))}">完整主机配置</button>` : "");
   const quotaSec = dSec("资源上限（防卡顿）", `<div class="sm mut" style="margin-bottom:8px">设置该主机允许 labmon 使用的资源上限，避免实验抢占个人电脑日常交互（修改后无需重启 worker 自动生效；macOS 默认保留 2 核，外部占卡默认暂停放行）。</div>
     <div class="aform ext-grid">
       ${inp("cpu_quota", "CPU 核数上限", "留空自动（Mac 留 2 核）", 'type="number" min="1"')}
@@ -1234,7 +1509,7 @@ function extHostDrawer(id) {
         ${inp("data_root", "工作目录", isAg ? "~/.local/share/labmon/work 或 D:/labmon-work" : "~/.local/share/labmon/work", "", "ext-span")}
         ${wslMntWarn}
         <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_outside_root" ${f.allow_outside_root ? "checked" : ""} ${dis}> 允许在工作目录外原地运行项目（<code>labmon queue new</code> 自动将状态与日志外置到工作目录 <code>runs/</code>，不污染 Git 仓库；仍禁止敏感系统目录） ${helpTip("ext_outside")}</label>
-        ${isSharedHost ? `<div class="sm mut ext-span">当前为公共多人共享主机，默认关闭且仅管理员可配；建议保持关闭，仅个人专用本机按需开启。</div>` : ""}
+        ${isSharedHost ? `<div class="sm mut ext-span">当前为多人共享/公共主机，非机主成员始终受目录围栏约束；原地直跑仅建议个人专用本机按需开启。</div>` : ""}
         ${inp("python", "远端 Python", isAg ? "python3 或 C:/Python311/python.exe" : "python3")}
         ${inp("disk_quota_gb", "工作区配额（GiB）", "留空不限", 'type="number" min="1"')}
         ${inp("disk_warn_gb", "磁盘预警线（GiB）", "20", 'type="number" min="0"')}
@@ -1249,15 +1524,19 @@ function extHostDrawer(id) {
       <label class="sm pop-ck"><input type="checkbox" data-extf="forceDel" ${st.forceDel ? "checked" : ""}> 强制删除（即使仍有排队或在跑任务）</label>${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}`,
     `<button class="btn pri dz" type="button" data-ext="delgo" ${dis}>确认删除</button>`, true) : "";
   const dangerSec = delPop ? `<section class="card dz"><div class="dz-r"><div><b>删除外部主机</b><div class="sm mut">${delHint}</div></div><span class="pop-l">${delPop}</span></div></section>` : "";
-  const saveTxt = st.busy ? "保存中…" : st.isNew ? (isAg ? "保存并生成 Agent 令牌" : "保存并生成公钥") : "保存修改";
+  const revBox = extRevokeConfirmBox(st, dis);
+  const saveTxt = st.busy ? "保存中…" : st.isNew ? (isAg ? "保存并生成 Agent 令牌" : "保存并生成公钥") : isShareMode ? "保存共享设置" : "保存修改";
   const foot = can ? `<footer class="dft"><div class="rn">
-      <button class="btn pri" type="button" data-ext="save" ${dis}>${saveTxt}</button>
-      ${!st.isNew ? `<button class="btn" type="button" data-ext="test" ${st.testing || st.busy ? "disabled" : ""}>${st.testing ? "测试中…" : "测试连通"}</button>` : ""}
+      <button class="btn pri" type="button" data-ext="save" ${dis || st.revokeConfirm ? "disabled" : ""}>${saveTxt}</button>
+      ${!st.isNew && !isShareMode ? `<button class="btn" type="button" data-ext="test" ${st.testing || st.busy ? "disabled" : ""}>${st.testing ? "测试中…" : "测试连通"}</button>` : ""}
       <button class="btn" type="button" data-dclose ${dis}>关闭</button></div></footer>` : `<footer class="dft">${opsNote()}</footer>`;
-  return dHead(`<span class="fav">${icon("server")}</span>`, st.isNew ? "添加外部主机" : `外部主机 · ${esc(st.id)}`,
-      isAg ? "独立工作盘 · 出站 HTTPS Agent · 免入站 SSH" : "独立工作盘 · 零私钥上传 · 绝不碰平台操作")
-    + `<div class="db">${st.loading ? `<div class="empty">正在读取配置…</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}
-      ${dSec("基本信息与连接", mainForm)}${quotaSec}<section class="card">${adv}</section>${dangerSec}</div>${foot}`;
+  const sections = isShareMode
+    ? `${revBox}${shareSec}`
+    : `${revBox}${shareSec}${dSec("基本信息与连接", mainForm)}${quotaSec}<section class="card">${adv}</section>${dangerSec}`;
+  return dHead(`<span class="fav">${icon(isShareMode ? "users" : "server")}</span>`,
+      st.isNew ? "添加外部主机" : isShareMode ? `共享主机 · ${esc(st.id)}` : `外部主机 · ${esc(st.id)}`,
+      isShareMode ? "个人主机共享 · 机主非抢占优先 · 目录围栏硬隔离" : (isAg ? "独立工作盘 · 出站 HTTPS Agent · 免入站 SSH" : "独立工作盘 · 零私钥上传 · 绝不碰平台操作"))
+    + `<div class="db">${st.loading ? `<div class="empty">正在读取配置…</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}${sections}</div>${foot}`;
 }
 function mePage(tab) {
   if (!LIVE || !ME) return `<div class="card"><div class="empty">账号要经看板服务（labmon serve）打开才看得到。</div></div>`;

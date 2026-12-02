@@ -573,6 +573,25 @@ def avatars_map(who: Ident | None = None) -> dict:
     return {"users": u_map, "people": p_map}
 
 
+def share_candidates() -> dict:
+    """只读返回所有已登记账号的精简脱敏列表（GET /api/hosts/external/candidates，唯一实现，#481）：
+    仅包含 {"name", "person", "avatar_v"} 并按账号名排序，供普通用户与管理员的统一可视化选人 UI 使用；
+    绝不暴露 role、public_ops、pw、setup、lock、sessions、tokens 等任何管理或敏感字段。"""
+    users = _read()["users"]
+    links = people_of(users)
+    items: list[dict] = []
+    for k, u in sorted(users.items(), key=lambda x: x[0].lower()):
+        person, err = links.get(k, (None, None))
+        ver = u.get("avatar_v")
+        av = str(ver) if (ver and u.get("avatar_ext") in AVATAR_MIME) else None
+        items.append({
+            "name": k,
+            "person": person if (person and not err) else None,
+            "avatar_v": av,
+        })
+    return {"candidates": items}
+
+
 # ---------- 每次请求：是谁、能不能做 ----------
 def cookie_of(headers) -> str | None:
     c = SimpleCookie()

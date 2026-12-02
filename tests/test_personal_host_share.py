@@ -273,6 +273,7 @@ class PersonalHostShareP1Test(unittest.TestCase):
 
                 # 外部机编辑/删除/测连通/换钥/换令牌：被共享管理员一律 403
                 self.assertEqual(call("PUT", "/api/hosts/external/bob-shared", {"label": "hack"})[0], 403)
+                self.assertEqual(call("PATCH", "/api/hosts/external/bob-shared", {"users": ["bob"]})[0], 403)
                 self.assertEqual(call("DELETE", "/api/hosts/external/bob-shared", {})[0], 403)
                 self.assertEqual(call("POST", "/api/hosts/external/bob-shared/test", {})[0], 403)
                 self.assertEqual(call("POST", "/api/hosts/external/bob-shared/key", {})[0], 403)
@@ -418,12 +419,13 @@ class PersonalHostShareP1Test(unittest.TestCase):
         PJ.put_config("p-legacy", 'id = "p-legacy"\n', owner=None)
 
         h_map = {h["id"]: h for h in CF.active_hosts()}
-        # 1. _host_allowed_projects 覆盖机主 + 全部被共享成员（含普通与管理员），绝不含未共享成员 carol
+        # 1. _host_allowed_projects 覆盖机主 + 全部被共享成员（含普通与管理员），绝不含未共享成员；公共固定独立机按管理员 + 授权 users 收紧白名单（users=["*"] 不限）
         self.assertEqual(OV._host_allowed_projects(h_map["bob-sh"]), {"p-bob", "p-alice", "p-boss", "p-legacy"})
         self.assertEqual(OV._host_allowed_projects(h_map["boss-priv"]), {"p-boss", "p-legacy"})
-        self.assertIsNone(OV._host_allowed_projects(h_map["pub-sa"]))
+        self.assertEqual(OV._host_allowed_projects(h_map["pub-sa"]), {"p-alice", "p-carol", "p-boss", "p-legacy"})
+        self.assertIsNone(OV._host_allowed_projects({**h_map["pub-sa"], "users": ["*"]}))
 
-        # 2. _to_worker 为所有个人独立机下发 sched.json allowed_projects，并过滤 eta.json
+        # 2. _to_worker 为个人独立机与受白名单约束的公共固定独立机下发 sched.json allowed_projects，并过滤 eta.json
         _, for_host = OV._to_worker(
             [
                 {"id": "p-bob", "running": [{"id": "j1", "eta_ts": T0 + 600}]},
@@ -441,8 +443,10 @@ class PersonalHostShareP1Test(unittest.TestCase):
         out_boss = for_host(h_map["boss-priv"])
         self.assertEqual(out_boss["sched.json"]["allowed_projects"], ["p-boss", "p-legacy"])
         out_pub = for_host(h_map["pub-sa"])
-        self.assertIn("allowed_projects", out_pub["sched.json"])
-        self.assertIsNone(out_pub["sched.json"]["allowed_projects"])
+        self.assertEqual(out_pub["sched.json"]["allowed_projects"], ["p-alice", "p-boss", "p-carol", "p-legacy"])
+        out_pub_star = for_host({**h_map["pub-sa"], "users": ["*"]})
+        self.assertIn("allowed_projects", out_pub_star["sched.json"])
+        self.assertIsNone(out_pub_star["sched.json"]["allowed_projects"])
 
         # 3. 启动环境变量 LABMON_RESTRICT_PROJECTS=1（SSH + Agent + labmon_agent 客户端三处一致）
         self.assertIn("LABMON_RESTRICT_PROJECTS=1", WCTL.worker_env(h_map["bob-sh"]))
@@ -684,10 +688,13 @@ class PersonalHostShareP1Test(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-        # 3. 个人独立机转公共固定独立机：_to_worker 显式下发 allowed_projects=None，旧带 LABMON_RESTRICT_PROJECTS=1 的 worker 免重启解限
-        h_pub = CF.host_defaults({"id": "conv-1", "ssh": "u@203.0.113.5", "standalone": True, "users": ["bob"]})
+        # 3. 个人独立机转公共固定独立机：配置具体 users=["bob"] 时下发精确白名单；配置 users=["*"] 时显式下发 allowed_projects=None，旧带 LABMON_RESTRICT_PROJECTS=1 的 worker 免重启解限
+        h_pub_lim = CF.host_defaults({"id": "conv-1", "ssh": "u@203.0.113.5", "standalone": True, "users": ["bob"]})
+        h_pub_all = CF.host_defaults({"id": "conv-2", "ssh": "u@203.0.113.6", "standalone": True, "users": ["*"]})
         _, for_host = OV._to_worker([], T0, {"weight": {}, "pause": {}, "focus": {}, "owner": {}})
-        sched_pub = for_host(h_pub)["sched.json"]
+        sched_pub_lim = for_host(h_pub_lim)["sched.json"]
+        self.assertEqual(sched_pub_lim["allowed_projects"], ["p-bob", "p-boss", "p-boss2", "p-legacy"])
+        sched_pub = for_host(h_pub_all)["sched.json"]
         self.assertIn("allowed_projects", sched_pub)
         self.assertIsNone(sched_pub["allowed_projects"])
         # 真实 Worker 对象（restrict_projects=True 模拟尚未重启的旧进程）消费该 sched.json 后解除限制返回 None
@@ -758,6 +765,473 @@ class PersonalHostShareP1Test(unittest.TestCase):
             self.assertEqual(rc_sym, 2)
             self.assertNotIn("bob_secret_job", buf_out2.getvalue())
             self.assertIn("受控用户目录", buf_err2.getvalue())
+
+
+class PersonalHostShareP2Test(unittest.TestCase):
+    """Issue #481 PR 2 端到端集成测试：候选人接口脱敏、PATCH/PUT 更新共享、温和收尾与可选强停、CLI --users/--stop-revoked、owner_projects 下发。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.state = self.base / "state"
+        self.hosts_path = self.base / "hosts.toml"
+        self.env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.state),
+            "LABMON_HOSTS": str(self.hosts_path),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        self.env.start()
+        from labmon import api as API, config as CF, exthost as EH, overview as OV, projects as PJ, records as RC, state as ST, users as U
+        self.API, self.CF, self.EH, self.OV, self.PJ, self.RC, self.ST, self.U = API, CF, EH, OV, PJ, RC, ST, U
+        self.OV._SENT.clear()
+        fixtures.add_account("boss", "admin", "init", t=T0)
+        fixtures.add_account("bob", "user", "boss", t=T0)
+        fixtures.add_account("alice", "user", "boss", t=T0)
+        fixtures.add_account("carol", "user", "boss", t=T0)
+
+    def tearDown(self):
+        self.OV._SENT.clear()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _ident(self, name: str, role: str):
+        scopes = frozenset({"read", "project", "admin", "deploy"}) if role == "admin" else frozenset({"read", "project"})
+        return self.U.Ident(name, role, scopes, "token", f"tok-{name}")
+
+    def _reg_proj(self, pid: str, owner: str | None):
+        self.PJ.put_config(pid, f'id = "{pid}"\ntitle = "{pid}"\n', {}, None, owner=owner, by="test")
+
+    def _write_hosts(self, text: str):
+        self.hosts_path.write_text(text)
+
+    def test_candidates_api_auth_and_redaction(self):
+        """GET /api/hosts/external/candidates：未登录 401；普通用户与管理员均可读，返回排序且零敏感字段。"""
+        self._write_hosts('[[hosts]]\nid = "bob-pc"\ntransport = "agent"\nstandalone = true\nowner = "bob"\nusers = ["bob"]\n')
+        tok_bob = self.U.token_add("bob", "测试", ["project"])[0]
+        tok_boss = self.U.token_add("boss", "测试", ["admin"])[0]
+        # 给 alice 设置自定义头像（验证 avatar_v 透传）
+        png_1x1 = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+            b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        self.U.set_avatar("alice", png_1x1)
+
+        from labmon import serve as SV
+        import threading
+        import urllib.error
+        import urllib.request
+        with mock.patch.object(SV.LS, "primary", return_value=True):
+            srv = SV.Server(("127.0.0.1", 0), [])
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                def get_json(path, tok=None):
+                    hdrs = {"Authorization": f"Bearer {tok}"} if tok else {}
+                    req = urllib.request.Request(base + path, headers=hdrs, method="GET")
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            return r.status, json.loads(r.read().decode())
+                    except urllib.error.HTTPError as e:
+                        return e.code, json.loads(e.read().decode())
+
+                # 未登录 401
+                code0, _ = get_json("/api/hosts/external/candidates")
+                self.assertEqual(code0, 401)
+                # 普通用户与管理员均可访问
+                for tok in (tok_bob, tok_boss):
+                    code, body = get_json("/api/hosts/external/candidates", tok=tok)
+                    self.assertEqual(code, 200)
+                    cands = body["candidates"]
+                    names = [c["name"] for c in cands]
+                    self.assertEqual(names, ["alice", "bob", "boss", "carol"])
+                    for c in cands:
+                        self.assertEqual(set(c.keys()), {"name", "person", "avatar_v"})
+                    alice_c = next(c for c in cands if c["name"] == "alice")
+                    self.assertTrue(alice_c["avatar_v"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_patch_share_revoke_graceful_and_force_stop(self):
+        """个人机共享修改 + 撤回温和收尾（records.tell + 清 sent 缓存）+ 勾选 force_stop_revoked 精准强停（绝不误伤机主与其他成员）。"""
+        self._write_hosts(
+            '[[hosts]]\nid = "bob-pc"\nlabel = "Bob个人机"\ntransport = "agent"\nstandalone = true\n'
+            'data_root = "/work"\nowner = "bob"\nusers = ["bob", "alice", "boss"]\n'
+        )
+        self._reg_proj("p-bob", "bob")
+        self._reg_proj("p-alice", "alice")
+        self._reg_proj("p-boss", "boss")
+        self._reg_proj("p-carol", "carol")
+
+        snap = {
+            "generated": T0,
+            "hosts": [{
+                "id": "bob-pc", "label": "Bob个人机", "standalone": True, "owner": "bob",
+                "host_kind": "owner_shared", "shared_count": 2, "worker_up": True, "error": None,
+                "status": {
+                    "running": [
+                        {"project": "p-bob", "name": "bob_train", "pid": 1001, "t0": T0 - 60, "root": "/work/projects/p-bob", "queue": "q.txt"},
+                        {"project": "p-alice", "name": "alice_secret_run", "pid": 2002, "t0": T0 - 50, "root": "/work/users/alice/projects/p-alice", "queue": "q.txt"},
+                        {"project": "p-boss", "name": "boss_run", "pid": 3003, "t0": T0 - 40, "root": "/work/users/boss/projects/p-boss", "queue": "q.txt"},
+                    ],
+                    "waiting": [
+                        {"project": "p-alice", "name": "alice_wait_1"},
+                    ],
+                    "queues": [
+                        {"project": "p-alice", "root": "/work/users/alice/projects/p-alice", "jobs": "q.txt"},
+                    ],
+                },
+            }],
+            "regs": [],
+        }
+        self.ST.save_json(self.ST.state_dir() / "snapshot.json", snap)
+
+        bob_id = self._ident("bob", "user")
+        boss_id = self._ident("boss", "admin")
+        alice_id = self._ident("alice", "user")
+
+        # 1. GET /api/hosts：仅机主 bob 收到纯数字 user_activity（零项目名/任务名），被共享者（alice 与 boss）均不可见 users/user_activity
+        h_bob = self.API.hosts(bob_id)["hosts"][0]
+        self.assertEqual(h_bob["user_activity"], {
+            "bob": {"running": 1, "queued": 0, "queues": 0},
+            "alice": {"running": 1, "queued": 1, "queues": 1},
+            "boss": {"running": 1, "queued": 0, "queues": 0},
+        })
+        self.assertNotIn("p-alice", json.dumps(h_bob))
+        self.assertNotIn("alice_secret_run", json.dumps(h_bob))
+        for other in (alice_id, boss_id):
+            ho = self.API.hosts(other)["hosts"][0]
+            self.assertNotIn("users", ho)
+            self.assertNotIn("user_activity", ho)
+
+        # 2. 不存在账号拒绝 400
+        with self.assertRaises(self.U.Denied) as cm:
+            self.EH.edit_external("bob-pc", {"users": ["alice", "ghost-user"]}, bob_id)
+        self.assertEqual(cm.exception.code, 400)
+
+        # 3. 撤回 alice（温和收尾，默认 force_stop_revoked=False）：同步推 sched.json、发 records.tell、不调 kill_job、回执脱敏零泄露
+        self.OV._SENT[("bob-pc", "sched.json")] = "old-sig"
+        with mock.patch.object(self.OV, "push_host_sched", return_value=(True, "")) as mpush, \
+                mock.patch("labmon.queuectl.kill_job") as mkill:
+            res = self.EH.edit_external("bob-pc", {"users": ["BOB", "Boss"]}, bob_id, snap=snap)
+            mpush.assert_called_once()
+            mkill.assert_not_called()
+        self.assertNotIn(("bob-pc", "sched.json"), self.OV._SENT, "撤回共享必须清 _SENT 缓存以立即下发新 sched.json")
+        # 机主自身自动去重保留在首位，大小写规范化为账号库大小写
+        self.assertEqual(res["host"]["users"], ["bob", "boss"])
+        self.assertEqual(res["host"]["host_kind"], "owner_shared")
+        self.assertEqual(res["host"]["shared_count"], 1)
+        rev = res["revoked_summary"]
+        self.assertEqual(rev["revoked"], ["alice"])
+        self.assertEqual(rev["mode"], "graceful")
+        self.assertTrue(rev["sched_synced"])
+        self.assertEqual(rev["graceful_running_count"], 1)
+        self.assertEqual(rev["stopped_count"], 0)
+        self.assertNotIn("p-alice", json.dumps(res, ensure_ascii=False))
+        self.assertNotIn("alice_secret_run", json.dumps(res, ensure_ascii=False))
+        # records.tell 已写入给 p-alice，未误发给 p-bob / p-boss
+        told = self.RC.told()
+        self.assertTrue(any(x["projects"] == ["p-alice"] and "host_share" in x["key"] and "自然跑完" in x["msg"] for x in told))
+        self.assertFalse(any(x["projects"] == ["p-bob"] or x["projects"] == ["p-boss"] for x in told))
+
+        # 4. 重新共享给 alice 后，再次撤回 alice 并勾选 force_stop_revoked=True：先推 sched.json 再精准只停 p-alice 的在跑任务，绝不误伤 p-bob 与 p-boss！
+        self.EH.edit_external("bob-pc", {"users": ["alice", "boss"]}, bob_id, snap=snap)
+        events_order: list[str] = []
+        killed_calls: list[tuple] = []
+
+        def fake_push(h, **kw):
+            events_order.append("push_sched")
+            return True, ""
+
+        def fake_kill(who, project, host, job, **kw):
+            events_order.append(f"kill:{project}:{job}")
+            killed_calls.append((who, project, host, job, kw.get("actor_override")))
+            return {"ok": True}
+
+        with mock.patch.object(self.OV, "push_host_sched", side_effect=fake_push), \
+                mock.patch("labmon.queuectl.kill_job", side_effect=fake_kill):
+            res2 = self.EH.edit_external("bob-pc", {"users": ["boss"], "force_stop_revoked": True}, bob_id, snap=snap)
+        self.assertEqual(events_order, ["push_sched", "kill:p-alice:alice_secret_run"])
+        self.assertEqual(len(killed_calls), 1)
+        self.assertEqual(killed_calls[0], (None, "p-alice", "bob-pc", "alice_secret_run", "bob"))
+        self.assertEqual(res2["revoked_summary"]["mode"], "force_stop")
+        self.assertTrue(res2["revoked_summary"]["sched_synced"])
+        self.assertEqual(res2["revoked_summary"]["stopped_count"], 1)
+        self.assertNotIn("alice_secret_run", json.dumps(res2, ensure_ascii=False))
+        told2 = self.RC.told()
+        self.assertTrue(any(x["projects"] == ["p-alice"] and "alice_secret_run" in x["msg"] and "受控终止" in x["msg"] for x in told2))
+
+        # 5. 清空共享（传空串 ""）：还原为 personal
+        with mock.patch.object(self.OV, "push_host_sched", return_value=(True, "")):
+            res3 = self.EH.edit_external("bob-pc", {"users": ""}, bob_id, snap=snap)
+        self.assertEqual(res3["host"]["users"], ["bob"])
+        self.assertEqual(res3["host"]["host_kind"], "personal")
+        self.assertEqual(res3["host"]["shared_count"], 0)
+
+    def test_owner_projects_in_to_worker_and_cli_host_edit_users(self):
+        """overview._to_worker 为个人共享机下发 owner_projects（取消共享/公共机显式清 None）+ CLI labmon host edit --users / --stop-revoked。"""
+        self._write_hosts(
+            '[[hosts]]\nid = "bob-pc"\nlabel = "Bob个人机"\ntransport = "agent"\nstandalone = true\n'
+            'owner = "bob"\nusers = ["bob", "alice"]\n\n'
+            '[[hosts]]\nid = "pub-fix"\nlabel = "实验室公共机"\ntransport = "agent"\nstandalone = true\n'
+            'users = ["alice"]\n'
+        )
+        self._reg_proj("p-bob", "bob")
+        self._reg_proj("p-bob-2", "bob")
+        self._reg_proj("p-alice", "alice")
+
+        # 1. 真实上游 overview._to_worker：个人共享机下发 owner_projects = ["p-bob", "p-bob-2"]，公共机显式下发 None
+        _, for_host = self.OV._to_worker([], T0, {"weight": {}, "pause": {}, "focus": {}, "owner": {}})
+        hs = {h["id"]: h for h in self.CF.active_hosts()}
+        sh_shared = for_host(hs["bob-pc"])["sched.json"]
+        self.assertEqual(sh_shared["owner_projects"], ["p-bob", "p-bob-2"])
+        self.assertEqual(sh_shared["allowed_projects"], ["p-alice", "p-bob", "p-bob-2"])
+        sh_pub = for_host(hs["pub-fix"])["sched.json"]
+        self.assertIn("owner_projects", sh_pub)
+        self.assertIsNone(sh_pub["owner_projects"])
+
+        # 2. HTTP PATCH + CLI `labmon host edit --users` 与 `--stop-revoked`
+        tok_bob = self.U.token_add("bob", "测试", ["project"])[0]
+        from labmon import __main__ as CLI, client as CL, serve as SV
+        import contextlib
+        import io
+        import threading
+        with mock.patch.object(SV.LS, "primary", return_value=True):
+            srv = SV.Server(("127.0.0.1", 0), [])
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                with mock.patch.object(CL, "servers", return_value=[{"url": url, "ctx": None}]), \
+                     mock.patch.object(CL, "token", return_value=tok_bob):
+                    # 用 CLI 清空共享（--users ""）并携带 --stop-revoked
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = CLI.cmd_host(["edit", "bob-pc", "--users", "", "--stop-revoked"])
+                    self.assertEqual(rc, 0, buf.getvalue())
+                    self.assertIn("已撤回共享：alice", buf.getvalue())
+                    self.assertIn("同时强停在跑任务", buf.getvalue())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 清空共享后，_to_worker 显式下发 owner_projects=None 清除残留，allowed_projects 仅剩机主项目
+        _, for_host2 = self.OV._to_worker([], T0, {"weight": {}, "pause": {}, "focus": {}, "owner": {}})
+        h_bob_priv = next(h for h in self.CF.active_hosts() if h["id"] == "bob-pc")
+        sh_priv = for_host2(h_bob_priv)["sched.json"]
+        self.assertIsNone(sh_priv["owner_projects"])
+        self.assertEqual(sh_priv["allowed_projects"], ["p-bob", "p-bob-2"])
+
+    def test_public_standalone_revoke_enforces_allowed_projects_in_worker(self):
+        """Codex 审查回归（P2）：公共固定独立机撤回成员时，sched.json 下发精确 allowed_projects 且同步落盘，worker 立即拦下被撤回者的待跑队列。"""
+        w_root = self.base / "w_pub"
+        wh = w_root / "home"
+        (wh / "hosts" / "pub-fix").mkdir(parents=True)
+        self._write_hosts(
+            f'[[hosts]]\nid = "pub-fix"\nlabel = "实验室公共机"\ntransport = "agent"\nstandalone = true\nshare = "private"\n'
+            f'worker_home = "{wh}"\ndata_root = "{self.base / "pub_data"}"\n'
+            f'users = ["alice", "carol", "boss"]\n'
+        )
+        self._reg_proj("p-alice", "alice")
+        self._reg_proj("p-carol", "carol")
+        self._reg_proj("p-boss", "boss")
+        self._reg_proj("p-unowned", None)
+
+        boss_id = self._ident("boss", "admin")
+        # 1. 撤回前：allowed_projects 含管理员项目、无主项目及 alice/carol
+        _, for_host0 = self.OV._to_worker([], T0, {"weight": {}, "pause": {}, "focus": {}, "owner": {}})
+        h0 = self.CF.active_hosts()[0]
+        self.assertEqual(
+            for_host0(h0)["sched.json"]["allowed_projects"],
+            ["p-alice", "p-boss", "p-carol", "p-unowned"],
+        )
+
+        # 2. 管理员移出 alice 与 boss：仅 alice 被计入 revoked（管理员始终对公共机有权），且经 Agent sync_put 同步写盘 sched.json 移除 p-alice
+        snap = {
+            "generated": T0,
+            "hosts": [{
+                "id": "pub-fix", "standalone": True, "worker_up": True, "error": None,
+                "status": {
+                    "running": [],
+                    "waiting": [{"project": "p-alice", "name": "a_wait"}],
+                    "queues": [{"project": "p-alice", "root": "/work/users/alice/projects/p-alice", "jobs": "q.txt"}],
+                },
+            }],
+            "regs": [],
+        }
+        from labmon import agent as AG, labmon_agent as LA
+        ag_pub = LA.LabmonAgent(
+            urls=["https://127.0.0.1:9"], host_id="pub-fix", token="lma_dummy",
+            worker_home=str(wh), data_root=str(self.base / "pub_data"),
+        )
+        with mock.patch.object(AG, "is_online", return_value=True), \
+                mock.patch.object(AG, "dispatch", side_effect=lambda hid, op, payload, **kw: ag_pub.execute_op(op, payload)):
+            res = self.EH.edit_external("pub-fix", {"users": ["carol"]}, boss_id, snap=snap)
+        rev = res["revoked_summary"]
+        self.assertEqual(rev["revoked"], ["alice"])
+        self.assertTrue(rev["sched_synced"])
+        sched_path = wh / "hosts" / "pub-fix" / "sched.json"
+        self.assertTrue(sched_path.is_file())
+        written = json.loads(sched_path.read_text())
+        self.assertEqual(written["allowed_projects"], ["p-boss", "p-carol", "p-unowned"])
+        self.assertNotIn("p-alice", written["allowed_projects"])
+
+        # 3. 真实 worker 读取刚落盘的 sched.json：allowed_projects 立刻排除 p-alice，允许 p-carol 与 p-boss
+        w_mod = fixtures.worker_module(w_root, LABMON_STANDALONE="1")
+        w = w_mod.Worker("pub-fix", standalone=True)
+        ap = w.allowed_projects()
+        self.assertEqual(ap, {"p-boss", "p-carol", "p-unowned"})
+        self.assertNotIn("p-alice", ap)
+
+        # 4. 公共固定机配 users = ["*"] 时不限项目（allowed_projects = None）
+        self._write_hosts(
+            f'[[hosts]]\nid = "pub-fix"\nlabel = "实验室公共机"\ntransport = "agent"\nstandalone = true\nshare = "private"\n'
+            f'worker_home = "{wh}"\nusers = ["*"]\n'
+        )
+        _, for_host_star = self.OV._to_worker([], T0, {"weight": {}, "pause": {}, "focus": {}, "owner": {}})
+        self.assertIsNone(for_host_star(self.CF.active_hosts()[0])["sched.json"]["allowed_projects"])
+
+    def test_force_stop_revoked_pushes_sched_before_kill_and_skips_when_unreachable(self):
+        """Codex 审查回归（P1）：强停前必先同步写盘新 sched.json，确保强停 j1 释放槽位后 worker 绝不放行被撤回者的后续任务 j2；不可达时跳过强停。"""
+        w_root = self.base / "w_pers"
+        wh = w_root / "home"
+        hdir = wh / "hosts" / "bob-pc"
+        qdir = hdir / "queues"
+        qdir.mkdir(parents=True)
+        # 预写旧 sched.json（仍允许 p-alice）
+        (hdir / "sched.json").write_text(json.dumps({
+            "allowed_projects": ["p-alice", "p-bob"],
+            "owner_projects": ["p-bob"],
+            "standalone": True,
+        }))
+        # 为 p-alice 登记含 j1 + j2 的本地清单，模拟 j1 在跑、j2 待跑
+        proj_dir = self.base / "data" / "users" / "alice" / "projects" / "p-alice"
+        st_dir = proj_dir / "state"
+        st_dir.mkdir(parents=True)
+        (proj_dir / "q.txt").write_text("j1 | echo 1\nj2 | echo 2\n")
+        (proj_dir / "q.env").write_text(f"QUEUE_STATE={st_dir}\nQUEUE_LOGS={proj_dir / 'logs'}\n")
+        (qdir / "q1.json").write_text(json.dumps({
+            "root": str(proj_dir), "jobs": "q.txt", "project": "p-alice", "stop": "boundary",
+        }))
+
+        self._write_hosts(
+            f'[[hosts]]\nid = "bob-pc"\nlabel = "Bob个人机"\ntransport = "agent"\nstandalone = true\nshare = "private"\n'
+            f'worker_home = "{wh}"\ndata_root = "{self.base / "data"}"\n'
+            f'owner = "bob"\nusers = ["bob", "alice"]\n'
+        )
+        self._reg_proj("p-bob", "bob")
+        self._reg_proj("p-alice", "alice")
+        bob_id = self._ident("bob", "user")
+
+        snap = {
+            "generated": T0,
+            "hosts": [{
+                "id": "bob-pc", "standalone": True, "owner": "bob",
+                "host_kind": "owner_shared", "shared_count": 1, "worker_up": True, "error": None,
+                "status": {
+                    "running": [
+                        {"project": "p-alice", "name": "j1", "pid": 43210, "t0": T0 - 30, "root": str(proj_dir), "queue": "q.txt"},
+                    ],
+                    "waiting": [{"project": "p-alice", "name": "j2"}],
+                    "queues": [{"project": "p-alice", "root": str(proj_dir), "jobs": "q.txt"}],
+                },
+            }],
+            "regs": [],
+        }
+
+        # 场景 A：可达 Agent 主机，真实经 sync_put 落盘 sched.json 后再发 kill_job，验证 worker 强停 j1 后 settle()+requests() 绝不放行 j2
+        observed_sched_at_kill: list[dict] = []
+        from labmon import agent as AG, labmon_agent as LA
+        ag_bob = LA.LabmonAgent(
+            urls=["https://127.0.0.1:9"], host_id="bob-pc", token="lma_dummy",
+            worker_home=str(wh), data_root=str(self.base / "data"),
+        )
+
+        def check_kill_order(who, project, host, job, **kw):
+            # 此时磁盘上的 sched.json 必须已经更新完毕（不含 p-alice）
+            cur_sched = json.loads((hdir / "sched.json").read_text())
+            observed_sched_at_kill.append(cur_sched)
+            return {"ok": True}
+
+        with mock.patch.object(AG, "is_online", return_value=True), \
+                mock.patch.object(AG, "dispatch", side_effect=lambda hid, op, payload, **kw: ag_bob.execute_op(op, payload)), \
+                mock.patch("labmon.queuectl.kill_job", side_effect=check_kill_order):
+            res = self.EH.edit_external("bob-pc", {"users": ["bob"], "force_stop_revoked": True}, bob_id, snap=snap)
+
+        self.assertTrue(res["revoked_summary"]["sched_synced"])
+        self.assertEqual(res["revoked_summary"]["stopped_count"], 1)
+        self.assertEqual(len(observed_sched_at_kill), 1)
+        self.assertEqual(observed_sched_at_kill[0]["allowed_projects"], ["p-bob"])
+        self.assertNotIn("p-alice", observed_sched_at_kill[0]["allowed_projects"])
+
+        # 模拟 j1 已被杀（写 .failed），worker 读取最新 sched.json 并执行 registry() + settle() + requests()：p-alice 队列已被硬隔离过滤，j2 绝不会放行
+        (st_dir / "j1.failed").write_text("人工终止\n")
+        w_mod = fixtures.worker_module(w_root, LABMON_STANDALONE="1", LABMON_RESTRICT_PROJECTS="1")
+        w = w_mod.Worker("bob-pc", standalone=True)
+        self.assertEqual(w.allowed_projects(), {"p-bob"})
+        queues = w.registry()
+        w.settle(queues)
+        waiting, reqs = w.requests(queues, False)
+        self.assertEqual(queues, [], "强停 j1 后，被撤回者 p-alice 的队列必须被新 allowed_projects 硬隔离过滤")
+        self.assertEqual(reqs, [], "强停 j1 后，被撤回者 p-alice 的后续任务 j2 绝不能进入放行队列")
+
+        # 场景 B：主机不可达（push_host_sched 失败）时，force_stop_revoked=True 必须跳过 kill_job，避免误放后续任务
+        self.EH.edit_external("bob-pc", {"users": ["bob", "alice"]}, bob_id, snap=snap)
+        with mock.patch.object(self.OV, "push_host_sched", return_value=(False, "Agent 主机 bob-pc 当前离线")), \
+                mock.patch("labmon.queuectl.kill_job") as mkill:
+            res_off = self.EH.edit_external("bob-pc", {"users": ["bob"], "force_stop_revoked": True}, bob_id, snap=snap)
+            mkill.assert_not_called()
+        rev_off = res_off["revoked_summary"]
+        self.assertFalse(rev_off["sched_synced"])
+        self.assertEqual(rev_off["stopped_count"], 0)
+        self.assertEqual(rev_off["stop_failed_count"], 1)
+        self.assertIn("离线", rev_off.get("sched_error", ""))
+        self.assertIn("未能终止", res_off["msg"])
+
+    def test_agent_push_put_now_and_op_sync_put(self):
+        """Agent 通道同步落盘（sync_put）：在线时立即原子写盘并更新 _put_sig，离线时保留持久 put 缓存并返回失败。"""
+        from labmon import agent as AG, labmon_agent as LA
+        self._write_hosts(
+            '[[hosts]]\nid = "ag-1"\nlabel = "Agent机"\ntransport = "agent"\nstandalone = true\n'
+            'owner = "bob"\nusers = ["bob"]\n'
+        )
+        h = self.CF.active_hosts()[0]
+        wh = self.base / "ag_wh"
+        wh.mkdir(parents=True)
+        # 1. Agent 侧 _op_sync_put 原子落盘 sched.json 并同步 _put_sig
+        ag_cli = LA.LabmonAgent(
+            urls=["https://127.0.0.1:9"], host_id="ag-1", token="lma_dummy",
+            worker_home=str(wh), data_root=str(self.base / "ag_data"),
+        )
+        r_op = ag_cli.execute_op("sync_put", {
+            "files": {"sched.json": {"allowed_projects": ["p-bob"], "owner_projects": None}},
+            "put_sig": "sig-123",
+        })
+        self.assertTrue(r_op["ok"])
+        sp = wh / "hosts" / "ag-1" / "sched.json"
+        self.assertTrue(sp.is_file())
+        self.assertEqual(json.loads(sp.read_text())["allowed_projects"], ["p-bob"])
+        self.assertEqual(ag_cli._put_sig, "sig-123")
+
+        # 2. 服务端 push_put_now：离线返回 (False, ...)，但已写入持久 put 文件
+        with mock.patch.object(AG, "is_online", return_value=False):
+            ok_off, err_off = AG.push_put_now(h, {"sched.json": {"allowed_projects": ["p-bob"]}})
+        self.assertFalse(ok_off)
+        self.assertIn("离线", err_off)
+        saved_put, _ = AG._load_put("ag-1")
+        self.assertEqual(saved_put["sched.json"]["allowed_projects"], ["p-bob"])
+
+        # 3. 服务端 push_put_now：在线时派发 sync_put 并返回 (True, "")
+        with mock.patch.object(AG, "is_online", return_value=True), \
+                mock.patch.object(AG, "dispatch", side_effect=lambda hid, op, payload, **kw: ag_cli.execute_op(op, payload)) as mdisp:
+            ok_on, err_on = AG.push_put_now(h, {"sched.json": {"allowed_projects": ["p-bob", "p-carol"]}})
+        self.assertTrue(ok_on, err_on)
+        mdisp.assert_called_once()
+        self.assertEqual(mdisp.call_args[0][1], "sync_put")
+        self.assertEqual(json.loads(sp.read_text())["allowed_projects"], ["p-bob", "p-carol"])
 
 
 if __name__ == "__main__":

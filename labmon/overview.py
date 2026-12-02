@@ -18,6 +18,7 @@ worker 推演时用它；用户级主机清单的 [sched]（config.sched）写�
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -43,7 +44,7 @@ from . import renew as R
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
@@ -451,20 +452,9 @@ def _expire(t: float) -> None:
             log(f"到期的暂停、优先没删掉（不影响生效）：{e}")
 
 
-def _host_allowed_projects(h: dict) -> set[str] | None:
-    """个人主机（个人独立主机或自动接入组员服务器，#224/#479/#481）允许下发历史/eta/sched 及放行的项目集合：
-    - 非个人主机（公共集群机、公共固定独立机、借用机）：返回 None（不限）；
-    - 自动接入组员服务器（member_auto）：仅限持有人本人名下项目；
-    - 个人独立主机（含已共享给他人/管理员的个人机）：取机主本人与 host_users(h) 全部授权账号名下项目并集
-      （普通账号含其名下项目；管理员账号含其名下与历史无主项目，绝不含未授权他人的私人项目）。"""
-    if not is_personal_host(h):
-        return None
-    owner = host_owner(h)
-    accts: set[str] = set()
-    if owner:
-        accts.add(owner)
-    if not h.get("member_auto"):
-        accts.update(host_users(h))
+def _projects_for_accounts(accts: set[str]) -> set[str]:
+    """解析给定账号集合名下全部已登记项目（唯一口径，#481）：
+    普通账号取其名下项目；管理员账号含其名下项目与历史无主项目，绝不含未授权他人的私人项目。"""
     if not accts:
         return set()
     want_names: set[str] = set()
@@ -478,15 +468,54 @@ def _host_allowed_projects(h: dict) -> set[str] | None:
         else:
             want_names.add(u)
     want_low = {x.lower() for x in want_names}
-    allowed: set[str] = set()
+    out: set[str] = set()
     for pid in registered():
         po = U.owner_of(pid)
         if po is None:
             if allow_unowned:
-                allowed.add(pid)
+                out.add(pid)
         elif po in want_names or po.lower() in want_low:
-            allowed.add(pid)
-    return allowed
+            out.add(pid)
+    return out
+
+
+def _host_allowed_projects(h: dict) -> set[str] | None:
+    """独立主机与自动接入组员服务器（#224/#479/#481）允许下发历史/eta/sched 及放行的项目集合：
+    - 个人主机（个人独立主机或自动接入组员服务器）：
+      - 自动接入组员服务器（member_auto）：仅限持有人本人名下项目；
+      - 个人独立主机（含已共享给他人/管理员的个人机）：取机主本人与 host_users(h) 全部授权账号名下项目并集
+        （普通账号含其名下项目；管理员账号含其名下与历史无主项目，绝不含未授权他人的私人项目）。
+    - 公共固定独立机（is_public_standalone）：
+      - 未启用账号库或 users 含 "*"：返回 None（不限）；
+      - 否则取全部管理员账号与 host_users(h) 授权账号名下项目并集，确保撤权后 worker 立即停放被撤回成员的待跑队列。
+    - 其他非独立公共主机（集群机、借用机）：返回 None（不限）。"""
+    if is_personal_host(h):
+        owner = host_owner(h)
+        accts: set[str] = set()
+        if owner:
+            accts.add(owner)
+        if not h.get("member_auto"):
+            accts.update(host_users(h))
+        return _projects_for_accounts(accts)
+    if is_public_standalone(h):
+        u = host_users(h)
+        if "*" in u or not U.any_user():
+            return None
+        accts = set(U.admins()) | {x for x in u if x}
+        return _projects_for_accounts(accts)
+    return None
+
+
+def _host_owner_projects(h: dict) -> list[str] | None:
+    """个人共享独立主机上享有非抢占优先权的机主本人项目列表（唯一口径，#481）：
+    - 仅对已共享给他人的个人独立主机（is_personal_host 且非 member_auto 且 host_shared_users 非空）返回机主本人名下项目排序列表；
+    - 其余主机（纯个人私有机、member_auto、公共机、借用机）返回 None（不下发或显式清除残留）。"""
+    if h.get("member_auto") or not is_personal_host(h) or not host_shared_users(h):
+        return None
+    owner = host_owner(h)
+    if not owner:
+        return None
+    return sorted(_projects_for_accounts({owner}))
 
 
 def load_board_hist_resets(now: float | None = None) -> list[dict]:
@@ -601,6 +630,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         sh = dict(sw)
         sh.pop("person_weight", None)
         sh.pop("pool", None)
+        sh.pop("owner_projects", None)
         standalone = is_standalone(h)
         member_auto = bool(h.get("member_auto"))
         if not standalone and not member_auto:
@@ -609,21 +639,24 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                 sh["pool"] = hp["id"]
                 if pw_by_pool.get(hp["id"]):
                     sh["person_weight"] = dict(pw_by_pool[hp["id"]])
-        is_pers = is_personal_host(h)
-        allowed = _host_allowed_projects(h) if is_pers else None
+        allowed = _host_allowed_projects(h)
         if allowed is not None:
-            # 个人独立主机 / 自动接入组员服务器：eta.json 与 sched.json 仅保留机主及授权成员获准项目，并随 sched.json 下发 allowed_projects 硬隔离
+            # 个人主机与受白名单约束的公共固定独立机：eta.json 与 sched.json 仅保留获准项目，并随 sched.json 下发 allowed_projects 硬隔离
             for k in ("weight", "pause", "focus", "owner"):
                 if isinstance(sh.get(k), dict):
                     sh[k] = {p: v for p, v in sh[k].items() if p in allowed}
             h_jobs = {k: v for k, v in jobs.items() if k.partition("|")[0] in allowed}
             h_prog = [k for k in by_prog if k.partition("|")[0] in allowed]
-            if is_pers:
-                sh["allowed_projects"] = sorted(allowed)
+            sh["allowed_projects"] = sorted(allowed)
         else:
             h_jobs, h_prog = jobs, by_prog
             if standalone or member_auto:
                 sh["allowed_projects"] = None
+        owner_projs = _host_owner_projects(h)
+        if owner_projs is not None:
+            sh["owner_projects"] = owner_projs
+        elif standalone:
+            sh["owner_projects"] = None
         if standalone:
             sh["standalone"] = True
         for k in ("disk_warn_gb", "disk_stop_gb", "disk_quota_gb"):
@@ -862,18 +895,9 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     return notices, wake + R.wakes(t) + _voided(hosts, t) + told(t), disk, fleet, cfg     # told：页面上的改动（搬、移除登记，恢复、暂停项目；#121）；R.wakes：续租完成恢复排任务（#319）
 
 
-def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | None:
-    """工作台的一轮采集：各台并行 fetch（本机不在内网：不连、不算连不上，页面沿用上一次采到的；顺带续服务租约）→ 按读回的租约定主备（lease.decide，#163），
-    不是主就停在这里、返回 None（不写快照）→ 到期的暂停、优先（_expire）→ 拆读回的几段（_host_entry）→ 补页面要的（_annotate）→ 判定与提醒（_notices）→ 快照与页面。
-    projects：看板里各项目的摘要（serve.Overview.proj_info：id、title、告警、车道、里程碑、计划项、cfg 等），用来把任务链到项目页、给车道起名，
-    除 running（运行中任务的进度，写 eta.json）外原样进快照的 projects，页面（项目「管理」抽屉等）读。"""
-    t = time.time()
-    projects = projects or []
-    sd = state_dir()
-    sd.mkdir(parents=True, exist_ok=True)
-    colors = load_json(sd / "colors.json", {})
+def _build_sched_ctx(projects: list[dict], t: float) -> tuple[dict, dict, dict, dict]:
+    """构造本轮调度设置上下文 (sw, pool_map, fcfg, people)，供 collect() 与 push_host_sched() 共用（唯一实现）。"""
     sw = sched(t)
-    # 按人的公平份额（#23）：各项目算在谁名下（含已归档的：它们的用量还在半衰期里），随 sched.json 发给 worker（owner：人员名的短哈希）
     try:
         fcfg = F.conf() or {}
     except Exception:  # noqa: BLE001  [fleet] 写错了：_notices 照样报这条错；认人按没有 [fleet] 降级（账号库的绑定照用），不挡整轮采集与调度设置的下发
@@ -885,6 +909,60 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
         pm_init = pools()
     except ConfigError:
         pm_init = {}
+    return sw, pm_init, fcfg, people
+
+
+def push_host_sched(h: dict, *, ssh_fn=None, timeout: int = 20) -> tuple[bool, str]:
+    """立即计算并将单台主机的最新 sched.json（含 allowed_projects / owner_projects）同步落盘到目标机（#481）：
+    确保撤回共享/授权并勾选强停时，worker 在处理 kills.json 之前已读到新白名单，绝不因释放槽位误放行被撤回者的后续排队任务。"""
+    t = time.time()
+    hid = str(h["id"])
+    sw, pm_init, fcfg, _ = _build_sched_ctx([], t)
+    old = snapshot()
+    _, put_for = _to_worker([], t, sw, old, pool_map=pm_init, fcfg=fcfg)
+    sh = put_for(h)["sched.json"]
+    if ssh_fn is None and is_agent(h):
+        ok, err = AG.push_put_now(h, {"sched.json": sh}, timeout=float(timeout))
+        if ok:
+            _SENT[(hid, "sched.json")] = _sig(sh)
+        return ok, err
+    payload = json.dumps(sh, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if ssh_fn is not None or h.get("ssh"):
+        d = shell_path(str(h["worker_home"]).rstrip("/") + "/hosts/" + hid)
+        remote = f"mkdir -p {d} && cat > {d}/sched.json.tmp && mv {d}/sched.json.tmp {d}/sched.json"
+        run = ssh_fn or ssh
+        try:
+            rc, out = run(h, remote, stdin=payload)
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)
+        if rc != 0:
+            err = (out or "").strip().splitlines()
+            return False, (err[-1] if err else f"同步 sched.json 失败（退出码 {rc}）")
+        _SENT[(hid, "sched.json")] = _sig(sh)
+        return True, ""
+    try:
+        wh = Path(os.path.expanduser(str(h["worker_home"])))
+        target = wh / "hosts" / hid / "sched.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(target, payload)
+        _SENT[(hid, "sched.json")] = _sig(sh)
+        return True, ""
+    except OSError as e:
+        return False, str(e)
+
+
+def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | None:
+    """工作台的一轮采集：各台并行 fetch（本机不在内网：不连、不算连不上，页面沿用上一次采到的；顺带续服务租约）→ 按读回的租约定主备（lease.decide，#163），
+    不是主就停在这里、返回 None（不写快照）→ 到期的暂停、优先（_expire）→ 拆读回的几段（_host_entry）→ 补页面要的（_annotate）→ 判定与提醒（_notices）→ 快照与页面。
+    projects：看板里各项目的摘要（serve.Overview.proj_info：id、title、告警、车道、里程碑、计划项、cfg 等），用来把任务链到项目页、给车道起名，
+    除 running（运行中任务的进度，写 eta.json）外原样进快照的 projects，页面（项目「管理」抽屉等）读。"""
+    t = time.time()
+    projects = projects or []
+    sd = state_dir()
+    sd.mkdir(parents=True, exist_ok=True)
+    colors = load_json(sd / "colors.json", {})
+    # 按人的公平份额（#23）：各项目算在谁名下（含已归档的：它们的用量还在半衰期里），随 sched.json 发给 worker（owner：人员名的短哈希）
+    sw, pm_init, fcfg, people = _build_sched_ctx(projects, t)
     old = snapshot()                                  # 上一轮的全局快照：不在内网时沿用各台的状态；挪法建议的滞回；独立机历史筛选登记项目
     prog, put = _to_worker(projects, t, sw, old, pool_map=pm_init, fcfg=fcfg)
     hcfg = {h["id"]: h for h in active_hosts()}

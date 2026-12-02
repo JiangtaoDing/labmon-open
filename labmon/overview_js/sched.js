@@ -1471,12 +1471,14 @@ function rankTip(x, ws) {
   const sp = y => D.sched?.projects?.find(p => p.id === y.project), sx = sp(x), sprev = prev && sp(prev), many = schedPeople();
   const mate = !!prev && (prev.project === x.project || (!!sx && !!sprev && pkOf(sprev) === pkOf(sx)));
   const ahead = !prev ? "没有排在它前面的"
+    : prev.pos.owner_prio && !P.owner_prio ? `前面的 ${pname(prev.project)} 属于本机机主，个人共享机有空资源时机主优先放行`
     : !mate && (prev.pos.puse ?? 0) < (P.puse ?? 0) - 1e-9
       ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期${prev.pos.pw || P.pw ? "按权重折算" : ""}用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`
                : `前面的 ${pname(prev.project)} 所属人员近期${P.pw ? "按权重折算" : ""}用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`)
     : prev.pos.focus && !P.focus ? `前面的 ${pname(prev.project)} 优先`
     : prev.project === x.project ? `前面的 ${prev.name} 是同一项目、先来的` : prev.pos.ratio < P.ratio ? `前面的 ${pname(prev.project)} 是 ${prev.pos.ratio}，更小` : `前面的 ${pname(prev.project)} 也是 ${prev.pos.ratio}，它先来`;
   return [`${hostShort(x.h)} 上在等的 ${same.length} 个里排第 ${P.n}`,
+    ...(P.owner_prio ? ["机主优先：个人共享机上有空资源时机主本人项目非抢占优先放行"] : []),
     ...(many && P.puse != null ? [P.pw && Math.abs(P.pw - 1) > 1e-9
       ? `先比人：${sx ? who(sx) : "所属人员"}名下用量 ÷ 人员权重（×${wtxt(P.pw)}）= ${g1(P.puse)} 卡·时，比别人小的先`
       : `先比人：${sx ? who(sx) : "所属人员"}名下几个项目的用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),

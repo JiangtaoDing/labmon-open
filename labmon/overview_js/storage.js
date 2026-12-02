@@ -351,13 +351,17 @@ function workDiskBlock(wd, h) {
     + (rows ? `<div class="scroll" style="margin-top:8px"><table class="dku wdt"><tr><th>工作目录</th><th class="r">大小</th><th class="r">24 小时</th><th class="r">最近修改</th></tr>${rows}</table></div>` : `<div class="empty" style="margin-top:6px">工作目录下还没有已统计的子目录。</div>`)
     + foot;
 }
+// 独立主机个人归属与管理权前端唯一判断（#481/#483，与后端 users.can_manage_host 严格对齐）：
+// 个人独立机严格仅机主本人有管理权（被共享管理员一律无管理权）；公共固定机仅管理员有管理权
+const isPersonalStandalone = h => !!(h?.standalone && (h.host_kind === "personal" || h.host_kind === "owner_shared" || !!h.owner));
 const isOwnStandalone = h => !!(h?.standalone && ME?.name && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase());
-const canEditExt = h => !!(h?.standalone && LIVE && ME && (ME.admin ? canOps() : ME.write && isOwnStandalone(h)));
-// 本人名下独立外部主机可自助启停 worker（#483，不限内网入口）；管理员仍受原内网 + deploy/admin 规则约束
+const isOtherPersonalStandalone = h => isPersonalStandalone(h) && !isOwnStandalone(h);
+const canEditExt = h => !!(h?.standalone && LIVE && ME && !isOtherPersonalStandalone(h) && (ME.admin ? canOps() : ME.write && isOwnStandalone(h)));
+// 本人名下独立外部主机可自助启停 worker（#483，不限内网入口）；管理员仍受原内网 + deploy/admin 规则约束且对他人个人机无权
 const canCtrlOwnExtWorker = h => !!(h && !h.ephemeral && isOwnStandalone(h) && LIVE && ME && !ME.admin && (ME.write || ME.account));
-// 主机页手动拉起 worker（POST /api/worker/start，#445、#483）：与后端双路径鉴权严格对齐
+// 主机页手动拉起 worker（POST /api/worker/start，#445、#483、#481）：与后端双路径鉴权严格对齐
 let WSTART_BUSY = null, WSTART_MSG = null, WSTART_ERR = null, WSTART_T = 0;
-const canStartWorker = h => !!(h && !h.ephemeral && !h.worker_up && LIVE && ME && (
+const canStartWorker = h => !!(h && !h.ephemeral && !h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (
   (ME.admin && ME.entry === "lan" && (ME.scopes?.includes("deploy") || ME.scopes?.includes("admin")))
   || canCtrlOwnExtWorker(h)
 ));
@@ -553,8 +557,11 @@ function hostStrip(h) {
   }
   const deps = h.status?.local?.jobs || [], bad = deps.filter(r => !r.heal), miss = missW(h);
   let s = "";
-  if (h.standalone) s += it("server", `${h.platform_kind === "other" ? "外平台独立主机" : "独立主机"} <span class="mut">不共享集群盘${h.owner ? ` · 归属 ${esc(h.owner)}` : ""}</span>`,
-    "不共享集群 worker_home：仅自用，不支持借用、算力池与跨主机搬登记");
+  if (h.standalone) {
+    const sk = standaloneKindInfo(h);
+    s += it("server", `${h.platform_kind === "other" ? "外平台独立主机" : "独立主机"}${standaloneBadge(h)} <span class="mut">不共享集群盘${h.owner ? ` · 机主 ${esc(h.owner)}` : ""}</span>`,
+      sk?.tip || "不共享集群 worker_home：不支持借用、算力池与跨主机搬登记");
+  }
   if (h.status?.disk_gate?.on) s += it("db", `<b style="color:var(--bad)">磁盘闸门已触发</b> <span class="mut">${esc(h.status.disk_gate.why || "已暂停放新任务")}</span>`);
   if (h.pool_id) s += it("zap", `共有算力池 <a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`,
     h.pool_exclusive ? "这台主机归属独占共有算力池，请经算力池统一提交任务" : "这台主机归属开放共有算力池，既可经算力池提交也可直投单台");
@@ -572,7 +579,8 @@ function hostStrip(h) {
     deps.map(r => `${r.project} ${r.job}：${r.files.length} 个文件 ${G(r.bytes)}，${healText([r])}`).join("\n") + "\n（明细在下方「记录 · 本地依赖」）");
   const lent = h.borrow && !h.borrow.swap && LIVE && srvById(h.id);     // 借来的组内服务器：改约定、还，以及在线时可直接续租
   const scm = h.platform && (!h.platform_kind || h.platform_kind === "scm");
-  const extBtn = canEditExt(h) ? `<button class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}管理外部机</button>` : "";
+  const extShareBtn = canEditExt(h) && isOwnStandalone(h) ? `<button class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>` : "";
+  const extBtn = canEditExt(h) ? `${extShareBtn}<button class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}管理外部机</button>` : "";
   const wStartBtn = workerStartBtn(h);
   const baseBtn = scm ? renewBtns(h) : lent ? borrowBtns(lent) + (canOps() && !lent.off && lent.state !== "down" ? goRenew(lent) : "") : extBtn;
   const b = baseBtn + wStartBtn, btn = b ? `<div class="rn">${b}</div>` : "";

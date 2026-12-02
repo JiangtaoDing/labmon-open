@@ -44,6 +44,7 @@ function parseDrw(h) {
       : {kind: "home"};
     return {drw: {k: "host", id}, fallback: fb};
   }
+  if ((d = h.match(/^#\/ext\/share\/([^/]+)$/))) return {drw: {k: "ext", id: dec(d[1]), mode: "share"}, fallback: {kind: "fleet", tab: "standalone"}};
   if ((d = h.match(/^#\/ext\/edit\/([^/]+)$/))) return {drw: {k: "ext", id: dec(d[1])}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/ext\/([^/]+)$/))) return {drw: {k: "ext", id: d[1] === "new" ? "" : dec(d[1])}, fallback: {kind: "home"}};
   if (h === "#/pool/new") return {drw: {k: "pool", id: ""}, fallback: {kind: "pool"}};
@@ -191,12 +192,42 @@ function thrTag(h, cls = "sm") {
   return `<span class="${cls}${th ? "" : " mut"}" style="${th ? `color:var(${th.alert ? "--bad" : "--warn"})` : ""}" ${tip(t)}>限流 ${g1(thr)}%</span>`;
 }        // 给用户的（总览红框与告警数）
 
-function standaloneBadge(h) {
-  if (!h?.standalone) return "";
+// 独立主机四态分类与徽章唯一实现（#481）：严格按后端 host_kind + shared_count + owner 口径，零旧猜分支
+function standaloneKindInfo(h) {
+  if (!h?.standalone) return null;
+  const kind = h.host_kind || (h.owner ? ((h.shared_count || 0) > 0 ? "owner_shared" : "personal") : "public");
+  const isOwner = !!(ME?.name && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase());
   const pk = h.platform_kind === "other" ? "外平台独立主机" : "自有独立主机";
-  const isAg = h.transport === "agent";
-  const tr = isAg ? " · 出站 Agent（免开入站 SSH）" : "";
-  return ` <span class="badge b-mute" ${tip(`${pk}${tr}：不共享集群盘，不可借用、不可入池、不支持跨机搬登记`)}>${isAg ? "Agent" : "独立"}</span>`;
+  const tr = h.transport === "agent" ? " · 出站 Agent（免开入站 SSH）" : "";
+  if (kind === "owner_shared") {
+    if (!ME || isOwner) {
+      const n = Math.max(1, Number(h.shared_count) || 0);
+      return {
+        kind, isOwner: true, label: `已共享 ${n} 人`, cls: "b-info",
+        tip: `${pk}${tr}：个人共享独立主机，已共享给 ${n} 位成员；有空资源时机主项目非抢占优先，不共享集群盘`,
+      };
+    }
+    return {
+      kind, isOwner: false, label: `共享自 ${h.owner || "机主"}`, cls: "b-warn",
+      tip: `${pk}${tr}：由机主 ${h.owner || "机主"} 共享的个人独立主机；仅可用本人项目与目录围栏，无主机管理权，有空资源时机主项目非抢占优先`,
+    };
+  }
+  if (kind === "personal") {
+    return {
+      kind, isOwner: !ME || isOwner, label: "个人私有", cls: "b-ok",
+      tip: `${pk}${tr}：个人私有独立主机，仅机主本人可用与管理；不共享集群盘`,
+    };
+  }
+  return {
+    kind: "public", isOwner: false, label: "实验室公共机", cls: "b-mute",
+    tip: `${pk}${tr}：实验室公共固定独立主机，由管理员统一管理；不共享集群盘`,
+  };
+}
+function standaloneBadge(h, {tr = false} = {}) {
+  const info = standaloneKindInfo(h);
+  if (!info) return "";
+  const ag = tr && h.transport === "agent" ? ` <span class="badge b-mute" ${tip("出站 Agent（免开入站 SSH）")}>Agent</span>` : "";
+  return ` <span class="badge ${info.cls}" ${tip(info.tip)}>${esc(info.label)}</span>${ag}`;
 }
 function workerBadge(h) {
   if (h.ephemeral) {
@@ -293,8 +324,8 @@ function avatarInfo(n, kind = "user") {
   return uk && D.avatars.users[uk] ? {acct: uk, v: D.avatars.users[uk]} : null;
 }
 const avatarUrl = (acct, v) => `api/avatar/${encodeURIComponent(acct)}?v=${encodeURIComponent(v)}`;
-function avatarInner(n, extra = "", kind = "user") {
-  const info = avatarInfo(n, kind), fb = pabbr(n);
+function avatarInner(n, extra = "", kind = "user", verHint = null) {
+  const info = avatarInfo(n, kind) || (LIVE && verHint && n ? {acct: n, v: verHint} : null), fb = pabbr(n);
   if (!info) return {has: false, html: `${esc(fb)}${extra}`};
   return {has: true, html: `<img class="av-img" src="${esc(avatarUrl(info.acct, info.v))}" alt="" loading="lazy" decoding="async" data-avfb="${esc(fb)}">${extra}`};
 }

@@ -842,7 +842,7 @@ class Handler(BaseHTTPRequestHandler):
             ok = "、".join(sorted(_host_text(x, self.server.dport) for x in self.server.hosts))
             self._json(403, {"error": f"不认这个 Host：{h or '（没带）'}；看板只认 {ok}（另认的写在主机清单 [server] 的 lan_hosts、public_hosts）"})
             return False
-        if self.command not in ("POST", "PUT", "DELETE"):
+        if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
             return True
         if self.headers.get_content_type() != "application/json":
             self._json(415, {"error": "写请求要带 Content-Type: application/json（防别的网站用表单跨站提交）"})
@@ -896,7 +896,7 @@ class Handler(BaseHTTPRequestHandler):
         if who.cookie:                                   # 会话续了期：重发 Cookie，浏览器里的过期时刻跟着往后挪
             self.cookies.append(self._cookie(who.cookie))
         # 备用的项目与主机权限可能落后于主看板，先让客户端切换入口。
-        needs_primary = (m in ("POST", "PUT", "DELETE") or (m == "GET" and CLI_READS.fullmatch(path)))
+        needs_primary = (m in ("POST", "PUT", "PATCH", "DELETE") or (m == "GET" and CLI_READS.fullmatch(path)))
         if needs_primary and self._standby(path):
             return False
         minimum = self.board.min_client_commit
@@ -1538,6 +1538,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, out)
         if path in ("/api/client/install.sh", "/api/client/ca.crt", "/api/client/wheel", "/api/client/ephemeral.py", "/api/client/agent.py"):
             return self._client(path.rsplit("/", 1)[-1])
+        if path == "/api/hosts/external/candidates":
+            return self._json(200, U.share_candidates())
         if path == "/api/hosts":
             qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             pid = (qs.get("project") or "").strip() or None
@@ -1771,6 +1773,40 @@ class Handler(BaseHTTPRequestHandler):
         scheme = "https" if (self.entry == "public" or self.server.secure) else "http"
         return f"{scheme}://{host}"
 
+    def _edit_external_req(self, path: str, who: U.Ident) -> bool:
+        """外部主机修改唯一入口（PUT / PATCH /api/hosts/external/<id> 共用，#481）。"""
+        em = EXT_HOST_PATH.fullmatch(path)
+        if not em:
+            return False
+        body = self._body()
+        if body is None:
+            return True
+        hid = unquote(em[1])
+        try:
+            out = EH.edit_external(hid, body, who, base_url=self._req_base_url())
+        except U.Denied as x:
+            self._json(x.code, {"error": x.msg})
+            return True
+        except ConfigError as x:
+            self._json(409, {"error": str(x)})
+            return True
+        self.board.overview.wake.set()
+        log(f"外部主机：{who.name} 修改了 {hid}")
+        self._json(200, out)
+        return True
+
+    def do_PATCH(self):
+        """局部修改外部主机配置与共享成员（PATCH /api/hosts/external/<id>）。"""
+        if not self._gate():
+            return
+        path = urlsplit(self.path).path
+        who = self._allow(path)
+        if who is False:
+            return
+        if self._edit_external_req(path, who):
+            return
+        return self._json(404, {"error": "没有这个接口"})
+
     def do_PUT(self):
         """推项目配置（PUT /api/project/<id>/config）与修改外部主机（PUT /api/hosts/external/<id>）。"""
         if not self._gate():
@@ -1779,21 +1815,8 @@ class Handler(BaseHTTPRequestHandler):
         who = self._allow(path)
         if who is False:
             return
-        em = EXT_HOST_PATH.fullmatch(path)
-        if em:
-            body = self._body()
-            if body is None:
-                return
-            hid = unquote(em[1])
-            try:
-                out = EH.edit_external(hid, body, who, base_url=self._req_base_url())
-            except U.Denied as x:
-                return self._json(x.code, {"error": x.msg})
-            except ConfigError as x:
-                return self._json(409, {"error": str(x)})
-            self.board.overview.wake.set()
-            log(f"外部主机：{who.name} 修改了 {hid}")
-            return self._json(200, out)
+        if self._edit_external_req(path, who):
+            return
         m = PROJECT_CONFIG_PATH.fullmatch(path)
         if not m:
             return self._json(404, {"error": "没有这个接口"})
@@ -3017,8 +3040,10 @@ ROUTES = [
     _R("GET", r"/api/agent/(poll|bundle)", AGENT),                     # 出站 HTTPS Agent 长轮询与 worker 代码包拉取（#402）
     _R("GET", r"/api/queue/(ls|log)", "read", own="queue"),            # 受控队列查询与受限任务日志读取（#304、#402）：普通用户仅看本人项目与可用主机/池
     _R("POST", r"/api/queue/(add|rm|move|par|new|kill)", "project", own="queue"),   # 受控队列增删挪行、调并行度、新建登记与终止任务（#304、#336、#340）：严格权限隔离、路径围栏与 flock 原子写
+    _R("GET", r"/api/hosts/external/candidates", "read"),              # 外部主机共享/授权候选账号只读脱敏列表（#481，普通用户与管理员共用）
     _R("POST", r"/api/hosts/external", "project", own="ext_host"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
     _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host"),
+    _R("PATCH", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host"),
     _R("POST", r"/api/override/(focus|unfocus)", "project", admin=True),   # 优先只给管理员（#16），带不带 --host 都一样

@@ -104,7 +104,9 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     scope = PJ.compute_scope(project, who=who, hosts=act_all, pool_map=pm) if project else None
     if scope is not None:
         act = [h for h in act if str(h.get("id")) in scope["hosts"]]
-    snap_hosts = {str(e["id"]): e for e in (snapshot() or {}).get("hosts") or [] if e.get("id")}
+    snap_raw = snapshot() or {}
+    snap_hosts = {str(e["id"]): e for e in snap_raw.get("hosts") or [] if e.get("id")}
+    from . import exthost as EH
     out = []
     for raw in user_hosts():
         if filter_other and is_other_private_host(raw, who):
@@ -150,6 +152,10 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         }
         if can_mgr:
             row["users"] = list(raw.get("users") or []) if isinstance(raw.get("users"), list) else []
+            if is_standalone(h):
+                act_map = EH.host_user_activity(hid, snap=snap_raw)
+                if act_map:
+                    row["user_activity"] = act_map
         if who is not None and who.role != "admin" and isinstance(row.get("borrow"), dict):
             row["borrow"] = {k: row["borrow"][k] for k in U.SELF_BORROW_KEYS if k in row["borrow"]} or None
         if tr == "agent":

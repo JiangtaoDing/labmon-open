@@ -2218,7 +2218,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
 
 def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
              requeue: bool = False, root: str | None = None,
-             snap: dict | None = None, ssh_fn=None) -> dict:
+             snap: dict | None = None, ssh_fn=None, actor_override: str | None = None) -> dict:
     """受控终止单个正在运行的任务（#340）：校验主租约、权限隔离、快照定位运行实例（支持共有池自动落机定位），
     向目标机 hosts/<host>/kills.json 写入控制请求，由 worker 按进程组优雅 SIGTERM → SIGKILL 终止并干净记账。"""
     try:
@@ -2328,7 +2328,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     if not target_home:
         raise QueueError(409, f"无法确定主机 {th} 的 worker_home，无法写入终止请求")
 
-    actor = who.name if who else "system"
+    actor = actor_override or (who.name if who else "system")
     now = time.time()
     req = {
         "id": uuid.uuid4().hex[:12],

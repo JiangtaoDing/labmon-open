@@ -67,7 +67,7 @@ class AdmitTest(UnitBase):
         # 排位带这人的用量；没写人员键的项目合起来算一份（旧看板、看板上没有的项目），全都没写时与按项目比一样（test_order）
         out = self.m.admit([self.rq("a1", "a", 100), self.rq("z1", "z", 1)], set(), pol, {"a": 1.0, "b": 1.0, "z": 0.5}, self.NOW, lambda r: ("放不下", False))
         self.assertEqual([(r["key"], pos["puse"]) for r, _, pos in out], [("z1", 0.5), ("a1", 2.0)])
-        self.assertEqual(self.m.fair_key(self.rq("z1", "z", 1), set(), pol, {"a": 1.0, "y": 0.25, "z": 0.5})[0], 0.75)
+        self.assertEqual(self.m.fair_key(self.rq("z1", "z", 1), set(), pol, {"a": 1.0, "y": 0.25, "z": 0.5})[1], 0.75)
 
     def test_fair_key_person_weights_and_simulate(self):
         """#455：fair_key 第一项按 person_use / pw 排序，真放行 admit 与推演 simulate 共用唯一实现，无 pw 时 100% 退化均分。"""
@@ -94,8 +94,8 @@ class AdmitTest(UnitBase):
         self.assertEqual((out[1][2]["puse"], "pw" in out[1][2]), (2.0, False))
         # 非法 pw（0 / 负 / NaN / bool）安全回退 1.0 不除零
         bad_pol = dict(pol, pw={"k_amy": 0, "k_bob": -2})
-        self.assertAlmostEqual(self.m.fair_key(self.rq("a1", "a", 100), set(), bad_pol, use)[0], 3.0)
-        self.assertAlmostEqual(self.m.fair_key(self.rq("c1", "c", 10), set(), bad_pol, use)[0], 2.0)
+        self.assertAlmostEqual(self.m.fair_key(self.rq("a1", "a", 100), set(), bad_pol, use)[1], 3.0)
+        self.assertAlmostEqual(self.m.fair_key(self.rq("c1", "c", 10), set(), bad_pol, use)[1], 2.0)
         # 推演 simulate 走同一份 fair_key + pol["pw"]：单卡只能先放一个，amy(3.0/2=1.5) 先于 bob(2.0/1=2.0)
         snap = {"cards": [{"i": 0, "uuid": "GPU-0", "total": 40000.0, "free": 40000.0, "keep": 0.0, "other": 0.0, "ka": False}],
                 "room": None, "margin": 8.0, "limit": None, "cpu_cap": None, "cpu_room": None,
@@ -108,6 +108,82 @@ class AdmitTest(UnitBase):
         sim_out, _ = self.m.simulate(self.NOW, snap, [mkq("qa", "a", "ja"), mkq("qc", "c", "jc")], set(), pol=pol, use=use)
         starts = {j["name"]: j["t0"] for j in sim_out}
         self.assertLess(starts["ja"], starts["jc"])
+
+    def test_fair_key_owner_priority_and_simulate(self):
+        """#481：个人共享机上机主非抢占优先——真放行 admit 与推演 simulate 共用唯一 fair_key，有空资源时机主优先，不抢占他人已在跑任务。"""
+        # 场景 1：机主项目 own_p 用量远高于被共享成员 guest_p（12.0 vs 0.1），有空资源时机主仍优先放行
+        pol = dict(self.m.POLICY, own={"own_p": "k_owner", "guest_p": "k_guest", "guest_p2": "k_guest2"},
+                   owner_projects=["own_p"])
+        use = {"own_p": 12.0, "guest_p": 0.1, "guest_p2": 0.5}
+        order = []
+        place = lambda r: order.append(r["key"]) and None
+        reqs = [self.rq("g1", "guest_p", 200), self.rq("g2", "guest_p2", 150), self.rq("o1", "own_p", 10)]
+        self.m.admit(reqs, {"guest_p"}, pol, use, self.NOW, place)
+        self.assertEqual(order, ["o1", "g1", "g2"])
+
+        # 排位 pos：机主项目附 owner_prio=True，被共享成员项目不附
+        out = self.m.admit(reqs, set(), pol, use, self.NOW, lambda r: ("显存不够", True))
+        self.assertEqual([r["key"] for r, _, _ in out], ["o1", "g1", "g2"])
+        self.assertTrue(out[0][2].get("owner_prio"))
+        self.assertNotIn("owner_prio", out[1][2])
+
+        # 场景 2：推演 simulate 走同一 fair_key —— 单卡上被共享成员任务正在跑（30 分钟后结束），
+        # 队列里同时有被共享成员下一项（先到且用量极低）与机主任务（后到且用量高）：
+        # 不抢占正在跑的他人任务，且在其结束时刻 t0=NOW+1800 第一时间优先放行机主任务，随后再放被共享成员下一项！
+        snap_busy = {
+            "cards": [{"i": 0, "uuid": "GPU-0", "total": 40000.0, "free": 40000.0, "keep": 0.0, "other": 0.0, "ka": False}],
+            "room": None, "margin": 8.0, "limit": None, "cpu_cap": None, "cpu_room": None,
+            "jobs": [{"key": "run_g", "lane": "run_g", "name": "guest_running", "project": "guest_p",
+                      "t0": self.NOW - 600, "t1": self.NOW + 1800, "gpus": ["GPU-0"], "vram": {"GPU-0": 30720.0},
+                      "ram": 1.0, "cpu": 1.0, "excl": None, "tag": None, "hold": False, "ngpu": 1, "use": {}, "cards": 1.0}],
+            "ext": [], "gp": [], "cpu": 0.0, "holds": {}, "tags": {}, "owner": set(),
+            "who": "对方", "kept": False, "cut": None, "brief": True,
+        }
+        mkq = lambda k, p, n, wait_s: {
+            "key": k, "lane": k, "kind": "queue", "project": p, "allowed": None, "par": 1, "since": self.NOW - wait_s,
+            "jobs": [{"key": k, "lane": k, "project": p, "name": n, "ngpu": 1, "vram": 30.0,
+                      "ram": 1.0, "cpus": 1, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值", "excl": None, "tag": None,
+                      "hold": False, "allowed": None, "dur": 20.0, "cut": 24.0, "cards": 1.0, "charge": 0.33, "since": self.NOW - wait_s}],
+        }
+        # 确保 pol 可被 forecast.py 的 json.dumps(pol, sort_keys=True) 序列化
+        json.dumps(pol, sort_keys=True)
+        sim_out, stuck = self.m.simulate(
+            self.NOW, snap_busy,
+            [mkq("qg", "guest_p", "guest_next", 600), mkq("qo", "own_p", "owner_job", 10)],
+            set(), pol=pol, use=use,
+        )
+        self.assertEqual(stuck, {})
+        by_name = {j["name"]: j for j in sim_out}
+        # 非抢占：机主任务必须等他人正在跑的任务在 NOW + 1800 结束后才开跑
+        self.assertEqual(by_name["owner_job"]["t0"], self.NOW + 1800)
+        # 机主优先：随后才放行被共享成员的排队任务（NOW + 1800 + 1200）
+        self.assertEqual(by_name["guest_next"]["t0"], self.NOW + 3000)
+
+        # 场景 3：清除 owner_projects 后立即恢复按人公平份额（guest_p 0.1 < own_p 12.0 → guest_next 先跑）
+        pol_off = dict(pol)
+        pol_off.pop("owner_projects")
+        sim_off, _ = self.m.simulate(
+            self.NOW, snap_busy,
+            [mkq("qg", "guest_p", "guest_next", 600), mkq("qo", "own_p", "owner_job", 10)],
+            set(), pol=pol_off, use=use,
+        )
+        by_name_off = {j["name"]: j for j in sim_off}
+        self.assertEqual(by_name_off["guest_next"]["t0"], self.NOW + 1800)
+        self.assertEqual(by_name_off["owner_job"]["t0"], self.NOW + 3000)
+
+        # 场景 4：Worker.policy() 解析 sched.json 的 owner_projects 并可 JSON 序列化，显式 null 时清除
+        w_stub = object.__new__(self.m.Worker)
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "sched.json"
+            w_stub.p = type("P", (), {"sched": str(sp)})()
+            w_stub._sched_standalone = True
+            sp.write_text(json.dumps({"owner_projects": ["p2", "p1", "p1"]}))
+            got = w_stub.policy()
+            self.assertEqual(got["owner_projects"], ["p1", "p2"])
+            json.dumps(got, sort_keys=True)
+            sp.write_text(json.dumps({"owner_projects": None}))
+            got2 = w_stub.policy()
+            self.assertNotIn("owner_projects", got2)
 
     def test_barrier_backfill_and_pos(self):
         cap, shadows = self.m.POLICY["cap"], []
@@ -198,14 +274,14 @@ class ShareTest(UnitBase):
         ka = self.m.fair_key({"project": "pa", "since": now - 10}, set(), pol, use)
         kb = self.m.fair_key({"project": "pb", "since": now - 10}, set(), pol, use)
         # 跨主机合计 pa 约 3.0 / 2 = 1.5 < pb 约 2.0 / 1 = 2.0 → amy 在本机优先放行
-        self.assertLess(ka[0], kb[0])
+        self.assertLess(ka[1], kb[1])
         # 清空 person_weight 后立即恢复按人均分（pb 2.0 < pa 3.0）
         Path(self.w.p.sched).write_text(json.dumps({"owner": {"pa": "pk_amy", "pb": "pk_bob"}}))
         pol_eq = self.w.policy()
         self.assertEqual(pol_eq["pw"], {})
         self.assertGreater(
-            self.m.fair_key({"project": "pa", "since": now - 10}, set(), pol_eq, use)[0],
-            self.m.fair_key({"project": "pb", "since": now - 10}, set(), pol_eq, use)[0],
+            self.m.fair_key({"project": "pa", "since": now - 10}, set(), pol_eq, use)[1],
+            self.m.fair_key({"project": "pb", "since": now - 10}, set(), pol_eq, use)[1],
         )
         self.assertEqual(len(self.w.peers(now + self.m.PEER_EVERY)), 2)
 

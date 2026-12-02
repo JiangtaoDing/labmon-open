@@ -166,9 +166,34 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                 (fdir / f"{s['id']}.json").write_text(json.dumps({"id": s["id"], "series": S._series(30, 61.0, 1)}, ensure_ascii=False))
         (out / "api").mkdir(exist_ok=True)
         (out / "api" / "me.json").write_text(json.dumps(me, ensure_ascii=False))
+        # 外部主机候选人列表与示例独立主机元数据（#481，供离线预览 #/fleet/standalone、#/ext/new、#/ext/share/<id> 零 404 渲染）
+        (out / "api" / "hosts" / "external").mkdir(parents=True, exist_ok=True)
+        (out / "api" / "hosts" / "external" / "candidates.json").write_text(
+            json.dumps(U.share_candidates(), ensure_ascii=False))
+        ext_demo = [
+            {"id": "pub-fixed", "label": "实验室公共 4090", "standalone": True, "transport": "agent",
+             "platform_kind": "none", "share": "private", "owner": "", "host_kind": "public", "shared_count": 2,
+             "users": ["amy", "bob"] if ident.role == "admin" else [],
+             "user_activity": {"amy": {"running": 1, "queued": 2, "queues": 1}} if ident.role == "admin" else None,
+             "data_root": "/data/labmon", "cpu_quota": 16, "mem_quota_gb": 64, "vram_quota_gb": 24},
+            {"id": "amy-mac", "label": "Amy 的 Mac Studio", "standalone": True, "transport": "agent",
+             "platform_kind": "none", "share": "private", "owner": "amy", "host_kind": "owner_shared", "shared_count": 1,
+             "users": ["amy", "bob"] if ident.name == "amy" else [],
+             "user_activity": {"bob": {"running": 1, "queued": 1, "queues": 1}} if ident.name == "amy" else None,
+             "data_root": "~/.local/share/labmon/work", "cpu_quota": 10, "mps_vram_gb": 48},
+            {"id": "boss-box", "label": "Boss 的私有机", "standalone": True, "transport": "ssh",
+             "ssh": "boss@192.0.2.88", "platform_kind": "none", "share": "private", "owner": "boss",
+             "host_kind": "personal", "shared_count": 0, "users": ["boss"] if ident.name == "boss" else [],
+             "data_root": "~/.local/share/labmon/work", "ssh_key_mode": "managed", "ssh_key_fp": "SHA256:demo"},
+        ]
+        if ident.name == "amy":
+            ext_demo = [x for x in ext_demo if x["id"] in ("pub-fixed", "amy-mac")]
+        elif ident.name == "carol":
+            ext_demo = []
+        (out / "api" / "hosts.json").write_text(json.dumps({"hosts": ext_demo, "pools": [], "missing": False}, ensure_ascii=False))
         av_dir = out / "api" / "avatar"
         av_dir.mkdir(exist_ok=True)
-        for av_name in ((snap.get("avatars") or {}).get("users") or {}):
+        for av_name in set(((snap.get("avatars") or {}).get("users") or {})) | {"boss", "amy", "bob", "carol"}:
             got = U.read_avatar(av_name, viewer=ident)
             if got:
                 (av_dir / f"{av_name}.png").write_bytes(got[0])
@@ -269,6 +294,8 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
 class Handler(SimpleHTTPRequestHandler):
     """静态目录，另把看板服务的几个无扩展名的路由对到文件上（/login、/api/me、/api/users）。"""
     ALIAS = {"/login": "/login.html", "/api/me": "/api/me.json", "/api/users": "/api/users.json",
+             "/api/hosts": "/api/hosts.json",
+             "/api/hosts/external/candidates": "/api/hosts/external/candidates.json",
              "/api/pools/options": "/api/pools/options.json", "/api/ephemeral/usage": "/api/ephemeral/usage.json"}
     prefix = ""                                     # --prefix：上面几条也挂在前缀下
 

@@ -1055,21 +1055,24 @@ module.exports = function register(ctx) {
     const S = JSON.parse(JSON.stringify(OV));
     const baseH = JSON.parse(JSON.stringify(OV.hosts[0]));
     const ownExt = {...baseH, id: "mac-alice", label: "Alice 的 Mac", standalone: true, transport: "agent", platform_kind: "none",
-      owner: "alice", worker_up: true, lease_end: null, cpu_quota: 6, mem_quota_gb: 24, mps_vram_gb: 16, allow_shared_gpu: false,
+      owner: "alice", host_kind: "personal", shared_count: 0, worker_up: true, lease_end: null, cpu_quota: 6, mem_quota_gb: 24, mps_vram_gb: 16, allow_shared_gpu: false,
       work_disk: {root: "/Users/alice/work", total: 500 * 2 ** 30, free: 180 * 2 ** 30, work_b: 20 * 2 ** 30, warn_gb: 20, stop_gb: 10}};
+    const adminExt = {...baseH, id: "mac-admin", label: "管理员 Mac", standalone: true, transport: "agent", platform_kind: "none",
+      owner: ADMIN_ME.name, host_kind: "personal", shared_count: 0, worker_up: true, lease_end: null, cpu_quota: 6, mem_quota_gb: 24, mps_vram_gb: 16, allow_shared_gpu: false,
+      work_disk: {root: "/Users/admin/work", total: 500 * 2 ** 30, free: 180 * 2 ** 30, work_b: 20 * 2 ** 30, warn_gb: 20, stop_gb: 10}};
     const pubExt = {...baseH, id: "lab-fix-1", label: "实验室固定机-1", standalone: true, transport: "ssh", platform_kind: "other",
-      owner: null, worker_up: false, error: null, lease_end: NOW + 12 * 3600, cpu_quota: 16, mem_quota_gb: 64, vram_quota_gb: 24, allow_shared_gpu: true,
+      owner: null, host_kind: "public", shared_count: 0, worker_up: false, error: null, lease_end: NOW + 12 * 3600, cpu_quota: 16, mem_quota_gb: 64, vram_quota_gb: 24, allow_shared_gpu: true,
       work_disk: {root: "/data/work", total: 1000 * 2 ** 30, free: 400 * 2 ** 30, work_b: 50 * 2 ** 30, warn_gb: 20, stop_gb: 10}};
-    S.hosts = [ownExt, pubExt];
+    S.hosts = [adminExt, pubExt];
 
     const calls = [];
     const adminApiHosts = {hosts: [
-      {id: "mac-alice", standalone: true, transport: "agent", owner: "alice", users: ["alice"]},
-      {id: "lab-fix-1", standalone: true, transport: "ssh", ssh: "lab@192.0.2.88", port: 2222, owner: null, users: ["alice", "bob", "charlie"]},
+      {id: "mac-admin", standalone: true, transport: "agent", owner: ADMIN_ME.name, host_kind: "personal", shared_count: 0, users: [ADMIN_ME.name]},
+      {id: "lab-fix-1", standalone: true, transport: "ssh", ssh: "lab@192.0.2.88", port: 2222, owner: null, host_kind: "public", shared_count: 0, users: ["alice", "bob", "charlie"]},
     ]};
     const userApiHosts = {hosts: [
-      {id: "mac-alice", standalone: true, transport: "agent", owner: "alice"},
-      {id: "lab-fix-1", standalone: true, transport: "ssh", owner: null},
+      {id: "mac-alice", standalone: true, transport: "agent", owner: "alice", host_kind: "personal", shared_count: 0, users: ["alice"]},
+      {id: "lab-fix-1", standalone: true, transport: "ssh", owner: null, host_kind: "public", shared_count: 0},
     ]};
     const mkFetch = (isAdm) => async (u, o) => {
       calls.push([u, o?.body ? JSON.parse(o.body) : null]);
@@ -1095,24 +1098,25 @@ module.exports = function register(ctx) {
     }
     const aStand = el(A, "view").innerHTML;
     clean(aStand, "#448 管理员独立主机页");
-    has(aStand, "管理公共固定机与本人独立主机", "#479 管理员独立主机页副标题应明确为公共固定机与本人独立主机");
+    has(aStand, "管理实验室公共固定机与本人独立主机", "#479/#481 管理员独立主机页副标题应明确为实验室公共固定机与本人独立主机");
     ok(!aStand.includes("集中管理全部非 SCM 独立主机"), "#479 旧副标题文案应移除");
     has(aStand, "+ 接入主机");
     has(aStand, "出站 Agent"); has(aStand, "入站 SSH");
     has(aStand, "CPU ≤ 6 核"); has(aStand, "MPS ≤ 16 GiB"); has(aStand, "外部占卡暂停放行");
     has(aStand, "外部占卡时共享放行"); has(aStand, "lab@192.0.2.88:2222");
     has(aStand, "alice、bob、charlie", "管理员应看到公共固定机授权名单");
-    has(aStand, 'data-swk="open-stop"', "管理员对在线独立机应有停止 worker 按钮");
-    has(aStand, 'data-wstart="lab-fix-1"', "管理员对离线独立机应复用唯一启动 worker 按钮");
-    has(aStand, 'data-drw="#/ext/mac-alice"'); has(aStand, 'data-drw="#/ext/lab-fix-1"');
+    has(aStand, 'data-swk="open-stop"', "管理员对本人在线独立机应有停止 worker 按钮");
+    has(aStand, 'data-wstart="lab-fix-1"', "管理员对离线公共机应复用唯一启动 worker 按钮");
+    has(aStand, 'data-drw="#/ext/mac-admin"'); has(aStand, 'data-drw="#/ext/lab-fix-1"');
     // 停止 worker 二次确认调用 POST api/worker/stop
-    run(A, `standaloneWkAct("open-stop", "mac-alice")`);
+    run(A, `standaloneWkAct("open-stop", "mac-admin")`);
     has(el(A, "view").innerHTML, "确认停止");
-    await run(A, `standaloneWkAct("go-stop", "mac-alice")`);
-    ok(calls.some(([u, b]) => u === "api/worker/stop" && b?.host === "mac-alice"), "应调用 POST api/worker/stop");
+    await run(A, `standaloneWkAct("go-stop", "mac-admin")`);
+    ok(calls.some(([u, b]) => u === "api/worker/stop" && b?.host === "mac-admin"), "应调用 POST api/worker/stop");
 
     // 2. 普通用户视角（无 SCM 服务器）：分组名「我的服务器」，隐藏 SCM 平台与人员与账号；公共固定机纯只读且绝不泄露 users
     const SU = JSON.parse(JSON.stringify(S));
+    SU.hosts = [ownExt, pubExt];
     SU.fleet = null;
     SU.access = {own: ["proj-a"], hosts: ["mac-alice", "lab-fix-1"], pools: []};
     const uMe = {...OWNER_ME, name: "alice", admin: false, write: true, hosts: ["mac-alice", "lab-fix-1"], colab: {balance: null, rate: null, active: null, updated: null, expire_at: null}};
@@ -1128,9 +1132,10 @@ module.exports = function register(ctx) {
     ok(!uSide.includes("#/fleet/people"), "普通用户侧栏绝不能出现人员与账号");
     const uStand = el(U, "view").innerHTML;
     clean(uStand, "#448 普通用户独立主机页");
-    has(uStand, "本人私有 配额".replace(" ", "")); has(uStand, "本人私有");
-    has(uStand, "公共固定机（只读）");
+    has(uStand, "本人私有 配额".replace(" ", "")); has(uStand, "个人私有");
+    has(uStand, "实验室公共机");
     has(uStand, 'data-drw="#/ext/mac-alice"', "本人私有独立主机应允许编辑");
+    has(uStand, 'data-drw="#/ext/share/mac-alice"', "本人私有独立主机应提供快捷共享入口");
     ok(!uStand.includes('data-drw="#/ext/lab-fix-1"'), "公共固定机绝不能给普通用户编辑按钮");
     ok(!uStand.includes("bob") && !uStand.includes("charlie") && !uStand.includes("归属与授权"), "普通用户绝不能看到公共固定机 users 授权名单");
     // #483：普通用户对本人私有独立主机可自助启停 worker，公共固定机严格无启停按钮

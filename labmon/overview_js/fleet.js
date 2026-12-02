@@ -321,8 +321,8 @@ async function standaloneLoad() {
   STANDALONE_META.load = false;
   render(false);
 }
-// 独立主机 worker 启停（#448、#483）：启动直接复用 storage.js 的唯一 workerStartBtn；停止允许管理员或本人名下独立外部主机
-const canStopStandaloneWorker = h => !!(h && h.standalone && h.worker_up && LIVE && ME && (ME.admin || canCtrlOwnExtWorker(h)));
+// 独立主机 worker 启停（#448、#483、#481）：启动直接复用 storage.js 的唯一 workerStartBtn；停止严格排除他人个人主机
+const canStopStandaloneWorker = h => !!(h && h.standalone && h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (ME.admin || canCtrlOwnExtWorker(h)));
 function standaloneWkBtn(h) {
   if (!LIVE || !ME) return "";
   if (!h.worker_up) return workerStartBtn(h);
@@ -376,21 +376,29 @@ function standaloneKv(h, meta, {extra = [], showSelfOwner = false} = {}) {
   const isAdm = !LIVE || !!ME?.admin;
   const isAg = h.transport === "agent";
   const own = isOwnStandalone(h);
+  const sk = standaloneKindInfo(h);
   const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
-  const pkText = h.platform_kind === "other" ? "外租平台" : "自有机器";
+  const pkText = h.platform_kind === "other" ? "外平台" : "自有机器";
   const kv = [
     ["接入方式", `${isAg ? "出站 HTTPS Agent（免开 SSH）" : `入站 SSH${meta?.ssh ? ` · <code>${esc(meta.ssh)}${meta.port && meta.port !== 22 ? ":" + esc(meta.port) : ""}</code>` : ""}`} · ${pkText}`],
     ["worker 状态", `${workerBadge(h)}${h.worker_up ? ` <span class="sm mut">· 运行 ${runN} · 等待 ${waitN}</span>` : ""}`],
     ...extra,
     ["防卡顿上限", standaloneQuotaTags(h, meta).map(x => `<span class="chip">${esc(x)}</span>`).join(" ")],
   ];
-  if (isAdm) {
-    const users = Array.isArray(meta?.users) ? meta.users : null;
-    const ownTxt = h.owner ? `归属 <b>${esc(h.owner)}</b>` : "公共/管理员";
-    const usrTxt = users ? (users.length ? ` · 授权：${users.map(esc).join("、")}` : " · 授权：未单独指定") : "";
-    kv.splice(1, 0, ["归属与授权", `${ownTxt}${usrTxt}`]);
-  } else if (showSelfOwner) {
-    kv.splice(1, 0, ["归属", `<span class="badge ${own ? "b-ok" : "b-mute"}">${own ? "本人私有" : "公共固定机（只读）"}</span>`]);
+  const rawUsers = Array.isArray(meta?.users) ? meta.users : null;
+  const ownerLow = (h.owner || "").toLowerCase();
+  const sharedList = rawUsers ? (h.owner ? rawUsers.filter(u => String(u).toLowerCase() !== ownerLow) : rawUsers) : null;
+  if (isAdm || own || showSelfOwner) {
+    let val = standaloneBadge(h).trim();
+    if (sk?.kind === "public") {
+      if (isAdm && sharedList) val += ` <span class="sm mut">· 授权：${sharedList.length ? sharedList.map(esc).join("、") : "未单独指定"}</span>`;
+      else if (!isAdm) val += ` <span class="sm mut">· 管理员管理</span>`;
+    } else if (own || (isAdm && !isOtherPersonalStandalone(h))) {
+      val += ` <span class="sm mut">· 机主 <b>${esc(h.owner)}</b>${sharedList ? (sharedList.length ? ` · 共享给：${sharedList.map(esc).join("、")}` : " · 未共享") : ""}</span>`;
+    } else if (sk?.kind === "owner_shared") {
+      val += ` <span class="sm mut">· 仅可用本人项目与目录围栏，无管理权（机主非抢占优先）</span>`;
+    }
+    kv.splice(1, 0, ["归属与共享", val]);
   }
   if (h.lease_end) {
     kv.push(["租期", `<span ${tip(`${ts(h.lease_end)} 到期`)}>${leaseHtml(h.lease_end)}</span> <span class="sm mut">${ts(h.lease_end)} 到期</span>`]);
@@ -431,12 +439,11 @@ function standaloneTab() {
     const own = isOwnStandalone(h);
     const editable = canEditExt(h);
     const trBadge = `<span class="badge b-mute">${isAg ? "出站 Agent" : "入站 SSH"}</span>`;
-    const roleBadge = selfView
-      ? `<span class="badge ${own ? "b-ok" : "b-mute"}">${own ? "本人私有" : "公共固定机（只读）"}</span>`
-      : (h.owner ? `<span class="badge b-mute">归属 ${esc(h.owner)}</span>` : `<span class="badge b-mute">公共/管理员</span>`);
+    const roleBadge = standaloneBadge(h);
     const acts = [
       `<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>`,
       standaloneWkBtn(h),
+      editable && own ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>` : "",
       editable ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑</button>` : "",
     ].filter(Boolean).join("");
     const dh = DH.host(h.id);
@@ -452,7 +459,7 @@ function standaloneTab() {
   const body = hs.length
     ? `<div class="swall">${cards}</div>`
     : `<div class="empty">还没有接入独立主机（支持实验室固定自有服务器、外租短租机、个人 Mac/WSL2/Linux；支持免入站 SSH 的出站 Agent 与零私钥上传 SSH）。</div>`;
-  return sum + `<section class="card"><div class="chd wrap"><b>独立主机</b><span class="sm mut">${selfView ? "本人私有独立主机可自助管理；管理员分配的公共固定机仅只读查看" : "管理公共固定机与本人独立主机"}</span><span class="sp"></span>${addBtn}</div>${body}</section>`;
+  return sum + `<section class="card"><div class="chd wrap"><b>独立主机</b><span class="sm mut">${selfView ? "本人独立主机可自助管理与共享给指定成员；公共固定机与他人共享机仅使用本人项目" : "管理实验室公共固定机与本人独立主机（他人共享机仅使用权）"}</span><span class="sp"></span>${addBtn}</div>${body}</section>`;
 }
 function colabTab() {
   if (LIVE && ME && !ACC.at.me) accLoad("me");
@@ -657,6 +664,9 @@ function hostDrawer(id) {
     const wb = standaloneWkBtn(h);
     if (wb) acts.push(wb);
     if (canEditExt(h)) {
+      if (isOwnStandalone(h)) {
+        acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
+      }
       acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc("#/ext/edit/" + encodeURIComponent(h.id))}">${icon("gear")}编辑配置</button>`);
     }
     feedback += standaloneFeedback(h);
@@ -819,6 +829,7 @@ const DH = {srv: id => "#/fleet/srv/" + encodeURIComponent(id), person: n => "#/
             proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", colab: () => "#/colab",
             host: id => "#/host-drw/" + encodeURIComponent(id),
             ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
+            extShare: id => "#/ext/share/" + encodeURIComponent(id),
             pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new",
             help: (sec = "") => sec ? "#/help/" + encodeURIComponent(sec) : "#/help"};
 let DKEY = null, DLAST = "";

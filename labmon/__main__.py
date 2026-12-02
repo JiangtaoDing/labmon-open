@@ -193,7 +193,10 @@ def cmd_host(argv: list[str]) -> int:
         ap.add_argument("--platform", dest="platform_kind", choices=["other", "none"], help="平台分类：other（外租平台）或 none（自有机器）")
         ap.add_argument("--key-mode", dest="ssh_key", choices=["managed", "system"], help="密钥模式：managed（看板专用密钥，缺省）或 system（仅管理员）")
         ap.add_argument("--owner", help="归属看板账号（仅管理员可代指；留空表示公共固定主机）")
-        ap.add_argument("--users", help="授权使用的普通账号列表，逗号分隔（仅管理员配公共固定主机用）")
+        ap.add_argument("--users", help="共享/授权使用的账号列表，逗号分隔（传空串 \"\" 清空共享；个人独立机与公共固定机均适用）")
+        if sub == "edit":
+            ap.add_argument("--stop-revoked", dest="stop_revoked", action="store_true",
+                            help="撤回共享时，同时受控终止被撤回账号在本机正在运行的任务（缺省温和收尾，在跑任务自然跑完）")
         ap.add_argument("--until", dest="lease_until", help="到期时间（外租平台提醒用，空串清除）")
         ap.add_argument("--data-root", dest="data_root", help="独立工作根目录（缺省 ~/.local/share/labmon/work）")
         ap.add_argument("--python", help="远端 python 路径（缺省 python3）")
@@ -230,11 +233,22 @@ def cmd_host(argv: list[str]) -> int:
             v = getattr(a, k)
             if v is not None:
                 body[k] = v
+        if sub == "edit" and getattr(a, "stop_revoked", False):
+            body["force_stop_revoked"] = True
         path = "/api/hosts/external" if sub == "add" else f"/api/hosts/external/{quote(a.id, safe='')}"
-        r = _call("POST" if sub == "add" else "PUT", path, body, admin=a.admin)
+        r = _call("POST" if sub == "add" else "PATCH", path, body, admin=a.admin)
         if isinstance(r, int):
             return r
         print(f"[labmon] {r.get('msg') or '已保存'}")
+        rev = r.get("revoked_summary")
+        if isinstance(rev, dict) and rev.get("revoked"):
+            print(f"  已撤回共享：{', '.join(rev['revoked'])}（模式：{'同时强停在跑任务' if rev.get('mode') == 'force_stop' else '温和收尾'}）")
+            if rev.get("stopped_count"):
+                print(f"  已发受控终止：{rev['stopped_count']} 个在跑任务")
+            if rev.get("stop_failed_count"):
+                print(f"  终止失败：{rev['stop_failed_count']} 个在跑任务（可能主机离线或 worker 未运行）")
+            if rev.get("graceful_running_count"):
+                print(f"  温和收尾中：{rev['graceful_running_count']} 个在跑任务将自然跑完，不再放行新任务")
         if r.get("pubkey"):
             print(f"  公钥指纹：{r.get('fingerprint') or '-'}")
             print(f"  专用公钥：{r['pubkey']}")

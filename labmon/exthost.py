@@ -25,19 +25,20 @@ from . import fleet as F
 from . import lan
 from . import lease as LS
 from . import platform as PF
+from . import records as RC
 from . import users as U
 from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
     STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, add_host, check_user_root_prefix,
     edit_host, fmt_time, host_defaults, host_kind, host_owner, host_platform, host_shared_users,
-    host_ssh_key, host_transport, is_agent, is_personal_host, parse_time, remove_host,
+    host_ssh_key, host_transport, host_users, is_agent, is_personal_host, parse_time, remove_host,
     server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
 from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
 
 HOST_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-RESERVED_IDS = frozenset({"pool", "new", "all", "local-reserved"})
+RESERVED_IDS = frozenset({"pool", "new", "all", "local-reserved", "candidates"})
 SSH_TARGET_RE = re.compile(r"^(?:([A-Za-z0-9._][A-Za-z0-9._-]{0,63})@)?([A-Za-z0-9._][A-Za-z0-9._-]{0,252}|\[[0-9A-Fa-f:.]+\])$")
 PYTHON_RE = re.compile(r"^[A-Za-z0-9._/~@-]+$")
 WIN_PYTHON_RE = re.compile(r"^[A-Za-z]:[\\/][A-Za-z0-9._/\\@-]*[A-Za-z0-9._@-]$")
@@ -263,6 +264,39 @@ def _norm_bool_flag(data: dict, key: str, *, default: bool = False) -> bool:
     raise U.Denied(400, f"{key} 必须是布尔值（true 或 false）")
 
 
+def _norm_users_field(raw_u, owner: str | None) -> list[str] | None:
+    """校验并规范化外部主机 users 字段（机主共享与管理员公共固定机共用，唯一实现，#481）：
+    - 支持 None、逗号分隔字符串（兼容中文逗号）或账号名列表；
+    - 每个候选账号须存在于账号库并规范化为账号库大小写（允许管理员与普通用户作为共享对象）；
+    - 个人主机（owner 非空）：自动保留机主本人在首位并剔除重复（含机主自身时不重复；传空串/空列表即清空共享只留 [owner]）；
+    - 公共固定机（owner 为空）：返回规范化去重列表，空列表返回 None。"""
+    if raw_u is None:
+        items: list[str] = []
+    elif isinstance(raw_u, str):
+        items = [x.strip() for x in raw_u.replace("，", ",").split(",") if x.strip()]
+    elif isinstance(raw_u, list):
+        items = [str(x).strip() for x in raw_u if str(x or "").strip()]
+    else:
+        raise U.Denied(400, "users 要是账号名列表")
+    out: list[str] = []
+    seen: set[str] = set()
+    if owner:
+        out.append(owner)
+        seen.add(owner.lower())
+    for x in items:
+        acc = U.account(x)
+        if not acc:
+            raise U.Denied(400, f"授权账号 {x} 不存在")
+        nm = acc["name"]
+        low = nm.lower()
+        if low not in seen:
+            out.append(nm)
+            seen.add(low)
+    if owner:
+        return out
+    return out or None
+
+
 def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> dict:
     """校验并规范化外部主机字段（新增与修改共用）。"""
     _reject_private_key_upload(data)
@@ -325,7 +359,9 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
 
     if not is_admin:
         owner = who.name
-        if existing and isinstance(existing.get("users"), list):
+        if "users" in data:
+            users = _norm_users_field(data.get("users"), owner)
+        elif existing and isinstance(existing.get("users"), list):
             cur_u = [str(x).strip() for x in existing["users"] if str(x).strip()]
             if not any(x.lower() == who.name.lower() for x in cur_u):
                 cur_u.insert(0, who.name)
@@ -345,32 +381,7 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
         else:
             owner = existing.get("owner") if existing else None
         if "users" in data:
-            raw_u = data.get("users")
-            if raw_u is None:
-                users = [owner] if owner else None
-            elif isinstance(raw_u, str):
-                items = [x.strip() for x in raw_u.replace("，", ",").split(",") if x.strip()]
-                users = []
-                for x in items:
-                    acc = U.account(x)
-                    if not acc:
-                        raise U.Denied(400, f"users 里的账号 {x} 不存在")
-                    if acc["name"] not in users:
-                        users.append(acc["name"])
-                if not users:
-                    users = [owner] if owner else None
-            elif isinstance(raw_u, list):
-                users = []
-                for x in raw_u:
-                    acc = U.account(str(x).strip())
-                    if not acc:
-                        raise U.Denied(400, f"users 里的账号 {x} 不存在")
-                    if acc["name"] not in users:
-                        users.append(acc["name"])
-                if not users:
-                    users = [owner] if owner else None
-            else:
-                raise U.Denied(400, "users 要是账号名列表")
+            users = _norm_users_field(data.get("users"), owner)
         elif existing:
             # 管理员修改或清空 owner 且未显式传 users 时，按新 owner 同步重置授权（清空 owner 收回管理员名下后原用户不再可见）
             if "owner" in data and (existing.get("owner") or "") != (owner or ""):
@@ -576,9 +587,188 @@ def add_external(data: dict, who: U.Ident, *, base_url: str | None = None) -> di
     return out
 
 
-def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = None) -> dict:
-    """修改外部主机配置；改 ssh/port 自动断开旧 ControlMaster 并清旧 known_hosts；切换 transport 同步处理 SSH 密钥与 Agent 令牌。"""
+def _host_projects_snapshot(hid: str, snap: dict | None = None) -> dict[str, dict]:
+    """从全局快照中统计主机 hid 上各项目的在跑任务与排队/已登记队列（唯一实现，#481）：
+    返回 {project_id: {"running": [job_dict, ...], "queued": int, "registered": bool}}。"""
+    s = snapshot() if snap is None else snap
+    if not isinstance(s, dict):
+        return {}
+    he = next((x for x in s.get("hosts") or [] if isinstance(x, dict) and str(x.get("id")) == str(hid)), None)
+    st = (he or {}).get("status") if isinstance((he or {}).get("status"), dict) else {}
+    by_proj: dict[str, dict] = {}
+
+    def _slot(pid: str) -> dict:
+        return by_proj.setdefault(pid, {"running": [], "run_names": set(), "pend_names": set(), "registered": False})
+
+    for j in st.get("running") or []:
+        if isinstance(j, dict) and j.get("project") and not j.get("other"):
+            p = str(j["project"])
+            sl = _slot(p)
+            sl["running"].append(j)
+            if j.get("name"):
+                sl["run_names"].add(str(j["name"]))
+    for w in st.get("waiting") or []:
+        if isinstance(w, dict) and w.get("project") and not w.get("other"):
+            sl = _slot(str(w["project"]))
+            nm = str(w.get("name") or "")
+            if nm:
+                sl["pend_names"].add(nm)
+            else:
+                sl["registered"] = True
+    for td in st.get("todo") or []:
+        if isinstance(td, dict) and td.get("project"):
+            sl = _slot(str(td["project"]))
+            for nm in td.get("jobs") or []:
+                if nm:
+                    sl["pend_names"].add(str(nm))
+    for q in st.get("queues") or []:
+        if isinstance(q, dict) and q.get("project"):
+            _slot(str(q["project"]))["registered"] = True
+    for r in s.get("regs") or []:
+        if isinstance(r, dict) and str(r.get("host")) == str(hid):
+            for q in r.get("queues") or []:
+                if isinstance(q, dict) and q.get("project"):
+                    _slot(str(q["project"]))["registered"] = True
+
+    out: dict[str, dict] = {}
+    for pid, sl in by_proj.items():
+        queued = len(sl["pend_names"] - sl["run_names"])
+        out[pid] = {
+            "running": sl["running"],
+            "queued": queued,
+            "registered": bool(sl["registered"]),
+        }
+    return out
+
+
+def host_user_activity(hid: str, snap: dict | None = None) -> dict[str, dict[str, int]]:
+    """按账号汇总主机 hid 上的在跑任务与排队/队列纯数字计数（零项目名/任务名泄露，唯一实现，#481）：
+    仅供 GET /api/hosts 面向主机管理人返回，驱动撤回共享前的轻量确认提示。"""
+    by_proj = _host_projects_snapshot(hid, snap=snap)
+    out: dict[str, dict[str, int]] = {}
+    for pid, info in by_proj.items():
+        owner = U.owner_of(pid)
+        if not owner:
+            continue
+        cur = out.setdefault(owner, {"running": 0, "queued": 0, "queues": 0})
+        cur["running"] += len(info["running"])
+        cur["queued"] += int(info["queued"])
+        if info["registered"]:
+            cur["queues"] += 1
+    return {k: v for k, v in out.items() if v["running"] or v["queued"] or v["queues"]}
+
+
+def _handle_revoked_users(hid: str, revoked: list[str], who: U.Ident, *,
+                          force_stop: bool = False, snap: dict | None = None, ssh_fn=None,
+                          sched_synced: bool = True, sched_err: str = "") -> dict:
+    """撤回共享/授权后的收尾处理（唯一实现，#481）：
+    - 调用前须先经 overview.push_host_sched 将最新 sched.json（更新后的 allowed_projects）落盘到目标机；
+    - 仅匹配当前快照中该主机上明确归属被撤回账号的项目（绝不误伤机主、其他成员或无主项目）；
+    - 若 force_stop=True 且 sched_synced=True，对这些项目的在跑任务走 queuectl.kill_job 受控终止；
+      若 sched_synced=False，跳过强停以防释放槽位后 worker 按旧白名单继续放行后续任务，并如实计为失败；
+    - 逐受影响项目经 records.tell(pid, "host_share", ...) 发送脱敏通知；
+    - 返回结构化回执字典（含模式、白名单是否已同步落盘、受影响项目、已发终止与失败明细）。"""
+    revoked_low = {u.lower() for u in revoked if u}
+    s = snapshot() if snap is None else snap
+    by_proj = _host_projects_snapshot(hid, snap=s)
+    affected: list[tuple[str, dict]] = []
+    for pid in sorted(by_proj):
+        po = U.owner_of(pid)
+        if po and po.lower() in revoked_low:
+            affected.append((pid, by_proj[pid]))
+
+    stopped_count = 0
+    stop_failed_count = 0
+    graceful_running_count = 0
+    by_user: dict[str, dict[str, int]] = {}
+    from . import queuectl as QCTL
+    sync_note = "已立即停止在该机放行新任务" if sched_synced else f"配置已更新，主机暂不可达（{sched_err or '同步失败'}），将在重连同步后停止放行新任务"
+
+    for pid, info in affected:
+        po = U.owner_of(pid) or ""
+        u_stat = by_user.setdefault(po, {"stopped": 0, "failed": 0, "graceful_running": 0})
+        runs = info["running"]
+        proj_stopped: list[str] = []
+        proj_failed: list[str] = []
+        if force_stop and runs:
+            if not sched_synced:
+                reason = f"放行白名单尚未同步落盘（{sched_err or '主机暂不可达'}），已跳过强停以防误放后续任务"
+                for j in runs:
+                    jname = str(j.get("name") or "")
+                    if not jname:
+                        continue
+                    stop_failed_count += 1
+                    u_stat["failed"] += 1
+                    proj_failed.append(f"{jname}（{reason}）")
+            else:
+                for j in runs:
+                    jname = str(j.get("name") or "")
+                    if not jname:
+                        continue
+                    try:
+                        QCTL.kill_job(
+                            None, pid, hid, jname,
+                            root=j.get("root"), snap=s, ssh_fn=ssh_fn,
+                            actor_override=who.name,
+                        )
+                        stopped_count += 1
+                        u_stat["stopped"] += 1
+                        proj_stopped.append(jname)
+                    except QCTL.QueueError as e:
+                        stop_failed_count += 1
+                        u_stat["failed"] += 1
+                        proj_failed.append(f"{jname}（{e.msg}）")
+        elif runs:
+            for j in runs:
+                if j.get("name"):
+                    graceful_running_count += 1
+                    u_stat["graceful_running"] += 1
+
+        if proj_stopped:
+            names_s = "、".join(proj_stopped[:5]) + (" 等" if len(proj_stopped) > 5 else "")
+            extra_fail = f"；另有 {len(proj_failed)} 个未能发停（{'；'.join(proj_failed[:3])}）" if proj_failed else ""
+            text = (
+                f"主机 {hid} 已撤回对你的共享授权，并已向本项目在该机运行中的 {len(proj_stopped)} 个任务（{names_s}）"
+                f"发送受控终止请求{extra_fail}；{sync_note}，请将其余任务迁往其他可用主机"
+            )
+        elif proj_failed:
+            text = (
+                f"主机 {hid} 已撤回对你的共享授权（{sync_note}）；尝试终止运行中任务时失败："
+                f"{'；'.join(proj_failed[:3])}，请尽快手动处理或迁往其他可用主机"
+            )
+        elif runs:
+            text = (
+                f"主机 {hid} 已撤回对你的共享授权：{sync_note}，当前运行中的 {len(runs)} 个任务将自然跑完，"
+                f"请勿再向该机提交新队列，待跑任务请迁往其他可用主机"
+            )
+        else:
+            text = (
+                f"主机 {hid} 已撤回对你的共享授权：{sync_note}，请将已登记队列或待跑任务迁往其他可用主机"
+            )
+        RC.tell(pid, "host_share", text, src=f"{who.name} 撤回主机共享")
+
+    out = {
+        "revoked": list(revoked),
+        "mode": "force_stop" if force_stop else "graceful",
+        "sched_synced": bool(sched_synced),
+        "affected_count": len(affected),
+        "stopped_count": stopped_count,
+        "stop_failed_count": stop_failed_count,
+        "graceful_running_count": graceful_running_count,
+        "by_user": by_user,
+    }
+    if not sched_synced and sched_err:
+        out["sched_error"] = sched_err
+    return out
+
+
+def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = None,
+                  snap: dict | None = None, ssh_fn=None) -> dict:
+    """修改外部主机配置；改 ssh/port 自动断开旧 ControlMaster 并清旧 known_hosts；切换 transport 同步处理 SSH 密钥与 Agent 令牌；
+    变更共享/授权名单时立即刷新 sched.json，撤回共享默认温和收尾并经 records.tell 通知受影响项目，显式 force_stop_revoked 时受控终止被撤回者在跑任务。"""
     LS.need()
+    force_stop = _norm_bool_flag(data, "force_stop_revoked", default=False)
+    revoked: list[str] = []
     with HOSTS_LOCK:
         old = U.need_external_host(who, hid)
         new = _norm_fields(data, who, existing=old)
@@ -589,6 +779,16 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
         conn_changed = (old_ag != new_ag) or (old.get("ssh") or "") != (new.get("ssh") or "") or int(old.get("port") or 22) != int(new.get("port") or 22)
         dir_changed = (old.get("data_root") or "") != (new.get("data_root") or "") or (old.get("worker_home") or "") != (new.get("worker_home") or "")
         owner_changed = (old.get("owner") or "") != (new.get("owner") or "")
+        old_other = set(host_shared_users(old)) if is_personal_host(old) else set(host_users(old))
+        new_other = set(host_shared_users(new)) if is_personal_host(new) else set(host_users(new))
+        new_owner_low = host_owner(new)
+        new_is_pers = is_personal_host(new)
+        admin_lows = set() if new_is_pers else {a.lower() for a in U.admins()}
+        revoked = sorted(
+            u for u in (old_other - new_other)
+            if u and u != "*" and u.lower() != new_owner_low and u.lower() not in admin_lows
+        )
+        users_changed = (set(host_users(old)) != set(host_users(new))) or owner_changed
         key_info = None
         if new_managed:
             try:
@@ -600,7 +800,7 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
             edit_host(hid, updates, f"{who.name} 修改了外部主机 {hid} 的配置")
         except ConfigError as e:
             raise U.Denied(409, str(e)) from e
-        if conn_changed or dir_changed or owner_changed:
+        if conn_changed or dir_changed or owner_changed or users_changed:
             from . import overview as OV
             OV.clear_sent(hid)
         if (not old_ag) and (conn_changed or owner_changed or (old_managed and not new_managed)):
@@ -615,13 +815,53 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
         elif new_ag and (not old_ag or owner_changed or AG.token_info(hid) is None):
             # 切入 Agent 或变更归属时立即吊销旧令牌并颁发新令牌，防止旧持有人继续访问新主人配置
             agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
+    revoked_summary = None
+    if revoked:
+        from . import overview as OV
+        # 必须先将更新后的 sched.json（收紧 allowed_projects）同步落盘到目标机，再发送任何受控终止请求，
+        # 防止 worker 强停当前任务腾出槽位后按旧白名单立即放行被撤回者的后续排队任务（#481）
+        saved_host = next((h for h in user_hosts() if str(h.get("id")) == hid), new)
+        sched_ok, sched_err = OV.push_host_sched(saved_host, ssh_fn=ssh_fn)
+        revoked_summary = _handle_revoked_users(
+            hid, revoked, who, force_stop=force_stop, snap=snap, ssh_fn=ssh_fn,
+            sched_synced=sched_ok, sched_err=sched_err,
+        )
+    msg_parts = [f"已更新外部主机 {hid}"]
+    if agent_tok:
+        msg_parts.append("已自动颁发新 Agent 令牌，请复制保存")
+    if revoked_summary:
+        rev_names = "、".join(revoked_summary["revoked"])
+        synced = bool(revoked_summary.get("sched_synced", True))
+        sync_tail = "并停止放行新任务" if synced else f"（主机暂不可达：{revoked_summary.get('sched_error') or '同步失败'}，重连后将停止放行新任务）"
+        if revoked_summary["stopped_count"]:
+            msg_parts.append(
+                f"已撤回 {rev_names} 的共享并向 {revoked_summary['stopped_count']} 个在跑任务发送受控终止请求"
+                + (f"（另有 {revoked_summary['stop_failed_count']} 个终止失败）" if revoked_summary["stop_failed_count"] else "")
+            )
+        elif revoked_summary["stop_failed_count"]:
+            msg_parts.append(
+                f"已撤回 {rev_names} 的共享{sync_tail}，但 {revoked_summary['stop_failed_count']} 个在跑任务未能终止"
+            )
+        elif revoked_summary["graceful_running_count"]:
+            if synced:
+                msg_parts.append(
+                    f"已撤回 {rev_names} 的共享（温和收尾：已停放新任务，{revoked_summary['graceful_running_count']} 个在跑任务将自然跑完）"
+                )
+            else:
+                msg_parts.append(
+                    f"已撤回 {rev_names} 的共享（配置已更新，{revoked_summary['graceful_running_count']} 个在跑任务将自然跑完；主机重连后停止放行新任务）"
+                )
+        else:
+            msg_parts.append(f"已撤回 {rev_names} 的共享{sync_tail}")
     out = {
         "host": _host_view(new, key_info),
         "pubkey": key_info["pubkey"] if key_info else None,
         "fingerprint": key_info["fingerprint"] if key_info else None,
         "auth_cmd": key_info["auth_cmd"] if key_info else None,
-        "msg": f"已更新外部主机 {hid}" + ("（已自动颁发新 Agent 令牌，请复制保存）" if agent_tok else ""),
+        "msg": "；".join(msg_parts),
     }
+    if revoked_summary is not None:
+        out["revoked_summary"] = revoked_summary
     if new_ag:
         out["agent_token_info"] = agent_tok_info or AG.token_info(hid)
         out["agent_guide"] = AG.start_guide(hid, token=agent_tok, base_url=base_url)

@@ -80,6 +80,7 @@ ALLOWED_OPS = frozenset({
     "queue_kill",
     "job_log",
     "project_worker_state",
+    "sync_put",
 })
 
 ALLOWED_WORKER_SUBS = frozenset({"ls", "add", "rm", "limit", "fit", "clean"})
@@ -1393,6 +1394,15 @@ class LabmonAgent:
 
     def _op_ping(self, p: dict) -> dict:
         return {"ok": True, "rc": 0, "data": self._collect_meta(p.get("data_root"))}
+
+    def _op_sync_put(self, p: dict) -> dict:
+        files = p.get("files")
+        if not isinstance(files, dict):
+            return {"ok": False, "rc": 2, "error": "缺少 put files"}
+        self._write_put_files(files)
+        if p.get("put_sig"):
+            self._put_sig = str(p["put_sig"])
+        return {"ok": True, "rc": 0, "data": {"ok": True, "written": sorted(str(k) for k in files if isinstance(k, str) and PUT_NAME_RE.fullmatch(k))}}
 
     def _op_probe_now(self, p: dict) -> dict:
         spec = p.get("spec")

@@ -399,7 +399,7 @@ module.exports = function register(ctx) {
     run(Usr, 'nav("#/host-drw/ext-pub-1")');
     const usrHostDrw = el(Usr, "drwp").innerHTML;
     clean(usrHostDrw, "#453 普通用户公共机抽屉脱敏");
-    has(usrHostDrw, "公共固定机（只读）"); has(usrHostDrw, "他人占用");
+    has(usrHostDrw, "实验室公共机"); has(usrHostDrw, "他人占用");
     ok(!usrHostDrw.includes("bob") && !usrHostDrw.includes("secret-job") && !usrHostDrw.includes("编辑配置"), "普通用户查看公共固定机抽屉不得泄露授权名单、他人任务或编辑按钮");
     run(Usr, "closeDrw()");
     ok(Usr.location.hash === "#/fleet/standalone", "普通用户关闭抽屉应留在 #/fleet/standalone");

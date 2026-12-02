@@ -656,6 +656,7 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .steps .ok { color: var(--ok); } .steps .run { color: var(--accent); } .steps .err { color: var(--bad); }
 .badge { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 11.5px; font-weight: 500; line-height: 18px; white-space: nowrap; }
 .b-ok { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.b-info { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
 .b-warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
 .b-bad { background: color-mix(in srgb, var(--bad) 16%, transparent); color: var(--bad); }
 .b-mute { background: color-mix(in srgb, var(--muted) 16%, transparent); color: var(--muted); }
@@ -1263,6 +1264,28 @@ body.more-open { overflow: hidden; }
 .aform.acc-pop-form { grid-template-columns: minmax(0, 1fr); min-width: min(260px, 100%); }
 .aform.ext-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .ext-span { grid-column: 1 / -1; }
+/* 统一带头像可视化成员芯片选人器（#481） */
+.upick { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.upick-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.upick-q { flex: 1 1 150px; min-width: 0; }
+.upick-grid { display: flex; flex-wrap: wrap; gap: 6px; max-height: 204px; overflow-y: auto; padding: 2px 0; }
+.upick-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px 4px 5px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; font-size: 12px; line-height: 1.2;
+  cursor: pointer; max-width: 100%; transition: border-color .12s, background .12s; }
+.upick-chip:disabled { opacity: .55; cursor: not-allowed; }
+@media (hover: hover) and (pointer: fine) {
+  .upick-chip:not(:disabled):hover { border-color: var(--accent); background: var(--soft); }
+}
+.upick-chip.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, var(--card)); }
+.upick-chip .uav.xs { width: 20px; height: 20px; font-size: 9.5px; }
+.upick-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 130px; }
+.upick-sub { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 90px; }
+.upick-ck { color: var(--accent); font-weight: 700; font-size: 11px; margin-left: 1px; }
+.upick-empty { font-size: 12px; color: var(--muted); padding: 6px 2px; }
+.ext-rev-box { border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, var(--card));
+  border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.ext-rev-box b { color: var(--fg); }
+.ext-rev-box .ext-rev-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .ain { font: inherit; font-size: 13.5px; min-height: 34px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--fg);
        width: 100%; min-width: 0; color-scheme: light dark; }
 .ain.sm-sel { width: auto; min-height: 28px; padding: 2px 8px; font-size: 12.5px; }

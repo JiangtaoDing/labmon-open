@@ -47,7 +47,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 | `worker.log` | 文字日志（主机页的「worker 日志」）；出错崩掉时出错位置在这里 |
 | `overrides.json` | 临时指令；`overrides.json.lock`、`events.jsonl.lock` 是读改写的文件锁 |
 | `limits.json` | tag 上限（`labmon worker limit`） |
-| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` | 看板写来的（SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，属于共有算力池的主机另带所属池标识 `pool`（#498）及按成员权重的 `person_weight`（#455），独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu`、`mps_vram_gb`，配置了 `lease_until` 的非 SCM 外租机另含自动准入截止 `lease_deadline`，#421）；主机清单里已归还的主机（`offers` 不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402） |
+| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` | 看板写来的（SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，属于共有算力池的主机另带所属池标识 `pool`（#498）及按成员权重的 `person_weight`（#455），个人共享独立机另带授权项目白名单 `allowed_projects` 与机主本人项目集合 `owner_projects`（取消共享或非个人机显式写 `null` 清除，#481），独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu`、`mps_vram_gb`，配置了 `lease_until` 的非 SCM 外租机另含自动准入截止 `lease_deadline`，#421）；主机清单里已归还的主机（`offers` 不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402） |
 | `../hist_reset.json`（位于 `worker_home` 根） | 显式历史峰值水印（`labmon worker reset-hist`，#300）：按 `(project, tag, base_name)` 记时间戳 `t`，仅在 `estimate` 与 `cpu_hist_rows` 过滤早于水印的旧记录，90 天自动清理陈旧规则；同一共享盘共用一份 |
 | `stopped` | `labmon worker stop` 的标记：看板见到它不自动拉起 |
 
@@ -395,14 +395,14 @@ worker 每轮现读主机容量（各卡显存与利用率、cgroup 内存上限
 - **CPU 被挡的告警**：`place` 给出原因代码（快照的 `code`），worker 记每个请求从何时起一直因 CPU 被挡、而且该告警（`CPU_ALERT_CODES`：记账比实测多挡住的 `cpu_est`、labmon 之外占着、要的比配额还多），满 10 分钟（`CPU_ALERT_S`）才在等待项写 `cpu_wait`（秒）；
   核真被我们自己的任务用着（`cpu`）是正常排队，不计时、不告警（#65 维护者定，同显存被挡）。
   换了原因、放行了就重新计时（要告警的几种之间换不算），worker 重启后也重新计时。等待事件把 CPU 的几种原因（`CPU_CODES`，含 `cpu`）算一类：可放核数随 labmon 之外的占用抖动、原因来回换时只记一条。看板只认这个字段告警（见 [workbench.md](workbench.md#告警)）。
-- **排序**（`admit`，真放行与推演共用）：先看临时指令（被挡住的不参与排队、没有排位）。其余每一步从还没放的请求里挑一个（`fair_key`）：先比人，同一人（项目主人）的几个项目的 GPU 用量合起来 ÷ 人员权重（算力池配了 `[pools.<id>].member_weights` 时取对应权重，否则为 1），小的先；同一人的项目之间 focus 的先（优先只在同一人的项目之间排前，不越过别人：维护者 2026-11-17 定，#23），再比项目用量 ÷ 项目权重，小的先；项目内先来先跑。放行一个（或成组的成员留下资源）就给它的项目先记上预计的卡·时，同一轮里这个人、这个项目后面的请求随之往后排。不抢占在跑的；独占任务不另排前面。
+- **排序**（`admit`，真放行与推演共用）：先看临时指令（被挡住的不参与排队、没有排位）。其余每一步从还没放的请求里挑一个（`fair_key`）：若本机为个人共享独立主机且 `sched.json` 下发了非空 `owner_projects`（机主本人项目集合），机主本人项目享有**非抢占优先**（`0 if proj in owner_projects else 1`，置于按人公平份额之前，仅在有空资源放行排队任务时生效，绝不强停他人已在跑任务，且真放行与 `simulate` 推演完全一致，#481）；再比人，同一人（项目主人）的几个项目的 GPU 用量合起来 ÷ 人员权重（算力池配了 `[pools.<id>].member_weights` 时取对应权重，否则为 1），小的先；同一人的项目之间 focus 的先（优先只在同一人的项目之间排前，不越过别人：维护者 2026-11-17 定，#23），再比项目用量 ÷ 项目权重，小的先；项目内先来先跑。放行一个（或成组的成员留下资源）就给它的项目先记上预计的卡·时，同一轮里这个人、这个项目后面的请求随之往后排。不抢占在跑的；独占任务不另排前面。
 - **屏障与回填**：资源够的小请求可以越过在等的大请求；按上面的顺序第一个卡在资源上、等了 `wait_cap_min`（缺省 30 分钟）以上的请求成为屏障，排在它后面的只有预计在它放行前跑完的才放（回填，`fits_before`：现在 + 预计时长 × 1.2 不晚于屏障预计放行的时刻；这个时刻由推演只排它一个算出，`shadow`），其余写“让位”。独占任务留着的卡（主机）上同样可以回填。时长不知道的不回填；占位任务不受屏障限制。
   等了多久只算没被临时指令挡住的时间：挡住期间不算，解除后从那时重新起算（不然 pause 半小时一 resume，队首立刻满 30 分钟成屏障）；单元从申请时刻起算。看不到 GPU（nvidia-smi 没输出）不算卡在资源上、不成屏障。
 - **公平份额**：用量是各项目在所有主机上的 GPU 卡·时，跑过的按半衰期（缺省 24 小时）衰减；在跑的与刚放行的，已跑的部分照样衰减，预计还要跑的整段都算上（开跑先记一笔）。
   卡数按占的份额（`card_share`）：独占整机算这台的全部卡，独占卡算卡数，否则 卡数 × min(1, 估计显存 ÷ 卡的显存)。跑过的读各主机的 `usage.jsonl`（只算记了 `project` 的行），别的主机在跑的读它们 `status.json` 的 `share.run`（按状态里写的 `t`，3 分钟内写的才算，每分钟重读；不看文件修改时间，共享盘服务器的时钟比各容器慢 3 分多钟）。
 - **按人**（#23、#455）：项目算在谁名下由看板定（`fleet.project_people`：项目主人的账号对应的组内人员；认不出人员的账号按账号自己算一人；没有主人的项目归管理员），随 `sched.json` 的 `owner` 发来（项目 → 人员名的短哈希，共享盘上不写名字）。项目权重只在同一人的项目之间起作用；人与人之间默认一人一份，所属算力池配了 `[pools.<id>].member_weights` 时，看板把该池的非 1 人员权重按同一人员键哈希（`fleet.pool_person_weights`）写入该池内各主机的 `sched.json` 的 `person_weight`（池外主机或全均分池不下发，未写的人员缺省按 1 计）。`owner` 里没有的项目（看板上没有的、旧看板没写）合起来算一份，所以全都没写时顺序与按项目比一样。
 - **调度设置**：主机清单的 `[sched]`（`half_life_h`、`wait_cap_min`、`[sched.weight]` 各项目权重，缺省 24、30、1；示例见 [examples/hosts.toml](../examples/hosts.toml)），看板写成各主机的 `sched.json`（另加上面的 `owner` 与池级 `person_weight`），worker 每轮读；缺省值只在 worker。项目权重与优先可在总览调度卡上改，算力池成员权重由内网管理员在算力池编辑抽屉中可视化配置（详见 [fleet.md](fleet.md#算力池)）。
-- **排位**：状态里等待中的任务带 `pos`（第几、轮到它时这人的加权用量 `puse = 人员用量 ÷ 人员权重`、人员权重非 1 时另带 `pw`、优先没有、轮到它时项目的用量 ÷ 权重、是不是屏障、被哪个屏障挡着）与推演的预计开始 `start`；放行时记下等了多久（`wait`，分钟，运行中的状态与 `usage.jsonl` 都有），调度卡算平均等待。
+- **排位**：状态里等待中的任务带 `pos`（第几、命中机主非抢占优先时带 `owner_prio: true`（#481）、轮到它时这人的加权用量 `puse = 人员用量 ÷ 人员权重`、人员权重非 1 时另带 `pw`、优先没有、轮到它时项目的用量 ÷ 权重、是不是屏障、被哪个屏障挡着）与推演的预计开始 `start`；放行时记下等了多久（`wait`，分钟，运行中的状态与 `usage.jsonl` 都有），调度卡算平均等待。
 
 ## 预计时长
 

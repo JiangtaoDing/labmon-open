@@ -76,6 +76,7 @@ ALLOWED_OPS = frozenset({
     "queue_kill",
     "job_log",
     "project_worker_state",
+    "sync_put",
 })
 
 ALLOWED_WORKER_SUBS = frozenset({"ls", "status", "add", "rm", "limit", "fit", "clean"})
@@ -431,6 +432,24 @@ def _load_put(hid: str) -> tuple[dict, str]:
         return {}, ""
     files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
     return files, str(raw.get("sig") or "")
+
+
+def push_put_now(h: dict, files: dict[str, dict], *, timeout: float = 15.0) -> tuple[bool, str]:
+    """将指定 put 文件（如更新后的 sched.json）原子写入待下发缓存，并同步经在线 Agent 落盘到目标机（#481）。"""
+    hid = str(h["id"])
+    clean = {k: v for k, v in (files or {}).items() if isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9._-]+", k) and isinstance(v, dict)}
+    if not clean:
+        return True, ""
+    cur, _ = _load_put(hid)
+    merged = {**cur, **clean}
+    set_put(hid, merged)
+    _, sig = _load_put(hid)
+    if not is_online(hid):
+        return False, f"Agent 主机 {hid} 当前离线"
+    res = dispatch(hid, "sync_put", {"files": clean, "put_sig": sig}, timeout=timeout)
+    if res.get("ok"):
+        return True, ""
+    return False, str(res.get("error") or res.get("out") or f"Agent 主机 {hid} 同步写入配置失败")
 
 
 def register_probe_spec(hid: str, project_id: str, spec: dict) -> None:

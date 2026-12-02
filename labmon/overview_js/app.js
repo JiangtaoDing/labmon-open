@@ -145,7 +145,7 @@ function drawer(r) {
   if (DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) extLeave();
   if (DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) poolLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
   const previous = pane.dataset.section;
   if (html !== DLAST || key !== DKEY) {
@@ -222,6 +222,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.classList?.contains("when-in")) whenInput(e.target);
   if (e.target.dataset?.cf && e.target.type !== "checkbox") cfgInput(e.target, "input");
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
+  if (e.target.dataset?.upickQ) userPickerSearch(e.target);
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
   if (e.target.dataset?.sesstime) sessInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
@@ -421,8 +422,12 @@ document.addEventListener("click", e => {
   if (swk) { if (!swk.disabled) standaloneWkAct(swk.dataset.swk, swk.dataset.id); return; }
   const pk = e.target.closest?.("button[data-pushkind]");
   if (pk && POP?.k === "acc-push") { POP.kind = pk.dataset.pushkind; ACC.err = null; return render(false); }
+  const upk = e.target.closest?.("button[data-upick]");
+  if (upk && !upk.disabled) { userPickerToggle(upk.dataset.upick, upk.dataset.u, upk.dataset.upickMode); return; }
+  const upa = e.target.closest?.("[data-upick-act]");
+  if (upa && !upa.disabled) { userPickerAct(upa.dataset.upickAct, upa.dataset.upickKey); return; }
   const es = e.target.closest?.("button[data-extseg]");
-  if (es && EXT && !es.disabled) { EXT.form[es.dataset.extseg] = es.dataset.val; return render(false); }
+  if (es && EXT && !es.disabled) { extSegAct(es.dataset.extseg, es.dataset.val); return; }
   const ps = e.target.closest?.("button[data-pop-seg]");
   if (ps && POP?.draft && !ps.disabled) { POP.draft[ps.dataset.popSeg] = ps.dataset.val; return render(false); }
   if (e.target.closest?.("[data-alexp]")) { AL_EXP = !AL_EXP; return render(false); }
