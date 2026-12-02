@@ -14,7 +14,7 @@
 | 5 | 本机状态根目录与其下的状态目录 `overview/` | `state.state_root`、`state.state_dir` |
 | 6 | 按文件缓存读出的内容时判文件变没变 | `worker.pure.file_sig`（看板 `state.file_sig` 直接复用：`disk._rows`、`fleetview._hours`、`users._read`、`waits._sig`、`serve.Project._mtimes`、`records._cached_rows`、`records._cached_events`；worker `fsig` 传 `strict=True`：`load_hist`、`queue_durs`、`load_eta`、`list_of`、`list_env`、`qenv`） |
 | 7 | JSON 状态文件；工作台的全局快照 | `state.load_json`、`state.save_json`；`state.snapshot()` |
-| 8 | JSONL | 逐行解析共用 `worker.pure.parse_jsonl`（看板 `state.parse_rows`、`load_rows`、`append_row`（`_lock`，`keep=None` 时不修剪）；worker `load_jsonl`、`append_jsonl`（`flock`）） |
+| 8 | JSONL | 逐行解析共用 `worker.pure.parse_jsonl`（看板 `state.parse_rows`、`load_rows`、`append_rows`、`append_row`（委托 `append_rows`，`_lock`，`keep=None` 时不修剪）；worker `load_jsonl`、`append_jsonl`（`flock`）） |
 | 9 | 组内服务器状态目录里一个 JSON 的读改写 | `fleet.edit_state` |
 | 10 | 时刻的文字与解析 | `config.fmt_time`、`config.parse_time`；命令行的相对写法与到期语义 `__main__.parse_until`；worker 与探针（`probe.py`）各自一份 |
 | 11 | 项目快照多久没更新算过期 | `config.stale_limit`（系数 `STALE_RUNS`、`STALE_PAD_S`；`waits.collector_stale` 调它；`labmon wait` 连不上看板多久提示一次、连回来报 `server_back` 也按它（`WAIT_OFFLINE_MAX_S`、`server_unreachable`），`__main__.cmd_wait` 用本地 monitor.toml 的 `config.brief`）；项目快照的 `thresholds.stale_s`、配置摘要的 `stale`（`serve.Overview.cfg_info`）下发；页面上 `cfAlerts`（overview_js/project.js、`stale.s`、`stale`） |
@@ -240,7 +240,7 @@
 7. **JSON 状态文件；工作台的全局快照**：JSON 状态文件；工作台的全局快照（上一轮 `overview.collect` 写的）
    实现：`state.load_json`、`state.save_json`；`state.snapshot()`
 8. **JSONL**：JSONL（逐行记录、按保留期修剪或 `keep=None` 不修剪；续写的互斥）
-   实现：逐行解析共用 `worker.pure.parse_jsonl`（看板 `state.parse_rows`、`state.load_rows`、`state.append_row` 内有按文件的 `_lock`，`keep=None` 仅追加不修剪；worker `load_jsonl`、`append_jsonl` 用量记录、事件、主机压力历史共用，互斥由调用方加 `flock`）
+   实现：逐行解析共用 `worker.pure.parse_jsonl`（看板 `state.parse_rows`、`state.load_rows`、`state.append_rows`、`state.append_row`（委托 `append_rows`，内有按文件的 `_lock`，`keep=None` 仅追加不修剪）；worker `load_jsonl`、`append_jsonl` 用量记录、事件、主机压力历史共用，互斥由调用方加 `flock`）
 9. **组内服务器状态目录里一个 JSON 的读改写**：组内服务器状态目录里一个 JSON 的读改写（`op.json`、`boot.json`、`people.json`；平台操作线程、HTTP 线程与本机命令行都能改，读改写跨进程互斥）
    实现：`fleet.edit_state`
 10. **时刻的文字与解析**：时刻的文字与解析（页面文案、记录、通知、主机清单、命令行里的时刻；worker 写出的一律 epoch 秒）

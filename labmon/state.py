@@ -7,7 +7,7 @@
 
 - 按文件缓存读出的内容：file_sig 判文件变没变（来自 worker.pure）；
 - JSON 状态文件：load_json、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）；
-- JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、append_row（按保留期修剪；续写的进程内互斥按路径）。
+- JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
 """
 from __future__ import annotations
 
@@ -94,18 +94,26 @@ def load_rows(path: Path) -> list[dict]:
     return parse_rows(path.read_text(encoding="utf-8")) if path.exists() else []
 
 
-def append_row(path: Path, row: dict, keep: float | None = None, t: float = 0, slack: float = 86400) -> None:
-    """续写一行；keep 不为 None 时按保留期整理（首行比保留期还早 slack 秒时去掉保留期以前的，按 t，小时累计按 h）。
-    同一文件的续写与整理在进程内按路径互斥：整理是“读全文 → 修剪 → 覆盖”，不锁的话别的线程同时追加的那行会丢。"""
+def append_rows(path: Path, rows: list[dict], keep: float | None = None, t: float = 0, slack: float = 86400) -> None:
+    """批量续写多行；rows 为空时直接返回。keep 不为 None 时按保留期整理（首行比保留期还早 slack 秒时去掉保留期以前的，按 t，小时累计按 h）。
+    同一文件的续写与整理在进程内按路径互斥：整理是“读全文 → 修剪 → 覆盖”，不锁的话别的线程同时追加的行会丢。"""
+    if not rows:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
+    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
     with _lock(path):
-        with open(path, "a") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text)
         if keep is None:
             return
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             r0 = parse_rows(fh.readline())
         t0 = r0[0].get("t", r0[0].get("h")) if r0 else None
         if t0 is None or t0 < t - keep - slack:
-            rows = [r for r in load_rows(path) if r.get("t", r.get("h", 0)) >= t - keep]
-            write_atomic(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+            kept = [r for r in load_rows(path) if r.get("t", r.get("h", 0)) >= t - keep]
+            write_atomic(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept))
+
+
+def append_row(path: Path, row: dict, keep: float | None = None, t: float = 0, slack: float = 86400) -> None:
+    """续写一行（委托 append_rows）。"""
+    append_rows(path, [row], keep=keep, t=t, slack=slack)

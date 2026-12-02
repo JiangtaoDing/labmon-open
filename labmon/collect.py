@@ -34,7 +34,7 @@ from . import users as U
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, user_hosts, with_queues
 from .fleet import worker_fresh
 from .health import link_step
-from .state import _lock as _state_lock, file_sig, load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, append_rows, file_sig, load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
 from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
@@ -565,8 +565,9 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
                   "groups": [], "alerts": [], "markers": cfg["markers"]}
 
     glob_snap = snapshot() if glob_snap is None else glob_snap   # 工作台的全局快照（上一轮的）：借来的主机现在怎样（borrow.check 算好的）、同机别的项目在 worker 上跑什么
-    raw_by_host = _hosts(cfg, probes, lan is not None and not lan["ok"], glob_snap, snap, state, hist, sd, t)
-    _history(cfg, snap, state, hist, hist_path, t)
+    new_rows: list[dict] = []
+    raw_by_host = _hosts(cfg, probes, lan is not None and not lan["ok"], glob_snap, snap, state, hist, sd, t, new_rows)
+    _history(cfg, snap, state, hist, hist_path, t, new_rows)
     snap["gpu_mine"] = gpu_mine(cfg["id"], [h["id"] for h in snap["hosts"]], glob_snap, t)
     snap["rebalance"] = (glob_snap.get("rebalance") or {}).get(cfg["id"])    # 挪法建议（rebalance.suggest 在工作台那一轮算好的）：_lane 的 borrow_cut 与 _rebalance 用
     # 算力池里这个项目待放的清单为什么还没放、从何时起等（全局快照 pool.lists）：池车道的等待原因与 pool_wait 告警用
@@ -641,7 +642,7 @@ def _owner_can_see_pool(pid: str, pool_id: str, pool_map: dict[str, dict]) -> bo
     return PO.member(U.Ident(owner, role, frozenset(), "internal", ""), pool_id, pool_map=pool_map)
 
 
-def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, state: dict, hist: list, sd: Path, t: float) -> dict:
+def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, state: dict, hist: list, sd: Path, t: float, new_rows: list[dict] | None = None) -> dict:
     """各主机：探针结果到 snap["hosts"]（GPU、cgroup、挂载点、自定义检查），连不上的沿用上次存的 last_probe_*.json 并标过期，
     已归还的只留一张标注卡片；这一轮的采样追加到 hist；连通状态（link_step）与磁盘余量的告警。返回各主机的探针原始结果（车道按它读队列）。"""
     hstate, alerts = state.setdefault("hosts", {}), snap["alerts"]
@@ -730,6 +731,8 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 hd["checks"] = []
             if online:
                 hist.append(rec)
+                if new_rows is not None:
+                    new_rows.append(rec)
             snap["hosts"].append(hd)
             continue
         if h["returned"]:
@@ -835,6 +838,8 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             hd["checks"] = [{"id": c["id"], "label": c["label"], **{k: ck.get(c["id"], {}).get(k) for k in
                                                                    ("state", "out", "detail")}} for c in h["checks"]]
         hist.append(rec)
+        if new_rows is not None:
+            new_rows.append(rec)
         snap["hosts"].append(hd)
     return raw_by_host
 
@@ -912,9 +917,14 @@ def _downsample_history(rows: list[dict], t: float, *, window_s: int = HISTORY_W
     return out, step
 
 
-def _history(cfg: dict, snap: dict, state: dict, hist: list, hist_path: Path, t: float) -> None:
-    """采样历史：写回 history.jsonl（只留 history_hours），长期的区间与每小时利用率（_long_term），快照里带近 24 小时的（超限时保真降采样）。"""
-    write_atomic(hist_path, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in hist))
+HISTORY_PRUNE_SLACK_S = 3600
+
+
+def _history(cfg: dict, snap: dict, state: dict, hist: list, hist_path: Path, t: float, new_rows: list[dict] | None = None) -> None:
+    """采样历史：尾部追加本轮新采样至 history.jsonl（超 history_hours + 1h 时触发一次原子裁剪），
+    长期的区间与每小时利用率（_long_term），快照里带近 24 小时的（超限时保真降采样）。"""
+    rows_to_append = hist if new_rows is None else new_rows
+    append_rows(hist_path, rows_to_append, keep=cfg["history_hours"] * 3600, t=t, slack=HISTORY_PRUNE_SLACK_S)
     _long_term(state, snap, hist, cfg, t)
     snap["history"], hist_step = _downsample_history(hist, t)
     if hist_step is not None:
