@@ -479,6 +479,18 @@ def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since
     return out
 
 
+def records_sig() -> tuple:
+    """记录底层文件（events.jsonl 与 hostlog/*.jsonl）的轻量签名（唯一实现），供 /records.json 与 events.json 缓存失效（#524）。"""
+    sd = state_dir()
+    ev_path = sd / "events.jsonl"
+    hl_dir = sd / "hostlog"
+    try:
+        hl_files = sorted(hl_dir.glob("*.jsonl")) if hl_dir.is_dir() else []
+    except OSError:
+        hl_files = []
+    return (str(sd), file_sig(ev_path), tuple((f.name, file_sig(f)) for f in hl_files))
+
+
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,
             since: float = 0, before: float | None = None, limit: int | None = None, see=None,
             out_cats: Counter | None = None) -> list[dict]:

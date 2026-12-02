@@ -4399,7 +4399,7 @@ class ServePerf518Test(unittest.TestCase):
                                                  headers={"Content-Type": "application/json"}, body=b"{}")
                         self.assertEqual(st_c, 504)
                         self.assertIn("后台仍在采集中", json.loads(b_c)["error"])
-                        spy_cn.assert_called_once_with(fresh=True)
+                        spy_cn.assert_called_once_with(timeout=S.COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
                 finally:
                     srv.shutdown()
                     srv.server_close()
@@ -4480,3 +4480,273 @@ class ServePerf518Test(unittest.TestCase):
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+
+class ServePerf524Test(unittest.TestCase):
+    """#524：首屏 / 与 /p/<id>/ HTML 整页缓存与 304 零重算、用户/入口/配置隔离、/records.json 304 零扫描、
+    /p/<id>/events.json 精确输入签名缓存与失效、POST /collect?fresh 内网 90s vs 公网 45s 及缓存复用。"""
+
+    def _req(self, base, path, *, method="GET", tok=None, headers=None, body=None):
+        hd = {"Accept-Encoding": "identity", **(headers or {})}
+        if tok:
+            hd["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(base + path, data=body, method=method, headers=hd)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+    def _setup_board(self, td: str):
+        from labmon import projects as PJ
+        hf = Path(td) / "hosts.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["amy"]\n'
+            '[fleet]\n[[fleet.servers]]\nid = "s1"\nholder = "Alice"\nssh = "u@203.0.113.11"\nport = 22\npool = "pub"\n',
+            encoding="utf-8",
+        )
+        env = {
+            "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+            "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+        }
+        return hf, env, PJ
+
+    def test_html_cache_304_and_isolation(self):
+        import gzip
+        from labmon import ephemeral as EP
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as td2:
+            _, env, PJ = self._setup_board(td)
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
+                fixtures.add_account("amy", "user", "test", t=1700000000, person="Amy")
+                tok_boss, _ = U.token_add("boss", "t", ["read", "project", "admin"])
+                tok_amy, _ = U.token_add("amy", "t", ["read", "project"])
+                pid = "proj-html"
+                PJ.put_config(pid, f'id = "{pid}"\ntitle = "首屏缓存"\n', owner="boss", by="test")
+                now = time.time()
+                snap_ov = {
+                    "generated": now - 5,
+                    "hosts": [{"id": "h1", "label": "H1</script><!--xss"}],
+                    "projects": [{"id": pid, "title": "首屏缓存"}],
+                    "colors": {pid: "#378ADD"},
+                    "notices": [],
+                    "wake": [],
+                    "fleet": {"servers": [{"id": "s1"}], "mine": []},
+                }
+                save_json(state_dir() / "snapshot.json", snap_ov)
+                psnap = {
+                    "id": pid, "title": "首屏缓存", "generated": now - 5,
+                    "hosts": [{"id": "h1"}], "lanes": [], "jobs": [{"name": "</script>"}], "groups": [], "alerts": [],
+                }
+                save_json(PJ.out_dir(pid) / "snapshot.json", psnap)
+
+                proj = S.Project(pid)
+                srv_lan = S.Server(("127.0.0.1", 0), [proj])
+                srv_pub = S.Listener(("127.0.0.1", 0), srv_lan, "public")
+                threading.Thread(target=srv_lan.serve_forever, daemon=True).start()
+                threading.Thread(target=srv_pub.serve_forever, daemon=True).start()
+                lan = f"http://127.0.0.1:{srv_lan.server_address[1]}"
+                pub = f"http://127.0.0.1:{srv_pub.server_address[1]}"
+                try:
+                    # 1. GET / 首屏命中缓存后 304 零重算、200 复用预压缩 gzip，且 < 安全转义为 \u003c
+                    st, hd1, b1 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st, 200)
+                    self.assertEqual(hd1.get("content-encoding"), "gzip")
+                    html1 = gzip.decompress(b1).decode("utf-8")
+                    self.assertIn(r"\u003c/script>\u003c!--xss", html1)
+                    self.assertIn('"entry": "lan"', html1)
+                    with mock.patch.object(U, "view", side_effect=AssertionError("命中 HTML 缓存不应重跑 U.view")), \
+                            mock.patch.object(C, "render_page_raw", side_effect=AssertionError("命中 HTML 缓存不应重渲染")):
+                        st304, _, b304 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
+                        self.assertEqual((st304, b304), (304, b""))
+                        st200, hd2, b2 = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+                        self.assertEqual((st200, hd2["etag"], b2), (200, hd1["etag"], b1))
+
+                    # 2. GET /p/<id>/ 命中缓存后 304 零重算、零读盘
+                    st_p, hd_p, b_p = self._req(lan, f"/p/{pid}/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st_p, 200)
+                    html_p = gzip.decompress(b_p).decode("utf-8")
+                    self.assertIn("<title>首屏缓存</title>", html_p)
+                    self.assertIn(r"\u003c/script>", html_p)
+                    with mock.patch.object(C, "render_page_raw", side_effect=AssertionError("命中项目 HTML 缓存不应重渲染")), \
+                            mock.patch.object(Path, "read_bytes", side_effect=AssertionError("命中项目 HTML 缓存不应读盘")):
+                        st_p3, _, b_p3 = self._req(lan, f"/p/{pid}/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_p["etag"]})
+                        self.assertEqual((st_p3, b_p3), (304, b""))
+
+                    # 3. 切换用户（amy vs boss）与切换入口（lan vs public）严格隔离，绝不串缓存
+                    st_u, hd_u, b_u = self._req(lan, "/", tok=tok_amy, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st_u, 200)
+                    self.assertNotEqual(hd_u["etag"], hd1["etag"])
+                    html_u = gzip.decompress(b_u).decode("utf-8")
+                    self.assertIn('"role": "user"', html_u)
+                    self.assertNotIn("s1", html_u)
+
+                    st_pub, hd_pub, b_pub = self._req(pub, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st_pub, 200)
+                    self.assertNotEqual(hd_pub["etag"], hd1["etag"])
+                    self.assertIn('"entry": "public"', gzip.decompress(b_pub).decode("utf-8"))
+
+                    # 4. 修改个人 Colab / 权限或模板签名后立即失效
+                    EP.save_colab("boss", {"balance": 88.0}, t=now)
+                    st_c, hd_c, _ = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd1["etag"]})
+                    self.assertEqual(st_c, 200)
+                    self.assertNotEqual(hd_c["etag"], hd1["etag"])
+
+                    with mock.patch.object(C, "asset_sig", return_value=("fake-shell-v2",)), \
+                            mock.patch.object(C, "render_page_raw", wraps=C.render_page_raw) as spy_render:
+                        st_s, _, _ = self._req(lan, "/", tok=tok_boss, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_c["etag"]})
+                        self.assertIn(st_s, (200, 304))
+                        self.assertEqual(spy_render.call_count, 1)  # 模板签名变化必然触发缓存失效并重渲染
+                    # 5. 切换 LABMON_STATE 不串缓存
+                    _, env2, _ = self._setup_board(td2)
+                    with mock.patch.dict(os.environ, env2):
+                        self.assertIsNone(S._overview_packed(U.Ident("boss", "admin", frozenset({"read"}), "token", "t1")))
+                finally:
+                    srv_pub.shutdown()
+                    srv_pub.server_close()
+                    srv_lan.shutdown()
+                    srv_lan.server_close()
+
+    def test_records_and_events_exact_sig_cache_304(self):
+        import gzip
+        from labmon import records as RC
+        from labmon import state as ST
+        with tempfile.TemporaryDirectory() as td:
+            _, env, PJ = self._setup_board(td)
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
+                fixtures.add_account("amy", "user", "test", t=1700000000, person="Amy")
+                tok_boss, _ = U.token_add("boss", "t", ["read", "project", "admin"])
+                tok_amy, _ = U.token_add("amy", "t", ["read", "project"])
+                pid = "proj-ev"
+                PJ.put_config(pid, f'id = "{pid}"\ntitle = "事件缓存"\n', owner="boss", by="test")
+                now = time.time()
+                snap_ov = {
+                    "generated": now - 5,
+                    "hosts": [{"id": "h1", "label": "H1", "status": {"t": now - 5, "info": {"gpus": [{"i": 0, "uuid": "G0"}]}, "running": [], "plan": {"lanes": []}}}],
+                    "projects": [{"id": pid, "title": "事件缓存"}],
+                    "colors": {pid: "#378ADD", "other": "#D85A30"},
+                    "notices": [],
+                    "wake": [],
+                    "occ": {"h1": [{"p": "other", "n": "j1", "lane": None, "t0": now - 3600, "t1": now - 600, "g": [0], "st": "done"}]},
+                }
+                save_json(state_dir() / "snapshot.json", snap_ov)
+                save_json(PJ.out_dir(pid) / "snapshot.json", {
+                    "id": pid, "title": "事件缓存", "generated": now - 5,
+                    "hosts": [{"id": "h1"}], "lanes": [], "jobs": [], "groups": [], "alerts": [],
+                })
+                RC.log_events([{"kind": "config", "host": "h1", "msg": "改配置1"}, {"kind": "op_done", "msg": "仅管理员可见"}], t=now - 60)
+
+                proj = S.Project(pid)
+                srv = S.Server(("127.0.0.1", 0), [proj])
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                try:
+                    # 1. /records.json 命中缓存后 304 零扫描短路，新事件写入立即失效，用户严格隔离
+                    st_r, hd_r, _ = self._req(base, "/records.json?limit=50&cats=1", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st_r, 200)
+                    with mock.patch.object(S, "records", side_effect=AssertionError("命中 /records.json 缓存不应重扫")):
+                        st_r3, _, b_r3 = self._req(base, "/records.json?limit=50&cats=1", tok=tok_boss,
+                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": hd_r["etag"]})
+                        self.assertEqual((st_r3, b_r3), (304, b""))
+                    st_ru, hd_ru, b_ru = self._req(base, "/records.json?limit=50&cats=1", tok=tok_amy)
+                    self.assertEqual(st_ru, 200)
+                    self.assertNotEqual(hd_ru["etag"], hd_r["etag"])
+                    self.assertNotIn("仅管理员可见", b_ru.decode("utf-8"))
+                    RC.log_events([{"kind": "config", "host": "h1", "msg": "改配置2"}], t=now - 10)
+                    st_r2, hd_r2, b_r2 = self._req(base, "/records.json?limit=50&cats=1", tok=tok_boss,
+                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": hd_r["etag"]})
+                    self.assertEqual(st_r2, 200)
+                    self.assertNotEqual(hd_r2["etag"], hd_r["etag"])
+                    dec_r2 = gzip.decompress(b_r2).decode("utf-8") if hd_r2.get("content-encoding") == "gzip" else b_r2.decode("utf-8")
+                    self.assertIn("改配置2", dec_r2)
+
+                    # 2. /p/<id>/events.json 精确签名缓存：超过原 15s TTL 后仍 304 零重算
+                    st_e2, hd_e2, _ = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st_e2, 200)
+                    st_e30, hd_e30, _ = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st_e30, 200)
+                    with mock.patch.object(S.time, "time", return_value=now + 120), \
+                            mock.patch.object(S, "proj_events", side_effect=AssertionError("底层未变不应重算 proj_events")):
+                        st_e2_304, _, b_e2_304 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok_boss,
+                                                           headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e2["etag"]})
+                        self.assertEqual((st_e2_304, b_e2_304), (304, b""))
+                        st_e30_304, _, b_e30_304 = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss,
+                                                             headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
+                        self.assertEqual((st_e30_304, b_e30_304), (304, b""))
+
+                    # 3. days > 7 时新增主机 usage/*.jsonl 记录 → 立即失效返回新占用
+                    ST.append_rows(ST.usage_file("h1"), [{"s": round(now) - 10 * 86400 - 3600, "t": round(now) - 10 * 86400, "p": "other", "n": "old_job", "g": ["G0"], "gi": [0], "st": "done"}])
+                    st_e30_new, hd_e30_new, b_e30_new = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss,
+                                                                  headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
+                    self.assertEqual(st_e30_new, 200)
+                    self.assertNotEqual(hd_e30_new["etag"], hd_e30["etag"])
+                    dec_e30 = json.loads(gzip.decompress(b_e30_new) if hd_e30_new.get("content-encoding") == "gzip" else b_e30_new)
+                    self.assertGreaterEqual(len(dec_e30["occ"]["h1"]), 1)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_collect_fresh_timeout_lan_vs_public_and_cache_reuse(self):
+        import gzip
+        with tempfile.TemporaryDirectory() as td:
+            _, env, PJ = self._setup_board(td)
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
+                tok, _ = U.token_add("boss", "t", ["read", "project", "admin"])
+                pid = "proj-col"
+                PJ.put_config(pid, f'id = "{pid}"\ntitle = "采集超时"\n', owner="boss", by="test")
+                now = time.time()
+                save_json(state_dir() / "snapshot.json", {
+                    "generated": now, "hosts": [], "projects": [], "colors": {}, "notices": [], "wake": [], "pad": "x" * 2048,
+                })
+                save_json(PJ.out_dir(pid) / "snapshot.json", {
+                    "id": pid, "title": "采集超时", "generated": now, "hosts": [], "lanes": [], "jobs": [], "groups": [], "alerts": [],
+                })
+                proj = S.Project(pid)
+                srv_lan = S.Server(("127.0.0.1", 0), [proj])
+                srv_pub = S.Listener(("127.0.0.1", 0), srv_lan, "public")
+                threading.Thread(target=srv_lan.serve_forever, daemon=True).start()
+                threading.Thread(target=srv_pub.serve_forever, daemon=True).start()
+                lan = f"http://127.0.0.1:{srv_lan.server_address[1]}"
+                pub = f"http://127.0.0.1:{srv_pub.server_address[1]}"
+                hd_js = {"Content-Type": "application/json", "Accept-Encoding": "gzip"}
+                try:
+                    # 1. 内网 fresh=1 用 90s，非 fresh 用 45s；公网无论是否 fresh 均 45s
+                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done") as spy_ov:
+                        st, _, _ = self._req(lan, "/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
+                        self.assertEqual(st, 200)
+                        spy_ov.assert_called_once_with(timeout=S.COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
+                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done") as spy_ov:
+                        st, _, _ = self._req(lan, "/collect", method="POST", tok=tok, headers=hd_js, body=b"{}")
+                        self.assertEqual(st, 200)
+                        spy_ov.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=False)
+                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done") as spy_ov:
+                        st, _, _ = self._req(pub, "/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
+                        self.assertEqual(st, 200)
+                        spy_ov.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=True)
+
+                    with mock.patch.object(proj, "collect_now", return_value="done") as spy_p:
+                        self._req(lan, f"/p/{pid}/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
+                        spy_p.assert_called_once_with(timeout=S.COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
+                    with mock.patch.object(proj, "collect_now", return_value="done") as spy_p:
+                        self._req(pub, f"/p/{pid}/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
+                        spy_p.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=True)
+
+                    # 2. POST /collect 非 cached 直接复用 /overview.json 缓存与预压缩 gzip；cached 正确附带 cached=True
+                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done"), \
+                            mock.patch.object(U, "view", side_effect=AssertionError("命中 overview 缓存不应重跑 U.view")):
+                        st_ok, hd_ok, b_ok = self._req(lan, "/collect?fresh", method="POST", tok=tok, headers=hd_js, body=b"{}")
+                        self.assertEqual(st_ok, 200)
+                        self.assertEqual(hd_ok.get("content-encoding"), "gzip")
+                        self.assertNotIn("cached", json.loads(gzip.decompress(b_ok)))
+                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="cached"):
+                        st_ca, hd_ca, b_ca = self._req(lan, "/collect", method="POST", tok=tok, headers=hd_js, body=b"{}")
+                        self.assertEqual(st_ca, 200)
+                        dec_ca = json.loads(gzip.decompress(b_ca) if hd_ca.get("content-encoding") == "gzip" else b_ca)
+                        self.assertTrue(dec_ca.get("cached"))
+                finally:
+                    srv_pub.shutdown()
+                    srv_pub.server_close()
+                    srv_lan.shutdown()
+                    srv_lan.server_close()

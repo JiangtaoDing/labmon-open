@@ -571,6 +571,24 @@ class SinglePassRecordsAndLayerCachesTest(unittest.TestCase):
         rows[0]["id"] = "mutated"
         self.assertEqual(PJ.archived_rows()[0]["id"], "proj-a")
 
+    def test_records_sig_tracks_events_hostlog_and_state_dir(self):
+        """#524：records_sig 跟踪 events.jsonl、hostlog/*.jsonl 变更，且跨 LABMON_STATE 路径隔离。"""
+        s0 = RC.records_sig()
+        self.assertEqual(s0, RC.records_sig())
+        RC.log_events([{"kind": "config", "msg": "ev1"}], t=1700000100)
+        s1 = RC.records_sig()
+        self.assertNotEqual(s1, s0)
+        hl_dir = ST.state_dir() / "hostlog"
+        hl_dir.mkdir(parents=True, exist_ok=True)
+        ST.append_row(hl_dir / "h1.jsonl", {"t": 1700000200, "kind": "start", "msg": "j1"}, RC.EVENT_KEEP_S, 1700000200)
+        s2 = RC.records_sig()
+        self.assertNotEqual(s2, s1)
+        ST.append_row(hl_dir / "h2.jsonl", {"t": 1700000300, "kind": "done", "msg": "j2"}, RC.EVENT_KEEP_S, 1700000300)
+        s3 = RC.records_sig()
+        self.assertNotEqual(s3, s2)
+        with tempfile.TemporaryDirectory() as other_td, mock.patch.dict(os.environ, {"LABMON_STATE": other_td}):
+            self.assertNotEqual(RC.records_sig(), s3)
+
 
 if __name__ == "__main__":
     unittest.main()

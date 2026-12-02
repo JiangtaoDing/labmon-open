@@ -67,6 +67,8 @@ UP_S = 60              # 重启后最多等多久服务答得上（远端另加�
 AGE_OK = 90            # worker 状态多旧还算在写（worker 每 10 秒写一次）
 SETTLE_S = 120         # 采集、拉起之后最多等这么久，等出晚于采集请求的快照、晚于拉起的 worker 状态（#70）
 SETTLE_POLL_S = 10     # 其间多久再采一次（worker 每 10 秒写一次状态）
+COLLECT_POLL_S = 3     # POST /collect?fresh 返回 504 后轮询 /overview.json 的间隔（秒，#524）
+COLLECT_POLL_MAX_S = 90  # POST /collect?fresh 返回 504 后最多轮询等待多久（秒，#524）
 MAX_LINES = 15         # 结论最多几行（带上去的提交多了只列几个）
 SMOKE = ROOT / "tests" / "pages" / "smoke.js"
 TEST_ENV = ("LABMON_STATE", "LABMON_HOSTS", "LABMON_LAN")   # 测试用的变量：带着它们跑，平台操作会从临时目录判断、拉 worker 按假清单，一律拒绝
@@ -418,6 +420,7 @@ def page_check(snap: dict) -> tuple[bool | None, str]:
 
 
 def collect() -> dict | None:
+    req_t0 = clock()
     try:
         code, body = http("POST", "/collect?fresh", timeout=600)
     except IncompleteRead:
@@ -427,10 +430,27 @@ def collect() -> dict | None:
         except IncompleteRead:
             say("采集响应再次未收全")
             return None
-    try:
-        return json.loads(body) if code == 200 else None
-    except ValueError:
-        return None
+    if code == 200:
+        try:
+            return json.loads(body)
+        except ValueError:
+            return None
+    if code == 504:
+        say("采集接口超时（504），轮询等待后台采集完成")
+        t0 = _now()
+        while True:
+            gcode, gbody = http("GET", "/overview.json", timeout=15)
+            if gcode == 200:
+                try:
+                    snap = json.loads(gbody)
+                except ValueError:
+                    snap = None
+                if isinstance(snap, dict) and (snap.get("generated") or 0) > req_t0:
+                    return snap
+            if _now() - t0 >= COLLECT_POLL_MAX_S:
+                return None
+            _sleep(COLLECT_POLL_S)
+    return None
 
 
 def wait_up(off: int) -> bool:

@@ -1918,10 +1918,15 @@ def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[st
     return assets, shells
 
 
+def asset_sig() -> tuple:
+    """前端静态资源与模板源文件的签名（唯一实现），用于静态资源与首屏 HTML 缓存失效（#524）。"""
+    return tuple(file_sig(p) for p in _asset_sources())
+
+
 def _asset_bundle() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[str, str]]:
     global _ASSET_CACHE
     with _ASSET_LOCK:
-        sig = tuple(file_sig(p) for p in _asset_sources())
+        sig = asset_sig()
         if _ASSET_CACHE is None or _ASSET_CACHE[0] != sig:
             assets, shells = _build_static_assets()
             _ASSET_CACHE = (sig, assets, shells)
@@ -1936,7 +1941,7 @@ def static_assets() -> dict[str, tuple[bytes, bytes, str]]:
 def _inline_template(tpl: str) -> str:
     """按源文件签名缓存离线单文件内联模板，避免 write_page 每次重复读盘 12 个前端源文件（#519）。"""
     with _ASSET_LOCK:
-        sig = tuple(file_sig(p) for p in _asset_sources())
+        sig = asset_sig()
         cached = _INLINE_CACHE.get(tpl)
         if cached is not None and cached[0] == sig:
             return cached[1]
@@ -1954,21 +1959,32 @@ def _page_shell(tpl: str, asset_prefix: str | None) -> str:
     return _inline_template(tpl)
 
 
+def fill_raw(html: str, slot: str, raw_json: str) -> str:
+    """把页面里的 /*__<slot>__*/null 换成已序列化的 JSON 字符串（第一处，仅做 < -> \\u003c 安全转义，#524）。"""
+    return html.replace(f"/*__{slot}__*/null", raw_json.replace("<", "\\u003c"), 1)
+
+
 def fill(html: str, slot: str, data, *, compact: bool = False) -> str:
     """把页面里的 /*__<slot>__*/null 换成数据（第一处）：数据里的 < 一律写成 \\u003c，任务名、日志里的 </script>、<!-- 都不能让浏览器提前结束脚本。
     DATA 在渲染时填（render_page，HTTP 拆分模式传 compact=True 省去冗余空格）；ME（看板账号，#160）由看板服务发页面时按请求填（serve.Handler._page）。"""
     dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if compact else json.dumps(data, ensure_ascii=False)
-    return html.replace(f"/*__{slot}__*/null", dump.replace("<", "\\u003c"), 1)
+    return fill_raw(html, slot, dump)
+
+
+def render_page_raw(tpl: str, raw_json: str, title: str | None = None, asset_prefix: str | None = None) -> str:
+    """用已序列化的 JSON 字符串填充页面模板（跳过 json.dumps），供 HTTP 首屏 HTML 缓存复用响应字节（#524）。"""
+    html = fill_raw(_page_shell(tpl, asset_prefix), "DATA", raw_json)
+    if title:
+        html = html.replace("<title>labmon</title>", f"<title>{_esc(title)}</title>", 1)
+    return html
 
 
 def render_page(tpl: str, data: dict, title: str | None = None, asset_prefix: str | None = None) -> str:
     """把模板（page.html / overview.html / login.html）渲染成静态页：
     - asset_prefix 为 None（默认，file:// 离线导出与预览）：单文件内联所有脚本与样式；
     - asset_prefix 非空（HTTP 服务模式，如 'assets/' 或 '../../assets/'，#460、#519）：拆出带内容哈希的静态 JS/CSS，仅内联紧凑 JSON DATA 与 ME。"""
-    html = fill(_page_shell(tpl, asset_prefix), "DATA", data, compact=asset_prefix is not None)
-    if title:
-        html = html.replace("<title>labmon</title>", f"<title>{_esc(title)}</title>", 1)
-    return html
+    dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if asset_prefix is not None else json.dumps(data, ensure_ascii=False)
+    return render_page_raw(tpl, dump, title=title, asset_prefix=asset_prefix)
 
 
 def write_page(tpl: str, data: dict, f: Path, title: str | None = None) -> Path:

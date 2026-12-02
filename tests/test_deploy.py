@@ -663,10 +663,60 @@ class HttpTest(unittest.TestCase):
                         worker.join()
                 self.assertEqual(seen, ["/collect?fresh"] * 2)
 
+    def test_collect_504_polls_overview_until_fresh(self):
+        """#524：POST /collect?fresh 返回 504 时，轮询 GET /overview.json 直到 generated > req_t0 即返回新快照。"""
+        now = [1000.0]
+        sleeps: list[float] = []
+        polls = [0]
+        fresh_snap = {"generated": 1007.0, "hosts": [{"id": "a"}], "projects": []}
+
+        def fake_http(method, path, timeout=30, body=None):
+            if method == "POST" and path == "/collect?fresh":
+                return 504, b'{"error": "\xe9\x87\x87\xe9\x9b\x86\xe8\xb6\x85\xe6\x97\xb6"}'
+            if method == "GET" and path == "/overview.json":
+                polls[0] += 1
+                if polls[0] < 3:
+                    return 200, json.dumps({"generated": 999.0, "hosts": []}).encode()
+                return 200, json.dumps(fresh_snap).encode()
+            raise AssertionError(f"unexpected {method} {path}")
+
+        def fake_sleep(s):
+            sleeps.append(s)
+            now[0] += s
+
+        with mock.patch.object(DP, "_now", side_effect=lambda: now[0]), \
+                mock.patch.object(DP, "_sleep", side_effect=fake_sleep), \
+                mock.patch.object(DP, "http", side_effect=fake_http), \
+                mock.patch.object(DP, "say"):
+            got = DP.collect()
+        self.assertEqual(got, fresh_snap)
+        self.assertEqual(polls[0], 3)
+        self.assertEqual(sleeps, [DP.COLLECT_POLL_S, DP.COLLECT_POLL_S])
+
+    def test_collect_504_poll_times_out_after_max_s(self):
+        """#524：POST /collect?fresh 返回 504 后若 /overview.json 一直不前进，最多轮询 COLLECT_POLL_MAX_S 秒后返回 None。"""
+        now = [2000.0]
+
+        def fake_http(method, path, timeout=30, body=None):
+            if method == "POST" and path == "/collect?fresh":
+                return 504, b"{}"
+            if method == "GET" and path == "/overview.json":
+                return 200, json.dumps({"generated": 1995.0, "hosts": []}).encode()
+            raise AssertionError(f"unexpected {method} {path}")
+
+        with mock.patch.object(DP, "_now", side_effect=lambda: now[0]), \
+                mock.patch.object(DP, "_sleep", side_effect=lambda s: now.__setitem__(0, now[0] + s)), \
+                mock.patch.object(DP, "http", side_effect=fake_http), \
+                mock.patch.object(DP, "say"):
+            got = DP.collect()
+        self.assertIsNone(got)
+        self.assertGreaterEqual(now[0] - 2000.0, DP.COLLECT_POLL_MAX_S)
+        self.assertLessEqual(now[0] - 2000.0, DP.COLLECT_POLL_MAX_S + DP.COLLECT_POLL_S)
+
     def test_post_passes_serve_gate(self):
         """deploy.http 的 POST 过得了看板的防跨站检查（#158：只认 application/json 的 POST）：起一个没有项目的看板服务（端口 0），不碰 8765。"""
         import threading
-        from labmon.serve import Server
+        from labmon.serve import COLLECT_FRESH_LAN_TIMEOUT, Server
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LABMON_STATE": td}):
             from fixtures import make_token
             os.environ["LABMON_TOKEN"] = make_token(scopes=("deploy",))      # 部署令牌（#160）：deploy.http 带上它
@@ -676,7 +726,7 @@ class HttpTest(unittest.TestCase):
                 with mock.patch.object(DP.config, "PORT", srv.server_address[1]), \
                         mock.patch.object(srv.overview, "collect_now", return_value=None) as go:
                     self.assertEqual(DP.http("POST", "/collect?fresh", timeout=10)[0], 504)      # 进了路由（桩回“采集超时”），没被 415 挡掉
-                    go.assert_called_once_with(fresh=True)
+                    go.assert_called_once_with(timeout=COLLECT_FRESH_LAN_TIMEOUT, fresh=True)
                     self.assertEqual(DP.http("GET", "/fleet/op.json", timeout=10)[0], 200)
             finally:
                 srv.shutdown()
