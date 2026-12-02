@@ -35,12 +35,17 @@ Closes #
 - [ ] `python -m unittest discover -s tests`（带 `LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off`，`LABMON_STATE` 指到临时目录）
 - [ ] `flake8 --select=F --max-line-length=200 labmon tools`
 - [ ] 新用例在旧代码上会失败
+- [ ] 跨模块消费上游结构（如 `_host_entry()`、`collect()`）：已补真实上游构造器集成断言（含配置态与快照态分类等价性），不只用手写简化 mock dict；无关写“无关”
 - [ ] 跨主机的逻辑：多主机用例（`tests/fixtures.Hosts`）
 - [ ] 改了页面：`tests/pages` 补了快照与断言，在内置浏览器里用离线预览（`tests/pages/preview.py`，见 AGENTS.md「怎么测」与 tests/pages/README.md）逐个路由核对，`read_console_messages` 没有报错；看过桌面与窄屏（`resize_window` 的 mobile，375 宽）两档：写明路由、结果及本任务开的标签与预览服务是否已清理（`gh` 传不了图片，不把截图提交进分支；只允许提交合成离线预览截图，提交前核对画面不含私人信息）
 
-**唯一实现表**
+**唯一实现表与判定清盘**
 - [ ] 对照 docs/concepts.md 的唯一实现表搜过，没有第二份；新增或扩展了表里哪一项：
+- [ ] 新增或改写概念判定函数：已全仓 `/usr/bin/grep` 清除残余手写判断（不留配置/快照混用分支）；无关写“无关”
 
 **文档**
 - [ ] 文档在本 PR 里一起改了（不另开 PR 补）；行为变了的地方已同步、旧说法已删：README.md / docs/workbench.md / docs/worker.md / docs/fleet.md / docs/schema.md / docs/scheduler.md（设计与依据）/ skills/lab-experiments/SKILL.md / AGENTS.md / docs/concepts.md（唯一实现表）/ docs/workflow.html（改了工作流时）
-- [ ] 改了用户看得到的功能或算法：已同步 docs/intro.html（说法、示意图、数字；合并后由落到 main 的 agent 核对 HTML 文档，见 AGENTS.md「项目介绍页」）；没改的写“无关”
+- [ ] 改了用户可见行为或权限：已核对文档四件套（`docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`，合并后由落到 main 的 agent 核对 HTML 文档，见 AGENTS.md「项目介绍页」）；没改的写“无关”
+
+**返工复审清盘**（仅收到审查意见返工时填写）
+- [ ] 收到 P1/P2 审查意见时已做「同模式全仓扫查」（同类调用点、分支、文档一次修齐）并写明清盘范围；若触发「2 轮返工熔断」（连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工提交 ≥ 3 次未收敛），已停手并向总控提交根因复盘：
