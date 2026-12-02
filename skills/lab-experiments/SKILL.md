@@ -147,7 +147,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
   5. 遇 `pool_wait:` 且名下无自用主机时，先跑 `labmon worker status pool[:<id>]` 与 `labmon worker fit pool[:<id>] <目录> <清单> --list --project <id>` 核对硬件/资源需求，按需调低资源配置、拆分任务或联系管理员。
 - 仅禁止 `--gpus` 与成组起跑 `gang=`（默认 `--stop boundary` 与占位任务 `hold_*` 均可入池）；代码与数据须放在该池共用的共享盘。
 - 独占共有池（缺省 `exclusive = true`）禁止直接对池内单台主机执行 `worker add`；可通过 `labmon worker status pool[:<id>]`、`labmon worker fit pool[:<id>] <目录> <清单> --list --project <id>` 与 `labmon host list` 查看池状态。
-- 交付后照常挂 `labmon wait`，池内自动落机、窃取与撤离不打扰会话；若全池放不下（`pool_wait:...:nofit`）或等待超 2 小时（`pool_wait:`），有自用主机可按需转回，无自用主机则按上文第 5 步核对并调整。池内清单的新建、调并行度与增删挪行一律走 `labmon queue ls / new / par / add / rm / move`，不直接手改 `.txt` / `.env`。
+- 交付后照常挂 `labmon wait`，池内未开跑清单的自动落机、窃取与撤离不打扰会话；若单条长清单已在某机开跑而同池仍有空闲机，看板会发出指向 `pool[:<id>]` 的 `rebalance:` 拆分建议，按建议执行 `labmon queue new pool[:<id>] <新清单.txt> --env-from <原清单> --project <id>` + `labmon queue move --from pool[:<id>]:<原清单> --to pool[:<id>]:<新清单.txt>` 将未跑队尾拆出即可由池自动落机；若全池放不下（`pool_wait:...:nofit`）或等待超 2 小时（`pool_wait:`），有自用主机可按需转回，无自用主机则按上文第 5 步核对并调整。池内清单的新建、调并行度与增删挪行一律走 `labmon queue ls / new / par / add / rm / move`（独占池目标一律写 `pool` / `pool:<id>`），不直接手改 `.txt` / `.env`。
 - 撤回用 `labmon worker rm pool[:<id>] <目录> <清单>`；转回自用主机直接在自用主机 `worker add`。
 
 ## 临时算力（Colab 等无共享盘主机）

@@ -40,10 +40,10 @@ class OffersMixin:
                                                    if x.strip() and not re.match(r"\s*(export\s+)?QUEUE_(STATE|LOGS)=", x)) or None)
         return os.path.normpath(root), c[1]
 
-    def proj_lanes(self, host, todo, plan, running, held=(), include_pool=False, skip_pool=None):
+    def proj_lanes(self, host, todo, plan, running, held=(), include_pool=False, only_pool=None, pool_busy_only=False, external=()):
         """一台主机上各清单还没跑完的部分与预计何时跑完（offers 用）：还会跑的行取那台状态里的 todo（list_state；本机取 self.todo），
         预计时刻取那台的推演（本机取这一次或假设的推演）。[{host, root, queue, project, pend [(任务, 资源提示, 推演的开始, 结束)], run（在跑那个的
-        预计结束；没有在跑的为 0）, end, state, dep（unknown 是因为推演停在依赖上）, why, unread, pool}]。
+        预计结束；没有在跑的为 0）, end, state, dep（unknown 是因为推演停在依赖上）, why, unread, pool, busy}]。
         - end：这条清单预计何时跑完（在跑的与没跑完的预计结束里最晚的；有一个不知道、或 state 是 unknown 就是 None）；
         - state：ok 照常在排；trapped 有没跑完的在推演里排不上（plan 写了 stuck：放不下、时长不明、截止前跑不完…），或被持久的临时指令挡住
           （约定归还、续租截止、drain、只给别的项目用：held 里的，或 todo 的 held 是 drain），在原处跑不了，可以挪（维护者 2026-11-08 定：续租截止
@@ -51,20 +51,30 @@ class OffersMixin:
           那台说不出何时跑完、前面的占位任务不知道何时放行；挪走的行带着同样的 after=，不是原处跑不了，#183）：不知道原处何时放行，不挪（why 写原因），
           整批推不出（#25）。对方此刻超出预留的清单照常推演（forecast），不在这两种里；
         - 资源提示为 None：清单文件里没有这一行（刚剪过）或读不到清单（unread），不挪。同名的行取第一条（first_rows）。
-        - include_pool（默认 False）：默认跳过算力池放的清单（#79，own、local_offers、try_move 零变化）；仅 offers 读取别的主机且本机为池外主机时传 True（#498），
-          skip_pool 指定要跳过的池 id。
+        - include_pool（默认 False）：默认跳过算力池放的清单（#79）；offers 计算本机 own 与 try_move 时传 True 反映真实负载（#516）；
+          读取别的主机时池外主机传 include_pool=True（#498），同池主机传 include_pool=True, only_pool=self_pool, pool_busy_only=True，
+          仅纳入已在原机开跑（running 或 external 非空）的同池长清单，未开跑池清单留给 pool.tick 整条空闲窃取（#516）。
         清单暂停（paused）、项目在那台暂停（pause）的不列：用户有意停的，不当成要均衡的活，也不算进整批何时跑完（同项目看板的全部完成）。
-        running：(目录, 清单) → 在跑的任务名的集合（并行清单有几个，#147）；held：等待项被临时指令挡住的 (目录, 清单)（那台状态的 waiting[].held；本机取 forecast 的等待请求）。"""
+        running：(目录, 清单) → 在跑的任务名的集合（并行清单有几个，#147）；external：旧 gpu_queue.sh 在跑的 (目录, 清单) 集合（同 pool.py busy 口径）；
+        held：等待项被临时指令挡住的 (目录, 清单)（那台状态的 waiting[].held；本机取 forecast 的等待请求）。"""
         pl = {(ln.get("root"), ln.get("queue")): ln for ln in plan.get("lanes") or [] if ln.get("kind") == "queue"}
+        ext = set(external or ())
         out = []
         for ln in todo:
-            lp_pool = ln.get("pool")
+            lp_raw = ln.get("pool")
+            lp_pool = _P.POOL if lp_raw is True else (str(lp_raw) if lp_raw else None)
             if not ln.get("queue") or ln.get("held") in ("paused", "pause"):
-                continue
-            if lp_pool and (not include_pool or (skip_pool and lp_pool == skip_pool)):   # 算力池放的（#79/#498）：默认与同池跳过，仅池外主机读取别机时纳入
                 continue
             key = (ln["root"], ln["queue"])
             cur = running.get(key) or set()
+            busy = bool(cur) or key in ext
+            if lp_pool:
+                if not include_pool:
+                    continue
+                if only_pool is not None and lp_pool != only_pool:
+                    continue
+                if pool_busy_only and not busy:
+                    continue
             rows = self.list_of(os.path.join(ln["root"], ln["queue"]))
             hs = _Q.first_rows(rows or [])
             times = {j["name"]: j for j in (pl.get(key) or {}).get("jobs") or []}
@@ -84,7 +94,7 @@ class OffersMixin:
             par_dep_win = slots if par > 1 and slots > 0 and len(pend) > slots and all(self.dep_waiting(ln["project"], x[1]) for x in pend[:slots]) else 0
             out.append({"host": host, "root": ln["root"], "queue": ln["queue"], "project": ln["project"], "pend": pend, "run": run,
                         "end": None if None in ts or state == "unknown" else max(ts), "state": state, "dep": bool(dep), "unread": rows is None, "why": why,
-                        "par_dep_win": par_dep_win, "pool": lp_pool})
+                        "par_dep_win": par_dep_win, "pool": lp_pool, "busy": busy})
         return out
 
     def offers(self, qs, base, now, pol, focus, use, info, held=(), card_cap=None, guest_whole=None, owner_extra=None):
@@ -109,27 +119,33 @@ class OffersMixin:
         for j in self.running.values():
             if j.get("q"):
                 mine.setdefault((j["q"]["root"], j["q"]["jobs"]), set()).add(j["name"])
-        own = self.proj_lanes(self.host, self.todo, self.plan, mine, held)
-        self_pool = (pol.get("pool") if isinstance(pol, dict) else None) or None
-        inc_pool = not self_pool
+        mine_ext = {(e["q"]["root"], e["q"]["jobs"]) for e in (getattr(self, "ext", None) or {}).values() if e.get("q")}
+        own = self.proj_lanes(self.host, self.todo, self.plan, mine, held, include_pool=True, external=mine_ext)
+        self_pool_raw = pol.get("pool") if isinstance(pol, dict) else None
+        self_pool = _P.POOL if self_pool_raw is True else (str(self_pool_raw) if self_pool_raw else None)
         others, waiters = [], self.dep_waiters(sim=True)
         for h, st in sorted(self.peer_st.items()):
             run = {}
             for j in st.get("running") or []:
                 run.setdefault((j.get("root"), j.get("queue")), set()).add(j["name"])
+            ext = {(j.get("root"), j.get("queue")) for j in st.get("external") or [] if j.get("root") and j.get("queue")}
             hd = {(w.get("root"), w.get("queue")) for w in st.get("waiting") or [] if w.get("held")}
-            others += self.proj_lanes(h, st.get("todo") or [], st.get("plan") or {}, run, hd, include_pool=inc_pool, skip_pool=self_pool)
+            others += self.proj_lanes(
+                h, st.get("todo") or [], st.get("plan") or {}, run, hd,
+                include_pool=True, only_pool=self_pool, pool_busy_only=bool(self_pool), external=ext,
+            )
         for h, age, _, ln in self.peer_todo:      # 那台 worker 不在（续租、重启）：它的清单还会跑、看不到何时跑完，整批推不出（#25 第 8 条）
             # 算力池里待放的（#24）不算 worker 不在：放到哪台由看板定，不挡挪法建议
-            lp_pool = ln.get("pool")
+            lp_raw = ln.get("pool")
+            lp_pool = _P.POOL if lp_raw is True else (str(lp_raw) if lp_raw else None)
             if (h not in self.peer_st and h not in self.gone and not _P.is_pool_id(h)
                     and ln.get("queue") and ln.get("jobs") and ln.get("held") not in ("paused", "pause")
-                    and (not lp_pool or (inc_pool and (not self_pool or lp_pool != self_pool)))):
+                    and (not lp_pool or not self_pool)):
                 others.append({"host": h, "root": ln["root"], "queue": ln["queue"], "project": ln["project"], "pend": [], "run": 0, "end": None,
-                               "state": "unknown", "dep": False, "unread": False, "pool": lp_pool,
+                               "state": "unknown", "dep": False, "unread": False, "pool": lp_pool, "busy": False,
                                "why": "%s 的 worker 不在（状态 %d 分钟没更新），那里的 %s 不知道何时跑完" % (h, age / 60, ln["queue"])})
         renew = [o for o in self.ovr if o["kind"] == "deadline" and o.get("target") not in ("borrow", "lease")]
-        cx = {"qs": qs, "base": base, "now": now, "pol": pol, "focus": focus, "use": use, "info": info, "mine": mine, "held": held,
+        cx = {"qs": qs, "base": base, "now": now, "pol": pol, "focus": focus, "use": use, "info": info, "mine": mine, "mine_ext": mine_ext, "held": held,
               "card_cap": card_cap, "owner_extra": owner_extra}
         idle = self.idle(now)
         out = []
@@ -156,11 +172,15 @@ class OffersMixin:
             cands, o["why"] = self.move_cands(lns, now, waiters, skip=idle)
             o["room"] = self.lane_room(p, cands, sum(len(ln["pend"]) for ln in lns), cx["base"], now)    # 这台吃不满、还能多开几条（#145）
             # 接在本机这个项目、与挪来的行同一种环境（目录与 .env）的清单里预计最早跑完的那条后面（推演里在排的才算）；没有就当新的一条
+            # 若候选包含同池拆分来源，强制新建独立清单提交到 pool:<id>（lane=None），绝不塞进单机已有清单（#516）
             ends = {(ln["root"], ln["queue"]): ln["end"] for ln in mine_p}
             env = cands and self.list_env(cands[0]["root"], cands[0]["queue"])
-            tgt = sorted((q for q in qs if q["project"] == p and q["kind"] == "queue"
-                          and self.list_env(info[q["key"]]["root"], info[q["key"]]["queue"]) == env),
-                         key=lambda q: ends.get((info[q["key"]]["root"], info[q["key"]]["queue"])) or now)[:1]
+            same_pool_cands = bool(self_pool and any(c.get("src_pool") == self_pool for c in cands))
+            tgt = [] if same_pool_cands else sorted(
+                (q for q in qs if q["project"] == p and q["kind"] == "queue"
+                 and self.list_env(info[q["key"]]["root"], info[q["key"]]["queue"]) == env),
+                key=lambda q: ends.get((info[q["key"]]["root"], info[q["key"]]["queue"])) or now,
+            )[:1]
             if tgt and cands:
                 cands = self._trim_for_target(p, cands, tgt[0], ends.get((info[tgt[0]["key"]]["root"], info[tgt[0]["key"]]["queue"])))
             o["lane"] = [info[tgt[0]["key"]]["root"], info[tgt[0]["key"]]["queue"]] if tgt and cands else None
@@ -178,7 +198,7 @@ class OffersMixin:
                 if self.moved_past(got[0], list(src.values())):
                     break
         if not guest_whole:
-            out += self.local_offers(own, others, now, waiters, renew, cx)
+            out += self.local_offers(own, others, now, waiters, renew, cx, self_pool=self_pool)
         return out
 
     def _trim_for_target(self, p, cands, q, tgt_end):
@@ -224,10 +244,10 @@ class OffersMixin:
         return not any(not x.get("run") and not _C.is_hold(x["name"]) and x["t0"] < now + _C.MOVE_LEAD_S
                        for ln in self.plan.get("lanes") or [] for x in ln["jobs"])
 
-    def local_offers(self, own, others, now, waiters, renew, cx):
+    def local_offers(self, own, others, now, waiters, renew, cx, self_pool=None):
         """同机的两种挪法：本机这个项目排得最晚的清单队尾几行
-        - 挪到本机另一条清单（#110，lane_offer）：接在同一种环境、预计最早跑完的那条后面；
-        - 剪到这台新开的一条车道（#43）。
+        - 挪到本机另一条清单（#110，lane_offer）：接在同一种环境、预计最早跑完的那条后面（池清单不走同机接已有清单）；
+        - 剪到这台新开的一条车道（#43；池清单仅允许已开跑的同池清单参与拆分，未开跑池清单留给 pool.tick，#516）。
         挑行（move_cands：从队尾往前、占位、成组、有人 after= 等着、MOVE_LEAD_S 内开跑、缺本地文件的都停）、推演（try_move，同一份 simulate）、
         看板那头的门槛与挑法都同跨主机的。新开车道多两条：卡要有真余量（local_cards：限流、卡都吃满了、利用率低的卡上在跑的被 CPU 卡住都不出），
         估计只有提示值的 GPU 行不挪（没有实测，同卡并行怕 OOM，同 fit）。每项同 offers 的形状（新开车道的也带 room，#145），另带 local: true；lane 为 None 是新开一条，
@@ -243,14 +263,19 @@ class OffersMixin:
             mine_p = [ln for ln in own if ln["project"] == p]
             free = None if None in [ln["end"] for ln in mine_p] else max([now] + [ln["end"] for ln in mine_p])
             ends = {"%s|%s|%s" % (ln["host"], ln["root"], ln["queue"]): ln["end"] and round(ln["end"]) for ln in others if ln["project"] == p}
-            lo = free is not None and self.lane_offer(p, lns, free, now, waiters, cx, ends)
+            non_pool_lns = [ln for ln in lns if not ln.get("pool")]
+            lo = free is not None and self.lane_offer(p, non_pool_lns, free, now, waiters, cx, ends)
             if lo:
                 out.append(lo)
             cards, why = self.local_cards()
             if why or any(q.get("project") == p and (q.get("par") or 1) > max(1, len(self.lane(q["key"]))) for q in cx["qs"]):
                 continue                             # 这个项目有窗口没满的并行清单（#147）：卡有余量时 worker 自己会给它加行，不另建议新开车道
+            split_lns = [ln for ln in lns if not ln.get("pool") or (self_pool and ln.get("pool") == self_pool and ln.get("busy"))]
+            split_mine = [ln for ln in mine_p if not ln.get("pool") or (self_pool and ln.get("pool") == self_pool and ln.get("busy"))]
+            if not split_lns and not (free is None and split_mine):
+                continue
             # 原推演何时跑完推不出（free 为 None）时算不了收益，只看是不是因为行没有估时（那样的清单推演里排不上，state 是 trapped，也一起看）
-            cands, why = self.move_cands(lns if free is not None else mine_p, now, waiters)
+            cands, why = self.move_cands(split_lns if free is not None else split_mine, now, waiters)
             for i, c in enumerate(cands):           # 只有提示值的 GPU 行不挪：没有实测，同卡并行怕 OOM（同 fit）
                 e = _S.estimate(self.hist, dict(c["h"], name=c["name"], project=p, root=c["root"], queue=c["queue"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None))
                 if c["h"]["ngpu"] and e["src"] == "提示值":
@@ -265,7 +290,7 @@ class OffersMixin:
                 if nd:
                     out.append(dict(o, stop=nd, why=None, nodur=True))
                 continue
-            o["room"] = self.lane_room(p, cands, sum(len(ln["pend"]) for ln in lns), cx["base"], now)    # 这台吃不满、还能多开几条（#145）
+            o["room"] = self.lane_room(p, cands, sum(len(ln["pend"]) for ln in split_lns), cx["base"], now)    # 这台吃不满、还能多开几条（#145）
             self.local_moves(o, p, cands, None, cx, now, local=cards)
             if o["jobs"] or o["stop"]:
                 out.append(o)
@@ -352,6 +377,8 @@ class OffersMixin:
                     "rest": end[i] and round(end[i]), "h": h, "i": len(left[i]), "lane": i}
             if ln.get("pool"):
                 cand["src_pool"] = ln["pool"]
+                if ln.get("busy"):
+                    cand["src_busy"] = True
             if nmiss:
                 cand["needs_miss"] = nmiss
             if blocks:
@@ -446,7 +473,7 @@ class OffersMixin:
         lanes = self.plan_lanes(cx["base"]["jobs"], [e for e in out if e["lane"] in cx["info"] and id(e) not in ids], {}, cx["info"], {})
         gone = {(cx["info"][k]["root"], cx["info"][k]["queue"]): set(ns) for k, ns in cut.items()}
         todo = [dict(ln, jobs=[n for n in ln["jobs"] if n not in gone.get((ln["root"], ln["queue"]), ())]) for ln in self.todo if ln["project"] == p]
-        own = self.proj_lanes(self.host, todo, {"lanes": lanes}, cx["mine"], cx["held"])
+        own = self.proj_lanes(self.host, todo, {"lanes": lanes}, cx["mine"], cx["held"], include_pool=True, external=cx.get("mine_ext"))
         ends = [ln["end"] for ln in own]
         return (round(max(e["t1"] for e in moved)), None if None in ends else round(max([cx["now"]] + ends)),
                 {(ln["root"], ln["queue"]): ln["end"] and round(ln["end"]) for ln in own if (ln["root"], ln["queue"]) in gone})

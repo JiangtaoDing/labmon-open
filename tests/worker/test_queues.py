@@ -548,8 +548,10 @@ class SelfPoolTest(UnitBase):
                 os.killpg(j["pid"], 9)
 
     def test_pool_offers_external_vs_same_pool_and_cpu_only(self):
-        # #498：同共享盘的池外主机（sched.json 无 pool）读取别机时纳入算力池排队清单并透传 src_pool / end_pools（GPU 与纯 CPU 均支持）；
-        # 同池主机（sched.json 带 pool）继续跳过，不与 pool.tick 空闲窃取打架；本机 own / local_offers 仍跳过池清单。
+        # #498/#516：
+        # - 池外主机（sched.json 无 pool）读取别机时纳入任意算力池排队清单（无论是否开跑）并透传 src_pool / end_pools；
+        # - 同池主机（sched.json 带 pool="a100"）：仅对已在原机开跑（busy=True）且有未跑队尾的同池长清单产出拆分 offer（强制 lane=None，透传 src_busy=True），
+        #   对未开跑（busy=False）的同池清单继续跳过交由 pool.tick 整条窃取；跨池（pool="h100"）继续跳过。
         qg, qc = self.hosts.queues({
             "pg": ["g1|sleep 5   # vram=20 est_min=120", "g2|sleep 5   # vram=20 est_min=180", "g3|sleep 5   # vram=20 est_min=180"],
             "pc": ["c1|sleep 5   # gpus=0 cpus=2 est_min=120", "c2|sleep 5   # gpus=0 cpus=2 est_min=180", "c3|sleep 5   # gpus=0 cpus=2 est_min=180"],
@@ -576,7 +578,7 @@ class SelfPoolTest(UnitBase):
             {"root": qc["root"], "queue": "jobs/q.txt", "name": "c1", "project": "pc"},
         ]
         self.hosts.status("p1", running=p1_run, todo=p1_todo, plan=p1_plan)
-        # 1) 池外主机（sched.json 无 pool）：默认 proj_lanes 仍跳过池清单，但 offers 对 GPU 与纯 CPU 池清单均产出建议并透传 src_pool / end_pools
+        # 1) 池外主机（sched.json 无 pool）：默认 proj_lanes 仍跳过池清单，但 offers 对 GPU 与纯 CPU 池清单均产出建议并透传 src_pool / end_pools / src_busy
         Path(self.w.p.sched).write_text(json.dumps({}))
         os.environ["LABMON_GPUS"] = "GPU-ext:40000:40000"
         try:
@@ -589,18 +591,67 @@ class SelfPoolTest(UnitBase):
             for pid, q in (("pg", qg), ("pc", qc)):
                 o = by_p[pid]
                 self.assertTrue(o["jobs"], o)
-                self.assertTrue(all(j.get("src_pool") == "a100" for j in o["jobs"]), o["jobs"])
+                self.assertTrue(all(j.get("src_pool") == "a100" and j.get("src_busy") for j in o["jobs"]), o["jobs"])
                 lk = "p1|%s|jobs/q.txt" % q["root"]
                 self.assertEqual((o.get("end_pools") or {}).get(lk), "a100")
-            # 2) 同池主机（sched.json 带 pool="a100"）：offers 完全跳过池清单，不与 pool.tick 打架
+
+            # 2) 同池主机（sched.json 带 pool="a100"）：对已在原机开跑（busy=True）的同池长清单产出拆分 offer，强制 lane=None 并带 src_busy=True
             Path(self.w.p.sched).write_text(json.dumps({"pool": "a100"}))
             self.w.peer_t = 0
             self.w.tick([], True)
             st_pool = json.loads(Path(self.w.p.status).read_text())
-            self.assertEqual([o for o in st_pool["offers"] if not o.get("local")], [])
+            by_p_same = {o["project"]: o for o in st_pool["offers"] if not o.get("local")}
+            self.assertEqual(set(by_p_same), {"pg", "pc"})
+            for pid in ("pg", "pc"):
+                o = by_p_same[pid]
+                self.assertIsNone(o["lane"])
+                self.assertTrue(o["jobs"], o)
+                self.assertTrue(all(j.get("src_pool") == "a100" and j.get("src_busy") for j in o["jobs"]), o["jobs"])
+
+            # 2b) 即使本机已有同环境短清单，同池拆分也强制 lane=None（绝不塞进单机已有清单）
+            q_loc = Path(qg["root"]) / "jobs" / "local.txt"
+            q_loc.write_text("loc1|sleep 5   # vram=20 est_min=30\n")
+            q_loc_env = Path(qg["root"]) / "jobs" / "local.env"
+            q_loc_env.write_text("QUEUE_STATE=%s/st_loc\nQUEUE_LOGS=%s/lg_loc\n" % (qg["root"], qg["root"]))
+            os.makedirs(Path(qg["root"]) / "st_loc", exist_ok=True)
+            with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                rc = self.m.main(["add", qg["root"], "jobs/local.txt", "--host", "t", "--project", "pg", "--pool", "a100"])
+            self.assertEqual(rc, 0)
+            self.w.peer_t = 0
+            self.w.tick(self.w.registry(), True)
+            st_pool_loc = json.loads(Path(self.w.p.status).read_text())
+            o_pg = next(o for o in st_pool_loc["offers"] if o["project"] == "pg" and not o.get("local"))
+            self.assertIsNone(o_pg["lane"])
+            self.assertTrue(o_pg["jobs"])
+            for j in list(self.w.running.values()):
+                os.killpg(j["pid"], 9)
+            self.w.running.clear()
+            for f in (self.hosts.home / "hosts" / "t" / "queues").glob("*.json"):
+                f.unlink()
+
+            # 3) 跨池主机（sched.json 带 pool="h100"）：即使原机 busy=True 也继续跳过其他池清单
+            Path(self.w.p.sched).write_text(json.dumps({"pool": "h100"}))
+            self.w.peer_t = 0
+            self.w.tick([], True)
+            st_other_pool = json.loads(Path(self.w.p.status).read_text())
+            self.assertEqual([o for o in st_other_pool["offers"] if not o.get("local")], [])
+
+            # 4) 未开跑的同池清单（busy=False，running=[]）：同池主机跳过不产 offer（留给 pool.tick 空闲窃取），池外主机仍可分流
+            self.hosts.status("p1", running=[], todo=p1_todo, plan=p1_plan)
+            Path(self.w.p.sched).write_text(json.dumps({"pool": "a100"}))
+            self.w.peer_t = 0
+            self.w.tick([], True)
+            st_unstarted = json.loads(Path(self.w.p.status).read_text())
+            self.assertEqual([o for o in st_unstarted["offers"] if not o.get("local")], [])
         finally:
             os.environ.pop("LABMON_GPUS", None)
-        # 3) 无 GPU 的纯 CPU 池外主机：仍能对纯 CPU 池清单产出空闲分流 offer
+            for j in list(self.w.running.values()):
+                try:
+                    os.killpg(j["pid"], 9)
+                except OSError:
+                    pass
+        # 5) 无 GPU 的纯 CPU 池外主机：仍能对纯 CPU 池清单产出空闲分流 offer
+        self.hosts.status("p1", running=p1_run, todo=p1_todo, plan=p1_plan)
         Path(self.w.p.sched).write_text(json.dumps({}))
         os.environ["LABMON_GPUS"] = ""
         try:
@@ -614,6 +665,58 @@ class SelfPoolTest(UnitBase):
             self.assertTrue(all(j.get("src_pool") == "a100" for j in by_p["pc"]["jobs"]))
         finally:
             os.environ.pop("LABMON_GPUS", None)
+
+    def test_loaded_pool_host_own_includes_pool_queues_no_false_free_now(self):
+        # #516 缺陷 1：满载池机 offers() 与 try_move() 计算 own 时必须纳入本机池清单（include_pool=True），
+        # 避免把满载池机误报为 free=now、选错目标 lane 或在 try_move 里算出虚假 own=now 压过池外真实救火建议。
+        q_pool, q_ext = self.hosts.queues({
+            "pa": [
+                "p1|sleep 60   # vram=30 est_min=180",
+                "p2|sleep 60   # vram=30 est_min=180",
+                "p3|sleep 60   # vram=30 est_min=180",
+                "p4|sleep 60   # vram=30 est_min=180",
+            ],
+            "ext": [
+                "e1|sleep 60   # vram=30 est_min=60",
+                "e2|sleep 60   # vram=30 est_min=60",
+                "e3|sleep 60   # vram=30 est_min=60",
+            ],
+        })
+        os.makedirs(q_pool["state"], exist_ok=True)
+        self.assertEqual(self.add(q_pool, "--pool", "a100")[0], 0)
+        now = time.time()
+        # 池外主机 h4 有同项目 pa 的较短非池清单（约 3 小时完工），而本机 t（池机）排着 12 小时池清单
+        h4_todo = [{"project": "pa", "root": q_ext["root"], "queue": "jobs/q.txt", "jobs": ["e1", "e2", "e3"], "deps": {}, "gang": {}, "held": None}]
+        h4_plan = {"t": now, "lanes": [{
+            "kind": "queue", "project": "pa", "root": q_ext["root"], "queue": "jobs/q.txt", "stuck": None, "stuck_dep": None,
+            "jobs": [
+                {"name": "e1", "t0": now - 300, "t1": now + 3300, "run": True},
+                {"name": "e2", "t0": now + 3300, "t1": now + 6900},
+                {"name": "e3", "t0": now + 6900, "t1": now + 10500},
+            ],
+        }]}
+        self.hosts.status("h4", running=[{"root": q_ext["root"], "queue": "jobs/q.txt", "name": "e1", "project": "pa"}],
+                          todo=h4_todo, plan=h4_plan)
+        Path(self.w.p.sched).write_text(json.dumps({"pool": "a100"}))
+        os.environ["LABMON_GPUS"] = "GPU-pool:40000:40000"
+        try:
+            self.w.peer_t = 0
+            self.w.tick(self.w.registry(), True)
+            st = json.loads(Path(self.w.p.status).read_text())
+            o_pa = next(o for o in st["offers"] if o["project"] == "pa" and not o.get("local"))
+            # free 与 try_move() 返回的 own 必须真实反映本机 ~12 小时池清单负载，绝不能误报为 now；
+            # 挪入后整批完工（max(own, end)）必不早于 free，绝不产出虚假提前完工
+            self.assertGreater(o_pa["free"], now + 10 * 3600)
+            for j in o_pa["jobs"]:
+                self.assertGreater(j["own"], now + 10 * 3600)
+                self.assertGreaterEqual(max(j["own"], j["end"]), o_pa["free"])
+        finally:
+            os.environ.pop("LABMON_GPUS", None)
+            for j in list(self.w.running.values()):
+                try:
+                    os.killpg(j["pid"], 9)
+                except OSError:
+                    pass
 
 
 class RegDupTest(UnitBase):

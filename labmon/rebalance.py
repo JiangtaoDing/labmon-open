@@ -24,7 +24,7 @@ import re
 from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
 from .worker.common import GUEST_STUCK_S
-from .worker.pure import is_hold, person_use
+from .worker.pure import is_hold, list_path, path_key, person_use
 from .worker.sched import fair_key
 
 GAIN_S = 3600          # 整批完工至少提前这么多秒才建议（剩余时间短的批按 GAIN_SHORT_FRAC 放宽，不低于 GAIN_MIN_S）
@@ -86,10 +86,49 @@ def _blocked_count(jobs: list) -> int:
     return max(len(names), max_n)
 
 
-def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = None) -> str:
+def _pool_maps(hosts: list[dict], pool_map: dict[str, dict] | None = None) -> tuple[dict[str, dict], dict[str, str], set[str], dict[str, str]]:
+    """合并快照主机项与共有池配置的唯一算力池归属与独占目标解析（#516）：
+    返回 (pm 池配置映射, host_pool_id {主机 id: 池 id}, excl_hosts 独占池主机 id 集合, pool_target {独占主机 id: pool / pool:<id>})。
+    pool_map 显式传入时直接使用（不读盘，保留单测/调用方注入能力），缺省时经 config.pools() 读取。"""
+    if pool_map is None:
+        try:
+            pm = pools()
+        except ConfigError:
+            pm = {}
+    else:
+        pm = pool_map
+    host_pool_id = {str(e["id"]): str(e["pool_id"]) for e in hosts if e.get("id") and e.get("pool_id")}
+    excl_hosts = {str(e["id"]) for e in hosts if e.get("id") and e.get("pool_exclusive")}
+    for pid, pcfg in (pm or {}).items():
+        for hid in pcfg.get("hosts") or []:
+            h_s = str(hid)
+            host_pool_id.setdefault(h_s, str(pid))
+            if pcfg.get("exclusive"):
+                excl_hosts.add(h_s)
+    pool_target = {hid: pool_host_id(host_pool_id[hid]) for hid in excl_hosts if hid in host_pool_id}
+    return pm, host_pool_id, excl_hosts, pool_target
+
+
+def _pool_entry_for(p: dict, pool_target: dict | None, host_pool: dict | None = None) -> str | None:
+    """解析建议操作应使用的共有算力池入口（pool / pool:<id>）：
+    - 目标属于独占共有池（pool_target[tid]）：一律返回池入口，绝不诱导直投物理机；
+    - 属于同池长清单拆分（源清单 src_pool 与目标所属池一致，即使该池为开放模式）：同样返回池入口交 pool.tick 自动落机；
+    - 其余返回 None（按普通单机处理）。"""
+    tid = str(p["target"])
+    if pool_target and tid in pool_target:
+        return pool_target[tid]
+    tp = (host_pool or {}).get(tid)
+    if tp and any(str(j.get("src_pool") or "") == tp for j in p.get("jobs") or ()):
+        return pool_host_id(tp)
+    return None
+
+
+def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = None,
+          host_pool: dict | None = None) -> str:
     """建议的一句话（告警与两个页面都用它）：把哪台哪条清单（写全目录：同项目几个目录下常有同名清单）的哪几行挪到哪台、接在哪
     （要新建的写出原清单的目录与项目 id：任务在清单的目录下跑、读这条清单的 .env，挪来的一批同一种环境）、整批从何时提前到何时、
-    目标主机缺可自补本地文件时的并发预建提醒（#190）、按几点的推演。"""
+    目标主机缺可自补本地文件时的并发预建提醒（#190）、按几点的推演。
+    目标属于独占共有池（pool_target）或同池拆分时，无论新建还是接已有清单，均明确指向 pool / pool:<id>（#516）。"""
     src: dict = {}
     for j in reversed(p["jobs"]):      # 挪的顺序是从队尾往前，写的时候照原清单的先后
         src.setdefault((j["host"], j["root"], j["queue"]), []).append(j["name"])
@@ -117,20 +156,40 @@ def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = 
     dep = [j["name"] for j in p["jobs"] if j.get("dep")]
     tail = f"；带 after= 的 {'、'.join(dep)} 放最后" if dep and len(dep) < len(p["jobs"]) else ""
     lane = p.get("lane") and f"{p['lane'][0].rstrip('/')}/{p['lane'][1]}"
+    before_arg = f" --before {p['before']}" if lane and p.get("before") and not dep else ""
     where = (f"插在 {lane} 里 {p['before']} 前面（避开其 after= 阻塞）" if lane and p.get("before") and not dep
              else f"接在 {lane} 后面" if lane else None)
-    add_to = (pool_target or {}).get(tid)
+    add_to = _pool_entry_for(p, pool_target, host_pool)
+    j0 = p["jobs"][0]
     if p.get("local") and lane:        # 同机挪到另一条早跑完的清单（#110）：车道数不变，原清单在同一台排到别的清单跑完后才跑完
+        if add_to:
+            return (f"把 {what} 挪到算力池 {add_to} 另一条早跑完的清单（当前落机 {label.get(tid, tid)}，{where}；"
+                    f"请用 labmon queue move --to {add_to}:{p['lane'][1]}{before_arg}{tail}）："
+                    f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
         return f"把 {what} 挪到同一台上另一条早跑完的清单（{where}{tail}）：{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}"
     if p.get("local"):                 # 同机多开一条车道（#43）：剪到新的长期清单，与原清单同目录、同环境
-        # 推演只在没吃满的卡上排（offer 的 gpus）：单机登记时照样限卡，否则真放行可能放到吃满的卡上（Codex 审 #63）；
-        # 独占共有池（add_to）须经池入口提交，不带单机专属的 --gpus
-        gp = f" --gpus {','.join(map(str, p['gpus']))}" if p.get("gpus") and not add_to else ""
+        if add_to:
+            # 独占共有池或同池拆分（add_to）须经池入口操作，不带单机专属的 --gpus（#516）
+            return (f"在算力池 {add_to}（{label.get(tid, tid)} 有空余）多开一条车道：可用 labmon queue par {add_to} {j0['queue']} <N> 调大并行数，"
+                    f"或把 {what} 拆到同目录新清单（labmon queue new {add_to} 新清单.txt --env-from {j0['queue']} --root {j0['root']} --project {proj} "
+                    f"并 labmon queue move --to {add_to}:新清单.txt{tail}）："
+                    f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
+        # 推演只在没吃满的卡上排（offer 的 gpus）：单机登记时照样限卡，否则真放行可能放到吃满的卡上（Codex 审 #63）
+        gp = f" --gpus {','.join(map(str, p['gpus']))}" if p.get("gpus") else ""
         return (f"在 {label.get(tid, tid)} 上多开一条车道：把 {what} 剪到同目录新清单（独立 QUEUE_STATE/QUEUE_LOGS，见 alerts.md）并 "
-                f"labmon worker add {add_to or tid} {p['jobs'][0]['root']} 新清单 --project {proj}{gp}{tail}："
+                f"labmon worker add {tid} {j0['root']} 新清单 --project {proj}{gp}{tail}："
+                f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
+    if add_to:
+        if lane:
+            return (f"把 {what} 挪到算力池 {add_to}（当前落机 {label.get(tid, tid)}，{where}；"
+                    f"请用 labmon queue move --to {add_to}:{p['lane'][1]}{before_arg}{tail}）："
+                    f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
+        return (f"把 {what} 拆到算力池 {add_to}（{label.get(tid, tid)} 可承接；用 "
+                f"labmon queue new {add_to} 新清单.txt --env-from {j0['queue']} --root {j0['root']} --project {proj} "
+                f"建独立清单并 labmon queue move --to {add_to}:新清单.txt{tail}）："
                 f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
     where = where or (f"新建同目录清单（独立 QUEUE_STATE/QUEUE_LOGS，见 alerts.md）并 "
-                      f"labmon worker add {add_to or tid} {p['jobs'][0]['root']} 新清单 --project {proj}")
+                      f"labmon worker add {tid} {j0['root']} 新清单 --project {proj}")
     return f"把 {what} 挪到 {label.get(tid, tid)}（{where}{tail}）：{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}"
 
 
@@ -176,6 +235,31 @@ def _live(hosts: list[dict]) -> dict:
     return out
 
 
+def _live_busy(hosts: list[dict]) -> dict[str, set[str]]:
+    """这一轮读到了 worker 状态的主机上此刻正在跑（含 external）的清单键集合（与 pool.py:tick 同口径，复用 worker.pure.path_key/list_path，#516）。"""
+    out: dict[str, set[str]] = {}
+    for e in hosts:
+        st = e.get("status")
+        if st and e.get("worker_up") and not e.get("lan_off") and not e.get("stopped"):
+            out[e["id"]] = {
+                path_key(list_path(j["root"], j["queue"]))
+                for j in (st.get("running") or []) + (st.get("external") or [])
+                if j.get("root") and j.get("queue")
+            }
+    return out
+
+
+def _src_lane_busy(j: dict, live_busy: dict[str, set[str]]) -> bool:
+    """判断池清单拆分候选所在源清单此刻是否在原机已开跑（#516）：
+    原主机本轮在线时以实时 running+external 为准（原机刚跑完变为未开跑立刻截断，留给 pool.tick 整条窃取）；
+    原主机本轮未读到时回退核对 worker 透传的 src_busy。"""
+    sh = j.get("host")
+    if sh in live_busy:
+        r, q = j.get("root"), j.get("queue")
+        return bool(r and q and path_key(list_path(r, q)) in live_busy[sh])
+    return bool(j.get("src_busy"))
+
+
 def _fresh(o: dict, live: dict) -> dict:
     """offer 截到第一行已不在原处的前面（这一轮读到的那台状态里它已在跑、或已不在那条清单的 todo：剪过、跑完了；前 k 行的数仍然成立）。
     那台这一轮没读到的不核对。"""
@@ -193,10 +277,7 @@ def _host_person_weights(hosts: list[dict], pm: dict[str, dict], sw: dict | None
     - 未配置算力池（或主机不属于 pm 中的池）时，仅读取该目标主机自身上报的 status.share.person_weight（叠加显式 sw.person_weight），
       绝不跨主机借用全站最新上报的 person_weight，避免上报先后影响排序或跨池污染。"""
     sw_pw = dict((sw or {}).get("person_weight") or {})
-    host_pool = {e["id"]: e["pool_id"] for e in hosts if e.get("id") and e.get("pool_id")}
-    for pid, pcfg in (pm or {}).items():
-        for hid in pcfg.get("hosts") or []:
-            host_pool.setdefault(hid, pid)
+    _, host_pool, _, _ = _pool_maps(hosts, pm or {})
     pool_pw: dict[str, dict[str, float]] = {}
     if pm:
         has_mw = any(pcfg.get("member_weights") for pcfg in pm.values())
@@ -216,7 +297,7 @@ def _host_person_weights(hosts: list[dict], pm: dict[str, dict], sw: dict | None
     out: dict[str, dict[str, float]] = {}
     for e in hosts:
         hid = e["id"]
-        pid = host_pool.get(hid)
+        pid = host_pool.get(str(hid))
         if pid and pid in pool_pw:
             out[hid] = pool_pw[pid]
         elif pm:
@@ -374,12 +455,12 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     {key "rebalance:<项目>:est", est: True, text 让会话写 est_min= 或 fit --list, why, from}（#43；同样只给会话、只叫醒一次）；都没有的项目不列。"""
     prev = prev or {}
     label = {e["id"]: e.get("label") or e["id"] for e in hosts}
-    pool_target = {e["id"]: pool_host_id(e["pool_id"]) for e in hosts if e.get("pool_exclusive") and e.get("pool_id")}
     late = {f"{e['id']}|{x.get('root')}|{x.get('queue')}" for e in hosts for x in (e.get("borrow") or {}).get("late") or []}
     urgent = late | _guest_stuck_lanes(hosts)
     offs: dict = {}
     host_offs: dict[str, list[dict]] = {}
     live = _live(hosts)
+    live_busy = _live_busy(hosts)
     if scope_hosts is None:
         cfg_hosts = active_hosts()
         scope_h = cfg_hosts if cfg_hosts else hosts
@@ -392,21 +473,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         from . import users as U
         owner_fn = U.owner_of
     scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
-    if pool_map is None:
-        try:
-            pm = pools()
-        except ConfigError:
-            pm = {}
-    else:
-        pm = pool_map
-    host_pool_id = {str(e["id"]): e.get("pool_id") for e in hosts if e.get("id") and e.get("pool_id")}
-    excl_hosts = {str(e["id"]) for e in hosts if e.get("id") and e.get("pool_exclusive")}
-    for pid, pcfg in (pm or {}).items():
-        for hid in pcfg.get("hosts") or []:
-            h_s = str(hid)
-            host_pool_id.setdefault(h_s, pid)
-            if pcfg.get("exclusive"):
-                excl_hosts.add(h_s)
+    pm, host_pool_id, excl_hosts, pool_target = _pool_maps(hosts, pool_map)
     scope_cache: dict[str, dict] = {}
     for e in hosts:
         st = e.get("status") or {}
@@ -420,11 +487,25 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         tgt_excl = eid in excl_hosts
         for o in got:
             proj = o["project"]
-            src_pools = {str(j["src_pool"]) for j in (o.get("jobs") or []) if j.get("src_pool")}
-            src_pools.update(str(v) for v in (o.get("end_pools") or {}).values() if v)
-            if src_pools:
-                # 共有算力池清单的分流建议只允许指向池外可用主机（#498）：双保险拒绝同机、独占池主机与同池兄弟主机，防配置切换瞬间或旧版 worker 误报
-                if o.get("local") or tgt_excl or (tgt_pool and (tgt_pool in src_pools or "pool" in src_pools)):
+            fo = _fresh(o, live)
+            jobs_fresh = fo.get("jobs") or []
+            job_pool_items = [j for j in jobs_fresh if j.get("src_pool")]
+            end_pool_vals = {str(v) for v in (fo.get("end_pools") or {}).values() if v}
+            if job_pool_items:
+                # 共有算力池来源双保险（#498/#516）：
+                # - 池外主机（tgt_pool is None）：允许跨机分流（禁 local 与独占目标）；
+                # - 池内主机（tgt_pool 非空）：仅放行「同池 + 新建独立清单（lane=None）+ 每条池源清单在原机已开跑（busy=True）」，
+                #   拦截跨池、塞入已有清单及未开跑同池清单（留给 pool.tick 整条窃取）。
+                if tgt_pool is None:
+                    if fo.get("local") or tgt_excl:
+                        continue
+                else:
+                    if fo.get("lane"):
+                        continue
+                    if not all(str(j["src_pool"]) == tgt_pool and _src_lane_busy(j, live_busy) for j in job_pool_items):
+                        continue
+            elif not jobs_fresh and end_pool_vals:
+                if fo.get("local") or tgt_excl or tgt_pool:
                     continue
             if not _priv_host_allows_project(cfg_h, proj, owner_fn):
                 continue
@@ -441,7 +522,6 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                 b = e.get("borrow")
                 if isinstance(b, dict) and not b.get("swap") and b.get("for") and proj not in b["for"]:
                     continue
-            fo = _fresh(o, live)
             offs.setdefault(proj, []).append((e["id"], fo))
             host_offs.setdefault(e["id"], []).append(fo)
     reserved = {e["id"]: {"slots": [0.0] * _host_cap(e, host_offs.get(e["id"], [])), "used": 0} for e in hosts}
@@ -539,11 +619,11 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             best["needs_miss"] = miss
         if any(j.get("par_dep_full") for j in best["jobs"]):
             best["par_dep_full"] = True
-        best["text"] = _text(best, proj, label, t, pool_target)
+        best["text"] = _text(best, proj, label, t, pool_target, host_pool_id)
         if under:                  # 有吃不满的主机（#145）：句首写合计还能开几条、还有多少行排队；不是按整批门槛收下的，key 按吃不满的那几台
             best["room"] = {"hosts": {h: r["lanes"] for h, r in sorted(under.items())}, "busy": {h: r["busy"] for h, r in sorted(under.items())},
                             "lanes": sum(r["lanes"] for r in under.values()), "rows": _queued(hosts, proj)}
-            best["text"] = _room_text(best, proj, label, pool_target) + best["text"]
+            best["text"] = _room_text(best, proj, label, pool_target, host_pool_id) + best["text"]
             if best.get("loose") or best.get("idle"):
                 best["key"] = f"rebalance:{proj}:room:{','.join(sorted(under))}"
         if not best.get("local"):
@@ -594,12 +674,17 @@ def _queued(hosts: list[dict], proj: str) -> int:
     return n
 
 
-def _room_text(p: dict, proj: str, label: dict, pool_target: dict | None = None) -> str:
+def _room_text(p: dict, proj: str, label: dict, pool_target: dict | None = None,
+               host_pool: dict | None = None) -> str:
     """有吃不满的主机时建议句前面的一句（#145）：哪几台吃不满、合计此刻还能多开几条车道、本项目还有多少行排队，先 fit --list 再把行摊开；
     后面接的挪法只是其中一批（一次至多 MOVE_MAX 行、一个目标）。"""
     rm, j = p["room"], p["jobs"][0]
     hs = list(rm["hosts"])
-    fit_to = (pool_target or {}).get(hs[0]) or hs[0]
+    fit_hid = p["target"] if p.get("target") in rm["hosts"] else hs[0]
+    fit_to = (pool_target or {}).get(fit_hid)
+    if not fit_to and fit_hid == p.get("target"):
+        fit_to = _pool_entry_for(p, pool_target, host_pool)
+    fit_to = fit_to or fit_hid
     busy = "、".join(f"{label.get(h, h)} {rm['busy'][h]:.0f}%" for h in hs)
     each = f"（{'、'.join(f'{label.get(h, h)} {n}' for h, n in rm['hosts'].items())}）" if len(hs) > 1 else ""
     rows = f"，本项目还有约 {rm['rows']} 行在排队" if rm["rows"] else ""
@@ -622,14 +707,15 @@ def _est_text(est: list, proj: str, label: dict) -> str:
             f"给这类行写 est_min=（分钟，粗估就行），或 labmon worker fit <主机> <目录> <清单> --list --project {proj} 看此刻能再开几条车道")
 
 
-def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float) -> list[dict]:
+def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float, *,
+                    pool_map: dict[str, dict] | None = None) -> list[dict]:
     """全局穿透识别「上游滞留在持续受阻车道导致下游 after= 链路空等」并生成去重 wake（#333）：
     - 受阻源：掉线（health.down）、worker 停止（stopped）、drain、借用约定截止（borrow.late）、借用机持续对方用回（guest.stuck 或 borrow.back 满 GUEST_STUCK_S）；
     - 下游穿透：沿全集群未暂停车道的 todo[].deps 与串行顺序 BFS 收集受阻下游任务；
     - 仅当集群存在其他可用空位（本轮 rebalance 跨机建议或其他可达非受阻主机有空闲卡/完全空闲）时发出，key 按 dep_blocked:<项目>:<上游主机>:<上游任务> 去重。"""
     rebal = rebal or {}
     label = {e["id"]: e.get("label") or e["id"] for e in hosts}
-    pool_target = {e["id"]: pool_host_id(e["pool_id"]) for e in hosts if e.get("pool_exclusive") and e.get("pool_id")}
+    _, _, _, pool_target = _pool_maps(hosts, pool_map)
     blocked_up: dict[tuple[str, str], dict] = {}
     direct_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
     serial_next: dict[tuple[str, str], set[tuple[str, str]]] = {}
@@ -739,13 +825,22 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float) -> list[dic
             if not rb_target and not avail:
                 continue
             if rb_target:
-                tgt_s = pool_target.get(rb_target) or rb_target
-                hint = f"已有跨机挪法建议指向 {label.get(rb_target, rb_target)}（目标 {tgt_s}），请尽快挪走该上游任务解堵"
+                tgt_pool = pool_target.get(str(rb_target))
+                if tgt_pool:
+                    hint = f"已有跨机挪法建议指向算力池 {tgt_pool}（可落机 {label.get(rb_target, rb_target)}），请尽快挪走该上游任务解堵"
+                else:
+                    hint = f"已有跨机挪法建议指向 {label.get(rb_target, rb_target)}（目标 {rb_target}），请尽快挪走该上游任务解堵"
             else:
                 top = [f"{label.get(e['id'], e['id'])}" + (f"（空 {ic} 卡）" if ic > 0 else "（空闲）") for e, ic in avail[:3]]
-                first_id = pool_target.get(avail[0][0]["id"]) or avail[0][0]["id"]
-                hint = (f"集群仍有空闲主机：{'、'.join(top)}；建议把 {up['name']} 挪过去跑"
-                        f"（labmon worker add {first_id} {up['root']} 新清单 --project {up['proj']}）")
+                first_pool = pool_target.get(str(avail[0][0]["id"]))
+                if first_pool:
+                    hint = (f"集群仍有空闲主机：{'、'.join(top)}；建议把 {up['name']} 拆到算力池 {first_pool} 跑"
+                            f"（labmon queue new {first_pool} 新清单.txt --env-from {up['queue']} --root {up['root']} --project {up['proj']}，"
+                            f"再用 labmon queue move --to {first_pool}:新清单.txt）")
+                else:
+                    first_id = avail[0][0]["id"]
+                    hint = (f"集群仍有空闲主机：{'、'.join(top)}；建议把 {up['name']} 挪过去跑"
+                            f"（labmon worker add {first_id} {up['root']} 新清单 --project {up['proj']}）")
             sample = "、".join(ns[:3]) + (f" 等 {len(ns)} 个" if len(ns) > 3 else "")
             out.append({
                 "key": f"dep_blocked:{proj}:{up['host']}:{up['name']}",

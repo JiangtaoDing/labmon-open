@@ -572,10 +572,12 @@ class GlobalRebalanceTest(unittest.TestCase):
 class PoolToExternalRebalanceTest(unittest.TestCase):
     """共有算力池排队清单向同共享盘池外可用主机（含借用机）产出只读分流建议（Issue #498）。"""
 
-    def _pool_offer(self, proj: str, src_host: str, src_pool: str, **kw) -> dict:
+    def _pool_offer(self, proj: str, src_host: str, src_pool: str, *, src_busy: bool = False, **kw) -> dict:
         o = _offer(proj, src_host, **kw)
         for j in o["jobs"]:
             j["src_pool"] = src_pool
+            if src_busy:
+                j["src_busy"] = True
         o["end_pools"] = {f"{src_host}|{kw.get('root', '/proj')}|{kw.get('queue', 'q.txt')}": src_pool}
         return o
 
@@ -676,32 +678,241 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
             self.assertNotIn("p_alice", out_alice)
 
     def test_double_guard_rejects_same_pool_exclusive_pool_and_local_offers(self):
-        """看板双保险：即使配置热切换瞬间收到带 src_pool / end_pools 的同池、独占池或 local offer，一律拒绝。"""
+        """看板双保险（#498/#516）：拦截未开跑同池清单、塞入同池已有清单、跨池目标、池外 local 与同池空 jobs 的 why/nodur。"""
         pm = {
             "a100": {"id": "a100", "host_id": "pool:a100", "label": "A100", "hosts": ["p1", "p2"], "active_hosts": ["p1", "p2"], "exclusive": False},
             "h100": {"id": "h100", "host_id": "pool:h100", "label": "H100", "hosts": ["h1"], "active_hosts": ["h1"], "exclusive": True},
         }
         scope_hosts = [{"id": "p1"}, {"id": "p2"}, {"id": "h1"}, {"id": "ext1"}]
 
-        # 同池兄弟机 p2（哪怕开放池）发出带 src_pool="a100" 的 offer 与空 jobs 的 why/nodur -> 均被拒绝
-        hp2_job = _host("p2", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True)])
-        hp2_job["pool_id"] = "a100"
+        # 1) 未证实开跑（缺 src_busy 且无源主机在跑）的同池 offer 与空 jobs 的 why/nodur -> 均被拒绝
+        hp2_unbusy = _host("p2", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True)])
+        hp2_unbusy["pool_id"] = "a100"
         hp2_why = _host("p2", [{
             "project": "pa", "lane": None, "free": NOW, "ends": {"p1|/proj|q.txt": NOW + 10 * H},
             "end_pools": {"p1|/proj|q.txt": "a100"}, "jobs": [], "why": "显存不足", "stop": "j1", "nodur": True, "idle": True,
         }])
         hp2_why["pool_id"] = "a100"
-        # 独占池主机 h1 发出带 src_pool="a100" 的 offer -> 被拒绝
-        hh1 = _host("h1", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True)])
+        # 2) 源主机在线但刚变未开跑（running=[]）：即使 p2 尚未刷新仍带 src_busy=True，实时 _live_busy 仍立刻拦截（留给 pool.tick 窃取）
+        hp1_idle = _host("p1", [], todo=[{"project": "pa", "root": "/proj", "queue": "q.txt", "jobs": ["pa_j1", "pa_j2", "pa_j3"], "pool": "a100"}])
+        hp1_idle["pool_id"] = "a100"
+        hp2_stale_busy = _host("p2", [self._pool_offer("pa", "p1", "a100", src_busy=True, src_end_h=10, step_h=2, n=3, idle=True)])
+        hp2_stale_busy["pool_id"] = "a100"
+        # 3) 同池已开跑但试图塞入已有清单（lane 非 None）-> 被拒绝
+        hp1_busy = _host(
+            "p1", [],
+            running=[{"root": "/proj", "queue": "q.txt", "name": "pa_j0", "gpus": ["g0"]}],
+            todo=[{"project": "pa", "root": "/proj", "queue": "q.txt", "jobs": ["pa_j0", "pa_j1", "pa_j2", "pa_j3"], "pool": "a100"}],
+        )
+        hp1_busy["pool_id"] = "a100"
+        hp2_existing_lane = _host("p2", [self._pool_offer("pa", "p1", "a100", src_busy=True, lane=["/proj", "q2.txt"], src_end_h=10, step_h=2, n=3, idle=True)])
+        hp2_existing_lane["pool_id"] = "a100"
+        # 4) 跨池（独占池 h100 接 a100，即便 src_busy=True 且 lane=None）-> 被拒绝
+        hh1 = _host("h1", [self._pool_offer("pa", "p1", "a100", src_busy=True, src_end_h=10, step_h=2, n=3, idle=True)])
         hh1["pool_id"] = "h100"
         hh1["pool_exclusive"] = True
-        # local=True 带 src_pool -> 被拒绝
-        hext_local = _host("ext1", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, local=True)])
+        # 5) 池外主机 local=True 带 src_pool -> 被拒绝
+        hext_local = _host("ext1", [self._pool_offer("pa", "p1", "a100", src_busy=True, src_end_h=10, step_h=2, n=3, local=True)])
 
-        self.assertEqual(RB.suggest([hp2_job], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+        self.assertEqual(RB.suggest([hp2_unbusy], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
         self.assertEqual(RB.suggest([hp2_why], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
-        self.assertEqual(RB.suggest([hh1], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+        self.assertEqual(RB.suggest([hp1_idle, hp2_stale_busy], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+        self.assertEqual(RB.suggest([hp1_busy, hp2_existing_lane], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+        self.assertEqual(RB.suggest([hp1_busy, hh1], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
         self.assertEqual(RB.suggest([hext_local], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+
+    def test_same_pool_busy_long_list_split_and_pure_pool_user_integration(self):
+        """真实上游集成（#516）：同池已开跑长清单在同池空闲机产出指向 pool:<id> 的新清单拆分建议（纯算力池普通成员可用），
+        且开放池同池拆分同样投回 pool:<id>；原机跑完变为未开跑后立即撤下不与 pool.tick 冲突。"""
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from labmon import fleetboot as FB, projects as PJ, users as U
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ,
+            {"LABMON_STATE": str(Path(td) / "state"), "LABMON_HOSTS": str(Path(td) / "hosts.toml"),
+             "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1"},
+        ), mock.patch("labmon.lease.primary", return_value=True):
+            for p in ("ADMIN", "ALICE"):
+                FB.set_person(p, create=True, roster_only=True)
+            U.add("admin", "admin", "test", person="ADMIN")
+            U.add("alice", "user", "test", person="ALICE")
+            PJ.put_config("p_alice", 'id = "p_alice"\ntitle = "PA_ALICE"\n', owner="alice")
+
+            pm = {
+                "demo": {
+                    "id": "demo", "host_id": "pool:demo", "label": "Demo 池",
+                    "hosts": ["h1", "h2"], "active_hosts": ["h1", "h2"],
+                    "exclusive": True, "members": ["alice"],
+                }
+            }
+            scope_hosts = [{"id": "h1", "label": "h1"}, {"id": "h2", "label": "h2"}, {"id": "ext1", "label": "ext1"}]
+
+            hh1_busy = _host(
+                "h1", [],
+                running=[{"root": "/data/alice/p", "queue": "jobs/long.txt", "name": "p_alice_j0", "gpus": ["g0"]}],
+                todo=[{"project": "p_alice", "root": "/data/alice/p", "queue": "jobs/long.txt",
+                       "jobs": ["p_alice_j0", "p_alice_j1", "p_alice_j2", "p_alice_j3"], "pool": "demo"}],
+            )
+            hh1_busy["pool_id"], hh1_busy["pool_exclusive"] = "demo", True
+            hh2_idle = _host("h2", [self._pool_offer(
+                "p_alice", "h1", "demo", src_busy=True, root="/data/alice/p", queue="jobs/long.txt",
+                src_end_h=12, step_h=2, n=3, idle=True,
+            )])
+            hh2_idle["pool_id"], hh2_idle["pool_exclusive"] = "demo", True
+
+            # 1) 独占池内长清单已开跑（busy=True）-> 纯算力池成员收到指向 pool:demo 的新清单拆分建议
+            out = RB.suggest([hh1_busy, hh2_idle], None, NOW, scope_hosts=scope_hosts, pool_map=pm)
+            self.assertIn("p_alice", out)
+            s = out["p_alice"]
+            self.assertEqual(s["target"], "h2")
+            self.assertIsNone(s["lane"])
+            self.assertIn("算力池 pool:demo", s["text"])
+            self.assertIn("labmon queue new pool:demo 新清单.txt --env-from jobs/long.txt --root /data/alice/p --project p_alice", s["text"])
+            self.assertIn("labmon queue move --to pool:demo:新清单.txt", s["text"])
+            self.assertNotIn("labmon worker add h2", s["text"])
+            self.assertNotIn("--to h2:", s["text"])
+
+            # 2) 原机 h1 跑完当前任务变为未开跑（running=[]）-> 立即收起，避免与 pool.tick 空闲窃取打架
+            hh1_unbusy = _host(
+                "h1", [],
+                todo=[{"project": "p_alice", "root": "/data/alice/p", "queue": "jobs/long.txt",
+                       "jobs": ["p_alice_j1", "p_alice_j2", "p_alice_j3"], "pool": "demo"}],
+            )
+            hh1_unbusy["pool_id"], hh1_unbusy["pool_exclusive"] = "demo", True
+            self.assertEqual(RB.suggest([hh1_unbusy, hh2_idle], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+
+            # 3) 开放池（exclusive=False）同池拆分同样投回 pool:demo
+            pm_open = {"demo": {**pm["demo"], "exclusive": False}}
+            hh1_busy["pool_exclusive"] = False
+            hh2_idle["pool_exclusive"] = False
+            out_open = RB.suggest([hh1_busy, hh2_idle], None, NOW, scope_hosts=scope_hosts, pool_map=pm_open)
+            self.assertIn("p_alice", out_open)
+            self.assertIn("labmon queue new pool:demo 新清单.txt", out_open["p_alice"]["text"])
+            self.assertIn("labmon queue move --to pool:demo:新清单.txt", out_open["p_alice"]["text"])
+
+    def test_loaded_pool_host_cannot_override_external_rescue_offer(self):
+        """端到端集成（#516 缺陷 1）：用真实 Worker（fixtures.Hosts）生成满载池机 h1 与空闲池外机 h4 的 offers，
+        确认 h1 不再误报 free=now 压过 h4 替积压池机 h2 分担数小时的真实救火 offer。"""
+        import json
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from fixtures import Hosts  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            hosts_fx = Hosts(d)
+            try:
+                q_h1, q_h2, q_ext = hosts_fx.queues({
+                    "q1": ["a1|sleep 60   # vram=30 est_min=180", "a2|sleep 60   # vram=30 est_min=180",
+                           "a3|sleep 60   # vram=30 est_min=180", "a4|sleep 60   # vram=30 est_min=180"],
+                    "q2": ["b1|sleep 60   # vram=30 est_min=180", "b2|sleep 60   # vram=30 est_min=180",
+                           "b3|sleep 60   # vram=30 est_min=180", "b4|sleep 60   # vram=30 est_min=180"],
+                    "qe": ["e1|sleep 60   # vram=30 est_min=60", "e2|sleep 60   # vram=30 est_min=60"],
+                }, project="pa")
+                for q in (q_h1, q_h2, q_ext):
+                    os.makedirs(q["state"], exist_ok=True)
+                now = hosts_fx.now()
+                # 模拟池机 h2 积压 12 小时池清单
+                h2_todo = [{"project": "pa", "root": q_h2["root"], "queue": "jobs/q.txt",
+                            "jobs": ["b1", "b2", "b3", "b4"], "deps": {}, "gang": {}, "pool": "demo", "held": None}]
+                h2_plan = {"t": now, "lanes": [{
+                    "kind": "queue", "project": "pa", "root": q_h2["root"], "queue": "jobs/q.txt",
+                    "stuck": None, "stuck_dep": None,
+                    "jobs": [
+                        {"name": "b1", "t0": now - 300, "t1": now + 10500, "run": True},
+                        {"name": "b2", "t0": now + 10500, "t1": now + 21300},
+                        {"name": "b3", "t0": now + 21300, "t1": now + 32100},
+                        {"name": "b4", "t0": now + 32100, "t1": now + 42900},
+                    ],
+                }]}
+                hosts_fx.status("h2", running=[{"root": q_h2["root"], "queue": "jobs/q.txt", "name": "b1", "project": "pa"}],
+                                todo=h2_todo, plan=h2_plan)
+
+                w_h1 = hosts_fx.worker("h1")
+                w_h4 = hosts_fx.worker("h4")
+                with mock.patch("sys.stdout", mock.MagicMock()), mock.patch("sys.stderr", mock.MagicMock()):
+                    self.assertEqual(hosts_fx.m.main(["add", q_h1["root"], "jobs/q.txt", "--host", "h1", "--project", "pa", "--pool", "demo"]), 0)
+                Path(w_h1.p.sched).write_text(json.dumps({"pool": "demo"}))
+                Path(w_h4.p.sched).write_text(json.dumps({}))
+                with mock.patch.dict(os.environ, {"LABMON_GPUS": "GPU-1:40000:40000", "LABMON_NO_NOTIFY": "1"}):
+                    w_h1.peer_t = 0
+                    w_h1.tick(w_h1.registry(), True)
+                    st_h1 = json.loads(Path(w_h1.p.status).read_text())
+                    # h4 空闲，拉取 h1 / h2 真实状态算 offers
+                    w_h4.peer_t = 0
+                    w_h4.tick([], True)
+                    st_h4 = json.loads(Path(w_h4.p.status).read_text())
+            finally:
+                hosts_fx.close()
+
+            pm = {"demo": {"id": "demo", "host_id": "pool:demo", "label": "Demo", "hosts": ["h1", "h2"], "active_hosts": ["h1", "h2"], "exclusive": True}}
+            scope_hosts = [{"id": "h1"}, {"id": "h2"}, {"id": "h4"}]
+            board_hosts = [
+                {"id": "h1", "label": "h1", "worker_up": True, "pool_id": "demo", "pool_exclusive": True, "status": st_h1},
+                {"id": "h2", "label": "h2", "worker_up": True, "pool_id": "demo", "pool_exclusive": True,
+                 "status": {"running": [{"root": q_h2["root"], "queue": "jobs/q.txt", "name": "b1", "gpus": ["GPU-2"]}],
+                            "todo": h2_todo, "plan": h2_plan, "offers": []}},
+                {"id": "h4", "label": "h4", "worker_up": True, "status": st_h4},
+            ]
+            # h1 的 offer 里 free 真实大于 now+10h，不会压过空闲池外机 h4
+            o_h1 = [o for o in st_h1["offers"] if o["project"] == "pa" and not o.get("local")]
+            self.assertTrue(o_h1)
+            self.assertGreater(o_h1[0]["free"], now + 10 * 3600)
+            out = RB.suggest(board_hosts, None, now, scope_hosts=scope_hosts, pool_map=pm)
+            self.assertIn("pa", out)
+            self.assertEqual(out["pa"]["target"], "h4")
+
+    def test_dep_chain_wakes_exclusive_pool_uses_pool_entry(self):
+        """dep_chain_wakes 目标属于独占共有池时，统一引导向 pool:<id> 下单（queue new / queue move），不诱导直投物理机。"""
+        hb_down = {
+            "id": "b1", "label": "借用机b1", "worker_up": False, "health": {"state": "down"},
+            "status": {"running": [], "todo": [{"project": "pa", "root": "/proj", "queue": "q.txt", "jobs": ["u1"]}]},
+        }
+        hc_wait = {
+            "id": "c1", "label": "c1", "worker_up": True,
+            "status": {
+                "info": {"gpus": [{"uuid": "g0"}]},
+                "running": [{"root": "/proj", "queue": "q_run.txt", "name": "busy0", "gpus": ["g0"]}],
+                "todo": [{"project": "pa", "root": "/proj", "queue": "q_down.txt", "jobs": ["d1"], "deps": {"d1": [["pa", "u1"]]}}],
+            },
+        }
+        hp_free = {
+            "id": "p2", "label": "池机p2", "worker_up": True, "pool_id": "demo", "pool_exclusive": True,
+            "status": {"info": {"gpus": [{"uuid": "g1"}]}, "running": [], "todo": []},
+        }
+        # 1) 无既有跨机 rebalance 建议：引导 queue new pool:demo + queue move --to pool:demo:新清单.txt
+        w1 = RB.dep_chain_wakes([hb_down, hc_wait, hp_free], {}, NOW)
+        self.assertEqual(len(w1), 1)
+        self.assertIn("算力池 pool:demo", w1[0]["msg"])
+        self.assertIn("labmon queue new pool:demo 新清单.txt --env-from q.txt --root /proj --project pa", w1[0]["msg"])
+        self.assertIn("labmon queue move --to pool:demo:新清单.txt", w1[0]["msg"])
+        self.assertNotIn("labmon worker add p2", w1[0]["msg"])
+
+        # 2) 已有跨机 rebalance 建议指向独占池主机 p2：文案明确指向算力池 pool:demo
+        w2 = RB.dep_chain_wakes([hb_down, hc_wait, hp_free], {"pa": {"target": "p2", "local": False}}, NOW)
+        self.assertEqual(len(w2), 1)
+        self.assertIn("指向算力池 pool:demo（可落机 池机p2）", w2[0]["msg"])
+
+        # 3) 快照主机项未填 pool_id/pool_exclusive 时，经共用 _pool_maps 从 pool_map 解析仍与 suggest() 口径一致
+        hp_cfg_only = {
+            "id": "p2", "label": "池机p2", "worker_up": True,
+            "status": {"info": {"gpus": [{"uuid": "g1"}]}, "running": [], "todo": []},
+        }
+        pm_cfg = {"demo": {"id": "demo", "host_id": "pool:demo", "label": "Demo", "hosts": ["p2"], "active_hosts": ["p2"], "exclusive": True}}
+        w3 = RB.dep_chain_wakes([hb_down, hc_wait, hp_cfg_only], {}, NOW, pool_map=pm_cfg)
+        self.assertEqual(len(w3), 1)
+        self.assertIn("labmon queue new pool:demo 新清单.txt --env-from q.txt --root /proj --project pa", w3[0]["msg"])
+        self.assertNotIn("labmon worker add p2", w3[0]["msg"])
 
     def test_cpu_only_idle_borrow_host_produces_pool_rebalance(self):
         """纯 CPU 空闲借用机（ngpus=0）对共有池纯 CPU 排队清单正常产出分流建议。"""
