@@ -3908,6 +3908,35 @@ class CacheGzipEtagTest(unittest.TestCase):
                     st3, _, b3 = self._req(base, path, tok=tok, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_j["etag"]})
                     self.assertEqual((st3, b3), (304, b""), path)
 
+                # 3b. /p/<id>/events.json?days=N 按窗口过滤、保留跨窗口未闭合状态起点、钳位 [1, 30]、非法回退 30 且各窗口 ETag/304 正常（#509）
+                now_ev = time.time()
+                RC.log_events([
+                    {"kind": "lease", "host": "h1", "msg": "15天前租期"},
+                ], t=now_ev - 15 * 86400)
+                RC.log_events([
+                    {"kind": "lease", "host": "h1", "msg": "5天前租期"},
+                    {"kind": "override", "okind": "drain", "host": "h1", "act": "add", "msg": "5天前持续drain"},
+                ], t=now_ev - 5 * 86400)
+                RC.log_events([
+                    {"kind": "lease", "host": "h1", "msg": "12小时前租期"},
+                ], t=now_ev - 12 * 3600)
+                st2, hd2, b2 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok)
+                self.assertEqual(st2, 200)
+                msgs2 = [e["msg"] for e in json.loads(b2)["events"]["h1"]]
+                self.assertEqual(msgs2, ["5天前持续drain", "12小时前租期"])
+                st7, hd7, b7 = self._req(base, f"/p/{pid}/events.json?days=7", tok=tok)
+                self.assertEqual(st7, 200)
+                msgs7 = [e["msg"] for e in json.loads(b7)["events"]["h1"]]
+                self.assertEqual(msgs7, ["5天前租期", "5天前持续drain", "12小时前租期"])
+                self.assertNotEqual(hd2.get("etag"), hd7.get("etag"))
+                st2_304, _, b2_304 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok, headers={"If-None-Match": hd2["etag"]})
+                self.assertEqual((st2_304, b2_304), (304, b""))
+                # 默认 30 天、超上限钳位 30、非法值回退 30、小于 1 钳位 1（保留未闭合 drain + 12h 内事件）
+                for q, want in (("", 4), ("?days=99", 4), ("?days=abc", 4), ("?days=nan", 4), ("?days=0", 2), ("?days=-5", 2)):
+                    st_q, _, b_q = self._req(base, f"/p/{pid}/events.json{q}", tok=tok)
+                    self.assertEqual(st_q, 200, q)
+                    self.assertEqual(len(json.loads(b_q)["events"]["h1"]), want, q)
+
                 # 数据变更后旧 ETag 不再命中 304，返回新 ETag
                 st, hd_old, _ = self._req(base, "/overview.json", tok=tok)
                 save_json(state_dir() / "snapshot.json", {**snap_ov, "generated": 1700000099})

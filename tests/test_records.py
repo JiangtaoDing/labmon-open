@@ -54,9 +54,10 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         ])
         _write_jsonl(hl_file, [{"t": t0 + 3, "kind": "start", "project": "p1", "msg": "开始"}])
 
-        with mock.patch.object(RC, "load_rows", wraps=RC.load_rows) as spy:
+        with mock.patch.object(RC, "_read_jsonl_from", wraps=RC._read_jsonl_from) as spy:
             r1 = RC.records()
             self.assertEqual(spy.call_count, 2)  # events.jsonl + hostlog/h1.jsonl
+            self.assertTrue(all((c.args[1] if len(c.args) > 1 else c.kwargs.get("offset", 0)) == 0 for c in spy.call_args_list))
             # 二次调用完全命中缓存
             r2 = RC.records()
             self.assertEqual(spy.call_count, 2)
@@ -77,25 +78,197 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
             cfg_ev = next(x for x in r3 if x.get("kind") == "config")
             self.assertEqual(cfg_ev["hosts"], ["h1", "h2"])
 
-            # 追加写入后立即失效重读
+            # 追加写入后走增量 seek 追读（offset > 0），不重读前缀
             RC.log_events([{"kind": "lease", "host": "h1", "msg": "租期提醒"}], t=t0 + 10)
             r4 = RC.records(cat="lease")
-            self.assertEqual(spy.call_count, 3)  # 仅 events.jsonl 重读
+            self.assertEqual(spy.call_count, 3)  # 仅 events.jsonl 增量追读
+            inc_call = spy.call_args_list[-1]
+            inc_off = inc_call.args[1] if len(inc_call.args) > 1 else inc_call.kwargs.get("offset", 0)
+            self.assertGreater(inc_off, 0)
             self.assertEqual([x["msg"] for x in r4], ["租期提醒"])
 
-            # 原子替换 hostlog 后立即失效重读
+            # 原子替换 hostlog（换 inode）后立即失效走全量重读（offset == 0）
             _write_jsonl(hl_file, [
                 {"t": t0 + 3, "kind": "start", "project": "p1", "msg": "开始"},
                 {"t": t0 + 12, "kind": "done", "project": "p1", "msg": "完成"},
             ])
             r5 = RC.records(host="h1", cat="queue")
-            self.assertEqual(spy.call_count, 4)  # 仅 hostlog/h1.jsonl 重读
+            self.assertEqual(spy.call_count, 4)  # 仅 hostlog/h1.jsonl 全量重读
+            rep_call = spy.call_args_list[-1]
+            rep_off = rep_call.args[1] if len(rep_call.args) > 1 else rep_call.kwargs.get("offset", 0)
+            self.assertEqual(rep_off, 0)
             self.assertEqual([x["kind"] for x in r5], ["done", "start"])
 
             # 删除文件后清缓存并返回空
             ev_file.unlink()
             hl_file.unlink()
             self.assertEqual(RC.records(), [])
+
+    def test_incremental_seek_half_line_rewrite_truncate_and_triage(self):
+        """#509：验证同 inode 尾部追加不重读前缀、半行保护、同大小改写失效、截断重读、换 inode 失效与 triage 增量更新。"""
+        t0 = 1700000500
+        ev_file = ST.state_dir() / "events.jsonl"
+        line1 = json.dumps({"t": t0, "kind": "report", "report_id": "R-10", "reporter": "amy", "msg": "R-10 · amy：卡顿"}, ensure_ascii=False) + "\n"
+        line2 = json.dumps({"t": t0 + 1, "kind": "lease", "host": "h1", "msg": "租期提示"}, ensure_ascii=False) + "\n"
+        ev_file.parent.mkdir(parents=True, exist_ok=True)
+        ev_file.write_bytes((line1 + line2).encode("utf-8"))
+        init_size = ev_file.stat().st_size
+
+        # 首次冷读：全量读取
+        rows1 = RC._cached_rows(ev_file)
+        self.assertEqual(len(rows1), 2)
+        self.assertEqual(RC._ROWS_CACHE[str(ev_file)][1], init_size)
+
+        # 1. 同 inode 尾部追加：验证确实从 init_size 起 seek，返回块长度仅等于新增字节
+        line3 = json.dumps({"t": t0 + 2, "kind": "config", "host": "h1", "msg": "改配置"}, ensure_ascii=False) + "\n"
+        line3_b = line3.encode("utf-8")
+        with open(ev_file, "ab") as f:
+            f.write(line3_b)
+
+        seen_chunks: list[tuple[int, int]] = []
+        orig_read = RC._read_jsonl_from
+
+        def spy_read(path, offset=0, expect_ino=None):
+            sig, chunk, stable = orig_read(path, offset, expect_ino)
+            seen_chunks.append((offset, len(chunk) if chunk is not None else -1))
+            return sig, chunk, stable
+
+        with mock.patch.object(RC, "_read_jsonl_from", side_effect=spy_read):
+            rows2 = RC._cached_rows(ev_file)
+        self.assertEqual(len(rows2), 3)
+        self.assertEqual(rows2[-1]["msg"], "改配置")
+        self.assertEqual(seen_chunks, [(init_size, len(line3_b))])
+
+        # 2. 半行保护：写入不带 \n 的半截 JSON，offset 必须停在最后一个 \n 处；补齐后完整解析且不重复
+        size_before_half = ev_file.stat().st_size
+        full_line4 = json.dumps({"t": t0 + 3, "kind": "lease", "host": "h2", "msg": "半行测试"}, ensure_ascii=False) + "\n"
+        full_line4_b = full_line4.encode("utf-8")
+        half1, half2 = full_line4_b[:18], full_line4_b[18:]
+        with open(ev_file, "ab") as f:
+            f.write(half1)
+        rows_half = RC._cached_rows(ev_file)
+        self.assertEqual(len(rows_half), 3)
+        self.assertEqual(RC._ROWS_CACHE[str(ev_file)][1], size_before_half)  # offset 未越过半行
+
+        with open(ev_file, "ab") as f:
+            f.write(half2)
+        rows_done = RC._cached_rows(ev_file)
+        self.assertEqual(len(rows_done), 4)
+        self.assertEqual(rows_done[-1]["msg"], "半行测试")
+        self.assertEqual(RC._ROWS_CACHE[str(ev_file)][1], size_before_half + len(full_line4_b))
+
+        # 2b. 末尾无 \n 但本身是合法 JSON：当轮可读到，补写 \n + 下一行后不重复不丢失
+        size_before_nonl = ev_file.stat().st_size
+        line5_no_nl = json.dumps({"t": t0 + 4, "kind": "lease", "host": "h3", "msg": "无换行合法行"}, ensure_ascii=False).encode("utf-8")
+        with open(ev_file, "ab") as f:
+            f.write(line5_no_nl)
+        rows_nonl = RC._cached_rows(ev_file)
+        self.assertEqual(len(rows_nonl), 5)
+        self.assertEqual(rows_nonl[-1]["msg"], "无换行合法行")
+        self.assertEqual(RC._ROWS_CACHE[str(ev_file)][1], size_before_nonl)
+        line6 = (json.dumps({"t": t0 + 5, "kind": "lease", "host": "h4", "msg": "紧接下一行"}, ensure_ascii=False) + "\n").encode("utf-8")
+        with open(ev_file, "ab") as f:
+            f.write(b"\n" + line6)
+        rows_after_nonl = RC._cached_rows(ev_file)
+        self.assertEqual([r["msg"] for r in rows_after_nonl[-2:]], ["无换行合法行", "紧接下一行"])
+        self.assertEqual(len(rows_after_nonl), 6)
+
+        # 3. _EVENTS_TRIAGE_CACHE：追加普通事件不重调 _collect_triage；追加 report_triage 正确刷新
+        ev0 = RC._cached_events()
+        self.assertIsNone(next(e for e in ev0 if e.get("report_id") == "R-10").get("triage"))
+        with mock.patch.object(RC, "_collect_triage", wraps=RC._collect_triage) as spy_tri:
+            RC.log_events([{"kind": "lease", "host": "h5", "msg": "普通追加"}], t=t0 + 6)
+            ev1 = RC._cached_events()
+            self.assertEqual(spy_tri.call_count, 0)  # O(Δ) 复用 latest，不重扫全量
+            self.assertEqual(ev1[-1]["msg"], "普通追加")
+
+            RC.log_events([{
+                "kind": "report_triage", "report_id": "R-10", "reporter": "amy",
+                "status": "accepted", "by": "boss", "issue": 509, "note": "已修复", "msg": "标为已采纳",
+            }], t=t0 + 7)
+            ev2 = RC._cached_events()
+            self.assertEqual(spy_tri.call_count, 1)  # 新增含 report_triage，触发刷新
+            rep = next(e for e in ev2 if e.get("kind") == "report" and e.get("report_id") == "R-10")
+            self.assertEqual(rep["triage"]["status"], "accepted")
+            self.assertEqual(rep["triage"]["issue"], 509)
+
+        # 4. 同大小原地改写（ino 不变、size 不变、mtime_ns 变化）→ 触发全量重读
+        raw_bytes = ev_file.read_bytes()
+        replaced = raw_bytes.replace("普通追加".encode("utf-8"), "原地改写".encode("utf-8"))
+        self.assertEqual(len(replaced), len(raw_bytes))
+        old_mtime = ev_file.stat().st_mtime_ns
+        with open(ev_file, "r+b") as f:
+            f.seek(0)
+            f.write(replaced)
+        os.utime(ev_file, ns=(old_mtime, old_mtime + 1_000_000))
+        rows_rw = RC._cached_rows(ev_file)
+        self.assertTrue(any(r.get("msg") == "原地改写" for r in rows_rw))
+        self.assertFalse(any(r.get("msg") == "普通追加" for r in rows_rw))
+
+        # 5. 文件截断（size < cached_size）→ 触发全量重读
+        with open(ev_file, "r+b") as f:
+            f.truncate(len(line1.encode("utf-8")))
+        rows_tr = RC._cached_rows(ev_file)
+        self.assertEqual(len(rows_tr), 1)
+        self.assertEqual(rows_tr[0]["report_id"], "R-10")
+
+    def test_unstable_read_not_cached_in_events_triage_cache(self):
+        """#509：f.read() 后、二次 fstat() 前发生并发追加（stable=False）时，_cached_events 不得缓存不完整结果。"""
+        t0 = 1700000900
+        ev_file = ST.state_dir() / "events.jsonl"
+        line1 = (json.dumps({"t": t0, "kind": "lease", "host": "h1", "msg": "第一条"}, ensure_ascii=False) + "\n").encode("utf-8")
+        line2 = (json.dumps({"t": t0 + 1, "kind": "lease", "host": "h1", "msg": "并发第二条"}, ensure_ascii=False) + "\n").encode("utf-8")
+        ev_file.parent.mkdir(parents=True, exist_ok=True)
+        ev_file.write_bytes(line1)
+
+        orig_read = RC._read_jsonl_from
+        injected = {"done": False}
+
+        def racy_read(path, offset=0, expect_ino=None):
+            if not injected["done"] and path == ev_file:
+                injected["done"] = True
+                # 模拟 f.read() 已读完 line1，在二次 fstat() 前并发追加了 line2 → 返回新 sig 但 chunk 只有 line1、stable=False
+                with open(path, "ab") as f:
+                    f.write(line2)
+                sig_new = ST.file_sig(path)
+                return sig_new, line1, False
+            return orig_read(path, offset, expect_ino)
+
+        with mock.patch.object(RC, "_read_jsonl_from", side_effect=racy_read):
+            ev_racy = RC._cached_events()
+            self.assertEqual([e["msg"] for e in ev_racy], ["第一条"])
+            self.assertNotIn(str(ev_file), RC._EVENTS_TRIAGE_CACHE)
+            # 紧接着下一次正常读取必须读到完整两条，不被旧结果污染
+            ev_next = RC._cached_events()
+            self.assertEqual([e["msg"] for e in ev_next], ["第一条", "并发第二条"])
+            self.assertIn(str(ev_file), RC._EVENTS_TRIAGE_CACHE)
+
+    def test_project_host_events_carry_open_states_across_window(self):
+        """#509：carry_since < since 时，保留窗口前仍未闭合/未过期的掉线与临时指令起点，丢弃已闭合/已过期/普通旧事件。"""
+        now = 1700500000
+        since = now - 2 * 86400
+        carry_since = now - 30 * 86400
+        ev_file = ST.state_dir() / "events.jsonl"
+        _write_jsonl(ev_file, [
+            # 5 天前的普通事件：不应被带入 2 天窗口
+            {"t": now - 5 * 86400, "kind": "lease", "host": "h1", "msg": "旧租期"},
+            # h1：6 天前掉线、4 天前恢复（已闭合）→ 不保留
+            {"t": now - 6 * 86400, "kind": "host_down", "host": "h1", "msg": "h1 已恢复掉线"},
+            {"t": now - 4 * 86400, "kind": "host_up", "host": "h1", "msg": "h1 恢复"},
+            # h2：5 天前掉线至今未恢复（未闭合）→ 保留
+            {"t": now - 5 * 86400, "kind": "host_down", "host": "h2", "msg": "h2 持续掉线"},
+            # 全局暂停 p1：4 天前下达且无 until（持续生效）→ 保留
+            {"t": now - 4 * 86400, "kind": "override", "okind": "pause", "target": "p1", "act": "add", "msg": "全局暂停 p1"},
+            # h1：5 天前 drain 但在 3 天前已过期（until <= since）→ 不保留
+            {"t": now - 5 * 86400, "kind": "override", "okind": "drain", "host": "h1", "act": "add", "until": now - 3 * 86400, "msg": "已过期 drain"},
+            # h1：4 天前 drain 且 until 在未来（持续生效）→ 保留
+            {"t": now - 4 * 86400, "kind": "override", "okind": "drain", "host": "h1", "act": "add", "until": now + 3600, "msg": "持续 drain"},
+            # 窗口内正常事件
+            {"t": now - 3600, "kind": "config", "host": "h1", "msg": "窗口内改配置"},
+        ])
+        got = RC.project_host_events("p1", ["h1", "h2"], since, carry_since=carry_since)
+        self.assertEqual([e["msg"] for e in got["h1"]], ["持续 drain", "全局暂停 p1", "窗口内改配置"])
+        self.assertEqual([e["msg"] for e in got["h2"]], ["h2 持续掉线", "全局暂停 p1"])
 
     def test_project_host_events_equivalence_and_skips_unrelated_hostlogs(self):
         """project_host_events 与旧 N+1 逻辑逐条等价（含 glob、多机、跨项目过滤与同秒顺序），且不读无关主机 hostlog。"""
@@ -134,13 +307,13 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
 
         # 验证单遍分桶不触碰无关主机 hostlog/unrelated.jsonl
         read_paths: list[str] = []
-        orig_load = RC.load_rows
+        orig_read = RC._read_jsonl_from
 
-        def tracking_load(p):
+        def tracking_read(p, offset=0, expect_ino=None):
             read_paths.append(Path(p).name)
-            return orig_load(p)
+            return orig_read(p, offset, expect_ino)
 
-        with mock.patch.object(RC, "load_rows", side_effect=tracking_load):
+        with mock.patch.object(RC, "_read_jsonl_from", side_effect=tracking_read):
             got = RC.project_host_events("p1", hosts, since)
 
         self.assertEqual(read_paths, ["events.jsonl", "h1.jsonl", "h2.jsonl"])

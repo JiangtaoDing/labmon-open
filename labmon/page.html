@@ -952,6 +952,7 @@ function drawTimeline() {
   }
   const lg = document.getElementById("tllegend");
   if (lg) lg.innerHTML = D.groups.filter(g => used.has(g.id)).map(g => `<span class="nw"><span class="dot" style="background:${g.color}"></span> ${esc(g.label)}</span>`).join(" &nbsp;");   // 只列这段时间图上有的
+  ensureEvents();
 }
 // 依赖连线（#111）：任务写了 after= / afterany=（worker 推演的 deps）、等的是本项目图上画出来的任务时连线；等别的项目的、等的不在图上的只写在悬停里，
 // 早于依赖结束就开始的不连（改成依赖之前起的占位任务，自己在等）。条的位置、行号 r 与行的上下沿 yt、yb 是 laneRow 记进 c.pos 的。
@@ -1734,14 +1735,48 @@ window.addEventListener("beforeunload", saveView);
 let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(drawTimeline, 150); });
 function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); rebuildHist(d); }
 let lastDraw = Date.now();
-// 不自动重试：打开页面时首次渲染等着它，连不上就先用页面里的快照画；没取到（EVOK 为假）由下一轮定时取数补（#177）
-let EVOK = false;
-async function loadEvents() {
-  try {
-    const res = await etagFetch("events.json");
-    if (!res.notModified) EV = res.body;
-    EVOK = true;
-  } catch (e) { EVOK = false; /* 取不到就不标空档原因 */ }
+// 不自动重试：首屏同步渲染不等它，后台按当前时间线窗口异步拉取；连不上就先用页面里的快照画，没取到（EVOK 为假）由下一轮定时取数补（#177、#509）
+let EVOK = false, EV_DAYS = 0, EV_INFLIGHT = 0, EV_REQ = 0, EV_PROM = null;
+function evNeedDays() {
+  if (!D) return 2;
+  const r = tlRange();
+  const back = Math.max(0, (NOW - r.t0) / 86400);
+  if (back <= 1.5) return 2;
+  if (back <= 7) return 7;
+  if (back <= 14) return 14;
+  return 30;
+}
+function loadEvents(days = evNeedDays(), {force = false} = {}) {
+  const reqDays = Math.max(2, Math.min(30, Math.ceil(days || 2)));
+  // 合并同窗口（或已覆盖该窗口）的在途请求，避免事件响应慢于 15s 轮询时每轮被作废（#509）
+  if (!force && EV_PROM && EV_INFLIGHT >= reqDays) return EV_PROM;
+  if (reqDays !== EV_DAYS) etagClear("events.json");
+  const seq = ++EV_REQ;
+  EV_INFLIGHT = reqDays;
+  const p = (async () => {
+    try {
+      const res = await etagFetch(`events.json?days=${reqDays}`, "events.json");
+      if (seq !== EV_REQ) return false;
+      if (!res.notModified) EV = res.body;
+      EVOK = true;
+      EV_DAYS = reqDays;
+      return !res.notModified;
+    } catch (e) {
+      if (seq === EV_REQ) EVOK = false;
+      return false; /* 取不到就不标空档原因 */
+    } finally {
+      if (seq === EV_REQ) { EV_INFLIGHT = 0; EV_PROM = null; }
+    }
+  })();
+  EV_PROM = p;
+  return p;
+}
+function ensureEvents() {
+  if (!LIVE || TL.d || TL.lk || (!EVOK && !EV_INFLIGHT)) return;
+  const need = evNeedDays();
+  if (need > EV_DAYS && need > EV_INFLIGHT) {
+    loadEvents(need).then(changed => { if (changed && !TL.d) drawTimeline(); });
+  }
 }
 async function poll() {
   const was = OFFLINE, gen = NOW;
@@ -1753,7 +1788,8 @@ async function poll() {
     else setData(res.body);
   } catch (e) { OFFLINE = pollNet(e, poll); }
   const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
-  if ((!unchanged && NOW !== gen) || evMiss) await loadEvents();
+  if (!unchanged && NOW !== gen) await loadEvents(evNeedDays(), {force: true});
+  else if (evMiss) await loadEvents();
   if (NOW !== gen || OFFLINE !== was) tellTop();
   if (TL.d) return;                                 // 正在拖时间线：等松手后的下一轮再重画
   // 有新数据（含补到的事件）、连通状态变了、上一次被挡住没画（选区放久了也照画，见 editing），或过了一分钟（刷新“几分钟未更新”的提示）才重画
@@ -1766,7 +1802,7 @@ async function collectNow() {
     if (!r.ok) throw new Error("HTTP " + r.status);
     const j = await r.json();
     setData(j); OFFLINE = null; etagClear("snapshot.json"); etagClear("events.json");
-    await loadEvents();
+    await loadEvents(evNeedDays(), {force: true});
   } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
   BUSY = false; rerender(); lastDraw = Date.now(); tellTop();
 }
@@ -1774,7 +1810,7 @@ async function collectNow() {
 function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
 function tellTop() { if (EMBED) try { parent.frameChanged?.(); } catch (e) {} }
 function first() { render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
-if (LIVE) { visPoll(poll, 15000); loadEvents().then(first); }      // 共享盘余量在 events.json 里：取到再画，磁盘余量才不会先显示别的盘再跳
+if (LIVE) { first(); visPoll(poll, 15000); loadEvents().then(changed => { if (changed && !TL.d) drawTimeline(); }); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
 else { first(); setTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }
 </script>
 </body>

@@ -6,19 +6,23 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import math
+import os
 from pathlib import Path
 import re
 import threading
 import time
 import uuid
 
-from .state import append_row, file_sig, load_rows, state_dir
+from .state import append_row, file_sig, load_rows, parse_rows, state_dir
 
 _ROWS_CACHE_LOCK = threading.Lock()
 _ROWS_CACHE_MAX = 256
 _EVENTS_CACHE_MAX = 32
-_ROWS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[dict, ...]]] = OrderedDict()
-_EVENTS_TRIAGE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[dict, ...]]] = OrderedDict()
+# path -> (sig, offset, base_rows, all_rows)
+# offset 恒落在最后一个 b"\n" 之后（或 0），base_rows 为 [0, offset) 完整行，all_rows 另含末尾未换行残片（若有）
+_ROWS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, tuple[dict, ...], tuple[dict, ...]]] = OrderedDict()
+# path -> (sig, base_len, latest_triage, attached_base, attached_all)
+_EVENTS_TRIAGE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, dict[str, dict], tuple[dict, ...], tuple[dict, ...]]] = OrderedDict()
 
 
 def _copy_event(e: dict) -> dict:
@@ -31,53 +35,155 @@ def _copy_event(e: dict) -> dict:
     return out
 
 
-def _cached_rows(path: Path) -> tuple[dict, ...]:
-    """按路径与 file_sig 缓存 JSONL 已解析行（线程安全、有上限、文件变更或删除立即失效）。"""
+def _parse_jsonl_chunk(chunk: bytes, offset: int) -> tuple[int, tuple[dict, ...], tuple[dict, ...]]:
+    """解析从字节偏移 offset 起读到的 JSONL 块，返回 (new_offset, complete_rows, tail_rows)。
+    半行保护：若尾部不以 b"\\n" 结尾，new_offset 仅推进到最后一个 b"\\n" 之后，绝不越过半行；
+    末尾残片仅临时解析进 tail_rows 参与本次返回，下轮追读仍从 new_offset 重读。"""
+    if not chunk:
+        return offset, (), ()
+    last_nl = chunk.rfind(b"\n")
+    if last_nl >= 0:
+        new_offset = offset + last_nl + 1
+        complete = tuple(parse_rows(chunk[:last_nl + 1].decode("utf-8", errors="replace")))
+        rem = chunk[last_nl + 1:]
+    else:
+        new_offset = offset
+        complete = ()
+        rem = chunk
+    tail = tuple(parse_rows(rem.decode("utf-8", errors="replace"))) if rem else ()
+    return new_offset, complete, tail
+
+
+def _read_jsonl_from(path: Path, offset: int = 0, expect_ino: int | None = None) -> tuple[tuple[int, int, int] | None, bytes | None, bool]:
+    """以二进制模式从 offset 起读取 JSONL 字节块，返回 (sig, chunk, stable)。
+    - expect_ino 指定且打开后 inode 变化或文件小于 offset 时，返回 (sig, None, False) 指示回退全量重读；
+    - stable 为真表示读前读后 fstat 一致，可安全写入缓存。"""
+    try:
+        with open(path, "rb") as f:
+            st1 = os.fstat(f.fileno())
+            sig1 = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
+            if expect_ino is not None and (st1.st_ino != expect_ino or st1.st_size < offset):
+                return sig1, None, False
+            if offset > 0:
+                f.seek(offset)
+            chunk = f.read()
+            st2 = os.fstat(f.fileno())
+            sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
+            return sig2, chunk, (sig1 == sig2)
+    except OSError:
+        return None, None, False
+
+
+def _cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[dict, ...], tuple[dict, ...], bool]:
+    """按路径与 file_sig 缓存 JSONL 已解析行，同 inode 尾部追加时经 seek(offset) 增量追读（#509）。
+    返回 (sig, base_rows, all_rows, stable)；仅当 stable 为真时读取窗口内文件未发生并发变动，可安全缓存。"""
     key = str(path)
     sig = file_sig(path)
     if sig is None:
         with _ROWS_CACHE_LOCK:
             _ROWS_CACHE.pop(key, None)
-        return ()
+        return None, (), (), False
     with _ROWS_CACHE_LOCK:
         hit = _ROWS_CACHE.get(key)
         if hit is not None and hit[0] == sig:
             _ROWS_CACHE.move_to_end(key)
-            return hit[1]
-    rows = tuple(load_rows(path))
-    if file_sig(path) == sig:
+            return sig, hit[2], hit[3], True
+
+    # 命中条件 2（安全尾部追加）：同 inode、size 增长、mtime_ns 非倒退且 offset 合法
+    can_inc = (
+        hit is not None
+        and hit[0][0] == sig[0]
+        and sig[2] > hit[0][2]
+        and sig[1] >= hit[0][1]
+        and hit[1] <= sig[2]
+    )
+    if can_inc:
+        sig_now, chunk, stable = _read_jsonl_from(path, hit[1], expect_ino=hit[0][0])
+        if sig_now is None:
+            with _ROWS_CACHE_LOCK:
+                _ROWS_CACHE.pop(key, None)
+            return None, (), (), False
+        if chunk is not None:
+            new_offset, comp, tail = _parse_jsonl_chunk(chunk, hit[1])
+            new_base = hit[2] + comp
+            new_all = new_base + tail if tail else new_base
+        else:
+            can_inc = False
+
+    if not can_inc:
+        sig_now, chunk, stable = _read_jsonl_from(path, 0)
+        if sig_now is None or chunk is None:
+            with _ROWS_CACHE_LOCK:
+                _ROWS_CACHE.pop(key, None)
+            return None, (), (), False
+        new_offset, new_base, tail = _parse_jsonl_chunk(chunk, 0)
+        new_all = new_base + tail if tail else new_base
+
+    cacheable = stable and file_sig(path) == sig_now
+    if cacheable:
         with _ROWS_CACHE_LOCK:
-            _ROWS_CACHE[key] = (sig, rows)
+            _ROWS_CACHE[key] = (sig_now, new_offset, new_base, new_all)
             _ROWS_CACHE.move_to_end(key)
             while len(_ROWS_CACHE) > _ROWS_CACHE_MAX:
                 _ROWS_CACHE.popitem(last=False)
-    return rows
+    return sig_now, new_base, new_all, cacheable
+
+
+def _cached_rows(path: Path) -> tuple[dict, ...]:
+    """按路径与 file_sig 缓存 JSONL 已解析行（线程安全、支持尾部增量追读、文件改写/替换/删除立即失效）。"""
+    return _cached_rows_state(path)[2]
 
 
 def _cached_events() -> tuple[dict, ...]:
-    """按 events.jsonl 的 file_sig 缓存已挂载 triage 回执的事件列表。"""
+    """按 events.jsonl 的 file_sig 缓存已挂载 triage 回执的事件列表；尾部追加非 report_triage 时 O(Δ) 增量更新（#509）。"""
     path = state_dir() / "events.jsonl"
     key = str(path)
-    sig = file_sig(path)
+    sig, base_rows, all_rows, stable = _cached_rows_state(path)
     if sig is None:
         with _ROWS_CACHE_LOCK:
             _EVENTS_TRIAGE_CACHE.pop(key, None)
-            _ROWS_CACHE.pop(key, None)
         return ()
-    with _ROWS_CACHE_LOCK:
-        hit = _EVENTS_TRIAGE_CACHE.get(key)
-        if hit is not None and hit[0] == sig:
-            _EVENTS_TRIAGE_CACHE.move_to_end(key)
-            return hit[1]
-    raw = _cached_rows(path)
-    attached = tuple(_attach_triage(list(raw)))
-    if file_sig(path) == sig:
+    if stable:
         with _ROWS_CACHE_LOCK:
-            _EVENTS_TRIAGE_CACHE[key] = (sig, attached)
+            hit = _EVENTS_TRIAGE_CACHE.get(key)
+            if hit is not None and hit[0] == sig:
+                _EVENTS_TRIAGE_CACHE.move_to_end(key)
+                return hit[4]
+    else:
+        with _ROWS_CACHE_LOCK:
+            hit = _EVENTS_TRIAGE_CACHE.get(key)
+
+    tail_rows = all_rows[len(base_rows):]
+    can_inc = (
+        hit is not None
+        and hit[0][0] == sig[0]
+        and sig[2] > hit[0][2]
+        and sig[1] >= hit[0][1]
+        and len(base_rows) >= hit[1]
+    )
+    if can_inc:
+        delta_base = base_rows[hit[1]:]
+        if not any(e.get("kind") == "report_triage" for e in delta_base) and not any(e.get("kind") == "report_triage" for e in tail_rows):
+            latest = hit[2]
+            att_base = hit[3] + _apply_triage(delta_base, latest)
+            att_tail = _apply_triage(tail_rows, latest) if tail_rows else ()
+            att_all = att_base + att_tail if att_tail else att_base
+        else:
+            can_inc = False
+
+    if not can_inc:
+        latest = _collect_triage(all_rows)
+        att_base = _apply_triage(base_rows, latest)
+        att_tail = _apply_triage(tail_rows, latest) if tail_rows else ()
+        att_all = att_base + att_tail if att_tail else att_base
+
+    if stable and file_sig(path) == sig:
+        with _ROWS_CACHE_LOCK:
+            _EVENTS_TRIAGE_CACHE[key] = (sig, len(base_rows), latest, att_base, att_all)
             _EVENTS_TRIAGE_CACHE.move_to_end(key)
             while len(_EVENTS_TRIAGE_CACHE) > _EVENTS_CACHE_MAX:
                 _EVENTS_TRIAGE_CACHE.popitem(last=False)
-    return attached
+    return att_all
 
 EVENT_KEEP_S = 365 * 86400
 # 记录里每种事件的中文名、色调与分类（页面上的标签与筛选都按这张表）
@@ -195,8 +301,8 @@ def triage_report(report_id: str, status: str, *, by: str, note: str | None = No
     return out
 
 
-def _attach_triage(events: list[dict]) -> list[dict]:
-    """将 events.jsonl 中最新的 report_triage 聚合挂载到对应 report 记录的 triage 字段。"""
+def _collect_triage(events) -> dict[str, dict]:
+    """提取 events 中每条 report_id 最新的 report_triage 回执映射。"""
     latest: dict[str, dict] = {}
     for e in events:
         if e.get("kind") == "report_triage" and e.get("report_id") and e.get("status") in REPORT_TRIAGE_LABELS:
@@ -206,9 +312,23 @@ def _attach_triage(events: list[dict]) -> list[dict]:
             if e.get("issue") is not None:
                 tr["issue"] = e["issue"]
             latest[e["report_id"]] = tr
+    return latest
+
+
+def _apply_triage(events, latest: dict[str, dict]) -> tuple[dict, ...]:
+    """将已知的 latest triage 映射挂载到 events 中的对应 report 记录。"""
     if not latest:
-        return events
-    return [{**e, "triage": latest[e["report_id"]]} if e.get("kind") == "report" and e.get("report_id") in latest else e for e in events]
+        return tuple(events)
+    return tuple(
+        {**e, "triage": latest[e["report_id"]]} if e.get("kind") == "report" and e.get("report_id") in latest else e
+        for e in events
+    )
+
+
+def _attach_triage(events: list[dict]) -> list[dict]:
+    """将 events.jsonl 中最新的 report_triage 聚合挂载到对应 report 记录的 triage 字段。"""
+    latest = _collect_triage(events)
+    return list(_apply_triage(events, latest)) if latest else events
 
 
 def report_headers() -> list[dict]:
@@ -342,23 +462,80 @@ def cat_of(kind: str | None) -> str:
     return EVENT_KINDS.get(kind, ("", "", "queue"))[2]
 
 
-def project_host_events(pid: str, hosts: list[str], since: float) -> dict[str, list[dict]]:
+_CARRY_KINDS = frozenset({"host_down", "host_up", "override", "borrow_return", "borrow"})
+
+
+def _carry_open_events(pre_events: list[dict], since: float) -> list[dict]:
+    """从 [carry_since, since) 的状态事件中提取到 since 时刻仍未闭合/未过期的区间起点（#509），
+    确保按小窗口拉取 events.json 时 hostBands() 仍能正确绘制跨窗口的掉线、暂停、drain、约定归还与租期截止区间。"""
+    down: dict | None = None
+    open_ovr: dict[tuple[str, str, bool], dict] = {}
+    ret_asks: list[dict] = []
+    for e in sorted(pre_events, key=lambda x: x["t"]):
+        kind = e.get("kind")
+        if kind == "host_down":
+            if down is None:
+                down = e
+        elif kind == "host_up":
+            down = None
+        elif kind == "borrow_return":
+            for k in [k for k in open_ovr if not k[2]]:
+                del open_ovr[k]
+        elif kind == "borrow" and e.get("act") == "return":
+            ret_asks.append(e)
+        elif kind == "override" and e.get("act"):
+            okind = e.get("okind")
+            if okind in ("focus", "guest") or not okind:
+                continue
+            key = (okind, e.get("target") or "", bool(e.get("glob")))
+            if e.get("act") == "add":
+                until = e.get("until")
+                if until is None or until > since:
+                    open_ovr[key] = e
+                else:
+                    open_ovr.pop(key, None)
+            else:
+                open_ovr.pop(key, None)
+    out: list[dict] = []
+    if down is not None:
+        out.append(down)
+    drains = [e for (okind, _, _), e in open_ovr.items() if okind == "drain"]
+    for e in open_ovr.values():
+        out.append(e)
+    for d in drains:
+        dt = d["t"]
+        for ask in ret_asks:
+            if dt - 5 <= ask["t"] <= dt + 120:
+                out.append(ask)
+                break
+    return out
+
+
+def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since: float | None = None) -> dict[str, list[dict]]:
     """项目页时间线所需的各主机事件（serve.proj_events 唯一实现）：单遍扫描 events.jsonl 与仅限于 hosts 集合的 hostlog/<h>.jsonl，
-    收集本项目的全局暂停/优先（无 host/hosts，标 glob=True）与各主机上属于本项目的事件（project_mine），按 t 升序返回（同秒保序）。"""
+    收集本项目的全局暂停/优先（无 host/hosts，标 glob=True）与各主机上属于本项目的事件（project_mine），按 t 升序返回（同秒保序）。
+    若给定 carry_since < since，额外保留 [carry_since, since) 内到 since 仍未闭合/未过期的掉线与临时指令起点。"""
     host_list = list(hosts)
     host_set = set(host_list)
     by_host: dict[str, list[dict]] = {h: [] for h in host_list}
     glob: list[dict] = []
+    do_carry = carry_since is not None and carry_since < since
+    scan_since = carry_since if do_carry else since
+    pre_by_host: dict[str, list[dict]] = {h: [] for h in host_list} if do_carry else {}
+    pre_glob: list[dict] = []
     for e in _cached_events():
         et = e.get("t")
-        if not et or et < since:
+        if not et or et < scan_since:
+            continue
+        is_pre = do_carry and et < since
+        if is_pre and e.get("kind") not in _CARRY_KINDS:
             continue
         eh, ehs = e.get("host"), e.get("hosts")
         if not eh and not ehs:
             if cat_of(e.get("kind")) == "queue" and schedule_project(e) == pid:
                 g = _copy_event(e)
                 g["glob"] = True
-                glob.append(g)
+                (pre_glob if is_pre else glob).append(g)
             continue
         if not host_set or not project_mine(e, pid):
             continue
@@ -369,22 +546,34 @@ def project_host_events(pid: str, hosts: list[str], since: float) -> dict[str, l
             for h in ehs:
                 if h in host_set:
                     matched.add(h)
+        target_map = pre_by_host if is_pre else by_host
         for h in matched:
-            by_host[h].append(_copy_event(e))
+            target_map[h].append(_copy_event(e))
     hostlog_dir = state_dir() / "hostlog"
     for h in dict.fromkeys(host_list):
         if Path(h).name != h:
             continue
         for e in _cached_rows(hostlog_dir / f"{h}.jsonl"):
             et = e.get("t")
-            if not et or et < since or not project_mine(e, pid):
+            if not et or et < scan_since or not project_mine(e, pid):
+                continue
+            is_pre = do_carry and et < since
+            if is_pre and e.get("kind") not in _CARRY_KINDS:
                 continue
             ev = _copy_event(e)
             ev["host"] = h
-            by_host[h].append(ev)
-    if not glob:
-        return {h: sorted(by_host[h], key=lambda e: e["t"]) for h in host_list}
-    return {h: sorted(by_host[h] + [_copy_event(g) for g in glob], key=lambda e: e["t"]) for h in host_list}
+            (pre_by_host[h] if is_pre else by_host[h]).append(ev)
+    out: dict[str, list[dict]] = {}
+    for h in host_list:
+        items = list(by_host[h])
+        if glob:
+            items.extend(_copy_event(g) for g in glob)
+        if do_carry:
+            pre_h = pre_by_host[h] + ([_copy_event(g) for g in pre_glob] if pre_glob else [])
+            if pre_h:
+                items = _carry_open_events(pre_h, since) + items
+        out[h] = sorted(items, key=lambda e: e["t"])
+    return out
 
 
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,

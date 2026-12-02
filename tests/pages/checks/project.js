@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {path, J, ok, t, BAD, BADESC, raw, text, tips, clean, has, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
 
   /* ---------- 项目页 ---------- */
   let P;
@@ -1045,5 +1045,68 @@ module.exports = function register(ctx) {
     const sumSvg = run(A, `summaryChart([{name: "srv-a", pts: HIST("srv-a").map(p => [p.t, p.busy[0]])}], {t0: ${t0}, t1: ${NOW}})`);
     clean(sumSvg, "降采样 summaryChart");
     has(sumSvg, "<path", "降采样 summaryChart 应正常产出路径");
+  });
+
+  ta("project", "首屏同步渲染不等待 events.json，按时间线窗口按需拉取 ?days=N 且切窗口清 ETag（#509）", async () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    // 1. 启动时立即同步渲染（即使 events.json 尚未 resolve）
+    ok(P.document.getElementById("app").innerHTML.includes("时间线"), "LIVE 模式下首屏应同步完成渲染，不应等待 events.json");
+    // 2. 验证默认近景窗口拉取 events.json?days=2，切 7 天补拉 days=7，切回近景不重发，切全部补拉 days=30
+    run(P, `
+      CALLS = []; TL_DRAWS = 0;
+      const _draw0 = drawTimeline;
+      drawTimeline = () => { TL_DRAWS++; return _draw0(); };
+      EVOK = false; EV_DAYS = 0; EV_INFLIGHT = 0; etagClear();
+      fetch = (u, o) => {
+        CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
+        if (u === "events.json?days=2" && o?.headers?.["If-None-Match"] === '"e2"') {
+          return Promise.resolve({ok: false, status: 304, headers: {get: () => '"e2"'}, json: async () => { throw new Error("304"); }});
+        }
+        const tag = u.includes("days=2") ? '"e2"' : u.includes("days=7") ? '"e7"' : '"e30"';
+        return Promise.resolve({
+          ok: true, status: 200,
+          headers: {get: k => k.toLowerCase() === "etag" ? tag : null},
+          json: async () => (${JSON.stringify(EVN)}),
+        });
+      };
+    `);
+    await run(P, "loadEvents()");
+    ok(run(P, "CALLS.length === 1 && CALLS[0][0] === 'events.json?days=2' && EV_DAYS === 2 && EVOK"), "默认窗口应只拉 events.json?days=2：" + run(P, "JSON.stringify(CALLS)"));
+    // 同窗口再次 loadEvents 应携带 If-None-Match 并命中 304
+    const changed304 = await run(P, "loadEvents()");
+    ok(!changed304 && run(P, "CALLS.length === 2 && CALLS[1][1] === '\"e2\"'"), "同窗口应带 ETag 并命中 304：" + run(P, "JSON.stringify(CALLS)"));
+    // 切换到 7 天：自动触发 events.json?days=7 且不带旧 ETag，到达后局部刷新时间线
+    run(P, `TL_DRAWS = 0; tlClick({dataset: {tl: "week"}})`);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    ok(run(P, "CALLS.length === 3 && CALLS[2][0] === 'events.json?days=7' && CALLS[2][1] === null && EV_DAYS === 7"), "切 7 天应补拉 events.json?days=7 且清旧 ETag：" + run(P, "JSON.stringify(CALLS)"));
+    ok(run(P, "TL_DRAWS >= 2"), "补拉完成后应局部重绘时间线");
+    // 切回近景：已加载 7 天覆盖 2 天，不应重发请求
+    run(P, `tlClick({dataset: {tl: "near"}})`);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    ok(run(P, "CALLS.length === 3"), "切回更短窗口不应重复发请求：" + run(P, "JSON.stringify(CALLS)"));
+    // 切换到全部（或拖动到 15 天前）：按需补拉 events.json?days=30
+    run(P, `TL.v = {a: -20 * 86400, b: 3600}; drawTimeline()`);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    ok(run(P, "CALLS.length === 4 && CALLS[3][0] === 'events.json?days=30' && CALLS[3][1] === null && EV_DAYS === 30"), "拖到 20 天前应补拉 events.json?days=30：" + run(P, "JSON.stringify(CALLS)"));
+    // 3. 慢响应合并同窗口在途请求：首次 loadEvents 尚未完成时 poll() 复用在途 Promise，不递增 EV_REQ 作废它
+    run(P, `
+      TL.v = null; LS.set("tl", "near");
+      EVOK = false; EV_DAYS = 0; EV_INFLIGHT = 0; EV_PROM = null; etagClear();
+      SLOW_EV_CALLS = 0; SLOW_RESOLVE = null;
+      fetch = u => {
+        if (u.startsWith("snapshot.json")) {
+          return Promise.resolve({ok: false, status: 304, headers: {get: () => null}, json: async () => ({})});
+        }
+        SLOW_EV_CALLS++;
+        return new Promise(res => { SLOW_RESOLVE = () => res({ok: true, status: 200, headers: {get: () => '"e2s"'}, json: async () => (${JSON.stringify(EVN)})}); });
+      };
+      P1 = loadEvents();
+      P2 = poll();
+    `);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    ok(run(P, "SLOW_EV_CALLS === 1"), "同窗口在途请求期间 poll() 应复用在途 Promise 而非重发：" + run(P, "SLOW_EV_CALLS"));
+    run(P, "SLOW_RESOLVE()");
+    await run(P, "Promise.all([P1, P2])");
+    ok(run(P, "EVOK === true && EV_DAYS === 2 && EV_PROM === null"), "慢响应完成后应正常置位 EVOK 与 EV_DAYS");
   });
 };

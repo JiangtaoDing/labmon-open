@@ -365,12 +365,12 @@ module.exports = function register(ctx) {
   });
   ta("project", "项目页打开时 events.json 连不上（#177，Codex 审查 #179）：不等重试，先用页面里的快照画出来；取不到的事件交给下一轮定时取数补", async () => {
     const P = mkCtx(pgSrc, PJ, {filename: "page.js"});      // 桩里的 setTimeout 不触发：要是等重试，loadEvents 永远不回来
-    run(P, `SF = []; ${NETFAIL}; DONE = false; loadEvents().then(() => { DONE = true; })`);
+    run(P, `SF = []; EV_PROM = null; EV_INFLIGHT = 0; ${NETFAIL}; DONE = false; loadEvents().then(() => { DONE = true; })`);
     for (let i = 0; i < 20; i++) await Promise.resolve();
     ok(run(P, "DONE"), "events.json 连不上时 loadEvents 在等重试，首次渲染被挡住");
     run(P, `SF = []; EVJ = ${JSON.stringify(JSON.stringify(EVN))}; fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(u.startsWith("events") ? JSON.parse(EVJ) : JSON.parse(JSON.stringify(D)))}); }`);
     await run(P, "poll()");
-    ok(run(P, "SF.includes('events.json')") && run(P, "EVOK"), "快照没变时下一轮没补取事件：" + run(P, "JSON.stringify(SF)"));
+    ok(run(P, "SF.some(u => u.startsWith('events.json?days='))") && run(P, "EVOK"), "快照没变时下一轮没补取事件：" + run(P, "JSON.stringify(SF)"));
   });
 
   t("common", "etagFetch / etagClear / visPoll 只在 common.js 定义一次（#460）", () => {
