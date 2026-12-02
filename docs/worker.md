@@ -47,7 +47,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 | `worker.log` | 文字日志（主机页的「worker 日志」）；出错崩掉时出错位置在这里 |
 | `overrides.json` | 临时指令；`overrides.json.lock`、`events.jsonl.lock` 是读改写的文件锁 |
 | `limits.json` | tag 上限（`labmon worker limit`） |
-| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` | 看板写来的（SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu`、`mps_vram_gb`，配置了 `lease_until` 的非 SCM 外租机另含自动准入截止 `lease_deadline`，#421）；主机清单里已归还的主机（`offers` 不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402） |
+| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` | 看板写来的（SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，属于共有算力池的主机另带所属池标识 `pool`（#498）及按成员权重的 `person_weight`（#455），独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu`、`mps_vram_gb`，配置了 `lease_until` 的非 SCM 外租机另含自动准入截止 `lease_deadline`，#421）；主机清单里已归还的主机（`offers` 不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402） |
 | `../hist_reset.json`（位于 `worker_home` 根） | 显式历史峰值水印（`labmon worker reset-hist`，#300）：按 `(project, tag, base_name)` 记时间戳 `t`，仅在 `estimate` 与 `cpu_hist_rows` 过滤早于水印的旧记录，90 天自动清理陈旧规则；同一共享盘共用一份 |
 | `stopped` | `labmon worker stop` 的标记：看板见到它不自动拉起 |
 
@@ -86,7 +86,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
   worker 开跑一个任务时，从核登记还在、没有 `current` 到写下 `current` 也在这把锁里，搬登记插不到中间，新主机看得到原主机刚放的那个。
   搬来以后原主机还在跑的那个任务，项目页照样显示在跑、有进度：看板探针认 `current` 里放行的主机，不是这台的不查 PID（那是别的容器的），按在跑算。
   两台都登记着（旧版留下的）时，较旧的那台在较新的那台在用（worker 在、没 stop 过）期间不碰这条清单，状态里也不列，事件记一次；要在这台跑就再 `worker add` 一次。
-  开跑前再核一次登记文件还在，这一轮刚被搬走的不放。`--pool` 在登记里记 `pool: 1`：状态的 `queues[]`、`todo[]` 带上它，`offers` 不叫会话挪这些清单；会话自己再 `worker add` 同一条清单就没有它了。看板上的「换到其他主机」就是逐条在目标主机上 `worker add`（[workbench.md「搬、移除队列登记」](workbench.md#搬移除队列登记)）。
+  开跑前再核一次登记文件还在，这一轮刚被搬走的不放。`--pool` 在登记里记 `pool: "<池id>"`（兼容旧 `1`→`"pool"`）：状态的 `queues[]`、`todo[]` 带上它，本机 `local_offers` 与池内主机的 `offers` 继续跳过这些清单（避免与 `pool.tick` 空闲窃取冲突），仅同共享盘的池外可用主机（`sched.json` 无 `pool`）在 `offers` 读取别的主机时纳入并透传 `src_pool`/`end_pools`（#498）；会话自己再 `worker add` 同一条清单就没有它了。看板上的「换到其他主机」就是逐条在目标主机上 `worker add`（[workbench.md「搬、移除队列登记」](workbench.md#搬移除队列登记)）。
 - 任务在自己的会话里运行，退出码写进 `<名称>.rc`。完成留 `.done`；失败或被终止（退出码 130 / 137 / 143）留 `.failed` 并跳过，修好后删 `.failed` 即重跑。
 - **受控人工终止（#340）**：看板经 `labmon queue kill <host|pool> <job> [--requeue]` 向目标主机的 `hosts/<主机>/kills.json`（加 `kills.json.lock` 互斥）写入终止请求。worker 在主循环与拍间检查中消费该文件（`load_kills`、`poll_kills`），核对运行中实例的 `project`、`name`、`pid`、`t0` 及进程身份（`alive_job`，防 PID 复用误杀、绝不碰保活或他人进程）后，向整棵进程组先发 `SIGTERM`（`os.killpg`），异步宽限 `KILL_GRACE_S`（10 秒）仍未退出再核对 `pstart` 后发 `SIGKILL`（组长先退但进程组仍有孤儿子进程时补清进程组）。默认记为「人工终止」写 `.failed`（含原因）且用量行记 `rc: null`、`oom: null` 防止卡死任务死循环重拉；带 `--requeue` 时按作废重排（不写 `.failed`，记 `voided` 的 `how="kill"` 与 `requeued: true`，腾出槽位后重新排队）。宽限期内 worker 重启由 `status.json` 的 `running[].killing` 跨重启接管。
 - **跑空登记自动休眠**（#164）：清单连续跑空满 `IDLE_REG_S`（2 天，无在跑与待办、未暂停）后，worker 将该登记转为休眠（不摘登记，状态 `queues[]` 标 `sleeping: true`、`empty_since`，顶层 `reg_idle` 记空置起点与休眠时的文件签名供重启恢复）。休眠期间每轮只用 `file_sig` 检查清单文件是否变动，不再读 `.env`、状态目录与标记；清单文件一变（如追加新行）或重新 `worker add` 自动醒来照常排（若仅删除 `.done`/`.failed` 重跑旧行而未改清单文件，需 `touch` 清单文件或重新 `worker add` 唤醒）。算力池待放目录（`hosts/pool/queues/`）里的空清单由 `pool_todo` 按同样 2 天规则休眠与唤醒。休眠队列作为 `after=` 被等方时，已跑完任务由全量 `usage.jsonl` 与休眠前缓存的标记快照（`sleep_marks`）覆盖，文件一变醒来即重新进入 `todo`。
@@ -503,7 +503,7 @@ worker 把各清单每个任务的预计时长写进 `status.json`（队列的 `
 - 这台上本项目的清单何时跑完推不出时只写原因；只是推演停在依赖上的（常是在等别处的这些候选）照常挪，`free` 为 null（#167）。
 - 这个项目在这台不能用（drain、只给别的项目用、暂停）或这台在预备续租（续租截止）的只写原因，不接；借来的主机上对方此刻超出预留不算（几小时后接不接得了，推演不模拟它）。
 - 只是提示：算 offers 出错时沿用上一次的（最多 3 分钟，`STATUS_STALE_S`，再错就清空）、worker.log 记一行（同一个错只记一次），放行与推演照常。
-- 字段：`[{project, local, gpus, lane, before, free, ends, jobs: [{host, root, queue, name, there, rest, end, own, dep, needs_miss?, par_dep_full?}], why, stop, nodur, idle, room}]`（`local`：同机的挪法，`lane` 为 null 是多开一条车道，否则是挪到本机那条清单；`dep`：这一行写了依赖；`needs_miss`：目标主机当前缺失但可自补的 `needs=` 路径，每行至多 3 个，无缺失时不带，#190；`par_dep_full`：原并行清单的剩余窗口此刻被等依赖的行占满、导致该窗口外行在原处推后时为真，其余不带，#166；`idle`：这台空着，同机那两种不带）：`why` 只放原因本身，`stop` 是挪到这台排不上的那一行
+- 字段：`[{project, local, gpus, lane, before, free, ends, end_pools?, jobs: [{host, root, queue, name, there, rest, end, own, dep, src_pool?, needs_miss?, par_dep_full?}], why, stop, nodur, idle, room}]`（`local`：同机的挪法，`lane` 为 null 是多开一条车道，否则是挪到本机那条清单；`dep`：这一行写了依赖；`src_pool` / `end_pools`：来源清单为共有算力池放行时透传的源池 id，供看板双保险拦截同池与独占池目标（#498）；`needs_miss`：目标主机当前缺失但可自补的 `needs=` 路径，每行至多 3 个，无缺失时不带，#190；`par_dep_full`：原并行清单的剩余窗口此刻被等依赖的行占满、导致该窗口外行在原处推后时为真，其余不带，#166；`idle`：这台空着，同机那两种不带）：`why` 只放原因本身，`stop` 是挪到这台排不上的那一行
   （与具体某行无关的为 null），原因句由看板拼；见 [schema.md「工作台的全局快照与接口」](schema.md#工作台的全局快照与接口)。
 
 ## 保活

@@ -569,5 +569,151 @@ class GlobalRebalanceTest(unittest.TestCase):
         self.assertEqual(RB.dep_chain_wakes([hb_serial, hc_free], {}, NOW), [])
 
 
+class PoolToExternalRebalanceTest(unittest.TestCase):
+    """共有算力池排队清单向同共享盘池外可用主机（含借用机）产出只读分流建议（Issue #498）。"""
+
+    def _pool_offer(self, proj: str, src_host: str, src_pool: str, **kw) -> dict:
+        o = _offer(proj, src_host, **kw)
+        for j in o["jobs"]:
+            j["src_pool"] = src_pool
+        o["end_pools"] = {f"{src_host}|{kw.get('root', '/proj')}|{kw.get('queue', 'q.txt')}": src_pool}
+        return o
+
+    def test_to_worker_emits_pool_id_only_for_pool_hosts(self):
+        """overview._to_worker 为池内主机下发 sched.json.pool，池外自用机/借用机/standalone/member_auto 均不下发。"""
+        from unittest import mock
+        from labmon import overview as OV
+
+        pm = {"a100": {"id": "a100", "label": "A100", "hosts": ["p1"], "active_hosts": ["p1"], "exclusive": True, "member_weights": {}}}
+        with mock.patch.object(OV, "user_hosts", return_value=[]):
+            _, for_host = OV._to_worker([], NOW, {"pool": "stale"}, pool_map=pm)
+        # 池内主机：即使未配 member_weights 也下发 pool="a100"
+        out_pool = for_host({"id": "p1"})
+        self.assertEqual(out_pool["sched.json"].get("pool"), "a100")
+        # 池外自用机：不下发 pool，且清除 sw 残留键
+        out_ext = for_host({"id": "ext1"})
+        self.assertNotIn("pool", out_ext["sched.json"])
+        # 借用机：不在 pool_map["hosts"]，不下发 pool
+        out_borrow = for_host({"id": "b1", "borrow": {"for": ["pa"]}})
+        self.assertNotIn("pool", out_borrow["sched.json"])
+        # standalone 与 member_auto：绝不下发 pool
+        out_st = for_host({"id": "p1", "standalone": True})
+        self.assertNotIn("pool", out_st["sched.json"])
+        out_ma = for_host({"id": "p1", "member_auto": True})
+        self.assertNotIn("pool", out_ma["sched.json"])
+
+    def test_pool_rebalance_respects_borrow_for_external_host_and_member_isolation(self):
+        """真实上游集成：复用真实 users 账号与 projects.compute_scope，验证 borrow.for 命中/不命中、池外自用机可用、普通池成员严格隔离。"""
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from labmon import fleetboot as FB, projects as PJ, users as U
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ,
+            {"LABMON_STATE": str(Path(td) / "state"), "LABMON_HOSTS": str(Path(td) / "hosts.toml"),
+             "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1"},
+        ), mock.patch("labmon.lease.primary", return_value=True):
+            for p in ("ADMIN", "ALICE"):
+                FB.set_person(p, create=True, roster_only=True)
+            U.add("admin", "admin", "test", person="ADMIN")
+            U.add("alice", "user", "test", person="ALICE")
+            PJ.put_config("pa", 'id = "pa"\ntitle = "PA"\n', owner="admin")
+            PJ.put_config("p_alice", 'id = "p_alice"\ntitle = "PA_ALICE"\n', owner="alice")
+
+            pm = {
+                "a100": {
+                    "id": "a100",
+                    "host_id": "pool:a100",
+                    "label": "A100 池",
+                    "hosts": ["p1", "p2"],
+                    "active_hosts": ["p1", "p2"],
+                    "exclusive": True,
+                    "members": ["alice"],
+                }
+            }
+            scope_hosts = [
+                {"id": "p1", "label": "p1"},
+                {"id": "p2", "label": "p2"},
+                {"id": "ext1", "label": "ext1"},
+                {"id": "b1", "label": "借用机b1", "borrow": {"for": ["pa"], "since": NOW}},
+                {"id": "b2", "label": "借用机b2", "borrow": {"for": ["pb"], "since": NOW}},
+                {"id": "b_any", "label": "借用机不限", "borrow": {"since": NOW}},
+            ]
+
+            # 1) borrow.for 命中 pa 的借用机 b1 产出建议；borrow.for 仅含 pb 的 b2 被过滤
+            hp1 = _host("p1", [], todo=[
+                {"project": "pa", "root": "/proj", "queue": "q.txt", "jobs": ["pa_j1", "pa_j2", "pa_j3"], "pool": "a100"},
+                {"project": "p_alice", "root": "/proj_alice", "queue": "q.txt", "jobs": ["p_alice_j1", "p_alice_j2", "p_alice_j3"], "pool": "a100"},
+            ])
+            hb1 = _host("b1", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True)])
+            hb1["label"] = "借用机b1"
+            hb1["borrow"] = {"for": ["pa"], "since": NOW}
+            hb2 = _host("b2", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True)])
+            hb2["borrow"] = {"for": ["pb"], "since": NOW}
+
+            out_b2_only = RB.suggest([hp1, hb2], None, NOW, scope_hosts=scope_hosts, pool_map=pm)
+            self.assertNotIn("pa", out_b2_only)
+
+            out_b1 = RB.suggest([hp1, hb1, hb2], None, NOW, scope_hosts=scope_hosts, pool_map=pm)
+            self.assertIn("pa", out_b1)
+            self.assertEqual(out_b1["pa"]["target"], "b1")
+            self.assertIn("labmon worker add b1 /proj 新清单 --project pa", out_b1["pa"]["text"])
+
+            # 2) 池外自用机 ext1 对管理员项目 pa 产出分流建议
+            hext = _host("ext1", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True)])
+            out_ext = RB.suggest([hp1, hext], None, NOW, scope_hosts=scope_hosts, pool_map=pm)
+            self.assertIn("pa", out_ext)
+            self.assertEqual(out_ext["pa"]["target"], "ext1")
+            self.assertIn("labmon worker add ext1 /proj 新清单 --project pa", out_ext["pa"]["text"])
+
+            # 3) 普通池成员 alice 的项目 p_alice 绝不收到管理员借用机 b_any（即使未设 borrow.for）或无权自用机 ext1 的建议
+            hb_any = _host("b_any", [self._pool_offer("p_alice", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True, root="/proj_alice")])
+            hb_any["borrow"] = {"since": NOW}
+            hext_alice = _host("ext1", [self._pool_offer("p_alice", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True, root="/proj_alice")])
+            out_alice = RB.suggest([hp1, hb_any, hext_alice], None, NOW, scope_hosts=scope_hosts, pool_map=pm)
+            self.assertNotIn("p_alice", out_alice)
+
+    def test_double_guard_rejects_same_pool_exclusive_pool_and_local_offers(self):
+        """看板双保险：即使配置热切换瞬间收到带 src_pool / end_pools 的同池、独占池或 local offer，一律拒绝。"""
+        pm = {
+            "a100": {"id": "a100", "host_id": "pool:a100", "label": "A100", "hosts": ["p1", "p2"], "active_hosts": ["p1", "p2"], "exclusive": False},
+            "h100": {"id": "h100", "host_id": "pool:h100", "label": "H100", "hosts": ["h1"], "active_hosts": ["h1"], "exclusive": True},
+        }
+        scope_hosts = [{"id": "p1"}, {"id": "p2"}, {"id": "h1"}, {"id": "ext1"}]
+
+        # 同池兄弟机 p2（哪怕开放池）发出带 src_pool="a100" 的 offer 与空 jobs 的 why/nodur -> 均被拒绝
+        hp2_job = _host("p2", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True)])
+        hp2_job["pool_id"] = "a100"
+        hp2_why = _host("p2", [{
+            "project": "pa", "lane": None, "free": NOW, "ends": {"p1|/proj|q.txt": NOW + 10 * H},
+            "end_pools": {"p1|/proj|q.txt": "a100"}, "jobs": [], "why": "显存不足", "stop": "j1", "nodur": True, "idle": True,
+        }])
+        hp2_why["pool_id"] = "a100"
+        # 独占池主机 h1 发出带 src_pool="a100" 的 offer -> 被拒绝
+        hh1 = _host("h1", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True)])
+        hh1["pool_id"] = "h100"
+        hh1["pool_exclusive"] = True
+        # local=True 带 src_pool -> 被拒绝
+        hext_local = _host("ext1", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, local=True)])
+
+        self.assertEqual(RB.suggest([hp2_job], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+        self.assertEqual(RB.suggest([hp2_why], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+        self.assertEqual(RB.suggest([hh1], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+        self.assertEqual(RB.suggest([hext_local], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
+
+    def test_cpu_only_idle_borrow_host_produces_pool_rebalance(self):
+        """纯 CPU 空闲借用机（ngpus=0）对共有池纯 CPU 排队清单正常产出分流建议。"""
+        pm = {"a100": {"id": "a100", "host_id": "pool:a100", "label": "A100", "hosts": ["p1"], "active_hosts": ["p1"], "exclusive": True}}
+        scope_hosts = [{"id": "p1"}, {"id": "b_cpu", "borrow": {"for": ["pc"]}}]
+        hb_cpu = _host("b_cpu", [self._pool_offer("pc", "p1", "a100", src_end_h=8, step_h=2, n=2, idle=True)], ngpus=0)
+        hb_cpu["borrow"] = {"for": ["pc"]}
+        out = RB.suggest([hb_cpu], None, NOW, scope_hosts=scope_hosts, pool_map=pm)
+        self.assertIn("pc", out)
+        self.assertEqual(out["pc"]["target"], "b_cpu")
+        self.assertIn("labmon worker add b_cpu /proj 新清单 --project pc", out["pc"]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

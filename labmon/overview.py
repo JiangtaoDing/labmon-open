@@ -564,7 +564,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     整分钟取整，免得每轮都写。写的时刻 t 是 worker 拿来与任务开始时刻（服务器时钟）比的，按这台的时钟差换算（第一轮还不知道，按本机的）。
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：worker 不在时负载均衡的提示不让它们挡（#25）。
     sched.json 是这一轮读的调度设置 sw（config.sched：权重与项目级的暂停、优先；collect 加上 owner：各项目算在谁名下，#23）；
-    属于配了 member_weights 共有算力池的主机另带该池的 person_weight（键为 share_key 短哈希，与 owner 对齐，#455），池外主机维持均分不下发；
+    属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455），池外主机维持均分且不下发 pool；
     独立主机（或配了磁盘水位/配额的主机）另随 sched.json 下发 standalone、disk_warn_gb、disk_stop_gb、disk_quota_gb（改配置免重启 worker 即时生效）。"""
     prog = {(p["id"], j["id"]): j for p in projects for j in p.get("running") or []}
     jobs = {f"{p}|{j}": round(x["eta_ts"] / 60) * 60 for (p, j), x in prog.items() if x.get("eta_ts")}
@@ -581,12 +581,15 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     def for_host(h: dict) -> dict:
         sh = dict(sw)
         sh.pop("person_weight", None)
+        sh.pop("pool", None)
         standalone = is_standalone(h)
         member_auto = bool(h.get("member_auto"))
-        if not standalone and not member_auto and pw_by_pool:
+        if not standalone and not member_auto:
             hp = host_pool(h["id"], pool_map)
-            if hp and pw_by_pool.get(hp["id"]):
-                sh["person_weight"] = dict(pw_by_pool[hp["id"]])
+            if hp:
+                sh["pool"] = hp["id"]
+                if pw_by_pool.get(hp["id"]):
+                    sh["person_weight"] = dict(pw_by_pool[hp["id"]])
         allowed = _host_allowed_projects(h) if (standalone or member_auto) else None
         if allowed is not None:
             # 普通用户归属外部机 / 自动接入的组员服务器：eta.json 与 sched.json 仅保留本人获准项目，绝不泄露他人项目名、任务名或预计结束时刻

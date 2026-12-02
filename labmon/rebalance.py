@@ -389,6 +389,14 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             pm = {}
     else:
         pm = pool_map
+    host_pool_id = {str(e["id"]): e.get("pool_id") for e in hosts if e.get("id") and e.get("pool_id")}
+    excl_hosts = {str(e["id"]) for e in hosts if e.get("id") and e.get("pool_exclusive")}
+    for pid, pcfg in (pm or {}).items():
+        for hid in pcfg.get("hosts") or []:
+            h_s = str(hid)
+            host_pool_id.setdefault(h_s, pid)
+            if pcfg.get("exclusive"):
+                excl_hosts.add(h_s)
     scope_cache: dict[str, dict] = {}
     for e in hosts:
         st = e.get("status") or {}
@@ -400,8 +408,17 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         ma_owner = (member_owner(e) or str(e.get("owner") or "").strip().lower() or None) if priv_h else None
         ma_acc = acc_fn(ma_owner) if (ma_owner and acc_fn) else None
         ma_admin = bool(ma_acc and ma_acc.get("role") == "admin")
+        eid = str(e["id"])
+        tgt_pool = host_pool_id.get(eid)
+        tgt_excl = eid in excl_hosts
         for o in got:
             proj = o["project"]
+            src_pools = {str(j["src_pool"]) for j in (o.get("jobs") or []) if j.get("src_pool")}
+            src_pools.update(str(v) for v in (o.get("end_pools") or {}).values() if v)
+            if src_pools:
+                # 共有算力池清单的分流建议只允许指向池外可用主机（#498）：双保险拒绝同机、独占池主机与同池兄弟主机，防配置切换瞬间或旧版 worker 误报
+                if o.get("local") or tgt_excl or (tgt_pool and (tgt_pool in src_pools or "pool" in src_pools)):
+                    continue
             if priv_h:
                 # 个人私有主机（member_auto 与私人独立机，#236/#479）绝不向非归属人项目产出挪法建议或 why
                 if not ma_owner:
@@ -415,7 +432,6 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             sc = scope_cache.get(proj)
             if sc is None:
                 sc = scope_cache[proj] = PJ.compute_scope(proj, hosts=scope_h, pool_map=pm)
-            eid = str(e["id"])
             if sc["restricted"]:
                 if eid not in sc["hosts"]:
                     continue

@@ -547,6 +547,74 @@ class SelfPoolTest(UnitBase):
             for j in self.w.running.values():
                 os.killpg(j["pid"], 9)
 
+    def test_pool_offers_external_vs_same_pool_and_cpu_only(self):
+        # #498：同共享盘的池外主机（sched.json 无 pool）读取别机时纳入算力池排队清单并透传 src_pool / end_pools（GPU 与纯 CPU 均支持）；
+        # 同池主机（sched.json 带 pool）继续跳过，不与 pool.tick 空闲窃取打架；本机 own / local_offers 仍跳过池清单。
+        qg, qc = self.hosts.queues({
+            "pg": ["g1|sleep 5   # vram=20 est_min=120", "g2|sleep 5   # vram=20 est_min=180", "g3|sleep 5   # vram=20 est_min=180"],
+            "pc": ["c1|sleep 5   # gpus=0 cpus=2 est_min=120", "c2|sleep 5   # gpus=0 cpus=2 est_min=180", "c3|sleep 5   # gpus=0 cpus=2 est_min=180"],
+        })
+        now = time.time()
+        p1_todo = [
+            {"project": "pg", "root": qg["root"], "queue": "jobs/q.txt", "jobs": ["g1", "g2", "g3"], "deps": {}, "gang": {}, "pool": "a100", "held": None},
+            {"project": "pc", "root": qc["root"], "queue": "jobs/q.txt", "jobs": ["c1", "c2", "c3"], "deps": {}, "gang": {}, "pool": "a100", "held": None},
+        ]
+        p1_plan = {"t": now, "lanes": [
+            {"kind": "queue", "project": "pg", "root": qg["root"], "queue": "jobs/q.txt", "stuck": None, "stuck_dep": None, "jobs": [
+                {"name": "g1", "t0": now - 600, "t1": now + 6600, "run": True},
+                {"name": "g2", "t0": now + 6600, "t1": now + 17400},
+                {"name": "g3", "t0": now + 17400, "t1": now + 28200},
+            ]},
+            {"kind": "queue", "project": "pc", "root": qc["root"], "queue": "jobs/q.txt", "stuck": None, "stuck_dep": None, "jobs": [
+                {"name": "c1", "t0": now - 600, "t1": now + 6600, "run": True},
+                {"name": "c2", "t0": now + 6600, "t1": now + 17400},
+                {"name": "c3", "t0": now + 17400, "t1": now + 28200},
+            ]},
+        ]}
+        p1_run = [
+            {"root": qg["root"], "queue": "jobs/q.txt", "name": "g1", "project": "pg"},
+            {"root": qc["root"], "queue": "jobs/q.txt", "name": "c1", "project": "pc"},
+        ]
+        self.hosts.status("p1", running=p1_run, todo=p1_todo, plan=p1_plan)
+        # 1) 池外主机（sched.json 无 pool）：默认 proj_lanes 仍跳过池清单，但 offers 对 GPU 与纯 CPU 池清单均产出建议并透传 src_pool / end_pools
+        Path(self.w.p.sched).write_text(json.dumps({}))
+        os.environ["LABMON_GPUS"] = "GPU-ext:40000:40000"
+        try:
+            self.assertEqual(self.w.proj_lanes("p1", p1_todo, p1_plan, {}), [])
+            self.w.peer_t = 0
+            self.w.tick([], True)
+            st = json.loads(Path(self.w.p.status).read_text())
+            by_p = {o["project"]: o for o in st["offers"] if not o.get("local")}
+            self.assertEqual(set(by_p), {"pg", "pc"})
+            for pid, q in (("pg", qg), ("pc", qc)):
+                o = by_p[pid]
+                self.assertTrue(o["jobs"], o)
+                self.assertTrue(all(j.get("src_pool") == "a100" for j in o["jobs"]), o["jobs"])
+                lk = "p1|%s|jobs/q.txt" % q["root"]
+                self.assertEqual((o.get("end_pools") or {}).get(lk), "a100")
+            # 2) 同池主机（sched.json 带 pool="a100"）：offers 完全跳过池清单，不与 pool.tick 打架
+            Path(self.w.p.sched).write_text(json.dumps({"pool": "a100"}))
+            self.w.peer_t = 0
+            self.w.tick([], True)
+            st_pool = json.loads(Path(self.w.p.status).read_text())
+            self.assertEqual([o for o in st_pool["offers"] if not o.get("local")], [])
+        finally:
+            os.environ.pop("LABMON_GPUS", None)
+        # 3) 无 GPU 的纯 CPU 池外主机：仍能对纯 CPU 池清单产出空闲分流 offer
+        Path(self.w.p.sched).write_text(json.dumps({}))
+        os.environ["LABMON_GPUS"] = ""
+        try:
+            self.w.peer_t = 0
+            self.w.tick([], True)
+            st_cpu = json.loads(Path(self.w.p.status).read_text())
+            by_p = {o["project"]: o for o in st_cpu["offers"] if not o.get("local")}
+            self.assertIn("pc", by_p)
+            self.assertTrue(by_p["pc"]["idle"])
+            self.assertTrue(by_p["pc"]["jobs"])
+            self.assertTrue(all(j.get("src_pool") == "a100" for j in by_p["pc"]["jobs"]))
+        finally:
+            os.environ.pop("LABMON_GPUS", None)
+
 
 class RegDupTest(UnitBase):
     """同一条清单登记在两台（#88）：借来的主机还了再借回、自用主机恢复时，旧登记还在那台。两台共享 HOME（fixtures.Hosts）；

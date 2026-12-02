@@ -1614,6 +1614,9 @@ class SchedMixin:
                "w": {str(k): float(v) for k, v in (d.get("weight") or {}).items()},
                "own": {str(k): str(v) for k, v in own.items() if v},
                "pw": pw}
+        pool_raw = d.get("pool")
+        if isinstance(pool_raw, str) and pool_raw.strip():
+            out["pool"] = pool_raw.strip()
         if "allowed_projects" in d:
             ap = d.get("allowed_projects")
             out["allowed_projects"] = [str(x) for x in ap] if isinstance(ap, list) else None
