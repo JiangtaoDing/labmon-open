@@ -89,7 +89,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, ca
         names = users.admins()
     else:
         names = list(to)
-    for n in dict.fromkeys(x.lower() for x in names):
+    for n in dict.fromkeys(x.strip().lower() for x in names if isinstance(x, str) and x.strip()):
         try:
             confs.append(user_push(n))
         except ConfigError as e:

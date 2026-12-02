@@ -786,7 +786,13 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     """采完各台后的判定：连通与租期（health）、预备续租、借用、共享盘、组内服务器。后三样出错不影响全局页。
     返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。
     groups（可选）：按推送类别拆分（host_lease / fleet_ops），供 serve.Overview.once 按类别推送。"""
-    host_msgs = health(hosts, hcfg, t, per_host=per_host)
+    cfg, cfg_err = None, None
+    try:
+        cfg = F.conf()
+    except Exception as x:  # noqa: BLE001 — fleet 配置异常降级，不影响工作台主流程
+        cfg_err = x
+    fleet_ids = {str(s["id"]) for s in (cfg or {}).get("servers") or [] if s.get("id")}
+    host_msgs = health(hosts, hcfg, t, per_host=per_host, fleet_ids=fleet_ids)
     host_msgs += R.check(hosts, hcfg, t, busy=set(FO.busy()))     # 预备续租：到期前自动预备、判断能否续租（正在做平台操作的不预备）
     ops_msgs: list[str] = []
     try:
@@ -799,9 +805,9 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     except Exception as x:  # noqa: BLE001
         disk, msgs = {"error": f"共享盘数据读不了：{x}"}, []
     ops_msgs += msgs
-    cfg = None
     try:
-        cfg = F.conf()
+        if cfg_err is not None:
+            raise cfg_err
         if cfg:
             F.record_mine(FB.mine(cfg, hosts), t, cfg)    # 自用主机的使用记录：样本取这一轮的 worker 状态（与组内服务器的小时行同一套）
     except Exception as x:  # noqa: BLE001
@@ -1089,12 +1095,15 @@ def platform_ok(url: str) -> bool:
         return False
 
 
-def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: dict | None = None) -> list[str]:
+def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: dict | None = None,
+           fleet_ids: set[str] | frozenset[str] | None = None) -> list[str]:
     """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 events.jsonl。
     返回要弹系统通知的消息。per_host 给了的，掉线、恢复的消息另按主机记进去（{主机: [消息]}：另推给主机清单里这台 users 列着的人，#167）。判定在 health.py（link_step、container_step、lease_due），与组内服务器、项目页共用。
 
     连不上持续 health.DOWN_S 秒才算掉线，再按租期与平台能否打开判断原因；本机不在内网（e["lan_off"]）时不计连不上，租期照常提醒。
     正在做平台操作（fleetops.busy：续租、换人、关机）的主机连不上是预期的，不算掉线。
+    凡同时归属 [[fleet.servers]]（fleet_ids 或 member_auto）的主机，掉线/恢复/租期全局通知与 lease 事件统一由 fleet.tick 负责，
+    本处不再重复推送给管理员或重复记 lease 事件（保留 host_down/host_up 事件供项目页时间线画掉线带，保留 per_host 供普通持有人接收掉线/恢复，#486）。
     租期（主机清单 lease_days）从容器启动时间算：
     这类平台到期后要停止再克隆作业，新容器的启动时间就是新租期的起点。"""
     sd = state_dir()
@@ -1102,6 +1111,14 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
     st = load_json(sd / "health.json", {})
     out, evs = [], []
     busy = FO.busy()
+    if fleet_ids is None:
+        try:
+            fcfg = F.conf()
+            fids = {str(s["id"]) for s in (fcfg or {}).get("servers") or [] if s.get("id")}
+        except Exception:  # noqa: BLE001 — fleet 配置异常降级为空集，不影响工作台主流程
+            fids = set()
+    else:
+        fids = {str(x) for x in fleet_ids}
     for e in hosts:
         c, hs = cfg.get(e["id"], {}), st.setdefault(e["id"], {"fails": 0, "down": None, "warned": []})
         if e.get("error") and e["id"] in busy:                       # 正在续租（或换人、关机）：连不上是预期的，不算掉线
@@ -1110,7 +1127,8 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         started = ((e.get("status") or {}).get("info") or {}).get("started")
         label = e["label"]
         step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
-        pk = host_platform(c)
+        in_fleet = bool(c.get("member_auto")) or str(e["id"]) in fids
+        pk = host_platform(c, fleet_ids=fids)
         if e.get("lan_off"):
             pass
         elif e.get("error"):
@@ -1127,7 +1145,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                 hs["down"] = why
                 msg = f"{label} 掉线（{fmt_time(hs['since'], date=False)} 起连不上）：{why}"
                 evs.append({"host": e["id"], "kind": "host_down", "msg": msg})
-                if not c.get("member_auto"):         # 组员自动接入服务器由 fleet.tick 统一给管理员报掉线，不重复发全局通知；本人仍走 per_host
+                if not in_fleet:                     # 同时在 [[fleet.servers]] 的主机由 fleet.tick 统一给管理员报掉线，不重复发全局通知；普通用户仍走 per_host
                     out.append(msg)
                 if per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
@@ -1135,7 +1153,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
             if step == "up":
                 msg = f"{label} 恢复连接（离线 {round((t - hs['since']) / 60)} 分钟）"
                 evs.append({"host": e["id"], "kind": "host_up", "msg": msg})
-                if not c.get("member_auto"):
+                if not in_fleet:
                     out.append(msg)
                 if per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
@@ -1150,12 +1168,11 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         end = lease_end(hs.get("started"), c.get("lease_days"), c.get("lease_until"))
         if end:
             e["lease_end"] = end
-            if lease_due([(hs, end)], t):
+            if not in_fleet and lease_due([(hs, end)], t):
                 hint = "请在外平台手动续租或提前迁移任务" if pk == "other" else "可在看板主机页点「预备续租」，等这格跑完再续"
                 msg = f"{label} 租期约剩 {(end - t) / 3600:.0f} 小时（{fmt_time(end)} 到期），{hint}"
                 evs.append({"host": e["id"], "kind": "lease", "msg": msg})
-                if not c.get("member_auto"):
-                    out.append(msg)
+                out.append(msg)
         miss = {w["name"]: w["why"] for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
         for n, why in miss.items():               # 声明的本地依赖缺了：任务挡在队首不放行，通知一次
             if n not in hs.setdefault("miss", []):

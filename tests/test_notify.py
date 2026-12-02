@@ -227,6 +227,15 @@ class NotifyTest(NotifyBase):
         self.assertIsNone(self.send(["a"]))
         self.assertEqual((self.popups, self.reqs, self.logs), (["a"], [], []))
 
+    def test_notify_recipient_dedup_case_insensitive(self):
+        """notify(to=...) 按账号名大小写不敏感与去空白去重，只推 1 条（#486）。"""
+        self.write('push = "ntfy"\n[ntfy]\ntopic = "alice-topic"\n', user="alice")
+        th = S.notify(["重复收件人测试"], to=["Alice", "alice", " ALICE ", "", "  "])
+        if th:
+            th.join(5)
+        self.assertEqual(len(self.reqs), 1)
+        self.assertEqual(json.loads(self.reqs[0][0].data)["topic"], "alice-topic")
+
 
 class PersonalNotifyTest(NotifyBase):
     def test_personal_push_rejects_unknown_server_and_malformed_kind(self):

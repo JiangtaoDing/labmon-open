@@ -433,6 +433,40 @@ pool = "{PRIV}"
         with self.assertRaises(C.ConfigError):
             F.conf(bad)
 
+    def test_admin_holder_dedup_on_auto_recover(self):
+        """异常停机自动拉起通知：持有人即管理员不重推，已入池服务器不推普通成员，未入池普通持有人文案改写为联系管理员（#486）。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg()
+        hf = self.d / "hosts.toml"
+        hf.write_text(
+            '[fleet]\ninterval = 600\n\n'
+            '[[hosts]]\nid = "c"\nssh = "root@198.51.100.27"\nport = 15003\n\n'
+            '[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15001\npool = "P"\n\n'
+            '[[fleet.servers]]\nid = "b"\nholder = "BB"\nssh = "root@198.51.100.27"\nport = 15002\npool = "P"\n\n'
+            '[[fleet.servers]]\nid = "c"\nholder = "CC"\nssh = "root@198.51.100.27"\nport = 15003\npool = "P"\n\n'
+            '[pools.pool]\nlabel = "共有池"\nhosts = ["c"]\n'
+        )
+        save_json(F.state_file("people.json"), {"AA": {}, "BB": {}, "CC": {}})
+        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
+            with mock.patch.object(F, "conf", return_value=cfg):
+                U.add("boss", "admin", "init", person="AA")        # a 的持有人本身是管理员
+                U.add("bb_user", "user", by="boss", person="BB")   # b 未入池，普通持有人
+                U.add("cc_user", "user", by="boss", person="CC")   # c 已入池，普通持有人
+            self._save_boot("a", "AA", 15001)
+            self._save_boot("b", "BB", 15002, pool=PUB)
+            self._save_boot("c", "CC", 15003, pool=PUB)
+            self._set_fleet_down("a", fails=3, since=now - 300)
+            self._set_fleet_down("b", fails=3, since=now - 300)
+            self._set_fleet_down("c", fails=3, since=now - 300)
+            # 未登录时三台触发登录失效紧急告警：管理员只走全局 out，定向 notify_fn 只含未入池普通持有人 bb_user
+            sent_to = []
+            msgs = FO.auto_recover_tick(cfg, hosts=[], t=now, notify_fn=lambda ms, to=None: sent_to.append((ms, to)))
+            self.assertEqual(len(msgs), 3)
+            self.assertEqual([to for _, to in sent_to], [["bb_user"]])
+            self.assertIn("请联系管理员补登并处理", sent_to[0][0][0])
+            self.assertNotIn("立即登录", sent_to[0][0][0])
+            self.assertTrue(any("立即登录" in m for m in msgs))
+
 
 if __name__ == "__main__":
     unittest.main()

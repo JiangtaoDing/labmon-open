@@ -272,6 +272,78 @@ class DomainIsolationTest(unittest.TestCase):
         self.assertEqual(called, [])
         self.assertIsNone(e["auto_res"])
 
+    def test_fleet_host_dedup_notify_and_platform_kind(self):
+        """同时在 [[fleet.servers]] 与 [[hosts]] 的入池组员机、借用机（#486）：
+        - 未显式写 platform_kind 时归为 scm，不误判 other / 外平台文案；
+        - 24h/6h 租期与掉线/恢复不经 overview.health 重复推给管理员、不重复写 lease 事件，保留 host_down/host_up 供时间线与 per_host 给普通用户；
+        - 纯外租机仍按 other 正常提醒。"""
+        from labmon import fleet as F, records as RC
+        t0 = C.parse_time("2026-12-01 12:00")
+        started = t0 - 6 * 86400 - 6 * 3600  # 7 天租期剩 18 小时（命中 24h 档）
+        self.hf.write_text(
+            '[fleet]\ninterval = 600\nlease_days = 7\n\n'
+            '[[hosts]]\nid = "s_pool"\nlabel = "入池组员机"\nssh = "root@192.0.2.11"\nport = 15011\n'
+            'lease_days = 7\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "ext_other"\nlabel = "纯外租机"\nssh = "u@203.0.113.9"\n'
+            'lease_until = "2026-12-02 06:00"\n\n'
+            '[[fleet.servers]]\nid = "s_pool"\nholder = "AA"\nssh = "root@192.0.2.11"\nport = 15011\npool = "P"\n\n'
+            '[[fleet.servers]]\nid = "s_bor"\nholder = "BB"\nssh = "root@192.0.2.12"\nport = 15012\npool = "P"\n'
+            'borrow_since = "2026-12-01 10:00"\n\n'
+            '[pools.pool]\nlabel = "共有池"\nhosts = ["s_pool"]\n'
+        )
+        uh = {h["id"]: h for h in C.user_hosts()}
+        self.assertEqual(C.host_platform(uh["s_pool"]), "scm")
+        self.assertEqual(C.host_platform(uh["s_bor"]), "scm")
+        self.assertEqual(C.host_platform(uh["ext_other"]), "other")
+        # 即使绕过 user_hosts 传入裸配置，带 fleet_ids 也应推断为 scm
+        self.assertEqual(C.host_platform({"id": "s_pool", "lease_days": 7}, fleet_ids={"s_pool"}), "scm")
+
+        hcfg = {h["id"]: C.host_defaults(h) for h in C.user_hosts()}
+        hcfg["s_bor"]["lease_days"] = 7
+        st_info = {**fake_status(t=t0), "info": {"started": started}}
+        e_pool = fake_host("s_pool", label="入池组员机", status=st_info)
+        e_bor = fake_host("s_bor", label="借用机", status=st_info)
+        e_ext = fake_host("ext_other", label="纯外租机", status=fake_status(t=t0), platform_kind="other", standalone=True)
+        per_host: dict[str, list[str]] = {}
+        msgs = O.health([e_pool, e_bor, e_ext], hcfg, t0, per_host=per_host)
+        # 管理员全局通知只有纯外租机 1 条（不含 s_pool / s_bor），且文案正确含「外平台」
+        self.assertEqual(len(msgs), 1, msgs)
+        self.assertIn("纯外租机", msgs[0])
+        self.assertIn("外平台手动续租", msgs[0])
+        # s_pool 与 s_bor 的 lease_end 照常填入快照，但 per_host 不带租期提醒
+        self.assertIsNotNone(e_pool.get("lease_end"))
+        self.assertIsNotNone(e_bor.get("lease_end"))
+        self.assertEqual(per_host, {})
+        # events.jsonl 中 s_pool / s_bor 不由 overview.health 写 lease 事件，统一交由 fleet.lease_notices 写 1 次
+        evs = RC.records(since=t0 - 60)
+        lease_hosts = [ev.get("host") for ev in evs if ev.get("kind") == "lease"]
+        self.assertEqual(lease_hosts, ["ext_other"])
+        fcfg = F.conf()
+        fsts = {"s_pool": {"started": started, "warned": []}, "s_bor": {"started": started, "warned": []}}
+        fmsgs = F.lease_notices(fcfg, fsts, t0)
+        self.assertEqual(len(fmsgs), 1)
+        self.assertNotIn("外平台", fmsgs[0])
+        evs_after = RC.records(since=t0 - 60)
+        self.assertEqual([ev.get("host") for ev in evs_after if ev.get("kind") == "lease"].count("s_pool"), 1)
+        self.assertEqual([ev.get("host") for ev in evs_after if ev.get("kind") == "lease"].count("s_bor"), 1)
+
+        # 掉线与恢复：s_pool 不追加进管理员全局通知 out（由 fleet.tick 报），但保留 host_down/host_up 供时间线，且 per_host 仍收得到
+        t_down = started + 7 * 86400 - 1800  # 临近到期掉线，同时验证不误报「外平台」
+        per_down: dict[str, list[str]] = {}
+        self.assertEqual(O.health([{"id": "s_pool", "label": "入池组员机", "error": "timeout"}], hcfg, t_down, per_host=per_down), [])
+        down_msgs = O.health([{"id": "s_pool", "label": "入池组员机", "error": "timeout"}], hcfg, t_down + 180, per_host=per_down)
+        self.assertEqual(down_msgs, [])
+        self.assertEqual(len(per_down.get("s_pool") or []), 1)
+        self.assertNotIn("外平台", per_down["s_pool"][0])
+        self.assertIn("需在平台续租", per_down["s_pool"][0])
+        per_up: dict[str, list[str]] = {}
+        up_msgs = O.health([e_pool], hcfg, t_down + 360, per_host=per_up)
+        self.assertEqual(up_msgs, [])
+        self.assertEqual(len(per_up.get("s_pool") or []), 1)
+        link_kinds = [ev.get("kind") for ev in RC.records(host="s_pool", since=t0 - 60)]
+        self.assertIn("host_down", link_kinds)
+        self.assertIn("host_up", link_kinds)
+
     def test_borrow_respects_share_classification(self):
         self.hf.write_text(
             '[fleet]\ninterval = 600\n\n'

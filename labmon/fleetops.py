@@ -933,8 +933,8 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
             done.append(s["label"] if s.get("mine") else s["holder"])
             if auto_mode:
                 _finish_auto_try(sid, auto_end, auto_mode, ok=True, err=None, t=t1)
-                if auto_mode == "force" and not s.get("mine") and not F.borrowed(s):
-                    accts = _holder_accounts(s.get("holder"))
+                if auto_mode == "force" and not F.borrowed(s):
+                    accts = _holder_notify_accounts(s)
                     if accts:
                         notify([f"{s['holder']}（{sid}）临期强制续租已完成，已拉起保活（{note}）"], to=accts, cat="host_lease")
             if s is plan[-1][0]:
@@ -1013,10 +1013,9 @@ def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], pass
         r.done(note)
         ok_msg = f"平台异常停机自动拉起完成：{label}（{note}）"
         notify([ok_msg], cat="fleet_ops")
-        if not s.get("mine"):
-            accts = _holder_accounts(s.get("holder"))
-            if accts:
-                notify([ok_msg], to=accts, cat="host_lease")
+        accts = _holder_notify_accounts(s)
+        if accts:
+            notify([ok_msg], to=accts, cat="host_lease")
     except Exception as x:  # noqa: BLE001 — 失败即熔断转人工，绝不重试
         _finish_recover_try(sid, down_since, ok=False, err=str(x))
         note = _note("recover", s, s["label"] if s.get("mine") else s["holder"],
@@ -1026,10 +1025,10 @@ def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], pass
         err_msg = f"紧急：{label} 异常停机自动拉起失败（本次掉线已熔断不再重试，请人工介入）：停在「{steps[r.i]['name'] if r.i < len(steps) else '?'}」：{x}。{note}"
         log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": err_msg}])
         notify([err_msg], cat="fleet_ops")
-        if not s.get("mine"):
-            accts = _holder_accounts(s.get("holder"))
-            if accts:
-                notify([err_msg], to=accts, cat="host_lease")
+        accts = _holder_notify_accounts(s)
+        if accts:
+            holder_err = f"紧急：{label} 异常停机自动拉起失败（本次掉线已熔断不再重试，请联系管理员处理）：停在「{steps[r.i]['name'] if r.i < len(steps) else '?'}」：{x}。{note}"
+            notify([holder_err], to=accts, cat="host_lease")
 
 
 def run_ka(cfg: dict, cli, code, ids: list[str], ssh_poll: float = 30, ssh_wait_s: float = 300,
@@ -1368,6 +1367,30 @@ def _holder_accounts(holder: str | None) -> list[str]:
     return [acct for acct, (person, _) in people_of().items() if person == holder]
 
 
+def _holder_notify_accounts(s: dict) -> list[str]:
+    """发给组内服务器持有人的定向推送账号（#486）：
+    - 自用机（mine）由管理员全局通知覆盖，不重复定向发；
+    - 已加入共有算力池（config.host_pool）的服务器由管理员统一运维，自动续租/异常停机自动拉起均不再打扰普通成员；
+    - 排除管理员账号（role == admin），避免「持有人即管理员」收到两份推送。"""
+    if s.get("mine"):
+        return []
+    try:
+        if C.host_pool(str(s["id"])) is not None:
+            return []
+    except C.ConfigError:
+        pass
+    from . import users as U
+    admins = {a.lower() for a in U.admins()}
+    seen, out = set(), []
+    for acct in _holder_accounts(s.get("holder")):
+        low = acct.strip().lower()
+        if not low or low in admins or low in seen:
+            continue
+        seen.add(low)
+        out.append(acct)
+    return out
+
+
 def _fleet_low_load(smp: dict, cfg: dict) -> bool:
     """组内他人机除保活外的 CPU / 内存是否处于低负载（复用 [fleet] share 阈值，避免误杀纯 CPU / 内存实验，#319）。"""
     if smp.get("share") is False:
@@ -1653,15 +1676,15 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
 
     out: list[str] = []
 
-    def _alert_holder_and_admin(s: dict, msg: str) -> None:
+    def _alert_holder_and_admin(s: dict, msg: str, holder_msg: str | None = None) -> None:
         out.append(msg)
-        if not s.get("mine"):
-            accts = _holder_accounts(s.get("holder"))
-            if accts:
-                if notify_fn is not None:
-                    notify_fn([msg], to=accts)
-                else:
-                    notify([msg], to=accts, cat="host_lease")
+        accts = _holder_notify_accounts(s)
+        if accts:
+            hmsg = holder_msg or msg
+            if notify_fn is not None:
+                notify_fn([hmsg], to=accts)
+            else:
+                notify([hmsg], to=accts, cat="host_lease")
 
     for left, end, s, is_idle, summary, worker_side in cands:
         sid = s["id"]
@@ -1684,8 +1707,9 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                     F.edit_state("auto_renew.json", lambda d, sid=sid, end=end: d.setdefault("warned", {}).__setitem__(
                         sid, {"lease_end": round(end), "kind": "auth_lost", "t": round(now)}))
                     msg = f"紧急：{label} 约剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}），但平台登录已失效无法自动强续，请立即到首页补登或手动续租"
+                    holder_msg = f"紧急：{label} 约剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}），但平台登录已失效无法自动强续，请联系管理员补登或处理"
                     log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
-                    _alert_holder_and_admin(s, msg)
+                    _alert_holder_and_admin(s, msg, holder_msg)
                 continue
             _mark_auto_try(sid, round(end), "force", now)
             audit_msg = f"临期强制续租保卡：{label} 约剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}），当前占用：{summary}"
@@ -1709,8 +1733,10 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                     sid, {"lease_end": round(end), "kind": "force_warn", "t": round(now)}))
                 msg = (f"高优预警：{label} 约剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}，当前：{summary}），"
                        f"将于到期前 {int(cfg.get('force_renew_min', 30))} 分钟自动强续保卡；如本期不需要续租请在看板标为「本期不续」")
+                holder_msg = (f"高优预警：{label} 约剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}，当前：{summary}），"
+                              f"将于到期前 {int(cfg.get('force_renew_min', 30))} 分钟自动强续保卡；如本期不需要续租请联系管理员处理")
                 log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
-                _alert_holder_and_admin(s, msg)
+                _alert_holder_and_admin(s, msg, holder_msg)
 
         # 第一段：温和空闲自动续租（同期本段最多 1 次，失败即熔断本段不重试）
         if win_s > 0 and left <= win_s and is_idle:
@@ -1849,15 +1875,15 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
     cli = SESS.get("cli") if logged_in else None
     out: list[str] = []
 
-    def _alert_holder_and_admin(s: dict, msg: str) -> None:
+    def _alert_holder_and_admin(s: dict, msg: str, holder_msg: str | None = None) -> None:
         out.append(msg)
-        if not s.get("mine"):
-            accts = _holder_accounts(s.get("holder"))
-            if accts:
-                if notify_fn is not None:
-                    notify_fn([msg], to=accts)
-                else:
-                    notify([msg], to=accts, cat="host_lease")
+        accts = _holder_notify_accounts(s)
+        if accts:
+            hmsg = holder_msg or msg
+            if notify_fn is not None:
+                notify_fn([hmsg], to=accts)
+            else:
+                notify([hmsg], to=accts, cat="host_lease")
 
     def _warn_auth_lost(s: dict, since: float, why: str | None = None) -> None:
         sid = s["id"]
@@ -1870,8 +1896,9 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
         ar["warned"][sid] = {"since": round(since), "kind": "auth_lost", "t": round(now)}
         tail = f"（{why}）" if why else ""
         msg = f"紧急：{label} 已连续失联，但平台登录已失效无法核对与自动拉起{tail}，请立即到看板首页点「立即登录」补登并人工检查"
+        holder_msg = f"紧急：{label} 已连续失联，但平台登录已失效无法核对与自动拉起{tail}，请联系管理员补登并处理"
         log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": msg}])
-        _alert_holder_and_admin(s, msg)
+        _alert_holder_and_admin(s, msg, holder_msg)
 
     cands = []
     for s in slots:
@@ -1931,8 +1958,9 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
         except Exception as x:  # noqa: BLE001 — 失败即熔断，绝不重试
             _finish_recover_try(sid, round(since), ok=False, err=str(x), t=now)
             err_msg = f"紧急：{label} 异常停机自动拉起启动失败（本次掉线已熔断不再重试，请人工介入）：{x}"
+            holder_err = f"紧急：{label} 异常停机自动拉起启动失败（本次掉线已熔断不再重试，请联系管理员处理）：{x}"
             log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": err_msg}])
-            _alert_holder_and_admin(s, err_msg)
+            _alert_holder_and_admin(s, err_msg, holder_err)
             break
         _alert_holder_and_admin(s, audit_msg)
         break

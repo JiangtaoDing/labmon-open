@@ -636,6 +636,75 @@ class AutoRenewTest(unittest.TestCase):
         self.assertEqual(called[0]["ids"], ["b"])
         self.assertEqual(called[0]["auto_mode"], "gentle")
 
+    def test_pooled_server_skips_member_notify_and_admin_holder_dedup(self):
+        """入池服务器续租预警/强续完成只推管理员、不推普通成员；未入池服务器仍推普通持有人；持有人即管理员不重推（#486）。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        self.plat.jobs.append({**self.plat.jobs[-1], "id": "job-cc", "taskName": "CC", "port": "15003", "runningCount": 1})
+        hf = self.d / "hosts.toml"
+        hf.write_text(
+            '[fleet]\ninterval = 600\n\n'
+            '[[hosts]]\nid = "a"\nssh = "root@192.0.2.29"\nport = 15001\n\n'
+            '[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@192.0.2.29"\nport = 15001\npool = "P"\n\n'
+            '[[fleet.servers]]\nid = "b"\nholder = "BB"\nssh = "root@192.0.2.30"\nport = 15002\npool = "P"\n\n'
+            '[[fleet.servers]]\nid = "c"\nholder = "CC"\nssh = "root@192.0.2.31"\nport = 15003\npool = "P"\n\n'
+            '[pools.pool]\nlabel = "共有池"\nhosts = ["a"]\n'
+        )
+        save_json(F.state_file("people.json"), {"AA": {}, "BB": {}, "CC": {}})
+        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
+            with mock.patch.object(F, "conf", return_value=cfg):
+                U.add("boss", "admin", "init", person="BB")       # BB 持有人本身是管理员
+                U.add("aa_user", "user", by="boss", person="AA") # AA 是已入池服务器 a 的普通持有人
+                U.add("cc_user", "user", by="boss", person="CC") # CC 是未入池服务器 c 的普通持有人
+            cli = self._login_sess(now)
+            self.assertIsNotNone(cli)
+            end = now + 45 * 60
+            self._set_fleet_state("a", lease_end=end, state="job", work=[{"kind": "job", "label": "exp_a"}])
+            self._set_fleet_state("b", lease_end=end, state="job", work=[{"kind": "job", "label": "exp_b"}])
+            self._set_fleet_state("c", lease_end=end, state="job", work=[{"kind": "job", "label": "exp_c"}])
+            sent_to = []
+            msgs = FO.auto_renew_tick(cfg, hosts=[], t=now, notify_fn=lambda ms, to=None: sent_to.append((ms, to)))
+            # 三台都发管理员全局通知
+            self.assertEqual(len(msgs), 3)
+            # 只有未入池普通持有人 cc_user 收到定向推送；已入池 aa_user 不打扰，管理员持有人 boss 不重推
+            self.assertEqual([to for _, to in sent_to], [["cc_user"]])
+            # 普通成员文案不含管理员专有操作提示（「请在看板标为「本期不续」」），改为联系管理员
+            self.assertIn("请联系管理员处理", sent_to[0][0][0])
+            self.assertNotIn("本期不续", sent_to[0][0][0])
+            self.assertTrue(any("本期不续" in m for m in msgs))
+
+            # 校验 run_renew(auto_mode="force") 完成后同样遵守：已入池 a 不推 aa_user，未入池管理员 b 不重推 boss，未入池普通 c 推 cc_user
+            pushed = []
+            def fake_notify(ms, force=False, to=None, cat=None):
+                pushed.append((ms, to, cat))
+            def run_force(sid):
+                pushed.clear()
+                with mock.patch.object(FO, "notify", side_effect=fake_notify):
+                    FO.start("renew", cfg, None, ids=[sid], ack=[sid], pace=0, poll=0.01, wait_s=5,
+                             ssh_poll=0.01, ssh_wait_s=5, probe=lambda x: ("idle", None), ssh_fn=lambda *a, **k: (0, "ok", ""),
+                             forget_fn=lambda s: None, auto_mode="force", auto_end=round(end))
+                    for _ in range(200):
+                        if not FO.op().get("active"):
+                            break
+                        time.sleep(0.01)
+                self.assertFalse(FO.op().get("active"))
+                self.assertIsNone(FO.op().get("error"), FO.op())
+
+            run_force("a")
+            # a 已入池：只有 1 条管理员 fleet_ops 通知，没有推给 aa_user 的定向通知
+            self.assertFalse(any(to for _, to, _ in pushed), pushed)
+            self.assertEqual(sum(1 for _, to, cat in pushed if to is None and cat == "fleet_ops"), 1)
+
+            run_force("b")
+            # b 未入池但持有人 boss 本身是管理员：同样只推 1 条管理员通知，不重复定向推 boss
+            self.assertFalse(any(to for _, to, _ in pushed), pushed)
+            self.assertEqual(sum(1 for _, to, cat in pushed if to is None and cat == "fleet_ops"), 1)
+
+            run_force("c")
+            # c 未入池且持有人为普通成员 cc_user：管理员收到 1 条 fleet_ops，cc_user 收到 1 条 host_lease
+            self.assertEqual([to for _, to, cat in pushed if to], [["cc_user"]])
+            self.assertEqual(sum(1 for _, to, cat in pushed if to is None and cat == "fleet_ops"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

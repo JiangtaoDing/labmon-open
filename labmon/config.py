@@ -115,9 +115,9 @@ def shell_path(p: str) -> str:
     return shlex.quote(s)
 
 
-def host_platform(h: dict | None) -> str:
+def host_platform(h: dict | None, *, fleet_ids: set[str] | frozenset[str] | None = None) -> str:
     """主机的平台分类（唯一实现）：scm（SCM 平台）/ other（外平台租用，只做租期提醒不做平台操作）/ none（自有机器）。
-    显式写了 platform_kind 时校验合法值；未写时按已有字段自动推断，确保旧 hosts.toml 零改写。"""
+    显式写了 platform_kind 时校验合法值；未写时按已有字段与组内服务器归属（member_auto 或 fleet_ids）自动推断，确保旧 hosts.toml 零改写。"""
     h = h or {}
     v = h.get("platform_kind")
     if v is not None:
@@ -125,6 +125,8 @@ def host_platform(h: dict | None) -> str:
             raise ConfigError(f"主机 {h.get('id', '?')} 的 platform_kind 只能写 {' / '.join(PLATFORM_KINDS)}，写的是 {v!r}")
         return v
     if any(h.get(k) for k in ("platform_job", "platform", "platform_pool", "platform_holder")):
+        return "scm"
+    if h.get("member_auto") or (fleet_ids and str(h.get("id") or "") in fleet_ids):
         return "scm"
     if h.get("lease_until") or h.get("lease_days"):
         return "other"
@@ -591,7 +593,7 @@ def member_host(s: dict, hosts: list[dict], acct: str, fleet_cfg: dict | None = 
     acc = _account(acct)
     out = {**base,
            "id": str(s["id"]), "label": label, "ssh": s.get("ssh"), "port": s.get("port", PORT),
-           "known_hosts": str(state_file("known_hosts")), "worker": "auto",
+           "known_hosts": str(state_file("known_hosts")), "worker": "auto", "platform_kind": "scm",
            "users": [acct], "share": "private", "member_auto": True, "member_holder": holder,
            "member_account": acct, "member_restrict": (acc or {}).get("role") != "admin"}
     if fcfg.get("lease_days") is not None:
@@ -621,6 +623,11 @@ def user_hosts() -> list[dict]:
             h["borrow"] = {"holder": h.get("borrow_from"), "since": None, **_until(h["borrow_until"]), "for": None, "swap": True}
     fleet_raw = d.get("fleet") or {}
     servers = fleet_raw.get("servers", [])
+    fleet_ids = {str(s.get("id")) for s in servers if s.get("id")}
+    if fleet_ids:
+        for h in hosts:
+            if str(h.get("id") or "") in fleet_ids and h.get("platform_kind") is None:
+                h["platform_kind"] = "scm"
     for s in servers:
         check_legacy_pool(hf, s)
         check_fleet_manage(hf, s)
@@ -1487,7 +1494,7 @@ def guest_host(s: dict, hosts: list[dict]) -> dict:
     node = str(s.get("ssh", "")).rsplit(".", 1)[-1] or str(s["id"])
     return {**{k: tpl[k] for k in ("python", "data_root", "worker_home", "ka_bin", "shared", "mounts", "checks") if k in tpl},
             "id": str(s["id"]), "label": f"{node}（借 {s.get('holder')}）", "ssh": s.get("ssh"), "port": s.get("port", 22),
-            "known_hosts": str(state_file("known_hosts")), "worker": "auto", "returned": s.get("borrow_returned"),
+            "known_hosts": str(state_file("known_hosts")), "worker": "auto", "platform_kind": "scm", "returned": s.get("borrow_returned"),
             "borrow": {"holder": str(s.get("holder")), "since": parse_time(s.get("borrow_since")), **_until(s.get("borrow_until")),
                        "for": s.get("borrow_for") or None, "light": bool(s.get("borrow_light")),
                        "away": parse_time(s.get("borrow_away"))}}
