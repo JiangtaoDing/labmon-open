@@ -34,7 +34,8 @@ def oom_of(j, rc):
 def smi(query, fields, *, strict=False, with_ok=False):
     try:
         r = subprocess.run([_OS.find_nvidia_smi(), "--query-%s=%s" % (query, fields), "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=8 if strict else 30, check=strict)
+                           capture_output=True, text=True, timeout=8 if strict else 30, check=strict,
+                           **_OS.no_window_kwargs())
     except (OSError, subprocess.TimeoutExpired):
         if strict:
             raise

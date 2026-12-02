@@ -2121,5 +2121,88 @@ class AgentAutoRelaunchTest(unittest.TestCase):
         self.assertTrue(sf.read_text(encoding="utf-8").strip().startswith("manual:"))
 
 
+class AgentWindowsNoWindowTest(unittest.TestCase):
+    """Issue #480：Agent Windows 静默子进程与 pythonw.exe 无 stderr 防护测试。"""
+
+    def test_no_window_kwargs_and_log_without_stderr(self):
+        with mock.patch.object(LA.os, "name", "nt"):
+            self.assertEqual(LA._no_window_kwargs(), {"creationflags": 0x08000000})
+        with mock.patch.object(LA.os, "name", "posix"):
+            self.assertEqual(LA._no_window_kwargs(), {})
+
+        # pythonw.exe 模式下 sys.stderr 可能为 None，_log 不得抛 AttributeError
+        with mock.patch.object(LA.sys, "stderr", None):
+            LA._log("silent test under pythonw")
+
+        class _BrokenErr:
+            def write(self, _s):
+                raise OSError("bad fd")
+
+            def flush(self):
+                raise OSError("bad fd")
+
+        with mock.patch.object(LA.sys, "stderr", _BrokenErr()):
+            LA._log("broken stderr safe")
+
+    def test_windows_runtime_subprocess_calls_pass_create_no_window(self):
+        with tempfile.TemporaryDirectory() as td:
+            wh = Path(td) / "wh"
+            wh.mkdir(parents=True, exist_ok=True)
+            (wh / "probe.py").write_text("print('{}')\n", encoding="utf-8")
+            (wh / "labmon_worker.py").write_text("print('ok')\n", encoding="utf-8")
+            ag = LA.LabmonAgent(["https://127.0.0.1:8765"], "win-ag", "lma_test", data_root=td, worker_home=str(wh))
+
+            run_calls = []
+            chk_calls = []
+
+            def fake_run(cmd, **kw):
+                run_calls.append((list(cmd), dict(kw)))
+                r = mock.Mock()
+                r.returncode = 0
+                r.stderr = ""
+                if len(cmd) >= 3 and str(cmd[1]).endswith("probe.py"):
+                    r.stdout = '{"t": 1, "host": "win-ag"}\n'
+                elif len(cmd) >= 3 and cmd[2] == "ls":
+                    # 首次 if_missing 的 r_ls 返回未运行，后续 r_chk 返回运行中，覆盖 _op_worker_start 全部 3 处 subprocess.run
+                    r.stdout = "" if len(run_calls) == 2 else "worker：运行中 (pid 1234)\n"
+                else:
+                    r.stdout = "ok\n"
+                return r
+
+            def fake_check_output(cmd, **kw):
+                chk_calls.append((list(cmd), dict(kw)))
+                return "RTX 4090, 24564 MiB\n"
+
+            with mock.patch.object(LA.os, "name", "nt"), \
+                 mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(LA.subprocess, "check_output", side_effect=fake_check_output), \
+                 mock.patch.object(LA.shutil, "which", return_value=r"C:\Windows\System32\nvidia-smi.exe"), \
+                 mock.patch.object(LA.time, "sleep", return_value=None):
+                # 1) _run_probe_spec
+                out = ag._run_probe_spec({"mounts": []})
+                self.assertEqual(out, {"t": 1, "host": "win-ag"})
+                # 2) _collect_meta (nvidia-smi check_output)
+                meta = ag._collect_meta()
+                self.assertEqual(meta["gpus"], ["RTX 4090, 24564 MiB"])
+                # 3-5) _op_worker_start (if_missing: r_ls, run --daemon, r_chk)
+                res_start = ag._op_worker_start({"deploy": "if_missing", "worker_home": str(wh)})
+                self.assertTrue(res_start["ok"], res_start)
+                # 6) _op_worker_stop
+                res_stop = ag._op_worker_stop({"worker_home": str(wh)})
+                self.assertTrue(res_stop["ok"], res_stop)
+                # 7) _op_worker_cmd
+                res_cmd = ag._op_worker_cmd({"sub": "ls", "worker_home": str(wh)})
+                self.assertTrue(res_cmd["ok"], res_cmd)
+                # 8) _op_override
+                res_ovr = ag._op_override({"action": "add", "kind": "pause", "target": "p1", "worker_home": str(wh)})
+                self.assertTrue(res_ovr["ok"], res_ovr)
+
+            # 合计 7 处 subprocess.run + 1 处 subprocess.check_output = 8 处全部携带 CREATE_NO_WINDOW
+            self.assertEqual(len(run_calls), 7)
+            self.assertEqual(len(chk_calls), 1)
+            for cmd, kw in run_calls + chk_calls:
+                self.assertEqual(kw.get("creationflags"), 0x08000000, f"未传 CREATE_NO_WINDOW：{cmd}")
+
+
 if __name__ == "__main__":
     unittest.main()

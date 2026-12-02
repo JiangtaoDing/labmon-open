@@ -32,11 +32,19 @@ OUT = {"t": time.time(), "host": _hostname(), "errors": []}
 START_RE = re.compile(r"===== .* 开始（")   # 任务日志里每次开跑的分隔行（worker 的 START_RE，同一条；本文件不 import worker）
 
 
+def _no_window_kwargs():
+    """Windows 下静默拉起子进程，避免桌面会话弹出控制台黑框（独立单文件薄辅助）。"""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def sh(cmd, timeout=20):
     """运行 shell 命令，返回 (退出码, 标准输出)；出错记入 errors。"""
     try:
         r = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=timeout, universal_newlines=True, encoding="utf-8", errors="replace")
+                           timeout=timeout, universal_newlines=True, encoding="utf-8", errors="replace",
+                           **_no_window_kwargs())
         return r.returncode, r.stdout
     except Exception as e:  # noqa: BLE001
         OUT["errors"].append("%s: %s" % (cmd.split()[0] if cmd.split() else cmd, e))

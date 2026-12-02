@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -684,11 +685,18 @@ def clear_stop_request(paths, my_pid=None):
         pass
 
 
+def no_window_kwargs():
+    """Windows 后台静默子进程参数（唯一实现）：避免桌面会话弹出控制台黑框，非 Windows 返回空字典。"""
+    if is_windows():
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", CREATE_NO_WINDOW)}
+    return {}
+
+
 def daemon_popen_kwargs():
     """worker --daemon 后台脱离启动的 subprocess.Popen 参数（跨平台唯一实现）。"""
     if is_windows():
         return {
-            "creationflags": CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW,
+            "creationflags": CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
             "close_fds": True,
         }
     return {"start_new_session": True, "close_fds": True}

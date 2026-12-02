@@ -88,9 +88,22 @@ ALLOWED_OVERRIDE_KINDS = frozenset({"pause", "focus", "drain", "guest", "deadlin
 
 
 def _log(msg: str) -> None:
+    err = sys.stderr
+    if err is None:
+        return
     ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-    sys.stderr.write("[labmon-agent %s] %s\n" % (ts, msg))
-    sys.stderr.flush()
+    try:
+        err.write("[labmon-agent %s] %s\n" % (ts, msg))
+        err.flush()
+    except OSError:
+        pass
+
+
+def _no_window_kwargs() -> dict:
+    """Windows 下静默拉起子进程，防止桌面会话反复弹出控制台黑框（独立单文件薄辅助）。"""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
 
 
 def _expand(p: str) -> str:
@@ -1156,6 +1169,7 @@ class LabmonAgent:
                 [self._effective_python(), ppath, arg],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 env=penv, timeout=60, shell=False,
+                **_no_window_kwargs(),
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -1203,6 +1217,7 @@ class LabmonAgent:
                 out = subprocess.check_output(
                     [nvs, "--query-gpu=name,memory.total", "--format=csv,noheader"],
                     text=True, env=self._clean_child_env(), timeout=6, shell=False,
+                    **_no_window_kwargs(),
                 )
                 gpus = [x.strip() for x in out.splitlines() if x.strip()]
             elif sys.platform == "darwin" and sys_arch == "arm64":
@@ -1405,7 +1420,7 @@ class LabmonAgent:
                 ok, msg = self.ensure_bundle(expected_sha=want_sha, force=True)
                 if not ok:
                     return {"ok": False, "rc": 1, "out": msg, "error": msg}
-            r_ls = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False)
+            r_ls = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False, **_no_window_kwargs())
             if (r_ls.stdout or "").strip().startswith("worker：运行中"):
                 return {"ok": True, "rc": 0, "out": r_ls.stdout}
             cmd = [py, wpath, "run", "--host", hid, "--daemon"]
@@ -1416,11 +1431,11 @@ class LabmonAgent:
             cmd = [py, wpath, "run", "--host", hid, "--replace", "--daemon"]
         if p.get("standalone", True):
             cmd.append("--standalone")
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False, **_no_window_kwargs())
         if r.returncode != 0:
             return {"ok": False, "rc": r.returncode, "out": r.stdout + r.stderr, "error": (r.stderr or r.stdout).strip()}
         time.sleep(START_CHECK_S)
-        r_chk = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False)
+        r_chk = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False, **_no_window_kwargs())
         out = (r_chk.stdout or "") + (r_chk.stderr or "")
         if out.strip().startswith("worker：运行中"):
             return {"ok": True, "rc": 0, "out": out}
@@ -1438,7 +1453,7 @@ class LabmonAgent:
             tag = ("auto:%s %s" % (reason, time.strftime("%Y-%m-%d %H:%M:%S"))) if reason else ("manual:%s" % time.strftime("%Y-%m-%d %H:%M:%S"))
             _write_atomic(os.path.join(hdir, "stopped"), tag + "\n")
             return {"ok": True, "rc": 0, "out": "worker 未安装"}
-        r = subprocess.run([py, wpath, "stop", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False)
+        r = subprocess.run([py, wpath, "stop", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False, **_no_window_kwargs())
         if r.returncode == 0 or reason:
             hdir = os.path.join(wh, "hosts", hid)
             os.makedirs(hdir, exist_ok=True)
@@ -1473,7 +1488,7 @@ class LabmonAgent:
             if opts.get(k):
                 argv.extend([flag, str(opts[k])])
         argv.extend(["--host", self.host_id])
-        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=25, shell=False)
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=25, shell=False, **_no_window_kwargs())
         return {"ok": r.returncode == 0, "rc": r.returncode, "out": r.stdout + r.stderr}
 
     def _op_override(self, p: dict) -> dict:
@@ -1505,7 +1520,7 @@ class LabmonAgent:
         if p.get("expect_by") is not None:
             argv.extend(["--expect-by", str(p["expect_by"])])
         argv.extend(["--host", self.host_id])
-        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False)
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False, **_no_window_kwargs())
         return {"ok": r.returncode == 0, "rc": r.returncode, "out": r.stdout + r.stderr}
 
     def _op_reset_hist(self, p: dict) -> dict:

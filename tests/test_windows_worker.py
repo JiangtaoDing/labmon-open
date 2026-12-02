@@ -465,12 +465,15 @@ class WindowsJobObjectAndProcessTest(unittest.TestCase):
 
     def test_daemon_and_job_popen_kwargs_and_stop_req(self):
         with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False):
+            nkw = OS.no_window_kwargs()
+            self.assertEqual(nkw, {"creationflags": OS.CREATE_NO_WINDOW})
             dkw = OS.daemon_popen_kwargs()
             self.assertNotIn("start_new_session", dkw)
             self.assertEqual(
                 dkw["creationflags"],
-                OS.CREATE_NEW_PROCESS_GROUP | OS.DETACHED_PROCESS | OS.CREATE_NO_WINDOW,
+                OS.CREATE_NEW_PROCESS_GROUP | OS.CREATE_NO_WINDOW,
             )
+            self.assertFalse(dkw["creationflags"] & OS.DETACHED_PROCESS)
             jkw_norm = OS.job_popen_kwargs(nice_inc=0)
             self.assertEqual(jkw_norm["creationflags"], OS.CREATE_NEW_PROCESS_GROUP | OS.CREATE_NO_WINDOW)
             jkw_low = OS.job_popen_kwargs(nice_inc=10)
@@ -487,6 +490,9 @@ class WindowsJobObjectAndProcessTest(unittest.TestCase):
                 self.assertFalse(OS.stop_requested(p, my_pid=9999))
                 OS.clear_stop_request(p, my_pid=4321)
                 self.assertFalse(OS.stop_requested(p, my_pid=4321))
+
+        with mock.patch.dict(os.environ, {"LABMON_OS": "linux"}, clear=False):
+            self.assertEqual(OS.no_window_kwargs(), {})
 
 
 class DotenvAndCommandWrapTest(unittest.TestCase):
@@ -1202,6 +1208,89 @@ class WindowsDotenvCaseAndPyPathTest(unittest.TestCase):
                 src = {"Path": r"C:\Windows\System32", "PY": bad_py}
                 out = OS.inject_py_path(src)
                 self.assertEqual(out["Path"], r"C:\Windows\System32")
+
+
+class WindowsNoWindowPopupTest(unittest.TestCase):
+    """Issue #480：原生 Windows UserLogon 消除每 15s 终端黑框回归测试。"""
+
+    def test_measure_smi_passes_create_no_window_on_windows(self):
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append((cmd, kw))
+            r = mock.Mock()
+            r.returncode = 0
+            r.stdout = "0, 10\n"
+            return r
+
+        with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
+             mock.patch.object(W.measure.subprocess, "run", side_effect=fake_run):
+            rows = W.smi("gpu", "index,utilization.gpu")
+        self.assertEqual(rows, [["0", "10"]])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][1].get("creationflags"), OS.CREATE_NO_WINDOW)
+
+        seen.clear()
+        with mock.patch.dict(os.environ, {"LABMON_OS": "linux"}, clear=False), \
+             mock.patch.object(W.measure.subprocess, "run", side_effect=fake_run):
+            W.smi("gpu", "index,utilization.gpu")
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("creationflags", seen[0][1])
+
+    def test_probe_sh_passes_create_no_window_on_windows(self):
+        from labmon import probe as PR
+
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append((cmd, kw))
+            r = mock.Mock()
+            r.returncode = 0
+            r.stdout = "ok\n"
+            return r
+
+        with mock.patch.object(PR.os, "name", "nt"), \
+             mock.patch.object(PR.subprocess, "run", side_effect=fake_run):
+            rc, out = PR.sh("nvidia-smi --version")
+        self.assertEqual((rc, out), (0, "ok\n"))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][1].get("creationflags"), 0x08000000)
+
+        seen.clear()
+        with mock.patch.object(PR.os, "name", "posix"), \
+             mock.patch.object(PR.subprocess, "run", side_effect=fake_run):
+            PR.sh("nvidia-smi --version")
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("creationflags", seen[0][1])
+
+    def test_install_script_pythonw_order_and_blocking_wrapper(self):
+        inst = (REPO_ROOT / "tools" / "win" / "install-worker-task.ps1").read_text(encoding="utf-8")
+        # 1. 优先探测同目录 pythonw.exe，且切换必须位于 MachineBoot 重解析点与 ACL 白名单校验之前
+        pos_pyw = inst.find("Join-Path (Split-Path -Parent $PythonExe) 'pythonw.exe'")
+        pos_reparse = inst.find("Assert-NoReparseChain $PythonExe")
+        pos_acl = inst.find("$trustedPyOwnerSids")
+        self.assertGreater(pos_pyw, 0, "install-worker-task.ps1 缺少同目录 pythonw.exe 探测")
+        self.assertGreater(pos_reparse, pos_pyw, "pythonw.exe 切换必须在 Assert-NoReparseChain $PythonExe 之前完成")
+        self.assertGreater(pos_acl, pos_pyw, "pythonw.exe 切换必须在 ACL 白名单校验之前完成")
+        self.assertIn("$usePythonw = (([IO.Path]::GetFileName($PythonExe)) -ieq 'pythonw.exe')", inst)
+
+        # 2. 使用 pythonw.exe 时包装脚本必须阻塞等待退出并透传退出码，且正确转义含空格/引号参数
+        m = re.search(r"if\s*\(\$usePythonw\)\s*\{(.+?)\}\s*else\s*\{(.+?)\}", inst, re.S)
+        self.assertIsNotNone(m, "install-worker-task.ps1 缺少 $usePythonw 包装执行分支")
+        pyw_branch, py_branch = m.group(1), m.group(2)
+        for needle in (
+            "Quote-WinArg",
+            "System.Diagnostics.ProcessStartInfo",
+            "$psi.UseShellExecute = $false",
+            "$psi.CreateNoWindow = $true",
+            "[System.Diagnostics.Process]::Start($psi)",
+            "$proc.WaitForExit()",
+            "exit $proc.ExitCode",
+        ):
+            self.assertIn(needle, pyw_branch, f"$usePythonw 分支缺少关键阻塞/转义逻辑：{needle}")
+        self.assertNotIn("& $py @argsList", pyw_branch)
+        self.assertIn("& $py @argsList", py_branch)
+        self.assertIn("exit $LASTEXITCODE", py_branch)
 
 
 if __name__ == "__main__":

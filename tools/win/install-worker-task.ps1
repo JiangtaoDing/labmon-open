@@ -92,6 +92,15 @@ if (-not $PythonExe) {
 if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
   throw "指定的 Python 解释器不存在：$PythonExe"
 }
+# 原生 Windows 常驻计划任务优先使用同目录 pythonw.exe 避免控制台窗口闪现；不存在时优雅回退 python.exe（#480）
+# 切换必须在 MachineBoot 路径链重解析点与 ACL 白名单校验之前完成，确保实际执行的解释器经过同等校验。
+if (([IO.Path]::GetFileName($PythonExe)) -ieq 'python.exe') {
+  $pywCand = Join-Path (Split-Path -Parent $PythonExe) 'pythonw.exe'
+  if (Test-Path -LiteralPath $pywCand -PathType Leaf) {
+    $PythonExe = $pywCand
+  }
+}
+$usePythonw = (([IO.Path]::GetFileName($PythonExe)) -ieq 'pythonw.exe')
 
 # 解析默认路径
 if ($isMachine) {
@@ -405,6 +414,34 @@ foreach ($ea in $ExtraArgs) {
   }
 }
 
+if ($usePythonw) {
+  # PowerShell 直接 & pythonw.exe（GUI 子系统）会立刻异步返回，导致计划任务误判退出并循环重启；
+  # 改用 .NET ProcessStartInfo（UseShellExecute=$false + Win32 参数转义）严格阻塞等待退出并透传退出码（#480）。
+  $execBlock = @'
+function Quote-WinArg([string]$a) {
+  if ($null -eq $a -or $a.Length -eq 0) { return '""' }
+  if ($a -notmatch '[\s"]') { return $a }
+  $s = [regex]::Replace($a, '(\\*)"', '$1$1\"')
+  $s = [regex]::Replace($s, '(\\+)$', '$1$1')
+  return '"' + $s + '"'
+}
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $py
+$psi.Arguments = (($argsList | ForEach-Object { Quote-WinArg $_ }) -join ' ')
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$proc = [System.Diagnostics.Process]::Start($psi)
+$proc.WaitForExit()
+exit $proc.ExitCode
+'@
+} else {
+  $execBlock = @'
+& $py @argsList
+exit $LASTEXITCODE
+'@
+}
+$execBlock = $execBlock -replace "`r?`n", "`r`n"
+
 $wrapperBody = @"
 # 自动生成：labmon 原生 Windows 常驻守护包装脚本（主机：$HostId，模式：$Mode，#403）
 $($envLines -join "`r`n")
@@ -412,8 +449,7 @@ $($envLines -join "`r`n")
 `$argsList = @(
   $($argTokens -join ",`r`n  ")
 )
-& `$py @argsList
-exit `$LASTEXITCODE
+$execBlock
 "@
 
 Set-Content -LiteralPath $wrapperPath -Value $wrapperBody -Encoding UTF8
