@@ -133,9 +133,10 @@
           --out /content/work/runs/exp1_short
    ```
 2. 本地 `labmon wait` 返回完成后，立即在宽限期内用 `colab pull` 把 `/content/work/runs/exp1_short` 拉回本机，确认落盘后再执行 `colab stop` 释放实例并复核活跃数归零。
+3. **大产物（百 MB 级以上）与高价卡省 CU 提示**：A100/H100 等高单价实例产出较大时，宽限期内本机直拉既占卡计费又易因网络波动耗尽宽限或超时。优先改用下文「免交互同步（rclone）」在远端速传云端后直接配 `--unassign` 立刻停卡，本机随后慢拉；若仍走 `--unassign-delay` 宽限直拉，建议先拆包并按**目标文件字节持续增长（stall-only）**等待（仅长时间无增量时判停），避免固定总时长超时误杀正常传输。
 
-### 长任务免交互同步（可选）
-需要跨实例断连续跑、且不希望每次换新 VM 都人工点一次 Drive OAuth 时，可由实验会话自行使用 `rclone` 或对象存储（如 S3 兼容存储）做免交互同步，替代 `colab drivemount`（同样省略 `--drive-root`）：
+### 长任务与大产物免交互同步（可选）
+需要跨实例断连续跑且不想每次换 VM 点一次 Drive OAuth，或高单价卡产出较大、希望跑完在 Google 内网/云端速传后立刻 `--unassign` 停卡省 CU（本机事后慢拉）时，可在本机一次性配好 `rclone`（支持个人 Google Drive 或 S3 等对象存储），运行期经临时环境变量注入远端内存替代 `colab drivemount`（同样省略 `--drive-root`）：
 ```bash
 # 运行期通过环境变量注入 rclone 远端配置（示例以 S3 兼容存储为例，切勿落盘仓库）
 export RCLONE_CONFIG_STORE_TYPE=s3
