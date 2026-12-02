@@ -461,7 +461,150 @@ function colabTab() {
   }
   return `<div class="colab-page">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}${myColabBody(M, "colab-page", {page: true})}</div>`;
 }
-// 独立主机与 Colab 临时实例就地右侧详情抽屉（#/host-drw/<id>，#453）：复用统一 parseDrw / BG 抽屉协议
+// 抽屉「现在」资源条单行（srvDrawer 与 hostDrawer 共用，唯一实现）
+const resBarRow = (l, bar, v, spk = "", lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
+
+// SCM 主机「现在」资源条与 24h/7d 迷你折线图区块（srvDrawer 与 hostDrawer 共用，唯一实现）
+function srvNowSec(x) {
+  const id = x.id, now = D.generated, a = x.sample || {}, F = D.fleet || {}, sh = F.share || {};
+  if (LIVE && !x.off && (!SER[id] || (!SER[id].busy && Date.now() - SER[id].at > 120000))) setTimeout(() => loadSer(id));
+  const rows = (SER[id]?.rows || []).filter(r => r.t >= now - FRANGE * 3600), grp = "f:" + id, t0 = now - FRANGE * 3600, gap = (F.interval || 600) * 2.5;
+  SPKG[grp] = {t0, t1: now, at: t => { const r = nearest(rows, t); return r ? `${ts(r.t)} ${FSN[r.st] || ""}${r.sh ? "，可共享" : ""}` + (r.vt != null ? `\n显存 实际 ${mb2g(r.vr)} / ${mb2g(r.vt)} GiB（含保活 ${mb2g(r.v)}）` : "")
+    + (r.u != null ? `\n利用率 ${Math.round(r.u)}%（实际 ${Math.round(r.ur)}%）` : "") + (r.cr != null ? `\nCPU 实际 ${g1(r.cr)} / ${g1(r.cq)} 核` : "") + (r.mr != null ? `\n内存 实际 ${g1(r.mr)} / ${g1(r.ml)} GiB` : "") : ""; }};
+  const sp = (f, opt = {}) => rows.length > 1 ? spark(grp, t0, now, rows.map(r => [r.t, f(r)]), {gap, ...opt}) : `<span class="sm mut">${SER[id]?.err ? "曲线取不到" : "数据还不够"}</span>`;
+  let r = "";
+  if (a.vram_total) {
+    const U = fUtil(x), kaB = a.state === "keepalive" ? a.util : 0;
+    r += resBarRow("利用率", fbar([[U.v, "var(--accent)", "实际"], [kaB, KA, "保活", "hatch"]], 100, "big"),
+      `${U.big}${U.sub ? `<span class="mut">${esc(U.sub)}</span>` : ""}`, sp(r => r.ur, {ref: sh.util}), U.tip + "\n小曲线是每次探测的实际利用率");
+    r += resBarRow("显存", fbar([[a.vram_real, "var(--accent)", `实际 ${mb2g(a.vram_real)} GiB`], [a.vram_ka, KA, `保活 ${mb2g(a.vram_ka)} GiB`, "hatch"], [a.vram - a.vram_real - a.vram_ka, "var(--muted)", "其他（容器里找不到的进程）", "hatch"]], a.vram_total, "big"),
+      `${mb2g(a.vram_real)} / ${mb2g(a.vram_total)} GiB<span class="mut">含保活 ${mb2g(a.vram)}</span>`, sp(r => r.vt ? 100 * r.vr / r.vt : null, {ref: sh.vram != null ? 100 * sh.vram : undefined}),
+      (a.gpus || []).map(g => `GPU ${g.i}：${g.name}，${mb2g(g.used)} / ${mb2g(g.total)} GiB，利用率 ${fCardU(g, a.state).big}`).join("\n") + `\n曲线是实际显存；红虚线是可共享阈值`);
+  }
+  if (a.cpu_quota && a.cpu != null) r += resBarRow("CPU", fbar([[a.cpu_real, "var(--accent)", `实际 ${g1(a.cpu_real)} 核`], [a.cpu - a.cpu_real, KA, "保活", "hatch"]], a.cpu_quota, "big"),
+    `${g1(a.cpu_real)} / ${g1(a.cpu_quota)} 核`, sp(r => r.cq ? 100 * r.cr / r.cq : null, {ref: sh.cpu != null ? 100 * sh.cpu : undefined}), `容器配额 ${g1(a.cpu_quota)} 核（nproc 显示的 ${a.nproc} 是宿主机的）`);
+  if (a.mem) r += resBarRow("内存", fbar([[a.mem_real, "var(--accent)", `实际 ${g1(a.mem_real)} GiB`], [a.mem.used - a.mem_real, KA, "保活", "hatch"]], a.mem.limit, "big"),
+    `${g1(a.mem_real)} / ${g1(a.mem.limit)} GiB`, sp(r => r.ml ? 100 * r.mr / r.ml : null, {ref: sh.mem != null ? 100 * sh.mem : undefined}),
+    "工作集 = 用量 − 不活跃页缓存" + (a.mem_ka == null ? "；含保活（worker 状态里没有保活进程树单独的量），CPU 也一样" : "，再减去保活进程树的 PSS"));
+  const L = x.lw, hm = x.mine && D.hosts.find(e => e.id === x.id);
+  if (L) r += resBarRow("本地盘", lwBar(L, hm?.status?.storage?.local), lwVal(L), heatTag(lwHeat(L)) || "续租会清空", LW_TIP);
+  return dSec("现在", r ? `<div class="rs">${r}</div>` : `<div class="empty">${x.error ? esc(x.error) : "还没探到。"}</div>`, `<span class="sm mut">深色是实际用量（去掉保活），斜纹是保活；本地盘的斜纹是 labmon 之外写的</span><span class="sp"></span>
+    <span class="seg">${[[24, "24 小时"], [168, "7 天"]].map(([v, l]) => `<button data-frange="${v}" class="${v === FRANGE ? "on" : ""}">${l}</button>`).join("")}</span>`);
+}
+
+// SCM 主机「在跑什么」进程卡片区块（srvDrawer 与 hostDrawer 共用，唯一实现）
+function srvWorkSec(x, {allowKaMark = true} = {}) {
+  const a = x.sample || {}, ws = a.work || [];
+  const kaPop = w => {
+    if (!allowKaMark || !canOps() || w.kind !== "job" || !w.pid) return "";
+    const key = `${x.id}:${w.pid}`, open = popIs("kamark", key), kw = w.ka_word || w.label || "";
+    const btn = `<button class="btn mini-btn" data-fop="kamark" data-id="${esc(x.id)}" data-name="${w.pid}" aria-haspopup="dialog" aria-expanded="${open}" ${tip("把该负载的脚本加入保活匹配规则，以后命令行含该关键字的 GPU 进程都算保活")}>这是保活</button>`;
+    const body = !open ? "" : `<b>将「${esc(w.label)}」标记为保活？</b>
+      <div class="rn-note">将把匹配关键字 <code>${esc(kw)}</code> 写入保活规则，之后命令行含该关键字的 GPU 进程都将认作保活，并立即重新探测这台服务器。</div>
+      ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
+    const go = `<button class="btn pri" data-fop="kamarkgo" data-id="${esc(x.id)}" data-name="${w.pid}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "保存中…" : "确认标记"}</button>`;
+    return `<span class="sp"></span>` + popConfirm(btn, open, body, go);
+  };
+  return dSec("在跑什么", (ws.length ? `<div class="dws">${ws.map(w => `<div class="dw"><div class="row"><span class="badge ${FSB[w.kind]}">${FSN[w.kind]}</span><b>${esc(w.label)}</b>${w.rule ? `<span class="sm mut" ${tip("命中规则 " + w.rule)}>规则</span>` : ""}
+      ${w.owner ? `<span class="sm mut" ${tip("按工作目录与命令行里的共享盘路径归人（与「共享盘」同一张归属表）；对不上就算这台的使用人")}>${esc(w.owner)} 的</span>` : ""}
+      ${kaPop(w)}</div>
+      ${(w.names || []).filter(n => n !== w.label).length ? nameSum(w.names.filter(n => n !== w.label)) : ""}
+      <div class="sm mut">显存 ${mb2g(w.mb)} GiB · ${w.n} 个 GPU 进程${w.etime != null ? ` · 已运行 ${dur(w.etime)}` : ""}</div>
+      ${w.cwd ? `<div class="sm"><code>${esc(w.cwd)}</code></div>` : ""}${(w.chain || []).length ? `<details><summary class="sm">父进程链</summary><pre>${esc(w.chain.join("\n"))}</pre></details>` : ""}</div>`).join("")}</div>`
+    : `<div class="empty">${a.work ? "GPU 上没有进程。" : x.error ? esc(x.error) : "还没探到。"}</div>`)
+    + (a.vscode || a.terms ? `<div class="sm mut" style="margin-top:6px">${[a.vscode ? "有 VS Code 远程连着" : "", a.terms ? `${a.terms} 个 ssh 终端` : ""].filter(Boolean).join("，")}（说明有人在用，但不算 GPU 负载）</div>` : ""));
+}
+
+// 通用主机「现在」资源条区块（复刻 srvNowSec 的 .rs + fbar 视觉组件，省略 7 天曲线与保活斜纹）
+function hostNowSec(h) {
+  const isEph = !!h.ephemeral, hasInfo = !!h.status?.info, info = h.status?.info || {}, gs = info.gpus || [];
+  const cpuTot = info.cpu_quota || info.nproc || 0, mem = info.mem;
+  let r = "";
+  if (gs.length) {
+    const allMps = gs.every(g => g.backend === "mps");
+    const vUsed = gs.reduce((a, g) => a + (g.used || 0), 0);
+    const vTot = gs.reduce((a, g) => a + (g.total || 0), 0);
+    const nm0 = gs[0].name ? gs[0].name.replace(/^NVIDIA |^Tesla /, "") : "GPU";
+    const nmHtml = `<b>${esc(nm0)}</b>${gs.length > 1 ? ` ×${gs.length}` : ""}`;
+    const gpuTip = gs.map(g => {
+      const mps = g.backend === "mps";
+      const u = mps ? null : utilText(gpuBusy(h, g.i), g.util);
+      const nm = g.name ? g.name.replace(/^NVIDIA |^Tesla /, "") : `GPU ${g.i}`;
+      return `GPU ${g.i}：${nm}，显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB${u ? `，利用率 ${u.big}` : "，统一内存"}`;
+    }).join("\n");
+    if (!allMps) {
+      const avg = utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util));
+      const u = utilText(avg);
+      const uNum = Math.max(0, Math.min(100, u.v != null ? u.v : (gs.reduce((a, g) => a + (g.util || 0), 0) / gs.length)));
+      r += resBarRow("利用率", fbar([[uNum, "var(--accent)", `利用率 ${u.big}`]], 100, "big"),
+        `${esc(u.big)}${u.sub ? `<span class="mut">${esc(u.sub)}</span>` : ""}`, nmHtml, u.tip + "\n" + gpuTip);
+    }
+    const extN = (h.status?.external || []).length;
+    r += resBarRow(allMps ? "统一内存" : "显存", fbar([[vUsed, "var(--accent)", `已用 ${mb2g(vUsed)} GiB`]], vTot || Math.max(vUsed, 1), "big"),
+      vTot ? `${mb2g(vUsed)} / ${mb2g(vTot)} GiB` : "—", allMps ? nmHtml : `${gs.length} 卡${extN ? ` · 外部 ${extN}` : ""}`, gpuTip);
+  } else if (isEph && h.accel) {
+    r += resBarRow("加速器", fbar([[0, "var(--accent)"]], 1, "big"), `<b>${esc(h.accel)}</b>`, `<span class="mut">等待采样</span>`);
+  }
+  if (info.cpu_used != null || cpuTot) {
+    const thr = thrTag(h);
+    const spk = thr || (h.cpu_quota != null ? `上限 ${h.cpu_quota} 核` : "");
+    r += resBarRow("CPU", fbar([[info.cpu_used || 0, "var(--accent)", `已用 ${g1(info.cpu_used)} 核`]], cpuTot || Math.max(info.cpu_used || 1, 1), "big"),
+      `${info.cpu_used != null ? g1(info.cpu_used) : "—"} / ${cpuTot ? g1(cpuTot) : "—"} 核`, spk);
+  }
+  if (mem) {
+    const hi = mem.limit && mem.used / mem.limit >= 0.9;
+    r += resBarRow("内存", fbar([[mem.used || 0, hi ? "var(--bad)" : "var(--accent)", `已用 ${g1(mem.used)} GiB`]], mem.limit || Math.max(mem.used || 1, 1), "big"),
+      `${g1(mem.used)} / ${g1(mem.limit)} GiB`, h.mem_quota_gb != null ? `上限 ${h.mem_quota_gb} GiB` : "");
+  }
+  if (isEph && h.storage?.length) {
+    for (const x of h.storage) {
+      const low = x.kind === "cloud" && x.avail_gb < 1, used = Math.max(0, (x.total_gb || 0) - (x.avail_gb || 0));
+      r += resBarRow(esc(x.label), fbar([[used, low ? "var(--bad)" : "var(--accent)", `已用 ${g1(used)} GiB`]], x.total_gb || Math.max(used, 1), "big"),
+        `<span style="${low ? "color:var(--bad);font-weight:600" : ""}">剩 ${g1(x.avail_gb)} / ${g1(x.total_gb)} GiB</span>`, x.kind === "cloud" ? "云盘" : "实例盘");
+    }
+  } else if (h.standalone && h.work_disk) {
+    const wd = h.work_disk, gate = wd.disk_gate?.on || h.status?.disk_gate?.on, used = Math.max(0, (wd.total || 0) - (wd.free || 0));
+    r += resBarRow("本地工作盘", fbar([[used, gate || wd.low ? "var(--bad)" : "var(--accent)", `已用 ${GB(used)} GiB`]], wd.total || Math.max(used, 1), "big"),
+      `<span style="${gate || wd.low ? "color:var(--bad);font-weight:600" : ""}">剩 ${GB(wd.free)} / ${GB(wd.total)} GiB</span>`, gate ? `<span style="color:var(--bad)">已触发闸门</span>` : esc(wd.root || ""));
+  } else if (!isEph && !h.standalone) {
+    const sx = sharedParts();
+    if (sx) {
+      const low = sx.dk.free < sx.dk.warn_gb, used = Math.max(0, (sx.dk.total || 0) - (sx.dk.free || 0));
+      r += resBarRow("共享盘", fbar([[used, low ? "var(--bad)" : "var(--accent)", `已用 ${Math.round(used)} GiB`]], sx.dk.total || Math.max(used, 1), "big"),
+        `<span style="${low ? "color:var(--bad);font-weight:600" : ""}">剩 ${Math.round(sx.dk.free)} / ${Math.round(sx.dk.total)} GiB</span>`, sx.dk.eta_days != null ? `约 ${sx.dk.eta_days} 天满` : "");
+    }
+  }
+  const emptyMsg = h.error ? esc(h.error) : h.lan_off ? "不在内网，暂停采集。" : hasInfo ? "无 GPU（仅 CPU），暂无更多资源采样。" : "暂无采样。";
+  return dSec("现在", r ? `<div class="rs">${r}</div>` : `<div class="empty">${emptyMsg}</div>`);
+}
+
+// 通用主机「在跑什么」卡片区块（复刻 srvWorkSec 的 .dws > .dw 视觉组件）
+function hostWorkSec(h, {srv = null} = {}) {
+  const now = D.generated || Date.now() / 1000, run = jobsOf(h), wait = h.status?.waiting || [];
+  if (!run.length && !wait.length && srv && !srv.off) return srvWorkSec(srv, {allowKaMark: false});
+  const items = [];
+  for (const j of run) {
+    if (isOtherJob(j)) {
+      items.push(`<div class="dw"><div class="row"><span class="badge b-ok">在跑</span><span class="mut">他人占用</span></div></div>`);
+    } else {
+      const pn = j.project ? projName(j.project) : "";
+      const meta = [j.gpus?.length ? `卡 ${j.gpus.join(",")}` : "", j.t0 ? `已跑 ${dur(now - j.t0)}` : ""].filter(Boolean).join(" · ");
+      items.push(`<div class="dw"><div class="row"><span class="badge b-ok">在跑</span>${pn}<b>${esc(j.name || j.id || "任务")}</b></div>${meta ? `<div class="sm mut">${esc(meta)}</div>` : ""}</div>`);
+    }
+  }
+  for (const w of wait) {
+    if (isOtherJob(w)) {
+      items.push(`<div class="dw"><div class="row"><span class="badge b-warn">排队</span><span class="mut">他人排队</span></div></div>`);
+    } else {
+      const pn = w.project ? projName(w.project) : "";
+      items.push(`<div class="dw"><div class="row"><span class="badge b-warn">排队</span>${pn}<b>${esc(w.name || w.job || "等待任务")}</b></div>${w.why ? `<div class="sm mut">${esc(w.why)}</div>` : ""}</div>`);
+    }
+  }
+  return dSec("在跑什么", items.length ? `<div class="dws">${items.join("")}</div>` : `<div class="empty">当前没有在跑或等待中的任务。</div>`);
+}
+
+// 全部主机（集群/算力池/借用/独立/Colab 临时实例）就地右侧详情抽屉（#/host-drw/<id>，#453、#474）：
+// 统一基于 srvDrawer 的「概况」+「现在（.rs 资源条）」+「在跑什么（.dws/.dw 卡片）」共用组件，省略不需要的 SCM 平台操作
 function hostDrawer(id) {
   const h = (D.hosts || []).find(x => x.id === id);
   if (!h) {
@@ -472,26 +615,15 @@ function hostDrawer(id) {
   const selfView = LIVE && ME && !ME.admin;
   const isAdm = !LIVE || !!ME?.admin;
   const isEph = !!h.ephemeral;
+  const isStandalone = !!h.standalone;
   const isColab = isColabHost(h);
   const info = h.status?.info || {};
-  const gs = info.gpus || [];
   const run = jobsOf(h);
   const wait = h.status?.waiting || [];
-  if (!isEph) standaloneMetaNeed();
-  const meta = !isEph ? (STANDALONE_META.byId[h.id] || null) : null;
-  const gpuLines = gs.length
-    ? gs.map(g => {
-        const isMps = g.backend === "mps";
-        const u = isMps ? null : utilText(gpuBusy(h, g.i), g.util);
-        const nm = g.name ? g.name.replace(/^NVIDIA |^Tesla /, "") : `GPU ${g.i}`;
-        return `<div class="sm"><b>${esc(gs.length > 1 ? `#${g.i} ` : "")}${esc(nm)}</b> · 显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB${u ? ` · 利用率 <span ${tip(u.tip)}>${esc(u.big)}</span>` : " · 统一内存"}</div>`;
-      }).join("")
-    : (isEph && h.accel ? esc(h.accel) : `<span class="mut">无 GPU（仅 CPU）</span>`);
-  const cpuTot = info.cpu_quota || info.nproc || 0;
-  const mem = info.mem;
-  const resCpuMem = info.cpu_used != null || cpuTot || mem
-    ? `CPU ${info.cpu_used != null ? g1(info.cpu_used) : "—"} / ${cpuTot ? g1(cpuTot) : "—"} 核 · 内存 ${mem ? `${g1(mem.used)} / ${g1(mem.limit)} GiB` : "—"}`
-    : `<span class="mut">暂无采样</span>`;
+  if (isStandalone) standaloneMetaNeed();
+  const meta = isStandalone ? (STANDALONE_META.byId[h.id] || null) : null;
+  const srv = !isEph && !isStandalone ? srvById(h.id) : null;
+  const canSrv = !!(srv && !srv.off && (!selfView || !h.pool_id));
   const kv = [];
   let acts = [`<a class="btn pri mini-btn" href="#/host/${encodeURIComponent(h.id)}">打开完整主机页</a>`];
   let feedback = "";
@@ -502,17 +634,12 @@ function hostDrawer(id) {
     const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : `<span class="mut">—</span>`;
     kv.push(
       ["运行状态", h.worker_up ? `${workerBadge(h)} <span class="sm mut">· 运行 ${run.length}</span>` : `<span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>`],
-      ["GPU / 加速器", gpuLines],
-      ["CPU / 内存", resCpuMem],
       ["归属项目", projHtml],
       ["运行与心跳", `<span ${tip(up.tip)}>${up.html}</span>${h.status?.t ? ` · 心跳 ${tsNear(h.status.t)}` : ""}`],
     );
     const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab} : null);
     const balTxt = isColab && M?.colab?.balance != null ? `剩余 <b>${M.colab.balance} CU</b>` : "";
     if (rt || balTxt) kv.push(["消耗与余额", [rt, balTxt].filter(Boolean).join(" · ")]);
-    if (h.storage?.length) {
-      kv.push(["存储", h.storage.map(x => `<span style="${x.kind === "cloud" && x.avail_gb < 1 ? "color:var(--bad);font-weight:600" : ""}">${esc(x.label)} 剩 ${g1(x.avail_gb)}/${g1(x.total_gb)} GiB</span>`).join(" · ")]);
-    }
     if (h.worker_up) {
       const sp = ephStopPop(h, "host-drw");
       if (sp) acts.push(sp);
@@ -524,8 +651,8 @@ function hostDrawer(id) {
     if (EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host-drw") feedback += `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>`;
     if (EPH_CLEAN_MSG?.where === "host-drw") feedback += `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>`;
     if (EPH_CLEAN_ERR?.where === "host-drw") feedback += `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>`;
-  } else {
-    kv.push(...standaloneKv(h, meta, {extra: [["GPU 占用", gpuLines], ["CPU / 内存", resCpuMem]], showSelfOwner: true}));
+  } else if (isStandalone) {
+    kv.push(...standaloneKv(h, meta, {showSelfOwner: true}));
     if (isAdm) {
       const wb = standaloneWkBtn(h);
       if (wb) acts.push(wb);
@@ -534,32 +661,43 @@ function hostDrawer(id) {
       acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc("#/ext/edit/" + encodeURIComponent(h.id))}">${icon("gear")}编辑配置</button>`);
     }
     feedback += standaloneFeedback(h);
+  } else {
+    const errTxt = h.error ? ` <span class="sm" style="color:var(--bad)">· ${esc(h.error)}</span>`
+      : h.lan_off ? ` <span class="sm mut">· 不在内网，暂停采集</span>` : "";
+    kv.push(["运行状态", `${workerBadge(h)}${h.worker_up ? ` <span class="sm mut">· 运行 ${run.length} · 等待 ${wait.length}</span>` : ""}${errTxt}`]);
+    if (h.pool_id) {
+      kv.push(["所属算力池", `<a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="sm mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`]);
+    }
+    if (h.borrow) {
+      const srvLink = !h.borrow.swap && LIVE && srv ? ` · <a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">借用详情</a>` : "";
+      kv.push(["借用状态", `${esc(borrowText(h.borrow, now))}${srvLink}`]);
+    }
+    if (h.member_auto) {
+      kv.push(["归属", `<span class="badge b-ok">我的服务器</span> <span class="sm mut">本人名下自动接入调度</span>`]);
+    }
+    if (h.lease_end) {
+      kv.push(["租期", `<span ${tip(`${ts(h.lease_end)} 到期`)}>${leaseHtml(h.lease_end)}</span> <span class="sm mut">${ts(h.lease_end)} 到期</span>${renewChip(h) ? " " + renewChip(h) : ""}`]);
+    }
+    if (info.started) {
+      kv.push(["容器运行", `已运行 ${dur(now - info.started)} <span class="sm mut">（${ts(info.started)} 启动）</span>`]);
+    }
+    const wb = workerStartBtn(h);
+    if (wb) acts.push(wb);
+    if (WSTART_MSG?.host === h.id) feedback += `<div class="rn-state">${esc(WSTART_MSG.m)}</div>`;
+    if (WSTART_ERR?.host === h.id) feedback += `<div class="rn-err">${esc(WSTART_ERR.m)}</div>`;
   }
-  const jobLine = j => {
-    if (isOtherJob(j)) return `<div class="urow sm-row"><div class="u"><span class="dot" style="background:var(--faint)"></span><div class="t"><span class="mut">他人占用</span></div></div></div>`;
-    const pn = j.project ? projName(j.project) : "";
-    const durTxt = j.t0 ? ` · 已跑 ${dur(now - j.t0)}` : "";
-    return `<div class="urow sm-row"><div class="u"><span class="dot" style="background:var(--accent)"></span><div class="t">${pn}<b>${esc(j.name || j.id || "任务")}</b><span class="sm mut">${durTxt}</span></div></div></div>`;
-  };
-  const waitLine = w => {
-    if (isOtherJob(w)) return `<div class="urow sm-row"><div class="u"><span class="dot" style="background:var(--faint)"></span><div class="t"><span class="mut">他人排队</span></div></div></div>`;
-    const pn = w.project ? projName(w.project) : "";
-    return `<div class="urow sm-row"><div class="u"><span class="dot" style="background:var(--warn)"></span><div class="t">${pn}<b>${esc(w.name || w.job || "等待任务")}</b>${w.why ? `<div class="sm mut">${esc(w.why)}</div>` : ""}</div></div></div>`;
-  };
-  const tasksHtml = (run.length || wait.length)
-    ? `${run.length ? `<div class="sm mut" style="margin-bottom:4px">在跑（${run.length}）</div><div class="ulist">${run.map(jobLine).join("")}</div>` : ""}
-       ${wait.length ? `<div class="sm mut" style="margin:${run.length ? "8px" : "0"} 0 4px">等待（${wait.length}）</div><div class="ulist">${wait.map(waitLine).join("")}</div>` : ""}`
-    : `<div class="sm mut">当前没有在跑或等待中的任务。</div>`;
-  const av = isEph ? `<span class="fav">${icon("cloud")}</span>` : `<span class="fav"><span class="cdot" style="background:${hostDot(h)}"></span></span>`;
+  const av = isEph ? `<span class="fav">${icon("cloud")}<span class="cdot" style="background:${hostDot(h)}"></span></span>` : `<span class="fav">${icon("server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`;
   const mark = isEph ? ` ${ephemeralBadge(h)}` : ` ${workerBadge(h)}`;
   const sub = isEph
     ? `${esc(h.id)}${h.project ? ` · ${esc(h.project)}` : ""}`
-    : `${esc(h.id)} · ${h.transport === "agent" ? "出站 Agent" : "入站 SSH"}`;
+    : isStandalone
+    ? `${esc(h.id)} · ${h.transport === "agent" ? "出站 Agent" : "入站 SSH"}`
+    : `${esc(h.id)} · ${h.pool_id ? `算力池 ${esc(h.pool_label || h.pool_id)}` : h.borrow ? "借用主机" : h.member_auto ? "我的服务器" : "集群主机"}`;
   return dHead(av, esc(h.label || h.id), sub, "", mark)
     + `<div class="db">
-      <section class="card"><div class="row wrap" style="gap:6px;align-items:center">${acts.join("")}</div>${feedback}</section>
-      ${dSec("实时状态", kvHtml(kv))}
-      ${dSec("任务列表", tasksHtml)}
+      ${dSec("概况", kvHtml(kv) + `<div class="rn">${acts.join("")}</div>` + feedback)}
+      ${canSrv ? srvNowSec(srv) : hostNowSec(h)}
+      ${hostWorkSec(h, {srv: canSrv ? srv : null})}
     </div>`;
 }
 // 组内服务器页：指标与提醒条在上，下面分独立子页；当前子页写在地址里（#/fleet、#/fleet/standalone、#/fleet/colab、#/fleet/people、#/fleet/disk），刷新后不变
@@ -919,7 +1057,6 @@ function srvDrawer(id) {
   const holderVal = selfView ? esc(x.holder) : `<a href="${esc(ph)}" data-drw="${esc(ph)}">${esc(x.holder)}</a>`;
   const kv = [["使用人", `${holderVal}${nh > 1 ? ` <span class="mut">共占 ${nh} 台</span>` : ""}${x.job && x.job !== x.holder ? ` <span class="mut">· 作业 ${esc(x.job)}</span>` : ""}`],
     ["连接", `<code>${esc(cmd)}</code> <button class="lnk" data-copy="${esc(cmd)}">复制</button>`], ["资源池", esc(x.pool || "—")]];
-  if (LIVE && !x.off && (!SER[id] || (!SER[id].busy && Date.now() - SER[id].at > 120000))) setTimeout(() => loadSer(id));
   const e = selfView ? {} : fops().boot?.[id] || {}, wk = x.guard?.status === "worker";
   if (x.off) kv.push(["关机", `${ts(x.off.t)}（当时的使用人 ${esc(x.off.holder)}）`]);
   else {
@@ -937,48 +1074,8 @@ function srvDrawer(id) {
   const btns = LIVE && !selfView ? `<div class="rn">${srvBtns(x)}</div>${PERR[id] ? `<div class="rn-err">${esc(PERR[id])}</div>` : ""}${RERR[id] ? `<div class="rn-err">${esc(RERR[id])}</div>` : ""}` : "";
   s += dSec("概况", kvHtml(kv) + manNote + btns) + borrowSec(x) + workerSec(x);
   if (!x.off) {
-    const rows = (SER[id]?.rows || []).filter(r => r.t >= now - FRANGE * 3600), grp = "f:" + id, t0 = now - FRANGE * 3600, gap = (F.interval || 600) * 2.5;
-    SPKG[grp] = {t0, t1: now, at: t => { const r = nearest(rows, t); return r ? `${ts(r.t)} ${FSN[r.st] || ""}${r.sh ? "，可共享" : ""}` + (r.vt != null ? `\n显存 实际 ${mb2g(r.vr)} / ${mb2g(r.vt)} GiB（含保活 ${mb2g(r.v)}）` : "")
-      + (r.u != null ? `\n利用率 ${Math.round(r.u)}%（实际 ${Math.round(r.ur)}%）` : "") + (r.cr != null ? `\nCPU 实际 ${g1(r.cr)} / ${g1(r.cq)} 核` : "") + (r.mr != null ? `\n内存 实际 ${g1(r.mr)} / ${g1(r.ml)} GiB` : "") : ""; }};
-    const sp = (f, opt = {}) => rows.length > 1 ? spark(grp, t0, now, rows.map(r => [r.t, f(r)]), {gap, ...opt}) : `<span class="sm mut">${SER[id]?.err ? "曲线取不到" : "数据还不够"}</span>`;
-    const row = (l, bar, v, spk, lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
-    let r = "";
-    if (a.vram_total) {
-      const U = fUtil(x), kaB = a.state === "keepalive" ? a.util : 0;
-      r += row("利用率", fbar([[U.v, "var(--accent)", "实际"], [kaB, KA, "保活", "hatch"]], 100, "big"),
-        `${U.big}${U.sub ? `<span class="mut">${esc(U.sub)}</span>` : ""}`, sp(r => r.ur, {ref: F.share.util}), U.tip + "\n小曲线是每次探测的实际利用率");
-      r += row("显存", fbar([[a.vram_real, "var(--accent)", `实际 ${mb2g(a.vram_real)} GiB`], [a.vram_ka, KA, `保活 ${mb2g(a.vram_ka)} GiB`, "hatch"], [a.vram - a.vram_real - a.vram_ka, "var(--muted)", "其他（容器里找不到的进程）", "hatch"]], a.vram_total, "big"),
-        `${mb2g(a.vram_real)} / ${mb2g(a.vram_total)} GiB<span class="mut">含保活 ${mb2g(a.vram)}</span>`, sp(r => r.vt ? 100 * r.vr / r.vt : null, {ref: 100 * F.share.vram}),
-        (a.gpus || []).map(g => `GPU ${g.i}：${g.name}，${mb2g(g.used)} / ${mb2g(g.total)} GiB，利用率 ${fCardU(g, a.state).big}`).join("\n") + `\n曲线是实际显存；红虚线是可共享阈值`);
-    }
-    if (a.cpu_quota && a.cpu != null) r += row("CPU", fbar([[a.cpu_real, "var(--accent)", `实际 ${g1(a.cpu_real)} 核`], [a.cpu - a.cpu_real, KA, "保活", "hatch"]], a.cpu_quota, "big"),
-      `${g1(a.cpu_real)} / ${g1(a.cpu_quota)} 核`, sp(r => r.cq ? 100 * r.cr / r.cq : null, {ref: 100 * F.share.cpu}), `容器配额 ${g1(a.cpu_quota)} 核（nproc 显示的 ${a.nproc} 是宿主机的）`);
-    if (a.mem) r += row("内存", fbar([[a.mem_real, "var(--accent)", `实际 ${g1(a.mem_real)} GiB`], [a.mem.used - a.mem_real, KA, "保活", "hatch"]], a.mem.limit, "big"),
-      `${g1(a.mem_real)} / ${g1(a.mem.limit)} GiB`, sp(r => r.ml ? 100 * r.mr / r.ml : null, {ref: 100 * F.share.mem}),
-      "工作集 = 用量 − 不活跃页缓存" + (a.mem_ka == null ? "；含保活（worker 状态里没有保活进程树单独的量），CPU 也一样" : "，再减去保活进程树的 PSS"));
+    s += srvNowSec(x) + srvWorkSec(x, {allowKaMark: true});
     const L = x.lw, hm = x.mine && D.hosts.find(e => e.id === x.id);
-    if (L) r += row("本地盘", lwBar(L, hm?.status?.storage?.local), lwVal(L), heatTag(lwHeat(L)) || "续租会清空", LW_TIP);
-    s += dSec("现在", r ? `<div class="rs">${r}</div>` : `<div class="empty">${x.error ? esc(x.error) : "还没探到。"}</div>`, `<span class="sm mut">深色是实际用量（去掉保活），斜纹是保活；本地盘的斜纹是 labmon 之外写的</span><span class="sp"></span>
-      <span class="seg">${[[24, "24 小时"], [168, "7 天"]].map(([v, l]) => `<button data-frange="${v}" class="${v === FRANGE ? "on" : ""}">${l}</button>`).join("")}</span>`);
-    const ws = a.work || [];
-    const kaPop = w => {
-      if (!canOps() || w.kind !== "job" || !w.pid) return "";
-      const key = `${x.id}:${w.pid}`, open = popIs("kamark", key), kw = w.ka_word || w.label || "";
-      const btn = `<button class="btn mini-btn" data-fop="kamark" data-id="${esc(x.id)}" data-name="${w.pid}" aria-haspopup="dialog" aria-expanded="${open}" ${tip("把该负载的脚本加入保活匹配规则，以后命令行含该关键字的 GPU 进程都算保活")}>这是保活</button>`;
-      const body = !open ? "" : `<b>将「${esc(w.label)}」标记为保活？</b>
-        <div class="rn-note">将把匹配关键字 <code>${esc(kw)}</code> 写入保活规则，之后命令行含该关键字的 GPU 进程都将认作保活，并立即重新探测这台服务器。</div>
-        ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
-      const go = `<button class="btn pri" data-fop="kamarkgo" data-id="${esc(x.id)}" data-name="${w.pid}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "保存中…" : "确认标记"}</button>`;
-      return `<span class="sp"></span>` + popConfirm(btn, open, body, go);
-    };
-    s += dSec("在跑什么", (ws.length ? `<div class="dws">${ws.map(w => `<div class="dw"><div class="row"><span class="badge ${FSB[w.kind]}">${FSN[w.kind]}</span><b>${esc(w.label)}</b>${w.rule ? `<span class="sm mut" ${tip("命中规则 " + w.rule)}>规则</span>` : ""}
-        ${w.owner ? `<span class="sm mut" ${tip("按工作目录与命令行里的共享盘路径归人（与「共享盘」同一张归属表）；对不上就算这台的使用人")}>${esc(w.owner)} 的</span>` : ""}
-        ${kaPop(w)}</div>
-        ${(w.names || []).filter(n => n !== w.label).length ? nameSum(w.names.filter(n => n !== w.label)) : ""}
-        <div class="sm mut">显存 ${mb2g(w.mb)} GiB · ${w.n} 个 GPU 进程${w.etime != null ? ` · 已运行 ${dur(w.etime)}` : ""}</div>
-        ${w.cwd ? `<div class="sm"><code>${esc(w.cwd)}</code></div>` : ""}${(w.chain || []).length ? `<details><summary class="sm">父进程链</summary><pre>${esc(w.chain.join("\n"))}</pre></details>` : ""}</div>`).join("")}</div>`
-      : `<div class="empty">${a.work ? "GPU 上没有进程。" : x.error ? esc(x.error) : "还没探到。"}</div>`)
-      + (a.vscode || a.terms ? `<div class="sm mut" style="margin-top:6px">${[a.vscode ? "有 VS Code 远程连着" : "", a.terms ? `${a.terms} 个 ssh 终端` : ""].filter(Boolean).join("，")}（说明有人在用，但不算 GPU 负载）</div>` : ""));
     if (L?.ok) s += dSec("本地盘", lwBlock(L, {started: x.started, loc: hm?.status?.storage?.local, why: x.mine ? "worker 还没扫到：限速轮流扫，开机后头一轮要一会儿"
       : borrowOf(x) ? "借用中不扫：扫出来的混着我们的" : L.used < 0.0625 ? "开机以来几乎没写" : "下一次探测时扫"}),
       `<span class="sm mut">续租、关机、换人、换节点前要挪的</span>`);

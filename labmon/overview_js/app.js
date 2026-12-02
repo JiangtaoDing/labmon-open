@@ -135,7 +135,7 @@ function drawer(r) {
     el.classList.remove("on"); el.setAttribute("aria-hidden", "true"); document.documentElement.classList.remove("drw-on");
     setTimeout(() => { if (!DKEY) pane.innerHTML = ""; }, 320);
     const i = k.indexOf(":"), h = DH[k.slice(0, i)](k.slice(i + 1));
-    if (back) document.querySelector(`#view [data-drw="${CSS.escape(h)}"], #top [data-drw="${CSS.escape(h)}"]`)?.focus({preventScroll: true});    // 光标回到点开它的卡片（项目的「管理」在顶栏）
+    if (back) document.querySelector(`#view [data-drw="${CSS.escape(h)}"], #view [data-go="${CSS.escape(h)}"], #top [data-drw="${CSS.escape(h)}"]`)?.focus({preventScroll: true});    // 光标回到点开它的卡片（项目的「管理」在顶栏）
     return;
   }
   const key = `${d.k}:${d.id}`;

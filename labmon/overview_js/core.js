@@ -37,7 +37,13 @@ function parseDrw(h) {
   if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
   if (h === "#/colab") return {drw: {k: "colab", id: ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};
-  if ((d = h.match(/^#\/host-drw\/([^/]+)$/))) return {drw: {k: "host", id: dec(d[1])}, fallback: {kind: "fleet", tab: "standalone"}};
+  if ((d = h.match(/^#\/host-drw\/([^/]+)$/))) {
+    const id = dec(d[1]), host = typeof D !== "undefined" ? (D?.hosts || []).find(x => x.id === id) : null;
+    const fb = host?.standalone ? {kind: "fleet", tab: "standalone"}
+      : host?.pool_id ? {kind: "pool"}
+      : {kind: "home"};
+    return {drw: {k: "host", id}, fallback: fb};
+  }
   if ((d = h.match(/^#\/ext\/edit\/([^/]+)$/))) return {drw: {k: "ext", id: dec(d[1])}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/ext\/([^/]+)$/))) return {drw: {k: "ext", id: d[1] === "new" ? "" : dec(d[1])}, fallback: {kind: "home"}};
   if (h === "#/pool/new") return {drw: {k: "pool", id: ""}, fallback: {kind: "pool"}};
@@ -71,7 +77,7 @@ function route(h = location.hash, bg = BG) {
 // 换地址只走 nav。地址总写全（刷新、发链接照样打开），记不记历史看怎么来的，返回键回到“上一页”：
 //   同一页里换视图（选项卡、记录的筛选与搜索、抽屉）替换当前这条；
 //   侧栏、底栏、「更多」换栏目先退回第一层再换，历史里最多是「总览 → 这一栏」，点总览就退回总览那一条；
-//   正文里点进去（主机行、记录行、链接）记一条，返回时滚回离开时的位置。
+//   正文里点进去（项目行、记录行、页面间链接）记一条，返回时滚回离开时的位置；主机卡片统一就地打开右侧详情抽屉（同底页替换地址）。
 // history.state：d 是这条在第几层（打开看板的那条是 0），b 是第 0 层是不是总览，y 是离开时的滚动位置，bg 是抽屉叠加的底页地址
 let RKEY = "", RHASH = null, NAVTO = null;            // RHASH：正显示的地址；NAVTO：退回第一层后要换成的地址
 const rkey = r => pageHref(r);

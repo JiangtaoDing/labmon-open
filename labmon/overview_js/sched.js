@@ -391,7 +391,7 @@ function poolWaterBar(p, cardsByHost, admin) {
 }
 function poolRackCard(h, eh, cards, admin, now) {
   const canGo = !!eh;
-  const goAttr = canGo ? ` data-go="#/host/${encodeURIComponent(h.id)}" tabindex="0" role="button" aria-label="${esc(h.label || h.id)} 的主机详情"` : "";
+  const goAttr = canGo ? ` data-go="${esc(DH.host(h.id))}" tabindex="0" role="button" aria-label="${esc(h.label || h.id)} 的主机详情"` : "";
   const dotBg = eh ? hostDot(eh) : h.returned ? "var(--faint)" : h.online ? "var(--ok)" : "var(--bad)";
   const model = cards?.length ? poolGpuShort(cards[0].name) : "";
   const specTxt = h.gpus > 0 ? (model ? `${model} ×${h.gpus}` : `${h.gpus} 卡`) : "";
@@ -458,8 +458,8 @@ function poolCandBar(admin) {
     outFleet.length ? `未登记常驻的组内服务器 <b>${outFleet.length}</b> 台` : "",
   ].filter(Boolean).join(" · ");
   const hostChips = outHosts.map(h => {
-    const ng = h.status?.info?.gpus?.length;
-    return `<a class="pcand-chip" href="#/host/${encodeURIComponent(h.id)}"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || h.id)}</b>${ng != null ? `<span class="mut num">${ng}卡</span>` : ""}</a>`;
+    const ng = h.status?.info?.gpus?.length, dh = DH.host(h.id);
+    return `<a class="pcand-chip" href="${esc(dh)}" data-drw="${esc(dh)}"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || h.id)}</b>${ng != null ? `<span class="mut num">${ng}卡</span>` : ""}</a>`;
   }).join("");
   const fleetChips = outFleet.map(s => {
     const h = DH.srv(s.id);

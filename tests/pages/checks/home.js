@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {R, ok, t, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, ovCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
+  const {R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, ovCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
   let O = null;
 
   t("overview", "正常快照装得起来，打开就是总览", () => { O = ctx.O = ovCtx(OV, RR); has(el(O, "view").innerHTML, "运行 / 等待", "总览"); });
@@ -495,11 +495,11 @@ module.exports = function register(ctx) {
     clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
     const foldedHtml = el(C, "view").innerHTML;
     has(foldedHtml, "（已折叠）", "折叠后池头提示");
-    ok(!foldedHtml.includes('data-go="#/host/srv-p1"'), "折叠后 alpha 池主机行应隐藏");
-    has(foldedHtml, 'data-go="#/host/srv-b1"', "未折叠的 beta 池主机行仍在");
+    ok(!foldedHtml.includes('data-go="#/host-drw/srv-p1"'), "折叠后 alpha 池主机行应隐藏");
+    has(foldedHtml, 'data-go="#/host-drw/srv-b1"', "未折叠的 beta 池主机行仍在");
     // 再次点击展开
     clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
-    has(el(C, "view").innerHTML, 'data-go="#/host/srv-p1"', "再次点击应重新展开");
+    has(el(C, "view").innerHTML, 'data-go="#/host-drw/srv-p1"', "再次点击应重新展开");
 
     // 2. 总览任务时间线：> 12 行默认隐藏空闲卡（16 张空闲卡）+ 按算力池筛选
     const ctl1 = el(C, "tlctl").innerHTML, tl1 = el(C, "tlbox").innerHTML;
@@ -648,5 +648,104 @@ module.exports = function register(ctx) {
     OVE367.hosts.find(x => x.id === "srv-a").status.running[0].name = "job" + BAD;
     const OE367 = ovCtx(OVE367, RRE);
     clean(page(OE367, "#/host/srv-a"), "#367 evil job name in acct-mark");
+  });
+
+  ta("overview", "#474 总览与算力池主机卡片统一就地打开右侧详情抽屉及集群/算力池/借用机抽屉渲染", async () => {
+    const {ovSrc, OV, OVE, OVS, RRE, ADMIN_ME, accCtx} = ctx;
+    let hostMetaCalls = 0;
+    const fx = async url => {
+      if (String(url).includes("api/hosts")) { hostMetaCalls++; return {ok: true, status: 200, json: async () => ({hosts: []})}; }
+      return {ok: true, status: 200, json: async () => ({})};
+    };
+    const S = structuredClone(OV);
+    S.hosts[0].pool_id = "pool-a";
+    S.hosts[0].pool_label = "公共池 A";
+    S.hosts[0].pool_exclusive = true;
+    const C = mkCtx(ovSrc, S, {hash: "#/", filename: "overview.js", me: ADMIN_ME, fetch: fx});
+
+    // 1. 总览页主机卡片 .hc 使用 #/host-drw/<id>，侧栏主机仍指向 #/host/<id>
+    const homeHtml = el(C, "view").innerHTML;
+    clean(homeHtml, "#474 总览页");
+    has(homeHtml, 'data-go="#/host-drw/srv-a"', "总览主机卡片应指向就地抽屉 #/host-drw/srv-a");
+    has(el(C, "side").innerHTML, 'href="#/host/srv-a"', "侧边栏主机入口应保持直达完整主机页 #/host/srv-a");
+
+    // 2. 总览页打开算力池集群机抽屉：底页保持 #/，不请求独立主机 api/hosts，复用 srvNowSec（.rs + 24h/7d）与 .dws/.dw 卡片，不含 SCM 平台按钮
+    run(C, 'nav("#/host-drw/srv-a")');
+    await new Promise(r => setTimeout(r, 15));
+    ok(run(C, `route().kind === "home" && DKEY === "host:srv-a"`), "总览页打开主机抽屉应保持底页为 home");
+    ok(el(C, "drw").classList.contains("on"), "总览页点击主机卡应滑出右侧抽屉");
+    ok(hostMetaCalls === 0, `集群机/算力池机打开抽屉不应请求独立主机 api/hosts，实际 ${hostMetaCalls} 次`);
+    const drwA = el(C, "drwp").innerHTML;
+    clean(drwA, "#474 算力池集群机抽屉");
+    has(drwA, 'href="#/host/srv-a"', "抽屉应含打开完整主机页链接");
+    has(drwA, "打开完整主机页");
+    has(drwA, "公共池 A");
+    has(drwA, "独占 · 请经池入口提交");
+    has(drwA, 'class="rs"', "抽屉应复用 srvDrawer 的 .rs 资源条卡片");
+    has(drwA, "在跑什么");
+    has(drwA, 'class="dws"', "抽屉应复用 .dws / .dw 任务卡片样式");
+    has(drwA, 'data-frange="24"', "有 SCM 记录的主机抽屉应复用 24小时/7天 切换");
+    ok(!drwA.includes("防卡顿上限") && !drwA.includes("接入方式"), "集群机抽屉不应混入独立主机专属字段");
+    ok(!drwA.includes('data-fop="off"') && !drwA.includes('data-fop="kamark"'), "主机抽屉应省略 SCM 关机/标保活等专属平台操作");
+    run(C, "closeDrw()");
+    ok(C.location.hash === "#/", "从总览打开的主机抽屉关闭后应停留在 #/");
+
+    // 3. 借用机抽屉渲染借用状态，且不请求独立主机元数据
+    run(C, 'nav("#/host-drw/srv-b")');
+    await new Promise(r => setTimeout(r, 15));
+    ok(hostMetaCalls === 0, "借用机打开抽屉不应请求独立主机 api/hosts");
+    const drwB = el(C, "drwp").innerHTML;
+    clean(drwB, "#474 借用机抽屉");
+    has(drwB, "借用状态"); has(drwB, "借用主机"); has(drwB, 'href="#/host/srv-b"'); has(drwB, 'class="rs"');
+    run(C, "closeDrw()");
+
+    // 4. 普通用户看共有池机抽屉：不触发 SCM 曲线与他人详情，走脱敏任务卡片
+    const SU = structuredClone(S);
+    SU.fleet = null;
+    SU.hosts[0].status.running = [{id: "j-other", other: true, project: "", name: "", gpus: [0]}];
+    const CU = mkCtx(ovSrc, SU, {hash: "#/", filename: "overview.js", me: {...ADMIN_ME, admin: false, name: "alice", own: []}});
+    run(CU, 'nav("#/host-drw/srv-a")');
+    const drwU = el(CU, "drwp").innerHTML;
+    clean(drwU, "#474 普通用户池机抽屉");
+    has(drwU, 'class="rs"'); has(drwU, 'class="dw"'); has(drwU, "他人占用");
+    ok(!drwU.includes('data-frange="24"'), "无 SCM 记录的普通用户视角不应渲染 7 天曲线切换");
+    run(CU, "closeDrw()");
+
+    // 5. 算力池页打开主机抽屉：底页保持 #/pool，关闭回到 #/pool
+    page(C, "#/pool");
+    run(C, 'nav("#/host-drw/srv-a")');
+    ok(run(C, `route().kind === "pool" && DKEY === "host:srv-a"`), "算力池页打开主机抽屉应保持底页为 pool");
+    run(C, "closeDrw()");
+    ok(C.location.hash === "#/pool", "从算力池页打开的主机抽屉关闭后应停留在 #/pool");
+
+    // 6. 离线无采样主机：不误报「无 GPU（仅 CPU）」，展示错误原因
+    const CS = ovCtx(OVS, RR);
+    run(CS, 'nav("#/host-drw/srv-c")');
+    const drwOff = el(CS, "drwp").innerHTML;
+    clean(drwOff, "#474 离线主机抽屉");
+    has(drwOff, "ssh: connect");
+    ok(!drwOff.includes("无 GPU（仅 CPU）"), "离线无采样主机不应误报无 GPU");
+
+    // 7. 恶意快照下抽屉渲染安全无未转义标签
+    const CE = ovCtx(OVE, RRE);
+    run(CE, 'nav("#/host-drw/srv-a")');
+    clean(el(CE, "drwp").innerHTML, "#474 恶意快照主机抽屉");
+
+    // 8. 直接访问 #/host-drw/<id>（无 BG）按主机类型回退底页
+    const DPool = accCtx(S, ADMIN_ME, "#/host-drw/srv-a");
+    ok(run(DPool, `route().kind === "pool" && DKEY === "host:srv-a"`), "直达算力池机抽屉应回退到 pool 底页");
+    const DHome = accCtx(S, ADMIN_ME, "#/host-drw/srv-b");
+    ok(run(DHome, `route().kind === "home" && DKEY === "host:srv-b"`), "直达借用机/普通集群机抽屉应回退到 home 底页");
+
+    // 9. Codex P1 回归：首次打开在线 srvDrawer 时，仅由共用组件 srvNowSec 调度 1 次七天曲线加载（不重复安排）
+    const serSched = run(C, `(() => {
+      delete SER["srv-a"];
+      let n = 0;
+      const orig = setTimeout;
+      setTimeout = fn => { if (String(fn).includes("loadSer")) n++; return 0; };
+      try { nav("#/fleet/srv/srv-a"); } finally { setTimeout = orig; }
+      return n;
+    })()`);
+    ok(serSched === 1, `首次打开 srvDrawer 应仅安排 1 次 loadSer，实际 ${serSched} 次`);
   });
 };

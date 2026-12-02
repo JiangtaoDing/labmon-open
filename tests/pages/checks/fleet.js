@@ -856,7 +856,8 @@ module.exports = function register(ctx) {
     has(hAdmin, 'class="bar big pool-bar"', "池顶应复用 segBar 渲染全池 GPU 水位条");
     has(hAdmin, "pool-leg", "全池水位条下方应带紧凑图例");
     has(hAdmin, 'class="pracks"', "池内主机应渲染自适应机架卡网格");
-    has(hAdmin, 'data-go="#/host/srv-4g"', "机架卡应支持整卡点击跳主机页");
+    has(hAdmin, 'data-go="#/host-drw/srv-4g"', "机架卡应支持整卡点击就地打开主机抽屉");
+    has(hAdmin, 'class="pcand-chip" href="#/host-drw/srv-free-cand" data-drw="#/host-drw/srv-free-cand"', "池外常驻主机 chip 应打开就地主机抽屉");
     has(hAdmin, "A100 ×4", "机架卡头应展示 GPU 型号简写与卡数");
     has(hAdmin, "H100 ×8", "8 卡机架卡应展示 H100 ×8");
     has(hAdmin, "忙约 18 分钟", "全忙且有 until 的主机应明确展示整机预计忙至时长");
