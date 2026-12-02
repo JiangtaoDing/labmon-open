@@ -372,4 +372,132 @@ module.exports = function register(ctx) {
     await run(P, "poll()");
     ok(run(P, "SF.includes('events.json')") && run(P, "EVOK"), "快照没变时下一轮没补取事件：" + run(P, "JSON.stringify(SF)"));
   });
+
+  t("common", "etagFetch / etagClear / visPoll 只在 common.js 定义一次（#460）", () => {
+    for (const fn of ["etagFetch", "etagClear", "visPoll"]) once(fn);
+  });
+
+  ta("overview", "工作台 ETag/304 跳过解析与重绘、collectNow 清 ETag、visibilitychange 后台暂停与切回前台补拉（#460）", async () => {
+    const O = ovCtx(OV, RR);
+    run(O, `
+      CALLS = []; RENDERS = 0;
+      const _render0 = render;
+      render = how => { RENDERS++; return _render0(how); };
+      fetch = (u, o) => {
+        CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
+        if (CALLS.length === 1) {
+          return Promise.resolve({
+            ok: true, status: 200,
+            headers: {get: k => k.toLowerCase() === "etag" ? '"ov-v1"' : null},
+            json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 10}),
+          });
+        }
+        return Promise.resolve({
+          ok: false, status: 304,
+          headers: {get: k => k.toLowerCase() === "etag" ? '"ov-v1"' : null},
+          json: async () => { throw new Error("304 不应调用 json()"); },
+        });
+      };
+    `);
+    await run(O, "poll()");
+    ok(run(O, "RENDERS") === 1 && run(O, 'ETAGS["overview.json"]') === '"ov-v1"', "首次 200 应记录 ETag 并重画");
+    await run(O, "poll()");
+    ok(run(O, "RENDERS") === 1, "304 不应触发重绘：" + run(O, "RENDERS"));
+    ok(run(O, "CALLS[1][1]") === '"ov-v1"', "第二次轮询应带 If-None-Match：" + run(O, "JSON.stringify(CALLS)"));
+    // 离线后收到 304 应清除 OFFLINE 并重画一次
+    run(O, 'OFFLINE = "暂时连不上"');
+    await run(O, "poll()");
+    ok(run(O, "OFFLINE") === null && run(O, "RENDERS") === 2, "离线恢复收到 304 应清除离线状态并重画");
+    // visibilitychange 后台暂停与切回前台立即补拉（带当前 ETag）
+    run(O, `
+      IVS = new Map(); NID = 0; CLEARED = [];
+      setInterval = (fn, ms) => { const id = ++NID; IVS.set(id, {fn, ms}); return id; };
+      clearInterval = id => { CLEARED.push(id); IVS.delete(id); };
+      CALLS = [];
+      document.hidden = true;
+    `);
+    fire(O, "visibilitychange", O.document);
+    ok(run(O, "IVS.size") === 0, "切后台不应存在活跃轮询定时器");
+    run(O, "document.hidden = false");
+    fire(O, "visibilitychange", O.document);
+    await new Promise(r => setImmediate(r));
+    ok(run(O, "CALLS.length") === 1 && run(O, "CALLS[0][0]") === "overview.json" && run(O, "CALLS[0][1]") === '"ov-v1"',
+      "切回前台应立即带 If-None-Match 补拉一次：" + run(O, "JSON.stringify(CALLS)"));
+    ok(run(O, "IVS.size") === 1 && [...O.IVS.values()][0].ms === 15000, "切回前台应恢复 15s 定时器");
+    run(O, "document.hidden = true");
+    fire(O, "visibilitychange", O.document);
+    ok(run(O, "IVS.size") === 0 && run(O, "CLEARED.length") >= 1, "再次切后台应暂停轮询定时器");
+    // 手动立即采集成功后清除旧 ETag
+    run(O, `fetch = (u, o) => {
+      CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
+      return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => JSON.parse(JSON.stringify(D))});
+    }`);
+    await run(O, "collectNow()");
+    ok(!run(O, 'ETAGS["overview.json"]'), "collectNow 成功后应清除旧 ETag");
+    // 响应体读取/解析失败时不得提前写入 ETag（Codex P2）
+    run(O, `
+      ETAGS["overview.json"] = '"ov-old"';
+      fetch = () => Promise.resolve({
+        ok: true, status: 200,
+        headers: {get: k => k.toLowerCase() === "etag" ? '"ov-broken"' : null},
+        json: async () => { throw new TypeError("Load failed"); },
+      });
+    `);
+    await run(O, "poll()");
+    ok(run(O, 'ETAGS["overview.json"]') === '"ov-old"', "响应体读取失败不应写入新 ETag：" + run(O, 'ETAGS["overview.json"]'));
+    // 后台状态下在途请求断连失败时不得重新安排 pollNet 重试定时器（Codex P2）
+    run(O, `
+      RETRY_T = [];
+      setTimeout = (fn, ms) => { RETRY_T.push(ms); return 1; };
+      document.hidden = true;
+      fetch = () => Promise.reject(new TypeError("Load failed"));
+    `);
+    await run(O, "poll()");
+    ok(run(O, "RETRY_T.length") === 0, "隐藏页断连失败不应启动重试定时器：" + run(O, "JSON.stringify(RETRY_T)"));
+  });
+
+  ta("project", "项目页 ETag/304 跳过解析与重绘、visibilitychange 后台暂停与切回前台补拉（#460）", async () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    run(P, `
+      CALLS = []; REDRAWS = 0; EVOK = true; lastDraw = Date.now();
+      const _rd0 = redraw;
+      redraw = () => { REDRAWS++; return _rd0(); };
+      fetch = (u, o) => {
+        CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
+        if (CALLS.length === 1) {
+          return Promise.resolve({
+            ok: true, status: 200,
+            headers: {get: k => k.toLowerCase() === "etag" ? '"pg-v1"' : null},
+            json: async () => ({...JSON.parse(JSON.stringify(D)), generated: D.generated + 5}),
+          });
+        }
+        return Promise.resolve({
+          ok: false, status: 304,
+          headers: {get: k => k.toLowerCase() === "etag" ? '"pg-v1"' : null},
+          json: async () => { throw new Error("304 不应调用 json()"); },
+        });
+      };
+    `);
+    await run(P, "poll()");
+    ok(run(P, "REDRAWS") === 1 && run(P, 'ETAGS["snapshot.json"]') === '"pg-v1"', "项目页首次 200 应记录 ETag 并重画");
+    await run(P, "poll()");
+    ok(run(P, "REDRAWS") === 1 && run(P, 'CALLS.at(-1)[1]') === '"pg-v1"', "项目页 304 应带 If-None-Match 并跳过重画");
+    run(P, `
+      IVS = new Map(); NID = 0; CALLS = [];
+      setInterval = (fn, ms) => { const id = ++NID; IVS.set(id, {fn, ms}); return id; };
+      clearInterval = id => { IVS.delete(id); };
+      document.hidden = true;
+    `);
+    fire(P, "visibilitychange", P.document);
+    ok(run(P, "IVS.size") === 0, "项目页切后台应暂停轮询");
+    run(P, "document.hidden = false");
+    fire(P, "visibilitychange", P.document);
+    await new Promise(r => setImmediate(r));
+    ok(run(P, "CALLS.length") >= 1 && run(P, "CALLS[0][0]") === "snapshot.json" && run(P, "CALLS[0][1]") === '"pg-v1"',
+      "项目页切回前台应立即带 If-None-Match 补拉：" + run(P, "JSON.stringify(CALLS)"));
+    ok(run(P, "IVS.size") === 1, "项目页切回前台应恢复轮询");
+    run(P, "document.hidden = true");
+    fire(P, "visibilitychange", P.document);
+    ok(run(P, "IVS.size") === 0, "项目页再次切后台应暂停轮询");
+  });
 };

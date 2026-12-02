@@ -82,7 +82,7 @@ function createHarness(W, groupFilter = null) {
   }
   const drw = (C, hash) => { page(C, hash); return run(C, 'DKEY ? document.getElementById("drwp").innerHTML : ""'); };
 
-  const defs = (src, name) => src.split("\n").filter(l => new RegExp(`^(?:function ${name}\\b|const ${name} =)`).test(l));
+  const defs = (src, name) => src.split("\n").filter(l => new RegExp(`^(?:(?:async )?function ${name}\\b|const ${name} =)`).test(l));
   const once = name => {
     const a = defs(ovSrc, name), b = defs(pgSrc, name);
     ok(a.length === 1 && b.length === 1 && a[0] === b[0], `${name} 应只在 common.js 定义一次：ov=${a.length} pg=${b.length}`);

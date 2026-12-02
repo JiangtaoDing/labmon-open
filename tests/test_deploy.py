@@ -1081,6 +1081,37 @@ class SmokeTest(unittest.TestCase):
         self.assertIn("工作台 #/", fails)
         self.assertIn("项目页 " + self.ids[0], fails)
 
+    def test_external_assets_site_and_page_check(self):
+        """#460：smoke.js 与 deploy.page_check 兼容 HTTP 外链静态资源模式（assets/<name>）。"""
+        from labmon import collect as C
+        ov = json.loads((self.site / "overview.json").read_text())
+        rec = (self.site / "records.json").read_bytes()
+        assets = C.static_assets()
+        pages = {
+            "/": C.render_page("overview.html", ov, asset_prefix="assets/").encode(),
+            "/overview.json": json.dumps(ov, ensure_ascii=False).encode(),
+            "/records.json?cats": rec,
+        }
+        for pid in self.ids:
+            ps = json.loads((self.site / "p" / pid / "snapshot.json").read_text())
+            pages[f"/p/{pid}/"] = C.render_page("page.html", ps, title=ps.get("title"), asset_prefix="../../assets/").encode()
+            pages[f"/p/{pid}/snapshot.json"] = (self.site / "p" / pid / "snapshot.json").read_bytes()
+            pages[f"/p/{pid}/events.json"] = (self.site / "p" / pid / "events.json").read_bytes()
+        for name, (raw, _, _) in assets.items():
+            pages[f"/assets/{name}"] = raw
+        seen = []
+
+        def fake_http(method, path, **kw):
+            seen.append(path)
+            return (200, pages[path]) if path in pages else (404, b"")
+
+        with mock.patch.object(DP, "http", side_effect=fake_http):
+            ok, msg = DP.page_check(ov)
+        self.assertTrue(ok, msg)
+        self.assertTrue(any(p.startswith("/assets/common.") for p in seen), seen)
+        self.assertTrue(any(p.startswith("/assets/overview.") for p in seen), seen)
+        self.assertTrue(any(p.startswith("/assets/page.") for p in seen), seen)
+
 
 class AutoCleanBranchesTest(unittest.TestCase):
     """自动清理已合并/已失效分支与过期 worktree 纯函数及清理流程测试（Issue #246）。"""

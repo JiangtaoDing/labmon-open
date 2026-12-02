@@ -85,6 +85,8 @@
 """
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import math
 import os
@@ -142,6 +144,69 @@ from .state import file_sig, load_json, snapshot, state_dir
 OFFLINE = "本机不在内网：平台与各服务器都连不上，回到内网再操作"
 MIN_GAP = 10                   # 两次“立即采集”至少相隔这么多秒，更频繁的请求直接返回现有快照（页面改了配置后的那次除外）
 PUSH_AGAIN_S = 6 * 3600        # 推给项目主人的同一条告警，消失这么久以内又出现的不重推（#167）
+GZIP_MIN_BYTES = 1024          # 小于此字节数不做 gzip 压缩（#460）
+_COMPRESSIBLE_TYPES = {"application/json", "application/javascript", "image/svg+xml"}
+
+
+def _compressible(ctype: str) -> bool:
+    """只对文本、HTML、JS、CSS、JSON、SVG 启用 gzip，不对已压缩或二进制流重复压缩（#460）。"""
+    mt = (ctype or "").split(";", 1)[0].strip().lower()
+    return mt.startswith("text/") or mt in _COMPRESSIBLE_TYPES
+
+
+def _accepts_gzip(header: str | None) -> bool:
+    """解析请求头 Accept-Encoding 是否接受 gzip（尊重 q=0，#460）。"""
+    if not header:
+        return False
+    for part in header.split(","):
+        tok, *params = [x.strip().lower() for x in part.split(";")]
+        if tok != "gzip":
+            continue
+        q = 1.0
+        for p in params:
+            if p.startswith("q="):
+                try:
+                    q = float(p[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            return True
+    return False
+
+
+def _make_etag(body: bytes, *, encoded: str = "") -> str:
+    """按原始响应体生成强 ETag；gzip 编码附 -gzip 后缀区分表示，严格符合 RFC 9110（#460）。"""
+    digest = hashlib.sha256(body).hexdigest()[:16]
+    return f'"{digest}-{encoded}"' if encoded else f'"{digest}"'
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """RFC 9110 §13.1.2 弱比较：支持 *、多值逗号分隔、引号与 W/ 弱前缀（#460）。"""
+    if not if_none_match:
+        return False
+    raw = if_none_match.strip()
+    if raw == "*":
+        return True
+    target = etag[2:].strip() if etag.startswith("W/") else etag.strip()
+    for part in raw.split(","):
+        cand = part.strip()
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == target:
+            return True
+    return False
+
+
+def _add_vary(headers: dict[str, str], token: str) -> None:
+    """在不覆盖已有 Vary 头的前提下幂等追加 token（如 Accept-Encoding）。"""
+    for k in list(headers):
+        if k.lower() == "vary":
+            vals = [x.strip() for x in headers[k].split(",") if x.strip()]
+            if not any(v.lower() == token.lower() for v in vals):
+                vals.append(token)
+            headers[k] = ", ".join(vals)
+            return
+    headers["Vary"] = token
 
 
 _FAIL: dict[str, str] = {}
@@ -593,7 +658,17 @@ class Handler(BaseHTTPRequestHandler):
         if args and str(args[1])[:1] in "45":
             log(f"{self.entry} {self.client_address[0]} {fmt % args}" + (f"：{self.why}" if getattr(self, "why", None) else ""))
 
-    def _send(self, code: int, body: bytes | str, ctype: str = "text/html; charset=utf-8", extra: dict | None = None):
+    def _send(
+        self,
+        code: int,
+        body: bytes | str,
+        ctype: str = "text/html; charset=utf-8",
+        extra: dict | None = None,
+        *,
+        cache: str = "no-store",
+        etag: bool = False,
+        gz_body: bytes | None = None,
+    ):
         if isinstance(body, str):
             body = body.encode()
         self.why = None
@@ -602,16 +677,35 @@ class Handler(BaseHTTPRequestHandler):
                 self.why = json.loads(body).get("error")
             except (ValueError, AttributeError):
                 pass
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        extra_out = dict(extra or {})
+        existing = {k.lower() for k in extra_out}
+        can_gz = code == 200 and "content-encoding" not in existing and _compressible(ctype) and len(body) >= GZIP_MIN_BYTES
+        use_gz = can_gz and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        if can_gz or (etag and code == 200 and _compressible(ctype)):
+            _add_vary(extra_out, "Accept-Encoding")
+            existing.add("vary")
+        not_modified = False
+        if etag and code == 200:
+            tag = extra_out.get("ETag") or _make_etag(body, encoded="gzip" if use_gz else "")
+            extra_out["ETag"] = tag
+            existing.add("etag")
+            if self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), tag):
+                not_modified = True
+        if not_modified:
+            self.send_response(304)
+        else:
+            if use_gz:
+                body = gz_body if gz_body is not None else gzip.compress(body, compresslevel=5)
+                extra_out["Content-Encoding"] = "gzip"
+                existing.add("content-encoding")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "SAMEORIGIN")         # 工作台把项目页嵌在 iframe 里；别的网站不能嵌（点击劫持）
-        extra_out = dict(extra or {})
         if getattr(self, "_authed", False) and self.headers.get(CLIENT_HEADER):
-            existing = {k.lower() for k in extra_out}
             running = DP.RUNNING.get("commit")
             if running:
                 if COMMIT_HEADER.lower() not in existing:
@@ -624,11 +718,11 @@ class Handler(BaseHTTPRequestHandler):
         for c in self.cookies:
             self.send_header("Set-Cookie", c)
         self.end_headers()
-        if self.command != "HEAD":
+        if not not_modified and self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, code: int, obj):
-        return self._send(code, json.dumps(obj, ensure_ascii=False), "application/json")
+    def _json(self, code: int, obj, *, cache: str = "no-store", etag: bool = False):
+        return self._send(code, json.dumps(obj, ensure_ascii=False), "application/json", cache=cache, etag=etag)
 
     def _gate(self) -> bool:
         """看板服务接受哪些请求（#158）；不接受时回了错、返回 False，请求不进路由。所有请求：
@@ -689,7 +783,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             who = U.check(self.headers, r.scope, admin=r.admin)
         except U.Denied as x:
-            if x.code == 401 and m == "GET" and not path.endswith(".json") and not path.startswith("/api/"):
+            if x.code == 401 and m == "GET" and not path.endswith(".json") and not path.startswith(("/api/", "/assets/")):
                 self._redirect(login_url(path))
             else:
                 self._json(x.code, {"error": x.msg})
@@ -1057,9 +1151,9 @@ class Handler(BaseHTTPRequestHandler):
         return out
 
     def _page(self, html: str | bytes, who: U.Ident):
-        """发一个页面：把 ME 填进去（_me，与 /api/me 同一份；页面按它藏平台操作与写按钮）。"""
+        """发一个页面：把 ME 填进去（_me，与 /api/me 同一份；页面按它藏平台操作与写按钮），下发 private, no-cache + ETag（#460）。"""
         html = html.decode() if isinstance(html, bytes) else html
-        return self._send(200, C.fill(html, "ME", self._me(who)))
+        return self._send(200, C.fill(html, "ME", self._me(who)), cache="private, no-cache", etag=True)
 
     def _login_page(self):
         """登录页：已登录的直接回 next；还没有任何账号时页面上写怎么在本机建第一个管理员。"""
@@ -1087,6 +1181,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._login_page()
         if path == "/favicon.ico":                     # 页面自带图标；浏览器照样来要，回个空的，不进日志
             return self._send(204, b"", "image/x-icon")
+        if path.startswith("/assets/"):                # 带内容哈希的静态资源（#460）：只查内存白名单，绝不碰文件系统路径
+            name = path[len("/assets/"):]
+            asset = C.static_assets().get(name) if "/" not in name else None
+            if asset is None:
+                return self._send(404, "not found", "text/plain; charset=utf-8")
+            raw, gz, ctype = asset
+            return self._send(200, raw, ctype, cache="private, max-age=31536000, immutable", etag=True, gz_body=gz)
         if path == "/healthz":
             return self._json(200, health())
         if path == "/api/reports":
@@ -1208,18 +1309,13 @@ class Handler(BaseHTTPRequestHandler):
             log(f"备份由 {who.name} 取走：{name}，{len(data) // 1024} KiB")
             return self._send(200, data, "application/gzip", extra={"Content-Disposition": f'attachment; filename="{name}"'})
         if path in ("/", "/index.html"):
-            if who.role == "admin" and LS.primary():
-                f = state_dir() / "index.html"
-                snap = snapshot()
-                archived = PJ.archived_rows()
-                has_other_ma = any(is_other_member_auto(h, who) for h in (snap or {}).get("hosts") or [])
-                if snap and (has_other_ma or snap.get("archived", []) != archived or EP.colab_view(who.name) is not None):
-                    html = C.render_page("overview.html", U.view(who, {**snap, "archived": archived}))
-                else:
-                    html = f.read_bytes() if f.exists() else None
-            else:                                      # 磁盘上的 index.html 带全量数据：普通用户现渲染去掉组内部分的；备用时现渲染带上此刻的主备（#163）
-                snap = live_snapshot()
-                html = C.render_page("overview.html", U.view(who, snap)) if snap else None
+            snap = live_snapshot()
+            if snap:                                   # HTTP 服务模式按角色视图现渲染外链静态资源的轻量 HTML 壳（#460）
+                html = C.render_page("overview.html", U.view(who, snap), asset_prefix="assets/")
+            elif who.role == "admin" and LS.primary() and (f := state_dir() / "index.html").exists():
+                html = f.read_bytes()
+            else:
+                html = None
             if html is None:
                 return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
             return self._page(html, who)
@@ -1232,12 +1328,12 @@ class Handler(BaseHTTPRequestHandler):
             f = dict(host=q.get("host") or None, who=q.get("who") or None, q=q.get("q") or None, see=U.visible(who))
             rows = records(**f, cat=q.get("cat") or None, before=before, limit=n + 1)
             cats = Counter(cat_of(e.get("kind")) for e in records(**f)) if "cats" in q else None
-            return self._json(200, {"rows": rows[:n], "more": len(rows) > n, "cats": cats})
+            return self._json(200, {"rows": rows[:n], "more": len(rows) > n, "cats": cats}, cache="private, no-cache", etag=True)
         if path == "/overview.json":
             f = state_dir() / "snapshot.json"
             if not f.exists():
                 return self._send(503, "{}", "application/json")
-            return self._json(200, U.view(who, live_snapshot()))
+            return self._json(200, U.view(who, live_snapshot()), cache="private, no-cache", etag=True)
         if path == "/fleet/op.json":
             return self._json(200, FO.view())
         if path == "/fleet/pools.json":
@@ -1271,13 +1367,17 @@ class Handler(BaseHTTPRequestHandler):
         if not path.endswith("/") and rest == "":
             return self._redirect(path.rsplit("/", 1)[-1] + "/")        # /p/<id> → <id>/：相对地址，反代加了前缀也对（#165）
         if rest in ("", "index.html"):
-            f = proj.out / "index.html"
-            if not f.exists():
+            ps = proj.snapshot()
+            if ps is not None:                         # HTTP 服务模式现渲染外链静态资源的轻量 HTML 壳（#460）
+                html = C.render_page("page.html", ps, title=ps.get("title") or proj.cfg.get("title") or proj.id, asset_prefix="../../assets/")
+            elif (f := proj.out / "index.html").exists():
+                html = f.read_bytes()
+            else:
                 return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
-            return self._page(f.read_bytes(), who)
+            return self._page(html, who)
         if rest == "snapshot.json":
             f = proj.out / "snapshot.json"
-            return self._send(200, f.read_bytes(), "application/json") if f.exists() else self._send(503, "{}", "application/json")
+            return self._send(200, f.read_bytes(), "application/json", cache="private, no-cache", etag=True) if f.exists() else self._send(503, "{}", "application/json")
         if rest == "events.json":
             ev = proj_events(proj)
             if who.role != "admin":
@@ -1286,7 +1386,7 @@ class Handler(BaseHTTPRequestHandler):
                 ev["events"] = {h: [e for e in es if see(e)] for h, es in ev["events"].items()}
                 ev["occ"] = U.clean_occ(ev.get("occ"), acc.projects)
                 ev["colors"] = {k: v for k, v in (ev.get("colors") or {}).items() if k in acc.projects}
-            return self._json(200, ev)
+            return self._json(200, ev, cache="private, no-cache", etag=True)
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
     def _project_read(self, pid: str, what: str, who: U.Ident):
@@ -2552,6 +2652,7 @@ ROUTES = [
     _R("GET", r"/api/pools/options", "admin", admin=True, lan=True),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放
     _R("POST", r"/api/pools/(save|remove)", "admin", admin=True, lan=True),
     _R("POST", r"/api/fleet/(promote|demote)", "admin", admin=True, lan=True),  # 组内服务器一键登记/撤回常驻主机（#434），仅内网管理员
+    _R("GET", r"/assets/[A-Za-z0-9._-]+", "read"),                     # 带内容哈希的静态 JS/CSS 白名单资源（#460）：须登录，不匿名暴露
     _R("GET", r"/|/index\.html|/overview\.json|/records\.json", "read"),   # 普通用户只看到自己的（users.view、users.visible）
     _R("GET", r"/p/.*", "read", own="path"),                           # 项目页：普通用户只看自己的项目（#167）
     _R("GET", r"/fleet/(op|plan|pools)\.json", "read", admin=True),   # 平台操作进度、向导预览与资源池余量只给管理员

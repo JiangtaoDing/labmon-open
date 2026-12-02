@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -33,7 +34,7 @@ from . import users as U
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, user_hosts, with_queues
 from .fleet import worker_fresh
 from .health import link_step
-from .state import _lock as _state_lock, load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, file_sig, load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
 from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
@@ -1731,17 +1732,106 @@ def _recent_rate(ss: list, t: float) -> float | None:
 
 
 _JS_SLOT = re.compile(r"/\*__JS:([A-Za-z0-9_./-]+\.js)__\*/")
+_STYLE_RE = re.compile(r"<style>([\s\S]*?)</style>")
+_SCRIPT_RE = re.compile(r"<script>([\s\S]*?)</script>")
+_ASSET_PREFIX_SLOT = "__LABMON_ASSET_PREFIX__"
+_ASSET_CACHE: tuple[tuple, dict[str, tuple[bytes, bytes, str]], dict[str, str]] | None = None
+
+
+def _read_pkg_js(rel: str) -> str:
+    p = (HERE / rel).resolve()
+    if not p.is_relative_to(HERE) or not p.is_file():
+        raise FileNotFoundError(f"找不到内联脚本：{rel}")
+    return p.read_text(encoding="utf-8")
 
 
 def _inline_js(html: str) -> str:
     """把模板里的 /*__JS:<相对路径>__*/ 替换成包内对应脚本原文（单文件渲染，file:// 打开也可用）。"""
-    def _read(m: re.Match[str]) -> str:
-        rel = m.group(1)
-        p = (HERE / rel).resolve()
-        if not p.is_relative_to(HERE) or not p.is_file():
-            raise FileNotFoundError(f"找不到内联脚本：{rel}")
-        return p.read_text(encoding="utf-8")
-    return _JS_SLOT.sub(_read, html)
+    return _JS_SLOT.sub(lambda m: _read_pkg_js(m.group(1)), html)
+
+
+def _asset_sources() -> list[Path]:
+    return [HERE / "overview.html", HERE / "page.html", HERE / "common.js", *sorted((HERE / "overview_js").glob("*.js"))]
+
+
+def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[str, str]]:
+    """把 overview.html / page.html 的静态 CSS 与 JS 拆成带内容哈希的内存白名单资源（#460）。
+    返回 (assets, shells)：
+    - assets：{文件名: (原始字节, gzip 预压缩字节, Content-Type)}，供 serve.py 的 /assets/<name> 查表服务；
+    - shells：{模板名: 带 __LABMON_ASSET_PREFIX__ 占位的轻量 HTML 壳}，先换前缀再填 DATA，不触碰数据内容。"""
+    assets: dict[str, tuple[bytes, bytes, str]] = {}
+
+    def put(stem: str, ext: str, text: str, ctype: str) -> str:
+        raw = text.encode("utf-8")
+        h = hashlib.sha256(raw).hexdigest()[:12]
+        name = f"{stem}.{h}.{ext}"
+        if name not in assets:
+            gz = gzip.compress(raw, compresslevel=6)
+            assets[name] = (raw, gz, ctype)
+        return name
+
+    common_name = put("common", "js", _read_pkg_js("common.js"), "application/javascript; charset=utf-8")
+    shells: dict[str, str] = {}
+
+    # 1. overview.html：拆 <style> + common.js + overview_js/*.js
+    ov_raw = (HERE / "overview.html").read_text(encoding="utf-8")
+    sm = _STYLE_RE.search(ov_raw)
+    jm = _SCRIPT_RE.search(ov_raw)
+    if sm and jm:
+        ov_css = put("overview", "css", sm.group(1), "text/css; charset=utf-8")
+        slots = _JS_SLOT.findall(jm.group(1))
+        ov_parts = [_read_pkg_js(rel) for rel in slots if rel != "common.js"]
+        ov_js = put("overview", "js", "\n".join(ov_parts), "application/javascript; charset=utf-8")
+        head_js = _JS_SLOT.sub("", jm.group(1)).strip()
+        ov_shell = _STYLE_RE.sub(lambda _: f'<link rel="stylesheet" href="{_ASSET_PREFIX_SLOT}{ov_css}">', ov_raw, count=1)
+        ov_shell = _SCRIPT_RE.sub(
+            lambda _: (f"<script>\n{head_js}\n</script>\n"
+                       f'<script src="{_ASSET_PREFIX_SLOT}{common_name}"></script>\n'
+                       f'<script src="{_ASSET_PREFIX_SLOT}{ov_js}"></script>'),
+            ov_shell,
+            count=1,
+        )
+        shells["overview.html"] = ov_shell
+
+    # 2. page.html：拆 <style> + common.js + 模板内联脚本主体
+    pg_raw = (HERE / "page.html").read_text(encoding="utf-8")
+    sm = _STYLE_RE.search(pg_raw)
+    jm = _SCRIPT_RE.search(pg_raw)
+    if sm and jm and "/*__JS:common.js__*/" in jm.group(1):
+        pg_css = put("page", "css", sm.group(1), "text/css; charset=utf-8")
+        before, after = jm.group(1).split("/*__JS:common.js__*/", 1)
+        pg_js = put("page", "js", after.lstrip("\n"), "application/javascript; charset=utf-8")
+        pg_shell = _STYLE_RE.sub(lambda _: f'<link rel="stylesheet" href="{_ASSET_PREFIX_SLOT}{pg_css}">', pg_raw, count=1)
+        pg_shell = _SCRIPT_RE.sub(
+            lambda _: (f"<script>\n{before.strip()}\n</script>\n"
+                       f'<script src="{_ASSET_PREFIX_SLOT}{common_name}"></script>\n'
+                       f'<script src="{_ASSET_PREFIX_SLOT}{pg_js}"></script>'),
+            pg_shell,
+            count=1,
+        )
+        shells["page.html"] = pg_shell
+
+    return assets, shells
+
+
+def static_assets() -> dict[str, tuple[bytes, bytes, str]]:
+    """返回 HTTP 静态资源内存白名单 {name: (raw, gz, content_type)}；按源文件 file_sig 自动缓存与刷新（#460）。"""
+    global _ASSET_CACHE
+    sig = tuple(file_sig(p) for p in _asset_sources())
+    if _ASSET_CACHE is None or _ASSET_CACHE[0] != sig:
+        assets, shells = _build_static_assets()
+        _ASSET_CACHE = (sig, assets, shells)
+    return _ASSET_CACHE[1]
+
+
+def _page_shell(tpl: str, asset_prefix: str | None) -> str:
+    if asset_prefix is not None and tpl in ("overview.html", "page.html"):
+        static_assets()
+        assert _ASSET_CACHE is not None
+        shell = _ASSET_CACHE[2].get(tpl)
+        if shell is not None:
+            return shell.replace(_ASSET_PREFIX_SLOT, asset_prefix)
+    return _inline_js((HERE / tpl).read_text(encoding="utf-8"))
 
 
 def fill(html: str, slot: str, data) -> str:
@@ -1750,10 +1840,11 @@ def fill(html: str, slot: str, data) -> str:
     return html.replace(f"/*__{slot}__*/null", json.dumps(data, ensure_ascii=False).replace("<", "\\u003c"), 1)
 
 
-def render_page(tpl: str, data: dict, title: str | None = None) -> str:
-    """把模板（page.html / overview.html / login.html）渲染成数据内联的静态页：先内联脚本（common.js 与 overview_js/*.js），再填数据。
-    看板服务给普通用户现渲染去掉组内数据的工作台（users.view）也经它。"""
-    html = fill(_inline_js((HERE / tpl).read_text(encoding="utf-8")), "DATA", data)
+def render_page(tpl: str, data: dict, title: str | None = None, asset_prefix: str | None = None) -> str:
+    """把模板（page.html / overview.html / login.html）渲染成静态页：
+    - asset_prefix 为 None（默认，file:// 离线导出与预览）：单文件内联所有脚本与样式；
+    - asset_prefix 非空（HTTP 服务模式，如 'assets/' 或 '../../assets/'，#460）：拆出带内容哈希的静态 JS/CSS，仅内联 DATA 与 ME。"""
+    html = fill(_page_shell(tpl, asset_prefix), "DATA", data)
     if title:
         html = html.replace("<title>labmon</title>", f"<title>{_esc(title)}</title>", 1)
     return html

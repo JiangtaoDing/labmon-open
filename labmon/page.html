@@ -1607,21 +1607,27 @@ let lastDraw = Date.now();
 // 不自动重试：打开页面时首次渲染等着它，连不上就先用页面里的快照画；没取到（EVOK 为假）由下一轮定时取数补（#177）
 let EVOK = false;
 async function loadEvents() {
-  try { const r = await api("events.json", {cache: "no-store"}); if (r.ok) { EV = await r.json(); EVOK = true; } else EVOK = false; } catch (e) { EVOK = false; /* 取不到就不标空档原因 */ }
+  try {
+    const res = await etagFetch("events.json");
+    if (!res.notModified) EV = res.body;
+    EVOK = true;
+  } catch (e) { EVOK = false; /* 取不到就不标空档原因 */ }
 }
 async function poll() {
   const was = OFFLINE, gen = NOW;
+  let unchanged = false;
   try {
-    const r = await api("snapshot.json", {cache: "no-store"});
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    setData(await r.json()); OFFLINE = pollNet(null);
+    const res = await etagFetch("snapshot.json");
+    OFFLINE = pollNet(null);
+    if (res.notModified) unchanged = true;
+    else setData(res.body);
   } catch (e) { OFFLINE = pollNet(e, poll); }
   const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
-  if (NOW !== gen || evMiss) await loadEvents();
+  if ((!unchanged && NOW !== gen) || evMiss) await loadEvents();
   if (NOW !== gen || OFFLINE !== was) tellTop();
   if (TL.d) return;                                 // 正在拖时间线：等松手后的下一轮再重画
   // 有新数据（含补到的事件）、连通状态变了、上一次被挡住没画（选区放久了也照画，见 editing），或过了一分钟（刷新“几分钟未更新”的提示）才重画
-  if (NOW !== gen || (evMiss && EVOK) || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000) redraw();
+  if ((!unchanged && NOW !== gen) || (evMiss && EVOK) || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000) redraw();
 }
 async function collectNow() {
   BUSY = true; rerender(); tellTop();
@@ -1629,7 +1635,7 @@ async function collectNow() {
     const r = await postJSON("collect", {}, {retry: true, onWait: () => { OFFLINE = netText("poll"); rerender(); tellTop(); }});     // 做两遍也没事：连不上自动重试
     if (!r.ok) throw new Error("HTTP " + r.status);
     const j = await r.json();
-    setData(j); OFFLINE = null;
+    setData(j); OFFLINE = null; etagClear("snapshot.json"); etagClear("events.json");
     await loadEvents();
   } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
   BUSY = false; rerender(); lastDraw = Date.now(); tellTop();
@@ -1638,7 +1644,7 @@ async function collectNow() {
 function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
 function tellTop() { if (EMBED) try { parent.frameChanged?.(); } catch (e) {} }
 function first() { render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
-if (LIVE) { setInterval(poll, 15000); loadEvents().then(first); }      // 共享盘余量在 events.json 里：取到再画，磁盘余量才不会先显示别的盘再跳
+if (LIVE) { visPoll(poll, 15000); loadEvents().then(first); }      // 共享盘余量在 events.json 里：取到再画，磁盘余量才不会先显示别的盘再跳
 else { first(); setTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }
 </script>
 </body>

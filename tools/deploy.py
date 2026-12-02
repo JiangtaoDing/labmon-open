@@ -30,6 +30,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -378,20 +379,35 @@ def host_check(snap: dict, started: dict) -> tuple[bool, str]:
     return good, "；".join(parts) or "没有主机"
 
 
+_ASSET_REF_RE = re.compile(r'''(?:src|href)="((?:\.\./)*assets/[A-Za-z0-9._-]+)"''')
+
+
 def page_check(snap: dict) -> tuple[bool | None, str]:
-    """把看板上的工作台与各项目页下载到临时目录（布局同看板服务），交给 smoke.js 渲染。"""
+    """把看板上的工作台与各项目页（及其外链的带哈希静态资源，#460）下载到临时目录（布局同看板服务），交给 smoke.js 渲染。"""
     with tempfile.TemporaryDirectory(prefix="labmon-deploy-") as tmp:
         site = Path(tmp)
         want = {"index.html": "/", "overview.json": "/overview.json", "records.json": "/records.json?cats"}
         for p in snap.get("projects") or []:
             for f, u in (("index.html", ""), ("snapshot.json", "snapshot.json"), ("events.json", "events.json")):
                 want[f"p/{p['id']}/{f}"] = f"/p/{p['id']}/{u}"
+        assets: set[str] = set()
         for f, u in want.items():
             code, body = http("GET", u)
             if code != 200:
                 return False, f"取不到 {u}（{code or '连不上'}）"
             (site / f).parent.mkdir(parents=True, exist_ok=True)
             (site / f).write_bytes(body)
+            if f.endswith(".html"):
+                for ref in _ASSET_REF_RE.findall(body.decode("utf-8", "ignore")):
+                    assets.add(ref.rsplit("/", 1)[-1])
+        for name in sorted(assets):
+            u = f"/assets/{name}"
+            code, body = http("GET", u)
+            if code != 200:
+                return False, f"取不到 {u}（{code or '连不上'}）"
+            dst = site / "assets" / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(body)
         res = smoke(site)
     if res is None:
         return None, "没有 node，跳过"

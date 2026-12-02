@@ -18,10 +18,22 @@ function t(w, fn) {
     R.push(l ? {w, ok: false, d: "文字里有 " + JSON.stringify(l)} : {w, ok: true});
   } catch (e) { R.push({w, ok: false, d: String(e && e.stack || e).split("\n").slice(0, 3).join(" | ").slice(0, 400)}); }
 }
-function script(f) {               // 渲染好的页面只有一个 <script>
-  const m = [...rd(f).matchAll(/<script>([\s\S]*?)<\/script>/g)];
-  if (m.length !== 1) throw new Error(`${f} 有 ${m.length} 个 <script>，应是 1 个`);
-  return m[0][1];
+function script(f) {               // 兼容离线单文件内联（1 个 <script>）与 HTTP 外链静态资源（<script> + <script src="...assets/...">，#460）
+  const html = rd(f), dir = path.dirname(path.resolve(W, f)), root = path.resolve(W);
+  const parts = [];
+  for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
+    const sm = /\bsrc="([^"]+)"/.exec(m[1] || "");
+    if (sm) {
+      const p = path.resolve(dir, sm[1]);
+      if (p !== root && !p.startsWith(root + path.sep)) throw new Error(`${f} 的外链脚本越界：${sm[1]}`);
+      if (!fs.existsSync(p)) throw new Error(`${f} 缺少外链脚本：${sm[1]}`);
+      parts.push(fs.readFileSync(p, "utf8"));
+    } else {
+      parts.push(m[2]);
+    }
+  }
+  if (!parts.length) throw new Error(`${f} 有 0 个 <script>，至少应有 1 个`);
+  return parts.join("\n");
 }
 
 const D = J("overview.json", null);

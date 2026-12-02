@@ -107,6 +107,28 @@ class PagesTest(unittest.TestCase):
             self.assertNotRegex(h, r"<script\b[^>]*\bsrc=", name)
         self.assertTrue("<title>题&lt;i id=x&gt;" in self.html["page"], "项目页标题没转义")   # 工作台的 <title> 是固定的，write_page 只换项目页的
 
+    def test_external_assets_render_and_offline_inline_unchanged(self):
+        """#460：HTTP 模式按相对前缀拆出带哈希静态 JS/CSS 且数据里的占位符不被误替换；file:// 默认模式保持单文件内联。"""
+        assets = C.static_assets()
+        common_js = next(k for k in assets if k.startswith("common.") and k.endswith(".js"))
+        ov_js = next(k for k in assets if k.startswith("overview.") and k.endswith(".js"))
+        ov_css = next(k for k in assets if k.startswith("overview.") and k.endswith(".css"))
+        pg_js = next(k for k in assets if k.startswith("page.") and k.endswith(".js"))
+        pg_css = next(k for k in assets if k.startswith("page.") and k.endswith(".css"))
+        sentinel = "__LABMON_ASSET_PREFIX__keep"
+        ov_ext = C.render_page("overview.html", {**S.overview(), "sentinel": sentinel}, asset_prefix="assets/")
+        pg_ext = C.render_page("page.html", {**S.project(), "sentinel": sentinel}, title="项目页", asset_prefix="../../assets/")
+        self.assertIn(f'href="assets/{ov_css}"', ov_ext)
+        self.assertIn(f'src="assets/{common_js}"', ov_ext)
+        self.assertIn(f'src="assets/{ov_js}"', ov_ext)
+        self.assertIn(sentinel, ov_ext)
+        self.assertIn(f'href="../../assets/{pg_css}"', pg_ext)
+        self.assertIn(f'src="../../assets/{common_js}"', pg_ext)
+        self.assertIn(f'src="../../assets/{pg_js}"', pg_ext)
+        self.assertIn(sentinel, pg_ext)
+        self.assertLess(len(ov_ext), len(self.html["overview"]) // 3)
+        self.assertLess(len(pg_ext), len(self.html["page"]) // 2)
+
     def test_overview_js_split_and_inlining(self):
         """#168 第 3 步：overview_js/*.js 全部内联进 overview.html、可单独通过语法检查，且数据里的占位符不被二次展开。"""
         pkg = Path(ROOT, "labmon")

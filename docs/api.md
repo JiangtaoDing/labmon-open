@@ -96,6 +96,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | 路由 | 要什么 |
 |---|---|
 | `GET /login`、`GET /healthz`、`POST /api/login`、`/api/setup`、`/api/logout` | 不要登录 |
+| `GET /assets/<name>`（带内容哈希的静态 JS/CSS 白名单资源，#460） | `read`（须登录，未登录回 401，不匿名暴露；仅查内存白名单，绝不访问任意文件系统路径） |
 | `GET /`、`/overview.json`、`/records.json`、`/p/…`、`/api/me`、`/api/disk`、`/api/project/<id>/config` | `read`（`/api/disk` 返回总盘概况与本人共享盘目录，#211） |
 | `GET /fleet/<id>.json`（单台服务器 7 天曲线，#211） | `read`；管理员全部可读，普通用户仅本人持有的服务器可读（`own="fleet_srv"`，核 `users.need_holder`；他人或不存在统一 403） |
 | `GET /fleet/(op\|plan\|pools).json`、`GET /fleet/person/….json` 与其余 `GET /fleet/…` | `read`，只给管理员 |
@@ -131,6 +132,13 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 备用的看板服务（[服务租约](deploy.md#主与备用服务租约)）上，除登录、账号（`/api/login|setup|logout|password|tokens/add|revoke`、`/api/users/…`）与部署（`POST /api/admin/deploy`）外的写请求一律回 409，原因写主是谁、何时能接管，带 `"standby": true`（命令行据此接着试 `client.toml` 里的下一个地址，`serve.standby_ok`）；GET 照答（命令行读的 `GET /api/hosts`、`GET /api/disk`、`GET /api/project/<id>/config`、`GET /api/project/<id>/(status|disk|records)`、`GET /api/client/wheel` 除外：同样回 409 `standby`，备用上的登记是旧的，`serve.CLI_READS`），`/` 与 `/overview.json` 的 `server` 换成此刻的主备。
 
 不过时：没登录或凭据失效 401（页面拿到它就回登录页），没权限 403（改口令时原口令不对也是 403：会话还有效），锁着 429，回 `{"error": "一句人话"}`。
+
+## 缓存、ETag/304 与 gzip 压缩（#460）
+
+- **静态资源（`GET /assets/<name>`）**：HTTP 模式下工作台（相对前缀 `assets/`）与项目页（相对前缀 `../../assets/`）外链带内容哈希的 `common.<hash>.js`、`overview.<hash>.js/.css`、`page.<hash>.js/.css`（兼容反代子路径前缀；`file://` 离线导出仍为单文件内联）。响应头下发 `Cache-Control: private, max-age=31536000, immutable` + 强 `ETag` + `Vary: Accept-Encoding`；需登录（`read` 权限，未登录回 401），仅查内存白名单防路径遍历。
+- **快照与已登录页面（`/`、`/p/<id>/`、`/overview.json`、`/p/<id>/snapshot.json`、`/p/<id>/events.json`、`/records.json`）**：下发 `Cache-Control: private, no-cache` + 强 `ETag`（gzip 压缩版带 `-gzip` 后缀区分表示，严格符合 RFC 9110）+ `Vary: Accept-Encoding`；请求带匹配 `If-None-Match`（支持 `*`、多值逗号分隔与 `W/` 弱比较）时返回 `304 Not Modified`（0 字节响应体，保留安全头与会话续期 `Set-Cookie`）。前端轮询带 `If-None-Match` 收到 `304` 直接跳过 `JSON.parse` 与重绘，切后台时经 `visibilitychange` 暂停 15 秒轮询，切回前台立即补拉并恢复。
+- **原生 `gzip` 压缩**：`serve.Handler._send` 对 `Accept-Encoding` 支持 `gzip`（尊重 `q=0`）、状态码 200、原始体 `>= 1024` 字节且 `Content-Type` 为文本/HTML/JS/CSS/JSON/SVG 的响应自动压缩并附 `Content-Encoding: gzip` + `Vary: Accept-Encoding`；不对 `application/gzip` 等二进制流重复压缩。
+- **敏感接口严格不缓存**：`/login`、`/api/login|setup|logout|password|tokens/add|users/*`、`/api/me`、`/api/admin/backup` 等敏感与写接口及非 200 响应一律保持 `Cache-Control: no-store`。
 
 ## 普通用户看到的
 

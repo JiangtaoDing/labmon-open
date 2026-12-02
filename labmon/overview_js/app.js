@@ -488,29 +488,38 @@ async function poll() {
   if (TL.d) return;                                       // 正拖着时间线：这次不刷新
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
   const myColab = JSON.stringify(D.my_colab ?? null);
+  let unchanged = false;
   try {
-    const r = await api("overview.json", {cache: "no-store"});
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    D = await r.json(); OFFLINE = pollNet(null);
-    const a = D.access;                                 // 普通用户的授权与概览由同一次请求取得
-    if (ME && (ME.admin ? !!a : !a)) return location.reload();   // 角色变了，重新载入完整的身份与入口（以 D.access 严格区分管理员与普通用户快照）
-    if (ME && a) {
-      const pools = a.pools || [];
-      if (JSON.stringify(ME.own) !== JSON.stringify(a.own) || JSON.stringify(ME.hosts) !== JSON.stringify(a.hosts)
-          || JSON.stringify(ME.pools || []) !== JSON.stringify(pools)) {
-        ME = {...ME, own: a.own, hosts: a.hosts, pools, pool_member: pools.length > 0};
-        if (ACC.me) ACC.me = {...ACC.me, own: a.own, hosts: a.hosts, pools, pool_member: pools.length > 0};
-        for (const f of [...document.getElementById("frames").children]) {
-          if (f.dataset.p && !a.own.includes(f.dataset.p)) f.remove();
+    const res = await etagFetch("overview.json");
+    OFFLINE = pollNet(null);
+    if (res.notModified) {
+      unchanged = true;
+    } else {
+      D = res.body;
+      const a = D.access;                                 // 普通用户的授权与概览由同一次请求取得
+      if (ME && (ME.admin ? !!a : !a)) return location.reload();   // 角色变了，重新载入完整的身份与入口（以 D.access 严格区分管理员与普通用户快照）
+      if (ME && a) {
+        const pools = a.pools || [];
+        if (JSON.stringify(ME.own) !== JSON.stringify(a.own) || JSON.stringify(ME.hosts) !== JSON.stringify(a.hosts)
+            || JSON.stringify(ME.pools || []) !== JSON.stringify(pools)) {
+          ME = {...ME, own: a.own, hosts: a.hosts, pools, pool_member: pools.length > 0};
+          if (ACC.me) ACC.me = {...ACC.me, own: a.own, hosts: a.hosts, pools, pool_member: pools.length > 0};
+          for (const f of [...document.getElementById("frames").children]) {
+            if (f.dataset.p && !a.own.includes(f.dataset.p)) f.remove();
+          }
+          const cur = route();
+          if (cur.kind === "p" && !a.own.includes(cur.id)) return nav("#/");
         }
-        const cur = route();
-        if (cur.kind === "p" && !a.own.includes(cur.id)) return nav("#/");
       }
+      syncColabFromSnap();
+      if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
     }
-    syncColabFromSnap();
-    if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
   } catch (e) { OFFLINE = pollNet(e, poll); }
   mePushRefreshIfDue();
+  if (unchanged) {
+    if (OFFLINE !== was || PENDING) render(false);
+    return;
+  }
   if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
@@ -525,7 +534,7 @@ async function collectNow(fresh = false) {
     const wait = () => { OFFLINE = netText("poll"); render(false); };           // 立即采集做两遍也没事：连不上自动重试，等的时候顶栏说一句
     const [r] = await Promise.all([postJSON(fresh ? "collect?fresh=1" : "collect", {}, {retry: true, onWait: wait}), frameWin()?.collectNow?.()]);
     if (!r.ok) throw new Error("HTTP " + r.status);
-    D = await r.json(); OFFLINE = null;
+    D = await r.json(); OFFLINE = null; etagClear("overview.json");
     syncColabFromSnap();
   } catch (e) { OFFLINE = "立即采集失败：" + (e.message || e); }
   BUSY = false; render(false);
@@ -534,7 +543,7 @@ if (history.state?.bg) BG = parsePage(history.state.bg);
 RHASH = location.hash; render(true);
 if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
-if (LIVE) setInterval(poll, 15000);
+if (LIVE) visPoll(poll, 15000);
 else setTimeout(() => location.reload(), 60000);
 let rzT; window.addEventListener("resize", () => { clearTimeout(rzT); rzT = setTimeout(drawTimeline, 150); });
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）

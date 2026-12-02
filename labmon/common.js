@@ -169,8 +169,39 @@ function pollNet(e, again) {
   clearTimeout(NETT);
   if (!e) { NETN = 0; return null; }
   if (!e.down) return "看板服务出错（" + (e.message || e) + "）";
-  NETT = setTimeout(again, NET_WAIT[Math.min(NETN++, NET_WAIT.length - 1)] * 1000);
+  if (!document.hidden) {
+    NETT = setTimeout(() => { if (!document.hidden) again(); }, NET_WAIT[Math.min(NETN++, NET_WAIT.length - 1)] * 1000);
+  }
   return netText("poll");
+}
+// 条件轮询（ETag / 304，#460）：请求带 If-None-Match 让浏览器透传 304，未变化时跳过 JSON.parse 与重绘；手动立即采集后调 etagClear 清除旧标记
+const ETAGS = {};
+async function etagFetch(url, key = url, how) {
+  const headers = ETAGS[key] ? {"If-None-Match": ETAGS[key]} : undefined;
+  const r = await api(url, headers ? {cache: "no-cache", headers} : {cache: "no-cache"}, how);
+  if (r.status === 304) return {notModified: true, ok: true, status: 304, r};
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const body = await r.json();
+  const tag = r.headers?.get?.("etag");
+  if (tag) ETAGS[key] = tag;
+  else delete ETAGS[key];
+  return {notModified: false, ok: true, status: r.status, body, r};
+}
+function etagClear(key) {
+  if (key == null) { for (const k of Object.keys(ETAGS)) delete ETAGS[k]; }
+  else delete ETAGS[key];
+}
+// 后台标签页暂停定时轮询，切回前台立即补拉并恢复（#460，工作台与项目页共用）；不干扰在途平台操作轮询与手动立即采集
+function visPoll(fn, ms) {
+  let tid = 0;
+  const stop = () => { if (tid) { clearInterval(tid); tid = 0; } clearTimeout(NETT); };
+  const start = () => { if (!tid && !document.hidden) tid = setInterval(() => { if (!document.hidden) fn(); }, ms); };
+  start();
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stop();
+    else { fn(); start(); }
+  });
+  return {stop, start};
 }
 // 顶栏上连不上、出错的那句（两页同一个样式）；tail 接在后面
 const offBadge = (off, tail = "") => off ? `<span class="sm" style="color:var(--bad);font-weight:600">${esc(off)}${tail}</span>` : "";

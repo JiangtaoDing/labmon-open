@@ -3590,3 +3590,184 @@ class ResetHistApiTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm, mock.patch("sys.stderr", io.StringIO()):
                     CLI.main(["worker", "reset-hist", "h1", "--project", "p_alice"])
                 self.assertEqual(cm.exception.code, 2)
+
+
+class CacheGzipEtagTest(unittest.TestCase):
+    """#460：静态资源独立哈希缓存、快照/HTML ETag+304、原生 gzip 压缩与敏感路由 no-store 回归测试。"""
+
+    def _req(self, base: str, path: str, *, method: str = "GET", tok: str | None = None,
+             cookie: str | None = None, headers: dict | None = None, body: bytes | None = None):
+        hd = dict(headers or {})
+        if tok:
+            hd["Authorization"] = "Bearer " + tok
+        if cookie:
+            hd["Cookie"] = f"{U.COOKIE}={cookie}"
+        if body is not None:
+            hd.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(base + path, data=body, method=method, headers=hd)
+        opener = urllib.request.build_opener(urllib.request.HTTPRedirectHandler)
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            with opener.open(req, timeout=10) as r:
+                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+    def test_assets_etag_304_gzip_and_sensitive_no_store(self):
+        import gzip
+        from labmon import backup as BK, fleetboot as FB
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
+            "LABMON_STATE": td + "/state",
+            "LABMON_HOSTS": str(ROOT / "tests" / "_no_user_hosts.toml"),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        }):
+            d = Path(td)
+            pid = register(write_config(d, d / "proj", d / "out"))
+            FB.set_person("OWNER", create=True, roster_only=True)
+            U.add("boss", "admin", "test", person="OWNER")
+            sid, _ = U.setup("boss", U.reset("boss", "test"), "boss-secret-pw", "lan")
+            tok, _ = U.token_add("boss", "t", ["read", "project", "admin", "backup"])
+            proj = Project(pid, interval=3600)
+            snap_ov = {
+                "generated": 1700000000, "hosts": [], "notices": [], "colors": {},
+                "projects": [{"id": pid, "title": "测试项目", "alerts": 0, "lanes": []}],
+                "padding": "x" * 2048,
+            }
+            snap_pj = {
+                "id": pid, "title": "测试项目", "generated": 1700000000,
+                "hosts": [{"id": "h1"}], "lanes": [], "jobs": [], "groups": [], "alerts": [],
+                "padding": "y" * 2048,
+            }
+            save_json(state_dir() / "snapshot.json", snap_ov)
+            save_json(proj.out / "snapshot.json", snap_pj)
+            S.log_events([{"kind": "collect", "msg": "测试记录 " + "z" * 1500}])
+
+            srv = Server(("127.0.0.1", 0), [proj])
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                assets = C.static_assets()
+                common_js = next(k for k in assets if k.startswith("common.") and k.endswith(".js"))
+                ov_js = next(k for k in assets if k.startswith("overview.") and k.endswith(".js"))
+                ov_css = next(k for k in assets if k.startswith("overview.") and k.endswith(".css"))
+                pg_js = next(k for k in assets if k.startswith("page.") and k.endswith(".js"))
+                pg_css = next(k for k in assets if k.startswith("page.") and k.endswith(".css"))
+
+                # 1. 静态资源：未登录 401（不匿名、不 302）；路径遍历与未知文件 404；登录后 immutable + ETag + 304 + gzip
+                st, _, bd = self._req(base, f"/assets/{common_js}")
+                self.assertEqual(st, 401)
+                self.assertNotIn(b"function api", bd)
+                for bad in ("/assets/../serve.py", "/assets/..%2fserve.py", "/assets/no-such-file.js"):
+                    st, _, _ = self._req(base, bad, tok=tok)
+                    self.assertEqual(st, 404, bad)
+
+                st, hd, raw_js = self._req(base, f"/assets/{common_js}", tok=tok)
+                self.assertEqual(st, 200)
+                self.assertEqual(hd.get("cache-control"), "private, max-age=31536000, immutable")
+                self.assertIn("accept-encoding", (hd.get("vary") or "").lower())
+                etag_plain = hd.get("etag")
+                self.assertTrue(etag_plain and etag_plain.startswith('"') and not etag_plain.startswith('W/'))
+
+                # gzip 压缩与强 ETag 区分编码
+                st, hd_gz, gz_js = self._req(base, f"/assets/{common_js}", tok=tok, headers={"Accept-Encoding": "gzip, deflate"})
+                self.assertEqual(st, 200)
+                self.assertEqual(hd_gz.get("content-encoding"), "gzip")
+                self.assertIn("accept-encoding", (hd_gz.get("vary") or "").lower())
+                self.assertEqual(gzip.decompress(gz_js), raw_js)
+                etag_gz = hd_gz.get("etag")
+                self.assertNotEqual(etag_gz, etag_plain)
+                self.assertTrue(etag_gz.endswith('-gzip"'))
+
+                # If-None-Match 命中 304（含强、弱 W/、多值、*、HEAD）
+                for inm in (etag_gz, f"W/{etag_gz}", f'"other", {etag_gz}', "*"):
+                    st, hd304, b304 = self._req(base, f"/assets/{common_js}", tok=tok,
+                                                headers={"Accept-Encoding": "gzip", "If-None-Match": inm})
+                    self.assertEqual((st, b304), (304, b""), inm)
+                    self.assertEqual(hd304.get("etag"), etag_gz)
+                    self.assertEqual(hd304.get("cache-control"), "private, max-age=31536000, immutable")
+                st, _, b_head = self._req(base, f"/assets/{common_js}", method="HEAD", tok=tok,
+                                          headers={"Accept-Encoding": "gzip", "If-None-Match": etag_gz})
+                self.assertEqual((st, b_head), (304, b""))
+
+                # Accept-Encoding: gzip;q=0 不压缩
+                st, hd_q0, b_q0 = self._req(base, f"/assets/{common_js}", tok=tok, headers={"Accept-Encoding": "gzip;q=0"})
+                self.assertEqual(st, 200)
+                self.assertNotIn("content-encoding", hd_q0)
+                self.assertEqual(b_q0, raw_js)
+
+                # 2. 工作台 / 与项目页 /p/<id>/ 使用相对路径引用外链资源（兼容反代前缀），并支持 private, no-cache + ETag/304
+                st, hd_ov, b_ov = self._req(base, "/", cookie=sid, headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(st, 200)
+                self.assertEqual(hd_ov.get("cache-control"), "private, no-cache")
+                self.assertEqual(hd_ov.get("content-encoding"), "gzip")
+                html_ov = gzip.decompress(b_ov).decode()
+                self.assertIn(f'href="assets/{ov_css}"', html_ov)
+                self.assertIn(f'src="assets/{common_js}"', html_ov)
+                self.assertIn(f'src="assets/{ov_js}"', html_ov)
+                self.assertNotIn('src="/assets/', html_ov)
+                st, _, b304 = self._req(base, "/", cookie=sid, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_ov["etag"]})
+                self.assertEqual((st, b304), (304, b""))
+
+                st, hd_pg, b_pg = self._req(base, f"/p/{pid}/", cookie=sid, headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(st, 200)
+                self.assertEqual(hd_pg.get("cache-control"), "private, no-cache")
+                html_pg = gzip.decompress(b_pg).decode()
+                self.assertIn(f'href="../../assets/{pg_css}"', html_pg)
+                self.assertIn(f'src="../../assets/{common_js}"', html_pg)
+                self.assertIn(f'src="../../assets/{pg_js}"', html_pg)
+                self.assertNotIn('src="/assets/', html_pg)
+                st, _, b304 = self._req(base, f"/p/{pid}/", cookie=sid, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_pg["etag"]})
+                self.assertEqual((st, b304), (304, b""))
+
+                # 3. 四个快照/事件/记录接口支持 ETag + 304 + private, no-cache + gzip
+                for path in ("/overview.json", f"/p/{pid}/snapshot.json", f"/p/{pid}/events.json", "/records.json"):
+                    st, hd_j, bj = self._req(base, path, tok=tok, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st, 200, path)
+                    self.assertEqual(hd_j.get("cache-control"), "private, no-cache", path)
+                    self.assertTrue(hd_j.get("etag"), path)
+                    raw_j = gzip.decompress(bj) if hd_j.get("content-encoding") == "gzip" else bj
+                    self.assertIsInstance(json.loads(raw_j), dict, path)
+                    st3, _, b3 = self._req(base, path, tok=tok, headers={"Accept-Encoding": "gzip", "If-None-Match": hd_j["etag"]})
+                    self.assertEqual((st3, b3), (304, b""), path)
+
+                # 数据变更后旧 ETag 不再命中 304，返回新 ETag
+                st, hd_old, _ = self._req(base, "/overview.json", tok=tok)
+                save_json(state_dir() / "snapshot.json", {**snap_ov, "generated": 1700000099})
+                st, hd_new, b_new = self._req(base, "/overview.json", tok=tok, headers={"If-None-Match": hd_old["etag"]})
+                self.assertEqual(st, 200)
+                self.assertNotEqual(hd_new.get("etag"), hd_old.get("etag"))
+                self.assertEqual(json.loads(b_new)["generated"], 1700000099)
+
+                # 4. 小于 1024 字节不压缩；二进制压缩流（/api/admin/backup）不重复压缩且严格 no-store
+                st, hd_hz, b_hz = self._req(base, "/healthz", headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(st, 200)
+                self.assertNotIn("content-encoding", hd_hz)
+                self.assertEqual(hd_hz.get("cache-control"), "no-store")
+                self.assertTrue(json.loads(b_hz)["ok"])
+
+                with mock.patch.object(BK, "make_bytes", return_value=("b.tar.gz", gzip.compress(b"x" * 4096))):
+                    st, hd_bk, _ = self._req(base, "/api/admin/backup", tok=tok, headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(st, 200)
+                self.assertEqual(hd_bk.get("cache-control"), "no-store")
+                self.assertNotIn("content-encoding", hd_bk)
+
+                # 5. 敏感接口（登录页、/api/me、/api/users、登录与建令牌）严格保持 Cache-Control: no-store
+                st, hd_lg, _ = self._req(base, "/login", headers={"Accept-Encoding": "gzip"})
+                self.assertEqual((st, hd_lg.get("cache-control")), (200, "no-store"))
+                self.assertNotIn("etag", hd_lg)
+                for p in ("/api/me", "/api/users"):
+                    st, hd_s, _ = self._req(base, p, tok=tok)
+                    self.assertEqual((st, hd_s.get("cache-control")), (200, "no-store"), p)
+                    self.assertNotIn("etag", hd_s, p)
+                st, hd_tk, _ = self._req(base, "/api/tokens/add", method="POST", cookie=sid,
+                                         body=json.dumps({"name": "t2", "scopes": ["read"]}).encode())
+                self.assertEqual((st, hd_tk.get("cache-control")), (200, "no-store"))
+            finally:
+                srv.shutdown()
+                srv.server_close()

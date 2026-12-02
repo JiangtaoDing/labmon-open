@@ -1601,12 +1601,14 @@ class EphemeralSelfService288Test(unittest.TestCase):
             with urlreq.urlopen(req, timeout=5) as r:
                 return r.status, r.read().decode("utf-8")
 
-        # 未启用时走静态 index.html
+        # 未启用时现渲染外链轻量壳（不走离线静态 index.html，#460），且首屏不含 my_colab
         code, body = _get_root()
         self.assertEqual(code, 200)
-        self.assertIn("STATIC_INDEX_SENTINEL", body)
+        self.assertNotIn("STATIC_INDEX_SENTINEL", body)
+        self.assertIn('src="assets/common.', body)
+        self.assertNotIn('"my_colab"', body)
 
-        # 启用个人 Colab 后必须现渲染注入 my_colab
+        # 启用个人 Colab 后首屏即带 my_colab
         EP.save_colab("boss", {"enabled": True, "balance": 66.5, "rate": 1.96, "active": 1})
         code, body = _get_root()
         self.assertEqual(code, 200)
@@ -1615,11 +1617,12 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertIn("66.5", body)
         self.assertIn("1.96", body)
 
-        # 关闭后恢复走静态 index.html
+        # 关闭后首屏不再含 my_colab
         EP.save_colab("boss", {"enabled": False})
         code, body = _get_root()
         self.assertEqual(code, 200)
-        self.assertIn("STATIC_INDEX_SENTINEL", body)
+        self.assertNotIn("STATIC_INDEX_SENTINEL", body)
+        self.assertNotIn('"my_colab"', body)
 
     def test_client_remote_stop_terminates_child_and_unassigns(self):
         """客户端收到心跳响应 action='stop' 时向子进程发 SIGTERM、等待回写 checkpoint、上报终态并自动尝试 unassign_runtime()。"""
