@@ -35,7 +35,7 @@ from . import users as U
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, user_hosts, with_queues
 from .fleet import worker_fresh
 from .health import link_step
-from .state import _lock as _state_lock, append_rows, file_sig, iter_rows, load_json, read_rows_since, save_json, snapshot, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, append_rows, file_sig, iter_cached_rows, load_json, read_rows_since, save_json, snapshot, usage_file, usage_hosts, write_atomic
 from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
@@ -731,9 +731,9 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                             ))
                 hd["checks"] = []
             if online:
-                hist.append(rec)
-                if new_rows is not None:
+                if new_rows is not None and _should_persist_hist(hist, rec, cfg["interval"], gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util")):
                     new_rows.append(rec)
+                hist.append(rec)
             snap["hosts"].append(hd)
             continue
         if h["returned"]:
@@ -838,9 +838,9 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             ck = {c["id"]: c for c in p.get("checks") or []}
             hd["checks"] = [{"id": c["id"], "label": c["label"], **{k: ck.get(c["id"], {}).get(k) for k in
                                                                    ("state", "out", "detail")}} for c in h["checks"]]
-        hist.append(rec)
-        if new_rows is not None:
+        if new_rows is not None and _should_persist_hist(hist, rec, cfg["interval"], gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util")):
             new_rows.append(rec)
+        hist.append(rec)
         snap["hosts"].append(hd)
     return raw_by_host
 
@@ -919,13 +919,140 @@ def _downsample_history(rows: list[dict], t: float, *, window_s: int = HISTORY_W
 
 
 HISTORY_PRUNE_SLACK_S = 3600
+HISTORY_MIN_GAP_S = 30
+HISTORY_COMPACT_BYTES = 2 * 1024 * 1024   # history.jsonl 超过 2 MiB 时检查是否超密并自动保真压实（正常文件零开销，#542）
+
+
+def _hist_gpu_active(rec: dict, thresh: float) -> bool:
+    """判断一条历史采样是否达到 GPU 活跃阈值（_host_alerts、_should_persist_hist 与 _compact_history_rows 共用唯一口径，#542）。"""
+    return bool(rec.get("ok")) and max([u or 0 for u in rec.get("busy") or rec.get("util") or [0]]) >= thresh
+
+
+def _should_persist_hist(hist: list[dict], rec: dict, interval: float, *, gpu_idle_util: float | None = None) -> bool:
+    """判断本轮单机采样是否应追加落盘到 history.jsonl（写入防抖，#542）：
+    - hist 中无该主机记录、ok 状态翻转、或 GPU 活跃状态跨过 gpu_idle_util 阈值时立即落盘（避免吞掉中断空转判定的活跃脉冲）；
+    - 否则距该主机最后一条历史记录至少间隔 min(HISTORY_MIN_GAP_S, max(5, interval // 2)) 秒才落盘；
+    - 跳过落盘时本轮内存 hist 仍照常保留 rec，不影响 _long_term、当前快照与下轮 cpu_ns 差分。"""
+    hid = rec.get("host")
+    last = next((x for x in reversed(hist) if x.get("host") == hid), None)
+    if last is None:
+        return True
+    if bool(last.get("ok")) != bool(rec.get("ok")):
+        return True
+    if gpu_idle_util is not None and _hist_gpu_active(rec, gpu_idle_util) != _hist_gpu_active(last, gpu_idle_util):
+        return True
+    min_gap = min(HISTORY_MIN_GAP_S, max(5, int(interval) // 2))
+    try:
+        return float(rec["t"]) - float(last["t"]) >= min_gap
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
+def _compact_history_rows(rows: list[dict], t: float, *, keep_s: float, step: int, gpu_idle_util: float | None = None) -> list[dict]:
+    """按主机最小步长 step 保真压实 history.jsonl 原始行（#542）：
+    - 仅保留 t >= t - keep_s 的有效行；
+    - 每台主机按 step 分桶保留同桶最新 1 条原始完整行（完整保留 cpu_ns/cpu_quota/ram/disk/busy/util/mem 等字段）；
+    - 若同桶内含越过 gpu_idle_util 阈值的活跃点，亦保留该桶最新 1 条活跃点，避免压没中断空转判定的活跃样本；
+    - 强制保留每台主机的 ok 状态翻转前后点与最新 2 条完整原始行。"""
+    cutoff = t - keep_s
+    by_host: dict = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        rt = r.get("t")
+        if not isinstance(rt, (int, float)) or isinstance(rt, bool) or rt < cutoff:
+            continue
+        by_host.setdefault(r.get("host"), []).append(r)
+
+    out: list[dict] = []
+    step_eff = max(1, int(step))
+    for pts in by_host.values():
+        pts.sort(key=lambda x: x["t"])
+        n = len(pts)
+        if n <= 2:
+            out.extend(pts)
+            continue
+        keep_idx: set[int] = {n - 1, n - 2}
+        bucket_last: dict[int, int] = {}
+        bucket_active_last: dict[int, int] = {}
+        for i, p in enumerate(pts):
+            b = int(p["t"] // step_eff)
+            bucket_last[b] = i
+            if gpu_idle_util is not None and _hist_gpu_active(p, gpu_idle_util):
+                bucket_active_last[b] = i
+            if i > 0 and bool(p.get("ok")) != bool(pts[i - 1].get("ok")):
+                keep_idx.add(i - 1)
+                keep_idx.add(i)
+        keep_idx.update(bucket_last.values())
+        keep_idx.update(bucket_active_last.values())
+        out.extend(pts[i] for i in sorted(keep_idx))
+    out.sort(key=lambda x: x["t"])
+    return out
+
+
+def _maybe_compact_history(cfg: dict, hist: list[dict], hist_path: Path, t: float, rows_to_append: list[dict]) -> bool:
+    """检测到存量 history.jsonl 超大且超密时，在路径锁内自动保真压实并原子写回（#542）。
+    正常体积文件（<= HISTORY_COMPACT_BYTES）立即返回 False 零开销；返回 True 表示已含本轮新行写盘完成。"""
+    try:
+        fsize = hist_path.stat().st_size
+    except OSError:
+        return False
+    if fsize <= HISTORY_COMPACT_BYTES:
+        return False
+
+    keep_s = float(cfg["history_hours"]) * 3600.0
+    step = max(HISTORY_MIN_GAP_S, min(int(cfg["interval"]), 60))
+    per_host_limit = max(1200, int(keep_s // step) + 200)
+    counts: dict = {}
+    for x in hist:
+        if isinstance(x, dict):
+            h = x.get("host")
+            counts[h] = counts.get(h, 0) + 1
+    over_dense = any(c > per_host_limit for c in counts.values())
+    # 若窗口内有效行远小于文件体量（说明文件头部堆积了大量过期旧行），同样触发一次原子压实清理
+    stale_bloat = len(hist) * 512 < fsize
+    if not over_dense and not stale_bloat:
+        return False
+
+    gpu_idle_util = (cfg.get("alerts") or {}).get("gpu_idle_util")
+    with _state_lock(hist_path):
+        try:
+            fsize = hist_path.stat().st_size
+            if fsize <= HISTORY_COMPACT_BYTES:
+                return False
+        except OSError:
+            return False
+        disk_rows = read_rows_since(hist_path, t - keep_s, ts_key="t")
+        extra = list(rows_to_append)
+        cur_seen = {(r.get("host"), r.get("t")) for r in extra if isinstance(r, dict)}
+        for r in hist:
+            if isinstance(r, dict) and r.get("t") == t and (r.get("host"), r.get("t")) not in cur_seen:
+                extra.append(r)
+                cur_seen.add((r.get("host"), r.get("t")))
+        seen_tail = {(r.get("host"), r.get("t")) for r in disk_rows if isinstance(r, dict)}
+        merged = list(disk_rows)
+        for r in extra:
+            if isinstance(r, dict) and (r.get("host"), r.get("t")) not in seen_tail:
+                merged.append(r)
+                seen_tail.add((r.get("host"), r.get("t")))
+        slim = _compact_history_rows(merged, t, keep_s=keep_s, step=step, gpu_idle_util=gpu_idle_util)
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in slim)
+        payload_bytes = len(payload.encode("utf-8"))
+        if not over_dense and payload_bytes >= fsize * 0.85:
+            return False
+        if len(slim) >= len(merged) * 0.9 and payload_bytes >= fsize * 0.9:
+            return False
+        write_atomic(hist_path, payload)
+        hist[:] = slim
+        return True
 
 
 def _history(cfg: dict, snap: dict, state: dict, hist: list, hist_path: Path, t: float, new_rows: list[dict] | None = None) -> None:
-    """采样历史：尾部追加本轮新采样至 history.jsonl（超 history_hours + 1h 时触发一次原子裁剪），
+    """采样历史：存量超密 history.jsonl 自动保真压实，否则尾部追加本轮新采样（超 history_hours + 1h 时触发一次原子裁剪），
     长期的区间与每小时利用率（_long_term），快照里带近 24 小时的（超限时保真降采样）。"""
     rows_to_append = hist if new_rows is None else new_rows
-    append_rows(hist_path, rows_to_append, keep=cfg["history_hours"] * 3600, t=t, slack=HISTORY_PRUNE_SLACK_S)
+    if not _maybe_compact_history(cfg, hist, hist_path, t, rows_to_append):
+        append_rows(hist_path, rows_to_append, keep=cfg["history_hours"] * 3600, t=t, slack=HISTORY_PRUNE_SLACK_S)
     _long_term(state, snap, hist, cfg, t)
     snap["history"], hist_step = _downsample_history(hist, t)
     if hist_step is not None:
@@ -1358,8 +1485,8 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         all_mps = bool(hd.get("gpus")) and all(g.get("backend") == "mps" for g in hd["gpus"])
         idle_gpu = bool(unfinished and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and
                         recent and t - recent[0]["t"] >= win - 150 and
-                        all(max([u or 0 for u in x.get("busy") or x.get("util") or [0]]) < al_cfg["gpu_idle_util"] for x in recent))
-        used = bool(recent) and max([u or 0 for u in recent[-1].get("busy") or recent[-1].get("util") or [0]]) >= al_cfg["gpu_idle_util"]
+                        all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"]) for x in recent))
+        used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"])
         since = _idle_stretch(hs, idle_gpu, used, win, t)
         if idle_gpu:
             # 写明各车道当前在做什么，便于判断是有意让出 GPU 还是卡住了
@@ -1684,7 +1811,7 @@ def gpu_mine(pid: str, hids: list, glob_snap: dict, t: float) -> dict | None:
                                                            (j.get("use") or {}).get("util_mean"))
            for e in glob_snap.get("hosts", []) if e["id"] in hids for j in (e.get("status") or {}).get("running") or [] if j.get("project") == pid}
     one.update({(h, r.get("root"), r.get("queue"), r.get("n"), round(r.get("s") or 0)): (len(r.get("g") or []), r.get("s"), r.get("t"), r.get("u"))
-                for h in hids for r in iter_rows(usage_file(h)) if r.get("p") == pid})
+                for h in hids for r in iter_cached_rows(usage_file(h)) if isinstance(r, dict) and r.get("p") == pid})
     for k, s0, s1, u in one.values():
         d = min(s1 or 0, t) - max(s0 or 0, t0)
         if k and u is not None and d > 0:
@@ -1704,8 +1831,8 @@ def _attempts(snap: dict, pid: str, t: float) -> list[dict]:
         hids = usage_hosts() if ln.get("pool") else [ln["host"]]
         for h in hids:
             if h not in rows:
-                rows[h] = list(iter_rows(usage_file(h)))
-        mine = [(h, r) for h in hids for r in rows[h] if r.get("p") == pid and (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
+                rows[h] = [r for r in iter_cached_rows(usage_file(h)) if isinstance(r, dict) and r.get("p") == pid]
+        mine = [(h, r) for h in hids for r in rows[h] if (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
         out += [{"name": r["n"], "lane": ln["id"], "t0": r["s"], "t1": r["t"], **({"host": h} if ln.get("pool") else {})}
                 for h, r in mine if r.get("st") == "failed" and r["t"] >= t - KEEP_LONG_S]
         if ln.get("pool"):

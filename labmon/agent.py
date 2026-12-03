@@ -498,6 +498,218 @@ def _merged_check_id(c: dict) -> str:
     return "c:" + hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def _probe_checks_map(probe: dict | None) -> dict[str, dict]:
+    """将探针结果中的 checks 规整为 {id: check_dict} 映射（probe_for_project 与 sync_wakes 共用）。"""
+    raw_cs = (probe.get("checks") or []) if isinstance(probe, dict) else []
+    if isinstance(raw_cs, list):
+        return {str(x["id"]): x for x in raw_cs if isinstance(x, dict) and x.get("id")}
+    if isinstance(raw_cs, dict):
+        return {str(k): v for k, v in raw_cs.items() if isinstance(v, dict)}
+    return {}
+
+
+def _find_probe_queue(p_qs: dict, q: dict) -> dict | None:
+    """只按唯一探针 ID 或路径键匹配当前项目队列，绝不误拿其他项目同名 id 的结果（probe_for_project 与 sync_wakes 共用）。"""
+    mid = _merged_queue_id(q)
+    if mid in p_qs and isinstance(p_qs[mid], dict):
+        return p_qs[mid]
+    qk = f"{q.get('root')}|{q.get('jobs')}"
+    for qv in p_qs.values():
+        if isinstance(qv, dict) and qv.get("_key") == qk:
+            return qv
+    # 兼容单项目未合并探针（条目未打 _key 时按原 id 回退）
+    qid = q.get("id")
+    if qid and qid in p_qs and isinstance(p_qs[qid], dict) and not p_qs[qid].get("_key"):
+        return p_qs[qid]
+    return None
+
+
+def _find_probe_wildcard_queues(p_qs: dict, q: dict) -> dict[str, dict]:
+    """匹配通配符自动发现队列在合并探针中的展开条目，返回 {sub_name: entry}（probe_for_project 与 sync_wakes 共用）。"""
+    mid = _merged_queue_id(q)
+    prefix_merged = mid + ":"
+    found: dict[str, dict] = {}
+    for pk, pv in p_qs.items():
+        if isinstance(pk, str) and pk.startswith(prefix_merged) and isinstance(pv, dict):
+            found[pk[len(prefix_merged):]] = pv
+    if found:
+        return found
+    qid = str(q.get("id") or "")
+    if not qid:
+        return {}
+    prefix_raw = qid + ":"
+    for pk, pv in p_qs.items():
+        if isinstance(pk, str) and pk.startswith(prefix_raw) and isinstance(pv, dict) and not pv.get("_key"):
+            found[pk[len(prefix_raw):]] = pv
+    return found
+
+
+def _find_probe_check(p_cs: dict, c: dict) -> dict | None:
+    """只按完整检查规格生成的唯一探针键匹配，绝不误拿其他项目同名检查的结果（probe_for_project 与 sync_wakes 共用）。"""
+    mcid = _merged_check_id(c)
+    if mcid in p_cs and isinstance(p_cs[mcid], dict):
+        return p_cs[mcid]
+    # 兼容单项目未合并探针（p_cs 不含任何 c: 合并键时按原 id 回退）
+    cid = str(c.get("id") or "")
+    if cid and cid in p_cs and isinstance(p_cs[cid], dict) and not any(k.startswith("c:") for k in p_cs):
+        return p_cs[cid]
+    return None
+
+
+def _status_running_sig(st: dict | None) -> set[tuple]:
+    if not isinstance(st, dict):
+        return set()
+    return {
+        (r.get("project"), r.get("root"), r.get("queue"), r.get("name"), r.get("t0"))
+        for r in (st.get("running") or [])
+        if isinstance(r, dict)
+    }
+
+
+def _status_queues_sig(st: dict | None) -> set[tuple]:
+    if not isinstance(st, dict):
+        return set()
+    return {
+        (
+            q.get("project"),
+            q.get("root"),
+            q.get("jobs"),
+            q.get("paused"),
+            bool(q.get("empty")),
+            bool(q.get("sleeping")),
+        )
+        for q in (st.get("queues") or [])
+        if isinstance(q, dict)
+    }
+
+
+def _probe_queue_state_sig(qv: dict | None) -> tuple | None:
+    """提取单条队列探针结果中的非指标离散状态签名（忽略进度行、日志尾部、活动时间戳与推演 plan/dur）。"""
+    if not isinstance(qv, dict):
+        return None
+    cur = tuple(sorted(
+        (str(c.get("name")), bool(c.get("alive")), bool(c.get("stopped")))
+        for c in (qv.get("current") or [])
+        if isinstance(c, dict) and c.get("name")
+    ))
+    marks = qv.get("marks") if isinstance(qv.get("marks"), dict) else {}
+    done_keys = tuple(sorted(k for k in marks if isinstance(k, str) and k.endswith(".done")))
+    failed_keys = tuple(sorted(k for k in marks if isinstance(k, str) and k.endswith(".failed")))
+    jobs = tuple(
+        str(j.get("name"))
+        for j in (qv.get("jobs") or [])
+        if isinstance(j, dict) and j.get("name") is not None
+    )
+    wk = qv.get("worker") if isinstance(qv.get("worker"), dict) else {}
+    wk_sig = (
+        wk.get("held"),
+        wk.get("dep"),
+        wk.get("head"),
+        wk.get("stuck"),
+        bool(wk.get("sleeping")),
+    )
+    return (
+        cur,
+        done_keys,
+        failed_keys,
+        jobs,
+        qv.get("paused"),
+        bool(qv.get("lock_alive")),
+        bool(qv.get("sleeping")),
+        bool(qv.get("jobs_err")),
+        wk_sig,
+    )
+
+
+def _project_probe_sig(probe: dict | None, spec: dict) -> tuple:
+    """提取单个项目在探针结果中关心的队列与检查非指标状态签名。"""
+    if not isinstance(probe, dict) or not isinstance(spec, dict):
+        return ((), ())
+    p_qs = probe.get("queues") if isinstance(probe.get("queues"), dict) else {}
+    p_cs = _probe_checks_map(probe)
+    q_sigs: list[tuple] = []
+    for q in spec.get("queues") or []:
+        if not isinstance(q, dict):
+            continue
+        qid = str(q.get("id") or "")
+        if _is_wildcard_queue(q):
+            sub_map = _find_probe_wildcard_queues(p_qs, q)
+            q_sigs.append((qid, "glob", tuple(sorted((sk, _probe_queue_state_sig(sv)) for sk, sv in sub_map.items()))))
+        else:
+            q_sigs.append((qid, "one", _probe_queue_state_sig(_find_probe_queue(p_qs, q))))
+    c_sigs: list[tuple] = []
+    for c in spec.get("checks") or []:
+        if not isinstance(c, dict) or not c.get("id"):
+            continue
+        found_c = _find_probe_check(p_cs, c)
+        c_sigs.append((str(c["id"]), found_c.get("state") if isinstance(found_c, dict) else None))
+    return (tuple(q_sigs), tuple(c_sigs))
+
+
+def sync_wakes(
+    prev: dict | None,
+    status: dict | None,
+    probe: dict | None,
+    events: list[dict],
+    usage: list[dict],
+    probe_specs: dict[str, dict],
+    was_offline: bool,
+    *,
+    stopped: str | None = None,
+) -> tuple[bool, set[str]]:
+    """计算 POST /api/agent/sync 应唤醒的采集线程集合（唯一实现，#542）。
+    返回 (wake_overview, wake_projects)：
+    - 例行 15s 心跳仅 GPU/显存/温度/loadavg/cgroup/时间戳/日志行等高频指标变化时返回 (False, set())；
+    - 仅在离线恢复、首次收到探针、events/usage 新增、worker status 运行/队列/停用态变化、
+      或某项目关心的 probe 队列/检查非指标状态跃迁时精确唤醒 overview 与对应项目。"""
+    proj_ids = set(probe_specs.keys())
+    prev_dict = prev if isinstance(prev, dict) else None
+    prev_st = prev_dict.get("status") if prev_dict is not None else None
+    prev_probe = prev_dict.get("probe") if (prev_dict is not None and isinstance(prev_dict.get("probe"), dict)) else None
+
+    wake_overview = was_offline or bool(events) or bool(usage)
+    if not wake_overview and prev_dict is not None:
+        if (prev_st is None) != (status is None) or prev_dict.get("stopped") != stopped:
+            wake_overview = True
+
+    run_diff = _status_running_sig(prev_st) ^ _status_running_sig(status)
+    q_diff = _status_queues_sig(prev_st) ^ _status_queues_sig(status)
+    if run_diff or q_diff:
+        wake_overview = True
+
+    if not proj_ids:
+        return wake_overview, set()
+
+    if was_offline or (prev_probe is None and probe is not None):
+        return wake_overview, set(proj_ids)
+
+    wake_projects: set[str] = set()
+    for row in events:
+        p = row.get("project") or row.get("p")
+        if isinstance(p, str) and p in proj_ids:
+            wake_projects.add(p)
+    for row in usage:
+        p = row.get("project") or row.get("p")
+        if isinstance(p, str) and p in proj_ids:
+            wake_projects.add(p)
+    for item in run_diff:
+        p = item[0]
+        if isinstance(p, str) and p in proj_ids:
+            wake_projects.add(p)
+    for item in q_diff:
+        p = item[0]
+        if isinstance(p, str) and p in proj_ids:
+            wake_projects.add(p)
+
+    if prev_probe is not None and probe is not None:
+        for pid in proj_ids - wake_projects:
+            spec = probe_specs.get(pid) or {}
+            if _project_probe_sig(prev_probe, spec) != _project_probe_sig(probe, spec):
+                wake_projects.add(pid)
+
+    return wake_overview, wake_projects
+
+
 def _merged_probe_spec(hid: str, h: dict) -> dict:
     """合并该主机上所有活跃项目登记的 probe_spec，供 Agent 本地一次运行 probe 满足全部项目（自动过滤已归档/已删项目）。"""
     from . import projects as PJ
@@ -668,36 +880,34 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
     # 同步更新令牌元数据中的 os / arch / agent_ver（仅变化时写盘）
     _update_token_meta(hid, clean_meta)
 
+    merged_spec = _merged_probe_spec(hid, h)
+
     ch = _chan(hid)
     with ch.cond:
         cmds = list(ch.pending)
         ch.pending.clear()
-        proj_ids = set(ch.probe_specs.keys())
+        probe_specs = dict(ch.probe_specs)
 
     put_files, put_sig = _load_put(hid)
     client_put_sig = str(body.get("put_sig") or "")
     send_put = put_files if (put_files and put_sig != client_put_sig) else None
 
-    wake_overview = was_offline or bool(events) or bool(usage)
-    if not wake_overview and isinstance(prev, dict):
-        prev_st = prev.get("status") or {}
-        cur_st = status or {}
-        if (len(prev_st.get("running") or []) != len(cur_st.get("running") or [])
-                or len(prev_st.get("queues") or []) != len(cur_st.get("queues") or [])):
-            wake_overview = True
+    wake_overview, wake_projects = sync_wakes(
+        prev, status, probe, events, usage, probe_specs, was_offline, stopped=stopped,
+    )
 
     resp = {
         "ok": True,
         "server_time": round(t, 3),
         "sync_interval": SYNC_INTERVAL_S,
         "host_cfg": _host_cfg_payload(h),
-        "probe_spec": _merged_probe_spec(hid, h),
+        "probe_spec": merged_spec,
         "put": send_put,
         "put_sig": put_sig,
         "worker_bundle_sha": _bundle_sha(),
         "commands": cmds,
     }
-    return resp, wake_overview, (proj_ids if (was_offline or probe is not None) else set())
+    return resp, wake_overview, wake_projects
 
 
 def _update_token_meta(hid: str, meta: dict) -> None:
@@ -892,45 +1102,18 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
     want_qs = [q for q in spec.get("queues") or [] if not _is_wildcard_queue(q)]
     want_cs = [c for c in spec.get("checks") or [] if isinstance(c, dict) and c.get("id")]
     p_qs = (probe.get("queues") or {}) if probe else {}
-    raw_cs = (probe.get("checks") or []) if probe else []
-    p_cs = {str(x["id"]): x for x in raw_cs if isinstance(x, dict) and x.get("id")} if isinstance(raw_cs, list) else (raw_cs if isinstance(raw_cs, dict) else {})
-
-    def _find_queue_res(q: dict) -> dict | None:
-        """只按唯一探针 ID 或路径键匹配当前项目队列，绝不误拿其他项目同名 id 的结果。"""
-        mid = _merged_queue_id(q)
-        if mid in p_qs and isinstance(p_qs[mid], dict):
-            return p_qs[mid]
-        qk = f"{q.get('root')}|{q.get('jobs')}"
-        for qv in p_qs.values():
-            if isinstance(qv, dict) and qv.get("_key") == qk:
-                return qv
-        # 兼容单项目未合并探针（条目未打 _key 时按原 id 回退）
-        qid = q.get("id")
-        if qid and qid in p_qs and isinstance(p_qs[qid], dict) and not p_qs[qid].get("_key"):
-            return p_qs[qid]
-        return None
-
-    def _find_check_res(c: dict) -> dict | None:
-        """只按完整检查规格生成的唯一探针键匹配，绝不误拿其他项目同名检查的结果。"""
-        mcid = _merged_check_id(c)
-        if mcid in p_cs and isinstance(p_cs[mcid], dict):
-            return p_cs[mcid]
-        # 兼容单项目未合并探针（p_cs 不含任何 c: 合并键时按原 id 回退）
-        cid = str(c.get("id") or "")
-        if cid and cid in p_cs and isinstance(p_cs[cid], dict) and not any(k.startswith("c:") for k in p_cs):
-            return p_cs[cid]
-        return None
+    p_cs = _probe_checks_map(probe)
 
     # 若探针结果缺失本项目任一普通队列或自定义检查（例如刚 worker add 或首次采集），在线时同步触发一次 probe_now
     need_now = probe is None
     if not need_now and want_qs:
         for q in want_qs:
-            if _find_queue_res(q) is None:
+            if _find_probe_queue(p_qs, q) is None:
                 need_now = True
                 break
     if not need_now and want_cs:
         for c in want_cs:
-            if _find_check_res(c) is None:
+            if _find_probe_check(p_cs, c) is None:
                 need_now = True
                 break
     if need_now:
@@ -948,30 +1131,19 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
         if not qid:
             continue
         if _is_wildcard_queue(q):
-            mid = _merged_queue_id(q)
-            prefix_merged = mid + ":"
-            matched_any = False
-            for pk, pv in p_qs.items():
-                if isinstance(pk, str) and pk.startswith(prefix_merged) and isinstance(pv, dict):
-                    item = dict(pv)
-                    if isinstance(item.get("discovered"), dict):
-                        item["discovered"] = dict(item["discovered"], **{"from": qid})
-                    mapped_q[f"{qid}:{pk[len(prefix_merged):]}"] = item
-                    matched_any = True
-            if not matched_any:
-                # 兼容未合并单项目探针直接产出 f"{qid}:{sub}" 的情形
-                prefix_raw = qid + ":"
-                for pk, pv in p_qs.items():
-                    if isinstance(pk, str) and pk.startswith(prefix_raw) and isinstance(pv, dict) and not pv.get("_key"):
-                        mapped_q[pk] = pv
+            for sub_name, pv in _find_probe_wildcard_queues(p_qs, q).items():
+                item = dict(pv)
+                if isinstance(item.get("discovered"), dict):
+                    item["discovered"] = dict(item["discovered"], **{"from": qid})
+                mapped_q[f"{qid}:{sub_name}"] = item
             continue
-        found = _find_queue_res(q)
+        found = _find_probe_queue(p_qs, q)
         if found is not None:
             mapped_q[qid] = found
     out["queues"] = mapped_q
     mapped_c: list[dict] = []
     for c in want_cs:
-        found_c = _find_check_res(c)
+        found_c = _find_probe_check(p_cs, c)
         if found_c is not None:
             mapped_c.append(dict(found_c, id=str(c["id"])))
     out["checks"] = mapped_c

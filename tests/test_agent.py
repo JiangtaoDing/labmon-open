@@ -2211,5 +2211,222 @@ class AgentWindowsNoWindowTest(unittest.TestCase):
                 self.assertEqual(kw.get("creationflags"), 0x08000000, f"未传 CREATE_NO_WINDOW：{cmd}")
 
 
+class AgentSyncWakePrecisionTest(unittest.TestCase):
+    """Issue #542：Agent 周期 sync 仅在状态跃迁时精确唤醒 overview 与对应项目，例行心跳不触发全量唤醒。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        fixtures.add_account("boss", "admin", "cli", person="BOSS")
+        self.admin = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "k1")
+        EH.add_external({
+            "id": "ag-wake",
+            "label": "Agent 唤醒测试机",
+            "transport": "agent",
+            "platform_kind": "none",
+            "data_root": str(self.tmp / "work"),
+        }, self.admin)
+
+        self.root_a = self.tmp / "work" / "proj_a"
+        self.root_b = self.tmp / "work" / "proj_b"
+        PJ.put_config("proj-a", (
+            'id = "proj-a"\ntitle = "A"\n'
+            '[[hosts]]\nid = "ag-wake"\n'
+            '[[hosts.checks]]\nid = "ka"\nlabel = "保活"\ncmd = "echo ok-a"\n'
+            '[[queues]]\nid = "q_main"\nhost = "ag-wake"\n'
+            f'root = "{self.root_a}"\njobs = "queues/train.txt"\n'
+            '[[queues]]\nid = "auto"\nhost = "ag-wake"\n'
+            f'root = "{self.root_a}"\njobs = "queues/auto_*.txt"\n'
+        ), {}, None, owner="boss")
+        PJ.put_config("proj-b", (
+            'id = "proj-b"\ntitle = "B"\n'
+            '[[hosts]]\nid = "ag-wake"\n'
+            '[[hosts.checks]]\nid = "ka"\nlabel = "保活"\ncmd = "echo ok-b"\n'
+            '[[queues]]\nid = "q_main"\nhost = "ag-wake"\n'
+            f'root = "{self.root_b}"\njobs = "queues/train.txt"\n'
+        ), {}, None, owner="boss")
+
+        self.cfg_a = PJ.load_cfg("proj-a")
+        self.cfg_b = PJ.load_cfg("proj-b")
+        host_a = next(h for h in self.cfg_a["hosts"] if h["id"] == "ag-wake")
+        host_b = next(h for h in self.cfg_b["hosts"] if h["id"] == "ag-wake")
+        self.spec_a = C.probe_spec(self.cfg_a, host_a)
+        self.spec_b = C.probe_spec(self.cfg_b, host_b)
+        AG.register_probe_spec("ag-wake", "proj-a", self.spec_a)
+        AG.register_probe_spec("ag-wake", "proj-b", self.spec_b)
+
+        self.qa_mid = AG._merged_queue_id(self.spec_a["queues"][0])
+        self.qa_glob_mid = AG._merged_queue_id(self.spec_a["queues"][1])
+        self.qb_mid = AG._merged_queue_id(self.spec_b["queues"][0])
+        self.ca_mid = AG._merged_check_id(self.spec_a["checks"][0])
+        self.cb_mid = AG._merged_check_id(self.spec_b["checks"][0])
+
+    def _base_status(self, now: float, *, running=None, queues=None) -> dict:
+        return {
+            "t": round(now),
+            "info": {"cpu_used": 1.5, "gpus": [{"i": 0, "uuid": "GPU-0", "util": 10}]},
+            "running": running if running is not None else [
+                {"project": "proj-a", "root": str(self.root_a), "queue": "queues/train.txt", "name": "job1", "t0": 1000},
+            ],
+            "queues": queues if queues is not None else [
+                {"project": "proj-a", "root": str(self.root_a), "jobs": "queues/train.txt", "empty": False, "sleeping": False},
+                {"project": "proj-b", "root": str(self.root_b), "jobs": "queues/train.txt", "empty": True, "sleeping": False},
+            ],
+            "external": [],
+            "waiting": [],
+        }
+
+    def _base_probe(self, now: float, *, util: float = 20.0, log_line: str = "step 1", qa_patch: dict | None = None,
+                    qb_patch: dict | None = None, glob_queues: dict | None = None,
+                    ca_state: str = "ok", cb_state: str = "ok", cb_out: str = "running 1") -> dict:
+        qa = {
+            "_key": f"{self.root_a}|queues/train.txt",
+            "jobs": [{"name": "job1", "est_min": 10.0, "cmd": "echo 1"}, {"name": "job2", "est_min": 10.0, "cmd": "echo 2"}],
+            "marks": {"job0.done": now - 300},
+            "current": [{"name": "job1", "alive": True, "stopped": False, "progress_line": f"PROGRESS 1/10 ({log_line})",
+                         "last_line": log_line, "log_mtime": now}],
+            "paused": None,
+            "lock_alive": True,
+            "sleeping": False,
+            "activity": now,
+            "log_tail": [f"line {log_line}"],
+            "worker": {"wait": None, "held": None, "dep": None, "head": None, "stuck": None, "sleeping": False,
+                       "plan": {"job2": {"t0": now + 10, "t1": now + 600}}, "dur": {"job2": {"min": 10}}},
+        }
+        if qa_patch:
+            qa.update(qa_patch)
+        qb = {
+            "_key": f"{self.root_b}|queues/train.txt",
+            "jobs": [{"name": "b1", "est_min": 5.0, "cmd": "echo b"}],
+            "marks": {"b1.done": now - 500},
+            "current": [],
+            "paused": None,
+            "lock_alive": False,
+            "sleeping": False,
+            "activity": now - 500,
+            "log_tail": [],
+            "worker": {"wait": None, "held": None, "dep": None, "head": None, "stuck": None, "sleeping": False},
+        }
+        if qb_patch:
+            qb.update(qb_patch)
+        qs = {self.qa_mid: qa, self.qb_mid: qb}
+        if glob_queues:
+            qs.update(glob_queues)
+        return {
+            "t": now,
+            "host": "ag-wake",
+            "gpu": [{"index": 0, "util": util, "mem_used": 1000 + util, "mem_total": 24576, "temp": 40 + util / 10}],
+            "gpu_procs": [],
+            "cgroup": {"cpu_usage_ns": int(now * 1e6), "cpu_quota": 4.0, "mem_rss": int(1e9 + util * 1024)},
+            "loadavg": [util / 10, 0.5, 0.4],
+            "mounts": {},
+            "checks": [
+                {"id": self.ca_mid, "state": ca_state, "out": "ok", "detail": [f"ts={now}"]},
+                {"id": self.cb_mid, "state": cb_state, "out": cb_out, "detail": [f"ts={now}"]},
+            ],
+            "queues": qs,
+        }
+
+    def test_sync_routine_heartbeat_quiet_and_state_transitions_precise(self):
+        t = 1700000000.0
+        with mock.patch.object(AG, "_bundle_sha", return_value=None):
+            # 1. 首次 sync（离线恢复，暂未携带 probe）：唤醒 overview 和所有已登记项目
+            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": self._base_status(t), "probe": None}, t=t)
+            self.assertTrue(w_ov)
+            self.assertEqual(w_ps, {"proj-a", "proj-b"})
+
+            # 2. 首次拿到 probe（prev_probe is None and probe is not None）：唤醒全部关联项目，status 未变不唤醒 overview
+            t += 15
+            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": self._base_status(t), "probe": self._base_probe(t)}, t=t)
+            self.assertFalse(w_ov)
+            self.assertEqual(w_ps, {"proj-a", "proj-b"})
+
+            # 3. 连续例行 15s 心跳：GPU/显存/温度/cgroup/loadavg/进度行/日志行/plan/check.out 全都在变，但无离散状态跃迁
+            for i in range(4):
+                t += 15
+                _, w_ov, w_ps = AG.sync("ag-wake", {
+                    "clock": int(t),
+                    "status": self._base_status(t),
+                    "probe": self._base_probe(t, util=30.0 + i * 17.5, log_line=f"iter={i}", cb_out=f"hb {i}"),
+                }, t=t)
+                self.assertFalse(w_ov, f"例行心跳第 {i} 轮不应唤醒 overview")
+                self.assertEqual(w_ps, set(), f"例行心跳第 {i} 轮不应唤醒任何项目：{w_ps}")
+
+            # 4. 任务“一进一出”长度不变（running 长度仍为 1，但 job1 换成了 job2）：必须唤醒 overview 与 proj-a，不唤醒 proj-b
+            t += 15
+            st_swap = self._base_status(t, running=[
+                {"project": "proj-a", "root": str(self.root_a), "queue": "queues/train.txt", "name": "job2", "t0": 1060},
+            ])
+            _, w_ov, w_ps = AG.sync("ag-wake", {
+                "clock": int(t), "status": st_swap, "probe": self._base_probe(t),
+            }, t=t)
+            self.assertTrue(w_ov)
+            self.assertEqual(w_ps, {"proj-a"})
+
+            # 5. events / usage 增量仅唤醒对应项目；主机级无 project 事件只唤醒 overview
+            t += 15
+            _, w_ov, w_ps = AG.sync("ag-wake", {
+                "clock": int(t), "status": st_swap, "probe": self._base_probe(t),
+                "events": [{"t": int(t), "kind": "start", "msg": "host ping"}],
+            }, t=t)
+            self.assertTrue(w_ov)
+            self.assertEqual(w_ps, set())
+
+            t += 15
+            _, w_ov, w_ps = AG.sync("ag-wake", {
+                "clock": int(t), "status": st_swap, "probe": self._base_probe(t),
+                "usage": [{"t0": int(t - 60), "t1": int(t), "name": "b1", "project": "proj-b"}],
+            }, t=t)
+            self.assertTrue(w_ov)
+            self.assertEqual(w_ps, {"proj-b"})
+
+            # 6. status.queues 长度不变但 proj-b 队列 paused 变化：唤醒 overview 与 proj-b
+            t += 15
+            st_qpause = self._base_status(t, running=st_swap["running"], queues=[
+                {"project": "proj-a", "root": str(self.root_a), "jobs": "queues/train.txt", "empty": False, "sleeping": False},
+                {"project": "proj-b", "root": str(self.root_b), "jobs": "queues/train.txt", "paused": "manual", "empty": True, "sleeping": False},
+            ])
+            _, w_ov, w_ps = AG.sync("ag-wake", {
+                "clock": int(t), "status": st_qpause, "probe": self._base_probe(t),
+            }, t=t)
+            self.assertTrue(w_ov)
+            self.assertEqual(w_ps, {"proj-b"})
+
+            # 7. probe 中 proj-a 队列非指标状态跃迁（done 标记新增、paused、通配符新清单）均只唤醒 proj-a
+            t += 15
+            p_done = self._base_probe(t, qa_patch={"marks": {"job0.done": t - 300, "job1.done": t}})
+            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_done}, t=t)
+            self.assertFalse(w_ov)
+            self.assertEqual(w_ps, {"proj-a"})
+
+            t += 15
+            p_glob = self._base_probe(t, qa_patch={"marks": {"job0.done": t - 300, "job1.done": t}}, glob_queues={
+                f"{self.qa_glob_mid}:auto_1": {
+                    "jobs": [{"name": "g1", "est_min": 5.0, "cmd": "echo g1"}],
+                    "marks": {}, "current": [], "paused": None, "lock_alive": False, "sleeping": False,
+                },
+            })
+            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_glob}, t=t)
+            self.assertFalse(w_ov)
+            self.assertEqual(w_ps, {"proj-a"})
+
+            # 8. probe 中 proj-b 自定义检查 state 跃迁（ok -> fail）：只唤醒 proj-b
+            t += 15
+            p_chk = self._base_probe(t, qa_patch={"marks": {"job0.done": t - 300, "job1.done": t}}, glob_queues={
+                f"{self.qa_glob_mid}:auto_1": {
+                    "jobs": [{"name": "g1", "est_min": 5.0, "cmd": "echo g1"}],
+                    "marks": {}, "current": [], "paused": None, "lock_alive": False, "sleeping": False,
+                },
+            }, cb_state="fail")
+            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_chk}, t=t)
+            self.assertFalse(w_ov)
+            self.assertEqual(w_ps, {"proj-b"})
+
+            # 9. 离线恢复（超过 AGENT_STALE_S 后再次 sync）：唤醒 overview 与全部项目
+            t += AG.AGENT_STALE_S + 20
+            _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_chk}, t=t)
+            self.assertTrue(w_ov)
+            self.assertEqual(w_ps, {"proj-a", "proj-b"})
+
+
 if __name__ == "__main__":
     unittest.main()

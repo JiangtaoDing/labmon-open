@@ -4928,14 +4928,12 @@ class ServePerf526Test(unittest.TestCase):
                 df = F.state_file("disk/hours.jsonl")
                 ST.append_rows(df, [{"t": round(now) - 3600, "total": 100, "used": 40, "free": 60, "own": {"Alice": 40}}])
 
-                # #530 分层读取：usage / series / disk 原始 JSONL 不应常驻 _ROWS_CACHE，仅高频热文件（如 events.jsonl）进 _ROWS_CACHE
+                # #530/#542 分层读取：series / disk / 后台 usage 扫描路径不钉进 _ROWS_CACHE；
+                # 项目高频采集路径 gpu_mine / _attempts 与 events.jsonl 复用带 16 MiB 预算的 cached_rows 增量追读
                 with ST._ROWS_CACHE_LOCK:
                     ST._ROWS_CACHE.clear()
-                self.assertIsNotNone(C.gpu_mine("pa", ["h1"], {"hosts": []}, now))
                 self.assertEqual(len(DK._rows("hours.jsonl")), 1)
                 self.assertEqual(BW.reserve_for("s1", now)["n"], 1)
-                snap_pa = {"id": "pa", "lanes": [{"id": "l1", "host": "h1", "root": "/r", "queue": "q.txt"}], "jobs": []}
-                self.assertEqual(len(C._attempts(snap_pa, "pa", now)), 1)
                 EP.usage_summary(who_boss, now=now)
                 jw = WT.JobWatch({"id": "pa"}, Path(td) / "out", ["j1"])
                 with mock.patch.object(jw, "_snap", return_value=({"id": "pa", "generated": now, "jobs": [], "lanes": []}, None)):
@@ -4944,7 +4942,14 @@ class ServePerf526Test(unittest.TestCase):
                     {"t0": now - 180, "t1": now - 60, "name": "j1", "project": "pa", "root": "/r", "queue": "q.txt", "rc": "0"},
                 ], now, {})
                 with ST._ROWS_CACHE_LOCK:
-                    self.assertEqual(len(ST._ROWS_CACHE), 0, f"低频/长窗口 JSONL 不应钉进 _ROWS_CACHE: {list(ST._ROWS_CACHE)}")
+                    self.assertEqual(len(ST._ROWS_CACHE), 0, f"低频/后台 JSONL 不应钉进 _ROWS_CACHE: {list(ST._ROWS_CACHE)}")
+
+                # #542：项目采集热路径 gpu_mine / _attempts 共用 cached_rows（同轮不重复扫盘，追加后增量追读立即可见）
+                self.assertIsNotNone(C.gpu_mine("pa", ["h1"], {"hosts": []}, now))
+                snap_pa = {"id": "pa", "lanes": [{"id": "l1", "host": "h1", "root": "/r", "queue": "q.txt"}], "jobs": []}
+                self.assertEqual(len(C._attempts(snap_pa, "pa", now)), 1)
+                with ST._ROWS_CACHE_LOCK:
+                    self.assertIn(str(uf), ST._ROWS_CACHE)
 
                 # 高频热文件（events.jsonl）仍走 cached_rows 增量 seek 追读（offset > 0）
                 evf = ST.state_dir() / "events.jsonl"
@@ -4964,7 +4969,7 @@ class ServePerf526Test(unittest.TestCase):
                     self.assertEqual(len(ST.cached_rows(evf)), n0 + 2)
                 self.assertTrue(offsets and offsets[0] > 0, f"热文件应走增量 seek 追读，实际 offsets={offsets}")
 
-                # 追加 usage 后流式扫描立即可见（不丢数据）
+                # 追加 usage 后增量追读立即可见（不丢数据）
                 ST.append_rows(uf, [
                     {"t": now - 10, "s": now - 40, "n": "j3", "p": "pa", "root": "/r", "queue": "q.txt",
                      "g": ["G0"], "gi": [0], "st": "done", "u": 90.0, "min": 0.5, "ngpu": 1},
