@@ -24,10 +24,12 @@
 ## 找到要续租的作业
 
 `POST /api/workManage/list`，请求体 `{"adminFlag": 1, "pageReq": {"pageNum": 1, "pageSize": 50}, "poolName": "", "taskName": ""}`（看板按名字查时 `taskName` 填作业名）。
-`data.workManageVOList` 每行：`id`、`taskName`、`poolName`、`createTime`、`runningCount`、`totalCount`、`unusedTime`（剩余时长，如 `6d 13m 38s`；停止后为“无限期”）。
+`data.workManageVOList` 每行：`id`、`taskName`、`poolName`、`createTime`、`runningCount`、`waitingCount`、`totalCount`、`unusedTime`（剩余时长，如 `6d 13m 38s`；停止后为“无限期”）。列表行本身不含失败计数、作业状态码或错误原因。
 
 `GET /api/workManage/getWorkTaskInfo/<id>` → `data.workTaskRoleVOList[]` 每个角色有 `ipAddress`（192.0.2.29）、`portMap`（`{"22": "15155"}`）、
-`containerId`、`status`、`remark`（“容器正在运行”）。
+`containerId`、`status`、`remark`（运行正常时如“容器正在运行”，失败时附带平台异常说明原文）。其中 `status` 为数字枚举（字符串或整数均可能）：
+`"0"` 创建中、`"1"` 运行中、`"2"` 成功/已结束、`"3"` 失败、`"4"` 暂停、`"5"` 停止、`"6"` 等待/排队。
+看板在 `submit_job` 轮询到 `runningCount == 0` 且 `waitingCount == 0`（无活跃态）的新作业时，会按需查一次该接口以快速识别失败或非运行终态并带出 `remark`。
 
 共用账号下还有别人的作业，停止前要核对四项都对上：`taskName` 为 ALICE、`runningCount` ≥ 1、`poolName` 为 pool-private、`portMap` 含 22→15155。
 

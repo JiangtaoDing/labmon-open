@@ -62,11 +62,16 @@ SESSION_NOTIFY_DUE_S = 24 * 3600 # 存在临期（≤ 24h）主机且登录态�
 LEASE_PERIOD_TOL_S = 600         # 同一租期期号 lease_end 的判定容差（秒，与 renew.py 的 kept 一致）
 RECOVER_DOWN_TOL_S = 60          # 同一次掉线事件 down_since 的判定容差（秒，#321）
 RECOVER_ERR_COOL_S = 300         # 核对平台遇临时网络/5xx 错误时的短冷却（秒），避免每分钟刷故障平台
-_ACTIVE_STATUS = frozenset({"running", "pending", "queued", "queueing", "waiting", "starting", "creating", "scheduling",
-                            "运行中", "排队中", "启动中", "调度中", "创建中"})
+_ACTIVE_COUNT_KEYS = ("waitingCount", "pendingCount", "queueCount", "startingCount", "creatingCount")
+_ACTIVE_STATUS = frozenset({"0", "1", "6",
+                            "running", "pending", "queued", "queueing", "waiting", "starting", "creating", "scheduling",
+                            "运行中", "排队中", "等待中", "等待", "启动中", "调度中", "创建中"})
 _FAILED_STATUS = frozenset({"failed", "fail", "error", "errored", "exception", "abnormal", "crashed", "aborted",
                             "terminated", "rejected", "killed",
                             "失败", "异常", "错误", "已失败", "运行失败", "启动失败", "创建失败", "调度失败", "已终止"})
+_ROLE_STATUS_NAMES = {"0": "创建中", "1": "运行中", "2": "已结束", "3": "失败", "4": "暂停", "5": "已停止", "6": "等待中"}
+_ROLE_FAIL_CODES = frozenset({"3"})
+_ROLE_TERMINAL_CODES = frozenset({"2", "4", "5"})
 _FAIL_DETAIL_KEYS = ("errorMsg", "failReason", "errMsg", "reason", "remark", "message", "msg", "statusMsg")
 SESS: dict = {"cli": None, "at": None, "user": None, "pending": None, "captcha_at": 0.0, "tried": False}   # pending：(tok, 取了验证码的会话)；读写都在 LOCK 里
 SYNC_STEPS = ["登录", "读作业列表", "核对各台", "补克隆配置", "读资源池与镜像", "汇总"]
@@ -555,18 +560,28 @@ def _running(j: dict) -> bool:
     return int(j.get("runningCount") or 0) >= 1
 
 
+def _raw_status(d: dict) -> str:
+    """提取作业行或角色对象的原始状态值（兼容整数 0，避免把 0 当 falsy 跳过）。"""
+    for k in ("status", "taskStatus"):
+        v = d.get(k)
+        if v is not None and not isinstance(v, bool):
+            s = str(v).strip()
+            if s:
+                return s
+    return ""
+
+
 def _job_active(j: dict) -> bool:
-    """平台上该作业是否仍处于运行中或排队/启动中（用于异常停机二次核对，#321）。"""
+    """平台上该作业（或角色）是否仍处于运行中或排队/创建/等待中（用于异常停机二次核对与 submit_job 轮询，#321、#567）。"""
     if _running(j):
         return True
-    for k in ("pendingCount", "queueCount", "startingCount", "creatingCount"):
+    for k in _ACTIVE_COUNT_KEYS:
         try:
             if int(j.get(k) or 0) >= 1:
                 return True
         except (TypeError, ValueError):
             pass
-    st = str(j.get("status") or j.get("taskStatus") or "").strip().lower()
-    return st in _ACTIVE_STATUS
+    return _raw_status(j).lower() in _ACTIVE_STATUS
 
 
 SYNC_GRACE_S = 300               # 平台核对时刻允许早于 link_step 首次连不上时刻这么多秒（作业刚停用户就点核对、看板随后首次探失败）
@@ -810,34 +825,60 @@ def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float
     _srv(key, stopped=True)
 
 
-def _job_failed(j: dict) -> str | None:
-    """平台上该作业是否已进入明确失败终态（用于 submit_job 快速识别失败避免空等超时，#562）。
-    若仍处于运行/排队/创建等活跃态（_job_active），绝不判失败；命中失败终态时返回附带平台状态与可用说明的错误文案。"""
+def _fail_detail(d: dict, limit: int = 250) -> str:
+    """提取作业行或角色的报错说明（截断至 limit 字保留核心报错）。"""
+    for k in _FAIL_DETAIL_KEYS:
+        v = d.get(k)
+        if isinstance(v, str) and v.strip():
+            s = v.strip()
+            return s if len(s) <= limit else s[:limit] + "…"
+    return ""
+
+
+def _fmt_fail_msg(prefix: str, raw_st: str, detail: str, *, fallback_st: str = "异常") -> str:
+    st_label = _ROLE_STATUS_NAMES.get(raw_st, raw_st) or fallback_st
+    if detail:
+        return f"{prefix}（{st_label}）：{detail}"
+    return f"{prefix}（{st_label}），请到平台查看作业日志"
+
+
+def _job_failed(j: dict, roles: list[dict] | None = None) -> str | None:
+    """平台上该作业是否已进入明确失败或非运行终态（用于 submit_job 快速识别失败避免空等超时，#562、#567）。
+    若列表行仍处于运行/排队/等待/创建等活跃态（_job_active），绝不判失败。
+    同时支持列表行本身（failedCount/status/taskStatus）与角色详情 workTaskRoleVOList（status 0/1/6 活跃、3 失败、2/4/5 非运行终态及 remark）。"""
     if _job_active(j):
         return None
     try:
         failed_n = int(j.get("failedCount") or 0)
     except (TypeError, ValueError):
         failed_n = 0
-    raw_st = str(j.get("status") or j.get("taskStatus") or "").strip()
+    raw_st = _raw_status(j)
     st_low = raw_st.lower()
-    if failed_n < 1 and st_low not in _FAILED_STATUS:
+    if failed_n >= 1 or st_low in _FAILED_STATUS or st_low in _ROLE_FAIL_CODES:
+        return _fmt_fail_msg("平台新作业进入失败终态", raw_st, _fail_detail(j), fallback_st="失败" if failed_n >= 1 else "异常")
+    role_rows = [r for r in (roles or ()) if isinstance(r, dict)]
+    if not role_rows:
         return None
-    detail = ""
-    for k in _FAIL_DETAIL_KEYS:
-        v = j.get(k)
-        if isinstance(v, str) and v.strip():
-            detail = v.strip()[:200]
-            break
-    st_label = raw_st or ("失败" if failed_n >= 1 else "异常")
-    if detail:
-        return f"平台新作业进入失败终态（{st_label}）：{detail}"
-    return f"平台新作业进入失败终态（{st_label}），请到平台查看作业日志"
+    # 1) 任一角色明确失败（status=="3" 或命中 _FAILED_STATUS）：立即返回失败原因
+    for role in role_rows:
+        r_st = _raw_status(role)
+        r_low = r_st.lower()
+        if r_low in _ROLE_FAIL_CODES or r_low in _FAILED_STATUS:
+            return _fmt_fail_msg("平台新作业进入失败终态", r_st, _fail_detail(role), fallback_st="失败")
+    # 2) 无明确失败角色时，任一角色仍处于活跃态（0 创建中 / 1 运行中 / 6 等待中 等）则继续等
+    if any(_job_active(role) for role in role_rows):
+        return None
+    # 3) 全部角色均已进入非运行终态（2 成功/已结束、4 暂停、5 停止）：判定为未进入运行态的终态失败
+    if all(_raw_status(role).lower() in _ROLE_TERMINAL_CODES for role in role_rows):
+        picked = next((role for role in role_rows if _fail_detail(role)), role_rows[0])
+        return _fmt_fail_msg("平台新作业未进入运行态", _raw_status(picked), _fail_detail(picked), fallback_st="已终止")
+    return None
 
 
 def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, wait_s: float, poll: float) -> dict:
     """提交克隆配置 c、等新作业运行：先记下平台上同名作业的 id，提交后每 poll 秒查一次，新出现的同名、同池、运行中的就是它。
-    若新出现的同名同池作业已进入明确失败终态（_job_failed），立即抛 PlatformError 停止等待（复用既有 cli.jobs(name) 轮询，零额外请求、不重试）。
+    若新出现的同名同池作业非运行且非活跃（runningCount==0 且 not _job_active），先检查列表行，再按需查一次 cli.roles(id) 经 _job_failed 判定是否已失败或进入非运行终态，
+    命中立即抛 PlatformError 停止等待（绝不自动重试；活跃/等待态不额外调 cli.roles）。
     续租与换人、开机共用。进度：submit_sent（已提交）→ up（已运行，带新作业 id）。
     平台明确没收的（Refused）把 submit_sent 清掉再抛：什么都没提交，再点一次会克隆重开。返回平台上新作业那一行。"""
     before = {x.get("id") for x in cli.jobs(name)}
@@ -854,9 +895,16 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
             if _running(x):
                 return x
         for x in cands:
+            if _job_active(x):
+                continue
             why = _job_failed(x)
             if why:
                 raise P.PlatformError(why)
+            jid = x.get("id")
+            if jid and hasattr(cli, "roles"):
+                why = _job_failed(x, cli.roles(jid))
+                if why:
+                    raise P.PlatformError(why)
         return None
 
     new = _until(_poll_new, "运行", wait_s, poll)

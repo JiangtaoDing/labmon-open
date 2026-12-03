@@ -2089,6 +2089,118 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(got["id"], "new-3")
         self.assertEqual(cli3.job_calls, 3)
 
+    def test_submit_job_scm_role_status_and_waiting_count(self):
+        """真实 SCM 协议形状：列表行无失败字段时按需查 roles() 识别 status/remark；waitingCount>=1 跳过 roles()；roles() 出错即停不重试（#567）。"""
+        class ScmStubCli:
+            def __init__(self, job_resps, role_resps=None):
+                self._jobs = list(job_resps)
+                self._roles = list(role_resps or [])
+                self.job_calls = 0
+                self.role_calls = 0
+                self.submits = 0
+
+            def jobs(self, name=""):
+                self.job_calls += 1
+                return self._jobs.pop(0) if len(self._jobs) > 1 else self._jobs[0]
+
+            def roles(self, jid):
+                self.role_calls += 1
+                item = self._roles.pop(0) if len(self._roles) > 1 else self._roles[0]
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            def submit(self, c):
+                self.submits += 1
+
+        r = FO._Run(0)
+
+        # 1) 真实 SCM 协议形状：列表行只有 id/taskName/poolName/runningCount=0/waitingCount=0/totalCount=1，
+        #    roles() 返回 status=3 与 remark，第 1 次轮询即抛 PlatformError，总 jobs() 2 次、roles() 1 次、submit 1 次
+        remark = "任务角色:taskRole1,调用计算节点服务 192.0.2.30 创建容器接口失败：宿主机 GPU 初始化异常"
+        cli1 = ScmStubCli(
+            [
+                [{"id": "old-1", "taskName": "j1", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1}],
+                [
+                    {"id": "old-1", "taskName": "j1", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1},
+                    {"id": "new-1", "taskName": "j1", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1},
+                ],
+            ],
+            [[{"status": 3, "remark": remark}]],
+        )
+        with self.assertRaises(P.PlatformError) as cm1:
+            FO.submit_job(r, cli1, "a", {"taskName": "j1"}, "j1", "p1", wait_s=900, poll=0.01)
+        self.assertIn("失败", str(cm1.exception))
+        self.assertIn("192.0.2.30", str(cm1.exception))
+        self.assertIn("创建容器接口失败", str(cm1.exception))
+        self.assertEqual((cli1.submits, cli1.job_calls, cli1.role_calls), (1, 2, 1))
+
+        # 2) roles() 返回 status=0（整数 0 创建中）/ status="0" / status="6"（等待）时不误判，下一轮 runningCount=1 正常返回
+        for active_st in (0, "0", "6", 6):
+            cli_act = ScmStubCli(
+                [
+                    [],
+                    [{"id": f"new-{active_st}", "taskName": "ja", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1}],
+                    [{"id": f"new-{active_st}", "taskName": "ja", "poolName": "p1", "runningCount": 1, "waitingCount": 0, "totalCount": 1}],
+                ],
+                [[{"status": active_st, "remark": "正在创建容器"}]],
+            )
+            got = FO.submit_job(r, cli_act, "a", {"taskName": "ja"}, "ja", "p1", wait_s=900, poll=0.01)
+            self.assertEqual(got["id"], f"new-{active_st}")
+            self.assertEqual((cli_act.job_calls, cli_act.role_calls), (3, 1))
+
+        # 3) roles() 返回非运行终态 status="5"（已停止）/ "4"（暂停）/ "2"（已结束）时立即抛错
+        for code, expect_label in (("5", "已停止"), ("4", "暂停"), ("2", "已结束")):
+            cli_term = ScmStubCli(
+                [
+                    [],
+                    [{"id": f"t-{code}", "taskName": "jt", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1}],
+                ],
+                [[{"status": code, "remark": f"平台侧状态变化({code})"}]],
+            )
+            with self.assertRaises(P.PlatformError) as cm_t:
+                FO.submit_job(r, cli_term, "a", {"taskName": "jt"}, "jt", "p1", wait_s=900, poll=0.01)
+            self.assertIn(expect_label, str(cm_t.exception))
+            self.assertIn(f"平台侧状态变化({code})", str(cm_t.exception))
+            self.assertEqual((cli_term.job_calls, cli_term.role_calls), (2, 1))
+
+        # 4) 列表行 waitingCount=1 时 _job_active 为真，不调用 roles()，继续等待直到运行
+        row_wait = {"id": "new-w", "taskName": "jw", "poolName": "p1", "runningCount": 0, "waitingCount": 1, "totalCount": 1}
+        self.assertTrue(FO._job_active(row_wait))
+        cli_w = ScmStubCli(
+            [
+                [],
+                [row_wait],
+                [{"id": "new-w", "taskName": "jw", "poolName": "p1", "runningCount": 1, "waitingCount": 0, "totalCount": 1}],
+            ],
+            [[{"status": 3, "remark": "不应被调用"}]],
+        )
+        got_w = FO.submit_job(r, cli_w, "a", {"taskName": "jw"}, "jw", "p1", wait_s=900, poll=0.01)
+        self.assertEqual(got_w["id"], "new-w")
+        self.assertEqual((cli_w.job_calls, cli_w.role_calls), (3, 0))
+
+        # 5) cli.roles 遇 AuthError / Refused / PlatformError 均立即上抛、不自动重试（与 cli.jobs 行为一致）
+        for exc_cls, msg in ((P.AuthError, "令牌失效"), (P.Refused, "详情接口拒绝"), (P.PlatformError, "详情接口 502")):
+            cli_err = ScmStubCli(
+                [
+                    [],
+                    [{"id": "new-e", "taskName": "je", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1}],
+                ],
+                [exc_cls(msg)],
+            )
+            with self.assertRaises(exc_cls):
+                FO.submit_job(r, cli_err, "a", {"taskName": "je"}, "je", "p1", wait_s=900, poll=0.01)
+            self.assertEqual((cli_err.job_calls, cli_err.role_calls), (2, 1))
+
+        # 6) 多角色边界与超长 remark 截断：有活跃角色且无失败时不判错；任一明确失败立即判错并截断超长 remark
+        base_row = {"id": "m1", "taskName": "jm", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 2}
+        self.assertIsNone(FO._job_failed(base_row, [{"status": "5", "remark": "已停"}, {"status": 0, "remark": "创建中"}]))
+        long_why = FO._job_failed(base_row, [{"status": 0}, {"status": "3", "remark": "X" * 400}])
+        self.assertIsNotNone(long_why)
+        self.assertIn("失败", long_why)
+        self.assertLess(len(long_why), 290)
+        self.assertTrue(long_why.endswith("…"))
+
     def test_collect_suppresses_ssh_fail_and_preserves_health_during_op(self):
         """collect.build 在平台操作期间暂停 link_step、不发 ssh_fail、保留既有健康历史，并按归属人角色脱敏 op_label（#562）。"""
         from unittest import mock
