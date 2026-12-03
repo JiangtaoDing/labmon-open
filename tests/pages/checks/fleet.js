@@ -856,7 +856,8 @@ module.exports = function register(ctx) {
     const hAdmin = page(A, "#/pool");
     clean(hAdmin, "#437 管理员算力池页");
     ok(!hAdmin.includes("phstbl") && !hAdmin.includes("plistbl"), "算力池页不应再渲染旧 .phstbl / .plistbl 表格");
-    has(hAdmin, 'class="bar big pool-bar"', "池顶应复用 segBar 渲染全池 GPU 水位条");
+    has(hAdmin, 'class="bar pool-bar pool-bar-util"', "池顶应复用 segBar 渲染全池 GPU 利用率水位条");
+    has(hAdmin, 'class="bar big pool-bar pool-bar-vram"', "池顶应复用 segBar 渲染全池显存分段水位条");
     has(hAdmin, "pool-leg", "全池水位条下方应带紧凑图例");
     has(hAdmin, 'class="pracks"', "池内主机应渲染自适应机架卡网格");
     has(hAdmin, 'data-go="#/host-drw/srv-4g"', "机架卡应支持整卡点击就地打开主机抽屉");
@@ -961,11 +962,14 @@ module.exports = function register(ctx) {
     const A = accCtx(S, ADMIN_ME);
     const hAdmin = page(A, "#/pool");
     clean(hAdmin, "#496 管理员算力池页");
-    has(hAdmin, '<span class="pool-wb-lbl">GPU</span>', "池顶应有 GPU 标签行");
+    has(hAdmin, '<span class="pool-wb-lbl">算力</span>', "池顶应有算力（GPU 利用率）标签行");
+    has(hAdmin, '<span class="pool-wb-lbl">显存</span>', "池顶应有显存标签行");
     has(hAdmin, '<span class="pool-wb-lbl">CPU</span>', "池顶应有 CPU 标签行");
     has(hAdmin, 'class="bar pool-bar pool-bar-cpu"', "池顶应渲染纤细 CPU 水位条");
     has(hAdmin, "pool-leg-cpu", "池顶 CPU 水位条下方应带图例");
-    has(tips(hAdmin), "srv-mix（混跑）：8.2 / 17.0 核（纯 CPU 2：", "CPU 水位条悬停应包含逐机核数与纯 CPU 任务明细");
+    has(tips(hAdmin), "srv-mix（混跑）：8.2 / 17.0 核（", "CPU 水位条悬停应包含逐机核数与按项目拆核明细");
+    has(tips(hAdmin), "纯 CPU 2", "CPU 水位条悬停应保留纯 CPU 任务数备注");
+    ok(!hAdmin.includes("系统与 GPU 任务"), "CPU 水位条不应再把 GPU 任务核数混进「系统与 GPU 任务」");
     has(hAdmin, 'class="bar ps-bar ps-bar-u"', "已占用 GPU 卡槽应渲染算力利用率微条");
     has(hAdmin, '<span class="ps-blbl">算</span>', "已占用 GPU 卡槽应标示算力微条");
     has(hAdmin, '<span class="ps-blbl">存</span>', "已占用 GPU 卡槽应标示显存微条");
@@ -1052,6 +1056,135 @@ module.exports = function register(ctx) {
     has(hNorm, 'class="bar prc-cpu-bar empty-bar"', "单机暂无用量时 CPU 条应使用灰色空态");
     const cpuBarM = hNorm.match(/class="bar pool-bar pool-bar-cpu"[\s\S]*?class="bar-fill" style="width:([\d.]+)%"/);
     ok(cpuBarM && Math.abs(parseFloat(cpuBarM[1]) - (20 / 30 * 100)) < 0.2, "全池 CPU 条应先逐机归一化并含待采集段，实际宽：" + (cpuBarM?.[1] || "none"));
+  });
+
+  t("overview", "#548 算力池三行水位条：GPU 去保活利用率 + 显存同卡多项目实测拆分 + CPU 含 GPU 任务按项目拆核与脱敏", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const mkGpu = (i, prefix, name, used, total, util) => ({i, uuid: `${prefix}-${i}`, name, used, total, free: total - used, util});
+    // 单台 2 卡机：
+    // - GPU 0（80 GiB）：同卡多项目并发：proj-a 16 GiB、proj-b 24 GiB、他人匿名 other_job 20 GiB、外部进程 4 GiB，空闲 16 GiB；利用率 h1=80%
+    // - GPU 1（80 GiB）：仅保活 1 GiB（去保活利用率 now=0, ka=85）；整机平均去保活利用率 = (80 + 0) / 2 = 40%
+    // - CPU 32 核，实测已用 16.0 核：proj-a GPU 任务占 8.0 核，他人 GPU 任务占 6.0 核，系统与其他占 2.0 核，空闲 16.0 核
+    const hShare = {
+      id: "srv-share", label: "srv-share（同卡共享）", pool_id: "shared", pool_label: "共有算力池",
+      worker_up: true, error: null, lease_end: NOW + 48 * 3600,
+      status: {
+        t: NOW - 5,
+        info: {
+          cpu_quota: 32, nproc: 64, cpu_used: 16.0,
+          gpus: [
+            mkGpu(0, "GPU-SH", "NVIDIA A100-SXM4-80GB", 65536, 81920, 90),
+            mkGpu(1, "GPU-SH", "NVIDIA A100-SXM4-80GB", 1024, 81920, 85),
+          ],
+        },
+        running: [
+          {project: "proj-a", name: "train", gpus: ["GPU-SH-0"], pid: 101, hold: false, t0: NOW - 1200, est_min: 60, use: {cores: 8.0, vram: 16384}},
+          {project: "proj-b", name: "train", gpus: ["GPU-SH-0"], pid: 102, hold: false, t0: NOW - 900, est_min: 45, use: {cores: 3.0, vram: 24576}},
+          {other: true, project: null, name: null, gpus: ["GPU-SH-0"], hold: false, t0: NOW - 600, use: {cores: 3.0, vram: 20480}},
+        ],
+        external: [],
+        gpu_procs: [
+          {uuid: "GPU-SH-0", owner: "job", project: "proj-a", job: "train", mb: 16384, pid: 101},
+          {uuid: "GPU-SH-0", owner: "job", project: "proj-b", job: "train", mb: 24576, pid: 102},
+          {uuid: "GPU-SH-0", owner: "other_job", mb: 20480},
+          {uuid: "GPU-SH-0", owner: "other", mb: 4096},
+          {uuid: "GPU-SH-1", owner: "keepalive", mb: 1024},
+        ],
+        queues: [],
+        waiting: [
+          {project: "proj-a", name: "alpha_wait", gpus: 1},
+          {project: "proj-b", name: "beta_wait", gpus: 1},
+        ],
+        overrides: [],
+      },
+      busy: [
+        {i: 0, now: 90, m10: 84, h1: 80, cov: 3600},
+        {i: 1, now: 0, m10: 0, h1: 0, cov: 3600, ka: 85},
+      ],
+    };
+    S.hosts = [hShare];
+    S.proj_meta = {
+      "proj-a": {title: "实验 A", person: "Alice"},
+      "proj-b": {title: "实验 B", person: "Bob"},
+    };
+    S.pool.pools[0].online = 1; S.pool.pools[0].total = 1; S.pool.pools[0].gpus = 2; S.pool.pools[0].free_gpus = 1;
+    S.pool.pools[0].hosts = [
+      {id: "srv-share", label: hShare.label, online: true, returned: false, drain: false, deadline: false, gpus: 2, free_gpus: 1, running: 3, queued: 2, until: null, lease_end: hShare.lease_end, util: 40.0, vram_used_mb: 66560, vram_total_mb: 163840},
+    ];
+
+    // 1. 管理员（proj-a 与 proj-b 均可见）视角：同卡并发显存按项目/他人/外部/空闲精确拆分；去保活算力 40%；CPU 按全部任务拆核；卡槽多项目与机架卡项目摘要含归属人
+    const A = accCtx(S, ADMIN_ME);
+    const hAdmin = page(A, "#/pool");
+    clean(hAdmin, "#548 管理员算力池三行水位条");
+    has(hAdmin, '<span class="pool-wb-lbl">算力</span>', "应渲染 GPU 利用率（算力）行");
+    has(hAdmin, '<span class="pool-wb-lbl">显存</span>', "应渲染显存分段行");
+    has(hAdmin, '<span class="pool-wb-lbl">CPU</span>', "应渲染 CPU 行");
+    // 算力行：全池平均去保活 40%，悬停含逐卡明细（#0 80% · #1 0%）与保活按 0 算说明
+    has(hAdmin, 'class="bar pool-bar pool-bar-util"', "算力行应复用 segBar");
+    has(hAdmin, "近 1 小时平均 <b class=\"num\">40%</b>", "全池去保活 GPU 利用率应为 40%（保活按 0 算）");
+    has(tips(hAdmin), "srv-share（同卡共享）：40%（2 卡，在跑 3 任务）— #0 80% · #1 0%", "算力行悬停应列出逐机与逐卡利用率及任务数");
+    has(tips(hAdmin), "1 张卡只有保活", "算力行应复用 utilText 保留保活口径说明");
+    // 显存行：proj-a 16.0 GiB、proj-b 24.0 GiB、他人占用 20.0 GiB、外部/占位 5.0 GiB（GPU0 外部 4G + GPU1 保活 1G）、空闲 95.0 / 160.0 GiB
+    has(hAdmin, "Alice · ", "带 proj_meta 时应展示项目归属人 Alice");
+    has(hAdmin, "Bob · ", "带 proj_meta 时应展示项目归属人 Bob");
+    has(hAdmin, "16.0</b><span class=\"mut\"> GiB</span>", "显存行应展示 proj-a 实测 16.0 GiB");
+    has(hAdmin, "24.0</b><span class=\"mut\"> GiB</span>", "显存行应展示 proj-b 实测 24.0 GiB");
+    has(hAdmin, "他人占用 <b class=\"num\">20.0</b><span class=\"mut\"> GiB</span>", "显存行应展示他人占用 20.0 GiB");
+    has(hAdmin, "外部/占位 <b class=\"num\">5.0</b><span class=\"mut\"> GiB</span>", "显存行应展示外部/保活 5.0 GiB");
+    has(hAdmin, "空闲 <b class=\"num\">95.0</b><span class=\"mut\"> / 160.0 GiB</span>", "显存行应展示全池空闲/总量 GiB");
+    // CPU 行：GPU 任务按项目拆核（proj-a 8.0 核、proj-b 3.0 核、他人占用 3.0 核、系统与其他 2.0 核、空闲 16.0 / 32.0 核）
+    has(hAdmin, "8.0</b><span class=\"mut\"> 核</span>", "CPU 行应将 GPU 任务核数归入 proj-a（8.0 核）");
+    has(hAdmin, "3.0</b><span class=\"mut\"> 核</span>", "CPU 行应将 GPU 任务核数归入 proj-b（3.0 核）");
+    has(hAdmin, "他人占用 <b class=\"num\">3.0</b><span class=\"mut\"> 核</span>", "CPU 行应展示他人占用 3.0 核");
+    has(hAdmin, "系统与其他 <b class=\"num\">2.0</b><span class=\"mut\"> 核</span>", "CPU 行应展示剩余核数归入「系统与其他」2.0 核");
+    has(hAdmin, "空闲 <b class=\"num\">16.0</b><span class=\"mut\"> / 32.0 核</span>", "CPU 行应展示空闲 16.0 / 32.0 核");
+    ok(!hAdmin.includes("系统与 GPU 任务"), "不应残留旧的「系统与 GPU 任务」文案");
+    // 机架卡：同卡多项目卡槽展示全部可见项目 + +他人，且紧凑项目摘要行展示在跑/排队
+    has(hAdmin, "+他人</span>", "同卡并跑他人任务时卡槽应标示 +他人");
+    has(hAdmin, 'class="prc-projs"', "机架卡应渲染紧凑项目摘要行");
+    has(hAdmin, '<span class="prc-pcnt num">1运·1等</span>', "机架卡项目摘要行应展示在跑与排队计数");
+
+    // 2. 普通池成员视角（仅 proj-a 可见，无 proj_meta）：proj-b 归入「他人占用」（显存 24+20=44.0 GiB，CPU 3+3=6.0 核），零泄露 proj-b
+    const SU = JSON.parse(JSON.stringify(S));
+    delete SU.proj_meta;
+    SU.projects = SU.projects.filter(p => p.id === "proj-a");
+    SU.colors = {"proj-a": "#7F77DD"};
+    SU.hosts[0].status.waiting = SU.hosts[0].status.waiting.filter(w => w.project === "proj-a");
+    if (SU.sched?.projects) SU.sched.projects = SU.sched.projects.filter(p => p.id === "proj-a");
+    if (SU.pool?.lists) SU.pool.lists = Object.fromEntries(Object.entries(SU.pool.lists).filter(([, v]) => v.project === "proj-a"));
+    delete SU.pool.pools[0].members;
+    const U = accCtx(SU, {...OWNER_ME, admin: false, own: ["proj-a"], pools: ["pool"], pool_member: true});
+    const hUser = page(U, "#/pool");
+    clean(hUser, "#548 普通池成员算力池三行水位条");
+    has(hUser, "16.0</b><span class=\"mut\"> GiB</span>", "普通成员应看到本人 proj-a 实测显存 16.0 GiB");
+    has(hUser, "他人占用 <b class=\"num\">44.0</b><span class=\"mut\"> GiB</span>", "普通成员看他人项目显存应准确合并归入他人占用 44.0 GiB");
+    has(hUser, "他人占用 <b class=\"num\">6.0</b><span class=\"mut\"> 核</span>", "普通成员看他人项目 CPU 核数应准确合并归入他人占用 6.0 核");
+    has(hUser, 'class="prc-projs"', "普通成员机架卡应仅展示本人项目摘要");
+    ok(!hUser.includes("proj-b") && !hUser.includes("beta_s0") && !hUser.includes("Bob"), "普通成员页面与悬停绝不得泄露他人项目名、任务名或归属人");
+
+    // 3. 老版本 worker（gpu_procs 无 project 字段、仅含同名 job="train" 且子进程 pid 不等于任务根 pid）兼容回归：不得把两项目全算给第一个项目
+    const SL = JSON.parse(JSON.stringify(S));
+    SL.hosts[0].status.gpu_procs = SL.hosts[0].status.gpu_procs.map(p => {
+      const q = {...p};
+      delete q.project;
+      if (q.pid) q.pid += 9000;
+      return q;
+    });
+    const L = accCtx(SL, ADMIN_ME);
+    const hLegacy = page(L, "#/pool");
+    clean(hLegacy, "#548 老 worker 同名跨项目显存分摊兼容");
+    has(hLegacy, "16.0</b><span class=\"mut\"> GiB</span>", "老 worker 无 project 时同名任务应按 use.vram 准确分摊 proj-a 16.0 GiB");
+    has(hLegacy, "24.0</b><span class=\"mut\"> GiB</span>", "老 worker 无 project 时同名任务应按 use.vram 准确分摊 proj-b 24.0 GiB");
+
+    // 4. 缺少 D.hosts 主机详情（仅 p.hosts 摘要）的优雅降级：使用 h.util 与 h.vram_used_mb / h.vram_total_mb
+    const SF = JSON.parse(JSON.stringify(SU));
+    SF.hosts = [];
+    const F = accCtx(SF, {...OWNER_ME, admin: false, own: ["proj-a"], pools: ["pool"], pool_member: true});
+    const hFall = page(F, "#/pool");
+    clean(hFall, "#548 仅摘要降级算力池水位条");
+    has(hFall, "40%</b>", "仅摘要降级时应复用 h.util 展示全池平均利用率");
+    has(hFall, "他人占用 <b class=\"num\">65.0</b><span class=\"mut\"> GiB</span>", "仅摘要降级时普通成员应把 vram_used_mb 归入他人占用");
+    has(hFall, "空闲 <b class=\"num\">95.0</b><span class=\"mut\"> / 160.0 GiB</span>", "仅摘要降级时应展示总显存与空闲显存");
   });
 
   ta("overview", "#448/#483 组内服务器侧栏平级子页、独立主机权限隔离、本人主机 worker 启停、Colab 子页与 #/me 收口", async () => {

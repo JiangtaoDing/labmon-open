@@ -347,7 +347,8 @@ def gpu_owners(apps, procs, owner, ka_full=None, no_ka=False):
         keep = (not no_ka) and any("keep_alive" in a for a in args)
         ext = keep and ka_full is not None and not ka_owned(args, cwd, ka_full)
         gp.append({"hpid": hp, "pid": cp, "mb": mb, "uuid": uu, "comm": procs[cp]["comm"] if cp in procs else None,
-                   "owner": "job" if j else "keepalive" if keep and not ext else "other", "ka": ext, "job": j["name"] if j else None, "_j": j})
+                   "owner": "job" if j else "keepalive" if keep and not ext else "other", "ka": ext,
+                   "job": j["name"] if j else None, "project": j.get("project") if j else None, "_j": j})
     return gp
 
 

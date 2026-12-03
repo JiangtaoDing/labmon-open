@@ -282,6 +282,8 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
     lease_end = (e or {}).get("lease_end")
     gs = (st.get("info") or {}).get("gpus") or []
     n_gpu = len(gs)
+    vram_used_mb = int(round(sum(float(g.get("used") or 0) for g in gs if isinstance(g, dict)))) if (online and gs) else 0
+    vram_total_mb = int(round(sum(float(g.get("total") or 0) for g in gs if isinstance(g, dict)))) if (online and gs) else 0
     free_g = _free_gpu_count(st) if online else 0
     ld = other_load(st, None) if online else {"running": 0, "queued": 0, "until": None}
     busy_list = (e or {}).get("busy") or []
@@ -294,6 +296,7 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
         "drain": drain, "deadline": deadline, "lease_end": lease_end,
         "gpus": n_gpu, "free_gpus": free_g, "running": ld["running"], "queued": ld["queued"],
         "until": ld["until"], "util": util,
+        "vram_used_mb": vram_used_mb, "vram_total_mb": vram_total_mb,
     }
 
 
