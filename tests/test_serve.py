@@ -2167,7 +2167,7 @@ class AuthTest(unittest.TestCase):
         for path in ("/fleet/op/renew", "/fleet/probe/x", "/renew/a/cancel"):
             self.assertTrue(route_of("POST", path).ops, path)
         self.assertEqual({r.path.pattern for r in ROUTES if r.method == "GET" and r.lan},
-                         {r"/api/admin/backup", r"/api/users", r"/api/pools/options"})   # 只在内网入口的读：冷备、账号与算力池管理（#17、#240）
+                         {r"/api/admin/backup", r"/api/admin/deploy", r"/api/users", r"/api/pools/options"})   # 只在内网入口的读：冷备、部署/自诊、账号与算力池管理（#17、#240、#536）
         self.assertEqual((login_url("/"), login_url("/p/a/"), login_url("/p/a")), ("login?next=", "../../login?next=p/a/", "../login?next=p/a"))
         for bad in ("//evil.example", "https://evil.example", "/abs", "../x", "a\\b", "p/../../x"):
             self.assertEqual(safe_next(bad), "", bad)

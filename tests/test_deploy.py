@@ -888,6 +888,15 @@ class RemoteTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
 
+    def get(self, port, path, tok=None):
+        hdrs = {"Authorization": f"Bearer {tok}"} if tok else {}
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="GET", headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, dict(r.headers.items()), json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers.items()), json.loads(e.read() or b"{}")
+
     def test_route_guards(self):
         """部署只在内网入口（公网入口 404）、只认管理员的 deploy 令牌；坏请求体 409。"""
         from fixtures import make_token
@@ -902,6 +911,53 @@ class RemoteTest(unittest.TestCase):
         code, d = self.post(lan, "/api/admin/deploy", self.tok, b)
         self.assertEqual(code, 409)                 # 是 base64、不是 bundle：git bundle verify 不过
         self.assertEqual(sh_git(self.srv, "rev-parse", "HEAD"), self.c1)
+
+    def test_get_deploy_diag_and_guards(self):
+        """#536：GET /api/admin/deploy 仅内网管理员 deploy 作用域可用；默认不含 diag 且零额外开销；?diag=1 附加只读自诊。"""
+        from fixtures import make_token
+        lan, pub = self.server.server_address[1], self.pub.server_address[1]
+
+        # 公网入口一律 404，未登录 401，普通用户与缺 deploy 作用域管理员 403
+        self.assertEqual(self.get(pub, "/api/admin/deploy", self.tok)[0], 404)
+        self.assertEqual(self.get(pub, "/api/admin/deploy?diag=1", self.tok)[0], 404)
+        self.assertEqual(self.get(lan, "/api/admin/deploy?diag=1")[0], 401)
+        self.assertEqual(self.get(lan, "/api/admin/deploy?diag=1", make_token("ann", "user", scopes=("read",)))[0], 403)
+        self.assertEqual(self.get(lan, "/api/admin/deploy?diag=1", make_token("bob", scopes=("read",)))[0], 403)
+
+        # 默认无参数及 diag=0：不调 deploy.diag()，返回不含 diag
+        with mock.patch.object(self.LD, "diag", side_effect=AssertionError("默认不应调用 diag")):
+            code, hdrs, body = self.get(lan, "/api/admin/deploy", self.tok)
+            self.assertEqual(code, 200)
+            self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+            self.assertNotIn("diag", body)
+            self.assertEqual(body["commit"], self.c1)
+            code0, _, body0 = self.get(lan, "/api/admin/deploy?diag=0", self.tok)
+            self.assertEqual(code0, 200)
+            self.assertNotIn("diag", body0)
+
+        # 带 ?diag=1：原状态字段不变，附加完整只读 diag 结构
+        code, hdrs, body = self.get(lan, "/api/admin/deploy?diag=1", self.tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+        self.assertEqual(body["commit"], self.c1)
+        diag = body["diag"]
+        self.assertIn("rss_mb", diag)
+        self.assertTrue(diag["rss_mb"] is None or isinstance(diag["rss_mb"], float))
+        self.assertIsInstance(diag["gc_counts"], list)
+        self.assertEqual(len(diag["gc_counts"]), 3)
+        self.assertIsInstance(diag["threads"], list)
+        self.assertGreaterEqual(len(diag["threads"]), 1)
+        for th in diag["threads"]:
+            self.assertTrue({"name", "tid", "ident", "daemon", "cpu_s", "stack"} <= set(th))
+            self.assertLessEqual(len(th["stack"]), self.LD.DIAG_STACK_DEPTH)
+            for fr in th["stack"]:
+                self.assertNotIn(os.sep, fr)
+        caches = diag["caches"]
+        self.assertTrue({"rows", "snap", "events_triage", "disk_view", "serve"} <= set(caches))
+        self.assertTrue({"overview", "proj_snap", "html", "records", "events", "host_series", "overview_occ", "disk_detail", "total_bytes"} <= set(caches["serve"]))
+        self.assertIsInstance(diag["top_files"], list)
+        # snapshot.json 在 state_root 下，应被 top_files 扫描到相对路径
+        self.assertTrue(any(it["path"] == "overview/snapshot.json" for it in diag["top_files"]))
 
     def test_deploy_tell_route_and_wait_delivery(self):
         """#275：POST /api/deploy/tell 鉴权（公网 404、非 deploy 令牌 403、备用看板 409）、仅发未归档活跃项目、--tell 过滤及 labmon wait 接收。"""
@@ -1301,6 +1357,153 @@ class TellSkillTest(unittest.TestCase):
         other = LD.tell_text("fedcba9", [], ["skills/other-skill/README.md"], restart=False, worker=False)
         self.assertEqual(other, "看板已部署到 fedcba9（已更新 skill）")
         self.assertNotIn("请重读对应文件", other)
+
+
+class DiagTest(unittest.TestCase):
+    """#536：deploy.diag() 与 /proc 解析、缓存汇总、大文件扫描及脱敏边界单测。"""
+
+    def test_rss_and_thread_stat_parsing(self):
+        from labmon import deploy as LD
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            st = d / "status"
+            st.write_text("Name:\tpython3\nVmSize:\t524288 kB\nVmRSS:\t262144 kB\nThreads:\t4\n", encoding="utf-8")
+            self.assertEqual(LD._rss_mb(st), 256.0)
+            self.assertIsNone(LD._rss_mb(d / "missing"))
+            st.write_text("Name:\tpython3\nVmRSS:\tnot-a-number kB\n", encoding="utf-8")
+            self.assertIsNone(LD._rss_mb(st))
+
+            # comm 含空格与括号：必须用 rfind(')') 定位后解析第 14/15 字段（utime + stime）
+            task_dir = d / "task"
+            (task_dir / "101").mkdir(parents=True)
+            (task_dir / "101" / "stat").write_text(
+                "101 (worker (pool) 1) S 1 2 3 4 5 6 7 8 9 10 150 50 0 0 20 0 1 0 999\n",
+                encoding="utf-8",
+            )
+            (task_dir / "102").mkdir(parents=True)
+            (task_dir / "102" / "stat").write_text(
+                "102 (idle) S 1 2 3 4 5 6 7 8 9 10 10 5 0 0 20 0 1 0 999\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(LD._thread_cpu_s(101, task_dir=task_dir, clk_tck=100), 2.0)
+            self.assertEqual(LD._thread_cpu_s(102, task_dir=task_dir, clk_tck=100), 0.15)
+            self.assertIsNone(LD._thread_cpu_s(999, task_dir=task_dir, clk_tck=100))
+            self.assertIsNone(LD._thread_cpu_s(None, task_dir=task_dir, clk_tck=100))
+
+            # 验证 _diag_threads 按 cpu_s 降序，且栈帧不含局部变量值
+            ev_ready = threading.Event()
+            ev_stop = threading.Event()
+
+            def _holder_worker():
+                secret_local = "TOP_SECRET_LOCAL_VALUE_999"  # noqa: F841
+                ev_ready.set()
+                ev_stop.wait(5)
+
+            t = threading.Thread(target=_holder_worker, name="diag-secret-thread", daemon=True)
+            t.start()
+            self.assertTrue(ev_ready.wait(2))
+            try:
+                cur_nid = getattr(threading.current_thread(), "native_id", None)
+                t_nid = getattr(t, "native_id", None)
+                if cur_nid is not None and t_nid is not None:
+                    for nid, ut, st_v in ((cur_nid, 30, 10), (t_nid, 500, 100)):
+                        (task_dir / str(nid)).mkdir(parents=True, exist_ok=True)
+                        (task_dir / str(nid) / "stat").write_text(
+                            f"{nid} (py (t)) R 1 2 3 4 5 6 7 8 9 10 {ut} {st_v} 0 0 20 0 1 0 999\n",
+                            encoding="utf-8",
+                        )
+                rows = LD._diag_threads(task_dir=task_dir, clk_tck=100)
+                if cur_nid is not None and t_nid is not None:
+                    self.assertEqual(rows[0]["name"], "diag-secret-thread")
+                    self.assertEqual(rows[0]["cpu_s"], 6.0)
+                target = next(r for r in rows if r["name"] == "diag-secret-thread")
+                self.assertLessEqual(len(target["stack"]), LD.DIAG_STACK_DEPTH)
+                self.assertNotIn("TOP_SECRET_LOCAL_VALUE_999", json.dumps(target, ensure_ascii=False))
+                self.assertTrue(any("_holder_worker" in f for f in target["stack"]))
+            finally:
+                ev_stop.set()
+                t.join(timeout=2)
+
+    def test_caches_and_top_files(self):
+        from labmon import deploy as LD, disk as DK, records as RC, serve as SV, state as ST
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "state"
+            ov = root / "overview"
+            ov.mkdir(parents=True)
+            ext = Path(td) / "outside_huge.bin"
+            ext.write_bytes(b"X" * (4 * 1024 * 1024))
+
+            # 创建 18 个常规文件 + 1 个超大 .lock + 1 个指向外部大文件的符号链接 + 含密钥内容的 users.json
+            for i in range(18):
+                (ov / f"f{i:02d}.dat").write_bytes(b"a" * ((i + 1) * 100 * 1024))
+            (ov / "huge.lock").write_bytes(b"L" * (5 * 1024 * 1024))
+            (ov / "link_outside.bin").symlink_to(ext)
+            (root / "users.json").write_text('{"secret": "SUPER_SECRET_CRED_123"}', encoding="utf-8")
+
+            top = LD._top_files(root)
+            self.assertEqual(len(top), LD.DIAG_TOP_FILES)
+            self.assertEqual(top[0]["path"], "overview/f17.dat")
+            self.assertGreaterEqual(top[0]["mb"], top[-1]["mb"])
+            paths = {it["path"] for it in top}
+            self.assertNotIn("overview/huge.lock", paths)
+            self.assertNotIn("overview/link_outside.bin", paths)
+            self.assertNotIn("SUPER_SECRET_CRED_123", json.dumps(top, ensure_ascii=False))
+
+            # 真实写入各进程内缓存，核对 _diag_caches 汇总与路径脱敏
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(root)}):
+                ev_path = ov / "events.jsonl"
+                tri_st = next(iter(RC.REPORT_TRIAGE_LABELS))
+                ev_path.write_text(
+                    f'{{"t":1,"kind":"report","id":"r1"}}\n{{"t":2,"kind":"report_triage","report_id":"r1","status":"{tri_st}"}}\n',
+                    encoding="utf-8",
+                )
+                snap_path = ov / "snapshot.json"
+                snap_path.write_text('{"generated":1,"hosts":[]}', encoding="utf-8")
+
+                def _clear_all():
+                    with ST._ROWS_CACHE_LOCK:
+                        ST._ROWS_CACHE.clear()
+                        RC._EVENTS_TRIAGE_CACHE.clear()
+                    with ST._SNAP_CACHE_LOCK:
+                        ST._SNAP_CACHE.clear()
+                    with DK._VIEW_CACHE_LOCK:
+                        DK._VIEW_CACHE.clear()
+                    with SV._RESP_CACHE_LOCK:
+                        for attr in ("_OVERVIEW_CACHE", "_PROJ_SNAP_CACHE", "_HTML_CACHE", "_RECORDS_CACHE",
+                                     "_EVENTS_RESP_CACHE", "_HOST_SERIES_CACHE", "_OVERVIEW_OCC_CACHE", "_DISK_DETAIL_CACHE"):
+                            getattr(SV, attr).clear()
+
+                _clear_all()
+                try:
+                    with DK._VIEW_CACHE_LOCK:
+                        DK._VIEW_CACHE[str(ov / "fleet/disk")] = ((1,), {"ok": True})
+                    RC._cached_events_with_triage()
+                    ST.snapshot()
+                    packed_small = SV._pack_response(b'{"a":1}')
+                    packed_big = SV._pack_response(b'{"x":"' + b"z" * 2048 + b'"}')
+                    SV._ver_cache_put(SV._OVERVIEW_CACHE, ("k",), (1,), packed_big, 4)
+                    SV._lru_put(SV._PROJ_SNAP_CACHE, str(snap_path), ((1, 1, 1), packed_small, "t", ()), 4)
+
+                    c = LD._diag_caches(root)
+                    self.assertEqual(c["rows"]["count"], 1)
+                    self.assertEqual(c["rows"]["raw_bytes"], ev_path.stat().st_size)
+                    self.assertEqual(c["rows"]["top"][0]["file"], "overview/events.jsonl")
+                    self.assertEqual(c["rows"]["top"][0]["rows"], 2)
+                    self.assertNotIn(str(root), json.dumps(c, ensure_ascii=False))
+                    self.assertEqual(c["snap"]["count"], 1)
+                    self.assertEqual(c["snap"]["raw_bytes"], snap_path.stat().st_size)
+                    self.assertEqual(c["events_triage"]["count"], 1)
+                    self.assertEqual(c["events_triage"]["triage_entries"], 1)
+                    self.assertEqual(c["disk_view"]["count"], 1)
+                    expected_ov = len(packed_big[1])
+                    expected_ps = len(packed_small[0])
+                    self.assertEqual(c["serve"]["overview"], {"count": 1, "bytes": expected_ov})
+                    self.assertEqual(c["serve"]["proj_snap"], {"count": 1, "bytes": expected_ps})
+                    self.assertEqual(c["serve"]["total_bytes"], expected_ov + expected_ps)
+                finally:
+                    _clear_all()
 
 
 if __name__ == "__main__":

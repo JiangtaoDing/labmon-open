@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import gc
+import heapq
+import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -183,6 +187,251 @@ def busy() -> dict:
 def status() -> dict:
     """GET /api/admin/deploy：在跑的代码、checkout 现在的提交、启动时刻、正在做的平台操作、这次启动以来日志里的 Traceback。"""
     return {**RUNNING, "head": head(), "busy": busy(), "tracebacks": tracebacks(log_text(None))}
+
+
+# ---------- 按需进程自诊（#536，只读、零副作用） ----------
+DIAG_STACK_DEPTH = 4
+DIAG_ROWS_TOP = 5
+DIAG_TOP_FILES = 15
+
+
+def _rss_mb(proc_status: Path = Path("/proc/self/status")) -> float | None:
+    """Linux 读 /proc/self/status 的 VmRSS（MiB，保留 2 位小数）；非 Linux 或读取失败返回 None。"""
+    try:
+        text = proc_status.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return round(int(parts[1]) / 1024.0, 2)
+                except ValueError:
+                    return None
+    return None
+
+
+def _thread_cpu_s(native_id: int | None, task_dir: Path = Path("/proc/self/task"), clk_tck: float | None = None) -> float | None:
+    """Linux 读 /proc/self/task/<native_id>/stat 解析 utime+stime 换算累计 CPU 秒数；comm 含括号与空格须用 rfind(')') 定位。"""
+    if native_id is None:
+        return None
+    if clk_tck is None:
+        try:
+            clk_tck = float(os.sysconf("SC_CLK_TCK"))
+        except (AttributeError, OSError, ValueError):
+            return None
+    if clk_tck <= 0:
+        return None
+    try:
+        raw = (task_dir / str(native_id) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rp = raw.rfind(")")
+    if rp < 0:
+        return None
+    rest = raw[rp + 1:].split()
+    # 字段 1=pid, 2=(comm), rest[0]=字段 3(state), ..., rest[11]=字段 14(utime), rest[12]=字段 15(stime)
+    if len(rest) <= 12:
+        return None
+    try:
+        ticks = int(rest[11]) + int(rest[12])
+    except ValueError:
+        return None
+    return round(ticks / clk_tck, 2)
+
+
+def _stack_frames(frame, depth: int = DIAG_STACK_DEPTH) -> list[str]:
+    """提取栈顶最多 depth 帧（仅 basename:lineno funcname，绝不含局部变量或参数值）。"""
+    out: list[str] = []
+    cur = frame
+    while cur is not None and len(out) < depth:
+        code = cur.f_code
+        out.append(f"{os.path.basename(code.co_filename)}:{cur.f_lineno} {code.co_name}")
+        cur = cur.f_back
+    return out
+
+
+def _diag_threads(task_dir: Path = Path("/proc/self/task"), clk_tck: float | None = None) -> list[dict]:
+    """枚举活跃 Python 线程，附栈顶摘要与 Linux 累计 CPU 秒数，按 cpu_s 降序排列。"""
+    if clk_tck is None:
+        try:
+            clk_tck = float(os.sysconf("SC_CLK_TCK"))
+        except (AttributeError, OSError, ValueError):
+            clk_tck = None
+    frames = sys._current_frames()
+    rows: list[dict] = []
+    try:
+        for t in threading.enumerate():
+            ident = t.ident
+            nid = getattr(t, "native_id", None)
+            rows.append({
+                "name": t.name,
+                "tid": nid if nid is not None else ident,
+                "ident": ident,
+                "daemon": bool(t.daemon),
+                "cpu_s": _thread_cpu_s(nid, task_dir=task_dir, clk_tck=clk_tck),
+                "stack": _stack_frames(frames.get(ident)) if ident is not None else [],
+            })
+    finally:
+        del frames
+    rows.sort(key=lambda r: (r["cpu_s"] is None, -(r["cpu_s"] or 0.0), r["name"]))
+    return rows
+
+
+def _rel_cache_name(key: str, root: Path) -> str:
+    """缓存键路径脱敏：优先相对 state_root() 路径，否则仅保留文件名，绝不暴露宿主机绝对路径。"""
+    p = Path(key)
+    try:
+        return p.relative_to(root).as_posix()
+    except ValueError:
+        pass
+    try:
+        return p.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return p.name or key
+
+
+def _packed_bytes(entry) -> int:
+    if not isinstance(entry, tuple) or len(entry) < 2:
+        return 0
+    packed = entry[1]
+    if not isinstance(packed, tuple) or len(packed) < 2:
+        return 0
+    raw, gz = packed[0], packed[1]
+    return (len(raw) if isinstance(raw, (bytes, bytearray)) else 0) + (len(gz) if isinstance(gz, (bytes, bytearray)) else 0)
+
+
+def _diag_caches(root: Path) -> dict:
+    """安全汇总进程内核心缓存的条目数与字节估算（仅持锁浅快照，绝不抛异常）。"""
+    from . import disk as DK
+    from . import records as RC
+    from . import state as ST
+
+    rows_info: dict = {"count": 0, "raw_bytes": 0, "top": []}
+    try:
+        with ST._ROWS_CACHE_LOCK:
+            ritems = list(ST._ROWS_CACHE.items())
+        parsed = []
+        total_raw = 0
+        for k, v in ritems:
+            raw_b = int(v[0][2]) if isinstance(v, tuple) and len(v) >= 4 and isinstance(v[0], tuple) and len(v[0]) >= 3 else 0
+            n_rows = len(v[3]) if isinstance(v, tuple) and len(v) >= 4 else 0
+            total_raw += raw_b
+            parsed.append((raw_b, n_rows, _rel_cache_name(str(k), root)))
+        parsed.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        rows_info = {
+            "count": len(ritems),
+            "raw_bytes": total_raw,
+            "top": [{"file": fn, "rows": nr, "raw_bytes": rb} for rb, nr, fn in parsed[:DIAG_ROWS_TOP]],
+        }
+    except Exception:  # noqa: BLE001
+        pass
+
+    snap_info: dict = {"count": 0, "raw_bytes": 0}
+    try:
+        with ST._SNAP_CACHE_LOCK:
+            svals = list(ST._SNAP_CACHE.values())
+        snap_info = {
+            "count": len(svals),
+            "raw_bytes": sum(int(v[0][2]) for v in svals if isinstance(v, tuple) and v and isinstance(v[0], tuple) and len(v[0]) >= 3),
+        }
+    except Exception:  # noqa: BLE001
+        pass
+
+    triage_info: dict = {"count": 0, "triage_entries": 0}
+    try:
+        with ST._ROWS_CACHE_LOCK:
+            tvals = list(RC._EVENTS_TRIAGE_CACHE.values())
+        triage_info = {
+            "count": len(tvals),
+            "triage_entries": sum(len(v[3]) for v in tvals if isinstance(v, tuple) and len(v) >= 4 and isinstance(v[3], dict)),
+        }
+    except Exception:  # noqa: BLE001
+        pass
+
+    disk_info: dict = {"count": 0}
+    try:
+        with DK._VIEW_CACHE_LOCK:
+            disk_info = {"count": len(DK._VIEW_CACHE)}
+    except Exception:  # noqa: BLE001
+        pass
+
+    serve_names = (
+        ("overview", "_OVERVIEW_CACHE"),
+        ("proj_snap", "_PROJ_SNAP_CACHE"),
+        ("html", "_HTML_CACHE"),
+        ("records", "_RECORDS_CACHE"),
+        ("events", "_EVENTS_RESP_CACHE"),
+        ("host_series", "_HOST_SERIES_CACHE"),
+        ("overview_occ", "_OVERVIEW_OCC_CACHE"),
+        ("disk_detail", "_DISK_DETAIL_CACHE"),
+    )
+    serve_info: dict = {alias: {"count": 0, "bytes": 0} for alias, _ in serve_names}
+    serve_total = 0
+    try:
+        from . import serve as SV
+        with SV._RESP_CACHE_LOCK:
+            snaps = {alias: list(getattr(SV, attr, {}).values()) for alias, attr in serve_names}
+        for alias, vals in snaps.items():
+            b = sum(_packed_bytes(v) for v in vals)
+            serve_info[alias] = {"count": len(vals), "bytes": b}
+            serve_total += b
+    except Exception:  # noqa: BLE001
+        pass
+    serve_info["total_bytes"] = serve_total
+
+    return {
+        "rows": rows_info,
+        "snap": snap_info,
+        "events_triage": triage_info,
+        "disk_view": disk_info,
+        "serve": serve_info,
+    }
+
+
+def _top_files(root: Path, limit: int = DIAG_TOP_FILES) -> list[dict]:
+    """只读遍历 state_root() 取前 limit 个最大文件（os.scandir，跳过符号链接与 *.lock，绝不读文件内容）。"""
+    if not root.exists():
+        return []
+    found: list[tuple[int, str]] = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    try:
+                        if ent.is_symlink():
+                            continue
+                        if ent.is_dir(follow_symlinks=False):
+                            stack.append(Path(ent.path))
+                        elif ent.is_file(follow_symlinks=False):
+                            if ent.name.endswith(".lock"):
+                                continue
+                            sz = ent.stat(follow_symlinks=False).st_size
+                            rel = os.path.relpath(ent.path, root).replace(os.sep, "/")
+                            found.append((sz, rel))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    top = heapq.nsmallest(limit, found, key=lambda x: (-x[0], x[1]))
+    return [{"path": rel, "mb": round(sz / 1048576, 2)} for sz, rel in top]
+
+
+def diag() -> dict:
+    """GET /api/admin/deploy?diag=1：按需返回轻量只读进程自诊（内存、线程栈与 CPU、进程内缓存、状态目录大文件）。"""
+    from . import state as ST
+
+    root = ST.state_root()
+    return {
+        "rss_mb": _rss_mb(),
+        "gc_counts": list(gc.get_count()),
+        "threads": _diag_threads(),
+        "caches": _diag_caches(root),
+        "top_files": _top_files(root),
+    }
 
 
 def apply(b64: str) -> dict:

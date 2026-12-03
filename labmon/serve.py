@@ -25,7 +25,7 @@
                             reset {"name"}（回设置码；这人的会话与令牌一并失效，#18）、revoke {"name", "id"?}、remove {"name"}：管理员，只在内网入口（#17）
 
 部署（#164，deploy.py；管理员的 deploy 作用域）：
-    GET  /api/admin/deploy  在跑的提交（commit）、checkout 现在的（head）、启动时刻、正在做的平台操作（busy）、这次启动以来日志里的 Traceback
+    GET  /api/admin/deploy[?diag=1]  只在内网入口：在跑的提交（commit）、checkout 现在的（head）、启动时刻、正在做的平台操作（busy）、这次启动以来日志里的 Traceback；带 diag=1 另附轻量只读进程自诊 diag（#536）
     POST /api/admin/deploy {"bundle": git bundle 的 base64}  只在内网入口：快进 checkout 的 main（不是快进、平台操作在做时 409），改了代码的等平台操作做完后重启
     POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}  只在内网入口（仅主服务，#275）：部署验收通过后经 records.tell 通知未归档活跃实验会话
     POST /api/worker/start {"host"}  双路径鉴权（#483）：管理员限内网入口 + deploy/admin 作用域，普通用户限本人名下独立外部主机（不限入口），回 {"rc", "out"}
@@ -1798,7 +1798,11 @@ class Handler(BaseHTTPRequestHandler):
             except ConfigError as x:
                 return self._json(409, {"error": str(x)})
         if path == "/api/admin/deploy":
-            return self._json(200, DP.status())
+            qs = parse_qs(urlsplit(self.path).query)
+            out = DP.status()
+            if (qs.get("diag") or [""])[0].strip() == "1":
+                out = {**out, "diag": DP.diag()}
+            return self._json(200, out)
         if path == "/api/agent/poll":
             if self.board.shutdown_ev.is_set():
                 return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
@@ -3441,7 +3445,7 @@ ROUTES = [
     _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）
     _R("POST", r"/api/ephemeral/cleanup", ("project", U.ACCOUNT), own="ephemeral_cleanup"),  # 清理已结束临时主机记录（#366）
     _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop"),  # 临时主机单向远程停机（#288）
-    _R("GET", r"/api/admin/deploy", "deploy", admin=True),             # 部署（#164）：在跑哪个提交、平台操作、日志里的 Traceback
+    _R("GET", r"/api/admin/deploy", "deploy", admin=True, lan=True),   # 部署与按需只读自诊（#164、#536）：只在内网入口
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
     _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口
     _R("POST", r"/api/deploy/tell", "deploy", admin=True, lan=True),   # 部署验收通过后经 records.tell 通知活跃实验会话（#275）

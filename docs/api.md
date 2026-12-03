@@ -106,7 +106,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /sched/(weight\|focus\|unfocus)`、`/api/override/(focus\|unfocus)`（调度权重与优先，#16） | `project`，只给管理员 |
 | `POST /sched/…`、`/project/…`、`/reg/…`、`/p/<id>/collect`；`PUT /api/project/<id>/config` | `project`（含 `POST /project/compute` 设置项目可用算力范围，按 `users.need_project` 核，仅主服务可写，#357） |
 | `POST /collect` | `project` 或 `deploy`，只给管理员（普通用户用 `POST /p/<id>/collect` 采自己的项目） |
-| `GET /api/admin/deploy` | `deploy`，只给管理员 |
+| `GET /api/admin/deploy` | `deploy`，只给管理员，只在内网入口（支持可选 `?diag=1` 按需返回轻量只读进程自诊，#164、#536） |
 | `GET /api/admin/backup`（冷备，回 `.tar.gz`） | `backup`，只给管理员，只在内网入口（#17） |
 | `POST /api/admin/deploy`、`/api/deploy/tell` | `deploy`，只给管理员，只在内网入口（`/api/deploy/tell` 仅主服务可写，备用看板回 409） |
 | `POST /api/worker/start` | 双路径鉴权（`own="worker_ctrl"`，#483、#481）：管理员须在内网入口且具 `deploy`（或 `admin`）作用域（公网回 404），且对个人主机经 `users.need_host_manage` 严格仅放行机主本人（被共享管理员同样 403）；普通用户可用 `project` 令牌或浏览器会话对本人名下独立外部主机（`users.need_external_host`）自助启动 worker（不限内网/公网入口），非本人主机/集群机/公共固定机一律 403；仅主服务可写（备用回 409） |
@@ -225,7 +225,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 | 请求 | 回 |
 |---|---|
-| `GET /api/admin/deploy` | `{"commit"（在跑的）, "started", "head"（checkout 现在的）, "busy"（正在做平台操作的服务器）, "tracebacks"（这次启动以来服务日志里每个 Traceback 的异常行）}` |
+| `GET /api/admin/deploy[?diag=1]` | `{"commit"（在跑的）, "started", "head"（checkout 现在的）, "busy"（正在做平台操作的服务器）, "tracebacks"（这次启动以来服务日志里每个 Traceback 的异常行）}`；仅在内网入口可用（`admin=True, lan=True`）。默认无参数时响应与开销完全不变；仅传入 `?diag=1` 时额外附加只读自诊字段 `diag`（`rss_mb`、`gc_counts`、`threads`（活跃线程名/ID/daemon/Linux 累计 CPU 秒数与最多 4 帧 `文件名:行号 函数名`，不含局部变量值）、`caches`（`rows`/`snap`/`events_triage`/`disk_view`/`serve` 各缓存条目数与字节估算）、`top_files`（状态根目录前 15 个最大文件的相对路径与 MiB，跳过符号链接与 `*.lock`，不读文件内容），绝不暴露任何密钥/凭据，#536） |
 | `POST /api/admin/deploy {"bundle": git bundle 的 base64}` | `{"old", "new", "commits", "files", "restart", "worker", "msg"}`；不部署回 409 与原因 |
 | `POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}` | `{"notified", "skipped", "text", "msg"}`：部署验收通过后经 `records.tell(pid, "deploy", text, src="部署")` 通知未归档活跃项目（`projects` 指定时仅发指定活跃项目）并唤醒全局采集；仅主服务可写，备用看板回 409（#275） |
 | `POST /api/worker/start {"host"}` | `{"rc", "out", "err"}`：拉起这台的 worker（推上去的是 checkout 里 main 上已提交的版本）；`labmon worker start` 与部署脚本（本机、远端模式）都经它 |
