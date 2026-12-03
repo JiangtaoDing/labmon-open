@@ -683,7 +683,7 @@ const GAP_S = 600;
 let EV = {events: {}, occ: {}, colors: {}};   // 经 serve 打开时取 events.json：主机 30 天事件、同机别的项目的占用与配色（本项目的存储在快照的 storage）
 const evs = h => EV.events?.[h] || [];
 tlInit({get: (k, d) => LS.get(k, d), set: (k, v) => LS.set(k, v), now: () => NOW, draw: () => drawTimeline(),
-  all: () => { const js = D.jobs.filter(j => !inPool(j)); return tlSpan([...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)], js.map(jobT1).filter(Boolean)); },
+  all: () => { const js = D.jobs.filter(j => !inPool(j)); return tlSpan([...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)], [...js.map(jobT1).filter(Boolean), ...(D.hosts || []).map(ephemeralTtlEnd).filter(Boolean)]); },
   near: () => D.jobs.filter(j => !inPool(j)).map(j => [jobT0(j), jobT1(j), j.status === "running" || j.status === "queued"])});
 
 // 临时指令事件 → {act, okind, target, until, at, glob}：worker 记事件时就带这些字段；glob 是项目级的（所有主机，serve.proj_events 标的），
@@ -847,7 +847,8 @@ function tlItems(c) {
     ["warn", "暂停/drain/续租", sw(bandRect("warn", 0, 2, 22, 8)), "drain、暂停、续租截止"],
     ["ret", "跑完就还", sw(bandRect("ret", 0, 2, 22, 8)), "跑完就还（画到预计归还）"],
     ["nospan", "未采集", sw(bandRect("nospan", 0, 2, 22, 8)), "labmon 没在采集"],
-    ["restart", "重开/重排", sw(tickLine(6, 0, 12), 12), "换容器、续租、作废重排"]];
+    ["restart", "重开/重排", sw(tickLine(6, 0, 12), 12), "换容器、续租、作废重排"],
+    ephemeralTtlLegend()];
 }
 function timelineCard() {
   return `<div class="card" style="margin-top:10px"><div class="row" style="flex-wrap:wrap"><span class="hd">时间线</span><span class="sm mut" id="tllegend"></span><span class="sp"></span>
@@ -1144,6 +1145,7 @@ function hostRow(host, hb, ev, y, h, c) {
     c.seen.add("restart");
     s += tickLine(c.X(x.t), y, th) + `<rect x="${c.X(x.t) - 4}" y="${y}" width="8" height="${th}" fill="transparent" ${tip(x.text)}/>`;
   }
+  s += ephemeralTtlLine(host, y, h, c, NOW);
   return s;
 }
 // 同机别的项目的占用情况（工作台 occupancy：已跑的、在跑的、worker 推演的排队，含 GPU 与纯 CPU 任务，#244），重叠的分道；本项目的车道空着时看这一行就知道资源被谁占着
@@ -1262,6 +1264,7 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
     const n = m.xs.length, list = m.xs.slice(0, 8).map(x => `${ts(x.t0)} ${x.name}（${dur(x.min * 60)}）`).join("\n");
     s += attemptMark((m.x0 + m.x1) / 2, y + h - 6, n, `style="cursor:default" ${tip(`失败的尝试${n > 1 ? ` ${n} 次` : ""}（后来重跑成功的也留着）\n${list}${n > 8 ? `\n… 另 ${n - 8} 次` : ""}`)}`);
   }
+  s += ephemeralTtlLine(hostOf(l.away || l.host), y, h, c, NOW);
   if (l.away) return s;
   if (l.paused && c.R > 20) s += `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--warn)">⏸ 已暂停</text>`;
   else if (beyond && c.R > 20) s += `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--fg)">→ ${ts(beyond)}</text>`;

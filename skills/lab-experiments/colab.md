@@ -171,8 +171,21 @@
 
 ### 步骤 6：断连续跑、网页远程安全停机与强制 `colab stop` 收尾
 1. **断连 / 被回收后续跑**：超过 180s 无心跳看板自动标 `down`、把残留 `running` 结转 `failed` 并触发 `ephemeral_down:`（含 `artifact_dir`）唤醒 `labmon wait`。开新实例、挂载 Drive、核对 `<artifact_dir>/ckpt.pt` 完整性后，用相同 `--job` / `--artifact-dir` 和 `--resume` 续跑即可。
-2. **网页远程安全停机止损**：在看板主机详情页或「我的账号 → 概览 → 我的 Colab」点「停止实例」（或调用 `POST /api/ephemeral/<host_id>/stop`，仅本人有写权限的项目可用），看板记录 `want_stop` 并在下次心跳（≤30s）返回 `action: "stop"`。`labmon_ephemeral.py run` 收到后会向子进程发 `SIGTERM`、等 `--grace` 回写 checkpoint、上报终态并**自动尝试 `google.colab.runtime.unassign()`** 释放实例止损（即使未传 `--unassign`；Notebook `track()` 模式也可在循环里检查 `run.stop_requested` 提前保存并退出）。
-3. **强制收尾与清理看板记录**：实验跑完或提前中止后，**必须确认执行 `colab stop`（对应 `-s` / `--config`）** 并复核 `colab usage` 活跃数归零，避免 `--unassign` 在极端断网下未生效而持续空烧 CU；顺手执行 `labmon colab sync` 同步最新余额给看板。
+2. **24h 截止屏障、临期预警与客户端剩余时间检查**：
+   - 看板时间线上会为在线临时实例绘制 24h 参考释放屏障（`started_at + 24h`，与实验室服务器租期线区分）。当实例连续运行满 22h（距 24h 上限 ≤ 2h），或当前在跑任务按估算剩余时间明显将越过 24h 释放线时，看板会发出 `ephemeral_ttl_warn:<主机>:<实例>` 告警（同时推送实验会话与用户）：请立即确认 checkpoint 已原子同步至 Google Drive、勿在该实例继续新开任务，并准备新开实例续跑。
+   - 多任务 / 多 seed 循环脚本在开下一个任务前，可直接调用 `labmon_ephemeral.remaining_seconds(max_hours=24.0)`（或 `tr.remaining_seconds(max_hours=24.0)`）检查剩余安全窗口，不足时提前退出并换新实例：
+     ```python
+     import labmon_ephemeral
+
+     for seed in seeds:
+         if labmon_ephemeral.remaining_seconds(max_hours=24.0) < 2 * 3600:
+             print("剩余窗口不足 2 小时，提前收尾换新实例")
+             break
+         with labmon_ephemeral.track(project="proj-a", job=f"exp_s{seed}") as tr:
+             ...
+     ```
+3. **网页远程安全停机止损**：在看板主机详情页或「我的账号 → 概览 → 我的 Colab」点「停止实例」（或调用 `POST /api/ephemeral/<host_id>/stop`，仅本人有写权限的项目可用），看板记录 `want_stop` 并在下次心跳（≤30s）返回 `action: "stop"`。`labmon_ephemeral.py run` 收到后会向子进程发 `SIGTERM`、等 `--grace` 回写 checkpoint、上报终态并**自动尝试 `google.colab.runtime.unassign()`** 释放实例止损（即使未传 `--unassign`；Notebook `track()` 模式也可在循环里检查 `run.stop_requested` 提前保存并退出）。
+4. **强制收尾与清理看板记录**：实验跑完或提前中止后，**必须确认执行 `colab stop`（对应 `-s` / `--config`）** 并复核 `colab usage` 活跃数归零，避免 `--unassign` 在极端断网下未生效而持续空烧 CU；顺手执行 `labmon colab sync` 同步最新余额给看板。
    - 正常结束或经 `--unassign` / 远程停止释放的实例，看板会自动标为「已释放」并在总览折叠弱化（区别于心跳超时「已离线」告警）。
    - 如需立即从看板移除已结束（已释放或已离线）的临时主机记录（**保留 30 天 `usage.jsonl` 用量历史**，活跃在线实例自动拦截不删），可在网页总览/主机详情页/「我的 Colab」点「清理记录」，或在终端执行：
      ```bash

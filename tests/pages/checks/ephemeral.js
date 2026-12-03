@@ -531,4 +531,49 @@ module.exports = function register(ctx) {
     has(subOk, "剩 82 CU · 0 CU/hr");
     ok(!subOk.includes("快照已过时"), "归零同步后子页标题徽标应恢复正常");
   });
+
+  t("overview", "#561 临时主机 24h 参考释放屏障、时间线图例与悬停文案（工作台 + 项目页）", () => {
+    const snap561 = JSON.parse(JSON.stringify(OVEPH));
+    const now = snap561.generated;
+    const labHost = snap561.hosts.find(h => !h.ephemeral && !h.pool && h.status?.info?.gpus?.length);
+    if (labHost) labHost.lease_end = now + 10 * 3600;
+    const C = ovCtx(snap561, RR);
+    // 1) common.js 唯一实现 ephemeralTtlEnd / ephemeralUptime 口径验证
+    ok(run(C, 'EPHEMERAL_MAX_H === 24 && EPHEMERAL_MAX_S === 86400'), "前端统一 24h 常量");
+    const t1 = run(C, 'ephemeralTtlEnd(D.hosts.find(h => h.id === "colab-t4-01"))');
+    ok(Math.abs(t1 - (now + 20.5 * 3600)) < 2, "在线临时主机应返回 ttl_end");
+    ok(run(C, 'ephemeralTtlEnd(D.hosts.find(h => h.id === "colab-l4-down"))') === null, "离线临时主机不返回 ttl_end");
+    ok(run(C, 'ephemeralTtlEnd(D.hosts.find(h => h.id === "colab-l4-rel"))') === null, "已释放临时主机不返回 ttl_end");
+    ok(run(C, `ephemeralTtlEnd({ephemeral: true, ok: true, started_at: ${now - 3600}})` ) === now + 23 * 3600, "缺失 ttl_end 时按 started_at + 24h 回退");
+    const upOnline = run(C, `ephemeralUptime(D.hosts.find(h => h.id === "colab-t4-01"), ${now})`);
+    ok(upOnline.end === t1 && upOnline.rem > 0 && upOnline.tip.includes("参考 24h 释放时刻") && upOnline.tip.includes("剩余约"), "ephemeralUptime 在线返回 end/rem 与参考释放悬停");
+    const upOver = run(C, `ephemeralUptime({ephemeral: true, ok: true, started_at: ${now - 25 * 3600}}, ${now})`);
+    ok(upOver.tip.includes("已达 24h 参考上限"), "超过 24h 时悬停说明已达参考上限而非负数");
+
+    // 2) 工作台时间线：切到「全部」窗口包住 ttl_end 并展开全部卡，验证琥珀色 24h 屏障与红色租期线同图清晰区分
+    page(C, "#/");
+    run(C, 'ST.set("tlIdle", false); TL.cfg.set("tl", "all"); tlFollow();');
+    const ovTl = el(C, "tlbox").innerHTML;
+    const ovKey = el(C, "tlkey").innerHTML;
+    clean(ovTl, "#561 overview timeline");
+    has(ovTl, 'class="tl-ephttl"', "工作台时间线应绘制在线临时主机 24h 截止虚线");
+    has(ovTl, 'stroke="var(--warn)" stroke-dasharray="5 3"', "24h 屏障须与红色租期线样式区分");
+    has(ovTl, "24h 参考释放", "工作台时间线 24h 屏障悬停应含参考释放说明");
+    has(ovTl, "剩余约", "工作台时间线 24h 屏障悬停应含剩余时长");
+    has(ovKey, "24h 参考释放", "工作台时间线图例应展示 24h 参考释放");
+    has(ovTl, 'stroke="var(--bad)" stroke-dasharray="3 2"', "实验室服务器租期线样式不变");
+    has(ovKey, "租期到期", "工作台时间线图例应同时区分租期到期与 24h 参考释放");
+
+    // 3) 项目页时间线：在线临时主机（colab-t4-01）渲染 24h 屏障，离线/已释放不渲染
+    const P = pjCtx(PJEPH, EVN);
+    run(P, 'TL.cfg.set("tl", "all"); tlFollow();');
+    const pjTl = el(P, "tlbox").innerHTML;
+    const pjKey = el(P, "tlkey").innerHTML;
+    clean(pjTl, "#561 project timeline");
+    has(pjTl, 'class="tl-ephttl"', "项目页时间线应绘制在线临时主机 24h 截止虚线");
+    has(pjTl, "临时 colab-t4-01 24h 参考释放", "项目页时间线悬停应标明在线临时主机");
+    ok(!pjTl.includes("临时 colab-l4-down 24h 参考释放"), "离线临时主机不应绘制 24h 屏障");
+    ok(!pjTl.includes("临时 colab-l4-rel 24h 参考释放"), "已释放临时主机不应绘制 24h 屏障");
+    has(pjKey, "24h 参考释放", "项目页时间线图例应展示 24h 参考释放");
+  });
 };

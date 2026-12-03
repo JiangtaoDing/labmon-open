@@ -684,6 +684,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                   "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
                   "instance_id": p.get("instance_id") if p else None,
                   "started_at": p.get("started_at") if p else None,
+                  "ttl_end": (p.get("ttl_end") if p.get("ttl_end") is not None else EP.ttl_end(p.get("started_at"))) if (p and online) else None,
                   "down_at": p.get("down_at") if (p and not online) else None,
                   "accel": p.get("accel") if p else None,
                   "cu_rate": p.get("cu_rate") if p else None}
@@ -1638,23 +1639,65 @@ NO_WORK_WAKE_S = 86400   # 项目跑空后这么久内给实验会话那条 no_w
 
 
 def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> None:
-    """推模式临时主机专属告警（#213）：运行中失联/被回收（ephemeral_down，to=both）与同项目多实例重复 job_id（ephemeral_dup，to=agent）。"""
+    """推模式临时主机专属告警（#213、#561）：
+    - ephemeral_down（to=both）：运行中失联/被回收；
+    - ephemeral_ttl_warn（to=both）：在线且连续运行满 22h（距 24h 上限 ≤ 2h），或在跑任务预计结束明显越过 24h 释放线；
+    - ephemeral_dup（to=agent）：同项目多实例重复 job_id。"""
     alerts = snap["alerts"]
+    lane_host = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     for hd in snap["hosts"]:
-        if not hd.get("ephemeral") or hd.get("ok") or hd.get("released"):
+        if not hd.get("ephemeral") or hd.get("released"):
             continue
         p = raw_by_host.get(hd["id"]) or {}
-        lost = p.get("lost_jobs") or []
-        if not lost:
+        if not hd.get("ok"):
+            lost = p.get("lost_jobs") or []
+            if not lost:
+                continue
+            names = "、".join(x["id"] for x in lost)
+            arts = list(dict.fromkeys(x["artifact_dir"] for x in lost if x.get("artifact_dir")))
+            art_s = f"；产物目录：{'、'.join(arts)}" if arts else ""
+            why = hd.get("error") or "心跳超时"
+            page_msg = f"临时主机 {hd['label']} 失联离线（{why}），中断任务：{names}{art_s}"
+            agent_msg = f"{page_msg}。请确认旧实例已离线后，在新 Colab 实例挂载云盘并从产物目录的 ckpt/latest.pt 续跑"
+            iid = p.get("instance_id") or "none"
+            alerts.append(alert(f"ephemeral_down:{hd['id']}:{iid}", "both", agent_msg, page_msg))
             continue
-        names = "、".join(x["id"] for x in lost)
-        arts = list(dict.fromkeys(x["artifact_dir"] for x in lost if x.get("artifact_dir")))
+        end_ts = hd.get("ttl_end") if hd.get("ttl_end") is not None else EP.ttl_end(hd.get("started_at"))
+        if end_ts is None:
+            continue
+        end_f = float(end_ts)
+        left_s = end_f - t
+        near_limit = left_s <= EP.TTL_WARN_LEFT_S
+        running_on_host = [
+            j for j in snap["jobs"]
+            if j.get("status") == "running" and (j.get("host") or lane_host.get(j.get("lane"))) == hd["id"]
+        ]
+        over_jobs = [
+            j for j in running_on_host
+            if j.get("eta_ts") is not None and j.get("eta_source") != "无估时"
+            and float(j["eta_ts"]) > end_f + EP.TTL_OVERRUN_MARGIN_S
+        ]
+        if not (near_limit or over_jobs):
+            continue
+        max_h_s = f"{EP.MAX_RUN_HOURS:g}h"
+        reasons: list[str] = []
+        if left_s <= 0:
+            reasons.append(f"已达 {max_h_s} 参考上限（参考释放时刻 {fmt_time(end_f)}）")
+        elif near_limit:
+            run_s = max(0.0, t - float(hd["started_at"])) if hd.get("started_at") else max(0.0, EP.MAX_RUN_S - left_s)
+            reasons.append(f"已连续运行 {fmt_dur(run_s)}，距 {max_h_s} 参考释放（{fmt_time(end_f)}）仅剩 {fmt_dur(left_s)}")
+        if over_jobs:
+            names = "、".join(j["id"] for j in over_jobs)
+            max_eta = max(float(j["eta_ts"]) for j in over_jobs)
+            reasons.append(f"在跑任务 {names} 预计 {fmt_time(max_eta)} 结束，将越过 {max_h_s} 参考释放线（{fmt_time(end_f)}）约 {fmt_dur(max_eta - end_f)}")
+        art_src = over_jobs or running_on_host
+        arts = list(dict.fromkeys(j["artifact_dir"] for j in art_src if j.get("artifact_dir")))
         art_s = f"；产物目录：{'、'.join(arts)}" if arts else ""
-        why = hd.get("error") or "心跳超时"
-        page_msg = f"临时主机 {hd['label']} 失联离线（{why}），中断任务：{names}{art_s}"
-        agent_msg = f"{page_msg}。请确认旧实例已离线后，在新 Colab 实例挂载云盘并从产物目录的 ckpt/latest.pt 续跑"
-        iid = p.get("instance_id") or "none"
-        alerts.append(alert(f"ephemeral_down:{hd['id']}:{iid}", "both", agent_msg, page_msg))
+        head = f"临时主机 {hd['label']} 临近 {max_h_s} 参考释放上限：{'；'.join(reasons)}"
+        page_msg = f"{head}。请确认 checkpoint 已同步 Google Drive，勿在该实例继续新开任务并准备新开实例续跑"
+        agent_msg = f"{head}{art_s}。请确认 checkpoint 已原子同步至 Google Drive，勿在该实例再开新任务；如当前任务无法在释放前跑完，请准备新开 Colab 实例挂载云盘续跑"
+        iid = hd.get("instance_id") or p.get("instance_id") or "none"
+        alerts.append(alert(f"ephemeral_ttl_warn:{hd['id']}:{iid}", "both", agent_msg, page_msg))
     for jid, xs in sorted(EP.duplicate_jobs(cfg["id"], t).items()):
         hosts_s = "、".join(f"{x['label']}（{x['instance_id']}）" for x in xs)
         arts = list(dict.fromkeys(x["artifact_dir"] for x in xs if x.get("artifact_dir")))

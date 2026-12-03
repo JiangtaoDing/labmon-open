@@ -655,10 +655,37 @@ function ephemeralBadge(h) {
   const text = colab ? (acc ? `Colab · ${acc}` : "Colab") : "临时";
   return `<span class="badge b-mute" ${tip(lines.join("\n"))}>${esc(text)}</span>`;
 }
-// 临时主机已跑时长（相对 24h 参考上限，#281、#366）：在线按 now 递增，已结束按停机/最后心跳时刻冻结为「共跑 Xh」
+// 临时主机 24h 参考上限与已跑时长（唯一实现，#281、#366、#561）：
+// 在线按 now 递增并给出参考释放时刻 started_at + 24h；已结束按停机/最后心跳时刻冻结为「共跑 Xh」
+const EPHEMERAL_MAX_H = 24, EPHEMERAL_MAX_S = EPHEMERAL_MAX_H * 3600;
+function ephemeralTtlEnd(h) {
+  if (!h?.ephemeral) return null;
+  const up = !!(h?.worker_up ?? h?.ok);
+  if (!up || h?.released) return null;
+  if (h?.ttl_end != null && Number.isFinite(Number(h.ttl_end))) return Number(h.ttl_end);
+  const s = h?.started_at || h?.status?.info?.started;
+  return s && Number.isFinite(Number(s)) && Number(s) > 0 ? Number(s) + EPHEMERAL_MAX_S : null;
+}
+function ephemeralTtlTip(h, end, now) {
+  const rem = now != null ? end - now : null;
+  const remStr = rem == null ? "" : rem > 0 ? `（剩余约 ${dur(rem)}）` : `（已达 ${EPHEMERAL_MAX_H}h 参考上限）`;
+  return `${hostShort(h)} ${EPHEMERAL_MAX_H}h 参考释放：${ts(end)}${remStr}\n临时实例最长连续运行参考 ${EPHEMERAL_MAX_H}h（与实验室服务器租期区分），请提前确认 checkpoint 已同步 Google Drive，临近上限勿再开长任务`;
+}
+function ephemeralTtlLine(h, y, hh, c, now) {
+  const end = ephemeralTtlEnd(h);
+  if (end == null || end < c.t0 || end > c.t1) return "";
+  c.seen.add("eph_ttl");
+  const x = c.X(end);
+  return `<line class="tl-ephttl" x1="${x}" x2="${x}" y1="${y}" y2="${y + hh}" stroke="var(--warn)" stroke-dasharray="5 3" stroke-width="1.5"/>`
+    + `<rect class="tl-ephttl-hit" x="${x - 4}" y="${y}" width="8" height="${hh}" fill="transparent" ${tip(ephemeralTtlTip(h, end, now))}/>`;
+}
+function ephemeralTtlLegend() {
+  return ["eph_ttl", `${EPHEMERAL_MAX_H}h 参考释放`, tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--warn)" stroke-dasharray="5 3" stroke-width="1.5"/>`, 12),
+    `临时主机（如 Colab）最长连续运行参考 ${EPHEMERAL_MAX_H}h 截止线，与实验室服务器租期线区分`];
+}
 function ephemeralUptime(h, now) {
   const s = h?.started_at || h?.status?.info?.started;
-  if (!s || !now) return {html: `<span class="mut">临时实例</span>`, tip: "推模式临时实例（无固定租期）"};
+  if (!s || !now) return {html: `<span class="mut">临时实例</span>`, tip: "推模式临时实例（无固定租期）", end: null, rem: null};
   const up = !!(h?.worker_up ?? h?.ok);
   const endT = up ? now : (h?.health?.since || h?.down_at || h?.status?.t || now);
   const span = Math.max(0, endT - s);
@@ -669,13 +696,19 @@ function ephemeralUptime(h, now) {
     return {
       html: `<span class="mut">共跑 ${hTxt}h</span>`,
       tip: `实例 ${ts(s)} 启动，${st.label}于 ${ts(endT)}（共运行 ${dur(span)}）`,
+      end: null,
+      rem: null,
     };
   }
-  const txt = `已跑 ${hTxt}h / 24h`;
+  const end = ephemeralTtlEnd(h), rem = end != null ? end - now : null;
+  const txt = `已跑 ${hTxt}h / ${EPHEMERAL_MAX_H}h`;
   const col = hrs >= 23 ? "color:var(--bad);font-weight:600" : hrs >= 20 ? "color:var(--warn);font-weight:600" : "";
+  const ttlPart = end != null ? `，参考 ${EPHEMERAL_MAX_H}h 释放时刻 ${ts(end)}（${rem > 0 ? `剩余约 ${dur(rem)}` : `已达 ${EPHEMERAL_MAX_H}h 参考上限`}）` : "";
   return {
     html: `<span${col ? ` style="${col}"` : ""}>${txt}</span>`,
-    tip: `实例 ${ts(s)} 启动，已运行 ${dur(span)}（Colab 最长连续运行参考 24h，请确保 checkpoint 原子写入 Google Drive）`,
+    tip: `实例 ${ts(s)} 启动，已运行 ${dur(span)}${ttlPart}（Colab 最长连续运行参考 ${EPHEMERAL_MAX_H}h，请确保 checkpoint 原子写入 Google Drive）`,
+    end,
+    rem,
   };
 }
 // 个人 Colab 手动到期/刷新日提醒（#281）

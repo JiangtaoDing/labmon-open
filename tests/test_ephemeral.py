@@ -3189,5 +3189,174 @@ class EphemeralAttachAndSyncHintTest(unittest.TestCase):
             self.assertIn("仅在线 1 台", lines4[1])
 
 
+class TestEphemeralTtl561(unittest.TestCase):
+    """#561：24h 参考上限统一计算、临期/越线预警告警（ephemeral_ttl_warn）与客户端 remaining_seconds 辅助。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state = self.root / "state"
+        self.cfg_dir = self.root / "cfg"
+        self.cfg_dir.mkdir()
+        self.proj_dir = self.root / "proj-a"
+        self.proj_dir.mkdir()
+        (self.cfg_dir / "hosts.toml").write_text("", encoding="utf-8")
+        (self.proj_dir / "monitor.toml").write_text(
+            'id = "proj-a"\ntitle = "Colab TTL 测试"\ninterval = 60\nrefresh = 60\n',
+            encoding="utf-8",
+        )
+        self._env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.state),
+            "LABMON_HOSTS": str(self.cfg_dir / "hosts.toml"),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        self._env.start()
+        LS.set_marker(True, "test")
+        PJ.put_config("proj-a", (self.proj_dir / "monitor.toml").read_text(encoding="utf-8"), {}, None, owner="alice")
+
+    def tearDown(self):
+        self._env.stop()
+        self._tmp.cleanup()
+
+    def test_ttl_end_and_client_remaining_seconds(self):
+        self.assertEqual(EP.MAX_RUN_HOURS, 24.0)
+        self.assertEqual(EP.MAX_RUN_S, 86400)
+        self.assertEqual(LE.DEFAULT_MAX_HOURS, 24.0)
+        s0 = 1_793_700_000.0
+        self.assertEqual(EP.ttl_end(s0), s0 + 86400.0)
+        self.assertEqual(EP.ttl_end(s0, max_hours=12.0), s0 + 12 * 3600.0)
+        self.assertIsNone(EP.ttl_end(None))
+        self.assertIsNone(EP.ttl_end(True))
+        self.assertIsNone(EP.ttl_end(-1.0))
+        self.assertIsNone(EP.ttl_end(float("nan")))
+        self.assertIsNone(EP.ttl_end(s0, max_hours=-1.0))
+
+        # 客户端模块级 remaining_seconds
+        self.assertEqual(LE.remaining_seconds(started_at=s0, now=s0 + 10 * 3600.0), 14 * 3600.0)
+        self.assertEqual(LE.remaining_seconds(started_at=s0, max_hours=12.0, now=s0 + 10 * 3600.0), 2 * 3600.0)
+        self.assertEqual(LE.remaining_seconds(started_at=s0, now=s0 + 26 * 3600.0), 0.0)
+        with mock.patch.object(LE, "detect_started_at", return_value=s0):
+            self.assertEqual(LE.remaining_seconds(now=s0 + 22 * 3600.0), 2 * 3600.0)
+        for bad in (-1.0, float("nan"), float("inf"), True, "bad"):
+            with self.assertRaises(ValueError):
+                LE.remaining_seconds(started_at=s0, max_hours=bad, now=s0 + 60.0)
+
+        # EphemeralTracker.remaining_seconds 委托同一实现
+        tr = LE.EphemeralTracker(
+            url="https://board.example.com", token="tok", project="proj-a", job="j1",
+            host_id="colab-rem-1", started_at=s0, poster=lambda *a, **k: (200, {"ok": True}),
+        )
+        self.assertEqual(tr.remaining_seconds(now=s0 + 23 * 3600.0), 3600.0)
+        self.assertEqual(tr.remaining_seconds(max_hours=24.0, now=s0 + 25 * 3600.0), 0.0)
+
+    def _collect_snap(self, now: float) -> dict:
+        cfg = PJ.load_cfg("proj-a")
+        recs = EP.project_hosts("proj-a", now)
+        for rec in recs:
+            hid = rec["host_id"]
+            cfg["hosts"].append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None})
+            cfg["queues"].append({
+                "id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}",
+                "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
+                "name": f"临时 · {rec.get('label') or hid}", "state_dir": None, "logs_dir": None, "hide_done_hours": 24,
+            })
+        probes = {h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if h.get("ephemeral")}
+        with mock.patch("labmon.collect.time.time", return_value=now):
+            return C.build(cfg, probes, self.proj_dir / "out", glob_snap={"hosts": [], "projects": []})
+
+    def test_ttl_end_and_ttl_warn_integration(self):
+        """真实上游集成断言：push() -> overview_hosts() / as_probe() -> collect.build() 全链路。"""
+        now = 1_793_800_000.0
+
+        def _mk(hid: str, iid: str, started_at: float, jobs: list[dict], **extra) -> dict:
+            p = _sample_payload(host_id=hid, instance_id=iid, project="proj-a", jobs=jobs)
+            p.update(client_t=now, started_at=started_at)
+            p.update(extra)
+            return p
+
+        # 1) 正常在线（已跑 10h，任务预计还剩 2h，未满 22h 且不越线）：带 ttl_end，不报 ephemeral_ttl_warn
+        EP.push(_mk(
+            "colab-ok", "inst-ok", now - 10 * 3600,
+            [{"id": "j_short", "status": "running", "gpus": [0], "start_ts": now - 600, "est_min": 130.0}],
+        ), who="alice", t=now)
+
+        # 2) 条件 A：已连续运行 22.5h（距 24h 仅剩 1.5h <= 2h），即使无在跑任务也触发 ephemeral_ttl_warn
+        EP.push(_mk("colab-near", "inst-near", now - 22.5 * 3600, []), who="alice", t=now)
+
+        # 3) 条件 B：已跑 20h（未满 22h），但在跑任务预计还要 6h，明显越过 24h 线（超出约 2h > 15m）
+        EP.push(_mk(
+            "colab-over", "inst-over", now - 20 * 3600,
+            [{
+                "id": "j_long", "status": "running", "gpus": [0],
+                "start_ts": now - 1800, "est_min": 390.0,
+                "artifact_dir": "/content/drive/MyDrive/labmon/proj-a/runs/j_long",
+            }],
+        ), who="alice", t=now)
+
+        # 4) 无估时任务（已跑 18h，无 est_min 无 progress）：不触发条件 B 误报
+        EP.push(_mk(
+            "colab-noest", "inst-noest", now - 18 * 3600,
+            [{"id": "j_noest", "status": "running", "gpus": [0], "start_ts": now - 600}],
+        ), who="alice", t=now)
+
+        # 5) 已超过 24h 仍在线（已跑 24.5h）：文案标明已达 24h 参考上限
+        EP.push(_mk("colab-past", "inst-past", now - 24.5 * 3600, []), who="alice", t=now)
+
+        # 验证 overview_hosts() 与 collect.build() 的 ttl_end 一致性
+        ov_hosts = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now)}
+        self.assertEqual(ov_hosts["colab-ok"]["ttl_end"], now + 14 * 3600)
+        self.assertEqual(ov_hosts["colab-near"]["ttl_end"], now + 1.5 * 3600)
+
+        snap = self._collect_snap(now)
+        hosts_by_id = {h["id"]: h for h in snap["hosts"]}
+        self.assertEqual(hosts_by_id["colab-ok"]["ttl_end"], ov_hosts["colab-ok"]["ttl_end"])
+        self.assertEqual(hosts_by_id["colab-near"]["ttl_end"], ov_hosts["colab-near"]["ttl_end"])
+
+        alerts = {a["key"]: a for a in snap["alerts"]}
+        self.assertNotIn("ephemeral_ttl_warn:colab-ok:inst-ok", alerts)
+        self.assertNotIn("ephemeral_ttl_warn:colab-noest:inst-noest", alerts)
+
+        a_near = alerts.get("ephemeral_ttl_warn:colab-near:inst-near")
+        self.assertIsNotNone(a_near)
+        self.assertEqual(a_near["to"], "both")
+        self.assertIn("Google Drive", a_near["msg"])
+        self.assertIn("Google Drive", a_near["page"])
+        self.assertIn("仅剩", a_near["page"])
+
+        a_over = alerts.get("ephemeral_ttl_warn:colab-over:inst-over")
+        self.assertIsNotNone(a_over)
+        self.assertEqual(a_over["to"], "both")
+        self.assertIn("j_long", a_over["page"])
+        self.assertIn("越过 24h 参考释放线", a_over["page"])
+        self.assertIn("/content/drive/MyDrive/labmon/proj-a/runs/j_long", a_over["msg"])
+
+        a_past = alerts.get("ephemeral_ttl_warn:colab-past:inst-past")
+        self.assertIsNotNone(a_past)
+        self.assertIn("已达 24h 参考上限", a_past["page"])
+
+        # 6) 优雅释放（released=True）与心跳超时离线（ok=False）不再产生 ephemeral_ttl_warn 且 ttl_end=None
+        EP.push(_mk(
+            "colab-near", "inst-near", now - 22.5 * 3600, [],
+            client_t=now + 10, closing=True, released=True, release_reason="主动换机释放",
+        ), who="alice", t=now + 10)
+        # 让 colab-over 心跳超时（> 180s）
+        t_later = now + 240.0
+        ov_later = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_later)}
+        self.assertIsNone(ov_later["colab-near"]["ttl_end"])
+        self.assertIsNone(ov_later["colab-over"]["ttl_end"])
+
+        snap_later = self._collect_snap(t_later)
+        hosts_later = {h["id"]: h for h in snap_later["hosts"]}
+        self.assertIsNone(hosts_later["colab-near"]["ttl_end"])
+        self.assertIsNone(hosts_later["colab-over"]["ttl_end"])
+        later_keys = {a["key"] for a in snap_later["alerts"]}
+        self.assertNotIn("ephemeral_ttl_warn:colab-near:inst-near", later_keys)
+        self.assertNotIn("ephemeral_ttl_warn:colab-over:inst-over", later_keys)
+        # 失联且有 running 任务的 colab-over 仍正常报 ephemeral_down
+        self.assertIn("ephemeral_down:colab-over:inst-over", later_keys)
+
+
 if __name__ == "__main__":
     unittest.main()

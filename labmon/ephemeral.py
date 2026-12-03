@@ -61,6 +61,10 @@ LAST_LINE_MAX = 200
 RELEASE_REASON_MAX = 120
 ARTIFACT_DIR_MAX = 256
 CLOUD_LOW_GB = 1.0
+MAX_RUN_HOURS = 24.0
+MAX_RUN_S = int(MAX_RUN_HOURS * 3600)
+TTL_WARN_LEFT_S = 2 * 3600
+TTL_OVERRUN_MARGIN_S = 15 * 60
 OVERVIEW_HIDE_S = 3600
 OVERVIEW_LOST_HIDE_S = 24 * 3600
 PURGE_S = 7 * 86400
@@ -834,6 +838,20 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     return resp, wake
 
 
+def ttl_end(started_at: float | None, *, max_hours: float = MAX_RUN_HOURS) -> float | None:
+    """在线临时主机 24h 参考释放时刻（唯一实现，#561）：started_at + max_hours * 3600。"""
+    if started_at is None or isinstance(started_at, bool) or isinstance(max_hours, bool):
+        return None
+    try:
+        s = float(started_at)
+        mh = float(max_hours)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(s) and math.isfinite(mh)) or s <= 0.0 or mh < 0.0:
+        return None
+    return round(s + mh * 3600.0, 3)
+
+
 def _job_eta(j: dict, prog_map: dict, pid: str, t: float) -> float:
     """为总览时间线计算临时主机上运行中任务的预计结束时刻。"""
     pj = prog_map.get((pid, j["id"]))
@@ -948,7 +966,8 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
         entry = {
             "id": hid, "label": rec.get("label") or hid, "ephemeral": True,
             "project": pid, "instance_id": rec["instance_id"],
-            "started_at": started_at, "accel": rec.get("accel"), "cu_rate": rec.get("cu_rate"),
+            "started_at": started_at, "ttl_end": ttl_end(started_at) if online else None,
+            "accel": rec.get("accel"), "cu_rate": rec.get("cu_rate"),
             "released": released, "release_reason": release_reason,
             "want_stop": bool(rec.get("want_stop")) if online else False,
             "stop_by": rec.get("stop_by") if (online and rec.get("want_stop")) else None,
@@ -1018,6 +1037,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
             "used": int(max(0.0, s["total_gb"] - s["avail_gb"]) * GIB),
         } for s in storage
     }
+    started_at = rec.get("started_at") or rec.get("first_seen")
     probe = {
         "t": rec["last_seen"],
         "ephemeral": True,
@@ -1025,7 +1045,8 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
         "released": released,
         "release_reason": release_reason,
         "instance_id": rec["instance_id"],
-        "started_at": rec.get("started_at") or rec.get("first_seen"),
+        "started_at": started_at,
+        "ttl_end": ttl_end(started_at) if online else None,
         "accel": rec.get("accel"),
         "cu_rate": rec.get("cu_rate"),
         "down_at": rec.get("down_at"),

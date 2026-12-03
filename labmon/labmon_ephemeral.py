@@ -61,6 +61,7 @@ BUSY_WIN_S = 3600.0
 WIN_MIN_SAMPLES = 3
 CPU_MIN_DT_S = 0.5
 DEFAULT_TTL = 180
+DEFAULT_MAX_HOURS = 24.0
 DEFAULT_GRACE = 15
 DEFAULT_ATTACH_POLL = 0.5
 ATTACH_LOG_TAIL_BYTES = 32 * 1024
@@ -546,6 +547,42 @@ def detect_started_at(now: Optional[float] = None) -> float:
     return round(cur, 3)
 
 
+def remaining_seconds(
+    started_at: Optional[float] = None,
+    max_hours: float = DEFAULT_MAX_HOURS,
+    now: Optional[float] = None,
+) -> float:
+    """估算当前临时实例距最长连续运行参考上限（默认 24h）的剩余秒数（下限 0.0）。
+
+    供多任务/多 seed 循环脚本在开下一个任务前判断剩余窗口；不传 started_at 时自动调 detect_started_at()。
+    """
+    if isinstance(max_hours, bool):
+        raise ValueError("max_hours 必须为非负数字")
+    try:
+        mh = float(max_hours)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_hours 必须为非负数字") from exc
+    if math.isnan(mh) or math.isinf(mh) or mh < 0.0:
+        raise ValueError("max_hours 不能为负数或非有限数")
+    if now is not None and isinstance(now, bool):
+        raise ValueError("now 必须为有限数字")
+    cur = time.time() if now is None else float(now)
+    if math.isnan(cur) or math.isinf(cur):
+        raise ValueError("now 必须为有限数字")
+    if started_at is None:
+        start = detect_started_at(cur)
+    else:
+        if isinstance(started_at, bool):
+            raise ValueError("started_at 必须为有限数字")
+        try:
+            start = float(started_at)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("started_at 必须为有限数字") from exc
+        if math.isnan(start) or math.isinf(start):
+            raise ValueError("started_at 必须为有限数字")
+    return max(0.0, round(start + mh * 3600.0 - cur, 3))
+
+
 def _validate_unassign_delay(value: Any) -> float:
     """校验延迟释放宽限秒数（允许非负 int/float，拒绝 bool、负数、NaN 与 inf）。"""
     if isinstance(value, bool):
@@ -768,6 +805,10 @@ class EphemeralTracker:
     def cancel_unassign_delay(self) -> None:
         """中断当前宽限期等待并跳过自动释放（供外部信号或测试显式取消）。"""
         self._delay_cancel.set()
+
+    def remaining_seconds(self, max_hours: float = DEFAULT_MAX_HOURS, now: Optional[float] = None) -> float:
+        """返回当前实例距最长连续运行参考上限（默认 24h）的剩余秒数（下限 0.0）。"""
+        return remaining_seconds(started_at=self.started_at, max_hours=max_hours, now=now)
 
     def progress(self, current: int, total: int, line: Optional[str] = None) -> None:
         """手动更新当前任务的进度（Notebook 模式常用）。"""

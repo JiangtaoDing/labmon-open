@@ -136,10 +136,11 @@ const HELP_SECTIONS = [
         ],
       },
       {
-        h: "免 Drive 宽限期、事后补挂与脱离 kernel 防回收",
+        h: "免 Drive 宽限期、事后补挂与 24h 截止预警",
         items: [
           "运行短实验时可不挂载 Google Drive，在宽限期内直接上报心跳与结果，减少反复授权和 I/O 卡顿。",
           "推荐把长任务放到脱离 notebook kernel 的子进程中并配合客户端心跳上报，避免页面断连导致任务丢失或被误判空转回收；若训练已直接跑起但漏包 run，可用 labmon_ephemeral.py attach --pid <PID> [--log <PATH>] 零中断补挂监控与日志进度。",
+          "在线实例在工作台与项目页时间线上会绘制琥珀色虚线 24h 参考释放屏障（与实验室服务器红色租期线区分）；连续运行满 22h 或在跑任务预计越过 24h 释放线时，会同时推送用户与实验会话预警（ephemeral_ttl_warn），提醒及时同步 checkpoint 并准备换新实例。",
         ],
       },
       {

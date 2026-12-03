@@ -455,8 +455,8 @@ function ensureOverviewOcc() {
   });
 }
 tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), now: () => D.generated, draw: () => drawTimeline(),
-  all: () => { const hs = TLH?.hs || [], xs = hs.flatMap(h => occOf(h.id));     // 「全部」也包住租期到期，看排队跑不跑得完
-    return tlSpan(xs.map(x => x.t0), [...xs.map(x => x.t1), ...hs.map(h => h.lease_end).filter(Boolean)]); },
+  all: () => { const hs = TLH?.hs || [], xs = hs.flatMap(h => occOf(h.id));     // 「全部」也包住租期到期与在线临时主机 24h 参考释放线，看排队跑不跑得完
+    return tlSpan(xs.map(x => x.t0), [...xs.map(x => x.t1), ...hs.map(h => h.lease_end).filter(Boolean), ...hs.map(ephemeralTtlEnd).filter(Boolean)]); },
   near: () => (TLH?.hs || []).flatMap(h => occOf(h.id)).map(x => [x.t0, x.t1, x.st === "run" || x.st === "plan"])});
 function drawTimeline() {
   const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH) return;
@@ -521,7 +521,8 @@ function drawTimeline() {
   const firstProj = [...used].find(p => p !== "__other__");
   tlShow(box, rows, {markers: marks, sepGap: grp ? 6 : 5, grpBar: grp, lw: grp ? (box.clientWidth < 600 ? 90 : 124) : 0, more,
     items: () => [...occItems(firstProj ? color(firstProj) : "var(--faint)"),
-    ["lease", "租期到期", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-dasharray="3 2" stroke-width="1.5"/>`, 12)]]});
+    ["lease", "租期到期", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-dasharray="3 2" stroke-width="1.5"/>`, 12)],
+    ephemeralTtlLegend()]});
   const lg = document.getElementById("tllegend");
   if (lg) lg.innerHTML = [...used].map(p => p === "__other__"
     ? `<span class="nw"><span class="dot" style="background:var(--faint)"></span> 他人占用</span>`
@@ -550,6 +551,7 @@ function cardRow(h, g, xs, lay, y, hh, c, isFirst = true) {
     s += `<line x1="${c.X(h.lease_end)}" x2="${c.X(h.lease_end)}" y1="${y}" y2="${y + hh}" stroke="var(--bad)" stroke-dasharray="3 2" stroke-width="1.5"/>
       <rect x="${c.X(h.lease_end) - 4}" y="${y}" width="8" height="${hh}" fill="transparent" ${tip(`${hostShort(h)} 租期到 ${ts(h.lease_end)}`)}/>`;
   }
+  s += ephemeralTtlLine(h, y, hh, c, D.generated);
   return s;
 }
 
