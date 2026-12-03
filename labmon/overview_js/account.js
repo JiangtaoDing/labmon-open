@@ -853,7 +853,8 @@ function myColabBody(M, where = "me", opts = {}) {
   const curDrw = route().drw;
   const instList = liveColabs.length
     ? `<div class="ulist colab-inst-list">${liveColabs.map(h => {
-        const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, "");
+        const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, ""), st = ephemeralState(h, now);
+        const graceTag = st.kind === "grace" ? ` <span class="badge b-warn" ${tip(st.tip)}>${esc(st.label)}</span>` : "";
         const cloud = (h.storage || []).find(x => x.kind === "cloud");
         const driveHtml = cloud
           ? ` · <span style="${cloud.avail_gb < 1 ? "color:var(--bad);font-weight:600" : ""}">${esc(cloud.label)} 剩 ${g1(cloud.avail_gb)}/${g1(cloud.total_gb)} GiB</span>`
@@ -864,7 +865,7 @@ function myColabBody(M, where = "me", opts = {}) {
         const dh = DH.host(h.id);
         const sel = curDrw?.k === "host" && curDrw.id === h.id ? " sel" : "";
         return `<div class="urow sm-row colab-row-click${sel}" data-drw="${esc(dh)}" tabindex="0" role="button" aria-label="${esc(h.label || h.id)} 的详情"><div class="u">${icon("cloud")}<div class="t">
-          <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)}${projHtml ? ` <span class="sm mut">· ${projHtml}</span>` : ""}
+          <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)}${graceTag}${projHtml ? ` <span class="sm mut">· ${projHtml}</span>` : ""}
           <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${driveHtml}</div>${stopMsg}${stopErr}</div></div>
           <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephStopPop(h, where)}</div></div>`;
       }).join("")}</div>`

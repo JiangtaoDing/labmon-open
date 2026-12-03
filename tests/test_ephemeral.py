@@ -2547,12 +2547,14 @@ class EphemeralAttachAndSyncHintTest(unittest.TestCase):
         att_opts = _opt_map(choices["attach"])
         self.assertIn("--log-file", run_opts)
         self.assertNotIn("--log-file", att_opts)
+        self.assertIn("--fail-grace", run_opts)
+        self.assertNotIn("--fail-grace", att_opts)
         self.assertIn("--pid", att_opts)
         self.assertIn("--log", att_opts)
         self.assertNotIn("--pid", run_opts)
         self.assertNotIn("--log", run_opts)
 
-        run_common = {k: v for k, v in run_opts.items() if k != "--log-file"}
+        run_common = {k: v for k, v in run_opts.items() if k not in ("--log-file", "--fail-grace")}
         att_common = {k: v for k, v in att_opts.items() if k not in ("--pid", "--log")}
         self.assertEqual(run_common, att_common)
         for required_common in (
@@ -3356,6 +3358,412 @@ class TestEphemeralTtl561(unittest.TestCase):
         self.assertNotIn("ephemeral_ttl_warn:colab-over:inst-over", later_keys)
         # 失联且有 running 任务的 colab-over 仍正常报 ephemeral_down
         self.assertIn("ephemeral_down:colab-over:inst-over", later_keys)
+
+
+class TestEphemeralFailGrace(unittest.TestCase):
+    """#570：失败热停保修窗口 --fail-grace 客户端行为矩阵、服务端 grace_until 与告警联动。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._env = {
+            "LABMON_STATE": str(self.root / "state"),
+            "LABMON_HOSTS": str(self.root / "hosts.toml"),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        }
+        self._old_env = {k: os.environ.get(k) for k in self._env}
+        os.environ.update(self._env)
+        (self.root / "hosts.toml").write_text("", encoding="utf-8")
+        LS.set_marker(True, "test")
+        PJ.put_config(
+            "proj-a",
+            'id = "proj-a"\ntitle = "测试项目 A"\ninterval = 60\nrefresh = 60\n',
+            {},
+            None,
+            owner="alice",
+        )
+        self._p_lease = mock.patch.object(LS, "need", return_value=None)
+        self._p_lease.start()
+
+    def tearDown(self):
+        self._p_lease.stop()
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def _collect_snap(self, now: float) -> dict:
+        cfg = PJ.load_cfg("proj-a")
+        recs = EP.project_hosts("proj-a", now)
+        for rec in recs:
+            hid = rec["host_id"]
+            cfg["hosts"].append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None})
+            cfg["queues"].append({
+                "id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}",
+                "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
+                "name": f"临时 · {rec.get('label') or hid}", "state_dir": None, "logs_dir": None, "hide_done_hours": 24,
+            })
+        probes = {h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if h.get("ephemeral")}
+        sd = self.root / "proj_out"
+        sd.mkdir(parents=True, exist_ok=True)
+        with mock.patch("labmon.collect.time.time", return_value=now):
+            return C.build(cfg, probes, sd, glob_snap={"hosts": [], "projects": []})
+
+    def test_fail_grace_validation_and_cli_parsing(self):
+        """参数校验：API 与 CLI 均拒绝 bool/负数/NaN/inf，合法正数正确透传。"""
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            for bad in (True, False, -1, -0.1, float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    LE.EphemeralTracker(
+                        url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                        job="bad_fg", fail_grace=bad,
+                    )
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf):
+            with self.assertRaises(SystemExit) as cm:
+                LE.main([
+                    "run", "--url", "http://127.0.0.1:9", "--token", "lm_test",
+                    "--project", "proj-a", "--job", "cli_bad_fg",
+                    "--fail-grace", "-10", "--", sys.executable, "-c", "print('ok')",
+                ])
+        self.assertEqual(cm.exception.code, 2)
+
+        ap = LE.build_parser()
+        parsed = ap.parse_args([
+            "run", "--project", "proj-a", "--job", "fg_ok",
+            "--fail-grace", "900", "--unassign-delay", "300",
+            "--", "python3", "train.py",
+        ])
+        self.assertEqual(parsed.fail_grace, 900.0)
+        self.assertEqual(parsed.unassign_delay, 300.0)
+
+    def test_rc0_ignores_fail_grace(self):
+        """rc == 0 正常完成时完全忽略 fail_grace，按既有 unassign / unassign_delay 执行。"""
+        events: list[str] = []
+        payloads: list[dict] = []
+
+        def fake_post(url, token, body, timeout=15.0, ca=None):
+            payloads.append(json.loads(json.dumps(body)))
+            events.append("close" if body.get("closing") else "open")
+            return 200, {"ok": True, "warnings": []}
+
+        # 1) 仅传 fail_grace=30、未传 unassign：正常退出不进入保修且不自动释放
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append("unassign") or True):
+            t0 = time.monotonic()
+            with LE.track(
+                project="proj-a", host_id="colab-fg-ok1", job="ok_no_unassign",
+                url="http://127.0.0.1:9", token="lm_test",
+                interval=999, fail_grace=30.0, poster=fake_post,
+            ):
+                pass
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(events, ["open", "close"])
+        self.assertNotIn("grace_until", payloads[-1])
+        self.assertEqual(payloads[-1]["jobs"][0]["status"], "done")
+
+        # 2) 同时传 unassign=True 与 fail_grace=30：正常退出立刻 unassign，忽略 fail_grace
+        events.clear()
+        payloads.clear()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append("unassign") or True):
+            t0 = time.monotonic()
+            with LE.track(
+                project="proj-a", host_id="colab-fg-ok2", job="ok_with_unassign",
+                url="http://127.0.0.1:9", token="lm_test",
+                interval=999, unassign=True, fail_grace=30.0, poster=fake_post,
+            ):
+                pass
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(events, ["open", "close", "unassign"])
+        self.assertNotIn("grace_until", payloads[-1])
+
+    def test_fail_grace_timeout_end_to_end_with_server_and_collect(self):
+        """rc != 0 + --fail-grace：先在线上报 failed+grace_until 经真实 EP.push + collect 触发失败告警并保持在线，超时后报 closing=True 并自动 unassign。"""
+        events: list[tuple[str, float]] = []
+        sent: list[dict] = []
+        mid_snap: list[dict] = []
+        mid_ov: list[dict] = []
+        base_t = [1793800000.0]
+
+        def server_post(url, token, body, timeout=15.0, ca=None):
+            b = json.loads(json.dumps(body))
+            sent.append(b)
+            # 模拟真实时间推进（保修期心跳可能间隔很短，跳过 5s 节流仅在状态变更时放行）
+            cur_t = base_t[0]
+            base_t[0] += 0.2
+            resp, wake = EP.push(b, who="alice", t=cur_t)
+            if not b.get("closing") and b["jobs"][0]["status"] == "failed" and not mid_snap:
+                self.assertTrue(wake, "进入失败保修期必须触发采集唤醒")
+                mid_snap.append(self._collect_snap(cur_t))
+                mid_ov.append(EP.overview_hosts([{"id": "proj-a"}], {}, {}, cur_t))
+            tag = "close" if b.get("closing") else f"open:{b['jobs'][0]['status']}"
+            events.append((tag, time.monotonic()))
+            return 200, resp
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append(("unassign", time.monotonic())) or True):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-fg-tmo", job="train_bug", interval=999,
+                fail_grace=0.18, unassign_delay=30.0, poster=server_post,
+            )
+            rc = LE.run_command_wrapped(
+                [sys.executable, "-c", "import sys; print('AssertionError: bad shape'); sys.exit(2)"],
+                tr,
+            )
+
+        self.assertEqual(rc, 2)
+        tags = [e[0] for e in events]
+        self.assertEqual(tags, ["open:running", "open:failed", "close", "unassign"])
+        # 保修期至少等满 ~0.18s（且未走 unassign_delay=30s）
+        self.assertGreaterEqual(events[2][1] - events[1][1], 0.14)
+        self.assertLess(events[2][1] - events[1][1], 2.0)
+
+        # 核对首次保修心跳载荷
+        grace_body = sent[1]
+        self.assertFalse(grace_body["closing"])
+        self.assertEqual(grace_body["jobs"][0]["status"], "failed")
+        self.assertEqual(grace_body["jobs"][0]["rc"], 2)
+        self.assertIn("AssertionError: bad shape", grace_body["jobs"][0]["last_line"])
+        self.assertIsNotNone(grace_body.get("grace_until"))
+
+        # 核对真实服务端与采集快照：触发 failed:train_bug 告警，且实例保持在线并携带 grace_until
+        self.assertEqual(len(mid_snap), 1)
+        snap = mid_snap[0]
+        alerts = {a["key"]: a for a in snap["alerts"]}
+        self.assertIn("failed:train_bug", alerts)
+        self.assertIn("失败保修窗", alerts["failed:train_bug"]["msg"])
+        h_snap = next(h for h in snap["hosts"] if h["id"] == "colab-fg-tmo")
+        self.assertTrue(h_snap["ok"])
+        self.assertIsNotNone(h_snap["grace_until"])
+        h_ov = next(h for h in mid_ov[0] if h["id"] == "colab-fg-tmo")
+        self.assertTrue(h_ov["worker_up"])
+        self.assertIsNotNone(h_ov["grace_until"])
+
+        # 核对超时后终态载荷与服务端清空 grace_until
+        close_body = sent[-1]
+        self.assertTrue(close_body["closing"])
+        self.assertTrue(close_body["released"])
+        self.assertNotIn("grace_until", close_body)
+        self.assertIn("失败保修期满自动释放", close_body["release_reason"])
+        ov_end = EP.overview_hosts([{"id": "proj-a"}], {}, {}, base_t[0])
+        h_end = next(h for h in ov_end if h["id"] == "colab-fg-tmo")
+        self.assertFalse(h_end["worker_up"])
+        self.assertTrue(h_end["released"])
+        self.assertIsNone(h_end["grace_until"])
+
+    def test_fail_grace_remote_stop_aborts_immediately_and_unassigns(self):
+        """保修期内收到看板远程 stop：立即提前退出保修循环、上报 closing=True 并 unassign。"""
+        events: list[str] = []
+        sent: list[dict] = []
+        t_cur = [1793810000.0]
+
+        def server_post(url, token, body, timeout=15.0, ca=None):
+            b = json.loads(json.dumps(body))
+            sent.append(b)
+            t_cur[0] += 10.0  # 每次心跳间隔 10s 模拟正常节拍，不触 5s 节流
+            resp, _ = EP.push(b, who="alice", t=t_cur[0])
+            events.append("close" if b.get("closing") else f"open:{b['jobs'][0]['status']}")
+            # 首次进入失败保修后，在服务端下发远程停止指令，下一拍心跳即收到 action="stop"
+            if not b.get("closing") and b["jobs"][0]["status"] == "failed" and resp.get("action") != "stop":
+                EP.request_stop("colab-fg-stop", who="alice", t=t_cur[0] + 1.0)
+            return 200, resp
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append("unassign") or True):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-fg-stop", job="train_stop", interval=5.0,
+                fail_grace=30.0, poster=server_post,
+            )
+            tr.interval = 0.05  # 加快保修期第二拍心跳
+            tr.start()
+            t0 = time.monotonic()
+            tr.finish(ok=False, rc=1, note="OOM")
+            elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 3.0, f"远程 stop 未提前终止 30s 保修期：elapsed={elapsed:.2f}s")
+        self.assertEqual(events, ["open:running", "open:failed", "open:failed", "close", "unassign"])
+        self.assertTrue(sent[-1]["closing"])
+        self.assertEqual(sent[-1]["release_reason"], "看板远程停止并释放")
+        self.assertNotIn("grace_until", sent[-1])
+
+    def test_fail_grace_cancel_or_sigint_skips_unassign(self):
+        """保修期内收到 cancel_unassign_delay() 或本地 SIGINT：上报 closing=True（已接管保留实例）且跳过 unassign。"""
+        for mode in ("cancel", "sigint"):
+            events: list[str] = []
+            sent: list[dict] = []
+
+            def fake_post(url, token, body, timeout=15.0, ca=None):
+                sent.append(json.loads(json.dumps(body)))
+                events.append("close" if body.get("closing") else f"open:{body['jobs'][0]['status']}")
+                return 200, {"ok": True, "warnings": []}
+
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                    mock.patch.object(LE, "unassign_runtime", side_effect=lambda: events.append("unassign") or True):
+                tr = LE.EphemeralTracker(
+                    url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                    host_id=f"colab-fg-{mode}", job=f"train_{mode}", interval=999,
+                    fail_grace=30.0, poster=fake_post,
+                )
+                tr.start()
+                if mode == "cancel":
+                    tm = threading.Timer(0.08, tr.cancel_unassign_delay)
+                else:
+                    tm = threading.Timer(0.08, lambda: os.kill(os.getpid(), signal.SIGINT))
+                tm.start()
+                try:
+                    t0 = time.monotonic()
+                    tr.finish(ok=False, rc=1, note="KeyError: lr")
+                    elapsed = time.monotonic() - t0
+                finally:
+                    tm.cancel()
+
+            self.assertLess(elapsed, 2.0, f"mode={mode} 未立即中断保修期")
+            self.assertEqual(events, ["open:running", "open:failed", "close"])
+            self.assertNotIn("unassign", events)
+            self.assertTrue(sent[-1]["closing"])
+            self.assertTrue(sent[-1]["released"])
+            self.assertIn("已接管", sent[-1]["release_reason"])
+            self.assertNotIn("grace_until", sent[-1])
+
+    def test_server_grace_until_validation_and_clearing(self):
+        """服务端 grace_until 校验：仅在在线且 failed（无 running）时生效，running/closing/超时自动清空。"""
+        now = 1793820000.0
+        # 1) 非法值（负数/bool/非有限）被拒 400
+        for bad in (-1, True, "abc"):
+            with self.assertRaises(EP.EphemeralError) as cm:
+                EP.push({
+                    "project": "proj-a", "host_id": "colab-fg-v", "instance_id": "inst-v",
+                    "grace_until": bad, "jobs": [{"id": "j1", "status": "failed", "rc": 1}],
+                }, who="alice", t=now)
+            self.assertEqual(cm.exception.code, 400)
+
+        # 2) running 态传 grace_until 自动忽略为 None
+        EP.push({
+            "project": "proj-a", "host_id": "colab-fg-v", "instance_id": "inst-v",
+            "client_t": now, "grace_until": now + 900,
+            "jobs": [{"id": "j1", "status": "running"}],
+        }, who="alice", t=now)
+        ov1 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now)}
+        self.assertIsNone(ov1["colab-fg-v"]["grace_until"])
+
+        # 3) 转 failed 且 closing=False 生效并按 client_t 偏移校准（客户端慢 60s）
+        EP.push({
+            "project": "proj-a", "host_id": "colab-fg-v", "instance_id": "inst-v",
+            "client_t": now + 10 - 60, "grace_until": now + 10 - 60 + 900,
+            "jobs": [{"id": "j1", "status": "failed", "rc": 1}],
+        }, who="alice", t=now + 10)
+        ov2 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now + 10)}
+        self.assertEqual(ov2["colab-fg-v"]["grace_until"], now + 910.0)
+
+        # 4) 超时转 down 自动清空 grace_until
+        ov3 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now + 300)}
+        self.assertFalse(ov3["colab-fg-v"]["worker_up"])
+        self.assertIsNone(ov3["colab-fg-v"]["grace_until"])
+
+    def test_fail_grace_heartbeat_bounded_by_deadline_and_lock_timeout(self):
+        """Codex P2-1 回归：保修期在线心跳严格受保修剩余预算与锁超时约束，慢响应或在途锁阻塞绝不拖延自动 unassign。"""
+        # 1) 慢响应 poster（忽略 timeout 挂起 10 秒）不会阻塞保修到期自动释放
+        unassigned: list[float] = []
+        hang_ev = threading.Event()
+
+        def hang_post(url, token, body, timeout=15.0, ca=None):
+            if body.get("jobs", [{}])[0].get("status") == "running":
+                return 200, {"ok": True, "warnings": []}
+            if not body.get("closing"):
+                hang_ev.wait(10.0)
+                return 0, {"error": "hung"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-fg-hang", job="train_hang", interval=999,
+                fail_grace=0.2, finish_budget=0.5, degraded_budget=0.3,
+                finish_lock_wait=0.2, degraded_lock_wait=0.2,
+                poster=hang_post,
+            )
+            tr.start()
+            t0 = time.monotonic()
+            try:
+                tr.finish(ok=False, rc=1, note="boom")
+            finally:
+                hang_ev.set()
+            elapsed = time.monotonic() - t0
+        self.assertEqual(len(unassigned), 1, "保修期心跳挂起后到期仍必须触发 unassign_runtime")
+        self.assertLess(elapsed, 2.0, f"慢速保修心跳拖延了自动释放：elapsed={elapsed:.2f}s")
+
+        # 2) 在途心跳占着 _push_lock 不放时，保修期心跳按剩余预算跳过锁等待而非永久死等
+        unassigned.clear()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+            tr2 = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-fg-lock", job="train_lock", interval=999,
+                fail_grace=0.18, finish_budget=0.3, degraded_budget=0.2,
+                finish_lock_wait=0.1, degraded_lock_wait=0.1,
+                poster=lambda *a, **k: (200, {"ok": True, "warnings": []}),
+            )
+            tr2._push_lock.acquire()
+            try:
+                t0 = time.monotonic()
+                tr2.finish(ok=False, rc=1, note="boom")
+                elapsed = time.monotonic() - t0
+            finally:
+                tr2._push_lock.release()
+        self.assertEqual(len(unassigned), 1)
+        self.assertLess(elapsed, 1.5, f"_push_lock 阻塞拖延了保修到期释放：elapsed={elapsed:.2f}s")
+
+    def test_fail_grace_refreshes_live_host_metrics_while_freezing_job_stats(self):
+        """Codex P2-2 回归：保修期继续刷新主机实时 GPU/内存指标，同时冻结已退出任务的 util_mean / vram_peak / ram_peak。"""
+        phase = ["running"]
+        sent: list[dict] = []
+
+        def fake_gpus():
+            if phase[0] == "running":
+                return [{"index": 0, "uuid": "GPU-0", "name": "Tesla T4", "util": 95.0, "mem_used": 12000.0, "mem_total": 15360.0}]
+            return [{"index": 0, "uuid": "GPU-0", "name": "Tesla T4", "util": 0.0, "mem_used": 0.0, "mem_total": 15360.0}]
+
+        def fake_mem():
+            return {"used_gb": 10.0, "limit_gb": 16.0} if phase[0] == "running" else {"used_gb": 2.0, "limit_gb": 16.0}
+
+        def fake_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", side_effect=fake_gpus), \
+                mock.patch.object(LE, "collect_mem", side_effect=fake_mem), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-fg-metrics", job="train_metrics", interval=999,
+                fail_grace=0.12, poster=fake_post,
+            )
+            tr.start()
+            # 模拟任务退出后主机 GPU 显存与利用率归零、内存回落
+            phase[0] = "grace"
+            tr.finish(ok=False, rc=1, note="ValueError")
+
+        grace_pushes = [b for b in sent if not b["closing"] and b["jobs"][0]["status"] == "failed"]
+        self.assertGreaterEqual(len(grace_pushes), 1)
+        gp = grace_pushes[0]
+        # 主机实时硬件指标已刷新为退出后的真实空闲值
+        self.assertEqual(gp["gpus"][0]["util"], 0.0)
+        self.assertEqual(gp["gpus"][0]["mem_used"], 0.0)
+        self.assertEqual(gp["mem"]["used_gb"], 2.0)
+        # 已退出任务统计保持运行期冻结值，不被 0% 覆盖
+        self.assertEqual(gp["jobs"][0]["util_mean"], 95.0)
+        self.assertEqual(gp["jobs"][0]["vram_peak"], 12000.0)
+        self.assertEqual(gp["jobs"][0]["ram_peak"], 10.0)
 
 
 if __name__ == "__main__":

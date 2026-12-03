@@ -692,6 +692,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             release_reason = p.get("release_reason") if released else None
             hd = {"id": h["id"], "label": h["label"], "ephemeral": True, "ok": online,
                   "released": released, "release_reason": release_reason,
+                  "grace_until": p.get("grace_until") if (p and online) else None,
                   "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
                   "instance_id": p.get("instance_id") if p else None,
                   "started_at": p.get("started_at") if p else None,
@@ -1227,10 +1228,14 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             art = j.get("artifact_dir")
             if q["type"] == "ephemeral":
                 why = f"：{j['fail_reason']}" if j.get("fail_reason") else ""
-                tail = f"；产物目录 {art}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）" if art else ""
+                grace_until = (hp or {}).get("grace_until") if host_ok else None
+                grace_s = ""
+                if grace_until is not None and float(grace_until) > t:
+                    grace_s = f"；实例正处于失败保修窗（剩余约 {fmt_dur(float(grace_until) - t)}，可原地接管修 bug 或点「停止实例」提前止损）"
+                tail = f"；产物目录 {art}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）" if (art and not grace_s) else (f"；产物目录 {art}" if art else "")
                 alerts.append(alert(f"failed:{j['id']}", "agent",
-                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）{why}{tail}" if j.get("killed")
-                                    else f"任务失败：{j['id']}（{where}）{why}{tail}"))
+                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）{why}{grace_s}{tail}" if j.get("killed")
+                                    else f"任务失败：{j['id']}（{where}）{why}{grace_s}{tail}"))
             else:
                 q_host = lane.get("host") or q.get("host") or "<主机|pool>"
                 q_file = lane.get("queue") or q.get("jobs") or "<清单>"

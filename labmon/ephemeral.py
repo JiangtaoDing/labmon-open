@@ -514,6 +514,7 @@ def _expire_unlocked(t: float) -> list[dict]:
                 rec["state"] = "down"
                 rec["released"] = False
                 rec["release_reason"] = None
+                rec["grace_until"] = None
                 rec["down_at"] = round(t, 3)
                 running = [j for j in rec.get("jobs") or [] if j.get("status") == "running"]
                 if running:
@@ -641,6 +642,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     mem = _norm_mem(body.get("mem"))
     storage = _norm_storage(body.get("storage"))
     raw_started_at = _cal_ts(body.get("started_at"), offset, t)
+    raw_grace_until = _num(body.get("grace_until"), "grace_until", lo=0.0)
     raw_accel = _clean_text(body.get("accel"), "accel", ACCEL_MAX, truncate=True)
     raw_cu_rate = _num(body.get("cu_rate"), "cu_rate", lo=0.0, hi=10_000.0)
 
@@ -785,6 +787,14 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         want_stop = bool(old.get("want_stop")) if (same_inst and not closing) else False
         stop_by = old.get("stop_by") if want_stop else None
         stop_at = old.get("stop_at") if want_stop else None
+        # 失败热停保修截止时刻（#570）：仅在在线（closing=False）且任务已 failed、无 running 任务时生效；终态或重跑自动清空
+        grace_until: float | None = None
+        if (not closing and raw_grace_until is not None
+                and any(j["status"] == "failed" for j in jobs)
+                and not any(j["status"] == "running" for j in jobs)):
+            grace_until = round(min(raw_grace_until + eff_offset, t + MAX_RUN_S), 3)
+        if grace_until != (old.get("grace_until") if same_inst else None):
+            wake = True
 
         rec = {
             "host_id": hid,
@@ -796,6 +806,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             "closing": closing,
             "released": released,
             "release_reason": release_reason,
+            "grace_until": grace_until,
             "want_stop": want_stop,
             "stop_by": stop_by,
             "stop_at": stop_at,
@@ -969,6 +980,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "started_at": started_at, "ttl_end": ttl_end(started_at) if online else None,
             "accel": rec.get("accel"), "cu_rate": rec.get("cu_rate"),
             "released": released, "release_reason": release_reason,
+            "grace_until": rec.get("grace_until") if online else None,
             "want_stop": bool(rec.get("want_stop")) if online else False,
             "stop_by": rec.get("stop_by") if (online and rec.get("want_stop")) else None,
             "stop_at": rec.get("stop_at") if (online and rec.get("want_stop")) else None,
@@ -1044,6 +1056,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
         "online": online,
         "released": released,
         "release_reason": release_reason,
+        "grace_until": rec.get("grace_until") if online else None,
         "instance_id": rec["instance_id"],
         "started_at": started_at,
         "ttl_end": ttl_end(started_at) if online else None,

@@ -626,10 +626,27 @@ const hostShort = (h, {top = false} = {}) => h.pool ? h.label || "算力池"
   : h.ephemeral ? (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : `临时 ${h.id}`)
   : top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : h.id;
 const isColabHost = h => !!(h?.ephemeral && (/^colab/i.test(h.id || "") || /colab/i.test(h.label || "") || h.accel));
-// 临时主机统一终态判定（两页共用，#366）：区分在线 / 已释放（主动结束或 --unassign）/ 意外离线
-function ephemeralState(h) {
+// 临时主机失败热停保修状态（两页共用，#570）：仅在线且带有效 grace_until 时生效，复用 dur() 与 ts()
+function ephemeralGrace(h, now) {
+  if (!h?.ephemeral) return null;
   const up = !!(h?.worker_up ?? h?.ok);
-  if (up) return {kind: "online", label: "临时在线", short: "在线", badgeCls: "b-ok", tip: `临时主机推模式心跳${h?.age != null ? `，${Math.round(h.age)} 秒前上报` : ""}`};
+  if (!up || h?.released) return null;
+  if (h?.grace_until == null || !Number.isFinite(Number(h.grace_until))) return null;
+  const until = Number(h.grace_until);
+  const ref = now != null ? Number(now) : (typeof D !== "undefined" && D?.generated != null ? Number(D.generated) : Date.now() / 1000);
+  const rem = Math.max(0, until - ref);
+  const text = rem > 0 ? `失败保修中（剩余 ${dur(rem)}，可点停止实例提前止损）` : "失败保修即将到期（可点停止实例提前止损）";
+  const short = rem > 0 ? `失败保修 剩 ${dur(rem)}` : "失败保修到期";
+  return {until, rem, text, short};
+}
+// 临时主机统一终态判定（两页共用，#366、#570）：区分在线 / 失败保修中 / 已释放（主动结束或 --unassign）/ 意外离线
+function ephemeralState(h, now) {
+  const up = !!(h?.worker_up ?? h?.ok);
+  if (up) {
+    const gr = ephemeralGrace(h, now);
+    if (gr) return {kind: "grace", label: gr.short, short: "保修中", badgeCls: "b-warn", tip: `${gr.text}\n保修截止：${ts(gr.until)}`, grace: gr};
+    return {kind: "online", label: "临时在线", short: "在线", badgeCls: "b-ok", tip: `临时主机推模式心跳${h?.age != null ? `，${Math.round(h.age)} 秒前上报` : ""}`};
+  }
   if (h?.released) {
     const why = h.release_reason || "已正常释放";
     return {kind: "released", label: "已释放", short: "已释放", badgeCls: "b-mute", tip: `临时主机已释放：${why}`};

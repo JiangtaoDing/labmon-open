@@ -600,8 +600,10 @@ function hostStrip(h) {
       }).join(" · ");
       es += it("db", stoHtml, stos.map(x => `${x.label}（${x.path}）：剩 ${g1(x.avail_gb)} / ${g1(x.total_gb)} GiB`).join("\n"));
     }
-    const st = ephemeralState(h);
-    if (st.kind === "released") {
+    const st = ephemeralState(h, now);
+    if (st.kind === "grace") {
+      es += it("hourglass", `<span style="color:var(--warn);font-weight:600">${esc(st.grace.text)}</span>`, st.tip);
+    } else if (st.kind === "released") {
       es += it("clock", `<span class="mut">已释放${h.release_reason ? `（${esc(h.release_reason)}）` : ""}</span>`, st.tip);
     } else if (st.kind === "down") {
       es += it("zap", `<span class="mut">实例已断连，重启后可从云端检查点续跑</span>`,

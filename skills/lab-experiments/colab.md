@@ -147,6 +147,12 @@
    - 自动上报 `started_at`（看板显示 `已跑 Xh / 24h`）、`accel`（兼容 GPU / TPU / 纯 CPU）、`PROGRESS k/N` 进度与 `os.statvfs` 磁盘余量；
    - 收到 `SIGTERM` 透传子进程并等待 `--grace`（默认 15s）回写最后一次 checkpoint；
    - `--unassign` 在子进程结束并上报终态心跳后自动尝试 `google.colab.runtime.unassign()`，防止异常退出后实例空转烧 CU。
+   - **高难抢规格失败热停保修（`--fail-grace <秒>`，如 `--fail-grace 900`）**：抢卡成本高（如云端 A100 需长时间轮询且已加载大模型权重/热盘缓存）的实例，推荐在 `run`（或 Notebook `track(fail_grace=900)`）中传 `--fail-grace 900`，与 `--unassign` / `--unassign-delay` 正交分工：
+     - **正常完成（`rc == 0`）**：忽略 `--fail-grace`，完全按 `--unassign` 或 `--unassign-delay` 立即释放或走产物拉取宽限；
+     - **非零失败（`rc != 0` 且未收到远程 `stop`）**：立即以在线态（`closing=false`）上报 `failed`、退出码、尾行日志与 `grace_until`，马上触发失败告警唤醒本地 `labmon wait`，同时在保修期内保持轻量心跳不销毁实例；
+     - **原地接管热续跑**：收到唤醒后若确认是脚本小 bug，可直接在当前实例改代码并向 `labmon_ephemeral.py` 发 `SIGINT`/`SIGTERM` 中断保修（会上报终态并**跳过 `unassign`**，保留热盘与缓存），随即原地重跑；
+     - **提前止损与超时兜底**：若确认不再复用，直接执行远程停止（`POST /api/ephemeral/<host_id>/stop`）或在 `colab stop` 收尾，客户端下次心跳收到 `action: "stop"` 会立刻中止保修并 `unassign`；无人接管则在保修期满自动 `unassign` 防空烧。
+     - 若同时传 `--unassign-delay 300 --fail-grace 900`：正常完成走 300 秒产物拉取宽限，非零失败走 900 秒失败热停保修。
 5. **事后零中断补挂在跑进程（`attach` 子命令）**：若训练已直接启动但启动时漏包 `labmon_ephemeral.py run`、或开卡后才补做 `labmon project push`（本机执行 `labmon colab sync` 看到活跃实例多于看板在线实例时也会给出提示），无需重启训练，直接在实例内用 `attach` 补挂监控（与 `run` 共用全部公共参数，复用 10s 采样、多入口主备心跳、远程 `stop` 与 `--unassign`/`--unassign-delay`）：
    ```bash
    python3 /content/labmon_ephemeral.py attach \

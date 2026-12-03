@@ -430,10 +430,10 @@ function topline() {
     const shortName = hostShort(h, {top: true}), fullLine = h.label && h.label !== shortName ? h.label + "\n" : "";
     if (h.returned) return `<span class="nw mut" ${tip(`${fullLine}已归还（${ts(h.returned)}），不再连接；还有任务没跑完`)}><span class="cdot" style="background:var(--faint)"></span> ${esc(shortName)} · 已归还</span>`;
     if (h.ephemeral) {
-      const cv = h.ok ? cpuView(h) : null, up = ephemeralUptime(h, NOW), st = ephemeralState(h), rt = ephemeralRateHtml(h, "mut sm");
-      const dotCol = h.ok ? "var(--ok)" : st.kind === "released" ? "var(--faint)" : st.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)";
-      const tStr = fullLine + (h.ok ? "临时主机在线" + (h.started_at ? "\n" + up.tip : "") + (cv?.has ? "\n" + cv.tip : "") : st.tip);
-      const stTag = h.ok ? "" : ` <span class="badge ${st.badgeCls}">${esc(st.short)}</span>`;
+      const cv = h.ok ? cpuView(h) : null, up = ephemeralUptime(h, NOW), st = ephemeralState(h, NOW), rt = ephemeralRateHtml(h, "mut sm");
+      const dotCol = st.kind === "grace" ? "var(--warn)" : h.ok ? "var(--ok)" : st.kind === "released" ? "var(--faint)" : st.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)";
+      const tStr = fullLine + (st.kind === "grace" ? st.tip + (h.started_at ? "\n" + up.tip : "") : h.ok ? "临时主机在线" + (h.started_at ? "\n" + up.tip : "") + (cv?.has ? "\n" + cv.tip : "") : st.tip);
+      const stTag = st.kind === "grace" ? ` <span class="badge ${st.badgeCls}">${esc(st.label)}</span>` : h.ok ? "" : ` <span class="badge ${st.badgeCls}">${esc(st.short)}</span>`;
       return `<span class="nw"${st.kind === "released" ? ' style="opacity:.72"' : ""} ${tip(tStr)}><span class="cdot" style="background:${dotCol}"></span> ${esc(shortName)} ${ephemeralBadge(h)}${rt ? " " + rt : ""}${stTag}</span>`;
     }
     const cv = h.ok ? cpuView(h) : null, opL = !h.ok ? hostOpLabel(h) : "";
@@ -1477,9 +1477,9 @@ function resourcesCardInner() {
     const firstShared = D.hosts.find(x => !x.pool && !x.ephemeral && !sg.standalone?.[x.id]);
     const sh = !h.ephemeral && !wd && h === firstShared ? sg.dirs || [] : [], loc = h.ephemeral ? null : sg.local?.[h.id], lb = loc ? (loc.cache || 0) + (loc.scratch || 0) : 0;
     if (wd || sh.length || loc) chips.push(storageChip(sg, sh, loc, lb, wd));
-    const ephSt = h.ephemeral ? ephemeralState(h) : null, opL = !h.ok && !h.ephemeral ? hostOpLabel(h) : "";
-    const dotCol = h.ok ? "var(--ok)" : h.ephemeral ? (ephSt.kind === "released" ? "var(--faint)" : ephSt.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)") : opL ? "var(--warn)" : "var(--bad)";
-    const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : opL ? hostOpTip(h) : h.error || "失败")}></span> ${esc(h.label)}${opL ? " " + hostOpBadge(h) : ""}${h.ephemeral ? " " + ephemeralBadge(h) + (h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
+    const ephSt = h.ephemeral ? ephemeralState(h, NOW) : null, opL = !h.ok && !h.ephemeral ? hostOpLabel(h) : "";
+    const dotCol = ephSt?.kind === "grace" ? "var(--warn)" : h.ok ? "var(--ok)" : h.ephemeral ? (ephSt.kind === "released" ? "var(--faint)" : ephSt.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)") : opL ? "var(--warn)" : "var(--bad)";
+    const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : opL ? hostOpTip(h) : h.error || "失败")}></span> ${esc(h.label)}${opL ? " " + hostOpBadge(h) : ""}${h.ephemeral ? " " + ephemeralBadge(h) + (ephSt.kind === "grace" ? ` <span class="badge ${ephSt.badgeCls}" ${tip(ephSt.tip)}>${esc(ephSt.label)}</span>` : h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
     out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">没有数据</div>`], h.pool_label || ""));
   }
   return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">资源</span><span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>

@@ -576,4 +576,36 @@ module.exports = function register(ctx) {
     ok(!pjTl.includes("临时 colab-l4-rel 24h 参考释放"), "已释放临时主机不应绘制 24h 屏障");
     has(pjKey, "24h 参考释放", "项目页时间线图例应展示 24h 参考释放");
   });
+
+  t("overview", "#570 推模式临时主机失败热停保修窗口渲染与提前止损", () => {
+    const snap570 = JSON.parse(JSON.stringify(OVEPH));
+    const now = snap570.generated;
+    const hGrace = snap570.hosts.find(h => h.id === "colab-t4-01");
+    hGrace.grace_until = now + 720;
+    const C = ovCtx(snap570, RR);
+
+    // 1) common.js 唯一实现 ephemeralGrace / ephemeralState 口径
+    const stG = run(C, `ephemeralState(D.hosts.find(h => h.id === "colab-t4-01"), ${now})`);
+    ok(stG.kind === "grace" && stG.badgeCls === "b-warn", "带有效 grace_until 的在线临时主机应判定为 grace 琥珀态");
+    ok(stG.grace && stG.grace.text.includes("失败保修中") && stG.grace.text.includes("12 分钟"), "保修文案应复用 dur() 展示剩余时长");
+    ok(run(C, `ephemeralGrace(D.hosts.find(h => h.id === "colab-l4-down"), ${now})`) === null, "离线临时主机不进入保修态");
+
+    // 2) 总览主机卡片与主机详情页顶部条：展示失败保修状态且保留停止实例按钮
+    const homeHtml = page(C, "#/");
+    clean(homeHtml, "#570 home");
+    has(homeHtml, "失败保修 剩 12 分钟", "总览主机卡片应展示失败保修徽标");
+
+    const hostHtml = page(C, "#/host/colab-t4-01");
+    clean(hostHtml, "#570 host");
+    has(hostHtml, "失败保修中（剩余 12 分钟，可点停止实例提前止损）", "主机详情页顶部条应温和展示失败保修倒计时");
+    has(hostHtml, "停止实例", "保修期内主机详情页应保留停止实例按钮以提前止损");
+
+    // 3) 项目页顶栏与主机卡同样联动
+    const pj570 = JSON.parse(JSON.stringify(PJEPH));
+    pj570.hosts.find(h => h.id === "colab-t4-01").grace_until = pj570.generated + 600;
+    const P = pjCtx(pj570, EVN);
+    const pjBody = app(P);
+    clean(pjBody, "#570 project");
+    has(pjBody, "失败保修 剩 10 分钟", "项目页应展示失败保修状态徽标");
+  });
 };
