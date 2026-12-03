@@ -284,6 +284,7 @@
 | `overview/borrow.json` | 借用的提醒与看板的记忆（`borrow.check` 写，字段见 `labmon/borrow.py` 头部） |
 | `overview/tell.jsonl` | 页面上的改动给实验会话的消息（7 天，`records.tell` 写）：`{t, what（move、rm、restore、pause、resume、config、borrow（改借用约定，#127）；看板升级时的 upgrade）, project, msg}`；`records.told` 每轮并进全局快照的 `wake`（#121） |
 | `overview/ephemeral/<主机>.json` | 推模式临时主机状态（`labmon/ephemeral.py`，#213；绝不写进 `hosts.toml`）：`{host_id, label, project, instance_id, state online\|down, ttl_s, first_seen, last_seen, down_at, down_reason, lost_jobs, gpus, cpu_pct, cpu_count, mem, storage, jobs, pushed_by}`；离线满 7 天连同 `series/<主机>.jsonl` 自动清理，保留 30 天 `usage/<主机>.jsonl` |
+| `overview/agent/<主机>.json` | 出站 HTTPS Agent 主机最近同步落盘状态（`labmon/agent.py`，#402、#572）：`{host_id, last_sync, clock, status, status_sha, status_error, stopped, worker_alive（#599）, log, events, usage, regs, probe, probe_sha, probe_queue_shas, meta}`；`status_sha`/`probe_sha`/`probe_queue_shas` 用于两级内容哈希跳过与清单级增量合并校验（旧落盘缺失时读取现场补算）；纯心跳零变化时在 `HEARTBEAT_PERSIST_S = 45` 秒内跳过重盘重写并经进程内 `file_sig` 守卫叠加最新 `last_sync`/`clock`/`probe.t` |
 
 状态根目录的 `server.json`（`lease.py`，#163，不进备份）：`{id 这台看板服务（机器名-随机串）, primary 本机标记（读不到租约时照它）, role, since, t, homes {worker_home: {holder, renew, ttl, now 共享盘此刻的时刻, at 本机读到的时刻, bad}}}`。
 每个 `worker_home` 下的 `labmon_server.json` 是服务租约本身：`{holder 持有的看板服务 id（释放后为空串）, renew 最后续约（共享盘时钟的 epoch 秒）, ttl 秒}`，旁边 `labmon_server.json.lock` 是互斥用的锁（它的修改时刻就是读共享盘时钟用的）；worker 不读它们。

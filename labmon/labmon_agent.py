@@ -782,6 +782,12 @@ class _HttpClient:
             json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         )
         can_gzip = method == "POST" and path in ("/api/agent/sync", "/api/agent/ack")
+        is_inc_sync = bool(
+            method == "POST"
+            and path == "/api/agent/sync"
+            and isinstance(body, dict)
+            and (body.get("status_unchanged") or body.get("probe_unchanged") or body.get("probe_delta"))
+        )
         while tried < len(self.urls):
             tried += 1
             base = self.current_url()
@@ -829,12 +835,17 @@ class _HttpClient:
                     continue
                 if e.code == 409 and j.get("standby") and len(self.urls) > 1 and tried < len(self.urls):
                     self._rotate()
+                    if is_inc_sync:
+                        # 增量 sync 切入口时绝不把旧入口基线的增量体原样发给新入口（防部署交接期命中旧版服务端），交由上层清基线全量重发
+                        return e.code, j
                     continue
                 return e.code, j
             except (urllib.error.URLError, OSError, ValueError) as e:
                 last_err = e
                 if len(self.urls) > 1 and tried < len(self.urls):
                     self._rotate()
+                    if is_inc_sync:
+                        raise
                     continue
                 raise
         if last_err is not None:
@@ -885,6 +896,17 @@ class LabmonAgent:
         self._skip_probe_once: bool = False   # 连续 413 且缩批见底后，下一轮跳过 probe 仅发核心心跳
         self._minimal_sync_once: bool = False  # 跳过 probe 后连 status 也超限时，下一轮发精简心跳保在线
         self._alive_chk: Optional[Tuple[float, bool]] = None   # 状态过期时最近一次核实 worker 进程在不在（时刻, 结果），至多 ALIVE_CHECK_S 一次（#599）
+        # 服务端最近一次 200 响应确认的内容哈希基线（绑定确认入口 URL；旧服务端不返回哈希时保持 None，自动退化全量发送，#572）
+        self._ack_url: Optional[str] = None
+        self._ack_status_sha: Optional[str] = None
+        self._ack_probe_sha: Optional[str] = None
+        self._ack_probe_q_shas: Dict[str, str] = {}
+
+    def _clear_sync_ack(self) -> None:
+        self._ack_url = None
+        self._ack_status_sha = None
+        self._ack_probe_sha = None
+        self._ack_probe_q_shas = {}
 
     def _host_dir(self, wh: Optional[str] = None) -> str:
         return os.path.join(wh or self.worker_home, "hosts", self.host_id)
@@ -924,7 +946,7 @@ class LabmonAgent:
             if new_wh != old_wh:
                 wh_changed = True
         if wh_changed:
-            # 目录切换：旧目录的 put 签名、bundle 版本与日志游标全部失效，确保新目录完整落盘配置与代码包
+            # 目录切换：旧目录的 put 签名、bundle 版本、日志游标与增量哈希基线全部失效，确保新目录完整落盘配置与状态
             self._put_sig = ""
             self._poll_seen_put_sig = ""
             self._bundle_sha = self._read_bundle_sha()
@@ -932,6 +954,7 @@ class LabmonAgent:
             self._usage_offset = 0
             self._log_offset = 0
             self._first_sync = True
+            self._clear_sync_ack()
             self._wake_sync.set()
         return wh_changed
 
@@ -1355,9 +1378,13 @@ class LabmonAgent:
             send_put_sig = ""
             self._put_sig = ""
 
-        body = {
+        req_url = self.http.current_url()
+        if self._ack_url is not None and self._ack_url != req_url:
+            # 看板入口已切换（如长轮询触发 409 standby 轮转），清空旧入口哈希基线强制全量发送
+            self._clear_sync_ack()
+
+        base_body: Dict[str, Any] = {
             "clock": int(time.time()),
-            "status": status,
             "status_error": status_error,
             "stopped": stopped,
             "worker_alive": self._stale_alive(status),
@@ -1365,11 +1392,58 @@ class LabmonAgent:
             "events": events,
             "usage": usage,
             "regs": regs,
-            "probe": probe,
             "put_sig": send_put_sig,
             "meta": self._collect_meta(),
         }
-        code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0)
+        body: Dict[str, Any] = dict(base_body, status=status, probe=probe)
+        is_inc_body = False
+        # 413 降级保心跳轮次、服务端从没确认过哈希（旧服务端）或本机还没有 worker/pure.py 时都发全量；
+        # 哈希只用 worker/pure.py 的唯一实现，不在本文件另留一份（#572 审查）
+        wp = None if (skip_probe or minimal or not (self._ack_status_sha or self._ack_probe_sha or self._ack_probe_q_shas)) \
+            else _load_worker_pure(self.worker_home, require="probe_hashes")
+        if wp is not None:
+            # Level 1：status 整份内容哈希不变跳过（含 t，保证 STALE_S 判定不漂移）
+            if isinstance(status, dict) and self._ack_status_sha:
+                st_sha = wp.sync_content_hash(status)
+                if st_sha == self._ack_status_sha:
+                    del body["status"]
+                    body.update(status_unchanged=True, status_sha=st_sha)
+                    is_inc_body = True
+            # Level 1 整份 probe（不含顶层 t）跳过 / Level 2 清单级增量；每条清单只序列化一次
+            if isinstance(probe, dict) and (self._ack_probe_sha or self._ack_probe_q_shas):
+                pr_sha, q_shas = wp.probe_hashes(probe)
+                if pr_sha == self._ack_probe_sha:
+                    del body["probe"]
+                    body.update(probe_unchanged=True, probe_sha=pr_sha)
+                    if probe.get("t") is not None:
+                        body["probe_t"] = probe.get("t")
+                    is_inc_body = True
+                else:
+                    delta_probe, unchanged_qs, is_delta = wp.build_probe_delta(probe, self._ack_probe_q_shas, q_shas)
+                    if is_delta:
+                        body.update(probe_delta=True, probe=delta_probe, probe_unchanged_queues=unchanged_qs, probe_sha=pr_sha)
+                        is_inc_body = True
+
+        def _full_fallback_body() -> Dict[str, Any]:
+            return dict(base_body, status=status, probe=probe)
+
+        try:
+            code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0)
+        except (urllib.error.URLError, OSError, ValueError):
+            if is_inc_body and self.http.current_url() != req_url:
+                self._clear_sync_ack()
+                code, resp = self.http.request("POST", "/api/agent/sync", body=_full_fallback_body(), timeout=30.0)
+            else:
+                raise
+        if (
+            is_inc_body
+            and code == 409
+            and isinstance(resp, dict)
+            and resp.get("standby")
+            and self.http.current_url() != req_url
+        ):
+            self._clear_sync_ack()
+            code, resp = self.http.request("POST", "/api/agent/sync", body=_full_fallback_body(), timeout=30.0)
         if code != 200 or not isinstance(resp, dict):
             if code == 413:
                 if self._batch_bytes > SYNC_MIN_BATCH_BYTES:
@@ -1405,6 +1479,45 @@ class LabmonAgent:
         wh_changed = False
         if isinstance(resp.get("host_cfg"), dict):
             wh_changed = self._apply_host_cfg(resp["host_cfg"])
+
+        # 按服务端 200 响应更新两级哈希确认基线（413 降级轮或目录切换轮不缓存旧基线；服务端要求补发时立即清基线并唤醒）
+        if skip_probe or minimal or wh_changed:
+            self._clear_sync_ack()
+        else:
+            ack_url = self.http.current_url()
+            if resp.get("need_full_status"):
+                self._ack_status_sha = None
+                self._wake_sync.set()
+            elif "status_sha" in resp:
+                s_ack = resp.get("status_sha")
+                self._ack_status_sha = str(s_ack) if isinstance(s_ack, str) and s_ack else None
+            else:
+                self._ack_status_sha = None
+
+            if resp.get("need_full_probe"):
+                self._ack_probe_sha = None
+                self._ack_probe_q_shas = {}
+                self._wake_sync.set()
+            elif "probe_sha" in resp:
+                p_ack = resp.get("probe_sha")
+                self._ack_probe_sha = str(p_ack) if isinstance(p_ack, str) and p_ack else None
+                q_ack = resp.get("probe_queue_shas")
+                if isinstance(q_ack, dict):
+                    self._ack_probe_q_shas = {
+                        str(k): str(v)
+                        for k, v in q_ack.items()
+                        if isinstance(k, str) and isinstance(v, str) and v
+                    }
+                else:
+                    self._ack_probe_q_shas = {}
+            else:
+                self._ack_probe_sha = None
+                self._ack_probe_q_shas = {}
+
+            if self._ack_status_sha or self._ack_probe_sha or self._ack_probe_q_shas:
+                self._ack_url = ack_url
+            else:
+                self._ack_url = None
         if isinstance(resp.get("probe_spec"), dict):
             with self._cfg_lock:
                 self._probe_spec = resp["probe_spec"]

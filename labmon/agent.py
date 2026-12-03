@@ -37,10 +37,12 @@ from .config import (
 )
 from .records import log_events
 from .state import file_sig, load_json, save_json, state_dir, state_root, write_atomic
+from .worker.pure import merge_probe_delta, probe_hashes, sync_content_hash
 
 TOKEN_PREFIX = "lma_"
 AGENT_STALE_S = 90                 # Agent 超过此时长未 sync 视为离线（进入 health.link_step）
 SYNC_INTERVAL_S = 15               # 建议 Agent 周期 sync 间隔（秒）
+HEARTBEAT_PERSIST_S = 45           # status/probe 与其他字段均不变时跳过重盘写入的最大间隔（秒，AGENT_STALE_S // 2）
 POLL_MAX_S = 25                    # 长轮询单次阻塞上限（秒）
 CMD_TIMEOUT_S = 30.0               # 普通结构化控制指令同步等待上限（秒）
 START_TIMEOUT_S = 45.0             # worker_start 含解包与启动核对的等待上限（秒）
@@ -303,12 +305,21 @@ class _PendingCmd:
 class _HostChan:
     def __init__(self) -> None:
         self.cond = threading.Condition()
+        self.sync_lock = threading.Lock()
         self.pending: list[dict] = []          # 待投递给 Agent 的控制指令
         self.inflight: dict[str, _PendingCmd] = {}
         self.pollers: int = 0
         self.put_ver: int = 0
         self.put_sig: str = ""
         self.probe_specs: dict[str, dict] = {}  # project_id -> probe_spec
+        # 本进程内两级增量同步基线确认标记（服务端重启后初始为 False，强制下一轮全量校准）
+        self.status_verified: bool = False
+        self.probe_verified: bool = False
+        # 纯心跳节流跳过重盘写入时的轻量叠加层（严格受磁盘 file_sig 守卫，文件被改或删除立即失效）
+        self.hb_sig: tuple | None = None
+        self.hb_last_sync: float = 0.0
+        self.hb_clock: int = 0
+        self.hb_probe_t: float | None = None
 
 
 _HUB_LOCK = threading.Lock()
@@ -391,9 +402,33 @@ def _bundle_sha() -> str | None:
         return None
 
 
-# ---------------- 探针规格汇总与 put 文件管理 ----------------
-def _json_sig(obj) -> str:
-    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+# ---------------- 探针规格汇总、状态读取与 put 文件管理 ----------------
+def _apply_hb_overlay(hid: str, sf: Path, raw: dict, *, copy_top: bool = False) -> dict:
+    """将进程内受磁盘 file_sig 守卫的纯心跳时间戳叠加到状态字典；copy_top=True 时不改动入参顶层字典。"""
+    ch = _chan(hid)
+    with ch.cond:
+        hb_sig = ch.hb_sig
+        hb_last = ch.hb_last_sync
+        hb_clock = ch.hb_clock
+        hb_probe_t = ch.hb_probe_t
+    if hb_sig is not None and file_sig(sf) == hb_sig and hb_last > float(raw.get("last_sync") or 0):
+        out = dict(raw) if copy_top else raw
+        out["last_sync"] = hb_last
+        out["clock"] = hb_clock
+        if hb_probe_t is not None and isinstance(out.get("probe"), dict):
+            out["probe"] = dict(out["probe"], t=hb_probe_t)
+        return out
+    return dict(raw) if copy_top else raw
+
+
+def _load_state(hid: str) -> dict | None:
+    """统一读取 Agent 主机最近同步状态：每次独立 load_json 反序列化（彻底隔离外部读者如 overview._annotate 的原地嵌套改写），
+    并叠加受磁盘 file_sig 守卫的纯心跳时间戳。"""
+    sf = _state_file(hid)
+    raw = load_json(sf, None)
+    if not isinstance(raw, dict):
+        return None
+    return _apply_hb_overlay(hid, sf, raw)
 
 
 def has_put_file(hid: str, name: str) -> bool:
@@ -414,7 +449,7 @@ def set_put(hid: str, put_files: dict | None) -> bool:
         return False
     # 对比签名时忽略各文件里的易变时间戳 t（与 overview._sig 同一口径）
     norm = {k: ({fk: fv for fk, fv in v.items() if fk != "t"} if isinstance(v, dict) else v) for k, v in clean.items()}
-    sig = _json_sig(norm)
+    sig = sync_content_hash(norm)
     ch = _chan(hid)
     with ch.cond:
         if ch.put_sig == sig and _put_file(hid).is_file():
@@ -802,7 +837,7 @@ def _clean_lines(raw, limit: int) -> list[str]:
 
 
 def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, set[str]]:
-    """处理 POST /api/agent/sync：保存 Agent 上报状态并返回待下发配置、put 文件、探针规格与指令。
+    """处理 POST /api/agent/sync：支持两级内容哈希跳过与清单级增量合并（#572），保存 Agent 上报状态并返回待下发配置、put 文件、探针规格与指令。
     返回 (响应 JSON, 是否应唤醒 overview 采集, 应唤醒的项目 id 集合)。"""
     LS.need("Agent 状态同步")
     t = time.time() if t is None else t
@@ -812,12 +847,20 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
     if not isinstance(body, dict):
         raise U.Denied(400, "sync 请求体须为 JSON 对象")
 
-    prev = load_json(_state_file(hid), None)
-    was_offline = not isinstance(prev, dict) or (t - float(prev.get("last_sync") or 0)) > AGENT_STALE_S
+    status_unchanged_req = body.get("status_unchanged") is True
+    probe_unchanged_req = body.get("probe_unchanged") is True
+    probe_delta_req = body.get("probe_delta") is True
+    if probe_unchanged_req and probe_delta_req:
+        raise U.Denied(400, "probe_unchanged 与 probe_delta 不能同时为真")
+    if not status_unchanged_req:
+        raw_status = body.get("status")
+        if raw_status is not None and not isinstance(raw_status, dict):
+            raise U.Denied(400, "status 须为对象或 null")
+    else:
+        raw_status = None
 
-    status = body.get("status")
-    if status is not None and not isinstance(status, dict):
-        raise U.Denied(400, "status 须为对象或 null")
+    client_status_sha = body.get("status_sha") if isinstance(body.get("status_sha"), str) and body.get("status_sha") else None
+    client_probe_sha = body.get("probe_sha") if isinstance(body.get("probe_sha"), str) and body.get("probe_sha") else None
     status_error = str(body.get("status_error"))[:300] if body.get("status_error") else None
     clock_raw = body.get("clock")
     try:
@@ -830,7 +873,6 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
     events = _clean_rows(body.get("events"), EVENTS_MAX_ROWS)
     usage = _clean_rows(body.get("usage"), USAGE_MAX_ROWS)
     regs = _clean_rows(body.get("regs"), 500)
-    probe = body.get("probe") if isinstance(body.get("probe"), dict) else None
     meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
     clean_meta = {
         k: meta.get(k)
@@ -838,66 +880,171 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         if k in meta
     }
 
-    # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
-    # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
-    if events or usage:
-        from . import overview as OV
-        sd = OV.state_dir()
-        if events:
-            OV._keep_log(sd, hid, events, t)
-        if usage:
-            st_idx = status if isinstance(status, dict) else (prev.get("status") if isinstance(prev, dict) else None)
-            gpu_idx = {
-                g["uuid"]: g["i"]
-                for g in ((st_idx or {}).get("info") or {}).get("gpus") or []
-                if isinstance(g, dict) and g.get("uuid") is not None and g.get("i") is not None
-            }
-            OV._keep_usage(sd, hid, usage, t, gpu_idx)
-
-    # 状态文件仅保留最近窗口供 overview._host_entry 展示 e["done"][-60:]，完整历史已安全落盘
-    prev_events = prev.get("events") if isinstance(prev, dict) and isinstance(prev.get("events"), list) else []
-    prev_usage = prev.get("usage") if isinstance(prev, dict) and isinstance(prev.get("usage"), list) else []
-    recent_events = (prev_events + events)[-60:] if events else prev_events[-60:]
-    recent_usage = (prev_usage + usage)[-60:] if usage else prev_usage[-60:]
-    if not log_lines and isinstance(prev, dict) and isinstance(prev.get("log"), list):
-        log_lines = prev["log"][-LOG_MAX_LINES:]
-
-    rec = {
-        "host_id": hid,
-        "last_sync": round(t, 3),
-        "clock": clock,
-        "status": status,
-        "status_error": status_error,
-        "stopped": stopped,
-        "worker_alive": worker_alive,
-        "log": log_lines,
-        "events": recent_events,
-        "usage": recent_usage,
-        "regs": regs,
-        "probe": probe,
-        "meta": clean_meta,
-    }
-    _agent_dir().mkdir(parents=True, exist_ok=True)
-    save_json(_state_file(hid), rec)
-
-    # 同步更新令牌元数据中的 os / arch / agent_ver（仅变化时写盘）
-    _update_token_meta(hid, clean_meta)
-
-    merged_spec = _merged_probe_spec(hid, h)
-
     ch = _chan(hid)
-    with ch.cond:
-        cmds = list(ch.pending)
-        ch.pending.clear()
-        probe_specs = dict(ch.probe_specs)
+    with ch.sync_lock:
+        sf = _state_file(hid)
+        prev_disk = load_json(sf, None)
+        if not isinstance(prev_disk, dict):
+            prev_disk = None
+        prev = _apply_hb_overlay(hid, sf, prev_disk, copy_top=True) if prev_disk is not None else None
+        was_offline = not isinstance(prev, dict) or (t - float(prev.get("last_sync") or 0)) > AGENT_STALE_S
 
-    put_files, put_sig = _load_put(hid)
-    client_put_sig = str(body.get("put_sig") or "")
-    send_put = put_files if (put_files and put_sig != client_put_sig) else None
+        # 1. status：整份内容哈希（含 t，防 STALE_S 误判）与上次落盘一致才复用；缺基线或失配保留旧落盘并要求下一轮全量
+        prev_st = prev_disk.get("status") if (prev_disk is not None and isinstance(prev_disk.get("status"), dict)) else None
+        status_reused = False
+        if status_unchanged_req:
+            base_st_sha = None
+            if prev_st is not None:
+                base_st_sha = prev_disk.get("status_sha") if isinstance(prev_disk.get("status_sha"), str) and prev_disk.get("status_sha") else sync_content_hash(prev_st)
+            status, status_sha = prev_st, base_st_sha
+            if base_st_sha is not None and client_status_sha == base_st_sha:
+                status_reused = True
+                need_full_status = not ch.status_verified   # 服务端重启后首次：当轮复用落盘防闪烁，下一轮全量校准
+            else:
+                need_full_status = True
+                ch.status_verified = False
+        else:
+            status = raw_status
+            status_sha = sync_content_hash(status) if isinstance(status, dict) else None
+            need_full_status = False
+            ch.status_verified = True
 
-    wake_overview, wake_projects = sync_wakes(
-        prev, status, probe, events, usage, probe_specs, was_offline, stopped=stopped,
-    )
+        # 2. probe：Level 1 整份跳过 / Level 2 清单级增量合并 / 全量覆盖（兼容旧 Agent）；
+        #    哈希经 probe_hashes 每条清单只序列化一次，复用落盘里已核对过的 probe_sha / probe_queue_shas，不重复整份重算（#572 审查）
+        prev_pr = prev_disk.get("probe") if (prev_disk is not None and isinstance(prev_disk.get("probe"), dict)) else None
+        if prev_pr is None:
+            prev_pr_sha, prev_q_shas = None, {}
+        elif isinstance(prev_disk.get("probe_sha"), str) and prev_disk.get("probe_sha") and isinstance(prev_disk.get("probe_queue_shas"), dict):
+            prev_pr_sha, prev_q_shas = prev_disk["probe_sha"], prev_disk["probe_queue_shas"]
+        else:
+            prev_pr_sha, prev_q_shas = probe_hashes(prev_pr)
+        probe_reused = False
+        if probe_unchanged_req or probe_delta_req:
+            probe, probe_sha, probe_queue_shas = prev_pr, prev_pr_sha, prev_q_shas
+            ok = False
+            if probe_unchanged_req:
+                if prev_pr_sha is not None and client_probe_sha == prev_pr_sha:
+                    pt = body.get("probe_t")
+                    if isinstance(pt, (int, float)) and not isinstance(pt, bool):
+                        probe = dict(prev_pr, t=pt)
+                    elif isinstance(prev, dict) and isinstance(prev.get("probe"), dict) and prev["probe"].get("t") is not None:
+                        probe = dict(prev_pr, t=prev["probe"]["t"])
+                    probe_reused = ok = True
+            elif client_probe_sha is not None:
+                raw_unchanged_qs = body.get("probe_unchanged_queues")
+                merged, m_sha, m_q_shas, merge_err = merge_probe_delta(
+                    prev_pr, body.get("probe"), raw_unchanged_qs if isinstance(raw_unchanged_qs, dict) else {},
+                    expected_probe_sha=client_probe_sha, prev_queue_shas=prev_q_shas,
+                )
+                if merge_err is None:
+                    probe, probe_sha, probe_queue_shas = merged, m_sha, m_q_shas
+                    ok = True
+            if ok:
+                need_full_probe = not ch.probe_verified   # 服务端重启后首次：本轮已核对可采纳，下一轮全量校准
+            else:
+                # 缺基线、清单缺失或哈希失配：拒收残缺增量，保留旧落盘并要求下一轮全量补发
+                need_full_probe = True
+                ch.probe_verified = False
+        else:
+            probe = body.get("probe") if isinstance(body.get("probe"), dict) else None
+            probe_sha, probe_queue_shas = probe_hashes(probe)
+            need_full_probe = False
+            ch.probe_verified = True
+
+        # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
+        # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
+        if events or usage:
+            from . import overview as OV
+            sd = OV.state_dir()
+            if events:
+                OV._keep_log(sd, hid, events, t)
+            if usage:
+                st_idx = status if isinstance(status, dict) else (prev.get("status") if isinstance(prev, dict) else None)
+                gpu_idx = {
+                    g["uuid"]: g["i"]
+                    for g in ((st_idx or {}).get("info") or {}).get("gpus") or []
+                    if isinstance(g, dict) and g.get("uuid") is not None and g.get("i") is not None
+                }
+                OV._keep_usage(sd, hid, usage, t, gpu_idx)
+
+        # 状态文件仅保留最近窗口供 overview._host_entry 展示 e["done"][-60:]，完整历史已安全落盘
+        prev_events = prev_disk.get("events") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("events"), list) else []
+        prev_usage = prev_disk.get("usage") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("usage"), list) else []
+        recent_events = (prev_events + events)[-60:] if events else prev_events[-60:]
+        recent_usage = (prev_usage + usage)[-60:] if usage else prev_usage[-60:]
+        if not log_lines and isinstance(prev_disk, dict) and isinstance(prev_disk.get("log"), list):
+            log_lines = prev_disk["log"][-LOG_MAX_LINES:]
+
+        # 纯心跳零变化时在 HEARTBEAT_PERSIST_S 窗口内跳过重盘重写，仅更新受 file_sig 守卫的内存心跳叠加层
+        disk_sig = file_sig(sf) if prev_disk is not None else None
+        disk_last = float(prev_disk.get("last_sync") or 0) if prev_disk is not None else 0.0
+        skip_persist = (
+            prev_disk is not None
+            and disk_sig is not None
+            and not was_offline
+            and not need_full_status
+            and not need_full_probe
+            and (status_reused or (status is None and prev_disk.get("status") is None))
+            and (probe_reused or (probe is None and prev_disk.get("probe") is None))
+            and not events
+            and not usage
+            and status_error == prev_disk.get("status_error")
+            and stopped == prev_disk.get("stopped")
+            and worker_alive == prev_disk.get("worker_alive")
+            and log_lines == (prev_disk.get("log") or [])
+            and regs == (prev_disk.get("regs") or [])
+            and clean_meta == (prev_disk.get("meta") or {})
+            and prev_disk.get("status_sha") == status_sha
+            and prev_disk.get("probe_sha") == probe_sha
+            and 0.0 <= (t - disk_last) < HEARTBEAT_PERSIST_S
+        )
+        if skip_persist:
+            with ch.cond:
+                ch.hb_sig = disk_sig
+                ch.hb_last_sync = round(t, 3)
+                ch.hb_clock = clock
+                ch.hb_probe_t = probe.get("t") if isinstance(probe, dict) else None
+        else:
+            rec = {
+                "host_id": hid,
+                "last_sync": round(t, 3),
+                "clock": clock,
+                "status": status,
+                "status_sha": status_sha,
+                "status_error": status_error,
+                "stopped": stopped,
+                "worker_alive": worker_alive,
+                "log": log_lines,
+                "events": recent_events,
+                "usage": recent_usage,
+                "regs": regs,
+                "probe": probe,
+                "probe_sha": probe_sha,
+                "probe_queue_shas": probe_queue_shas,
+                "meta": clean_meta,
+            }
+            _agent_dir().mkdir(parents=True, exist_ok=True)
+            save_json(sf, rec)
+            with ch.cond:
+                ch.hb_sig = None
+
+        # 同步更新令牌元数据中的 os / arch / agent_ver（仅变化时写盘）
+        _update_token_meta(hid, clean_meta)
+
+        merged_spec = _merged_probe_spec(hid, h)
+
+        with ch.cond:
+            cmds = list(ch.pending)
+            ch.pending.clear()
+            probe_specs = dict(ch.probe_specs)
+
+        put_files, put_sig = _load_put(hid)
+        client_put_sig = str(body.get("put_sig") or "")
+        send_put = put_files if (put_files and put_sig != client_put_sig) else None
+
+        wake_overview, wake_projects = sync_wakes(
+            prev, status, probe, events, usage, probe_specs, was_offline, stopped=stopped,
+        )
 
     resp = {
         "ok": True,
@@ -909,6 +1056,11 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         "put_sig": put_sig,
         "worker_bundle_sha": _bundle_sha(),
         "commands": cmds,
+        "status_sha": status_sha,
+        "probe_sha": probe_sha,
+        "probe_queue_shas": probe_queue_shas,
+        "need_full_status": need_full_status,
+        "need_full_probe": need_full_probe,
     }
     return resp, wake_overview, wake_projects
 
@@ -1006,7 +1158,7 @@ def is_online(hid: str, t: float | None = None) -> bool:
     with ch.cond:
         if ch.pollers > 0:
             return True
-    st = load_json(_state_file(hid), None)
+    st = _load_state(hid)
     if not isinstance(st, dict) or not st.get("last_sync"):
         return False
     return (t - float(st["last_sync"])) <= AGENT_STALE_S
@@ -1014,7 +1166,7 @@ def is_online(hid: str, t: float | None = None) -> bool:
 
 def reported_data_root(hid: str) -> str | None:
     """返回 Agent 最近一次同步上报的已展开工作根目录绝对路径；未上报返回 None。"""
-    st = load_json(_state_file(hid), None)
+    st = _load_state(hid)
     if not isinstance(st, dict):
         return None
     meta = st.get("meta")
@@ -1027,7 +1179,7 @@ def reported_data_root(hid: str) -> str | None:
 def host_runtime_view(hid: str, t: float | None = None) -> dict:
     """脱敏的 Agent 运行态摘要（供 /api/hosts 与外部机抽屉展示）。"""
     t = time.time() if t is None else t
-    st = load_json(_state_file(hid), None) or {}
+    st = _load_state(hid) or {}
     ti = token_info(hid)
     last_sync = st.get("last_sync")
     online = is_online(hid, t)
@@ -1077,7 +1229,7 @@ def fetch_overview(h: dict, put: dict | None = None, t: float | None = None) -> 
     hid = str(h["id"])
     if put:
         set_put(hid, put)
-    st = load_json(_state_file(hid), None)
+    st = _load_state(hid)
     if not isinstance(st, dict) or not st.get("last_sync"):
         return None, "等待 Agent 首次连接"
     age = t - float(st["last_sync"])
@@ -1094,7 +1246,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
     spec = C.probe_spec(cfg, host)
     register_probe_spec(hid, str(cfg["id"]), spec)
 
-    st = load_json(_state_file(hid), None)
+    st = _load_state(hid)
     if not isinstance(st, dict) or not st.get("last_sync"):
         return None, "等待 Agent 首次连接"
     age = now - float(st["last_sync"])
@@ -1358,7 +1510,7 @@ def ping_host(h: dict) -> dict:
     """供 exthost.test_external 实时测试 Agent 连通性、OS/GPU、Python 与工作目录可写性。"""
     hid = str(h["id"])
     if not is_online(hid):
-        st = load_json(_state_file(hid), None)
+        st = _load_state(hid)
         last = st.get("last_sync") if isinstance(st, dict) else None
         err = f"Agent 离线（上次同步距今 {round(time.time() - last)} 秒）" if last else "Agent 尚未连接看板"
         return {
