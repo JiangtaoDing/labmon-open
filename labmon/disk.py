@@ -14,15 +14,23 @@
 from __future__ import annotations
 
 import bisect
+from collections import OrderedDict
+import copy
 import json
 import math
 import re
+import threading
 import time
 
 from . import fleet as F
-from .config import GIB, active_hosts, all_hosts, is_standalone, pick_color
+from .config import GIB, active_hosts, all_hosts, hosts_file, is_standalone, pick_color
 from .records import log_events
-from .state import append_row, cached_rows, load_json, save_json, snapshot, usage_file
+from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, usage_file
+
+_VIEW_CACHE_LOCK = threading.Lock()
+_VIEW_CACHE_MAX = 4
+# disk_dir -> (ver_sig, aggregated_view_dict)：仅缓存轻量聚合结果，不把 35 天 scans.jsonl 钉进 _ROWS_CACHE（#530）
+_VIEW_CACHE: OrderedDict[str, tuple[tuple, dict]] = OrderedDict()
 
 WARN_GB = 30            # 剩余低于这么多 GiB 告警（[fleet.disk] warn_gb 可改）
 BIGWRITE_GB = 5         # 一个任务跑的期间它的项目目录在共享盘上净增超过这么多 GiB，给实验会话提示（bigwrite_gb，#53）
@@ -46,9 +54,9 @@ def _f(name: str):
     return F.state_file("disk/" + name)
 
 
-def _rows(name: str) -> tuple[dict, ...]:
-    """scans.jsonl、hours.jsonl：统一复用 state.cached_rows 增量缓存（只读）。"""
-    return cached_rows(_f(name))
+def _rows(name: str) -> list[dict]:
+    """scans.jsonl、hours.jsonl：流式 iter_rows 读取，不把长保留期原始扫描行钉进 _ROWS_CACHE（#530）。"""
+    return list(iter_rows(_f(name)))
 
 
 def seen() -> int:
@@ -109,7 +117,7 @@ def _at(ser: list, t: float) -> float:
 
 def _series() -> dict:
     by: dict = {}
-    for r in _rows("scans.jsonl"):
+    for r in iter_rows(_f("scans.jsonl")):
         by.setdefault(r["u"], []).append((r["t"], r["b"]))
     return {u: sorted(v) for u, v in by.items()}
 
@@ -279,16 +287,47 @@ def _eta(rows: list[dict], df: dict, since: float) -> float | None:
     return round(df["free"] / slope, 1) if slope > 0.05 * GIB else None
 
 
-def update(hosts: list[dict], t: float | None = None, cfg: dict | None = None,
-           per_user: dict[str, list[str]] | None = None) -> tuple[dict | None, list[str]]:
-    """页面数据（snapshot 的 disk）与要弹通知的消息。每小时记一行历史；告警只在刚出现时报，恢复后再报。
-    per_user 非空时，将 burst:<人> / over:<人> 首次触发定向写入对应非管理员账号（带冷却防抖，#489）。"""
-    t = time.time() if t is None else t
-    cfg = cfg if cfg is not None else (F.conf() or {})
-    ix = load_json(_f("index.json"), {})
-    df = _df(hosts, ix)
-    if not df:
-        return None, []
+def _view_sig(hosts: list[dict], t: float, cfg: dict, df: dict) -> tuple:
+    """构造 disk.view() 轻量聚合缓存的版本签名，覆盖全部输入文件与宿主参数（#530）。"""
+    sh = _shared_hosts(hosts)
+    dc = cfg.get("disk") or {}
+    sh_sig = tuple(
+        (
+            e.get("id"),
+            file_sig(usage_file(e["id"])) if e.get("id") else None,
+            tuple(sorted((((e.get("status") or {}).get("storage") or {}).get("projects") or {}).items())),
+            tuple((j.get("project"), j.get("name"), j.get("t0")) for j in (e.get("status") or {}).get("running") or []),
+            (((e.get("status") or {}).get("disk") or {}).get("mine"),
+             ((e.get("status") or {}).get("disk") or {}).get("now"),
+             ((e.get("status") or {}).get("disk") or {}).get("yield")),
+        )
+        for e in sh
+    )
+    cfg_sig = (
+        tuple(sorted(s["holder"] for s in cfg.get("servers", []) if s.get("holder"))),
+        cfg.get("legacy_person"),
+        dc.get("warn_gb", WARN_GB),
+        dc.get("soon_days", SOON_D),
+        dc.get("burst_gb", BURST_GB),
+        dc.get("bigwrite_gb", BIGWRITE_GB),
+    )
+    return (
+        file_sig(_f("index.json")),
+        file_sig(_f("scans.jsonl")),
+        file_sig(_f("hours.jsonl")),
+        file_sig(_f("owners.json")),
+        file_sig(_f("state.json")),
+        file_sig(F.state_file("people.json")),
+        file_sig(hosts_file()),
+        (df.get("total"), df.get("used"), df.get("free"), df.get("t")),
+        round(t),
+        sh_sig,
+        cfg_sig,
+    )
+
+
+def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict, persist_hours: bool) -> dict:
+    """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl / usage/*.jsonl，不钉死 _ROWS_CACHE（#530）。"""
     root, units, sets, names = ix.get("root") or "", ix.get("units") or {}, settings(), _names(cfg)
     ser, now = _series(), t
     by: dict = {}
@@ -326,10 +365,11 @@ def update(hosts: list[dict], t: float | None = None, cfg: dict | None = None,
                     "over": bool(lim and b > lim * GIB), "units": us,
                     "spark": [[r["t"], (r.get("own") or {}).get(name)] for r in hrs[-30 * 24::24] if (r.get("own") or {}).get(name) is not None]})
     out.sort(key=lambda x: -x["b"])
-    own = {o["name"]: o["b"] for o in out}
-    if not hrs or t - hrs[-1]["t"] >= 3600:
-        append_row(_f("hours.jsonl"), {"t": round(t), "total": df["total"], "used": df["used"], "free": df["free"], "own": own}, HOURS_KEEP, t)
-        hrs = _rows("hours.jsonl")
+    if persist_hours and (not hrs or t - hrs[-1]["t"] >= 3600):
+        own = {o["name"]: o["b"] for o in out}
+        new_hr = {"t": round(t), "total": df["total"], "used": df["used"], "free": df["free"], "own": own}
+        append_row(_f("hours.jsonl"), new_hr, HOURS_KEEP, t)
+        hrs.append(new_hr)
     scanned = sum(o["b"] for o in out)
     dc = cfg.get("disk") or {}
     scan = next((e["status"]["disk"] for e in _shared_hosts(hosts) if ((e.get("status") or {}).get("disk") or {}).get("mine")), None) or {}   # 拿着租约在扫的那台
@@ -343,9 +383,50 @@ def update(hosts: list[dict], t: float | None = None, cfg: dict | None = None,
          "bigwrite_gb": dc.get("bigwrite_gb", BIGWRITE_GB), "names": names, "owners_set": sets["owners"],
          "now": scan.get("now"), "yield": scan.get("yield")}       # 正在扫的单位；共享盘慢、推迟中的说明
     v["ours"] = _ours(hosts, units, ser, grow, dead, t, v)
+    return v
+
+
+def view(hosts: list[dict], t: float | None = None, cfg: dict | None = None) -> dict | None:
+    """只读共享盘聚合视图（无副作用）：按逻辑键（状态目录）+ 输入文件 file_sig 缓存轻量聚合结果 dict，返回深拷贝防调用方污染（#530）。"""
+    t = time.time() if t is None else t
+    cfg = cfg if cfg is not None else (F.conf() or {})
+    ix = load_json(_f("index.json"), {})
+    df = _df(hosts, ix)
+    if not df:
+        return None
+    lkey = str(_f(""))
+    ver = _view_sig(hosts, t, cfg, df)
+    with _VIEW_CACHE_LOCK:
+        hit = _VIEW_CACHE.get(lkey)
+        if hit is not None and hit[0] == ver:
+            _VIEW_CACHE.move_to_end(lkey)
+            return copy.deepcopy(hit[1])
+    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=False)
+    st = load_json(_f("state.json"), {})
+    v["colors"] = dict(st.get("colors") or {})
+    if _view_sig(hosts, t, cfg, df) == ver:
+        with _VIEW_CACHE_LOCK:
+            _VIEW_CACHE[lkey] = (ver, v)
+            _VIEW_CACHE.move_to_end(lkey)
+            while len(_VIEW_CACHE) > _VIEW_CACHE_MAX:
+                _VIEW_CACHE.popitem(last=False)
+    return copy.deepcopy(v)
+
+
+def update(hosts: list[dict], t: float | None = None, cfg: dict | None = None,
+           per_user: dict[str, list[str]] | None = None) -> tuple[dict | None, list[str]]:
+    """页面数据（snapshot 的 disk）与要弹通知的消息。每小时记一行历史；告警只在刚出现时报，恢复后再报。
+    per_user 非空时，将 burst:<人> / over:<人> 首次触发定向写入对应非管理员账号（带冷却防抖，#489）。"""
+    t = time.time() if t is None else t
+    cfg = cfg if cfg is not None else (F.conf() or {})
+    ix = load_json(_f("index.json"), {})
+    df = _df(hosts, ix)
+    if not df:
+        return None, []
+    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=True)
     st = load_json(_f("state.json"), {})
     cols, k = st.setdefault("colors", {}), len(st.get("colors") or {})
-    for o in out:                                  # 只给名单里的人定颜色；对不上人的目录在页面上画灰色，免得和人撞色
+    for o in v["owners"]:                          # 只给名单里的人定颜色；对不上人的目录在页面上画灰色，免得和人撞色
         if o["person"]:
             pick_color(cols, o["name"])
     if len(cols) > k:
@@ -387,7 +468,7 @@ def _ours(hosts: list[dict], units: dict, ser: dict, grow: dict, gone: dict, t: 
             uname = u[len(root_p) + 1:] if root_p and u.startswith(root_p + "/") else u
         dirs.append({"u": u, "name": uname, "b": r["b"], "t": r.get("t"), "p": p, "d24": d24, "d7": d7,
                      "n": r.get("n"), "m": r.get("m"), "top": (r.get("top") or [])[:5]})
-    rows = [dict(r, host=e["id"]) for e in sh for r in cached_rows(usage_file(e["id"]))
+    rows = [dict(r, host=e["id"]) for e in sh for r in iter_rows(usage_file(e["id"]))
             if r.get("t", 0) >= t - JOBS_S and r.get("p") in roots and r.get("root")]          # 只认清单任务：单元申请没有 root
     running = [(e["id"], j.get("project"), j.get("name"), j.get("t0")) for e in sh for j in (e.get("status") or {}).get("running") or []]
     out = {}

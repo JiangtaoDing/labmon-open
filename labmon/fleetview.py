@@ -15,12 +15,14 @@ from . import fleetops as FO
 from . import lease as LS
 from . import users as U
 from .config import POOL_LABEL, ConfigError, _read_toml, active_hosts, fmt_time, hosts_file, member_manage_state, parse_time
-from .state import cached_rows, load_json, state_dir
+from .state import iter_rows, load_json, read_rows_since, state_dir
 
 
-def _hours(sid: str) -> list[dict]:
+def _hours(sid: str, since: float | None = None) -> list[dict]:
     f = F.state_dir() / "hours" / f"{sid}.jsonl"
-    return list(cached_rows(f))
+    if since is not None:
+        return read_rows_since(f, since, ts_key="h")
+    return list(iter_rows(f))
 
 
 def _stats(rows: list[dict], since: float) -> dict:
@@ -56,8 +58,8 @@ def _parts(r: dict) -> list[tuple[str, dict]]:
     return out + [(m, {**b, "h": r["h"], "N": r["n"], "from": r["holder"]}) for m, b in bw.items()]
 
 
-def _rows(sid: str, acc: dict | None) -> list[dict]:
-    return _hours(sid) + ([acc] if acc else [])
+def _rows(sid: str, acc: dict | None, since: float | None = None) -> list[dict]:
+    return _hours(sid, since=since) + ([acc] if acc else [])
 
 
 def _by_person(since: float, *, only: str | None = None) -> dict[str, dict[str, list[dict]]]:
@@ -66,7 +68,7 @@ def _by_person(since: float, *, only: str | None = None) -> dict[str, dict[str, 
     accs, d, out = F.accs(), F.state_dir() / "hours", {}
     ids = {f.stem for f in d.glob("*.jsonl")} if d.exists() else set()
     for sid in sorted(ids | set(accs)):
-        for r in _rows(sid, accs.get(sid)):
+        for r in _rows(sid, accs.get(sid), since=since):
             if r["h"] < since:
                 continue
             if only is not None and r.get("holder") != only and only not in (r.get("bw") or ()):
@@ -129,11 +131,12 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         relaunch_map = {}
     who = DK.whose(cfg, active_hosts())
     h0 = int(t // 3600 * 3600) - 167 * 3600
+    since30 = min(h0, t - 30 * 86400)
     snap = {e["id"]: e for e in hosts or []}
     servers = []
     for s in cfg["servers"]:
         st = sts.get(s["id"]) or {}
-        rows = _rows(s["id"], accs.get(s["id"]))
+        rows = _rows(s["id"], accs.get(s["id"]), since=since30)
         strip, idle_h = _strip(rows, h0)
         o = off.get(s["id"])
         snap_e = snap.get(s["id"])
@@ -171,7 +174,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
                         "reserve": B.reserve_for(s["id"], t) if smp and not o and not st.get("down") and not F.borrowed(s) and not ms.get("hosted") and B.can_borrow(smp) else None})
     mine = []
     for x in FB.mine(cfg, hosts or []):                  # 自用主机：使用记录与组内服务器同一套（fleet.record_mine 记的）
-        rows = _rows(x["id"], accs.get(x["id"]))
+        rows = _rows(x["id"], accs.get(x["id"]), since=since30)
         strip, idle_h = _strip(rows, h0)
         mine.append({**x, "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
                      "guard": F.guard_state(x, {}, cfg, t)})
@@ -197,7 +200,7 @@ def detail(sid: str, days: float = 7, t: float | None = None) -> dict:
     """详情页要的曲线：近 days 天每次探测一行（页面点开详情页时再取，不放进每分钟生成的总览页）。"""
     t = time.time() if t is None else t
     cutoff = t - days * 86400
-    return {"id": sid, "series": [dict(r) for r in cached_rows(F.state_dir() / "series" / f"{sid}.jsonl") if r.get("t", 0) >= cutoff]}
+    return {"id": sid, "series": read_rows_since(F.state_dir() / "series" / f"{sid}.jsonl", cutoff, ts_key="t")}
 
 
 def person(name: str, days: int = 30, t: float | None = None) -> dict:

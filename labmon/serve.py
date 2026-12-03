@@ -100,7 +100,6 @@ import time
 import traceback
 from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -155,31 +154,27 @@ _COMPRESSIBLE_TYPES = {"application/json", "application/javascript", "image/svg+
 _ASSET_HASH_RE = re.compile(r"\.([0-9a-f]{12})\.(?:js|css)$")
 _ASSETS_LOCK = threading.Lock()
 _RESP_CACHE_LOCK = threading.Lock()
-_OVERVIEW_CACHE_MAX = 64
-_PROJ_SNAP_CACHE_MAX = 64
-_EVENTS_CACHE_MAX = 32
-_HTML_CACHE_MAX = 64
-_RECORDS_CACHE_MAX = 64
-_EVENTS_RESP_CACHE_MAX = 64
-_HOST_SERIES_CACHE_MAX = 128
-_OVERVIEW_OCC_CACHE_MAX = 64
-_DISK_DETAIL_CACHE_MAX = 64
-# key -> (raw_bytes, gz_bytes_or_none, etag_raw, etag_gz_or_none)
-_OVERVIEW_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
+_OVERVIEW_CACHE_MAX = 24
+_PROJ_SNAP_CACHE_MAX = 32
+_HTML_CACHE_MAX = 24
+_RECORDS_CACHE_MAX = 24
+_EVENTS_RESP_CACHE_MAX = 32
+_HOST_SERIES_CACHE_MAX = 48
+_OVERVIEW_OCC_CACHE_MAX = 24
+_DISK_DETAIL_CACHE_MAX = 16
+# 预打包响应：(raw_or_none, gz_or_none, etag_raw, etag_gz_or_none)；>= GZIP_MIN_BYTES 时仅常驻 gz 省 ~88% 内存（#530）
+_Packed = tuple[bytes | None, bytes | None, str, str | None]
+# 全部响应缓存均按稳定逻辑键存储 (ver_sig, packed)，易变文件签名放进 ver_sig 原地覆写，杜绝过期快照堆积（#530）
+_OVERVIEW_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 # path -> (file_sig, packed, snap_title, hosts_tuple)
-_PROJ_SNAP_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[bytes, bytes | None, str, str | None], str | None, tuple[str, ...]]] = OrderedDict()
-# key -> {"events": ..., "occ": ..., "colors": ...}（只读缓存，路由层按用户权限投影生成新 dict）
-_EVENTS_CACHE: OrderedDict[tuple, dict] = OrderedDict()
-# key -> (raw_html, gz_html_or_none, etag_raw, etag_gz_or_none)（#524）
-_HTML_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
-# key -> (raw_json, gz_json_or_none, etag_raw, etag_gz_or_none)（#524）
-_RECORDS_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
-# key -> (raw_json, gz_json_or_none, etag_raw, etag_gz_or_none)（#524）
-_EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
-# 按需总览重字段只读响应缓存（#528）：单机 24h 曲线、总览 7 天 occ、共享盘明细与趋势
-_HOST_SERIES_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
-_OVERVIEW_OCC_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
-_DISK_DETAIL_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
+_PROJ_SNAP_CACHE: OrderedDict[str, tuple[tuple[int, int, int], _Packed, str | None, tuple[str, ...]]] = OrderedDict()
+_HTML_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
+_RECORDS_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
+_EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
+# 按需总览重字段只读响应缓存（#528/#530）：单机 24h 曲线、总览 7 天 occ、共享盘明细与趋势
+_HOST_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
+_OVERVIEW_OCC_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
+_DISK_DETAIL_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 
 
 def _lru_get(cache: OrderedDict, key):
@@ -198,25 +193,49 @@ def _lru_put(cache: OrderedDict, key, val, limit: int) -> None:
             cache.popitem(last=False)
 
 
-def _pack_response(raw: bytes, *, etag_base: str | None = None) -> tuple[bytes, bytes | None, str, str | None]:
-    """预计算响应体、强 ETag 与 gzip 压缩字节，供热点路由 304 零开销短路与 200 直接发送（#518）。"""
+def _ver_cache_get(cache: OrderedDict, key, ver_sig):
+    """按稳定逻辑键与版本签名读取响应缓存（唯一实现，#530）：仅当版本签名一致时命中，避免易变签名进入 dict key。"""
+    with _RESP_CACHE_LOCK:
+        hit = cache.get(key)
+        if hit is not None and hit[0] == ver_sig:
+            cache.move_to_end(key)
+            return hit[1]
+        return None
+
+
+def _ver_cache_put(cache: OrderedDict, key, ver_sig, val, limit: int) -> None:
+    """按稳定逻辑键原地覆写 (ver_sig, val) 并维护 LRU 上限（唯一实现，#530）。"""
+    with _RESP_CACHE_LOCK:
+        cache[key] = (ver_sig, val)
+        cache.move_to_end(key)
+        while len(cache) > limit:
+            cache.popitem(last=False)
+
+
+def _pack_response(raw: bytes, *, etag_base: str | None = None) -> _Packed:
+    """预计算强 ETag 与 gzip 压缩字节（#518/#530）：>= GZIP_MIN_BYTES 时仅常驻 gz（raw=None），小响应仅存 raw。"""
     base = etag_base or hashlib.sha256(raw).hexdigest()[:16]
     etag_raw = f'"{base}"'
     if len(raw) >= GZIP_MIN_BYTES:
-        return raw, gzip.compress(raw, compresslevel=5), etag_raw, f'"{base}-gzip"'
+        return None, gzip.compress(raw, compresslevel=5), etag_raw, f'"{base}-gzip"'
     return raw, None, etag_raw, None
 
 
-def _overview_cache_key(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple:
-    """构造 /overview.json 响应缓存键：覆盖所有影响 users.view(who, live_snapshot()) 的状态文件与权限维度。"""
+def _packed_raw(packed: _Packed) -> bytes:
+    """唯一解包辅助（#530）：小响应直接返回 raw，大响应按需解压 gz，供非 gzip 客户端 200 及未命中 HTML 缓存拼页使用。"""
+    raw, gz = packed[0], packed[1]
+    if raw is not None:
+        return raw
+    return gzip.decompress(gz) if gz is not None else b""
+
+
+def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple[tuple, tuple]:
+    """构造 /overview.json 响应缓存的 (稳定逻辑键, 易变版本签名)：覆盖所有影响 users.view(who, live_snapshot()) 的状态文件与权限维度。"""
     sd = state_dir()
     hf = hosts_file()
-    return (
-        str(sd),
-        str(hf),
+    lkey = (str(sd), str(hf), who.name, who.role)
+    ver = (
         snap_sig,
-        who.name,
-        who.role,
         file_sig(hf),
         file_sig(U.path()),
         file_sig(PJ._file()),
@@ -225,43 +244,42 @@ def _overview_cache_key(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple:
         file_sig(LS._file()),
         file_sig(F.state_dir() / "off.json"),
     )
+    return lkey, ver
 
 
-def _vis_cache_key(who: U.Ident, snap_sig: tuple[int, int, int] | None = None) -> tuple:
-    """构造用户可见性签名（供 /records.json、/p/<id>/events.json 与总览按需只读接口共用）：覆盖影响 users.visible/access/admin_projects 的全部文件与路径（#524/#528）。"""
+def _vis_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int] | None = None) -> tuple[tuple, tuple]:
+    """构造用户可见性的 (稳定逻辑键, 易变版本签名)（供 /records.json、/p/<id>/events.json 与总览按需只读接口共用，#524/#528/#530）。"""
     sd = state_dir()
     hf = hosts_file()
     ss = file_sig(sd / "snapshot.json") if snap_sig is None else snap_sig
-    return (
-        str(sd),
-        str(hf),
-        who.name,
-        who.role,
+    lkey = (str(sd), str(hf), who.name, who.role)
+    ver = (
         ss,
         file_sig(hf),
         file_sig(U.path()),
         file_sig(PJ._file()),
         PJ.registry_sig(),
     )
+    return lkey, ver
 
 
-def _overview_packed(who: U.Ident) -> tuple[bytes, bytes | None, str, str | None] | None:
-    """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528）。"""
+def _overview_packed(who: U.Ident) -> _Packed | None:
+    """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528/#530）。"""
     f = state_dir() / "snapshot.json"
     snap_sig = file_sig(f)
     if snap_sig is None:
         return None
-    ckey = _overview_cache_key(who, snap_sig)
-    packed = _lru_get(_OVERVIEW_CACHE, ckey)
+    lkey, ver = _overview_cache_parts(who, snap_sig)
+    packed = _ver_cache_get(_OVERVIEW_CACHE, lkey, ver)
     if packed is None:
         raw = json.dumps(U.view(who, live_snapshot(), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         packed = _pack_response(raw)
         if file_sig(f) == snap_sig:
-            _lru_put(_OVERVIEW_CACHE, ckey, packed, _OVERVIEW_CACHE_MAX)
+            _ver_cache_put(_OVERVIEW_CACHE, lkey, ver, packed, _OVERVIEW_CACHE_MAX)
     return packed
 
 
-def _proj_snap_entry(proj: "Project") -> tuple[tuple[int, int, int], tuple[bytes, bytes | None, str, str | None], str | None, tuple[str, ...]] | None:
+def _proj_snap_entry(proj: "Project") -> tuple[tuple[int, int, int], _Packed, str | None, tuple[str, ...]] | None:
     """获取 /p/<id>/snapshot.json 预计算响应与轻量元数据（title、hosts），供 snapshot.json、首屏 /p/<id>/ 与 events.json 复用（#524）。"""
     f = proj.out / "snapshot.json"
     psig = file_sig(f)
@@ -763,26 +781,13 @@ def proj_events(proj: Project, days: int | float = 30) -> dict:
     """项目页时间线要的主机事件（30 天）、同机别的项目的占用（occupancy，已跑的、在跑的与推演的排队，含 GPU 与纯 CPU 任务，#244）与配色（本项目的存储在项目快照的 storage，#53）：
     主机按项目快照里的主机（monitor.toml 写的加上登记所在的，collect.lanes_cfg；他人 member_auto 主机不带入实时占用）。同机别的项目的事件（它的任务作废、被挤掉，对它的暂停、优先）不给：会画进本项目的事件带、被当成本项目空档的原因；
     它们占卡与纯 CPU 任务的情况画在“同机别的项目”一行。本项目的项目级暂停、优先（所有主机的，记录里没有 host）并进每台主机的事件，暂停区间照画（#96）。
-    days <= 7 且全局快照已有完整 ov["occ"] 覆盖目标主机与时间窗时直接切片复用，跳过重算 O.occupancy()；按精确底层文件签名缓存（#524）。"""
+    days <= 7 且全局快照已有完整 ov["occ"] 覆盖目标主机与时间窗时直接切片复用，跳过重算 O.occupancy()；外层 /p/<id>/events.json 由 _EVENTS_RESP_CACHE 保 304 零重算短路，此处不另存大字典树（#530）。"""
     now = time.time()
     since = now - days * 86400
     carry_since = now - 30 * 86400 if days < 30 else None
     ps = proj.snapshot() or {}
     hosts = [h["id"] for h in ps.get("hosts", [])]
     owner = U.owner_of(proj.id)
-    sd = state_dir()
-    hf = hosts_file()
-    ov_sig = file_sig(sd / "snapshot.json")
-    out_dir = getattr(proj, "out", None)
-    ps_sig = file_sig(out_dir / "snapshot.json") if out_dir else None
-    hf_sig = file_sig(hf)
-    ev_sig = file_sig(sd / "events.jsonl")
-    hl_sigs = tuple((h, file_sig(sd / "hostlog" / f"{h}.jsonl")) for h in hosts if Path(h).name == h)
-    us_sigs = tuple((h, file_sig(usage_file(h))) for h in hosts) if days > 7 else ()
-    ckey = (str(sd), str(hf), proj.id, owner, tuple(hosts), round(float(days), 3), ps_sig, ov_sig, hf_sig, ev_sig, hl_sigs, us_sigs)
-    hit = _lru_get(_EVENTS_CACHE, ckey)
-    if hit is not None:
-        return hit
     ov = snapshot()
     cfg_by_id = {str(h["id"]): h for h in user_hosts() if h.get("id")}
     vis_hosts = [h for h in ov.get("hosts", []) if h["id"] in hosts and not is_other_private_host(cfg_by_id.get(str(h["id"]), h), owner)]
@@ -804,9 +809,7 @@ def proj_events(proj: Project, days: int | float = 30) -> dict:
         }
     else:
         occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True)
-    res = {"events": project_host_events(proj.id, hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
-    _lru_put(_EVENTS_CACHE, ckey, res, _EVENTS_CACHE_MAX)
-    return res
+    return {"events": project_host_events(proj.id, hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
 
 
 class Server(ThreadingHTTPServer):
@@ -852,6 +855,10 @@ class Server(ThreadingHTTPServer):
         页面上点的、经接口推上来的当场调。已归档的停掉采集线程、从项目表与工作台的列表拿掉（记在 held）；登记了、没归档、还没在采集的建 Project、起线程
         （摘下时那一轮没做完的接着用原来的线程）。配置加载不了的只跳过它、记一条，配置文件改了再试。返回做了什么（也记进服务日志）。"""
         with self.lock:
+            for lid, old_p in list(self.leaving.items()):
+                with old_p.cond:
+                    if not old_p.alive:
+                        self.leaving.pop(lid, None)
             gone, msgs = PJ.archived(), []
             for p in [p for p in self.projects.values() if p.id in gone]:
                 p.stop = True
@@ -1058,17 +1065,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_packed(
         self,
-        packed: tuple[bytes, bytes | None, str, str | None],
+        packed: _Packed,
         ctype: str,
         *,
         cache: str = "private, no-cache",
         extra: dict | None = None,
     ):
-        """发送预计算好的 (raw, gz, etag_raw, etag_gz)：命中 If-None-Match 零压缩/零哈希秒回 304，未命中直接发预压缩字节（#518）。"""
-        raw, gz, etag_raw, etag_gz = packed
+        """发送预计算好的 (raw_or_none, gz_or_none, etag_raw, etag_gz)：
+        命中 If-None-Match 零解压/零压缩/零哈希秒回 304；gzip 客户端 200 零解压直发 gz；非 gzip 客户端 200 按需解压（#518/#530）。"""
+        _, gz, etag_raw, etag_gz = packed
         use_gz = gz is not None and _compressible(ctype) and _accepts_gzip(self.headers.get("Accept-Encoding"))
         tag = etag_gz if (use_gz and etag_gz) else etag_raw
-        return self._send(200, raw, ctype, extra=extra, cache=cache, etag=True, gz_body=gz, etag_val=tag)
+        if use_gz or (self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), tag)):
+            raw_body = b""
+        else:
+            raw_body = _packed_raw(packed)
+        return self._send(200, raw_body, ctype, extra=extra, cache=cache, etag=True, gz_body=gz, etag_val=tag)
 
     def _json(self, code: int, obj, *, cache: str = "no-store", etag: bool = False):
         return self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), "application/json", cache=cache, etag=etag)
@@ -1844,15 +1856,15 @@ class Handler(BaseHTTPRequestHandler):
             snap_sig = file_sig(f)
             if snap_sig is None:
                 return self._send(503, "{}", "application/json")
-            ckey = _vis_cache_key(who, snap_sig)
-            packed = _lru_get(_DISK_DETAIL_CACHE, ckey)
+            lkey, ver = _vis_cache_parts(who, snap_sig)
+            packed = _ver_cache_get(_DISK_DETAIL_CACHE, lkey, ver)
             if packed is None:
                 snap = snapshot()
                 data = {"disk": U.view_disk(who, snap, lite=False), "generated": (snap or {}).get("generated")}
                 raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)
                 if file_sig(f) == snap_sig:
-                    _lru_put(_DISK_DETAIL_CACHE, ckey, packed, _DISK_DETAIL_CACHE_MAX)
+                    _ver_cache_put(_DISK_DETAIL_CACHE, lkey, ver, packed, _DISK_DETAIL_CACHE_MAX)
             return self._send_packed(packed, "application/json", cache="private, no-cache")
         if path == "/api/overview/occ.json":
             f = state_dir() / "snapshot.json"
@@ -1868,13 +1880,14 @@ class Handler(BaseHTTPRequestHandler):
                         days = max(1.0, min(7.0, d))
                 except (ValueError, TypeError):
                     pass
-            ckey = (_vis_cache_key(who, snap_sig), round(days, 3))
-            packed = _lru_get(_OVERVIEW_OCC_CACHE, ckey)
+            vis_lkey, ver = _vis_cache_parts(who, snap_sig)
+            lkey = (vis_lkey, round(days, 3))
+            packed = _ver_cache_get(_OVERVIEW_OCC_CACHE, lkey, ver)
             if packed is None:
                 raw = json.dumps(U.view_occ(who, snapshot(), days=days), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)
                 if file_sig(f) == snap_sig:
-                    _lru_put(_OVERVIEW_OCC_CACHE, ckey, packed, _OVERVIEW_OCC_CACHE_MAX)
+                    _ver_cache_put(_OVERVIEW_OCC_CACHE, lkey, ver, packed, _OVERVIEW_OCC_CACHE_MAX)
             return self._send_packed(packed, "application/json", cache="private, no-cache")
         hm = HOST_SERIES_PATH.fullmatch(path)
         if hm:
@@ -1883,8 +1896,9 @@ class Handler(BaseHTTPRequestHandler):
             if snap_sig is None:
                 return self._send(503, "{}", "application/json")
             hid = unquote(hm[1])
-            ckey = (_vis_cache_key(who, snap_sig), hid)
-            packed = _lru_get(_HOST_SERIES_CACHE, ckey)
+            vis_lkey, ver = _vis_cache_parts(who, snap_sig)
+            lkey = (vis_lkey, hid)
+            packed = _ver_cache_get(_HOST_SERIES_CACHE, lkey, ver)
             if packed is None:
                 data = U.view_host_series(who, snapshot(), hid)
                 if data is None:
@@ -1892,7 +1906,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)
                 if file_sig(f) == snap_sig:
-                    _lru_put(_HOST_SERIES_CACHE, ckey, packed, _HOST_SERIES_CACHE_MAX)
+                    _ver_cache_put(_HOST_SERIES_CACHE, lkey, ver, packed, _HOST_SERIES_CACHE_MAX)
             return self._send_packed(packed, "application/json", cache="private, no-cache")
         if path == "/api/queue/ls":
             qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -1943,16 +1957,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, data, "application/gzip", extra={"Content-Disposition": f'attachment; filename="{name}"'})
         if path in ("/", "/index.html"):
             packed = _overview_packed(who)
-            if packed is None or packed[0] in (b"{}", b"null", b""):
+            if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
                 return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
             me_json, me_sig = self._me_packed(who)
             shell_sig = C.asset_sig()
-            hkey = ("overview", str(state_dir()), str(hosts_file()), packed[2], me_sig, shell_sig)
-            hpacked = _lru_get(_HTML_CACHE, hkey)
+            hkey = ("overview", str(state_dir()), str(hosts_file()), who.name, who.role, self.entry)
+            hver = (packed[2], me_sig, shell_sig)
+            hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
             if hpacked is None:
-                html = C.fill_raw(C.render_page_raw("overview.html", packed[0].decode("utf-8"), asset_prefix="assets/"), "ME", me_json)
+                html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/"), "ME", me_json)
                 hpacked = _pack_response(html.encode("utf-8"))
-                _lru_put(_HTML_CACHE, hkey, hpacked, _HTML_CACHE_MAX)
+                _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
             return self._send_packed(hpacked, "text/html; charset=utf-8", cache="private, no-cache")
         if path == "/records.json":
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -1962,9 +1977,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "limit、before 要写数字"})
             host_q, who_q, q_str, cat, has_cats = q.get("host") or None, q.get("who") or None, q.get("q") or None, q.get("cat") or None, "cats" in q
             rec_sig = records_sig()
-            vis_key = _vis_cache_key(who)
-            rkey = (rec_sig, n, before, host_q, who_q, q_str, cat, has_cats, vis_key)
-            packed = _lru_get(_RECORDS_CACHE, rkey)
+            vis_lkey, vis_ver = _vis_cache_parts(who)
+            rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, has_cats)
+            rver = (rec_sig, vis_ver)
+            packed = _ver_cache_get(_RECORDS_CACHE, rkey, rver)
             if packed is None:
                 f = dict(host=host_q, who=who_q, q=q_str, see=U.visible(who))
                 cats = Counter() if has_cats else None
@@ -1972,7 +1988,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = json.dumps({"rows": rows[:n], "more": len(rows) > n, "cats": cats}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)
                 if records_sig() == rec_sig:
-                    _lru_put(_RECORDS_CACHE, rkey, packed, _RECORDS_CACHE_MAX)
+                    _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
             return self._send_packed(packed, "application/json", cache="private, no-cache")
         if path == "/overview.json":
             packed = _overview_packed(who)
@@ -2013,17 +2029,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect(path.rsplit("/", 1)[-1] + "/")        # /p/<id> → <id>/：相对地址，反代加了前缀也对（#165）
         if rest in ("", "index.html"):
             entry = _proj_snap_entry(proj)
-            if entry is not None:                       # HTTP 服务模式复用 snapshot.json 字节渲染外链静态资源的轻量 HTML 壳并按签名缓存（#460、#524）
+            if entry is not None:                       # HTTP 服务模式复用 snapshot.json 字节渲染外链静态资源的轻量 HTML 壳并按逻辑键原地覆写缓存（#460/#524/#530）
                 _, packed, snap_title, _ = entry
                 title = snap_title or proj.cfg.get("title") or proj.id
                 me_json, me_sig = self._me_packed(who)
                 shell_sig = C.asset_sig()
-                hkey = ("page", str(proj.out / "snapshot.json"), packed[2], title, me_sig, shell_sig)
-                hpacked = _lru_get(_HTML_CACHE, hkey)
+                hkey = ("page", str(proj.out / "snapshot.json"), who.name, who.role, self.entry)
+                hver = (packed[2], title, me_sig, shell_sig)
+                hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
                 if hpacked is None:
-                    html = C.fill_raw(C.render_page_raw("page.html", packed[0].decode("utf-8"), title=title, asset_prefix="../../assets/"), "ME", me_json)
+                    html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/"), "ME", me_json)
                     hpacked = _pack_response(html.encode("utf-8"))
-                    _lru_put(_HTML_CACHE, hkey, hpacked, _HTML_CACHE_MAX)
+                    _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
                 return self._send_packed(hpacked, "text/html; charset=utf-8", cache="private, no-cache")
             if (f := proj.out / "index.html").exists():
                 return self._page(f.read_bytes(), who)
@@ -2050,9 +2067,10 @@ class Handler(BaseHTTPRequestHandler):
             ov_sig = file_sig(sd / "snapshot.json")
             rec_sig = records_sig()
             us_sigs = tuple((h, file_sig(usage_file(h))) for h in hosts) if days > 7 else ()
-            vis_key = _vis_cache_key(who)
-            ekey = (proj.id, str(proj.out / "snapshot.json"), ps_sig, ov_sig, rec_sig, us_sigs, round(float(days), 3), vis_key)
-            packed = _lru_get(_EVENTS_RESP_CACHE, ekey)
+            vis_lkey, vis_ver = _vis_cache_parts(who, ov_sig)
+            ekey = (vis_lkey, proj.id, str(proj.out / "snapshot.json"), round(float(days), 3))
+            ever = (ps_sig, rec_sig, us_sigs, vis_ver)
+            packed = _ver_cache_get(_EVENTS_RESP_CACHE, ekey, ever)
             if packed is None:
                 ev = proj_events(proj, days=days)
                 if who.role == "admin":
@@ -2070,7 +2088,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = json.dumps(out_ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)
                 if records_sig() == rec_sig and file_sig(proj.out / "snapshot.json") == ps_sig and file_sig(sd / "snapshot.json") == ov_sig:
-                    _lru_put(_EVENTS_RESP_CACHE, ekey, packed, _EVENTS_RESP_CACHE_MAX)
+                    _ver_cache_put(_EVENTS_RESP_CACHE, ekey, ever, packed, _EVENTS_RESP_CACHE_MAX)
             return self._send_packed(packed, "application/json", cache="private, no-cache")
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
@@ -2146,7 +2164,8 @@ class Handler(BaseHTTPRequestHandler):
             packed = _overview_packed(who)
             if packed is None:
                 return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
-            return self._send(200, packed[0], "application/json", cache="no-store", gz_body=packed[1])
+            use_gz = packed[1] is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))
+            return self._send(200, b"" if use_gz else _packed_raw(packed), "application/json", cache="no-store", gz_body=packed[1])
         done = proj.collect_now(timeout=wait_s, fresh=is_fresh)
         snap = proj.snapshot()
         if not done or snap is None:

@@ -7,26 +7,30 @@
 
 - 按文件缓存读出的内容：file_sig 判文件变没变（来自 worker.pure）；
 - JSON 状态文件：load_json、cached_json（按路径与 file_sig 缓存顶层字典并返回浅拷贝，防调用方污染）、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）、snapshot（委托 cached_json）；
-- JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、cached_rows / cached_rows_state（按路径与 file_sig 缓存，同 inode 尾部追加经 seek(offset) 增量追读）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
+- JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、iter_rows（流式逐行读取不驻留内存）、read_rows_since（单调追加文件尾部逆向窗口读取）、cached_rows / cached_rows_state（高频热文件按路径与 file_sig 增量 seek(offset) 追读缓存，带槽位与总原始字节预算及顶层 key intern）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
 """
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterator
 import json
 import os
 import secrets
+import sys
 import threading
 from pathlib import Path
 
 from .worker.pure import file_sig, parse_jsonl as parse_rows  # noqa: F401 — 与 worker 共用唯一实现
 
 _SNAP_CACHE_LOCK = threading.Lock()
-_SNAP_CACHE_MAX = 64
+_SNAP_CACHE_MAX = 16
 # path -> (sig, parsed_dict)
 _SNAP_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
 
 _ROWS_CACHE_LOCK = threading.Lock()
-_ROWS_CACHE_MAX = 256
+_ROWS_CACHE_MAX = 48
+_ROWS_CACHE_MAX_BYTES = 16 * 1024 * 1024     # _ROWS_CACHE 原始文件总字节预算（16 MiB，#530）
+_TAIL_CHUNK_BYTES = 64 * 1024                # read_rows_since 逆向按块扫描块大小（64 KiB，#530）
 # path -> (sig, offset, base_rows, all_rows)
 # offset 恒落在最后一个 b"\n" 之后（或 0），base_rows 为 [0, offset) 完整行，all_rows 另含末尾未换行残片（若有）
 _ROWS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, tuple[dict, ...], tuple[dict, ...]]] = OrderedDict()
@@ -134,6 +138,107 @@ def load_rows(path: Path) -> list[dict]:
     return parse_rows(path.read_text(encoding="utf-8")) if path.exists() else []
 
 
+def iter_rows(path: Path) -> Iterator[dict]:
+    """流式逐行读取 JSONL（唯一实现，不驻留内存，跳过坏行，与 parse_rows 行为一致，#530）。"""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    pass
+    except OSError:
+        return
+
+
+def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float = 3600.0) -> list[dict]:
+    """仅适用于按 ts_key 基本单调追加的 JSONL 尾部窗口读取（唯一实现，#530）：
+    - 小文件（<= 64 KiB）直接顺读；
+    - 大文件从末尾按 64 KiB 块字节级逆向扫描，按 b"\\n" 对齐拼接跨块残片（不切断多字节 UTF-8 与半行），
+      遇到有效数值时间戳 < since - slack 后停止继续往前读块；
+    - 最终仅返回 ts_key >= since 的字典行，并严格保持文件中的正序；坏行与非字典行安全跳过。
+    注意：按开始时间筛选但按结束时间写入的文件（如 usage.jsonl 按 s 筛选）存在任务时长乱序，禁止使用本函数早停，应改用 iter_rows()。"""
+    def _row_ts(r) -> float | None:
+        if not isinstance(r, dict):
+            return None
+        v = r.get(ts_key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+        return None
+
+    try:
+        with open(path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            if size <= 0:
+                return []
+            if size <= _TAIL_CHUNK_BYTES:
+                data = fh.read()
+                out: list[dict] = []
+                for r in parse_rows(data.decode("utf-8", errors="replace")):
+                    if not isinstance(r, dict):
+                        continue
+                    tv = _row_ts(r)
+                    if (tv if tv is not None else 0.0) >= since:
+                        out.append(r)
+                return out
+            cutoff_stop = since - slack
+            pos = size
+            carry = b""
+            blocks: list[list[dict]] = []
+            while pos > 0:
+                start = max(0, pos - _TAIL_CHUNK_BYTES)
+                fh.seek(start)
+                buf = fh.read(pos - start) + carry
+                pos = start
+                if pos > 0:
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        carry = buf
+                        continue
+                    carry = buf[:nl]
+                    chunk = buf[nl + 1:]
+                else:
+                    carry = b""
+                    chunk = buf
+                if not chunk:
+                    continue
+                block: list[dict] = []
+                hit_older = False
+                for raw_line in chunk.split(b"\n"):
+                    if not raw_line:
+                        continue
+                    try:
+                        r = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(r, dict):
+                        continue
+                    tv = _row_ts(r)
+                    if tv is not None and tv < cutoff_stop:
+                        hit_older = True
+                    if (tv if tv is not None else 0.0) >= since:
+                        block.append(r)
+                if block:
+                    blocks.append(block)
+                if hit_older:
+                    break
+    except OSError:
+        return []
+    out = []
+    for blk in reversed(blocks):
+        out.extend(blk)
+    return out
+
+
+def _intern_rows(rows: list) -> tuple[dict, ...]:
+    """对进入 _ROWS_CACHE 的字典行顶层字符串键做 sys.intern()，减少大量重复字段名对象开销（#530）。"""
+    return tuple(
+        {sys.intern(k) if isinstance(k, str) else k: v for k, v in r.items()}
+        if isinstance(r, dict) else r
+        for r in rows
+    )
+
+
 def _parse_jsonl_chunk(chunk: bytes, offset: int) -> tuple[int, tuple[dict, ...], tuple[dict, ...]]:
     """解析从字节偏移 offset 起读到的 JSONL 块，返回 (new_offset, complete_rows, tail_rows)。
     半行保护：若尾部不以 b"\\n" 结尾，new_offset 仅推进到最后一个 b"\\n" 之后，绝不越过半行；
@@ -143,13 +248,13 @@ def _parse_jsonl_chunk(chunk: bytes, offset: int) -> tuple[int, tuple[dict, ...]
     last_nl = chunk.rfind(b"\n")
     if last_nl >= 0:
         new_offset = offset + last_nl + 1
-        complete = tuple(parse_rows(chunk[:last_nl + 1].decode("utf-8", errors="replace")))
+        complete = _intern_rows(parse_rows(chunk[:last_nl + 1].decode("utf-8", errors="replace")))
         rem = chunk[last_nl + 1:]
     else:
         new_offset = offset
         complete = ()
         rem = chunk
-    tail = tuple(parse_rows(rem.decode("utf-8", errors="replace"))) if rem else ()
+    tail = _intern_rows(parse_rows(rem.decode("utf-8", errors="replace"))) if rem else ()
     return new_offset, complete, tail
 
 
@@ -222,10 +327,15 @@ def cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[di
     cacheable = stable and file_sig(path) == sig_now
     if cacheable:
         with _ROWS_CACHE_LOCK:
-            _ROWS_CACHE[key] = (sig_now, new_offset, new_base, new_all)
-            _ROWS_CACHE.move_to_end(key)
-            while len(_ROWS_CACHE) > _ROWS_CACHE_MAX:
-                _ROWS_CACHE.popitem(last=False)
+            if sig_now[2] > _ROWS_CACHE_MAX_BYTES:
+                _ROWS_CACHE.pop(key, None)
+            else:
+                _ROWS_CACHE[key] = (sig_now, new_offset, new_base, new_all)
+                _ROWS_CACHE.move_to_end(key)
+                total_bytes = sum(v[0][2] for v in _ROWS_CACHE.values())
+                while len(_ROWS_CACHE) > _ROWS_CACHE_MAX or (len(_ROWS_CACHE) > 1 and total_bytes > _ROWS_CACHE_MAX_BYTES):
+                    _, evicted = _ROWS_CACHE.popitem(last=False)
+                    total_bytes -= evicted[0][2]
     return sig_now, new_base, new_all, cacheable
 
 

@@ -22,9 +22,9 @@ from .state import (
     state_dir,
 )
 
-_EVENTS_CACHE_MAX = 32
-# path -> (sig, base_len, latest_triage, attached_base, attached_all)
-_EVENTS_TRIAGE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, dict[str, dict], tuple[dict, ...], tuple[dict, ...]]] = OrderedDict()
+_EVENTS_CACHE_MAX = 16
+# path -> (sig, base_len, base_latest_triage, all_latest_triage)：仅增量维护轻量 report_id -> triage 映射，不复制整份 events.jsonl（#530）
+_EVENTS_TRIAGE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, dict[str, dict], dict[str, dict]]] = OrderedDict()
 
 
 def _copy_event(e: dict) -> dict:
@@ -37,21 +37,21 @@ def _copy_event(e: dict) -> dict:
     return out
 
 
-def _cached_events() -> tuple[dict, ...]:
-    """按 events.jsonl 的 file_sig 缓存已挂载 triage 回执的事件列表；尾部追加非 report_triage 时 O(Δ) 增量更新（#509）。"""
+def _cached_events_with_triage() -> tuple[tuple[dict, ...], dict[str, dict]]:
+    """按 events.jsonl 的 file_sig 增量缓存轻量 latest_triage 映射，直接共享 _ROWS_CACHE 原始行不复制整表（#509/#530）。"""
     path = state_dir() / "events.jsonl"
     key = str(path)
     sig, base_rows, all_rows, stable = _cached_rows_state(path)
     if sig is None:
         with _ROWS_CACHE_LOCK:
             _EVENTS_TRIAGE_CACHE.pop(key, None)
-        return ()
+        return (), {}
     if stable:
         with _ROWS_CACHE_LOCK:
             hit = _EVENTS_TRIAGE_CACHE.get(key)
             if hit is not None and hit[0] == sig:
                 _EVENTS_TRIAGE_CACHE.move_to_end(key)
-                return hit[4]
+                return all_rows, hit[3]
     else:
         with _ROWS_CACHE_LOCK:
             hit = _EVENTS_TRIAGE_CACHE.get(key)
@@ -66,27 +66,33 @@ def _cached_events() -> tuple[dict, ...]:
     )
     if can_inc:
         delta_base = base_rows[hit[1]:]
-        if not any(e.get("kind") == "report_triage" for e in delta_base) and not any(e.get("kind") == "report_triage" for e in tail_rows):
-            latest = hit[2]
-            att_base = hit[3] + _apply_triage(delta_base, latest)
-            att_tail = _apply_triage(tail_rows, latest) if tail_rows else ()
-            att_all = att_base + att_tail if att_tail else att_base
+        if any(e.get("kind") == "report_triage" for e in delta_base):
+            delta_tri = _collect_triage(delta_base)
+            base_latest = {**hit[2], **delta_tri} if delta_tri else hit[2]
         else:
-            can_inc = False
+            base_latest = hit[2]
+    else:
+        base_latest = _collect_triage(base_rows)
 
-    if not can_inc:
-        latest = _collect_triage(all_rows)
-        att_base = _apply_triage(base_rows, latest)
-        att_tail = _apply_triage(tail_rows, latest) if tail_rows else ()
-        att_all = att_base + att_tail if att_tail else att_base
+    if tail_rows and any(e.get("kind") == "report_triage" for e in tail_rows):
+        tail_tri = _collect_triage(tail_rows)
+        all_latest = {**base_latest, **tail_tri} if tail_tri else base_latest
+    else:
+        all_latest = base_latest
 
     if stable and file_sig(path) == sig:
         with _ROWS_CACHE_LOCK:
-            _EVENTS_TRIAGE_CACHE[key] = (sig, len(base_rows), latest, att_base, att_all)
+            _EVENTS_TRIAGE_CACHE[key] = (sig, len(base_rows), base_latest, all_latest)
             _EVENTS_TRIAGE_CACHE.move_to_end(key)
             while len(_EVENTS_TRIAGE_CACHE) > _EVENTS_CACHE_MAX:
                 _EVENTS_TRIAGE_CACHE.popitem(last=False)
-    return att_all
+    return all_rows, all_latest
+
+
+def _cached_events() -> tuple[dict, ...]:
+    """返回挂载最新 triage 回执的事件元组（按需生成，不在 _EVENTS_TRIAGE_CACHE 中保留整表副本，#530）。"""
+    rows, latest = _cached_events_with_triage()
+    return _apply_triage(rows, latest)
 
 EVENT_KEEP_S = 365 * 86400
 # 记录里每种事件的中文名、色调与分类（页面上的标签与筛选都按这张表）
@@ -426,7 +432,7 @@ def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since
     scan_since = carry_since if do_carry else since
     pre_by_host: dict[str, list[dict]] = {h: [] for h in host_list} if do_carry else {}
     pre_glob: list[dict] = []
-    for e in _cached_events():
+    for e in _cached_rows(state_dir() / "events.jsonl"):
         et = e.get("t")
         if not et or et < scan_since:
             continue
@@ -506,8 +512,18 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
     matched: list[tuple[float, int, dict, str | None]] = []
     seq = 0
 
-    def _hay(e: dict) -> str:
+    ev_rows, latest_triage = _cached_events_with_triage()
+
+    def _triage_of(e: dict, stem: str | None) -> dict | None:
+        if stem is None and e.get("kind") == "report":
+            rid = e.get("report_id")
+            if rid and rid in latest_triage:
+                return latest_triage[rid]
         tr = e.get("triage")
+        return tr if isinstance(tr, dict) else None
+
+    def _hay(e: dict, stem: str | None) -> str:
+        tr = _triage_of(e, stem)
         extra = f" {tr.get('note') or ''} #{tr['issue']}" if isinstance(tr, dict) and tr.get("issue") is not None else (f" {tr.get('note') or ''}" if isinstance(tr, dict) else "")
         return f"{e.get('msg') or ''} {e.get('detail') or ''} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
 
@@ -540,7 +556,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
             if who and e.get("who") != who and (e.get("who") or not name.search(e.get("msg") or "")):
                 continue
             if words:
-                hay = _hay(e)
+                hay = _hay(e, stem)
                 if not all(w in hay for w in words):
                     continue
             if see is not None:
@@ -562,7 +578,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
         if host and f.stem != host:
             continue
         _scan(_cached_rows(f), f.stem)
-    _scan(_cached_events(), None)
+    _scan(ev_rows, None)
 
     picked = heap if use_heap else matched
     picked.sort(key=lambda item: (-item[0], -item[1]))
@@ -571,6 +587,10 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
         ev = _copy_event(e)
         if stem is not None:
             ev["host"] = stem
+        elif e.get("kind") == "report":
+            tr = _triage_of(e, None)
+            if tr is not None:
+                ev["triage"] = dict(tr)
         out.append(ev)
     return out
 

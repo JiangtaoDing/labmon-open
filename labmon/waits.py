@@ -19,7 +19,7 @@ from . import deploy as DP
 from . import projects as PJ
 from .config import ConfigError, fmt_dur, fmt_time, stale_limit
 from .overview import USAGE_KEEP_S
-from .state import cached_rows, file_sig, load_json, save_json, snapshot, state_dir, usage_file, usage_hosts
+from .state import file_sig, iter_rows, load_json, save_json, snapshot, state_dir, usage_file, usage_hosts
 from .worker.pure import cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
@@ -358,7 +358,7 @@ class JobWatch:
                 self.final[k] = {"st": "missing", "text": gone}
                 continue
             if rows is None and not any(j["id"] == k[1] for j in (snap or {}).get("jobs", [])):
-                rows = [(h, r) for h in usage_hosts() for r in cached_rows(usage_file(h)) if (r.get("t") or 0) >= time.time() - USAGE_KEEP_S]   # 文件只在追加时修剪
+                rows = [(h, r) for h in usage_hosts() for r in iter_rows(usage_file(h)) if (r.get("t") or 0) >= time.time() - USAGE_KEEP_S]   # 文件只在追加时修剪
             st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k])
             if st["st"] in ("running", "queued"):
                 self.live.add(k)

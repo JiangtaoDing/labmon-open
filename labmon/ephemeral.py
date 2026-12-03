@@ -33,7 +33,7 @@ from . import lease as LS
 from . import projects as PJ
 from .config import GIB, POOL, all_hosts, pick_color
 from .records import log_events
-from .state import cached_rows, file_sig, load_json, load_rows, save_json, state_dir, usage_file, usage_hosts, write_atomic
+from .state import file_sig, iter_rows, load_json, load_rows, read_rows_since, save_json, state_dir, usage_file, usage_hosts, write_atomic
 from .worker.pure import overrun_left
 
 EPHEMERAL_QUEUE = "ephemeral"
@@ -348,7 +348,7 @@ def _drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> None:
     if not p.is_file():
         return
     kept = [
-        r for r in cached_rows(p)
+        r for r in iter_rows(p)
         if (round(float(r.get("s") or 0)), r.get("n"), r.get("root"), r.get("queue")) not in keys
     ]
     text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept)
@@ -971,7 +971,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                 entry["busy"] = O.gpu_busy(st, rows)
         else:
             sf = state_dir() / "series" / f"{hid}.jsonl"
-            rows = [r for r in cached_rows(sf) if (r.get("t") or 0) >= t - O.SHOW_S] if sf.is_file() else []
+            rows = read_rows_since(sf, t - O.SHOW_S, ts_key="t") if sf.is_file() else []
             if rows:
                 entry["series"] = O._thin(rows)
         out.append(entry)
@@ -1231,7 +1231,7 @@ _USAGE_COLAB_CACHE: dict[str, tuple[tuple[int, int, int], frozenset[str]]] = {}
 
 
 def _usage_colab_projects(hid: str) -> frozenset[str]:
-    """按 file_sig 缓存单个 usage/<hid>.jsonl 中的 Colab 项目集合（复用 state.cached_rows 唯一实现，#518）。"""
+    """按 file_sig 缓存单个 usage/<hid>.jsonl 中的 Colab 项目集合（流式 iter_rows 扫描即用即丢，不驻留 _ROWS_CACHE，#518/#530）。"""
     p = usage_file(hid)
     key = str(p)
     sig = file_sig(p)
@@ -1245,7 +1245,7 @@ def _usage_colab_projects(hid: str) -> frozenset[str]:
             return hit[1]
     hid_is_colab = hid.lower().startswith("colab")
     projs: set[str] = set()
-    for r in cached_rows(p):
+    for r in iter_rows(p):
         if r.get("queue") != EPHEMERAL_QUEUE:
             continue
         if not (hid_is_colab or r.get("accel")):
@@ -1856,7 +1856,7 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
 
     # 1) 历史终态行（usage/<host_id>.jsonl，仅限 queue == EPHEMERAL_QUEUE）
     for hid in usage_hosts():
-        for r in cached_rows(usage_file(hid)):
+        for r in iter_rows(usage_file(hid)):
             if r.get("queue") != EPHEMERAL_QUEUE:
                 continue
             pid = str(r.get("p") or "").strip()

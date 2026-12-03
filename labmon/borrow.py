@@ -44,7 +44,7 @@ from . import projects as PJ
 from .records import log_events, tell
 from .renew import eta_of
 from .service import log
-from .state import cached_rows, load_json, save_json, state_dir
+from .state import load_json, read_rows_since, save_json, state_dir
 from .users import people_of, person_of
 from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out, worker_env
 
@@ -301,8 +301,8 @@ def reserve_for(sid: str, t: float | None = None, bump: float = 1.0) -> dict:
     t = time.time() if t is None else t
     key = (sid, int(t // 3600))
     if key not in _REC:
-        rows = [r for r in cached_rows(F.state_dir() / "series" / f"{sid}.jsonl")
-                if r.get("t", 0) >= t - 7 * 86400 and (r.get("sh") or r.get("st") in ("idle", "keepalive")) and not r.get("bw")]
+        rows = [r for r in read_rows_since(F.state_dir() / "series" / f"{sid}.jsonl", t - 7 * 86400, ts_key="t")
+                if (r.get("sh") or r.get("st") in ("idle", "keepalive")) and not r.get("bw")]
         rec, peak = {}, {}
         for k, f in (("vram", lambda r: r["vr"] / 1024 if r.get("vr") is not None else None), ("ram", lambda r: r.get("ma")), ("cpu", lambda r: r.get("cr"))):
             xs = [(v, 0.5 ** ((t - r["t"]) / RESERVE_HALF_S)) for r in rows if (v := f(r)) is not None]

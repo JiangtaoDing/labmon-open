@@ -590,5 +590,194 @@ class SinglePassRecordsAndLayerCachesTest(unittest.TestCase):
             self.assertNotEqual(RC.records_sig(), s3)
 
 
+class StateCacheBudgetAndRecordsTriage530Test(unittest.TestCase):
+    """#530：state.iter_rows / read_rows_since、_ROWS_CACHE 字节预算与 key intern、records 轻量 triage 增量等价性回归。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": self.tmp.name,
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        self._env.start()
+        with ST._ROWS_CACHE_LOCK:
+            ST._ROWS_CACHE.clear()
+            RC._EVENTS_TRIAGE_CACHE.clear()
+
+    def tearDown(self):
+        with ST._ROWS_CACHE_LOCK:
+            ST._ROWS_CACHE.clear()
+            RC._EVENTS_TRIAGE_CACHE.clear()
+        self._env.stop()
+        self.tmp.cleanup()
+
+    def test_iter_rows_and_read_rows_since_boundaries(self):
+        """iter_rows 与 read_rows_since：空/缺失文件、小文件、跨 64 KiB 块与中文多字节 UTF-8、超长单行、半行、坏行、乱序缓冲与早停。"""
+        base = Path(self.tmp.name)
+        missing = base / "missing.jsonl"
+        self.assertEqual(list(ST.iter_rows(missing)), [])
+        self.assertEqual(ST.read_rows_since(missing, 0), [])
+
+        empty = base / "empty.jsonl"
+        empty.write_bytes(b"")
+        self.assertEqual(list(ST.iter_rows(empty)), [])
+        self.assertEqual(ST.read_rows_since(empty, 0), [])
+
+        # 小文件（<= 64 KiB）：含坏行、末尾无换行、中文
+        small = base / "small.jsonl"
+        small.write_bytes(
+            (json.dumps({"t": 100, "msg": "旧中文"}, ensure_ascii=False) + "\n"
+             + "{bad json\n"
+             + json.dumps({"t": 200, "msg": "新中文"}, ensure_ascii=False)).encode("utf-8")
+        )
+        self.assertEqual([r["t"] for r in ST.iter_rows(small)], [100, 200])
+        self.assertEqual([r["msg"] for r in ST.read_rows_since(small, 150)], ["新中文"])
+
+        # 大文件（> 200 KiB，跨越多个 64 KiB 块）：含多字节中文、中间坏行、乱序窗口与末尾半截坏行
+        big = base / "big.jsonl"
+        lines: list[bytes] = []
+        t0 = 1_700_000_000
+        # 前 2000 行（旧数据，超过 200 KiB）
+        for i in range(2000):
+            lines.append((json.dumps({"t": t0 + i * 10, "msg": f"历史记录-{i}-中文填充" + "测" * 20}, ensure_ascii=False) + "\n").encode("utf-8"))
+        # 边界窗口与乱序测试：since = t0 + 20000，slack = 100
+        # 19990 落在 [since - slack, since)，之后出现乱序 20020，再 19950，再 20050
+        lines.append((json.dumps({"t": t0 + 19990, "msg": "边界前"}, ensure_ascii=False) + "\n").encode("utf-8"))
+        lines.append(b"corrupted-mid-line\n")
+        lines.append((json.dumps({"t": t0 + 20020, "msg": "乱序命中-中文字"}, ensure_ascii=False) + "\n").encode("utf-8"))
+        lines.append((json.dumps({"t": t0 + 19950, "msg": "乱序窗口内早于since"}, ensure_ascii=False) + "\n").encode("utf-8"))
+        lines.append((json.dumps({"t": t0 + 20050, "msg": "最新记录"}, ensure_ascii=False) + "\n").encode("utf-8"))
+        # 末尾半截未闭合 JSON
+        lines.append(b'{"t": 1700099999, "msg": "half')
+        big.write_bytes(b"".join(lines))
+        self.assertGreater(big.stat().st_size, 200 * 1024)
+
+        got = ST.read_rows_since(big, t0 + 20000, ts_key="t", slack=100.0)
+        self.assertEqual([r["t"] for r in got], [t0 + 20020, t0 + 20050])
+        self.assertEqual([r["msg"] for r in got], ["乱序命中-中文字", "最新记录"])
+
+        # 验证确实早停：只扫描末尾若干块，未读取到文件最开头（t0 + 0）
+        # 放一条早于 cutoff 的正常数据，再在最前头放一条时间戳很大的伪数据，若早停生效则绝不会扫到文件头
+        early_check = base / "early.jsonl"
+        head_trap = (json.dumps({"t": t0 + 999999, "msg": "头陷阱"}) + "\n").encode("utf-8")
+        mid_old = b"".join(
+            (json.dumps({"t": t0 + i, "pad": "x" * 100}) + "\n").encode("utf-8")
+            for i in range(1200)
+        )
+        tail_new = (json.dumps({"t": t0 + 20000, "msg": "尾部新行"}) + "\n").encode("utf-8")
+        early_check.write_bytes(head_trap + mid_old + tail_new)
+        got_early = ST.read_rows_since(early_check, t0 + 19000, ts_key="t", slack=300.0)
+        self.assertEqual([r["msg"] for r in got_early], ["尾部新行"])
+
+        # 自定义 ts_key="h" + 单行超 64 KiB 拼接
+        long_line_file = base / "hours_long.jsonl"
+        big_payload = "汉" * 30000  # 约 90 KiB 单行
+        long_line_file.write_bytes(
+            (json.dumps({"h": 1000, "v": "old"}) + "\n"
+             + json.dumps({"h": 5000, "v": big_payload}, ensure_ascii=False) + "\n").encode("utf-8")
+        )
+        got_long = ST.read_rows_since(long_line_file, 4000, ts_key="h", slack=500.0)
+        self.assertEqual(len(got_long), 1)
+        self.assertEqual(got_long[0]["v"], big_payload)
+
+    def test_rows_cache_byte_budget_eviction_and_key_intern(self):
+        """#530：_ROWS_CACHE 严格受原始文件字节预算约束（单文件超预算不入缓存、多文件超总预算 LRU 淘汰），且顶层 key 经 sys.intern。"""
+        import sys
+
+        self.assertEqual(ST._SNAP_CACHE_MAX, 16)
+        self.assertEqual(ST._ROWS_CACHE_MAX, 48)
+        self.assertEqual(ST._ROWS_CACHE_MAX_BYTES, 16 * 1024 * 1024)
+
+        base = Path(self.tmp.name)
+        f1 = base / "f1.jsonl"
+        f2 = base / "f2.jsonl"
+        f3 = base / "f3.jsonl"
+        f_big = base / "f_big.jsonl"
+        row_text = json.dumps({"t": 1700000000, "kind": "lease", "msg": "x" * 200}) + "\n"
+        f1.write_text(row_text * 6, encoding="utf-8")   # ~1.5 KiB
+        f2.write_text(row_text * 6, encoding="utf-8")   # ~1.5 KiB
+        f3.write_text(row_text * 6, encoding="utf-8")   # ~1.5 KiB
+        f_big.write_text(row_text * 25, encoding="utf-8")  # ~6 KiB
+
+        with mock.patch.object(ST, "_ROWS_CACHE_MAX_BYTES", 3500):
+            r1 = ST.cached_rows(f1)
+            self.assertEqual(len(r1), 6)
+            # 顶层字典键均已 sys.intern
+            for k in r1[0]:
+                self.assertIs(k, sys.intern(k))
+            ST.cached_rows(f2)
+            with ST._ROWS_CACHE_LOCK:
+                self.assertIn(str(f1), ST._ROWS_CACHE)
+                self.assertIn(str(f2), ST._ROWS_CACHE)
+                self.assertLessEqual(sum(v[0][2] for v in ST._ROWS_CACHE.values()), 3500)
+
+            # 写入 f3 超过 3500 字节预算 → 最老的 f1 被 LRU 淘汰
+            ST.cached_rows(f3)
+            with ST._ROWS_CACHE_LOCK:
+                self.assertNotIn(str(f1), ST._ROWS_CACHE)
+                self.assertIn(str(f2), ST._ROWS_CACHE)
+                self.assertIn(str(f3), ST._ROWS_CACHE)
+                self.assertLessEqual(sum(v[0][2] for v in ST._ROWS_CACHE.values()), 3500)
+
+            # 单文件超过 _ROWS_CACHE_MAX_BYTES：照常返回完整行，但不塞入 _ROWS_CACHE，且不驱逐已有热文件
+            rbig = ST.cached_rows(f_big)
+            self.assertEqual(len(rbig), 25)
+            with ST._ROWS_CACHE_LOCK:
+                self.assertNotIn(str(f_big), ST._ROWS_CACHE)
+                self.assertIn(str(f3), ST._ROWS_CACHE)
+
+    def test_events_triage_cache_lightweight_no_duplicate_copy_and_search(self):
+        """#530：_EVENTS_TRIAGE_CACHE 仅缓存轻量 latest_triage 映射不复制整份 events.jsonl，且 records() 检索与挂载 triage 等价。"""
+        t0 = 1700100000
+        ev_file = ST.state_dir() / "events.jsonl"
+        RC.log_events([
+            {"kind": "report", "report_id": "R-530", "reporter": "amy", "msg": "R-530 · amy：内存上涨", "detail": "证据"},
+            {"kind": "lease", "host": "h1", "msg": "普通事件1"},
+        ], t=t0)
+
+        rows0 = RC.records(cat="report")
+        self.assertEqual(len(rows0), 1)
+        self.assertIsNone(rows0[0].get("triage"))
+        with ST._ROWS_CACHE_LOCK:
+            entry = RC._EVENTS_TRIAGE_CACHE[str(ev_file)]
+            # 缓存结构仅 4 元组 (sig, base_len, base_latest, all_latest)，不含整份事件元组副本
+            self.assertEqual(len(entry), 4)
+            self.assertIsInstance(entry[2], dict)
+            self.assertIsInstance(entry[3], dict)
+
+        # 追加普通事件：0 次调用 _collect_triage
+        with mock.patch.object(RC, "_collect_triage", wraps=RC._collect_triage) as spy_tri:
+            RC.log_events([{"kind": "lease", "host": "h2", "msg": "普通事件2"}], t=t0 + 10)
+            self.assertEqual(len(RC.records()), 3)
+            self.assertEqual(spy_tri.call_count, 0)
+
+            # 追加 report_triage：增量 O(Δ) 仅传入新增片段给 _collect_triage
+            seen_lens: list[int] = []
+            orig_collect = RC._collect_triage
+
+            def spy_len(evs):
+                seen_lens.append(len(evs))
+                return orig_collect(evs)
+
+            with mock.patch.object(RC, "_collect_triage", side_effect=spy_len):
+                RC.log_events([{
+                    "kind": "report_triage", "report_id": "R-530", "reporter": "amy",
+                    "status": "accepted", "by": "boss", "issue": 530, "note": "缓存预算修复", "msg": "已采纳",
+                }], t=t0 + 20)
+                hit_q = RC.records(q="缓存预算修复 #530")
+            self.assertEqual(seen_lens, [1], f"增量 triage 应仅扫描新增 1 行，实际 {seen_lens}")
+            self.assertEqual(len(hit_q), 1)
+            self.assertEqual(hit_q[0]["report_id"], "R-530")
+            self.assertEqual(hit_q[0]["triage"]["status"], "accepted")
+            self.assertEqual(hit_q[0]["triage"]["issue"], 530)
+
+            # 修改返回 dict 的 triage 不得污染缓存
+            hit_q[0]["triage"]["note"] = "被污染"
+            hit_q2 = RC.records(cat="report")
+            self.assertEqual(hit_q2[0]["triage"]["note"], "缓存预算修复")
+
+
 if __name__ == "__main__":
     unittest.main()

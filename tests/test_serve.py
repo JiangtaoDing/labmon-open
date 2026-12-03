@@ -4802,7 +4802,9 @@ class ServePerf526Test(unittest.TestCase):
                 df = F.state_file("disk/hours.jsonl")
                 ST.append_rows(df, [{"t": round(now) - 3600, "total": 100, "used": 40, "free": 60, "own": {"Alice": 40}}])
 
-                # 首轮预热缓存
+                # #530 分层读取：usage / series / disk 原始 JSONL 不应常驻 _ROWS_CACHE，仅高频热文件（如 events.jsonl）进 _ROWS_CACHE
+                with ST._ROWS_CACHE_LOCK:
+                    ST._ROWS_CACHE.clear()
                 self.assertIsNotNone(C.gpu_mine("pa", ["h1"], {"hosts": []}, now))
                 self.assertEqual(len(DK._rows("hours.jsonl")), 1)
                 self.assertEqual(BW.reserve_for("s1", now)["n"], 1)
@@ -4812,42 +4814,37 @@ class ServePerf526Test(unittest.TestCase):
                 jw = WT.JobWatch({"id": "pa"}, Path(td) / "out", ["j1"])
                 with mock.patch.object(jw, "_snap", return_value=({"id": "pa", "generated": now, "jobs": [], "lanes": []}, None)):
                     jw.check()
+                O._keep_usage(ST.state_dir(), "h1", [
+                    {"t0": now - 180, "t1": now - 60, "name": "j1", "project": "pa", "root": "/r", "queue": "q.txt", "rc": "0"},
+                ], now, {})
+                with ST._ROWS_CACHE_LOCK:
+                    self.assertEqual(len(ST._ROWS_CACHE), 0, f"低频/长窗口 JSONL 不应钉进 _ROWS_CACHE: {list(ST._ROWS_CACHE)}")
 
-                # 记录缓存中原始行快照，确保各热路径命中缓存（不触发 _read_jsonl_from）且不原地修改元素
-                orig_usage = [dict(r) for r in ST.cached_rows(uf)]
-                orig_series = [dict(r) for r in ST.cached_rows(sf)]
-                orig_hours = [dict(r) for r in ST.cached_rows(df)]
-                with mock.patch.object(ST, "_read_jsonl_from", side_effect=AssertionError("命中 cached_rows 不应重复读盘")):
-                    self.assertIsNotNone(C.gpu_mine("pa", ["h1"], {"hosts": []}, now))
-                    self.assertEqual(len(C._attempts(snap_pa, "pa", now)), 1)
-                    self.assertEqual(len(DK._rows("hours.jsonl")), 1)
-                    O._keep_usage(ST.state_dir(), "h1", [
-                        {"t0": now - 180, "t1": now - 60, "name": "j1", "project": "pa", "root": "/r", "queue": "q.txt", "rc": "0"},
-                    ], now, {})
-                    EP.usage_summary(who_boss, now=now)
-                    with mock.patch.object(jw, "_snap", return_value=({"id": "pa", "generated": now, "jobs": [], "lanes": []}, None)):
-                        jw.check()
-                self.assertEqual([dict(r) for r in ST.cached_rows(uf)], orig_usage)
-                self.assertEqual([dict(r) for r in ST.cached_rows(sf)], orig_series)
-                self.assertEqual([dict(r) for r in ST.cached_rows(df)], orig_hours)
-
-                # 追加一行后仅增量 seek 追读（offset > 0）
+                # 高频热文件（events.jsonl）仍走 cached_rows 增量 seek 追读（offset > 0）
+                evf = ST.state_dir() / "events.jsonl"
+                n0 = len(ST.cached_rows(evf))
+                ST.append_rows(evf, [{"t": now - 60, "kind": "lease", "msg": "m1"}])
+                self.assertEqual(len(ST.cached_rows(evf)), n0 + 1)
                 offsets: list[int] = []
                 real_read = ST._read_jsonl_from
 
                 def spy_read(path, offset=0, expect_ino=None):
-                    if path == uf:
+                    if path == evf:
                         offsets.append(offset)
                     return real_read(path, offset=offset, expect_ino=expect_ino)
 
+                ST.append_rows(evf, [{"t": now - 10, "kind": "lease", "msg": "m2"}])
+                with mock.patch.object(ST, "_read_jsonl_from", side_effect=spy_read):
+                    self.assertEqual(len(ST.cached_rows(evf)), n0 + 2)
+                self.assertTrue(offsets and offsets[0] > 0, f"热文件应走增量 seek 追读，实际 offsets={offsets}")
+
+                # 追加 usage 后流式扫描立即可见（不丢数据）
                 ST.append_rows(uf, [
                     {"t": now - 10, "s": now - 40, "n": "j3", "p": "pa", "root": "/r", "queue": "q.txt",
                      "g": ["G0"], "gi": [0], "st": "done", "u": 90.0, "min": 0.5, "ngpu": 1},
                 ])
-                with mock.patch.object(ST, "_read_jsonl_from", side_effect=spy_read):
-                    gm = C.gpu_mine("pa", ["h1"], {"hosts": []}, now)
-                    self.assertEqual(gm["n"], 3)
-                self.assertTrue(offsets and offsets[0] > 0, f"应走增量 seek 追读，实际 offsets={offsets}")
+                gm = C.gpu_mine("pa", ["h1"], {"hosts": []}, now)
+                self.assertEqual(gm["n"], 3)
 
     def test_project_html_throttle_and_snapshot_cache(self):
         from labmon import projects as PJ
@@ -5421,3 +5418,269 @@ class ServeLazyOverview528Test(unittest.TestCase):
                     srv_pub.server_close()
                     srv_lan.shutdown()
                     srv_lan.server_close()
+
+
+class ServeMemCache530Test(unittest.TestCase):
+    """#530：响应缓存逻辑键原地覆写、_pack_response 单存 gz + _packed_raw、移除 _EVENTS_CACHE、
+    Server.sync() 清理已退出 leaving、disk.view() 签名缓存与深拷贝防污染。"""
+
+    def _req(self, base, path, *, method="GET", tok=None, headers=None, body=None, timeout=10):
+        hd = {"Accept-Encoding": "identity", **(headers or {})}
+        if tok:
+            hd["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(base + path, data=body, method=method, headers=hd)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+    def test_pack_response_gz_only_and_packed_raw(self):
+        """#530：_pack_response 对大响应仅常驻 gz（raw=None），小响应仅常驻 raw，_packed_raw 逐字节一致。"""
+        import gzip
+        from labmon import serve as SV
+
+        small = b'{"ok":true}'
+        ps = SV._pack_response(small)
+        self.assertEqual(ps[0], small)
+        self.assertIsNone(ps[1])
+        self.assertIsNone(ps[3])
+        self.assertEqual(SV._packed_raw(ps), small)
+
+        big = ("{\"pad\":\"" + "内存缓存回归测试" * 300 + "\"}").encode("utf-8")
+        self.assertGreaterEqual(len(big), SV.GZIP_MIN_BYTES)
+        pb = SV._pack_response(big)
+        self.assertIsNone(pb[0], "大响应不应常驻未压缩 raw 字节")
+        self.assertIsNotNone(pb[1])
+        self.assertTrue(pb[2].startswith('"') and pb[3] and pb[3].endswith('-gzip"'))
+        self.assertEqual(SV._packed_raw(pb), big)
+        self.assertEqual(gzip.decompress(pb[1]), big)
+
+    def test_response_caches_overwrite_in_place_and_gz_zero_decompress(self):
+        """#530：多轮 snap_sig/ps_sig/rec_sig 变化后各响应缓存槽位原地覆写不增长；
+        移除 _EVENTS_CACHE；304 与 gzip 200 零解压，非 gzip 200 逐字节一致，且多用户/内公网隔离。"""
+        import gzip
+        from labmon import projects as PJ, records as RC, serve as SV
+
+        self.assertFalse(hasattr(SV, "_EVENTS_CACHE"), "_EVENTS_CACHE 应已彻底移除")
+
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["alice"]\n',
+                encoding="utf-8",
+            )
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
+                fixtures.add_account("alice", "user", "test", t=1700000001, person="Alice")
+                tok_boss = U.token_add("boss", "admin-tok", ["read", "project", "admin"])[0]
+                tok_alice = U.token_add("alice", "alice-tok", ["read", "project"])[0]
+
+                # 登记项目 pa 并写初始项目快照（>= 1 KiB 触发单存 gz）
+                pdir = PJ.root() / "pa"
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / "monitor.toml").write_text('id = "pa"\ntitle = "项目A"\n', encoding="utf-8")
+                save_json(pdir / "meta.json", {"since": 1700000000, "owner": "alice"})
+                proj = SV.Project("pa")
+
+                now = time.time()
+                snap_path = Path(td) / "overview" / "snapshot.json"
+                psnap_path = proj.out / "snapshot.json"
+
+                def write_round(i: int):
+                    series = [{"t": round(now - (40 - k) * 60), "mem": 10.0 + i, "lim": 64.0, "gpu": [[1000, 24576, 10, 10]]} for k in range(40)]
+                    occ = [{"p": "pa", "n": f"j{i}-{k}", "t0": now - 3600 + k * 10, "t1": now - 3500 + k * 10, "g": [0], "st": "done"} for k in range(25)]
+                    snap = {
+                        "generated": now + i * 60,
+                        "lan": False,
+                        "hosts": [{"id": "pub-1", "label": "pub-1", "series": series, "status": {"t": now + i * 60, "info": {"gpus": [{"i": 0, "uuid": "GPU-0"}]}}}],
+                        "projects": [{"id": "pa", "title": "项目A", "lanes": []}],
+                        "occ": {"pub-1": occ},
+                        "colors": {"pa": "#3b82f6"},
+                        "disk": {
+                            "root": "/r", "df": {"total": 1000, "used": 200 + i, "free": 800 - i, "t": now + i * 60},
+                            "owners": [{"name": "Alice", "person": True, "public": False, "b": 200 + i,
+                                        "units": [{"u": f"alice/d{k}", "b": 10 + k} for k in range(25)], "spark": []}],
+                            "hist": [[round(now - k * 3600), 100 + k + i] for k in range(40)],
+                            "alerts": [],
+                        },
+                    }
+                    save_json(snap_path, snap)
+                    psnap = {
+                        "schema": 1, "id": "pa", "title": f"项目A-{i}", "generated": now + i * 60,
+                        "hosts": [{"id": "pub-1", "label": "pub-1"}], "lanes": [], "jobs": [{"id": f"j{i}-{k}", "status": "done"} for k in range(30)],
+                        "groups": [], "alerts": [], "markers": {},
+                    }
+                    save_json(psnap_path, psnap)
+                    RC.log_events([{"kind": "config", "host": "pub-1", "project": "pa", "msg": f"轮次-{i}-" + "日志" * 30}], t=now + i * 60)
+
+                srv_lan = SV.Server(("127.0.0.1", 0), projects=[proj])
+                srv_pub = SV.Listener(("127.0.0.1", 0), srv_lan, "public")
+                lan = f"http://127.0.0.1:{srv_lan.server_address[1]}"
+                pub = f"http://127.0.0.1:{srv_pub.server_address[1]}"
+                threading.Thread(target=srv_lan.serve_forever, daemon=True).start()
+                threading.Thread(target=srv_pub.serve_forever, daemon=True).start()
+
+                all_caches = (
+                    SV._OVERVIEW_CACHE, SV._PROJ_SNAP_CACHE, SV._HTML_CACHE, SV._RECORDS_CACHE,
+                    SV._EVENTS_RESP_CACHE, SV._HOST_SERIES_CACHE, SV._OVERVIEW_OCC_CACHE, SV._DISK_DETAIL_CACHE,
+                )
+                try:
+                    with SV._RESP_CACHE_LOCK:
+                        for c in all_caches:
+                            c.clear()
+
+                    # 连续 5 轮采集（每轮 snap_sig / ps_sig / rec_sig 均变化）：所有单用户单路由缓存 len 恒保持为 1（_HTML_CACHE 覆盖 / 与 /p/pa/ 恒为 2）
+                    for r in range(5):
+                        write_round(r)
+                        self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/p/pa/", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/p/pa/snapshot.json", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/p/pa/events.json?days=7", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/records.json?limit=50", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss)[0], 200)
+
+                    with SV._RESP_CACHE_LOCK:
+                        self.assertEqual(len(SV._OVERVIEW_CACHE), 1)
+                        self.assertEqual(len(SV._PROJ_SNAP_CACHE), 1)
+                        self.assertEqual(len(SV._HTML_CACHE), 2)   # overview + page
+                        self.assertEqual(len(SV._RECORDS_CACHE), 1)
+                        self.assertEqual(len(SV._EVENTS_RESP_CACHE), 1)
+                        self.assertEqual(len(SV._HOST_SERIES_CACHE), 1)
+                        self.assertEqual(len(SV._OVERVIEW_OCC_CACHE), 1)
+                        self.assertEqual(len(SV._DISK_DETAIL_CACHE), 1)
+                        # 验证大响应在缓存中确实仅存 gz（raw=None）
+                        ov_packed = next(iter(SV._OVERVIEW_CACHE.values()))[1]
+                        self.assertIsNone(ov_packed[0])
+                        self.assertIsNotNone(ov_packed[1])
+
+                    # 验证 304 零解压、gzip 200 零解压、非 gzip 200 逐字节一致
+                    st_gz, hd_gz, b_gz = self._req(lan, "/overview.json", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(st_gz, 200)
+                    self.assertEqual(hd_gz.get("content-encoding"), "gzip")
+                    expected_raw = gzip.decompress(b_gz)
+                    etag_gz = hd_gz["etag"]
+
+                    st_id, hd_id, b_id = self._req(lan, "/overview.json", tok=tok_boss, headers={"Accept-Encoding": "identity"})
+                    self.assertEqual(st_id, 200)
+                    self.assertEqual(b_id, expected_raw)
+                    etag_raw = hd_id["etag"]
+
+                    with mock.patch.object(SV.gzip, "decompress", side_effect=AssertionError("304 与 gzip 200 不得触发解压")):
+                        self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss,
+                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": etag_gz})[0], 304)
+                        self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss,
+                                                   headers={"Accept-Encoding": "identity", "If-None-Match": etag_raw})[0], 304)
+                        st_gz2, _, b_gz2 = self._req(lan, "/overview.json", tok=tok_boss, headers={"Accept-Encoding": "gzip"})
+                        self.assertEqual(st_gz2, 200)
+                        self.assertEqual(b_gz2, b_gz)
+
+                    # 多用户隔离与内/公网入口 HTML 隔离
+                    st_al, _, b_al = self._req(lan, "/overview.json", tok=tok_alice)
+                    self.assertEqual(st_al, 200)
+                    self.assertNotEqual(b_al, b_id)
+                    st_pub, _, b_pub = self._req(pub, "/", tok=tok_boss)
+                    st_lan, _, b_lan = self._req(lan, "/", tok=tok_boss)
+                    self.assertEqual((st_pub, st_lan), (200, 200))
+                    self.assertIn(b'"entry": "public"', b_pub)
+                    self.assertIn(b'"entry": "lan"', b_lan)
+                    with SV._RESP_CACHE_LOCK:
+                        self.assertEqual(len(SV._OVERVIEW_CACHE), 2)   # boss + alice
+                        self.assertEqual(len(SV._HTML_CACHE), 3)       # boss-lan-ov + boss-lan-page + boss-pub-ov
+                finally:
+                    srv_pub.shutdown()
+                    srv_pub.server_close()
+                    srv_lan.shutdown()
+                    srv_lan.server_close()
+
+    def test_server_sync_cleans_dead_leaving_projects(self):
+        """#530：Server.sync() 自动清理 self.leaving 中 not p.alive 的已退出项目引用，保留仍在收尾的线程。"""
+        from labmon import serve as SV
+
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text("", encoding="utf-8")
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                srv = SV.Server(("127.0.0.1", 0))
+                try:
+                    dead_p = SV._Collector()
+                    dead_p.alive = False
+                    live_p = SV._Collector()
+                    live_p.alive = True
+                    srv.leaving["p-dead"] = dead_p
+                    srv.leaving["p-live"] = live_p
+                    srv.sync()
+                    self.assertNotIn("p-dead", srv.leaving)
+                    self.assertIn("p-live", srv.leaving)
+                finally:
+                    srv.server_close()
+
+    def test_disk_view_sig_cache_invalidation_and_deep_safety(self):
+        """#530：disk.view() 按输入文件 file_sig 缓存轻量聚合结果、返回深拷贝防污染、输入变化即失效且不把 scans/hours 钉入 _ROWS_CACHE。"""
+        from labmon import disk as DK, state as ST
+
+        G = 2 ** 30
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text('[[hosts]]\nid = "h"\ndata_root = "/r/alice"\n', encoding="utf-8")
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                with ST._ROWS_CACHE_LOCK:
+                    ST._ROWS_CACHE.clear()
+                with DK._VIEW_CACHE_LOCK:
+                    DK._VIEW_CACHE.clear()
+                t0 = 1_800_000_000
+                (Path(td) / "overview" / "fleet").mkdir(parents=True)
+                save_json(Path(td) / "overview" / "fleet" / "people.json", {"ALICE": {}})
+                cfg = {"servers": [], "disk": {}}
+                u = lambda b, t: {"b": b * G, "n": 2, "m": t, "age": [b * G, 0, 0, 0, 0], "t": t, "s": 1}
+                ix1 = {"root": "/r", "host": "h", "t": t0, "listed": t0, "split": [], "units": {"/r/alice/a": u(50, t0)}}
+                DK.absorb("1\n" + json.dumps(ix1), t0)
+                hosts = [{"id": "h", "status": {"t": t0, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}]
+
+                v1 = DK.view(hosts, t0, cfg)
+                self.assertEqual(round(v1["owners"][0]["b"] / G), 50)
+                # scans.jsonl / hours.jsonl 不得进入 _ROWS_CACHE
+                with ST._ROWS_CACHE_LOCK:
+                    self.assertEqual(len(ST._ROWS_CACHE), 0)
+
+                # 同输入二次调用命中 _VIEW_CACHE（不再扫描 _series）
+                with mock.patch.object(DK, "_series", side_effect=AssertionError("命中 disk._VIEW_CACHE 不应重扫 scans.jsonl")):
+                    v2 = DK.view(hosts, t0, cfg)
+                self.assertEqual(round(v2["owners"][0]["b"] / G), 50)
+
+                # 深拷贝防污染：修改嵌套 list/dict 不影响缓存
+                v2["owners"][0]["b"] = 0
+                v2["owners"][0]["units"][0]["b"] = 0
+                v2["owners"].clear()
+                v3 = DK.view(hosts, t0, cfg)
+                self.assertEqual(round(v3["owners"][0]["b"] / G), 50)
+                self.assertEqual(round(v3["owners"][0]["units"][0]["b"] / G), 50)
+
+                # 输入变化（index/scans 更新或 owners.json 改归属）立即失效并原地覆写同一逻辑键
+                ix2 = {**ix1, "t": t0 + 600, "listed": t0 + 600, "units": {"/r/alice/a": u(80, t0 + 600)}}
+                DK.absorb("2\n" + json.dumps(ix2), t0 + 600)
+                v4 = DK.view(hosts, t0, cfg)
+                self.assertEqual(round(v4["owners"][0]["b"] / G), 80)
+                DK.set_owner("alice", "公共")
+                v5 = DK.view(hosts, t0, cfg)
+                self.assertEqual(v5["owners"][0]["name"], "公共")
+                with DK._VIEW_CACHE_LOCK:
+                    self.assertEqual(len(DK._VIEW_CACHE), 1)
+                with ST._ROWS_CACHE_LOCK:
+                    self.assertNotIn(str(DK._f("scans.jsonl")), ST._ROWS_CACHE)
+                    self.assertNotIn(str(DK._f("hours.jsonl")), ST._ROWS_CACHE)
