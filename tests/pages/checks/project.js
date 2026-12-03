@@ -1139,4 +1139,17 @@ module.exports = function register(ctx) {
     await run(P, "Promise.all([P1, P2])");
     ok(run(P, "EVOK === true && EV_DAYS === 2 && EV_PROM === null"), "慢响应完成后应正常置位 EVOK 与 EV_DAYS");
   });
+  t("project", "项目页存储 tooltip 按角色区分我的服务器 / 组内服务器（#549）", () => {
+    const PUser = pjCtx(PJ, EVN);
+    run(PUser, 'ME = {name: "pooluser", role: "user", admin: false, write: true}; render();');
+    const hUser = app(PUser);
+    clean(hUser, "#549 普通用户项目页");
+    has(hUser, "按人看在我的服务器的「共享盘」");
+    ok(!hUser.includes("按人看在组内服务器的「共享盘」"), "普通用户项目页存储提示不应写组内服务器");
+    const PAdmin = pjCtx(PJ, EVN);
+    run(PAdmin, 'ME = {name: "boss", role: "admin", admin: true, write: true}; render();');
+    const hAdmin = app(PAdmin);
+    clean(hAdmin, "#549 管理员项目页");
+    has(hAdmin, "按人看在组内服务器的「共享盘」");
+  });
 };

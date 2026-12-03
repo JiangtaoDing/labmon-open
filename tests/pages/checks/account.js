@@ -1191,4 +1191,53 @@ module.exports = function register(ctx) {
     has(hpRet, "所属算力池当前暂无在用主机");
     ok(!hpRet.includes("你的账号还没有能用的主机"), "池主机全归还时不应误报未分配主机");
   });
+  ta("auth", "纯算力池普通用户侧边栏共享盘一级入口、移动端去重与 3 处 UX 打磨（#549）", async () => {
+    const P_ONLY = {...OWNER_ME, name: "pooluser", fleet_person: null, hosts: [], pools: ["gpu"], pool_member: true};
+    const snap = JSON.parse(JSON.stringify(OVUP));
+    snap.fleet = {servers: [], mine: [], interval: 600};
+    snap.disk = {
+      root: "/root/data1",
+      df: {total: 1000 * 1024 ** 3, used: 400 * 1024 ** 3, free: 600 * 1024 ** 3, t: snap.generated},
+      warn_gb: 30, soon_days: 3, burst_gb: 30, at: snap.generated, units: 2, pending: 0,
+      person: "pooluser",
+      owners: [{name: "pooluser", person: false, public: false, dirs: ["pooluser"], b: 40 * 1024 ** 3, n: 100, m: snap.generated - 600, cold: 0, d24: 0, d7: 0, t0: snap.generated, pending: 0, units: [{u: "pooluser/exp1", b: 40 * 1024 ** 3, n: 100, m: snap.generated - 600, cold: 0, d24: 0, d7: 0, t: snap.generated, top: []}]}],
+      alerts: [],
+    };
+    const U = accCtx(snap, P_ONLY);
+    // 1. 宽屏侧边栏：「我的服务器」分组下直接出现「共享盘」一级菜单项（与独立主机、Colab 并列）
+    const sd = side(U);
+    has(sd, 'data-sec="myres"');
+    has(sd, 'href="#/fleet/standalone"');
+    has(sd, 'href="#/fleet/colab"');
+    has(sd, 'href="#/fleet/disk"');
+    has(sd, ">共享盘<");
+    // 2. 移动端「更多」抽屉与「编辑底栏」候选：共享盘恰好各出现 1 次（不重复、不缺失）
+    const moreHtml = run(U, 'morePanel(route())');
+    const diskHrefCount = (moreHtml.match(/href="#\/fleet\/disk"/g) || []).length;
+    ok(diskHrefCount === 1, `移动端更多抽屉共享盘应出现 1 次，实际 ${diskHrefCount} 次`);
+    const catDiskCount = run(U, 'tabbarCatalog(route()).filter(x => x.id === "fleet:disk").length');
+    ok(catDiskCount === 1, `移动端底栏候选 fleet:disk 应出现 1 次，实际 ${catDiskCount} 次`);
+    // 3. 共享盘页：账号名命中本人目录时正常显示；无目录时不再误报「尚未关联组内人员」
+    const dkHit = page(U, "#/fleet/disk"); clean(dkHit, "#549 账号名命中共享盘");
+    has(dkHit, "本人目录"); has(dkHit, "pooluser/exp1");
+    const emptyDiskSnap = JSON.parse(JSON.stringify(snap));
+    emptyDiskSnap.disk.owners = [];
+    delete emptyDiskSnap.disk.person;
+    const dkEmpty = page(accCtx(emptyDiskSnap, P_ONLY), "#/fleet/disk"); clean(dkEmpty, "#549 无目录空态");
+    has(dkEmpty, "共享盘上暂无本人目录。");
+    ok(!dkEmpty.includes("尚未关联组内人员"), "纯池用户共享盘空态不应误报尚未关联组内人员");
+    // 4. 记录页：普通用户（fops().people 为空且 !f.who）隐藏空的「全部的人」下拉筛选框；带 ?who=xxx 时显示；管理员正常显示
+    const logU = page(U, "#/log"); clean(logU, "#549 普通用户记录页");
+    ok(!logU.includes('data-lg="who"') && !logU.includes("全部的人"), "普通用户无人员列表时应隐藏空的「全部的人」筛选框");
+    const logUWho = page(U, "#/log?who=pooluser"); clean(logUWho, "#549 带 who 参数记录页");
+    has(logUWho, 'data-lg="who"');
+    const logA = page(accCtx(OV, ADMIN_ME), "#/log"); clean(logA, "#549 管理员记录页");
+    has(logA, 'data-lg="who"'); has(logA, "全部的人");
+    // 5. 主机页：非管理员隐藏恒空的「worker 日志」Tab；管理员正常显示
+    const hid = snap.hosts[0].id;
+    const hpU = page(U, `#/host/${encodeURIComponent(hid)}`); clean(hpU, "#549 普通用户主机页");
+    ok(!hpU.includes("worker 日志"), "普通用户主机页应隐藏恒空的 worker 日志 Tab");
+    const hpA = page(accCtx(OV, ADMIN_ME), `#/host/${encodeURIComponent(OV.hosts[0].id)}`); clean(hpA, "#549 管理员主机页");
+    has(hpA, "worker 日志");
+  });
 };

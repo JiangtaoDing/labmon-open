@@ -2122,7 +2122,7 @@ def _view_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Acces
             d = dict(dk)
     else:
         acc = acc or access(who, snap)
-        d = DK.person_storage(person, snap)
+        d = DK.person_storage(person, snap, user=who.name)
         if isinstance(d, dict) and isinstance(dk, dict):
             if dk.get("scanner") in acc.hosts:
                 d["scanner"] = dk["scanner"]

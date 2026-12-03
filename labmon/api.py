@@ -958,11 +958,11 @@ def disk(pid: str, psnap: dict | None = None) -> dict:
 
 
 def my_disk(who: U.Ident, snap: dict | None = None) -> dict:
-    """GET /api/disk（#211，labmon disk --me 及无 monitor.toml 回退）：复用 disk.person_storage 排版输出
-    总盘剩余/预计满盘/告警 + 本人名下目录占用、24h/7d 增量、90 天冷数据与各目录明细，不泄露他人目录。"""
+    """GET /api/disk（#211、#549，labmon disk --me 及无 monitor.toml 回退）：复用 disk.person_storage 排版输出
+    总盘剩余/预计满盘/告警 + 本人名下目录（含安全匹配的账号同名目录）占用、24h/7d 增量、90 天冷数据与各目录明细，不泄露他人目录。"""
     o = Out()
     person, _ = U.person_of(who.name)
-    d = DK.person_storage(person, snap)
+    d = DK.person_storage(person, snap, user=who.name)
     if not d or not d.get("df"):
         o.p(f"[labmon] 共享盘数据读不了：{d['error']}" if d and d.get("error") else "[labmon] 共享盘的总量与剩余还没读到")
         return o.done(0, data=d)
@@ -977,11 +977,11 @@ def my_disk(who: U.Ident, snap: dict | None = None) -> dict:
     for a in d.get("alerts") or []:
         o.p(f"  告警：{a['msg']}")
     owners = d.get("owners") or []
-    if not person:
-        o.p("账号尚未关联组内人员，暂无本人共享盘目录明细。")
-        return o.done(0, data=d)
     if not owners:
-        o.p(f"共享盘上暂无归属 {person} 的目录。")
+        if not person:
+            o.p(f"共享盘上暂无与账号 {who.name} 匹配的目录（账号尚未关联组内人员）。")
+        else:
+            o.p(f"共享盘上暂无归属 {person} 的目录。")
         return o.done(0, data=d)
     me = owners[0]
     grow = "，".join(f"近 {w} {_delta(x) or '没变'}" for w, x in (("24 小时", me.get("d24")), ("7 天", me.get("d7"))) if x is not None)

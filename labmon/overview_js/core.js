@@ -381,7 +381,7 @@ function navModel(r) {
     ? `剩 ${colabC.balance} CU${colabLive ? ` · 在线 ${colabLive} 台` : ""}`
     : colabLive ? `在线 ${colabLive} 台` : "";
   const hasDisk = !!D.disk?.df, diskSub = hasDisk ? [["共享盘", "#/fleet/disk", icon("db")]] : [];
-  if (selfView) {               // 普通用户（#211、#448）：「我的服务器」仅展示有权子页（SCM 平台无则隐藏、独立主机、Colab），彻底隐藏人员与账号
+  if (selfView) {               // 普通用户（#211、#448、#549）：「我的服务器」仅展示有权子页（SCM 平台无则隐藏，此时共享盘提升为一级菜单项），彻底隐藏人员与账号
     const F = D.fleet && !D.fleet.error ? D.fleet : null, nSrv = F ? F.servers.length + F.mine.length : 0;
     const items = [];
     if (nSrv) {
@@ -393,11 +393,17 @@ function navModel(r) {
     }
     items.push({k: "fleet:standalone", href: "#/fleet/standalone", ico: icon("server"), label: "独立主机", ab: "独立机",
       on: r.kind === "fleet" && r.tab === "standalone", bad: stBad,
-      full: `独立主机：${stUp}/${stHs.length} 台在线`, sub: stHs.length ? `${stUp}/${stHs.length} 台在线` : "点击接入或查看",
-      subs: !nSrv ? diskSub : []});
+      full: `独立主机：${stUp}/${stHs.length} 台在线`, sub: stHs.length ? `${stUp}/${stHs.length} 台在线` : "点击接入或查看"});
     items.push({k: "fleet:colab", href: "#/fleet/colab", ico: icon("cloud"), label: "Colab", ab: "Colab",
       on: r.kind === "fleet" && r.tab === "colab", bad: 0,
       full: colabSub ? `我的 Colab（${colabSub}）` : "我的 Colab", sub: colabSub});
+    if (!nSrv && hasDisk) {
+      const da = (D.disk.alerts || []).filter(a => a.notify).length;
+      const diskSubTxt = `剩 ${GB(D.disk.df.free)} GiB`;
+      items.push({k: "fleet:disk", href: "#/fleet/disk", ico: icon("db"), label: "共享盘", ab: "共享盘",
+        on: r.kind === "fleet" && r.tab === "disk", bad: da,
+        full: da ? `共享盘（${diskSubTxt}，${da} 条提醒）` : `共享盘（${diskSubTxt}）`, sub: diskSubTxt});
+    }
     secs.push({id: "myres", name: "我的服务器", ct: nSrv + stHs.length || "", sep: true, items});
   } else {
     const F = D.fleet && !D.fleet.error ? D.fleet : null, nSrv = F ? F.servers.length + F.mine.length : 0;
@@ -508,10 +514,10 @@ function tabbarCatalog(r, nm = navModel(r)) {
   if (log) push("log", "常用功能", {...log, tbLabel: "记录"});
   if (me) push("me", "常用功能", {...me, label: "我的账号", tbLabel: "我的"});
   for (const x of fsec?.items || []) {
-    const tbLabel = x.k === "fleet:slots" ? "SCM" : x.k === "fleet:standalone" ? (selfView ? "主机" : "独立机") : x.k === "fleet:colab" ? "Colab" : x.k === "fleet:people" ? "人员" : x.ab || x.label;
+    const tbLabel = x.k === "fleet:slots" ? "SCM" : x.k === "fleet:standalone" ? (selfView ? "主机" : "独立机") : x.k === "fleet:colab" ? "Colab" : x.k === "fleet:people" ? "人员" : x.k === "fleet:disk" ? "共享盘" : x.ab || x.label;
     push(x.k, fsec.name, {...x, tbLabel});
   }
-  if (D.disk?.df) {
+  if (D.disk?.df && !items.some(x => x.id === "fleet:disk")) {
     const da = (D.disk.alerts || []).filter(a => a.notify).length;
     push("fleet:disk", fsec?.name || "服务器", {href: "#/fleet/disk", ico: icon("db"), label: "共享盘", tbLabel: "共享盘",
       on: r.kind === "fleet" && r.tab === "disk", bad: da, sub: `剩 ${GB(D.disk.df.free)} GiB`});

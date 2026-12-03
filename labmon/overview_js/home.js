@@ -65,7 +65,7 @@ function logPage(f) {
   let s = `<div class="lgbar">
     <label class="lgq">${icon("search")}<input id="lgq" type="search" placeholder="搜索记录里的文字" value="${esc(LGQ ?? f.q ?? "")}" aria-label="搜索记录" autocomplete="off"></label>
     ${sel("host", "server", "全部服务器", hosts.map(([id, nm]) => opt(id, nm, f.host === id)).join(""))}
-    ${sel("who", "users", "全部的人", people.map(x => opt(x, x, f.who === x)).join(""))}
+    ${people.length ? sel("who", "users", "全部的人", people.map(x => opt(x, x, f.who === x)).join("")) : ""}
     <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}<span class="ii" ${tip(LOGKEEP)}>ⓘ</span></span></div>`;
   if (on.length) s += `<div class="lgon"><span class="sm mut">筛选</span>${on.join("")}<button class="lglink" data-lg="clear">全部清除</button></div>`;
   s += `<div class="card rlog${L.stale ? " stale" : ""}">`;

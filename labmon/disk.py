@@ -731,10 +731,57 @@ VIEW_DISK = ("root", "df", "eta", "eta7", "hist", "warn_gb", "soon_days", "burst
 VIEW_DISK_ALERTS = ("low", "soon")
 
 
-def person_storage(person: str | None, snap: dict | None = None) -> dict | None:
-    """共享盘按人投影（#211，users.view 与 api.my_disk 共用唯一实现）：
+def _merge_owner_entries(entries: list[dict], display_name: str) -> dict:
+    """将归属同一用户的多个 owners 条目（如 fleet_person 目录与账号同名目录）合并为单条汇总，兼容下游 owners[0] 消费。"""
+    if len(entries) == 1:
+        return entries[0]
+    dirs = sorted({d for o in entries for d in (o.get("dirs") or []) if isinstance(d, str)})
+    b = sum(o.get("b") or 0 for o in entries)
+    n = sum(o.get("n") or 0 for o in entries)
+    cold = sum(o.get("cold") or 0 for o in entries)
+    d24 = sum(o.get("d24") or 0 for o in entries)
+    d7 = sum(o.get("d7") or 0 for o in entries)
+    m = max((o.get("m") or 0 for o in entries), default=0) or None
+    t0s = [o["t0"] for o in entries if o.get("t0") is not None]
+    t0 = min(t0s) if t0s else None
+    pending = sum(o.get("pending") or 0 for o in entries)
+    lim = next((o.get("limit") for o in entries if o.get("limit") is not None), None)
+    over = any(o.get("over") for o in entries) or bool(lim and b > lim * GIB)
+    spark_map: dict[int, float] = {}
+    for o in entries:
+        for pt in o.get("spark") or []:
+            if isinstance(pt, (list, tuple)) and len(pt) == 2 and pt[1] is not None:
+                spark_map[pt[0]] = spark_map.get(pt[0], 0) + pt[1]
+    out = {
+        "name": display_name,
+        "person": any(o.get("person") for o in entries),
+        "public": False,
+        "dirs": dirs,
+        "b": b,
+        "n": n,
+        "m": m,
+        "cold": cold,
+        "d24": d24,
+        "d7": d7,
+        "t0": t0,
+        "pending": pending,
+        "limit": lim,
+        "over": over,
+        "spark": [[ts, val] for ts, val in sorted(spark_map.items())],
+    }
+    if any("units" in o for o in entries):
+        units = [u for o in entries for u in (o.get("units") or [])]
+        units.sort(key=lambda x: -(x.get("b") or 0))
+        out["units"] = units
+    return out
+
+
+def person_storage(person: str | None, snap: dict | None = None, *, user: str | None = None) -> dict | None:
+    """共享盘按人投影（#211、#549，users.view / users.view_disk 与 api.my_disk 共用唯一实现）：
     保留总盘白名单字段（VIEW_DISK）与总盘告警（low、soon），以及 person 名下 owners 条目、本人颜色与本人告警（burst:<人>、over:<人>）；
-    屏蔽他人目录、公共目录明细、全组名单 names、归属表 owners_set 与正在扫描的路径 now。person 为空时返回总盘概况与空 owners。"""
+    若传入登录账号名 user，除匹配 person 外，在严格防撞名越权前提下兼顾匹配未被归属给他人或「公共」的一级账号同名目录
+    （非 public、非已登记人员 o["person"]/snap["disk"]["names"]、不是其他账号的 fleet_person、且未被 owners.json 显式归属给他人或公共）；
+    屏蔽他人目录、公共目录明细、全组名单 names、归属表 owners_set 与正在扫描的路径 now。"""
     snap = snapshot() if snap is None else snap
     dk = (snap or {}).get("disk")
     if not isinstance(dk, dict):
@@ -742,13 +789,71 @@ def person_storage(person: str | None, snap: dict | None = None) -> dict | None:
     d = {k: dk[k] for k in VIEW_DISK if k in dk}
     if "df" not in d and "error" in dk:
         d["error"] = dk["error"]
-    mine = [o for o in dk.get("owners") or []
-            if person and not o.get("public") and isinstance(o.get("name"), str) and o["name"].casefold() == person.casefold()]
+    p_clean = person.strip() if isinstance(person, str) and person.strip() else None
+    u_clean = user.strip() if isinstance(user, str) and user.strip() else None
+    p_cf = p_clean.casefold() if p_clean else None
+    u_cf = u_clean.casefold() if u_clean else None
+    want_cf = {x for x in (p_cf, u_cf) if x}
+
+    allow_user = False
+    explicit_owners: dict[str, str] = {}
+    if u_cf and u_cf != p_cf:
+        snap_names_cf = {n.strip().casefold() for n in (dk.get("names") or []) if isinstance(n, str) and n.strip()}
+        other_people_cf: set[str] = set()
+        try:
+            from .users import people_of
+            for acct, (fp, _) in people_of().items():
+                if not fp or acct.casefold() == u_cf:
+                    continue
+                other_people_cf.add(fp.strip().casefold())
+        except Exception:
+            pass
+        if u_cf not in snap_names_cf and u_cf not in other_people_cf:
+            allow_user = True
+            for src in (dk.get("owners_set"), None):
+                if src is None:
+                    try:
+                        src = settings().get("owners")
+                    except Exception:
+                        src = None
+                if isinstance(src, dict):
+                    for top, own in src.items():
+                        if isinstance(top, str) and isinstance(own, str) and own.strip():
+                            explicit_owners[top.strip()] = own.strip()
+
+    def _dir_owned_by_other(seg: str) -> bool:
+        cur_own = explicit_owners.get(seg)
+        return cur_own is not None and (cur_own == PUBLIC or cur_own.casefold() not in want_cf)
+
+    by_person: list[dict] = []
+    by_user: list[dict] = []
+    for o in dk.get("owners") or []:
+        if not isinstance(o, dict) or o.get("public") or not isinstance(o.get("name"), str):
+            continue
+        oname_cf = o["name"].casefold()
+        if p_cf and oname_cf == p_cf:
+            by_person.append(o)
+        elif allow_user and oname_cf == u_cf and not o.get("person"):
+            dirs = [seg for seg in (o.get("dirs") or []) if isinstance(seg, str) and seg.strip()]
+            if dirs:
+                if any(_dir_owned_by_other(seg.strip()) for seg in dirs):
+                    continue
+            elif _dir_owned_by_other(o["name"].strip()):
+                continue
+            by_user.append(o)
+
+    mine = by_person + by_user
     names = {o["name"] for o in mine}
-    if person:
-        names.add(person)
-        d["person"] = mine[0]["name"] if mine else person
-    d["owners"] = mine
+    if p_clean:
+        names.add(p_clean)
+    if mine:
+        display = by_person[0]["name"] if by_person else mine[0]["name"]
+        d["person"] = display
+        d["owners"] = [_merge_owner_entries(mine, display)]
+    else:
+        if p_clean:
+            d["person"] = p_clean
+        d["owners"] = []
     cols = {k: v for k, v in (dk.get("colors") or {}).items() if any(k.casefold() == n.casefold() for n in names)}
     if cols:
         d["colors"] = cols

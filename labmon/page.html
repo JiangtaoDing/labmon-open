@@ -1514,7 +1514,7 @@ function storageChip(sg, sh, loc, lb, wd) {
     if (sg.pending) lines.push(`还有 ${sg.pending} 个目录没扫到，合计只算扫过的`);
     if (jobs.length) lines.push("", "近来写得多的任务（跑的期间本项目目录净增，同期别的任务写的也在内）：",
       ...jobs.map(j => `${j.name}  ${dGB(j.b)} GiB${j.top?.[0] && j.top[0][1] > 0 ? `（${dirName(j.top[0][0])} ${dGB(j.top[0][1])}）` : ""}${j.wait ? " · 还在等重扫" : ""} · ${ts(j.t1)} 结束`));
-    if (sg.free != null) lines.push("", `共享盘剩 ${GB(sg.free)} GiB${sg.eta != null ? `，按近 24 小时约 ${sg.eta} 天满` : ""}；按人看在组内服务器的「共享盘」`);
+    if (sg.free != null) lines.push("", `共享盘剩 ${GB(sg.free)} GiB${sg.eta != null ? `，按近 24 小时约 ${sg.eta} 天满` : ""}；按人看在${ME && !ME.admin ? "我的服务器" : "组内服务器"}的「共享盘」`);
   }
   if (loc) lines.push(`这台的本地盘：缓存 ${f1((loc.cache || 0) / GIB, 2)} GiB · 单格临时目录 ${f1((loc.scratch || 0) / GIB, 2)} GiB`);
   const d24 = sg.d24 && Math.abs(sg.d24) >= GIB ? ` · 24 小时 ${dGB(sg.d24)}` : "";

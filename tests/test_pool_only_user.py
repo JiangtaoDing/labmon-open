@@ -661,6 +661,103 @@ users = ["carol"]
         self.assertTrue(json.loads(proc.stdout.strip())["ok"])
         self.assertTrue((team_dir / "q1.txt").is_file())
 
+    def test_person_storage_user_match_and_security(self):
+        """#549：个人共享盘投影兼顾账号名匹配、双目录合并、防撞名越权，以及 users.view / view_disk / api.my_disk 真实上游集成。"""
+        from labmon import api as API
+        from labmon import disk as DK
+        from labmon.config import GIB
+
+        t0 = 1_780_000_000.0
+        # 绑定 fleet_person 的账号与未绑人纯池账号（模拟真实账号库），Bob 作为组内服务器持有人进入 disk.names
+        add_account("boss", "admin", "boss", person="Boss", t=t0)
+        add_account("alicedev", "user", "boss", person="AliceP", t=t0)
+        add_account("realdave", "user", "boss", person="Dave", t=t0)
+        for uname in ("poolcarol", "dave", "bob", "erin", "nouser"):
+            add_account(uname, "user", "boss", person=f"tmp_{uname}", t=t0)
+        udata = U._read()
+        for uname in ("poolcarol", "dave", "bob", "erin", "nouser"):
+            udata["users"][uname]["fleet_person"] = None
+        ST.save_json(U.path(), udata)
+
+        # 用真实 disk.absorb + disk.update 构造共享盘视图（非手写简化 mock）
+        ix = {
+            "t": int(t0), "listed": int(t0), "host": "h1", "root": "/root/data1",
+            "df": {"total": 1000 * GIB, "used": 400 * GIB, "free": 600 * GIB, "t": int(t0)},
+            "units": {
+                "/root/data1/poolcarol/exp1": {"t": int(t0), "b": 40 * GIB, "n": 120, "m": int(t0) - 3600, "age": [0, 0, 0, 5 * GIB]},
+                "/root/data1/AliceP/proj1": {"t": int(t0), "b": 30 * GIB, "n": 80, "m": int(t0) - 7200, "age": [0, 0, 0, 2 * GIB]},
+                "/root/data1/alicedev/proj2": {"t": int(t0), "b": 25 * GIB, "n": 50, "m": int(t0) - 1800, "age": [0, 0, 0, 3 * GIB]},
+                "/root/data1/Bob/secret": {"t": int(t0), "b": 90 * GIB, "n": 300, "m": int(t0) - 600, "age": [0, 0, 0, 0]},
+                "/root/data1/dave/private": {"t": int(t0), "b": 50 * GIB, "n": 90, "m": int(t0) - 600, "age": [0, 0, 0, 0]},
+                "/root/data1/erin/shared": {"t": int(t0), "b": 20 * GIB, "n": 10, "m": int(t0) - 600, "age": [0, 0, 0, 0]},
+                "/root/data1/datasets": {"t": int(t0), "b": 100 * GIB, "n": 1000, "m": int(t0) - 86400, "age": [0, 0, 0, 0]},
+            },
+        }
+        DK.set_owner("datasets", DK.PUBLIC)
+        DK.set_limit("poolcarol", 30)   # 触发 over:poolcarol
+        DK.absorb(f"{int(t0)}\n{json.dumps(ix)}", t0)
+        dk_view, _ = DK.update([], t=t0, cfg={"servers": [{"holder": "Bob"}]})
+        self.assertIsNotNone(dk_view)
+        snap = {"generated": t0, "lan": {"ok": True}, "hosts": [], "projects": [], "disk": dk_view}
+
+        # 1. fleet_person=None 但账号名 poolcarol 命中本人目录：users.view / users.view_disk / api.my_disk 一致返回
+        carol_id = U.Ident("poolcarol", "user", frozenset({"read"}), "session", "k")
+        v_full = U.view(carol_id, snap, U.Access(set(), set(), set()), lite=False)
+        v_det = U.view_disk(carol_id, snap, U.Access(set(), set(), set()), lite=False)
+        res_cli = API.my_disk(carol_id, snap)
+        for dv in (v_full["disk"], v_det, res_cli["data"]):
+            self.assertEqual(dv["person"], "poolcarol")
+            self.assertEqual(len(dv["owners"]), 1)
+            self.assertEqual(dv["owners"][0]["name"], "poolcarol")
+            self.assertEqual(dv["owners"][0]["b"], 40 * GIB)
+            self.assertTrue(any(a["key"] == "over:poolcarol" for a in dv["alerts"]))
+            self.assertNotIn("names", dv)
+            self.assertNotIn("owners_set", dv)
+        self.assertIn("本人（poolcarol）在共享盘上", res_cli["out"])
+        self.assertIn("poolcarol/exp1", res_cli["out"])
+        self.assertNotIn("尚未关联组内人员", res_cli["out"])
+        self.assertNotIn("Bob", res_cli["out"])
+
+        # 2. fleet_person 与账号名不同时（AliceP + alicedev）：合并为单条汇总，兼容 owners[0]
+        alice_id = U.Ident("alicedev", "user", frozenset({"read"}), "session", "k")
+        ad = U.view_disk(alice_id, snap, U.Access(set(), set(), set()), lite=False)
+        self.assertEqual(len(ad["owners"]), 1)
+        self.assertEqual(ad["owners"][0]["name"], "AliceP")
+        self.assertEqual(ad["owners"][0]["dirs"], ["AliceP", "alicedev"])
+        self.assertEqual(ad["owners"][0]["b"], 55 * GIB)
+        self.assertEqual(ad["owners"][0]["n"], 130)
+        self.assertEqual(len(ad["owners"][0]["units"]), 2)
+
+        # 3. 安全边界 A：账号 bob（未绑人）不得通过账号名越权看到已登记人员 Bob 的目录
+        bob_id = U.Ident("bob", "user", frozenset({"read"}), "session", "k")
+        bd = U.view_disk(bob_id, snap, U.Access(set(), set(), set()), lite=False)
+        self.assertEqual(bd["owners"], [])
+        b_cli = API.my_disk(bob_id, snap)
+        self.assertEqual(b_cli["data"]["owners"], [])
+        self.assertNotIn("Bob/secret", b_cli["out"])
+
+        # 4. 安全边界 B：账号 dave（未绑人）与账号 realdave 的 fleet_person="Dave" 撞名（即便未进 snap.disk.names），严格拦截
+        dave_id = U.Ident("dave", "user", frozenset({"read"}), "session", "k")
+        dd = U.view_disk(dave_id, snap, U.Access(set(), set(), set()), lite=False)
+        self.assertEqual(dd["owners"], [])
+        d_cli = API.my_disk(dave_id, snap)
+        self.assertEqual(d_cli["data"]["owners"], [])
+
+        # 5. 安全边界 C：快照刷新前管理员已将 erin 目录在 owners.json 显式改归给 Bob 或公共，严格拦截
+        DK.set_owner("erin", "Bob")
+        erin_id = U.Ident("erin", "user", frozenset({"read"}), "session", "k")
+        ed = U.view_disk(erin_id, snap, U.Access(set(), set(), set()), lite=False)
+        self.assertEqual(ed["owners"], [])
+        DK.set_owner("erin", DK.PUBLIC)
+        ed2 = U.view_disk(erin_id, snap, U.Access(set(), set(), set()), lite=False)
+        self.assertEqual(ed2["owners"], [])
+
+        # 6. 无目录且未绑人的用户：CLI 明确提示无匹配目录
+        no_id = U.Ident("nouser", "user", frozenset({"read"}), "session", "k")
+        n_cli = API.my_disk(no_id, snap)
+        self.assertEqual(n_cli["data"]["owners"], [])
+        self.assertIn("暂无与账号 nouser 匹配的目录", n_cli["out"])
+
 
 if __name__ == "__main__":
     unittest.main()
