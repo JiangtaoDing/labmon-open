@@ -21,7 +21,7 @@
                                                // 工作台 projects[] 带上，项目「管理」抽屉的逐条清单不列它们（#121），悬停写其中几条已休眠
 
   "hosts": [{
-    "id": "29", "label": "29（A6000）", "ok": true, "error": null,   // 掉线按 health.link_step 判（连续失败 ≥ 2 次且持续 150 秒），掉线了才报 ssh_fail 告警
+    "id": "29", "label": "29（A6000）", "ok": true, "error": null,   // 掉线按 health.link_step 判（连续失败 ≥ 2 次且持续 150 秒），掉线了才报 ssh_fail 告警；处于在途平台操作时暂停计数、不报 ssh_fail，并透传可选字段 op_kind / op_label（普通用户仅见通用状态「续租中」/「维护中」）
     "stale": false, "last_ok": null,           // 探针失败时显示上次数据：stale=true，last_ok 为其时刻
     "returned": null,                           // 已归还时为归还时刻（主机清单里写的文字由 config 读入时换算）：不再连接，ok=false、error="已归还"，其余字段都没有
     "lease_end": 1794200000.0,                  // 可选：有平台租期的自用/池内主机从全局快照透传的租期到期时刻（Unix 秒，health.lease_end），无租期缺省

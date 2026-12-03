@@ -148,6 +148,7 @@ function alertsOf(h) {
   }
   const hl = h.health || {};
   if (hl.state === "lan") {}                     // 本机不在内网：不是这台的问题，页顶统一说
+  else if (hl.state === "renew" || (h.error && hostOpLabel(h))) {}  // 在途平台操作期间连不上是预期的，不报掉线或连不上告警（#562）
   else if (hl.state === "down") add("user", `${h.label}：掉线 ${dur(D.generated - hl.since)}。${hl.why}`);
   else if (h.error) add("user", `${h.label}：连不上（${h.error}），持续 3 分钟才算掉线`);
   else if (h.status_error) add("user", `${h.label}：连得上，但 worker 的状态文件读不出（${h.status_error}），下一轮通常就好`);
@@ -236,8 +237,10 @@ function workerBadge(h) {
     const st = ephemeralState(h);
     return `<span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>`;
   }
-  const st = h.status;
-  return h.lan_off ? `<span class="badge b-mute" ${tip("本机不在内网，下面是离开前的数据")}>本机不在内网</span>` : h.error ? `<span class="badge b-bad">连不上</span>` : !st ? `<span class="badge b-mute">无 worker</span>`
+  const st = h.status, opL = hostOpLabel(h);
+  return h.lan_off ? `<span class="badge b-mute" ${tip("本机不在内网，下面是离开前的数据")}>本机不在内网</span>`
+    : h.error && opL ? hostOpBadge(h)
+    : h.error ? `<span class="badge b-bad">连不上</span>` : !st ? `<span class="badge b-mute">无 worker</span>`
     : h.worker_up ? `<span class="badge b-ok" ${tip(`PID ${st.pid}，${Math.round(h.age)} 秒前更新`)}>worker 运行中</span>`
     : `<span class="badge b-bad">worker 不在（${dur(h.age)}未更新）</span>`;
 }
@@ -250,7 +253,8 @@ const leaseText = h => !h.lease_end ? "" : "租期" + leaseRem(h.lease_end);
 const leaseHtml = (end, pre = "") => leaseLeft(end) > 0 ? `${pre}剩 <b style="${leaseSoon(end) ? "color:var(--bad)" : ""}">${dur(leaseLeft(end))}</b>` : `<b style="color:var(--bad)">${pre}已过</b>`;
 function hostDot(h) {
   if (h.ephemeral) return h.worker_up ? (forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)") : (!h.released && h.health?.why) ? "var(--bad)" : "var(--faint)";
-  const o = renewOp(h.id); return h.lan_off ? "var(--faint)" : o?.error ? "var(--bad)" : o?.active ? "var(--warn)"
+  const o = renewOp(h.id), opL = hostOpLabel(h);
+  return h.lan_off ? "var(--faint)" : o?.error ? "var(--bad)" : o?.active || (h.error && opL) ? "var(--warn)"
   : h.error || !h.status || !h.worker_up ? "var(--bad)" : forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)"; }
 
 /* ---------- 左侧导航与顶栏 ---------- */
@@ -355,7 +359,7 @@ function navModel(r) {
   const n = alN + projAlerts().length;
   const flN = D.fleet && !D.fleet.error ? fleetAlerts().length : 0;
   const hal = h => forUser(alertsOf(h)).length;
-  const hostState = h => h.ephemeral ? ephemeralState(h).label : h.lan_off ? "本机不在内网" : h.error ? "连不上" : !h.status || !h.worker_up ? "worker 不在" : hal(h) ? "有告警" : "正常";
+  const hostState = h => h.ephemeral ? ephemeralState(h).label : h.lan_off ? "本机不在内网" : h.error ? (hostOpLabel(h) || "连不上") : !h.status || !h.worker_up ? "worker 不在" : hal(h) ? "有告警" : "正常";
   const top = [{k: "home", href: "#/", ico: icon("dash"), label: "总览", on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : "总览"}];
   if (D.pool?.pools?.length || D.pool?.error || (LIVE && ME?.admin)) {
     const ps = D.pool?.pools || [], pbad = (D.pool?.error ? 1 : 0) + Object.values(D.pool?.lists || {}).filter(x => x.nofit).length;

@@ -637,6 +637,21 @@ function ephemeralState(h) {
   const why = h?.health?.why || h?.error || "临时主机已离线";
   return {kind: "down", label: "已离线", short: "已离线", badgeCls: h?.health?.why || (h?.error && h.error !== "临时主机已离线" && h.error !== "已离线") ? "b-bad" : "b-mute", tip: why};
 }
+// 在途平台操作状态唯一判定与渲染（两页共用，#562）：主机处于平台操作且暂时连不上时，用温和琥珀色徽标替代红色掉线报错
+function hostOpLabel(h) {
+  if (!h) return "";
+  if (h.op_label) return String(h.op_label);
+  if (h.health?.state === "renew") return String(h.health.why || "维护中");
+  return "";
+}
+const hostOpTip = h => {
+  const lbl = hostOpLabel(h);
+  return lbl ? `${lbl}：平台操作期间暂时连不上是预期的，完成后自动恢复` : "";
+};
+function hostOpBadge(h) {
+  const lbl = hostOpLabel(h);
+  return lbl ? `<span class="badge b-warn" ${tip(hostOpTip(h))}>${esc(lbl)}</span>` : "";
+}
 // 临时主机单实例 CU/hr 速率（唯一实现，#386）：总览、主机页、项目页与「我的 Colab」抽屉/账号页共用
 const ephemeralRateText = h => h?.cu_rate != null ? `约 ${h.cu_rate} CU/hr` : "";
 const ephemeralRateHtml = (h, cls = "mut") => {

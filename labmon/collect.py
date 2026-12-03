@@ -27,6 +27,7 @@ from pathlib import Path
 from . import agent as AG
 from . import disk as DK
 from . import ephemeral as EP
+from . import fleetops as FO
 from . import lan as L
 from . import lease as LS
 from . import pool as PO
@@ -643,6 +644,14 @@ def _owner_can_see_pool(pid: str, pool_id: str, pool_map: dict[str, dict]) -> bo
     return PO.member(U.Ident(owner, role, frozenset(), "internal", ""), pool_id, pool_map=pool_map)
 
 
+def _owner_is_admin(pid: str) -> bool:
+    """项目主人是否为管理员（无主项目默认归管理员）。"""
+    owner = U.owner_of(pid)
+    if not owner:
+        return True
+    return ((U._read()["users"].get(owner) or {}).get("role") or "user") == "admin"
+
+
 def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, state: dict, hist: list, sd: Path, t: float, new_rows: list[dict] | None = None) -> dict:
     """各主机：探针结果到 snap["hosts"]（GPU、cgroup、挂载点、自定义检查），连不上的沿用上次存的 last_probe_*.json 并标过期，
     已归还的只留一张标注卡片；这一轮的采样追加到 hist；连通状态（link_step）与磁盘余量的告警。返回各主机的探针原始结果（车道按它读队列）。"""
@@ -651,6 +660,8 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
     w_hosts = {e["id"]: e for e in glob_snap.get("hosts", [])}
     lent = {e["id"]: e["borrow"] for e in glob_snap.get("hosts", []) if e.get("borrow")}   # 借来的主机：没有就用主机清单里记的
     busy = {e["id"]: e["busy"] for e in glob_snap.get("hosts", []) if e.get("busy")}       # 各卡的吃满程度（工作台那一轮 overview.gpu_busy 算好的，#51）
+    busy_ops = FO.busy_ops()
+    owner_admin = _owner_is_admin(cfg["id"])
     try:
         pm = pools()
     except ConfigError:
@@ -746,10 +757,15 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 rhd["out_of_scope"] = True
             snap["hosts"].append(rhd)
             continue
-        # 掉线判定与工作台同一处（link_step：连续至少 2 次、持续 DOWN_S 秒连不上才算）；掉线的原因就是探针的错误
-        if link_step(hs, None if lan_off and h["ssh"] and not is_agent(h) else p is not None, t) == "down":
-            hs["down"] = err
+        bop = busy_ops.get(h["id"])
+        # 掉线判定与工作台同一处（link_step：连续至少 2 次、持续 DOWN_S 秒连不上才算）；在途平台操作期间连不上是预期的，暂停计数且保留既有健康历史（#562）
+        if not (p is None and bop):
+            if link_step(hs, None if lan_off and h["ssh"] and not is_agent(h) else p is not None, t) == "down":
+                hs["down"] = err
         hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "borrow": lent.get(h["id"]) or h.get("borrow")}
+        if bop:
+            ov = FO.op_view(bop["kind"], admin=owner_admin)
+            hd["op_kind"], hd["op_label"] = ov["kind"], ov["label"]
         if h.get("out_of_scope"):
             hd["out_of_scope"] = True
         le = (w_hosts.get(h["id"]) or {}).get("lease_end")
@@ -765,7 +781,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         else:
             save_json(last_path, p)
         raw_by_host[h["id"]] = p
-        if hs.get("down"):
+        if hs.get("down") and not bop:
             alerts.append(alert(f"ssh_fail:{h['id']}", "user", f"{h['label']}：探针连续失败 {hs['fails']} 次（{fmt_time(hs['since'], date=False)} 起：{err}）"))
         rec = {"t": t, "host": h["id"], "ok": hd["ok"]}
         if p:

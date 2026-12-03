@@ -943,4 +943,27 @@ module.exports = function register(ctx) {
     ok(cpuCalls2.includes("api/overview/occ.json?days=7"), "预设 7 天打开纯 CPU 主机页应立即自动拉取 occ.json?days=7");
     has(el(CC2, "tlbox").innerHTML, "cpu_old_4d", "预设 7 天首帧拉回后应直接画出 CPU 任务条");
   });
+  t("overview", "主机在途平台操作期间连不上不报掉线告警，工作台卡片与抽屉展示温和操作徽标（#562）", () => {
+    const S = clone(OV);
+    S.hosts[0].error = "ssh: connect timeout";
+    S.hosts[0].worker_up = false;
+    S.hosts[0].status = null;
+    S.hosts[0].op_kind = "renew";
+    S.hosts[0].op_label = "续租中";
+    S.hosts[0].health = {state: "renew", fails: 0, since: null, why: "正在续租"};
+    const C = ovCtx(S, RR);
+    const home = page(C, "#/");
+    clean(home, "#562 工作台首页续租中");
+    has(home, '<span class="badge b-warn"', "续租中应显示温和琥珀徽标");
+    has(home, ">续租中</span>", "续租中徽标文案");
+    has(home, "续租中，完成后自动恢复", "卡片正文应显示温和恢复提示");
+    ok(!home.includes("连不上（ssh: connect timeout）"), "在途操作期间不应产生连不上告警");
+    ok(!home.includes('<span class="badge b-bad">连不上</span>'), "在途操作期间不应显示红色连不上徽标");
+    const als = run(C, "alertsOf(D.hosts[0])");
+    ok(!als.some(a => a.msg.includes("连不上") || a.msg.includes("掉线")), "alertsOf 不应包含连不上/掉线告警：" + JSON.stringify(als));
+    ok(run(C, "hostDot(D.hosts[0])") === "var(--warn)", "在途操作期间圆点应为温和琥珀色");
+    const hp = page(C, "#/host/" + S.hosts[0].id);
+    clean(hp, "#562 主机页续租中");
+    has(hp, "续租中，平台操作期间暂时连不上，完成后自动恢复。");
+  });
 };

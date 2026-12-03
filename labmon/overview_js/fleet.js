@@ -606,7 +606,8 @@ function hostNowSec(h) {
         `<span style="${low ? "color:var(--bad);font-weight:600" : ""}">剩 ${Math.round(sx.dk.free)} / ${Math.round(sx.dk.total)} GiB</span>`, sx.dk.eta_days != null ? `约 ${sx.dk.eta_days} 天满` : "");
     }
   }
-  const emptyMsg = h.error ? esc(h.error) : h.lan_off ? "不在内网，暂停采集。" : hasInfo ? "无 GPU（仅 CPU），暂无更多资源采样。" : "暂无采样。";
+  const opL = hostOpLabel(h);
+  const emptyMsg = h.error && opL ? `${esc(opL)}，操作完成后自动恢复。` : h.error ? esc(h.error) : h.lan_off ? "不在内网，暂停采集。" : hasInfo ? "无 GPU（仅 CPU），暂无更多资源采样。" : "暂无采样。";
   return dSec("现在", r ? `<div class="rs">${r}</div>` : `<div class="empty">${emptyMsg}</div>`);
 }
 
@@ -695,7 +696,9 @@ function hostDrawer(id) {
     }
     feedback += standaloneFeedback(h);
   } else {
-    const errTxt = h.error ? ` <span class="sm" style="color:var(--bad)">· ${esc(h.error)}</span>`
+    const opL = hostOpLabel(h);
+    const errTxt = h.error && opL ? ` <span class="sm mut">· 平台操作期间暂不可达，完成后自动恢复</span>`
+      : h.error ? ` <span class="sm" style="color:var(--bad)">· ${esc(h.error)}</span>`
       : h.lan_off ? ` <span class="sm mut">· 不在内网，暂停采集</span>` : "";
     kv.push(["运行状态", `${workerBadge(h)}${h.worker_up ? ` <span class="sm mut">· 运行 ${run.length} · 等待 ${wait.length}</span>` : ""}${errTxt}`]);
     if (h.pool_id) {

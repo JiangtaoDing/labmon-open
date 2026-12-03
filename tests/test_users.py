@@ -1971,6 +1971,71 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual(va["colors"].get("p-old5d"), "#444")
         self.assertEqual(va["proj_meta"].get("p-old5d"), {"title": "五天前池项目", "person": "ALICE"})
 
+    def test_view_host_op_projection_and_dual_order_isolation(self):
+        """真实上游 overview._host_entry() + overview.health() 构造在途操作主机：普通用户仅见可见算力池主机通用状态，双序调用零串缓存零污染（#562）。"""
+        from labmon import overview as O
+        from fixtures import fake_op
+
+        hosts_toml = """
+[pools.shared]
+label = "共有池"
+hosts = ["pool-a"]
+members = ["alice"]
+
+[[hosts]]
+id = "pool-a"
+label = "池节点 A"
+ssh = "pool-a"
+worker_home = "/data/w"
+
+[[hosts]]
+id = "other-b"
+label = "其他节点 B"
+ssh = "other-b"
+worker_home = "/data/w"
+"""
+        (Path(self.tmp.name) / "hosts.toml").write_text(hosts_toml)
+        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+        with mock.patch("labmon.users._read", return_value={"users": {
+            "boss": {"role": "admin"},
+            "alice": {"role": "user"},
+        }}):
+            from labmon import config as CF
+            hcfg = {h["id"]: h for h in CF.active_hosts()}
+            raw = {"pool-a": (None, "ssh 超时"), "other-b": (None, "ssh 超时")}
+            sd = Path(self.tmp.name) / "state" / "overview"
+            sd.mkdir(parents=True, exist_ok=True)
+            entries = [O._host_entry(hcfg[k], raw[k][0], raw[k][1], False, None, sd, T0) for k in ("pool-a", "other-b")]
+            with fake_op(["pool-a", "other-b"], kind="swap"):
+                O.health(entries, hcfg, T0, fleet_ids=set())
+            snap = {
+                "generated": T0, "hosts": entries, "projects": [], "archived": [],
+                "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "sched": None,
+                "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [],
+                "lan": {"ok": True}, "server": {"role": "primary"},
+            }
+            # 序 1：先管理员后普通用户
+            va1 = U.view(boss, snap)
+            vu1 = U.view(alice, snap)
+            # 序 2：先普通用户后管理员
+            vu2 = U.view(alice, snap)
+            va2 = U.view(boss, snap)
+
+        for va in (va1, va2):
+            by_a = {h["id"]: h for h in va["hosts"]}
+            self.assertEqual(set(by_a), {"pool-a", "other-b"})
+            self.assertEqual((by_a["pool-a"]["op_kind"], by_a["pool-a"]["op_label"]), ("swap", "换人中"))
+            self.assertEqual(by_a["pool-a"]["health"]["why"], "正在换人")
+        for vu in (vu1, vu2):
+            by_u = {h["id"]: h for h in vu["hosts"]}
+            self.assertEqual(set(by_u), {"pool-a"})  # 不可见的 other-b 不得泄露
+            self.assertEqual((by_u["pool-a"]["op_kind"], by_u["pool-a"]["op_label"]), ("maint", "维护中"))
+            self.assertEqual(by_u["pool-a"]["health"]["why"], "维护中")
+        # 共享 snap 原对象未被原地修改
+        self.assertEqual((snap["hosts"][0]["op_kind"], snap["hosts"][0]["op_label"]), ("swap", "换人中"))
+        self.assertEqual(snap["hosts"][0]["health"]["why"], "正在换人")
+
 
 if __name__ == "__main__":
     unittest.main()

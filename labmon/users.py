@@ -1826,6 +1826,17 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     if not admin and not nh.get("standalone") and isinstance(nh.get("lw"), dict) and isinstance(nh["lw"].get("scan"), dict):
         sc = nh["lw"]["scan"]
         nh["lw"] = {**nh["lw"], "scan": {k: ([] if k == "top" else v) for k, v in sc.items() if k != "more"}}
+    if not admin:
+        has_op = bool(nh.get("op_kind") or nh.get("op_label"))
+        hl = nh.get("health")
+        is_renew_hl = isinstance(hl, dict) and hl.get("state") == "renew"
+        if has_op or is_renew_hl:
+            from .fleetops import op_view
+            ov = op_view(str(nh.get("op_kind") or ""), admin=False)
+            if has_op:
+                nh["op_kind"], nh["op_label"] = ov["kind"], ov["label"]
+            if is_renew_hl:
+                nh["health"] = {**hl, "why": ov["label"]}
 
     if not isinstance(st, dict):
         return nh

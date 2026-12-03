@@ -669,7 +669,8 @@ function hostPage(id) {
   const st = h.status;
   let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostStrip(h) + (h.ephemeral ? "" : renewCard(h));
   const evTab = {id: "events", name: "事件", note: recNote({host: h.id}, 40), body: () => recSlice({host: h.id}, 40)};
-  if (!st) return s + `<div class="card empty">${esc(h.error || h.status_error || "这台主机上还没有 worker 状态。")}</div>` + recCard("host", [evTab]);
+  const opL = hostOpLabel(h);
+  if (!st) return s + `<div class="card empty">${esc(h.error && opL ? `${opL}，平台操作期间暂时连不上，完成后自动恢复。` : h.error || h.status_error || "这台主机上还没有 worker 状态。")}</div>` + recCard("host", [evTab]);
   s += (h.ephemeral ? "" : adoptCard(h)) + resCard(h);
   s += tasksCard([h], jobsOf(h).map(j => ({...j, h})), (st.waiting || []).map(w => ({...w, h})), false);
   const done = (h.done || []).slice(-15).reverse(), ho = st.overrides || [], qs = st.queues || [], tags = Object.entries(st.limits?.tags || {});

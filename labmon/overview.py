@@ -1257,7 +1257,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
     sd.mkdir(parents=True, exist_ok=True)
     st = load_json(sd / "health.json", {})
     out, evs = [], []
-    busy = FO.busy()
+    busy = FO.busy_ops()
     if fleet_ids is None:
         try:
             fcfg = F.conf()
@@ -1268,8 +1268,11 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         fids = {str(x) for x in fleet_ids}
     for e in hosts:
         c, hs = cfg.get(e["id"], {}), st.setdefault(e["id"], {"fails": 0, "down": None, "warned": []})
-        if e.get("error") and e["id"] in busy:                       # 正在续租（或换人、关机）：连不上是预期的，不算掉线
-            e["health"] = {"state": "renew", "fails": 0, "since": None, "why": f"正在{FO.OP_NAMES[busy[e['id']]]}"}
+        bop = busy.get(e["id"])
+        if bop:
+            e["op_kind"], e["op_label"] = bop["kind"], bop["label"]
+        if e.get("error") and bop:                       # 正在续租（或换人、关机）：连不上是预期的，不算掉线
+            e["health"] = {"state": "renew", "fails": 0, "since": None, "why": f"正在{FO.OP_NAMES.get(bop['kind'], bop['kind'])}"}
             continue
         started = ((e.get("status") or {}).get("info") or {}).get("started")
         label = e["label"]

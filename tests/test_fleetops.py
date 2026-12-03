@@ -2014,6 +2014,142 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("gateway 502", r_net["error"])
         self.assertIs(FO.SESS["cli"], nf)
 
+    def test_busy_ops_and_op_view(self):
+        """busy_ops() 为在途平台操作唯一实现，busy() 由其派生；op_view() 区分管理员全量文案与普通用户脱敏文案（#562）。"""
+        self.assertEqual(FO.op_view("renew", admin=True), {"kind": "renew", "label": "续租中"})
+        self.assertEqual(FO.op_view("swap", admin=True), {"kind": "swap", "label": "换人中"})
+        self.assertEqual(FO.op_view("recover", admin=True), {"kind": "recover", "label": "自动拉起中"})
+        self.assertEqual(FO.op_view("renew", admin=False), {"kind": "renew", "label": "续租中"})
+        for k in ("swap", "off", "move", "open", "borrow", "ka", "recover", "sync"):
+            self.assertEqual(FO.op_view(k, admin=False), {"kind": "maint", "label": "维护中"})
+        with fake_op(["a", "b"], kind="swap"):
+            self.assertEqual(FO.busy_ops(), {
+                "a": {"kind": "swap", "label": "换人中"},
+                "b": {"kind": "swap", "label": "换人中"},
+            })
+            self.assertEqual(FO.busy(), {"a": "swap", "b": "swap"})
+            e = {"id": "a", "label": "A", "error": "ssh 超时", "status": None}
+            O.health([e], {"a": {}}, 10 ** 9)
+            self.assertEqual((e["op_kind"], e["op_label"]), ("swap", "换人中"))
+            self.assertEqual((e["health"]["state"], e["health"]["why"]), ("renew", "正在换人"))
+        self.assertEqual(FO.busy_ops(), {})
+        self.assertEqual(FO.busy(), {})
+
+    def test_submit_job_fast_fail_on_failed_count_and_status(self):
+        """submit_job 复用既有 cli.jobs(name) 轮询快速识别新作业失败终态（零额外请求、不超时、不重试），活跃态绝不误判（#562）。"""
+        class StubCli:
+            def __init__(self, responses):
+                self._res = list(responses)
+                self.job_calls = 0
+                self.submits = 0
+
+            def jobs(self, name=""):
+                self.job_calls += 1
+                return self._res.pop(0) if len(self._res) > 1 else self._res[0]
+
+            def submit(self, c):
+                self.submits += 1
+
+        r = FO._Run(0)
+        # 1) failedCount >= 1 + errorMsg：第 1 次轮询即抛 PlatformError，总 jobs() 调用仅 2 次（提交前 1 次 + 轮询 1 次）
+        cli1 = StubCli([
+            [{"id": "old-1", "taskName": "j1", "poolName": "p1", "runningCount": 0}],
+            [
+                {"id": "old-1", "taskName": "j1", "poolName": "p1", "runningCount": 0},
+                {"id": "new-1", "taskName": "j1", "poolName": "p1", "runningCount": 0, "failedCount": 1,
+                 "status": "FAILED", "errorMsg": "节点显卡初始化失败"},
+            ],
+        ])
+        with self.assertRaises(P.PlatformError) as cm1:
+            FO.submit_job(r, cli1, "a", {"taskName": "j1"}, "j1", "p1", wait_s=900, poll=0.01)
+        self.assertIn("FAILED", str(cm1.exception))
+        self.assertIn("节点显卡初始化失败", str(cm1.exception))
+        self.assertEqual(cli1.submits, 1)
+        self.assertEqual(cli1.job_calls, 2)
+
+        # 2) taskStatus 为中文失败态 + failReason（failedCount 为 0）：同样立刻中止
+        cli2 = StubCli([
+            [],
+            [{"id": "new-2", "taskName": "j2", "poolName": "p1", "runningCount": 0, "failedCount": 0,
+              "taskStatus": "运行失败", "failReason": "镜像拉取超时"}],
+        ])
+        with self.assertRaises(P.PlatformError) as cm2:
+            FO.submit_job(r, cli2, "a", {"taskName": "j2"}, "j2", "p1", wait_s=900, poll=0.01)
+        self.assertIn("运行失败", str(cm2.exception))
+        self.assertIn("镜像拉取超时", str(cm2.exception))
+        self.assertEqual(cli2.job_calls, 2)
+
+        # 3) 排队/启动中（_job_active 为真）绝不误判失败，下一轮变为运行中后正常返回
+        cli3 = StubCli([
+            [],
+            [{"id": "new-3", "taskName": "j3", "poolName": "p1", "runningCount": 0, "pendingCount": 1, "status": "排队中"}],
+            [{"id": "new-3", "taskName": "j3", "poolName": "p1", "runningCount": 1, "status": "运行中"}],
+        ])
+        got = FO.submit_job(r, cli3, "a", {"taskName": "j3"}, "j3", "p1", wait_s=900, poll=0.01)
+        self.assertEqual(got["id"], "new-3")
+        self.assertEqual(cli3.job_calls, 3)
+
+    def test_collect_suppresses_ssh_fail_and_preserves_health_during_op(self):
+        """collect.build 在平台操作期间暂停 link_step、不发 ssh_fail、保留既有健康历史，并按归属人角色脱敏 op_label（#562）。"""
+        from unittest import mock
+        from labmon import collect as COL
+        from labmon import users as U
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            cfg_proj = {
+                "id": "p-op-test", "title": "Op Test", "interval": 60, "refresh": 60, "history_hours": 24,
+                "hosts": [{"id": "a", "label": "节点 A", "ssh": "a", "returned": False,
+                           "mounts": [], "checks": [], "gpus": 1}],
+                "queues": [], "groups": [], "markers": [],
+                "alerts": {"stale_min": 5, "log_silent_min": 60, "gpu_idle_util": 5, "gpu_idle_min": 30},
+            }
+            lan_ok = {"ok": True, "since": None}
+            glob_active = {"hosts": [{"id": "a", "worker_up": True,
+                                      "status": {"running": [{"project": "p-op-test", "name": "j1"}]}}]}
+            t0 = 1_700_000_000.0
+
+            # 1) 续租期间连续探针失败跨过 DOWN_S：不产生 ssh_fail、不累加 fails、透传 op_kind/op_label
+            with fake_op(["a"], kind="renew"):
+                with mock.patch("labmon.collect.time.time", return_value=t0):
+                    s1 = COL.build(cfg_proj, {"a": (None, "ssh 超时")}, out_dir, lan_ok, glob_active)
+                with mock.patch("labmon.collect.time.time", return_value=t0 + 400):
+                    s2 = COL.build(cfg_proj, {"a": (None, "ssh 超时")}, out_dir, lan_ok, glob_active)
+            self.assertFalse(any(a["key"] == "ssh_fail:a" for a in s1["alerts"]))
+            self.assertFalse(any(a["key"] == "ssh_fail:a" for a in s2["alerts"]))
+            self.assertEqual((s2["hosts"][0]["op_kind"], s2["hosts"][0]["op_label"]), ("renew", "续租中"))
+            st = json.loads((out_dir / ".labmon" / "state.json").read_text())
+            self.assertEqual(st["hosts"]["a"].get("fails", 0), 0)
+            self.assertIsNone(st["hosts"]["a"].get("down"))
+
+            # 2) 无操作时连续掉线产生 ssh_fail；随后进入自动拉起（recover）时抑制 ssh_fail 且保留既有 down/since 历史
+            with mock.patch("labmon.collect.time.time", return_value=t0 + 500):
+                COL.build(cfg_proj, {"a": (None, "ssh 断开")}, out_dir, lan_ok, glob_active)
+            with mock.patch("labmon.collect.time.time", return_value=t0 + 800):
+                s_down = COL.build(cfg_proj, {"a": (None, "ssh 断开")}, out_dir, lan_ok, glob_active)
+            self.assertTrue(any(a["key"] == "ssh_fail:a" for a in s_down["alerts"]))
+            prev_st = json.loads((out_dir / ".labmon" / "state.json").read_text())["hosts"]["a"]
+            self.assertEqual(prev_st["down"], "ssh 断开")
+            self.assertEqual(prev_st["since"], t0 + 500)
+
+            with fake_op(["a"], kind="recover"):
+                with mock.patch("labmon.collect.time.time", return_value=t0 + 900):
+                    s_rec = COL.build(cfg_proj, {"a": (None, "ssh 断开")}, out_dir, lan_ok, glob_active)
+            self.assertFalse(any(a["key"] == "ssh_fail:a" for a in s_rec["alerts"]))
+            self.assertEqual((s_rec["hosts"][0]["op_kind"], s_rec["hosts"][0]["op_label"]), ("recover", "自动拉起中"))
+            kept_st = json.loads((out_dir / ".labmon" / "state.json").read_text())["hosts"]["a"]
+            self.assertEqual(kept_st["down"], "ssh 断开")
+            self.assertEqual(kept_st["since"], t0 + 500)
+
+            # 3) 普通用户项目在换人（swap）操作期间：项目快照主机仅看到脱敏后的 maint / 维护中
+            with mock.patch.object(U, "owner_of", return_value="alice"), \
+                 mock.patch.object(U, "_read", return_value={"users": {"alice": {"role": "user"}}}):
+                with fake_op(["a"], kind="swap"):
+                    with mock.patch("labmon.collect.time.time", return_value=t0 + 950):
+                        s_usr = COL.build(cfg_proj, {"a": (None, "ssh 断开")}, out_dir, lan_ok, glob_active)
+            self.assertEqual((s_usr["hosts"][0]["op_kind"], s_usr["hosts"][0]["op_label"]), ("maint", "维护中"))
+            self.assertFalse(any(a["key"] == "ssh_fail:a" for a in s_usr["alerts"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -64,6 +64,10 @@ RECOVER_DOWN_TOL_S = 60          # 同一次掉线事件 down_since 的判定容
 RECOVER_ERR_COOL_S = 300         # 核对平台遇临时网络/5xx 错误时的短冷却（秒），避免每分钟刷故障平台
 _ACTIVE_STATUS = frozenset({"running", "pending", "queued", "queueing", "waiting", "starting", "creating", "scheduling",
                             "运行中", "排队中", "启动中", "调度中", "创建中"})
+_FAILED_STATUS = frozenset({"failed", "fail", "error", "errored", "exception", "abnormal", "crashed", "aborted",
+                            "terminated", "rejected", "killed",
+                            "失败", "异常", "错误", "已失败", "运行失败", "启动失败", "创建失败", "调度失败", "已终止"})
+_FAIL_DETAIL_KEYS = ("errorMsg", "failReason", "errMsg", "reason", "remark", "message", "msg", "statusMsg")
 SESS: dict = {"cli": None, "at": None, "user": None, "pending": None, "captcha_at": 0.0, "tried": False}   # pending：(tok, 取了验证码的会话)；读写都在 LOCK 里
 SYNC_STEPS = ["登录", "读作业列表", "核对各台", "补克隆配置", "读资源池与镜像", "汇总"]
 RENEW_EACH = ["停止旧作业", "提交新作业、等运行", "等 ssh、开保活"]
@@ -114,11 +118,31 @@ def op() -> dict:
     return st
 
 
-def busy() -> dict[str, str]:
-    """正在做平台操作的服务器（含自用主机）：{id: 操作}，没在做就空（op() 已把线程没了的标成停下）。
-    探测与保活守护（跳过它）、借用（不借）、掉线判定（连不上是预期的）、自动预备续租（不预备）都问这一个。"""
+def op_view(kind: str, *, admin: bool = True) -> dict[str, str]:
+    """在途平台操作状态的唯一展示/脱敏口径（#562）：
+    - 管理员保留完整操作类型与文案（如 renew → 续租中、swap → 换人中、off → 关机中、recover → 自动拉起中）；
+    - 普通用户仅保留通用状态（renew → 续租中，其余平台操作统一脱敏为 maint / 维护中），不泄露他人隐私或管理调度细节。"""
+    k = str(kind or "").strip()
+    if admin:
+        return {"kind": k, "label": f"{OP_NAMES.get(k, k)}中" if k else "平台操作中"}
+    if k == "renew":
+        return {"kind": "renew", "label": "续租中"}
+    return {"kind": "maint", "label": "维护中"}
+
+
+def busy_ops() -> dict[str, dict[str, str]]:
+    """正在做平台操作的服务器（含自用主机）：{id: {"kind": 操作, "label": "<操作名>中"}}，没在做就空（op() 已把线程没了的标成停下）。
+    探测与保活守护（跳过它）、借用（不借）、掉线判定（工作台与项目采集共用，连不上是预期的）、自动预备续租（不预备）都问这一个。"""
     o = op()
-    return {i: o["kind"] for i in o.get("ids") or []} if o.get("active") else {}
+    if not o.get("active"):
+        return {}
+    info = op_view(str(o.get("kind") or ""), admin=True)
+    return {str(i): dict(info) for i in o.get("ids") or [] if i}
+
+
+def busy() -> dict[str, str]:
+    """正在做平台操作的服务器（含自用主机）：{id: 操作}；基于 busy_ops() 唯一实现。"""
+    return {sid: info["kind"] for sid, info in busy_ops().items()}
 
 
 def _created(j: dict) -> str:
@@ -786,8 +810,34 @@ def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float
     _srv(key, stopped=True)
 
 
+def _job_failed(j: dict) -> str | None:
+    """平台上该作业是否已进入明确失败终态（用于 submit_job 快速识别失败避免空等超时，#562）。
+    若仍处于运行/排队/创建等活跃态（_job_active），绝不判失败；命中失败终态时返回附带平台状态与可用说明的错误文案。"""
+    if _job_active(j):
+        return None
+    try:
+        failed_n = int(j.get("failedCount") or 0)
+    except (TypeError, ValueError):
+        failed_n = 0
+    raw_st = str(j.get("status") or j.get("taskStatus") or "").strip()
+    st_low = raw_st.lower()
+    if failed_n < 1 and st_low not in _FAILED_STATUS:
+        return None
+    detail = ""
+    for k in _FAIL_DETAIL_KEYS:
+        v = j.get(k)
+        if isinstance(v, str) and v.strip():
+            detail = v.strip()[:200]
+            break
+    st_label = raw_st or ("失败" if failed_n >= 1 else "异常")
+    if detail:
+        return f"平台新作业进入失败终态（{st_label}）：{detail}"
+    return f"平台新作业进入失败终态（{st_label}），请到平台查看作业日志"
+
+
 def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, wait_s: float, poll: float) -> dict:
     """提交克隆配置 c、等新作业运行：先记下平台上同名作业的 id，提交后每 poll 秒查一次，新出现的同名、同池、运行中的就是它。
+    若新出现的同名同池作业已进入明确失败终态（_job_failed），立即抛 PlatformError 停止等待（复用既有 cli.jobs(name) 轮询，零额外请求、不重试）。
     续租与换人、开机共用。进度：submit_sent（已提交）→ up（已运行，带新作业 id）。
     平台明确没收的（Refused）把 submit_sent 清掉再抛：什么都没提交，再点一次会克隆重开。返回平台上新作业那一行。"""
     before = {x.get("id") for x in cli.jobs(name)}
@@ -797,8 +847,19 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
     except P.Refused:
         _srv(key, submit_sent=False)
         raise
-    new = _until(lambda: next((x for x in cli.jobs(name) if x.get("id") not in before and x.get("taskName") == name
-                               and x.get("poolName") == pool and _running(x)), None), "运行", wait_s, poll)
+
+    def _poll_new() -> dict | None:
+        cands = [x for x in cli.jobs(name) if x.get("id") not in before and x.get("taskName") == name and x.get("poolName") == pool]
+        for x in cands:
+            if _running(x):
+                return x
+        for x in cands:
+            why = _job_failed(x)
+            if why:
+                raise P.PlatformError(why)
+        return None
+
+    new = _until(_poll_new, "运行", wait_s, poll)
     _srv(key, up=True, job=new.get("id"))
     return new
 

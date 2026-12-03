@@ -1152,4 +1152,21 @@ module.exports = function register(ctx) {
     clean(hAdmin, "#549 管理员项目页");
     has(hAdmin, "按人看在组内服务器的「共享盘」");
   });
+  t("project", "项目页主机在途平台操作期间连不上展示温和操作徽标，不标红报错（#562）", () => {
+    const M = JSON.parse(JSON.stringify(PJ));
+    const h0 = M.hosts.find(x => !x.pool && !x.ephemeral && !x.returned);
+    h0.ok = false;
+    h0.stale = true;
+    h0.last_ok = NOW - 120;
+    h0.error = "ssh timeout";
+    h0.op_kind = "maint";
+    h0.op_label = "维护中";
+    const Q = pjCtx(M, EVN);
+    run(Q, 'SS.set("resOpen", true); render();');
+    const h = app(Q);
+    clean(h, "#562 项目页维护中");
+    has(h, '<span class="badge b-warn"', "项目页顶栏与资源卡应显示温和琥珀徽标");
+    has(h, ">维护中</span>", "普通用户项目页应显示脱敏后的维护中");
+    ok(!h.includes('style="color:var(--bad)">（显示 '), "操作中旧数据提示不应标红");
+  });
 };
