@@ -1673,6 +1673,8 @@ async function schedWeightFlush(pid, seq) {
       }
       render(false);
     }
+  } finally {
+    if (typeof uiReloadSchedule === "function" && UI_PENDING) uiReloadSchedule();
   }
 }
 function schedWCancel() {

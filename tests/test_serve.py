@@ -6108,3 +6108,126 @@ class ServeMemCache530Test(unittest.TestCase):
                 with ST._ROWS_CACHE_LOCK:
                     self.assertNotIn(str(DK._f("scans.jsonl")), ST._ROWS_CACHE)
                     self.assertNotIn(str(DK._f("hours.jsonl")), ST._ROWS_CACHE)
+
+
+class UiVersionHeader559Test(unittest.TestCase):
+    """#559：前端版本指纹（12 位短哈希）、已登录响应头 X-Labmon-UI-Version（含 304）与首屏 meta 基准。"""
+
+    def _req(self, base: str, path: str, *, method: str = "GET", tok: str | None = None,
+             cookie: str | None = None, headers: dict | None = None):
+        hd = dict(headers or {})
+        if tok:
+            hd["Authorization"] = "Bearer " + tok
+        if cookie:
+            hd["Cookie"] = f"{U.COOKIE}={cookie}"
+        req = urllib.request.Request(base + path, method=method, headers=hd)
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            with opener.open(req, timeout=10) as r:
+                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+    def test_ui_version_hash_stability_and_sensitivity(self):
+        v1 = C.ui_version()
+        self.assertRegex(v1, r"^[0-9a-f]{12}$")
+        self.assertEqual(v1, C.ui_version())
+        # 仅覆盖前端静态资源与页面模板，不含 .py 后端文件
+        srcs = C._asset_sources()
+        self.assertTrue(all(p.suffix in (".html", ".js", ".css") for p in srcs))
+        self.assertIn(C.HERE / "common.js", srcs)
+        self.assertIn(C.HERE / "overview.html", srcs)
+        self.assertIn(C.HERE / "page.html", srcs)
+        # 任意前端源文件变化时指纹改变
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "a.js"
+            f2 = Path(td) / "b.html"
+            f1.write_text("console.log(1);", encoding="utf-8")
+            f2.write_text("<p>v1</p>", encoding="utf-8")
+            h1 = C._compute_ui_version([f1, f2])
+            h2 = C._compute_ui_version([f1, f2])
+            self.assertEqual(h1, h2)
+            self.assertRegex(h1, r"^[0-9a-f]{12}$")
+            f1.write_text("console.log(2);", encoding="utf-8")
+            h3 = C._compute_ui_version([f1, f2])
+            self.assertNotEqual(h1, h3)
+
+    def test_ui_version_header_on_authed_200_304_and_omitted_when_unauthed(self):
+        from labmon import fleetboot as FB
+        from labmon.config import UI_VERSION_HEADER
+        hdr_key = UI_VERSION_HEADER.lower()
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
+            "LABMON_STATE": td + "/state",
+            "LABMON_HOSTS": str(ROOT / "tests" / "_no_user_hosts.toml"),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        }):
+            d = Path(td)
+            pid = register(write_config(d, d / "proj", d / "out"))
+            FB.set_person("OWNER", create=True, roster_only=True)
+            U.add("boss", "admin", "test", person="OWNER")
+            sid, _ = U.setup("boss", U.reset("boss", "test"), "boss-secret-pw", "lan")
+            tok, _ = U.token_add("boss", "t", ["read", "project", "admin"])
+            proj = Project(pid, interval=3600)
+            snap_ov = {
+                "generated": 1700000000, "hosts": [], "notices": [], "colors": {},
+                "projects": [{"id": pid, "title": "测试项目", "alerts": 0, "lanes": []}],
+            }
+            snap_pj = {
+                "id": pid, "title": "测试项目", "generated": 1700000000,
+                "hosts": [{"id": "h1"}], "lanes": [], "jobs": [], "groups": [], "alerts": [],
+            }
+            save_json(state_dir() / "snapshot.json", snap_ov)
+            save_json(proj.out / "snapshot.json", snap_pj)
+
+            srv = Server(("127.0.0.1", 0), [proj])
+            expected = C.ui_version()
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                # 1. 未登录请求（/login、/healthz、未授权 /、/overview.json）一律不带 X-Labmon-UI-Version
+                for path in ("/login", "/healthz", "/", "/overview.json", f"/p/{pid}/"):
+                    _, hd, _ = self._req(base, path)
+                    self.assertNotIn(hdr_key, hd, f"未登录不应暴露 {UI_VERSION_HEADER}: {path}")
+
+                # 2. 已登录页面 / 与 /p/<id>/：private, no-cache + X-Labmon-UI-Version + <meta name="labmon-ui-version">，且 304 同样带头
+                for path in ("/", f"/p/{pid}/"):
+                    st, hd, bd = self._req(base, path, cookie=sid)
+                    self.assertEqual(st, 200, path)
+                    self.assertEqual(hd.get("cache-control"), "private, no-cache", path)
+                    self.assertEqual(hd.get(hdr_key), expected, path)
+                    html = bd.decode("utf-8")
+                    self.assertIn(f'<meta name="labmon-ui-version" content="{expected}">', html, path)
+                    st304, hd304, b304 = self._req(base, path, cookie=sid, headers={"If-None-Match": hd["etag"]})
+                    self.assertEqual(st304, 304, path)
+                    self.assertEqual(b304, b"")
+                    self.assertEqual(hd304.get(hdr_key), expected, f"304 响应必须带 {UI_VERSION_HEADER}: {path}")
+
+                # 3. 已登录 JSON 轮询接口与轻量 HEAD /api/me：200 与 304 均带 X-Labmon-UI-Version
+                for path in ("/overview.json", f"/p/{pid}/snapshot.json"):
+                    st, hd, _ = self._req(base, path, tok=tok)
+                    self.assertEqual(st, 200, path)
+                    self.assertEqual(hd.get(hdr_key), expected, path)
+                    st304, hd304, _ = self._req(base, path, tok=tok, headers={"If-None-Match": hd["etag"]})
+                    self.assertEqual(st304, 304, path)
+                    self.assertEqual(hd304.get(hdr_key), expected, path)
+
+                st_h, hd_h, b_h = self._req(base, "/api/me", method="HEAD", cookie=sid)
+                self.assertEqual(st_h, 200)
+                self.assertEqual(b_h, b"")
+                self.assertEqual(hd_h.get(hdr_key), expected)
+
+                # 4. 模拟部署 pull → restart 窗口内前端资源包刷新：响应头直接跟随 C.ui_version()（与 HTML meta 同源），即使 304 也带新指纹
+                with mock.patch.object(C, "ui_version", return_value="abcdef123456"):
+                    _, hd_ov, _ = self._req(base, "/overview.json", tok=tok)
+                    st304, hd304, _ = self._req(base, "/overview.json", tok=tok, headers={"If-None-Match": hd_ov["etag"]})
+                    self.assertEqual(st304, 304)
+                    self.assertEqual(hd304.get(hdr_key), "abcdef123456")
+            finally:
+                srv.shutdown()
+                srv.server_close()

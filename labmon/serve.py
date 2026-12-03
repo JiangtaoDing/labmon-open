@@ -132,7 +132,7 @@ from . import workerctl as W
 from .worker import queue_stop_path
 from . import api as A
 from . import client as CL
-from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, server as server_conf
+from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
@@ -849,6 +849,7 @@ class Server(ThreadingHTTPServer):
         self.interval = interval             # serve --interval（加上的项目同样按它）
         self.lock = threading.Lock()
         self.shutdown_ev = threading.Event() # 停机/重启信号：置位后立即唤醒在途长轮询并关闭 Keep-Alive（#526）
+        C.ui_version()                       # 预热前端资源与版本指纹缓存（与 HTML meta 共用 collect._asset_bundle，#559）
 
     def begin_shutdown(self) -> None:
         """标记服务开始停机，立即唤醒所有在途长轮询（/api/wait、/api/agent/poll，#526）。"""
@@ -1056,14 +1057,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "SAMEORIGIN")         # 工作台把项目页嵌在 iframe 里；别的网站不能嵌（点击劫持）
-        if getattr(self, "_authed", False) and self.headers.get(CLIENT_HEADER):
-            running = DP.RUNNING.get("commit")
-            if running:
-                if COMMIT_HEADER.lower() not in existing:
-                    extra_out[COMMIT_HEADER] = running
-                if SKILL_CHANGED_HEADER.lower() not in existing:
-                    if changed := DI.encode_skill_header(self._client_skill_changes(running)):
-                        extra_out[SKILL_CHANGED_HEADER] = changed
+        if getattr(self, "_authed", False):
+            ui_ver = C.ui_version()
+            if ui_ver and UI_VERSION_HEADER.lower() not in existing:
+                extra_out[UI_VERSION_HEADER] = ui_ver
+            if self.headers.get(CLIENT_HEADER):
+                running = DP.RUNNING.get("commit")
+                if running:
+                    if COMMIT_HEADER.lower() not in existing:
+                        extra_out[COMMIT_HEADER] = running
+                    if SKILL_CHANGED_HEADER.lower() not in existing:
+                        if changed := DI.encode_skill_header(self._client_skill_changes(running)):
+                            extra_out[SKILL_CHANGED_HEADER] = changed
         for k, v in extra_out.items():
             self.send_header(k, v)
         for c in self.cookies:

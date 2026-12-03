@@ -1989,7 +1989,7 @@ _STYLE_RE = re.compile(r"<style>([\s\S]*?)</style>")
 _SCRIPT_RE = re.compile(r"<script>([\s\S]*?)</script>")
 _ASSET_PREFIX_SLOT = "__LABMON_ASSET_PREFIX__"
 _ASSET_LOCK = threading.Lock()
-_ASSET_CACHE: tuple[tuple, dict[str, tuple[bytes, bytes, str]], dict[str, str]] | None = None
+_ASSET_CACHE: tuple[tuple, dict[str, tuple[bytes, bytes, str]], dict[str, str], str] | None = None
 _INLINE_CACHE: dict[str, tuple[tuple, str]] = {}
 
 
@@ -2018,12 +2018,29 @@ def _data_init_scripts(head_js: str) -> str:
     )
 
 
-def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[str, str]]:
-    """把 overview.html / page.html / login.html 的静态 CSS 与 JS 拆成带内容哈希的内存白名单资源（#460、#519）。
-    返回 (assets, shells)：
+def _compute_ui_version(sources: list[Path] | None = None) -> str:
+    """按全部前端静态资源与页面模板内容计算 12 位短哈希（#559）：仅前端变更时改变，纯后端部署不变。"""
+    h = hashlib.sha256()
+    for p in sources if sources is not None else _asset_sources():
+        try:
+            rel = p.relative_to(HERE).as_posix()
+        except ValueError:
+            rel = p.name
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()[:12]
+
+
+def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[str, str], str]:
+    """把 overview.html / page.html / login.html 的静态 CSS 与 JS 拆成带内容哈希的内存白名单资源（#460、#519、#559）。
+    返回 (assets, shells, ui_ver)：
     - assets：{文件名: (原始字节, gzip 预压缩字节, Content-Type)}，供 serve.py 的 /assets/<name> 查表服务；
-    - shells：{模板名: 带 __LABMON_ASSET_PREFIX__ 占位的轻量 HTML 壳}，CSS 与 defer JS 置入 <head> 首包即并发拉取，不触碰数据内容。"""
+    - shells：{模板名: 带 __LABMON_ASSET_PREFIX__ 占位与 ui_version meta 的轻量 HTML 壳}，CSS 与 defer JS 置入 <head> 首包即并发拉取，不触碰数据内容；
+    - ui_ver：覆盖全部前端静态资源与模板内容的 12 位短哈希。"""
     assets: dict[str, tuple[bytes, bytes, str]] = {}
+    ui_ver = _compute_ui_version()
 
     def put(stem: str, ext: str, text: str, ctype: str) -> str:
         raw = text.encode("utf-8")
@@ -2036,6 +2053,7 @@ def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[st
 
     def make_shell(raw_html: str, css_name: str, js_name: str, head_js: str) -> str:
         head_tags = (
+            f'<meta name="labmon-ui-version" content="{ui_ver}">\n'
             f'<link rel="stylesheet" href="{_ASSET_PREFIX_SLOT}{css_name}">\n'
             f'<script src="{_ASSET_PREFIX_SLOT}{common_name}" defer></script>\n'
             f'<script src="{_ASSET_PREFIX_SLOT}{js_name}" defer></script>'
@@ -2070,7 +2088,7 @@ def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[st
 
     # 注：login.html 保持单文件内联（/assets/* 需要登录态，/login 为未登录入口且保持 no-store，#199、#519），经 _inline_template 走内存模板缓存
 
-    return assets, shells
+    return assets, shells, ui_ver
 
 
 def asset_sig() -> tuple:
@@ -2078,19 +2096,24 @@ def asset_sig() -> tuple:
     return tuple(file_sig(p) for p in _asset_sources())
 
 
-def _asset_bundle() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[str, str]]:
+def _asset_bundle() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[str, str], str]:
     global _ASSET_CACHE
     with _ASSET_LOCK:
         sig = asset_sig()
         if _ASSET_CACHE is None or _ASSET_CACHE[0] != sig:
-            assets, shells = _build_static_assets()
-            _ASSET_CACHE = (sig, assets, shells)
-        return _ASSET_CACHE[1], _ASSET_CACHE[2]
+            assets, shells, ui_ver = _build_static_assets()
+            _ASSET_CACHE = (sig, assets, shells, ui_ver)
+        return _ASSET_CACHE[1], _ASSET_CACHE[2], _ASSET_CACHE[3]
 
 
 def static_assets() -> dict[str, tuple[bytes, bytes, str]]:
     """返回 HTTP 静态资源内存白名单 {name: (raw, gz, content_type)}；按源文件 file_sig 自动缓存与刷新（#460、#519）。"""
     return _asset_bundle()[0]
+
+
+def ui_version() -> str:
+    """返回覆盖全部静态资源与页面模板内容的 12 位前端版本指纹（唯一实现，#559）。"""
+    return _asset_bundle()[2]
 
 
 def _inline_template(tpl: str) -> str:
@@ -2107,7 +2130,7 @@ def _inline_template(tpl: str) -> str:
 
 def _page_shell(tpl: str, asset_prefix: str | None) -> str:
     if asset_prefix is not None and tpl in ("overview.html", "page.html"):
-        _, shells = _asset_bundle()
+        _, shells, _ = _asset_bundle()
         shell = shells.get(tpl)
         if shell is not None:
             return shell.replace(_ASSET_PREFIX_SLOT, asset_prefix)

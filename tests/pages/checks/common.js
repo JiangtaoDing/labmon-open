@@ -577,4 +577,143 @@ module.exports = function register(ctx) {
     run(O, "render(false); render(false);");
     ok(reads === 0, "顶栏内容未变化时不应重复读 offsetHeight 触发强制回流：" + reads);
   });
+
+  ta("common", "#559 前端版本指纹自动刷新：空闲刷新、操作中提示并延后刷新、防死循环与 pageshow bfcache 核对", async () => {
+    const mkResp = (status, ver, body = {}) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {get: k => k.toLowerCase() === "x-labmon-ui-version" ? ver : null},
+      json: async () => body,
+    });
+
+    // 1. 页面空闲时，304 响应头版本变化立即触发 location.reload() 并写入 sessionStorage 防循环标记
+    let ver = "111111111111", reloads = 0;
+    const O = mkCtx(ovSrc, OV, {
+      hash: "#/", filename: "overview.js",
+      fetch: () => Promise.resolve(mkResp(304, ver)),
+    });
+    O.location.reload = () => { reloads++; };
+    await run(O, 'etagFetch("overview.json")');
+    ok(reloads === 0 && run(O, "UI_VER") === "111111111111", "首次响应建立版本基准，不误刷");
+    ver = "222222222222";
+    await run(O, 'etagFetch("overview.json")');
+    ok(reloads === 1, "页面空闲且 304 响应头版本变化应立即 location.reload()：" + reloads);
+    ok(run(O, "uiReloadStored()") === "222222222222", "自动刷新前应写入 sessionStorage 目标版本");
+
+    // 2. sessionStorage 防死循环：刷新回来仍是旧版且目标版本相同，不再自动 reload，显示手动提示条；点「立即刷新」强制刷新并清标记
+    let reloads2 = 0;
+    const O2 = mkCtx(ovSrc, OV, {
+      hash: "#/", filename: "overview.js",
+      fetch: () => Promise.resolve(mkResp(200, ver, OV)),
+    });
+    O2.location.reload = () => { reloads2++; };
+    run(O2, 'UI_VER = "111111111111"; uiReloadStore("222222222222");');
+    await run(O2, 'api("overview.json")');
+    ok(reloads2 === 0, "命中同目标防循环标记不得再次自动 reload");
+    const bar2 = run(O2, "UI_BAR");
+    ok(bar2 && !bar2.hidden && bar2.innerHTML.includes("立即刷新"), "熔断后应展示温和提示条与立即刷新按钮");
+    fire(O2, "click", {closest: s => s === "[data-ui-reload]" ? {} : null});
+    ok(reloads2 === 1 && run(O2, "uiReloadStored()") === null, "点击立即刷新应清防循环标记并执行 reload");
+
+    // 3. 用户正在操作（打开弹窗 / 抽屉 / 焦点在 INPUT/TEXTAREA/SELECT/contentEditable）时不打断，展示提示条；结束操作后自动刷新
+    let reloads3 = 0, timers = [];
+    const O3 = mkCtx(ovSrc, OV, {
+      hash: "#/", filename: "overview.js",
+      fetch: () => Promise.resolve(mkResp(304, "333333333333")),
+    });
+    O3.location.reload = () => { reloads3++; };
+    O3.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+    run(O3, 'UI_VER = "111111111111"; POP = {k: "test", id: "h1"};');
+    await run(O3, 'etagFetch("overview.json")');
+    ok(reloads3 === 0, "弹窗打开时不得打断刷新");
+    const bar3 = run(O3, "UI_BAR");
+    ok(bar3 && !bar3.hidden && bar3.innerHTML.includes("关闭弹窗或结束编辑后将自动刷新"), "操作中应显示顶部温和提示条");
+    // 关闭弹窗但焦点仍在 INPUT 上：仍不刷新
+    O3.document.activeElement = {tagName: "INPUT", isContentEditable: false, closest: () => null};
+    run(O3, "POP = null;");
+    ok(run(O3, "uiReloadBusy()") === true && run(O3, "uiReloadTry()") === false && reloads3 === 0, "焦点在 INPUT 上不得自动刷新");
+    // 同样覆盖 TEXTAREA、SELECT 与 contentEditable
+    for (const ae of [
+      {tagName: "TEXTAREA", isContentEditable: false, closest: () => null},
+      {tagName: "SELECT", isContentEditable: false, closest: () => null},
+      {tagName: "DIV", isContentEditable: true, closest: () => null},
+    ]) {
+      O3.document.activeElement = ae;
+      ok(run(O3, "uiReloadBusy()") === true, `${ae.tagName}/contentEditable 聚焦时应判忙`);
+    }
+    // 失焦后触发 focusout 调度，应自动刷新
+    O3.document.activeElement = O3.document.body;
+    timers = [];
+    fire(O3, "focusout", O3.document.body);
+    ok(timers.length >= 1, "失焦应触发延后刷新检查");
+    for (const fn of timers) fn();
+    ok(reloads3 === 1, "弹窗关闭且失焦后应自动执行 location.reload()");
+
+    // 4. 嵌在工作台 iframe 里的项目页发现新版本时，交给 window.top.uiVerSeen 统一处理
+    let topSeen = null;
+    const PE = mkCtx(pgSrc, PJ, {
+      path: "/p/proj-a/", filename: "page.js", embed: true,
+      fetch: () => Promise.resolve(mkResp(304, "444444444444")),
+    });
+    PE.top.uiVerSeen = v => { topSeen = v; return true; };
+    run(PE, 'UI_VER = "111111111111";');
+    await run(PE, 'etagFetch("snapshot.json")');
+    ok(topSeen === "444444444444", "嵌入工作台的项目页应把新版本上报给 window.top.uiVerSeen：" + topSeen);
+
+    // 5. pageshow (event.persisted=true) bfcache 恢复触发轻量 HEAD api/me 核对版本
+    const probeUrls = [];
+    const PP = mkCtx(pgSrc, PJ, {
+      path: "/p/proj-a/", filename: "page.js",
+      fetch: (u, o) => { probeUrls.push([u, o?.method]); return Promise.resolve(mkResp(200, "555555555555")); },
+    });
+    let ppReloads = 0;
+    PP.location.reload = () => { ppReloads++; };
+    run(PP, 'UI_VER = "111111111111";');
+    probeUrls.length = 0;
+    for (const fn of PP.winOn.pageshow || []) fn({persisted: false});
+    ok(probeUrls.length === 0, "非 bfcache pageshow 不应发额外探测");
+    for (const fn of PP.winOn.pageshow || []) fn({persisted: true});
+    await new Promise(r => setImmediate(r));
+    ok(probeUrls.length === 1 && probeUrls[0][0] === "../../api/me" && probeUrls[0][1] === "HEAD",
+      "项目页 bfcache 恢复应发 HEAD ../../api/me：" + JSON.stringify(probeUrls));
+    ok(ppReloads === 1, "bfcache 恢复探测到新版本后应自动刷新");
+
+    // 6. 离线 file:// 打开时不激活版本检测与刷新
+    let offReloads = 0;
+    const OF = mkCtx(ovSrc, OV, {protocol: "file:", filename: "overview.js"});
+    OF.location.reload = () => { offReloads++; };
+    ok(run(OF, 'uiVerSeen("666666666666")') === false && offReloads === 0, "file:// 离线打开不应触发自动刷新");
+
+    // 7. 待提交防抖写入（SWB）与在途写请求（UI_WRITES）阻塞刷新；结束后自动触发刷新；收到同版本时清除待刷新与提示条
+    let reloads7 = 0, timers7 = [], resolvePost = null;
+    const O7 = mkCtx(ovSrc, OV, {
+      hash: "#/", filename: "overview.js",
+      fetch: (u, o) => {
+        if (o?.method === "POST") return new Promise(res => { resolvePost = () => res(mkResp(200, "777777777777", {ok: true})); });
+        return Promise.resolve(mkResp(304, "777777777777"));
+      },
+    });
+    O7.location.reload = () => { reloads7++; };
+    O7.setTimeout = (fn) => { timers7.push(fn); return timers7.length; };
+    run(O7, 'UI_VER = "111111111111"; SWB.set("proj-a", {w: 2, base: 1, timer: 99, seq: 1, post: false, t: Date.now()});');
+    await run(O7, 'etagFetch("overview.json")');
+    ok(reloads7 === 0 && run(O7, "uiReloadBusy()") === true && run(O7, "UI_PENDING") === "777777777777",
+      "SWB 有待提交防抖写入时不得刷新");
+    // 收到与当前 UI_VER 一致的版本时应清除待刷新状态并隐藏提示条
+    run(O7, 'uiVerSeen("111111111111")');
+    ok(run(O7, "UI_PENDING") === null && run(O7, "UI_BAR?.hidden") === true,
+      "收到与当前 UI_VER 一致的版本应清除待刷新状态与提示条");
+    // 在途 POST 写请求阻塞自动刷新，写请求结束后触发延后刷新检查
+    run(O7, "SWB.clear();");
+    const postP = run(O7, 'postJSON("sched/weight", {project: "proj-a", weight: 2})');
+    ok(run(O7, "UI_WRITES") === 1 && run(O7, "uiReloadBusy()") === true, "在途写请求期间 UI_WRITES 应判忙");
+    run(O7, 'uiVerSeen("777777777777")');
+    ok(reloads7 === 0 && run(O7, "UI_PENDING") === "777777777777", "在途写请求期间不得打断刷新");
+    timers7 = [];
+    resolvePost();
+    await postP;
+    ok(run(O7, "UI_WRITES") === 0 && timers7.length >= 1, "写请求完成后应归零并调度延后刷新检查");
+    for (const fn of timers7) fn();
+    ok(reloads7 === 1, "写请求完成后空闲应自动执行 location.reload()");
+  });
 };

@@ -65,7 +65,7 @@ function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:"
     history: {state: null, replaceState(state, _, href) { if (href?.startsWith("#")) ctx.location.hash = href; }, pushState() {}, go() {}, back() {}},
     localStorage: mkStorage(), sessionStorage: mkStorage(),
     matchMedia: () => ({matches: false, addEventListener() {}}), getSelection: () => ({isCollapsed: true, anchorNode: null}),
-    addEventListener() {}, removeEventListener() {}, navigator: {}, innerWidth: 1200, innerHeight: 800, scrollY: 0, scrollTo() {},
+    winOn: {}, addEventListener(type, fn) { (ctx.winOn[type] ||= []).push(fn); }, removeEventListener() {}, navigator: {}, innerWidth: 1200, innerHeight: 800, scrollY: 0, scrollTo() {},
     setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {},
     fetch: fetch || (() => new Promise(() => {})),
   };

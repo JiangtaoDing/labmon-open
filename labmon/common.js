@@ -143,34 +143,44 @@ const NET_WAIT = [1, 2, 3, 5, 8];          // 自动重试前等的秒数，合�
 const NET_SAY = {down: "", poll: "，几秒后自动重试", write: "：这一下不知道做成没有，过几秒看页面，没变再点一次",
                  gave: `：自动重试了 ${NET_WAIT.length} 次还没连上，过一会再试`};
 const netText = (how = "down") => "看板服务连不上，可能正在重启" + NET_SAY[how];
+let UI_WRITES = 0;                         // 在途非 GET/HEAD 写请求计数（防自动刷新打断写提交，#559）
 async function api(url, opt = {}, {retry = false, onWait, json = false, timeoutMs = 0} = {}) {
+  const isWrite = !!opt?.method && !/^(GET|HEAD)$/i.test(opt.method);
+  if (isWrite) UI_WRITES++;
   let r;
-  for (let i = 0; ; i++) {
-    let ac = null, tid = 0;
-    try {
-      let reqOpt = opt;
-      if (timeoutMs > 0 && typeof AbortController === "function" && !opt.signal) {
-        ac = new AbortController();
-        tid = setTimeout(() => ac.abort(), timeoutMs);
-        reqOpt = {...opt, signal: ac.signal};
+  try {
+    for (let i = 0; ; i++) {
+      let ac = null, tid = 0;
+      try {
+        let reqOpt = opt;
+        if (timeoutMs > 0 && typeof AbortController === "function" && !opt.signal) {
+          ac = new AbortController();
+          tid = setTimeout(() => ac.abort(), timeoutMs);
+          reqOpt = {...opt, signal: ac.signal};
+        }
+        r = await fetch(url, reqOpt);
+        clearTimeout(tid);
+        break;
+      } catch (e) {
+        clearTimeout(tid);
+        if (e?.name === "AbortError" && ac) throw Object.assign(new Error("后台仍在采集，页面将自动刷新"), {timeout: true});
+        if (e?.name !== "TypeError") throw e;                   // HTTP 错误码照常返回
+        if (!retry || i >= NET_WAIT.length) throw Object.assign(new Error(netText(retry ? "gave" : opt.method === "POST" ? "write" : "down")), {down: true});
+        onWait?.(i);
+        await new Promise(r => setTimeout(r, NET_WAIT[i] * 1000));
       }
-      r = await fetch(url, reqOpt);
-      clearTimeout(tid);
-      break;
-    } catch (e) {
-      clearTimeout(tid);
-      if (e?.name === "AbortError" && ac) throw Object.assign(new Error("后台仍在采集，页面将自动刷新"), {timeout: true});
-      if (e?.name !== "TypeError") throw e;                   // HTTP 错误码照常返回
-      if (!retry || i >= NET_WAIT.length) throw Object.assign(new Error(netText(retry ? "gave" : opt.method === "POST" ? "write" : "down")), {down: true});
-      onWait?.(i);
-      await new Promise(r => setTimeout(r, NET_WAIT[i] * 1000));
     }
-  }
-  if (!json) return r;
-  try { return {ok: r.ok, status: r.status, body: await r.json()}; }
-  catch (e) {
-    if (e?.name === "TypeError") throw Object.assign(new Error(netText(opt.method === "POST" ? "write" : "down")), {down: true, responseLost: true});
-    throw e;
+    if (!json) return r;
+    try { return {ok: r.ok, status: r.status, body: await r.json()}; }
+    catch (e) {
+      if (e?.name === "TypeError") throw Object.assign(new Error(netText(opt.method === "POST" ? "write" : "down")), {down: true, responseLost: true});
+      throw e;
+    }
+  } finally {
+    if (isWrite) {
+      UI_WRITES = Math.max(0, UI_WRITES - 1);
+      if (!UI_WRITES && typeof uiReloadSchedule === "function" && UI_PENDING) uiReloadSchedule();
+    }
   }
 }
 // 定时取数的结果：取到了传 null（复位，返回 null）；出错返回顶栏的字，连不上时按 NET_WAIT 提早再调 again（不等下一个 15 秒）
@@ -250,16 +260,172 @@ function toLogin() {
   const p = w.location.pathname, m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);       // 项目页在 p/<id>/ 下，登录页在看板根
   w.location.href = new URL((m ? "../../" : "") + "login?next=" + encodeURIComponent(m ? m[1] : ""), w.location.href).href + w.location.hash;
 }
-if (LIVE && ME && typeof fetch === "function") {
-  const fetch0 = fetch;
-  fetch = async (...a) => { const r = await fetch0(...a); if (r.status === 401) toLogin(); return r; };      // eslint-disable-line no-global-assign
-}
-
 /* ---------- 本机存的设置（JSON；读写出错当没有）：mkStore(前缀, 存储) 给 get(k, d) / set(k, v)。工作台 ST（labmon:），项目页 SS / LS（labmon:<标题>，分 session 与 local） ---------- */
 const mkStore = (prefix, sto = localStorage) => ({
   get(k, d) { try { const v = sto.getItem(prefix + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { sto.setItem(prefix + k, JSON.stringify(v)); } catch (e) {} },
 });
+
+/* ---------- 前端版本指纹与安全自动刷新（#559，工作台、项目页、单机视图共用唯一实现）：
+   - 服务端在已登录响应（含 304）统一附带 X-Labmon-UI-Version（12 位短哈希），HTML 壳通过 <meta name="labmon-ui-version"> 锁定首屏基准；
+   - 轮询或任意同源 2xx/304 响应发现版本变更时：
+     * 嵌在工作台同源 iframe 里的项目页优先交给 window.top.uiVerSeen(ver) 统一协调；
+     * 页面空闲（无打开弹窗/抽屉/表单浮层、焦点不在 INPUT/TEXTAREA/SELECT/contentEditable、未拖动排序/时间线、无在途写操作）直接 location.reload()；
+     * 用户正在操作时不打断，记录待刷新状态并在页面顶部显示温和提示条（含「立即刷新」按钮），待弹窗关闭或失焦后自动刷新；
+   - 经 mkStore("labmon:", sessionStorage) 记目标版本防反代/缓存异常引起死循环；升级成功后自动清除；
+   - pageshow（event.persisted）bfcache 恢复时主动经 api() 发轻量 HEAD 探测核对版本，避免返回旧版。 ---------- */
+const UI_VER_RE = /^[0-9a-f]{12}$/i;
+const UI_STO = mkStore("labmon:", sessionStorage);
+let UI_VER = (() => {
+  try {
+    const v = document.querySelector?.('meta[name="labmon-ui-version"]')?.getAttribute?.("content")?.trim() || "";
+    return UI_VER_RE.test(v) ? v : null;
+  } catch (e) { return null; }
+})();
+let UI_PENDING = null, UI_LOOP_STOP = false, UI_BAR = null, UI_CHK_T = 0, UI_POLL_T = 0;
+const uiReloadStored = () => UI_STO.get("ui-reload", null);
+const uiReloadStore = v => UI_STO.set("ui-reload", v || null);
+if (UI_VER && uiReloadStored() === UI_VER) uiReloadStore(null);
+
+function uiElVisible(el) {
+  return !!el && !el.hidden && !el.closest?.('[hidden],[aria-hidden="true"]');
+}
+function uiFocusBusy() {
+  const ae = document.activeElement;
+  if (!ae || ae === document.body || ae === document.documentElement) return false;
+  if (ae.isContentEditable || ae.closest?.('[contenteditable]:not([contenteditable="false"])')) return true;
+  return /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || "");
+}
+function uiReloadBusy() {
+  if (uiFocusBusy() || !!SORT?.on || !!BUSY || UI_WRITES > 0) return true;
+  if (typeof SWB !== "undefined") {
+    for (const e of SWB.values()) if (e && (e.timer || e.post)) return true;
+  }
+  if (typeof TL !== "undefined" && !!TL?.d) return true;
+  if (typeof POP !== "undefined" && !!POP) return true;
+  if (typeof DKEY !== "undefined" && !!DKEY) return true;
+  if (typeof MORE !== "undefined" && !!MORE) return true;
+  if (typeof PROJ_POP !== "undefined" && !!PROJ_POP) return true;
+  if (document.getElementById("drw")?.classList?.contains("on")) return true;
+  try {
+    for (const el of document.querySelectorAll?.('.pop, dialog[open], [role="dialog"], [aria-modal="true"], #more, #projpop') || []) {
+      if (uiElVisible(el)) return true;
+    }
+  } catch (e) {}
+  if (typeof frameWin === "function") {
+    try { if (frameWin()?.uiReloadBusy?.()) return true; } catch (e) {}
+  }
+  return false;
+}
+function uiReloadBar() {
+  if (!UI_PENDING) {
+    if (UI_BAR) { UI_BAR.hidden = true; UI_BAR.style.display = "none"; }
+    return;
+  }
+  if (!UI_BAR) {
+    UI_BAR = document.createElement("div");
+    UI_BAR.id = "ui-reload-bar";
+    UI_BAR.className = "ui-reload-bar";
+    UI_BAR.setAttribute("role", "status");
+    UI_BAR.setAttribute("aria-live", "polite");
+    document.body.appendChild(UI_BAR);
+  }
+  const msg = UI_LOOP_STOP
+    ? "页面已更新到新版本，请点击立即刷新以加载最新界面"
+    : "页面已更新到新版本，关闭弹窗或结束编辑后将自动刷新";
+  UI_BAR.innerHTML = `<span class="uir-msg">${msg}</span><button type="button" class="btn uir-btn" data-ui-reload="now">立即刷新</button>`;
+  UI_BAR.hidden = false;
+  UI_BAR.style.display = "flex";
+}
+function uiReloadDo(manual = false) {
+  const target = UI_PENDING;
+  if (!target) return false;
+  if (!manual && uiReloadStored() === target) {
+    UI_LOOP_STOP = true;
+    uiReloadBar();
+    return false;
+  }
+  if (manual) uiReloadStore(null);
+  else uiReloadStore(target);
+  if (UI_POLL_T) { clearInterval(UI_POLL_T); UI_POLL_T = 0; }
+  if (UI_CHK_T) { clearTimeout(UI_CHK_T); UI_CHK_T = 0; }
+  location.reload();
+  return true;
+}
+function uiReloadTry() {
+  if (!UI_PENDING || UI_LOOP_STOP) return false;
+  if (uiReloadBusy()) { uiReloadBar(); return false; }
+  return uiReloadDo(false);
+}
+function uiReloadWatch() {
+  if (UI_POLL_T || !UI_PENDING || UI_LOOP_STOP) return;
+  UI_POLL_T = setInterval(() => {
+    if (!UI_PENDING || UI_LOOP_STOP) { clearInterval(UI_POLL_T); UI_POLL_T = 0; return; }
+    uiReloadTry();
+  }, 1000);
+}
+function uiReloadSchedule() {
+  if (!UI_PENDING || UI_LOOP_STOP) return;
+  clearTimeout(UI_CHK_T);
+  UI_CHK_T = setTimeout(() => { UI_CHK_T = 0; uiReloadTry(); }, 80);
+}
+function uiVerSeen(ver) {
+  if (!LIVE || !ME) return false;
+  const v = String(ver || "").trim();
+  if (!UI_VER_RE.test(v)) return false;
+  if (!UI_VER) {
+    UI_VER = v;
+    if (uiReloadStored() === v) uiReloadStore(null);
+    return false;
+  }
+  if (v === UI_VER) {
+    if (UI_PENDING) {
+      UI_PENDING = null;
+      UI_LOOP_STOP = false;
+      if (UI_POLL_T) { clearInterval(UI_POLL_T); UI_POLL_T = 0; }
+      if (UI_CHK_T) { clearTimeout(UI_CHK_T); UI_CHK_T = 0; }
+      uiReloadBar();
+    }
+    return false;
+  }
+  try {
+    if (window.top !== window && typeof window.top?.uiVerSeen === "function") return window.top.uiVerSeen(v);
+  } catch (e) {}
+  UI_PENDING = v;
+  if (uiReloadStored() === v) {
+    UI_LOOP_STOP = true;
+    uiReloadBar();
+    return false;
+  }
+  UI_LOOP_STOP = false;
+  if (!uiReloadBusy()) return uiReloadDo(false);
+  uiReloadBar();
+  uiReloadWatch();
+  return false;
+}
+function checkUiVersion(r) {
+  if (!r || (r.status !== 304 && (r.status < 200 || r.status >= 300))) return;
+  const ver = r.headers?.get?.("X-Labmon-UI-Version") || r.headers?.get?.("x-labmon-ui-version");
+  if (ver) uiVerSeen(ver);
+}
+function uiProbeVersion() {
+  if (!LIVE || !ME) return;
+  const p = location.pathname || "/", m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);
+  api((m ? "../../" : "") + "api/me", {method: "HEAD", cache: "no-store"}).catch(() => {});
+}
+if (LIVE && ME) {
+  if (typeof fetch === "function") {
+    const fetch0 = fetch;
+    fetch = async (...a) => { const r = await fetch0(...a); if (r.status === 401) toLogin(); else checkUiVersion(r); return r; };      // eslint-disable-line no-global-assign
+  }
+  document.addEventListener("click", e => {
+    if (e.target?.closest?.("[data-ui-reload]")) { e.preventDefault(); uiReloadDo(true); return; }
+    if (UI_PENDING) uiReloadSchedule();
+  });
+  for (const ev of ["focusout", "keydown", "pointerup"]) document.addEventListener(ev, () => { if (UI_PENDING) uiReloadSchedule(); });
+  window.addEventListener("hashchange", () => { if (UI_PENDING) uiReloadSchedule(); });
+  window.addEventListener("pageshow", e => { if (e?.persisted) uiProbeVersion(); });
+}
 
 /* ---------- 悬停提示（两个页面同一套外壳）：#tip 元素、显示与收起、鼠标与触屏的绑定；页面只在 tipBind 里给自己的悬停（曲线十字线、嵌着的另一页） ---------- */
 const TIP = document.getElementById("tip") || document.body.appendChild(Object.assign(document.createElement("div"), {id: "tip"}));

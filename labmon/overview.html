@@ -1313,6 +1313,16 @@ body.more-open { overflow: hidden; }
 
 #tip { position: fixed; z-index: 9; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
        font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(60vh, 360px); overflow: hidden; display: none; }
+/* 前端版本更新待刷新温和提示条（#559，common.js 创建与控制） */
+.ui-reload-bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 150; max-width: calc(100vw - 24px);
+                 display: none; align-items: center; gap: 10px; flex-wrap: wrap; padding: 7px 12px; border-radius: 10px;
+                 border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+                 background: color-mix(in srgb, var(--accent) 9%, var(--card)); color: var(--fg);
+                 box-shadow: 0 8px 24px rgba(15, 23, 42, .16); font-size: 12.5px; line-height: 1.4; }
+.ui-reload-bar[hidden] { display: none; }
+.ui-reload-bar .uir-msg { min-width: 0; }
+.ui-reload-bar .uir-btn { background: var(--accent); border-color: var(--accent); color: #fff; font-size: 12px; font-weight: 600; padding: 3px 10px; min-height: 26px; white-space: nowrap; }
+.ui-reload-bar .uir-btn:hover { filter: brightness(1.06); }
 /* 两层内嵌使用说明（#456）：就地 ? 微提示按钮、视口气泡与 #/help 抽屉 */
 .htip-btn { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; margin: 0 2px; border-radius: 999px; border: 1px solid var(--line); background: var(--soft); color: var(--muted); font: 600 11px/1 var(--sans); cursor: pointer; vertical-align: middle; flex: none; transition: border-color .15s, color .15s, background .15s; }
 .htip-btn:hover, .htip-btn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--card)); }

@@ -992,6 +992,7 @@ def host_pair(h: str, dport: int) -> tuple[str, int] | None:
 CLIENT_HEADER = "X-Labmon-Client"
 COMMIT_HEADER = "X-Labmon-Commit"
 SKILL_CHANGED_HEADER = "X-Labmon-Skill-Changed"
+UI_VERSION_HEADER = "X-Labmon-UI-Version"
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 SERVER_KEYS = ("lan_bind", "tls_cert", "tls_key", "lan_hosts", "public_hosts", "ca_cert", "min_client_commit", "ephemeral_urls")
 
