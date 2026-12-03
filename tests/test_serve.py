@@ -2946,7 +2946,7 @@ class DiskTest(unittest.TestCase):
             os.utime(f, ns=(ns, ns))
             self.assertEqual([r["u"] for r in DK._rows("scans.jsonl")], ["a", "b"])
             with tempfile.TemporaryDirectory() as td2, mock.patch.dict(os.environ, {"LABMON_STATE": td2}):
-                self.assertEqual(DK._rows("scans.jsonl"), [])
+                self.assertEqual(list(DK._rows("scans.jsonl")), [])
 
 
 class LinkStepTest(unittest.TestCase):
@@ -4750,3 +4750,250 @@ class ServePerf524Test(unittest.TestCase):
                     srv_pub.server_close()
                     srv_lan.shutdown()
                     srv_lan.server_close()
+
+
+class ServePerf526Test(unittest.TestCase):
+    """#526：全仓热路径统一复用 state.cached_rows 增量缓存（无重复全读/不污染缓存/删 disk._CACHE）、
+    Project.once() 节流离线 out/index.html、Project.snapshot() 复用 state.cached_json 缓存，
+    以及停机事件 shutdown_ev 即时唤醒在途 /api/wait 与 /api/agent/poll 长轮询。"""
+
+    def _req(self, base, path, *, method="GET", tok=None, headers=None, body=None, timeout=10):
+        hd = {"Accept-Encoding": "identity", **(headers or {})}
+        if tok:
+            hd["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(base + path, data=body, method=method, headers=hd)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+    def test_hot_paths_reuse_cached_rows_without_mutation(self):
+        from labmon import borrow as BW
+        from labmon import disk as DK
+        from labmon import ephemeral as EP
+        from labmon import fleet as F
+        from labmon import overview as O
+        from labmon import state as ST
+        from labmon import waits as WT
+
+        self.assertFalse(hasattr(DK, "_CACHE"), "disk.py 不应保留独立 _CACHE 平行缓存")
+
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text('[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\n', encoding="utf-8")
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
+                who_boss = U.Ident(name="boss", role="admin", scopes=("read", "project", "admin"), via="token", key="k")
+                now = time.time()
+                uf = ST.usage_file("h1")
+                ST.append_rows(uf, [
+                    {"t": now - 60, "s": now - 180, "n": "j1", "p": "pa", "root": "/r", "queue": "q.txt",
+                     "g": ["G0"], "gi": [0], "st": "done", "u": 80.0, "min": 2.0, "ngpu": 1},
+                    {"t": now - 30, "s": now - 120, "n": "j2", "p": "pa", "root": "/r", "queue": "q.txt",
+                     "g": ["G0"], "gi": [0], "st": "failed", "u": 50.0, "min": 1.5, "ngpu": 1},
+                ])
+                sf = F.state_dir() / "series" / "s1.jsonl"
+                ST.append_rows(sf, [{"t": round(now) - 60, "st": "idle", "vr": 1024, "ma": 2.0, "cr": 1.0}])
+                df = F.state_file("disk/hours.jsonl")
+                ST.append_rows(df, [{"t": round(now) - 3600, "total": 100, "used": 40, "free": 60, "own": {"Alice": 40}}])
+
+                # 首轮预热缓存
+                self.assertIsNotNone(C.gpu_mine("pa", ["h1"], {"hosts": []}, now))
+                self.assertEqual(len(DK._rows("hours.jsonl")), 1)
+                self.assertEqual(BW.reserve_for("s1", now)["n"], 1)
+                snap_pa = {"id": "pa", "lanes": [{"id": "l1", "host": "h1", "root": "/r", "queue": "q.txt"}], "jobs": []}
+                self.assertEqual(len(C._attempts(snap_pa, "pa", now)), 1)
+                EP.usage_summary(who_boss, now=now)
+                jw = WT.JobWatch({"id": "pa"}, Path(td) / "out", ["j1"])
+                with mock.patch.object(jw, "_snap", return_value=({"id": "pa", "generated": now, "jobs": [], "lanes": []}, None)):
+                    jw.check()
+
+                # 记录缓存中原始行快照，确保各热路径命中缓存（不触发 _read_jsonl_from）且不原地修改元素
+                orig_usage = [dict(r) for r in ST.cached_rows(uf)]
+                orig_series = [dict(r) for r in ST.cached_rows(sf)]
+                orig_hours = [dict(r) for r in ST.cached_rows(df)]
+                with mock.patch.object(ST, "_read_jsonl_from", side_effect=AssertionError("命中 cached_rows 不应重复读盘")):
+                    self.assertIsNotNone(C.gpu_mine("pa", ["h1"], {"hosts": []}, now))
+                    self.assertEqual(len(C._attempts(snap_pa, "pa", now)), 1)
+                    self.assertEqual(len(DK._rows("hours.jsonl")), 1)
+                    O._keep_usage(ST.state_dir(), "h1", [
+                        {"t0": now - 180, "t1": now - 60, "name": "j1", "project": "pa", "root": "/r", "queue": "q.txt", "rc": "0"},
+                    ], now, {})
+                    EP.usage_summary(who_boss, now=now)
+                    with mock.patch.object(jw, "_snap", return_value=({"id": "pa", "generated": now, "jobs": [], "lanes": []}, None)):
+                        jw.check()
+                self.assertEqual([dict(r) for r in ST.cached_rows(uf)], orig_usage)
+                self.assertEqual([dict(r) for r in ST.cached_rows(sf)], orig_series)
+                self.assertEqual([dict(r) for r in ST.cached_rows(df)], orig_hours)
+
+                # 追加一行后仅增量 seek 追读（offset > 0）
+                offsets: list[int] = []
+                real_read = ST._read_jsonl_from
+
+                def spy_read(path, offset=0, expect_ino=None):
+                    if path == uf:
+                        offsets.append(offset)
+                    return real_read(path, offset=offset, expect_ino=expect_ino)
+
+                ST.append_rows(uf, [
+                    {"t": now - 10, "s": now - 40, "n": "j3", "p": "pa", "root": "/r", "queue": "q.txt",
+                     "g": ["G0"], "gi": [0], "st": "done", "u": 90.0, "min": 0.5, "ngpu": 1},
+                ])
+                with mock.patch.object(ST, "_read_jsonl_from", side_effect=spy_read):
+                    gm = C.gpu_mine("pa", ["h1"], {"hosts": []}, now)
+                    self.assertEqual(gm["n"], 3)
+                self.assertTrue(offsets and offsets[0] > 0, f"应走增量 seek 追读，实际 offsets={offsets}")
+
+    def test_project_html_throttle_and_snapshot_cache(self):
+        from labmon import projects as PJ
+        from labmon import state as ST
+
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text("", encoding="utf-8")
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                pid = "proj-thr"
+                PJ.put_config(pid, f'id = "{pid}"\ntitle = "节流测试"\n', owner="", by="test")
+                cfg = PJ.load_cfg(pid)
+
+                # 1. 默认 collect.collect() 仍写 out/index.html；write_html=False 仅写 snapshot.json
+                out_cli = Path(td) / "cli_out"
+                C.collect(cfg, out_cli, use_ssh=False)
+                self.assertTrue((out_cli / "snapshot.json").is_file())
+                self.assertTrue((out_cli / "index.html").is_file())
+
+                out_nohtml = Path(td) / "nohtml_out"
+                C.collect(cfg, out_nohtml, use_ssh=False, write_html=False)
+                self.assertTrue((out_nohtml / "snapshot.json").is_file())
+                self.assertFalse((out_nohtml / "index.html").exists())
+
+                # 2. Project.once() 首轮写 index.html，间隔 < HTML_WRITE_EVERY_S 跳过渲染，满间隔或删文件后再写
+                proj = S.Project(pid)
+                t_base = [1700000000.0]
+                render_calls: list[int] = []
+                real_render = C.render
+
+                def spy_render(snap, out_dir):
+                    render_calls.append(1)
+                    return real_render(snap, out_dir)
+
+                with mock.patch.object(C, "render", side_effect=spy_render), \
+                        mock.patch.object(S.time, "time", side_effect=lambda: t_base[0]):
+                    proj.once()  # 首轮写盘
+                    self.assertEqual(len(render_calls), 1)
+                    self.assertTrue((proj.out / "index.html").is_file())
+
+                    t_base[0] += 60.0
+                    proj.once()  # 未满 600s：跳过 index.html 渲染
+                    self.assertEqual(len(render_calls), 1)
+
+                    t_base[0] += S.HTML_WRITE_EVERY_S
+                    proj.once()  # 满 600s：重新写盘
+                    self.assertEqual(len(render_calls), 2)
+
+                    t_base[0] += 30.0
+                    (proj.out / "index.html").unlink()
+                    proj.once()  # 文件被删：兜底重写
+                    self.assertEqual(len(render_calls), 3)
+
+                # 3. Project.snapshot() 复用 state.cached_json：命中缓存不重读、顶层浅拷贝防污染、改文件失效
+                s1 = proj.snapshot()
+                self.assertIsNotNone(s1)
+                self.assertEqual(s1["id"], pid)
+                s1["mutated_by_caller"] = True
+                with mock.patch.object(ST, "load_json", side_effect=AssertionError("命中 cached_json 不应重读磁盘")):
+                    s2 = proj.snapshot()
+                    self.assertEqual(s2["id"], pid)
+                    self.assertNotIn("mutated_by_caller", s2)
+                save_json(proj.out / "snapshot.json", {**s2, "title": "已更新"})
+                s3 = proj.snapshot()
+                self.assertEqual(s3["title"], "已更新")
+
+    def test_shutdown_ev_wakes_long_polls_immediately(self):
+        from labmon import agent as AG
+        from labmon import projects as PJ
+
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text('[[hosts]]\nid = "ag1"\ntransport = "agent"\nworker_home = "/data/labmon"\n', encoding="utf-8")
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
+                tok, _ = U.token_add("boss", "t", ["read", "project", "admin"])
+                ag_tok, _ = AG.issue_token("ag1", by="boss")
+                pid = "proj-sd"
+                PJ.put_config(pid, f'id = "{pid}"\ntitle = "停机测试"\n', owner="boss", by="test")
+                now = time.time()
+                save_json(state_dir() / "snapshot.json", {
+                    "generated": now, "hosts": [], "projects": [], "colors": {}, "notices": [], "wake": [],
+                })
+                save_json(PJ.out_dir(pid) / "snapshot.json", {
+                    "id": pid, "title": "停机测试", "generated": now, "hosts": [], "lanes": [], "jobs": [], "groups": [], "alerts": [],
+                })
+                proj = S.Project(pid)
+                srv = S.Server(("127.0.0.1", 0), [proj])
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                results: dict[str, tuple] = {}
+
+                def run_wait():
+                    t0 = time.monotonic()
+                    body = json.dumps({"project": pid, "hold": 30, "session": "s-sd", "wid": "w-sd"}).encode()
+                    st, hd, raw = self._req(base, "/api/wait", method="POST", tok=tok,
+                                            headers={"Content-Type": "application/json"}, body=body, timeout=15)
+                    results["wait"] = (st, hd, raw, time.monotonic() - t0)
+
+                def run_agent_poll():
+                    t0 = time.monotonic()
+                    st, hd, raw = self._req(base, "/api/agent/poll?timeout=25", tok=ag_tok, timeout=15)
+                    results["agent"] = (st, hd, raw, time.monotonic() - t0)
+
+                try:
+                    t_wait = threading.Thread(target=run_wait, daemon=True)
+                    t_ag = threading.Thread(target=run_agent_poll, daemon=True)
+                    t_wait.start()
+                    t_ag.start()
+                    # 等两个长轮询都进入服务端等待态
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if AG.is_online("ag1") and not results:
+                            time.sleep(0.15)
+                            break
+                        time.sleep(0.05)
+
+                    t_sd = time.monotonic()
+                    srv.begin_shutdown()
+                    t_wait.join(timeout=3.0)
+                    t_ag.join(timeout=3.0)
+                    elapsed = time.monotonic() - t_sd
+
+                    self.assertFalse(t_wait.is_alive(), "/api/wait 应在停机时立即唤醒返回")
+                    self.assertFalse(t_ag.is_alive(), "/api/agent/poll 应在停机时立即唤醒返回")
+                    self.assertLess(elapsed, 2.0, f"停机唤醒耗时过长：{elapsed:.2f}s")
+                    self.assertEqual(results["wait"][0], 503)
+                    self.assertEqual(results["wait"][1].get("connection"), "close")
+                    self.assertEqual(results["agent"][0], 503)
+                    self.assertEqual(results["agent"][1].get("connection"), "close")
+
+                    # 停机状态下新来的长轮询请求也立即回 503
+                    st_w2, _, _ = self._req(base, "/api/wait", method="POST", tok=tok,
+                                            headers={"Content-Type": "application/json"},
+                                            body=json.dumps({"project": pid, "hold": 20}).encode(), timeout=5)
+                    st_a2, _, _ = self._req(base, "/api/agent/poll?timeout=20", tok=ag_tok, timeout=5)
+                    self.assertEqual(st_w2, 503)
+                    self.assertEqual(st_a2, 503)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()

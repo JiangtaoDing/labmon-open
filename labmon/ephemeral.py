@@ -348,7 +348,7 @@ def _drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> None:
     if not p.is_file():
         return
     kept = [
-        r for r in load_rows(p)
+        r for r in cached_rows(p)
         if (round(float(r.get("s") or 0)), r.get("n"), r.get("root"), r.get("queue")) not in keys
     ]
     text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept)
@@ -971,7 +971,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                 entry["busy"] = O.gpu_busy(st, rows)
         else:
             sf = state_dir() / "series" / f"{hid}.jsonl"
-            rows = [r for r in load_rows(sf) if (r.get("t") or 0) >= t - O.SHOW_S] if sf.is_file() else []
+            rows = [r for r in cached_rows(sf) if (r.get("t") or 0) >= t - O.SHOW_S] if sf.is_file() else []
             if rows:
                 entry["series"] = O._thin(rows)
         out.append(entry)
@@ -1856,7 +1856,7 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
 
     # 1) 历史终态行（usage/<host_id>.jsonl，仅限 queue == EPHEMERAL_QUEUE）
     for hid in usage_hosts():
-        for r in load_rows(usage_file(hid)):
+        for r in cached_rows(usage_file(hid)):
             if r.get("queue") != EPHEMERAL_QUEUE:
                 continue
             pid = str(r.get("p") or "").strip()

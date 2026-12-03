@@ -6,7 +6,7 @@
         其余文件见 overview.py、fleet.py、records.py 的说明
 
 - 按文件缓存读出的内容：file_sig 判文件变没变（来自 worker.pure）；
-- JSON 状态文件：load_json、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）、snapshot（带 file_sig 进程内缓存）；
+- JSON 状态文件：load_json、cached_json（按路径与 file_sig 缓存顶层字典并返回浅拷贝，防调用方污染）、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）、snapshot（委托 cached_json）；
 - JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、cached_rows / cached_rows_state（按路径与 file_sig 缓存，同 inode 尾部追加经 seek(offset) 增量追读）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from pathlib import Path
 from .worker.pure import file_sig, parse_jsonl as parse_rows  # noqa: F401 — 与 worker 共用唯一实现
 
 _SNAP_CACHE_LOCK = threading.Lock()
-_SNAP_CACHE_MAX = 16
+_SNAP_CACHE_MAX = 64
 # path -> (sig, parsed_dict)
 _SNAP_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
 
@@ -61,30 +61,37 @@ def load_json(path: Path, default):
         return default
 
 
-def snapshot() -> dict:
-    """工作台的全局快照（overview.collect 上一轮写的）；还没有就是空字典。
-    按完整路径与 file_sig 做进程内只读缓存，返回顶层浅拷贝防止 live_snapshot() 等调用方顶层赋值污染缓存。"""
-    p = state_dir() / "snapshot.json"
-    key = str(p)
-    sig = file_sig(p)
+def cached_json(path: Path, default=None):
+    """按完整路径与 file_sig 做进程内只读缓存的 JSON 字典读取（全局快照 snapshot() 与项目快照 Project.snapshot() 共用，#526）。
+    返回顶层浅拷贝防止调用方顶层赋值污染缓存；文件不存在、损坏或顶层非 dict 时返回 default（且不缓存）。"""
+    key = str(path)
+    sig = file_sig(path)
     if sig is None:
         with _SNAP_CACHE_LOCK:
             _SNAP_CACHE.pop(key, None)
-        return {}
+        return default
     with _SNAP_CACHE_LOCK:
         hit = _SNAP_CACHE.get(key)
         if hit is not None and hit[0] == sig:
             _SNAP_CACHE.move_to_end(key)
             return dict(hit[1])
-    raw = load_json(p, None)
-    data = raw if isinstance(raw, dict) else {}
-    if isinstance(raw, dict) and file_sig(p) == sig:
+    raw = load_json(path, None)
+    if not isinstance(raw, dict):
+        return default
+    if file_sig(path) == sig:
         with _SNAP_CACHE_LOCK:
-            _SNAP_CACHE[key] = (sig, data)
+            _SNAP_CACHE[key] = (sig, raw)
             _SNAP_CACHE.move_to_end(key)
             while len(_SNAP_CACHE) > _SNAP_CACHE_MAX:
                 _SNAP_CACHE.popitem(last=False)
-    return dict(data)
+    return dict(raw)
+
+
+def snapshot() -> dict:
+    """工作台的全局快照（overview.collect 上一轮写的）；还没有就是空字典。
+    按完整路径与 file_sig 做进程内只读缓存，返回顶层浅拷贝防止 live_snapshot() 等调用方顶层赋值污染缓存。"""
+    got = cached_json(state_dir() / "snapshot.json", None)
+    return got if isinstance(got, dict) else {}
 
 
 def write_atomic(path: Path, text: str | bytes, mode: int | None = None) -> None:

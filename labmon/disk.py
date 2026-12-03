@@ -22,7 +22,7 @@ import time
 from . import fleet as F
 from .config import GIB, active_hosts, all_hosts, is_standalone, pick_color
 from .records import log_events
-from .state import append_row, file_sig, load_json, load_rows, save_json, snapshot, usage_file
+from .state import append_row, cached_rows, load_json, save_json, snapshot, usage_file
 
 WARN_GB = 30            # 剩余低于这么多 GiB 告警（[fleet.disk] warn_gb 可改）
 BIGWRITE_GB = 5         # 一个任务跑的期间它的项目目录在共享盘上净增超过这么多 GiB，给实验会话提示（bigwrite_gb，#53）
@@ -40,21 +40,15 @@ HOURS_KEEP = 366 * 86400
 LIST_S = 600            # worker 多久列一次目录（删掉的目录在两次之间消失）
 USER_ALERT_COOL_S = 6 * 3600   # 共享盘个人超线/暴涨定向推送冷却（秒，#489）：恢复后短时间内再次越线不重复轰炸
 PUBLIC = "公共"
-_CACHE: dict = {}
 
 
 def _f(name: str):
     return F.state_file("disk/" + name)
 
 
-def _rows(name: str) -> list[dict]:
-    """scans.jsonl、hours.jsonl：文件没变就用上次读的。"""
-    f = _f(name)
-    m = file_sig(f)
-    c = _CACHE.get(str(f))                      # 按路径：LABMON_STATE 换了（测试）不拿另一个目录的
-    if not c or c[0] != m:
-        c = _CACHE[str(f)] = (m, load_rows(f) if m else [])
-    return c[1]
+def _rows(name: str) -> tuple[dict, ...]:
+    """scans.jsonl、hours.jsonl：统一复用 state.cached_rows 增量缓存（只读）。"""
+    return cached_rows(_f(name))
 
 
 def seen() -> int:
@@ -393,7 +387,7 @@ def _ours(hosts: list[dict], units: dict, ser: dict, grow: dict, gone: dict, t: 
             uname = u[len(root_p) + 1:] if root_p and u.startswith(root_p + "/") else u
         dirs.append({"u": u, "name": uname, "b": r["b"], "t": r.get("t"), "p": p, "d24": d24, "d7": d7,
                      "n": r.get("n"), "m": r.get("m"), "top": (r.get("top") or [])[:5]})
-    rows = [dict(r, host=e["id"]) for e in sh for r in load_rows(usage_file(e["id"]))
+    rows = [dict(r, host=e["id"]) for e in sh for r in cached_rows(usage_file(e["id"]))
             if r.get("t", 0) >= t - JOBS_S and r.get("p") in roots and r.get("root")]          # 只认清单任务：单元申请没有 root
     running = [(e["id"], j.get("project"), j.get("name"), j.get("t0")) for e in sh for j in (e.get("status") or {}).get("running") or []]
     out = {}

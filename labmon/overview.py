@@ -47,7 +47,7 @@ from .collect import eta_by_progress, write_page
 from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
-from .state import _lock as _state_lock, append_row, cached_rows, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, append_row, cached_rows, load_json, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
 from .worker.pure import cycle_wake_key, is_hold, list_path, person_use
@@ -417,7 +417,7 @@ def _series(h: dict, st: dict, t: float) -> list[dict]:
            "gpu": [[round(g.get("used") or 0), round(g.get("total") or 0), g.get("util"), (busy.get(g.get("uuid")) or {}).get("m10")]
                    for g in info.get("gpus", [])]}
     append_row(f, row, KEEP_S, t, 3600)                      # 一小时修剪一次
-    return [r for r in load_rows(f) if r["t"] >= t - SHOW_S]
+    return [r for r in cached_rows(f) if r["t"] >= t - SHOW_S]
 
 
 def _thin(rows: list[dict]) -> list[dict]:
@@ -559,7 +559,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     for src_hid in usage_hosts():
         if src_hid == hid:
             continue
-        for r in load_rows(usage_file(src_hid)):
+        for r in cached_rows(usage_file(src_hid)):
             p = r.get("p")
             if p not in target_pids or (r.get("t") or 0) < t - USAGE_KEEP_S:
                 continue
@@ -1460,7 +1460,7 @@ def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> No
         return
     with _KEEP_LOCK:
         f = usage_file(hid)
-        old = load_rows(f)
+        old = cached_rows(f)
         seen = {(r["s"], r["n"], r.get("root"), r.get("queue")) for r in old}
         for r in rows:
             s0, e = r.get("t0"), r.get("t1")

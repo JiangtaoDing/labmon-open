@@ -35,7 +35,7 @@ from . import users as U
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, user_hosts, with_queues
 from .fleet import worker_fresh
 from .health import link_step
-from .state import _lock as _state_lock, append_rows, file_sig, load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, append_rows, cached_rows, file_sig, load_json, save_json, snapshot, usage_file, usage_hosts, write_atomic
 from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
@@ -560,7 +560,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
     sd.mkdir(parents=True, exist_ok=True)
     state = load_json(sd / "state.json", {})
     hist_path = sd / "history.jsonl"
-    hist = [h for h in load_rows(hist_path) if t - h.get("t", 0) <= cfg["history_hours"] * 3600]
+    hist = [h for h in cached_rows(hist_path) if t - h.get("t", 0) <= cfg["history_hours"] * 3600]
 
     snap: dict = {"schema": SCHEMA, "id": cfg["id"], "title": cfg["title"], "generated": t, "refresh": cfg["refresh"], "interval": cfg["interval"], "hosts": [], "lanes": [], "jobs": [],
                   "groups": [], "alerts": [], "markers": cfg["markers"]}
@@ -1676,7 +1676,7 @@ def gpu_mine(pid: str, hids: list, glob_snap: dict, t: float) -> dict | None:
                                                            (j.get("use") or {}).get("util_mean"))
            for e in glob_snap.get("hosts", []) if e["id"] in hids for j in (e.get("status") or {}).get("running") or [] if j.get("project") == pid}
     one.update({(h, r.get("root"), r.get("queue"), r.get("n"), round(r.get("s") or 0)): (len(r.get("g") or []), r.get("s"), r.get("t"), r.get("u"))
-                for h in hids for r in load_rows(usage_file(h)) if r.get("p") == pid})
+                for h in hids for r in cached_rows(usage_file(h)) if r.get("p") == pid})
     for k, s0, s1, u in one.values():
         d = min(s1 or 0, t) - max(s0 or 0, t0)
         if k and u is not None and d > 0:
@@ -1696,7 +1696,7 @@ def _attempts(snap: dict, pid: str, t: float) -> list[dict]:
         hids = usage_hosts() if ln.get("pool") else [ln["host"]]
         for h in hids:
             if h not in rows:
-                rows[h] = load_rows(usage_file(h))
+                rows[h] = cached_rows(usage_file(h))
         mine = [(h, r) for h in hids for r in rows[h] if r.get("p") == pid and (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
         out += [{"name": r["n"], "lane": ln["id"], "t0": r["s"], "t1": r["t"], **({"host": h} if ln.get("pool") else {})}
                 for h, r in mine if r.get("st") == "failed" and r["t"] >= t - KEEP_LONG_S]
@@ -2001,8 +2001,9 @@ def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True) -> dict:
+def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, write_html: bool = True) -> dict:
     """采一次、写快照与页面。out_dir 缺省是看板上这个项目的输出目录（projects.out_dir，看板服务与 labmon collect 写同一处）。
+    write_html：False 时仅原子写 snapshot.json、跳过离线 index.html 渲染（serve.Project.once 按 HTML_WRITE_EVERY_S 节流写入，#526）。
     备用时（服务租约在别的看板服务手里，#163）报 ConfigError：看板线程与 labmon collect 都经这里。"""
     LS.need("采集")
     out_dir = Path(out_dir or PJ.out_dir(cfg["id"])).expanduser()
@@ -2057,5 +2058,6 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True) -> dic
         snap["alerts"] = [a for a in snap["alerts"] if _keep_offline(a)]
         snap["lan"] = lan
     save_json(out_dir / "snapshot.json", snap)
-    render(snap, out_dir)
+    if write_html:
+        render(snap, out_dir)
     return snap

@@ -720,7 +720,17 @@ def _update_token_meta(hid: str, meta: dict) -> None:
                     v["agent_ver"] = ver_v
 
 
-def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "") -> dict:
+def wake_pollers() -> None:
+    """服务端停机/重启前唤醒所有在途 /api/agent/poll 长轮询（#526）。"""
+    with _HUB_LOCK:
+        chans = list(_HUBS.values())
+    for ch in chans:
+        with ch.cond:
+            ch.cond.notify_all()
+
+
+def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "",
+         stop_ev: threading.Event | None = None) -> dict:
     """处理 GET /api/agent/poll：轻量长轮询等待控制指令或 put 文件更新。"""
     LS.need("Agent 长轮询")
     wait_s = max(0.0, min(float(timeout), float(POLL_MAX_S)))
@@ -730,6 +740,9 @@ def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "") -> d
         ch.pollers += 1
         try:
             while True:
+                if stop_ev is not None and stop_ev.is_set():
+                    return {"ok": True, "commands": [], "has_put": False, "put_sig": ch.put_sig,
+                            "server_time": round(time.time(), 3), "shutting_down": True}
                 if ch.pending:
                     cmds = list(ch.pending)
                     ch.pending.clear()

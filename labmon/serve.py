@@ -141,7 +141,7 @@ from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts
 from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, log_events,
                       project_host_events, records, records_sig, report, report_headers, tell, triage_report)
 from .service import log, notify, rotate_log
-from .state import file_sig, load_json, snapshot, state_dir, usage_file
+from .state import cached_json, file_sig, snapshot, state_dir, usage_file
 
 OFFLINE = "本机不在内网：平台与各服务器都连不上，回到内网再操作"
 MIN_GAP = 10                   # 两次“立即采集”至少相隔这么多秒，更频繁的请求直接返回现有快照（页面改了配置后的那次除外）
@@ -150,7 +150,7 @@ GZIP_MIN_BYTES = 1024          # 小于此字节数不做 gzip 压缩（#460）
 KEEP_ALIVE_TIMEOUT = 15        # HTTP/1.1 Keep-Alive 空闲连接读超时（秒，防闲置连接长期占死线程，#518）
 COLLECT_HTTP_TIMEOUT = 45      # POST /collect 与 /p/<id>/collect 默认等待采集上限（秒，小于公网反代 60s 超时，#518）
 COLLECT_FRESH_LAN_TIMEOUT = 90  # 内网入口 fresh=1 等待采集上限（秒，覆盖“当前轮 + 下一全新轮”，#524）
-HTML_WRITE_EVERY_S = 600       # serve 常驻模式下离线 overview/index.html 节流写入间隔（秒，#518）
+HTML_WRITE_EVERY_S = 600       # serve 常驻模式下离线 overview/index.html 与项目 out/index.html 节流写入间隔（秒，#518/#526）
 _COMPRESSIBLE_TYPES = {"application/json", "application/javascript", "image/svg+xml"}
 _ASSET_HASH_RE = re.compile(r"\.([0-9a-f]{12})\.(?:js|css)$")
 _ASSETS_LOCK = threading.Lock()
@@ -434,6 +434,7 @@ class Project(_Collector):
         self.interval_arg = interval
         self.alerts: list[str] = []
         self.pushed: dict[str, float] | None = None      # 推给项目主人的告警：key → 最后一次看到（None：重启后第一轮，只记不推）
+        self._last_html = 0.0        # 上次写入离线 out/index.html 的时刻（每 HTML_WRITE_EVERY_S 写一次，#526）
 
     @property
     def interval(self) -> int:
@@ -460,7 +461,15 @@ class Project(_Collector):
             return
         self._reload()
         try:
-            snap = C.collect(self.cfg, self.out)
+            now_h = time.time()
+            need_html = (
+                self._last_html == 0.0
+                or now_h - self._last_html >= HTML_WRITE_EVERY_S
+                or not (self.out / "index.html").exists()
+            )
+            snap = C.collect(self.cfg, self.out, write_html=need_html)
+            if need_html:
+                self._last_html = now_h
             trouble(f"项目 {self.id} ", None)
             al = [a["msg"] for a in snap["alerts"]]
             if [RB.log_text(x) for x in al] != [RB.log_text(x) for x in self.alerts]:   # 告警只在变了时记一行（挪法建议句尾的推演时刻不算变）
@@ -492,7 +501,7 @@ class Project(_Collector):
         return new
 
     def snapshot(self) -> dict | None:
-        return load_json(self.out / "snapshot.json", None)
+        return cached_json(self.out / "snapshot.json", None)
 
 
 class Overview(_Collector):
@@ -819,6 +828,16 @@ class Server(ThreadingHTTPServer):
         self.bad: dict[str, float] = {}      # 配置加载不了的项目：id → 当时配置文件的修改时刻（文件改了再试，没改不重复报）
         self.interval = interval             # serve --interval（加上的项目同样按它）
         self.lock = threading.Lock()
+        self.shutdown_ev = threading.Event() # 停机/重启信号：置位后立即唤醒在途长轮询并关闭 Keep-Alive（#526）
+
+    def begin_shutdown(self) -> None:
+        """标记服务开始停机，立即唤醒所有在途长轮询（/api/wait、/api/agent/poll，#526）。"""
+        self.shutdown_ev.set()
+        AG.wake_pollers()
+
+    def shutdown(self) -> None:
+        self.begin_shutdown()
+        super().shutdown()
 
     def sync(self) -> list[str]:
         """按登记与 projects.json 对齐看板服务里的项目（#97、#161）：启动时调一次加载全部，之后每轮全局采集前调（命令行推的、恢复的最迟一轮加上），
@@ -972,6 +991,11 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         extra_out = dict(extra or {})
         existing = {k.lower() for k in extra_out}
+        if self.board.shutdown_ev.is_set():
+            self.close_connection = True
+            if "connection" not in existing:
+                extra_out["Connection"] = "close"
+                existing.add("connection")
         # 写请求若在 _gate/_allow 提前拒绝且未读完请求体，关闭 Keep-Alive 连接防止未消费请求体错位为下个请求（#518）
         if self.command in ("POST", "PUT", "PATCH", "DELETE") and not getattr(self, "_got", False):
             cl = (self.headers.get("Content-Length") or "").strip() if self.headers else ""
@@ -1756,6 +1780,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/admin/deploy":
             return self._json(200, DP.status())
         if path == "/api/agent/poll":
+            if self.board.shutdown_ev.is_set():
+                return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
             try:
                 self.connection.settimeout(None)       # 长轮询期间取消空闲连接读超时，防止误杀（#518）
             except OSError:
@@ -1766,9 +1792,12 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 timeout = float(AG.POLL_MAX_S)
             try:
-                out = AG.poll(who.host_id, timeout=timeout, since_put_sig=(qs.get("put_sig") or "").strip())
+                out = AG.poll(who.host_id, timeout=timeout, since_put_sig=(qs.get("put_sig") or "").strip(),
+                              stop_ev=self.board.shutdown_ev)
             except ConfigError as x:
                 return self._json(409, {"error": str(x), "standby": True})
+            if out.get("shutting_down") or self.board.shutdown_ev.is_set():
+                return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
             return self._json(200, out)
         if path == "/api/agent/bundle":
             try:
@@ -2578,7 +2607,7 @@ class Handler(BaseHTTPRequestHandler):
                             num("hold") or 0, {str(k): str(v) for k, v in (extra or {}).items()}, rid,
                             account=None if who.role == "admin" else who.name,
                             session=s("session")[:64] or None, take=body.get("take") is True, who=who.name,
-                            wid=s("wid")[:64] or None)
+                            wid=s("wid")[:64] or None, stop_ev=self.board.shutdown_ev)
             except WT.AccountBusy as x:
                 return 429, {"error": str(x)}
             except WT.Busy as x:
@@ -3469,7 +3498,10 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
         if stopping.is_set():
             return
         stopping.set()
+        srv.begin_shutdown()
         threading.Thread(target=srv.shutdown, daemon=True).start()
+        if pub:
+            threading.Thread(target=pub.shutdown, daemon=True).start()
         srv.overview.halt(LS.RELEASE_S)
         if LS.primary():
             LS.release()

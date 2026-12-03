@@ -44,7 +44,7 @@ from . import projects as PJ
 from .records import log_events, tell
 from .renew import eta_of
 from .service import log
-from .state import load_json, load_rows, save_json, state_dir
+from .state import cached_rows, load_json, save_json, state_dir
 from .users import people_of, person_of
 from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out, worker_env
 
@@ -301,7 +301,7 @@ def reserve_for(sid: str, t: float | None = None, bump: float = 1.0) -> dict:
     t = time.time() if t is None else t
     key = (sid, int(t // 3600))
     if key not in _REC:
-        rows = [r for r in load_rows(F.state_dir() / "series" / f"{sid}.jsonl")
+        rows = [r for r in cached_rows(F.state_dir() / "series" / f"{sid}.jsonl")
                 if r.get("t", 0) >= t - 7 * 86400 and (r.get("sh") or r.get("st") in ("idle", "keepalive")) and not r.get("bw")]
         rec, peak = {}, {}
         for k, f in (("vram", lambda r: r["vr"] / 1024 if r.get("vr") is not None else None), ("ram", lambda r: r.get("ma")), ("cpu", lambda r: r.get("cr"))):

@@ -292,8 +292,9 @@ class BorrowTest(Base):
         self.assertEqual(k["peak"], {"vram": 6.0, "ram": 6.0, "cpu": 2.0})
         self.assertEqual(B.reserve_for(SID, t, 1.2)["vram"], 8.3)
         self.assertEqual(B.reserve_for("nohist", t)["vram"], B.RESERVE_MIN["vram"])
-        # ma 为 None 时不退回含页缓存的 mr，回落到下限
-        f.write_text("".join(json.dumps({**r, "ma": None} if r.get("sh") else r) + "\n" for r in rows))
+        # ma 为 None 时不退回含页缓存的 mr，回落到下限（生产覆写经 write_atomic 换 inode）
+        from labmon import state as ST
+        ST.write_atomic(f, "".join(json.dumps({**r, "ma": None} if r.get("sh") else r) + "\n" for r in rows))
         B._REC.clear()
         k = B.reserve_for(SID, t)
         self.assertEqual((k["ram"], k["peak"]["ram"]), (B.RESERVE_MIN["ram"], 0.0))

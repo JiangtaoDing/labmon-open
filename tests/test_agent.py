@@ -22,6 +22,7 @@ from labmon import lease as LS
 from labmon import overview as O
 from labmon import projects as PJ
 from labmon import queuectl as QCTL
+from labmon import state as ST
 from labmon import users as U
 from labmon import workerctl as W
 from labmon.worker.core import Worker
@@ -1292,7 +1293,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             self.assertIsNone(err)
             O._host_entry(h, raw, err, False, None, sd, now + 1)
 
-        saved_usage = O.load_rows(O.usage_file("ag-node"))
+        saved_usage = ST.load_rows(O.usage_file("ag-node"))
         self.assertEqual(len(saved_usage), 600, f"连续 3 轮采集后 usage 行数应严格等于 600，实际 {len(saved_usage)}")
         saved_events = (sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(saved_events), 550, f"连续 3 轮采集后 events 行数应严格等于 550，实际 {len(saved_events)}")
@@ -1596,7 +1597,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         sd = O.state_dir()
         ev_lines = (sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(ev_lines), 600, f"未消费前应完整落盘全部 600 条 events，实际 {len(ev_lines)}")
-        us_rows = O.load_rows(O.usage_file("ag-node"))
+        us_rows = ST.load_rows(O.usage_file("ag-node"))
         self.assertEqual(len(us_rows), 3600, f"未消费前应完整落盘全部 3600 条 usage，实际 {len(us_rows)}")
 
         # 随后 overview._host_entry 连续跑 2 轮，行数严格不变、零重复
@@ -1606,7 +1607,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             self.assertIsNone(err)
             O._host_entry(h, raw, err, False, None, sd, now + 1)
         self.assertEqual(len((sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()), 600)
-        self.assertEqual(len(O.load_rows(O.usage_file("ag-node"))), 3600)
+        self.assertEqual(len(ST.load_rows(O.usage_file("ag-node"))), 3600)
 
 
 class AgentMultiHostIsolationTest(unittest.TestCase):

@@ -19,7 +19,7 @@ from . import deploy as DP
 from . import projects as PJ
 from .config import ConfigError, fmt_dur, fmt_time, stale_limit
 from .overview import USAGE_KEEP_S
-from .state import file_sig, load_json, load_rows, save_json, snapshot, state_dir, usage_file, usage_hosts
+from .state import cached_rows, file_sig, load_json, save_json, snapshot, state_dir, usage_file, usage_hosts
 from .worker.pure import cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
@@ -358,7 +358,7 @@ class JobWatch:
                 self.final[k] = {"st": "missing", "text": gone}
                 continue
             if rows is None and not any(j["id"] == k[1] for j in (snap or {}).get("jobs", [])):
-                rows = [(h, r) for h in usage_hosts() for r in load_rows(usage_file(h)) if (r.get("t") or 0) >= time.time() - USAGE_KEEP_S]   # 文件只在追加时修剪
+                rows = [(h, r) for h in usage_hosts() for r in cached_rows(usage_file(h)) if (r.get("t") or 0) >= time.time() - USAGE_KEEP_S]   # 文件只在追加时修剪
             st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k])
             if st["st"] in ("running", "queued"):
                 self.live.add(k)
@@ -403,12 +403,15 @@ def _sig(out: Path, w: JobWatch | None) -> tuple:
 
 def wait(pid: str, names: list[str] | None = None, watch: dict | None = None, hold: float = 0, extra: dict | None = None,
          rid: str | None = None, overview: Path | None = None, account: str | None = None,
-         session: str | None = None, take: bool = False, who: str | None = None, wid: str | None = None) -> dict:
+         session: str | None = None, take: bool = False, who: str | None = None, wid: str | None = None,
+         stop_ev: threading.Event | None = None) -> dict:
     """POST /api/wait（#162）：判一次，有新告警或等的任务都有结果就回，否则挂着（最多 hold 秒，不超过 HOLD_MAX）等相关文件变了再判。
     回 {new: {key: msg}, jobs: [{name, st, text, final}]（按等的顺序）, watch: JobWatch 的状态（客户端下次带回）, done: 等的任务是不是都有了结果}。
     session：会话标识（client.session_id 的哈希），who：账号名，take：labmon wait --take（_claim：一个项目只让一个会话等，别的会话来抛 Refused(409)），
-    wid：普通 wait 的实例标识（同一会话只留一个普通 wait，新接替旧；wait --job 忽略它，#165）。
+    wid：普通 wait 的实例标识（同一会话只留一个普通 wait，新接替旧；wait --job 忽略它，#165）；stop_ev：服务端停机事件，置位时立刻抛 Busy（503）释放长轮询（#526）。
     项目没登记抛 projects.Refused(404)；挂着的满了抛 Busy；account（普通账号的名字，管理员不传）同时挂着的已满 ACCOUNT_SLOTS 个抛 AccountBusy。rid 见模块说明。"""
+    if stop_ev is not None and stop_ev.is_set():
+        raise Busy("看板服务正在重启，请稍后重试")
     now = time.time()
     with _RID_LOCK:
         for r in [r for r, (t, _) in _RIDS.items() if t < now - RID_KEEP_S]:
@@ -424,7 +427,7 @@ def wait(pid: str, names: list[str] | None = None, watch: dict | None = None, ho
         if not _SLOTS.acquire(blocking=False):
             raise Busy(f"看板上同时挂着的 labmon wait 已有 {SLOTS} 个，稍后再来")
         try:
-            r = _wait(pid, names or [], watch, max(0.0, min(float(hold or 0), HOLD_MAX)), extra or {}, overview, session, take, who, wid)
+            r = _wait(pid, names or [], watch, max(0.0, min(float(hold or 0), HOLD_MAX)), extra or {}, overview, session, take, who, wid, stop_ev=stop_ev)
         finally:
             _SLOTS.release()
     finally:
@@ -440,7 +443,8 @@ def wait(pid: str, names: list[str] | None = None, watch: dict | None = None, ho
 
 
 def _wait(pid: str, names: list[str], watch: dict | None, hold: float, extra: dict, overview: Path | None,
-          session: str | None = None, take: bool = False, who: str | None = None, wid: str | None = None) -> dict:
+          session: str | None = None, take: bool = False, who: str | None = None, wid: str | None = None,
+          stop_ev: threading.Event | None = None) -> dict:
     with PJ._reg_locked():
         PJ.require(pid)
         cfg = PJ.load_cfg(pid)
@@ -449,8 +453,10 @@ def _wait(pid: str, names: list[str], watch: dict | None, hold: float, extra: di
     sf = state_file(out)
     w = JobWatch(cfg, out, names, overview).restore(watch) if names else None
     plain_wid = None if names else wid
-    end, sig, last, nap, mine = time.time() + hold, None, 0.0, threading.Event(), False
+    end, sig, last, nap, mine = time.time() + hold, None, 0.0, stop_ev if stop_ev is not None else threading.Event(), False
     while True:
+        if stop_ev is not None and stop_ev.is_set():
+            raise Busy("看板服务正在重启，请稍后重试")
         now = time.time()
         s = _sig(out, w)
         if s != sig or now - last >= POLL_S or now >= end:
