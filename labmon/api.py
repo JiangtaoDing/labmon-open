@@ -465,16 +465,18 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if err := PJ.check_compute_target(project, hid, who=who):
                 return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
         add_fence: dict = {}
+        add_pool, add_host_cfg = None, None
         if (sub == "add" or (sub == "fit" and lst)) and len(rest) == 2:
             QCTL.check_queue_path(rest[0], rest[1])
             target_pool = QCTL.pool_for_target(hid, who=who)
             if sub == "add" and project:
                 if target_pool and (is_pool_id(hid) or hid.startswith("pool:")):
+                    add_pool = target_pool
                     t_home, t_sa = target_pool.get("worker_home"), False
                 else:
-                    th = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None)
-                    t_home = th.get("worker_home") if th else None
-                    t_sa = bool(th and is_standalone(th))
+                    add_host_cfg = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None)
+                    t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
+                    t_sa = bool(add_host_cfg and is_standalone(add_host_cfg))
                 QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
             QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid)
             uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid)
@@ -493,6 +495,22 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                                 **fl, **cl, **add_fence)
             if sub == "add" and rc != 0:
                 QCTL.raise_add_conflict(out)
+            if sub == "add" and rc == 0 and len(rest) == 2 and project:
+                want_pool = add_pool is not None
+                QCTL.record_reg(
+                    None,
+                    host=hid,
+                    root=rest[0],
+                    jobs=rest[1],
+                    project=project,
+                    home=(add_pool.get("worker_home") if add_pool else (add_host_cfg.get("worker_home") if add_host_cfg else None)),
+                    standalone=False if want_pool else bool(add_host_cfg and is_standalone(add_host_cfg)),
+                    label=(add_pool["label"] if add_pool else ((add_host_cfg.get("label") if add_host_cfg else None) or hid)),
+                    is_pool=want_pool,
+                    pool_id=(add_pool["id"] if add_pool else None),
+                    platform_pool=(None if want_pool else (add_host_cfg.get("platform_pool") if add_host_cfg else None)),
+                    stop=stop,
+                )
     except ConfigError as e:
         return {"rc": 3, "out": "", "err": f"[labmon] {e}\n"}
     extra = home_text(hid, may, who=who) if sub == "status" and rc == 0 else ""

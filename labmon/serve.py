@@ -1511,8 +1511,16 @@ class Handler(BaseHTTPRequestHandler):
             hid = _report_text(body, "host", "主机", 128)
             if pid:
                 U.need_project(who, pid)
-            if hid and hid not in U.access(who).hosts:
-                raise U.Denied(403, "只能报告你可见的主机")
+            if hid:
+                if is_pool_id(hid) or hid.startswith("pool:"):
+                    try:
+                        p = resolve_pool(hid, who=who)
+                    except ConfigError as e:
+                        raise U.Denied(400, str(e)) from e
+                    if p is None:
+                        raise U.Denied(403, "只能报告你可见的主机")
+                elif hid not in U.access(who).hosts:
+                    raise U.Denied(403, "只能报告你可见的主机")
         elif r.own == "body":                          # 调度卡、项目「管理」：暂停与恢复另核是不是他下的（项目级的，#16）
             pid, pause = s("project"), path in ("/sched/pause", "/sched/resume")
 
@@ -2761,6 +2769,8 @@ class Handler(BaseHTTPRequestHandler):
                              cache=bool(body.get("cache")), scratch=bool(body.get("scratch")),
                              dry_run=bool(body.get("dry_run")), yes=bool(body.get("yes")))
                 what = f"worker {sub} {s('host')} {' '.join(args)}"
+                if sub in ("add", "rm", "start", "stop", "limit") and r.get("rc") == 0:
+                    self.board.overview.wake_dirty()
         elif act.startswith("override/"):
             verb = act[len("override/"):]
             now = body.get("now", False)

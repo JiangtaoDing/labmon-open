@@ -181,6 +181,14 @@
      labmon colab cleanup --all          # 清理本人有权清理的全部已结束临时主机
      ```
 
+### 故障排查：代理拦截 WebSocket（REST 正常但 `colab ssh` / `colab exec` 失败）
+- **现象**：`colab usage`、`colab new`、`colab stop` 等走 HTTPS REST 的命令全部正常，但执行 `colab ssh` 或 `colab exec` 时连接失败，报 `wss://` 返回 HTTP 403 或 `WebSocketConnectionClosedException`。
+- **根因**：本机代理、公司/校园网关或隧道节点不支持或拦截了 WebSocket 升级握手（`wss://`）。
+- **处置顺序（防空烧 CU）**：
+  1. **立刻止损**：若刚执行 `colab new` 分配了实例，先马上执行 `colab stop` 释放实例，并用 `colab usage` 核实活跃实例数归零，避免实例无人连入而持续空烧 CU；
+  2. **排查代理**：检查本机代理客户端/节点是否允许 WebSocket（`wss://`）转发，必要时切换支持 WebSocket 的节点或调整分流规则后重试；
+  3. **回退路径**：若当前网络环境无法放通 `wss://`，按任务优先级回退实验室主机队列（`labmon queue`），或改用下文「兜底方案：浏览器 Notebook 接入」。
+
 ### 短跑免 Drive 模式（0 弹窗）
 单次几小时内可跑完、无需跨 VM 自动续跑的短周期实验（如快速消融、单次评测），可直接跳过 `colab drivemount`，全程在容器热盘 `/content/work/` 运行，实现 **0 浏览器弹窗**：
 1. 启动训练时，`labmon_ephemeral.py run` **省略 `--drive-root`**，保留 `--artifact-dir /content/work/runs/<job_id>` 指明热盘产物路径；**不要传立即释放的 `--unassign`**，推荐改传 **`--unassign-delay 300`**（子进程正常或失败退出后先上报 `closing=True` 立即唤醒本地 `labmon wait`，随后保留 300 秒宽限期供本机拉取产物，若本机断网或会话异常中止则超时后远端自动 `unassign()` 兜底防空烧；若在**运行期间**收到看板远程停止，会跳过宽限立刻释放止损；进入宽限期后看板已标为结束，拉完产物直接在本机执行 `colab stop` 即可）：

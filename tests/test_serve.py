@@ -904,6 +904,118 @@ class AuthTest(unittest.TestCase):
         triage_audits = [r for r in adm_board if r.get("kind") == "report_triage" and r.get("report_id") == rid1]
         self.assertEqual(len(triage_audits), 2)
 
+    def test_report_host_pool_visibility(self):
+        """#560：report --host 支持算力池入口 pool / pool:<id>，普通用户按 resolve_pool(..., who=who) 校验可见性，管理员放行。"""
+        admin = make_token("boss", role="admin", scopes=("project",))
+        amy = make_token("amy", role="user", scopes=("project",))
+        carol = make_token("carol", role="user", scopes=("project",))
+        K.hosts_file().write_text(
+            '[[hosts]]\nid = "g1"\nssh = "remote-g1"\nworker_home = "/data/wh"\n'
+            '[[hosts]]\nid = "g2"\nssh = "remote-g2"\nworker_home = "/data/wh"\n'
+            '[pools.shared]\nlabel = "公共池"\nhosts = ["g1"]\nmembers = ["amy", "carol"]\n'
+            '[pools.vip]\nlabel = "VIP池"\nhosts = ["g2"]\nmembers = ["carol"]\n',
+            encoding="utf-8",
+        )
+        PJ.put_config("pa", 'id = "pa"\n', {}, owner="amy")
+        PJ.put_config("pc", 'id = "pc"\n', {}, owner="carol")
+        url = self.wan + "/api/report"
+
+        # 普通用户 amy（仅可见 pool:shared）：有权池与单池裸 pool 均放行
+        self.assertEqual(self.call(url, {"title": "池报告", "evidence": "e1", "project": "pa", "host": "pool:shared"}, tok=amy)[0], 201)
+        self.assertEqual(self.call(url, {"title": "裸池报告", "evidence": "e2", "project": "pa", "host": "pool"}, tok=amy)[0], 201)
+        # 普通用户 amy 报告无权池或不存在池：均 403「只能报告你可见的主机」（防枚举）
+        for bad_pool in ("pool:vip", "pool:ghost"):
+            st, _, raw = self.call(url, {"title": "越权池", "evidence": "e3", "project": "pa", "host": bad_pool}, tok=amy)
+            self.assertEqual(st, 403, f"expected 403 for {bad_pool}")
+            self.assertIn("只能报告你可见的主机", json.loads(raw)["error"])
+
+        # 多池普通用户 carol：裸 pool 报 400 要求显式指定池入口，显式命名池放行
+        st_amb, _, raw_amb = self.call(url, {"title": "多池歧义", "evidence": "e4", "project": "pc", "host": "pool"}, tok=carol)
+        self.assertEqual(st_amb, 400)
+        self.assertIn("pool:shared", json.loads(raw_amb)["error"])
+        self.assertIn("pool:vip", json.loads(raw_amb)["error"])
+        self.assertEqual(self.call(url, {"title": "多池显式", "evidence": "e5", "project": "pc", "host": "pool:vip"}, tok=carol)[0], 201)
+
+        # 管理员报告任意池均放行
+        self.assertEqual(self.call(url, {"title": "管理员池报告", "evidence": "e6", "host": "pool:vip"}, tok=admin)[0], 201)
+        self.assertEqual(self.call(url, {"title": "管理员池报告2", "evidence": "e7", "host": "pool:shared"}, tok=admin)[0], 201)
+
+    def test_worker_add_pool_immediate_queue_ls_and_wake_dirty(self):
+        """#560：worker add pool:<id> 成功后立即经 QCTL.record_reg 更新快照使 queue ls 零延迟命中，且 worker 写操作触发 wake_dirty()。"""
+        amy = make_token("amy", role="user", scopes=("project",))
+        qroot = Path(self.tmp.name) / "proj_pa"
+        (qroot / "queues").mkdir(parents=True)
+        (qroot / "queues" / "exp.txt").write_text("t1 | echo hi # gpus=0\n", encoding="utf-8")
+        wh = Path(self.tmp.name) / "wh"
+        wh.mkdir()
+        K.hosts_file().write_text(
+            f'[[hosts]]\nid = "g1"\nssh = "remote-g1"\nworker_home = "{wh}"\npython = "{sys.executable}"\n'
+            f'[pools.shared]\nlabel = "公共池"\nhosts = ["g1"]\nmembers = ["amy"]\n',
+            encoding="utf-8",
+        )
+        PJ.put_config("pa", 'id = "pa"\n', {}, owner="amy")
+        # 落盘空 regs 的全局快照，模拟后台采集尚未跑完下一轮
+        save_json(state_dir() / "snapshot.json", {"generated": time.time(), "hosts": [], "regs": []})
+
+        def _local_ssh(_h, cmd, *, stdin=None, **_kw):
+            import subprocess
+            cp = subprocess.run(cmd, shell=True, input=stdin, text=True, capture_output=True)
+            return cp.returncode, cp.stdout + cp.stderr
+
+        with mock.patch.object(S.A.W, "run_out", return_value=(0, "added\n")), \
+             mock.patch.object(S.QCTL.W, "ssh", _local_ssh), \
+             mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_wd:
+            self.srv.overview.wake.clear()
+            st_add, _, raw_add = self.call(
+                self.wan + "/api/worker/add",
+                {"host": "pool:shared", "args": [str(qroot), "queues/exp.txt"], "project": "pa"},
+                tok=amy,
+            )
+            self.assertEqual(st_add, 200)
+            self.assertEqual(json.loads(raw_add)["rc"], 0)
+            self.assertEqual(spy_wd.call_count, 1)
+            self.assertTrue(self.srv.overview.wake.is_set())
+
+            # 不等待后台采集，立即 queue ls 零延迟命中刚登记的池清单
+            st_ls, _, raw_ls = self.call(self.wan + "/api/queue/ls?project=pa", tok=amy)
+            self.assertEqual(st_ls, 200)
+            qs = json.loads(raw_ls)["queues"]
+            self.assertEqual(len(qs), 1)
+            self.assertEqual(qs[0]["host"], "pool:shared")
+            self.assertEqual(qs[0]["jobs"], "queues/exp.txt")
+            self.assertEqual(len(qs[0]["rows"]), 1)
+            self.assertEqual(qs[0]["rows"][0]["name"], "t1")
+
+            st_ls_h, _, raw_ls_h = self.call(self.wan + "/api/queue/ls?project=pa&host=pool:shared", tok=amy)
+            self.assertEqual(st_ls_h, 200)
+            self.assertEqual(len(json.loads(raw_ls_h)["queues"]), 1)
+
+            # 只读 worker/status 不触发 wake_dirty()
+            self.assertEqual(self.call(self.wan + "/api/worker/status", {"host": "pool:shared"}, tok=amy)[0], 200)
+            self.assertEqual(spy_wd.call_count, 1)
+
+            # 写操作 worker/rm 成功触发 wake_dirty()
+            st_rm, _, raw_rm = self.call(
+                self.wan + "/api/worker/rm",
+                {"host": "pool:shared", "args": [str(qroot), "queues/exp.txt"]},
+                tok=amy,
+            )
+            self.assertEqual(st_rm, 200)
+            self.assertEqual(json.loads(raw_rm)["rc"], 0)
+            self.assertEqual(spy_wd.call_count, 2)
+
+        # 失败的 worker/add（rc != 0）不触发 wake_dirty()
+        with mock.patch.object(S.A.W, "run_out", return_value=(1, "boom\n")), \
+             mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_fail:
+            st_bad, _, raw_bad = self.call(
+                self.wan + "/api/worker/add",
+                {"host": "pool:shared", "args": [str(qroot), "queues/fail.txt"], "project": "pa"},
+                tok=amy,
+            )
+            self.assertEqual(st_bad, 200)
+            self.assertEqual(json.loads(raw_bad)["rc"], 1)
+            self.assertEqual(spy_fail.call_count, 0)
+
     def test_user_project_quota(self):
         # 普通用户名下的项目（含已归档的）最多 USER_PROJECTS 个（#18）：再登记新的回 409；已登记的照常推，管理员不受限
         amy = make_token("amy", role="user", scopes=("project",))

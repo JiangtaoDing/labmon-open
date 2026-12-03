@@ -490,7 +490,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
                is_pool: bool = False, pool_id: str | None = None,
                platform_pool: str | None = None, stop: str | None = None,
                now: float | None = None) -> None:
-    """queue new 登记成功后立即同步写入内存快照、磁盘 snapshot.json 与短期保护窗口（#471），
+    """worker add / queue new 登记成功后立即同步写入内存快照、磁盘 snapshot.json 与短期保护窗口（#471、#560），
     确保紧随其后的 queue add / par / rm / ls / move / log 零延迟命中，且不被远端未刷新前的旧采集覆盖。"""
     t = time.time() if now is None else float(now)
     nr, nj = WP.norm_path(root), WP.norm_path(jobs)
