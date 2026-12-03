@@ -620,7 +620,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         if any(j.get("par_dep_full") for j in best["jobs"]):
             best["par_dep_full"] = True
         best["text"] = _text(best, proj, label, t, pool_target, host_pool_id)
-        if under:                  # 有吃不满的主机（#145）：句首写合计还能开几条、还有多少行排队；不是按整批门槛收下的，key 按吃不满的那几台
+        if under and best["target"] in under:      # 主推目标机本身吃不满（#145/#544）：句首写合计还能开几条、还有多少行排队；目标不同台时不误拼无关吃不满主语
             best["room"] = {"hosts": {h: r["lanes"] for h, r in sorted(under.items())}, "busy": {h: r["busy"] for h, r in sorted(under.items())},
                             "lanes": sum(r["lanes"] for r in under.values()), "rows": _queued(hosts, proj)}
             best["text"] = _room_text(best, proj, label, pool_target, host_pool_id) + best["text"]

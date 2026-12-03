@@ -925,6 +925,250 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
         self.assertEqual(out["pc"]["target"], "b_cpu")
         self.assertIn("labmon worker add b_cpu /proj 新清单 --project pc", out["pc"]["text"])
 
+    def test_underused_room_not_prepended_when_best_target_is_other_host(self):
+        """#544：吃不满主机（node-4）与最优挪法目标（node-2）不同台时，不把无关主机的吃不满句首拼在 node-2 示例挪法前面。"""
+        # node-4 吃不满（78%，早 1.5h 够门槛），node-2 不吃不满但整批更早（早 3h）
+        o_n4 = _offer("proj-a", "node-1", src_end_h=10, step_h=1.5, n=1, room={"busy": 78.0, "lanes": 1})
+        o_n2 = _offer("proj-a", "node-1", src_end_h=10, step_h=3.0, n=1, room=None)
+        h_n4 = _host("node-4", [o_n4], ngpus=1)
+        h_n2 = _host("node-2", [o_n2], ngpus=1)
+        out = RB.suggest([h_n4, h_n2], None, NOW)
+        self.assertIn("proj-a", out)
+        self.assertEqual(out["proj-a"]["target"], "node-2")
+        self.assertNotIn("room", out["proj-a"])
+        self.assertNotIn("吃不满", out["proj-a"]["text"])
+        self.assertNotIn("node-4", out["proj-a"]["text"])
+        self.assertEqual(out["proj-a"]["key"], "rebalance:proj-a:node-2:node-1/q.txt/proj-a_j1")
+
+        # 若 node-2 本身也吃不满（在 under 中），则主语包含 node-2，照常拼接 room 句首
+        o_n2_room = _offer("proj-a", "node-1", src_end_h=10, step_h=3.0, n=1, room={"busy": 50.0, "lanes": 2})
+        out_both = RB.suggest([h_n4, _host("node-2", [o_n2_room], ngpus=1)], None, NOW)
+        self.assertEqual(out_both["proj-a"]["target"], "node-2")
+        self.assertIn("room", out_both["proj-a"])
+        self.assertIn("node-2", out_both["proj-a"]["room"]["hosts"])
+        self.assertIn("node-4", out_both["proj-a"]["room"]["hosts"])
+        self.assertIn("吃不满", out_both["proj-a"]["text"])
+
+        # 若仅 node-4 靠 loose 吃不满放宽门槛收下（早 20 分钟），照常拼接 node-4 吃不满句首
+        o_n4_loose = _offer("proj-a", "node-1", src_end_h=10, step_h=20 / 60, n=1, room={"busy": 78.0, "lanes": 1})
+        out_loose = RB.suggest([_host("node-4", [o_n4_loose], ngpus=1)], None, NOW)
+        self.assertEqual(out_loose["proj-a"]["target"], "node-4")
+        self.assertIn("room", out_loose["proj-a"])
+        self.assertEqual(out_loose["proj-a"]["key"], "rebalance:proj-a:room:node-4")
+        self.assertIn("node-4 吃不满", out_loose["proj-a"]["text"])
+
+    def test_same_pool_unstarted_queue_preserved_in_ends_no_false_gain(self):
+        """#544 真实上游集成：同池节点生成 offer 时，保留别机未开跑同池清单参与 ends 计算，
+        仅在 move_cands 抽行时跳过它，避免漏算整批 ETA 虚报提前量。"""
+        import json
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from fixtures import Hosts  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            hosts_fx = Hosts(d)
+            try:
+                q1, q2 = hosts_fx.queues({
+                    "q1": ["a1|sleep 60   # vram=20 est_min=120", "a2|sleep 60   # vram=20 est_min=120"],
+                    "q2": ["b1|sleep 60   # vram=20 est_min=120", "b2|sleep 60   # vram=20 est_min=122"],
+                }, project="proj-a")
+                for q in (q1, q2):
+                    os.makedirs(q["state"], exist_ok=True)
+                now = hosts_fx.now()
+                # node-1：已开跑同池清单 q1（预计 now+4h 完工）
+                n1_todo = [{"project": "proj-a", "root": q1["root"], "queue": "jobs/q.txt",
+                            "jobs": ["a1", "a2"], "deps": {}, "gang": {}, "pool": "p1", "held": None}]
+                n1_plan = {"t": now, "lanes": [{
+                    "kind": "queue", "project": "proj-a", "root": q1["root"], "queue": "jobs/q.txt",
+                    "stuck": None, "stuck_dep": None,
+                    "jobs": [
+                        {"name": "a1", "t0": now - 60, "t1": now + 7200, "run": True},
+                        {"name": "a2", "t0": now + 7200, "t1": now + 14400},
+                    ],
+                }]}
+                hosts_fx.status("node-1", running=[{"root": q1["root"], "queue": "jobs/q.txt", "name": "a1", "project": "proj-a"}],
+                                todo=n1_todo, plan=n1_plan)
+                # node-4：未开跑同池清单 q2（预计 now+4h+120s 完工，略晚于 q1）
+                n4_todo = [{"project": "proj-a", "root": q2["root"], "queue": "jobs/q.txt",
+                            "jobs": ["b1", "b2"], "deps": {}, "gang": {}, "pool": "p1", "held": None}]
+                n4_plan = {"t": now, "lanes": [{
+                    "kind": "queue", "project": "proj-a", "root": q2["root"], "queue": "jobs/q.txt",
+                    "stuck": None, "stuck_dep": None,
+                    "jobs": [
+                        {"name": "b1", "t0": now + 60, "t1": now + 7260},
+                        {"name": "b2", "t0": now + 7260, "t1": now + 14520},
+                    ],
+                }]}
+                hosts_fx.status("node-4", running=[], todo=n4_todo, plan=n4_plan)
+
+                w_n2 = hosts_fx.worker("node-2")
+                Path(w_n2.p.sched).write_text(json.dumps({"pool": "p1"}))
+                with mock.patch.dict(os.environ, {"LABMON_GPUS": "GPU-2:40000:40000", "LABMON_NO_NOTIFY": "1"}):
+                    w_n2.peer_t = 0
+                    w_n2.tick([], True)
+                    st_n2 = json.loads(Path(w_n2.p.status).read_text())
+            finally:
+                hosts_fx.close()
+
+            o_n2 = next(o for o in st_n2["offers"] if o["project"] == "proj-a" and not o.get("local"))
+            k_q1 = f"node-1|{q1['root']}|jobs/q.txt"
+            k_q2 = f"node-4|{q2['root']}|jobs/q.txt"
+            # ends 必须同时包含已开跑 q1 与未开跑 q2
+            self.assertIn(k_q1, o_n2["ends"])
+            self.assertIn(k_q2, o_n2["ends"])
+            self.assertAlmostEqual(o_n2["ends"][k_q2], round(now + 14520), delta=2)
+            # 抽行候选只允许来自已开跑的 node-1，绝不抽未开跑的 node-4
+            self.assertTrue(o_n2["jobs"])
+            self.assertTrue(all(j["host"] == "node-1" for j in o_n2["jobs"]), o_n2["jobs"])
+
+            # 送入 rebalance.suggest：若 node-2 非空（idle=False），因 node-4 的 q2 卡在 now+14520，整批无提前量，不虚报
+            o_n2_busy = dict(o_n2, idle=False)
+            pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "P1",
+                         "hosts": ["node-1", "node-2", "node-4"], "active_hosts": ["node-1", "node-2", "node-4"], "exclusive": True}}
+            scope_hosts = [{"id": "node-1"}, {"id": "node-2"}, {"id": "node-4"}]
+            board_hosts = [
+                {"id": "node-1", "label": "node-1", "worker_up": True, "pool_id": "p1", "pool_exclusive": True,
+                 "status": {"running": [{"root": q1["root"], "queue": "jobs/q.txt", "name": "a1", "gpus": ["GPU-1"]}],
+                            "todo": n1_todo, "plan": n1_plan, "offers": []}},
+                {"id": "node-2", "label": "node-2", "worker_up": True, "pool_id": "p1", "pool_exclusive": True,
+                 "status": dict(st_n2, offers=[o_n2_busy])},
+                {"id": "node-4", "label": "node-4", "worker_up": True, "pool_id": "p1", "pool_exclusive": True,
+                 "status": {"running": [], "todo": n4_todo, "plan": n4_plan, "offers": []}},
+            ]
+            self.assertEqual(RB.suggest(board_hosts, None, now, scope_hosts=scope_hosts, pool_map=pm), {})
+
+    def test_exclusive_pool_rebalance_and_pool_tick_align_under_member_weights(self):
+        """#544 端到端集成：多用户权重独占池（alice 权重 2 > bob 权重 1）全池忙时，
+        真实 offers → rebalance.suggest 推荐 node-2 可承接，pool.tick 全池忙落机同样选中 node-2（不再误落到整机更空的 node-4）。"""
+        import json
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from labmon import pool as PL
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from fixtures import Hosts  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            hosts_fx = Hosts(d)
+            try:
+                q_n1, q_n2_bob, q_n4_alice = hosts_fx.queues({
+                    "n1": ["a1|sleep 60   # vram=25 est_min=180", "a2|sleep 60   # vram=25 est_min=180",
+                           "a3|sleep 60   # vram=25 est_min=180", "a4|sleep 60   # vram=25 est_min=180"],
+                    "n2b": ["b1|sleep 60   # vram=25 est_min=30", "b2|sleep 60   # vram=25 est_min=180",
+                            "b3|sleep 60   # vram=25 est_min=180", "b4|sleep 60   # vram=25 est_min=180"],
+                    "n4a": ["c1|sleep 60   # vram=25 est_min=180", "c2|sleep 60   # vram=25 est_min=180"],
+                }, project="proj-a")
+                # 修正 q_n2_bob 所属项目为 proj-b（bob）
+                for q in (q_n1, q_n2_bob, q_n4_alice):
+                    os.makedirs(q["state"], exist_ok=True)
+                now = hosts_fx.now()
+                # node-1：proj-a（alice）长队 12h
+                n1_todo = [{"project": "proj-a", "root": q_n1["root"], "queue": "jobs/q.txt",
+                            "jobs": ["a1", "a2", "a3", "a4"], "deps": {}, "gang": {}, "pool": "p1", "held": None}]
+                n1_plan = {"t": now, "lanes": [{
+                    "kind": "queue", "project": "proj-a", "root": q_n1["root"], "queue": "jobs/q.txt",
+                    "stuck": None, "stuck_dep": None,
+                    "jobs": [
+                        {"name": "a1", "t0": now - 60, "t1": now + 10800, "run": True},
+                        {"name": "a2", "t0": now + 10800, "t1": now + 21600},
+                        {"name": "a3", "t0": now + 21600, "t1": now + 32400},
+                        {"name": "a4", "t0": now + 32400, "t1": now + 43200},
+                    ],
+                }]}
+                hosts_fx.status("node-1", running=[{"root": q_n1["root"], "queue": "jobs/q.txt", "name": "a1", "project": "proj-a"}],
+                                todo=n1_todo, plan=n1_plan)
+                # 共享盘历史用量：alice 与 bob 各用 4 卡·时，alice 权重 2（有效 2.0）< bob 权重 1（有效 4.0）
+                usage_rows = [
+                    {"t": now - 3600, "project": "proj-a", "name": "hist_a", "dur": 14400, "cards": 1, "rc": 0},
+                    {"t": now - 3600, "project": "proj-b", "name": "hist_b", "dur": 14400, "cards": 1, "rc": 0},
+                ]
+                (hosts_fx.home / "hosts" / "node-1" / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in usage_rows) + "\n")
+
+                sched_cfg = {"pool": "p1", "owner": {"proj-a": "alice", "proj-b": "bob"}, "person_weight": {"alice": 2.0, "bob": 1.0}}
+                w_n2 = hosts_fx.worker("node-2")
+                w_n4 = hosts_fx.worker("node-4")
+                with mock.patch("sys.stdout", mock.MagicMock()), mock.patch("sys.stderr", mock.MagicMock()):
+                    self.assertEqual(hosts_fx.m.main(["add", q_n2_bob["root"], "jobs/q.txt", "--host", "node-2", "--project", "proj-b", "--pool", "p1"]), 0)
+                    self.assertEqual(hosts_fx.m.main(["add", q_n4_alice["root"], "jobs/q.txt", "--host", "node-4", "--project", "proj-a", "--pool", "p1"]), 0)
+                Path(w_n2.p.sched).write_text(json.dumps(sched_cfg))
+                Path(w_n4.p.sched).write_text(json.dumps(sched_cfg))
+                with mock.patch.dict(os.environ, {"LABMON_GPUS": "GPU-X:40000:40000", "LABMON_NO_NOTIFY": "1"}):
+                    w_n2.peer_t = 0
+                    w_n2.tick(w_n2.registry(), True)
+                    st_n2 = json.loads(Path(w_n2.p.status).read_text())
+                    w_n4.peer_t = 0
+                    w_n4.tick(w_n4.registry(), True)
+                    st_n4 = json.loads(Path(w_n4.p.status).read_text())
+            finally:
+                hosts_fx.close()
+
+            pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "P1", "worker_home": str(d / "home"),
+                         "hosts": ["node-1", "node-2", "node-4"], "active_hosts": ["node-1", "node-2", "node-4"],
+                         "members": ["alice", "bob"], "member_weights": {"alice": 2, "bob": 1}, "exclusive": True}}
+            scope_hosts = [{"id": "node-1"}, {"id": "node-2"}, {"id": "node-4"}]
+            sw = {"owner": {"proj-a": "alice", "proj-b": "bob"}, "weight": {}, "focus": {}}
+            board_hosts = [
+                {"id": "node-1", "label": "node-1", "worker_up": True, "pool_id": "p1", "pool_exclusive": True,
+                 "status": {"t": now, "info": {"gpus": [{"i": 0, "uuid": "GPU-1"}]},
+                            "running": [{"root": q_n1["root"], "queue": "jobs/q.txt", "name": "a1", "project": "proj-a", "gpus": ["GPU-1"]}],
+                            "todo": n1_todo, "plan": n1_plan, "offers": [],
+                            "share": {"use": {"proj-a": 4.0, "proj-b": 4.0}, "weight": {}}}},
+                {"id": "node-2", "label": "node-2", "worker_up": True, "pool_id": "p1", "pool_exclusive": True, "status": st_n2},
+                {"id": "node-4", "label": "node-4", "worker_up": True, "pool_id": "p1", "pool_exclusive": True, "status": st_n4},
+            ]
+            # 1) rebalance.suggest 推荐拆到 pool:p1（node-2 可承接）
+            out = RB.suggest(board_hosts, None, now, sw=sw, scope_hosts=scope_hosts, pool_map=pm)
+            self.assertIn("proj-a", out)
+            self.assertEqual(out["proj-a"]["target"], "node-2")
+            self.assertIn("算力池 pool:p1（node-2 可承接", out["proj-a"]["text"])
+
+            # 2) 会话照做将拆分新清单提交到 pool:p1 后，pool.tick 全池忙落机同样选中 node-2
+            st_n2_with_ph = dict(st_n2, pool_t=now, pool_heads={"pool:p1|/data/proj-a|jobs/split.txt": {"pool": "pool:p1", "head": "a4", "n": 1}})
+            board_hosts[1]["status"] = st_n2_with_ph
+            regs = [{"host": "pool:p1", "queues": [{"root": "/data/proj-a", "jobs": "jobs/split.txt", "project": "proj-a"}]}]
+            # 构造真实 other_load 的 fit_fn：node-2 整机 until 更晚（约 9.5h），node-4 整机 until 更早（约 6h），全池忙 ok=False
+            from labmon.worker.pure import other_load
+            ld_n2 = other_load(st_n2, None)
+            ld_n4 = other_load(st_n4, None)
+            self.assertGreater(ld_n2["until"], ld_n4["until"])
+            fit_busy = lambda pcfg, it, hs: {
+                "head": "a4", "need": {"ngpu": 1}, "dur": 180,
+                "hosts": {
+                    "node-1": {"ok": False, "nofit": False, "free_cards": 0, "load": other_load(board_hosts[0]["status"], None)},
+                    "node-2": {"ok": False, "nofit": False, "free_cards": 0, "load": ld_n2},
+                    "node-4": {"ok": False, "nofit": False, "free_cards": 0, "load": ld_n4},
+                },
+            }
+            moves = []
+            all_h_cfg = [
+                {"id": "node-1", "worker_home": str(d / "home")},
+                {"id": "node-2", "worker_home": str(d / "home")},
+                {"id": "node-4", "worker_home": str(d / "home")},
+            ]
+            with mock.patch.object(PL.LS, "primary", return_value=True), \
+                 mock.patch.object(PL.CF, "all_hosts", return_value=all_h_cfg), \
+                 mock.patch.object(PL, "_proj_member", return_value=True), \
+                 mock.patch.object(PL.U, "_read", return_value={"users": {"alice": {"role": "user"}, "bob": {"role": "user"}}}), \
+                 mock.patch.object(PL.U, "people_of", return_value={"alice": ("alice", None), "bob": ("bob", None)}), \
+                 mock.patch.object(PL, "save_json"):
+                PL.tick(board_hosts, regs, sw, now, lan_ok=True, use_ssh=True, pool_map=pm, fcfg={},
+                        move_fn=lambda to, it, pid, rsn: moves.append(to), fit_fn=fit_busy)
+            self.assertEqual(moves, ["node-2"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,7 +40,7 @@ class OffersMixin:
                                                    if x.strip() and not re.match(r"\s*(export\s+)?QUEUE_(STATE|LOGS)=", x)) or None)
         return os.path.normpath(root), c[1]
 
-    def proj_lanes(self, host, todo, plan, running, held=(), include_pool=False, only_pool=None, pool_busy_only=False, external=()):
+    def proj_lanes(self, host, todo, plan, running, held=(), include_pool=False, only_pool=None, external=()):
         """一台主机上各清单还没跑完的部分与预计何时跑完（offers 用）：还会跑的行取那台状态里的 todo（list_state；本机取 self.todo），
         预计时刻取那台的推演（本机取这一次或假设的推演）。[{host, root, queue, project, pend [(任务, 资源提示, 推演的开始, 结束)], run（在跑那个的
         预计结束；没有在跑的为 0）, end, state, dep（unknown 是因为推演停在依赖上）, why, unread, pool, busy}]。
@@ -52,8 +52,8 @@ class OffersMixin:
           整批推不出（#25）。对方此刻超出预留的清单照常推演（forecast），不在这两种里；
         - 资源提示为 None：清单文件里没有这一行（刚剪过）或读不到清单（unread），不挪。同名的行取第一条（first_rows）。
         - include_pool（默认 False）：默认跳过算力池放的清单（#79）；offers 计算本机 own 与 try_move 时传 True 反映真实负载（#516）；
-          读取别的主机时池外主机传 include_pool=True（#498），同池主机传 include_pool=True, only_pool=self_pool, pool_busy_only=True，
-          仅纳入已在原机开跑（running 或 external 非空）的同池长清单，未开跑池清单留给 pool.tick 整条空闲窃取（#516）。
+          读取别的主机时池外主机传 include_pool=True（#498），同池主机传 include_pool=True, only_pool=self_pool，
+          保留同池未开跑清单参与 ends 整批完工时间计算，仅在 move_cands 抽行阶段跳过未开跑同池清单（留给 pool.tick 整条空闲窃取，#516/#544）。
         清单暂停（paused）、项目在那台暂停（pause）的不列：用户有意停的，不当成要均衡的活，也不算进整批何时跑完（同项目看板的全部完成）。
         running：(目录, 清单) → 在跑的任务名的集合（并行清单有几个，#147）；external：旧 gpu_queue.sh 在跑的 (目录, 清单) 集合（同 pool.py busy 口径）；
         held：等待项被临时指令挡住的 (目录, 清单)（那台状态的 waiting[].held；本机取 forecast 的等待请求）。"""
@@ -72,8 +72,6 @@ class OffersMixin:
                 if not include_pool:
                     continue
                 if only_pool is not None and lp_pool != only_pool:
-                    continue
-                if pool_busy_only and not busy:
                     continue
             rows = self.list_of(os.path.join(ln["root"], ln["queue"]))
             hs = _Q.first_rows(rows or [])
@@ -132,7 +130,7 @@ class OffersMixin:
             hd = {(w.get("root"), w.get("queue")) for w in st.get("waiting") or [] if w.get("held")}
             others += self.proj_lanes(
                 h, st.get("todo") or [], st.get("plan") or {}, run, hd,
-                include_pool=True, only_pool=self_pool, pool_busy_only=bool(self_pool), external=ext,
+                include_pool=True, only_pool=self_pool, external=ext,
             )
         for h, age, _, ln in self.peer_todo:      # 那台 worker 不在（续租、重启）：它的清单还会跑、看不到何时跑完，整批推不出（#25 第 8 条）
             # 算力池里待放的（#24）不算 worker 不在：放到哪台由看板定，不挡挪法建议
@@ -150,7 +148,7 @@ class OffersMixin:
         idle = self.idle(now)
         out = []
         allowed = self.allowed_projects()
-        for p in sorted({ln["project"] for ln in others if ln["pend"]}):
+        for p in sorted({ln["project"] for ln in others if ln["pend"] and not (self_pool and ln.get("pool") == self_pool and not ln.get("busy"))}):
             if allowed is not None and p not in allowed:
                 continue
             lns = [ln for ln in others if ln["project"] == p]
@@ -169,7 +167,7 @@ class OffersMixin:
                             else "这台在预备续租（%s），不接别处的任务" % _C.ovr_text(renew[0]) if renew
                             else "这台上本项目的清单推演不出何时跑完")
                 continue
-            cands, o["why"] = self.move_cands(lns, now, waiters, skip=idle)
+            cands, o["why"] = self.move_cands(lns, now, waiters, skip=idle, skip_idle_pool=self_pool)
             o["room"] = self.lane_room(p, cands, sum(len(ln["pend"]) for ln in lns), cx["base"], now)    # 这台吃不满、还能多开几条（#145）
             # 接在本机这个项目、与挪来的行同一种环境（目录与 .env）的清单里预计最早跑完的那条后面（推演里在排的才算）；没有就当新的一条
             # 若候选包含同池拆分来源，强制新建独立清单提交到 pool:<id>（lane=None），绝不塞进单机已有清单（#516）
@@ -337,7 +335,7 @@ class OffersMixin:
         self.local_moves(o, p, cands, q["key"], cx, now)
         return o if o["jobs"] else None
 
-    def move_cands(self, lns, now, waiters, skip=False):
+    def move_cands(self, lns, now, waiters, skip=False, skip_idle_pool=None):
         """offers 的候选：别的主机上这个项目的清单 lns 里（同机挪时是本机的清单），按“取此刻排得最晚的那条清单的队尾”挑出的几行（至多 MOVE_MAX），
         与挑不下去的原因。各候选带 host、root、queue、name、there（原处预计结束，跑不了为 None）、
         rest（挪走它后那条清单何时跑完：剩下的行与在跑的预计结束里最晚的）、h（资源提示）、i（在原清单里排第几）、lane（第几条清单）：前 k 行加进推演时按 (lane, i) 排，
@@ -347,12 +345,14 @@ class OffersMixin:
         有不在这批里的等着它就不挪：挪走后等它的何时开始会变。
         有清单原处何时放行说不出（state unknown）的一行也不挑：整批推不出，挪了也算不出提前多少。一批只取同一种环境（list_env：目录与 .env）的行。
         skip（接收方空着，Worker.idle，#62）：看板按行比、不要整批何时跑完，所以说不出何时放行的清单、队尾挪不动的清单（上面那些停的原因）
-        跳过这一条、接着看别的清单，不整批停；原因取第一条跳过的。"""
+        跳过这一条、接着看别的清单，不整批停；原因取第一条跳过的。
+        skip_idle_pool（同池 id，#544）：跳过未开跑（busy=False）的同池清单抽行（留给 pool.tick 整条空闲窃取，不建议人工拆/挪），但保留其参与 ends 与 unknown 判定。"""
         unk = next((ln for ln in lns if ln["state"] == "unknown"), None)
         if unk and not skip:
             return [], unk["why"]
         end = {i: ln["end"] for i, ln in enumerate(lns)}
-        left = {i: list(ln["pend"]) for i, ln in enumerate(lns) if ln["state"] != "unknown"}
+        left = {i: list(ln["pend"]) for i, ln in enumerate(lns)
+                if ln["state"] != "unknown" and not (skip_idle_pool and ln.get("pool") == skip_idle_pool and not ln.get("busy"))}
         out, why = [], unk and unk["why"]
         while True:
             xs = [i for i in left if left[i]]
