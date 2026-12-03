@@ -25,12 +25,13 @@ labmon queue add <主机|pool> <清单> --project <id> --line "名 | 命令" [--
 labmon queue rm <主机|pool> <清单> --project <id> --job <任务名>      # 受控原子移除未跑任务行（禁止删除运行中任务）
 labmon queue move --project <id> --from <主机|pool>:<清单> --to <主机|pool>:<清单> --job <任务名> [--before <任务名>]  # 同项目跨清单安全挪行，或同清单内原子重排（省 --before 置尾）
 labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]  # 受控终止单个运行中任务（进程组 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排，禁止自行 SSH kill）
+labmon queue retry <主机|pool> <清单> --project <id> (--job <任务名> [...] | --all-failed)  # 受控重跑失败任务（锁内校验无环、删 .failed/.rc 并唤醒休眠清单，禁止自行 SSH 删 .failed）
 ```
 
 - 统一使用 labmon worker 管理队列，不自建旧式脚本。
-- **队列操作一律走 `labmon queue new / par / add / rm / move`**：无论是新建清单与配套 `.env`、调整头部 `# labmon: par=N` 并行数，还是增删任务行与跨清单挪行，**一律通过受控队列命令完成**（内置语法/重名/成环与并行窗口死锁校验、权限隔离、路径围栏、防覆盖与远端 `flock` 原子替换，且记入审计日志），**不要再直接 SSH 手改或手写队列 `.txt` / `.env` 文件**。底层仍以共享盘/服务器上的 `.txt` 为唯一真相源。
+- **队列操作一律走 `labmon queue new / par / add / rm / move / retry`**：无论是新建清单与配套 `.env`、调整头部 `# labmon: par=N` 并行数、增删与跨清单挪行，还是重跑失败任务，**一律通过受控队列命令完成**（内置语法/重名/成环与并行窗口死锁校验、权限隔离、路径围栏、防覆盖、休眠唤醒与远端 `flock` 原子操作，且记入审计日志），**不要再直接 SSH 手改队列 `.txt` / `.env` 或手动删除 `.failed`**。底层仍以共享盘/服务器上的 `.txt` 为唯一真相源。
 - **一条清单只归一台**：将已有清单 `worker add` 到新主机等于**从原主机搬走**。需多机并行时，直接用 `labmon queue new <目标主机|pool> <新清单.txt> --env-from <已有清单.txt> [--par N] --project <id>` 一键新建带独立 `QUEUE_STATE`/`QUEUE_LOGS` 的清单并完成登记。
-- 失败任务留 `<状态目录>/<名称>.failed` 并跳过，修复后删除该 `.failed` 文件即自动重跑（若清单已跑空休眠且未改动清单内容，需 `touch` 清单文件或重新 `worker add` 唤醒）。
+- 失败任务留 `<状态目录>/<名称>.failed` 并跳过，修复后执行 `labmon queue retry <主机|pool> <清单> --project <id> --job <名称>`（或 `--all-failed` 重跑整条清单的全部失败任务）即可受控重跑并自动唤醒休眠清单，无需手动删 `.failed` 或 `touch`。
 
 ## 文件放哪
 
@@ -91,7 +92,7 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
 
 - `est_min`：按独占单卡耗时评估，不要人为虚报或压低（worker 会参考同类任务实际耗时自动折算）。修改 `est_min` 直接在清单修改即可，无需更换任务名或 tag。
 - `vram=` / `ram=`：新任务初次给出估值；已有运行记录后 worker 优先按实测放行。
-- **OOM 自动抬高估计与重排**：发生 OOM 时 worker 自动抬高同类任务估计值封顶，但不自动重排该任务；确认非程序错误后删除相应 `.failed` 文件即可重排，成功后恢复实测值，无需改 `vram=` 或换 tag。
+- **OOM 自动抬高估计与重排**：发生 OOM 时 worker 自动抬高同类任务估计值封顶，但不自动重排该任务；确认非程序错误后执行 `labmon queue retry` 重跑即可，成功后恢复实测值，无需改 `vram=` 或换 tag。
 - `cpus=`：
   - 容器配额计算以 `labmon worker status <主机>` 的 CPU 配额与可用核为准，不看宿主机 `nproc`。
   - 多线程或自定义 DataLoader 的任务首次运行务必声明 `cpus=`（建议取配额 ÷ 计划并发车道数）。若未设置且无历史，worker 默认仅按 1 核记账。
@@ -123,7 +124,7 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
 
 - 多机分布式任务各 rank 分别在各自所在主机的清单中声明，行尾标注完全相同的 `gang=组名:人数`（例如 `gang=ddp_a:2`），worker 会在所有成员均留足资源时同步放行。
 - 各成员必须分别放在**不同**的清单中；清单登记时必须指定 `--stop term`。
-- rendezvous（如 `MASTER_ADDR` 与初始化文件）由项目脚本自行建立；若某成员失败则其余成员会被终止并均记 `.failed`（修好后需清理各成员 `.failed` 标记），而暂停或未跟上开跑则自动停下重排。
+- rendezvous（如 `MASTER_ADDR` 与初始化文件）由项目脚本自行建立；若某成员失败则其余成员会被终止并均记 `.failed`（修好后用 `labmon queue retry` 重跑各成员），而暂停或未跟上开跑则自动停下重排。
 
 ## 占位任务（等待外部条件）
 

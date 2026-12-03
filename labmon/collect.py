@@ -1215,7 +1215,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                                     f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）{why}{tail}" if j.get("killed")
                                     else f"任务失败：{j['id']}（{where}）{why}{tail}"))
             else:
-                redo = f"要重跑请删除 {lane.get('state_dir') or '状态目录'}/{j['id']}.failed"
+                q_host = lane.get("host") or q.get("host") or "<主机|pool>"
+                q_file = lane.get("queue") or q.get("jobs") or "<清单>"
+                redo = f"要重跑请执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job {j['id']}"
                 alerts.append(alert(f"failed:{j['id']}", "agent",
                                     f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}" if j.get("killed")
                                     else f"任务失败：{j['id']}（{where}）；{redo}"))

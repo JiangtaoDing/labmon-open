@@ -27,10 +27,11 @@ from .records import log_events
 from .state import snapshot
 from .worker import common as WC
 from .worker import deps as WD
+from .worker import osutil as WOS
 from .worker import pure as WP
 from .worker import queue as WQ
 
-QUEUE_MAX_BYTES = 256 * 1024   # POST /api/queue/{add,rm,move,par,new,kill} 请求体上限（256 KiB）
+QUEUE_MAX_BYTES = 256 * 1024   # POST /api/queue/{add,rm,move,par,new,kill,retry} 请求体上限（256 KiB）
 MAX_BATCH_LINES = 500          # 单次批量追加/移除/挪行上限
 MAX_NAME_LEN = 128             # 单个任务名长度上限
 _QUEUE_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -896,11 +897,10 @@ _REMOTE_COMMON = (
     "    txt = ''\n"
     "    if os.path.exists(envf):\n"
     "        try:\n"
-    "            txt = open(envf).read()\n"
+    "            txt = open(envf, encoding='utf-8', errors='replace').read()\n"
     "        except OSError:\n"
     "            txt = ''\n"
-    "    m = re.search(r'^QUEUE_STATE=(\"[^\"]*\"|\\'[^\\']*\\'|\\S+)', txt, re.M)\n"
-    "    rel = m.group(1).strip('\"\\'') if m else 'results/_queue'\n"
+    "    rel = (parse_dotenv(txt).get('QUEUE_STATE') or '').strip() or 'results/_queue'\n"
     "    return os.path.join(root, os.path.expanduser(rel))\n"
     "def _read_state(st_dir):\n"
     "    cur, done, failed = set(), set(), set()\n"
@@ -1033,7 +1033,19 @@ _REMOTE_COMMON = (
     "            path = find_cycle(w_adj) or ('%s → %s → %s' % (win[0], outside[0], win[0]))\n"
     "            return '%s（并行窗口 par=%d 被占满：窗口内任务 %s 均在等窗口外靠后的任务，请将上游行挪到前面）' % (path, par, '、'.join(win))\n"
     "    return None\n"
-) + inspect.getsource(WP.par_window_blocks) + "\n" + inspect.getsource(WP.list_dep_marks) + "\n" + inspect.getsource(WP.merge_dep_state) + "\n"
+) + (
+    f"_DOTENV_KEY_RE = re.compile({WOS._DOTENV_KEY_RE.pattern!r})\n"
+    f"_VAR_EXP_RE = re.compile({WOS._VAR_EXP_RE.pattern!r})\n"
+    + inspect.getsource(WOS.is_windows) + "\n"
+    + inspect.getsource(WOS._env_get) + "\n"
+    + inspect.getsource(WOS._env_set) + "\n"
+    + inspect.getsource(WOS.merge_env) + "\n"
+    + inspect.getsource(WOS._expand_dotenv_vars) + "\n"
+    + inspect.getsource(WOS.parse_dotenv) + "\n"
+    + inspect.getsource(WP.par_window_blocks) + "\n"
+    + inspect.getsource(WP.list_dep_marks) + "\n"
+    + inspect.getsource(WP.merge_dep_state) + "\n"
+)
 
 _REMOTE_LS = _REMOTE_COMMON + (
     "cfg = json.loads(sys.stdin.read())\n"
@@ -1151,6 +1163,70 @@ _REMOTE_RM = _REMOTE_COMMON + (
     "        f.write(new_txt)\n"
     "    os.replace(tmp, jp)\n"
     "print(json.dumps({'ok': True, 'removed': names, 'remaining': len(_parse_lines(new_txt))}, ensure_ascii=False))\n"
+)
+
+_REMOTE_RETRY = _REMOTE_COMMON + (
+    "cfg = json.loads(sys.stdin.read())\n"
+    "root, jobs, project = cfg['root'], cfg['jobs'], cfg['project']\n"
+    "names = list(cfg.get('names') or [])\n"
+    "all_failed = bool(cfg.get('all_failed'))\n"
+    "jp = os.path.join(root, jobs)\n"
+    "if not os.path.isfile(jp):\n"
+    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单文件不存在：%s' % jp}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "lk_path = jp + '.lock'\n"
+    "with open(lk_path, 'w') as lk:\n"
+    "    try:\n"
+    "        fcntl.flock(lk, fcntl.LOCK_EX)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    txt = open(jp).read()\n"
+    "    st_dir = _env_state(root, jobs)\n"
+    "    cur, done, failed = _read_state(st_dir)\n"
+    "    parsed = _parse_lines(txt)\n"
+    "    present_order = list(dict.fromkeys(nm for _, nm, _, _ in parsed))\n"
+    "    present = set(present_order)\n"
+    "    if all_failed:\n"
+    "        targets = [nm for nm in present_order if nm in failed and nm not in cur and nm not in done]\n"
+    "        if not targets:\n"
+    "            print(json.dumps({'ok': True, 'retried': [], 'all_failed': True}, ensure_ascii=False))\n"
+    "            sys.exit(0)\n"
+    "    else:\n"
+    "        missing = [n for n in names if n not in present]\n"
+    "        if missing:\n"
+    "            print(json.dumps({'ok': False, 'code': 404, 'error': '清单中找不到任务：%s' % '、'.join(missing)}, ensure_ascii=False))\n"
+    "            sys.exit(2)\n"
+    "        busy = [n for n in names if n in cur]\n"
+    "        if busy:\n"
+    "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务正在运行中，禁止重跑：%s' % '、'.join(busy)}, ensure_ascii=False))\n"
+    "            sys.exit(2)\n"
+    "        already_done = [n for n in names if n in done]\n"
+    "        if already_done:\n"
+    "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务已完成（.done），不能用 queue retry 重跑：%s' % '、'.join(already_done)}, ensure_ascii=False))\n"
+    "            sys.exit(2)\n"
+    "        not_failed = [n for n in names if n not in failed]\n"
+    "        if not_failed:\n"
+    "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务未处于失败状态（缺少 .failed）：%s' % '、'.join(not_failed)}, ensure_ascii=False))\n"
+    "            sys.exit(2)\n"
+    "        targets = names\n"
+    "    new_failed = failed - set(targets)\n"
+    "    cyc = _check_cycle(txt, project, done, new_failed, cur)\n"
+    "    if cyc:\n"
+    "        print(json.dumps({'ok': False, 'code': 400, 'error': '恢复待跑后依赖成环，已拒绝重跑：%s' % cyc}, ensure_ascii=False))\n"
+    "        sys.exit(2)\n"
+    "    for n in targets:\n"
+    "        for ext in ('.rc', '.failed'):\n"
+    "            fp = os.path.join(st_dir, n + ext)\n"
+    "            if os.path.exists(fp):\n"
+    "                try:\n"
+    "                    os.remove(fp)\n"
+    "                except FileNotFoundError:\n"
+    "                    pass\n"
+    "    st0 = os.stat(jp)\n"
+    "    os.utime(jp, None)\n"
+    "    if os.stat(jp).st_mtime_ns == st0.st_mtime_ns:\n"
+    "        os.utime(jp, ns=(st0.st_atime_ns, st0.st_mtime_ns + 1000000000))\n"
+    "print(json.dumps({'ok': True, 'retried': targets, 'all_failed': all_failed}, ensure_ascii=False))\n"
 )
 
 _REMOTE_EXTRACT = _REMOTE_COMMON + (
@@ -1678,6 +1754,67 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
     return {
         "ok": True, "host": target["host"], "root": target["root"], "jobs": target["jobs"],
         "project": project, "removed": removed, "remaining": res.get("remaining"),
+        "out": f"[labmon] {msg}\n",
+    }
+
+
+def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
+               job_names: list[str] | None = None, *, all_failed: bool = False,
+               root: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
+    """受控重跑已登记队列中的失败任务（#409）：
+    - 在远端清单 flock 内校验任务在清单中、未运行、未 .done 且存在 .failed（all_failed=True 时扫全表失败任务）；
+    - 复用 _check_cycle 复核恢复待跑后的依赖无环；
+    - 删除 .failed（及旧 .rc），随后 os.utime 触碰清单文件唤醒休眠队列并记审计日志。"""
+    try:
+        LS.need("修改队列清单")
+    except CF.ConfigError as e:
+        raise QueueError(409, str(e)) from e
+    has_names = bool(job_names)
+    if all_failed and has_names:
+        raise QueueError(400, "不能同时指定任务名与 --all-failed")
+    clean_names: list[str] = []
+    if not all_failed:
+        if not isinstance(job_names, list) or not job_names:
+            raise QueueError(400, "至少指定一个要重跑的任务名，或使用 --all-failed")
+        if len(job_names) > MAX_BATCH_LINES:
+            raise QueueError(400, f"单次最多重跑 {MAX_BATCH_LINES} 条任务")
+        clean_names = list(dict.fromkeys(validate_job_name(n) for n in job_names))
+
+    snap = snapshot() if snap is None else snap
+    target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
+    if clean_names:
+        snap_run = _snap_running_names(
+            snap, target["root"], target["jobs"],
+            host=target["host"], home=target["home"], standalone=target.get("standalone", False),
+        )
+        busy = [n for n in clean_names if n in snap_run]
+        if busy:
+            raise QueueError(409, f"任务正在运行中，禁止重跑：{'、'.join(busy)}")
+
+    res = _run_remote(target["host"], target["home"], _REMOTE_RETRY, {
+        "root": target["root"], "jobs": target["jobs"], "project": project,
+        "names": clean_names, "all_failed": bool(all_failed),
+    }, ssh_fn=ssh_fn, op="queue_retry", who=who)
+
+    retried = list(res.get("retried") or [])
+    actor = who.name if who else "system"
+    if not retried:
+        msg = f"{target['host']} 的 {target['jobs']} 当前没有可重跑的失败任务"
+        return {
+            "ok": True, "host": target["host"], "root": target["root"], "jobs": target["jobs"],
+            "project": project, "retried": [], "all_failed": bool(all_failed),
+            "out": f"[labmon] {msg}\n",
+        }
+    msg = (f"{actor} 重跑 {target['host']} 的 {target['jobs']} 中 {len(retried)} 条失败任务：{'、'.join(retried[:5])}"
+           + (f" 等 {len(retried)} 条" if len(retried) > 5 else ""))
+    log_events([{
+        "kind": "queue_edit", "host": target["host"], "project": project,
+        "action": "retry", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
+        "jobs": retried, "msg": msg,
+    }])
+    return {
+        "ok": True, "host": target["host"], "root": target["root"], "jobs": target["jobs"],
+        "project": project, "retried": retried, "all_failed": bool(all_failed),
         "out": f"[labmon] {msg}\n",
     }
 

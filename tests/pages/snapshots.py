@@ -90,7 +90,7 @@ def _host_a() -> dict:
         w("beta_eval_s1", "proj-b", root_b, q_b, "CPU 不够：要 8 核（同名 近 3 次峰值 ×1.1），按记账只剩 2.0 核（配额 17）", NOW - 20 * 60,
           {"n": 3, "focus": False, "ratio": 1.6, "barrier": False}, None, cpu_wait=900),
         w("beta_eval_s2", "proj-b", root_b, q_b, "被临时指令挡住：pause", None, None, None, held="pause"),
-        w("beta_eval_s3", "proj-b", root_b, q_b, "等的 beta_prep 跑失败了，不会放行：修好重跑（删掉它的 .failed）后接着等；不等了就删掉这一行的 after=",
+        w("beta_eval_s3", "proj-b", root_b, q_b, "等的 beta_prep 跑失败了，不会放行：修好后用 labmon queue retry 重跑它即接着等；不等了就删掉这一行的 after=",
           None, None, None, dep="failed"),                                                                                  # 卡在依赖上
         w(None, "proj-b", "/data/me/proj-b/old", "jobs/old.txt", "被旧 gpu_queue 占着", NOW - H, None, None),                   # 整条队列受阻
         w("alpha_need_w0", "proj-a", root_a, q_a, "缺本地文件：/tmp/cache/w0.pt（续租、容器重启会清空本地盘；补好文件，或在命令里先 [ -f 文件 ] || 重新生成）", NOW - 300, None, None, miss=True)]
@@ -699,7 +699,7 @@ def project() -> dict:
     return {"schema": 2, "id": "proj-a", "title": "Alpha 实验", "generated": NOW, "refresh": 60, "interval": 120,
             "hosts": hosts, "lanes": lanes, "jobs": jobs, "groups": groups,
             # 告警给谁看（collect.alert 的 to，#142）：失败、空转、挪法建议只给实验会话（页面上折叠）；借用约定挡住两边都要（page 给用户）
-            "alerts": [{"key": "failed:alpha_probe_s9", "to": "agent", "msg": "任务被终止（退出码 137）：alpha_probe_s9（srv-a 车道 1）；要重跑请删除 /data/me/proj-a/q1/results/_queue/alpha_probe_s9.failed"},
+            "alerts": [{"key": "failed:alpha_probe_s9", "to": "agent", "msg": "任务被终止（退出码 137）：alpha_probe_s9（srv-a 车道 1）；要重跑请执行 labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9"},
                        {"key": "gpu_idle:srv-b:1793770000", "to": "agent", "msg": "srv-b：还有 1 个任务未完成，GPU 利用率已 15 分钟低于 5%（车道 1 等待中：等 beta_eval_s7 跑完）"},
                        {"key": "borrow_cut:b3:srv-b:1793700000", "to": "both", "msg": "srv-b（借 OWNER） 车道 2 还有 2 个任务不会在这台放行：约定归还 11-14 09:00 前跑不完（估 330 分钟）；"
                         "换到别的在用主机（labmon worker add）；截止取的是 OWNER 的租期到期，提前 1 小时，延长约定推不迟它",

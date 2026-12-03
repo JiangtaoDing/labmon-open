@@ -672,7 +672,7 @@ class LocalQueueTest(unittest.TestCase):
         fa = next(a for a in snap["alerts"] if a["key"] == "failed:k_job")
         msg = fa["msg"]
         self.assertIn("被终止", msg)
-        self.assertIn("k_job.failed", msg)
+        self.assertIn("labmon queue retry here jobs/q.txt --project out --job k_job", msg)
         self.assertEqual(fa["to"], "agent")                                    # 重跑失败的是实验会话的事：页面上不算告警数（#142）
         self.assertNotIn(msg, C.user_alerts(snap["alerts"]))
         self.assertNotIn("x_", {g["id"] for g in snap["groups"]})

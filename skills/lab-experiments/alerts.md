@@ -18,7 +18,7 @@
 
 ## 任务
 
-- `failed:<任务>`：执行 `labmon status` 查看退出码、错误日志位置与日志末尾；若确认是 OOM 被杀（提示中含“同类下次估计抬高”），worker 已自动调整估计值，直接删除 `<状态目录>/<名称>.failed` 重排即可，无需手动修改 `vram=` 或更换 tag。若任务在主机续租或换新容器后因缺少 `$LABMON_CACHE` 预热文件/环境而秒挂，说明下游只写了 `after=` 漏写 `needs=` 或未做幂等检查重建——按 [lists.md](lists.md#文件放哪) 补齐 `needs=`（或命令开头幂等重建），删除对应 `.failed`（如需重跑前置则一并删除前置 `.done`）后再重排。若代码已修复内存/显存泄漏或大幅瘦身、但旧历史尖峰或 OOM 下限仍卡死队首无法先跑出 3 次低峰触发自动滑出，**严禁改名或换 tag 绕开**，请执行 `labmon worker reset-hist <主机|pool|all> --project <id> [--tag <tag>] [--name <任务名或前缀>]`（`--tag` 与 `--name` 至少指定一个）写入时间戳水印，使旧峰值与 OOM 下限在下一轮失效（不删 `usage.jsonl`，不影响时间线、公平份额与时长统计）。
+- `failed:<任务>`：执行 `labmon status` 查看退出码、错误日志位置与日志末尾；若确认是 OOM 被杀（提示中含“同类下次估计抬高”），worker 已自动调整估计值，直接执行 `labmon queue retry <主机|pool> <清单> --project <id> --job <名称>`（或 `--all-failed`）重跑即可，无需手动修改 `vram=` 或更换 tag。若任务在主机续租或换新容器后因缺少 `$LABMON_CACHE` 预热文件/环境而秒挂，说明下游只写了 `after=` 漏写 `needs=` 或未做幂等检查重建——按 [lists.md](lists.md#文件放哪) 补齐 `needs=`（或命令开头幂等重建），再用 `labmon queue retry` 重跑失败任务（如需重跑已完成前置则按需处理前置）。若代码已修复内存/显存泄漏或大幅瘦身、但旧历史尖峰或 OOM 下限仍卡死队首无法先跑出 3 次低峰触发自动滑出，**严禁改名或换 tag 绕开**，请执行 `labmon worker reset-hist <主机|pool|all> --project <id> [--tag <tag>] [--name <任务名或前缀>]`（`--tag` 与 `--name` 至少指定一个）写入时间戳水印，使旧峰值与 OOM 下限在下一轮失效（不删 `usage.jsonl`，不影响时间线、公平份额与时长统计）。
 - `cpu_low:<来源>:<类>`：任务跑满分配核数但 GPU 利用率低（核给少了）。将清单中尚未开跑的同类任务调整为建议的 `cpus=`（不得超过单机配额），确保程序根据环境变量 `$LABMON_CPUS` 设定线程与 DataLoader 进程数。若任务因确定性等原因需锁单线程，可在队列 `.env` 或命令行显式设置 `OMP_NUM_THREADS=1`（或历史已验证加核仍未吃核），worker 会自动抑制 `cpu_low`。
 - `cpu_high:<来源>:<类>`：清单声明的 `cpus=` 远大于实测峰值。运行满 3 次后 worker 会自动按实测记账，**无需修改清单**；若需立刻释放核配额可调小未开跑任务的 `cpus=`。若任务属于“前段 GPU 训练 + 后段纯 CPU 核验”这类多阶段流程，请拆成两行并用 `after=` 串起（后段写 `gpus=0 vram=0`），既不占 GPU 槽位也不互相拉扯核数。
 - `noprogress:<任务>:…`：运行超时且一直没有有效进度更新（未输出 `PROGRESS k/N` 或仅停在 `0/1` / `0/N` 未推进到 `k > 0`）；若同时严重超估时且日志连续静默满 `1h / 2h / 4h / 8h`，会按阶梯后缀（`:1h` 等）再次唤醒 `labmon wait`。通过 `labmon status` 确认日志与 CPU 是否活跃：仍在推进则切勿终止，给未开跑的脚本按 [lists.md](lists.md#进度行必须) 补齐随真实 epoch/step 推进的 `PROGRESS k/N`（严禁用外层 shell `PROGRESS 0/1` / `1/1` 假壳应付）；若确认卡死且不再推进，可用 `labmon queue kill` 受控终止并排查，避免继续阻塞依赖或同批等待。
@@ -30,7 +30,7 @@
 - `gpu_idle:<主机>:…`：检查车道是否有任务因暂停、依赖或缺少任务而空置。
 - `lock_dead:<车道>:…`：worker 进程丢失（通常为容器重启）。执行 `labmon records --host <主机>` 核实，必要时请用户执行 `labmon worker start <主机>` 重新拉起。
 - `cpu:<车道>`：队首因 CPU 核配额不足受阻满 10 分钟。若提示“记账比实测多”，等待系统自动回收实测值；若因主机配额不足，减小清单 `cpus=` 或更换主机，严禁改填 `cpus=0` 或绕过 labmon 直接起进程。
-- `dep:<车道>:…`：依赖任务未就绪。若前置失败，修复后删除前置的 `.failed` 重跑；若依赖成环或名称写错，修正清单中的 `after=` 配置。
+- `dep:<车道>:…`：依赖任务未就绪。若前置失败，修复后用 `labmon queue retry` 重跑前置任务；若依赖成环或名称写错，修正清单中的 `after=` 配置。
 - `state_dir_dup:<状态目录>`：同一项目下有两条及以上不同活跃清单车道共用同一个 `QUEUE_STATE` 状态目录（如历史遗留或登记后手动修改 `.env`），会导致 `current` 与 `.done` 互相覆盖、车道进度与状态重复/错乱。按告警列出的冲突车道核对分工：多余登记用 `labmon worker rm` 摘除；若确需保留多条车道，为新清单旁 `.env` 配置独立的 `QUEUE_STATE`（与 `QUEUE_LOGS`）后重新 `labmon worker add`。
 - 推演提示“排不上/推不出开始时间”：根据提示调整资源参数或更换可用主机，禁止干扰其他项目任务。
 

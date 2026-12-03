@@ -18,7 +18,7 @@ module.exports = function register(ctx) {
     has(h, "⚠ 1 条告警", "告警数不算只给实验会话的");
     const ag = h.slice(h.indexOf('<details class="agal'), h.indexOf("</details>", h.indexOf('<details class="agal')));
     has(ag, "给实验会话的提示 3 条"); ok(!/<details class="agal[^>]*\bopen\b/.test(ag), "给实验会话的提示该默认折叠");
-    for (const s of ["alpha_probe_s9.failed", "GPU 利用率已 15 分钟", run(P, "esc(D.rebalance.text)")]) has(ag, s, "折叠里该有：" + s);
+    for (const s of ["labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9", "GPU 利用率已 15 分钟", run(P, "esc(D.rebalance.text)")]) has(ag, s, "折叠里该有：" + s);
     ok(!ag.includes("不会在这台放行"), "两边都要的不该再进折叠");
     run(P, 'SS.set("agal", true); render()'); ok(/<details class="agal[^>]*\bopen\b/.test(app(P)), "展开过的重画后照旧展开");
     run(P, 'SS.set("agal", false); render()');

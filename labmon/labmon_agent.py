@@ -78,6 +78,7 @@ ALLOWED_OPS = frozenset({
     "queue_new",
     "queue_rollback_new",
     "queue_kill",
+    "queue_retry",
     "job_log",
     "project_worker_state",
     "sync_put",
@@ -1830,6 +1831,58 @@ class LabmonAgent:
             new_txt = "\n".join(kept) + ("\n" if kept else "")
             _write_atomic(jp, new_txt)
         return {"ok": True, "rc": 0, "data": {"ok": True, "removed": names, "remaining": len(_parse_queue_lines(new_txt))}}
+
+    def _op_queue_retry(self, p: dict) -> dict:
+        root, jobs, project = p["root"], p["jobs"], p["project"]
+        names = list(p.get("names") or [])
+        all_failed = bool(p.get("all_failed"))
+        jp = _safe_join(root, jobs)
+        if not jp or not os.path.isfile(jp):
+            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
+        with self._file_lock(jp + ".lock"):
+            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+            cur, done, failed = _read_queue_state(st_dir)
+            parsed = _parse_queue_lines(txt)
+            present_order = list(dict.fromkeys(nm for _, nm, _, _ in parsed))
+            present = set(present_order)
+            if all_failed:
+                targets = [nm for nm in present_order if nm in failed and nm not in cur and nm not in done]
+                if not targets:
+                    return {"ok": True, "rc": 0, "data": {"ok": True, "retried": [], "all_failed": True}}
+            else:
+                missing = [n for n in names if n not in present]
+                if missing:
+                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单中找不到任务：%s" % "、".join(missing)}}
+                busy = [n for n in names if n in cur]
+                if busy:
+                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务正在运行中，禁止重跑：%s" % "、".join(busy)}}
+                already_done = [n for n in names if n in done]
+                if already_done:
+                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务已完成（.done），不能用 queue retry 重跑：%s" % "、".join(already_done)}}
+                not_failed = [n for n in names if n not in failed]
+                if not_failed:
+                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务未处于失败状态（缺少 .failed）：%s" % "、".join(not_failed)}}
+                targets = names
+            new_failed = failed - set(targets)
+            cyc = _check_cycle(txt, project, done, new_failed, cur, worker_home=self.worker_home)
+            if cyc:
+                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "恢复待跑后依赖成环，已拒绝重跑：%s" % cyc}}
+            for n in targets:
+                # 先删除旧 .rc，最后删除 .failed，防止队列未休眠时 worker 抢先启动新实例并被误删新 .rc
+                for ext in (".rc", ".failed"):
+                    fp = os.path.join(st_dir, n + ext)
+                    if os.path.exists(fp):
+                        try:
+                            os.remove(fp)
+                        except FileNotFoundError:
+                            pass
+            st0 = os.stat(jp)
+            os.utime(jp, None)
+            if os.stat(jp).st_mtime_ns == st0.st_mtime_ns:
+                os.utime(jp, ns=(st0.st_atime_ns, st0.st_mtime_ns + 1000000000))
+        return {"ok": True, "rc": 0, "data": {"ok": True, "retried": targets, "all_failed": all_failed}}
 
     def _op_queue_reorder(self, p: dict) -> dict:
         root, jobs, project = p["root"], p["jobs"], p.get("project", "")

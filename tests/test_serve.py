@@ -2119,6 +2119,7 @@ class AuthTest(unittest.TestCase):
             ("/api/queue/new", {"project": "p-boss", "host": "ext-amy", "jobs": "q.txt"}),
             ("/api/queue/add", {"project": "p-boss", "host": "ext-amy", "jobs": "q.txt", "lines": ["j1 | echo hi"]}),
             ("/api/queue/kill", {"project": "p-boss", "host": "ext-amy", "job": "j1"}),
+            ("/api/queue/retry", {"project": "p-boss", "host": "ext-amy", "jobs": "q.txt", "names": ["j1"]}),
             ("/api/override/drain", {"target": "ext-amy"}),
             ("/api/override/pause", {"target": "p-boss", "hosts": ["ext-amy"]}),
             ("/api/project/init", {"host": "ext-amy", "name": "p-boss"}),

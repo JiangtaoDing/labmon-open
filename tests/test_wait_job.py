@@ -71,7 +71,7 @@ class JobStateTest(unittest.TestCase):
         s = js(psnap([job("z", "a", "failed", end_ts=now - 60, killed=137)], lanes), "z", [])
         self.assertEqual(s["st"], "failed")
         self.assertIn("被信号终止（退出码 137）", s["text"])
-        self.assertIn("要重跑删掉 /r/a/state/z.failed", s["text"])
+        self.assertIn("要重跑请执行 labmon queue retry 29 <清单> --project p1 --job z", s["text"])
         # 快照里没有（车道收起了）：用量记录里最后一次，停下重排的不算
         rows = [("29", {"n": "w", "p": "p1", "st": "failed", "s": now - 9000, "t": now - 8000, "root": "/r", "queue": "q.txt"}),
                 ("27", {"n": "w", "p": "p1", "st": "done", "s": now - 4000, "t": now - 3000, "root": "/r", "queue": "q.txt"}),

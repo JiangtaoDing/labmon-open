@@ -265,7 +265,10 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
         if ln.get("type") == "ephemeral":
             art = f"；产物目录 {j['artifact_dir']}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）" if j.get("artifact_dir") else ""
             return {"st": "failed", "text": f"{how}{at}{took}（{where(ln)}）{art}"}
-        redo = f"；要重跑删掉 {ln.get('state_dir') or '状态目录'}/{name}.failed"
+        q_host = ln.get("host") or "<主机|pool>"
+        q_file = ln.get("queue") or "<清单>"
+        pid_arg = f" --project {snap['id']}" if snap.get("id") else ""
+        redo = f"；要重跑请执行 labmon queue retry {q_host} {q_file}{pid_arg} --job {name}"
         return {"st": "failed", "text": f"{how}{at}{took}（{where(ln)}）{log}{redo}"}
     rs = [(h, r) for h, r in rows if r.get("st") in ("done", "failed")]
     if rs:

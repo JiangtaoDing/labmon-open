@@ -830,7 +830,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
             o.p(f"  {j['id']}（{where(j)}）：{start}" + (f"，{fmt_time(j['eta_ts'])} 结束" if j.get("eta_ts") else ""))
     failed = sorted((j for j in jobs if j.get("status") == "failed"), key=lambda j: -(j.get("end_ts") or 0))
     if failed:
-        o.p(f"失败（{len(failed)} 个" + ("，列最近 5 个" if len(failed) > 5 else "") + "；修好后删状态目录里的 <名称>.failed 重跑）：")
+        o.p(f"失败（{len(failed)} 个" + ("，列最近 5 个" if len(failed) > 5 else "") + "；修好后用 labmon queue retry <主机|pool> <清单> --job <任务名> 或 --all-failed 重跑）：")
         for j in failed[:5]:
             ln = lanes.get(j.get("lane")) or {}
             log = f"{ln['logs_dir']}/{j['id']}.log" if ln.get("logs_dir") else ""

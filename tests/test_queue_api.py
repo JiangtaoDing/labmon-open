@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -34,6 +35,7 @@ from labmon import users as U  # noqa: E402
 from labmon import workerctl as WCTL  # noqa: E402
 from labmon.worker import cli as WCLI  # noqa: E402
 from labmon.worker import common as WC  # noqa: E402
+from labmon.worker import pure as WP  # noqa: E402
 
 
 class QueueValidationTest(unittest.TestCase):
@@ -1365,6 +1367,11 @@ class QueueOpsAndServerTest(unittest.TestCase):
                         "project": "pa", "host": "h1", "job": "j2",
                     }))
                 self.assertEqual(cm.exception.code, 409)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/queue/retry", {
+                        "project": "pa", "host": "h1", "jobs": "q1.txt", "names": ["j1"],
+                    }))
+                self.assertEqual(cm.exception.code, 409)
 
             # #340：POST /api/queue/kill 正常 200（池定位与单机）、越权 403
             kill_snap = {
@@ -1402,6 +1409,37 @@ class QueueOpsAndServerTest(unittest.TestCase):
             })) as r:
                 d = json.loads(r.read())
                 self.assertEqual(d["par"], 2)
+
+            # #409：POST /api/queue/retry 正常 200（单条 + all_failed）、越权 403
+            st_q1 = self.pa_root / "results" / "_q1"
+            st_q1.mkdir(parents=True, exist_ok=True)
+            (st_q1 / "j3.failed").write_text("rc=1\n", encoding="utf-8")
+            (st_q1 / "j3.rc").write_text("1\n", encoding="utf-8")
+            with amy_op.open(_post("/api/queue/retry", {
+                "project": "pa", "host": "h1", "jobs": "q1.txt", "names": ["j3"],
+            })) as r:
+                d = json.loads(r.read())
+                self.assertTrue(d["ok"])
+                self.assertEqual(d["retried"], ["j3"])
+            self.assertFalse((st_q1 / "j3.failed").exists())
+            self.assertFalse((st_q1 / "j3.rc").exists())
+            with amy_op.open(_post("/api/queue/retry", {
+                "project": "pa", "host": "h1", "jobs": "q1.txt", "all_failed": True,
+            })) as r:
+                d = json.loads(r.read())
+                self.assertTrue(d["ok"])
+                self.assertEqual(d["retried"], [])
+                self.assertIn("没有可重跑的失败任务", d["out"])
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                bob_op.open(_post("/api/queue/retry", {
+                    "project": "pa", "host": "h1", "jobs": "q1.txt", "all_failed": True,
+                }))
+            self.assertEqual(cm.exception.code, 403)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/retry", {
+                    "project": "pa", "host": "h3", "jobs": "qb.txt", "all_failed": True,
+                }))
+            self.assertEqual(cm.exception.code, 403)
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 bob_op.open(_post("/api/queue/par", {
                     "project": "pa", "host": "h2", "jobs": "q2.txt", "par": 2,
@@ -1515,6 +1553,356 @@ class QueueCliTest(unittest.TestCase):
         self.assertEqual(calls[1], ("POST", "/api/queue/kill", {
             "project": "pa", "host": "pool:gpu", "job": "j_stuck", "requeue": True, "root": "/data/pa",
         }))
+
+        # #409：retry 子命令（--job / --all-failed / 互斥校验）
+        calls.clear()
+        with mock.patch.object(CLI, "_call", side_effect=fake_call):
+            self.assertEqual(CLI.cmd_queue(["retry", "29", "q.txt", "--project", "pa", "--job", "j1", "--job", "j2"]), 0)
+            self.assertEqual(CLI.cmd_queue(["retry", "pool:gpu", "q.txt", "--project", "pa", "--all-failed", "--root", "/data/pa"]), 0)
+        self.assertEqual(calls[0], ("POST", "/api/queue/retry", {
+            "project": "pa", "host": "29", "jobs": "q.txt", "names": ["j1", "j2"],
+        }))
+        self.assertEqual(calls[1], ("POST", "/api/queue/retry", {
+            "project": "pa", "host": "pool:gpu", "jobs": "q.txt", "all_failed": True, "root": "/data/pa",
+        }))
+        with self.assertRaises(SystemExit) as cm:
+            CLI.cmd_queue(["retry", "29", "q.txt", "--project", "pa"])
+        self.assertEqual(cm.exception.code, 2)
+        with self.assertRaises(SystemExit) as cm:
+            CLI.cmd_queue(["retry", "29", "q.txt", "--project", "pa", "--job", "j1", "--all-failed"])
+        self.assertEqual(cm.exception.code, 2)
+
+
+class QueueRetryTest(unittest.TestCase):
+    """#409：labmon queue retry 受控重跑失败任务（SSH / pool:<id> / 出站 Agent / 休眠唤醒 / 权限围栏 / 4 处文案）。"""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.root = Path(self.td.name)
+        self.prev_state = os.environ.get("LABMON_STATE")
+        self.prev_hosts = os.environ.get("LABMON_HOSTS")
+        os.environ["LABMON_STATE"] = str(self.root / "state")
+        self.hosts_path = self.root / "hosts.toml"
+        os.environ["LABMON_HOSTS"] = str(self.hosts_path)
+
+        self.work_home = self.root / "wh"
+        self.pa_root = self.root / "users" / "amy" / "projects" / "pa"
+        self.pa_root.mkdir(parents=True)
+        self.st_dir = self.pa_root / "results" / "_queue"
+        self.st_dir.mkdir(parents=True)
+
+        self.q_file = self.pa_root / "q1.txt"
+        self.q_file.write_text(
+            "j_done | echo done\n"
+            "j_run | echo run\n"
+            "j_fail1 | echo fail1\n"
+            "j_fail2 | echo fail2\n"
+            "j_pend | echo pend\n",
+            encoding="utf-8",
+        )
+        (self.st_dir / "j_done.done").write_text("", encoding="utf-8")
+        (self.st_dir / "current").write_text("j_run 12345 2026-12-03 10:00:00 h1\n", encoding="utf-8")
+        (self.st_dir / "j_fail1.failed").write_text("rc=1\n", encoding="utf-8")
+        (self.st_dir / "j_fail1.rc").write_text("1\n", encoding="utf-8")
+        (self.st_dir / "j_fail2.failed").write_text("rc=137\n", encoding="utf-8")
+
+        self.hosts_path.write_text(
+            f'[[hosts]]\nid = "h1"\nssh = "fake-h1"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.work_home}"\nusers = ["amy"]\n\n'
+            f'[[hosts]]\nid = "ag1"\ntransport = "agent"\nstandalone = true\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.work_home}_ag"\ndata_root = "{self.root}"\nusers = ["amy"]\n\n'
+            f'[pools.gpu]\nhosts = ["h1"]\nmembers = ["amy"]\n'
+            f'user_root_prefix = "{self.root}/users/{{user}}"\n',
+            encoding="utf-8",
+        )
+        self.snap = {
+            "hosts": [{"id": "h1", "worker_up": True, "home": str(self.work_home), "status": {}}],
+            "regs": [
+                {"host": "h1", "queues": [{"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa", "pool": False}]},
+                {"host": "pool:gpu", "queues": [{"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa", "pool": True}]},
+                {"host": "ag1", "queues": [{"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa", "pool": False}]},
+            ],
+        }
+        self.amy = U.Ident("amy", "user", frozenset({"read", "project"}), "token", "k")
+
+        def _local_ssh(_h, remote, stdin="", timeout=None):
+            p = subprocess.run(remote, shell=True, input=stdin, text=True, capture_output=True, timeout=timeout or 15)
+            return p.returncode, p.stdout + p.stderr
+        self._ssh = _local_ssh
+
+    def tearDown(self):
+        if self.prev_state is None:
+            os.environ.pop("LABMON_STATE", None)
+        else:
+            os.environ["LABMON_STATE"] = self.prev_state
+        if self.prev_hosts is None:
+            os.environ.pop("LABMON_HOSTS", None)
+        else:
+            os.environ["LABMON_HOSTS"] = self.prev_hosts
+        self.td.cleanup()
+
+    def test_retry_ssh_single_and_utime_wakeup(self):
+        # 模拟休眠 3 天的清单文件，重跑后删 .failed/.rc 且 mtime 变化以唤醒 worker
+        # 同时验证 .env 使用 `export QUEUE_STATE=...` 时 SSH 路径复用唯一 parse_dotenv 解析
+        custom_st = self.pa_root / "results" / "custom_st"
+        custom_st.mkdir(parents=True, exist_ok=True)
+        (self.pa_root / "q_exp.txt").write_text("j_e1 | echo e1\n", encoding="utf-8")
+        (self.pa_root / "q_exp.env").write_text('export QUEUE_STATE="results/custom_st"\n', encoding="utf-8")
+        (custom_st / "j_e1.failed").write_text("rc=1\n", encoding="utf-8")
+        (custom_st / "j_e1.rc").write_text("1\n", encoding="utf-8")
+        exp_snap = {
+            "hosts": self.snap["hosts"],
+            "regs": [{"host": "h1", "queues": [{"root": str(self.pa_root), "jobs": "q_exp.txt", "project": "pa", "pool": False}]}],
+        }
+        res_exp = QCTL.retry_jobs(self.amy, "pa", "h1", "q_exp.txt", ["j_e1"], snap=exp_snap, ssh_fn=self._ssh)
+        self.assertTrue(res_exp["ok"])
+        self.assertEqual(res_exp["retried"], ["j_e1"])
+        self.assertFalse((custom_st / "j_e1.failed").exists())
+        self.assertFalse((custom_st / "j_e1.rc").exists())
+
+        old_ts = time.time() - 3 * 86400
+        os.utime(self.q_file, (old_ts, old_ts))
+        sig_before = WP.file_sig(str(self.q_file))
+
+        res = QCTL.retry_jobs(self.amy, "pa", "h1", "q1.txt", ["j_fail1"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["retried"], ["j_fail1"])
+        self.assertFalse((self.st_dir / "j_fail1.failed").exists())
+        self.assertFalse((self.st_dir / "j_fail1.rc").exists())
+        self.assertTrue((self.st_dir / "j_fail2.failed").exists())
+        self.assertTrue((self.st_dir / "j_done.done").exists())
+        self.assertNotEqual(WP.file_sig(str(self.q_file)), sig_before)
+
+        # 审计日志记 action="retry"
+        ev_rows = ST.load_rows(ST.state_dir() / "events.jsonl")
+        retry_evs = [r for r in ev_rows if r.get("kind") == "queue_edit" and r.get("action") == "retry"]
+        self.assertEqual(len(retry_evs), 2)
+        self.assertEqual(retry_evs[-1]["jobs"], ["j_fail1"])
+
+    def test_retry_all_failed_pool_and_empty_noop(self):
+        # 经 pool:gpu 路由执行 --all-failed，仅重跑两个失败任务，跳过 done/running/pending
+        res = QCTL.retry_jobs(self.amy, "pa", "pool:gpu", "q1.txt", all_failed=True, snap=self.snap, ssh_fn=self._ssh)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["retried"], ["j_fail1", "j_fail2"])
+        self.assertFalse((self.st_dir / "j_fail1.failed").exists())
+        self.assertFalse((self.st_dir / "j_fail2.failed").exists())
+        self.assertTrue((self.st_dir / "j_done.done").exists())
+
+        # 再次 --all-failed 无失败任务时返回 200 清晰提示且不新增审计
+        before_n = len(ST.load_rows(ST.state_dir() / "events.jsonl"))
+        res2 = QCTL.retry_jobs(self.amy, "pa", "pool:gpu", "q1.txt", all_failed=True, snap=self.snap, ssh_fn=self._ssh)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["retried"], [])
+        self.assertIn("没有可重跑的失败任务", res2["out"])
+        self.assertEqual(len(ST.load_rows(ST.state_dir() / "events.jsonl")), before_n)
+
+    def test_retry_rejections_and_cycle_check(self):
+        # 参数互斥 / 空参数 → 400
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.retry_jobs(self.amy, "pa", "h1", "q1.txt", [], snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 400)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.retry_jobs(self.amy, "pa", "h1", "q1.txt", ["j_fail1"], all_failed=True, snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 400)
+
+        # 不在清单中 → 404
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.retry_jobs(self.amy, "pa", "h1", "q1.txt", ["j_ghost"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 404)
+
+        # 运行中 → 409
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.retry_jobs(self.amy, "pa", "h1", "q1.txt", ["j_run"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 409)
+
+        # 已完成 .done → 409
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.retry_jobs(self.amy, "pa", "h1", "q1.txt", ["j_done"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 409)
+
+        # 未失败（pending）→ 409
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.retry_jobs(self.amy, "pa", "h1", "q1.txt", ["j_pend"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 409)
+
+        # 恢复待跑后成环 → 400 且不删 .failed
+        q_cyc = self.pa_root / "q_cyc.txt"
+        q_cyc.write_text("j_a | echo a # after=j_b\nj_b | echo b\n", encoding="utf-8")
+        (self.st_dir / "j_a.failed").write_text("rc=1\n", encoding="utf-8")
+        cyc_snap = {
+            "hosts": self.snap["hosts"],
+            "regs": [{"host": "h1", "queues": [{"root": str(self.pa_root), "jobs": "q_cyc.txt", "project": "pa", "pool": False}]}],
+        }
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.retry_jobs(self.amy, "pa", "h1", "q_cyc.txt", ["j_a"], snap=cyc_snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertIn("依赖成环", cm.exception.msg)
+        self.assertTrue((self.st_dir / "j_a.failed").exists())
+
+    def test_retry_agent_host_dispatch(self):
+        # 出站 HTTPS Agent 主机：真实执行 LabmonAgent._op_queue_retry（兼容 Windows/Linux 文件锁与路径）
+        from labmon import agent as AG
+        from labmon import labmon_agent as LA
+
+        ag_wh = Path(str(self.work_home) + "_ag")
+        (ag_wh / "worker").mkdir(parents=True, exist_ok=True)
+        (ag_wh / "worker" / "__init__.py").write_text("", encoding="utf-8")
+        repo_w = Path(__file__).resolve().parent.parent / "labmon" / "worker"
+        for fn in ("pure.py", "osutil.py"):
+            (ag_wh / "worker" / fn).write_text((repo_w / fn).read_text(encoding="utf-8"), encoding="utf-8")
+        ag = LA.LabmonAgent(
+            ["https://127.0.0.1:1"], "ag1", "lma_test",
+            worker_home=str(ag_wh), data_root=str(self.root),
+            interval=5, poll_timeout=1,
+        )
+        old_ts = time.time() - 3 * 86400
+        os.utime(self.q_file, (old_ts, old_ts))
+        sig_before = WP.file_sig(str(self.q_file))
+
+        def fake_dispatch(hid, op, spec, *, timeout=None, need_primary=True):
+            self.assertEqual(hid, "ag1")
+            self.assertEqual(op, "queue_retry")
+            self.assertTrue(need_primary)
+            return ag.execute_op(op, spec)
+
+        removed_order = []
+        real_remove = os.remove
+
+        def track_remove(path):
+            removed_order.append(os.path.basename(path))
+            return real_remove(path)
+
+        with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch), \
+             mock.patch.object(LA.os, "remove", side_effect=track_remove):
+            res = QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", ["j_fail1"], snap=self.snap)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["retried"], ["j_fail1"])
+            self.assertEqual(removed_order, ["j_fail1.rc", "j_fail1.failed"])
+            self.assertFalse((self.st_dir / "j_fail1.failed").exists())
+            self.assertFalse((self.st_dir / "j_fail1.rc").exists())
+            self.assertNotEqual(WP.file_sig(str(self.q_file)), sig_before)
+
+            # Agent 侧 --all-failed 与已完成 409 校验
+            res_all = QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", all_failed=True, snap=self.snap)
+            self.assertEqual(res_all["retried"], ["j_fail2"])
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", ["j_done"], snap=self.snap)
+            self.assertEqual(cm.exception.code, 409)
+
+            # Agent 侧目录围栏越权拦截（403）
+            outside_root = self.root / "users" / "other" / "projects" / "pa"
+            outside_root.mkdir(parents=True, exist_ok=True)
+            (outside_root / "q1.txt").write_text("j_fail1 | echo fail\n", encoding="utf-8")
+            bad_snap = {
+                "hosts": self.snap["hosts"],
+                "regs": [{"host": "ag1", "queues": [{"root": str(outside_root), "jobs": "q1.txt", "project": "pa", "pool": False}]}],
+            }
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", ["j_fail1"], snap=bad_snap)
+            self.assertEqual(cm.exception.code, 403)
+
+    def test_retry_hints_unified_and_ephemeral_preserved(self):
+        # 核实 4 处失败提示文案：collect.py / waits.py / api.py / worker/deps.py，并保留 ephemeral 分支
+        from labmon import collect as C
+        from labmon import waits as W
+        from labmon.worker import deps as WD
+
+        # 1. worker/deps.py
+        class _Dummy(WD.DepsMixin):
+            def __init__(self):
+                self.dep_idx = {("pa", "j_pre"): "failed"}
+                self.dep_miss = {}
+                self.ends = {}
+                self.dead = {("pa", "j_pre")}
+                self.dep_where = {}
+                self.dep_lanes = {}
+                self.queues = {}
+                self.running = {}
+            def is_standalone(self):
+                return False
+
+        st, reason = _Dummy().dep_block({"project": "pa", "name": "j_next", "deps": ["j_pre"]}, time.time())
+        self.assertEqual(st, "failed")
+        self.assertIn("labmon queue retry", reason)
+        self.assertNotIn("删掉它的 .failed", reason)
+
+        # 2. waits.py（常驻走 queue retry，ephemeral 保留产物续跑）
+        psnap = {
+            "id": "pa", "hosts": [{"id": "29", "label": "29"}, {"id": "colab1", "label": "Colab"}],
+            "lanes": [
+                {"id": "l1", "label": "车道 1", "host": "29", "queue": "jobs.txt", "state_dir": "/r/s", "logs_dir": "/r/l"},
+                {"id": "l2", "label": "Colab", "host": "colab1", "type": "ephemeral"},
+            ],
+            "jobs": [
+                {"id": "j1", "lane": "l1", "status": "failed", "end_ts": 1730000000},
+                {"id": "je", "lane": "l2", "status": "failed", "end_ts": 1730000000, "artifact_dir": "/drive/run1"},
+            ],
+        }
+        s1 = W.job_state(psnap, "j1", [])
+        self.assertIn("labmon queue retry 29 jobs.txt --project pa --job j1", s1["text"])
+        se = W.job_state(psnap, "je", [])
+        self.assertIn("产物目录 /drive/run1", se["text"])
+        self.assertNotIn("labmon queue retry", se["text"])
+
+        # 3. api.py（labmon status 失败区块提示）
+        ST.save_json(PJ.out_dir("pa") / "snapshot.json", psnap)
+        out = A.status("pa")["out"]
+        self.assertIn("labmon queue retry", out)
+        self.assertNotIn("删状态目录里的", out)
+
+        # 4. collect.py（用真实上游 _lane_specs 构造含 jobs 字段的 q，验证不退化为 <清单> 且 ephemeral 保留原文案）
+        now = time.time()
+        cfg = {
+            "id": "pa", "name": "PA",
+            "hosts": [{"id": "pool:gpu", "label": "共有池", "returned": False}],
+            "queues": [{"id": "l1", "name": "", "host": "pool:gpu", "root": "/r", "jobs": "sub/jobs.txt", "type": "gpu_queue", "discover": False}],
+            "groups": [], "auto_groups": [], "alerts": {},
+        }
+        q_norm = C._lane_specs(cfg, {"pool:gpu": {"queues": {"l1": {"jobs": [{"name": "j1", "cmd": "echo 1"}], "marks": {"j1.failed": now - 10}, "state_dir": "/r/s"}}}}, now)[0][0]
+        self.assertEqual(q_norm.get("jobs"), "sub/jobs.txt")
+        self.assertNotIn("queue", q_norm)
+        snap_out = {"hosts": [{"id": "pool:gpu", "ok": True}, {"id": "colab1", "ok": True}], "jobs": [], "lanes": [], "alerts": []}
+        work = {
+            "hcfg": {
+                "pool:gpu": {"id": "pool:gpu", "label": "共有池", "returned": False},
+                "colab1": {"id": "colab1", "label": "Colab", "returned": False},
+            },
+            "running": set(), "prev_jobs": {}, "prev_lanes": {}, "attempts": {}, "segs": {},
+        }
+        raw_norm = {
+            "pool:gpu": {
+                "queues": {
+                    "l1": {
+                        "jobs": [{"name": "j1", "cmd": "echo 1"}],
+                        "marks": {"j1.failed": now - 10},
+                        "state_dir": "/r/s",
+                    }
+                }
+            }
+        }
+        C._lane(q_norm, cfg, snap_out, raw_norm, work, now)
+        failed_alerts = [a for a in snap_out["alerts"] if a["key"] == "failed:j1"]
+        self.assertEqual(len(failed_alerts), 1)
+        self.assertIn("labmon queue retry pool:gpu sub/jobs.txt --project pa --job j1", failed_alerts[0]["msg"])
+
+        snap_out["alerts"].clear()
+        q_eph = {"id": "l2", "name": "Colab", "host": "colab1", "root": "", "queue": "", "type": "ephemeral", "discover": False}
+        raw_eph = {
+            "colab1": {
+                "queues": {
+                    "l2": {
+                        "jobs": [{"id": "je", "status": "failed", "artifact_dir": "/drive/run1", "dur": {}, "plan": None, "est_min": None}],
+                        "lane": {"id": "l2", "label": "Colab", "host": "colab1", "type": "ephemeral"},
+                    }
+                }
+            }
+        }
+        with mock.patch.dict(C.QUEUE_PARSERS, {"ephemeral": lambda raw, t: (raw["lane"], list(raw["jobs"]))}):
+            C._lane(q_eph, cfg, snap_out, raw_eph, work, now)
+        eph_alerts = [a for a in snap_out["alerts"] if a["key"] == "failed:je"]
+        self.assertEqual(len(eph_alerts), 1)
+        self.assertIn("产物目录 /drive/run1", eph_alerts[0]["msg"])
+        self.assertNotIn("labmon queue retry", eph_alerts[0]["msg"])
 
 
 if __name__ == "__main__":

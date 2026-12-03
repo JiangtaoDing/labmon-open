@@ -74,6 +74,7 @@ ALLOWED_OPS = frozenset({
     "queue_new",
     "queue_rollback_new",
     "queue_kill",
+    "queue_retry",
     "job_log",
     "project_worker_state",
     "sync_put",

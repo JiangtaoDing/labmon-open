@@ -266,7 +266,7 @@ class DepsMixin:
         miss = [k for k, v in st if v is None and k not in new]
         pend = [k for k, v in st if v == "pending"]
         if bad:
-            return "failed", "等的 %s 跑失败了，不会放行：修好重跑（删掉它的 .failed）后接着等；不等了就删掉这一行的 after=" % dep_names(bad, r["project"])
+            return "failed", "等的 %s 跑失败了，不会放行：修好后用 labmon queue retry 重跑它即接着等；不等了就删掉这一行的 after=" % dep_names(bad, r["project"])
         if miss:
             if self.is_standalone():
                 return "missing", "找不到等的 %s（独立主机不共享 worker_home，读不到别的主机的任务状态；只支持同机依赖）：改对 after= 后下一轮生效" % dep_names(miss, r["project"])

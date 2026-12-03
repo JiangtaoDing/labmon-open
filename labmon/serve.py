@@ -1224,7 +1224,7 @@ class Handler(BaseHTTPRequestHandler):
             if size < 0 or size > AVATAR_BODY_MAX_BYTES:
                 self._json(400 if size < 0 else 413, {"error": f"头像上传请求体长度无效或超过 {AVATAR_BODY_MAX_BYTES // 1024} KiB 上限"})
                 return False
-        if path in ("/api/queue/add", "/api/queue/rm", "/api/queue/move", "/api/queue/par", "/api/queue/new", "/api/queue/kill") and self.command == "POST":
+        if path in ("/api/queue/add", "/api/queue/rm", "/api/queue/move", "/api/queue/par", "/api/queue/new", "/api/queue/kill", "/api/queue/retry") and self.command == "POST":
             try:
                 size = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -2633,6 +2633,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.board.overview.wake.set()
                 log(f"队列 API（{who.name}）：kill {s('project')} {res.get('host')}:{res.get('job')} pid={res.get('pid')} requeue={bool(res.get('requeue'))}")
                 return self._json(200, res)
+            if act == "queue/retry":
+                jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
+                if jnames is None and body.get("job") is not None:
+                    jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
+                res = QCTL.retry_jobs(
+                    who, s("project").strip(), s("host").strip(), s("jobs").strip(),
+                    jnames, all_failed=bool(body.get("all_failed")),
+                    root=s("root").strip() or None, snap=snapshot(),
+                )
+                self.board.overview.wake.set()
+                log(f"队列 API（{who.name}）：retry {s('project')} {s('host')}:{s('jobs')} {len(res.get('retried') or [])} all_failed={bool(res.get('all_failed'))}")
+                return self._json(200, res)
             r = self._cli(act, body, who)
             if r is not None:
                 return self._json(*r)
@@ -3480,7 +3492,7 @@ ROUTES = [
     _R("POST", r"/api/agent/(sync|ack)", AGENT),                       # 出站 HTTPS Agent 周期同步与指令回执（#402，绑定单台 host_id）
     _R("GET", r"/api/agent/(poll|bundle)", AGENT),                     # 出站 HTTPS Agent 长轮询与 worker 代码包拉取（#402）
     _R("GET", r"/api/queue/(ls|log)", "read", own="queue"),            # 受控队列查询与受限任务日志读取（#304、#402）：普通用户仅看本人项目与可用主机/池
-    _R("POST", r"/api/queue/(add|rm|move|par|new|kill)", "project", own="queue"),   # 受控队列增删挪行、调并行度、新建登记与终止任务（#304、#336、#340）：严格权限隔离、路径围栏与 flock 原子写
+    _R("POST", r"/api/queue/(add|rm|move|par|new|kill|retry)", "project", own="queue"),   # 受控队列增删挪行、调并行度、新建登记、终止与重跑失败任务（#304、#336、#340、#409）：严格权限隔离、路径围栏与 flock 原子写
     _R("GET", r"/api/hosts/external/candidates", "read"),              # 外部主机共享/授权候选账号只读脱敏列表（#481，普通用户与管理员共用）
     _R("POST", r"/api/hosts/external", "project", own="ext_host"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
     _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host"),
