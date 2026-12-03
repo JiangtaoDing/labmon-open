@@ -628,7 +628,7 @@ labmon undrain 29
 ## 事件
 
 开始、放行、完成、结束（单元）、失败、中断、暂停、闸门开关、内存撞上限（仅在真实内存高压 `anon / limit ≥ 90%` 或发生 `oom_kill` 时记录，高压期间每 5 分钟折叠累计，纯文件页缓存回收不刷屏，OOM 立即记）、临时指令、等待原因（类别变了才记，原因里的数字不算）、拷本地依赖与写回主副本、作废、被挤掉、对方超出预留、队列跑完、worker 启动写进 `hosts/<主机>/events.jsonl`。
-临时指令事件带 `act`（add / rm / expire）、`okind`、`target`、`until`，项目页时间线按它画区间。worker 启动时文件超过 4000 行才截到最后 2000 行；看板把除任务起止之外的事件续存进本机 `hostlog/<主机>.jsonl`（30 天），项目页经 `/p/<id>/events.json` 取，工作台的记录页也读它。
+临时指令事件带 `act`（add / rm / expire）、`okind`、`target`、`until`，项目页时间线按它画区间。worker 启动时文件超过 4000 行才截到最后 2000 行；看板把除任务起止之外的事件续存进本机内置 SQLite `hostlog` 表（`labmon.db`，30 天），项目页经 `/p/<id>/events.json` 取，工作台的记录页也读它。
 
 ## 接管与重启
 

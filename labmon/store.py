@@ -37,6 +37,16 @@ _MIGRATE_BATCH = 1000
 _INIT_CACHE_MAX = 32
 _CLEAN_DIR_CACHE_MAX = 64
 _TABLES = ("events", "hostlog", "usage", "history")
+_MIN_SQLITE_VERSION = (3, 24, 0)  # WAL + UPSERT（ON CONFLICT ... DO UPDATE）最低 SQLite 版本
+
+
+def _require_sqlite_version() -> None:
+    """校验运行期 SQLite 版本是否满足 WAL 与 UPSERT 语法最低要求（>= 3.24.0）。"""
+    if sqlite3.sqlite_version_info < _MIN_SQLITE_VERSION:
+        need = ".".join(str(x) for x in _MIN_SQLITE_VERSION)
+        raise RuntimeError(
+            f"内置 SQLite 存储需要 SQLite >= {need}（支持 WAL 与 UPSERT），当前环境为 {sqlite3.sqlite_version}"
+        )
 
 _LOCKS_GUARD = threading.Lock()
 _DB_LOCKS: dict[str, threading.RLock] = {}
@@ -83,10 +93,21 @@ def close_all(path: Path | None = None) -> None:
             _CLEAN_LEGACY_DIRS.clear()
 
 
-def _cat_of(kind: str | None) -> str:
-    """复用 records.cat_of（唯一实现表 #29），延迟导入避免循环依赖。"""
-    from .records import cat_of
-    return cat_of(kind)
+def _cat_kind_filter(cat: str, col: str) -> tuple[str | None, list[str], bool]:
+    """按当前 records.EVENT_KINDS 动态将分类 cat 翻译为 kind 的 SQL 过滤条件（唯一口径，避免写盘固化派生 cat 列）。
+    返回 (sql_clause_or_none, params, possible)：possible=False 表示当前无任何 kind 归入该分类，可直接短路返回空。"""
+    from .records import EVENT_KINDS
+    if cat == "queue":
+        non_queue = sorted(k for k, meta in EVENT_KINDS.items() if meta[2] != "queue")
+        if not non_queue:
+            return None, [], True
+        qs = ",".join("?" for _ in non_queue)
+        return f"{col} NOT IN ({qs})", non_queue, True
+    kinds = sorted(k for k, meta in EVENT_KINDS.items() if meta[2] == cat)
+    if not kinds:
+        return None, [], False
+    qs = ",".join("?" for _ in kinds)
+    return f"{col} IN ({qs})", kinds, True
 
 
 def _num_ts(val, default: float = 0.0) -> float:
@@ -126,6 +147,7 @@ def _create_private_file(path: Path) -> None:
 
 
 def _open_conn(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
+    _require_sqlite_version()
     conn = sqlite3.connect(str(path), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
     try:
         conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
@@ -154,7 +176,6 @@ _DDL = (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         t REAL NOT NULL,
         kind TEXT NOT NULL DEFAULT '',
-        cat TEXT NOT NULL DEFAULT 'queue',
         host TEXT,
         has_hosts INTEGER NOT NULL DEFAULT 0,
         project TEXT,
@@ -174,7 +195,6 @@ _DDL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_events_t ON events(t DESC, id DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_events_cat_t ON events(cat, t DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_events_kind_t ON events(kind, t DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_events_project_t ON events(project, t DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_events_host_t ON events(host, t DESC, id DESC)",
@@ -190,7 +210,6 @@ _DDL = (
         host TEXT NOT NULL,
         t REAL NOT NULL,
         kind TEXT NOT NULL DEFAULT '',
-        cat TEXT NOT NULL DEFAULT 'queue',
         project TEXT,
         target TEXT,
         who TEXT,
@@ -201,7 +220,7 @@ _DDL = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_hostlog_t ON hostlog(t DESC, host DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_hostlog_host_t ON hostlog(host, t DESC, id DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_hostlog_cat_t ON hostlog(cat, t DESC, host DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_hostlog_kind_t ON hostlog(kind, t DESC, host DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_hostlog_project_t ON hostlog(project, t DESC, id DESC)",
     """
     CREATE TABLE IF NOT EXISTS usage (
@@ -261,6 +280,7 @@ def _is_initialized(path: Path) -> bool:
 
 
 def _ensure_db(path: Path) -> None:
+    _require_sqlite_version()
     if _is_initialized(path):
         return
     with _db_lock(path):
@@ -427,7 +447,6 @@ def _save_migrated_meta(conn: sqlite3.Connection, meta_key: str, sig: tuple[int,
 def _insert_event_row(conn: sqlite3.Connection, ev: dict) -> None:
     t_val = _num_ts(ev.get("t"))
     kind = str(ev.get("kind") or "")
-    cat = _cat_of(kind)
     eh = ev.get("host")
     host = str(eh) if eh is not None and eh != "" else None
     ehs = ev.get("hosts")
@@ -445,9 +464,9 @@ def _insert_event_row(conn: sqlite3.Connection, ev: dict) -> None:
     to_user = str(tu).lower() if tu is not None and tu != "" else None
     payload = _json_dumps(ev)
     cur = conn.execute(
-        "INSERT INTO events(t, kind, cat, host, has_hosts, project, target, who, report_id, to_user, payload) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (t_val, kind, cat, host, has_hosts, project, target, who, report_id, to_user, payload),
+        "INSERT INTO events(t, kind, host, has_hosts, project, target, who, report_id, to_user, payload) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (t_val, kind, host, has_hosts, project, target, who, report_id, to_user, payload),
     )
     eid = cur.lastrowid
     all_hosts = set(host_list)
@@ -465,14 +484,13 @@ def _hostlog_params(hid: str, ev: dict) -> tuple:
     dedup = hashlib.sha256(canon.encode("utf-8")).hexdigest()
     t_val = _num_ts(ev.get("t"))
     kind = str(ev.get("kind") or "")
-    cat = _cat_of(kind)
     proj = ev.get("project")
     project = str(proj) if proj is not None and proj != "" else None
     tgt = ev.get("target")
     target = str(tgt) if tgt is not None and tgt != "" else None
     w = ev.get("who")
     who = str(w) if w is not None and w != "" else None
-    return (hid, t_val, kind, cat, project, target, who, dedup, canon)
+    return (hid, t_val, kind, project, target, who, dedup, canon)
 
 
 def _usage_params(hid: str, row: dict) -> tuple | None:
@@ -561,8 +579,8 @@ def migrate_hostlogs() -> int:
                     if len(batch) >= _MIGRATE_BATCH:
                         before_c = conn.total_changes
                         conn.executemany(
-                            "INSERT OR IGNORE INTO hostlog(host, t, kind, cat, project, target, who, dedup, payload) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "INSERT OR IGNORE INTO hostlog(host, t, kind, project, target, who, dedup, payload) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                             batch,
                         )
                         cnt += conn.total_changes - before_c
@@ -570,8 +588,8 @@ def migrate_hostlogs() -> int:
                 if batch:
                     before_c = conn.total_changes
                     conn.executemany(
-                        "INSERT OR IGNORE INTO hostlog(host, t, kind, cat, project, target, who, dedup, payload) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT OR IGNORE INTO hostlog(host, t, kind, project, target, who, dedup, payload) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         batch,
                     )
                     cnt += conn.total_changes - before_c
@@ -767,8 +785,8 @@ def find_report(report_id: str) -> dict | None:
         return None
 
 
-def latest_report_triage(valid_statuses) -> dict[str, dict]:
-    """经 idx_events_kind_t 索引读取 report_triage，聚合每条 report_id 的最新回执。"""
+def latest_report_triage() -> dict[str, dict]:
+    """经 idx_events_kind_t 索引读取 report_triage，复用 records._collect_triage 唯一聚合每条 report_id 的最新回执。"""
     migrate_events()
     path = db_path()
     if not path.is_file():
@@ -777,24 +795,16 @@ def latest_report_triage(valid_statuses) -> dict[str, dict]:
         rows = conn.execute(
             "SELECT payload FROM events WHERE kind = 'report_triage' AND report_id IS NOT NULL ORDER BY id ASC"
         ).fetchall()
-    latest: dict[str, dict] = {}
+    evs: list[dict] = []
     for (raw,) in rows:
         try:
             e = json.loads(raw)
         except ValueError:
             continue
-        if not isinstance(e, dict):
-            continue
-        rid = e.get("report_id")
-        st = e.get("status")
-        if rid and st in valid_statuses:
-            tr: dict = {"status": st, "by": e.get("by"), "t": e.get("t")}
-            if e.get("note"):
-                tr["note"] = e["note"]
-            if e.get("issue") is not None:
-                tr["issue"] = e["issue"]
-            latest[rid] = tr
-    return latest
+        if isinstance(e, dict):
+            evs.append(e)
+    from .records import _collect_triage
+    return _collect_triage(evs)
 
 
 def query_session_notify(to_user: str, since: float) -> list[dict]:
@@ -846,8 +856,12 @@ def iter_records_merged(
         ev_clauses.append("e.t < ?")
         ev_params.append(before)
     if cat:
-        ev_clauses.append("e.cat = ?")
-        ev_params.append(cat)
+        ev_cat_sql, ev_cat_params, possible = _cat_kind_filter(cat, "e.kind")
+        if not possible:
+            return
+        if ev_cat_sql:
+            ev_clauses.append(ev_cat_sql)
+            ev_params.extend(ev_cat_params)
     if who:
         ev_clauses.append("(e.who = ? OR e.who IS NULL OR e.who = '')")
         ev_params.append(who)
@@ -878,8 +892,10 @@ def iter_records_merged(
             hl_clauses.append("host = ?")
             hl_params.append(host)
         if cat:
-            hl_clauses.append("cat = ?")
-            hl_params.append(cat)
+            hl_cat_sql, hl_cat_params, _ = _cat_kind_filter(cat, "kind")
+            if hl_cat_sql:
+                hl_clauses.append(hl_cat_sql)
+                hl_params.extend(hl_cat_params)
         if who:
             hl_clauses.append("(who = ? OR who IS NULL OR who = '')")
             hl_params.append(who)
@@ -1019,7 +1035,7 @@ def keep_hostlog(
         if e.get("kind") in skip_kinds or (cutoff is not None and _num_ts(e.get("t")) < cutoff):
             continue
         params = _hostlog_params(hid, e)
-        dk = params[7]
+        dk = params[6]
         if dk in seen_dedup:
             continue
         seen_dedup.add(dk)
@@ -1031,8 +1047,8 @@ def keep_hostlog(
     with _write_tx(path) as conn:
         before_changes = conn.total_changes
         conn.executemany(
-            "INSERT OR IGNORE INTO hostlog(host, t, kind, cat, project, target, who, dedup, payload) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO hostlog(host, t, kind, project, target, who, dedup, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             batch,
         )
         inserted = conn.total_changes - before_changes
@@ -1139,17 +1155,6 @@ def has_usage(hid: str) -> bool:
     return row is not None
 
 
-def usage_hosts() -> list[str]:
-    """返回存有用量记录的全部主机 id 列表（升序）。"""
-    migrate_usage()
-    path = db_path()
-    if not path.is_file():
-        return []
-    with _read_conn(path) as conn:
-        rows = conn.execute("SELECT DISTINCT host FROM usage ORDER BY host ASC").fetchall()
-    return [str(r[0]) for r in rows]
-
-
 def query_usage(
     *,
     host: str | None = None,
@@ -1164,7 +1169,6 @@ def query_usage(
     name: str | None = None,
     timeout_inst: str | None = None,
     require_root: bool = False,
-    require_util: bool = False,
     require_wait: bool = False,
     order_by: str = "id ASC",
 ) -> list[tuple[str, dict]]:
@@ -1218,8 +1222,6 @@ def query_usage(
         params.append(timeout_inst)
     if require_root:
         clauses.append("root != ''")
-    if require_util:
-        clauses.append("u IS NOT NULL")
     if require_wait:
         clauses.append("wait IS NOT NULL")
     allowed_orders = {"id ASC", "id DESC", "t ASC, id ASC", "t DESC, id DESC", "s ASC, id ASC", "s DESC, id DESC"}
@@ -1379,6 +1381,7 @@ def backup_to(dest: Path, *, src: Path | None = None) -> bool:
 
 def check_db_file(path: Path) -> None:
     """校验 SQLite 备份文件完整性（PRAGMA quick_check），损坏时抛 ValueError。"""
+    _require_sqlite_version()
     if not path.is_file() or path.stat().st_size == 0:
         raise ValueError("SQLite 数据库文件为空或缺失")
     conn = sqlite3.connect(str(path), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
@@ -1394,9 +1397,13 @@ def check_db_file(path: Path) -> None:
 
 
 def restore_from(src: Path, dest: Path | None = None) -> None:
-    """先校验源备份库，再经 sqlite3.backup() 一致恢复到目标路径并启用 WAL 与 0o600 权限。"""
+    """先校验源备份库，再经 sqlite3.backup() 一致恢复到全新目标路径并启用 WAL 与 0o600 权限。
+    为防误覆盖正在使用的活库，目标文件若已存在直接抛 FileExistsError（调用方须先挪走旧状态目录）。"""
+    _require_sqlite_version()
     check_db_file(src)
     target = dest or db_path()
+    if target.exists():
+        raise FileExistsError(f"目标 SQLite 数据库已存在，禁止直接覆盖活库：{target}")
     close_all(target)
     _create_private_file(target)
     # 清理目标旁可能残留的旧附属文件

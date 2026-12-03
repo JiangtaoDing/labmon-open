@@ -1,4 +1,4 @@
-"""state.append_rows 与 collect.build() history.jsonl 增量追加及定期裁剪测试（#512）。"""
+"""state.append_rows（纯 JSONL 通用追加）与 collect.build() SQLite history 增量追加及定期裁剪测试（#512/#511）。"""
 from __future__ import annotations
 
 import os

@@ -416,7 +416,7 @@ class _Collector:
 
     def resume(self) -> bool:
         """撤销 stop（归档后又恢复）：线程还没退出就接着用它采、返回 True；已退出返回 False，由调用方另起。
-        同一个输出目录不能有两个采集线程：collect.build 读改写 state.json、history.jsonl，旧的一轮晚做完会覆盖新的。"""
+        同一个输出目录不能有两个采集线程：collect.build 读改写 state.json 与 SQLite history 表，旧的一轮晚做完会覆盖新的。"""
         with self.cond:
             self.stop = False
             return self.alive

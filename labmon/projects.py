@@ -812,8 +812,7 @@ def adopt(config: str) -> str | None:
     h = out_dir(pid) / ".labmon" / "history.jsonl"
     if h.is_file():
         DB.migrate_history(pid, legacy_path=h, drop_host="__local__")
-    else:
-        DB.delete_history(pid, host="__local__")
+    DB.delete_history(pid, host="__local__")
     mark(c, pid, ver_of(text))
     msg = (f"项目 {pid} 登记进看板（{cfg_file(pid).parent}）：配置以看板上那份为准，{c} 是工作副本；"
            f"输出目录从 {old} 搬到 {out_dir(pid)}（{len(moved)} 项）")

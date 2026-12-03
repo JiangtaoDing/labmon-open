@@ -81,7 +81,7 @@ def log_events(evs: list[dict], t: float | None = None) -> None:
     DB.append_events(rows, keep_s=EVENT_KEEP_S, t=t)
 
 
-REPORT_DAY = 10       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events.jsonl
+REPORT_DAY = 10       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events 表
 REPORT_KINDS = ("bug", "friction", "idea")
 REPORT_TRIAGE_STATUSES = ("accepted", "duplicate", "out_of_scope", "wontfix", "need_info")
 REPORT_TRIAGE_LABELS = {
@@ -148,7 +148,7 @@ def triage_report(report_id: str, status: str, *, by: str, note: str | None = No
 
 
 def _collect_triage(events) -> dict[str, dict]:
-    """提取 events 中每条 report_id 最新的 report_triage 回执映射。"""
+    """提取 events 中每条 report_id 最新的 report_triage 回执映射（唯一实现，供 store.latest_report_triage 复用）。"""
     latest: dict[str, dict] = {}
     for e in events:
         if e.get("kind") == "report_triage" and e.get("report_id") and e.get("status") in REPORT_TRIAGE_LABELS:
@@ -159,22 +159,6 @@ def _collect_triage(events) -> dict[str, dict]:
                 tr["issue"] = e["issue"]
             latest[e["report_id"]] = tr
     return latest
-
-
-def _apply_triage(events, latest: dict[str, dict]) -> tuple[dict, ...]:
-    """将已知的 latest triage 映射挂载到 events 中的对应 report 记录。"""
-    if not latest:
-        return tuple(events)
-    return tuple(
-        {**e, "triage": latest[e["report_id"]]} if e.get("kind") == "report" and e.get("report_id") in latest else e
-        for e in events
-    )
-
-
-def _attach_triage(events: list[dict]) -> list[dict]:
-    """将 events.jsonl 中最新的 report_triage 聚合挂载到对应 report 记录的 triage 字段。"""
-    latest = _collect_triage(events)
-    return list(_apply_triage(events, latest)) if latest else events
 
 
 def report_headers() -> list[dict]:
@@ -437,7 +421,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
             rid = e.get("report_id")
             if rid:
                 if latest_triage is None:
-                    latest_triage = DB.latest_report_triage(REPORT_TRIAGE_LABELS)
+                    latest_triage = DB.latest_report_triage()
                 if rid in latest_triage:
                     return latest_triage[rid]
         tr = e.get("triage")

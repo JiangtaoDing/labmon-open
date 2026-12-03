@@ -1857,7 +1857,7 @@ def gpu_mine(pid: str, hids: list, glob_snap: dict, t: float) -> dict | None:
                                                            (j.get("use") or {}).get("util_mean"))
            for e in glob_snap.get("hosts", []) if e["id"] in hids for j in (e.get("status") or {}).get("running") or [] if j.get("project") == pid}
     one.update({(h, r.get("root"), r.get("queue"), r.get("n"), round(r.get("s") or 0)): (len(r.get("g") or []), r.get("s"), r.get("t"), r.get("u"))
-                for h, r in DB.query_usage(hosts=hids, project=pid, since_t=t0, require_util=True)})
+                for h, r in DB.query_usage(hosts=hids, project=pid, since_t=t0)})
     for k, s0, s1, u in one.values():
         d = min(s1 or 0, t) - max(s0 or 0, t0)
         if k and u is not None and d > 0:

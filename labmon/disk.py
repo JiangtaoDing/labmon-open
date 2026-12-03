@@ -329,7 +329,7 @@ def _view_sig(hosts: list[dict], t: float, cfg: dict, df: dict) -> tuple:
 
 
 def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict, persist_hours: bool) -> dict:
-    """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl / usage/*.jsonl，不钉死 _ROWS_CACHE（#530）。"""
+    """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl 并经 SQLite usage 索引查询，不钉死 _ROWS_CACHE（#530/#511）。"""
     root, units, sets, names = ix.get("root") or "", ix.get("units") or {}, settings(), _names(cfg)
     ser, now = _series(), t
     by: dict = {}

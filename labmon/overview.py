@@ -1243,7 +1243,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
            fleet_ids: set[str] | frozenset[str] | None = None,
            per_user: dict[str, list[str]] | None = None,
            host_active: dict[str, list[str]] | None = None) -> list[str]:
-    """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 events.jsonl。
+    """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 SQLite events 表。
     返回要弹系统通知的消息。per_host 给了的，掉线、恢复的消息另按主机记进去（{主机: [消息]}：另推给主机清单里这台 users 列着的人，#167）。判定在 health.py（link_step、container_step、lease_due），与组内服务器、项目页共用。
 
     连不上持续 health.DOWN_S 秒才算掉线，再按租期与平台能否打开判断原因；本机不在内网（e["lan_off"]）时不计连不上，租期照常提醒。
@@ -1391,7 +1391,7 @@ def relaunch(snap: dict, start=None) -> list[str]:
     - 手动 labmon worker stop 写下的 manual:* 标记不自动拉起，status.json 读不出的也不拉（worker 多半还在）；
     - 对自动接入的组员服务器（member_auto，#224/#236）：auto:* 生命周期停机与旧版历史纯时间戳 stopped 均自动放行，
       且默认走 deploy="if_missing"：共享盘已有 worker 代码时绝不覆盖代码或 --replace 运行中 worker。
-    拉起记在本机 events.jsonl（输出放 detail），最近一次结果 {t, rc, err} 写入 relaunch.json 供 manage.why 展示；
+    拉起记在本机 SQLite events 表（输出放 detail），最近一次结果 {t, rc, err} 写入 relaunch.json 供 manage.why 展示；
     返回的消息带上输出，调用方记进服务日志。start(主机) 返回 (退出码, 输出)。"""
     sd = state_dir()
     sd.mkdir(parents=True, exist_ok=True)

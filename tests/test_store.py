@@ -7,6 +7,7 @@ Windows 句柄释放及 Python 3.8 worker 兼容红线。
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import io
 import json
 import os
@@ -33,6 +34,7 @@ from labmon import collect as C  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import overview as O  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
+from labmon import queuectl as Q  # noqa: E402
 from labmon import records as RC  # noqa: E402
 from labmon import serve as S  # noqa: E402
 from labmon import state as ST  # noqa: E402
@@ -113,17 +115,22 @@ class StoreSchemaAndIndexPlanTest(_IsolatedStoreCase):
         self.assertEqual(st["journal_mode"], "wal")
         self.assertEqual(st["rows"], {"events": 5, "hostlog": 1, "usage": 2, "history": 1})
 
-        # 验证关键查询全部命中复合索引，无全表 SCAN
+        # 验证关键查询全部命中复合索引，无全表 SCAN；且 events / hostlog 不含固化派生列 cat
         conn = sqlite3.connect(str(DB.db_path()))
         try:
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            ev_cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+            hl_cols = {r[1] for r in conn.execute("PRAGMA table_info(hostlog)").fetchall()}
+            self.assertNotIn("cat", ev_cols, "events 表不得写入固化派生列 cat")
+            self.assertNotIn("cat", hl_cols, "hostlog 表不得写入固化派生列 cat")
             checks = [
                 ("SELECT payload FROM events WHERE t >= ? ORDER BY t DESC, id DESC LIMIT 10", (now - 3600,), "idx_events_t"),
-                ("SELECT payload FROM events WHERE cat = ? AND t >= ? ORDER BY t DESC, id DESC", ("report", now - 3600), "idx_events_cat_t"),
+                ("SELECT payload FROM events WHERE kind IN ('report') AND t >= ? ORDER BY t DESC, id DESC", (now - 3600,), "idx_events_kind_t"),
                 ("SELECT payload FROM events WHERE kind = 'report' AND report_id = ? ORDER BY id DESC LIMIT 1", ("R-1",), "idx_events_report_id"),
                 ("SELECT payload FROM events WHERE kind = 'session_notify' AND to_user = ? AND t >= ?", ("amy", now - 86400), "idx_events_to_user"),
                 ("SELECT e.payload FROM event_hosts eh JOIN events e ON e.id = eh.event_id WHERE eh.host = ? AND eh.t >= ? ORDER BY eh.t DESC", ("h1", now - 3600), "idx_event_hosts_host_t"),
                 ("SELECT payload FROM hostlog WHERE host = ? AND t >= ? ORDER BY t DESC, id DESC", ("h1", now - 3600), "idx_hostlog_host_t"),
+                ("SELECT payload FROM hostlog WHERE kind IN ('wait') AND t >= ? ORDER BY t DESC, host DESC, id DESC", (now - 3600,), "idx_hostlog_kind_t"),
                 ("SELECT host, payload FROM usage WHERE host = ? AND t >= ? ORDER BY t ASC", ("h1", now - 3600), "idx_usage_host_t"),
                 ("SELECT host, payload FROM usage WHERE p = ? AND t >= ?", ("p1", now - 3600), "idx_usage_project_t"),
                 ("SELECT DISTINCT p FROM usage WHERE queue = ? AND p IS NOT NULL", ("__ephemeral__",), "idx_usage_queue_t"),
@@ -134,6 +141,29 @@ class StoreSchemaAndIndexPlanTest(_IsolatedStoreCase):
                 self.assertIn(expected_idx, plan, f"查询未命中预期索引 {expected_idx}：{plan}\nSQL: {sql}")
         finally:
             conn.close()
+
+    def test_dynamic_event_kinds_cat_filter_for_events_and_hostlog(self):
+        """P2-1 回归：先写入未知 kind 到 events 与 hostlog，后续 EVENT_KINDS 新增映射归为 disk 时，
+        cat='disk'（含与不含 out_cats）必须同时查出两条且与 out_cats 计数一致，cat='queue' 返回 0 条。"""
+        now = 1_750_005_000.0
+        RC.log_events([{"kind": "future_disk_ev", "host": "h1", "msg": "未来事件-events"}], t=now)
+        DB.keep_hostlog("h1", [{"t": now - 5, "kind": "future_disk_ev", "msg": "未来事件-hostlog"}], t=now, keep_s=86400)
+
+        # 未登记前：默认归入 queue
+        self.assertEqual(len(RC.records(cat="queue")), 2)
+        self.assertEqual(len(RC.records(cat="disk")), 0)
+
+        # 后续版本 EVENT_KINDS 新增该 kind 映射为 disk
+        with mock.patch.dict(RC.EVENT_KINDS, {"future_disk_ev": ("未来盘事件", "warn", "disk")}):
+            cats: Counter = Counter()
+            rows_with_cats = RC.records(cat="disk", out_cats=cats)
+            rows_fast = RC.records(cat="disk")
+            self.assertEqual(len(rows_with_cats), 2)
+            self.assertEqual(cats["disk"], 2)
+            self.assertEqual(len(rows_fast), 2, "不带 out_cats 的 SQLite 索引路径也必须命中动态新增的 disk 分类")
+            self.assertEqual([r["msg"] for r in rows_fast], [r["msg"] for r in rows_with_cats])
+            self.assertEqual(RC.records(cat="queue"), [], "重分类为 disk 后不得在 queue 分类残留")
+            self.assertEqual(RC.records(cat="no_such_cat"), [])
 
 
 class StoreMigrationTest(_IsolatedStoreCase):
@@ -360,6 +390,148 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_queuectl_dep_status_context_reads_usage_p_n_and_allows_before_move(self):
+        """P2-3 回归：queuectl._dep_status_context 正确读取 usage 短键 p/n（而非错读 project/name），
+        支持按 projects 参数走 (p, t) 索引仅查相关项目，并在跨清单 move_jobs(--before) 中放行已完成依赖、拦截未完成依赖。"""
+        now = 1_750_050_000.0
+        PJ.put_config("pa", 'id = "pa"\ntitle = "项目A"\n[[hosts]]\nid = "h1"\n[[hosts]]\nid = "h2"\n', owner="boss", by="boss")
+        DB.keep_usage("h1", [
+            {"s": now - 400, "t": now - 100, "n": "dep_done", "p": "pa", "root": "/data/labmon/projects/pa", "queue": "jobs/q1.txt", "st": "done"},
+            {"s": now - 350, "t": now - 90, "n": "other_done", "p": "pb", "root": "/data/labmon/projects/pb", "queue": "jobs/q9.txt", "st": "done"},
+        ], keep_s=86400 * 30, t=now)
+
+        src = {"host": "h1", "root": "/data/labmon/projects/pa", "jobs": "jobs/q1.txt", "home": "/data/labmon", "standalone": False}
+        snap = {
+            "hosts": [
+                {"id": "h1", "status": {"running": [], "external": []}},
+                {"id": "h2", "status": {"running": [], "external": []}},
+            ],
+            "regs": [
+                {
+                    "host": "h1", "state": "active", "home": "/data/labmon", "standalone": False,
+                    "queues": [{"project": "pa", "root": "/data/labmon/projects/pa", "jobs": "jobs/q1.txt"}],
+                },
+                {
+                    "host": "h2", "state": "active", "home": "/data/labmon", "standalone": False,
+                    "queues": [{"project": "pa", "root": "/data/labmon/projects/pa", "jobs": "jobs/q2.txt"}],
+                },
+            ],
+        }
+
+        ctx_pa = Q._dep_status_context(src, snap, projects={"pa"})
+        self.assertIn(["pa", "dep_done"], ctx_pa["board_done"])
+        self.assertNotIn(["pb", "other_done"], ctx_pa["board_done"], "传入 projects 过滤时不得扫描无关项目")
+
+        # 端到端走通跨清单 move_jobs(..., before="j_target")：已完成依赖放行，且仅按依赖项目精准查询 usage
+        calls: list[str] = []
+
+        def fake_remote(hid, home, script, spec, *, ssh_fn=None, op=None, who=None):
+            calls.append(str(op))
+            if op == "queue_extract":
+                return {
+                    "lines": ["j_child | python run.py # gpus=1 after=dep_done"],
+                    "disk_done": [], "disk_failed": [], "disk_pending": [],
+                }
+            return {"ok": True}
+
+        with mock.patch.object(Q.LS, "need"), \
+             mock.patch.object(Q, "_run_remote", side_effect=fake_remote), \
+             mock.patch.object(DB, "query_usage", wraps=DB.query_usage) as spy_qu:
+            res = Q.move_jobs(
+                None, "pa", "h1", "jobs/q1.txt", "h2", "jobs/q2.txt", ["j_child"],
+                before="j_target", snap=snap,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(calls, ["queue_extract", "queue_add", "queue_rm"])
+            spy_qu.assert_called_once()
+            self.assertEqual(spy_qu.call_args.kwargs.get("projects"), ["pa"])
+
+        # 未完成依赖必须仍被 --before 护栏 400 拦截
+        def fake_remote_blocked(hid, home, script, spec, *, ssh_fn=None, op=None, who=None):
+            if op == "queue_extract":
+                return {
+                    "lines": ["j_child | python run.py # gpus=1 after=dep_not_done"],
+                    "disk_done": [], "disk_failed": [], "disk_pending": [],
+                }
+            raise AssertionError(f"依赖未满足不应执行 {op}")
+
+        with mock.patch.object(Q.LS, "need"), \
+             mock.patch.object(Q, "_run_remote", side_effect=fake_remote_blocked):
+            with self.assertRaises(Q.QueueError) as cm:
+                Q.move_jobs(
+                    None, "pa", "h1", "jobs/q1.txt", "h2", "jobs/q2.txt", ["j_child"],
+                    before="j_target", snap=snap,
+                )
+            self.assertEqual(cm.exception.code, 400)
+            self.assertIn("未完成", cm.exception.msg)
+
+    def test_gpu_mine_no_u_overrides_running_and_adopt_cleans_existing_local(self):
+        """P3-1 与 P3-2 回归：
+        1) gpu_mine 中无 u 字段的已落盘用量行仍须盖过同运行 running 项（恢复 #54 语义）；
+        2) projects.adopt 在 SQLite 已有该项目 __local__ 行且存在旧 history.jsonl 时仍须彻底清除所有 __local__ 行。"""
+        now = 1_750_055_000.0
+        # P3-1：running 带 util_mean=90，但同一次运行已落盘无 u 字段的 usage 行
+        glob_snap = {
+            "hosts": [{
+                "id": "h1",
+                "worker_up": True,
+                "status": {
+                    "t": now,
+                    "running": [{
+                        "project": "p1", "name": "j_run", "root": "/r", "queue": "q.txt",
+                        "t0": now - 120, "gpus": ["G0"], "use": {"util_mean": 90.0},
+                    }],
+                },
+            }],
+        }
+        DB.keep_usage("h1", [{
+            "s": now - 120, "t": now - 10, "n": "j_run", "p": "p1",
+            "root": "/r", "queue": "q.txt", "g": ["G0"], "st": "done",
+        }], keep_s=86400 * 30, t=now)
+        self.assertIsNone(
+            C.gpu_mine("p1", ["h1"], glob_snap, now),
+            "无 u 字段的用量行应盖过同运行的 running 项而非被 require_util 漏掉导致重复计入 running",
+        )
+
+        # P3-2：库里已有 pa_adopt 的 __local__ 与 h1 行，同时旧 out_dir 也有含 __local__ 与 h2 的 history.jsonl
+        DB.append_history("pa_adopt", [
+            {"t": now - 300, "host": "__local__", "ok": True},
+            {"t": now - 200, "host": "h1", "ok": True},
+        ], keep_s=86400, t=now)
+        proj_dir = self.d / "proj_adopt"
+        old_out = proj_dir / "old_out"
+        _write_jsonl(old_out / ".labmon" / "history.jsonl", [
+            {"t": now - 250, "host": "__local__", "ok": True},
+            {"t": now - 100, "host": "h2", "ok": True},
+        ])
+        cfg_p = proj_dir / "monitor.toml"
+        cfg_p.write_text(
+            f'id = "pa_adopt"\ntitle = "迁移项目"\nout_dir = "{old_out.as_posix()}"\n[[hosts]]\nid = "h1"\n',
+            encoding="utf-8",
+        )
+        msg = PJ.adopt(str(cfg_p))
+        self.assertIsNotNone(msg)
+        hosts_left = [r["host"] for r in DB.read_history("pa_adopt")]
+        self.assertEqual(hosts_left, ["h1", "h2"])
+
+    def test_sqlite_min_version_check_and_restore_refuses_existing_target(self):
+        """P3-3 与 P3-5 回归：SQLite < 3.24 明确报错；restore_from 拒绝覆盖已存在活库。"""
+        with mock.patch.object(sqlite3, "sqlite_version_info", (3, 23, 0)):
+            with self.assertRaisesRegex(RuntimeError, "3\\.24\\.0"):
+                DB._require_sqlite_version()
+            with self.assertRaisesRegex(RuntimeError, "3\\.24\\.0"):
+                DB._ensure_db(self.d / "too_old.db")
+
+        now = 1_750_058_000.0
+        RC.log_events([{"kind": "config", "msg": "活库原数据"}], t=now)
+        live_db = DB.db_path()
+        snap_db = self.d / "snap.db"
+        self.assertTrue(DB.backup_to(snap_db))
+        with self.assertRaises(FileExistsError):
+            DB.restore_from(snap_db, live_db)
+        # 活库数据毫发无损
+        self.assertEqual([e["msg"] for e in RC.records()], ["活库原数据"])
 
 
 class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):

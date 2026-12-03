@@ -785,9 +785,8 @@ def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
     return out
 
 
-def _dep_status_context(src: dict, snap: dict | None) -> dict:
-    """汇总项目级/跨项目依赖完成状态上下文（同域其他已登记清单 + 看板 waits.job_state 快照），
-    供 --before 依赖护栏在跨清单/跨项目场景下与 worker.deps.Worker.dep_state 同口径判定。"""
+def _peer_queues(src: dict, snap: dict | None) -> list[list[str]]:
+    """收集与 src 处于同一文件系统域的其他已登记清单列表，供远端抽取或重排扫描同域磁盘依赖状态。"""
     src_host = str(src.get("host") or "")
     src_sa = bool(src.get("standalone"))
     src_home = src.get("home").rstrip("/") if isinstance(src.get("home"), str) and src.get("home") else None
@@ -818,21 +817,47 @@ def _dep_status_context(src: dict, snap: dict | None) -> dict:
             if k not in seen_peers:
                 seen_peers.add(k)
                 peer_queues.append([str(qp), nr, nj])
+    return peer_queues
+
+
+def _dep_status_context(
+    src: dict,
+    snap: dict | None,
+    *,
+    projects: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict:
+    """汇总项目级/跨项目依赖完成状态上下文（同域其他已登记清单 + 看板 waits.job_state 快照），
+    供 --before 依赖护栏在跨清单/跨项目场景下与 worker.deps.Worker.dep_state 同口径判定。
+    提供 projects 时仅按 (p, t) 复合索引查询目标项目 usage 与对应项目快照，避免全表扫描无关项目。"""
+    peer_queues = _peer_queues(src, snap)
+
+    proj_filter: list[str] | None = None
+    if projects is not None:
+        proj_filter = sorted({str(p) for p in projects if p})
+        if not proj_filter:
+            return {
+                "peer_queues": peer_queues,
+                "board_done": [],
+                "board_failed": [],
+                "board_pending": [],
+            }
 
     # 按项目复用 waits.job_state（唯一实现表 #89）汇总看板已知的 done/failed/pending 任务
     usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]] = {}
-    for h, row in DB.query_usage():
+    usage_rows = DB.query_usage(projects=proj_filter) if proj_filter is not None else DB.query_usage()
+    for h, row in usage_rows:
         p = row.get("p") or row.get("project")
         nm = row.get("n") or row.get("name")
         if p and nm:
             usage_by_proj.setdefault(str(p), {}).setdefault(str(nm), []).append((h, row))
 
-    proj_ids = set(PJ.project_ids()) | set(usage_by_proj)
+    proj_ids = set(proj_filter) if proj_filter is not None else (set(PJ.project_ids()) | set(usage_by_proj))
     board_done: list[list[str]] = []
     board_failed: list[list[str]] = []
     board_pending: list[list[str]] = []
+    reg_pids = PJ.registered()
     for pid in sorted(proj_ids):
-        psnap = ST.load_json(PJ.out_dir(pid) / "snapshot.json", None) if pid in PJ.registered() else None
+        psnap = ST.load_json(PJ.out_dir(pid) / "snapshot.json", None) if pid in reg_pids else None
         rows_map = usage_by_proj.get(pid) or {}
         names = {str(j["id"]) for j in (psnap or {}).get("jobs") or [] if j.get("id")} | set(rows_map)
         for nm in sorted(names):
@@ -1905,13 +1930,13 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     if busy:
         raise QueueError(409, f"源任务正在运行中，禁止挪行：{'、'.join(busy)}")
 
-    dep_ctx = _dep_status_context(src, snap) if before_name else {}
+    peer_queues = _peer_queues(src, snap) if before_name else None
 
     # 步骤 1：在源清单锁内预检并抽取原行
     ext = _run_remote(src["host"], src["home"], _REMOTE_EXTRACT, {
         "root": src["root"], "jobs": src["jobs"], "names": clean_names,
         "project": project,
-        **({"peer_queues": dep_ctx["peer_queues"]} if dep_ctx else {}),
+        **({"peer_queues": peer_queues} if peer_queues is not None else {}),
     }, ssh_fn=ssh_fn, op="queue_extract", who=who)
     raw_lines = ext.get("lines") or []
     d_done = {(x[0], x[1]) for x in (ext.get("disk_done") or ())}
@@ -1926,24 +1951,27 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     if before_name:
         if before_name in clean_names:
             raise QueueError(400, f"插前目标 {before_name} 不能与被迁任务同名")
-        dep_idx = WP.merge_dep_state(
-            dep_ctx.get("board_done"), dep_ctx.get("board_failed"), dep_ctx.get("board_pending"),
-            d_done, d_failed, d_pending,
-        )
-        dep_blocked = []
-        for it in parsed_items:
-            keys = WD.dep_keys(dict(it["job"], project=project))
-            for p, dn, anyok in keys:
-                st = dep_idx.get((p, dn))
-                satisfied = (st == "done") or (anyok and st == "failed")
-                if not satisfied:
-                    dep_blocked.append(it["name"])
-                    break
-        if dep_blocked:
-            raise QueueError(
-                400,
-                f"被迁任务 {'、'.join(dep_blocked)} 带有未完成的 after=/afterany= 依赖，禁止使用 --before 插到 {before_name} 前面（防止逆序阻塞或成环）",
+        item_deps = [(it["name"], WD.dep_keys(dict(it["job"], project=project))) for it in parsed_items]
+        dep_projs = {p for _, keys in item_deps for p, _, _ in keys}
+        if dep_projs:
+            dep_ctx = _dep_status_context(src, snap, projects=dep_projs)
+            dep_idx = WP.merge_dep_state(
+                dep_ctx.get("board_done"), dep_ctx.get("board_failed"), dep_ctx.get("board_pending"),
+                d_done, d_failed, d_pending,
             )
+            dep_blocked = []
+            for it_name, keys in item_deps:
+                for p, dn, anyok in keys:
+                    st = dep_idx.get((p, dn))
+                    satisfied = (st == "done") or (anyok and st == "failed")
+                    if not satisfied:
+                        dep_blocked.append(it_name)
+                        break
+            if dep_blocked:
+                raise QueueError(
+                    400,
+                    f"被迁任务 {'、'.join(dep_blocked)} 带有未完成的 after=/afterany= 依赖，禁止使用 --before 插到 {before_name} 前面（防止逆序阻塞或成环）",
+                )
 
     # 步骤 2：先原子写入目标清单（若失败源清单毫发无损）
     _run_remote(dst["host"], dst["home"], _REMOTE_ADD, {

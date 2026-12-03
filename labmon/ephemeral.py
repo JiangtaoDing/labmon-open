@@ -3,7 +3,7 @@
 状态存放在 <状态目录>/ephemeral/<host_id>.json，绝不写入 hosts.toml，也不写入 labmon/disk.py。
 - 入口：POST /api/ephemeral/push（serve.ROUTES：project 作用域、归属校验、128 KiB 请求体上限、主备租约）。
 - 生命周期：以服务端时钟与 last_seen 判定 online → down（重启宽限取 max(last_seen, deploy.RUNNING["started"])）；
-  心跳超时或退出时若仍有 running 任务，自动结转为 failed 并经 overview._keep_usage 写入 usage/<host_id>.jsonl；
+  心跳超时或退出时若仍有 running 任务，自动结转为 failed 并经 overview._keep_usage 写入 SQLite usage 表；
   总览离线满 1 小时（无丢失任务）自动隐去卡片，离线满 7 天自动清理状态文件与曲线文件（usage 保留 30 天）。
 - 协同与隔离：检测同项目多在线实例同时 running 相同 job_id 返回 warnings 并产 ephemeral_dup: 告警；
   云盘剩余低于 CLOUD_LOW_GB（1 GiB）标红并产项目级会话告警 ephemeral_disk_low:。
@@ -481,7 +481,7 @@ def _load_all_cached() -> tuple[dict, ...]:
 
 
 def _unlink_ephemeral_state(hid: str) -> None:
-    """删除临时主机状态文件与曲线文件，明确保留 usage/<host_id>.jsonl 历史。"""
+    """删除临时主机状态文件与曲线文件，明确保留 SQLite usage 表中的用量历史。"""
     for p in (_file(hid), state_dir() / "series" / f"{hid}.jsonl"):
         try:
             if p.exists():
@@ -491,7 +491,7 @@ def _unlink_ephemeral_state(hid: str) -> None:
 
 
 def _expire_unlocked(t: float) -> list[dict]:
-    """在持有锁的情况下推进状态机：TTL 超时结转、满 7 天自动清理（保留 usage/<host_id>.jsonl）。"""
+    """在持有锁的情况下推进状态机：TTL 超时结转、满 7 天自动清理（保留 SQLite usage 表中的用量历史）。"""
     started = DP.RUNNING.get("started") or 0
     kept: list[dict] = []
     for rec in _load_all_unlocked():
@@ -1768,7 +1768,7 @@ def _merge_instance_cu_spans(spans: list[tuple[float, float, float | None]]) -> 
 
 
 def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
-    """聚合近 days（7 或 30）天临时主机用量（#395）：合并 usage/*.jsonl 中 queue == EPHEMERAL_QUEUE 的历史行与在线实时任务，
+    """聚合近 days（7 或 30）天临时主机用量（#395）：合并 SQLite usage 表中 queue == EPHEMERAL_QUEUE 的历史行与在线实时任务，
     严格按登录用户有权查看的项目过滤，纯 CPU 任务保留 0 卡时，CU 按同实例运行区间并集估算避免并发重复计费，历史无 cu_rate 行单独计入 unrated_hours。"""
     from . import users as U
 
