@@ -98,6 +98,7 @@ import sys
 import threading
 import time
 import traceback
+import zlib
 from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NamedTuple
@@ -957,6 +958,54 @@ class Listener(ThreadingHTTPServer):
     handle_error = Server.handle_error
 
 
+_GZIP_MAX_MEMBERS = 4
+
+
+class _PayloadTooLarge(Exception):
+    """请求体在流式解压过程中超过服务端字节上限（防 zip bomb）。"""
+
+
+def _gunzip_limited(raw: bytes, limit: int) -> bytes:
+    """流式安全解压 gzip 请求体：严格限制输出不超过 limit 字节（防 zip bomb），
+    仅按块推进偏移（O(N) 零剩余切片拷贝，最多允许 4 个串联成员），损坏/截断/超成员数抛 ValueError。"""
+    if not raw:
+        raise ValueError("空的 gzip 请求体")
+    out = bytearray()
+    mv = memoryview(raw)
+    total = len(mv)
+    pos = 0
+    chunk_in = 64 * 1024
+    members = 0
+    while pos < total:
+        members += 1
+        if members > _GZIP_MAX_MEMBERS:
+            raise ValueError("gzip 串联成员过多")
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        while pos < total:
+            end = min(total, pos + chunk_in)
+            piece = mv[pos:end]
+            rem = limit + 1 - len(out)
+            if rem <= 0:
+                raise _PayloadTooLarge()
+            data = dec.decompress(piece, rem)
+            out.extend(data)
+            if len(out) > limit or dec.unconsumed_tail:
+                raise _PayloadTooLarge()
+            if dec.eof:
+                # 精确回退到本成员结束后的下一个字节，不拷贝剩余切片
+                pos = end - len(dec.unused_data)
+                break
+            pos = end
+        if not dec.eof:
+            tail = dec.flush()
+            out.extend(tail)
+            if len(out) > limit:
+                raise _PayloadTooLarge()
+            if not dec.eof:
+                raise ValueError("gzip 数据不完整")
+    return bytes(out)
+
+
 class Handler(BaseHTTPRequestHandler):
     server: Server | Listener
     server_version = "labmon"
@@ -1149,6 +1198,10 @@ class Handler(BaseHTTPRequestHandler):
                     size = -1
                 if size < 0 or size > limit:
                     self._json(400 if size < 0 else 413, {"error": f"Agent 请求体长度无效或超过 {limit // 1024} KiB 上限"})
+                    return False
+                enc = (self.headers.get("Content-Encoding") or "").strip().lower()
+                if enc and enc not in ("gzip", "identity"):
+                    self._json(415, {"error": f"不支持的 Content-Encoding：{enc}"})
                     return False
             try:
                 return AG.auth(self.headers)
@@ -1667,11 +1720,35 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0:
             self._json(400, {"error": "Content-Length 要是非负整数"})
             return None
-        try:
-            raw = self.rfile.read(n) if n else b"{}"
-            body = json.loads(raw) if not n or len(raw) == n else None
-        except (ValueError, OverflowError):
-            body = None
+        path = urlsplit(self.path).path
+        enc = (self.headers.get("Content-Encoding") or "").strip().lower()
+        if path in ("/api/agent/sync", "/api/agent/ack") and enc == "gzip":
+            limit = AG.SYNC_MAX_BYTES if path == "/api/agent/sync" else AG.ACK_MAX_BYTES
+            if n > limit:
+                self._json(413, {"error": f"Agent 请求体长度超过 {limit // 1024} KiB 上限"})
+                return None
+            raw = self.rfile.read(n) if n else b""
+            if len(raw) != n:
+                self._json(400, {"error": "请求体未读取完整"})
+                return None
+            try:
+                raw = _gunzip_limited(raw, limit)
+            except _PayloadTooLarge:
+                self._json(413, {"error": f"Agent 请求体解压后超过 {limit // 1024} KiB 上限"})
+                return None
+            except (zlib.error, ValueError, EOFError):
+                self._json(400, {"error": "gzip 请求体损坏或格式无效"})
+                return None
+            try:
+                body = json.loads(raw)
+            except (ValueError, OverflowError):
+                body = None
+        else:
+            try:
+                raw = self.rfile.read(n) if n else b"{}"
+                body = json.loads(raw) if not n or len(raw) == n else None
+            except (ValueError, OverflowError):
+                body = None
         if not isinstance(body, dict):
             self._json(400, {"error": "请求体不是 JSON 对象"})
             return None

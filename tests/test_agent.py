@@ -22,6 +22,7 @@ from labmon import lease as LS
 from labmon import overview as O
 from labmon import projects as PJ
 from labmon import queuectl as QCTL
+from labmon import serve as SV
 from labmon import state as ST
 from labmon import users as U
 from labmon import workerctl as W
@@ -2426,6 +2427,257 @@ class AgentSyncWakePrecisionTest(unittest.TestCase):
             _, w_ov, w_ps = AG.sync("ag-wake", {"clock": int(t), "status": st_qpause, "probe": p_chk}, t=t)
             self.assertTrue(w_ov)
             self.assertEqual(w_ps, {"proj-a", "proj-b"})
+
+
+class AgentSyncPayloadAndGzipTest(unittest.TestCase):
+    """Issue #571：放宽 sync 上限至 16 MiB、支持安全限额 gzip 解压、Agent 自动压缩与防永久 413 死锁。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        self.srv = fixtures.board(self, scopes=("admin", "project", "read"))
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+        self.work_dir = self.tmp / "ag_work"
+        self.wh_dir = self.work_dir / "labmon"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.wh_dir.mkdir(parents=True, exist_ok=True)
+        admin = U.Ident("boss", "admin", frozenset({"admin", "read", "project"}), "token", "k-boss")
+        res = EH.add_external({
+            "id": "ag-big",
+            "label": "大探针测试机",
+            "transport": "agent",
+            "platform_kind": "none",
+            "data_root": str(self.work_dir),
+        }, admin)
+        self.agent_tok = res["agent_token"]
+
+    def _raw_post(self, path: str, data: bytes, *, headers: dict | None = None):
+        import urllib.error
+        import urllib.request
+        hdrs = {
+            "Authorization": f"Bearer {self.agent_tok}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(self.url + path, data=data, headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw = r.read().decode("utf-8", "replace")
+                return r.status, json.loads(raw)
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace") if e.fp else ""
+            try:
+                return e.code, json.loads(raw)
+            except ValueError:
+                return e.code, raw
+
+    def test_plain_sync_over_2mib_returns_200(self):
+        # 超过旧 2 MiB 上限（约 2.5 MiB）的明文 sync 必须正常返回 200，确保未升级旧 Agent 立刻恢复
+        self.assertEqual(AG.SYNC_MAX_BYTES, 16 * 1024 * 1024)
+        big_probe = {"queues": {"q1": {"blob": "x" * (2500 * 1024)}}}
+        raw = json.dumps({"clock": int(time.time()), "status": {"t": int(time.time())}, "probe": big_probe}).encode("utf-8")
+        self.assertGreater(len(raw), 2 * 1024 * 1024)
+        code, resp = self._raw_post("/api/agent/sync", raw)
+        self.assertEqual(code, 200, resp)
+        self.assertTrue(resp.get("ok"))
+
+    def test_gzip_sync_and_ack_valid_zip_bomb_corrupt_and_unsupported(self):
+        import gzip as _gzip
+
+        # 1. 合法 gzip（大小写不敏感且带空白）正常解压返回 200
+        payload = {"clock": int(time.time()), "status": {"t": int(time.time())}, "probe": {"pad": "a" * (128 * 1024)}}
+        gz = _gzip.compress(json.dumps(payload).encode("utf-8"), compresslevel=6)
+        code, resp = self._raw_post("/api/agent/sync", gz, headers={"Content-Encoding": "  GZIP "})
+        self.assertEqual(code, 200, resp)
+        self.assertTrue(resp.get("ok"))
+
+        # 2. /api/agent/ack 同样支持 gzip 解压
+        ack_gz = _gzip.compress(json.dumps({"cmd_id": "missing-id", "ok": True, "rc": 0, "out": "ok"}).encode("utf-8"))
+        code, resp = self._raw_post("/api/agent/ack", ack_gz, headers={"Content-Encoding": "gzip"})
+        self.assertEqual(code, 200, resp)
+
+        # 3. zip bomb：压缩体远小于限额，但解压后超过 limit，必须立即返回 413
+        bomb_raw = json.dumps({"clock": int(time.time()), "pad": "0" * (256 * 1024)}).encode("utf-8")
+        bomb_gz = _gzip.compress(bomb_raw, compresslevel=9)
+        self.assertLess(len(bomb_gz), 16 * 1024)
+        with mock.patch.object(AG, "SYNC_MAX_BYTES", 32 * 1024):
+            code, resp = self._raw_post("/api/agent/sync", bomb_gz, headers={"Content-Encoding": "gzip"})
+            self.assertEqual(code, 413, resp)
+
+        # 4. 损坏 / 截断 / 空 gzip 必须返回 400
+        for bad in (b"not-a-gzip-stream", gz[:12], b""):
+            code, resp = self._raw_post("/api/agent/sync", bad, headers={"Content-Encoding": "gzip"})
+            self.assertEqual(code, 400, f"bad={bad!r} -> {code} {resp}")
+
+        # 5. 不支持的 Content-Encoding 返回 415
+        code, resp = self._raw_post("/api/agent/sync", b"{}", headers={"Content-Encoding": "br"})
+        self.assertEqual(code, 415, resp)
+
+        # 6. 过多串联 gzip 成员（防 O(N^2) 成员拆分 DoS）返回 400
+        many_members = b"".join(_gzip.compress(b" ") for _ in range(SV._GZIP_MAX_MEMBERS + 1))
+        code, resp = self._raw_post("/api/agent/sync", many_members, headers={"Content-Encoding": "gzip"})
+        self.assertEqual(code, 400, resp)
+
+    def test_agent_client_auto_gzip_and_fallback_to_plain(self):
+        import gzip as _gzip
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        # 1. 对新服务端：超过 64 KiB 自动发 gzip，小载荷明文发送
+        seen_enc: list[str | None] = []
+        orig_do_post = SV.Handler.do_POST
+
+        def _spy_post(handler):
+            if handler.path == "/api/agent/sync":
+                seen_enc.append(handler.headers.get("Content-Encoding"))
+            return orig_do_post(handler)
+
+        hc = LA._HttpClient([self.url], self.agent_tok)
+        with mock.patch.object(SV.Handler, "do_POST", _spy_post):
+            c_small, _ = hc.request("POST", "/api/agent/sync", body={"clock": 1, "status": {}})
+            self.assertEqual(c_small, 200)
+            c_big, _ = hc.request(
+                "POST", "/api/agent/sync", body={"clock": 2, "status": {}, "probe": {"pad": "z" * (96 * 1024)}},
+            )
+            self.assertEqual(c_big, 200)
+        self.assertEqual(seen_enc, [None, "gzip"])
+
+        # 2. 对不支持 gzip 的旧服务端（收到 gzip 回 400 或 415）：自动禁用 gzip 并明文重试成功
+        for reject_code in (400, 415):
+            calls: list[tuple[str | None, int]] = []
+
+            class _LegacyHandler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    enc = self.headers.get("Content-Encoding")
+                    n = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(n)
+                    calls.append((enc, len(raw)))
+                    if enc:
+                        out = json.dumps({"error": "unsupported"}).encode("utf-8")
+                        self.send_response(reject_code)
+                    else:
+                        parsed = json.loads(raw)
+                        out = json.dumps({"ok": True, "echo": parsed.get("clock")}).encode("utf-8")
+                        self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            leg = HTTPServer(("127.0.0.1", 0), _LegacyHandler)
+            lt = threading.Thread(target=leg.serve_forever, daemon=True)
+            lt.start()
+            try:
+                hc2 = LA._HttpClient([f"http://127.0.0.1:{leg.server_address[1]}"], self.agent_tok)
+                c1, r1 = hc2.request("POST", "/api/agent/sync", body={"clock": 7, "pad": "k" * (80 * 1024)})
+                self.assertEqual(c1, 200, r1)
+                self.assertEqual(r1.get("echo"), 7)
+                self.assertTrue(hc2._gzip_disabled)
+                # 第一次带 gzip 被拒，紧接着自动明文重试成功
+                self.assertEqual([x[0] for x in calls], ["gzip", None])
+                # 后续大请求直接走明文，不再浪费一次 400/415 往返
+                c2, r2 = hc2.request("POST", "/api/agent/sync", body={"clock": 8, "pad": "m" * (80 * 1024)})
+                self.assertEqual(c2, 200, r2)
+                self.assertEqual([x[0] for x in calls], ["gzip", None, None])
+            finally:
+                leg.shutdown()
+                leg.server_close()
+                lt.join(timeout=3)
+
+    def test_agent_413_degrade_skip_probe_and_minimal_heartbeat(self):
+        ag = LA.LabmonAgent(
+            [self.url], "ag-big", self.agent_tok,
+            data_root=str(self.work_dir), worker_home=str(self.wh_dir), interval=5, poll_timeout=1,
+        )
+        hdir = Path(ag._host_dir())
+        hdir.mkdir(parents=True, exist_ok=True)
+        # 写入一个含大 queues 字段的 status.json
+        big_status = {
+            "t": int(time.time()),
+            "host": "ag-big",
+            "pid": 12345,
+            "gpus": [],
+            "queues": [{"name": f"j{i}", "pad": "q" * 200} for i in range(100)],
+        }
+        (hdir / "status.json").write_text(json.dumps(big_status), encoding="utf-8")
+        ag._probe_spec = {"queues": []}
+        ag._batch_bytes = LA.SYNC_MIN_BATCH_BYTES  # 已缩到最小 16 KiB
+
+        sent_bodies: list[dict] = []
+
+        # 场景 1：带 probe 时返回 413，跳过 probe 后返回 200
+        def _fake_req_probe_too_big(method, path, body=None, timeout=30.0):
+            sent_bodies.append(body)
+            if body.get("probe") is not None:
+                return 413, {"error": "too large"}
+            return 200, {"ok": True}
+
+        with mock.patch.object(ag, "_run_probe_spec", return_value={"queues": {"q": "huge"}}), \
+             mock.patch.object(ag.http, "request", side_effect=_fake_req_probe_too_big):
+            ok1, c1 = ag.sync_once()
+            self.assertFalse(ok1)
+            self.assertEqual(c1, 413)
+            self.assertTrue(ag._skip_probe_once)
+            self.assertTrue(ag._wake_sync.is_set())
+
+            ag._wake_sync.clear()
+            ok2, c2 = ag.sync_once()
+            self.assertTrue(ok2)
+            self.assertEqual(c2, 200)
+            self.assertIsNone(sent_bodies[-1]["probe"])
+            self.assertIsNotNone(sent_bodies[-1]["status"])
+            # 成功后立刻清除降级标志，恢复正常上报
+            self.assertFalse(ag._skip_probe_once)
+            self.assertFalse(ag._minimal_sync_once)
+
+        # 场景 2：连完整 status 都超限时，再退化为精简心跳保在线
+        sent_bodies.clear()
+
+        def _fake_req_status_too_big(method, path, body=None, timeout=30.0):
+            sent_bodies.append(body)
+            if body.get("probe") is not None:
+                return 413, {"error": "probe too large"}
+            if isinstance(body.get("status"), dict) and len(body["status"].get("queues") or []) > 0:
+                return 413, {"error": "status too large"}
+            return 200, {"ok": True}
+
+        with mock.patch.object(ag, "_run_probe_spec", return_value={"queues": {"q": "huge"}}), \
+             mock.patch.object(ag.http, "request", side_effect=_fake_req_status_too_big):
+            ok1, c1 = ag.sync_once()
+            self.assertEqual((ok1, c1), (False, 413))
+            self.assertTrue(ag._skip_probe_once)
+            self.assertFalse(ag._minimal_sync_once)
+
+            ok2, c2 = ag.sync_once()
+            self.assertEqual((ok2, c2), (False, 413))
+            self.assertTrue(ag._skip_probe_once)
+            self.assertTrue(ag._minimal_sync_once)
+
+            ok3, c3 = ag.sync_once()
+            self.assertEqual((ok3, c3), (True, 200))
+            min_st = sent_bodies[-1]["status"]
+            self.assertIsNone(sent_bodies[-1]["probe"])
+            self.assertEqual(min_st["pid"], 12345)
+            self.assertEqual(min_st["queues"], [])
+            for req_key in ("running", "external", "waiting", "queues", "todo", "offers", "plan", "voided"):
+                self.assertIn(req_key, min_st)
+            self.assertFalse(ag._skip_probe_once)
+            self.assertFalse(ag._minimal_sync_once)
+
+            # 下游真实集成断言：把精简心跳落盘后喂给 overview._host_entry 与 overview._annotate，绝不抛 KeyError
+            now = time.time()
+            AG.sync("ag-big", sent_bodies[-1], t=now)
+            h = next(x for x in CF.active_hosts() if x["id"] == "ag-big")
+            raw, err = AG.fetch_overview(h, t=now)
+            self.assertIsNone(err)
+            sd = O.state_dir()
+            entry = O._host_entry(h, raw, err, False, None, sd, now)
+            O._annotate(entry, h, [], {}, {}, now)
+            self.assertTrue(entry["worker_up"])
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import http.client
 import io
 import json
@@ -50,6 +51,8 @@ DEFAULT_INTERVAL = 15
 POLL_TIMEOUT_S = 25
 START_CHECK_S = 3
 JOB_LOG_MAX_BYTES = 64 * 1024
+SYNC_GZIP_THRESHOLD = 64 * 1024    # 请求体超过 64 KiB 时自动启用 gzip 压缩传输
+SYNC_MIN_BATCH_BYTES = 16 * 1024   # 增量 JSONL 最小批次字节预算（16 KiB）
 
 PAR_RE = re.compile(r"^[ \t]*#[ \t]*labmon:.*?(?<![\w-])par=(\d+)", re.M)
 PAR_ASSIGN_RE = re.compile(r"(?<![\w-])par=\d+")
@@ -725,6 +728,7 @@ class _HttpClient:
         self._tls_server_name = _validate_tls_server_name(tls_server_name)
         self._idx = 0
         self._lock = threading.Lock()
+        self._gzip_disabled = False
         ctx: Optional[ssl.SSLContext] = None
         if ca_path:
             ctx = ssl.create_default_context(cafile=_expand(ca_path))
@@ -768,24 +772,39 @@ class _HttpClient:
                 self._idx = (self._idx + 1) % len(self.urls)
 
     def request(self, method: str, path: str, body: Optional[dict] = None, timeout: float = 30.0) -> Tuple[int, dict]:
-        """发送 JSON 请求；遇 409 standby 或网络错误且有多地址时自动轮转；遇 401 尝试从 token_file 热重载一次。"""
+        """发送 JSON 请求；sync/ack 大载荷超过 SYNC_GZIP_THRESHOLD 时自动 gzip（遇旧服务端 400/415 自动禁用 gzip 并明文重试一次）；
+        遇 409 standby 或网络错误且有多地址时自动轮转；遇 401 尝试从 token_file 热重载一次。"""
         tried = 0
         reloaded = False
         last_err: Optional[Exception] = None
+        raw_bytes: Optional[bytes] = (
+            json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        )
+        can_gzip = method == "POST" and path in ("/api/agent/sync", "/api/agent/ack")
         while tried < len(self.urls):
             tried += 1
             base = self.current_url()
             url = base + path
             with self._lock:
                 tok = self._token
+                use_gzip = bool(
+                    can_gzip
+                    and raw_bytes is not None
+                    and len(raw_bytes) > SYNC_GZIP_THRESHOLD
+                    and not self._gzip_disabled
+                )
             headers = {
                 "Authorization": "Bearer " + tok,
                 "Accept": "application/json",
             }
             data = None
-            if body is not None:
-                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            if raw_bytes is not None:
                 headers["Content-Type"] = "application/json"
+                if use_gzip:
+                    data = gzip.compress(raw_bytes, compresslevel=6)
+                    headers["Content-Encoding"] = "gzip"
+                else:
+                    data = raw_bytes
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
                 with self._opener.open(req, timeout=timeout) as resp:
@@ -797,6 +816,12 @@ class _HttpClient:
                     j = json.loads(raw) if raw.strip() else {"error": str(e)}
                 except ValueError:
                     j = {"error": raw[:300] or str(e)}
+                if use_gzip and e.code in (400, 415):
+                    with self._lock:
+                        self._gzip_disabled = True
+                    _log("服务端返回 HTTP %s，不支持 gzip 请求体，已自动回退明文传输" % e.code)
+                    tried -= 1
+                    continue
                 if e.code == 401 and not reloaded and self._reload_token():
                     reloaded = True
                     tried -= 1
@@ -856,6 +881,8 @@ class LabmonAgent:
         self._log_offset: int = 0
         self._first_sync: bool = True
         self._batch_bytes: int = 512 * 1024  # 单类 JSONL 批次默认字节预算（512 KiB），遇 413 自动减半缩批
+        self._skip_probe_once: bool = False   # 连续 413 且缩批见底后，下一轮跳过 probe 仅发核心心跳
+        self._minimal_sync_once: bool = False  # 跳过 probe 后连 status 也超限时，下一轮发精简心跳保在线
 
     def _host_dir(self, wh: Optional[str] = None) -> str:
         return os.path.join(wh or self.worker_home, "hosts", self.host_id)
@@ -1272,22 +1299,53 @@ class LabmonAgent:
             except OSError:
                 stopped = None
 
-        full = self._first_sync
-        budget = max(16 * 1024, min(self._batch_bytes, 512 * 1024))
-        ev_rows_lim = 200 if budget >= 64 * 1024 else max(1, budget // 512)
-        usage_rows_lim = (400 if full else 120) if budget >= 64 * 1024 else max(1, budget // 1024)
-        events, next_ev_off, more_ev = self._read_tail_jsonl(
-            os.path.join(hdir, "events.jsonl"), "_ev_offset", ev_rows_lim, full=full, max_bytes=budget,
-        )
-        usage, next_usage_off, more_usage = self._read_tail_jsonl(
-            os.path.join(hdir, "usage.jsonl"), "_usage_offset", usage_rows_lim, full=full, max_bytes=budget,
-        )
-        log_lines = self._read_log_tail(os.path.join(hdir, "worker.log"), 60 if budget >= 64 * 1024 else 10)
-        regs = self._read_local_regs(hdir) if status is None else []
+        skip_probe = self._skip_probe_once
+        minimal = self._minimal_sync_once
+        if skip_probe or minimal:
+            # 连续 413 降级保心跳：本轮不带 probe 与增量日志（不推进游标，恢复后再续传）
+            events, next_ev_off, more_ev = [], self._ev_offset, False
+            usage, next_usage_off, more_usage = [], self._usage_offset, False
+            log_lines = []
+            regs = [] if minimal else (self._read_local_regs(hdir) if status is None else [])
+            probe = None
+            if minimal and isinstance(status, dict):
+                # 保留 overview._annotate/_host_entry/users.view 必需的骨架键，仅清空易膨胀的大明细
+                trimmed: Dict[str, Any] = {
+                    k: status[k]
+                    for k in ("t", "host", "pid", "gpus", "info", "idle", "ver", "worker_ver", "gpu_busy", "ka", "standalone")
+                    if k in status
+                }
+                raw_run = status.get("running")
+                trimmed["running"] = [
+                    {k: v for k, v in j.items() if k != "tail"} if isinstance(j, dict) else j
+                    for j in raw_run
+                ] if isinstance(raw_run, list) else []
+                raw_ext = status.get("external")
+                trimmed["external"] = list(raw_ext) if isinstance(raw_ext, list) else []
+                trimmed["waiting"] = []
+                trimmed["queues"] = []
+                trimmed["todo"] = []
+                trimmed["offers"] = {}
+                trimmed["plan"] = {}
+                trimmed["voided"] = []
+                status = trimmed
+        else:
+            full = self._first_sync
+            budget = max(SYNC_MIN_BATCH_BYTES, min(self._batch_bytes, 512 * 1024))
+            ev_rows_lim = 200 if budget >= 64 * 1024 else max(1, budget // 512)
+            usage_rows_lim = (400 if full else 120) if budget >= 64 * 1024 else max(1, budget // 1024)
+            events, next_ev_off, more_ev = self._read_tail_jsonl(
+                os.path.join(hdir, "events.jsonl"), "_ev_offset", ev_rows_lim, full=full, max_bytes=budget,
+            )
+            usage, next_usage_off, more_usage = self._read_tail_jsonl(
+                os.path.join(hdir, "usage.jsonl"), "_usage_offset", usage_rows_lim, full=full, max_bytes=budget,
+            )
+            log_lines = self._read_log_tail(os.path.join(hdir, "worker.log"), 60 if budget >= 64 * 1024 else 10)
+            regs = self._read_local_regs(hdir) if status is None else []
 
-        with self._cfg_lock:
-            pspec = dict(self._probe_spec) if isinstance(self._probe_spec, dict) else None
-        probe = self._run_probe_spec(pspec) if pspec else None
+            with self._cfg_lock:
+                pspec = dict(self._probe_spec) if isinstance(self._probe_spec, dict) else None
+            probe = self._run_probe_spec(pspec) if pspec else None
 
         # 若本地 host 目录尚缺 sched.json（如目录新建/被清），强制清空 put_sig 请求完整下发
         send_put_sig = self._put_sig
@@ -1311,16 +1369,31 @@ class LabmonAgent:
         code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0)
         if code != 200 or not isinstance(resp, dict):
             if code == 413:
-                # 请求体超限：立即减半批次预算并唤醒下一轮缩批重试，防止永久 413 死锁
-                self._batch_bytes = max(16 * 1024, self._batch_bytes // 2)
-                self._wake_sync.set()
+                if self._batch_bytes > SYNC_MIN_BATCH_BYTES:
+                    # 请求体超限：先减半增量批次预算并唤醒下一轮缩批重试
+                    self._batch_bytes = max(SYNC_MIN_BATCH_BYTES, self._batch_bytes // 2)
+                    self._wake_sync.set()
+                elif not skip_probe:
+                    # 批次已见底仍 413：下一轮临时跳过 probe 仅上报核心 status 维持心跳，防止永久假掉线
+                    self._skip_probe_once = True
+                    _log("sync 缩批至最小仍返回 413，下一轮临时跳过 probe 仅上报核心心跳")
+                    self._wake_sync.set()
+                elif not minimal:
+                    # 跳过 probe 后连 status 也超限：进一步退化为精简心跳保在线
+                    self._skip_probe_once = True
+                    self._minimal_sync_once = True
+                    _log("sync 跳过 probe 后仍返回 413，下一轮改发精简心跳维持在线")
+                    self._wake_sync.set()
             return False, code
-        # 仅在服务端确认 200 后才提交增量日志游标，失败时下次自动重发不丢记录；若有后续批次立刻唤醒续传
+        # 仅在服务端确认 200 后才提交增量日志游标并清除一次性降级标志，失败时下次自动重发不丢记录
+        self._skip_probe_once = False
+        self._minimal_sync_once = False
         self._ev_offset = next_ev_off
         self._usage_offset = next_usage_off
-        self._first_sync = False
-        if self._batch_bytes < 512 * 1024:
-            self._batch_bytes = min(512 * 1024, self._batch_bytes * 2)
+        if not skip_probe and not minimal:
+            self._first_sync = False
+            if self._batch_bytes < 512 * 1024:
+                self._batch_bytes = min(512 * 1024, self._batch_bytes * 2)
         if more_ev or more_usage:
             self._wake_sync.set()
 
