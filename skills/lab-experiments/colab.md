@@ -21,6 +21,54 @@
    ```
    若本机未装或未登录 `google-colab-cli`，命令会返回非零并打印安装/登录指引（`colab login`）。也可在看板侧栏「Colab」子页或总览「我的 Colab → 管理」抽屉查看在线实例与近期用量。
 
+#### 可选：本机定时自动刷新 CU 摘要（每 15 分钟）
+- **原理与红线**：Google / Colab OAuth 凭据绝不上传看板，看板服务端无法代查个人余额；超过 30 分钟未同步时，总览会提示「快照已过时」。在个人本机配一个每 15 分钟（900 秒，小于 30 分钟过时阈值）执行一次 `labmon colab sync` 的轻量系统定时任务，即可在电脑开机期间自动保持余额、速率与活跃实例数常新（单次仅几百毫秒，零常驻内存，断网或未登录时静默退出不弹窗）。
+- **实验会话行为**：当用户首次使用 Colab、执行 `labmon colab sync` 或询问总览 Colab 余额为何不会自动刷新 / 提示快照过时时，主动提示该做法，经用户同意后顺手为其本机配好对应平台的定时任务（配置前用 `command -v labmon` 与 `command -v colab` 确认实际可执行路径）。
+- **macOS（`launchd`）**：写入 `~/Library/LaunchAgents/com.labmon.colab-sync.plist`（将 `/path/to/labmon`、`/path/to/colab` 与 `PATH` 中的目录替换为本机实际路径；`PATH` **务必包含 `/usr/sbin:/sbin`**，因为 Python `urllib`/`requests` 自动感知 macOS 系统代理依赖 `/usr/sbin/scutil`，缺少它会导致无代理直连 Google 报 TLS EOF；同时可传 `--colab-bin` 双保险）：
+  ```xml
+  <?xml version="1.0" encoding="UTF-8"?>
+  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+  <plist version="1.0">
+  <dict>
+    <key>Label</key><string>com.labmon.colab-sync</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>/path/to/labmon</string>
+      <string>colab</string>
+      <string>sync</string>
+      <string>--colab-bin</string>
+      <string>/path/to/colab</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>PATH</key><string>/path/to/labmon-bin:/path/to/colab-bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StartInterval</key><integer>900</integer>
+    <key>RunAtLoad</key><true/>
+    <key>ProcessType</key><string>Background</string>
+    <key>LowPriorityIO</key><true/>
+  </dict>
+  </plist>
+  ```
+  启用与卸载：
+  ```bash
+  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.labmon.colab-sync.plist
+  # 卸载：
+  launchctl bootout "gui/$(id -u)/com.labmon.colab-sync" && rm -f ~/Library/LaunchAgents/com.labmon.colab-sync.plist
+  ```
+- **Linux（`cron` 或 `systemd --user`）**：若环境需代理访问 Google，请一并在 `crontab` 或 `Service` 单元中按需注入 `https_proxy` / `http_proxy` / `ALL_PROXY` 环境变量。
+  - `crontab -e` 加入一行（补齐 `labmon` 与 `colab` 所在 `PATH`）：
+    ```cron
+    */15 * * * * PATH=/path/to/labmon-bin:/path/to/colab-bin:/usr/local/bin:/usr/bin:/bin labmon colab sync >/dev/null 2>&1
+    ```
+  - 或在 `~/.config/systemd/user/` 建 `labmon-colab-sync.service`（`Type=oneshot`，`ExecStart=/path/to/labmon colab sync`）与 `labmon-colab-sync.timer`（`OnUnitActiveSec=15min`、`OnBootSec=1min`），执行 `systemctl --user enable --now labmon-colab-sync.timer`。
+- **Windows（计划任务）**：
+  ```powershell
+  schtasks /Create /TN "LabmonColabSync" /SC MINUTE /MO 15 /TR "cmd /c labmon colab sync >NUL 2>&1" /F
+  # 卸载：
+  schtasks /Delete /TN "LabmonColabSync" /F
+  ```
+
 ### 步骤 2：规格选择与本机后台静默轮询抢卡（防空烧与防卡死）
 1. 按任务显存需求选目标规格（例如 `A100` / `L4` / `G4` / `T4`，或 TPU `v6e-1`）；**开抢前必须先询问用户确认**是否允许按阶梯降级（如 `A100` → `L4`/`G4`）或回退实验室队列，不得未经用户同意擅自降级。
 2. **本机后台零 token 静默轮询抢卡（推荐）**：
