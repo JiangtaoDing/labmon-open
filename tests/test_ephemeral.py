@@ -3870,7 +3870,7 @@ class EphemeralPhaseTest(unittest.TestCase):
         h1 = next(x for x in ov1 if x["id"] == "colab-ph-1")
         self.assertIsNone(h1["phase"])
 
-        # 5) 未传 phase 但带有效 grace_until 自动归一化为 grace
+        # 5) 未传 phase 但带有效 grace_until 自动归一化为 grace；无有效 grace_until 时直传裸 grace 安全归回 running
         EP.push({
             "project": "proj-a", "host_id": "colab-ph-gr", "instance_id": "inst-gr",
             "grace_until": t0 + 900.0,
@@ -3879,6 +3879,15 @@ class EphemeralPhaseTest(unittest.TestCase):
         ov_gr = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)
         h_gr = next(x for x in ov_gr if x["id"] == "colab-ph-gr")
         self.assertEqual(h_gr["phase"], "grace")
+
+        EP.push({
+            "project": "proj-a", "host_id": "colab-ph-bare-gr", "instance_id": "inst-bare-gr",
+            "phase": "grace",
+            "jobs": [{"id": "j_run_bare", "status": "running", "start_ts": t0}],
+        }, who="alice", t=t0)
+        ov_bare = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)
+        h_bare = next(x for x in ov_bare if x["id"] == "colab-ph-bare-gr")
+        self.assertEqual(h_bare["phase"], "running")
 
     def test_staging_pauses_noprogress_and_eta_then_resumes_in_running(self):
         """真实上游构造器集成断言（EP.push -> EP.as_probe -> collect.build -> api.status）：
@@ -3987,10 +3996,14 @@ class EphemeralPhaseTest(unittest.TestCase):
         )
 
     def test_client_phase_cli_log_parser_and_tracker(self):
-        """客户端 labmon_ephemeral.py：--phase 参数、PHASE 日志行解析、set_phase 与 --fail-grace 自动切 grace。"""
-        # 1) parse_phase / normalize_phase
+        """客户端 labmon_ephemeral.py：--phase 参数、行首严格 PHASE 日志行解析（含误匹配反例）、set_phase 与 --fail-grace 自动切 grace。"""
+        # 1) parse_phase / normalize_phase（锚定行首且区分大小写，防止模型日志误切）
         self.assertEqual(LE.parse_phase("PHASE staging downloading model"), "staging")
-        self.assertEqual(LE.parse_phase("[info] PHASE RUNNING step=0"), "running")
+        self.assertEqual(LE.parse_phase("PHASE running"), "running")
+        self.assertIsNone(LE.parse_phase("[info] PHASE running step=0"))
+        self.assertIsNone(LE.parse_phase("entering phase staging weights"))
+        self.assertIsNone(LE.parse_phase("loss in phase grace = 0.2"))
+        self.assertIsNone(LE.parse_phase("PHASE RUNNING"))
         self.assertIsNone(LE.parse_phase("PHASE invalid"))
         with self.assertRaises(ValueError):
             LE.normalize_phase("bad_phase")
@@ -4035,6 +4048,94 @@ class EphemeralPhaseTest(unittest.TestCase):
         self.assertGreaterEqual(len(grace_pushes), 1)
         self.assertEqual(grace_pushes[0]["phase"], "grace")
         self.assertNotIn("phase", sent[-1])
+
+    def test_mid_run_switch_preserves_elapsed_and_actual_min(self):
+        """P2-1 回归：running 已跑 N 分钟（无进度）后动态切 staging 再切回，不丢失历史 elapsed_min，完成后 actual_min 只扣准备期。"""
+        t0 = 1793920000.0
+        # 1) 先在 running 跑 100 分钟（无 PROGRESS）
+        EP.push({
+            "project": "proj-a", "host_id": "colab-mid", "instance_id": "inst-mid",
+            "phase": "running", "started_at": t0,
+            "jobs": [{"id": "j_mid", "status": "running", "start_ts": t0, "est_min": 200.0, "log_mtime": t0 + 6000}],
+        }, who="alice", t=t0 + 6000)
+        snap_r1 = self._collect_snap(t0 + 6000)
+        j_r1 = next(j for j in snap_r1["jobs"] if j["id"] == "j_mid")
+        self.assertAlmostEqual(j_r1["elapsed_min"], 100.0, delta=0.5)
+
+        # 2) 第 101 分钟动态切 staging，持续 10 分钟（+6060 -> +6660）
+        EP.push({
+            "project": "proj-a", "host_id": "colab-mid", "instance_id": "inst-mid",
+            "phase": "staging", "started_at": t0,
+            "jobs": [{"id": "j_mid", "status": "running", "start_ts": t0, "est_min": 200.0, "log_mtime": t0 + 6060}],
+        }, who="alice", t=t0 + 6060)
+        snap_s1 = self._collect_snap(t0 + 6060)
+        j_s1 = next(j for j in snap_s1["jobs"] if j["id"] == "j_mid")
+        # 绝不能把前面 100 分钟扣成 0（必须保留 ~101 分钟）
+        self.assertGreater(j_s1["elapsed_min"], 99.0)
+
+        EP.push({
+            "project": "proj-a", "host_id": "colab-mid", "instance_id": "inst-mid",
+            "phase": "staging", "started_at": t0,
+            "jobs": [{"id": "j_mid", "status": "running", "start_ts": t0, "est_min": 200.0, "log_mtime": t0 + 6660}],
+        }, who="alice", t=t0 + 6660)
+        snap_s2 = self._collect_snap(t0 + 6660)
+        j_s2 = next(j for j in snap_s2["jobs"] if j["id"] == "j_mid")
+        # staging 持续 10 分钟被扣除，elapsed_min 维持在 ~101 分钟
+        self.assertAlmostEqual(j_s2["elapsed_min"], 101.0, delta=0.5)
+
+        # 3) 切回 running 再跑 20 分钟后完成（总墙钟 131 分钟，其中 staging 10 分钟 -> actual_min ≈ 121 分钟）
+        EP.push({
+            "project": "proj-a", "host_id": "colab-mid", "instance_id": "inst-mid",
+            "phase": "running", "started_at": t0,
+            "jobs": [{"id": "j_mid", "status": "running", "start_ts": t0, "est_min": 200.0, "log_mtime": t0 + 7860}],
+        }, who="alice", t=t0 + 7860)
+        snap_r2 = self._collect_snap(t0 + 7860)
+        j_r2 = next(j for j in snap_r2["jobs"] if j["id"] == "j_mid")
+        self.assertAlmostEqual(j_r2["elapsed_min"], 121.0, delta=0.5)
+
+        EP.push({
+            "project": "proj-a", "host_id": "colab-mid", "instance_id": "inst-mid",
+            "closing": True, "released": True, "started_at": t0,
+            "jobs": [{"id": "j_mid", "status": "done", "start_ts": t0, "end_ts": t0 + 7860, "rc": 0}],
+        }, who="alice", t=t0 + 7860)
+        snap_done = self._collect_snap(t0 + 7860)
+        j_done = next(j for j in snap_done["jobs"] if j["id"] == "j_mid")
+        self.assertAlmostEqual(j_done["actual_min"], 121.0, delta=0.5)
+
+    def test_staging_preserves_log_silent_alert_while_pausing_noprogress(self):
+        """P2-2 回归：staging 阶段暂停 noprogress，但日志静默超过 log_silent_min 仍正常触发 log_silent 与长静默阶梯告警。"""
+        cur_ver = PJ.get_config("proj-a")["ver"]
+        PJ.put_config(
+            "proj-a",
+            'id = "proj-a"\ntitle = "测试项目 A"\ninterval = 60\nrefresh = 60\n[alerts]\nlog_silent_min = 30\n',
+            {},
+            cur_ver,
+            owner="alice",
+        )
+        t0 = 1793930000.0
+        # 1) staging 下日志静默 45 分钟（超 est_min=15m、超 NOPROG_MIN_S=30m、超 log_silent_min=30m）
+        t1 = t0 + 45 * 60
+        EP.push({
+            "project": "proj-a", "host_id": "colab-sil", "instance_id": "inst-sil",
+            "phase": "staging", "started_at": t0,
+            "jobs": [{"id": "dl_stuck", "status": "running", "start_ts": t0, "est_min": 15.0, "log_mtime": t0}],
+        }, who="alice", t=t1)
+        snap1 = self._collect_snap(t1)
+        keys1 = [a["key"] for a in snap1["alerts"]]
+        self.assertFalse(any(k.startswith("noprogress:") for k in keys1), f"staging 不应触发 noprogress：{keys1}")
+        self.assertIn(f"log_silent:dl_stuck:{int(t0)}", keys1, f"staging 日志静默 45m 应触发 log_silent：{keys1}")
+
+        # 2) 继续静默至 90 分钟：silent_s 未被准备期扣成 0，正常触发 1h 阶梯升级
+        t2 = t0 + 90 * 60
+        EP.push({
+            "project": "proj-a", "host_id": "colab-sil", "instance_id": "inst-sil",
+            "phase": "staging", "started_at": t0,
+            "jobs": [{"id": "dl_stuck", "status": "running", "start_ts": t0, "est_min": 15.0, "log_mtime": t0}],
+        }, who="alice", t=t2)
+        snap2 = self._collect_snap(t2)
+        keys2 = [a["key"] for a in snap2["alerts"]]
+        self.assertFalse(any(k.startswith("noprogress:") for k in keys2), f"staging 不应触发 noprogress：{keys2}")
+        self.assertIn(f"log_silent:dl_stuck:{int(t0)}:1h", keys2, f"staging 日志静默 90m 应触发 log_silent:1h 阶梯：{keys2}")
 
 
 if __name__ == "__main__":

@@ -1358,55 +1358,62 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         sr = _suspend_track(work["susp"], key, j, t, paused=bool(j.get("suspended") or in_prep), prep=in_prep)
         el = max(1.0, t - j["start_ts"] - sr["s"])             # 已用时间不含挂起与非 running 准备阶段
         j["elapsed_min"] = el / 60
+        seg = None
         if in_prep:
             # 临时主机非 running 阶段（provisioning/staging/grace，#576）：暂停进度采样、速度/ETA 推演与 noprogress 告警，
-            # 切回 running 后再按实际进度推演 ETA 与判定停滞
+            # 保留后续 log_silent 告警（避免准备期下载卡死永久静音）；切回 running 后恢复 ETA 推演与停滞判定
             j["speed"] = []
             j["eta_source"] = f"阶段：{EP.phase_label(j['phase'])}（暂不推演 ETA）"
             j["remaining_min"] = None
             j["eta_ts"] = None
-            return
-        pr = j.get("progress")
-        samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sr["s"])
-        if pr is None and seg and j.get("start_ts") is not None and j["start_ts"] != t and seg.get("run") == j["start_ts"]:
-            # 本轮进度行被高频 \r 进度条刷出日志尾部窗口时，沿用同次运行上次真实采到的进度；不追加伪造采样或刷新时间戳
-            prev = samples[-1][1:3] if samples else seg.get("last")
-            if prev:
-                pr = j["progress"] = [int(prev[0]), int(prev[1])]
-        j["speed"] = _speeds(samples)
-        if seg and seg["k"] > 1:
-            work["multi"] |= {j["id"]} | ({j["group"]} if j["group"] else set())
-        is_multi = j["id"] in work["multi"] or (j["group"] in work["multi"] if j["group"] else False) or bool(pr and pr[0] >= pr[1])
-        floor = j["dur_min"]                   # 整个任务的时长兜底
-        est = _segment_eta(pr, samples, seg, el, floor, is_multi, t, hold=j["hold"], paused=sr["s"] - (seg or {}).get("sus0", sr["s"]))
-        if est:
-            rem, j["eta_source"], rate = est
-            if rate is not None:
-                j["rate_per_min"] = rate
-            if j["eta_source"] == "已超估时":
-                j["overrun_min"] = (el - floor * 60) / 60
-        elif j["hold"]:
-            # 没写依赖、超了估时的占位任务同 worker 的 run_end：剩余按 overrun_left，不当“马上结束”
-            e = (j["est_min"] or 0) * 60
-            rem = (max(0.0, pl["t1"] - t) if pl and pl.get("t1") else overrun_left(el) if e and el > e and not j.get("deps")
-                   else max(0.0, e - el))
-            j["eta_source"] = j["dur_src"] if j.get("deps") else "暂停（等条件放行，时长按估时猜）"
-        elif j["dur_min"] is not None:
-            # 超了估时又看不出进度：剩余按 overrun_left（已用的 20%、至少 10 分钟，与 worker 的 run_end 同一口径），不写 0（#138）
-            rem = j["dur_min"] * 60 - el if j["dur_min"] * 60 >= el else overrun_left(el)
-            j["eta_source"] = j["dur_src"] if j["dur_min"] * 60 >= el else "已超估时"
-            if j["dur_min"] * 60 < el:
-                j["overrun_min"] = (el - j["dur_min"] * 60) / 60   # 页面据此显示“超估时 +N 分”，而不是停在 100%
         else:
-            rem, j["eta_source"] = 0.0, "无估时"
-        j["remaining_min"] = rem / 60
-        j["eta_ts"] = t + rem
+            pr = j.get("progress")
+            samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sr["s"])
+            if pr is None and seg and j.get("start_ts") is not None and j["start_ts"] != t and seg.get("run") == j["start_ts"]:
+                # 本轮进度行被高频 \r 进度条刷出日志尾部窗口时，沿用同次运行上次真实采到的进度；不追加伪造采样或刷新时间戳
+                prev = samples[-1][1:3] if samples else seg.get("last")
+                if prev:
+                    pr = j["progress"] = [int(prev[0]), int(prev[1])]
+            j["speed"] = _speeds(samples)
+            if seg and seg["k"] > 1:
+                work["multi"] |= {j["id"]} | ({j["group"]} if j["group"] else set())
+            is_multi = j["id"] in work["multi"] or (j["group"] in work["multi"] if j["group"] else False) or bool(pr and pr[0] >= pr[1])
+            floor = j["dur_min"]                   # 整个任务的时长兜底
+            est = _segment_eta(pr, samples, seg, el, floor, is_multi, t, hold=j["hold"], paused=sr["s"] - (seg or {}).get("sus0", sr["s"]))
+            if est:
+                rem, j["eta_source"], rate = est
+                if rate is not None:
+                    j["rate_per_min"] = rate
+                if j["eta_source"] == "已超估时":
+                    j["overrun_min"] = (el - floor * 60) / 60
+            elif j["hold"]:
+                # 没写依赖、超了估时的占位任务同 worker 的 run_end：剩余按 overrun_left，不当“马上结束”
+                e = (j["est_min"] or 0) * 60
+                rem = (max(0.0, pl["t1"] - t) if pl and pl.get("t1") else overrun_left(el) if e and el > e and not j.get("deps")
+                       else max(0.0, e - el))
+                j["eta_source"] = j["dur_src"] if j.get("deps") else "暂停（等条件放行，时长按估时猜）"
+            elif j["dur_min"] is not None:
+                # 超了估时又看不出进度：剩余按 overrun_left（已用的 20%、至少 10 分钟，与 worker 的 run_end 同一口径），不写 0（#138）
+                rem = j["dur_min"] * 60 - el if j["dur_min"] * 60 >= el else overrun_left(el)
+                j["eta_source"] = j["dur_src"] if j["dur_min"] * 60 >= el else "已超估时"
+                if j["dur_min"] * 60 < el:
+                    j["overrun_min"] = (el - j["dur_min"] * 60) / 60   # 页面据此显示“超估时 +N 分”，而不是停在 100%
+            else:
+                rem, j["eta_source"] = 0.0, "无估时"
+            j["remaining_min"] = rem / 60
+            j["eta_ts"] = t + rem
         # key 带这一次的开跑时刻（#129）：重跑后又卡住是新的一件；开跑时刻只是这一轮的现在（日志与 current 都没有）时不带，免得每轮变
         run = f":{int(j['start_ts'])}" if j.get("start_ts") and j["start_ts"] != t else ""
-        # 运行中有效静默时长：扣除本次 log_mtime 之后累计的挂起时长，且仅在已知开跑时刻、未挂起、非占位时计（#339）
-        sus_after_log = max(0.0, sr["s"] - sr.get("log_s", sr["s"]))
-        silent_s = min(el, max(0.0, t - j["log_mtime"] - sus_after_log)) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
-        if fresh and j.get("overrun_min") and not seg.get("seen") and not j.get("suspended") and el >= NOPROG_MIN_S:
+        # 运行中有效静默时长：非 running 准备阶段非进程挂起，log_silent 阶梯按真实日志静默计（不把准备期扣成 0）；
+        # running 阶段扣除本次 log_mtime 之后累计的挂起/准备时长，且仅在已知开跑时刻、未挂起、非占位时计（#339、#576）
+        raw_silent = max(0.0, t - j["log_mtime"]) if j.get("log_mtime") else 0.0
+        if in_prep:
+            wall_el = max(1.0, t - j["start_ts"]) if j.get("start_ts") else raw_silent
+            silent_s = min(wall_el, raw_silent) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
+        else:
+            sus_after_log = max(0.0, sr["s"] - sr.get("log_s", sr["s"]))
+            silent_s = min(el, max(0.0, raw_silent - sus_after_log)) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
+        if fresh and not in_prep and j.get("overrun_min") and not (seg or {}).get("seen") and not j.get("suspended") and el >= NOPROG_MIN_S:
             # 超了折算估时、这一次一直没见过有效步进（k>0）：看板估不出到哪了，让漏写进度行或只打 0/1 假壳的任务暴露（#68、#534）。占位任务不设 overrun_min
             dur_s = (j["dur_min"] or 0.0) * 60
             over_s = j["overrun_min"] * 60
@@ -2092,7 +2099,8 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | No
     之后相邻两次采集都看到挂起/准备，就把这段间隔记上。同时记下最近一次看到的 log_mtime 与当时累计挂起秒数（log_t / log_s），
     供 _job_times 扣除日志最后更新之后的挂起区间（#339）。"""
     sr = susp.get(key)
-    if not sr or sr.get("start") != j["start_ts"]:          # 新的一次运行（如失败后重跑）：重新计
+    created = not sr or sr.get("start") != j["start_ts"]
+    if created:                                              # 新的一次运行（如失败后重跑）：重新计
         sr = susp[key] = {"start": j["start_ts"], "s": 0.0, "last": None, "t": t}
     mt = j.get("log_mtime")
     if mt and sr.get("log_t") != mt:                        # 必须在累加本轮挂起前记 log_s，使首次发现挂起的那段也算在 log_mtime 之后
@@ -2103,7 +2111,9 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | No
         if sr["last"] is not None:
             sr["s"] += t - sr["last"]
         elif prep:
-            if j.get("start_ts") and t > j["start_ts"] and not j.get("progress"):
+            # 仅在本次运行首次采集即处于准备阶段（created=True）才从 start_ts 起扣；
+            # 运行中途动态切到非 running 阶段时绝不回扣历史已跑时长，仅从本轮起记录准备起点（#576）
+            if created and j.get("start_ts") and t > j["start_ts"] and not j.get("progress"):
                 sr["s"] += t - j["start_ts"]
         elif mt and j["start_ts"] < mt < t:
             sr["s"] += t - mt

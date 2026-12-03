@@ -139,12 +139,12 @@ def normalize_phase(raw, *, allow_none: bool = True) -> str | None:
 
 
 def effective_phase(raw_phase: str | None, *, online: bool, grace_until: float | None = None) -> str | None:
-    """统一判定临时主机有效 phase（唯一实现，#576）：离线为 None；在线带有效 grace_until 归为 grace；省略默认 running。"""
+    """统一判定临时主机有效 phase（唯一实现，#576）：离线为 None；grace 仅由有效 grace_until 派生；其余合法值透传，省略默认 running。"""
     if not online:
         return None
     if grace_until is not None:
         return "grace"
-    if raw_phase in PHASE_SET:
+    if raw_phase in PHASE_SET and raw_phase != "grace":
         return raw_phase
     return "running"
 
