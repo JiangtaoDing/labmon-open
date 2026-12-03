@@ -3762,5 +3762,280 @@ class TestEphemeralFailGrace(unittest.TestCase):
         self.assertEqual(gp["jobs"][0]["ram_peak"], 10.0)
 
 
+class EphemeralPhaseTest(unittest.TestCase):
+    """#576：临时主机心跳支持 phase 字段（provisioning/staging/running/grace），非 running 阶段暂停 noprogress 与 ETA 推演。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._env = {
+            "LABMON_STATE": str(self.root / "state"),
+            "LABMON_HOSTS": str(self.root / "hosts.toml"),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        }
+        self._old_env = {k: os.environ.get(k) for k in self._env}
+        os.environ.update(self._env)
+        (self.root / "hosts.toml").write_text("", encoding="utf-8")
+        LS.set_marker(True, "test")
+        PJ.put_config(
+            "proj-a",
+            'id = "proj-a"\ntitle = "测试项目 A"\ninterval = 60\nrefresh = 60\n',
+            {},
+            None,
+            owner="alice",
+        )
+        self._p_lease = mock.patch.object(LS, "need", return_value=None)
+        self._p_lease.start()
+
+    def tearDown(self):
+        self._p_lease.stop()
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def _collect_snap(self, now: float) -> dict:
+        cfg = PJ.load_cfg("proj-a")
+        recs = EP.project_hosts("proj-a", now)
+        for rec in recs:
+            hid = rec["host_id"]
+            cfg["hosts"].append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None})
+            cfg["queues"].append({
+                "id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}",
+                "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
+                "name": f"临时 · {rec.get('label') or hid}", "state_dir": None, "logs_dir": None, "hide_done_hours": 24,
+            })
+        probes = {h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if h.get("ephemeral")}
+        sd = self.root / "proj_out"
+        sd.mkdir(parents=True, exist_ok=True)
+        with mock.patch("labmon.collect.time.time", return_value=now):
+            return C.build(cfg, probes, sd, glob_snap={"hosts": [], "projects": []})
+
+    def test_phase_validation_and_push_throttle_bypass(self):
+        """唯一实现 normalize_phase / effective_phase / push 校验、向后兼容与阶段切换放行 5s 节流。"""
+        t0 = 1793900000.0
+        # 1) 非法 phase 返回 400
+        for bad in ("unknown", 123, ["staging"], "prep"):
+            with self.assertRaises(EP.EphemeralError) as cm:
+                EP.push({
+                    "project": "proj-a", "host_id": "colab-ph-bad", "instance_id": "inst-bad",
+                    "phase": bad, "jobs": [],
+                }, who="alice", t=t0)
+            self.assertEqual(cm.exception.code, 400)
+
+        # 2) 省略 phase 时向后兼容默认为 running
+        resp, wake = EP.push({
+            "project": "proj-a", "host_id": "colab-ph-def", "instance_id": "inst-def",
+            "jobs": [{"id": "j0", "status": "running", "start_ts": t0}],
+        }, who="alice", t=t0)
+        self.assertTrue(resp["ok"] and wake)
+        ov0 = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)
+        h0 = next(x for x in ov0 if x["id"] == "colab-ph-def")
+        self.assertEqual(h0["phase"], "running")
+
+        # 3) 大小写不敏感规整 + 阶段切换在 5s 节流内也放行并触发 wake=True
+        resp1, wake1 = EP.push({
+            "project": "proj-a", "host_id": "colab-ph-1", "instance_id": "inst-1",
+            "phase": "STAGING",
+            "jobs": [{"id": "j1", "status": "running", "start_ts": t0, "est_min": 20.0}],
+        }, who="alice", t=t0)
+        self.assertTrue(resp1["ok"] and wake1)
+        # 1 秒后同阶段再推仍受 5s 节流拦截
+        with self.assertRaises(EP.EphemeralError) as cm429:
+            EP.push({
+                "project": "proj-a", "host_id": "colab-ph-1", "instance_id": "inst-1",
+                "phase": "staging",
+                "jobs": [{"id": "j1", "status": "running", "start_ts": t0, "est_min": 20.0}],
+            }, who="alice", t=t0 + 1.0)
+        self.assertEqual(cm429.exception.code, 429)
+        # 1.5 秒后切换到 running 放行节流并立即 wake=True
+        resp2, wake2 = EP.push({
+            "project": "proj-a", "host_id": "colab-ph-1", "instance_id": "inst-1",
+            "phase": "running",
+            "jobs": [{"id": "j1", "status": "running", "start_ts": t0, "est_min": 20.0}],
+        }, who="alice", t=t0 + 1.5)
+        self.assertTrue(resp2["ok"] and wake2)
+
+        # 4) closing=True 清空 phase
+        EP.push({
+            "project": "proj-a", "host_id": "colab-ph-1", "instance_id": "inst-1",
+            "closing": True, "released": True,
+            "jobs": [{"id": "j1", "status": "done", "start_ts": t0, "end_ts": t0 + 10.0}],
+        }, who="alice", t=t0 + 10.0)
+        ov1 = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 10.0)
+        h1 = next(x for x in ov1 if x["id"] == "colab-ph-1")
+        self.assertIsNone(h1["phase"])
+
+        # 5) 未传 phase 但带有效 grace_until 自动归一化为 grace
+        EP.push({
+            "project": "proj-a", "host_id": "colab-ph-gr", "instance_id": "inst-gr",
+            "grace_until": t0 + 900.0,
+            "jobs": [{"id": "j_fail", "status": "failed", "rc": 1, "start_ts": t0 - 60, "end_ts": t0}],
+        }, who="alice", t=t0)
+        ov_gr = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)
+        h_gr = next(x for x in ov_gr if x["id"] == "colab-ph-gr")
+        self.assertEqual(h_gr["phase"], "grace")
+
+    def test_staging_pauses_noprogress_and_eta_then_resumes_in_running(self):
+        """真实上游构造器集成断言（EP.push -> EP.as_probe -> collect.build -> api.status）：
+        准备阶段持续 40 分钟超估时不误触 noprogress、不污染速度曲线与 ETA；进入 running 后扣除准备耗时并正常推演 ETA 与判定停滞。"""
+        from labmon import api as API
+
+        t0 = 1793910000.0
+        # 阶段 1：00:00 启动，est_min=15 分钟，处于 staging（下载权重）
+        EP.push({
+            "project": "proj-a", "host_id": "colab-stage", "instance_id": "inst-stage",
+            "label": "Colab A100 #1", "phase": "staging", "started_at": t0,
+            "jobs": [{
+                "id": "train_big", "status": "running", "start_ts": t0,
+                "est_min": 15.0, "last_line": "downloading weights 20GB...", "log_mtime": t0,
+            }],
+        }, who="alice", t=t0 + 60)
+        snap1 = self._collect_snap(t0 + 60)
+        h1 = next(h for h in snap1["hosts"] if h["id"] == "colab-stage")
+        j1 = next(j for j in snap1["jobs"] if j["id"] == "train_big")
+        self.assertEqual(h1["phase"], "staging")
+        self.assertEqual(j1["phase"], "staging")
+        self.assertIsNone(j1["eta_ts"])
+        self.assertIsNone(j1["remaining_min"])
+        self.assertEqual(j1["speed"], [])
+        self.assertFalse(C.eta_by_progress(j1["eta_source"]))
+        self.assertIn("准备中", j1["eta_source"])
+
+        # 验证 labmon status 文本输出包含阶段标签与暂不推演 ETA（真实写盘 snapshot.json 经 API.status 读取）
+        ST.save_json(PJ.out_dir("proj-a") / "snapshot.json", snap1)
+        st_res = API.status("proj-a", glob={"hosts": []}, now=t0 + 60)
+        self.assertEqual(st_res["rc"], 0)
+        self.assertIn("在线（准备中）", st_res["out"])
+        self.assertIn("阶段：准备中（暂不推演 ETA）", st_res["out"])
+
+        # 阶段 2：持续 staging 满 40 分钟（远超 est_min=15m 且超过 NOPROG_MIN_S=30m，且无进度行）
+        t_stage_end = t0 + 40 * 60
+        EP.push({
+            "project": "proj-a", "host_id": "colab-stage", "instance_id": "inst-stage",
+            "label": "Colab A100 #1", "phase": "staging", "started_at": t0,
+            "jobs": [{
+                "id": "train_big", "status": "running", "start_ts": t0,
+                "est_min": 15.0, "last_line": "extracting dataset...", "log_mtime": t0,
+            }],
+        }, who="alice", t=t_stage_end)
+        snap2 = self._collect_snap(t_stage_end)
+        alerts2 = [a["key"] for a in snap2["alerts"]]
+        self.assertFalse(any(k.startswith("noprogress:") for k in alerts2), f"staging 阶段不应误报 noprogress：{alerts2}")
+        j2 = next(j for j in snap2["jobs"] if j["id"] == "train_big")
+        self.assertIsNone(j2.get("overrun_min"))
+        self.assertIsNone(j2["eta_ts"])
+        self.assertEqual(j2["speed"], [])
+
+        # 阶段 3：第 40 分钟切入 running，并连续上报 PROGRESS 10/100（+5m）与 20/100（+10m）
+        t_run1 = t_stage_end + 5 * 60
+        EP.push({
+            "project": "proj-a", "host_id": "colab-stage", "instance_id": "inst-stage",
+            "label": "Colab A100 #1", "phase": "running", "started_at": t0,
+            "jobs": [{
+                "id": "train_big", "status": "running", "start_ts": t0,
+                "est_min": 15.0, "progress": [10, 100], "last_line": "PROGRESS 10/100", "log_mtime": t_run1,
+            }],
+        }, who="alice", t=t_run1)
+        snap3 = self._collect_snap(t_run1)
+        j3 = next(j for j in snap3["jobs"] if j["id"] == "train_big")
+        # 40 分钟准备耗时已扣除，此时有效 elapsed_min 应约 5 分钟（绝不把 40 分钟准备算成已超估时）
+        self.assertLess(j3["elapsed_min"], 8.0)
+        self.assertIsNone(j3.get("overrun_min"))
+
+        t_run2 = t_stage_end + 10 * 60
+        EP.push({
+            "project": "proj-a", "host_id": "colab-stage", "instance_id": "inst-stage",
+            "label": "Colab A100 #1", "phase": "running", "started_at": t0,
+            "jobs": [{
+                "id": "train_big", "status": "running", "start_ts": t0,
+                "est_min": 15.0, "progress": [20, 100], "last_line": "PROGRESS 20/100", "log_mtime": t_run2,
+            }],
+        }, who="alice", t=t_run2)
+        snap4 = self._collect_snap(t_run2)
+        j4 = next(j for j in snap4["jobs"] if j["id"] == "train_big")
+        self.assertEqual(j4["phase"], "running")
+        self.assertTrue(C.eta_by_progress(j4["eta_source"]))
+        self.assertAlmostEqual(j4["rate_per_min"], 2.0, delta=0.1)
+        # 剩余 80 步 / 2 步每分 = 40 分钟，不因前面 40 分钟 staging 扭曲
+        self.assertAlmostEqual(j4["remaining_min"], 40.0, delta=1.0)
+        self.assertIsNotNone(j4["eta_ts"])
+
+        # 阶段 4：另起一个进入 running 后一直无进度且超估时满 35 分钟的任务，确认恢复正常触发 noprogress
+        t_np0 = t0 + 10000.0
+        EP.push({
+            "project": "proj-a", "host_id": "colab-np", "instance_id": "inst-np",
+            "phase": "provisioning", "started_at": t_np0,
+            "jobs": [{"id": "stuck_job", "status": "running", "start_ts": t_np0, "est_min": 10.0, "log_mtime": t_np0}],
+        }, who="alice", t=t_np0 + 300)
+        self._collect_snap(t_np0 + 300)
+        # 切到 running 后再跑 35 分钟无进度
+        t_np_run = t_np0 + 300 + 35 * 60
+        EP.push({
+            "project": "proj-a", "host_id": "colab-np", "instance_id": "inst-np",
+            "phase": "running", "started_at": t_np0,
+            "jobs": [{"id": "stuck_job", "status": "running", "start_ts": t_np0, "est_min": 10.0, "log_mtime": t_np_run - 60}],
+        }, who="alice", t=t_np_run)
+        snap_np = self._collect_snap(t_np_run)
+        self.assertTrue(
+            any(a["key"].startswith("noprogress:stuck_job") for a in snap_np["alerts"]),
+            f"进入 running 超估时满 30m 且无进度应恢复触发 noprogress：{snap_np['alerts']}",
+        )
+
+    def test_client_phase_cli_log_parser_and_tracker(self):
+        """客户端 labmon_ephemeral.py：--phase 参数、PHASE 日志行解析、set_phase 与 --fail-grace 自动切 grace。"""
+        # 1) parse_phase / normalize_phase
+        self.assertEqual(LE.parse_phase("PHASE staging downloading model"), "staging")
+        self.assertEqual(LE.parse_phase("[info] PHASE RUNNING step=0"), "running")
+        self.assertIsNone(LE.parse_phase("PHASE invalid"))
+        with self.assertRaises(ValueError):
+            LE.normalize_phase("bad_phase")
+
+        # 2) CLI --phase 校验（run 与 attach 共用）
+        ap = LE.build_parser()
+        p_run = ap.parse_args(["run", "--project", "proj-a", "--job", "j1", "--phase", "staging", "--", "echo", "hi"])
+        self.assertEqual(p_run.phase, "staging")
+        p_att = ap.parse_args(["attach", "--project", "proj-a", "--job", "j1", "--pid", "123", "--phase", "provisioning"])
+        self.assertEqual(p_att.phase, "provisioning")
+
+        # 3) Tracker 初始阶段、feed_line 切换、set_phase(push=True) 与 fail-grace 自动切 grace
+        sent: list[dict] = []
+
+        def fake_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-cli-ph", job="job_ph", interval=999,
+                phase="staging", fail_grace=0.1, poster=fake_post,
+            )
+            self.assertEqual(tr.phase, "staging")
+            p0 = tr.build_payload(closing=False)
+            self.assertEqual(p0["phase"], "staging")
+
+            tr.feed_line("PHASE running start training")
+            self.assertEqual(tr.phase, "running")
+            p1 = tr.build_payload(closing=False)
+            self.assertEqual(p1["phase"], "running")
+
+            tr.set_phase("provisioning", push=True)
+            self.assertEqual(tr.phase, "provisioning")
+            self.assertEqual(sent[-1]["phase"], "provisioning")
+
+            # 非零退出进入 fail_grace 时在线保修心跳自动携带 phase="grace"
+            tr.finish(ok=False, rc=1, note="boom")
+        grace_pushes = [b for b in sent if not b["closing"] and b["jobs"][0]["status"] == "failed"]
+        self.assertGreaterEqual(len(grace_pushes), 1)
+        self.assertEqual(grace_pushes[0]["phase"], "grace")
+        self.assertNotIn("phase", sent[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

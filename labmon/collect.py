@@ -270,7 +270,9 @@ def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
 
 
 def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
-    """解析推模式临时主机上报的任务列表（ephemeral.as_probe，#213）。"""
+    """解析推模式临时主机上报的任务列表（ephemeral.as_probe，#213、#576）。"""
+    online = bool(raw.get("online"))
+    phase = raw.get("phase") if online else None
     jobs = []
     for j in raw.get("jobs") or []:
         row: dict = {
@@ -279,6 +281,8 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
             "start_ts": j.get("start_ts"), "end_ts": j.get("end_ts"),
             "last_line": j.get("last_line"), "log_mtime": j.get("log_mtime"),
         }
+        if j["status"] == "running" and phase:
+            row["phase"] = phase
         if j.get("progress"):
             row["progress"] = j["progress"]
         if j.get("artifact_dir"):
@@ -289,11 +293,12 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
             row["killed"] = j["rc"]
         jobs.append(row)
     lane = {
-        "alive": bool(raw.get("online")), "pid": None, "state_dir": None, "logs_dir": None,
+        "alive": online, "pid": None, "state_dir": None, "logs_dir": None,
         "paused": None, "managed": True, "waiting": None, "held": None, "held_t": None,
         "dep": None, "head": None, "bad": {}, "stuck": None, "cpu_wait": None,
         "par": 1, "running_n": sum(j["status"] == "running" for j in jobs),
         "ephemeral": True, "instance_id": raw.get("instance_id"),
+        "phase": phase,
     }
     return lane, jobs
 
@@ -707,9 +712,11 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             online = bool(p and p.get("online"))
             released = (not online) and bool(p and p.get("released"))
             release_reason = p.get("release_reason") if released else None
+            grace_until = p.get("grace_until") if (p and online) else None
             hd = {"id": h["id"], "label": h["label"], "ephemeral": True, "ok": online,
                   "released": released, "release_reason": release_reason,
-                  "grace_until": p.get("grace_until") if (p and online) else None,
+                  "grace_until": grace_until,
+                  "phase": EP.effective_phase(p.get("phase"), online=online, grace_until=grace_until) if p else None,
                   "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
                   "instance_id": p.get("instance_id") if p else None,
                   "started_at": p.get("started_at") if p else None,
@@ -1347,9 +1354,18 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         if sr and sr.get("start") == j["start_ts"] and sr["s"] > 0:
             j["actual_min"] = max(0.0, j["actual_min"] - sr["s"] / 60)   # 实际耗时不含挂起
     elif j["status"] == "running":
-        sr = _suspend_track(work["susp"], key, j, t)
-        el = max(1.0, t - j["start_ts"] - sr["s"])             # 已用时间不含挂起
+        in_prep = bool(j.get("phase") and not EP.is_running_phase(j.get("phase")))
+        sr = _suspend_track(work["susp"], key, j, t, paused=bool(j.get("suspended") or in_prep), prep=in_prep)
+        el = max(1.0, t - j["start_ts"] - sr["s"])             # 已用时间不含挂起与非 running 准备阶段
         j["elapsed_min"] = el / 60
+        if in_prep:
+            # 临时主机非 running 阶段（provisioning/staging/grace，#576）：暂停进度采样、速度/ETA 推演与 noprogress 告警，
+            # 切回 running 后再按实际进度推演 ETA 与判定停滞
+            j["speed"] = []
+            j["eta_source"] = f"阶段：{EP.phase_label(j['phase'])}（暂不推演 ETA）"
+            j["remaining_min"] = None
+            j["eta_ts"] = None
+            return
         pr = j.get("progress")
         samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sr["s"])
         if pr is None and seg and j.get("start_ts") is not None and j["start_ts"] != t and seg.get("run") == j["start_ts"]:
@@ -2070,9 +2086,10 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
     return ss, seg
 
 
-def _suspend_track(susp: dict, key: str, j: dict, t: float) -> dict:
-    """累计运行中任务被挂起的时长。刚发现挂起时，从日志最后更新算起（挂起后日志不再写，最多多算一个日志间隔）；
-    之后相邻两次采集都看到挂起，就把这段间隔记上。同时记下最近一次看到的 log_mtime 与当时累计挂起秒数（log_t / log_s），
+def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | None = None, prep: bool = False) -> dict:
+    """累计运行中任务被挂起或处于临时主机非 running 准备阶段的时长。刚发现挂起时，从日志最后更新算起（挂起后日志不再写，最多多算一个日志间隔）；
+    刚发现处于准备阶段且尚未有进度时，从 start_ts 起算的准备时长一并扣除，防止进入 running 后把准备期混入已用时长与速度推演（#576）；
+    之后相邻两次采集都看到挂起/准备，就把这段间隔记上。同时记下最近一次看到的 log_mtime 与当时累计挂起秒数（log_t / log_s），
     供 _job_times 扣除日志最后更新之后的挂起区间（#339）。"""
     sr = susp.get(key)
     if not sr or sr.get("start") != j["start_ts"]:          # 新的一次运行（如失败后重跑）：重新计
@@ -2081,9 +2098,13 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float) -> dict:
     if mt and sr.get("log_t") != mt:                        # 必须在累加本轮挂起前记 log_s，使首次发现挂起的那段也算在 log_mtime 之后
         sr["log_t"] = mt
         sr["log_s"] = sr["s"]
-    if j.get("suspended"):
+    is_paused = bool(j.get("suspended")) if paused is None else bool(paused)
+    if is_paused:
         if sr["last"] is not None:
             sr["s"] += t - sr["last"]
+        elif prep:
+            if j.get("start_ts") and t > j["start_ts"] and not j.get("progress"):
+                sr["s"] += t - j["start_ts"]
         elif mt and j["start_ts"] < mt < t:
             sr["s"] += t - mt
         sr["last"] = t

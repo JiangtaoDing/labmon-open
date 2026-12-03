@@ -407,7 +407,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 面向 Google Colab 等无 SSH 入口、无实验室共享盘的短生命周期 GPU / TPU / CPU 实例。采用纯推模式监控上报，不另起远程队列调度、文件同步或源码版本服务，也绝不托管个人 Google OAuth 凭据。
 
-- **下载零依赖客户端**：`GET /api/client/ephemeral.py`（`read` 作用域，与 `install.sh` 同属免租约只读静态分发），返回 `labmon/labmon_ephemeral.py`（Python 3.8+ 纯标准库，支持 CLI `run`、`attach --pid <PID> [--log <PATH>]` 零中断补挂在跑进程、`--ca` / `LABMON_CA`、`--unassign`、`--unassign-delay <sec>` 延迟释放兜底、`--fail-grace <sec>` 失败热停保修窗、TPU/CPU 自动识别与 Notebook `track()` 上下文管理器；`attach` 与 `run` 共用公共参数与心跳/远程停机/释放逻辑，Linux 校验 `/proc/<pid>/stat` 启动时钟与非僵尸态防 PID 复用，可选 `--log` 预读末尾 32 KiB 恢复进度并增量追读，远程 `stop` 仅定向终止目标进程或其独立进程组不误杀宿主；非子进程无法获取真实退出码，目标自然退出后按监控收尾上报 `rc=0`）。
+- **下载零依赖客户端**：`GET /api/client/ephemeral.py`（`read` 作用域，与 `install.sh` 同属免租约只读静态分发），返回 `labmon/labmon_ephemeral.py`（Python 3.8+ 纯标准库，支持 CLI `run`、`attach --pid <PID> [--log <PATH>]` 零中断补挂在跑进程、`--phase <provisioning|staging|running|grace>` 初始阶段与日志 `PHASE <phase>` 动态切换、`--ca` / `LABMON_CA`、`--unassign`、`--unassign-delay <sec>` 延迟释放兜底、`--fail-grace <sec>` 失败热停保修窗、TPU/CPU 自动识别与 Notebook `track()` 上下文管理器；`attach` 与 `run` 共用公共参数与心跳/远程停机/释放逻辑，Linux 校验 `/proc/<pid>/stat` 启动时钟与非僵尸态防 PID 复用，可选 `--log` 预读末尾 32 KiB 恢复进度并增量追读，远程 `stop` 仅定向终止目标进程或其独立进程组不误杀宿主；非子进程无法获取真实退出码，目标自然退出后按监控收尾上报 `rc=0`）。
 - **上报心跳与任务状态**：`POST /api/ephemeral/push`（`project` 作用域，`Authorization: Bearer <令牌>`，公网/内网入口均可用，备用看板回 409 `standby`）。
   - 请求体须为 JSON 对象，上限 **128 KiB**（超限回 413）：
     ```jsonc
@@ -422,6 +422,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
       "accel": "T4",                   // 可选，硬件规格标签（如 T4 / A100 / TPU v6e-1 / CPU，最长 32 字符）
       "cu_rate": 1.96,                 // 可选，估算 CU/hr 消耗速率
       "closing": false,                // true 表示优雅退出，立即标 down 且不报 ephemeral_down
+      "phase": "running",              // 可选，实例当前阶段（#576）：provisioning（抢卡中）/ staging（准备中）/ running（运行中）/ grace（保修中），缺省按 running（在线且带有效 grace_until 时自动归 grace）；非 running 阶段暂停 noprogress 告警与 ETA 推演
       "grace_until": 1793777160.0,     // 可选，失败热停保修截止 Unix 时间戳（#570）；仅当 closing=false 且任务已 failed（无 running）时生效，经 client_t 偏移校准，终态/重跑/超时自动清空
       "released": true,                // 可选，closing=true 时标记已正常释放（与心跳超时「已离线」区分，#366）
       "release_reason": "任务完成并释放（--unassign）", // 可选，释放说明（最长 120 字符）
@@ -441,7 +442,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
       }]
     }
     ```
-  - **配额与限流**：单项目最多 **5 台**同时在线临时主机（超限回 429）；同一 `host_id` 两次上报至少间隔 **5 秒**（超限回 429，`closing: true` 与包含任务终态跃迁的心跳放行）；跨项目抢占在线 `host_id` 回 409；项目已归档回 409。
+  - **配额与限流**：单项目最多 **5 台**同时在线临时主机（超限回 429）；同一 `host_id` 两次上报至少间隔 **5 秒**（超限回 429，`closing: true`、包含任务终态跃迁或 `phase` 阶段切换的心跳放行）；跨项目抢占在线 `host_id` 回 409；项目已归档回 409。
   - **响应**：`{"ok": true, "server_t": ..., "host_id": "...", "next_s": 30, "warnings": ["duplicate_job:<job_id>"], "project": "..."}`（若当前在线 `instance_id` 已被下发远程停止，另带 `"action": "stop"`）。当同项目存在 ≥ 2 台在线临时实例同时上报相同 `job_id` 为 `running` 时返回 `warnings`，并在项目快照中生成 `ephemeral_dup:` 告警。
   - **心跳单向远程安全停机（#288、#444）**：`POST /api/ephemeral/<host_id>/stop`（`project` 作用域或浏览器会话，走 `lease.need`，普通用户对不存在或非本人项目统一回 403 防枚举，已离线回 409；管理员不存在回 404）。在 `ephemeral/<host_id>.json` 记录 `want_stop: true`、`stop_by`、`stop_at` 并记入事件日志；下次同 `instance_id` 的心跳响应返回 `"action": "stop"`，客户端 `labmon_ephemeral.py` 收到后触发与 `SIGTERM` 相同的优雅终止链路并自动尝试 `google.colab.runtime.unassign()` 释放实例止损；上报 `closing: true` 或换新 `instance_id` 时自动清除 `want_stop`。
   - **受权清理已结束记录（#366）**：`POST /api/ephemeral/cleanup`（`project` 作用域或浏览器会话，上限 8 KiB，走 `lease.need`）。请求体可传 `{"host_id": "<id>"}` 清理单台，或 `{"project": "<pid>"}` / `{}` 批量清理当前账号有权清理的已结束（已释放或已离线）临时主机；普通用户按所属项目校验 `users.need_project`（无权 403），活跃在线实例拦截不删（单台回 409、批量跳过），删除 `ephemeral/<id>.json` 与 `series/<id>.jsonl` 并明确保留内置 SQLite `usage` 表中的 30 天用量历史。本机 CLI 可用 `labmon colab cleanup [<host_id>] [--project <pid>] [--all]` 复用同一接口。

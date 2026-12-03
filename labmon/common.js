@@ -684,6 +684,25 @@ const hostShort = (h, {top = false} = {}) => h.pool ? h.label || "算力池"
   : h.ephemeral ? (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : `临时 ${h.id}`)
   : top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : h.id;
 const isColabHost = h => !!(h?.ephemeral && (/^colab/i.test(h.id || "") || /colab/i.test(h.label || "") || h.accel));
+// 临时主机阶段元数据与唯一判定（两页共用，#576）：provisioning/staging/running/grace
+const EPHEMERAL_PHASES = {
+  provisioning: {label: "抢卡中", badgeCls: "b-warn", tip: "临时主机正在抢卡/分配实例，暂停 noprogress 告警与 ETA 推演"},
+  staging:      {label: "准备中", badgeCls: "b-warn", tip: "临时主机正在拉取数据/权重或安装依赖，暂停 noprogress 告警与 ETA 推演"},
+  running:      {label: "运行中", badgeCls: "b-ok",   tip: "临时主机正式运行中，按进度推演 ETA 与判定停滞"},
+  grace:        {label: "保修中", badgeCls: "b-warn", tip: "临时主机处于失败热停保修期，暂停 noprogress 告警与 ETA 推演"},
+};
+function ephemeralPhase(obj) {
+  const raw = obj?.phase;
+  if (!raw || typeof raw !== "string") return null;
+  const k = raw.trim().toLowerCase();
+  const meta = EPHEMERAL_PHASES[k];
+  return meta ? {key: k, ...meta} : null;
+}
+function ephemeralPhaseBadge(obj) {
+  const ph = ephemeralPhase(obj);
+  if (!ph || ph.key === "running") return "";
+  return `<span class="badge ${ph.badgeCls}" ${tip(ph.tip)}>${esc(ph.label)}</span>`;
+}
 // 临时主机失败热停保修状态（两页共用，#570）：仅在线且带有效 grace_until 时生效，复用 dur() 与 ts()
 function ephemeralGrace(h, now) {
   if (!h?.ephemeral) return null;
@@ -697,13 +716,18 @@ function ephemeralGrace(h, now) {
   const short = rem > 0 ? `失败保修 剩 ${dur(rem)}` : "失败保修到期";
   return {until, rem, text, short};
 }
-// 临时主机统一终态判定（两页共用，#366、#570）：区分在线 / 失败保修中 / 已释放（主动结束或 --unassign）/ 意外离线
+// 临时主机统一终态与阶段判定（两页共用，#366、#570、#576）：区分在线 / 准备阶段 / 失败保修中 / 已释放（主动结束或 --unassign）/ 意外离线
 function ephemeralState(h, now) {
   const up = !!(h?.worker_up ?? h?.ok);
   if (up) {
     const gr = ephemeralGrace(h, now);
-    if (gr) return {kind: "grace", label: gr.short, short: "保修中", badgeCls: "b-warn", tip: `${gr.text}\n保修截止：${ts(gr.until)}`, grace: gr};
-    return {kind: "online", label: "临时在线", short: "在线", badgeCls: "b-ok", tip: `临时主机推模式心跳${h?.age != null ? `，${Math.round(h.age)} 秒前上报` : ""}`};
+    if (gr) return {kind: "grace", phase: "grace", label: gr.short, short: "保修中", badgeCls: "b-warn", tip: `${gr.text}\n保修截止：${ts(gr.until)}`, grace: gr};
+    const ph = ephemeralPhase(h);
+    if (ph && ph.key !== "running") {
+      const ageLine = h?.age != null ? `\n${Math.round(h.age)} 秒前上报` : "";
+      return {kind: "phase", phase: ph.key, label: ph.label, short: ph.label, badgeCls: ph.badgeCls, tip: `${ph.tip}${ageLine}`};
+    }
+    return {kind: "online", phase: "running", label: "临时在线", short: "在线", badgeCls: "b-ok", tip: `临时主机推模式心跳${h?.age != null ? `，${Math.round(h.age)} 秒前上报` : ""}`};
   }
   if (h?.released) {
     const why = h.release_reason || "已正常释放";

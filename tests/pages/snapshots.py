@@ -1173,6 +1173,7 @@ def overview_ephemeral() -> dict:
     }
     h1 = {
         "id": "colab-t4-01", "label": "Colab T4 #1", "ephemeral": True, "project": "proj-a", "instance_id": "inst-t4-01",
+        "phase": "running",
         "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "cu_rate": 1.96,
         "error": None, "status_error": None, "status": st1, "log": [],
         "done": [{"min": 40.0, "kind": "ephemeral", "root": root1, "queue": "ephemeral", "project": "proj-a", "name": "colab_s0",
@@ -1271,6 +1272,7 @@ def project_ephemeral() -> dict:
     art_lost = "/content/drive/MyDrive/labmon/proj-a/runs/colab_lost_1"
     d["hosts"].extend([
         {"id": "colab-t4-01", "label": "Colab T4 #1", "ephemeral": True, "instance_id": "inst-t4-01",
+         "phase": "running",
          "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "cu_rate": 1.96,
          "ok": True, "error": None, "borrow": None, "stale": False, "last_ok": NOW - 12,
          "gpus": [{"index": 0, "name": "Tesla T4", "util": 88.0, "mem_used": 8192.0, "mem_total": 15360.0, "temp": None, "power": None, "power_limit": None}],

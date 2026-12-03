@@ -72,6 +72,14 @@ PURGE_S = 7 * 86400
 
 JOB_STATUSES = frozenset({"running", "done", "failed", "queued"})
 STORAGE_KINDS = frozenset({"cloud", "local"})
+PHASES = ("provisioning", "staging", "running", "grace")
+PHASE_SET = frozenset(PHASES)
+PHASE_LABELS = {
+    "provisioning": "抢卡中",
+    "staging": "准备中",
+    "running": "运行中",
+    "grace": "保修中",
+}
 
 _LOCK = threading.Lock()
 _READ_CACHE_LOCK = threading.Lock()
@@ -110,6 +118,45 @@ def _locked():
         with open(d / ".lock", "w") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
             yield
+
+
+def normalize_phase(raw, *, allow_none: bool = True) -> str | None:
+    """校验并规范化临时主机心跳 phase（唯一实现，#576）：允许 provisioning/staging/running/grace，大小写不敏感。"""
+    if raw is None:
+        if allow_none:
+            return None
+        raise EphemeralError(400, "缺少 phase")
+    if not isinstance(raw, str):
+        raise EphemeralError(400, "phase 须为字符串")
+    s = raw.strip().lower()
+    if not s:
+        if allow_none:
+            return None
+        raise EphemeralError(400, "phase 不能为空")
+    if s not in PHASE_SET:
+        raise EphemeralError(400, f"phase {raw!r} 不合法：仅支持 {'/'.join(PHASES)}")
+    return s
+
+
+def effective_phase(raw_phase: str | None, *, online: bool, grace_until: float | None = None) -> str | None:
+    """统一判定临时主机有效 phase（唯一实现，#576）：离线为 None；在线带有效 grace_until 归为 grace；省略默认 running。"""
+    if not online:
+        return None
+    if grace_until is not None:
+        return "grace"
+    if raw_phase in PHASE_SET:
+        return raw_phase
+    return "running"
+
+
+def is_running_phase(phase: str | None) -> bool:
+    """判断阶段是否处于正式运行态（唯一实现，#576）：省略或 running 视为运行态，非 running 阶段暂停 noprogress 与 ETA 推演。"""
+    return phase is None or phase == "running"
+
+
+def phase_label(phase: str | None) -> str:
+    """返回阶段的中文展示标签（唯一实现，#576）。"""
+    return PHASE_LABELS.get(phase or "running", str(phase or "运行中"))
 
 
 def _clean_text(raw, label: str, limit: int, *, required: bool = False, truncate: bool = False) -> str | None:
@@ -506,6 +553,7 @@ def _expire_unlocked(t: float) -> list[dict]:
                 rec["released"] = False
                 rec["release_reason"] = None
                 rec["grace_until"] = None
+                rec["phase"] = None
                 rec["down_at"] = round(t, 3)
                 running = [j for j in rec.get("jobs") or [] if j.get("status") == "running"]
                 if running:
@@ -634,6 +682,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     storage = _norm_storage(body.get("storage"))
     raw_started_at = _cal_ts(body.get("started_at"), offset, t)
     raw_grace_until = _num(body.get("grace_until"), "grace_until", lo=0.0)
+    raw_phase = normalize_phase(body.get("phase"))
     raw_accel = _clean_text(body.get("accel"), "accel", ACCEL_MAX, truncate=True)
     raw_cu_rate = _num(body.get("cu_rate"), "cu_rate", lo=0.0, hi=10_000.0)
 
@@ -683,17 +732,31 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         prev_jobs = {j["id"]: j for j in (old.get("jobs") or [])} if same_inst else {}
         jobs = _norm_jobs(body.get("jobs"), prev_jobs, eff_offset, t)
 
-        # 检查任务状态是否发生终态跃迁（终态跃迁与 closing 放行节流，避免短任务结束被 429 挡掉）
+        # 失败热停保修截止时刻（#570）：仅在在线（closing=False）且任务已 failed、无 running 任务时生效；终态或重跑自动清空
+        grace_until: float | None = None
+        if (not closing and raw_grace_until is not None
+                and any(j["status"] == "failed" for j in jobs)
+                and not any(j["status"] == "running" for j in jobs)):
+            grace_until = round(min(raw_grace_until + eff_offset, t + MAX_RUN_S), 3)
+        eff_phase = effective_phase(raw_phase, online=(not closing), grace_until=grace_until)
+        old_phase = effective_phase(
+            old.get("phase"),
+            online=(old.get("state") == "online"),
+            grace_until=old.get("grace_until") if old.get("state") == "online" else None,
+        ) if same_inst else None
+        phase_changed = bool(same_inst and eff_phase != old_phase)
+
+        # 检查任务状态是否发生终态跃迁（终态跃迁、阶段切换与 closing 放行节流，避免短任务结束或切阶段被 429 挡掉）
         terminal_changed = any(
             j["status"] in ("done", "failed") and (prev_jobs.get(j["id"]) or {}).get("status") != j["status"]
             for j in jobs
         )
-        if same_inst and old.get("state") == "online" and not closing and not terminal_changed:
+        if same_inst and old.get("state") == "online" and not closing and not terminal_changed and not phase_changed:
             if t - float(old.get("last_push_t") or 0) < MIN_PUSH_GAP_S:
                 raise EphemeralError(429, f"上报过于频繁：单台临时主机最短间隔 {int(MIN_PUSH_GAP_S)} 秒")
 
         # 同名 host_id 换新 instance_id：先结转旧实例残留 running 任务为 failed
-        wake = old is None or not same_inst or closing or terminal_changed
+        wake = old is None or not same_inst or closing or terminal_changed or phase_changed
         if old and not same_inst:
             old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
             if old_running:
@@ -778,12 +841,6 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         want_stop = bool(old.get("want_stop")) if (same_inst and not closing) else False
         stop_by = old.get("stop_by") if want_stop else None
         stop_at = old.get("stop_at") if want_stop else None
-        # 失败热停保修截止时刻（#570）：仅在在线（closing=False）且任务已 failed、无 running 任务时生效；终态或重跑自动清空
-        grace_until: float | None = None
-        if (not closing and raw_grace_until is not None
-                and any(j["status"] == "failed" for j in jobs)
-                and not any(j["status"] == "running" for j in jobs)):
-            grace_until = round(min(raw_grace_until + eff_offset, t + MAX_RUN_S), 3)
         if grace_until != (old.get("grace_until") if same_inst else None):
             wake = True
 
@@ -794,6 +851,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             "label": label,
             "ttl_s": ttl_s,
             "state": state,
+            "phase": eff_phase,
             "closing": closing,
             "released": released,
             "release_reason": release_reason,
@@ -854,11 +912,12 @@ def ttl_end(started_at: float | None, *, max_hours: float = MAX_RUN_HOURS) -> fl
     return round(s + mh * 3600.0, 3)
 
 
-def _job_eta(j: dict, prog_map: dict, pid: str, t: float) -> float:
-    """为总览时间线计算临时主机上运行中任务的预计结束时刻。"""
-    pj = prog_map.get((pid, j["id"]))
-    if pj and pj.get("eta_ts"):
-        return float(pj["eta_ts"])
+def _job_eta(j: dict, prog_map: dict, pid: str, t: float, *, phase: str | None = None) -> float:
+    """为总览时间线计算临时主机上运行中任务的预计结束时刻；非 running 阶段不按进度速度推演。"""
+    if is_running_phase(phase):
+        pj = prog_map.get((pid, j["id"]))
+        if pj and pj.get("eta_ts"):
+            return float(pj["eta_ts"])
     s0 = float(j.get("start_ts") or t)
     est = j.get("est_min")
     if est is not None and est > 0:
@@ -903,12 +962,13 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "press": {"thr": None, "psi": None, "nfs": None, "disk": None},
         }
         root = _root_for(hid)
+        eff_phase = effective_phase(rec.get("phase"), online=online, grace_until=rec.get("grace_until") if online else None)
         running_rows = []
         plan_jobs = []
         done_rows = []
         for j in rec.get("jobs") or []:
             if j["status"] == "running":
-                eta_ts = _job_eta(j, prog, pid, t)
+                eta_ts = _job_eta(j, prog, pid, t, phase=eff_phase)
                 pj = prog.get((pid, j["id"]))
                 g_uuids = [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []]
                 vram_sum = sum(g["mem_used"] for g in gpus if g["index"] in (j.get("gpus") or []))
@@ -925,6 +985,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                     "link": pid if pid in proj_ids else None,
                     "t0": j.get("start_ts") or rec["last_seen"],
                     "artifact_dir": j.get("artifact_dir"),
+                    "phase": eff_phase,
                     "use": {
                         "t": rec["last_seen"], "nproc": 1,
                         "ram": ram_now, "ram_peak": round(ram_pk, 2) if ram_pk is not None else None,
@@ -972,6 +1033,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "accel": rec.get("accel"), "cu_rate": rec.get("cu_rate"),
             "released": released, "release_reason": release_reason,
             "grace_until": rec.get("grace_until") if online else None,
+            "phase": eff_phase,
             "want_stop": bool(rec.get("want_stop")) if online else False,
             "stop_by": rec.get("stop_by") if (online and rec.get("want_stop")) else None,
             "stop_at": rec.get("stop_at") if (online and rec.get("want_stop")) else None,
@@ -1041,6 +1103,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
         } for s in storage
     }
     started_at = rec.get("started_at") or rec.get("first_seen")
+    eff_phase = effective_phase(rec.get("phase"), online=online, grace_until=rec.get("grace_until") if online else None)
     probe = {
         "t": rec["last_seen"],
         "ephemeral": True,
@@ -1048,6 +1111,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
         "released": released,
         "release_reason": release_reason,
         "grace_until": rec.get("grace_until") if online else None,
+        "phase": eff_phase,
         "instance_id": rec["instance_id"],
         "started_at": started_at,
         "ttl_end": ttl_end(started_at) if online else None,
@@ -1069,6 +1133,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
                 "ephemeral": True,
                 "online": online,
                 "released": released,
+                "phase": eff_phase,
                 "instance_id": rec["instance_id"],
                 "activity": rec["last_seen"],
                 "jobs": rec.get("jobs") or [],

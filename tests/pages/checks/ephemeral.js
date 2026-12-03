@@ -608,4 +608,50 @@ module.exports = function register(ctx) {
     clean(pjBody, "#570 project");
     has(pjBody, "失败保修 剩 10 分钟", "项目页应展示失败保修状态徽标");
   });
+
+  t("overview", "#576 推模式临时主机 phase 阶段标签与非 running 任务卡片渲染", () => {
+    const snap576 = JSON.parse(JSON.stringify(OVEPH));
+    const now = snap576.generated;
+    const hStage = snap576.hosts.find(h => h.id === "colab-t4-01");
+    hStage.phase = "staging";
+    hStage.status.running[0].phase = "staging";
+    const C = ovCtx(snap576, RR);
+
+    // 1) common.js 唯一实现 ephemeralPhase / ephemeralPhaseBadge / ephemeralState 口径
+    const ph = run(C, `ephemeralPhase(D.hosts.find(h => h.id === "colab-t4-01"))`);
+    ok(ph && ph.key === "staging" && ph.label === "准备中", "ephemeralPhase 应识别 staging 为「准备中」");
+    const stP = run(C, `ephemeralState(D.hosts.find(h => h.id === "colab-t4-01"), ${now})`);
+    ok(stP.kind === "phase" && stP.label === "准备中" && stP.badgeCls === "b-warn", "非 running 阶段在线临时主机应判定为 phase 琥珀态");
+    const bRun = run(C, `ephemeralPhaseBadge({phase: "running"})`);
+    ok(bRun === "", "running 阶段不额外渲染冗余阶段徽标");
+
+    // 2) 总览主机卡片、主机详情页顶部条与我的 Colab 列表展示阶段标签
+    const homeHtml = page(C, "#/");
+    clean(homeHtml, "#576 home");
+    has(homeHtml, "准备中", "总览主机卡片应展示阶段标签「准备中」");
+
+    const hostHtml = page(C, "#/host/colab-t4-01");
+    clean(hostHtml, "#576 host");
+    has(hostHtml, "当前阶段：准备中（暂停 noprogress 与 ETA 推演）", "主机详情页顶部条应展示当前阶段与暂停提示");
+
+    const colabHtml = page(C, "#/fleet/colab");
+    clean(colabHtml, "#576 colab");
+    has(colabHtml, "准备中", "我的 Colab 列表应展示在线实例当前阶段标签");
+
+    // 3) 项目页顶栏、资源区与运行中任务卡片（无 eta_ts / remaining_min 时零 NaN 且展示阶段标签）
+    const pj576 = JSON.parse(JSON.stringify(PJEPH));
+    const phHost = pj576.hosts.find(h => h.id === "colab-t4-01");
+    phHost.phase = "provisioning";
+    const phJob = pj576.jobs.find(j => j.id === "colab_s1");
+    phJob.phase = "provisioning";
+    phJob.eta_ts = null;
+    phJob.remaining_min = null;
+    phJob.speed = [];
+    phJob.eta_source = "阶段：抢卡中（暂不推演 ETA）";
+    const P = pjCtx(pj576, EVN);
+    const pjBody = app(P);
+    clean(pjBody, "#576 project");
+    has(pjBody, "抢卡中", "项目页顶栏与任务卡片应展示阶段标签「抢卡中」");
+    has(pjBody, "暂不推演 ETA", "非 running 阶段任务卡片应提示暂不推演 ETA 而非渲染 NaN");
+  });
 };

@@ -39,7 +39,7 @@
     "cpu_pct": 72.9, "loadavg": [14.8, 15.4, 15.9],
     "mounts": [{"path": "/tmp", "label": "容器 /tmp", "total_gb": 1024.0, "avail_gb": 24.9, "used_pct": 97.6,
                 "min_gb": 10, "kind": "cloud|local"}],   // 容量与 min_gb 都是 GiB（2^30）；disk_low 按 min_gb 与配置的 max_used_pct 判；临时主机的挂载点带 kind（cloud 云盘默认 min_gb=1.0 并出 ephemeral_disk_low，local 为实例本地盘，#213）
-    "ephemeral": false, "instance_id": null,    // 推模式临时主机时 ephemeral=true 并带 instance_id，不经 SSH 探测、不计入实验室共享盘（#213）；在线时另带 ttl_end（started_at + 24h 参考释放时刻，离线/已释放为 null，#561）
+    "ephemeral": false, "instance_id": null,    // 推模式临时主机时 ephemeral=true 并带 instance_id，不经 SSH 探测、不计入实验室共享盘（#213）；在线时另带 ttl_end（started_at + 24h 参考释放时刻，离线/已释放为 null，#561）与 phase（provisioning/staging/running/grace，非 running 暂停 noprogress 与 ETA 推演，#576）
     "out_of_scope": true,                       // 可选（#417）：仅当该主机已不在本项目可用算力范围（projects.compute_scope）内、但因仍有在跑/排队任务而临时保留时写入；无活跃任务的范围外主机直接从 hosts[] 剔除
     "pool_id": "a6000", "pool_label": "A6000 共有池",   // 可选（#251）：仅当常驻主机归属共有算力池且项目主人为管理员或该池成员时写入，否则缺省
     "checks": [{"id": "keepalive", "label": "GPU 保活在跑", "state": "ok|fail|na", "out": "…", "detail": ["…"]}]
@@ -281,7 +281,7 @@
 | `overview/maint.json` | 计划维护（`labmon server maint`，#165）：`{until 到何时（epoch 秒；提前结束写 null）, by 谁开的, t 何时开的}`，到期自然失效；`/healthz` 的 `maint_until`、体检与全局快照的 `hostcheck.maint` 经 `maint.until` 读它 |
 | `overview/borrow.json` | 借用的提醒与看板的记忆（`borrow.check` 写，字段见 `labmon/borrow.py` 头部） |
 | `overview/tell.jsonl` | 页面上的改动给实验会话的消息（7 天，`records.tell` 写）：`{t, what（move、rm、restore、pause、resume、config、borrow（改借用约定，#127）；看板升级时的 upgrade）, project, msg}`；`records.told` 每轮并进全局快照的 `wake`（#121） |
-| `overview/ephemeral/<主机>.json` | 推模式临时主机状态（`labmon/ephemeral.py`，#213；绝不写进 `hosts.toml`）：`{host_id, label, project, instance_id, state online\|down, ttl_s, first_seen, last_seen, down_at, down_reason, lost_jobs, gpus, cpu_pct, cpu_count, mem, storage, jobs, pushed_by}`；离线满 7 天连同 `series/<主机>.jsonl` 自动清理，保留 SQLite `usage` 表中的 30 天用量历史 |
+| `overview/ephemeral/<主机>.json` | 推模式临时主机状态（`labmon/ephemeral.py`，#213、#576；绝不写进 `hosts.toml`）：`{host_id, label, project, instance_id, state online\|down, phase provisioning\|staging\|running\|grace\|null, ttl_s, first_seen, last_seen, down_at, down_reason, lost_jobs, gpus, cpu_pct, cpu_count, mem, storage, jobs, pushed_by}`；离线满 7 天连同 `series/<主机>.jsonl` 自动清理，保留 SQLite `usage` 表中的 30 天用量历史 |
 | `overview/agent/<主机>.json` | 出站 HTTPS Agent 主机最近同步落盘状态（`labmon/agent.py`，#402、#572）：`{host_id, last_sync, clock, status, status_sha, status_error, stopped, worker_alive（#599）, log, events, usage, regs, probe, probe_sha, probe_queue_shas, meta}`；`status_sha`/`probe_sha`/`probe_queue_shas` 用于两级内容哈希跳过与清单级增量合并校验（旧落盘缺失时读取现场补算）；纯心跳零变化时在 `HEARTBEAT_PERSIST_S = 45` 秒内跳过重盘重写并经进程内 `file_sig` 守卫叠加最新 `last_sync`/`clock`/`probe.t` |
 
 状态根目录的 `server.json`（`lease.py`，#163，不进备份）：`{id 这台看板服务（机器名-随机串）, primary 本机标记（读不到租约时照它）, role, since, t, homes {worker_home: {holder, renew, ttl, now 共享盘此刻的时刻, at 本机读到的时刻, bad}}}`。
