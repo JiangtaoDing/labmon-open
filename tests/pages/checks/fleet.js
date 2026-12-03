@@ -875,9 +875,21 @@ module.exports = function register(ctx) {
     has(hAdmin, 'class="pslot ext"', "外部/占位卡应渲染 .pslot.ext");
     has(hAdmin, "无 GPU（仅 CPU）", "无 GPU 主机应优雅展示无 GPU 提示");
     has(hAdmin, "离线 · 暂不可调度", "离线主机应优雅展示离线灰态");
-    has(hAdmin, "他人占用", "#479 管理员看非本人项目占卡应同样脱敏为「他人占用」");
-    has(hAdmin, 'class="pslot other"', "#479 管理员看他人占卡槽应使用中性 .pslot.other");
-    ok(!hAdmin.includes("proj-secret") && !hAdmin.includes("secret_job_1"), "#479 管理员算力池页不得泄露非本人项目名或任务名");
+    has(hAdmin, "他人占用", "#479 管理员看无 proj_meta 的非本人项目占卡保持中性回退");
+    has(hAdmin, 'class="pslot other"', "#479 无 proj_meta 时看他人占卡槽使用中性 .pslot.other");
+    ok(!hAdmin.includes("proj-secret") && !hAdmin.includes("secret_job_1"), "无 proj_meta 时不泄露他人项目名或任务名");
+    // 1b. #550 管理员携带后端下发的 proj_meta + colors 时，公共/算力池页直接展示他人项目中文标题与所属人（不把他人项目塞进 D.projects）
+    const S550 = JSON.parse(JSON.stringify(S));
+    S550.colors["proj-secret"] = "#D85A30";
+    S550.proj_meta = {
+      "proj-a": {title: "项目 A", person: "OWNER"},
+      "proj-secret": {title: "秘密视觉", person: "DJT"},
+    };
+    const A550 = accCtx(S550, ADMIN_ME);
+    const hAdmin550 = page(A550, "#/pool");
+    clean(hAdmin550, "#550 管理员携带 proj_meta 算力池页");
+    has(hAdmin550, "DJT · 秘密视觉", "#550 管理员算力池页应直接显示他人项目的所属人与中文标题");
+    has(tips(hAdmin550), "secret_job_1", "#550 管理员算力池页悬停应显示他人真实任务名");
     has(hAdmin, 'class="pqlist"', "待放清单应渲染为紧凑队列流 .pqlist");
     has(hAdmin, 'class="badge b-bad">放不下</span>', "nofit 待放项应标红胶囊");
     has(tips(hAdmin), "/data/me/proj-a/pq2/jobs/big.txt", "待放队列短名悬停应显示完整路径");

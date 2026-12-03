@@ -2079,17 +2079,29 @@ class Handler(BaseHTTPRequestHandler):
             packed = _ver_cache_get(_EVENTS_RESP_CACHE, ekey, ever)
             if packed is None:
                 ev = proj_events(proj, days=days)
-                if who.role == "admin":
-                    own_projs = U.admin_projects(who)
+                is_admin = who.role == "admin"
+                if is_admin:
+                    snap_cur = snapshot()
+                    own_projs, vis_hosts, _, _, _ = U._view_scope(who, snap_cur)
+                    keep_occ: bool | set[str] = U._admin_detail_hosts(who, snap_cur, vis_hosts)
                     see = U.visible(who)
                 else:
                     acc = U.access(who)
                     own_projs = acc.projects
+                    keep_occ = False
                     see = U.visible(who, acc)
+                out_occ = U.clean_occ(ev.get("occ"), own_projs, keep_others=keep_occ)
+                color_projs = set(own_projs)
+                if is_admin:
+                    for rows in out_occ.values():
+                        if isinstance(rows, list):
+                            for r in rows:
+                                if isinstance(r, dict) and r.get("p"):
+                                    color_projs.add(str(r["p"]))
                 out_ev = {
                     "events": {h: [e for e in es if see(e)] for h, es in ev["events"].items()},
-                    "occ": U.clean_occ(ev.get("occ"), own_projs),
-                    "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in own_projs},
+                    "occ": out_occ,
+                    "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
                 }
                 raw = json.dumps(out_ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)

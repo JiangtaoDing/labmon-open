@@ -5295,10 +5295,10 @@ class ServeLazyOverview528Test(unittest.TestCase):
                 self.assertIn("running_now", names_pub1)
                 self.assertIn("planned_next", names_pub1)
                 self.assertIn("open_no_t1", names_pub1)
-                self.assertIn("他人占用", names_pub1, "他人近期占用应保留并脱敏")
+                self.assertIn("alice_secret_recent", names_pub1, "#550 管理员在公共机近期占用保留真实任务名")
                 self.assertNotIn("old_6d", names_pub1)
                 self.assertNotIn("old_3d", names_pub1)
-                self.assertNotIn("alice_secret_recent", names_pub1)
+                self.assertIn("proj_meta", lite_adm)
                 self.assertEqual(lite_adm["occ"]["pub-2"], [], "pub-2 仅 5 天前历史应被裁空")
                 dk_adm = lite_adm["disk"]
                 self.assertTrue(dk_adm["detail_omitted"])
@@ -5451,8 +5451,8 @@ class ServeLazyOverview528Test(unittest.TestCase):
                     self.assertEqual(do7["days"], 7.0)
                     self.assertEqual(set(do7["occ"]), {"pub-1", "pub-2", "pub-empty"})
                     self.assertIn("old_6d", [x["n"] for x in do7["occ"]["pub-1"]])
-                    self.assertNotIn("alice_secret_5d", [x["n"] for x in do7["occ"]["pub-1"]])
-                    self.assertIn("他人占用", [x["n"] for x in do7["occ"]["pub-1"]])
+                    self.assertIn("alice_secret_5d", [x["n"] for x in do7["occ"]["pub-1"]], "#550 管理员在公共机 7 天占用保留真实他人任务名")
+                    self.assertNotIn("他人占用", [x["n"] for x in do7["occ"]["pub-1"]])
                     # days 钳位：0→1、99→7、NaN/abc/inf→7、3.5→3.5
                     self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=0", tok=tok_boss)[2])["days"], 1.0)
                     self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=99", tok=tok_boss)[2])["days"], 7.0)
@@ -5549,6 +5549,137 @@ class ServeLazyOverview528Test(unittest.TestCase):
                     srv_pub.server_close()
                     srv_lan.shutdown()
                     srv_lan.server_close()
+
+    def test_admin_user_no_cache_cross_contamination_550(self):
+        """#550：同进程同快照 HTTP 端到端双向防串缓存与防污染回归（先管理员后普通用户 + 先普通用户后管理员）：
+        - 管理员在 /overview.json、/api/overview/occ.json、pool、sched 中均看到公共/池主机他人项目细节与 proj_meta；
+        - 紧接着请求的普通用户在 /overview.json、/api/overview/occ.json、pool、sched 中绝对不含任何他人项目 ID/标题/任务名/proj_meta；
+        - 进程内共享 state.snapshot() 全程零原地修改。"""
+        import copy
+        from labmon import state as ST
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hf = root / "hosts.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "pool-1"\nssh = "u@192.0.2.1"\nworker_home = "/data/labmon"\n\n'
+                '[[hosts]]\nid = "ext-bob"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob"]\n\n'
+                '[pools.a100]\nlabel = "A100 池"\nhosts = ["pool-1"]\nmembers = ["alice", "bob"]\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(root / "state"), "LABMON_HOSTS": str(hf)}):
+                S._OVERVIEW_CACHE.clear()
+                S._OVERVIEW_OCC_CACHE.clear()
+                fixtures.add_account("boss", "admin", "local", person="OWNER")
+                fixtures.add_account("alice", "user", "boss", person="ALICE")
+                fixtures.add_account("bob", "user", "boss", person="BOB")
+                tok_boss, _ = U.token_add("boss", "t-boss", ["admin"])
+                tok_alice, _ = U.token_add("alice", "t-alice", ["read", "project"])
+                tok_bob, _ = U.token_add("bob", "t-bob", ["read", "project"])
+                PJ.put_config("p-boss", 'id = "p-boss"\ntitle = "老板实验"\n', owner="boss")
+                PJ.put_config("p-alice", 'id = "p-alice"\ntitle = "爱丽丝视觉"\n', owner="alice")
+                PJ.put_config("p-bob", 'id = "p-bob"\ntitle = "鲍勃语音"\n', owner="bob")
+                snap = {
+                    "generated": now, "lan": {"ok": True},
+                    "hosts": [
+                        {
+                            "id": "pool-1", "label": "池机 1", "worker_up": True, "pool_id": "a100",
+                            "status": {
+                                "running": [
+                                    {"project": "p-boss", "name": "boss_run", "gpus": ["G0"]},
+                                    {"project": "p-alice", "name": "alice_secret_run", "gpus": ["G1"]},
+                                ],
+                                "waiting": [{"project": "p-bob", "name": "bob_secret_wait", "why": "等卡"}],
+                                "share": {"use": {"p-boss": 3.0, "p-alice": 7.0, "p-bob": 5.0},
+                                          "weight": {"p-boss": 1, "p-alice": 1, "p-bob": 1},
+                                          "run": [["p-boss", 1.0], ["p-alice", 1.0]], "wait_cap_min": 30, "half_life_h": 24},
+                            },
+                        },
+                        {"id": "ext-bob", "label": "鲍勃私有机", "standalone": True, "share": "private", "owner": "bob",
+                         "status": {"running": [{"project": "p-bob", "name": "bob_priv_only", "gpus": ["G0"]}]}},
+                    ],
+                    "projects": [
+                        {"id": "p-boss", "title": "老板实验", "owner": "boss"},
+                        {"id": "p-alice", "title": "爱丽丝视觉", "owner": "alice"},
+                        {"id": "p-bob", "title": "鲍勃语音", "owner": "bob"},
+                    ],
+                    "colors": {"p-boss": "#111", "p-alice": "#222", "p-bob": "#333"},
+                    "occ": {
+                        "pool-1": [
+                            {"p": "p-boss", "n": "boss_run", "lane": "L0", "t0": now - 600, "t1": now + 600, "g": [0], "st": "run"},
+                            {"p": "p-alice", "n": "alice_secret_run", "lane": "L1", "t0": now - 600, "t1": now + 600, "g": [1], "st": "run"},
+                            {"p": "p-bob", "n": "bob_old_5d", "lane": "L2", "t0": now - 5 * 86400 - 300, "t1": now - 5 * 86400, "g": [1], "st": "done"},
+                        ],
+                        "ext-bob": [{"p": "p-bob", "n": "bob_priv_only", "lane": "LP", "t0": now - 600, "t1": now + 600, "g": [0], "st": "run"}],
+                    },
+                    "sched": {
+                        "cap_min": 30, "hl_h": 24, "use_sum": 15.0,
+                        "projects": [
+                            {"id": "p-boss", "person": "OWNER", "pk": "pk-boss", "pw": 1, "w": 1, "use": 3.0, "cards": 1},
+                            {"id": "p-alice", "person": "ALICE", "pk": "pk-alice", "pw": 1, "w": 1, "use": 7.0, "cards": 1},
+                            {"id": "p-bob", "person": "BOB", "pk": "pk-bob", "pw": 1, "w": 1, "use": 5.0, "cards": 0, "queued": 1},
+                        ],
+                    },
+                    "pool": {
+                        "pools": [{"id": "a100", "host_id": "pool:a100", "members": ["alice", "bob"], "pending": 2, "placed": 1}],
+                        "lists": {
+                            "/a|q.txt": {"pool": "a100", "project": "p-alice", "root": "/a", "jobs": "q.txt"},
+                            "/b|q.txt": {"pool": "a100", "project": "p-bob", "root": "/b", "jobs": "q.txt", "nofit": True},
+                        },
+                    },
+                }
+                snap_path = S.state_dir() / "snapshot.json"
+                save_json(snap_path, snap)
+                srv = S.Server(("127.0.0.1", 0), [], S.Overview([]))
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                try:
+                    orig = copy.deepcopy(ST.snapshot())
+                    # 顺序 A：先管理员，紧接着普通用户 alice
+                    ov_a = json.loads(self._req(base, "/overview.json", tok=tok_boss)[2])
+                    occ_a = json.loads(self._req(base, "/api/overview/occ.json?days=7", tok=tok_boss)[2])
+                    ov_u = json.loads(self._req(base, "/overview.json", tok=tok_alice)[2])
+                    occ_u = json.loads(self._req(base, "/api/overview/occ.json?days=7", tok=tok_alice)[2])
+                    # 顺序 B：先普通用户 bob，紧接着管理员（命中缓存或独立缓存）
+                    ov_b = json.loads(self._req(base, "/overview.json", tok=tok_bob)[2])
+                    occ_b = json.loads(self._req(base, "/api/overview/occ.json?days=7", tok=tok_bob)[2])
+                    ov_a2 = json.loads(self._req(base, "/overview.json", tok=tok_boss)[2])
+                    occ_a2 = json.loads(self._req(base, "/api/overview/occ.json?days=7", tok=tok_boss)[2])
+
+                    # 原始共享 snapshot 零原地修改
+                    self.assertEqual(ST.snapshot(), orig)
+
+                    # 管理员断言（两次请求一致）
+                    for ov, occ in ((ov_a, occ_a), (ov_a2, occ_a2)):
+                        self.assertEqual([h["id"] for h in ov["hosts"]], ["pool-1"])
+                        self.assertEqual([p["id"] for p in ov["projects"]], ["p-boss"])
+                        self.assertEqual(ov["proj_meta"]["p-alice"], {"title": "爱丽丝视觉", "person": "ALICE"})
+                        self.assertEqual(ov["proj_meta"]["p-bob"], {"title": "鲍勃语音", "person": "BOB"})
+                        self.assertEqual(set(ov["pool"]["lists"]), {"/a|q.txt", "/b|q.txt"})
+                        self.assertEqual([p["id"] for p in ov["sched"]["projects"]], ["p-boss", "p-alice", "p-bob"])
+                        self.assertIn("alice_secret_run", [x["n"] for x in ov["occ"]["pool-1"]])
+                        self.assertIn("bob_old_5d", [x["n"] for x in occ["occ"]["pool-1"]])
+                        self.assertNotIn("bob_priv_only", json.dumps(ov, ensure_ascii=False))
+
+                    # 普通用户 alice 断言（紧接管理员请求后零泄露、无 proj_meta）
+                    self.assertNotIn("proj_meta", ov_u)
+                    self.assertEqual(list(ov_u["pool"]["lists"]), ["/a|q.txt"])
+                    self.assertEqual([p["id"] for p in ov_u["sched"]["projects"]], ["p-alice"])
+                    dump_u = json.dumps({"ov": ov_u, "occ": occ_u}, ensure_ascii=False)
+                    for leak in ("p-boss", "老板实验", "boss_run", "p-bob", "鲍勃语音", "bob_secret_wait", "bob_old_5d", "bob_priv_only", "ext-bob", "proj_meta"):
+                        self.assertNotIn(leak, dump_u, f"普通用户 alice 绝不可收到 {leak}")
+
+                    # 普通用户 bob 断言（反向请求零泄露、无 proj_meta）
+                    self.assertNotIn("proj_meta", ov_b)
+                    self.assertEqual(list(ov_b["pool"]["lists"]), ["/b|q.txt"])
+                    self.assertEqual([p["id"] for p in ov_b["sched"]["projects"]], ["p-bob"])
+                    dump_b = json.dumps({"ov": ov_b, "occ": occ_b}, ensure_ascii=False)
+                    for leak in ("p-boss", "老板实验", "boss_run", "p-alice", "爱丽丝视觉", "alice_secret_run", "proj_meta"):
+                        self.assertNotIn(leak, dump_b, f"普通用户 bob 绝不可收到 {leak}")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
 
 class ServeMemCache530Test(unittest.TestCase):

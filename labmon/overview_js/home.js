@@ -94,10 +94,14 @@ const projAlerts = () => { const by = new Map(); for (const p of D.projects) for
 const myHosts = () => [...new Set([...(ME?.hosts || []), ...D.hosts.map(h => h.id)])];
 // 普通用户是否属于至少一个有主机的共有型算力池（#212）：算作已有可用算力，不再弹无可用主机提示
 const hasPoolCompute = () => !!(ME?.pools?.length || (D.pool?.pools || []).some(p => (p.total ?? p.hosts?.length ?? 0) > 0));
-const visibleProject = id => !!id && (!LIVE || D.projects.some(p => p.id === id));
+const visibleProject = id => !!id && (!LIVE || D.projects.some(p => p.id === id) || (!!ME?.admin && !!D.proj_meta?.[id]));
 const projName = (id, {always = false, plain = false} = {}) => {
-  if (!id || !always && D.projects.length < 2 && (!LIVE || ME?.admin)) return "";
-  const t = D.projects.find(p => p.id === id)?.title || id;
+  const ownP = id ? D.projects.find(p => p.id === id) : null;
+  const meta = !ownP && id ? D.proj_meta?.[id] : null;
+  if (!id || (!always && !meta && D.projects.length < 2 && (!LIVE || ME?.admin))) return "";
+  const t = ownP ? (ownP.title || id)
+    : meta ? (meta.person ? `${meta.person} · ${meta.title || id}` : (meta.title || id))
+    : id;
   return plain ? t + " " : `<span class="nw"><span class="dot" style="background:${color(id)}"></span> <span ${tip(id)}>${esc(t)}</span></span> `;
 };
 let AL_EXP = false;                // 总览告警超 5 条时默认折叠，点击展开/收起

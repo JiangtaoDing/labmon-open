@@ -433,10 +433,10 @@ members = ["alice"]
                 "/data/lab/pb|jobs/b.txt": {"pool": "a100", "project": "pb", "root": "/data/lab/pb", "jobs": "jobs/b.txt"},
             },
         }
-        # #479：管理员保留完整池管理（含 members 与聚合 pending/nofit），但 lists 剥离他人项目路径与任务名，仅保留本人/无主项目
+        # #550：管理员保留完整池管理（含 members、聚合 pending/nofit 与各人待放清单明细 lists）；普通成员与非成员隔离 100% 不变
         snap_pool["lists"]["/data/lab/pb|jobs/b.txt"]["nofit"] = True
         adm = P.summary(snap_pool, who("boss", "admin"))
-        self.assertEqual(adm["lists"], {})
+        self.assertEqual(set(adm["lists"]), {"/data/lab/pa|jobs/a.txt", "/data/lab/pb|jobs/b.txt"})
         self.assertEqual(adm["pools"][0]["members"], ["alice"])
         self.assertEqual(adm["pools"][0]["pending"], 2)
         self.assertEqual(adm["pools"][0]["nofit"], 1)
