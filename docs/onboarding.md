@@ -19,10 +19,10 @@
 ## 2. 新组员上手步骤
 
 1. **设置口令并登录看板**：拿到管理员的设置码后，在看板登录页选择「用设置码设口令」，设好口令并登录。名下尚无项目时，首页「开始使用」卡片会直接提供前往「我的账号」复制一键安装命令、复制给 AI 的上手指令和设置手机推送的入口。
-2. **安装命令行（macOS / Linux / Windows 通用）**：进入「我的账号 → 命令行」，选择当前操作系统，复制一键安装命令在终端运行（内网自签 HTTPS 可顺手下载轻量的 `ca.crt` 并加 `--ca-file` / `-CaFile`；无 GitHub 离线环境可展开折叠区使用离线安装脚本）：
-   - **让 AI 辅助完成（推荐）**：直接点击「复制给 AI 的上手指令」，粘贴给你的编码智能体（Claude Code / Codex / Antigravity 等），按提示在终端亲自完成 `labmon login`（日常命令行与 AI 会自动建令牌，无需在「令牌」页手动新建）。
-   - **手工执行**：运行一键安装命令后，检查 `labmon --version` 与 `labmon skill status`，再运行 `labmon login` 登录，之后按 [skills/lab-experiments/SKILL.md](../skills/lab-experiments/SKILL.md) 接入项目。
-4. **配置手机推送（可选）**：进入「我的账号 → 推送」，点击「设置推送」：
+2. **安装命令行并接入（macOS / Linux / Windows 通用）**：进入「我的账号 → 命令行」：
+   - **让 AI 自动安装与配置（推荐）**：直接点击「复制给 AI 的上手指令」，粘贴给你的编码智能体（Claude Code / Codex / Antigravity 等），由 AI 自动完成命令行安装、skill 同步与自检，你只需等 AI 停下后在终端亲自运行 `labmon login` 完成登录（日常命令行与 AI 会自动建令牌，无需在「令牌」页手动新建）。
+   - **不用 AI 时手动安装**：选择当前操作系统，复制一键安装命令在终端运行（内网自签 HTTPS 可顺手下载轻量的 `ca.crt` 并加 `--ca-file` / `-CaFile`；无 GitHub 离线环境可展开折叠区使用离线安装脚本）；装完后检查 `labmon --version` 与 `labmon skill status`，再运行 `labmon login` 登录，之后按 [skills/lab-experiments/SKILL.md](../skills/lab-experiments/SKILL.md) 接入项目。
+3. **配置手机推送（可选）**：进入「我的账号 → 推送」，点击「设置推送」：
    - **Bark（iOS）**：在 App Store 下载 Bark App，打开后只填推送地址域名后的那段设备 key（不要填整条链接）；可选填 16 / 24 / 32 位 AES 加密密钥（需与 App「推送加密」一致）。
    - **ntfy（安卓 / 多端）**：安装 ntfy App，订阅一个不易被猜到的随机主题名并填入；公开服（`ntfy.sh`）免填访问令牌。
    - **按类别开关**：可勾选只接收关心的类别（如「项目异常与告警」「主机掉线与租期」），后续随时改开关无需重新输入密钥；保存后点「测试推送」验证手机能否收到（测试推送不受静音开关拦截）。

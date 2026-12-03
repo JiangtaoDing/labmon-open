@@ -313,7 +313,7 @@ function setupGuideText(name, base) {
     `labmon 账号接入指引（登录名：${name}）：`,
     `1. ${openPart}`,
     `2. 在登录页点「用设置码设口令」，填写登录名 ${name}、管理员另发的一次性设置码与新口令（24 小时有效、用一次作废，切勿把口令或设置码发给 AI）。`,
-    "3. 登录后进入「我的账号 → 命令行」，安装命令行并把「给 AI 的上手指令」发给 AI 助手（按提示在本机终端亲自运行 labmon login）。",
+    "3. 登录后进入「我的账号 → 命令行」，点「复制给 AI 的上手指令」发给 AI 助手由它自动安装与配置，再按提示在本机终端亲自运行 labmon login（不用 AI 助手时，直接复制页面里的一键安装命令手动安装即可）。",
     "4. 若仅使用共有算力池，请配合管理员提供的共享盘入口机 SSH 上传代码/配环境，初始化目录、建队列与跑任务统一走算力池。",
   ].join("\n");
 }
@@ -326,7 +326,7 @@ function accShow(k, where, name) {
       <button class="btn mini-btn" data-copy="${esc(S.v)}">复制${tok ? "" : "设置码"}</button>${tok ? "" : `<button class="btn mini-btn" data-copy="${esc(setupGuideText(S.name))}">复制接入指引</button>`}<button class="btn mini-btn" data-acc="showx">知道了</button></div>
     <code class="v">${esc(S.v)}</code>
     <div class="sm mut">${tok ? `只显示这一次，关掉或离开这页就看不到了（看板只存哈希）。脚本里带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>${S.until ? `；${tsNear(S.until)} 过期` : ""}。`
-      : `24 小时内有效、用一次就作废，只显示这一次（切勿把口令或设置码发给 AI）。交给这人：打开看板，登录页点「用设置码设口令」，填名字 <b>${esc(S.name)}</b>、设置码与新口令；登录后进「我的账号」安装命令行并把 AI 上手指令发给 AI 助手。`}</div></div>`;
+      : `24 小时内有效、用一次就作废，只显示这一次（切勿把口令或设置码发给 AI）。交给这人：打开看板，登录页点「用设置码设口令」，填名字 <b>${esc(S.name)}</b>、设置码与新口令；登录后进「我的账号 → 命令行」，把「给 AI 的上手指令」发给 AI 助手自动安装与配置，再亲自在终端运行 <code>labmon login</code>（不用 AI 时可直接复制一键安装命令手动装）。`}</div></div>`;
 }
 const accGo = (act, n, text, danger = false) => `<button class="btn pri${danger ? " dz" : ""}" data-acc="${act}" data-n="${esc(n)}" ${ACC.busy ? "disabled" : ""}>${text}</button>`;
 const accScopes = (ss, info) => ss.map(s => `<span class="chip" ${tip(info?.[s]?.[1] || "")}>${esc(info?.[s]?.[0] || s)}</span>`).join(" ");
