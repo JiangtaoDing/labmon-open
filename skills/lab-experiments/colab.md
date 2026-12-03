@@ -183,9 +183,60 @@
 3. **大产物（百 MB 级以上）与高价卡省 CU 提示**：A100/H100 等高单价实例产出较大时，宽限期内本机直拉既占卡计费又易因网络波动耗尽宽限或超时。优先改用下文「免交互同步（rclone）」在远端速传云端后直接配 `--unassign` 立刻停卡，本机随后慢拉；若仍走 `--unassign-delay` 宽限直拉，建议先拆包并按**目标文件字节持续增长（stall-only）**等待（仅长时间无增量时判停），避免固定总时长超时误杀正常传输。
 
 ### 长任务与大产物免交互同步（可选）
-需要跨实例断连续跑且不想每次换 VM 点一次 Drive OAuth，或高单价卡产出较大、希望跑完在 Google 内网/云端速传后立刻 `--unassign` 停卡省 CU（本机事后慢拉）时，可在本机一次性配好 `rclone`（支持个人 Google Drive 或 S3 等对象存储），运行期经临时环境变量注入远端内存替代 `colab drivemount`（同样省略 `--drive-root`）：
+需要跨实例断连续跑且不想每次换 VM 点一次 Drive OAuth，或高单价卡产出较大、希望跑完在 Google 内网/云端速传后立刻 `--unassign` 停卡省 CU（本机事后慢拉）时，可在本机一次性配好 `rclone`，运行期经临时环境变量注入远端内存替代 `colab drivemount`（同样**省略 `--drive-root`**）。
+
+- **为什么优于 CPU 实例中转或反复 `colab drivemount`**：Colab 实例间内网隔离，CPU 实例同样消耗 CU 且受 24h / 空闲回收限制，无法充当稳定中转机；而 `rclone` 直连 Google Drive API 走 Google 内部链路直传，本机只需一次性 OAuth 授权，后续新开任意多台 Colab GPU 实例均 **0 浏览器弹窗、0 额外中转机、支持多线程与断点续传**。
+
+#### 方案一：Google Drive（首选，本机一次性授权，彻底免每次新开 VM 弹窗）
+
+- **步骤 A（本机一次性授权）**：
+  1. 在本机安装 `rclone` 后执行 `rclone authorize "drive"`，按提示完成单次浏览器确认即可拿到包含 `refresh_token` 的 JSON token（若本机已配过，也可直接复用 `~/.config/rclone/rclone.conf` 里对应段的 `token`；可按需用 `rclone config` 绑定专用子目录 `root_folder_id` 缩小权限面）。
+  2. 将配置存放在本机 `chmod 600` 的独立文件（如 `~/.config/labmon/rclone-gdrive.env`），**严禁写入仓库、`monitor.toml` 或传给看板**。
+
+- **步骤 B（Colab 实例运行期免交互注入模板）**：
+  通过临时环境变量在当前 shell 内存注入（不把明文 token 写入持久脚本、日志或容器盘文件），启动前拉数据/最新 checkpoint 到热盘 `/content/work/`，训练中/结束后 `rclone copy` 回传，并在任务完成后立刻 `--unassign` 释放省 CU：
+  ```bash
+  # 1) Colab 侧按需安装 rclone（亦可使用预放的轻量二进制）
+  command -v rclone >/dev/null || curl -fsSL https://rclone.org/install.sh | bash
+
+  # 2) 运行期临时环境变量注入（值取自本机 ~/.config/labmon/rclone-gdrive.env，切勿落盘或打印）
+  export RCLONE_CONFIG_GDRIVE_TYPE=drive
+  export RCLONE_CONFIG_GDRIVE_SCOPE=drive
+  export RCLONE_CONFIG_GDRIVE_TOKEN='{"access_token":"...","token_type":"Bearer","refresh_token":"...","expiry":"..."}'
+  # 可选：限定仅访问指定 Drive 文件夹（从文件夹 URL 末尾获取 ID）
+  # export RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID="..."
+
+  # 3) 启动前从 Drive 拉取只读数据与最新 checkpoint 到容器热盘
+  rclone copy gdrive:labmon/datasets/imagenet_sub.tar.gz /content/work/
+  rclone copy gdrive:labmon/projects/proj-a/runs/exp1_s0 /content/work/runs/exp1_s0
+
+  # 4) 在容器热盘运行训练，阶段性/结束后同步回 Drive（配合原子写出的 ckpt.pt），
+  #    跑完即 --unassign 立刻停卡省 CU（省略 --drive-root）
+  python3 /content/labmon_ephemeral.py run \
+    --url "$LABMON_URL" \
+    --project proj-a \
+    --host-id colab-a100-01 \
+    --job exp1_s0 \
+    --est 180 \
+    --artifact-dir /content/work/runs/exp1_s0 \
+    --unassign \
+    -- bash -lc '
+      python3 /content/work/src/train.py \
+        --data /content/work/data \
+        --out /content/work/runs/exp1_s0 \
+        --resume /content/work/runs/exp1_s0/ckpt.pt
+      rc=$?
+      rclone copy /content/work/runs/exp1_s0 gdrive:labmon/projects/proj-a/runs/exp1_s0
+      exit $rc
+    '
+  ```
+- **安全与行为细节**：
+  - `rclone` 通过环境变量运行时，会自动用 `refresh_token` 在内存中刷新过期的 `access_token`，无需反复重新授权。
+  - **不建议在训练循环里直接对 `rclone mount` 做随机 I/O**：始终坚持「容器热盘 `/content/work/` 训练 + `rclone copy` 阶段/结束回传」；同样省略 `--drive-root`。
+
+#### 方案二：S3 兼容对象存储（简明示例）
 ```bash
-# 运行期通过环境变量注入 rclone 远端配置（示例以 S3 兼容存储为例，切勿落盘仓库）
+# 运行期通过环境变量注入 rclone 远端配置（切勿落盘仓库）
 export RCLONE_CONFIG_STORE_TYPE=s3
 export RCLONE_CONFIG_STORE_PROVIDER=Other
 export RCLONE_CONFIG_STORE_ENDPOINT="https://storage.example.com"
@@ -198,7 +249,7 @@ rclone copy store:my-bucket/proj-a/runs/exp1_s0 /content/work/runs/exp1_s0
 # 2) 训练阶段定期或结束后同步回对象存储（配合原子写出的 ckpt.pt）
 rclone copy /content/work/runs/exp1_s0 store:my-bucket/proj-a/runs/exp1_s0
 ```
-- **凭据隔离（硬约束）**：`rclone` / 对象存储的密钥与配置**只放在本机或运行期临时环境变量中**，绝不交给看板、绝不写进 `monitor.toml`、绝不提交进仓库。
+- **凭据隔离（硬约束）**：`rclone` / Google Drive OAuth token / 对象存储的密钥与配置**只放在本机（如 `chmod 600` 环境文件）或运行期临时环境变量中**，绝不交给看板、绝不写进 `monitor.toml`、绝不写入日志或提交进仓库。
 
 ---
 
