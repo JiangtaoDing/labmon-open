@@ -4997,3 +4997,427 @@ class ServePerf526Test(unittest.TestCase):
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+
+class ServeLazyOverview528Test(unittest.TestCase):
+    """#528：总览 HTTP 轻量化视图（lite=True）裁剪 hosts[].series、近 48h occ 与 disk 明细，
+    三个按需只读 ETag/304 接口（/api/host/<id>/series.json、/api/overview/occ.json、/api/disk/detail.json）
+    复用 users.py 唯一权限与脱敏投影，并保持离线 file:// 导出全量零破坏。"""
+
+    def _req(self, base, path, *, method="GET", tok=None, headers=None, body=None, timeout=10):
+        hd = {"Accept-Encoding": "identity", **(headers or {})}
+        if tok:
+            hd["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(base + path, data=body, method=method, headers=hd)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+    def _rich_snap(self, now: float) -> dict:
+        """构造贴近生产结构的合成快照（含 24h series、7 天 occ 与含 units/hist 的共享盘）。"""
+        ser_pub1 = [
+            {"t": round(now - i * 300), "mem": 40.5, "lim": 128.0, "anon": 32.0,
+             "gpu": [[12000, 24576, 85, 82], [8000, 24576, 60, 58]], "cpu": 6.4, "thr": 0.0, "nfs": 1.2, "busy": 15.0}
+            for i in range(120, 0, -1)
+        ]
+        ser_pub2 = [
+            {"t": round(now - i * 300), "mem": 22.0, "lim": 64.0, "anon": 18.0,
+             "gpu": [[4000, 24576, 30, 28]], "cpu": 2.1}
+            for i in range(100, 0, -1)
+        ]
+        ser_alice = [{"t": round(now - 600), "mem": 10.0, "lim": 32.0, "gpu": [[2000, 16384, 20, 15]]}]
+        ser_colab = [{"t": round(now - 300), "mem": 8.0, "lim": 16.0, "gpu": [[1000, 16384, 10, 10]]}]
+        # 7 天跨度 occ：覆盖 6 天前、3 天前、24h 前、正在跑、未来推演、无 t1 条目以及他人项目
+        occ_pub1 = [
+            {"p": "p-boss", "n": "old_6d", "lane": "L1", "t0": now - 6 * 86400, "t1": now - 5.8 * 86400, "g": [0], "st": "done"},
+            {"p": "p-boss", "n": "old_3d", "lane": "L1", "t0": now - 3.2 * 86400, "t1": now - 3.0 * 86400, "g": [0], "st": "failed"},
+            {"p": "p-boss", "n": "recent_24h", "lane": "L1", "t0": now - 26 * 3600, "t1": now - 24 * 3600, "g": [0], "st": "done"},
+            {"p": "p-boss", "n": "running_now", "lane": "L1", "t0": now - 3600, "t1": now + 3600, "g": [0], "st": "run"},
+            {"p": "p-boss", "n": "planned_next", "lane": "L1", "t0": now + 3600, "t1": now + 7200, "g": [0], "st": "plan"},
+            {"p": "p-boss", "n": "open_no_t1", "lane": "L1", "t0": now - 5 * 86400, "t1": None, "g": [0], "st": "done"},
+            {"p": "p-alice", "n": "alice_secret_recent", "lane": "秘密车道", "t0": now - 10 * 3600, "t1": now - 8 * 3600, "g": [1], "st": "done"},
+            {"p": "p-alice", "n": "alice_secret_5d", "lane": "秘密车道", "t0": now - 5 * 86400, "t1": now - 4.9 * 86400, "g": [1], "st": "done"},
+        ] + [
+            {"p": "p-boss", "n": f"bulk_old_{i}", "lane": "L1", "t0": now - (3 + i * 0.04) * 86400,
+             "t1": now - (2.9 + i * 0.04) * 86400, "g": [0], "st": "done"}
+            for i in range(60)
+        ]
+        units_alice = [
+            {"u": f"/data/alice/exp_{i}", "name": f"exp_{i}", "b": (i + 1) * 1024 ** 3, "m": round(now - i * 3600),
+             "cold": i > 10, "d24": 1024 ** 2, "d7": 5 * 1024 ** 2, "s": "done"}
+            for i in range(30)
+        ]
+        units_bob = [
+            {"u": f"/data/bob/run_{i}", "name": f"run_{i}", "b": (i + 2) * 1024 ** 3, "m": round(now - i * 7200),
+             "cold": False, "d24": 0, "d7": 0, "s": "done"}
+            for i in range(30)
+        ]
+        hist = [
+            [round(now - i * 3600), (1200 + i) * 1024 ** 3]
+            for i in range(180)
+        ]
+        return {
+            "generated": now,
+            "lan": {"ok": True},
+            "event_kinds": {"done": "跑完"},
+            "event_cats": [["link", "连接"], ["op", "平台操作"]],
+            "hosts": [
+                {"id": "pub-1", "label": "公共机 1", "worker_up": True, "series": ser_pub1, "status": {"running": [], "waiting": []}},
+                {"id": "pub-2", "label": "公共机 2", "worker_up": True, "series": ser_pub2, "status": {"running": [], "waiting": []}},
+                {"id": "pub-empty", "label": "空曲线机", "worker_up": True, "series": [], "status": {"running": [], "waiting": []}},
+                {"id": "ext-alice", "label": "Alice 私有", "standalone": True, "share": "private", "owner": "alice",
+                 "worker_up": True, "series": ser_alice, "status": {"running": [], "waiting": []}},
+                {"id": "colab-alice", "label": "Alice 云机", "ephemeral": True, "project": "p-alice",
+                 "worker_up": True, "series": ser_colab, "status": {"running": [], "waiting": []}},
+            ],
+            "projects": [{"id": "p-boss", "title": "Boss 项目"}, {"id": "p-alice", "title": "Alice 项目"}],
+            "archived": [],
+            "colors": {"p-boss": "#2f6fdd", "p-alice": "#d97706"},
+            "regs": [],
+            "occ": {
+                "pub-1": occ_pub1,
+                "pub-2": [{"p": "p-boss", "n": "pub2_5d", "lane": "L2", "t0": now - 5 * 86400, "t1": now - 4.8 * 86400, "g": [0], "st": "done"}],
+                "pub-empty": [{"p": "p-boss", "n": "cpu_old_4d", "lane": "CPU", "t0": now - 4 * 86400, "t1": now - 3.8 * 86400, "g": [], "st": "done"}],
+                "ext-alice": [{"p": "p-alice", "n": "ext_job", "lane": "L3", "t0": now - 3600, "t1": now - 1800, "g": [0], "st": "done"}],
+            },
+            "disk": {
+                "root": "/data", "warn_gb": 200, "eta": 14.5, "pending": 0, "scanner": "pub-1",
+                "df": {"total": 2000 * 1024 ** 3, "used": 1200 * 1024 ** 3, "free": 800 * 1024 ** 3},
+                "colors": {"ALICE": "#2f6fdd", "BOB": "#16a34a"},
+                "alerts": [{"key": "burst:ALICE", "msg": "ALICE 涨得快"}],
+                "owners_set": ["ALICE", "BOB"],
+                "owners": [
+                    {"name": "ALICE", "b": 400 * 1024 ** 3, "d24": 2 * 1024 ** 3, "d7": 10 * 1024 ** 3,
+                     "cold": 100 * 1024 ** 3, "n": 30, "m": round(now - 3600), "t0": round(now - 10 * 86400),
+                     "pending": 0, "limit": 600, "over": False, "spark": [380, 390, 400], "units": units_alice},
+                    {"name": "BOB", "b": 500 * 1024 ** 3, "d24": 1 * 1024 ** 3, "d7": 4 * 1024 ** 3,
+                     "cold": 50 * 1024 ** 3, "n": 30, "m": round(now - 7200), "t0": round(now - 20 * 86400),
+                     "pending": 0, "limit": None, "over": False, "spark": [495, 498, 500], "units": units_bob},
+                ],
+                "ours": {
+                    "b": 30 * 1024 ** 3,
+                    "dirs": [
+                        {"u": "/data/boss/p", "name": "p-boss", "b": 10 * 1024 ** 3, "p": "p-boss"},
+                        {"u": "/data/alice/p", "name": "p-alice", "b": 20 * 1024 ** 3, "p": "p-alice"},
+                    ],
+                    "projects": {"p-boss": {"b": 10 * 1024 ** 3}, "p-alice": {"b": 20 * 1024 ** 3}},
+                },
+                "hist": hist,
+            },
+            "notices": [],
+            "wake": [],
+        }
+
+    def test_lite_view_cropping_and_full_offline_compatibility(self):
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["alice"]\n\n'
+                '[[hosts]]\nid = "pub-2"\nssh = "u@203.0.113.11"\nworker_home = "/data/labmon"\n\n'
+                '[[hosts]]\nid = "pub-empty"\nssh = "u@203.0.113.12"\nworker_home = "/data/labmon"\n\n'
+                '[[hosts]]\nid = "ext-alice"\nssh = "u@203.0.113.13"\nworker_home = "/data/labmon"\n'
+                'standalone = true\nshare = "private"\nowner = "alice"\n',
+                encoding="utf-8",
+            )
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="BOSS")
+                fixtures.add_account("alice", "user", "boss", t=1700000000, person="ALICE")
+                PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
+                PJ.put_config("p-alice", 'id = "p-alice"\n', owner="alice")
+                boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k1")
+                alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k2")
+                now = 1700600000.0
+                snap = self._rich_snap(now)
+
+                # 1. 默认 lite=False 完整保留 series、7 天 occ 与 disk 明细（供离线导出与旧单测）
+                full_adm = U.view(boss, snap)
+                self.assertNotIn("occ_days", full_adm)
+                h_pub1_full = next(h for h in full_adm["hosts"] if h["id"] == "pub-1")
+                self.assertEqual(len(h_pub1_full["series"]), 120)
+                self.assertNotIn("series_omitted", h_pub1_full)
+                self.assertIn("old_6d", [x["n"] for x in full_adm["occ"]["pub-1"]])
+                self.assertEqual(len(full_adm["disk"]["hist"]), 180)
+                self.assertEqual(len(full_adm["disk"]["owners"][0]["units"]), 30)
+                self.assertNotIn("detail_omitted", full_adm["disk"])
+
+                # 离线单文件 HTML 渲染同样保持全量数据，不含 HTTP 轻量化标记
+                offline_html = C.render_page("overview.html", full_adm)
+                self.assertNotIn('"series_omitted":true', offline_html)
+                self.assertNotIn('"detail_omitted":true', offline_html)
+                self.assertIn('"old_6d"', offline_html)
+
+                # 2. lite=True（管理员）：剥离 series、48h occ、disk 明细，压缩体积显著（> 70%）
+                lite_adm = U.view(boss, snap, lite=True)
+                self.assertEqual(lite_adm["occ_days"], U.VIEW_LITE_OCC_DAYS)
+                by_id = {h["id"]: h for h in lite_adm["hosts"]}
+                self.assertEqual(set(by_id), {"pub-1", "pub-2", "pub-empty"})
+                self.assertNotIn("series", by_id["pub-1"])
+                self.assertTrue(by_id["pub-1"]["series_omitted"])
+                self.assertNotIn("series_omitted", by_id["pub-empty"], "原本无 series 的主机不应标 series_omitted")
+                self.assertTrue(by_id["pub-empty"].get("occ_cpu_omitted"), "仅有较早纯 CPU 历史的主机应标 occ_cpu_omitted 保留时间线入口")
+                self.assertNotIn("occ_cpu_omitted", by_id["pub-2"], "仅 GPU 历史被裁的主机不标 occ_cpu_omitted")
+                names_pub1 = [x["n"] for x in lite_adm["occ"]["pub-1"]]
+                self.assertIn("recent_24h", names_pub1)
+                self.assertIn("running_now", names_pub1)
+                self.assertIn("planned_next", names_pub1)
+                self.assertIn("open_no_t1", names_pub1)
+                self.assertIn("他人占用", names_pub1, "他人近期占用应保留并脱敏")
+                self.assertNotIn("old_6d", names_pub1)
+                self.assertNotIn("old_3d", names_pub1)
+                self.assertNotIn("alice_secret_recent", names_pub1)
+                self.assertEqual(lite_adm["occ"]["pub-2"], [], "pub-2 仅 5 天前历史应被裁空")
+                dk_adm = lite_adm["disk"]
+                self.assertTrue(dk_adm["detail_omitted"])
+                self.assertNotIn("hist", dk_adm)
+                self.assertEqual(dk_adm["df"]["free"], 800 * 1024 ** 3)
+                self.assertEqual(list(dk_adm["ours"]["projects"]), ["p-boss"])
+                self.assertEqual([o["name"] for o in dk_adm["owners"]], ["ALICE", "BOB"])
+                for o in dk_adm["owners"]:
+                    self.assertNotIn("units", o)
+                    self.assertIn("b", o)
+                    self.assertIn("spark", o)
+
+                sz_full = len(json.dumps(full_adm, ensure_ascii=False, separators=(",", ":")).encode())
+                sz_lite = len(json.dumps(lite_adm, ensure_ascii=False, separators=(",", ":")).encode())
+                ratio = 1.0 - sz_lite / sz_full
+                self.assertGreater(ratio, 0.70, f"lite=True 载荷压缩比应 >70%，实际 {ratio:.1%} ({sz_full} -> {sz_lite})")
+
+                # 3. lite=True（普通用户）：同样裁剪且严守个人可见边界
+                lite_u = U.view(alice, snap, lite=True)
+                self.assertEqual(lite_u["occ_days"], 2)
+                self.assertEqual({h["id"] for h in lite_u["hosts"]}, {"pub-1", "ext-alice", "colab-alice"})
+                self.assertTrue(all("series" not in h for h in lite_u["hosts"]))
+                self.assertEqual([o["name"] for o in lite_u["disk"]["owners"]], ["ALICE"])
+                self.assertNotIn("units", lite_u["disk"]["owners"][0])
+                self.assertTrue(lite_u["disk"]["detail_omitted"])
+                self.assertNotIn("hist", lite_u["disk"])
+
+                # 4. 真实上游构造器集成断言（disk.absorb + disk.update）：确认 view_disk 与 view(lite=False) 严格等价
+                from labmon import disk as DK
+                G = 2 ** 30
+                (Path(td) / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
+                save_json(Path(td) / "overview" / "fleet" / "people.json", {"BOB": {}, "ALICE": {}})
+                u_item = lambda b, t: {"b": b * G, "n": 2, "m": t, "age": [b * G, 0, 0, 0, 0], "t": t, "s": 3}
+                ix = {"root": "/r", "host": "pub-1", "t": now, "listed": now, "split": [],
+                      "units": {"/r/bob/ckpt": u_item(80, now), "/r/alice/run": u_item(20, now), "/r/.": u_item(0, now)}}
+                DK.absorb("10\n" + json.dumps(ix), now)
+                real_hosts = [{"id": "pub-1", "status": {"t": now, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}]
+                real_dk, _ = DK.update(real_hosts, now, {"servers": [], "disk": {}})
+                real_snap = {**snap, "disk": real_dk}
+                self.assertEqual(U.view_disk(boss, real_snap, lite=False), U.view(boss, real_snap, lite=False)["disk"])
+                self.assertEqual(U.view_disk(alice, real_snap, lite=False), U.view(alice, real_snap, lite=False)["disk"])
+                real_lite_adm = U.view(boss, real_snap, lite=True)["disk"]
+                self.assertTrue(real_lite_adm["detail_omitted"])
+                self.assertNotIn("hist", real_lite_adm)
+                self.assertTrue(all("units" not in o for o in real_lite_adm["owners"]))
+                real_lite_u = U.view(alice, real_snap, lite=True)["disk"]
+                self.assertEqual([o["name"] for o in real_lite_u["owners"]], ["ALICE"])
+                self.assertNotIn("units", real_lite_u["owners"][0])
+                self.assertTrue(real_lite_u["detail_omitted"])
+
+    def test_lazy_endpoints_permissions_etag_invalidation_and_collect_lite(self):
+        import gzip
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["alice"]\n\n'
+                '[[hosts]]\nid = "pub-2"\nssh = "u@203.0.113.11"\nworker_home = "/data/labmon"\n\n'
+                '[[hosts]]\nid = "pub-empty"\nssh = "u@203.0.113.12"\nworker_home = "/data/labmon"\n\n'
+                '[[hosts]]\nid = "ext-alice"\nssh = "u@203.0.113.13"\nworker_home = "/data/labmon"\n'
+                'standalone = true\nshare = "private"\nowner = "alice"\n',
+                encoding="utf-8",
+            )
+            env = {
+                "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+            }
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="BOSS")
+                fixtures.add_account("alice", "user", "boss", t=1700000000, person="ALICE")
+                fixtures.add_account("bob", "user", "boss", t=1700000000)
+                fixtures.add_account("carol", "user", "boss", t=1700000000)
+                tok_boss = U.token_add("boss", "t-boss", ["read", "project", "admin"])[0]
+                tok_alice = U.token_add("alice", "t-alice", ["read", "project"])[0]
+                tok_bob = U.token_add("bob", "t-bob", ["read"])[0]
+                tok_carol = U.token_add("carol", "t-carol", ["read"])[0]
+                PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
+                PJ.put_config("p-alice", 'id = "p-alice"\n', owner="alice")
+
+                now = 1700600000.0
+                snap = self._rich_snap(now)
+                snap_path = state_dir() / "snapshot.json"
+                save_json(snap_path, snap)
+
+                srv_lan = S.Server(("127.0.0.1", 0), [])
+                srv_pub = S.Listener(("127.0.0.1", 0), srv_lan, "public")
+                threading.Thread(target=srv_lan.serve_forever, daemon=True).start()
+                threading.Thread(target=srv_pub.serve_forever, daemon=True).start()
+                lan = f"http://127.0.0.1:{srv_lan.server_address[1]}"
+                pub = f"http://127.0.0.1:{srv_pub.server_address[1]}"
+                try:
+                    # 1. 未登录一律 401
+                    for ep in ("/api/host/pub-1/series.json", "/api/overview/occ.json", "/api/disk/detail.json"):
+                        st, _, _ = self._req(lan, ep)
+                        self.assertEqual(st, 401, f"未登录访问 {ep} 应 401")
+
+                    # 2. /overview.json 与 POST /collect（done 与 cached）均走 lite=True
+                    st_ov, _, b_ov = self._req(lan, "/overview.json", tok=tok_boss)
+                    self.assertEqual(st_ov, 200)
+                    ov_d = json.loads(b_ov)
+                    self.assertEqual(ov_d["occ_days"], 2)
+                    self.assertTrue(ov_d["disk"]["detail_omitted"])
+                    self.assertTrue(next(h for h in ov_d["hosts"] if h["id"] == "pub-1")["series_omitted"])
+
+                    hd_js = {"Content-Type": "application/json"}
+                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done"):
+                        st_c1, _, b_c1 = self._req(lan, "/collect", method="POST", tok=tok_boss, headers=hd_js, body=b"{}")
+                        self.assertEqual(st_c1, 200)
+                        c1 = json.loads(b_c1)
+                        self.assertEqual(c1["occ_days"], 2)
+                        self.assertTrue(c1["disk"]["detail_omitted"])
+                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="cached"):
+                        st_c2, _, b_c2 = self._req(lan, "/collect", method="POST", tok=tok_boss, headers=hd_js, body=b"{}")
+                        self.assertEqual(st_c2, 200)
+                        c2 = json.loads(b_c2)
+                        self.assertTrue(c2["cached"])
+                        self.assertEqual(c2["occ_days"], 2)
+                        self.assertTrue(c2["disk"]["detail_omitted"])
+                        self.assertTrue(next(h for h in c2["hosts"] if h["id"] == "pub-1")["series_omitted"])
+
+                    # 3. GET /api/host/<id>/series.json：权限隔离 + 防枚举统一 404 + 公网可读
+                    st, hd_s, b_s = self._req(pub, "/api/host/pub-1/series.json", tok=tok_boss)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(hd_s.get("cache-control"), "private, no-cache")
+                    et_s = hd_s.get("etag")
+                    self.assertTrue(et_s and et_s.startswith('"'))
+                    ds = json.loads(b_s)
+                    self.assertEqual(ds["id"], "pub-1")
+                    self.assertEqual(len(ds["series"]), 120)
+                    self.assertEqual(ds["generated"], now)
+                    # 管理员不可见他人私有主机与临时云主机，且与不存在主机同样返回 404
+                    for hidden in ("ext-alice", "colab-alice", "no-such-host"):
+                        st_h, _, _ = self._req(lan, f"/api/host/{hidden}/series.json", tok=tok_boss)
+                        self.assertEqual(st_h, 404, f"管理员访问 {hidden} 应统一 404")
+                    # 普通用户 alice 可见 pub-1、ext-alice、colab-alice；不可见 pub-2
+                    for vis in ("pub-1", "ext-alice", "colab-alice"):
+                        st_a, _, b_a = self._req(pub, f"/api/host/{vis}/series.json", tok=tok_alice)
+                        self.assertEqual(st_a, 200, f"alice 应可见 {vis}")
+                        self.assertGreaterEqual(len(json.loads(b_a)["series"]), 1)
+                    self.assertEqual(self._req(lan, "/api/host/pub-2/series.json", tok=tok_alice)[0], 404)
+                    # 普通用户 bob 对 pub-1 与 ext-alice 均 404
+                    self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_bob)[0], 404)
+                    self.assertEqual(self._req(lan, "/api/host/ext-alice/series.json", tok=tok_bob)[0], 404)
+
+                    # 4. GET /api/overview/occ.json?days=N：参数钳位、脱敏隔离与公网可读
+                    st_o7, hd_o7, b_o7 = self._req(pub, "/api/overview/occ.json", tok=tok_boss)
+                    self.assertEqual(st_o7, 200)
+                    self.assertEqual(hd_o7.get("cache-control"), "private, no-cache")
+                    et_o7 = hd_o7.get("etag")
+                    do7 = json.loads(b_o7)
+                    self.assertEqual(do7["days"], 7.0)
+                    self.assertEqual(set(do7["occ"]), {"pub-1", "pub-2", "pub-empty"})
+                    self.assertIn("old_6d", [x["n"] for x in do7["occ"]["pub-1"]])
+                    self.assertNotIn("alice_secret_5d", [x["n"] for x in do7["occ"]["pub-1"]])
+                    self.assertIn("他人占用", [x["n"] for x in do7["occ"]["pub-1"]])
+                    # days 钳位：0→1、99→7、NaN/abc/inf→7、3.5→3.5
+                    self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=0", tok=tok_boss)[2])["days"], 1.0)
+                    self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=99", tok=tok_boss)[2])["days"], 7.0)
+                    for bad in ("NaN", "inf", "-inf", "abc"):
+                        self.assertEqual(json.loads(self._req(lan, f"/api/overview/occ.json?days={bad}", tok=tok_boss)[2])["days"], 7.0)
+                    d35 = json.loads(self._req(lan, "/api/overview/occ.json?days=3.5", tok=tok_boss)[2])
+                    self.assertEqual(d35["days"], 3.5)
+                    n35 = [x["n"] for x in d35["occ"]["pub-1"]]
+                    self.assertIn("old_3d", n35)
+                    self.assertNotIn("old_6d", n35)
+                    # alice 只见 pub-1 与 ext-alice，不见 pub-2，且 pub-1 中 boss 项目被脱敏
+                    da_occ = json.loads(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_alice)[2])
+                    self.assertEqual(set(da_occ["occ"]), {"pub-1", "ext-alice"})
+                    self.assertIn("alice_secret_5d", [x["n"] for x in da_occ["occ"]["pub-1"]])
+                    self.assertNotIn("old_6d", [x["n"] for x in da_occ["occ"]["pub-1"]])
+
+                    # 5. GET /api/disk/detail.json：管理员全量 vs 普通用户仅本人 person_storage
+                    st_da, hd_da, b_da = self._req(pub, "/api/disk/detail.json", tok=tok_boss)
+                    self.assertEqual(st_da, 200)
+                    self.assertEqual(hd_da.get("cache-control"), "private, no-cache")
+                    et_da = hd_da.get("etag")
+                    dk_a = json.loads(b_da)["disk"]
+                    self.assertNotIn("detail_omitted", dk_a)
+                    self.assertEqual(len(dk_a["hist"]), 180)
+                    self.assertEqual([o["name"] for o in dk_a["owners"]], ["ALICE", "BOB"])
+                    self.assertEqual(len(dk_a["owners"][0]["units"]), 30)
+                    self.assertEqual(list(dk_a["ours"]["projects"]), ["p-boss"])
+
+                    st_du, _, b_du = self._req(pub, "/api/disk/detail.json", tok=tok_alice)
+                    self.assertEqual(st_du, 200)
+                    dk_u = json.loads(b_du)["disk"]
+                    self.assertNotIn("detail_omitted", dk_u)
+                    self.assertEqual([o["name"] for o in dk_u["owners"]], ["ALICE"])
+                    self.assertEqual(len(dk_u["owners"][0]["units"]), 30)
+                    self.assertEqual(len(dk_u["hist"]), 180)
+                    self.assertNotIn("BOB", b_du.decode("utf-8"))
+                    # bob 按账号名匹配本人 BOB，绝不泄露 ALICE；carol 无对应人员名，owners 为空且不泄露任何人目录明细
+                    st_db, _, b_db = self._req(lan, "/api/disk/detail.json", tok=tok_bob)
+                    self.assertEqual(st_db, 200)
+                    self.assertEqual([o["name"] for o in json.loads(b_db)["disk"]["owners"]], ["BOB"])
+                    self.assertNotIn("ALICE", b_db.decode("utf-8"))
+                    st_dc, _, b_dc = self._req(lan, "/api/disk/detail.json", tok=tok_carol)
+                    self.assertEqual(st_dc, 200)
+                    self.assertEqual(json.loads(b_dc)["disk"]["owners"], [])
+                    self.assertNotIn("ALICE", b_dc.decode("utf-8"))
+                    self.assertNotIn("BOB", b_dc.decode("utf-8"))
+
+                    # 6. 强 ETag / 304 命中 LRU 缓存（绝不重算 view_*）+ gzip 独立 ETag
+                    # （前序测试中多账号令牌首次使用触发了 users.json seen 落盘，此处预热 boss 稳定签名）
+                    et_s = self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss)[1].get("etag")
+                    et_o7 = self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss)[1].get("etag")
+                    et_da = self._req(lan, "/api/disk/detail.json", tok=tok_boss)[1].get("etag")
+                    with mock.patch.object(U, "view_host_series", side_effect=AssertionError("命中缓存不应重算")), \
+                            mock.patch.object(U, "view_occ", side_effect=AssertionError("命中缓存不应重算")), \
+                            mock.patch.object(U, "view_disk", side_effect=AssertionError("命中缓存不应重算")):
+                        self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss,
+                                                   headers={"If-None-Match": et_s})[0], 304)
+                        self.assertEqual(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss,
+                                                   headers={"If-None-Match": et_o7})[0], 304)
+                        self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss,
+                                                   headers={"If-None-Match": et_da})[0], 304)
+                        st_gz, hd_gz, b_gz = self._req(lan, "/api/disk/detail.json", tok=tok_boss,
+                                                       headers={"Accept-Encoding": "gzip"})
+                        self.assertEqual(st_gz, 200)
+                        self.assertEqual(hd_gz.get("content-encoding"), "gzip")
+                        et_gz = hd_gz.get("etag")
+                        self.assertTrue(et_gz and et_gz.endswith('-gzip"'))
+                        self.assertEqual(len(json.loads(gzip.decompress(b_gz))["disk"]["hist"]), 180)
+                        self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss,
+                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": et_gz})[0], 304)
+
+                    # 7. snapshot.json 与 hosts.toml 更新后缓存自动失效，旧 ETag 返回 200 新数据
+                    snap2 = json.loads(json.dumps(snap))
+                    snap2["generated"] = now + 60
+                    snap2["hosts"][0]["series"].append({"t": round(now + 60), "mem": 50.0, "lim": 128.0, "gpu": [[1000, 24576, 10, 10]]})
+                    save_json(snap_path, snap2)
+                    st_s2, hd_s2, b_s2 = self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss,
+                                                   headers={"If-None-Match": et_s})
+                    self.assertEqual(st_s2, 200)
+                    self.assertNotEqual(hd_s2.get("etag"), et_s)
+                    self.assertEqual(len(json.loads(b_s2)["series"]), 121)
+                    # hosts.toml 授予 bob 对 pub-1 的权限后，bob 立即可见 pub-1 的 series 与 occ
+                    hf.write_text(hf.read_text(encoding="utf-8").replace('users = ["alice"]', 'users = ["alice", "bob"]'), encoding="utf-8")
+                    self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_bob)[0], 200)
+                    bob_occ = json.loads(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_bob)[2])
+                    self.assertIn("pub-1", bob_occ["occ"])
+
+                    # 8. 无 snapshot.json 时 3 个按需接口统一回 503
+                    snap_path.unlink()
+                    for ep in ("/api/host/pub-1/series.json", "/api/overview/occ.json", "/api/disk/detail.json"):
+                        self.assertEqual(self._req(lan, ep, tok=tok_boss)[0], 503, f"缺快照时 {ep} 应 503")
+                finally:
+                    srv_pub.shutdown()
+                    srv_pub.server_close()
+                    srv_lan.shutdown()
+                    srv_lan.server_close()

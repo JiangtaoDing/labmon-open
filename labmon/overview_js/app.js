@@ -603,6 +603,8 @@ async function collectNow(fresh = false) {
       throw new Error("HTTP " + r.status);
     } else {
       D = await r.json(); OFFLINE = null; etagClear("overview.json");
+      OCC_FULL.errGen = null; DISK_DET.errGen = null;
+      for (const v of Object.values(HSER)) v.errGen = null;
       syncColabFromSnap();
       syncAvatarFromSnap();
     }

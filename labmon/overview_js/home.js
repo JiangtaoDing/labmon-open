@@ -366,7 +366,7 @@ function tasksCard(hs, jobs, allw, showHost) {
   const head = [`运行 ${jobs.length}`, `等待 ${waits.length}`, `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>`,
     end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
     stuck.length ? `<span style="color:var(--warn)" ${tip(stuck.join("\n"))}>${stuck.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
-  TLH = hs.some(h => h.status?.info?.gpus?.length || (D.occ?.[h.id] || []).some(isCpuOcc)) ? {hs, showHost} : null;
+  TLH = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted)) ? {hs, showHost} : null;
   return `<div class="card"><div class="chd wrap"><b>任务</b><span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
       ${TLH ? `<span id="tlbar"></span>` : ""}</div>
@@ -376,15 +376,88 @@ function tasksCard(hs, jobs, allw, showHost) {
 
 // 任务卡里的占用时间线（common.js 的时间线引擎）：每台主机每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色。已跑的是工作台存的用量记录，往后是 worker 推演（overview.occupancy）。
 // TLH 是 tasksCard 定的这次画哪些主机；render 之后调；TL_POOL 记总览时间线按算力池筛选的当前组（"" 全部、"__other__" 未入池、或 pool_id）
+// HTTP 轻量化视图（D.occ_days = 2，#528）默认秒画近 48h；切到 7 天/全部或左拖超出 42h 时按需 etagFetch 拉取 api/overview/occ.json?days=7 并局部重绘
 const isCpuOcc = x => !x.g || !x.g.length;
 let TLH = null, TL_POOL = "";
+let OCC_FULL = {occ: null, days: 0, gen: null, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null};
+function occNeedDays() {
+  const base = D.occ_days;
+  if (base == null || base >= 7) return base || 7;
+  if (TL.v) {
+    const back = Math.max(0, -TL.v.a / 86400);
+    return back > Math.max(0.5, base - 0.25) ? 7 : base;
+  }
+  const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
+  return mode === "week" || mode === "all" ? 7 : base;
+}
+function occSource() {
+  const base = D.occ_days;
+  if (base == null || base >= 7) return D.occ || {};
+  if (OCC_FULL.occ && OCC_FULL.days > base && (OCC_FULL.gen === D.generated || occNeedDays() > base)) return OCC_FULL.occ;
+  return D.occ || {};
+}
+const occOf = hid => occSource()[hid] || [];
+function loadOverviewOcc(days = 7, {force = false} = {}) {
+  const reqDays = Math.max(1, Math.min(7, Math.ceil(days || 7)));
+  const gen = D.generated;
+  if (!LIVE) return Promise.resolve(false);
+  if (!force && OCC_FULL.prom && OCC_FULL.inflight >= reqDays && OCC_FULL.reqGen === gen) return OCC_FULL.prom;
+  const key = "occ:" + reqDays;
+  if (!OCC_FULL.occ || OCC_FULL.days !== reqDays) etagClear(key);
+  const seq = ++OCC_FULL.req;
+  const hadHint = !OCC_FULL.occ || !!OCC_FULL.err;
+  OCC_FULL.inflight = reqDays;
+  OCC_FULL.reqGen = gen;
+  const p = (async () => {
+    try {
+      const res = await etagFetch(`api/overview/occ.json?days=${reqDays}`, key, {retry: true});
+      if (seq !== OCC_FULL.req) return false;
+      if (res.notModified) {
+        OCC_FULL.gen = gen;
+        OCC_FULL.err = null;
+        OCC_FULL.errGen = null;
+        return hadHint;
+      }
+      OCC_FULL.occ = res.body?.occ || {};
+      OCC_FULL.days = res.body?.days || reqDays;
+      OCC_FULL.gen = gen;
+      OCC_FULL.err = null;
+      OCC_FULL.errGen = null;
+      return true;
+    } catch (e) {
+      if (seq === OCC_FULL.req) {
+        OCC_FULL.err = e.message || String(e);
+        OCC_FULL.errGen = gen;
+      }
+      return false;
+    } finally {
+      if (seq === OCC_FULL.req) { OCC_FULL.inflight = 0; OCC_FULL.prom = null; }
+    }
+  })();
+  OCC_FULL.prom = p;
+  return p;
+}
+function ensureOverviewOcc() {
+  const base = D.occ_days;
+  if (!LIVE || base == null || base >= 7 || !TLH || TL.d || TL.lk) return;
+  const need = occNeedDays();
+  if (need <= base) return;
+  const gen = D.generated;
+  if (OCC_FULL.occ && OCC_FULL.days >= need && OCC_FULL.gen === gen) return;
+  if (OCC_FULL.err && OCC_FULL.errGen === gen) return;
+  if (OCC_FULL.prom && OCC_FULL.inflight >= need && OCC_FULL.reqGen === gen) return;
+  loadOverviewOcc(need).then(changed => {
+    if ((changed || OCC_FULL.err) && !TL.d && TLH) drawTimeline();
+  });
+}
 tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), now: () => D.generated, draw: () => drawTimeline(),
-  all: () => { const hs = TLH?.hs || [], xs = hs.flatMap(h => D.occ?.[h.id] || []);     // 「全部」也包住租期到期，看排队跑不跑得完
+  all: () => { const hs = TLH?.hs || [], xs = hs.flatMap(h => occOf(h.id));     // 「全部」也包住租期到期，看排队跑不跑得完
     return tlSpan(xs.map(x => x.t0), [...xs.map(x => x.t1), ...hs.map(h => h.lease_end).filter(Boolean)]); },
-  near: () => (TLH?.hs || []).flatMap(h => D.occ?.[h.id] || []).map(x => [x.t0, x.t1, x.st === "run" || x.st === "plan"])});
+  near: () => (TLH?.hs || []).flatMap(h => occOf(h.id)).map(x => [x.t0, x.t1, x.st === "run" || x.st === "plan"])});
 function drawTimeline() {
   const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH) return;
   tlBind(box); tlFrame();
+  ensureOverviewOcc();
   const pGroups = TLH.showHost ? groupHostsByPool(TLH.hs) : [];
   const showPoolFilter = TLH.showHost && pGroups.some(g => g.pool) && pGroups.length > 1;
   const grpKey = g => g.pool ? g.id : "__other__";
@@ -392,7 +465,7 @@ function drawTimeline() {
   const visHs = !showPoolFilter || !TL_POOL ? TLH.hs : (pGroups.find(g => grpKey(g) === TL_POOL)?.hosts || TLH.hs);
   const {t0, t1} = tlRange(), rows = [], used = new Set();
   const hostRows = visHs.map(h => {
-    const oc = D.occ?.[h.id] || [], gs = h.status?.info?.gpus || [];
+    const oc = occOf(h.id), gs = h.status?.info?.gpus || [];
     const cpu = oc.filter(isCpuOcc).map(x => ({...x}));     // 纯 CPU 任务（#207）：有才动态追加 CPU 行，无则不画
     return {h, oc, gs, cpu, n: gs.length + (cpu.length ? 1 : 0)};
   });
@@ -431,11 +504,16 @@ function drawTimeline() {
     const idleBtn = canHideIdle && idleCount > 0
       ? (hideIdle ? `<button type="button" class="lnk sm" data-tlidle aria-pressed="true">已隐藏 ${hiddenIdle} 张空闲卡，点此展开</button>`
         : `<button type="button" class="lnk sm" data-tlidle aria-pressed="false">隐藏空闲卡（${idleCount} 张）</button>`) : "";
-    ctl.innerHTML = pflt + idleBtn;
+    const occHint = OCC_FULL.inflight > 0 && !OCC_FULL.occ ? `<span class="sm mut">加载 7 天历史中…</span>`
+      : OCC_FULL.err && !OCC_FULL.occ && occNeedDays() > (D.occ_days || 7) ? `<span class="sm mut">7 天历史取不到</span>` : "";
+    ctl.innerHTML = pflt + idleBtn + occHint;
   }
   const marks = [...new Map(D.projects.flatMap(p => p.markers || []).map(m => [m.label + m.ts, m])).values()];
+  const hasOmittedCpu = visHs.some(h => h.occ_cpu_omitted) && !OCC_FULL.occ && LIVE;
   const more = !rows.length && hiddenIdle
-    ? `<div class="empty">当前时间段共 ${hiddenIdle} 张空闲卡已隐藏，<button type="button" class="lnk" data-tlidle>点此展开</button></div>` : "";
+    ? `<div class="empty">当前时间段共 ${hiddenIdle} 张空闲卡已隐藏，<button type="button" class="lnk" data-tlidle>点此展开</button></div>`
+    : !rows.length && hasOmittedCpu
+    ? `<div class="empty">${OCC_FULL.inflight > 0 ? "正在加载近 7 天历史…" : OCC_FULL.err ? "7 天历史取不到" : "近 48 小时无任务记录，切换「7 天」或「全部」可查看更早历史。"}</div>` : "";
   const firstProj = [...used].find(p => p !== "__other__");
   tlShow(box, rows, {markers: marks, sepGap: grp ? 6 : 5, grpBar: grp, lw: grp ? (box.clientWidth < 600 ? 90 : 124) : 0, more,
     items: () => [...occItems(firstProj ? color(firstProj) : "var(--faint)"),
@@ -725,14 +803,52 @@ function spark(grp, t0, t1, pts, {lo = 0, hi = 100, ref = null, gap = 600} = {})
 }
 const nearest = (rows, t, k = r => r.t) => rows.reduce((b, r) => !b || Math.abs(k(r) - t) < Math.abs(k(b) - t) ? r : b, null);
 
+// 单机 24h 资源曲线按需缓存（#528）：HTTP 轻量化视图下 h.series 省略（series_omitted: true），进入 #/host/<id> 时经 etagFetch 懒加载并随 D.generated 刷新
+let HSER = {};
+function ensureHostSeries(id) {
+  if (!LIVE || !id) return;
+  const c = HSER[id], gen = D.generated;
+  if (c && (c.busy || c.gen === gen || (c.err && c.errGen === gen))) return;
+  setTimeout(() => loadHostSeries(id));
+}
+async function loadHostSeries(id) {
+  const gen = D.generated, cur = HSER[id];
+  if (!LIVE || !id || (cur && (cur.busy || cur.gen === gen || (cur.err && cur.errGen === gen)))) return;
+  const key = "hser:" + id;
+  if (!cur?.rows) etagClear(key);
+  const prevRows = cur?.rows || null, hadErr = !!cur?.err;
+  HSER[id] = {rows: prevRows, gen: cur?.gen ?? null, busy: true, err: null, errGen: null};
+  let changed = false;
+  try {
+    const res = await etagFetch(`api/host/${encodeURIComponent(id)}/series.json`, key, {retry: true});
+    if (res.notModified) {
+      HSER[id] = {rows: prevRows || [], gen, busy: false, err: null, errGen: null};
+      changed = prevRows == null || hadErr;
+    } else {
+      const rows = Array.isArray(res.body?.series) ? res.body.series : [];
+      HSER[id] = {rows, gen, busy: false, err: null, errGen: null};
+      changed = true;
+    }
+  } catch (e) {
+    HSER[id] = {rows: prevRows, gen: cur?.gen ?? null, busy: false, err: e.message || String(e), errGen: gen};
+    changed = prevRows == null;
+  }
+  if (changed && route().kind === "host" && route().id === id) render(false);
+}
+
 function resCard(h) {
   const st = h.status, info = st.info, now = D.generated, t0 = now - RANGE * 3600;
-  const rows = (h.series || []).filter(r => r.t >= t0), grp = "h:" + h.id, gs = info.gpus || [];
+  const lazySer = !Array.isArray(h.series) && !!h.series_omitted && LIVE;
+  if (lazySer) ensureHostSeries(h.id);
+  const hser = HSER[h.id], serRows = Array.isArray(h.series) ? h.series : (hser?.rows || []);
+  const serLoading = lazySer && hser?.rows == null && !hser?.err, serErr = lazySer && hser?.rows == null && !!hser?.err;
+  const rows = serRows.filter(r => r.t >= t0), grp = "h:" + h.id, gs = info.gpus || [];
   SPKG[grp] = {t0, t1: now, at: t => { const r = nearest(rows, t); return r ? `${ts(r.t)}\n内存 ${g1(r.mem)} / ${g1(r.lim)} GiB${r.anon != null ? `（收不回的 ${g1(r.anon)}）` : ""}`
     + (r.gpu || []).map((g, k) => `\nGPU ${gs[k]?.i ?? k} 显存 ${mb2g(g[0])} / ${mb2g(g[1])} GiB · 近 10 分钟利用率 ${pctText(g[3])}`).join("")
     + (r.cpu != null ? `\nCPU ${g1(r.cpu)} 核${r.thr ? `，限流 ${g1(r.thr)}%` : ""}` : "")
     + (r.nfs != null ? `\n共享盘 ${g1(r.nfs)} ms/次` : "") + (r.busy != null ? `\n本地盘忙 ${Math.round(r.busy)}%` : "") : ""; }};
-  const sp = (f, opt) => rows.length > 1 ? spark(grp, t0, now, rows.map(r => [r.t, f(r)]), opt) : `<span>数据还不够</span>`;
+  const sp = (f, opt) => rows.length > 1 ? spark(grp, t0, now, rows.map(r => [r.t, f(r)]), opt)
+    : serLoading ? `<span class="sm mut">曲线加载中…</span>` : serErr ? `<span class="sm mut">曲线取不到</span>` : `<span>数据还不够</span>`;
   const row = (l, bar, v, spk, lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
   const big = (segs, marks = "") => segBar(segs, {cls: "bar big", marks});
   let s = "";
@@ -824,13 +940,18 @@ function resCard(h) {
       `<span class="sm mut">持久保存</span>`,
       `${wd.root}：独立主机本地工作盘（持久保存，不会随续租清空）；低于 ${wd.warn_gb} GiB 预警，低于 ${wd.stop_gb} GiB 暂停放新任务\n目录明细与可回收列表见下方「记录 · 本地工作盘」`);
   } else if (x) {
-    const pts = (D.disk.hist || []).filter(r => r[0] >= now - 7 * 86400).map(r => [r[0], x.dk.total - r[1] / GIB]), dg = "d:" + h.id;
+    const dkLazy = !!D.disk?.detail_omitted && LIVE;
+    if (dkLazy) ensureDiskDetail();
+    const dkFull = diskDetailData();
+    const pts = (dkFull?.hist || []).filter(r => r[0] >= now - 7 * 86400).map(r => [r[0], x.dk.total - r[1] / GIB]), dg = "d:" + h.id;
     SPKG[dg] = {t0: now - 7 * 86400, t1: now, at: t => { const r = nearest(pts, t, r => r[0]); return r ? `${ts(r[0])}：剩 ${g1(r[1])} GiB` : ""; }};
     const lo = Math.min(x.dk.warn_gb || 0, ...pts.map(r => r[1])) * 0.9, hi = Math.max(1, ...pts.map(r => r[1])) * 1.05;
     const eta = x.dk.eta_days;
+    const dkSpk = pts.length > 1 ? spark(dg, now - 7 * 86400, now, pts, {lo, hi, ref: x.dk.warn_gb, gap: 3 * 3600}) + "7 天"
+      : dkLazy && !DISK_DET.d ? (DISK_DET.err ? `<span class="sm mut">7 天曲线取不到</span>` : `<span class="sm mut">7 天曲线加载中…</span>`) : "7 天曲线攒数据中";
     s += row(`<a href="#/fleet/disk">共享盘</a>`, sharedBar(x, false), `<span style="${x.dk.free < x.dk.warn_gb ? "color:var(--bad)" : ""}">剩 ${Math.round(x.dk.free)} / ${Math.round(x.dk.total)} GiB</span>${eta != null ? `<span class="mut" style="${eta < 3 ? "color:var(--bad)" : ""}">约 ${eta} 天满</span>` : ""}`,
-      pts.length > 1 ? spark(dg, now - 7 * 86400, now, pts, {lo, hi, ref: x.dk.warn_gb, gap: 3 * 3600}) + "7 天" : "7 天曲线攒数据中",
-      `${x.dk.path}：组里各服务器挂的同一块盘，总量与剩余由 df 直接读出\n${diskProg(D.disk)}\n红线：剩余低于 ${x.dk.warn_gb} GiB 告警\n点「共享盘」看${LIVE && ME && !ME.admin ? "本人用量" : "各人用了多少"}`);
+      dkSpk,
+      `${x.dk.path}：组里各服务器挂的同一块盘，总量与剩余由 df 直接读出\n${diskProg(dkFull || D.disk)}\n红线：剩余低于 ${x.dk.warn_gb} GiB 告警\n点「共享盘」看${LIVE && ME && !ME.admin ? "本人用量" : "各人用了多少"}`);
   }
   const nf = h.standalone ? null : pr.nfs;
   if (nf) {                                       // 共享盘读写延迟：条的一半是近 14 天基线（竖线），超过基线变红

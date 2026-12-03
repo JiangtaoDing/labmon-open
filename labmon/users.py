@@ -1713,16 +1713,22 @@ def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
 
 
 VIEW_DONE_MAX = 20          # 视图层每台主机最多下发最近 20 条已完成记录（覆盖首页 10 条与主机页 15 条，不改落盘快照，#518）
+VIEW_LITE_OCC_DAYS = 2      # HTTP 轻量化总览视图默认内联近 48 小时占用（完整 7 天经 /api/overview/occ.json 按需拉取，#528）
 
 
-def _clean_host(h: dict, own, *, admin: bool = False) -> dict:
-    """共享/算力池/公共主机快照的唯一投影函数（#442/#479/#518，管理员与普通用户共用）：
+def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False) -> dict:
+    """共享/算力池/公共主机快照的唯一投影函数（#442/#479/#518/#528，管理员与普通用户共用）：
     彻底裁剪快照中的他人项目名、任务名、命令、路径、日志与目录明细，剔除前端零消费的后端内部字段
     （status.offers / status.pool_heads / status.reg_idle / status.dep_miss），裁剪 queues[].dur 至当前在跑本人任务、
     截留最近 VIEW_DONE_MAX 条 done，同时保留匿名资源占位与他项聚合数（other_load）；
+    lite=True（HTTP 视图）剥离单机 24h 曲线 series（原非空时标 series_omitted=True，由 /api/host/<id>/series.json 按需拉取）；
     管理员仅在借用中组内服务器（borrow 为字典）上保留借用抽屉所需的 borrow.away / watchdogs / guest.back。"""
     own_set = set(own or ())
     nh = dict(h)
+    if lite and "series" in nh:
+        raw_ser = nh.pop("series", None)
+        if isinstance(raw_ser, list) and raw_ser:
+            nh["series_omitted"] = True
     st = h.get("status")
     is_admin_borrow = admin and isinstance(h.get("borrow"), dict)
     raw_run = [j for j in (st.get("running") or []) if isinstance(j, dict)] if isinstance(st, dict) else []
@@ -1872,10 +1878,11 @@ def _clean_host(h: dict, own, *, admin: bool = False) -> dict:
     return nh
 
 
-def clean_occ(occ: dict | None, own_projects) -> dict:
-    """时间线占卡/纯 CPU 占用投影的唯一实现（#442，/overview.json 与 /p/<id>/events.json 共用）：
+def clean_occ(occ: dict | None, own_projects, *, since: float | None = None) -> dict:
+    """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
     本人项目条目原样保留；非本人项目条目仅保留时间区间、卡位与状态供时间线画占位，
-    将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名。"""
+    将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名。
+    since 非空时裁剪掉已结束且 t1 < since 的历史条目，始终保留在跑（run）、推演（plan）与无 t1 的条目。"""
     if not isinstance(occ, dict):
         return {}
     own = set(own_projects or ())
@@ -1887,6 +1894,12 @@ def clean_occ(occ: dict | None, own_projects) -> dict:
         for r in rows:
             if not isinstance(r, dict):
                 continue
+            if since is not None:
+                st = r.get("st")
+                t1 = r.get("t1")
+                if st not in ("run", "plan") and t1 is not None:
+                    if not (isinstance(t1, (int, float)) and not isinstance(t1, bool) and t1 >= since):
+                        continue
             if r.get("p") in own:
                 cleaned.append({**r, "after": _clean_after(r["after"], own)} if r.get("after") else r)
             else:
@@ -2062,8 +2075,143 @@ def _clean_admin_wake(wake: list | None, adm_projs: set[str], hidden: set[str]) 
     return out
 
 
-def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
-    """看的人能看到的全局快照（#17、#211、#236、#442、#479）：
+def _occ_since(snap: dict | None, days: float) -> float:
+    """按快照 generated 计算 occ 时间窗起点，保证同一快照与同一 days 产物与 ETag 确定一致（#528）。"""
+    gen = (snap or {}).get("generated")
+    now = float(gen) if isinstance(gen, (int, float)) and not isinstance(gen, bool) and math.isfinite(gen) else time.time()
+    return now - float(days) * 86400.0
+
+
+def _view_scope(who: Ident, snap: dict | None, acc: Access | None = None) -> tuple[set[str], set[str], set[str], Access | None, set[str]]:
+    """计算当前查看者在全局快照中的唯一可见范围（#528，view / view_host_series / view_occ 共用）：
+    返回 (own_projects, vis_hosts, occ_hosts, acc_or_none, hidden_or_empty)。"""
+    if who.role == "admin":
+        adm_projs = admin_projects(who)
+        hidden = _admin_hidden_hosts(who, snap, adm_projs)
+        vis_hosts = {str(h.get("id")) for h in (snap or {}).get("hosts") or []
+                     if isinstance(h, dict) and h.get("id") and str(h.get("id")) not in hidden}
+        return adm_projs, vis_hosts, vis_hosts, None, hidden
+    acc = acc or access(who, snap)
+    vis_hosts = {str(h.get("id")) for h in (snap or {}).get("hosts") or []
+                 if isinstance(h, dict) and h.get("id") and str(h.get("id")) in acc.hosts}
+    return acc.projects, vis_hosts, acc.hosts, acc, set()
+
+
+def _view_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Access | None = None,
+               person: str | None = None, lite: bool = False) -> dict | None:
+    """共享盘视图投影的唯一内部实现（#528，view 与 view_disk 共用）：
+    管理员保留完整共享盘（ours 按 own_projs 过滤）；普通用户经 disk.person_storage 仅留本人部分与可见 scanner/ours；
+    lite=True 且存在 hist 或 owners[].units 时剥离重型明细并标 detail_omitted=True。"""
+    if not snap:
+        return None
+    dk = snap.get("disk")
+    if who.role == "admin":
+        if not isinstance(dk, dict):
+            return dk
+        if isinstance(dk.get("ours"), dict):
+            ours = dk["ours"]
+            d = {
+                **dk,
+                "ours": {
+                    **ours,
+                    "dirs": [x for x in ours.get("dirs") or [] if isinstance(x, dict) and x.get("p") in own_projs],
+                    "projects": {k: v for k, v in (ours.get("projects") or {}).items() if k in own_projs},
+                },
+            }
+        else:
+            d = dict(dk)
+    else:
+        acc = acc or access(who, snap)
+        d = DK.person_storage(person, snap)
+        if isinstance(d, dict) and isinstance(dk, dict):
+            if dk.get("scanner") in acc.hosts:
+                d["scanner"] = dk["scanner"]
+            if isinstance(dk.get("ours"), dict):
+                d["ours"] = {
+                    "dirs": [x for x in dk["ours"].get("dirs") or [] if x.get("p") in acc.projects],
+                    "projects": {k: v for k, v in (dk["ours"].get("projects") or {}).items() if k in acc.projects},
+                }
+    if lite and isinstance(d, dict):
+        has_hist = "hist" in d
+        has_units = isinstance(d.get("owners"), list) and any(isinstance(o, dict) and "units" in o for o in d["owners"])
+        if has_hist or has_units:
+            d = dict(d)
+            d.pop("hist", None)
+            if has_units:
+                d["owners"] = [
+                    {k: v for k, v in o.items() if k != "units"} if isinstance(o, dict) else o
+                    for o in d["owners"]
+                ]
+            d["detail_omitted"] = True
+    return d
+
+
+def view_disk(who: Ident, snap: dict | None, acc: Access | None = None, *, lite: bool = False) -> dict | None:
+    """共享盘视图的唯一公开投影（GET /api/disk/detail.json 与 users.view 共用，#528）。"""
+    if not snap:
+        return None
+    if who.role == "admin":
+        return _view_disk(who, snap, admin_projects(who), lite=lite)
+    acc = acc or access(who, snap)
+    person, _ = person_of(who.name)
+    return _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite)
+
+
+def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None = None) -> dict | None:
+    """单机 24h 资源曲线按需投影（GET /api/host/<id>/series.json，#528）：
+    与 users.view() 共享 _view_scope 可见主机判定，不可见或不存在统一返回 None（路由层回 404 防枚举）。"""
+    if not snap or not hid:
+        return None
+    _, vis_hosts, _, _, _ = _view_scope(who, snap, acc)
+    shid = str(hid)
+    if shid not in vis_hosts:
+        return None
+    h = next((x for x in snap.get("hosts") or [] if isinstance(x, dict) and str(x.get("id")) == shid), None)
+    if h is None:
+        return None
+    ser = h.get("series")
+    return {"id": shid, "series": list(ser) if isinstance(ser, list) else [], "generated": snap.get("generated")}
+
+
+def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None = None) -> dict:
+    """总览时间线占用按需投影（GET /api/overview/occ.json?days=N，#528）：
+    days 钳位 [1, 7]，复用 _view_scope 与 clean_occ 同口径脱敏。"""
+    try:
+        d = float(days)
+        if not math.isfinite(d):
+            d = 7.0
+    except (TypeError, ValueError):
+        d = 7.0
+    d = max(1.0, min(7.0, d))
+    days_out: int | float = int(d) if d == int(d) else round(d, 3)
+    if not snap:
+        return {"occ": {}, "days": days_out, "generated": None}
+    own_projs, _, occ_hosts, _, _ = _view_scope(who, snap, acc)
+    raw_occ = snap.get("occ")
+    cleaned = clean_occ({k: v for k, v in raw_occ.items() if str(k) in occ_hosts}, own_projs,
+                        since=_occ_since(snap, d)) if isinstance(raw_occ, dict) else {}
+    return {"occ": cleaned, "days": days_out, "generated": snap.get("generated")}
+
+
+def _mark_omitted_cpu_occ(hosts: list[dict], raw_occ: dict, lite_occ: dict) -> None:
+    """lite 裁剪 occ 为 48h 后，若某可见主机在 7 天原始 occ 中存在纯 CPU 历史且裁剪后无纯 CPU 条目，
+    标记 occ_cpu_omitted=True，防止纯 CPU 主机隐藏时间线入口导致无法触发 7 天按需加载（#528）。"""
+    for h in hosts:
+        hid = str(h.get("id") or "")
+        if not hid:
+            continue
+        if any(isinstance(x, dict) and not x.get("g") for x in (lite_occ.get(hid) or [])):
+            continue
+        if any(isinstance(x, dict) and not x.get("g") for x in (raw_occ.get(hid) or [])):
+            h["occ_cpu_omitted"] = True
+
+
+def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = False) -> dict:
+    """看的人能看到的全局快照（#17、#211、#236、#442、#479、#528）：
+    - lite=False（缺省）：返回完整权限投影（兼容既有单测、file:// 离线导出与 CLI）；
+    - lite=True（HTTP /、/overview.json、POST /collect）：剥离 hosts[].series（非空时标 series_omitted=True）、
+      将 occ 裁剪为近 48 小时（VIEW_LITE_OCC_DAYS=2，附 occ_days=2）、剥离 disk.owners[].units 与 disk.hist
+      （标 detail_omitted=True），由 3 个带签名 LRU 与强 ETag/304 的只读按需接口补全。
     - 管理员保留运维管理字段（fleet、disk（仅 ours 按本人/无主项目裁剪）、pool（保留全池架构/成员/权重/主机水位与聚合待放/nofit 计数，待放明细仅本人/无主项目）、
       hostcheck、server、event_cats、event_kinds、lan、generated、avatars、my_colab），
       日常工作台数据严格按 admin_projects(who) 与可见主机（排除他人个人私有主机与非管理员项目 ephemeral 主机）投影脱敏：
@@ -2077,10 +2225,9 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     from . import pool as PO
     my_colab = EP.colab_view(who.name)
     av_map = avatars_map(who)
+    occ_since = _occ_since(snap, VIEW_LITE_OCC_DAYS) if lite else None
     if who.role == "admin":
-        adm_projs = admin_projects(who)
-        hidden = _admin_hidden_hosts(who, snap, adm_projs)
-        vis_hosts = {str(h.get("id")) for h in snap.get("hosts") or [] if isinstance(h, dict) and h.get("id") and str(h.get("id")) not in hidden}
+        adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
         pool_view = PO.summary(snap.get("pool"), who, own_projects=adm_projs)
 
         out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
@@ -2088,7 +2235,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
             out["avatars"] = av_map
         if my_colab is not None:
             out["my_colab"] = my_colab
-        out["hosts"] = [_clean_host(h, adm_projs, admin=True) for h in snap.get("hosts") or []
+        out["hosts"] = [_clean_host(h, adm_projs, admin=True, lite=lite) for h in snap.get("hosts") or []
                         if isinstance(h, dict) and str(h.get("id")) not in hidden]
         if isinstance(snap.get("projects"), list):
             out["projects"] = [_clean_proj_compute(p, hidden=hidden) for p in snap["projects"]
@@ -2106,22 +2253,16 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
                 if isinstance(x, dict) and str(x.get("host")) not in hidden
             ]
         if isinstance(snap.get("occ"), dict):
-            out["occ"] = clean_occ({k: v for k, v in snap["occ"].items() if str(k) in vis_hosts}, adm_projs)
+            out["occ"] = clean_occ({k: v for k, v in snap["occ"].items() if str(k) in vis_hosts}, adm_projs, since=occ_since)
+            if lite:
+                out["occ_days"] = VIEW_LITE_OCC_DAYS
+                _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
         if "sched" in snap:
             out["sched"] = _clean_sched(snap.get("sched"), adm_projs)
         if "pool" in snap:
             out["pool"] = pool_view
-        dk = snap.get("disk")
-        if isinstance(dk, dict) and isinstance(dk.get("ours"), dict):
-            ours = dk["ours"]
-            out["disk"] = {
-                **dk,
-                "ours": {
-                    **ours,
-                    "dirs": [x for x in ours.get("dirs") or [] if isinstance(x, dict) and x.get("p") in adm_projs],
-                    "projects": {k: v for k, v in (ours.get("projects") or {}).items() if k in adm_projs},
-                },
-            }
+        if "disk" in snap:
+            out["disk"] = _view_disk(who, snap, adm_projs, lite=lite)
         hidden_msgs = {m for hid, ms in (snap.get("host_notices") or {}).items()
                        if str(hid) in hidden for m in (ms or [])}
         # 过滤可见公共/算力池主机上属于他人项目的缺文件任务告警，避免在 notices/notice_groups 泄露他人任务名与路径（#479）
@@ -2142,7 +2283,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
         if isinstance(snap.get("wake"), list):
             out["wake"] = _clean_admin_wake(snap["wake"], adm_projs, hidden)
         return out
-    acc = acc or access(who, snap)
+    _, _, _, acc, _ = _view_scope(who, snap, acc)
+    assert acc is not None
     person, _ = person_of(who.name)
     try:
         u_pools = PO.user_pools(who)
@@ -2155,7 +2297,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
-    out["hosts"] = [_clean_host(h, acc.projects) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
+    out["hosts"] = [_clean_host(h, acc.projects, lite=lite) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["rebalance"] = {k: v for k, v in (snap.get("rebalance") or {}).items() if k in acc.projects}
@@ -2163,19 +2305,18 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
     out["regs"] = [{**x, "queues": None if x.get("queues") is None else [q for q in x["queues"] if q.get("project") in acc.projects]}
                    for x in snap.get("regs") or [] if x.get("host") in acc.hosts or any(q.get("project") in acc.projects for q in x.get("queues") or [])]
     occ = snap.get("occ")
-    out["occ"] = clean_occ({k: v for k, v in occ.items() if k in acc.hosts}, acc.projects) if isinstance(occ, dict) else {}
+    if isinstance(occ, dict):
+        out["occ"] = clean_occ({k: v for k, v in occ.items() if str(k) in acc.hosts}, acc.projects, since=occ_since)
+        if lite:
+            out["occ_days"] = VIEW_LITE_OCC_DAYS
+            _mark_omitted_cpu_occ(out["hosts"], occ, out["occ"])
+    else:
+        out["occ"] = {}
     sv = snap.get("server")
     out["server"] = {"role": sv.get("role"), "say": STANDBY_SAY if sv.get("role") == "standby" else ""} if isinstance(sv, dict) else None
     if isinstance(snap.get("sched"), dict):
         out["sched"] = _clean_sched(snap.get("sched"), acc.projects)
-    dk = snap.get("disk")
-    out["disk"] = DK.person_storage(person, snap)
-    if isinstance(out["disk"], dict) and isinstance(dk, dict):
-        if dk.get("scanner") in acc.hosts:
-            out["disk"]["scanner"] = dk["scanner"]
-        if isinstance(dk.get("ours"), dict):
-            out["disk"]["ours"] = {"dirs": [x for x in dk["ours"].get("dirs") or [] if x.get("p") in acc.projects],
-                                   "projects": {k: v for k, v in (dk["ours"].get("projects") or {}).items() if k in acc.projects}}
+    out["disk"] = _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite)
     out["fleet"] = _self_fleet(snap.get("fleet"), person, snap, acc)
     out["pool"] = pool_view
     if av_map:

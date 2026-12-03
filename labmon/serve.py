@@ -161,6 +161,9 @@ _EVENTS_CACHE_MAX = 32
 _HTML_CACHE_MAX = 64
 _RECORDS_CACHE_MAX = 64
 _EVENTS_RESP_CACHE_MAX = 64
+_HOST_SERIES_CACHE_MAX = 128
+_OVERVIEW_OCC_CACHE_MAX = 64
+_DISK_DETAIL_CACHE_MAX = 64
 # key -> (raw_bytes, gz_bytes_or_none, etag_raw, etag_gz_or_none)
 _OVERVIEW_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
 # path -> (file_sig, packed, snap_title, hosts_tuple)
@@ -173,6 +176,10 @@ _HTML_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = O
 _RECORDS_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
 # key -> (raw_json, gz_json_or_none, etag_raw, etag_gz_or_none)（#524）
 _EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
+# 按需总览重字段只读响应缓存（#528）：单机 24h 曲线、总览 7 天 occ、共享盘明细与趋势
+_HOST_SERIES_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
+_OVERVIEW_OCC_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
+_DISK_DETAIL_CACHE: OrderedDict[tuple, tuple[bytes, bytes | None, str, str | None]] = OrderedDict()
 
 
 def _lru_get(cache: OrderedDict, key):
@@ -220,16 +227,17 @@ def _overview_cache_key(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple:
     )
 
 
-def _vis_cache_key(who: U.Ident) -> tuple:
-    """构造用户可见性签名（供 /records.json 与 /p/<id>/events.json 共用）：覆盖影响 users.visible/access/admin_projects 的全部文件与路径（#524）。"""
+def _vis_cache_key(who: U.Ident, snap_sig: tuple[int, int, int] | None = None) -> tuple:
+    """构造用户可见性签名（供 /records.json、/p/<id>/events.json 与总览按需只读接口共用）：覆盖影响 users.visible/access/admin_projects 的全部文件与路径（#524/#528）。"""
     sd = state_dir()
     hf = hosts_file()
+    ss = file_sig(sd / "snapshot.json") if snap_sig is None else snap_sig
     return (
         str(sd),
         str(hf),
         who.name,
         who.role,
-        file_sig(sd / "snapshot.json"),
+        ss,
         file_sig(hf),
         file_sig(U.path()),
         file_sig(PJ._file()),
@@ -238,7 +246,7 @@ def _vis_cache_key(who: U.Ident) -> tuple:
 
 
 def _overview_packed(who: U.Ident) -> tuple[bytes, bytes | None, str, str | None] | None:
-    """获取 /overview.json 预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524）。"""
+    """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528）。"""
     f = state_dir() / "snapshot.json"
     snap_sig = file_sig(f)
     if snap_sig is None:
@@ -246,7 +254,7 @@ def _overview_packed(who: U.Ident) -> tuple[bytes, bytes | None, str, str | None
     ckey = _overview_cache_key(who, snap_sig)
     packed = _lru_get(_OVERVIEW_CACHE, ckey)
     if packed is None:
-        raw = json.dumps(U.view(who, live_snapshot()), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(U.view(who, live_snapshot(), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         packed = _pack_response(raw)
         if file_sig(f) == snap_sig:
             _lru_put(_OVERVIEW_CACHE, ckey, packed, _OVERVIEW_CACHE_MAX)
@@ -1831,6 +1839,61 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, got, cache="private, no-cache", etag=True)
         if path == "/api/disk":
             return self._json(200, A.my_disk(who, snapshot()))
+        if path == "/api/disk/detail.json":
+            f = state_dir() / "snapshot.json"
+            snap_sig = file_sig(f)
+            if snap_sig is None:
+                return self._send(503, "{}", "application/json")
+            ckey = _vis_cache_key(who, snap_sig)
+            packed = _lru_get(_DISK_DETAIL_CACHE, ckey)
+            if packed is None:
+                snap = snapshot()
+                data = {"disk": U.view_disk(who, snap, lite=False), "generated": (snap or {}).get("generated")}
+                raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                packed = _pack_response(raw)
+                if file_sig(f) == snap_sig:
+                    _lru_put(_DISK_DETAIL_CACHE, ckey, packed, _DISK_DETAIL_CACHE_MAX)
+            return self._send_packed(packed, "application/json", cache="private, no-cache")
+        if path == "/api/overview/occ.json":
+            f = state_dir() / "snapshot.json"
+            snap_sig = file_sig(f)
+            if snap_sig is None:
+                return self._send(503, "{}", "application/json")
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            days: float = 7.0
+            if "days" in q:
+                try:
+                    d = float(q["days"])
+                    if math.isfinite(d):
+                        days = max(1.0, min(7.0, d))
+                except (ValueError, TypeError):
+                    pass
+            ckey = (_vis_cache_key(who, snap_sig), round(days, 3))
+            packed = _lru_get(_OVERVIEW_OCC_CACHE, ckey)
+            if packed is None:
+                raw = json.dumps(U.view_occ(who, snapshot(), days=days), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                packed = _pack_response(raw)
+                if file_sig(f) == snap_sig:
+                    _lru_put(_OVERVIEW_OCC_CACHE, ckey, packed, _OVERVIEW_OCC_CACHE_MAX)
+            return self._send_packed(packed, "application/json", cache="private, no-cache")
+        hm = HOST_SERIES_PATH.fullmatch(path)
+        if hm:
+            f = state_dir() / "snapshot.json"
+            snap_sig = file_sig(f)
+            if snap_sig is None:
+                return self._send(503, "{}", "application/json")
+            hid = unquote(hm[1])
+            ckey = (_vis_cache_key(who, snap_sig), hid)
+            packed = _lru_get(_HOST_SERIES_CACHE, ckey)
+            if packed is None:
+                data = U.view_host_series(who, snapshot(), hid)
+                if data is None:
+                    return self._json(404, {"error": "没有这台主机或无权查看"})
+                raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                packed = _pack_response(raw)
+                if file_sig(f) == snap_sig:
+                    _lru_put(_HOST_SERIES_CACHE, ckey, packed, _HOST_SERIES_CACHE_MAX)
+            return self._send_packed(packed, "application/json", cache="private, no-cache")
         if path == "/api/queue/ls":
             qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             try:
@@ -2079,7 +2142,7 @@ class Handler(BaseHTTPRequestHandler):
                 snap = live_snapshot() or None
                 if snap is None:
                     return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
-                return self._json(200, {**U.view(who, snap), "cached": True})
+                return self._json(200, {**U.view(who, snap, lite=True), "cached": True})
             packed = _overview_packed(who)
             if packed is None:
                 return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
@@ -3313,6 +3376,7 @@ EXT_HOST_PATH = re.compile(r"/api/hosts/external/([^/]+)")                      
 EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      # 外部主机测试/密钥/Agent令牌（#114、#402）：POST
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
 AVATAR_PATH = re.compile(r"/api/avatar/([^/]+)")                                # 自定义头像读取（#458）：GET，必须已登录
+HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                # 单机 24h 资源曲线按需只读接口（#528）：GET，复用 users._view_scope 权限隔离
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
 CLI_READS = re.compile(r"/api/(hosts|disk|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
@@ -3386,6 +3450,9 @@ ROUTES = [
     _R("GET", r"/api/hosts", "read"),                                  # 普通用户只列他能用的（Handler.do_GET）
     _R("POST", r"/api/fleet/manage", "project", own="fleet_manage"),   # 组员服务器一键切换接入调度 / 仅监控（#224）
     _R("GET", r"/api/disk", "read"),                                   # 本人共享盘用量汇总与总盘余量（#211，api.my_disk）
+    _R("GET", r"/api/disk/detail\.json", "read"),                      # 共享盘目录明细与 30 天趋势按需只读接口（#528，复走 users.view_disk）
+    _R("GET", r"/api/overview/occ\.json", "read"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）
+    _R("GET", HOST_SERIES_PATH.pattern, "read"),                       # 单机 24h 资源曲线按需只读接口（#528，复走 users.view_host_series）
     _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="path"),
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new"),     # 推项目配置（#161）：第一次推的人是主人（#167）

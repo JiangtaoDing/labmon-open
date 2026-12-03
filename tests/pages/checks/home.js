@@ -748,4 +748,199 @@ module.exports = function register(ctx) {
     })()`);
     ok(serSched === 1, `首次打开 srvDrawer 应仅安排 1 次 loadSer，实际 ${serSched} 次`);
   });
+
+  /* ---------- #528 总览轻量化与 hosts[].series / 7 天 occ / disk 明细按需 ETag 懒加载 ---------- */
+  ta("overview", "#528 HTTP 轻量化视图按需 etagFetch 补绘、15s 刷新不闪回，离线模式全量零请求", async () => {
+    const mkLite = srcSnap => {
+      const s = clone(srcSnap);
+      for (const h of s.hosts || []) {
+        if (Array.isArray(h.series) && h.series.length) { delete h.series; h.series_omitted = true; }
+      }
+      const cut = s.generated - 48 * H;
+      const occ = {};
+      for (const [hid, xs] of Object.entries(s.occ || {})) {
+        occ[hid] = (xs || []).filter(x => x.st === "run" || x.st === "plan" || x.t1 == null || x.t1 >= cut);
+      }
+      s.occ = occ;
+      s.occ_days = 2;
+      if (s.disk) {
+        let om = false;
+        if ("hist" in s.disk) { delete s.disk.hist; om = true; }
+        if (Array.isArray(s.disk.owners)) {
+          s.disk.owners = s.disk.owners.map(o => {
+            if (!("units" in o)) return o;
+            om = true;
+            const c = {...o}; delete c.units; return c;
+          });
+        }
+        if (om) s.disk.detail_omitted = true;
+      }
+      return s;
+    };
+
+    const fullOcc = clone(OV.occ || {});
+    (fullOcc["srv-a"] ||= []).push({
+      p: "proj-a", n: "occ_old_5d", lane: "车道 1",
+      t0: NOW - 5 * 86400, t1: NOW - 4.7 * 86400, g: [0], st: "done",
+    });
+    const fullDisk = clone(OV.disk);
+    const fullSerA = clone(OV.hosts.find(h => h.id === "srv-a").series);
+    const LITE = mkLite(OV);
+
+    const calls = [];
+    const tags = {"api/overview/occ.json?days=7": '"occ-v1"', "api/host/srv-a/series.json": '"ser-v1"', "api/disk/detail.json": '"dk-v1"'};
+    const mkFetch = (tagMap, onCall) => (url, opts) => {
+      const inm = opts?.headers?.["If-None-Match"] || null;
+      onCall.push([url, inm]);
+      const tag = tagMap[url];
+      if (tag && inm === tag) {
+        return Promise.resolve({ok: false, status: 304, headers: {get: k => k.toLowerCase() === "etag" ? tag : null}, json: async () => { throw new Error("304"); }});
+      }
+      if (url === "api/overview/occ.json?days=7") {
+        return Promise.resolve({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? tag : null},
+          json: async () => ({occ: fullOcc, days: 7, generated: LITE.generated})});
+      }
+      if (url === "api/host/srv-a/series.json") {
+        return Promise.resolve({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? tag : null},
+          json: async () => ({id: "srv-a", series: fullSerA, generated: LITE.generated})});
+      }
+      if (url === "api/disk/detail.json") {
+        return Promise.resolve({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? tag : null},
+          json: async () => ({disk: fullDisk, generated: LITE.generated})});
+      }
+      if (url === "api/users") {
+        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({users: [], people: [], hosts: []})});
+      }
+      if (url.startsWith("fleet/person/")) {
+        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({days: [], servers: [], tot: {}})});
+      }
+      return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({})});
+    };
+
+    // 1. 首屏 #/ 默认 near：零按需接口调用、无 NaN/undefined
+    const timers = [];
+    const C = mkCtx(ovSrc, LITE, {hash: "#/", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch(tags, calls)});
+    C.setTimeout = fn => { timers.push(fn); return timers.length; };
+    const flushTimers = async () => { while (timers.length) timers.shift()(); await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); };
+    const homeHtml = page(C, "#/");
+    await flushTimers();
+    clean(homeHtml, "#528 轻量化首页");
+    const lazyCalls = () => calls.filter(([u]) => u.startsWith("api/host/") || u.startsWith("api/overview/occ.json") || u.startsWith("api/disk/detail.json"));
+    ok(lazyCalls().length === 0, "默认近景首页不应触发任何按需接口：" + JSON.stringify(lazyCalls()));
+
+    // 2. 切到 7 天时间线：触发 1 次 api/overview/occ.json?days=7（合并在途），到达后局部补绘 5 天前历史条
+    run(C, 'TL.cfg.set("tl", "week"); TL.v = null; drawTimeline(); drawTimeline();');
+    await flushTimers();
+    const occCalls1 = calls.filter(([u]) => u === "api/overview/occ.json?days=7");
+    ok(occCalls1.length === 1, "连续两次 drawTimeline 应合并为 1 次 occ 懒加载，实际 " + occCalls1.length);
+    has(el(C, "tlbox").innerHTML, "occ_old_5d", "7 天时间线应补绘 5 天前任务条");
+
+    // 3. 模拟 15s 轮询推进 D.generated（D.occ 仍是 2 天裁剪版）：渲染瞬间绝不闪回 2 天，后台带 ETag 刷新命中 304 后停止重试
+    const LITE2 = clone(LITE); LITE2.generated = NOW + 15;
+    C._LITE2 = LITE2;
+    run(C, "D = _LITE2; render(false)");
+    has(el(C, "tlbox").innerHTML, "occ_old_5d", "15s 轮询新 2 天快照期间，7 天时间线绝不能闪回 2 天");
+    await flushTimers();
+    const occCalls2 = calls.filter(([u]) => u === "api/overview/occ.json?days=7");
+    ok(occCalls2.length === 2 && occCalls2[1][1] === '"occ-v1"', "新 generated 应携 ETag 校验 7 天 occ：" + JSON.stringify(occCalls2));
+    ok(run(C, "OCC_FULL.gen === D.generated"), "304 后 OCC_FULL.gen 应推进至最新 D.generated");
+    run(C, "drawTimeline()");
+    await flushTimers();
+    ok(calls.filter(([u]) => u === "api/overview/occ.json?days=7").length === 2, "已同步的 generated 不应重复请求 occ");
+
+    // 4. 单机页 #/host/srv-a：首帧显示加载占位，拉取 series + disk detail 后补绘曲线，切 6h/24h 不重发
+    const hostFirst = page(C, "#/host/srv-a");
+    clean(hostFirst, "#528 单机页加载中占位");
+    has(hostFirst, "曲线加载中…", "series 到达前单机页应展示曲线加载占位");
+    has(hostFirst, "7 天曲线加载中…", "disk.hist 到达前应展示 7 天共享盘曲线加载占位");
+    await flushTimers();
+    const hostReady = el(C, "view").innerHTML;
+    clean(hostReady, "#528 单机页补绘完成");
+    has(hostReady, 'class="spark"', "series 到达后应补绘单机小曲线");
+    ok(!hostReady.includes("曲线加载中…"), "series 到达后加载占位应消失");
+    const serCount1 = calls.filter(([u]) => u === "api/host/srv-a/series.json").length;
+    ok(serCount1 === 1, "单机页应只拉 1 次 series.json，实际 " + serCount1);
+    run(C, "RANGE = 6; render(false)");
+    await flushTimers();
+    ok(calls.filter(([u]) => u === "api/host/srv-a/series.json").length === 1, "切换 6 小时窗口应复用缓存不重发");
+
+    // 5. 共享盘页 #/fleet/disk 与人员抽屉：首帧汇总表无 NaN、人员抽屉显加载占位，到达后自动补绘 units 目录表
+    const dkCalls = [], dkTimers = [];
+    const DK = mkCtx(ovSrc, LITE, {hash: "#/fleet/disk", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch(tags, dkCalls)});
+    DK.setTimeout = fn => { dkTimers.push(fn); return dkTimers.length; };
+    const flushDk = async () => { while (dkTimers.length) dkTimers.shift()(); await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); };
+    const dkFirst = page(DK, "#/fleet/disk");
+    clean(dkFirst, "#528 共享盘页首帧");
+    const firstOwner = fullDisk.owners.find(o => o.units?.length)?.name;
+    ok(!!firstOwner, "测试快照应含带 units 的 owner");
+    const pDrwBefore = drw(DK, "#/fleet/people/" + encodeURIComponent(firstOwner));
+    clean(pDrwBefore, "#528 人员抽屉加载占位");
+    has(pDrwBefore, "目录明细加载中…", "units 到达前人员抽屉应显示目录明细加载占位");
+    await flushDk();
+    ok(dkCalls.filter(([u]) => u === "api/disk/detail.json").length === 1, "共享盘页与人员抽屉应合并拉取 1 次 api/disk/detail.json");
+    const pDrwAfter = el(DK, "drwp").innerHTML;
+    clean(pDrwAfter, "#528 人员抽屉目录明细补绘完成");
+    ok(!pDrwAfter.includes("目录明细加载中…"), "目录明细到达后占位应消失");
+    const firstUnit = fullDisk.owners.find(o => o.name === firstOwner).units[0];
+    const firstUnitLabel = firstUnit.name || firstUnit.u.split("/").filter(Boolean).pop();
+    has(pDrwAfter, firstUnitLabel, "人员抽屉应展示按需加载后的目录名");
+
+    // 6. 离线 file:// 模式（完整内联快照）：全路由零 fetch 直接用内联数据渲染
+    const offCalls = [];
+    const OFF = mkCtx(ovSrc, {...OV, occ: fullOcc}, {hash: "#/", filename: "overview.js", protocol: "file:", me: ADMIN_ME, fetch: mkFetch(tags, offCalls)});
+    OFF.setTimeout = fn => { fn(); return 0; };
+    page(OFF, "#/");
+    run(OFF, 'TL.cfg.set("tl", "week"); TL.v = null; drawTimeline();');
+    has(el(OFF, "tlbox").innerHTML, "occ_old_5d", "离线模式应直接用内联 7 天 occ 绘制");
+    const offHost = page(OFF, "#/host/srv-a");
+    has(offHost, 'class="spark"', "离线模式应直接用内联 series 绘制单机曲线");
+    const offDisk = page(OFF, "#/fleet/disk");
+    clean(offDisk, "#528 离线共享盘页");
+    ok(offCalls.length === 0, "离线 file:// 模式绝不应发出任何按需 HTTP 请求：" + JSON.stringify(offCalls));
+
+    // 7. Codex P2 回归：纯 CPU 主机仅有 2~7 天前历史且近 48h 空闲时，保留时间线加载入口并可切 7 天或按预设自动拉取
+    const CPU_LITE = clone(LITE);
+    const cpuH = clone(CPU_LITE.hosts.find(h => h.id === "srv-a"));
+    cpuH.id = "cpu-only"; cpuH.label = "纯 CPU 主机";
+    cpuH.status.info.gpus = [];
+    cpuH.status.running = []; cpuH.status.waiting = [];
+    cpuH.occ_cpu_omitted = true;
+    CPU_LITE.hosts = [cpuH];
+    CPU_LITE.occ = {"cpu-only": []};
+    const cpuFullOcc = {"cpu-only": [
+      {p: "proj-a", n: "cpu_old_4d", lane: "CPU 车道", t0: NOW - 4 * 86400, t1: NOW - 3.8 * 86400, g: [], st: "done"},
+    ]};
+    const cpuCalls = [], cpuTimers = [];
+    const cpuFetch = (url, opts) => {
+      cpuCalls.push([url, opts?.headers?.["If-None-Match"] || null]);
+      if (url === "api/overview/occ.json?days=7") {
+        return Promise.resolve({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? '"cpu-occ"' : null},
+          json: async () => ({occ: cpuFullOcc, days: 7, generated: CPU_LITE.generated})});
+      }
+      return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({})});
+    };
+    const CC = mkCtx(ovSrc, CPU_LITE, {hash: "#/host/cpu-only", filename: "overview.js", me: ADMIN_ME, fetch: cpuFetch});
+    CC.setTimeout = fn => { cpuTimers.push(fn); return cpuTimers.length; };
+    const flushCpu = async () => { while (cpuTimers.length) cpuTimers.shift()(); await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); };
+    const cpuNear = page(CC, "#/host/cpu-only");
+    clean(cpuNear, "#528 纯 CPU 主机近景保留时间线入口");
+    ok(run(CC, "!!TLH"), "仅有较早 CPU 历史的主机不应隐藏 TLH");
+    has(el(CC, "tlbar").innerHTML, "7 天", "纯 CPU 主机应保留「7 天」时间线切换按钮");
+    has(el(CC, "tlbox").innerHTML, "近 48 小时无任务记录", "近景为空时应引导切换 7 天查看更早历史");
+    // 切到 7 天 → 自动拉取 api/overview/occ.json?days=7 并画出 cpu_old_4d
+    run(CC, 'TL.cfg.set("tl", "week"); TL.v = null; drawTimeline();');
+    await flushCpu();
+    ok(cpuCalls.some(([u]) => u === "api/overview/occ.json?days=7"), "纯 CPU 主机切 7 天应拉取 occ.json?days=7");
+    has(el(CC, "tlbox").innerHTML, "cpu_old_4d", "纯 CPU 主机拉回 7 天历史后应渲染 CPU 任务条");
+    // 预设已保存为「7 天」直接打开该纯 CPU 主机页：首帧即自动拉取并渲染 cpu_old_4d
+    const cpuCalls2 = [], cpuTimers2 = [];
+    const CC2 = mkCtx(ovSrc, CPU_LITE, {hash: "#/host/cpu-only", filename: "overview.js", me: ADMIN_ME, fetch: (u, o) => { cpuCalls2.push(u); return cpuFetch(u, o); }});
+    CC2.setTimeout = fn => { cpuTimers2.push(fn); return cpuTimers2.length; };
+    run(CC2, 'ST.set("ovtl", "week"); TL.v = null;');
+    page(CC2, "#/host/cpu-only");
+    while (cpuTimers2.length) cpuTimers2.shift()();
+    await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0));
+    ok(cpuCalls2.includes("api/overview/occ.json?days=7"), "预设 7 天打开纯 CPU 主机页应立即自动拉取 occ.json?days=7");
+    has(el(CC2, "tlbox").innerHTML, "cpu_old_4d", "预设 7 天首帧拉回后应直接画出 CPU 任务条");
+  });
 };
