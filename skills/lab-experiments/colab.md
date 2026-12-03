@@ -197,7 +197,7 @@
   通过临时环境变量在当前 shell 内存注入（不把明文 token 写入持久脚本、日志或容器盘文件），启动前拉数据/最新 checkpoint 到热盘 `/content/work/`，训练中/结束后 `rclone copy` 回传，并在任务完成后立刻 `--unassign` 释放省 CU：
   ```bash
   # 1) Colab 侧按需安装 rclone（亦可使用预放的轻量二进制）
-  command -v rclone >/dev/null || curl -fsSL https://rclone.org/install.sh | bash
+  command -v rclone >/dev/null || (apt-get update -qq && apt-get install -y -qq rclone)
 
   # 2) 运行期临时环境变量注入（值取自本机 ~/.config/labmon/rclone-gdrive.env，切勿落盘或打印）
   export RCLONE_CONFIG_GDRIVE_TYPE=drive
