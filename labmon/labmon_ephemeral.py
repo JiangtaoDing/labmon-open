@@ -12,7 +12,14 @@
         --artifact-dir /content/drive/MyDrive/labmon/projects/proj-a/runs/exp1_seed0 \\
         -- python3 train.py --seed 0
 
-用法 2（Notebook 上下文管理器）：
+用法 2（补挂已在跑的进程，零中断接入监控）：
+    python3 labmon_ephemeral.py attach \\
+        --url https://board.example.com \\
+        --project proj-a --job exp1_seed0 \\
+        --pid 12345 --log /tmp/train.log \\
+        --unassign
+
+用法 3（Notebook 上下文管理器）：
     import labmon_ephemeral
     with labmon_ephemeral.track(project="proj-a", job="exp1_seed0",
                                 drive_root="/content/drive/MyDrive/labmon",
@@ -55,6 +62,9 @@ WIN_MIN_SAMPLES = 3
 CPU_MIN_DT_S = 0.5
 DEFAULT_TTL = 180
 DEFAULT_GRACE = 15
+DEFAULT_ATTACH_POLL = 0.5
+ATTACH_LOG_TAIL_BYTES = 32 * 1024
+ATTACH_LOG_PENDING_MAX = 64 * 1024
 LAST_LINE_MAX = 200
 STORAGE_MAX = 4
 DEFAULT_PUSH_TIMEOUT = 8.0
@@ -1104,11 +1114,20 @@ class EphemeralTracker:
                 self.push_once(closing=False)
                 self._last_push_mono = time.monotonic()
 
-    def finish(self, *, ok: bool, rc: int = 0, note: Optional[str] = None) -> None:
+    def finish(
+        self,
+        *,
+        ok: bool,
+        rc: int = 0,
+        note: Optional[str] = None,
+        release_reason: Optional[str] = None,
+    ) -> None:
         self._stop.set()
         eff_note = note if note is not None else self.stop_reason
         if self.stop_requested:
             rel_reason = "看板远程停止并释放"
+        elif release_reason:
+            rel_reason = str(release_reason)
         elif self.unassign and self.unassign_delay > 0.0:
             d_str = _fmt_delay_s(self.unassign_delay)
             rel_reason = (
@@ -1319,6 +1338,475 @@ def run_command_wrapped(
     return rc
 
 
+def _proc_root(explicit: Optional[str] = None) -> str:
+    return explicit if explicit is not None else os.environ.get("LABMON_PROC", "/proc")
+
+
+def _read_proc_stat_fields(pid: int, proc_root: Optional[str] = None) -> Optional[Tuple[str, int, int]]:
+    """读取 Linux /proc/<pid>/stat，返回 (state, pgrp, starttime)；不可读或格式异常返回 None。
+
+    用 rfind(')') 跳过可能含空格或括号的 comm 字段，其后第 0 项为进程状态（字段 3）、
+    第 2 项为进程组 ID pgrp（字段 5）、第 19 项为进程启动时钟 starttime（字段 22），
+    与仓内 fleet_guard.sh / ka.sh 口径一致。
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    root = _proc_root(proc_root)
+    path = os.path.join(root, str(pid), "stat")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1:].split()
+    if len(fields) <= 19:
+        return None
+    state = fields[0]
+    try:
+        pgrp = int(fields[2])
+        starttime = int(fields[19])
+    except ValueError:
+        return None
+    return state, pgrp, starttime
+
+
+def _read_proc_stat(pid: int, proc_root: Optional[str] = None) -> Optional[Tuple[str, int]]:
+    """读取 Linux /proc/<pid>/stat，返回 (state, starttime)；复用 _read_proc_stat_fields。"""
+    info = _read_proc_stat_fields(pid, proc_root=proc_root)
+    if info is None:
+        return None
+    return info[0], info[2]
+
+
+def _pid_alive_kill(pid: int) -> bool:
+    """非 Linux 环境回退：通过 os.kill(pid, 0) 检查进程是否仍存在。"""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_target_alive(pid: int, expected_starttime: Optional[int], proc_root: Optional[str] = None) -> bool:
+    """校验补挂目标进程是否仍存活且未被 PID 复用（Linux 校验同 starttime 且非僵尸态 Z）。"""
+    if expected_starttime is not None:
+        info = _read_proc_stat(pid, proc_root=proc_root)
+        if info is None:
+            return False
+        state, st = info
+        if state in ("Z", "X", "x") or st != expected_starttime:
+            return False
+        return True
+    return _pid_alive_kill(pid)
+
+
+def _is_isolated_pgroup_leader(pid: int) -> bool:
+    """判断目标进程是否为独立于当前监控进程之外的进程组首进程（pgid == pid != my_pgid）。"""
+    if os.name != "posix" or not hasattr(os, "getpgid") or not hasattr(os, "killpg"):
+        return False
+    try:
+        pgid = os.getpgid(pid)
+        my_pgid = os.getpgid(0)
+        return pgid == pid and pgid != my_pgid
+    except OSError:
+        return False
+
+
+def _is_pgroup_alive(
+    pgid: int,
+    expected_starttime: Optional[int] = None,
+    proc_root: Optional[str] = None,
+) -> bool:
+    """校验独立进程组内是否仍有活跃成员（Linux 扫描 /proc 过滤僵尸态与早于组长的进程；非 Linux 回退 os.killpg(pgid, 0)）。"""
+    if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 0:
+        return False
+    proot = _proc_root(proc_root)
+    if os.path.isdir(proot):
+        try:
+            entries = os.listdir(proot)
+        except OSError:
+            entries = []
+        for name in entries:
+            if not name.isdigit():
+                continue
+            info = _read_proc_stat_fields(int(name), proc_root=proot)
+            if info is None:
+                continue
+            state, pgrp, st = info
+            if pgrp != pgid or state in ("Z", "X", "x"):
+                continue
+            if expected_starttime is not None and st < expected_starttime:
+                continue
+            return True
+        return False
+    if os.name == "posix" and hasattr(os, "killpg"):
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return _pid_alive_kill(pgid)
+
+
+def _signal_pgroup_remaining(
+    pgid: int,
+    sig: int,
+    expected_starttime: Optional[int] = None,
+    proc_root: Optional[str] = None,
+) -> bool:
+    """向已确认独立的进程组内残留成员发送信号（绝不向监控自身进程组发送）。"""
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        return False
+    if hasattr(os, "getpgid"):
+        try:
+            if os.getpgid(0) == pgid:
+                return False
+        except OSError:
+            return False
+    if not _is_pgroup_alive(pgid, expected_starttime=expected_starttime, proc_root=proc_root):
+        return False
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def _signal_attached(
+    pid: int,
+    sig: int,
+    expected_starttime: Optional[int],
+    proc_root: Optional[str] = None,
+) -> bool:
+    """安全向补挂目标进程发送信号：发送前复核 PID 身份防误杀复用进程；仅当其为独立进程组首进程
+    （os.getpgid(pid) == pid 且与当前监控进程不在同一进程组）时才 killpg，绝不误杀宿主 Jupyter/shell 进程组。"""
+    if not _is_target_alive(pid, expected_starttime, proc_root=proc_root):
+        return False
+    if _is_isolated_pgroup_leader(pid):
+        try:
+            os.killpg(pid, sig)
+            return True
+        except OSError:
+            pass
+    try:
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+class _LogTailer:
+    """对目标进程日志做零扫盘增量追读：启动预读末尾最多 32 KiB 恢复已有 PROGRESS，
+    随后按文件 inode 与字节偏移增量读取新行（自动处理截断、轮转与 \\r 覆盖进度行）。"""
+
+    def __init__(self, path: str, tail_bytes: int = ATTACH_LOG_TAIL_BYTES) -> None:
+        self.path = os.path.abspath(os.path.expanduser(path))
+        self.tail_bytes = max(1, int(tail_bytes))
+        self._inode: Optional[Tuple[int, int]] = None
+        self._offset: int = 0
+        self._pending: bytes = b""
+
+    @staticmethod
+    def _feed_text(text: str, tracker: EphemeralTracker) -> None:
+        for seg in text.split("\r"):
+            clean = seg.strip()
+            if clean:
+                tracker.feed_line(clean)
+
+    def _consume_bytes(self, data: bytes, tracker: EphemeralTracker) -> None:
+        if not data:
+            return
+        buf = self._pending + data
+        if b"\n" in buf:
+            parts = buf.split(b"\n")
+            self._pending = parts[-1]
+            for raw_line in parts[:-1]:
+                self._feed_text(raw_line.decode("utf-8", errors="replace"), tracker)
+        else:
+            self._pending = buf
+        # 兼容仅用 \r 刷新且不换行的进度输出
+        if b"\r" in self._pending:
+            rparts = self._pending.split(b"\r")
+            self._pending = rparts[-1]
+            for raw_seg in rparts[:-1]:
+                self._feed_text(raw_seg.decode("utf-8", errors="replace"), tracker)
+        if len(self._pending) > ATTACH_LOG_PENDING_MAX:
+            self._feed_text(self._pending.decode("utf-8", errors="replace"), tracker)
+            self._pending = b""
+
+    def flush(self, tracker: EphemeralTracker) -> None:
+        if self._pending:
+            self._feed_text(self._pending.decode("utf-8", errors="replace"), tracker)
+            self._pending = b""
+
+    def init_read(self, tracker: EphemeralTracker) -> None:
+        """启动时预读末尾最多 tail_bytes 恢复已有 PROGRESS（文件尚未创建时静默等待）。"""
+        try:
+            with open(self.path, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                self._inode = (st.st_dev, st.st_ino)
+                size = st.st_size
+                truncated_head = size > self.tail_bytes
+                if truncated_head:
+                    fh.seek(size - self.tail_bytes)
+                chunk = fh.read()
+                self._offset = fh.tell()
+        except OSError:
+            return
+        if truncated_head:
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                chunk = chunk[nl + 1:]
+        self._consume_bytes(chunk, tracker)
+
+    def poll(self, tracker: EphemeralTracker, *, flush: bool = False) -> None:
+        """仅凭 os.stat 元数据判断是否增量可读，处理日志轮转与截断回退。"""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            if flush:
+                self.flush(tracker)
+            return
+        cur_inode = (st.st_dev, st.st_ino)
+        cur_size = st.st_size
+        if self._inode is not None and cur_inode != self._inode:
+            self._offset = 0
+            self._pending = b""
+            self._inode = cur_inode
+        elif cur_size < self._offset:
+            self._offset = 0
+            self._pending = b""
+        if cur_size > self._offset:
+            try:
+                with open(self.path, "rb") as fh:
+                    fst = os.fstat(fh.fileno())
+                    f_inode = (fst.st_dev, fst.st_ino)
+                    if self._inode is not None and f_inode != self._inode:
+                        self._offset = 0
+                        self._pending = b""
+                    elif fst.st_size < self._offset:
+                        self._offset = 0
+                        self._pending = b""
+                    fh.seek(self._offset)
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        self._consume_bytes(chunk, tracker)
+                    self._offset = fh.tell()
+                    self._inode = f_inode
+            except OSError:
+                pass
+        if flush:
+            self.flush(tracker)
+
+
+def attach_process(
+    pid: int,
+    tracker: EphemeralTracker,
+    *,
+    log_file: Optional[str] = None,
+    grace_s: float = DEFAULT_GRACE,
+    poll_interval: float = DEFAULT_ATTACH_POLL,
+    proc_root: Optional[str] = None,
+) -> int:
+    """零中断补挂监控已在跑的外部进程，复用 EphemeralTracker 上报心跳、追读日志并响应远程 stop。
+
+    边界：非子进程无法获取操作系统真实退出码，目标自然退出后按监控收尾上报 rc=0；
+    监控期间收到本地 SIGINT/SIGTERM 仅脱离监控、不终止目标进程也不触发 unassign。
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise RuntimeError("请提供合法的正整数目标进程 --pid")
+    proot = _proc_root(proc_root)
+    expected_starttime: Optional[int] = None
+    if os.path.isdir(proot):
+        info = _read_proc_stat(pid, proc_root=proot)
+        if info is None:
+            raise RuntimeError("目标进程 PID {} 不存在或已退出".format(pid))
+        state, expected_starttime = info
+        if state in ("Z", "X", "x"):
+            raise RuntimeError("目标进程 PID {} 已退出（状态 {}）".format(pid, state))
+    else:
+        if not _pid_alive_kill(pid):
+            raise RuntimeError("目标进程 PID {} 不存在或已退出".format(pid))
+
+    tailer = _LogTailer(log_file) if log_file else None
+    if tailer is not None:
+        tailer.init_read(tracker)
+
+    wake = threading.Event()
+    local_abort = threading.Event()
+    local_sig = [0]
+    in_finish = [False]
+    stop_lock = threading.Lock()
+    detached_flag = [False]
+    stop_sent_at: List[Optional[float]] = [None]
+    stop_pgid: List[Optional[int]] = [None]
+    force_killed = [False]
+
+    def _trigger_remote_stop() -> None:
+        with stop_lock:
+            if detached_flag[0] or local_abort.is_set() or stop_sent_at[0] is not None:
+                return
+            is_pg = (
+                _is_target_alive(pid, expected_starttime, proc_root=proot)
+                and _is_isolated_pgroup_leader(pid)
+            )
+            stop_sent_at[0] = time.monotonic()
+            if is_pg:
+                stop_pgid[0] = pid
+            _signal_attached(pid, signal.SIGTERM, expected_starttime, proc_root=proot)
+            wake.set()
+
+    def _on_local_sig(signum: int, _frame: Any) -> None:
+        if in_finish[0]:
+            tracker.cancel_unassign_delay()
+            return
+        local_sig[0] = signum
+        local_abort.set()
+        wake.set()
+
+    tracker._on_stop = _trigger_remote_stop
+    print(
+        "[labmon-ephemeral] 已补挂监控 PID {}（project={}，job={}，host_id={}；"
+        "注意：attach 模式无法获取非子进程的真实退出码）".format(
+            pid, tracker.project, tracker.job_id, tracker.host_id
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _on_local_sig)
+        signal.signal(signal.SIGINT, _on_local_sig)
+
+    detached = False
+    try:
+        tracker.start()
+        if tracker.stop_requested:
+            _trigger_remote_stop()
+
+        step = max(0.05, float(poll_interval))
+        eff_grace = max(0.05, float(grace_s))
+        kill_sent_at: Optional[float] = None
+
+        while True:
+            if tailer is not None:
+                tailer.poll(tracker)
+            with stop_lock:
+                sent_at = stop_sent_at[0]
+                active_pgid = stop_pgid[0]
+            if active_pgid is not None:
+                still_alive = (
+                    _is_target_alive(pid, expected_starttime, proc_root=proot)
+                    or _is_pgroup_alive(active_pgid, expected_starttime=expected_starttime, proc_root=proot)
+                )
+            else:
+                still_alive = _is_target_alive(pid, expected_starttime, proc_root=proot)
+            if not still_alive:
+                with stop_lock:
+                    if stop_sent_at[0] is None:
+                        detached_flag[0] = True
+                        tracker._on_stop = None
+                break
+            if local_sig[0]:
+                with stop_lock:
+                    if stop_sent_at[0] is None:
+                        detached_flag[0] = True
+                        tracker._on_stop = None
+                        detached = True
+                        break
+            if sent_at is not None:
+                now_m = time.monotonic()
+                if kill_sent_at is None:
+                    rem = (sent_at + eff_grace) - now_m
+                    if rem <= 0.0:
+                        if active_pgid is not None:
+                            _signal_pgroup_remaining(
+                                active_pgid, signal.SIGKILL, expected_starttime=expected_starttime, proc_root=proot
+                            )
+                        else:
+                            _signal_attached(pid, signal.SIGKILL, expected_starttime, proc_root=proot)
+                        force_killed[0] = True
+                        kill_sent_at = now_m
+                        wait_s = min(0.1, step)
+                    else:
+                        wait_s = min(step, rem, 0.2)
+                else:
+                    if now_m - kill_sent_at >= 2.0:
+                        break
+                    wait_s = min(0.1, step)
+            else:
+                wait_s = step
+            wake.wait(timeout=wait_s)
+            wake.clear()
+
+        if detached:
+            tracker._stop.set()
+            if tracker._thread and tracker._thread.is_alive():
+                tracker._thread.join(timeout=0.2)
+            print(
+                "[labmon-ephemeral] 收到中断信号，已脱离对 PID {} 的监控（未终止目标进程）".format(pid),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 128 + abs(local_sig[0])
+
+        if tailer is not None:
+            tailer.poll(tracker, flush=True)
+
+        in_finish[0] = True
+        with stop_lock:
+            remote_stopped = stop_sent_at[0] is not None
+        if remote_stopped:
+            rc = 137 if force_killed[0] else 143
+            tracker.finish(ok=False, rc=rc)
+            return rc
+
+        if tracker.unassign and tracker.unassign_delay > 0.0:
+            rel_reason = "补挂进程已退出（非子进程无退出码），将于 {} 秒后自动释放（--unassign-delay）".format(
+                _fmt_delay_s(tracker.unassign_delay)
+            )
+        elif tracker.unassign:
+            rel_reason = "补挂进程已退出并释放（--unassign，非子进程无退出码）"
+        else:
+            rel_reason = "补挂进程已退出（非子进程无退出码，按监控收尾）"
+
+        with tracker._lock:
+            has_line = bool(tracker._last_line)
+        note = (
+            None
+            if has_line
+            else "目标进程 PID {} 已退出（attach 模式无法获取非子进程退出码，按监控收尾上报）".format(pid)
+        )
+        print(
+            "[labmon-ephemeral] 目标进程 PID {} 已退出（attach 模式无法获取非子进程的真实退出码，已按监控收尾上报 rc=0）".format(pid),
+            file=sys.stderr,
+            flush=True,
+        )
+        tracker.finish(ok=True, rc=0, note=note, release_reason=rel_reason)
+        return 0
+    finally:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+
+
 def _parse_gpus(raw: Optional[str]) -> Optional[List[int]]:
     if raw is None:
         return None
@@ -1328,34 +1816,101 @@ def _parse_gpus(raw: Optional[str]) -> Optional[List[int]]:
     return [int(x.strip()) for x in raw.split(",") if x.strip() != ""]
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def _add_common_args(parser: argparse.ArgumentParser) -> None:
+    """run 与 attach 子命令共用的唯一 CLI 参数定义。"""
+    parser.add_argument(
+        "--url", action="append", default=None,
+        help="看板公网入口地址，支持逗号分隔或多次传入主备地址（缺省读 LABMON_URL 或 Colab Secrets）",
+    )
+    parser.add_argument("--token", default=None, help="project 令牌（缺省读 LABMON_TOKEN 或 Colab Secrets）")
+    parser.add_argument("--project", required=True, help="项目 id（与 monitor.toml 一致）")
+    parser.add_argument("--job", required=True, help="任务 id")
+    parser.add_argument("--host-id", default=None, help="临时主机标识（缺省自动生成，不能与 hosts.toml 重名）")
+    parser.add_argument("--instance-id", default=None, help="本次实例唯一标识（缺省自动生成）")
+    parser.add_argument("--label", default=None, help="页面显示名")
+    parser.add_argument("--est", type=float, default=None, help="预计时长（分钟）")
+    parser.add_argument("--gpus", default=None, help="所用 GPU 序号，逗号分隔；纯 CPU 写 none")
+    parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL, help="心跳间隔秒数（默认 30）")
+    parser.add_argument("--ttl", type=int, default=DEFAULT_TTL, help="服务端失联超时秒数（90–600，默认 180）")
+    parser.add_argument(
+        "--grace", type=float, default=DEFAULT_GRACE,
+        help="收到终止/远程停止指令后等待目标进程回写 checkpoint 的宽限秒数（默认 15）",
+    )
+    parser.add_argument(
+        "--drive-root", default=None,
+        help="云盘根目录（如 /content/drive/MyDrive/labmon），启动前校验挂载并只读 statvfs 上报余量",
+    )
+    parser.add_argument("--artifact-dir", default=None, help="本次任务的云盘持久产物目录（上限 256 字符）")
+    parser.add_argument("--ca", default=None, help="自定义服务端 CA 证书路径（缺省读 LABMON_CA）")
+    parser.add_argument(
+        "--unassign", action="store_true",
+        help="目标进程结束并上报终态后自动尝试 google.colab.runtime.unassign()，防空烧 CU",
+    )
+    parser.add_argument(
+        "--unassign-delay", type=float, default=0.0,
+        help="目标进程结束并上报终态后延迟释放运行时的宽限秒数（非负，>0 隐含启用自动释放；收到远程 stop 跳过延迟，默认 0）",
+    )
+    parser.add_argument("--started-at", type=float, default=None, help="实例启动 Unix 时间戳（缺省自动估算）")
+    parser.add_argument("--accel", default=None, help="硬件规格标签（如 T4 / A100 / TPU v6e1 / CPU，缺省自动识别）")
+    parser.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")
+    parser.add_argument("--allow-unmounted", action="store_true", help="跳过 --drive-root 的挂载点防呆校验（仅用于离线测试）")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构造 labmon_ephemeral.py 的命令行解析器（run 与 attach 复用 _add_common_args）。"""
     ap = argparse.ArgumentParser(description="labmon 推模式轻量临时 worker 客户端（零第三方依赖）")
     sub = ap.add_subparsers(dest="sub", required=True)
+
     rp = sub.add_parser("run", help="包装执行一条实验命令并定期上报心跳与进度")
-    rp.add_argument("--url", action="append", default=None, help="看板公网入口地址，支持逗号分隔或多次传入主备地址（缺省读 LABMON_URL 或 Colab Secrets）")
-    rp.add_argument("--token", default=None, help="project 令牌（缺省读 LABMON_TOKEN 或 Colab Secrets）")
-    rp.add_argument("--project", required=True, help="项目 id（与 monitor.toml 一致）")
-    rp.add_argument("--job", required=True, help="任务 id")
-    rp.add_argument("--host-id", default=None, help="临时主机标识（缺省自动生成，不能与 hosts.toml 重名）")
-    rp.add_argument("--instance-id", default=None, help="本次实例唯一标识（缺省自动生成）")
-    rp.add_argument("--label", default=None, help="页面显示名")
-    rp.add_argument("--est", type=float, default=None, help="预计时长（分钟）")
-    rp.add_argument("--gpus", default=None, help="所用 GPU 序号，逗号分隔；纯 CPU 写 none")
-    rp.add_argument("--interval", type=float, default=DEFAULT_INTERVAL, help="心跳间隔秒数（默认 30）")
-    rp.add_argument("--ttl", type=int, default=DEFAULT_TTL, help="服务端失联超时秒数（90–600，默认 180）")
-    rp.add_argument("--grace", type=float, default=DEFAULT_GRACE, help="收到 SIGTERM 后等待子进程回写 checkpoint 的宽限秒数（默认 15）")
-    rp.add_argument("--drive-root", default=None, help="云盘根目录（如 /content/drive/MyDrive/labmon），启动前校验挂载并只读 statvfs 上报余量")
-    rp.add_argument("--artifact-dir", default=None, help="本次任务的云盘持久产物目录（上限 256 字符）")
+    _add_common_args(rp)
     rp.add_argument("--log-file", default=None, help="本地实时日志路径（推荐 /tmp/labmon_<job>.log）")
-    rp.add_argument("--ca", default=None, help="自定义服务端 CA 证书路径（缺省读 LABMON_CA）")
-    rp.add_argument("--unassign", action="store_true", help="子进程结束并上报终态后自动尝试 google.colab.runtime.unassign()，防空烧 CU")
-    rp.add_argument("--unassign-delay", type=float, default=0.0, help="子进程结束并上报终态后延迟释放运行时的宽限秒数（非负，>0 隐含启用自动释放；收到远程 stop 跳过延迟，默认 0）")
-    rp.add_argument("--started-at", type=float, default=None, help="实例启动 Unix 时间戳（缺省自动估算）")
-    rp.add_argument("--accel", default=None, help="硬件规格标签（如 T4 / A100 / TPU v6e1 / CPU，缺省自动识别）")
-    rp.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")
-    rp.add_argument("--allow-unmounted", action="store_true", help="跳过 --drive-root 的挂载点防呆校验（仅用于离线测试）")
     rp.add_argument("cmd", nargs=argparse.REMAINDER, help="在 -- 之后写要执行的实验命令")
 
+    at = sub.add_parser("attach", help="零中断补挂监控已在跑的进程并定期上报心跳与日志进度")
+    _add_common_args(at)
+    at.add_argument("--pid", type=int, required=True, help="要补挂监控的在跑目标进程 PID（正整数）")
+    at.add_argument(
+        "--log", default=None,
+        help="可选：目标进程正在写入的日志路径（启动预读末尾 32 KiB 恢复已有 PROGRESS，随后增量追读）",
+    )
+    return ap
+
+
+def _build_tracker_from_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> EphemeralTracker:
+    try:
+        unassign_delay = _validate_unassign_delay(args.unassign_delay)
+    except ValueError as e:
+        ap.error("--unassign-delay 参数无效：{}".format(e))
+    try:
+        gpus = _parse_gpus(args.gpus)
+    except ValueError as e:
+        ap.error("--gpus 参数无效：{}".format(e))
+    return EphemeralTracker(
+        url=resolve_urls(args.url),
+        token=resolve_token(args.token),
+        project=args.project,
+        job=args.job,
+        host_id=args.host_id,
+        instance_id=args.instance_id,
+        label=args.label,
+        est_min=args.est,
+        gpus=gpus,
+        interval=args.interval,
+        ttl_s=args.ttl,
+        drive_root=args.drive_root,
+        artifact_dir=args.artifact_dir,
+        allow_unmounted=args.allow_unmounted,
+        ca=resolve_ca(args.ca),
+        unassign=args.unassign,
+        unassign_delay=unassign_delay,
+        started_at=args.started_at,
+        accel=args.accel,
+        cu_rate=args.cu_rate,
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = build_parser()
     args = ap.parse_args(argv)
     if args.sub == "run":
         cmd = list(args.cmd)
@@ -1364,36 +1919,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not cmd:
             ap.error("请在 -- 之后提供要执行的命令")
         try:
-            unassign_delay = _validate_unassign_delay(args.unassign_delay)
-        except ValueError as e:
-            ap.error("--unassign-delay 参数无效：{}".format(e))
-        try:
-            tracker = EphemeralTracker(
-                url=resolve_urls(args.url),
-                token=resolve_token(args.token),
-                project=args.project,
-                job=args.job,
-                host_id=args.host_id,
-                instance_id=args.instance_id,
-                label=args.label,
-                est_min=args.est,
-                gpus=_parse_gpus(args.gpus),
-                interval=args.interval,
-                ttl_s=args.ttl,
-                drive_root=args.drive_root,
-                artifact_dir=args.artifact_dir,
-                allow_unmounted=args.allow_unmounted,
-                ca=resolve_ca(args.ca),
-                unassign=args.unassign,
-                unassign_delay=unassign_delay,
-                started_at=args.started_at,
-                accel=args.accel,
-                cu_rate=args.cu_rate,
-            )
+            tracker = _build_tracker_from_args(ap, args)
         except RuntimeError as e:
             print("[labmon-ephemeral] {}".format(e), file=sys.stderr)
             return 2
         return run_command_wrapped(cmd, tracker, log_file=args.log_file, grace_s=args.grace)
+    if args.sub == "attach":
+        if args.pid <= 0:
+            ap.error("--pid 必须为正整数")
+        try:
+            tracker = _build_tracker_from_args(ap, args)
+            return attach_process(args.pid, tracker, log_file=args.log, grace_s=args.grace)
+        except RuntimeError as e:
+            print("[labmon-ephemeral] {}".format(e), file=sys.stderr)
+            return 2
     return 0
 
 

@@ -2515,7 +2515,7 @@ class Handler(BaseHTTPRequestHandler):
                         if p := self.board.projects.get(pid):
                             p.wake.set()
                     self.board.overview.wake.set()
-                return self._json(200, {"ok": True, "colab": colab})
+                return self._json(200, {"ok": True, "colab": colab, "online_count": colab["online_count"]})
             if act == "ephemeral/cleanup":
                 owned = U.admin_projects(who) if who.role == "admin" else U.access(who).projects
                 res = EP.cleanup(

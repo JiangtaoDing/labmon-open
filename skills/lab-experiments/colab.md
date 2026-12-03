@@ -12,14 +12,17 @@
 
 优先使用官方 `google-colab-cli`（`colab` 命令）在终端无头操作 Colab，**浏览器 Notebook 仅作兜底**。完整闭环按以下 6 步执行：
 
-### 步骤 1：分流决策 + 查余额并顺手推个人摘要
+### 步骤 1：分流决策、开卡前登记核对 + 查余额并顺手推个人摘要
 1. 先看实验室卡况（`labmon status` / `labmon host list`）：仅当实验室 GPU 排队拥堵、需要 A100/L4/TPU 突发算力或短跑消融时才分流到 Colab；长周期多卡训练仍优先实验室主机。
-2. 查个人 Colab 余额与活跃实例，并一键同步到看板（**仅本人可见**，绝不向看板上传 Google OAuth 凭据）：
+2. **开卡前必做核对（防跑起来后才发现未登记或漏挂监控）**：
+   - 确认当前项目根目录已有 `monitor.toml` 并已执行 `labmon project push` 登记到看板（`labmon status` 可正常返回项目快照）；
+   - 确认本机已备好 `LABMON_URL`（用 `labmon url <proj>` 或 `labmon url --json` 获取，含可选海外边缘入口）与 `LABMON_TOKEN`（`project` 作用域令牌，绝不硬编码进代码或 Notebook）。
+3. 查个人 Colab 余额与活跃实例，并一键同步到看板（**仅本人可见**，绝不向看板上传 Google OAuth 凭据）：
    ```bash
    labmon colab sync           # 本机调用 colab usage 解析并推送到 POST /api/ephemeral/colab（同步后总览自动展示个人摘要）
    labmon colab sync --dry-run # 仅打印解析结果，不推送
    ```
-   若本机未装或未登录 `google-colab-cli`，命令会返回非零并打印安装/登录指引（`colab login`）。也可在看板侧栏「Colab」子页或总览「我的 Colab → 管理」抽屉查看在线实例与近期用量。
+   若本机未装或未登录 `google-colab-cli`，命令会返回非零并打印安装/登录指引（`colab login`）。若同步后检测到本机活跃实例数大于看板当前在线临时主机数，命令会在终端追加一行提示，引导用下文步骤 5 的 `labmon_ephemeral.py attach` 零中断补挂监控。也可在看板侧栏「Colab」子页或总览「我的 Colab → 管理」抽屉查看在线实例与近期用量。
 
 #### 可选：本机定时自动刷新 CU 摘要（每 15 分钟）
 - **原理与红线**：Google / Colab OAuth 凭据绝不上传看板，看板服务端无法代查个人余额；超过 30 分钟未同步时，总览会提示「快照已过时」。在个人本机配一个每 15 分钟（900 秒，小于 30 分钟过时阈值）执行一次 `labmon colab sync` 的轻量系统定时任务，即可在电脑开机期间自动保持余额、速率与活跃实例数常新（单次仅几百毫秒，零常驻内存，断网或未登录时静默退出不弹窗）。
@@ -70,7 +73,7 @@
   ```
 
 ### 步骤 2：规格选择与本机后台静默轮询抢卡（防空烧与防卡死）
-1. 按任务显存需求选目标规格（例如 `A100` / `L4` / `G4` / `T4`，或 TPU `v6e-1`）；**开抢前必须先询问用户确认**是否允许按阶梯降级（如 `A100` → `L4`/`G4`）或回退实验室队列，不得未经用户同意擅自降级。
+1. 开抢前先确认已完成步骤 1 的项目登记（`monitor.toml` 已 `labmon project push`）并备好 `LABMON_URL` / `LABMON_TOKEN`；按任务显存需求选目标规格（例如 `A100` / `L4` / `G4` / `T4`，或 TPU `v6e-1`），**开抢前必须先询问用户确认**是否允许按阶梯降级（如 `A100` → `L4`/`G4`）或回退实验室队列，不得未经用户同意擅自降级。
 2. **本机后台零 token 静默轮询抢卡（推荐）**：
    - 目标规格无库存（quota / unavailable）时，由实验会话在本机拉起一个独立的后台 Python 探测进程，**固定默认每 30 秒轮询一次** `colab new`（频率无需暴露给用户可调）；无货期间保持完全静默（0 token，不反复唤醒会话），仅在 `colab new` 成功分配后打印 `ALLOCATED` 信息并立即退出以唤醒会话。
 3. **防空烧与防卡死硬护栏**：
@@ -144,9 +147,24 @@
    - 自动上报 `started_at`（看板显示 `已跑 Xh / 24h`）、`accel`（兼容 GPU / TPU / 纯 CPU）、`PROGRESS k/N` 进度与 `os.statvfs` 磁盘余量；
    - 收到 `SIGTERM` 透传子进程并等待 `--grace`（默认 15s）回写最后一次 checkpoint；
    - `--unassign` 在子进程结束并上报终态心跳后自动尝试 `google.colab.runtime.unassign()`，防止异常退出后实例空转烧 CU。
-5. 实例启动后，顺手在本机执行一次 `labmon colab sync` 刷新个人余额与单实例实时速率（本人仅 1 台在线且未显式传 `--cu-rate` 时，看板会自动将实测 `CU/hr` 回填到该实例）。
-6. 本地实验会话照常挂 `labmon wait --project proj-a --job exp1_s0` 等待完成或断连唤醒。
-7. **无头 CLI 后台脱离 kernel 启动的空闲回收避坑**：
+5. **事后零中断补挂在跑进程（`attach` 子命令）**：若训练已直接启动但启动时漏包 `labmon_ephemeral.py run`、或开卡后才补做 `labmon project push`（本机执行 `labmon colab sync` 看到活跃实例多于看板在线实例时也会给出提示），无需重启训练，直接在实例内用 `attach` 补挂监控（与 `run` 共用全部公共参数，复用 10s 采样、多入口主备心跳、远程 `stop` 与 `--unassign`/`--unassign-delay`）：
+   ```bash
+   python3 /content/labmon_ephemeral.py attach \
+     --pid <训练进程PID> \
+     --log /tmp/train.log \
+     --url "$LABMON_URL" \
+     --project proj-a \
+     --host-id colab-l4-01 \
+     --job exp1_s0 \
+     --est 90 \
+     --artifact-dir /content/work/runs/exp1_s0 \
+     --unassign-delay 300
+   ```
+   - **防 PID 复用与日志恢复**：Linux 下读取 `/proc/<pid>/stat` 核对启动时钟与非僵尸态 `Z` 防止 PID 复用误判；传入 `--log <PATH>` 时，启动先读取末尾最多 32 KiB 恢复此前已输出的 `PROGRESS k/N`，随后按偏移增量追读（零扫盘，自动处理截断与轮转）。
+   - **安全远程停止与退出码边界**：收到看板远程 `stop` 时默认只向目标 `--pid` 发送 `SIGTERM`（仅当其为独立进程组首进程且非监控自身进程组时才 `killpg`，绝不误杀宿主 Jupyter / shell 进程组），等待 `--grace` 后必要时 `SIGKILL` 并尝试释放运行时；**明确边界**：操作系统无法获取非子进程的真实退出码，目标进程自然退出后按监控收尾上报 `rc=0`（并保留日志尾行），请以产物目录或日志确认训练成功与否；监控期间对 `attach` 按 Ctrl+C 仅脱离监控，不终止在跑训练进程。
+6. 实例启动后，顺手在本机执行一次 `labmon colab sync` 刷新个人余额与单实例实时速率（本人仅 1 台在线且未显式传 `--cu-rate` 时，看板会自动将实测 `CU/hr` 回填到该实例）。
+7. 本地实验会话照常挂 `labmon wait --project proj-a --job exp1_s0` 等待完成或断连唤醒。
+8. **无头 CLI 后台脱离 kernel 启动的空闲回收避坑**：
    - **现象与风险**：经 `colab exec` 以独立后台会话（如 `start_new_session=True` / `setsid`）脱离 Jupyter kernel 启动训练后，若本机随后仅挂 `labmon wait` 而不再向该 session 发送任何 `colab exec`，即使 GPU 满载且 `labmon_ephemeral.py` 心跳正常，Colab 仍可能在约 20 分钟后判定 kernel 闲置并直接回收实例（约 3 分钟后看板触发 `ephemeral_down:`）。
    - **推荐做法**：常规情况优先保持 `colab exec` 前台附着执行（必要时本机另挂 `labmon wait`）；若确需后台脱离启动并配合 `labmon wait`，由实验会话在本机另附极低频（如每 5 分钟一次）的轻量无副作用 `colab exec` 维持该 session 的 kernel 活跃。低频 `colab exec` 保活应与 `labmon wait` 分别独立运行，不要在同一个 Python 保活脚本中嵌套拉起 `labmon wait`（确需脚本编排须透传固定 `LABMON_SESSION`，见 [sessions.md](sessions.md)）。
    - **护栏约束**：严禁高频轮询刷 `colab exec` 触发平台风控；任务结束、异常退出或 `labmon wait` 返回后，**必须立即终止该本机 keepalive** 并核实 `colab stop` 与活跃实例数归零，避免空烧计算单元。

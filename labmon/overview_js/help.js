@@ -131,15 +131,15 @@ const HELP_SECTIONS = [
       {
         h: "个人余额摘要与隐私边界",
         items: [
-          "在终端执行 labmon colab sync 可同步本人 CU 余额与速率，并在「我的 Colab」设置月刷新/到期日；用过 Colab 后总览会自动展示个人摘要，实例释放后未同步或快照满 30 分钟时会自动弱化历史速率与活跃数并提示重新同步。",
+          "在终端执行 labmon colab sync 可同步本人 CU 余额与速率，并在「我的 Colab」设置月刷新/到期日；用过 Colab 后总览会自动展示个人摘要，实例释放后未同步或快照满 30 分钟时会自动弱化历史速率与活跃数并提示重新同步；若检测到活跃实例多于看板在线实例，终端会提示用 labmon_ephemeral.py attach 补挂监控。",
           "Colab 摘要与在线实例仅本人可见，看板绝不托管你的 Google OAuth 凭据，也不会替你抢卡。",
         ],
       },
       {
-        h: "免 Drive 宽限期与脱离 kernel 防回收",
+        h: "免 Drive 宽限期、事后补挂与脱离 kernel 防回收",
         items: [
           "运行短实验时可不挂载 Google Drive，在宽限期内直接上报心跳与结果，减少反复授权和 I/O 卡顿。",
-          "推荐把长任务放到脱离 notebook kernel 的子进程中并配合客户端心跳上报，避免页面断连导致任务丢失或被误判空转回收。",
+          "推荐把长任务放到脱离 notebook kernel 的子进程中并配合客户端心跳上报，避免页面断连导致任务丢失或被误判空转回收；若训练已直接跑起但漏包 run，可用 labmon_ephemeral.py attach --pid <PID> [--log <PATH>] 零中断补挂监控与日志进度。",
         ],
       },
       {

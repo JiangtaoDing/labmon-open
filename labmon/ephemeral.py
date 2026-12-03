@@ -1364,6 +1364,7 @@ def save_colab(user: str, body: dict, *, t: float | None = None, backfilled: lis
 
     当本次同步携带 active == 1 且正数 rate > 0，且当前用户所属项目下恰好仅有 1 台在线（未释放、未超时）
     临时主机且其 cu_rate 为 None 时，自动将该实测 rate 回填为该实例的 cu_rate（不覆盖已有显式 cu_rate）。
+    返回值附带只读字段 online_count（当前用户在线临时主机数，不落盘）。
     """
     LS.need("保存个人 Colab 状态")
     t = time.time() if t is None else float(t)
@@ -1404,18 +1405,21 @@ def save_colab(user: str, body: dict, *, t: float | None = None, backfilled: lis
         p.parent.mkdir(parents=True, exist_ok=True)
         save_json(p, cur)
 
-        if "active" in body and "rate" in body and cur["active"] == 1 and cur["rate"] is not None and cur["rate"] > 0:
-            from . import users as U
-            acc = U.account(user)
-            if acc is not None:
-                recs = _expire_unlocked(t)
-                mine_online = [r for r in recs if r.get("state") == "online" and _belongs_to_user(r, acc)]
+        from . import users as U
+        acc = U.account(user)
+        mine_online: list[dict] = []
+        if acc is not None:
+            recs = _expire_unlocked(t)
+            mine_online = [r for r in recs if r.get("state") == "online" and _belongs_to_user(r, acc)]
+            if "active" in body and "rate" in body and cur["active"] == 1 and cur["rate"] is not None and cur["rate"] > 0:
                 if len(mine_online) == 1 and mine_online[0].get("cu_rate") is None:
                     rec = dict(mine_online[0], cu_rate=cur["rate"])
                     save_json(_file(rec["host_id"]), rec)
                     if backfilled is not None and rec.get("project"):
                         backfilled.append(rec["project"])
-    return get_colab(user)
+    res = get_colab(user)
+    res["online_count"] = len(mine_online)
+    return res
 
 
 def remove_user_colab(user: str) -> None:
@@ -1688,7 +1692,7 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False) -> 
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     try:
-        client.call("POST", "/api/ephemeral/colab", payload)
+        resp = client.call("POST", "/api/ephemeral/colab", payload)
     except client.Failed as e:
         print(f"[labmon] 同步个人 Colab 摘要失败：{e.msg}", file=sys.stderr)
         return 3
@@ -1704,6 +1708,20 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False) -> 
         parts.append(f"活跃 {parsed['active']} 台")
     summary = "，".join(parts)
     print(f"[labmon] 已同步个人 Colab 摘要（{summary}）。")
+    active = parsed.get("active")
+    online_count = None
+    if isinstance(resp, dict):
+        raw_oc = resp.get("online_count")
+        if raw_oc is None and isinstance(resp.get("colab"), dict):
+            raw_oc = resp["colab"].get("online_count")
+        if isinstance(raw_oc, int) and not isinstance(raw_oc, bool):
+            online_count = raw_oc
+    if isinstance(active, int) and not isinstance(active, bool) and online_count is not None and active > online_count:
+        print(
+            f"[labmon] 提示：当前检测到 {active} 台活跃 Colab 实例，看板仅在线 {online_count} 台；"
+            "若训练已在跑但未接入监控，可在实例内执行："
+            "python3 labmon_ephemeral.py attach --pid <PID> [--log <PATH>] --project <项目ID> --job <任务ID>"
+        )
     return 0
 
 

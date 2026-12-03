@@ -5,6 +5,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2519,6 +2520,673 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
             sig2 = EP.colab_sig("amy")
             self.assertEqual(sig2[0], "file")
             self.assertEqual(EP.colab_view("amy")["balance"], 42.5)
+
+
+class EphemeralAttachAndSyncHintTest(unittest.TestCase):
+    """#533：labmon_ephemeral.py attach 子命令补挂在跑进程、/proc 防 PID 复用、日志追读与 labmon colab sync 只读提示。"""
+
+    def test_attach_and_run_share_common_cli_args(self):
+        """run 与 attach 复用唯一公共参数定义，且 attach 校验非法或不存在的 --pid 不发虚假心跳。"""
+        ap = LE.build_parser()
+        sub_actions = [a for a in ap._actions if getattr(a, "choices", None)]
+        self.assertEqual(len(sub_actions), 1)
+        choices = sub_actions[0].choices
+        self.assertIn("run", choices)
+        self.assertIn("attach", choices)
+
+        def _opt_map(parser):
+            out = {}
+            for act in parser._actions:
+                if act.dest == "help":
+                    continue
+                for opt in act.option_strings:
+                    out[opt] = (act.dest, act.default, act.required)
+            return out
+
+        run_opts = _opt_map(choices["run"])
+        att_opts = _opt_map(choices["attach"])
+        self.assertIn("--log-file", run_opts)
+        self.assertNotIn("--log-file", att_opts)
+        self.assertIn("--pid", att_opts)
+        self.assertIn("--log", att_opts)
+        self.assertNotIn("--pid", run_opts)
+        self.assertNotIn("--log", run_opts)
+
+        run_common = {k: v for k, v in run_opts.items() if k != "--log-file"}
+        att_common = {k: v for k, v in att_opts.items() if k not in ("--pid", "--log")}
+        self.assertEqual(run_common, att_common)
+        for required_common in (
+            "--url", "--project", "--host-id", "--job", "--token", "--ca", "--est",
+            "--cu-rate", "--drive-root", "--artifact-dir", "--unassign", "--unassign-delay", "--grace",
+        ):
+            self.assertIn(required_common, att_common)
+
+        # attach 参数解析
+        parsed = ap.parse_args([
+            "attach",
+            "--pid", "12345",
+            "--log", "/tmp/demo.log",
+            "--url", "https://edge.example.com",
+            "--url", "https://main.example.com",
+            "--project", "proj-a",
+            "--host-id", "colab-l4-01",
+            "--job", "exp1_s0",
+            "--est", "90",
+            "--cu-rate", "4.82",
+            "--unassign-delay", "300",
+            "--grace", "20",
+        ])
+        self.assertEqual(parsed.sub, "attach")
+        self.assertEqual(parsed.pid, 12345)
+        self.assertEqual(parsed.log, "/tmp/demo.log")
+        self.assertEqual(parsed.url, ["https://edge.example.com", "https://main.example.com"])
+        self.assertEqual(parsed.project, "proj-a")
+        self.assertEqual(parsed.host_id, "colab-l4-01")
+        self.assertEqual(parsed.job, "exp1_s0")
+        self.assertEqual(parsed.est, 90.0)
+        self.assertEqual(parsed.cu_rate, 4.82)
+        self.assertEqual(parsed.unassign_delay, 300.0)
+        self.assertEqual(parsed.grace, 20.0)
+
+        # 非法 PID（0 / 负数）被 argparse 拦截退出码 2
+        with mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                LE.main(["attach", "--pid", "0", "--url", "http://127.0.0.1:9", "--token", "lm_t", "--project", "p", "--job", "j"])
+            self.assertEqual(cm.exception.code, 2)
+
+        # 不存在的 PID 启动即拒绝退出码 2，且绝不发任何心跳
+        pushed: list[dict] = []
+        with mock.patch.object(LE, "post_push", side_effect=lambda *a, **kw: (pushed.append(a[2]), (200, {"ok": True}))[1]), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "_pid_alive_kill", return_value=False), \
+                mock.patch.object(LE, "_proc_root", return_value="/nonexistent-proc-for-test"), \
+                mock.patch("sys.stderr", io.StringIO()) as err_buf:
+            rc = LE.main([
+                "attach", "--pid", "999999",
+                "--url", "http://127.0.0.1:9", "--token", "lm_t",
+                "--project", "proj-a", "--job", "exp1",
+            ])
+        self.assertEqual(rc, 2)
+        self.assertEqual(pushed, [])
+        self.assertIn("不存在或已退出", err_buf.getvalue())
+
+    def test_proc_stat_parsing_zombie_and_pid_reuse_guard(self):
+        """Linux /proc/<pid>/stat 解析（含空格与括号进程名）、僵尸态 Z 与 PID 复用防误判及防误杀。"""
+        def _stat_line(pid: int, comm: str, state: str, starttime: int) -> str:
+            # 字段 3..21 共 19 个字段，第 22 字段为 starttime
+            mid = [state, "1", str(pid), str(pid), "0", "-1", "4194304",
+                   "10", "0", "0", "0", "5", "2", "0", "0", "20", "0", "1", "0"]
+            return f"{pid} ({comm}) " + " ".join(mid) + f" {starttime} 1024 10 0\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td) / "4321"
+            pdir.mkdir()
+            stat_f = pdir / "stat"
+            # 1) 进程名含空格与嵌套括号
+            stat_f.write_text(_stat_line(4321, "python3 (train) v1", "S", 987654), encoding="utf-8")
+            self.assertEqual(LE._read_proc_stat(4321, proc_root=td), ("S", 987654))
+            self.assertTrue(LE._is_target_alive(4321, 987654, proc_root=td))
+
+            # 2) 僵尸态 Z 判定为已退出，且启动时拒绝补挂
+            stat_f.write_text(_stat_line(4321, "python3 (train) v1", "Z", 987654), encoding="utf-8")
+            self.assertFalse(LE._is_target_alive(4321, 987654, proc_root=td))
+            with mock.patch.object(LE, "collect_gpus", return_value=[]):
+                tr_z = LE.EphemeralTracker(
+                    url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                    host_id="colab-z", job="z_job", interval=999,
+                    poster=lambda *a, **kw: (200, {"ok": True}),
+                )
+                with self.assertRaises(RuntimeError) as cm:
+                    LE.attach_process(4321, tr_z, proc_root=td)
+                self.assertIn("已退出", str(cm.exception))
+
+            # 3) PID 复用（starttime 变化）：判定退出，且 _signal_attached 绝不向新进程发信号
+            stat_f.write_text(_stat_line(4321, "new-proc", "R", 999999), encoding="utf-8")
+            self.assertFalse(LE._is_target_alive(4321, 987654, proc_root=td))
+            with mock.patch.object(os, "kill") as mk, mock.patch.object(os, "killpg") as mkg:
+                self.assertFalse(LE._signal_attached(4321, signal.SIGTERM, 987654, proc_root=td))
+                mk.assert_not_called()
+                mkg.assert_not_called()
+
+            # 4) 运行期发生 PID 复用：attach_process 立即识别原进程已结束并正常收尾上报
+            stat_f.write_text(_stat_line(4321, "train.py", "R", 111222), encoding="utf-8")
+            sent: list[dict] = []
+
+            def fake_post(url, token, body, timeout=15.0):
+                sent.append(json.loads(json.dumps(body)))
+                return 200, {"ok": True, "warnings": []}
+
+            def _reuse_soon():
+                time.sleep(0.15)
+                stat_f.write_text(_stat_line(4321, "other-proc", "R", 333444), encoding="utf-8")
+
+            th = threading.Thread(target=_reuse_soon, daemon=True)
+            th.start()
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), mock.patch("sys.stderr", io.StringIO()):
+                tr_r = LE.EphemeralTracker(
+                    url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                    host_id="colab-reuse", job="reuse_job", interval=999, poster=fake_post,
+                )
+                rc = LE.attach_process(4321, tr_r, poll_interval=0.05, proc_root=td)
+            th.join(timeout=2.0)
+            self.assertEqual(rc, 0)
+            self.assertTrue(sent[-1]["closing"])
+            self.assertEqual(sent[-1]["jobs"][0]["status"], "done")
+
+    def test_attach_real_process_log_tail_32k_incremental_truncate_and_rotate(self):
+        """真实子进程补挂：启动预读末尾 32 KiB 恢复 PROGRESS、增量追读、截断与轮转回退及自然退出收尾。"""
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "train.log"
+            rot_tmp = Path(td) / "train.log.new"
+            # 构造 > 36 KiB 历史日志：超出 32 KiB 窗口的旧 PROGRESS 与窗口内的 PROGRESS 25/100
+            prefix = "PROGRESS 1/100 too_old_ignored\n" + ("pad-line-0123456789\n" * 2000)
+            self.assertGreater(len(prefix.encode("utf-8")), LE.ATTACH_LOG_TAIL_BYTES)
+            log_path.write_text(prefix + "PROGRESS 25/100 recovered_before_attach\n", encoding="utf-8")
+
+            # 启动独立会话的真实子进程：逐步追加、截断重写、原子轮转后自然退出
+            script = (
+                "import os, pathlib, time\n"
+                f"p = pathlib.Path({str(log_path)!r})\n"
+                f"t = pathlib.Path({str(rot_tmp)!r})\n"
+                "time.sleep(0.18)\n"
+                "with p.open('a', encoding='utf-8') as f:\n"
+                "    f.write('PROGRESS 50/100 incremental_step\\n')\n"
+                "    f.flush()\n"
+                "time.sleep(0.18)\n"
+                "with p.open('w', encoding='utf-8') as f:\n"
+                "    f.write('PROGRESS 75/100 after_truncate\\n')\n"
+                "    f.flush()\n"
+                "time.sleep(0.18)\n"
+                "t.write_text('PROGRESS 100/100 after_rotate\\n', encoding='utf-8')\n"
+                "os.replace(t, p)\n"
+                "time.sleep(0.12)\n"
+            )
+            proc = subprocess.Popen([sys.executable, "-c", script], start_new_session=True)
+            reaper = threading.Thread(target=proc.wait, daemon=True)
+            reaper.start()
+            self.addCleanup(lambda: (proc.kill() if proc.poll() is None else None, reaper.join(timeout=2.0)))
+
+            sent: list[dict] = []
+
+            def fake_post(url, token, body, timeout=15.0):
+                sent.append(json.loads(json.dumps(body)))
+                return 200, {"ok": True, "warnings": []}
+
+            err_buf = io.StringIO()
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), mock.patch("sys.stderr", err_buf):
+                tr = LE.EphemeralTracker(
+                    url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                    host_id="colab-att", job="att_s1", interval=999,
+                    artifact_dir="/content/work/runs/att_s1", poster=fake_post,
+                )
+                rc = LE.attach_process(proc.pid, tr, log_file=str(log_path), poll_interval=0.05)
+
+            reaper.join(timeout=2.0)
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(len(sent), 2)
+            # 首跳心跳已携带预读 32 KiB 恢复的 [25, 100]（而非超窗旧值或 None）
+            self.assertEqual(sent[0]["jobs"][0]["status"], "running")
+            self.assertEqual(sent[0]["jobs"][0]["progress"], [25, 100])
+            # 终态心跳反映轮转后最终进度与尾行，并注明非子进程无退出码边界
+            last = sent[-1]
+            self.assertTrue(last["closing"])
+            self.assertTrue(last["released"])
+            self.assertIn("非子进程无退出码", last.get("release_reason") or "")
+            self.assertEqual(last["jobs"][0]["status"], "done")
+            self.assertEqual(last["jobs"][0]["rc"], 0)
+            self.assertEqual(last["jobs"][0]["progress"], [100, 100])
+            self.assertEqual(last["jobs"][0]["last_line"], "PROGRESS 100/100 after_rotate")
+            self.assertIn("无法获取非子进程的真实退出码", err_buf.getvalue())
+
+            # 补充验证：无 --log 且启动时日志尚未创建随后创建的场景
+            delayed_log = Path(td) / "delayed.log"
+            script2 = (
+                "import pathlib, time\n"
+                f"p = pathlib.Path({str(delayed_log)!r})\n"
+                "time.sleep(0.15)\n"
+                "p.write_text('PROGRESS 3/3 created_later', encoding='utf-8')\n"
+                "time.sleep(0.12)\n"
+            )
+            proc2 = subprocess.Popen([sys.executable, "-c", script2], start_new_session=True)
+            reaper2 = threading.Thread(target=proc2.wait, daemon=True)
+            reaper2.start()
+            self.addCleanup(lambda: (proc2.kill() if proc2.poll() is None else None, reaper2.join(timeout=2.0)))
+            sent.clear()
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), mock.patch("sys.stderr", io.StringIO()):
+                tr2 = LE.EphemeralTracker(
+                    url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                    host_id="colab-att2", job="att_s2", interval=999, poster=fake_post,
+                )
+                rc2 = LE.attach_process(proc2.pid, tr2, log_file=str(delayed_log), poll_interval=0.05)
+            reaper2.join(timeout=2.0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(sent[-1]["jobs"][0]["progress"], [3, 3])
+            self.assertEqual(sent[-1]["jobs"][0]["last_line"], "PROGRESS 3/3 created_later")
+
+    def test_attach_remote_stop_safe_signaling_grace_kill_and_unassign(self):
+        """远程 stop：独立进程组首进程走 killpg、忽略 SIGTERM 经 grace 强杀并 unassign；非首进程/同组仅 kill(pid) 不误杀宿主。"""
+        # 1) 信号安全护栏：非进程组首进程（宿主 Jupyter/shell 同组）绝不调用 os.killpg
+        with mock.patch.object(LE, "_is_target_alive", return_value=True), \
+                mock.patch.object(os, "getpgid", side_effect=lambda p: 1000 if p == 2000 else 1000), \
+                mock.patch.object(os, "kill") as mk, \
+                mock.patch.object(os, "killpg") as mkg:
+            self.assertTrue(LE._signal_attached(2000, signal.SIGTERM, None))
+            mk.assert_called_once_with(2000, signal.SIGTERM)
+            mkg.assert_not_called()
+
+        # 目标恰好是进程组首进程但与 attach 自身同组时，同样只 kill(pid) 不自杀
+        with mock.patch.object(LE, "_is_target_alive", return_value=True), \
+                mock.patch.object(os, "getpgid", side_effect=lambda p: 2000), \
+                mock.patch.object(os, "kill") as mk, \
+                mock.patch.object(os, "killpg") as mkg:
+            self.assertTrue(LE._signal_attached(2000, signal.SIGTERM, None))
+            mk.assert_called_once_with(2000, signal.SIGTERM)
+            mkg.assert_not_called()
+
+        # 目标是独立进程组首进程（pgid == pid != my_pgid）时，走 killpg 清理整棵训练子进程树
+        with mock.patch.object(LE, "_is_target_alive", return_value=True), \
+                mock.patch.object(os, "getpgid", side_effect=lambda p: 3000 if p == 3000 else 1000), \
+                mock.patch.object(os, "kill") as mk, \
+                mock.patch.object(os, "killpg") as mkg:
+            self.assertTrue(LE._signal_attached(3000, signal.SIGTERM, None))
+            mkg.assert_called_once_with(3000, signal.SIGTERM)
+            mk.assert_not_called()
+
+        # 2) 真实独立进程组首进程忽略 SIGTERM：收到远程 stop 后 grace 到期 SIGKILL，上报 failed 并 unassign
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "print('ready', flush=True); time.sleep(30)",
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        assert proc.stdout is not None
+        self.assertEqual(proc.stdout.readline().strip(), "ready")
+        proc.stdout.close()
+        reaper = threading.Thread(target=proc.wait, daemon=True)
+        reaper.start()
+        self.addCleanup(lambda: (proc.kill() if proc.poll() is None else None, reaper.join(timeout=2.0)))
+
+        sent: list[dict] = []
+
+        def stop_post(url, token, body, timeout=15.0):
+            sent.append(json.loads(json.dumps(body)))
+            if not body.get("closing"):
+                return 200, {"ok": True, "action": "stop", "warnings": []}
+            return 200, {"ok": True, "warnings": []}
+
+        t0 = time.monotonic()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True) as munassign, \
+                mock.patch("sys.stderr", io.StringIO()):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                host_id="colab-stop", job="stop_s1", interval=999,
+                unassign_delay=60.0, poster=stop_post,
+            )
+            rc = LE.attach_process(proc.pid, tr, grace_s=0.15, poll_interval=0.05)
+        elapsed = time.monotonic() - t0
+        reaper.join(timeout=2.0)
+        self.assertLess(elapsed, 3.0, f"忽略 SIGTERM 的补挂进程未在宽限期被强杀：elapsed={elapsed:.2f}s")
+        self.assertEqual(rc, 137)
+        self.assertTrue(sent[-1]["closing"])
+        self.assertEqual(sent[-1]["jobs"][0]["status"], "failed")
+        self.assertEqual(sent[-1]["jobs"][0]["rc"], 137)
+        self.assertEqual(sent[-1].get("release_reason"), "看板远程停止并释放")
+        # 远程 stop 跳过 unassign_delay 并立即调用 unassign_runtime
+        munassign.assert_called_once()
+
+        # 3) 本地 SIGINT 脱离监控：不杀目标外部进程、不触发 unassign
+        proc_keep = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True)
+        self.addCleanup(lambda: (proc_keep.kill() if proc_keep.poll() is None else None, proc_keep.wait()))
+        sent.clear()
+
+        def _send_int():
+            time.sleep(0.15)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        th_int = threading.Thread(target=_send_int, daemon=True)
+        th_int.start()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True) as munassign2, \
+                mock.patch("sys.stderr", io.StringIO()) as err_buf:
+            tr_det = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                host_id="colab-det", job="det_s1", interval=999, unassign=True,
+                poster=lambda u, t, b, timeout=15.0: (sent.append(b), (200, {"ok": True, "warnings": []}))[1],
+            )
+            rc_det = LE.attach_process(proc_keep.pid, tr_det, poll_interval=0.05)
+        th_int.join(timeout=2.0)
+        self.assertEqual(rc_det, 128 + signal.SIGINT)
+        self.assertIsNone(proc_keep.poll(), "本地中断 attach 绝不可误杀外部目标进程")
+        munassign2.assert_not_called()
+        self.assertIn("未终止目标进程", err_buf.getvalue())
+        proc_keep.terminate()
+        proc_keep.wait(timeout=2.0)
+
+    def test_attach_remote_stop_waits_for_pgroup_children_and_kills_on_grace(self):
+        """Codex P2-1 回归：独立进程组首进程提前退出时，必须继续等待组内子进程收尾，到期再 SIGKILL 清理后才 unassign。"""
+        # 1) Linux 假 /proc 下 _is_pgroup_alive 识别同组活跃子进程，并过滤僵尸态与早于组长的进程
+        def _stat_line(pid: int, comm: str, state: str, pgrp: int, starttime: int) -> str:
+            mid = [state, "1", str(pgrp), str(pgrp), "0", "-1", "4194304",
+                   "10", "0", "0", "0", "5", "2", "0", "0", "20", "0", "1", "0"]
+            return f"{pid} ({comm}) " + " ".join(mid) + f" {starttime} 1024 10 0\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "4322"
+            cdir.mkdir()
+            # 僵尸子进程不计活跃
+            (cdir / "stat").write_text(_stat_line(4322, "worker", "Z", 4321, 10050), encoding="utf-8")
+            self.assertFalse(LE._is_pgroup_alive(4321, expected_starttime=10000, proc_root=td))
+            # 早于组长启动时刻的不计活跃（防 PGID 异常碰撞）
+            (cdir / "stat").write_text(_stat_line(4322, "old", "S", 4321, 9000), encoding="utf-8")
+            self.assertFalse(LE._is_pgroup_alive(4321, expected_starttime=10000, proc_root=td))
+            # 同组活跃子进程计为存活
+            (cdir / "stat").write_text(_stat_line(4322, "worker", "S", 4321, 10050), encoding="utf-8")
+            self.assertTrue(LE._is_pgroup_alive(4321, expected_starttime=10000, proc_root=td))
+
+        # 2) 真实独立父进程启动忽略 SIGTERM 的子进程，父进程收到 SIGTERM 立刻退出：
+        #    attach 必须等满 grace_s 再发 SIGKILL 杀掉子进程，返回 137 且之后才调 unassign
+        with tempfile.TemporaryDirectory() as td:
+            child_pid_file = Path(td) / "child.pid"
+            parent_script = (
+                "import os, pathlib, signal, subprocess, sys, time\n"
+                "child = subprocess.Popen([\n"
+                "    sys.executable, '-c',\n"
+                "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+                "    'print(\"child_ready\", flush=True); time.sleep(30)',\n"
+                "], stdout=subprocess.PIPE, text=True)\n"
+                "assert child.stdout.readline().strip() == 'child_ready'\n"
+                "child.stdout.close()\n"
+                f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+                "signal.signal(signal.SIGTERM, lambda s, f: os._exit(0))\n"
+                "print('parent_ready', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            parent = subprocess.Popen(
+                [sys.executable, "-c", parent_script],
+                stdout=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            assert parent.stdout is not None
+            self.assertEqual(parent.stdout.readline().strip(), "parent_ready")
+            parent.stdout.close()
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            reaper = threading.Thread(target=parent.wait, daemon=True)
+            reaper.start()
+
+            def _cleanup_pg():
+                try:
+                    os.killpg(parent.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                reaper.join(timeout=2.0)
+
+            self.addCleanup(_cleanup_pg)
+
+            events: list[str] = []
+
+            def stop_post(url, token, body, timeout=15.0):
+                if not body.get("closing"):
+                    return 200, {"ok": True, "action": "stop", "warnings": []}
+                events.append("closing")
+                return 200, {"ok": True, "warnings": []}
+
+            def fake_unassign():
+                # 调用 unassign 时子进程必须已被彻底清理
+                events.append("unassign:" + ("alive" if LE._pid_alive_kill(child_pid) else "dead"))
+                return True
+
+            t0 = time.monotonic()
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                    mock.patch.object(LE, "unassign_runtime", side_effect=fake_unassign), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                tr = LE.EphemeralTracker(
+                    url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                    host_id="colab-pgkill", job="pg_kill", interval=999, poster=stop_post,
+                )
+                rc = LE.attach_process(parent.pid, tr, grace_s=0.25, poll_interval=0.05)
+            elapsed = time.monotonic() - t0
+            reaper.join(timeout=2.0)
+            self.assertGreaterEqual(elapsed, 0.2, f"未等待独立进程组子进程满 grace 即提前退出：elapsed={elapsed:.3f}s")
+            self.assertLess(elapsed, 3.0)
+            self.assertEqual(rc, 137)
+            self.assertFalse(LE._pid_alive_kill(child_pid), "宽限期到期后独立进程组残留子进程仍存活")
+            self.assertEqual(events, ["closing", "unassign:dead"])
+
+        # 3) 真实独立父进程提前退出、子进程在 grace 内写完 checkpoint 优雅退出：等子进程写完才 unassign 并返回 143
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_file = Path(td) / "ckpt.done"
+            child_script = Path(td) / "child_ckpt.py"
+            child_script.write_text(
+                "import pathlib, signal, sys, time\n"
+                "def h(s, f):\n"
+                "    time.sleep(0.18)\n"
+                f"    pathlib.Path({str(ckpt_file)!r}).write_text('saved', encoding='utf-8')\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, h)\n"
+                "print('child_ready', flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            parent_script2 = (
+                "import os, signal, subprocess, sys, time\n"
+                f"child = subprocess.Popen([sys.executable, {str(child_script)!r}], stdout=subprocess.PIPE, text=True)\n"
+                "assert child.stdout.readline().strip() == 'child_ready'\n"
+                "child.stdout.close()\n"
+                "signal.signal(signal.SIGTERM, lambda s, f: os._exit(0))\n"
+                "print('parent_ready', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            parent2 = subprocess.Popen(
+                [sys.executable, "-c", parent_script2],
+                stdout=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            assert parent2.stdout is not None
+            self.assertEqual(parent2.stdout.readline().strip(), "parent_ready")
+            parent2.stdout.close()
+            reaper2 = threading.Thread(target=parent2.wait, daemon=True)
+            reaper2.start()
+
+            def _cleanup_pg2():
+                try:
+                    os.killpg(parent2.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                reaper2.join(timeout=2.0)
+
+            self.addCleanup(_cleanup_pg2)
+
+            ckpt_at_unassign: list[bool] = []
+
+            def fake_unassign2():
+                ckpt_at_unassign.append(ckpt_file.is_file())
+                return True
+
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                    mock.patch.object(LE, "unassign_runtime", side_effect=fake_unassign2), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                tr2 = LE.EphemeralTracker(
+                    url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                    host_id="colab-pgok", job="pg_ok", interval=999,
+                    poster=lambda u, t, b, timeout=15.0: (
+                        (200, {"ok": True, "action": "stop", "warnings": []})
+                        if not b.get("closing")
+                        else (200, {"ok": True, "warnings": []})
+                    ),
+                )
+                rc2 = LE.attach_process(parent2.pid, tr2, grace_s=1.5, poll_interval=0.05)
+            reaper2.join(timeout=2.0)
+            self.assertEqual(rc2, 143)
+            self.assertEqual(ckpt_at_unassign, [True], "子进程尚未写完 checkpoint 即提前触发 unassign")
+
+    def test_attach_detach_disables_inflight_stop_callback(self):
+        """Codex P2-2 回归：本地 SIGINT 脱离监控时，在途心跳随后返回 action='stop' 绝不可误杀目标进程。"""
+        proc_keep = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True)
+        self.addCleanup(lambda: (proc_keep.kill() if proc_keep.poll() is None else None, proc_keep.wait()))
+
+        post_entered = threading.Event()
+        post_done = threading.Event()
+
+        def slow_stop_post(url, token, body, timeout=15.0):
+            post_entered.set()
+            time.sleep(0.18)
+            post_done.set()
+            return 200, {"ok": True, "action": "stop", "warnings": []}
+
+        def _send_int_while_inflight():
+            self.assertTrue(post_entered.wait(timeout=2.0))
+            time.sleep(0.03)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        th_int = threading.Thread(target=_send_int_while_inflight, daemon=True)
+        th_int.start()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True) as munassign, \
+                mock.patch("sys.stderr", io.StringIO()) as err_buf:
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                host_id="colab-det-race", job="det_race", interval=999,
+                start_wait=0.0, unassign=True, poster=slow_stop_post,
+            )
+            rc = LE.attach_process(proc_keep.pid, tr, poll_interval=0.05)
+        th_int.join(timeout=2.0)
+        # 等在途心跳彻底返回并尝试触发回调，确认目标进程仍完好存活
+        self.assertTrue(post_done.wait(timeout=2.0))
+        time.sleep(0.08)
+        self.assertEqual(rc, 128 + signal.SIGINT)
+        self.assertIsNone(proc_keep.poll(), "本地脱离监控期间在途心跳返回 stop 误杀了目标进程")
+        munassign.assert_not_called()
+        self.assertIn("未终止目标进程", err_buf.getvalue())
+        proc_keep.terminate()
+        proc_keep.wait(timeout=2.0)
+
+    def test_save_colab_online_count_and_sync_colab_usage_hint(self):
+        """#533：save_colab / POST /api/ephemeral/colab 返回只读 online_count（不落盘），sync_colab_usage 按需提示 attach。"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        hosts_file = root / "hosts.toml"
+        hosts_file.write_text('[[hosts]]\nid = "srv-a"\nssh = "root@192.0.2.1"\n')
+        env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(root / "state"),
+            "LABMON_HOSTS": str(hosts_file),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        p_started = mock.patch.dict(DP.RUNNING, {"started": 0})
+        p_started.start()
+        self.addCleanup(p_started.stop)
+        srv = FX.board(self, scopes=("read", "project"), name="boss", role="admin")
+        base = f"http://127.0.0.1:{srv.server_port}"
+        boss_tok = os.environ["LABMON_TOKEN"]
+        amy_tok = FX.make_token("amy", role="user", scopes=("read", "project"))
+        bob_tok = FX.make_token("bob", role="user", scopes=("read", "project"))
+        _reg_project("proj-a", "amy", "Amy 项目")
+        _reg_project("proj-b", "bob", "Bob 项目")
+        srv.sync()
+
+        def _post(path: str, body: dict, token: str):
+            req = urlreq.Request(
+                base + path,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlreq.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+
+        # 1) bob 有 1 台在线实例，amy 无在线实例：amy 同步时 online_count 为 0（严格按用户隔离且不落盘）
+        code, _ = _post("/api/ephemeral/push", _sample_payload(host_id="colab-bob-1", project="proj-b"), bob_tok)
+        self.assertEqual(code, 200)
+        saved_a = EP.save_colab("amy", {"balance": 80.0, "rate": 1.96, "active": 1})
+        self.assertEqual(saved_a["online_count"], 0)
+        # 零新增持久状态：落盘 JSON 与 get_colab() 均不含 online_count
+        self.assertNotIn("online_count", ST.load_json(EP._user_colab_file("amy"), {}))
+        self.assertNotIn("online_count", EP.get_colab("amy"))
+
+        # HTTP 响应同样附带只读 online_count
+        code, res_http = _post("/api/ephemeral/colab", {"balance": 79.0, "rate": 1.96, "active": 1}, amy_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(res_http["online_count"], 0)
+        self.assertEqual(res_http["colab"]["online_count"], 0)
+        # 管理员同步不计入普通用户 bob 的实例
+        code, res_boss = _post("/api/ephemeral/colab", {"balance": 99.0, "rate": 0.0, "active": 0}, boss_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(res_boss["online_count"], 0)
+
+        # 2) CLI sync_colab_usage：active=1 > online_count=0 -> 追加一行 attach 补挂提示
+        client_toml = root / "client.toml"
+        client_toml.write_text(f'[[servers]]\nurl = "{base}"\n')
+
+        def _make_fake_colab(name: str, active: int, rate: float = 1.96) -> Path:
+            p = root / name
+            p.write_text(
+                "#!/bin/sh\n"
+                "echo 'Current balance: 75.50 compute units'\n"
+                f"echo 'Usage rate: {rate} compute units/hr'\n"
+                f"echo 'Active assignments: {active}'\n"
+            )
+            p.chmod(0o755)
+            return p
+
+        fake_a1 = _make_fake_colab("colab_a1", active=1)
+        fake_a2 = _make_fake_colab("colab_a2", active=2)
+        fake_a0 = _make_fake_colab("colab_a0", active=0, rate=0.0)
+
+        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(client_toml), "LABMON_TOKEN": amy_tok}):
+            out1 = io.StringIO()
+            with mock.patch("sys.stdout", out1):
+                rc1 = EP.sync_colab_usage(colab_bin=str(fake_a1))
+            self.assertEqual(rc1, 0)
+            lines1 = [ln for ln in out1.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines1), 2)
+            self.assertIn("labmon_ephemeral.py attach --pid <PID> [--log <PATH>]", lines1[1])
+            self.assertIn("1 台活跃 Colab 实例", lines1[1])
+            self.assertIn("仅在线 0 台", lines1[1])
+
+            # 3) amy 上线 1 台临时主机后：active=1 <= online_count=1 -> 不打印 attach 提示
+            code, _ = _post("/api/ephemeral/push", _sample_payload(host_id="colab-amy-1", project="proj-a"), amy_tok)
+            self.assertEqual(code, 200)
+            out2 = io.StringIO()
+            with mock.patch("sys.stdout", out2):
+                rc2 = EP.sync_colab_usage(colab_bin=str(fake_a1))
+            self.assertEqual(rc2, 0)
+            lines2 = [ln for ln in out2.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines2), 1)
+            self.assertNotIn("attach", out2.getvalue())
+
+            # active=0 <= online_count=1 -> 同样不打印多余提示
+            out3 = io.StringIO()
+            with mock.patch("sys.stdout", out3):
+                rc3 = EP.sync_colab_usage(colab_bin=str(fake_a0))
+            self.assertEqual(rc3, 0)
+            self.assertEqual(len([ln for ln in out3.getvalue().splitlines() if ln.strip()]), 1)
+            self.assertNotIn("attach", out3.getvalue())
+
+            # active=2 > online_count=1 -> 再次提示补挂
+            out4 = io.StringIO()
+            with mock.patch("sys.stdout", out4):
+                rc4 = EP.sync_colab_usage(colab_bin=str(fake_a2))
+            self.assertEqual(rc4, 0)
+            lines4 = [ln for ln in out4.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines4), 2)
+            self.assertIn("labmon_ephemeral.py attach --pid <PID> [--log <PATH>]", lines4[1])
+            self.assertIn("2 台活跃 Colab 实例", lines4[1])
+            self.assertIn("仅在线 1 台", lines4[1])
 
 
 if __name__ == "__main__":

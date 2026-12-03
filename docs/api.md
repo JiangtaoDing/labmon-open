@@ -404,7 +404,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 面向 Google Colab 等无 SSH 入口、无实验室共享盘的短生命周期 GPU / TPU / CPU 实例。采用纯推模式监控上报，不另起远程队列调度、文件同步或源码版本服务，也绝不托管个人 Google OAuth 凭据。
 
-- **下载零依赖客户端**：`GET /api/client/ephemeral.py`（`read` 作用域，与 `install.sh` 同属免租约只读静态分发），返回 `labmon/labmon_ephemeral.py`（Python 3.8+ 纯标准库，支持 CLI `run`、`--ca` / `LABMON_CA`、`--unassign`、`--unassign-delay <sec>` 延迟释放兜底、TPU/CPU 自动识别与 Notebook `track()` 上下文管理器）。
+- **下载零依赖客户端**：`GET /api/client/ephemeral.py`（`read` 作用域，与 `install.sh` 同属免租约只读静态分发），返回 `labmon/labmon_ephemeral.py`（Python 3.8+ 纯标准库，支持 CLI `run`、`attach --pid <PID> [--log <PATH>]` 零中断补挂在跑进程、`--ca` / `LABMON_CA`、`--unassign`、`--unassign-delay <sec>` 延迟释放兜底、TPU/CPU 自动识别与 Notebook `track()` 上下文管理器；`attach` 与 `run` 共用公共参数与心跳/远程停机/释放逻辑，Linux 校验 `/proc/<pid>/stat` 启动时钟与非僵尸态防 PID 复用，可选 `--log` 预读末尾 32 KiB 恢复进度并增量追读，远程 `stop` 仅定向终止目标进程或其独立进程组不误杀宿主；非子进程无法获取真实退出码，目标自然退出后按监控收尾上报 `rc=0`）。
 - **上报心跳与任务状态**：`POST /api/ephemeral/push`（`project` 作用域，`Authorization: Bearer <令牌>`，公网/内网入口均可用，备用看板回 409 `standby`）。
   - 请求体须为 JSON 对象，上限 **128 KiB**（超限回 413）：
     ```jsonc
@@ -445,7 +445,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
   - **近期用量汇总（#395）**：`GET /api/ephemeral/usage?days=7|30`（`read` 作用域，缺省 `days=7`，其他值回 400）。合并近 `days` 天（按本地自然日分桶）内 `usage/*.jsonl` 中 `queue == "ephemeral"` 的历史行与当前在线临时主机的 `running` 任务（跨天按每日交集切分）；普通用户严格按 `users.access(who).projects` 过滤，绝不泄露他人临时主机数据。返回 `{days, since, until, total_gpu_hours, total_cu, unrated_hours, jobs_done, jobs_failed, jobs_running, instance_count, daily: [{date, label, gpu_hours, cu, unrated_hours, jobs}], instances: [{host_id, accel, gpu_hours, cu, unrated_hours, jobs_done, jobs_failed, jobs_running, projects, last_active}]}`；历史无 `cu_rate` 的行单独累计到 `unrated_hours`，绝不瞎估 CU。
 - **个人 Colab 额度摘要与本机同步（#281、#288、#468、#520）**：按登录用户隔离存在 `<state_dir>/ephemeral/users/<user>.json`（绝不写入 `hosts.toml`）。
   - `GET /api/ephemeral/colab`（`read` 作用域）：读取当前登录用户自己的 `{balance, rate, active, updated, expire_at, last_ended_at}`（`GET /api/me` 同样带 `colab` 字段；历史落盘 JSON 中可能残留的 `enabled` 字段读取时安全忽略；`last_ended_at` 为只读派生字段，记录归属该用户的已结束 Colab 实例最大结束时间戳，在释机、心跳超时或清理时单调持久化并在无锁读路径合并现存记录，绝不擅自归零落盘 `rate`/`active`，供前端弱化过期快照）。
-  - `POST /api/ephemeral/colab`（`project` 作用域或浏览器会话，上限 8 KiB，走 `lease.need`）：增量合并保存本人字段（`balance` 剩余 CU、`rate` 当前 CU/hr、`active` 活跃实例数、`expire_at` 手动到期日/刷新日接受 `YYYY-MM-DD` 或 Unix 时间戳）；当本次同步携带 `active == 1` 且 `rate > 0`，且本人所属项目下恰好仅有 1 台在线临时主机且其 `cu_rate` 为空时，自动将该实测速率回填为该实例的 `cu_rate`（已有显式 `cu_rate` 不覆盖，多台在线或他人项目绝不回填）。本机命令行可直接跑 `labmon colab sync [--colab-bin PATH] [--dry-run]` 自动调用 `colab usage` 解析并推送。
+  - `POST /api/ephemeral/colab`（`project` 作用域或浏览器会话，上限 8 KiB，走 `lease.need`）：增量合并保存本人字段（`balance` 剩余 CU、`rate` 当前 CU/hr、`active` 活跃实例数、`expire_at` 手动到期日/刷新日接受 `YYYY-MM-DD` 或 Unix 时间戳）；响应附带只读字段 `online_count`（当前用户在看板在线的临时主机数，复用 `mine_online` 现算不落盘）；当本次同步携带 `active == 1` 且 `rate > 0`，且本人所属项目下恰好仅有 1 台在线临时主机且其 `cu_rate` 为空时，自动将该实测速率回填为该实例的 `cu_rate`（已有显式 `cu_rate` 不覆盖，多台在线或他人项目绝不回填）。本机命令行可直接跑 `labmon colab sync [--colab-bin PATH] [--dry-run]` 自动调用 `colab usage` 解析并推送，若 `active > online_count` 则在终端追加一行提示引导用 `labmon_ephemeral.py attach` 补挂监控。
   - **严格按人隔离与自动展示**：全局快照本身不含任何人的 `my_colab`；`users.view` 仅为当前登录用户本人注入 `my_colab`——当该用户存在已同步的个人余额/更新时间/到期日/活跃实例、归属本人的 Colab 临时主机或 Colab 用量历史时自动返回个人摘要，从未用过 Colab 则为 `None`（总览自动隐藏）；其他用户与管理员均不可见他人的个人 Colab 额度；删除账号时同步清理该状态文件。
 
 ### 出站 HTTPS Agent 主机通道（#402）
