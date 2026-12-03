@@ -112,7 +112,7 @@ th { font-size: 12.5px; color: var(--muted); font-weight: 500; }
 .box.go h3 { color: var(--agent); } .box.wait h3 { color: var(--human); }
 .box ul { margin: 0; }
 
-/* 14 维 */
+/* 16 维 */
 .dims { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 0 28px; margin-top: 8px; }
 .dim { display: grid; grid-template-columns: 2em minmax(0, 1fr); gap: 0 8px; padding: 9px 0; border-bottom: 1px solid var(--line); }
 .dim .no { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--muted); padding-top: 1px; }
@@ -147,7 +147,7 @@ html { scroll-behavior: smooth; }
     <a href="#tiers">分 0–4 档</a>
     <a href="#roles">角色与强度档</a>
     <a href="#lists">三类问题</a>
-    <a href="#dims">影响清单 14 维</a>
+    <a href="#dims">影响清单 16 维</a>
     <a href="#handoff">交接与上下文</a>
     <a href="#experiment">实验会话报问题</a>
     <a href="#hard">硬约束</a>
@@ -264,7 +264,7 @@ html { scroll-behavior: smooth; }
 
   <ol class="steps prose">
     <li><div><b>分诊、开 Issue、定档。</b>总控会话开 Issue 并凭正文定档、决定合不合批，拿不准就往高一档放。凡 <code>issue_watch.py</code> 捕获的新问题报告（<a href="#experiment">见下</a>）或非维护者提交的新 GitHub Issue（默认带 <code>needs-triage</code>），总控先按需派发一只只读<b>分诊子代理（Triage）</b>（单条或整批一次审完即回收，不常驻）执行 4 步核查：三处查重（公开仓库 open/近期 closed Issue 与在途 PR、本地私有台账 <code>triage.jsonl</code>、同批互查）、只读事实核实、范围门槛裁决、输出五态裁决（<code>ACCEPT_AUTO</code> / <code>ACCEPT_NEED_APPROVAL</code> / <code>DUPLICATE</code> / <code>OUT_OF_SCOPE</code>（含 <code>WONTFIX</code>）/ <code>NEED_INFO</code>）并落账。仅 <code>ACCEPT_AUTO</code> 自动开工；功能/边界类走 <code>ACCEPT_NEED_APPROVAL</code> 等维护者拍板；拦截项私有留痕并一行简报维护者。改工作流本身的打 <code>workflow</code> 标签；实现者发现超出本档时在 Issue 上写一句再升档，只升不降。</div></li>
-    <li><div><b>设计说明。</b>第 2 档每个 Issue 写一条“根因 + 改法”评论。第 3、4 档按 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#设计说明模板">模板</a> 写：目标与证据、参考的现有做法、方案、通用机制还是个案适配、失败与边界场景（先用测试桩试）、<a href="#dims">14 维</a>影响（第 3 档只展开涉及的维度，其余一行“无关：维度号 + 理由”）。问题分<a href="#lists">三类</a>：自己定、按推荐先做、必须等。</div></li>
+    <li><div><b>设计说明。</b>第 2 档每个 Issue 写一条“根因 + 改法”评论。第 3、4 档按 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#设计说明模板">模板</a> 写：目标与证据、参考的现有做法、方案、通用机制还是个案适配、失败与边界场景（先用测试桩试）、<a href="#dims">16 维</a>影响（第 3 档只展开涉及的维度，其余一行“无关：维度号 + 理由”）。问题分<a href="#lists">三类</a>：自己定、按推荐先做、必须等。</div></li>
     <li><div><b>维护者定。</b>只有“必须等”的停在这里，不设超时自动通过；自己定的写证据，按推荐先做的接着实现、在 PR 正文列出。第 3 档没有“必须等”的就不停。批复由总控会话把原话贴回 Issue。</div></li>
     <li><div><b>worktree 实现。</b>第 3 档由同一个 agent 从设计做到实现，第 4 档的设计者定了也接着实现，不中途换人。主 checkout 只放 main。代码、测试、文档在同一个分支改；概念先查<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/concepts.md">唯一实现表</a>（<code>docs/concepts.md</code>，不随 AGENTS.md 自动加载），取代旧做法时同一次提交删掉旧的。一批里每个 Issue 一个提交，提交信息带号。</div></li>
     <li><div><b>PR 与 CI。</b>按 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/.github/pull_request_template.md">PR 模板</a>写档位、每个号各一个关键字（<code>Closes #66, closes #72</code>）、按 Issue 分节的影响清单、按推荐先做的决定、测试与文档。开 PR 前必过<b>机械化自检 3 件套</b>：① 文档四件套核对（改用户可见行为/权限必查 <code>docs/workbench.md</code>、<code>docs/api.md</code>、<code>docs/intro.html</code>、<code>labmon/overview_js/help.js</code>）；② 跨模块消费上游结构（如 <code>_host_entry()</code>、<code>collect()</code>）的函数必补真实上游构造器集成断言（含配置态与快照态分类等价性，不只用手写简化 mock dict）；③ 新增或改写概念判定函数必做全仓 <code>/usr/bin/grep</code> 清除残余手写判断。开 PR 或推新提交后，先查 PR 可合并状态（<code>gh pr view N --json mergeable,mergeStateStatus</code>）：冲突时 CI 不触发，须先变基；推完约 5 分钟仍 <code>no checks reported</code> 查状态与运行记录排查不干等。CI 在 Linux 跑整套测试与 flake8，另用 Python 3.8 编译导入 worker 与探针；实现者在前台 <code>gh pr checks N --watch</code> 等完。</div></li>
@@ -286,7 +286,7 @@ html { scroll-behavior: smooth; }
         <tr><td class="lvl">1 直接提交 main</td><td>文档措辞、补测试、单点小修（错字、一处判断写反、漏了转义）；维护者点名的纯视觉调整</td><td>worktree 里改 → 测试（视觉的跑 <code>tests.test_pages</code> 加内置浏览器离线预览，验收标签用完即关）→ 推 main → 随下一批部署</td><td>按<a href="#roles">角色表</a>选实现者</td></tr>
         <tr><td class="lvl">2 小改</td><td>页面显示或交互的局部 bug、告警文字；不改数据契约，不碰准入、推演、保活、借用、平台操作；每个 Issue 不到约 100 行</td><td>核实 → “根因 + 改法”评论（不等）→ 每个 Issue 一个提交 → 一个 PR → 审查 → 合并 → 进部署批。日常单个 Issue 不为凑批而等；同一块代码有没合并的 PR 就并进去；攒下来的一批最多 4 个、约 300 行</td><td>按<a href="#roles">角色表</a>选实现者</td></tr>
         <tr><td class="lvl">3 标准</td><td>改行为但局限在一两个模块；页面新功能（显示的数据变了）</td><td>核实 → 设计说明（只展开涉及的维度）→ 没有“必须等”的就不停 → 实现 → PR → 审查 → 合并 → 进部署批</td><td>同一个 agent 从设计做到实现</td></tr>
-        <tr><td class="lvl">4 核心</td><td>调度（准入、放行顺序、推演、估计、CPU 与内存记账）、保活、借用、平台操作、跨主机、数据契约；新功能方向、页面布局</td><td>设计说明（14 维逐个写）→ 只等“必须等”的，其余按推荐先做 → 实现 → PR → 审查 → 修阻塞 → 修复复核（只在兜底审查、且修复动到核心逻辑时）→ 合并 → 进部署批。一个 Issue 一个 PR；跨多个正交切面的核心改动优先按“底层唯一分类/权限 → 上层投影/界面”拆成串联小 PR</td><td>按<a href="#roles">角色表</a>选设计者，定了接着实现</td></tr>
+        <tr><td class="lvl">4 核心</td><td>调度（准入、放行顺序、推演、估计、CPU 与内存记账）、保活、借用、平台操作、跨主机、数据契约；新功能方向、页面布局</td><td>设计说明（16 维逐个写）→ 只等“必须等”的，其余按推荐先做 → 实现 → PR → 审查 → 修阻塞 → 修复复核（只在兜底审查、且修复动到核心逻辑时）→ 合并 → 进部署批。一个 Issue 一个 PR；跨多个正交切面的核心改动优先按“底层唯一分类/权限 → 上层投影/界面”拆成串联小 PR</td><td>按<a href="#roles">角色表</a>选设计者，定了接着实现</td></tr>
       </tbody>
     </table>
   </div>
@@ -385,8 +385,8 @@ html { scroll-behavior: smooth; }
 </section>
 
 <section id="dims">
-  <h2>影响清单 14 维</h2>
-  <p class="prose">设计说明逐维写影响，审查按同一张清单核对。最常漏的是多主机、真放行与推演。每一维的问题、相关代码与漏过的例子在 interactions.md 里。</p>
+  <h2>影响清单 16 维</h2>
+  <p class="prose">设计说明逐维写影响，审查按同一张清单核对。最常漏的是多主机、真放行与推演、多用户权限隔离与共有算力池。每一维的问题、相关代码与漏过的例子在 interactions.md 里。</p>
   <div class="dims">
     <div class="dim"><span class="no">1</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#1-多主机">多主机</a><p>别的主机要不要知道（状态字段、<code>peers</code>）；那台 worker 不在时怎么算。</p></div></div>
     <div class="dim"><span class="no">2</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#2-同机多项目">同机多项目</a><p>按项目 id 认；公平份额、focus、放行顺序受不受影响。</p></div></div>
@@ -401,7 +401,9 @@ html { scroll-behavior: smooth; }
     <div class="dim"><span class="no">11</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#11-数据契约">数据契约</a><p>状态、快照、用量行、主机清单加了什么字段，旧数据怎么办；服务器上用 Python 3.8。</p></div></div>
     <div class="dim"><span class="no">12</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#12-呈现与告警">呈现与告警</a><p>在哪看到；告警会唤醒谁，会不会在任务空档误报、会不会重复。</p></div></div>
     <div class="dim"><span class="no">13</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#13-实验会话侧">实验会话侧</a><p>SKILL 要不要改；wait 消息会不会漏；实验会话会不会误判、想绕开。</p></div></div>
-    <div class="dim"><span class="no">14</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#14-硬约束">硬约束</a><p>逐条对照「只守真会出事的规则」，见<a href="#hard">下面</a>。</p></div></div>
+    <div class="dim"><span class="no">14</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#14-硬约束">硬约束</a><p>逐条对照「只守真会出事的规则」、主备服务租约与热路径缓存/唤醒性能边界，见<a href="#hard">下面</a>。</p></div></div>
+    <div class="dim"><span class="no">15</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#15-多用户权限与隔离">多用户、权限与隔离</a><p>4 种身份与 3 类视图边界、跨机聚合裁剪与防撞名、<code>serve.ROUTES</code> 鉴权、<code>(who.name, who.role)</code> 防串缓存与双序断言。</p></div></div>
+    <div class="dim"><span class="no">16</span><div><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/interactions.md#16-共有算力池与多主机形态">共有算力池与多主机形态</a><p>独占/开放池、<code>pool.tick</code> 与 <code>rebalance</code> 分工、权重份额与纯池闭环；独立机、出站 Agent、临时主机的适用边界。</p></div></div>
   </div>
 </section>
 
@@ -466,7 +468,7 @@ html { scroll-behavior: smooth; }
   <p class="prose">取自 Issue #1 的调研（11-04 至 11-08 的 155 个提交与维护者的约 215 条消息），取调研表按影响排的前九条。</p>
   <div class="rows">
     <div class="row hd"><div>痛点</div><div>对应措施</div></div>
-    <div class="row"><div>设计漏看和现有功能的相互影响，几乎都是维护者追问“是否考虑了”才发现；占位任务与依赖连改 4 次。</div><div>14 维影响清单写进设计说明；审查逐维对照（Codex，或全新子 agent 兜底）。</div></div>
+    <div class="row"><div>设计漏看和现有功能的相互影响，几乎都是维护者追问“是否考虑了”才发现；占位任务与依赖连改 4 次。</div><div>16 维影响清单写进设计说明；审查逐维对照（Codex，或全新子 agent 兜底）。</div></div>
     <div class="row"><div>借用流程把工作区里改到一半的 worker 传上服务器，启动就崩（23df73d）。</div><div>一个工作单元一个 worktree；主 checkout 只放 main；只部署 main 上已提交的版本，部署只由一个 agent 做。</div></div>
     <div class="row"><div>验证不充分就报完成：远端退出码恒为 0，worker 崩了也显示“已拉起”（5497dd9）。</div><div>部署后核对清单写死，看 worker 状态里的 <code>t</code>；改页面用离线预览看两档宽度。</div></div>
     <div class="row"><div>实验会话直接改 labmon 或绕开问题，还把错误判断写进了 SKILL（f460888）。</div><div><code>from-experiment</code> Issue；不许绕开；开发 agent 先核实证据。</div></div>

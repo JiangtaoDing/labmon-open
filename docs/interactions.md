@@ -1,6 +1,6 @@
 # 影响清单：改一处要对照的维度
 
-第 3、4 档的改动（新功能、改行为的修复等，分档见 [AGENTS.md「怎么开发」](../AGENTS.md#怎么开发)）在动手前写设计说明，按下面 14 个维度写影响：
+第 3、4 档的改动（新功能、改行为的修复等，分档见 [AGENTS.md「怎么开发」](../AGENTS.md#怎么开发)）在动手前写设计说明，按下面 16 个维度写影响：
 第 4 档逐个写；第 3 档只展开涉及的维度，其余一行写“无关：维度号 + 理由”。第 2 档不写设计说明，只写“根因 + 改法”评论，影响清单在 PR 正文里勾。
 若改动涉及改掉一个全局前提（如将“一条清单 = 一条串行车道”改为并行窗口、将单卡扩展到多卡、将单机扩展到跨机等），必须用 `/usr/bin/grep` 检索并列出该前提的全部消费方，逐处标明“已支持 / 需改 / 无关 + 理由”，避免局部打补丁。
 设计说明写在 Issue 评论里；里面的问题分自己定、按推荐先做、必须等三类，只有“必须等”的等维护者定了再写那部分代码
@@ -205,16 +205,81 @@
 逐条对照 [AGENTS.md「只守真会出事的规则」](../AGENTS.md#只守真会出事的规则)：
 
 - 平台只做像人的操作、验证码由用户输入、验证时不点真平台的最后一步。
+- 主/备服务租约（只有主动东西）：两个看板服务同时跑时，采集、写 worker 输入、平台操作、借用、配置写回、发通知等一切主动动作必须先过 `lease.need` 或 `lease.primary`（备用节点写请求经 `serve.Handler._standby` 返回 409 `standby`）；新增主动动作或后台循环必核租约门。
 - ssh 不新建连接：一律 `lan.ssh_run`；这件事会不会让每轮多一次连接。
+- 热路径性能与缓存边界：
+  - 进程内缓存必须有容量/内存上限并按稳定逻辑键原地覆写（如 `state.cached_json` 的 `_SNAP_CACHE_MAX`、`state.cached_rows` 的 `_ROWS_CACHE_MAX` 与 16 MiB 原始字节预算、`serve._ver_cache_put` 按逻辑键原地覆写 `(ver_sig, packed)`），禁止把不断变化的版本/mtime 元组直接当作字典键导致 RSS 长期爬坡。
+  - 唤醒与落盘必须防抖、收敛到精确状态跃迁（如 `agent.sync_wakes` 仅在真实状态跃迁时唤醒采集、`collect._should_persist_hist` 写盘防抖），禁止高频心跳或轮询无条件触发全量重算导致 CPU 空转。
+  - 禁止在热路径或调度循环中发起无短路串行远端探测：例如 `pool.tick` 在全池主机均满载时必须短路跳过，严禁对每条待放清单串行发 SSH `fit` 风暴；HTTP 高频读路径按需拆分重字段并复用 `ETag`/`304` 与前端 `visPoll` 后台暂停轮询。
 - 服务器上不冗余扫盘：能用元数据就不遍历；临时文件放 `/tmp`，共享盘只写结果与日志。
-- 不直接 kill 保活；组内别人的服务器只读（例外只有保活守护与借用，范围见 AGENTS.md）。
+- 不直接 kill 保活；组内别人的服务器只读（例外只有保活守护、借用、扫本地盘、临期强制续租与异常停机自动拉起，范围见 AGENTS.md）。
 - 测试不弹授权框、不发通知，不碰真平台、不连服务器。
 
-漏过的：看门狗认定会把对方的实验队列判成确定的、暂停后对方后面的实验跟着停（ccae559，见第 4 维）。
+相关代码：`lease.need`、`lease.primary`、`serve.Handler._standby`、`state.cached_json`、`state.cached_rows`、`serve._ver_cache_put`、`agent.sync_wakes`、`collect._should_persist_hist`、`pool.tick`、`lan.ssh_run`。
+
+漏过的：
+- 看门狗认定会把对方的实验队列判成确定的、暂停后对方后面的实验跟着停（ccae559，见第 4 维）。
+- 服务端响应缓存曾直接把包含 `mtime`/版本签名的元组用作字典键，每次快照刷新都追加新条目且大 JSONL 全量常驻缓存，长时间运行后进程 RSS 持续爬坡（#530 改成稳定逻辑键原地覆写并加 16 MiB 原始字节预算）。
+- 出站 Agent 每次周期心跳无条件触发全项目采集唤醒，叠加 `history.jsonl` 高频无防抖追加写，导致看板空闲时也持续 CPU 空转（#542 改成精确状态跃迁唤醒与写盘防抖压实）。
+- 共有算力池全池满载时若不对空闲算力做短路判断，每轮 `pool.tick` 会对多条待放清单串行发起 SSH `fit` 探测，拖慢采集周期并触发服务器 SSH 限流。
 
 ### 页面二级操作
 
 小菜单、短确认和短表单使用 AGENTS.md 约定的按钮旁浮窗；多行列表、多项选择用抽屉（#14 把批量续租从浮窗挪进抽屉：6 列表塞进 340px 浮窗被截、横向滚）。确认里的风险按“结论 → 要勾的 → 折叠细节”分层，长路径能断行。核对桌面定位、窄屏贴底、软键盘、Esc 和焦点返回。提交中切换操作或导航时，旧请求的回执不得关闭新弹窗或暴露一次性原文。
+
+## 15. 多用户、权限与隔离
+
+看板面向多成员共用，凡涉及数据投影、接口鉴权、缓存、通知或主机/项目归属的改动，必须逐项核对以下边界：
+
+- **4 种身份边界**：
+  - 管理员（`admin`）：可见全部公共主机、算力池、组内服务器与系统运维信息，具备平台操作（公网需另核 `public_ops`）与部署权限；但在日常工作台与个人私有主机上同样受隔离约束，不能无视机主所有权。
+  - 普通池成员：仅可见本人项目、本人授权主机与所属算力池的聚合概况；看不到平台操作、保活、借用、账号管理、其他人的任务/路径/日志明细。
+  - 个人机机主（`config.host_owner`）：独占本人个人独立机（`personal` / `owner_shared`）的管理权（配置编辑、共享授权与撤回、worker 启停/限流、清理等）及机主非抢占优先调度（`owner_projects`）。
+  - 被共享访客（`users.is_non_owner_personal`）：即使该访客是管理员，在他人共享出来的个人主机上也只有使用权、没有管理权（管理接口统一 403），且仅限操作本人名下项目（`users.can_host_project`），目录围栏不豁免管理员且不受机主 `allow_outside_root` 豁免。
+- **3 类视图边界**：
+  - 公共与算力池资源占用视图：管理员在可见的公共主机、算力池主机与本人主机上保留各人各项目的真实在跑/排队/等待/推演/占用明细（不脱敏成匿名占位）；普通池成员在同一主机上必须经 `users._clean_host` / `users.clean_occ` 裁剪他人项目名、任务名、命令、路径与日志，仅留匿名占位与聚合负载 `other_load`。
+  - 他人个人机脱敏/隐藏：`config.is_other_private_host` 对未授权的他人个人私有主机与 `member_auto` 主机，管理员与普通用户一视同仁全部隐藏；已共享个人机对非机主脱敏 `users` 列表与 `ssh_key_fp` 等敏感配置。
+  - 日常工作台防打扰区：管理员日常工作台项目集合统一走 `users.admin_projects`（仅本人名下与历史无主项目），他人私人项目、他人个人机告警/租期提醒、他人临时主机事件不进管理员工作台与全局 `notices` / `wake`；项目缺文件等告警按 `per_user` 定向推给项目主人。
+- **跨主机聚合字段与权限校验**：
+  - 共享 `worker_home` 的跨主机汇总字段 `status.share`、`sched`（`overview.sched_view`）必须裁剪仅在隐藏私有机或他人个人机上运行的纯私有项目（`exclude_projs`、`_host_projects` 禁止读跨主机 `status.share`），防止私有项目名通过共享盘统计外泄到公共主机视图。
+  - 共享盘按人投影 `disk.person_storage`（`VIEW_DISK`）将账号名/人员名匹配到共享盘一级目录时必须防撞名拦截（核对大小写与多账号绑定冲突），不得把他人目录错算成当前用户的存储用量。
+  - 项目级可用算力范围 `projects.compute_scope` / `projects.check_compute_target` 必须贯穿主机列表、队列新增/登记/搬移、`rebalance.suggest` 与项目快照收口（`collect.lanes_cfg`），禁止越权落到未授权或范围外主机。
+- **`serve.ROUTES` 鉴权与公网边界**：
+  - 所有新路由必须先登记进 `serve.ROUTES`，按需声明 `admin`、`ops`、`lan`、`own`（对象归属统一走 `serve.Handler._own` / `guard`，锁内复核只调 `guard`）；平台操作与借还必须 `admin=True, ops=True`（公网经 `users.can_ops` 检查账号 `public_ops` 与 `admin` 令牌作用域）；部署、worker 推送与池管理保持 `admin=True, lan=True`，严禁加“源地址 127.0.0.1 即放行”的捷径。
+- **防串缓存与防快照污染硬要求**：
+  - 凡按身份裁剪的 HTTP/视图缓存（`_OVERVIEW_CACHE`、`_HTML_CACHE`、`_RECORDS_CACHE`、`_EVENTS_RESP_CACHE`、`_HOST_SERIES_CACHE`、`_OVERVIEW_OCC_CACHE`、`_DISK_DETAIL_CACHE`）缓存键必须包含 `(who.name, who.role)`（经 `_overview_cache_parts` / `_vis_cache_parts` 生成）。
+  - 视图裁剪函数（`users.view`、`_clean_host`、`clean_occ` 等）严禁原地修改共享 `snap` 及其嵌套字典/列表，必须返回拷贝后的新对象。
+  - 凡改动多用户视图或响应缓存，**必须编写同进程“先管理员后普通用户”与“先普通用户后管理员”双序集成断言**，验证无串缓存、无字段泄露且不反向污染管理员视图。
+
+相关代码：`users.access`、`users.admin_projects`、`users.view`、`users._clean_host`、`users.clean_occ`、`users.visible`、`users.can_ops`、`users.can_manage_host`、`users.is_non_owner_personal`、`users.can_host_project`、`config.is_other_private_host`、`config.host_kind`、`disk.person_storage`、`projects.compute_scope`、`serve.ROUTES`、`serve._overview_cache_parts`、`serve._vis_cache_parts`。
+
+漏过的：
+- 管理员视图一度被整体收紧为“仅看本人项目”，连公共主机与算力池上的其他成员任务也被脱敏成匿名占位，导致运维排查算力池拥堵时看不到是谁占着卡；放开公共/算力池明细后又发现共享 `worker_home` 的跨主机 `status.share` 把他人私有机项目带进了公共机视图，需在 `users._clean_host` 里按 `exclude_projs` 裁剪（#550）。
+- 个人独立主机在早期按“管理员全权管理”处理，导致被共享给管理员的个人机可被非机主管理员改配置、绕过目录围栏甚至操作机主项目（#481 改成管理权与使用权解耦、目录围栏不豁免管理员）。
+- 视图裁剪若直接在共享 `snap` 上原地 `pop`/覆盖字段，或响应缓存键遗漏 `(who.name, who.role)`，同进程内普通用户先请求会把管理员的明细擦掉，管理员先请求又会把完整明细串给普通用户。
+- 共享盘按人投影仅按人员名匹配目录时，未绑定人员名或存在大小写/账号名差异的纯算力池成员看不到自己的目录，而宽松前缀匹配又可能撞上其他成员同名目录（#549 补齐账号名精确匹配与防撞名拦截）。
+
+## 16. 共有算力池与多主机形态
+
+labmon 已从单一“同共享盘常驻自用机”演进为“共有算力池 + 多种异构主机形态”并存；改动调度、队列、存储、探针或页面时，必须核对各类池与主机形态的适用与排除边界：
+
+- **共有算力池（`pool`）**：
+  - 独占池与开放池入口约束：池配置经 `config.pools` 热读取、单机单池互斥强校验（`config.host_pool` / `pool.exclusive_pool`）；独占池与同池拆分的目标入口统一指向逻辑池 ID `pool:<id>`（`worker.pure.pool_host_id`），禁止绕过池直接把清单登记到独占池单台主机或跨池误搬。
+  - `pool.tick` 与 `rebalance.suggest` 分工一致：`pool.tick` 负责待放清单即时落机、排队满 `POOL_WAIT_S` 后的空闲窃取（Work-Stealing）以及主机失联/维护/移出池撤离；`rebalance.suggest`（配合 worker `offers`）负责已开跑长清单拆队尾分流与跨池/池外分流。同池未开跑清单必须保留参与 `ends` 整批完工计算、仅在抽行阶段跳过，避免两套调度重复搬移或低估原池负载。
+  - `member_weights` 人员权重与冷启动公平份额：成员权重经 `pool.pool_shares` 与 `fleet.pool_person_weights` 写入 `sched.json`，由 `fair_key` + `person_use` 跨机按人算公平份额；冷启动或低用量成员按权重优先获得落机与放行机会，多用户跨机仲裁需累加虚拟用量（`charge`）防所有待跑任务集中压向同一台机。
+  - 纯算力池无个人主机用户的 GUI/CLI 闭环：当普通用户名下没有任何个人 `[[hosts]]`、仅作为共有算力池成员使用时，工作台导航（含共享盘入口）、按人共享盘投影（`disk.person_storage` / `labmon disk --me`）、`user_root_prefix` 目录围栏（含 `{user}`/`{user_lower}`/`{person}`/`{disk_dir}` 占位符）及 `labmon host list` / `worker` / `queue` 命令必须全部闭环，不因“无个人主机”隐藏入口或报错。
+- **多主机形态适用与排除边界**：
+  - **独立主机（`standalone`）**：统一经 `config.host_kind` 区分 `public` / `personal` / `owner_shared`（配置态与 `overview._host_entry()` 快照态 100% 等价）。没有共享盘（跨机 `worker_home` 隔离、仅靠 `hist_shared.json` 转送估时历史且不串份额）；受本地工作盘准入闸门（`DISK_WARN_GB`/`DISK_STOP_GB` 含滞回）、敏感目录与 `user_root_prefix` 围栏约束；个人共享独立机支持机主非抢占优先（`owner_projects`）；兼容原生 Windows（无 POSIX `setsid`/`.ps1` 启动/跳过重解析点）与 macOS（Apple Silicon MPS 单逻辑卡互斥 `WHY["mps_busy"]`、桌面默认留核 `MACOS_RESERVE_CPUS`）。
+  - **出站 HTTPS Agent 主机（`config.is_agent`）**：无入站 SSH，所有探测与控制只能经 `agent.py` 白名单 `ALLOWED_OPS` 与 `/api/agent/{sync,poll,ack,bundle}` 通道，严禁对 Agent 主机直接拼 SSH 命令；`lease.homes()` 排除 Agent 主机；支持防卡顿软上限 `mem_quota_gb` / `vram_quota_gb`。
+  - **推模式临时主机（`ephemeral` / Colab）**：零 worker、无 SSH、不进入 `pool` 或 `rebalance` 调度，由客户端 `labmon_ephemeral.py` 推心跳至 `/api/ephemeral/push`（`ephemeral.py`）。仅参与运行态监控、归档拦截、远程停止请求与用量统计；实例释放后经 `cleanup` 收尾，绝不触发常驻主机掉线告警、保活或共享盘扫描逻辑。
+
+相关代码：`pool.py`（`tick`、`pool_shares`、`exclusive_pool`、`locate`、`manage_data`）、`rebalance.suggest`、`worker/offers.py`、`config.pools`、`config.host_kind`、`config.is_standalone`、`config.is_agent`、`queuectl.user_root_prefix_for`、`agent.py`、`ephemeral.py`、`labmon/labmon_ephemeral.py`、`worker/osutil.py`。
+
+漏过的：
+- 算力池主机在 `offers` 阶段一度跳过本机池清单导致池内长清单无法拆队尾分流；后续补上同池清单后，未开跑池清单又一度在 `ends` 计算中被漏掉，导致整批完工时间低估并引发误分流（#516、#544 改成未开跑同池清单保留参与 `ends`、仅在抽行阶段跳过）。
+- 跨机 `rebalance` 在多用户算力池中未累加本轮已规划任务的虚拟卡·时与多卡占槽，导致多条待搬清单同时指向同一台空闲机，且忽略 `cutoff` 与个人共享机机主优先位（#545 补齐虚拟用量累加、按占卡数扣槽与环路冷却）。
+- 纯算力池普通用户因名下无自用 `[[hosts]]`，一度出现工作台侧边栏缺少共享盘入口、`user_root_prefix` 无法按个人目录展开以及部分 CLI 误判无可用主机的问题（#505、#507、#549 补齐全链路闭环）。
+- 推模式临时主机（如 Colab）实例释放后若仍按常驻主机逻辑处理，会残留陈旧在线速率或误触发常驻掉线/共享盘逻辑（#520 弱化释放后陈旧速率并隔离临时主机分支）。
 
 ## 设计说明模板
 
@@ -251,6 +316,8 @@
 12. 呈现与告警（会唤醒谁、会不会误报或重复）：
 13. 实验会话侧：
 14. 硬约束：
+15. 多用户、权限与隔离：
+16. 共有算力池与多主机形态：
 
 **要改的文档**：README / docs/… / SKILL.md / docs/concepts.md 唯一实现表
 
