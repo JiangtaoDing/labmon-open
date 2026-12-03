@@ -17,9 +17,10 @@ from pathlib import Path
 
 from . import deploy as DP
 from . import projects as PJ
+from . import store as DB
 from .config import ConfigError, fmt_dur, fmt_time, stale_limit
 from .overview import USAGE_KEEP_S
-from .state import file_sig, iter_rows, load_json, save_json, snapshot, state_dir, usage_file, usage_hosts
+from .state import file_sig, load_json, save_json, snapshot, state_dir
 from .worker.pure import cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
@@ -211,7 +212,7 @@ def wait_check(cfg: dict, out: Path, sf: Path, overview: Path | None = None, ext
 
 def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dict:
     """一个任务此刻的状态（labmon wait --job）：snap 是它所在项目的快照（None 为没有），rows 是工作台存的用量记录里
-    这个项目这个任务的行 [(主机, 行)]（state.usage_file，30 天；车道收起后快照里没有它时才看）。返回 {st, text}：
+    这个项目这个任务的行 [(主机, 行)]（SQLite usage 表，30 天；车道收起后快照里没有它时才看）。返回 {st, text}：
     - running / queued：快照 jobs[] 里还会跑的（几条车道都有同名的：在跑的优先，再取排队里不卡住的；与 worker 的依赖判定“还会跑的盖过以前的结果”一致）；
     - blocked：排着、但不会再跑：所在车道队首的依赖等不来（车道的 dep 是 failed / missing / cycle，原因取 worker 的 waiting；并行清单只看这一行自己的，车道的 bad），或所在主机已归还、清单没搬走；
     - done / failed：快照里同名的取最晚结束的那条，带日志位置（车道的 logs_dir，探针给的）；快照里没有的取用量记录里最后一次（停下重排的不算）；
@@ -361,7 +362,8 @@ class JobWatch:
                 self.final[k] = {"st": "missing", "text": gone}
                 continue
             if rows is None and not any(j["id"] == k[1] for j in (snap or {}).get("jobs", [])):
-                rows = [(h, r) for h in usage_hosts() for r in iter_rows(usage_file(h)) if (r.get("t") or 0) >= time.time() - USAGE_KEEP_S]   # 文件只在追加时修剪
+                needed_projs = {x[0] for x in self.keys if x not in self.final}
+                rows = DB.query_usage(projects=needed_projs, since_t=time.time() - USAGE_KEEP_S)
             st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k])
             if st["st"] in ("running", "queued"):
                 self.live.add(k)

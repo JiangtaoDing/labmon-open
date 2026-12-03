@@ -193,19 +193,18 @@ class LocalQueueTest(unittest.TestCase):
         self.assertEqual(snap["attempts"], [])                            # 工作台还没存这台的用量记录
 
     def test_attempts_from_usage(self):
-        # 失败的尝试取工作台存的用量记录（state.usage_file，worker 跑完的任务一行）：按主机、目录、清单对到车道；
+        # 失败的尝试取工作台存的用量记录（SQLite usage 表，worker 跑完的任务一行）：按主机、目录、清单对到车道；
         # 别的项目、别的清单、跑成功或停下重排的、30 天前的都不算
         old = os.environ.get("LABMON_STATE")
         os.environ["LABMON_STATE"] = str(self.d / "state")
         try:
-            from labmon.state import usage_file
+            from labmon import store as DB
             now, root = time.time(), str(self.d / "proj")
             row = lambda n, st, p="out", q="jobs/q.txt", t=now - 3600: {"t": t, "s": t - 600, "n": n, "p": p, "root": root, "queue": q, "g": ["GPU-x"], "st": st}  # noqa: E731
-            f = usage_file("here")
-            f.parent.mkdir(parents=True)
-            f.write_text("".join(json.dumps(r) + "\n" for r in [
+            DB.keep_usage("here", [
                 row("a_run", "failed"), row("a_run", "failed", t=now - 7200), row("a_done", "done"), row("b_next", "stop"),
-                row("x", "failed", p="other"), row("y", "failed", q="jobs/z.txt"), row("z", "failed", t=now - 40 * 86400)]))
+                row("x", "failed", p="other"), row("y", "failed", q="jobs/z.txt"), row("z", "failed", t=now - 40 * 86400),
+            ], keep_s=None, t=now)
             snap, _ = self.run_collect(self.lock.pid)
             self.assertEqual([(a["name"], a["lane"], a["t1"] - a["t0"]) for a in snap["attempts"]], [("a_run", "q", 600), ("a_run", "q", 600)])
             self.assertEqual(snap["attempts"][1]["t1"], now - 7200)

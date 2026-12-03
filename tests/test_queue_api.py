@@ -1272,7 +1272,8 @@ class QueueOpsAndServerTest(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 409)
 
             # 审计日志核对
-            evs = ST.load_rows(ST.state_dir() / "events.jsonl")
+            from labmon import records as RC
+            evs = RC.records()
             kill_evs = [e for e in evs if e.get("kind") == "kill"]
             self.assertTrue(any(e.get("actor") == "amy" and e.get("host") == "h1" and e.get("name") == "j2" and e.get("requeue") is False for e in kill_evs))
             self.assertTrue(any(e.get("actor") == "amy" and e.get("host") == "h2" and e.get("name") == "j_pool" and e.get("requeue") is True for e in kill_evs))
@@ -1674,7 +1675,8 @@ class QueueRetryTest(unittest.TestCase):
         self.assertNotEqual(WP.file_sig(str(self.q_file)), sig_before)
 
         # 审计日志记 action="retry"
-        ev_rows = ST.load_rows(ST.state_dir() / "events.jsonl")
+        from labmon import records as RC
+        ev_rows = list(reversed(RC.records()))
         retry_evs = [r for r in ev_rows if r.get("kind") == "queue_edit" and r.get("action") == "retry"]
         self.assertEqual(len(retry_evs), 2)
         self.assertEqual(retry_evs[-1]["jobs"], ["j_fail1"])
@@ -1689,12 +1691,13 @@ class QueueRetryTest(unittest.TestCase):
         self.assertTrue((self.st_dir / "j_done.done").exists())
 
         # 再次 --all-failed 无失败任务时返回 200 清晰提示且不新增审计
-        before_n = len(ST.load_rows(ST.state_dir() / "events.jsonl"))
+        from labmon import records as RC
+        before_n = len(RC.records())
         res2 = QCTL.retry_jobs(self.amy, "pa", "pool:gpu", "q1.txt", all_failed=True, snap=self.snap, ssh_fn=self._ssh)
         self.assertTrue(res2["ok"])
         self.assertEqual(res2["retried"], [])
         self.assertIn("没有可重跑的失败任务", res2["out"])
-        self.assertEqual(len(ST.load_rows(ST.state_dir() / "events.jsonl")), before_n)
+        self.assertEqual(len(RC.records()), before_n)
 
     def test_retry_rejections_and_cycle_check(self):
         # 参数互斥 / 空参数 → 400

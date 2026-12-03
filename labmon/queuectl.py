@@ -20,6 +20,7 @@ from . import lease as LS
 from . import pool as PO
 from . import projects as PJ
 from . import state as ST
+from . import store as DB
 from . import users as U
 from . import waits as WA
 from . import workerctl as W
@@ -820,11 +821,11 @@ def _dep_status_context(src: dict, snap: dict | None) -> dict:
 
     # 按项目复用 waits.job_state（唯一实现表 #89）汇总看板已知的 done/failed/pending 任务
     usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]] = {}
-    for h in ST.usage_hosts():
-        for row in ST.iter_rows(ST.usage_file(h)):
-            p, nm = row.get("project"), row.get("name")
-            if p and nm:
-                usage_by_proj.setdefault(str(p), {}).setdefault(str(nm), []).append((h, row))
+    for h, row in DB.query_usage():
+        p = row.get("p") or row.get("project")
+        nm = row.get("n") or row.get("name")
+        if p and nm:
+            usage_by_proj.setdefault(str(p), {}).setdefault(str(nm), []).append((h, row))
 
     proj_ids = set(PJ.project_ids()) | set(usage_by_proj)
     board_done: list[list[str]] = []

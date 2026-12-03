@@ -1,0 +1,511 @@
+"""内置 SQLite（WAL）混合存储专项测试（#511）：
+覆盖 Schema/WAL/复合索引查询计划、历史 JSONL 一次性无损迁移与崩溃幂等、
+高并发读写与唯一键去重、流式 2 路归并/多用户双序防串缓存、
+sqlite3.backup() 在线一致冷备与恢复（含坏库拦截与旧纯 JSONL 冷备自动迁移）、
+Windows 句柄释放及 Python 3.8 worker 兼容红线。
+"""
+from __future__ import annotations
+
+import ast
+import io
+import json
+import os
+import sqlite3
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+import sys
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import fixtures  # noqa: E402
+
+from labmon import backup as BK  # noqa: E402
+from labmon import collect as C  # noqa: E402
+from labmon import config as CF  # noqa: E402
+from labmon import overview as O  # noqa: E402
+from labmon import projects as PJ  # noqa: E402
+from labmon import records as RC  # noqa: E402
+from labmon import serve as S  # noqa: E402
+from labmon import state as ST  # noqa: E402
+from labmon import store as DB  # noqa: E402
+from labmon import users as U  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _write_jsonl(path: Path, rows: list[dict], *, trailing_garbage: str = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows) + trailing_garbage
+    path.write_text(text, encoding="utf-8")
+
+
+def _explain(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> str:
+    rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+    return " | ".join(str(r[3]) for r in rows)
+
+
+class _IsolatedStoreCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.hosts_file = self.d / "hosts.toml"
+        self.hosts_file.write_text(
+            '[[hosts]]\nid = "h1"\nlabel = "主机一"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\n'
+            '[[hosts]]\nid = "h2"\nlabel = "主机二"\nssh = "u@203.0.113.11"\nworker_home = "/data/labmon"\n',
+            encoding="utf-8",
+        )
+        self._env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.d / "state"),
+            "LABMON_HOSTS": str(self.hosts_file),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        self._env.start()
+
+    def tearDown(self):
+        DB.close_all()
+        self._env.stop()
+        # 严检 Windows 环境下 SQLite 连接已彻底关闭，零句柄残留可干净清理临时目录
+        self.tmp.cleanup()
+
+
+class StoreSchemaAndIndexPlanTest(_IsolatedStoreCase):
+    """Schema、WAL 模式、复合索引命中（EXPLAIN QUERY PLAN）与空目录零建库。"""
+
+    def test_empty_state_does_not_create_db_and_stats_clean(self):
+        self.assertFalse(DB.db_path().exists())
+        st = DB.stats()
+        self.assertFalse(st["exists"])
+        self.assertEqual(st["rows"], {"events": 0, "hostlog": 0, "usage": 0, "history": 0})
+        self.assertEqual(RC.records(), [])
+        self.assertEqual(DB.query_usage(), [])
+        self.assertEqual(DB.read_history("proj-none"), [])
+        self.assertFalse(DB.db_path().exists(), "只读空库不得凭空创建 labmon.db")
+
+    def test_wal_mode_foreign_keys_and_composite_index_plans(self):
+        now = 1_750_000_000.0
+        RC.log_events([
+            {"kind": "report", "report_id": "R-1", "reporter": "amy", "msg": "报告1"},
+            {"kind": "report_triage", "report_id": "R-1", "status": "accepted", "by": "boss", "msg": "已采纳"},
+            {"kind": "config", "hosts": ["h1", "h2"], "who": "boss", "msg": "改配置"},
+            {"kind": "override", "okind": "pause", "target": "p1", "act": "add", "msg": "全局暂停"},
+            {"kind": "session_notify", "to": "amy", "project": "p1", "sent": True, "msg": "已通知"},
+        ], t=now)
+        DB.keep_hostlog("h1", [{"t": now - 10, "kind": "wait", "project": "p1", "msg": "等卡"}], t=now, keep_s=86400)
+        DB.keep_usage("h1", [
+            {"s": now - 300, "t": now - 60, "n": "j1", "p": "p1", "root": "/r", "queue": "q.txt", "g": ["G0"], "gi": [0], "st": "done", "u": 85.0},
+            {"s": now - 200, "t": now - 30, "n": "c1", "p": "p2", "root": "ephemeral/c1", "queue": "__ephemeral__", "g": ["G0"], "gi": [0], "st": "done"},
+        ], keep_s=86400 * 30, t=now)
+        DB.append_history("p1", [{"t": now - 120, "host": "h1", "ok": True, "util": [60.0]}], keep_s=86400, t=now)
+
+        st = DB.stats()
+        self.assertTrue(st["exists"])
+        self.assertEqual(st["journal_mode"], "wal")
+        self.assertEqual(st["rows"], {"events": 5, "hostlog": 1, "usage": 2, "history": 1})
+
+        # 验证关键查询全部命中复合索引，无全表 SCAN
+        conn = sqlite3.connect(str(DB.db_path()))
+        try:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            checks = [
+                ("SELECT payload FROM events WHERE t >= ? ORDER BY t DESC, id DESC LIMIT 10", (now - 3600,), "idx_events_t"),
+                ("SELECT payload FROM events WHERE cat = ? AND t >= ? ORDER BY t DESC, id DESC", ("report", now - 3600), "idx_events_cat_t"),
+                ("SELECT payload FROM events WHERE kind = 'report' AND report_id = ? ORDER BY id DESC LIMIT 1", ("R-1",), "idx_events_report_id"),
+                ("SELECT payload FROM events WHERE kind = 'session_notify' AND to_user = ? AND t >= ?", ("amy", now - 86400), "idx_events_to_user"),
+                ("SELECT e.payload FROM event_hosts eh JOIN events e ON e.id = eh.event_id WHERE eh.host = ? AND eh.t >= ? ORDER BY eh.t DESC", ("h1", now - 3600), "idx_event_hosts_host_t"),
+                ("SELECT payload FROM hostlog WHERE host = ? AND t >= ? ORDER BY t DESC, id DESC", ("h1", now - 3600), "idx_hostlog_host_t"),
+                ("SELECT host, payload FROM usage WHERE host = ? AND t >= ? ORDER BY t ASC", ("h1", now - 3600), "idx_usage_host_t"),
+                ("SELECT host, payload FROM usage WHERE p = ? AND t >= ?", ("p1", now - 3600), "idx_usage_project_t"),
+                ("SELECT DISTINCT p FROM usage WHERE queue = ? AND p IS NOT NULL", ("__ephemeral__",), "idx_usage_queue_t"),
+                ("SELECT payload FROM history WHERE project = ? AND t >= ? ORDER BY t ASC, id ASC", ("p1", now - 3600), "idx_history_project_t"),
+            ]
+            for sql, params, expected_idx in checks:
+                plan = _explain(conn, sql, params)
+                self.assertIn(expected_idx, plan, f"查询未命中预期索引 {expected_idx}：{plan}\nSQL: {sql}")
+        finally:
+            conn.close()
+
+
+class StoreMigrationTest(_IsolatedStoreCase):
+    """一次性历史 JSONL 自动无损迁移、坏行容忍、崩溃幂等与 .migrated 回退副本。"""
+
+    def test_migrate_all_four_tables_lossless_with_broken_lines_and_idempotency(self):
+        now = 1_750_010_000.0
+        ov = ST.state_dir()
+        ev_file = ov / "events.jsonl"
+        hl_h1 = ov / "hostlog" / "h1.jsonl"
+        hl_h2 = ov / "hostlog" / "h2.jsonl"
+        us_h1 = ov / "usage" / "h1.jsonl"
+        hist_p1 = PJ.out_dir("p1") / ".labmon" / "history.jsonl"
+
+        _write_jsonl(ev_file, [
+            {"t": now - 100, "kind": "config", "hosts": ["h1", "h2"], "who": "boss", "msg": "双机改配置"},
+            {"t": now - 90, "kind": "report", "report_id": "R-511", "reporter": "amy", "msg": "旧报告"},
+            {"t": now - 80, "kind": "report_triage", "report_id": "R-511", "status": "accepted", "by": "boss", "msg": "已处理"},
+        ], trailing_garbage='{"t": 1, "kind": "half_broken')
+        _write_jsonl(hl_h1, [
+            {"t": now - 70, "kind": "wait", "project": "p1", "msg": "h1等显存"},
+            {"t": now - 70, "kind": "wait", "project": "p1", "msg": "h1等显存"},  # 重复行自动去重
+        ], trailing_garbage="{bad json\n")
+        _write_jsonl(hl_h2, [
+            {"t": now - 60, "kind": "override", "project": "p2", "msg": "h2临时指令"},
+        ])
+        _write_jsonl(us_h1, [
+            {"s": now - 500, "t": now - 400, "n": "j1", "p": "p1", "root": "/r", "queue": "q.txt", "g": ["G0"], "gi": [0], "st": "done", "u": 72.5},
+            {"s": now - 300, "t": now - 200, "n": "slot1", "p": "p1", "root": None, "queue": None, "g": ["G0"], "gi": [0], "st": "done"},
+            {"s": now - 300, "t": now - 200, "n": "slot1", "p": "p1", "root": None, "queue": None, "g": ["G0"], "gi": [0], "st": "done"},  # NULL 唯一键防重
+        ], trailing_garbage='{"s": 1, "broken')
+        _write_jsonl(hist_p1, [
+            {"t": now - 180, "host": "__local__", "ok": True},
+            {"t": now - 120, "host": "h1", "ok": True, "util": [55.0]},
+            {"t": now - 60, "host": "h1", "ok": True, "util": [66.0]},
+        ], trailing_garbage="{truncated")
+
+        # 触发迁移：先测带 drop_host="__local__" 的 history 迁移，再测 migrate_all
+        n_hist = DB.migrate_history("p1", legacy_path=hist_p1, drop_host="__local__")
+        self.assertEqual(n_hist, 2)
+        summary = DB.migrate_all()
+        self.assertEqual(summary["events"], 3)
+        self.assertEqual(summary["hostlog"], 2)  # h1 去重后 1 + h2 1
+        self.assertEqual(summary["usage"], 2)    # j1 + slot1 去重后 1
+
+        # 旧文件均已原地改名 *.migrated（保留回退备份）
+        for p in (ev_file, hl_h1, hl_h2, us_h1, hist_p1):
+            self.assertFalse(p.exists(), f"迁移后原文件应改名：{p}")
+            self.assertTrue(Path(str(p) + ".migrated").is_file(), f"应保留 .migrated 回退副本：{p}")
+
+        # 核对四表数据无损
+        recs = RC.records()
+        rep = next(e for e in recs if e.get("kind") == "report")
+        self.assertEqual(rep["triage"]["status"], "accepted")
+        self.assertEqual([e["msg"] for e in RC.records(host="h1")], ["h1等显存", "双机改配置"])
+        us = DB.query_usage(hosts=["h1"])
+        self.assertEqual([r["n"] for _, r in us], ["j1", "slot1"])
+        self.assertEqual([r["host"] for r in DB.read_history("p1")], ["h1", "h1"])
+
+        # 幂等复跑：再次调用返回 0
+        self.assertEqual(DB.migrate_all(), {"events": 0, "hostlog": 0, "usage": 0, "history": 0})
+
+        # 崩溃恢复幂等模拟：假设事务已 COMMIT 但进程在 rename 前崩溃（原文件仍留在原位、同 sig）
+        mig_ev = Path(str(ev_file) + ".migrated")
+        ev_file.write_bytes(mig_ev.read_bytes())
+        # 复原相同 mtime_ns 与 size（模拟同一文件未被改名；即便 inode 变了，新 sig 仅在未写入 meta 时才迁移，先用真实同 stat 验证）
+        st_m = mig_ev.stat()
+        os.utime(ev_file, ns=(st_m.st_atime_ns, st_m.st_mtime_ns))
+        # 直接模拟 meta 已记录当前 ev_file 的 sig（精确复现原文件未 rename 的崩溃现场）
+        sig_cur = ST.file_sig(ev_file)
+        with DB._write_tx(DB.db_path()) as conn:
+            DB._save_migrated_meta(conn, "migrated:overview/events.jsonl", sig_cur, 3)
+        self.assertEqual(DB.migrate_events(), 0)
+        self.assertFalse(ev_file.exists(), "已记录 sig 的遗留文件应被补完成改名且绝不重复插入")
+        self.assertEqual(DB.stats()["rows"]["events"], 3)
+
+
+class StoreConcurrencyAndDedupTest(_IsolatedStoreCase):
+    """WAL 多线程高并发读写无 SQLITE_BUSY、无丢写、唯一键防重与原子 replace_keys。"""
+
+    def test_concurrent_wal_reads_and_writes_no_busy_no_loss(self):
+        now = 1_750_020_000.0
+        errors: list[Exception] = []
+        stop_read = threading.Event()
+
+        def writer(tid: int):
+            try:
+                for i in range(20):
+                    ts = now + tid * 100 + i
+                    RC.log_events([{"kind": "lease", "host": f"h{tid % 2 + 1}", "msg": f"w{tid}-{i}"}], t=ts)
+                    DB.keep_hostlog(f"h{tid % 2 + 1}", [{"t": ts, "kind": "wait", "msg": f"hl{tid}-{i}"}], t=ts, keep_s=86400)
+                    DB.keep_usage(f"h{tid % 2 + 1}", [
+                        {"s": ts - 10, "t": ts, "n": f"job_{tid}_{i}", "p": f"p{tid % 2}", "root": "/r", "queue": "q.txt", "st": "done"},
+                    ], keep_s=86400 * 30, t=ts)
+                    DB.append_history(f"p{tid % 2}", [{"t": ts, "host": "h1", "ok": True, "util": [float(i)]}], keep_s=86400, t=ts)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def reader():
+            try:
+                while not stop_read.is_set():
+                    RC.records(limit=10)
+                    DB.query_usage(since_t=now - 1000)
+                    DB.read_history("p0", since=now - 1000)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        r_threads = [threading.Thread(target=reader) for _ in range(3)]
+        w_threads = [threading.Thread(target=writer, args=(i,)) for i in range(6)]
+        for th in r_threads + w_threads:
+            th.start()
+        for th in w_threads:
+            th.join()
+        stop_read.set()
+        for th in r_threads:
+            th.join()
+
+        self.assertEqual(errors, [], f"WAL 并发读写出现异常：{errors}")
+        st = DB.stats()["rows"]
+        self.assertEqual(st["events"], 120)
+        self.assertEqual(st["hostlog"], 120)
+        self.assertEqual(st["usage"], 120)
+        self.assertEqual(st["history"], 120)
+
+    def test_usage_null_root_queue_dedup_and_atomic_replace_keys(self):
+        now = 1_750_030_000.0
+        # 1) 无 root / queue 的单元申请重复写入必须命中 UNIQUE(host, s, n, root, queue) 去重
+        slot = {"s": now - 600, "t": now - 300, "n": "hold-1", "p": "p1", "root": None, "queue": None, "g": ["G0"], "st": "done"}
+        DB.keep_usage("h1", [slot, dict(slot)], keep_s=86400, t=now)
+        DB.keep_usage("h1", [dict(slot)], keep_s=86400, t=now)
+        self.assertEqual(len(DB.query_usage(hosts=["h1"])), 1)
+
+        # 2) 银行家舍入边界（.5 秒）：replace_keys 与 Python round(float(s)) 一致，原子替换 failed -> done
+        s_half = 1_750_029_002.5
+        DB.keep_usage("h1", [
+            {"s": s_half, "t": now - 100, "n": "j_rec", "p": "p1", "root": "ephemeral/h1", "queue": "__ephemeral__", "st": "failed", "rc": "-1"},
+        ], keep_s=86400, t=now)
+        self.assertEqual(DB.query_usage(hosts=["h1"], project="p1")[-1][1]["rc"], "-1")
+        DB.keep_usage(
+            "h1",
+            [{"s": s_half, "t": now, "n": "j_rec", "p": "p1", "root": "ephemeral/h1", "queue": "__ephemeral__", "st": "done", "rc": "0"}],
+            keep_s=86400, t=now,
+            replace_keys={(round(s_half), "j_rec", "ephemeral/h1", "__ephemeral__")},
+        )
+        rows = [r for _, r in DB.query_usage(hosts=["h1"], project="p1") if r["n"] == "j_rec"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["st"], rows[0]["rc"]), ("done", "0"))
+
+
+class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
+    """流式 2 路归并、occupancy 批量索引查询与多用户双序（admin->user / user->admin）防串缓存真实集成。"""
+
+    def test_streaming_merge_tiebreak_and_early_stop(self):
+        t0 = 1_750_040_000.0
+        # 构造多条同秒 events 与 hostlog，验证同秒 hostlog(host DESC, id DESC) 优先于 events(id DESC)
+        RC.log_events([
+            {"kind": "config", "host": "h1", "msg": "ev-A"},
+            {"kind": "config", "host": "h1", "msg": "ev-B"},
+        ], t=t0)
+        DB.keep_hostlog("h1", [
+            {"t": t0, "kind": "wait", "msg": "h1-A"},
+            {"t": t0, "kind": "wait", "msg": "h1-B"},
+        ], t=t0, keep_s=86400)
+        DB.keep_hostlog("h2", [
+            {"t": t0, "kind": "wait", "msg": "h2-A"},
+        ], t=t0, keep_s=86400)
+        # 较早的 100 条垫底数据，检验 limit 早停结果与全量切片逐条一致
+        RC.log_events([{"kind": "lease", "host": "h1", "msg": f"old-{i}"} for i in range(50)], t=t0 - 100)
+        full = RC.records()
+        self.assertEqual([e["msg"] for e in full[:5]], ["h2-A", "h1-B", "h1-A", "ev-B", "ev-A"])
+        for lim in (1, 2, 3, 5, 10):
+            self.assertEqual(RC.records(limit=lim), full[:lim], f"limit={lim} 排序必须与全量一致")
+
+    def test_multi_user_records_and_events_cache_both_orders_no_leak(self):
+        """真实经 HTTP 路由测试 /records.json 在先 admin 后 user 与先 user 后 admin 两种顺序下零串缓存。"""
+        fixtures.add_account("boss", "admin", "test", t=1_750_000_000, person="BOSS")
+        fixtures.add_account("amy", "user", "boss", t=1_750_000_000, person="AMY")
+        tok_boss, _ = U.token_add("boss", "t", ["read", "project", "admin"])
+        tok_amy, _ = U.token_add("amy", "t", ["read", "project"])
+        PJ.put_config("proj-amy", 'id = "proj-amy"\ntitle = "Amy项目"\n[[hosts]]\nid = "h1"\n', owner="amy", by="amy")
+        PJ.put_config("proj-secret", 'id = "proj-secret"\ntitle = "私密项目"\n[[hosts]]\nid = "h2"\n', owner="boss", by="boss")
+
+        now = time.time()
+        RC.log_events([
+            {"kind": "project", "project": "proj-amy", "host": "h1", "msg": "AMY可见事件"},
+            {"kind": "project", "project": "proj-secret", "host": "h2", "msg": "BOSS私密事件"},
+        ], t=now - 30)
+        ST.save_json(ST.state_dir() / "snapshot.json", {"generated": now, "hosts": [], "projects": []})
+
+        srv = S.Server(("127.0.0.1", 0), [])
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        def get_json(path: str, tok: str) -> dict:
+            req = urllib.request.Request(base + path, headers={"Authorization": f"Bearer {tok}", "Accept-Encoding": "identity"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            # 顺序 1：先 boss 后 amy（互不串缓存、双向严格隐私隔离）
+            with S._RESP_CACHE_LOCK:
+                S._RECORDS_CACHE.clear()
+            d_boss1 = get_json("/records.json?cats", tok_boss)
+            d_amy1 = get_json("/records.json?cats", tok_amy)
+            msgs_boss1 = [e["msg"] for e in d_boss1["rows"]]
+            msgs_amy1 = [e["msg"] for e in d_amy1["rows"]]
+            self.assertIn("BOSS私密事件", msgs_boss1)
+            self.assertNotIn("AMY可见事件", msgs_boss1)
+            self.assertIn("AMY可见事件", msgs_amy1)
+            self.assertNotIn("BOSS私密事件", msgs_amy1, "先 admin 后 user 不得串缓存泄漏私密记录")
+
+            # 顺序 2：清缓存后先 amy 后 boss
+            with S._RESP_CACHE_LOCK:
+                S._RECORDS_CACHE.clear()
+            d_amy2 = get_json("/records.json?cats", tok_amy)
+            d_boss2 = get_json("/records.json?cats", tok_boss)
+            msgs_amy2 = [e["msg"] for e in d_amy2["rows"]]
+            msgs_boss2 = [e["msg"] for e in d_boss2["rows"]]
+            self.assertIn("AMY可见事件", msgs_amy2)
+            self.assertNotIn("BOSS私密事件", msgs_amy2)
+            self.assertIn("BOSS私密事件", msgs_boss2, "先 user 后 admin 不得把裁剪结果串给管理员")
+            self.assertNotIn("AMY可见事件", msgs_boss2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
+    """sqlite3.backup() 在线一致性冷备、坏库拦截与旧版纯 JSONL 冷备恢复自动迁移。"""
+
+    def test_online_backup_during_concurrent_wal_writes_and_restore(self):
+        now = time.time() - 60.0
+        # 写入初始四表数据并留一份 .migrated 遗留文件验证不进冷备包
+        RC.log_events([{"kind": "config", "host": "h1", "msg": "初始事件"}], t=now - 100)
+        DB.keep_hostlog("h1", [{"t": now - 90, "kind": "wait", "msg": "初始hostlog"}], t=now - 90, keep_s=86400)
+        DB.keep_usage("h1", [{"s": now - 200, "t": now - 80, "n": "j0", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}], keep_s=86400 * 30, t=now)
+        DB.append_history("p1", [{"t": now - 70, "host": "h1", "ok": True, "util": [42.0]}], keep_s=86400, t=now)
+        ST.state_dir().mkdir(parents=True, exist_ok=True)
+        (ST.state_dir() / "events.jsonl.migrated").write_text('{"t": 1}\n', encoding="utf-8")
+
+        # 后台线程持续 WAL 写入，同时前台并发打包在线冷备
+        stop_w = threading.Event()
+        write_errs: list[Exception] = []
+
+        def spam_writer():
+            i = 0
+            try:
+                while not stop_w.is_set():
+                    RC.log_events([{"kind": "lease", "host": "h1", "msg": f"并发写-{i}"}], t=now + i)
+                    i += 1
+                    time.sleep(0.002)
+            except Exception as exc:  # noqa: BLE001
+                write_errs.append(exc)
+
+        wt = threading.Thread(target=spam_writer)
+        wt.start()
+        try:
+            time.sleep(0.02)
+            arc = self.d / "online_backup.tar.gz"
+            BK.make(arc)
+        finally:
+            stop_w.set()
+            wt.join()
+        self.assertEqual(write_errs, [])
+
+        # 检查 tar 内容：含 state/labmon.db，绝不含 -wal/-shm/*.migrated；manifest 带 storage="sqlite-wal"
+        with tarfile.open(arc, "r:gz") as tf:
+            names = tf.getnames()
+            self.assertIn("state/labmon.db", names)
+            self.assertFalse(any(n.endswith(("-wal", "-shm", "-journal", ".migrated")) for n in names), names)
+            mf = json.loads(tf.extractfile("manifest.json").read().decode("utf-8"))
+            self.assertEqual(mf.get("storage"), "sqlite-wal")
+            # 解出包内 db 验证单文件自包含且通过 integrity_check
+            check_db = self.d / "extracted.db"
+            check_db.write_bytes(tf.extractfile("state/labmon.db").read())
+            DB.check_db_file(check_db)
+            conn = sqlite3.connect(str(check_db))
+            try:
+                self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+            finally:
+                conn.close()
+
+        # 恢复到全新目录，验证四表完整恢复且恢复后为 WAL 模式
+        with tempfile.TemporaryDirectory() as td2:
+            d2 = Path(td2)
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d2 / "state"), "LABMON_HOSTS": str(d2 / "hosts.toml")}):
+                try:
+                    info = BK.restore(arc)
+                    self.assertIn("恢复了", info)
+                    self.assertTrue(DB.db_path().is_file())
+                    self.assertEqual(DB.stats()["journal_mode"], "wal")
+                    self.assertTrue(any(e["msg"] == "初始事件" for e in RC.records()))
+                    self.assertTrue(any(e["msg"] == "初始hostlog" for e in RC.records(host="h1")))
+                    self.assertEqual([r["n"] for _, r in DB.query_usage(hosts=["h1"])], ["j0"])
+                    self.assertEqual(DB.read_history("p1")[0]["util"], [42.0])
+                finally:
+                    DB.close_all()
+
+    def test_restore_rejects_corrupt_db_without_touching_existing_state(self):
+        now = 1_750_060_000.0
+        RC.log_events([{"kind": "config", "msg": "原库完好数据"}], t=now)
+        good_arc = self.d / "good.tar.gz"
+        BK.make(good_arc)
+
+        # 构造损坏的 state/labmon.db 冷备包
+        bad_arc = self.d / "bad.tar.gz"
+        with tarfile.open(good_arc, "r:gz") as src_tf, tarfile.open(bad_arc, "w:gz") as dst_tf:
+            for m in src_tf.getmembers():
+                if m.name == "state/labmon.db":
+                    corrupt = b"not a valid sqlite database file at all" * 16
+                    ti = tarfile.TarInfo("state/labmon.db")
+                    ti.size = len(corrupt)
+                    ti.mode = 0o600
+                    dst_tf.addfile(ti, io.BytesIO(corrupt))
+                elif m.isfile():
+                    dst_tf.addfile(m, src_tf.extractfile(m))
+
+        with self.assertRaisesRegex(CF.ConfigError, "损坏"):
+            BK.restore(bad_arc)
+        # 原状态目录与数据丝毫未动
+        self.assertEqual([e["msg"] for e in RC.records()], ["原库完好数据"])
+
+    def test_restore_legacy_jsonl_backup_auto_migrates_to_sqlite(self):
+        """恢复升级前的纯 JSONL 冷备包（无 labmon.db）时，自动无损迁入 SQLite 并立即生效。"""
+        now = time.time() - 60.0
+        legacy_arc = self.d / "legacy.tar.gz"
+        with tarfile.open(legacy_arc, "w:gz") as tf:
+            items = {
+                "manifest.json": json.dumps({"schema": 1, "created": now, "host": "old-srv", "files": []}).encode("utf-8"),
+                "hosts.toml": b'[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\n',
+                "state/overview/events.jsonl": (json.dumps({"t": now, "kind": "config", "host": "h1", "msg": "旧冷备事件"}, ensure_ascii=False) + "\n").encode("utf-8"),
+                "state/overview/hostlog/h1.jsonl": (json.dumps({"t": now - 10, "kind": "wait", "msg": "旧冷备hostlog"}, ensure_ascii=False) + "\n").encode("utf-8"),
+                "state/overview/usage/h1.jsonl": (json.dumps({"s": now - 100, "t": now - 20, "n": "old_j", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}) + "\n").encode("utf-8"),
+            }
+            for name, raw in items.items():
+                ti = tarfile.TarInfo(name)
+                ti.size = len(raw)
+                ti.mode = 0o600
+                tf.addfile(ti, io.BytesIO(raw))
+
+        with tempfile.TemporaryDirectory() as td3:
+            d3 = Path(td3)
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d3 / "state"), "LABMON_HOSTS": str(d3 / "hosts.toml")}):
+                try:
+                    BK.restore(legacy_arc)
+                    self.assertTrue(DB.db_path().is_file())
+                    msgs = [e["msg"] for e in RC.records()]
+                    self.assertIn("旧冷备事件", msgs)
+                    self.assertIn("旧冷备hostlog", msgs)
+                    self.assertEqual([r["n"] for _, r in DB.query_usage(hosts=["h1"])], ["old_j"])
+                finally:
+                    DB.close_all()
+
+
+class StorePy38CompatTest(unittest.TestCase):
+    """Python 3.8 兼容红线：worker-py38 编译目标与 state.py 零顶层依赖 store.py。"""
+
+    def test_worker_py38_targets_parse_and_state_does_not_import_store(self):
+        for rel in ("tools/issue_watch.py", "labmon/state.py", "labmon/worker/pure.py"):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            ast.parse(src, filename=rel, feature_version=(3, 8))
+        state_src = (ROOT / "labmon" / "state.py").read_text(encoding="utf-8")
+        tree = ast.parse(state_src, filename="labmon/state.py")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self.assertFalse(any(a.name.endswith("store") for a in node.names))
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "store")
+                self.assertFalse(any(a.name == "store" for a in node.names))
+
+
+if __name__ == "__main__":
+    unittest.main()

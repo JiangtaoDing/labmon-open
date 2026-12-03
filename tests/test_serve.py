@@ -34,6 +34,7 @@ from labmon.health import DOWN_S, link_step  # noqa: E402
 from labmon.records import log_events, records, told  # noqa: E402
 from labmon.state import load_rows, save_json, state_dir  # noqa: E402
 from labmon import records as RC  # noqa: E402
+from labmon import store as DB  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import serve as S  # noqa: E402
 from labmon.serve import Handler, Listener, Overview, Project, Server  # noqa: E402
@@ -618,11 +619,11 @@ class ServeTest(unittest.TestCase):
             os.environ["LABMON_HOSTS"] = NO_HOSTS
         now = time.time()
         # 近 1 天平均等待：跑完的取本机存的用量记录（不止 worker 那边最后 60 行），按开始时刻取 24 小时窗口；在跑的取状态
-        uf = state_dir() / "usage" / "x.jsonl"
-        uf.parent.mkdir(parents=True, exist_ok=True)
-        uf.write_text("".join(json.dumps(r) + "\n" for r in [{"t": now - 3000, "s": now - 3600, "n": "d1", "p": "a1", "g": [], "st": "done", "wait": 10.0},
-                                                               {"t": now - 3 * 86400 + 60, "s": now - 3 * 86400, "n": "d0", "p": "a1", "g": [], "st": "done", "wait": 99.0}]
-                                                              + [{"t": now - 2000 - i, "s": now - 2100 - i, "n": f"o{i}", "p": "b", "g": [], "st": "done", "wait": 1.0} for i in range(70)]))
+        DB.keep_usage("x", [
+            {"t": now - 3000, "s": now - 3600, "n": "d1", "p": "a1", "g": [], "st": "done", "wait": 10.0},
+            {"t": now - 3 * 86400 + 60, "s": now - 3 * 86400, "n": "d0", "p": "a1", "g": [], "st": "done", "wait": 99.0},
+        ] + [{"t": now - 2000 - i, "s": now - 2100 - i, "n": f"o{i}", "p": "b", "g": [], "st": "done", "wait": 1.0} for i in range(70)],
+            keep_s=None, t=now)
         hosts = [fake_host("x", done=[usage_row("d2", "a1", now - 300, now - 100, wait=77.0)],       # 快照里的 done 不再单独算（已在用量记录里）
                            status=dict(share={"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {"a1": 2.0}, "use": {"a1": 3.0}, "run": [["a1", 0.5, now, now + 60]]},
                                        running=[running_job("r", "a1", now - 60, wait=20.0)],
@@ -2551,7 +2552,8 @@ class OverviewTest(unittest.TestCase):
             # 运行中任务的预计结束（项目看板按进度算的）写给 worker 推演；占用：已跑的从本机存的用量记录来，在跑与排队的从推演来
             self.assertEqual(json.loads((wh / "eta.json").read_text())["jobs"], {"demo-b|j1": round((now + 600) / 60) * 60})
             self.assertEqual(json.loads((wh / "eta.json").read_text())["prog"], [])            # 未标进度来源的不进 prog（#149）
-            usage = load_rows(d / "state" / "overview" / "usage" / "here.jsonl")
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state")}):
+                usage = [r for _, r in DB.query_usage(hosts=["here"])]
             self.assertEqual((usage[0]["gi"], usage[0]["wait"]), ([0], None))                  # 用的卡也存序号（换容器后 uuid 全变还能画）
             self.assertEqual([(r["n"], r["s"], r["t"]) for r in usage], [("old2", now - 7200, now - 3600), ("old3", now - 3000, now - 2400)])
             os.environ.update(env)
@@ -2571,7 +2573,8 @@ class OverviewTest(unittest.TestCase):
             occ = {r["n"]: r for r in snap["occ"]["here"]}
             self.assertEqual((occ["old2"]["st"], occ["old2"]["g"], occ["old2"]["p"]), ("done", [0], "a1"))
             self.assertEqual((occ["j1"]["st"], occ["j2"]["st"], occ["j2"]["after"]), ("run", "plan", [["a1", "x"]]))
-            self.assertEqual(len(load_rows(d / "state" / "overview" / "usage" / "here.jsonl")), 2)   # 两次采集不重复记
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state")}):
+                self.assertEqual(len(DB.query_usage(hosts=["here"])), 2)   # 两次采集不重复记
             # worker 事件续存进本机 hostlog（跳过任务起止，两次采集不重复），项目页按主机取 30 天
             os.environ["LABMON_STATE"] = str(d / "state")
             try:
@@ -2980,7 +2983,7 @@ class DiskTest(unittest.TestCase):
                 DK.set_owner("alice", None)
                 v, msgs = DK.update(hosts(20, t1 + 180), t1 + 180, cfg)
                 self.assertEqual(msgs, [])                                         # 超过提醒线只记事件，不弹通知
-                evs = [e["msg"] for e in load_rows(Path(td) / "overview" / "events.jsonl")]
+                evs = [e["msg"] for e in records()]
                 self.assertTrue(any("超过提醒线 1 GiB" in m for m in evs), evs)
                 hrs = load_rows(Path(td) / "overview" / "fleet" / "disk" / "hours.jsonl")
                 self.assertEqual(len(hrs), 2)                                      # 每小时一行
@@ -3051,10 +3054,10 @@ class DiskTest(unittest.TestCase):
             p = v["ours"]["projects"]["pa"]
             self.assertEqual((round(p["b"] / G), p["d24"], p["burst"], p["roots"]), (100, 0, False, [pa]))
             s0, e0 = t1 + 100, t1 + 3000                                    # 一个任务在两次扫描之间跑完
-            append = __import__("labmon.state", fromlist=["append_row"]).append_row
-            from labmon.state import usage_file
-            append(usage_file("h"), {"t": e0, "s": s0, "n": "j1", "p": "pa", "root": pa + "/run", "queue": "q.txt", "st": "done"}, 30 * 86400, e0)
-            append(usage_file("h"), {"t": e0 - 60, "s": s0 + 60, "n": "j2", "p": "pa", "root": pa + "/run", "queue": "q.txt", "st": "failed"}, 30 * 86400, e0)
+            DB.keep_usage("h", [
+                {"t": e0, "s": s0, "n": "j1", "p": "pa", "root": pa + "/run", "queue": "q.txt", "st": "done"},
+                {"t": e0 - 60, "s": s0 + 60, "n": "j2", "p": "pa", "root": pa + "/run", "queue": "q.txt", "st": "failed"},
+            ], keep_s=30 * 86400, t=e0)
             t2 = t1 + 3600                                                  # 跑完那次重扫：cache +7、新建的 new +20
             ix = {**ix, "t": t2, "listed": t2, "units": {f"{pa}/cache": u(67, t2, pb=60 * G, pt=t1), f"{pa}/out": u(40, t2), f"{pa}/.": u(0, t2),
                                                           f"{pa}/new": u(20, t2), pb: u(0, t2), "/r/alice/.": u(0, t0)}}
@@ -3095,14 +3098,13 @@ class DiskTest(unittest.TestCase):
         # 3. 单元申请的用量行（没有 root）不算任务写入；
         # 4. 合不合成一条按实际用到的那组扫描，不按最外侧两个时刻：先后跑的两个任务各报各的
         from labmon import disk as DK
-        from labmon.state import append_row, usage_file
         G = 2 ** 30
         u = lambda b, t, **k: {"b": b * G, "n": 3, "m": t, "age": [b * G, 0, 0, 0, 0], "t": t, "s": 5, **k}
         pa = "/r/alice/projects/pa"
         hosts = lambda t: [{"id": "h", "status": {"t": t, "info": {"disk": [{"path": "/r/alice", "free": 500 * G, "total": 1000 * G}]},
                                                  "storage": {"projects": {pa: "pa"}}, "running": []}}]
         cfg = {"servers": [], "disk": {"burst_gb": 20}}
-        use = lambda n, s, e, root=pa + "/run": append_row(usage_file("h"), {"t": e, "s": s, "n": n, "p": "pa", "root": root, "queue": "q.txt" if root else None, "st": "done"}, 30 * 86400, e)
+        use = lambda n, s, e, root=pa + "/run": DB.keep_usage("h", [{"t": e, "s": s, "n": n, "p": "pa", "root": root, "queue": "q.txt" if root else None, "st": "done"}], keep_s=30 * 86400, t=e)
 
         import shutil
 
@@ -3245,7 +3247,7 @@ class HealthTest(unittest.TestCase):
                 self.assertEqual(self.run_health(td, "ssh 超时", t0 + 300)[1], [])     # 掉线只报一次
                 e, m = self.run_health(td, None, t0 + 3600, started=t0 + 3000)
                 self.assertIn("恢复连接", m[0])
-                evs = [json.loads(l) for l in (Path(td) / "overview" / "events.jsonl").read_text().splitlines()]
+                evs = list(reversed(records()))
                 self.assertEqual([x["kind"] for x in evs], ["host_down", "host_up", "container_new"])
                 self.assertEqual(evs[-1]["started"], t0 + 3000)                        # 新容器的启动时刻随事件记下，项目页的里程碑取它
                 self.assertEqual(e["lease_end"], t0 + 3000 + 7 * 86400)                # 新容器起算新租期
@@ -3364,16 +3366,17 @@ class StateFilesTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_keep_log_skips_broken_line(self):
-        # 主机日志超过 3000 行整理时遇到写了一半的行（服务被杀在写的半途）：丢掉它，不抛异常让整轮采集失败
+        # 旧版 hostlog/*.jsonl 含 3001 行加半截坏行：首次 _keep_log 自动无损迁移到 SQLite 时丢弃坏行，不抛异常，并归档旧文件为 .migrated
         sd = state_dir()
         f = sd / "hostlog" / "h.jsonl"
         f.parent.mkdir(parents=True)
         t = time.time()
         f.write_text("".join(json.dumps({"t": t - i, "kind": "wait", "msg": "x"}) + "\n" for i in range(3001)) + '{"t": 1, "kind": "wa')
         O._keep_log(sd, "h", [{"t": t, "kind": "override", "msg": "new"}, {"t": t - 40 * 86400, "kind": "override", "msg": "old"}], t)
-        rows = load_rows(f)
-        self.assertEqual((len(rows), rows[-1]["msg"]), (3002, "new"))
-        self.assertEqual(len(f.read_text().splitlines()), 3002)
+        rows = [ev for _, hstem, ev in DB.iter_records_merged(host="h", include_hostlog=True) if hstem is not None]
+        self.assertEqual((len(rows), rows[0]["msg"]), (3002, "new"))
+        self.assertFalse(f.exists())
+        self.assertTrue(Path(str(f) + ".migrated").is_file())
 
     def test_put_only_counted_when_written(self):
         # worker 目录还没建（没 start 过）时 sched.json 写不进去：不记成已发，目录出现后那一轮补写；之后内容不变不再写
@@ -3421,14 +3424,13 @@ class StateFilesTest(unittest.TestCase):
     def test_occupancy_since_skip_and_lanes(self):
         # 只取 since 之后结束的；skip 的项目不给（项目页只看同机别的项目占卡，默认不含纯 CPU）；车道名按项目看板登记的 (主机, 目录, 清单) 对上；
         # 非占位纯 CPU 任务（已跑、在跑、推演排队）在总览保留 g=[]，占位任务跳过（#207）
-        f = state_dir() / "usage" / "h.jsonl"
-        f.parent.mkdir(parents=True)
-        f.write_text("".join(json.dumps(r) + "\n" for r in [
+        DB.keep_usage("h", [
             {"t": 200, "s": 100, "n": "early", "p": "a", "g": ["G0"], "gi": [0], "st": "done", "root": "/r", "queue": "q.txt"},
             {"t": 400, "s": 300, "n": "mine", "p": "a", "g": ["G0"], "gi": [0], "st": "failed", "root": "/r", "queue": "q.txt"},
             {"t": 500, "s": 450, "n": "theirs", "p": "b", "g": ["G0"], "gi": [0], "st": "stop", "root": "/o", "queue": "q.txt"},
             {"t": 600, "s": 550, "n": "cpu", "p": "b", "g": [], "gi": [], "st": "done", "root": "/o", "queue": "q.txt"},
-            {"t": 610, "s": 560, "n": "hold_done", "p": "b", "g": [], "gi": [], "st": "done"}]))
+            {"t": 610, "s": 560, "n": "hold_done", "p": "b", "g": [], "gi": [], "st": "done"},
+        ], keep_s=None, t=700)
         hosts = [{"id": "h", "status": {"info": {"gpus": [{"i": 0, "uuid": "G0"}]},
                                         "plan": {"lanes": [{"root": "/r", "queue": "q.txt", "project": "a", "jobs": [
                                                             {"name": "a2", "t0": 700, "t1": 800, "gpus": [0]},
@@ -3455,11 +3457,11 @@ class StateFilesTest(unittest.TestCase):
 
     def test_occupancy_after_new_container(self):
         # 换容器后 GPU 的 uuid 全变：历史占用条按记录时的卡序号 gi 画，uuid 还对得上的仍按此刻的序号
-        f = state_dir() / "usage" / "h.jsonl"
-        f.parent.mkdir(parents=True)
-        f.write_text(json.dumps({"t": 200, "s": 100, "n": "old", "p": "a", "g": ["GPU-old"], "gi": [1], "st": "done"}) + "\n"
-                     + json.dumps({"t": 300, "s": 250, "n": "cur", "p": "a", "g": ["GPU-new"], "gi": [0], "st": "done"}) + "\n"
-                     + json.dumps({"t": 400, "s": 350, "n": "legacy", "p": "a", "g": ["GPU-gone"], "st": "done"}) + "\n")   # 11-07 前的记录没有 gi：画不了
+        DB.keep_usage("h", [
+            {"t": 200, "s": 100, "n": "old", "p": "a", "g": ["GPU-old"], "gi": [1], "st": "done"},
+            {"t": 300, "s": 250, "n": "cur", "p": "a", "g": ["GPU-new"], "gi": [0], "st": "done"},
+            {"t": 400, "s": 350, "n": "legacy", "p": "a", "g": ["GPU-gone"], "st": "done"},   # 11-07 前的记录没有 gi：画不了
+        ], keep_s=None, t=500)
         occ = O.occupancy([{"id": "h", "status": {"info": {"gpus": [{"i": 3, "uuid": "GPU-new"}]}}}], [], 0)
         self.assertEqual([(r["n"], r["g"]) for r in occ["h"]], [("old", [1]), ("cur", [3])])
 
@@ -3547,9 +3549,7 @@ class StateFilesTest(unittest.TestCase):
     def test_proj_events_includes_other_cpu_and_excludes_other_member_auto(self):
         # #244：项目页 events.json 的 occ 包含同机其他项目纯 CPU 任务（与 GPU 任务对称），并排除他人 member_auto 主机的实时占用
         now = time.time()
-        f = state_dir() / "usage" / "h.jsonl"
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps({"t": now - 100, "s": now - 300, "n": "cpu_done", "p": "b", "g": [], "st": "done"}) + "\n")
+        DB.keep_usage("h", [{"t": now - 100, "s": now - 300, "n": "cpu_done", "p": "b", "g": [], "st": "done"}], keep_s=None, t=now)
         save_json(state_dir() / "snapshot.json", {
             "hosts": [
                 {"id": "h", "status": {
@@ -4963,8 +4963,8 @@ class ServePerf524Test(unittest.TestCase):
                                                              headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
                         self.assertEqual((st_e30_304, b_e30_304), (304, b""))
 
-                    # 3. days > 7 时新增主机 usage/*.jsonl 记录 → 立即失效返回新占用
-                    ST.append_rows(ST.usage_file("h1"), [{"s": round(now) - 10 * 86400 - 3600, "t": round(now) - 10 * 86400, "p": "other", "n": "old_job", "g": ["G0"], "gi": [0], "st": "done"}])
+                    # 3. days > 7 时新增主机 SQLite usage 记录 → 立即失效返回新占用
+                    DB.keep_usage("h1", [{"s": round(now) - 10 * 86400 - 3600, "t": round(now) - 10 * 86400, "p": "other", "n": "old_job", "g": ["G0"], "gi": [0], "st": "done"}], keep_s=None, t=now)
                     st_e30_new, hd_e30_new, b_e30_new = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss,
                                                                   headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
                     self.assertEqual(st_e30_new, 200)
@@ -5078,20 +5078,19 @@ class ServePerf526Test(unittest.TestCase):
                 fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
                 who_boss = U.Ident(name="boss", role="admin", scopes=("read", "project", "admin"), via="token", key="k")
                 now = time.time()
-                uf = ST.usage_file("h1")
-                ST.append_rows(uf, [
+                DB.keep_usage("h1", [
                     {"t": now - 60, "s": now - 180, "n": "j1", "p": "pa", "root": "/r", "queue": "q.txt",
                      "g": ["G0"], "gi": [0], "st": "done", "u": 80.0, "min": 2.0, "ngpu": 1},
                     {"t": now - 30, "s": now - 120, "n": "j2", "p": "pa", "root": "/r", "queue": "q.txt",
                      "g": ["G0"], "gi": [0], "st": "failed", "u": 50.0, "min": 1.5, "ngpu": 1},
-                ])
+                ], keep_s=None, t=now)
                 sf = F.state_dir() / "series" / "s1.jsonl"
                 ST.append_rows(sf, [{"t": round(now) - 60, "st": "idle", "vr": 1024, "ma": 2.0, "cr": 1.0}])
                 df = F.state_file("disk/hours.jsonl")
                 ST.append_rows(df, [{"t": round(now) - 3600, "total": 100, "used": 40, "free": 60, "own": {"Alice": 40}}])
 
-                # #530/#542 分层读取：series / disk / 后台 usage 扫描路径不钉进 _ROWS_CACHE；
-                # 项目高频采集路径 gpu_mine / _attempts 与 events.jsonl 复用带 16 MiB 预算的 cached_rows 增量追读
+                # #530/#511 分层读取：series / disk 走低频纯 JSONL 流式读不钉进 _ROWS_CACHE；
+                # usage / events 已迁入 SQLite，gpu_mine / _attempts / usage_summary / JobWatch / _keep_usage 均不占 _ROWS_CACHE
                 with ST._ROWS_CACHE_LOCK:
                     ST._ROWS_CACHE.clear()
                 self.assertEqual(len(DK._rows("hours.jsonl")), 1)
@@ -5103,39 +5102,35 @@ class ServePerf526Test(unittest.TestCase):
                 O._keep_usage(ST.state_dir(), "h1", [
                     {"t0": now - 180, "t1": now - 60, "name": "j1", "project": "pa", "root": "/r", "queue": "q.txt", "rc": "0"},
                 ], now, {})
-                with ST._ROWS_CACHE_LOCK:
-                    self.assertEqual(len(ST._ROWS_CACHE), 0, f"低频/后台 JSONL 不应钉进 _ROWS_CACHE: {list(ST._ROWS_CACHE)}")
-
-                # #542：项目采集热路径 gpu_mine / _attempts 共用 cached_rows（同轮不重复扫盘，追加后增量追读立即可见）
                 self.assertIsNotNone(C.gpu_mine("pa", ["h1"], {"hosts": []}, now))
                 snap_pa = {"id": "pa", "lanes": [{"id": "l1", "host": "h1", "root": "/r", "queue": "q.txt"}], "jobs": []}
                 self.assertEqual(len(C._attempts(snap_pa, "pa", now)), 1)
                 with ST._ROWS_CACHE_LOCK:
-                    self.assertIn(str(uf), ST._ROWS_CACHE)
+                    self.assertEqual(len(ST._ROWS_CACHE), 0, f"SQLite 与低频 JSONL 均不应钉进 _ROWS_CACHE: {list(ST._ROWS_CACHE)}")
 
-                # 高频热文件（events.jsonl）仍走 cached_rows 增量 seek 追读（offset > 0）
-                evf = ST.state_dir() / "events.jsonl"
-                n0 = len(ST.cached_rows(evf))
-                ST.append_rows(evf, [{"t": now - 60, "kind": "lease", "msg": "m1"}])
-                self.assertEqual(len(ST.cached_rows(evf)), n0 + 1)
+                # 剩余纯 JSONL 热文件（tell.jsonl）仍走 cached_rows 增量 seek 追读（offset > 0）
+                tellf = ST.state_dir() / "tell.jsonl"
+                n0 = len(ST.cached_rows(tellf))
+                ST.append_rows(tellf, [{"t": now - 60, "kind": "lease", "msg": "m1"}])
+                self.assertEqual(len(ST.cached_rows(tellf)), n0 + 1)
                 offsets: list[int] = []
                 real_read = ST._read_jsonl_from
 
                 def spy_read(path, offset=0, expect_ino=None):
-                    if path == evf:
+                    if path == tellf:
                         offsets.append(offset)
                     return real_read(path, offset=offset, expect_ino=expect_ino)
 
-                ST.append_rows(evf, [{"t": now - 10, "kind": "lease", "msg": "m2"}])
+                ST.append_rows(tellf, [{"t": now - 10, "kind": "lease", "msg": "m2"}])
                 with mock.patch.object(ST, "_read_jsonl_from", side_effect=spy_read):
-                    self.assertEqual(len(ST.cached_rows(evf)), n0 + 2)
+                    self.assertEqual(len(ST.cached_rows(tellf)), n0 + 2)
                 self.assertTrue(offsets and offsets[0] > 0, f"热文件应走增量 seek 追读，实际 offsets={offsets}")
 
-                # 追加 usage 后增量追读立即可见（不丢数据）
-                ST.append_rows(uf, [
+                # 追加 SQLite usage 后立即可见（不丢数据）
+                DB.keep_usage("h1", [
                     {"t": now - 10, "s": now - 40, "n": "j3", "p": "pa", "root": "/r", "queue": "q.txt",
                      "g": ["G0"], "gi": [0], "st": "done", "u": 90.0, "min": 0.5, "ngpu": 1},
-                ])
+                ], keep_s=None, t=now)
                 gm = C.gpu_mine("pa", ["h1"], {"hosts": []}, now)
                 self.assertEqual(gm["n"], 3)
 

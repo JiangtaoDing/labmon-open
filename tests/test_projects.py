@@ -213,16 +213,16 @@ class ArchiveTest(unittest.TestCase):
         self.assertIn("没有与它共用 worker 目录", str(e.exception))
 
     def test_permanent_delete_checks_worker_and_preserves_other_data(self):
-        from labmon import overview
+        from labmon import overview, store as DB
         from labmon.records import log_events
-        from labmon.state import save_json, state_dir, usage_file
+        from labmon.state import save_json, state_dir
         self.hosts_toml(sched="")
         shared = self.d / "experiment.txt"
         shared.write_text("实验文件")
         PJ.put_config("p2", 'id = "p2"\n')
         PJ._save({"p1": {"id": "p1", "t": 10, "regs": [{"host": "c"}]}, "p2": {"id": "p2", "t": 20}})
-        usage_file("a").parent.mkdir(parents=True)
-        usage_file("a").write_text("用量历史")
+        DB.keep_usage("a", [{"t": 100, "s": 50, "n": "j1", "p": "p1", "st": "done"}], keep_s=None, t=100)
+        DB.append_history("p1", [{"t": 100, "host": "a", "ok": True}])
         log_events([{"kind": "project", "project": "p1", "msg": "旧审计"}])
         save_json(state_dir() / "snapshot.json", {"generated": 1, "hosts": [
             {"id": "a", "status": fake_status(running=[running_job("t1", "p1")])}]})
@@ -258,7 +258,8 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(PJ.registered(), ["p2"])
         self.assertFalse(PJ.out_dir("p1").parent.exists())
         self.assertEqual(shared.read_text(), "实验文件")
-        self.assertEqual(usage_file("a").read_text(), "用量历史")
+        self.assertEqual([r["n"] for _, r in DB.query_usage(hosts=["a"])], ["j1"])
+        self.assertEqual(DB.read_history("p1"), [])
         self.assertEqual(self.regs_left()["b"], ["q2"])
         audit = [(r["msg"], r.get("who")) for r in records() if r.get("project") == "p1"]
         self.assertIn(("旧审计", None), audit)

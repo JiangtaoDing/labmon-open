@@ -23,7 +23,6 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 from collections import OrderedDict
 import hashlib
-import json
 import re
 import shutil
 import threading
@@ -35,12 +34,13 @@ from pathlib import Path
 from stat import S_ISDIR
 
 from . import lan as L
+from . import store as DB
 from . import workerctl as W
 from .config import (HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
                      host_owner, host_users, is_admin_private_host, is_other_private_host, is_pool_id, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
-from .state import file_sig, load_json, load_rows, save_json, snapshot, state_dir, state_root, write_atomic
+from .state import file_sig, load_json, save_json, snapshot, state_dir, state_root, write_atomic
 
 FRESH_S = 600                 # 项目看板与工作台的快照超过这么久（且超过 3 个采集间隔）没更新，不让归档：说不准还有没有实验
 _LOCK = threading.Lock()
@@ -811,7 +811,9 @@ def adopt(config: str) -> str | None:
             old.rmdir()
     h = out_dir(pid) / ".labmon" / "history.jsonl"
     if h.is_file():
-        write_atomic(h, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in load_rows(h) if r.get("host") != "__local__"))
+        DB.migrate_history(pid, legacy_path=h, drop_host="__local__")
+    else:
+        DB.delete_history(pid, host="__local__")
     mark(c, pid, ver_of(text))
     msg = (f"项目 {pid} 登记进看板（{cfg_file(pid).parent}）：配置以看板上那份为准，{c} 是工作副本；"
            f"输出目录从 {old} 搬到 {out_dir(pid)}（{len(moved)} 项）")
@@ -1004,6 +1006,7 @@ def delete(pid: str, revision: str, by: str, check_collector) -> str:
             raise ConfigError("看板清理未完成，归档条目仍保留，请稍后重试") from e
         from . import ephemeral as EP
         EP.remove_project(pid)
+        DB.delete_history(pid)
         msg = f"永久删除了看板项目 {pid}"
         log_events([{"kind": "project", "project": pid, "who": by, "msg": msg}])
         return msg

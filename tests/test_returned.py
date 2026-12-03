@@ -432,8 +432,8 @@ class RegLanesTest(Base):
     def test_pool_placed_lane_follows(self):
         # #78/#99：池清单落到主机 a 后车道跟到 a；回到池里后，按用量记录跑完的与失败尝试仍带原主机 a，未放的不带主机
         from unittest import mock
-        from labmon import waits as WT
-        from labmon.state import append_row, save_json, state_dir, usage_file
+        from labmon import store as DB, waits as WT
+        from labmon.state import save_json, state_dir
         hf = self.d / "hosts.toml"
         hf.write_text(hf.read_text() + '\n[[hosts]]\nid = "a"\nlabel = "主机 A"\nssh = "root@h"\nport = 1\n')
         st = self.root / "state"
@@ -460,8 +460,11 @@ class RegLanesTest(Base):
             {"host": "pool", "state": "pool", "queues": [{k: v for k, v in q.items() if k != "pool"}]},
         ]})
         now, row = time.time(), {"p": "p1", "root": str(self.root), "queue": "jobs/q.txt", "n": "a_done", "g": []}
-        for r in (dict(row, s=now - 3000, t=now - 2900, st="failed"), dict(row, s=now - 2800, t=now - 2000, st="done"), dict(row, n="x", s=now - 2800, t=now - 2000, st="done")):
-            append_row(usage_file("a"), r, 86400, now)
+        DB.keep_usage("a", [
+            dict(row, s=now - 3000, t=now - 2900, st="failed"),
+            dict(row, s=now - 2800, t=now - 2000, st="done"),
+            dict(row, n="x", s=now - 2800, t=now - 2000, st="done"),
+        ], keep_s=86400, t=now)
         snap = C.collect(self.cfg())
         ln, = snap["lanes"]
         self.assertEqual((ln["host"], ln.get("pool")), ("pool", True))

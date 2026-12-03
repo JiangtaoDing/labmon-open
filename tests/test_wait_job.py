@@ -25,7 +25,8 @@ from labmon import overview as O  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import waits as W  # noqa: E402
 from labmon.config import load  # noqa: E402
-from labmon.state import append_row, save_json, state_dir, usage_file  # noqa: E402
+from labmon.state import save_json, state_dir  # noqa: E402
+from labmon import store as DB  # noqa: E402
 
 
 def lane(lid, host, **kw):
@@ -155,11 +156,9 @@ class JobWatchTest(_Base):
             self.assertFalse(w.check()[("p1", "x")]["final"])
 
     def test_old_usage_rows_ignored(self):
-        # 用量记录兜底只看近 30 天（文件只在追加时修剪，没有新任务的主机上会留着更老的行）
+        # 用量记录兜底只看近 30 天（不裁剪写入历史老行，查询时仍按近 30 天过滤）
         now = time.time()
-        f = usage_file("29")
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps({"t": now - 40 * 86400, "s": now - 41 * 86400, "n": "old", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}) + "\n")
+        DB.keep_usage("29", [{"t": now - 40 * 86400, "s": now - 41 * 86400, "n": "old", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}], keep_s=None, t=now)
         self.put([], gen=now + 1)
         w = W.JobWatch(self.cfg, self.out, ["old"], self.ov)
         self.assertEqual(w.check()[("p1", "old")]["st"], "missing")
@@ -605,7 +604,7 @@ class CollectLogsDirTest(unittest.TestCase):
         out.mkdir()
         now = time.time()
         save_json(out / "snapshot.json", psnap([], [], now + 1))
-        append_row(usage_file("29"), {"t": now - 60, "s": now - 3600, "n": "old", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}, 86400 * 30, now)
+        DB.keep_usage("29", [{"t": now - 60, "s": now - 3600, "n": "old", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}], keep_s=86400 * 30, t=now)
         w = W.JobWatch(cfg, out, ["old"], self.d / "none.json")
         st = w.check()[("p1", "old")]
         self.assertEqual(st["st"], "done")

@@ -1182,7 +1182,8 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertEqual(len(json.loads(hf.read_text(encoding="utf-8")).get("rows") or []), 1)
 
         # 清掉 srv-other 的全部历史（模拟全部过期），再次采集并同步
-        (sd / "usage" / "srv-other.jsonl").unlink()
+        from labmon import store as DB
+        DB.drop_usage_rows("srv-other", {(round(now - 300), "hist_job", "", "")})
         O.collect([{"id": "proj-a", "lanes": []}], use_ssh=False)
         ok2, _ = self.agent.sync_once()
         self.assertTrue(ok2)
@@ -1294,9 +1295,10 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             self.assertIsNone(err)
             O._host_entry(h, raw, err, False, None, sd, now + 1)
 
-        saved_usage = ST.load_rows(O.usage_file("ag-node"))
+        from labmon import store as DB
+        saved_usage = DB.query_usage(hosts=["ag-node"])
         self.assertEqual(len(saved_usage), 600, f"连续 3 轮采集后 usage 行数应严格等于 600，实际 {len(saved_usage)}")
-        saved_events = (sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()
+        saved_events = [ev for _, hstem, ev in DB.iter_records_merged(host="ag-node", include_hostlog=True) if hstem is not None]
         self.assertEqual(len(saved_events), 550, f"连续 3 轮采集后 events 行数应严格等于 550，实际 {len(saved_events)}")
 
     def test_agent_strips_token_from_worker_and_probe_child_env(self):
@@ -1594,12 +1596,13 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             code, _ = self._req("POST", "/api/agent/sync", {"status": st, "clock": now, "usage": us}, token=self.agent_tok)
             self.assertEqual(code, 200)
 
-        # 此时 overview.collect 一次都未运行，但 600 条 events 与 3600 条 usage 必须已完整落盘
+        # 此时 overview.collect 一次都未运行，但 600 条 events 与 3600 条 usage 必须已完整落库
+        from labmon import store as DB
         sd = O.state_dir()
-        ev_lines = (sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(ev_lines), 600, f"未消费前应完整落盘全部 600 条 events，实际 {len(ev_lines)}")
-        us_rows = ST.load_rows(O.usage_file("ag-node"))
-        self.assertEqual(len(us_rows), 3600, f"未消费前应完整落盘全部 3600 条 usage，实际 {len(us_rows)}")
+        ev_lines = [ev for _, hstem, ev in DB.iter_records_merged(host="ag-node", include_hostlog=True) if hstem is not None]
+        self.assertEqual(len(ev_lines), 600, f"未消费前应完整落库全部 600 条 events，实际 {len(ev_lines)}")
+        us_rows = DB.query_usage(hosts=["ag-node"])
+        self.assertEqual(len(us_rows), 3600, f"未消费前应完整落库全部 3600 条 usage，实际 {len(us_rows)}")
 
         # 随后 overview._host_entry 连续跑 2 轮，行数严格不变、零重复
         h = next(x for x in CF.active_hosts() if x["id"] == "ag-node")
@@ -1607,8 +1610,8 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             raw, err = AG.fetch_overview(h, t=now + 1)
             self.assertIsNone(err)
             O._host_entry(h, raw, err, False, None, sd, now + 1)
-        self.assertEqual(len((sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()), 600)
-        self.assertEqual(len(ST.load_rows(O.usage_file("ag-node"))), 3600)
+        self.assertEqual(len([ev for _, hstem, ev in DB.iter_records_merged(host="ag-node", include_hostlog=True) if hstem is not None]), 600)
+        self.assertEqual(len(DB.query_usage(hosts=["ag-node"])), 3600)
 
 
 class AgentMultiHostIsolationTest(unittest.TestCase):

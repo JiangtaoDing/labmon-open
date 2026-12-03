@@ -31,9 +31,10 @@ from pathlib import Path
 from . import deploy as DP
 from . import lease as LS
 from . import projects as PJ
+from . import store as DB
 from .config import GIB, POOL, all_hosts, pick_color
 from .records import log_events
-from .state import file_sig, iter_rows, load_json, load_rows, read_rows_since, save_json, state_dir, usage_file, usage_hosts, write_atomic
+from .state import file_sig, load_json, read_rows_since, save_json, state_dir
 from .worker.pure import overrun_left
 
 EPHEMERAL_QUEUE = "ephemeral"
@@ -345,22 +346,14 @@ def _gpu_idx_map(rec: dict) -> tuple[dict[str, int], dict[int, str], dict[int, f
 
 
 def _drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> None:
-    """从 usage/<host_id>.jsonl 中移除指定 (s, n, root, queue) 行，供超时误结转后重连修正或更新终态。"""
+    """从 SQLite usage 表中移除指定主机的 (round(s), n, root, queue) 行，供超时误结转后重连修正或更新终态。"""
     if not keys:
         return
-    p = usage_file(hid)
-    if not p.is_file():
-        return
-    kept = [
-        r for r in iter_rows(p)
-        if (round(float(r.get("s") or 0)), r.get("n"), r.get("root"), r.get("queue")) not in keys
-    ]
-    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept)
-    write_atomic(p, text)
+    DB.drop_usage_rows(hid, keys)
 
 
 def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = False) -> None:
-    """将终态任务写入工作台 usage/<host_id>.jsonl，完全复用 overview._keep_usage；replace=True 时覆盖同 key 旧行。"""
+    """将终态任务写入工作台 SQLite usage 表，完全复用 overview._keep_usage；replace=True 时在同一事务内原子替换同 key 旧行。"""
     from . import overview as O
 
     hid, pid = rec["host_id"], rec["project"]
@@ -402,9 +395,7 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             row["timeout_inst"] = rec["instance_id"]
         rows.append(row)
     if rows:
-        if replace:
-            _drop_usage_rows(hid, rep_keys)
-        O._keep_usage(state_dir(), hid, rows, t, u2i)
+        O._keep_usage(state_dir(), hid, rows, t, u2i, replace_keys=rep_keys if replace else None)
 
 
 def _load_all_unlocked() -> list[dict]:
@@ -722,16 +713,16 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
                 if pj.get("timeout_settled") and pj.get("start_ts") is not None:
                     settled_to_drop.add((round(float(pj["start_ts"])), j["id"], root, EPHEMERAL_QUEUE))
         elif old is None:
-            up = usage_file(hid)
-            if up.is_file():
-                existing = load_rows(up)
+            existing = [
+                r for _, r in DB.query_usage(host=hid, project=pid, queue=EPHEMERAL_QUEUE, timeout_inst=iid)
+            ]
+            if existing:
                 for j in jobs:
                     js = j.get("start_ts")
                     if js is None:
                         continue
                     for r in existing:
-                        if (r.get("p") == pid and r.get("timeout_inst") == iid
-                                and r.get("n") == j["id"] and r.get("root") == root and r.get("queue") == EPHEMERAL_QUEUE
+                        if (r.get("n") == j["id"] and r.get("root") == root
                                 and abs(float(r.get("s") or 0) - float(js)) <= 5.0):
                             settled_to_drop.add((round(float(r.get("s") or 0)), j["id"], root, EPHEMERAL_QUEUE))
         if settled_to_drop:
@@ -1261,41 +1252,6 @@ def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
         save_json(p, cur)
 
 
-_USAGE_COLAB_CACHE: dict[str, tuple[tuple[int, int, int], frozenset[str]]] = {}
-
-
-def _usage_colab_projects(hid: str) -> frozenset[str]:
-    """按 file_sig 缓存单个 usage/<hid>.jsonl 中的 Colab 项目集合（流式 iter_rows 扫描即用即丢，不驻留 _ROWS_CACHE，#518/#530）。"""
-    p = usage_file(hid)
-    key = str(p)
-    sig = file_sig(p)
-    if sig is None:
-        with _READ_CACHE_LOCK:
-            _USAGE_COLAB_CACHE.pop(key, None)
-        return frozenset()
-    with _READ_CACHE_LOCK:
-        hit = _USAGE_COLAB_CACHE.get(key)
-        if hit is not None and hit[0] == sig:
-            return hit[1]
-    hid_is_colab = hid.lower().startswith("colab")
-    projs: set[str] = set()
-    for r in iter_rows(p):
-        if r.get("queue") != EPHEMERAL_QUEUE:
-            continue
-        if not (hid_is_colab or r.get("accel")):
-            continue
-        pid = str(r.get("p") or "").strip()
-        if pid:
-            projs.add(pid)
-    res = frozenset(projs)
-    if file_sig(p) == sig:
-        with _READ_CACHE_LOCK:
-            if len(_USAGE_COLAB_CACHE) > 256:
-                _USAGE_COLAB_CACHE.clear()
-            _USAGE_COLAB_CACHE[key] = (sig, res)
-    return res
-
-
 def _user_colab_hosts_info(user: str) -> tuple[bool, float | None]:
     """无锁扫描缓存中的临时主机记录，返回 (是否存在归属该用户的 Colab 实例, 已结束 Colab 实例的最大结束时间戳)。"""
     from . import users as U
@@ -1318,7 +1274,7 @@ def _user_colab_hosts_info(user: str) -> tuple[bool, float | None]:
 
 
 def _user_used_colab_usage(user: str) -> bool:
-    """无锁检查 usage/<host_id>.jsonl 中是否存在归属该用户的 Colab 用量历史（全程无 flock，#518）。"""
+    """无锁经 SQLite usage 复合索引检查是否存在归属该用户的 Colab 用量历史（全程无 flock，#511）。"""
     from . import users as U
 
     acc = U.account(user)
@@ -1326,11 +1282,10 @@ def _user_used_colab_usage(user: str) -> bool:
         return False
     is_admin = acc.get("role") == "admin"
     me = acc["name"]
-    for hid in usage_hosts():
-        for pid in _usage_colab_projects(hid):
-            owner = U.owner_of(pid)
-            if owner == me or (owner is None and is_admin):
-                return True
+    for pid in DB.colab_usage_projects(EPHEMERAL_QUEUE):
+        owner = U.owner_of(pid)
+        if owner == me or (owner is None and is_admin):
+            return True
     return False
 
 
@@ -1353,17 +1308,14 @@ def get_colab(user: str) -> dict:
 
 
 def colab_sig(user: str) -> tuple:
-    """个人 colab_view(user) 依赖文件的轻量签名（零 flock，供 /overview.json 响应缓存键精确失效，#518、#520）。"""
+    """个人 colab_view(user) 依赖状态与 SQLite usage 版本号的轻量签名（零 flock，供 /overview.json 响应缓存键精确失效，#511）。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return ("invalid",)
     uf_sig = file_sig(_user_colab_file(user))
     ep_sig = _load_all_cached_with_sig()[0]
     if uf_sig is not None and _has_colab_data(_read_colab_file(user)):
         return ("file", uf_sig, ep_sig)
-    ud = state_dir() / "usage"
-    ud_sig = file_sig(ud)
-    usigs = tuple((hid, file_sig(usage_file(hid))) for hid in usage_hosts()) if ud_sig is not None else ()
-    return ("hosts", uf_sig, ep_sig, ud_sig, usigs)
+    return ("hosts", uf_sig, ep_sig, DB.usage_sig())
 
 
 def colab_view(user: str) -> dict | None:
@@ -1906,24 +1858,21 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
         if ce > item["last_active"]:
             item["last_active"] = ce
 
-    # 1) 历史终态行（usage/<host_id>.jsonl，仅限 queue == EPHEMERAL_QUEUE）
-    for hid in usage_hosts():
-        for r in iter_rows(usage_file(hid)):
-            if r.get("queue") != EPHEMERAL_QUEUE:
-                continue
-            pid = str(r.get("p") or "").strip()
-            if not pid or (allowed_projects is not None and pid not in allowed_projects):
-                continue
-            s_raw, e_raw = r.get("s"), r.get("t")
-            if isinstance(s_raw, bool) or isinstance(e_raw, bool) or not isinstance(s_raw, (int, float)) or not isinstance(e_raw, (int, float)):
-                continue
-            ngpu = r.get("ngpu")
-            if isinstance(ngpu, bool) or not isinstance(ngpu, int) or ngpu < 0:
-                ngpu = len(r.get("g") or [])
-            accel = str(r.get("accel") or "").strip()
-            cu_rate = _valid_cu_rate(r.get("cu_rate"))
-            st = str(r.get("st") or "done")
-            _add_span(float(s_raw), float(e_raw), ngpu, cu_rate, st, hid, accel, pid)
+    # 1) 历史终态行（SQLite usage 表，经 idx_usage_queue_t 复合索引筛选 queue == EPHEMERAL_QUEUE）
+    for hid, r in DB.query_usage(queue=EPHEMERAL_QUEUE, projects=allowed_projects, since_t=win_start):
+        pid = str(r.get("p") or "").strip()
+        if not pid or (allowed_projects is not None and pid not in allowed_projects):
+            continue
+        s_raw, e_raw = r.get("s"), r.get("t")
+        if isinstance(s_raw, bool) or isinstance(e_raw, bool) or not isinstance(s_raw, (int, float)) or not isinstance(e_raw, (int, float)):
+            continue
+        ngpu = r.get("ngpu")
+        if isinstance(ngpu, bool) or not isinstance(ngpu, int) or ngpu < 0:
+            ngpu = len(r.get("g") or [])
+        accel = str(r.get("accel") or "").strip()
+        cu_rate = _valid_cu_rate(r.get("cu_rate"))
+        st = str(r.get("st") or "done")
+        _add_span(float(s_raw), float(e_raw), ngpu, cu_rate, st, hid, accel, pid)
 
     # 2) 当前运行中临时主机的实时任务
     with _locked():

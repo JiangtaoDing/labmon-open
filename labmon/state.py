@@ -7,7 +7,8 @@
 
 - 按文件缓存读出的内容：file_sig 判文件变没变（来自 worker.pure）；
 - JSON 状态文件：load_json、cached_json（按路径与 file_sig 缓存顶层字典并返回浅拷贝，防调用方污染）、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）、snapshot（委托 cached_json）；
-- JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、iter_rows（流式逐行读取不驻留内存）、read_rows_since（单调追加文件尾部逆向窗口读取）、cached_rows / cached_rows_state（高频热文件按路径与 file_sig 增量 seek(offset) 追读缓存，带槽位与总原始字节预算及顶层 key intern）、iter_cached_rows（有界缓存 + 超预算大文件自动回退 iter_rows 流式读取）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
+- JSONL（逐行记录，供 tell / series / disk / fleet 等低频纯文件使用）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、iter_rows（流式逐行读取不驻留内存）、read_rows_since（单调追加文件尾部逆向窗口读取）、cached_rows / cached_rows_state（按路径与 file_sig 增量 seek(offset) 追读缓存，带槽位与总原始字节预算及顶层 key intern）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
+  高频热表（events / hostlog / usage / history）已迁入内置 SQLite WAL（labmon/store.py）。
 """
 from __future__ import annotations
 
@@ -43,18 +44,6 @@ def state_root() -> Path:
 
 def state_dir() -> Path:
     return state_root() / "overview"
-
-
-def usage_file(hid: str) -> Path:
-    """一台主机跑完的任务的记录（overview._keep_usage 从 worker 的 usage.jsonl 续写来的，存 30 天）：
-    工作台的时间线（occupancy）、调度卡的平均等待（sched_view）与项目页的失败尝试（collect）都读它。"""
-    return state_dir() / "usage" / f"{hid}.jsonl"
-
-
-def usage_hosts() -> list[str]:
-    """存着用量记录的主机（usage_file 的那些文件）：不知道任务在哪台跑的时候各台都看（labmon wait --job、项目页池车道跑过的任务）。"""
-    d = state_dir() / "usage"
-    return sorted(f.stem for f in d.glob("*.jsonl")) if d.exists() else []
 
 
 def load_json(path: Path, default):
@@ -343,24 +332,6 @@ def cached_rows(path: Path) -> tuple[dict, ...]:
     """按路径与 file_sig 缓存 JSONL 已解析行（线程安全、支持尾部增量追读、文件改写/替换/删除立即失效）。
     返回只读元组，调用方不得原地修改其中元素。"""
     return cached_rows_state(path)[2]
-
-
-def iter_cached_rows(path: Path) -> Iterator[dict]:
-    """有界缓存 + 超预算大文件自动回退流式的 JSONL 读取唯一实现（#542）：
-    - 先查 file_sig(path)，文件不存在时清理失效缓存槽并返回空；
-    - 文件原始字节数超过 _ROWS_CACHE_MAX_BYTES（16 MiB）时，跳过缓存、直接委托 iter_rows(path) 流式逐行读取（绝不整文件物化）；
-    - 未超预算时委托 cached_rows(path) 复用增量 seek(offset) 缓存；调用方不得原地修改产出的字典。"""
-    sig = file_sig(path)
-    if sig is None:
-        with _ROWS_CACHE_LOCK:
-            _ROWS_CACHE.pop(str(path), None)
-        return
-    if sig[2] > _ROWS_CACHE_MAX_BYTES:
-        with _ROWS_CACHE_LOCK:
-            _ROWS_CACHE.pop(str(path), None)
-        yield from iter_rows(path)
-        return
-    yield from cached_rows(path)
 
 
 def append_rows(path: Path, rows: list[dict], keep: float | None = None, t: float = 0, slack: float = 86400) -> None:

@@ -119,8 +119,9 @@ labmon/__main__.py      命令行入口：collect / render / check / serve、wai
                         临时指令 pause / resume / focus / unfocus / drain / undrain，borrow
 labmon/config.py        读取并补全 monitor.toml 与用户级主机清单（含调度设置 sched）；时刻的格式化与解析（fmt_time / parse_time）；
                         改主机清单（HOSTS_LOCK 下读 → 改 → 校验 → 写）；缺省端口 PORT、worker 存活判定 STALE_S
-labmon/state.py         本机状态目录与状态文件的底层读写：JSON（load_json / save_json，write_atomic 整文件覆盖）、JSONL（parse_rows / load_rows / append_row）、全局快照 snapshot()；状态根目录 state_root 与状态目录 state_dir
-labmon/records.py       记录：事件、平台操作、配置改动的写入（log_events）与按条件读取（records）；事件种类表 EVENT_KINDS / EVENT_CATS
+labmon/state.py         本机状态目录与纯文件状态的底层读写：JSON（load_json / save_json，write_atomic 整文件覆盖）、低频 JSONL（parse_rows / load_rows / iter_rows / read_rows_since / cached_rows / append_rows）、全局快照 snapshot()；状态根目录 state_root 与状态目录 state_dir（保持 Python 3.8 兼容）
+labmon/store.py         内置 SQLite（WAL）混合存储层（零第三方依赖，#511）：统一承载服务端高频热表 events / hostlog / usage / history 的索引读写、去重裁剪、流式 2 路归并、旧 JSONL 一次性无损迁移与 sqlite3.backup() 在线一致冷备/恢复
+labmon/records.py       记录：事件、平台操作、配置改动的写入（log_events）与按条件读取（records，底层走 store.py 索引与归并）；事件种类表 EVENT_KINDS / EVENT_CATS；页面改动给会话的消息 tell / told（tell.jsonl）
 labmon/health.py        连通与租期的判定，工作台主机、组内服务器与项目页共用：掉线与恢复 link_step、换容器 container_step、到期时刻 lease_end、提醒档 lease_due
 labmon/lan.py           连服务器的 ssh（共用长连接）与“本机在不在内网”；按主机并行探测 gather
 labmon/probe.py         项目页的探针（在被监控主机上运行，只用标准库，兼容 3.8）：GPU、cgroup、磁盘、自定义检查、队列原始数据
@@ -145,7 +146,7 @@ labmon/dist.py          从 main 的已提交文件生成客户端 wheel 与安�
 labmon/api.py           命令行那几条命令（借卡、归还、临时指令、worker、project init、check；只读的 status、disk、records）在看板服务这边的做法，回 {rc, out, err}
 labmon/waits.py         labmon wait 在看板这边：新告警与全局消息、按名字认任务、长轮询 /api/wait
 labmon/lease.py         服务租约：每个 worker_home 下一份，只有主动 worker 的输入、平台与组内服务器、发通知；备用只读租约（labmon server lease）
-labmon/backup.py        冷备与恢复：打包状态根与主机清单（不含秘密），笔记本经 API 取、留 14 份，labmon server restore 恢复
+labmon/backup.py        冷备与恢复：打包状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出）与主机清单（不含秘密），笔记本经 API 取、留 14 份，labmon server restore 验库后恢复并兼容旧纯 JSONL 冷备自动迁移
 labmon/hostcheck.py     看板服务跑在 WSL 里时体检所在的 Windows 机（待装更新、待重启、开机时长、内存、隧道），到时推提醒；总览的「看板服务」小卡（labmon hostcheck）
 labmon/labmon_worker.py 服务器端队列执行器的入口脚本（调用同目录的 worker/ 包，见 docs/worker.md）
 labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ common / queue / disk / measure / keepalive / deps / sched / forecast / offers / core / fit / cli
