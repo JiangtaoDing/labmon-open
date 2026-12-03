@@ -1923,6 +1923,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 公平份额：生效的设置、这一轮开始时各项目衰减后的 GPU 用量（卡·时）、本机在跑的（别的主机读它算进用量）
             "share": {"wait_cap_min": pol["cap"] / 60, "half_life_h": pol["hl"] / 3600, "weight": pol["w"],
                       **({"person_weight": pol["pw"]} if pol.get("pw") else {}),
+                      **({"owner_projects": pol["owner_projects"]} if pol.get("owner_projects") else {}),
                       "use": {k: round(v, 3) for k, v in use.items()}, "run": self.own_runs(now)},
             "running": [dict(self.job_view(j), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
                              oom0=j.get("oom0"), fc0=j.get("fc0"), owner_gpu=j.get("owner_gpu"), wait=j.get("wait"), cpus=j.get("cpus"), io=j.get("io"),

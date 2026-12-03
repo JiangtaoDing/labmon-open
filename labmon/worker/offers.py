@@ -190,8 +190,11 @@ class OffersMixin:
                     o.update(got)
                     break
                 c = cands[k - 1]
-                o["jobs"].append(dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
-                                      dep=self.dep_waiting(p, c["h"])))
+                item = dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
+                            dep=self.dep_waiting(p, c["h"]), ngpu=c["h"]["ngpu"], charge=got[3])
+                if c["h"].get("excl"):
+                    item["excl"] = c["h"]["excl"]
+                o["jobs"].append(item)
                 src[(c["host"], c["root"], c["queue"])] = c["rest"]
                 if self.moved_past(got[0], list(src.values())):
                     break
@@ -304,8 +307,12 @@ class OffersMixin:
                 o.update(got)
                 return
             c = cands[k - 1]
-            o["jobs"].append(dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
-                                  dep=self.dep_waiting(p, c["h"]), rest=got[2].get((c["root"], c["queue"]), round(now))))
+            item = dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
+                        dep=self.dep_waiting(p, c["h"]), rest=got[2].get((c["root"], c["queue"]), round(now)),
+                        ngpu=c["h"]["ngpu"], charge=got[3])
+            if c["h"].get("excl"):
+                item["excl"] = c["h"]["excl"]
+            o["jobs"].append(item)
             if self.moved_past(got[0], [got[1]]):
                 return
 
@@ -475,8 +482,10 @@ class OffersMixin:
         todo = [dict(ln, jobs=[n for n in ln["jobs"] if n not in gone.get((ln["root"], ln["queue"]), ())]) for ln in self.todo if ln["project"] == p]
         own = self.proj_lanes(self.host, todo, {"lanes": lanes}, cx["mine"], cx["held"], include_pool=True, external=cx.get("mine_ext"))
         ends = [ln["end"] for ln in own]
+        charge = round(sum(max(0.0, e["t1"] - e["t0"]) / 3600.0 * jobs[e["_i"] - n0]["cards"] for e in moved), 4)
         return (round(max(e["t1"] for e in moved)), None if None in ends else round(max([cx["now"]] + ends)),
-                {(ln["root"], ln["queue"]): ln["end"] and round(ln["end"]) for ln in own if (ln["root"], ln["queue"]) in gone})
+                {(ln["root"], ln["queue"]): ln["end"] and round(ln["end"]) for ln in own if (ln["root"], ln["queue"]) in gone},
+                charge)
 
     def local_cards(self):
         """offers 的同机多开车道能往哪几张卡放（#43）：(卡号列表, None)，或 (None, 不出的原因)。与 fit 同一条规则（gpu_slack）：容器在限流不出；

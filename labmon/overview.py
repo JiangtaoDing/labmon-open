@@ -1064,7 +1064,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/rebalance/sched_view/regs
     rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw, scope_hosts=list(hcfg.values()), pool_map=pm) if lan["ok"] else old.get("rebalance") or {}
     if lan["ok"]:
-        wake = wake + RB.dep_chain_wakes(hosts, rebal, t)
+        wake = wake + RB.dep_chain_wakes(hosts, rebal, t, scope_hosts=list(hcfg.values()), pool_map=pm)
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
             "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给相关成员，#167/#489）
             "host_active_projects": host_active,      # 各主机最近在线活跃项目（含 slot，供掉线当轮按需推送回退，#489）

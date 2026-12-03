@@ -21,11 +21,11 @@ from __future__ import annotations
 
 import re
 
-from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
+from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, host_shared_users, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
 from .worker.common import GUEST_STUCK_S
 from .worker.pure import is_hold, list_path, path_key, person_use
-from .worker.sched import fair_key
+from .worker.sched import _person_weight, fair_key
 
 GAIN_S = 3600          # 整批完工至少提前这么多秒才建议（剩余时间短的批按 GAIN_SHORT_FRAC 放宽，不低于 GAIN_MIN_S）
 GAIN_MIN_S = 900
@@ -308,10 +308,37 @@ def _host_person_weights(hosts: list[dict], pm: dict[str, dict], sw: dict | None
     return out
 
 
-def _rank_ctx(hosts: list[dict], sw: dict | None, t: float, pm: dict[str, dict] | None = None):
-    """构造全局联合规划复用的 fair_key 上下文（#289/#455）：
+def _host_owner_projects_map(hosts: list[dict], cfg_by_id: dict[str, dict] | None = None) -> dict[str, set[str]]:
+    """解析每台个人共享独立机生效的机主项目集合（#545，复用 overview._host_owner_projects 唯一口径）：
+    - 优先按主机配置调用 overview._host_owner_projects(cfg_h)；
+    - 配置未提供共享个人机信息时（如离线夹具/旧调用方），回退读 worker 上报的 status.share.owner_projects。"""
+    out: dict[str, set[str]] = {}
+    owner_projs_fn = None
+    for e in hosts:
+        hid = e["id"]
+        cfg_h = (cfg_by_id or {}).get(str(hid), e)
+        op = None
+        if not cfg_h.get("member_auto") and is_personal_host(cfg_h) and host_shared_users(cfg_h):
+            if owner_projs_fn is None:
+                from .overview import _host_owner_projects
+                owner_projs_fn = _host_owner_projects
+            op = owner_projs_fn(cfg_h)
+        if not op:
+            raw = ((e.get("status") or {}).get("share") or {}).get("owner_projects")
+            if isinstance(raw, (list, tuple, set)):
+                op = [str(x) for x in raw if x]
+        if op:
+            out[hid] = set(op)
+    return out
+
+
+def _rank_ctx(hosts: list[dict], sw: dict | None, t: float, pm: dict[str, dict] | None = None,
+              cfg_by_id: dict[str, dict] | None = None):
+    """构造全局联合规划复用的 fair_key 上下文（#289/#455/#545）：
     share 用量/项目权重口径与 overview.sched_view 一致（排除 ephemeral，优先非 standalone 的最新 share）；
-    人员权重按各目标主机所属算力池独立解析（_host_person_weights），不跨主机/跨池串用。"""
+    人员权重按各目标主机所属算力池独立解析（_host_person_weights），个人共享独立机补传 owner_projects 对齐机主非抢占优先位；
+    返回 (proj_key, charge_use)：每轮定案后经 charge_use 累加虚拟卡·时并刷新 person_use，避免冷启动/低用量阶段单人多项目垄断多台空机；
+    冷启动 use=0 打平时以 -_person_weight 为第一 tie-breaker，先让高权重用户拿到第 1 台，累加虚拟卡·时后第 2 台自动让给其他用户。"""
     valid = [h for h in hosts if not h.get("ephemeral")]
     cluster = [h["status"] for h in valid if not h.get("standalone") and (h.get("status") or {}).get("share")]
     sts = cluster or [h["status"] for h in valid if (h.get("status") or {}).get("share")]
@@ -327,12 +354,74 @@ def _rank_ctx(hosts: list[dict], sw: dict | None, t: float, pm: dict[str, dict] 
                 focus.add(o["target"])
     tot = person_use({"own": own}, use)
     pw_by_host = _host_person_weights(hosts, pm or {}, sw)
+    op_by_host = _host_owner_projects_map(hosts, cfg_by_id)
 
     def proj_key(proj: str, target_hid: str | None):
         pol = {"own": own, "w": w, "pw": pw_by_host.get(target_hid) or {} if target_hid else {}}
-        return (fair_key({"project": proj, "since": 0.0}, focus, pol, use, tot), -float(w.get(proj) or 1.0), proj)
+        op = op_by_host.get(target_hid) if target_hid else None
+        if op:
+            pol["owner_projects"] = op
+        pw_val = _person_weight(pol, own.get(proj))
+        return (fair_key({"project": proj, "since": 0.0}, focus, pol, use, tot), -pw_val, -float(w.get(proj) or 1.0), proj)
 
-    return proj_key
+    def charge_use(proj: str, card_hours: float) -> None:
+        if card_hours > 0:
+            use[proj] = use.get(proj, 0.0) + card_hours
+            tot.clear()
+            tot.update(person_use({"own": own}, use))
+
+    return proj_key, charge_use
+
+
+def _job_ngpu(j: dict) -> int:
+    """挪入候选任务的占卡数：读取 worker 透传的 ngpu（旧 worker 缺省按 1，纯 CPU 为 0）。"""
+    v = j.get("ngpu")
+    return 1 if v is None else max(0, int(v))
+
+
+def _job_slots(j: dict, cap: int) -> int:
+    """挪入候选任务在目标机占用的并发槽位数（#545）：整机独占占满全槽，否则按实际 ngpu（至少 1 槽、不超过 cap）。"""
+    c = max(1, cap)
+    if j.get("excl") == "host":
+        return c
+    return min(c, max(1, _job_ngpu(j)))
+
+
+def _host_cutoff(e: dict) -> float | None:
+    """目标主机当前生效的最早截止时刻（borrow / lease / renew 等 deadline override，与 worker.cutoff 同口径，#545）。"""
+    ovrs = (e.get("status") or {}).get("overrides") or []
+    ds = [float(o["at"]) for o in ovrs if o.get("kind") == "deadline" and o.get("at") is not None]
+    return min(ds) if ds else None
+
+
+def _plan_charge(best: dict, orig_o: dict, t: float, total_gpus: int) -> float:
+    """计算本次定案挪法的新增预计 GPU 卡·时（#545）：同机挪到已有清单不新增算力记 0；
+    优先读取 worker 基于 simulate() 实际运行区间 (t1 - t0) 与唯一实现 card_share() 透传的累计 charge（排除排队等待时间）；
+    仅对未升级老版本 worker 缺 charge 字段时，回退按时间跨度 × card_share / (excl="host" | ngpu) 估算。"""
+    if best.get("local") and best.get("lane"):
+        return 0.0
+    k = len(best["jobs"])
+    if k > 0:
+        ch = orig_o["jobs"][k - 1].get("charge")
+        if isinstance(ch, (int, float)) and not isinstance(ch, bool):
+            return max(0.0, float(ch))
+    if not best.get("local") and best.get("lane") and not best.get("before"):
+        base0 = max(t, orig_o["free"]) if orig_o.get("free") is not None else t
+    else:
+        base0 = t
+    prev_t = float(base0)
+    hours = 0.0
+    for j in orig_o["jobs"][:k]:
+        end_t = float(j["end"])
+        dt = max(0.0, end_t - prev_t)
+        prev_t = max(prev_t, end_t)
+        cs = j.get("card_share")
+        if isinstance(cs, (int, float)) and not isinstance(cs, bool):
+            cards = max(0.0, float(cs))
+        else:
+            cards = max(1, total_gpus) if j.get("excl") == "host" else _job_ngpu(j)
+        hours += (dt / 3600.0) * cards
+    return hours
 
 
 def _host_cap(e: dict, host_offers: list[dict]) -> int:
@@ -349,22 +438,34 @@ def _host_cap(e: dict, host_offers: list[dict]) -> int:
     return max(1, idle_cards, max_room)
 
 
-def _apply_reserved(o: dict, res: dict | None, t: float) -> dict:
-    """在评估低优项目对目标机的 offer 前，叠加高优项目已选定挪入该机的虚拟负载（#289）：
+def _apply_reserved(o: dict, res: dict | None, t: float, cutoff: float | None = None) -> dict:
+    """在评估低优项目对目标机的 offer 前，叠加高优项目已选定挪入该机的虚拟负载（#289/#545）：
     - 同机挪到另一条已有清单（local 且 lane 非 None）不新增车道，不扣减；
-    - 取最早可用槽位的延迟 shift = min(slots)，将 jobs[i]["end"]（及目标机本有排队时的 own）往后平移 shift；
+    - 按前 i 行的最大槽位需求（ngpu / excl="host"）取最早可用槽位组延迟 shift，将 jobs[i]["end"]（及目标机本有排队时的 own）往后平移 shift；
+    - 平移后若目标机存在借用/续租截止时间 cutoff 且新预计结束超截止，截断超截止行（首行即超则不再输出）；
     - 目标机已被高优项目占用（used > 0）时清除 idle，并将 room["lanes"] 扣减 used（扣至 0 则清掉 room）。"""
     if not res or res["used"] <= 0 or (o.get("local") and o.get("lane")):
         return o
-    shift = min(res["slots"])
+    sorted_slots = sorted(res["slots"])
+    cap = len(sorted_slots)
     o2 = dict(o)
-    if shift > 0:
-        has_own = o.get("free") is not None and o["free"] > t
-        o2["jobs"] = [
-            dict(j, end=j["end"] + shift,
-                 own=(j["own"] + shift if has_own and j.get("own") is not None else j.get("own")))
-            for j in o["jobs"]
-        ]
+    has_own = o.get("free") is not None and o["free"] > t
+    pref_need = 1
+    cur_shift = 0.0
+    new_jobs = []
+    for j in o["jobs"]:
+        pref_need = max(pref_need, _job_slots(j, cap))
+        shift = max(cur_shift, sorted_slots[pref_need - 1])
+        cur_shift = shift
+        new_end = j["end"] + shift
+        if shift > 0 and cutoff is not None and new_end > cutoff:
+            break
+        if shift > 0:
+            new_jobs.append(dict(j, end=new_end,
+                                 own=(j["own"] + shift if has_own and j.get("own") is not None else j.get("own"))))
+        else:
+            new_jobs.append(j)
+    o2["jobs"] = new_jobs
     o2["idle"] = False
     if o.get("room"):
         rem = max(0, (o["room"].get("lanes") or 0) - res["used"])
@@ -373,7 +474,7 @@ def _apply_reserved(o: dict, res: dict | None, t: float) -> dict:
 
 
 def _reserve_target(reserved: dict, tid: str, best: dict, orig_o: dict, t: float) -> None:
-    """高优项目选定往 tid 挪前 k 行后，把新增负载跨度计入 tid 最早可用的槽位并递增已占车道数（#289）。
+    """高优项目选定往 tid 挪前 k 行后，按实际占卡数/整机独占扣减对应数量最早可用槽位并递增已占槽位数（#289/#545）。
     同机挪到另一条已有清单（local 且 lane 非 None）不新增车道，不扣减。"""
     if best.get("local") and best.get("lane"):
         return
@@ -387,17 +488,53 @@ def _reserve_target(reserved: dict, tid: str, best: dict, orig_o: dict, t: float
         span = max(0.0, orig_end - base0)
     else:
         span = max(0.0, orig_end - t)
-    i = min(range(len(res["slots"])), key=lambda idx: res["slots"][idx])
-    res["slots"][i] += span
-    res["used"] += 1
+    cap = len(res["slots"])
+    need_slots = max((_job_slots(j, cap) for j in best["jobs"]), default=1)
+    picked = sorted(range(cap), key=lambda idx: res["slots"][idx])[:need_slots]
+    start_shift = max(res["slots"][idx] for idx in picked)
+    for idx in picked:
+        res["slots"][idx] = start_shift + span
+    res["used"] += need_slots
 
 
-def _prev_dir(was: dict | None, t: float) -> dict | None:
-    """从上一轮项目建议取未过期的跨主机方向记录 {src, dst, t}（#297）；过期或无记录返回 None。"""
-    d = (was or {}).get("dir")
-    if isinstance(d, dict) and d.get("dst") and d.get("src") and d.get("t") is not None and t - float(d["t"]) < REV_COOL_S:
-        return d
-    return None
+def _norm_dir_entry(d: object, t: float) -> dict | None:
+    """校验并规整一条未过期的跨主机方向记录 {src, dst, t}。"""
+    if not isinstance(d, dict) or not d.get("dst") or not d.get("src") or d.get("t") is None:
+        return None
+    dt = float(d["t"])
+    if t - dt >= REV_COOL_S:
+        return None
+    raw_src = [d["src"]] if isinstance(d["src"], str) else list(d["src"])
+    srcs = sorted({str(s) for s in raw_src if s})
+    if not srcs:
+        return None
+    return {"src": srcs, "dst": str(d["dst"]), "t": dt}
+
+
+def _merge_dirs(entries: list[dict], t: float) -> list[dict]:
+    """合并未过期跨主机方向记录列表，按 (src, dst) 去重保留最新时间戳并按时间升序输出（#545）。"""
+    best: dict[tuple[tuple[str, ...], str], dict] = {}
+    for raw in entries:
+        e = _norm_dir_entry(raw, t)
+        if not e:
+            continue
+        k = (tuple(e["src"]), e["dst"])
+        if k not in best or e["t"] >= best[k]["t"]:
+            best[k] = e
+    return sorted(best.values(), key=lambda x: (x["t"], x["dst"], x["src"]))
+
+
+def _prev_dirs(was: dict | None, t: float) -> list[dict]:
+    """从上一轮项目建议取未过期的跨主机方向冷却表 [{src, dst, t}, ...]（#297/#545）。"""
+    if not isinstance(was, dict):
+        return []
+    raw: list = []
+    if isinstance(was.get("dirs"), list):
+        raw.extend(was["dirs"])
+    # 兼容旧 snapshot.json 单条 dir 字段（#545 2026-12-03 起改写 dirs，2026-12-10 后可删）
+    if isinstance(was.get("dir"), dict):
+        raw.append(was["dir"])
+    return _merge_dirs(raw, t)
 
 
 def _guest_stuck_lanes(hosts: list[dict]) -> set[str]:
@@ -413,14 +550,29 @@ def _guest_stuck_lanes(hosts: list[dict]) -> set[str]:
     return out
 
 
-def _is_reverse(opt: dict, pdir: dict | None, urgent: set[str]) -> bool:
-    """候选跨主机挪法是否在冷却窗内与最近一次建议反向（原目标成源、原源成目标），且非 borrow_cut / 持续 guest_block 紧急抢救（#297、#333）。"""
-    if not pdir or opt.get("local"):
+def _is_reverse(opt: dict, pdirs: list[dict], urgent: set[str]) -> bool:
+    """候选跨主机挪法是否在冷却窗内与已有跨机方向构成 2 机反向或 3+ 机有向环，且非 borrow_cut / 持续 guest_block 紧急抢救（#297/#333/#545）。"""
+    if not pdirs or opt.get("local"):
         return False
     if {_lane(j) for j in opt["jobs"]} & urgent:
         return False
-    srcs = {j["host"] for j in opt["jobs"]}
-    return pdir["dst"] in srcs and opt["target"] in pdir["src"]
+    srcs = {str(j["host"]) for j in opt["jobs"]}
+    dst = str(opt["target"])
+    adj: dict[str, set[str]] = {}
+    for d in pdirs:
+        for s in d["src"]:
+            adj.setdefault(s, set()).add(d["dst"])
+    seen = {dst}
+    stack = [dst]
+    while stack:
+        cur = stack.pop()
+        for nxt in adj.get(cur) or ():
+            if nxt in srcs:
+                return True
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return False
 
 
 def _priv_host_allows_project(cfg_h: dict, proj: str, owner_fn) -> bool:
@@ -433,17 +585,39 @@ def _priv_host_allows_project(cfg_h: dict, proj: str, owner_fn) -> bool:
     return is_admin_private_host(cfg_h)
 
 
+def _host_allows_project(e: dict, proj: str, cfg_by_id: dict[str, dict], scope_h: list[dict],
+                         scope_known: set[str], pm: dict[str, dict], owner_fn,
+                         scope_cache: dict[str, dict]) -> bool:
+    """主机 e 是否允许项目 proj 使用（唯一口径，suggest 与 dep_chain_wakes 共用，#545）：
+    依次核对个人主机隔离、projects.compute_scope（含算力池成员与资源白名单）、以及非配置态借用主机的 borrow.for。"""
+    eid = str(e["id"])
+    cfg_h = cfg_by_id.get(eid, e)
+    if not _priv_host_allows_project(cfg_h, proj, owner_fn):
+        return False
+    sc = scope_cache.get(proj)
+    if sc is None:
+        sc = scope_cache[proj] = PJ.compute_scope(proj, hosts=scope_h, pool_map=pm)
+    if sc["restricted"]:
+        return eid in sc["hosts"]
+    if eid in scope_known:
+        return eid in sc["hosts"]
+    b = e.get("borrow")
+    if isinstance(b, dict) and not b.get("swap") and b.get("for") and proj not in b["for"]:
+        return False
+    return True
+
+
 def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = None, *,
             scope_hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
     """各项目的挪法建议 {项目: 建议}。hosts：工作台这一轮的各主机（worker 状态在 status，借用的 borrow.late 已由 borrow.check 补上）；
     prev：上一轮的结果（滞回用）；sw：当前调度设置（weight、focus、owner，用于全局联合规划排序，缺省时从 hosts 的 share 回退）。
     只读 worker 在跑、状态新鲜、这轮连上了的主机（过期、worker stop 过的不读；本机不在内网时 overview 沿用上一轮的结果）；
     这轮读失败的读 keep_offers 沿用的 offers_kept。offers 里已不在原处的行按这一轮读到的来源状态截掉（_fresh）。
-    多项目全局联合规划（#289/#455）：通过 _rank_ctx（复用 fair_key + person_use，并按竞争目标机所属算力池独立解析人员权重）
-    逐轮在各目标机上决出胜出项目，高优项目选定目标机后经 _reserve_target / _apply_reserved 扣减该机并发槽位、
-    平移后续低优项目发往同一目标机的 end/own 并清除/扣减 idle/room，消除多项目同时瞄准同一空闲机互相打架，同时避免跨池权重串扰。
+    多项目全局联合规划（#289/#455/#545）：通过 _rank_ctx（复用 fair_key + person_use，按竞争目标机所属算力池独立解析人员权重并补传共享个人机 owner_projects）
+    逐轮在各目标机上决出胜出项目，高优项目选定目标机后经 charge_use 累加虚拟卡·时、经 _reserve_target / _apply_reserved 按实际占卡数/整机独占扣减该机并发槽位、
+    平移后续低优项目发往同一目标机的 end/own（超 cutoff 则截断）并清除/扣减 idle/room，消除多项目同时瞄准同一空闲机互相打架，同时避免跨池权重串扰。
     key 带挪法（move_key：目标与第一行，#109）：同一挪法一直在、推演在抖时只叫醒一次，换目标、换清单、第一行换了算新的。
-    报过建议的项目门槛减半（滞回）；上一轮的目标主机仍够门槛、跑完的时刻比最优的晚不到 STICK_S 时沿用它，免得几台一样空时每轮换一句。
+    报过真实挪法建议（排除 :est 缺估时告警）的项目门槛减半（滞回）；上一轮的目标主机仍够门槛、跑完的时刻比最优的晚不到 STICK_S 时沿用它，免得几台一样空时每轮换一句。
     建议 {key 告警 key, target 挪到哪台, lane 接在它哪条清单后面, before 插在那条清单里哪一行前面（它写了依赖；None 接在末尾）,
     jobs [{host, root, queue, name, there, rest, end, own, dep 这一行写了 after=}], from 原来整批何时跑完
     （推不出为 None）, to 挪后（推不出为 None）, cut 其中被借用约定挡住的清单 ["主机|目录|清单"], local 是不是同机的挪法（lane 为 None 是多开一条车道，否则挪到同一台的那条清单）, text}；
@@ -475,6 +649,8 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
     pm, host_pool_id, excl_hosts, pool_target = _pool_maps(hosts, pool_map)
     scope_cache: dict[str, dict] = {}
+    host_cutoffs = {e["id"]: _host_cutoff(e) for e in hosts}
+    host_ngpus = {e["id"]: max(1, len(((e.get("status") or {}).get("info") or {}).get("gpus") or [])) for e in hosts}
     for e in hosts:
         st = e.get("status") or {}
         if e.get("worker_up") and not e.get("lan_off") and not e.get("stopped"):
@@ -482,7 +658,6 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         else:
             got = (e.get("offers_kept") or {}).get("offers") or []
         eid = str(e["id"])
-        cfg_h = cfg_by_id.get(eid, e)
         tgt_pool = host_pool_id.get(eid)
         tgt_excl = eid in excl_hosts
         for o in got:
@@ -507,35 +682,22 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             elif not jobs_fresh and end_pool_vals:
                 if fo.get("local") or tgt_excl or tgt_pool:
                     continue
-            if not _priv_host_allows_project(cfg_h, proj, owner_fn):
+            if not _host_allows_project(e, proj, cfg_by_id, scope_h, scope_known, pm, owner_fn, scope_cache):
                 continue
-            sc = scope_cache.get(proj)
-            if sc is None:
-                sc = scope_cache[proj] = PJ.compute_scope(proj, hosts=scope_h, pool_map=pm)
-            if sc["restricted"]:
-                if eid not in sc["hosts"]:
-                    continue
-            elif eid in scope_known:
-                if eid not in sc["hosts"]:
-                    continue
-            else:
-                b = e.get("borrow")
-                if isinstance(b, dict) and not b.get("swap") and b.get("for") and proj not in b["for"]:
-                    continue
             offs.setdefault(proj, []).append((e["id"], fo))
             host_offs.setdefault(e["id"], []).append(fo)
     reserved = {e["id"]: {"slots": [0.0] * _host_cap(e, host_offs.get(e["id"], [])), "used": 0} for e in hosts}
-    proj_key = _rank_ctx(hosts, sw, t, pm)
+    proj_key, charge_use = _rank_ctx(hosts, sw, t, pm, cfg_by_id)
     out = {}
 
     def _eval_proj(proj: str):
         raw_xs = offs[proj]
-        xs_pairs = [(hid, _apply_reserved(o, reserved.get(hid), t), o) for hid, o in raw_xs]
+        xs_pairs = [(hid, _apply_reserved(o, reserved.get(hid), t, cutoff=host_cutoffs.get(hid)), o) for hid, o in raw_xs]
         xs = [(hid, o) for hid, o, _ in xs_pairs]
         was = prev.get(proj) or {}
-        pdir = _prev_dir(was, t)
+        pdirs = _prev_dirs(was, t)
         opts, why, est, idles = [], [], [], []
-        half = 0.5 if was.get("key") else 1
+        half = 0.5 if was.get("key") and not was.get("est") else 1
         under = _under(xs, set(((was.get("room") or {}).get("hosts")) or ()))
         for hid, o, orig_o in xs_pairs:
             f = _top(list(o["ends"].values()) + [o["free"]])
@@ -548,7 +710,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                        "before": None if any(j.get("dep") for j in o["jobs"][:k]) else o.get("before"),
                        "jobs": o["jobs"][:k], "from": f, "to": new,
                        "local": bool(o.get("local")), "gpus": o.get("gpus"), "_orig": orig_o}
-                if _is_reverse(opt, pdir, urgent):
+                if _is_reverse(opt, pdirs, urgent):
                     continue
                 there = _idle_gain(o["jobs"][:k], GAIN_MIN_S * half) if o.get("idle") and not o.get("local") else False
                 if there is not False:
@@ -579,18 +741,18 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                 best, same = min(idles, key=rank), [x for x in idles if x["target"] == was.get("target") and not was.get("local")]
             best = dict(min(same or [best], key=rank))
             orig_o = best.pop("_orig")
-            return best, orig_o, under, xs, why, est, pdir
-        return None, None, under, xs, why, est, pdir
+            return best, orig_o, under, xs, why, est, pdirs
+        return None, None, under, xs, why, est, pdirs
 
-    def _finish_none(proj: str, xs, why, est, pdir):
+    def _finish_none(proj: str, xs, why, est, pdirs):
         if why or est:
             out[proj] = {"why": why, "from": _top([_top(list(o["ends"].values()) + [o["free"]]) for _, o in xs])}
             if est:
                 out[proj].update(key=f"rebalance:{proj}:est", est=True, text=_est_text(est, proj, label))
-            if pdir:
-                out[proj]["dir"] = pdir
-        elif pdir:
-            out[proj] = {"dir": pdir}
+            if pdirs:
+                out[proj]["dirs"] = pdirs
+        elif pdirs:
+            out[proj] = {"dirs": pdirs}
 
     pending = {}
     proj_targets = {p: {hid for hid, _ in raw_xs} for p, raw_xs in offs.items()}
@@ -605,13 +767,13 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         by_tid: dict[str, list[str]] = {}
         for proj, res in pending.items():
             by_tid.setdefault(res[0]["target"], []).append(proj)
-        # 对每台被竞争的目标机，严格按该目标机所属池的人员权重选出第 1 名；再从各目标机第 1 名中取最优先者定案
+        # 对每台被竞争的目标机，严格按该目标机所属池的人员权重与机主优先位选出第 1 名；再从各目标机第 1 名中取最优先者定案
         winners = []
         for tid, ps in by_tid.items():
             win_p = min(ps, key=lambda p: proj_key(p, tid))
             winners.append((proj_key(win_p, tid), win_p, tid))
         _, proj, pick_tid = min(winners, key=lambda item: item[0])
-        best, orig_o, under, xs, why, est, pdir = pending.pop(proj)
+        best, orig_o, under, xs, why, est, pdirs = pending.pop(proj)
         best["key"] = move_key(proj, best)
         best["cut"] = sorted({_lane(j) for j in best["jobs"]} & late)
         miss = _needs_miss(best["jobs"])
@@ -627,9 +789,11 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             if best.get("loose") or best.get("idle"):
                 best["key"] = f"rebalance:{proj}:room:{','.join(sorted(under))}"
         if not best.get("local"):
-            best["dir"] = {"src": sorted({j["host"] for j in best["jobs"]}), "dst": best["target"], "t": t}
-        elif pdir:
-            best["dir"] = pdir
+            cur_dir = {"src": sorted({j["host"] for j in best["jobs"]}), "dst": best["target"], "t": t}
+            best["dirs"] = _merge_dirs(pdirs + [cur_dir], t)
+        elif pdirs:
+            best["dirs"] = pdirs
+        charge_use(proj, _plan_charge(best, orig_o, t, host_ngpus.get(pick_tid, 1)))
         _reserve_target(reserved, best["target"], best, orig_o, t)
         out[proj] = best
         # 仅重算候选目标包含 pick_tid 的剩余项目
@@ -644,9 +808,9 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                         _finish_none(other, res[3], res[4], res[5], res[6])
     for proj, was in prev.items():
         if proj not in out:
-            pdir = _prev_dir(was, t)
-            if pdir:
-                out[proj] = {"dir": pdir}
+            pdirs = _prev_dirs(was, t)
+            if pdirs:
+                out[proj] = {"dirs": pdirs}
     return out
 
 
@@ -708,24 +872,32 @@ def _est_text(est: list, proj: str, label: dict) -> str:
 
 
 def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float, *,
+                    scope_hosts: list[dict] | None = None,
                     pool_map: dict[str, dict] | None = None) -> list[dict]:
-    """全局穿透识别「上游滞留在持续受阻车道导致下游 after= 链路空等」并生成去重 wake（#333）：
+    """全局穿透识别「上游滞留在持续受阻车道导致下游 after= 链路空等」并生成去重 wake（#333/#545）：
     - 受阻源：掉线（health.down）、worker 停止（stopped）、drain、借用约定截止（borrow.late）、借用机持续对方用回（guest.stuck 或 borrow.back 满 GUEST_STUCK_S）；
     - 下游穿透：沿全集群未暂停车道的 todo[].deps 与串行顺序 BFS 收集受阻下游任务；
-    - 仅当集群存在其他可用空位（本轮 rebalance 跨机建议或其他可达非受阻主机有空闲卡/完全空闲）时发出，key 按 dep_blocked:<项目>:<上游主机>:<上游任务> 去重。"""
+    - 仅当集群存在其他可用空位（本轮 rebalance 跨机建议或其他项目有权使用的可达非受阻主机有空闲卡/完全空闲，经 _host_allows_project 校验 compute_scope）时发出，key 按 dep_blocked:<项目>:<上游主机>:<上游任务> 去重。"""
     rebal = rebal or {}
     label = {e["id"]: e.get("label") or e["id"] for e in hosts}
-    _, _, _, pool_target = _pool_maps(hosts, pool_map)
+    pm, _, _, pool_target = _pool_maps(hosts, pool_map)
     blocked_up: dict[tuple[str, str], dict] = {}
     direct_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
     serial_next: dict[tuple[str, str], set[tuple[str, str]]] = {}
     free_cands: list[tuple[dict, int]] = []
-    cfg_by_id = {str(x["id"]): x for x in active_hosts() if isinstance(x, dict) and x.get("id")}
+    if scope_hosts is None:
+        cfg_hosts = active_hosts()
+        scope_h = cfg_hosts if cfg_hosts else hosts
+    else:
+        scope_h = scope_hosts
+    cfg_by_id = {str(x["id"]): x for x in scope_h if isinstance(x, dict) and x.get("id")}
+    scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
     has_priv = any(is_personal_host(cfg_by_id.get(str(e["id"]), e)) for e in hosts)
     owner_fn = None
     if has_priv:
         from . import users as U
         owner_fn = U.owner_of
+    scope_cache: dict[str, dict] = {}
 
     for e in hosts:
         if e.get("ephemeral") or e.get("lan_off"):
@@ -791,7 +963,7 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float, *,
         return []
 
     def can_use(e: dict, proj: str) -> bool:
-        return _priv_host_allows_project(cfg_by_id.get(str(e["id"]), e), proj, owner_fn)
+        return _host_allows_project(e, proj, cfg_by_id, scope_h, scope_known, pm, owner_fn, scope_cache)
 
     out: list[dict] = []
     for up_key, up in sorted(blocked_up.items()):
@@ -818,12 +990,13 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float, *,
         by_proj: dict[str, list[str]] = {}
         for dp, dn in sorted(affected):
             by_proj.setdefault(dp, []).append(dn)
+        up_proj = up["proj"]
+        rb_up = rebal.get(up_proj) or {}
+        rb_target = rb_up.get("target") if (rb_up.get("target") and not rb_up.get("local") and rb_up.get("target") != up["host"]) else None
+        avail = [(e, ic) for e, ic in free_cands if e["id"] != up["host"] and can_use(e, up_proj)]
+        if not rb_target and not avail:
+            continue
         for proj, ns in sorted(by_proj.items()):
-            rb = rebal.get(proj) or {}
-            rb_target = rb.get("target") if (rb.get("target") and not rb.get("local") and rb.get("target") != up["host"]) else None
-            avail = [(e, ic) for e, ic in free_cands if e["id"] != up["host"] and can_use(e, proj)]
-            if not rb_target and not avail:
-                continue
             if rb_target:
                 tgt_pool = pool_target.get(str(rb_target))
                 if tgt_pool:
