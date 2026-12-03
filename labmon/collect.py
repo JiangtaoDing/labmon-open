@@ -43,7 +43,7 @@ HERE = Path(__file__).resolve().parent
 SCHEMA = 2
 PROG_KEEP = 6 * 3600           # 运行中任务的进度采样保留时长
 RECENT = 30 * 60               # 按最近这么久的进度估速度
-NOPROG_MIN_S = 30 * 60         # 一直没有进度行的任务（超估时）要已用这么久才报 noprogress（几分钟的短任务不打进度也无妨）
+NOPROG_MIN_S = 30 * 60         # 一直没有有效进度更新（PROGRESS k/N，k>0）的任务（超估时）要已用这么久才报 noprogress（几分钟的短任务不打进度也无妨）
 NOPROG_OVER_MULT = 2.0         # noprogress 触发长静默阶梯升级的最低估时倍数（已用 >= 2 倍预计时长，或超出预计满 NOPROG_OVER_CAP_S，#339）
 NOPROG_OVER_CAP_S = 2 * 3600   # 长估时任务触发 noprogress 静默阶梯升级的超额兜底（超出预计满 2 小时即满足严重超估时，#339）
 SILENT_TIERS = ((3600, "1h"), (2 * 3600, "2h"), (4 * 3600, "4h"), (8 * 3600, "8h"))  # 长静默阶梯升级档位（noprogress 与 log_silent 共用，8h 封顶防刷屏，#339）
@@ -1224,20 +1224,20 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         sus_after_log = max(0.0, sr["s"] - sr.get("log_s", sr["s"]))
         silent_s = min(el, max(0.0, t - j["log_mtime"] - sus_after_log)) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
         if fresh and j.get("overrun_min") and not seg.get("seen") and not j.get("suspended") and el >= NOPROG_MIN_S:
-            # 超了折算估时、这一次一直没见过进度行：看板估不出到哪了，让漏写进度行的项目自己暴露（#68）。占位任务不设 overrun_min
+            # 超了折算估时、这一次一直没见过有效步进（k>0）：看板估不出到哪了，让漏写进度行或只打 0/1 假壳的任务暴露（#68、#534）。占位任务不设 overrun_min
             dur_s = (j["dur_min"] or 0.0) * 60
             over_s = j["overrun_min"] * 60
             severe = (dur_s > 0 and el >= dur_s * NOPROG_OVER_MULT) or over_s >= NOPROG_OVER_CAP_S
             tier = _silent_tier(silent_s) if severe else None
             if tier:
                 alerts.append(alert(f"noprogress:{j['id']}{run}:{tier}", "agent",
-                                    f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，且日志已连续静默 {fmt_dur(silent_s)}（无进度行，疑似卡死）；"
+                                    f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，且日志已连续静默 {fmt_dur(silent_s)}（无有效进度更新，疑似卡死）；"
                                     "请立即通过 labmon status 核查 CPU 与日志末尾，确认卡死且不再推进时可用 labmon queue kill 受控终止并排查，避免继续阻塞依赖或同批等待"))
             else:
                 alerts.append(alert(f"noprogress:{j['id']}{run}", "agent",
-                                    f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，这一次的日志里一直没有进度行（PROGRESS k/N），"
+                                    f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，这一次的日志里一直没有有效进度更新（PROGRESS k/N，k>0），"
                                     "看板估不出它到哪了、何时跑完；先看它还在不在干活（工作台运行中任务展开看 CPU 与日志末尾），"
-                                    "还没开跑的同类任务先给脚本补上进度行（docs/worker.md「进度行」）"))
+                                    "还没开跑的同类任务先给脚本补上随步骤推进的进度行（docs/worker.md「进度行」）"))
         if fresh and al_cfg["log_silent_min"] and j.get("log_mtime") and t - j["log_mtime"] > al_cfg["log_silent_min"] * 60:
             raw_silent = t - j["log_mtime"]
             tier = _silent_tier(silent_s, al_cfg["log_silent_min"] * 60)
@@ -1775,8 +1775,8 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
     """记下运行中任务这一次的进度（时刻取日志最后修改时间），返回 (这一段的全部采样 [[t, i, n], ...], 这一段的起点)。
 
     一个任务可以分几段各打各的 PROGRESS（如先训练一组、核对，再训练另一组）。进度回退或总步数变了就算换了一段：
-    采样清空，段起点记为新段第一次看到的 (时刻, 步数)，第几段记在 k。这一次运行里见过进度行就记 seen（noprogress 告警看它），
-    同时在 last 记下本轮真实解析到的最新进度 [i, n]（不随 PROG_KEEP 采样修剪丢失，随 seg 按 run 重建自动清零）。
+    采样清空，段起点记为新段第一次看到的 (时刻, 步数)，第几段记在 k。这一次运行里实际出现过有效步进（k > 0）才记 seen（noprogress 告警看它，
+    仅打 0/1 假壳或一直卡在 0/N 不置位，#534）；同时在 last 记下本轮真实解析到的最新进度 [i, n]（含 0/N 供界面展示，不随 PROG_KEEP 采样修剪丢失，随 seg 按 run 重建自动清零）。
     sus 是这一次运行到此刻累计挂起的秒数（_suspend_track）：记下新采样时的那份 sus0，_segment_eta 据此扣掉最后一个采样之后挂起的时长。"""
     key = f"{j['lane']}/{j['id']}"
     ss = prog.setdefault(key, [])
@@ -1791,8 +1791,14 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
     if ss and "last" not in seg:
         seg["last"] = [int(ss[-1][1]), int(ss[-1][2])]
     pr = j.get("progress")
-    if pr or ss:
+    last = seg.get("last")
+    if (pr and pr[0] > 0) or any(x[1] > 0 for x in ss) or (last and last[0] > 0):
         seg["seen"] = True
+    elif seg.get("seen") and seg.get("k", 1) <= 1 and seg.get("i0", 0) <= 0 and (last is not None or pr is not None):
+        # 迁移升级前仅见过 0/1 或 0/N 就置 seen=True 的旧 state.json 记录（#534）：第一段步数单调不减，
+        # 未换段（k<=1 且 i0<=0）且当前/历史进度全为 0 说明从未出现有效步进，自动清除旧假真；
+        # 已换段（k>1）或无 last/ss 且本轮无进度行（升级前超 PROG_KEEP 的老状态）保留不变，不误伤真进度任务。
+        seg.pop("seen", None)
     if pr:
         pr_pair = [int(pr[0]), int(pr[1])]
         ts = j.get("log_mtime") or t

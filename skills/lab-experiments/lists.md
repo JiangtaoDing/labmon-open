@@ -72,7 +72,20 @@ NFS 共享盘（如 `/root/data1`）数据持久；容器本地盘在续租或�
 
 ## 进度行（必须）
 
-每个任务均须输出规范进度行 `PROGRESS k/N`（至少每 epoch 或阶段一行，flush 到 stdout）。多阶段任务采用一个贯穿全程、只增不减的累计进度（例如 `PROGRESS 120/196 [阶段二]`），不得在各阶段中从 1 重新计数。
+每个任务均须输出随真实进度推进的规范进度行 `PROGRESS k/N`（至少每 epoch 或阶段一行，单阶段超过 10 分钟时在阶段内按 step 定期打印；flush 到 stdout/stderr，worker 已默认导出 `PYTHONUNBUFFERED=1`）。看板仅在本次运行实际出现**有效步进（`k > 0`）**后才认定有进度：
+
+- **严禁外层 shell 假壳进度**：禁止用 `echo "PROGRESS 0/1" && python train.py && echo "PROGRESS 1/1"` 这类首尾假壳敷衍进度要求。只打 `PROGRESS 0/1` 或一直停在 `0/N` 既无法外推 ETA，也不会免除 `noprogress:` 告警——超估时满 30 分钟后仍会正常触发 `noprogress:` 及 `1h / 2h / 4h / 8h` 卡死阶梯唤醒。
+- **不要依赖 `[[queues]].progress_re`**：现行通过 `labmon worker add` / `labmon queue new` 动态登记的队列及普通用户均不使用静态 `[[queues]].progress_re`（普通用户权限本身不允许推送 `[[queues]]`），一律在任务代码中直接打印标准 `PROGRESS k/N`。
+- **主流训练框架回调范式**（优先挂轻量回调，不写自定义解析器）：
+  - **纯 PyTorch 循环**：每 epoch（或长 epoch 中每隔固定 batch）直接打印：
+    `print(f"PROGRESS {epoch}/{epochs} loss={loss:.4f}", flush=True)`（`epoch` 从 1 起计）。
+  - **Ultralytics（YOLO 等）**：训练前注册官方回调：
+    `model.add_callback("on_train_epoch_end", lambda t: print(f"PROGRESS {t.epoch + 1}/{t.epochs}", flush=True))`。
+  - **PyTorch Lightning**：继承 `Callback` 在 `on_train_epoch_end`（单 epoch 超 10 分钟时改在 `on_train_batch_end` 按步数节流）打印 `PROGRESS {trainer.current_epoch + 1}/{trainer.max_epochs}`。
+  - **HuggingFace Transformers `Trainer`**：继承 `TrainerCallback`，在 `on_epoch_end` 或 `on_log` 打印 `PROGRESS {state.global_step}/{state.max_steps}`（仅主进程 `state.is_world_process_zero` 打印）。
+- **多折 / 多阶段外层粗循环**：
+  - 优先拆成多条独立任务行并用 `after=` 串联（每行自带真实 `PROGRESS k/N` 且天然支持并行/失败续跑）；
+  - 确需单任务串联多折或多阶段时，采用贯穿全程、只增不减的累计进度（如 `PROGRESS 120/196 [fold=3]`）：把累计偏移量与总步数（如 `--prog-offset`、`--prog-total`）透传给内层训练回调，或至少在每个子阶段/每折结束时输出推进后的累计 `PROGRESS k/N`，不得每阶段重新从 1 计数。
 
 ## 估计：会话自行设定
 

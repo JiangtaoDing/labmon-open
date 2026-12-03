@@ -56,7 +56,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 ## 写清单要点
 
 细则与命令见 [lists.md](lists.md)：
-- 进度行：脚本必须输出 `PROGRESS k/N`（只增不减，flush 到 stdout）。
+- 进度行：脚本必须输出随步骤推进的 `PROGRESS k/N`（有效步进 `k > 0`，只增不减，flush 到 stdout；严禁外层 shell 打 `0/1` / `1/1` 假壳，主流框架回调写法见 [lists.md](lists.md#进度行必须)）。
 - 缓存：可重算缓存放 `$LABMON_CACHE` 并用 `needs=` 声明；中间产物及时清理。
 - 长期清单：每台按资源类建立固定的长期清单；新建清单与 `.env`、调整 `par=N`、增删任务行及 `rebalance:` 挪行**一律走 `labmon queue new / par / add / rm / move`**（自动做语法/重名/成环与窗口死锁校验、权限隔离、防覆盖与远端 `flock` 原子替换，底层仍保留 `.txt` 为唯一真相源），不直接 SSH 手改队列 `.txt` / `.env`。
 - 多机与并行：同一台上多任务并行用 `labmon queue par <主机|pool> <清单> <N>` 调整并行数，不拆清单；跨主机分流用 `labmon queue new ... --env-from` 新建登记并 `labmon queue move` 挪行；加车道前先跑 `labmon worker fit <主机> <目录> <清单> --list --project <id>` 评估分配；多机同步写 `gang=组名:人数`。

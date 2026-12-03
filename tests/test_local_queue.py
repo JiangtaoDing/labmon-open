@@ -726,6 +726,32 @@ class LocalQueueTest(unittest.TestCase):
         with mock.patch.object(C.L, "gather", lambda *a, **k: ({"ok": False, "since": time.time()}, real(*a, **k)[1])):
             self.assertNotIn(k2, [a["key"] for a in C.collect(cfg)["alerts"]])
 
+    def test_noprogress_fake_shell_zero_of_one_e2e(self):
+        """#534 端到端集成：真实日志仅含 PROGRESS 0/1 假壳时，界面仍显示 0/1，但超估时满 30 分钟正常触发 noprogress 及长静默阶梯升级。"""
+        root, out = self.d / "proj", PJ.out_dir("out_534")
+        make_queue(root, self.lock.pid, self.cur.pid)
+        start_ts = time.time() - 2 * 3600
+        start = dt.datetime.fromtimestamp(start_ts).strftime("%Y-%m-%d %H:%M:%S")
+        (root / "state" / "current").write_text(f"a_run {self.cur.pid} {start}")
+        qlog = root / "state" / "queue.log"
+        qlog.write_text(f"{start} 开始 a_run\n")
+        os.utime(qlog, (start_ts, start_ts))
+        lf = root / "logs" / "a_run.log"
+        lf.write_text("===== 2027-01-01 00:00:00 labmon 开始（GPU 0）=====\nPROGRESS 0/1 [init]\n")
+        cfg = load(write_config(self.d, root, out))
+        snap = C.collect(cfg)
+        job = next(j for j in snap["jobs"] if j["id"] == "a_run")
+        self.assertEqual(job.get("progress"), [0, 1])                              # 保留 #532 界面展示 0/1
+        k = f"noprogress:a_run:{int(parse_time(start))}"
+        al = {a["key"]: a["msg"] for a in snap["alerts"]}
+        self.assertIn(k, al)
+        self.assertIn("有效进度更新", al[k])
+        # 日志静默满 2h 且严重超估时：正常原地升级 :2h
+        os.utime(lf, (start_ts, start_ts))
+        al2 = {a["key"]: a["msg"] for a in C.collect(cfg)["alerts"]}
+        self.assertIn(f"{k}:2h", al2)
+        self.assertIn("无有效进度更新", al2[f"{k}:2h"])
+
     def test_not_started_no_alert(self):
         """预先登记、从没启动过的队列（状态目录里什么都没有）：显示未启动，不报 lock_dead。"""
         root, out = self.d / "proj", PJ.out_dir("out")
@@ -1003,6 +1029,158 @@ class NoProgressTest(unittest.TestCase):
         self.assertEqual(self.keys(0, t=self.T + C.PROG_KEEP + 3600, start=start), [])        # 跑满 PROG_KEEP、采样已修剪：只靠 seen 压住
         self.assertEqual(self.work["prog"].get("q/x"), [])
         self.assertEqual(self.keys(0, t=self.T + C.PROG_KEEP + 3 * 3600, start=self.T + C.PROG_KEEP + 3600), ["noprogress:x"])
+
+    def test_zero_of_one_fake_shell_triggers_noprogress_and_escalation(self):
+        """#534：仅输出 PROGRESS 0/1 假壳时不置 seg['seen']，未超估时不误报，超估时满 30 分钟正常触发 noprogress 与 1h/2h/4h/8h 阶梯唤醒。"""
+        from labmon.waits import _new_alerts
+        sf = Path(tempfile.mkdtemp()) / "w_zero.json"
+        start = self.T
+        log_t = start + 30
+
+        def step(dt_s, *, est_min=20.0, progress=None, log_mtime=log_t):
+            t = start + dt_s
+            j = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": est_min,
+                 "dur": None, "plan": None, "hold": False, "group": None, "log_mtime": log_mtime}
+            if progress is not None:
+                j["progress"] = list(progress)
+            alerts = []
+            C._job_times(j, "q", "p", {"log_silent_min": 0}, self.work, alerts, t, "29 车道 1")
+            cur = {a["key"]: a["msg"] for a in alerts}
+            return j, list(cur), _new_alerts(sf, cur, t)
+
+        base = f"noprogress:x:{int(start)}"
+        # 1) 刚开跑 10 分钟（未超估时 20m）：不误报，保留 0/1 展示，seen 保持未置位
+        j0, ks0, woke0 = step(10 * 60, progress=[0, 1])
+        self.assertEqual(j0["progress"], [0, 1])
+        self.assertEqual(self.work["segs"]["q/x"]["last"], [0, 1])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+        self.assertEqual((ks0, woke0), ([], []))
+
+        # 2) 超估时且运行满 30 分钟：触发基础 noprogress（即使本轮被 \\r 刷出 progress=None 也保留 0/1 展示并照报）
+        j1, ks1, woke1 = step(30 * 60, progress=None)
+        self.assertEqual(j1["progress"], [0, 1])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+        self.assertEqual((ks1, woke1), ([base], [base]))
+
+        # 3) 严重超估时 + 日志静默 1h/2h/4h/8h：依次阶梯唤醒，满 8h 封顶
+        for dt_s, tag in ((3600 + 30, "1h"), (2 * 3600 + 30, "2h"), (4 * 3600 + 30, "4h"), (8 * 3600 + 30, "8h")):
+            _, ks, woke = step(dt_s, progress=[0, 1])
+            self.assertEqual((ks, woke), ([f"{base}:{tag}"], [f"{base}:{tag}"]))
+        _, ks_cap, woke_cap = step(16 * 3600 + 30, progress=[0, 1])
+        self.assertEqual((ks_cap, woke_cap), ([f"{base}:8h"], []))
+
+    def test_stuck_at_zero_of_n_and_valid_step_advancement(self):
+        """#534：一直卡在 0/10（含换段 0/20）超估时正常报 noprogress；从 0/10 推进至 1/10 后立即置 seen=True，换段或被 \\r 刷出后不回退。"""
+        start = self.T
+        # 1) 开头打印 0/10，未超估时（est=60m，已跑 20m）：不误报
+        self.assertEqual(self.keys(0, t=start + 20 * 60, start=start, progress=[0, 10], log_mtime=start + 60), [])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+
+        # 2) 一直卡在 0/10 超估时（已跑 90m）：正常触发 noprogress
+        self.assertEqual(self.keys(0, t=start + 90 * 60, start=start, progress=[0, 10], log_mtime=start + 60), ["noprogress:x"])
+        # 即使换段输出 0/20 仍无有效步进（k=0），照常触发 noprogress
+        self.assertEqual(self.keys(0, t=start + 95 * 60, start=start, progress=[0, 20], log_mtime=start + 95 * 60 - 10), ["noprogress:x"])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+
+        # 3) 另一任务从 0/10 正常推进到 1/10：立即置 seen=True，不再触发 noprogress
+        self.work = {"prog": {}, "segs": {}, "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=start + 10 * 60, start=start, progress=[0, 10], log_mtime=start + 60), [])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+        self.assertEqual(self.keys(0, t=start + 90 * 60, start=start, progress=[1, 10], log_mtime=start + 90 * 60 - 10), [])
+        self.assertTrue(self.work["segs"]["q/x"].get("seen"))
+
+        # 4) 推进至 1/10 后本轮被 \\r 刷出（progress=None）：仍保留 [1, 10] 展示且不报 noprogress
+        j_miss = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": 60.0,
+                  "dur": None, "plan": None, "hold": False, "group": None, "log_mtime": start + 95 * 60}
+        alerts = []
+        C._job_times(j_miss, "q", "p", {"log_silent_min": 0}, self.work, alerts, start + 95 * 60, "29 车道 1")
+        self.assertEqual(j_miss["progress"], [1, 10])
+        self.assertEqual(alerts, [])
+
+        # 5) 换段后打印新段 0/50：seen 不回退，不误报 noprogress
+        self.assertEqual(self.keys(0, t=start + 100 * 60, start=start, progress=[0, 50], log_mtime=start + 100 * 60 - 5), [])
+        self.assertTrue(self.work["segs"]["q/x"].get("seen"))
+        self.assertEqual(self.work["segs"]["q/x"]["k"], 2)
+        self.assertEqual(self.work["segs"]["q/x"]["last"], [0, 50])
+
+        # 6) 超过 PROG_KEEP 采样修剪空后仍保留进度且不误报 noprogress
+        t_late = start + 100 * 60 + C.PROG_KEEP + 300
+        self.assertEqual(self.keys(0, t=t_late, start=start, log_mtime=t_late - 30), [])
+        self.assertEqual(self.work["prog"]["q/x"], [])
+        self.assertTrue(self.work["segs"]["q/x"].get("seen"))
+
+    def test_legacy_state_seg_compatibility(self):
+        """#534：兼容历史 state.json 的旧 seg 字典，并将升级前仅见过 0/1 或 0/N 的假真 seen 一次性迁移清零，同时不误伤真进度与多段任务。"""
+        start = self.T - 7200
+        # 1) 升级前仅见过 0/1（含 last=[0, 1] 与 seen=True）：自动清零 seen，超估时触发 noprogress 且严重超估时+长静默触发阶梯升级
+        self.work = {"prog": {"q/x": [[start + 30, 0, 1]]},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True, "last": [0, 1]}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start, progress=[0, 1], log_mtime=self.T - 30), ["noprogress:x"])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+        self.assertEqual(self.work["segs"]["q/x"]["last"], [0, 1])
+        # 升级前已有 last=[0, 1] 与 seen=True、本轮日志被 \\r 刷出 progress=None 且静默满 2h：同样清零 seen 并触发 :2h 阶梯告警
+        self.work = {"prog": {},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True, "last": [0, 1]}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        j_silent = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": 30.0,
+                    "dur": None, "plan": None, "hold": False, "group": None, "log_mtime": start}
+        alerts = []
+        C._job_times(j_silent, "q", "p", {"log_silent_min": 0}, self.work, alerts, self.T, "29 车道 1")
+        self.assertEqual(j_silent["progress"], [0, 1])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+        self.assertEqual([a["key"] for a in alerts], [f"noprogress:x:{int(start)}:2h"])
+
+        # 2) 升级前（#532 之前无 last）有 seen=True 且 ss=[[t, 0, 10]]：回填 last=[0, 10] 并清除旧假真 seen
+        self.work = {"prog": {"q/x": [[start + 300, 0, 10]]},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start), ["noprogress:x"])
+        self.assertEqual(self.work["segs"]["q/x"]["last"], [0, 10])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+
+        # 3) 升级前无 last 且 ss 已修剪空、有 seen=True，但本轮仍读到 0/1：清除旧假真 seen 并触发 noprogress
+        self.work = {"prog": {},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start, progress=[0, 1]), ["noprogress:x"])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+
+        # 4) 升级前无 last 且 ss 已修剪空、本轮也无进度行：无法排除此前曾走过正步数，保守保留 seen=True 不误报
+        self.work = {"prog": {},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start), [])
+        self.assertTrue(self.work["segs"]["q/x"]["seen"])
+
+        # 5) 多段任务（第一段曾走过正步数后换段进入第二段 k=2 打 0/50）：保留 seen=True 不误报
+        self.work = {"prog": {"q/x": [[self.T - 60, 0, 50]]},
+                     "segs": {"q/x": {"run": start, "t0": self.T - 60, "i0": 0, "k": 2, "seen": True, "last": [0, 50]}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start, progress=[0, 50]), [])
+        self.assertTrue(self.work["segs"]["q/x"]["seen"])
+
+        # 6) 正常真进度任务（last=[3, 10]），无论本轮 progress=None 还是刚换段打 0/50：均保留 seen=True 不误报
+        self.work = {"prog": {},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True, "last": [3, 10]}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start, progress=[0, 50]), [])
+        self.assertTrue(self.work["segs"]["q/x"]["seen"])
+        self.assertEqual(self.work["segs"]["q/x"]["k"], 2)
+
+        # 7) 旧版 state.json 仅有历史 ss 采样（含 k>0）、无 seen/last 字段 -> 自动补 last 并置 seen=True
+        self.work = {"prog": {"q/x": [[start + 300, 2, 10]]}, "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start), [])
+        self.assertEqual(self.work["segs"]["q/x"]["last"], [2, 10])
+        self.assertTrue(self.work["segs"]["q/x"].get("seen"))
+
+        # 8) 旧版 state.json 仅有 0/1 采样且无 seen 字段 -> 补 last=[0, 1] 但不置 seen，超估时正常报 noprogress
+        self.work = {"prog": {"q/x": [[start + 300, 0, 1]]}, "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start), ["noprogress:x"])
+        self.assertEqual(self.work["segs"]["q/x"]["last"], [0, 1])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
 
 
 class ProgressTest(unittest.TestCase):

@@ -178,7 +178,7 @@ tools/deploy.py         部署到看板并核对（本机模式 pull；远端模
 ETA、时间线、计划项和告警都不用改。
 
 **现有队列类型 `gpu_queue`**：文件标记式队列，labmon worker 与原来的 `gpu_queue.sh` 都按它写状态：清单每行 `名称|命令`，行内 `est_min=N` 是估时；同名 `.env` 里的 `QUEUE_STATE` / `QUEUE_LOGS` 给出状态目录和日志目录；状态目录里有 `lock`、`current`、`<名称>.done|.failed` 和 `queue.log`；日志里有 `PROGRESS i/N` 形式的进度行。
-正则可在配置里用 `est_re`、`progress_re`、`lock_match` 改；它们只影响看板怎么读清单与日志，worker 认资源提示的规则写死（见 [docs/worker.md](docs/worker.md#资源提示)）。
+`[[queues]]` 静态配置里的 `est_re`、`progress_re`、`lock_match` 仅针对管理员手写静态队列块的旧式用法（只影响看板怎么读清单与日志，worker 认资源提示的规则写死）；现行经 `worker add` / `labmon queue` 动态登记的队列与普通用户均直接按标准 `PROGRESS k/N`（须有 `k > 0` 有效步进）输出（见 [docs/worker.md](docs/worker.md#进度行)）。
 
 ## 测试
 
