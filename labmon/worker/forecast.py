@@ -36,29 +36,38 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
 
 
 def card_cap_allowed(r, S, card_cap):
-    """推演里按卡级满载并发容量（card_cap：{gpu_uuid: 满载基线任务数}）校验并行清单要卡加行请求 r（#308）。
+    """推演里按卡级满载并发容量（card_cap：{gpu_uuid: 满载基线任务数}）校验并行清单要卡加行与跨机新建独立车道请求 r（#308/#569）。
     返回 (生效的 allowed 卡号列表或 None, 是否放行 True/False)：
-    - 仅作用于 card_cap 非空、非占位、要卡（ngpu > 0）、并行清单（par > 1）且该车道此刻已有非占位 GPU 任务在跑（加行；首行永远允许，同 par_gate）；
-    - 过滤出当前在跑非占位 GPU 任务数 < card_cap[uuid] 的卡（未进 card_cap 的卡不限）；
+    - 非占位且要卡（ngpu > 0）时，若为并行清单加行（par > 1 且该车道已有非占位 GPU 任务在跑）或跨机新建独立车道（cap_new=True），
+      过滤出当前在跑非占位 GPU 任务数 < card_cap[uuid] 的卡（未进 card_cap 的空卡/低利用率卡不限）；
+    - 若某张 card_cap 满载卡上已放行了 cap_new 虚拟任务，同推演中其他非占位 GPU 请求同样不得叠加到该满载卡超 card_cap[uuid]；
     - 可用卡数 >= ngpu 时仅在这些未满载卡上放行（多卡机优先放空闲卡，满载卡任务跑完腾出槽位后自动解禁）；
-    - 可用卡数 < ngpu 时，若该车道正处于补位（lane_gpu_n < par_lvl），按原有补位语义放行（同 par_gate 卡吃满也补）；否则拦截返回 (None, False)。"""
-    if not card_cap or r.get("hold") or r["ngpu"] <= 0 or (r.get("par") or 1) <= 1:
+    - 可用卡数 < ngpu 时，并行清单加行若正处于补位（lane_gpu_n < par_lvl），按原有补位语义放行（同 par_gate 卡吃满也补）；否则拦截返回 (None, False)。"""
+    if not card_cap or r.get("hold") or r["ngpu"] <= 0:
         return r["allowed"], True
+    new_lane = bool(r.get("cap_new"))
+    cap_new_gpus = {u for y in S["jobs"] if not y["hold"] and y.get("cap_new") for u in y["gpus"]}
     lane = r.get("lane") or r["key"]
     lane_gpu_n = sum(1 for y in S["jobs"] if not y["hold"] and (y.get("lane") or y["key"]) == lane and y["gpus"])
-    if lane_gpu_n <= 0:
+    is_par_add = (r.get("par") or 1) > 1 and lane_gpu_n > 0
+    if not new_lane and not is_par_add and not cap_new_gpus:
         return r["allowed"], True
     card_n = {}
     for y in S["jobs"]:
         if not y["hold"]:
             for u in y["gpus"]:
                 card_n[u] = card_n.get(u, 0) + 1
-    avail = [c["i"] for c in S["cards"]
-             if (r["allowed"] is None or c["i"] in r["allowed"])
-             and (c["uuid"] not in card_cap or card_n.get(c["uuid"], 0) < card_cap[c["uuid"]])]
+    if new_lane or is_par_add:
+        avail = [c["i"] for c in S["cards"]
+                 if (r["allowed"] is None or c["i"] in r["allowed"])
+                 and (c["uuid"] not in card_cap or card_n.get(c["uuid"], 0) < card_cap[c["uuid"]])]
+    else:
+        avail = [c["i"] for c in S["cards"]
+                 if (r["allowed"] is None or c["i"] in r["allowed"])
+                 and (c["uuid"] not in cap_new_gpus or c["uuid"] not in card_cap or card_n.get(c["uuid"], 0) < card_cap[c["uuid"]])]
     if len(avail) >= r["ngpu"]:
         return avail, True
-    if lane_gpu_n < (r.get("par_lvl") or 0):
+    if is_par_add and not new_lane and lane_gpu_n < (r.get("par_lvl") or 0):
         return r["allowed"], True
     return None, False
 
@@ -114,7 +123,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
              "t1": _DP.dep_end(_DP.dep_keys(r), t, ends, dead) if r["hold"] and _DP.dep_keys(r) else t + d * 60 if d is not None else None,
              "after": [f for f in freed][:3] if t > r["since"] else [], **({"gang": r["gang"]} if r.get("gang") else {})}
         ends[(r["project"], r["name"])] = e["t1"]       # 同一遍里排在它后面、等它的任务就能看到
-        S["jobs"].append(dict(e, **_S.acct_job(r, cs, t, e["t1"], S["cpu_cap"], _S.snap_ngpus(S))))
+        S["jobs"].append(dict(e, **_S.acct_job(r, cs, t, e["t1"], S["cpu_cap"], _S.snap_ngpus(S)),
+                              **({"cap_new": True} if r.get("cap_new") else {})))
         rows.append((r["project"], r["cards"], t, e["t1"]))
         out.append(e)
         put[r["lane"]].add(r["_i"])
@@ -134,7 +144,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             return "并行清单的门槛此刻不给加要卡的行（卡吃满）", False   # forecast 的 gpar：逐行放行时按已排上的核，同一轮放了一行就到顶；不用卡的照排
         eff_allowed, ok = card_cap_allowed(r, S, card_cap)
         if not ok:
-            return "并行清单的门槛此刻不给加要卡的行（卡吃满）", False
+            return ("各卡已吃满，暂不新建并发车道" if r.get("cap_new") or (r.get("par") or 1) <= 1
+                    else "并行清单的门槛此刻不给加要卡的行（卡吃满）"), False
         rx = dict(r, allowed=eff_allowed) if eff_allowed != r["allowed"] else r
         S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], t, check=check_dyn) if _S.job_ngpu(r) == 0 else 0.0
         try:
@@ -167,7 +178,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                 blocked.pop(k, None)
             for i in win:
                 r = dict(q["jobs"][i], key=_Q.run_key(q, q["jobs"][i]["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=since[k], allowed=q["allowed"],
-                         par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar)
+                         par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
+                         **({"cap_new": True} if q.get("cap_new") else {}))
                 r["charge"] = r["cards"] * (r["dur"] or 0.0) / 60
                 d = _DP.dep_end(_DP.dep_keys(r), t, ends, dead) if _DP.dep_keys(r) else None
                 if _DP.dep_keys(r) and d is None:     # 依赖满足不了或不知道何时满足：它占着窗口的这一格（串行清单就是停在它这里）

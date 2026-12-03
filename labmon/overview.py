@@ -1043,13 +1043,14 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         RB.keep_offers(hosts, old, t)                 # 这一轮读失败的主机沿用上一轮的 offers（挪法建议不消失一轮再出现）
     regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg)
     pm: dict = {}
+    pool_moves: list[dict] = []
     try:
         pm = pools()
         for e in hosts:
             hp = host_pool(e["id"], pm)
             if hp:
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
-        pool_data = PO.tick(hosts, regs, sw, t, lan_ok=lan["ok"], use_ssh=use_ssh, pool_map=pm, fcfg=fleet_cfg or fcfg)
+        pool_data = PO.tick(hosts, regs, sw, t, lan_ok=lan["ok"], use_ssh=use_ssh, pool_map=pm, fcfg=fleet_cfg or fcfg, moves_out=pool_moves)
     except ConfigError as ex:
         msg = f"共有算力池配置错误：{ex}"
         notices.append(msg)
@@ -1062,7 +1063,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         pool_data = {"error": str(ex), "pools": [], "lists": {}}
     wake = wake + _cycle_wakes(hosts, pool_data)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/rebalance/sched_view/regs
-    rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw, scope_hosts=list(hcfg.values()), pool_map=pm) if lan["ok"] else old.get("rebalance") or {}
+    rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw, scope_hosts=list(hcfg.values()), pool_map=pm, pool_moves=pool_moves) if lan["ok"] else old.get("rebalance") or {}
     if lan["ok"]:
         wake = wake + RB.dep_chain_wakes(hosts, rebal, t, scope_hosts=list(hcfg.values()), pool_map=pm)
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,

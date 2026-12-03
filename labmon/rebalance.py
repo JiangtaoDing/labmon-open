@@ -23,8 +23,9 @@ import re
 
 from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, host_shared_users, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
+from .pool import _free_gpu_count
 from .worker.common import GUEST_STUCK_S
-from .worker.pure import is_hold, list_path, path_key, person_use
+from .worker.pure import is_hold, is_pool_id, list_path, path_key, person_use
 from .worker.sched import _person_weight, fair_key
 
 GAIN_S = 3600          # 整批完工至少提前这么多秒才建议（剩余时间短的批按 GAIN_SHORT_FRAC 放宽，不低于 GAIN_MIN_S）
@@ -537,6 +538,51 @@ def _prev_dirs(was: dict | None, t: float) -> list[dict]:
     return _merge_dirs(raw, t)
 
 
+def _prev_pool_cool(was: dict | None, t: float) -> dict[str, float]:
+    """从上一轮项目建议取未过期的同池拆分/落机冷却表 {pool_id: t}（#569）。"""
+    if not isinstance(was, dict) or not isinstance(was.get("pool_cool"), dict):
+        return {}
+    out: dict[str, float] = {}
+    for pid, ts in was["pool_cool"].items():
+        if pid and isinstance(ts, (int, float)) and not isinstance(ts, bool) and t - float(ts) < REV_COOL_S:
+            out[str(pid)] = float(ts)
+    return out
+
+
+def _is_same_pool_split(opt: dict, host_pool_id: dict[str, str]) -> str | None:
+    """判断候选 opt 是否为同池跨机拆清单建议，是则返回该池 id，否则返回 None（#569）。"""
+    if opt.get("local"):
+        return None
+    tp = host_pool_id.get(str(opt.get("target") or ""))
+    if tp and any(str(j.get("src_pool") or "") == tp for j in opt.get("jobs") or ()):
+        return tp
+    return None
+
+
+def _pool_all_busy(hosts: list[dict], host_pool_id: dict[str, str]) -> dict[str, bool]:
+    """判定各共有算力池当前是否全部在线 GPU 主机均无空闲 GPU（free_gpus == 0，复用 pool._free_gpu_count 唯一口径，#569）。"""
+    by_pid: dict[str, list[dict]] = {}
+    for e in hosts:
+        pid = host_pool_id.get(str(e.get("id") or ""))
+        if pid and e.get("worker_up") and not e.get("error") and not e.get("lan_off") and not e.get("stopped"):
+            by_pid.setdefault(pid, []).append(e)
+    out: dict[str, bool] = {}
+    for pid, hs in by_pid.items():
+        has_gpu = any(((e.get("status") or {}).get("info") or {}).get("gpus") for e in hs)
+        out[pid] = has_gpu and all(_free_gpu_count(e.get("status") or {}) == 0 for e in hs)
+    return out
+
+
+def _is_same_active(proj: str, was: dict | None, opt: dict) -> bool:
+    """判断候选 opt 是否沿用上一轮正在展示的同一条活跃跨机建议（双方均经 move_key 唯一身份核对，含目标、源主机、清单与第一行），
+    即使上一轮展示告警 key 因吃不满改写为 rebalance:<项目>:room:... 也不误判闪烁，同时拆走队尾后换了清单或第一行仍正常受冷却约束（#569）。"""
+    if not isinstance(was, dict) or not was.get("key") or was.get("est") or was.get("local") or opt.get("local"):
+        return False
+    if not was.get("target") or not was.get("jobs") or not opt.get("target") or not opt.get("jobs"):
+        return False
+    return move_key(proj, was) == move_key(proj, opt)
+
+
 def _guest_stuck_lanes(hosts: list[dict]) -> set[str]:
     """借用机持续受阻（guest.stuck 为真且推演车道标为非依赖卡住）的车道键集合（#333）：与 borrow_cut 一并豁免反向冷却。"""
     out: set[str] = set()
@@ -608,7 +654,8 @@ def _host_allows_project(e: dict, proj: str, cfg_by_id: dict[str, dict], scope_h
 
 
 def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = None, *,
-            scope_hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
+            scope_hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
+            pool_moves: list[dict] | None = None) -> dict:
     """各项目的挪法建议 {项目: 建议}。hosts：工作台这一轮的各主机（worker 状态在 status，借用的 borrow.late 已由 borrow.check 补上）；
     prev：上一轮的结果（滞回用）；sw：当前调度设置（weight、focus、owner，用于全局联合规划排序，缺省时从 hosts 的 share 回退）。
     只读 worker 在跑、状态新鲜、这轮连上了的主机（过期、worker stop 过的不读；本机不在内网时 overview 沿用上一轮的结果）；
@@ -648,6 +695,23 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         owner_fn = U.owner_of
     scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
     pm, host_pool_id, excl_hosts, pool_target = _pool_maps(hosts, pool_map)
+    pool_all_busy = _pool_all_busy(hosts, host_pool_id)
+    moved_pool_projs: set[tuple[str, str]] = set()
+    pool_move_dirs: dict[str, list[dict]] = {}
+    pool_move_ts: dict[str, dict[str, float]] = {}
+    for m in pool_moves or ():
+        if not isinstance(m, dict):
+            continue
+        mp, mpid = m.get("project"), m.get("pool")
+        if not mp or not mpid:
+            continue
+        mp_s, mpid_s = str(mp), str(mpid)
+        mt = float(m["t"]) if m.get("t") is not None else t
+        moved_pool_projs.add((mp_s, mpid_s))
+        pool_move_ts.setdefault(mp_s, {})[mpid_s] = max(pool_move_ts.get(mp_s, {}).get(mpid_s, 0.0), mt)
+        msrc, mdst = m.get("src"), m.get("dst")
+        if msrc and mdst and not is_pool_id(str(msrc)) and not is_pool_id(str(mdst)) and str(msrc) != str(mdst):
+            pool_move_dirs.setdefault(mp_s, []).append({"src": [str(msrc)], "dst": str(mdst), "t": mt})
     scope_cache: dict[str, dict] = {}
     host_cutoffs = {e["id"]: _host_cutoff(e) for e in hosts}
     host_ngpus = {e["id"]: max(1, len(((e.get("status") or {}).get("info") or {}).get("gpus") or [])) for e in hosts}
@@ -695,7 +759,11 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         xs_pairs = [(hid, _apply_reserved(o, reserved.get(hid), t, cutoff=host_cutoffs.get(hid)), o) for hid, o in raw_xs]
         xs = [(hid, o) for hid, o, _ in xs_pairs]
         was = prev.get(proj) or {}
-        pdirs = _prev_dirs(was, t)
+        pdirs = _merge_dirs(_prev_dirs(was, t) + pool_move_dirs.get(proj, []), t)
+        pcool = _prev_pool_cool(was, t)
+        for mpid, mt in (pool_move_ts.get(proj) or {}).items():
+            if t - mt < REV_COOL_S:
+                pcool[mpid] = max(pcool.get(mpid, 0.0), mt)
         opts, why, est, idles = [], [], [], []
         half = 0.5 if was.get("key") and not was.get("est") else 1
         under = _under(xs, set(((was.get("room") or {}).get("hosts")) or ()))
@@ -712,6 +780,18 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                        "local": bool(o.get("local")), "gpus": o.get("gpus"), "_orig": orig_o}
                 if _is_reverse(opt, pdirs, urgent):
                     continue
+                sp = _is_same_pool_split(opt, host_pool_id)
+                if sp and not ({_lane(j) for j in opt["jobs"]} & urgent):
+                    # 同轮 pool.tick() 刚为本项目做过池落机/搬移：旧快照与 offers 已过时，本轮抑制同池跨机拆清单（#569）
+                    if (proj, sp) in moved_pool_projs:
+                        continue
+                    # 冷却窗内全池无空卡且无吃不满主机：仅对需要 GPU 的候选抑制顺向链式连续拆碎清单
+                    # （纯 CPU 候选不受 GPU 满载冷却误拦，沿用正在展示的同一活跃建议不闪烁，#569）
+                    needs_gpu = any(_job_ngpu(j) > 0 for j in opt["jobs"])
+                    if (needs_gpu and sp in pcool and pool_all_busy.get(sp)
+                            and not any(host_pool_id.get(str(uh)) == sp for uh in under)
+                            and not _is_same_active(proj, was, opt)):
+                        continue
                 there = _idle_gain(o["jobs"][:k], GAIN_MIN_S * half) if o.get("idle") and not o.get("local") else False
                 if there is not False:
                     most = dict(opt, idle=True, there=there, done=o["jobs"][k - 1]["end"])
@@ -741,18 +821,25 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                 best, same = min(idles, key=rank), [x for x in idles if x["target"] == was.get("target") and not was.get("local")]
             best = dict(min(same or [best], key=rank))
             orig_o = best.pop("_orig")
-            return best, orig_o, under, xs, why, est, pdirs
-        return None, None, under, xs, why, est, pdirs
+            return best, orig_o, under, xs, why, est, pdirs, pcool
+        return None, None, under, xs, why, est, pdirs, pcool
 
-    def _finish_none(proj: str, xs, why, est, pdirs):
+    def _finish_none(proj: str, xs, why, est, pdirs, pcool):
         if why or est:
             out[proj] = {"why": why, "from": _top([_top(list(o["ends"].values()) + [o["free"]]) for _, o in xs])}
             if est:
                 out[proj].update(key=f"rebalance:{proj}:est", est=True, text=_est_text(est, proj, label))
             if pdirs:
                 out[proj]["dirs"] = pdirs
-        elif pdirs:
-            out[proj] = {"dirs": pdirs}
+            if pcool:
+                out[proj]["pool_cool"] = pcool
+        elif pdirs or pcool:
+            rec: dict = {}
+            if pdirs:
+                rec["dirs"] = pdirs
+            if pcool:
+                rec["pool_cool"] = pcool
+            out[proj] = rec
 
     pending = {}
     proj_targets = {p: {hid for hid, _ in raw_xs} for p, raw_xs in offs.items()}
@@ -761,7 +848,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         if res[0] is not None:
             pending[proj] = res
         else:
-            _finish_none(proj, res[3], res[4], res[5], res[6])
+            _finish_none(proj, res[3], res[4], res[5], res[6], res[7])
 
     while pending:
         by_tid: dict[str, list[str]] = {}
@@ -773,7 +860,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             win_p = min(ps, key=lambda p: proj_key(p, tid))
             winners.append((proj_key(win_p, tid), win_p, tid))
         _, proj, pick_tid = min(winners, key=lambda item: item[0])
-        best, orig_o, under, xs, why, est, pdirs = pending.pop(proj)
+        best, orig_o, under, xs, why, est, pdirs, pcool = pending.pop(proj)
         best["key"] = move_key(proj, best)
         best["cut"] = sorted({_lane(j) for j in best["jobs"]} & late)
         miss = _needs_miss(best["jobs"])
@@ -793,6 +880,13 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             best["dirs"] = _merge_dirs(pdirs + [cur_dir], t)
         elif pdirs:
             best["dirs"] = pdirs
+        sp_best = _is_same_pool_split(best, host_pool_id)
+        if sp_best and any(_job_ngpu(j) > 0 for j in best["jobs"]):
+            pcool = dict(pcool)
+            if sp_best not in pcool or not _is_same_active(proj, prev.get(proj), best):
+                pcool[sp_best] = t
+        if pcool:
+            best["pool_cool"] = pcool
         charge_use(proj, _plan_charge(best, orig_o, t, host_ngpus.get(pick_tid, 1)))
         _reserve_target(reserved, best["target"], best, orig_o, t)
         out[proj] = best
@@ -805,12 +899,22 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                         pending[other] = res
                     else:
                         pending.pop(other)
-                        _finish_none(other, res[3], res[4], res[5], res[6])
-    for proj, was in prev.items():
+                        _finish_none(other, res[3], res[4], res[5], res[6], res[7])
+    for proj in set(prev) | set(pool_move_ts) | set(pool_move_dirs):
         if proj not in out:
-            pdirs = _prev_dirs(was, t)
-            if pdirs:
-                out[proj] = {"dirs": pdirs}
+            was = prev.get(proj)
+            pdirs = _merge_dirs(_prev_dirs(was, t) + pool_move_dirs.get(proj, []), t)
+            pcool = _prev_pool_cool(was, t)
+            for mpid, mt in (pool_move_ts.get(proj) or {}).items():
+                if t - mt < REV_COOL_S:
+                    pcool[mpid] = max(pcool.get(mpid, 0.0), mt)
+            if pdirs or pcool:
+                rec = {}
+                if pdirs:
+                    rec["dirs"] = pdirs
+                if pcool:
+                    rec["pool_cool"] = pcool
+                out[proj] = rec
     return out
 
 

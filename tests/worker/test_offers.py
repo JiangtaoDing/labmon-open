@@ -1635,6 +1635,116 @@ class OffersTest(UnitBase):
             # 累计前 3 行：4.2 + j2 (2 卡 * 2h = 4.0) = 8.2 卡·时
             self.assertAlmostEqual(by_name["j2"]["charge"], 8.2, places=3)
 
+    def test_full_pool_cross_host_new_lane_respects_card_cap(self):
+        # #569：共有算力池内 4 台主机各卡近 10 分钟利用率 99%（>= UTIL_FULL）且各有在跑与排队任务时，
+        # 跨机同池拆清单（tgt=None 新建独立车道 offer:<proj>）必须受 card_cap 约束，不得在满载卡上凭空叠出并发槽位算出虚假提前量；
+        # 同时不误伤：目标机含空闲/低利用率卡、目标机跑完当前任务后确实更早空出、以及纯 CPU 任务（gpus=0）。
+        now, H = self.now, self.H
+        pol = dict(self.m.POLICY, pool="shared")
+        # 1) 4 台同池主机 h1..h4 均为 1 张 46 GiB 卡、99% 利用率、显存仅用 10 GiB（足够再放 10 GiB），
+        #    各自跑 1 个 1h 任务 + 排队 2 个 1h 任务（整条 3h）。h2 推演 offers 不得算出虚假提前量。
+        qs = self.hosts.queues({
+            "h1": ["a0|true   # est_min=60 vram=10", "a1|true   # est_min=60 vram=10", "a2|true   # est_min=60 vram=10"],
+            "h2": ["b0|true   # est_min=60 vram=10", "b1|true   # est_min=60 vram=10", "b2|true   # est_min=60 vram=10"],
+            "h3": ["c0|true   # est_min=60 vram=10", "c1|true   # est_min=60 vram=10", "c2|true   # est_min=60 vram=10"],
+            "h4": ["d0|true   # est_min=60 vram=10", "d1|true   # est_min=60 vram=10", "d2|true   # est_min=60 vram=10"],
+        }, "pa")
+        for q in qs:
+            os.makedirs(q["state"], exist_ok=True)
+            q["pool"] = "shared"
+        for hid, q, jns in (("h1", qs[0], ["a0", "a1", "a2"]), ("h3", qs[2], ["c0", "c1", "c2"]), ("h4", qs[3], ["d0", "d1", "d2"])):
+            self.hosts.status(
+                hid,
+                running=[{"root": q["root"], "queue": q["jobs"], "name": jns[0], "project": "pa", "gpus": [f"GPU-{hid}"]}],
+                plan={"t": now, "lanes": [{"root": q["root"], "queue": q["jobs"], "project": "pa", "kind": "queue", "jobs": [
+                    {"name": jns[0], "t0": round(now), "t1": round(now + 1 * H), "gpus": [0], "run": True},
+                    {"name": jns[1], "t0": round(now + 1 * H), "t1": round(now + 2 * H), "gpus": [0]},
+                    {"name": jns[2], "t0": round(now + 2 * H), "t1": round(now + 3 * H), "gpus": [0]},
+                ], "stuck": None, "stuck_dep": None}]},
+                todo=[{"project": "pa", "root": q["root"], "queue": q["jobs"], "jobs": jns, "deps": {}, "held": None, "pool": "shared"}],
+                queues=[{"root": q["root"], "jobs": q["jobs"], "gpus": None, "project": "pa", "stop": "boundary", "empty": False, "dur": {}, "pool": "shared"}],
+            )
+        w2 = self.hosts.worker("h2")
+        w2.info = dict(w2.info, gpus=[{"i": 0, "uuid": "GPU-h2", "name": "A", "total": 46000.0, "used": 10000.0, "free": 36000.0, "util": 99.0}])
+        w2.uwin = {"GPU-h2": [(now - 300, 99.0), (now - 200, 99.0), (now - 100, 99.0), (now, 99.0)]}
+        q2 = qs[1]
+        w2.running = {q2["key"]: {
+            "key": q2["key"], "lane": q2["key"], "kind": "queue", "name": "b0", "project": "pa",
+            "q": q2, "t0": now, "gpus": ["GPU-h2"], "est_min": 60.0,
+            "est": {"vram": 10.0, "ram": 4.0, "cpus": 2, "src": "提示值", "ram_src": "缺省", "cpu_src": "缺省"},
+            "use": {}, "cards": 1.0,
+        }}
+        w2.queue_durs([q2])
+        w2.list_state([q2], [])
+        w2.dep_state([q2], now, [])
+        w2.plan_key = None
+        w2.forecast([q2], [], {}, now, pol)
+        off_full = {o["project"]: o for o in w2.offer if not o.get("local")}["pa"]
+        # 满载卡上不得凭空叠出并发槽位：挪来任何 1 行都不会早于 3h（b0 1h + b1 1h + b2 1h + a2 1h = 4h）
+        self.assertTrue(all(max(j["end"], j["own"]) >= round(now + 4 * H) for j in off_full["jobs"]), off_full["jobs"])
+        s_full = RB.suggest([{"id": "h2", "label": "h2", "worker_up": True, "pool_id": "shared", "pool_exclusive": True,
+                              "status": {"offers": w2.offer, "info": w2.info, "running": list(w2.running.values())}}],
+                            None, now, pool_map={"shared": {"id": "shared", "host_id": "pool:shared", "hosts": ["h1", "h2", "h3", "h4"], "exclusive": True}})
+        self.assertNotIn("key", s_full.get("pa", {}), s_full)
+
+        # 2) 当 h2 当前 1h 任务跑完后无后续排队，而 h1 有 3h 队列：offer:pa 必须在 now+1h 后才开跑（不与 b0 叠跑），仍能给出真实提前量
+        w2_short = self.hosts.worker("h2")
+        w2_short.info = dict(w2.info)
+        w2_short.uwin = dict(w2.uwin)
+        q2_short, = self.hosts.queues({"h2s": ["b0|true   # est_min=60 vram=10"]}, "pa")
+        os.makedirs(q2_short["state"], exist_ok=True)
+        q2_short["pool"] = "shared"
+        w2_short.running = {q2_short["key"]: dict(w2.running[q2["key"]], key=q2_short["key"], lane=q2_short["key"], q=q2_short)}
+        w2_short.queue_durs([q2_short])
+        w2_short.list_state([q2_short], [])
+        w2_short.dep_state([q2_short], now, [])
+        w2_short.plan_key = None
+        w2_short.forecast([q2_short], [], {}, now, pol)
+        off_after = {o["project"]: o for o in w2_short.offer if not o.get("local")}["pa"]
+        self.assertTrue(off_after["jobs"])
+        # 第 1 行挪来只能在 b0 1h 结束后开跑，故完工不早于 now + 2h（绝不是 now + 1h 与 b0 并跑）
+        self.assertGreaterEqual(off_after["jobs"][0]["end"], round(now + 2 * H))
+
+        # 3) 当 h2 增加第 2 张低利用率卡（util=40% < UTIL_FULL）：未吃满卡不进 card_cap，跨机新建车道可立刻放行（now + 1h 完工）
+        w2_low = self.hosts.worker("h2")
+        w2_low.info = dict(w2.info, gpus=[
+            {"i": 0, "uuid": "GPU-h2", "name": "A", "total": 46000.0, "used": 10000.0, "free": 36000.0, "util": 99.0},
+            {"i": 1, "uuid": "GPU-h2-low", "name": "A", "total": 46000.0, "used": 0.0, "free": 46000.0, "util": 40.0},
+        ])
+        w2_low.uwin = {
+            "GPU-h2": [(now - 300, 99.0), (now - 200, 99.0), (now - 100, 99.0), (now, 99.0)],
+            "GPU-h2-low": [(now - 300, 40.0), (now - 200, 40.0), (now - 100, 40.0), (now, 40.0)],
+        }
+        w2_low.running = dict(w2.running)
+        w2_low.queue_durs([q2])
+        w2_low.list_state([q2], [])
+        w2_low.dep_state([q2], now, [])
+        w2_low.plan_key = None
+        w2_low.forecast([q2], [], {}, now, pol)
+        off_low = {o["project"]: o for o in w2_low.offer if not o.get("local")}["pa"]
+        self.assertEqual(off_low["jobs"][0]["end"], round(now + 1 * H))
+
+        # 4) 纯 CPU 任务（gpus=0）不受 GPU card_cap 拦截：即使 h2 单卡 99% 满载，纯 CPU 任务仍可立刻放行
+        q_cpu, = self.hosts.queues({"h1c": ["u0|true   # gpus=0 est_min=60", "u1|true   # gpus=0 est_min=60", "u2|true   # gpus=0 est_min=60"]}, "pc")
+        os.makedirs(q_cpu["state"], exist_ok=True)
+        self.hosts.status(
+            "h1",
+            running=[{"root": q_cpu["root"], "queue": q_cpu["jobs"], "name": "u0", "project": "pc", "gpus": []}],
+            plan={"t": now, "lanes": [{"root": q_cpu["root"], "queue": q_cpu["jobs"], "project": "pc", "kind": "queue", "jobs": [
+                {"name": "u0", "t0": round(now), "t1": round(now + 1 * H), "gpus": [], "run": True},
+                {"name": "u1", "t0": round(now + 1 * H), "t1": round(now + 2 * H), "gpus": []},
+                {"name": "u2", "t0": round(now + 2 * H), "t1": round(now + 3 * H), "gpus": []},
+            ], "stuck": None, "stuck_dep": None}]},
+            todo=[{"project": "pc", "root": q_cpu["root"], "queue": q_cpu["jobs"], "jobs": ["u0", "u1", "u2"], "deps": {}, "held": None, "pool": "shared"}],
+            queues=[{"root": q_cpu["root"], "jobs": q_cpu["jobs"], "gpus": None, "project": "pc", "stop": "boundary", "empty": False, "dur": {}, "pool": "shared"}],
+        )
+        w2.peer_t = 0
+        w2.plan_key = None
+        w2.dep_state([q2], now, [])
+        w2.forecast([q2], [], {}, now, pol)
+        off_cpu = {o["project"]: o for o in w2.offer if not o.get("local")}["pc"]
+        self.assertEqual(off_cpu["jobs"][0]["end"], round(now + 1 * H))
+
 
 class RoomSuggestTest(unittest.TestCase):
     """吃不满的主机（#145）：offer 带 room（worker 的 lane_room）、能放的卡近 30 分钟吃满程度低于 80% 时，整批早 15 分钟就建议，

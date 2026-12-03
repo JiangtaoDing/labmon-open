@@ -2436,6 +2436,104 @@ class PoolMemberWeightsTest(Base):
         for item, exp_mb in ((cgp[1], 24576), (cgp[2], 20480)):
             self.assertEqual(item, {"uuid": "GPU-0", "mb": exp_mb, "owner": "other_job"})
 
+    def test_probe_at_records_picked_host_idle_no_cooldown_bypass(self):
+        """#569：目标机 h2 本轮刚落入新清单进入 picked 后，后续窃取候选写入 probe_at[lk]['idle'] 必须包含 h2 的空卡数，
+        防止下一轮前一条尚未开跑时 idle_by_host['h2'] > prev_idle.get('h2', 0) 误触发 idle_improved=True 绕过 180s 冷却。"""
+        wh = str(self.d / "home")
+        (self.d / "hosts.toml").write_text(
+            '[pools.p1]\nhosts = ["h1", "h2", "h3"]\nexclusive = true\n'
+            + "".join(f'[[hosts]]\nid = "{hid}"\nssh = "root@192.0.2.{20+i}"\nworker_home = "{wh}"\n'
+                      for i, hid in enumerate(("h1", "h2", "h3")))
+        )
+        pm = {
+            "p1": {
+                "id": "p1", "host_id": "pool:p1", "label": "P1", "worker_home": wh,
+                "hosts": ["h1", "h2", "h3"], "active_hosts": ["h1", "h2", "h3"],
+                "members": ["*"], "exclusive": True, "member_weights": {},
+            },
+        }
+        t0 = 1_700_000_000.0
+
+        def mk_hosts(*, h3_free=False):
+            return [
+                {
+                    "id": "h1", "label": "h1", "worker_up": True,
+                    "status": {
+                        "t": t0,
+                        "info": {"gpus": [{"i": 0, "uuid": "G1", "total": 46000.0, "used": 20000.0}]},
+                        "running": [{"name": "r1", "root": "/r", "queue": "busy1.txt", "gpus": ["G1"]}],
+                        "waiting": [{"name": "s0", "root": "/r", "queue": "steal.txt", "since": t0 - 1200, "why": "显存不够"}],
+                        "pool_heads": {"pool:p1|/r|new.txt": {"head": "n0", "n": 1}},
+                    },
+                },
+                {
+                    "id": "h2", "label": "h2", "worker_up": True,
+                    "status": {
+                        "t": t0,
+                        "info": {"gpus": [{"i": 0, "uuid": "G2", "total": 46000.0, "used": 0.0}]},
+                        "running": [], "waiting": [],
+                    },
+                },
+                {
+                    "id": "h3", "label": "h3", "worker_up": True,
+                    "status": {
+                        "t": t0,
+                        "info": {"gpus": [{"i": 0, "uuid": "G3", "total": 46000.0, "used": 0.0 if h3_free else 20000.0}]},
+                        "running": [] if h3_free else [{"name": "r3", "root": "/r", "queue": "busy3.txt", "gpus": ["G3"]}],
+                        "waiting": [],
+                    },
+                },
+            ]
+
+        regs_r1 = [
+            {"host": "pool:p1", "queues": [{"root": "/r", "jobs": "new.txt", "project": "pa", "pool": "p1"}]},
+            {"host": "h1", "queues": [{"root": "/r", "jobs": "steal.txt", "project": "pa", "pool": "p1"}]},
+        ]
+        fit_calls = []
+        moved = []
+
+        def fake_fit(pcfg, it, ev):
+            fit_calls.append((it["jobs"], list(ev)))
+            if it["jobs"] == "new.txt":
+                return {
+                    "head": "n0", "dur": 60, "need": {"ngpu": 1},
+                    "hosts": {
+                        "h1": {"ok": False, "nofit": False, "free_cards": 0, "load": {"running": 1, "queued": 1, "until": t0 + 3600}},
+                        "h2": {"ok": True, "nofit": False, "free_cards": 1, "free_vram": 46000.0, "load": {"running": 0, "queued": 0, "until": 0}},
+                        "h3": {"ok": False, "nofit": False, "free_cards": 0, "load": {"running": 1, "queued": 0, "until": t0 + 3600}},
+                    },
+                }
+            # steal.txt 探测：h2 已被 picked 排除，只剩 h3 且忙
+            return {
+                "head": "s0", "dur": 60, "need": {"ngpu": 1},
+                "hosts": {
+                    h: {"ok": False, "nofit": False, "free_cards": 0, "load": {"running": 1, "queued": 0, "until": t0 + 3600}}
+                    for h in ev
+                },
+            }
+
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick(mk_hosts(), regs_r1, {}, t0, pool_map=pm, fcfg={}, fit_fn=fake_fit, move_fn=lambda to, it, pid, rsn: moved.append((it["jobs"], to)))
+            self.assertEqual(moved, [("new.txt", "h2")])
+            pst = P.load_json(P.state_file(), {})
+            lk = P.key("/r", "steal.txt", "p1")
+            # 必须完整记录含 picked 主机 h2 的空卡数
+            self.assertEqual((pst.get("probe_at") or {}).get(lk, {}).get("idle"), {"h2": 1})
+
+            # 第 2 轮（+30s，冷却窗内，new.txt 尚未在 h2 开跑故 h2 仍空 1 卡）：不得误判 idle_improved 绕过 180s 冷却
+            fit_calls.clear()
+            regs_r2 = [
+                {"host": "h2", "queues": [{"root": "/r", "jobs": "new.txt", "project": "pa", "pool": "p1"}]},
+                {"host": "h1", "queues": [{"root": "/r", "jobs": "steal.txt", "project": "pa", "pool": "p1"}]},
+            ]
+            P.tick(mk_hosts(), regs_r2, {}, t0 + 30, pool_map=pm, fcfg={}, fit_fn=fake_fit, move_fn=lambda to, it, pid, rsn: moved.append((it["jobs"], to)))
+            self.assertEqual(fit_calls, [])
+
+            # 第 3 轮（+60s，h3 真正腾出 1 张空卡）：idle_improved=True 立即唤醒探测
+            P.tick(mk_hosts(h3_free=True), regs_r2, {}, t0 + 60, pool_map=pm, fcfg={}, fit_fn=fake_fit, move_fn=lambda to, it, pid, rsn: moved.append((it["jobs"], to)))
+            self.assertEqual(len(fit_calls), 1)
+            self.assertEqual(fit_calls[0][0], "steal.txt")
+
 
 if __name__ == "__main__":
     unittest.main()

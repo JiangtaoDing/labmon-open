@@ -1559,6 +1559,204 @@ class RebalanceBoundary545Test(unittest.TestCase):
                 self.assertIn("--project proj-up", wakes_ok[0]["msg"])
                 self.assertNotIn("srv-p2", wakes_ok[0]["msg"])
 
+    def test_pool_tick_same_round_suppresses_split_and_throttles_full_pool_chain(self):
+        """#569：pool.tick() 同轮真实搬移联动抑制同池跨机拆清单（保留 dirs 并记 pool_cool），
+        全池满载（free_gpus==0 且无吃不满主机）时在 REV_COOL_S 内阻止顺向链式拆碎，活跃同向不闪烁，出现空卡或吃不满立即解禁。"""
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from labmon import lease as LS
+        from labmon import pool as PO
+
+        pm = {
+            "p1": {
+                "id": "p1", "host_id": "pool:p1", "label": "P1", "worker_home": "/shared/home",
+                "hosts": ["h1", "h2", "h3", "h4"], "active_hosts": ["h1", "h2", "h3", "h4"],
+                "members": ["*"], "exclusive": True, "member_weights": {},
+            },
+        }
+        scope_hosts = [{"id": hid} for hid in ("h1", "h2", "h3", "h4")]
+
+        def mk_pool_host(hid, *, free_gpu=False, offers=(), running_q=None, room=None):
+            run = [] if free_gpu else [{"name": "r0", "project": "pa", "root": "/r", "queue": running_q or f"q_{hid}.txt", "gpus": [f"G-{hid}"]}]
+            offs = []
+            for o in offers:
+                o2 = dict(o)
+                if room is not None:
+                    o2["room"] = room
+                offs.append(o2)
+            return {
+                "id": hid, "label": hid, "worker_up": True, "pool_id": "p1", "pool_exclusive": True,
+                "status": {
+                    "t": NOW,
+                    "info": {"gpus": [{"i": 0, "uuid": f"G-{hid}", "total": 46000.0, "used": 0.0 if free_gpu else 20000.0}]},
+                    "running": run,
+                    "todo": [{"project": "pa", "root": "/r", "queue": running_q or f"q_{hid}.txt", "jobs": ["r0", "j1", "j2"]}],
+                    "offers": offs,
+                },
+            }
+
+        def split_offer(src_h, dst_end_h=2, src_end_h=10, *, job_name="j2", ngpu=1):
+            return {
+                "project": "pa", "lane": None, "free": NOW,
+                "ends": {f"{src_h}|/r|q_{src_h}.txt": NOW + src_end_h * H},
+                "end_pools": {f"{src_h}|/r|q_{src_h}.txt": "p1"},
+                "jobs": [{
+                    "host": src_h, "root": "/r", "queue": f"q_{src_h}.txt", "name": job_name,
+                    "there": NOW + src_end_h * H, "rest": NOW + 5 * H,
+                    "end": NOW + dst_end_h * H, "own": NOW + 2 * H,
+                    "src_pool": "p1", "src_busy": True, "ngpu": ngpu,
+                }],
+                "why": None,
+            }
+
+        # 1) 真实上游 pool.tick() 执行落机并经 moves_out 联动同轮 RB.suggest()
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            hosts_toml = d / "hosts.toml"
+            hosts_toml.write_text(
+                '[pools.p1]\nhosts = ["h1", "h2", "h3", "h4"]\nexclusive = true\n'
+                + "".join(f'[[hosts]]\nid = "{hid}"\nssh = "root@192.0.2.{10+i}"\nworker_home = "/shared/home"\n'
+                          for i, hid in enumerate(("h1", "h2", "h3", "h4")))
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state"), "LABMON_HOSTS": str(hosts_toml)}), \
+                 mock.patch.object(LS, "primary", return_value=True):
+                h_list = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2", offers=[split_offer("h1")]),
+                    mk_pool_host("h3"),
+                    mk_pool_host("h4"),
+                ]
+                # h1 上挂有 pool_heads，pool:p1 有待落机清单 new.txt
+                h_list[0]["status"]["pool_heads"] = {"pool:p1|/r|new.txt": {"head": "n0", "n": 2}}
+                regs = [{"host": "pool:p1", "queues": [{"root": "/r", "jobs": "new.txt", "project": "pa", "pool": "p1"}]}]
+                pool_moves = []
+                PO.tick(
+                    h_list, regs, {}, NOW, pool_map=pm, fcfg={}, moves_out=pool_moves,
+                    fit_fn=lambda pcfg, it, ev: {"head": "n0", "dur": 60, "need": {"ngpu": 1},
+                                                 "hosts": {h: {"ok": False, "nofit": False, "free_cards": 0, "load": {"running": 1, "queued": 1, "until": NOW + 3600}} for h in ev}},
+                    move_fn=lambda to, it, pid, rsn: None,
+                )
+                self.assertEqual(len(pool_moves), 1)
+                self.assertEqual((pool_moves[0]["project"], pool_moves[0]["pool"]), ("pa", "p1"))
+
+                # 同轮 RB.suggest()：因 pool.tick() 刚落机，抑制同池拆清单建议，但保留已有 dirs 并记 pool_cool
+                prev_with_dir = {"pa": {"dirs": [{"src": ["h4"], "dst": "h1", "t": NOW - 60}]}}
+                r1 = RB.suggest(h_list, prev_with_dir, NOW, scope_hosts=scope_hosts, pool_map=pm, pool_moves=pool_moves)
+                self.assertNotIn("key", r1.get("pa", {}))
+                self.assertEqual(r1["pa"]["dirs"][0]["dst"], "h1")
+                self.assertEqual(r1["pa"]["pool_cool"], {"p1": NOW})
+
+                # 2) 下一轮（+60s，冷却窗内且全池 free_gpus==0 无吃不满）：顺向链式 h1→h3、h2→h4 均被抑制
+                h_chain = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", offers=[split_offer("h1")]),
+                    mk_pool_host("h4", offers=[split_offer("h2")]),
+                ]
+                r2 = RB.suggest(h_chain, r1, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertNotIn("key", r2.get("pa", {}))
+                self.assertIn("p1", r2["pa"]["pool_cool"])
+
+                # 3) 一旦池内有主机出现空卡（free_gpu=True），立刻解禁不再阻挡
+                h_free = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", free_gpu=True, offers=[split_offer("h1")]),
+                    mk_pool_host("h4"),
+                ]
+                r3 = RB.suggest(h_free, r2, NOW + 120, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r3["pa"]["target"], "h3")
+
+                # 4) 或池内全无空卡但目标机吃不满（under）：同样解禁
+                h_under = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", offers=[split_offer("h1")], room={"busy": 40.0, "lanes": 2}),
+                    mk_pool_host("h4"),
+                ]
+                r4 = RB.suggest(h_under, r2, NOW + 120, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r4["pa"]["target"], "h3")
+
+                # 5) 活跃同向建议不闪烁：无 pool_moves 时首轮产出 h1→h2，次轮继续 h1→h2 保持稳定，但换目标顺向链式 h1→h3 被冷却拦截
+                h_first = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2", offers=[split_offer("h1")]),
+                    mk_pool_host("h3"),
+                    mk_pool_host("h4"),
+                ]
+                r_a = RB.suggest(h_first, None, NOW, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r_a["pa"]["target"], "h2")
+                self.assertEqual(r_a["pa"]["pool_cool"], {"p1": NOW})
+                r_b = RB.suggest(h_first, r_a, NOW + 30, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r_b["pa"]["target"], "h2")
+                h_switch = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", offers=[split_offer("h1")]),
+                    mk_pool_host("h4"),
+                ]
+                r_c = RB.suggest(h_switch, r_b, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertNotIn("key", r_c.get("pa", {}))
+
+                # 6) 拆走 j2 后同路径 h1→h2 换了第一行 j1：move_key 不同，不能绕过冷却（Codex P2）
+                h_next_row = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2", offers=[split_offer("h1", job_name="j1")]),
+                    mk_pool_host("h3"),
+                    mk_pool_host("h4"),
+                ]
+                r_d = RB.suggest(h_next_row, r_b, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertNotIn("key", r_d.get("pa", {}))
+
+                # 7) 全池 GPU 满载且在冷却窗内，但候选全部为纯 CPU（ngpu=0）：不受 GPU 满载冷却误拦（Codex P2）
+                h_cpu = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", offers=[split_offer("h1", job_name="j1", ngpu=0)]),
+                    mk_pool_host("h4"),
+                ]
+                r_cpu = RB.suggest(h_cpu, r1, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r_cpu["pa"]["target"], "h3")
+
+                # 8) 上一轮因吃不满产出 rebalance:<proj>:room:<host>，下一轮吃满度升至 95% 且全池无空卡：
+                #    整批剩余 4 小时、拆分提前 40 分钟（满足半价滞回 30 分钟门槛），同一条未执行建议按 move_key 身份仍应保留不闪烁（Codex P2）
+                def room_split_offer():
+                    return {
+                        "project": "pa", "lane": None, "free": NOW,
+                        "ends": {"h1|/r|q_h1.txt": NOW + 4 * H},
+                        "end_pools": {"h1|/r|q_h1.txt": "p1"},
+                        "jobs": [{
+                            "host": "h1", "root": "/r", "queue": "q_h1.txt", "name": "j2",
+                            "there": NOW + 4 * H, "rest": NOW + 4 * H - 40 * 60,
+                            "end": NOW + 4 * H - 40 * 60, "own": NOW + 2 * H,
+                            "src_pool": "p1", "src_busy": True, "ngpu": 1,
+                        }],
+                        "why": None,
+                    }
+
+                prev_cool = {"pa": {"pool_cool": {"p1": NOW - 60}}}
+                h_room1 = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", offers=[room_split_offer()], room={"busy": 70.0, "lanes": 2}),
+                    mk_pool_host("h4"),
+                ]
+                r_room1 = RB.suggest(h_room1, prev_cool, NOW, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r_room1["pa"]["key"], "rebalance:pa:room:h3")
+                self.assertEqual(r_room1["pa"]["target"], "h3")
+
+                h_room2 = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", offers=[room_split_offer()], room={"busy": 95.0, "lanes": 2}),
+                    mk_pool_host("h4"),
+                ]
+                r_room2 = RB.suggest(h_room2, r_room1, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r_room2["pa"]["target"], "h3")
+                self.assertEqual(r_room2["pa"]["key"], "rebalance:pa:h3:h1/q_h1.txt/j2")
+
 
 if __name__ == "__main__":
     unittest.main()

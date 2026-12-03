@@ -235,7 +235,7 @@ def _free_gpu_count(st: dict) -> int:
     gs = (st.get("info") or {}).get("gpus") or []
     if not gs:
         return 0
-    busy = ({u for j in st.get("running") or [] if not j.get("hold") for u in j.get("gpus") or []}
+    busy = ({u for j in st.get("running") or [] if not j.get("hold") and not is_hold(j.get("name")) for u in j.get("gpus") or []}
             | {u for j in st.get("external") or [] for u in j.get("gpus") or []}
             | {g.get("uuid") for g in st.get("gpu_procs") or [] if g.get("owner") != "keepalive"})
     return sum(1 for g in gs if g.get("uuid") not in busy)
@@ -525,9 +525,11 @@ def pool_shares(pcfg: dict, *, users_map: dict | None = None, links: dict | None
 # ---------- 每轮调度主循环 ----------
 def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
          lan_ok: bool = True, use_ssh: bool = True, move_fn=None, fit_fn=None,
-         pool_map: dict[str, dict] | None = None, fcfg: dict | None = None) -> dict | None:
+         pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
+         moves_out: list[dict] | None = None) -> dict | None:
     """共有型算力池每轮调度（overview.collect 调，仅持主租约 LS.primary() 时落机/搬移）：
-    返回写进全局快照 snap["pool"] 的字典 {pools: [...], lists: {...}}；未配置任何池返回 None。"""
+    返回写进全局快照 snap["pool"] 的字典 {pools: [...], lists: {...}}；未配置任何池返回 None。
+    可选 moves_out 传入列表时，记录本轮实际发生的落机/搬移/退回事件 {project, pool, src, dst, t} 供同轮 rebalance 联动（#569）。"""
     if pool_map is None:
         try:
             pool_map = CF.pools()
@@ -781,12 +783,20 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                     "reason": f"{xh} 放不下队首，重新选台" if orig_nofit else f"空闲窃取/排队搬移（原在 {xh}）",
                 })
 
+        def _record_move(item: dict, dst: str) -> None:
+            if moves_out is not None:
+                moves_out.append({
+                    "project": item["project"], "pool": pid,
+                    "src": item["src"], "dst": dst, "t": t,
+                })
+
         # 执行退回待放（elsewhere 暂避）
         if can_act:
             for item, rsn in retreats:
                 try:
                     do_move(phid, item, pid, rsn)
                     moved_at[item["lk"]] = {"t": round(t), "host": phid}
+                    _record_move(item, phid)
                 except CF.ConfigError:
                     pass
 
@@ -821,6 +831,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                         do_move(phid, it, pid, f"{it['reason']}，池内暂无其他健康主机，暂退回待放")
                         moved_at[it["lk"]] = {"t": round(t), "host": phid}
                         wait_since.setdefault(it["lk"], t)
+                        _record_move(it, phid)
                     except CF.ConfigError:
                         pass
                 elif it["orig_nofit"] and it["src"] != phid and it["src"] in healthy and not (picked & (set(healthy) - {it["src"]})):
@@ -832,6 +843,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                             do_move(phid, it, pid, f"{it['reason']}，全池暂无放得下的主机，退回待放")
                             moved_at[it["lk"]] = {"t": round(t), "host": phid}
                             wait_since.setdefault(it["lk"], t)
+                            _record_move(it, phid)
                         except CF.ConfigError:
                             pass
                 elif it["pending"] and it["lk"] in out_lists:
@@ -849,7 +861,8 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
             res = do_fit(pcfg, it, eval_hosts)
             if not res or res.get("head") is None:
                 if is_steal and not res:
-                    probe_at[it["lk"]] = {"t": round(t), "idle": {h: idle_by_host[h] for h in avail if idle_by_host.get(h, 0) > 0}}
+                    # 记录全池健康主机 idle_by_host（含本轮 picked 排除主机），防止下轮前一条未开跑时误判 idle_improved 绕过冷却（#569）
+                    probe_at[it["lk"]] = {"t": round(t), "idle": {h: idle_by_host[h] for h in healthy if idle_by_host.get(h, 0) > 0}}
                 if it["pending"] and it["lk"] in out_lists:
                     if res and res.get("head") is None:
                         out_lists[it["lk"]]["done"] = True
@@ -873,7 +886,8 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
             else:
                 # 档 2：全池忙
                 if not it["pending"] and not it["back"] and not it["orig_nofit"]:
-                    probe_at[it["lk"]] = {"t": round(t), "idle": {h: idle_by_host[h] for h in avail if idle_by_host.get(h, 0) > 0}}
+                    # 记录全池健康主机 idle_by_host（含本轮 picked 排除主机），与下轮 other_healthy 校验口径一致（#569）
+                    probe_at[it["lk"]] = {"t": round(t), "idle": {h: idle_by_host[h] for h in healthy if idle_by_host.get(h, 0) > 0}}
                     continue                                  # 已在健康机排队且非 nofit：不搬防抖动，并记短冷却免每轮空跑 SSH fit（#554）
                 fit_hosts = {h: v for h, v in cand_evals.items() if not v.get("nofit")}
                 if fit_hosts:
@@ -903,6 +917,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                     continue
                 picked.add(target)
                 moved_at[it["lk"]] = {"t": round(t), "host": target}
+                _record_move(it, target)
                 probe_at.pop(it["lk"], None)
                 use[it["project"]] = use.get(it["project"], 0.0) + _est_card_hours(res)
                 if it["pending"]:
@@ -934,6 +949,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                         do_move(phid, it, pid, msg_back)
                         moved_at[it["lk"]] = {"t": round(t), "host": phid}
                         wait_since.setdefault(it["lk"], t)
+                        _record_move(it, phid)
                     except CF.ConfigError:
                         pass
 

@@ -469,7 +469,9 @@ class OffersMixin:
                 n0 = next((n for n, x in enumerate(q["jobs"]) if x["name"] == before), len(q["jobs"]))
                 qs[i] = dict(q, jobs=q["jobs"][:n0] + jobs + q["jobs"][n0:])
         if not tgt:
-            qs.append({"key": key, "kind": "queue", "project": p, "allowed": None if local is False else local, "since": cx["now"], "jobs": jobs})
+            # 跨机新建独立车道（含同池拆分）在推演中受 card_cap 满载并发容量约束，杜绝在满载卡上凭空叠出并发槽位（#569）
+            qs.append({"key": key, "kind": "queue", "project": p, "allowed": None if local is False else local, "since": cx["now"], "jobs": jobs,
+                       **({"cap_new": True} if local is False else {})})
         out, stuck = _FC.simulate(cx["now"], cx["base"], qs, cx["focus"], self.cutoff(), pol=cx["pol"], use=cx["use"], ends=self.ends, dead=self.dead, gangs=self.gsim,
                                   card_cap=cx.get("card_cap"), owner_extra=cx.get("owner_extra"))
         moved = sorted((e for e in out if e["lane"] == key and n0 <= e["_i"] < n0 + len(jobs)), key=lambda e: e["_i"])   # 按在车道里的位置（并行车道可能不按顺序开跑，#147）
