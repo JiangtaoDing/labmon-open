@@ -281,6 +281,24 @@ members = ["bob"]
         self.assertEqual(CF.resolve_pool("pool")["id"], "pool")
         self.assertEqual(CF.resolve_pool("pool")["host_id"], "pool")
 
+    def test_shared_switch_closed_until_open(self):
+        # #581：[pools.<id>] shared 是池级共享队列开关；分步上线期间生产入口关闭，写 true 报“尚未开放”，缺省与 false 照常
+        base = '[pools.a100]\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
+        self.write_shared(base)
+        self.assertFalse(CF.pools()["a100"]["shared"])
+        self.write_shared(base + "shared = false\n")
+        self.assertFalse(CF.pools()["a100"]["shared"])
+        self.write_shared(base + "shared = 1\n")
+        with self.assertRaises(CF.ConfigError) as e:
+            CF.pools()
+        self.assertIn("true 或 false", str(e.exception))
+        self.write_shared(base + "shared = true\n")
+        with self.assertRaises(CF.ConfigError) as e:
+            CF.pools()
+        self.assertIn("尚未开放", str(e.exception))
+        with mock.patch.object(CF, "SHARED_QUEUE_OPEN", True):
+            self.assertTrue(CF.pools()["a100"]["shared"])
+
     def test_validation_rejects_bad_configs(self):
         cases = [
             # 非法池 id
@@ -565,6 +583,30 @@ members = ["alice", "bob"]
         self.assertEqual([(m[0], m[1]) for m in moves], [("h1", "pb"), ("h2", "pa"), ("h3", "pa")])
         self.assertEqual(res["pools"][0]["pending"], 0)
         self.assertEqual(res["pools"][0]["placed"], 3)
+
+    def test_shared_list_not_placed_by_tick(self):
+        # #581 协议边界：共享队列的登记（overview 标 shared）由池内各台逐行认领，pool.tick 不整条落机、不窃取、不撤离
+        k = "pool:a100|/data/lab/pa|jobs/s.txt"
+        heads = {k: {"pool": "pool:a100", "pool_id": "a100", "head": "s1", "n": 3}}
+        hosts = [make_host_entry(h, gpus=2, busy_gpus=0, pool_heads=heads, t=self.t) for h in ("h1", "h2", "h3")]
+        regs = [{"host": "pool:a100", "state": "pool", "queues": [
+            {"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "a100"}]}]
+        moves, fits = [], []
+
+        def fake_fit(pcfg, it, cands):
+            fits.append(it["jobs"])
+            return {"head": it["head"], "need": {"ngpu": 1, "est_min": 60}, "hosts": {
+                h: {"ok": True, "nofit": False, "free_cards": 2, "free_vram": 80000, "same_proj": False, "load": {"run": 0, "wait": 0, "until": 0}}
+                for h in cands}}
+
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick(hosts, regs, self.sw, self.t, move_fn=lambda to, it, pid, rsn: moves.append((to, it["jobs"])), fit_fn=fake_fit)
+        self.assertEqual((moves, fits), ([], []))
+        # 对照：同一条不带 shared（整条交给池）照常落机
+        regs[0]["queues"][0].pop("shared")
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick(hosts, regs, self.sw, self.t + 1, move_fn=lambda to, it, pid, rsn: moves.append((to, it["jobs"])), fit_fn=fake_fit)
+        self.assertEqual([m[1] for m in moves], ["jobs/s.txt"])
 
     def test_work_stealing_and_cooldown(self):
         # h2 上 pa 的池清单正在排队（无在跑任务），此时 h1 空闲 → 立刻空闲窃取搬到 h1
@@ -968,6 +1010,65 @@ members = ["alice"]
             snap2 = OV.collect(use_ssh=True)
             self.assertIsNotNone(snap2)
             self.assertEqual([c for c in calls if c[1]], [("h2", True)])
+
+    def test_collect_reads_shared_regs_and_tick_leaves_them(self):
+        """#581：看板代读把 hosts/<池>/shared 的登记归到池伪主机下并标 shared（_reg_cmd → _parse_regs → _regs），同轮 pool.tick 不搬它。
+        走真实上游：overview.collect 的代读与解析，不手写登记视图。"""
+        from labmon import overview as OV
+        (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
+[pools.a100]
+label = "双机池"
+hosts = ["h1", "h2"]
+members = ["alice"]
+"""))
+        import time
+        now = time.time()
+        sh = {"wait_cap_min": 180, "half_life_h": 24, "use": {}, "weight": {}}
+        heads = {"pool:a100|/data/lab/pa|jobs/s.txt": {"pool": "pool:a100", "pool_id": "a100", "head": "s1", "n": 3}}   # 就算哪台报了队首也不整条搬
+        st = {h: make_host_entry(h, gpus=2, busy_gpus=0, share=sh, pool_heads=heads, t=now)["status"] for h in ("h1", "h2", "h3", "solo")}
+        reg_part = (f"{OV.REG} pool:a100\n"
+                    f"{OV.REG} pool:a100/shared s.json {int(now)}\n" + json.dumps({"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa"}) + "\n"
+                    f"{OV.REG} h9/other x.json {int(now)}\n" + json.dumps({"root": "/data/lab/px", "jobs": "jobs/x.txt", "project": "px"}) + "\n")
+        moves = []
+
+        def fake_fetch(h):
+            raw = ("\n" + OV.SEP + "\n").join([json.dumps(st[h["id"]]), "", "", str(int(now)), "", "", "",
+                                                  reg_part if h.get("regs") is not None else "", ""])
+            return (raw, None)
+
+        ok_fit = {"head": "s1", "need": {"ngpu": 1, "est_min": 60}, "hosts": {
+            h: {"ok": True, "nofit": False, "free_cards": 2, "free_vram": 80000, "same_proj": False, "load": {"run": 0, "wait": 0, "until": 0}}
+            for h in ("h1", "h2")}}
+        with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
+                mock.patch.object(P, "_default_fit", return_value=ok_fit), \
+                mock.patch.object(P, "_default_move", side_effect=lambda *a: moves.append(a)), \
+                mock.patch.object(LS, "decide", return_value="primary"), \
+                mock.patch.object(LS, "primary", return_value=True), \
+                mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
+            snap = OV.collect(use_ssh=True)
+        self.assertIsNotNone(snap)
+        pool_reg = next(r for r in snap["regs"] if r["host"] == "pool:a100")
+        self.assertEqual([(q["jobs"], q.get("shared")) for q in pool_reg["queues"]], [("jobs/s.txt", "a100")])
+        self.assertNotIn("h9/other", {r["host"] for r in snap["regs"]})       # 别的子目录不当主机
+        self.assertEqual(moves, [])
+
+    def test_reg_cmd_reads_shared_dir_in_shell(self):
+        """#581：代读登记的那段 shell 真跑一遍：只有 shared/ 的池伪主机目录也读回，归到池下带 shared；有状态的在用主机照旧跳过。"""
+        import subprocess
+        from labmon import overview as OV
+        home = self.d / "wh"
+        for sub, name, reg in (("pool:a100/shared", "s.json", {"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa"}),
+                               ("pool:a100/queues", "w.json", {"root": "/data/lab/pa", "jobs": "jobs/w.txt", "project": "pa"}),
+                               ("h1/queues", "a.json", {"root": "/data/lab/pb", "jobs": "jobs/a.txt", "project": "pb"}),
+                               ("h9/shared", "x.json", {"root": "/data/lab/px", "jobs": "jobs/x.txt", "project": "px"})):
+            (home / "hosts" / sub).mkdir(parents=True, exist_ok=True)
+            (home / "hosts" / sub / name).write_text(json.dumps(reg))
+        (home / "hosts" / "h1" / "status.json").write_text("{}")
+        cmd = OV._reg_cmd({"id": "h1", "worker_home": str(home), "regs": ["h1"]})
+        out = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=True).stdout
+        regs = OV._parse_regs(out)
+        self.assertEqual(sorted(regs), ["pool:a100"])                  # h1 在用、有状态：跳过；h9 不是池，只有 shared 子目录的不认
+        self.assertEqual(sorted((q["jobs"], q.get("shared")) for q in regs["pool:a100"]), [("jobs/s.txt", "a100"), ("jobs/w.txt", None)])
 
     def test_steal_probe_limit_cooldown_vram_shortcut_and_idle_bypass(self):
         """#554：全池忙时已落机普通窃取候选按显存余量短路、单轮上限与探测冷却防 SSH fit 风暴；

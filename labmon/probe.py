@@ -277,7 +277,7 @@ def queue_gpu_queue(q):
 
     - 清单 `<root>/<jobs>`：每行 `名称|命令`，# 开头为注释；行内 `est_min=N` 为估时（分钟）；
     - 清单旁同名 .env 里的 QUEUE_STATE / QUEUE_LOGS 给出状态目录与日志目录（相对 root）；
-    - 状态目录：lock（队列进程 PID）、current（一行一个在跑的任务，`名称 子进程PID 开始日期 开始时刻 [放行的主机]`：放行的主机不是这台（q 的 me）时不查 PID、按在跑算；并行清单有几行，#147）、<名称>.done / .failed、queue.log；
+    - 状态目录：lock（队列进程 PID）、current（一行一个在跑的任务，`名称 子进程PID 开始日期 开始时刻 [放行的主机 [a<attempt>]]`：放行的主机不是这台（q 的 me）时不查 PID、按在跑算；并行清单有几行，#147；attempt 只有共享队列写，#581）、<名称>.done / .failed / .verify、queue.log；
       paused（可选，内容为原因）：有意停掉队列时由人建，labmon 据此显示“已暂停”、不报队列进程不在；
       lock 只在 worker 跑这条队列的任务时才有：空着等资源的队列由 worker_view 认出（q 里带 worker），也不报；
     - 日志目录：<名称>.log，进度行形如 `PROGRESS i/N`。
@@ -325,7 +325,8 @@ def queue_gpu_queue(q):
         [q["lock_match"]] if q.get("lock_match") else ["gpu_queue", "labmon_worker"]))
     pf = os.path.join(state, "paused")
     out["paused"] = (read(pf, "") or "有意暂停")[:200] if os.path.exists(pf) else None
-    for f in glob.glob(os.path.join(state, "*.done")) + glob.glob(os.path.join(state, "*.failed")):
+    # .verify：算力池共享队列里退出结果未知、等项目方重试的行（#581，worker.pure.VERIFY_EXT；探针不 import 本包，另写一份）
+    for f in glob.glob(os.path.join(state, "*.done")) + glob.glob(os.path.join(state, "*.failed")) + glob.glob(os.path.join(state, "*.verify")):
         out["marks"][os.path.basename(f)] = mtime(f)
     # 最近一次活动（队列日志、锁、当前任务、完成标记的最晚修改时间）；从没启动过为 None
     ts = [mtime(os.path.join(state, f)) for f in ("queue.log", "lock", "current")
@@ -353,6 +354,9 @@ def queue_gpu_queue(q):
         c["stopped"] = _tree_stopped(c["pid"]) if c["alive"] and not away else None
         if who:
             c["host"] = who                      # 在哪台跑：清单搬走后原主机接着跑完手上那一格，项目页画到那台（#100）
+        am = re.match(r"^a(\d{1,9})$", p[5]) if len(p) > 5 else None
+        if am:
+            c["attempt"] = int(am.group(1))      # 共享队列认领的第几次（#581，worker.pure.parse_attempt 同一写法）
         lf = os.path.join(logs, p[0] + ".log")
         raw_tail = _tail(lf)
         lines, has_start = _attempt_lines(raw_tail)

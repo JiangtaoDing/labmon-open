@@ -1883,7 +1883,7 @@ class AdmissionUnitTest(UnitBase):
             t0 = time.time() - 600
             Path(q["state"], "lock").write_text(str(lock.pid))
             Path(q["state"], "current").write_text("x1 %d %s" % (lock.pid, self.m.now_str(t0)))
-            self.assertEqual(self.m.read_current(q["state"]), [("x1", lock.pid, float(int(t0)), None)])
+            self.assertEqual(self.m.read_current(q["state"]), [("x1", lock.pid, float(int(t0)), None, None)])
             os.environ["LABMON_GPUS"] = ""
             try:
                 self.w.sample([q])
@@ -1899,7 +1899,7 @@ class AdmissionUnitTest(UnitBase):
             lock.kill()
             lock.wait()
         Path(q["state"], "current").write_text("x1 abc")                   # PID 写坏、没写时刻：PID 算 0，时刻算现在
-        name, pid, t0, _ = self.m.read_current(q["state"])[0]
+        name, pid, t0, _, _ = self.m.read_current(q["state"])[0]
         self.assertEqual((name, pid), ("x1", 0))
         self.assertAlmostEqual(t0, time.time(), delta=2)
 

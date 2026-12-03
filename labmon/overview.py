@@ -50,7 +50,7 @@ from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, iter_rows, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import cycle_wake_key, is_hold, list_path, person_use
+from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, person_use, shared_host_of
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -138,10 +138,15 @@ def _reg_cmd(h: dict) -> str:
                 f"if [ -n \"$hd\" ]; then echo \"{REG} \"{hid}; "
                 f"for f in \"$hd\"/queues/*.json; do [ -f \"$f\" ] || continue; "
                 f"echo \"{REG} \"{hid}\" ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; fi; fi; ")
-    return (f"for hd in {home}/hosts/*/; do hd=${{hd%/}}; [ -d \"$hd/queues\" ] || continue; id=${{hd##*/}}; "
+    # 算力池共享模式的登记（hosts/<池伪主机 id>/shared，#581）一并读回：只认池伪主机（pool、pool:*）下的，标成 `<池伪主机 id>/shared`，
+    # _parse_regs 归到那个池下并带 shared
+    return (f"for hd in {home}/hosts/*/; do hd=${{hd%/}}; id=${{hd##*/}}; sh=; "
+            f"case $id in {POOL}|{POOL}:*) [ -d \"$hd/{SHARED_SUB}\" ] && sh=1;; esac; [ -d \"$hd/queues\" ] || [ -n \"$sh\" ] || continue; "
             f"case {act} in *\" $id \"*) [ -f \"$hd/status.json\" ] && continue;; esac; echo \"{REG} $id\"; "
             f"for f in \"$hd\"/queues/*.json; do [ -f \"$f\" ] || continue; "
-            f"echo \"{REG} $id ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; done; ")
+            f"echo \"{REG} $id ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; "
+            f"[ -n \"$sh\" ] || continue; for f in \"$hd\"/{SHARED_SUB}/*.json; do [ -f \"$f\" ] || continue; "
+            f"echo \"{REG} $id/{SHARED_SUB} ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; done; ")
 
 
 REG_KEYS = ("root", "jobs", "project", "stop", "gpus")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）；池放的另带 pool（_pool_mark，#79）
@@ -163,6 +168,11 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
         head, _, body = chunk.partition("\n")
         hid, _, f = head.strip().partition(" ")
         f, _, mt = f.partition(" ")
+        sh = shared_host_of(hid)                  # 共享队列登记（#581）：归到池伪主机下，每条带 shared: <池 id>
+        if sh:
+            hid = sh
+        elif "/" in hid:
+            continue
         regs = out.setdefault(hid, [])
         if not f:
             continue
@@ -175,7 +185,8 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
         if strict and not (isinstance(reg, dict) and isinstance(reg.get("project"), str)):
             raise ValueError("登记归属未核实")
         if isinstance(reg, dict):
-            regs.append({**{k: reg.get(k) for k in REG_KEYS}, **_pool_mark(reg), "added": reg.get("added"), "added_t": int(mt) if mt.isdigit() else None,
+            regs.append({**{k: reg.get(k) for k in REG_KEYS}, **_pool_mark(reg), **({"shared": pool_id_of(sh)} if sh else {}),
+                         "added": reg.get("added"), "added_t": int(mt) if mt.isdigit() else None,
                          "key": f[:-5] if f.endswith(".json") else f})
     return out
 

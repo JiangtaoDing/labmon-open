@@ -16,6 +16,10 @@ IDLE_REG_S = 2 * 86400         # 跑空的登记满这么久自动休眠（只�
 POOL = "pool"                  # 算力池的保留主机 id：默认池待放清单登记在 hosts/pool/queues/
 POOL_PREFIX = "pool:"          # 命名共有池的伪主机 id 前缀：pool:<id> 对应 hosts/pool:<id>/queues/
 POOL_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+SHARED_SUB = "shared"          # 共享队列（#581）：池开了共享模式后清单登记在 hosts/<池伪主机 id>/shared/，池内各台逐行认领；
+                               # 旧代码只扫 hosts/*/queues/，看不到这个目录（协议边界：旧 worker 与旧 pool.tick 不会把它当普通队列放行或整条搬）
+VERIFY_EXT = ".verify"         # 共享行待核验标记（#581）：接管时进程已不在、没有本次退出码，不自动重跑，等项目方 labmon queue retry
+_ATTEMPT_RE = re.compile(r"^a(\d{1,9})$")
 
 
 def pool_host_id(pid):
@@ -40,6 +44,28 @@ def pool_id_of(hid):
     if not is_pool_id(hid):
         return None
     return POOL if hid == POOL else hid[len(POOL_PREFIX):]
+
+
+def shared_key(phid):
+    """池伪主机 id → 它的共享登记目录（hosts/<phid>/shared）在各主机登记目录表（worker reg_dirs、看板 regs）里的键："pool:a100/shared"（唯一实现，#581）。"""
+    if not is_pool_id(phid):
+        raise ValueError("不是算力池伪主机 id：%r" % (phid,))
+    return "%s/%s" % (phid, SHARED_SUB)
+
+
+def shared_host_of(key):
+    """登记目录表的键是共享登记目录（shared_key 的写法）时返回池伪主机 id，否则 None（#581）。"""
+    if not isinstance(key, str) or not key.endswith("/" + SHARED_SUB):
+        return None
+    base = key[:-len(SHARED_SUB) - 1]
+    return base if is_pool_id(base) else None
+
+
+def parse_attempt(tok):
+    """状态目录 current 一行的第 6 段 a<N> → 共享认领是这一行的第几次（attempt）；没写（普通清单、旧版写的）或写坏了为 None（#581）。"""
+    m = _ATTEMPT_RE.match(tok or "")
+    return int(m.group(1)) if m else None
+
 
 # 占位任务（清单里插的“等条件再放行”的 hold / pause）：按词认，不占卡、不独占、不进估时比值与等待统计
 HOLD_RE = re.compile(r"(?i)(?:^|[_.\-\d])(?:hold|pause)(?:$|[_.\-\d])")

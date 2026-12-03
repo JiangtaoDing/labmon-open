@@ -636,6 +636,8 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
             root, jobs, proj = q.get("root"), q.get("jobs"), q.get("project")
             if not (root and jobs and proj):
                 continue
+            if q.get("shared"):                   # 共享队列（#581）：池内各台逐行认领，不整条落机、不窃取、不撤离
+                continue
             rk = key(root, jobs)
             lk = key(root, jobs, pid)
             seen_waiting_keys.add(lk)

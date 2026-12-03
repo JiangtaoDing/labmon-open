@@ -113,8 +113,14 @@ def reg_added(reg):
 
 
 def reg_dirs():
-    """各主机的登记目录 {主机: Paths.queues}（共享盘上同一个 HOME，含已归还的、主机清单里已没有的）：worker add 搬登记、查共用状态目录用（#95）。"""
-    return {os.path.basename(os.path.dirname(d)): d for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", "queues")))}
+    """各主机的登记目录 {主机: Paths.queues}（共享盘上同一个 HOME，含已归还的、主机清单里已没有的）：worker add 搬登记、查共用状态目录用（#95）。
+    算力池共享模式的登记目录（hosts/<池伪主机 id>/shared，#581）也算一处，键是 shared_key（"pool:a100/shared"）：同一条清单只登记在一处、状态目录唯一，与各主机目录同一口径。"""
+    out = {os.path.basename(os.path.dirname(d)): d for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", "queues")))}
+    for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", _P.SHARED_SUB))):
+        phid = os.path.basename(os.path.dirname(d))
+        if _P.is_pool_id(phid) and os.path.isdir(d):
+            out[_P.shared_key(phid)] = d
+    return out
 
 
 def queue_state_conflict(queue, host, directories):
@@ -147,7 +153,8 @@ def queue_state_conflict(queue, host, directories):
                 except OSError:
                     same = False
             if not same:
-                where = "" if h == host else (("算力池 %s 上登记的" if _P.is_pool_id(h) else "主机 %s 上登记的") % h)
+                sh = _P.shared_host_of(h)
+                where = "" if h == host else ("算力池 %s 的共享队列里登记的" % sh) if sh else (("算力池 %s 上登记的" if _P.is_pool_id(h) else "主机 %s 上登记的") % h)
                 return "状态目录 %s 已被%s %s/%s 用着：请修改清单旁 .env 中的 QUEUE_STATE" % (
                     st_norm, where, other["root"], other["jobs"])
     return None
@@ -282,7 +289,7 @@ def job_of(name, cmd):
 
 
 def next_jobs(q, busy=(), rows=None):
-    """清单的窗口（#147）：按清单顺序取没有 .done / .failed、也不在跑（busy：这条清单此刻在跑的任务名）的前 par − 在跑数 行，[任务（job_of）]。
+    """清单的窗口（#147）：按清单顺序取没有 .done / .failed / .verify、也不在跑（busy：这条清单此刻在跑的任务名）的前 par − 在跑数 行，[任务（job_of）]。
     同名的只认第一条（first_rows 同一口径：同名的后一条不会和它同时跑）。par=1 时就是以前的队首（不在跑时一行，在跑时没有）。
     窗口里等依赖的行照样占一格（同以前队首等依赖就挡住整条清单）。rows 是已经读好的 list_jobs(q)（q["par"] 已记下），不给就现读。"""
     try:
@@ -294,7 +301,8 @@ def next_jobs(q, busy=(), rows=None):
     for name, cmd in rows:
         if len(out) >= n:
             break
-        if name in seen or name + ".done" in ms or name + ".failed" in ms:
+        # 待核验（.verify，#581）：共享行接管时退出结果未知，不进窗口、等 queue retry；清单切回整条调度后同样不跑
+        if name in seen or name + ".done" in ms or name + ".failed" in ms or name + _P.VERIFY_EXT in ms:
             seen.add(name)
             continue
         seen.add(name)
@@ -318,9 +326,10 @@ def queue_req(q, job):
 
 
 def read_current(state):
-    """状态目录的 current：一行一个在跑的任务（`名称 PID 开始日期 开始时刻 [放行的主机]`；并行清单有几行，#147；看板探针 probe.py 另读，放行的主机它也认，#95），
-    返回 [(名称, PID, 开始的 epoch 秒, 放行的主机)]，没有为 []。旧读法（整个文件 split）读到的正是第一行。
+    """状态目录的 current：一行一个在跑的任务（`名称 PID 开始日期 开始时刻 [放行的主机 [a<attempt>]]`；并行清单有几行，#147；看板探针 probe.py 另读，放行的主机它也认，#95），
+    返回 [(名称, PID, 开始的 epoch 秒, 放行的主机, attempt)]，没有为 []。旧读法（整个文件 split）读到的正是第一行。
     放行的主机 11-10 起 worker 写（#88），旧 gpu_queue.sh 与之前的 worker 不写，为 None。PID 写坏了为 0；没写时刻的（很旧的文件）算现在。
+    attempt 只有算力池共享队列的认领行写（第 6 段 a<N>，#581），别的为 None；按位置取的（c[:4]、c[3]）不受影响。
     接管（adopt）、别的主机在不在管它（run_elsewhere）与旁观旧 gpu_queue.sh 的任务（ext_jobs）共用。"""
     out = []
     for line in (_C.read(os.path.join(state, "current")) or "").splitlines():
@@ -331,7 +340,8 @@ def read_current(state):
             t0 = _C.time.mktime(_C.time.strptime(" ".join(p[2:4]), "%Y-%m-%d %H:%M:%S"))
         except ValueError:
             t0 = _C.time.time()
-        out.append((p[0], int(p[1]) if len(p) > 1 and p[1].isdigit() else 0, t0, p[4] if len(p) > 4 else None))
+        out.append((p[0], int(p[1]) if len(p) > 1 and p[1].isdigit() else 0, t0, p[4] if len(p) > 4 else None,
+                    _P.parse_attempt(p[5]) if len(p) > 5 else None))
     return out
 
 
@@ -356,7 +366,7 @@ def run_elsewhere(host, q, cur, gone):
     - current 写明了放行的主机（11-10 起）：是别的主机、看板又没说它已归还（gone，容器没了）的，一概不动：不接管、不收尾、不放行这条清单，
       等那台的 worker 自己收尾（跑完删掉 current）。那台 worker 不在、状态多久没更新都一样：判断不了就不动，由等待原因与事件告诉人；
     - 旧格式（没写主机）：别的主机（不在 gone）状态里的 running 列着这条清单的这个任务就不动，没列着的照旧当本机留下的。"""
-    name, _, _, who = cur
+    name, _, _, who = cur[:4]
     if who:
         return who if who != host and who not in gone else None
     for f in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", "status.json"))):

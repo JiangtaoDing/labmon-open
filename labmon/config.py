@@ -1247,7 +1247,10 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights")
+POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "shared")
+# 算力池共享队列模式（[pools.<id>] shared，#581）分 PR 实施：协议与 worker 认领都就绪、看板对账与页面上线前生产入口关闭，
+# 写 shared = true 报“尚未开放”（测试里打开它验各层）；PR 3 开放后连同这个开关一起删掉。
+SHARED_QUEUE_OPEN = False
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove"})
 _UNSET = object()
 
@@ -1456,7 +1459,7 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
 
 def pools(data: dict | None = None) -> dict[str, dict]:
     """共有型算力池配置解析与强校验唯一实现（hosts.toml 的 [pools.<id>]，#212，热读取免重启）。
-    返回 {pid: {id, host_id, label, hosts, active_hosts, members, exclusive, worker_home}}（保序）。
+    返回 {pid: {id, host_id, label, hosts, active_hosts, members, exclusive, shared, worker_home}}（保序）；shared 是共享队列模式（#581，生产入口未开放前只认 false）。
     强校验：
     - 池 id 匹配 POOL_ID_RE，且不得与任何 [[hosts]] 或 [[fleet.servers]] 的 id 重名；
     - hosts 必选非空，每台须在 [[hosts]] 声明、满足 share_host（非看板本机与回环 SSH）、非独立主机、非借用主机；
@@ -1553,6 +1556,11 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         excl = sec.get("exclusive", True)
         if not isinstance(excl, bool):
             raise ConfigError(f"{hf} 的 [pools.{pid}] exclusive 要写 true 或 false")
+        shared = sec.get("shared", False)
+        if not isinstance(shared, bool):
+            raise ConfigError(f"{hf} 的 [pools.{pid}] shared 要写 true 或 false")
+        if shared and not SHARED_QUEUE_OPEN:
+            raise ConfigError(f"{hf} 的 [pools.{pid}] shared：算力池共享队列模式尚未开放（#581 分步上线中），请先删掉这一行")
         lbl = sec.get("label")
         if lbl is not None and (not isinstance(lbl, str) or not lbl.strip()):
             raise ConfigError(f"{hf} 的 [pools.{pid}] label 要写非空字符串")
@@ -1568,6 +1576,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             "members": members,
             "member_weights": mw,
             "exclusive": excl,
+            "shared": shared,
             "worker_home": wh,
             "user_root_prefix": urp,
         }

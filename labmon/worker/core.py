@@ -1038,7 +1038,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """接管上一个 worker 留下的一个任务（current 的一行 cur，read_current；并行清单逐行调，#147；别的主机放行的不接管，requests 先过 run_elsewhere）：
         还在跑的继续盯；跑完了的按 .rc 记账；进程没了又没有 .rc 的（服务器重启）重跑。
         state_gone 为真或状态目录已不存在时，不写 lock、不重建已删状态目录，收尾时安全跳过状态目录写盘（#310）。"""
-        name, pid, t0, who = cur
+        name, pid, t0, who = cur[:4]
         local = not who or who == self.host       # 别的主机放的（那台已归还，run_elsewhere 才放过来）：PID 是另一个容器的，这里同号的进程不是它
         old = self.prev.get((q["root"], q["jobs"], name, pid), {})
         cmd = _Q.job_cmd(q, name) or old.get("cmd") or ""

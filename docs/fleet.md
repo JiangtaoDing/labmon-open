@@ -620,6 +620,7 @@ exclusive = true                     # 缺省 true：禁止直投单台，须经
 - 池 id 仅允许小写字母、数字、`-`、`_`，不得与任何 `[[hosts]]` 或 `[[fleet.servers]]` 重名；`[[hosts]]` 与 `[[fleet.servers]]` 同样禁止以 `pool` 或 `pool:*` 命名。
 - 池内主机必须是已在 `[[hosts]]` 声明的常驻远端主机（非本机/回环、非 `standalone` 独立主机、非借用机），且同一池内全部主机必须共用同一个 `worker_home`（同一块共享盘）。
 - **单机单池互斥**：一台主机至多属于一个共有池。
+- **共享队列开关（`shared`，#581）**：池级开关，开了以后池里的清单由池内各台逐行认领，不再整条落到一台。分步上线中，目前只认 `false`（缺省），写 `true` 报“尚未开放”。登记目录 `hosts/<池伪主机 id>/shared/` 与 `queues/` 分开，旧版 worker 与看板只扫 `queues/`，看不到它。
 - **成员权重（`member_weights`，#455）**：可选映射 `{ 账号名 = 正数权重 }`，权重范围 `0 < w <= 1000`（省略或等于 `1` 表示均分；通过 GUI / `save_pool` 保存时自动移除非池成员与等于 `1` 的默认项，删除账号时同步清理）。看板按主机所属池将其转为 `share_key` 短哈希 `person_weight` 随 `sched.json` 下发给池内主机（池外主机维持按人均分），`pool.tick` 与池内 worker 的真放行/推演共用 `worker.sched.fair_key` 的 `person_use / person_weight` 公式。
 - **池入口解析（`config.resolve_pool`）**：`[pools.pool]` 的入口是 `pool`，命名池 `[pools.<id>]` 的入口是 `pool:<id>`；当全配置只有一个池时，`pool` 自动指向该池；多池且未配 `[pools.pool]` 时，使用 `pool` 会报错列出各 `pool:<id>`。
 

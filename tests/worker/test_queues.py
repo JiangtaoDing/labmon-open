@@ -507,6 +507,100 @@ class PoolListTest(UnitBase):
         self.assertNotIn('"head": null', out.getvalue())
 
 
+class SharedBoundaryTest(UnitBase):
+    """算力池共享队列的逻辑身份与协议边界（#581 PR1）：登记在 hosts/<池伪主机 id>/shared/，旧的扫法（hosts/*/queues）看不到，
+    worker 不当普通清单放行、不进池待放；登记目录表（reg_dirs）把它算一处，查状态目录冲突与搬登记都认得；current 第 6 段 a<N> 与 .verify 标记读得出。"""
+
+    def setUp(self):
+        super().setUp()
+        self.q, = self.hosts.queues({"s": ["j1|sleep 30   # gpus=0", "j2|sleep 30   # gpus=0"]}, "pa")
+        os.makedirs(self.q["state"])
+
+    def shared_reg(self, phid="pool:a100", jobs="jobs/q.txt"):
+        d = self.hosts.home / "hosts" / phid / "shared"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / (self.m.qslug(self.q["root"], jobs) + ".json")
+        f.write_text(json.dumps({"root": self.q["root"], "jobs": jobs, "project": "pa", "added": self.m.now_str()}))
+        return f
+
+    def add(self, host, jobs="jobs/q.txt"):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
+            rc = self.m.main(["add", self.q["root"], jobs, "--host", host, "--project", "pa"])
+        return rc, out.getvalue()
+
+    def test_shared_identity(self):
+        P_ = self.m
+        self.assertEqual(P_.shared_key("pool:a100"), "pool:a100/shared")
+        self.assertEqual(P_.shared_key("pool"), "pool/shared")
+        with self.assertRaises(ValueError):
+            P_.shared_key("h1")                                   # 只有池伪主机有共享登记目录
+        self.assertEqual(P_.shared_host_of("pool:a100/shared"), "pool:a100")
+        self.assertEqual(P_.shared_host_of("pool/shared"), "pool")
+        for k in ("pool:a100", "h1/shared", "pool:a100/queues", None, "pool:/shared"):
+            self.assertIsNone(P_.shared_host_of(k), k)
+        self.assertEqual([P_.parse_attempt(x) for x in ("a1", "a12", "a", "x3", "", None, "a1x")], [1, 12, None, None, None, None, None])
+
+    def test_read_current_attempt(self):
+        # 第 6 段 a<N> 是共享认领的第几次；普通行（4、5 段）为 None，按位置取的前 4 项不变
+        t0 = self.m.now_str()
+        Path(self.q["state"], "current").write_text("j1 101 %s t a3\nj2 102 %s o\nj3 103 %s t ax\n" % (t0, t0, t0))
+        cur = self.m.read_current(self.q["state"])
+        self.assertEqual([(c[0], c[1], c[3], c[4]) for c in cur], [("j1", 101, "t", 3), ("j2", 102, "o", None), ("j3", 103, "t", None)])
+        self.assertEqual(self.m.run_elsewhere("t", self.q, cur[1], set()), "o")
+        self.assertIsNone(self.m.run_elsewhere("t", self.q, cur[0], set()))
+
+    def test_next_jobs_skips_verify(self):
+        # 待核验（.verify）的行不进窗口：清单切回整条调度后同样不重跑，等 queue retry
+        Path(self.q["state"], "j1.verify").write_text(json.dumps({"attempt": 1, "host": "o"}))
+        self.assertEqual([j["name"] for j in self.m.next_jobs(self.q)], ["j2"])
+        raw = P.queue_gpu_queue({"root": self.q["root"], "jobs": "jobs/q.txt", "me": "t"})
+        self.assertIn("j1.verify", raw["marks"])                  # 看板探针一并读回标记
+
+    def test_probe_reads_attempt(self):
+        Path(self.q["state"], "current").write_text("j1 %d %s o a2\n" % (os.getpid(), self.m.now_str()))
+        c, = P.queue_gpu_queue({"root": self.q["root"], "jobs": "jobs/q.txt", "me": "t"})["current"]
+        self.assertEqual((c["name"], c["host"], c["attempt"]), ("j1", "o", 2))
+        Path(self.q["state"], "current").write_text("j1 %d %s o\n" % (os.getpid(), self.m.now_str()))
+        c, = P.queue_gpu_queue({"root": self.q["root"], "jobs": "jobs/q.txt", "me": "t"})["current"]
+        self.assertNotIn("attempt", c)
+
+    def test_shared_registration_invisible_to_worker(self):
+        # 协议边界：共享目录里的登记不是本机登记、也不是池待放（pool_todo 只扫 hosts/*/queues），worker 不放行、不列队首
+        self.shared_reg()
+        self.hosts.register("pool:a100", "s", "pa").unlink()      # 池伪主机目录在、queues 空
+        self.w.tick(self.w.registry(), True)
+        st = json.loads(Path(self.w.p.status).read_text())
+        self.assertEqual(self.w.running, {})
+        self.assertEqual(st["queues"], [])
+        self.assertEqual(st.get("pool_heads") or {}, {})
+        self.assertFalse(Path(self.q["state"], "current").exists())
+        # 对照：同一条清单登记在 hosts/pool:a100/queues（整条交给池）时池队首照常列出
+        self.hosts.register("pool:a100", "s", "pa")
+        self.w.peer_t = 0
+        self.w.tick(self.w.registry(), False)
+        self.assertEqual(len(json.loads(Path(self.w.p.status).read_text())["pool_heads"]), 1)
+
+    def test_reg_dirs_and_state_conflict_see_shared(self):
+        # 共享目录也算一处登记：别的清单共用它的状态目录被拒，提示写明在哪个池的共享队列里
+        self.shared_reg()
+        self.assertEqual(self.m.reg_dirs()["pool:a100/shared"], str(self.hosts.home / "hosts" / "pool:a100" / "shared"))
+        for n in ("q", "b"):
+            Path(self.q["root"], "jobs", n + ".env").write_text("QUEUE_STATE=state\n")
+        Path(self.q["root"], "jobs", "b.txt").write_text("b1|true   # gpus=0\n")
+        rc, out = self.add("t", "jobs/b.txt")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("已被算力池 pool:a100 的共享队列里登记的 %s/jobs/q.txt 用着" % self.q["root"], out)
+
+    def test_add_elsewhere_moves_shared_registration(self):
+        # 同一条清单只登记一处（#95）：登记到别处时共享目录里的那份一并搬走，不留两处各放各的
+        f = self.shared_reg()
+        rc, out = self.add("t")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(f.exists())
+        self.assertEqual(len(list((self.hosts.home / "hosts" / "t" / "queues").glob("*.json"))), 1)
+
+
 class SelfPoolTest(UnitBase):
     """入池的自用主机（#79）：看板把池清单放到这台时 worker add --pool，登记里记 pool；它与主人自己的清单在同一台按人的份额排（不另设优先），
     状态的 queues、todo 带 pool，offers 不叫会话挪它（落点由看板定）。"""
