@@ -1879,21 +1879,34 @@ def _write_checked(p: Path, text: str, why: str | None = None, ev: dict | None =
 
 
 def _diff_note(old: str, new: str) -> tuple[str, list[str]]:
-    """配置文件改了哪些行（给记录看）：每处写所在块的 id（或段名）与旧行 → 新行，空行与注释不算；另返回动到的块 id（不含段名）。"""
+    """配置文件改了哪些行（给记录看）：每处写所在块的 id（或段名）与旧行 → 新行，空行与注释不算；另返回动到的块 id（不含段名）。
+    变动本身以表头 [ 开头（新增/删除/替换整段）时不向前借用上一块的 id，避免新增独立段误挂到相邻无关主机（#535）。"""
     a, b, out, ids = old.splitlines(), new.splitlines(), [], []
     def where(lines):
+        found_id = None
         for l in reversed(lines):
-            m = re.match(r"""\s*id\s*=\s*["']?([^"'\s#]+)""", l) or re.match(r"\s*(\[\[?[^\]]+\]\]?)", l)
-            if m:
-                return m.group(1)
-        return None
+            mh = re.match(r"\s*(\[\[?[^\]]+\]\]?)", l)
+            if mh:
+                hdr = mh.group(1)
+                return found_id if (found_id and hdr.startswith("[[")) else hdr
+            if found_id is None:
+                mi = re.match(r"""\s*id\s*=\s*["']?([^"'\s#]+)""", l)
+                if mi:
+                    found_id = mi.group(1)
+        return found_id
+    def is_hdr(ls):
+        for l in ls:
+            s = l.strip()
+            if s and not s.startswith("#"):
+                return bool(re.match(r"\[\[?[^\]]+\]\]?\s*(?:#.*)?$", s))
+        return False
     def txt(ls):
         return " / ".join(x.strip() for x in ls if x.strip() and not x.strip().startswith("#"))[:160]
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         x, y = txt(a[i1:i2]), txt(b[j1:j2])
         if op == "equal" or not (x or y):
             continue
-        w = where(b[:j1] if j1 else a[:i1])
+        w = None if (is_hdr(a[i1:i2]) or is_hdr(b[j1:j2])) else where(b[:j1] if y else a[:i1])
         out.append(f"{w + ' ' if w else ''}{f'{x} → {y}' if x and y else f'加了 {y}' if y else f'删了 {x}'}")
         if w and not w.startswith("[") and w not in ids:
             ids.append(w)

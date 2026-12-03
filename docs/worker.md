@@ -22,8 +22,8 @@ labmon worker status 29                                  # 这台的 CPU 配额�
 labmon worker fit 29 x4_s110_seed2 --project a1          # 开并行车道前：与真放行同一份准入放不放得下，同卡并行时同类约要多久、卡吃不满是不是 CPU 受限（见“资源估计”）；普通用户必须通过 --project 指定本人项目（管理员可省略，#444）
 labmon worker fit 29 ROOT JOBS --list --project a1      # 这条清单还会跑的行此刻能在共用 worker 目录的几台上再开几条车道
 labmon worker rm 29 /root/data1/alice/proj jobs/a6000.txt  # 按清单文件认登记：ROOT 与 JOBS 拼起来是同一个文件就算（status 列的 ROOT/JOBS 从哪里断开都行，目录已删也撤得掉），只删这一条；已归还的主机经与它共用 worker_home 的在用主机代办（不连已归还的那台）
-labmon worker clean ext-4090 [--project proj] [--cache] [--scratch] [--dry-run] [--yes]
-                                                          # 仅清理 <LABMON_LOCAL>/{cache,jobs} 自管缓存与已结束任务的临时目录（跳过运行中任务），默认 --dry-run 仅列清单，显式 --yes 才删，绝不触碰 projects/ 产物
+labmon worker clean ext-4090|pool[:<池id>] [--project proj] [--cache] [--scratch] [--dry-run] [--yes]
+                                                          # 仅清理 <LABMON_LOCAL>/{cache,jobs} 自管缓存与已结束任务的临时目录（跳过运行中任务），默认 --dry-run 仅列清单，显式 --yes 才删，绝不触碰 projects/ 产物；共有池入口按池内在线在用主机汇总清理，普通用户必须指定本人 --project（#535）
 labmon worker reset-hist 29|pool|all --project proj [--tag heavy] [--name train_a]
                                                           # 写入轻量时间戳水印（<worker_home>/hist_reset.json），使该类任务水印之前的资源峰值（ram/vram/cores）与 OOM 下限失效，绝不删 usage.jsonl，不影响时间线、公平份额与时长（#300）
 labmon worker stop 29                                    # 停 worker；运行中的任务继续跑，下次启动时接管
@@ -610,7 +610,7 @@ python3 /root/data1/alice/labmon/labmon_worker.py slot --host 29 --project demo-
 ```bash
 labmon pause demo-b [--until 11-10] [--now]   # 不再放行它的新请求；--now 再按各自的停法停下正在跑的（停法以现在的登记为准，重新登记 --stop term 对正在跑的也生效）
 labmon resume demo-b                          # 撤所有主机的暂停（--host 单独下的要带 --host 撤）；普通用户只能撤、改自己下的，管理员（或没记是谁）下的找管理员，带不带 --host 一样（#16、#27）
-labmon focus a1 --until 11-17              # 它的请求排在同一人别的项目前面（不越过别人的项目，仍受余量限制）；只给管理员（#16）；总览的调度卡上也能点「优先」「暂停」
+labmon focus a1 --until 11-17              # 它的请求排在同一人别的项目前面（不越过别人的项目，仍受余量限制）；向项目主人与管理员开放（#535）；总览的调度卡上也能点「优先」「暂停」
 labmon unfocus a1
 labmon drain 29 [--until …]               # 这台主机不再放行新请求
 labmon undrain 29

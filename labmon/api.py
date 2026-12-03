@@ -15,6 +15,7 @@ from . import borrow as B
 from . import collect as C
 from . import disk as DK
 from . import fleet as F
+from . import lease as LS
 from . import platform as PF
 from . import pool as P
 from . import projects as PJ
@@ -286,7 +287,7 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                     o.err(f"[labmon] {bad}")
                     return o.done(3)
             if kind != "drain" and not host_ids:      # 项目级设置随 sched.json 发给各主机
-                if kind == "pause" and check is not None:
+                if check is not None:
                     check(None)
                 o.p("[labmon] " + set_sched_ovr(kind, tgt, action == "add", until if action == "add" else None, by=by))
                 if not (now and kind == "pause" and action == "add"):
@@ -294,7 +295,7 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                 imm = hs if immediate_hosts is None else ([x for x in immediate_hosts if x in set(hs)] if who is not None else immediate_hosts)
                 rs = W.override_each("add", "pause", tgt, imm, None, True, once=True)
             else:
-                if kind == "pause" and check is not None:
+                if kind != "drain" and check is not None:
                     for h in hs:
                         check(h)
                 rs = W.override_each(action, kind, tgt, hs, until, now, by=by if kind in ("pause", "focus") else None,
@@ -318,18 +319,19 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
            cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
     """labmon worker start|stop|status|add|rm|limit|fit|clean：经 workerctl.run_out 一次 ssh；输出是 worker 打印的原文。
     status 成功时末尾补一行与这台共用 worker 目录的在用主机（home_text，#35 A）；may：普通用户能用哪台（None 不限），只列他能用的。
-    hid 是共有池入口（pool 或 pool:<id>，#212）时支持 add、rm、status、fit --list（单池时 pool 自动指向该池）；
+    hid 是共有池入口（pool 或 pool:<id>，#212）时支持 add、rm、status、fit --list、clean（单池时 pool 自动指向该池）；
     rm 在清单此刻登记的地方撤（pool.locate）；独占共有池（exclusive=true）内的单台常驻主机禁止直接 worker add。
     fit --list（lst）：看与这台共用 worker 目录的在用主机（config.home_peers；池入口展开池内在用主机），在这台上读它们的状态（#35 B）。
-    clean（#114）：仅清理 <LABMON_LOCAL>/{cache,jobs} 自管缓存与已结束单格临时，默认 --dry-run，显式 --yes 才删，绝不触碰 projects/ 产物。"""
+    clean（#114、#535）：仅清理 <LABMON_LOCAL>/{cache,jobs} 自管缓存与已结束单格临时，默认 --dry-run，显式 --yes 才删，绝不触碰 projects/ 产物；
+    共有池入口按在线在用主机逐台执行并汇总输出，普通用户必须指定本人名下 --project。"""
     if sub not in WORKER_ACTS or not hid:
         return usage(f"不认识的 worker 动作 {sub}")
     rm_home: str | None = None
     non_owner_personal = False
     try:
         if is_pool_id(hid) or hid.startswith("pool:"):
-            if sub not in ("add", "rm", "status", "fit"):
-                return usage(f"算力池入口只支持 worker add / rm / status / fit --list（不支持 worker {sub}）")
+            if sub not in ("add", "rm", "status", "fit", "clean"):
+                return usage(f"算力池入口只支持 worker add / rm / status / fit --list / clean（不支持 worker {sub}）")
             pcfg, res_err = None, None
             try:
                 pcfg = resolve_pool(hid, who=who)
@@ -355,6 +357,45 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                 if sub == "status":
                     projs = (U.access(who).projects if own else U.admin_projects(who)) if who else None
                     return {"rc": 0, "out": P.status_text(pcfg, snapshot(), own=own, projects=projs), "err": ""}
+                if sub == "clean":
+                    if rest:
+                        return usage("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
+                    proj = (project or "").strip() or None
+                    if own or (who is not None and who.role != "admin"):
+                        if not proj:
+                            raise U.Denied(403, "普通用户运行 worker clean 必须通过 --project 指定自己的项目")
+                        if who is not None:
+                            U.need_project(who, proj)
+                    active = [str(x) for x in (pcfg.get("active_hosts") or []) if may is None or may(str(x))]
+                    if not active:
+                        return {"rc": 3, "out": "", "err": f"[labmon] 算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有可用的在用主机\n"}
+                    yes_eff = bool(yes and not dry_run)
+                    if yes_eff:
+                        LS.need("worker clean")
+                    snap_hosts = {str(e.get("id")): e for e in (snapshot() or {}).get("hosts") or []}
+                    cands = sorted(
+                        active,
+                        key=lambda h: 0 if (snap_hosts.get(h) and not snap_hosts[h].get("error") and snap_hosts[h].get("worker_up")) else 1,
+                    )
+                    lines, fail_rcs, ok_cnt = [], [], 0
+                    for via in cands:
+                        h_rc, h_out = W.run_out(
+                            "clean", via, [], project=proj,
+                            cache=cache, scratch=scratch, dry_run=dry_run, yes=yes_eff,
+                        )
+                        body = (h_out or "").strip()
+                        if h_rc == 0:
+                            ok_cnt += 1
+                            lines.append(f"[{via}] {body or '完成'}")
+                        elif h_rc == 255:
+                            fail_rcs.append(h_rc)
+                            lines.append(f"[{via}] 不可达，已跳过（{body or '主机不可达'}）")
+                        else:
+                            fail_rcs.append(h_rc)
+                            lines.append(f"[{via}] 清理失败（退出码 {h_rc}）：{body or f'退出码 {h_rc}'}")
+                    non_unreach = [x for x in fail_rcs if x != 255]
+                    rc = (fail_rcs[0] if fail_rcs else 3) if ok_cnt == 0 else (non_unreach[0] if non_unreach else 0)
+                    return {"rc": rc, "out": ("\n".join(lines) + "\n") if lines else "", "err": ""}
                 if sub == "fit":
                     if not lst:
                         return usage(f"算力池评估请用：labmon worker fit {pcfg['host_id']} ROOT JOBS --list --project <项目>")

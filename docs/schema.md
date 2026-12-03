@@ -258,7 +258,7 @@
 - `POST /reg/move|rm`（`project` 作用域，本机不在内网 409，#95，#121 按主机成批）：move `{"to", "items": [{"host", "root", "jobs", "project", "stop"}]}` 逐条在 `to` 上 `worker add`（不带 `--gpus`）；
   rm `{"host", "home", "project", "items": [{"root", "jobs"}]}` 逐条 `worker rm`（已不在用的主机经 `workerctl.via` 代办，`home` 给主机清单里已没有的那台的 worker_home），有一条在这台上有任务在跑就整批拒绝。
   每条记一条 `config` 记录，做成的按项目给实验会话一条消息（`records.tell`）；成功 `{"msg"}`，失败 409 `{"error"}`（中途失败的带已做了几条）。
-- `POST /sched/weight|focus|unfocus|pause|resume`（`project` 作用域，`weight`、`focus`、`unfocus` 只给管理员，#16）：都只改主机清单的 `[sched]`（权重、`[sched.focus]`、`[sched.pause]`；暂停同时记谁下的 `[sched.pause_by]`），不连服务器；成功 `{"msg"}`，失败 409 `{"error"}`。
+- `POST /sched/weight|focus|unfocus|pause|resume`（`project` 作用域，`weight` 只给管理员，`focus`、`unfocus`、`pause`、`resume` 向项目主人与管理员开放，#16、#535）：都只改主机清单的 `[sched]`（权重、`[sched.focus]`、`[sched.pause]`；暂停同时记谁下的 `[sched.pause_by]`），不连服务器；成功 `{"msg"}`，失败 409 `{"error"}`。
   普通用户只能加、改、撤自己下的暂停：已有管理员（或没记是谁）下的、还没到期的暂停时 403（`users.need_pause`）。
   暂停、恢复给那个项目的实验会话一条消息（`records.tell`；权重、优先不给）。
 

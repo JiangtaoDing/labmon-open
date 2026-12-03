@@ -8,11 +8,11 @@ function ovrTarget(o) {
 }
 let OMSG = null, OMT = 0;
 const omsg = m => { OMSG = m; clearTimeout(OMT); OMT = setTimeout(() => { OMSG = null; render(false); }, 30000); };
-// 临时指令表单机撤销权限（#241、#396）：单机 drain / focus 仅管理员（POST /api/override/undrain|unfocus），单机 pause 管理员或符合 pauseMine 的项目主人（POST /api/override/resume）
+// 临时指令表单机撤销权限（#241、#396、#535）：单机 drain 仅管理员，单机 focus 管理员或有权使用该机的项目主人（POST /api/override/unfocus），单机 pause 管理员或符合 pauseMine 的项目主人（POST /api/override/resume）
 function canOvrUndo(o) {
   if (!LIVE || !ME || o.global || !o.h?.id) return false;
   if (o.kind === "drain") return canWeight();
-  if (o.kind === "focus") return !!o.target && canWeight();
+  if (o.kind === "focus") return !!o.target && canWrite(o.target) && (!!ME.admin || canUseHost(o.h.id));
   if (o.kind === "pause") return !!o.target && canWrite(o.target) && (!!ME.admin || (canUseHost(o.h.id) && pauseMine(o)));
   return false;
 }
@@ -60,7 +60,7 @@ function ovrTable(rows, showHost) {
     + `<div class="empty">没有生效中的临时指令。</div>`;
   const canGlobalUndo = o => {
     if (!LIVE || !ME) return false;
-    if (o.kind === "focus") return canWeight();
+    if (o.kind === "focus") return canWrite(o.target);
     if (o.kind === "pause") return canWrite(o.target) && (canWeight() || pauseMine(o));
     return false;
   };
@@ -93,15 +93,18 @@ const pauseMine = f => !!f?.by && String(f.by).toLowerCase() === String(ME?.name
 // 按主机的 paused.by 是 {主机: 谁下的}，#27：不是他下的那几台不给命令）
 function flagTip(k, p) {
   const f = p[k], [what] = SFLAG[k];
-  const theirs = k === "paused" && f.hosts && f.by && canWrite(p.id) && !canWeight() ? f.hosts.filter(h => h in f.by && !pauseMine({by: f.by[h]})) : [];
+  const blocked = !f.hosts ? []
+    : k === "focus" && canWrite(p.id) && !canWeight() ? f.hosts.filter(h => !canUseHost(h))
+    : k === "paused" && f.by && canWrite(p.id) && !canWeight() ? f.hosts.filter(h => h in f.by && !pauseMine({by: f.by[h]}))
+    : [];
   if (f.hosts) {
-    if (k === "focus" && !canWeight()) {
+    if (!canWrite(p.id)) {
       return `只在 ${flagHosts(f)} 上单独下的${what}${f.until ? `，到 ${tsNear(f.until)}` : ""}；撤销请联系管理员`;
     }
-    const mine = f.hosts.filter(h => !theirs.includes(h));
+    const mine = f.hosts.filter(h => !blocked.includes(h));
     const parts = [];
     if (mine.length) parts.push(`可在 ${flagHosts({hosts: mine})} 主机页的「临时指令」撤销`);
-    if (theirs.length) parts.push(`${flagHosts({hosts: theirs})} 上的不是你下的，撤销请联系管理员`);
+    if (blocked.length) parts.push(k === "focus" ? `${flagHosts({hosts: blocked})} 未开放给你，撤销请联系管理员` : `${flagHosts({hosts: blocked})} 上的不是你下的，撤销请联系管理员`);
     return `只在 ${flagHosts(f)} 上单独下的${what}${f.until ? `，到 ${tsNear(f.until)}` : ""}${parts.length ? "；" + parts.join("；") : ""}`;
   }
   return (f.until ? `到 ${tsNear(f.until)}` : "无期限") + "，所有主机（含之后加入的）"
@@ -139,10 +142,10 @@ function schedW(p) {
     + (canWeight() ? b("wd", -1, "−", "调低") : "") + mid + (canWeight() ? b("wu", 1, "+", "调高") : "") + `</span>`;
 }
 // 一个项目的优先或暂停按钮（k：focus / paused）与弹窗（调度卡每行末尾、项目「管理」抽屉的调度节）：项目级的有了就换成撤销、恢复；暂停、恢复会给实验会话一条消息。
-// 优先、撤销优先只给管理员（与权重同一个 canWeight）；项目级暂停有了时，「恢复」只给管理员与下暂停的本人（pauseMine，#16）
+// 优先、撤销优先向项目主人与管理员开放（仅在同一人名下项目间排前，#535）；项目级暂停有了时，「恢复」只给管理员与下暂停的本人（pauseMine，#16）
 function schedFlag(p, k) {
   const sb = (...a) => schSb(p, ...a), go = (...a) => schGo(p, ...a), err = schErr, glob = p[k] && !p[k].hosts;
-  if (k === "focus" && !canWeight() || k === "paused" && glob && !canWeight() && !pauseMine(p[k])) return "";
+  if (k === "paused" && glob && !canWeight() && !pauseMine(p[k])) return "";
   if (k === "focus") return glob ? popConfirm(sb("uf", "undo", "undo", "撤销优先", "各主机下一轮起按份额排"), popIs("su", p.id),
       `撤销 ${esc(pname(p.id))} 的优先：各主机下一轮起在同一人的项目之间按份额排。${err()}`, go("ufgo", "撤销优先"))
     : popConfirm(sb("f", "", "flag", "优先", "排到同一人不优先的项目前面（所有主机，含之后加入的），如截稿前；不越过别人的项目"), popIs("sf", p.id), !popIs("sf", p.id) ? "" :

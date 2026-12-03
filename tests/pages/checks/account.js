@@ -58,7 +58,15 @@ module.exports = function register(ctx) {
     ok(!OVU.sched.projects.some(p => p.id === "proj-b"), "users.view 输出的 sched.projects 绝不能含他人项目");
     ok(/data-sch="[^"]*" data-p="proj-a"/.test(sched), "自己的项目没有调度按钮");
     ok(!/data-sch="(wu|wd)"|data-now/.test(sched + el(U, "top").innerHTML), "普通用户可以改权重或采集全局");
-    ok(!/data-sch="(f|uf)"/.test(sched + drw(U, "#/p/proj-a/manage")), "普通用户可以加撤优先（#16：只给管理员）");
+    // #535：普通用户可对自己名下项目加撤优先（调度卡与项目管理抽屉，仅同人名下排前），临时指令表同样可撤本人项目的全局/有权主机单机优先
+    has(sched, 'data-sch="uf" data-p="proj-a"', "普通用户调度卡应对已优先的自己项目开放撤销优先按钮");
+    has(drw(U, "#/p/proj-a/manage"), 'data-sch="uf" data-p="proj-a"', "普通用户项目管理抽屉应对已优先的自己项目开放撤销优先按钮");
+    const noFocus = run(U, `(() => { const x = D.sched.projects[0], f0 = x.focus; x.focus = null; const r = schedCard() + projSchedSec(D.projects[0]); x.focus = f0; return r; })()`);
+    has(noFocus, 'data-sch="f" data-p="proj-a"', "普通用户对自己未优先项目应开放优先按钮");
+    const uOvr = run(U, `ovrTable([{kind: "focus", target: "proj-a", global: true, h: D.hosts[0]}, {kind: "focus", target: "proj-a", h: D.hosts[0]}, {kind: "focus", target: "proj-a", h: {id: "srv-unauth"}}], true)`);
+    has(uOvr, "可在调度卡撤销", "普通用户本人项目的全局 focus 应提示可在调度卡撤销");
+    has(uOvr, 'data-ovr="open" data-kind="focus" data-host="srv-a" data-target="proj-a"', "普通用户本人项目在有权主机上的单机 focus 应有撤销按钮");
+    ok(!uOvr.includes('data-host="srv-unauth"'), "无权主机上的单机 focus 不应给普通用户撤销按钮");
     // 全站多人参与时（people_n = 2），普通用户只见自己项目行、不渲染多余分组头，但应得份额准确按 1 ÷ people_n 计算
     const multi = run(U, `(() => { const old = D.sched.people_n; D.sched.people_n = 2; const out = [schedCard(), shareBar(D.sched.projects[0])]; D.sched.people_n = old; return out; })()`);
     ok(!multi[0].includes("sch-pp"), "普通用户仅 1 组本人项目时不渲染按人分组头");

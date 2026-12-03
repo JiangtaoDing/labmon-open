@@ -24,7 +24,7 @@
     labmon borrow [<组内服务器> [--until "明天 18:30"] [--for a1,b] [--away]]   借来给自己的项目跑（见 borrow.py；--away 对方说好约定前不用；要 admin 令牌）；不给参数列出在借的
     labmon borrow <自用主机> --until … [--from 名字]             换给自己借来的：记下约定还的时间（--until none 去掉）
     labmon worker start|stop|status <id|pool[:<池id>]> | add|rm <id|pool[:<池id>]> ROOT JOBS [--gpus 0] [--project P] [--stop term] | limit <id> tag=N
-    labmon worker clean <id> [--project P] [--cache] [--scratch] [--dry-run] [--yes]   仅清理本地自管缓存与已结束临时目录（默认预览，绝不动 projects/ 产物）
+    labmon worker clean <主机|pool[:<池id>]> [--project P] [--cache] [--scratch] [--dry-run] [--yes]   仅清理本地自管缓存与已结束临时目录（默认预览，绝不动 projects/ 产物）
     labmon worker fit <id> 任务名… [--project P]               开并行车道前：放不放得下（与真放行同一份准入）、卡吃不满是不是 CPU 受限
     labmon worker fit <id|pool[:<池id>]> ROOT JOBS --list --project P  一条清单还会跑的行此刻能在共用 worker 目录（或该共有池）的几台上再开几条车道
                                                             服务器端队列执行器（见 workerctl.py；start、stop、limit 要 admin 令牌）
@@ -491,7 +491,7 @@ def parse_until(s: str | None) -> float | None:
 
 
 def cmd_override(argv: list[str]) -> int:
-    """临时指令经 POST /api/override/<动作>（api.override）；drain、undrain 要 admin 令牌；focus、unfocus 只给管理员，普通用户的 resume 只撤自己下的暂停（#16）。"""
+    """临时指令经 POST /api/override/<动作>（api.override）；drain、undrain 要 admin 令牌；focus、unfocus 与 pause、resume 均允许项目主人操作本人项目（resume 只撤自己下的暂停，#16、#535）。"""
     ap = argparse.ArgumentParser(prog=f"labmon {argv[0]}")
     ap.add_argument("target", help="项目名（与 worker 里的项目名一致，见工作台）或主机 id（drain）")
     ap.add_argument("--host", action="append", help="只对这台主机（缺省：所有主机，含之后加入的：记在主机清单的 [sched.pause] / [sched.focus]）")
@@ -1346,7 +1346,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("用法：labmon worker start|stop|status <主机> | labmon worker add <主机> ROOT JOBS --project <项目 id> [--gpus 0]"
                      " | labmon worker rm <主机> ROOT JOBS | labmon worker limit <主机> tag=N | labmon worker fit <主机> 任务名… [--project <项目 id>]"
                      " | labmon worker fit <主机> ROOT JOBS --list --project <项目 id>"
-                     " | labmon worker clean <主机> [--project <项目 id>] [--cache] [--scratch] [--dry-run] [--yes]"
+                     " | labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--dry-run] [--yes]"
                      " | labmon worker reset-hist <主机|pool|all> --project <项目 id> [--tag <tag>] [--name <任务名或前缀>]")
         if a.list and (a.sub != "fit" or len(a.rest) != 2 or not a.project):
             ap.error("--list 只用于 worker fit：labmon worker fit <主机> ROOT JOBS --list --project <项目 id>")
@@ -1355,7 +1355,7 @@ def main(argv: list[str] | None = None) -> int:
         if (a.tag or a.name) and a.sub != "reset-hist":
             ap.error("--tag、--name 只用于 worker reset-hist")
         if a.sub == "clean" and a.rest:
-            ap.error("worker clean 不接受额外位置参数：labmon worker clean <主机> [--project <项目 id>] [--cache] [--scratch] [--yes]")
+            ap.error("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
         if a.sub == "reset-hist":
             if a.rest:
                 ap.error("worker reset-hist 不接受额外位置参数：labmon worker reset-hist <主机|pool|all> --project <项目 id> [--tag <tag>] [--name <任务名或前缀>]")

@@ -1545,21 +1545,147 @@ class AuthTest(unittest.TestCase):
                                       "items": [{"root": "/root", "jobs": "own.txt"}]}, tok=amy)[0], 200)
             self.assertEqual(run.call_args.kwargs, {"home": None, "expect_project": "exp"})
 
-    def test_focus_is_admin_only(self):
-        """优先、撤销优先只给管理员（#16）：页面与命令行两个入口，带不带 --host 都一样；普通用户的项目也不行。"""
+    def test_focus_owner_and_isolation(self):
+        """#535：优先、撤销优先向项目主人开放（页面与命令行两个入口，仅本人名下项目，绝不越权动他人项目或无权主机）；权重仍仅限管理员。"""
         amy = make_token("amy", role="user", scopes=("project",))
         admin = make_token("boss", role="admin", scopes=("admin", "project"))
         PJ.put_config("exp", 'id = "exp"\n', owner="amy")
-        K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy"]\n')
+        PJ.put_config("other", 'id = "other"\n', owner="bob")
+        K.hosts_file().write_text(
+            '[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy"]\n\n'
+            '[[hosts]]\nid = "h-priv"\nssh = "remote-priv"\n'
+        )
+        # 1. 普通用户操作他人项目、无权主机、或修改权重一律 403
         with mock.patch.object(S.W, "override_each", return_value=[]) as each:
-            for path, data in (("/sched/focus", {"project": "exp"}), ("/sched/unfocus", {"project": "exp"}),
-                               ("/api/override/focus", {"target": "exp"}), ("/api/override/unfocus", {"target": "exp"}),
-                               ("/api/override/focus", {"target": "exp", "hosts": ["a"]})):
+            for path, data in (
+                ("/sched/weight", {"project": "exp", "weight": 3}),
+                ("/sched/focus", {"project": "other"}),
+                ("/sched/unfocus", {"project": "other"}),
+                ("/api/override/focus", {"target": "other"}),
+                ("/api/override/unfocus", {"target": "other"}),
+                ("/api/override/focus", {"target": "other", "hosts": ["a"]}),
+                ("/api/override/focus", {"target": "exp", "hosts": ["h-priv"]}),
+                ("/api/override/unfocus", {"target": "exp", "hosts": ["h-priv"]}),
+            ):
                 self.assertEqual(self.call(self.lan + path, data, tok=amy)[0], 403, path)
             each.assert_not_called()
         self.assertNotIn("focus", K.sched())
+
+        # 2. 普通用户操作本人项目（页面与 CLI，项目级与有权主机）均成功，单机回显脱敏
+        self.assertEqual(self.call(self.lan + "/sched/focus", {"project": "exp"}, tok=amy)[0], 200)
+        self.assertIn("exp", K.sched()["focus"])
+        self.assertEqual(self.call(self.lan + "/sched/unfocus", {"project": "exp"}, tok=amy)[0], 200)
+        self.assertNotIn("focus", K.sched())
+        self.assertEqual(self.call(self.lan + "/api/override/focus", {"target": "exp"}, tok=amy)[0], 200)
+        self.assertIn("exp", K.sched()["focus"])
+        self.assertEqual(self.call(self.lan + "/api/override/unfocus", {"target": "exp"}, tok=amy)[0], 200)
+        self.assertNotIn("focus", K.sched())
+        raw_ovr = "生效中：优先 exp，无期限；优先 other，无期限；暂停 other，无期限"
+        with mock.patch.object(S.W, "override_each", return_value=[{"host": "a", "rc": 0, "out": raw_ovr}]) as each:
+            code, _, payload = self.call(self.lan + "/api/override/focus", {"target": "exp", "hosts": ["a"]}, tok=amy)
+            self.assertEqual(code, 200, payload)
+            out = json.loads(payload)["out"]
+            self.assertEqual(out.strip(), "[a] 生效中：优先 exp，无期限")
+            self.assertNotIn("other", out)
+            code_u, _, payload_u = self.call(self.lan + "/api/override/unfocus", {"target": "exp", "hosts": ["a"]}, tok=amy)
+            self.assertEqual(code_u, 200, payload_u)
+            self.assertNotIn("other", json.loads(payload_u)["out"])
+            self.assertEqual(each.call_count, 2)
+
+        # 3. 管理员仍可对任意项目设/撤优先
         self.assertEqual(self.call(self.lan + "/sched/focus", {"project": "exp"}, tok=admin)[0], 200)
         self.assertIn("exp", K.sched()["focus"])
+
+    def test_issue535_diff_no_leak_and_pool_worker_clean(self):
+        """#535 回归：
+        1. 普通用户 pause/focus 新增 [sched.pause]/[sched.focus] 时，records 的 detail/host/hosts 绝不泄露相邻池外主机 id；
+        2. 纯算力池成员 worker clean pool[:<id>] --project <own_proj> 按在线池机汇总清理，缺 --project 或传他人项目被 403 拒绝。"""
+        from labmon import lease as LS
+        from labmon import records as RC
+        from labmon import state as ST
+        amy = make_token("amy", role="user", scopes=("read", "project"))
+        carol = make_token("carol", role="user", scopes=("read", "project"))
+        admin = make_token("boss", role="admin", scopes=("read", "admin", "project"))
+        PJ.put_config("amy_proj", 'id = "amy_proj"\n', owner="amy")
+        PJ.put_config("bob_proj", 'id = "bob_proj"\n', owner="bob")
+        PJ.put_config("carol_proj", 'id = "carol_proj"\n', owner="carol")
+        # 故意把池外独享机 h-priv 放在 hosts.toml 最后一个 [[hosts]] 块，紧邻新增的 [sched.*] 段
+        K.hosts_file().write_text(
+            '[[hosts]]\nid = "h-p1"\nssh = "u@p1"\n\n'
+            '[[hosts]]\nid = "h-p2"\nssh = "u@p2"\n\n'
+            '[[hosts]]\nid = "h-priv"\nssh = "u@priv"\n\n'
+            '[pools.main]\nlabel = "公共主池"\nhosts = ["h-p1", "h-p2"]\nmembers = ["amy"]\n'
+        )
+        # 1. 普通用户 pause/focus 新增 [sched.pause]/[sched.focus]：绝不泄露 h-priv
+        self.assertEqual(self.call(self.lan + "/api/override/pause", {"target": "amy_proj"}, tok=amy)[0], 200)
+        self.assertEqual(self.call(self.lan + "/api/override/focus", {"target": "amy_proj"}, tok=amy)[0], 200)
+        evs = RC.records(limit=50)
+        ovr_evs = [e for e in evs if e.get("kind") == "override" and e.get("target") == "amy_proj"]
+        self.assertGreaterEqual(len(ovr_evs), 2)
+        for ev in ovr_evs:
+            self.assertNotIn("h-priv", ev.get("detail") or "")
+            self.assertIsNone(ev.get("host"))
+            self.assertIsNone(ev.get("hosts"))
+        code_rec, _, rec_raw = self.call(self.lan + "/api/project/amy_proj/records", tok=amy)
+        self.assertEqual(code_rec, 200, rec_raw)
+        self.assertNotIn("h-priv", rec_raw.decode("utf-8"))
+
+        # 2. 纯算力池成员 worker clean pool / pool:main
+        # 缺 --project、空白 project、他人项目、非池成员均 403
+        with mock.patch.object(S.W, "run_out", return_value=(0, "SHOULD_NOT_RUN")) as run:
+            self.assertEqual(self.call(self.lan + "/api/worker/clean", {"host": "pool", "dry_run": True}, tok=amy)[0], 403)
+            self.assertEqual(self.call(self.lan + "/api/worker/clean", {"host": "pool:main", "project": "  ", "dry_run": True}, tok=amy)[0], 403)
+            self.assertEqual(self.call(self.lan + "/api/worker/clean", {"host": "pool:main", "project": "bob_proj", "dry_run": True}, tok=amy)[0], 403)
+            self.assertEqual(self.call(self.lan + "/api/worker/clean", {"host": "pool:main", "project": "carol_proj", "dry_run": True}, tok=carol)[0], 403)
+            run.assert_not_called()
+
+        # 快照标注 h-p2 在线、h-p1 异常，应优先调度 h-p2；单台 255 不可达记录跳过但不阻塞在线机，整体 rc == 0
+        ST.save_json(ST.state_dir() / "snapshot.json", {
+            "t": time.time(),
+            "hosts": [
+                {"id": "h-p1", "worker_up": False, "error": "timeout"},
+                {"id": "h-p2", "worker_up": True},
+            ],
+        })
+        seen_order = []
+
+        def fake_clean(sub, hid, args, **kw):
+            seen_order.append((sub, hid, kw))
+            if hid == "h-p2":
+                return 0, "可清理 1 项，共 128 MiB\n  [缓存] amy_proj  128 MiB"
+            return 255, "ssh: connect to host p1 timed out"
+
+        with mock.patch.object(S.W, "run_out", side_effect=fake_clean):
+            code, _, raw = self.call(self.lan + "/api/worker/clean", {"host": "pool", "project": "amy_proj", "dry_run": True}, tok=amy)
+            self.assertEqual(code, 200, raw)
+            res = json.loads(raw)
+            self.assertEqual(res["rc"], 0)
+            self.assertEqual([x[1] for x in seen_order], ["h-p2", "h-p1"])
+            self.assertEqual(seen_order[0][2]["project"], "amy_proj")
+            self.assertIn("[h-p2] 可清理 1 项", res["out"])
+            self.assertIn("[h-p1] 不可达，已跳过", res["out"])
+            self.assertNotIn("h-priv", res["out"])
+
+        # 全部池机不可达返回非零；pool:main 显式池 id 同样生效；管理员可省略 --project
+        with mock.patch.object(S.W, "run_out", return_value=(255, "connection refused")):
+            code_fail, _, raw_fail = self.call(self.lan + "/api/worker/clean", {"host": "pool:main", "project": "amy_proj", "dry_run": True}, tok=amy)
+            self.assertEqual(code_fail, 200)
+            self.assertEqual(json.loads(raw_fail)["rc"], 255)
+
+        with mock.patch.object(S.W, "run_out", return_value=(0, "已清理 2 项")) as run:
+            code_adm, _, raw_adm = self.call(self.lan + "/api/worker/clean", {"host": "pool:main", "yes": True}, tok=admin)
+            self.assertEqual(code_adm, 200, raw_adm)
+            self.assertEqual(json.loads(raw_adm)["rc"], 0)
+            self.assertEqual(run.call_count, 2)
+            self.assertIsNone(run.call_args.kwargs["project"])
+            self.assertTrue(run.call_args.kwargs["yes"])
+
+        # yes=True 在备用机模式下过 LS.need 返回 409 standby
+        with mock.patch.object(LS, "primary", return_value=False), mock.patch.object(S.W, "run_out") as run:
+            code_sb, _, raw_sb = self.call(self.lan + "/api/worker/clean", {"host": "pool:main", "project": "amy_proj", "yes": True}, tok=amy)
+            self.assertEqual(code_sb, 409, raw_sb)
+            self.assertTrue(json.loads(raw_sb).get("standby"))
+            run.assert_not_called()
 
     def test_issue444_cli_echo_and_fit_isolation(self):
         """#444：普通用户调用 worker/status、worker/fit 与 override/(pause|resume) 的回显隔离与参数收紧。"""

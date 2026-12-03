@@ -1735,6 +1735,29 @@ class RecordsTest(unittest.TestCase):
         new = '[fleet]\nkeepalive = ["keep_alive", "occupy.py"]\n\n[[fleet.servers]]\nid = "a"\nholder = "DD"\n# 注释改了\n'
         self.assertEqual(_diff_note(old, new), ('[fleet] keepalive = ["keep_alive"] → keepalive = ["keep_alive", "occupy.py"]；a holder = "AA" → holder = "DD"', ["a"]))
         self.assertEqual(_diff_note(old, old), ("", []))
+        # #535：末尾新增独立表头（如 [sched.pause]、[pools.*]）绝不借用相邻前一块 [[hosts]] 的 id
+        base = '[[hosts]]\nid = "h-priv"\nssh = "u@priv"\n'
+        with_pause = base + '\n[sched.pause]\nproj_a = true\n\n[sched.pause_by]\nproj_a = "amy"\n'
+        note, ids = _diff_note(base, with_pause)
+        self.assertEqual(ids, [])
+        self.assertNotIn("h-priv", note)
+        self.assertIn("加了 [sched.pause]", note)
+        # 删除整段也不借用前一块 id
+        note_del, ids_del = _diff_note(with_pause, base)
+        self.assertEqual(ids_del, [])
+        self.assertNotIn("h-priv", note_del)
+        self.assertIn("删了 [sched.pause]", note_del)
+        # 普通段（非数组表）内恰有名为 id 的键时，新增其他行仍归属段头而非误认成主机 id
+        with_id_proj = base + '\n[sched.pause]\nid = true\n'
+        with_id_proj2 = with_id_proj + 'proj_b = true\n'
+        note_p, ids_p = _diff_note(with_id_proj, with_id_proj2)
+        self.assertEqual(ids_p, [])
+        self.assertTrue(note_p.startswith("[sched.pause] "))
+        # 删段头与夹空行的键时，纯删除回溯旧文件上下文，不跨段误认前主机 id
+        with_gap = base + '\n[sched.focus]\n\nproj_a = true\n'
+        note_g, ids_g = _diff_note(with_gap, base + '\n')
+        self.assertEqual(ids_g, [])
+        self.assertNotIn("h-priv", note_g)
 
     def test_trouble(self):
         from labmon.serve import trouble

@@ -1359,9 +1359,10 @@ class Handler(BaseHTTPRequestHandler):
                         if U.is_non_owner_personal(who, hc):
                             args = _worker_args(sub, body)
                             if sub == "clean":
-                                if not body.get("project"):
+                                pid_c = s("project").strip()
+                                if not pid_c:
                                     raise U.Denied(403, "在他人共享的个人主机上运行 worker clean 必须通过 --project 指定自己的项目")
-                                U.need_host_project(who, hid, s("project"), host_cfg=hc, own_projs=_own_projs())
+                                U.need_host_project(who, hid, pid_c, host_cfg=hc, own_projs=_own_projs())
                             elif sub == "fit":
                                 pid_f = s("project").strip()
                                 if not pid_f:
@@ -1525,7 +1526,7 @@ class Handler(BaseHTTPRequestHandler):
             U.need_project(who, s("project"))
             for j in _strings(body, "jobs"):
                 U.need_project(who, WT.job_key(j, s("project"))[0])
-        elif r.own == "override":                      # 暂停：项目是他的，--host 只许他能用的（支持 pool[:<id>] 展开），暂停与恢复要是他下的（项目级、逐台，users.need_pause，#16、#27）
+        elif r.own == "override":                      # 暂停与优先（#16、#27、#535）：项目是他的，--host 只许他能用的（支持 pool[:<id>] 展开）；暂停与恢复另核是不是他下的（users.need_pause）
             pid, pause, hosts = s("target"), path.rsplit("/", 1)[-1] in ("pause", "resume"), _strings(body, "hosts")
             if hosts:
                 try:
@@ -1577,9 +1578,10 @@ class Handler(BaseHTTPRequestHandler):
                     target_h = PO.locate(*args, pid=p["id"] if p else None) if (is_pool_id(hid) and len(args) == 2) else hid
                     body["project"] = U.need_reg(who, target_h, *args)
             elif sub == "clean":
-                if not body.get("project"):
+                pid_c = s("project").strip()
+                if not pid_c:
                     raise U.Denied(403, "普通用户运行 worker clean 必须通过 --project 指定自己的项目")
-                U.need_project(who, s("project"))
+                U.need_project(who, pid_c)
             elif sub == "fit":
                 pid = s("project").strip()
                 if not pid:
@@ -2976,7 +2978,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sched(self, act: str, who: U.Ident):
         """调度卡：改项目的权重（主机清单的 [sched.weight]）、加撤优先与暂停（[sched.focus]、[sched.pause]，所有主机，含之后加入的，#96）；
-        都只改主机清单，看板下一轮随 sched.json 写给各 worker。权重、优先只给管理员（路由表）；暂停记谁下的，普通用户只动自己下的（users.need_pause，#16）。"""
+        都只改主机清单，看板下一轮随 sched.json 写给各 worker。权重只给管理员（路由表）；优先与暂停给项目主人和管理员（#535），暂停记谁下的，普通用户只动自己下的（users.need_pause，#16）。"""
         body = self._body()
         if body is None:
             return
@@ -3463,8 +3465,7 @@ ROUTES = [
     _R("PATCH", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host"),
-    _R("POST", r"/api/override/(focus|unfocus)", "project", admin=True),   # 优先只给管理员（#16），带不带 --host 都一样
-    _R("POST", r"/api/override/(pause|resume)", "project", own="override"),
+    _R("POST", r"/api/override/(pause|resume|focus|unfocus)", "project", own="override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
     _R("POST", r"/api/override/(drain|undrain)", "admin", admin=True),
     _R("POST", r"/api/(borrow|host/return|host/restore)", "admin", admin=True, ops=True),   # 借用与借来的还：会 ssh 到组内服务器
     _R("POST", r"/api/wait", "project", own="wait"),                   # labmon wait 的长轮询（waits.wait）
@@ -3497,7 +3498,7 @@ ROUTES = [
     _R("GET", r"/fleet/.*", "read", admin=True),                       # 兜底：其余组内路由只给管理员
     _R("POST", r"/fleet/pools/refresh", "read", admin=True),          # 只读刷新平台资源池余量（#328）：内网管理员含 read 令牌可调，公网另核 can_ops
     _R("POST", r"/(fleet/op|fleet/probe|renew)/.*", "admin", admin=True, ops=True),
-    _R("POST", r"/sched/(weight|focus|unfocus)", "project", admin=True),   # 调度权重（#157 E 节的表）与优先（#16）只给管理员
+    _R("POST", r"/sched/weight", "project", admin=True),   # 调度权重（#157 E 节的表）只给管理员；focus/unfocus/pause/resume 归 own="body"（#535）
     _R("POST", r"/project/(owner|delete)", "admin", admin=True),                # 换项目主人（#167）：只给管理员
     _R("POST", r"/(sched|project)/[^/]+", "project", own="body"),
     _R("POST", r"/reg/(move|rm)", "project", own="reg"),
