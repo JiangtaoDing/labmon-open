@@ -17,6 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import dead_pid, kill_procs, make_queue, queue_procs, write_config  # noqa: E402
 from labmon import collect as C  # noqa: E402
+from labmon import probe as P  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon.config import ConfigError, load, parse_time  # noqa: E402
 
@@ -1228,6 +1229,301 @@ class ProgressTest(unittest.TestCase):
         r = C._segment_eta([40, 100], ss, {"t0": 0.0, "i0": 0, "k": 1}, 4000.0, 100.0, False, 4000.0)
         self.assertEqual(r[1], "近期速度")
         self.assertAlmostEqual(r[0], 6000.0, delta=1)
+
+
+class ProgressRetainAndProbeTailTest(unittest.TestCase):
+    """#532：进度行被高频 \\r 进度条刷出日志尾部窗口后，保留同次运行已采集进度与速度估时，并支持 probe 256 KiB 轻量回溯。"""
+
+    def _job(self, *, start_ts=1000.0, log_mtime=1100.0, progress=None, est_min=120.0):
+        j = {
+            "id": "job1", "lane": "q", "group": None, "status": "running", "hold": False,
+            "est_min": est_min, "start_ts": start_ts, "log_mtime": log_mtime,
+            "dur": {"min": est_min, "src": "清单估时"} if est_min is not None else None, "plan": None,
+        }
+        if progress is not None:
+            j["progress"] = list(progress)
+        return j
+
+    def test_retain_progress_and_speed_without_forging_samples(self):
+        """\\r 刷屏超过窗口导致本轮 progress=None：同次运行保留上次进度与速度曲线，且不伪造新采样或刷新时间戳，长时间停更正常触发 stale。"""
+        work = {"ratios": {}, "susp": {}, "prog": {}, "segs": {}, "multi": set()}
+        al = {"log_silent_min": 0}
+        # 先采集 3 个真实进度点（间隔 300s，跨度 600s >= 300s，满足近期速度）
+        for t, step in ((1300.0, 10), (1600.0, 20), (1900.0, 30)):
+            j = self._job(start_ts=1000.0, log_mtime=t, progress=[step, 100], est_min=120.0)
+            C._job_times(j, "q", "p", al, work, [], t, "h 车道 1")
+            if step == 30:
+                self.assertEqual(j["eta_source"], "近期速度")
+                self.assertAlmostEqual(j["rate_per_min"], 2.0, places=2)
+        orig_samples = [list(x) for x in work["prog"]["q/job1"]]
+        self.assertEqual(len(orig_samples), 3)
+        self.assertEqual(work["segs"]["q/job1"]["last"], [30, 100])
+
+        # 短时间内本轮未扫到进度行（被 \\r 刷出窗口），但日志仍在更新：平滑延续进度与近期速度，绝不追加伪造采样或改时间戳
+        j_miss = self._job(start_ts=1000.0, log_mtime=2020.0, progress=None, est_min=120.0)
+        C._job_times(j_miss, "q", "p", al, work, [], 2020.0, "h 车道 1")
+        self.assertEqual(j_miss["progress"], [30, 100])
+        self.assertEqual(j_miss["eta_source"], "近期速度")
+        self.assertAlmostEqual(j_miss["rate_per_min"], 2.0, places=2)
+        self.assertTrue(len(j_miss["speed"]) == 2)
+        self.assertEqual(work["prog"]["q/job1"], orig_samples)
+
+        # 长时间无新进度（超过 stale 门槛 max(600, 3*300)=900s）：因未刷新时间戳，正常触发 stale 切到“估时（这段不打进度）”，同时保留进度显示
+        alerts = []
+        j_stale = self._job(start_ts=1000.0, log_mtime=3000.0, progress=None, est_min=120.0)
+        C._job_times(j_stale, "q", "p", al, work, alerts, 3000.0, "h 车道 1")
+        self.assertEqual(j_stale["progress"], [30, 100])
+        self.assertEqual(j_stale["eta_source"], "估时（这段不打进度）")
+        self.assertEqual(work["prog"]["q/job1"], orig_samples)
+        self.assertEqual(alerts, [])
+
+    def test_retain_progress_after_prog_keep_prune_and_segment_switch(self):
+        """超过 PROG_KEEP（6h）采样修剪变空后，经 seg['last'] 仍保留已知进度，且不因旧进度+新 mtime 伪造新采样；真正换段或推进正常恢复。"""
+        work = {"ratios": {}, "susp": {}, "prog": {}, "segs": {}, "multi": set()}
+        al = {"log_silent_min": 0}
+        j1 = self._job(start_ts=1000.0, log_mtime=1600.0, progress=[30, 100], est_min=600.0)
+        C._job_times(j1, "q", "p", al, work, [], 1600.0, "h 车道 1")
+        self.assertEqual(work["segs"]["q/job1"]["last"], [30, 100])
+
+        # 超过 PROG_KEEP（6h）后本轮 progress=None：ss 被修剪空，仍回填 seg['last']，不报 noprogress，不走“进度刚开始”
+        t_late = 1600.0 + C.PROG_KEEP + 300.0
+        alerts = []
+        j2 = self._job(start_ts=1000.0, log_mtime=t_late, progress=None, est_min=120.0)
+        C._job_times(j2, "q", "p", al, work, alerts, t_late, "h 车道 1")
+        self.assertEqual(work["prog"]["q/job1"], [])
+        self.assertEqual(j2["progress"], [30, 100])
+        self.assertEqual(j2["eta_source"], "已超估时")
+        self.assertEqual([a for a in alerts if a["key"].startswith("noprogress:")], [])
+
+        # 若此时 256 KiB 回溯又扫回同一旧进度 [30, 100] 但 log_mtime 因 \\r 刚更新：绝不伪造新采样
+        j3 = self._job(start_ts=1000.0, log_mtime=t_late + 60.0, progress=[30, 100], est_min=120.0)
+        C._job_times(j3, "q", "p", al, work, [], t_late + 60.0, "h 车道 1")
+        self.assertEqual(work["prog"]["q/job1"], [])
+        self.assertEqual(j3["progress"], [30, 100])
+
+        # 真正推进到新步数时恢复采样；换段（总步数变化）时即使 ss 为空也能凭 seg['last'] 识别换段
+        j4 = self._job(start_ts=1000.0, log_mtime=t_late + 120.0, progress=[2, 50], est_min=600.0)
+        C._job_times(j4, "q", "p", al, work, [], t_late + 120.0, "h 车道 1")
+        self.assertEqual(work["segs"]["q/job1"]["k"], 2)
+        self.assertEqual(work["segs"]["q/job1"]["last"], [2, 50])
+        self.assertEqual(work["prog"]["q/job1"], [[t_late + 120.0, 2, 50]])
+
+    def test_restart_missing_start_ts_and_never_seen_noprogress(self):
+        """重跑 start_ts 变化、start_ts 缺失/退化为 t 时彻底清零绝不沿用旧进度；从未有进度行的任务仍正常触发 noprogress。"""
+        work = {"ratios": {}, "susp": {}, "prog": {}, "segs": {}, "multi": set()}
+        al = {"log_silent_min": 0}
+        # 旧运行采过进度
+        C._job_times(self._job(start_ts=1000.0, log_mtime=1200.0, progress=[40, 100], est_min=30.0), "q", "p", al, work, [], 1200.0, "h 车道 1")
+        self.assertEqual(work["segs"]["q/job1"]["last"], [40, 100])
+
+        # 1) 重跑（start_ts 变更）且新运行没打过进度行：彻底清零并触发 noprogress
+        alerts = []
+        j_rerun = self._job(start_ts=5000.0, log_mtime=8500.0, progress=None, est_min=30.0)
+        C._job_times(j_rerun, "q", "p", al, work, alerts, 8600.0, "h 车道 1")
+        self.assertNotIn("progress", j_rerun)
+        self.assertEqual(work["prog"]["q/job1"], [])
+        self.assertNotIn("last", work["segs"]["q/job1"])
+        self.assertTrue(any(a["key"].startswith("noprogress:job1") for a in alerts))
+
+        # 2) 先记一次进度，再模拟 start_ts 退化为 t（未知开跑时刻）：绝不回填旧进度
+        C._job_times(self._job(start_ts=9000.0, log_mtime=9100.0, progress=[5, 10], est_min=30.0), "q", "p", al, work, [], 9100.0, "h 车道 1")
+        j_deg = self._job(start_ts=9200.0, log_mtime=9190.0, progress=None, est_min=30.0)
+        C._job_times(j_deg, "q", "p", al, work, [], 9200.0, "h 车道 1")
+        self.assertNotIn("progress", j_deg)
+        # 即使同一时刻 start_ts == t 也不回填
+        C._job_times(self._job(start_ts=9300.0, log_mtime=9300.0, progress=[6, 10], est_min=30.0), "q", "p", al, work, [], 9300.0, "h 车道 1")
+        j_same_t = self._job(start_ts=9300.0, log_mtime=9300.0, progress=None, est_min=30.0)
+        C._job_times(j_same_t, "q", "p", al, work, [], 9300.0, "h 车道 1")
+        self.assertNotIn("progress", j_same_t)
+
+        # 3) 直接调用 _progress_samples 且 start_ts 为 None：清空旧采样，不沿用旧 seg
+        ss, seg = C._progress_samples(work["prog"], work["segs"], {"lane": "q", "id": "job1", "start_ts": None}, 9400.0)
+        self.assertEqual(ss, [])
+        self.assertNotIn("last", seg)
+
+        # 4) 从未见过进度行的全新任务：保持 progress=None，正常触发 noprogress
+        alerts_never = []
+        j_never = self._job(start_ts=10000.0, log_mtime=13500.0, progress=None, est_min=30.0)
+        j_never["id"] = "never_prog"
+        C._job_times(j_never, "q", "p", al, work, alerts_never, 13600.0, "h 车道 1")
+        self.assertNotIn("progress", j_never)
+        self.assertTrue(any(a["key"].startswith("noprogress:never_prog") for a in alerts_never))
+
+    def test_lanes_prunes_non_running_segs(self):
+        """_lanes 清理非运行任务的 work['prog'] 时同步清理残留的 work['segs']，防 state.json 长期累积。"""
+        t = 1_800_000_000.0
+        cfg = {
+            "id": "p", "hosts": [{"id": "h1", "label": "主机1", "returned": None}],
+            "queues": [{"id": "q1", "host": "h1", "type": "gpu_queue", "discover": False, "hide_done_hours": 24, "label": "训练"}],
+            "groups": [], "auto_groups": False, "alerts": {"log_silent_min": 0},
+        }
+        raw = {"h1": {"queues": {"q1": {
+            "jobs": [{"name": "r1", "est_min": 30}, {"name": "d1", "est_min": 10}],
+            "marks": {"d1.done": t - 10}, "state_dir": "/s", "worker": None, "lock_alive": True, "lock_pid": 9,
+            "paused": None, "log_tail": [], "current": [{"name": "r1", "pid": 10, "t0": t - 600, "alive": True,
+                                                         "stopped": False, "progress_line": "PROGRESS 5/20",
+                                                         "last_line": "ok", "log_mtime": t - 5}],
+        }}}}
+        state = {
+            "progress": {"q1/r1": [[t - 300, 3, 20]], "q1/d1": [[t - 900, 9, 10]], "q1/gone": [[t - 900, 1, 2]]},
+            "segments": {
+                "q1/r1": {"run": t - 600, "t0": t - 600, "i0": 0, "k": 1, "seen": True, "last": [3, 20]},
+                "q1/d1": {"run": t - 1000, "t0": t - 1000, "i0": 0, "k": 1, "seen": True, "last": [9, 10]},
+                "q1/gone": {"run": t - 2000, "t0": t - 2000, "i0": 0, "k": 1, "seen": True, "last": [1, 2]},
+            },
+        }
+        snap = {"hosts": [{"id": "h1", "ok": True}], "lanes": [], "jobs": [], "alerts": []}
+        C._lanes(cfg, snap, state, raw, t)
+        self.assertEqual(set(state["progress"].keys()), {"q1/r1"})
+        self.assertEqual(set(state["segments"].keys()), {"q1/r1"})
+        self.assertEqual(state["segments"]["q1/r1"]["last"], [5, 20])
+
+    def test_probe_cr_backtrack_and_start_re_boundary(self):
+        """probe.queue_gpu_queue：32 KiB 未命中且含独立 \\r 时最多回溯 256 KiB 并严守 START_RE 边界；无独立 \\r 或纯 \\r\\n 不回溯。"""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "jobs").mkdir()
+            (root / "results" / "_queue").mkdir(parents=True)
+            (root / "results" / "_logs").mkdir(parents=True)
+            (root / "jobs" / "q.txt").write_text("j1|echo ok # est_min=30\n")
+            pid = os.getpid()
+            (root / "results" / "_queue" / "current").write_text(f"j1 {pid} 2027-01-01 10:00:00\n")
+            lf = root / "results" / "_logs" / "j1.log"
+            spec = {"root": str(root), "jobs": "jobs/q.txt"}
+            cr_chunk = "".join(f"tqdm {i:05d}/99999 [###]\r" for i in range(2800))  # 约 64 KiB (>32 KiB, <256 KiB)
+            self.assertGreater(len(cr_chunk), P.TAIL_BYTES)
+            self.assertLess(len(cr_chunk), P.PROG_TAIL_MAX_BYTES)
+
+            # 1) 同次运行：PROGRESS 被 64 KiB 独立 \\r 挤出 32 KiB -> 256 KiB 回溯命中，last_line 仍取尾部
+            lf.write_text("===== j1 开始（2027-01-01 10:00:00） =====\nPROGRESS 12/100 loss=0.4\n" + cr_chunk + "tqdm final_tail", encoding="utf-8")
+            cur = P.queue_gpu_queue(spec)["current"][0]
+            self.assertEqual(cur["progress_line"], "PROGRESS 12/100 loss=0.4")
+            self.assertEqual(cur["last_line"], "tqdm final_tail")
+
+            # 2) 跨运行边界：旧运行有 PROGRESS，新运行 START_RE 后接 64 KiB 独立 \\r 且无进度行 -> 严守 START_RE 返回 None
+            lf.write_text(
+                "===== j1 开始（2027-01-01 09:00:00） =====\nPROGRESS 99/100 old\n"
+                "===== j1 开始（2027-01-01 10:00:00） =====\n" + cr_chunk + "tqdm new_tail",
+                encoding="utf-8",
+            )
+            cur = P.queue_gpu_queue(spec)["current"][0]
+            self.assertIsNone(cur["progress_line"])
+
+            # 3) 无 \\r 的纯 \\n 大日志超过 32 KiB -> 不回溯，零额外开销
+            nl_chunk = ("ordinary log line without carriage return 0123456789\n" * 1400)  # 约 70 KiB
+            lf.write_text("===== j1 开始（2027-01-01 10:00:00） =====\nPROGRESS 5/100\n" + nl_chunk, encoding="utf-8")
+            cur = P.queue_gpu_queue(spec)["current"][0]
+            self.assertIsNone(cur["progress_line"])
+
+            # 4) Windows 纯 \\r\\n 日志（无独立 \\r）超过 32 KiB -> 不误触发回溯
+            crlf_chunk = ("windows log line with crlf 0123456789\r\n" * 1800)  # 约 68 KiB
+            lf.write_bytes(("===== j1 开始（2027-01-01 10:00:00） =====\r\nPROGRESS 6/100\r\n" + crlf_chunk).encode("utf-8"))
+            cur = P.queue_gpu_queue(spec)["current"][0]
+            self.assertIsNone(cur["progress_line"])
+
+            # 5) 超过 256 KiB 的独立 \\r 刷屏 -> 封顶 256 KiB 不扫全文件，返回 None（交由 collect 同次运行状态回填）
+            huge_cr = "".join(f"tqdm {i:06d}/999999 [#####]\r" for i in range(12000))  # 约 300 KiB > 256 KiB
+            self.assertGreater(len(huge_cr), P.PROG_TAIL_MAX_BYTES)
+            lf.write_text("===== j1 开始（2027-01-01 10:00:00） =====\nPROGRESS 12/100\n" + huge_cr + "tqdm huge_tail", encoding="utf-8")
+            cur = P.queue_gpu_queue(spec)["current"][0]
+            self.assertIsNone(cur["progress_line"])
+            self.assertEqual(cur["last_line"], "tqdm huge_tail")
+
+            # 6) 32 KiB 窗口内已出现本次 START_RE（k >= 0）但无进度行，即使含 \\r 且文件 > 32 KiB 也不跨回旧运行
+            short_cr = "".join(f"tqdm {i:04d}/9999\r" for i in range(400))  # 约 6 KiB (< 32 KiB)
+            lf.write_text(
+                "===== j1 开始（2027-01-01 09:00:00） =====\nPROGRESS 88/100 old\n" + nl_chunk
+                + "===== j1 开始（2027-01-01 10:00:00） =====\n" + short_cr + "tqdm short_tail",
+                encoding="utf-8",
+            )
+            cur = P.queue_gpu_queue(spec)["current"][0]
+            self.assertIsNone(cur["progress_line"])
+            self.assertEqual(cur["last_line"], "tqdm short_tail")
+
+            # 7) 窗口截断处前方全是 \\r、紧接着 PROGRESS 后接 \\n 与 \\r 进度条（总大小 > 32 KiB）：按首个 \\r|\\n 丢半行，不误吞 PROGRESS
+            lead_cr = "".join(f"pre {i:05d}\r" for i in range(4000))  # 约 40 KiB
+            lf.write_text(lead_cr + "PROGRESS 15/100\n" + short_cr + "tqdm after_nl", encoding="utf-8")
+            cur = P.queue_gpu_queue(spec)["current"][0]
+            self.assertEqual(cur["progress_line"], "PROGRESS 15/100")
+
+            # 8) PR #537 Codex P1 回归：重复进度行 10/100 -> 20/100 -> 10/100 在常规 32 KiB 与 256 KiB 回溯窗口共用同一去重口径，均返回 20/100
+            dup_body = "===== j1 开始（2027-01-01 10:00:00） =====\nPROGRESS 10/100\nPROGRESS 20/100\nPROGRESS 10/100\n"
+            lf.write_text(dup_body, encoding="utf-8")
+            self.assertEqual(P.queue_gpu_queue(spec)["current"][0]["progress_line"], "PROGRESS 20/100")
+            lf.write_text(dup_body + cr_chunk + "tqdm dup_tail", encoding="utf-8")
+            cur = P.queue_gpu_queue(spec)["current"][0]
+            self.assertEqual(cur["progress_line"], "PROGRESS 20/100")
+            self.assertEqual(cur["last_line"], "tqdm dup_tail")
+
+    def test_end_to_end_probe_to_collect_cr_flood(self):
+        """真实上游集成测试：probe.queue_gpu_queue -> collect.parse_gpu_queue -> collect._lanes 全链路验证 \\r 刷屏与结束后清理。"""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "jobs").mkdir()
+            qst = root / "results" / "_queue"
+            qlg = root / "results" / "_logs"
+            qst.mkdir(parents=True)
+            qlg.mkdir(parents=True)
+            (root / "jobs" / "q.txt").write_text("j1|echo ok # est_min=120\n")
+            pid = os.getpid()
+            start_ts = parse_time("2027-01-01 10:00:00")
+            (qst / "current").write_text(f"j1 {pid} 2027-01-01 10:00:00\n")
+            (qst / "queue.log").write_text("2027-01-01 10:00:00 开始 j1\n")
+            os.utime(qst / "queue.log", (start_ts, start_ts))
+            lf = qlg / "j1.log"
+            spec = {"root": str(root), "jobs": "jobs/q.txt"}
+            cfg = {
+                "id": "p", "hosts": [{"id": "h1", "label": "主机1", "returned": None}],
+                "queues": [{"id": "q1", "host": "h1", "type": "gpu_queue", "discover": False, "hide_done_hours": 24, "label": "训练"}],
+                "groups": [], "auto_groups": False, "alerts": {"log_silent_min": 0},
+            }
+            state: dict = {}
+
+            def run_round(t_now: float):
+                raw_q = P.queue_gpu_queue(spec)
+                snap = {"hosts": [{"id": "h1", "ok": True}], "lanes": [], "jobs": [], "alerts": []}
+                C._lanes(cfg, snap, state, {"h1": {"queues": {"q1": raw_q}}}, t_now)
+                return {j["id"]: j for j in snap["jobs"]}["j1"]
+
+            # 第 1、2 轮：正常打印两条 PROGRESS（间隔 360s 建出近期速度）
+            lf.write_text("===== j1 开始（2027-01-01 10:00:00） =====\nPROGRESS 10/100\n", encoding="utf-8")
+            os.utime(lf, (start_ts + 300, start_ts + 300))
+            j1 = run_round(start_ts + 300)
+            self.assertEqual(j1["progress"], [10, 100])
+
+            lf.write_text("===== j1 开始（2027-01-01 10:00:00） =====\nPROGRESS 10/100\nPROGRESS 20/100\n", encoding="utf-8")
+            os.utime(lf, (start_ts + 660, start_ts + 660))
+            j2 = run_round(start_ts + 660)
+            self.assertEqual(j2["progress"], [20, 100])
+            self.assertEqual(j2["eta_source"], "近期速度")
+            saved_samples = [list(x) for x in state["progress"]["q1/j1"]]
+
+            # 第 3 轮：追加 64 KiB \\r 进度条（超 32 KiB 未超 256 KiB）-> probe 回溯命中且不刷新采样时间戳
+            cr_64k = "".join(f"bar {i:05d}/99999 [###]\r" for i in range(3000))
+            lf.write_text("===== j1 开始（2027-01-01 10:00:00） =====\nPROGRESS 10/100\nPROGRESS 20/100\n" + cr_64k, encoding="utf-8")
+            os.utime(lf, (start_ts + 780, start_ts + 780))
+            j3 = run_round(start_ts + 780)
+            self.assertEqual(j3["progress"], [20, 100])
+            self.assertEqual(j3["eta_source"], "近期速度")
+            self.assertEqual(state["progress"]["q1/j1"], saved_samples)
+
+            # 第 4 轮：追加 300 KiB \\r 进度条（超 256 KiB，probe 返回 None）-> collect 同次运行回填进度并延续速度曲线
+            cr_300k = "".join(f"bar {i:06d}/999999 [#####]\r" for i in range(12000))
+            lf.write_text("===== j1 开始（2027-01-01 10:00:00） =====\nPROGRESS 10/100\nPROGRESS 20/100\n" + cr_300k, encoding="utf-8")
+            os.utime(lf, (start_ts + 840, start_ts + 840))
+            j4 = run_round(start_ts + 840)
+            self.assertEqual(j4["progress"], [20, 100])
+            self.assertEqual(j4["eta_source"], "近期速度")
+            self.assertEqual(state["progress"]["q1/j1"], saved_samples)
+
+            # 第 5 轮：任务完成标 .done -> state['progress'] 与 state['segments'] 均被同步清理
+            (qst / "current").write_text("")
+            (qst / "j1.done").write_text("")
+            os.utime(qst / "j1.done", (start_ts + 900, start_ts + 900))
+            j5 = run_round(start_ts + 900)
+            self.assertEqual(j5["status"], "done")
+            self.assertEqual(state["progress"], {})
+            self.assertEqual(state["segments"], {})
 
 
 class ParseGpuQueueTest(unittest.TestCase):

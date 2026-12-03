@@ -951,6 +951,9 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> t
     for k in list(work["prog"]):                       # 只为运行中的任务保留进度采样
         if k not in work["running"]:
             del work["prog"][k]
+    for k in list(work["segs"]):                       # 同步清理非运行任务的分段与上次进度记录，防止 state.json 长期累积
+        if k not in work["running"]:
+            del work["segs"][k]
     for k in list(work["susp"]):                       # 挂起记录留到任务结束后记完账（3 天足够）
         if t - work["susp"][k]["t"] > 3 * 86400:
             del work["susp"][k]
@@ -1182,6 +1185,11 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         j["elapsed_min"] = el / 60
         pr = j.get("progress")
         samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sr["s"])
+        if pr is None and seg and j.get("start_ts") is not None and j["start_ts"] != t and seg.get("run") == j["start_ts"]:
+            # 本轮进度行被高频 \r 进度条刷出日志尾部窗口时，沿用同次运行上次真实采到的进度；不追加伪造采样或刷新时间戳
+            prev = samples[-1][1:3] if samples else seg.get("last")
+            if prev:
+                pr = j["progress"] = [int(prev[0]), int(prev[1])]
         j["speed"] = _speeds(samples)
         if seg and seg["k"] > 1:
             work["multi"] |= {j["id"]} | ({j["group"]} if j["group"] else set())
@@ -1767,28 +1775,40 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
     """记下运行中任务这一次的进度（时刻取日志最后修改时间），返回 (这一段的全部采样 [[t, i, n], ...], 这一段的起点)。
 
     一个任务可以分几段各打各的 PROGRESS（如先训练一组、核对，再训练另一组）。进度回退或总步数变了就算换了一段：
-    采样清空，段起点记为新段第一次看到的 (时刻, 步数)，第几段记在 k。这一次运行里见过进度行就记 seen（noprogress 告警看它）。
+    采样清空，段起点记为新段第一次看到的 (时刻, 步数)，第几段记在 k。这一次运行里见过进度行就记 seen（noprogress 告警看它），
+    同时在 last 记下本轮真实解析到的最新进度 [i, n]（不随 PROG_KEEP 采样修剪丢失，随 seg 按 run 重建自动清零）。
     sus 是这一次运行到此刻累计挂起的秒数（_suspend_track）：记下新采样时的那份 sus0，_segment_eta 据此扣掉最后一个采样之后挂起的时长。"""
     key = f"{j['lane']}/{j['id']}"
     ss = prog.setdefault(key, [])
     seg = segs.get(key)
-    if not seg or seg.get("run") != j.get("start_ts"):
-        if seg:                                                   # 新的一次运行（如失败后重跑）：第一段从任务开始算
+    start_ts = j.get("start_ts")
+    if not seg or start_ts is None or seg.get("run") != start_ts:
+        if seg or start_ts is None:                               # 新的一次运行（如失败后重跑）或缺失 start_ts：第一段从任务开始算
             ss.clear()
         # 第一次见到这个任务：已有采样（升级前留下的）就从最早那个采样算起，它一定在当前这段里
-        seg = segs[key] = ({"run": j.get("start_ts"), "t0": ss[0][0], "i0": ss[0][1], "k": 1} if ss else
-                           {"run": j.get("start_ts"), "t0": t if j.get("start_ts") is None else j["start_ts"], "i0": 0, "k": 1})
+        seg = segs[key] = ({"run": start_ts, "t0": ss[0][0], "i0": ss[0][1], "k": 1} if ss else
+                           {"run": start_ts, "t0": t if start_ts is None else start_ts, "i0": 0, "k": 1})
+    if ss and "last" not in seg:
+        seg["last"] = [int(ss[-1][1]), int(ss[-1][2])]
     pr = j.get("progress")
     if pr or ss:
         seg["seen"] = True
     if pr:
+        pr_pair = [int(pr[0]), int(pr[1])]
         ts = j.get("log_mtime") or t
-        if ss and (ss[-1][2] != pr[1] or pr[0] < ss[-1][1]):      # 总步数变了或进度回退：换了一段，重新采
+        prev = ss[-1][1:3] if ss else seg.get("last")
+        if prev and (prev[1] != pr_pair[1] or pr_pair[0] < prev[0]):  # 总步数变了或进度回退：换了一段，重新采
             ss.clear()
-            seg.update(t0=ts, i0=pr[0], k=seg["k"] + 1)
-        if not ss or (ss[-1][1] != pr[0] and ts > ss[-1][0]):
-            ss.append([ts, pr[0], pr[1]])
+            seg.update(t0=ts, i0=pr_pair[0], k=seg["k"] + 1)
+            seg.pop("last", None)
+        if ss:
+            if ss[-1][1] != pr_pair[0] and ts > ss[-1][0]:
+                ss.append([ts, pr_pair[0], pr_pair[1]])
+                seg["sus0"] = sus
+        elif seg.get("last") != pr_pair:                          # 采样修剪空后若仍是同一旧进度（如仅 \r 刷新 mtime），不伪造新采样
+            ss.append([ts, pr_pair[0], pr_pair[1]])
             seg["sus0"] = sus
+        seg["last"] = pr_pair
     ss[:] = [x for x in ss if t - x[0] <= PROG_KEEP][-300:]
     return ss, seg
 
