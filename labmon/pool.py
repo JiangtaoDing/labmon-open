@@ -31,6 +31,9 @@ POOL_TELL_S = 2 * 3600         # 池待放满 2 小时给实验会话报 pool_wa
 POOL_DOWN_S = 10 * 60          # 池主机连续掉线或 worker 失联满 10 分钟自动撤离待跑清单
 POOL_WAIT_S = 10 * 60          # 已落机排队等满 10 分钟进入搬移/空闲窃取候选
 POOL_MOVE_COOL_S = 10 * 60     # 单条清单搬移后冷却 10 分钟防乒乓抖动
+POOL_PROBE_COOL_S = 180        # 已落机普通窃取探测确认全池无 ok 主机后的冷却秒数（有新空卡立即绕过）
+POOL_STEAL_PROBE_MAX = 2       # 全池无空卡时单轮每池最多探测多少条已落机普通窃取候选（防 SSH fit 风暴）
+POOL_ROOM_VRAM_MB = 1024.0     # 无空卡时判定某张卡仍有明显显存余量可拼卡的门槛（MiB）
 
 
 def key(root: str, jobs: str, pid: str | None = None) -> str:
@@ -236,6 +239,23 @@ def _free_gpu_count(st: dict) -> int:
             | {u for j in st.get("external") or [] for u in j.get("gpus") or []}
             | {g.get("uuid") for g in st.get("gpu_procs") or [] if g.get("owner") != "keepalive"})
     return sum(1 for g in gs if g.get("uuid") not in busy)
+
+
+def _host_has_vram_room(st: dict) -> bool:
+    """无空卡时判断在线主机 st 是否仍有明显显存余量可拼卡（无 GPU 或缺显存字段时保守返回 True）。"""
+    gs = (st.get("info") or {}).get("gpus") or []
+    if not gs:
+        return True
+    for g in gs:
+        if not isinstance(g, dict):
+            continue
+        tot = g.get("total")
+        used = g.get("used")
+        if tot is None or used is None:
+            return True
+        if float(tot) - float(used) >= POOL_ROOM_VRAM_MB:
+            return True
+    return False
 
 
 def _default_fit(pcfg: dict, item: dict, eval_hosts: list[str]) -> dict | None:
@@ -534,6 +554,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
     pst = load_json(state_file(), {}) or {}
     wait_since: dict[str, float] = dict(pst.get("wait_since") or {})
     moved_at: dict[str, dict] = dict(pst.get("moved_at") or {})
+    probe_at: dict[str, dict] = {k: dict(v) for k, v in (pst.get("probe_at") or {}).items() if isinstance(v, dict)}
     down_state: dict[str, dict] = {k: dict(v) for k, v in (pst.get("down_state") or {}).items() if isinstance(v, dict)}
 
     # 1. 更新池内主机连续失联状态（复用 health.link_step 唯一实现，离网 ok=None 清零未判掉线的计数）
@@ -592,7 +613,8 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                 continue
             healthy.append(hid)
 
-        has_idle_host = any(_free_gpu_count((by_host[h].get("status") or {})) > 0 for h in healthy)
+        idle_by_host = {h: _free_gpu_count((by_host[h].get("status") or {})) for h in healthy}
+        vram_room_by_host = {h: _host_has_vram_room((by_host[h].get("status") or {})) for h in healthy}
 
         # 收集本池共享盘最新 share（供公平份额 fair_key，含本池 member_weights → person_weight）
         pool_sts = [(by_host[h].get("status") or {}) for h in pcfg["active_hosts"]
@@ -731,13 +753,33 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                                  for ln in (st.get("plan") or {}).get("lanes") or [])
                 orig_nofit = ("放不下" in why_s or "这台跑不了" in why_s or bool(plan_stuck))
                 waited = (t - float(w0["since"])) if w0.get("since") else 0.0
-                if orig_nofit or has_idle_host or waited >= POOL_WAIT_S:
-                    cands.append({
-                        "lk": lk, "src": xh, "root": root, "jobs": jobs, "project": proj,
-                        "stop": q.get("stop"), "head": w0.get("name"), "since": float(w0.get("since") or t),
-                        "pending": False, "back": False, "orig_nofit": orig_nofit,
-                        "reason": f"{xh} 放不下队首，重新选台" if orig_nofit else f"空闲窃取/排队搬移（原在 {xh}）",
-                    })
+                if not orig_nofit:
+                    other_healthy = [h for h in healthy if h != xh]
+                    if not other_healthy:
+                        continue
+                    other_idle = any(idle_by_host.get(h, 0) > 0 for h in other_healthy)
+                    if not other_idle and waited < POOL_WAIT_S:
+                        continue
+                    # 全池无空卡且其他健康主机均无明显显存余量时，仅对需 GPU 且因显存/GPU 卡受限的清单跳过无意义 SSH fit（#554）；
+                    # 纯 CPU 清单（gpus=0）或等待「独占整机」时不短路，避免错过其他健康机的 CPU/内存空位。
+                    vram_wait = (
+                        w0.get("gpus") != 0
+                        and (any(tok in why_s for tok in ("显存", "卡")) or ("独占" in why_s and "整机" not in why_s))
+                    )
+                    if not other_idle and not any(vram_room_by_host.get(h, True) for h in other_healthy) and vram_wait:
+                        continue
+                    last_pr = probe_at.get(lk)
+                    if last_pr and t - float(last_pr.get("t") or 0) < POOL_PROBE_COOL_S:
+                        prev_idle = last_pr.get("idle") if isinstance(last_pr.get("idle"), dict) else {}
+                        idle_improved = any(idle_by_host.get(h, 0) > int(prev_idle.get(h, 0) or 0) for h in other_healthy)
+                        if not idle_improved:
+                            continue
+                cands.append({
+                    "lk": lk, "src": xh, "root": root, "jobs": jobs, "project": proj,
+                    "stop": q.get("stop"), "head": w0.get("name"), "since": float(w0.get("since") or t),
+                    "pending": False, "back": False, "orig_nofit": orig_nofit,
+                    "reason": f"{xh} 放不下队首，重新选台" if orig_nofit else f"空闲窃取/排队搬移（原在 {xh}）",
+                })
 
         # 执行退回待放（elsewhere 暂避）
         if can_act:
@@ -750,13 +792,27 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
 
         # ② 按人公平份额排序 + ③ 选台打分落机/搬移
         picked: set[str] = set()
+        steal_probes = 0
         left = list(cands)
         while can_act and left:
             tot = person_use(pol, use)
-            idx = min(range(len(left)), key=lambda i: (
-                not left[i]["back"],
-                fair_key({"project": left[i]["project"], "since": left[i]["since"]}, focus_projs, pol, use, tot),
-            ))
+
+            def _cand_key(i: int) -> tuple:
+                ci = left[i]
+                # 受无空卡探测限额约束的普通窃取候选按上次探测时刻轮转（未探过最先），防多条同项目清单循环占满名额饿死尾部（#554）
+                steal_throttled = (
+                    not ci["pending"] and not ci["back"] and not ci["orig_nofit"]
+                    and not any(idle_by_host.get(h, 0) > 0 for h in healthy if h != ci["src"] and h not in picked)
+                )
+                last_pt = float((probe_at.get(ci["lk"]) or {}).get("t") or -1.0) if steal_throttled else -1.0
+                return (
+                    not ci["back"],
+                    steal_throttled,
+                    last_pt,
+                    fair_key({"project": ci["project"], "since": ci["since"]}, focus_projs, pol, use, tot),
+                )
+
+            idx = min(range(len(left)), key=_cand_key)
             it = left.pop(idx)
             avail = [h for h in healthy if h not in picked and h != it["src"]]
             if not avail:
@@ -781,11 +837,19 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                 elif it["pending"] and it["lk"] in out_lists:
                     out_lists[it["lk"]]["why"] = "池内暂时没有在线且健康的候选主机" if not healthy else "本轮候选主机已各落 1 条，下一轮继续"
                 continue
+            is_steal = not it["pending"] and not it["back"] and not it["orig_nofit"]
+            avail_has_idle = any(idle_by_host.get(h, 0) > 0 for h in avail)
+            if is_steal and not avail_has_idle:
+                if steal_probes >= POOL_STEAL_PROBE_MAX:
+                    continue                                  # 全池无空卡时单轮每池限额已满，剩余候选留待下轮或空卡出现（#554）
+                steal_probes += 1
             eval_hosts = list(avail)
             if not it["pending"] and not it["back"] and it["src"] in healthy and it["src"] not in eval_hosts:
                 eval_hosts.append(it["src"])
             res = do_fit(pcfg, it, eval_hosts)
             if not res or res.get("head") is None:
+                if is_steal and not res:
+                    probe_at[it["lk"]] = {"t": round(t), "idle": {h: idle_by_host[h] for h in avail if idle_by_host.get(h, 0) > 0}}
                 if it["pending"] and it["lk"] in out_lists:
                     if res and res.get("head") is None:
                         out_lists[it["lk"]]["done"] = True
@@ -809,7 +873,8 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
             else:
                 # 档 2：全池忙
                 if not it["pending"] and not it["back"] and not it["orig_nofit"]:
-                    continue                                  # 已在健康机排队且非 nofit：不搬防抖动
+                    probe_at[it["lk"]] = {"t": round(t), "idle": {h: idle_by_host[h] for h in avail if idle_by_host.get(h, 0) > 0}}
+                    continue                                  # 已在健康机排队且非 nofit：不搬防抖动，并记短冷却免每轮空跑 SSH fit（#554）
                 fit_hosts = {h: v for h, v in cand_evals.items() if not v.get("nofit")}
                 if fit_hosts:
                     need_ngpu = int(((res.get("need") or {}).get("ngpu")) or 0)
@@ -838,6 +903,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                     continue
                 picked.add(target)
                 moved_at[it["lk"]] = {"t": round(t), "host": target}
+                probe_at.pop(it["lk"], None)
                 use[it["project"]] = use.get(it["project"], 0.0) + _est_card_hours(res)
                 if it["pending"]:
                     wait_since.pop(it["lk"], None)
@@ -891,11 +957,15 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
             "placed": placed_count,
         })
 
-    # 持久化状态（修剪已离开待放目录的 wait_since 与超过 24 小时的 moved_at）
+    # 持久化状态（修剪已离开待放目录的 wait_since、超过 24 小时的 moved_at 与过期的 probe_at）
     wait_since = {k: v for k, v in wait_since.items() if k in seen_waiting_keys}
     moved_at = {k: v for k, v in moved_at.items() if t - float((v or {}).get("t") or 0) <= 86400}
+    probe_at = {k: v for k, v in probe_at.items() if t - float((v or {}).get("t") or 0) <= max(POOL_PROBE_COOL_S * 2, 3600)}
     if LS.primary():
-        save_json(state_file(), {"t": round(t), "wait_since": wait_since, "moved_at": moved_at, "down_state": down_state})
+        save_json(state_file(), {
+            "t": round(t), "wait_since": wait_since, "moved_at": moved_at,
+            "probe_at": probe_at, "down_state": down_state,
+        })
     return {"pools": out_pools, "lists": out_lists}
 
 

@@ -969,6 +969,191 @@ members = ["alice"]
             self.assertIsNotNone(snap2)
             self.assertEqual([c for c in calls if c[1]], [("h2", True)])
 
+    def test_steal_probe_limit_cooldown_vram_shortcut_and_idle_bypass(self):
+        """#554：全池忙时已落机普通窃取候选按显存余量短路、单轮上限与探测冷却防 SSH fit 风暴；
+        新空卡出现立即绕过冷却及时窃取；pending / back / orig_nofit 始终零延迟立即评估。"""
+        # 构造 6 条已落机到 h2 且等满 POOL_WAIT_S（700s）的普通排队清单
+        lists_n = 6
+        waiting_h2 = [
+            {"name": f"j{i}", "project": f"p{i}", "root": f"/data/lab/p{i}", "queue": f"jobs/j{i}.txt",
+             "since": self.t - 700 - i * 10, "why": "显存不够"}
+            for i in range(lists_n)
+        ]
+        regs_h2 = [{"host": "h2", "state": "active", "queues": [
+            {"root": f"/data/lab/p{i}", "jobs": f"jobs/j{i}.txt", "project": f"p{i}", "pool": "a100"}
+            for i in range(lists_n)
+        ]}]
+
+        # A. 全池无空卡且其他健康主机每张卡剩余显存均 < POOL_ROOM_VRAM_MB：显存受限清单直接 0 次 do_fit 短路
+        h1_full_vram = make_host_entry("h1", gpus=2, busy_gpus=2, t=self.t)
+        for g in h1_full_vram["status"]["info"]["gpus"]:
+            g["total"], g["used"], g["free"] = 40000.0, 39500.0, 500.0
+        h2_full_vram = make_host_entry("h2", gpus=2, busy_gpus=2, waiting=waiting_h2, t=self.t)
+        for g in h2_full_vram["status"]["info"]["gpus"]:
+            g["total"], g["used"], g["free"] = 40000.0, 39500.0, 500.0
+        fit_calls = []
+
+        def busy_fit(pcfg, it, cands):
+            fit_calls.append(it["jobs"])
+            return {"head": it["head"] or "j", "need": {"ngpu": 1, "est_min": 60}, "hosts": {
+                h: {"ok": False, "nofit": False, "free_cards": 0, "free_vram": 500, "same_proj": False,
+                    "load": {"running": 2, "queued": 1, "until": self.t + 3600}}
+                for h in cands
+            }}
+
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick([h1_full_vram, h2_full_vram], regs_h2, self.sw, self.t, move_fn=lambda *a: None, fit_fn=busy_fit)
+        self.assertEqual(fit_calls, [])
+
+        # A2. 纯 CPU 清单（gpus=0 或等待「等独占整机的任务」）在全池满显存时不被显存短路，可正常探测并搬到有 CPU 空位的 h1（Codex P2）
+        h2_cpu_wait = make_host_entry(
+            "h2", gpus=2, busy_gpus=2, t=self.t,
+            waiting=[
+                {"name": "c0", "project": "pc", "root": "/data/lab/pc", "queue": "jobs/cpu0.txt",
+                 "since": self.t - 700, "gpus": 0, "why": "等独占整机的任务"},
+                {"name": "c1", "project": "pc", "root": "/data/lab/pc", "queue": "jobs/cpu1.txt",
+                 "since": self.t - 700, "why": "等独占整机的任务"},
+            ],
+        )
+        for g in h2_cpu_wait["status"]["info"]["gpus"]:
+            g["total"], g["used"], g["free"] = 40000.0, 39500.0, 500.0
+        regs_cpu = [{"host": "h2", "state": "active", "queues": [
+            {"root": "/data/lab/pc", "jobs": "jobs/cpu0.txt", "project": "pc", "pool": "a100"},
+            {"root": "/data/lab/pc", "jobs": "jobs/cpu1.txt", "project": "pc", "pool": "a100"},
+        ]}]
+        cpu_calls = []
+
+        def cpu_fit(pcfg, it, cands):
+            cpu_calls.append(it["jobs"])
+            return {"head": it["head"], "need": {"ngpu": 0, "est_min": 30}, "hosts": {
+                h: {"ok": False, "nofit": False, "free_cards": 0, "free_vram": 500, "same_proj": False,
+                    "load": {"running": 2, "queued": 0, "until": self.t + 1800}}
+                for h in cands
+            }}
+
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick([h1_full_vram, h2_cpu_wait], regs_cpu, self.sw, self.t, move_fn=lambda *a: None, fit_fn=cpu_fit)
+        self.assertEqual(set(cpu_calls), {"jobs/cpu0.txt", "jobs/cpu1.txt"})
+
+        # B. 全池无空卡但其他健康主机仍有显存余量（20000 MiB）：每轮最多探测 POOL_STEAL_PROBE_MAX 条，失败后进 180s 冷却
+        h1_busy = make_host_entry("h1", gpus=2, busy_gpus=2, t=self.t)
+        h2_busy = make_host_entry("h2", gpus=2, busy_gpus=2, waiting=waiting_h2, t=self.t)
+        probed_all = []
+        for step in range(4):
+            fit_calls.clear()
+            now = self.t + step * 30
+            with mock.patch.object(LS, "primary", return_value=True):
+                P.tick([h1_busy, h2_busy], regs_h2, self.sw, now, move_fn=lambda *a: None, fit_fn=busy_fit)
+            if step < 3:
+                self.assertEqual(len(fit_calls), P.POOL_STEAL_PROBE_MAX, f"step={step} calls={fit_calls}")
+                probed_all.extend(fit_calls)
+            else:
+                # 6 条均已入 180s 冷却：第 4 轮（t+90）0 次 SSH fit
+                self.assertEqual(fit_calls, [])
+        self.assertEqual(len(set(probed_all)), lists_n)
+
+        # C. 仍在 180s 冷却期内（t+100），h1 突然空出 1 张卡 → 立即绕过冷却并免受单轮限额，及时窃取搬到 h1
+        fit_calls.clear()
+        moves = []
+        h1_idle = make_host_entry("h1", gpus=2, busy_gpus=1, t=self.t + 100)
+        h2_busy2 = make_host_entry("h2", gpus=2, busy_gpus=2, waiting=waiting_h2, t=self.t + 100)
+
+        def idle_fit(pcfg, it, cands):
+            fit_calls.append(it["jobs"])
+            return {"head": it["head"] or "j", "need": {"ngpu": 1, "est_min": 60}, "hosts": {
+                h: {"ok": h == "h1", "nofit": False, "free_cards": 1 if h == "h1" else 0,
+                    "free_vram": 39800 if h == "h1" else 20000, "same_proj": False,
+                    "load": {"running": 1 if h == "h1" else 2, "queued": 0, "until": self.t + 1800}}
+                for h in cands
+            }}
+
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick([h1_idle, h2_busy2], regs_h2, self.sw, self.t + 100,
+                   move_fn=lambda to, it, pid, rsn: moves.append((to, it["jobs"])), fit_fn=idle_fit)
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0][0], "h1")
+
+        # D. 冷却到期后（t + 60 + POOL_PROBE_COOL_S + 10）全池仍忙但有余量：恢复按上限探测
+        fit_calls.clear()
+        t_after = self.t + 60 + P.POOL_PROBE_COOL_S + 10
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick([h1_busy, h2_busy], regs_h2, self.sw, t_after, move_fn=lambda *a: None, fit_fn=busy_fit)
+        self.assertEqual(len(fit_calls), P.POOL_STEAL_PROBE_MAX)
+
+        # E. pending 新清单、back 撤离、orig_nofit 在全池满卡且无显存余量时仍零延迟立即评估
+        fit_calls.clear()
+        moves.clear()
+        h1_full2 = make_host_entry(
+            "h1", gpus=2, busy_gpus=2, t=t_after + 10,
+            pool_heads={"pool:a100|/data/lab/pn|jobs/new.txt": {"head": "n1", "n": 1}},
+        )
+        for g in h1_full2["status"]["info"]["gpus"]:
+            g["total"], g["used"], g["free"] = 40000.0, 39500.0, 500.0
+        h2_nofit = make_host_entry(
+            "h2", gpus=2, busy_gpus=2, t=t_after + 10,
+            waiting=[{"name": "nf1", "project": "pnf", "root": "/data/lab/pnf", "queue": "jobs/nf.txt",
+                      "since": t_after, "why": "显存放不下"}],
+        )
+        for g in h2_nofit["status"]["info"]["gpus"]:
+            g["total"], g["used"], g["free"] = 40000.0, 39500.0, 500.0
+        regs_mixed = [
+            {"host": "pool:a100", "state": "pool", "queues": [
+                {"root": "/data/lab/pn", "jobs": "jobs/new.txt", "project": "pn"},
+            ]},
+            {"host": "h2", "state": "active", "queues": [
+                {"root": "/data/lab/pnf", "jobs": "jobs/nf.txt", "project": "pnf", "pool": "a100"},
+            ]},
+        ]
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick([h1_full2, h2_nofit], regs_mixed, self.sw, t_after + 10,
+                   move_fn=lambda to, it, pid, rsn: moves.append((to, it["jobs"])), fit_fn=busy_fit)
+        self.assertIn("jobs/new.txt", fit_calls)
+        self.assertIn("jobs/nf.txt", fit_calls)
+
+    def test_steal_probe_rotates_all_same_project_candidates_without_starvation(self):
+        """#554 Codex P2：8 条同项目已落机清单在 60s 采集间隔、每轮限探 2 条、冷却 180s 下，
+        按上次探测时刻轮转，第 4 轮（t+180，前 2 条冷却到期）仍优先探测尚未评估的第 7、8 条，绝不饿死尾部。"""
+        n_lists = 8
+        waiting_h2 = [
+            {"name": f"s{i}", "project": "pa", "root": "/data/lab/pa", "queue": f"jobs/s{i}.txt",
+             "since": self.t - 1000 + i * 10, "why": "显存不够"}
+            for i in range(n_lists)
+        ]
+        regs_h2 = [{"host": "h2", "state": "active", "queues": [
+            {"root": "/data/lab/pa", "jobs": f"jobs/s{i}.txt", "project": "pa", "pool": "a100"}
+            for i in range(n_lists)
+        ]}]
+        h1_busy = make_host_entry("h1", gpus=2, busy_gpus=2, t=self.t)
+        h2_busy = make_host_entry("h2", gpus=2, busy_gpus=2, waiting=waiting_h2, t=self.t)
+
+        probed_rounds: list[list[str]] = []
+
+        def busy_fit(pcfg, it, cands):
+            probed_rounds[-1].append(it["jobs"])
+            return {"head": it["head"] or "s", "need": {"ngpu": 1, "est_min": 60}, "hosts": {
+                h: {"ok": False, "nofit": False, "free_cards": 0, "free_vram": 20000, "same_proj": False,
+                    "load": {"running": 2, "queued": 1, "until": self.t + 3600}}
+                for h in cands
+            }}
+
+        # 按 60s 采集间隔连续跑 4 轮（t, t+60, t+120, t+180）：第 4 轮时 s0/s1 冷却已满 180s，但必须先轮到从未探测的 s6/s7
+        for step in range(4):
+            probed_rounds.append([])
+            now = self.t + step * 60
+            with mock.patch.object(LS, "primary", return_value=True):
+                P.tick([h1_busy, h2_busy], regs_h2, self.sw, now, move_fn=lambda *a: None, fit_fn=busy_fit)
+            self.assertEqual(len(probed_rounds[-1]), P.POOL_STEAL_PROBE_MAX, f"step={step} rounds={probed_rounds}")
+
+        self.assertEqual(probed_rounds[0], ["jobs/s0.txt", "jobs/s1.txt"])
+        self.assertEqual(probed_rounds[1], ["jobs/s2.txt", "jobs/s3.txt"])
+        self.assertEqual(probed_rounds[2], ["jobs/s4.txt", "jobs/s5.txt"])
+        self.assertEqual(probed_rounds[3], ["jobs/s6.txt", "jobs/s7.txt"])
+        # 第 5 轮（t+240）：全员都探过一遍，轮回最久未探的 s0/s1
+        probed_rounds.append([])
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick([h1_busy, h2_busy], regs_h2, self.sw, self.t + 240, move_fn=lambda *a: None, fit_fn=busy_fit)
+        self.assertEqual(probed_rounds[4], ["jobs/s0.txt", "jobs/s1.txt"])
+
 
 class PoolInfraTest(Base):
     def test_locate_and_worker_rm(self):

@@ -578,7 +578,11 @@ class ServeTest(unittest.TestCase):
         os.environ["LABMON_HOSTS"] = str(hf)
         try:
             post = lambda b: urllib.request.urlopen(post_req(base + "/sched/weight", json.dumps(b).encode()))  # noqa: E731
-            self.assertIn("a1 的调度权重改成 2", json.loads(post({"project": "a1", "weight": 2}).read())["msg"])
+            with mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_wd:
+                self.srv.overview.wake.clear()
+                self.assertIn("a1 的调度权重改成 2", json.loads(post({"project": "a1", "weight": 2}).read())["msg"])
+                spy_wd.assert_called_once()
+                self.assertTrue(self.srv.overview.wake.is_set())
             K.set_weight("demo-b", 1.5)
             self.assertEqual(K.sched(), {"weight": {"a1": 2, "demo-b": 1.5}})
             K.set_weight("a1", 1)
@@ -3499,6 +3503,51 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(c.collect_now(timeout=5), "cached")                    # 刚采过：不采
         c.last_end = 0
         self.assertEqual((c.collect_now(timeout=5), c.runs), ("done", 3))
+
+    def test_wake_dirty_reuses_single_round_without_double_collect(self):
+        """#554：后端写盘后调 wake_dirty()，前端紧接着发非 fresh collect_now() 应复用刚唤醒的新配置轮次，
+        绝不逼出第二轮完整采集；若变更发生在旧轮进行中，仍等待旧轮之后的新配置轮次完成。"""
+        from labmon.serve import _Collector
+        seq = []
+        entered = threading.Event()
+
+        class Slow(_Collector):
+            interval = 100
+
+            def once(self):
+                seq.append(time.time())
+                entered.set()
+                time.sleep(0.25)
+
+        c = Slow()
+        threading.Thread(target=c.loop, daemon=True).start()
+        # 等初始第 1 轮跑完进入空闲
+        with c.cond:
+            self.assertTrue(c.cond.wait_for(lambda: c.runs >= 1, 5))
+        self.assertEqual((c.started, c.runs), (1, 1))
+
+        # 场景 1：空闲时 wake_dirty() 唤醒第 2 轮，紧接着非 fresh collect_now() 复用该轮，仅跑到 runs==2，不跑第 3 轮
+        entered.clear()
+        c.wake_dirty()
+        self.assertTrue(entered.wait(5))                                        # 确认第 2 轮已开始且仍在运行中（started==2, runs==1）
+        self.assertEqual(c.collect_now(fresh=False, timeout=5), "done")
+        self.assertEqual(c.runs, 2)
+        time.sleep(0.15)                                                        # 确认不会残留 wake 标志在后台白跑第 3 轮（Codex P2）
+        self.assertEqual((c.started, c.runs), (2, 2))
+        # 紧接着再发普通 collect_now(fresh=False)（无新 dirty）：仍在 MIN_GAP 内返回 cached
+        self.assertEqual(c.collect_now(fresh=False, timeout=5), "cached")
+        self.assertEqual((c.started, c.runs), (2, 2))
+
+        # 场景 2：旧轮（第 3 轮）进行中发生 wake_dirty()：collect_now(fresh=False) 等到第 4 轮（新配置）完成，不多跑第 5 轮
+        entered.clear()
+        c.last_end = 0
+        c.wake.set()
+        self.assertTrue(entered.wait(5))                                        # 确认第 3 轮已开始且仍在运行中（started==3, runs==2）
+        c.wake_dirty()                                                          # _dirty_after = 3
+        self.assertEqual(c.collect_now(fresh=False, timeout=5), "done")
+        self.assertEqual(c.runs, 4)
+        time.sleep(0.15)
+        self.assertEqual((c.started, c.runs), (4, 4))
 
 
 class ProjectReloadTest(unittest.TestCase):

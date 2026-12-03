@@ -394,6 +394,7 @@ class _Collector:
         self.started = 0             # 已开始的采集轮数
         self.runs = 0                # 已完成的采集轮数
         self.last_end = 0.0
+        self._dirty_after = -1       # 最近一次配置/状态变更发生时的 started 轮次（需至少完成一轮在此之后开始的采集）
         self.stop = False            # 项目归档了：这一轮做完就退出线程（Server.sync）
         self.alive = False           # 采集线程起了、还没退出（start 置上，loop 退出时在 cond 里清掉）
         self.round = threading.Lock()  # 一轮采集在做时持着：停服务时等这一轮做完再释放服务租约（halt）
@@ -434,14 +435,22 @@ class _Collector:
             self.wake.wait(self.interval)
             self.wake.clear()
 
+    def wake_dirty(self) -> None:
+        """配置或状态已变更：记下变更发生时的轮次并唤醒后台立即采一轮，供前端非 fresh /collect 复用该轮而不再触发第二轮。"""
+        with self.cond:
+            self._dirty_after = self.started
+        self.wake.set()
+
     def collect_now(self, timeout: float | None = None, fresh: bool = False) -> str | None:
         """请求立即采集并等它完成：返回 "done"（这一轮做完了）、"cached"（离上一轮不到 MIN_GAP 秒，没采，拿现有快照）或 None（超时）。
         fresh：页面刚改了配置或状态，不受 MIN_GAP 限制，且要等请求之后才开始的那一轮（正在进行的那轮读的是改之前的）。"""
         with self.cond:
-            if not fresh and time.time() - self.last_end < MIN_GAP:
+            dirty_pending = self._dirty_after >= self.runs
+            if not fresh and not dirty_pending and time.time() - self.last_end < MIN_GAP:
                 return "cached"
-            n = self.started if fresh else self.runs           # 要等到完成的轮数超过它
-            self.wake.set()
+            n = self.started if fresh else (max(self.runs, self._dirty_after) if dirty_pending else self.runs)
+            if self.started <= n:
+                self.wake.set()
             return "done" if self.cond.wait_for(lambda: self.runs > n, timeout if timeout is not None else self.TIMEOUT) else None
 
 
@@ -2424,7 +2433,7 @@ class Handler(BaseHTTPRequestHandler):
                                 create=create, by=who.name, snap=snap, **extra_kw)
                 if out.get("changed"):
                     PO.tell_saved(out["pool"], create=create, old_pool=old_pm.get(pid), old_pools=old_pm, snap=snap)
-                self.board.overview.wake.set()
+                self.board.overview.wake_dirty()
                 log(f"算力池：{out['msg']}（{who.name}）")
                 return self._json(200, out)
             if act == "pools/remove":                  # 删除共有型算力池（#240）：仅内网管理员，严格 admin=True, lan=True
@@ -2442,7 +2451,7 @@ class Handler(BaseHTTPRequestHandler):
                 msg = remove_pool(pid, force=force, by=who.name, snap=snap)
                 if old_pool:
                     PO.tell_removed(old_pool, old_pools=old_pm)
-                self.board.overview.wake.set()
+                self.board.overview.wake_dirty()
                 log(f"算力池：{msg}（{who.name}）")
                 return self._json(200, {"msg": msg})
             if act == "fleet/promote":                 # 组内服务器一键登记为常驻主机（#434）：仅内网管理员，严格 admin=True, lan=True
@@ -2451,13 +2460,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(confirmed, bool):
                     raise U.Denied(400, "confirmed 要是布尔值")
                 out = PO.promote_fleet_server(sid, confirmed=confirmed, by=who.name, snap=snapshot())
-                self.board.overview.wake.set()
+                self.board.overview.wake_dirty()
                 log(f"算力池：{out['msg']}（{who.name}）")
                 return self._json(200, out)
             if act == "fleet/demote":                  # 撤回源自组内服务器的常驻主机登记（#434）：仅内网管理员，严格 admin=True, lan=True
                 sid = s("id").strip()
                 out = PO.demote_fleet_server(sid, by=who.name, snap=snapshot())
-                self.board.overview.wake.set()
+                self.board.overview.wake_dirty()
                 log(f"算力池：{out['msg']}（{who.name}）")
                 return self._json(200, out)
             if act == "agent/sync":
@@ -3018,6 +3027,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         except ConfigError as x:
             return self._json(409, {"error": str(x)})
+        self.board.overview.wake_dirty()
         log(f"调度：{msg}")
         return self._json(200, {"msg": msg})
 

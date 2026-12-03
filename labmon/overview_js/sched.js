@@ -1484,7 +1484,7 @@ async function poolAct(act, d) {
         st.busy = false;
         st.note = j.msg || `已将 ${d.v} 登记为常驻主机`;
         await poolLoadOpts(st, true);
-        collectNow(true);
+        collectNow(false);                             // 后端已 wake_dirty() 唤醒新配置采集，复用该轮不逼出第二轮（#554）
       }
     } catch (e) {
       if (PM === st && st.visit === visit) {
@@ -1510,7 +1510,7 @@ async function poolAct(act, d) {
         st.busy = false;
         st.note = j.msg || `已撤回 ${d.v} 的常驻主机登记`;
         await poolLoadOpts(st, true);
-        collectNow(true);
+        collectNow(false);                             // 复用后端刚唤醒的新配置采集轮次（#554）
       }
     } catch (e) {
       if (PM === st && st.visit === visit) {
@@ -1548,7 +1548,7 @@ async function poolAct(act, d) {
         poolLeave();
         poolMsg(j.msg || "已保存算力池配置");
         closeDrw();
-        return collectNow(true);
+        return collectNow(false);                      // 后端已 wake_dirty() 唤醒新配置采集，复用该轮避免双轮叠加等待（#554）
       }
     } catch (e) {
       if (PM === st && st.visit === visit) { st.busy = false; st.err = e.message || String(e); render(false); }
@@ -1567,7 +1567,7 @@ async function poolAct(act, d) {
         poolLeave();
         poolMsg(j.msg || "已删除算力池");
         closeDrw();
-        return collectNow(true);
+        return collectNow(false);                      // 复用后端刚唤醒的新配置采集轮次，避免双轮叠加等待（#554）
       }
     } catch (e) {
       if (PM === st && st.visit === visit) {
@@ -1726,7 +1726,7 @@ async function schedAct(act, pid) {
     try {
       await schedPost({fgo: "focus", ufgo: "unfocus", pgo: "pause", urgo: "resume"}[act], body);
       POP = null; whenBlur();
-      return collectNow(true);
+      return collectNow(false);                      // 后端 _sched 已 wake_dirty() 唤醒采集，复用本轮不逼出第二轮（#554）
     } catch (e) { if (POP) { POP.busy = false; POP.err = e.message || String(e); } }
   }
   render(false);
