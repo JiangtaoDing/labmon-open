@@ -2147,14 +2147,21 @@ def run_batch_wrapped(
         signal.signal(signal.SIGTERM, _on_batch_sig)
         signal.signal(signal.SIGINT, _on_batch_sig)
 
+    def _finish(**kw: Any) -> None:
+        # 进统一收尾前先还原原信号处理：--unassign-delay 宽限期里 Ctrl+C/SIGTERM 才能照提示中断并跳过释放（#578 审查）
+        if is_main:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+        tracker.finish(**kw)
+
     try:
         for idx, task in enumerate(tasks):
             if tracker.stop_requested:
-                tracker.finish(ok=False, rc=143)
+                _finish(ok=False, rc=143)
                 return 143
             if batch_local_sig[0]:
                 sig_rc = 128 + abs(batch_local_sig[0])
-                tracker.finish(ok=False, rc=sig_rc)
+                _finish(ok=False, rc=sig_rc)
                 return sig_rc
             jid = str(task["id"])
             cmd = list(task["cmd"])
@@ -2172,11 +2179,11 @@ def run_batch_wrapped(
                     push=True,
                 )
                 if tracker.stop_requested:
-                    tracker.finish(ok=False, rc=143)
+                    _finish(ok=False, rc=143)
                     return 143
                 if batch_local_sig[0]:
                     sig_rc = 128 + abs(batch_local_sig[0])
-                    tracker.finish(ok=False, rc=sig_rc)
+                    _finish(ok=False, rc=sig_rc)
                     return sig_rc
             step_sig = [0]
             rc = _exec_one_subproc(
@@ -2184,7 +2191,7 @@ def run_batch_wrapped(
                 tracker,
                 log_file=t_log,
                 grace_s=grace_s,
-                start_tracker=(idx == 0),
+                start_tracker=(tracker._thread is None),   # 首条启动失败时心跳还没起：交给下一条起，免得整批没有心跳（#578 审查）
                 local_sig_out=step_sig,
             )
             if rc == 0:
@@ -2194,17 +2201,17 @@ def run_batch_wrapped(
                 if first_fail_rc == 0:
                     first_fail_rc = rc
             if tracker.stop_requested:
-                tracker.finish(ok=False, rc=(rc or 143))
+                _finish(ok=False, rc=(rc or 143))
                 return rc or 143
             # 收到本地 SIGINT/SIGTERM 时无视 --continue-on-fail 立刻终止整批，沿用 run 的 finish / fail_grace 语义
             if step_sig[0] or batch_local_sig[0]:
                 sig = step_sig[0] or batch_local_sig[0]
                 sig_rc = rc if rc != 0 else (128 + abs(sig))
-                tracker.finish(ok=False, rc=sig_rc)
+                _finish(ok=False, rc=sig_rc)
                 return sig_rc
             is_last = (idx == total - 1)
             if rc != 0 and not continue_on_fail:
-                tracker.finish(ok=False, rc=rc)
+                _finish(ok=False, rc=rc)
                 return rc
             if not is_last:
                 tracker.finish_job(ok=(rc == 0), rc=rc, handover_grace=tracker.handover_grace, push=True)
@@ -2221,12 +2228,12 @@ def run_batch_wrapped(
                 if rc == 0:
                     # 末条成功时先按其自身退出码归档，再统一收尾（避免 --continue-on-fail 前序失败误覆写末条状态）
                     tracker.finish_job(ok=True, rc=0, push=False)
-                    tracker.finish(ok=True, rc=0, release_reason=rel)
+                    _finish(ok=True, rc=0, release_reason=rel)
                 else:
-                    tracker.finish(ok=False, rc=rc, release_reason=rel)
+                    _finish(ok=False, rc=rc, release_reason=rel)
                 return final_rc
     except KeyboardInterrupt:
-        tracker.finish(ok=False, rc=130)
+        _finish(ok=False, rc=130)
         return 130
     finally:
         if is_main:

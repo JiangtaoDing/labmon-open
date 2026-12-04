@@ -5199,6 +5199,42 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertEqual(body["jobs"][0]["status"], "running")
         self.assertEqual(body["task_total"], 128)
 
+    def test_cli_batch_first_start_failure_still_starts_heartbeat_for_next(self):
+        """审查回归：batch --continue-on-fail 首条命令启动失败时心跳还没起，第二条照样起心跳线程，不被当成失联。"""
+        tf = Path(self._tmp.name) / "tasks_first_bad.json"
+        tf.write_text(json.dumps([
+            {"id": "bad1", "cmd": [str(Path(self._tmp.name) / "no-such-binary")]},
+            {"id": "ok2", "cmd": [sys.executable, "-c", "print('ok')"]},
+        ]), encoding="utf-8")
+        started: list = []
+        orig_start = LE.EphemeralTracker.start
+        with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True, "warnings": []})), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True), \
+                mock.patch.object(LE.EphemeralTracker, "start", autospec=True, side_effect=lambda self: started.append(1) or orig_start(self)):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-firstbad", "--continue-on-fail", "--tasks-file", str(tf)])
+        self.assertEqual(rc, 127)
+        self.assertEqual(len(started), 1, "首条启动失败后应由第二条起心跳")
+
+    @unittest.skipUnless(hasattr(signal, "SIGINT") and threading.current_thread() is threading.main_thread(), "需要主线程收信号")
+    def test_cli_batch_unassign_delay_ctrl_c_skips_release(self):
+        """审查回归：batch --unassign-delay 正常跑完进入产物拉取宽限期后，Ctrl+C 照提示中断并跳过释放。"""
+        unassigned: list[bool] = []
+        tf = Path(self._tmp.name) / "tasks_delay.json"
+        tf.write_text(json.dumps([{"id": "d1", "cmd": [sys.executable, "-c", "print('ok')"]}]), encoding="utf-8")
+        timer = threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT))
+        with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True, "warnings": []})), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            timer.start()
+            try:
+                LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                         "--host-id", "colab-delay", "--unassign", "--unassign-delay", "4", "--tasks-file", str(tf)])
+            finally:
+                timer.cancel()
+        self.assertEqual(unassigned, [], "宽限期里 Ctrl+C 应跳过释放")
+
 
 if __name__ == "__main__":
     unittest.main()
