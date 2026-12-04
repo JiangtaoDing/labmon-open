@@ -53,6 +53,8 @@ if os.environ.get("PATH", "").split(os.pathsep)[0] != SSH_GUARD:
 
 from labmon import service as _service  # noqa: E402
 _service.MANAGER = "launchd"     # 托管配置在哪个平台都按 launchd 的读写（各用例把 PLIST 打桩到临时文件）；systemd 的用例自己换 MANAGER 与 UNIT_FILE（#164）
+from labmon import serve as _serve  # noqa: E402
+_serve._MIGRATE["started"] = True   # 测试里工作台一轮不起后台迁移线程（临时目录删掉时它可能还在写库）；测它的用例自己重置（#641）
 
 
 # ---------- 假进程 ----------

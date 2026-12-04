@@ -142,6 +142,7 @@ from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TR
                       project_host_events, records, records_sig, report, report_headers, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import cached_json, file_sig, snapshot, state_dir
+from . import store as DB
 from .store import usage_sig
 
 OFFLINE = "本机不在内网：平台与各服务器都连不上，回到内网再操作"
@@ -540,6 +541,34 @@ class Project(_Collector):
         return cached_json(self.out / "snapshot.json", None)
 
 
+_MIGRATE_LOCK = threading.Lock()
+_MIGRATE: dict = {"started": False}
+
+
+def _migrate_all() -> None:
+    """后台线程体：store.migrate_all 一次迁完，出错只记日志（下次启动再迁），不影响服务。"""
+    try:
+        n = DB.migrate_all()
+    except Exception as e:  # noqa: BLE001 — 迁移出错只记下，服务照常跑，下次启动再迁
+        log(f"旧 JSONL 这次没迁完（#511，下次启动再迁；读写时仍会按需迁）：{e!r}")
+        return
+    if any(n.values()):
+        log("旧 JSONL 迁进 labmon.db：" + "，".join(f"{k} {v} 行" for k, v in n.items()))
+
+
+def start_migrate() -> threading.Thread | None:
+    """可删（#511 迁移，2027-01-15 后可删，连同 Overview.once 里调它的那行）：本进程第一次持服务租约时，
+    后台起一个线程跑 store.migrate_all，把各项目的 history.jsonl（含已归档、不再采集的）也一次迁完（#641）。
+    只由持租约之后调用：备用看板不迁，接管租约那一轮再迁。每个进程最多起一次；返回起的线程，已起过返回 None。"""
+    with _MIGRATE_LOCK:
+        if _MIGRATE["started"]:
+            return None
+        _MIGRATE["started"] = True
+    th = threading.Thread(target=_migrate_all, name="migrate", daemon=True)
+    th.start()
+    return th
+
+
 class Overview(_Collector):
     """全局调度页：一个线程定时读各在用主机的 worker 状态。"""
 
@@ -610,6 +639,7 @@ class Overview(_Collector):
                 if LS.tick() != "primary":
                     trouble("工作台", None)
                     return
+            start_migrate()                     # 可删（#511 迁移，2027-01-15 后可删）：持租约后后台一次迁完旧 JSONL（#641）
             now_h = time.time()
             need_html = (
                 self._last_html == 0.0

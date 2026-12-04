@@ -228,7 +228,7 @@
 - 2026-12-28 `relaunch.json` 兼容读旧版纯浮点时间戳（`overview.relaunch`）：#236（2026-11-27）起写入 `{t, rc, err}`，下次拉起或清冷却即覆盖，2026-12-28 后可删。
 - 2026-12-18 #632 部署那次的迁移（`fleetops.migrate_off` 与 `serve.Fleet.tick` 里调它的那一行：把 `boot.json` 里旧的 `off` 换成带 `pending` 的 `dropped`，删登记由常设的 `finish_drops` 做）：部署后主看板的组内探测跑过一轮就删，最晚 2026-12-18。
 - 2026-12-10 全局快照 `rebalance.<proj>` 兼容读旧版单条 `dir` 字段（`rebalance._prev_dirs`）：#545（2026-12-03）起改写多方向冷却表 `dirs`，旧单条记录 30 分钟冷却窗滑出即不再存在，2026-12-10 后可删。
-- 2027-01-15 服务端历史 JSONL（`overview/events.jsonl`、`overview/hostlog/*.jsonl`、`overview/usage/*.jsonl`、项目 `.labmon/history.jsonl`）一次性自动无损迁入 SQLite `labmon.db`（`store.migrate_events` / `migrate_hostlogs` / `migrate_usage` / `migrate_history` / `migrate_all`）与冷备恢复兼容旧纯 JSONL 包自动迁移（`backup.restore`）、打包前先迁并跳过旧文件（`backup._write`、`store.is_legacy_file`）：#511 部署后主与备各运行过一轮即归档为 `*.migrated` 不再产生旧文件，2027-01-15 后可删。
+- 2027-01-15 服务端历史 JSONL（`overview/events.jsonl`、`overview/hostlog/*.jsonl`、`overview/usage/*.jsonl`、项目 `.labmon/history.jsonl`）一次性自动无损迁入 SQLite `labmon.db`（`store.migrate_events` / `migrate_hostlogs` / `migrate_usage` / `migrate_history` / `migrate_all`）、主看板持租约后第一轮后台一次迁完（`serve.start_migrate` 与 `Overview.once` 里调它的那行，备用不迁，#641）与冷备恢复兼容旧纯 JSONL 包自动迁移（`backup.restore`）、打包前先迁并跳过旧文件（`backup._write`、`store.is_legacy_file`）：#511 部署后主与备各运行过一轮即归档为 `*.migrated` 不再产生旧文件，2027-01-15 后可删。
 
 ## 各概念的口径
 

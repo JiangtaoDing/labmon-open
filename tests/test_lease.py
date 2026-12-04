@@ -161,6 +161,54 @@ class TwoServersTest(Base):
         self.assertTrue(LS.primary())
         self.assertTrue((self.d / "b" / "overview" / "snapshot.json").exists())
 
+    def _spy_migrate(self):
+        th = self._real_start()
+        self.ths.append(th)
+        return th
+
+    def test_migrate_only_when_primary(self):
+        # #641：旧 history.jsonl（不再采集的项目）由持租约的那台在第一轮后台一次迁完；备用不迁，接管那一轮再迁，每个进程只迁一次
+        self.set_lease("a-1", 0)
+        self.use("b")
+        self.assertEqual(LS.tick(), "standby")
+        hp = self.d / "b" / "projects" / "old" / "out" / ".labmon" / "history.jsonl"
+        hp.parent.mkdir(parents=True)
+        hp.write_text(json.dumps({"t": time.time(), "host": "h1", "util": 50}) + "\n")
+        ov, self.ths, self._real_start = SV.Overview([]), [], SV.start_migrate
+        mock.patch.dict(SV._MIGRATE, {"started": False}).start()
+        self.addCleanup(mock.patch.stopall)
+        with mock.patch.object(SV.DB, "migrate_all", wraps=SV.DB.migrate_all) as ma, \
+                mock.patch.object(SV, "start_migrate", side_effect=self._spy_migrate) as sm, \
+                mock.patch.object(O, "collect", return_value=None):
+            ov.once()                                                          # 备用：不迁
+            self.assertEqual((sm.called, ma.called, hp.exists()), (False, False, True))
+            self.set_lease("a-1", LS.TTL + 5)
+            ov.once()                                                          # 接管：后台迁一次
+            self.assertIsNotNone(self.ths[-1])
+            self.ths[-1].join(10)
+            ov.once()
+            self.assertIsNone(self.ths[-1])                                   # 第二轮不再起
+        self.assertEqual(ma.call_count, 1)
+        self.assertFalse(hp.exists())
+        self.assertTrue(hp.with_name("history.jsonl.migrated").exists())
+        self.assertEqual(len(SV.DB.read_history("old")), 1)
+
+    def test_migrate_error_does_not_block(self):
+        # #641：迁移出错只记日志，这一轮采集照常、服务不受影响
+        mock.patch.dict(SV._MIGRATE, {"started": False}).start()
+        self.addCleanup(mock.patch.stopall)
+        ov, self.ths, self._real_start = SV.Overview([]), [], SV.start_migrate
+        with mock.patch.object(SV.DB, "migrate_all", side_effect=RuntimeError("坏库")), \
+                mock.patch.object(SV, "log") as lg, \
+                mock.patch.object(SV, "start_migrate", side_effect=self._spy_migrate), \
+                mock.patch.object(O, "collect", return_value={"notices": []}) as co, \
+                mock.patch.object(SV.FO, "auto_tick", return_value=[]), mock.patch.object(O, "relaunch", return_value=[]), \
+                mock.patch.object(SV, "push_host_users"):
+            ov.once()
+            self.ths[-1].join(10)
+        self.assertTrue(co.called)
+        self.assertTrue(any("没迁完" in str(c.args[0]) for c in lg.call_args_list))
+
     def test_unreadable_keeps_marker(self):
         # 读不到租约（主机都连不上、不在内网）：照本机标记，不因为超过 ttl 没续上就降为备用（只有一台主机、它停机时还要能续租）
         self.assertEqual(LS.decide({str(self.wh): []}, [str(self.wh)]), "primary")
