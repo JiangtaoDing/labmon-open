@@ -913,10 +913,10 @@ const TL_MIN = 1800, TL_MAX = 60 * 86400;
 // 每页调一次 tlInit：get、set 读写本机存的设置（视图 tlv、预设 tl），now() 是页面上的“现在”，all() 给「全部」要包住的 [最早, 最晚]（经 tlSpan 算），
 // near() 给近景定宽用的任务 [[开始, 结束, 在跑或推演里排队], …]（经 tlFit 算），draw() 重画
 // key：窄屏上图例点开了没有；fw：近景上一次取的宽度档（滞回用，不存本机）；lk/lkt/last/cur：拖动与滚轮缩放平移时的布局锁（#143）
-const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, save: 0, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null};
+const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, save: 0, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, box: null, pv: null};
 function tlInit(cfg) {
   TL.cfg = cfg;
-  clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.last = null; TL.cur = null;
+  clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.last = null; TL.cur = null;
   const v = cfg.get("tlv", null); TL.v = Number.isFinite(v?.a) && Number.isFinite(v?.b) ? v : null;
 }
 // 拖动/滚轮平移或缩放期间锁住行结构（#143）：行不消失、行高与左栏宽只升不缩，松手或停止滚动后再收紧。两页共用
@@ -932,7 +932,7 @@ function tlUnlock(delay = 0) {
   clearTimeout(TL.lkt); TL.lkt = 0;
   if (!TL.lk) return;
   if (delay > 0) { TL.lkt = setTimeout(() => tlUnlock(0), delay); return; }
-  TL.lk = null;
+  TL.lk = null; TL.wh = 0;
   if (!TL.raf) TL.raf = setTimeout(() => { TL.raf = 0; TL.cfg?.draw(); }, 16);
 }
 function tlLockFlag(key, val) {
@@ -994,14 +994,40 @@ function tlView(r, persist = true) {
   t0 = Math.min(now + 30 * 86400 - span, Math.max(now - TL_MAX, t0));     // 往前最多 60 天、往后 30 天
   TL.v = {a: t0 - now, b: t0 + span - now};
   if (persist) { clearTimeout(TL.save); TL.save = setTimeout(() => TL.cfg.set("tlv", TL.v), 250); }
+  if (tlBusy()) return tlPreview();                                     // 拖着、滚着：只做变换预览，停下再画（#602）
   if (!TL.raf) TL.raf = setTimeout(() => { TL.raf = 0; TL.cfg.draw(); }, 16);   // 约一帧画一次（页面在后台时 rAF 不触发，用定时器）
+}
+// 拖动、滚轮平移缩放期间（#602）：不每帧整张重画，只把已画好的那张按新窗口做横向变换（平移、缩放）预览，左栏与右边距由一份副本盖住不动；
+// 停下（松手、滚轮停了 250ms，见 tlUnlock）后照新窗口重画一次。期间别的重画（定时刷新、开关抽屉）由各页 drawTimeline 推迟到停下
+const tlBusy = () => !!(TL.d?.moved || TL.wh);
+// 屏幕横坐标 → 时刻（滚轮缩放锚点、双击放大、悬停读数共用）：拖着、滚着时图已按当前窗口做了变换预览，按 tlRange 换算；否则按上次画的 TL.g
+function tlAt(box, cx) { const g = TL.g, r = tlBusy() ? tlRange() : g, b = box.getBoundingClientRect(); return r.t0 + (cx - b.left - g.L) / g.PW * (r.t1 - r.t0); }
+function tlPreview() {
+  const box = TL.box, svg = box?.querySelector?.(":scope > svg"), g = TL.g;
+  if (!svg || !g) return;
+  const {t0, t1} = tlRange(), a = (g.t1 - g.t0) / (t1 - t0), b = g.L + g.PW * (g.t0 - t0) / (t1 - t0) - a * g.L;
+  if (!TL.pv) {
+    const cover = svg.cloneNode(true), r = g.L + g.PW;
+    cover.style.cssText = `position:absolute;left:0;top:0;pointer-events:none;background:var(--card);`
+      + `clip-path:polygon(evenodd,0 0,${g.W}px 0,${g.W}px 100%,0 100%,0 0,${g.L}px 0,${g.L}px 100%,${r}px 100%,${r}px 0,${g.L}px 0)`;
+    box.style.position = "relative"; box.style.overflow = "hidden"; svg.style.transformOrigin = "0 0";
+    svg.style.clipPath = `inset(0px ${g.W - r}px 0px ${g.L}px)`;          // 移动的那张只留绘图区：左栏的行名不跟着拖进图里
+    box.append(cover);
+    TL.pv = {svg, cover};
+  }
+  svg.style.transform = `matrix(${a},0,0,1,${b},0)`;
+}
+function tlPreviewEnd(box) {
+  if (!TL.pv) return;
+  TL.pv.cover.remove(); TL.pv.svg.style.transform = TL.pv.svg.style.clipPath = ""; box.style.position = box.style.overflow = "";
+  TL.pv = null;
 }
 function tlZoom(f, ta) {
   const r = tlRange();
   ta = ta ?? (r.t0 + r.t1) / 2;
   tlView({t0: ta - (ta - r.t0) * f, t1: ta + (r.t1 - ta) * f});
 }
-function tlFollow() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.v = null; TL.cfg.set("tlv", null); TL.cfg.draw(); }
+function tlFollow() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.v = null; TL.cfg.set("tlv", null); TL.cfg.draw(); }
 // 时间线右上的按钮；点击由各页的 click 交给 tlClick（data-tl 换预设，data-tz 缩放或回到现在，data-tlkey 窄屏开关图例）
 function tlBar() {
   const mode = TL.cfg.get("tl", "near"), r = tlRange();
@@ -1030,7 +1056,7 @@ function tlTicks(t0, t1, n) {
 function tlBind(box) {
   if (box._tl) return;
   box._tl = 1;
-  const tAt = cx => { const b = box.getBoundingClientRect(); return TL.g.t0 + (cx - b.left - TL.g.L) / TL.g.PW * (TL.g.t1 - TL.g.t0); };
+  const tAt = cx => tlAt(box, cx);
   box.addEventListener("pointerdown", e => {
     if (e.button || !TL.g || e.target.closest("[data-tlall],[data-tz]")) return;
     TL.d = {x: e.clientX, r: tlRange(), moved: false};
@@ -1059,12 +1085,12 @@ function tlBind(box) {
     const r = tlRange(), span = r.t1 - r.t0;
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      tlLock();
+      tlLock(); TL.wh = 1;
       tlZoom(Math.exp(Math.max(-1, Math.min(1, e.deltaY * (e.deltaMode ? 0.05 : 0.01)))), tAt(e.clientX));
       tlUnlock(250);
     } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       e.preventDefault();
-      tlLock();
+      tlLock(); TL.wh = 1;
       const k = span / TL.g.PW * (e.deltaMode ? 16 : 1);
       tlView({t0: r.t0 + e.deltaX * k, t1: r.t1 + e.deltaX * k});
       tlUnlock(250);
@@ -1088,7 +1114,7 @@ function tlSvg(box, rows, o = {}) {
   // 左栏缺省宽屏 116、窄屏 82；o.lw 是行名要多宽（项目页按车道名算，#108），在缺省与上限（宽屏 200、不超过整宽的 30%；窄屏 128、不超过 34%）之间取
   const W = Math.max(300, box.clientWidth), narrow = W < 600, L0 = narrow ? 82 : 116, R = narrow ? 8 : 84;
   const L = Math.round(Math.max(L0, Math.min(lw, narrow ? 128 : 200, W * (narrow ? .34 : .3)))), PW = W - L - R;
-  TL.g = {L, PW, t0, t1};
+  TL.g = {L, PW, W, t0, t1};
   const X = t => L + PW * (t - t0) / (t1 - t0);
   const c = {t0, t1, W, L, R, PW, narrow, X, cl: t => Math.max(L, Math.min(W - R, X(t))), win: (a, b) => a != null && b != null && b > t0 && a < t1, seen};
   const rowGap = (r, i) => !i ? 0 : r.sep ? (o.sepGap ?? 4) : (r.gap ?? 2);
@@ -1143,7 +1169,9 @@ function tlSvg(box, rows, o = {}) {
 // 只列图上出现了的（seen）；里程碑与现在线各页都有，接在最后
 function tlShow(box, rows, o = {}) {
   const seen = new Set();
-  box.innerHTML = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar}) + (o.more || "");
+  TL.box = box; tlPreviewEnd(box);
+  const html = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar}) + (o.more || "");
+  if (box._tlh !== html) box.innerHTML = box._tlh = html;              // 图没变（开关抽屉、点浮窗）就不动它（#602）；box 换了新的（换页、整块重画）_tlh 为空照画
   const items = [...(o.items ? o.items(seen) : []),
     ["marker", "里程碑", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--fg)" stroke-dasharray="4 3" stroke-opacity=".6"/>`, 12)],
     ["now", "现在", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-width="1.5"/>`, 12)]];

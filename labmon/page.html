@@ -894,7 +894,7 @@ function ocPack(hid, visOc) {
   return tlRowLayout(lk.n, OCC_OTHER_LAY);
 }
 function drawTimeline() {
-  const box = document.getElementById("tlbox"); if (!box?.clientWidth) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画
+  const box = document.getElementById("tlbox"); if (!box?.clientWidth || tlBusy()) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画；拖着、滚着时停下再画（#602）
   TLH = {};
   if (!TL.lk) OC_LK.clear();
   tlBind(box); tlFrame();
@@ -1090,8 +1090,7 @@ function hostSeries(hs, hourly, valFn, c, long) {
 function tlHostHover(rect, e) {
   const info = TLH[rect.dataset.thost], g = TL.g, box = document.getElementById("tlbox");
   if (!info || !g || !box) return null;
-  const br = box.getBoundingClientRect(), f = Math.min(1, Math.max(0, (e.clientX - br.left - g.L) / g.PW));
-  const t = g.t0 + f * (g.t1 - g.t0);
+  const br = box.getBoundingClientRect(), t = tlAt(box, Math.min(br.left + g.L + g.PW, Math.max(br.left + g.L, e.clientX)));
   // 按样本自身的有效间隔（p[2]/2：逐次采样约 1.75×interval，每小时平均 45 分钟）匹配最近点，不随视窗跨度放宽，避免填充采集中断空白区
   const near = pts => { let b = null; for (const p of pts) if (!b || Math.abs(p[0] - t) < Math.abs(b[0] - t)) b = p; return b && Math.abs(b[0] - t) <= b[2] / 2 ? b : null; };
   const gp = near(info.gpuPts), cp = near(info.cpuPts), cv = cpuView(info.host);

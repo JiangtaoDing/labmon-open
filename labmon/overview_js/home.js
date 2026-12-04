@@ -462,7 +462,7 @@ tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), 
     return tlSpan(xs.map(x => x.t0), [...xs.map(x => x.t1), ...hs.map(h => h.lease_end).filter(Boolean), ...hs.map(ephemeralTtlEnd).filter(Boolean)]); },
   near: () => (TLH?.hs || []).flatMap(h => occOf(h.id)).map(x => [x.t0, x.t1, x.st === "run" || x.st === "plan"])});
 function drawTimeline() {
-  const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH) return;
+  const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH || tlBusy()) return;     // 拖着、滚着时先不画，停下再画（#602）
   tlBind(box); tlFrame();
   ensureOverviewOcc();
   const pGroups = TLH.showHost ? groupHostsByPool(TLH.hs) : [];
