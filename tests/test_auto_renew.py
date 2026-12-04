@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -683,10 +684,11 @@ class AutoRenewTest(unittest.TestCase):
                     FO.start("renew", cfg, None, ids=[sid], ack=[sid], pace=0, poll=0.01, wait_s=5,
                              ssh_poll=0.01, ssh_wait_s=5, probe=lambda x: ("idle", None), ssh_fn=lambda *a, **k: (0, "ok", ""),
                              forget_fn=lambda s: None, auto_mode="force", auto_end=round(end))
-                    for _ in range(200):
-                        if not FO.op().get("active"):
-                            break
-                        time.sleep(0.01)
+                    # 等操作线程本身退出，而不是等 op.json 的 active 变 False：r.done() 先清 active，
+                    # 线程随后才发收尾的 fleet_ops 通知，只看 active 会在通知发出前就断言（#615）。
+                    for th in threading.enumerate():
+                        if th.name == "fleet-renew":
+                            th.join(10)
                 self.assertFalse(FO.op().get("active"))
                 self.assertIsNone(FO.op().get("error"), FO.op())
 
