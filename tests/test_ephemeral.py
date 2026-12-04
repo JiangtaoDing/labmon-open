@@ -5658,6 +5658,51 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         sts = sorted(r["st"] for r in _usage_rows("colab-fastrerun") if r.get("n") == "exp1")
         self.assertEqual(sts, ["done", "failed"])
 
+    def test_same_id_rerun_lost_running_heartbeat_still_new_run(self):
+        """同名重跑：新一次运行的 running 心跳没送到、以同样的终态结束时，服务端 10 秒容差不得把它当成上一次终态的重试吞掉。"""
+        sent: list = []
+        state = {"rerun": False, "dropped": False}
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            if state["rerun"] and not state["dropped"] and any(j.get("status") == "running" for j in body.get("jobs") or []):
+                state["dropped"] = True
+                return 503, {"error": "模拟一次丢包"}
+            sent.append(json.loads(json.dumps(body)))
+            try:
+                resp, _ = EP.push(body, who="alice", t=time.time())
+            except EP.EphemeralError as e:
+                return e.code, {"error": str(e)}
+            return 200, resp
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-tolerance",
+                            interval=999, poster=post) as sess:
+                with sess.job("exp1"):
+                    pass
+                state["rerun"] = True
+                with sess.job("exp1"):
+                    pass
+        self.assertTrue(state["dropped"])
+        rows = [r for r in _usage_rows("colab-tolerance") if r.get("n") == "exp1"]
+        self.assertEqual([r["st"] for r in rows], ["done", "done"], "第二次运行的用量不得丢失")
+
+    def test_handover_heartbeat_between_jobs_is_time_bounded(self):
+        """任务交接时的同步心跳有墙钟预算：看板慢响应时 finish_job / begin_next_job 不无限等，批次能回到停止检查。"""
+        def slow(url, token, body, timeout=15.0, ca=None):
+            time.sleep(4.0)
+            return 200, {"ok": True}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_t", project="proj-a", host_id="colab-slow",
+                                     job="s1", interval=999, push_timeout=0.2, poster=slow)
+            t0 = time.monotonic()
+            tr.finish_job(ok=True, rc=0, handover_grace=600)
+            t1 = time.monotonic()
+            tr.begin_next_job("s2")
+            t2 = time.monotonic()
+        self.assertLess(t1 - t0, 2.0, "finish_job 的交接心跳应在预算内返回")
+        self.assertLess(t2 - t1, 2.0, "begin_next_job 的交接心跳应在预算内返回")
+
 
 if __name__ == "__main__":
     unittest.main()

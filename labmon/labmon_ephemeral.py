@@ -84,9 +84,11 @@ FINISH_BUDGET_S = 12.0
 FINISH_LOCK_WAIT_S = 5.0
 FINISH_RETRIES = 2
 FINISH_BACKOFF_S = 1.0
-# 同名重跑距上次开跑的最小间隔（#578）：服务端用量去重键是（任务 id + 取整到秒的起点），同一秒内同名重跑会被当成同一次运行吞掉；
-# 客户端等到上次开跑 1 秒之后再开跑，多留 0.2 秒给服务端按每跳 client_t 校准起点时的网络时延抖动。不改服务端用量表与数据契约。
-RERUN_MIN_GAP_S = 1.2
+# 同名重跑距上次结束的最小间隔（#578）。服务端一个实例内一条任务 id 一条记录，靠起点认出同一 id 的新一次运行，有两处口径：
+# 用量去重键是（任务 id + 取整到秒的起点）；_norm_jobs 把“终态相同、起点不晚于上次结束 + 10 秒”当成上次终态的重发。
+# 新一次运行的 running 心跳没送到时只剩起点能区分，所以客户端等到上次结束 10 秒之后再开跑，多留 0.5 秒给服务端
+# 按每跳 client_t 校准起点时的网络时延抖动。按总控决定只在客户端绕开，不改服务端用量表与数据契约（见 #578）。
+RERUN_AFTER_END_S = 10.5
 DEGRADED_FAIL_STREAK = 2
 DEGRADED_TIMEOUT_S = 2.0
 DEGRADED_BUDGET_S = 4.0
@@ -1126,7 +1128,7 @@ class EphemeralTracker:
         with self._lock:
             self._switch_phase_unlocked(norm)
         if push and not self._finished:
-            self.push_once(closing=False)
+            self.push_once(closing=False, budget_s=self.push_timeout)   # 主线程同步心跳有墙钟预算，看板慢响应不卡住交接与停止检查
         return norm
 
     def feed_line(self, line: str) -> None:
@@ -1289,11 +1291,15 @@ class EphemeralTracker:
                 "请检查看板地址与网络后重试，或换一个任务 id 再跑".format(jid)
             )
         with self._lock:
-            prev_start = next((h.get("start_ts") for h in self._history_jobs if h.get("id") == jid), None)
-        if prev_start is not None:
-            # 同名重跑太快：等到距上次开跑 RERUN_MIN_GAP_S 之后，让服务端用量去重键（任务 id + 起点秒）区分得开两次运行
-            wait = float(prev_start) + RERUN_MIN_GAP_S - time.time()
+            prev = next((h for h in self._history_jobs if h.get("id") == jid), None)
+        prev_ref = (prev.get("end_ts") or prev.get("start_ts")) if prev else None
+        if prev_ref is not None:
+            # 同名重跑太快：等到上次结束 RERUN_AFTER_END_S 之后再开跑，服务端才认得出这是新一次运行（见常量注释）
+            wait = float(prev_ref) + RERUN_AFTER_END_S - time.time()
             if wait > 0.0:
+                if wait > 1.0:
+                    print("[labmon-ephemeral] 同名任务 {} 刚结束，等 {:.0f} 秒再重跑，让看板区分两次运行".format(jid, wait),
+                          file=sys.stderr, flush=True)
                 time.sleep(wait)
         now = time.time()
         with self._lock:
@@ -1329,7 +1335,7 @@ class EphemeralTracker:
             self._vram_peak = None
             self._ram_peak = None
         if push and not self._finished:
-            self.push_once(closing=False)
+            self.push_once(closing=False, budget_s=self.push_timeout)   # 主线程同步心跳有墙钟预算，看板慢响应不卡住交接与停止检查
 
     def finish_job(
         self,
@@ -1348,7 +1354,7 @@ class EphemeralTracker:
             self._grace_until = None
             self._handover_until = round(now + hgrace, 3) if (hgrace is not None and hgrace > 0.0) else None
         if push and not self._finished:
-            self.push_once(closing=False)
+            self.push_once(closing=False, budget_s=self.push_timeout)   # 主线程同步心跳有墙钟预算，看板慢响应不卡住交接与停止检查
 
     def build_payload(self, *, closing: bool = False) -> Dict[str, Any]:
         return self._build_payload_acks(closing=closing)[0]
