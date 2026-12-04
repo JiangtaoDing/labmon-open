@@ -5134,6 +5134,71 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertEqual(rec["jobs"][0]["progress"], [5, 100], "终态归档照旧保留最后进度")
         self.assertEqual(rec["jobs"][0]["last_line"], "step 5")
 
+    def test_cli_batch_start_failure_goes_through_unified_finish(self):
+        """审查回归：batch 第二条命令不存在时按任务失败（127）走统一收尾：带 --unassign 照样发 closing 并释放实例，不让异常跳过收尾空烧。"""
+        unassigned: list[bool] = []
+        sent: list[dict] = []
+        tf = Path(self._tmp.name) / "tasks_badcmd.json"
+        tf.write_text(json.dumps([
+            {"id": "ok1", "cmd": [sys.executable, "-c", "print('ok')"]},
+            {"id": "bad2", "cmd": [str(Path(self._tmp.name) / "no-such-binary")]},
+        ]), encoding="utf-8")
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-badcmd", "--unassign", "--tasks-file", str(tf)])
+        self.assertEqual(rc, 127)
+        self.assertTrue(sent[-1]["closing"])
+        bad = next(j for j in sent[-1]["jobs"] if j["id"] == "bad2")
+        self.assertEqual(bad["status"], "failed")
+        self.assertEqual(len(unassigned), 1, "启动失败也应按 --unassign 释放实例")
+
+    def test_cli_batch_first_task_gpu_override_keeps_instance_default(self):
+        """审查回归：首条任务写 gpus: []（CPU 准备）、后续任务没写且没有全局 --gpus 时，后续任务与排队声明用自动探测到的卡，不被首条的空列表带走。"""
+        sent: list[dict] = []
+        tf = Path(self._tmp.name) / "tasks_gpu.json"
+        tf.write_text(json.dumps([
+            {"id": "prep", "gpus": [], "cmd": [sys.executable, "-c", "print('prep')"]},
+            {"id": "train", "cmd": [sys.executable, "-c", "print('train')"]},
+        ]), encoding="utf-8")
+        gpus = [{"index": 0, "uuid": "GPU-x", "name": "Tesla T4", "mem_total": 15360.0, "mem_used": 0.0, "util": 0.0}]
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=gpus), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-gpuov", "--tasks-file", str(tf)])
+        self.assertEqual(rc, 0)
+        first = sent[0]["jobs"]
+        self.assertEqual(next(j for j in first if j["id"] == "prep")["gpus"], [])
+        self.assertEqual(next(j for j in first if j["id"] == "train")["gpus"], [0], "排队声明应用实例默认卡")
+        last_train = [next(j for j in b["jobs"] if j["id"] == "train") for b in sent if any(j["id"] == "train" and j["status"] != "queued" for j in b["jobs"])]
+        self.assertTrue(last_train)
+        self.assertEqual(last_train[-1]["gpus"], [0], "后续任务应用实例默认卡")
+
+    def test_client_payload_drops_queued_when_still_over_limit(self):
+        """审查回归：首跳 1 条在跑 + 127 条长名排队、没有终态可删时，从队尾删排队声明，载荷不超 128 KiB，在跑任务照报。"""
+        long_dir = "/content/drive/MyDrive/" + "产" * 230
+        queued = [{"id": "排队任务" * 20 + "{:03d}".format(i), "artifact_dir": long_dir, "est_min": 60.0} for i in range(127)]
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_test", project="proj-a", host_id="colab-big",
+                                     job="当前任务" * 20, interval=999, queued_jobs=queued, task_total=128, artifact_dir=long_dir,
+                                     poster=lambda *a, **k: (200, {"ok": True}))
+            body = tr.build_payload()
+        self.assertLessEqual(len(json.dumps(body, ensure_ascii=False).encode("utf-8")), LE.PUSH_MAX_BYTES)
+        self.assertEqual(body["jobs"][0]["status"], "running")
+        self.assertEqual(body["task_total"], 128)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1345,6 +1345,19 @@ class EphemeralTracker:
                 if drop_idx is None:
                     break
                 payload["jobs"].pop(drop_idx)
+            # 没有终态可删仍超限（排队声明太多太长）：从队尾删排队声明，保住在跑任务的心跳不被 413 拒收（task_total 照旧带 k/N，#578 审查）
+            while (
+                len(payload["jobs"]) > 1
+                and len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > PUSH_MAX_BYTES
+            ):
+                drop_idx = next(
+                    (i for i in range(len(payload["jobs"]) - 1, -1, -1)
+                     if payload["jobs"][i].get("id") != active_id and payload["jobs"][i].get("status") == "queued"),
+                    None,
+                )
+                if drop_idx is None:
+                    break
+                payload["jobs"].pop(drop_idx)
         return payload
 
     @staticmethod
@@ -1977,14 +1990,25 @@ def _exec_one_subproc(
     if not cmd:
         raise RuntimeError("请提供要执行的命令（在 -- 之后）")
     log_fh = open(log_file, "a", encoding="utf-8") if log_file else None
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        start_new_session=(os.name == "posix"),
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            start_new_session=(os.name == "posix"),
+        )
+    except OSError as e:
+        # 命令不存在或没有执行权限：按任务失败（127/126）交回调用方，走统一收尾（finish / --continue-on-fail / 失败保修 / 释放），
+        # 不让异常跳过收尾把实例留着空烧（#578 审查）
+        msg = "命令启动失败：{}".format(e)
+        print("[labmon-ephemeral] " + msg, file=sys.stderr, flush=True)
+        tracker.feed_line(msg)
+        if log_fh:
+            log_fh.write(msg + "\n")
+            log_fh.close()
+        return 126 if isinstance(e, PermissionError) else 127
 
     sig_caught = [0]
     grace_timer: List[Optional[threading.Timer]] = [None]
@@ -2938,8 +2962,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             tasks = parse_batch_tasks(args.task, args.tasks_file)
             first = tasks[0]
-            default_gpus = _parse_gpus(args.gpus)
-            first_gpus = first.get("gpus") if first.get("gpus") is not None else default_gpus
             tracker = _build_tracker_from_args(
                 ap,
                 args,
@@ -2947,11 +2969,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 queued_jobs=tasks[1:],
                 task_total_override=max(len(tasks), args.batch_total or 0),
                 est_override=first.get("est_min") if first.get("est_min") is not None else args.est,
-                gpus_override=first_gpus,
                 artifact_override=first.get("artifact_dir") or args.artifact_dir,
             )
-            if default_gpus is not None:
-                tracker._default_gpus = list(default_gpus)
+            # 实例默认卡集合（--gpus，缺省自动探测）留给后续任务与排队声明；首条任务自己写的 gpus 只覆盖首条（#578 审查）
+            if first.get("gpus") is not None:
+                tracker.job_gpus = list(first["gpus"])
         except (RuntimeError, ValueError, OSError) as e:
             print("[labmon-ephemeral] {}".format(e), file=sys.stderr)
             return 2
