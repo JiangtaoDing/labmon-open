@@ -729,6 +729,7 @@ class _HttpClient:
         self._tls_server_name = _validate_tls_server_name(tls_server_name)
         self._idx = 0
         self._lock = threading.Lock()
+        self._tl = threading.local()   # 本线程最近一次拿到响应的入口（Sync 与 Poll 两个线程各记各的，#572 审查）
         self._gzip_disabled = False
         ctx: Optional[ssl.SSLContext] = None
         if ca_path:
@@ -767,14 +768,20 @@ class _HttpClient:
         with self._lock:
             return self.urls[self._idx % len(self.urls)]
 
+    def last_base(self) -> Optional[str]:
+        """本线程最近一次拿到 HTTP 响应（含错误码）的入口；另一线程轮转入口不影响它。"""
+        return getattr(self._tl, "base", None)
+
     def _rotate(self) -> None:
         with self._lock:
             if len(self.urls) > 1:
                 self._idx = (self._idx + 1) % len(self.urls)
 
-    def request(self, method: str, path: str, body: Optional[dict] = None, timeout: float = 30.0) -> Tuple[int, dict]:
+    def request(self, method: str, path: str, body: Optional[dict] = None, timeout: float = 30.0,
+                base_url: Optional[str] = None) -> Tuple[int, dict]:
         """发送 JSON 请求；sync/ack 大载荷超过 SYNC_GZIP_THRESHOLD 时自动 gzip（遇旧服务端 400/415 自动禁用 gzip 并明文重试一次）；
-        遇 409 standby 或网络错误且有多地址时自动轮转；遇 401 尝试从 token_file 热重载一次。"""
+        遇 409 standby 或网络错误且有多地址时自动轮转；遇 401 尝试从 token_file 热重载一次。
+        base_url 给出时只发往这个入口、不轮转（增量 sync 只发给确认过基线的那个入口，#572）。"""
         tried = 0
         reloaded = False
         last_err: Optional[Exception] = None
@@ -782,15 +789,10 @@ class _HttpClient:
             json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         )
         can_gzip = method == "POST" and path in ("/api/agent/sync", "/api/agent/ack")
-        is_inc_sync = bool(
-            method == "POST"
-            and path == "/api/agent/sync"
-            and isinstance(body, dict)
-            and (body.get("status_unchanged") or body.get("probe_unchanged") or body.get("probe_delta"))
-        )
-        while tried < len(self.urls):
+        n_urls = 1 if base_url else len(self.urls)
+        while tried < n_urls:
             tried += 1
-            base = self.current_url()
+            base = base_url or self.current_url()
             url = base + path
             with self._lock:
                 tok = self._token
@@ -816,8 +818,10 @@ class _HttpClient:
             try:
                 with self._opener.open(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8", "replace")
+                    self._tl.base = base
                     return resp.status, (json.loads(raw) if raw.strip() else {})
             except urllib.error.HTTPError as e:
+                self._tl.base = base
                 raw = e.read().decode("utf-8", "replace") if e.fp else ""
                 try:
                     j = json.loads(raw) if raw.strip() else {"error": str(e)}
@@ -833,19 +837,14 @@ class _HttpClient:
                     reloaded = True
                     tried -= 1
                     continue
-                if e.code == 409 and j.get("standby") and len(self.urls) > 1 and tried < len(self.urls):
+                if e.code == 409 and j.get("standby") and not base_url and len(self.urls) > 1 and tried < len(self.urls):
                     self._rotate()
-                    if is_inc_sync:
-                        # 增量 sync 切入口时绝不把旧入口基线的增量体原样发给新入口（防部署交接期命中旧版服务端），交由上层清基线全量重发
-                        return e.code, j
                     continue
                 return e.code, j
             except (urllib.error.URLError, OSError, ValueError) as e:
                 last_err = e
-                if len(self.urls) > 1 and tried < len(self.urls):
+                if not base_url and len(self.urls) > 1 and tried < len(self.urls):
                     self._rotate()
-                    if is_inc_sync:
-                        raise
                     continue
                 raise
         if last_err is not None:
@@ -1378,11 +1377,6 @@ class LabmonAgent:
             send_put_sig = ""
             self._put_sig = ""
 
-        req_url = self.http.current_url()
-        if self._ack_url is not None and self._ack_url != req_url:
-            # 看板入口已切换（如长轮询触发 409 standby 轮转），清空旧入口哈希基线强制全量发送
-            self._clear_sync_ack()
-
         base_body: Dict[str, Any] = {
             "clock": int(time.time()),
             "status_error": status_error,
@@ -1399,8 +1393,7 @@ class LabmonAgent:
         is_inc_body = False
         # 413 降级保心跳轮次、服务端从没确认过哈希（旧服务端）或本机还没有 worker/pure.py 时都发全量；
         # 哈希只用 worker/pure.py 的唯一实现，不在本文件另留一份（#572 审查）
-        wp = None if (skip_probe or minimal or not (self._ack_status_sha or self._ack_probe_sha or self._ack_probe_q_shas)) \
-            else _load_worker_pure(self.worker_home, require="probe_hashes")
+        wp = None if (skip_probe or minimal or not self._ack_url) else _load_worker_pure(self.worker_home, require="probe_hashes")
         if wp is not None:
             # Level 1：status 整份内容哈希不变跳过（含 t，保证 STALE_S 判定不漂移）
             if isinstance(status, dict) and self._ack_status_sha:
@@ -1424,26 +1417,20 @@ class LabmonAgent:
                         body.update(probe_delta=True, probe=delta_probe, probe_unchanged_queues=unchanged_qs, probe_sha=pr_sha)
                         is_inc_body = True
 
-        def _full_fallback_body() -> Dict[str, Any]:
-            return dict(base_body, status=status, probe=probe)
-
-        try:
-            code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0)
-        except (urllib.error.URLError, OSError, ValueError):
-            if is_inc_body and self.http.current_url() != req_url:
+        code, resp = 0, {}
+        if is_inc_body:
+            # 增量体只发给确认过这份基线的入口（不随 Poll 线程轮转）；那边没回 200（409 standby、网络错误等）就清掉基线、照常轮转发全量，
+            # 免得部署交接或主备切换时把省略正文的增量体发给没确认过基线（或不认这些字段）的看板
+            try:
+                code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0, base_url=self._ack_url)
+            except (urllib.error.URLError, OSError, ValueError):
+                code = 0
+            if code != 200:
+                if (code == 0 or (code == 409 and resp.get("standby"))) and self.http.current_url() == self._ack_url:
+                    self.http._rotate()   # 那个入口不可用：全量直接从下一个入口发起，不再先撞它一次
                 self._clear_sync_ack()
-                code, resp = self.http.request("POST", "/api/agent/sync", body=_full_fallback_body(), timeout=30.0)
-            else:
-                raise
-        if (
-            is_inc_body
-            and code == 409
-            and isinstance(resp, dict)
-            and resp.get("standby")
-            and self.http.current_url() != req_url
-        ):
-            self._clear_sync_ack()
-            code, resp = self.http.request("POST", "/api/agent/sync", body=_full_fallback_body(), timeout=30.0)
+        if code != 200:
+            code, resp = self.http.request("POST", "/api/agent/sync", body=dict(base_body, status=status, probe=probe), timeout=30.0)
         if code != 200 or not isinstance(resp, dict):
             if code == 413:
                 if self._batch_bytes > SYNC_MIN_BATCH_BYTES:
@@ -1484,7 +1471,7 @@ class LabmonAgent:
         if skip_probe or minimal or wh_changed:
             self._clear_sync_ack()
         else:
-            ack_url = self.http.current_url()
+            ack_url = self.http.last_base()   # 实际回这份响应的入口（本线程记的），不用会被 Poll 线程改的 current_url
             if resp.get("need_full_status"):
                 self._ack_status_sha = None
                 self._wake_sync.set()

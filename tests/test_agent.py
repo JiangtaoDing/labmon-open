@@ -2897,10 +2897,10 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         sent: list[dict] = []
         orig_req = self.agent.http.request
 
-        def spy_req(method, path, body=None, timeout=30.0):
+        def spy_req(method, path, body=None, timeout=30.0, **kw):
             if path == "/api/agent/sync":
                 sent.append(dict(body or {}))
-            return orig_req(method, path, body=body, timeout=timeout)
+            return orig_req(method, path, body=body, timeout=timeout, **kw)
 
         p1 = self._probe_doc(now)
         p2 = self._probe_doc(now + 15.0)  # 仅顶层 t 递增，其余完全不变
@@ -2919,15 +2919,15 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
             self.assertNotIn("probe_unchanged", sent[0])
 
             # 第 2 轮（15s 内）：status 不变 + probe 仅 t 变 -> 双双跳过正文且跳过重复写盘
-            orig_save = AG.save_json
+            orig_save = AG.write_atomic
             save_calls = []
 
-            def spy_save(path, data):
+            def spy_save(path, data, *a, **kw):
                 save_calls.append(Path(path).name)
-                return orig_save(path, data)
+                return orig_save(path, data, *a, **kw)
 
             with mock.patch.object(self.agent, "_run_probe_spec", return_value=p2), \
-                 mock.patch.object(AG, "save_json", side_effect=spy_save):
+                 mock.patch.object(AG, "write_atomic", side_effect=spy_save):
                 ok2, c2 = self.agent.sync_once()
             self.assertEqual((ok2, c2), (True, 200))
             self.assertTrue(sent[1].get("status_unchanged"))
@@ -2966,7 +2966,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
             # 超过 HEARTBEAT_PERSIST_S（45s）后的纯心跳必刷盘一次，确保重启不离线
             save_calls.clear()
             t_flush = time.time() + AG.HEARTBEAT_PERSIST_S + 2.0
-            with mock.patch.object(AG, "save_json", side_effect=spy_save):
+            with mock.patch.object(AG, "write_atomic", side_effect=spy_save):
                 r_flush, w_ov, w_ps = AG.sync("ag-inc", {
                     "clock": round(t_flush),
                     "status_unchanged": True, "status_sha": sent[1]["status_sha"],
@@ -3000,10 +3000,10 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         sent: list[dict] = []
         orig_req = self.agent.http.request
 
-        def spy_req(method, path, body=None, timeout=30.0):
+        def spy_req(method, path, body=None, timeout=30.0, **kw):
             if path == "/api/agent/sync":
                 sent.append(dict(body or {}))
-            return orig_req(method, path, body=body, timeout=timeout)
+            return orig_req(method, path, body=body, timeout=timeout, **kw)
 
         with mock.patch.object(AG, "_bundle_sha", return_value=None), \
              mock.patch.object(self.agent.http, "request", side_effect=spy_req):
@@ -3076,8 +3076,8 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         resps: list[dict] = []
         orig_req = self.agent.http.request
 
-        def spy_req(method, path, body=None, timeout=30.0):
-            code, resp = orig_req(method, path, body=body, timeout=timeout)
+        def spy_req(method, path, body=None, timeout=30.0, **kw):
+            code, resp = orig_req(method, path, body=body, timeout=timeout, **kw)
             if path == "/api/agent/sync":
                 sent.append(dict(body or {}))
                 resps.append(dict(resp or {}))
@@ -3500,10 +3500,10 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         sent: list[dict] = []
         orig_req = self.agent.http.request
 
-        def spy_req(method, path, body=None, timeout=30.0):
+        def spy_req(method, path, body=None, timeout=30.0, **kw):
             if path == "/api/agent/sync":
                 sent.append(dict(body or {}))
-            return orig_req(method, path, body=body, timeout=timeout)
+            return orig_req(method, path, body=body, timeout=timeout, **kw)
 
         with mock.patch.object(AG, "_bundle_sha", return_value=None), \
              mock.patch.object(self.agent, "_run_probe_spec", side_effect=[p1, p2]), \
@@ -3544,6 +3544,116 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         disk = AG._load_state("ag-inc")
         self.assertEqual(disk["status"], st)
         self.assertEqual(disk["probe"]["queues"], pr["queues"])
+
+    def test_ack_binds_to_responding_entry_when_poll_rotates_mid_request(self):
+        """#572 审查：Sync 等入口 A 的响应时 Poll 线程把入口轮转到 B，确认基线仍记在 A；下一轮增量体只发 A，B（可能是旧版）收不到残缺增量。"""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from labmon.worker import pure as WP
+
+        now = time.time()
+        st = self._status_doc(now)
+        pr = self._probe_doc(now)
+        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        a_calls: list[dict] = []
+        b_calls: list[dict] = []
+        hook = {"rotate": None}
+
+        def reply(handler, calls, with_sha):
+            n = int(handler.headers.get("Content-Length") or 0)
+            calls.append(json.loads(handler.rfile.read(n).decode("utf-8")))
+            if hook["rotate"]:
+                hook["rotate"]()                  # 模拟 Poll 线程在这一刻把共享入口轮转走
+                hook["rotate"] = None
+            resp = {"ok": True, "server_time": now, "sync_interval": 15}
+            if with_sha:
+                resp.update(status_sha=WP.sync_content_hash(st), probe_sha=WP.probe_hashes(pr)[0], probe_queue_shas=WP.probe_queue_hashes(pr),
+                            need_full_status=False, need_full_probe=False)
+            out = json.dumps(resp).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(out)))
+            handler.end_headers()
+            handler.wfile.write(out)
+
+        class _A(BaseHTTPRequestHandler):
+            def do_POST(self):
+                reply(self, a_calls, True)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        class _B(BaseHTTPRequestHandler):
+            def do_POST(self):
+                reply(self, b_calls, False)       # 旧版：不认增量字段
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv_a, srv_b = HTTPServer(("127.0.0.1", 0), _A), HTTPServer(("127.0.0.1", 0), _B)
+        ths = [threading.Thread(target=s.serve_forever, daemon=True) for s in (srv_a, srv_b)]
+        for th in ths:
+            th.start()
+        try:
+            ua, ub = f"http://127.0.0.1:{srv_a.server_address[1]}", f"http://127.0.0.1:{srv_b.server_address[1]}"
+            ag = LA.LabmonAgent([ua, ub], "ag-inc", self.agent_tok, data_root=self.work_dir.as_posix(),
+                                worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1)
+            ag._probe_spec = {"host": "ag-inc", "queues": []}
+            with mock.patch.object(ag, "_run_probe_spec", return_value=pr):
+                hook["rotate"] = ag.http._rotate
+                self.assertEqual(ag.sync_once(), (True, 200))
+                self.assertEqual(ag.http.current_url(), ub)
+                self.assertEqual(ag._ack_url, ua)
+                self.assertEqual(ag.sync_once(), (True, 200))
+            self.assertEqual(len(a_calls), 2)
+            self.assertTrue(a_calls[1].get("status_unchanged"))
+            self.assertTrue(a_calls[1].get("probe_unchanged"))
+            self.assertEqual(b_calls, [])
+        finally:
+            for s in (srv_a, srv_b):
+                s.shutdown()
+                s.server_close()
+            for th in ths:
+                th.join(timeout=3)
+
+    def test_externally_rewritten_state_is_reverified(self):
+        """#572 审查：状态文件被外部改写（正文变了、摘要字段没变）后，不再信任落盘摘要，按正文重算后要求全量补发。"""
+        from labmon.state import write_atomic
+        now = time.time()
+        st = self._status_doc(now)
+        pr = self._probe_doc(now)
+        r1, _, _ = AG.sync("ag-inc", {"clock": round(now), "status": st, "probe": pr}, t=now)
+        sf = AG._state_file("ag-inc")
+        disk = json.loads(sf.read_text(encoding="utf-8"))
+        disk["status"]["pid"] = 1
+        disk["probe"]["queues"][self.q3_mid]["marks"] = {"b1.done": 1.0, "fake.done": 2.0}
+        write_atomic(sf, json.dumps(disk))
+        r2, _, _ = AG.sync("ag-inc", {"clock": round(now + 15), "status_unchanged": True, "status_sha": r1["status_sha"],
+                                      "probe_unchanged": True, "probe_sha": r1["probe_sha"], "probe_t": now + 15}, t=now + 15)
+        self.assertTrue(r2["need_full_status"])
+        self.assertTrue(r2["need_full_probe"])
+        self.assertNotEqual(r2["status_sha"], r1["status_sha"])
+        self.assertNotEqual(r2["probe_sha"], r1["probe_sha"])
+
+    def test_merged_probe_total_size_is_bounded(self):
+        """#572 审查：清单级增量逐轮只增不删时，合并后的 probe 也不能超过单次 sync 上限；超了拒收并要求全量（全量自身受请求体上限约束）。"""
+        from labmon.worker import pure as WP
+        now = time.time()
+        pr = self._probe_doc(now)
+        with mock.patch.object(AG, "SYNC_MAX_BYTES", 6000):
+            r, _, _ = AG.sync("ag-inc", {"clock": round(now), "status": None, "probe": pr}, t=now)
+            acked, base = r["probe_queue_shas"], pr
+            for i in range(10):
+                cur = dict(base, t=now + i, queues=dict(base["queues"], **{"q:grow%d" % i: {"log_tail": ["y" * 900]}}))
+                sha, qs = WP.probe_hashes(cur)
+                delta, unch, _ = WP.build_probe_delta(cur, acked, qs)
+                r, _, _ = AG.sync("ag-inc", {"clock": round(now + i), "status": None, "probe_delta": True, "probe": delta,
+                                             "probe_unchanged_queues": unch, "probe_sha": sha}, t=now + 1 + i)
+                if r["need_full_probe"]:
+                    break
+                acked, base = r["probe_queue_shas"], cur
+            self.assertTrue(r["need_full_probe"])
+            stored = AG._load_state("ag-inc")["probe"]
+            self.assertLessEqual(len(json.dumps(stored, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 6000)
 
     def test_agent_and_pure_standalone_import_py38_clean(self):
         """确保 labmon_agent.py 与 worker/pure.py 无 labmon 包依赖且仅用 Python 3.8 兼容语法。"""

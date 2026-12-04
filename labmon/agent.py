@@ -315,6 +315,9 @@ class _HostChan:
         # 本进程内两级增量同步基线确认标记（服务端重启后初始为 False，强制下一轮全量校准）
         self.status_verified: bool = False
         self.probe_verified: bool = False
+        # 本进程最近一次写下状态文件后的 file_sig：一致时才信任落盘里的 status_sha / probe_sha / probe_queue_shas，
+        # 文件被外部改写、恢复备份或服务端重启后按正文重算（#572 审查）
+        self.saved_sig: tuple | None = None
         # 纯心跳节流跳过重盘写入时的轻量叠加层（严格受磁盘 file_sig 守卫，文件被改或删除立即失效）
         self.hb_sig: tuple | None = None
         self.hb_last_sync: float = 0.0
@@ -888,6 +891,8 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
             prev_disk = None
         prev = _apply_hb_overlay(hid, sf, prev_disk, copy_top=True) if prev_disk is not None else None
         was_offline = not isinstance(prev, dict) or (t - float(prev.get("last_sync") or 0)) > AGENT_STALE_S
+        disk_sig = file_sig(sf) if prev_disk is not None else None
+        trusted = disk_sig is not None and disk_sig == ch.saved_sig   # 落盘是本进程写的：摘要字段可直接用
 
         # 1. status：整份内容哈希（含 t，防 STALE_S 误判）与上次落盘一致才复用；缺基线或失配保留旧落盘并要求下一轮全量
         prev_st = prev_disk.get("status") if (prev_disk is not None and isinstance(prev_disk.get("status"), dict)) else None
@@ -895,7 +900,8 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         if status_unchanged_req:
             base_st_sha = None
             if prev_st is not None:
-                base_st_sha = prev_disk.get("status_sha") if isinstance(prev_disk.get("status_sha"), str) and prev_disk.get("status_sha") else sync_content_hash(prev_st)
+                cached = prev_disk.get("status_sha") if trusted else None
+                base_st_sha = cached if isinstance(cached, str) and cached else sync_content_hash(prev_st)
             status, status_sha = prev_st, base_st_sha
             if base_st_sha is not None and client_status_sha == base_st_sha:
                 status_reused = True
@@ -914,11 +920,11 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         prev_pr = prev_disk.get("probe") if (prev_disk is not None and isinstance(prev_disk.get("probe"), dict)) else None
         if prev_pr is None:
             prev_pr_sha, prev_q_shas = None, {}
-        elif isinstance(prev_disk.get("probe_sha"), str) and prev_disk.get("probe_sha") and isinstance(prev_disk.get("probe_queue_shas"), dict):
+        elif trusted and isinstance(prev_disk.get("probe_sha"), str) and prev_disk.get("probe_sha") and isinstance(prev_disk.get("probe_queue_shas"), dict):
             prev_pr_sha, prev_q_shas = prev_disk["probe_sha"], prev_disk["probe_queue_shas"]
         else:
             prev_pr_sha, prev_q_shas = probe_hashes(prev_pr)
-        probe_reused = False
+        probe_reused = probe_merged = False
         if probe_unchanged_req or probe_delta_req:
             probe, probe_sha, probe_queue_shas = prev_pr, prev_pr_sha, prev_q_shas
             ok = False
@@ -938,7 +944,7 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
                 )
                 if merge_err is None:
                     probe, probe_sha, probe_queue_shas = merged, m_sha, m_q_shas
-                    ok = True
+                    probe_merged = ok = True
             if ok:
                 need_full_probe = not ch.probe_verified   # 服务端重启后首次：本轮已核对可采纳，下一轮全量校准
             else:
@@ -976,7 +982,6 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
             log_lines = prev_disk["log"][-LOG_MAX_LINES:]
 
         # 纯心跳零变化时在 HEARTBEAT_PERSIST_S 窗口内跳过重盘重写，仅更新受 file_sig 守卫的内存心跳叠加层
-        disk_sig = file_sig(sf) if prev_disk is not None else None
         disk_last = float(prev_disk.get("last_sync") or 0) if prev_disk is not None else 0.0
         skip_persist = (
             prev_disk is not None
@@ -1023,8 +1028,18 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
                 "probe_queue_shas": probe_queue_shas,
                 "meta": clean_meta,
             }
+            raw = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))   # 同 save_json 的写法，序列化一次兼作总量核对
+            if probe_merged and len(raw.encode("utf-8")) > SYNC_MAX_BYTES:
+                # 合并后的记录也守单次 sync 上限：未变清单不随请求体计入 16 MiB，防止逐轮只增不删把落盘撑大（#572 审查）；
+                # 拒收这次合并、保留旧 probe，要求全量（全量请求自身受请求体上限约束）
+                probe, probe_sha, probe_queue_shas = prev_pr, prev_pr_sha, prev_q_shas
+                need_full_probe = True
+                ch.probe_verified = False
+                rec.update(probe=probe, probe_sha=probe_sha, probe_queue_shas=probe_queue_shas)
+                raw = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
             _agent_dir().mkdir(parents=True, exist_ok=True)
-            save_json(sf, rec)
+            write_atomic(sf, raw)
+            ch.saved_sig = file_sig(sf)
             with ch.cond:
                 ch.hb_sig = None
 
