@@ -533,7 +533,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
   <!-- 放行顺序 -->
   <div class="algo" id="a-order">
     <h3>放行顺序：按人的公平份额、focus、屏障与回填<span class="tag">admit</span></h3>
-    <p class="prose">放得下的请求不止一个时，先比人：同一人（项目主人）的几个项目的 GPU 用量合起来算一份，小的先；同一人的项目之间 focus 的先，再比用量 ÷ 权重，小的先；项目内先来先跑。大任务等不到卡时，小任务可以先插进空档，但一个请求卡在资源上等满 30 分钟就成为<b>屏障</b>：排在它后面的只有预计在它放行前跑完的才放（回填），其余让位。</p>
+    <p class="prose">放得下的请求不止一个时，先比人：同一人（项目主人）的几个项目的 GPU 用量合起来算一份，小的先；同一人的项目之间 focus 的先，再比用量 ÷ 权重，小的先；项目内先来先跑。大任务等不到卡时，小任务可以先插进空档，但一个请求卡在资源上等满 30 分钟就成为<b>屏障</b>：排在它后面的只有预计在它放行前跑完的才放（回填），其余让位。等满 4 小时的请求排到最前，用量更少的项目也不再越过它（防饿死）。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 270" role="img" aria-label="时间轴上，在跑的任务约 70 分钟后结束，届时屏障 proj-a 的大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，回填放行；3 小时的长任务会越过屏障，让位">
@@ -574,7 +574,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
         </svg>
       </div>
       <div class="legend"><span><i class="lg-lab"></i>在跑</span><span><i class="lg-lab2"></i>屏障预计的放行</span><span><i class="lg-run"></i>回填（浅色段是 ×1.2 的余量）</span><span><i class="lg-bad"></i>让位</span></div>
-      <figcaption>屏障不排到权重前面，也不让整台主机停下等它，只拦会耽误它的。屏障预计何时放行，由推演只排它一个算出（<code>shadow</code>）。</figcaption>
+      <figcaption>屏障不排到权重前面（等满 4 小时的例外），也不让整台主机停下等它，只拦会耽误它的。屏障预计何时放行，由推演只排它一个算出（<code>shadow</code>）。</figcaption>
     </figure>
     <details><summary>细节：公平份额怎么算、什么不算等待</summary><div class="in">
       <ul>
@@ -583,6 +583,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
         <li><b>占几张卡</b>（<code>card_share</code>）：独占整机算这台的全部卡，独占卡算卡数，否则 卡数 × min(1, 估计显存 ÷ 卡的显存)。几个小任务分着一张卡时不按整卡记。</li>
         <li><b>跨主机</b>：跑过的读各主机共享盘上的 <code>usage.jsonl</code>；别的主机在跑的读它们 <code>status.json</code> 里的 <code>share.run</code>（按状态里写的时刻 <code>t</code>，3 分钟内的才算，不看文件修改时间：共享盘服务器与容器的时钟可能不同）。一个项目在 29 上用得多，在别的主机上就让别的项目先。</li>
         <li><b>屏障</b>：按顺序第一个卡在资源上、等满 <code>wait_cap_min</code>（缺省 30 分钟）的请求。回填条件 <code>fits_before</code>：现在 + 预计时长 × 1.2 不晚于屏障预计放行的时刻。时长不知道的不回填；放不下的请求不成屏障；占位任务不受屏障限制。</li>
+        <li><b>防饿死</b>：屏障只拦排在它后面的。按权重折算用得更少的项目一直有请求时，每次先用掉腾出的资源，大请求永远凑不够。所以等满 4 小时（<code>STARVE_S</code>，不少于 <code>wait_cap_min</code>）的请求排到所有没等这么久的前面，它们之间仍按用量排；放得下就先放，还卡在资源上就成屏障，前后的都只许回填。</li>
         <li><b>等了多久</b>只算没被临时指令挡住的时间：pause 半小时一 resume，等待从 resume 时重新起算，不会立刻成屏障。依赖没满足的同样不算。</li>
         <li><b>不抢占</b>在跑的任务。半衰期、等待上限、各项目权重与项目级的优先、暂停写在主机清单的 <code>[sched]</code>，也能在调度卡上改，所有主机生效；项目不能越过他人给自己提优先级：权重只有管理员能改，优先（仅在本人名下多个项目之间排前）向项目主人与管理员开放，管理员下的暂停（所有主机的，或只在某几台下的）普通用户撤不掉。</li>
       </ul>

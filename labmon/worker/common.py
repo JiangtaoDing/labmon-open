@@ -111,6 +111,10 @@ MPS_MEM_RESERVE_GIB = 4.0  # Apple Silicon MPS 逻辑卡默认至少为 macOS �
 WAIT_CAP_S = 1800        # 缺省：请求卡在资源上等了这么久，排在它后面的就不能再越过它，只能回填（预计在它放行前跑完的才放）；sched.json 的 wait_cap_min 可改
 
 
+STARVE_S = 4 * 3600      # 防饿死：请求等了这么久（不少于 wait_cap），排到所有没等这么久的前面（公平份额更优先的也不例外）；还卡在资源上就成屏障，
+                         # 前后的都只许回填（admit，#586）。只防长期饿死，等得短时仍按公平份额排
+
+
 HALF_LIFE_S = 86400      # 缺省：项目之间比的 GPU 用量（卡·时）按这个半衰期衰减；sched.json 的 half_life_h 可改
 
 

@@ -50,6 +50,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.ext = {}         # 旧 gpu_queue.sh 正在跑的任务（只统计用量，不管）
         self.excl_hold = {}   # 请求 key → {cards: 为等腾空的独占任务留着的卡（UUID 列表；整机独占为 ["*"]），until: 预计腾空的时刻（hold_until）}
         self.wsince = {}      # 请求 key → (在等的任务, 开始等的时刻, 上一轮是不是被临时指令挡着)
+        self.prev_since = {}  # 重启接管时上一个 worker 状态里清单行开始等的时刻 {(root, 清单, 任务): 时刻}（load_prev；prep 第一次见时沿用，#586）
         self.info, self.gprocs, self.gp, self.cpu_prev = {}, [], [], None   # gp：这一轮 sample 认过归属的 GPU 进程（带任务引用）
         self.cpu_n = 0                        # labmon 之外的进程连着几轮占 VOID_CPU 核以上（整机独占放行前看，一轮的尖峰不算）
         self.local, self.local_t = None, 0   # 待跑任务声明的本地依赖（续租前看会不会丢）
@@ -1004,6 +1005,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             fresh = _C.time.time() - (old.get("t") or 0) <= _C.STATUS_STALE_S
             if fresh:                             # 停得不久（升级、重启接管）：找不到的起算时刻沿用；停久了别处的清单可能早变了，从头计时
                 self.dep_miss = {(p, n): t for p, n, t in old.get("dep_miss") or []}
+                # 清单行开始等的时刻同样沿用：不然每次部署重启都从头计时，屏障与防饿死门槛（STARVE_S）永远等不满（#586）；被挡着的本来就从解除时起算，不沿用
+                self.prev_since = {(w.get("root"), w.get("queue"), w["name"]): float(w["since"]) for w in old.get("waiting") or []
+                                   if w.get("kind", "queue") == "queue" and w.get("name") and isinstance(w.get("since"), (int, float))
+                                   and not w.get("held") and not w.get("dep")}
             # 要卡时停着的保活：重启那段里被拉起，接管后第一轮照样记“保活被拉起”（#124）；停久了那段里怎样说不准，不沿用
             self.ka_off, self.ka_stop_t = (True, old["ka_stop"]) if fresh and old.get("ka_stop") else (False, 0.0)
             ks = (old.get("keepalive") or {}).get("stuck") if fresh else None   # 停不了的保活：接着算，不重复记事件（#102）
@@ -1466,7 +1471,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         r["dur"], r["cut"] = self.req_dur(r), self.req_dur(r, cut=True)
         r["stall"] = self.stalled(r, self.snapshot(limits))
         fresh = not old or old[0] != r["name"] or old[2]            # 第一次见、换了任务，或上一轮被挡着
-        r["since"] = now if r["held"] or r["dep"] else (r["t"] if r["kind"] == "slot" and not old else now) if fresh else old[1]
+        prev = None if old or r["kind"] != "queue" else self.prev_since.pop((r["q"]["root"], r["q"]["jobs"], r["name"]), None)   # 重启接管：沿用上一个 worker 记的（#586）
+        r["since"] = now if r["held"] or r["dep"] else (r["t"] if r["kind"] == "slot" and not old else min(prev, now) if prev else now) if fresh else old[1]
         r["charge"] = self.cards(r["ngpu"], r["est"]["vram"], r["excl"]) * (r["dur"] or 0.0) / 60
         return r
 

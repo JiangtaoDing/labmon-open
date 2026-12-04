@@ -354,7 +354,7 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
         if scoped and w.get("project") not in projs:
             continue
         pos, start = w.get("pos"), w.get("start")
-        rank = "（排第 %d%s，预计开始 %s）" % (pos["n"], "，屏障" if pos.get("barrier") else "",
+        rank = "（排第 %d%s%s，预计开始 %s）" % (pos["n"], "，等满 %d 分钟排到最前" % pos["starve"] if pos.get("starve") else "", "，屏障" if pos.get("barrier") else "",
                                           ("马上" if start <= st.get("t", 0) + 60 else _C.now_str(start)[5:16]) if start else "—") if pos else ""
         lines.append("  等待 %s%s：%s%s%s" % (
             w.get("queue") or "单元 " + str(w.get("project")), " 的 " + w["name"] if w.get("name") else "", w.get("why") or "", rank,

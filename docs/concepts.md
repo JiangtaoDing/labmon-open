@@ -109,9 +109,9 @@
 | 100 | 容器里收不回的内存 | `worker.pure.mem_unevictable`（worker `host_info` 与组内服务器 `fleet.parse` 共用；探针 `fleet_probe.sh` 只送字段） |
 | 101 | 卡吃不满是不是真有余量；开跑给的核数给少、给多；建议核数封顶；按峰值估核数；`LABMON_CPUS` | worker 的 `gpu_slack`、`cpu_fit`（`gpu_slack`、`cpu_cls`、`cpu_budget`、`thread_cap`、`job_thread_cap`、`cpu_hist_rows`、`cpu_higher_peak`、`Worker.cpu_hints`）、`cpu_from_peak`（`estimate`、`cpu_fit`）；`cpus_export`（`Worker.cpus_for`、`cpu_fit`）；看板 `collect._host_alerts`（`collect._cpu_fit_alerts`、`collect._cpu_room_text`） |
 | 102 | 放不下的原因与原因代码；“CPU 不够”里核被谁记着；因 CPU 被挡多久才告警 | worker 的 `WHY`、`why_text`、`why_of`；`cpu_held`（`fit`、`cpu_warm`、`Worker.acct`）；放不下、tag 到上限的判定 `nofit`、`tag_full`；`Worker.note_waits`（`CPU_ALERT_S`）；看板 `collect._lane` 的 `cpu:` 告警、工作台 `alertsOf` |
-| 103 | 放行顺序 | worker 的 `fair_key`（个人共享独立机机主非抢占优先 `owner_projects`、`person_use`、`_person_weight`，真放行 `admit` 与 `forecast.simulate` 共用）、`admit`（命中机主优先写 `pos.owner_prio`）、`fits_before(t, dur_min, until)`、`shadow`、模块级 `hold_until` |
+| 103 | 放行顺序 | worker 的 `fair_key`（个人共享独立机机主非抢占优先 `owner_projects`、`person_use`、`_person_weight`，真放行 `admit` 与 `forecast.simulate` 共用）、`admit`（命中机主优先写 `pos.owner_prio`；防饿死门槛 `starve_s`（`STARVE_S`），等满的排到最前、写 `pos.starve`，#586）、`fits_before(t, dur_min, until)`、`shadow`、模块级 `hold_until` |
 | 104 | 等待中任务的排位与解释 | worker 的 `admit` 给的 `pos`、`forecast` 记的 `starts`（`pos`、`start`）；页面上 `rankTip`（overview_js/sched.js） |
-| 105 | 放行前等了多久 | worker 的 `tick` 定 `since`、`launch` 记 `wait`（`usage.jsonl`）；调度卡的平均等待 `overview.sched_view` |
+| 105 | 放行前等了多久 | worker 的 `tick` 定 `since`（`prep`；重启接管沿用上一个状态的 `load_prev` → `prev_since`，#586）、`launch` 记 `wait`（`usage.jsonl`）；调度卡的平均等待 `overview.sched_view` |
 | 106 | 调度卡 | `overview.sched_view`（`sched`、`person`、`pk`、`pw`、`_sched_person_weights`、`users.view`、`overview/usage/<主机>.jsonl`）；页面上 `schedCard`、`schedAct`，一个项目的权重胶囊 `schedW`（`W_STEPS`、`W_DEBOUNCE_MS`、`wStep`、`swCur`、`swVal`、`schedWeightSet`、`schedWeightFlush`、`schedWCommit`、`schedWCancel`）与按钮 `schedBtns`（`schedFlag`），已用 / 应得条 `shareBar`（`schedOn`、`personBar`、`schedPeople`、`pkOf`、`pwOf`、`who`）（`projSchedSec`、`SMSG`、overview_js/sched.js；`projSchedSec` 在 overview_js/project.js）；`POST /sched/…`（`serve._sched`、`records.tell`） |
 | 107 | 公平份额 | worker 的 `usage`、`card_share`（`cards`）、`share`、`own_runs`、`peers`（`share`）；一个人名下各项目的合计 `worker.pure.person_use`（worker `fair_key` 与看板调度卡 `overview.sched_view` 共用） |
 | 108 | 调度设置 | `config.sched` + 算力池 `[pools.<id>].member_weights` + 个人共享独立机机主项目 `overview._host_owner_projects` → 各主机的 `sched.json`（`overview.collect`、`owner`、`person_weight`、`owner_projects`）→ worker 的 `policy`（`POLICY`、`pw`、`owner_projects`）；改 `[sched.*]` 一行 `config._sched_set`，权重规整 `config._norm_weight_val`，页面上改项目权重 `config.set_weight`、改池成员权重 `config.save_pool` |
@@ -432,12 +432,12 @@
    实现：worker 的 `gpu_slack`、`cpu_fit`（`gpu_slack` 只取它的 low 并同步传入 `job_thread_cap` 与 `cpu_higher_peak`；类 `cpu_cls`；每条最多能给的 `cpu_budget`；同类历史基线 `cpu_hist_rows` 供 `Worker.cpu_hist_peak` 与 `cpu_higher_peak` 共用；`Worker.cpu_hints` 按快照算）、`cpu_from_peak`（`estimate` 与 `cpu_fit` 共用）；`cpus_export`（`Worker.cpus_for` 与 `cpu_fit` 共用）；看板 `collect._host_alerts`（合并同类 `collect._cpu_fit_alerts`，各台核预算那一句 `collect._cpu_room_text`）
 102. **放不下的原因与原因代码；“CPU 不够”里核被谁记着；因 CPU 被挡多久才告警**：放不下的原因（短句与整句一处列全）与原因代码（快照的 `code`，`note_waits` 按 `CPU_CODES` 认因 CPU 被挡）；“CPU 不够”里核被谁记着、是不是记账比实测多挡住的（`cpu_est` 还是 `cpu`）；因 CPU 被挡满 10 分钟才告警（只认 `CPU_ALERT_CODES`，核真被自己的任务用着的不报；等待项的 `cpu_wait`，看板只认这个字段）
    实现：worker 的 `WHY`、`why_text`、`why_of`；`cpu_held`（`fit` 也用；已回收的不算记账比实测多：`cpu_warm`，与 `Worker.acct` 共用）；放不下、tag 到上限的判定 `nofit`、`tag_full`；`Worker.note_waits`（`CPU_ALERT_S`）；看板 `collect._lane` 的 `cpu:` 告警、工作台 `alertsOf`
-103. **放行顺序**：放行顺序（先比人：同一人的几个项目用量合起来算一份；同一人的项目之间 focus、用量 ÷ 权重（放行的与成组留下资源的都当轮记上用量）、先来先跑，#23；等满 `wait_cap_min` 卡在资源上的第一个成为屏障，后面的只许回填；独占留卡上的回填同一个判定；真实放行与推演共用）
-   实现：worker 的 `fair_key`（各人合计 `person_use`）、`admit`、`fits_before(t, dur_min, until)`（截止前跑得完）、`shadow`（屏障预计何时放行）、模块级 `hold_until`（独占留卡何时腾空）
-104. **等待中任务的排位与解释**：等待中任务的排位与解释（第几、这人的用量 `puse`、优先、用量 ÷ 权重、屏障、被谁挡着；预计开始）
+103. **放行顺序**：放行顺序（先比人：同一人的几个项目用量合起来算一份；同一人的项目之间 focus、用量 ÷ 权重（放行的与成组留下资源的都当轮记上用量）、先来先跑，#23；等满 `wait_cap_min` 卡在资源上的第一个成为屏障，后面的只许回填；等满 4 小时的排到最前（防饿死，#586）；独占留卡上的回填同一个判定；真实放行与推演共用）
+   实现：worker 的 `fair_key`（各人合计 `person_use`）、`admit`（防饿死门槛 `starve_s`）、`fits_before(t, dur_min, until)`（截止前跑得完）、`shadow`（屏障预计何时放行）、模块级 `hold_until`（独占留卡何时腾空）
+104. **等待中任务的排位与解释**：等待中任务的排位与解释（第几、这人的用量 `puse`、优先、用量 ÷ 权重、屏障、等满防饿死门槛排到最前 `starve`、被谁挡着；预计开始）
    实现：worker 的 `admit` 给的 `pos`、`forecast` 记的 `starts`（状态里等待项的 `pos`、`start`）；页面上 `rankTip`（overview_js/sched.js）
-105. **放行前等了多久**：放行前等了多久（从排到队首到放行；被临时指令挡住的时间不算，解除后重新起算）
-   实现：worker 的 `tick` 定 `since`、`launch` 记 `wait`（运行中状态与 `usage.jsonl`）；调度卡的平均等待 `overview.sched_view`
+105. **放行前等了多久**：放行前等了多久（从排到队首到放行；被临时指令挡住的时间不算，解除后重新起算；worker 重启接管时沿用，#586）
+   实现：worker 的 `tick` 定 `since`（`prep`；重启接管沿用 `load_prev` 读的 `prev_since`）、`launch` 记 `wait`（运行中状态与 `usage.jsonl`）；调度卡的平均等待 `overview.sched_view`
 106. **调度卡**：调度卡（规则一句话、各项目已用 / 应得、占卡、排队、平均等待；按人分组；改权重、优先）
    实现：`overview.sched_view`（快照的 `sched`；各项目的 `person`、`pk`，普通用户经 `users.view` 仅保留本人项目并附全站活跃人数 `people_n`，#441；平均等待从本机存的用量记录 `overview/usage/<主机>.jsonl` 按 24 小时窗口算，在跑的取状态）；页面上 `schedCard`、`schedAct`，一个项目的权重胶囊 `schedW`（「权重 − ×1 +」，档 `W_STEPS`、`wStep`，#143）与按钮 `schedBtns`（优先、暂停各一个 `schedFlag`），已用 / 应得条 `shareBar`（近期在用的项目、用量和与人数 `schedOn`，按人分组时人那一行 `personBar`，几个人在用 `schedPeople`，人员键 `pkOf`、名字 `who`）（项目「管理」抽屉的 `projSchedSec` 共用，回执 `SMSG`；overview_js/sched.js，`projSchedSec` 在 overview_js/project.js）；`POST /sched/…`（`serve._sched`；暂停、恢复经 `records.tell` 告诉会话）
 107. **公平份额**：公平份额（各项目衰减的 GPU 卡·时，跨主机：各主机 `usage.jsonl` + 别的主机状态里的 `share.run` + 本机在跑的；占几张卡；按人合起来的见「放行顺序」）

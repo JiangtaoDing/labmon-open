@@ -121,6 +121,12 @@ module.exports = function register(ctx) {
     has(w[1], "排第 3"); has(w[2], "被临时指令挡住，不参与排队"); has(w[3], "已等 —"); has(w[4], "依赖还没满足，不参与排队");
     has(h, "等的 beta_prep 跑失败了", "等待表写依赖原因");
     ok(!leak(w.join("\n")), "rankTip 漏 NaN/undefined");
+    // #586 防饿死：等满门槛排到最前的屏障，与排在它后面、原本更优先的
+    const sv = run(O, `(() => { const h = D.hosts[0]; const ws = h.status.waiting.map(w => ({...w, h}));
+      ws[0] = {...ws[0], pos: {...ws[0].pos, starve: 240}}; return [rankTip(ws[0], ws), rankTip(ws[1], ws)]; })()`);
+    has(sv[0], "等满 4.0 小时，排到所有没等这么久的前面（防饿死）"); has(sv[0], "成了屏障：前后的都只放它放行前跑得完的");
+    has(sv[1], "前面的 alpha_train_s2 已等满 4.0 小时，排到最前（防饿死）");
+    ok(!leak(sv.join("\n")), "防饿死 rankTip 漏 NaN/undefined");
   });
   t("overview", "调度卡：规则一句话短，算法细节（减半）只在 ⓘ 的提示里；权重、优先、暂停", () => {
     const h = run(O, "schedCard()"); clean(h, "调度卡");

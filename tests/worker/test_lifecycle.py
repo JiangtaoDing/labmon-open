@@ -470,6 +470,31 @@ class LocalDepsTest(WorkerBase):
         self.assertIn("stage", kinds())
 
 
+class SinceRestartTest(UnitBase):
+    """#586：worker 重启接管（状态没过期）时，清单行开始等的时刻沿用上一个 worker 记的，屏障与防饿死门槛不因每次部署重启从头计时；
+    被临时指令、依赖挡着的照旧从解除时起算；状态过期了从头计时。"""
+
+    def test_since_survives_restart(self):
+        qa, qb, qc = self.hosts.queues({"a": ["big|true   # gpus=0"], "b": ["held_one|true   # gpus=0"], "c": ["fresh_one|true   # gpus=0"]}, "pa")
+        for n in ("a", "b", "c"):
+            self.hosts.register("t", n, "pa")
+        now = self.hosts.now()
+        wt = lambda q, name, since, **kw: dict({"kind": "queue", "root": q["root"], "queue": q["jobs"], "project": "pa", "name": name, "why": "等",
+                                                "since": since, "held": None, "dep": None}, **kw)
+        waiting = [wt(qa, "big", now - 5 * 3600), wt(qb, "held_one", now - 5 * 3600, held="pause"), wt(qc, "other_name", now - 5 * 3600)]
+
+        def since_after_restart(age):
+            self.hosts.status("t", age=age, waiting=waiting)
+            w = self.hosts.worker("t")
+            return {r["name"]: now - r["since"] for r in (w.prep(r, now, {}) for r in w.requests(w.registry(), False)[1])}
+        got = since_after_restart(0)
+        self.assertAlmostEqual(got["big"], 5 * 3600, delta=1)             # 沿用
+        self.assertAlmostEqual(got["held_one"], 0, delta=1)               # 上一个 worker 那里被挡着：从现在起算
+        self.assertAlmostEqual(got["fresh_one"], 0, delta=1)              # 上一个 worker 没见过这一行
+        got = since_after_restart(self.m.STATUS_STALE_S + 60)
+        self.assertAlmostEqual(got["big"], 0, delta=1)                    # 停久了：从头计时
+
+
 class IdleSleepTest(UnitBase):
     """#164：跑空登记满 IDLE_REG_S（2 天）自动休眠：不摘登记、每轮只 stat 清单文件（不读 .env、状态目录、清单正文）；
     清单文件变动或重新 worker add 自动醒来；worker 重启从 status.json 恢复休眠态；

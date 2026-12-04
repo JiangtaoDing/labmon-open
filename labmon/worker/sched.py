@@ -692,22 +692,32 @@ def fair_key(r, focus, pol, use, tot=None):
     return (not_owner, mine / pw, p not in focus, use.get(p, 0.0) / (pol["w"].get(p) or 1.0), r["since"])
 
 
+def starve_s(pol):
+    """防饿死门槛（秒）：STARVE_S，不少于屏障门槛 pol["cap"]。admit 用它排序，命中的写进 pos.starve（分钟）给看板与 worker status 解释。"""
+    return max(_C.STARVE_S, pol["cap"])
+
+
 def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None):
     """一轮放行的规则（tick 真放行与 simulate 推演共用，规则只在这一处）。每次取排在最前的一个（fair_key）：个人共享机上先放机主项目（非抢占优先），再比人（同一人的几个项目的用量合起来 ÷ 人员权重）；
     同一人的项目之间 focus 的先，再比衰减后的 GPU 用量 ÷ 权重（use，卡·时；pol["w"] 里没写的为 1），小的先，放行一个就记上它预计的卡·时（r["charge"]），
     成组成员留下资源（place 的原因代码 gang_hold，记在 r["code"]）同样记上：留着就占着，后面的按记上之后的排；
     项目内先来先跑。独占任务不另排前面，轮到它时才留卡（place 里）。等得久不另排前面（否则单卡跑长任务时轮到的总是等了一整个任务的那个，
-    权重不起作用），只防被越过：place(r) 放行返回 None，否则返回 (原因, 是否卡在资源上)；按这个顺序第一个卡在资源上又等满 pol["cap"] 的
+    权重不起作用；等满防饿死门槛的除外，见下），只防被越过：place(r) 放行返回 None，否则返回 (原因, 是否卡在资源上)；按这个顺序第一个卡在资源上又等满 pol["cap"] 的
     成为屏障，shadow(r) 给它预计最早能放行的时刻，排在它后面的（占位任务除外）只有预计在那之前跑完的才放（回填，fits_before），其余让位。
+    防饿死（#586）：等满 starve_s(pol)（STARVE_S，不少于 cap）的请求（占位任务除外）排到所有没等这么久的前面，它们之间仍按 fair_key；
+    公平份额更优先的项目不断用掉腾出的资源时，等得再久的大请求也凑不够资源，屏障只拦排在它后面的挡不住这种情况。
     before(r, left) 可选：在调用 place(r) 前传入当前剩余待评估请求列表 left（供真放行与推演统一计算动态 GPU 核预留）。
     返回没放行的 [(请求, 原因, 排位)]：排位 {n 在没放行的里排第几, puse 轮到它时这人的有效用量（用量 ÷ 人员权重）, pw 人员权重（仅非 1 时附带）, owner_prio 机主非抢占优先（仅生效且命中时为 True）, focus, ratio 轮到它时项目的 用量÷权重, barrier 是屏障,
-    behind 被哪个屏障挡着 [项目, 任务]}，看板的等待表据此逐条解释。"""
+    starve 等满防饿死门槛、排到了最前（门槛分钟数，仅命中时附带）, behind 被哪个屏障挡着 [项目, 任务]}，看板的等待表据此逐条解释。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
     has_owner_prio = bool(pol.get("owner_projects"))
+    hold = lambda r: r["kind"] == "queue" and _C.is_hold(r["name"])
+    sv = starve_s(pol)
+    starving = lambda r: now - r["since"] >= sv and not hold(r)
     while left:
         tot = person_use(pol, use)
         key = lambda r: fair_key(r, focus, pol, use, tot)
-        r = left.pop(min(range(len(left)), key=lambda i: key(left[i])))
+        r = left.pop(min(range(len(left)), key=lambda i: (not starving(left[i]), key(left[i]))))
         not_owner, puse, not_focus, ratio, _ = key(r)
         pk = (pol.get("own") or {}).get(r["project"])
         pw = _person_weight(pol, pk)
@@ -716,12 +726,15 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None)
             pos["owner_prio"] = True
         if abs(pw - 1.0) >= 1e-9:
             pos["pw"] = round(pw, 3)
-        if barrier and not (r["kind"] == "queue" and _C.is_hold(r["name"])):
+        if starving(r):
+            pos["starve"] = round(sv / 60)
+        if barrier and not hold(r):
             if until is False:
                 until = shadow(barrier)            # 后面有请求才推（推演里只排屏障一个时不再往下推）
             if not fits_before(now, r.get("dur"), until):
-                out.append((r, "让位：%s 的 %s 已等 %d 分钟（等了 %d 分钟以上的不再被越过%s）" % (
-                    barrier["project"], barrier["name"], (now - barrier["since"]) / 60, pol["cap"] / 60,
+                out.append((r, "让位：%s 的 %s 已等 %d 分钟（%s%s）" % (
+                    barrier["project"], barrier["name"], (now - barrier["since"]) / 60,
+                    "等了 %d 分钟以上的排到最前、谁都不再越过它" % (sv / 60) if starving(barrier) else "等了 %d 分钟以上的不再被越过" % (pol["cap"] / 60),
                     "；它预计 %s 能放行，这之前跑得完的才放" % _C.now_str(until)[5:16] if until else ""),
                     dict(pos, behind=[barrier["project"], barrier["name"]])))
                 continue

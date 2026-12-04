@@ -215,6 +215,15 @@ class SimulateTest(unittest.TestCase):
         self.assertEqual(out["small"][:2], (0.0, 10.0))
         self.assertEqual(out["slow"][:2], (20.0, 50.0))
 
+    def test_starving_barrier_in_forecast(self):
+        # #586：lo 用得少、一条清单接连要 16 GiB；g 要 30 GiB、已等 5 小时。以前 r1 跑完后 lo 每一行都先放，g 等 lo 的清单跑空（第 200 分钟）；
+        # 推演与真放行同一份 admit：g 等满防饿死门槛排到最前，r1 跑完当时就放
+        lo = [self.job("lo%d" % i, 16.0, 60) for i in range(1, 4)]
+        out, _ = self.run_([(0, "A", 40000.0)], [self.ran("r", "r1", 20, 30000.0)],
+                           [self.q("lo", lo, since=60), self.q("g", [self.job("g1", 30.0, 30)], since=5 * 3600)], use={"g": 10.0})
+        self.assertEqual(out["g1"][:2], (20.0, 50.0))
+        self.assertEqual(out["lo1"][0], 50.0)
+
     def test_unknown_duration_not_zero(self):
         # 时长不明的 a1 排上后不知道何时结束：同队列的 a2 与要等它腾显存的 b1 都排不上、写明原因（以前按 0 分钟算，几个都挤在同一刻）；
         # 放得下的 c1 照排
