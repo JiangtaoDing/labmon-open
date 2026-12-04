@@ -464,6 +464,39 @@ class HistLogTest(UnitBase):
         x.queue_durs(qs)
         self.assertEqual((w.durs, w.qest), (x.durs, x.qest))
 
+    def test_running_job_deps_in_durs_key(self):
+        """在跑的单元申请不在任何清单里：它同类的新行也要让缓存键变（推演重推，run_end 跟着变）。"""
+        now = time.time()
+        self.hosts.usage("h0", sorted(self.rows(50, "h0", now - 600, 2), key=lambda r: r["t1"]))
+        w = self.w
+        w.reload_hist()
+        w.running["s1"] = {"key": "s1", "kind": "slot", "name": "u_1_s9", "project": "pz", "t0": now - 600, "gpus": [], "use": {}, "est_min": 30, "tag": None}
+        w.queue_durs([])
+        k0 = w.durs_key
+        self.hosts.usage("h0", [usage_row("u_1_s3", "pz", now - 3000, now - 60, est_min=30, rc="0")])
+        w.reload_hist()
+        w.queue_durs([])
+        self.assertNotEqual(w.durs_key, k0)
+
+    def test_decay_acc_window(self):
+        """30 天窗口：worker 一直开着，累计进去的行滑出窗口后不再计（与整份重算时的过滤一样）。"""
+        import random
+        M = self.m
+        rnd = random.Random(5)
+        hl, now, win = 720 * 3600.0, 1.7e9, 30 * 86400
+        rows = []
+        for _ in range(200):
+            b = now - rnd.uniform(-200, 35 * 86400)
+            rows.append((rnd.choice(["pa", "pb", "pc", "pd"]), rnd.choice([1, 2]), b - rnd.uniform(60, 86400), b))
+        acc = M.DecayAcc(hl, now, win)
+        for r in rows:
+            acc.add(*r, now)
+        for t in (now, now + 2 * 86400, now + 20 * 86400, now + 40 * 86400):
+            want, got = M.usage([r for r in rows if r[3] > t - win], t, hl), acc.value(t)
+            self.assertEqual(sorted(want), sorted(got))
+            for p in want:
+                self.assertAlmostEqual(got[p], want[p], delta=1e-7 * max(1.0, want[p]))
+
     def test_decay_acc_matches_usage(self):
         import random
         M = self.m

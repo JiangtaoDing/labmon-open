@@ -1,5 +1,6 @@
 """worker 资源估计、时长估计、记账与准入（place / admit）、公平份额与 CPU 诊断。"""
 import glob
+import heapq
 import json
 import itertools
 import math
@@ -40,19 +41,37 @@ def usage(rows, t, hl, base=None):
 class DecayAcc:
     """usage 的增量版（份额里各主机跑完的那部分，#612；同时序库的增量聚合）：加入时已结束的行按 n·(e^{k(b−t0)} − e^{k(a−t0)}) 累加到各项目，
     取值时乘 e^{−k(t−t0)}/(k·3600)，与 usage 逐行算的一样；加入时还没结束的（主机时钟偏差）留在 late 里每次照 usage 算。
-    参考时刻 t0 在 k·(t−t0) 超过 50 时挪到 t（各项目同乘一个因子），指数不溢出。"""
+    参考时刻 t0 在 k·(t−t0) 超过 50 时挪到 t（各项目同乘一个因子），指数不溢出。
+    window（秒）给了时只算结束在 t − window 之后的：取值时把滑出窗口的行（按结束时刻的小顶堆）减掉，项目的行都滑出了就不再列出（同整份重算时的过滤）。"""
 
-    def __init__(self, hl, t0):
+    def __init__(self, hl, t0, window=None):
         self.hl, self.k, self.t0, self.s, self.late = hl, math.log(2) / hl, t0, {}, []
+        self.window, self.q, self.cnt = window, [], {}
+
+    def _w(self, n, a, b):
+        return n * (math.exp(self.k * (b - self.t0)) - math.exp(self.k * (a - self.t0))) if b > a else 0.0
 
     def add(self, p, n, a, b, now):
+        if self.window is not None and b <= now - self.window:
+            return
         if b > now:
             self.late.append((p, n, a, b))
             return
-        v = n * (math.exp(self.k * (b - self.t0)) - math.exp(self.k * (a - self.t0))) if b > a else 0.0
-        self.s[p] = self.s.get(p, 0.0) + v
+        self.s[p] = self.s.get(p, 0.0) + self._w(n, a, b)
+        self.cnt[p] = self.cnt.get(p, 0) + 1
+        if self.window is not None:
+            heapq.heappush(self.q, (b, p, n, a))
 
     def value(self, t):
+        if self.window is not None:
+            cut = t - self.window
+            while self.q and self.q[0][0] <= cut:
+                b, p, n, a = heapq.heappop(self.q)
+                self.s[p] -= self._w(n, a, b)
+                self.cnt[p] -= 1
+                if not self.cnt[p]:
+                    del self.s[p], self.cnt[p]
+            self.late = [x for x in self.late if x[3] > cut]
         if self.k * (t - self.t0) > 50:
             f = math.exp(-self.k * (t - self.t0))
             self.s, self.t0 = {p: v * f for p, v in self.s.items()}, t
@@ -1783,9 +1802,9 @@ class SchedMixin:
                     memo[k] = estimate(self.hist, dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]),
                                        live=live, resets=rs, deps=de)
                 est[n] = memo[k]
-        for k, j in self.running.items():         # 在跑任务的预计结束（run_end 经 dur_k）也随这几组变
+        for k, j in self.running.items():         # 在跑任务的预计结束（run_end 经 dur_k）也随这几组变：按它自己的并行数算一遍，记下用到的组
             if k in rk:
-                self.dur_k(j, dd)
+                self.dur_k(j, dd)(rk[k])
         self.durs_key = ((ixd.uid, ixd.ver(dd), ixe.uid, ixe.ver(de)),) + key[1:]
 
     def k_now(self):
@@ -1977,7 +1996,7 @@ class SchedMixin:
         acc = getattr(self, "hacc", None)
         new, self.hacc_at = self.hist_since(getattr(self, "hacc_at", None) if acc is not None and acc.hl == hl else None)
         if new is None:
-            acc = self.hacc = DecayAcc(hl, now)
+            acc = self.hacc = DecayAcc(hl, now, 30 * 86400)
             new = self.hist
         for x in new:
             if x.get("shared_hist"):
@@ -1985,7 +2004,7 @@ class SchedMixin:
             # 只认记了 project 的行（看板的项目 id）：没记的旧行按目录名猜出来的（如 project-a）与项目 id 对不上，
             # 份额里会冒出幽灵项目，所以不计（只留给估时用，hist_key）；半衰期 12 小时，它们很快就不起作用
             n, p = x.get("cards"), x.get("project")
-            if n and p and x.get("t1") and x["t1"] > now - 30 * 86400:
+            if n and p and x.get("t1"):                # 30 天前结束的不算（DecayAcc 的窗口，滑出的取值时减掉）
                 acc.add(p, n, x["t0"], x["t1"], now)
         return acc.value(now)
 
