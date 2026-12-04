@@ -335,6 +335,11 @@ class PreviewTest(unittest.TestCase):
                     self.assertIsNotNone(ov["fleet"])
                 if who in ("user", "empty"):
                     self.assertEqual(ids, ["proj-a"] if who == "user" else [])
+                else:       # 管理员只看本人与无主项目（users.admin_projects，#479）：预览得给 boss 留一个，项目页才打得开
+                    self.assertEqual(ids, ["proj-b"])
+                self.assertEqual(sorted(ids), sorted(p["id"] for p in ov.get("projects") or []))
+                for i in ids:
+                    self.assertTrue(Path(out, "p", i, "index.html").is_file(), f"p/{i}/index.html")
                 self.assertNotIn("假口令", json.dumps(me, ensure_ascii=False))
 
     def test_main_removes_tmp_dir(self):

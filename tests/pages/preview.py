@@ -106,7 +106,8 @@ def _accounts(U, who: str):
         U.set_avatar("amy", _demo_avatar_png((93, 202, 165)))
     from labmon import projects as PJ
     from labmon.state import save_json
-    for pid, owner in (("proj-a", "amy"), ("proj-b", "bob"), ("proj-old", "amy")):
+    # 管理员日常只看本人与无主项目（users.admin_projects，#479），proj-b 归 boss，--as admin/public 才有项目页可看
+    for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-old", "amy")):
         f = PJ.cfg_file(pid)
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(f'[project]\nid = "{pid}"\n')
@@ -338,7 +339,7 @@ def main() -> None:
         except OSError as e:
             sys.exit(f"端口 {a.port} 用不了（{e.strerror or e}），换一个 --port")
         print(f"预览：http://127.0.0.1:{a.port}{pfx}/  （目录 {out}，退出时删除）")
-        print(f"路由：#/  #/host/{hosts[0] if hosts else '<id>'}  #/p/{ids[0] if ids else '<id>'}  #/fleet  #/me  #/fleet/people  /login（--as {a.who}）", flush=True)
+        print(f"路由：#/  #/host/{hosts[0] if hosts else '<id>'}  {'  '.join('#/p/' + i for i in ids) or '（这身份没有可见项目）'}  #/fleet  #/me  #/fleet/people  /login（--as {a.who}）", flush=True)
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
