@@ -864,12 +864,19 @@ class EphemeralTracker:
         with self._lock:
             return self._phase
 
+    def _switch_phase_unlocked(self, phase: str) -> None:
+        """切换阶段的唯一入口（set_phase 与日志 PHASE 行共用，#576）：从准备阶段切回 running 时丢掉准备期留下的进度
+        （如下载打的 PROGRESS 1/1），免得看板把它当成训练已有步进、不再报 noprogress。"""
+        if phase == "running" and self._phase != "running":
+            self._progress = None
+        self._phase = phase
+
     def set_phase(self, phase: str, *, push: bool = False) -> str:
         """动态切换当前运行阶段（Notebook 或自定义脚本常用）；push=True 时立即触发一次在线心跳。"""
         norm = normalize_phase(phase, allow_none=False)
         assert norm is not None
         with self._lock:
-            self._phase = norm
+            self._switch_phase_unlocked(norm)
         if push and not self._finished:
             self.push_once(closing=False)
         return norm
@@ -886,7 +893,7 @@ class EphemeralTracker:
             if pr is not None:
                 self._progress = pr
             if ph is not None:
-                self._phase = ph
+                self._switch_phase_unlocked(ph)
             self._last_line = clean[:LAST_LINE_MAX]
             self._log_mtime = now
 

@@ -4137,6 +4137,23 @@ class EphemeralPhaseTest(unittest.TestCase):
         self.assertFalse(any(k.startswith("noprogress:") for k in keys2), f"staging 不应触发 noprogress：{keys2}")
         self.assertIn(f"log_silent:dl_stuck:{int(t0)}:1h", keys2, f"staging 日志静默 90m 应触发 log_silent:1h 阶梯：{keys2}")
 
+    def test_client_drops_prep_progress_when_switching_to_running(self):
+        """审查回归：准备阶段打过的进度（如下载 PROGRESS 1/1）在切回 running 时丢掉，日志 PHASE 行与 set_phase 两个入口一致。"""
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            for via_log in (True, False):
+                tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_test", project="proj-a", host_id="colab-pp",
+                                         job="job_pp", interval=999, phase="staging", poster=lambda *a, **k: (200, {"ok": True}))
+                tr.feed_line("PROGRESS 1/1 weights downloaded")
+                self.assertEqual(tr.build_payload()["jobs"][0]["progress"], [1, 1])
+                if via_log:
+                    tr.feed_line("PHASE running")
+                else:
+                    tr.set_phase("running")
+                self.assertIsNone(tr.build_payload()["jobs"][0]["progress"], via_log)
+                tr.feed_line("PROGRESS 3/100")
+                tr.set_phase("running")                      # 已在 running 再设一次不清
+                self.assertEqual(tr.build_payload()["jobs"][0]["progress"], [3, 100])
+
     def test_first_seen_in_staging_with_zero_progress_still_deducts_prep(self):
         """审查回归：第一次采到就在 staging 且带 0/N 进度，准备耗时照样扣掉，切回 running 不立刻超估时、不误报 noprogress。"""
         t0 = 1793950000.0
