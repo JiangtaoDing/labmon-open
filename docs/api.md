@@ -392,7 +392,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 ## 问题报告
 
-- `POST /api/report` 需要 `project` 作用域。JSON 字段 `title`（现象，最多 200 字）和 `evidence`（证据，最多 12000 字）必填，`kind`（可选问题分类：`bug` / `friction` / `idea`，缺省为空以兼容旧客户端与历史记录）、`project`、`host`、`occurred`（发生时刻，epoch 秒）可省略。报告人取登录身份，提交时间由看板记录。普通用户只能指定自己的项目和能看见的主机（含本人有权使用的算力池入口 `pool` / `pool:<id>`），24 小时内最多交 10 份（`records.REPORT_DAY`，#18），多了回 429、写明多久后能再交；管理员不受限。成功回 201，含 `report_id` 及命令行输出。备用看板回 409 standby。
+- `POST /api/report` 需要 `project` 作用域。JSON 字段 `title`（现象，最多 200 字）和 `evidence`（证据，最多 12000 字）必填，`kind`（可选问题分类：`bug` / `friction` / `idea`，缺省为空以兼容旧客户端与历史记录）、`project`、`host`、`occurred`（发生时刻，epoch 秒）可省略。报告人取登录身份，提交时间由看板记录。普通用户只能指定自己的项目和能看见的主机（含本人有权使用的算力池入口 `pool` / `pool:<id>`），24 小时内最多交 30 份（`records.REPORT_DAY`，#18），多了回 429、写明多久后能再交；管理员不受限。成功回 201，含 `report_id` 及命令行输出。备用看板回 409 standby。
 - `POST /api/report/triage` 需要管理员的 `admin` 作用域（`admin=True`），仅主节点可写（经 `_standby` 与 `lease.need` 保护，备用看板回 409 standby）。JSON 字段 `report_id`（必填，目标报告编号，不存在回 404）、`status`（必填：`accepted` / `duplicate` / `out_of_scope` / `wontfix` / `need_info`）、`note`（可选一句话说明，最多 200 字，传空串可清空）、`issue`（可选关联公开 Issue 编号，正整数）。写入后追加一条 `report_triage` 审计日志并返回 `{"rc":0,"out":"…","report_id":"R-…","triage":{"status":"…","by":"…","t":…}}`。命令行复用同一接口：`labmon report triage <report_id> <status> [--issue N] [--note "..."]`。
 - 管理员在「记录 → 问题报告」按报告编号查询原文、查看分类徽标，并可通过行内「处置 / 改处置」弹窗更新回执；普通用户在「记录 → 问题报告」仅能看到本人提交的报告及最新处置回执（后端 `users.visible` 强制按 `reporter == who.name` 过滤，严格隔离他人报告）。记录保留一年，随冷备保存。报告里的文字用于核实问题，提交前去掉口令、令牌及其他秘密。
 - `GET /api/reports` 需要管理员的 `reports` 作用域，回 `{"reports":[{"report_id":"R-…","reporter":"账号","t":1794551400}]}`。这个作用域只读报告元数据，可长期使用；`admin` 令牌也可访问。备用看板回 409 standby。

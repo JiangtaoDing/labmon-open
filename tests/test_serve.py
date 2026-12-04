@@ -818,6 +818,7 @@ class AuthTest(unittest.TestCase):
             self.assertTrue(json.loads(self.call(index, tok=watcher)[2])["standby"])
             self.assertTrue(json.loads(self.call(path, body, tok=amy)[2])["standby"])
         # 每个普通账号 24 小时最多 REPORT_DAY 份（#18）：再交 429，管理员不受限
+        self.assertEqual(RC.REPORT_DAY, 30)
         with mock.patch.object(RC, "REPORT_DAY", 2):
             self.assertEqual(self.call(path, body, tok=amy)[0], 201)
             status, _, raw = self.call(path, body, tok=amy)
