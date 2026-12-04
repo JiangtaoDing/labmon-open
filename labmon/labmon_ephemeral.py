@@ -869,10 +869,11 @@ def _payload_bytes(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
 
-def _fit_payload(payload: Dict[str, Any], *, active_id: Optional[str], unacked: set) -> None:
+def _fit_payload(payload: Dict[str, Any], *, active_id: Optional[str], unacked: set, merged: bool) -> None:
     """把心跳载荷压到服务端 PUSH_MAX_BYTES 以内的唯一实现（#578），没超限不动。
     在跑任务与终态未确认的任务（unacked）绝不删，依次：已确认的 done、已确认的 failed 去掉末行与进度
-    → 从队尾删排队声明（看板照 task_total 展示 k/N）→ 从最早删已确认的终态 → 较早的未确认终态去掉末行与进度（保留最新一条）。
+    → 从队尾删排队声明（看板照 task_total 展示 k/N）→ 从最早删已确认的终态（只在 merged，即服务端按同实例合并保留历史时；
+    否则删了看板就丢了这条，k/N 回退）→ 较早的未确认终态去掉末行与进度（保留最新一条）。
     batch 启动前已按最坏情况拒绝放不下的批次（check_batch_payload），最后一步只是兜底。"""
     size = _payload_bytes(payload)
     if size <= PUSH_MAX_BYTES:
@@ -903,7 +904,8 @@ def _fit_payload(payload: Dict[str, Any], *, active_id: Optional[str], unacked: 
         if size <= PUSH_MAX_BYTES:
             return
     drop([i for i in range(len(jobs) - 1, -1, -1) if jobs[i].get("status") == "queued" and jobs[i].get("id") != active_id])
-    drop([i for i in range(len(jobs)) if jobs[i] is not None and acked_terminal(jobs[i])])
+    if merged:
+        drop([i for i in range(len(jobs)) if jobs[i] is not None and acked_terminal(jobs[i])])
     jobs[:] = [it for it in jobs if it is not None]
     if _payload_bytes(payload) > PUSH_MAX_BYTES:
         strip([it for it in jobs if it.get("id") in unacked and it.get("id") != active_id][:-1])
@@ -1273,6 +1275,10 @@ class EphemeralTracker:
         """在同一 host_id + instance_id 下无缝启动下一条任务（重置单任务统计，保留实例级 started_at 与 GPU 滑窗）。"""
         now = time.time()
         with self._lock:
+            # 开跑前按服务端单次上报上限核对（历史 + 排队 + 这条的不同 id 数），超了就不开跑，不让任务体在心跳被 400 拒收时照跑（#578）
+            ids = {h.get("id") for h in self._history_jobs} | {q.get("id") for q in self._queued_jobs} | {str(job)}
+            if len(ids) > JOBS_MAX:
+                raise ValueError("同一实例最多 {} 条不同任务，第 {} 条 {} 未开跑；请换新实例".format(JOBS_MAX, len(ids), job))
             # 落终态一律经 _settle_active_unlocked 当场归档，这里不会再遇到“已终态未归档”的上一条
             self._gen += 1
             self._jobs_begun += 1
@@ -1405,7 +1411,7 @@ class EphemeralTracker:
                 payload["release_reason"] = self._release_reason
         if self.cu_rate is not None:
             payload["cu_rate"] = self.cu_rate
-        _fit_payload(payload, active_id=active_id, unacked=set(acks))
+        _fit_payload(payload, active_id=active_id, unacked=set(acks), merged=merge_jobs)
         return payload, acks
 
     @staticmethod
@@ -2015,6 +2021,7 @@ def session(
         fail_grace=fail_grace,
         keep_vm=keep_vm,
         handover_grace=handover_grace,
+        merge_jobs=True,                # 多任务：已确认的旧终态可从心跳里裁掉，看板按同实例合并保留（#578）
         task_total=task_total,
         queued_jobs=queued_jobs,
         started_at=started_at,
@@ -2232,6 +2239,7 @@ def check_batch_payload(tasks: Sequence[Dict[str, Any]], tracker: EphemeralTrack
     if len(tasks) > JOBS_MAX:
         raise ValueError("顺序任务总数 {} 超过服务端单实例上限 {} 条".format(len(tasks), JOBS_MAX))
     tracker.plan_jobs(len(tasks), batch=True)
+    tracker.merge_jobs = True      # 多任务：已确认的旧终态可从心跳里裁掉，看板按同实例合并保留（#578）
     payload = tracker.build_payload(closing=True)
     payload["gpus"] = [dict(g, m10=100.0, h1=100.0, cov=86400) for g in collect_gpus()]
     payload["jobs"] = [
@@ -2291,7 +2299,7 @@ def run_batch_wrapped(
             if not t_log and log_dir:
                 os.makedirs(log_dir, exist_ok=True)
                 safe_j = re.sub(r"[^A-Za-z0-9_.-]+", "_", jid).strip("._") or "job"
-                t_log = os.path.join(log_dir, "{}.log".format(safe_j))
+                t_log = os.path.join(log_dir, "{:03d}_{}.log".format(idx + 1, safe_j))   # 带序号：非 ASCII 或含 / 的不同 id 不撞同一文件
             if idx > 0:
                 tracker.begin_next_job(
                     jid,
@@ -2944,7 +2952,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="任务清单文件路径（支持 JSON 对象数组或每行 '<job_id><TAB><cmd>' / '<job_id>::<cmd>'）",
     )
     bp.add_argument("--continue-on-fail", action="store_true", help="某条任务失败后继续执行后续任务（默认遇错停止）")
-    bp.add_argument("--log-dir", default=None, help="可选：按任务 id 写入本地日志的目录（默认不额外落盘）")
+    bp.add_argument("--log-dir", default=None, help="可选：每条任务各写一个本地日志的目录，文件名为 <序号>_<任务 id>.log（默认不额外落盘）")
 
     at = sub.add_parser("attach", help="零中断补挂监控已在跑的进程并定期上报心跳与日志进度")
     _add_common_args(at, need_job=True)
@@ -3087,14 +3095,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.sub == "batch":
         try:
             tasks = parse_batch_tasks(args.task, args.tasks_file)
+            for t in tasks:                  # --est、--artifact-dir 是整批默认，任务条目自己写的优先（#578）
+                if t.get("est_min") is None and args.est is not None:
+                    t["est_min"] = args.est
+                if not t.get("artifact_dir") and args.artifact_dir:
+                    t["artifact_dir"] = args.artifact_dir
             first = tasks[0]
             tracker = _build_tracker_from_args(
                 ap,
                 args,
                 job_override=str(first["id"]),
                 queued_jobs=tasks[1:],
-                est_override=first.get("est_min") if first.get("est_min") is not None else args.est,
-                artifact_override=first.get("artifact_dir") or args.artifact_dir,
+                est_override=first.get("est_min"),
+                artifact_override=first.get("artifact_dir"),
             )
             # 实例默认卡集合（--gpus，缺省自动探测）留给后续任务与排队声明；首条任务自己写的 gpus 只覆盖首条（#578 审查）
             if first.get("gpus") is not None:

@@ -5464,6 +5464,69 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertEqual(rc, 143)
         self.assertEqual(unassigned, [True])
 
+    def test_switch_batch_defaults_apply_to_every_job(self):
+        """切换时刻的默认值：batch 的 --artifact-dir、--est 是整批默认，后续任务没写时照样带上，不在换下一条时被清空。"""
+        sent: list = []
+        post, _ = self._srv_post(1794020000.0, sent)
+        ok = "{} -c pass".format(sys.executable)
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-defaults", "--artifact-dir", "/content/drive/MyDrive/runs/x", "--est", "17",
+                          "--task", "d1::" + ok, "--task", "d2::" + ok])
+        self.assertEqual(rc, 0)
+        last = {j["id"]: j for j in sent[-1]["jobs"]}
+        for jid in ("d1", "d2"):
+            self.assertEqual(last[jid]["artifact_dir"], "/content/drive/MyDrive/runs/x", jid)
+            self.assertEqual(last[jid]["est_min"], 17.0, jid)
+
+    def test_switch_batch_log_dir_one_file_per_job(self):
+        """切换时刻的日志归属：--log-dir 按任务各写一个文件，非 ASCII 或含 / 的 id 也不会撞到同一个文件。"""
+        log_dir = Path(self._tmp.name) / "logs"
+        with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True})), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-logs", "--log-dir", str(log_dir),
+                          "--task", "实验一::{} -c \"print('one')\"".format(sys.executable),
+                          "--task", "实验二::{} -c \"print('two')\"".format(sys.executable),
+                          "--task", "a/b::{} -c \"print('ab')\"".format(sys.executable)])
+        self.assertEqual(rc, 0)
+        files = sorted(log_dir.iterdir())
+        self.assertEqual(len(files), 3)
+        self.assertEqual(sorted(f.read_text(encoding="utf-8").strip() for f in files), ["ab", "one", "two"])
+
+    def test_switch_session_rejects_job_over_instance_limit_before_body(self):
+        """Notebook 会话：第 129 个不同任务在交出用户代码之前就拒绝，不让任务体在心跳被 400 拒收的状态下跑。"""
+        ran: list = []
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-sess-cap",
+                            interval=999, poster=lambda *a, **k: (200, {"ok": True})) as sess:
+                for i in range(LE.JOBS_MAX):
+                    with sess.job("t{:03d}".format(i)):
+                        pass
+                with self.assertRaises(ValueError):
+                    with sess.job("t-over"):
+                        ran.append(1)
+        self.assertEqual(ran, [])
+
+    def test_switch_session_trim_keeps_progress_on_board(self):
+        """Notebook 会话：历史终态多到要裁载荷时，看板仍按同实例合并保留已确认的终态，k/N 不回退。"""
+        long_dir = "/content/drive/MyDrive/" + "产" * 230
+        sent: list = []
+        post, t_cur = self._srv_post(1794030000.0, sent)
+        n = 128
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-sess-trim",
+                            interval=999, task_total=n, poster=post) as sess:
+                for i in range(n):
+                    with sess.job("会话任务" * 20 + "{:03d}".format(i), artifact_dir=long_dir):
+                        pass
+        self.assertTrue(any(len(json.dumps(b, ensure_ascii=False).encode("utf-8")) > 100 * 1024 for b in sent))
+        h = {x["id"]: x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-sess-trim"]
+        self.assertEqual(h["task_progress"]["done"], n)
+
 
 if __name__ == "__main__":
     unittest.main()
