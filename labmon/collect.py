@@ -1107,7 +1107,9 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
         if t - work["susp"][k]["t"] > 3 * 86400:
             del work["susp"][k]
     busy = [ln for ln in snap["lanes"] if ln.get("unfinished")]
-    snap["all_done_ts"] = max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)   # 有意暂停的车道没有 ETA，不计
+    # 有意暂停的车道没有 ETA，不计；临时主机还在准备的车道完成时刻未知，整个项目的“全部完成”也写未知（#576 审查）
+    prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
+    snap["all_done_ts"] = None if prep else max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
     snap["attempts"] = _attempts(snap, cfg["id"], t)
     state["multiseg"] = sorted(work["multi"])[-200:]
     return work["ratios"], quiet
@@ -1278,6 +1280,8 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     lane["holding"] = any((j["hold"] or j.get("suspended")) and j["status"] == "running" for j in jobs)
     lane["has_hold"] = any(j["hold"] and j["status"] in ("running", "queued") for j in jobs)
     lane["overrun"] = any(j.get("overrun_min") for j in jobs)     # 当前任务已超估时：本车道完成时间偏早
+    # 临时主机还在准备（provisioning/staging/grace，#576）：这条车道的完成时刻未知，项目级“全部完成”也跟着未知
+    lane["prep"] = any(j["status"] == "running" and not EP.is_running_phase(j.get("phase")) for j in jobs)
     lane.update(total=len(jobs), done=sum(j["status"] == "done" for j in jobs),
                 failed=sum(j["status"] == "failed" for j in jobs), unfinished=unfinished, no_gpu=no_gpu,
                 eta_ts=max(ends) if unfinished and None not in ends and not lane.get("paused") else None)   # 有推演不出的（stuck）就不写

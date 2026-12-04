@@ -4195,5 +4195,35 @@ class EphemeralPhaseTest(unittest.TestCase):
         self.assertAlmostEqual(j["remaining_min"], 35.0, delta=3.0)
 
 
+    def test_project_all_done_unknown_while_a_lane_is_preparing(self):
+        """审查回归：一台临时主机还在 staging（估时 120 分钟）、另一台 running（估时 5 分钟）时，项目级“全部完成”保持未知，
+        不能只取在跑那条的 5 分钟；准备那台切回 running 后恢复按各车道最晚算。"""
+        t0 = 1793960000.0
+        now = t0 + 10 * 60
+        EP.push({"project": "proj-a", "host_id": "colab-prep", "instance_id": "inst-prep", "phase": "staging", "started_at": t0,
+                 "jobs": [{"id": "j_prep", "status": "running", "start_ts": t0, "est_min": 120.0, "log_mtime": now}]},
+                who="alice", t=now)
+        EP.push({"project": "proj-a", "host_id": "colab-run", "instance_id": "inst-run", "phase": "running", "started_at": now - 60,
+                 "jobs": [{"id": "j_run", "status": "running", "start_ts": now - 60, "est_min": 5.0, "log_mtime": now}]},
+                who="alice", t=now)
+        snap = self._collect_snap(now)
+        lanes = {ln["host"]: ln for ln in snap["lanes"]}
+        self.assertTrue(lanes["colab-prep"]["prep"])
+        self.assertFalse(lanes["colab-run"]["prep"])
+        self.assertIsNotNone(lanes["colab-run"]["eta_ts"])
+        self.assertIsNone(snap["all_done_ts"])
+        t1 = now + 60
+        EP.push({"project": "proj-a", "host_id": "colab-prep", "instance_id": "inst-prep", "phase": "running", "started_at": t0,
+                 "jobs": [{"id": "j_prep", "status": "running", "start_ts": t0, "est_min": 120.0, "log_mtime": t1}]},
+                who="alice", t=t1)
+        EP.push({"project": "proj-a", "host_id": "colab-run", "instance_id": "inst-run", "phase": "running", "started_at": now - 60,
+                 "jobs": [{"id": "j_run", "status": "running", "start_ts": now - 60, "est_min": 5.0, "log_mtime": t1}]},
+                who="alice", t=t1)
+        snap = self._collect_snap(t1)
+        lanes = {ln["host"]: ln for ln in snap["lanes"]}
+        self.assertFalse(lanes["colab-prep"]["prep"])
+        self.assertEqual(snap["all_done_ts"], max(lanes["colab-prep"]["eta_ts"], lanes["colab-run"]["eta_ts"]))
+        self.assertGreater(snap["all_done_ts"], t1 + 60 * 60)
+
 if __name__ == "__main__":
     unittest.main()

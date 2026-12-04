@@ -8,7 +8,7 @@
 {
   "schema": 2, "id": "a1", "title": "A1 实验监控", "generated": 1793776260.1,
   "refresh": 60, "interval": 120,
-  "all_done_ts": 1793970791.0,                 // 各车道完成时间的最大值（排不上、不知道时长的车道没有完成时间，不计）；只在项目页快照，工作台的 projects[] 没有它
+  "all_done_ts": 1793970791.0,                 // 各车道完成时间的最大值（排不上、不知道时长的车道没有完成时间，不计；有临时主机车道还在准备（lanes[].prep）时为 null，#576）；只在项目页快照，工作台的 projects[] 没有它
   "no_work_since": null,                       // 暂时没实验（清单里没有待办、worker 上也没有本项目在跑在等的）的起点：最后一个任务跑完的时刻；
                                                // 这时本项目不报主机的事（ssh_fail、disk_low、idle），往清单里加任务就接着跑
   "rebalance": null,                           // 本项目的挪法建议（全局快照 rebalance 里本项目那一项，结构见“工作台的全局快照”；没有为 null），
@@ -60,6 +60,7 @@
     "par": 1, "running_n": 1,                    // 清单声明的并行数（worker 状态 queues[] 的 par，不归 worker 管的为 1）与此刻在跑几行（#147）；waiting、held、dep、head 取这条清单的第一条等待项，窗口里有依赖等不来的取它，cpu_wait 取最久的；
     "bad": {},                                   // 依赖等不来的行 {任务: 原因}（并行清单 wait --job 只把这一行判成不会再跑）；并行车道排队任务的预计时刻照搬 worker 推演，不另对齐
     "holding": false, "has_hold": false,         // 正在跑暂停任务 / 未完成任务里有暂停任务
+    "prep": false,                               // 临时主机在跑的任务处于非 running 阶段（#576）：车道与项目的完成时刻都写未知
     "state_dir": "/root/…/results/_queue",
     "logs_dir": "/root/…/results/_logs",         // 日志目录（探针按清单 .env 的 QUEUE_LOGS 解析，任务日志是 <logs_dir>/<任务>.log）；labmon wait --job 写结果位置用，#135 前的快照没有
     "returned": null, "read_via": null,          // 所在主机已归还：归还时间；经哪台共用盘的主机代读（算力池的车道也写代读它的在用主机）

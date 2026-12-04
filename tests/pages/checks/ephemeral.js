@@ -663,5 +663,22 @@ module.exports = function register(ctx) {
     const phTl = el(P, "tlbox").innerHTML;
     clean(phTl, "#576 project timeline");
     has(phTl, "colab_s1", "准备阶段的在跑任务在时间线上不应消失");
+    ok(!/colab_s1[^<]*· 100%/.test(phTl), "准备阶段占用条上不应写成 100%（写阶段）");
+    // 5) “到现在”的兜底只给占用条：任务明细“结束 / 预计”列保持未知，不随刷新变成当前时刻（#576 审查）
+    const det = run(P, `jobDetailsBody("all", "", "")`);
+    const row = (det.match(/<tr id="job-colab_s1"[\s\S]*?<\/tr>/) || [""])[0];
+    ok(row, "任务明细应有准备阶段任务这一行");
+    const cells = [...row.matchAll(/<td class="r">([^<]*)<\/td>/g)].map(m => m[1]);
+    ok(cells[cells.length - 1] === "—", `准备阶段任务的“结束 / 预计”应为 —：${JSON.stringify(cells)}`);
+    // 6) 项目级“全部完成”：有临时主机还在准备时完成时刻未知，写明暂不推演，不写“没有未完成的任务”（#576 审查）
+    const pjK = JSON.parse(JSON.stringify(pj576));
+    pjK.all_done_ts = null;
+    const kl = pjK.lanes.find(l => l.host === "colab-t4-01");
+    Object.assign(kl, {prep: true, unfinished: Math.max(1, kl.unfinished || 0), eta_ts: null, paused: null});
+    const PK = pjCtx(pjK, EVN);
+    const kHtml = app(PK);
+    clean(kHtml, "#576 project kpis");
+    has(kHtml, "临时主机准备中，暂不推演", "项目页“全部完成”指标在准备期应写暂不推演");
+    ok(!kHtml.includes("没有未完成的任务"), "准备期不应写“没有未完成的任务”");
   });
 };

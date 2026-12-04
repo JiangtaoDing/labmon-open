@@ -763,6 +763,8 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
         head += "：看板没在采集，告诉用户（会话不重启看板）"
     if snap.get("all_done_ts"):
         head += f"；预计全部跑完 {fmt_time(snap['all_done_ts'])}"
+    elif any(ln.get("prep") and ln.get("unfinished") and not ln.get("paused") for ln in snap.get("lanes") or []):
+        head += "；临时主机还在准备，全部跑完时刻暂不推演"   # #576：准备期完成时刻未知
     if snap.get("no_work_since"):
         head += f"；暂时没实验（{fmt_time(snap['no_work_since'])} 起）"
     o.p(head)
