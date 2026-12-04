@@ -11,6 +11,7 @@ from collections import Counter
 import io
 import json
 import os
+import shutil
 import sqlite3
 import tarfile
 import tempfile
@@ -693,6 +694,273 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
                     self.assertEqual([r["n"] for _, r in DB.query_usage(hosts=["h1"])], ["old_j"])
                 finally:
                     DB.close_all()
+
+
+class StorePoolPerf639Test(_IsolatedStoreCase):
+    """#639：按库常驻连接（不再每次读写开关连接、最后一个连接关闭时 checkpoint + fsync），换库与 close_all 关净，多线程共用。"""
+
+    def _wal(self) -> Path:
+        return DB.db_path().with_name(DB.DB_NAME + "-wal")
+
+    def test_connections_reused_across_reads_and_writes(self):
+        RC.log_events([{"kind": "config", "msg": "建库"}])
+        RC.records(limit=1)
+        opened: list[bool] = []
+        real = DB._open_conn
+
+        def spy(path, *, readonly=False):
+            opened.append(readonly)
+            return real(path, readonly=readonly)
+        now = time.time()
+        with mock.patch.object(DB, "_open_conn", side_effect=spy):
+            for i in range(20):
+                RC.log_events([{"kind": "config", "msg": f"e{i}"}], t=now + i)
+                DB.keep_hostlog("h1", [{"t": now + i, "kind": "wait", "msg": f"w{i}"}], t=now + i, keep_s=86400)
+                DB.keep_usage("h1", [{"s": now + i - 10, "t": now + i, "n": f"j{i}", "p": "p1", "root": "/r", "queue": "q", "st": "done"}],
+                              t=now + i, keep_s=86400)
+                DB.append_history("p1", [{"t": now + i, "host": "h1", "ok": True}], keep_s=86400, t=now + i)
+                RC.records(limit=5)
+                DB.query_usage(host="h1")
+                DB.read_history("p1")
+        self.assertEqual(opened, [])                       # 写连接与只读连接一直开着，没有再开新连接
+        self.assertEqual(len(RC.records(host="h1")), 20)
+
+    def test_wal_kept_while_open_and_close_all_releases_handles(self):
+        RC.log_events([{"kind": "config", "msg": "a"}])
+        self.assertTrue(self._wal().exists())              # 提交只写 WAL，没有因关连接而 checkpoint、删 WAL
+        DB.close_all()
+        self.assertFalse(self._wal().exists())             # close_all 关掉最后一个连接：checkpoint 后删 WAL，句柄全放掉（Windows 能删临时目录）
+        self.assertEqual([e["msg"] for e in RC.records()], ["a"])
+
+    def test_switching_state_dir_closes_old_db_connections(self):
+        RC.log_events([{"kind": "config", "msg": "A"}])
+        wal_a = self._wal()
+        self.assertTrue(wal_a.exists())
+        with mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "state2")}):
+            RC.log_events([{"kind": "config", "msg": "B"}])
+            self.assertFalse(wal_a.exists())               # 连接池只留当前这个库：旧库的连接都关了
+            self.assertEqual([e["msg"] for e in RC.records()], ["B"])
+        self.assertEqual([e["msg"] for e in RC.records()], ["A"])
+
+    def test_replaced_db_file_reopens_new_inode(self):
+        RC.log_events([{"kind": "config", "msg": "旧库"}])
+        shutil.rmtree(ST.state_root())                    # 删库重建（恢复同理）：同一路径换了 inode
+        RC.log_events([{"kind": "config", "msg": "新库"}])
+        self.assertEqual([e["msg"] for e in RC.records()], ["新库"])
+
+    def test_threads_share_pool_without_errors(self):
+        now = time.time()
+        errs: list[BaseException] = []
+
+        def work(k: int):
+            try:
+                for i in range(25):
+                    RC.log_events([{"kind": "config", "host": "h1", "msg": f"t{k}-{i}"}], t=now + i)
+                    DB.keep_hostlog(f"h{k}", [{"t": now + i, "kind": "wait", "msg": f"w{i}"}], t=now + i, keep_s=86400)
+                    RC.records(limit=3)
+                    DB.query_usage(host="h1")
+            except BaseException as e:                     # noqa: BLE001 — 收集给主线程断言
+                errs.append(e)
+        ths = [threading.Thread(target=work, args=(k,)) for k in range(8)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
+        self.assertEqual(errs, [])
+        self.assertEqual(len(RC.records(host="h1")), 8 * 25 + 25)
+        self.assertEqual(DB.stats()["rows"]["hostlog"], 8 * 25)
+
+
+class StoreRecentBatch639Test(_IsolatedStoreCase):
+    """#639：worker 每轮带回的事件、用量绝大多数上一轮写过，跳过不再编码与插入，结果与每次都插一遍（INSERT OR IGNORE）相同。"""
+
+    def test_repeat_hostlog_batch_encodes_only_new_events(self):
+        now = time.time()
+        evs = [{"t": now - 100 + i, "kind": "wait", "msg": f"m{i}"} for i in range(100)]
+        DB.keep_hostlog("h1", evs, t=now, keep_s=30 * 86400)
+        nxt = evs[1:] + [{"t": now + 1, "kind": "wait", "msg": "新的"}]
+        with mock.patch.object(DB, "_hostlog_params", wraps=DB._hostlog_params) as spy:
+            self.assertEqual(DB.keep_hostlog("h1", nxt, t=now + 60, keep_s=30 * 86400), 1)
+        self.assertEqual(spy.call_count, 1)
+        changed = [dict(e) for e in nxt]
+        changed[5]["msg"] = "内容变了"                     # 同一时刻同一类、内容不同：照常算去重键并写入
+        DB.keep_hostlog("h1", changed, t=now + 120, keep_s=30 * 86400)
+        self.assertEqual(DB.stats()["rows"]["hostlog"], 102)
+
+    def test_retention_deleted_rows_come_back_when_resent_inside_window(self):
+        now = time.time()
+        old = {"t": now - 10 * 86400, "kind": "wait", "msg": "十天前"}
+        fresh = {"t": now, "kind": "wait", "msg": "刚才"}
+        DB.keep_hostlog("h1", [old, fresh], t=now, keep_s=30 * 86400)
+        DB.keep_hostlog("h1", [old, fresh], t=now, keep_s=5 * 86400)      # 保留期缩短：十天前那条删了
+        self.assertEqual(DB.stats()["rows"]["hostlog"], 1)
+        DB.keep_hostlog("h1", [old, fresh], t=now, keep_s=30 * 86400)     # 再放宽：它早于上一批那次的保留期界，不按备忘跳过，照常补回
+        self.assertEqual(sorted(e["msg"] for e in RC.records(host="h1")), ["刚才", "十天前"])
+
+    def test_usage_rows_dropped_by_key_are_rewritten(self):
+        now = time.time()
+        row = {"s": now - 100, "t": now - 10, "n": "j1", "p": "p1", "root": "/r", "queue": "q", "st": "done"}
+        key = (round(row["s"]), "j1", "/r", "q")
+        DB.keep_usage("h1", [row], t=now, keep_s=30 * 86400)
+        DB.drop_usage_rows("h1", {key})
+        self.assertEqual(DB.query_usage(host="h1"), [])
+        DB.keep_usage("h1", [row], t=now, keep_s=30 * 86400)            # 按键删过：备忘作废，同一批再来要写回
+        self.assertEqual([r["n"] for _, r in DB.query_usage(host="h1")], ["j1"])
+        DB.keep_usage("h1", [{**row, "st": "failed"}], t=now, keep_s=30 * 86400, replace_keys={key})
+        DB.keep_usage("h1", [row], t=now, keep_s=30 * 86400)            # 原子替换后仍按唯一键忽略旧内容
+        self.assertEqual([r["st"] for _, r in DB.query_usage(host="h1")], ["failed"])
+        with mock.patch.object(DB, "_usage_params", wraps=DB._usage_params) as spy:
+            DB.keep_usage("h1", [row], t=now + 60, keep_s=30 * 86400)
+        self.assertEqual(spy.call_count, 0)
+
+
+class _Rec(dict):
+    """记下筛选函数读了哪些字段；整个遍历（items、拷贝）记成 *。"""
+
+    def __init__(self, *a, seen: set):
+        super().__init__(*a)
+        self.seen = seen
+
+    def get(self, k, d=None):
+        self.seen.add(k)
+        return super().get(k, d)
+
+    def __getitem__(self, k):
+        self.seen.add(k)
+        return super().__getitem__(k)
+
+    def __contains__(self, k):
+        self.seen.add(k)
+        return super().__contains__(k)
+
+    def __iter__(self):
+        self.seen.add("*")
+        return super().__iter__()
+
+    def keys(self):
+        self.seen.add("*")
+        return super().keys()
+
+    def items(self):
+        self.seen.add("*")
+        return super().items()
+
+    def values(self):
+        self.seen.add("*")
+        return super().values()
+
+
+class RecordCats639Test(_IsolatedStoreCase):
+    """#639：记录页分类计数按投影增量累加，与逐行扫一遍逐类相同；只解析新行与行数变了的那几天。"""
+
+    EVENTS = [
+        {"kind": "host_down", "host": "h1", "msg": "h1 掉线"},
+        {"kind": "config", "hosts": ["h1", "h2"], "msg": "改配置"},
+        {"kind": "config", "who": "amy", "msg": "amy 改的"},
+        {"kind": "config", "msg": "提到 amy 的老记录"},
+        {"kind": "override", "okind": "pause", "target": "p1", "act": "add", "msg": "暂停 p1"},
+        {"kind": "override", "okind": "guest", "target": "p1,p2", "host": "h2", "msg": "借给 p1、p2"},
+        {"kind": "pool", "hosts": ["h1"], "project": "p2", "msg": "p2 搬到 h1"},
+        {"kind": "report", "reporter": "amy", "report_id": "r1", "msg": "报告"},
+        {"kind": "report_triage", "report_id": "r1", "msg": "处置"},
+        {"kind": "fleet_down", "host": "s1", "msg": "s1 掉线"},
+        {"kind": "account", "msg": "加人"},
+        {"kind": "session_notify", "project": "p1", "projects": ["p1"], "msg": "推送"},
+        {"kind": "renew", "host": "h2", "msg": "续租"},
+    ]
+
+    def _seed(self, now: float) -> None:
+        RC.log_events([dict(e) for e in self.EVENTS], t=now - 3 * 86400)
+        for i, h in enumerate(("h1", "h2", "h3")):
+            DB.keep_hostlog(h, [{"t": now - d * 86400 - i, "kind": k, "project": p, "msg": f"{h} {k} {d}"}
+                                for d in range(0, 20, 3) for k, p in (("wait", "p1"), ("drain", None), ("gate", "p2"))],
+                            t=now, keep_s=30 * 86400)
+
+    def _sees(self):
+        if not U.path().is_file():
+            fixtures.add_account("boss", "admin", "test", t=1700000000)
+        amy = U.Ident("amy", "user", frozenset({"read"}), "session", "k")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k")
+        return {"boss": U.visible(boss), "amy": U.visible(amy, U.Access({"p1"}, {"h1"}, {"h1"})), "all": None}
+
+    def _assert_same(self, sees):
+        for name, see in sees.items():
+            for kw in ({}, {"host": "h1"}, {"who": "amy"}, {"host": "h2", "who": "amy"}):
+                fast, slow = Counter(), Counter()
+                RC.records(limit=3, out_cats=fast, see=see, **kw)
+                RC.records(limit=3, out_cats=slow, see=(lambda e: True) if see is None else (lambda e, f=see: f(e)), **kw)   # 没声明字段：逐行老路
+                self.assertEqual(fast, slow, (name, kw))
+
+    def test_visible_reads_only_declared_fields(self):
+        sees = self._sees()
+        seen: set = set()
+        for see in (sees["boss"], sees["amy"]):
+            self.assertEqual(see.fields, U.SEE_FIELDS)
+            for e in self.EVENTS + [{"kind": "wait", "host": "h1", "project": "p1", "msg": "x"}]:
+                see(_Rec(e, seen=seen))
+        self.assertLessEqual(seen, set(U.SEE_FIELDS))
+
+    def test_incremental_counts_equal_full_scan(self):
+        now = time.time()
+        self._seed(now)
+        sees = self._sees()
+        self._assert_same(sees)                            # 冷
+        self._assert_same(sees)                            # 热
+        RC.log_events([{"kind": "config", "host": "h1", "who": "amy", "msg": "新的"}], t=now)
+        DB.keep_hostlog("h1", [{"t": now + 1, "kind": "wait", "project": "p1", "msg": "新 hostlog"}], t=now + 1, keep_s=30 * 86400)
+        self._assert_same(sees)                            # 有新行
+        DB.keep_hostlog("h2", [{"t": now + 2, "kind": "wait", "project": "p1", "msg": "保留期前移"}], t=now + 2, keep_s=7 * 86400)
+        self._assert_same(sees)                            # 保留期删了几天的旧行
+        with mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "state2")}):
+            self._seed(now)
+            self._assert_same(sees)                        # 换了库：行 id 从头算
+
+    def test_warm_counts_parse_only_new_rows(self):
+        now = time.time()
+        self._seed(now)
+        see = self._sees()["boss"]
+        RC.records(limit=3, out_cats=Counter(), see=see)
+        parsed: list[int] = []
+        real = DB.record_rows
+
+        def spy(*a, **k):
+            got = real(*a, **k)
+            parsed.append(len(got))
+            return got
+        with mock.patch.object(DB, "record_rows", side_effect=spy):
+            RC.records(limit=3, out_cats=Counter(), see=see)
+            self.assertEqual(parsed, [])                   # 什么都没变：一行都不解析
+            DB.keep_hostlog("h3", [{"t": now + 5, "kind": "wait", "project": "p1", "msg": "一条新的"}], t=now + 5)
+            RC.records(limit=3, out_cats=Counter(), see=see)
+        self.assertEqual(sum(parsed), 1)                   # 只解析这一条新行
+
+
+class ProjectEvents639Test(_IsolatedStoreCase):
+    """#639：项目页事件在 SQL 里先筛掉别的项目与报告；窗口前只按 (kind, t) 索引取要带过来的几类。"""
+
+    def test_hostlog_carry_and_prefilter(self):
+        now = 1700500000
+        since, carry = now - 2 * 86400, now - 30 * 86400
+        DB.keep_hostlog("h1", [
+            {"t": now - 5 * 86400, "kind": "host_down", "msg": "五天前掉线未恢复"},
+            {"t": now - 5 * 86400, "kind": "wait", "project": "p1", "msg": "五天前普通事件"},
+            {"t": now - 3600, "kind": "wait", "project": "p1", "msg": "本项目"},
+            {"t": now - 3600, "kind": "wait", "project": "p2", "msg": "别的项目"},
+            {"t": now - 3600, "kind": "drain", "msg": "无归属"},
+            {"t": now - 3600, "kind": "report", "msg": "报告不算"},
+        ], t=now)
+        got = RC.project_host_events("p1", ["h1"], since, carry_since=carry)
+        self.assertEqual([e["msg"] for e in got["h1"]], ["五天前掉线未恢复", "本项目", "无归属"])
+        conn = sqlite3.connect(str(DB.db_path()))
+        try:
+            ks = sorted(RC._CARRY_KINDS)
+            plan = _explain(conn, f"SELECT id FROM hostlog WHERE +host IN (?) AND t >= ? AND t < ? AND kind IN ({','.join('?' for _ in ks)}) "
+                                  f"AND {DB._MINE_SQL.format(p='')}", ("h1", carry, since, *ks, "p1"))
+            self.assertIn("idx_hostlog_kind_t", plan)
+            plan = _explain(conn, f"SELECT id FROM hostlog WHERE host IN (?) AND t >= ? AND {DB._MINE_SQL.format(p='')}", ("h1", since, "p1"))
+            self.assertIn("idx_hostlog_host_t", plan)
+        finally:
+            conn.close()
 
 
 class StorePy38CompatTest(unittest.TestCase):

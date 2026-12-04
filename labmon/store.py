@@ -7,15 +7,19 @@
 - history  （原 projects/<id>/out/.labmon/history.jsonl，保留 history_hours）
 
 数据库路径：<state_root>/labmon.db（权限 0o600，WAL 模式）。
-连接策略：
-- 进程内按库写锁（RLock）+ BEGIN IMMEDIATE 串行化写入，busy_timeout = 5000ms；
-- 读连接设 PRAGMA query_only = ON，与写入在 WAL 下并发执行不阻塞；
-- 每次读写在 finally 立即关闭连接并释放文件句柄，确保 Windows 测试临时目录清理与 backup.restore 挪移目录零锁冲突；
+连接策略（#639）：
+- 按库常驻连接（_Pool）：一条写连接在进程内按库写锁（RLock）下独占使用，BEGIN IMMEDIATE 串行化写入，busy_timeout = 5000ms；
+  另留至多 _READERS_IDLE 条空闲只读连接（PRAGMA query_only = ON，WAL 下与写入并发不阻塞），并发读更多时临时多开、用完即关。
+  进程里一直开着连接，WAL 不会在每次关连接时被 checkpoint 加 fsync（SQLite 只在最后一个连接关闭时这样做），
+  提交只写 WAL（synchronous = NORMAL），满 1000 页由 SQLite 自动 checkpoint，checkpoint 后 WAL 截到 journal_size_limit；
+- 连接池只认当前这一个库文件（路径 + inode）：换了状态目录、恢复或删库重建都把旧库的连接全关掉；close_all 关掉全部连接
+  （backup.restore 挪目录前、测试清理临时目录前调用，Windows 下文件不被占用），进程退出时 atexit 关闭；
 - 存量旧 JSONL 在首次读写对应表时自动一次性无损导入，事务 COMMIT 成功后改名为 *.migrated（标明「可删」，登记于 docs/concepts.md）；
 - 在线一致冷备与恢复统一走 sqlite3.backup()（backup_to / restore_from）。
 """
 from __future__ import annotations
 
+import atexit
 from collections import OrderedDict
 import contextlib
 import hashlib
@@ -33,6 +37,8 @@ DB_NAME = "labmon.db"
 MIGRATED_SUFFIX = ".migrated"
 _BUSY_TIMEOUT_MS = 5000
 _CACHE_KB = 8192                 # 单连接 SQLite 页缓存上限 8 MiB，防长驻 RSS 爬坡
+_READERS_IDLE = 2                # 每个库常驻的空闲只读连接条数上限（加上写连接，页缓存最多约 24 MiB）
+_WAL_LIMIT = 8 * 1024 * 1024     # checkpoint 后 WAL 文件截到 8 MiB 以内（一次性迁移等大事务撑大的 WAL 不长期占盘）
 _MIGRATE_BATCH = 1000
 _INIT_CACHE_MAX = 32
 _CLEAN_DIR_CACHE_MAX = 64
@@ -98,17 +104,26 @@ def _db_lock(path: Path) -> threading.RLock:
 
 
 def close_all(path: Path | None = None) -> None:
-    """清理进程内初始化与目录扫描缓存（本模块每次操作后均立即关闭连接，此处供 backup.restore 与测试复位调用）。"""
+    """关掉常驻连接（path 给了只关这个库的）并清理进程内初始化与目录扫描缓存：backup.restore 挪状态目录前、
+    测试清理临时目录前调用（Windows 下文件不被占用），进程退出时经 atexit 调用。"""
     with USAGE_INDEX_LOCK:
         _UIDX.clear()
     with _LOCKS_GUARD:
         if path is None:
+            pools = list(_POOLS.values())
+            _POOLS.clear()
             _INITIALIZED.clear()
             _CLEAN_LEGACY_DIRS.clear()
         else:
             key = str(path)
+            pools = [p for p in (_POOLS.pop(key, None),) if p is not None]
             _INITIALIZED.pop(key, None)
             _CLEAN_LEGACY_DIRS.clear()
+    for p in pools:
+        _retire(p)
+
+
+atexit.register(close_all)
 
 
 def _cat_kind_filter(cat: str, col: str) -> tuple[str | None, list[str], bool]:
@@ -166,7 +181,8 @@ def _create_private_file(path: Path) -> None:
 
 def _open_conn(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     _require_sqlite_version()
-    conn = sqlite3.connect(str(path), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+    # check_same_thread=False：常驻连接会在线程间传递，同一时刻只由一个线程使用（写连接靠按库写锁，只读连接靠借还）
+    conn = sqlite3.connect(str(path), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None, check_same_thread=False)
     try:
         conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA temp_store = MEMORY")
@@ -176,6 +192,7 @@ def _open_conn(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
             conn.execute("PRAGMA query_only = ON")
         else:
             conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute(f"PRAGMA journal_size_limit = {_WAL_LIMIT}")
     except Exception:
         conn.close()
         raise
@@ -342,11 +359,67 @@ def _ensure_db(path: Path) -> None:
                 _INITIALIZED.popitem(last=False)
 
 
+class _Pool:
+    """一个库文件（按 (st_dev, st_ino) 认）的常驻连接（#639）：writer 只在持 _db_lock(path) 时使用；idle 是空闲只读连接。
+    closed 之后借出去的只读连接还回来时直接关掉。"""
+    __slots__ = ("path", "ino", "writer", "idle", "closed", "recent")
+
+    def __init__(self, path: Path, ino: tuple[int, int]):
+        self.path = path
+        self.ino = ino
+        self.writer: sqlite3.Connection | None = None
+        self.idle: list[sqlite3.Connection] = []
+        self.closed = False
+        # (表, 主机) -> (保留期界, {预键: [上一批已落库的行的拷贝]})：keep_hostlog / keep_usage 跳过上一批已写过的行，见 _recent_split
+        self.recent: dict[tuple[str, str], tuple[float, dict]] = {}
+
+
+_POOLS: dict[str, _Pool] = {}
+
+
+def _retire(pool: _Pool) -> None:
+    """关掉一个连接池：空闲只读连接马上关；写连接没在用（拿得到按库写锁）就马上关，正在写的等这次事务做完由 _write_tx 关；
+    借出去的只读连接还回来时关。不等别的线程的写锁：两个线程各持一个库的写锁又互相关对方的池时不会卡死。"""
+    with _LOCKS_GUARD:
+        pool.closed = True
+        idle, pool.idle = pool.idle, []
+    for c in idle:
+        c.close()
+    lk = _db_lock(pool.path)
+    if lk.acquire(blocking=False):
+        try:
+            if pool.writer is not None:
+                pool.writer.close()
+                pool.writer = None
+        finally:
+            lk.release()
+
+
+def _pool(path: Path) -> _Pool:
+    """当前库的连接池；库文件换了（恢复、删库重建）或换了状态目录，旧的池整个关掉，连接池只留这一个库的。"""
+    st = os.stat(path)
+    ino = (st.st_dev, st.st_ino)
+    key = str(path)
+    with _LOCKS_GUARD:
+        p = _POOLS.get(key)
+        if p is not None and p.ino == ino:
+            return p
+        stale = list(_POOLS.values())
+        _POOLS.clear()
+        p = _POOLS[key] = _Pool(path, ino)
+    for old in stale:
+        _retire(old)
+    return p
+
+
 @contextlib.contextmanager
 def _write_tx(path: Path):
     _ensure_db(path)
     with _db_lock(path):
-        conn = _open_conn(path, readonly=False)
+        pool = _pool(path)
+        if pool.writer is None:
+            pool.writer = _open_conn(path, readonly=False)
+        conn = pool.writer
         try:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -358,17 +431,28 @@ def _write_tx(path: Path):
                 pass
             raise
         finally:
-            conn.close()
+            if pool.closed:                    # 事务途中池被关了（换库、close_all）：写连接用完就关
+                conn.close()
+                pool.writer = None
 
 
 @contextlib.contextmanager
 def _read_conn(path: Path):
     _ensure_db(path)
-    conn = _open_conn(path, readonly=True)
+    pool = _pool(path)
+    with _LOCKS_GUARD:
+        conn = pool.idle.pop() if pool.idle else None
+    if conn is None:
+        conn = _open_conn(path, readonly=True)
     try:
         yield conn
     finally:
-        conn.close()
+        with _LOCKS_GUARD:
+            keep = not pool.closed and len(pool.idle) < _READERS_IDLE
+            if keep:
+                pool.idle.append(conn)
+        if not keep:
+            conn.close()
 
 
 def _bump_gen(conn: sqlite3.Connection, table: str) -> None:
@@ -853,6 +937,40 @@ def query_session_notify(to_user: str, since: float) -> list[dict]:
     return out
 
 
+def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
+              cat: str | None = None, who: str | None = None) -> tuple[str, list] | None:
+    """记录两张表（events、hostlog，别名 e）按条件取行的 FROM … WHERE … 与参数（iter_records_merged 与分类计数 record_days / record_rows 共用）：
+    时刻 > 0 且 >= since、< before；host 对 events 经 event_hosts 认 host 与 hosts；cat 按当前 EVENT_KINDS 译成 kind 条件；
+    who 只预筛（带 who 的只留这个人，不带的留给调用方按正文认）。events 上 cat 当前没有 kind 归入时返回 None（两张表都不用查）。"""
+    clauses = ["e.t > 0", "e.t >= ?"]
+    params: list = [since]
+    if before is not None:
+        clauses.append("e.t < ?")
+        params.append(before)
+    if cat:
+        cat_sql, cat_params, possible = _cat_kind_filter(cat, "e.kind")
+        if not possible and table == "events":
+            return None
+        if cat_sql:
+            clauses.append(cat_sql)
+            params.extend(cat_params)
+    if who:
+        clauses.append("(e.who = ? OR e.who IS NULL OR e.who = '')")
+        params.append(who)
+    if table == "events":
+        src = "FROM events e"
+        if host:
+            src = "FROM event_hosts eh JOIN events e ON e.id = eh.event_id"
+            clauses.insert(0, "eh.host = ?")
+            params.insert(0, host)
+    else:
+        src = "FROM hostlog e"
+        if host:
+            clauses.append("e.host = ?")
+            params.append(host)
+    return f"{src} WHERE {' AND '.join(clauses)}", params
+
+
 def iter_records_merged(
     *,
     since: float = 0.0,
@@ -873,60 +991,17 @@ def iter_records_merged(
     if not path.is_file():
         return
 
-    ev_clauses = ["e.t > 0", "e.t >= ?"]
-    ev_params: list = [since]
-    if before is not None:
-        ev_clauses.append("e.t < ?")
-        ev_params.append(before)
-    if cat:
-        ev_cat_sql, ev_cat_params, possible = _cat_kind_filter(cat, "e.kind")
-        if not possible:
-            return
-        if ev_cat_sql:
-            ev_clauses.append(ev_cat_sql)
-            ev_params.extend(ev_cat_params)
-    if who:
-        ev_clauses.append("(e.who = ? OR e.who IS NULL OR e.who = '')")
-        ev_params.append(who)
-    if host:
-        ev_sql = (
-            "SELECT e.t, e.id, e.payload FROM event_hosts eh "
-            "JOIN events e ON e.id = eh.event_id "
-            f"WHERE eh.host = ? AND {' AND '.join(ev_clauses)} "
-            "ORDER BY e.t DESC, e.id DESC"
-        )
-        ev_params = [host] + ev_params
-    else:
-        ev_sql = (
-            "SELECT e.t, e.id, e.payload FROM events e "
-            f"WHERE {' AND '.join(ev_clauses)} "
-            "ORDER BY e.t DESC, e.id DESC"
-        )
-
+    ev = _rec_from("events", since=since, before=before, host=host, cat=cat, who=who)
+    if ev is None:
+        return
+    ev_sql = f"SELECT e.t, e.id, e.payload {ev[0]} ORDER BY e.t DESC, e.id DESC"
+    ev_params = ev[1]
     hl_sql = ""
     hl_params: list = []
     if include_hostlog:
-        hl_clauses = ["t > 0", "t >= ?"]
-        hl_params = [since]
-        if before is not None:
-            hl_clauses.append("t < ?")
-            hl_params.append(before)
-        if host:
-            hl_clauses.append("host = ?")
-            hl_params.append(host)
-        if cat:
-            hl_cat_sql, hl_cat_params, _ = _cat_kind_filter(cat, "kind")
-            if hl_cat_sql:
-                hl_clauses.append(hl_cat_sql)
-                hl_params.extend(hl_cat_params)
-        if who:
-            hl_clauses.append("(who = ? OR who IS NULL OR who = '')")
-            hl_params.append(who)
-        hl_sql = (
-            "SELECT t, host, id, payload FROM hostlog "
-            f"WHERE {' AND '.join(hl_clauses)} "
-            "ORDER BY t DESC, host DESC, id DESC"
-        )
+        hl = _rec_from("hostlog", since=since, before=before, host=host, cat=cat, who=who)
+        hl_sql = f"SELECT e.t, e.host, e.id, e.payload {hl[0]} ORDER BY e.t DESC, e.host DESC, e.id DESC"
+        hl_params = hl[1]
 
     def _chunk_iter(cur: sqlite3.Cursor):
         while True:
@@ -978,12 +1053,87 @@ def iter_records_merged(
                 hl_cur.close()
 
 
+_DAY_SQL = "CAST(e.t / 86400 AS INTEGER)"     # 记录按 UTC 日分桶（record_days 与 record_rows 用同一个式子，桶边界两边一致）
+REC_TABLES = ("events", "hostlog")
+
+
+def db_ident() -> tuple | None:
+    """当前库的身份（路径、设备号、inode），库还没建时 None：换了库（恢复、删库重建、换状态目录）身份就变，行 id 从头算。"""
+    path = db_path()
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (str(path), st.st_dev, st.st_ino)
+
+
+def record_days(*, since: float = 0.0, host: str | None = None, who: str | None = None) -> tuple[tuple | None, dict]:
+    """分类计数的增量依据（records 的分类统计，#639）：同一个读事务里取 (库身份, {表: (最大 id, {日: 行数})})，
+    行数只数 id 不超过那个最大 id、过了 _rec_from 预筛的行；走 (t)、(host, t) 覆盖索引，不读 payload。库还没建时 (None, {})。"""
+    migrate_events()
+    migrate_hostlogs()
+    path = db_path()
+    if not path.is_file():
+        return None, {}
+    out: dict = {}
+    with _read_conn(path) as conn:
+        conn.execute("BEGIN")
+        try:
+            ident = db_ident()
+            for table in REC_TABLES:
+                fw, params = _rec_from(table, since=since, host=host, who=who)
+                top = conn.execute(f"SELECT MAX(id) FROM {table}").fetchone()[0] or 0
+                rows = conn.execute(f"SELECT {_DAY_SQL}, COUNT(*) {fw} AND e.id <= ? GROUP BY 1", [*params, top]).fetchall()
+                out[table] = (top, dict(rows))
+        finally:
+            conn.execute("COMMIT")
+    return ident, out
+
+
+def record_rows(table: str, *, since: float = 0.0, host: str | None = None, who: str | None = None,
+                after: int = 0, upto: int, day: int | None = None) -> list[tuple[int, str | None, dict | None]]:
+    """record_days 那几类行里 id 在 (after, upto] 的（给了 day 只取这一 UTC 日）：[(日, hostlog 的主机或 None, 行)]，
+    解析不了的行给 None（record_days 也数它）。"""
+    path = db_path()
+    if not path.is_file():
+        return []
+    fw, params = _rec_from(table, since=since, host=host, who=who)
+    fw += " AND e.id > ? AND e.id <= ?"
+    params = [*params, after, upto]
+    if day is not None:
+        fw += f" AND e.t >= ? AND e.t < ? AND {_DAY_SQL} = ?"
+        params += [day * 86400 - 1, (day + 1) * 86400 + 1, day]
+    stem = "e.host" if table == "hostlog" else "NULL"
+    with _read_conn(path) as conn:
+        rows = conn.execute(f"SELECT {_DAY_SQL}, {stem}, e.payload {fw}", params).fetchall()
+    out: list[tuple[int, str | None, dict | None]] = []
+    for d, h, raw in rows:
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            e = None
+        out.append((d, h, e if isinstance(e, dict) else None))
+    return out
+
+
+# records.project_mine 前两条的 SQL 形式（问题报告与处置审计不算、带了别的项目的不算），{p} 是表别名前缀，参数是项目 id；
+# project 前的一元 + 让它不走 project 索引，仍按 (host, t) 索引只扫这几台（项目没归属的行多时走 project 索引会扫到别的主机）
+_MINE_SQL = "{p}kind NOT IN ('report', 'report_triage') AND (+{p}project IS NULL OR +{p}project = ?)"
+
+
 def query_project_events(
     pid: str,
     hosts: list[str],
     since: float,
+    *,
+    carry_since: float | None = None,
+    carry_kinds: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[dict[str, list[dict]], list[dict], dict[str, list[dict]]]:
-    """按复合索引定向读取项目页时间线所需的 (events_by_host, global_overrides, hostlog_by_host)，绝不扫无关主机。"""
+    """按复合索引定向读取项目页时间线所需的 (events_by_host, global_overrides, hostlog_by_host)，绝不扫无关主机。
+    各主机上的行在 SQL 里先按 records.project_mine 的前两条筛（不是问题报告与处置审计、没带别的项目），只解析可能算本项目的行（#639）；
+    project 列与 payload 的 project 同值（非空字符串，否则 NULL），调用方仍按 project_mine 逐条判定。
+    carry_since < since 时另取 [carry_since, since) 内 carry_kinds 这几类（调用方只从中找没闭合的掉线与临时指令）：
+    hostlog 这一段按 (kind, t) 索引取，不把这几台 30 天的行都扫一遍。"""
     migrate_events()
     migrate_hostlogs()
     uniq_hosts = list(dict.fromkeys(h for h in hosts if Path(h).name == h))
@@ -993,13 +1143,14 @@ def query_project_events(
     path = db_path()
     if not path.is_file():
         return ev_by_host, glob_rows, hl_by_host
+    lo = carry_since if carry_since is not None and carry_since < since else since
     with _read_conn(path) as conn:
         if uniq_hosts:
             qs = ",".join("?" for _ in uniq_hosts)
             for h, raw in conn.execute(
                 f"SELECT eh.host, e.payload FROM event_hosts eh JOIN events e ON e.id = eh.event_id "
-                f"WHERE eh.host IN ({qs}) AND eh.t >= ? ORDER BY e.id ASC",
-                [*uniq_hosts, since],
+                f"WHERE eh.host IN ({qs}) AND eh.t >= ? AND {_MINE_SQL.format(p='e.')} ORDER BY e.id ASC",
+                [*uniq_hosts, lo, pid],
             ).fetchall():
                 try:
                     e = json.loads(raw)
@@ -1007,11 +1158,14 @@ def query_project_events(
                     continue
                 if isinstance(e, dict) and h in ev_by_host:
                     ev_by_host[h].append(e)
-            for h, raw in conn.execute(
-                f"SELECT host, payload FROM hostlog "
-                f"WHERE host IN ({qs}) AND t >= ? ORDER BY id ASC",
-                [*uniq_hosts, since],
-            ).fetchall():
+            hl_sql = f"SELECT id, host, payload FROM hostlog WHERE host IN ({qs}) AND t >= ? AND {_MINE_SQL.format(p='')}"
+            hl_params: list = [*uniq_hosts, since, pid]
+            if lo < since and carry_kinds:
+                ks = sorted(carry_kinds)
+                hl_sql += (f" UNION ALL SELECT id, host, payload FROM hostlog WHERE +host IN ({qs}) AND t >= ? AND t < ? "
+                           f"AND kind IN ({','.join('?' for _ in ks)}) AND {_MINE_SQL.format(p='')}")
+                hl_params += [*uniq_hosts, lo, since, *ks, pid]
+            for _, h, raw in conn.execute(hl_sql + " ORDER BY id ASC", hl_params).fetchall():
                 try:
                     e = json.loads(raw)
                 except ValueError:
@@ -1022,7 +1176,7 @@ def query_project_events(
             "SELECT payload FROM events "
             "WHERE host IS NULL AND has_hosts = 0 AND kind = 'override' AND target = ? AND t >= ? "
             "ORDER BY id ASC",
-            (pid, since),
+            (pid, lo),
         ).fetchall():
             try:
                 e = json.loads(raw)
@@ -1037,6 +1191,27 @@ def query_project_events(
 # hostlog 读写与检索
 # ==============================================================================
 
+def _recent_split(pool: _Pool, table: str, hid: str, items: list[tuple]) -> tuple[list[dict], dict]:
+    """worker 每轮带回最后 100 条事件、60 条用量，绝大多数上一轮已写过（#639，同 #609 旧版的「上一批」）：
+    items 是 [(预键, 行, t)]，返回 (要写的行, 本批的备忘)。和上一批里同预键的一行内容相同、且 t 不早于上一批那次保留期界的，
+    写上一批时已插入或已有同键行，此刻仍在表里（hostlog 只按保留期删旧行；usage 按键删行时备忘作废；换库时连接池连同备忘一起换掉），
+    不再编码、不再插入，结果与再插一遍（INSERT OR IGNORE）相同。持按库写锁调用。"""
+    floor, prev = pool.recent.get((table, hid), (float("inf"), {}))
+    todo: list[dict] = []
+    memo: dict = {}
+    for pk, row, t in items:
+        memo.setdefault(pk, []).append(dict(row))
+        if t >= floor and row in prev.get(pk, ()):
+            continue
+        todo.append(row)
+    return todo, memo
+
+
+def _recent_save(pool: _Pool, table: str, hid: str, memo: dict, cutoff: float | None) -> None:
+    """写事务提交后记下本批（持按库写锁调用）：本批里不早于这次保留期界的行此刻都在表里，下一批只按备忘跳过这些。"""
+    pool.recent[(table, hid)] = (float("-inf") if cutoff is None else cutoff, memo)
+
+
 def keep_hostlog(
     hid: str,
     events: list[dict],
@@ -1045,41 +1220,44 @@ def keep_hostlog(
     keep_s: float | None = None,
     skip_kinds: set[str] | frozenset[str] = frozenset(),
 ) -> int:
-    """将 worker 事件去重写入 hostlog（UNIQUE(host, dedup)）并按保留期索引裁剪旧行（keep_s=None 时不裁剪）。"""
+    """将 worker 事件去重写入 hostlog（UNIQUE(host, dedup)）并按保留期索引裁剪旧行（keep_s=None 时不裁剪）。
+    上一批已写过的事件不再算去重键（_recent_split）。"""
     if not events:
         return 0
     migrate_hostlogs()
     cutoff = None if keep_s is None else (t - keep_s)
-    batch: list[tuple] = []
-    seen_dedup: set[str] = set()
-    for e in events:
-        if not isinstance(e, dict):
-            continue
-        if e.get("kind") in skip_kinds or (cutoff is not None and _num_ts(e.get("t")) < cutoff):
-            continue
-        params = _hostlog_params(hid, e)
-        dk = params[6]
-        if dk in seen_dedup:
-            continue
-        seen_dedup.add(dk)
-        batch.append(params)
-    if not batch:
+    items = [((_num_ts(e.get("t")), e.get("kind")), e, _num_ts(e.get("t"))) for e in events
+             if isinstance(e, dict) and e.get("kind") not in skip_kinds and (cutoff is None or _num_ts(e.get("t")) >= cutoff)]
+    if not items:
         return 0
     path = db_path()
-    inserted = 0
-    with _write_tx(path) as conn:
-        before_changes = conn.total_changes
-        conn.executemany(
-            _HOSTLOG_INSERT,
-            batch,
-        )
-        inserted = conn.total_changes - before_changes
-        deleted = 0
-        if cutoff is not None:
-            del_cur = conn.execute("DELETE FROM hostlog WHERE host = ? AND t < ?", (hid, cutoff))
-            deleted = max(0, del_cur.rowcount)
-        if inserted > 0 or deleted > 0:
-            _bump_gen(conn, "hostlog")
+    _ensure_db(path)
+    with _db_lock(path):
+        pool = _pool(path)
+        todo, memo = _recent_split(pool, "hostlog", hid, items)
+        batch: list[tuple] = []
+        seen_dedup: set[str] = set()
+        for e in todo:
+            params = _hostlog_params(hid, e)
+            dk = params[6]
+            if dk in seen_dedup:
+                continue
+            seen_dedup.add(dk)
+            batch.append(params)
+        pool.recent.pop(("hostlog", hid), None)          # 写失败时不留半截备忘
+        with _write_tx(path) as conn:
+            inserted = 0
+            if batch:
+                before_changes = conn.total_changes
+                conn.executemany(_HOSTLOG_INSERT, batch)
+                inserted = conn.total_changes - before_changes
+            deleted = 0
+            if cutoff is not None:
+                del_cur = conn.execute("DELETE FROM hostlog WHERE host = ? AND t < ?", (hid, cutoff))
+                deleted = max(0, del_cur.rowcount)
+            if inserted > 0 or deleted > 0:
+                _bump_gen(conn, "hostlog")
+        _recent_save(pool, "hostlog", hid, memo, cutoff)
     return inserted
 
 
@@ -1096,38 +1274,43 @@ def keep_usage(
     replace_keys: set[tuple[int, str, str, str]] | None = None,
 ) -> int:
     """将已格式化的用量行去重写入 usage（UNIQUE(host, s, n, root, queue)）并裁剪保留期前旧行（keep_s=None 时不裁剪）。
-    replace_keys 非空时在同一事务内先删同 (round(s), n, root, queue) 旧行再写入，保证原子替换。"""
+    replace_keys 非空时在同一事务内先删同 (round(s), n, root, queue) 旧行再写入，保证原子替换。
+    上一批已写过的行不再编码与插入（_recent_split）；按键删过行（replace_keys、drop_usage_rows）后备忘作废。"""
     if not rows and not replace_keys:
         return 0
     migrate_usage()
     cutoff = None if keep_s is None else (t - keep_s)
-    batch: list[tuple] = []
-    for r in rows:
-        if not isinstance(r, dict):
-            continue
-        params = _usage_params(hid, r)
-        if params is None or (cutoff is not None and params[2] < cutoff):
-            continue
-        batch.append(params)
-    if not batch and not replace_keys:
-        return 0
+    items = [((r.get("s"), r.get("n"), r.get("root"), r.get("queue")), r, _num_ts(r.get("t"))) for r in rows if isinstance(r, dict)]
     path = db_path()
-    changed = 0
-    with _write_tx(path) as conn:
+    _ensure_db(path)
+    with _db_lock(path):
+        pool = _pool(path)
         if replace_keys:
-            changed += _delete_usage_keys_in_tx(conn, hid, replace_keys)
-        if batch:
-            before_c = conn.total_changes
-            conn.executemany(
-                _USAGE_INSERT,
-                batch,
-            )
-            changed += conn.total_changes - before_c
-        if cutoff is not None:
-            del_cur = conn.execute("DELETE FROM usage WHERE host = ? AND t < ?", (hid, cutoff))
-            changed += max(0, del_cur.rowcount)
-        if changed > 0:
-            _bump_gen(conn, "usage")
+            pool.recent.pop(("usage", hid), None)
+        todo, memo = _recent_split(pool, "usage", hid, items)
+        batch: list[tuple] = []
+        for r in todo:
+            params = _usage_params(hid, r)
+            if params is None or (cutoff is not None and params[2] < cutoff):
+                continue
+            batch.append(params)
+        if not batch and not replace_keys and len(todo) == len(items):
+            return 0
+        pool.recent.pop(("usage", hid), None)            # 写失败时不留半截备忘
+        changed = 0
+        with _write_tx(path) as conn:
+            if replace_keys:
+                changed += _delete_usage_keys_in_tx(conn, hid, replace_keys)
+            if batch:
+                before_c = conn.total_changes
+                conn.executemany(_USAGE_INSERT, batch)
+                changed += conn.total_changes - before_c
+            if cutoff is not None:
+                del_cur = conn.execute("DELETE FROM usage WHERE host = ? AND t < ?", (hid, cutoff))
+                changed += max(0, del_cur.rowcount)
+            if changed > 0:
+                _bump_gen(conn, "usage")
+        _recent_save(pool, "usage", hid, memo, cutoff)
     return changed
 
 
@@ -1161,6 +1344,7 @@ def drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> int:
     if not path.is_file():
         return 0
     with _write_tx(path) as conn:
+        _pool(path).recent.pop(("usage", hid), None)    # 按键删了行：上一批的备忘不再可信
         deleted = _delete_usage_keys_in_tx(conn, hid, keys)
         if deleted > 0:
             _bump_gen(conn, "usage")

@@ -1398,7 +1398,10 @@ class WatchdogTest(unittest.TestCase):
         with mock.patch.object(m, "PROC", "/proc"):                              # 别的用例都用假 /proc（no_host），这条要真的
             got = m.held_locks(k.pid)
             self.assertEqual([(x.endswith(ino), v) for x, v in got.items()], [(True, str(f))])
-            self.assertEqual(m.held_locks(os.getpid()), {})
+            # 没持锁的活进程认出空：另起一个只睡觉的子进程（测试进程本身可能持着锁，如同进程前面用例留下的 SQLite 常驻连接，#639）
+            idle = subprocess.Popen([sys.executable, "-c", "import time\ntime.sleep(30)\n"])
+            self.kids.append(idle)
+            self.assertEqual(m.held_locks(idle.pid), {})
             k.kill()
             k.wait()
             self.assertEqual(m.held_locks(k.pid), {})

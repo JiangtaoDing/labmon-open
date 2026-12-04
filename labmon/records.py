@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import json
 import math
 import re
 import threading
@@ -358,7 +359,7 @@ def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since
     scan_since = carry_since if do_carry else since
     pre_by_host: dict[str, list[dict]] = {h: [] for h in host_list} if do_carry else {}
     pre_glob: list[dict] = []
-    ev_by_host, glob_raw, hl_by_host = DB.query_project_events(pid, host_list, scan_since)
+    ev_by_host, glob_raw, hl_by_host = DB.query_project_events(pid, host_list, since, carry_since=scan_since, carry_kinds=_CARRY_KINDS)
     for e in glob_raw:
         et = e.get("t")
         if not et or et < scan_since:
@@ -407,6 +408,93 @@ def records_sig() -> tuple:
     return DB.records_sig()
 
 
+class _CatAcc:
+    """一组筛选条件（host、who、since、看的人读哪几个字段）下记录分类计数的增量累加（#639）：
+    按表、按 UTC 日存 [这一天过了 SQL 预筛的行数, {投影: 条数}]，投影是看的人筛选要读的那几个字段（JSON 串）；
+    total 是各天之和，proj 是投影解出来的字典。新行（id 比上次大）逐条加进它那天；某天的行数和库里对不上（保留期删了旧行等）就重算那一天。"""
+    __slots__ = ("ident", "upto", "days", "total", "proj")
+
+    def __init__(self, ident):
+        self.ident = ident
+        self.upto: dict[str, int] = {}
+        self.days: dict[str, dict[int, list]] = {}
+        self.total: dict[str, int] = {}
+        self.proj: dict[str, dict] = {}
+
+    def add(self, sigs: Counter, sign: int) -> None:
+        for sig, n in sigs.items():
+            left = self.total.get(sig, 0) + sign * n
+            if left > 0:
+                self.total[sig] = left
+            else:
+                self.total.pop(sig, None)
+                self.proj.pop(sig, None)
+
+
+_CAT_ACC: dict[tuple, _CatAcc] = {}
+_CAT_ACC_MAX = 8
+_CAT_LOCK = threading.Lock()
+
+
+def _cat_counts(host: str | None, who: str | None, name, since: float, see) -> Counter:
+    """records(out_cats=…) 不带 q 时的分类计数（#639）：结果与逐行扫一遍相同（rows 里 since/host/who/see 都满足的行按 cat_of 计数），
+    但只解析上次之后的新行和行数变了的那几天，其余按投影计数、看的人的筛选每个不同投影只算一次。
+    see 要声明它读哪些字段（see.fields，users.visible 声明），没声明的调用方走逐行的老路。"""
+    keys = tuple(dict.fromkeys(("kind", *see.fields))) if see is not None else ("kind",)
+    akey = (host, who, since, keys)
+    out: Counter = Counter()
+    with _CAT_LOCK:                                       # 取库里各天行数与更新累加在同一把锁里：两个请求不会拿新旧两份快照交叉改同一份累加
+        ident, tabs = DB.record_days(since=since, host=host, who=who)
+        acc = _CAT_ACC.pop(akey, None)
+        if acc is None or acc.ident != ident:
+            acc = _CatAcc(ident)
+        _CAT_ACC[akey] = acc                              # 放到最后（最近用过），超了丢最早的
+        while len(_CAT_ACC) > _CAT_ACC_MAX:
+            _CAT_ACC.pop(next(iter(_CAT_ACC)))
+
+        def scan(table: str, **kw) -> dict[int, list]:
+            got: dict[int, list] = {}
+            for d, stem, e in DB.record_rows(table, since=since, host=host, who=who, **kw):
+                b = got.setdefault(d, [0, Counter()])
+                b[0] += 1
+                if e is None or (who and e.get("who") != who and (e.get("who") or not name.search(e.get("msg") or ""))):
+                    continue
+                ev = e if (stem is None or e.get("host") == stem) else {**e, "host": stem}
+                pv = [ev.get(k) for k in keys]
+                sig = json.dumps(pv, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+                if sig not in acc.proj:
+                    acc.proj[sig] = {k: v for k, v in zip(keys, pv) if v is not None}
+                b[1][sig] += 1
+            return got
+
+        for table, (top, day_n) in tabs.items():
+            days = acc.days.setdefault(table, {})
+            last = acc.upto.get(table, 0)
+            if top > last:
+                for d, (n, sigs) in scan(table, after=last, upto=top).items():
+                    b = days.setdefault(d, [0, Counter()])
+                    b[0] += n
+                    b[1].update(sigs)
+                    acc.add(sigs, 1)
+                acc.upto[table] = top
+            for d in [d for d in days if d not in day_n]:
+                acc.add(days.pop(d)[1], -1)
+            for d, n in day_n.items():
+                b = days.get(d)
+                if b is not None and b[0] == n:
+                    continue
+                if b is not None:
+                    acc.add(b[1], -1)
+                nb = scan(table, after=0, upto=top, day=d).get(d) or [0, Counter()]
+                days[d] = nb
+                acc.add(nb[1], 1)
+        for sig, n in acc.total.items():
+            e = acc.proj[sig]
+            if see is None or see(e):
+                out[cat_of(e.get("kind"))] += n
+    return out
+
+
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,
             since: float = 0, before: float | None = None, limit: int | None = None, see=None,
             out_cats: Counter | None = None) -> list[dict]:
@@ -414,7 +502,8 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
     q 按空格分词，每个词都要在正文、细节、项目或指令目标里出现（不分大小写；worker 的事件正文里常没有项目名，搜项目 id 靠后两项）；
     see：看的人能看哪些（users.visible 绑好看的人，#160），在截 limit 之前筛；
-    out_cats：可选 Counter，提供时在同一遍扫描中顺带统计不限 cat / before / limit、相同 host/who/q/since/see 条件下的各分类条数（#518）。"""
+    out_cats：可选 Counter，提供时统计不限 cat / before / limit、相同 host/who/q/since/see 条件下的各分类条数（#518）：
+    不带 q、see 声明了所读字段（users.visible）时由 _cat_counts 增量算，这里只取这一页；否则在同一遍扫描中顺带统计。"""
     name = who and re.compile(rf"(?<![0-9A-Za-z]){re.escape(who)}(?![0-9A-Za-z])")
     words = (q or "").lower().split()
     lim = limit if (limit and limit > 0) else 0
@@ -438,6 +527,9 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
         det = "" if e.get("kind") in RAW_DETAIL_KINDS else (e.get("detail") or "")
         return f"{e.get('msg') or ''} {det} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
 
+    if out_cats is not None and not words and (see is None or getattr(see, "fields", None)):
+        out_cats.update(_cat_counts(host, who, name, since, see))   # 分类计数增量算，下面只取这一页（#639）
+        out_cats = None
     include_hl = not (cat == "report" and out_cats is None)
     stream = DB.iter_records_merged(
         since=since,

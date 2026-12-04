@@ -1510,6 +1510,10 @@ _ADMIN_OPS_KINDS = frozenset({"report", "report_triage", "account", "hostcheck",
 _ADMIN_OPS_CATS = frozenset({"op", "keepalive", "borrow"})
 
 
+# visible 给出的筛选只读记录的这几个字段（records 的分类计数按它们的投影分组、每个投影只筛一次，#639）；筛选要读新字段时一并加进来
+SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who")
+
+
 def visible(who: Ident, acc: Access | None = None):
     """给 records(see=…) 的筛选（#167、#379、#479）：
     - 普通用户看不到平台操作、保活、借用、共享盘、账号、hostcheck/maint/server/report_triage、组内服务器掉线恢复及带 who 的记录；
@@ -1533,6 +1537,7 @@ def visible(who: Ident, acc: Access | None = None):
             if ps:
                 return any(p in adm_projs for p in ps)
             return True
+        _see_admin.fields = SEE_FIELDS
         return _see_admin
     acc = acc or access(who)
 
@@ -1542,6 +1547,7 @@ def visible(who: Ident, acc: Access | None = None):
             return e.get("reporter") == who.name
         return not (cat_of(k) in FLEET_CATS or str(k or "").startswith("fleet_")
                     or k in ("account", "hostcheck", "maint", "server", "report_triage") or e.get("who")) and _related(e, acc)
+    _see.fields = SEE_FIELDS
     return _see
 
 
