@@ -2760,5 +2760,917 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
             self.assertTrue(entry["worker_up"])
 
 
+class AgentSyncIncrementalHashTest(unittest.TestCase):
+    """Issue #572：POST /api/agent/sync 两级哈希跳过、清单级增量合并、异常自愈回补与新旧双向兼容。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        self.srv = fixtures.board(self, scopes=("admin", "project", "read"))
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.admin_tok = os.environ["LABMON_TOKEN"]
+        self.admin = U.Ident("boss", "admin", frozenset(U.SCOPES), "token", "k-boss")
+
+        self.work_dir = self.tmp / "ag_inc_work"
+        self.wh_dir = self.work_dir / "labmon"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.wh_dir.mkdir(parents=True, exist_ok=True)
+
+        res = EH.add_external({
+            "id": "ag-inc",
+            "label": "增量同步测试机",
+            "transport": "agent",
+            "platform_kind": "none",
+            "data_root": self.work_dir.as_posix(),
+            "worker_home": self.wh_dir.as_posix(),
+        }, self.admin)
+        self.agent_tok = res["agent_token"]
+
+        self.root_a = (self.work_dir / "projects" / "proj-inc-a").resolve()
+        self.root_b = (self.work_dir / "projects" / "proj-inc-b").resolve()
+        self.root_a.mkdir(parents=True, exist_ok=True)
+        self.root_b.mkdir(parents=True, exist_ok=True)
+        PJ.put_config("proj-inc-a", (
+            'id = "proj-inc-a"\ntitle = "增量A"\n'
+            '[[hosts]]\nid = "ag-inc"\n'
+            '[[queues]]\nid = "q1"\nhost = "ag-inc"\n'
+            f'root = "{self.root_a.as_posix()}"\njobs = "queues/q1.txt"\n'
+            '[[queues]]\nid = "q2"\nhost = "ag-inc"\n'
+            f'root = "{self.root_a.as_posix()}"\njobs = "queues/q2.txt"\n'
+        ), {}, None, owner="boss")
+        PJ.put_config("proj-inc-b", (
+            'id = "proj-inc-b"\ntitle = "增量B"\n'
+            '[[hosts]]\nid = "ag-inc"\n'
+            '[[queues]]\nid = "q3"\nhost = "ag-inc"\n'
+            f'root = "{self.root_b.as_posix()}"\njobs = "queues/q3.txt"\n'
+        ), {}, None, owner="boss")
+
+        self.cfg_a = PJ.load_cfg("proj-inc-a")
+        self.cfg_b = PJ.load_cfg("proj-inc-b")
+        self.host_a = next(h for h in self.cfg_a["hosts"] if h["id"] == "ag-inc")
+        self.host_b = next(h for h in self.cfg_b["hosts"] if h["id"] == "ag-inc")
+        self.spec_a = C.probe_spec(self.cfg_a, self.host_a)
+        self.spec_b = C.probe_spec(self.cfg_b, self.host_b)
+        AG.register_probe_spec("ag-inc", "proj-inc-a", self.spec_a)
+        AG.register_probe_spec("ag-inc", "proj-inc-b", self.spec_b)
+
+        self.q1_mid = AG._merged_queue_id(self.spec_a["queues"][0])
+        self.q2_mid = AG._merged_queue_id(self.spec_a["queues"][1])
+        self.q3_mid = AG._merged_queue_id(self.spec_b["queues"][0])
+
+        self.agent = LA.LabmonAgent(
+            [self.url], "ag-inc", self.agent_tok,
+            data_root=self.work_dir.as_posix(),
+            worker_home=self.wh_dir.as_posix(),
+            interval=5, poll_timeout=1,
+        )
+        self.hdir = self.wh_dir / "hosts" / "ag-inc"
+        self.hdir.mkdir(parents=True, exist_ok=True)
+
+    def _status_doc(self, ts: float, *, util: int = 10) -> dict:
+        return {
+            "t": round(ts),
+            "host": "ag-inc",
+            "pid": 23456,
+            "info": {
+                "os": "linux", "nproc": 8, "cpu_quota": 4.0, "cpu_used": 0.5, "started": round(ts - 1000),
+                "mem": {"used": 3.0, "limit": 16.0, "anon": 2.0},
+                "gpus": [{"i": 0, "uuid": "GPU-INC-0", "name": "RTX 4090", "used": 800, "total": 24576, "free": 23776, "util": util}],
+            },
+            "queues": [
+                {"project": "proj-inc-a", "root": self.root_a.as_posix(), "jobs": "queues/q1.txt", "empty": False, "sleeping": False},
+                {"project": "proj-inc-a", "root": self.root_a.as_posix(), "jobs": "queues/q2.txt", "empty": True, "sleeping": False},
+                {"project": "proj-inc-b", "root": self.root_b.as_posix(), "jobs": "queues/q3.txt", "empty": True, "sleeping": False},
+            ],
+            "running": [], "external": [], "waiting": [], "overrides": [], "voided": [],
+            "share": {"use": {}, "run": [], "weight": {}, "wait_cap_min": 30, "half_life_h": 24},
+            "plan": {"lanes": []},
+        }
+
+    def _probe_doc(self, ts: float, *, util: float = 12.0, q1_done: bool = False,
+                   include_q2: bool = True, include_q4: bool = False) -> dict:
+        qs = {
+            self.q1_mid: {
+                "_key": f"{self.root_a.as_posix()}|queues/q1.txt",
+                "jobs": [{"name": "a1", "est_min": 10.0, "cmd": "echo a1"}],
+                "marks": {"a1.done": 1700000000.0} if q1_done else {},
+                "current": [], "paused": None, "lock_alive": False, "sleeping": False,
+                "activity": 1700000000.0, "log_tail": ["q1 line"], "worker": {"wait": None, "par": 1, "dur": {}, "plan": {}},
+            },
+            self.q3_mid: {
+                "_key": f"{self.root_b.as_posix()}|queues/q3.txt",
+                "jobs": [{"name": "b1", "est_min": 5.0, "cmd": "echo b1"}],
+                "marks": {"b1.done": 1699999000.0},
+                "current": [], "paused": None, "lock_alive": False, "sleeping": False,
+                "activity": 1699999000.0, "log_tail": ["q3 line" * 100], "worker": {"wait": None, "par": 1, "dur": {}, "plan": {}},
+            },
+        }
+        if include_q2:
+            qs[self.q2_mid] = {
+                "_key": f"{self.root_a.as_posix()}|queues/q2.txt",
+                "jobs": [{"name": "a2", "est_min": 8.0, "cmd": "echo a2"}],
+                "marks": {"a2.done": 1699998000.0},
+                "current": [], "paused": None, "lock_alive": False, "sleeping": False,
+                "activity": 1699998000.0, "log_tail": ["q2 line" * 100], "worker": {"wait": None, "par": 1, "dur": {}, "plan": {}},
+            }
+        if include_q4:
+            qs["q:extra4"] = {
+                "_key": f"{self.root_a.as_posix()}|queues/q4.txt",
+                "jobs": [{"name": "a4", "est_min": 3.0, "cmd": "echo a4"}],
+                "marks": {},
+                "current": [], "paused": None, "lock_alive": False, "sleeping": False,
+                "activity": 1700000100.0, "log_tail": ["q4 line"], "worker": {"wait": None, "par": 1, "dur": {}, "plan": {}},
+            }
+        return {
+            "t": ts, "host": "ag-inc", "errors": [],
+            "gpu": [{"index": 0, "name": "RTX 4090", "util": util, "mem_used": 800.0, "mem_total": 24576.0, "temp": 42.0, "power": 40.0, "power_limit": 450.0}],
+            "gpu_procs": [], "cgroup": {}, "loadavg": [0.2, 0.2, 0.2], "mounts": {}, "checks": [],
+            "queues": qs,
+        }
+
+    def test_e2e_level1_status_and_probe_unchanged_skip_and_persist_throttle(self):
+        """端到端：整份 status/probe 哈希不变跳过正文、刷新 probe_t、纯心跳写盘节流与上游消费等价。"""
+        now = time.time()
+        st1 = self._status_doc(now)
+        (self.hdir / "status.json").write_text(json.dumps(st1), encoding="utf-8")
+        self.agent._probe_spec = {"host": "ag-inc", "queues": []}
+
+        sent: list[dict] = []
+        orig_req = self.agent.http.request
+
+        def spy_req(method, path, body=None, timeout=30.0, **kw):
+            if path == "/api/agent/sync":
+                sent.append(dict(body or {}))
+            return orig_req(method, path, body=body, timeout=timeout, **kw)
+
+        p1 = self._probe_doc(now)
+        p2 = self._probe_doc(now + 15.0)  # 仅顶层 t 递增，其余完全不变
+        meta_fixed = {"os": "Linux", "arch": "x86_64", "data_root": self.work_dir.as_posix(), "free_gb": 50.0, "writable": True, "agent_ver": "1"}
+
+        with mock.patch.object(AG, "_bundle_sha", return_value=None), \
+             mock.patch.object(self.agent, "_collect_meta", return_value=meta_fixed), \
+             mock.patch.object(self.agent.http, "request", side_effect=spy_req):
+            # 第 1 轮：全量发送并建立确认哈希基线
+            with mock.patch.object(self.agent, "_run_probe_spec", return_value=p1):
+                ok1, c1 = self.agent.sync_once()
+            self.assertEqual((ok1, c1), (True, 200))
+            self.assertIn("status", sent[0])
+            self.assertIn("probe", sent[0])
+            self.assertNotIn("status_unchanged", sent[0])
+            self.assertNotIn("probe_unchanged", sent[0])
+
+            # 第 2 轮（15s 内）：status 不变 + probe 仅 t 变 -> 双双跳过正文且跳过重复写盘
+            orig_save = AG.write_atomic
+            save_calls = []
+
+            def spy_save(path, data, *a, **kw):
+                save_calls.append(Path(path).name)
+                return orig_save(path, data, *a, **kw)
+
+            with mock.patch.object(self.agent, "_run_probe_spec", return_value=p2), \
+                 mock.patch.object(AG, "write_atomic", side_effect=spy_save):
+                ok2, c2 = self.agent.sync_once()
+            self.assertEqual((ok2, c2), (True, 200))
+            self.assertTrue(sent[1].get("status_unchanged"))
+            self.assertNotIn("status", sent[1])
+            self.assertTrue(sent[1].get("probe_unchanged"))
+            self.assertNotIn("probe", sent[1])
+            self.assertEqual(sent[1].get("probe_t"), now + 15.0)
+            self.assertEqual(save_calls, [], f"纯心跳零变化 45s 内不应重复写盘，实际写了：{save_calls}")
+
+            # 真实上游消费集成断言：overview._host_entry 与 probe_for_project / collect.collect 拿到完整数据与最新 probe.t
+            h = next(x for x in CF.active_hosts() if x["id"] == "ag-inc")
+            raw, err = AG.fetch_overview(h, t=now + 16.0)
+            self.assertIsNone(err)
+            self.assertEqual(raw["status"]["pid"], 23456)
+            self.assertAlmostEqual(raw["probe"]["t"], now + 15.0, places=2)
+            entry = O._host_entry(h, raw, err, False, None, O.state_dir(), now + 16.0)
+            O._annotate(entry, h, [], {}, {}, now + 16.0)
+            self.assertTrue(entry["worker_up"])
+            pa, ea = AG.probe_for_project(self.cfg_a, self.host_a, now=now + 16.0)
+            self.assertIsNone(ea)
+            self.assertEqual(set(pa["queues"].keys()), {"q1", "q2"})
+            self.assertAlmostEqual(pa["t"], now + 15.0, places=2)
+
+            # 外部改写磁盘 _state_file 后 file_sig 变化，进程内纯心跳叠加层必须立即失效（绝不掩盖磁盘更新）
+            sf = AG._state_file("ag-inc")
+            disk_saved = json.loads(sf.read_text(encoding="utf-8"))
+            disk_saved["last_sync"] = now - (AG.AGENT_STALE_S + 20)
+            sf.write_text(json.dumps(disk_saved), encoding="utf-8")
+            self.assertFalse(AG.is_online("ag-inc", t=now + 16.0))
+            # 恢复磁盘时间戳以继续测试节流刷盘
+            disk_saved["last_sync"] = round(now, 3)
+            sf.write_text(json.dumps(disk_saved), encoding="utf-8")
+            with AG._chan("ag-inc").cond:
+                AG._chan("ag-inc").hb_sig = None
+
+            # 超过 HEARTBEAT_PERSIST_S（45s）后的纯心跳必刷盘一次，确保重启不离线
+            save_calls.clear()
+            t_flush = time.time() + AG.HEARTBEAT_PERSIST_S + 2.0
+            with mock.patch.object(AG, "write_atomic", side_effect=spy_save):
+                r_flush, w_ov, w_ps = AG.sync("ag-inc", {
+                    "clock": round(t_flush),
+                    "status_unchanged": True, "status_sha": sent[1]["status_sha"],
+                    "probe_unchanged": True, "probe_sha": sent[1]["probe_sha"], "probe_t": t_flush,
+                    "meta": meta_fixed,
+                }, t=t_flush)
+            self.assertFalse(r_flush["need_full_status"])
+            self.assertFalse(r_flush["need_full_probe"])
+            self.assertFalse(w_ov)
+            self.assertEqual(w_ps, set())
+            self.assertIn("ag-inc.json", save_calls, "超过 HEARTBEAT_PERSIST_S 必须刷盘更新磁盘 last_sync")
+
+            # status.t 变化 1 秒 -> 必须重新全量发送 status（防止 STALE_S 假掉线）
+            st2 = self._status_doc(now + 20.0)
+            (self.hdir / "status.json").write_text(json.dumps(st2), encoding="utf-8")
+            with mock.patch.object(self.agent, "_run_probe_spec", return_value=self._probe_doc(now + 20.0)):
+                ok3, c3 = self.agent.sync_once()
+            self.assertEqual((ok3, c3), (True, 200))
+            self.assertIn("status", sent[2])
+            self.assertNotIn("status_unchanged", sent[2])
+            self.assertTrue(sent[2].get("probe_unchanged"))
+            self.assertNotIn("probe", sent[2])
+
+    def test_e2e_level2_probe_queue_delta_add_modify_delete_and_wake(self):
+        """端到端：清单级增量上报（单清单变更、新增与删除清单、仅顶层指标变动）及精确项目唤醒。"""
+        now = time.time()
+        st = self._status_doc(now)
+        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        self.agent._probe_spec = {"host": "ag-inc", "queues": []}
+
+        sent: list[dict] = []
+        orig_req = self.agent.http.request
+
+        def spy_req(method, path, body=None, timeout=30.0, **kw):
+            if path == "/api/agent/sync":
+                sent.append(dict(body or {}))
+            return orig_req(method, path, body=body, timeout=timeout, **kw)
+
+        with mock.patch.object(AG, "_bundle_sha", return_value=None), \
+             mock.patch.object(self.agent.http, "request", side_effect=spy_req):
+            # 第 1 轮：全量建立基线（含 q1, q2, q3）
+            with mock.patch.object(self.agent, "_run_probe_spec", return_value=self._probe_doc(now)):
+                ok1, _ = self.agent.sync_once()
+            self.assertTrue(ok1)
+
+            # 第 2 轮：q1 完成标记变化 + gpu.util 变化，q2/q3 不变 -> 仅传 q1，跳过 q2/q3 正文
+            p_mod = self._probe_doc(now + 15.0, util=66.0, q1_done=True)
+            with mock.patch.object(self.agent, "_run_probe_spec", return_value=p_mod):
+                ok2, _ = self.agent.sync_once()
+            self.assertTrue(ok2)
+            b2 = sent[1]
+            self.assertTrue(b2.get("probe_delta"))
+            self.assertEqual(set(b2["probe"]["queues"].keys()), {self.q1_mid})
+            self.assertEqual(set(b2["probe_unchanged_queues"].keys()), {self.q2_mid, self.q3_mid})
+            # 服务端落盘完整还原且与 p_mod 等价
+            saved2 = AG._load_state("ag-inc")["probe"]
+            self.assertEqual(saved2, p_mod)
+
+            # 第 3 轮：删除 q2 + 新增 q:extra4，q1/q3 不变 -> 仅传 q:extra4，合并后 q2 彻底删除
+            p_add_del = self._probe_doc(now + 30.0, util=66.0, q1_done=True, include_q2=False, include_q4=True)
+            with mock.patch.object(self.agent, "_run_probe_spec", return_value=p_add_del):
+                ok3, _ = self.agent.sync_once()
+            self.assertTrue(ok3)
+            b3 = sent[2]
+            self.assertTrue(b3.get("probe_delta"))
+            self.assertEqual(set(b3["probe"]["queues"].keys()), {"q:extra4"})
+            self.assertEqual(set(b3["probe_unchanged_queues"].keys()), {self.q1_mid, self.q3_mid})
+            saved3 = AG._load_state("ag-inc")["probe"]
+            self.assertEqual(saved3, p_add_del)
+            self.assertNotIn(self.q2_mid, saved3["queues"])
+
+            # 第 4 轮：仅顶层 gpu.util 变化，全部 3 条清单未变 -> queues 传空 dict，零清单正文传输
+            p_top_only = self._probe_doc(now + 45.0, util=88.5, q1_done=True, include_q2=False, include_q4=True)
+            with mock.patch.object(self.agent, "_run_probe_spec", return_value=p_top_only):
+                ok4, _ = self.agent.sync_once()
+            self.assertTrue(ok4)
+            b4 = sent[3]
+            self.assertTrue(b4.get("probe_delta"))
+            self.assertEqual(b4["probe"]["queues"], {})
+            self.assertEqual(set(b4["probe_unchanged_queues"].keys()), {self.q1_mid, self.q3_mid, "q:extra4"})
+            self.assertEqual(AG._load_state("ag-inc")["probe"], p_top_only)
+
+            # 验证增量合并后 sync_wakes 精确只唤醒变动清单所属项目
+            p_wake = self._probe_doc(now + 60.0, util=88.5, q1_done=False, include_q2=False, include_q4=True)
+            from labmon.worker import pure as WP
+            d_wake, u_wake, is_d = WP.build_probe_delta(p_wake, AG._load_state("ag-inc")["probe_queue_shas"])
+            self.assertTrue(is_d)
+            r_w, w_ov, w_ps = AG.sync("ag-inc", {
+                "clock": round(now + 60.0),
+                "status_unchanged": True, "status_sha": AG._load_state("ag-inc")["status_sha"],
+                "probe_delta": True, "probe": d_wake, "probe_unchanged_queues": u_wake,
+                "probe_sha": WP.probe_hashes(p_wake)[0],
+            }, t=now + 60.0)
+            self.assertFalse(r_w["need_full_probe"])
+            self.assertFalse(w_ov)
+            self.assertEqual(w_ps, {"proj-inc-a"})
+
+    def test_e2e_recovery_on_server_restart_missing_file_and_hash_mismatch(self):
+        """端到端异常自愈：服务端重启、落盘缺失、哈希失配与清单基线缺失均要求下一轮全量补发且零漂移。"""
+        now = time.time()
+        st = self._status_doc(now)
+        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        self.agent._probe_spec = {"host": "ag-inc", "queues": []}
+        p_cur = self._probe_doc(now)
+
+        sent: list[dict] = []
+        resps: list[dict] = []
+        orig_req = self.agent.http.request
+
+        def spy_req(method, path, body=None, timeout=30.0, **kw):
+            code, resp = orig_req(method, path, body=body, timeout=timeout, **kw)
+            if path == "/api/agent/sync":
+                sent.append(dict(body or {}))
+                resps.append(dict(resp or {}))
+            return code, resp
+
+        with mock.patch.object(AG, "_bundle_sha", return_value=None), \
+             mock.patch.object(self.agent, "_run_probe_spec", return_value=p_cur), \
+             mock.patch.object(self.agent.http, "request", side_effect=spy_req):
+            # 基线建立
+            ok0, _ = self.agent.sync_once()
+            self.assertTrue(ok0)
+            self.assertFalse(resps[-1]["need_full_status"])
+            self.assertFalse(resps[-1]["need_full_probe"])
+
+            # 场景 A：模拟服务端重启（清空 _HUBS，磁盘落盘仍在）
+            with AG._HUB_LOCK:
+                AG._HUBS.clear()
+            AG.register_probe_spec("ag-inc", "proj-inc-a", self.spec_a)
+            AG.register_probe_spec("ag-inc", "proj-inc-b", self.spec_b)
+
+            self.agent._wake_sync.clear()
+            ok_r1, _ = self.agent.sync_once()
+            self.assertTrue(ok_r1)
+            # 当轮客户端发 unchanged，服务端复用落盘不断档，但强制返回 need_full_* 触发立刻补发
+            self.assertTrue(sent[-1].get("status_unchanged"))
+            self.assertTrue(sent[-1].get("probe_unchanged"))
+            self.assertTrue(resps[-1]["need_full_status"])
+            self.assertTrue(resps[-1]["need_full_probe"])
+            self.assertTrue(self.agent._wake_sync.is_set())
+            self.assertIsNotNone(AG._load_state("ag-inc")["status"])
+
+            # 下一轮客户端自动全量补发，服务端完成校准后恢复正常
+            ok_r2, _ = self.agent.sync_once()
+            self.assertTrue(ok_r2)
+            self.assertIn("status", sent[-1])
+            self.assertIn("probe", sent[-1])
+            self.assertNotIn("status_unchanged", sent[-1])
+            self.assertNotIn("probe_unchanged", sent[-1])
+            self.assertFalse(resps[-1]["need_full_status"])
+            self.assertFalse(resps[-1]["need_full_probe"])
+
+            # 场景 B：模拟服务端落盘状态文件被删/缺失
+            AG._state_file("ag-inc").unlink()
+            self.agent._wake_sync.clear()
+            ok_m1, _ = self.agent.sync_once()
+            self.assertTrue(ok_m1)
+            self.assertTrue(resps[-1]["need_full_status"])
+            self.assertTrue(resps[-1]["need_full_probe"])
+            self.assertTrue(self.agent._wake_sync.is_set())
+
+            ok_m2, _ = self.agent.sync_once()
+            self.assertTrue(ok_m2)
+            self.assertIn("status", sent[-1])
+            self.assertIn("probe", sent[-1])
+            self.assertFalse(resps[-1]["need_full_status"])
+            self.assertFalse(resps[-1]["need_full_probe"])
+            self.assertEqual(AG._load_state("ag-inc")["probe"], p_cur)
+
+            # 场景 C：模拟落盘被篡改/哈希失配 -> 服务端拒收增量并强制下一轮全量补发自愈
+            sf = AG._state_file("ag-inc")
+            tampered = json.loads(sf.read_text(encoding="utf-8"))
+            tampered["status"]["pid"] = 99999
+            tampered["status_sha"] = "0" * 64
+            tampered["probe"]["queues"][self.q3_mid]["log_tail"] = ["corrupted"]
+            tampered["probe_sha"] = "0" * 64
+            tampered["probe_queue_shas"][self.q3_mid] = "0" * 64
+            sf.write_text(json.dumps(tampered), encoding="utf-8")
+
+            ok_t1, _ = self.agent.sync_once()
+            self.assertTrue(ok_t1)
+            self.assertTrue(resps[-1]["need_full_status"])
+            self.assertTrue(resps[-1]["need_full_probe"])
+
+            ok_t2, _ = self.agent.sync_once()
+            self.assertTrue(ok_t2)
+            self.assertFalse(resps[-1]["need_full_status"])
+            self.assertFalse(resps[-1]["need_full_probe"])
+            repaired = AG._load_state("ag-inc")
+            self.assertEqual(repaired["status"]["pid"], 23456)
+            self.assertEqual(repaired["probe"], p_cur)
+
+            # 场景 D：probe_unchanged 与 probe_delta 同时为真返回 400
+            with self.assertRaises(U.Denied) as ctx400:
+                AG.sync("ag-inc", {"probe_unchanged": True, "probe_delta": True})
+            self.assertEqual(ctx400.exception.code, 400)
+
+    def test_backward_compat_legacy_agent_and_legacy_server(self):
+        """双向兼容：旧 Agent 全量请求在新服务端完全正常；新 Agent 连旧服务端自动保持全量发送。"""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        now = time.time()
+        st = self._status_doc(now)
+        pr = self._probe_doc(now)
+
+        # 1. 旧 Agent 仅发全量字段（无任何 *_unchanged / *_sha / probe_delta）
+        resp1, w_ov1, w_ps1 = AG.sync("ag-inc", {"clock": round(now), "status": st, "probe": pr}, t=now)
+        self.assertTrue(resp1["ok"])
+        self.assertFalse(resp1["need_full_status"])
+        self.assertFalse(resp1["need_full_probe"])
+        self.assertEqual(AG._load_state("ag-inc")["probe"], pr)
+        self.assertTrue(w_ov1)
+        self.assertEqual(w_ps1, {"proj-inc-a", "proj-inc-b"})
+
+        # 2. 新 Agent 连旧服务端（响应 200 但不含 status_sha / probe_sha）-> 每轮保持全量发送
+        seen_bodies: list[dict] = []
+
+        class _OldSyncServer(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n)
+                seen_bodies.append(json.loads(raw.decode("utf-8")))
+                out = json.dumps({"ok": True, "server_time": now, "sync_interval": 15}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        leg = HTTPServer(("127.0.0.1", 0), _OldSyncServer)
+        lt = threading.Thread(target=leg.serve_forever, daemon=True)
+        lt.start()
+        try:
+            (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+            ag_old = LA.LabmonAgent(
+                [f"http://127.0.0.1:{leg.server_address[1]}"], "ag-inc", self.agent_tok,
+                data_root=self.work_dir.as_posix(), worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1,
+            )
+            ag_old._probe_spec = {"host": "ag-inc", "queues": []}
+            with mock.patch.object(ag_old, "_run_probe_spec", return_value=pr):
+                for _ in range(3):
+                    ok, code = ag_old.sync_once()
+                    self.assertEqual((ok, code), (True, 200))
+            self.assertEqual(len(seen_bodies), 3)
+            for b in seen_bodies:
+                self.assertIn("status", b)
+                self.assertIn("probe", b)
+                self.assertNotIn("status_unchanged", b)
+                self.assertNotIn("probe_unchanged", b)
+                self.assertNotIn("probe_delta", b)
+        finally:
+            leg.shutdown()
+            leg.server_close()
+            lt.join(timeout=3)
+
+    def test_p1_downstream_annotate_does_not_pollute_disk_status_or_usage_on_unchanged(self):
+        """P1-1 回归：overview._host_entry/_annotate 原地写 link/prog 绝不得污染缓存或随 status_unchanged 反写落盘。"""
+        from labmon.worker import pure as WP
+        import copy
+
+        now = time.time()
+        st_orig = self._status_doc(now)
+        st_orig["running"] = [{
+            "project": "proj-inc-a",
+            "root": self.root_a.as_posix(),
+            "queue": "queues/q1.txt",
+            "name": "a1",
+            "gpus": [0],
+            "t0": round(now - 60),
+        }]
+        st_clean_copy = copy.deepcopy(st_orig)
+        usage_row = {
+            "t0": round(now - 300), "t1": round(now - 100),
+            "name": "a0", "project": "proj-inc-a",
+            "root": self.root_a.as_posix(), "queue": "queues/q1.txt",
+            "gpus": ["GPU-INC-0"], "rc": "0", "wait": 0.5,
+        }
+        r1, _, _ = AG.sync("ag-inc", {
+            "clock": round(now),
+            "status": st_orig,
+            "usage": [usage_row],
+        }, t=now)
+        st_sha = r1["status_sha"]
+        self.assertEqual(st_sha, WP.sync_content_hash(st_clean_copy))
+
+        # 真实上游消费链路：fetch_overview -> overview._host_entry -> overview._annotate（原地写入 link/prog）
+        h = next(x for x in CF.active_hosts() if x["id"] == "ag-inc")
+        raw, err = AG.fetch_overview(h, t=now + 1)
+        self.assertIsNone(err)
+        entry = O._host_entry(h, raw, err, False, None, O.state_dir(), now + 1)
+        projs = [{"id": "proj-inc-a"}]
+        prog_map = {("proj-inc-a", "a1"): {"pct": 42, "cur": 42, "tot": 100}}
+        O._annotate(entry, h, projs, prog_map, {}, now + 1)
+        # 确认 _annotate 确实原地改动了返回的 entry 嵌套对象
+        self.assertEqual(entry["status"]["running"][0].get("link"), "proj-inc-a")
+        self.assertEqual((entry["status"]["running"][0].get("prog") or {}).get("pct"), 42)
+        self.assertEqual(entry["done"][0].get("link"), "proj-inc-a")
+
+        # 随后 Agent 报 status_unchanged 并带 1 条 event 迫使落盘
+        r2, _, _ = AG.sync("ag-inc", {
+            "clock": round(now + 15),
+            "status_unchanged": True,
+            "status_sha": st_sha,
+            "events": [{"t": round(now + 15), "kind": "start", "msg": "flush"}],
+        }, t=now + 15)
+        self.assertFalse(r2["need_full_status"])
+
+        # 核对磁盘真实落盘：status 逐字段等于 worker 原文，无 link/prog 污染，复算哈希严格一致，usage 行无 link
+        disk = json.loads(AG._state_file("ag-inc").read_text(encoding="utf-8"))
+        self.assertEqual(disk["status"], st_clean_copy)
+        self.assertNotIn("link", disk["status"]["running"][0])
+        self.assertNotIn("prog", disk["status"]["running"][0])
+        self.assertEqual(WP.sync_content_hash(disk["status"]), disk["status_sha"])
+        self.assertNotIn("link", disk["usage"][0])
+
+    def test_p1_downstream_collect_build_does_not_pollute_disk_probe_or_break_delta(self):
+        """P1-1 回归：probe_for_project + collect.build 消费后走 probe_unchanged 与 probe_delta，落盘哈希零漂移且不触发 need_full_probe 乒乓。"""
+        from labmon.worker import pure as WP
+        import copy
+
+        now = time.time()
+        st = self._status_doc(now)
+        p1 = self._probe_doc(now)
+        p1_copy = copy.deepcopy(p1)
+        r1, _, _ = AG.sync("ag-inc", {"clock": round(now), "status": st, "probe": p1}, t=now)
+        self.assertFalse(r1["need_full_probe"])
+
+        # 真实上游消费：probe_for_project -> collect.build
+        pa, ea = AG.probe_for_project(self.cfg_a, self.host_a, now=now + 1)
+        self.assertIsNone(ea)
+        snap_a = C.build(self.cfg_a, {"ag-inc": (pa, None)}, PJ.out_dir("proj-inc-a"))
+        self.assertTrue(any(h["id"] == "ag-inc" and h["ok"] for h in snap_a["hosts"]))
+
+        # 走一轮 probe_unchanged（附带 event 迫使落盘）
+        r2, _, _ = AG.sync("ag-inc", {
+            "clock": round(now + 15),
+            "status_unchanged": True, "status_sha": r1["status_sha"],
+            "probe_unchanged": True, "probe_sha": r1["probe_sha"], "probe_t": now + 15.0,
+            "events": [{"t": round(now + 15), "kind": "start", "msg": "flush_probe"}],
+        }, t=now + 15)
+        self.assertFalse(r2["need_full_probe"])
+        disk2 = json.loads(AG._state_file("ag-inc").read_text(encoding="utf-8"))
+        self.assertEqual(WP.probe_hashes(disk2["probe"])[0], disk2["probe_sha"])
+        self.assertEqual(disk2["probe"]["queues"], p1_copy["queues"])
+
+        # 再走一轮 probe_delta（仅改 q1，复用 q2/q3），断言零漂移且绝不触发 need_full_probe
+        p2 = self._probe_doc(now + 30.0, util=50.0, q1_done=True)
+        delta, unchanged, is_delta = WP.build_probe_delta(p2, r2["probe_queue_shas"])
+        self.assertTrue(is_delta)
+        r3, _, _ = AG.sync("ag-inc", {
+            "clock": round(now + 30),
+            "status_unchanged": True, "status_sha": r2["status_sha"],
+            "probe_delta": True, "probe": delta, "probe_unchanged_queues": unchanged,
+            "probe_sha": WP.probe_hashes(p2)[0],
+        }, t=now + 30)
+        self.assertFalse(r3["need_full_probe"])
+        disk3 = json.loads(AG._state_file("ag-inc").read_text(encoding="utf-8"))
+        self.assertEqual(WP.probe_hashes(disk3["probe"])[0], disk3["probe_sha"])
+        self.assertEqual(disk3["probe"], p2)
+
+    def test_p3_standby_rotate_clears_ack_and_sends_full_to_fallback_server(self):
+        """P3-1 回归：多看板入口发生 409 standby 轮转时，绝不把旧入口的增量包发给新入口（含旧版服务端），必须清基线改发全量。"""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from labmon.worker import pure as WP
+
+        now = time.time()
+        st = self._status_doc(now)
+        pr = self._probe_doc(now)
+        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+
+        s1_calls: list[dict] = []
+        s2_calls: list[dict] = []
+        s1_standby = {"flag": False}
+
+        class _PrimaryThenStandby(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                s1_calls.append(body)
+                if s1_standby["flag"]:
+                    out = json.dumps({"error": "standby", "standby": True}).encode("utf-8")
+                    self.send_response(409)
+                else:
+                    out = json.dumps({
+                        "ok": True, "server_time": now, "sync_interval": 15,
+                        "status_sha": WP.sync_content_hash(st),
+                        "probe_sha": WP.probe_hashes(pr)[0],
+                        "probe_queue_shas": WP.probe_queue_hashes(pr),
+                        "need_full_status": False, "need_full_probe": False,
+                    }).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        class _LegacyFallback(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                s2_calls.append(body)
+                # 模拟部署交接中的旧版服务端（不返回 status_sha/probe_sha）
+                out = json.dumps({"ok": True, "server_time": now, "sync_interval": 15}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv1 = HTTPServer(("127.0.0.1", 0), _PrimaryThenStandby)
+        srv2 = HTTPServer(("127.0.0.1", 0), _LegacyFallback)
+        t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            u1 = f"http://127.0.0.1:{srv1.server_address[1]}"
+            u2 = f"http://127.0.0.1:{srv2.server_address[1]}"
+            ag = LA.LabmonAgent(
+                [u1, u2], "ag-inc", self.agent_tok,
+                data_root=self.work_dir.as_posix(), worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1,
+            )
+            ag._probe_spec = {"host": "ag-inc", "queues": []}
+            with mock.patch.object(ag, "_run_probe_spec", return_value=pr):
+                # 第 1 轮在 u1 上建立确认基线
+                ok1, c1 = ag.sync_once()
+                self.assertEqual((ok1, c1), (True, 200))
+                self.assertEqual(ag._ack_url, u1)
+                self.assertEqual(len(s1_calls), 1)
+                self.assertEqual(len(s2_calls), 0)
+
+                # 第 2 轮 u1 切为 409 standby -> 轮转至旧版 u2 时必须改发完整全量 status 与 probe
+                s1_standby["flag"] = True
+                ok2, c2 = ag.sync_once()
+                self.assertEqual((ok2, c2), (True, 200))
+                self.assertEqual(len(s1_calls), 2)
+                self.assertTrue(s1_calls[1].get("status_unchanged"))
+                self.assertTrue(s1_calls[1].get("probe_unchanged"))
+                self.assertEqual(len(s2_calls), 1)
+                self.assertIn("status", s2_calls[0])
+                self.assertIn("probe", s2_calls[0])
+                self.assertEqual(s2_calls[0]["status"], st)
+                self.assertEqual(s2_calls[0]["probe"], pr)
+                self.assertNotIn("status_unchanged", s2_calls[0])
+                self.assertNotIn("probe_unchanged", s2_calls[0])
+                self.assertNotIn("probe_delta", s2_calls[0])
+        finally:
+            srv1.shutdown()
+            srv1.server_close()
+            srv2.shutdown()
+            srv2.server_close()
+            t1.join(timeout=3)
+            t2.join(timeout=3)
+
+    @staticmethod
+    def _hash_meter(*mods):
+        """把这几个模块里的 sync_content_hash 换成计数版：累计被序列化求哈希的字节数（不依赖机器快慢）。"""
+        from contextlib import ExitStack
+        from labmon.worker import pure as WP
+        real = WP.sync_content_hash
+        box = [0]
+
+        def wrap(obj, *, ignore_keys=()):
+            box[0] += len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            return real(obj, ignore_keys=ignore_keys)
+        stack = ExitStack()
+        for m in mods:
+            stack.enter_context(mock.patch.object(m, "sync_content_hash", wrap))
+        return stack, box
+
+    def _bulky_probe(self, ts: float) -> dict:
+        p = self._probe_doc(ts)
+        for k in (self.q2_mid, self.q3_mid):
+            p["queues"][k]["log_tail"] = ["%s step %d loss 0.1234 " % (k, i) + "x" * 160 for i in range(200)]
+        return p
+
+    def test_perf_server_hashes_each_queue_once_and_delta_only_changed(self):
+        """#572 审查（第 17 维）：服务端全量同步每条清单只序列化求哈希一次；清单级增量只对变动清单求哈希，未变清单沿用已核对的哈希。"""
+        import copy
+        from labmon.worker import pure as WP
+        now = time.time()
+        st = self._status_doc(now)
+        p1 = self._bulky_probe(now)
+        nbytes = lambda o: len(json.dumps(o, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))  # noqa: E731
+
+        stack, box = self._hash_meter(AG, WP)
+        with stack:
+            r1, _, _ = AG.sync("ag-inc", {"clock": round(now), "status": st, "probe": p1}, t=now)
+        self.assertLess(box[0], 1.2 * (nbytes(p1) + nbytes(st)))   # 改前整份哈希与逐清单哈希各序列化一遍，约 2 倍
+
+        p2 = copy.deepcopy(p1)
+        p2["t"] = now + 15
+        p2["queues"][self.q1_mid]["marks"] = {"a1.done": now}
+        sha2, q2 = WP.probe_hashes(p2)
+        delta, unch, is_delta = WP.build_probe_delta(p2, r1["probe_queue_shas"], q2)
+        self.assertTrue(is_delta)
+        st2 = self._status_doc(now + 15)
+        stack, box = self._hash_meter(AG, WP)
+        with stack:
+            r2, _, _ = AG.sync("ag-inc", {"clock": round(now + 15), "status": st2, "probe_delta": True, "probe": delta,
+                                          "probe_unchanged_queues": unch, "probe_sha": sha2}, t=now + 15)
+        self.assertFalse(r2["need_full_probe"])
+        self.assertEqual((r2["probe_sha"], r2["probe_queue_shas"]), (sha2, q2))
+        self.assertEqual(AG._load_state("ag-inc")["probe"], p2)
+        self.assertLess(box[0], 1.2 * (nbytes(delta) + nbytes(st2)))   # 改前合并后整份重算 3 遍，远超增量体本身
+        self.assertLess(box[0], nbytes(p2) / 2)
+
+    def test_perf_client_hashes_each_queue_once_per_round(self):
+        """#572 审查（第 17 维）：Agent 每轮整份 probe 哈希与清单增量共用同一组清单哈希，每条清单只序列化一次。"""
+        import copy
+        now = time.time()
+        st = self._status_doc(now)
+        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        self.agent._probe_spec = {"host": "ag-inc", "queues": []}
+        p1 = self._bulky_probe(now)
+        p2 = copy.deepcopy(p1)
+        p2["t"] = now + 15
+        p2["queues"][self.q1_mid]["marks"] = {"a1.done": now}
+        wp = LA._load_worker_pure(self.agent.worker_home, require="probe_hashes")
+        self.assertIsNotNone(wp)
+        nbytes = lambda o: len(json.dumps(o, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))  # noqa: E731
+        sent: list[dict] = []
+        orig_req = self.agent.http.request
+
+        def spy_req(method, path, body=None, timeout=30.0, **kw):
+            if path == "/api/agent/sync":
+                sent.append(dict(body or {}))
+            return orig_req(method, path, body=body, timeout=timeout, **kw)
+
+        with mock.patch.object(AG, "_bundle_sha", return_value=None), \
+             mock.patch.object(self.agent, "_run_probe_spec", side_effect=[p1, p2]), \
+             mock.patch.object(self.agent.http, "request", side_effect=spy_req):
+            self.assertTrue(self.agent.sync_once()[0])
+            stack, box = self._hash_meter(wp)
+            with stack:
+                self.assertTrue(self.agent.sync_once()[0])
+        self.assertTrue(sent[-1].get("probe_delta"))
+        self.assertTrue(sent[-1].get("status_unchanged"))
+        self.assertLess(box[0], 1.2 * (nbytes(p2) + nbytes(st)))   # 改前整份哈希与逐清单哈希各序列化一遍，约 2 倍
+
+    def test_worker_alive_change_persists_while_status_unchanged(self):
+        """#599 × #572：worker 停着时 status 哈希不变走跳过，worker_alive 变了也要当轮落盘，不被纯心跳节流吞掉。"""
+        now = time.time()
+        st = self._status_doc(now - 600)
+        r1, _, _ = AG.sync("ag-inc", {"clock": round(now), "status": st}, t=now)
+        r2, _, _ = AG.sync("ag-inc", {"clock": round(now + 15), "status_unchanged": True, "status_sha": r1["status_sha"],
+                                      "worker_alive": False}, t=now + 15)
+        self.assertFalse(r2["need_full_status"])
+        disk = json.loads(AG._state_file("ag-inc").read_text(encoding="utf-8"))
+        self.assertIs(disk["worker_alive"], False)
+        self.assertEqual(disk["status"], st)
+
+    def test_unchanged_or_delta_without_sha_asks_for_full(self):
+        """#572 审查：status_unchanged 不带 status_sha、probe_delta 不带 probe_sha 时不盲目复用，要求全量补发。"""
+        now = time.time()
+        st = self._status_doc(now)
+        pr = self._probe_doc(now)
+        r1, _, _ = AG.sync("ag-inc", {"clock": round(now), "status": st, "probe": pr}, t=now)
+        from labmon.worker import pure as WP
+        pr2 = dict(pr, t=now + 15)
+        delta, unch, _ = WP.build_probe_delta(dict(pr2, queues=dict(pr2["queues"], **{"q:new": {"jobs": []}})), r1["probe_queue_shas"])
+        r2, _, _ = AG.sync("ag-inc", {"clock": round(now + 15), "status_unchanged": True,
+                                      "probe_delta": True, "probe": delta, "probe_unchanged_queues": unch}, t=now + 15)
+        self.assertTrue(r2["need_full_status"])
+        self.assertTrue(r2["need_full_probe"])
+        disk = AG._load_state("ag-inc")
+        self.assertEqual(disk["status"], st)
+        self.assertEqual(disk["probe"]["queues"], pr["queues"])
+
+    def test_ack_binds_to_responding_entry_when_poll_rotates_mid_request(self):
+        """#572 审查：Sync 等入口 A 的响应时 Poll 线程把入口轮转到 B，确认基线仍记在 A；下一轮增量体只发 A，B（可能是旧版）收不到残缺增量。"""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from labmon.worker import pure as WP
+
+        now = time.time()
+        st = self._status_doc(now)
+        pr = self._probe_doc(now)
+        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        a_calls: list[dict] = []
+        b_calls: list[dict] = []
+        hook = {"rotate": None}
+
+        def reply(handler, calls, with_sha):
+            n = int(handler.headers.get("Content-Length") or 0)
+            calls.append(json.loads(handler.rfile.read(n).decode("utf-8")))
+            if hook["rotate"]:
+                hook["rotate"]()                  # 模拟 Poll 线程在这一刻把共享入口轮转走
+                hook["rotate"] = None
+            resp = {"ok": True, "server_time": now, "sync_interval": 15}
+            if with_sha:
+                resp.update(status_sha=WP.sync_content_hash(st), probe_sha=WP.probe_hashes(pr)[0], probe_queue_shas=WP.probe_queue_hashes(pr),
+                            need_full_status=False, need_full_probe=False)
+            out = json.dumps(resp).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(out)))
+            handler.end_headers()
+            handler.wfile.write(out)
+
+        class _A(BaseHTTPRequestHandler):
+            def do_POST(self):
+                reply(self, a_calls, True)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        class _B(BaseHTTPRequestHandler):
+            def do_POST(self):
+                reply(self, b_calls, False)       # 旧版：不认增量字段
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv_a, srv_b = HTTPServer(("127.0.0.1", 0), _A), HTTPServer(("127.0.0.1", 0), _B)
+        ths = [threading.Thread(target=s.serve_forever, daemon=True) for s in (srv_a, srv_b)]
+        for th in ths:
+            th.start()
+        try:
+            ua, ub = f"http://127.0.0.1:{srv_a.server_address[1]}", f"http://127.0.0.1:{srv_b.server_address[1]}"
+            ag = LA.LabmonAgent([ua, ub], "ag-inc", self.agent_tok, data_root=self.work_dir.as_posix(),
+                                worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1)
+            ag._probe_spec = {"host": "ag-inc", "queues": []}
+            with mock.patch.object(ag, "_run_probe_spec", return_value=pr):
+                hook["rotate"] = ag.http._rotate
+                self.assertEqual(ag.sync_once(), (True, 200))
+                self.assertEqual(ag.http.current_url(), ub)
+                self.assertEqual(ag._ack_url, ua)
+                self.assertEqual(ag.sync_once(), (True, 200))
+            self.assertEqual(len(a_calls), 2)
+            self.assertTrue(a_calls[1].get("status_unchanged"))
+            self.assertTrue(a_calls[1].get("probe_unchanged"))
+            self.assertEqual(b_calls, [])
+        finally:
+            for s in (srv_a, srv_b):
+                s.shutdown()
+                s.server_close()
+            for th in ths:
+                th.join(timeout=3)
+
+    def test_externally_rewritten_state_is_reverified(self):
+        """#572 审查：状态文件被外部改写（正文变了、摘要字段没变）后，不再信任落盘摘要，按正文重算后要求全量补发。"""
+        from labmon.state import write_atomic
+        now = time.time()
+        st = self._status_doc(now)
+        pr = self._probe_doc(now)
+        r1, _, _ = AG.sync("ag-inc", {"clock": round(now), "status": st, "probe": pr}, t=now)
+        sf = AG._state_file("ag-inc")
+        disk = json.loads(sf.read_text(encoding="utf-8"))
+        disk["status"]["pid"] = 1
+        disk["probe"]["queues"][self.q3_mid]["marks"] = {"b1.done": 1.0, "fake.done": 2.0}
+        write_atomic(sf, json.dumps(disk))
+        r2, _, _ = AG.sync("ag-inc", {"clock": round(now + 15), "status_unchanged": True, "status_sha": r1["status_sha"],
+                                      "probe_unchanged": True, "probe_sha": r1["probe_sha"], "probe_t": now + 15}, t=now + 15)
+        self.assertTrue(r2["need_full_status"])
+        self.assertTrue(r2["need_full_probe"])
+        self.assertNotEqual(r2["status_sha"], r1["status_sha"])
+        self.assertNotEqual(r2["probe_sha"], r1["probe_sha"])
+
+    def test_merged_probe_total_size_is_bounded(self):
+        """#572 审查：清单级增量逐轮只增不删时，合并后的 probe 也不能超过单次 sync 上限；超了拒收并要求全量（全量自身受请求体上限约束）。"""
+        from labmon.worker import pure as WP
+        now = time.time()
+        pr = self._probe_doc(now)
+        with mock.patch.object(AG, "SYNC_MAX_BYTES", 6000):
+            r, _, _ = AG.sync("ag-inc", {"clock": round(now), "status": None, "probe": pr}, t=now)
+            acked, base = r["probe_queue_shas"], pr
+            for i in range(10):
+                cur = dict(base, t=now + i, queues=dict(base["queues"], **{"q:grow%d" % i: {"log_tail": ["y" * 900]}}))
+                sha, qs = WP.probe_hashes(cur)
+                delta, unch, _ = WP.build_probe_delta(cur, acked, qs)
+                r, _, _ = AG.sync("ag-inc", {"clock": round(now + i), "status": None, "probe_delta": True, "probe": delta,
+                                             "probe_unchanged_queues": unch, "probe_sha": sha}, t=now + 1 + i)
+                if r["need_full_probe"]:
+                    break
+                acked, base = r["probe_queue_shas"], cur
+            self.assertTrue(r["need_full_probe"])
+            stored = AG._load_state("ag-inc")["probe"]
+            self.assertLessEqual(len(json.dumps(stored, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 6000)
+
+    def test_agent_and_pure_standalone_import_py38_clean(self):
+        """确保 labmon_agent.py 与 worker/pure.py 无 labmon 包依赖且仅用 Python 3.8 兼容语法。"""
+        import subprocess
+        import sys
+        pkg_dir = Path(__file__).resolve().parent.parent / "labmon"
+        code = (
+            "import sys; "
+            f"sys.path.insert(0, {str(pkg_dir)!r}); "
+            "import labmon_agent, worker.pure as p; "
+            "assert 'labmon' not in sys.modules; "
+            "assert callable(p.probe_hashes) and callable(p.merge_probe_delta); "
+            "assert labmon_agent._load_worker_pure(require='probe_hashes') is not None"
+        )
+        r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

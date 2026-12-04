@@ -162,6 +162,71 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertIs(worker.par_window_blocks, P.par_window_blocks)
         self.assertIs(worker.script_arg, P.script_arg)
         self.assertEqual(worker.STATUS_STALE_S, P.STALE_S)
+        from labmon import agent as AG
+        self.assertIs(AG.sync_content_hash, P.sync_content_hash)
+        self.assertIs(AG.probe_hashes, P.probe_hashes)
+        self.assertIs(AG.merge_probe_delta, P.merge_probe_delta)
+
+    def test_sync_hash_and_probe_delta_merge_single_source(self):
+        """#572：两级内容哈希与清单级增量打包/合并唯一实现，含失配拦截；Agent 客户端不另留哈希副本。"""
+        from labmon import labmon_agent as LA
+
+        for name in ("_sync_content_hash", "_probe_content_hash", "_build_probe_delta"):
+            self.assertFalse(hasattr(LA, name), name)
+
+        p1 = {
+            "t": 1000.0,
+            "host": "h1",
+            "gpu": [{"index": 0, "util": 10.0}],
+            "queues": {
+                "q:a": {"jobs": [{"name": "j1"}], "marks": {"j1.done": 900.0}},
+                "q:b": {"jobs": [{"name": "j2"}], "marks": {}},
+                "q:c": {"jobs": [{"name": "j3"}], "marks": {"j3.done": 800.0}},
+            },
+        }
+        # 整份哈希只忽略顶层 t；顶层其余字段或任一清单变了都变
+        p1_later = dict(p1, t=1015.5)
+        sha1, qshas = P.probe_hashes(p1)
+        self.assertEqual(P.probe_hashes(p1_later)[0], sha1)
+        self.assertNotEqual(P.probe_hashes(dict(p1, host="h2"))[0], sha1)
+        self.assertNotEqual(P.probe_hashes(dict(p1, queues=dict(p1["queues"], **{"q:c": {"jobs": []}})))[0], sha1)
+        self.assertNotEqual(P.sync_content_hash(p1), P.sync_content_hash(p1_later))
+        self.assertEqual(qshas, P.probe_queue_hashes(p1))
+        self.assertEqual(set(qshas.keys()), {"q:a", "q:b", "q:c"})
+        self.assertEqual(P.probe_hashes(None), (None, {}))
+
+        # 构造清单增（q:d）、改（q:b）、删（q:c）、保留未变（q:a）
+        p2 = {
+            "t": 1030.0,
+            "host": "h1",
+            "gpu": [{"index": 0, "util": 55.0}],
+            "queues": {
+                "q:a": {"jobs": [{"name": "j1"}], "marks": {"j1.done": 900.0}},
+                "q:b": {"jobs": [{"name": "j2"}], "marks": {"j2.done": 1020.0}},
+                "q:d": {"jobs": [{"name": "j4"}], "marks": {}},
+            },
+        }
+        sha2, qshas2 = P.probe_hashes(p2)
+        delta, unchanged, is_delta = P.build_probe_delta(p2, qshas, qshas2)
+        self.assertEqual(P.build_probe_delta(p2, qshas), (delta, unchanged, is_delta))
+        self.assertTrue(is_delta)
+        self.assertEqual(set(delta["queues"].keys()), {"q:b", "q:d"})
+        self.assertEqual(unchanged, {"q:a": qshas["q:a"]})
+
+        # 服务端合并：结果应精确含 {q:a, q:b, q:d} 且 q:c 已删，整份哈希与清单哈希都与 p2 一致
+        merged, m_sha, m_q, err = P.merge_probe_delta(p1, delta, unchanged, expected_probe_sha=sha2, prev_queue_shas=qshas)
+        self.assertIsNone(err)
+        self.assertEqual(merged, p2)
+        self.assertEqual((m_sha, m_q), (sha2, qshas2))
+
+        # 异常恢复边界：缺基线、清单缺失、单清单哈希失配、重复键、整份哈希失配均拒绝
+        self.assertIsNotNone(P.merge_probe_delta(None, delta, unchanged)[3])
+        self.assertIsNotNone(P.merge_probe_delta(p1, delta, {"q:missing": "deadbeef"})[3])
+        self.assertIsNotNone(P.merge_probe_delta(p1, delta, {"q:a": "0" * 64})[3])
+        self.assertIsNotNone(P.merge_probe_delta(p1, delta, {"q:b": qshas["q:b"]})[3])
+        self.assertIsNotNone(P.merge_probe_delta(p1, delta, unchanged, expected_probe_sha="f" * 64)[3])
+        # 落盘的清单哈希与正文不符时（没缓存命中）按正文重算核对
+        self.assertIsNotNone(P.merge_probe_delta(dict(p1, queues=dict(p1["queues"], **{"q:a": {"jobs": []}})), delta, unchanged)[3])
 
     def test_other_load_supports_project_set_and_cli_fit_isolation(self):
         """#444：other_load 支持项目集合；worker fit 带 project 脱敏他人任务；worker override 带 --expect-by 仅回显目标项目。"""
