@@ -734,6 +734,16 @@ def other_load(st, project):
     return {"running": run_n, "queued": queued, "until": until}
 
 
+def barrier_of(st):
+    """一台主机的状态 st（status.json）里此刻的屏障：上一轮 admit 里卡在资源上又等满 wait_cap（或等满防饿死门槛排到最前）的那一格（waiting 里 pos.barrier），
+    没有为 None。它在等的资源是为它腾的：新来的（算力池搬来的、挪来的）只有预计在它放行前（pos.until）跑完的才放，
+    所以看板侧数“这台有空卡可接”时不把有屏障的主机算进去，能不能回填由 fit（FitHost.queue_block，同真放行的 admit）判（#592）。"""
+    for w in (st or {}).get("waiting") or []:
+        if isinstance(w, dict) and isinstance(w.get("pos"), dict) and w["pos"].get("barrier"):
+            return w
+    return None
+
+
 def other_load_text(load, now=None, show_until=False):
     """把 other_load 的结果格式化成极短聚合提示（无他项负载时返回空串）。
     例：'他项 2 跑/8 排'；show_until=True 且有未来预计结束时：'他项 2 跑/8 排，忙至 23:40'（跨天附月-日）。"""

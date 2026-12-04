@@ -196,7 +196,8 @@ class AdmitTest(UnitBase):
         reqs = [big, self.rq("small", "b", 60, dur=10), self.rq("slow", "c", 30, dur=60), self.rq("hold_x", "d", 5)]
         out = self.m.admit(reqs, set(), self.m.POLICY, {}, self.NOW, place, shadow)
         self.assertEqual([(r["key"], pos["n"]) for r, _, pos in out], [("big", 1), ("slow", 2)])     # small 回填（10×1.2 分钟内跑完），占位任务不受屏障管
-        self.assertEqual(out[0][2], {"n": 1, "puse": 0.0, "focus": False, "ratio": 0.0, "barrier": True})
+        self.assertEqual(out[0][2], {"n": 1, "puse": 0.0, "focus": False, "ratio": 0.0, "barrier": True,
+                                     "until": round(self.NOW + cap)})                       # 推出的预计放行时刻记在屏障的排位上（fit 判回填照它，#592）
         self.assertEqual(out[1][2]["behind"], ["a", "big"])
         self.assertEqual(out[1][1], "让位：a 的 big 已等 31 分钟（等了 30 分钟以上的不再被越过；它预计 %s 能放行，这之前跑得完的才放）"
                          % self.m.now_str(self.NOW + cap)[5:16])
@@ -205,6 +206,7 @@ class AdmitTest(UnitBase):
         self.assertEqual(out[1][1], "让位：a 的 big 已等 31 分钟（等了 30 分钟以上的不再被越过）")       # 推不出何时放行：一律让位
         out = self.m.admit([big], set(), self.m.POLICY, {}, self.NOW, place, shadow)
         self.assertEqual((len(out), shadows), (1, ["big"]))                                 # 只有屏障自己：不推
+        self.assertNotIn("until", out[0][2])                                                # 没推就不写（真放行由 Worker.tick 补）
         out = self.m.admit([self.rq("big", "a", 100), self.rq("slow", "c", 30, dur=60)], set(), self.m.POLICY, {}, self.NOW, place)
         self.assertEqual([r["key"] for r, _, _ in out], ["big"])                            # 没等满 cap：不成屏障
         self.assertNotIn("barrier", out[0][2])

@@ -1815,6 +1815,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                     place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
                                     before=lambda r, rest: rest_box.__setitem__(0, rest)):
             waiting.append(dict(r, why=why, pos=pos))
+            if pos.get("barrier") and "until" not in pos:     # 后面没有要它推的：照样推一次写进状态，fit 判新来的（算力池搬来的）能不能回填照它（#592）
+                u = self.shadow(r, now, pol, focus, limits)
+                pos["until"] = u and round(u)
         self.gang_recheck(limits, gpus, apps, now)   # 成组：放掉这一轮没重新留的；这一轮回填的可能用了留着的资源，留着的成员按放行后的快照再看一遍
         self.gang_commit(reqs, waiting, now)      # 成组：本机成员都留好、别的主机的都此刻就能，一起放行
         self.forecast(queues, reqs, limits, now, pol)
@@ -2260,7 +2263,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                      **({"vram_cap": {c["uuid"]: round(c["vram_cap"]) for c in S["cards"] if c.get("vram_cap")}}
                         if any(c.get("vram_cap") for c in S["cards"]) else {}),   # 各卡显存软上限 MB（vram_quota_gb，#402）：fit_snapshot 还原后与 place 同口径
                      "owner": sorted(S["owner"]),         # 不放的卡（对方超出预留或刚回落、有停不了的保活）：fit 的快照照它（fit_snapshot）
-                     "unacct": sorted(S["unacct"])},      # 外部（如宿主机）活跃占卡暂停放行的卡（#114）：fit 与页面照它
+                     "unacct": sorted(S["unacct"]),       # 外部（如宿主机）活跃占卡暂停放行的卡（#114）：fit 与页面照它
+                     # 独占任务留着的卡、成组成员留着的资源（excl_hold、gang_hold）：fit_snapshot 照它们还原，搬来的回填与真放行同口径（#592）
+                     **({"holds": {k: {"cards": list(v["cards"]), "until": v["until"] and round(v["until"])} for k, v in self.excl_hold.items()}}
+                        if self.excl_hold else {}),
+                     **({"gholds": {k: {"gang": list(h["gang"]), "name": h["name"], "until": h["until"] and round(h["until"]), "job": h["job"]}
+                                    for k, h in self.gang_hold.items()}} if self.gang_hold else {})},
             "queues": [{"root": q["root"], "jobs": q["jobs"], "gpus": q["gpus"], "project": q["project"], "stop": q["stop"], **({"pool": q["pool"]} if q.get("pool") else {}),
                         "empty": q.get("empty", False), "sleeping": bool(q.get("sleeping")), "empty_since": q.get("empty_since"),
                         "added_t": q.get("added_t"), "dur": self.durs.get(q["key"], {}),

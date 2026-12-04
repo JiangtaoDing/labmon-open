@@ -1255,6 +1255,93 @@ members = ["alice"]
             P.tick([h1_busy, h2_busy], regs_h2, self.sw, self.t + 240, move_fn=lambda *a: None, fit_fn=busy_fit)
         self.assertEqual(probed_rounds[4], ["jobs/s0.txt", "jobs/s1.txt"])
 
+    def test_steal_backoff_when_moved_head_not_started(self):
+        """#592：搬过去队首还没起（仍在那台排着、被挡），冷却翻倍（20、40 分钟…），不在 10 分钟后立刻又搬去别处；
+        队首换了（起过行）照常 10 分钟冷却；那台放不下（nofit）的照旧重新选台。"""
+        lst = {"root": "/data/lab/pa", "jobs": "jobs/a1.txt", "project": "pa", "pool": "a100"}
+
+        def on(host, head, since, why="让位：他项任务已等 31 分钟"):
+            return [make_host_entry(h, gpus=1, busy_gpus=0 if h != host else 1, t=self.t,
+                                    waiting=[{"name": head, "project": "pa", "root": "/data/lab/pa", "queue": "jobs/a1.txt",
+                                              "since": since, "why": why}] if h == host else None) for h in ("h1", "h2", "h3")], \
+                [{"host": host, "state": "active", "queues": [dict(lst)]}]
+
+        def fit(pcfg, it, cands):
+            return {"head": it["head"], "need": {"ngpu": 1, "est_min": 60}, "hosts": {
+                h: {"ok": h != it["src"], "nofit": False, "free_cards": 1, "free_vram": 40000, "same_proj": False,
+                    "load": {"running": 0, "queued": 0, "until": 0}} for h in cands}}
+
+        moves = []
+
+        def tick(at, host, head, **kw):
+            hosts, regs = on(host, head, self.t - 3600, **kw)
+            with mock.patch.object(LS, "primary", return_value=True):
+                P.tick(hosts, regs, self.sw, at, move_fn=lambda to, it, pid, rsn: moves.append((it["src"], to)), fit_fn=fit)
+            return moves.pop() if moves else None
+
+        self.assertEqual(tick(self.t, "h2", "a1"), ("h2", "h1"))                    # 第一次搬：h2 → h1
+        self.assertIsNone(tick(self.t + 11 * 60, "h1", "a1"))                        # a1 在 h1 上没起：20 分钟内不再搬（旧代码 10 分钟后就搬）
+        self.assertEqual(tick(self.t + 21 * 60, "h1", "a1"), ("h1", "h2"))           # 满 20 分钟再搬；接连第 2 次
+        self.assertIsNone(tick(self.t + 21 * 60 + 39 * 60, "h2", "a1"))              # 又没起：40 分钟内不搬
+        self.assertEqual(tick(self.t + 21 * 60 + 41 * 60, "h2", "a1"), ("h2", "h1"))
+        st = json.loads(P.state_file().read_text())
+        self.assertEqual({k: v for k, v in st["moved_at"]["a100|/data/lab/pa|jobs/a1.txt"].items() if k != "t"},
+                         {"host": "h1", "head": "a1", "n": 3})
+        self.assertEqual(tick(self.t + 62 * 60 + 11 * 60, "h1", "a2"), ("h1", "h2"))  # 起过行（队首换成 a2）：照常 10 分钟冷却
+        self.assertEqual(tick(self.t + 73 * 60 + 11 * 60, "h2", "a2", why="放不下：要 2 张 GPU"), ("h2", "h1"))  # 这台放不下：重新选台，不翻倍
+
+    def test_steal_skips_target_with_barrier_real_fit(self):
+        """#592 多主机：目标机 h2 的 worker（真 tick）上有等满 wait_cap 的屏障，空着的卡是给它腾的；池问的 fit 与真放行同一个 admit，
+        不把 h1 上排着的清单搬过去（旧代码按资源判“立刻可放行”就搬，h2 那台让位，下一轮又搬走）。"""
+        import contextlib
+        import io
+        from fixtures import Hosts
+        hs = Hosts(self.d / "w")
+        m = hs.m
+        try:
+            w2 = hs.worker("h2")
+            qr, qbig, ql = hs.queues({"r": ["r1|sleep 30   # vram=30 est_min=30"], "big": ["big1|true   # gpus=2 vram=30 est_min=60"],
+                                      "L": ["s1|true   # vram=10 est_min=120"]})
+            qr["project"], qbig["project"], ql["project"] = "pa", "pb", "pa"
+            os.environ["LABMON_GPUS"] = "GPU-aaa:40000:40000,GPU-bbb:40000:40000"
+            try:
+                w2.tick([qr], True)
+                w2.wsince = {qbig["key"]: ("big1", hs.now() - 31 * 60, False)}
+                w2.tick([qr, qbig], False)
+            finally:
+                os.environ.pop("LABMON_GPUS", None)
+            now = hs.now()
+            hs.register("h1", "L", "pa")
+            hs.status("h1", info={"gpus": [{"i": 0, "uuid": "GPU-h1", "total": 40000.0, "free": 1000.0}], "mem": {}, "disk": [], "started": now - 3600},
+                      room={"ram": 50.0, "margin": 8.0, "gpus": {"GPU-h1": 1000.0}, "cpu": 6.0, "cpu_cap": 8},
+                      running=[{"kind": "queue", "name": "o1", "project": "pc", "gpus": ["GPU-h1"], "pid": 1, "t0": now - 600, "root": "/o", "queue": "jobs/o.txt"}],
+                      waiting=[{"kind": "queue", "name": "s1", "project": "pa", "root": str(self.d / "w" / "L"), "queue": "jobs/q.txt",
+                                "since": now - 20 * 60, "why": "没有可用显存够 10 GiB 的卡", "pos": {"n": 1}}])
+
+            def entry(h):
+                st = json.loads((hs.home / "hosts" / h / "status.json").read_text())
+                return {"id": h, "label": h, "error": None, "status_error": None, "status": st, "worker_up": True, "lease_end": None}
+            st2 = entry("h2")["status"]
+            self.assertTrue(next(w for w in st2["waiting"] if w["name"] == "big1")["pos"]["barrier"])
+            fits = []
+
+            def real_fit(pcfg, it, cands):            # 同 _default_fit：在一台上跑 worker fit --list --json，只是不经 ssh
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    m.fit_list(m.Paths(cands[0]), it["root"], it["jobs"], it["project"], list(cands), True)
+                fits.append(json.loads(out.getvalue().strip().splitlines()[-1]))
+                return fits[-1]
+            regs = [{"host": "h1", "state": "active", "queues": [{"root": str(self.d / "w" / "L"), "jobs": "jobs/q.txt", "project": "pa", "pool": "a100"}]}]
+            moves = []
+            with mock.patch.object(LS, "primary", return_value=True):
+                P.tick([entry("h1"), entry("h2")], regs, self.sw, now, move_fn=lambda to, it, pid, rsn: moves.append((to, rsn)), fit_fn=real_fit)
+            self.assertEqual(moves, [])
+            self.assertEqual(len(fits), 1)
+            self.assertFalse(fits[0]["hosts"]["h2"]["ok"])
+            self.assertIn("等了 30 分钟以上的不再被越过", fits[0]["hosts"]["h2"]["why"])
+        finally:
+            hs.close()
+
 
 class PoolInfraTest(Base):
     def test_locate_and_worker_rm(self):

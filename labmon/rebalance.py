@@ -25,7 +25,7 @@ from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, host_
 from . import projects as PJ
 from .pool import _free_gpu_count
 from .worker.common import GUEST_STUCK_S
-from .worker.pure import is_hold, is_pool_id, list_path, path_key, person_use
+from .worker.pure import barrier_of, is_hold, is_pool_id, list_path, path_key, person_use
 from .worker.sched import _person_weight, fair_key
 
 GAIN_S = 3600          # 整批完工至少提前这么多秒才建议（剩余时间短的批按 GAIN_SHORT_FRAC 放宽，不低于 GAIN_MIN_S）
@@ -1052,7 +1052,9 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float, *,
                     for prev_n, cur_n in zip(pend, pend[1:]):
                         serial_next.setdefault((proj, prev_n), set()).add((proj, cur_n))
 
-        if e.get("worker_up") and not e.get("stopped") and not host_why and not bw.get("returning") and not g.get("stuck"):
+        # 有屏障的主机空着的卡是给屏障腾的，不当“空闲主机”提示（pure.barrier_of，#592）
+        if (e.get("worker_up") and not e.get("stopped") and not host_why and not bw.get("returning") and not g.get("stuck")
+                and barrier_of(st) is None):
             gpus = (st.get("info") or {}).get("gpus") or []
             running_non_hold = [j for j in st.get("running") or [] if not is_hold(j.get("name"))]
             if gpus:

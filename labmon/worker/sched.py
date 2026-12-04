@@ -708,8 +708,10 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None)
     公平份额更优先的项目不断用掉腾出的资源时，等得再久的大请求也凑不够资源，屏障只拦排在它后面的挡不住这种情况。
     before(r, left) 可选：在调用 place(r) 前传入当前剩余待评估请求列表 left（供真放行与推演统一计算动态 GPU 核预留）。
     返回没放行的 [(请求, 原因, 排位)]：排位 {n 在没放行的里排第几, puse 轮到它时这人的有效用量（用量 ÷ 人员权重）, pw 人员权重（仅非 1 时附带）, owner_prio 机主非抢占优先（仅生效且命中时为 True）, focus, ratio 轮到它时项目的 用量÷权重, barrier 是屏障,
-    starve 等满防饿死门槛、排到了最前（门槛分钟数，仅命中时附带）, behind 被哪个屏障挡着 [项目, 任务]}，看板的等待表据此逐条解释。"""
+    starve 等满防饿死门槛、排到了最前（门槛分钟数，仅命中时附带）, behind 被哪个屏障挡着 [项目, 任务], until 屏障自己的这一格才有：shadow 推出的预计最早放行时刻
+    （epoch 秒，推不出为 None；后面没有要它推的请求时不推、不写，真放行由 Worker.tick 补，fit 判新来的回填照它，#592）}，看板的等待表据此逐条解释。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
+    bpos = None                                    # 屏障的排位：推出 until 后记进去
     has_owner_prio = bool(pol.get("owner_projects"))
     hold = lambda r: r["kind"] == "queue" and _C.is_hold(r["name"])
     sv = starve_s(pol)
@@ -731,6 +733,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None)
         if barrier and not hold(r):
             if until is False:
                 until = shadow(barrier)            # 后面有请求才推（推演里只排屏障一个时不再往下推）
+                bpos["until"] = until and round(until)
             if not fits_before(now, r.get("dur"), until):
                 out.append((r, "让位：%s 的 %s 已等 %d 分钟（%s%s）" % (
                     barrier["project"], barrier["name"], (now - barrier["since"]) / 60,
@@ -746,7 +749,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None)
         if res is None:
             continue
         if res[1] and now - r["since"] >= pol["cap"] and not barrier:
-            barrier, pos["barrier"] = r, True
+            barrier, pos["barrier"], bpos = r, True, pos
         out.append((r, res[0], pos))
     return out
 

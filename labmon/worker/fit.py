@@ -32,7 +32,8 @@ def fit_snapshot(st):
     """fit 用：一台主机的 status.json → 准入核心 place 认的资源快照（字段见 _place；与 Worker.snapshot 同形）。
     卡的空闲取状态的 room.gpus（已扣在跑任务的记账与给对方留的），加回保活占的（放任务前 worker 先停保活；停不了的 keepalive.stuck 不加回，#102），给对方留的照 room.keep（整卡封顶要扣）；在跑的只记内存与核（显存已扣在卡上），
     room、cpu_room 是 labmon 全停时能给的（room 加回在跑的记账：ram_need、cpu_need 按它封顶）；tag 上限照 limits；对方超出预留与有停不了保活的卡
-    照 room.owner 不放（旧 worker 没写为空）。独占留卡、成组留的资源不在状态里，不模拟。"""
+    照 room.owner 不放（旧 worker 没写为空）。独占任务留着的卡、成组成员留着的资源照 room.holds、room.gholds 还原（place 按它们挡、按留到的时刻许回填，
+    同真放行；旧 worker 没写为空，#592）。"""
     room, info = st.get("room") or {}, st.get("info") or {}
     ka = {}                                   # worker 放任务前先停的保活占的（加回卡的空闲）；停不了的（keepalive.stuck，#102）不加回
     for g in st.get("gpu_procs") or [] if not (st.get("keepalive") or {}).get("stuck") else ():
@@ -59,10 +60,13 @@ def fit_snapshot(st):
     return {"cards": cards, "ngpus": len(cards), "os": info.get("os"), "limit": (info.get("mem") or {}).get("limit"),
             "room": None if room.get("ram") is None else room["ram"] + sum(j["ram"] for j in jobs), "margin": room.get("margin") or 0,
             "cpu_cap": room.get("cpu_cap"), "cpu_room": None if room.get("cpu") is None else room["cpu"] + sum(j["cpu"] for j in jobs),
-            "jobs": jobs, "ext": st.get("external") or [], "gp": gp, "cpu": room.get("other_cpu"), "holds": {}, "tags": (st.get("limits") or {}).get("tags") or {},
+            "jobs": jobs, "ext": st.get("external") or [], "gp": gp, "cpu": room.get("other_cpu"), "tags": (st.get("limits") or {}).get("tags") or {},
+            "holds": {k: {"cards": list(v.get("cards") or []), "until": v.get("until")} for k, v in (room.get("holds") or {}).items() if isinstance(v, dict)},
             "owner": set(room.get("owner") or []), "unacct": unacct_set, "unacct_info": unacct_info,
             "who": "对方" if st.get("guest") else "labmon 之外的进程",
-            "kept": bool((st.get("guest") or {}).get("keep")), "cut": None, "brief": False, "gholds": {}, "gangs": {}, "gfirst": {}}
+            "kept": bool((st.get("guest") or {}).get("keep")), "cut": None, "brief": False, "gangs": {}, "gfirst": {},
+            "gholds": {k: {"key": k, "gang": tuple(h["gang"]), "name": h.get("name"), "until": h.get("until"), "job": h["job"]}
+                       for k, h in (room.get("gholds") or {}).items() if isinstance(h, dict) and h.get("gang") and isinstance(h.get("job"), dict)}}
 
 
 class FitHost:
@@ -146,16 +150,68 @@ class FitHost:
 
     def blocked(self, project):
         """这台此刻不开新车道的整台原因：持久的临时指令挡住这个项目（drain、只给别的项目用、暂停，override_hit 的 lasting）、
-        借来的主机上对方的内存或 CPU 超出预留、刚回落（真放行的 guest_block，状态的 guest.block）、容器在限流；没有为 None。"""
+        借来的主机上对方的内存或 CPU 超出预留、刚回落（真放行的 guest_block，状态的 guest.block）、容器在限流，
+        以及真放行 place 的 pre 里挡整台的内存闸门与本地盘闸门（状态的 gate.on、disk_gate.on，#592）；没有为 None。"""
         hit = self.w.override_hit({"project": project, "name": ""}, ("drain", "guest", "pause"), lasting=True)
         if hit:
             return hit[1]
+        if (self.st.get("gate") or {}).get("on"):
+            return "内存闸门开着，这台暂停放行 → 不开新车道"
+        dg = self.st.get("disk_gate") or {}
+        if dg.get("on"):
+            return (dg.get("why") or "磁盘闸门：本地盘空间不足，暂停放新任务") + " → 不开新车道"
         block = (self.st.get("guest") or {}).get("block")       # 只有内存、CPU 超出（或刚回落）挡整台；某张卡超出的经 room.owner 只挡那张
         if block:
             return block + " → 这台不开新车道"
         if self.slack["throttle"] is not None:
             return self.slack["throttle"] + " → 不开新车道：先减线程（按 LABMON_CPUS 设线程数与 DataLoader 进程数）"
         return None
+
+    def queue_block(self, r, x, t):
+        """这一行此刻资源放得下，按这台真放行的排队规则会不会让位：与真放行同一个 admit（公平份额、防饿死 STARVE_S、屏障与回填）排一遍，
+        会让位返回原因，不会为 None（#592：算力池以前只按资源说“立刻可放行”，搬过去被屏障挡住，下一轮又搬走）。
+        这台在等的请求取状态里有排位（pos）的那些（被临时指令、依赖挡住的不参与排队，同真放行），各自照上一轮的结论：没放行，
+        卡在资源上的只有当时的屏障（pos.barrier），它预计何时放行取 pos.until（worker 记的 shadow；推不出为 None，一律让位）。
+        这一行当新来的加进去：开始等的时刻为此刻（搬来的清单在那台 worker 上从头计时）；这台本来就在等的同一行（同清单同名）沿用它的 since、不重复算。
+        调度设置读这台的 sched.json（Worker.policy，同真放行），用量取状态的 share.use，优先取它的 focus 临时指令。
+        原因里别的项目只说“他项任务”，不写项目与任务名（#197）。"""
+        if _P.barrier_of(self.st) is None:
+            return None                                   # 没有屏障：在等的上一轮都没放行，资源放得下的新来的照放
+        me = {"kind": "queue", "key": x["key"], "project": x["project"], "name": x["name"], "since": t, "dur": x["dur"]}
+        reqs = []
+        for i, wt in enumerate(self.st.get("waiting") or []):
+            pos, since = wt.get("pos"), wt.get("since")
+            if not isinstance(pos, dict) or not wt.get("name") or not isinstance(since, (int, float)) or isinstance(since, bool):
+                continue
+            if (wt.get("project") == r["project"] and wt["name"] == r["name"] and r.get("root")
+                    and _P.same_list({"root": wt.get("root"), "jobs": wt.get("queue")}, r["root"], r["queue"])):
+                me["since"] = min(float(since), t)        # 这台本来就在等的这一行：用它自己的 since
+                continue
+            u = pos.get("until")
+            reqs.append({"kind": wt.get("kind") or "queue", "key": ("wait", i), "project": wt.get("project"), "name": wt["name"],
+                         "since": float(since), "dur": None, "_why": wt.get("why") or "", "_bar": bool(pos.get("barrier")),
+                         "_until": float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) else None})
+        w = object.__new__(_W.Worker)                     # 只为读这台的 sched.json（policy 会顺手记几个开关），不动 self.w
+        w.p = _C.Paths(self.host)
+        pol = w.policy()
+        use = {k: float(v) for k, v in ((self.st.get("share") or {}).get("use") or {}).items() if isinstance(v, (int, float))}
+        focus = {o.get("target") for o in self.w.ovr if o.get("kind") == "focus"}
+        out = _S.admit(reqs + [me], focus, pol, use, t,
+                       lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"))
+        hit = next(((why, pos) for q, why, pos in out if q is me), None)
+        if hit is None:
+            return None
+        bp, bn = (hit[1].get("behind") or [None, None])[:2]
+        b = next((q for q in reqs if q["_bar"] and q["project"] == bp and q["name"] == bn), None)
+        if b is None:
+            return hit[0]
+        sv = _S.starve_s(pol)
+        return "这台%s已等 %d 分钟（%s），%s → 排在它后面，此刻不放" % (
+            " %s 的 %s " % (bp, bn) if bp == x["project"] else "他项任务",
+            (t - b["since"]) / 60,
+            "等了 %d 分钟以上的排到最前、谁都不再越过它" % (sv / 60) if t - b["since"] >= sv else "等了 %d 分钟以上的不再被越过" % (pol["cap"] / 60),
+            "它预计 %s 能放行，这一行%s跑不完" % (_C.now_str(b["_until"])[5:16], "预计 %d 分钟、那之前" % x["dur"] if x["dur"] is not None else "不知道要跑多久、算作那之前")
+            if b["_until"] else "它何时能放行推不出，后面的一律让位")
 
     def open(self, r, e, x, t, row=True):
         """为这一行再开一条车道放不放得下：放得下返回说明并把它记进快照（acct_job）；放不下返回 (None, 原因)。
@@ -176,7 +232,8 @@ class FitHost:
                 | {g["uuid"] for g in self.st.get("gpu_procs") or [] if g.get("owner") != "keepalive"}
                 | {c["uuid"] for c in S["cards"] if c.get("unacct_busy") or c.get("unacct_mb", 0) >= _C.UNACCT_VRAM_MB})
         free = _S.card_free(S)
-        S0 = dict(S, holds={})
+        scratch = lambda: dict(S, holds=dict(S["holds"]), gholds=dict(S["gholds"]))   # place 会在留卡、成组留资源里记这一行：判断用副本，不改快照
+        S0 = scratch()
         full = _S.place(dict(x), S0, t)
         if full[0] is None and (S0["code"] or "").startswith("nofit"):    # labmon 全停也放不下（nofit）：这台跑不了，排在已有车道后面也不会跑（#94）
             self.last_nofit = True
@@ -184,7 +241,7 @@ class FitHost:
         if gpu:
             sel = [c["i"] for c in S["cards"] if (x["allowed"] is None or c["i"] in x["allowed"])
                    and c["uuid"] not in self.slack["bound"] and c["uuid"] not in self.solo and not (hint and c["uuid"] in busy)]
-            cs, why, _ = _S.place(dict(x, allowed=sel), dict(S, holds={}), t)
+            cs, why, _ = _S.place(dict(x, allowed=sel), scratch(), t)
             solo = [self.solo[u] for u in (c["uuid"] for c in (full[0] or [])) if u in self.solo]
             if cs is None and solo and not hint:
                 return None, "这次已把没有实测的 %s 分到卡 %s → 不与它同卡" % ("、".join(solo), ",".join(str(c["i"]) for c in full[0] if c["uuid"] in self.solo))
@@ -212,6 +269,9 @@ class FitHost:
                 "清单写了 %s=%g，还没有实测%s" % (k, v, "（同一条清单里别的任务的历史不用）" if row else "") if v else "估不出%s" % ("显存" if gpu else "内存"),
                 "没有实测的只放空卡、不与别的任务同卡：卡上都有任务在跑" if gpu else "没有实测的只在这台没有 labmon 任务在跑时开",
                 "；名字各异的同类任务写同一个 tag= 就认得出" if row and not r["tag"] else "")
+        why = self.queue_block(r, x, t)
+        if why:                                           # 资源放得下，排队规则下仍要让位（屏障、防饿死），同真放行不放（#592）
+            return None, why
         rneed, rsrc = _S.ram_need(x, S)
         need, csrc = _S.cpu_need(x, S)
         if gpu:

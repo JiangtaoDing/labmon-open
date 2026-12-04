@@ -24,13 +24,14 @@ from . import workerctl as W
 from .records import tell
 from .renew import MARGIN_S
 from .state import load_json, save_json, snapshot, state_dir
-from .worker.pure import POOL, is_hold, is_pool_id, other_load, other_load_text, person_use, pool_host_id, same_list
+from .worker.pure import POOL, barrier_of, is_hold, is_pool_id, other_load, other_load_text, person_use, pool_host_id, same_list
 from .worker.sched import fair_key
 
 POOL_TELL_S = 2 * 3600         # 池待放满 2 小时给实验会话报 pool_wait:（全池 nofit 立即报 pool_wait:...:nofit）
 POOL_DOWN_S = 10 * 60          # 池主机连续掉线或 worker 失联满 10 分钟自动撤离待跑清单
 POOL_WAIT_S = 10 * 60          # 已落机排队等满 10 分钟进入搬移/空闲窃取候选
 POOL_MOVE_COOL_S = 10 * 60     # 单条清单搬移后冷却 10 分钟防乒乓抖动
+POOL_MOVE_BACKOFF_MAX_S = 2 * 3600   # 搬过去队首还没起（同一行接连被搬）时冷却按 POOL_MOVE_COOL_S × 2^n 翻倍，最长这么久（#592）
 POOL_PROBE_COOL_S = 180        # 已落机普通窃取探测确认全池无 ok 主机后的冷却秒数（有新空卡立即绕过）
 POOL_STEAL_PROBE_MAX = 2       # 全池无空卡时单轮每池最多探测多少条已落机普通窃取候选（防 SSH fit 风暴）
 POOL_ROOM_VRAM_MB = 1024.0     # 无空卡时判定某张卡仍有明显显存余量可拼卡的门槛（MiB）
@@ -285,6 +286,25 @@ def _default_fit(pcfg: dict, item: dict, eval_hosts: list[str]) -> dict | None:
             except ValueError:
                 continue
     return None
+
+
+def _note_move(moved_at: dict[str, dict], lk: str, t: float, host: str, head: str | None = None) -> None:
+    """记一次落机/搬移/退回（moved_at[lk]）：时刻、搬到哪台、当时的队首；同一个队首接连被搬（上一次搬过去后它没起来）时 n 加 1，
+    换了队首（起过行）从 1 记起。空闲窃取的冷却按它翻倍（_move_cool，#592）。"""
+    prev = moved_at.get(lk) or {}
+    n = int(prev.get("n") or 1) + 1 if head and prev.get("head") == head else 1
+    moved_at[lk] = {"t": round(t), "host": host, **({"head": head, "n": n} if head else {})}
+
+
+def _move_cool(last: dict | None, host: str, head: str | None) -> float:
+    """清单在 host 上、队首 head 排着时，离上一次搬移还要冷却多久才可再搬（秒）：缺省 POOL_MOVE_COOL_S；
+    上一次正是把它连同这个队首搬到 host、它到现在还没起（搬过去仍被挡）时按 POOL_MOVE_COOL_S × 2^n 翻倍、最长 POOL_MOVE_BACKOFF_MAX_S，
+    不在下一轮立刻又搬去别处（#592：以前每 10 分钟搬一台，1.5 小时搬了 6 台）。"""
+    if not last:
+        return 0.0
+    if head and last.get("host") == host and last.get("head") == head:
+        return float(min(POOL_MOVE_COOL_S * 2 ** int(last.get("n") or 1), POOL_MOVE_BACKOFF_MAX_S))
+    return float(POOL_MOVE_COOL_S)
 
 
 def _default_move(to: str, item: dict, pid: str, reason: str) -> None:
@@ -622,7 +642,8 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                 continue
             healthy.append(hid)
 
-        idle_by_host = {h: _free_gpu_count((by_host[h].get("status") or {})) for h in healthy}
+        # 有屏障的主机空着的卡是给屏障腾的，不算新来的可接的空卡（能不能回填由 fit 判，#592）
+        idle_by_host = {h: 0 if barrier_of(by_host[h].get("status")) else _free_gpu_count((by_host[h].get("status") or {})) for h in healthy}
         vram_room_by_host = {h: _host_has_vram_room((by_host[h].get("status") or {})) for h in healthy}
 
         # 收集本池共享盘最新 share（供公平份额 fair_key，含本池 member_weights → person_weight）
@@ -763,6 +784,9 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                 plan_stuck = any(same_list({"root": ln.get("root"), "jobs": ln.get("queue")}, root, jobs) and ln.get("stuck")
                                  for ln in (st.get("plan") or {}).get("lanes") or [])
                 orig_nofit = ("放不下" in why_s or "这台跑不了" in why_s or bool(plan_stuck))
+                # 搬过去队首还没起（仍被挡）：冷却翻倍，不在下一轮立刻又搬去别处；这台放不下（nofit）的照旧重新选台
+                if not orig_nofit and t - float((last_mv or {}).get("t") or 0) < _move_cool(last_mv, xh, w0.get("name")):
+                    continue
                 waited = (t - float(w0["since"])) if w0.get("since") else 0.0
                 if not orig_nofit:
                     other_healthy = [h for h in healthy if h != xh]
@@ -804,7 +828,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
             for item, rsn in retreats:
                 try:
                     do_move(phid, item, pid, rsn)
-                    moved_at[item["lk"]] = {"t": round(t), "host": phid}
+                    _note_move(moved_at, item["lk"], t, phid)
                     _record_move(item, phid)
                 except CF.ConfigError:
                     pass
@@ -838,7 +862,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                 if it["back"] and it["src"] != phid:
                     try:
                         do_move(phid, it, pid, f"{it['reason']}，池内暂无其他健康主机，暂退回待放")
-                        moved_at[it["lk"]] = {"t": round(t), "host": phid}
+                        _note_move(moved_at, it["lk"], t, phid)
                         wait_since.setdefault(it["lk"], t)
                         _record_move(it, phid)
                     except CF.ConfigError:
@@ -850,7 +874,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                     if res0 and ((res0.get("hosts") or {}).get(it["src"]) or {}).get("nofit"):
                         try:
                             do_move(phid, it, pid, f"{it['reason']}，全池暂无放得下的主机，退回待放")
-                            moved_at[it["lk"]] = {"t": round(t), "host": phid}
+                            _note_move(moved_at, it["lk"], t, phid)
                             wait_since.setdefault(it["lk"], t)
                             _record_move(it, phid)
                         except CF.ConfigError:
@@ -925,7 +949,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                         out_lists[it["lk"]]["why"] = f"落机失败：{e}"
                     continue
                 picked.add(target)
-                moved_at[it["lk"]] = {"t": round(t), "host": target}
+                _note_move(moved_at, it["lk"], t, target, res.get("head") or it.get("head"))
                 _record_move(it, target)
                 probe_at.pop(it["lk"], None)
                 use[it["project"]] = use.get(it["project"], 0.0) + _est_card_hours(res)
@@ -956,7 +980,7 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                         msg_back = (f"{it['reason']}，全池暂无放得下的主机，退回待放"
                                     if all_healthy_nofit else f"{it['reason']}，本轮其余健康主机已落机，暂退回待放")
                         do_move(phid, it, pid, msg_back)
-                        moved_at[it["lk"]] = {"t": round(t), "host": phid}
+                        _note_move(moved_at, it["lk"], t, phid)
                         wait_since.setdefault(it["lk"], t)
                         _record_move(it, phid)
                     except CF.ConfigError:
