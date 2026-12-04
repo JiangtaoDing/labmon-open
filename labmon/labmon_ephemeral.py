@@ -84,6 +84,9 @@ FINISH_BUDGET_S = 12.0
 FINISH_LOCK_WAIT_S = 5.0
 FINISH_RETRIES = 2
 FINISH_BACKOFF_S = 1.0
+# 同名重跑距上次开跑的最小间隔（#578）：服务端用量去重键是（任务 id + 取整到秒的起点），同一秒内同名重跑会被当成同一次运行吞掉；
+# 客户端等到上次开跑 1 秒之后再开跑，多留 0.2 秒给服务端按每跳 client_t 校准起点时的网络时延抖动。不改服务端用量表与数据契约。
+RERUN_MIN_GAP_S = 1.2
 DEGRADED_FAIL_STREAK = 2
 DEGRADED_TIMEOUT_S = 2.0
 DEGRADED_BUDGET_S = 4.0
@@ -1285,6 +1288,13 @@ class EphemeralTracker:
                 "任务 {} 上一次运行的终态还没送到看板（收尾预算内重发未确认），同名重跑会让看板丢掉那次结果，已拒绝开跑；"
                 "请检查看板地址与网络后重试，或换一个任务 id 再跑".format(jid)
             )
+        with self._lock:
+            prev_start = next((h.get("start_ts") for h in self._history_jobs if h.get("id") == jid), None)
+        if prev_start is not None:
+            # 同名重跑太快：等到距上次开跑 RERUN_MIN_GAP_S 之后，让服务端用量去重键（任务 id + 起点秒）区分得开两次运行
+            wait = float(prev_start) + RERUN_MIN_GAP_S - time.time()
+            if wait > 0.0:
+                time.sleep(wait)
         now = time.time()
         with self._lock:
             # 开跑前按服务端单次上报上限核对（不同任务 id：之前开跑过的 + 历史 + 排队 + 这条），超了就不开跑，不让任务体在心跳被 400 拒收时照跑（#578）
@@ -2368,9 +2378,10 @@ def run_batch_wrapped(
                         else "顺序批次结束（完成 {}/{}，失败 {}）".format(done_cnt, total, failed_cnt)
                     )
                 if rc == 0:
-                    # 末条成功时先按其自身退出码归档，再统一收尾（避免 --continue-on-fail 前序失败误覆写末条状态）
+                    # 末条成功时先按其自身退出码归档为完成；整批收尾看整批结果：--continue-on-fail 下前序有失败时整批退出码非 0，
+                    # 照样进失败保修期（--fail-grace）供原地接管，不直接释放（#578 审查）
                     tracker.finish_job(ok=True, rc=0, push=False)
-                    relay.finish(ok=True, rc=0, release_reason=rel)
+                    relay.finish(ok=all_ok, rc=final_rc, release_reason=rel)
                 else:
                     relay.finish(ok=False, rc=rc, release_reason=rel)
                 return final_rc

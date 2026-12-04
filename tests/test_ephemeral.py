@@ -5609,6 +5609,55 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertTrue(sent[-1]["closing"])
         self.assertEqual(sent[-1]["release_reason"], "任务正常结束")
 
+    def test_batch_continue_on_fail_last_ok_still_enters_fail_grace(self):
+        """batch 收尾看整批结果：--continue-on-fail 下前序失败、末条成功，整批退出码非 0 就进失败保修期，不直接释放；末条照旧记完成。"""
+        sent: list = []
+        unassigned: list = []
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+            t0 = time.monotonic()
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-batch-grace", "--continue-on-fail", "--fail-grace", "1.5", "--unassign",
+                          "--task", "f1::{} -c \"raise SystemExit(7)\"".format(sys.executable),
+                          "--task", "ok2::{} -c pass".format(sys.executable)])
+        self.assertEqual(rc, 7)
+        self.assertTrue(any(b.get("grace_until") for b in sent), "整批有失败应先进失败保修期")
+        self.assertEqual(len(unassigned), 1)
+        self.assertGreaterEqual(unassigned[0] - t0, 1.4, "保修期满才释放")
+        last = {j["id"]: j["status"] for j in sent[-1]["jobs"]}
+        self.assertEqual(last, {"f1": "failed", "ok2": "done"})
+
+    def test_same_id_rerun_within_same_second_waits_for_next_start_second(self):
+        """同名重跑太快：离上次开跑不到 1 秒就等到下一秒再开跑，服务端用量去重键（任务 id + 起点秒）区分得开两次运行。"""
+        sent: list = []
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            resp, _ = EP.push(body, who="alice", t=time.time())
+            return 200, resp
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-fastrerun",
+                            interval=999, poster=post) as sess:
+                try:
+                    with sess.job("exp1"):
+                        raise RuntimeError("立刻失败")
+                except RuntimeError:
+                    pass
+                with sess.job("exp1"):
+                    pass
+        starts = sorted({j["start_ts"] for b in sent for j in b["jobs"] if j["id"] == "exp1" and j.get("start_ts")})
+        self.assertEqual(len(starts), 2)
+        self.assertGreaterEqual(starts[1] - starts[0], 1.0)
+        sts = sorted(r["st"] for r in _usage_rows("colab-fastrerun") if r.get("n") == "exp1")
+        self.assertEqual(sts, ["done", "failed"])
+
 
 if __name__ == "__main__":
     unittest.main()
