@@ -293,13 +293,13 @@ class DepsMixin:
 
     def dep_waiting(self, project, h):
         """只读判断清单行（hints h）此刻是否有未满足的依赖（查 dep_idx，不改 dep_miss）：offers 判并行窗口是否被等依赖的行占满用（#166）。"""
-        if not h:
-            return False
-        for p, n, anyok in dep_keys(dict(h, project=project)):
-            v = self.dep_idx.get((p, n))
-            if v != "done" and not (anyok and v == "failed"):
-                return True
-        return False
+        return bool(h) and any(not self.dep_met(k) for k in dep_keys(dict(h, project=project)))
+
+    def dep_met(self, k):
+        """一条依赖（dep_keys 的 (项目, 任务, afterany)）此刻满没满足（查 dep_idx）：after= 等的跑成功了，afterany= 等的跑完了（成功或失败）。
+        dep_waiting 与 plan 里的 wait（plan_lanes：看板与 worker status 只写还没满足的，#587）共用。"""
+        v = self.dep_idx.get(k[:2])
+        return v == "done" or (k[2] and v == "failed")
 
     def dep_block(self, r, now):
         """请求写的依赖（dep_keys）还没都满足：返回 (状态, 原因)，状态 wait（等的还在排、在跑）、failed（after= 等的跑失败了）、

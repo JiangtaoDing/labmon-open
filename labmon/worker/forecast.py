@@ -511,7 +511,10 @@ class ForecastMixin:
                  **({"gang": e["gang"]} if e.get("gang") else {})}     # 成组的组名：同组的在各台的推演里一起开跑
             wf = waits.get((e["key"], e["name"]))
             if wf:
-                x["deps"] = [[p, n] + (["any"] if a else []) for p, n, a in wf]     # 它等谁（看板画依赖连线、写“等 X、Y 跑完”）
+                x["deps"] = [[p, n] + (["any"] if a else []) for p, n, a in wf]     # 它写的依赖（看板画依赖连线、占位任务的时长依据）
+                left = [d for d, k in zip(x["deps"], wf) if not self.dep_met(k)]
+                if left:
+                    x["wait"] = left        # 其中此刻还没满足的（写“等 X、Y 跑完”只用它；都满足了不带，#587）
             ln["jobs"].append(x)
         for k, why in stuck.items():
             ln = lanes.setdefault(k, dict(info[k], jobs=[], stuck=None, stuck_dep=None))

@@ -154,6 +154,9 @@ class DepsTest(UnitBase):
         self.assertAlmostEqual(plan["hold_peer"]["t1"], now + 5 * 3600, delta=2)
         self.assertEqual(plan["hold_peer"]["deps"], [["pb", "b9"]])
         self.assertAlmostEqual(plan["hold_done"]["t1"], now, delta=2)
+        self.assertEqual(plan["b1"]["wait"], [["pa", "a2"]])                                    # 还没满足的依赖另列（#587）
+        self.assertEqual(plan["hold_done"]["deps"], [["pa", "old_ok"], ["pa", "old_mark"]])      # 前置都跑完了：deps 照带（画连线），不带 wait
+        self.assertNotIn("wait", plan["hold_done"])
         self.assertNotIn("hold_ghost", plan)
         self.assertEqual(stuck["h4"], "hold_ghost 等的 ghost 跑不成或不知道何时跑完")
         self.assertTrue(plan["hold_run"]["run"])

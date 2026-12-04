@@ -95,7 +95,8 @@
     "speed": [[1793777311, 4.18]],               // 运行中且有进度：近 6 小时相邻两次采样间的速度
     "plan_start_ts": null,                       // 排队任务按 worker 推演的开始时间，与这一轮在跑任务的预计结束对齐、不早于现在（collect._queued_times；不经 worker 的队列没有）
     "after": null,                               // 推演里要等哪些任务腾出资源才轮到它：[[项目, 任务]]
-    "deps": null,                                // 清单行写的依赖（after=、afterany=，worker 推演的 plan 带来）：[[项目, 任务]]，afterany 的第三项为 "any"；
+    "deps": null,                                // 清单行写的依赖（after=、afterany=，worker 推演的 plan 带来）：[[项目, 任务]]，afterany 的第三项为 "any"；时间线据它画连线；
+    "wait": null,                                // deps 里此刻还没满足的（同格式，都满足了不带，#587）：任务明细与悬停写“等 X 跑完”只用它；
                                                  // 暂停任务写了依赖时 eta_ts 取 worker 推演的（依赖都满足的时刻），dur_src、eta_source 写“等 X、Y 跑完”，
                                                  // dur_min 是推演里它从开始到放行的分钟数
     "eta_ts": 1793808791,                        // 运行中或排队任务的推算结束时间

@@ -132,7 +132,7 @@ class LocalQueueTest(unittest.TestCase):
                 {"name": "w_hold", "t0": now - 600, "t1": now + 3600, "gpus": [], "run": True, "deps": ha},
                 {"name": "b_next", "t0": now + 3600, "t1": now + 4800, "gpus": [0]},
                 {"name": "c_hold", "t0": now + 4800, "t1": now + 7200, "gpus": [], "deps": [["out", "b_next"]]},
-                {"name": "d_run", "t0": now + 7200, "t1": now + 7800, "gpus": [0], "deps": [["out", "b_next"], ["other", "x1", "any"]]}]}]}}))
+                {"name": "d_run", "t0": now + 7200, "t1": now + 7800, "gpus": [0], "deps": [["out", "b_next"], ["other", "x1", "any"]], "wait": [["out", "b_next"]]}]}]}}))
         cfg = load(write_config(self.d, root, self.d / "out", f'worker_home = "{wh}"'))
         snap = C.collect(cfg)
         jobs = {j["id"]: j for j in snap["jobs"]}
@@ -145,6 +145,8 @@ class LocalQueueTest(unittest.TestCase):
         self.assertAlmostEqual(c["eta_ts"], now + 4800, delta=2)                  # 等的 b_next 在本车道：取它这一轮的结束（#86），不取推演的 t1
         self.assertEqual(c["dur_src"], "等 b_next 跑完")
         self.assertEqual((d["deps"], d["dur_min"], d["dur_src"]), ([["out", "b_next"], ["other", "x1", "any"]], 10, "清单估时"))
+        self.assertEqual(d["wait"], [["out", "b_next"]])                           # 还没满足的另带，页面写“等 X”只用它（#587）
+        self.assertNotIn("wait", c)
         self.assertEqual(snap["lanes"][0]["dep"], "missing")
         al = [a["msg"] for a in snap["alerts"] if a["key"].startswith("dep:")]
         self.assertEqual(len(al), 1)
