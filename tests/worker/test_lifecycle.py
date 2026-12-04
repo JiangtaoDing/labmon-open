@@ -811,11 +811,11 @@ class IdleSleepTest(UnitBase):
         real_read = self.m.common.read
         fail_once = [True]
 
-        def flaky_read(p, default=None):
+        def flaky_read(p, default=None, strict=False):
             if fail_once[0] and str(p) == str(q["jobs_path"]):
                 fail_once[0] = False
                 return default
-            return real_read(p, default)
+            return real_read(p, default, strict)
 
         with mock.patch.object(self.m.common, "read", side_effect=flaky_read):
             self.w.tick(self.w.registry(), False)
@@ -850,7 +850,7 @@ class IdleSleepTest(UnitBase):
         qs = w2.registry()
         # 1) 模拟清单正文临时读失败：不得缓存空快照
         real_read = self.m.common.read
-        with mock.patch.object(self.m.common, "read", side_effect=lambda p, default=None: default if str(p) == str(qa["jobs_path"]) else real_read(p, default)):
+        with mock.patch.object(self.m.common, "read", side_effect=lambda p, default=None, strict=False: default if str(p) == str(qa["jobs_path"]) else real_read(p, default, strict)):
             w2.tick(qs, True)
         self.assertEqual(w2.sleep_marks, {})
         self.assertIsNone(w2.dep_idx.get(("pa", "A")))
@@ -882,7 +882,7 @@ class IdleSleepTest(UnitBase):
         self.assertIsNotNone(self.w.list_of(qp["jobs_path"]))
         self.w.opars.clear()
         real_read = self.m.common.read
-        with mock.patch.object(self.m.common, "read", side_effect=lambda p, default=None: default if str(p) == str(qp["jobs_path"]) else real_read(p, default)):
+        with mock.patch.object(self.m.common, "read", side_effect=lambda p, default=None, strict=False: default if str(p) == str(qp["jobs_path"]) else real_read(p, default, strict)):
             self.w.pool_todo(self.hosts.now())
         # 临时读取失败不得把 par=1 写进 opars
         self.assertNotIn(qp["jobs_path"], self.w.opars)

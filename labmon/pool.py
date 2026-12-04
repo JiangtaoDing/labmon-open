@@ -46,6 +46,13 @@ def state_file() -> Path:
     return state_dir() / "pool.json"
 
 
+def live_hosts() -> set[str]:
+    """看板眼里还可能在跑任务的主机：主机清单里没归还的，去掉池主机里掉线或 worker 失联满 POOL_DOWN_S 的（tick 记的 down_state）。
+    queue retry --force 收回共享清单的认领行只认不在这里面的主机（#581）：那台在线时行可能还在跑，要停先 queue kill。"""
+    down = {h for h, st in ((load_json(state_file(), {}) or {}).get("down_state") or {}).items() if isinstance(st, dict) and st.get("down")}
+    return {str(h["id"]) for h in CF.all_hosts() if not h.get("returned")} - down
+
+
 # ---------- 成员、池主机与权限查询 ----------
 def member(who: U.Ident, pid: str | None = None, pool_map: dict[str, dict] | None = None) -> bool:
     """who 是否为共有池成员：pid 给定时核指定池，未给时核是否属于至少一个共有池。管理员对已配置的任意池为真。"""

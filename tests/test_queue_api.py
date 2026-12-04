@@ -1571,6 +1571,16 @@ class QueueCliTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             CLI.cmd_queue(["retry", "29", "q.txt", "--project", "pa", "--job", "j1", "--all-failed"])
         self.assertEqual(cm.exception.code, 2)
+        # #581：--force 只和 --job 一起用，透传 force
+        calls.clear()
+        with mock.patch.object(CLI, "_call", side_effect=fake_call):
+            self.assertEqual(CLI.cmd_queue(["retry", "pool:gpu", "q.txt", "--project", "pa", "--job", "j1", "--force"]), 0)
+        self.assertEqual(calls[0], ("POST", "/api/queue/retry", {
+            "project": "pa", "host": "pool:gpu", "jobs": "q.txt", "names": ["j1"], "force": True,
+        }))
+        with self.assertRaises(SystemExit) as cm:
+            CLI.cmd_queue(["retry", "pool:gpu", "q.txt", "--project", "pa", "--all-failed", "--force"])
+        self.assertEqual(cm.exception.code, 2)
 
 
 class QueueRetryTest(unittest.TestCase):
@@ -1903,6 +1913,110 @@ class QueueRetryTest(unittest.TestCase):
         self.assertEqual(len(eph_alerts), 1)
         self.assertIn("产物目录 /drive/run1", eph_alerts[0]["msg"])
         self.assertNotIn("labmon queue retry", eph_alerts[0]["msg"])
+
+
+class SharedQueueCtlTest(unittest.TestCase):
+    """#581：算力池共享清单的受控编辑。待核验（.verify）的行经 queue retry 显式重试（--all-failed 不带它）；
+    认领行的主机失联满 10 分钟或已归还时 --force 在清单锁内收回它那一行（旧 owner 回来时被 attempt 隔离），审计记 retry_force；
+    ls 标出待核验与认领行所在主机；挪行不挪待核验的行；清单锁锁不上的远端脚本一律不改。"""
+
+    tearDown = QueueRetryTest.tearDown
+
+    def setUp(self):
+        QueueRetryTest.setUp(self)                                               # 同一套夹具（h1 与 pool:gpu 共用 worker_home），不重跑那边的用例
+        (self.st_dir / "current").write_text(
+            "j_run 12345 2026-12-03 10:00:00 h1 a2\nj_pend2 23456 2026-12-03 10:00:00 h2 a1\n", encoding="utf-8")
+        (self.st_dir / "j_run.a2.rc").write_text("0", encoding="utf-8")
+        (self.st_dir / "j_v.verify").write_text(json.dumps({"attempt": 1, "host": "h2", "why": "进程已不在"}), encoding="utf-8")
+        (self.st_dir / "j_v.a1.rc").write_text("137", encoding="utf-8")
+        with open(self.q_file, "a", encoding="utf-8") as f:
+            f.write("j_v | echo v\nj_pend2 | echo p2\n")
+        (self.pa_root / "q2.txt").write_text("k1 | echo k1\n", encoding="utf-8")
+        self.snap = {
+            "hosts": [{"id": "h1", "worker_up": True, "home": str(self.work_home), "status": {}}],
+            "regs": [
+                {"host": "pool:gpu", "queues": [{"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa", "pool": "gpu", "shared": "gpu"}]},
+                {"host": "h1", "queues": [{"root": str(self.pa_root), "jobs": "q2.txt", "project": "pa", "pool": False}]},
+            ],
+        }
+
+    def retry(self, names=None, **kw):
+        return QCTL.retry_jobs(self.amy, "pa", "pool:gpu", "q1.txt", names, snap=self.snap, ssh_fn=self._ssh, **kw)
+
+    def test_verify_rows_need_explicit_retry(self):
+        res = self.retry(all_failed=True)
+        self.assertEqual(res["retried"], ["j_fail1", "j_fail2"])                 # 待核验的不跟着 --all-failed 重跑
+        self.assertTrue((self.st_dir / "j_v.verify").exists())
+        res = self.retry(["j_v"])
+        self.assertEqual((res["retried"], res["forced"]), (["j_v"], []))
+        self.assertFalse((self.st_dir / "j_v.verify").exists())
+        self.assertFalse((self.st_dir / "j_v.a1.rc").exists())                   # 旧 attempt 的退出码一并清掉
+        with self.assertRaises(QCTL.QueueError) as cm:                           # 待跑的行：不在失败或待核验状态
+            self.retry(["j_pend"])
+        self.assertIn("失败或待核验", cm.exception.msg)
+
+    def test_force_reclaims_only_lost_owner_rows(self):
+        with self.assertRaises(QCTL.QueueError) as cm:                           # 不加 --force：提示可以收回
+            self.retry(["j_run"])
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIn("可加 --force 收回：j_run（主机 h1）", cm.exception.msg)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            self.retry(all_failed=True, force=True)
+        self.assertEqual(cm.exception.code, 400)
+        with self.assertRaises(QCTL.QueueError) as cm:                           # 整条清单不收回
+            QCTL.retry_jobs(self.amy, "pa", "h1", "q2.txt", ["k1"], force=True, snap=self.snap, ssh_fn=self._ssh)
+        self.assertIn("不是共享清单", cm.exception.msg)
+        with self.assertRaises(QCTL.QueueError) as cm:                           # h1 还在线：行可能还在跑
+            self.retry(["j_run"], force=True)
+        self.assertIn("所在主机还在线", cm.exception.msg)
+        self.assertIn("j_run 12345", (self.st_dir / "current").read_text())
+        ST.save_json(ST.state_dir() / "pool.json", {"down_state": {"h1": {"fails": 12, "down": "主机离线/worker 失联满 10 分钟"}}})
+        res = self.retry(["j_run"], force=True)
+        self.assertEqual(res["retried"], ["j_run"])
+        self.assertEqual(res["forced"], [{"name": "j_run", "host": "h1", "attempt": "a2", "rc": "0"}])
+        self.assertEqual((self.st_dir / "current").read_text().split()[0], "j_pend2")   # 只删收回的那一行
+        self.assertFalse((self.st_dir / "j_run.a2.rc").exists())
+        ev = [r for r in ST.load_rows(ST.state_dir() / "events.jsonl") if r.get("kind") == "queue_edit"][-1]
+        self.assertEqual(ev["action"], "retry_force")
+        self.assertIn("收回失联主机上的认领行：j_run（h1，a2，留下退出码 0）", ev["msg"])
+        # h2 不在主机清单里（已删掉的主机）：同样算不在了
+        res = self.retry(["j_pend2"], force=True)
+        self.assertEqual([f["host"] for f in res["forced"]], ["h2"])
+        self.assertFalse((self.st_dir / "current").exists())
+
+    def test_ls_marks_verify_and_claim_host(self):
+        res = QCTL.ls_queues(self.amy, "pa", host="pool:gpu", jobs="q1.txt", snap=self.snap, ssh_fn=self._ssh)
+        q, = res["queues"]
+        st = {r["name"]: (r["status"], r.get("host")) for r in q["rows"]}
+        self.assertEqual(st["j_v"], ("verify", None))
+        self.assertEqual(st["j_run"], ("running", "h1"))
+        self.assertEqual(q["counts"]["verify"], 1)
+        self.assertIn("/ 待核验 1）", res["out"])
+        self.assertIn("[running@h1] j_run", res["out"])
+
+    def test_move_refuses_verify_rows(self):
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_v"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIn("待核验", cm.exception.msg)
+        self.assertNotIn("j_v", (self.pa_root / "q2.txt").read_text())
+
+    def test_remote_list_lock_failure_refuses(self):
+        # 清单短锁锁不上（共享盘没起 lockd 等）：远端脚本打出 503、退出，不往下改
+        class NoLock:
+            def fileno(self):
+                return 2 ** 20                                                   # 不存在的描述符：flock 报 EBADF
+        ns = {}
+        exec("import fcntl, json, sys\n" + QCTL._LIST_LOCK_SRC, ns)
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), self.assertRaises(SystemExit) as cm:
+            ns["_list_lock"](NoLock())
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(json.loads(out.getvalue())["code"], 503)
+        for name in ("_REMOTE_ADD", "_REMOTE_RM", "_REMOTE_RETRY", "_REMOTE_EXTRACT", "_REMOTE_REORDER", "_REMOTE_PAR", "_REMOTE_NEW"):
+            src = getattr(QCTL, name)
+            self.assertIn("_list_lock(lk)", src, name)
+            self.assertNotIn("except OSError:\n        pass\n", src.split("_list_lock(lk)")[0][-200:], name)
 
 
 if __name__ == "__main__":

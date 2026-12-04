@@ -61,6 +61,11 @@ def shared_host_of(key):
     return base if is_pool_id(base) else None
 
 
+def attempt_tok(n):
+    """current 一行第 6 段：共享认领是这一行的第几次（attempt），写成 a<N>（#581）；普通清单不写这一段。"""
+    return "a%d" % int(n)
+
+
 def parse_attempt(tok):
     """状态目录 current 一行的第 6 段 a<N> → 共享认领是这一行的第几次（attempt）；没写（普通清单、旧版写的）或写坏了为 None（#581）。"""
     m = _ATTEMPT_RE.match(tok or "")

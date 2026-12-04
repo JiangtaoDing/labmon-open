@@ -2729,11 +2729,12 @@ class Handler(BaseHTTPRequestHandler):
                     jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
                 res = QCTL.retry_jobs(
                     who, s("project").strip(), s("host").strip(), s("jobs").strip(),
-                    jnames, all_failed=bool(body.get("all_failed")),
+                    jnames, all_failed=bool(body.get("all_failed")), force=body.get("force") is True,
                     root=s("root").strip() or None, snap=snapshot(),
                 )
                 self.board.overview.wake.set()
-                log(f"队列 API（{who.name}）：retry {s('project')} {s('host')}:{s('jobs')} {len(res.get('retried') or [])} all_failed={bool(res.get('all_failed'))}")
+                log(f"队列 API（{who.name}）：retry {s('project')} {s('host')}:{s('jobs')} {len(res.get('retried') or [])} all_failed={bool(res.get('all_failed'))}"
+                    + (f" force={len(res.get('forced') or [])}" if res.get("forced") else ""))
                 return self._json(200, res)
             r = self._cli(act, body, who)
             if r is not None:

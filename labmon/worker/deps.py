@@ -112,9 +112,10 @@ class DepsMixin:
             seen.add(q["key"])
             run = self.lane(q["key"])             # 在跑的（并行清单有几行，#147）
             cur = [j["name"] for j in run]
-            ms, left = _Q.rows_left(q["state"], c[1], cur)
+            ms, left = _Q.rows_left(q["state"], c[1], cur + _Q.claimed(q, cur))   # 共享清单别的主机认领着的行在那台的 todo 里（#581）
             ms = ms or set()
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {}, **({"pool": q["pool"]} if q.get("pool") else {}),
+                  **({"shared": q["shared"]} if q.get("shared") else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
                   "held": "paused" if "paused" in ms else (self.override_hit({"project": q["project"]}, ("pause",))
                                                            or self.override_hit({"project": q["project"]}, ("drain",)) or [None])[0]}

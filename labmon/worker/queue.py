@@ -1,4 +1,5 @@
 """worker 队列登记、清单解析、current 状态与本地依赖（needs= / stage）。"""
+import contextlib
 import glob
 import hashlib
 import json
@@ -229,15 +230,25 @@ def hints(cmd):
             "gang": gg.group(1) if gg else None, "gn": int(gg.group(2)) if gg and gg.group(2) else None}
 
 
-def rows_left(state, rows, cur=()):
+def rows_left(state, rows, cur=(), skip_verify=False):
     """清单里还会跑的行（list_state 写 todo、forecast 推演共用）：返回 (状态目录里的标记，读不了为 None,
-    [(任务, 资源提示)] 去掉标了 .done、.failed 的与在跑的 cur（任务名的集合：并行清单几行在跑，#147）)。还没跑过的清单没有状态目录：标记为 None，行都算还会跑。"""
+    [(任务, 资源提示)] 去掉标了 .done、.failed 的与在跑的 cur（任务名的集合：并行清单几行在跑，#147）)。还没跑过的清单没有状态目录：标记为 None，行都算还会跑。
+    待核验（.verify，#581）的行算还会跑（todo 与依赖按待跑认）；推演（skip_verify）不排它：项目方重试之前不会开跑。"""
     try:
         ms = set(os.listdir(state))
     except OSError:
         ms = None
     m, cur = ms or (), set(cur or ())
-    return ms, [(n, h) for n, h in rows if n not in cur and n + ".done" not in m and n + ".failed" not in m]
+    return ms, [(n, h) for n, h in rows if n not in cur and n + ".done" not in m and n + ".failed" not in m
+                and not (skip_verify and n + _P.VERIFY_EXT in m)]
+
+
+def claimed(q, mine=()):
+    """共享清单（#581）里别的主机正认领着的行名（current 里不在 mine 里的）；不是共享清单为 []。推演与 todo 把它们排出本机的待跑。"""
+    if not q.get("shared"):
+        return []
+    mine = set(mine)
+    return [c[0] for c in read_current(q["state"]) if c[0] not in mine]
 
 
 def first_rows(rows):
@@ -259,7 +270,7 @@ def list_jobs(q):
 
 
 def list_par(text):
-    """清单声明的并行数（#147）：清单里一行 `# labmon: par=N`（位置不限，取第一处），这条清单在这台上最多同时跑 N 行；没写、写错为 1（串行，同以前）。
+    """清单声明的并行数（#147）：清单里一行 `# labmon: par=N`（位置不限，取第一处），这条清单在这台上最多同时跑 N 行（算力池共享清单是全池合计，#581）；没写、写错为 1（串行，同以前）。
     封顶 PAR_MAX。写在清单里，清单搬到哪台（worker add、页面换主机、算力池）都跟着走；旧 worker 当注释，照旧串行。"""
     m = _C.PAR_RE.search(text or "")
     return min(_C.PAR_MAX, max(1, int(m.group(1)))) if m else 1
@@ -294,15 +305,17 @@ def next_jobs(q, busy=(), rows=None):
     窗口里等依赖的行照样占一格（同以前队首等依赖就挡住整条清单）。rows 是已经读好的 list_jobs(q)（q["par"] 已记下），不给就现读。"""
     try:
         ms = set(os.listdir(q["state"]))
-    except OSError:
+    except FileNotFoundError:
         ms = set()
+    except OSError:                              # 状态目录读不了（不是没有）：不知道哪些行已标完，这一轮窗口为空（不把跑完的行再放一遍）
+        return []
     rows = list_jobs(q) if rows is None else rows
     out, seen, n = [], set(busy), q["par"] - len(set(busy))
     for name, cmd in rows:
         if len(out) >= n:
             break
         # 待核验（.verify，#581）：共享行接管时退出结果未知，不进窗口、等 queue retry；清单切回整条调度后同样不跑
-        if name in seen or name + ".done" in ms or name + ".failed" in ms or name + _P.VERIFY_EXT in ms:
+        if name in seen or marked(ms, name):
             seen.add(name)
             continue
         seen.add(name)
@@ -320,19 +333,25 @@ def new_req(kind, key, project, name, **kw):
     return r
 
 
+def marked(ms, name):
+    """这一行已经标完（状态目录的文件名集合 ms 里有 .done / .failed / 待核验 .verify）：next_jobs 的窗口、共享清单锁内的认领（claim）与直接记结果（mark_free）共用。"""
+    return any(name + ext in ms for ext in (".done", ".failed", _P.VERIFY_EXT))
+
+
 def queue_req(q, job):
     """清单队列 q 里的任务 job（job_of）→ 请求：真放行（Worker.requests）与 fit 共用。key 按 run_key（并行清单逐行一个，#147）。"""
     return new_req("queue", run_key(q, job["name"]), q["project"], q=q, root=q["root"], queue=q["jobs"], **job)
 
 
-def read_current(state):
+def read_current(state, strict=False):
     """状态目录的 current：一行一个在跑的任务（`名称 PID 开始日期 开始时刻 [放行的主机 [a<attempt>]]`；并行清单有几行，#147；看板探针 probe.py 另读，放行的主机它也认，#95），
     返回 [(名称, PID, 开始的 epoch 秒, 放行的主机, attempt)]，没有为 []。旧读法（整个文件 split）读到的正是第一行。
     放行的主机 11-10 起 worker 写（#88），旧 gpu_queue.sh 与之前的 worker 不写，为 None。PID 写坏了为 0；没写时刻的（很旧的文件）算现在。
     attempt 只有算力池共享队列的认领行写（第 6 段 a<N>，#581），别的为 None；按位置取的（c[:4]、c[3]）不受影响。
-    接管（adopt）、别的主机在不在管它（run_elsewhere）与旁观旧 gpu_queue.sh 的任务（ext_jobs）共用。"""
+    接管（adopt）、别的主机在不在管它（run_elsewhere）与旁观旧 gpu_queue.sh 的任务（ext_jobs）共用。
+    strict 同 common.read：读不了（不是没有）抛 OSError，要据此做决定的（pool-mode 核在跑行的主机）用它。"""
     out = []
-    for line in (_C.read(os.path.join(state, "current")) or "").splitlines():
+    for line in (_C.read(os.path.join(state, "current"), "", strict) or "").splitlines():
         p = line.split()
         if not p:
             continue
@@ -345,18 +364,184 @@ def read_current(state):
     return out
 
 
-def drop_current(state, name, pid=None):
-    """从 current 里删掉一个任务那一行（收尾、记中断；pid 给了只删 PID 对得上的），删空了删文件。只有放行它的那台写这条清单的 current
-    （别的主机见到它不是自己的行就整条清单等，run_elsewhere），所以读改写不用另加锁。"""
+def _cur_lines(state, strict=True):
+    """current 的非空行。没有这个文件为 []；strict 时别的读错（共享盘一时出错）抛 OSError：认领、握手、收尾不能把读不到当成没有行。"""
+    return [l for l in (_C.read(os.path.join(state, "current"), "", strict) or "").splitlines() if l.split()]
+
+
+def _put_cur(state, lines):
     f = os.path.join(state, "current")
-    lines = [l for l in (_C.read(f) or "").splitlines() if l.split()]
-    keep = [l for l in lines if not (l.split()[0] == name and (pid is None or (l.split() + [""])[1] == str(pid)))]
-    if keep == lines:
-        return
-    if keep:
-        _C.write(f, "\n".join(keep) + "\n")
+    if lines:
+        _C.write(f, "\n".join(lines) + "\n")
     elif os.path.exists(f):
         os.remove(f)
+
+
+def drop_current(state, name, pid=None):
+    """从 current 里删掉一个任务那一行（收尾、记中断；pid 给了只删 PID 对得上的），删空了删文件。整条清单只有放行它的那台写这条清单的 current
+    （别的主机见到它不是自己的行就整条清单等，run_elsewhere），所以读改写不用另加锁；共享清单（#581）几台同写，走清单锁里的 settle。"""
+    lines = _cur_lines(state, strict=False)
+    keep = [l for l in lines if not (l.split()[0] == name and (pid is None or (l.split() + [""])[1] == str(pid)))]
+    if keep != lines:
+        _put_cur(state, keep)
+
+
+# ---------- 算力池共享队列：逐行认领（#581） ----------
+ATTEMPTS = "attempts.json"       # 状态目录里每行最后一次认领的 attempt 编号 {任务: N}，只在清单锁内写、单调递增
+
+
+def list_lock(q, required=False):
+    """清单短锁：清单旁的 <清单>.lock（queuectl 远端脚本锁的同一个文件）。共享清单的认领、握手、收尾与受控编辑，池放的整条清单改 current（cur_lock）都在它里面，
+    required=True 锁不上就抛 OSError（不写）。锁顺序：reg_lock → 清单锁。"""
+    return _C.flock(q["jobs_path"], required=required)
+
+
+def cur_lock(q):
+    """整条清单的 worker 改 current（开跑写行、收尾与接管删行）用的锁：池放过来的清单（登记里有 pool）可能正被 pool-mode 原地转成共享，
+    池内别的主机已经在清单短锁里认领，这边也在同一把锁里读改写，不互相吞掉对方刚写的行（#581）；锁不上照旧不加锁。
+    别的清单只有放它的那一台改 current，不加锁（同以前）。"""
+    if q.get("pool") and os.path.isdir(os.path.dirname(q["jobs_path"])):
+        return list_lock(q)
+    return contextlib.nullcontext()
+
+
+def rc_path(state, name, attempt=None):
+    """任务退出码文件：共享认领的写 <名称>.a<N>.rc（旧 attempt 的进程晚到写的不会被新 attempt 读到），普通的 <名称>.rc。"""
+    return os.path.join(state, name + ("." + _P.attempt_tok(attempt) if attempt else "") + ".rc")
+
+
+def cur_line(name, pid, t0, host, attempt=None):
+    """current 的一行：`名称 PID 开始日期 开始时刻 放行的主机 [a<attempt>]`（PID 0 是共享认领的启动中，握手后换成真 PID）。"""
+    return "%s %d %s %s" % (name, pid, _C.now_str(t0), host) + (" " + _P.attempt_tok(attempt) if attempt else "")
+
+
+def is_claim(c, name, pid, host, attempt):
+    """current 的一项 c（read_current 的元组，或一行 split 后的列表）是不是这一格：名称、放行的主机（旧行没写主机的不比）、attempt 对得上，
+    PID 对得上或这一行还是启动中（PID 0，共享认领的握手没做完：attempt 已唯一认定这一格）。"""
+    if isinstance(c, list):
+        c = (c[0], int(c[1]) if len(c) > 1 and c[1].isdigit() else 0, None, c[4] if len(c) > 4 else None,
+             _P.parse_attempt(c[5]) if len(c) > 5 else None)
+    return (c[0] == name and (c[1] == pid or (attempt is not None and c[1] == 0)) and (c[3] is None or c[3] == host)
+            and c[4] == attempt)
+
+
+def shared_row(q, attempt=None):
+    """这一格按不按共享协议收尾（#581，唯一判定；finish、adopt、fail_unstarted 共用）：共享认领的（有 attempt），或所在清单此刻是共享的
+    （pool-mode 原地转来、转换前就在跑的旧行没有 attempt，按 PID 认）。是就只在清单锁内核对行身份才算提交结果（settle；没认领过的行用 mark_free），
+    结果消息与提交之后的事（成组结果、完成或失败事件、主副本）等提交了再做（Worker.after_commit）。"""
+    return bool(attempt or q.get("shared"))
+
+
+def holds(q, name, pid, host, attempt):
+    """current 里还是不是这一格（不加锁先看一眼：每轮查本机认领的行有没有被隔离、收尾前定结果作不作废；真正写标记时 settle 在锁内再核一次）。
+    读不了（共享盘一时出错、状态目录不在）按还在算：只有确实读到 current、里面没有这一格，才算被隔离，免得一次读错就停掉在跑的任务。"""
+    if not os.path.isdir(q["state"]):
+        return True
+    try:
+        lines = _cur_lines(q["state"])
+    except OSError:
+        return True
+    return any(is_claim(l.split(), name, pid, host, attempt) for l in lines)
+
+
+def claim(q, name, host, t0):
+    """共享清单认领一行（清单锁内，锁不上抛 OSError）：锁内重读清单正文、current 与标记（这一轮开头读的都可能已过时：
+    `labmon queue` 改清单、改 par 与别的主机认领都在同一把锁里），核对这一行还在清单里、没被领走、没标完（.done / .failed / .verify），
+    全池已认领行数（current 的行数，含原地转来的旧行）小于清单此刻声明的 par；都满足就把 attempt 加一、写下启动中的一行（PID 0）。
+    返回 (attempt, None)；不能领时 (None, 原因)，下一轮按新的清单与 current 重来。"""
+    st = q["state"]
+    with list_lock(q, required=True):
+        text = _C.read(q["jobs_path"], None)
+        if text is None:
+            return None, "清单读不到，这轮不认领 %s" % name
+        if name not in {n for n, _ in parse_jobs(text)}:
+            return None, "%s 已不在清单里" % name
+        par = list_par(text)
+        os.makedirs(st, exist_ok=True)
+        lines = _cur_lines(st)
+        who = next((l.split() for l in lines if l.split()[0] == name), None)
+        if who:
+            return None, "%s 刚被主机 %s 领走" % (name, who[4] if len(who) > 4 else "?")
+        if marked(set(os.listdir(st)), name):
+            return None, "%s 刚标完" % name
+        if len(lines) >= par:
+            return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par)
+        af = os.path.join(st, ATTEMPTS)
+        try:                                      # 计数读不了或写坏了：这一轮不认领，不从 1 重数、不覆盖（attempt 隔离靠它单调）
+            seen = json.loads(_C.read(af, "{}", strict=True) or "{}")
+        except OSError as e:
+            return None, "认领次数 %s 读不了（%s），这轮不认领 %s" % (ATTEMPTS, e, name)
+        except ValueError:
+            seen = None
+        n = seen.get(name) if isinstance(seen, dict) else None
+        if not isinstance(seen, dict) or not (n is None or (isinstance(n, int) and not isinstance(n, bool) and n > 0)):
+            return None, "认领次数 %s 写坏了，不认领 %s（不重数，免得和旧的一次认领撞号）：项目方核对后修好或删掉坏的那一项" % (ATTEMPTS, name)
+        att = (n or 0) + 1
+        seen[name] = att
+        _C.write(af, json.dumps(seen, ensure_ascii=False))
+        _put_cur(st, lines + [cur_line(name, 0, t0, host, att)])
+        return att, None
+
+
+def confirm_claim(q, name, host, attempt, pid):
+    """启动握手：起了进程后把自己那行启动中的 PID 0 换成真 PID（清单锁内；已换过的不再写，握手锁不上时下一轮 shared_round 补做）。
+    行已不在（被 queue retry --force 隔离）返回 False，调用方停掉刚起的进程。"""
+    st = q["state"]
+    with list_lock(q, required=True):
+        lines = _cur_lines(st)
+        for i, l in enumerate(lines):
+            p = l.split()
+            if is_claim(p, name, pid, host, attempt):
+                if p[1] != str(pid):
+                    lines[i] = " ".join([p[0], str(pid)] + p[2:])
+                    _put_cur(st, lines)
+                return True
+    return False
+
+
+def settle(q, name, pid, host, attempt, marks=()):
+    """共享清单收尾一格（清单锁内，锁不上抛 OSError）：核对 current 里还是这一格（名称、PID、主机、attempt），才写标记 marks [(扩展名, 内容)]、
+    删掉这一行（提交点），再清掉退出码文件，返回 True；行已不在（被显式重试隔离，旧 owner 回来晚了）什么都不写，返回 False：这次结果作废。
+    几台同时收尾同一格（owner 已归还、池内别的成员代收）也只做一次。删行写不下时抛 OSError：标记可能已写、这一行与退出码都还在，
+    接着重试或接管、代收时按同一个退出码再提交一次（结果一样）；退出码在删行之后才清，清不掉不影响已提交的结果。"""
+    st = q["state"]
+    with list_lock(q, required=True):
+        lines = _cur_lines(st)
+        keep = [l for l in lines if not is_claim(l.split(), name, pid, host, attempt)]
+        if len(keep) == len(lines):
+            return False
+        for ext, text in marks:
+            _C.write(os.path.join(st, name + ext), text)
+        _put_cur(st, keep)
+        for f in {rc_path(st, name, attempt), rc_path(st, name)}:
+            try:
+                os.remove(f)
+            except OSError:                       # 已提交：没有或一时删不掉都不影响结果（按 attempt 分开，新的一次不会读到它）
+                pass
+        return True
+
+
+def mark_free(q, name, marks):
+    """共享清单里没认领过的一行直接记结果（成组的同伴开跑后失败了、这一行还在队首等着，fail_unstarted；#581）：清单锁内核对这一行此刻
+    没有任何主机认领（current 里没有它）、也没标完，才写 marks [(扩展名, 内容)]，返回 True；已被认领或已标完的什么都不写，返回 False。
+    锁不上、current 读不了抛 OSError（不写）。"""
+    st = q["state"]
+    with list_lock(q, required=True):
+        if any(l.split()[0] == name for l in _cur_lines(st)) or marked(set(os.listdir(st)), name):
+            return False
+        for ext, text in marks:
+            _C.write(os.path.join(st, name + ext), text)
+        return True
+
+
+def verify_mark(attempt, host, why, t=None):
+    """待核验标记 .verify 的那一项（settle 的 marks 用）：attempt、主机、时刻、原因，JSON。"""
+    return (_P.VERIFY_EXT, json.dumps({"attempt": attempt, "host": host, "t": round(t or _C.time.time()), "why": why}, ensure_ascii=False))
+
+
+def outcome_marks(rc, why):
+    """有退出码的一格按退出码记标记（owner 已归还、别的成员代为收尾）：0 记 .done，其余记 .failed（内容写原因）。"""
+    return [(".done", "")] if rc == "0" else [(".failed", "%s\n" % why)]
 
 
 def run_elsewhere(host, q, cur, gone):

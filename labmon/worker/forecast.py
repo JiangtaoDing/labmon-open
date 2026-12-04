@@ -328,7 +328,7 @@ class ForecastMixin:
             if k in held or (k not in lanes and k not in heads) or k not in self.qlists:
                 continue
             cur = lanes.get(k, [])
-            marks, pend = _Q.rows_left(q["state"], self.qlists[k][1], cur)
+            marks, pend = _Q.rows_left(q["state"], self.qlists[k][1], list(cur) + _Q.claimed(q, cur), skip_verify=True)
             if marks is None:
                 continue
             # 正在跑的队列：下一个会不会被临时指令挡住（截止前跑不完由推演按时刻判断）

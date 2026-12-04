@@ -188,6 +188,8 @@ TIGHT_FREE_MB = 1024     # 借来的主机：对方超出预留、某卡空闲�
 TIGHT_MEM = 0.95         # 借来的主机：对方超出预留、容器里收不回的内存（不算页缓存）到上限的这个比例时算快撞上限
 
 
+SHARED_CAP = "shq1"      # 认得算力池共享队列逐行认领协议（清单锁内认领、attempt 隔离、待核验，#581）的 worker 在状态 caps 里报它
+CAPS = (SHARED_CAP,)     # worker 状态的 caps：这版 worker 会的协议，看板与 pool-mode 切换前核对
 SQUEEZE_MAX = 2          # 同一任务被挤掉（借来的主机上被对方挤掉、或同卡让出显存的任务回卡，#582）后重新排队的次数上限，再被挤掉就记失败
 
 
@@ -381,11 +383,17 @@ def now_str(t=None):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
 
 
-def read(p, default=None):
+def read(p, default=None, strict=False):
+    """文本文件的内容（去掉首尾空白）。读不了返回 default；strict 时只有文件不存在才返回 default，别的读错（共享盘一时出错）抛 OSError：
+    锁内事务与结果提交（共享清单的认领、收尾、代收与接管，#581）不能把“读不了”当成“没有”。"""
     try:
         with open(p, encoding="utf-8", errors="replace") as f:
             return f.read().strip()
+    except FileNotFoundError:
+        return default
     except OSError:
+        if strict:
+            raise
         return default
 
 
@@ -711,9 +719,9 @@ def fsig(path):
     return _P.file_sig(path, strict=True)
 
 
-def load_jsonl(path):
-    """JSONL 的全部行（用量记录、事件、主机压力历史共用；写坏的行跳过，解析唯一实现在 pure.parse_jsonl）。"""
-    return _P.parse_jsonl(read(path, ""))
+def load_jsonl(path, strict=False):
+    """JSONL 的全部行（用量记录、事件、主机压力历史共用；写坏的行跳过，解析唯一实现在 pure.parse_jsonl）。strict 同 read：文件读不了（不是不存在）抛 OSError。"""
+    return _P.parse_jsonl(read(path, "", strict))
 
 
 def append_jsonl(path, row, keep_s=None):
