@@ -652,18 +652,11 @@ def _guest_stuck_lanes(hosts: list[dict]) -> set[str]:
     return out
 
 
-def _is_reverse(opt: dict, pdirs: list[dict], urgent: set[str]) -> bool:
-    """候选跨主机挪法是否在冷却窗内与已有跨机方向构成 2 机反向或 3+ 机有向环，且非 borrow_cut / 持续 guest_block 紧急抢救（#297/#333/#545）。"""
-    if not pdirs or opt.get("local"):
-        return False
-    if {_lane(j) for j in opt["jobs"]} & urgent:
-        return False
-    srcs = {str(j["host"]) for j in opt["jobs"]}
-    dst = str(opt["target"])
+def _reaches(srcs: set[str], dst: str, edges: list[tuple[str, str]]) -> bool:
+    """有向边 edges 里从 dst 出发能否走回 srcs 中任一节点（2 机反向或 3+ 机有向环，_is_reverse 用）。"""
     adj: dict[str, set[str]] = {}
-    for d in pdirs:
-        for s in d["src"]:
-            adj.setdefault(s, set()).add(d["dst"])
+    for a, b in edges:
+        adj.setdefault(a, set()).add(b)
     seen = {dst}
     stack = [dst]
     while stack:
@@ -675,6 +668,31 @@ def _is_reverse(opt: dict, pdirs: list[dict], urgent: set[str]) -> bool:
                 seen.add(nxt)
                 stack.append(nxt)
     return False
+
+
+def _is_reverse(opt: dict, pdirs: list[dict], urgent: set[str], host_pool_id: dict[str, str] | None = None) -> bool:
+    """候选跨主机挪法是否在冷却窗内与已有跨机方向构成 2 机反向或 3+ 机有向环，且非 borrow_cut / 持续 guest_block 紧急抢救（#297/#333/#545）。
+    先按主机判；再把算力池成员与池伪主机 pool:<id> 归成一个池节点判一遍（#595）：池内各台对“往哪挪”是一个整体，
+    “池内某台 → 外部主机”之后“外部主机 → 池内另一台”同样算反向。池内互挪在池节点上是自环，不进第二遍（同池拆分只按主机判）。
+    只在判定时归并，dirs 的记录与展示照旧按主机。"""
+    if not pdirs or opt.get("local"):
+        return False
+    if {_lane(j) for j in opt["jobs"]} & urgent:
+        return False
+    srcs = {str(j["host"]) for j in opt["jobs"]}
+    dst = str(opt["target"])
+    if _reaches(srcs, dst, [(s, d["dst"]) for d in pdirs for s in d["src"]]):
+        return True
+    if not host_pool_id:
+        return False
+
+    def node(h: str) -> str:
+        pid = host_pool_id.get(h)
+        return pool_host_id(pid) if pid else h
+    nd = node(dst)
+    psrcs = {node(s) for s in srcs} - {nd}
+    edges = [(node(s), node(d["dst"])) for d in pdirs for s in d["src"] if node(s) != node(d["dst"])]
+    return bool(psrcs) and _reaches(psrcs, nd, edges)
 
 
 def _priv_host_allows_project(cfg_h: dict, proj: str, owner_fn) -> bool:
@@ -842,7 +860,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                        "before": None if any(j.get("dep") for j in o["jobs"][:k]) else o.get("before"),
                        "jobs": o["jobs"][:k], "from": f, "to": new,
                        "local": bool(o.get("local")), "gpus": o.get("gpus"), "_orig": orig_o}
-                if _is_reverse(opt, pdirs, urgent):
+                if _is_reverse(opt, pdirs, urgent, host_pool_id):
                     continue
                 sp = _is_same_pool_split(opt, host_pool_id)
                 if sp and not ({_lane(j) for j in opt["jobs"]} & urgent):

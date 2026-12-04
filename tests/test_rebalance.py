@@ -1890,5 +1890,97 @@ class PoolCoolGrace580Test(unittest.TestCase):
         self.assertTrue(r3["pa"]["loose"])
         self.assertEqual(r3["pa"]["target"], "x")
 
+
+class PoolNodeReverse595Test(unittest.TestCase):
+    """#595：反向/成环冷却把算力池成员与 pool:<id> 归成一个池节点判定，池与借来主机之间来回挪在 REV_COOL_S 内拦住；dirs 照旧按主机记。"""
+
+    PM = {"pool-a": {"id": "pool-a", "host_id": "pool:pool-a", "label": "A", "hosts": ["srv-p1", "srv-p2", "srv-p3", "srv-p4"],
+                     "active_hosts": ["srv-p1", "srv-p2", "srv-p3", "srv-p4"], "exclusive": False}}
+    SCOPE = [{"id": h} for h in ("srv-p1", "srv-p2", "srv-p3", "srv-p4", "srv-b1")]
+
+    def _board(self, tgt, src, prev, *, late=None, t=NOW):
+        o = _offer("proj-a", src, src_end_h=10, step_h=2, n=2, idle=True)
+        hs = [_host(tgt, [o])]
+        if tgt.startswith("srv-p"):
+            hs[0]["pool_id"] = "pool-a"
+        if late:
+            hs[0]["borrow"] = {"late": late}
+        return RB.suggest(hs, prev, t, scope_hosts=self.SCOPE, pool_map=self.PM)
+
+    def test_pool_and_borrowed_round_trip_sequence(self):
+        dirs = lambda *xs: {"proj-a": {"dirs": [{"src": [a], "dst": b, "t": NOW - 60 * (i + 1)} for i, (a, b) in enumerate(xs)]}}
+        # 无冷却记录：池内某台 → 借来主机、借来主机 → 池内某台都照常建议
+        self.assertEqual(self._board("srv-b1", "srv-p2", None)["proj-a"]["target"], "srv-b1")
+        self.assertEqual(self._board("srv-p4", "srv-b1", None)["proj-a"]["target"], "srv-p4")
+        # 第 1 条 b1 → p3 之后，第 2 条 p2 → b1 就是池 ↔ 借来主机的反向
+        self.assertNotIn("key", self._board("srv-b1", "srv-p2", dirs(("srv-b1", "srv-p3"))).get("proj-a", {}))
+        # 第 2、3 条（p2 → b1、pool → b1）之后，第 4、5 条 b1 → p4、b1 → p1 被拦
+        prev = dirs(("srv-p2", "srv-b1"), ("pool:pool-a", "srv-b1"))
+        self.assertNotIn("key", self._board("srv-p4", "srv-b1", prev).get("proj-a", {}))
+        self.assertNotIn("key", self._board("srv-p1", "srv-b1", prev).get("proj-a", {}))
+        # 只有 pool:<id> 来源（共享清单的行记池伪主机）同样算池节点
+        self.assertNotIn("key", self._board("srv-p3", "srv-b1", dirs(("pool:pool-a", "srv-b1"))).get("proj-a", {}))
+        # dirs 记录照旧按主机，不改成池节点
+        r = self._board("srv-p4", "srv-b1", dirs(("srv-b1", "srv-p3")))
+        self.assertEqual(r["proj-a"]["target"], "srv-p4")
+        self.assertIn({"src": ["srv-b1"], "dst": "srv-p4", "t": NOW}, r["proj-a"]["dirs"])
+        # 池内互挪（p1 → p2）之后，同池别的拆分不因池节点自环被拦
+        h2 = _host("srv-p3", [dict(_offer("proj-a", "srv-p4", src_end_h=10, step_h=2, n=2, idle=True), lane=None)])
+        h2["pool_id"] = "pool-a"
+        r2 = RB.suggest([h2], dirs(("srv-p1", "srv-p2")), NOW, scope_hosts=self.SCOPE, pool_map=self.PM)
+        self.assertEqual(r2["proj-a"]["target"], "srv-p3")
+        # 借用截止的紧急抢救照旧豁免
+        late = [{"root": "/proj", "queue": "q.txt"}]
+        hb = _host("srv-p4", [_offer("proj-a", "srv-b1", src_end_h=10, step_h=2, n=2, idle=True)])
+        hb["pool_id"] = "pool-a"
+        hsrc = {"id": "srv-b1", "label": "srv-b1", "worker_up": True, "borrow": {"late": late},
+                "status": {"t": NOW, "offers": [], "todo": [{"project": "proj-a", "root": "/proj", "queue": "q.txt", "jobs": ["proj-a_j1", "proj-a_j2"]}]}}
+        r3 = RB.suggest([hb, hsrc], prev, NOW, scope_hosts=self.SCOPE, pool_map=self.PM)
+        self.assertEqual(r3["proj-a"]["target"], "srv-p4")
+
+    def test_real_worker_offer_pool_member_takes_back_from_borrowed(self):
+        """真实 worker（fixtures.Hosts）：池成员 srv-p4 空着，读借来主机 srv-b1 积压清单的状态算出 offer；
+        冷却窗内刚有 srv-p2 → srv-b1，这条 srv-b1 → srv-p4 按池节点算反向被拦，没有冷却记录时照常建议。"""
+        import json
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from fixtures import Hosts  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            hx = Hosts(Path(td))
+            try:
+                (q,) = hx.queues({"qb": ["b%d|sleep 60   # vram=20 est_min=120" % i for i in range(1, 7)]}, project="proj-a")
+                os.makedirs(q["state"], exist_ok=True)
+                now = hx.now()
+                names = ["b%d" % i for i in range(1, 7)]
+                hx.status("srv-b1", running=[{"root": q["root"], "queue": "jobs/q.txt", "name": "b1", "project": "proj-a"}],
+                          todo=[{"project": "proj-a", "root": q["root"], "queue": "jobs/q.txt", "jobs": names, "deps": {}, "gang": {}, "held": None}],
+                          plan={"t": now, "lanes": [{"kind": "queue", "project": "proj-a", "root": q["root"], "queue": "jobs/q.txt",
+                                                     "stuck": None, "stuck_dep": None,
+                                                     "jobs": [dict(name=n, t0=now - 60 + i * 7200, t1=now - 60 + (i + 1) * 7200, **({"run": True} if i == 0 else {}))
+                                                              for i, n in enumerate(names)]}]})
+                w = hx.worker("srv-p4")
+                Path(w.p.sched).write_text(json.dumps({"pool": "pool-a"}))
+                with mock.patch.dict(os.environ, {"LABMON_GPUS": "GPU-4:40000:40000", "LABMON_NO_NOTIFY": "1"}), \
+                        mock.patch("sys.stdout", mock.MagicMock()), mock.patch("sys.stderr", mock.MagicMock()):
+                    w.peer_t = 0
+                    w.tick([], True)
+                st = json.loads(Path(w.p.status).read_text())
+            finally:
+                hx.close()
+        self.assertTrue([o for o in st.get("offers") or [] if o["project"] == "proj-a" and o.get("jobs")])
+        board = [{"id": "srv-p4", "label": "srv-p4", "worker_up": True, "pool_id": "pool-a", "status": st}]
+        free = RB.suggest(board, None, now, scope_hosts=self.SCOPE, pool_map=self.PM)
+        self.assertEqual(free["proj-a"]["target"], "srv-p4")
+        prev = {"proj-a": {"dirs": [{"src": ["srv-p2"], "dst": "srv-b1", "t": now - 600}]}}
+        self.assertNotIn("key", RB.suggest(board, prev, now, scope_hosts=self.SCOPE, pool_map=self.PM).get("proj-a", {}))
+
 if __name__ == "__main__":
     unittest.main()
