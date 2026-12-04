@@ -4137,6 +4137,28 @@ class EphemeralPhaseTest(unittest.TestCase):
         self.assertFalse(any(k.startswith("noprogress:") for k in keys2), f"staging 不应触发 noprogress：{keys2}")
         self.assertIn(f"log_silent:dl_stuck:{int(t0)}:1h", keys2, f"staging 日志静默 90m 应触发 log_silent:1h 阶梯：{keys2}")
 
+    def test_mid_run_staging_does_not_stretch_progress_rate(self):
+        """审查回归：running 已有进度采样后切 staging 一小时再切回，速度与剩余只按切回后的进度算，不把准备耗时摊进速度。"""
+        t0 = 1793940000.0
+
+        def push(t, phase, prog=None):
+            job = {"id": "j_rate", "status": "running", "start_ts": t0, "est_min": 300.0, "log_mtime": t}
+            if prog:
+                job["progress"] = prog
+            EP.push({"project": "proj-a", "host_id": "colab-rate", "instance_id": "inst-rate",
+                     "phase": phase, "started_at": t0, "jobs": [job]}, who="alice", t=t)
+            return next(j for j in self._collect_snap(t)["jobs"] if j["id"] == "j_rate")
+
+        push(t0 + 5 * 60, "running", [10, 100])
+        push(t0 + 10 * 60, "running", [20, 100])            # 2 步/分
+        push(t0 + 11 * 60, "staging")
+        t_back = t0 + 71 * 60
+        push(t_back, "staging")                              # 准备了一小时
+        j = push(t_back + 5 * 60, "running", [30, 100])      # 切回后 5 分钟 10 步，仍是 2 步/分
+        self.assertTrue(C.eta_by_progress(j["eta_source"]), j["eta_source"])
+        self.assertAlmostEqual(j["rate_per_min"], 2.0, delta=0.2)
+        self.assertAlmostEqual(j["remaining_min"], 35.0, delta=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

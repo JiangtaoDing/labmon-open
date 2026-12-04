@@ -1363,6 +1363,13 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             # 临时主机非 running 阶段（provisioning/staging/grace，#576）：暂停进度采样、速度/ETA 推演与 noprogress 告警，
             # 保留后续 log_silent 告警（避免准备期下载卡死永久静音）；切回 running 后恢复 ETA 推演与停滞判定
             j["speed"] = []
+            # 阶段边界隔开进度采样：切回 running 后的速度只从这一刻起算，不把准备耗时摊进速度与剩余（#576 审查）；
+            # 段的 seen（noprogress）与段数 k 保留，平均速度起点挪到此刻、此时的步数
+            pkey = f"{j['lane']}/{j['id']}"
+            work["prog"].pop(pkey, None)
+            pseg = work["segs"].get(pkey)
+            if pseg and pseg.get("run") == j.get("start_ts"):
+                pseg["t0"], pseg["i0"] = t, int((pseg.get("last") or [0, 0])[0])
             j["eta_source"] = f"阶段：{EP.phase_label(j['phase'])}（暂不推演 ETA）"
             j["remaining_min"] = None
             j["eta_ts"] = None

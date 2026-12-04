@@ -653,5 +653,10 @@ module.exports = function register(ctx) {
     clean(pjBody, "#576 project");
     has(pjBody, "抢卡中", "项目页顶栏与任务卡片应展示阶段标签「抢卡中」");
     has(pjBody, "暂不推演 ETA", "非 running 阶段任务卡片应提示暂不推演 ETA 而非渲染 NaN");
+    // 4) 准备阶段没有 eta_ts：项目页时间线仍画出从开始到现在的占用条（#576 审查）
+    run(P, 'TL.cfg.set("tl", "all"); tlFollow();');
+    const phTl = el(P, "tlbox").innerHTML;
+    clean(phTl, "#576 project timeline");
+    has(phTl, "colab_s1", "准备阶段的在跑任务在时间线上不应消失");
   });
 };

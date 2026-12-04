@@ -261,7 +261,8 @@ const barName = j => {
   const g = GROUPS[j.group], p = j.hold ? /^(hold|pause)[_-]+/i.exec(j.id)?.[0] : g?.auto ? g.id : null;
   return p && j.id.length > p.length && j.id.startsWith(p) ? j.id.slice(p.length) : j.id;
 };
-const jobT1 = j => j.status === "done" || j.status === "failed" ? j.end_ts : j.eta_ts;
+// 临时主机准备阶段（#576）不推演 eta_ts：在跑的按“到现在”画，占用条不消失
+const jobT1 = j => j.status === "done" || j.status === "failed" ? j.end_ts : j.eta_ts ?? (j.status === "running" ? NOW : j.eta_ts);
 const jobT0 = j => j.status === "queued" ? j.plan_start_ts : j.start_ts ?? (j.end_ts && j.est_min ? j.end_ts - j.est_min * 60 : null);
 const jobFrac = j => j.progress ? j.progress[0] / j.progress[1] : j.dur_min ? Math.min(1, j.elapsed_min / j.dur_min) : 0;
 // 时间线上运行中的条写的百分比：现在线在条上的位置（开始 → 预计结束），与填色同一口径。步数进度只是当前这段的（多段任务、开头加载不打进度时与它差得远），写在悬停里。
