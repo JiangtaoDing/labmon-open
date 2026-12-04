@@ -5088,6 +5088,52 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             self.assertEqual(calls, [1], "只写本轮新到终态的那一条")
         self.assertEqual(len(list(DB.query_usage(host="colab-hist"))), 21)
 
+    def test_cli_keep_vm_remote_stop_on_final_handover_heartbeat_releases(self):
+        """审查回归：run --keep-vm 收尾的交棒心跳才第一次带回远程 stop 时，照样转入关闭：补发 closing=True、released=True 并释放实例。"""
+        sess_path = str(Path(self._tmp.name) / "sess_colab_kvstop.json")
+        unassigned: list[bool] = []
+        sent: list[dict] = []
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            if body.get("handover_until") and not body.get("closing"):
+                return 200, {"ok": True, "warnings": [], "action": "stop"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            LE.main([
+                "run", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-kvstop", "--job", "k1",
+                "--keep-vm", "--handover-grace", "600", "--session-file", sess_path,
+                "--", sys.executable, "-c", "print('done')",
+            ])
+        self.assertTrue(any(b.get("handover_until") for b in sent), "应先发过交棒心跳")
+        self.assertEqual(len(unassigned), 1, "交棒心跳带回远程 stop 应释放实例")
+        self.assertTrue(sent[-1]["closing"])
+        self.assertTrue(sent[-1]["released"])
+        self.assertIn("远程停止", sent[-1]["release_reason"])
+        self.assertFalse(Path(sess_path).exists(), "释放后应清掉会话文件")
+
+    def test_running_phase_reset_progress_not_restored_from_prep(self):
+        """审查回归：同一次运行里准备期上报过进度（PROGRESS 1/1），切到 running 时客户端清空进度，服务端不得把准备期进度回填回去；
+        终态归档照旧保留末行与进度。"""
+        t0 = 1794020000.0
+        base = {"project": "proj-a", "host_id": "colab-rst", "instance_id": "inst-rst", "ttl_s": 180}
+        EP.push(dict(base, phase="staging", jobs=[{"id": "r1", "status": "running", "start_ts": t0, "progress": [1, 1], "last_line": "PROGRESS 1/1"}]),
+                who="alice", t=t0 + 60)
+        EP.push(dict(base, phase="running", jobs=[{"id": "r1", "status": "running", "start_ts": t0}]), who="alice", t=t0 + 120)
+        rec = next(r for r in EP.tick(t0 + 121) if r["host_id"] == "colab-rst")
+        self.assertIsNone(rec["jobs"][0]["progress"], "切回 running 后准备期进度不应回填")
+        EP.push(dict(base, phase="running", jobs=[{"id": "r1", "status": "running", "start_ts": t0, "progress": [5, 100], "last_line": "step 5"}]),
+                who="alice", t=t0 + 180)
+        EP.push(dict(base, phase="running", jobs=[{"id": "r1", "status": "done", "start_ts": t0, "end_ts": t0 + 200, "rc": 0}]),
+                who="alice", t=t0 + 240)
+        rec = next(r for r in EP.tick(t0 + 241) if r["host_id"] == "colab-rst")
+        self.assertEqual(rec["jobs"][0]["progress"], [5, 100], "终态归档照旧保留最后进度")
+        self.assertEqual(rec["jobs"][0]["last_line"], "step 5")
+
 
 if __name__ == "__main__":
     unittest.main()

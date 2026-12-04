@@ -1654,6 +1654,9 @@ class EphemeralTracker:
                 self._release_reason = None
                 self._save_session_unlocked()
             self.push_once(closing=False, budget_s=self.finish_budget, allow_finished=True)
+            if self.stop_requested:
+                self._release_on_remote_stop()
+                return
             print("[labmon-ephemeral] 失败保修期已接管，保持在线交棒待命（--keep-vm），跳过自动释放", file=sys.stderr, flush=True)
             return
 
@@ -1668,6 +1671,17 @@ class EphemeralTracker:
             unassign_runtime()
         else:
             print("[labmon-ephemeral] 失败保修期已接管，跳过自动释放，保留实例", file=sys.stderr, flush=True)
+
+    def _release_on_remote_stop(self) -> None:
+        """交棒待命心跳才第一次带回远程 stop（--keep-vm）：补发 closing=True、released=True，清会话并释放实例（#578 审查）。"""
+        with self._lock:
+            self._grace_until = None
+            self._handover_until = None
+            self._released = True
+            self._release_reason = "看板远程停止并释放"
+        self.push_once(closing=True)
+        _clear_session_state(self.session_file)
+        unassign_runtime()
 
     def finish(
         self,
@@ -1701,6 +1715,9 @@ class EphemeralTracker:
             self.push_once(closing=False, budget_s=self.finish_budget, allow_finished=True)
             if self._thread and self._thread.is_alive():
                 self._thread.join(timeout=0.2)
+            if self.stop_requested:                  # 交棒心跳才带回远程 stop：转入关闭并释放，不留着空烧
+                self._release_on_remote_stop()
+                return
             g_str = _fmt_delay_s(self.handover_grace)
             print(
                 "[labmon-ephemeral] 任务已结束（rc={}），已启用 --keep-vm 保持实例在线交棒待命（宽限 {} 秒，不释放实例；"

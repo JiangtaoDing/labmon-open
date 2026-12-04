@@ -371,7 +371,8 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
                 raise EphemeralError(400, f"任务 {jid} 的 progress 须为 [已完成步数, 总步数]")
         last_line = _clean_text(j.get("last_line"), "last_line", LAST_LINE_MAX, truncate=True)
         log_mtime = _cal_ts(j.get("log_mtime"), offset, t)
-        if same_run:
+        if same_run and st in ("done", "failed"):
+            # 只给终态归档回填末行与进度；运行中缺省按客户端本轮为准（切回 running 时客户端会显式清掉准备期进度，#576/#578 审查）
             if progress is None and prev.get("progress") is not None:
                 progress = list(prev["progress"])
             if last_line is None and prev.get("last_line") is not None:
