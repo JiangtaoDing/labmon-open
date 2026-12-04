@@ -969,6 +969,19 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(FO.finish_drops(), [])                                # 迁完不再触发：手工登记回来的不删
         self.assertIn("a", [s["id"] for s in F.conf()["servers"]])
 
+    def test_drop_clears_platform_cache(self):
+        """#640：删登记（迁移后 finish_drops 那一轮）时，上次平台核对缓存里这台的 stopped 与“某人（id）：”提示一并去掉，别的台与别的提示不动。"""
+        self.write_fleet_hosts()
+        self.sync()
+        keep = ["平台上运行中、看板没登记：XX（pool，昨天 创建）", "CC（c）：平台上没有运行中的 CC"]
+        F.edit_state("platform.json", lambda d: d.update(stopped=["a", "c"], issues=["AA（a）：平台上没有运行中的 AA", *keep]))
+        F.edit_state("boot.json", lambda b: b["a"].update(off={"t": 1000, "holder": "AA"}))
+        FO.migrate_off()
+        self.assertEqual(FO.finish_drops(), ["AA（a）已关机，从清单删掉登记"])
+        d = FO.platform_state()
+        self.assertEqual((d["stopped"], d["issues"]), (["c"], keep))
+        self.assertEqual(FO.job_stopped("a")[0], False)
+
     def test_off_gone(self):
         """连不上、平台上也没有它运行中的作业：直接删掉登记；连得上的不这样做。"""
         self.plat.jobs[0]["runningCount"] = 0

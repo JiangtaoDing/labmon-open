@@ -601,9 +601,18 @@ def job_stopped(sid: str, *, after: float | None = None, down_since: float | Non
 
 
 def _clear_stopped(sid: str) -> None:
-    """这台新作业已起：从上次平台核对的 stopped 里去掉，免得旧核对残留误导。"""
-    if F.state_file("platform.json").exists():
-        F.edit_state("platform.json", lambda d: sid in (d.get("stopped") or ()) and d.update(stopped=[x for x in d["stopped"] if x != sid]))
+    """这台新作业已起，或登记已删（_forget_id）：上次平台核对留下的这台的结论作废——从 stopped 里去掉，
+    issues 里按“某人（id）：”写的这台的提示也去掉，免得旧核对残留误导（#640）。"""
+    if not F.state_file("platform.json").exists():
+        return
+    tag = f"（{sid}）："
+
+    def upd(d):
+        if sid in (d.get("stopped") or ()):
+            d["stopped"] = [x for x in d["stopped"] if x != sid]
+        if any(tag in m for m in d.get("issues") or ()):
+            d["issues"] = [m for m in d["issues"] if tag not in m]
+    F.edit_state("platform.json", upd)
 
 
 def _find_job(cli: P.Client, jobs: list[dict], s: dict, human) -> tuple[dict | None, list[dict], str | None, bool]:
@@ -1305,13 +1314,14 @@ def _drop(hosts: dict, s: dict, rec: dict, oj: dict | None = None) -> None:
 
 def _forget_id(sid: str) -> None:
     """这台从清单删掉了（关机删登记、换人换节点换了 id）：本机按它的 id 记的平台操作状态一并去掉——自动续租与自动拉起的豁免、熔断、提醒与冷却，
-    预备续租的进度（renew.json）。之后同一个 id 开回来（可能是别人、新作业）从头算，不沿用上一台的「本期不续」「不自动拉起」「预备续租」（#632）。
+    预备续租的进度（renew.json），上次平台核对里这台的 stopped 与提示（_clear_stopped，#640）。之后同一个 id 开回来（可能是别人、新作业）从头算，不沿用上一台的「本期不续」「不自动拉起」「预备续租」（#632）。
     使用记录（hours、series）、事件与审计不动；共享盘上这台目录下的临时指令与队列在开回来时清（run_swap 按 conn["reused"]）。"""
     for name in ("auto_renew.json", "auto_recover.json"):
         if F.state_file(name).exists():
             F.edit_state(name, lambda d: [v.pop(sid, None) for v in d.values() if isinstance(v, dict)])
     if any(sid in v for v in R.state().values() if isinstance(v, dict)):
         R._update(lambda st: [v.pop(sid, None) for v in st.values() if isinstance(v, dict)])
+    _clear_stopped(sid)
 
 
 def _mark_dropped(b: dict, s: dict, rec: dict, oj: dict | None = None, *, pending: bool) -> None:
