@@ -60,7 +60,7 @@
     "par": 1, "running_n": 1,                    // 清单声明的并行数（worker 状态 queues[] 的 par，不归 worker 管的为 1）与此刻在跑几行（#147）；waiting、held、dep、head 取这条清单的第一条等待项，窗口里有依赖等不来的取它，cpu_wait 取最久的；
     "bad": {},                                   // 依赖等不来的行 {任务: 原因}（并行清单 wait --job 只把这一行判成不会再跑）；并行车道排队任务的预计时刻照搬 worker 推演，不另对齐
     "holding": false, "has_hold": false,         // 正在跑暂停任务 / 未完成任务里有暂停任务
-    "prep": false,                               // 临时主机在跑的任务处于非 running 阶段（#576）：车道与项目的完成时刻都写未知
+    "prep": false,                               // 临时主机在跑的任务处于非 running 阶段（#576）：车道与项目的完成时刻都写未知；总览里临时主机的推演车道（status.plan.lanes[]）同名字段同义，t1 只给占用条画，各处“预计全部跑完”按未知算
     "state_dir": "/root/…/results/_queue",
     "logs_dir": "/root/…/results/_logs",         // 日志目录（探针按清单 .env 的 QUEUE_LOGS 解析，任务日志是 <logs_dir>/<任务>.log）；labmon wait --job 写结果位置用，#135 前的快照没有
     "returned": null, "read_via": null,          // 所在主机已归还：归还时间；经哪台共用盘的主机代读（算力池的车道也写代读它的在用主机）

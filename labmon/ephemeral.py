@@ -1017,7 +1017,9 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "running": running_rows,
             "queues": [{"root": root, "jobs": EPHEMERAL_QUEUE, "project": pid, "empty": not running_rows, "ephemeral": True}],
             "plan": {"t": rec["last_seen"], "lanes": [{"root": root, "queue": EPHEMERAL_QUEUE, "project": pid, "kind": "ephemeral",
-                                                       "stuck": None, "stuck_dep": None, "jobs": plan_jobs}]} if plan_jobs else {"t": rec["last_seen"], "lanes": []},
+                                                       "stuck": None, "stuck_dep": None, "jobs": plan_jobs,
+                                                       # 非 running 阶段（#576）：t1 只给占用条画，完成汇总（预计全部跑完）按未知算
+                                                       "prep": not is_running_phase(eff_phase)}]} if plan_jobs else {"t": rec["last_seen"], "lanes": []},
             "gpu_busy": {
                 g["uuid"]: {"now": g["util"], "m10": g.get("m10"), "h1": g.get("h1"), "cov": int(g.get("cov") or 0)}
                 for g in gpus if g.get("util") is not None

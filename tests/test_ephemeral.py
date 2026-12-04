@@ -4225,5 +4225,28 @@ class EphemeralPhaseTest(unittest.TestCase):
         self.assertEqual(snap["all_done_ts"], max(lanes["colab-prep"]["eta_ts"], lanes["colab-run"]["eta_ts"]))
         self.assertGreater(snap["all_done_ts"], t1 + 60 * 60)
 
+    def test_overview_plan_lane_marks_prep_through_lite_view(self):
+        """审查回归：总览各处“全部跑完”只汇总推演车道；准备中的临时主机车道带 prep，经 lite 视图（_lite_plan_todo）照样带到页面，
+        页面据此把完成汇总写未知，占用条仍有 t1 可画；切回 running 后 prep 去掉。"""
+        t0 = 1793970000.0
+        now = t0 + 40 * 60
+
+        def lane_at(t, phase):
+            EP.push({"project": "proj-a", "host_id": "colab-ov", "instance_id": "inst-ov", "phase": phase, "started_at": t0,
+                     "jobs": [{"id": "j_ov", "status": "running", "start_ts": t0, "est_min": 120.0, "log_mtime": t}]},
+                    who="alice", t=t)
+            h = next(x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t) if x["id"] == "colab-ov")
+            nst = json.loads(json.dumps(h["status"]))
+            U._lite_plan_todo(nst)
+            return h["status"]["plan"]["lanes"][0], nst["plan"]["lanes"][0]
+
+        full, lite = lane_at(now, "staging")
+        self.assertTrue(full["prep"])
+        self.assertTrue(lite["prep"])
+        self.assertTrue(full["jobs"][0]["t1"])                 # 占用条照样有结束可画
+        full, lite = lane_at(now + 60, "running")
+        self.assertFalse(full["prep"])
+        self.assertFalse(lite["prep"])
+
 if __name__ == "__main__":
     unittest.main()
