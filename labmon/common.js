@@ -35,13 +35,14 @@ document.addEventListener("click", e => {
    做法照 morphdom / idiomorph：先解析进 <template>，再逐层比对。同一层的子节点按 key 对齐（id，或列表行上的 data-mk），没 key 的按位置、同标签才复用；
    对不上的整块换新的。表单控件照新 HTML 同步 value / checked / selected（与整块替换时一样，值相同不碰，不打断光标）。
    带 data-own 的元素内容归脚本管（时间线的图、按钮与图例由 drawTimeline 画进去）：属性与子节点都不动。
-   DOM 桩（tests/pages/dom.js）没有 template.content：退回整块替换 */
+   DOM 桩（tests/pages/dom.js）没有 template.content（MORPH_OK 为假）：退回整块替换 */
+let MORPH_OK = !!document.createElement("template").content;
 const mKey = n => n.nodeType === 1 ? n.id || n.getAttribute("data-mk") || null : null;
 const mSame = (a, b) => a.nodeType === b.nodeType && a.nodeName === b.nodeName && !mKey(a) && !mKey(b);
 function morphHtml(el, html) {
+  if (!MORPH_OK) { el.innerHTML = html; return; }
   const t = document.createElement("template");
   t.innerHTML = html;
-  if (!t.content) { el.innerHTML = html; return; }
   morphKids(el, t.content);
 }
 function morphKids(from, to) {

@@ -1866,14 +1866,15 @@ function recText(e) {
   const t = e.msg.replace(new RegExp(`^(?:${ns.join("|")})(?:（[^）]*）)?\\s*`), "");
   return t || e.msg;
 }
-// 点一行去哪：自用主机去主机页，组内服务器开它的抽屉，保活守护的设置开守护抽屉，人员的改动开这人的抽屉；已经在那儿了就不链
-function recTarget(e) {
+// 点一行去哪：自用主机去主机页，组内服务器开它的抽屉，保活守护的设置开守护抽屉，人员的改动开这人的抽屉；已经在那儿了就不链（recDest 是不看当前地址的去处）
+const recTarget = e => { const h = recDest(e); return h && h !== location.hash ? h : null; };
+function recDest(e) {
   const hs = hostsOf(e), id = hs[0];
   let h = null;
   if (hs.length === 1) h = D.hosts.some(x => x.id === id) ? "#/host/" + encodeURIComponent(id) : D.fleet?.servers.some(x => x.id === id) ? DH.srv(id) : null;
   else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
     : e.project && D.projects.some(p => p.id === e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
-  return h && h !== location.hash ? h : null;
+  return h;
 }
 const recNav = h => !h ? "" : `${parseDrw(h) ? "data-drw" : "data-go"}="${esc(h)}" tabindex="0" role="link"`;
 function reportTriagePop(e) {
@@ -1937,7 +1938,7 @@ function recList(rows, o = {}) {
     return `<span class="nw">${tm(e.t)}</span><span class="k" style="color:var(--${c === "mute" ? "muted" : c})">${e.msg.startsWith(k) ? "" : esc(k)}</span><span>${esc(e.msg)}${e.detail ? `<span class="mut"> · ${esc(e.detail)}</span>` : ""}</span>`; }).join("");
   const row = r => {
     const open = r.kids && REXP.has(r.key), go = recNav(r.target);
-    return `<div class="rr ${r.tone}${r.tone === "mute" ? " dim" : ""}" ${go}><span class="rr-tm">${r.time}</span><span class="rr-ic">${icon(RCAT[r.cat] || "list")}</span>
+    return `<div class="rr ${r.tone}${r.tone === "mute" ? " dim" : ""}" data-mk="r:${esc(r.key)}" ${go}><span class="rr-tm">${r.time}</span><span class="rr-ic">${icon(RCAT[r.cat] || "list")}</span>
       <div class="rr-b"><div class="rr-m">${r.label ? `<span class="rr-k">${esc(r.label)}</span>` : ""}${r.chips}<span class="rr-x">${r.text}</span>${r.badge || ""}${r.kids
         ? `<button class="rr-n${open ? " on" : ""}" data-rexp="${esc(r.key)}" aria-expanded="${open}">${r.more}${icon("chev")}</button>` : ""}</div>
       ${r.extra || ""}${r.detail ? `<div class="rr-d">${esc(r.detail)}</div>` : ""}${open ? `<div class="rr-kids">${r.kids}</div>` : ""}</div>${go ? icon("chevr") : ""}</div>`;

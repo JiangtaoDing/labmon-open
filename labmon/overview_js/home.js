@@ -46,6 +46,48 @@ function logTabs(f) {
 }
 const dayName = t => { const d = new Date(t * 1000), n = new Date(); return (d.toDateString() === n.toDateString() ? "今天 · " : "") + `${tsMD(t)} 周${"日一二三四五六"[d.getDay()]}`; };
 const LOGKEEP = "问题报告、掉线与恢复、平台操作、登录退出、主机清单与人员的改动、租期、保活守护、共享盘告警、看板自身的采集出错保留一年；队列与 worker 的保留 30 天。";
+// 记录页的列表按天一块（.lgblk：这天的表头加 recList），#lglist 归脚本管（data-own），render 的局部更新不碰它（#604）。
+// 每次 render 之后 logSync 按天对齐：签名没变的块原样留着，变了的块内部经 morphHtml 局部更新（行带 data-mk，只插新来的），新的天插入、没了的删掉。
+// 来了新的一轮只动最前面那天，「加载更早」只动末尾；签名要包住影响这块输出的全部状态（行、展开、处置浮窗、服务器名与使用人、项目、哪几行正是开着的抽屉），漏一项就会显示旧的
+function logDays(f) {
+  const ctx = JSON.stringify([f.host || "", LIVE, !!ME?.admin, D.hosts.map(h => [h.id, h.label]), D.fleet ? [...D.fleet.servers, ...D.fleet.mine].map(x => [x.id, x.holder]) : 0,
+    Object.keys(fops().people || {}), D.projects.map(p => [p.id, p.title]), D.proj_meta || 0, D.colors, D.event_kinds || 0]);
+  const out = [], pop = POP?.k === "rtriage" ? JSON.stringify([POP.draft, POP.err, POP.busy]) : "";
+  const here = location.hash.startsWith("#/log") ? null : location.hash;        // 开着抽屉：指向它的那几行不再是链接（recTarget），只标这几行
+  let day = null, cur = null;
+  for (const e of LOG.rows) {
+    const d = new Date(e.t * 1000).toDateString();
+    if (d !== day) { day = d; out.push(cur = {k: d, rows: [], sig: [ctx, dayName(e.t)]}); }
+    const k = rowKey(e);
+    cur.rows.push(e);
+    cur.sig.push(k + (REXP.has(k) ? "\n+" : "") + (here && recDest(e) === here ? "\n=" : "") + (e.report_id ? "\n" + JSON.stringify(e.triage || 0) + (pop && POP.id === e.report_id ? pop : "") : ""));
+  }
+  for (const d of out) d.sig = d.sig.join("\n");
+  return out;
+}
+const logInner = (d, f) => `<div class="lgday"><b>${dayName(d.rows[0].t)}</b><span class="sm mut">${d.rows.length} 条</span></div>` + recList(d.rows, {showHost: !f.host, day: true});
+const logBlock = (d, f) => `<section class="lgblk" data-mk="d:${esc(d.k)}">${logInner(d, f)}</section>`;
+function logSync(f) {
+  const box = MORPH_OK && LOG?.rows && document.getElementById("lglist");
+  if (!box) return;
+  const days = logDays(f);
+  if (!box.firstElementChild) {                        // 刚整块写过（换页、换筛选）：一次写进去
+    box.innerHTML = days.map(d => logBlock(d, f)).join("");
+    days.forEach((d, i) => { box.children[i]._sig = d.sig; });
+    return;
+  }
+  const have = new Map([...box.children].map(el => [el.getAttribute("data-mk"), el]));
+  let at = box.firstElementChild;
+  for (const d of days) {
+    const k = "d:" + d.k;
+    let el = have.get(k);
+    if (el) { have.delete(k); if (el._sig !== d.sig) { morphHtml(el, logInner(d, f)); el._sig = d.sig; } }
+    else { const t = document.createElement("template"); t.innerHTML = logBlock(d, f); el = t.content.firstElementChild; el._sig = d.sig; }
+    if (el === at) at = at.nextElementSibling;
+    else box.insertBefore(el, at);
+  }
+  for (const el of have.values()) el.remove();
+}
 function logPage(f) {
   if (!LIVE) return `<div class="card"><div class="empty">记录要经看板服务（labmon serve）打开才看得到。</div></div>`;
   const key = new URLSearchParams(f).toString();
@@ -71,14 +113,7 @@ function logPage(f) {
   s += `<div class="card rlog${L.stale ? " stale" : ""}">`;
   if (!L.rows) return s + `<div class="empty">读取中…</div></div>`;
   if (!L.rows.length) s += `<div class="empty" style="padding:14px 0">${key ? "没有符合筛选的记录。" : "还没有记录。"}</div>`;
-  let day = null, grp = [];
-  const flush = () => { if (grp.length) s += `<div class="lgday"><b>${dayName(grp[0].t)}</b><span class="sm mut">${grp.length} 条</span></div>` + recList(grp, {showHost: !f.host, day: true}); };
-  for (const e of L.rows) {
-    const d = new Date(e.t * 1000).toDateString();
-    if (d !== day) { flush(); day = d; grp = []; }
-    grp.push(e);
-  }
-  flush();
+  s += `<div id="lglist" data-own>${MORPH_OK ? "" : logDays(f).map(d => logBlock(d, f)).join("")}</div>`;   // 列表由 render 之后的 logSync 填；DOM 桩里没有真 DOM，直接内联
   if (L.more) s += `<div class="lgmore"><button class="btn" data-lg="more" ${L.busy ? "disabled" : ""}>${L.busy ? "读取中…" : "加载更早"}</button></div>`;
   if (L.err) s += `<div class="rn-err">${esc(L.err)}</div>`;
   return s + `</div>`;

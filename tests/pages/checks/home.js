@@ -242,6 +242,52 @@ module.exports = function register(ctx) {
     has(frag, 'href="#/log"', "链到记录页"); has(run(O, "recSlice({host: 'srv-a'}, 40)"), 'href="#/log?host=srv-a"');
     has(h, "worker 新加的事件", "未知种类照样列出");
   });
+  // #604：翻得深时每轮刷新不重拼整张表。DOM 桩里没有真 DOM：给 #lglist 一个只认按天块的假容器，morphHtml、template 换成计数的，看 logSync 动了哪些块
+  t("overview", "记录页：来了新的一轮只动最前那天，加载更早只接末尾，别的刷新不动列表（#604）", () => {
+    const L = ovCtx(clone(OV), RR, "#/log");
+    const row = (k, msg) => ({t: NOW - 120 - k * 400, kind: "queue", msg: msg || `第 ${k} 条`, host: k % 3 ? "srv-a" : "srv-b"});
+    const rows = Array.from({length: 1000}, (_, k) => row(k)), days = rs => new Set(rs.map(e => new Date(e.t * 1000).toDateString())).size;
+    const W = {morph: [], mk: 0, rm: 0, ins: 0, inner: 0}, reset = () => Object.assign(W, {morph: [], mk: 0, rm: 0, ins: 0, inner: 0});
+    class Blk {
+      constructor(mk) { this.mk = mk; this.parent = null; }
+      getAttribute(k) { return k === "data-mk" ? this.mk : null; }
+      get nextElementSibling() { const p = this.parent; return p ? p.kids[p.kids.indexOf(this) + 1] || null : null; }
+      remove() { W.rm++; this.parent.kids.splice(this.parent.kids.indexOf(this), 1); this.parent = null; }
+    }
+    const parse = h => [...h.matchAll(/<section class="lgblk" data-mk="([^"]*)">/g)].map(m => new Blk(m[1]));
+    const box = {kids: [], get children() { return this.kids; }, get firstElementChild() { return this.kids[0] || null; },
+      set innerHTML(h) { W.inner++; this.kids = parse(h); this.kids.forEach(k => { k.parent = this; }); },
+      insertBefore(n, ref) { W.ins++; if (n.parent) n.parent.kids.splice(n.parent.kids.indexOf(n), 1); n.parent = this; this.kids.splice(ref ? this.kids.indexOf(ref) : this.kids.length, 0, n); return n; }};
+    Object.assign(L, {__box: box, __W: W, __parse: parse});
+    run(L, `MORPH_OK = true; LOG = {key: "", rows: ${JSON.stringify(rows)}, cats: {queue: 1000}, gen: D.generated, more: true};
+      const gid = document.getElementById; document.getElementById = id => id === "lglist" ? __box : gid(id);
+      const ce = document.createElement; document.createElement = tag => tag === "template" ? {set innerHTML(h) { __W.mk++; this.content = {firstElementChild: __parse(h)[0]}; }} : ce(tag);
+      morphHtml = (el, h) => { if (el.mk) __W.morph.push(el.mk); }`);
+    run(L, "render(true)");
+    const n0 = days(rows), first = [...box.kids];
+    ok(W.inner === 1 && box.kids.length === n0 && n0 >= 4, `首屏应一次写进 ${n0} 天：写 ${W.inner} 次、${box.kids.length} 块`);
+    reset(); run(L, "render(false); render('keep'); render(false)");
+    ok(!W.morph.length && !W.mk && !W.ins && !W.rm && !W.inner, "数据没变的刷新不该动列表：" + JSON.stringify(W));
+    reset(); run(L, `LOG.rows = [${JSON.stringify([-3, -2, -1].map(k => row(k / 10, "新来的 " + k)))}, ...LOG.rows].flat(); render(false)`);
+    ok(W.morph.length === 1 && W.morph[0] === first[0].mk && !W.mk && !W.ins && !W.rm && !W.inner, "来了 3 条只该局部更新最前那天：" + JSON.stringify(W));
+    ok(box.kids.every((b, i) => b === first[i]), "别的天应原样留着");
+    const older = Array.from({length: 400}, (_, k) => row(1000 + k)), add = days([...rows, ...older]) - n0;
+    reset(); run(L, `LOG.rows = [...LOG.rows, ...${JSON.stringify(older)}]; render(false)`);
+    ok(W.morph.length <= 1 && W.mk === add && W.ins === add && !W.rm && !W.inner && add >= 1, `加载更早只接末尾 ${add} 天（最后那天可能续上）：` + JSON.stringify(W));
+    ok(first.slice(0, -1).every((b, i) => box.kids[i] === b), "前面的天应原样留着");
+    reset(); run(L, `REXP.add(rowKey(LOG.rows[600])); render("keep")`);
+    ok(W.morph.length === 1 && W.morph[0] === run(L, `"d:" + new Date(LOG.rows[600].t * 1000).toDateString()`), "展开一条只该动它那天：" + JSON.stringify(W));
+    reset(); run(L, `D.hosts[0].label = "改名了"; render(false)`);
+    ok(W.morph.length === box.kids.length, "服务器改名后各天都该更新：" + JSON.stringify(W));
+  });
+  t("overview", "记录页：按天块的 content-visibility 包含不困住处置浮窗，开着浮窗的那天解除（#604 审查）", () => {
+    // content-visibility: auto 带布局与绘制包含：浮窗（.pop，窄屏 position: fixed）会被这天裁掉、定位参照变成这块
+    ok(/\.lgblk\s*\{[^}]*content-visibility:\s*auto/.test(ovHtml), "按天块应有 content-visibility: auto");
+    ok(/\.lgblk:has\(\.pop\)\s*\{\s*content-visibility:\s*visible;?\s*\}/.test(ovHtml), "开着浮窗的那天应解除包含（.lgblk:has(.pop)）");
+    const adm = ovCtx(OV, [{kind: "report", report_id: "R-x", reporter: "amy", host: "srv-a", t: NOW - 5, msg: "R-x · 现象"}], "#/log");
+    run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}; LOG = {key: "", rows: [{kind: "report", report_id: "R-x", reporter: "amy", host: "srv-a", t: ' + (NOW - 5) + ', msg: "R-x · 现象"}], gen: D.generated}; popToggle("rtriage", "R-x", {draft: {status: "accepted"}}); render(false)');
+    ok(/<section class="lgblk"[^>]*>(?:(?!<\/section>)[\s\S])*class="pop[ "]/.test(el(adm, "view").innerHTML), "处置浮窗应在它那天的块里（由上面的样式解除包含）");
+  });
   t("overview", "问题报告可在记录页逐条查看，现象和多行证据转义，分类徽标、处置回执与管理员弹窗隔离正确", () => {
     const evidence = "<img src=x>\n第二行";
     const rows = [

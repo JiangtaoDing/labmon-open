@@ -114,6 +114,7 @@ function render(how) {
   } else if (html !== LAST) {                           // 同一页内容变了：只改变了的节点（#601），滚动位置、焦点、展开的都不动
     morphHtml(view, html); LAST = html;
   }
+  if (r.kind === "log") logSync(r.f);                  // 记录页的列表归它自己按天局部更新（#604）
   drawer(r);
   if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); if (el?.type === "search") el.selectionStart = el.selectionEnd = el.value.length; FFOCUS = null; }
   if (FSCROLL) { const el = document.getElementById(FSCROLL); FSCROLL = null; el?.scrollIntoView({block: "nearest"}); }      // 不用平滑滚动：预览回来再重画会把它打断
