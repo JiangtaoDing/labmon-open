@@ -4248,5 +4248,25 @@ class EphemeralPhaseTest(unittest.TestCase):
         self.assertFalse(full["prep"])
         self.assertFalse(lite["prep"])
 
+    def test_first_seen_prep_backfill_keeps_log_silent_baseline(self):
+        """审查回归：首次采到时已准备 40 分钟、末次日志在第 39 分钟，回填的准备耗时只有日志之后那 1 分钟算进静默扣除；
+        切回 running 后再静默 64 分钟，log_silent 应升到 :1h 档，而不是把整段准备期都从静默里扣掉。"""
+        cur_ver = PJ.get_config("proj-a")["ver"]
+        PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "测试项目 A"\ninterval = 60\nrefresh = 60\n[alerts]\nlog_silent_min = 30\n',
+                      {}, cur_ver, owner="alice")
+        t0 = 1793980000.0
+        mt = t0 + 39 * 60
+
+        def push(t, phase):
+            EP.push({"project": "proj-a", "host_id": "colab-bl", "instance_id": "inst-bl", "phase": phase, "started_at": t0,
+                     "jobs": [{"id": "j_bl", "status": "running", "start_ts": t0, "est_min": 600.0, "log_mtime": mt}]},
+                    who="alice", t=t)
+            return [a["key"] for a in self._collect_snap(t)["alerts"]]
+
+        push(t0 + 40 * 60, "staging")
+        push(t0 + 41 * 60, "running")                       # 切回运行态，没有新日志
+        keys = push(t0 + 41 * 60 + 64 * 60, "running")      # 末次日志之后已静默 66 分钟，其中准备期只占 2 分钟
+        self.assertIn(f"log_silent:j_bl:{int(t0)}:1h", keys, keys)
+
 if __name__ == "__main__":
     unittest.main()

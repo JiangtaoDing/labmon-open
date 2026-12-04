@@ -2108,7 +2108,8 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | No
     """累计运行中任务被挂起或处于临时主机非 running 准备阶段的时长。刚发现挂起时，从日志最后更新算起（挂起后日志不再写，最多多算一个日志间隔）；
     刚发现处于准备阶段且尚未有进度时，从 start_ts 起算的准备时长一并扣除，防止进入 running 后把准备期混入已用时长与速度推演（#576）；
     之后相邻两次采集都看到挂起/准备，就把这段间隔记上。同时记下最近一次看到的 log_mtime 与当时累计挂起秒数（log_t / log_s），
-    供 _job_times 扣除日志最后更新之后的挂起区间（#339）。"""
+    供 _job_times 扣除日志最后更新之后的挂起区间（#339）；记上的一段跨过日志最后更新时，之前那部分同步记进 log_s，
+    静默时长只扣日志之后的部分（如首次采到即在准备阶段、准备期里还写过日志，#576 审查）。"""
     sr = susp.get(key)
     created = not sr or sr.get("start") != j["start_ts"]
     if created:                                              # 新的一次运行（如失败后重跑）：重新计
@@ -2118,15 +2119,22 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | No
         sr["log_t"] = mt
         sr["log_s"] = sr["s"]
     is_paused = bool(j.get("suspended")) if paused is None else bool(paused)
+    def add(t_from: float) -> None:
+        # 记上 t_from → t 这段；其中落在日志最后更新之前的部分同步记进 log_s，静默只扣日志之后的那部分（#576 审查）
+        span = t - t_from
+        if mt and sr.get("log_t") == mt:
+            sr["log_s"] = sr.get("log_s", 0.0) + min(span, max(0.0, mt - t_from))
+        sr["s"] += span
+
     if is_paused:
         if sr["last"] is not None:
-            sr["s"] += t - sr["last"]
+            add(sr["last"])
         elif prep:
             # 仅在本次运行首次采集即处于准备阶段（created=True）才从 start_ts 起扣；带 0/N 这类还没步进的进度也算没开跑（#576 审查）；
             # 运行中途动态切到非 running 阶段时绝不回扣历史已跑时长，仅从本轮起记录准备起点（#576）
             pr0 = j.get("progress")
             if created and j.get("start_ts") and t > j["start_ts"] and not (pr0 and pr0[0] > 0):
-                sr["s"] += t - j["start_ts"]
+                add(j["start_ts"])
         elif mt and j["start_ts"] < mt < t:
             sr["s"] += t - mt
         sr["last"] = t
