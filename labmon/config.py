@@ -601,6 +601,12 @@ def stopped_blocks_relaunch(stopped: str | None, *, member_auto: bool = False) -
     return not member_auto
 
 
+def worker_on(h: dict | None) -> bool:
+    """工作台快照里这台的 worker 进程在不在的唯一判定（#614）：状态新鲜（worker_up），或进程在、只是单轮慢（overview.worker_slow，#599）。
+    连不上、状态过期且进程不在（或没核实）都算不在。看「worker 在不在管事」的都用它（api 的 status 写运行中、collect 判登记车道有没有 worker 在管）。"""
+    return bool(h and (h.get("worker_up") or h.get("worker_slow")))
+
+
 def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_rec=None) -> dict:
     """单台主机此刻自动拉起 worker 的唯一状态判定（overview.relaunch 与 config.member_manage_state 共用，#236）。
     返回 {can_relaunch, blocked, code, why}：

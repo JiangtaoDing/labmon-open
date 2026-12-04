@@ -50,7 +50,7 @@
                                                  // label：同机照配置顺序编号的车道名，配置里写了 label（用途）的接在后面；24 小时内全成功跑完的非 monitor.toml 写明车道不占号（叫“已跑完”，带 done_lane: true，#164）
     "alive": true, "pid": 6341, "missing": false, "stale": false, "started": true,   // started=false：从没启动过，不报 lock_dead
     "paused": null,                              // 队列进程不在且状态目录有 paused 标记时为其内容（原因）；此时 eta_ts 为 null
-    "managed": true, "waiting": null,            // worker 在管这条队列（status.json 新鲜且登记了它）：没有锁也不报 lock_dead；waiting 为 worker 说的等待原因
+    "managed": true, "waiting": null,            // worker 在管这条队列（status.json 新鲜且登记了它；或登记在这台/正搬过来、这台 worker 进程在（新鲜或慢，config.worker_on，#614））：没有锁也不报 lock_dead；waiting 为 worker 说的等待原因
     "held": null,                                // 挡住它的临时指令种类（drain、pause、deadline、guest，worker 给）：没有在跑的任务时按暂停算（paused 写 waiting）
     "held_t": null,                              // 那种指令最晚下的时刻（worker 状态 overrides 的 t，探针取）：drain: 告警的 key 带它（#129）
     "dep": null,                                 // 队首的依赖没满足（worker 给）：wait 在等；failed 等的跑失败了、missing 找不到、cycle 成环，这三种出 dep: 告警；都不报 GPU 空转
@@ -64,7 +64,7 @@
     "logs_dir": "/root/…/results/_logs",         // 日志目录（探针按清单 .env 的 QUEUE_LOGS 解析，任务日志是 <logs_dir>/<任务>.log）；labmon wait --job 写结果位置用，#135 前的快照没有
     "returned": null, "read_via": null,          // 所在主机已归还：归还时间；经哪台共用盘的主机代读（算力池的车道也写代读它的在用主机）
     "pool": false,                               // 交给算力池、还没放到哪台的（host 为 pool，#24）：没有 worker 管，alive 为 false、不报 lock_dead，waiting 写在池里等着
-    "shared": null,                              // 算力池共享清单（#581）：池 id。host 为池伪主机，池内各台逐行认领；managed 是池内有一台 worker 在管，par 是全池合计，waiting / stuck 取池内各台状态的
+    "shared": null,                              // 算力池共享清单（#581）：池 id。host 为池伪主机，池内各台逐行认领；managed 是池内有消费这个池、进程在（新鲜或慢）的 worker（#614），par 是全池合计，waiting / stuck 取池内各台状态的
     "frozen_at": null,                           // 已归还且没有主机代读时：归还前最后一次采到的时刻
     "fs_skew": null,                             // 队列状态所在盘与主机的时钟差（秒，盘快为正）；探针已据此校正各文件时间
     "root": "/root/data1/alice/project-a/a1_r9", "queue": "jobs/r9_a6000w.txt",   // 队列目录与清单（配置写的或登记的；自动发现的取发现到的）：页面按它认 worker 的等待、队列结束事件

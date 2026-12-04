@@ -22,7 +22,7 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
-from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
+from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
 from .worker.pure import is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
@@ -247,7 +247,7 @@ def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: fl
         return f"worker：暂无快照状态（主机 {hid} 等待看板采集）\n"
     if e.get("error"):
         return f"worker：连不上（{e['error']}）\n"
-    return format_status(e.get("status") or {}, up=bool(e.get("worker_up") or e.get("worker_slow")), projects=projects, now=now)   # 慢的（#599）进程在：写运行中，状态时刻看得出旧
+    return format_status(e.get("status") or {}, up=worker_on(e), projects=projects, now=now)   # 慢的（#599）进程在：写运行中，状态时刻看得出旧
 
 
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
