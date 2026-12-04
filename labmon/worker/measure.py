@@ -626,6 +626,14 @@ def thr_step(since, thr, t):
     return None if thr < _C.THR_COOL else since
 
 
+def util_full(was, util):
+    """一张卡吃满没有（Worker.local_cards 每次调，并行清单加行、推演的 card_cap 与同机多开车道都按它，#579）：util 是近 UTIL_WIN_S 的利用率（util10），
+    was 是上一次的结论。不低于 UTIL_FULL 算满，吃满后降到 UTIL_FULL_CLEAR 以下才算不满，中间沿用 was（滞回，同 thr_step）；没有样本（None）不算满。"""
+    if util is None:
+        return False
+    return util >= _C.UTIL_FULL or (was and util >= _C.UTIL_FULL_CLEAR)
+
+
 def cpu_over(u, give, t):
     """运行中任务超核没有：此刻的核数（use 里最近一个 1 分钟窗口 pks，没有或过了两个窗口取每轮的 cores）≥ 给的核数 give × CPU_OVER_RATIO
     且多出至少 CPU_OVER_MIN 核时返回这个核数，否则 None。限流时指出是谁（Worker.throttle）用它。"""
