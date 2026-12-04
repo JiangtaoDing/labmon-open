@@ -457,6 +457,8 @@ document.addEventListener("click", e => {
   const ps = e.target.closest?.("button[data-pop-seg]");
   if (ps && POP?.draft && !ps.disabled) { POP.draft[ps.dataset.popSeg] = ps.dataset.val; return render(false); }
   if (e.target.closest?.("[data-alexp]")) { AL_EXP = !AL_EXP; return render(false); }
+  const tko = e.target.closest?.("[data-tkopen]");
+  if (tko) { const f = ST.get("cardOpen", {}), k = "tk:" + tko.dataset.tkopen; f[k] = !f[k]; ST.set("cardOpen", f); return render(false); }   // 总览任务卡折起的行（#605）
   const plb = e.target.closest?.("[data-pl]");
   if (plb) { if (!plb.disabled) poolAct(plb.dataset.pl, plb.dataset); return; }
   const fm = e.target.closest?.("[data-fman]");

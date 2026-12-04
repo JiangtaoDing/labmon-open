@@ -414,9 +414,22 @@ function tasksCard(hs, jobs, allw, showHost) {
   return `<div class="card"><div class="chd wrap"><b>任务</b><span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
       ${TLH ? `<span id="tlbar" data-own></span>` : ""}</div>
-    ${TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : ""}${jobsTable(jobs, showHost)}
-    ${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost)}` : ""}</div>`;
+    ${TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : ""}${jobsTable(jobs, showHost, hs.length > 1)}
+    ${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost, hs.length > 1)}` : ""}</div>`;
 }
+// 总览任务卡的行数上限（#605）：等待表每台主机先列排位最前的 TK_WAIT 条，在跑表超过 TK_RUN 行时先列前 TK_RUN 行（按主机顺序）；
+// 要人看的行一直列（tkPinW、tkPinJ）。其余折成一行「还有 M 条」，点「展开」才拼（展开记在 cardOpen 的 tk:…，同收起）；只多藏一行时不折。
+// 主机页的任务卡只一台，不折：它就是完整明细
+const TK_WAIT = 3, TK_RUN = 30;
+const tkPinW = x => !!(x.miss || (x.dep && x.dep !== "wait") || x.cpu_wait);          // 缺本地文件补不了、依赖失败、因 CPU 被挡（与 alertsOf 同一组字段）
+const tkPinJ = j => !isOtherJob(j) && (OPEN.has(jobKey(j)) || !!(j.excl && j.use?.with_gpu?.length) || etaOf(j)?.rem < 0);   // 展开着的、独占被打扰、超时
+function tkFold(rows, n, pin, k) {
+  if (rows.length <= n + 1) return {rows, hid: 0, open: false};
+  const show = rows.filter((x, i) => i < n || pin(x)), hid = rows.length - show.length, open = !!ST.get("cardOpen", {})["tk:" + k];
+  return hid < 2 ? {rows, hid: 0, open: false} : {rows: open ? rows : show, hid, open};
+}
+// 折叠行：没展开时「还有 M 条…」+「展开」，展开着时「收起」；窄屏按 m-empty 整行显示
+const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empty tkmore" data-mk="tm:${esc(k)}"><td colspan="${cols}" class="sm mut">${f.open ? "" : `${what}还有 ${f.hid} 条 · `}<button class="lnk" type="button" data-tkopen="${esc(k)}" aria-expanded="${f.open}">${f.open ? "收起" : "展开"}</button>${link}</td></tr>`;
 
 // 任务卡里的占用时间线（common.js 的时间线引擎）：每台主机每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色。已跑的是工作台存的用量记录，往后是 worker 推演（overview.occupancy）。
 // TLH 是 tasksCard 定的这次画哪些主机；render 之后调；TL_POOL 记总览时间线按算力池筛选的当前组（"" 全部、"__other__" 未入池、或 pool_id）
@@ -624,9 +637,10 @@ function etaOf(j) {
   return null;
 }
 
-function jobsTable(rows, showHost) {
+function jobsTable(rows, showHost, fold = false) {
   if (!rows.length) return `<div class="empty">没有任务在跑。</div>`;
-  const n = showHost ? 10 : 9;
+  const n = showHost ? 10 : 9, f = fold ? tkFold(rows, TK_RUN, tkPinJ, "run") : {rows, hid: 0};
+  rows = f.rows;
   return `<div class="scroll"><table class="jobtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>进度</th><th>预计结束</th><th class="r">已运行</th><th>GPU</th>
     <th class="r">显存 GiB</th><th class="r">内存 GiB</th><th class="r">核</th></tr>` + rows.map(j => {
     const h = j.h, idx = Object.fromEntries((h?.status?.info?.gpus || []).map(g => [g.uuid, g.i]));
@@ -651,7 +665,7 @@ function jobsTable(rows, showHost) {
       <td class="r">${g1(u.ram)} <span class="mut">/ ${g1(u.ram_peak)}</span></td><td class="r">${g1(u.cores)}</td></tr>`;
     if (open) tr += `<tr class="detail" data-mk="jd:${esc(key)}"><td colspan="${n}">${jobDetail(j)}</td></tr>`;
     return tr;
-  }).join("") + `</table></div>`;
+  }).join("") + tkMore("run", f, n, "在跑的") + `</table></div>`;
 }
 
 // 任务的 CPU 与读写（运行中的 use、跑完的用量行同一套字段）：峰值是 1 分钟窗口的；读写是 read/write 的量，共享盘与命中页缓存的都算
@@ -689,17 +703,24 @@ function jobDetail(j) {
     + (visibleProject(j.link) ? `<div class="sm" style="margin-top:6px"><a href="#/p/${encodeURIComponent(j.link)}">在项目页看 →</a></div>` : "");
 }
 
-function waitingTable(w, showHost) {
+function waitingTable(w, showHost, fold = false) {
   // 两种：任务在等资源（有任务名），整条队列受阻（被旧 gpu_queue 占着、暂停、目录不在）
-  // 同一台主机按 worker 的排位（admit）排，被临时指令挡住的（没有排位）放后面
+  // 同一台主机按 worker 的排位（admit）排，被临时指令挡住的（没有排位）放后面；fold（总览）时每台只列前 TK_WAIT 条，其余折起（#605）
   const hi = x => D.hosts.findIndex(h => h.id === x.h?.id), jobs = w.filter(x => x.name).sort((a, b) => hi(a) - hi(b) || (a.pos?.n ?? 1e9) - (b.pos?.n ?? 1e9));
   const qs = w.filter(x => !x.name);
   if (!w.length) return `<div class="empty">没有在等的任务。</div>`;
-  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>` + jobs.map(x => `<tr data-mk="w:${esc([x.h?.id, x.root, x.queue, x.name].map(v => v ?? "").join("|"))}">
+  const groups = [];
+  for (const x of jobs) { const g = groups.at(-1); if (g && g.h === x.h) g.rows.push(x); else groups.push({h: x.h, rows: [x]}); }
+  const cols = showHost ? 7 : 6;
+  const row = x => `<tr data-mk="w:${esc([x.h?.id, x.root, x.queue, x.name].map(v => v ?? "").join("|"))}">
     <td class="sm nw" ${tip(rankTip(x, jobs))}>${x.pos ? `第 ${x.pos.n}${x.pos.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}` : `<span class="mut">—</span>`}</td><td>${projCell(x)}</td>
     <td ${x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : ""}>${esc(x.name)}${x.kind === "slot" ? ` <span class="badge b-mute">单元</span>` : ""}${x.excl ? ` <span class="badge b-warn">独占</span>` : ""}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}
     <td class="sm mut">${esc(x.why)}</td><td class="r sm">${x.since ? dur(D.generated - x.since) : "—"}</td>
-    <td class="sm nw" ${x.start ? "" : tip(x.pos || x.dep ? `推演里排不上${stuckWhy(x) ? "：" + stuckWhy(x) : ""}` : "被临时指令挡住的不推演")}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td></tr>`).join("") + `</table></div>`
+    <td class="sm nw" ${x.start ? "" : tip(x.pos || x.dep ? `推演里排不上${stuckWhy(x) ? "：" + stuckWhy(x) : ""}` : "被临时指令挡住的不推演")}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td></tr>`;
+  const grp = g => { const k = "w:" + (g.h?.id ?? ""), f = fold ? tkFold(g.rows, TK_WAIT, tkPinW, k) : {rows: g.rows, hid: 0};
+    return f.rows.map(row).join("") + tkMore(k, f, cols, `${esc(hostShort(g.h))} `, g.h ? ` · <a href="#/host/${encodeURIComponent(g.h.id)}">看主机页</a>` : ""); };
+  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>`
+    + groups.map(grp).join("") + `</table></div>`
     : `<div class="empty">没有任务在等资源。</div>`;
   if (qs.length) s += `<div class="sub">队列受阻</div><div class="scroll"><table class="waittbl wqtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>队列</th>${showHost ? "<th>主机</th>" : ""}<th>原因</th></tr>` + qs.map(x => `<tr><td>${projCell(x)}</td>
     <td class="sm">${esc(x.queue.replace(/^jobs\//, ""))}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}<td class="sm mut">${esc(x.why)}</td></tr>`).join("") + `</table></div>`;

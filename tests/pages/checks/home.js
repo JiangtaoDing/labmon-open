@@ -242,6 +242,41 @@ module.exports = function register(ctx) {
     has(frag, 'href="#/log"', "链到记录页"); has(run(O, "recSlice({host: 'srv-a'}, 40)"), 'href="#/log?host=srv-a"');
     has(h, "worker 新加的事件", "未知种类照样列出");
   });
+  // #605：总览任务卡的行数上限。srv-a 再加 12 条普通等待、40 个在跑；告警行（缺文件、依赖失败、因 CPU 被挡）与展开着的照列
+  t("overview", "总览任务卡：等待表每台先列前 3 条、在跑超 30 行折起，告警行照列，展开不丢行，主机页不折（#605）", () => {
+    const S = clone(OV), a = S.hosts.find(h => h.id === "srv-a"), w0 = a.status.waiting.find(w => w.name), r0 = a.status.running[0];
+    a.status.waiting.push(...Array.from({length: 12}, (_, i) => ({...w0, name: `extra_w${i}`, miss: false, dep: null, cpu_wait: null, pos: {n: 20 + i}})));
+    a.status.running.push(...Array.from({length: 40}, (_, i) => ({...r0, name: `extra_r${i}`, pid: 9000 + i, excl: null, use: {...r0.use, with_gpu: []}})));
+    const named = h => (h.status.waiting || []).filter(w => w.name), pin = w => !!(w.miss || (w.dep && w.dep !== "wait") || w.cpu_wait);
+    const C = ovCtx(S, RR, "#/");
+    run(C, 'OPEN.clear(); CO = {}; const g0 = ST.get, s0 = ST.set; ST.get = (k, d) => k === "cardOpen" ? CO : g0(k, d); ST.set = (k, v) => k === "cardOpen" ? (CO = v) : s0(k, v)');   // ovCtx 把 cardOpen 钉死了：换成可写的
+    const v = () => el(C, "view").innerHTML, rows = (h, id) => (h.match(new RegExp(`data-mk="w:${id}\\|`, "g")) || []).length;
+    let h = page(C, "#/");
+    for (const x of S.hosts) {
+      const all = named(x), want = all.filter((w, i) => i < 3 || pin(w)).length, shown = rows(h, x.id);
+      const fold = all.length - want >= 2;
+      ok(shown === (fold ? want : all.length), `${x.id}：应列 ${fold ? want : all.length} 条，实列 ${shown}`);
+      if (fold) has(h, `${run(C, `hostShort(D.hosts.find(h => h.id === "${x.id}"))`)} 还有 ${all.length - want} 条`, `${x.id} 的折叠行`);
+    }
+    for (const w of named(a).filter(pin)) has(h, w.name, "告警行照列");
+    const jobsN = S.hosts.reduce((n, x) => n + (x.status.running || []).length + (x.status.external || []).length, 0);
+    ok((h.match(/<tr class="link job/g) || []).length <= 30 + 3 && /在跑的还有 \d+ 条/.test(h), `在跑表应折到 30 行左右：${(h.match(/<tr class="link job/g) || []).length} / ${jobsN}`);
+    ok(h.length < 300 * 1024, `总览 HTML 应在 300 KB 内：${Math.round(h.length / 1024)} KB`);
+    clickOn(C, "[data-tkopen]", {tkopen: "w:srv-a"});
+    ok(rows(v(), "srv-a") === named(a).length && /data-tkopen="w:srv-a"[^>]*>收起/.test(v()), `展开后 srv-a 的 ${named(a).length} 条应都在：${rows(v(), "srv-a")}`);
+    clickOn(C, "[data-tkopen]", {tkopen: "run"});
+    const mine = S.hosts.flatMap(x => [...(x.status.running || []), ...(x.status.external || [])]).filter(j => j.project && !j.other).length;
+    ok((v().match(/<tr class="link job/g) || []).length === mine && !/在跑的还有/.test(v()), `展开在跑表后 ${mine} 行应都列出：${(v().match(/<tr class="link job/g) || []).length}`);
+    clickOn(C, "[data-tkopen]", {tkopen: "w:srv-a"});
+    ok(rows(v(), "srv-a") < named(a).length, "再点收起");
+    const hp = page(C, "#/host/srv-a");
+    ok(rows(hp, "srv-a") === named(a).length && !hp.includes("tkmore"), "主机页是完整明细，不折");
+    // 原快照的 srv-a：折起来只能藏 1 条，不折；记着展开也不该出「收起」
+    const C2 = ovCtx(clone(OV), RR, "#/"), a2 = OV.hosts.find(h => h.id === "srv-a");
+    ok(named(a2).length > 4 && named(a2).length - named(a2).filter((w, i) => i < 3 || pin(w)).length < 2, "前提：原快照 srv-a 只多出 1 条");
+    run(C2, 'ST.get = (k, d) => k === "cardOpen" ? {"tk:w:srv-a": true} : d');
+    ok(!page(C2, "#/").includes('data-mk="tm:w:srv-a"'), "只多一条时展开着也不该有折叠行");
+  });
   // #604：翻得深时每轮刷新不重拼整张表。DOM 桩里没有真 DOM：给 #lglist 一个只认按天块的假容器，morphHtml、template 换成计数的，看 logSync 动了哪些块
   t("overview", "记录页：来了新的一轮只动最前那天，加载更早只接末尾，别的刷新不动列表（#604）", () => {
     const L = ovCtx(clone(OV), RR, "#/log");
