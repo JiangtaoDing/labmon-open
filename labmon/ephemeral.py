@@ -47,6 +47,8 @@ RESERVED_HOSTS = frozenset({POOL, "__local__", "all"})
 TTL_DEFAULT = 180
 TTL_MIN = 90
 TTL_MAX = 600
+HANDOVER_DEFAULT_S = 600
+HANDOVER_MAX_S = 3600
 NEXT_HEARTBEAT_S = 30
 PUSH_MAX_BYTES = 128 * 1024
 COLAB_MAX_BYTES = 8 * 1024
@@ -310,16 +312,36 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
         else:
             raise EphemeralError(400, f"任务 {jid} 的 gpus 须为非负整数列表")
         prev = prev_jobs.get(jid) or {}
-        # 同一 instance_id 的同一任务：锚定已落盘的 start_ts（防重试或时钟抖动平移）；
-        # 若已落盘为相同终态，同时锚定 end_ts 保证终态重试完全幂等。
-        if prev.get("start_ts") is not None:
+        raw_start_ts = _cal_ts(j.get("start_ts"), offset, t)
+        if raw_start_ts is None and j.get("elapsed_s") is not None:
+            el = _num(j.get("elapsed_s"), "elapsed_s", lo=0.0)
+            raw_start_ts = t - el
+        # 同一 instance_id 的同一任务：仅在延续同一次运行（原非终态、超时误结转后重连、或同终态幂等重试）
+        # 时锚定已落盘的 start_ts 与峰值；若原已正常终态而本次重新进入 running/queued，或同终态携带明显晚于上次 end_ts（加 10s 网络/时钟抖动容差）的 start_ts（未及报 running 的极短重跑），视为新一轮运行。
+        prev_end = prev.get("end_ts")
+        base_ts = prev_end if prev_end is not None else prev.get("start_ts")
+        rerun_bound = (float(base_ts) + 10.0) if base_ts is not None else None
+        same_terminal_retry = bool(
+            prev.get("status") == st
+            and (
+                st not in ("done", "failed")
+                or raw_start_ts is None
+                or rerun_bound is None
+                or raw_start_ts <= rerun_bound
+            )
+        )
+        same_run = bool(
+            prev and (
+                prev.get("status") not in ("done", "failed")
+                or prev.get("timeout_settled")
+                or same_terminal_retry
+            )
+        )
+        if same_run and prev.get("start_ts") is not None:
             start_ts = float(prev["start_ts"])
         else:
-            start_ts = _cal_ts(j.get("start_ts"), offset, t)
-            if start_ts is None and j.get("elapsed_s") is not None:
-                el = _num(j.get("elapsed_s"), "elapsed_s", lo=0.0)
-                start_ts = t - el
-        if st in ("done", "failed") and prev.get("status") == st and prev.get("end_ts") is not None and not prev.get("timeout_settled"):
+            start_ts = raw_start_ts
+        if same_run and st in ("done", "failed") and prev.get("status") == st and prev.get("end_ts") is not None and not prev.get("timeout_settled"):
             end_ts = float(prev["end_ts"])
         else:
             end_ts = _cal_ts(j.get("end_ts"), offset, t)
@@ -329,7 +351,7 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
             end_ts = None
         elif st in ("done", "failed"):
             if end_ts is None:
-                end_ts = prev.get("end_ts") or t
+                end_ts = (prev.get("end_ts") if same_run else None) or t
             if start_ts is None:
                 start_ts = end_ts
             if start_ts > end_ts:
@@ -349,18 +371,26 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
                 raise EphemeralError(400, f"任务 {jid} 的 progress 须为 [已完成步数, 总步数]")
         last_line = _clean_text(j.get("last_line"), "last_line", LAST_LINE_MAX, truncate=True)
         log_mtime = _cal_ts(j.get("log_mtime"), offset, t)
+        if same_run and st in ("done", "failed"):
+            # 只给终态归档回填末行与进度；运行中缺省按客户端本轮为准（切回 running 时客户端会显式清掉准备期进度，#576/#578 审查）
+            if progress is None and prev.get("progress") is not None:
+                progress = list(prev["progress"])
+            if last_line is None and prev.get("last_line") is not None:
+                last_line = prev["last_line"]
+                if log_mtime is None and prev.get("log_mtime") is not None:
+                    log_mtime = float(prev["log_mtime"])
         artifact_dir = _clean_text(j.get("artifact_dir"), "artifact_dir", ARTIFACT_DIR_MAX)
         if artifact_dir is None:
             artifact_dir = prev.get("artifact_dir")
         util_mean = _num(j.get("util_mean"), "util_mean", lo=0.0, hi=100.0)
-        if util_mean is None and st in ("done", "failed") and prev.get("util_mean") is not None:
+        if same_run and util_mean is None and st in ("done", "failed") and prev.get("util_mean") is not None:
             util_mean = float(prev["util_mean"])
         vram_peak = _num(j.get("vram_peak"), "vram_peak", lo=0.0)
-        prev_vp = prev.get("vram_peak")
+        prev_vp = prev.get("vram_peak") if same_run else None
         if prev_vp is not None:
             vram_peak = max(float(prev_vp), vram_peak) if vram_peak is not None else float(prev_vp)
         ram_peak = _num(j.get("ram_peak"), "ram_peak", lo=0.0)
-        prev_rp = prev.get("ram_peak")
+        prev_rp = prev.get("ram_peak") if same_run else None
         if prev_rp is not None:
             ram_peak = max(float(prev_rp), ram_peak) if ram_peak is not None else float(prev_rp)
         out.append({
@@ -537,23 +567,108 @@ def _unlink_ephemeral_state(hid: str) -> None:
             pass
 
 
+def task_progress(jobs: list[dict] | None, *, task_total: int | None = None) -> dict | None:
+    """汇总同一临时主机顺序多任务进度（唯一实现，#578）：普通单任务返回 None，多任务返回 {done, failed, running, queued, total, current}。"""
+    rows = [j for j in (jobs or []) if isinstance(j, dict) and j.get("id")]
+    tt = task_total if (isinstance(task_total, int) and not isinstance(task_total, bool) and task_total > 0) else None
+    total = max(tt, len(rows)) if tt is not None else len(rows)
+    if total <= 1:
+        return None
+    done_n = sum(1 for j in rows if j.get("status") == "done")
+    fail_n = sum(1 for j in rows if j.get("status") == "failed")
+    running_ids = [str(j["id"]) for j in rows if j.get("status") == "running"]
+    queued_n = sum(1 for j in rows if j.get("status") == "queued")
+    return {
+        "done": done_n,
+        "failed": fail_n,
+        "running": len(running_ids),
+        "queued": queued_n,
+        "total": total,
+        "current": running_ids[0] if running_ids else None,
+    }
+
+
+def _merge_jobs(old_jobs: list[dict], incoming_jobs: list[dict], t: float, *, closing: bool = False) -> tuple[list[dict], list[dict]]:
+    """同 host_id + 同 instance_id 开启 merge_jobs=True 时保留历史终态/排队任务并与新上报按 id 合并（上限 JOBS_MAX）。"""
+    inc_by_id = {j["id"]: j for j in incoming_jobs}
+    out: list[dict] = []
+    seen: set[str] = set()
+    superseded: list[dict] = []
+    for oj in old_jobs:
+        jid = oj.get("id")
+        if not jid or jid in seen:
+            continue
+        seen.add(jid)
+        if jid in inc_by_id:
+            out.append(inc_by_id[jid])
+        elif oj.get("status") == "running":
+            if closing:
+                out.append(dict(oj))
+            else:
+                fj = dict(oj, status="failed", end_ts=round(t, 3), rc=-1, fail_reason="同实例已切换后续任务")
+                out.append(fj)
+                superseded.append(fj)
+        else:
+            out.append(dict(oj))
+    for j in incoming_jobs:
+        if j["id"] not in seen:
+            seen.add(j["id"])
+            out.append(j)
+    if len(out) > JOBS_MAX:
+        # 优先保留 running/queued 与最新的终态任务，按出现顺序裁剪最早的终态项
+        drop_need = len(out) - JOBS_MAX
+        trimmed: list[dict] = []
+        for item in out:
+            if drop_need > 0 and item.get("status") in ("done", "failed"):
+                drop_need -= 1
+                continue
+            trimmed.append(item)
+        out = trimmed[-JOBS_MAX:]
+    return out, superseded
+
+
+def _online_deadline(rec: dict, started: float) -> float:
+    """计算在线临时主机的有效心跳超时截止时刻（唯一实现，#578）：
+    普通运行中严格按 max(last_seen, started) + ttl_s；无 running 且处于交棒待命期时延至 handover_until（上限 HANDOVER_MAX_S）。"""
+    last_seen = float(rec.get("last_seen") or 0)
+    ttl_s = float(rec.get("ttl_s") or TTL_DEFAULT)
+    ref = max(last_seen, started) if started else last_seen
+    base = ref + ttl_s
+    hu = rec.get("handover_until")
+    if hu is None or isinstance(hu, bool) or rec.get("grace_until") is not None:
+        return base
+    if any(j.get("status") == "running" for j in rec.get("jobs") or []):
+        return base
+    try:
+        hu_f = float(hu)
+    except (TypeError, ValueError):
+        return base
+    if not math.isfinite(hu_f):
+        return base
+    return max(base, min(hu_f, ref + HANDOVER_MAX_S))
+
+
+def _drop_queued_jobs(jobs: list[dict]) -> list[dict]:
+    """实例退出（closing）或超时转 down 时统一移除未启动的 queued 占位任务，避免项目快照与 waits.job_state 残留幽灵排队（保留 task_total 展示 k/N）。"""
+    return [j for j in jobs if j.get("status") != "queued"]
+
+
 def _expire_unlocked(t: float) -> list[dict]:
-    """在持有锁的情况下推进状态机：TTL 超时结转、满 7 天自动清理（保留 SQLite usage 表中的用量历史）。"""
-    started = DP.RUNNING.get("started") or 0
+    """在持有锁的情况下推进状态机：TTL/交棒超时结转、满 7 天自动清理（保留 SQLite usage 表中的用量历史）。"""
+    started = float(DP.RUNNING.get("started") or 0)
     kept: list[dict] = []
     for rec in _load_all_unlocked():
         hid = rec["host_id"]
         if rec.get("state") == "online":
-            last_seen = float(rec.get("last_seen") or 0)
-            ttl_s = float(rec.get("ttl_s") or TTL_DEFAULT)
-            ref = max(last_seen, float(started)) if started else last_seen
-            if t - ref > ttl_s:
+            if t > _online_deadline(rec, started):
+                was_handover = rec.get("handover_until") is not None
                 rec = dict(rec)
                 rec["state"] = "down"
                 rec["released"] = False
                 rec["release_reason"] = None
                 rec["grace_until"] = None
                 rec["phase"] = None
+                rec["handover_until"] = None
                 rec["down_at"] = round(t, 3)
                 running = [j for j in rec.get("jobs") or [] if j.get("status") == "running"]
                 if running:
@@ -567,7 +682,7 @@ def _expire_unlocked(t: float) -> list[dict]:
                                       fail_reason="临时主机心跳超时（可能已失联或被回收）")
                             new_jobs.append(fj)
                             lost.append({"id": fj["id"], "artifact_dir": fj.get("artifact_dir")})
-                        else:
+                        elif j.get("status") != "queued":
                             new_jobs.append(j)
                     rec["jobs"] = new_jobs
                     rec["lost_jobs"] = lost
@@ -577,7 +692,14 @@ def _expire_unlocked(t: float) -> list[dict]:
                         "kind": "host_down", "host": hid, "project": rec["project"],
                         "msg": f"临时主机 {rec.get('label') or hid} 心跳超时离线，中断任务：{names}",
                     }], t)
+                elif was_handover:
+                    rec["jobs"] = _drop_queued_jobs(rec.get("jobs") or [])
+                    rec["released"] = True
+                    rec["release_reason"] = "交棒等待超时：未收到后续任务或 release，实例可能仍在计费，请确认已 colab stop"
+                    rec["down_reason"] = None
+                    rec["lost_jobs"] = []
                 else:
+                    rec["jobs"] = _drop_queued_jobs(rec.get("jobs") or [])
                     rec["down_reason"] = None
                     rec["lost_jobs"] = []
                 save_json(_file(hid), rec)
@@ -665,6 +787,9 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     closing = body.get("closing", False)
     if not isinstance(closing, bool):
         raise EphemeralError(400, "closing 须为布尔值")
+    merge_jobs = body.get("merge_jobs", False)
+    if not isinstance(merge_jobs, bool):
+        raise EphemeralError(400, "merge_jobs 须为布尔值")
     released_raw = body.get("released")
     if released_raw is not None and not isinstance(released_raw, bool):
         raise EphemeralError(400, "released 须为布尔值")
@@ -683,6 +808,11 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     raw_started_at = _cal_ts(body.get("started_at"), offset, t)
     raw_grace_until = _num(body.get("grace_until"), "grace_until", lo=0.0)
     raw_phase = normalize_phase(body.get("phase"))
+    raw_handover_until = _num(body.get("handover_until"), "handover_until", lo=0.0)
+    raw_task_total = body.get("task_total")
+    if raw_task_total is not None:
+        if isinstance(raw_task_total, bool) or not isinstance(raw_task_total, int) or raw_task_total < 1 or raw_task_total > JOBS_MAX:
+            raise EphemeralError(400, f"task_total 须为 1–{JOBS_MAX} 的正整数")
     raw_accel = _clean_text(body.get("accel"), "accel", ACCEL_MAX, truncate=True)
     raw_cu_rate = _num(body.get("cu_rate"), "cu_rate", lo=0.0, hi=10_000.0)
 
@@ -731,38 +861,61 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         eff_offset = float(old["client_offset"]) if (same_inst and old.get("closing") and closing and old.get("client_offset") is not None) else offset
         prev_jobs = {j["id"]: j for j in (old.get("jobs") or [])} if same_inst else {}
         jobs = _norm_jobs(body.get("jobs"), prev_jobs, eff_offset, t)
+        incoming_ids = {j["id"] for j in jobs}
+        superseded_running: list[dict] = []
+        if same_inst and merge_jobs and old.get("jobs"):
+            jobs, superseded_running = _merge_jobs(old.get("jobs") or [], jobs, t, closing=closing)
 
-        # 失败热停保修截止时刻（#570）：仅在在线（closing=False）且任务已 failed、无 running 任务时生效；终态或重跑自动清空
+        # 预计算本轮多任务总数、保修截止、交棒截止与阶段，供节流放行与 wake 统一判定（#570、#576、#578）
+        eff_task_total = raw_task_total if raw_task_total is not None else (old.get("task_total") if same_inst else None)
+        has_running = any(j["status"] == "running" for j in jobs)
         grace_until: float | None = None
-        if (not closing and raw_grace_until is not None
-                and any(j["status"] == "failed" for j in jobs)
-                and not any(j["status"] == "running" for j in jobs)):
+        if not closing and raw_grace_until is not None and any(j["status"] == "failed" for j in jobs) and not has_running:
             grace_until = round(min(raw_grace_until + eff_offset, t + MAX_RUN_S), 3)
+        handover_until: float | None = None
+        if not closing and raw_handover_until is not None and not has_running and grace_until is None:
+            cal_hu = raw_handover_until + eff_offset
+            if cal_hu > t:
+                handover_until = round(min(cal_hu, t + HANDOVER_MAX_S), 3)
         eff_phase = effective_phase(raw_phase, online=(not closing), grace_until=grace_until)
         old_phase = effective_phase(
             old.get("phase"),
             online=(old.get("state") == "online"),
             grace_until=old.get("grace_until") if old.get("state") == "online" else None,
         ) if same_inst else None
-        phase_changed = bool(same_inst and eff_phase != old_phase)
 
-        # 检查任务状态是否发生终态跃迁（终态跃迁、阶段切换与 closing 放行节流，避免短任务结束或切阶段被 429 挡掉）
+        # 检查任务状态是否发生关键跃迁（终态跃迁、running 切换、阶段切换、保修/交棒进入或退出、批次总数变更与 closing 均放行 5s 节流）
         terminal_changed = any(
             j["status"] in ("done", "failed") and (prev_jobs.get(j["id"]) or {}).get("status") != j["status"]
             for j in jobs
         )
-        if same_inst and old.get("state") == "online" and not closing and not terminal_changed and not phase_changed:
+        running_changed = {j["id"] for j in jobs if j["status"] == "running"} != {
+            jid for jid, pj in prev_jobs.items() if pj.get("status") == "running"
+        }
+        prev_grace_on = (old.get("grace_until") is not None) if same_inst else False
+        prev_ho_on = (old.get("handover_until") is not None) if same_inst else False
+        state_changed = (
+            terminal_changed
+            or running_changed
+            or ((grace_until is not None) != prev_grace_on)
+            or ((handover_until is not None) != prev_ho_on)
+            or (eff_task_total != (old.get("task_total") if same_inst else None))
+            or bool(same_inst and eff_phase != old_phase)
+        )
+        if same_inst and old.get("state") == "online" and not closing and not state_changed:
             if t - float(old.get("last_push_t") or 0) < MIN_PUSH_GAP_S:
                 raise EphemeralError(429, f"上报过于频繁：单台临时主机最短间隔 {int(MIN_PUSH_GAP_S)} 秒")
 
         # 同名 host_id 换新 instance_id：先结转旧实例残留 running 任务为 failed
-        wake = old is None or not same_inst or closing or terminal_changed or phase_changed
+        wake = old is None or not same_inst or closing or state_changed
         if old and not same_inst:
             old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
             if old_running:
                 finalized = [dict(j, status="failed", end_ts=round(t, 3), rc=-1,
                                   fail_reason="同名临时主机已被新实例接替") for j in old_running]
                 _record_usage(old, finalized, t, replace=True)
+        if superseded_running and old is not None:
+            _record_usage(old, superseded_running, t, replace=True)
 
         # 超时转 down 后重连或新实例复用同名 host_id 上线：允许在未 closing 时恢复 online；
         # 同 instance_id 重连时撤销此前超时误结转的 usage 记录；若超时后曾被清理（old is None），
@@ -772,6 +925,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         root = _root_for(hid)
         if same_inst:
             for j in jobs:
+                if j["id"] not in incoming_ids:
+                    continue
                 pj = prev_jobs.get(j["id"]) or {}
                 if pj.get("timeout_settled") and pj.get("start_ts") is not None:
                     settled_to_drop.add((round(float(pj["start_ts"])), j["id"], root, EPHEMERAL_QUEUE))
@@ -821,12 +976,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
                 if released:
                     prev_reason = old.get("release_reason") if (same_inst and old.get("closing")) else None
                     release_reason = release_reason_raw or prev_reason or "已正常释放"
-        else:
-            # 普通运行中任务若与上次不同（新开任务），也立即触发一次刷新
-            if not same_inst or {j["id"] for j in jobs if j["status"] == "running"} != {
-                jid for jid, pj in prev_jobs.items() if pj.get("status") == "running"
-            }:
-                wake = True
+            jobs = _drop_queued_jobs(jobs)
 
         first_seen = old.get("first_seen", round(t, 3)) if same_inst else round(t, 3)
         if same_inst and old.get("started_at") is not None:
@@ -841,8 +991,6 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         want_stop = bool(old.get("want_stop")) if (same_inst and not closing) else False
         stop_by = old.get("stop_by") if want_stop else None
         stop_at = old.get("stop_at") if want_stop else None
-        if grace_until != (old.get("grace_until") if same_inst else None):
-            wake = True
 
         rec = {
             "host_id": hid,
@@ -856,6 +1004,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             "released": released,
             "release_reason": release_reason,
             "grace_until": grace_until,
+            "handover_until": handover_until,
+            "task_total": eff_task_total,
             "want_stop": want_stop,
             "stop_by": stop_by,
             "stop_at": stop_at,
@@ -880,7 +1030,9 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         save_json(_file(hid), rec)
         if closing and down_at is not None:
             _record_colab_ended_unlocked(rec, float(down_at))
-        _record_usage(rec, jobs, t, replace=bool(settled_to_drop))
+        # merge_jobs 保留的历史终态（本轮没上报、状态也没变）已在 usage 表里：不再每轮整批交给 _keep_usage 开写事务（#578 适配 #625）
+        _record_usage(rec, [j for j in jobs if j["id"] in incoming_ids or (prev_jobs.get(j["id"]) or {}).get("status") != j["status"]],
+                      t, replace=bool(settled_to_drop))
 
         dups = _dup_running_unlocked([r for r in recs if r["host_id"].lower() != hid.lower()], pid, iid, jobs) if state == "online" else []
         warnings = [f"duplicate_job:{jid}" for jid in dups]
@@ -965,6 +1117,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
         root = _root_for(hid)
         eff_phase = effective_phase(rec.get("phase"), online=online, grace_until=rec.get("grace_until") if online else None)
         running_rows = []
+        waiting_rows = []
         plan_jobs = []
         done_rows = []
         for j in rec.get("jobs") or []:
@@ -1012,11 +1165,18 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                     "artifact_dir": j.get("artifact_dir"),
                     "with_host": [], "with_gpu": [],
                 })
+            elif online and j["status"] == "queued":
+                waiting_rows.append({
+                    "kind": "ephemeral", "root": root, "queue": EPHEMERAL_QUEUE, "project": pid,
+                    "name": j["id"], "why": "等待前序任务完成（同实例顺序复用）",
+                    "est_min": j.get("est_min"), "link": pid if pid in proj_ids else None,
+                    "artifact_dir": j.get("artifact_dir"),
+                })
         st = {
             "t": rec["last_seen"], "pid": 0, "host": hid, "ephemeral": True,
-            "info": info, "gpu_procs": [], "overrides": [], "waiting": [], "external": [],
+            "info": info, "gpu_procs": [], "overrides": [], "waiting": waiting_rows, "external": [],
             "running": running_rows,
-            "queues": [{"root": root, "jobs": EPHEMERAL_QUEUE, "project": pid, "empty": not running_rows, "ephemeral": True}],
+            "queues": [{"root": root, "jobs": EPHEMERAL_QUEUE, "project": pid, "empty": (not running_rows and not waiting_rows), "ephemeral": True}],
             "plan": {"t": rec["last_seen"], "lanes": [{"root": root, "queue": EPHEMERAL_QUEUE, "project": pid, "kind": "ephemeral",
                                                        "stuck": None, "stuck_dep": None, "jobs": plan_jobs,
                                                        # 非 running 阶段（#576）：t1 只给占用条画，完成汇总（预计全部跑完）按未知算
@@ -1029,6 +1189,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
         }
         released = (not online) and bool(rec.get("released"))
         release_reason = rec.get("release_reason") if released else None
+        tp = task_progress(rec.get("jobs"), task_total=rec.get("task_total"))
         entry = {
             "id": hid, "label": rec.get("label") or hid, "ephemeral": True,
             "project": pid, "instance_id": rec["instance_id"],
@@ -1037,6 +1198,9 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "released": released, "release_reason": release_reason,
             "grace_until": rec.get("grace_until") if online else None,
             "phase": eff_phase,
+            "handover_until": rec.get("handover_until") if online else None,
+            "task_total": rec.get("task_total"),
+            "task_progress": tp,
             "want_stop": bool(rec.get("want_stop")) if online else False,
             "stop_by": rec.get("stop_by") if (online and rec.get("want_stop")) else None,
             "stop_at": rec.get("stop_at") if (online and rec.get("want_stop")) else None,
@@ -1107,6 +1271,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
     }
     started_at = rec.get("started_at") or rec.get("first_seen")
     eff_phase = effective_phase(rec.get("phase"), online=online, grace_until=rec.get("grace_until") if online else None)
+    tp = task_progress(rec.get("jobs"), task_total=rec.get("task_total"))
     probe = {
         "t": rec["last_seen"],
         "ephemeral": True,
@@ -1115,6 +1280,9 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
         "release_reason": release_reason,
         "grace_until": rec.get("grace_until") if online else None,
         "phase": eff_phase,
+        "handover_until": rec.get("handover_until") if online else None,
+        "task_total": rec.get("task_total"),
+        "task_progress": tp,
         "instance_id": rec["instance_id"],
         "started_at": started_at,
         "ttl_end": ttl_end(started_at) if online else None,
@@ -1139,7 +1307,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
                 "phase": eff_phase,
                 "instance_id": rec["instance_id"],
                 "activity": rec["last_seen"],
-                "jobs": rec.get("jobs") or [],
+                "jobs": (rec.get("jobs") or []) if online else _drop_queued_jobs(rec.get("jobs") or []),
             }
         },
     }

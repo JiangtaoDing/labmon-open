@@ -237,7 +237,7 @@ function standaloneBadge(h, {tr = false} = {}) {
 const wkDownWord = h => h?.worker_slow ? "worker 慢" : "worker 不在";
 function workerBadge(h) {
   if (h.ephemeral) {
-    const st = ephemeralState(h);
+    const st = ephemeralState(h, D?.generated);
     return `<span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>`;
   }
   const st = h.status, opL = hostOpLabel(h);

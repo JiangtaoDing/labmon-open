@@ -255,8 +255,13 @@ function home() {
       : tip([h.lease_end ? `租期到期：${ts(h.lease_end)}` : "", info?.started ? `${info.os === "darwin" ? "主机" : "容器"} ${ts(info.started)} 启动，已运行 ${dur(now - info.started)}` : ""].filter(Boolean).join("\n"));
     const wrkOk = h.worker_up && !h.error && !h.lan_off && !h.ephemeral;
     const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
-    const jobSum = runN || waitN
+    const ephTp = h.ephemeral ? ephemeralTasksInfo(h) : null;
+    const ephHo = h.ephemeral ? ephemeralHandover(h, now) : null;
+    const jobSum = ephTp
+      ? `<span class="hc-jobs" ${tip(ephTp.tip)}><b>${esc(ephTp.short)}</b>${runN ? `<span class="mut">·</span><b class="hc-run">${runN}运</b>` : ephHo ? `<span class="mut">·</span><span class="mut">待交棒</span>` : ""}${waitN ? `<span class="mut">·</span><span class="hc-wait">${waitN}等</span>` : ""}</span>`
+      : runN || waitN
       ? `<span class="hc-jobs">${runN ? `<b class="hc-run">${runN}运</b>` : ""}${runN && waitN ? `<span class="mut">·</span>` : ""}${waitN ? `<span class="hc-wait">${waitN}等</span>` : ""}</span>`
+      : ephHo ? `<span class="hc-jobs mut" ${tip(ephHo.text)}>待交棒</span>`
       : info ? `<span class="hc-jobs mut">空闲</span>` : "";
     const leaseBody = h.ephemeral
       ? `${ephUp.html}${ephRate ? `·${ephRate}` : ""}${!h.worker_up ? ` ${ephCleanPop(h, "home", "清理")}` : ""}`

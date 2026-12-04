@@ -600,9 +600,14 @@ function hostStrip(h) {
       }).join(" · ");
       es += it("db", stoHtml, stos.map(x => `${x.label}（${x.path}）：剩 ${g1(x.avail_gb)} / ${g1(x.total_gb)} GiB`).join("\n"));
     }
-    const st = ephemeralState(h, now);
+    const st = ephemeralState(h, now), tp = ephemeralTasksInfo(h);
+    if (tp) {
+      es += it("flag", `<b>${esc(tp.text)}</b>`, tp.tip);
+    }
     if (st.kind === "grace") {
       es += it("hourglass", `<span style="color:var(--warn);font-weight:600">${esc(st.grace.text)}</span>`, st.tip);
+    } else if (st.kind === "handover") {
+      es += it("hourglass", `<span style="color:var(--accent);font-weight:600">${esc(st.handover.text)}</span>`, st.tip);
     } else if (st.kind === "phase") {
       es += it("hourglass", `<span style="color:var(--warn);font-weight:600">当前阶段：${esc(st.label)}（暂停 noprogress 与 ETA 推演）</span>`, st.tip);
     } else if (st.kind === "released") {

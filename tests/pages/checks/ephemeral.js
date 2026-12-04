@@ -707,4 +707,68 @@ module.exports = function register(ctx) {
     has(kHtml, "临时主机准备中，暂不推演", "项目页“全部完成”指标在准备期应写暂不推演");
     ok(!kHtml.includes("没有未完成的任务"), "准备期不应写“没有未完成的任务”");
   });
+
+  t("overview", "#578 推模式临时主机同 host_id 多任务连续进度与交棒待命渲染（工作台 + 主机页 + 项目页）", () => {
+    const snap578 = JSON.parse(JSON.stringify(OVEPH));
+    const now = snap578.generated;
+    const hRun = snap578.hosts.find(h => h.id === "colab-t4-01");
+    const hHo = snap578.hosts.find(h => h.id === "colab-t4-02");
+    hHo.handover_until = now + 540;
+    hHo.task_total = 3;
+    hHo.task_progress = {done: 2, failed: 0, running: 0, queued: 1, total: 3, current: null};
+    const C = ovCtx(snap578, RR);
+
+    // 1) common.js 唯一实现 ephemeralHandover / ephemeralTasksInfo / ephemeralState 口径
+    const tpRun = run(C, 'ephemeralTasksInfo(D.hosts.find(h => h.id === "colab-t4-01"))');
+    ok(tpRun && tpRun.short === "1/3 完" && tpRun.text.includes("当前 colab_s1"), "运行中多任务进度格式化正确");
+    const stHo = run(C, `ephemeralState(D.hosts.find(h => h.id === "colab-t4-02"), ${now})`);
+    ok(stHo.kind === "handover" && stHo.badgeCls === "b-info", "交棒待命应判定为 handover 蓝色态");
+    ok(stHo.handover && stHo.handover.text.includes("交棒待命中") && stHo.handover.text.includes("9 分钟"), "交棒文案应展示剩余时长");
+    ok(run(C, 'hostDot(D.hosts.find(h => h.id === "colab-t4-02"))') === "var(--ok)", "交棒待命期 hostDot 保持绿点不误告警");
+    ok(run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-t4-02"))').length === 0, "交棒待命期不应产生任何掉线或异常告警");
+    // 失败保修优先级高于交棒待命
+    ok(run(C, `ephemeralHandover({ephemeral: true, worker_up: true, grace_until: ${now + 300}, handover_until: ${now + 600}}, ${now})`) === null, "失败保修态优先级应高于交棒态");
+    ok(run(C, `ephemeralHandover(D.hosts.find(h => h.id === "colab-l4-down"), ${now})`) === null, "离线临时主机不进入交棒态");
+
+    // 2) 总览主机卡片连续展示多任务 k/N 进度与待交棒状态
+    const homeHtml = page(C, "#/");
+    clean(homeHtml, "#578 home");
+    has(homeHtml, "1/3 完", "运行中多任务临时主机卡片应展示 1/3 完");
+    has(homeHtml, "2/3 完", "交棒中多任务临时主机卡片应展示 2/3 完");
+    has(homeHtml, "待交棒 9 分钟", "交棒中临时主机卡片应展示待交棒倒计时徽标");
+
+    // 3) 主机详情页顶部条展示多任务进度与交棒状态，并保留停止实例按钮
+    const hostRunHtml = page(C, "#/host/colab-t4-01");
+    clean(hostRunHtml, "#578 host run");
+    has(hostRunHtml, "多任务 1/3 完成 · 当前 colab_s1", "运行中临时主机详情页应展示多任务连续进度与当前任务");
+
+    const hostHoHtml = page(C, "#/host/colab-t4-02");
+    clean(hostHoHtml, "#578 host handover");
+    has(hostHoHtml, "多任务 2/3 完成", "交棒中临时主机详情页应展示已完成任务数");
+    has(hostHoHtml, "交棒待命中（剩余 9 分钟，等待下一条任务接入）", "交棒中临时主机详情页应温和展示交棒提示");
+    has(hostHoHtml, "停止实例", "交棒期主机详情页仍应保留停止实例按钮以随时止损");
+
+    // 4) 项目页顶栏与资源卡联动展示多任务进度与待交棒
+    const pj578 = JSON.parse(JSON.stringify(PJEPH));
+    const pjHo = pj578.hosts.find(h => h.id === "colab-t4-02");
+    pjHo.handover_until = pj578.generated + 480;
+    pjHo.task_total = 3;
+    pjHo.task_progress = {done: 2, failed: 0, running: 0, queued: 1, total: 3, current: null};
+    const P = pjCtx(pj578, EVN);
+    const pjBody = app(P);
+    clean(pjBody, "#578 project");
+    has(pjBody, "1/3 完", "项目页顶栏应展示多任务进度");
+    has(pjBody, "待交棒 8 分钟", "项目页顶栏应展示待交棒倒计时徽标");
+    const rc578 = run(P, 'SS.set("resOpen", true); resourcesCard()');
+    clean(rc578, "#578 project res");
+    has(rc578, "2/3 完", "项目页资源卡应展示多任务进度");
+    has(rc578, "待交棒 8 分钟", "项目页资源卡应展示待交棒徽标");
+
+    // 5) 恶意字符串在 current 任务名里必须完整转义
+    const bad578 = JSON.parse(JSON.stringify(snap578));
+    bad578.hosts.find(h => h.id === "colab-t4-01").task_progress.current = "job" + BAD;
+    const BC = ovCtx(bad578, RR);
+    clean(page(BC, "#/"), "#578 evil home");
+    clean(page(BC, "#/host/colab-t4-01"), "#578 evil host");
+  });
 };

@@ -130,6 +130,7 @@ svg rect.j { cursor: pointer; }
 .tlkey-b { display: none; }
 .badge { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 11.5px; font-weight: 500; line-height: 18px; white-space: nowrap; }
 .b-ok { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.b-info { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
 .b-warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
 .b-bad { background: color-mix(in srgb, var(--bad) 16%, transparent); color: var(--bad); }
 .b-mute { background: color-mix(in srgb, var(--muted) 16%, transparent); color: var(--muted); }
@@ -439,12 +440,12 @@ function topline() {
     const shortName = hostShort(h, {top: true}), fullLine = h.label && h.label !== shortName ? h.label + "\n" : "";
     if (h.returned) return `<span class="nw mut" ${tip(`${fullLine}已归还（${ts(h.returned)}），不再连接；还有任务没跑完`)}><span class="cdot" style="background:var(--faint)"></span> ${esc(shortName)} · 已归还</span>`;
     if (h.ephemeral) {
-      const cv = h.ok ? cpuView(h) : null, up = ephemeralUptime(h, NOW), st = ephemeralState(h, NOW), rt = ephemeralRateHtml(h, "mut sm");
-      const warnSt = st.kind === "grace" || st.kind === "phase";
+      const cv = h.ok ? cpuView(h) : null, up = ephemeralUptime(h, NOW), st = ephemeralState(h, NOW), rt = ephemeralRateHtml(h, "mut sm"), tpTag = ephemeralTasksBadge(h);
+      const warnSt = st.kind === "grace" || st.kind === "phase", tagSt = warnSt || st.kind === "handover";
       const dotCol = warnSt ? "var(--warn)" : h.ok ? "var(--ok)" : st.kind === "released" ? "var(--faint)" : st.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)";
-      const tStr = fullLine + (warnSt ? st.tip + (h.started_at ? "\n" + up.tip : "") : h.ok ? "临时主机在线" + (h.started_at ? "\n" + up.tip : "") + (cv?.has ? "\n" + cv.tip : "") : st.tip);
-      const stTag = warnSt ? ` <span class="badge ${st.badgeCls}">${esc(st.label)}</span>` : h.ok ? "" : ` <span class="badge ${st.badgeCls}">${esc(st.short)}</span>`;
-      return `<span class="nw"${st.kind === "released" ? ' style="opacity:.72"' : ""} ${tip(tStr)}><span class="cdot" style="background:${dotCol}"></span> ${esc(shortName)} ${ephemeralBadge(h)}${rt ? " " + rt : ""}${stTag}</span>`;
+      const tStr = fullLine + (tagSt ? st.tip + (h.started_at ? "\n" + up.tip : "") : h.ok ? "临时主机在线" + (h.started_at ? "\n" + up.tip : "") + (cv?.has ? "\n" + cv.tip : "") : st.tip);
+      const stTag = tagSt ? ` <span class="badge ${st.badgeCls}">${esc(st.label)}</span>` : h.ok ? "" : ` <span class="badge ${st.badgeCls}">${esc(st.short)}</span>`;
+      return `<span class="nw"${st.kind === "released" ? ' style="opacity:.72"' : ""} ${tip(tStr)}><span class="cdot" style="background:${dotCol}"></span> ${esc(shortName)} ${ephemeralBadge(h)}${tpTag ? " " + tpTag : ""}${rt ? " " + rt : ""}${stTag}</span>`;
     }
     const cv = h.ok ? cpuView(h) : null, opL = !h.ok ? hostOpLabel(h) : "";
     const pt = h.pool_label ? "\n" + poolBadgeTip(h) : "";
@@ -1494,10 +1495,10 @@ function resourcesCardInner() {
     const firstShared = D.hosts.find(x => !x.pool && !x.ephemeral && !sg.standalone?.[x.id]);
     const sh = !h.ephemeral && !wd && h === firstShared ? sg.dirs || [] : [], loc = h.ephemeral ? null : sg.local?.[h.id], lb = loc ? (loc.cache || 0) + (loc.scratch || 0) : 0;
     if (wd || sh.length || loc) chips.push(storageChip(sg, sh, loc, lb, wd));
-    const ephSt = h.ephemeral ? ephemeralState(h, NOW) : null, opL = !h.ok && !h.ephemeral ? hostOpLabel(h) : "";
-    const ephWarn = ephSt?.kind === "grace" || ephSt?.kind === "phase";
+    const ephSt = h.ephemeral ? ephemeralState(h, NOW) : null, ephTpTag = h.ephemeral ? ephemeralTasksBadge(h) : "", opL = !h.ok && !h.ephemeral ? hostOpLabel(h) : "";
+    const ephWarn = ephSt?.kind === "grace" || ephSt?.kind === "phase", ephTag = ephWarn || ephSt?.kind === "handover";
     const dotCol = ephWarn ? "var(--warn)" : h.ok ? "var(--ok)" : h.ephemeral ? (ephSt.kind === "released" ? "var(--faint)" : ephSt.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)") : opL ? "var(--warn)" : "var(--bad)";
-    const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : opL ? hostOpTip(h) : h.error || "失败")}></span> ${esc(h.label)}${opL ? " " + hostOpBadge(h) : ""}${h.ephemeral ? " " + ephemeralBadge(h) + (ephWarn ? ` <span class="badge ${ephSt.badgeCls}" ${tip(ephSt.tip)}>${esc(ephSt.label)}</span>` : h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
+    const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : opL ? hostOpTip(h) : h.error || "失败")}></span> ${esc(h.label)}${opL ? " " + hostOpBadge(h) : ""}${h.ephemeral ? " " + ephemeralBadge(h) + (ephTpTag ? " " + ephTpTag : "") + (ephTag ? ` <span class="badge ${ephSt.badgeCls}" ${tip(ephSt.tip)}>${esc(ephSt.label)}</span>` : h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
     out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">没有数据</div>`], h.pool_label || ""));
   }
   return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">资源</span><span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>

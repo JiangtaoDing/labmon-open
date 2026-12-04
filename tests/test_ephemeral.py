@@ -4213,7 +4213,6 @@ class EphemeralPhaseTest(unittest.TestCase):
         self.assertAlmostEqual(j["rate_per_min"], 2.0, delta=0.2)
         self.assertAlmostEqual(j["remaining_min"], 35.0, delta=3.0)
 
-
     def test_project_all_done_unknown_while_a_lane_is_preparing(self):
         """审查回归：一台临时主机还在 staging（估时 120 分钟）、另一台 running（估时 5 分钟）时，项目级“全部完成”保持未知，
         不能只取在跑那条的 5 分钟；准备那台切回 running 后恢复按各车道最晚算。"""
@@ -4307,6 +4306,1403 @@ class EphemeralPhaseTest(unittest.TestCase):
         push(t0 + 41 * 60, "running")                       # 切回运行态，没有新日志
         keys = push(t0 + 41 * 60 + 64 * 60, "running")      # 末次日志之后已静默 66 分钟，其中准备期只占 2 分钟
         self.assertIn(f"log_silent:j_bl:{int(t0)}:1h", keys, keys)
+
+
+class TestEphemeralMultiTask578(unittest.TestCase):
+    """Issue #578：单临时主机同 host_id 顺序复用多任务、交棒保活不误报掉线与统一释放。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_state = os.environ.get("LABMON_STATE")
+        self._old_hosts = os.environ.get("LABMON_HOSTS")
+        self._old_lan = os.environ.get("LABMON_LAN")
+        os.environ["LABMON_STATE"] = self._tmp.name
+        os.environ["LABMON_HOSTS"] = str(Path(self._tmp.name) / "hosts.toml")
+        os.environ["LABMON_LAN"] = "off"
+        DP.RUNNING["started"] = 0
+        LS.set_marker(True, "test")
+        _reg_project("proj-a", owner="alice", title="多任务测试项目")
+
+    def tearDown(self):
+        for k, v in (("LABMON_STATE", self._old_state), ("LABMON_HOSTS", self._old_hosts), ("LABMON_LAN", self._old_lan)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def _build_project_snap(self, now: float) -> dict:
+        cfg = PJ.load_cfg("proj-a")
+        with mock.patch.object(C.time, "time", return_value=now):
+            return C.collect(cfg, use_ssh=False, write_html=False)
+
+    def test_server_merge_jobs_handover_deadline_and_timeout_release(self):
+        """服务端：校验非法字段、交棒期保活不报 ephemeral_down、merge_jobs 保留历史终态、交棒超时自动 released=True、运行中超时仍报 ephemeral_down。"""
+        now = 1793900000.0
+        # 1) 非法字段回 400
+        for bad_body in (
+            {"merge_jobs": "yes"},
+            {"handover_until": -10},
+            {"handover_until": True},
+            {"task_total": 0},
+            {"task_total": True},
+            {"task_total": EP.JOBS_MAX + 1},
+        ):
+            with self.assertRaises(EP.EphemeralError) as cm:
+                EP.push({
+                    "project": "proj-a", "host_id": "colab-m1", "instance_id": "inst-m1",
+                    "jobs": [{"id": "j1", "status": "done", "rc": 0}],
+                    **bad_body,
+                }, who="alice", t=now)
+            self.assertEqual(cm.exception.code, 400)
+
+        # 2) 任务 1 开跑（task_total=3）
+        _, wake1 = EP.push({
+            "project": "proj-a", "host_id": "colab-m1", "instance_id": "inst-m1",
+            "label": "Colab A100 复用", "ttl_s": 180, "client_t": now, "task_total": 3,
+            "jobs": [{"id": "j1", "status": "running", "gpus": [0], "start_ts": now - 60}],
+        }, who="alice", t=now)
+        self.assertTrue(wake1)
+
+        # 3) 1 秒后（< 5s 节流窗）任务 1 结束并进入 600s 交棒待命：放行节流，不报 429
+        _, wake2 = EP.push({
+            "project": "proj-a", "host_id": "colab-m1", "instance_id": "inst-m1",
+            "label": "Colab A100 复用", "ttl_s": 180, "client_t": now + 1, "closing": False,
+            "handover_until": now + 1 + 600, "merge_jobs": True,
+            "jobs": [{"id": "j1", "status": "done", "gpus": [0], "start_ts": now - 60, "end_ts": now + 1, "rc": 0}],
+        }, who="alice", t=now + 1)
+        self.assertTrue(wake2)
+
+        # 4) 推进时钟到 now+400（超过 ttl_s=180 但未超 handover_until=now+601）：仍在线，真实上游 collect.build 零 ephemeral_down
+        #    且交棒态内 1 秒后再刷新 handover_until 受 5s 节流保护（防高频刷新绕过限流）
+        with self.assertRaises(EP.EphemeralError) as cm_rate:
+            EP.push({
+                "project": "proj-a", "host_id": "colab-m1", "instance_id": "inst-m1",
+                "label": "Colab A100 复用", "ttl_s": 180, "client_t": now + 2, "closing": False,
+                "handover_until": now + 2 + 600, "merge_jobs": True,
+                "jobs": [{"id": "j1", "status": "done", "gpus": [0], "start_ts": now - 60, "end_ts": now + 1, "rc": 0}],
+            }, who="alice", t=now + 2)
+        self.assertEqual(cm_rate.exception.code, 429)
+
+        t_ho = now + 400
+        snap_ho = self._build_project_snap(t_ho)
+        hd_ho = next(h for h in snap_ho["hosts"] if h["id"] == "colab-m1")
+        self.assertTrue(hd_ho["ok"])
+        self.assertEqual(hd_ho["handover_until"], now + 601.0)
+        self.assertEqual(hd_ho["task_progress"], {"done": 1, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None})
+        self.assertFalse(any(a["key"].startswith("ephemeral_down:") for a in snap_ho["alerts"]))
+        # API.status 真实上游集成断言（直接读取 C.collect 落盘快照，零 mock）
+        st_res = API.status("proj-a", glob={}, now=t_ho)
+        self.assertIn("待交棒", st_res["out"])
+        self.assertIn("多任务 1/3 完成", st_res["out"])
+
+        # 5) 2 秒内任务 2 经同 host_id + instance_id + merge_jobs=True 接入：保留 j1(done)、清空 handover_until、连续展示 1/3 与当前 j2
+        _, wake3 = EP.push({
+            "project": "proj-a", "host_id": "colab-m1", "instance_id": "inst-m1",
+            "label": "Colab A100 复用", "ttl_s": 180, "client_t": t_ho + 1, "closing": False,
+            "merge_jobs": True,
+            "jobs": [{"id": "j2", "status": "running", "gpus": [0], "start_ts": t_ho + 1}],
+        }, who="alice", t=t_ho + 1)
+        self.assertTrue(wake3)
+        ov_mid = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_ho + 1)}
+        h_mid = ov_mid["colab-m1"]
+        self.assertTrue(h_mid["worker_up"])
+        self.assertIsNone(h_mid["handover_until"])
+        self.assertEqual(h_mid["task_progress"], {"done": 1, "failed": 0, "running": 1, "queued": 0, "total": 3, "current": "j2"})
+        self.assertEqual([r["name"] for r in h_mid["done"]], ["j1"])
+        self.assertEqual([r["name"] for r in h_mid["status"]["running"]], ["j2"])
+
+        # 6) 若任务 2 运行中（即使错误带了 handover_until）发生心跳超时：仍严格按 ttl_s 判失联并触发 ephemeral_down
+        t_lost = t_ho + 250
+        snap_lost = self._build_project_snap(t_lost)
+        hd_lost = next(h for h in snap_lost["hosts"] if h["id"] == "colab-m1")
+        self.assertFalse(hd_lost["ok"])
+        self.assertFalse(hd_lost["released"])
+        self.assertTrue(any(a["key"] == "ephemeral_down:colab-m1:inst-m1" for a in snap_lost["alerts"]))
+
+        # 7) 另起一台交棒等待超时的实例：无 running 任务超时自动标 released=True 且不触发 ephemeral_down
+        EP.push({
+            "project": "proj-a", "host_id": "colab-ho-to", "instance_id": "inst-ho-to",
+            "ttl_s": 180, "client_t": now, "closing": False, "handover_until": now + 300, "task_total": 2,
+            "jobs": [{"id": "s1", "status": "done", "rc": 0, "start_ts": now - 60, "end_ts": now}],
+        }, who="alice", t=now)
+        snap_to = self._build_project_snap(now + 350)
+        hd_to = next(h for h in snap_to["hosts"] if h["id"] == "colab-ho-to")
+        self.assertFalse(hd_to["ok"])
+        self.assertTrue(hd_to["released"])
+        self.assertIn("交棒等待超时", hd_to["release_reason"])
+        self.assertFalse(any(a["key"].startswith("ephemeral_down:colab-ho-to") for a in snap_to["alerts"]))
+
+    def test_server_same_instance_rerun_failed_job_resets_start_ts(self):
+        """同 instance_id 原地重跑已失败同名任务时，重新记录新 start_ts 与峰值，不锁死上次失败时间。"""
+        now = 1793910000.0
+        EP.push({
+            "project": "proj-a", "host_id": "colab-rr", "instance_id": "inst-rr",
+            "client_t": now, "jobs": [{"id": "exp1", "status": "failed", "rc": 1, "start_ts": now - 500, "end_ts": now - 400, "vram_peak": 12000.0}],
+        }, who="alice", t=now)
+        EP.push({
+            "project": "proj-a", "host_id": "colab-rr", "instance_id": "inst-rr",
+            "client_t": now + 20, "jobs": [{"id": "exp1", "status": "running", "start_ts": now + 20, "vram_peak": 3000.0}],
+        }, who="alice", t=now + 20)
+        rec = EP.tick(now + 20)[0]
+        self.assertEqual(rec["jobs"][0]["start_ts"], now + 20.0)
+        self.assertEqual(rec["jobs"][0]["vram_peak"], 3000.0)
+
+    def test_cli_keep_vm_cross_process_handover_and_release(self):
+        """客户端 CLI 跨进程 run --keep-vm 自动接续同 instance_id + merge_jobs，会话文件零令牌，release 统一释放。"""
+        sess_path = str(Path(self._tmp.name) / "sess_colab_kv.json")
+        unassigned: list[bool] = []
+        sent_bodies: list[dict] = []
+        t_cur = [1793920000.0]
+
+        def srv_post(url, token, body, timeout=15.0, ca=None):
+            t_cur[0] += 1.0
+            sent_bodies.append(json.loads(json.dumps(body)))
+            resp, _ = EP.push(body, who="alice", t=t_cur[0])
+            return 200, resp
+
+        with mock.patch.object(LE, "post_push", side_effect=srv_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            # 1) 任务 1：--keep-vm --batch-total 2
+            rc1 = LE.main([
+                "run", "--url", "http://127.0.0.1:9", "--token", "lm_secret_tok",
+                "--project", "proj-a", "--host-id", "colab-kv", "--job", "step1",
+                "--keep-vm", "--handover-grace", "600", "--batch-total", "2",
+                "--session-file", sess_path, "--unassign",
+                "--", sys.executable, "-c", "print('PROGRESS 1/1')",
+            ])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(unassigned, [], "--keep-vm 任务完成不应释放实例")
+            self.assertTrue(Path(sess_path).is_file())
+            raw_sess = Path(sess_path).read_text(encoding="utf-8")
+            self.assertNotIn("lm_secret_tok", raw_sess, "本地会话文件绝不得落盘令牌")
+            sess_data = json.loads(raw_sess)
+            self.assertEqual(sess_data["host_id"], "colab-kv")
+            iid1 = sess_data["instance_id"]
+
+            # 校验服务端仍在线待交棒、进度 1/2
+            ov1 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)}
+            self.assertTrue(ov1["colab-kv"]["worker_up"])
+            self.assertIsNotNone(ov1["colab-kv"]["handover_until"])
+            self.assertEqual(ov1["colab-kv"]["task_progress"]["done"], 1)
+            self.assertEqual(ov1["colab-kv"]["task_progress"]["total"], 2)
+
+            # 2) 任务 2：不传 --instance-id，自动接续同一 instance_id 且保留 step1 历史
+            rc2 = LE.main([
+                "run", "--url", "http://127.0.0.1:9", "--token", "lm_secret_tok",
+                "--project", "proj-a", "--host-id", "colab-kv", "--job", "step2",
+                "--keep-vm", "--session-file", sess_path,
+                "--", sys.executable, "-c", "print('PROGRESS 2/2')",
+            ])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(unassigned, [])
+            ov2 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)}
+            self.assertEqual(ov2["colab-kv"]["instance_id"], iid1)
+            self.assertEqual(ov2["colab-kv"]["task_progress"], {"done": 2, "failed": 0, "running": 0, "queued": 0, "total": 2, "current": None})
+
+            # 3) 显式 release --unassign：合并保留 2 条已完成任务、标 released=True、清会话文件并释放 VM
+            rc3 = LE.main([
+                "release", "--url", "http://127.0.0.1:9", "--token", "lm_secret_tok",
+                "--project", "proj-a", "--host-id", "colab-kv",
+                "--session-file", sess_path, "--unassign",
+            ])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(len(unassigned), 1)
+            self.assertFalse(Path(sess_path).exists(), "释放后应清理本地会话文件")
+            ov3 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)}
+            self.assertFalse(ov3["colab-kv"]["worker_up"])
+            self.assertTrue(ov3["colab-kv"]["released"])
+            self.assertEqual(len(ov3["colab-kv"]["done"]), 2)
+            self.assertEqual(ov3["colab-kv"]["task_progress"]["done"], 2)
+
+    def test_cli_batch_sequential_success_continue_and_remote_stop(self):
+        """单进程 batch：顺序执行全量 queued→running→done 不断连、--continue-on-fail 与远程 stop 优先释放。"""
+        unassigned: list[bool] = []
+        sent: list[dict] = []
+        t_cur = [1793930000.0]
+
+        def srv_post(url, token, body, timeout=15.0, ca=None):
+            t_cur[0] += 1.0
+            sent.append(json.loads(json.dumps(body)))
+            resp, _ = EP.push(body, who="alice", t=t_cur[0])
+            return 200, resp
+
+        py = sys.executable.replace("\\", "/")
+        # 1) 全成功 3 条顺序任务：仅最后一次发送 closing=True + released=True + unassign
+        with mock.patch.object(LE, "post_push", side_effect=srv_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            rc = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-batch-ok", "--unassign",
+                "--task", f"b1::{py} -c \"print('PROGRESS 1/1')\"",
+                "--task", f"b2::{py} -c \"print('PROGRESS 1/1')\"",
+                "--task", f"b3::{py} -c \"print('PROGRESS 1/1')\"",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(unassigned), 1)
+        closing_pushes = [b for b in sent if b.get("closing")]
+        self.assertEqual(len(closing_pushes), 1)
+        self.assertTrue(closing_pushes[0]["released"])
+        # 首跳即包含 b1(running) 与 b2/b3(queued)
+        first_jobs = {j["id"]: j["status"] for j in sent[0]["jobs"]}
+        self.assertEqual(first_jobs, {"b1": "running", "b2": "queued", "b3": "queued"})
+        ov_ok = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}
+        self.assertTrue(ov_ok["colab-batch-ok"]["released"])
+        self.assertEqual(ov_ok["colab-batch-ok"]["task_progress"], {"done": 3, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None})
+
+        # 2) --continue-on-fail + --tasks-file JSON：中间失败仍跑完后续任务，返回首个非零退出码
+        unassigned.clear()
+        sent.clear()
+        tf = Path(self._tmp.name) / "tasks.json"
+        tf.write_text(json.dumps([
+            {"id": "c1", "cmd": [sys.executable, "-c", "import sys; sys.exit(3)"], "est_min": 5},
+            {"id": "c2", "cmd": [sys.executable, "-c", "print('ok')"], "est_min": 5},
+        ]), encoding="utf-8")
+        with mock.patch.object(LE, "post_push", side_effect=srv_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            rc2 = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-batch-cf", "--continue-on-fail", "--unassign",
+                "--tasks-file", str(tf),
+            ])
+        self.assertEqual(rc2, 3)
+        self.assertEqual(len(unassigned), 1)
+        ov_cf = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}
+        self.assertEqual(ov_cf["colab-batch-cf"]["task_progress"], {"done": 1, "failed": 1, "running": 0, "queued": 0, "total": 2, "current": None})
+
+        # 3) 远程 stop 优先于 --keep-vm：立即中止当前任务并释放，绝不跑下一条任务
+        unassigned.clear()
+        sent.clear()
+        marker = Path(self._tmp.name) / "ran_second.txt"
+        tf_stop = Path(self._tmp.name) / "tasks_stop.json"
+        tf_stop.write_text(json.dumps([
+            {"id": "st1", "cmd": [sys.executable, "-c", "import time; time.sleep(5)"]},
+            {"id": "st2", "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('1')"]},
+        ]), encoding="utf-8")
+
+        def stop_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            if not body.get("closing"):
+                return 200, {"ok": True, "warnings": [], "action": "stop"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=stop_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            rc3 = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-batch-stop", "--keep-vm", "--grace", "0.5",
+                "--tasks-file", str(tf_stop),
+            ])
+        self.assertNotEqual(rc3, 0)
+        self.assertFalse(marker.exists(), "收到远程 stop 后不得启动后续排队任务")
+        self.assertEqual(len(unassigned), 1, "收到远程 stop 应忽略 --keep-vm 立刻释放实例")
+        self.assertTrue(sent[-1]["closing"])
+        self.assertTrue(sent[-1]["released"])
+        self.assertIn("远程停止", sent[-1]["release_reason"])
+
+        # 4) 默认遇错中止 + --fail-grace 联动：保留前面已完成任务并进入唯一失败热停保修窗，超时自动释放
+        unassigned.clear()
+        sent.clear()
+        tf_fg = Path(self._tmp.name) / "tasks_fg.json"
+        tf_fg.write_text(json.dumps([
+            {"id": "fg1", "cmd": [sys.executable, "-c", "print('done1')"]},
+            {"id": "fg2", "cmd": [sys.executable, "-c", "import sys; sys.exit(2)"]},
+            {"id": "fg3", "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('1')"]},
+        ]), encoding="utf-8")
+        with mock.patch.object(LE, "post_push", side_effect=srv_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            rc4 = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-batch-fg", "--fail-grace", "0.15",
+                "--tasks-file", str(tf_fg),
+            ])
+        self.assertEqual(rc4, 2)
+        self.assertFalse(marker.exists(), "默认遇错中止不应执行 fg3")
+        self.assertEqual(len(unassigned), 1, "fail-grace 期满应自动释放实例")
+        self.assertTrue(any(b.get("grace_until") is not None and not b.get("closing") for b in sent), "应上报在线失败保修 grace_until")
+        self.assertTrue(sent[-1]["closing"] and sent[-1]["released"])
+        # 已释放实例中残留未跑的 queued 任务不得出现在总览 status.waiting 幽灵等待列表里
+        ov_fg = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}
+        self.assertEqual(ov_fg["colab-batch-fg"]["status"]["waiting"], [])
+
+    def test_notebook_session_context_manager(self):
+        """Notebook session() 上下文管理器：多 job 顺序切换全程在线不关闭，退出 sess 才统一释放。"""
+        sent: list[dict] = []
+        unassigned: list[bool] = []
+
+        def fake_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            with LE.session(
+                url="http://127.0.0.1:9", token="lm_tok", project="proj-a",
+                host_id="colab-nb-sess", task_total=2, unassign=True, poster=fake_post,
+            ) as sess:
+                with sess.job("nb1", est_min=10) as tr:
+                    tr.progress(1, 2, "step1")
+                self.assertEqual(unassigned, [], "首个 job 结束时不应释放实例")
+                with sess.job("nb2", est_min=10) as tr:
+                    tr.progress(2, 2, "step2")
+        self.assertEqual(len(unassigned), 1)
+        closing_rows = [b for b in sent if b.get("closing")]
+        self.assertEqual(len(closing_rows), 1)
+        self.assertTrue(closing_rows[0]["released"])
+        final_ids = [(j["id"], j["status"]) for j in closing_rows[0]["jobs"]]
+        self.assertEqual(final_ids, [("nb1", "done"), ("nb2", "done")])
+
+    def test_labmon_ephemeral_py38_ast_compatible(self):
+        """静态校验 labmon/labmon_ephemeral.py 保持 Python 3.8 语法兼容（对齐 CI worker-py38）。"""
+        import ast
+        src = (Path(__file__).resolve().parents[1] / "labmon" / "labmon_ephemeral.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="labmon_ephemeral.py", feature_version=(3, 8))
+        self.assertIsNotNone(tree)
+
+    def test_p2_1_closing_and_timeouts_drop_queued_in_project_snapshot_and_waits(self):
+        """P2-1 + P2-5 回归：closing、交棒超时与运行中超时转 down 时统一丢弃残留 queued，项目快照与 waits.job_state 零幽灵排队，交棒超时诚实提示空烧风险。"""
+        now = 1793940000.0
+        # 1) batch 中止 closing=True 携带残留 queued
+        EP.push({
+            "project": "proj-a", "host_id": "colab-q-close", "instance_id": "inst-qc",
+            "client_t": now, "closing": True, "released": True, "task_total": 3,
+            "jobs": [
+                {"id": "a1", "status": "failed", "rc": 1, "start_ts": now - 60, "end_ts": now},
+                {"id": "a2", "status": "queued"},
+                {"id": "a3", "status": "queued"},
+            ],
+        }, who="alice", t=now)
+        snap1 = self._build_project_snap(now + 1)
+        self.assertFalse(any(j["status"] == "queued" for j in snap1["jobs"]))
+        self.assertEqual(W.job_state(snap1, "a2", [])["st"], "missing")
+        hd1 = next(h for h in snap1["hosts"] if h["id"] == "colab-q-close")
+        self.assertEqual(hd1["task_progress"], {"done": 0, "failed": 1, "running": 0, "queued": 0, "total": 3, "current": None})
+
+        # 2) 交棒超时（含 queued）：丢弃 queued、标 released=True 且文案诚实提示可能仍在计费
+        EP.push({
+            "project": "proj-a", "host_id": "colab-q-ho", "instance_id": "inst-qho",
+            "ttl_s": 180, "client_t": now, "closing": False, "handover_until": now + 300, "task_total": 2,
+            "jobs": [
+                {"id": "b1", "status": "done", "rc": 0, "start_ts": now - 60, "end_ts": now},
+                {"id": "b2", "status": "queued"},
+            ],
+        }, who="alice", t=now)
+        snap2 = self._build_project_snap(now + 350)
+        self.assertFalse(any(j["id"] == "b2" for j in snap2["jobs"]))
+        self.assertEqual(W.job_state(snap2, "b2", [])["st"], "missing")
+        hd2 = next(h for h in snap2["hosts"] if h["id"] == "colab-q-ho")
+        self.assertTrue(hd2["released"])
+        self.assertIn("可能仍在计费", hd2["release_reason"])
+        self.assertIn("colab stop", hd2["release_reason"])
+
+        # 3) 运行中失联超时（含 queued）：c1 结转 failed 并产 ephemeral_down，c2(queued) 被移除不成幽灵排队
+        EP.push({
+            "project": "proj-a", "host_id": "colab-q-lost", "instance_id": "inst-ql",
+            "ttl_s": 180, "client_t": now, "closing": False, "task_total": 2,
+            "jobs": [
+                {"id": "c1", "status": "running", "start_ts": now - 30},
+                {"id": "c2", "status": "queued"},
+            ],
+        }, who="alice", t=now)
+        snap3 = self._build_project_snap(now + 240)
+        self.assertFalse(any(j["id"] == "c2" for j in snap3["jobs"]))
+        self.assertEqual(W.job_state(snap3, "c2", [])["st"], "missing")
+        self.assertTrue(any(a["key"] == "ephemeral_down:colab-q-lost:inst-ql" for a in snap3["alerts"]))
+
+    def test_p2_2_batch_local_signal_stops_continue_on_fail_and_inter_job_stop(self):
+        """P2-2 + P3-③ 回归：--continue-on-fail 遇本地信号立即中止整批；交棒间隙遇 KeyboardInterrupt 或远程 stop 不启动下一条且上报终态。"""
+        marker = Path(self._tmp.name) / "should_not_run.txt"
+        tasks = [
+            {"id": "s1", "cmd": [sys.executable, "-c", "print('s1')"]},
+            {"id": "s2", "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('1')"]},
+        ]
+
+        # 1) --continue-on-fail 下第 1 条收到本地 SIGTERM，绝不启动 s2
+        sent: list[dict] = []
+
+        def fake_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        def fake_exec_sig(cmd, tracker, *, relay=None, log_file=None, grace_s=15, start_tracker=False):
+            if start_tracker:
+                tracker.start()
+            relay.sig = signal.SIGTERM        # 子进程运行中收到本地 SIGTERM（经整批唯一的信号中转记下）
+            return 143
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "_exec_one_subproc", side_effect=fake_exec_sig):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_tok", project="proj-a",
+                job="s1", host_id="colab-sig", queued_jobs=tasks[1:], poster=fake_post,
+            )
+            rc = LE.run_batch_wrapped(tasks, tr, continue_on_fail=True)
+        self.assertEqual(rc, 143)
+        self.assertFalse(marker.exists(), "本地 SIGTERM 后即使 --continue-on-fail 也不得启动下一条任务")
+        self.assertTrue(sent[-1]["closing"])
+
+        # 2) 两条任务交棒间隙收到 KeyboardInterrupt：兜底上报 closing=True 且不启动 s2
+        sent.clear()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr2 = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_tok", project="proj-a",
+                job="s1", host_id="colab-kbi", queued_jobs=tasks[1:], poster=fake_post,
+            )
+            with mock.patch.object(tr2, "finish_job", side_effect=KeyboardInterrupt):
+                rc2 = LE.run_batch_wrapped(tasks, tr2, continue_on_fail=True)
+        self.assertEqual(rc2, 130)
+        self.assertFalse(marker.exists())
+        self.assertTrue(sent[-1]["closing"])
+
+        # 3) P3-③：交棒间隙收到远程 stop，在 begin_next_job 前拦截，绝不启动第 2 条子进程
+        sent.clear()
+        exec_calls: list[str] = []
+
+        def fake_exec_ok(cmd, tracker, *, relay=None, log_file=None, grace_s=15, start_tracker=False):
+            exec_calls.append(tracker.job_id or "")
+            if start_tracker:
+                tracker.start()
+            return 0
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True), \
+                mock.patch.object(LE, "_exec_one_subproc", side_effect=fake_exec_ok):
+            tr3 = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_tok", project="proj-a",
+                job="s1", host_id="colab-rstop-gap", queued_jobs=tasks[1:], poster=fake_post,
+            )
+            orig_fj = tr3.finish_job
+
+            def fj_and_remote_stop(*a, **k):
+                orig_fj(*a, **k)
+                tr3._remote_stop.set()
+
+            with mock.patch.object(tr3, "finish_job", side_effect=fj_and_remote_stop):
+                rc3 = LE.run_batch_wrapped(tasks, tr3)
+        self.assertEqual(rc3, 143)
+        self.assertEqual(exec_calls, ["s1"], "交棒间隙收到远程 stop 后不得再启动第 2 条子进程")
+        self.assertTrue(sent[-1]["closing"] and sent[-1]["released"])
+
+    def test_p2_3_fail_grace_takeover_clears_session_file_so_rerun_is_visible(self):
+        """P2-3 回归：j1 --keep-vm 存会话 → j2 非 keep-vm 触发 fail-grace 并被接管发 closing=True 后必须清会话文件，续跑 j3 在看板完全可见。"""
+        sess_path = str(Path(self._tmp.name) / "sess_fg_takeover.json")
+        t_cur = [1793950000.0]
+
+        def srv_post(url, token, body, timeout=15.0, ca=None):
+            t_cur[0] += 1.0
+            resp, _ = EP.push(body, who="alice", t=t_cur[0])
+            return 200, resp
+
+        with mock.patch.object(LE, "post_push", side_effect=srv_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            # 1) j1 用 --keep-vm 跑完并写入 session_file
+            rc1 = LE.main([
+                "run", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-takeover", "--job", "j1",
+                "--keep-vm", "--session-file", sess_path,
+                "--", sys.executable, "-c", "print('j1 ok')",
+            ])
+            self.assertEqual(rc1, 0)
+            self.assertTrue(Path(sess_path).is_file())
+            iid1 = json.loads(Path(sess_path).read_text(encoding="utf-8"))["instance_id"]
+
+            # 2) j2 不带 --keep-vm、带 --fail-grace 失败后被 cancel_unassign_delay 接管（发 closing=True，跳过 unassign）
+            orig_build = LE._build_tracker_from_args
+
+            def build_and_cancel(ap, args, **kw):
+                tr = orig_build(ap, args, **kw)
+                tm = threading.Timer(0.08, tr.cancel_unassign_delay)
+                tm.daemon = True
+                tm.start()
+                return tr
+
+            with mock.patch.object(LE, "_build_tracker_from_args", side_effect=build_and_cancel):
+                rc2 = LE.main([
+                    "run", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                    "--project", "proj-a", "--host-id", "colab-takeover", "--job", "j2",
+                    "--fail-grace", "5", "--session-file", sess_path,
+                    "--", sys.executable, "-c", "import sys; sys.exit(1)",
+                ])
+            self.assertEqual(rc2, 1)
+            self.assertFalse(Path(sess_path).exists(), "fail-grace 接管发出 closing=True 后必须清理 session_file")
+
+            # 3) 修完 bug 同 --host-id 重跑 j3：应生成新 instance_id 且看板完全可见 j3
+            rc3 = LE.main([
+                "run", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-takeover", "--job", "j3",
+                "--keep-vm", "--session-file", sess_path,
+                "--", sys.executable, "-c", "print('j3 ok')",
+            ])
+            self.assertEqual(rc3, 0)
+            ov = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}
+            self.assertTrue(ov["colab-takeover"]["worker_up"])
+            self.assertNotEqual(ov["colab-takeover"]["instance_id"], iid1)
+            self.assertIn("j3", [r["name"] for r in ov["colab-takeover"]["done"]])
+
+    def test_p2_4_client_guards_jobs_max_128_and_128kib_payload_limit(self):
+        """P2-4 回归：客户端启动前拦截 >128 条任务返回 exit 2 且 0 心跳；128 条满载且每条 200 字中文 last_line 仍 ≤128 KiB。"""
+        posted: list[dict] = []
+        tf129 = Path(self._tmp.name) / "tasks_129.json"
+        tf129.write_text(json.dumps([{"id": f"t{i}", "cmd": [sys.executable, "-c", "pass"]} for i in range(129)]), encoding="utf-8")
+        with mock.patch.object(LE, "post_push", side_effect=lambda *a, **k: posted.append(a[2]) or (200, {"ok": True})):
+            rc_129 = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-129",
+                "--tasks-file", str(tf129),
+            ])
+            self.assertEqual(rc_129, 2)
+            rc_bt = LE.main([
+                "run", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-129", "--job", "j1",
+                "--batch-total", "129",
+                "--", sys.executable, "-c", "pass",
+            ])
+            self.assertEqual(rc_bt, 2)
+        self.assertEqual(posted, [], "超过 128 条上限时客户端应直接 exit 2 且不发心跳")
+
+        # 128 条满载 + 每条 200 字中文 last_line 逐条归档，最终载荷 <= PUSH_MAX_BYTES 且服务端接受
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_tok", project="proj-a",
+                job="j0", host_id="colab-128", task_total=128,
+                artifact_dir="/content/drive/MyDrive/labmon/projects/proj-a/runs/long_dir_name_000",
+                poster=lambda *a, **k: (200, {"ok": True}),
+            )
+            big_cn = "训" * 200
+            for i in range(128):
+                if i > 0:
+                    tr.begin_next_job(f"j{i}", artifact_dir=f"/content/drive/MyDrive/labmon/projects/proj-a/runs/j{i}", push=False)
+                tr.feed_line(big_cn)
+                if i < 127:
+                    tr.finish_job(ok=True, rc=0, push=False)
+            payload = tr.build_payload(closing=False)
+            raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.assertLessEqual(len(raw_bytes), EP.PUSH_MAX_BYTES)
+            resp, _ = EP.push(payload, who="alice", t=1793960000.0)
+            self.assertTrue(resp["ok"])
+
+    def test_p3_release_requires_session_timeout_settled_no_rewrite_and_short_rerun(self):
+        """P3 ①②④ 回归：release 无会话/无 instance_id 报错 exit 2；timeout_settled 历史不重复重写 usage；极短同终态重跑刷新 start_ts。"""
+        # P3-①：无本地会话文件且未传 --instance-id 时直接返回 2 且不发心跳
+        posted: list[dict] = []
+        missing_sess = str(Path(self._tmp.name) / "nonexistent_sess.json")
+        with mock.patch.object(LE, "post_push", side_effect=lambda *a, **k: posted.append(a[2]) or (200, {"ok": True})):
+            rc = LE.main([
+                "release", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-missing",
+                "--session-file", missing_sess,
+            ])
+        self.assertEqual(rc, 2)
+        self.assertEqual(posted, [])
+
+        # P3-②：merge_jobs 保留历史 timeout_settled 任务，新任务持续心跳不再每轮调用 _drop_usage_rows
+        now = 1793970000.0
+        EP.push({
+            "project": "proj-a", "host_id": "colab-ts", "instance_id": "inst-ts",
+            "ttl_s": 180, "client_t": now, "jobs": [{"id": "old_lost", "status": "running", "start_ts": now - 10}],
+        }, who="alice", t=now)
+        EP.tick(now + 240)  # old_lost 被 timeout_settled=True 结转
+        drop_calls: list = []
+        orig_drop = EP._drop_usage_rows
+        with mock.patch.object(EP, "_drop_usage_rows", side_effect=lambda *a, **k: drop_calls.append(a) or orig_drop(*a, **k)):
+            # 后续新任务 j_new 经 merge_jobs=True 上报两次心跳，不涉及 old_lost，不得重复删改 usage 表
+            EP.push({
+                "project": "proj-a", "host_id": "colab-ts", "instance_id": "inst-ts",
+                "client_t": now + 260, "merge_jobs": True,
+                "jobs": [{"id": "j_new", "status": "running", "start_ts": now + 260}],
+            }, who="alice", t=now + 260)
+            EP.push({
+                "project": "proj-a", "host_id": "colab-ts", "instance_id": "inst-ts",
+                "client_t": now + 290, "merge_jobs": True,
+                "jobs": [{"id": "j_new", "status": "running", "start_ts": now + 260}],
+            }, who="alice", t=now + 290)
+        self.assertEqual(drop_calls, [], "merge_jobs 保留的历史 timeout_settled 任务不应导致每轮心跳删改 usage 表")
+
+        # P3-④：同终态幂等重试保持旧 start_ts/end_ts，而明显更晚 start_ts 的极短重跑刷新为新一轮
+        EP.push({
+            "project": "proj-a", "host_id": "colab-sr", "instance_id": "inst-sr",
+            "client_t": now, "jobs": [{"id": "fast", "status": "done", "rc": 0, "start_ts": now - 20, "end_ts": now - 10}],
+        }, who="alice", t=now)
+        # 幂等重试（相同 start_ts）
+        EP.push({
+            "project": "proj-a", "host_id": "colab-sr", "instance_id": "inst-sr",
+            "client_t": now + 10, "jobs": [{"id": "fast", "status": "done", "rc": 0, "start_ts": now - 20, "end_ts": now - 5}],
+        }, who="alice", t=now + 10)
+        rec_retry = next(r for r in EP.tick(now + 10) if r["host_id"] == "colab-sr")
+        self.assertEqual(rec_retry["jobs"][0]["start_ts"], now - 20.0)
+        self.assertEqual(rec_retry["jobs"][0]["end_ts"], now - 10.0)
+        # 极短重跑（未报 running 直接以晚于上次 end_ts 的 start_ts 报 done）
+        EP.push({
+            "project": "proj-a", "host_id": "colab-sr", "instance_id": "inst-sr",
+            "client_t": now + 500, "jobs": [{"id": "fast", "status": "done", "rc": 0, "start_ts": now + 498, "end_ts": now + 500}],
+        }, who="alice", t=now + 500)
+        rec_new = next(r for r in EP.tick(now + 500) if r["host_id"] == "colab-sr")
+        self.assertEqual(rec_new["jobs"][0]["start_ts"], now + 498.0)
+        self.assertEqual(rec_new["jobs"][0]["end_ts"], now + 500.0)
+
+    def test_p2_6_archived_last_line_and_progress_preserved_and_end_ts_rerun(self):
+        """P2-6 + P3 回归：归档保留 last_line/progress（session 异常、batch --continue-on-fail 真实 EP.push）、超限保护 failed 末行且 <=128 KiB、end_ts 重跑边界抗时钟偏移。"""
+        # 1) session() 中 nb1 正常结束、nb2 抛异常：handover 与 closing 载荷都保留 last_line 与 progress
+        sent: list[dict] = []
+
+        def fake_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "collect_storage", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "CUDA out of memory at step 3"):
+                with LE.session(
+                    url="http://127.0.0.1:9", token="lm_tok", project="proj-a",
+                    host_id="colab-p26-sess", task_total=2, poster=fake_post,
+                ) as sess:
+                    with sess.job("nb1") as tr:
+                        tr.progress(2, 2, "nb1 finished ok")
+                    with sess.job("nb2") as tr:
+                        tr.progress(3, 10, "step 3 forward")
+                        raise RuntimeError("CUDA out of memory at step 3")
+
+        handover_bodies = [b for b in sent if not b.get("closing") and any(j["id"] == "nb2" and j["status"] == "failed" for j in b["jobs"])]
+        closing_bodies = [b for b in sent if b.get("closing")]
+        self.assertTrue(handover_bodies, "nb2 异常后应发出含 failed 状态的交棒心跳")
+        self.assertTrue(closing_bodies, "退出 session 后应发出 closing 心跳")
+        for body in (handover_bodies[-1], closing_bodies[-1]):
+            by_id = {j["id"]: j for j in body["jobs"]}
+            self.assertEqual(by_id["nb1"]["last_line"], "PROGRESS 2/2 nb1 finished ok")
+            self.assertEqual(by_id["nb1"]["progress"], [2, 2])
+            self.assertIn("CUDA out of memory at step 3", by_id["nb2"]["last_line"] or "")
+            self.assertEqual(by_id["nb2"]["progress"], [3, 10])
+
+        # 2) batch --continue-on-fail：第 1 条失败末行在第 2 条运行期间与结束后走真实 EP.push 均不丢失
+        t_cur = [1793980000.0]
+        seen_mid_last_line: list[str | None] = []
+
+        def srv_post(url, token, body, timeout=15.0, ca=None):
+            t_cur[0] += 1.0
+            resp, _ = EP.push(body, who="alice", t=t_cur[0])
+            # 第 2 条任务运行期间核查服务端真实落盘记录中第 1 条的 last_line
+            if any(j["id"] == "b2" and j["status"] == "running" for j in body.get("jobs") or []):
+                rec_now = next(r for r in EP.tick(t_cur[0]) if r["host_id"] == "colab-p26-batch")
+                b1 = next(j for j in rec_now["jobs"] if j["id"] == "b1")
+                seen_mid_last_line.append(b1.get("last_line"))
+            return 200, resp
+
+        tf = Path(self._tmp.name) / "tasks_p26.json"
+        tf.write_text(json.dumps([
+            {"id": "b1", "cmd": [sys.executable, "-c", "import sys; print('FATAL: OOM on layer 12', flush=True); sys.exit(1)"]},
+            {"id": "b2", "cmd": [sys.executable, "-c", "print('PROGRESS 1/1 b2 ok', flush=True)"]},
+        ]), encoding="utf-8")
+        with mock.patch.object(LE, "post_push", side_effect=srv_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "collect_storage", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-p26-batch",
+                "--continue-on-fail", "--tasks-file", str(tf),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertTrue(seen_mid_last_line, "第 2 条运行期间应推送过心跳")
+        self.assertTrue(all(x == "FATAL: OOM on layer 12" for x in seen_mid_last_line), f"b2 运行期间 b1 末行丢失: {seen_mid_last_line}")
+        rec_fin = next(r for r in EP.tick(t_cur[0] + 1) if r["host_id"] == "colab-p26-batch")
+        by_fin = {j["id"]: j for j in rec_fin["jobs"]}
+        self.assertEqual(by_fin["b1"]["last_line"], "FATAL: OOM on layer 12")
+        self.assertEqual(by_fin["b2"]["last_line"], "PROGRESS 1/1 b2 ok")
+
+        # 3) 128 条满载、每条 200 字中文末行（含 1 条失败任务）：载荷 <=128 KiB 且优先保留失败任务末行；服务端亦不以 None 覆写已有末行
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "collect_storage", return_value=[]):
+            tr_big = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_tok", project="proj-a",
+                job="j0", host_id="colab-p26-128", task_total=128,
+                poster=lambda *a, **k: (200, {"ok": True}),
+            )
+            big_cn = "训" * 200
+            for i in range(128):
+                if i > 0:
+                    tr_big.begin_next_job(f"j{i}", push=False)
+                if i == 5:
+                    tr_big.feed_line("ERR_KEEP_ME: " + "错" * 80)
+                    tr_big.finish_job(ok=False, rc=1, push=False)
+                else:
+                    tr_big.feed_line(big_cn)
+                    if i < 127:
+                        tr_big.finish_job(ok=True, rc=0, push=False)
+            p_big = tr_big.build_payload(closing=False)
+            raw_big = json.dumps(p_big, ensure_ascii=False).encode("utf-8")
+            self.assertLessEqual(len(raw_big), EP.PUSH_MAX_BYTES)
+            j5 = next(j for j in p_big["jobs"] if j["id"] == "j5")
+            self.assertIn("ERR_KEEP_ME:", j5.get("last_line") or "", "超限裁剪应优先裁 done 历史项以保全 failed 末行")
+            resp_big, _ = EP.push(p_big, who="alice", t=t_cur[0] + 10)
+            self.assertTrue(resp_big["ok"])
+            # 服务端双保险：同一次运行后续上报把 last_line 裁剪为 None 时，服务端仍保留原失败末行（即使心跳有 3s 网络延迟抖动）
+            p_trim = json.loads(json.dumps(p_big))
+            p_trim["client_t"] = float(p_big["client_t"]) + 7.0
+            for item in p_trim["jobs"]:
+                if item["id"] == "j5":
+                    item["last_line"] = None
+            EP.push(p_trim, who="alice", t=t_cur[0] + 20)
+            rec_big = next(r for r in EP.tick(t_cur[0] + 20) if r["host_id"] == "colab-p26-128")
+            j5_srv = next(j for j in rec_big["jobs"] if j["id"] == "j5")
+            self.assertIn("ERR_KEEP_ME:", j5_srv.get("last_line") or "")
+
+        # 4) P3：历史任务耗时 60s（start=now-80, end=now-20），后续心跳时钟偏移 +15s（raw_start=now-65 <= end）不误判为新一轮，不重复记 usage
+        t_p3 = 1793990000.0
+        EP.push({
+            "project": "proj-a", "host_id": "colab-p3-drift", "instance_id": "inst-p3d",
+            "client_t": t_p3, "jobs": [{"id": "long1", "status": "done", "rc": 0, "start_ts": t_p3 - 80, "end_ts": t_p3 - 20}],
+        }, who="alice", t=t_p3)
+        EP.push({
+            "project": "proj-a", "host_id": "colab-p3-drift", "instance_id": "inst-p3d",
+            "client_t": t_p3 + 30, "jobs": [{"id": "long1", "status": "done", "rc": 0, "start_ts": t_p3 - 65, "end_ts": t_p3 - 5}],
+        }, who="alice", t=t_p3 + 30)
+        rec_d = next(r for r in EP.tick(t_p3 + 30) if r["host_id"] == "colab-p3-drift")
+        self.assertEqual(rec_d["jobs"][0]["start_ts"], t_p3 - 80.0, "未超过 prev.end_ts 的时钟漂移不应被误判为重跑")
+        self.assertEqual(rec_d["jobs"][0]["end_ts"], t_p3 - 20.0)
+        usage_rows = [r for _, r in DB.query_usage(host="colab-p3-drift")]
+        self.assertEqual(len(usage_rows), 1, "抗时钟偏移幂等重试不得在 SQLite usage 表产生重复行")
+
+    def test_merge_heartbeat_does_not_rewrite_history_usage(self):
+        """适配 SQLite 用量表（#625）：merge_jobs 保留的历史终态任务每轮心跳不再整批交给 _keep_usage 开写事务，
+        只写本轮新到终态的那几条；历史行在 usage 表里只有一份。"""
+        now = 1793990000.0
+        base = {"project": "proj-a", "host_id": "colab-hist", "instance_id": "inst-hist", "ttl_s": 180, "merge_jobs": True}
+        done = [{"id": f"h{i}", "status": "done", "start_ts": now - 3600 + i * 60, "end_ts": now - 3600 + i * 60 + 50, "rc": 0} for i in range(20)]
+        EP.push(dict(base, client_t=now, jobs=done), who="alice", t=now)
+        self.assertEqual(len(list(DB.query_usage(host="colab-hist"))), 20)
+        calls: list = []
+        orig = O._keep_usage
+        with mock.patch.object(O, "_keep_usage", side_effect=lambda *a, **k: calls.append(len(a[2])) or orig(*a, **k)):
+            EP.push(dict(base, client_t=now + 10, jobs=[{"id": "n1", "status": "running", "start_ts": now + 5}]), who="alice", t=now + 10)
+            self.assertEqual(calls, [], "只有历史终态、没有新终态的心跳不应写用量")
+            EP.push(dict(base, client_t=now + 20, jobs=[{"id": "n1", "status": "done", "start_ts": now + 5, "end_ts": now + 19, "rc": 0}]),
+                    who="alice", t=now + 20)
+            self.assertEqual(calls, [1], "只写本轮新到终态的那一条")
+        self.assertEqual(len(list(DB.query_usage(host="colab-hist"))), 21)
+
+    def test_cli_keep_vm_remote_stop_on_final_handover_heartbeat_releases(self):
+        """审查回归：run --keep-vm 收尾的交棒心跳才第一次带回远程 stop 时，照样转入关闭：补发 closing=True、released=True 并释放实例。"""
+        sess_path = str(Path(self._tmp.name) / "sess_colab_kvstop.json")
+        unassigned: list[bool] = []
+        sent: list[dict] = []
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            if body.get("handover_until") and not body.get("closing"):
+                return 200, {"ok": True, "warnings": [], "action": "stop"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            LE.main([
+                "run", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-kvstop", "--job", "k1",
+                "--keep-vm", "--handover-grace", "600", "--session-file", sess_path,
+                "--", sys.executable, "-c", "print('done')",
+            ])
+        self.assertTrue(any(b.get("handover_until") for b in sent), "应先发过交棒心跳")
+        self.assertEqual(len(unassigned), 1, "交棒心跳带回远程 stop 应释放实例")
+        self.assertTrue(sent[-1]["closing"])
+        self.assertTrue(sent[-1]["released"])
+        self.assertIn("远程停止", sent[-1]["release_reason"])
+        self.assertFalse(Path(sess_path).exists(), "释放后应清掉会话文件")
+
+    def test_running_phase_reset_progress_not_restored_from_prep(self):
+        """审查回归：同一次运行里准备期上报过进度（PROGRESS 1/1），切到 running 时客户端清空进度，服务端不得把准备期进度回填回去；
+        终态归档照旧保留末行与进度。"""
+        t0 = 1794020000.0
+        base = {"project": "proj-a", "host_id": "colab-rst", "instance_id": "inst-rst", "ttl_s": 180}
+        EP.push(dict(base, phase="staging", jobs=[{"id": "r1", "status": "running", "start_ts": t0, "progress": [1, 1], "last_line": "PROGRESS 1/1"}]),
+                who="alice", t=t0 + 60)
+        EP.push(dict(base, phase="running", jobs=[{"id": "r1", "status": "running", "start_ts": t0}]), who="alice", t=t0 + 120)
+        rec = next(r for r in EP.tick(t0 + 121) if r["host_id"] == "colab-rst")
+        self.assertIsNone(rec["jobs"][0]["progress"], "切回 running 后准备期进度不应回填")
+        EP.push(dict(base, phase="running", jobs=[{"id": "r1", "status": "running", "start_ts": t0, "progress": [5, 100], "last_line": "step 5"}]),
+                who="alice", t=t0 + 180)
+        EP.push(dict(base, phase="running", jobs=[{"id": "r1", "status": "done", "start_ts": t0, "end_ts": t0 + 200, "rc": 0}]),
+                who="alice", t=t0 + 240)
+        rec = next(r for r in EP.tick(t0 + 241) if r["host_id"] == "colab-rst")
+        self.assertEqual(rec["jobs"][0]["progress"], [5, 100], "终态归档照旧保留最后进度")
+        self.assertEqual(rec["jobs"][0]["last_line"], "step 5")
+
+    def test_cli_batch_start_failure_goes_through_unified_finish(self):
+        """审查回归：batch 第二条命令不存在时按任务失败（127）走统一收尾：带 --unassign 照样发 closing 并释放实例，不让异常跳过收尾空烧。"""
+        unassigned: list[bool] = []
+        sent: list[dict] = []
+        tf = Path(self._tmp.name) / "tasks_badcmd.json"
+        tf.write_text(json.dumps([
+            {"id": "ok1", "cmd": [sys.executable, "-c", "print('ok')"]},
+            {"id": "bad2", "cmd": [str(Path(self._tmp.name) / "no-such-binary")]},
+        ]), encoding="utf-8")
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-badcmd", "--unassign", "--tasks-file", str(tf)])
+        self.assertEqual(rc, 127)
+        self.assertTrue(sent[-1]["closing"])
+        bad = next(j for j in sent[-1]["jobs"] if j["id"] == "bad2")
+        self.assertEqual(bad["status"], "failed")
+        self.assertEqual(len(unassigned), 1, "启动失败也应按 --unassign 释放实例")
+
+    def test_cli_batch_first_task_gpu_override_keeps_instance_default(self):
+        """审查回归：首条任务写 gpus: []（CPU 准备）、后续任务没写且没有全局 --gpus 时，后续任务与排队声明用自动探测到的卡，不被首条的空列表带走。"""
+        sent: list[dict] = []
+        tf = Path(self._tmp.name) / "tasks_gpu.json"
+        tf.write_text(json.dumps([
+            {"id": "prep", "gpus": [], "cmd": [sys.executable, "-c", "print('prep')"]},
+            {"id": "train", "cmd": [sys.executable, "-c", "print('train')"]},
+        ]), encoding="utf-8")
+        gpus = [{"index": 0, "uuid": "GPU-x", "name": "Tesla T4", "mem_total": 15360.0, "mem_used": 0.0, "util": 0.0}]
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=gpus), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-gpuov", "--tasks-file", str(tf)])
+        self.assertEqual(rc, 0)
+        first = sent[0]["jobs"]
+        self.assertEqual(next(j for j in first if j["id"] == "prep")["gpus"], [])
+        self.assertEqual(next(j for j in first if j["id"] == "train")["gpus"], [0], "排队声明应用实例默认卡")
+        last_train = [next(j for j in b["jobs"] if j["id"] == "train") for b in sent if any(j["id"] == "train" and j["status"] != "queued" for j in b["jobs"])]
+        self.assertTrue(last_train)
+        self.assertEqual(last_train[-1]["gpus"], [0], "后续任务应用实例默认卡")
+
+    def test_client_payload_drops_queued_when_still_over_limit(self):
+        """审查回归：首跳 1 条在跑 + 127 条长名排队、没有终态可删时，从队尾删排队声明，载荷不超 128 KiB，在跑任务照报。"""
+        long_dir = "/content/drive/MyDrive/" + "产" * 230
+        queued = [{"id": "排队任务" * 20 + "{:03d}".format(i), "artifact_dir": long_dir, "est_min": 60.0} for i in range(127)]
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_test", project="proj-a", host_id="colab-big",
+                                     job="当前任务" * 20, interval=999, queued_jobs=queued, task_total=128, artifact_dir=long_dir,
+                                     poster=lambda *a, **k: (200, {"ok": True}))
+            body = tr.build_payload()
+        self.assertLessEqual(len(json.dumps(body, ensure_ascii=False).encode("utf-8")), LE.PUSH_MAX_BYTES)
+        self.assertEqual(body["jobs"][0]["status"], "running")
+        self.assertEqual(body["task_total"], 128)
+
+    def test_cli_batch_first_start_failure_still_starts_heartbeat_for_next(self):
+        """审查回归：batch --continue-on-fail 首条命令启动失败时心跳还没起，第二条照样起心跳线程，不被当成失联。"""
+        tf = Path(self._tmp.name) / "tasks_first_bad.json"
+        tf.write_text(json.dumps([
+            {"id": "bad1", "cmd": [str(Path(self._tmp.name) / "no-such-binary")]},
+            {"id": "ok2", "cmd": [sys.executable, "-c", "print('ok')"]},
+        ]), encoding="utf-8")
+        started: list = []
+        orig_start = LE.EphemeralTracker.start
+        with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True, "warnings": []})), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True), \
+                mock.patch.object(LE.EphemeralTracker, "start", autospec=True, side_effect=lambda self: started.append(1) or orig_start(self)):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-firstbad", "--continue-on-fail", "--tasks-file", str(tf)])
+        self.assertEqual(rc, 127)
+        self.assertEqual(len(started), 1, "首条启动失败后应由第二条起心跳")
+
+    @unittest.skipUnless(hasattr(signal, "SIGINT") and threading.current_thread() is threading.main_thread(), "需要主线程收信号")
+    def test_cli_batch_unassign_delay_ctrl_c_skips_release(self):
+        """审查回归：batch --unassign-delay 正常跑完进入产物拉取宽限期后，Ctrl+C 照提示中断并跳过释放。"""
+        unassigned: list[bool] = []
+        tf = Path(self._tmp.name) / "tasks_delay.json"
+        tf.write_text(json.dumps([{"id": "d1", "cmd": [sys.executable, "-c", "print('ok')"]}]), encoding="utf-8")
+        timer = threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT))
+        with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True, "warnings": []})), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
+            timer.start()
+            try:
+                LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                         "--host-id", "colab-delay", "--unassign", "--unassign-delay", "4", "--tasks-file", str(tf)])
+            finally:
+                timer.cancel()
+        self.assertEqual(unassigned, [], "宽限期里 Ctrl+C 应跳过释放")
+
+    # ---- 切换时刻的状态归属（#578 整体收口）：任务代次 + 终态已上报 ----
+
+    def _srv_post(self, t0: float, sent: list, fail_next=None):
+        t_cur = [t0]
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            if fail_next is not None and fail_next(body):
+                return 503, {"error": "模拟看板暂时不可达"}
+            t_cur[0] += 10.0
+            sent.append(json.loads(json.dumps(body)))
+            resp, _ = EP.push(body, who="alice", t=t_cur[0])
+            return 200, resp
+        return post, t_cur
+
+    def test_switch_trim_keeps_unacked_terminal_drops_queued_first(self):
+        """载荷裁剪：刚结束、终态还没被看板确认的任务绝不裁；超限先删排队声明。沿真实 EP.push 核对终态与用量照常落下。"""
+        long_dir = "/content/drive/MyDrive/" + "产" * 230
+        j0 = "排队任务" * 20 + "000"
+        queued = [{"id": "排队任务" * 20 + "{:03d}".format(i), "artifact_dir": long_dir, "est_min": 60.0} for i in range(1, 128)]
+        sent: list = []
+        post, _ = self._srv_post(1793990000.0, sent)
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_test", project="proj-a", host_id="colab-trim",
+                                     job=j0, interval=999, queued_jobs=queued, task_total=128, artifact_dir=long_dir,
+                                     poster=post)
+            tr.push_once()
+            tr.finish_job(ok=True, rc=0, handover_grace=600)
+        body = sent[-1]
+        self.assertLessEqual(len(json.dumps(body, ensure_ascii=False).encode("utf-8")), LE.PUSH_MAX_BYTES)
+        st = {j["id"]: j["status"] for j in body["jobs"]}
+        self.assertEqual(st.get(j0), "done", "终态未确认前不得从载荷里裁掉")
+        self.assertIn("queued", st.values(), "只删超出部分的排队声明")
+        rows = [r for r in _usage_rows("colab-trim") if r.get("n") == j0]
+        self.assertEqual([r["st"] for r in rows], ["done"])
+        self.assertEqual(getattr(tr, "_unacked", None), {}, "看板确认后终态不再受保护")
+
+    def test_switch_batch_rejects_worst_case_payload_before_start(self):
+        """载荷裁剪：batch 启动前按最坏情况（全部终态 + 末行）估算载荷，超 128 KiB 直接拒绝（退出码 2、零心跳、不跑命令）。"""
+        marker = Path(self._tmp.name) / "ran.txt"
+        long_dir = "/content/drive/MyDrive/" + "产" * 230
+        tf = Path(self._tmp.name) / "tasks_huge.json"
+        tf.write_text(json.dumps([
+            {"id": "长任务名" * 30 + "{:03d}".format(i), "artifact_dir": long_dir,
+             "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'a').write('1')"]}
+            for i in range(128)
+        ], ensure_ascii=False), encoding="utf-8")
+        posts: list = []
+        with mock.patch.object(LE, "post_push", side_effect=lambda *a, **k: posts.append(1) or (200, {"ok": True})), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-huge", "--tasks-file", str(tf)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(posts, [])
+        self.assertFalse(marker.exists())
+
+    def test_switch_sample_from_previous_job_not_counted_into_next(self):
+        """后台采样归属：采样开始时还是上一条任务，回写时已切到下一条（任务代次变了），这份样本不计入下一条的均值与峰值。"""
+        hot = [{"index": 0, "uuid": "GPU-a", "name": "A100", "util": 90.0, "mem_used": 24000.0, "mem_total": 40000.0}]
+        holder: dict = {}
+
+        def gpus_side():
+            tr = holder.get("tr")
+            if tr is not None and holder.pop("interleave", False):
+                tr.finish_job(ok=True, rc=0, push=False)
+                tr.begin_next_job("j2", push=False)
+            return hot
+
+        with mock.patch.object(LE, "collect_gpus", side_effect=gpus_side), \
+                mock.patch.object(LE, "collect_mem", return_value={"used_gb": 20.0, "limit_gb": 80.0}):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_t", project="proj-a", host_id="colab-gen",
+                                     job="j1", gpus=[0], interval=999, poster=lambda *a, **k: (200, {"ok": True}))
+            holder["tr"] = tr
+            holder["interleave"] = True
+            tr._sample_once()
+        with tr._lock:
+            snap = tr._snapshot_active_job_unlocked()
+        self.assertEqual(snap["id"], "j2")
+        self.assertIsNone(snap["util_mean"])
+        self.assertIsNone(snap["vram_peak"])
+        self.assertIsNone(snap["ram_peak"])
+
+    def test_switch_resume_batch_keeps_planned_total(self):
+        """续接时的计划总数：首批 --batch-total 5，续接批省略时保留会话里的 N；已开跑数 + 本批超过 N 时取大者。"""
+        sess = str(Path(self._tmp.name) / "sess_total.json")
+        sent: list = []
+        post, t_cur = self._srv_post(1794000000.0, sent)
+        base = ["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                "--host-id", "colab-total", "--keep-vm", "--session-file", sess]
+        ok = "{} -c pass".format(sys.executable)
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            self.assertEqual(LE.main(base + ["--batch-total", "5", "--task", "a1::" + ok]), 0)
+            self.assertEqual(LE.main(base + ["--task", "a2::" + ok]), 0)
+            tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-total"]["task_progress"]
+            self.assertEqual((tp["done"], tp["total"]), (2, 5))
+            self.assertEqual(LE.main(base + ["--task=a{}::{}".format(i, ok) for i in range(3, 7)]), 0)
+            tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-total"]["task_progress"]
+            self.assertEqual((tp["done"], tp["total"]), (6, 6))
+
+    def test_switch_resume_batch_over_instance_limit_rejected(self):
+        """续接时的计划总数：本实例之前已开跑数 + 本批超过单实例上限 128 时启动前拒绝。"""
+        sess = str(Path(self._tmp.name) / "sess_over.json")
+        Path(sess).write_text(json.dumps({"project": "proj-a", "host_id": "colab-over", "instance_id": "run-over",
+                                          "started_at": 1794000000.0, "job_ids": ["old{:03d}".format(i) for i in range(127)]}), encoding="utf-8")
+        posts: list = []
+        with mock.patch.object(LE, "post_push", side_effect=lambda *a, **k: posts.append(1) or (200, {"ok": True})), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-over", "--keep-vm", "--session-file", sess,
+                          "--task", "x1::true", "--task", "x2::true"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(posts, [])
+
+    def test_switch_keep_vm_handover_heartbeat_retried_until_acked(self):
+        """交棒：--keep-vm 收尾的交棒心跳带着本条终态，第一次没送到就在收尾预算内重发，直到看板确认，不让任务被当成失联。"""
+        sent: list = []
+        failed_once: list = []
+
+        def fail_first_terminal(body):
+            if not failed_once and any(j.get("status") == "done" for j in body.get("jobs") or []):
+                failed_once.append(1)
+                return True
+            return False
+
+        post, t_cur = self._srv_post(1794010000.0, sent, fail_next=fail_first_terminal)
+        sess = str(Path(self._tmp.name) / "sess_ack.json")
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main(["run", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-ack", "--job", "k1", "--keep-vm", "--session-file", sess,
+                          "--", sys.executable, "-c", "print('ok')"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(failed_once, [1])
+        h = {x["id"]: x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-ack"]
+        self.assertTrue(h["worker_up"])
+        self.assertIsNotNone(h["handover_until"])
+        self.assertEqual([r["name"] for r in h["done"]], ["k1"])
+
+    @unittest.skipUnless(os.name == "posix" and threading.current_thread() is threading.main_thread(), "需要 POSIX 主线程收信号")
+    def test_switch_batch_signal_during_heartbeat_start_forwarded(self):
+        """信号转发：batch 首条子进程已起、心跳还在起步（首跳等待）时收到 SIGTERM，立刻转给子进程并中止整批，不等任务自然跑完。"""
+        tf = Path(self._tmp.name) / "tasks_sig_start.json"
+        marker = Path(self._tmp.name) / "sig2.txt"
+        tf.write_text(json.dumps([
+            {"id": "long1", "cmd": [sys.executable, "-c", "import time; time.sleep(12)"]},
+            {"id": "n2", "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('1')"]},
+        ]), encoding="utf-8")
+        orig_start = LE.EphemeralTracker.start
+        sent: list = []
+
+        def start_and_sig(self_):
+            os.kill(os.getpid(), signal.SIGTERM)
+            orig_start(self_)
+
+        prev = signal.signal(signal.SIGTERM, lambda *_a: None)   # 兜底：别让默认处理器结束测试进程
+        try:
+            with mock.patch.object(LE, "post_push", side_effect=lambda u, t, b, **k: sent.append(b) or (200, {"ok": True})), \
+                    mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                    mock.patch.object(LE, "unassign_runtime", return_value=True), \
+                    mock.patch.object(LE.EphemeralTracker, "start", autospec=True, side_effect=start_and_sig):
+                t0 = time.monotonic()
+                rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                              "--host-id", "colab-sigstart", "--grace", "2", "--continue-on-fail", "--tasks-file", str(tf)])
+                elapsed = time.monotonic() - t0
+        finally:
+            signal.signal(signal.SIGTERM, prev)
+        self.assertEqual(rc, 143)
+        self.assertLess(elapsed, 8.0, "信号应立即转给在跑子进程")
+        self.assertFalse(marker.exists())
+        self.assertTrue(sent[-1]["closing"])
+
+    @unittest.skipUnless(os.name == "posix" and threading.current_thread() is threading.main_thread(), "需要 POSIX 主线程收信号")
+    def test_switch_run_sigint_during_heartbeat_start_forwarded(self):
+        """信号转发：run 子进程已起、心跳还在起步时按 Ctrl+C，同样转给子进程并走统一收尾，不把异常抛出去丢下子进程。"""
+        sent: list = []
+        orig_start = LE.EphemeralTracker.start
+
+        def start_and_int(self_):
+            os.kill(os.getpid(), signal.SIGINT)
+            orig_start(self_)
+
+        with mock.patch.object(LE, "post_push", side_effect=lambda u, t, b, **k: sent.append(b) or (200, {"ok": True})), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True), \
+                mock.patch.object(LE.EphemeralTracker, "start", autospec=True, side_effect=start_and_int):
+            t0 = time.monotonic()
+            try:
+                rc = LE.main(["run", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                              "--host-id", "colab-runint", "--job", "r1", "--grace", "2",
+                              "--", sys.executable, "-c", "import time; time.sleep(12)"])
+            except KeyboardInterrupt:
+                rc = None
+            elapsed = time.monotonic() - t0
+        self.assertIsNotNone(rc, "Ctrl+C 不应越过统一收尾抛出")
+        self.assertNotEqual(rc, 0)
+        self.assertLess(elapsed, 8.0)
+        self.assertTrue(sent[-1]["closing"])
+
+    @unittest.skipUnless(os.name == "posix" and threading.current_thread() is threading.main_thread(), "需要 POSIX 主线程收信号")
+    def test_switch_batch_signal_between_jobs_still_releases(self):
+        """释放：两条任务之间收到的 SIGTERM 是“停下这批”，不是“宽限期里取消释放”；--unassign-delay 到点照常释放。"""
+        unassigned: list = []
+        tf = Path(self._tmp.name) / "tasks_gap_sig.json"
+        tf.write_text(json.dumps([
+            {"id": "g1", "cmd": [sys.executable, "-c", "print('g1')"]},
+            {"id": "g2", "cmd": [sys.executable, "-c", "print('g2')"]},
+        ]), encoding="utf-8")
+        orig_fj = LE.EphemeralTracker.finish_job
+
+        def fj_then_sig(self_, *a, **k):
+            orig_fj(self_, *a, **k)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        prev = signal.signal(signal.SIGTERM, lambda *_a: None)
+        try:
+            with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True})), \
+                    mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                    mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True), \
+                    mock.patch.object(LE.EphemeralTracker, "finish_job", autospec=True, side_effect=fj_then_sig):
+                rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                              "--host-id", "colab-gapsig", "--unassign-delay", "0.5", "--tasks-file", str(tf)])
+        finally:
+            signal.signal(signal.SIGTERM, prev)
+        self.assertEqual(rc, 143)
+        self.assertEqual(unassigned, [True])
+
+    def test_switch_batch_defaults_apply_to_every_job(self):
+        """切换时刻的默认值：batch 的 --artifact-dir、--est 是整批默认，后续任务没写时照样带上，不在换下一条时被清空。"""
+        sent: list = []
+        post, _ = self._srv_post(1794020000.0, sent)
+        ok = "{} -c pass".format(sys.executable)
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-defaults", "--artifact-dir", "/content/drive/MyDrive/runs/x", "--est", "17",
+                          "--task", "d1::" + ok, "--task", "d2::" + ok])
+        self.assertEqual(rc, 0)
+        last = {j["id"]: j for j in sent[-1]["jobs"]}
+        for jid in ("d1", "d2"):
+            self.assertEqual(last[jid]["artifact_dir"], "/content/drive/MyDrive/runs/x", jid)
+            self.assertEqual(last[jid]["est_min"], 17.0, jid)
+
+    def test_switch_batch_log_dir_one_file_per_job(self):
+        """切换时刻的日志归属：--log-dir 按任务各写一个文件，非 ASCII 或含 / 的 id 也不会撞到同一个文件。"""
+        log_dir = Path(self._tmp.name) / "logs"
+        with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True})), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-logs", "--log-dir", str(log_dir),
+                          "--task", "实验一::{} -c \"print('one')\"".format(sys.executable),
+                          "--task", "实验二::{} -c \"print('two')\"".format(sys.executable),
+                          "--task", "a/b::{} -c \"print('ab')\"".format(sys.executable)])
+        self.assertEqual(rc, 0)
+        files = sorted(log_dir.iterdir())
+        self.assertEqual(len(files), 3)
+        self.assertEqual(sorted(f.read_text(encoding="utf-8").strip() for f in files), ["ab", "one", "two"])
+
+    def test_switch_session_rejects_job_over_instance_limit_before_body(self):
+        """Notebook 会话：第 129 个不同任务在交出用户代码之前就拒绝，不让任务体在心跳被 400 拒收的状态下跑。"""
+        ran: list = []
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-sess-cap",
+                            interval=999, poster=lambda *a, **k: (200, {"ok": True})) as sess:
+                for i in range(LE.JOBS_MAX):
+                    with sess.job("t{:03d}".format(i)):
+                        pass
+                with self.assertRaises(ValueError):
+                    with sess.job("t-over"):
+                        ran.append(1)
+        self.assertEqual(ran, [])
+
+    def test_switch_session_trim_keeps_progress_on_board(self):
+        """Notebook 会话：历史终态多到要裁载荷时，看板仍按同实例合并保留已确认的终态，k/N 不回退。"""
+        long_dir = "/content/drive/MyDrive/" + "产" * 230
+        sent: list = []
+        post, t_cur = self._srv_post(1794030000.0, sent)
+        n = 128
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-sess-trim",
+                            interval=999, task_total=n, poster=post) as sess:
+                for i in range(n):
+                    with sess.job("会话任务" * 20 + "{:03d}".format(i), artifact_dir=long_dir):
+                        pass
+        self.assertTrue(any(len(json.dumps(b, ensure_ascii=False).encode("utf-8")) > 100 * 1024 for b in sent))
+        h = {x["id"]: x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-sess-trim"]
+        self.assertEqual(h["task_progress"]["done"], n)
+
+    # ---- 同名重跑：客户端与服务端统一按任务 id 计 ----
+
+    def test_same_id_rerun_flushes_previous_terminal_first(self):
+        """同名重跑：上一次运行的终态第一次没送到，重跑前先重发到看板确认，失败那次与重跑那次各记一条用量。"""
+        sent: list = []
+        fails: list = []
+
+        def fail_first_failed(body):
+            if not fails and any(j.get("status") == "failed" for j in body.get("jobs") or []):
+                fails.append(1)
+                return True
+            return False
+
+        post, t_cur = self._srv_post(1794040000.0, sent, fail_next=fail_first_failed)
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-rerun",
+                            interval=999, poster=post) as sess:
+                with self.assertRaises(RuntimeError):
+                    with sess.job("exp1"):
+                        raise RuntimeError("第一次跑挂了")
+                self.assertEqual(fails, [1])
+                with sess.job("exp1"):
+                    pass
+        sts = [r["st"] for r in _usage_rows("colab-rerun") if r.get("n") == "exp1"]
+        self.assertEqual(sorted(sts), ["done", "failed"], "失败那次的终态不得被同名重跑吞掉")
+
+    def test_same_id_rerun_refused_when_previous_terminal_undelivered(self):
+        """同名重跑：上一次运行的终态在收尾预算内始终送不到看板，就拒绝重跑并写清原因与处理办法，不进任务体。"""
+        ran: list = []
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            if any(j.get("status") in ("done", "failed") for j in body.get("jobs") or []):
+                return 503, {"error": "模拟看板不可达"}
+            return 200, {"ok": True}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_t", project="proj-a", host_id="colab-norerun",
+                                     interval=999, finish_budget=1.5, poster=post)
+            sess = LE.EphemeralSession(tr)
+            with sess.job("exp1"):
+                pass
+            with self.assertRaises(RuntimeError) as cm:
+                with sess.job("exp1"):
+                    ran.append(1)
+        self.assertEqual(ran, [])
+        self.assertIn("exp1", str(cm.exception))
+        self.assertIn("换一个任务 id", str(cm.exception))
+
+    def test_resume_counts_distinct_job_ids_not_runs(self):
+        """续接计数按不同任务 id：计划 exp1、exp2（N=2），exp1 失败后同名重试成功再跑 exp2，看板 2/2 而不是 2/3。"""
+        sess_path = str(Path(self._tmp.name) / "sess_ids.json")
+        sent: list = []
+        post, t_cur = self._srv_post(1794050000.0, sent)
+        base = ["run", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                "--host-id", "colab-ids", "--keep-vm", "--session-file", sess_path]
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            self.assertEqual(LE.main(base + ["--job", "exp1", "--batch-total", "2", "--", sys.executable, "-c", "raise SystemExit(1)"]), 1)
+            self.assertEqual(LE.main(base + ["--job", "exp1", "--", sys.executable, "-c", "pass"]), 0)
+            self.assertEqual(LE.main(base + ["--job", "exp2", "--", sys.executable, "-c", "pass"]), 0)
+        self.assertNotIn("lm_tok", Path(sess_path).read_text(encoding="utf-8"))
+        tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-ids"]["task_progress"]
+        self.assertEqual((tp["done"], tp["total"]), (2, 2))
+
+    def test_session_failed_then_same_id_retry_ok_finishes_ok(self):
+        """同名重跑：Notebook 会话里 exp1 失败后同名重试成功，整段会话按任务 id 的最终结果收尾为正常结束。"""
+        sent: list = []
+        post, _ = self._srv_post(1794060000.0, sent)
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-retry-ok",
+                            interval=999, poster=post) as sess:
+                try:
+                    with sess.job("exp1"):
+                        raise RuntimeError("第一次跑挂了")
+                except RuntimeError:
+                    pass
+                with sess.job("exp1"):
+                    pass
+        self.assertTrue(sent[-1]["closing"])
+        self.assertEqual(sent[-1]["release_reason"], "任务正常结束")
+
+    def test_batch_continue_on_fail_last_ok_still_enters_fail_grace(self):
+        """batch 收尾看整批结果：--continue-on-fail 下前序失败、末条成功，整批退出码非 0 就进失败保修期，不直接释放；末条照旧记完成。"""
+        sent: list = []
+        unassigned: list = []
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+            t0 = time.monotonic()
+            rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                          "--host-id", "colab-batch-grace", "--continue-on-fail", "--fail-grace", "1.5", "--unassign",
+                          "--task", "f1::{} -c \"raise SystemExit(7)\"".format(sys.executable),
+                          "--task", "ok2::{} -c pass".format(sys.executable)])
+        self.assertEqual(rc, 7)
+        self.assertTrue(any(b.get("grace_until") for b in sent), "整批有失败应先进失败保修期")
+        self.assertEqual(len(unassigned), 1)
+        self.assertGreaterEqual(unassigned[0] - t0, 1.4, "保修期满才释放")
+        last = {j["id"]: j["status"] for j in sent[-1]["jobs"]}
+        self.assertEqual(last, {"f1": "failed", "ok2": "done"})
+
+    def test_same_id_rerun_within_same_second_waits_for_next_start_second(self):
+        """同名重跑太快：离上次开跑不到 1 秒就等到下一秒再开跑，服务端用量去重键（任务 id + 起点秒）区分得开两次运行。"""
+        sent: list = []
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            resp, _ = EP.push(body, who="alice", t=time.time())
+            return 200, resp
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-fastrerun",
+                            interval=999, poster=post) as sess:
+                try:
+                    with sess.job("exp1"):
+                        raise RuntimeError("立刻失败")
+                except RuntimeError:
+                    pass
+                with sess.job("exp1"):
+                    pass
+        starts = sorted({j["start_ts"] for b in sent for j in b["jobs"] if j["id"] == "exp1" and j.get("start_ts")})
+        self.assertEqual(len(starts), 2)
+        self.assertGreaterEqual(starts[1] - starts[0], 1.0)
+        sts = sorted(r["st"] for r in _usage_rows("colab-fastrerun") if r.get("n") == "exp1")
+        self.assertEqual(sts, ["done", "failed"])
+
+    def test_same_id_rerun_lost_running_heartbeat_still_new_run(self):
+        """同名重跑：新一次运行的 running 心跳没送到、以同样的终态结束时，服务端 10 秒容差不得把它当成上一次终态的重试吞掉。"""
+        sent: list = []
+        state = {"rerun": False, "dropped": False}
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            if state["rerun"] and not state["dropped"] and any(j.get("status") == "running" for j in body.get("jobs") or []):
+                state["dropped"] = True
+                return 503, {"error": "模拟一次丢包"}
+            sent.append(json.loads(json.dumps(body)))
+            try:
+                resp, _ = EP.push(body, who="alice", t=time.time())
+            except EP.EphemeralError as e:
+                return e.code, {"error": str(e)}
+            return 200, resp
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-tolerance",
+                            interval=999, poster=post) as sess:
+                with sess.job("exp1"):
+                    pass
+                state["rerun"] = True
+                with sess.job("exp1"):
+                    pass
+        self.assertTrue(state["dropped"])
+        rows = [r for r in _usage_rows("colab-tolerance") if r.get("n") == "exp1"]
+        self.assertEqual([r["st"] for r in rows], ["done", "done"], "第二次运行的用量不得丢失")
+
+    def test_handover_heartbeat_between_jobs_is_time_bounded(self):
+        """任务交接时的同步心跳有墙钟预算：看板慢响应时 finish_job / begin_next_job 不无限等，批次能回到停止检查。"""
+        def slow(url, token, body, timeout=15.0, ca=None):
+            time.sleep(4.0)
+            return 200, {"ok": True}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_t", project="proj-a", host_id="colab-slow",
+                                     job="s1", interval=999, push_timeout=0.2, poster=slow)
+            t0 = time.monotonic()
+            tr.finish_job(ok=True, rc=0, handover_grace=600)
+            t1 = time.monotonic()
+            tr.begin_next_job("s2")
+            t2 = time.monotonic()
+        self.assertLess(t1 - t0, 2.0, "finish_job 的交接心跳应在预算内返回")
+        self.assertLess(t2 - t1, 2.0, "begin_next_job 的交接心跳应在预算内返回")
+
 
 if __name__ == "__main__":
     unittest.main()
