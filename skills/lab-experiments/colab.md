@@ -153,6 +153,9 @@
      - **原地接管热续跑**：收到唤醒后若确认是脚本小 bug，可直接在当前实例改代码并向 `labmon_ephemeral.py` 发 `SIGINT`/`SIGTERM` 中断保修（会上报终态并**跳过 `unassign`**，保留热盘与缓存），随即原地重跑；
      - **提前止损与超时兜底**：若确认不再复用，直接执行远程停止（`POST /api/ephemeral/<host_id>/stop`）或在 `colab stop` 收尾，客户端下次心跳收到 `action: "stop"` 会立刻中止保修并 `unassign`；无人接管则在保修期满自动 `unassign` 防空烧。
      - 若同时传 `--unassign-delay 300 --fail-grace 900`：正常完成走 300 秒产物拉取宽限，非零失败走 900 秒失败热停保修。
+   - **同 `host_id` 顺序复用多任务与交棒保活（`batch` / `run --keep-vm` / `release`，#578）**：同一热实例已加载大模型权重/环境、需连续跑多条实验时，避免每条任务释放重建重复抢卡：
+     - **单进程顺序模式（推荐，全程持续心跳不断连）**：`python3 /content/labmon_ephemeral.py batch --project proj-a --host-id colab-a100-01 --task "s0::python3 train.py --seed 0" --task "s1::python3 train.py --seed 1" --unassign`（或 `--tasks-file tasks.json`，可选 `--continue-on-fail`、`--fail-grace 900`）；看板同一主机卡片连续显示 `k/N 完` 与当前运行任务，全部跑完或收到远程 `stop` 时才统一释放标 `released=true`。
+     - **跨进程交棒复用模式**：前序任务带 `--host-id colab-a100-01 --keep-vm --batch-total 3`（可选 `--handover-grace 600`），跑完不释放 VM 并以 `closing=false` 进入蓝色「待交棒」态（本地临时会话文件仅存 `instance_id`/`started_at` 等元数据，绝不存令牌），下一条同 `--host-id` 任务自动续接同一实例并合并历史进度，最后一条任务**务必不带 `--keep-vm` 并加 `--unassign`**，或显式执行 `labmon_ephemeral.py release --project proj-a --host-id colab-a100-01 --unassign` 统一释放；**空烧风险提示**：跨进程 `--keep-vm` 交棒期间容器内无保活进程存活，看板远程 `stop` 需等下一进程接入才生效，交棒等待超时后服务端自动标 `released=true` 仅收尾看板状态、**不会替 VM 调用 `unassign`**，若中途放弃后续任务请立即在本机执行 `colab stop` 并确认活跃实例归零。
 5. **事后零中断补挂在跑进程（`attach` 子命令）**：若训练已直接启动但启动时漏包 `labmon_ephemeral.py run`、或开卡后才补做 `labmon project push`（本机执行 `labmon colab sync` 看到活跃实例多于看板在线实例时也会给出提示），无需重启训练，直接在实例内用 `attach` 补挂监控（与 `run` 共用全部公共参数，复用 10s 采样、多入口主备心跳、远程 `stop` 与 `--unassign`/`--unassign-delay`）：
    ```bash
    python3 /content/labmon_ephemeral.py attach \

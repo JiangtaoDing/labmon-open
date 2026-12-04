@@ -716,12 +716,53 @@ function ephemeralGrace(h, now) {
   const short = rem > 0 ? `失败保修 剩 ${dur(rem)}` : "失败保修到期";
   return {until, rem, text, short};
 }
-// 临时主机统一终态与阶段判定（两页共用，#366、#570、#576）：区分在线 / 准备阶段 / 失败保修中 / 已释放（主动结束或 --unassign）/ 意外离线
+// 临时主机同 host_id 多任务交棒待命状态（两页共用，#578）：仅在线、未释放、非保修态且带有效 handover_until 时生效
+function ephemeralHandover(h, now) {
+  if (!h?.ephemeral) return null;
+  const up = !!(h?.worker_up ?? h?.ok);
+  if (!up || h?.released || ephemeralGrace(h, now)) return null;
+  if (h?.handover_until == null || !Number.isFinite(Number(h.handover_until))) return null;
+  const until = Number(h.handover_until);
+  const ref = now != null ? Number(now) : (typeof D !== "undefined" && D?.generated != null ? Number(D.generated) : Date.now() / 1000);
+  const rem = Math.max(0, until - ref);
+  const text = rem > 0 ? `交棒待命中（剩余 ${dur(rem)}，等待下一条任务接入）` : "交棒等待即将超时";
+  const short = rem > 0 ? `待交棒 ${dur(rem)}` : "交棒超时";
+  return {until, rem, text, short};
+}
+// 临时主机同 host_id 顺序多任务进度唯一格式化（两页共用，#578）：单任务返回 null，多任务返回 {done, failed, running, queued, total, current, short, text, tip}
+function ephemeralTasksInfo(h) {
+  const tp = h?.task_progress;
+  if (!h?.ephemeral || !tp || typeof tp !== "object") return null;
+  const total = Number(tp.total || 0);
+  if (!Number.isFinite(total) || total < 2) return null;
+  const done = Math.max(0, Number(tp.done || 0));
+  const failed = Math.max(0, Number(tp.failed || 0));
+  const running = Math.max(0, Number(tp.running || 0));
+  const queued = Math.max(0, Number(tp.queued || 0));
+  const current = tp.current ? String(tp.current) : "";
+  const short = `${done}/${total} 完${failed ? ` · ${failed}败` : ""}`;
+  const text = `多任务 ${done}/${total} 完成${failed ? `（失败 ${failed}）` : ""}${current ? ` · 当前 ${current}` : ""}`;
+  const lines = [
+    `同实例多任务顺序复用：已完成 ${done}/${total}`,
+    failed ? `失败：${failed} 条` : "",
+    running ? `运行中：${current || `${running} 条`}` : "",
+    queued ? `待执行：${queued} 条` : "",
+  ].filter(Boolean);
+  return {done, failed, running, queued, total, current, short, text, tip: lines.join("\n")};
+}
+function ephemeralTasksBadge(h) {
+  const tp = ephemeralTasksInfo(h);
+  if (!tp) return "";
+  return `<span class="badge b-info" ${tip(tp.tip)}>${esc(tp.short)}</span>`;
+}
+// 临时主机统一终态与阶段判定（两页共用，#366、#570、#576、#578）：区分在线 / 失败保修中 / 交棒待命 / 准备阶段 / 已释放（主动结束或 --unassign）/ 意外离线
 function ephemeralState(h, now) {
   const up = !!(h?.worker_up ?? h?.ok);
   if (up) {
     const gr = ephemeralGrace(h, now);
     if (gr) return {kind: "grace", phase: "grace", label: gr.short, short: "保修中", badgeCls: "b-warn", tip: `${gr.text}\n保修截止：${ts(gr.until)}`, grace: gr};
+    const ho = ephemeralHandover(h, now);
+    if (ho) return {kind: "handover", label: ho.short, short: "待交棒", badgeCls: "b-info", tip: `${ho.text}\n交棒截止：${ts(ho.until)}`, handover: ho};
     const ph = ephemeralPhase(h);
     if (ph && ph.key !== "running") {
       const ageLine = h?.age != null ? `\n${Math.round(h.age)} 秒前上报` : "";

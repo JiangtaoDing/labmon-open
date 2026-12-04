@@ -781,13 +781,16 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
         if h.get("pool"):                          # 算力池（#24）：合成主机，没有卡；连没连上看代读池车道的那台
             o.p(f"  {name}：交给池、还没放到哪台的清单在这里等" + ("" if h.get("ok") else f"；这一轮没读到池里的清单（{h.get('error') or '代读的主机连不上'}）"))
             continue
-        if h.get("ephemeral"):                     # 推模式临时主机（#213、#366、#570、#576）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
+        if h.get("ephemeral"):                     # 推模式临时主机（#213、#366、#570、#576、#578）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
             if h.get("ok"):
                 gu = h.get("grace_until")
+                hu = h.get("handover_until")
                 now_t = snap.get("generated") or time.time()
                 ph = EP.effective_phase(h.get("phase"), online=True, grace_until=gu)
                 if gu is not None and float(gu) > now_t:
                     st = f"在线（失败保修中，剩 {fmt_dur(float(gu) - now_t)}）"
+                elif hu is not None and float(hu) > now_t:
+                    st = f"在线（待交棒，剩 {fmt_dur(float(hu) - now_t)}）"
                 elif not EP.is_running_phase(ph):
                     st = f"在线（{EP.phase_label(ph)}）"
                 else:
@@ -796,6 +799,14 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
                 st = f"已释放（{h['release_reason']}）" if h.get("release_reason") else "已释放"
             else:
                 st = f"已离线：{h.get('error') or '离线'}"
+            tp = h.get("task_progress")
+            if isinstance(tp, dict) and (tp.get("total") or 0) >= 2:
+                tp_s = f"多任务 {tp.get('done', 0)}/{tp['total']} 完成"
+                if tp.get("failed"):
+                    tp_s += f"（失败 {tp['failed']}）"
+                if tp.get("current"):
+                    tp_s += f"，当前 {tp['current']}"
+                st = f"{st}；{tp_s}"
             cards = "，".join(_card(g) for g in h.get("gpus") or [])
             mounts = "，".join(
                 f"{m.get('label') or m['path']} 剩 {m['avail_gb']:.1f}"
