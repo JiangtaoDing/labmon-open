@@ -624,6 +624,11 @@ module.exports = function register(ctx) {
     ok(stP.kind === "phase" && stP.label === "准备中" && stP.badgeCls === "b-warn", "非 running 阶段在线临时主机应判定为 phase 琥珀态");
     const bRun = run(C, `ephemeralPhaseBadge({phase: "running"})`);
     ok(bRun === "", "running 阶段不额外渲染冗余阶段徽标");
+    // 总览任务表与调度卡共用的 etaOf：准备阶段不拿 worker 推演或估时补一个预计结束（#576 审查）
+    const etaRun = run(C, `(() => { const h = D.hosts.find(h => h.id === "colab-t4-01"); return etaOf({...h.status.running[0], phase: "running", h}); })()`);
+    ok(etaRun && etaRun.ts > 0, "running 阶段照常有预计结束（对照）");
+    const etaStage = run(C, `(() => { const h = D.hosts.find(h => h.id === "colab-t4-01"); return etaOf({...h.status.running[0], h}); })()`);
+    ok(etaStage === null, `准备阶段 etaOf 应为空：${JSON.stringify(etaStage)}`);
 
     // 2) 总览主机卡片、主机详情页顶部条与我的 Colab 列表展示阶段标签
     const homeHtml = page(C, "#/");

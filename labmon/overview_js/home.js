@@ -628,6 +628,8 @@ function etaOf(j) {
     if (j.est_min && t0) return at(t0 + j.est_min * 60, "清单估时");
     return null;
   }
+  const ph = ephemeralPhase(j);
+  if (ph && ph.key !== "running") return null;    // 临时主机准备阶段（#576）不推演结束，也不拿 worker 推演或估时补一个
   if (p.eta_ts) return at(p.eta_ts, p.eta_source || "项目看板");
   const r = planLanes(j.h || {}).flatMap(l => l.jobs).find(x => x.run && x.name === j.name);
   if (r?.t1) return at(r.t1, "worker 推演");

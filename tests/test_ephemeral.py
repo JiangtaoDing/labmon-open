@@ -4137,6 +4137,24 @@ class EphemeralPhaseTest(unittest.TestCase):
         self.assertFalse(any(k.startswith("noprogress:") for k in keys2), f"staging 不应触发 noprogress：{keys2}")
         self.assertIn(f"log_silent:dl_stuck:{int(t0)}:1h", keys2, f"staging 日志静默 90m 应触发 log_silent:1h 阶梯：{keys2}")
 
+    def test_first_seen_in_staging_with_zero_progress_still_deducts_prep(self):
+        """审查回归：第一次采到就在 staging 且带 0/N 进度，准备耗时照样扣掉，切回 running 不立刻超估时、不误报 noprogress。"""
+        t0 = 1793950000.0
+        t_stage = t0 + 40 * 60
+        EP.push({"project": "proj-a", "host_id": "colab-zero", "instance_id": "inst-zero", "phase": "staging", "started_at": t0,
+                 "jobs": [{"id": "j_zero", "status": "running", "start_ts": t0, "est_min": 5.0, "progress": [0, 100], "log_mtime": t_stage}]},
+                who="alice", t=t_stage)
+        self._collect_snap(t_stage)
+        t_run = t_stage + 60
+        EP.push({"project": "proj-a", "host_id": "colab-zero", "instance_id": "inst-zero", "phase": "running", "started_at": t0,
+                 "jobs": [{"id": "j_zero", "status": "running", "start_ts": t0, "est_min": 5.0, "progress": [0, 100], "log_mtime": t_run}]},
+                who="alice", t=t_run)
+        snap = self._collect_snap(t_run)
+        j = next(x for x in snap["jobs"] if x["id"] == "j_zero")
+        self.assertLess(j["elapsed_min"], 3.0)
+        self.assertIsNone(j.get("overrun_min"))
+        self.assertFalse(any(a["key"].startswith("noprogress:") for a in snap["alerts"]), snap["alerts"])
+
     def test_mid_run_staging_does_not_stretch_progress_rate(self):
         """审查回归：running 已有进度采样后切 staging 一小时再切回，速度与剩余只按切回后的进度算，不把准备耗时摊进速度。"""
         t0 = 1793940000.0

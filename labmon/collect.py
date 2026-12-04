@@ -2118,9 +2118,10 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | No
         if sr["last"] is not None:
             sr["s"] += t - sr["last"]
         elif prep:
-            # 仅在本次运行首次采集即处于准备阶段（created=True）才从 start_ts 起扣；
+            # 仅在本次运行首次采集即处于准备阶段（created=True）才从 start_ts 起扣；带 0/N 这类还没步进的进度也算没开跑（#576 审查）；
             # 运行中途动态切到非 running 阶段时绝不回扣历史已跑时长，仅从本轮起记录准备起点（#576）
-            if created and j.get("start_ts") and t > j["start_ts"] and not j.get("progress"):
+            pr0 = j.get("progress")
+            if created and j.get("start_ts") and t > j["start_ts"] and not (pr0 and pr0[0] > 0):
                 sr["s"] += t - j["start_ts"]
         elif mt and j["start_ts"] < mt < t:
             sr["s"] += t - mt
