@@ -5070,6 +5070,24 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         usage_rows = [r for _, r in DB.query_usage(host="colab-p3-drift")]
         self.assertEqual(len(usage_rows), 1, "抗时钟偏移幂等重试不得在 SQLite usage 表产生重复行")
 
+    def test_merge_heartbeat_does_not_rewrite_history_usage(self):
+        """适配 SQLite 用量表（#625）：merge_jobs 保留的历史终态任务每轮心跳不再整批交给 _keep_usage 开写事务，
+        只写本轮新到终态的那几条；历史行在 usage 表里只有一份。"""
+        now = 1793990000.0
+        base = {"project": "proj-a", "host_id": "colab-hist", "instance_id": "inst-hist", "ttl_s": 180, "merge_jobs": True}
+        done = [{"id": f"h{i}", "status": "done", "start_ts": now - 3600 + i * 60, "end_ts": now - 3600 + i * 60 + 50, "rc": 0} for i in range(20)]
+        EP.push(dict(base, client_t=now, jobs=done), who="alice", t=now)
+        self.assertEqual(len(list(DB.query_usage(host="colab-hist"))), 20)
+        calls: list = []
+        orig = O._keep_usage
+        with mock.patch.object(O, "_keep_usage", side_effect=lambda *a, **k: calls.append(len(a[2])) or orig(*a, **k)):
+            EP.push(dict(base, client_t=now + 10, jobs=[{"id": "n1", "status": "running", "start_ts": now + 5}]), who="alice", t=now + 10)
+            self.assertEqual(calls, [], "只有历史终态、没有新终态的心跳不应写用量")
+            EP.push(dict(base, client_t=now + 20, jobs=[{"id": "n1", "status": "done", "start_ts": now + 5, "end_ts": now + 19, "rc": 0}]),
+                    who="alice", t=now + 20)
+            self.assertEqual(calls, [1], "只写本轮新到终态的那一条")
+        self.assertEqual(len(list(DB.query_usage(host="colab-hist"))), 21)
+
 
 if __name__ == "__main__":
     unittest.main()

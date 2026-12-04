@@ -1029,7 +1029,9 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         save_json(_file(hid), rec)
         if closing and down_at is not None:
             _record_colab_ended_unlocked(rec, float(down_at))
-        _record_usage(rec, jobs, t, replace=bool(settled_to_drop))
+        # merge_jobs 保留的历史终态（本轮没上报、状态也没变）已在 usage 表里：不再每轮整批交给 _keep_usage 开写事务（#578 适配 #625）
+        _record_usage(rec, [j for j in jobs if j["id"] in incoming_ids or (prev_jobs.get(j["id"]) or {}).get("status") != j["status"]],
+                      t, replace=bool(settled_to_drop))
 
         dups = _dup_running_unlocked([r for r in recs if r["host_id"].lower() != hid.lower()], pid, iid, jobs) if state == "online" else []
         warnings = [f"duplicate_job:{jid}" for jid in dups]
