@@ -65,9 +65,9 @@ def vram_tail_ok(hist, r):
     取 vram_kinds 第一档里带 v_back 的用量行（新字段之前的旧行与没用过卡的不算）最近 VRAM_REL_HIST 条：其中任何一条回过卡都不让出；
     没回卡的证据只认完整跑完的（rc "0"、没有重排）：停下重排、人工终止、中途失败的没回卡可能只是后面的 GPU 段没跑到，不算数；够 VRAM_REL_N 条才让出。
     第一档没有记录才看下一档；第一档有记录但不够时不让出（不往粗的档借，宁可晚让）。"""
+    ix = hist_index(hist)
     for kind in vram_kinds(r):
-        key = _C.hist_key(r, kind)
-        rows = [h for h in hist if h.get("v_back") is not None and _C.hist_key(h, kind) == key][-_C.VRAM_REL_HIST:]
+        rows = [h for h in ix.rows(_C.hist_key(r, kind)) if h.get("v_back") is not None][-_C.VRAM_REL_HIST:]
         if rows:
             done = [h for h in rows if h.get("rc") == "0" and not h.get("requeued")]
             return len(done) >= _C.VRAM_REL_N and not any(h["v_back"] for h in rows)
@@ -716,11 +716,14 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None)
     hold = lambda r: r["kind"] == "queue" and _C.is_hold(r["name"])
     sv = starve_s(pol)
     starving = lambda r: now - r["since"] >= sv and not hold(r)
+    keys = None                                    # 各请求的 (没等满防饿死门槛, fair_key)：只在用量变了（放行、成组留下）时重算（#598），不每挑一个全算一遍
     while left:
-        tot = person_use(pol, use)
-        key = lambda r: fair_key(r, focus, pol, use, tot)
-        r = left.pop(min(range(len(left)), key=lambda i: (not starving(left[i]), key(left[i]))))
-        not_owner, puse, not_focus, ratio, _ = key(r)
+        if keys is None:
+            tot = person_use(pol, use)
+            keys = [(not starving(x), fair_key(x, focus, pol, use, tot)) for x in left]
+        i = min(range(len(left)), key=keys.__getitem__)
+        r, (_, k) = left.pop(i), keys.pop(i)
+        not_owner, puse, not_focus, ratio, _ = k
         pk = (pol.get("own") or {}).get(r["project"])
         pw = _person_weight(pol, pk)
         pos = {"n": len(out) + 1, "puse": round(puse, 3), "focus": not not_focus, "ratio": round(ratio, 3)}
@@ -746,6 +749,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None)
         res = place(r)
         if res is None or r.get("code") == "gang_hold":
             use[r["project"]] = use.get(r["project"], 0.0) + (r.get("charge") or 0.0)
+            keys = None
         if res is None:
             continue
         if res[1] and now - r["since"] >= pol["cap"] and not barrier:
@@ -771,6 +775,81 @@ def live_cpu_rows(running, cap, cards=()):
     return out
 
 
+_HIDX = {}           # 用量历史的索引缓存（hist_index）：{(id(hist), id(resets)): (签名, hist, resets, HistIndex)}
+_HIDX_MAX = 8        # 最多留几份（几台 Worker、fit 各一份历史；多了丢最早的）
+
+
+class HistIndex:
+    """一份用量历史（load_hist 的结果，按结束时刻排好）的分组索引（#598）：estimate、cpu_hist_rows 与 duration 按同类的键取行，
+    不再每次调用把整份历史扫一遍（全池几万行 × 每轮每个请求、推演里每个新的同卡并行数各扫一遍，共享模式下一轮要几分钟）。
+    各组里的行保持原来的先后（同整份过滤），结果与逐行过滤一样。
+    - by：hist_keys 的四种键（tag_name、tag、name、queue）→ 行；
+    - ok：项目 → duration 认的行（有用时、跑成功、没被停下重排）；ok_cls：(项目, 同类名) → 其中的同类；
+    - split(项目, 型号)：duration 的同型号 / 别的型号两份（缓存，ratio_dur 的分档 tiers 也挂在它们上面）；
+    - est：estimate 的结果按它的全部输入记下（同一份历史与水印里同类、同提示值的估计一样）。"""
+
+    def __init__(self, rows):
+        self.by, self.ok, self.ok_cls, self._split, self._tiers = {}, {}, {}, {}, {}
+        self.est = {}        # estimate 的结果：同一份历史里同类、同提示值的估计一样（每轮每个请求、推演与 offers 的每个候选都要）
+        for h in rows:
+            ks = _C.hist_keys(h)
+            for k in ks:
+                self.by.setdefault(k, []).append(h)
+            _, proj, bn = ks[2]                    # name 键：(name, 项目, 同类名)
+            if h.get("min") and ran_ok(h) and not h.get("requeued"):
+                self.ok.setdefault(proj, []).append(h)
+                self.ok_cls.setdefault((proj, bn), []).append(h)
+
+    def rows(self, k):
+        """hist_key 为 k 的行（没有为空表；不要改它）。"""
+        return self.by.get(k, ())
+
+    def split(self, proj, model):
+        """duration 认的本项目记录分成 (同型号（没记型号的旧行算同型号）, 别的型号)。"""
+        k = (proj, model)
+        if k not in self._split:
+            ok = self.ok.get(proj, [])
+            self._split[k] = ([h for h in ok if not model or not h.get("gpu") or h["gpu"] == model],
+                              [h for h in ok if model and h.get("gpu") and h["gpu"] != model])
+        return self._split[k]
+
+    def cls(self, proj, cls, model, other=False):
+        """split 的同型号（other 为真时别的型号）里同类（去种子号同名）的行。"""
+        return [h for h in self.ok_cls.get((proj, cls), ()) if bool(model and h.get("gpu") and h["gpu"] != model) == other]
+
+    def tiers(self, hs):
+        """ratio_dur 借比值用：hs（split 给的一份）里有估时、不是占位任务的行，及按 tag、名字前缀、清单分的组。"""
+        c = self._tiers.get(id(hs))
+        if c is None or c[0] is not hs:
+            rated = [h for h in hs if h.get("est_min") and not _C.is_hold(h.get("name"))]
+            by = {}
+            for h in rated:
+                pre = (_C.GROUP_RE.match(h.get("name") or "") or [None])[0]
+                for k in (("tag", h.get("tag")), ("pre", pre), ("q", h.get("root"), h.get("queue"))):
+                    by.setdefault(k, []).append(h)
+            c = self._tiers[id(hs)] = (hs, rated, by)
+        return c[1], c[2]
+
+
+def _hsig(hist):
+    """历史列表的签名：长度与首尾两行的身份。load_hist 每次给新列表、不原地改；测试里原地追加、替换的也认得出变了。"""
+    return (len(hist), id(hist[0]) if hist else None, id(hist[-1]) if hist else None)
+
+
+def hist_index(hist, resets=None):
+    """hist（再按 resets 的水印过滤，同 hist_after_reset）的 HistIndex，同一份历史与水印只建一次（#598）。"""
+    k = (id(hist), id(resets) if resets else 0)
+    c = _HIDX.get(k)
+    sig = (_hsig(hist), _hsig(resets) if resets else None)
+    if c is not None and c[0] == sig and c[1] is hist and c[2] is (resets or None):
+        return c[3]
+    if len(_HIDX) >= _HIDX_MAX:
+        _HIDX.pop(next(iter(_HIDX)))
+    ix = HistIndex(hist_after_reset(hist, resets) if resets else hist)
+    _HIDX[k] = (sig, hist, resets or None, ix)
+    return ix
+
+
 def hist_after_reset(rows, resets):
     """按历史峰值水印（hist_reset.json，#300）过滤早于匹配水印的记录（estimate 与 cpu_hist_rows 唯一实现）：
     - 匹配口径：rule["project"] == h 的项目（同 hist_key），若 rule["tag"] 非空则 h.get("tag") == rule["tag"]，
@@ -784,10 +863,9 @@ def hist_after_reset(rows, resets):
         return rows
     out = []
     for h in rows:
-        proj = h.get("project") or (_C.project_of(h["root"]) if h.get("root") else None)
+        _, proj, hname = _C.hist_key(h, "name")
         t1 = h.get("t1") if h.get("t1") is not None else (h.get("e") or 0)
         htag = h.get("tag")
-        hname = _C.base_name(h.get("name") or "")
         drop = False
         for r in valid:
             if r["project"] != proj:
@@ -822,8 +900,11 @@ def estimate(hist, r, live=None, resets=None):
     其中粗粒度同 tag 档的 OOM 下限仅在该变体在同 tag 同名档尚无自身画像（无跑成功记录、且对该项无有效峰值及自身 OOM）时才回退采纳，避免重变体 OOM 污染已有自身样本的轻变体；
     这一项的估计 = max(上面按顺序取的值, 下限)，提示值写小了的同样抬高。连续 OOM 连续翻倍（每条的 est 已含上一次的下限），封顶照 card_need、ram_need；
     这一档有一次新的跑成功（退出码 0；跑了 5 分钟后被停下、别的错误退出的不算）就回到按实测估。同队列一档的 OOM 不算（同一份清单里可以是完全不同的任务）。来源是下限时 util 为 None。"""
-    if resets:
-        hist = hist_after_reset(hist, resets)
+    ix = hist_index(hist, resets)
+    mk = (r["project"], r.get("tag"), _C.base_name(r["name"]), r.get("root"), r.get("queue"), r.get("cpus"), r.get("vram"), r.get("ram"),
+          tuple((x.get("project"), x.get("tag"), x["name"], x.get("cores_peak"), x.get("give")) for x in live or ()) if r.get("cpus") is not None else None)
+    if mk in ix.est:                              # 输入全在键里（在跑轨迹只在写了 cpus= 时用到）
+        return dict(ix.est[mk])
     keys = ([("tag_name", r["project"], r["tag"], _C.base_name(r["name"])),
              ("tag", r["project"], r["tag"])] if r.get("tag") else []) + [("name", r["project"], _C.base_name(r["name"]))]
     if r.get("queue"):
@@ -838,7 +919,7 @@ def estimate(hist, r, live=None, resets=None):
     shrink = None                                 # 写了 cpus= 时，同 tag 同名 › 同 tag › 同名第一档有峰值的历史：(kind, 中文标签, rows)
     for k in keys:
         kind = k[0]
-        rows = [h for h in hist if _C.hist_key(h, kind) == k]   # hist 按结束时刻排好（load_hist）
+        rows = ix.rows(k)                         # hist 按结束时刻排好（load_hist），索引里各组保持先后
         same = [h for h in rows if ok(h)]
         hrs = peak_rows(same, "ram_peak", rows)
         if hrs and rpeak is None:
@@ -917,7 +998,8 @@ def estimate(hist, r, live=None, resets=None):
         if floor[f][0] > out[f]:
             out[f], out[s] = floor[f]
     out["util"] = v_util if vpeak and out["src"] == vsrc else None
-    return dict(out, cpus=cpu[0], cpu_src=cpu[1], **({"cpus_set": set_} if set_ else {}))
+    ix.est[mk] = dict(out, cpus=cpu[0], cpu_src=cpu[1], **({"cpus_set": set_} if set_ else {}))
+    return dict(ix.est[mk])
 
 
 def cpu_shrink(n, rows):
@@ -1079,18 +1161,18 @@ def same_dur(hs, r, e, k, other=False):
                      "k": round(m / e, 3) if e else None, "cls": cls, "same": True}, max(ms), "同类近 %d 次里最长的" % len(same))
 
 
-def ratio_dur(hs, r, e, k, other=False):
+def ratio_dur(hs, r, e, k, ix, other=False):
     """duration 借别的名字的 实际/估时 那一支（#113）：同 tag › 同名字前缀（GROUP_RE，同看板自动归组）› 同一清单 › 本项目，
     各档取这一档最近 2×RATIO_N 个里按并行数挑的 RATIO_N 个（near 至少给 2 个），其中能借的（borrowable）至少 2 个才用；
     比值取各条的中位数（不按时长加权：几条要跑几小时的不主导）。other：hs 是别的型号的记录（#139），截止余量按 CUT_EST_MARGIN。没有为 None。"""
     pre = lambda n: (_C.GROUP_RE.match(n or "") or [None])[0]   # noqa: E731 — 名字前缀，没有 _ 或 - 的为 None
-    rated = [h for h in hs if h.get("est_min") and not _C.is_hold(h.get("name"))]
-    tiers = ([("同 tag %s " % r["tag"], lambda h: h.get("tag") == r["tag"])] if r.get("tag") else []) \
-        + ([("同前缀 %s " % pre(r["name"]), lambda h: pre(h.get("name")) == pre(r["name"]))] if pre(r["name"]) else []) \
-        + ([("同一清单", lambda h: (h.get("root"), h.get("queue")) == (r["root"], r["queue"]))] if r.get("root") and r.get("queue") else []) \
-        + [("本项目", lambda h: True)]
-    for label, f in tiers:
-        pr = borrowable(near([h for h in rated if f(h)][-2 * _C.RATIO_N:], k, _C.RATIO_N, 2))
+    rated, by = ix.tiers(hs)                      # hs 里有估时的行与按 tag、名字前缀、清单分好的组（HistIndex，#598）
+    tiers = ([("同 tag %s " % r["tag"], ("tag", r["tag"]))] if r.get("tag") else []) \
+        + ([("同前缀 %s " % pre(r["name"]), ("pre", pre(r["name"])))] if pre(r["name"]) else []) \
+        + ([("同一清单", ("q", r["root"], r["queue"]))] if r.get("root") and r.get("queue") else []) \
+        + [("本项目", None)]
+    for label, tk in tiers:
+        pr = borrowable(near((rated if tk is None else by.get(tk, []))[-2 * _C.RATIO_N:], k, _C.RATIO_N, 2))
         if len(pr) >= 2:
             q = statistics.median(h["min"] / h["est_min"] for h in pr)
             return with_cut({"min": e * q, "src": "%s%s近 %d 个 实际/估时 ×%.2f" % ("别的型号 %s 上" % gpus_of(pr) if other else "", label, len(pr), q),
@@ -1115,10 +1197,8 @@ def duration(hist, r, model=None, k=1, run=None):
     cls, proj, e = _C.base_name(r["name"]), r["project"], r.get("est_min")
     if _C.is_hold(r["name"]):
         return with_cut({"min": e, "src": "清单估时", "k": None, "cls": cls, "same": False}) if e else None
-    ok = [h for h in hist if h.get("min") and ran_ok(h) and not h.get("requeued") and _C.hist_key(h, "name")[1] == proj]
-    mine = [h for h in ok if not model or not h.get("gpu") or h["gpu"] == model]
-    other = [h for h in ok if model and h.get("gpu") and h["gpu"] != model]
-    d = same_dur(mine, r, e, k)
+    ix = hist_index(hist)
+    d = same_dur(ix.cls(proj, cls, model), r, e, k)
     if d:
         return d
     if run:
@@ -1127,7 +1207,8 @@ def duration(hist, r, model=None, k=1, run=None):
                         max(run), "同类在跑的 %d 个里最长的" % len(run))
     if not e:
         return None
-    d = same_dur(other, r, e, k, True) or ratio_dur(mine, r, e, k) or ratio_dur(other, r, e, k, True)
+    mine, other = ix.split(proj, model)
+    d = same_dur(ix.cls(proj, cls, model, True), r, e, k, True) or ratio_dur(mine, r, e, k, ix) or ratio_dur(other, r, e, k, ix, True)
     return d or with_cut({"min": e, "src": "清单估时", "k": None, "cls": cls, "same": False}, m=_C.CUT_EST_MARGIN)
 
 
@@ -1272,11 +1353,9 @@ def cpu_hist_rows(hist, j, resets=None):
     cpu_hist_peak 与 cpu_higher_peak 共用，保持 #282 变体隔离与 #300 水印过滤。"""
     if not hist or not j.get("name"):
         return []
-    if resets:
-        hist = hist_after_reset(hist, resets)
+    ix = hist_index(hist, resets)
     for kind in (("tag_name", "tag", "name") if j.get("tag") else ("name",)):
-        k = _C.hist_key(j, kind)
-        same = [h for h in hist if _C.hist_key(h, kind) == k and ran_ok(h) and not h.get("oom") and h.get("cores_peak") is not None]
+        same = [h for h in ix.rows(_C.hist_key(j, kind)) if ran_ok(h) and not h.get("oom") and h.get("cores_peak") is not None]
         if same:
             return same
     return []
@@ -1602,7 +1681,9 @@ class SchedMixin:
         if key == self.durs_key:
             return
         self.durs_key = key
-        self.durs, self.qest, self.durk, memo = {}, {}, {}, {}
+        self.durs, self.qest, memo = {}, {}, {}
+        if self.durk_v != (self.hist_v, self.model()):   # dur_k 的缓存键已含 duration 的其余输入（#598）
+            self.durk, self.durk_v = {}, (self.hist_v, self.model())
         for q in queues:
             if q.get("sleeping"):
                 continue
@@ -1643,12 +1724,13 @@ class SchedMixin:
         """清单里一个任务在同卡有 k 条 labmon 任务（含自己）时的预计时长（duration 的结果；估不出为 None）：返回 k → 结果 的函数，
         推演按开跑时那几张卡上的任务数调它（job_spec 的 durk）。r 是清单行（hints 加 name、project、root、queue）、请求或运行中任务（清单在 q 里）：
         tag 与所在清单要传进 duration，同类没有历史时借同 tag、同一清单的比值（#113）。
-        按 (任务, k) 缓存，清单、历史、在跑的变了（queue_durs 的 durs_key）就清掉。"""
+        按 (任务, 在跑同类按进度估的总长, k) 缓存：duration 的输入全在键里，历史或型号变了才清（queue_durs，#598；
+        以前清单、在跑的、实测核数一变就整份清掉，共享模式下全池清单每轮都要按整份历史重算）。"""
         q = r.get("q") or {}
         x = {"name": r["name"], "project": r.get("project"), "est_min": r.get("est_min"), "tag": r.get("tag"),
              "root": r.get("root") or q.get("root"), "queue": r.get("queue") or q.get("jobs")}
         run = [m for n, m in self.run_tot().get((x["project"], _C.base_name(x["name"])), []) if n != x["name"]]
-        ck = (x["project"], x["name"], x["est_min"], x["tag"], x["root"], x["queue"])
+        ck = (x["project"], x["name"], x["est_min"], x["tag"], x["root"], x["queue"], tuple(run))
 
         def f(k):
             k = conc_key(k)

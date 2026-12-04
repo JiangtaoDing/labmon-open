@@ -19,7 +19,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import dead_pid, running_job  # noqa: E402
+from fixtures import dead_pid, running_job, usage_row  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 from labmon import probe as P  # noqa: E402
 
@@ -1533,6 +1533,108 @@ class SharedBacklogTest(UnitBase):
         self.assertEqual([(ln["host"], [p[0] for p in ln["pend"]], ln["shared"]) for ln in lo], [("pool:a100", ["j3", "j4", "j5"], "a100")])
         self.assertIsNotNone(lo[0]["end"])                                           # 积压整批何时跑完按全池推演的算
 
+
+class SharedScaleTest(UnitBase):
+    """共享模式的真实规模（#598）：4 台池主机 × 20 条共享清单 × 每条 8 行（百余行积压）、全池几千行用量历史、等满防饿死门槛的屏障。
+    以前每台每轮按整份历史逐行扫（每个请求的资源估计、每个任务每种同卡并行数的时长、在跑任务的核数历史），加上屏障在推演每一步重推，
+    一轮 tick 在生产上要近 5 分钟，看板 3 分钟不见新状态就当 worker 不在、反复拉起替换。现在历史按同类建一次索引，屏障的预约在只有回填时沿用。"""
+
+    HOSTS, LISTS, ROWS, HIST = 4, 20, 8, 6000
+
+    def setUp(self):
+        UnitBase.setUp(self)
+        env = mock.patch.dict(os.environ, LABMON_GPUS="GPU-aaa:81920:81920", LABMON_GPU_APPS="")
+        env.start()
+        self.addCleanup(env.stop)
+        self.ws = [self.w] + [self.hosts.worker("h%d" % i) for i in range(1, self.HOSTS)]
+        for w in self.ws:
+            Path(w.p.sched).write_text(json.dumps({"pool": "a100"}))
+        sd = self.hosts.home / "hosts" / "pool:a100" / "shared"
+        sd.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        for i in range(self.LISTS):
+            n, proj = "s%02d" % i, "p%d" % (i % 5)
+            lines = ["# labmon: par=%d" % (2 if i % 4 == 0 else 1)]
+            lines += ["%s_j%d_s%d|sleep 30000   # vram=%d est_min=%d tag=t%d%s" % (n, k, k % 9, 14 + (i % 3) * 4, 40 + 7 * k, i % 4,
+                                                                          " after=s%02d_j%d_s%d" % ((i + 1) % self.LISTS, self.ROWS - 3, (self.ROWS - 3) % 9) if k >= self.ROWS - 2 and i % 3 == 0 else "")
+                      for k in range(self.ROWS)]
+            q, = self.hosts.queues({n: lines}, proj)
+            (sd / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": proj}))
+            os.makedirs(q["state"], exist_ok=True)
+        rows = []
+        for i in range(self.HIST):                      # 用量历史：各清单各类都有跑过的，同卡并行 1–3 条
+            li, k = i % self.LISTS, (i // self.LISTS) % self.ROWS
+            t1 = now - 3600 - i * 60
+            rows.append(dict(usage_row("s%02d_j%d_s%d" % (li, k, i % 9), "p%d" % (li % 5), t1 - (30 + i % 90) * 60, t1, root=str(self.d / ("s%02d" % li)),
+                                       tag="t%d" % (li % 4), gpus=["GPU-aaa"], vram_peak=14000.0, ram_peak=3.0, cores_peak=1.0, conc=1 + i % 3, est_min=40 + 7 * k),
+                             host="h%d" % (i % self.HOSTS)))
+        for i in range(self.HOSTS):
+            self.hosts.usage(self.ws[i].host, rows[i::self.HOSTS])
+
+    def tick(self, w):
+        w.peer_t = 0
+        w.tick(w.registry(), True)
+        return json.loads(Path(w.p.status).read_text())
+
+    def test_pool_tick_scales(self):
+        for _ in range(2):                              # 各台认领、互相读到对方报的积压推演机
+            for w in self.ws:
+                self.tick(w)
+        self.hosts.advance(5 * 3600)                    # 都等了 5 小时：等满防饿死门槛，推演里每一步都有屏障
+        sims, names = [], []
+        real_sim, real_bn = self.m.forecast.simulate, self.m.common.base_name
+
+        def sim(*a, **kw):
+            sims[-1] += 1
+            return real_sim(*a, **kw)
+
+        def bn(n):
+            names[-1] += 1
+            return real_bn(n)
+        hist = len(self.ws[0].hist)
+        self.assertGreaterEqual(hist, self.HIST)
+        with mock.patch.object(self.m.forecast, "simulate", sim), mock.patch.object(self.m.common, "base_name", bn):
+            for r in range(2):
+                for w in self.ws:
+                    w.plan_key = w.durs_key = None      # 每台每轮都重推、重算估时（生产上在跑任务的实测核数一变就是这样）
+                    sims.append(0)
+                    names.append(0)
+                    t0 = time.monotonic()
+                    st = self.tick(w)
+                    took = time.monotonic() - t0
+                    wt = st["waiting"]
+                    self.assertTrue(any((x.get("pos") or {}).get("barrier") for x in wt), w.host)   # 场景里真有屏障
+                    self.assertEqual(len(st["shared_lists"]), self.LISTS)
+                    self.assertGreater(len(wt), 10)
+                    self.assertLess(took, 5.0, (w.host, took))          # 本机约 0.1 秒；改前同规模要好几秒（生产上近 5 分钟）
+                    self.assertLess(sims[-1], 1500, w.host)            # 推演次数（含屏障的预约）有上限
+                    if r == 1:                          # 第二轮：索引已建好，同类名只为这一轮的请求与清单行算，不再按整份历史逐行算（改前每轮几十万次）
+                        self.assertLess(names[-1], hist // 2, (w.host, names[-1], hist))
+
+
+    def test_forecast_budget_cuts_refinements(self):
+        # 兜底：一轮推演超了时间预算（FORECAST_BUDGET_S），主推演做完一遍就停，不再做依赖收敛的后几遍、共享清单另推与 offers（沿用上一次的），状态照写
+        for w in self.ws:
+            self.tick(w)
+        w = self.ws[1]
+        w.plan_key = None
+        w.offer, w.offer_t = [{"keep": 1}], time.time()
+        who = []
+        real = self.m.forecast.simulate
+
+        def sim(*a, **kw):
+            who.append(sys._getframe(1).f_code.co_name)
+            return real(*a, **kw)
+        with mock.patch.object(self.m.common, "FORECAST_BUDGET_S", -1), mock.patch.object(self.m.forecast, "simulate", sim):
+            st = self.tick(w)
+        self.assertEqual(who.count("forecast"), 1)                                   # 有依赖时本要推好几遍；另推（probes）也不做
+        self.assertNotIn("try_move", who)
+        self.assertEqual(w.offer, [{"keep": 1}])
+        self.assertTrue(st["plan"]["lanes"])
+        self.assertIn("over", st["plan"])                                            # 看得出这份没算完
+        self.assertIn("超过预算", Path(w.p.dir, "worker.log").read_text())
+        w.plan_key = None
+        self.assertNotIn("over", self.tick(w)["plan"])                               # 正常规模碰不到预算
 
 class SelfPoolTest(UnitBase):
     """入池的自用主机（#79）：看板把池清单放到这台时 worker add --pool，登记里记 pool；它与主人自己的清单在同一台按人的份额排（不另设优先），

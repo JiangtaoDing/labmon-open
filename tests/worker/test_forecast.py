@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -140,6 +141,33 @@ class SimulateTest(unittest.TestCase):
         self.assertEqual(self.m.cut_min(self.job("x", dur=50)), 60.0)
         self.assertIsNone(self.m.cut_min(self.job("x", dur=None)))
 
+    def test_barrier_reservation_reused(self):
+        # #598：屏障的预约（shadow）推出来以后只有回填（结束在它之前）排上时沿用，与每一步都重推的结果逐项相同，推演次数少
+        import random
+        F = self.m.forecast
+        rnd = random.Random(598)
+        calls = {True: 0, False: 0}
+        real = F.simulate
+        for case in range(40):
+            run = [self.ran("r%d" % i, "r%d" % i, rnd.choice([10, 30, 45, 90, 200]), rnd.choice([8000.0, 12000.0, 20000.0])) for i in range(rnd.randint(1, 3))]
+            qs = []
+            for i in range(rnd.randint(4, 9)):
+                jobs = [self.job("q%d_%d" % (i, k), vram=float(rnd.choice([2, 6, 12, 18, 26, 34])), dur=rnd.choice([5, 15, 40, 90, None if case % 7 == 0 else 60]))
+                        for k in range(rnd.randint(2, 6))]
+                qs.append(dict(self.q("q%d" % i, jobs, since=rnd.choice([0, 1800, 5 * 3600]), project="p%d" % (i % 3)), par=rnd.choice([1, 1, 2])))
+            res = {}
+            for reuse in (True, False):
+                n = [0]
+
+                def count(*a, **kw):
+                    n[0] += 1
+                    return real(*a, **kw)
+                with mock.patch.object(F, "RESERVE_REUSE", reuse), mock.patch.object(F, "simulate", count):
+                    res[reuse] = self.run_([(0, "A", 40000.0)], [dict(x) for x in run], [dict(q, jobs=[dict(j) for j in q["jobs"]]) for q in qs])
+                calls[reuse] += n[0]
+            self.assertEqual(res[True], res[False], case)
+        self.assertLess(calls[True], calls[False])
+
     def ran(self, key, name, end_min, vram_mb, t0=None):
         """开始时在卡 A 上跑着的任务（快照 jobs 的形状，显存记账 vram_mb），end_min 分钟后结束。"""
         return {"key": key, "project": key, "name": name, "t0": self.now if t0 is None else t0, "t1": self.now + end_min * 60, "gpus": ["A"],
@@ -270,6 +298,59 @@ class SimulateTest(unittest.TestCase):
         cs = self.m.card_share
         self.assertEqual((cs(1, 12.0, None, 48.0, 2), cs(1, 12.0, "gpu", 48.0, 2), cs(1, 0.0, "host", 48.0, 2), cs(0, 0.0, None, 48.0, 2)),
                          (0.25, 1.0, 2.0, 0.0))
+
+
+class HistIndexTest(unittest.TestCase):
+    """用量历史的分组索引（HistIndex，#598）：各组与逐行过滤的结果一样、先后不变；同一份历史只建一次，原地改了认得出。"""
+
+    def setUp(self):
+        self.m = load_worker({})
+
+    def hist(self, n=800):
+        import random
+        rnd = random.Random(7)
+        rows = []
+        for i in range(n):
+            rows.append(usage_row(rnd.choice(["a_x_s%d" % i, "a_y_seed%d" % i, "b-z_s1", "plain", "hold_w"]), rnd.choice(["pa", "pb", None]),
+                                  i * 60, i * 60 + 600, root=rnd.choice(["/r/pa", "/r/pb", None]), queue=rnd.choice(["jobs/q.txt", "jobs/o.txt"]),
+                                  tag=rnd.choice([None, "t1", "t2"]), rc=rnd.choice(["0", "0", "1", None]), kind=rnd.choice(["queue", "slot"]),
+                                  requeued=rnd.random() < 0.1, gpu=rnd.choice([None, "A100", "H100"]), est_min=rnd.choice([None, 10, 30]),
+                                  min=rnd.choice([0, 5.0, 12.0])))
+        return rows
+
+    def test_groups_match_scan(self):
+        M, C = self.m, self.m.common
+        hist = self.hist()
+        ix = M.hist_index(hist)
+        self.assertIs(M.hist_index(hist), ix)                                          # 同一份只建一次
+        for h in hist:
+            self.assertEqual({k for k, v in ix.by.items() if any(x is h for x in v)}, set(C.hist_keys(h)))   # 索引与查询同一个键构造（hist_keys）
+            for kind in ("tag_name", "tag", "name", "queue"):
+                k = C.hist_key(h, kind)
+                self.assertEqual(k, C.hist_keys(h)[C.HIST_KINDS.index(kind)])
+                self.assertEqual(list(ix.rows(k)), [x for x in hist if C.hist_key(x, kind) == k])
+        for proj in ("pa", "pb", None):
+            ok = [h for h in hist if h.get("min") and M.ran_ok(h) and not h.get("requeued") and C.hist_key(h, "name")[1] == proj]
+            for model in (None, "A100"):
+                mine, other = ix.split(proj, model)
+                self.assertEqual(mine, [h for h in ok if not model or not h.get("gpu") or h["gpu"] == model])
+                self.assertEqual(other, [h for h in ok if model and h.get("gpu") and h["gpu"] != model])
+                for cls in ("a_x", "a_y", "b-z", "plain"):
+                    self.assertEqual(ix.cls(proj, cls, model), [h for h in mine if C.base_name(h["name"]) == cls])
+                    self.assertEqual(ix.cls(proj, cls, model, True), [h for h in other if C.base_name(h["name"]) == cls])
+                rated, by = ix.tiers(mine)
+                self.assertEqual(rated, [h for h in mine if h.get("est_min") and not C.is_hold(h.get("name"))])
+                pre = lambda n: (C.GROUP_RE.match(n or "") or [None])[0]   # noqa: E731
+                for h in rated:
+                    self.assertEqual(by[("tag", h.get("tag"))], [x for x in rated if x.get("tag") == h.get("tag")])
+                    self.assertEqual(by[("pre", pre(h["name"]))], [x for x in rated if pre(x.get("name")) == pre(h["name"])])
+                    self.assertEqual(by[("q", h.get("root"), h.get("queue"))], [x for x in rated if (x.get("root"), x.get("queue")) == (h.get("root"), h.get("queue"))])
+        resets = [{"project": "pa", "tag": "t1", "t": 300 * 60}]
+        self.assertEqual([h for k_, v in M.hist_index(hist, resets).by.items() for h in v if k_[0] == "name"],
+                         [h for k_, v in M.HistIndex(M.hist_after_reset(hist, resets)).by.items() for h in v if k_[0] == "name"])   # 水印过滤后的另建一份
+        hist.append(usage_row("a_x_s9999", "pa", 0, 60, root="/r/pa"))                # 原地追加（测试会这么写）：认得出变了
+        self.assertIsNot(M.hist_index(hist), ix)
+        self.assertEqual(M.hist_index(hist).rows(C.hist_key(hist[-1], "name"))[-1], hist[-1])
 
 
 class DurationTest(unittest.TestCase):

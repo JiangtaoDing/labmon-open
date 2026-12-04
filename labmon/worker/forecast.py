@@ -1,11 +1,15 @@
 """worker 推演（sim_snapshot / simulate / forecast）。"""
 import json
+import time as _time
 
 from . import common as _C
 from . import pure as _P
 from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
+
+RESERVE_REUSE = True    # 推演里屏障的预约在只有回填时沿用（simulate 的 shadow，#598）；测试关掉它与每步重推的结果比
+
 
 def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
     """推演用的快照：从真放行的快照（Worker.snapshot）换成推演口径。与真放行不同、且本来就该不同的只有这几处：
@@ -111,10 +115,21 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             u[p] = u.get(p, 0.0) + v
         return u
 
+    ends_at = []            # 推演里排上的各个的预计结束（launch 依次记）：屏障的预约（smemo）按它判还作不作数
+    smemo = {}              # 屏障 (key, 任务) → (预计最早放行时刻, 推它时已排上几个)
+
     def shadow(r):          # 屏障最早何时放行：从此刻的在跑的起，只排它一个（成组的按它自己最早何时放得下算）
+        # 同 Slurm 回填的资源预约（#598）：推出来以后，之后排上的都在那个时刻之前结束（回填），时钟也还没过那个时刻，
+        # 从现在再推一遍结果不变（在跑的只会按点结束、多排上的只占资源不腾资源，到那个时刻都已腾出），直接用；
+        # 排上了结束晚于它或不知道何时结束的，才重推。推不出（None）的，多排上的只会更挤，仍推不出
+        c = smemo.get((r["key"], r["name"]))
+        if RESERVE_REUSE and c is not None and (c[0] is None or (t <= c[0] and all(e is not None and e <= c[0] for e in ends_at[c[1]:]))):
+            return c[0]
         q = {"key": r["key"], "kind": r["kind"], "project": r["project"], "allowed": r["allowed"], "since": r["since"], "jobs": [dict(r, gang=None, lane=None)]}
         o, _ = simulate(t, S, [q], focus, cut, now + horizon - t, pol, ends=ends, dead=dead, owner_extra=owner_extra)
-        return o[0]["t0"] if o else None
+        u = o[0]["t0"] if o else None
+        smemo[(r["key"], r["name"])] = (u, len(ends_at))
+        return u
 
     def launch(r, cs):
         d = r["dur"]
@@ -129,6 +144,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                               **({"cap_new": True} if r.get("cap_new") else {})))
         rows.append((r["project"], r["cards"], t, e["t1"]))
         out.append(e)
+        ends_at.append(e["t1"])
         put[r["lane"]].add(r["_i"])
 
     rest_box = [()]
@@ -419,6 +435,8 @@ class ForecastMixin:
         local_ends, run_ends = {}, None
         # 有依赖或成组未知成员时从干净的 base_ends 迭代至收敛（最多 6 遍，防多跳链或资源反馈导致 self.ends 与 starts 不自洽，#166）
         max_pass = 6 if (waits or any(e is None for g in gangs.values() for e in g["local"].values())) else 1
+        t_go = _time.monotonic()
+        over = False                              # 超了时间预算（FORECAST_BUDGET_S，兜底）：后几遍、另推与 offers 先不做
         for i in range(max_pass):
             ends_in = dict(base_ends)
             ends_in.update(local_ends)
@@ -437,6 +455,9 @@ class ForecastMixin:
             unk = any(e is None for g in gangs.values() for e in g["local"].values())
             if i + 1 >= max_pass or (not unk and new_local == local_ends and new_run == run_ends):
                 break
+            over = _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
+            if over:
+                break
             local_ends, run_ends = new_local, new_run
             gangs = {gk: dict(g, local={x: first.get(x) if e is None else e for x, e in g["local"].items()}) for gk, g in gangs.items()}
             base = self.snapshot(limits)
@@ -445,15 +466,25 @@ class ForecastMixin:
         for k, v in shq.items():                  # 下一行最早何时能起：本机推积压的取推演里它最早的一行，别的另推一遍只加那一行（不进 plan、不改别的结果）
             if v["fc"]:
                 v["next"] = min((e["t0"] for e in out if e["key"] == k or e.get("lane") == k), default=None)
-        if probes:
+        over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
+        if over and self.noted.get("_fc_budget") != self.plan_key:
+            self.wlog("推演一轮用了 %.0f 秒，超过预算 %d 秒：这一轮只做了 %d 遍主推演，共享清单另推与能接别处的任务先不算" % (
+                _time.monotonic() - t_go, _C.FORECAST_BUDGET_S, i + 1))
+            self.noted["_fc_budget"] = self.plan_key
+        if probes and not over:
             o2, _ = simulate(now, base, qs + probes, focus, self.cutoff(), pol=pol, use=use, ends=dict(self.ends), dead=self.dead,
                              gangs=gangs, first={}, card_cap=card_cap, owner_extra=g_gpus)
             for pq in probes:
                 shq[pq["key"]]["next"] = min((e["t0"] for e in o2 if e.get("lane") == pq["key"]), default=None)
         self.shq = {k: dict(v, next=v["next"] and round(v["next"])) for k, v in shq.items()}
-        self.plan = {"t": now, "lanes": self.plan_lanes(base["jobs"], out, stuck, info, waits, on_dep)}
+        self.plan = {"t": now, "lanes": self.plan_lanes(base["jobs"], out, stuck, info, waits, on_dep),
+                     **({"over": round(_time.monotonic() - t_go)} if over else {})}   # 超了时间预算：这份没做完依赖收敛等后几步（秒数），看得出“没算完”
         self.starts = {(e["key"], e["name"]): round(e["t0"]) for e in out}
         self.gang_eta = first
+        if over:                                  # 超了预算：沿用上一次的（同出错，最多 STATUS_STALE_S）
+            if now - self.offer_t > _C.STATUS_STALE_S:
+                self.offer = []
+            return
         try:                                      # 只是提示：出错不拖垮放行与推演；沿用上一次的（最多 STATUS_STALE_S），免得建议消失一轮再出现（#25）
             self.offer, self.offer_t = self.offers(qs, base, now, pol, focus, use, info, {(r.get("root"), r.get("queue")) for r in wait if r["held"]},
                                                    card_cap=card_cap, guest_whole=g_whole, owner_extra=g_gpus), now
