@@ -5339,7 +5339,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         """续接时的计划总数：本实例之前已开跑数 + 本批超过单实例上限 128 时启动前拒绝。"""
         sess = str(Path(self._tmp.name) / "sess_over.json")
         Path(sess).write_text(json.dumps({"project": "proj-a", "host_id": "colab-over", "instance_id": "run-over",
-                                          "started_at": 1794000000.0, "jobs_begun": 127}), encoding="utf-8")
+                                          "started_at": 1794000000.0, "job_ids": ["old{:03d}".format(i) for i in range(127)]}), encoding="utf-8")
         posts: list = []
         with mock.patch.object(LE, "post_push", side_effect=lambda *a, **k: posts.append(1) or (200, {"ok": True})), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
@@ -5526,6 +5526,88 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertTrue(any(len(json.dumps(b, ensure_ascii=False).encode("utf-8")) > 100 * 1024 for b in sent))
         h = {x["id"]: x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-sess-trim"]
         self.assertEqual(h["task_progress"]["done"], n)
+
+    # ---- 同名重跑：客户端与服务端统一按任务 id 计 ----
+
+    def test_same_id_rerun_flushes_previous_terminal_first(self):
+        """同名重跑：上一次运行的终态第一次没送到，重跑前先重发到看板确认，失败那次与重跑那次各记一条用量。"""
+        sent: list = []
+        fails: list = []
+
+        def fail_first_failed(body):
+            if not fails and any(j.get("status") == "failed" for j in body.get("jobs") or []):
+                fails.append(1)
+                return True
+            return False
+
+        post, t_cur = self._srv_post(1794040000.0, sent, fail_next=fail_first_failed)
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-rerun",
+                            interval=999, poster=post) as sess:
+                with self.assertRaises(RuntimeError):
+                    with sess.job("exp1"):
+                        raise RuntimeError("第一次跑挂了")
+                self.assertEqual(fails, [1])
+                with sess.job("exp1"):
+                    pass
+        sts = [r["st"] for r in _usage_rows("colab-rerun") if r.get("n") == "exp1"]
+        self.assertEqual(sorted(sts), ["done", "failed"], "失败那次的终态不得被同名重跑吞掉")
+
+    def test_same_id_rerun_refused_when_previous_terminal_undelivered(self):
+        """同名重跑：上一次运行的终态在收尾预算内始终送不到看板，就拒绝重跑并写清原因与处理办法，不进任务体。"""
+        ran: list = []
+
+        def post(url, token, body, timeout=15.0, ca=None):
+            if any(j.get("status") in ("done", "failed") for j in body.get("jobs") or []):
+                return 503, {"error": "模拟看板不可达"}
+            return 200, {"ok": True}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_t", project="proj-a", host_id="colab-norerun",
+                                     interval=999, finish_budget=1.5, poster=post)
+            sess = LE.EphemeralSession(tr)
+            with sess.job("exp1"):
+                pass
+            with self.assertRaises(RuntimeError) as cm:
+                with sess.job("exp1"):
+                    ran.append(1)
+        self.assertEqual(ran, [])
+        self.assertIn("exp1", str(cm.exception))
+        self.assertIn("换一个任务 id", str(cm.exception))
+
+    def test_resume_counts_distinct_job_ids_not_runs(self):
+        """续接计数按不同任务 id：计划 exp1、exp2（N=2），exp1 失败后同名重试成功再跑 exp2，看板 2/2 而不是 2/3。"""
+        sess_path = str(Path(self._tmp.name) / "sess_ids.json")
+        sent: list = []
+        post, t_cur = self._srv_post(1794050000.0, sent)
+        base = ["run", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                "--host-id", "colab-ids", "--keep-vm", "--session-file", sess_path]
+        with mock.patch.object(LE, "post_push", side_effect=post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            self.assertEqual(LE.main(base + ["--job", "exp1", "--batch-total", "2", "--", sys.executable, "-c", "raise SystemExit(1)"]), 1)
+            self.assertEqual(LE.main(base + ["--job", "exp1", "--", sys.executable, "-c", "pass"]), 0)
+            self.assertEqual(LE.main(base + ["--job", "exp2", "--", sys.executable, "-c", "pass"]), 0)
+        self.assertNotIn("lm_tok", Path(sess_path).read_text(encoding="utf-8"))
+        tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-ids"]["task_progress"]
+        self.assertEqual((tp["done"], tp["total"]), (2, 2))
+
+    def test_session_failed_then_same_id_retry_ok_finishes_ok(self):
+        """同名重跑：Notebook 会话里 exp1 失败后同名重试成功，整段会话按任务 id 的最终结果收尾为正常结束。"""
+        sent: list = []
+        post, _ = self._srv_post(1794060000.0, sent)
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            with LE.session(project="proj-a", url="http://127.0.0.1:9", token="lm_t", host_id="colab-retry-ok",
+                            interval=999, poster=post) as sess:
+                try:
+                    with sess.job("exp1"):
+                        raise RuntimeError("第一次跑挂了")
+                except RuntimeError:
+                    pass
+                with sess.job("exp1"):
+                    pass
+        self.assertTrue(sent[-1]["closing"])
+        self.assertEqual(sent[-1]["release_reason"], "任务正常结束")
 
 
 if __name__ == "__main__":

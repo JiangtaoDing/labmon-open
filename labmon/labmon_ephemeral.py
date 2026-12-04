@@ -680,7 +680,7 @@ def parse_phase(line: str) -> Optional[str]:
     return m.group(1).lower()
 
 
-_SESSION_FIELDS = ("project", "host_id", "instance_id", "started_at", "label", "task_total", "accel", "cu_rate", "jobs_begun")
+_SESSION_FIELDS = ("project", "host_id", "instance_id", "started_at", "label", "task_total", "accel", "cu_rate", "job_ids")
 
 
 def default_session_file(host_id: str) -> str:
@@ -947,7 +947,7 @@ class EphemeralTracker:
         started_at: Optional[float] = None,
         accel: Optional[str] = None,
         cu_rate: Optional[float] = None,
-        jobs_begun_before: int = 0,
+        job_ids_before: Optional[Sequence[str]] = None,
         push_timeout: float = DEFAULT_PUSH_TIMEOUT,
         start_wait: float = START_WAIT_S,
         finish_timeout: float = FINISH_TIMEOUT_S,
@@ -1047,9 +1047,11 @@ class EphemeralTracker:
         self._gen: int = 1 if job else 0
         # 终态已上报（#578）：已归档、还没被看板 200 确认的终态 {任务 id: 代次}；裁载荷时绝不删，确认后才按需裁
         self._unacked: Dict[str, int] = {}
-        # 本实例（同 instance_id、含之前进程）已开跑的任务数，续接时校正计划总数 N
-        self.jobs_begun_before: int = max(0, int(jobs_begun_before or 0))
-        self._jobs_begun: int = self.jobs_begun_before + (1 if job else 0)
+        # 本实例（同 instance_id、含之前进程）开跑过的不同任务 id，与服务端按 id 计的 k/N 同一口径；续接时校正计划总数 N
+        self.job_ids_before: List[str] = list(dict.fromkeys(str(x) for x in (job_ids_before or [])))[-JOBS_MAX:]
+        self._job_ids: List[str] = list(self.job_ids_before)
+        if job and str(job) not in self._job_ids:
+            self._job_ids.append(str(job))
         self._queued_jobs: List[Dict[str, Any]] = []
         for qj in queued_jobs or []:
             if isinstance(qj, dict) and qj.get("id") and qj.get("id") != job:
@@ -1250,16 +1252,16 @@ class EphemeralTracker:
             "task_total": self.task_total,
             "accel": self.accel,
             "cu_rate": self.cu_rate,
-            "jobs_begun": self._jobs_begun,
+            "job_ids": self._job_ids[-JOBS_MAX:],
         })
 
-    def plan_jobs(self, n: int, *, batch: bool = False) -> None:
-        """本进程要顺序跑 n 条任务时校正计划总数 N 的唯一实现（#578）：续接时取 max(会话里或显式给的 N, 之前已开跑数 + n)；
-        本实例累计超过单实例上限 JOBS_MAX 时直接拒绝（服务端只留 JOBS_MAX 条）。单任务 run 没声明 N 时不造 N。"""
-        need = self.jobs_begun_before + int(n)
+    def plan_jobs(self, job_ids: Sequence[str], *, batch: bool = False) -> None:
+        """本进程要顺序跑这些任务时校正计划总数 N 的唯一实现（#578）。和服务端 k/N 一样按不同任务 id 计（同名重跑不算新任务）：
+        续接时取 max(会话里或显式给的 N, 之前开跑过的 id ∪ 本次 id 的个数)；超过单实例上限 JOBS_MAX 直接拒绝。单任务 run 没声明 N 时不造 N。"""
+        need = len(set(self.job_ids_before) | {str(x) for x in job_ids})
         if need > JOBS_MAX:
-            raise ValueError("本实例已开跑 {} 条、本次再跑 {} 条，超过单实例上限 {} 条；请换新实例（release 后重开）".format(
-                self.jobs_begun_before, int(n), JOBS_MAX))
+            raise ValueError("本实例已开跑 {} 条不同任务、加上本次共 {} 条，超过单实例上限 {} 条；请换新实例（release 后重开）".format(
+                len(self.job_ids_before), need, JOBS_MAX))
         if self.task_total is not None or batch:
             self.task_total = max(self.task_total or 0, need)
 
@@ -1273,17 +1275,27 @@ class EphemeralTracker:
         push: bool = True,
     ) -> None:
         """在同一 host_id + instance_id 下无缝启动下一条任务（重置单任务统计，保留实例级 started_at 与 GPU 滑窗）。"""
+        jid = str(job)
+        with self._lock:
+            pending_same = jid in self._unacked
+        # 同名重跑：服务端一个实例内一条 id 一条记录，靠“新 start_ts 晚于上次 end_ts”认出新一次运行，前提是上一次的终态已落下。
+        # 先把上一次未确认的终态重发到看板确认；送不到就拒绝开跑，免得看板丢掉那次结果、新运行的耗时和峰值叠到旧记录上（#578）
+        if pending_same and not self._push_until_acked({jid}, allow_finished=False):
+            raise RuntimeError(
+                "任务 {} 上一次运行的终态还没送到看板（收尾预算内重发未确认），同名重跑会让看板丢掉那次结果，已拒绝开跑；"
+                "请检查看板地址与网络后重试，或换一个任务 id 再跑".format(jid)
+            )
         now = time.time()
         with self._lock:
-            # 开跑前按服务端单次上报上限核对（历史 + 排队 + 这条的不同 id 数），超了就不开跑，不让任务体在心跳被 400 拒收时照跑（#578）
-            ids = {h.get("id") for h in self._history_jobs} | {q.get("id") for q in self._queued_jobs} | {str(job)}
+            # 开跑前按服务端单次上报上限核对（不同任务 id：之前开跑过的 + 历史 + 排队 + 这条），超了就不开跑，不让任务体在心跳被 400 拒收时照跑（#578）
+            ids = set(self._job_ids) | {h.get("id") for h in self._history_jobs} | {q.get("id") for q in self._queued_jobs} | {jid}
             if len(ids) > JOBS_MAX:
-                raise ValueError("同一实例最多 {} 条不同任务，第 {} 条 {} 未开跑；请换新实例".format(JOBS_MAX, len(ids), job))
+                raise ValueError("同一实例最多 {} 条不同任务，第 {} 条 {} 未开跑；请换新实例".format(JOBS_MAX, len(ids), jid))
             # 落终态一律经 _settle_active_unlocked 当场归档，这里不会再遇到“已终态未归档”的上一条
             self._gen += 1
-            self._jobs_begun += 1
-            self.job_id = str(job)
-            self._unacked.pop(self.job_id, None)    # 同名重跑：旧终态已被这次运行取代
+            if jid not in self._job_ids:
+                self._job_ids.append(jid)
+            self.job_id = jid
             self.est_min = est_min
             self.job_gpus = list(gpus) if gpus is not None else list(self._default_gpus)
             self.artifact_dir = artifact_dir
@@ -1739,25 +1751,28 @@ class EphemeralTracker:
         else:
             print("[labmon-ephemeral] 失败保修期已接管，跳过自动释放，保留实例", file=sys.stderr, flush=True)
 
-    def _push_handover(self) -> None:
-        """进程收尾、实例留着交棒（--keep-vm）时的最后一跳：在收尾预算内（持续失联时用降级预算）重发，直到本进程的终态都被看板确认（#578）。
-        这是本进程最后一次上报，没送到看板就会把刚结束的任务当成失联结转 failed。"""
+    def _push_until_acked(self, ids: Optional[set] = None, *, allow_finished: bool = True) -> bool:
+        """在收尾预算内（持续失联时用降级预算）重发在线心跳，直到这些任务（缺省全部）的终态都被看板确认的唯一实现（#578）。
+        交棒最后一跳与同名重跑前都用它；至少发一跳。返回是否都已确认。"""
         deadline = time.monotonic() + (self.degraded_budget if self._is_degraded() else self.finish_budget)
         attempt = 0
         while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0.05:
-                break
-            code, _ = self.push_once(closing=False, budget_s=rem, allow_finished=True)
-            if self.stop_requested or self._is_non_retryable_4xx(code):
-                break
+            code, _ = self.push_once(closing=False, budget_s=max(0.05, deadline - time.monotonic()), allow_finished=allow_finished)
             with self._lock:
-                if code == 200 and not self._unacked:
-                    break
+                pending = set(self._unacked) if ids is None else (ids & set(self._unacked))
+            if code == 200 and not pending:
+                return True
+            if self.stop_requested or self._is_non_retryable_4xx(code):
+                return not pending
             attempt += 1
             pause = min(FINISH_BACKOFF_S * attempt, deadline - time.monotonic() - 0.1)
-            if pause > 0.0:
-                time.sleep(pause)
+            if pause <= 0.0:
+                return not pending
+            time.sleep(pause)
+
+    def _push_handover(self) -> None:
+        """进程收尾、实例留着交棒（--keep-vm）时的最后一跳：没送到看板就会把刚结束的任务当成失联结转 failed，所以重发到确认。"""
+        self._push_until_acked()
 
     def _release_on_remote_stop(self) -> None:
         """交棒待命心跳才第一次带回远程 stop（--keep-vm）：补发 closing=True、released=True，清会话并释放实例（#578 审查）。"""
@@ -1935,7 +1950,8 @@ class EphemeralSession:
 
     def __init__(self, tracker: EphemeralTracker) -> None:
         self.tracker = tracker
-        self._any_failed = False
+        # 按任务 id 记最终结果（与看板 k/N 同口径）：失败后同名重试成功就不再算失败
+        self._failed_ids: set = set()
 
     @property
     def stop_requested(self) -> bool:
@@ -1954,7 +1970,7 @@ class EphemeralSession:
         try:
             yield self.tracker
         except BaseException as exc:
-            self._any_failed = True
+            self._failed_ids.add(str(job_id))
             self.tracker.finish_job(
                 ok=False,
                 rc=1,
@@ -1964,6 +1980,7 @@ class EphemeralSession:
             )
             raise
         else:
+            self._failed_ids.discard(str(job_id))
             self.tracker.finish_job(
                 ok=True,
                 rc=0,
@@ -2037,7 +2054,7 @@ def session(
         tr.finish(ok=False, rc=1, note="{}: {}".format(type(exc).__name__, exc))
         raise
     else:
-        tr.finish(ok=(not sess._any_failed), rc=(1 if sess._any_failed else 0))
+        tr.finish(ok=(not sess._failed_ids), rc=(1 if sess._failed_ids else 0))
 
 
 class _SignalRelay:
@@ -2238,7 +2255,7 @@ def check_batch_payload(tasks: Sequence[Dict[str, Any]], tracker: EphemeralTrack
         raise RuntimeError("顺序任务列表不能为空")
     if len(tasks) > JOBS_MAX:
         raise ValueError("顺序任务总数 {} 超过服务端单实例上限 {} 条".format(len(tasks), JOBS_MAX))
-    tracker.plan_jobs(len(tasks), batch=True)
+    tracker.plan_jobs([str(t["id"]) for t in tasks], batch=True)
     tracker.merge_jobs = True      # 多任务：已确认的旧终态可从心跳里裁掉，看板按同实例合并保留（#578）
     payload = tracker.build_payload(closing=True)
     payload["gpus"] = [dict(g, m10=100.0, h1=100.0, cov=86400) for g in collect_gpus()]
@@ -3014,7 +3031,7 @@ def _build_tracker_from_args(
     sess_file = args.session_file or (default_session_file(host_id) if host_id else None)
     resumed = _load_session_state(sess_file, args.project, host_id) if (host_id and sess_file) else None
     merge_jobs = bool(force_merge)
-    jobs_begun_before = 0
+    job_ids_before: List[str] = []
     if resumed is not None:
         if not instance_id:
             instance_id = resumed.get("instance_id")
@@ -3026,8 +3043,8 @@ def _build_tracker_from_args(
                 label = str(resumed["label"])
             if batch_total is None and resumed.get("task_total") is not None:
                 batch_total = int(resumed["task_total"])
-            if isinstance(resumed.get("jobs_begun"), int) and not isinstance(resumed.get("jobs_begun"), bool):
-                jobs_begun_before = max(0, int(resumed["jobs_begun"]))
+            if isinstance(resumed.get("job_ids"), list):
+                job_ids_before = [str(x) for x in resumed["job_ids"] if isinstance(x, str) and x][-JOBS_MAX:]
             if not accel and resumed.get("accel"):
                 accel = str(resumed["accel"])
             if cu_rate is None and resumed.get("cu_rate") is not None:
@@ -3069,7 +3086,7 @@ def _build_tracker_from_args(
         started_at=started_at,
         accel=accel,
         cu_rate=cu_rate,
-        jobs_begun_before=jobs_begun_before,
+        job_ids_before=job_ids_before,
     )
     if keep_vm and not tr.session_file:
         tr.session_file = default_session_file(tr.host_id)
@@ -3087,7 +3104,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ap.error("请在 -- 之后提供要执行的命令")
         try:
             tracker = _build_tracker_from_args(ap, args)
-            tracker.plan_jobs(1)
+            tracker.plan_jobs([tracker.job_id] if tracker.job_id else [])
         except (RuntimeError, ValueError) as e:
             print("[labmon-ephemeral] {}".format(e), file=sys.stderr)
             return 2
@@ -3128,7 +3145,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ap.error("--pid 必须为正整数")
         try:
             tracker = _build_tracker_from_args(ap, args)
-            tracker.plan_jobs(1)
+            tracker.plan_jobs([tracker.job_id] if tracker.job_id else [])
             return attach_process(args.pid, tracker, log_file=args.log, grace_s=args.grace)
         except (RuntimeError, ValueError) as e:
             print("[labmon-ephemeral] {}".format(e), file=sys.stderr)
