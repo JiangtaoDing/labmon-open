@@ -151,6 +151,22 @@ class DepsMixin:
                   "gang": {j["name"]: [j["gang"], j.get("gn")]} if j.get("gang") else {}, "held": None} for j in extra]
         self.marks, self.todo, self.gang_local = marks, todo, gl
 
+    def hist_last(self):
+        """各任务最近一次跑完的结果 {(项目, 任务): (done|failed, 结束时刻)}：用量历史按结束时刻排好，后面的盖前面的；
+        看板转送的跨机历史（shared_hist）、停下重排的与作废的不算。只把新行并进去（hist_since，#612），历史整份重建过才从头扫。"""
+        new, self.hlast_at = self.hist_since(getattr(self, "hlast_at", None))
+        if new is None:
+            self.hlast, new = {}, self.hist
+        last = self.hlast
+        for h in new:
+            if h.get("shared_hist") or h.get("requeued") or h.get("void"):
+                continue
+            k, t = (h.get("project"), h.get("name")), h.get("t1") or 0
+            if k in last and last[k][1] > t:          # 晚到的、结束更早的旧行不盖
+                continue
+            last[k] = ("done" if h.get("rc") == "0" else "failed", t)
+        return last
+
     def dep_state(self, queues, now, reqs=()):
         """各任务此刻的状态 {(项目, 任务): pending|done|failed}（self.dep_idx，跑失败的另记 self.dead），依赖的放行判定（dep_block）与推演都按它。依次：
         - pending：还会跑的：本机清单里没标完的、在跑的（list_state），别的主机状态里的 todo（peers；那台 worker 不在、又没 worker stop 的
@@ -167,12 +183,7 @@ class DepsMixin:
                 and not any(ln.get("deps") or ln.get("gang") for _, _, _, ln in self.peer_todo)):
             self.dep_idx, self.dead, self.dep_where, self.dep_lanes, self.dep_miss = {}, set(), {}, [], {}
             return
-        last = {}
-        for h in self.hist:                       # 按结束时刻排好的：后面的盖前面的；看板转送的跨机历史不进依赖完成判定
-            if h.get("shared_hist"):
-                continue
-            if not h.get("requeued") and not h.get("void"):
-                last[(h.get("project"), h.get("name"))] = ("done" if h.get("rc") == "0" else "failed", h.get("t1") or 0)
+        last = self.hist_last()
         idx = {k: v for k, (v, _) in last.items()}
         idx.update((k, v if v != "?" else idx.get(k, "failed")) for k, v in self.marks.items())
         where, lanes = {}, [(None, 0.0, now, ln) for ln in self.todo] + self.peer_todo

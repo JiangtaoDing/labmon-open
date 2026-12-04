@@ -317,7 +317,10 @@ class ForecastMixin:
         wait = [r for r in reqs if r["key"] not in self.running]
         base_ends = self.dep_base_ends()
         peer_key = tuple(sorted((k, None if v is None else round(v / 60)) for k, v in base_ends.items() if v != 0))   # 跨主机依赖预计结束（按分取整）：变了当轮重推（#166）
-        key = (tuple(sorted((r["key"], r["name"], bool(r["held"])) for r in wait)), tuple(sorted((k, j["name"]) for k, j in self.running.items())),
+        # 等着的请求连同按历史估的时长、显存、内存、核数（#612）：清单行的随 durs_key 变，单元申请不在清单里，同类有新行时靠这几项当轮重推
+        key = (tuple(sorted((r["key"], r["name"], bool(r["held"]), r.get("dur") and round(r["dur"], 1),
+                             tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus"))) for r in wait)),
+               tuple(sorted((k, j["name"]) for k, j in self.running.items())),
                tuple(q["key"] for q in queues),
                self.durs_key, json.dumps(self.ovr, sort_keys=True), self.eta_m, json.dumps(pol, sort_keys=True), frozenset(self.dep_idx.items()),
                peer_key,
@@ -427,7 +430,7 @@ class ForecastMixin:
         for r in wait:
             info.setdefault(r["key"], {"root": None, "queue": None, "project": r["project"], "kind": r["kind"]})
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
-        use = _S.usage(self.hrows + self.peer, now, pol["hl"])
+        use = _S.usage(self.peer, now, pol["hl"], self.hist_use(now, pol["hl"]))
         waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(dict(x, project=q["project"])) for q in qs for x in q["jobs"]}     # 写了依赖的任务
         waits.update({(k, j["name"]): _DP.dep_keys(j) for k, j in self.running.items()})
         waits = {k: v for k, v in waits.items() if v}

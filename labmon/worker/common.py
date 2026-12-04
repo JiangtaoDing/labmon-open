@@ -1,4 +1,5 @@
 """worker 基础常量、环境变量路径、文件与锁、JSONL 与通用辅助函数（Python 3.8 标准库）。"""
+import bisect
 import contextlib
 import glob
 import json
@@ -300,6 +301,7 @@ FORECAST_S = 7 * 86400   # 推演（simulate）往后排多远
 FORECAST_EVERY = 120     # 推演的输入没变时多久重算一次（在跑的超了预计，后面的跟着往后挪）
 
 
+DURK_MAX = 20000         # dur_k 的缓存最多留几条（各条按用到的历史组自己失效，不随历史整份清；多了整份清一次）
 FORECAST_BUDGET_S = 30   # 一轮推演（forecast）的时间预算（兜底，#598）：主推演做完一遍后已超过它，就不再做依赖收敛的后几遍、
                          # 共享清单的“下一行最早何时能起”另推与能接别处的任务（offers 沿用上一次的），先把这一轮的状态写出去（看板 3 分钟不见新状态就当 worker 不在）
 
@@ -767,57 +769,141 @@ def append_jsonl(path, row, keep_s=None):
             write(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in load_jsonl(path) if (r.get("t") or 0) >= now - keep_s))
 
 
+HIST_LOG_MAX = 256   # HistRows.log 最多留几批追加（索引与 worker 落后更多批时整份重建）
+
+
+class HistRows(list):
+    """worker 读的用量历史（load_hist 的结果）：按结束时刻排好的行，原地增量维护（#612）。
+    v 每有变化加一；base 每次整份重建加一（换了一批行，按增量跟的都要重建）；log 是 base 之后各批追加 [(v, [行])]，
+    索引（sched.hist_index）、份额、依赖完成表按它只处理新行（since）。ts 是与行一一对应的结束时刻，插入时二分用（Python 3.8 的 bisect 没有 key）。"""
+
+    def __init__(self, rows=()):
+        super().__init__(rows)
+        self.ts = [h.get("t1") or 0 for h in self]
+        self.v, self.base, self.log = 0, 0, []
+
+    def reset(self, rows):
+        self[:] = rows
+        self.ts = [h.get("t1") or 0 for h in self]
+        self.v += 1
+        self.base += 1
+        self.log = []
+
+    def add(self, rows):
+        """新行按结束时刻归并进来（同一时刻的排在已有的后面；大多是追加在末尾）。"""
+        for h in rows:
+            t = h.get("t1") or 0
+            i = bisect.bisect_right(self.ts, t)
+            self.ts.insert(i, t)
+            self.insert(i, h)
+        self.v += 1
+        self.log.append((self.v, list(rows)))
+        del self.log[:-HIST_LOG_MAX]
+
+    def since(self, v, base):
+        """(v, base) 之后追加的行；整份重建过或落后太多批（log 里已没有）返回 None：调用方整份重算。"""
+        if len(self) != len(self.ts):             # 有人绕过 add 直接改了列表（测试里 append）：重排一遍、整份重建
+            self.reset(sorted(self, key=lambda h: h.get("t1") or 0))
+            return None
+        if base != self.base:
+            return None
+        if v == self.v:
+            return []
+        if not self.log or self.log[0][0] > v + 1:
+            return None
+        return [h for u, rows in self.log if u > v for h in rows]
+
+
+def _hist_tail(path, off, n=64):
+    """文件里 off 之前的最后 n 个字节：增量读之前核对已读部分没被原地改写过（同一 inode、长度没变短的重写）。"""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, off - n))
+            return fh.read(min(n, off))
+    except OSError:
+        return None
+
+
 def load_hist(cache, host=None, standalone=False):
     """各主机的 usage.jsonl（共享盘上同一个 HOME）：资源与时长都看所有主机的同类记录，借来的主机一上来就有历史。
     独立主机（standalone=True）只读本机 usage.jsonl，并一并读入看板经 put 转送的 hist_shared.json（标 shared_hist=True，同 (host, t0, name) 本机优先去重）。
     shared_hist 仅用于 estimate/duration，share()/dep_state()/disk_ends() 显式跳过它。
-    cache 为 {文件: (fsig, 记录)}，文件没变不重读；有变化返回按结束时刻排好的全部记录（记上主机），没变返回 None。
+    cache 记各文件的读到哪（inode、偏移，#612）与合起来的 HistRows：usage.jsonl 只追加，按（inode, 偏移）只读新增的行（pure.scan_jsonl，同 tail -F），
+    归并进 HistRows；换了 inode 或变短（整理重写过）、hist_shared.json 变了、新行与转送的跨机历史重了才整份重读、重排。
+    有变化返回那个 HistRows（同一个对象，原地改；v、base、log 说明改了什么），没变返回 None。
     几秒内就结束、没量到用量的（ram_peak 为空）也留着：依赖要看到这次的结果（别的主机上起不来就失败的），资源估计（estimate）自己跳过它们。"""
-    changed = False
+    full, added = False, []
     usage_files = [os.path.join(HOME, "hosts", host, "usage.jsonl")] if (standalone and host) else glob.glob(os.path.join(HOME, "hosts", "*", "usage.jsonl"))
     shared_files = [os.path.join(HOME, "hosts", host, "hist_shared.json")] if host else glob.glob(os.path.join(HOME, "hosts", "*", "hist_shared.json"))
+    files = cache.setdefault("files", {})        # usage.jsonl → [inode, 偏移, 签名, 行, 偏移前的末尾字节]；hist_shared.json → [签名, 行]
     live = set()
     for f in usage_files:
+        c = files.get(f)
         try:
-            m = fsig(f)
+            st = os.stat(f)
         except OSError:
             continue
         live.add(f)
-        if cache.get(f, (None,))[0] != m:
-            hname = os.path.basename(os.path.dirname(f))
-            cache[f] = (m, [dict(h, host=h.get("host") or hname) for h in load_jsonl(f)])
-            changed = True
+        if c is not None and c[2] == (st.st_ino, st.st_mtime_ns, st.st_size):
+            continue
+        hname = os.path.basename(os.path.dirname(f))
+        if c is not None and c[0] == st.st_ino and st.st_size >= c[1] and _hist_tail(f, c[1]) == c[4]:
+            sig, off, rows, stable = _P.scan_jsonl(f, c[1], expect_ino=c[0])
+            if rows is not None:
+                new = [dict(h, host=h.get("host") or hname) for _, h in rows]
+                c[1], c[2], c[4] = off, sig if stable else None, _hist_tail(f, off) if off != c[1] else c[4]
+                c[3].extend(new)
+                added.extend(new)
+                continue
+        sig, off, rows, stable = _P.scan_jsonl(f)   # 头一次、换了 inode、变短或已读部分被改过（原地重写）：整份重读
+        if rows is None:
+            continue
+        files[f] = [sig[0], off, sig if stable else None, [dict(h, host=h.get("host") or hname) for _, h in rows], _hist_tail(f, off)]
+        full = True
     for sf in shared_files:
         try:
             m = fsig(sf)
         except OSError:
-            if sf in cache:
-                cache.pop(sf, None)
-                changed = True
+            if sf in files:
+                files.pop(sf, None)
+                full = True
             continue
         live.add(sf)
-        if cache.get(sf, (None,))[0] != m:
+        if files.get(sf, (None,))[0] != m:
             try:
                 raw = json.loads(read(sf, "") or "{}")
                 rows = raw.get("rows") if isinstance(raw, dict) else []
                 rows = [dict(r, shared_hist=True) for r in (rows or []) if isinstance(r, dict)]
             except ValueError:
                 rows = []
-            cache[sf] = (m, rows)
-            changed = True
-    for k in list(cache):
+            files[sf] = [m, rows]
+            full = True
+    for k in list(files):
         if k not in live and (k.endswith("hist_shared.json") or (standalone and k.endswith("usage.jsonl"))):
-            cache.pop(k, None)
-            changed = True
-    if not changed:
-        return None
-    local_rows, shared_rows = [], []
-    for _, rows in cache.values():
-        for h in rows:
-            (shared_rows if h.get("shared_hist") else local_rows).append(h)
-    seen = {(h.get("host"), h.get("t0"), h.get("name")) for h in local_rows}
-    merged = local_rows + [h for h in shared_rows if (h.get("host"), h.get("t0"), h.get("name")) not in seen]
-    return sorted(merged, key=lambda h: h.get("t1") or 0)
+            files.pop(k, None)
+            full = True
+    hr = cache.get("rows")
+    if hr is None:
+        hr = cache["rows"] = HistRows()
+        full = True
+    if not full and added and any(k.endswith("hist_shared.json") for k in files):
+        keys = {(h.get("host"), h.get("t0"), h.get("name")) for h in hr if h.get("shared_hist")}
+        full = any((h.get("host"), h.get("t0"), h.get("name")) in keys for h in added)   # 新行盖掉转送来的同一条：整份重排去重
+    if full:
+        local_rows, shared_rows = [], []
+        for k, c in files.items():
+            if k.endswith("hist_shared.json"):
+                shared_rows.extend(c[1])
+            else:
+                local_rows.extend(c[3])
+        seen = {(h.get("host"), h.get("t0"), h.get("name")) for h in local_rows}
+        merged = local_rows + [h for h in shared_rows if (h.get("host"), h.get("t0"), h.get("name")) not in seen]
+        hr.reset(sorted(merged, key=lambda h: h.get("t1") or 0))
+        return hr
+    if added:
+        hr.add(added)
+        return hr
+    return None
 
 
 def hist_reset_path():
