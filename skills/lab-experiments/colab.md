@@ -170,11 +170,26 @@
      --artifact-dir /content/work/runs/exp1_s0 \
      --unassign-delay 300
    ```
-   - **防 PID 复用与日志恢复**：Linux 下读取 `/proc/<pid>/stat` 核对启动时钟与非僵尸态 `Z` 防止 PID 复用误判；传入 `--log <PATH>` 时，启动先读取末尾最多 32 KiB 恢复此前已输出的 `PROGRESS k/N`，随后按偏移增量追读（零扫盘，自动处理截断与轮转）。
+   - **防 PID 复用与日志恢复**：Linux 下读取 `/proc/<pid>/stat` 核对启动时钟与非僵尸态 `Z` 防止 PID 复用误判；传入 `--log <PATH>` 时，启动先读取末尾最多 32 KiB 恢复此前已输出的 `PROGRESS k/N`，更早的部分顺序读一遍只取最后一条 `PHASE` 行与 `PROGRESS` 行，随后按偏移增量追读（不扫目录，自动处理截断与轮转）。
    - **安全远程停止与退出码边界**：收到看板远程 `stop` 时默认只向目标 `--pid` 发送 `SIGTERM`（仅当其为独立进程组首进程且非监控自身进程组时才 `killpg`，绝不误杀宿主 Jupyter / shell 进程组），等待 `--grace` 后必要时 `SIGKILL` 并尝试释放运行时；**明确边界**：操作系统无法获取非子进程的真实退出码，目标进程自然退出后按监控收尾上报 `rc=0`（并保留日志尾行），请以产物目录或日志确认训练成功与否；监控期间对 `attach` 按 Ctrl+C 仅脱离监控，不终止在跑训练进程。
-6. 实例启动后，顺手在本机执行一次 `labmon colab sync` 刷新个人余额与单实例实时速率（本人仅 1 台在线且未显式传 `--cu-rate` 时，看板会自动将实测 `CU/hr` 回填到该实例）。
-7. 本地实验会话照常挂 `labmon wait --project proj-a --job exp1_s0` 等待完成或断连唤醒。
-8. **无头 CLI 后台脱离 kernel 启动的空闲回收避坑**：
+6. **纯内网无公网入口看板：本机侧中继上报（`labmon colab relay`）**：当看板仅部署在内网且未配置公网或海外边缘 `ephemeral_urls`、远端 Colab VM 无法直连看板时，**无需将 `LABMON_TOKEN` 下发到远端**，直接在本机运行：
+   ```bash
+   labmon colab relay \
+     --project proj-a \
+     --job exp1_s0 \
+     --pid <远端训练进程PID> \
+     --log /tmp/train.log \
+     --host-id colab-l4-01 \
+     --drive-root /content/drive/MyDrive/labmon \
+     --artifact-dir /content/drive/MyDrive/labmon/projects/proj-a/runs/exp1_s0 \
+     --colab-config /path/to/cfg \
+     -s session-1 \
+     --stop-vm
+   ```
+   - **前提与边界**：远端训练必须以 `setsid` / `start_new_session=True` 等后台脱离 Jupyter kernel 的方式启动（若训练同步阻塞占满 kernel，`colab exec` 会排队或超时）；中继每 `--interval` 秒经 `colab [--config <PATH>] exec [-s <SESSION>] --timeout <SEC>` 的 stdin 把 `labmon_ephemeral.py` 的只读探测送进远端跑一次，按 `attach` 同一套上报（首轮同样核对云盘挂载与 `--pid`，不过就退出码 2）；收到看板远程 `stop` 时同 `attach` 先 `SIGTERM`、超过 `--grace` 再 `SIGKILL`，并一律在本机执行 `colab [--config <PATH>] stop [-s <SESSION>]` 释放实例；`--stop-vm` 另让目标自然退出后也释放；远端连续探测失败达到 `--max-probe-fails`（默认 10 次）后退出（退出码 3，不上报 `closing`，交由看板按 `ttl_s` 触发断连告警）；本机按 Ctrl+C 仅脱离中继监控，不终止远端训练。
+7. 实例启动后，顺手在本机执行一次 `labmon colab sync` 刷新个人余额与单实例实时速率（本人仅 1 台在线且未显式传 `--cu-rate` 时，看板会自动将实测 `CU/hr` 回填到该实例）。
+8. 本地实验会话照常挂 `labmon wait --project proj-a --job exp1_s0` 等待完成或断连唤醒。
+9. **无头 CLI 后台脱离 kernel 启动的空闲回收避坑**：
    - **现象与风险**：经 `colab exec` 以独立后台会话（如 `start_new_session=True` / `setsid`）脱离 Jupyter kernel 启动训练后，若本机随后仅挂 `labmon wait` 而不再向该 session 发送任何 `colab exec`，即使 GPU 满载且 `labmon_ephemeral.py` 心跳正常，Colab 仍可能在约 20 分钟后判定 kernel 闲置并直接回收实例（约 3 分钟后看板触发 `ephemeral_down:`）。
    - **推荐做法**：常规情况优先保持 `colab exec` 前台附着执行（必要时本机另挂 `labmon wait`）；若确需后台脱离启动并配合 `labmon wait`，由实验会话在本机另附极低频（如每 5 分钟一次）的轻量无副作用 `colab exec` 维持该 session 的 kernel 活跃。低频 `colab exec` 保活应与 `labmon wait` 分别独立运行，不要在同一个 Python 保活脚本中嵌套拉起 `labmon wait`（确需脚本编排须透传固定 `LABMON_SESSION`，见 [sessions.md](sessions.md)）。
    - **护栏约束**：严禁高频轮询刷 `colab exec` 触发平台风控；任务结束、异常退出或 `labmon wait` 返回后，**必须立即终止该本机 keepalive** 并核实 `colab stop` 与活跃实例数归零，避免空烧计算单元。

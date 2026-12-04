@@ -115,7 +115,7 @@ labmon secret set|rm platform [--user 账号]   # 在看板服务那台机器上
 ## 结构
 
 ```
-labmon/__main__.py      命令行入口：collect / render / check / serve、wait（读快照等告警与全局消息）、service、host、worker、project、fleet，
+labmon/__main__.py      命令行入口：collect / render / check / serve、wait（读快照等告警与全局消息）、service、host、worker、project、fleet、colab，
                         临时指令 pause / resume / focus / unfocus / drain / undrain，borrow
 labmon/config.py        读取并补全 monitor.toml 与用户级主机清单（含调度设置 sched）；时刻的格式化与解析（fmt_time / parse_time）；
                         改主机清单（HOSTS_LOCK 下读 → 改 → 校验 → 写）；缺省端口 PORT、worker 存活判定 STALE_S
@@ -159,6 +159,7 @@ labmon/fleet.py         组内服务器的探测、归类、保活守护（fleet
 labmon/fleetview.py     组内服务器页面的数据（概览、详情曲线、按人）与命令行 labmon fleet status
 labmon/fleetops.py      平台操作：核对、续租（自用主机与组内服务器共用）、开保活、关机、换人、开机、借来用的后台执行与进度
 labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业、端口；自用主机当成组内的一台 mine
+labmon/colab_relay.py   纯内网无公网入口看板的本机侧 Colab 中继上报（labmon colab relay）：经 colab exec 把 labmon_ephemeral 的只读探测送去远端，结果交给 EphemeralTracker 经 client.call 上报、响应远程 stop（令牌不下发远端）
 labmon/platform.py      SCM 平台的接口（登录、作业列表、克隆、停止、提交）
 labmon/disk.py          共享盘：取回 worker 的扫描索引，按人汇总用量、增量、冷数据，快满与暴涨告警；GPU 负载按归属表归人 whose
 labmon/fleet_probe.sh   组内服务器的只读探针（bash，经标准输入送去）
