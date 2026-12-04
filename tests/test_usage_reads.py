@@ -235,6 +235,21 @@ class UsageReadsTest(unittest.TestCase):
         self.assertTrue(swapped)
         self.assertEqual([(s, r["t"], r["n"]) for s, r in got], [(s, r["t"], r["n"]) for s, r in ref_pick("s02", set(PIDS), late)])
 
+    def test_hist_index_drops_expired_kinds(self):
+        """长驻看板只追加、按保留期修剪时，转送索引里过期的类按保留期淘汰，不随历史上出现过的类数无界增长（#625 Codex 意见）。"""
+        h, t = "c08", NOW
+        for k in range(4):                      # 隔一个保留期来一类新 tag：表里只剩最近的，索引也只该留最近的
+            t += O.USAGE_KEEP_S + 86400
+            r = dict(wrow(h, self.NR + 500 + k, t - 60, self.rnd), tag=f"w{k}", project="proj-a")
+            O._keep_usage(ST.state_dir(), h, [r], t, self.idx(h))
+            got = O._hist_pick("s00", {"proj-a"}, t)
+            self.assertEqual([(s, x["t"], x["n"]) for s, x in got], [(s, x["t"], x["n"]) for s, x in ref_pick("s00", {"proj-a"}, t)])
+            groups, flat = DB._UIDX["hist"][2][:2]
+            cut = t - O.USAGE_KEEP_S
+            self.assertEqual(list(groups), [(h, O._hist_key({"p": "proj-a", "tag": f"w{k}", "n": r["name"], "gpu": r["gpu"]}))])
+            self.assertTrue(all(-nt >= cut for lst in flat.values() for nt, _, _ in lst))
+            self.assertEqual(sorted(flat), [(h, "proj-a")])
+
     def test_window_complete_when_late_row_is_older(self):
         """临时主机补报的行可以比前面写进来的早（插入不按 t 有序）：窗口照样读全，去重照样认得出。"""
         h = "c06"

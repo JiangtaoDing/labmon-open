@@ -71,6 +71,22 @@ def is_migrated_file(name: str) -> bool:
     return name.endswith(MIGRATED_SUFFIX) or (MIGRATED_SUFFIX + ".") in name
 
 
+def is_legacy_file(root: Path, p: Path) -> bool:
+    """可删（#511 迁移，2027-01-15 后可删）：p 是否是 migrate_all 会迁进 SQLite 的旧 JSONL（root 是状态根）：
+    overview/events.jsonl、overview/hostlog/*.jsonl、overview/usage/*.jsonl、projects/<项目>/out/.labmon/history.jsonl（项目目录不是软链接）。
+    backup._write 先 migrate_all 再打包，这几样已在库里、不再进包，免得恢复后按新 inode 再迁一遍成双份。"""
+    try:
+        parts = p.relative_to(root).parts
+    except ValueError:
+        return False
+    if parts == ("overview", "events.jsonl"):
+        return True
+    if len(parts) == 3 and parts[0] == "overview" and parts[1] in ("hostlog", "usage") and parts[2].endswith(".jsonl"):
+        return True
+    return (len(parts) == 5 and parts[0] == "projects" and parts[2:] == ("out", ".labmon", "history.jsonl")
+            and not (root / "projects" / parts[1]).is_symlink())
+
+
 def _db_lock(path: Path) -> threading.RLock:
     key = str(path)
     with _LOCKS_GUARD:
@@ -495,6 +511,18 @@ def _hostlog_params(hid: str, ev: dict) -> tuple:
     return (hid, t_val, kind, project, target, who, dedup, canon)
 
 
+_HOSTLOG_INSERT = ("INSERT OR IGNORE INTO hostlog(host, t, kind, project, target, who, dedup, payload) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")              # 参数由 _hostlog_params 生成
+_USAGE_INSERT = ("INSERT OR IGNORE INTO usage(host, s, t, n, p, root, queue, st, wait, u, ngpu, accel, timeout_inst, payload) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")   # 参数由 _usage_params 生成
+_HISTORY_INSERT = "INSERT INTO history(project, host, t, ok, payload) VALUES (?, ?, ?, ?, ?)"   # 参数由 _history_params 生成
+
+
+def _history_params(project: str, row: dict) -> tuple:
+    """history 表一行的参数（唯一实现：迁移、追加与压实替换共用）。"""
+    return (project, "" if row.get("host") is None else str(row.get("host")), _num_ts(row.get("t")), 1 if row.get("ok") else 0, _json_dumps(row))
+
+
 def _usage_params(hid: str, row: dict) -> tuple | None:
     s_raw = row.get("s") if row.get("s") is not None else row.get("t0")
     t_raw = row.get("t") if row.get("t") is not None else row.get("t1")
@@ -581,8 +609,7 @@ def migrate_hostlogs() -> int:
                     if len(batch) >= _MIGRATE_BATCH:
                         before_c = conn.total_changes
                         conn.executemany(
-                            "INSERT OR IGNORE INTO hostlog(host, t, kind, project, target, who, dedup, payload) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            _HOSTLOG_INSERT,
                             batch,
                         )
                         cnt += conn.total_changes - before_c
@@ -590,8 +617,7 @@ def migrate_hostlogs() -> int:
                 if batch:
                     before_c = conn.total_changes
                     conn.executemany(
-                        "INSERT OR IGNORE INTO hostlog(host, t, kind, project, target, who, dedup, payload) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        _HOSTLOG_INSERT,
                         batch,
                     )
                     cnt += conn.total_changes - before_c
@@ -635,8 +661,7 @@ def migrate_usage() -> int:
                     if len(batch) >= _MIGRATE_BATCH:
                         before_c = conn.total_changes
                         conn.executemany(
-                            "INSERT OR IGNORE INTO usage(host, s, t, n, p, root, queue, st, wait, u, ngpu, accel, timeout_inst, payload) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            _USAGE_INSERT,
                             batch,
                         )
                         cnt += conn.total_changes - before_c
@@ -644,8 +669,7 @@ def migrate_usage() -> int:
                 if batch:
                     before_c = conn.total_changes
                     conn.executemany(
-                        "INSERT OR IGNORE INTO usage(host, s, t, n, p, root, queue, st, wait, u, ngpu, accel, timeout_inst, payload) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        _USAGE_INSERT,
                         batch,
                     )
                     cnt += conn.total_changes - before_c
@@ -680,20 +704,17 @@ def migrate_history(project: str, *, legacy_path: Path | None = None, drop_host:
                     continue
                 if drop_host is not None and row.get("host") == drop_host:
                     continue
-                rt = _num_ts(row.get("t"))
-                h_val = "" if row.get("host") is None else str(row.get("host"))
-                ok_val = 1 if row.get("ok") else 0
-                batch.append((project, h_val, rt, ok_val, _json_dumps(row)))
+                batch.append(_history_params(project, row))
                 if len(batch) >= _MIGRATE_BATCH:
                     conn.executemany(
-                        "INSERT INTO history(project, host, t, ok, payload) VALUES (?, ?, ?, ?, ?)",
+                        _HISTORY_INSERT,
                         batch,
                     )
                     imported += len(batch)
                     batch.clear()
             if batch:
                 conn.executemany(
-                    "INSERT INTO history(project, host, t, ok, payload) VALUES (?, ?, ?, ?, ?)",
+                    _HISTORY_INSERT,
                     batch,
                 )
                 imported += len(batch)
@@ -1049,8 +1070,7 @@ def keep_hostlog(
     with _write_tx(path) as conn:
         before_changes = conn.total_changes
         conn.executemany(
-            "INSERT OR IGNORE INTO hostlog(host, t, kind, project, target, who, dedup, payload) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            _HOSTLOG_INSERT,
             batch,
         )
         inserted = conn.total_changes - before_changes
@@ -1099,8 +1119,7 @@ def keep_usage(
         if batch:
             before_c = conn.total_changes
             conn.executemany(
-                "INSERT OR IGNORE INTO usage(host, s, t, n, p, root, queue, st, wait, u, ngpu, accel, timeout_inst, payload) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                _USAGE_INSERT,
                 batch,
             )
             changed += conn.total_changes - before_c
@@ -1377,16 +1396,13 @@ def append_history(
     for r in rows:
         if not isinstance(r, dict):
             continue
-        rt = _num_ts(r.get("t"))
-        h_val = "" if r.get("host") is None else str(r.get("host"))
-        ok_val = 1 if r.get("ok") else 0
-        batch.append((project, h_val, rt, ok_val, _json_dumps(r)))
+        batch.append(_history_params(project, r))
     if not batch:
         return 0
     path = db_path()
     with _write_tx(path) as conn:
         conn.executemany(
-            "INSERT INTO history(project, host, t, ok, payload) VALUES (?, ?, ?, ?, ?)",
+            _HISTORY_INSERT,
             batch,
         )
         if keep_s is not None:
@@ -1401,16 +1417,13 @@ def replace_history(project: str, rows: list[dict]) -> int:
     for r in rows:
         if not isinstance(r, dict):
             continue
-        rt = _num_ts(r.get("t"))
-        h_val = "" if r.get("host") is None else str(r.get("host"))
-        ok_val = 1 if r.get("ok") else 0
-        batch.append((project, h_val, rt, ok_val, _json_dumps(r)))
+        batch.append(_history_params(project, r))
     path = db_path()
     with _write_tx(path) as conn:
         conn.execute("DELETE FROM history WHERE project = ?", (project,))
         if batch:
             conn.executemany(
-                "INSERT INTO history(project, host, t, ok, payload) VALUES (?, ?, ?, ?, ?)",
+                _HISTORY_INSERT,
                 batch,
             )
         _bump_gen(conn, "history")

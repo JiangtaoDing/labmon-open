@@ -608,6 +608,37 @@ class StoreOnlineBackupRestoreTest(_IsolatedStoreCase):
                 finally:
                     DB.close_all()
 
+    def test_backup_overlapping_first_migration_keeps_one_copy(self):
+        """升级后首次迁移与在线冷备撞在一起（别的线程在打包途中迁了旧 JSONL）：包里每份历史只有一种表示，恢复后不成双份（#625 Codex 意见）。"""
+        now = time.time() - 60.0
+        RC.log_events([{"kind": "config", "host": "h1", "msg": "库里原有"}], t=now - 100)
+        ST.state_dir().mkdir(parents=True, exist_ok=True)
+        (ST.state_dir() / "events.jsonl").write_text(json.dumps({"t": now - 50, "kind": "config", "host": "h1", "msg": "旧文件事件"}, ensure_ascii=False) + "\n", encoding="utf-8")
+        hp = ST.state_root() / "projects" / "p1" / "out" / ".labmon" / "history.jsonl"
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_text(json.dumps({"t": now - 40, "host": "h1", "ok": True, "util": [7.0]}) + "\n", encoding="utf-8")
+        real = DB.backup_to
+
+        def migrate_then_backup(*a, **k):        # 打包途中别的线程读库，顺手把旧文件迁了
+            DB.migrate_all()
+            return real(*a, **k)
+        arc = self.d / "overlap.tar.gz"
+        with mock.patch.object(DB, "backup_to", migrate_then_backup):
+            BK.make(arc)
+        with tarfile.open(arc, "r:gz") as tf:
+            names = tf.getnames()
+        self.assertNotIn("state/overview/events.jsonl", names)
+        self.assertNotIn("state/projects/p1/out/.labmon/history.jsonl", names)
+        with tempfile.TemporaryDirectory() as td2:
+            d2 = Path(td2)
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d2 / "state"), "LABMON_HOSTS": str(d2 / "hosts.toml")}):
+                try:
+                    BK.restore(arc)
+                    self.assertEqual(sorted(e["msg"] for e in RC.records() if e.get("host") == "h1"), ["库里原有", "旧文件事件"])
+                    self.assertEqual([r["util"] for r in DB.read_history("p1")], [[7.0]])
+                finally:
+                    DB.close_all()
+
     def test_restore_rejects_corrupt_db_without_touching_existing_state(self):
         now = 1_750_060_000.0
         RC.log_events([{"kind": "config", "msg": "原库完好数据"}], t=now)

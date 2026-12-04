@@ -569,9 +569,10 @@ def _hist_key(r: dict) -> tuple:
 
 
 def _hist_add(idx: tuple, rows: list) -> None:
-    """独立机历史转送的增量索引（store.usage_index 的 "hist"）：idx = (groups, flat)。
-    groups {(来源主机, 同类键): [(-t, 行 id)]} 每台每类只留最近 RATIO_N 条；flat {(来源主机, 项目): [(-t, 行 id, 同类键)]} 是该台该项目各类留下的合在一起、从新到旧排好。"""
-    groups, flat = idx
+    """独立机历史转送的增量索引（store.usage_index 的 "hist"）：idx = (groups, flat, meta)。
+    groups {(来源主机, 同类键): [(-t, 行 id)]} 每台每类只留最近 RATIO_N 条；flat {(来源主机, 项目): [(-t, 行 id, 同类键)]} 是该台该项目各类留下的合在一起、从新到旧排好；
+    meta {"pruned": 上次按保留期淘汰的时刻}（_hist_prune）。"""
+    groups, flat, _ = idx
     touched = set()
     for rid, src, r in rows:
         if not any(r.get(k) is not None for k in HIST_ROW_KEYS):
@@ -582,8 +583,40 @@ def _hist_add(idx: tuple, rows: list) -> None:
     for key in touched:
         groups[key].sort()
         del groups[key][RATIO_N:]
-    for src, p in {(key[0], key[1][0]) for key in touched}:
-        flat[(src, p)] = sorted((nt, rid, key[1]) for key, lst in groups.items() if key[0] == src and key[1][0] == p for nt, rid in lst)
+    _hist_flat(idx, {(key[0], key[1][0]) for key in touched})
+
+
+def _hist_flat(idx: tuple, pairs: set) -> None:
+    """按 groups 重排这几个 (来源主机, 项目) 的 flat；一类都不剩的去掉。"""
+    groups, flat, _ = idx
+    for src, p in pairs:
+        lst = sorted((nt, rid, key[1]) for key, g in groups.items() if key[0] == src and key[1][0] == p for nt, rid in g)
+        if lst:
+            flat[(src, p)] = lst
+        else:
+            flat.pop((src, p), None)
+
+
+HIST_PRUNE_S = 3600     # 转送索引按保留期淘汰过期项的间隔：表里按保留期删最旧的行不让 usage_index 重建，不淘汰的话过期的类会一直留在内存里
+
+
+def _hist_prune(idx: tuple, cut: float, t: float) -> None:
+    """把结束时刻早于 cut（保留期外）的项从转送索引里去掉，一类都不剩的整类删掉；每 HIST_PRUNE_S 秒至多一次。"""
+    groups, _, meta = idx
+    if t - meta.get("pruned", 0.0) < HIST_PRUNE_S:
+        return
+    meta["pruned"] = t
+    pairs = set()
+    for key in list(groups):
+        lst = groups[key]
+        keep = [e for e in lst if -e[0] >= cut]
+        if len(keep) != len(lst):
+            pairs.add((key[0], key[1][0]))
+            if keep:
+                groups[key] = keep
+            else:
+                del groups[key]
+    _hist_flat(idx, pairs)
 
 
 def _hist_stream(flat: list, src: str):
@@ -599,9 +632,10 @@ def _hist_pick(hid: str, target_pids: set, t: float) -> list[tuple[str, dict]]:
     cut = t - USAGE_KEEP_S
     for attempt in (0, 1):
         with DB.USAGE_INDEX_LOCK:
-            idx = DB.usage_index("hist", lambda: ({}, {}), _hist_add)
+            idx = DB.usage_index("hist", lambda: ({}, {}, {}), _hist_add)
             if idx is None:
                 return []
+            _hist_prune(idx, cut, t)
             flat = idx[1]
             streams = [_hist_stream(flat[(src, p)], src) for src, p in sorted(flat) if src != hid and p in target_pids and flat[(src, p)]]
             counts: dict[tuple, int] = {}

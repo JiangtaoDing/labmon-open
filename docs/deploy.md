@@ -255,7 +255,7 @@ labmon server lease --release    # 释放（是这台的才清空）；本机标
 
 笔记本只当冷备（#163，`labmon/backup.py`）：每天经 API 取一份看板服务那台的状态，留 14 份，需要时一条命令在笔记本（或新机器）上恢复成看板服务。
 
-- **包里有**：状态根下的全部（内置 SQLite 数据库 `state/labmon.db`（服务端需 SQLite ≥ 3.24 以支持 WAL 与 UPSERT）、快照、组内服务器状态、账号库 `users.json`、`projects.json`、项目配置等）、主机清单 `hosts.toml`，与 `manifest.json`（何时、哪台、哪个提交、`storage: "sqlite-wal"`、服务里的项目配置路径）。其中 `state/labmon.db` 经标准库 `sqlite3.backup()` 在线一致导出并转为单文件自包含副本，不阻断服务写入，自动跳过 `-wal`/`-shm`/`-journal` 临时文件与历史 `*.migrated` 迁移归档副本。
+- **包里有**：状态根下的全部（内置 SQLite 数据库 `state/labmon.db`（服务端需 SQLite ≥ 3.24 以支持 WAL 与 UPSERT）、快照、组内服务器状态、账号库 `users.json`、`projects.json`、项目配置等）、主机清单 `hosts.toml`，与 `manifest.json`（何时、哪台、哪个提交、`storage: "sqlite-wal"`、服务里的项目配置路径）。其中 `state/labmon.db` 经标准库 `sqlite3.backup()` 在线一致导出并转为单文件自包含副本，不阻断服务写入，自动跳过 `-wal`/`-shm`/`-journal` 临时文件与历史 `*.migrated` 迁移归档副本；打包前先把还没迁的旧 JSONL（`events.jsonl`、`hostlog/`、`usage/`、项目 `history.jsonl`）迁进库，这些旧文件不再进包，恢复后不会重复导入。
 - 备份文件与笔记本上的备份目录只给自己读（600、700）：里面有账号库的哈希。
 - **不含秘密**：平台密码与登录令牌、推送配置 `notify.d/`、ssh 私钥、证书私钥都不在状态根里，不进包；账号库只有口令与令牌的哈希。本机身份 `server.json`、服务日志、锁与临时文件也不进。每台机器的秘密各自放一份（[平台密码](#平台密码)）。
 - **取**：经内网入口取（`GET /api/admin/backup` 只在内网入口，公网入口回 404，#17）。看板服务那台的管理员建一个 `backup` 令牌，拷到笔记本：

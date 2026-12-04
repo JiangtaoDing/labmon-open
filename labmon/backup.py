@@ -73,12 +73,16 @@ def _manifest(t: float, files: int, *, has_db: bool = False) -> dict:
 
 
 def _write(fh, t: float) -> int:
-    """把包写进 fh：state/… 是状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出为 state/labmon.db），hosts.toml 是主机清单，最后 manifest.json。返回进了几个文件。"""
+    """把包写进 fh：state/… 是状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出为 state/labmon.db），hosts.toml 是主机清单，最后 manifest.json。返回进了几个文件。
+    打包前先把还没迁的旧 JSONL 迁进库（DB.migrate_all），旧文件就不再进包：一份历史在包里只有库这一种表示，
+    不会先打进旧文件、库里又带着刚迁进去的同一批行（恢复后旧文件 inode 变了会再迁一遍，#625）。"""
     root, n, has_db = state_root(), 0, False
+    if root.is_dir():
+        DB.migrate_all()                          # 可删（#511 迁移，2027-01-15 后可删）
     with tarfile.open(fileobj=fh, mode="w:gz") as tf:
         if root.is_dir():
             for p in sorted(root.rglob("*")):
-                if _skip(p):
+                if _skip(p) or DB.is_legacy_file(root, p):
                     continue
                 n += _add(tf, p, f"state/{p.relative_to(root).as_posix()}")
             if DB.db_path(root).is_file():
