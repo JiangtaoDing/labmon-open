@@ -348,15 +348,18 @@ def _drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> None:
     """从 usage/<host_id>.jsonl 中移除指定 (s, n, root, queue) 行，供超时误结转后重连修正或更新终态。"""
     if not keys:
         return
+    from . import overview as O
+
     p = usage_file(hid)
-    if not p.is_file():
-        return
-    kept = [
-        r for r in iter_rows(p)
-        if (round(float(r.get("s") or 0)), r.get("n"), r.get("root"), r.get("queue")) not in keys
-    ]
-    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept)
-    write_atomic(p, text)
+    with O._KEEP_LOCK:                 # 与 _keep_usage 的追加互斥：它的去重集合按文件签名复用（#609），并发改写会让签名与集合对不上
+        if not p.is_file():
+            return
+        kept = [
+            r for r in iter_rows(p)
+            if (round(float(r.get("s") or 0)), r.get("n"), r.get("root"), r.get("queue")) not in keys
+        ]
+        text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept)
+        write_atomic(p, text)
 
 
 def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = False) -> None:

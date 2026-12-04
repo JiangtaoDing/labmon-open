@@ -25,7 +25,7 @@ import time
 from . import fleet as F
 from .config import GIB, active_hosts, all_hosts, hosts_file, is_standalone, pick_color
 from .records import log_events
-from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, usage_file
+from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, usage_file, usage_since
 
 _VIEW_CACHE_LOCK = threading.Lock()
 _VIEW_CACHE_MAX = 4
@@ -468,8 +468,8 @@ def _ours(hosts: list[dict], units: dict, ser: dict, grow: dict, gone: dict, t: 
             uname = u[len(root_p) + 1:] if root_p and u.startswith(root_p + "/") else u
         dirs.append({"u": u, "name": uname, "b": r["b"], "t": r.get("t"), "p": p, "d24": d24, "d7": d7,
                      "n": r.get("n"), "m": r.get("m"), "top": (r.get("top") or [])[:5]})
-    rows = [dict(r, host=e["id"]) for e in sh for r in iter_rows(usage_file(e["id"]))
-            if r.get("t", 0) >= t - JOBS_S and r.get("p") in roots and r.get("root")]          # 只认清单任务：单元申请没有 root
+    rows = [dict(r, host=e["id"]) for e in sh for r in usage_since(e["id"], t - JOBS_S)
+            if r.get("p") in roots and r.get("root")]          # 只认清单任务：单元申请没有 root
     running = [(e["id"], j.get("project"), j.get("name"), j.get("t0")) for e in sh for j in (e.get("status") or {}).get("running") or []]
     out = {}
     for p, rs in roots.items():

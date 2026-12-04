@@ -17,6 +17,7 @@ worker 推演时用它；用户级主机清单的 [sched]（config.sched）写�
 """
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import re
@@ -47,7 +48,7 @@ from .collect import eta_by_progress, write_page
 from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
-from .state import _lock as _state_lock, append_row, iter_rows, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, append_row, file_sig, load_json, parse_rows, JSONL_INDEX_LOCK, jsonl_at, jsonl_index, jsonl_index_drop, read_rows_since, rows_with, save_json, snapshot, state_dir, usage_file, usage_hosts, usage_since, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
 from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, person_use, pool_backlog, shared_host_of
@@ -562,10 +563,86 @@ def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: fl
     return out
 
 
+HIST_ROW_KEYS = ("min", "ram_peak", "vram_peak", "cores_peak", "oom")    # 用量行带了其中之一才转送（估时与资源峰值要用）
+def _hist_key(r: dict) -> tuple:
+    """独立机历史转送里的“同类”：(project, tag, base_name, gpu)，每类留最近 RATIO_N 条（#282）。"""
+    return (r.get("p"), r.get("tag"), base_name(r.get("n") or ""), r.get("gpu"))
+
+
+def _hist_add(idx: tuple, rows: list) -> None:
+    """独立机历史转送的按文件索引（state.jsonl_index 的 "hist"）：idx = (groups, flat)。
+    groups {同类键: [(-t, 行首偏移)]} 每类只留最近 RATIO_N 条；flat {项目: [(-t, 行首偏移, 同类键)]} 是该项目各类留下的合在一起、从新到旧排好。"""
+    groups, flat = idx
+    touched = set()
+    for at, r in rows:
+        if not any(r.get(k) is not None for k in HIST_ROW_KEYS):
+            continue
+        key = _hist_key(r)
+        groups.setdefault(key, []).append((-(r.get("t") or 0), at))
+        touched.add(key)
+    for key in touched:
+        groups[key].sort()
+        del groups[key][RATIO_N:]
+    for p in {key[0] for key in touched}:
+        flat[p] = sorted((nt, at, key) for key, lst in groups.items() if key[0] == p for nt, at in lst)
+
+
+def _hist_stream(flat: list, hi: int):
+    """归并用：给一台的 flat 每条带上主机次序，惰性地出（只走到挑够为止）。"""
+    for nt, at, key in flat:
+        yield nt, hi, at, key
+
+
+def _hist_pick(hid: str, target_pids: set, t: float) -> list[tuple[str, dict]]:
+    """独立机 hid 要转送的历史行 [(来源主机, 用量行)]，从新到旧：别的主机上 target_pids 的、30 天内的，每类最近 RATIO_N 条，合计最多 HIST_SHARED_MAX 条。
+    各来源索引的 flat 按（结束时刻从新到旧、主机名、文件里的先后）归并着走，挑够就停，只取回被选中的那几行（worker.pure.jsonl_at）；
+    挑法与次序和逐行全扫一致（一行能进某类的最近 RATIO_N 条，必在它那台的该类最近 RATIO_N 条里）。读回时文件刚被整理过就重建索引再挑一次。"""
+    cut = t - USAGE_KEEP_S
+    for attempt in (0, 1):
+        srcs = [s for s in usage_hosts() if s != hid]
+        inos, streams = {}, []
+        for hi, src in enumerate(srcs):
+            got = jsonl_index(usage_file(src), "hist", lambda: ({}, {}), _hist_add)
+            if got is None:
+                continue
+            inos[hi], (_, flat) = got
+            for p in target_pids:
+                if flat.get(p):
+                    streams.append(_hist_stream(flat[p], hi))
+        counts: dict[tuple, int] = {}
+        chosen = []
+        for nt, hi, at, key in heapq.merge(*streams):
+            if -nt < cut:
+                break
+            if counts.get(key, 0) >= RATIO_N:
+                continue
+            counts[key] = counts.get(key, 0) + 1
+            chosen.append((nt, hi, at))
+            if len(chosen) >= HIST_SHARED_MAX:
+                break
+        need: dict[int, list[int]] = {}
+        for _, hi, at in chosen:
+            need.setdefault(hi, []).append(at)
+        rows, bad = {}, False
+        for hi, ats in need.items():
+            got = jsonl_at(usage_file(srcs[hi]), ats, expect_ino=inos[hi])
+            if got is None or any(at not in got or -(got[at].get("t") or 0) != nt0 for at, nt0 in
+                                  ((a, n) for n, h2, a in chosen if h2 == hi)):
+                jsonl_index_drop(usage_file(srcs[hi]), "hist")
+                bad = True
+                continue
+            rows.update({(hi, at): r for at, r in got.items()})
+        if bad and not attempt:
+            continue
+        return [(srcs[hi], rows[(hi, at)]) for _, hi, at in chosen if (hi, at) in rows]
+    return []
+
+
 def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = None) -> dict | None:
     """为独立主机裁剪并拼装跨机同类历史载荷 hist_shared.json（唯一实现，#114）：
     只筛选该机已登记队列所属项目（尚无登记时取当前活跃项目）；若该机归属普通用户，强制按其名下项目过滤，绝不泄露他人项目历史。
     按 (project, tag, base_name, gpu) 每类留最近 RATIO_N 条、整份封顶 HIST_SHARED_MAX 条；仅含估时与峰值所需字段。
+    挑哪几行走按文件的索引（_hist_pick、state.jsonl_index 的 "hist"，#609）：用量文件没变不重读，只追加了只读新行，项目过滤每次按本机 target_pids 现做。
     同步透传仅属 target_pids 的历史峰值水印 resets（#300），确保离线独立主机上线后同样尊重最新水印。"""
     if not is_standalone(h):
         return None
@@ -583,25 +660,10 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     if not target_pids:
         return {"t": round(t), "rows": []} if had_hist else None
     resets = [r for r in load_board_hist_resets(now=t) if r.get("project") in target_pids]
-    cands = []
-    for src_hid in usage_hosts():
-        if src_hid == hid:
-            continue
-        for r in iter_rows(usage_file(src_hid)):
-            p = r.get("p")
-            if p not in target_pids or (r.get("t") or 0) < t - USAGE_KEEP_S:
-                continue
-            if not any(r.get(k) is not None for k in ("min", "ram_peak", "vram_peak", "cores_peak", "oom")):
-                continue
-            cands.append((src_hid, r))
-    cands.sort(key=lambda x: -(x[1].get("t") or 0))
-    counts: dict[tuple, int] = {}
+    with JSONL_INDEX_LOCK:
+        picked = _hist_pick(hid, target_pids, t)
     rows = []
-    for src_hid, r in cands:
-        key = (r.get("p"), r.get("tag"), base_name(r.get("n") or ""), r.get("gpu"))
-        if counts.get(key, 0) >= RATIO_N:
-            continue
-        counts[key] = counts.get(key, 0) + 1
+    for src_hid, r in picked:
         row = {
             "host": src_hid, "t0": r["s"], "t1": r["t"], "project": r["p"], "name": r["n"],
             "min": r.get("min"), "est_min": r.get("est_min"), "tag": r.get("tag"),
@@ -626,8 +688,6 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
         if r.get("st") == "stop":
             row["requeued"] = True
         rows.append(row)
-        if len(rows) >= HIST_SHARED_MAX:
-            break
     rows.sort(key=lambda x: (x.get("t1") or 0, x.get("host") or "", x.get("name") or ""))
     if not rows and not resets and not had_hist:
         return None
@@ -1217,7 +1277,7 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         for j in st.get("running", []) + st.get("waiting", []):
             if j.get("project") and j.get("name") and j["project"] not in ids:
                 ids.append(j["project"])
-    recent = [(r.get("p"), r.get("wait")) for h in hosts for r in iter_rows(usage_file(h["id"])) if r["s"] >= t - WAIT_WINDOW_S]
+    recent = [(r.get("p"), r.get("wait")) for h in hosts for r in usage_since(h["id"], t - WAIT_WINDOW_S) if r["s"] >= t - WAIT_WINDOW_S]
     recent += [(r.get("project"), r.get("wait")) for st in allst for r in st.get("running") or [] if (r.get("t0") or 0) >= t - WAIT_WINDOW_S]
     sw_given = sw is not None
     sw = sched(t) if sw is None else sw
@@ -1509,11 +1569,13 @@ def _keep_log(sd: Path, hid: str, events: list[dict], t: float) -> None:
 
 
 USAGE_KEEP_S = 30 * 86400
+_USAGE_SEEN: dict[str, tuple] = {}     # _keep_usage 上一批（#609）：路径 → (写完后的 file_sig, 这一批里已在文件里的键)；签名对不上（别处改写过）就不用
 
 
 def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> None:
     """worker 的用量记录（任务结束时一行）续写进本机 usage/<主机>.jsonl，存 30 天，只留时间线与调度卡要的几项：
-    SSH 每次取最后 60 行，Agent 同步返回 200 前即直落本文件；去重集合覆盖完整已落盘 30 天文件，绝不丢失也不重复追加。
+    SSH 每次取最后 60 行，Agent 同步返回 200 前即直落本文件；去重覆盖完整已落盘 30 天文件，绝不丢失也不重复追加：
+    上一批已在文件里的（文件签名没变时）直接认，其余按开始时刻在文件的 s 索引里取同一时刻的几行比（state.rows_with，#609），不整份读。
     按 开始|任务|目录|清单 去重（同目录的两条清单可以有同名任务）。起止 s、t 是 epoch 秒（worker 行的 t0、t1）。
     带 proxy 的（算力池共享清单代收补的结果记录，#581）不存。
     idx：这台此刻各卡 uuid → 序号；用的卡除了 uuid（g）也存下序号（gi），换容器后 uuid 全变了还能按序号画。"""
@@ -1521,7 +1583,13 @@ def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> No
         return
     with _KEEP_LOCK:
         f = usage_file(hid)
-        seen = {(r["s"], r["n"], r.get("root"), r.get("queue")) for r in iter_rows(f)}
+        sig = file_sig(f)
+        hit = _USAGE_SEEN.get(str(f))
+        seen = set(hit[1]) if hit is not None and sig is not None and hit[0] == sig else set()
+        keys = {(r.get("t0"), r.get("name"), r.get("root"), r.get("queue")) for r in rows if r.get("t0") is not None and r.get("t1") is not None}
+        look = {k[0] for k in keys if k not in seen and isinstance(k[0], (int, float))}
+        if look and sig is not None:            # 上一批没见过的才去文件里按开始时刻 s 取那几行比
+            seen |= {(x["s"], x["n"], x.get("root"), x.get("queue")) for x in rows_with(f, "s", look)}
         for r in rows:
             s0, e = r.get("t0"), r.get("t1")
             if s0 is None or e is None or (s0, r.get("name"), r.get("root"), r.get("queue")) in seen or e < t - USAGE_KEEP_S:
@@ -1540,6 +1608,7 @@ def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> No
             row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
             append_row(f, row, USAGE_KEEP_S, t)
             seen.add((s0, r.get("name"), r.get("root"), r.get("queue")))
+        _USAGE_SEEN[str(f)] = (file_sig(f), keys & seen)     # 只记这一批里已在文件里的，大小随一批走，不随文件累积
 
 
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:
@@ -1556,8 +1625,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
         st = h.get("status") or {}
         idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or []}
         rows = []
-        for r in iter_rows(usage_file(h["id"])):
-            if r["t"] < since or r.get("p") == skip:
+        for r in usage_since(h["id"], since):
+            if r.get("p") == skip:
                 continue
             raw_g = r.get("g") or []
             gi = r.get("gi") or []

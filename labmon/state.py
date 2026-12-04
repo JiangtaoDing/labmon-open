@@ -7,10 +7,12 @@
 
 - 按文件缓存读出的内容：file_sig 判文件变没变（来自 worker.pure）；
 - JSON 状态文件：load_json、cached_json（按路径与 file_sig 缓存顶层字典并返回浅拷贝，防调用方污染）、save_json（原子写入 write_atomic：先写临时文件再改名，读的一方不会读到半截）、snapshot（委托 cached_json）；
-- JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、iter_rows（流式逐行读取不驻留内存）、read_rows_since（单调追加文件尾部逆向窗口读取）、cached_rows / cached_rows_state（高频热文件按路径与 file_sig 增量 seek(offset) 追读缓存，带槽位与总原始字节预算及顶层 key intern）、iter_cached_rows（有界缓存 + 超预算大文件自动回退 iter_rows 流式读取）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
+- JSONL（逐行记录）：parse_rows（来自 worker.pure.parse_jsonl）、load_rows、iter_rows（流式逐行读取不驻留内存）、read_rows_since（单调追加文件尾部逆向窗口读取）、jsonl_index（只追加文件的增量索引，只存定位）与 rows_since / rows_with（按时刻索引取行，行不必有序）、cached_rows / cached_rows_state（高频热文件按路径与 file_sig 增量 seek(offset) 追读缓存，带槽位与总原始字节预算及顶层 key intern）、iter_cached_rows（有界缓存 + 超预算大文件自动回退 iter_rows 流式读取）、append_rows / append_row（按保留期修剪；续写的进程内互斥按路径）。
 """
 from __future__ import annotations
 
+from array import array
+import bisect
 from collections import OrderedDict
 from collections.abc import Iterator
 import json
@@ -20,7 +22,7 @@ import sys
 import threading
 from pathlib import Path
 
-from .worker.pure import file_sig, parse_jsonl as parse_rows  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import file_sig, jsonl_at, parse_jsonl as parse_rows, read_jsonl_from as _read_jsonl_from, scan_jsonl  # noqa: F401 — 与 worker 共用唯一实现
 
 _SNAP_CACHE_LOCK = threading.Lock()
 _SNAP_CACHE_MAX = 16
@@ -49,6 +51,11 @@ def usage_file(hid: str) -> Path:
     """一台主机跑完的任务的记录（overview._keep_usage 从 worker 的 usage.jsonl 续写来的，存 30 天）：
     工作台的时间线（occupancy）、调度卡的平均等待（sched_view）与项目页的失败尝试（collect）都读它。"""
     return state_dir() / "usage" / f"{hid}.jsonl"
+
+
+def usage_since(hid: str, since: float) -> list[dict]:
+    """这台存的用量记录里结束时刻 t >= since 的，文件顺序（rows_since，#609）。要按开始时刻 s 筛的（s <= t），用它取超集再筛 s。"""
+    return rows_since(usage_file(hid), since)
 
 
 def usage_hosts() -> list[str]:
@@ -157,7 +164,8 @@ def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float
     - 大文件从末尾按 64 KiB 块字节级逆向扫描，按 b"\\n" 对齐拼接跨块残片（不切断多字节 UTF-8 与半行），
       遇到有效数值时间戳 < since - slack 后停止继续往前读块；
     - 最终仅返回 ts_key >= since 的字典行，并严格保持文件中的正序；坏行与非字典行安全跳过。
-    注意：按开始时间筛选但按结束时间写入的文件（如 usage.jsonl 按 s 筛选）存在任务时长乱序，禁止使用本函数早停，应改用 iter_rows()。"""
+    注意：按开始时间筛选但按结束时间写入的文件（如 usage.jsonl 按 s 筛选）存在任务时长乱序，禁止使用本函数早停；
+    行不保证按 t 有序的文件（工作台的 usage/<主机>.jsonl：临时主机补报的行可以更早）用 rows_since（#609）。"""
     def _row_ts(r) -> float | None:
         if not isinstance(r, dict):
             return None
@@ -258,27 +266,105 @@ def _parse_jsonl_chunk(chunk: bytes, offset: int) -> tuple[int, tuple[dict, ...]
     return new_offset, complete, tail
 
 
-def _read_jsonl_from(path: Path, offset: int = 0, expect_ino: int | None = None) -> tuple[tuple[int, int, int] | None, bytes | None, bool]:
-    """以二进制模式从 offset 起读取 JSONL 字节块，返回 (sig, chunk, stable)。
-    - expect_ino 指定且打开后 inode 变化或文件小于 offset 时，返回 (sig, None, False) 指示回退全量重读；
-    - stable 为真表示读前读后 fstat 一致，可安全写入缓存。"""
-    try:
-        with open(path, "rb") as f:
-            st1 = os.fstat(f.fileno())
-            sig1 = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
-            if expect_ino is not None and (st1.st_ino != expect_ino or st1.st_size < offset):
-                return sig1, None, False
-            if offset > 0:
-                f.seek(offset)
-            chunk = f.read()
-            st2 = os.fstat(f.fileno())
-            sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
-            return sig2, chunk, (sig1 == sig2)
-    except OSError:
-        return None, None, False
+_JIDX_MAX = 256
+_JIDX: OrderedDict[tuple[str, str], tuple] = OrderedDict()     # (路径, 索引名) → (file_sig, 已读到的偏移, 调用方的索引对象)
+JSONL_INDEX_LOCK = threading.RLock()    # 读 jsonl_index 返回的索引对象时持着它：下一次增量会原地改同一个对象
 
 
-def cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[dict, ...], tuple[dict, ...], bool]:
+def jsonl_index(path: Path, name: str, new, add):
+    """只追加 JSONL 的增量索引（唯一实现，#609）：按 (路径, name) 缓存调用方自己的索引对象，只存定位不存整行。
+    文件没变直接返回；只追加了（同 inode、变长）只把新行 [(行首偏移, 行)] 交给 add(idx, rows)（worker.pure.scan_jsonl 从上次的偏移接着读）；
+    整理重写过（inode 变了、变短）就 idx = new() 从头 add。返回 (inode, idx)，文件不在返回 None。最多留 _JIDX_MAX 个，按最近用到淘汰。"""
+    key = (str(path), name)
+    with JSONL_INDEX_LOCK:
+        sig = file_sig(path)
+        hit = _JIDX.get(key)
+        if sig is None:
+            _JIDX.pop(key, None)
+            return None
+        if hit is not None and hit[0] == sig:
+            _JIDX.move_to_end(key)
+            return sig[0], hit[2]
+        rows = None
+        if hit is not None and hit[0][0] == sig[0] and sig[2] >= hit[1] and sig[1] >= hit[0][1]:
+            sig2, end, rows, stable = scan_jsonl(path, hit[1], expect_ino=hit[0][0])
+            idx = hit[2]
+        if rows is None:
+            sig2, end, rows, stable = scan_jsonl(path)
+            idx = new()
+            if rows is None:
+                _JIDX.pop(key, None)
+                return None
+        add(idx, rows)
+        if stable:
+            _JIDX[key] = (sig2, end, idx)
+            _JIDX.move_to_end(key)
+            while len(_JIDX) > _JIDX_MAX:
+                _JIDX.popitem(last=False)
+        else:
+            _JIDX.pop(key, None)
+        return sig2[0], idx
+
+
+def jsonl_index_drop(path: Path, name: str) -> None:
+    """丢掉一个索引（调用方按偏移取回时发现对不上），下次从头建。"""
+    with JSONL_INDEX_LOCK:
+        _JIDX.pop((str(path), name), None)
+
+
+def _ts_index(key: str):
+    """按 key（t 或 s）的时刻索引：各行该字段（缺或不是数按 0）与行首偏移，按时刻排好（只追加时多数就在末尾，乱序的插进去）。"""
+    def add(idx: tuple, rows: list) -> None:
+        tl, ol = idx
+        for at, r in rows:
+            v = r.get(key)
+            v = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
+            if not tl or v >= tl[-1]:
+                tl.append(v)
+                ol.append(at)
+            else:
+                i = bisect.bisect_right(tl, v)
+                tl.insert(i, v)
+                ol.insert(i, at)
+    return add
+
+
+def _ts_rows(path: Path, key: str, pick) -> list[dict]:
+    """按 key 的时刻索引挑出行首偏移（pick(tl, ol) → 偏移），按文件顺序取回；取回时文件刚被整理过就重建索引再挑一次。"""
+    name = "ts:" + key
+    for _ in (0, 1):
+        with JSONL_INDEX_LOCK:
+            got = jsonl_index(path, name, lambda: (array("d"), array("q")), _ts_index(key))
+            if got is None:
+                return []
+            ino, (tl, ol) = got
+            offs = sorted(pick(tl, ol))
+        if not offs:
+            return []
+        rows = jsonl_at(path, offs, ino)
+        if rows is not None and len(rows) == len(offs):
+            return [rows[o] for o in offs]
+        jsonl_index_drop(path, name)
+    return []
+
+
+def rows_since(path: Path, since: float, key: str = "t") -> list[dict]:
+    """key（缺省 t）>= since 的行，文件顺序（唯一实现，#609）。按时刻索引挑，不依赖行按时刻有序（用量文件里临时主机补报的行可以比前面的早）；
+    只按时刻单调追加的文件（series、history）仍用 read_rows_since。"""
+    return _ts_rows(path, key, lambda tl, ol: ol[bisect.bisect_left(tl, since):])
+
+
+def rows_with(path: Path, key: str, values) -> list[dict]:
+    """key 恰为 values 里某个值的行，文件顺序（#609）：按记录的某个时刻字段去重时只取回这几行比对。"""
+    def pick(tl, ol):
+        out = []
+        for v in {float(x) for x in values}:
+            out.extend(ol[bisect.bisect_left(tl, v):bisect.bisect_right(tl, v)])
+        return out
+    return _ts_rows(path, key, pick)
+
+
+def cached_rows_state(path: Path) ->tuple[tuple[int, int, int] | None, tuple[dict, ...], tuple[dict, ...], bool]:
     """JSONL 增量追读缓存唯一实现（#509/#518）：按路径与 file_sig 缓存已解析行，同 inode 尾部追加时经 seek(offset) 增量追读。
     返回 (sig, base_rows, all_rows, stable)；仅当 stable 为真时读取窗口内文件未发生并发变动，可安全缓存。
     注意：返回元组中的字典为只读共享视图，调用方绝不可原地修改。"""
