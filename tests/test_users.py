@@ -989,6 +989,11 @@ class ViewTest(UsersBase):
                         {"project": "my-proj", "name": "my_void", "why": "打扰", "t": T0 - 10},
                         {"project": "secret-proj", "name": "secret_void", "why": "打扰", "t": T0 - 10},
                     ],
+                    # 算力池共享清单（#581）：每项带项目名与清单路径，普通用户只留本人项目的
+                    "shared_lists": [
+                        {"root": "/data/amy/my-proj", "jobs": "jobs/s.txt", "project": "my-proj", "pool": "gpu", "par": 2, "next": T0, "fc": True},
+                        {"root": "/data/bob/secret-proj", "jobs": "jobs/secret_shared.txt", "project": "secret-proj", "pool": "gpu", "par": 1},
+                    ],
                     "dep_miss": [["my-proj", "my_dep", int(T0)], ["secret-proj", "secret_dep", int(T0)]],
                     "offers": [
                         {"project": "my-proj", "jobs": ["my_wait"]},
@@ -1116,6 +1121,7 @@ class ViewTest(UsersBase):
         self.assertEqual([l["project"] for l in st["plan"]["lanes"]], ["my-proj"])
         self.assertEqual(st["plan"]["lanes"][0]["jobs"][0]["after"], [[None, "他人任务"], ["my-proj", "my_run"]])
         self.assertEqual([x["project"] for x in st["voided"]], ["my-proj"])
+        self.assertEqual([x["jobs"] for x in st["shared_lists"]], ["jobs/s.txt"])
         for internal_key in ("dep_miss", "offers", "reg_idle", "pool_heads"):
             self.assertNotIn(internal_key, st, internal_key)
         self.assertEqual([o["project"] for o in st["throttle"]["over"]], ["my-proj"])

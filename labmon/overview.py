@@ -50,7 +50,7 @@ from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, iter_rows, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, person_use, shared_host_of
+from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, person_use, pool_backlog, shared_host_of
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -1473,6 +1473,7 @@ def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> No
     """worker 的用量记录（任务结束时一行）续写进本机 usage/<主机>.jsonl，存 30 天，只留时间线与调度卡要的几项：
     SSH 每次取最后 60 行，Agent 同步返回 200 前即直落本文件；去重集合覆盖完整已落盘 30 天文件，绝不丢失也不重复追加。
     按 开始|任务|目录|清单 去重（同目录的两条清单可以有同名任务）。起止 s、t 是 epoch 秒（worker 行的 t0、t1）。
+    带 proxy 的（算力池共享清单代收补的结果记录，#581）不存。
     idx：这台此刻各卡 uuid → 序号；用的卡除了 uuid（g）也存下序号（gi），换容器后 uuid 全变了还能按序号画。"""
     if not rows:
         return
@@ -1482,6 +1483,8 @@ def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> No
         for r in rows:
             s0, e = r.get("t0"), r.get("t1")
             if s0 is None or e is None or (s0, r.get("name"), r.get("root"), r.get("queue")) in seen or e < t - USAGE_KEEP_S:
+                continue
+            if r.get("proxy"):                    # 共享清单代收补的结果记录（#581）：只给依赖认跑完，不是一次真实运行，时间线、估时与份额都不用
                 continue
             st = "stop" if r.get("requeued") or r.get("void") else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
             g = r.get("gpus") or []
@@ -1582,6 +1585,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 if key in seen_run:
                     continue
                 if j.get("run") and has_live_running:
+                    continue
+                if pool_backlog(ln, j.get("run")):   # 共享清单的积压由池内哪台认领还不定，主机上只画本机在跑的（#581）
                     continue
                 if not j.get("t1"):
                     continue

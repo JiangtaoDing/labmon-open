@@ -43,7 +43,7 @@
     "out_of_scope": true,                       // 可选（#417）：仅当该主机已不在本项目可用算力范围（projects.compute_scope）内、但因仍有在跑/排队任务而临时保留时写入；无活跃任务的范围外主机直接从 hosts[] 剔除
     "pool_id": "a6000", "pool_label": "A6000 共有池",   // 可选（#251）：仅当常驻主机归属共有算力池且项目主人为管理员或该池成员时写入，否则缺省
     "checks": [{"id": "keepalive", "label": "GPU 保活在跑", "state": "ok|fail|na", "out": "…", "detail": ["…"]}]
-  }],                                           // 有交给算力池的清单时另有一项 {"id": "pool", "label": "算力池", "pool": true, "ok", "error"}（#24）：ok 是代读它的在用主机这轮读到了，其余字段都没有
+  }],                                           // 有交给算力池的清单时另有一项 {"id": "pool", "label": "算力池", "pool": true, "ok", "error"}（#24；命名池的 id 是 pool:<id>）：ok 是代读它的在用主机这轮读到了，其余字段都没有
 
   "lanes": [{                                   // 一条车道 = 一条清单（一次一行；写了 `# labmon: par=N` 的同时至多 N 行，#147）；推模式临时主机为 type="ephemeral"、ephemeral=true（#213）
     "id": "r9_a6000", "label": "车道 2", "host": "29", "type": "gpu_queue",   // 自动发现的车道 id 为 <队列 id>:<清单名>；只在 worker 登记里有的为 <目录末级名>/<清单>（#94）
@@ -64,6 +64,7 @@
     "logs_dir": "/root/…/results/_logs",         // 日志目录（探针按清单 .env 的 QUEUE_LOGS 解析，任务日志是 <logs_dir>/<任务>.log）；labmon wait --job 写结果位置用，#135 前的快照没有
     "returned": null, "read_via": null,          // 所在主机已归还：归还时间；经哪台共用盘的主机代读（算力池的车道也写代读它的在用主机）
     "pool": false,                               // 交给算力池、还没放到哪台的（host 为 pool，#24）：没有 worker 管，alive 为 false、不报 lock_dead，waiting 写在池里等着
+    "shared": null,                              // 算力池共享清单（#581）：池 id。host 为池伪主机，池内各台逐行认领；managed 是池内有一台 worker 在管，par 是全池合计，waiting / stuck 取池内各台状态的
     "frozen_at": null,                           // 已归还且没有主机代读时：归还前最后一次采到的时刻
     "fs_skew": null,                             // 队列状态所在盘与主机的时钟差（秒，盘快为正）；探针已据此校正各文件时间
     "root": "/root/data1/alice/project-a/a1_r9", "queue": "jobs/r9_a6000w.txt",   // 队列目录与清单（配置写的或登记的；自动发现的取发现到的）：页面按它认 worker 的等待、队列结束事件
@@ -82,6 +83,8 @@
     "hold": false,                               // 暂停任务（名字按词含 hold / pause，config.HOLD_RE）：group 为 null
     "killed": null,                              // 失败且退出码为 130/137/143 时为退出码（被信号终止）
     "suspended": false,                          // 运行中且任务进程（或其子孙）被 SIGSTOP 挂起（探针读 /proc）
+    "verify": false,                             // 共享清单里待核验的排队行（有 .verify，#581）：退出结果未知，不排、没有预计时刻，等 labmon queue retry
+    "frozen": false,                             // 共享清单里认领它的主机（host）失联满 10 分钟、没标归还的运行行（#581，pool.frozen_claim，与 queue retry --force 同一门槛）：所有权冻结，别的主机不动它
                                                  // elapsed_min、actual_min 都已扣除累计挂起的时长
     "est_min": 216, "dur_min": 170, "dur_src": "同类近 3 次 实际/估时 ×0.79",   // 清单估时、预计时长（worker 的 duration）与依据
     "start_ts": 1793775456, "end_ts": null,      // 完成或失败的任务有 end_ts，并尽量给出 start_ts 与 actual_min
@@ -219,8 +222,8 @@
   `sched.projects[]` 的 `focus`、`paused` 是 null 或 `{until（epoch 秒，null 为无期限）, hosts}`：`hosts` 为 null 是项目级的（主机清单 `[sched.focus]`、`[sched.pause]`，所有主机），否则是只在这几台单独下的（`--host`），`until` 取最晚的（#96）。项目级的暂停另带 `by`：谁下的（主机清单 `[sched.pause_by]`，`config.pause_by`；没记的为 null，当管理员下的，#16），只在几台单独下的暂停的 `by` 是 `{主机: 谁下的}`（不算 `once`，没记的为 null，#27）。
   `hosts[].status.overrides[]` 里项目级的暂停、优先带 `global: true`（worker 从 `sched.json` 接上的，每台都有一份），`once: true` 的是不带 `--host` 的 `pause --now` 给各台下的“只停一次”：停完照样挡着，全局暂停送到就删（最多 30 分钟）。经看板带 `--host` 下的暂停、优先另带 `by`：谁下的（看板账号名；没有的当管理员下的，#27）；普通用户看到的快照经 `users._clean_host` 仅保留主机级指令与本人项目指令，非本人项目的 `pause`/`focus` 指令彻底过滤（#442）。
 - 顶层 `pool`（`pool.tick`，未配置 `[pools.<id>]` 时为 null；普通用户经 `pool.summary` 投影，非池成员为 null，#212）：
-  `{error? 配置校验报错字符串, pools [{id 池 id, host_id 池入口（pool 或 pool:<id>）, label, exclusive 是否独占（缺省 true）, members? 成员账号列表（普通成员视图剥离）, member_weights {账号: 权重}（仅含非 1 项，本池普通成员只读可见，#455）, shares [{user, name, weight, pct, admin}]（按成员展开的调度份额分布，本池普通成员只读可见，#455）, hosts [{id, label, online, returned, drain, deadline, gpus, free_gpus, running, queued, lease_end}], online, total, gpus, free_gpus, running, queued, pending, placed}], lists {"目录|清单": {pool 池 id, pool_host 池入口, project, root, jobs, head, n, since, why, nofit, done, sleeping?, dep?, dep_end?, elsewhere?, held?}}}`；同时 `overview._to_worker` 按主机所属池自动随 `sched.json` 下发所属池标识 `pool`（池外机省略，#498）与短哈希键 `person_weight`（池外或均分池不下发），worker 状态 `share.person_weight` 仅在非空时附带且对普通用户剥离（#455）。
-  共有池运行时状态存在 `overview/pool.json`（`{t, wait_since, moved_at, probe_at, down_state}`，仅主租约写入：`down_state` 经 `health.link_step(..., down_s=POOL_DOWN_S)` 维护各池主机连续失联状态；`moved_at` 记录搬移冷却并保留 24 小时；`probe_at` 按清单键记录已落机普通窃取候选在某轮探测全池无 `ok` 时的时刻与各健康主机空闲卡快照 `{"t", "idle"}`，用于 180 秒探测冷却、空卡绕过与轮转排序，保留 `max(POOL_PROBE_COOL_S * 2, 3600)` 秒即 1 小时后自动修剪，#554）。
+  `{error? 配置校验报错字符串, pools [{id 池 id, host_id 池入口（pool 或 pool:<id>）, label, exclusive 是否独占（缺省 true）, members? 成员账号列表（普通成员视图剥离）, member_weights {账号: 权重}（仅含非 1 项，本池普通成员只读可见，#455）, shares [{user, name, weight, pct, admin}]（按成员展开的调度份额分布，本池普通成员只读可见，#455）, hosts [{id, label, online, returned, drain, deadline, gpus, free_gpus, running, queued, lease_end}], online, total, gpus, free_gpus, running, queued, pending, placed, shared 共享队列开关, mode {want whole|shared 开关要的, now whole|shared|mixed 登记实际在哪, why 切不过去或这次没切的原因, lists 共享登记几条, claims? {主机: 认领着几行}, backlog? 还没认领的积压行数}（#581；claims、backlog 只在开了或还在共享时有）}], lists {"目录|清单": {pool 池 id, pool_host 池入口, project, root, jobs, head, n, since, why, nofit, done, sleeping?, dep?, dep_end?, elsewhere?, held?}}}`；同时 `overview._to_worker` 按主机所属池自动随 `sched.json` 下发所属池标识 `pool`（池外机省略，#498）与短哈希键 `person_weight`（池外或均分池不下发），worker 状态 `share.person_weight` 仅在非空时附带且对普通用户剥离（#455）。
+  共有池运行时状态存在 `overview/pool.json`（`{t, wait_since, moved_at, probe_at, down_state, mode_at}`，`mode_at` 是各池上次调 `pool-mode` 的时刻与要的模式（#581，冷却用），仅主租约写入：`down_state` 经 `health.link_step(..., down_s=POOL_DOWN_S)` 维护各池主机连续失联状态；`moved_at` 记录搬移冷却并保留 24 小时；`probe_at` 按清单键记录已落机普通窃取候选在某轮探测全池无 `ok` 时的时刻与各健康主机空闲卡快照 `{"t", "idle"}`，用于 180 秒探测冷却、空卡绕过与轮转排序，保留 `max(POOL_PROBE_COOL_S * 2, 3600)` 秒即 1 小时后自动修剪，#554）。
 - 顶层 `regs` 是登记的全局视图（`overview._regs`，项目「管理」抽屉用，[workbench.md「项目的管理抽屉」](workbench.md#项目的管理抽屉)）：各主机目录下登记的清单，每台一项
   `{host, label, state active|pool|returned|unlisted（在用、共有算力池待放目录（host 为 pool 或 pool:<id>，#24、#212）、主机清单里已归还、主机清单里已没有）, returned 归还时刻（epoch 秒，没有为 null）, home 所在 worker_home, standalone 是否独立主机（#114；前端 regTo / adoptSrc 据此禁止跨独立机搬登记）, t 读到的时刻（在用的是那份状态的 t）,
   stale 这一轮没读到、沿用上一轮的, queues [{root, jobs, project, stop, gpus}] 或 null（在用主机这轮既没状态、也没读到文件，上一轮也没有）}`；

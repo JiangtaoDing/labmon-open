@@ -37,7 +37,7 @@ from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_du
 from .fleet import worker_fresh
 from .health import link_step
 from .state import _lock as _state_lock, append_rows, file_sig, iter_cached_rows, load_json, read_rows_since, save_json, snapshot, usage_file, usage_hosts, write_atomic
-from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
 HERE = Path(__file__).resolve().parent
@@ -62,7 +62,7 @@ def probe_spec(cfg: dict, host: dict) -> dict:
             "checks": [{k: c[k] for k in ("id", "if", "cmd", "detail", "timeout") if k in c} for c in host["checks"]],
             # 本机的队列，以及已归还主机上由本机经共享盘代读的队列（readonly：只读文件，PID 属于别的机器，不查进程；已确认全跑完的带 done_sig 短路，#164）；
             # 算力池里的（pool，#78）同样代读，但清单是刚从别处搬回池里的：那边手上在跑的还在跑，current 里放行的主机不是这台的照 #95 按在跑算
-            "queues": [{k: v for k, v in q.items() if k not in ("label", "host", "read_via", "reg", "reg_t", "reg_live", "reg_sleeping", "reg_stop", "reg_pool", "done_sig", "done_act")}
+            "queues": [{k: v for k, v in q.items() if k not in ("label", "host", "read_via", "reg", "reg_t", "reg_live", "reg_sleeping", "reg_stop", "reg_pool", "reg_shared", "done_sig", "done_act")}
                        | ({"sleep_skip": True} if q.get("reg") else {})
                        | ({"readonly": True, **({"done_sig": q["done_sig"], "done_act": q.get("done_act")} if q.get("done_sig") else {})} if q["read_via"] else {})
                        | ({"pool": True} if is_pool_id(q["host"]) else {})
@@ -104,6 +104,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float) -> tuple[list[
         keep_done = st == "returned" and om.get("host") == hid and om.get("done_sig") is not None and om.get("reg_added") == q.get("added")
         new[k] = {"id": om.get("id"), "host": hid, "root": q["root"], "jobs": q["jobs"], "first": om.get("first", t), "seen": t,
                   "reg_t": q.get("added_t"), "reg_added": q.get("added"), "reg_stop": q.get("stop"), "reg_pool": q.get("pool"),
+                  "reg_shared": q.get("shared"),
                   "sleeping": bool(q.get("sleeping")),
                   **({"done_sig": om["done_sig"], "done_act": om.get("done_act")} if keep_done else {})}
     new.update({k: m for k, m in mem.items() if k not in new and t - m.get("seen", 0) <= REG_KEEP_S})
@@ -112,7 +113,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float) -> tuple[list[
     for q in cfg["queues"]:
         k = None if q["discover"] else list_path(q.get("root"), q.get("jobs"))
         used.add(k)
-        out.append(dict(q, host=new[k]["host"], reg_stop=new[k].get("reg_stop"), reg_pool=new[k].get("reg_pool")) if k in new else q)
+        out.append(dict(q, host=new[k]["host"], reg_stop=new[k].get("reg_stop"), reg_pool=new[k].get("reg_pool"), reg_shared=new[k].get("reg_shared")) if k in new else q)
     extra = sorted((k for k in new if k not in used), key=lambda k: (new[k]["first"], k))
     # 车道 id 定下来就记在 mem 里一直沿用（撞名的那条先没了，后一条也不改名：进度采样、挂起累计按 车道/任务 记）
     ids = {q["id"] for q in cfg["queues"]} | {new[k]["id"] for k in extra if new[k].get("id")}
@@ -128,7 +129,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float) -> tuple[list[
         # 全局快照缺 regs 或该主机没读到时不误标为已摘）；reg_sleeping：worker 已将该登记转休眠
         live = k in found or regs is None or m["host"] in unread
         out.append({"id": m["id"], "host": m["host"], "root": m["root"], "jobs": m["jobs"], "reg": True, "reg_t": m.get("reg_t"), "reg_live": live,
-                    "reg_sleeping": bool(m.get("sleeping")) if k in found else False, "reg_stop": m.get("reg_stop"), "reg_pool": m.get("reg_pool"),
+                    "reg_sleeping": bool(m.get("sleeping")) if k in found else False, "reg_stop": m.get("reg_stop"), "reg_pool": m.get("reg_pool"), "reg_shared": m.get("reg_shared"),
                     **({"done_sig": m["done_sig"], "done_act": m.get("done_act")} if m.get("done_sig") else {})})
     return out, new
 
@@ -243,6 +244,8 @@ def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
                 row["suspended"] = True                  # 任务进程被 SIGSTOP 挂起（kill -CONT 恢复）
         else:
             row["status"] = "queued"
+            if f"{name}.verify" in marks:              # 算力池共享队列里退出结果未知、等项目方核对后重试的行（#581）：还会跑，但不排、没有预计时刻
+                row["verify"] = True
         jobs.append(row)
     lane = {"alive": bool(raw.get("lock_alive")), "pid": raw.get("lock_pid"), "state_dir": raw.get("state_dir"), "logs_dir": raw.get("logs_dir"),
             "paused": raw.get("paused") if not raw.get("lock_alive") else None,
@@ -574,7 +577,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
     snap["rebalance"] = (glob_snap.get("rebalance") or {}).get(cfg["id"])    # 挪法建议（rebalance.suggest 在工作台那一轮算好的）：_lane 的 borrow_cut 与 _rebalance 用
     # 算力池里这个项目待放的清单为什么还没放、从何时起等（全局快照 pool.lists）：池车道的等待原因与 pool_wait 告警用
     snap["pool"] = {k: v for k, v in ((glob_snap.get("pool") or {}).get("lists") or {}).items() if v.get("project") == cfg["id"]}
-    ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t)
+    ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t, glob_snap)
     _prune_out_of_scope_hosts(snap, cfg["id"], glob_snap)
     _sync_returned_done(cfg, raw_by_host, sd, t)
     _prune_dead_reg_lanes(cfg, probes, sd, t, snap.get("pool"))
@@ -1079,7 +1082,7 @@ def _history(cfg: dict, snap: dict, state: dict, hist: list, hist_path: Path, t:
         snap.pop("history_step", None)
 
 
-def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> tuple[dict, float]:
+def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob_snap: dict | None = None) -> tuple[dict, float]:
     """队列 → 车道与任务（每条队列一次 _lane），然后收拾状态（只为运行中的任务留进度采样、挂起记录留 3 天、见过分段的留 200 个）、
     全部完成的预计时刻、失败尝试。返回各计划项同类任务的 实际/估时（_groups 写进计划项）与收起的车道里最晚的一次活动（_no_work 用）。"""
     work = {"prog": state.setdefault("progress", {}),                # 运行中任务的进度采样
@@ -1088,7 +1091,8 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> t
             "susp": state.setdefault("suspended", {}),               # 各任务被挂起的累计秒数：从耗时与速度里扣掉
             "ratios": {},                                            # 计划项 → {同类名: 实际/估时}，任务里汇，计划项里取
             "running": set(),                                        # 运行中任务的 车道/任务 键
-            "hcfg": {h["id"]: h for h in cfg["hosts"]}}
+            "hcfg": {h["id"]: h for h in cfg["hosts"]},
+            "wst": {e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")}}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t, snap.get("pool"))
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
@@ -1201,7 +1205,15 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     if raw.get("fs_skew"):
         info["fs_skew"] = raw["fs_skew"]
     lane.update(info)
-    if hcfg[q["host"]].get("pool"):                  # 算力池里待放的（#24）：没有 worker 管，等看板放到某台；不报队列进程不在
+    sv = _shared_view(q, work["wst"], t) if q.get("reg_shared") else None
+    if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
+        lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
+                    waiting=None if lane.get("paused") else sv["waiting"], stuck=sv["stuck"], pool_since=None)
+        for j in jobs:
+            j["plan"] = sv["plans"].get(j["id"]) if j["status"] in ("running", "queued") and not j.get("verify") else None
+            if j["status"] == "running" and PO.frozen_claim(j.get("where"), work.setdefault("claims", PO.claim_view())):
+                j["frozen"] = True                    # 认领它的主机失联满 10 分钟、看板没说归还：所有权冻结，别的主机不动它（与 queue retry --force 同一门槛）
+    elif hcfg[q["host"]].get("pool"):                # 算力池里待放的（#24）：没有 worker 管，等看板放到某台；不报队列进程不在
         pv = _pool_rec(snap.get("pool"), q, hcfg)     # 为什么还没放（全局快照 pool.lists）
         done = pv.get("done")                         # 池里跑完了的（pool.lists 的 done，#86）：不算在等、不写已等多久
         lane.update(pool=True, managed=True, alive=False, waiting=None if lane.get("paused") or done else POOL_WAIT + (f"：{pv['why']}" if pv.get("why") else ""),
@@ -1243,7 +1255,12 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                 alerts.append(alert(f"failed:{j['id']}", "agent",
                                     f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}" if j.get("killed")
                                     else f"任务失败：{j['id']}（{where}）；{redo}"))
-    _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1)
+    for j in jobs if sv is not None else ():
+        if j.get("verify"):                           # 待核验（#581）：只给实验会话，不进红色告警计数；同一行几台都看见也只有这一个 key
+            alerts.append(alert(f"verify:{cfg['id']}:{q['id']}:{j['id']}", "agent",
+                                f"共享清单 {q.get('jobs')} 的 {j['id']} 上次中断、退出结果未知（{where}），不会自动重跑：先核对它的输出，"
+                                f"要重跑执行 labmon queue retry {q['host']} {q.get('jobs')} --project {cfg['id']} --job {j['id']}"))
+    _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1, exact=sv is not None)
     snap["jobs"].extend(jobs)
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}
     unfinished = sum(j["status"] in ("running", "queued") for j in jobs)
@@ -1397,7 +1414,39 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             alerts.append(alert(key, "agent", f"任务 {j['id']} 的日志已 {raw_silent / 60:.0f} 分钟没更新{extra_hint}"))
 
 
-def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 1) -> None:
+def _shared_view(q: dict, wst: dict, t: float) -> dict:
+    """算力池共享车道（#581）按池内各台的 worker 状态（工作台快照，没过期、shared_pool 是这个池的）合出来的：
+    plans {任务: 推演里的那一条}：在跑的取认领它的那台（run 条），没认领的取积压推演机推的那一条（状态晚一轮时两台都推了的取开始最早的）；
+    waiting 等待原因（各台 waiting 里这条清单的第一条）、stuck 推演里排不上的原因、par（shared_lists 的）、up 有没有一台在管。
+    认领行冻结不按这一轮哪台读到了状态判（探针一轮出错、刚出池都会读不到），按 pool.frozen_claim（与 queue retry --force 同一门槛）。"""
+    pid = q["reg_shared"]
+    plans: dict = {}
+    out = {"plans": plans, "waiting": None, "stuck": None, "par": None, "up": False}
+    for hid, e in sorted(wst.items()):
+        st = e.get("status") or {}
+        if not e.get("worker_up") or e.get("error") or st.get("shared_pool") != pid:
+            continue
+        sl = next((x for x in st.get("shared_lists") or [] if same_list(x, q.get("root"), q.get("jobs"))), None)
+        if sl is None:
+            continue
+        out["up"] = True
+        out["par"] = out["par"] or sl.get("par")
+        for ln in (st.get("plan") or {}).get("lanes") or []:
+            if not (ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, q.get("root"), q.get("jobs"))):
+                continue
+            if ln.get("stuck") and sl.get("fc"):
+                out["stuck"] = ln["stuck"]
+            for j in ln.get("jobs") or []:
+                o = plans.get(j["name"])
+                if o is None or (j.get("run") and not o.get("run")) or (not o.get("run") and not j.get("run") and j["t0"] < o["t0"]):
+                    plans[j["name"]] = j
+        if out["waiting"] is None:
+            w = next((w for w in st.get("waiting") or [] if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs"))), None)
+            out["waiting"] = w and w.get("why")
+    return out
+
+
+def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 1, exact: bool = False) -> None:
     """一条车道上排队任务的预计开始与结束：取 worker 推演的（同机各项目一起排），再与这一轮对齐（#64）。
     推演用的在跑任务结束是看板上一轮写的 eta.json（整分钟取整），又是几分钟前算的；运行中的条却是这一轮按进度算的（_job_times），
     原样拼在一起，同一车道上前后两条就重叠或留缝。串行车道一次只跑一个，所以按推演顺序（在跑的在前）走一遍：
@@ -1407,10 +1456,11 @@ def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 
     取它们这一轮的结束与它自己的开始里最晚的，往前拉时不留推演的旧结束（#86）；等别的车道、别的项目的，或等的在这条车道上已跑完
     （同名的可能在别处重跑，还会跑的盖过以前的结果，见 Worker.dep_state），这里不知道那边这一轮的结束，仍取 max(推演的结束, 开始)。不归 worker 管的队列没有推演，排队的不写预计时间。
     并行清单（par>1，或运行中调小了 par、在跑的还不止一行，#147）不对齐：几格怎么接、谁等谁只有 worker 的推演（simulate 的窗口）算得对，
-    看板照搬推演的时刻，只把该开始还没开始的从现在算（结束跟着挪）。推演按看板每轮写的 eta.json 重算，落后的至多一轮采集。"""
+    看板照搬推演的时刻，只把该开始还没开始的从现在算（结束跟着挪）。推演按看板每轮写的 eta.json 重算，落后的至多一轮采集。
+    算力池共享车道（exact，#581）同并行清单照搬：在跑的在认领它的那台，积压只在积压推演机的推演里排了一次（已按全池 par 等别处在跑的行），不再按单机串行接一遍。"""
     run = [j for j in jobs if j["status"] == "running"]
     queued = sorted((j for j in jobs if j["status"] == "queued" and plans.get(j["id"])), key=lambda j: plans[j["id"]]["t0"])
-    if par > 1 or len(run) > 1:
+    if par > 1 or len(run) > 1 or exact:
         for j in queued:
             pl = plans[j["id"]]
             j["plan_start_ts"] = s = max(pl["t0"], t)

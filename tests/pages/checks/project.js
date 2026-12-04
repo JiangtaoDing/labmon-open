@@ -1169,4 +1169,23 @@ module.exports = function register(ctx) {
     has(h, ">维护中</span>", "普通用户项目页应显示脱敏后的维护中");
     ok(!h.includes('style="color:var(--bad)">（显示 '), "操作中旧数据提示不应标红");
   });
+  t("project", "#581 算力池共享清单：一条稳定的逻辑车道画在池那一组下，在跑的行写认领它的那台，失联的标冻结，待核验的不排", () => {
+    const A = pjCtx(J("project_shared.json"), EVN), h = app(A); clean(h, "项目页");
+    has(h, "算力池里待放 1 条清单"); has(h, "算力池共享清单 1 条"); has(tips(h), "全池同时最多 2 行");   // 顶栏：共享清单不算“待放”，另写一项
+    const only = pjCtx({...J("project_shared.json"), lanes: J("project_shared.json").lanes.filter(l => !l.pool || l.shared)}, EVN), ho = app(only);
+    ok(!ho.includes("里待放 0 条") && ho.includes("算力池共享清单 1 条"), "只有共享清单时不写“里待放 0 条”：" + (ho.match(/.{60}里待放.{30}/) || [""])[0]);
+    ok(run(A, "inPool(D.jobs.find(j => j.id === 'sh_3'))") === false, "共享车道的排队行不算“还在池里待放”");
+    ok(run(A, "awayText(D.jobs.find(j => j.id === 'sh_1'))") === "由 srv-a 认领", "在跑的行写认领它的那台");
+    has(run(A, "awayText(D.jobs.find(j => j.id === 'sh_2'))"), "所有权冻结", "失联主机认领的行标冻结");
+    ok(run(A, "stOf(D.jobs.find(j => j.id === 'sh_v'))[0]") === "待核验" && run(A, "stOf(D.jobs.find(j => j.id === 'sh_2'))[0]") === "冻结", "状态徽标");
+    run(A, 'SS.set("jobsOpen", true); render()'); const hj = app(A); clean(hj, "任务明细"); has(hj, "待核验"); has(hj, "由 srv-a 认领");
+    run(A, `TL.v = {a: ${-4 * H}, b: ${4 * H}}; drawTimeline()`);
+    const tl = el(A, "tlbox").innerHTML; clean(tl, "时间线");
+    const labs = [...tl.matchAll(/<text class="lab"[^>]*>(.*?)<\/text>/g)].map(m => m[1]);
+    ok(labs.filter(x => x.includes("车道 1 · s")).length === 1, "共享清单只画一条车道：" + JSON.stringify(labs));
+    for (const id of ["sh_1", "sh_2", "sh_3"]) ok((tl.match(new RegExp(`data-id="${id}"`, "g")) || []).length === 1, id + " 该画一次");
+    ok(!tl.includes('data-id="sh_v"'), "待核验的没有预计时刻、不画");
+    has(tips(tl), "算力池共享清单：池内各台逐行认领，全池同时最多 2 行", "行名悬停");
+    has(tips(tl), "由 srv-a 认领（算力池共享清单，池内各台逐行认领）", "条的悬停");
+  });
 };

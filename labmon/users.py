@@ -1875,6 +1875,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         nst["plan"] = pl
     if isinstance(st.get("voided"), list):
         nst["voided"] = [v for v in st["voided"] if isinstance(v, dict) and v.get("project") in own_set]
+    if isinstance(st.get("shared_lists"), list):   # 算力池共享清单（#581）每项带项目名与清单路径：只留本人项目的
+        nst["shared_lists"] = [x for x in st["shared_lists"] if isinstance(x, dict) and x.get("project") in own_set]
     # 前端零消费的后端内部字段在视图层彻底剔除（落盘 snapshot.json 不受影响，#518）
     nst.pop("dep_miss", None)
     nst.pop("offers", None)

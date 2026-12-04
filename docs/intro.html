@@ -183,7 +183,7 @@ html { scroll-behavior: smooth; }
   <p class="rule"><b>以规则文档为准。</b>本页给人看，概括功能与算法；和 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a> 与 <a href="https://github.com/SmallSpider0/labmon-open/tree/main/docs">docs/</a> 不一致时照它们。文中的数字（阈值、倍数、时长）都从代码里核对过，改了代码以代码为准。</p>
   <ul class="facts" aria-label="几个数">
     <li><b>每台 1 个 worker · 10 秒一轮</b>单文件，只用 Python 3.8 标准库；支持 Linux / WSL2 / 原生 Windows / macOS</li>
-    <li><b>共有算力池 · 即时落机与窃取</b>多池隔离，<code>pool</code> / <code>pool:&lt;id&gt;</code> 入口，空闲窃取与自动撤离</li>
+    <li><b>共有算力池 · 即时落机与窃取</b>多池隔离，<code>pool</code> / <code>pool:&lt;id&gt;</code> 入口，空闲窃取与自动撤离，可切共享队列逐行认领</li>
     <li><b>推演往后排 7 天</b>真放行与推演共用同一份准入与公平份额</li>
     <li><b>组内机 10 分钟一探 · 账号隔离</b>未开账号只读；已开账号组员机默认自动接入本人调度</li>
   </ul>
@@ -1157,6 +1157,38 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#算力池">fleet.md「算力池」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md">api.md</a></p>
     </div></details>
+    <p class="prose"><b>共享队列：池内各台逐行认领。</b>池的「调度方式」切到共享队列（<code>shared = true</code>）后，池里的清单不再整条落到一台：池内各台 worker 在清单旁的短锁里逐行认领，<code>par=N</code> 是全池合计同时跑几行（缺省 1 仍串行），行序只作领取先后，严格先后写 <code>after=</code>。还没认领的行全池只由一台“积压推演机”推一次，项目页仍是一条车道，在跑的行写由哪台认领。</p>
+    <figure>
+      <div class="frame">
+        <svg viewBox="0 0 760 210" role="img" aria-label="共享清单登记在池伪主机的 shared 目录；主机 A、B 在清单锁里逐行认领，全池同时最多 par 行；还没认领的积压只由下一行最早能起的那台积压推演机推一次（10 分钟滞回）；认领它的主机失联时那一行冻结，结果未知的行待核验，都等项目方 labmon queue retry">
+          <defs>
+            <marker id="ash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+          </defs>
+          <rect class="node-k" x="16" y="30" width="200" height="120" rx="6"/>
+          <text class="t" x="28" y="54">共享清单（par=2）</text>
+          <text class="m" x="28" y="76">j1 · 由 A 认领</text>
+          <text class="m" x="28" y="94">j2 · 由 B 认领</text>
+          <text class="m" x="28" y="112">j3 j4 … 积压</text>
+          <text class="s" x="28" y="134">hosts/pool:&lt;id&gt;/shared</text>
+          <rect class="node" x="292" y="30" width="190" height="56" rx="6"/>
+          <text class="t" x="304" y="52">主机 A · 清单锁内认领</text>
+          <text class="s" x="304" y="72">核对没被领走、全池未满 par</text>
+          <rect class="node" x="292" y="100" width="190" height="56" rx="6"/>
+          <text class="t" x="304" y="122">主机 B · 积压推演机</text>
+          <text class="s" x="304" y="142">下一行最早能起 · 10 分钟滞回</text>
+          <path class="edge" d="M216,62 H288" marker-end="url(#ash)"/>
+          <path class="edge" d="M216,124 H288" marker-end="url(#ash)"/>
+          <rect class="band" x="520" y="30" width="224" height="126" rx="6"/>
+          <text class="t" x="532" y="54">异常不自动重跑</text>
+          <text class="s" x="532" y="76">认领主机失联：冻结</text>
+          <text class="s" x="532" y="96">结果未知：待核验</text>
+          <text class="s" x="532" y="116">项目方核对后</text>
+          <text class="m" x="532" y="136">labmon queue retry</text>
+          <text class="s" x="16" y="186">按主机算的负载与租期只算本机认领在跑的；池外主机只接还没认领的行</text>
+        </svg>
+      </div>
+      <figcaption>切换由看板对账，要求池内各台 worker 已升级；切换不停在跑的任务，共享模式下看板不再整条落机、窃取与撤离。</figcaption>
+    </figure>
   </div>
 
   <!-- 普通用户入口与组员机自动接入 -->

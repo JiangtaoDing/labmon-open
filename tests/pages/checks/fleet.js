@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O} = ctx;
+  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O, J} = ctx;
 
   // #72：换人登记了新的一台、旧的从列表去掉后，开着旧那台的抽屉跟到新的那台（地址原地换掉），不停在“已经没有这一台”
   t("overview", "换人后抽屉跟到新的那台", () => {
@@ -539,6 +539,11 @@ module.exports = function register(ctx) {
     run(A, `poolInput({dataset: {plf: "user_root_prefix"}, value: "/root/data1/{user}"}, "change");`);
     const afterPick = el(A, "drwp").innerHTML;
     clean(afterPick, "#240/#330 选机后异域主机标灰");
+    has(afterPick, 'aria-checked="true" class="on" data-pl="smode" data-v="0"', "新建池缺省整条调度");
+    // #581 调度方式：切到共享队列写明 par 是全池合计、要严格先后写 after=
+    run(A, `poolAct("smode", {v: "1"})`);
+    const drwSh = el(A, "drwp").innerHTML; clean(drwSh, "#581 调度方式切到共享队列");
+    has(drwSh, 'aria-checked="true" class="on" data-pl="smode" data-v="1"'); has(drwSh, "全池合计"); has(drwSh, "after=");
     has(afterPick, "worker_home 不同"); has(afterPick, "池调度目录");
     ok(!afterPick.includes("已锁定共享目录"), "选机后也不应出现「已锁定共享目录」");
     await run(A, `poolAct("save", {})`);
@@ -546,6 +551,7 @@ module.exports = function register(ctx) {
     ok(saved && saved[0] === "api/pools/save" && saved[1].id === "gpu2" && saved[1].create === true && saved[1].exclusive === false
        && saved[1].hosts[0] === "srv-c" && saved[1].members[0] === "amy" && saved[1].user_root_prefix === "/root/data1/{user}",
        "保存载荷不对：" + JSON.stringify(saved));
+    ok(saved[1].shared === true, "调度方式选了共享队列：载荷 shared 为真");
 
     // 编辑态：ID 只读，删除走 popConfirm，有活跃清单时默认禁用确认、勾强制删除后提交 api/pools/remove
     page(A, "#/pool/edit/shared");
@@ -1340,6 +1346,15 @@ module.exports = function register(ctx) {
     ok(wbarM && !wbarM[0].includes("<span>"),
        "成员调度份额分段条内不应再强塞 <span> 截断文字");
     has(admPool, 'data-drw="#/pool/edit/shared">调权重</button>');
+    // #581 池卡上的调度方式：开了共享队列的写认领中几行、积压几行；还没切过去的写原因（pool.mode_text 同一说法）
+    const SM = accCtx(J("overview_shared.json"), ADMIN_ME);
+    const smPool = page(SM, "#/pool"); clean(smPool, "#581 共享队列池卡");
+    has(smPool, ">共享队列</span>"); has(smPool, "共享队列（池内各台逐行认领）；认领中 srv-a 2 行；积压 3 行");
+    const SWM = accCtx({...OV, pool: {...OV.pool, pools: OV.pool.pools.map(p => ({...p, shared: true,
+      mode: {want: "shared", now: "whole", why: "还不能切到共享队列：srv-a 的 worker 还没升级", lists: 0}}))}}, ADMIN_ME);
+    const swPool = page(SWM, "#/pool"); clean(swPool, "#581 待切共享池卡");
+    has(swPool, ">待切共享</span>"); has(swPool, "整条调度，正切到共享队列；还不能切到共享队列：srv-a 的 worker 还没升级");
+    ok(!admPool.includes("调度方式") && !admPool.includes("共享队列（"), "整条调度的池卡不多写一行");
 
     // 2. 本池普通成员（OVUP）算力池页：只读可见本池权重分布条与「你」标示，绝无编辑/调权重按钮，仍无他人项目泄露
     const UM = accCtx(OVUP, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});

@@ -1844,6 +1844,9 @@ class LabmonAgent:
         root, jobs, project = p["root"], p["jobs"], p["project"]
         new_items = p.get("items") or []
         before = p.get("before")
+        if p.get("restore"):
+            # 写回剪下的行只用于算力池共享清单（#581），池里不能有出站 Agent 主机：不认的参数不静默当普通写入
+            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "Agent 主机上没有算力池共享清单，不支持 restore 写回"}}
         jp = _safe_join(root, jobs)
         if not jp or not os.path.isfile(jp):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
@@ -1854,12 +1857,20 @@ class LabmonAgent:
             cur, done, failed = _read_queue_state(st_dir)
             parsed = _parse_queue_lines(txt)
             existing = {nm for _, nm, _, _ in parsed} | cur
-            dup = [it["name"] for it in new_items if it["name"] in existing]
+            # same_ok（queue move 写目标，#581）：同名且整行一字不差的已经在了，算已写过（already），可以原样再发；同名但内容不同照旧拒
+            have = {}
+            for _, nm, _, raw in parsed:
+                have.setdefault(nm, raw.strip())
+            already = [it["name"] for it in new_items if p.get("same_ok") and have.get(it["name"]) == it["line"].strip()]
+            dup = [it["name"] for it in new_items if it["name"] in existing and it["name"] not in already]
             if dup:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "清单中已存在同名任务：%s" % "、".join(dup)}}
+            new_items = [it for it in new_items if it["name"] not in already]
             raw_lines = txt.splitlines()
             ins_lines = [it["line"] for it in new_items]
-            if before:
+            if not new_items:
+                merged_lines = raw_lines
+            elif before:
                 hit_idx = None
                 for idx, nm, _, _ in parsed:
                     if nm == before:
@@ -1873,11 +1884,12 @@ class LabmonAgent:
             else:
                 merged_lines = raw_lines + ins_lines
             merged_txt = "\n".join(merged_lines) + ("\n" if merged_lines else "")
-            cyc = _check_cycle(merged_txt, project, done, failed, cur, worker_home=self.worker_home)
+            cyc = new_items and _check_cycle(merged_txt, project, done, failed, cur, worker_home=self.worker_home)
             if cyc:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "写入后依赖成环，已拒绝落盘：%s" % cyc}}
-            _write_atomic(jp, merged_txt)
-        return {"ok": True, "rc": 0, "data": {"ok": True, "added": [it["name"] for it in new_items],
+            if new_items:
+                _write_atomic(jp, merged_txt)
+        return {"ok": True, "rc": 0, "data": {"ok": True, "added": [it["name"] for it in new_items], "already": already,
                                              "total": len(_parse_queue_lines(merged_txt)), "before": before}}
 
     def _op_queue_rm(self, p: dict) -> dict:
@@ -1896,14 +1908,27 @@ class LabmonAgent:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务正在运行中，禁止删除：%s" % "、".join(busy)}}
             parsed = _parse_queue_lines(txt)
             present = {nm for _, nm, _, _ in parsed}
-            missing = [n for n in names if n not in present]
+            expect = p.get("expect")
+            gone = []
+            if expect is not None:
+                # expect（queue move 删源，#581）：{任务: 整行}，只删一字不差的那几行；已经不在的算删过了（gone）；同名但内容变了的不删
+                have = {}
+                for _, nm, _, raw in parsed:
+                    have.setdefault(nm, raw.strip())
+                gone = [n for n in names if n not in present]
+                changed = [n for n in names if n in present and have[n] != (expect.get(n) or "").strip()]
+                if changed:
+                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "源清单里这几行刚被改过，没有删：%s" % "、".join(changed)}}
+                want = set(names) - set(gone)
+            missing = [n for n in names if n not in present and n not in gone]
             if missing:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单中找不到任务：%s" % "、".join(missing)}}
             drop_idx = {idx for idx, nm, _, _ in parsed if nm in want}
             kept = [l for i, l in enumerate(txt.splitlines()) if i not in drop_idx]
             new_txt = "\n".join(kept) + ("\n" if kept else "")
             _write_atomic(jp, new_txt)
-        return {"ok": True, "rc": 0, "data": {"ok": True, "removed": names, "remaining": len(_parse_queue_lines(new_txt))}}
+        return {"ok": True, "rc": 0, "data": {"ok": True, "removed": [n for n in names if n not in gone], "gone": gone,
+                                             "remaining": len(_parse_queue_lines(new_txt))}}
 
     def _op_queue_retry(self, p: dict) -> dict:
         root, jobs, project = p["root"], p["jobs"], p["project"]
@@ -2042,6 +2067,9 @@ class LabmonAgent:
 
     def _op_queue_extract(self, p: dict) -> dict:
         root, jobs, names = p["root"], p["jobs"], p.get("names") or []
+        if p.get("cut"):
+            # 锁内剪行只用于算力池共享清单（#581），池里不能有出站 Agent 主机：不认的参数不静默当只读预检
+            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "Agent 主机上没有算力池共享清单，不支持剪行"}}
         jp = _safe_join(root, jobs)
         if not jp or not os.path.isfile(jp):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "源清单文件不存在：%s" % (jp or jobs)}}

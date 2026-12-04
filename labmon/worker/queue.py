@@ -243,12 +243,19 @@ def rows_left(state, rows, cur=(), skip_verify=False):
                 and not (skip_verify and n + _P.VERIFY_EXT in m)]
 
 
-def claimed(q, mine=()):
-    """共享清单（#581）里别的主机正认领着的行名（current 里不在 mine 里的）；不是共享清单为 []。推演与 todo 把它们排出本机的待跑。"""
+def claims(q, mine=()):
+    """共享清单（#581）里别的主机正认领着的行：current 里名字不在 mine 里的 [(名称, PID, 开始, 放行的主机, attempt)]；不是共享清单为 []。
+    推演按放行的主机取它们的预计结束占住全池 par（forecast 的 ext），todo 按它把所在主机失联的行列成冻结（list_state）。
+    只用于推演与展示，不做锁内判定，读不了按没有（下一轮重读）；认领与收尾在锁内另用 strict 读。"""
     if not q.get("shared"):
         return []
     mine = set(mine)
-    return [c[0] for c in read_current(q["state"]) if c[0] not in mine]
+    return [c for c in read_current(q["state"]) if c[0] not in mine]
+
+
+def claimed(q, mine=()):
+    """共享清单（#581）里别的主机正认领着的行名（claims 的名字）；不是共享清单为 []。推演与 todo 把它们排出本机的待跑。"""
+    return [c[0] for c in claims(q, mine)]
 
 
 def first_rows(rows):

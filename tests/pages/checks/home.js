@@ -7,6 +7,16 @@ module.exports = function register(ctx) {
 
   t("overview", "正常快照装得起来，打开就是总览", () => { O = ctx.O = ovCtx(OV, RR); has(el(O, "view").innerHTML, "运行 / 等待", "总览"); });
   for (const r of ROUTES) t("overview", `路由 ${r} 渲染不报错、不漏 NaN/undefined`, () => clean(page(O, r), r));
+  t("overview", "#581 算力池共享清单的积压只在积压推演机的推演里：全部跑完照算，按主机算（租期前跑不完）只算本机在跑的", () => {
+    const h = {status: {plan: {lanes: [{shared: "a100", jobs: [{name: "s1", run: true, t1: NOW + H}, {name: "s2", t0: NOW + H, t1: NOW + 9 * H}]},
+                                       {jobs: [{name: "q1", t0: NOW, t1: NOW + 2 * H}]}]}}};
+    ok(run(O, `planEnd(${JSON.stringify(h)})`) === NOW + 9 * H, "全局与项目的全部跑完算上积压");
+    ok(run(O, `planEnd(${JSON.stringify(h)}, true)`) === NOW + 2 * H, "按主机算只算本机在跑的与本机的清单");
+    const D2 = clone(OV), a = D2.hosts.find(x => x.id === "srv-a");
+    a.lease_end = NOW + 3 * H; a.status.plan = {t: NOW, lanes: [...(a.status.plan?.lanes || []).map(l => ({...l, jobs: l.jobs.filter(j => (j.t1 || 0) < NOW + 3 * H)})), h.status.plan.lanes[0]]};
+    const X = ovCtx(D2, RR), hp = page(X, "#/host/srv-a"); clean(hp, "#581 主机页");
+    ok(!hp.includes("（晚于租期）"), "积压不算这台租期前跑不完");
+  });
   for (const tab of TABS) t("overview", `总览与主机页的记录卡：${tab}`, () => {
     O.RTAB = tab;
     for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) { const h = page(O, r); clean(h, r + " " + tab); if (tab === "events") has(h, 'class="rl', r); }

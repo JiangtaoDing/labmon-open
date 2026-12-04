@@ -790,6 +790,30 @@ def project_longq() -> dict:
     return d
 
 
+def overview_shared() -> dict:
+    """#581：共有算力池开了共享队列（已切过去）：池卡写调度方式、认领中几行、积压几行（pool.mode_text 同一说法）。"""
+    d = copy.deepcopy(overview())
+    for p in d["pool"]["pools"]:
+        p.update(shared=True, mode={"want": "shared", "now": "shared", "why": None, "lists": 1, "claims": {"srv-a": 2}, "backlog": 3})
+    return d
+
+
+def project_shared() -> dict:
+    """#581：proj-a 有一条算力池共享清单（collect._shared_view）：一条逻辑车道画在池那一组下，par 2 是全池合计；
+    在跑的行带认领它的主机（srv-b 那台失联，冻结），排队的取积压推演机推的时刻，待核验的不排、不画。"""
+    d = copy.deepcopy(project())
+    sl = "ps/jobs/s.txt"
+    d["lanes"].append(dict(d["lanes"][3], id=sl, root="/data/me/proj-a/ps", queue="jobs/s.txt", state_dir="/data/me/proj-a/ps/results/_queue", shared="shared", par=2,
+                           running_n=2, waiting=None, pool_since=None, total=5, done=1, failed=0, unfinished=4, eta_ts=NOW + 100 * 60))
+    job = lambda id_, status, **kw: {"id": id_, "est_min": 60.0, "status": status, "lane": sl, "hold": False, "group": None, "dur_min": 60.0, "dur_src": "清单估时", **kw}  # noqa: E731
+    d["jobs"] += [job("sh_1", "running", host="srv-a", start_ts=NOW - 20 * 60, elapsed_min=20.0, remaining_min=40.0, eta_ts=NOW + 40 * 60, speed=[], eta_source="清单估时"),
+                  job("sh_2", "running", host="srv-b", frozen=True, start_ts=NOW - 50 * 60, elapsed_min=50.0, remaining_min=10.0, eta_ts=NOW + 10 * 60, speed=[], eta_source="清单估时"),
+                  job("sh_3", "queued", plan_start_ts=NOW + 40 * 60, eta_ts=NOW + 100 * 60),
+                  job("sh_v", "queued", verify=True),
+                  job("sh_0", "done", host="srv-b", start_ts=NOW - 3 * H, end_ts=NOW - 2 * H, actual_min=60.0)]
+    return d
+
+
 def project_moved() -> dict:
     """#100：借 OWNER 车道 1（b2 清单）原先登记在 srv-a，搬到 srv-b 时 srv-a 正在跑 alpha_eval_s5：车道按登记在 srv-b，
     这一格仍在 srv-a 上跑完（任务的 host）；还有一格在已不属于本项目的 srv-z 上跑完（主机表里没有它）。"""
@@ -1305,6 +1329,6 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "project_pool_back": project_pool_back, "events_overdue": project_events_overdue,
          "project_dense": project_dense, "overview_dense": overview_dense, "project_many": project_many,
-         "project_deps": project_deps, "project_par10": project_par10,
+         "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral}
 

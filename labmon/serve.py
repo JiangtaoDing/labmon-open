@@ -2512,6 +2512,10 @@ class Handler(BaseHTTPRequestHandler):
                     if mw is not None and not isinstance(mw, dict):
                         raise U.Denied(400, "member_weights 要是对象映射")
                     extra_kw["member_weights"] = mw
+                if "shared" in body:                   # 共享队列（#581）：池内各台逐行认领，切换由 pool.tick 对账
+                    if not isinstance(body.get("shared"), bool):
+                        raise U.Denied(400, "shared 要是布尔值")
+                    extra_kw["shared"] = body["shared"]
                 snap = snapshot()
                 old_pm = {}
                 if not create:

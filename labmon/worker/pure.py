@@ -339,6 +339,29 @@ def list_path(root, jobs):
     return norm_path(posixpath.join(r, j))
 
 
+def pool_backlog(ln, run=False):
+    """一条车道（worker 状态 todo 或 plan.lanes 的一项）里的这些行是不是算力池共享清单还没认领的积压（#581）：
+    共享清单的积压只在池里那台积压推演机的推演里排一次、各成员 todo 里都列着，由哪台认领还不定，不算任何一台主机的负载与占用；
+    按主机算的（主机页占用、主机负载 other_load、池放行的忙闲估计、租期前跑不完）只算本机在跑的（run 为真）。"""
+    return bool(ln.get("shared")) and not run
+
+
+def backlog_host(cands, hyst):
+    """算力池共享清单（#581）由哪台把还没认领的行推演进自己的 plan（积压推演机，全池只推一次）。cands：{主机: (这条清单下一行最早何时能起或 None, 上一轮是不是它)}，
+    各成员上一轮写在状态 shared_lists 里的 next 与 fc（本机取自己上一轮的）。取最早能起的那台，同时刻按主机 id；
+    现任（fc 为真的，几台都说是取最早的）比最早的晚不过 hyst 秒就不换（滞回防抖）；都说不出何时能起时留现任，没有现任取 id 最小的。cands 为空返回 None。
+    各成员按同一份状态算，结果一致；状态晚一轮时可能有一轮两台都推或都不推，看板合并时同名的取最早的一条（collect._shared_plans）。"""
+    if not cands:
+        return None
+    have = {h: n for h, (n, _) in cands.items() if n is not None}
+    best = min(have, key=lambda h: (have[h], h)) if have else None
+    cur = sorted((h for h, (_, f) in cands.items() if f), key=lambda h: (have.get(h, float("inf")), h))
+    keep = cur[0] if cur else None
+    if keep is not None and (best is None or (keep in have and have[keep] <= have[best] + hyst)):
+        return keep
+    return best if best is not None else min(cands)
+
+
 def same_list(q, root, jobs):
     """登记 q（dict，含 root/jobs）是不是这条清单（ROOT、JOBS）：拼起来规整后是同一个清单文件就算
     （./q.txt、a/../q.txt 与 q.txt 是同一条，#18；ROOT/JOBS 从哪里断开都一样，#77；Windows 路径不区分大小写，#403）。"""
@@ -674,6 +697,8 @@ def other_load(st, project):
         if item.get("held") in ("paused", "pause"):
             paused_lanes.add((p, item.get("root"), item.get("queue")))
             continue
+        if pool_backlog(item):                    # 共享清单的积压不算哪一台的（在跑的已按 running 计）
+            continue
         root, queue = item.get("root"), item.get("queue")
         for n in item.get("jobs") or []:
             if is_hold(n):
@@ -705,7 +730,7 @@ def other_load(st, project):
         for j in ln.get("jobs") or []:
             if not isinstance(j, dict) or is_hold(j.get("name")):
                 continue
-            if is_paused and not j.get("run"):
+            if (is_paused and not j.get("run")) or pool_backlog(ln, j.get("run")):
                 continue
             if not j.get("run"):
                 q_plan += 1

@@ -107,6 +107,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.bad_reg = set()                  # 坏了的登记文件（registry 跳过，只记一次事件）
         self.reg_cache = {}                   # 本机登记文件 {路径: (fsig, st_mtime, reg 或 Exception)}：未变时不重读 JSON
         self.shared_cache = {}                # 本池共享登记目录的同样缓存（#581）
+        self.shq = {}                         # 共享清单的积压推演（forecast 写，#581）{队列 key: {next 下一行最早何时能起, fc 是不是本机推积压, fch 推积压的那台, project, pk 清单路径键}}
         self.unsettled = {}                   # 共享清单收尾时清单锁不上、还没提交的结果 {(队列 key, 任务, attempt 或 PID): {j, marks, gang, done, mins, rec}}：drain_unsettled 每轮重试
         self.reg_idle = {}                    # 空置计时与休眠态 {队列 key: {since, sig, sleep}}（#164；重启经 load_prev 找回）
         self.sleep_marks = {}                 # 休眠队列的标记快照 {队列 key: {任务名: done|failed}}（转休眠时记，list_state 零 I/O 合入）
@@ -2274,8 +2275,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         "added_t": q.get("added_t"), "dur": self.durs.get(q["key"], {}),
                         "par": q.get("par") or 1} for q in queues if not q.get("shared")],   # 清单声明的并行数（list_par，#147）：看板车道写“并行 k/N”
             # 这台在消费的本池共享清单（#581）：不是这台的登记（登记在池的 shared/），不进 queues，免得看板当成落到这台的池清单去搬
+            # next：这台推演里这条清单下一行最早何时能起；fc：还没认领的行由这台推进自己的 plan（全池只推一次，pure.backlog_host 据各台的 next 选）
             "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1,
-                              "empty": q.get("empty", False)} for q in queues if q.get("shared")],
+                              "empty": q.get("empty", False), "next": (self.shq.get(q["key"]) or {}).get("next"),
+                              "fc": bool((self.shq.get(q["key"]) or {}).get("fc"))} for q in queues if q.get("shared")],
             "caps": list(_C.CAPS),                # 这版 worker 认得的协议（pool-mode 切共享前核对在跑行所在的主机都有 SHARED_CAP，#581）
             "shared_pool": self.shared_pool(pol),    # 这台消费哪个池的共享清单（借用、独立的为 null）：pool-mode 同样核对，读不到共享登记的主机收尾不加锁
             "reg_idle": {k: {"since": round(v["since"]), "sig": list(v["sig"]) if v.get("sig") else None,

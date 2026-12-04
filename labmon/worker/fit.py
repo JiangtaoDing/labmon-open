@@ -13,10 +13,15 @@ from . import core as _W
 
 def known_lists(p):
     """fit 用：登记过的清单 [(主机, 队列, 清单行 list_jobs)]：本机（p）的在前，别的主机（共享 HOME 下的 hosts/*/queues）按主机名排在后面，
-    各按登记文件名的顺序。一次 fit 调用只读一遍。"""
+    各按登记文件名的顺序；最后是算力池共享登记目录（hosts/<池伪主机>/shared，#581）里的，主机为池伪主机 id、队列带 shared（池 id）。一次 fit 调用只读一遍。"""
     mine = os.path.normpath(p.queues)
     dirs = [mine] + sorted(d for d in glob.glob(os.path.join(_C.HOME, "hosts", "*", "queues")) if os.path.normpath(d) != mine)
-    return [(os.path.basename(os.path.dirname(d)), q, _Q.list_jobs(q)) for d in dirs for q in _Q.registry(d)[0]]
+    out = [(os.path.basename(os.path.dirname(d)), q, _Q.list_jobs(q)) for d in dirs for q in _Q.registry(d)[0]]
+    for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", _P.SHARED_SUB))):
+        ph = os.path.basename(os.path.dirname(d))
+        if _P.is_pool_id(ph):
+            out += [(ph, dict(q, shared=_P.pool_id_of(ph)), _Q.list_jobs(q)) for q in _Q.registry(d)[0]]
+    return out
 
 
 def list_row(lists, name, project=None):
@@ -383,6 +388,13 @@ def fit_list(p, root, jobs, project, hosts, as_json=False):
         if project and q["project"] != project:
             print("%s 登记在 %s 上，属于项目 %s，不是 %s" % (path, reg[0], q["project"], project))
             return 2
+        if q.get("shared"):                       # 算力池共享清单（#581）：池内各台逐行认领，不用拆清单开车道，也不走整条落机
+            if as_json:
+                print(json.dumps({"head": None, "shared": q["shared"], "hosts": {}}, ensure_ascii=False))
+            else:
+                print("%s 是算力池 %s 的共享清单：池内各台逐行认领，全池最多同时跑 par=%d 行，不用拆清单开车道；要多跑几行同时起，调 par（labmon queue par）"
+                      % (path, q["shared"], _Q.list_par(_C.read(q["jobs_path"], ""))))
+            return 0
     else:
         if not project:
             print("这条清单还没登记：写 --project <看板项目 id>")

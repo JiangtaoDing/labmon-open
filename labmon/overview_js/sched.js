@@ -949,6 +949,15 @@ function poolCandBar(admin) {
     </div></details>`;
 }
 
+// 池的调度方式一句话（#581，pool.mode_text 同一说法）：共享队列 / 整条调度 / 切换中，认领中几行、积压几行、切不过去的原因
+function poolModeText(p) {
+  const m = p.mode || {}, now = m.now || "whole", want = p.shared ? "shared" : "whole";
+  let s = ({shared: "共享队列（池内各台逐行认领）", mixed: "整条与共享混着"})[now] || "整条调度";
+  if (now !== want) s += "，正切到" + (p.shared ? "共享队列" : "整条调度");
+  const cl = Object.entries(m.claims || {}).sort(([a], [b]) => a < b ? -1 : 1);
+  const bits = [cl.length ? "认领中 " + cl.map(([h, n]) => `${h} ${n} 行`).join("、") : "", m.backlog ? `积压 ${m.backlog} 行` : "", m.why || ""].filter(Boolean);
+  return s + (bits.length ? "；" + bits.join("；") : "");
+}
 function poolPage() {
   const P = D.pool, admin = LIVE && !!ME?.admin, msg = PMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(PMSG)}</div>` : "";
   if (!P || (!P.error && !(P.pools || []).length)) {
@@ -1001,8 +1010,11 @@ function poolPage() {
     const queueHtml = (pLists.length || otherPend > 0)
       ? `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">待放清单（${pPend} 条）</span></div>${pLists.length ? `<div class="pqlist">${pLists.map(v => poolQueueRow(v, now)).join("")}</div>` : ""}${otherNote}</div>`
       : `<div class="pq-empty sm mut">当前无待放清单 · 可向 <code>${esc(p.host_id)}</code> 提交实验清单，看板按公平份额自动分配主机</div>`;
-    const metaParts = [memTag, `<span class="sm mut">已落机 ${p.placed} 条 · 待放 ${p.pending} 条</span>`].filter(Boolean);
-    s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}<span class="sp"></span>
+    const pm = p.mode || {}, shOn = !!p.shared || (pm.now && pm.now !== "whole");
+    const shTag = shOn ? `<span class="badge ${pm.now === "shared" ? "b-ok" : "b-warn"}" ${tip(poolModeText(p))}>${pm.now === "shared" ? "共享队列" : pm.now === "mixed" ? "切换中" : "待切共享"}</span>` : "";
+    const metaParts = [memTag, `<span class="sm mut">已落机 ${p.placed} 条 · 待放 ${p.pending} 条</span>`,
+      shOn ? `<span class="sm mut">${esc(poolModeText(p))}</span>` : ""].filter(Boolean);
+    s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${shTag}${helpTip("pool_mode")}<span class="sp"></span>
       <span class="sm mut num">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡</span>${poolEditBtn(p.id)}</div>
       <div class="row wrap" style="gap:4px 12px;margin:-4px 0 8px">${metaParts.join("")}</div>
       ${weightHtml}${waterHtml}${racksHtml}${queueHtml}</div>`;
@@ -1031,6 +1043,7 @@ function poolFillForm(st, p) {
     id: p ? p.id : "",
     label: p ? (p.label || "") : "",
     exclusive: p ? p.exclusive !== false : true,
+    shared: !!p?.shared,
     user_root_prefix: p ? (p.user_root_prefix || "") : "",
     hosts: new Set(hs),
     members: new Set(all ? [] : mems),
@@ -1201,6 +1214,16 @@ function poolDrawer(id) {
       <div class="sm mut" style="margin-top:5px">${f.exclusive
         ? "推荐：禁止对池内单台主机直接 <code>worker add</code>，所有任务统一经池入口公平调度。"
         : "开放：既可经池入口提交，也允许有权限的用户直投池内单台主机。"}</div>
+    </div>
+    <div style="margin-top:10px">
+      <div class="sm mut" style="margin-bottom:5px">调度方式</div>
+      <div class="seg form-seg" role="radiogroup" aria-label="调度方式">
+        <button type="button" role="radio" aria-checked="${!f.shared}" class="${!f.shared ? "on" : ""}" data-pl="smode" data-v="0"${dis}>整条调度</button>
+        <button type="button" role="radio" aria-checked="${f.shared}" class="${f.shared ? "on" : ""}" data-pl="smode" data-v="1"${dis}>共享队列</button>
+      </div>
+      <div class="sm mut" style="margin-top:5px">${f.shared
+        ? "共享队列：池里的清单不再整条落到一台，池内各台逐行认领；<code>par=N</code> 是全池合计同时跑几行（缺省 1 仍串行），行序只作领取先后，严格先后写 <code>after=</code>。切换不停在跑的任务；要求池内各台 worker 已升级。"
+        : "整条调度：清单整条落到一台，空闲时整条窃取到别的主机。"}</div>
     </div>
     <div style="margin-top:10px">
       <label>成员项目目录围栏 <code>user_root_prefix</code>（可选）
@@ -1414,6 +1437,10 @@ async function poolAct(act, d) {
     f.exclusive = d.v === "1"; st.dirty = true; st.err = null;
     return render(false);
   }
+  if (act === "smode") {
+    f.shared = d.v === "1"; st.dirty = true; st.err = null;
+    return render(false);
+  }
   if (act === "pwe" && d.v) {
     const low = String(d.v).toLowerCase(), cur = f.weights[low] > 0 ? f.weights[low] : 1;
     f.editW = {user: low, val: wtxt(cur)};
@@ -1538,6 +1565,7 @@ async function poolAct(act, d) {
         members: f.allMembers ? ["*"] : [...f.members],
         member_weights: mw,
         exclusive: !!f.exclusive,
+        shared: !!f.shared,
         user_root_prefix: f.user_root_prefix.trim() || null,
         create: st.isNew,
       };

@@ -2,6 +2,7 @@
 import json
 
 from . import common as _C
+from . import pure as _P
 from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
@@ -77,7 +78,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     只模拟显存（各卡按估计值记账；借来的主机上有停不了的保活的卡不放，同真放行）、内存、CPU（按估计核数记账）、独占（留卡与回填）、tag 上限、截止前的准入与公平份额；
     缺本地文件、拷本地依赖（含共享盘慢时推迟）、内存闸门、对方超出预留这类此刻才有的原因不模拟。
     - snap：资源快照（Worker.snapshot；sim_snapshot 换成推演口径）；
-    - queues：[{key, kind, project, allowed（能用的卡序号，None 不限）, since（队首开始等的时刻）, jobs [job_spec…], par（同时最多几行，缺省 1）, gpar（要卡的行只在这条在跑的少于它时排：兼容显式/瞬态门槛；None 不限）, gpar_until（瞬态 wpar / gpar 的恢复时刻：模拟时钟 t < gpar_until 时生效并在 gpar_until 唤醒，t >= gpar_until 自动解除恢复按 par 排；None 持久生效，#297）, par_lvl（该车道近 PAR_REFILL_S 达到过的并行行数，配合 card_cap 保留补位语义，#176、#308）}]，jobs 不含正在跑的；
+    - queues：[{key, kind, project, allowed（能用的卡序号，None 不限）, since（队首开始等的时刻）, jobs [job_spec…], par（同时最多几行，缺省 1）,
+      ext（算力池共享清单别的主机认领着的行各自的预计结束 [时刻或 None]，#581：par 是全池合计，它们跑完之前占着窗口，None 一直占着）, gpar（要卡的行只在这条在跑的少于它时排：兼容显式/瞬态门槛；None 不限）, gpar_until（瞬态 wpar / gpar 的恢复时刻：模拟时钟 t < gpar_until 时生效并在 gpar_until 唤醒，t >= gpar_until 自动解除恢复按 par 排；None 持久生效，#297）, par_lvl（该车道近 PAR_REFILL_S 达到过的并行行数，配合 card_cap 保留补位语义，#176、#308）}]，jobs 不含正在跑的；
       每条队列按清单顺序取窗口（同 next_jobs：还没排上的前 par − 在跑数 行），各行的请求 key 按 run_key（并行清单逐行一个，#147），车道按队列 key（快照 jobs 的 lane）；
     - card_cap：{gpu_uuid: 满载时的在跑非占位 GPU 任务基线数}（#308）：此刻因 UTIL_FULL 等非限流原因吃满的卡按容量动态约束并行清单要卡加行；
       同卡其他车道任务跑完使在跑数低于基线时自动恢复并行度与多卡解禁；None 不启用；
@@ -173,7 +175,9 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             eff_gpar = q.get("gpar") if gactive else None
             if gu is not None and t < gu and (q.get("wpar") or q.get("gpar")) and len(put[k]) < len(q["jobs"]):
                 wake.append(gu)                   # 瞬态限流/暂缓加行在恢复点自动唤醒，避免把短期限流外推至全队列（#297）
-            win = [i for i in range(len(q["jobs"])) if i not in put[k]][:max(0, (eff_wpar or q.get("par") or 1) - busy.get(k, 0))]   # 窗口（同 next_jobs；wpar 为限流缩小的窗口上限）
+            xb = sum(1 for e in q.get("ext") or () if e is None or e > t)     # 共享清单别的主机认领着、还没跑完的行占着全池 par（#581）
+            wake += [e for e in q.get("ext") or () if e is not None and e > t and len(put[k]) < len(q["jobs"])]
+            win = [i for i in range(len(q["jobs"])) if i not in put[k]][:max(0, (eff_wpar or q.get("par") or 1) - busy.get(k, 0) - xb)]   # 窗口（同 next_jobs；wpar 为限流缩小的窗口上限）
             if win:
                 blocked.pop(k, None)
             for i in win:
@@ -224,8 +228,10 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         y, b, g = never.get(q["key"]), blocked.get(q["key"]), gstuck.get(q["key"])
         if on_dep is not None and (y["hold"] if y else b or g):
             on_dep[q["key"]] = (y or b or g)["name"]
+        xu = None in (q.get("ext") or ())
         stuck[q["key"]] = ("前面的占位任务不知道何时放行" if y["hold"] else "前面的 %s 不知道要跑多久（没估时也没有同类历史）" % y["name"]) if y \
             else "%s 等的 %s 跑不成或不知道何时跑完" % (b["name"], _DP.dep_names(_DP.dep_keys(b), b["project"])) if b \
+            else "共享清单在池内别的主机上认领着的行不知道何时跑完（所在主机失联或推演不出），占满了全池并行数" if xu and not put[q["key"]] \
             else "%s 是成组 %s 的，同组还排不上（凑不齐、成环，或别的主机上的成员说不出何时能放行）" % (g["name"], g["gang"]) if g \
             else "等 %s 腾出资源，它不知道要跑多久" % unknown if unknown and stuck_res.get(q["key"]) else \
             "推演到 %d 天后还没轮到" % (horizon / 86400) if nxt else "一直排不上，" + last.get(q["key"], "原因不明")
@@ -269,6 +275,20 @@ class ForecastMixin:
         out, _ = simulate(now, self.snapshot(limits), [q], focus, self.cutoff(), pol=pol, ends=self.ends, dead=self.dead)
         return out[0]["t0"] if out else None
 
+    def shared_peers(self, q):
+        """算力池共享清单 q（#581）的各消费成员上一轮报的 {主机: (下一行最早何时能起或 None, 是不是积压推演机)}（pure.backlog_host 的 cands）：
+        peers 读到的没过期、没 worker stop 的状态里 shared_pool 是这个池、报了 SHARED_CAP、shared_lists 里有这条的；本机取自己上一轮算的（self.shq）。"""
+        out = {}
+        for h, st in self.peer_st.items():
+            if st.get("shared_pool") != q["shared"] or _C.SHARED_CAP not in (st.get("caps") or []):
+                continue
+            s = next((x for x in st.get("shared_lists") or [] if _P.same_list(q, x.get("root"), x.get("jobs"))), None)
+            if s is not None:
+                out[h] = (s.get("next"), bool(s.get("fc")))
+        mine = (getattr(self, "shq", None) or {}).get(q["key"]) or {}
+        out[self.host] = (mine.get("next"), bool(mine.get("fc")))
+        return out
+
     def forecast(self, queues, reqs, limits, now, pol):
         """推演（simulate）这台主机往后怎么排，写进状态的 plan：项目看板的预计开始与完成、工作台与项目页的时间线都用它。
         被持久的临时指令挡住的队列（暂停、drain、续租截止前跑不完、只给别人用）不推演，看板照旧标暂停；借来的主机上对方此刻超出预留的照常推演
@@ -297,7 +317,12 @@ class ForecastMixin:
         throttled = bool(self.throttle(now))
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
-        key += (bool(shut), throttled, tuple(cards or ()), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus))
+        key += (bool(shut), throttled, tuple(cards or ()), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
+                # 共享清单（#581）：积压推演机换了、别处认领着的行（及其所在主机 plan 里的预计结束，按分取整）变了当轮重推
+                tuple((q["key"], _P.backlog_host(self.shared_peers(q), _C.SHQ_FC_HYST_S),
+                       tuple(sorted((c[0], c[3], c[3] in self.peer_st and round(((self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) or 0) / 60))
+                                    for c in _Q.claims(q))))
+                      for q in queues if q.get("shared")))
         if key == self.plan_key and now - self.plan["t"] < _C.FORECAST_EVERY:
             return
         self.plan_key = key
@@ -323,16 +348,30 @@ class ForecastMixin:
             heads[_C.lane_key(r)] = r
         for j in self.running.values():
             lanes.setdefault(_C.lane_key(j), []).append(j["name"])
+        probes, shq = [], {}                       # 共享清单（#581）：不由本机推积压的，只为“下一行最早何时能起”另推的那一行；各条的 next 与 fc
         for q in queues:
             k = q["key"]
-            if k in held or (k not in lanes and k not in heads) or k not in self.qlists:
+            if k in held or (k not in lanes and k not in heads and not q.get("shared")) or k not in self.qlists:
                 continue
             cur = lanes.get(k, [])
-            marks, pend = _Q.rows_left(q["state"], self.qlists[k][1], list(cur) + _Q.claimed(q, cur), skip_verify=True)
+            cl = _Q.claims(q, cur)
+            marks, pend = _Q.rows_left(q["state"], self.qlists[k][1], list(cur) + [c[0] for c in cl], skip_verify=True)
             if marks is None:
                 continue
-            # 正在跑的队列：下一个会不会被临时指令挡住（截止前跑不完由推演按时刻判断）
-            hit = cur and pend and self.override_hit(dict(pend[0][1], q=q, key=k, kind="queue", name=pend[0][0], project=q["project"]), lasting=True)
+            if "paused" in marks:                 # 清单暂停着（状态目录的 paused）：不放行未开跑的行，推演也不排它们，在跑的照推（共享清单没有请求也会走到这里，#581）
+                pend = []
+            ext, fc = None, True
+            if q.get("shared"):                   # 别处认领着的行按它所在那台 plan 的预计结束占住全池 par；所在主机失联的不知道何时跑完（None）
+                ext = [None if c[3] not in self.peer_st else (self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) for c in cl if c[3] != self.host]
+                fch = _P.backlog_host(self.shared_peers(q), _C.SHQ_FC_HYST_S)
+                fc = fch == self.host
+                shq[k] = {"next": None, "fc": fc, "fch": fch, "project": q["project"], "pk": _P.path_key(_P.list_path(q["root"], q["jobs"]))}
+                if not (cur or pend):
+                    continue
+            # 这一轮没出请求的车道（正在跑的队列下一行还没轮到；共享清单全池 par 被别处占满、本机可能一行都没在跑，#581）：
+            # 下一个会不会被持久的临时指令挡住（暂停、drain、只给别的项目用、到期；截止前跑不完由推演按时刻判断），同出了请求的车道（held）一个口径。
+            # 挡住的不推，共享清单这台也就不报可接积压的 next，积压推演机换到没挡住的那台
+            hit = (cur or k not in heads) and pend and self.override_hit(dict(pend[0][1], q=q, key=k, kind="queue", name=pend[0][0], project=q["project"]), lasting=True)
             if hit and hit[0] != "deadline":
                 pend = []
             if g_whole and pend:                  # 整机持续 guest_block（#333）：未开跑任务标为受阻，不再按“原处很快跑完”推演
@@ -349,18 +388,26 @@ class ForecastMixin:
                     gpar_until = now + _C.GPAR_TRANSIENT_S
                 elif lvl.get(k, 0) > 0:
                     par_lvl = lvl[k]
-            qs.append({"key": k, "kind": "queue", "project": q["project"], "allowed": allowed, "par": par, "gpar": gpar,
-                       **({"wpar": wpar} if wpar is not None else {}),
-                       **({"gpar_until": gpar_until} if gpar_until is not None else {}),
-                       **({"par_lvl": par_lvl} if par_lvl else {}),
-                       "since": heads[k]["since"] if k in heads else now, "jobs": jobs})
-            info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue"}
+            qe = {"key": k, "kind": "queue", "project": q["project"], "allowed": allowed, "par": par, "gpar": gpar,
+                  **({"wpar": wpar} if wpar is not None else {}),
+                  **({"gpar_until": gpar_until} if gpar_until is not None else {}),
+                  **({"par_lvl": par_lvl} if par_lvl else {}),
+                  **({"ext": ext} if ext else {}),
+                  "since": heads[k]["since"] if k in heads else now, "jobs": jobs}
+            info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue", **({"shared": q["shared"]} if q.get("shared") else {})}
+            if fc:
+                qs.append(qe)
+            elif jobs:                            # 积压由别的成员推（全池只推一次）：本机只另推下一行最早何时能起，不进 plan
+                probes.append(dict(qe, jobs=jobs[:1]))
         for r in wait:
             if r["kind"] == "slot" and _C.lane_key(r) not in held:
                 qs.append({"key": r["key"], "kind": "slot", "project": r["project"], "allowed": None, "since": r["since"],
                            "jobs": [self.as_job(r)]})
         for j in self.running.values():
-            info.setdefault(_C.lane_key(j), {"root": None, "queue": None, "project": j.get("project"), "kind": j.get("kind", "queue")})
+            jq = j.get("q") or {}
+            # 共享清单（#581）的车道被挡住（暂停、drain）没进上面的循环时，在跑的行照样带清单与 shared：别的成员、池外主机与项目页按它认这条清单在跑的行
+            info.setdefault(_C.lane_key(j), {"root": None, "queue": None, "project": j.get("project"), "kind": j.get("kind", "queue")} if not jq.get("shared") else
+                            {"root": jq["root"], "queue": jq["jobs"], "project": j.get("project"), "kind": "queue", "shared": jq["shared"]})
         for r in wait:
             info.setdefault(r["key"], {"root": None, "queue": None, "project": r["project"], "kind": r["kind"]})
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
@@ -395,6 +442,15 @@ class ForecastMixin:
             base = self.snapshot(limits)
         for k, why in guest_stuck_lanes.items():
             stuck.setdefault(k, why)
+        for k, v in shq.items():                  # 下一行最早何时能起：本机推积压的取推演里它最早的一行，别的另推一遍只加那一行（不进 plan、不改别的结果）
+            if v["fc"]:
+                v["next"] = min((e["t0"] for e in out if e["key"] == k or e.get("lane") == k), default=None)
+        if probes:
+            o2, _ = simulate(now, base, qs + probes, focus, self.cutoff(), pol=pol, use=use, ends=dict(self.ends), dead=self.dead,
+                             gangs=gangs, first={}, card_cap=card_cap, owner_extra=g_gpus)
+            for pq in probes:
+                shq[pq["key"]]["next"] = min((e["t0"] for e in o2 if e.get("lane") == pq["key"]), default=None)
+        self.shq = {k: dict(v, next=v["next"] and round(v["next"])) for k, v in shq.items()}
         self.plan = {"t": now, "lanes": self.plan_lanes(base["jobs"], out, stuck, info, waits, on_dep)}
         self.starts = {(e["key"], e["name"]): round(e["t0"]) for e in out}
         self.gang_eta = first

@@ -42,6 +42,7 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "moved": ("overview", "project_moved", "records", "project_events"),
          "deps": ("overview", "project_deps", "records", "project_events"),
          "par10": ("overview", "project_par10", "records", "project_events"),
+         "shared": ("overview_shared", "project_shared", "records", "project_events"),
          "ephemeral": ("overview_ephemeral", "project_ephemeral", "records", "project_events")}
 
 
@@ -218,7 +219,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                     "pools": [{"id": p["id"], "host_id": p["host_id"], "label": p["label"],
                                "hosts": [h["id"] for h in p.get("hosts") or []], "members": list(p.get("members") or []),
                                "member_weights": dict(p.get("member_weights") or {}),
-                               "exclusive": bool(p.get("exclusive")), "worker_home": "/root/data1/labmon",
+                               "exclusive": bool(p.get("exclusive")), "shared": bool(p.get("shared")), "worker_home": "/root/data1/labmon",
                                "user_root_prefix": "/root/data1/{user}",
                                "pending": p.get("pending", 0), "placed": p.get("placed", 0)} for p in p_list],
                     "hosts": [
@@ -313,7 +314,7 @@ class Handler(SimpleHTTPRequestHandler):
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=8799)
-    ap.add_argument("--kind", choices=KINDS, default="normal", help="快照：正常、恶意字符串、字段大量缺省、高并行短任务、大量小规模并行（项目页的紧凑视图）、借来的主机过了约定时间、车道的清单名长、清单搬走后原主机在跑完一格、依赖多且跨两台主机")
+    ap.add_argument("--kind", choices=KINDS, default="normal", help="快照：正常、恶意字符串、字段大量缺省、高并行短任务、大量小规模并行（项目页的紧凑视图）、借来的主机过了约定时间、车道的清单名长、清单搬走后原主机在跑完一格、依赖多且跨两台主机、算力池开了共享队列（#581）")
     ap.add_argument("--as", dest="who", choices=AS, default="admin", help="我是谁：内网管理员、公网管理员、普通用户、刚加入的普通用户")
     ap.add_argument("--prefix", default="", help="照反代挂在这个路径前缀下（如 /pfx，#165）")
     a = ap.parse_args()

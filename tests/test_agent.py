@@ -1574,6 +1574,35 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertTrue(r_log.get("ok"), r_log)
         self.assertIn("done_ok", (r_log.get("data") or {}).get("lines") or [])
 
+    def test_agent_queue_move_ops_by_content(self):
+        """#581：queue move 经 Agent 写目标、删源都按内容幂等：same_ok 整行一字不差已在的算写过、同名内容不同照拒；
+        expect 只删一字不差的行、已不在的算删过、改过的不删；共享清单才用的剪行与写回不静默当成普通操作。"""
+        qroot = self.work_dir / "projects" / "proj-mv"
+        qroot.mkdir(parents=True, exist_ok=True)
+        q = qroot / "q.txt"
+        q.write_text("a|echo a\nb|echo b\n", encoding="utf-8")
+        add = lambda items, **kw: self.agent._op_queue_add(dict({"root": str(qroot), "jobs": "q.txt", "project": "proj-a", "items": items}, **kw))
+        rm = lambda names, **kw: self.agent._op_queue_rm(dict({"root": str(qroot), "jobs": "q.txt", "names": names}, **kw))
+        r = add([{"name": "a", "line": "a|echo a"}, {"name": "c", "line": "c|echo c"}], same_ok=True)
+        self.assertTrue(r.get("ok"), r)
+        self.assertEqual((r["data"]["added"], r["data"]["already"]), (["c"], ["a"]))
+        self.assertEqual(q.read_text(encoding="utf-8").count("a|echo a"), 1)
+        r = add([{"name": "b", "line": "b|echo other"}], same_ok=True)
+        self.assertEqual(r["data"]["code"], 409, r)
+        r = add([{"name": "a", "line": "a|echo a"}])                              # 不带 same_ok：照旧按同名拒
+        self.assertEqual(r["data"]["code"], 409, r)
+        r = rm(["b"], expect={"b": "b|echo changed"})
+        self.assertEqual(r["data"]["code"], 409, r)
+        self.assertIn("b|echo b", q.read_text(encoding="utf-8"))
+        r = rm(["b", "zz"], expect={"b": "b|echo b", "zz": "zz|echo z"})
+        self.assertTrue(r.get("ok"), r)
+        self.assertEqual((r["data"]["removed"], r["data"]["gone"]), (["b"], ["zz"]))
+        r = self.agent._op_queue_extract({"root": str(qroot), "jobs": "q.txt", "names": ["a"], "cut": True})
+        self.assertEqual(r["data"]["code"], 400, r)
+        r = add([{"name": "d", "line": "d|echo d"}], restore=True)
+        self.assertEqual(r["data"]["code"], 400, r)
+        self.assertEqual(q.read_text(encoding="utf-8"), "a|echo a\nc|echo c\n")
+
     def test_sync_persists_all_backfill_events_and_usage_before_overview_consumes(self):
         """P2 回归：连续多批补传超过旧缓冲上限（3×200 条 events、4×900 条 usage）时，即使 overview 尚未消费也全部可靠落盘不丢一行。"""
         now = round(time.time())
