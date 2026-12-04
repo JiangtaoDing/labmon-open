@@ -744,7 +744,7 @@ class SharedClaimTest(UnitBase):
         self.assertEqual([(x["jobs"], x["pool"], x["par"]) for x in st["shared_lists"]], [("jobs/q.txt", "a100", 2)])
         so = self.tick(self.o)
         self.assertEqual(self.o.running, {})                                         # 全池已跑满 par=2：o 不认领
-        self.assertIn("j1（t）", so["waiting"][0]["why"])
+        self.assertEqual(so["waiting"], [])                                          # 清单在正常跑（j3 等 t 腾出一格）：不是受阻，o 不报等待（#635）
         self.assertEqual([(ln["jobs"], ln["shared"]) for ln in so["todo"]], [(["j3"], "a100")])   # t 认领着的行在 t 的车道里，不进 o 的待跑
         k1 = next(k for k, j in self.w.running.items() if j["name"] == "j1")
         self.wait_gone(self.w.running[k1]["pid"])                                    # j1 跑完（true）
@@ -753,6 +753,19 @@ class SharedClaimTest(UnitBase):
         self.tick(self.o)                                                            # 腾出一格：o 认领下一行
         self.assertEqual([(j["name"], j["attempt"]) for j in self.o.running.values()], [("j3", 1)])
         self.assertEqual(sorted(l.split()[0] + " " + " ".join(l.split()[2:]) for l in self.cur(q)), ["j2 t a1", "j3 o a1"])
+
+    def test_rest_claimed_elsewhere_not_blocked(self):
+        # 剩下的行全被池内别的成员认领在跑（#635）：别的成员没有可领的行，不报“队列受阻”（名字为空的等待项）；暂停才是真受阻，照报
+        q = self.shared(["j1|sleep 30   # gpus=0", "j2|sleep 30   # gpus=0"], par=2)
+        self.tick(self.w)
+        self.assertEqual(sorted(j["name"] for j in self.w.running.values()), ["j1", "j2"])
+        so = self.tick(self.o)
+        self.assertEqual(self.o.running, {})
+        self.assertEqual(so["waiting"], [])
+        self.assertEqual([(x["jobs"], x["empty"]) for x in so["shared_lists"]], [("jobs/q.txt", False)])   # 还在跑，不当跑空
+        Path(q["state"], "paused").write_text("")
+        so = self.tick(self.o)
+        self.assertEqual([(w["name"], w["why"]) for w in so["waiting"]], [(None, "已暂停（状态目录有 paused）")])
 
     def test_unfinished_handshake_becomes_verify(self):
         q = self.shared(["j1|sleep 30   # gpus=0", "j2|sleep 30   # gpus=0"])
@@ -800,7 +813,8 @@ class SharedClaimTest(UnitBase):
         self.assertEqual(Path(q["state"], "current").read_text(), before)
         self.assertEqual(self.w.running, {})                                         # par=1 全池已占满
         self.assertEqual(sorted(p.name for p in Path(q["state"]).glob("j1.*")), [])
-        self.assertIn("j1（o）", st["waiting"][0]["why"])
+        self.assertEqual(st["waiting"], [])                                          # 不报“队列受阻”：冻结由 todo 的 frozen、推演的 stuck 与项目页的「冻结」说（#635）
+        self.assertEqual([(ln["jobs"], ln.get("frozen")) for ln in st["todo"]], [(["j1", "j2"], ["j1"])])
 
     def test_fenced_owner_stops_and_voids(self):
         q = self.shared(["j1|sleep 30   # gpus=0"])
@@ -1608,7 +1622,9 @@ class SharedScaleTest(UnitBase):
                     wt = st["waiting"]
                     self.assertTrue(any((x.get("pos") or {}).get("barrier") for x in wt), w.host)   # 场景里真有屏障
                     self.assertEqual(len(st["shared_lists"]), self.LISTS)
-                    self.assertGreater(len(wt), 10)
+                    # 在等的都是真请求（有排位或依赖）：别处认领着行、本机领不到的清单不再算一条等待（#635），以前它们凑出了 10 条以上
+                    self.assertGreaterEqual(len(wt), 3)
+                    self.assertTrue(all(x["name"] for x in wt), wt)
                     self.assertLess(took, 5.0, (w.host, took))          # 本机约 0.1 秒；改前同规模要好几秒（生产上近 5 分钟）
                     self.assertLess(sims[-1], 1500, w.host)            # 推演次数（含屏障的预约）有上限
                     if r == 1:                          # 第二轮：索引已建好，同类名只为这一轮的请求与清单行算，不再按整份历史逐行算（改前每轮几十万次）

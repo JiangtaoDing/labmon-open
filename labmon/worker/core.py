@@ -2014,7 +2014,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def shared_round(self, q, rows):
         """共享清单这一轮（requests 调，#581）：current 逐行看，本机留下的接管（adopt：worker 重启、启动握手没做完的），
         放它的主机看板已标归还（gone）的由这台在清单锁内代为收尾（settle_gone），别的主机正认领着的只排出窗口、不挡整条清单。
-        窗口是前 par − 全池已认领行数 行没认领、没标完、没待核验的（next_jobs 的 busy 给全池在跑的行名）。返回 (等待项或 None, 请求)。"""
+        窗口是前 par − 全池已认领行数 行没认领、没标完、没待核验的（next_jobs 的 busy 给全池在跑的行名）。返回 (等待项或 None, 请求)。
+        别的成员认领着行在跑、本机领不到（剩下的行都已被认领，或全池已跑满 par）是这条清单在正常跑，同整条清单跑满窗口一样不报等待（#635）；
+        只有暂停这种整条清单真被挡住的才回等待项。"""
         cur = _Q.read_current(q["state"])
         lane = self.lane(q["key"])
         for j in lane:                            # 车道里的清单换成这一轮的共享这份（原地转来的行 settle 开头的 shared_bind 已换过）
@@ -2040,11 +2042,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if os.path.exists(os.path.join(q["state"], "paused")):
             return (None if run else {"key": q["key"], "q": q, "name": None, "why": "已暂停（状态目录有 paused）"}), []
         jobs = _Q.next_jobs(q, {j["name"] for j in run} | {c[0] for c in others}, rows)
-        if jobs or run:
+        if jobs or run or others:
             return None, [_Q.queue_req(q, job) for job in jobs]
-        if others:
-            return {"key": q["key"], "q": q, "name": None,
-                    "why": "共享清单的其余行在池内别的主机上跑：%s" % "、".join("%s（%s）" % (c[0], c[3]) for c in others[:3])}, []
         if q.get("_jobs_ok"):
             q["empty"] = True
         return None, []
