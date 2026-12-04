@@ -1758,5 +1758,137 @@ class RebalanceBoundary545Test(unittest.TestCase):
                 self.assertEqual(r_room2["pa"]["key"], "rebalance:pa:h3:h1/q_h1.txt/j2")
 
 
+
+class PoolCoolGrace580Test(unittest.TestCase):
+    """#580：同池拆分冷却只按目标机自己豁免（有空卡且没屏障、或本身吃不满），刚接到清单的主机 UNDER_GRACE_S 内不凭吃不满放宽。"""
+
+    PM = {
+        "p1": {
+            "id": "p1", "host_id": "pool:p1", "label": "P1", "worker_home": "/shared/home",
+            "hosts": ["h1", "h2", "h3", "h4"], "active_hosts": ["h1", "h2", "h3", "h4"],
+            "members": ["*"], "exclusive": True, "member_weights": {},
+        },
+    }
+    SCOPE = [{"id": hid} for hid in ("h1", "h2", "h3", "h4")]
+
+    @staticmethod
+    def _ph(hid, *, free_gpu=False, offers=(), room=None, barrier=False):
+        run = [] if free_gpu else [{"name": "r0", "project": "pa", "root": "/r", "queue": f"q_{hid}.txt", "gpus": [f"G-{hid}"]}]
+        st = {
+            "t": NOW,
+            "info": {"gpus": [{"i": 0, "uuid": f"G-{hid}", "total": 46000.0, "used": 0.0 if free_gpu else 20000.0}]},
+            "running": run,
+            "todo": [{"project": "pa", "root": "/r", "queue": f"q_{hid}.txt", "jobs": ["r0", "j1", "j2"]}],
+            "offers": [dict(o, **({"room": room} if room is not None else {})) for o in offers],
+        }
+        if barrier:
+            st["waiting"] = [{"key": "pb|/r|big.txt", "pos": {"barrier": True, "until": NOW + 2 * H}}]
+        return {"id": hid, "label": hid, "worker_up": True, "pool_id": "p1", "pool_exclusive": True, "status": st}
+
+    @staticmethod
+    def _split(src_h, *, end_h=2.0, rest_h=5.0, name="j2"):
+        """同池已开跑清单 src_h 的队尾 name 拆到目标：原处整批 10 小时，挪后原处 rest_h、目标 end_h 跑完。"""
+        return {
+            "project": "pa", "lane": None, "free": NOW,
+            "ends": {f"{src_h}|/r|q_{src_h}.txt": NOW + 10 * H},
+            "end_pools": {f"{src_h}|/r|q_{src_h}.txt": "p1"},
+            "jobs": [{
+                "host": src_h, "root": "/r", "queue": f"q_{src_h}.txt", "name": name,
+                "there": NOW + 10 * H, "rest": NOW + rest_h * H, "end": NOW + end_h * H, "own": NOW + 1 * H,
+                "src_pool": "p1", "src_busy": True, "ngpu": 1,
+            }],
+            "why": None,
+        }
+
+    def _sug(self, hosts, prev, t, **kw):
+        return RB.suggest(hosts, prev, t, scope_hosts=self.SCOPE, pool_map=self.PM, **kw)
+
+    def test_only_target_itself_lifts_pool_cool(self):
+        cool = {"pa": {"pool_cool": {"p1": NOW - 60}}}
+        tiny = self._split("h1", end_h=9.95, rest_h=9.95)     # h2 自己的挪法只早 3 分钟，不成建议，但 h2 吃不满
+        # 同池别的主机（h2）吃不满：不放开往满载机 h3 的拆分
+        hs = [self._ph("h1"), self._ph("h2", offers=[tiny], room={"busy": 30.0, "lanes": 2}),
+              self._ph("h3", offers=[self._split("h1")]), self._ph("h4")]
+        self.assertNotIn("key", self._sug(hs, cool, NOW).get("pa", {}))
+        # 同池别的主机（h4）有空卡：同样不放开
+        hs = [self._ph("h1"), self._ph("h2"), self._ph("h3", offers=[self._split("h1")]), self._ph("h4", free_gpu=True)]
+        self.assertNotIn("key", self._sug(hs, cool, NOW).get("pa", {}))
+        # 目标机自己有空卡、但空卡是给屏障腾的（pure.barrier_of，#592）：不算
+        hs = [self._ph("h1"), self._ph("h2"), self._ph("h3", free_gpu=True, barrier=True, offers=[self._split("h1")]), self._ph("h4")]
+        self.assertNotIn("key", self._sug(hs, cool, NOW).get("pa", {}))
+        # 目标机自己有空卡（没屏障）或自己吃不满：照旧解禁
+        hs = [self._ph("h1"), self._ph("h2"), self._ph("h3", free_gpu=True, offers=[self._split("h1")]), self._ph("h4")]
+        self.assertEqual(self._sug(hs, cool, NOW)["pa"]["target"], "h3")
+        hs = [self._ph("h1"), self._ph("h2"), self._ph("h3", offers=[self._split("h1")], room={"busy": 30.0, "lanes": 2}), self._ph("h4")]
+        self.assertEqual(self._sug(hs, cool, NOW)["pa"]["target"], "h3")
+
+    def test_grace_after_real_pool_landing(self):
+        """真实上游 pool.tick() 把新清单落到 h3（_note_move 落盘），10 分钟内 h3 吃不满也不豁免同池冷却，满了宽限期才解禁。"""
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from labmon import lease as LS
+        from labmon import pool as PO
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            hosts_toml = d / "hosts.toml"
+            hosts_toml.write_text(
+                '[pools.p1]\nhosts = ["h1", "h2", "h3", "h4"]\nexclusive = true\n'
+                + "".join(f'[[hosts]]\nid = "{hid}"\nssh = "root@192.0.2.{10+i}"\nworker_home = "/shared/home"\n'
+                          for i, hid in enumerate(("h1", "h2", "h3", "h4"))))
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state"), "LABMON_HOSTS": str(hosts_toml)}), \
+                    mock.patch.object(LS, "primary", return_value=True):
+                hs = [self._ph(h) for h in ("h1", "h2", "h3", "h4")]
+                hs[0]["status"]["pool_heads"] = {"pool:p1|/r|new.txt": {"head": "n0", "n": 2}}
+                regs = [{"host": "pool:p1", "queues": [{"root": "/r", "jobs": "new.txt", "project": "pa", "pool": "p1"}]}]
+                moves: list = []
+
+                def fit(pcfg, it, ev):
+                    return {"head": "n0", "dur": 60, "need": {"ngpu": 1},
+                            "hosts": {h: ({"ok": True, "free_cards": 1, "load": {"running": 0, "queued": 0}} if h == "h3"
+                                          else {"ok": False, "nofit": False, "free_cards": 0, "load": {"running": 1, "queued": 1, "until": NOW + H}})
+                                      for h in ev}}
+                PO.tick(hs, regs, {}, NOW, pool_map=self.PM, fcfg={}, moves_out=moves, fit_fn=fit, move_fn=lambda to, it, pid, rsn: None)
+                self.assertEqual([m["dst"] for m in moves], ["h3"])
+                r0 = self._sug(hs, None, NOW, pool_moves=moves, pool_recv=PO.recent_recv(NOW, RB.UNDER_GRACE_S))
+                self.assertEqual(r0["pa"]["pool_cool"], {"p1": NOW})
+
+                def round_at(dt, prev):
+                    h_now = [self._ph("h1"), self._ph("h2"),
+                             self._ph("h3", offers=[self._split("h1")], room={"busy": 30.0, "lanes": 2}), self._ph("h4")]
+                    return self._sug(h_now, prev, NOW + dt, pool_recv=PO.recent_recv(NOW + dt, RB.UNDER_GRACE_S))
+
+                self.assertEqual(PO.recent_recv(NOW + 300, RB.UNDER_GRACE_S), {"h3": NOW})
+                r1 = round_at(300, r0)             # 刚落机 5 分钟：h3 的低利用率还在爬坡，不豁免冷却
+                self.assertNotIn("key", r1.get("pa", {}))
+                self.assertIn("p1", r1["pa"]["pool_cool"])
+                self.assertEqual(PO.recent_recv(NOW + 700, RB.UNDER_GRACE_S), {})
+                r2 = round_at(700, r1)             # 满 10 分钟仍吃不满：真吃不满，解禁
+                self.assertEqual(r2["pa"]["target"], "h3")
+
+    def test_grace_after_split_suggestion_blocks_creeping_moves(self):
+        """池外主机 x 吃不满、照做了一批挪行后（dirs 的 dst），10 分钟内不凭吃不满放宽门槛再挪下一小批；正在展示的同一条照旧不闪烁。"""
+        def offer(name):
+            o = _offer("pa", "o1", src_end_h=10, step_h=25 / 60, n=1, room={"busy": 20.0, "lanes": 2})
+            o["jobs"][0]["name"] = name
+            return o
+
+        def hosts(name):
+            return [_host("x", [offer(name)])]          # 源主机 o1 不在本轮列表：行照 offer 原样（同 #145 的用例）
+
+        r0 = RB.suggest(hosts("j9"), None, NOW)          # 整批只早 25 分钟，只因 x 吃不满才报
+        self.assertTrue(r0["pa"]["loose"])
+        self.assertEqual(r0["pa"]["key"], "rebalance:pa:room:x")
+        r1 = RB.suggest(hosts("j9"), r0, NOW + 120)      # 还没照做：同一条照旧，key 不变
+        self.assertEqual(r1["pa"]["key"], r0["pa"]["key"])
+        self.assertIn("room", r1["pa"])
+        r2 = RB.suggest(hosts("j8"), r1, NOW + 240)      # 照做了 j9，又只早一点：x 刚接到行、在爬坡，不再按吃不满放宽
+        self.assertNotIn("key", r2.get("pa", {}))
+        r3 = RB.suggest(hosts("j8"), r2, NOW + 120 + RB.UNDER_GRACE_S + 60)    # 最后一次展示满 10 分钟后仍吃不满：再报
+        self.assertTrue(r3["pa"]["loose"])
+        self.assertEqual(r3["pa"]["target"], "x")
+
 if __name__ == "__main__":
     unittest.main()

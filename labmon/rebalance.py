@@ -24,7 +24,7 @@ import re
 from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, host_shared_users, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
 from .pool import _free_gpu_count
-from .worker.common import GUEST_STUCK_S
+from .worker.common import GUEST_STUCK_S, UTIL_WIN_S
 from .worker.pure import barrier_of, is_hold, is_pool_id, list_path, path_key, person_use, same_list
 from .worker.sched import _person_weight, fair_key
 
@@ -37,6 +37,7 @@ TAIL_RE = re.compile(r"；按 \d\d:\d\d 的推演$")
 UNDER_BUSY = 80       # 一台能放的卡近 30 分钟「吃满程度」低于这个 %、此刻还能多开车道（offer 的 room），算吃不满：门槛放宽到 GAIN_MIN_S、句首写合计能开几条（#145）
 UNDER_KEEP = 90       # 报过的吃不满降到这以上才收（滞回；同 worker 的 UTIL_FULL：再满 worker 就不给这张卡了）
 STICK_S = 900          # 上一轮建议的那台跑完的时刻比最优的晚不到这么多时沿用它（几台一样空时谁领先每轮都可能换）
+UNDER_GRACE_S = UTIL_WIN_S   # 刚接到清单（池落机/搬移、挪法建议）的主机这么久内不凭“吃不满”放宽门槛或豁免同池冷却：新任务的利用率还在爬坡（与卡的近 10 分钟利用率窗口对齐，#580）
 REV_COOL_S = 1800      # 同一项目跨主机挪法反向冷却（秒，#297）：A→B 后这么多秒内抑制反向 B→A（borrow_cut 紧急抢救豁免），防 A ↔ B 乒乓
 
 
@@ -589,18 +590,43 @@ def _is_same_pool_split(opt: dict, host_pool_id: dict[str, str]) -> str | None:
     return None
 
 
-def _pool_all_busy(hosts: list[dict], host_pool_id: dict[str, str]) -> dict[str, bool]:
-    """判定各共有算力池当前是否全部在线 GPU 主机均无空闲 GPU（free_gpus == 0，复用 pool._free_gpu_count 唯一口径，#569）。"""
-    by_pid: dict[str, list[dict]] = {}
+def _free_hosts(hosts: list[dict]) -> set[str]:
+    """此刻有空卡可接的在线主机（复用 pool._free_gpu_count 唯一口径）：有屏障的主机空着的卡是给屏障腾的，不算（pure.barrier_of，#592）。
+    同池拆分冷却只按目标机自己有没有空卡豁免（#569/#580）。"""
+    out: set[str] = set()
     for e in hosts:
-        pid = host_pool_id.get(str(e.get("id") or ""))
-        if pid and e.get("worker_up") and not e.get("error") and not e.get("lan_off") and not e.get("stopped"):
-            by_pid.setdefault(pid, []).append(e)
-    out: dict[str, bool] = {}
-    for pid, hs in by_pid.items():
-        has_gpu = any(((e.get("status") or {}).get("info") or {}).get("gpus") for e in hs)
-        out[pid] = has_gpu and all(_free_gpu_count(e.get("status") or {}) == 0 for e in hs)
+        st = e.get("status") or {}
+        if (e.get("worker_up") and not e.get("error") and not e.get("lan_off") and not e.get("stopped")
+                and barrier_of(st) is None and _free_gpu_count(st) > 0):
+            out.add(str(e["id"]))
     return out
+
+
+def _ramping(prev: dict, pool_moves: list[dict] | None, pool_recv: dict[str, float] | None, t: float) -> set[str]:
+    """近 UNDER_GRACE_S 内刚接到清单的主机（#580）：池落机/搬移（pool.recent_recv 读的 _note_move 记录，加同轮 pool_moves），
+    以及各项目上一轮跨机挪法建议的目标（dirs 的 dst，建议展示期间每轮刷新、照做后从最后一次展示起算）。
+    这些主机上新任务的利用率还在爬坡，低利用率不算“吃不满”的证据。"""
+    recv: dict[str, float] = {}
+
+    def _add(h, ts):
+        if h and not is_pool_id(str(h)) and isinstance(ts, (int, float)) and not isinstance(ts, bool) and t - float(ts) < UNDER_GRACE_S:
+            recv[str(h)] = max(recv.get(str(h), 0.0), float(ts))
+    for h, ts in (pool_recv or {}).items():
+        _add(h, ts)
+    for m in pool_moves or ():
+        if isinstance(m, dict):
+            _add(m.get("dst"), t if m.get("t") is None else m["t"])
+    for was in (prev or {}).values():
+        for d in _prev_dirs(was, t):
+            _add(d["dst"], d["t"])
+    return set(recv)
+
+
+def _under_ok(proj: str, was: dict | None, opt: dict, under: dict, ramping: set[str]) -> bool:
+    """候选 opt 的目标机本身吃不满（_under）、可按吃不满放宽门槛、豁免同池冷却、写 room 句首（#145/#544/#580）：
+    刚接到清单还在爬坡宽限期（_ramping）的不算，正在展示的同一条建议（_is_same_active）照旧，不闪烁。"""
+    tid = opt["target"]
+    return tid in under and (tid not in ramping or _is_same_active(proj, was, opt))
 
 
 def _is_same_active(proj: str, was: dict | None, opt: dict) -> bool:
@@ -685,7 +711,7 @@ def _host_allows_project(e: dict, proj: str, cfg_by_id: dict[str, dict], scope_h
 
 def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = None, *,
             scope_hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
-            pool_moves: list[dict] | None = None) -> dict:
+            pool_moves: list[dict] | None = None, pool_recv: dict[str, float] | None = None) -> dict:
     """各项目的挪法建议 {项目: 建议}。hosts：工作台这一轮的各主机（worker 状态在 status，借用的 borrow.late 已由 borrow.check 补上）；
     prev：上一轮的结果（滞回用）；sw：当前调度设置（weight、focus、owner，用于全局联合规划排序，缺省时从 hosts 的 share 回退）。
     只读 worker 在跑、状态新鲜、这轮连上了的主机（过期、worker stop 过的不读；本机不在内网时 overview 沿用上一轮的结果）；
@@ -698,7 +724,8 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     建议 {key 告警 key, target 挪到哪台, lane 接在它哪条清单后面, before 插在那条清单里哪一行前面（它写了依赖；None 接在末尾）,
     jobs [{host, root, queue, name, there, rest, end, own, dep 这一行写了 after=}], from 原来整批何时跑完
     （推不出为 None）, to 挪后（推不出为 None）, cut 其中被借用约定挡住的清单 ["主机|目录|清单"], local 是不是同机的挪法（lane 为 None 是多开一条车道，否则挪到同一台的那条清单）, text}；
-    有吃不满的主机（_under，#145）时那台的挪法门槛放宽到 GAIN_MIN_S，建议另带 room {hosts {主机: 还能开几条}, busy {主机: 吃满程度 %}, lanes 合计, rows 本项目还有几行排队}、
+    pool_recv：近 UNDER_GRACE_S 内池落机/搬移到各主机的时刻（pool.recent_recv），与 pool_moves、各项目 dirs 一起定爬坡宽限期（_ramping，#580）。
+    有吃不满的主机（_under，#145；目标机在爬坡宽限期内的不算，正在展示的同一条除外，#580）时那台的挪法门槛放宽到 GAIN_MIN_S，建议另带 room {hosts {主机: 还能开几条}, busy {主机: 吃满程度 %}, lanes 合计, rows 本项目还有几行排队}、
     句首加 _room_text，不是按整批门槛收下的 key 换成 rebalance:<项目>:room:<主机,…>（带 loose: True 的是放宽门槛收下的）；
     整批没有够门槛的挪法、而有一台空着（offer 的 idle）时按行比（_idle_gain，#62）：建议另带 idle: True、there 这几行在原处最早何时跑完（说不出为 None）、
     done 挪过去后何时都跑完；挪不了的 {why [每台一句], from}；
@@ -725,7 +752,8 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         owner_fn = U.owner_of
     scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
     pm, host_pool_id, excl_hosts, pool_target = _pool_maps(hosts, pool_map)
-    pool_all_busy = _pool_all_busy(hosts, host_pool_id)
+    free_hosts = _free_hosts(hosts)
+    ramping = _ramping(prev, pool_moves, pool_recv, t)
     shared = shared_lists(hosts)
     moved_pool_projs: set[tuple[str, str]] = set()
     pool_move_dirs: dict[str, list[dict]] = {}
@@ -821,11 +849,11 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                     # 同轮 pool.tick() 刚为本项目做过池落机/搬移：旧快照与 offers 已过时，本轮抑制同池跨机拆清单（#569）
                     if (proj, sp) in moved_pool_projs:
                         continue
-                    # 冷却窗内全池无空卡且无吃不满主机：仅对需要 GPU 的候选抑制顺向链式连续拆碎清单
+                    # 冷却窗内只按目标机自己豁免：它有空卡（屏障留的不算），或它本身吃不满且不在爬坡宽限期；
+                    # 同池别的主机有空卡、吃不满不放开往满载机的拆分（#580）。仅对需要 GPU 的候选抑制顺向链式连续拆碎清单
                     # （纯 CPU 候选不受 GPU 满载冷却误拦，沿用正在展示的同一活跃建议不闪烁，#569）
                     needs_gpu = any(_job_ngpu(j) > 0 for j in opt["jobs"])
-                    if (needs_gpu and sp in pcool and pool_all_busy.get(sp)
-                            and not any(host_pool_id.get(str(uh)) == sp for uh in under)
+                    if (needs_gpu and sp in pcool and hid not in free_hosts and not _under_ok(proj, was, opt, under, ramping)
                             and not _is_same_active(proj, was, opt)):
                         continue
                 there = _idle_gain(o["jobs"][:k], GAIN_MIN_S * half) if o.get("idle") and not o.get("local") else False
@@ -835,7 +863,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                     continue
                 if f is not None and f - new < _need(f, t) * half:
                     # 这台吃不满（#145）：整批早 GAIN_MIN_S 就建议（报过的减半），不要求到 _need；早得更少的不报，免得只早几分钟也叫醒
-                    if hid not in under or f - new < GAIN_MIN_S * half:
+                    if not _under_ok(proj, was, opt, under, ramping) or f - new < GAIN_MIN_S * half:
                         continue
                     opt["loose"] = True
                 opts.append(opt)
@@ -905,12 +933,14 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         if any(j.get("par_dep_full") for j in best["jobs"]):
             best["par_dep_full"] = True
         best["text"] = _text(best, proj, label, t, pool_target, host_pool_id)
-        if under and best["target"] in under:      # 主推目标机本身吃不满（#145/#544）：句首写合计还能开几条、还有多少行排队；目标不同台时不误拼无关吃不满主语
-            best["room"] = {"hosts": {h: r["lanes"] for h, r in sorted(under.items())}, "busy": {h: r["busy"] for h, r in sorted(under.items())},
-                            "lanes": sum(r["lanes"] for r in under.values()), "rows": _queued(hosts, proj)}
+        if _under_ok(proj, prev.get(proj), best, under, ramping):
+            # 主推目标机本身吃不满（#145/#544；刚接到清单还在爬坡的不算，#580）：句首写合计还能开几条、还有多少行排队；目标不同台时不误拼无关吃不满主语
+            rm = {h: r for h, r in under.items() if h == best["target"] or h not in ramping}   # 别的还在爬坡的主机不列进“还能多开几条”
+            best["room"] = {"hosts": {h: r["lanes"] for h, r in sorted(rm.items())}, "busy": {h: r["busy"] for h, r in sorted(rm.items())},
+                            "lanes": sum(r["lanes"] for r in rm.values()), "rows": _queued(hosts, proj)}
             best["text"] = _room_text(best, proj, label, pool_target, host_pool_id) + best["text"]
             if best.get("loose") or best.get("idle"):
-                best["key"] = f"rebalance:{proj}:room:{','.join(sorted(under))}"
+                best["key"] = f"rebalance:{proj}:room:{','.join(sorted(rm))}"
         if not best.get("local"):
             cur_dir = {"src": sorted({j["host"] for j in best["jobs"]}), "dst": best["target"], "t": t}
             best["dirs"] = _merge_dirs(pdirs + [cur_dir], t)

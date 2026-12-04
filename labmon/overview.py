@@ -1077,7 +1077,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         pool_data = {"error": str(ex), "pools": [], "lists": {}}
     wake = wake + _cycle_wakes(hosts, pool_data)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/rebalance/sched_view/regs
-    rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw, scope_hosts=list(hcfg.values()), pool_map=pm, pool_moves=pool_moves) if lan["ok"] else old.get("rebalance") or {}
+    rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw, scope_hosts=list(hcfg.values()), pool_map=pm, pool_moves=pool_moves,
+                       pool_recv=PO.recent_recv(t, RB.UNDER_GRACE_S)) if lan["ok"] else old.get("rebalance") or {}
     if lan["ok"]:
         wake = wake + RB.dep_chain_wakes(hosts, rebal, t, scope_hosts=list(hcfg.values()), pool_map=pm)
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
