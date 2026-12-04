@@ -282,7 +282,7 @@ document.addEventListener("toggle", e => {
     const f = ST.get("cardOpen", {}), k = e.target.dataset.fold;
     if (!!f[k] === e.target.open) return;
     f[k] = e.target.open; ST.set("cardOpen", f);
-    if (k.startsWith("rec:")) render(false);           // 记录卡只渲染打开的那一项
+    if (k.startsWith("rec:") || k.startsWith("fleetoff:")) render(false);    // 记录卡只渲染打开的那一项；池开满收起的已关机卡展开才渲染（#591）
   }
 }, true);
 document.addEventListener("keydown", e => {

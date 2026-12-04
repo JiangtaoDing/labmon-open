@@ -166,6 +166,14 @@ function fPools() {
   return [...m].sort((a, b) => b[1] - a[1] || byName(a[0], b[0]));
 }
 const byName = (a, b) => String(a).localeCompare(String(b), "en", {sensitivity: "base"});
+// 公用、专用两类池在看板上开了几台、上限、满没满（唯一判定：池标题「已满」、开新的、分配一台、指标条与下面的收起共用；平台口径另由 fleetops._quota 在开机时核对）
+function poolQuota(priv) {
+  const q = D.fleet?.quota || {}, n = priv ? q.private : q.public, max = priv ? q.private_max : q.public_max;
+  return {n, max, full: max != null && n >= max};
+}
+// 已关机且同类池已开满（开不了机）：卡片墙、分配一台、续租抽屉里收起，有空位后自动放回（#591；只是不列，状态与开机参数都在）
+const offHidden = x => !!x.off && poolQuota(!x.public).full;
+const OFF_FULL_TIP = "池已开满：先关掉一台，或在一台上点「换人」";
 const poolMembers = p => [...D.fleet?.servers || [], ...D.fleet?.mine || []].filter(x => (x.pool || "") === p)
   .sort((a, b) => !!a.off - !!b.off || byName(a.holder, b.holder) || byName(a.id, b.id));
 const srvOrder = () => fPools().flatMap(([p]) => poolMembers(p)).map(x => x.id);       // 卡片墙上的顺序：抽屉里「上一台、下一台」照它
@@ -220,7 +228,7 @@ function srvBtns(x) {
     skipRecoverBtn(x),
     !x.off && x.state !== "down" ? swap : "",
     !x.off && x.state !== "down" ? move : "",
-    x.off ? `<button class="btn pri" data-fop="wiz" data-kind="open" data-id="${esc(x.id)}" ${dis} ${tip("在平台上重开这一台（沿用端口，被占了就另挑），可换人、可选规格")}>开机</button>` : "",
+    x.off ? `<button class="btn pri" data-fop="wiz" data-kind="open" data-id="${esc(x.id)}" ${offHidden(x) ? "disabled" : dis} ${tip(offHidden(x) ? OFF_FULL_TIP : "在平台上重开这一台（沿用端口，被占了就另挑），可换人、可选规格")}>开机</button>` : "",
     !x.off ? off : ""].join("");
 }
 // 卡片上一行「在跑什么」：自用主机列顶层的 work（平台操作口径：worker 的任务，含只用 CPU 的，加 labmon 之外的进程），组内服务器列探到的各组负载
@@ -293,11 +301,10 @@ function fleetCard(x) {
     ${num}<div class="fc-what sm">${fWhat(x)}</div>
     ${arBlk ? `<div class="fc-ar sm" ${tip(arBlk)}>${esc(arBlk)}</div>` : ""}
     ${x.off ? "" : `<div class="fc-hs">${hourStrip(x, false)}</div>`}
-    <div class="fc-ft sm">${lease}${tags.join("")}${x.off && canOps() ? `<button class="btn mini-btn" data-fop="wiz" data-kind="open" data-id="${esc(x.id)}" ${op?.active ? "disabled" : ""}>开机</button>` : ""}</div></div>`;
+    <div class="fc-ft sm">${lease}${tags.join("")}${x.off && canOps() ? `<button class="btn mini-btn" data-fop="wiz" data-kind="open" data-id="${esc(x.id)}" ${op?.active || offHidden(x) ? "disabled" : ""} ${offHidden(x) ? tip(OFF_FULL_TIP) : ""}>开机</button>` : ""}</div></div>`;
 }
 function poolGroup([p, priv]) {
-  const q = D.fleet.quota || {}, info = fops().pools?.[p] || {}, op = fops().op;
-  const n = priv ? q.private : q.public, max = priv ? q.private_max : q.public_max, full = max != null && n >= max;
+  const info = fops().pools?.[p] || {}, op = fops().op, {n, max, full} = poolQuota(priv), d = route().drw;
   const specs = info.specs || [], sp = specs.find(x => x.specificationId === info.spec);
   const spText = specs.length > 1 ? `<span ${tip(`${ts(fops().pools_t)} 查询`)}>各规格空：${specs.map(s => `${esc(s.specificationName || s.specificationId)} ${esc(s.quantityAvailable)}/${esc(s.specificationAmount)}`).join(" · ")}</span>`
     : sp ? `<span ${tip(`${ts(fops().pools_t)} 查询`)}>平台上这种规格空 ${esc(sp.quantityAvailable)} / ${esc(sp.specificationAmount)}</span>`
@@ -306,8 +313,12 @@ function poolGroup([p, priv]) {
     spText].filter(Boolean).join(" · ");
   const add = !p || full || !canOps() ? "" : `<button class="fc add" data-fop="wiz" data-kind="open" data-pool="${esc(p)}" ${info.ref && !op?.active ? "" : "disabled"} ${info.ref ? "" : tip("这个池还没有模板作业：先与平台核对")}>
         <span class="plus">+</span><b>开新的</b><span class="sm mut">${max == null ? "没写上限" : `还能开 ${max - n} 台`}；端口自动挑</span></button>`;
+  const mem = poolMembers(p), hid = mem.filter(offHidden), fk = `fleetoff:${p}`;
+  const hOpen = !!ST.get("cardOpen", {})[fk] || hid.some(x => d?.k === "srv" && d.id === x.id);     // 抽屉开着的正是收起的那台：跟着展开
+  const fold = hid.length ? `<details class="fold pg-off" data-fold="${esc(fk)}" ${hOpen ? "open" : ""}><summary class="sm mut">${icon("chev")}已收起 ${hid.length} 台已关机（${priv ? "专用" : "公用"}池已开满，开不了机；有空位后自动放回）</summary>
+      ${hOpen ? `<div class="fwall">${hid.map(fleetCard).join("")}</div>` : ""}</details>` : "";
   return `<div class="pg"><div class="pg-hd"><b>${esc(p || "没写资源池")}</b><span class="chip">${priv ? "专用" : "公用"}</span><span class="sm mut">${head}</span></div>
-    <div class="fwall">${poolMembers(p).map(fleetCard).join("")}${add}</div></div>`;
+    <div class="fwall">${mem.filter(x => !offHidden(x)).map(fleetCard).join("")}${add}</div>${fold}</div>`;
 }
 // 独立主机唯一列表与元数据缓存（#/fleet/standalone 与侧栏/顶栏共用；LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置）
 const standaloneHosts = () => (D.hosts || []).filter(h => h.standalone);
@@ -778,7 +789,7 @@ function fleetPage() {
   const due = fleetDue(), dueIds = new Set(due.map(x => x.id));       // 24 小时内到期的已在提醒条里，指标卡给下一个
   const lease = all.filter(x => x.lease_end && !x.off && !dueIds.has(x.id)).sort((a, b) => a.lease_end - b.lease_end)[0];
   const other = ["keepalive", "unknown", "idle", "down"].filter(k => cnt(k)).map(k => `${FSN[k]} ${cnt(k)}`).join("，");
-  const pubFull = q.public_max != null && q.public >= q.public_max;
+  const pubFull = poolQuota(false).full;
   const o = fops(), P = fPanel(), pools = fPools(), act = o.op?.active ? "disabled" : "";
   // 指标条与完整的提醒条只在「SCM 平台」子页（#15）；人员、共享盘只留一行可展开的提醒，共享盘有自己的指标
   let s = tab === "people" || tab === "disk" ? fleetAlertBox(al, true, true) : `<div class="fsum">${[

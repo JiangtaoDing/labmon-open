@@ -27,6 +27,30 @@ module.exports = function register(ctx) {
     const p = page(O, "#/fleet/people"); has(p, "NEWBIE"); has(page(O, "#/fleet/people/NEWBIE"), "下个月来");
     const d = page(O, "#/fleet/disk"); has(d, "OWNER"); has(d, "stray_dir");
   });
+  // #591：同类池已开满时，已关机的卡收进池组末尾的折叠，开机灰掉；分配一台、续租抽屉不列；有空位就放回
+  t("overview", "池已开满：已关机的卡收起，开机灰掉；有空位就放回（#591）", () => {
+    const O = ovCtx(OV, RR);
+    ok(run(O, "canOps()") === true, "离线预览里应能看到平台操作");
+    ok(run(O, "poolQuota(false).full") === true && run(O, "poolQuota(true).full") === false, "快照里公用 3/2 已满、专用 2/4 未满");
+    let h = page(O, "#/fleet");
+    ok(!h.includes('id="fc-srv-f"'), "开满时已关机的卡还在卡片墙上（折叠没展开时也不该渲染）");
+    has(h, "已收起 1 台已关机（公用池已开满，开不了机；有空位后自动放回）"); has(h, 'data-fold="fleetoff:pool-public"');
+    ok(!run(O, 'givePicker("NEWBIE")').includes('data-id="srv-f"'), "分配一台里还列着开不了机的那台");
+    ok(!run(O, "rpList().some(x => x.id === 'srv-f')"), "续租抽屉还列着开不了机的那台");
+    const dr = page(O, "#/fleet/srv/srv-f");               // 抽屉开着的正是收起的那台：折叠跟着展开，开机灰着并说原因
+    ok(/class="fc[^"]*" id="fc-srv-f"/.test(dr), "抽屉开着收起的那台时折叠没展开");
+    ok(/data-kind="open" data-id="srv-f" disabled/.test(dr), "开满时开机按钮没灰");
+    has(dr, "池已开满：先关掉一台");
+    has(ovSrc, 'k.startsWith("fleetoff:")', "展开收起的已关机卡时要重画（卡片只在展开时渲染）");
+    run(O, 'const G1 = ST.get; ST.get = (k, d) => k === "cardOpen" ? {"fleetoff:pool-public": true} : G1(k, d)');
+    ok(/<details class="fold pg-off" data-fold="fleetoff:pool-public" open>[\s\S]*?id="fc-srv-f"/.test(page(O, "#/fleet")), "记着展开时重画后没列出收起的卡");
+    run(O, 'SAVEDQ = D.fleet.quota; D = {...D, fleet: {...D.fleet, quota: {...SAVEDQ, public: 1}}}');
+    h = page(O, "#/fleet");
+    has(h, 'id="fc-srv-f"', "有空位了已关机的卡没放回"); ok(!h.includes("已收起"), "有空位还在收起");
+    ok(/data-kind="open" data-id="srv-f" +>开机/.test(h), "有空位时开机按钮还灰着");
+    has(run(O, 'givePicker("NEWBIE")'), 'data-id="srv-f"', "有空位时分配一台里应能开机");
+    run(O, 'D = {...D, fleet: {...D.fleet, quota: SAVEDQ}}');
+  });
   t("overview", "人员页（#15）：头像分得清人、卡上没有无字图标、账号与服务器分两行标、提醒在人员选项卡收成一行、设置浮窗够宽", () => {
     const O = ovCtx(OV, RR);
     const ab = run(O, '["PERSON3", "PERSON4", "PERSON12", "OWNER", "alice-2", "ab_cd", "张三丰", ""].map(pabbr).join(",")');

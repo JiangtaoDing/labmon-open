@@ -736,6 +736,8 @@ svg text { font-size: 11px; fill: var(--muted); }
 .chd.wrap { flex-wrap: wrap; }
 .pg + .pg { margin-top: 16px; }
 .pg-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 2px 0 8px; }
+.pg-off { margin-top: 10px; }
+.pg-off > summary { display: flex; align-items: center; gap: 4px; cursor: pointer; }   /* 池已开满时收起的已关机卡（#591） */
 .fwall { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(268px, 100%), 1fr)); gap: 10px; }   /* 最窄 268px：地址、名字与「只有保活」这样的状态标签并排放得下，不省略 */
 .fc { position: relative; display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px;
       background: var(--card); color: inherit; font: inherit; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: border-color .15s, box-shadow .15s, transform .1s; }

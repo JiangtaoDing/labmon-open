@@ -409,7 +409,7 @@ function renewWarn(x, {local = true, risk = true} = {}) {
 // 勾上了又有风险的（FRISKY）在本行勾「已说好」。勾选记在 RPICK（按抽屉地址建、关抽屉清掉）；没登录时验证码出在底部（FCAP.pop = "renew"），开始后进度在顶上；
 // 输验证码、提交中勾选锁住（lock）：要提交的已记进 FCAP.next，改了也不会跟着变
 let RPICK = null;          // {key: 抽屉地址, sel: 勾了要续的, ack: 勾了「已说好」的, busy}
-const rpList = () => [...D.fleet.servers, ...D.fleet.mine];
+const rpList = () => [...D.fleet.servers, ...D.fleet.mine].filter(x => !offHidden(x));     // 池已开满的已关机不列（#591）
 const rpBorrowed = x => !x.mine && borrowOf(x);
 const rpBody = R => { const ids = rpList().filter(x => R.sel.has(x.id) && !x.off).map(x => x.id); return {ids, ack: ids.filter(i => R.ack.has(i))}; };
 function renewDrawer(id) {
@@ -602,13 +602,12 @@ function givePop(n, place) {
 }
 // 分配一台：先挑一台（在用的换人、关着的开机、池里还有空就开新的），点了打开那台的抽屉，向导里人已选好
 function givePicker(n) {
-  const F = D.fleet, q = F.quota || {}, dis = fops().op?.active ? "disabled" : "";
+  const dis = fops().op?.active ? "disabled" : "";
   const b = (attrs, av, t, sub, dot) => `<button class="pchip" data-fop="wiz" data-name="${esc(n)}" ${attrs} ${dis}><span class="fav sm">${av}${dot ? `<span class="cdot" style="background:${dot}"></span>` : ""}</span><span class="pc-t"><b>${t}</b><span>${sub}</span></span></button>`;
   const rows = fPools().map(([p, priv]) => {
-    const bs = poolMembers(p).map(x => x.off ? b(`data-kind="open" data-id="${esc(x.id)}"`, "关", "开机", `${esc(x.port)} · 已关机`)
+    const bs = poolMembers(p).filter(x => !offHidden(x)).map(x => x.off ? b(`data-kind="open" data-id="${esc(x.id)}"`, "关", "开机", `${esc(x.port)} · 已关机`)
       : x.holder === n || x.state === "down" ? "" : b(`data-kind="swap" data-id="${esc(x.id)}"`, esc(pabbr(x.holder)), esc(x.holder), `${esc(x.mine ? "自用 " + x.id : x.port)} · ${x.state ? FSN[x.state] : "还没探到"}`, fDot(x)));
-    const k = priv ? q.private : q.public, max = priv ? q.private_max : q.public_max;
-    if (p && fops().pools?.[p]?.ref && (max == null || k < max)) bs.push(b(`data-kind="open" data-pool="${esc(p)}"`, "+", "开新的", "端口自动挑"));
+    if (p && fops().pools?.[p]?.ref && !poolQuota(priv).full) bs.push(b(`data-kind="open" data-pool="${esc(p)}"`, "+", "开新的", "端口自动挑"));
     return bs.join("") ? `<div class="pg-row"><span class="k" ${tip(p || "没写资源池")}>${priv ? "专用池" : "公用池"}</span><div class="pchips">${bs.join("")}</div></div>` : "";
   }).join("");
   return `<div class="wz-q">把哪一台分配给 ${esc(n)}？<span class="sm mut">点一台打开它的向导，${esc(n)} 已经选好；在跑实验的在向导里还要再确认</span></div>
