@@ -30,6 +30,63 @@ document.addEventListener("click", e => {
   if (a && !typingEl(t) && !typingEl(t?.closest?.("label")?.control)) a.blur();
 }, true);
 
+/* ---------- 局部更新（#601） ----------
+   morphHtml(el, html)：把新拼的 HTML 合进 el 现有的子节点，只改变了的属性、文字与节点，没变的节点原样留着（焦点、选区、悬停、滚动位置、图片都不动）。
+   做法照 morphdom / idiomorph：先解析进 <template>，再逐层比对。同一层的子节点按 key 对齐（id，或列表行上的 data-mk），没 key 的按位置、同标签才复用；
+   对不上的整块换新的。表单控件照新 HTML 同步 value / checked / selected（与整块替换时一样，值相同不碰，不打断光标）。
+   带 data-own 的元素内容归脚本管（时间线的图、按钮与图例由 drawTimeline 画进去）：属性与子节点都不动。
+   DOM 桩（tests/pages/dom.js）没有 template.content：退回整块替换 */
+const mKey = n => n.nodeType === 1 ? n.id || n.getAttribute("data-mk") || null : null;
+const mSame = (a, b) => a.nodeType === b.nodeType && a.nodeName === b.nodeName && !mKey(a) && !mKey(b);
+function morphHtml(el, html) {
+  const t = document.createElement("template");
+  t.innerHTML = html;
+  if (!t.content) { el.innerHTML = html; return; }
+  morphKids(el, t.content);
+}
+function morphKids(from, to) {
+  let cur = from.firstChild, keyed = null, want = null;     // keyed：旧的这一层还没对上的带 key 节点；want：新的这一层有哪些 key
+  for (let n = to.firstChild; n; ) {
+    const next = n.nextSibling, k = mKey(n);
+    let m = null;
+    if (k && !keyed) {
+      keyed = new Map(); want = new Set();
+      for (let c = cur; c; c = c.nextSibling) { const ck = mKey(c); if (ck && !keyed.has(ck)) keyed.set(ck, c); }
+      for (let c = n; c; c = c.nextSibling) { const ck = mKey(c); if (ck) want.add(ck); }
+    }
+    while (want && cur && mKey(cur) && !want.has(mKey(cur))) { const x = cur; cur = cur.nextSibling; from.removeChild(x); }     // 新的里没有了的行先删，后面的行不用挪
+    if (k) {
+      m = keyed.get(k);
+      if (m && m.nodeName === n.nodeName) keyed.delete(k); else m = null;
+    } else if (cur && mSame(cur, n)) m = cur;
+    else if (cur && !mKey(cur) && cur.nextSibling && mSame(cur.nextSibling, n) && !(next && mSame(cur, next))) {     // 新的少了一个：删掉多的那个再对齐
+      const x = cur; cur = cur.nextSibling; from.removeChild(x); m = cur;
+    }
+    if (m) {
+      if (m === cur) cur = cur.nextSibling; else from.insertBefore(m, cur);
+      morphNode(m, n);
+    } else from.insertBefore(n, cur);
+    n = next;
+  }
+  while (cur) { const x = cur; cur = cur.nextSibling; from.removeChild(x); }
+}
+function morphNode(a, b) {
+  if (a.nodeType !== 1) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
+  if (a.hasAttribute("data-own") && b.hasAttribute("data-own")) return;
+  const aa = a.attributes, ba = b.attributes;
+  for (let i = aa.length - 1; i >= 0; i--) { const n = aa[i].name; if (!b.hasAttribute(n)) a.removeAttribute(n); }
+  for (let i = 0; i < ba.length; i++) { const {name, value} = ba[i]; if (a.getAttribute(name) !== value) a.setAttribute(name, value); }
+  const tag = a.nodeName;
+  if (tag === "TEXTAREA") { if (a.value !== b.value) a.value = b.value; return; }
+  const si = tag === "SELECT" ? Math.max(0, [...b.options].findIndex(o => o.hasAttribute("selected"))) : -1;     // 先记下：新加的 option 会被 morphKids 从 b 挪走
+  morphKids(a, b);
+  if (tag === "INPUT") {
+    if (a.type === "checkbox" || a.type === "radio") { if (a.checked !== b.hasAttribute("checked")) a.checked = b.hasAttribute("checked"); }
+    else if (a.type !== "file") { const v = b.getAttribute("value") ?? ""; if (a.value !== v) a.value = v; }
+  } else if (tag === "OPTION") { if (a.selected !== b.hasAttribute("selected")) a.selected = b.hasAttribute("selected"); }
+  else if (tag === "SELECT" && !a.multiple && a.selectedIndex !== si) a.selectedIndex = si;
+}
+
 /* ---------- 拖动排顺序（pointer 事件，鼠标与触屏同一套；页面单文件内联，不引外部库） ----------
    sortBind({handle, row, drop})：handle 把手的选择器（只从它起拖，免得和点名字改名冲突），row 行的选择器（同一个父元素下的这些行算一个列表），
    松手后调 drop(row, from, to)（取消了、没挪也调，to === from）；可选的 cover 是盖在滚动容器下边的元素（吸底的保存条）的选择器，自动滚的下边取它的上沿。按下后挪过 4 像素才算拖：被拖的行跟着指针走、抬起（sort-lift），

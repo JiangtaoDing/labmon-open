@@ -376,8 +376,8 @@ function tasksCard(hs, jobs, allw, showHost) {
   TLH = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted)) ? {hs, showHost} : null;
   return `<div class="card"><div class="chd wrap"><b>任务</b><span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
-      ${TLH ? `<span id="tlbar"></span>` : ""}</div>
-    ${TLH ? `<div class="tl-ctl" id="tlctl"></div><div class="sm" id="tllegend"></div><div id="tlbox"></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}"></div>` : ""}${jobsTable(jobs, showHost)}
+      ${TLH ? `<span id="tlbar" data-own></span>` : ""}</div>
+    ${TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : ""}${jobsTable(jobs, showHost)}
     ${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost)}` : ""}</div>`;
 }
 
@@ -606,13 +606,13 @@ function jobsTable(rows, showHost) {
       : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: barBg, cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw">估</span></div>` : `<span class="mut">—</span>`;
     const eta = e ? `<span class="nw" ${tip("依据：" + e.src)}>${e.rem < 0 ? `<span style="color:var(--warn)">超时 ${dur(-e.rem)}</span>` : `剩 ${dur(e.rem)} · ${tsHM(e.ts)}`}</span>` : `<span class="mut">—</span>`;
     const nameHtml = anon ? `<span class="nw mut">他人占用</span>` : `<span class="nw">${esc(j.name)}</span>`;
-    const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}"`;
+    const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）
     let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameHtml} ${old}${ex}</td>
       ${showHost ? `<td class="nw"><a href="#/host/${encodeURIComponent(h.id)}">${esc(hostShort(h))}</a></td>` : ""}
       <td>${prog}</td><td class="sm">${eta}</td><td class="r">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm">${(j.gpus || []).map(x => idx[x] ?? "?").join(",") || "—"}</td>
       <td class="r">${mb2g(u.vram)} <span class="mut">/ ${mb2g(u.vram_peak)}</span></td>
       <td class="r">${g1(u.ram)} <span class="mut">/ ${g1(u.ram_peak)}</span></td><td class="r">${g1(u.cores)}</td></tr>`;
-    if (open) tr += `<tr class="detail"><td colspan="${n}">${jobDetail(j)}</td></tr>`;
+    if (open) tr += `<tr class="detail" data-mk="jd:${esc(key)}"><td colspan="${n}">${jobDetail(j)}</td></tr>`;
     return tr;
   }).join("") + `</table></div>`;
 }
@@ -658,7 +658,7 @@ function waitingTable(w, showHost) {
   const hi = x => D.hosts.findIndex(h => h.id === x.h?.id), jobs = w.filter(x => x.name).sort((a, b) => hi(a) - hi(b) || (a.pos?.n ?? 1e9) - (b.pos?.n ?? 1e9));
   const qs = w.filter(x => !x.name);
   if (!w.length) return `<div class="empty">没有在等的任务。</div>`;
-  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>` + jobs.map(x => `<tr>
+  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>` + jobs.map(x => `<tr data-mk="w:${esc([x.h?.id, x.root, x.queue, x.name].map(v => v ?? "").join("|"))}">
     <td class="sm nw" ${tip(rankTip(x, jobs))}>${x.pos ? `第 ${x.pos.n}${x.pos.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}` : `<span class="mut">—</span>`}</td><td>${projCell(x)}</td>
     <td ${x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : ""}>${esc(x.name)}${x.kind === "slot" ? ` <span class="badge b-mute">单元</span>` : ""}${x.excl ? ` <span class="badge b-warn">独占</span>` : ""}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}
     <td class="sm mut">${esc(x.why)}</td><td class="r sm">${x.since ? dur(D.generated - x.since) : "—"}</td>

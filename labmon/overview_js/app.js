@@ -108,10 +108,11 @@ function render(how) {
   FRAME = null; view.hidden = false; frames.hidden = true; TLH = null;
   const html = standbyBar() + lanBar() + (r.kind === "home" ? sessionBar() : "") + (r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "fleet" ? fleetPage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab)}</div>` : home());
-  if (how === true || html !== LAST) {
-    const m = document.getElementById("main"), y = m.scrollTop;
+  if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;
-    m.scrollTop = how === true ? 0 : y;
+    document.getElementById("main").scrollTop = 0;
+  } else if (html !== LAST) {                           // 同一页内容变了：只改变了的节点（#601），滚动位置、焦点、展开的都不动
+    morphHtml(view, html); LAST = html;
   }
   drawer(r);
   if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); if (el?.type === "search") el.selectionStart = el.selectionEnd = el.value.length; FFOCUS = null; }
@@ -172,14 +173,13 @@ function drawer(r) {
     : d.k === "arch" ? archDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
   const previous = pane.dataset.section;
-  if (html !== DLAST || key !== DKEY) {
-    const changedSection = key === DKEY && section !== previous;
-    const focus = changedSection && pane.contains(document.activeElement);
-    const y = key === DKEY && !changedSection ? pane.querySelector(".db")?.scrollTop || 0 : 0;
+  if (key !== DKEY || section !== previous) {           // 换了抽屉或抽屉里的选项卡：整块换，从顶上看
+    const focus = key === DKEY && pane.contains(document.activeElement);
     pane.dataset.section = section;
     pane.innerHTML = DLAST = html;
-    const db = pane.querySelector(".db"); if (db) db.scrollTop = y;
     if (focus) pane.querySelector('.drawer-tabs [aria-current="page"]')?.focus({preventScroll: true});
+  } else if (html !== DLAST) {                          // 同一个抽屉内容变了：只改变了的节点（#601），滚动位置留着
+    morphHtml(pane, html); DLAST = html;
   }
   if (!DKEY) {
     void pane.offsetWidth;                                       // 先排一次版，滑入动画才有起点
