@@ -890,10 +890,10 @@ class EphemeralTracker:
         pr = parse_progress(clean)
         ph = parse_phase(clean)
         with self._lock:
+            if ph is not None:                       # 先切阶段（切回 running 会清掉准备期进度），再记本行的进度：同一行带 PHASE 与 PROGRESS 时不丢（#576 审查）
+                self._switch_phase_unlocked(ph)
             if pr is not None:
                 self._progress = pr
-            if ph is not None:
-                self._switch_phase_unlocked(ph)
             self._last_line = clean[:LAST_LINE_MAX]
             self._log_mtime = now
 

@@ -4154,6 +4154,25 @@ class EphemeralPhaseTest(unittest.TestCase):
                 tr.set_phase("running")                      # 已在 running 再设一次不清
                 self.assertEqual(tr.build_payload()["jobs"][0]["progress"], [3, 100])
 
+    def test_client_phase_and_progress_on_same_line_keep_progress(self):
+        """审查回归：准备期客户端收到同一行 `PHASE running PROGRESS 10/100` 时先切阶段再记进度，进度不丢；
+        经 EP.push → collect.build 后看板有这次进度，不在随后无新进度时误报 noprogress。"""
+        t0 = 1794010000.0
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="lm_test", project="proj-a", host_id="colab-same",
+                                     job="job_same", interval=999, phase="staging", poster=lambda *a, **k: (200, {"ok": True}))
+            tr.feed_line("PROGRESS 1/1 weights downloaded")
+            tr.feed_line("PHASE running PROGRESS 10/100")
+            body = tr.build_payload()
+        self.assertEqual(body["phase"], "running")
+        self.assertEqual(body["jobs"][0]["progress"], [10, 100])
+        body["started_at"] = t0
+        body["jobs"][0].update(start_ts=t0, est_min=5.0, log_mtime=t0 + 60)
+        body.pop("client_t", None)
+        EP.push(body, who="alice", t=t0 + 60)
+        j = next(x for x in self._collect_snap(t0 + 60)["jobs"] if x["id"] == "job_same")
+        self.assertEqual(j["progress"], [10, 100])
+
     def test_first_seen_in_staging_with_zero_progress_still_deducts_prep(self):
         """审查回归：第一次采到就在 staging 且带 0/N 进度，准备耗时照样扣掉，切回 running 不立刻超估时、不误报 noprogress。"""
         t0 = 1793950000.0
