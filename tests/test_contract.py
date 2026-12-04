@@ -292,7 +292,8 @@ class ContractTest(unittest.TestCase):
             self.assertTrue(isinstance(r["t0"], int) and isinstance(r["t1"], int) and not {"start", "end"} & set(r))
         self.assertEqual((h["status"]["running"], h["status"]["waiting"]), ([], []))
         self.assertEqual({q["empty"] for q in h["status"]["queues"]}, {True})
-        rows = load_rows(state_dir() / "usage" / "t.jsonl")
+        from labmon import store as DB
+        rows = [r for _, r in DB.query_usage(hosts=["t"])]
         self.assertEqual([(r["n"], r["p"], r["gi"], r["st"]) for r in rows], [("a0", "pa", [], "done"), (run["name"], run["project"], [0], "done"), (wait["name"], wait["project"], [0], "done")])
         occ = {x["n"]: x for x in snap["occ"]["t"]}
         self.assertEqual({(x["st"], x["lane"]) for x in occ.values()}, {("done", "车道 1")})

@@ -30,9 +30,15 @@ from labmon import labmon_ephemeral as LE  # noqa: E402
 from labmon import lease as LS  # noqa: E402
 from labmon import overview as O  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
+from labmon import records as RC  # noqa: E402
 from labmon import state as ST  # noqa: E402
+from labmon import store as DB  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import waits as W  # noqa: E402
+
+
+def _usage_rows(hid: str) -> list[dict]:
+    return [r for _, r in DB.query_usage(hosts=[hid])]
 
 
 def _reg_project(pid: str = "proj-a", owner: str = "boss", title: str = "测试项目") -> None:
@@ -191,13 +197,13 @@ class EphemeralUnitTest(unittest.TestCase):
             recs = EP.tick(t=t0 + 250.0)
             self.assertEqual(recs[0]["state"], "online")
 
-        # 超过 TTL 无重启宽限：自动标 down、残留 running 结转 failed 并写 usage/<host>.jsonl
+        # 超过 TTL 无重启宽限：自动标 down、残留 running 结转 failed 并写入 SQLite usage 表
         recs = EP.tick(t=t0 + 200.0)
         self.assertEqual(recs[0]["state"], "down")
         self.assertEqual(recs[0]["jobs"][0]["status"], "failed")
         self.assertEqual(recs[0]["jobs"][0]["rc"], -1)
         self.assertEqual([x["id"] for x in recs[0]["lost_jobs"]], ["colab_s1"])
-        usage = ST.load_rows(ST.usage_file("colab-1"))
+        usage = _usage_rows("colab-1")
         self.assertEqual(len(usage), 1)
         self.assertEqual(usage[0]["n"], "colab_s1")
         self.assertEqual(usage[0]["st"], "failed")
@@ -222,51 +228,50 @@ class EphemeralUnitTest(unittest.TestCase):
         EP.tick(t=t0 + 240.0 + EP.PURGE_S + 10)
         self.assertFalse(EP._file("colab-1").exists())
         self.assertFalse(series_f.exists())
-        self.assertTrue(ST.usage_file("colab-1").exists())
+        self.assertTrue(DB.has_usage("colab-1"))
 
     def test_new_instance_reusing_host_id_logs_host_up(self):
         """#466：旧实例心跳超时离线写 host_down 后，新 instance_id 复用同名 host_id 上线也应写 host_up 闭合掉线事件，且不误撤旧实例超时 usage。"""
         t0 = 1_800_000_000.0
-        ev_file = ST.state_dir() / "events.jsonl"
         # 1) 旧实例超时离线 → 写 host_down 并结转 usage
         b_old = _sample_payload(host_id="colab-reuse", label="Colab 复用", instance_id="inst-old", ttl_s=180, client_t=t0)
         b_old["jobs"][0]["start_ts"] = t0 - 120.0
         EP.push(b_old, who="boss", t=t0)
         EP.tick(t=t0 + 200.0)
-        evs1 = [r for r in ST.load_rows(ev_file) if r.get("host") == "colab-reuse"]
+        evs1 = list(reversed(RC.records(host="colab-reuse")))
         self.assertEqual([r["kind"] for r in evs1], ["host_down"])
-        self.assertEqual(len(ST.load_rows(ST.usage_file("colab-reuse"))), 1)
+        self.assertEqual(len(_usage_rows("colab-reuse")), 1)
 
         # 2) closing=True 上报到已 down 的 host_id 不应误写 host_up
         EP.push(_sample_payload(host_id="colab-reuse", label="Colab 复用", instance_id="inst-close", closing=True, jobs=[]), who="boss", t=t0 + 210.0)
-        evs_c = [r for r in ST.load_rows(ev_file) if r.get("host") == "colab-reuse"]
+        evs_c = list(reversed(RC.records(host="colab-reuse")))
         self.assertEqual([r["kind"] for r in evs_c], ["host_down"])
 
         # 3) 新实例复用同名 host_id 上线 → 写 host_up（新实例上线）、wake=True，且保留旧实例超时 usage
         b_new = _sample_payload(host_id="colab-reuse", label="Colab 复用", instance_id="inst-new", ttl_s=180, client_t=t0 + 220.0, jobs=[])
         _, wake = EP.push(b_new, who="boss", t=t0 + 220.0)
         self.assertTrue(wake)
-        evs2 = [r for r in ST.load_rows(ev_file) if r.get("host") == "colab-reuse"]
+        evs2 = list(reversed(RC.records(host="colab-reuse")))
         self.assertEqual([r["kind"] for r in evs2], ["host_down", "host_up"])
         self.assertEqual(evs2[1]["project"], "proj-a")
         self.assertIn("inst-new", evs2[1]["msg"])
         self.assertIn("新实例上线", evs2[1]["msg"])
-        self.assertEqual(len(ST.load_rows(ST.usage_file("colab-reuse"))), 1)
+        self.assertEqual(len(_usage_rows("colab-reuse")), 1)
 
         # 4) 同一 instance_id 超时后重连 → 仍写「恢复心跳」并撤销该实例误结转的 usage
         b_same = _sample_payload(host_id="colab-same", label="Colab 重连", instance_id="inst-same", ttl_s=180, client_t=t0 + 300.0)
         b_same["jobs"][0]["start_ts"] = t0 + 250.0
         EP.push(b_same, who="boss", t=t0 + 300.0)
         EP.tick(t=t0 + 500.0)
-        self.assertEqual(len(ST.load_rows(ST.usage_file("colab-same"))), 1)
+        self.assertEqual(len(_usage_rows("colab-same")), 1)
         b_same_back = _sample_payload(host_id="colab-same", label="Colab 重连", instance_id="inst-same", ttl_s=180, client_t=t0 + 510.0)
         b_same_back["jobs"][0]["start_ts"] = t0 + 250.0
         _, wake_same = EP.push(b_same_back, who="boss", t=t0 + 510.0)
         self.assertTrue(wake_same)
-        evs_same = [r for r in ST.load_rows(ev_file) if r.get("host") == "colab-same"]
+        evs_same = list(reversed(RC.records(host="colab-same")))
         self.assertEqual([r["kind"] for r in evs_same], ["host_down", "host_up"])
         self.assertIn("恢复心跳", evs_same[1]["msg"])
-        self.assertEqual(ST.load_rows(ST.usage_file("colab-same")), [])
+        self.assertEqual(_usage_rows("colab-same"), [])
 
     def test_duplicate_job_drive_low_disk_isolation_and_collect_wait_status(self):
         t0 = time.time() - 200.0
@@ -398,25 +403,25 @@ class EphemeralUnitTest(unittest.TestCase):
         b_run["jobs"][0]["start_ts"] = t0 - 100.0
         EP.push(b_run, who="boss", t=t0)
         EP.tick(t=t0 + 200.0)
-        u_after_timeout = ST.load_rows(ST.usage_file("colab-rec"))
+        u_after_timeout = _usage_rows("colab-rec")
         self.assertEqual(len(u_after_timeout), 1)
         self.assertEqual(u_after_timeout[0]["st"], "failed")
         # 重连继续运行：应撤销超时误记的 failed 行
         b_cont = _sample_payload(host_id="colab-rec", instance_id="inst-r", ttl_s=180, client_t=t0 + 210.0)
         b_cont["jobs"][0]["start_ts"] = t0 - 100.0
         EP.push(b_cont, who="boss", t=t0 + 210.0)
-        self.assertEqual(ST.load_rows(ST.usage_file("colab-rec")), [])
+        self.assertEqual(_usage_rows("colab-rec"), [])
         # 最终成功完成：写入唯一 done 行
         b_done = _sample_payload(host_id="colab-rec", instance_id="inst-r", ttl_s=180, client_t=t0 + 250.0, closing=True)
         b_done["jobs"][0].update(status="done", start_ts=t0 - 100.0, end_ts=t0 + 250.0, rc=0)
         EP.push(b_done, who="boss", t=t0 + 250.0)
-        u_final = ST.load_rows(ST.usage_file("colab-rec"))
+        u_final = _usage_rows("colab-rec")
         self.assertEqual(len(u_final), 1)
         self.assertEqual(u_final[0]["st"], "done")
 
         # 3) 终态 closing 重试（相同 payload 晚 2 秒重发）应保持时间戳稳定、不产生重复 usage 行
         EP.push(b_done, who="boss", t=t0 + 252.0)
-        u_retry = ST.load_rows(ST.usage_file("colab-rec"))
+        u_retry = _usage_rows("colab-rec")
         self.assertEqual(len(u_retry), 1)
         self.assertEqual(u_retry[0]["s"], u_final[0]["s"])
         self.assertEqual(u_retry[0]["t"], u_final[0]["t"])
@@ -1346,19 +1351,11 @@ class EphemeralColabV2Test(unittest.TestCase):
         self.assertIsNotNone(EP.colab_view("alice"))
         self.assertIsNone(EP.colab_view("boss"), "管理员绝不把普通用户的 Colab 主机计为自己的 my_colab")
 
-        # 用量历史缓存：普通服务器 usage/*.jsonl 首次扫描后命中 mtime/size 缓存，后续轮询不重读文件内容；追加后自动失效
-        uf = ST.usage_file("srv-regular")
-        uf.parent.mkdir(parents=True, exist_ok=True)
-        uf.write_text(json.dumps({"p": "proj-alice-colab", "queue": "gpu_0", "s": 100, "t": 200}) + "\n")
-        EP._USAGE_COLAB_CACHE.clear()
+        # 用量历史按 SQLite 索引（queue = EPHEMERAL_QUEUE）检索：普通服务器队列不触发管理员 my_colab；写入 Colab 用量后立即命中
+        DB.keep_usage("srv-regular", [{"p": "proj-alice-colab", "queue": "gpu_0", "n": "j0", "s": 100, "t": 200}], keep_s=None, t=200)
         self.assertIsNone(EP.colab_view("boss"))
-        with mock.patch.object(EP, "load_rows", wraps=EP.load_rows) as m_load:
-            self.assertIsNone(EP.colab_view("boss"))
-            m_load.assert_not_called()
-        # 写入一条归属管理员无主项目的 Colab 用量历史，文件变更后自动失效并命中
         PJ.put_config("proj-adm-colab", 'id = "proj-adm-colab"\ntitle = "Adm Colab"\n', by="boss")
-        cuf = ST.usage_file("colab-adm-hist")
-        cuf.write_text(json.dumps({"p": "proj-adm-colab", "queue": EP.EPHEMERAL_QUEUE, "accel": "T4", "s": 100, "t": 200}) + "\n")
+        DB.keep_usage("colab-adm-hist", [{"p": "proj-adm-colab", "queue": EP.EPHEMERAL_QUEUE, "n": "c0", "accel": "T4", "s": 100, "t": 200}], keep_s=None, t=200)
         self.assertIsNotNone(EP.colab_view("boss"))
 
     def test_colab_last_ended_at_lifecycle_and_lock_free_read(self):
@@ -1918,9 +1915,8 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertIn("已释放", st_res["out"])
         self.assertIn("已离线", st_res["out"])
 
-        # 确认 usage.jsonl 已写入，且写一份 series 文件验证会被清理
-        usage_p = ST.usage_file("colab-rel")
-        self.assertTrue(usage_p.is_file(), "前置：应已写入 usage.jsonl")
+        # 确认 SQLite usage 已写入，且写一份 series 文件验证会被清理
+        self.assertTrue(DB.has_usage("colab-rel"), "前置：应已写入 usage")
         series_p = ST.state_dir() / "series" / "colab-rel.jsonl"
         series_p.parent.mkdir(parents=True, exist_ok=True)
         series_p.write_text('{"t": 1}\n')
@@ -1945,13 +1941,13 @@ class EphemeralSelfService288Test(unittest.TestCase):
             self.assertTrue(EP._file("colab-rel").is_file())
             self.assertTrue(EP._file("colab-bob").is_file())
 
-        # 3d. amy 清理自己名下已释放的 colab-rel -> 200，删状态与 series，保留 usage.jsonl
+        # 3d. amy 清理自己名下已释放的 colab-rel -> 200，删状态与 series，保留 SQLite usage
         code, body = self._req("/api/ephemeral/cleanup", {"host_id": "colab-rel"}, token=self.amy_tok)
         self.assertEqual(code, 200)
         self.assertEqual(body["removed"], ["colab-rel"])
         self.assertFalse(EP._file("colab-rel").is_file())
         self.assertFalse(series_p.is_file())
-        self.assertTrue(usage_p.is_file(), "清理临时主机记录后必须保留 usage.jsonl 历史")
+        self.assertTrue(DB.has_usage("colab-rel"), "清理临时主机记录后必须保留 usage 历史")
 
         # 3e. 备用机租约拦截清理 -> 409
         with mock.patch.object(LS, "primary", return_value=False), mock.patch.object(LS, "text", return_value="备用"):
@@ -2001,7 +1997,7 @@ class EphemeralSelfService288Test(unittest.TestCase):
             who="amy", t=t_rec,
         )
         EP.tick(t_rec + 200.0)
-        rows_before = ST.load_rows(ST.usage_file("colab-reconn"))
+        rows_before = _usage_rows("colab-reconn")
         self.assertEqual(len(rows_before), 1)
         self.assertEqual(rows_before[0]["rc"], "-1")
         code, _ = self._req("/api/ephemeral/cleanup", {"host_id": "colab-reconn"}, token=self.amy_tok)
@@ -2017,7 +2013,7 @@ class EphemeralSelfService288Test(unittest.TestCase):
             who="bob", t=t_rec + 220.0,
         )
         self.assertEqual(self._req("/api/ephemeral/cleanup", {"host_id": "colab-reconn"}, token=self.bob_tok)[0], 200)
-        rows_other = ST.load_rows(ST.usage_file("colab-reconn"))
+        rows_other = _usage_rows("colab-reconn")
         self.assertEqual(len(rows_other), 1)
         self.assertEqual(rows_other[0]["p"], "proj-a")
         self.assertEqual(rows_other[0]["rc"], "-1")
@@ -2030,7 +2026,7 @@ class EphemeralSelfService288Test(unittest.TestCase):
         )
         done_body["released"] = True
         EP.push(done_body, who="amy", t=t_done)
-        rows_after = ST.load_rows(ST.usage_file("colab-reconn"))
+        rows_after = _usage_rows("colab-reconn")
         self.assertEqual(len(rows_after), 1)
         self.assertEqual(rows_after[0]["rc"], "0")
 
@@ -2191,7 +2187,7 @@ class EphemeralGpuMetricsTest(unittest.TestCase):
         fin_body["gpus"][0].update(util=0.0, m10=86.5, h1=84.0, cov=1260, mem_used=0.0)
         fin_body["jobs"][0].update(status="done", end_ts=t0 + 60, rc=0, util_mean=83.0, vram_peak=9216.0, ram_peak=6.8)
         EP.push(fin_body, who="boss", t=t0 + 60)
-        urows = ST.load_rows(ST.usage_file("colab-new"))
+        urows = _usage_rows("colab-new")
         self.assertEqual(len(urows), 1)
         self.assertEqual(urows[0]["u"], 83.0)
         self.assertEqual(urows[0]["vram_peak"], 9216.0)
@@ -2333,7 +2329,7 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
         body_a["accel"] = "T4"
         body_a["cu_rate"] = 1.96
         EP.push(body_a, who="amy", t=now)
-        rows = ST.load_rows(ST.usage_file("colab-t4-a"))
+        rows = _usage_rows("colab-t4-a")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].get("accel"), "T4")
         self.assertAlmostEqual(rows[0].get("cu_rate"), 1.96, places=2)
@@ -2345,7 +2341,7 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
             "p": "proj-a", "root": "ephemeral/colab-legacy", "queue": EP.EPHEMERAL_QUEUE,
             "g": ["g0"], "gi": [0], "st": "failed", "wait": 0.0, "ngpu": 1,
         }
-        ST.append_row(ST.usage_file("colab-legacy"), old_row, O.USAGE_KEEP_S, now)
+        DB.keep_usage("colab-legacy", [old_row], keep_s=O.USAGE_KEEP_S, t=now)
 
         # 3) 非 ephemeral 队列的历史行不应被统计
         normal_row = {
@@ -2353,7 +2349,7 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
             "p": "proj-a", "root": "/root/proj-a", "queue": "gpu.list",
             "g": ["g0"], "gi": [0], "st": "done", "wait": 0.0, "ngpu": 1,
         }
-        ST.append_row(ST.usage_file("srv-a"), normal_row, O.USAGE_KEEP_S, now)
+        DB.keep_usage("srv-a", [normal_row], keep_s=O.USAGE_KEEP_S, t=now)
 
         # 4) 当前运行中的临时主机实时任务（proj-a，已跑 0.5 小时，A100，6.0 CU/hr）
         body_live = _sample_payload(
@@ -2475,12 +2471,12 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
             t_now = _dt.datetime(2026, 11, 2, 12, 0, 0).timestamp()
             t_s = _dt.datetime(2026, 10, 31, 0, 10, 0).timestamp()
             t_e = _dt.datetime(2026, 10, 31, 0, 40, 0).timestamp()
-            ST.append_row(
-                ST.usage_file("colab-dst"),
-                {"t": round(t_e), "s": round(t_s), "n": "dst_job", "p": "proj-a",
-                 "root": "ephemeral/colab-dst", "queue": EP.EPHEMERAL_QUEUE,
-                 "g": ["g0"], "gi": [0], "st": "done", "wait": 0.0, "ngpu": 1, "accel": "T4", "cu_rate": 2.0},
-                O.USAGE_KEEP_S, t_now,
+            DB.keep_usage(
+                "colab-dst",
+                [{"t": round(t_e), "s": round(t_s), "n": "dst_job", "p": "proj-a",
+                  "root": "ephemeral/colab-dst", "queue": EP.EPHEMERAL_QUEUE,
+                  "g": ["g0"], "gi": [0], "st": "done", "wait": 0.0, "ngpu": 1, "accel": "T4", "cu_rate": 2.0}],
+                keep_s=O.USAGE_KEEP_S, t=t_now,
             )
             ident = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
             dst_res = EP.usage_summary(ident, days=7, now=t_now)

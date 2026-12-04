@@ -953,7 +953,7 @@ class RemoteTest(unittest.TestCase):
             for fr in th["stack"]:
                 self.assertNotIn(os.sep, fr)
         caches = diag["caches"]
-        self.assertTrue({"rows", "snap", "events_triage", "disk_view", "serve"} <= set(caches))
+        self.assertTrue({"rows", "snap", "sqlite", "disk_view", "serve"} <= set(caches))
         self.assertTrue({"overview", "proj_snap", "html", "records", "events", "host_series", "overview_occ", "disk_detail", "total_bytes"} <= set(caches["serve"]))
         self.assertIsInstance(diag["top_files"], list)
         # snapshot.json 在 state_root 下，应被 top_files 扫描到相对路径
@@ -1451,21 +1451,21 @@ class DiagTest(unittest.TestCase):
             self.assertNotIn("overview/link_outside.bin", paths)
             self.assertNotIn("SUPER_SECRET_CRED_123", json.dumps(top, ensure_ascii=False))
 
-            # 真实写入各进程内缓存，核对 _diag_caches 汇总与路径脱敏
+            # 真实写入各进程内缓存与 SQLite，核对 _diag_caches 汇总与路径脱敏
             with mock.patch.dict(os.environ, {"LABMON_STATE": str(root)}):
-                ev_path = ov / "events.jsonl"
+                tell_path = ov / "tell.jsonl"
+                tell_path.write_text('{"t":1,"text":"提醒1"}\n{"t":2,"text":"提醒2"}\n', encoding="utf-8")
                 tri_st = next(iter(RC.REPORT_TRIAGE_LABELS))
-                ev_path.write_text(
-                    f'{{"t":1,"kind":"report","id":"r1"}}\n{{"t":2,"kind":"report_triage","report_id":"r1","status":"{tri_st}"}}\n',
-                    encoding="utf-8",
-                )
+                RC.log_events([
+                    {"t": 1, "kind": "report", "report_id": "r1", "msg": "问题1"},
+                    {"t": 2, "kind": "report_triage", "report_id": "r1", "status": tri_st, "msg": "已处理"},
+                ], t=2)
                 snap_path = ov / "snapshot.json"
                 snap_path.write_text('{"generated":1,"hosts":[]}', encoding="utf-8")
 
                 def _clear_all():
                     with ST._ROWS_CACHE_LOCK:
                         ST._ROWS_CACHE.clear()
-                        RC._EVENTS_TRIAGE_CACHE.clear()
                     with ST._SNAP_CACHE_LOCK:
                         ST._SNAP_CACHE.clear()
                     with DK._VIEW_CACHE_LOCK:
@@ -1479,7 +1479,7 @@ class DiagTest(unittest.TestCase):
                 try:
                     with DK._VIEW_CACHE_LOCK:
                         DK._VIEW_CACHE[str(ov / "fleet/disk")] = ((1,), {"ok": True})
-                    RC._cached_events_with_triage()
+                    ST.cached_rows(tell_path)
                     ST.snapshot()
                     packed_small = SV._pack_response(b'{"a":1}')
                     packed_big = SV._pack_response(b'{"x":"' + b"z" * 2048 + b'"}')
@@ -1488,14 +1488,15 @@ class DiagTest(unittest.TestCase):
 
                     c = LD._diag_caches(root)
                     self.assertEqual(c["rows"]["count"], 1)
-                    self.assertEqual(c["rows"]["raw_bytes"], ev_path.stat().st_size)
-                    self.assertEqual(c["rows"]["top"][0]["file"], "overview/events.jsonl")
+                    self.assertEqual(c["rows"]["raw_bytes"], tell_path.stat().st_size)
+                    self.assertEqual(c["rows"]["top"][0]["file"], "overview/tell.jsonl")
                     self.assertEqual(c["rows"]["top"][0]["rows"], 2)
                     self.assertNotIn(str(root), json.dumps(c, ensure_ascii=False))
                     self.assertEqual(c["snap"]["count"], 1)
                     self.assertEqual(c["snap"]["raw_bytes"], snap_path.stat().st_size)
-                    self.assertEqual(c["events_triage"]["count"], 1)
-                    self.assertEqual(c["events_triage"]["triage_entries"], 1)
+                    self.assertTrue(c["sqlite"]["exists"])
+                    self.assertEqual(c["sqlite"]["journal_mode"], "wal")
+                    self.assertEqual(c["sqlite"]["rows"]["events"], 2)
                     self.assertEqual(c["disk_view"]["count"], 1)
                     expected_ov = len(packed_big[1])
                     expected_ps = len(packed_small[0])

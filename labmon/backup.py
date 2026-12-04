@@ -23,6 +23,7 @@ import socket
 import ssl
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -31,6 +32,7 @@ from pathlib import Path
 
 from . import deploy as DP
 from . import lease as LS
+from . import store as DB
 from .client import opener
 from .config import ConfigError, fmt_time, hosts_file, keep_section, pinned
 from .state import state_root
@@ -49,29 +51,55 @@ UNIT_DIR = Path("~/.config/systemd/user").expanduser()
 
 
 def _skip(p: Path) -> bool:
-    """不进包的：本机身份、服务日志（Linux 上在状态根下）、锁与临时文件、套接字之类不是普通文件的。"""
+    """不进包的：本机身份、服务日志（Linux 上在状态根下）、锁与临时文件、活库 SQLite（单走 sqlite3.backup()）、迁移留档 *.migrated、非普通文件。"""
     n = p.name
-    return n in SKIP or n.startswith("labmon.log") or n.endswith((".lock", ".tmp")) or not p.is_file() or p.is_symlink()
+    return (
+        n in SKIP
+        or n.startswith("labmon.log")
+        or n.endswith((".lock", ".tmp"))
+        or DB.is_db_file(n)
+        or DB.is_migrated_file(n)
+        or not p.is_file()
+        or p.is_symlink()
+    )
 
 
-def _manifest(t: float, files: int) -> dict:
-    return {"t": round(t), "host": socket.gethostname(), "id": LS.ident(), "commit": DP.RUNNING.get("commit") or DP.head(),
-            "files": files, "state_root": str(state_root()), "hosts_file": str(hosts_file())}
+def _manifest(t: float, files: int, *, has_db: bool = False) -> dict:
+    m = {"t": round(t), "host": socket.gethostname(), "id": LS.ident(), "commit": DP.RUNNING.get("commit") or DP.head(),
+         "files": files, "state_root": str(state_root()), "hosts_file": str(hosts_file())}
+    if has_db:
+        m["storage"] = "sqlite-wal"
+    return m
 
 
 def _write(fh, t: float) -> int:
-    """把包写进 fh：state/… 是状态根，hosts.toml 是主机清单，最后 manifest.json。返回进了几个文件。"""
-    root, n = state_root(), 0
+    """把包写进 fh：state/… 是状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出为 state/labmon.db），hosts.toml 是主机清单，最后 manifest.json。返回进了几个文件。
+    打包前先把还没迁的旧 JSONL 迁进库（DB.migrate_all），旧文件就不再进包：一份历史在包里只有库这一种表示，
+    不会先打进旧文件、库里又带着刚迁进去的同一批行（恢复后旧文件 inode 变了会再迁一遍，#625）。"""
+    root, n, has_db = state_root(), 0, False
+    if root.is_dir():
+        DB.migrate_all()                          # 可删（#511 迁移，2027-01-15 后可删）
     with tarfile.open(fileobj=fh, mode="w:gz") as tf:
         if root.is_dir():
             for p in sorted(root.rglob("*")):
-                if _skip(p):
+                if _skip(p) or DB.is_legacy_file(root, p):
                     continue
                 n += _add(tf, p, f"state/{p.relative_to(root).as_posix()}")
+            if DB.db_path(root).is_file():
+                with tempfile.TemporaryDirectory() as td:
+                    snap_db = Path(td) / DB.DB_NAME
+                    if DB.backup_to(snap_db, src=DB.db_path(root)):
+                        with open(snap_db, "rb") as dbf:
+                            ti = tf.gettarinfo(arcname=f"state/{DB.DB_NAME}", fileobj=dbf)
+                            ti.mode = 0o600
+                            ti.mtime = int(t)
+                            tf.addfile(ti, dbf)
+                        n += 1
+                        has_db = True
         hf = hosts_file()
         if hf.is_file():
             _add(tf, hf, "hosts.toml")
-        m = json.dumps(_manifest(t, n), ensure_ascii=False, indent=1).encode()
+        m = json.dumps(_manifest(t, n, has_db=has_db), ensure_ascii=False, indent=1).encode()
         info = tarfile.TarInfo("manifest.json")
         info.size, info.mtime = len(m), int(t)
         tf.addfile(info, io.BytesIO(m))
@@ -81,7 +109,8 @@ def _write(fh, t: float) -> int:
 def _create(path: Path, mode: int = 0o600):
     """新建（或截断）一个文件写二进制，一建出来就是 mode（不先以 umask 的缺省权限落盘再改）：备份包里有账号库的哈希，只给自己读。"""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    os.fchmod(fd, mode)                              # 文件以前就有时 os.open 不改它的权限
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, mode)                          # 文件以前就有时 os.open 不改它的权限（Windows 无 fchmod 时跳过）
     return os.fdopen(fd, "wb")
 
 
@@ -260,36 +289,55 @@ def restore(archive: str, t: float | None = None) -> str:
     me = LS.ident()                                  # 先取这台的身份（没有就生成），恢复后写回去
     keep = (root / "server.json").read_bytes() if (root / "server.json").is_file() else None
     mine = hf.read_text() if hf.is_file() else ""
-    with tarfile.open(src, "r:gz") as tf:            # 主机清单先合好（这台的 [server] 换进去）：合不出来就在挪动任何东西之前停下
-        m = next((m for m in tf.getmembers() if m.isfile() and m.name == "hosts.toml"), None)
-        hosts = tf.extractfile(m).read().decode() if m else None
-    if hosts is not None:
-        hosts = keep_section(hosts, mine, MINE)
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(t))
-    moved = []
-    for p in (root, hf):
-        if p.exists():
-            to = p.with_name(f"{p.name}.before-restore-{stamp}")
-            p.rename(to)
-            moved.append(str(to))
-    root.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(src, "r:gz") as tf:
-        for m in tf.getmembers():
-            if not m.isfile() or ".." in Path(m.name).parts or m.name.startswith("/"):
-                continue
-            if m.name == "hosts.toml":
-                dest = hf
-            elif m.name.startswith("state/"):
-                dest = root / m.name[len("state/"):]
-            else:
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with tf.extractfile(m) as fh, _create(dest, (m.mode & 0o777) or 0o600) as out:
-                if dest == hf:
-                    out.write(hosts.encode())
+    with tempfile.TemporaryDirectory() as stage_td:
+        staged_db: Path | None = None
+        with tarfile.open(src, "r:gz") as tf:        # 主机清单与 SQLite 备份均在挪动旧状态前先完成校验
+            m = next((m for m in tf.getmembers() if m.isfile() and m.name == "hosts.toml"), None)
+            hosts = tf.extractfile(m).read().decode() if m else None
+            db_m = next((m for m in tf.getmembers() if m.isfile() and m.name == f"state/{DB.DB_NAME}"), None)
+            if db_m is not None:
+                staged_db = Path(stage_td) / DB.DB_NAME
+                with tf.extractfile(db_m) as dbf, _create(staged_db, 0o600) as out:
+                    shutil.copyfileobj(dbf, out)
+                try:
+                    DB.check_db_file(staged_db)
+                except ValueError as e:
+                    raise ConfigError(f"{src} 里的 SQLite 数据库已损坏：{e}") from e
+        if hosts is not None:
+            hosts = keep_section(hosts, mine, MINE)
+        DB.close_all()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(t))
+        moved = []
+        for p in (root, hf):
+            if p.exists():
+                to = p.with_name(f"{p.name}.before-restore-{stamp}")
+                p.rename(to)
+                moved.append(str(to))
+        root.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(src, "r:gz") as tf:
+            for m in tf.getmembers():
+                if not m.isfile() or ".." in Path(m.name).parts or m.name.startswith("/"):
+                    continue
+                if m.name == "hosts.toml":
+                    dest = hf
+                elif m.name.startswith("state/"):
+                    rel = m.name[len("state/"):]
+                    if DB.is_db_file(Path(rel).name):
+                        continue                     # SQLite 统一走下方 sqlite3.backup() 恢复，忽略任何残留附属文件
+                    dest = root / rel
                 else:
-                    shutil.copyfileobj(fh, out)
-            os.utime(dest, (m.mtime, m.mtime))
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with tf.extractfile(m) as fh, _create(dest, (m.mode & 0o777) or 0o600) as out:
+                    if dest == hf:
+                        out.write(hosts.encode())
+                    else:
+                        shutil.copyfileobj(fh, out)
+                os.utime(dest, (m.mtime, m.mtime))
+        if staged_db is not None:
+            DB.restore_from(staged_db, DB.db_path(root))
+        else:
+            DB.migrate_all()                         # 兼容恢复旧版纯 JSONL 冷备包：自动一次性无损导入 SQLite
     if keep is not None:
         (root / "server.json").write_bytes(keep)
     LS.set_marker(False, f"从备份恢复（{src.name}，{man.get('host')} 上 {fmt_time(man.get('t'))} 打的）")

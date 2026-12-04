@@ -720,7 +720,7 @@ class SessionNotifyAPITest(NotifyBase):
         amy_rows = self.RC.records(see=self.U.visible(self._ident("amy")))
         self.assertEqual(len([r for r in amy_rows if r["kind"] == "session_notify"]), 2)
         self.assertTrue(all(r["project"] == "proj-amy" for r in amy_rows if r["kind"] == "session_notify"))
-        raw_ev = (self.ST.state_dir() / "events.jsonl").read_text()
+        raw_ev = json.dumps(self.RC.records(), ensure_ascii=False)
         self.assertNotIn("amy-secret-topic", raw_ev)
         self.assertNotIn("bob-secret-topic", raw_ev)
 

@@ -303,10 +303,10 @@ def _packed_bytes(entry) -> int:
 
 
 def _diag_caches(root: Path) -> dict:
-    """安全汇总进程内核心缓存的条目数与字节估算（仅持锁浅快照，绝不抛异常）。"""
+    """安全汇总进程内核心缓存的条目数与字节估算，以及 SQLite 混合存储摘要（仅持锁浅快照，绝不抛异常）。"""
     from . import disk as DK
-    from . import records as RC
     from . import state as ST
+    from . import store as DB
 
     rows_info: dict = {"count": 0, "raw_bytes": 0, "top": []}
     try:
@@ -339,14 +339,9 @@ def _diag_caches(root: Path) -> dict:
     except Exception:  # noqa: BLE001
         pass
 
-    triage_info: dict = {"count": 0, "triage_entries": 0}
+    sqlite_info: dict = {"exists": False, "db_bytes": 0, "wal_bytes": 0, "journal_mode": None, "rows": {}}
     try:
-        with ST._ROWS_CACHE_LOCK:
-            tvals = list(RC._EVENTS_TRIAGE_CACHE.values())
-        triage_info = {
-            "count": len(tvals),
-            "triage_entries": sum(len(v[3]) for v in tvals if isinstance(v, tuple) and len(v) >= 4 and isinstance(v[3], dict)),
-        }
+        sqlite_info = DB.stats(root)
     except Exception:  # noqa: BLE001
         pass
 
@@ -384,7 +379,7 @@ def _diag_caches(root: Path) -> dict:
     return {
         "rows": rows_info,
         "snap": snap_info,
-        "events_triage": triage_info,
+        "sqlite": sqlite_info,
         "disk_view": disk_info,
         "serve": serve_info,
     }

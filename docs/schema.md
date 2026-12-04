@@ -130,7 +130,7 @@
   "gpu_mine": {"util": 63.2, "card_s": 52200, "n": 4},   // 本项目近 24 小时的平均 GPU 利用率（collect.gpu_mine，#51）：各任务所用卡的平均利用率（util_mean），
                                                // 按 卡数 × 落在窗口里的秒数 加权；card_s 卡·秒，n 任务数；窗口里没有用卡的任务为 null
   "attempts": [{"name": "x4_s20_seed1", "lane": "r9_a6000", "t0": 1793850748, "t1": 1793850780}],
-                                               // 30 天内失败的尝试（任务后来重跑成功的也在）：取工作台存的用量记录 overview/usage/<主机>.jsonl，
+                                               // 30 天内失败的尝试（任务后来重跑成功的也在）：取工作台内置 SQLite usage 表（labmon.db），
                                                // 按项目 id 与车道的 root、queue 对上（collect._attempts）；只有 worker 管的车道有；
                                                // 交回算力池的车道看各台的记录，另带 host：在哪台失败的（#99）
 
@@ -273,23 +273,21 @@
 
 | 文件 | 内容 |
 |---|---|
-| `overview/usage/<主机>.jsonl` | worker 用量记录的尾巴（30 天，按 开始\|任务\|目录 去重）：`{t 结束, s 开始（都是 epoch 秒，取 worker 行的 t1、t0）, n 任务名, p 项目, root, queue, g 用的卡 UUID, gi 记下时的卡序号（换容器后 UUID 全变了还能按序号画）, st done\|failed\|stop, wait 放行前等了几分钟, u 所用卡的平均利用率（worker 行的 gpu_util；11-17 前的行没有）}`；时间线的已跑占用、调度卡的平均等待、项目的平均利用率（`gpu_mine`）取它 |
+| `labmon.db`（状态根目录，权限 `600`，#511） | 服务端内置 SQLite（WAL 模式）混合存储库（`labmon/store.py`，零第三方依赖，运行环境需 SQLite ≥ 3.24 以支持 WAL 与 UPSERT），统一承载 4 张高频追加/多维查询热表与元数据表 `store_meta`（每表单调递增版本计数供响应缓存失效，及旧 JSONL 一次性迁移凭证）：<br>• **`events` + `event_hosts`**：看板事件与审计记录（一年，替代旧 `overview/events.jsonl`）；`events(id, t, kind, host, has_hosts, project, target, who, report_id, to_user, payload)` 与多机索引表 `event_hosts(host, t, event_id FK ON DELETE CASCADE)`，建有 `(t DESC, id DESC)`、`(kind, t DESC, id DESC)`、`(project, t DESC, id DESC)`、`(host, t DESC, id DESC)`、`(who, t DESC, id DESC)`、`report_id` / `to_user` / 全局 `override` 部分索引及 `event_hosts(host, t DESC, event_id DESC)`；不落盘固化派生分类列 `cat`，按分类查询时依据当前 `records.EVENT_KINDS` 动态翻译为 `kind IN / NOT IN` 命中 `(kind, t DESC, id DESC)` 索引；`relaunch`（自动拉起 worker）事件的 `detail` 是命令输出，只给管理员（普通用户的记录与项目 `events.json` 去掉它，搜索也不搜它：`records.RAW_DETAIL_KINDS`、`users.event_view`）；`worker_slow`（worker 进程在、这一轮慢，没有替换，每次慢一条）的 `detail` 只有 worker 写的那行各阶段耗时（没有就不带）；`container_new`（换了新容器）带 `started`（容器启动时刻，epoch 秒），项目页的重启标记只画带它的<br>• **`hostlog`**：worker 事件续存（30 天，替代旧 `overview/hostlog/<主机>.jsonl`，任务起止的不存）；`hostlog(id, host, t, kind, project, target, who, dedup, payload)` 具 `UNIQUE(host, dedup)` 唯一去重约束与 `(t DESC, host DESC, id DESC)`、`(host, t DESC, id DESC)`、`(kind, t DESC, host DESC, id DESC)`、`(project, t DESC, id DESC)` 索引<br>• **`usage`**：worker 与临时主机用量历史（30 天，替代旧 `overview/usage/<主机>.jsonl`）；`usage(id, host, s, t, n, p, root, queue, st, wait, u, ngpu, accel, timeout_inst, payload)` 具 `UNIQUE(host, s, n, root, queue)`（`None` 规范为空串防 NULL 重复）与 `(t DESC)`、`(host, t DESC)`、`(host, s DESC)`、`(p, t DESC)`、`(p, host, t DESC)`、`(queue, t DESC)` 复合索引；payload 保留完整字段 `{t, s, n, p, root, queue, g, gi, st, wait, u, ...}`，供时间线占用、调度卡平均等待、项目 24h 利用率 `gpu_mine`、失败尝试 `_attempts`、共享盘写入归因及临时主机用量统计共用<br>• **`history`**：各项目采样历史（按项目 `history_hours` 裁剪，替代旧 `projects/<id>/out/.labmon/history.jsonl`）；`history(id, project, host, t, ok, payload)` 建有 `(project, t ASC, id ASC)`、`(project, host, t DESC, id DESC)`、`(t DESC)` 索引；删除项目时自动清理对应 `history` 行并保留 `usage`/`events`<br>升级首次读写自动无损迁入旧 `events.jsonl`/`hostlog/*.jsonl`/`usage/*.jsonl`/`history.jsonl` 并将原文件原地改名为 `*.migrated`（不进冷备） |
 | `overview/series/<主机>.jsonl` | 主机曲线（7 天，每分钟一行）：`{t, mem, lim, cpu, thr, nfs, busy, gpu [[已用, 总量, 此刻利用率, 吃满程度 m10]]}`；`thr`、`nfs`、`busy` 取状态的 `info.press`（11-08 前的行没有）；卡的第 4 项是 `gpu_busy` 的 `m10`（#51，11-17 前的行没有，主机页的利用率小曲线与 24 小时平均只用有它的行） |
 | `overview/health.json` | 各主机的连通状态，只留 `fails`、`down`、`since`、`warned`、`started`、`miss`、`lease_end` 这几个键（`HEALTH_KEYS`），别的键不再写 |
-| `overview/events.jsonl` | 记录（一年）：`{t, kind, msg, host?, hosts?, who?, project?, target?, detail?}`；`relaunch`（自动拉起 worker）事件的 `detail` 是命令输出，只给管理员（普通用户的记录与项目 `events.json` 去掉它，搜索也不搜它：`records.RAW_DETAIL_KINDS`、`users.event_view`）；`worker_slow`（worker 进程在、这一轮慢，没有替换，每次慢一条）的 `detail` 只有 worker 写的那行各阶段耗时（没有就不带）；`container_new`（换了新容器）带 `started`（容器启动时刻，epoch 秒），项目页的重启标记只画带它的 |
-| `overview/hostlog/<主机>.jsonl` | worker 事件续存（30 天，任务起止的不存；只追加，首行早于保留期一天以上时整理一次） |
 | `overview/projects.json` | 已归档的项目 `{"archived": {id: {id, title, t, revision, by, regs, skipped}}}`（`projects.archive` 写、`restore` 和 `delete` 删；#161 之前归档的条目还带着 `config` 配置文件路径，不再读）；看板服务按它跳过与摘下项目，全局快照的 `archived[]` 取它 |
 | `overview/hostcheck.json` | 看板服务所在机的体检状态（`hostcheck.tick` 写，#166）：上一轮读到的 `win`、`wsl`，`since`（各项从何时起）、`upd`（待装更新与各条第一次看到的 `seen`）、`oom`（计数与近 24 小时的增量）、`warn`、`sent`（各 key 推过的本地日期）、`err` |
 | `overview/maint.json` | 计划维护（`labmon server maint`，#165）：`{until 到何时（epoch 秒；提前结束写 null）, by 谁开的, t 何时开的}`，到期自然失效；`/healthz` 的 `maint_until`、体检与全局快照的 `hostcheck.maint` 经 `maint.until` 读它 |
 | `overview/borrow.json` | 借用的提醒与看板的记忆（`borrow.check` 写，字段见 `labmon/borrow.py` 头部） |
 | `overview/tell.jsonl` | 页面上的改动给实验会话的消息（7 天，`records.tell` 写）：`{t, what（move、rm、restore、pause、resume、config、borrow（改借用约定，#127）；看板升级时的 upgrade）, project, msg}`；`records.told` 每轮并进全局快照的 `wake`（#121） |
-| `overview/ephemeral/<主机>.json` | 推模式临时主机状态（`labmon/ephemeral.py`，#213；绝不写进 `hosts.toml`）：`{host_id, label, project, instance_id, state online\|down, ttl_s, first_seen, last_seen, down_at, down_reason, lost_jobs, gpus, cpu_pct, cpu_count, mem, storage, jobs, pushed_by}`；离线满 7 天连同 `series/<主机>.jsonl` 自动清理，保留 30 天 `usage/<主机>.jsonl` |
+| `overview/ephemeral/<主机>.json` | 推模式临时主机状态（`labmon/ephemeral.py`，#213；绝不写进 `hosts.toml`）：`{host_id, label, project, instance_id, state online\|down, ttl_s, first_seen, last_seen, down_at, down_reason, lost_jobs, gpus, cpu_pct, cpu_count, mem, storage, jobs, pushed_by}`；离线满 7 天连同 `series/<主机>.jsonl` 自动清理，保留 SQLite `usage` 表中的 30 天用量历史 |
 | `overview/agent/<主机>.json` | 出站 HTTPS Agent 主机最近同步落盘状态（`labmon/agent.py`，#402、#572）：`{host_id, last_sync, clock, status, status_sha, status_error, stopped, worker_alive（#599）, log, events, usage, regs, probe, probe_sha, probe_queue_shas, meta}`；`status_sha`/`probe_sha`/`probe_queue_shas` 用于两级内容哈希跳过与清单级增量合并校验（旧落盘缺失时读取现场补算）；纯心跳零变化时在 `HEARTBEAT_PERSIST_S = 45` 秒内跳过重盘重写并经进程内 `file_sig` 守卫叠加最新 `last_sync`/`clock`/`probe.t` |
 
 状态根目录的 `server.json`（`lease.py`，#163，不进备份）：`{id 这台看板服务（机器名-随机串）, primary 本机标记（读不到租约时照它）, role, since, t, homes {worker_home: {holder, renew, ttl, now 共享盘此刻的时刻, at 本机读到的时刻, bad}}}`。
 每个 `worker_home` 下的 `labmon_server.json` 是服务租约本身：`{holder 持有的看板服务 id（释放后为空串）, renew 最后续约（共享盘时钟的 epoch 秒）, ttl 秒}`，旁边 `labmon_server.json.lock` 是互斥用的锁（它的修改时刻就是读共享盘时钟用的）；worker 不读它们。
 
-看板账号在状态根目录的 `users.json`（不在 `overview/` 下，权限 600；只有哈希，字段见 `labmon/users.py` 头部注释），账号改动记进 `events.jsonl` 的 `account` 类（「配置改动」）。
+看板账号在状态根目录的 `users.json`（不在 `overview/` 下，权限 600；只有哈希，字段见 `labmon/users.py` 头部注释），账号改动记进 SQLite `events` 表的 `account` 类（「配置改动」）。
 项目摘要的 `owner` 是项目主人的账号名。普通用户的全局快照另有 `access: {own, hosts, pools}`，用于页面刷新项目、主机与共有算力池成员权限。普通用户经 `/overview.json` 只拿到自己项目的摘要及脱敏后的可见主机数据（`users._clean_host`：非本人 `running`/`external` 脱敏为 `other: true` 匿名资源占位，他人 `waiting`/`queues`/`todo`/`plan`/`share`/`storage`/`work_disk`/`done`/`overrides` 与 `log` 均裁剪，另带纯数字 `status.other_load` 与 `share.use_total`），时间线 `occ` 经 `users.clean_occ` 脱敏（与 `/p/<id>/events.json` 共用，且 `events.json` 同步过滤 `colors`），共享盘仅含总盘概况与本人目录，服务器仅含本人持有项，算力池仅含所属池聚合与本人待放清单，并去掉 `notices`、`wake` 与 `hostcheck`（`users.view`，[api.md「普通用户看到的」](api.md#普通用户看到的)）。
 
 worker 在共享盘上本机状态目录 `hosts/<主机>/press.jsonl` 每 5 分钟记一行主机压力：`{t, ms, ops, mib, busy, await, thr}`（共享盘每次读写 ms、每秒次数、MiB/s，本地盘忙 %、每次 ms，CPU 被限流 %；
@@ -316,7 +314,7 @@ worker 在共享盘上本机状态目录 `hosts/<主机>/press.jsonl` 每 5 分�
 |---|---|
 | `projects/<id>/monitor.toml` | 项目配置，以这份为准；版本号是文本的 SHA-256 前 16 位（`projects.ver_of`） |
 | `projects/<id>/files/<位置>` | done_when 指的文件：monitor.toml 里写的相对路径原样用，绝对路径、`~` 开头、带 `..` 的放 `_abs/<哈希>-<文件名>`（`config.done_key`） |
-| `projects/<id>/out/` | 输出目录：`snapshot.json`、`index.html`、`.labmon/`（`state.json`、`history.jsonl`、`reg_lanes.json`、`wait_state.json` 等） |
+| `projects/<id>/out/` | 输出目录：`snapshot.json`、`index.html`、`.labmon/`（`state.json`、`reg_lanes.json`、`wait_state.json` 等；采样历史已迁入状态根 `labmon.db` 的 `history` 表，旧 `history.jsonl` 首次采集自动迁入并归档为 `history.jsonl.migrated`） |
 | `projects/<id>/meta.json` | `{since 登记时刻, owner 项目主人, by 怎么登记的}`。第一次经接口推时取推送的账号。管理员可改主人；为空、账号不存在时由管理员管理。 |
 | `projects/registry.lock` | 登记目录读改写的跨进程锁（推与页面上改共用） |
 
@@ -327,4 +325,4 @@ worker 在共享盘上本机状态目录 `hosts/<主机>/press.jsonl` 每 5 分�
 
 ### 问题报告
 
-在 `overview/events.jsonl` 中记为 `kind=report`，沿用事件保留期。字段包括唯一 `report_id`、登录账号 `reporter`、提交时间 `t`、现象 `msg`、证据 `detail`，以及可选的报告分类 `report_kind`（`bug` / `friction` / `idea`，缺省为空以兼容历史记录）、项目 `project`、主机 `host`、发生时刻 `occurred`。管理员标定处置回执时，在同一文件追加一条 `kind=report_triage` 审计事件（归入 `board` 分类），字段包括 `report_id`、原报告人 `reporter`、处置状态 `status`（`accepted` / `duplicate` / `out_of_scope` / `wontfix` / `need_info`）、处置人 `by`、处置时间 `t`、审计摘要 `msg`，以及可选的一句话说明 `note`（≤200 字）与关联公开单号 `issue`（正整数）。查询记录时（`records.records`），系统将每条报告的最新 `report_triage` 聚合挂载为对应 `report` 记录的 `triage` 对象（`{status, by, t, note?, issue?}`）。权限隔离上，管理员可读全部报告原文与 `report_triage` 审计行；普通用户经 `users.visible` 仅可读本人提交的报告（严格限定 `reporter == who.name`，不经主机/项目关联）及其聚合后的 `triage` 回执，绝不返回他人报告或 `report_triage` 审计行。总控本机在 `issue_watch-reports.json` 记已上报的编号。
+在状态根内置 SQLite `labmon.db` 的 `events` 表中记为 `kind=report`，沿用事件保留期。字段包括唯一 `report_id`、登录账号 `reporter`、提交时间 `t`、现象 `msg`、证据 `detail`，以及可选的报告分类 `report_kind`（`bug` / `friction` / `idea`，缺省为空以兼容历史记录）、项目 `project`、主机 `host`、发生时刻 `occurred`。管理员标定处置回执时，在同一 `events` 表追加一条 `kind=report_triage` 审计事件（归入 `board` 分类），字段包括 `report_id`、原报告人 `reporter`、处置状态 `status`（`accepted` / `duplicate` / `out_of_scope` / `wontfix` / `need_info`）、处置人 `by`、处置时间 `t`、审计摘要 `msg`，以及可选的一句话说明 `note`（≤200 字）与关联公开单号 `issue`（正整数）。查询记录时（`records.records`），系统经 `report_id` 索引（`store.latest_report_triage`）将每条报告的最新 `report_triage` 聚合挂载为对应 `report` 记录的 `triage` 对象（`{status, by, t, note?, issue?}`）。权限隔离上，管理员可读全部报告原文与 `report_triage` 审计行；普通用户经 `users.visible` 仅可读本人提交的报告（严格限定 `reporter == who.name`，不经主机/项目关联）及其聚合后的 `triage` 回执，绝不返回他人报告或 `report_triage` 审计行。总控本机在 `issue_watch-reports.json` 记已上报的编号。

@@ -1,12 +1,14 @@
-"""工作台采集读用量记录的开销（#609）：第二轮起只读时间窗口、去重集合与独立机历史转送按文件签名复用，结果与逐行全扫一致。
+"""工作台采集读用量记录的开销（#609，#511 起用量存内置 SQLite usage 表）：第二轮起只读时间窗口、去重靠唯一键不读存量、
+独立机历史转送走 store.usage_index 增量索引（只读新插入的行），结果与逐行全扫一致。
 
 合成规模缩小到单测能跑的量（12 台、其中 3 台独立机，每台 1500 行、30 天），断言的是解析行数（计数不计时），不受机器快慢影响。
-按真实规模（50 台 × 3000 行）的耗时在 PR #609 正文里。"""
+按真实规模的耗时在 PR 正文里。"""
 from __future__ import annotations
 
 import json
 import os
 import random
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +19,7 @@ from labmon import ephemeral as EP
 from labmon import overview as O
 from labmon import config as CF
 from labmon import state as ST
+from labmon import store as DB
 from labmon.worker import pure as P
 
 NOW = 1.79e9
@@ -34,7 +37,7 @@ def wrow(hid: str, k: int, t1: float, rnd: random.Random) -> dict:
 
 
 class Count:
-    """数 state 里解析了多少行 JSONL（json.loads 与 parse_rows 都算）。"""
+    """数解析了多少行 JSON（state、worker.pure、store 里的 json.loads 与 parse_rows 都算）。"""
 
     def __init__(self):
         self.n = 0
@@ -56,7 +59,8 @@ class Count:
             self.n += len(out)
             return out
 
-        self._p = [mock.patch.object(ST, "json", J()), mock.patch.object(P, "json", J()), mock.patch.object(ST, "parse_rows", parse_rows)]
+        self._p = [mock.patch.object(ST, "json", J()), mock.patch.object(P, "json", J()), mock.patch.object(DB, "json", J()),
+                   mock.patch.object(ST, "parse_rows", parse_rows)]
 
     def __enter__(self):
         for p in self._p:
@@ -68,16 +72,41 @@ class Count:
             p.stop()
 
 
-def full_since(hid: str, since: float) -> list[dict]:
-    """改前的读法：整份逐行读再按 t 筛。"""
-    return [r for r in ST.iter_rows(ST.usage_file(hid)) if r.get("t", 0) >= since]
+def all_rows() -> list[tuple[str, dict]]:
+    """直接读整张 usage 表（不经被测代码），按插入次序。"""
+    conn = sqlite3.connect(str(DB.db_path()))
+    try:
+        return [(h, json.loads(p)) for h, p in conn.execute("SELECT host, payload FROM usage ORDER BY id")]
+    finally:
+        conn.close()
+
+
+def full_query(**kw) -> list[tuple[str, dict]]:
+    """改前的读法：整张逐行读再在 Python 里筛（occupancy、sched_view 用到的几个条件）。"""
+    hosts, since_t, since_s, skip = kw.get("hosts"), kw.get("since_t"), kw.get("since_s"), kw.get("exclude_project")
+    if kw.get("host") is not None:
+        hosts = [kw["host"]]
+    out = []
+    for h, r in all_rows():
+        if hosts is not None and h not in hosts:
+            continue
+        if since_t is not None and r["t"] < since_t:
+            continue
+        if since_s is not None and r["s"] < since_s:
+            continue
+        if skip is not None and r.get("p") == skip:
+            continue
+        if kw.get("require_wait") and r.get("wait") is None:
+            continue
+        out.append((h, r))
+    return out
 
 
 def ref_pick(hid: str, target: set, t: float) -> list[tuple[str, dict]]:
     """改前 _hist_payload 的挑法：别的主机整份逐行读，按结束时刻从新到旧、每类最近 RATIO_N 条、合计封顶。"""
-    cands = [(s, r) for s in ST.usage_hosts() if s != hid for r in ST.iter_rows(ST.usage_file(s))
+    cands = [(s, r) for s, r in all_rows() if s != hid
              if r.get("p") in target and (r.get("t") or 0) >= t - O.USAGE_KEEP_S and any(r.get(k) is not None for k in O.HIST_ROW_KEYS)]
-    cands.sort(key=lambda x: -(x[1].get("t") or 0))
+    cands.sort(key=lambda x: (-(x[1].get("t") or 0), x[0]))
     counts, out = {}, []
     for s, r in cands:
         key = O._hist_key(r)
@@ -104,15 +133,14 @@ class UsageReadsTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.addCleanup(self.td.cleanup)
-        for c in (ST._JIDX, O._USAGE_SEEN):
-            c.clear()
-            self.addCleanup(c.clear)
+        DB.close_all()
+        self.addCleanup(DB.close_all)
         self.rnd = random.Random(7)
         self.w = {}
         for h in self.hids:                     # 经真实 _keep_usage 落盘 30 天
             self.w[h] = [wrow(h, k, NOW - 30 * 86400 + (k + 1) * (30 * 86400 - 3600) / self.NR, self.rnd) for k in range(self.NR)]
             O._keep_usage(ST.state_dir(), h, self.w[h], NOW, self.idx(h))
-        O._USAGE_SEEN.clear()                   # 当作看板刚启动
+        DB.close_all()                          # 当作看板刚启动
         self.cfg = {h["id"]: h for h in CF.all_hosts()}
         self.hosts = [{"id": h, "standalone": h[0] == "s", "status": {
             "t": NOW, "info": {"gpus": [{"uuid": f"GPU-{h}-{g}", "i": g} for g in range(4)]}, "running": [], "waiting": [], "plan": {"lanes": []},
@@ -135,7 +163,7 @@ class UsageReadsTest(unittest.TestCase):
 
     def check_same(self, t: float, got: tuple) -> None:
         occ, sv, hp = got
-        with mock.patch.object(O, "usage_since", full_since):
+        with mock.patch.object(DB, "query_usage", full_query):
             self.assertEqual(occ, O.occupancy(self.hosts, self.projects, t - O.KEEP_S))
             self.assertEqual(sv, O.sched_view(self.hosts, self.projects, t, {"weight": {}}, {p: None for p in PIDS}, pool_map={}, fcfg={}))
         for h, pay in hp.items():
@@ -151,86 +179,110 @@ class UsageReadsTest(unittest.TestCase):
         new = {"c03": wrow("c03", self.NR + 1, t2 - 10, self.rnd)}
         with Count() as c:
             got = self.one_round(t2, new)
-        n, blk = len(self.hids), 160            # 一个 64 KiB 读块约 150 行
-        # 改前一轮：_keep_usage、占用、调度卡各读全部 + 每台独立机读别的全部 = 3 × 18000 + 3 × 16500 ≈ 10.4 万行
-        # 改后：占用 7 天窗口加 1 天乱序余量与一个读块、调度卡 1 天窗口加余量与一个读块、转送只读新追加的 1 行与选中的 3 × 300 行，约 1 万行
-        bound = n * (self.NR * 8 // 30 + blk) + n * (self.NR * 2 // 30 + blk) + self.NS * O.HIST_SHARED_MAX + 10
+        n = len(self.hids)
+        # 改前（JSONL）一轮：_keep_usage、占用、调度卡各读全部 + 每台独立机读别的全部 = 3 × 18000 + 3 × 16500 ≈ 10.4 万行
+        # 改后：去重靠唯一键不读；占用读 7 天窗口、调度卡读 1 天窗口；转送只读新插入的 1 行与选中的 3 × 300 行，约 7 千行
+        bound = n * (self.NR * 8 // 30) + n * (self.NR * 2 // 30) + self.NS * O.HIST_SHARED_MAX + 10
         self.assertLessEqual(c.n, bound, c.n)
         self.check_same(t2, got)
-        with Count() as c:                      # 输入没变的一轮：去重与转送都不读整份
+        with Count() as c:                      # 输入没变的一轮：去重不读存量，转送只取回选中的行
             O._keep_usage(ST.state_dir(), "c03", self.w["c03"][-60:], t2, self.idx("c03"))
             for h in self.hids:
                 if h[0] == "s":
                     O._hist_payload(self.cfg[h], self.projects, t2, {})
         self.assertLessEqual(c.n, self.NS * O.HIST_SHARED_MAX, c.n)
 
-    def test_hist_index_follows_append_trim_and_rewrite(self):
-        """转送索引：追加只读新行、整理重写（inode 变了）从头读、读回时文件刚被换掉就重建；挑出来的始终与逐行全扫一致，只给本机 target 的项目。"""
+    def test_hist_index_follows_append_trim_and_delete(self):
+        """转送索引：插入只读新行、保留期修剪不重建、按键删行（重连修正）从头建、取回前行被删就重建再挑；挑出来的始终与逐行全扫一致，只给本机 target 的项目。"""
         def same(hid, target, t, count=None):
-            with ST.JSONL_INDEX_LOCK, (count or mock.MagicMock()):
+            with (count or mock.MagicMock()):
                 got = O._hist_pick(hid, target, t)
             self.assertEqual([(s, r["t"], r["n"]) for s, r in got], [(s, r["t"], r["n"]) for s, r in ref_pick(hid, target, t)])
             self.assertTrue(all(r["p"] in target for _, r in got))
         same("s00", {"proj-a"}, NOW)
         same("s01", {"proj-b", "proj-c"}, NOW)
-        # 追加：新行进得来，别的不重读
+        # 插入：新行进得来，别的不重读
         rows = [wrow("c01", self.NR + k, NOW + k, self.rnd) for k in range(1, 30)]
         O._keep_usage(ST.state_dir(), "c01", rows, NOW + 40, self.idx("c01"))
         c = Count()
         same("s00", {"proj-a"}, NOW + 40, c)
-        self.assertLessEqual(c.n, 29 + O.HIST_SHARED_MAX, c.n)    # 只读追加的 29 行与选中的行
-        # 整理：首行早于保留期一天以上时 append_row 覆盖重写（新 inode）
+        self.assertLessEqual(c.n, 29 + O.HIST_SHARED_MAX, c.n)    # 只读插入的 29 行与选中的行
+        # 保留期修剪（3 天后，最早的行被删）：索引照用，不整表重读
         late = NOW + 3 * 86400
         O._keep_usage(ST.state_dir(), "c02", [wrow("c02", self.NR + 99, late, self.rnd)], late, self.idx("c02"))
-        same("s00", {"proj-a", "proj-d"}, late)
-        # 选完、读回之前文件被换掉（偏移失效）：重建再挑一次
-        f = ST.usage_file("c04")
-        real = O.jsonl_at
-
-        def swap_then_read(path, offs, expect_ino=None):
-            if path == f and not swapped:
-                swapped.append(1)
-                kept = list(ST.iter_rows(f))[100:]
-                ST.write_atomic(f, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept))
-            return real(path, offs, expect_ino)
+        c = Count()
+        same("s00", {"proj-a", "proj-d"}, late, c)
+        self.assertLessEqual(c.n, 1 + O.HIST_SHARED_MAX, c.n)
+        # 按键删了中间的行（临时主机重连修正）：从头建
+        x = self.w["c03"][-1]
+        EP._drop_usage_rows("c03", {(round(x["t0"]), x["name"], x["root"], x["queue"])})
+        same("s00", {"proj-a", "proj-b", "proj-c", "proj-d"}, late)
+        # 选完、取回之前选中的行被删了：重建再挑一次
+        real = DB.usage_rows_by_id
         swapped: list = []
-        with mock.patch.object(O, "jsonl_at", swap_then_read):
-            same("s02", set(PIDS), late)
+
+        def drop_then_read(ids):
+            ids = list(ids)
+            if not swapped:
+                swapped.append(1)
+                conn = sqlite3.connect(str(DB.db_path()))
+                conn.execute(f"DELETE FROM usage WHERE id = {min(ids)}")
+                conn.commit()
+                conn.close()
+            return real(ids)
+        with mock.patch.object(DB, "usage_rows_by_id", drop_then_read):
+            got = O._hist_pick("s02", set(PIDS), late)
         self.assertTrue(swapped)
+        self.assertEqual([(s, r["t"], r["n"]) for s, r in got], [(s, r["t"], r["n"]) for s, r in ref_pick("s02", set(PIDS), late)])
+
+    def test_hist_index_drops_expired_kinds(self):
+        """长驻看板只追加、按保留期修剪时，转送索引里过期的类按保留期淘汰，不随历史上出现过的类数无界增长（#625 Codex 意见）。"""
+        h, t = "c08", NOW
+        for k in range(4):                      # 隔一个保留期来一类新 tag：表里只剩最近的，索引也只该留最近的
+            t += O.USAGE_KEEP_S + 86400
+            r = dict(wrow(h, self.NR + 500 + k, t - 60, self.rnd), tag=f"w{k}", project="proj-a")
+            O._keep_usage(ST.state_dir(), h, [r], t, self.idx(h))
+            got = O._hist_pick("s00", {"proj-a"}, t)
+            self.assertEqual([(s, x["t"], x["n"]) for s, x in got], [(s, x["t"], x["n"]) for s, x in ref_pick("s00", {"proj-a"}, t)])
+            groups, flat = DB._UIDX["hist"][2][:2]
+            cut = t - O.USAGE_KEEP_S
+            self.assertEqual(list(groups), [(h, O._hist_key({"p": "proj-a", "tag": f"w{k}", "n": r["name"], "gpu": r["gpu"]}))])
+            self.assertTrue(all(-nt >= cut for lst in flat.values() for nt, _, _ in lst))
+            self.assertEqual(sorted(flat), [(h, "proj-a")])
 
     def test_window_complete_when_late_row_is_older(self):
-        """临时主机补报的行可以比文件里前面的早（不按 t 有序）：窗口照样读全，去重照样认得出。"""
+        """临时主机补报的行可以比前面写进来的早（插入不按 t 有序）：窗口照样读全，去重照样认得出。"""
         h = "c06"
         late = wrow(h, self.NR + 7, NOW - 10 * 86400, self.rnd)
         O._keep_usage(ST.state_dir(), h, [late], NOW, self.idx(h))
         for since in (NOW - 7 * 86400, NOW - 11 * 86400, NOW - 86400):
-            self.assertEqual(O.usage_since(h, since), full_since(h, since))
-        n = len(list(ST.iter_rows(ST.usage_file(h))))
-        O._USAGE_SEEN.clear()
+            self.assertEqual(DB.query_usage(hosts=[h], since_t=since), full_query(hosts=[h], since_t=since))
+        n = len(DB.query_usage(host=h))
+        DB.close_all()
         O._keep_usage(ST.state_dir(), h, self.w[h][-60:] + [late], NOW + 60, self.idx(h))
-        self.assertEqual(len(list(ST.iter_rows(ST.usage_file(h)))), n)
+        self.assertEqual(len(DB.query_usage(host=h)), n)
 
-    def test_keep_usage_seen_cache_bounded_by_batch(self):
-        """去重缓存只记上一批，不随文件累积：连着收几百批后条目数仍不超过一批。"""
+    def test_keep_usage_no_dup_over_many_batches(self):
+        """连着收几百批（每批与上一批大半重叠）后一行不重复。"""
         h = "c07"
         t = NOW
         for k in range(300):
             t += 600
             self.w[h].append(wrow(h, self.NR + 100 + k, t - 5, self.rnd))
             O._keep_usage(ST.state_dir(), h, self.w[h][-60:], t, self.idx(h))
-        self.assertLessEqual(len(O._USAGE_SEEN[str(ST.usage_file(h))][1]), 60)
-        rows = list(ST.iter_rows(ST.usage_file(h)))
+        rows = [r for _, r in DB.query_usage(host=h)]
         self.assertEqual(len(rows), len({(r["s"], r["n"]) for r in rows}))
 
-    def test_keep_usage_dedup_cache_follows_rewrite(self):
-        """去重集合按签名复用：别处改写了文件（临时主机误结转后删行）就重建，删掉的那行再来能补上，没删的不重复。"""
+    def test_keep_usage_dedup_after_drop(self):
+        """临时主机误结转后删行：删掉的那行再来能补上，没删的不重复。"""
         h = "c05"
         r = self.w[h][-1]
         O._keep_usage(ST.state_dir(), h, self.w[h][-60:], NOW, self.idx(h))
         key = (r["t0"], r["name"], r["root"], r["queue"])
         EP._drop_usage_rows(h, {key})
+        self.assertEqual(len(DB.query_usage(host=h)), self.NR - 1)
         O._keep_usage(ST.state_dir(), h, self.w[h][-60:], NOW, self.idx(h))
-        rows = list(ST.iter_rows(ST.usage_file(h)))
+        rows = [x for _, x in DB.query_usage(host=h)]
         self.assertEqual(len(rows), self.NR)
         self.assertEqual(sum(1 for x in rows if (x["s"], x["n"]) == (r["t0"], r["name"])), 1)
 

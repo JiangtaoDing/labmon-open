@@ -23,9 +23,10 @@ import threading
 import time
 
 from . import fleet as F
+from . import store as DB
 from .config import GIB, active_hosts, all_hosts, hosts_file, is_standalone, pick_color
 from .records import log_events
-from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, usage_file, usage_since
+from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot
 
 _VIEW_CACHE_LOCK = threading.Lock()
 _VIEW_CACHE_MAX = 4
@@ -291,10 +292,11 @@ def _view_sig(hosts: list[dict], t: float, cfg: dict, df: dict) -> tuple:
     """构造 disk.view() 轻量聚合缓存的版本签名，覆盖全部输入文件与宿主参数（#530）。"""
     sh = _shared_hosts(hosts)
     dc = cfg.get("disk") or {}
+    us_sig = DB.usage_sig()
     sh_sig = tuple(
         (
             e.get("id"),
-            file_sig(usage_file(e["id"])) if e.get("id") else None,
+            us_sig,
             tuple(sorted((((e.get("status") or {}).get("storage") or {}).get("projects") or {}).items())),
             tuple((j.get("project"), j.get("name"), j.get("t0")) for j in (e.get("status") or {}).get("running") or []),
             (((e.get("status") or {}).get("disk") or {}).get("mine"),
@@ -327,7 +329,7 @@ def _view_sig(hosts: list[dict], t: float, cfg: dict, df: dict) -> tuple:
 
 
 def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict, persist_hours: bool) -> dict:
-    """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl / usage/*.jsonl，不钉死 _ROWS_CACHE（#530）。"""
+    """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl 并经 SQLite usage 索引查询，不钉死 _ROWS_CACHE（#530/#511）。"""
     root, units, sets, names = ix.get("root") or "", ix.get("units") or {}, settings(), _names(cfg)
     ser, now = _series(), t
     by: dict = {}
@@ -468,8 +470,11 @@ def _ours(hosts: list[dict], units: dict, ser: dict, grow: dict, gone: dict, t: 
             uname = u[len(root_p) + 1:] if root_p and u.startswith(root_p + "/") else u
         dirs.append({"u": u, "name": uname, "b": r["b"], "t": r.get("t"), "p": p, "d24": d24, "d7": d7,
                      "n": r.get("n"), "m": r.get("m"), "top": (r.get("top") or [])[:5]})
-    rows = [dict(r, host=e["id"]) for e in sh for r in usage_since(e["id"], t - JOBS_S)
-            if r.get("p") in roots and r.get("root")]          # 只认清单任务：单元申请没有 root
+    sh_ids = [e["id"] for e in sh if e.get("id")]
+    rows = [
+        dict(r, host=hid)
+        for hid, r in DB.query_usage(hosts=sh_ids, projects=set(roots), since_t=t - JOBS_S, require_root=True)
+    ]          # 只认清单任务：单元申请没有 root
     running = [(e["id"], j.get("project"), j.get("name"), j.get("t0")) for e in sh for j in (e.get("status") or {}).get("running") or []]
     out = {}
     for p, rs in roots.items():

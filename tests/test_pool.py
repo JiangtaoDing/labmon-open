@@ -2060,7 +2060,8 @@ ka_bin = "/data/lab/ka/bin"
             self.assertEqual(res_d["id"], "fsrv_custom")
             raw2 = CF._read_toml(self.d / "hosts.toml")
             self.assertFalse(any(h["id"] == "fsrv_custom" for h in raw2["hosts"]))
-            evs = load_rows(state_dir() / "events.jsonl")
+            from labmon.records import records
+            evs = records()
             msgs = [e.get("msg", "") for e in evs if e.get("kind") == "config" and e.get("host") == "fsrv_custom"]
             self.assertTrue(any("登记为常驻主机" in m for m in msgs), msgs)
             self.assertTrue(any("撤回组内服务器" in m for m in msgs), msgs)

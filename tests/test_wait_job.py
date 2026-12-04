@@ -25,7 +25,8 @@ from labmon import overview as O  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import waits as W  # noqa: E402
 from labmon.config import load  # noqa: E402
-from labmon.state import append_row, save_json, state_dir, usage_file  # noqa: E402
+from labmon.state import save_json, state_dir  # noqa: E402
+from labmon import store as DB  # noqa: E402
 
 
 def lane(lid, host, **kw):
@@ -155,11 +156,9 @@ class JobWatchTest(_Base):
             self.assertFalse(w.check()[("p1", "x")]["final"])
 
     def test_old_usage_rows_ignored(self):
-        # 用量记录兜底只看近 30 天（文件只在追加时修剪，没有新任务的主机上会留着更老的行）
+        # 用量记录兜底只看近 30 天（不裁剪写入历史老行，查询时仍按近 30 天过滤）
         now = time.time()
-        f = usage_file("29")
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps({"t": now - 40 * 86400, "s": now - 41 * 86400, "n": "old", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}) + "\n")
+        DB.keep_usage("29", [{"t": now - 40 * 86400, "s": now - 41 * 86400, "n": "old", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}], keep_s=None, t=now)
         self.put([], gen=now + 1)
         w = W.JobWatch(self.cfg, self.out, ["old"], self.ov)
         self.assertEqual(w.check()[("p1", "old")]["st"], "missing")
@@ -168,9 +167,8 @@ class JobWatchTest(_Base):
         """#614：等的过程中见过它排队，之后车道一度不在快照里（登记搬家那一轮）：用量记录里早于那份快照结束的同名任务（前一日另一台的失败）
         不是这一次的结果，不当场报失败；车道回来照样排队。真在那之后跑完的记录照算。见过它的时刻随 state() 带回。"""
         now = time.time()
-        f = usage_file("27")
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps({"t": now - 86400, "s": now - 90000, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "failed"}) + "\n")
+        hid = "27"
+        DB.keep_usage(hid, [{"t": now - 86400, "s": now - 90000, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "failed"}], t=now, keep_s=None)
         self.put([job("x", "a", "queued")], gen=now + 1)
         w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
         self.assertEqual(w.check()[("p1", "x")]["st"], "queued")
@@ -181,8 +179,7 @@ class JobWatchTest(_Base):
         self.assertEqual(w2.check()[("p1", "x")]["st"], "missing")          # 带回的状态照样认
         self.put([job("x", "a", "queued")], gen=now + 3)
         self.assertEqual(w2.check()[("p1", "x")]["st"], "queued")
-        with f.open("a") as fh:                                             # 之后真跑完了（车道又收起）：照算
-            fh.write(json.dumps({"t": now + 4, "s": now + 3.5, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "failed"}) + "\n")
+        DB.keep_usage(hid, [{"t": now + 4, "s": now + 3.5, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "failed"}], t=now, keep_s=None)   # 之后真跑完了（车道又收起）：照算
         self.put([], gen=now + 5)
         st = w2.check()[("p1", "x")]
         self.assertEqual((st["st"], st["final"]), ("failed", True))
@@ -196,9 +193,8 @@ class JobWatchTest(_Base):
         self.assertEqual(w.check()[("p1", "x")]["st"], "running")
         save_json(self.out / "snapshot.json", psnap([job("x", "a", "running")], [lane("a", "29", stale=True)], now + 10))   # 断连：旧数据
         self.assertEqual(w.check()[("p1", "x")]["st"], "running")
-        f = usage_file("29")
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps({"t": now + 5, "s": now, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}) + "\n")   # 断连期间跑完了
+        hid = "29"
+        DB.keep_usage(hid, [{"t": now + 5, "s": now, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}], t=now, keep_s=None)   # 断连期间跑完了
         self.put([], gen=now + 20)                                         # 恢复连接时车道已收起
         st = w.check()[("p1", "x")]
         self.assertEqual((st["st"], st["final"]), ("done", True))
@@ -210,9 +206,8 @@ class JobWatchTest(_Base):
         self.put([job("x", "a", "running")], gen=now + 100)
         w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
         self.assertEqual(w.check()[("p1", "x")]["st"], "running")
-        f = usage_file("29")
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps({"t": now + 95, "s": now, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}) + "\n")
+        hid = "29"
+        DB.keep_usage(hid, [{"t": now + 95, "s": now, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}], t=now, keep_s=None)
         self.put([], gen=now + 160)                                        # 下一轮车道已收起
         st = w.check()[("p1", "x")]
         self.assertEqual((st["st"], st["final"]), ("done", True))
@@ -658,7 +653,7 @@ class CollectLogsDirTest(unittest.TestCase):
         out.mkdir()
         now = time.time()
         save_json(out / "snapshot.json", psnap([], [], now + 1))
-        append_row(usage_file("29"), {"t": now - 60, "s": now - 3600, "n": "old", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}, 86400 * 30, now)
+        DB.keep_usage("29", [{"t": now - 60, "s": now - 3600, "n": "old", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}], keep_s=86400 * 30, t=now)
         w = W.JobWatch(cfg, out, ["old"], self.d / "none.json")
         st = w.check()[("p1", "old")]
         self.assertEqual(st["st"], "done")

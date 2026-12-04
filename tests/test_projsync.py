@@ -512,7 +512,8 @@ class AdoptTest(_Base):
         msg = PJ.adopt(str(self.cfg))
         self.assertIn(f"输出目录从 {old} 搬到 {PJ.out_dir('pz')}（2 项）", msg)
         self.assertEqual(((PJ.out_dir("pz") / "index.html").read_text(), old.exists()), ("页面", False))
-        self.assertEqual([r["host"] for r in load_rows(PJ.out_dir("pz") / ".labmon" / "history.jsonl")], ["here"])
+        from labmon import store as DB
+        self.assertEqual([r["host"] for r in DB.read_history("pz")], ["here"])
         self.assertEqual((PJ.files_dir("pz") / "notes" / "done.md").read_text(), "- [ ] A\n")
         self.assertEqual((PJ.meta("pz")["by"], PS.status(self.cfg)["state"]), ("看板升级时从 launchd 的 -c 迁来", "same"))
         told = load_rows(state_dir() / "tell.jsonl")

@@ -596,7 +596,8 @@ class FleetOpsTest(unittest.TestCase):
         self.assertNotIn("29", R.state()["res"])
         self.assertEqual(R.state()["renewing"], {})
         self.assertEqual(FO.boot()["29"]["src"], "续租")
-        self.assertIn("29 续租完成", [e["msg"] for e in load_rows(state_dir() / "events.jsonl") if e.get("kind") == "renew"][-1])
+        from labmon.records import records
+        self.assertIn("29 续租完成", [e["msg"] for e in records() if e.get("kind") == "renew"][0])
 
     def test_renew_mine_needs_ack(self):
         self.sync()

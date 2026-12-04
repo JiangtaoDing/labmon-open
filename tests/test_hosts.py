@@ -177,7 +177,8 @@ host = "g1"
         self.assertEqual(K.expire_sched(now + 7200), [f"暂停 demo-b，到 {K.fmt_time(u)}"])
         self.assertNotIn("demo-b = ", hf.read_text().split("[sched.weight]")[0])            # 那行删了，权重不动
         self.assertIn("撤销 a.b 的优先", K.set_sched_ovr("focus", "a.b", False))
-        ev = [json.loads(l) for l in (self.d / "state" / "overview" / "events.jsonl").read_text().splitlines()]
+        from labmon import records as RC
+        ev = list(reversed(RC.records()))
         ov = [(e["kind"], e.get("act"), e.get("okind"), e.get("target"), e.get("host")) for e in ev if e.get("okind")]
         self.assertEqual(ov, [("override", "add", "pause", "demo-b", None), ("override", "add", "focus", "a.b", None),
                               ("override", "expire", "pause", "demo-b", None), ("override", "rm", "focus", "a.b", None)])

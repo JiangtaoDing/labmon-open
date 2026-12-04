@@ -8,9 +8,7 @@ worker 推演时用它；用户级主机清单的 [sched]（config.sched）写�
         health.json     各主机连通状态、最近一次见到的容器启动时间、已发过的租期提醒
         series/<主机>.jsonl   每轮一行：内存工作集、各卡显存与利用率、CPU（保留 7 天）
         colors.json     项目配色（按出现先后取色，记住后不随顺序变）
-        events.jsonl    记录：看板与组内服务器的事件、平台操作、配置改动（保留一年，见 records.py）
-        hostlog/<主机>.jsonl   各主机 worker 的事件（去掉任务起止，保留 30 天）
-        usage/<主机>.jsonl     各主机跑完的任务（谁、哪几张卡、起止；保留 30 天）：时间线画已跑的占用（occupancy）
+        ../labmon.db    SQLite WAL 混合存储：events（保留一年）、hostlog（30 天）、usage（30 天，occupancy 用）与 history（见 store.py）
 
 时刻：worker 写的都是 epoch 秒（running[].t0、usage 行的 t0 / t1），看板只认它们。
 项目 id：只认 worker 状态里队列与任务的 project（worker add --project 写的，就是看板的项目 id），看板不按目录猜。
@@ -42,13 +40,14 @@ from . import lease as LS
 from . import pool as PO
 from . import rebalance as RB
 from . import renew as R
+from . import store as DB
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
 from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
-from .state import _lock as _state_lock, append_row, append_rows, file_sig, load_json, parse_rows, JSONL_INDEX_LOCK, jsonl_at, jsonl_index, jsonl_index_drop, read_rows_since, rows_with, save_json, snapshot, state_dir, usage_file, usage_hosts, usage_since, write_atomic
+from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
 from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, person_use, pool_backlog, shared_host_of
@@ -85,7 +84,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     else:
         stdin_data = None
         put = ""
-    n = 60 if usage_file(h["id"]).exists() else 3000
+    n = 60 if DB.has_usage(h["id"]) else 3000
     # 服务租约（#163）：先续约，$lok 为 0（这一刻租约是这台看板服务的）才写 put；读回的租约作为倒数第二段带回（collect 交给 lease.decide）
     lz = LS.remote_sh(h, h["lease"]) if h.get("lease") else "lease=; lok=0; "
     ix_cmd = "" if is_standalone(h) else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen()} ] && cat {ix}; "
@@ -570,71 +569,92 @@ def _hist_key(r: dict) -> tuple:
 
 
 def _hist_add(idx: tuple, rows: list) -> None:
-    """独立机历史转送的按文件索引（state.jsonl_index 的 "hist"）：idx = (groups, flat)。
-    groups {同类键: [(-t, 行首偏移)]} 每类只留最近 RATIO_N 条；flat {项目: [(-t, 行首偏移, 同类键)]} 是该项目各类留下的合在一起、从新到旧排好。"""
-    groups, flat = idx
+    """独立机历史转送的增量索引（store.usage_index 的 "hist"）：idx = (groups, flat, meta)。
+    groups {(来源主机, 同类键): [(-t, 行 id)]} 每台每类只留最近 RATIO_N 条；flat {(来源主机, 项目): [(-t, 行 id, 同类键)]} 是该台该项目各类留下的合在一起、从新到旧排好；
+    meta {"pruned": 上次按保留期淘汰的时刻}（_hist_prune）。"""
+    groups, flat, _ = idx
     touched = set()
-    for at, r in rows:
+    for rid, src, r in rows:
         if not any(r.get(k) is not None for k in HIST_ROW_KEYS):
             continue
-        key = _hist_key(r)
-        groups.setdefault(key, []).append((-(r.get("t") or 0), at))
+        key = (src, _hist_key(r))
+        groups.setdefault(key, []).append((-(r.get("t") or 0), rid))
         touched.add(key)
     for key in touched:
         groups[key].sort()
         del groups[key][RATIO_N:]
-    for p in {key[0] for key in touched}:
-        flat[p] = sorted((nt, at, key) for key, lst in groups.items() if key[0] == p for nt, at in lst)
+    _hist_flat(idx, {(key[0], key[1][0]) for key in touched})
 
 
-def _hist_stream(flat: list, hi: int):
-    """归并用：给一台的 flat 每条带上主机次序，惰性地出（只走到挑够为止）。"""
-    for nt, at, key in flat:
-        yield nt, hi, at, key
+def _hist_flat(idx: tuple, pairs: set) -> None:
+    """按 groups 重排这几个 (来源主机, 项目) 的 flat；一类都不剩的去掉。"""
+    groups, flat, _ = idx
+    for src, p in pairs:
+        lst = sorted((nt, rid, key[1]) for key, g in groups.items() if key[0] == src and key[1][0] == p for nt, rid in g)
+        if lst:
+            flat[(src, p)] = lst
+        else:
+            flat.pop((src, p), None)
+
+
+HIST_PRUNE_S = 3600     # 转送索引按保留期淘汰过期项的间隔：表里按保留期删最旧的行不让 usage_index 重建，不淘汰的话过期的类会一直留在内存里
+
+
+def _hist_prune(idx: tuple, cut: float, t: float) -> None:
+    """把结束时刻早于 cut（保留期外）的项从转送索引里去掉，一类都不剩的整类删掉；每 HIST_PRUNE_S 秒至多一次。"""
+    groups, _, meta = idx
+    if t - meta.get("pruned", 0.0) < HIST_PRUNE_S:
+        return
+    meta["pruned"] = t
+    pairs = set()
+    for key in list(groups):
+        lst = groups[key]
+        keep = [e for e in lst if -e[0] >= cut]
+        if len(keep) != len(lst):
+            pairs.add((key[0], key[1][0]))
+            if keep:
+                groups[key] = keep
+            else:
+                del groups[key]
+    _hist_flat(idx, pairs)
+
+
+def _hist_stream(flat: list, src: str):
+    """归并用：给一台的 flat 每条带上来源主机，惰性地出（只走到挑够为止）。"""
+    for nt, rid, key in flat:
+        yield nt, src, rid, key
 
 
 def _hist_pick(hid: str, target_pids: set, t: float) -> list[tuple[str, dict]]:
     """独立机 hid 要转送的历史行 [(来源主机, 用量行)]，从新到旧：别的主机上 target_pids 的、30 天内的，每类最近 RATIO_N 条，合计最多 HIST_SHARED_MAX 条。
-    各来源索引的 flat 按（结束时刻从新到旧、主机名、文件里的先后）归并着走，挑够就停，只取回被选中的那几行（worker.pure.jsonl_at）；
-    挑法与次序和逐行全扫一致（一行能进某类的最近 RATIO_N 条，必在它那台的该类最近 RATIO_N 条里）。读回时文件刚被整理过就重建索引再挑一次。"""
+    各来源的 flat 按（结束时刻从新到旧、主机名、行 id）归并着走，挑够就停，只取回被选中的那几行（store.usage_rows_by_id）；
+    挑法与逐行全扫一致（一行能进某类的最近 RATIO_N 条，必在它那台的该类最近 RATIO_N 条里）。取回时行已被删（替换、修剪）就重建索引再挑一次。"""
     cut = t - USAGE_KEEP_S
     for attempt in (0, 1):
-        srcs = [s for s in usage_hosts() if s != hid]
-        inos, streams = {}, []
-        for hi, src in enumerate(srcs):
-            got = jsonl_index(usage_file(src), "hist", lambda: ({}, {}), _hist_add)
-            if got is None:
-                continue
-            inos[hi], (_, flat) = got
-            for p in target_pids:
-                if flat.get(p):
-                    streams.append(_hist_stream(flat[p], hi))
-        counts: dict[tuple, int] = {}
-        chosen = []
-        for nt, hi, at, key in heapq.merge(*streams):
-            if -nt < cut:
-                break
-            if counts.get(key, 0) >= RATIO_N:
-                continue
-            counts[key] = counts.get(key, 0) + 1
-            chosen.append((nt, hi, at))
-            if len(chosen) >= HIST_SHARED_MAX:
-                break
-        need: dict[int, list[int]] = {}
-        for _, hi, at in chosen:
-            need.setdefault(hi, []).append(at)
-        rows, bad = {}, False
-        for hi, ats in need.items():
-            got = jsonl_at(usage_file(srcs[hi]), ats, expect_ino=inos[hi])
-            if got is None or any(at not in got or -(got[at].get("t") or 0) != nt0 for at, nt0 in
-                                  ((a, n) for n, h2, a in chosen if h2 == hi)):
-                jsonl_index_drop(usage_file(srcs[hi]), "hist")
-                bad = True
-                continue
-            rows.update({(hi, at): r for at, r in got.items()})
-        if bad and not attempt:
-            continue
-        return [(srcs[hi], rows[(hi, at)]) for _, hi, at in chosen if (hi, at) in rows]
+        with DB.USAGE_INDEX_LOCK:
+            idx = DB.usage_index("hist", lambda: ({}, {}, {}), _hist_add)
+            if idx is None:
+                return []
+            _hist_prune(idx, cut, t)
+            flat = idx[1]
+            streams = [_hist_stream(flat[(src, p)], src) for src, p in sorted(flat) if src != hid and p in target_pids and flat[(src, p)]]
+            counts: dict[tuple, int] = {}
+            chosen = []
+            for nt, src, rid, key in heapq.merge(*streams):
+                if -nt < cut:
+                    break
+                if counts.get(key, 0) >= RATIO_N:
+                    continue
+                counts[key] = counts.get(key, 0) + 1
+                chosen.append((nt, src, rid))
+                if len(chosen) >= HIST_SHARED_MAX:
+                    break
+        got = DB.usage_rows_by_id(rid for _, _, rid in chosen)
+        if all(rid in got and -(got[rid][1].get("t") or 0) == nt for nt, _, rid in chosen):
+            return [got[rid] for _, _, rid in chosen]
+        DB.usage_index_drop("hist")
+        if attempt:
+            return [got[rid] for _, _, rid in chosen if rid in got]
     return []
 
 
@@ -642,7 +662,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     """为独立主机裁剪并拼装跨机同类历史载荷 hist_shared.json（唯一实现，#114）：
     只筛选该机已登记队列所属项目（尚无登记时取当前活跃项目）；若该机归属普通用户，强制按其名下项目过滤，绝不泄露他人项目历史。
     按 (project, tag, base_name, gpu) 每类留最近 RATIO_N 条、整份封顶 HIST_SHARED_MAX 条；仅含估时与峰值所需字段。
-    挑哪几行走按文件的索引（_hist_pick、state.jsonl_index 的 "hist"，#609）：用量文件没变不重读，只追加了只读新行，项目过滤每次按本机 target_pids 现做。
+    挑哪几行走增量索引（_hist_pick、store.usage_index 的 "hist"，#609）：用量表只插入时只读新行，项目过滤每次按本机 target_pids 现做。
     同步透传仅属 target_pids 的历史峰值水印 resets（#300），确保离线独立主机上线后同样尊重最新水印。"""
     if not is_standalone(h):
         return None
@@ -660,8 +680,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     if not target_pids:
         return {"t": round(t), "rows": []} if had_hist else None
     resets = [r for r in load_board_hist_resets(now=t) if r.get("project") in target_pids]
-    with JSONL_INDEX_LOCK:
-        picked = _hist_pick(hid, target_pids, t)
+    picked = _hist_pick(hid, target_pids, t)
     rows = []
     for src_hid, r in picked:
         row = {
@@ -1277,7 +1296,8 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         for j in st.get("running", []) + st.get("waiting", []):
             if j.get("project") and j.get("name") and j["project"] not in ids:
                 ids.append(j["project"])
-    recent = [(r.get("p"), r.get("wait")) for h in hosts for r in usage_since(h["id"], t - WAIT_WINDOW_S) if r["s"] >= t - WAIT_WINDOW_S]
+    host_ids = [h["id"] for h in hosts]
+    recent = [(r.get("p"), r.get("wait")) for _, r in DB.query_usage(hosts=host_ids, since_s=t - WAIT_WINDOW_S, require_wait=True)]
     recent += [(r.get("project"), r.get("wait")) for st in allst for r in st.get("running") or [] if (r.get("t0") or 0) >= t - WAIT_WINDOW_S]
     sw_given = sw is not None
     sw = sched(t) if sw is None else sw
@@ -1347,7 +1367,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
            fleet_ids: set[str] | frozenset[str] | None = None,
            per_user: dict[str, list[str]] | None = None,
            host_active: dict[str, list[str]] | None = None) -> list[str]:
-    """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 events.jsonl。
+    """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 SQLite events 表。
     返回要弹系统通知的消息。per_host 给了的，掉线、恢复的消息另按主机记进去（{主机: [消息]}：另推给主机清单里这台 users 列着的人，#167）。判定在 health.py（link_step、container_step、lease_due），与组内服务器、项目页共用。
 
     连不上持续 health.DOWN_S 秒才算掉线，再按租期与平台能否打开判断原因；本机不在内网（e["lan_off"]）时不计连不上，租期照常提醒。
@@ -1498,7 +1518,7 @@ def relaunch(snap: dict, start=None) -> list[str]:
       且默认走 deploy="if_missing"：共享盘已有 worker 代码时绝不覆盖代码或 --replace 运行中 worker。
     - worker 进程在、只是这一轮慢（relaunch_state 的 slow，#599）：不拉起（--replace 也要等它这一轮跑完），每次慢只记一条 worker_slow 事件，
       去重记在 relaunch.json 这台记录的 slow（那次慢的状态时刻），不动拉起冷却。
-    拉起记在本机 events.jsonl（输出放 detail），最近一次结果 {t, rc, err} 写入 relaunch.json 供 manage.why 展示；
+    拉起记在本机 SQLite events 表（输出放 detail），最近一次结果 {t, rc, err} 写入 relaunch.json 供 manage.why 展示；
     返回的消息带上输出，调用方记进服务日志。start(主机) 返回 (退出码, 输出)。"""
     sd = state_dir()
     sd.mkdir(parents=True, exist_ok=True)
@@ -1545,87 +1565,58 @@ LOG_SKIP = {"start", "grant", "done", "end", "failed"}   # 这几类项目快照
 _KEEP_LOCK = threading.Lock()                            # Agent sync 线程与 overview 采集线程并发写 hostlog/usage 时的互斥锁
 
 
-_LOG_SEEN: dict[str, tuple] = {}     # _keep_log 上一批（#610）：路径 → (写完后的 file_sig, 上一批各条的规范串)；签名对不上（别处改写过）就不用
-
-
-def _log_key(e: dict) -> str:
-    """一条事件去重用的规范串（键排序），与落盘时的键顺序无关。"""
-    return json.dumps(e, ensure_ascii=False, sort_keys=True)
-
-
 def _keep_log(sd: Path, hid: str, events: list[dict], t: float) -> None:
-    """把 worker 事件续写进本机 hostlog/<主机>.jsonl，存 30 天：
-    worker 重启只留 2000 行、换容器会丢，项目页时间线要靠这里解释空档（drain、等待原因、队列结束等）。
-    只追加：worker 每轮带回最后 100 条，绝大多数上一轮见过（文件签名没变时直接认），其余按时刻在文件的 t 索引里取同一时刻的几行比
-    （state.rows_with，行不必按时刻有序：Agent 重放的旧事件照样认得出）。30 天修剪与用量文件同一口径：首行早于保留期一天以上时整理一次
-    （state.append_rows，#610）；写到一半的坏行整理时丢掉。"""
+    """把 worker 事件去重写入内置 SQLite hostlog 表，存 30 天：
+    worker 重启只留 2000 行、换容器会丢，项目页时间线要靠这里解释空档（drain、等待原因、队列结束等）。"""
     if not events:
         return
     with _KEEP_LOCK:
-        f = sd / "hostlog" / f"{hid}.jsonl"
-        cand: dict[str, dict] = {}
-        for e in events:
-            if e.get("kind") not in LOG_SKIP and (e.get("t") or 0) >= t - LOG_KEEP_S:
-                cand.setdefault(_log_key(e), e)
-        if not cand:
-            return
-        sig = file_sig(f)
-        hit = _LOG_SEEN.get(str(f))
-        seen = set(hit[1]) if hit is not None and sig is not None and hit[0] == sig else set()
-        look = {cand[k]["t"] for k in cand if k not in seen}
-        if look and sig is not None:
-            seen |= {_log_key(r) for r in rows_with(f, "t", look)}
-        new = [cand[k] for k in cand if k not in seen]
-        if new:
-            append_rows(f, new, LOG_KEEP_S, t)
-        _LOG_SEEN[str(f)] = (file_sig(f), set(cand))
+        DB.keep_hostlog(hid, events, t=t, keep_s=LOG_KEEP_S, skip_kinds=LOG_SKIP)
 
 
 USAGE_KEEP_S = 30 * 86400
-_USAGE_SEEN: dict[str, tuple] = {}     # _keep_usage 上一批（#609）：路径 → (写完后的 file_sig, 这一批里已在文件里的键)；签名对不上（别处改写过）就不用
-
-
-def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> None:
-    """worker 的用量记录（任务结束时一行）续写进本机 usage/<主机>.jsonl，存 30 天，只留时间线与调度卡要的几项：
-    SSH 每次取最后 60 行，Agent 同步返回 200 前即直落本文件；去重覆盖完整已落盘 30 天文件，绝不丢失也不重复追加：
-    上一批已在文件里的（文件签名没变时）直接认，其余按开始时刻在文件的 s 索引里取同一时刻的几行比（state.rows_with，#609），不整份读。
-    按 开始|任务|目录|清单 去重（同目录的两条清单可以有同名任务）。起止 s、t 是 epoch 秒（worker 行的 t0、t1）。
-    带 proxy 的（算力池共享清单代收补的结果记录，#581）不存。
+def _keep_usage(
+    sd: Path,
+    hid: str,
+    rows: list[dict],
+    t: float,
+    idx: dict,
+    *,
+    replace_keys: set[tuple[int, str, str, str]] | None = None,
+) -> None:
+    """worker 的用量记录（任务结束时一行）去重写入内置 SQLite usage 表，存 30 天，只留时间线与调度卡要的几项：
+    SSH 每次取最后 60 行，Agent 同步返回 200 前即直落库；唯一键 (host, s, n, root, queue) 防丢防重。
+    起止 s、t 是 epoch 秒（worker 行的 t0、t1）。带 proxy 的（算力池共享清单代收补的结果记录，#581）不存。
     idx：这台此刻各卡 uuid → 序号；用的卡除了 uuid（g）也存下序号（gi），换容器后 uuid 全变了还能按序号画。"""
-    if not rows:
+    if not rows and not replace_keys:
         return
+    cutoff = t - USAGE_KEEP_S
+    formatted: list[dict] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        s0, e = r.get("t0"), r.get("t1")
+        if s0 is None or e is None or e < cutoff:
+            continue
+        if r.get("proxy"):                    # 共享清单代收补的结果记录（#581）：只给依赖认跑完，不是一次真实运行，时间线、估时与份额都不用
+            continue
+        st = "stop" if r.get("requeued") or r.get("void") else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
+        g = r.get("gpus") or []
+        row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
+               "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
+               "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
+        # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）
+        for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "v_back", "v_tail"):
+            if r.get(k) is not None:
+                row[k] = r[k]
+        row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
+        formatted.append(row)
     with _KEEP_LOCK:
-        f = usage_file(hid)
-        sig = file_sig(f)
-        hit = _USAGE_SEEN.get(str(f))
-        seen = set(hit[1]) if hit is not None and sig is not None and hit[0] == sig else set()
-        keys = {(r.get("t0"), r.get("name"), r.get("root"), r.get("queue")) for r in rows if r.get("t0") is not None and r.get("t1") is not None}
-        look = {k[0] for k in keys if k not in seen and isinstance(k[0], (int, float))}
-        if look and sig is not None:            # 上一批没见过的才去文件里按开始时刻 s 取那几行比
-            seen |= {(x["s"], x["n"], x.get("root"), x.get("queue")) for x in rows_with(f, "s", look)}
-        for r in rows:
-            s0, e = r.get("t0"), r.get("t1")
-            if s0 is None or e is None or (s0, r.get("name"), r.get("root"), r.get("queue")) in seen or e < t - USAGE_KEEP_S:
-                continue
-            if r.get("proxy"):                    # 共享清单代收补的结果记录（#581）：只给依赖认跑完，不是一次真实运行，时间线、估时与份额都不用
-                continue
-            st = "stop" if r.get("requeued") or r.get("void") else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
-            g = r.get("gpus") or []
-            row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
-                   "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
-                   "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
-            # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）
-            for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "v_back", "v_tail"):
-                if r.get(k) is not None:
-                    row[k] = r[k]
-            row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
-            append_row(f, row, USAGE_KEEP_S, t)
-            seen.add((s0, r.get("name"), r.get("root"), r.get("queue")))
-        _USAGE_SEEN[str(f)] = (file_sig(f), keys & seen)     # 只记这一批里已在文件里的，大小随一批走，不随文件累积
+        DB.keep_usage(hid, formatted, t=t, keep_s=USAGE_KEEP_S, replace_keys=replace_keys)
 
 
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:
-    """各主机各卡（及非占位纯 CPU 任务）被谁占着（时间线用）：已跑的取本机存的用量记录（_keep_usage），
+    """各主机各卡（及非占位纯 CPU 任务）被谁占着（时间线用）：已跑的经 SQLite usage 的 (host, t) 索引逐台取窗口内的行（_keep_usage 存的），
     在跑的优先取实时 status.running（预计结束优先复用 status.plan 对应条目，无估时兜底至当前或起跑+60s，#305），
     排队的取 worker 推演（status.plan）；status.running 为空时兼容仅含 status.plan 的旧夹具。
     占位任务（is_hold）不画；skip：不给这个项目的（cpu 缺省随 skip is None；项目页经 serve.proj_events 传 cpu=True 以对称显示其他项目的纯 CPU 任务，#244）。
@@ -1638,9 +1629,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
         st = h.get("status") or {}
         idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or []}
         rows = []
-        for r in usage_since(h["id"], since):
-            if r.get("p") == skip:
-                continue
+        # 逐台按 (host, t) 索引取窗口内的行、用完即弃：40 台一次全取时 2.8 万个字典同时活着，分代 GC 反复扫它们，比解析本身还慢（#625 实测）
+        for _, r in DB.query_usage(host=h["id"], since_t=since, exclude_project=skip):
             raw_g = r.get("g") or []
             gi = r.get("gi") or []
             if raw_g or gi:

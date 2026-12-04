@@ -32,11 +32,12 @@ from . import lan as L
 from . import lease as LS
 from . import pool as PO
 from . import projects as PJ
+from . import store as DB
 from . import users as U
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import link_step
-from .state import _lock as _state_lock, append_rows, file_sig, iter_cached_rows, load_json, read_rows_since, save_json, snapshot, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
 from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
@@ -576,8 +577,8 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
     sd = out_dir / ".labmon"
     sd.mkdir(parents=True, exist_ok=True)
     state = load_json(sd / "state.json", {})
-    hist_path = sd / "history.jsonl"
-    hist = read_rows_since(hist_path, t - cfg["history_hours"] * 3600, ts_key="t")
+    hist_legacy = sd / "history.jsonl"
+    hist = DB.read_history(cfg["id"], since=t - cfg["history_hours"] * 3600, legacy_path=hist_legacy)
 
     snap: dict = {"schema": SCHEMA, "id": cfg["id"], "title": cfg["title"], "generated": t, "refresh": cfg["refresh"], "interval": cfg["interval"], "hosts": [], "lanes": [], "jobs": [],
                   "groups": [], "alerts": [], "markers": cfg["markers"]}
@@ -585,7 +586,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
     glob_snap = snapshot() if glob_snap is None else glob_snap   # 工作台的全局快照（上一轮的）：借来的主机现在怎样（borrow.check 算好的）、同机别的项目在 worker 上跑什么
     new_rows: list[dict] = []
     raw_by_host = _hosts(cfg, probes, lan is not None and not lan["ok"], glob_snap, snap, state, hist, sd, t, new_rows)
-    _history(cfg, snap, state, hist, hist_path, t, new_rows)
+    _history(cfg, snap, state, hist, hist_legacy, t, new_rows)
     snap["gpu_mine"] = gpu_mine(cfg["id"], [h["id"] for h in snap["hosts"]], glob_snap, t)
     snap["rebalance"] = (glob_snap.get("rebalance") or {}).get(cfg["id"])    # 挪法建议（rebalance.suggest 在工作台那一轮算好的）：_lane 的 borrow_cut 与 _rebalance 用
     # 算力池里这个项目待放的清单为什么还没放、从何时起等（全局快照 pool.lists）：池车道的等待原因与 pool_wait 告警用
@@ -952,9 +953,7 @@ def _downsample_history(rows: list[dict], t: float, *, window_s: int = HISTORY_W
     return out, step
 
 
-HISTORY_PRUNE_SLACK_S = 3600
 HISTORY_MIN_GAP_S = 30
-HISTORY_COMPACT_BYTES = 2 * 1024 * 1024   # history.jsonl 超过 2 MiB 时检查是否超密并自动保真压实（正常文件零开销，#542）
 
 
 def _hist_gpu_active(rec: dict, thresh: float) -> bool:
@@ -963,7 +962,7 @@ def _hist_gpu_active(rec: dict, thresh: float) -> bool:
 
 
 def _should_persist_hist(hist: list[dict], rec: dict, interval: float, *, gpu_idle_util: float | None = None) -> bool:
-    """判断本轮单机采样是否应追加落盘到 history.jsonl（写入防抖，#542）：
+    """判断本轮单机采样是否应追加落盘到 SQLite history 表（写入防抖，#542/#511）：
     - hist 中无该主机记录、ok 状态翻转、或 GPU 活跃状态跨过 gpu_idle_util 阈值时立即落盘（避免吞掉中断空转判定的活跃脉冲）；
     - 否则距该主机最后一条历史记录至少间隔 min(HISTORY_MIN_GAP_S, max(5, interval // 2)) 秒才落盘；
     - 跳过落盘时本轮内存 hist 仍照常保留 rec，不影响 _long_term、当前快照与下轮 cpu_ns 差分。"""
@@ -983,7 +982,7 @@ def _should_persist_hist(hist: list[dict], rec: dict, interval: float, *, gpu_id
 
 
 def _compact_history_rows(rows: list[dict], t: float, *, keep_s: float, step: int, gpu_idle_util: float | None = None) -> list[dict]:
-    """按主机最小步长 step 保真压实 history.jsonl 原始行（#542）：
+    """按主机最小步长 step 保真压实历史采样行（#542/#511）：
     - 仅保留 t >= t - keep_s 的有效行；
     - 每台主机按 step 分桶保留同桶最新 1 条原始完整行（完整保留 cpu_ns/cpu_quota/ram/disk/busy/util/mem 等字段）；
     - 若同桶内含越过 gpu_idle_util 阈值的活跃点，亦保留该桶最新 1 条活跃点，避免压没中断空转判定的活跃样本；
@@ -1024,16 +1023,9 @@ def _compact_history_rows(rows: list[dict], t: float, *, keep_s: float, step: in
     return out
 
 
-def _maybe_compact_history(cfg: dict, hist: list[dict], hist_path: Path, t: float, rows_to_append: list[dict]) -> bool:
-    """检测到存量 history.jsonl 超大且超密时，在路径锁内自动保真压实并原子写回（#542）。
-    正常体积文件（<= HISTORY_COMPACT_BYTES）立即返回 False 零开销；返回 True 表示已含本轮新行写盘完成。"""
-    try:
-        fsize = hist_path.stat().st_size
-    except OSError:
-        return False
-    if fsize <= HISTORY_COMPACT_BYTES:
-        return False
-
+def _maybe_compact_history(cfg: dict, hist: list[dict], project_key: str, t: float, rows_to_append: list[dict]) -> bool:
+    """检测到项目历史（如旧超密 history.jsonl 迁移后）单机超密时，自动保真压实并单事务写回 SQLite（#542/#511）。
+    正常密度立即返回 False 零开销；返回 True 表示已含本轮新行写库完成。"""
     keep_s = float(cfg["history_hours"]) * 3600.0
     step = max(HISTORY_MIN_GAP_S, min(int(cfg["interval"]), 60))
     per_host_limit = max(1200, int(keep_s // step) + 200)
@@ -1042,51 +1034,39 @@ def _maybe_compact_history(cfg: dict, hist: list[dict], hist_path: Path, t: floa
         if isinstance(x, dict):
             h = x.get("host")
             counts[h] = counts.get(h, 0) + 1
-    over_dense = any(c > per_host_limit for c in counts.values())
-    # 若窗口内有效行远小于文件体量（说明文件头部堆积了大量过期旧行），同样触发一次原子压实清理
-    stale_bloat = len(hist) * 512 < fsize
-    if not over_dense and not stale_bloat:
+    if not any(c > per_host_limit for c in counts.values()):
         return False
 
     gpu_idle_util = (cfg.get("alerts") or {}).get("gpu_idle_util")
-    with _state_lock(hist_path):
-        try:
-            fsize = hist_path.stat().st_size
-            if fsize <= HISTORY_COMPACT_BYTES:
-                return False
-        except OSError:
-            return False
-        disk_rows = read_rows_since(hist_path, t - keep_s, ts_key="t")
-        extra = list(rows_to_append)
-        cur_seen = {(r.get("host"), r.get("t")) for r in extra if isinstance(r, dict)}
-        for r in hist:
-            if isinstance(r, dict) and r.get("t") == t and (r.get("host"), r.get("t")) not in cur_seen:
-                extra.append(r)
-                cur_seen.add((r.get("host"), r.get("t")))
-        seen_tail = {(r.get("host"), r.get("t")) for r in disk_rows if isinstance(r, dict)}
-        merged = list(disk_rows)
-        for r in extra:
-            if isinstance(r, dict) and (r.get("host"), r.get("t")) not in seen_tail:
-                merged.append(r)
-                seen_tail.add((r.get("host"), r.get("t")))
-        slim = _compact_history_rows(merged, t, keep_s=keep_s, step=step, gpu_idle_util=gpu_idle_util)
-        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in slim)
-        payload_bytes = len(payload.encode("utf-8"))
-        if not over_dense and payload_bytes >= fsize * 0.85:
-            return False
-        if len(slim) >= len(merged) * 0.9 and payload_bytes >= fsize * 0.9:
-            return False
-        write_atomic(hist_path, payload)
-        hist[:] = slim
-        return True
+    disk_rows = DB.read_history(project_key, since=t - keep_s)
+    extra = list(rows_to_append)
+    cur_seen = {(r.get("host"), r.get("t")) for r in extra if isinstance(r, dict)}
+    for r in hist:
+        if isinstance(r, dict) and r.get("t") == t and (r.get("host"), r.get("t")) not in cur_seen:
+            extra.append(r)
+            cur_seen.add((r.get("host"), r.get("t")))
+    seen_tail = {(r.get("host"), r.get("t")) for r in disk_rows if isinstance(r, dict)}
+    merged = list(disk_rows)
+    for r in extra:
+        if isinstance(r, dict) and (r.get("host"), r.get("t")) not in seen_tail:
+            merged.append(r)
+            seen_tail.add((r.get("host"), r.get("t")))
+    slim = _compact_history_rows(merged, t, keep_s=keep_s, step=step, gpu_idle_util=gpu_idle_util)
+    if len(slim) >= len(merged) * 0.9:
+        return False
+    DB.replace_history(project_key, slim)
+    hist[:] = slim
+    return True
 
 
-def _history(cfg: dict, snap: dict, state: dict, hist: list, hist_path: Path, t: float, new_rows: list[dict] | None = None) -> None:
-    """采样历史：存量超密 history.jsonl 自动保真压实，否则尾部追加本轮新采样（超 history_hours + 1h 时触发一次原子裁剪），
+def _history(cfg: dict, snap: dict, state: dict, hist: list, hist_path: Path | None, t: float, new_rows: list[dict] | None = None) -> None:
+    """采样历史：写入内置 SQLite history 表（超密历史自动保真压实，否则增量追加并按 history_hours 索引裁剪，零全文件重写），
     长期的区间与每小时利用率（_long_term），快照里带近 24 小时的（超限时保真降采样）。"""
+    project_key = str(cfg.get("id") or "") or (f"__path__:{hist_path.parent}" if hist_path is not None else "__anon__")
     rows_to_append = hist if new_rows is None else new_rows
-    if not _maybe_compact_history(cfg, hist, hist_path, t, rows_to_append):
-        append_rows(hist_path, rows_to_append, keep=cfg["history_hours"] * 3600, t=t, slack=HISTORY_PRUNE_SLACK_S)
+    if not _maybe_compact_history(cfg, hist, project_key, t, rows_to_append):
+        if rows_to_append:
+            DB.append_history(project_key, rows_to_append, keep_s=cfg["history_hours"] * 3600, t=t, legacy_path=hist_path)
     _long_term(state, snap, hist, cfg, t)
     snap["history"], hist_step = _downsample_history(hist, t)
     if hist_step is not None:
@@ -1948,7 +1928,7 @@ def gpu_mine(pid: str, hids: list, glob_snap: dict, t: float) -> dict | None:
                                                            (j.get("use") or {}).get("util_mean"))
            for e in glob_snap.get("hosts", []) if e["id"] in hids for j in (e.get("status") or {}).get("running") or [] if j.get("project") == pid}
     one.update({(h, r.get("root"), r.get("queue"), r.get("n"), round(r.get("s") or 0)): (len(r.get("g") or []), r.get("s"), r.get("t"), r.get("u"))
-                for h in hids for r in iter_cached_rows(usage_file(h)) if isinstance(r, dict) and r.get("p") == pid})
+                for h, r in DB.query_usage(hosts=hids, project=pid, since_t=t0)})
     for k, s0, s1, u in one.values():
         d = min(s1 or 0, t) - max(s0 or 0, t0)
         if k and u is not None and d > 0:
@@ -1958,18 +1938,25 @@ def gpu_mine(pid: str, hids: list, glob_snap: dict, t: float) -> dict | None:
 
 def _attempts(snap: dict, pid: str, t: float) -> list[dict]:
     """失败的尝试（任务后来重跑成功也留着）：时间线画成细红条，解释那段时间车道上发生了什么。
-    取工作台存的用量记录（state.usage_file：worker 跑完的任务一行，存 30 天），按主机、目录、清单对到本项目的车道。
+    经 SQLite usage 复合索引查询本项目用量记录（存 30 天），按主机、目录、清单对到本项目的车道。
     交回算力池的车道（#99）：车道主机是 pool，跑过的行记在实际跑的那几台下，各台都看；失败的尝试带上那台（host），
     跑完、失败的任务没有 host 的按最后一次的行补上那台，项目页把它们画在那台下面（#89：已经跑过的按实际跑的主机画）。"""
-    out, rows, last = [], {}, {}
-    for ln in snap["lanes"]:
-        if not ln.get("root"):
-            continue
-        hids = usage_hosts() if ln.get("pool") else [ln["host"]]
-        for h in hids:
-            if h not in rows:
-                rows[h] = [r for r in iter_cached_rows(usage_file(h)) if isinstance(r, dict) and r.get("p") == pid]
-        mine = [(h, r) for h in hids for r in rows[h] if (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
+    root_lanes = [ln for ln in snap["lanes"] if ln.get("root")]
+    if not root_lanes:
+        return []
+    has_pool = any(ln.get("pool") for ln in root_lanes)
+    q_hosts = None if has_pool else list(dict.fromkeys(ln["host"] for ln in root_lanes if ln.get("host")))
+    all_rows = DB.query_usage(hosts=q_hosts, project=pid, st_in=("done", "failed") if has_pool else ("failed",))   # 只用失败的（池车道另要跑完的认最后一台）：不解析别的行
+    rows_by_host: dict[str, list[dict]] = {}
+    for h, r in all_rows:
+        rows_by_host.setdefault(h, []).append(r)
+    out, last = [], {}
+    for ln in root_lanes:
+        if ln.get("pool"):
+            mine = [(h, r) for h, r in all_rows if (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
+        else:
+            lh = ln["host"]
+            mine = [(lh, r) for r in rows_by_host.get(lh) or () if (r.get("root"), r.get("queue")) == (ln["root"], ln["queue"])]
         out += [{"name": r["n"], "lane": ln["id"], "t0": r["s"], "t1": r["t"], **({"host": h} if ln.get("pool") else {})}
                 for h, r in mine if r.get("st") == "failed" and r["t"] >= t - KEEP_LONG_S]
         if ln.get("pool"):

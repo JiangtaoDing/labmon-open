@@ -1,34 +1,27 @@
-"""记录：看板与组内服务器的事件、平台操作、配置改动，写在状态目录的 events.jsonl（保留一年），
-加上各主机 worker 的事件（overview._keep_log 存的 hostlog/<主机>.jsonl）。写入 log_events，按条件读 records；页面经 /records.json 取。
+"""记录：看板与组内服务器的事件、平台操作、配置改动，以及各主机 worker 的事件（hostlog），
+统一存在内置 SQLite WAL（labmon/store.py 的 events 表保留一年、hostlog 表保留 30 天；旧 JSONL 首次访问自动一次性无损导入）。
+写入经 log_events，按条件读经 records；页面经 /records.json 取。
 页面上的改动另经 tell 记一行给实验会话（tell.jsonl，保留 7 天），told 每轮并进全局快照的 wake（#121）。
 """
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
-import heapq
+from collections import Counter
 import math
-from pathlib import Path
 import re
 import threading
 import time
 import uuid
 
+from . import store as DB
 from .state import (
-    _ROWS_CACHE_LOCK,
     append_row,
     cached_rows as _cached_rows,
-    cached_rows_state as _cached_rows_state,
-    file_sig,
     state_dir,
 )
 
-_EVENTS_CACHE_MAX = 16
-# path -> (sig, base_len, base_latest_triage, all_latest_triage)：仅增量维护轻量 report_id -> triage 映射，不复制整份 events.jsonl（#530）
-_EVENTS_TRIAGE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], int, dict[str, dict], dict[str, dict]]] = OrderedDict()
-
 
 def _copy_event(e: dict) -> dict:
-    """浅拷贝事件字典（同时拷贝嵌套的 triage 字典与 hosts 列表），防止调用方原地修改污染缓存。"""
+    """浅拷贝事件字典（同时拷贝嵌套的 triage 字典与 hosts 列表），防止调用方原地修改。"""
     out = dict(e)
     if isinstance(out.get("triage"), dict):
         out["triage"] = dict(out["triage"])
@@ -36,63 +29,6 @@ def _copy_event(e: dict) -> dict:
         out["hosts"] = list(out["hosts"])
     return out
 
-
-def _cached_events_with_triage() -> tuple[tuple[dict, ...], dict[str, dict]]:
-    """按 events.jsonl 的 file_sig 增量缓存轻量 latest_triage 映射，直接共享 _ROWS_CACHE 原始行不复制整表（#509/#530）。"""
-    path = state_dir() / "events.jsonl"
-    key = str(path)
-    sig, base_rows, all_rows, stable = _cached_rows_state(path)
-    if sig is None:
-        with _ROWS_CACHE_LOCK:
-            _EVENTS_TRIAGE_CACHE.pop(key, None)
-        return (), {}
-    if stable:
-        with _ROWS_CACHE_LOCK:
-            hit = _EVENTS_TRIAGE_CACHE.get(key)
-            if hit is not None and hit[0] == sig:
-                _EVENTS_TRIAGE_CACHE.move_to_end(key)
-                return all_rows, hit[3]
-    else:
-        with _ROWS_CACHE_LOCK:
-            hit = _EVENTS_TRIAGE_CACHE.get(key)
-
-    tail_rows = all_rows[len(base_rows):]
-    can_inc = (
-        hit is not None
-        and hit[0][0] == sig[0]
-        and sig[2] > hit[0][2]
-        and sig[1] >= hit[0][1]
-        and len(base_rows) >= hit[1]
-    )
-    if can_inc:
-        delta_base = base_rows[hit[1]:]
-        if any(e.get("kind") == "report_triage" for e in delta_base):
-            delta_tri = _collect_triage(delta_base)
-            base_latest = {**hit[2], **delta_tri} if delta_tri else hit[2]
-        else:
-            base_latest = hit[2]
-    else:
-        base_latest = _collect_triage(base_rows)
-
-    if tail_rows and any(e.get("kind") == "report_triage" for e in tail_rows):
-        tail_tri = _collect_triage(tail_rows)
-        all_latest = {**base_latest, **tail_tri} if tail_tri else base_latest
-    else:
-        all_latest = base_latest
-
-    if stable and file_sig(path) == sig:
-        with _ROWS_CACHE_LOCK:
-            _EVENTS_TRIAGE_CACHE[key] = (sig, len(base_rows), base_latest, all_latest)
-            _EVENTS_TRIAGE_CACHE.move_to_end(key)
-            while len(_EVENTS_TRIAGE_CACHE) > _EVENTS_CACHE_MAX:
-                _EVENTS_TRIAGE_CACHE.popitem(last=False)
-    return all_rows, all_latest
-
-
-def _cached_events() -> tuple[dict, ...]:
-    """返回挂载最新 triage 回执的事件元组（按需生成，不在 _EVENTS_TRIAGE_CACHE 中保留整表副本，#530）。"""
-    rows, latest = _cached_events_with_triage()
-    return _apply_triage(rows, latest)
 
 EVENT_KEEP_S = 365 * 86400
 # 记录里每种事件的中文名、色调与分类（页面上的标签与筛选都按这张表）
@@ -140,15 +76,17 @@ RAW_DETAIL_KINDS = frozenset({"relaunch"})
 
 
 def log_events(evs: list[dict], t: float | None = None) -> None:
-    """记一条或几条记录（自用主机、组内服务器、平台操作、配置改动都记在这一个文件里，保留一年）。
+    """记一条或几条记录（自用主机、组内服务器、平台操作、配置改动都记入 SQLite events 表，保留一年）。
     每条 {"kind", "msg"}，可带 "host"（主机或服务器 id）、"hosts"（一次动了几台）、"who"（与哪个人有关）、"detail"（细节，页面上写在正文下面）；
     kind 见 EVENT_KINDS。msg 是给人看的一句话，细节（改了哪几行等）放 detail。"""
+    if not evs:
+        return
     t = time.time() if t is None else t
-    for ev in evs:
-        append_row(state_dir() / "events.jsonl", {"t": round(t), **{k: v for k, v in ev.items() if v not in (None, [], "")}}, EVENT_KEEP_S, t)
+    rows = [{"t": round(t), **{k: v for k, v in ev.items() if v not in (None, [], "")}} for ev in evs]
+    DB.append_events(rows, keep_s=EVENT_KEEP_S, t=t)
 
 
-REPORT_DAY = 30       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events.jsonl
+REPORT_DAY = 30       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events 表
 REPORT_KINDS = ("bug", "friction", "idea")
 REPORT_TRIAGE_STATUSES = ("accepted", "duplicate", "out_of_scope", "wontfix", "need_info")
 REPORT_TRIAGE_LABELS = {
@@ -194,8 +132,7 @@ def triage_report(report_id: str, status: str, *, by: str, note: str | None = No
     if status not in REPORT_TRIAGE_STATUSES:
         raise ValueError(f"处置状态只能是 {'、'.join(REPORT_TRIAGE_STATUSES)}")
     with _REPORT_LOCK:
-        events = _cached_rows(state_dir() / "events.jsonl")
-        orig = next((e for e in reversed(events) if e.get("kind") == "report" and e.get("report_id") == report_id), None)
+        orig = DB.find_report(report_id)
         if orig is None:
             raise LookupError(f"找不到问题报告 {report_id}")
         t = time.time()
@@ -216,7 +153,7 @@ def triage_report(report_id: str, status: str, *, by: str, note: str | None = No
 
 
 def _collect_triage(events) -> dict[str, dict]:
-    """提取 events 中每条 report_id 最新的 report_triage 回执映射。"""
+    """提取 events 中每条 report_id 最新的 report_triage 回执映射（唯一实现，供 store.latest_report_triage 复用）。"""
     latest: dict[str, dict] = {}
     for e in events:
         if e.get("kind") == "report_triage" and e.get("report_id") and e.get("status") in REPORT_TRIAGE_LABELS:
@@ -227,22 +164,6 @@ def _collect_triage(events) -> dict[str, dict]:
                 tr["issue"] = e["issue"]
             latest[e["report_id"]] = tr
     return latest
-
-
-def _apply_triage(events, latest: dict[str, dict]) -> tuple[dict, ...]:
-    """将已知的 latest triage 映射挂载到 events 中的对应 report 记录。"""
-    if not latest:
-        return tuple(events)
-    return tuple(
-        {**e, "triage": latest[e["report_id"]]} if e.get("kind") == "report" and e.get("report_id") in latest else e
-        for e in events
-    )
-
-
-def _attach_triage(events: list[dict]) -> list[dict]:
-    """将 events.jsonl 中最新的 report_triage 聚合挂载到对应 report 记录的 triage 字段。"""
-    latest = _collect_triage(events)
-    return list(_apply_triage(events, latest)) if latest else events
 
 
 def report_headers() -> list[dict]:
@@ -270,7 +191,7 @@ def reserve_session_notify(to_user: str, project: str, *, admin: bool = False, n
         t = time.time() if now is None else now
         to_k = to_user.lower()
         since_day = t - 86400
-        rows = _cached_rows(state_dir() / "events.jsonl")
+        rows = DB.query_session_notify(to_k, since_day)
         day_ts: list[float] = []
         proj_ts: list[float] = []
         for e in rows:
@@ -426,48 +347,39 @@ def _carry_open_events(pre_events: list[dict], since: float) -> list[dict]:
 
 
 def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since: float | None = None) -> dict[str, list[dict]]:
-    """项目页时间线所需的各主机事件（serve.proj_events 唯一实现）：单遍扫描 events.jsonl 与仅限于 hosts 集合的 hostlog/<h>.jsonl，
+    """项目页时间线所需的各主机事件（serve.proj_events 唯一实现）：经 SQLite 复合索引定向查询
+    event_hosts(host, t)、全局指令部分索引与 hostlog(host, t)，绝不扫描无关主机。
     收集本项目的全局暂停/优先（无 host/hosts，标 glob=True）与各主机上属于本项目的事件（project_mine），按 t 升序返回（同秒保序）。
     若给定 carry_since < since，额外保留 [carry_since, since) 内到 since 仍未闭合/未过期的掉线与临时指令起点。"""
     host_list = list(hosts)
-    host_set = set(host_list)
     by_host: dict[str, list[dict]] = {h: [] for h in host_list}
     glob: list[dict] = []
     do_carry = carry_since is not None and carry_since < since
     scan_since = carry_since if do_carry else since
     pre_by_host: dict[str, list[dict]] = {h: [] for h in host_list} if do_carry else {}
     pre_glob: list[dict] = []
-    for e in _cached_rows(state_dir() / "events.jsonl"):
+    ev_by_host, glob_raw, hl_by_host = DB.query_project_events(pid, host_list, scan_since)
+    for e in glob_raw:
         et = e.get("t")
         if not et or et < scan_since:
             continue
         is_pre = do_carry and et < since
         if is_pre and e.get("kind") not in _CARRY_KINDS:
             continue
-        eh, ehs = e.get("host"), e.get("hosts")
-        if not eh and not ehs:
-            if cat_of(e.get("kind")) == "queue" and schedule_project(e) == pid:
-                g = _copy_event(e)
-                g["glob"] = True
-                (pre_glob if is_pre else glob).append(g)
-            continue
-        if not host_set or not project_mine(e, pid):
-            continue
-        matched: set[str] = set()
-        if eh in host_set:
-            matched.add(eh)
-        if ehs:
-            for h in ehs:
-                if h in host_set:
-                    matched.add(h)
-        target_map = pre_by_host if is_pre else by_host
-        for h in matched:
-            target_map[h].append(_copy_event(e))
-    hostlog_dir = state_dir() / "hostlog"
+        if cat_of(e.get("kind")) == "queue" and schedule_project(e) == pid:
+            g = _copy_event(e)
+            g["glob"] = True
+            (pre_glob if is_pre else glob).append(g)
     for h in dict.fromkeys(host_list):
-        if Path(h).name != h:
-            continue
-        for e in _cached_rows(hostlog_dir / f"{h}.jsonl"):
+        for e in ev_by_host.get(h) or ():
+            et = e.get("t")
+            if not et or et < scan_since or not project_mine(e, pid):
+                continue
+            is_pre = do_carry and et < since
+            if is_pre and e.get("kind") not in _CARRY_KINDS:
+                continue
+            (pre_by_host[h] if is_pre else by_host[h]).append(_copy_event(e))
+        for e in hl_by_host.get(h) or ():
             et = e.get("t")
             if not et or et < scan_since or not project_mine(e, pid):
                 continue
@@ -491,39 +403,32 @@ def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since
 
 
 def records_sig() -> tuple:
-    """记录底层文件（events.jsonl 与 hostlog/*.jsonl）的轻量签名（唯一实现），供 /records.json 与 events.json 缓存失效（#524）。"""
-    sd = state_dir()
-    ev_path = sd / "events.jsonl"
-    hl_dir = sd / "hostlog"
-    try:
-        hl_files = sorted(hl_dir.glob("*.jsonl")) if hl_dir.is_dir() else []
-    except OSError:
-        hl_files = []
-    return (str(sd), file_sig(ev_path), tuple((f.name, file_sig(f)) for f in hl_files))
+    """events 与 hostlog 的轻量单调版本签名（唯一实现），供 /records.json 与 events.json 缓存失效（#511）。"""
+    return DB.records_sig()
 
 
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,
             since: float = 0, before: float | None = None, limit: int | None = None, see=None,
             out_cats: Counter | None = None) -> list[dict]:
-    """记录：看板的 events.jsonl 加各主机 worker 的 hostlog（补上 host），新的在前。
+    """记录：SQLite events 表与各主机 worker 的 hostlog 表（补上 host）按时间严格倒序流式归并，新的在前。
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
     q 按空格分词，每个词都要在正文、细节、项目或指令目标里出现（不分大小写；worker 的事件正文里常没有项目名，搜项目 id 靠后两项）；
     see：看的人能看哪些（users.visible 绑好看的人，#160），在截 limit 之前筛；
     out_cats：可选 Counter，提供时在同一遍扫描中顺带统计不限 cat / before / limit、相同 host/who/q/since/see 条件下的各分类条数（#518）。"""
     name = who and re.compile(rf"(?<![0-9A-Za-z]){re.escape(who)}(?![0-9A-Za-z])")
     words = (q or "").lower().split()
-    use_heap = bool(limit and limit > 0)
-    heap: list[tuple[float, int, dict, str | None]] = []
-    matched: list[tuple[float, int, dict, str | None]] = []
-    seq = 0
-
-    ev_rows, latest_triage = _cached_events_with_triage()
+    lim = limit if (limit and limit > 0) else 0
+    latest_triage: dict[str, dict] | None = None
 
     def _triage_of(e: dict, stem: str | None) -> dict | None:
+        nonlocal latest_triage
         if stem is None and e.get("kind") == "report":
             rid = e.get("report_id")
-            if rid and rid in latest_triage:
-                return latest_triage[rid]
+            if rid:
+                if latest_triage is None:
+                    latest_triage = DB.latest_report_triage()
+                if rid in latest_triage:
+                    return latest_triage[rid]
         tr = e.get("triage")
         return tr if isinstance(tr, dict) else None
 
@@ -533,21 +438,18 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
         det = "" if e.get("kind") in RAW_DETAIL_KINDS else (e.get("detail") or "")
         return f"{e.get('msg') or ''} {det} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
 
-    def _push(et: float, order_neg: int, e: dict, stem: str | None) -> None:
-        if use_heap:
-            if len(heap) < limit:
-                heapq.heappush(heap, (et, order_neg, e, stem))
-            elif (et, order_neg) > (heap[0][0], heap[0][1]):
-                heapq.heapreplace(heap, (et, order_neg, e, stem))
-        else:
-            matched.append((et, order_neg, e, stem))
-
-    def _scan(rows, stem: str | None) -> None:
-        nonlocal seq
-        for e in reversed(rows):
-            order_neg = -seq
-            seq += 1
-            et = e.get("t")
+    include_hl = not (cat == "report" and out_cats is None)
+    stream = DB.iter_records_merged(
+        since=since,
+        before=before if out_cats is None else None,
+        host=host,
+        cat=cat if out_cats is None else None,
+        who=who,
+        include_hostlog=include_hl,
+    )
+    out: list[dict] = []
+    try:
+        for et, stem, e in stream:
             if not et or et < since:
                 continue
             if out_cats is None:
@@ -555,10 +457,6 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
                     continue
                 if cat and cat_of(e.get("kind")) != cat:
                     continue
-                if use_heap and len(heap) >= limit and (et, order_neg) <= (heap[0][0], heap[0][1]):
-                    continue
-            if stem is None and host and e.get("host") != host and host not in (e.get("hosts") or []):
-                continue
             if who and e.get("who") != who and (e.get("who") or not name.search(e.get("msg") or "")):
                 continue
             if words:
@@ -576,28 +474,22 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
                     continue
                 if cat and ev_cat != cat:
                     continue
-            _push(et, order_neg, e, stem)
-
-    # 与原 rows[::-1] 一致：先倒序扫 hostlog（按文件名倒序、各文件内倒序），再倒序扫 events.jsonl，保证同一秒按写入先后倒过来
-    hostlogs = () if (cat == "report" and out_cats is None) else sorted((state_dir() / "hostlog").glob("*.jsonl"))
-    for f in reversed(hostlogs):
-        if host and f.stem != host:
-            continue
-        _scan(_cached_rows(f), f.stem)
-    _scan(ev_rows, None)
-
-    picked = heap if use_heap else matched
-    picked.sort(key=lambda item: (-item[0], -item[1]))
-    out: list[dict] = []
-    for _, _, e, stem in picked:
-        ev = _copy_event(e)
-        if stem is not None:
-            ev["host"] = stem
-        elif e.get("kind") == "report":
-            tr = _triage_of(e, None)
-            if tr is not None:
-                ev["triage"] = dict(tr)
-        out.append(ev)
+            if lim and len(out) >= lim:
+                if out_cats is None:
+                    break
+                continue
+            ev = _copy_event(e)
+            if stem is not None:
+                ev["host"] = stem
+            elif e.get("kind") == "report":
+                tr = _triage_of(e, None)
+                if tr is not None:
+                    ev["triage"] = dict(tr)
+            out.append(ev)
+            if lim and out_cats is None and len(out) >= lim:
+                break
+    finally:
+        stream.close()
     return out
 
 

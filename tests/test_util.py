@@ -17,7 +17,8 @@ from fixtures import fake_status, worker_module  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import fleet as F  # noqa: E402
 from labmon import overview as O  # noqa: E402
-from labmon.state import append_row, usage_file  # noqa: E402
+from labmon import store as DB  # noqa: E402
+from labmon.state import append_row  # noqa: E402
 
 
 class Tmp(unittest.TestCase):
@@ -230,13 +231,12 @@ class CollectTest(Tmp):
     def test_gpu_mine(self):
         """本项目近 24 小时的平均利用率：跑完的取用量记录的 u、在跑的取 use.util_mean，按 卡数 × 落在窗口里的秒数 加权；别的项目、窗口外、没有 u 的不算。"""
         t = time.time()
-        f = usage_file("h")
-        f.parent.mkdir(parents=True, exist_ok=True)
-        for r in ({"t": t - 3600, "s": t - 7200, "n": "a1", "p": "p", "g": ["a", "b"], "u": 90},     # 2 卡 × 1 小时 90%
-                  {"t": t - 90000, "s": t - 93600, "n": "a0", "p": "p", "g": ["a"], "u": 10},        # 窗口外
-                  {"t": t - 3600, "s": t - 7200, "n": "q1", "p": "q", "g": ["a"], "u": 10},          # 别的项目
-                  {"t": t - 3600, "s": t - 7200, "n": "a2", "p": "p", "g": ["a"]}):                  # 旧行没有 u
-            append_row(f, r, O.USAGE_KEEP_S, t)
+        DB.keep_usage("h", [
+            {"t": t - 3600, "s": t - 7200, "n": "a1", "p": "p", "g": ["a", "b"], "u": 90},     # 2 卡 × 1 小时 90%
+            {"t": t - 90000, "s": t - 93600, "n": "a0", "p": "p", "g": ["a"], "u": 10},        # 窗口外
+            {"t": t - 3600, "s": t - 7200, "n": "q1", "p": "q", "g": ["a"], "u": 10},          # 别的项目
+            {"t": t - 3600, "s": t - 7200, "n": "a2", "p": "p", "g": ["a"]},                   # 旧行没有 u
+        ], keep_s=O.USAGE_KEEP_S, t=t)
         glob = {"hosts": [{"id": "h", "status": {"running": [{"name": "r", "project": "p", "gpus": ["c"], "t0": t - 3600, "use": {"util_mean": 30}}]}}]}
         m = C.gpu_mine("p", ["h"], glob, t)
         self.assertEqual((m["util"], m["n"]), (70.0, 2))                                       # (90×2 + 30×1) / 3
@@ -244,15 +244,15 @@ class CollectTest(Tmp):
         self.assertIsNone(C.gpu_mine("x", ["h"], glob, t))
         # 刚跑完：用量行已写、状态里还在 running（#54 审查）：按 主机、任务、开始时刻 认同一次，只算一遍
         t0 = round(t - 3600)
-        append_row(f, {"t": t - 10, "s": t0, "n": "dup", "p": "p", "g": ["d"], "u": 50}, O.USAGE_KEEP_S, t)
+        DB.keep_usage("h", [{"t": t - 10, "s": t0, "n": "dup", "p": "p", "g": ["d"], "u": 50}], keep_s=O.USAGE_KEEP_S, t=t)
         g2 = {"hosts": [{"id": "h", "status": {"running": [dict(glob["hosts"][0]["status"]["running"][0]), {"name": "dup", "project": "p", "gpus": ["d"], "t0": t0 + 0.4, "use": {"util_mean": 50}}]}}]}
         self.assertEqual(C.gpu_mine("p", ["h"], g2, t)["n"], 3)
         # 同一台、同一秒开跑的同名任务，属于不同清单就是两次运行（#54 审查）：按目录与清单区分，两侧都不并
-        f2 = usage_file("k")
-        f2.parent.mkdir(parents=True, exist_ok=True)
         s0 = round(t - 3600)
-        append_row(f2, {"t": t - 5, "s": s0, "n": "same", "p": "p", "root": "/r", "queue": "A.txt", "g": ["a"], "u": 0}, O.USAGE_KEEP_S, t)
-        append_row(f2, {"t": t - 5, "s": s0, "n": "same", "p": "p", "root": "/r", "queue": "B.txt", "g": ["b"], "u": 100}, O.USAGE_KEEP_S, t)
+        DB.keep_usage("k", [
+            {"t": t - 5, "s": s0, "n": "same", "p": "p", "root": "/r", "queue": "A.txt", "g": ["a"], "u": 0},
+            {"t": t - 5, "s": s0, "n": "same", "p": "p", "root": "/r", "queue": "B.txt", "g": ["b"], "u": 100},
+        ], keep_s=O.USAGE_KEEP_S, t=t)
         m = C.gpu_mine("p", ["k"], {"hosts": []}, t)
         self.assertEqual((m["n"], m["util"]), (2, 50.0))
         self.assertAlmostEqual(m["card_s"], 7200, delta=12)
@@ -266,14 +266,13 @@ class CollectTest(Tmp):
 
     def test_keep_usage_stores_util(self):
         O._keep_usage(self.d, "h", [{"t0": 1, "t1": time.time(), "name": "a", "project": "p", "rc": "0", "gpus": ["G"], "gpu_util": 77}], time.time(), {"G": 0})
-        from labmon.state import load_rows
-        self.assertEqual(load_rows(usage_file("h"))[-1]["u"], 77)
+        self.assertEqual(DB.query_usage(hosts=["h"])[-1][1]["u"], 77)
         # 同目录不同清单、同一秒开跑的同名任务是两次运行，两行都存（#54 审查）；同一行再送一次仍只存一遍
         now = time.time()
         rows = [{"t0": 5, "t1": now, "name": "s", "project": "p", "root": "/r", "queue": q, "rc": "0", "gpus": ["G"]} for q in ("A.txt", "B.txt")]
         O._keep_usage(self.d, "k2", rows, now, {})
         O._keep_usage(self.d, "k2", rows, now, {})
-        self.assertEqual([r["queue"] for r in load_rows(usage_file("k2"))], ["A.txt", "B.txt"])
+        self.assertEqual([r["queue"] for _, r in DB.query_usage(hosts=["k2"])], ["A.txt", "B.txt"])
 
     def test_host_cpu_and_hourly(self):
         """#208：项目快照 hosts[].cpu 优先复用新鲜 worker 的 cpu_used/cpu_quota/nproc/press.thr/throttle，

@@ -284,10 +284,10 @@ def read_jsonl_from(path, offset=0, expect_ino=None):
 
 
 def scan_jsonl(path, offset=0, expect_ino=None):
-    """只追加的 JSONL 按字节偏移增量读（唯一实现，#609；看板 state.jsonl_index 用，worker 可复用）：从 offset 起读到最后一个完整行，
+    """只追加的 JSONL 按字节偏移增量读（唯一实现，#609；worker 的用量历史增量读用，#612）：从 offset 起读到最后一个完整行，
     返回 (sig, 读完的完整行末尾偏移, [(行首偏移, 行)], stable)，前三项与 stable 的含义同 read_jsonl_from。
     读不到或 expect_ino 指定而 inode 变了、文件比 offset 短（被整理重写过）时行为 None，调用方从头重读。
-    末尾没写完的半行不读、偏移不越过它；坏行与非字典行跳过。文件只追加时已读行的偏移一直有效：调用方可以只存偏移，要用时经 jsonl_at 取回。"""
+    末尾没写完的半行不读、偏移不越过它；坏行与非字典行跳过。文件只追加时已读到的偏移一直有效，下次从它接着读。"""
     sig, chunk, stable = read_jsonl_from(path, offset, expect_ino)
     if sig is None or chunk is None:
         return sig, offset, None, False
@@ -308,26 +308,6 @@ def scan_jsonl(path, offset=0, expect_ino=None):
         if isinstance(r, dict):
             out.append((at, r))
     return sig, offset + last + 1, out, stable
-
-
-def jsonl_at(path, offsets, expect_ino=None):
-    """按行首字节偏移（scan_jsonl 给的）取回这几行：{偏移: 行}，读不出的不在里面；inode 变了（偏移已失效）或读不到返回 None（#609）。"""
-    try:
-        with open(path, "rb") as fh:
-            if expect_ino is not None and os.fstat(fh.fileno()).st_ino != expect_ino:
-                return None
-            out = {}
-            for at in sorted(set(offsets)):
-                fh.seek(at)
-                try:
-                    r = json.loads(fh.readline().decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if isinstance(r, dict):
-                    out[at] = r
-            return out
-    except OSError:
-        return None
 
 
 # ---------- 清单与任务名 ----------

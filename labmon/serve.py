@@ -141,7 +141,8 @@ from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts
 from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, log_events,
                       project_host_events, records, records_sig, report, report_headers, tell, triage_report)
 from .service import log, notify, rotate_log
-from .state import cached_json, file_sig, snapshot, state_dir, usage_file
+from .state import cached_json, file_sig, snapshot, state_dir
+from .store import usage_sig
 
 OFFLINE = "本机不在内网：平台与各服务器都连不上，回到内网再操作"
 MIN_GAP = 10                   # 两次“立即采集”至少相隔这么多秒，更频繁的请求直接返回现有快照（页面改了配置后的那次除外）
@@ -415,7 +416,7 @@ class _Collector:
 
     def resume(self) -> bool:
         """撤销 stop（归档后又恢复）：线程还没退出就接着用它采、返回 True；已退出返回 False，由调用方另起。
-        同一个输出目录不能有两个采集线程：collect.build 读改写 state.json、history.jsonl，旧的一轮晚做完会覆盖新的。"""
+        同一个输出目录不能有两个采集线程：collect.build 读改写 state.json 与 SQLite history 表，旧的一轮晚做完会覆盖新的。"""
         with self.cond:
             self.stop = False
             return self.alive
@@ -2168,11 +2169,10 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             entry = _proj_snap_entry(proj)
             ps_sig = entry[0] if entry is not None else None
-            hosts = entry[3] if entry is not None else ()
             sd = state_dir()
             ov_sig = file_sig(sd / "snapshot.json")
             rec_sig = records_sig()
-            us_sigs = tuple((h, file_sig(usage_file(h))) for h in hosts) if days > 7 else ()
+            us_sigs = usage_sig() if days > 7 else ()
             vis_lkey, vis_ver = _vis_cache_parts(who, ov_sig)
             ekey = (vis_lkey, proj.id, str(proj.out / "snapshot.json"), round(float(days), 3))
             ever = (ps_sig, rec_sig, us_sigs, vis_ver)
@@ -2206,7 +2206,8 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 raw = json.dumps(out_ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)
-                if records_sig() == rec_sig and file_sig(proj.out / "snapshot.json") == ps_sig and file_sig(sd / "snapshot.json") == ov_sig:
+                us_now = usage_sig() if days > 7 else ()
+                if records_sig() == rec_sig and us_now == us_sigs and file_sig(proj.out / "snapshot.json") == ps_sig and file_sig(sd / "snapshot.json") == ov_sig:
                     _ver_cache_put(_EVENTS_RESP_CACHE, ekey, ever, packed, _EVENTS_RESP_CACHE_MAX)
             return self._send_packed(packed, "application/json", cache="private, no-cache")
         return self._send(404, "not found", "text/plain; charset=utf-8")

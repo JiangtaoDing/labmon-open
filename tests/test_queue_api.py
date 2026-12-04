@@ -26,6 +26,7 @@ from labmon import __main__ as CLI  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import lease as LS  # noqa: E402
+from labmon import store as DB  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import queuectl as QCTL  # noqa: E402
 from labmon import records as RC  # noqa: E402
@@ -37,6 +38,11 @@ from labmon.worker import cli as WCLI  # noqa: E402
 from labmon.worker import common as WC  # noqa: E402
 from labmon.worker import pure as WP  # noqa: E402
 
+
+
+def _events() -> list[dict]:
+    """看板记录（SQLite events 表），按写入先后。"""
+    return [ev for _, _, ev in reversed(list(DB.iter_records_merged(include_hostlog=False)))]
 
 class QueueValidationTest(unittest.TestCase):
     """写前强校验、路径围栏与跨项目互斥单元测试。"""
@@ -1272,7 +1278,8 @@ class QueueOpsAndServerTest(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 409)
 
             # 审计日志核对
-            evs = ST.load_rows(ST.state_dir() / "events.jsonl")
+            from labmon import records as RC
+            evs = RC.records()
             kill_evs = [e for e in evs if e.get("kind") == "kill"]
             self.assertTrue(any(e.get("actor") == "amy" and e.get("host") == "h1" and e.get("name") == "j2" and e.get("requeue") is False for e in kill_evs))
             self.assertTrue(any(e.get("actor") == "amy" and e.get("host") == "h2" and e.get("name") == "j_pool" and e.get("requeue") is True for e in kill_evs))
@@ -1684,7 +1691,8 @@ class QueueRetryTest(unittest.TestCase):
         self.assertNotEqual(WP.file_sig(str(self.q_file)), sig_before)
 
         # 审计日志记 action="retry"
-        ev_rows = ST.load_rows(ST.state_dir() / "events.jsonl")
+        from labmon import records as RC
+        ev_rows = list(reversed(RC.records()))
         retry_evs = [r for r in ev_rows if r.get("kind") == "queue_edit" and r.get("action") == "retry"]
         self.assertEqual(len(retry_evs), 2)
         self.assertEqual(retry_evs[-1]["jobs"], ["j_fail1"])
@@ -1699,12 +1707,13 @@ class QueueRetryTest(unittest.TestCase):
         self.assertTrue((self.st_dir / "j_done.done").exists())
 
         # 再次 --all-failed 无失败任务时返回 200 清晰提示且不新增审计
-        before_n = len(ST.load_rows(ST.state_dir() / "events.jsonl"))
+        from labmon import records as RC
+        before_n = len(RC.records())
         res2 = QCTL.retry_jobs(self.amy, "pa", "pool:gpu", "q1.txt", all_failed=True, snap=self.snap, ssh_fn=self._ssh)
         self.assertTrue(res2["ok"])
         self.assertEqual(res2["retried"], [])
         self.assertIn("没有可重跑的失败任务", res2["out"])
-        self.assertEqual(len(ST.load_rows(ST.state_dir() / "events.jsonl")), before_n)
+        self.assertEqual(len(RC.records()), before_n)
 
     def test_retry_rejections_and_cycle_check(self):
         # 参数互斥 / 空参数 → 400
@@ -1976,7 +1985,7 @@ class SharedQueueCtlTest(unittest.TestCase):
         self.assertEqual(res["forced"], [{"name": "j_run", "host": "h1", "attempt": "a2", "rc": "0"}])
         self.assertEqual((self.st_dir / "current").read_text().split()[0], "j_pend2")   # 只删收回的那一行
         self.assertFalse((self.st_dir / "j_run.a2.rc").exists())
-        ev = [r for r in ST.load_rows(ST.state_dir() / "events.jsonl") if r.get("kind") == "queue_edit"][-1]
+        ev = [r for r in _events() if r.get("kind") == "queue_edit"][-1]
         self.assertEqual(ev["action"], "retry_force")
         self.assertIn("收回失联主机上的认领行：j_run（h1，a2，留下退出码 0）", ev["msg"])
         # h2 不在主机清单里（已删掉的主机）：同样算不在了
@@ -2005,7 +2014,7 @@ class SharedQueueCtlTest(unittest.TestCase):
         return [l.split("|")[0].strip() for l in (path or self.q_file).read_text().splitlines()]
 
     def _unresolved(self):
-        return [r for r in ST.load_rows(ST.state_dir() / "events.jsonl") if r.get("action") == "move_unresolved"]
+        return [r for r in _events() if r.get("action") == "move_unresolved"]
 
     def test_move_cuts_unclaimed_rows_in_lock(self):
         # 往池外挪共享清单的行（#581 PR3）：核对与剪掉在同一把清单锁里（先剪源、再写目标），中间池内各台认领不到；认领着的行一律拒
