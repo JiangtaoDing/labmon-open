@@ -1085,6 +1085,17 @@ def overview_dense() -> dict:
     return d
 
 
+def overview_lite() -> dict:
+    """#603：页面经 /overview.json 拿到的 lite 形状：overview() 的各主机 status.plan / todo 经 users._lite_plan_todo 汇总（车道带 end、jobs 只留在跑的；todo 只带 n）。
+    checks/home.js 断言它与全量快照渲染出的总览、主机页逐字一致。"""
+    from labmon import users as U
+    d = overview()
+    for h in d["hosts"]:
+        if isinstance(h.get("status"), dict):
+            U._lite_plan_todo(h["status"])
+    return d
+
+
 ALL = {"overview": overview, "overview_evil": overview_evil, "overview_sparse": overview_sparse,
        "project": project, "project_evil": project_evil, "project_sparse": project_sparse}
 def overview_user() -> dict:
@@ -1334,7 +1345,7 @@ def project_ephemeral() -> dict:
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "project_pool_back": project_pool_back, "events_overdue": project_events_overdue,
-         "project_dense": project_dense, "overview_dense": overview_dense, "project_many": project_many,
+         "project_dense": project_dense, "overview_dense": overview_dense, "overview_lite": overview_lite, "project_many": project_many,
          "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral}
 

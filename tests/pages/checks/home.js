@@ -17,6 +17,20 @@ module.exports = function register(ctx) {
     const X = ovCtx(D2, RR), hp = page(X, "#/host/srv-a"); clean(hp, "#581 主机页");
     ok(!hp.includes("（晚于租期）"), "积压不算这台租期前跑不完");
   });
+  t("overview", "#603 /overview.json 的推演与 todo 只带汇总：总览（预计全部跑完、项目表、任务卡）与主机页和全量快照逐字一致，regLeft 读 n", () => {
+    const OVL = ctx.J("overview_lite.json"), L = ovCtx(OVL, RR);
+    ok(OVL.hosts.every(h => (h.status?.plan?.lanes || []).every(l => typeof l.end === "number" && l.jobs.every(j => j.run))), "lite 车道带 end、只留在跑的行");
+    ok(OVL.hosts.some(h => (h.status?.plan?.lanes || []).some(l => l.end > Math.max(0, ...l.jobs.map(j => j.t1 || 0)))), "快照里得有排队行决定最晚结束的车道，否则比不出差别");
+    for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) ok(page(L, r) === page(O, r), `${r} 与全量快照渲染不一致`);
+    for (const h of OV.hosts) ok(run(L, `planEnd(D.hosts.find(x => x.id === ${JSON.stringify(h.id)}), true)`) === run(O, `planEnd(D.hosts.find(x => x.id === ${JSON.stringify(h.id)}), true)`), `${h.id} 按主机的全部跑完`);
+    const sh = {shared: "a100", end: NOW + 9 * H, jobs: [{name: "s1", run: true, t1: NOW + H}]};
+    ok(run(L, `laneEnd(${JSON.stringify(sh)})`) === NOW + 9 * H && run(L, `laneEnd(${JSON.stringify(sh)}, true)`) === NOW + H, "共享清单：全局取 end、按主机只算在跑的");
+    const args = JSON.stringify({host: "srv-a", state: "active"}) + ", " + JSON.stringify({root: "/r", jobs: "q.txt"}) + ", null";
+    run(L, `D.hosts.find(x => x.id === "srv-a").status.todo = [{project: "proj-a", root: "/r", queue: "q.txt", n: 3}]`);
+    run(O, `D.hosts.find(x => x.id === "srv-a").status.todo = [{project: "proj-a", root: "/r", queue: "q.txt", jobs: ["a", "b", "c"]}]`);
+    ok(run(L, `regLeft(${args}).left`) === 3 && run(O, `regLeft(${args}).left`) === 3, "regLeft：lite 读 n、全量数 jobs");
+    run(O, `delete D.hosts.find(x => x.id === "srv-a").status.todo`);
+  });
   for (const tab of TABS) t("overview", `总览与主机页的记录卡：${tab}`, () => {
     O.RTAB = tab;
     for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) { const h = page(O, r); clean(h, r + " " + tab); if (tab === "events") has(h, 'class="rl', r); }

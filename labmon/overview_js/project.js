@@ -5,13 +5,13 @@ const sameQ = (a, root, jobs) => nrm(a.root) === nrm(root) && a.queue === jobs;
 const stopText = s => !s || s === "boundary" ? "" : s === "term" ? "暂停时优雅终止进程" : s.startsWith("file:") ? `暂停时写停止文件 ${s.slice(5)}` : s;
 // 一条登记此刻的进度（项目抽屉的行、主机页「队列」、接上卡共用）：ln 对上的车道（项目快照里 主机 + root + 清单），run 在跑几个，left 还有几个没跑（含在跑的），idle 空着；说不出的为 null。
 // 在跑与没跑优先取车道；对不上车道、或车道这轮没读到（run、unfinished 为空值）时在用主机取 worker 状态：running 与 todo（这条清单还会跑的，在跑的在内；暂停、drain 的推演里没有，todo 里照样有），
-// todo 里没有的只有标了 empty 才算空着，否则说不出；已归还的对不上车道也说不出
+// todo 里没有的只有标了 empty 才算空着，否则说不出；已归还的对不上车道也说不出。/overview.json 的 todo 只带行数 n（#603），离线导出是全量、数 jobs
 function regLeft(x, q, p) {
   const ln = (p?.lanes || []).find(l => l.host === x.host && sameQ(l, q.root, q.jobs));
   const h = x.state === "active" && D.hosts.find(e => e.id === x.host), st = h?.status;
   const td = st && (st.todo || []).find(l => l.root != null && sameQ(l, q.root, q.jobs));
   const run = ln && ln.run != null ? ln.run : st ? (st.running || []).filter(j => sameQ(j, q.root, q.jobs)).length : null;
-  const left = ln && ln.unfinished != null ? ln.unfinished : td ? (td.jobs || []).length : (q.empty || q.sleeping) ? 0 : null;
+  const left = ln && ln.unfinished != null ? ln.unfinished : td ? td.n ?? (td.jobs || []).length : (q.empty || q.sleeping) ? 0 : null;
   return {ln, run, left, sleeping: !!q.sleeping, idle: !run && (left === 0 || !!q.empty || !!q.sleeping)};
 }
 // 状态一格：运行中 N 个（还有 M 个没跑）、还有 N 个没跑、已休眠、空着、—
