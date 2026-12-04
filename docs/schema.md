@@ -8,7 +8,7 @@
 {
   "schema": 2, "id": "a1", "title": "A1 实验监控", "generated": 1793776260.1,
   "refresh": 60, "interval": 120,
-  "all_done_ts": 1793970791.0,                 // 各车道完成时间的最大值（排不上、不知道时长的车道没有完成时间，不计）；只在项目页快照，工作台的 projects[] 没有它
+  "all_done_ts": 1793970791.0,                 // 各车道完成时间的最大值（排不上、不知道时长的车道没有完成时间，不计；有临时主机车道还在准备（lanes[].prep）时为 null，#576）；只在项目页快照，工作台的 projects[] 没有它
   "no_work_since": null,                       // 暂时没实验（清单里没有待办、worker 上也没有本项目在跑在等的）的起点：最后一个任务跑完的时刻；
                                                // 这时本项目不报主机的事（ssh_fail、disk_low、idle），往清单里加任务就接着跑
   "rebalance": null,                           // 本项目的挪法建议（全局快照 rebalance 里本项目那一项，结构见“工作台的全局快照”；没有为 null），
@@ -39,7 +39,7 @@
     "cpu_pct": 72.9, "loadavg": [14.8, 15.4, 15.9],
     "mounts": [{"path": "/tmp", "label": "容器 /tmp", "total_gb": 1024.0, "avail_gb": 24.9, "used_pct": 97.6,
                 "min_gb": 10, "kind": "cloud|local"}],   // 容量与 min_gb 都是 GiB（2^30）；disk_low 按 min_gb 与配置的 max_used_pct 判；临时主机的挂载点带 kind（cloud 云盘默认 min_gb=1.0 并出 ephemeral_disk_low，local 为实例本地盘，#213）
-    "ephemeral": false, "instance_id": null,    // 推模式临时主机时 ephemeral=true 并带 instance_id，不经 SSH 探测、不计入实验室共享盘（#213）；在线时另带 ttl_end（started_at + 24h 参考释放时刻，离线/已释放为 null，#561）
+    "ephemeral": false, "instance_id": null,    // 推模式临时主机时 ephemeral=true 并带 instance_id，不经 SSH 探测、不计入实验室共享盘（#213）；在线时另带 ttl_end（started_at + 24h 参考释放时刻，离线/已释放为 null，#561）与 phase（provisioning/staging/running/grace，非 running 暂停 noprogress 与 ETA 推演，#576）
     "out_of_scope": true,                       // 可选（#417）：仅当该主机已不在本项目可用算力范围（projects.compute_scope）内、但因仍有在跑/排队任务而临时保留时写入；无活跃任务的范围外主机直接从 hosts[] 剔除
     "pool_id": "a6000", "pool_label": "A6000 共有池",   // 可选（#251）：仅当常驻主机归属共有算力池且项目主人为管理员或该池成员时写入，否则缺省
     "checks": [{"id": "keepalive", "label": "GPU 保活在跑", "state": "ok|fail|na", "out": "…", "detail": ["…"]}]
@@ -60,6 +60,7 @@
     "par": 1, "running_n": 1,                    // 清单声明的并行数（worker 状态 queues[] 的 par，不归 worker 管的为 1）与此刻在跑几行（#147）；waiting、held、dep、head 取这条清单的第一条等待项，窗口里有依赖等不来的取它，cpu_wait 取最久的；
     "bad": {},                                   // 依赖等不来的行 {任务: 原因}（并行清单 wait --job 只把这一行判成不会再跑）；并行车道排队任务的预计时刻照搬 worker 推演，不另对齐
     "holding": false, "has_hold": false,         // 正在跑暂停任务 / 未完成任务里有暂停任务
+    "prep": false,                               // 临时主机在跑的任务处于非 running 阶段（#576）：车道与项目的完成时刻都写未知；总览里临时主机的推演车道（status.plan.lanes[]）同名字段同义，t1 只给占用条画，各处“预计全部跑完”按未知算
     "state_dir": "/root/…/results/_queue",
     "logs_dir": "/root/…/results/_logs",         // 日志目录（探针按清单 .env 的 QUEUE_LOGS 解析，任务日志是 <logs_dir>/<任务>.log）；labmon wait --job 写结果位置用，#135 前的快照没有
     "returned": null, "read_via": null,          // 所在主机已归还：归还时间；经哪台共用盘的主机代读（算力池的车道也写代读它的在用主机）
@@ -281,7 +282,7 @@
 | `overview/maint.json` | 计划维护（`labmon server maint`，#165）：`{until 到何时（epoch 秒；提前结束写 null）, by 谁开的, t 何时开的}`，到期自然失效；`/healthz` 的 `maint_until`、体检与全局快照的 `hostcheck.maint` 经 `maint.until` 读它 |
 | `overview/borrow.json` | 借用的提醒与看板的记忆（`borrow.check` 写，字段见 `labmon/borrow.py` 头部） |
 | `overview/tell.jsonl` | 页面上的改动给实验会话的消息（7 天，`records.tell` 写）：`{t, what（move、rm、restore、pause、resume、config、borrow（改借用约定，#127）；看板升级时的 upgrade）, project, msg}`；`records.told` 每轮并进全局快照的 `wake`（#121） |
-| `overview/ephemeral/<主机>.json` | 推模式临时主机状态（`labmon/ephemeral.py`，#213；绝不写进 `hosts.toml`）：`{host_id, label, project, instance_id, state online\|down, ttl_s, first_seen, last_seen, down_at, down_reason, lost_jobs, gpus, cpu_pct, cpu_count, mem, storage, jobs, pushed_by}`；离线满 7 天连同 `series/<主机>.jsonl` 自动清理，保留 SQLite `usage` 表中的 30 天用量历史 |
+| `overview/ephemeral/<主机>.json` | 推模式临时主机状态（`labmon/ephemeral.py`，#213、#576；绝不写进 `hosts.toml`）：`{host_id, label, project, instance_id, state online\|down, phase provisioning\|staging\|running\|grace\|null, ttl_s, first_seen, last_seen, down_at, down_reason, lost_jobs, gpus, cpu_pct, cpu_count, mem, storage, jobs, pushed_by}`；离线满 7 天连同 `series/<主机>.jsonl` 自动清理，保留 SQLite `usage` 表中的 30 天用量历史 |
 | `overview/agent/<主机>.json` | 出站 HTTPS Agent 主机最近同步落盘状态（`labmon/agent.py`，#402、#572）：`{host_id, last_sync, clock, status, status_sha, status_error, stopped, worker_alive（#599）, log, events, usage, regs, probe, probe_sha, probe_queue_shas, meta}`；`status_sha`/`probe_sha`/`probe_queue_shas` 用于两级内容哈希跳过与清单级增量合并校验（旧落盘缺失时读取现场补算）；纯心跳零变化时在 `HEARTBEAT_PERSIST_S = 45` 秒内跳过重盘重写并经进程内 `file_sig` 守卫叠加最新 `last_sync`/`clock`/`probe.t` |
 
 状态根目录的 `server.json`（`lease.py`，#163，不进备份）：`{id 这台看板服务（机器名-随机串）, primary 本机标记（读不到租约时照它）, role, since, t, homes {worker_home: {holder, renew, ttl, now 共享盘此刻的时刻, at 本机读到的时刻, bad}}}`。

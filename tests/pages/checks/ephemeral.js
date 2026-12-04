@@ -608,4 +608,103 @@ module.exports = function register(ctx) {
     clean(pjBody, "#570 project");
     has(pjBody, "失败保修 剩 10 分钟", "项目页应展示失败保修状态徽标");
   });
+
+  t("overview", "#576 推模式临时主机 phase 阶段标签与非 running 任务卡片渲染", () => {
+    const snap576 = JSON.parse(JSON.stringify(OVEPH));
+    const now = snap576.generated;
+    const hStage = snap576.hosts.find(h => h.id === "colab-t4-01");
+    hStage.phase = "staging";
+    hStage.status.running[0].phase = "staging";
+    const C = ovCtx(snap576, RR);
+
+    // 1) common.js 唯一实现 ephemeralPhase / ephemeralPhaseBadge / ephemeralState 口径
+    const ph = run(C, `ephemeralPhase(D.hosts.find(h => h.id === "colab-t4-01"))`);
+    ok(ph && ph.key === "staging" && ph.label === "准备中", "ephemeralPhase 应识别 staging 为「准备中」");
+    const stP = run(C, `ephemeralState(D.hosts.find(h => h.id === "colab-t4-01"), ${now})`);
+    ok(stP.kind === "phase" && stP.label === "准备中" && stP.badgeCls === "b-warn", "非 running 阶段在线临时主机应判定为 phase 琥珀态");
+    const bRun = run(C, `ephemeralPhaseBadge({phase: "running"})`);
+    ok(bRun === "", "running 阶段不额外渲染冗余阶段徽标");
+    // 总览任务表与调度卡共用的 etaOf：准备阶段不拿 worker 推演或估时补一个预计结束（#576 审查）
+    const etaRun = run(C, `(() => { const h = D.hosts.find(h => h.id === "colab-t4-01"); return etaOf({...h.status.running[0], phase: "running", h}); })()`);
+    ok(etaRun && etaRun.ts > 0, "running 阶段照常有预计结束（对照）");
+    const etaStage = run(C, `(() => { const h = D.hosts.find(h => h.id === "colab-t4-01"); return etaOf({...h.status.running[0], h}); })()`);
+    ok(etaStage === null, `准备阶段 etaOf 应为空：${JSON.stringify(etaStage)}`);
+
+    // 总览“预计全部跑完”（指标块、任务卡标题、项目表）：准备中的推演车道带 prep（上游契约见 test_overview_plan_lane_marks_prep_through_lite_view），
+    // 完成汇总写未知，不拿估时凑一个结束（#576 审查）；对照：没有 prep 时照常写时刻
+    const homeCtl = page(C, "#/");
+    ok(!homeCtl.includes("临时主机准备中，暂不推演"), "车道没有 prep 时不应写暂不推演（对照）");
+    has(homeCtl, "全部跑完", "对照：任务卡标题照常写预计全部跑完");
+    hStage.status.plan.lanes[0].prep = true;
+    // 占用时间线：准备中的在跑条只画到现在、悬停写阶段（上游契约见 test_overview_timeline_prep_bar_ends_now_with_phase）
+    const occRun = snap576.occ["colab-t4-01"].find(x => x.n === "colab_s1");
+    Object.assign(occRun, {t1: now, ph: "staging"});
+    const CP = ovCtx(snap576, RR);
+    ok(run(CP, `occState({st: "run", ph: "staging"})`) === "在跑 · 准备中（暂不推演结束，画到现在）", "准备阶段占用条悬停应写阶段");
+    ok(run(CP, `occState({st: "run"})`) === "在跑（预计结束）", "对照：普通在跑条照旧写预计结束");
+    const homePrep = page(CP, "#/");
+    clean(homePrep, "#576 home prep");
+    const kpi = (homePrep.match(/<div class="k">预计全部跑完<\/div>[\s\S]*?<\/div><\/div>/) || [""])[0];
+    ok(kpi.includes("临时主机准备中，暂不推演") && kpi.includes("—"), `总览指标“预计全部跑完”准备期应为未知：${kpi.slice(0, 300)}`);
+    has(homePrep, "全部跑完：临时主机准备中，暂不推演", "任务卡标题准备期应写暂不推演");
+    const prow = (homePrep.match(/data-go="#\/p\/proj-a"[\s\S]*?<\/tr>/) || [""])[0];
+    ok(prow.includes("临时主机准备中，暂不推演"), `项目表“预计全部跑完”准备期应写暂不推演：${prow.slice(0, 300)}`);
+    run(CP, 'ST.set("tlIdle", false); TL.cfg.set("tl", "all"); tlFollow();');
+    const prepTl = el(CP, "tlbox").innerHTML;
+    clean(prepTl, "#576 overview timeline prep");
+    has(prepTl, "在跑 · 准备中（暂不推演结束，画到现在）", "总览时间线准备中的在跑条悬停应写阶段");
+    const hostPrep = page(CP, "#/host/colab-t4-01");
+    has(hostPrep, "全部跑完：临时主机准备中，暂不推演", "主机页任务卡标题准备期应写暂不推演");
+
+    // 2) 总览主机卡片、主机详情页顶部条与我的 Colab 列表展示阶段标签
+    const homeHtml = page(C, "#/");
+    clean(homeHtml, "#576 home");
+    has(homeHtml, "准备中", "总览主机卡片应展示阶段标签「准备中」");
+
+    const hostHtml = page(C, "#/host/colab-t4-01");
+    clean(hostHtml, "#576 host");
+    has(hostHtml, "当前阶段：准备中（暂停 noprogress 与 ETA 推演）", "主机详情页顶部条应展示当前阶段与暂停提示");
+
+    const colabHtml = page(C, "#/fleet/colab");
+    clean(colabHtml, "#576 colab");
+    has(colabHtml, "准备中", "我的 Colab 列表应展示在线实例当前阶段标签");
+
+    // 3) 项目页顶栏、资源区与运行中任务卡片（无 eta_ts / remaining_min 时零 NaN 且展示阶段标签）
+    const pj576 = JSON.parse(JSON.stringify(PJEPH));
+    const phHost = pj576.hosts.find(h => h.id === "colab-t4-01");
+    phHost.phase = "provisioning";
+    const phJob = pj576.jobs.find(j => j.id === "colab_s1");
+    phJob.phase = "provisioning";
+    phJob.eta_ts = null;
+    phJob.remaining_min = null;
+    phJob.speed = [];
+    phJob.eta_source = "阶段：抢卡中（暂不推演 ETA）";
+    const P = pjCtx(pj576, EVN);
+    const pjBody = app(P);
+    clean(pjBody, "#576 project");
+    has(pjBody, "抢卡中", "项目页顶栏与任务卡片应展示阶段标签「抢卡中」");
+    has(pjBody, "暂不推演 ETA", "非 running 阶段任务卡片应提示暂不推演 ETA 而非渲染 NaN");
+    // 4) 准备阶段没有 eta_ts：项目页时间线仍画出从开始到现在的占用条（#576 审查）
+    run(P, 'TL.cfg.set("tl", "all"); tlFollow();');
+    const phTl = el(P, "tlbox").innerHTML;
+    clean(phTl, "#576 project timeline");
+    has(phTl, "colab_s1", "准备阶段的在跑任务在时间线上不应消失");
+    ok(!/colab_s1[^<]*· 100%/.test(phTl), "准备阶段占用条上不应写成 100%（写阶段）");
+    // 5) “到现在”的兜底只给占用条：任务明细“结束 / 预计”列保持未知，不随刷新变成当前时刻（#576 审查）
+    const det = run(P, `jobDetailsBody("all", "", "")`);
+    const row = (det.match(/<tr id="job-colab_s1"[\s\S]*?<\/tr>/) || [""])[0];
+    ok(row, "任务明细应有准备阶段任务这一行");
+    const cells = [...row.matchAll(/<td class="r">([^<]*)<\/td>/g)].map(m => m[1]);
+    ok(cells[cells.length - 1] === "—", `准备阶段任务的“结束 / 预计”应为 —：${JSON.stringify(cells)}`);
+    // 6) 项目级“全部完成”：有临时主机还在准备时完成时刻未知，写明暂不推演，不写“没有未完成的任务”（#576 审查）
+    const pjK = JSON.parse(JSON.stringify(pj576));
+    pjK.all_done_ts = null;
+    const kl = pjK.lanes.find(l => l.host === "colab-t4-01");
+    Object.assign(kl, {prep: true, unfinished: Math.max(1, kl.unfinished || 0), eta_ts: null, paused: null});
+    const PK = pjCtx(pjK, EVN);
+    const kHtml = app(PK);
+    clean(kHtml, "#576 project kpis");
+    has(kHtml, "临时主机准备中，暂不推演", "项目页“全部完成”指标在准备期应写暂不推演");
+    ok(!kHtml.includes("没有未完成的任务"), "准备期不应写“没有未完成的任务”");
+  });
 };

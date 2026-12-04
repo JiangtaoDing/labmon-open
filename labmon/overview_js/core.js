@@ -257,7 +257,13 @@ const leaseRem = end => leaseLeft(end) > 0 ? `剩 ${dur(leaseLeft(end))}` : "已
 const leaseText = h => !h.lease_end ? "" : "租期" + leaseRem(h.lease_end);
 const leaseHtml = (end, pre = "") => leaseLeft(end) > 0 ? `${pre}剩 <b style="${leaseSoon(end) ? "color:var(--bad)" : ""}">${dur(leaseLeft(end))}</b>` : `<b style="color:var(--bad)">${pre}已过</b>`;
 function hostDot(h) {
-  if (h.ephemeral) return h.worker_up ? (ephemeralGrace(h, D?.generated) || forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)") : (!h.released && h.health?.why) ? "var(--bad)" : "var(--faint)";
+  if (h.ephemeral) {
+    if (h.worker_up) {
+      const es = ephemeralState(h, D?.generated);
+      return (es.kind === "grace" || es.kind === "phase" || forUser(alertsOf(h)).length) ? "var(--warn)" : "var(--ok)";
+    }
+    return (!h.released && h.health?.why) ? "var(--bad)" : "var(--faint)";
+  }
   const o = renewOp(h.id), opL = hostOpLabel(h);
   return h.lan_off ? "var(--faint)" : o?.error ? "var(--bad)" : o?.active || (h.error && opL) ? "var(--warn)"
   : h.worker_slow ? "var(--warn)" : h.error || !h.status || !h.worker_up ? "var(--bad)" : forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)"; }

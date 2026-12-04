@@ -603,6 +603,8 @@ function hostStrip(h) {
     const st = ephemeralState(h, now);
     if (st.kind === "grace") {
       es += it("hourglass", `<span style="color:var(--warn);font-weight:600">${esc(st.grace.text)}</span>`, st.tip);
+    } else if (st.kind === "phase") {
+      es += it("hourglass", `<span style="color:var(--warn);font-weight:600">当前阶段：${esc(st.label)}（暂停 noprogress 与 ETA 推演）</span>`, st.tip);
     } else if (st.kind === "released") {
       es += it("clock", `<span class="mut">已释放${h.release_reason ? `（${esc(h.release_reason)}）` : ""}</span>`, st.tip);
     } else if (st.kind === "down") {

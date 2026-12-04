@@ -854,7 +854,7 @@ function myColabBody(M, where = "me", opts = {}) {
   const instList = liveColabs.length
     ? `<div class="ulist colab-inst-list">${liveColabs.map(h => {
         const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, ""), st = ephemeralState(h, now);
-        const graceTag = st.kind === "grace" ? ` <span class="badge b-warn" ${tip(st.tip)}>${esc(st.label)}</span>` : "";
+        const graceTag = (st.kind === "grace" || st.kind === "phase") ? ` <span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>` : "";
         const cloud = (h.storage || []).find(x => x.kind === "cloud");
         const driveHtml = cloud
           ? ` · <span style="${cloud.avail_gb < 1 ? "color:var(--bad);font-weight:600" : ""}">${esc(cloud.label)} 剩 ${g1(cloud.avail_gb)}/${g1(cloud.total_gb)} GiB</span>`

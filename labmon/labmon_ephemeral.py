@@ -54,6 +54,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 GIB = float(1 << 30)
 PROGRESS_RE = re.compile(r"PROGRESS\s+(\d+)/(\d+)")
+PHASES = ("provisioning", "staging", "running", "grace")
+PHASE_SET = frozenset(PHASES)
+PHASE_RE = re.compile(r"^PHASE\s+(provisioning|staging|running|grace)(?:\s|$)")
 DEFAULT_INTERVAL = 30
 DEFAULT_SAMPLE_INTERVAL = 10.0
 UTIL_WIN_S = 600.0
@@ -645,6 +648,32 @@ def parse_progress(line: str) -> Optional[List[int]]:
     return [cur, tot] if tot > 0 else None
 
 
+def normalize_phase(raw: Optional[str], *, allow_none: bool = True) -> Optional[str]:
+    """校验并规范化临时主机心跳 phase（Python 3.8 兼容，#576）：允许 provisioning/staging/running/grace。"""
+    if raw is None:
+        if allow_none:
+            return None
+        raise ValueError("phase 不能为空")
+    if not isinstance(raw, str):
+        raise ValueError("phase 须为字符串")
+    s = raw.strip().lower()
+    if not s:
+        if allow_none:
+            return None
+        raise ValueError("phase 不能为空")
+    if s not in PHASE_SET:
+        raise ValueError("phase 无效（仅支持 {}）：{}".format("/".join(PHASES), raw))
+    return s
+
+
+def parse_phase(line: str) -> Optional[str]:
+    """从日志行解析 PHASE <provisioning|staging|running|grace> 阶段切换标记。"""
+    m = PHASE_RE.search(line)
+    if not m:
+        return None
+    return m.group(1).lower()
+
+
 def post_push(
     url: str,
     token: str,
@@ -706,6 +735,7 @@ class EphemeralTracker:
         unassign: bool = False,
         unassign_delay: float = 0.0,
         fail_grace: float = 0.0,
+        phase: Optional[str] = None,
         started_at: Optional[float] = None,
         accel: Optional[str] = None,
         cu_rate: Optional[float] = None,
@@ -722,6 +752,7 @@ class EphemeralTracker:
     ) -> None:
         delay = _validate_nonneg_seconds(unassign_delay, "unassign_delay")
         fgrace = _validate_nonneg_seconds(fail_grace, "fail_grace")
+        init_phase = normalize_phase(phase) or "running"
         check_drive_mount(drive_root, allow_unmounted=allow_unmounted)
         urls = _parse_url_items(url)
         if not urls:
@@ -785,6 +816,7 @@ class EphemeralTracker:
         self._released = False
         self._release_reason: Optional[str] = None
         self._grace_until: Optional[float] = None
+        self._phase: str = init_phase
         self._warned: set = set()
         # 10 秒高频轻采滑窗与运行期累计统计（均在 _lock 下维护；finish() 时冻结）
         self._bwin: Dict[str, List[Tuple[float, float]]] = {}
@@ -826,14 +858,40 @@ class EphemeralTracker:
             self._last_line = text[:LAST_LINE_MAX]
             self._log_mtime = now
 
+    @property
+    def phase(self) -> str:
+        """返回当前运行阶段（provisioning/staging/running/grace）。"""
+        with self._lock:
+            return self._phase
+
+    def _switch_phase_unlocked(self, phase: str) -> None:
+        """切换阶段的唯一入口（set_phase 与日志 PHASE 行共用，#576）：从准备阶段切回 running 时丢掉准备期留下的进度
+        （如下载打的 PROGRESS 1/1），免得看板把它当成训练已有步进、不再报 noprogress。"""
+        if phase == "running" and self._phase != "running":
+            self._progress = None
+        self._phase = phase
+
+    def set_phase(self, phase: str, *, push: bool = False) -> str:
+        """动态切换当前运行阶段（Notebook 或自定义脚本常用）；push=True 时立即触发一次在线心跳。"""
+        norm = normalize_phase(phase, allow_none=False)
+        assert norm is not None
+        with self._lock:
+            self._switch_phase_unlocked(norm)
+        if push and not self._finished:
+            self.push_once(closing=False)
+        return norm
+
     def feed_line(self, line: str) -> None:
-        """解析子进程输出的一行文本，更新 PROGRESS 与尾行。"""
+        """解析子进程输出的一行文本，更新 PROGRESS、PHASE 与尾行。"""
         clean = " ".join(str(line).splitlines()).strip()
         if not clean:
             return
         now = time.time()
         pr = parse_progress(clean)
+        ph = parse_phase(clean)
         with self._lock:
+            if ph is not None:                       # 先切阶段（切回 running 会清掉准备期进度），再记本行的进度：同一行带 PHASE 与 PROGRESS 时不丢（#576 审查）
+                self._switch_phase_unlocked(ph)
             if pr is not None:
                 self._progress = pr
             self._last_line = clean[:LAST_LINE_MAX]
@@ -933,6 +991,7 @@ class EphemeralTracker:
                 "ram_peak": ram_peak,
             }
             grace_until = self._grace_until if (not closing and self._status == "failed") else None
+            phase = self._phase if not closing else None
         payload: Dict[str, Any] = {
             "project": self.project,
             "host_id": self.host_id,
@@ -950,6 +1009,8 @@ class EphemeralTracker:
             "storage": storage,
             "jobs": [job],
         }
+        if phase is not None:
+            payload["phase"] = phase
         if grace_until is not None:
             payload["grace_until"] = round(grace_until, 3)
         if closing:
@@ -1189,6 +1250,7 @@ class EphemeralTracker:
             self._rc = int(rc)
             self._end_ts = now
             self._grace_until = grace_until
+            self._phase = "grace"
             self._released = False
             self._release_reason = None
             if eff_note:
@@ -1349,6 +1411,7 @@ def track(
     unassign: bool = False,
     unassign_delay: float = 0.0,
     fail_grace: float = 0.0,
+    phase: Optional[str] = None,
     started_at: Optional[float] = None,
     accel: Optional[str] = None,
     cu_rate: Optional[float] = None,
@@ -1375,6 +1438,7 @@ def track(
         unassign=unassign,
         unassign_delay=unassign_delay,
         fail_grace=fail_grace,
+        phase=phase,
         started_at=started_at,
         accel=accel,
         cu_rate=cu_rate,
@@ -2006,6 +2070,10 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="目标进程结束并上报终态后延迟释放运行时的宽限秒数（非负，>0 隐含启用自动释放；收到远程 stop 跳过延迟，默认 0）",
     )
     parser.add_argument("--started-at", type=float, default=None, help="实例启动 Unix 时间戳（缺省自动估算）")
+    parser.add_argument(
+        "--phase", default=None, choices=PHASES,
+        help="初始运行阶段（provisioning/staging/running/grace，缺省 running；非 running 阶段暂停 noprogress 告警与 ETA 推演，日志输出 PHASE <phase> 可动态切换）",
+    )
     parser.add_argument("--accel", default=None, help="硬件规格标签（如 T4 / A100 / TPU v6e1 / CPU，缺省自动识别）")
     parser.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")
     parser.add_argument("--allow-unmounted", action="store_true", help="跳过 --drive-root 的挂载点防呆校验（仅用于离线测试）")
@@ -2048,6 +2116,10 @@ def _build_tracker_from_args(ap: argparse.ArgumentParser, args: argparse.Namespa
         gpus = _parse_gpus(args.gpus)
     except ValueError as e:
         ap.error("--gpus 参数无效：{}".format(e))
+    try:
+        phase = normalize_phase(getattr(args, "phase", None))
+    except ValueError as e:
+        ap.error("--phase 参数无效：{}".format(e))
     return EphemeralTracker(
         url=resolve_urls(args.url),
         token=resolve_token(args.token),
@@ -2067,6 +2139,7 @@ def _build_tracker_from_args(ap: argparse.ArgumentParser, args: argparse.Namespa
         unassign=args.unassign,
         unassign_delay=unassign_delay,
         fail_grace=fail_grace,
+        phase=phase,
         started_at=args.started_at,
         accel=args.accel,
         cu_rate=args.cu_rate,

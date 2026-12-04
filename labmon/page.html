@@ -262,10 +262,13 @@ const barName = j => {
   return p && j.id.length > p.length && j.id.startsWith(p) ? j.id.slice(p.length) : j.id;
 };
 const jobT1 = j => j.status === "done" || j.status === "failed" ? j.end_ts : j.eta_ts;
+// 只给时间线画占用条用：临时主机准备阶段（#576）不推演 eta_ts，在跑的条画到“现在”、不消失；明细表的“结束 / 预计”仍用 jobT1，保持未知
+const barT1 = j => jobT1(j) ?? (j.status === "running" ? NOW : null);
 const jobT0 = j => j.status === "queued" ? j.plan_start_ts : j.start_ts ?? (j.end_ts && j.est_min ? j.end_ts - j.est_min * 60 : null);
 const jobFrac = j => j.progress ? j.progress[0] / j.progress[1] : j.dur_min ? Math.min(1, j.elapsed_min / j.dur_min) : 0;
 // 时间线上运行中的条写的百分比：现在线在条上的位置（开始 → 预计结束），与填色同一口径。步数进度只是当前这段的（多段任务、开头加载不打进度时与它差得远），写在悬停里。
 // 没有进度行也没有估时的（collect 写的 eta_source “无估时”，预计结束就是现在）不算百分比，条上写“无估时”
+const jPrep = j => { const ph = ephemeralPhase(j); return ph && ph.key !== "running" ? ph : null; };   // 临时主机非 running 阶段（#576）：条上写阶段，不写百分比
 const runFrac = j => { const a = jobT0(j), e = jobT1(j); return a != null && e > a ? Math.max(0, Math.min(1, (NOW - a) / (e - a))) : 0; };
 // 各类任务的 实际/估时（worker 的 duration 给的依据；依据里没写比值的补上）
 const ratioText = x => `${x.cls}：${x.src}${x.src.includes("×") ? "" : `，约 ×${f1(x.k, 2)}`}`;
@@ -437,9 +440,10 @@ function topline() {
     if (h.returned) return `<span class="nw mut" ${tip(`${fullLine}已归还（${ts(h.returned)}），不再连接；还有任务没跑完`)}><span class="cdot" style="background:var(--faint)"></span> ${esc(shortName)} · 已归还</span>`;
     if (h.ephemeral) {
       const cv = h.ok ? cpuView(h) : null, up = ephemeralUptime(h, NOW), st = ephemeralState(h, NOW), rt = ephemeralRateHtml(h, "mut sm");
-      const dotCol = st.kind === "grace" ? "var(--warn)" : h.ok ? "var(--ok)" : st.kind === "released" ? "var(--faint)" : st.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)";
-      const tStr = fullLine + (st.kind === "grace" ? st.tip + (h.started_at ? "\n" + up.tip : "") : h.ok ? "临时主机在线" + (h.started_at ? "\n" + up.tip : "") + (cv?.has ? "\n" + cv.tip : "") : st.tip);
-      const stTag = st.kind === "grace" ? ` <span class="badge ${st.badgeCls}">${esc(st.label)}</span>` : h.ok ? "" : ` <span class="badge ${st.badgeCls}">${esc(st.short)}</span>`;
+      const warnSt = st.kind === "grace" || st.kind === "phase";
+      const dotCol = warnSt ? "var(--warn)" : h.ok ? "var(--ok)" : st.kind === "released" ? "var(--faint)" : st.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)";
+      const tStr = fullLine + (warnSt ? st.tip + (h.started_at ? "\n" + up.tip : "") : h.ok ? "临时主机在线" + (h.started_at ? "\n" + up.tip : "") + (cv?.has ? "\n" + cv.tip : "") : st.tip);
+      const stTag = warnSt ? ` <span class="badge ${st.badgeCls}">${esc(st.label)}</span>` : h.ok ? "" : ` <span class="badge ${st.badgeCls}">${esc(st.short)}</span>`;
       return `<span class="nw"${st.kind === "released" ? ' style="opacity:.72"' : ""} ${tip(tStr)}><span class="cdot" style="background:${dotCol}"></span> ${esc(shortName)} ${ephemeralBadge(h)}${rt ? " " + rt : ""}${stTag}</span>`;
     }
     const cv = h.ok ? cpuView(h) : null, opL = !h.ok ? hostOpLabel(h) : "";
@@ -487,7 +491,8 @@ function kpis() {
   // 全部完成与里程碑余量
   const next = (D.markers || []).filter(m => m.ts > NOW).sort((a, b) => a.ts - b.ts)[0];
   const end = D.all_done_ts;
-  let meter = "", sub = end ? `剩余约 ${dur(end - NOW)}` : D.no_work_since ? `<span ${tip(noWorkTip(D.no_work_since))}>${NO_WORK}</span>` : "没有未完成的任务";
+  const prepping = D.lanes.some(l => l.prep && l.unfinished && !l.paused);   // 临时主机还在准备（#576）：完成时刻未知
+  let meter = "", sub = end ? `剩余约 ${dur(end - NOW)}` : prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? `<span ${tip(noWorkTip(D.no_work_since))}>${NO_WORK}</span>` : "没有未完成的任务";
   if (next && end) {
     const f = (end - NOW) / (next.ts - NOW), late = f > 1;
     meter = segBar([{w: Math.min(100, f * 100), bg: late ? "var(--bad)" : "var(--accent)"}], {cls: "meter", tip: `现在 → 全部完成 ${ts(end)} → ${next.label} ${ts(next.ts)}`});
@@ -691,8 +696,8 @@ const GAP_S = 600;
 let EV = {events: {}, occ: {}, colors: {}};   // 经 serve 打开时取 events.json：主机 30 天事件、同机别的项目的占用与配色（本项目的存储在快照的 storage）
 const evs = h => EV.events?.[h] || [];
 tlInit({get: (k, d) => LS.get(k, d), set: (k, v) => LS.set(k, v), now: () => NOW, draw: () => drawTimeline(),
-  all: () => { const js = D.jobs.filter(j => !inPool(j)); return tlSpan([...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)], [...js.map(jobT1).filter(Boolean), ...(D.hosts || []).map(ephemeralTtlEnd).filter(Boolean)]); },
-  near: () => D.jobs.filter(j => !inPool(j)).map(j => [jobT0(j), jobT1(j), j.status === "running" || j.status === "queued"])});
+  all: () => { const js = D.jobs.filter(j => !inPool(j)); return tlSpan([...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)], [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(ephemeralTtlEnd).filter(Boolean)]); },
+  near: () => D.jobs.filter(j => !inPool(j)).map(j => [jobT0(j), barT1(j), j.status === "running" || j.status === "queued"])});
 
 // 临时指令事件 → {act, okind, target, until, at, glob}：worker 记事件时就带这些字段；glob 是项目级的（所有主机，serve.proj_events 标的），
 // 与这台单独下的同种指令各自配对增撤
@@ -914,7 +919,7 @@ function drawTimeline() {
     const lanes = D.lanes.filter(l => l.host === h.id && !l.missing), ran = (l, hid) => att.some(x => x.lane === l.id && (x.host || l.host) === hid && win(x.t0, x.t1));
     const vis = [];
     for (const l of lanes) {
-      const inWin = l.unfinished || rowJobs(l, h.id).some(j => win(jobT0(j), jobT1(j))) || ran(l, h.id);
+      const inWin = l.unfinished || rowJobs(l, h.id).some(j => win(jobT0(j), barT1(j))) || ran(l, h.id);
       if (showAll) vis.push(l);
       else if (foldDone && l.done_lane) hiddenDone++;
       else if (tlLockFlag(`lane:${h.id}:${l.id}`, inWin)) vis.push(l);
@@ -922,7 +927,7 @@ function drawTimeline() {
     }
     // 清单已搬到别的主机、这台还在跑完手上那一格（#100），或交回算力池的清单在这台跑过、在跑的（#99）：照这条车道另起一行挂在这台下面，只画这台的那几格
     const left = D.lanes.filter(l => l.host !== h.id && (rowJobs(l, h.id).length || att.some(x => x.lane === l.id && x.host === h.id)));
-    const away = left.filter(l => showAll || tlLockFlag(`away:${h.id}:${l.id}`, rowJobs(l, h.id).some(j => j.status === "running" || win(jobT0(j), jobT1(j))) || ran(l, h.id)));
+    const away = left.filter(l => showAll || tlLockFlag(`away:${h.id}:${l.id}`, rowJobs(l, h.id).some(j => j.status === "running" || win(jobT0(j), barT1(j))) || ran(l, h.id)));
     hidden += left.length - away.length;
     return [h, [...vis, ...away.map(l => ({...l, away: h.id}))]];
   }).filter(([, vis]) => vis.length);
@@ -935,7 +940,7 @@ function drawTimeline() {
     : hf === "run" ? allShown.filter(hostRunning)
     : allShown.filter(([h]) => h.id === hf.slice(2));
   // 车道名右边用计划项配色的圆点标出这段时间里它跑的计划项：图上不止一个计划项时才画（只有一个时标题旁已列出）
-  const gsOf = l => laneGroups(rowJobs(l, l.away || l.host).filter(j => win(jobT0(j), jobT1(j))));
+  const gsOf = l => laneGroups(rowJobs(l, l.away || l.host).filter(j => win(jobT0(j), barT1(j))));
   const multi = tlLockFlag("multi", new Set(shown.flatMap(([, vis]) => vis.flatMap(gsOf))).size > 1);
   const pks = new Map();
   const packOf = l => { const k = (l.away || l.host) + "\0" + l.id; if (!pks.has(k)) pks.set(k, parPack(l, rowJobs(l, l.away || l.host))); return pks.get(k); };
@@ -1177,7 +1182,7 @@ const PAR_LAY = {base: 24, step: 14, hi: 4, softH: 66, maxH: 86, pad: 6, minStep
 function parPack(l, js) {
   const k = new Map();
   if (!(l.par > 1)) return {n: 1, total: 1, cap: 1, over: false, h: 24, k};
-  const xs = js.map(j => ({id: j.id, t0: jobT0(j), t1: jobT1(j)})).filter(x => x.t0 != null && x.t1 != null);
+  const xs = js.map(j => ({id: j.id, t0: jobT0(j), t1: barT1(j)})).filter(x => x.t0 != null && x.t1 != null);
   const lay = tlRowLayout(tlPack(xs), {...PAR_LAY, cap: Math.min(l.par, 10)});
   xs.forEach(x => k.set(x.id, x.k));
   return {...lay, k};
@@ -1231,7 +1236,7 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
     let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(j.status, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" ${tip(tt)}`);
     if (w > 56 && th >= 13) {     // 超 4 道压细后不写字，悬停照给完整信息（#178）
       // 占位任务的斜纹已表明暂停，只加 ⏸；挂起的是在跑的任务被 SIGSTOP，写明
-      const lab = barName(j) + (j.status !== "running" || j.hold || j.suspended ? "" : j.overrun_min ? " · 超估时" : j.eta_source === "无估时" ? " · 无估时" : ` · ${Math.round(runFrac(j) * 100)}%`);
+      const lab = barName(j) + (j.status !== "running" || j.hold || j.suspended ? "" : j.overrun_min ? " · 超估时" : j.eta_source === "无估时" ? " · 无估时" : jPrep(j) ? ` · ${jPrep(j).label}` : ` · ${Math.round(runFrac(j) * 100)}%`);
       out += `<text x="${xa + 5}" y="${yy + bh / 2 + 4}" style="pointer-events:none;fill:${j.status === "done" && !j.hold ? "#fff" : "var(--fg)"}">${esc(fit(lab, w - 10, j.hold ? "⏸ " : j.suspended ? "⏸ 挂起 · " : true))}</text>`;
     }
     return out + "</g>";
@@ -1239,7 +1244,7 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
   let beyond = null;
   const over = [];
   for (const j of js) {
-    const a0 = jobT0(j), e0 = jobT1(j);
+    const a0 = jobT0(j), e0 = barT1(j);
     if (a0 == null || e0 == null) continue;
     if (e0 > c.t1 && j.status !== "done") beyond = Math.max(beyond || 0, e0);
     if (e0 < c.t0 || a0 > c.t1) continue;
@@ -1352,6 +1357,11 @@ function runningCard() {
       <div class="row"><span class="sm" style="color:var(--warn);font-weight:600">⏸ 暂停中</span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
         <span class="sm nw">已等 <b>${dur(j.elapsed_min * 60)}</b>${j.deps ? ` · 预计 ${tsNear(j.eta_ts)} 放行` : ""}</span></div>
       <div class="sm mut ell" style="margin-top:3px">${esc(j.last_line || "等条件放行")}</div></div>`;
+    const ph = ephemeralPhase(j);
+    if (ph && ph.key !== "running") return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)}\n阶段：${ph.label}（暂停 noprogress 告警与 ETA 推演）` + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
+      <div class="row">${ephemeralPhaseBadge(j)}<span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
+        <span class="sm nw mut">暂不推演 ETA</span></div>
+      <div class="sm mut ell" style="margin-top:3px">${esc(j.last_line || `当前处于${ph.label}阶段，进入 running 后恢复 ETA 推演与停滞判定`)}</div></div>`;
     const f = jobFrac(j), sp = (j.speed || []).filter(p => p[0] >= NOW - 6 * 3600);
     return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已用 ${dur(j.elapsed_min * 60)}\n预计结束依据：${j.eta_source}` + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
       <div class="row"><span class="dot" style="background:${gcolor(j.group)}"></span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
@@ -1378,17 +1388,18 @@ function runCompact(run) {
   }
   const closed = SS.get("rclosed", []), lane = j => D.lanes.find(l => l.id === j.lane) || {id: j.lane, label: j.lane, host: ""};
   const row = j => {
-    const l = lane(j), ln = jobLane(j, l), f = jobFrac(j), c = gcolor(j.group);
+    const l = lane(j), ln = jobLane(j, l), f = jobFrac(j), c = gcolor(j.group), ph = ephemeralPhase(j), inPrep = !!(ph && ph.key !== "running");
     const sp = (j.speed || []).filter(p => p[0] >= NOW - 6 * 3600);
-    const tt = `${j.id}（${ln}）\n开始 ${ts(j.start_ts)} · 已用 ${dur(j.elapsed_min * 60)}` + (j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
-      + (sp.length >= 2 ? `\n速度 现在 ${f1(j.rate_per_min, 1)} · 近 ${dur(NOW - sp[0][0])} 均 ${f1(avg(sp.map(p => p[1])), 1)} 步/分` : "")
-      + (j.hold ? holdLine(j) || "\n等条件放行" : j.suspended ? "\n进程被 SIGSTOP 挂起，kill -CONT 恢复" : j.eta_source ? `\n预计结束 ${ts(j.eta_ts)}（依据：${j.eta_source}）` : "")
+    const tt = `${j.id}（${ln}）\n开始 ${ts(j.start_ts)}` + (inPrep ? `\n阶段：${ph.label}（暂停 noprogress 告警与 ETA 推演）` : ` · 已用 ${dur(j.elapsed_min * 60)}`)
+      + (!inPrep && j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
+      + (!inPrep && sp.length >= 2 ? `\n速度 现在 ${f1(j.rate_per_min, 1)} · 近 ${dur(NOW - sp[0][0])} 均 ${f1(avg(sp.map(p => p[1])), 1)} 步/分` : "")
+      + (inPrep ? "" : j.hold ? holdLine(j) || "\n等条件放行" : j.suspended ? "\n进程被 SIGSTOP 挂起，kill -CONT 恢复" : j.eta_source ? `\n预计结束 ${ts(j.eta_ts)}（依据：${j.eta_source}）` : "")
       + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "")
       + (j.last_line ? "\n" + j.last_line : "");
-    const right = j.hold ? `<span style="color:var(--warn)">⏸ 已等 ${dur(j.elapsed_min * 60)}</span>` : j.suspended ? `<span style="color:var(--warn)">⏸ 挂起 · 停在 ${tsNear(j.log_mtime)}</span>`
+    const right = inPrep ? `<span style="color:var(--warn)">${esc(ph.label)} · 暂不推演</span>` : j.hold ? `<span style="color:var(--warn)">⏸ 已等 ${dur(j.elapsed_min * 60)}</span>` : j.suspended ? `<span style="color:var(--warn)">⏸ 挂起 · 停在 ${tsNear(j.log_mtime)}</span>`
       : j.overrun_min ? `<span style="color:var(--warn)">超估时 +${dur(j.overrun_min * 60)}</span>` : `剩 <b>${dur(j.remaining_min * 60)}</b> · ${tsNear(j.eta_ts)}`;
     return `<div class="jr" ${tip(tt)}><span class="mono ell">${esc(barName(j))}</span><span class="sm mut ell hide-sm">${esc(ln)}</span>
-      ${segBar([{w: (j.hold ? 0 : f) * 100, bg: j.suspended ? "var(--muted)" : c, cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "margin:0"})}
+      ${segBar([{w: (j.hold || inPrep ? 0 : f) * 100, bg: j.suspended ? "var(--muted)" : c, cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "margin:0"})}
       <span class="sm num ell" style="text-align:right">${right}</span></div>`;
   };
   let s = "";
@@ -1484,8 +1495,9 @@ function resourcesCardInner() {
     const sh = !h.ephemeral && !wd && h === firstShared ? sg.dirs || [] : [], loc = h.ephemeral ? null : sg.local?.[h.id], lb = loc ? (loc.cache || 0) + (loc.scratch || 0) : 0;
     if (wd || sh.length || loc) chips.push(storageChip(sg, sh, loc, lb, wd));
     const ephSt = h.ephemeral ? ephemeralState(h, NOW) : null, opL = !h.ok && !h.ephemeral ? hostOpLabel(h) : "";
-    const dotCol = ephSt?.kind === "grace" ? "var(--warn)" : h.ok ? "var(--ok)" : h.ephemeral ? (ephSt.kind === "released" ? "var(--faint)" : ephSt.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)") : opL ? "var(--warn)" : "var(--bad)";
-    const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : opL ? hostOpTip(h) : h.error || "失败")}></span> ${esc(h.label)}${opL ? " " + hostOpBadge(h) : ""}${h.ephemeral ? " " + ephemeralBadge(h) + (ephSt.kind === "grace" ? ` <span class="badge ${ephSt.badgeCls}" ${tip(ephSt.tip)}>${esc(ephSt.label)}</span>` : h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
+    const ephWarn = ephSt?.kind === "grace" || ephSt?.kind === "phase";
+    const dotCol = ephWarn ? "var(--warn)" : h.ok ? "var(--ok)" : h.ephemeral ? (ephSt.kind === "released" ? "var(--faint)" : ephSt.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)") : opL ? "var(--warn)" : "var(--bad)";
+    const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : opL ? hostOpTip(h) : h.error || "失败")}></span> ${esc(h.label)}${opL ? " " + hostOpBadge(h) : ""}${h.ephemeral ? " " + ephemeralBadge(h) + (ephWarn ? ` <span class="badge ${ephSt.badgeCls}" ${tip(ephSt.tip)}>${esc(ephSt.label)}</span>` : h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
     out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">没有数据</div>`], h.pool_label || ""));
   }
   return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">资源</span><span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>

@@ -14,6 +14,7 @@ from . import agent as AG
 from . import borrow as B
 from . import collect as C
 from . import disk as DK
+from . import ephemeral as EP
 from . import fleet as F
 from . import lease as LS
 from . import platform as PF
@@ -762,6 +763,8 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
         head += "：看板没在采集，告诉用户（会话不重启看板）"
     if snap.get("all_done_ts"):
         head += f"；预计全部跑完 {fmt_time(snap['all_done_ts'])}"
+    elif any(ln.get("prep") and ln.get("unfinished") and not ln.get("paused") for ln in snap.get("lanes") or []):
+        head += "；临时主机还在准备，全部跑完时刻暂不推演"   # #576：准备期完成时刻未知
     if snap.get("no_work_since"):
         head += f"；暂时没实验（{fmt_time(snap['no_work_since'])} 起）"
     o.p(head)
@@ -778,11 +781,17 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
         if h.get("pool"):                          # 算力池（#24）：合成主机，没有卡；连没连上看代读池车道的那台
             o.p(f"  {name}：交给池、还没放到哪台的清单在这里等" + ("" if h.get("ok") else f"；这一轮没读到池里的清单（{h.get('error') or '代读的主机连不上'}）"))
             continue
-        if h.get("ephemeral"):                     # 推模式临时主机（#213、#366、#570）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
+        if h.get("ephemeral"):                     # 推模式临时主机（#213、#366、#570、#576）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
             if h.get("ok"):
                 gu = h.get("grace_until")
                 now_t = snap.get("generated") or time.time()
-                st = f"在线（失败保修中，剩 {fmt_dur(float(gu) - now_t)}）" if (gu is not None and float(gu) > now_t) else "在线"
+                ph = EP.effective_phase(h.get("phase"), online=True, grace_until=gu)
+                if gu is not None and float(gu) > now_t:
+                    st = f"在线（失败保修中，剩 {fmt_dur(float(gu) - now_t)}）"
+                elif not EP.is_running_phase(ph):
+                    st = f"在线（{EP.phase_label(ph)}）"
+                else:
+                    st = "在线"
             elif h.get("released"):
                 st = f"已释放（{h['release_reason']}）" if h.get("release_reason") else "已释放"
             else:
@@ -830,8 +839,9 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
         o.p("运行中：")
     for j in run:
         host = (lanes.get(j.get("lane")) or {}).get("host")
-        bits = [f"进度 {j['progress'][0]}/{j['progress'][1]}" if j.get("progress") else "没有进度行",
-                f"已跑 {fmt_dur(j['elapsed_min'] * 60)}" if j.get("elapsed_min") is not None else "",
+        in_prep = bool(j.get("phase") and not EP.is_running_phase(j.get("phase")))
+        bits = [f"阶段：{EP.phase_label(j['phase'])}（暂不推演 ETA）" if in_prep else (f"进度 {j['progress'][0]}/{j['progress'][1]}" if j.get("progress") else "没有进度行"),
+                f"已跑 {fmt_dur(j['elapsed_min'] * 60)}" if (not in_prep and j.get("elapsed_min") is not None) else "",
                 f"预计 {fmt_time(j['eta_ts'])} 结束（{j.get('eta_source') or '—'}）" if j.get("eta_ts") else "",
                 f"超估时 {fmt_dur(j['overrun_min'] * 60)}" if j.get("overrun_min") else "",
                 "挂起中（SIGSTOP）" if j.get("suspended") else "",
