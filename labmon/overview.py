@@ -48,7 +48,7 @@ from .collect import eta_by_progress, write_page
 from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
-from .state import _lock as _state_lock, append_row, file_sig, load_json, parse_rows, JSONL_INDEX_LOCK, jsonl_at, jsonl_index, jsonl_index_drop, read_rows_since, rows_with, save_json, snapshot, state_dir, usage_file, usage_hosts, usage_since, write_atomic
+from .state import _lock as _state_lock, append_row, append_rows, file_sig, load_json, parse_rows, JSONL_INDEX_LOCK, jsonl_at, jsonl_index, jsonl_index_drop, read_rows_since, rows_with, save_json, snapshot, state_dir, usage_file, usage_hosts, usage_since, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
 from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, person_use, pool_backlog, shared_host_of
@@ -1545,27 +1545,40 @@ LOG_SKIP = {"start", "grant", "done", "end", "failed"}   # 这几类项目快照
 _KEEP_LOCK = threading.Lock()                            # Agent sync 线程与 overview 采集线程并发写 hostlog/usage 时的互斥锁
 
 
+_LOG_SEEN: dict[str, tuple] = {}     # _keep_log 上一批（#610）：路径 → (写完后的 file_sig, 上一批各条的规范串)；签名对不上（别处改写过）就不用
+
+
+def _log_key(e: dict) -> str:
+    """一条事件去重用的规范串（键排序），与落盘时的键顺序无关。"""
+    return json.dumps(e, ensure_ascii=False, sort_keys=True)
+
+
 def _keep_log(sd: Path, hid: str, events: list[dict], t: float) -> None:
     """把 worker 事件续写进本机 hostlog/<主机>.jsonl，存 30 天：
-    worker 重启只留 2000 行、换容器会丢，项目页时间线要靠这里解释空档（drain、等待原因、队列结束等）。"""
+    worker 重启只留 2000 行、换容器会丢，项目页时间线要靠这里解释空档（drain、等待原因、队列结束等）。
+    只追加：worker 每轮带回最后 100 条，绝大多数上一轮见过（文件签名没变时直接认），其余按时刻在文件的 t 索引里取同一时刻的几行比
+    （state.rows_with，行不必按时刻有序：Agent 重放的旧事件照样认得出）。30 天修剪与用量文件同一口径：首行早于保留期一天以上时整理一次
+    （state.append_rows，#610）；写到一半的坏行整理时丢掉。"""
     if not events:
         return
     with _KEEP_LOCK:
         f = sd / "hostlog" / f"{hid}.jsonl"
-        old = f.read_text().splitlines() if f.exists() else []
-        seen = set(old)
-        new = [json.dumps(e, ensure_ascii=False, sort_keys=True) for e in events
-               if e.get("kind") not in LOG_SKIP and (e.get("t") or 0) >= t - LOG_KEEP_S]
-        new = [l for l in dict.fromkeys(new) if l not in seen]
-        if not new:
+        cand: dict[str, dict] = {}
+        for e in events:
+            if e.get("kind") not in LOG_SKIP and (e.get("t") or 0) >= t - LOG_KEEP_S:
+                cand.setdefault(_log_key(e), e)
+        if not cand:
             return
-        f.parent.mkdir(parents=True, exist_ok=True)
-        if len(old) > 3000:                               # 偶尔整理一次：去掉 30 天前的；写到一半的坏行（服务被杀时）一并丢掉
-            keep = [l for l in old + new for r in parse_rows(l) if (r.get("t") or 0) >= t - LOG_KEEP_S]
-            write_atomic(f, "\n".join(keep) + "\n")
-        else:
-            with open(f, "a") as fh:
-                fh.write("\n".join(new) + "\n")
+        sig = file_sig(f)
+        hit = _LOG_SEEN.get(str(f))
+        seen = set(hit[1]) if hit is not None and sig is not None and hit[0] == sig else set()
+        look = {cand[k]["t"] for k in cand if k not in seen}
+        if look and sig is not None:
+            seen |= {_log_key(r) for r in rows_with(f, "t", look)}
+        new = [cand[k] for k in cand if k not in seen]
+        if new:
+            append_rows(f, new, LOG_KEEP_S, t)
+        _LOG_SEEN[str(f)] = (file_sig(f), set(cand))
 
 
 USAGE_KEEP_S = 30 * 86400

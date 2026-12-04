@@ -3491,7 +3491,8 @@ class StateFilesTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_keep_log_skips_broken_line(self):
-        # 主机日志超过 3000 行整理时遇到写了一半的行（服务被杀在写的半途）：丢掉它，不抛异常让整轮采集失败
+        # 主机日志末尾有写了一半的行（服务被杀在写的半途）：新事件另起一行续上、不被它连累，读时跳过它，不抛异常让整轮采集失败；
+        # 只追加后（#610）半行留到一天一次的整理时才丢
         sd = state_dir()
         f = sd / "hostlog" / "h.jsonl"
         f.parent.mkdir(parents=True)
@@ -3500,7 +3501,7 @@ class StateFilesTest(unittest.TestCase):
         O._keep_log(sd, "h", [{"t": t, "kind": "override", "msg": "new"}, {"t": t - 40 * 86400, "kind": "override", "msg": "old"}], t)
         rows = load_rows(f)
         self.assertEqual((len(rows), rows[-1]["msg"]), (3002, "new"))
-        self.assertEqual(len(f.read_text().splitlines()), 3002)
+        self.assertEqual(f.read_text().splitlines()[-2:], ['{"t": 1, "kind": "wa', json.dumps({"t": t, "kind": "override", "msg": "new"}, ensure_ascii=False)])
 
     def test_put_only_counted_when_written(self):
         # worker 目录还没建（没 start 过）时 sched.json 写不进去：不记成已发，目录出现后那一轮补写；之后内容不变不再写

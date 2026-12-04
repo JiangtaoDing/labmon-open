@@ -450,15 +450,20 @@ def iter_cached_rows(path: Path) -> Iterator[dict]:
 
 
 def append_rows(path: Path, rows: list[dict], keep: float | None = None, t: float = 0, slack: float = 86400) -> None:
-    """批量续写多行；rows 为空时直接返回。keep 不为 None 时按保留期整理（首行比保留期还早 slack 秒时去掉保留期以前的，按 t，小时累计按 h）。
+    """批量续写多行；rows 为空时直接返回。文件末尾有写到一半的半行时先补换行，半行留作坏行（读时跳过、整理时丢掉）。
+    keep 不为 None 时按保留期整理（首行比保留期还早 slack 秒时去掉保留期以前的，按 t，小时累计按 h）。
     同一文件的续写与整理在进程内按路径互斥：整理是“读全文 → 修剪 → 覆盖”，不锁的话别的线程同时追加的行会丢。"""
     if not rows:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
     with _lock(path):
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(text)
+        with open(path, "a+b") as fh:
+            if fh.seek(0, os.SEEK_END) > 0:       # 上次写到一半被打断（服务被杀）留下没换行的半行：先补个换行，别把这批第一行接在它后面一起变成坏行
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    text = "\n" + text
+            fh.write(text.encode("utf-8"))
         if keep is None:
             return
         with open(path, encoding="utf-8") as fh:
