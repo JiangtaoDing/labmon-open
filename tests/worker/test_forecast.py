@@ -478,6 +478,21 @@ class HistLogTest(UnitBase):
         w.queue_durs([])
         self.assertNotEqual(w.durs_key, k0)
 
+    def test_waiting_unit_request_replans(self):
+        """等着的单元申请不在清单里：同类有新行、它的预计时长变了，推演当轮重推（不等 FORECAST_EVERY）。"""
+        now = time.time()
+        self.hosts.usage("h0", [usage_row("u_s1", "p", now - 1200, now - 600, est_min=10, rc="0")])
+        w = self.w
+        w.reload_hist()
+        r = self.req(name="u_s2", est_min=10)
+        w.forecast([], [r], {}, now, self.m.POLICY)
+        k0 = w.plan_key
+        self.hosts.usage("h0", [usage_row("u_s3", "p", now - 4500, now - 300, est_min=10, rc="0")])
+        w.reload_hist()
+        r = self.req(name="u_s2", est_min=10)
+        w.forecast([], [r], {}, now + 1, self.m.POLICY)
+        self.assertNotEqual(w.plan_key, k0)
+
     def test_decay_acc_window(self):
         """30 天窗口：worker 一直开着，累计进去的行滑出窗口后不再计（与整份重算时的过滤一样）。"""
         import random

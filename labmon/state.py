@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 
 from .worker.pure import file_sig, parse_jsonl as parse_rows  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import read_jsonl_chunk as _read_jsonl_from  # 按偏移追读（与 worker 的 load_hist 共用，#612）；测试按这个名字打桩
 
 _SNAP_CACHE_LOCK = threading.Lock()
 _SNAP_CACHE_MAX = 16
@@ -256,26 +257,6 @@ def _parse_jsonl_chunk(chunk: bytes, offset: int) -> tuple[int, tuple[dict, ...]
         rem = chunk
     tail = _intern_rows(parse_rows(rem.decode("utf-8", errors="replace"))) if rem else ()
     return new_offset, complete, tail
-
-
-def _read_jsonl_from(path: Path, offset: int = 0, expect_ino: int | None = None) -> tuple[tuple[int, int, int] | None, bytes | None, bool]:
-    """以二进制模式从 offset 起读取 JSONL 字节块，返回 (sig, chunk, stable)。
-    - expect_ino 指定且打开后 inode 变化或文件小于 offset 时，返回 (sig, None, False) 指示回退全量重读；
-    - stable 为真表示读前读后 fstat 一致，可安全写入缓存。"""
-    try:
-        with open(path, "rb") as f:
-            st1 = os.fstat(f.fileno())
-            sig1 = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
-            if expect_ino is not None and (st1.st_ino != expect_ino or st1.st_size < offset):
-                return sig1, None, False
-            if offset > 0:
-                f.seek(offset)
-            chunk = f.read()
-            st2 = os.fstat(f.fileno())
-            sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
-            return sig2, chunk, (sig1 == sig2)
-    except OSError:
-        return None, None, False
 
 
 def cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[dict, ...], tuple[dict, ...], bool]:

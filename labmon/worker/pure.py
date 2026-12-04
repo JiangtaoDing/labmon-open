@@ -259,27 +259,38 @@ def parse_jsonl(text):
     return out
 
 
-def scan_jsonl(path, offset=0, expect_ino=None):
-    """只追加的 JSONL 按字节偏移增量读（唯一实现，#609、#612；看板 state 与 worker 的 load_hist 共用）：从 offset 起读到最后一个完整行，
-    返回 (sig, 读完的完整行末尾偏移, [(行首偏移, 行)], stable)。sig 同 file_sig；stable 为真表示读前读后文件没变，可以缓存。
-    读不到返回 (None, offset, None, False)；expect_ino 指定而 inode 变了或文件比 offset 短（被整理重写过）时行为 None，调用方从头重读。
-    末尾没写完的半行不读、偏移不越过它；坏行与非字典行跳过。文件只追加时已读行的偏移一直有效。"""
+def read_jsonl_chunk(path, offset=0, expect_ino=None):
+    """只追加的 JSONL 从字节偏移 offset 起读到文件尾（唯一实现：worker 的 scan_jsonl 与看板 state.cached_rows_state 共用，#509、#612）：返回 (sig, 字节块, stable)。
+    sig 同 file_sig（读完时的）；stable 为真表示读前读后 fstat 一致，可以缓存。expect_ino 指定而 inode 变了或文件比 offset 短（被整理重写过）时
+    返回 (读前的 sig, None, False)，调用方从头重读；读不到返回 (None, None, False)。"""
     try:
         with open(path, "rb") as fh:
             st1 = os.fstat(fh.fileno())
-            sig = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
+            sig1 = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
             if expect_ino is not None and (st1.st_ino != expect_ino or st1.st_size < offset):
-                return sig, offset, None, False
-            fh.seek(offset)
+                return sig1, None, False
+            if offset > 0:
+                fh.seek(offset)
             chunk = fh.read()
             st2 = os.fstat(fh.fileno())
     except OSError:
-        return None, offset, None, False
+        return None, None, False
     sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
+    return sig2, chunk, sig1 == sig2
+
+
+def scan_jsonl(path, offset=0, expect_ino=None):
+    """只追加的 JSONL 按字节偏移增量读完整的行（#609、#612；worker 的 load_hist 用，读取经 read_jsonl_chunk）：从 offset 起读到最后一个完整行，
+    返回 (sig, 读完的完整行末尾偏移, [(行首偏移, 行)], stable)。sig 同 file_sig；stable 为真表示读前读后文件没变，可以缓存。
+    读不到返回 (None, offset, None, False)；expect_ino 指定而 inode 变了或文件比 offset 短（被整理重写过）时行为 None，调用方从头重读。
+    末尾没写完的半行不读、偏移不越过它；坏行与非字典行跳过。文件只追加时已读行的偏移一直有效。"""
+    sig2, chunk, stable = read_jsonl_chunk(path, offset, expect_ino)
+    if chunk is None:
+        return sig2, offset, None, False
     last = chunk.rfind(b"\n")
     out = []
     if last < 0:
-        return sig2, offset, out, sig == sig2
+        return sig2, offset, out, stable
     pos = offset
     for line in chunk[:last].split(b"\n"):
         at = pos
@@ -292,7 +303,7 @@ def scan_jsonl(path, offset=0, expect_ino=None):
             continue
         if isinstance(r, dict):
             out.append((at, r))
-    return sig2, offset + last + 1, out, sig == sig2
+    return sig2, offset + last + 1, out, stable
 
 
 # ---------- 清单与任务名 ----------
