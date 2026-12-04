@@ -104,9 +104,11 @@ def make_queue(root: Path, lock_pid: int, cur_pid: int) -> None:
 
 
 def write_config(d: Path, root: Path, out: Path, host_extra: str = "") -> Path:
-    """项目配置：本机主机 here、一条队列 q（训练方）、计划项 A / B、一个里程碑。"""
+    """项目配置：本机主机 here、一条队列 q（训练方）、计划项 A / B、一个里程碑。
+    整份原子替换（新 inode）：同一用例里连写两次、大小又相同时，配置缓存按 file_sig 也能认出变了（#628）。"""
+    from labmon.state import write_atomic
     cfg = d / "monitor.toml"
-    cfg.write_text(f"""
+    write_atomic(cfg, f"""
 title = "测试监控"
 out_dir = "{out}"
 [[hosts]]

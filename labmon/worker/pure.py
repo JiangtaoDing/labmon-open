@@ -238,6 +238,8 @@ def standalone_project_root(root, data_root, user_root_prefix=None):
 def file_sig(path, *, strict=False):
     """文件变没变的签名 (inode, 修改时刻纳秒, 大小)。按文件缓存读出内容的都拿它比：
     只比 st_mtime 时同一时间戳粒度里连写两次会漏读第二次（#31）。
+    同一粒度里原地改写且大小不变时三项都不变，所以程序（含测试）改写缓存读的文件一律用 state.write_atomic：
+    临时文件在旧文件还在时分配，inode 必与缓存里的不同（#628）。
     strict=False 时读不到返回 None（看板侧）；strict=True 时抛 OSError（worker 侧 fsig）。"""
     try:
         st = os.stat(path)

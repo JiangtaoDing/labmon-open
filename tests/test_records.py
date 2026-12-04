@@ -548,6 +548,14 @@ class SinglePassRecordsAndLayerCachesTest(unittest.TestCase):
         ST.write_atomic(hf, '[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\n'
                             '[pools.p1]\nhosts = ["h1"]\nmembers = ["alice", "bob"]\n')
         self.assertEqual(CF.pools()["p1"]["members"], ["alice", "bob"])
+        # #628：整份原子替换得到新 inode，改前改后大小相同、修改时刻也相同（同一时间戳粒度里连改）也立即生效
+        pinned = hf.stat().st_mtime_ns
+        for members in ('["carol", "dave"]', '["erin", "fred"]'):
+            ST.write_atomic(hf, '[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\n'
+                                f'[pools.p1]\nhosts = ["h1"]\nmembers = {members}\n')
+            os.utime(hf, ns=(pinned, pinned))
+            self.assertEqual(CF._read_toml(hf)["pools"]["p1"]["members"], json.loads(members))
+            self.assertEqual(CF.pools()["p1"]["members"], json.loads(members))
 
         # 3) projects.registered() / meta() / archived() / archived_rows() 缓存命中、防污染与动态变更失效
         pdir = PJ.root() / "proj-a"

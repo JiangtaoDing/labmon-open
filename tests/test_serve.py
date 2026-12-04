@@ -32,7 +32,7 @@ from labmon import waits as W  # noqa: E402
 from labmon.config import load, stale_limit  # noqa: E402
 from labmon.health import DOWN_S, link_step  # noqa: E402
 from labmon.records import log_events, records, told  # noqa: E402
-from labmon.state import load_rows, save_json, state_dir  # noqa: E402
+from labmon.state import load_rows, save_json, state_dir, write_atomic  # noqa: E402
 from labmon import records as RC  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import serve as S  # noqa: E402
@@ -1431,7 +1431,7 @@ class AuthTest(unittest.TestCase):
         from labmon import fleetboot as FB
         FB.set_person("OWNER", create=True, roster_only=True)
         FB.set_person("OTHER", create=True, roster_only=True)
-        K.hosts_file().write_text(
+        write_atomic(K.hosts_file(), 
             '[fleet]\n'
             '[[fleet.servers]]\nid = "s-own"\nholder = "OWNER"\nssh = "root@192.0.2.10"\nport = 15101\npool = "p1"\n'
             '[[fleet.servers]]\nid = "s-other"\nholder = "OTHER"\nssh = "root@192.0.2.11"\nport = 15102\npool = "p1"\n'
@@ -1454,7 +1454,7 @@ class AuthTest(unittest.TestCase):
         for path in ("/fleet/op/renew", "/fleet/op/off", "/fleet/op/swap", "/fleet/probe/s-own", "/renew/s-own/reserve"):
             self.assertEqual(self.call(self.lan + path, {}, tok=amy)[0], 403, path)
         # 2. 换人后旧持有人立即 403，新持有人立即 200
-        K.hosts_file().write_text(
+        write_atomic(K.hosts_file(), 
             '[fleet]\n'
             '[[fleet.servers]]\nid = "s-own"\nholder = "OTHER"\nssh = "root@192.0.2.10"\nport = 15101\npool = "p1"\n'
             '[[fleet.servers]]\nid = "s-other"\nholder = "OTHER"\nssh = "root@192.0.2.11"\nport = 15102\npool = "p1"\n'
@@ -2322,7 +2322,7 @@ class AuthTest(unittest.TestCase):
                 check=True, capture_output=True,
             )
             pem = ca_crt.read_text(encoding="ascii")
-            K.hosts_file().write_text(f'[server]\nca_cert = "{ca_crt}"\n')
+            write_atomic(K.hosts_file(), f'[server]\nca_cert = "{ca_crt}"\n')
             status, head, body = self.call(self.lan + "/api/client/ca.crt", tok=tok)
             self.assertEqual(status, 200)
             self.assertEqual(head["Content-Type"], "application/x-pem-file")
@@ -2332,7 +2332,7 @@ class AuthTest(unittest.TestCase):
             me1 = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
             self.assertTrue(me1["has_ca"])
             # 误配私钥文件时服务端拒绝分发（503）
-            K.hosts_file().write_text(f'[server]\nca_cert = "{ca_key}"\n')
+            write_atomic(K.hosts_file(), f'[server]\nca_cert = "{ca_key}"\n')
             self.assertEqual(self.call(self.lan + "/api/client/ca.crt", tok=tok)[0], 503)
 
     def test_removed_account_does_not_inherit_old_grants(self):
