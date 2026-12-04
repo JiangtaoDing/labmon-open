@@ -574,6 +574,19 @@ class PressTest(UnitBase):
         self.assertEqual(over({"pks": [[800, 1.0]], "cores": 3.0}, 1, t), 3.0)    # 窗口过了两分钟：取每轮的核数
         self.assertIsNone(over({}, 1, t))
 
+    def test_util_full_hysteresis(self):
+        # #579：卡吃满没有（util_full）：≥ UTIL_FULL 算满，吃满后降到 UTIL_FULL_CLEAR 以下才算不满，中间沿用上一次；没有样本不算满
+        full, hi, lo = self.m.util_full, self.m.UTIL_FULL, self.m.UTIL_FULL_CLEAR
+        self.assertLess(lo, hi)
+        self.assertFalse(full(False, hi - 1))
+        self.assertTrue(full(False, hi))
+        self.assertTrue(full(True, hi - 1))                                # 带里：沿用
+        self.assertTrue(full(True, lo))
+        self.assertFalse(full(True, lo - 1))
+        self.assertFalse(full(False, lo))
+        self.assertFalse(full(True, None))                                 # 样本不够：照放
+        self.assertEqual(full(full(True, hi - 1), hi - 1), True)           # 同一输入重复调结论不变
+
     def test_cpu_fit(self):
         # #46：给少、给多由 cpu_fit 一处判定。满 10 分钟（cpu_warm）才判；给少 = 近 10 分钟平均 ≥ 给的 × 0.9、所用的卡有利用率 < 50% 的，
         # 建议 2 倍封顶到配额（已到配额为 None）；给多 = 写了 cpus=、整段 1 分钟峰值 ≤ 给的一半且少至少 1 核，建议照 estimate 的峰值 ×1.1 取整

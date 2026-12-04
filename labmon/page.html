@@ -1218,7 +1218,7 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
     const xa = c.X(Math.max(a0, c.t0)), xe = c.X(Math.min(e0, c.t1)), w = Math.max(1.5, xe - xa - 1.5);
     const col = j.status === "failed" ? (j.killed ? "var(--warn)" : "var(--bad)") : gcolor(j.group);
     const tt = `${j.id}\n${stOf(j)[0]} · ${ts(a0)} → ${ts(e0)}` + (j.hold && j.status !== "done" ? `（${j.deps ? clipWaitWhy(j.dur_src) : "时长按估时猜"}）` : "")
-      + (j.deps && !j.hold ? `\n${j.status === "queued" ? `等 ${afterText(j.deps, D.id)} 跑完才开始` : "依赖 " + afterText(j.deps, D.id)}` : "") + (j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
+      + (j.deps && !j.hold ? `\n${j.status === "queued" && j.wait ? `等 ${afterText(j.wait, D.id)} 跑完才开始` : "依赖 " + afterText(j.deps, D.id)}` : "") + (j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
       + (j.dur_min ? `\n预计 ${dur(j.dur_min * 60)}` : "") + (j.overrun_min ? ` · 已超 ${dur(j.overrun_min * 60)}` : "") + (j.actual_min != null ? ` · 实际 ${dur(j.actual_min * 60)}` : "")
       + (j.status === "running" && !j.hold && j.eta_source ? `\n预计结束依据：${j.eta_source}` : "") + (j.host ? `\n${awayText(j)}（${l.shared ? "算力池共享清单，池内各台逐行认领" : l.pool ? "清单已交回算力池" : "清单已搬到 " + hostShort(hostOf(l.host))}）` : "")
       + (j.verify ? "\n上次中断、退出结果未知，不会自动重跑：核对输出后用 labmon queue retry 重跑" : "")
@@ -1576,7 +1576,7 @@ function jobOutCell(j) {
     }
   }
   if (j.status === "queued") {
-    const dep = j.after?.length ? j.after : j.deps?.length ? j.deps : null;
+    const dep = j.after?.length ? j.after : j.wait?.length ? j.wait : null;   // 写了的依赖只取还没满足的（#587）
     if (dep) return {txt: "等 " + afterText(dep, D.id), tip: "等 " + afterText(dep, D.id, 99) + " 跑完", cls: "mut"};
   }
   return {txt: j.last_line || "", tip: j.last_line || "", cls: "mut"};

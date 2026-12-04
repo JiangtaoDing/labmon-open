@@ -280,7 +280,8 @@ CPU_SPARE_FRAC, CPU_SPARE_MIN = 0.5, 1.0   # cpu_fit 的 high 告警：写了 cp
 CPU_SHRINK_N = 1         # 写了 cpus= 的同类至少这么多条有效样本（完赛/跑满 5 分钟历史或满 CPU_LIVE_SHRINK_S 在跑轨迹）且按实测峰值加裕量至少少 CPU_SPARE_MIN 核时，没开跑的连续收敛记账（cpu_shrink，#91、#292）
 
 
-UTIL_FULL = 90           # 卡近 UTIL_WIN_S 的利用率不低于这个 % 算吃满：offers 的同机多开车道不往它上面放（Worker.local_cards，#43；同卡 1 条车道常只到六七成，3–4 条才近满）
+UTIL_FULL = 90           # 卡近 UTIL_WIN_S 的利用率不低于这个 % 算吃满：并行清单往上加行、offers 的同机多开车道不往它上面放（Worker.local_cards，#43；同卡 1 条车道常只到六七成，3–4 条才近满）
+UTIL_FULL_CLEAR = 85     # 吃满的卡降到这个 % 以下才算又有余量（滞回，util_full，#579）：免得 10 分钟平均贴着 UTIL_FULL 摆动时加行门槛与推演的预计完工来回翻
 
 
 UNDER_WIN_S = 1800       # offers 的 room：能放的卡近这么久的「吃满程度」平均（样本不满这么久为 None），看板据此判这台吃不满、提示多开车道（#145）

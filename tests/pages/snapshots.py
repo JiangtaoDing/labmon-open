@@ -645,7 +645,8 @@ def project() -> dict:
          "plan_start_ts": NOW + 3 * H, "eta_ts": NOW + 5 * H},
         {"id": "alpha_train_s3", "est_min": 300.0, "status": "queued", "lane": la, "hold": False, "group": "alpha_", "dur_min": 120.0, "dur_src": "同类近 3 次 实际/估时 ×0.90",
          "plan_start_ts": NOW + 5 * H, "eta_ts": NOW + 7 * H, "after": [["proj-b", "beta_eval_s7"]],
-         "deps": [["proj-a", "alpha_train_s1"], ["proj-b", "beta_eval_s7", "any"]]},                    # 依赖：本项目的画连线，别的项目的只写在悬停里
+         "deps": [["proj-a", "alpha_train_s1"], ["proj-b", "beta_eval_s7", "any"]],                     # 依赖：本项目的画连线，别的项目的只写在悬停里
+         "wait": [["proj-a", "alpha_train_s1"], ["proj-b", "beta_eval_s7", "any"]]},                    # 其中还没满足的（#587）
         {"id": "alpha_probe_s9", "est_min": 10.0, "status": "failed", "end_ts": NOW - 6 * H, "start_ts": NOW - 6.1 * H, "lane": la, "hold": False, "group": "probe_",
          "dur_min": 10.0, "dur_src": "清单估时", "actual_min": 6.0, "killed": 137},
         {"id": "hold_until_data", "est_min": 900.0, "status": "running", "start_ts": NOW - 30 * 60, "lane": lb, "hold": True, "group": None, "dur_min": 90.0,
@@ -963,6 +964,9 @@ def project_deps() -> dict:
                   "running": {"start_ts": t0, "eta_ts": t1, "elapsed_min": round((NOW - t0) / 60, 1), "remaining_min": round((t1 - NOW) / 60, 1),
                               "eta_source": "估时", "speed": [], "last_line": "step"},
                   "queued": {"plan_start_ts": t0, "eta_ts": t1}}[st])
+        left = [d for d in j["deps"] if span[d[1]][1] > NOW]       # 还没跑完的前置（#587）
+        if st == "queued" and left:
+            j["wait"] = left
         jobs.append(j)
 
     job("dp_side_a", 5, NOW - 9 * H, 60, [], "probe_")

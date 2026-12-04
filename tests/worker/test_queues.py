@@ -154,6 +154,9 @@ class DepsTest(UnitBase):
         self.assertAlmostEqual(plan["hold_peer"]["t1"], now + 5 * 3600, delta=2)
         self.assertEqual(plan["hold_peer"]["deps"], [["pb", "b9"]])
         self.assertAlmostEqual(plan["hold_done"]["t1"], now, delta=2)
+        self.assertEqual(plan["b1"]["wait"], [["pa", "a2"]])                                    # 还没满足的依赖另列（#587）
+        self.assertEqual(plan["hold_done"]["deps"], [["pa", "old_ok"], ["pa", "old_mark"]])      # 前置都跑完了：deps 照带（画连线），不带 wait
+        self.assertNotIn("wait", plan["hold_done"])
         self.assertNotIn("hold_ghost", plan)
         self.assertEqual(stuck["h4"], "hold_ghost 等的 ghost 跑不成或不知道何时跑完")
         self.assertTrue(plan["hold_run"]["run"])
@@ -2817,6 +2820,63 @@ class ParallelListTest(UnitBase):
         # t=now+600：g0 在卡 0 跑完，卡 0 降至 0 < 1 自动解禁，g2 立即放行到卡 0（而非等卡 1 上 g1 跑 60 分钟）
         self.assertEqual(plan["g2"]["gpus"], [0], plan)
         self.assertEqual(round(plan["g2"]["t0"] - now), 600, plan)
+
+    def _util_flap_plan(self, util, now):
+        """#579：近 10 分钟利用率取 util 时推演一遍，返回 (这条清单预计完工, 真放行加行门槛的结论)。"""
+        self.w.uwin = {"GPU-a": [(now - i, util) for i in range(5)]}
+        qs = self.w.registry()
+        _, reqs = self.w.requests(qs, False)
+        self.w.queue_durs(qs)
+        reqs = [r for r in reqs if r["name"] not in ("g0", "g1")]
+        for r in reqs:
+            self.w.prep(r, now, {})
+        self.w.forecast(qs, reqs, {}, now, self.m.POLICY)
+        end = max(j["t1"] for ln in self.w.plan["lanes"] for j in ln["jobs"])
+        return round(end - now), self.w.par_gate(reqs[0], now + self.m.PAR_STEP_S)
+
+    def test_util_full_hysteresis_keeps_eta_and_gate_stable(self):
+        # #579：单卡并行清单（par=4、在跑 2 行）近 10 分钟利用率在 UTIL_FULL（90%）上下小幅摆动（91 ↔ 89）时，
+        # 推演的预计完工与真放行的加行门槛都不跟着来回翻（同一个 local_cards、同一份滞回状态）；降到 UTIL_FULL_CLEAR 以下才算没吃满
+        self.cards(40000.0)
+        self.setup_list(["# labmon: par=4", "g0|x   # vram=1", "g1|x   # vram=1"] + ["g%d|x   # vram=1 est_min=30" % i for i in range(2, 12)])
+        qs = self.w.registry()
+        self.m.list_jobs(qs[0])
+        now = time.time()
+        for n in ("g0", "g1"):
+            self.w.running["s|" + n] = {"key": qs[0]["key"] + "|" + n, "kind": "queue", "name": n, "project": "pa", "t0": now - 60,
+                                        "deps": [], "deps_any": [], "gpus": ["GPU-a"], "use": {}, "est": None, "excl": None, "tag": None, "q": qs[0], "pid": 1}
+        Path(self.w.p.eta).write_text(json.dumps({"t": now, "jobs": {"pa|g0": now + 600, "pa|g1": now + 600}}))
+        full_end, full_gate = self._util_flap_plan(91, now)
+        self.assertIn("不再给这条清单加行", full_gate[1])
+        for u in (89, 91, self.m.UTIL_FULL_CLEAR):                     # 在滞回带里摆动：仍按吃满算
+            end, gate = self._util_flap_plan(u, now)
+            self.assertEqual(end, full_end, u)
+            self.assertIn("不再给这条清单加行", gate[1], u)
+        end, gate = self._util_flap_plan(self.m.UTIL_FULL_CLEAR - 1, now)   # 降出滞回带：按没吃满算，并行加到 4 路，完工提前
+        self.assertLess(end, full_end)
+        self.assertEqual(gate, ([0], None))
+        end, gate = self._util_flap_plan(89, now)                     # 回到带里：保持没吃满，不再翻回去
+        self.assertLess(end, full_end)
+        self.assertEqual(gate, ([0], None))
+
+    def test_util_flap_does_not_reforecast(self):
+        # #579 性能：近 10 分钟利用率在滞回带里来回摆（91、89、88、90…），推演缓存键（含 local_cards 的卡）不变，
+        # 只重推一次（旧代码每跨一次 90% 就整段重推一次 simulate：这段轨迹重推 6 次）
+        self.cards(40000.0)
+        self.setup_list(["# labmon: par=4", "g0|x   # vram=1", "g1|x   # vram=1"] + ["g%d|x   # vram=1 est_min=30" % i for i in range(2, 12)])
+        qs = self.w.registry()
+        self.m.list_jobs(qs[0])
+        now = time.time()
+        for n in ("g0", "g1"):
+            self.w.running["s|" + n] = {"key": qs[0]["key"] + "|" + n, "kind": "queue", "name": n, "project": "pa", "t0": now - 60,
+                                        "deps": [], "deps_any": [], "gpus": ["GPU-a"], "use": {}, "est": None, "excl": None, "tag": None, "q": qs[0], "pid": 1}
+        Path(self.w.p.eta).write_text(json.dumps({"t": now, "jobs": {"pa|g0": now + 600, "pa|g1": now + 600}}))
+        runs, key = 0, None
+        for u in (91, 89, 88, 90, 86, 91, 89):
+            self._util_flap_plan(u, now)
+            if self.w.plan_key is not key:          # forecast 只在重推时换 plan_key（缓存命中直接返回）
+                runs, key = runs + 1, self.w.plan_key
+        self.assertEqual(runs, 1)
 
     def test_simulate_card_cap_gpu_dyn_reserve_does_not_block_cpu(self):
         # #308：gpu_dyn_reserve 复用 card_cap 判定，不为被 card_cap 拦住的并行 GPU 加行误预留 CPU 核而挡住纯 CPU 任务

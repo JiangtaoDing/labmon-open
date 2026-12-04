@@ -61,6 +61,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.uwin = {}                        # 卡 UUID → 近 UTIL_WIN_S 秒的 (时刻, 利用率)：「在用时多高」，保活在的那几轮不记（util10，fit 用）
         self.bwin = {}                        # 卡 UUID → 近 BUSY_WIN_S 秒的 (时刻, 利用率)：「吃满程度」，只有保活的那几轮记 0（gpu_busy，页面用，#51）
         self.bka = {}                         # 卡 UUID → 这一轮只有保活时保活顶出来的原值（gpu_busy 的 ka）
+        self.ufull = set()                    # 此刻算吃满的卡 UUID（local_cards 按 util_full 滞回更新，#579；不跨重启，uwin 也不跨）
         self.own_cpu = None                   # worker 自己的 CPU 用时（算 labmon 之外的 CPU 占用）
         self.other = {"vram": {}, "ram": None, "cpu": None, "ka": {}, "gid": {}, "ka_cpu": 0.0, "unacct": {}}   # labmon 之外的用量：各卡显存 MB、内存 GiB（收不回的，不算页缓存）、CPU 核
         # （内存与 CPU 不含任何保活的进程树：借来的主机上就是对方干活的用量，与算预留的组内探针同口径，#37）、各卡上 ka.sh 停不了的保活（宿主机 PID，只在借来的主机上认）、
@@ -856,7 +857,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def par_gate(self, r, now, dry=False, running_n=None):
         """并行清单加行的门槛（#147）：这条清单已有行在跑时，再加一行要过它（第一行不过，同以前）。返回 (能放的卡号或 None 不限, 不加的原因或 None)。
-        与 fit、offers 同机多开车道同一条规则（local_cards：容器在限流不加；近 10 分钟利用率不低于 UTIL_FULL 的卡、利用率低而上面在跑的被 CPU 卡住的卡不放），
+        与 fit、offers 同机多开车道同一条规则（local_cards：容器在限流不加；吃满了的卡（util_full 滞回，#579）、利用率低而上面在跑的被 CPU 卡住的卡不放），
         不用卡的行只看限流；要卡的另外同一条清单两次往上加行至少隔 PAR_STEP_S（利用率窗口来得及反映新加的那行）。
         补位（在跑的少于 par_level，#176）不等间隔、不因卡吃满不补：那个行数刚跑过、门槛没否掉它；只在有没吃满的卡时放在它们上面（同推演的 allowed）。
         容器在限流时补位也不补，记的行数降到此刻在跑的。真放行在 place 的 pre 里调；推演按此刻的结论当常量（forecast）。

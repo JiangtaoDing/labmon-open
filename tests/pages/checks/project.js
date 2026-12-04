@@ -170,6 +170,14 @@ module.exports = function register(ctx) {
     ok(tl.indexOf('<g class="dl') < tl.indexOf('class="j"'), "连线要压在任务条下面");
     has(tips(tl), "等 alpha_train_s1、proj-b 的 beta_eval_s7 跑完才开始", "任务条悬停");
     has(el(A, "tlkey").innerHTML, "依赖（after=）", "图例");
+    // 前置都已满足（worker 不带 wait，#587）：连线照画，悬停与任务明细不写“等”
+    const M = JSON.parse(JSON.stringify(PJ)); M.jobs.forEach(j => { delete j.wait; delete j.after; });
+    const C = pjCtx(M, EVN); app(C); run(C, "drawTimeline()");
+    const tc = el(C, "tlbox").innerHTML;
+    ok(depOf(tc).length === 1, "前置满足后依赖连线照画");
+    ok(!tips(tc).includes("跑完才开始"), "前置都满足了悬停不该再写等谁"); has(tips(tc), "依赖 alpha_train_s1、proj-b 的 beta_eval_s7", "悬停改写依赖谁");
+    const jd = run(C, `jobOutCell(D.jobs.find(j => j.id === "alpha_train_s3")).txt`);
+    ok(!String(jd).startsWith("等 "), "前置都满足了任务明细不该写等 X：" + jd);
     const N = JSON.parse(JSON.stringify(PJ)); N.jobs.forEach(j => delete j.deps);
     const B = pjCtx(N, EVN); app(B); run(B, "drawTimeline()");
     ok(!el(B, "tlbox").innerHTML.includes('class="dl') && !el(B, "tlkey").innerHTML.includes("依赖（after=）"), "没写依赖时不画连线、不列图例");
@@ -255,7 +263,7 @@ module.exports = function register(ctx) {
     j1.start_ts = NOW - 2 * H; j1.eta_ts = NOW + H;
     // 给排队任务设置 6 个前置依赖（含 1 个重复）
     const jq = N.jobs.find(j => j.status === "queued");
-    jq.deps = ["job_a", "job_b", "job_c", "job_d", "job_e", "job_f", "job_a"].map(n => [N.id, n]);
+    jq.deps = jq.wait = ["job_a", "job_b", "job_c", "job_d", "job_e", "job_f", "job_a"].map(n => [N.id, n]);
     const ev = JSON.parse(JSON.stringify(EVN));
     ev.events = {[lane.host]: []};
     // 8 条重复的长前置等待事件（同一任务、同一原因，不同时间戳）+ 7 条不同的等待事件

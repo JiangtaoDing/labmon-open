@@ -364,10 +364,10 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
         if scoped and ln.get("project") not in projs:
             continue
         for j in ln.get("jobs") or []:
-            if j.get("deps") and not j.get("run"):
+            if j.get("wait") and not j.get("run"):     # 只写还没满足的依赖（#587）
                 ok, done = (
                     [(tuple(d[:2]) + (0,)) if (not scoped or d[0] in projs) else (ln.get("project"), "他项任务", 0)
-                     for d in j["deps"] if (len(d) > 2) == flag]
+                     for d in j["wait"] if (len(d) > 2) == flag]
                     for flag in (False, True)
                 )
                 what = "、".join(x % _DP.dep_names(k, ln.get("project")) for x, k in (("%s 跑成功", ok), ("%s 跑完", done)) if k)

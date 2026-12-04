@@ -525,10 +525,13 @@ class OffersMixin:
 
     def local_cards(self):
         """offers 的同机多开车道能往哪几张卡放（#43）：(卡号列表, None)，或 (None, 不出的原因)。与 fit 同一条规则（gpu_slack）：容器在限流不出；
-        近 10 分钟利用率不低于 UTIL_FULL 的卡（吃满了）、利用率低于 UTIL_LOW 而上面在跑的被 CPU 卡住的卡（先加核）与 Apple Silicon MPS 逻辑卡（默认单卡互斥）不放；还没有利用率样本的卡照放。"""
+        吃满了的卡（util_full：近 10 分钟利用率到 UTIL_FULL 算满，降到 UTIL_FULL_CLEAR 以下才算不满，#579）、利用率低于 UTIL_LOW 而上面在跑的被 CPU 卡住的卡（先加核）
+        与 Apple Silicon MPS 逻辑卡（默认单卡互斥）不放；还没有利用率样本的卡照放。并行清单加行（par_gate）与推演的 card_cap（forecast）也按它，滞回状态 self.ufull 同一份。
+        同一组利用率重复调结论不变（滞回对同一输入幂等），一轮里调几次都一致。"""
         now = _C.time.time()
         u10, gs = self.util10(now), self.info.get("gpus") or []
         cards = [{"i": g["i"], "uuid": g["uuid"], "util": u10.get(g["uuid"]), "backend": g.get("backend")} for g in gs]
+        self.ufull = {c["uuid"] for c in cards if _M.util_full(c["uuid"] in self.ufull, c["util"])}
         sl = _S.gpu_slack(cards, list(self.running.values()), self.throttle(now), _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")),
                           hist=self.hist, env_of=self.qenv, resets=getattr(self, "hist_resets", None))
         if sl["throttle"] is not None:
@@ -536,14 +539,14 @@ class OffersMixin:
         if cards and all(c.get("backend") == "mps" for c in cards):
             return None, "Apple Silicon MPS 逻辑卡默认单卡互斥，不在这台多开车道"
         unacct_blocked = set() if self.allow_shared_gpu() else {u for u, v in (self.other.get("unacct") or {}).items() if v.get("busy")}
-        ok = [c["i"] for c in cards if c.get("backend") != "mps" and (c["util"] is None or c["util"] < _C.UTIL_FULL) and c["uuid"] not in sl["bound"] and c["uuid"] not in unacct_blocked]
+        ok = [c["i"] for c in cards if c.get("backend") != "mps" and c["uuid"] not in self.ufull and c["uuid"] not in sl["bound"] and c["uuid"] not in unacct_blocked]
         if ok or not cards:
             return ok or None, None
         if unacct_blocked and all(c["uuid"] in unacct_blocked for c in cards):
             return None, "各卡有外部（如宿主机）占卡，暂不在这台多开车道"
         if sl["bound"]:
             return None, "利用率低的卡上在跑的任务跑满了给它的核：先给它们加核（cpus=），不在这台多开车道"
-        return None, "各卡近 10 分钟利用率都不低于 %d%%，不在这台多开车道" % _C.UTIL_FULL
+        return None, "各卡近 10 分钟利用率吃满了（到 %d%% 算满，降到 %d%% 以下才算有余量），不在这台多开车道" % (_C.UTIL_FULL, _C.UTIL_FULL_CLEAR)
 
     def lane_room(self, p, cands, rows, base, now):
         """offers 的 room（#145）：这台此刻还能给项目 p 再开几条车道、能放的卡吃得多满，看板据此判这台吃不满、提示会话多开车道摊行

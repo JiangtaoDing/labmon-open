@@ -246,6 +246,14 @@ class SingleSourceIdentityTest(unittest.TestCase):
             st_w = dict(st, running=[], waiting=[{"project": "p1", "name": "big", "queue": "q1", "why": "没有可用显存", "since": now - 5 * 3600,   # #586
                                       "pos": {"n": 1, "starve": 240, "barrier": True}, "start": None}])
             self.assertIn("（排第 1，等满 240 分钟排到最前，屏障，预计开始 —）", WC.format_status(st_w, up=True, pid=999, now=now))
+            # 推演里写了依赖的行（#587）：前置都满足了（worker 不带 wait）不写“依赖 … 等 X”，只有还没满足的才写
+            lane = {"project": "p1", "queue": "q1", "jobs": [
+                {"name": "x_met", "t0": now + 600, "t1": now + 1200, "gpus": [], "deps": [["p1", "prep_job"]]},
+                {"name": "x_left", "t0": now + 600, "t1": now + 1200, "gpus": [], "deps": [["p1", "prep_job"], ["p1", "prep2", "any"]], "wait": [["p1", "prep2", "any"]]}]}
+            txt = WC.format_status(dict(st, running=[], waiting=[], plan={"t": now, "lanes": [lane]}), up=True, pid=999, now=now)
+            self.assertNotIn("x_met", txt)
+            self.assertNotIn("prep_job 跑成功", txt)
+            self.assertIn("依赖 q1 的 x_left：等 prep2 跑完，预计", txt)
 
     def test_standalone_worker_import_has_no_labmon_dependency(self):
         """模拟服务器上脱离 labmon 包直接导入 labmon_worker 与 worker.pure，不导入 labmon 其余模块。"""

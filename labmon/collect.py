@@ -1322,7 +1322,7 @@ def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
 def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts: list, t: float, where: str, fresh: bool = True) -> None:
     """一个任务的时间：预计时长（worker 的 duration，没有就清单估时）与同类的 实际/估时（汇到计划项）；跑完的实际耗时（不含挂起）；
     运行中的已用、进度与速度、预计结束（_segment_eta，退路是估时）、日志不更新与一直没有进度行（noprogress，where 是告警里的车道）的告警；排队的预计开始与结束按车道另算（_queued_times）。
-    写了依赖（after=、afterany=）的带上推演里的 deps（[[项目, 任务(, "any")]]，页面写“等 X 跑完”、时间线画连线）；
+    写了依赖（after=、afterany=）的带上推演里的 deps（[[项目, 任务(, "any")]]，时间线画连线）与其中还没满足的 wait（页面写“等 X 跑完”）；
     占位任务的预计结束也取 worker 推演的：写了依赖的是它等的任务预计结束里最晚的（worker 的 dep_end），时长来源写“等 X、Y 跑完”；
     没有推演（不归 worker 管）时按估时猜。
     fresh：这一轮读到了数据；探针失败、车道用的是上一次的（build 里的 last_probe）时为 False，已用时间与日志静默照常长，
@@ -1333,6 +1333,8 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
     j["dur_src"] = d.get("src") or ("清单估时" if j["est_min"] is not None else None)
     if pl and pl.get("deps"):
         j["deps"] = pl["deps"]
+        if pl.get("wait"):
+            j["wait"] = pl["wait"]           # 其中此刻还没满足的：页面写“等 X”只用它（#587）
         if j["hold"] and pl.get("t1"):
             j["dur_min"] = (pl["t1"] - pl["t0"]) / 60
             j["dur_src"] = "等 %s 跑完" % "、".join(d[1] if d[0] == pid else f"{d[0]} 的 {d[1]}" for d in pl["deps"])
