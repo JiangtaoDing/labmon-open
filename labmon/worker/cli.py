@@ -346,9 +346,10 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
         gw = [w for w in j.get("gang_with") or [] if not scoped or (len(w) >= 2 and w[0] in projs)]
         gang = "，成组 %s（与 %s 一起开跑）" % (j["gang"], "、".join("%s（%s）" % (w[1], w[0]) for w in gw) or "—") if j.get("gang") else ""
         cores = (j.get("acct") or {}).get("cpu")
-        lines.append("  运行 %s：%s（PID %d，%s 起，GPU %s%s%s）%s" % (
+        rel = "，显存已让出（GPU 段 %s 结束）" % _C.now_str(j["vrel"])[11:16] if j.get("vrel") else ""   # #582
+        lines.append("  运行 %s：%s（PID %d，%s 起，GPU %s%s%s%s）%s" % (
             j.get("queue") or "单元 " + str(j.get("project")), j["name"], j["pid"], _C.now_str(j["t0"]),
-            ",".join(j.get("gpus") or []) or "无", "，CPU 记 %g 核" % cores if cores else "", gang, _S.shrunk_text(j.get("est"))))
+            ",".join(j.get("gpus") or []) or "无", "，CPU 记 %g 核" % cores if cores else "", rel, gang, _S.shrunk_text(j.get("est"))))
     for w in st.get("waiting") or []:               # 排位与预计开始取状态里的 pos、start，与看板的等待表一致；被临时指令挡住的没有排位
         if scoped and w.get("project") not in projs:
             continue

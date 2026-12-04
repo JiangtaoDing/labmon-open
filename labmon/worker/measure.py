@@ -968,13 +968,15 @@ class MeasureMixin:
                       **({"ka": self.bka[k]} if k in self.bka else {})}
         return out
 
-    def measure(self, j, pids, procs, gp, util, ovram, jobs, t, unacct=None, mps_cards=()):
+    def measure(self, j, pids, procs, gp, util, ovram, jobs, t, unacct=None, mps_cards=(), gp_ok=True):
         """量一个任务这一轮的用量（写进 j["use"]）：内存（PSS 之和）与峰值、核数与累计 CPU、读写（进程树 /proc/<pid>/io 之和：此刻 MiB/s、
         累计字节 rd_b / wr_b）、核数与读写的 1 分钟峰值（PEAK_WIN 秒一个窗口）、近 CPU_WARM_S 内各 1 分钟窗口的核数 pks [[窗口结束时刻, 核数]]
         与从何时起量它的 pk0（CPU 记账的回收按它们，cpu_warm、Worker.acct）、同卡并行数 conc、显存（按卡）与峰值、所用卡的平均利用率，
         以及运行期间同卡、同机还有谁（with_gpu、with_host）、所用的卡上有没有过 labmon 之外的进程（owner_gpu）。返回此刻所用的卡。
         CPU（cpu_since）与读写都是累计计数求差：子进程被回收时并进父进程，求和不重不漏；回收者不在树里时那一轮差值为负，按 0 算。
-        Apple Silicon MPS 无法采集单进程显存：仅用 MPS 卡且无 compute-apps 时 vram/vram_peak 保留 None，避免写成 0 覆盖历史估计。"""
+        Apple Silicon MPS 无法采集单进程显存：仅用 MPS 卡且无 compute-apps 时 vram/vram_peak 保留 None，避免写成 0 覆盖历史估计。
+        GPU 段（#582，显存让出 Worker.vram_release 与用量行的 v_back、v_tail 用）：v_last 最近一次本任务有显存的时刻；用过卡之后没了显存，v_off 记第一次量到 0 的时刻；
+        离卡满 VRAM_REL_S 后又有显存算回了一次卡（v_back 加一）。只认 GPU 进程查询成功（gp_ok）的轮：nvidia-smi 超时那一轮什么都看不到，不算离卡。"""
         u = j.setdefault("use", {})
         ram = sum(mem_of(p, procs) for p in pids) / _C.GIB
         ticks = sum(procs[p]["ticks"] for p in pids)
@@ -992,6 +994,14 @@ class MeasureMixin:
         vram_unmeasured = bool(on) and not vr and all((x in mps_set or str(x).startswith("mps-")) for x in on)
         if any(ovram.get(x) for x in on):
             j["owner_gpu"] = True             # 运行期间所用的卡上有过 labmon 之外的进程（借来的主机上据此判断 CUDA OOM 是不是被挤的）
+        if gp_ok and not vram_unmeasured:
+            if vram > 0:
+                if u.get("v_off") is not None and t - u["v_off"] >= _C.VRAM_REL_S:
+                    u["v_back"] = u.get("v_back", 0) + 1
+                u["v_last"] = round(t)
+                u.pop("v_off", None)
+            elif u.get("v_off") is None and (u.get("v_last") is not None or (u.get("vram_peak") or 0) > 0):
+                u["v_off"] = round(t)
         stopped = any(procs[p].get("state") == "T" for p in pids)
         if u.get("t") and t > u["t"]:
             if stopped and u.get("sus_on") and t - u["t"] <= _C.STATUS_STALE_S:

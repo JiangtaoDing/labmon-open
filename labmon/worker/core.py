@@ -73,7 +73,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.away_end = None                  # 借来的主机上对方说好不用、却回来了：{until: 作废的是到几点的那次, t: 何时, why}（end_away）
         self.away_base = None                 # 这次说好不用：开始时刻、开始时对方已有的 GPU 进程、之后新进程连着出现的轮数 {until, t0, pids, n}（guest_scan）
         self.oom_n, self.oom_ours, self.hit = None, 0, None   # 容器 oom_kill 计数（上一轮）、其间被杀的我们的任务数、最近一次杀了别人进程的时刻
-        self.squeezed = {}                    # 任务名 → 借来的主机上被对方挤掉、重新排队的次数
+        self.squeezed = {}                    # 任务名 → 被挤掉（借来的主机上被对方挤掉、同卡让出显存的任务回卡）、重新排队的次数
+        self.vback_keys = set()               # 显存让出后又回卡的同类键（hist_key 各档，#582）：本 worker 里同类不再让出（用量行收尾才写）
+        self._vrel_ok = (None, {})            # 同类历史能不能让出显存的缓存 (hist_v, {(项目, tag, 去种子名): bool})
+        self.gp_ok = False                    # 这一轮 sample 的 GPU 进程查询成功、各任务量完了（vram_release 只在这样的轮让出）
         self.hist_cache, self.hist, self.hist_v = {}, [], 0   # 各主机的用量记录（load_hist），hist_v 每次有变化加一
         self.hist_reset_cache, self.hist_resets = {}, []      # 历史峰值水印（load_hist_resets，#300）
         self.hinted, self.hint_v, self.hint_ix = set(), -1, None   # 已按跑完提前重扫过的用量行（disk_ends）、那时的 hist_v 与索引
@@ -467,7 +470,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return bool(raw and raw != "[]")
 
     def note_stop(self, j, why, how):
-        """记下被停下重排的任务（how：void 独占被打扰作废、squeeze 被对方挤掉、gang 跟着同组的停下），留 VOID_KEEP_S；看板据此告诉实验会话。"""
+        """记下被停下重排的任务（how：void 独占被打扰作废、squeeze 被挤掉（对方或同卡回卡）、gang 跟着同组的停下），留 VOID_KEEP_S；看板据此告诉实验会话。"""
         t = _C.time.time()
         self.voided = [v for v in self.voided if v["t"] > t - _C.VOID_KEEP_S] + [
             {"t": round(t), "name": j["name"], "project": j.get("project"), "kind": j.get("kind", "queue"), "why": why, "how": how}]
@@ -827,7 +830,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def finish(self, key):
         """收尾一个结束了的任务：单元清掉申请文件；清单任务按结果记 .done / .failed 或重新排队，记事件与用量行（requeued 按实际有没有重排）。
-        清单任务依次：独占被打扰作废的重排；被对方挤掉的重排（至多 SQUEEZE_MAX 次）；跟着同组停下的（gang_stop）照它的 kind：stop 重排、fail 记失败；
+        清单任务依次：独占被打扰作废的重排；被挤掉的重排（借来的主机上被对方挤掉、同卡让出显存的任务回卡，至多 SQUEEZE_MAX 次）；跟着同组停下的（gang_stop）照它的 kind：stop 重排、fail 记失败；
         暂停时停下的重排；退出码 0 记完成；其余记失败。成组的成员被作废、跟着失败的同伴停下的都记失败（#180）；跑成功的（含 boundary 停法没停成、自己跑完的）照记完成。
         成组成员的结果记进 gang.json（gang_end），同伴按它决定跟不跟着停。
         记失败而进程自己退出码为 0 的（成组的跟着失败的同伴停下、被作废，收到停止请求后正常退出），用量行的 rc 记 null：
@@ -889,12 +892,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 requeue = True
                 if state_ok:
                     self.qlog(q, "作废 %s（%s），重新排队" % (name, j["void"]))
-            elif sq and self.squeezed[name] <= _C.SQUEEZE_MAX:   # 被对方挤掉的：不记失败，重新排队
+            elif sq and self.squeezed[name] <= _C.SQUEEZE_MAX:   # 被挤掉的（借来的主机上被对方、或同卡让出显存的任务回卡，squeezed_by）：不记失败，重新排队
                 requeue, j["squeeze"] = True, sq
                 self.note_stop(j, sq, "squeeze")
                 if state_ok:
                     self.qlog(q, "被挤掉 %s（%s，退出码 %s），重新排队（第 %d 次）" % (name, sq, rc or "未知", self.squeezed[name]))
-                self.event("squeeze", "被对方挤掉：%s（%s），重新排队（第 %d 次）" % (name, sq, self.squeezed[name]),
+                self.event("squeeze", "被挤掉：%s（%s），重新排队（第 %d 次）" % (name, sq, self.squeezed[name]),
                            name=name, project=j["project"], why=sq)
             elif gs and gs["kind"] != "fail":     # 跟着同组的停下重排的（事件在 gang_stop 时已记）
                 requeue = True
@@ -956,14 +959,18 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         rc 退出码（字符串；记失败而退出码为 0 的由调用方传 None）、oom 失败是不是 OOM、requeue 有没有重新排队。"""
         u = j.get("use") or {}
         now = _C.time.time()
+        gpu_used = u.get("v_last") is not None or (u.get("vram_peak") or 0) > 0
         sus = round(_M.job_sus(j, now))
         return {"t0": round(j["t0"]), "t1": round(now), "min": round(max(0.0, now - j["t0"] - sus) / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # 起止时刻（epoch 秒）；min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
                "root": j["q"]["root"] if j.get("q") else None, "queue": j["q"]["jobs"] if j.get("q") else None,
                "project": j.get("project"), "name": j["name"], "tag": j.get("tag"), "rc": rc, "gpus": j["gpus"],
                "vram": j.get("vram"), "est": j.get("est"), "excl": j.get("excl"),
-               # 失败是不是 OOM（oom_of："vram" / "ram"，不是为 None；被对方挤掉的不算）：estimate 不把它的峰值当历史，按 est 与峰值抬高同类的估计（#62）
+               # 失败是不是 OOM（oom_of："vram" / "ram"，不是为 None；被挤掉的不算）：estimate 不把它的峰值当历史，按 est 与峰值抬高同类的估计（#62）
                "oom": oom,
                "ram_peak": u.get("ram_peak"), "vram_peak": u.get("vram_peak"), "gpu_util": u.get("util_mean"),
+               # GPU 段（#582，measure 记的）：v_back 离卡满 VRAM_REL_S 后又回卡几次（vram_tail_ok 据此判同类能不能让出显存），v_tail 最后一次离卡到结束几分钟；没用过卡的都为 None
+               "v_back": u.get("v_back", 0) if gpu_used else None,
+               "v_tail": round(max(0.0, now - u["v_off"]) / 60, 1) if gpu_used and u.get("v_off") is not None else 0.0 if gpu_used else None,
                "cores_mean": round(u["cpu_s"] / u["wall_s"], 2) if u.get("wall_s") else None,
                "conc": u.get("conc"),                  # 同卡平均几条 labmon 任务（含自己；不用卡的为 None）：duration 按它挑同类记录（#67）
                # 核数与读写的 1 分钟峰值（MiB/s）、累计读写字节（rchar / wchar，含共享盘与命中页缓存的），清单的 cpus=、io= 提示（cores_peak 是同类 CPU 估计的历史）
@@ -1192,6 +1199,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         步骤：读主机（host_info、压力 press）→ 认旧 gpu_queue.sh 的任务（ext_jobs）→ 各任务的进程（job_procs）→ GPU 进程归属（gpu_owners）
         → 各卡利用率窗口（util_window）→ 逐任务量用量（measure）→ labmon 之外的用量、作废、借来主机的几项判定 → 内存闸门事件（mem_events）。"""
         t = _C.time.time()
+        self.gp_ok = False                        # 这一轮的 GPU 进程量全了没有（量完各任务才置）：显存让出只信量全了的轮（vram_release，#582）
         procs, gpus = _M.scan_procs(), _M.gpu_table(mps_vram_gb=self._mps_vram_gb)
         apps, apps_ok = _M.gpu_procs(with_ok=True)
         h = _M.host_info(gpus, _C.DATA_ROOT)
@@ -1270,7 +1278,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         mps_cards = {g["uuid"] for g in gpus if g.get("backend") == "mps"}
         for j in jobs:
             if mine[id(j)]:
-                cards_on[id(j)] = self.measure(j, mine[id(j)], procs, gp, util, ovram, jobs, t, unacct=unacct if apps_ok else None, mps_cards=mps_cards)
+                cards_on[id(j)] = self.measure(j, mine[id(j)], procs, gp, util, ovram, jobs, t, unacct=unacct if apps_ok else None, mps_cards=mps_cards, gp_ok=apps_ok)
+        self.gp_ok = apps_ok
         self.info = h
         for d in h.get("disk") or []:
             if isinstance(d, dict):
@@ -1560,6 +1569,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.noted["_sample"] = str(e)
         self.queue_durs(queues)                   # 截止前的准入（req_dur）也要用各清单的估时
         now = _C.time.time()
+        self.vram_release(now)                    # 用卡的进程已退出、同类不回卡的在跑任务让出显存（#582）：这一轮的快照、推演与状态都按它
         self.dep_state(queues, now, reqs)         # 本机各清单的状态（写进状态的 todo）与依赖等的任务各自的状态（prep 的 dep_block 与推演用）
         self.gang_sync(now)                       # 成组：认组、读同伴的 gang.json，在跑的成员该停的跟着停（gang_watch）
         reqs = self.gang_doomed(reqs, now)        # 同一次开跑的同伴在这边跟上之前就失败了：没开跑的也记失败
@@ -1603,6 +1613,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.poll_kills(now)
         for k, j in list(self.running.items()):
             if not self.alive_job(j) and not (j.get("killing") and self._pgrp_alive(j)):
+                if self.vram_defer(j):            # 同卡让出显存的任务可能刚回卡把它挤掉：晚一轮收尾，等 vram_release 认出来（#582）
+                    continue
                 self.finish(k)
         self.reload_hist()                        # 本机刚跑完的与别的主机新记的
         stops = {q["key"]: q["stop"] for q in queues}
@@ -1969,6 +1981,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 "hold": _C.is_hold(j["name"]),
                 "stop": j.get("stop"), "use": j.get("use", {}), "cmd": j.get("cmd", ""), "est": j.get("est"),
                 "acct": {"ram": round(a["ram"], 2), "vram": round(sum(a["vram"].values())), "cpu": round(a["cpu"], 2)} if a else None,
+                "vrel": j.get("vrel"),            # 显存已让出：GPU 段结束的时刻（#582，vram_release），没让出为 None
                 "log": (os.path.relpath(lg, q["root"]) if q else lg) if lg else None, "tail": _C.log_tail(lg) if lg else []}
 
     def run(self, replace=False):

@@ -1575,7 +1575,7 @@ def _clean_with(items: list | None, own_names: set[str]) -> list:
 
 def _anon_job(j: dict) -> dict:
     """将非本人项目的 running/external 条目脱敏为匿名资源占位（#442）：
-    保留卡位、资源用量、记账、起跑时刻与独占/占位标记，彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 等明细。"""
+    保留卡位、资源用量、记账（含显存让出时刻 vrel）、起跑时刻与独占/占位标记，彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 等明细。"""
     u = j.get("use") if isinstance(j.get("use"), dict) else {}
     clean_u = {k: u[k] for k in _ANON_USE_KEYS if k in u}
     gpus = list(j.get("gpus") or [])
@@ -1591,6 +1591,7 @@ def _anon_job(j: dict) -> dict:
         "excl": j.get("excl"),
         "use": clean_u,
         "acct": dict(j["acct"]) if isinstance(j.get("acct"), dict) else None,
+        "vrel": j.get("vrel"),                # 显存已让出的时刻（#582）：只是时刻，不带任务明细
     }
     if j.get("est_min") is not None:
         out["est_min"] = j["est_min"]

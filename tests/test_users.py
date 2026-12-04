@@ -602,7 +602,7 @@ class ViewTest(UsersBase):
         self.assertEqual(v["hosts"][0]["id"], "h")
         self.assertEqual(v["hosts"][0]["status"]["running"], [{
             "other": True, "kind": "queue", "project": None, "name": None,
-            "gpus": [], "gpu_n": 0, "t0": None, "hold": False, "excl": None, "use": {}, "acct": None,
+            "gpus": [], "gpu_n": 0, "t0": None, "hold": False, "excl": None, "use": {}, "acct": None, "vrel": None,
         }])
         self.assertNotIn("python train.py", json.dumps(v["hosts"], ensure_ascii=False))
         self.assertEqual(v["colors"], {"p": "#111"})

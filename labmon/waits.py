@@ -288,7 +288,7 @@ class JobWatch:
     final 的条件（快照是上一轮采的，刚加的行、刚删掉 .done 重排的任务上一份快照里还是“找不到”“已跑完”，#56 同一教训）：
     - 这次等的过程中见过它在跑或排队、之后跑完了（done / failed）：当场算；
     - 其余的结束、找不到、不会再跑：要连着 JOB_CONFIRM 份开始等之后写出的快照都这样（看板那台不在内网的、有车道沿用上一次探针数据（stale）的那份不算：数据不是这一轮的）；
-    - 开始等之后全局快照 wake 里新出现了它的 void:（作废、被对方挤掉，已重新排队）：当场算，st 为 voided；
+    - 开始等之后全局快照 wake 里新出现了它的 void:（作废、被挤掉，已重新排队）：当场算，st 为 voided；
     - 别的项目不在看板上（含已归档）：当场算 missing。
     被等的别的项目采集停了（collector_stale）记进 self.stale {collector_stale:<项目>: 那句}，wait 并进 wait_check 当告警报（本项目的 wait_check 自己报）。
     内部状态经 state() 交给客户端、下一次请求经 restore() 带回（#162：服务端不记会话）。overview：测试换一份全局快照用。"""

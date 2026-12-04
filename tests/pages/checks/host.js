@@ -191,6 +191,9 @@ module.exports = function register(ctx) {
     const S = ovCtx(OVS, RR), old = page(S, "#/host/srv-old"); ok(!old.includes("记账 ") && !old.includes("可放 "), "旧 worker 没有 room 也画了记账、可放");
     const d = run(O, `jobDetail(${JSON.stringify({...OV.hosts[0].status.running[0], h: OV.hosts[0]})})`);
     has(d, "CPU 4.0 核（内存、显存 = max(估计值, 实测)"); has(d, "CPU 4 核（提示值）"); has(d, "cpus= 进 CPU 记账，io= 只记录");
+    // #582：用卡的进程退出、同类不回卡的显存让出：记账一行写“显存已让出（GPU 段几点结束）”，没让出的不写
+    const r0 = OV.hosts[0].status.running[0], dv = run(O, `jobDetail(${JSON.stringify({...r0, vrel: r0.t0 + 600, acct: {...r0.acct, vram: 0}, h: OV.hosts[0]})})`);
+    has(dv, "显存 0.0 GiB"); has(dv, "，显存已让出（GPU 段 "); has(dv, "显存按实测让出"); ok(!d.includes("显存已让出"), "没让出的也写了显存已让出");
     const w = run(O, "waitingTable(D.hosts[0].status.waiting.map(x => ({...x, h: D.hosts[0]})), false)");
     has(tips(w), "CPU 8 核（同名 近 3 次峰值 ×1.1）"); has(w, "CPU 不够：要 8 核");
     // #61：内存与显存的估计来源不同时分开写，相同时只写一次；没有 ram_src 的（#61 之前放行、被接管的）按同一来源

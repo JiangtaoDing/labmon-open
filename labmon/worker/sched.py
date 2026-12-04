@@ -11,6 +11,7 @@ from . import pure as _P
 from . import queue as _Q
 from . import measure as _M
 from . import deps as _DP
+from . import osutil as _OS
 from .pure import person_use
 
 def card_share(ngpu, vram, excl, card, ncards):
@@ -52,6 +53,25 @@ def acct_job(x, cs, t, t1, cap, cards=()):
     return {"key": x["key"], "lane": x.get("lane") or x["key"], "name": x["name"], "project": x["project"], "t0": t, "t1": t1, "gpus": [c["uuid"] for c in cs],
             "vram": {c["uuid"]: x["vram"] * 1024 for c in cs}, "ram": x["ram"], "cpu": float(cpu_give(x["cpus"], cap, x["ngpu"], cards)),
             "excl": x["excl"], "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x["cards"]}
+
+
+def vram_kinds(r):
+    """显存让出看的同类分档（与 estimate 同一套 hist_key）：同 tag 同名 › 同 tag › 同名，没有 tag 只看同名。"""
+    return (["tag_name", "tag"] if r.get("tag") else []) + ["name"]
+
+
+def vram_tail_ok(hist, r):
+    """运行中任务 r 用卡的进程退出后能不能把显存让出（#582，Worker.vram_release 用）：同类历史证明 GPU 段结束后不会再回卡。
+    取 vram_kinds 第一档里带 v_back 的用量行（新字段之前的旧行与没用过卡的不算）最近 VRAM_REL_HIST 条：其中任何一条回过卡都不让出；
+    没回卡的证据只认完整跑完的（rc "0"、没有重排）：停下重排、人工终止、中途失败的没回卡可能只是后面的 GPU 段没跑到，不算数；够 VRAM_REL_N 条才让出。
+    第一档没有记录才看下一档；第一档有记录但不够时不让出（不往粗的档借，宁可晚让）。"""
+    for kind in vram_kinds(r):
+        key = _C.hist_key(r, kind)
+        rows = [h for h in hist if h.get("v_back") is not None and _C.hist_key(h, kind) == key][-_C.VRAM_REL_HIST:]
+        if rows:
+            done = [h for h in rows if h.get("rc") == "0" and not h.get("requeued")]
+            return len(done) >= _C.VRAM_REL_N and not any(h["v_back"] for h in rows)
+    return False
 
 
 def need_mb(vram_gib):
@@ -1323,7 +1343,8 @@ class SchedMixin:
         return rows
 
     def acct(self, j):
-        """运行中任务的记账：max(估计值, 实测)（CPU 开跑满 CPU_WARM_S 后见下）。内存 GiB；显存按卡，MB；CPU 核（估计是 job_cpus 取整过的，实测取此刻的核数；占位任务不记）。
+        """运行中任务的记账：max(估计值, 实测)（CPU 开跑满 CPU_WARM_S 后见下；显存让出后见下）。内存 GiB；显存按卡，MB；CPU 核（估计是 job_cpus 取整过的，实测取此刻的核数；占位任务不记）。
+        显存让出（#582）：vram_release 判定这一行用卡的进程已退出、同类历史不回卡（j 的 vrel）时，显存只记实测（此刻多半是 0）；回卡当轮 vrel 清掉，回到 max(估计, 实测)。
         CPU 另有回收（#65、#292）：从开始量窗口核数（use 的 pk0）起满 CPU_WARM_S（3 分钟）后，估计那一份换成 min(开跑时给的核数, max(1, 近 CPU_WARM_S 内 1 分钟窗口核数的最大值))，
         再与此刻实测取大：突增当轮立即跟进，回落后经 3 分钟窗口平滑释放。内存、显存是硬资源（超了 OOM），不回收；
         CPU 超用只是被限流变慢。写了 cpus=0 的给 0 核，回收后仍是 0。"""
@@ -1334,8 +1355,67 @@ class SchedMixin:
             win_pks = [x[1] for x in u["pks"] if u["t"] - x[0] < _C.CPU_WARM_S] or [u["pks"][-1][1]]
             give = min(give, max(1.0, max(win_pks)))
         return {"ram": max(e["ram"], u.get("ram") or 0.0),
-                "vram": {g: max(e["vram"] * 1024, vb.get(g, 0.0)) for g in j["gpus"]},
+                "vram": {g: vb.get(g, 0.0) if j.get("vrel") else max(e["vram"] * 1024, vb.get(g, 0.0)) for g in j["gpus"]},
                 "cpu": 0.0 if _C.is_hold(j["name"]) else max(give, u.get("cores") or 0.0)}
+
+    def vram_release(self, t):
+        """运行中任务的显存让出（#582）：每轮 sample 之后调一次，给每个在跑任务定 vrel（让出的为 GPU 段结束的时刻，否则 None），acct 据此记账。
+        让出要同时满足：这一轮 sample 的 GPU 进程查询成功（gp_ok；没查成时已让出的也收回，回到 max(估计, 实测)）；本次运行用过卡、所有用卡的进程退出满 VRAM_REL_S（measure 的 v_off）；所在卡上没有未归因显存（other.unacct 的扣减不到 UNACCT_VRAM_MB，
+        防 PID 映射不上把还在卡上的当成离卡）；不是独占、占位任务；不在借来的主机上（回卡会挤到对方）、不是 Windows 或 MPS（量不到单进程显存）；
+        同类历史允许（vram_tail_ok）。回卡（measure 记的 v_back 涨了）：这一类本 worker 里不再让出（vback_keys，用量行要等那一行收尾才写）；这一行之前让出过的，
+        给同卡在跑的各任务（含它自己）的 use 记 vback（同项目记任务名，别的项目只记 True），这些任务之后 CUDA OOM 按被挤掉重排、不抬同类估计（squeezed_by），并记一条事件。"""
+        if not self.gp_ok:                    # 这一轮 GPU 进程没查成（或 sample 出错）：vram_by 是空的、未归因也是旧的，让出的先收回、回到保守记账；
+            for j in self.running.values():   # 记住让出过（_vrel0），查成的那一轮若认出回卡照样标同卡任务
+                if j.get("vrel"):
+                    j["_vrel0"], j["vrel"] = j["vrel"], None
+            return
+        unacct = self.other.get("unacct") or {}
+        mps = {g["uuid"] for g in self.info.get("gpus") or [] if g.get("backend") == "mps"}
+        off = self.guest() or _OS.is_windows()
+        for j in list(self.running.values()):
+            u = j.get("use") or {}
+            prev, nb = j.get("vrel") or j.pop("_vrel0", None), u.get("v_back") or 0
+            if nb > j.get("_vb", 0):
+                self.vback_keys |= {_C.hist_key(j, k) for k in vram_kinds(j)}
+                if prev:
+                    for k in self.running.values():
+                        if set(k.get("gpus") or ()) & set(j.get("gpus") or ()):   # 别的项目的任务名不进对方的日志与状态
+                            k.setdefault("use", {})["vback"] = j["name"] if k.get("project") == j.get("project") else True
+                    self.event("worker", "%s 让出显存后又回到卡上（GPU 段 %s 结束），同类不再让出；同卡任务因此显存不够的按被挤掉重排"
+                               % (j["name"], _C.now_str(prev)[11:16]), name=j["name"], project=j.get("project"))
+            j["_vb"] = nb
+            gs = j.get("gpus") or []
+            ok = (not off and gs and u.get("v_off") is not None and t - u["v_off"] >= _C.VRAM_REL_S
+                  and not j.get("excl") and not _C.is_hold(j["name"]) and not j.get("ext")
+                  and not any(g in mps or (unacct.get(g) or {}).get("deduct", 0.0) >= _C.UNACCT_VRAM_MB for g in gs))
+            if ok and any(_C.hist_key(j, k) in self.vback_keys for k in vram_kinds(j)):
+                ok = False
+            if ok:
+                if self._vrel_ok[0] != self.hist_v:          # 同类历史判定按用量记录的版本缓存：每轮 acct 要算好几遍，不每次扫历史
+                    self._vrel_ok = (self.hist_v, {})
+                ck = (j.get("project"), j.get("tag"), _C.base_name(j["name"]))
+                if ck not in self._vrel_ok[1]:
+                    self._vrel_ok[1][ck] = vram_tail_ok(self.hist, j)
+                ok = self._vrel_ok[1][ck]
+            j["vrel"] = (prev or u["v_off"]) if ok else None
+
+    def vram_defer(self, j):
+        """已退出的清单任务要不要晚一轮收尾（#582，settle 在 finish 之前问）：同卡有让出了显存的任务（vrel）、它又是 CUDA OOM 失败的，
+        可能是那条在两轮采样之间回卡把它挤掉的；先留在 running 里一轮，等这一轮 sample 与 vram_release 认出回卡、给它记上 vback，
+        下一轮 finish 才能按被挤掉重排、不抬同类估计。每个任务只晚一轮（_vwait）；已有 vback、停下的、人工终止的、单元不晚。"""
+        if j.get("_vwait") or j.get("kind") == "slot" or j.get("stopping") or j.get("killing") or (j.get("use") or {}).get("vback"):
+            return False
+        gs = set(j.get("gpus") or ())
+        if not gs or not any(k is not j and (k.get("vrel") or k.get("_vrel0")) and gs & set(k.get("gpus") or ()) for k in self.running.values()):
+            return False
+        q = j.get("q") or {}
+        if j.get("state_gone") or not q.get("state") or not os.path.isdir(q["state"]):
+            return False
+        rc = _C.read(os.path.join(q["state"], j["name"] + ".rc"))
+        if rc == "0" or _M.oom_of(j, rc) != "vram":
+            return False
+        j["_vwait"] = True
+        return True
 
     def cpus_for(self, j):
         """开跑时导出的 LABMON_CPUS：给的核数（cpu_threads：一般就是估计核数，按实测收小了记账的仍按清单的 cpus=）封顶到该任务在这台的上限（cpu_give），
@@ -1413,7 +1493,10 @@ class SchedMixin:
         vq_mb = float(vq_gb) * 1024.0 if (vq_gb is not None and vq_gb > 0) else None
         cards = []
         for i, u, f in gpus:
-            eff_free = f - self.keep_left(i, u) + seen.get(u, 0.0)
+            back, tot = seen.get(u, 0.0), (info.get(u) or {}).get("total") or 0.0
+            if tot:                           # 加回的不超过此刻卡上真有的（总显存 − 空闲 − labmon 之外的）：sample 之后、查空闲之前退出的进程，空闲里已含它的显存，不再加一遍（#582）
+                back = min(back, max(0.0, tot - f - self.other["vram"].get(u, 0.0)))
+            eff_free = f - self.keep_left(i, u) + back
             if vq_mb is not None:
                 eff_free = min(eff_free, vq_mb)
             cards.append({"i": i, "uuid": u, "total": (info.get(u) or {}).get("total") or 0.0, "keep": self.keep_left(i, u),

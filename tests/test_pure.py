@@ -231,7 +231,7 @@ class SingleSourceIdentityTest(unittest.TestCase):
 
             # 共用 format_status：全量与按 projects 集合脱敏同一份实现
             st_full = dict(st, running=[
-                {"project": "p1", "name": "my_a", "queue": "q1", "pid": 11, "t0": now - 10, "gpus": ["GPU-0"]},
+                {"project": "p1", "name": "my_a", "queue": "q1", "pid": 11, "t0": now - 10, "gpus": ["GPU-0"], "vrel": now - 5},
                 {"project": "p_other", "name": "secret_run", "queue": "q2", "pid": 22, "t0": now - 20, "gpus": ["GPU-0"]},
             ])
             full_txt = WC.format_status(st_full, up=True, pid=999, now=now)
@@ -241,6 +241,7 @@ class SingleSourceIdentityTest(unittest.TestCase):
             self.assertNotIn("PID 999", scoped_txt)
             self.assertNotIn("secret_run", scoped_txt)
             self.assertIn("my_a", scoped_txt)
+            self.assertIn("GPU GPU-0，显存已让出（GPU 段 %s 结束））" % WCM.now_str(now - 5)[11:16], scoped_txt)   # #582
             self.assertIn("其他项目负载：", scoped_txt)
 
     def test_standalone_worker_import_has_no_labmon_dependency(self):

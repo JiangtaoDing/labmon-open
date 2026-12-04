@@ -200,7 +200,7 @@ def _host_b() -> dict:
                                                                   "with_host": [], "with_gpu": ["stray_proc"], "cores": 1.2},
                      "cmd": "python eval.py --seed 7",   # est 没有 ram_src：#61 之前放行、新 worker 接管的任务
                      "est": {"ram": 3.0, "vram": 7.0, "util": 80, "src": "提示值", "cpus": 1, "cpu_src": "缺省 1 核"},
-                     "acct": {"ram": 3.0, "vram": 7168, "cpu": 1.2},
+                     "acct": {"ram": 3.0, "vram": 7168, "cpu": 1.2}, "vrel": None,
                      "log": "logs/beta_eval_s7.log", "tail": ["eval batch 3"], "vram": 7.0, "excl": None, "est_min": 180.0, "oom0": None, "owner_gpu": None,
                      "wait": 0.5, "link": "proj-b", "t0": NOW - H}],
         "external": [], "waiting": [{"kind": "queue", "queue": "jobs/b3.txt", "root": root, "project": "proj-b", "name": "beta_big_s1", "excl": None, "est": None,
