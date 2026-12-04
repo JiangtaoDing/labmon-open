@@ -1267,7 +1267,8 @@ function tlMoreBar(xa, y, w, h, lines) {
 // 同一行里重叠的分道（先 tlPack + tlRowLayout）。o.color(项目)、o.text(条) 悬停、o.label(条) 条上的字（放不下省略中间）、o.pre(条) 可选的前缀（原样留着）
 const OCC_BAR = {done: "done", failed: "failed", stop: "failed", run: "running", plan: "queued"};
 const OCC_ST = {done: "完成", failed: "失败", stop: "停下重排", run: "在跑（预计结束）", plan: "预计（推演）"};
-const occState = x => OCC_ST[x.st];
+// 临时主机准备阶段的在跑条（ph，#576）：结束只画到现在，悬停写阶段，不写“预计结束”
+const occState = x => { const ph = x.st === "run" && x.ph ? ephemeralPhase({phase: x.ph}) : null; return ph && ph.key !== "running" ? `在跑 · ${ph.label}（暂不推演结束，画到现在）` : OCC_ST[x.st]; };
 // 名字列表去重截断（超过上限只保留前 max 项并标注总数，afterText 与等待原因共用）
 function clipNames(names, max = 3, unit = "个前置") {
   const uniq = [...new Set(names.filter(Boolean))];

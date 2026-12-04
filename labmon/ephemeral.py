@@ -913,12 +913,13 @@ def ttl_end(started_at: float | None, *, max_hours: float = MAX_RUN_HOURS) -> fl
 
 
 def _job_eta(j: dict, prog_map: dict, pid: str, t: float, *, phase: str | None = None) -> float:
-    """为总览时间线计算临时主机上运行中任务的预计结束时刻；非 running 阶段不按进度速度推演。"""
-    if is_running_phase(phase):
-        pj = prog_map.get((pid, j["id"]))
-        if pj and pj.get("eta_ts"):
-            return float(pj["eta_ts"])
+    """为总览时间线计算临时主机上运行中任务的预计结束时刻；非 running 阶段（#576）不推演结束，占用条只画到现在。"""
     s0 = float(j.get("start_ts") or t)
+    if not is_running_phase(phase):
+        return max(t, s0)
+    pj = prog_map.get((pid, j["id"]))
+    if pj and pj.get("eta_ts"):
+        return float(pj["eta_ts"])
     est = j.get("est_min")
     if est is not None and est > 0:
         el = max(0.0, t - s0)

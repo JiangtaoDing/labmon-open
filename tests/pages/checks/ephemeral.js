@@ -636,7 +636,12 @@ module.exports = function register(ctx) {
     ok(!homeCtl.includes("临时主机准备中，暂不推演"), "车道没有 prep 时不应写暂不推演（对照）");
     has(homeCtl, "全部跑完", "对照：任务卡标题照常写预计全部跑完");
     hStage.status.plan.lanes[0].prep = true;
+    // 占用时间线：准备中的在跑条只画到现在、悬停写阶段（上游契约见 test_overview_timeline_prep_bar_ends_now_with_phase）
+    const occRun = snap576.occ["colab-t4-01"].find(x => x.n === "colab_s1");
+    Object.assign(occRun, {t1: now, ph: "staging"});
     const CP = ovCtx(snap576, RR);
+    ok(run(CP, `occState({st: "run", ph: "staging"})`) === "在跑 · 准备中（暂不推演结束，画到现在）", "准备阶段占用条悬停应写阶段");
+    ok(run(CP, `occState({st: "run"})`) === "在跑（预计结束）", "对照：普通在跑条照旧写预计结束");
     const homePrep = page(CP, "#/");
     clean(homePrep, "#576 home prep");
     const kpi = (homePrep.match(/<div class="k">预计全部跑完<\/div>[\s\S]*?<\/div><\/div>/) || [""])[0];
@@ -644,6 +649,10 @@ module.exports = function register(ctx) {
     has(homePrep, "全部跑完：临时主机准备中，暂不推演", "任务卡标题准备期应写暂不推演");
     const prow = (homePrep.match(/data-go="#\/p\/proj-a"[\s\S]*?<\/tr>/) || [""])[0];
     ok(prow.includes("临时主机准备中，暂不推演"), `项目表“预计全部跑完”准备期应写暂不推演：${prow.slice(0, 300)}`);
+    run(CP, 'ST.set("tlIdle", false); TL.cfg.set("tl", "all"); tlFollow();');
+    const prepTl = el(CP, "tlbox").innerHTML;
+    clean(prepTl, "#576 overview timeline prep");
+    has(prepTl, "在跑 · 准备中（暂不推演结束，画到现在）", "总览时间线准备中的在跑条悬停应写阶段");
     const hostPrep = page(CP, "#/host/colab-t4-01");
     has(hostPrep, "全部跑完：临时主机准备中，暂不推演", "主机页任务卡标题准备期应写暂不推演");
 

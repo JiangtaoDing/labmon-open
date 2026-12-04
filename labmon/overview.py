@@ -1669,7 +1669,10 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             if t0 is None:
                 t0 = now
             pt1 = plan_run_t1.get(key)
-            if pt1 is not None and pt1 > t0:
+            prep = not EP.is_running_phase(j.get("phase"))    # 临时主机准备阶段（#576）：不外推结束，只画到现在
+            if prep:
+                t1 = max(now, t0 + 60)
+            elif pt1 is not None and pt1 > t0:
                 t1 = pt1
             else:
                 prog_eta = (j.get("prog") or {}).get("eta_ts")
@@ -1689,7 +1692,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             if t1 < now:
                 t1 = max(now, t0 + 60)
             rows.append({"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
-                         "t0": t0, "t1": t1, "g": g, "st": "run"})
+                         "t0": t0, "t1": t1, "g": g, "st": "run", **({"ph": j["phase"]} if prep else {})})
         for ln in plan_lanes:
             if ln.get("project") == skip:
                 continue

@@ -4248,6 +4248,27 @@ class EphemeralPhaseTest(unittest.TestCase):
         self.assertFalse(full["prep"])
         self.assertFalse(lite["prep"])
 
+    def test_overview_timeline_prep_bar_ends_now_with_phase(self):
+        """审查回归：准备中的任务在总览占用时间线上只画到现在、不外推估时结束，并带阶段（ph）给悬停；切回 running 后照常外推。"""
+        t0 = 1794000000.0
+        now = t0 + 40 * 60
+
+        def occ_row(t, phase):
+            EP.push({"project": "proj-a", "host_id": "colab-tl", "instance_id": "inst-tl", "phase": phase, "started_at": t0,
+                     "gpus": [{"index": 0, "name": "T4", "mem_total": 15360, "mem_used": 1024, "util": 50}],
+                     "jobs": [{"id": "j_tl", "status": "running", "start_ts": t0, "est_min": 120.0, "gpus": [0], "log_mtime": t}]},
+                    who="alice", t=t)
+            hs = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t)
+            occ = O.occupancy(hs, [{"id": "proj-a"}], t - 86400)
+            return next(r for r in occ.get("colab-tl") or [] if r["n"] == "j_tl")
+
+        r = occ_row(now, "staging")
+        self.assertLessEqual(r["t1"], now + 60, r)
+        self.assertEqual(r.get("ph"), "staging")
+        r = occ_row(now + 60, "running")
+        self.assertGreater(r["t1"], now + 60 * 60, r)
+        self.assertNotIn("ph", r)
+
     def test_first_seen_prep_backfill_keeps_log_silent_baseline(self):
         """审查回归：首次采到时已准备 40 分钟、末次日志在第 39 分钟，回填的准备耗时只有日志之后那 1 分钟算进静默扣除；
         切回 running 后再静默 64 分钟，log_silent 应升到 :1h 档，而不是把整段准备期都从静默里扣掉。"""
