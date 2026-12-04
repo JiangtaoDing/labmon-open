@@ -1274,8 +1274,7 @@ function poolDrawer(id) {
   const multiHomes = new Set(allHosts.filter(h => h.eligible && h.worker_home).map(h => h.worker_home)).size > 1;
   const multiHomeTip = multiHomes
     ? `<div class="sm mut" style="margin-top:6px">检测到多个不同 <code>worker_home</code> 的候选主机；如需合并入同一算力池，请在 <code>hosts.toml</code> 中将相关主机的 <code>worker_home</code> 统一设为多用户公共路径（如 <code>/root/data1/labmon</code>）并重启对应 worker。</div>` : "";
-  const fleetBadge = fs => fs.state === "off" ? `<span class="badge b-mute">${esc(fs.status)}</span>`
-    : fs.state === "borrowed" ? `<span class="badge b-warn">${esc(fs.status)}</span>`
+  const fleetBadge = fs => fs.state === "borrowed" ? `<span class="badge b-warn">${esc(fs.status)}</span>`
     : fs.state === "member_auto" ? `<span class="badge b-ok">${esc(fs.status)}</span>`
     : `<span class="badge b-mute">${esc(fs.status || "仅监控")}</span>`;
   const fleetRows = fleetSrvs.map(fs => {

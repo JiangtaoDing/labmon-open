@@ -106,11 +106,11 @@ class AutoRecoverTest(unittest.TestCase):
         FO._mark_session_ok(now)
         return cli
 
-    def _save_boot(self, sid: str, job: str, port: int, *, pool: str = PRIV, off: dict | None = None):
+    def _save_boot(self, sid: str, job: str, port: int, *, pool: str = PRIV, dropped: dict | None = None):
         b = FO.boot()
         e = {"holder": job, "job": job, "pool": pool, "ports": {"22": str(port)}, "clone": _clone_cfg(job, port)}
-        if off is not None:
-            e["off"] = off
+        if dropped is not None:
+            e["dropped"] = dropped
         b[sid] = e
         save_json(F.state_file("boot.json"), b)
 
@@ -363,21 +363,27 @@ auto_recover_cool_min = 30
         self.assertIs(FO.SESS["cli"], new_cli)
 
     def test_skip_recover_and_off_and_standby_and_route_auth(self):
-        """单台豁免、已关机 off、备用节点均跳过；POST /fleet/op/skip_recover 需 admin+ops 权限。"""
+        """单台豁免、已关机（#632 起关机即删掉登记，只剩 boot.json 的开机参数与 dropped）、备用节点均跳过；POST /fleet/op/skip_recover 需 admin+ops 权限。"""
         now = 1_800_000_000.0
         cfg = self._cfg()
+        cfg["servers"] = [s for s in cfg["servers"] if s["id"] != "b"]
         self._login_sess(now)
         self._save_boot("a", "AA", 15001)
-        self._save_boot("b", "BB", 15002, pool=PUB, off={"t": round(now - 600), "holder": "BB"})
+        self._save_boot("b", "BB", 15002, pool=PUB, dropped={"t": round(now - 600), "holder": "BB", "port": 15002, "pool": PUB})
         self.plat.jobs[0]["runningCount"] = 0
         self.plat.jobs[5]["runningCount"] = 0
         self._set_fleet_down("a", fails=3, since=now - 300)
         self._set_fleet_down("b", fails=3, since=now - 300)
 
-        # 单台豁免 a：a 跳过，b 因 off 跳过 -> 均不查平台
+        # 单台豁免 a：a 跳过，b 已删掉登记 -> 均不查平台
         FO.set_skip_recover("a", True, cfg=cfg, account="boss", t=now)
         self.plat.calls.clear()
         FO.auto_recover_tick(cfg, hosts=[], t=now)
+        self.assertEqual(self.plat.calls, [])
+
+        # b 关了机、登记还没删成（dropped.pending，finish_drops 下一轮再删；#638 审查）：还登记着也不当异常停机拉起
+        self._save_boot("b", "BB", 15002, pool=PUB, dropped={"t": round(now - 600), "holder": "BB", "port": 15002, "pool": PUB, "pending": True})
+        FO.auto_recover_tick(self._cfg(), hosts=[], t=now)
         self.assertEqual(self.plat.calls, [])
 
         # 取消豁免但在备用节点：同样跳过

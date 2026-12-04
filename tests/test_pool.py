@@ -1785,13 +1785,6 @@ pool = "P"
 borrow_since = "2026-11-30 10:00"
 
 [[fleet.servers]]
-id = "fsrv_off"
-holder = "CC"
-ssh = "root@10.0.0.12"
-port = 15004
-pool = "P2"
-
-[[fleet.servers]]
 id = "fsrv_noacct"
 holder = "DD"
 ssh = "root@10.0.0.13"
@@ -1799,9 +1792,7 @@ port = 15005
 pool = "P2"
 """
         (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + extra_fleet)
-        from labmon import fleet as F
-        with mock.patch.object(F, "off_servers", return_value={"fsrv_off": {"since": 1700000000}}):
-            data = P.manage_data({"regs": [], "pool": {"lists": {}}})
+        data = P.manage_data({"regs": [], "pool": {"lists": {}}})
         p_a100 = next(x for x in data["pools"] if x["id"] == "a100")
         self.assertEqual(p_a100["user_root_prefix"], "/root/data1/{user}")
         fs_map = {x["id"]: x for x in data["fleet_servers"]}
@@ -1813,8 +1804,6 @@ pool = "P2"
         self.assertIn("仅监控", fs_map["fsrv_optout"]["why"])
         self.assertEqual(fs_map["fsrv_borrow"]["state"], "borrowed")
         self.assertIn("借用中，不可入池", fs_map["fsrv_borrow"]["why"])
-        self.assertEqual(fs_map["fsrv_off"]["state"], "off")
-        self.assertIn("已关机", fs_map["fsrv_off"]["why"])
         self.assertEqual(fs_map["fsrv_noacct"]["state"], "no_account")
         self.assertIn("未开通看板账号", fs_map["fsrv_noacct"]["why"])
 
@@ -1963,8 +1952,7 @@ pool = "P2"
             self.assertTrue(err.get("standby"))
 
     def test_promote_and_demote_fleet_server_lifecycle(self):
-        """#434：promote/demote 继承字段、拦截各类边界条件（未确认/已关机/借用中/已登记/入池中/有活跃任务/非组内来源）并记审计。"""
-        from labmon import fleet as F
+        """#434：promote/demote 继承字段、拦截各类边界条件（未确认/借用中/已登记/入池中/有活跃任务/非组内来源）并记审计（关了机的已删掉登记，#632）。"""
         from labmon.state import load_rows, state_dir
 
         extra = """
@@ -1975,13 +1963,6 @@ ssh = "root@10.0.0.21"
 port = 15021
 pool = "P"
 borrow_since = "2026-11-30 10:00"
-
-[[fleet.servers]]
-id = "fsrv_off"
-holder = "CC"
-ssh = "root@10.0.0.22"
-port = 15022
-pool = "P"
 
 [[fleet.servers]]
 id = "fsrv_custom"
@@ -1995,16 +1976,13 @@ ka_bin = "/data/lab/ka/bin"
 """
         (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + extra)
 
-        with mock.patch.object(LS, "primary", return_value=True), \
-             mock.patch.object(F, "off_servers", return_value={"fsrv_off": {"since": 1700000000}}):
+        with mock.patch.object(LS, "primary", return_value=True):
             # 未确认拒绝
             with self.assertRaises(CF.ConfigError):
                 P.promote_fleet_server("fsrv_custom", confirmed=False, by="boss")
-            # 不存在、已关机、借用中拒绝
+            # 不存在（含关机删掉了登记的）、借用中拒绝
             with self.assertRaises(CF.ConfigError):
                 P.promote_fleet_server("no_such", confirmed=True, by="boss")
-            with self.assertRaises(CF.ConfigError):
-                P.promote_fleet_server("fsrv_off", confirmed=True, by="boss")
             with self.assertRaises(CF.ConfigError):
                 P.promote_fleet_server("fsrv_borrow", confirmed=True, by="boss")
 
@@ -2078,8 +2056,7 @@ ka_bin = "/data/lab/ka/bin"
             stopped.append((h["id"], reason, bool(h.get("member_restrict"))))
             return 0, ""
 
-        with mock.patch.object(LS, "primary", return_value=True), \
-             mock.patch.object(F, "off_servers", return_value={}):
+        with mock.patch.object(LS, "primary", return_value=True):
             # 验证 config.fleet_host_label 与 member_host 同口径（含持有人前后空白）
             s_ws = {"id": "fsrv_ws", "ssh": "root@10.0.0.99", "holder": " AA ", "label": " AA "}
             self.assertEqual(CF.fleet_host_label(s_ws), "99（AA）")

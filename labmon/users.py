@@ -1553,7 +1553,7 @@ VIEW_DISK_ALERTS = DK.VIEW_DISK_ALERTS
 # 本人持有服务器的字段白名单（#211、#224）：剥离 lease_cut、using、reserve、known_hosts 等平台/借用内部字段
 SELF_FLEET_KEYS = ("id", "holder", "job", "label", "ssh", "port", "pool", "public", "mine",
                    "last", "error", "down", "fails", "since", "started",
-                   "lease_end", "off", "last_job", "state", "lw",
+                   "lease_end", "last_job", "state", "lw",
                    "strip", "h0", "idle_h", "s7", "s30", "guard", "manage")
 SELF_BORROW_KEYS = ("since", "until", "returning", "returned", "by")
 STANDBY_SAY = "这台看板服务是备用：页面上的数据可能不是最新的，要动东西到主看板做"

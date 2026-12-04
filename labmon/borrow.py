@@ -147,8 +147,6 @@ def begin(sid: str, until: float | None = None, projects=None, fetch=None, ssh=N
     person, error = person_of(account)
     if error or not person:
         raise ConfigError(error or f"账号 {account} 尚未关联组内人员")
-    if sid in F.off_servers():
-        raise ConfigError(f"{label(s)} 已关机")
     raw_hosts = [dict(h) for h in (_read_toml(hosts_file()).get("hosts") or []) if isinstance(h, dict)]
     if member_manage_state(s, raw_hosts).get("hosted"):
         raise ConfigError(f"{label(s)} 已登记为常驻主机 [[hosts]]，不能个人借用（如需借用请先移出算力池并撤回常驻登记）")

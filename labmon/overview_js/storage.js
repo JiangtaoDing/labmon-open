@@ -643,7 +643,7 @@ function hostStrip(h) {
   const extShareBtn = canEditExt(h) && isOwnStandalone(h) ? `<button class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>` : "";
   const extBtn = canEditExt(h) ? `${extShareBtn}<button class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}管理外部机</button>` : "";
   const wStartBtn = workerStartBtn(h);
-  const baseBtn = scm ? renewBtns(h) : lent ? borrowBtns(lent) + (canOps() && !lent.off && lent.state !== "down" ? goRenew(lent) : "") : extBtn;
+  const baseBtn = scm ? renewBtns(h) : lent ? borrowBtns(lent) + (canOps() && lent.state !== "down" ? goRenew(lent) : "") : extBtn;
   const b = baseBtn + wStartBtn, btn = b ? `<div class="rn">${b}</div>` : "";
   const wMsg = WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "";
   const wErr = WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : "";

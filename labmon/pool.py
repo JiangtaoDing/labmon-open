@@ -1325,14 +1325,11 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
         s = next((x for x in servers if str(x["id"]) == sid), None)
         if not s:
             raise CF.ConfigError(f"组内服务器里没有 {sid}")
-        off = F.off_servers()
-        if sid in off:
-            raise CF.ConfigError(f"{sid} 当前已关机，请先在组内页开机后再登记为常驻主机")
         if F.borrowed(s):
             raise CF.ConfigError(f"{sid} 当前处于借用中，请先归还后再登记为常驻主机")
         if sid in FO.busy():
             raise CF.ConfigError(f"{sid} 正在执行平台操作，请等操作结束后再登记为常驻主机")
-        ms = CF.member_manage_state(s, raw_hosts, off=off)
+        ms = CF.member_manage_state(s, raw_hosts)
         if ms.get("hosted"):
             raise CF.ConfigError(f"{sid} 已登记在常驻主机 [[hosts]] 中")
         if not s.get("ssh"):
@@ -1570,19 +1567,14 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
     ]
     fleet_out: list[dict] = []
     if fleet_raw:
-        from . import fleet as F
-        off = F.off_servers()
         for s in fleet_raw:
             sid = str(s["id"])
-            ms = CF.member_manage_state(s, raw_hosts, links=links, off=off, snap_e=snap_by_id.get(sid))
+            ms = CF.member_manage_state(s, raw_hosts, links=links, snap_e=snap_by_id.get(sid))
             if ms.get("hosted"):
                 continue
             st_code = ms.get("state")
             can_promote = False
-            if st_code == "off":
-                fstate, fstatus = "off", "已关机"
-                fwhy = "已关机，暂不可登记入池（请先在组内页开机）"
-            elif st_code == "borrowed":
+            if st_code == "borrowed":
                 fstate, fstatus = "borrowed", "借用中"
                 fwhy = "借用中，不可入池（共有算力池仅支持常驻主机，与借卡解耦）"
             elif ms.get("on"):

@@ -61,7 +61,7 @@
                             code 与这张的 tok 一起带回，两个页面先后取过的不拿先取的那张去登录）、sync {"code", "tok"}、renew {"ids", "ack", "code", "tok"}、
                             ka {"ids"}（开保活，不碰平台）、off {"ids", "ack", "code", "tok"}（关机，可选自用主机）、
                             swap {"ids", "person", "ack", "code", "tok"}（换人，可选自用主机，也可换给自己）、
-                            open {"ids"（已关机的服务器，可省）, "pool", "person", "code", "tok"}（开机、开新的）、
+                            open {"pool", "person", "code", "tok"}（开机：在池里开新的；关了机的服务器已删掉登记，不收 ids，#632）、
                             person {"name", "image", "run_cmd", "note", "remove"}（存人的设置；镜像与启动命令都不给就是加入，不碰平台）、
                             defaults {"image", "run_cmd"}（新的人默认）、guard {"id", "on"} 或 {"idle_min", "watch_min"}（保活守护的开关与时间）、
                             disk {"dir", "owner"}（共享盘一级目录归给谁，owner 为空回到缺省）或 {"name", "limit"}（某人的提醒线，GiB；空去掉）、
@@ -244,7 +244,6 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple
         PJ.registry_sig(),
         EP.colab_sig(who.name),
         file_sig(LS._file()),
-        file_sig(F.state_dir() / "off.json"),
     )
     return lkey, ver
 
@@ -782,6 +781,13 @@ class Fleet:
         groups: dict[str, list[str]] = {}
         per_user: dict[str, list[str]] = {}
         with self.lock:                              # 备用（#163）时 fleet.tick 什么都不做
+            if LS.primary():                         # 关了机、登记还没删成的再删（#632）
+                try:
+                    FO.migrate_off()                 # 可删（#632 迁移）：部署后主看板跑过一轮就删这一行，最晚 2026-12-18
+                    for m in FO.finish_drops():
+                        log("组内服务器：" + m)
+                except Exception as e:  # noqa: BLE001 — 删不成只记下，探测照常，下一轮再删
+                    log(f"组内服务器：已关机的这轮没删成登记（下一轮再试）：{e!r}")
             msgs = F.tick(force=force, busy=FO.busy(), groups=groups, per_user=per_user)
         F.notify_tick(groups, per_user)              # 掉线/恢复/租期归 host_lease、保活守护归 fleet_ops，未入池机另推非管理员持有人
         for m in msgs:

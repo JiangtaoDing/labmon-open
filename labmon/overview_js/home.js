@@ -148,13 +148,12 @@ function home() {
   const noHost = !myHosts().length && !hasPoolCompute();      // 确实没有可用主机且不在任何有主机的共有池才提（#15、#212、#224）
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
   const optOutN = fleetSrvs.filter(s => s.manage?.opt_out).length;
-  const offN = fleetSrvs.filter(s => s.off).length;
   const noHostMsg = !myHosts().length && poolAllReturned
     ? `<p>你所属的共有算力池当前暂无在用主机（池内主机均已归还或暂未上线）：可在<a href="#/pool">算力池</a>查看状态，或联系管理员补充池内主机。</p>`
     : !noHost ? "" : optOutN
     ? `<p>你名下有 ${optOutN} 台服务器当前处于仅监控状态：可在<a href="#/fleet">我的服务器</a>或<a href="#/me">我的账号</a>一键重新接入本人调度，也可请管理员分配其他主机或加入共有算力池。</p>`
     : fleetN
-    ? `<p>你名下有 ${fleetN} 台组内服务器（${offN === fleetN ? "当前均已关机" : "当前暂未接入调度"}，可在<a href="#/fleet">我的服务器</a>查看）：开机并空闲后会自动接入本人调度，也可请管理员分配主机或加入共有算力池。</p>`
+    ? `<p>你名下有 ${fleetN} 台组内服务器（当前暂未接入调度，可在<a href="#/fleet">我的服务器</a>查看）：开机并空闲后会自动接入本人调度，也可请管理员分配主机或加入共有算力池。</p>`
     : '<p>你的账号还没有能用的主机：请管理员在「组内服务器 → 人员」里打开你，在「账号与权限」给你分配主机，或将你加入共有算力池。</p>';
   const noHostActs = (!noHost && !(!myHosts().length && poolAllReturned)) || !LIVE || !ME || ME.admin ? "" : [
     poolAllReturned ? `<a class="btn mini-btn" href="#/pool">查看算力池</a>` : "",

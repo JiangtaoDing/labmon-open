@@ -34,7 +34,7 @@ from labmon import overview as O  # noqa: E402
 from labmon import platform as P  # noqa: E402
 from labmon import renew as R  # noqa: E402
 from labmon.records import records  # noqa: E402
-from labmon.state import load_rows, save_json, state_dir  # noqa: E402
+from labmon.state import load_json, load_rows, save_json, state_dir  # noqa: E402
 
 PRIV, PUB = "node07-专用", "GPUs-A6000"
 IP = {PRIV: "192.0.2.29", PUB: "192.0.2.27"}
@@ -409,8 +409,8 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("下一轮采集会自动拉起 worker", note_lent)
         self.assertNotIn("「开保活」", note_lent)
         self.assertIn("29 的停止请求", FO._note("swap", m, "DD", {"stop_sent": True}))             # 自用主机按主机名称叫
-        self.assertIn("这台已标成关机；新作业还没提交：要接着开就在这台的详情页点「开机」", FO._note("swap", a, "DD", {"stopped": True}))
-        self.assertTrue(FO._note("off", a, "AA", {"stopped": True}).endswith("已标成关机。"))
+        self.assertIn("这台从清单删掉登记（这次没删成的，看板下一轮自动再删）；新作业还没登记上：要接着开就在这个池点「+ 开新的」", FO._note("swap", a, "DD", {"stopped": True}))
+        self.assertTrue(FO._note("off", a, "AA", {"stopped": True}).endswith("看板下一轮自动再删）。"))
         self.assertIn("已标成归还；DD 的新作业还没提交：要接着开就在这个池点「+ 开新的」", FO._note("swap", m, "DD", {"stopped": True}))
         self.assertIn("不要再开机，免得重复开", FO._note("open", None, "EE", {"submit_sent": True}))
         self.assertIn("「开保活」；不要再开机", FO._note("swap", a, "DD", {"up": True}))
@@ -844,40 +844,147 @@ class FleetOpsTest(unittest.TestCase):
         return [c[2] for c in self.plat.calls[n:] if c[0] == "/submitWork/addWorkTask"]
 
     def test_off(self):
-        op = self.renew(["a"], kind="off")
+        """关机（#632）：停了作业就从主机清单删掉这一台的登记；boot.json 留着开机参数，记 dropped（关机时刻、当时的使用人、端口、池）。
+        按这台 id 记的自动续租、自动拉起与预备续租的状态一并去掉（同一个 id 开回来从头算），别的台的不动。"""
+        self.sync()
+        for name in ("auto_renew.json", "auto_recover.json"):
+            save_json(F.state_file(name), {"skip": {"a": {"t": 1}, "b": {"t": 1}}, "tried": {"a": {"t": 1}}, "warned": {"a": 1}})
+        save_json(FO.R._file(), {"res": {"a": {"t": 1}, "b": {"t": 1}}, "kept": {"a": {"end": 1}}, "done": {"a": {"t": 1}}, "wakes": []})
+        op = self.renew(["a"], code=None, kind="off")
         self.assertIsNone(op["error"], op)
         self.assertEqual([x["name"] for x in op["steps"]], ["登录", "核对", "AA：停止作业"])
-        self.assertEqual(self.paths(), [("/workManage/stop", "j1")])
-        self.assertEqual(F.off_servers()["a"]["holder"], "AA")
-        self.assertEqual(self.hosts, [])                                       # 关机不改主机清单
-        seen = []
-        F.tick(t=10 ** 9, fetch_fn=lambda s: (seen.append(s["id"]), (None, "x"))[1], cfg=cfg(self.plat.url))
-        self.assertNotEqual(seen, ["a"])                                       # 关了机的服务器不轮探
-        v = FV.view(cfg=cfg(self.plat.url))
-        x = next(x for x in v["servers"] if x["id"] == "a")
-        self.assertEqual((x["state"], x["lease_end"]), ("off", None))
-        self.assertEqual((v["quota"]["private"], [m["id"] for m in v["mine"]]), (1, ["29"]))   # 关了机的不算配额；自用主机 29 算
+        self.assertIn("已从清单删掉登记", op["steps"][-1]["note"])
+        self.assertEqual([p for p in self.paths() if p[0] == "/workManage/stop"], [("/workManage/stop", "j1")])
+        self.assertEqual(self.hosts, [("remove", "a")])                       # 关机删掉登记
+        b = FO.boot()["a"]
+        self.assertNotIn("off", b)
+        self.assertEqual({k: b["dropped"][k] for k in ("holder", "port", "pool")}, {"holder": "AA", "port": 15001, "pool": PRIV})
+        self.assertTrue(b.get("clone"))                                        # 开机参数留着：池的模板作业照样取得到
+        self.assertEqual(FB.ref(PRIV)[2], "a")
+        self.assertIn("已从清单删掉登记", next(e["msg"] for e in records() if e["kind"] == "fleet_off"))
+        for name in ("auto_renew.json", "auto_recover.json"):
+            self.assertEqual(load_json(F.state_file(name), {}), {"skip": {"b": {"t": 1}}, "tried": {}, "warned": {}})
+        rn = load_json(FO.R._file(), {})
+        self.assertEqual((rn["res"], rn["kept"], rn["done"]), ({"b": {"t": 1}}, {}, {}))
+        c = cfg(self.plat.url)
+        c["servers"] = [s for s in c["servers"] if s["id"] != "a"]             # 主机清单真删了以后的样子
         with self.assertRaises(P.PlatformError):
-            FO.start("renew", cfg(self.plat.url), ids=["a"])                   # 已关机：不能续租
+            FO.start("renew", c, ids=["a"])                                    # 已删的不能续租、换人
         with self.assertRaises(P.PlatformError):
-            FO.start("swap", cfg(self.plat.url), ids=["a"])                    # 也不能换人，要开机
+            FO.start("swap", c, ids=["a"], person="DD")
+
+    def write_fleet_hosts(self) -> Path:
+        """真的主机清单：[fleet] 段与 a、b、c 三台（带注释），连同 setUp 里的自用主机 29；fleet.conf 读出来与 cfg() 同形。"""
+        hf = Path(os.environ["LABMON_HOSTS"])
+        srv = "".join(f'\n# {s["holder"]} 的服务器\n[[fleet.servers]]\nid = "{s["id"]}"\nholder = "{s["holder"]}"   # 使用人\n'
+                      f'ssh = "{s["ssh"]}"\nport = {s["port"]}\npool = "{s["pool"]}"\nlabel = "{s["holder"]}-卡"\n' for s in cfg(self.plat.url)["servers"])
+        hf.write_text(hf.read_text() + f'\n[fleet]\nprivate_pools = ["{PRIV}"]\npublic_max = 1\nplatform = "{self.plat.url}"\nplatform_user = "u"\n'
+                      f'keepalive_cmd = "KA_CALLER=labmon-fleet bash /x/ka.sh"   # 保活脚本\n' + srv)
+        return hf
+
+    def test_off_real_hosts_then_sync(self):
+        """#632：关机经真的写清单（config.remove_fleet_server）删掉 a 那一块，别的块、注释原样；之后与平台核对不再报“平台上没有运行中的 AA”，
+        别的对不上的照报。"""
+        hf = self.write_fleet_hosts()
+        self.sync()
+        before = hf.read_text()
+        op = self.renew(["a"], code=None, kind="off", hosts=None)
+        self.assertIsNone(op["error"], op)
+        block = (f'\n# AA 的服务器\n[[fleet.servers]]\nid = "a"\nholder = "AA"   # 使用人\nssh = "root@198.51.100.29"\n'
+                 f'port = 15001\npool = "{PRIV}"\nlabel = "AA-卡"\n')
+        self.assertIn(block, before)
+        self.assertEqual(hf.read_text(), before.replace(block, "\n# AA 的服务器\n"))   # 只删这一块，块上方的注释与别的块原样
+        c = F.conf()
+        self.assertEqual([s["id"] for s in c["servers"]], ["b", "c"])
+        self.assertIn("从清单里删了组内服务器 a", [e["msg"] for e in records() if e["kind"] == "config"])
+        v = FV.view(cfg=c)
+        self.assertNotIn("a", [x["id"] for x in v["servers"]])
+        self.assertTrue(all("off" not in x for x in v["servers"]))
+        self.assertEqual(v["quota"]["private"], 1)                             # 自用主机 29 算，删掉的 a 不算
+        self.plat.jobs[0]["runningCount"] = 0                                  # 平台上 AA 已停
+        FO.SESS["captcha_at"] = 0
+        FO.start("sync", c, None, password=lambda u: "pw", pace=0)
+        for t in threading.enumerate():
+            if t.name == "fleet-sync":
+                t.join(10)
+        issues = FO.platform_state()["issues"]
+        self.assertFalse(any("AA" in m for m in issues), issues)               # 关了机的不再报“平台上没有运行中的”
+        self.assertTrue(any("CC" in m and "没有运行中" in m for m in issues), issues)
+        self.assertNotIn("a", FO.platform_state()["stopped"])
+        # 池里最后一台关了（别的都没留内网 IP）：节点地址照样从 dropped 记的 ssh 换算出来，开新的认得出节点（#638 审查）
+        ip = FO.boot()["a"]["ip"]
+        F.edit_state("boot.json", lambda b: [e.pop("ip", None) for k, e in b.items() if k != "a"])
+        self.assertEqual(FO.boot()["a"]["dropped"]["ssh"], "root@198.51.100.29")
+        self.assertEqual(FB.ext_host(ip, F.conf()), "root@198.51.100.29")
+        self.assertEqual(FB.ext_host("192.0.2.31", F.conf()), "root@198.51.100.31")
+
+    def test_off_remove_fails_then_retry(self):
+        """#638 审查：关机时删登记那步写不进清单（权限等）：作业已停，boot.json 记着 dropped.pending，登记还在；
+        自动拉起不把它当异常停机，主看板下一轮 finish_drops 再删（还写不进就照旧抛出、pending 留着），删成了去掉 pending。"""
+        hf = self.write_fleet_hosts()
+        self.sync()
+        with unittest.mock.patch.object(FO.C, "remove_fleet_server", side_effect=PermissionError("只读")):
+            op = self.renew(["a"], code=None, kind="off", hosts=None)
+            self.assertIn("只读", op["error"])
+            self.assertIn('id = "a"', hf.read_text())
+            self.assertTrue(FO.drop_pending(FO.boot()["a"]))
+            ids = [x["id"] for x in FO._active_slots(F.conf(), hosts=[])[0]]
+            self.assertNotIn("a", ids)                                         # 自动续租、自动拉起的候选不算它（还登记着）
+            self.assertIn("b", ids)
+            with self.assertRaises(PermissionError):
+                FO.finish_drops()
+            self.assertTrue(FO.drop_pending(FO.boot()["a"]))
+        with unittest.mock.patch.object(FO, "op", return_value={"active": True, "kind": "renew"}):
+            self.assertEqual(FO.finish_drops(), [])                            # 平台操作在做：这轮不动
+        self.assertEqual(FO.finish_drops(), ["AA（a）已关机，从清单删掉登记"])
+        self.assertEqual([s["id"] for s in F.conf()["servers"]], ["b", "c"])
+        self.assertFalse(FO.drop_pending(FO.boot()["a"]))
+        self.assertEqual(FO.finish_drops(), [])
+        hf.write_text(hf.read_text() + f'\n[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15001\npool = "{PRIV}"\n')
+        self.assertEqual(FO.finish_drops(), [])                                # 删成以后手工登记回来的不再删
+        self.assertIn("a", [s["id"] for s in F.conf()["servers"]])
+
+    def test_migrate_off(self):
+        """#632 迁移（可删）：#632 之前关机只在 boot.json 记 off、登记留着。主看板一轮里先把 off 换成 dropped（还登记着的记 pending），
+        紧接着 finish_drops 删掉那一块；只认旧键，迁完不再动，手工重新登记回来的不会被再删；已不在清单里的只换键；有平台操作在做时这轮不动。"""
+        hf = self.write_fleet_hosts()
+        self.sync()
+        F.edit_state("boot.json", lambda b: (b["a"].update(off={"t": 1000, "holder": "AA"}),
+                                             b.setdefault("gone", {}).update(pool=PUB, ports={"22": "15009"}, off={"t": 900, "holder": "GG"})))
+        with unittest.mock.patch.object(FO, "op", return_value={"active": True, "kind": "renew"}):
+            FO.migrate_off()                                                   # 平台操作在做：这轮不动
+        self.assertIn('id = "a"', hf.read_text())
+        self.assertIn("off", FO.boot()["a"])
+        FO.migrate_off()
+        self.assertTrue(FO.drop_pending(FO.boot()["a"]))
+        self.assertFalse(FO.drop_pending(FO.boot()["gone"]))
+        self.assertEqual(FO.finish_drops(), ["AA（a）已关机，从清单删掉登记"])
+        self.assertEqual([s["id"] for s in F.conf()["servers"]], ["b", "c"])
+        b = FO.boot()
+        self.assertEqual((b["a"]["dropped"], "off" in b["a"]), ({"t": 1000, "holder": "AA", "port": 15001, "pool": PRIV, "ssh": "root@198.51.100.29"}, False))
+        self.assertEqual((b["gone"]["dropped"], "off" in b["gone"]), ({"t": 900, "holder": "GG", "port": 15009, "pool": PUB, "ssh": None}, False))
+        self.assertEqual(FB.back_port(F.conf(), PRIV, "AA"), 15001)
+        hf.write_text(hf.read_text() + f'\n[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15001\npool = "{PRIV}"\n')
+        FO.migrate_off()
+        self.assertEqual(FO.finish_drops(), [])                                # 迁完不再触发：手工登记回来的不删
+        self.assertIn("a", [s["id"] for s in F.conf()["servers"]])
 
     def test_off_gone(self):
-        """连不上、平台上也没有它运行中的作业：只在看板上标关机；连得上的不这样做。"""
+        """连不上、平台上也没有它运行中的作业：直接删掉登记；连得上的不这样做。"""
         self.plat.jobs[0]["runningCount"] = 0
         op = self.renew(["a"], Remote(states={"a": ("keepalive", "")}), kind="off")
         self.assertIn("平台上没有运行中的 AA", op["error"])
-        self.assertEqual(F.off_servers(), {})
+        self.assertEqual(self.hosts, [])
         op = self.renew(["a"], Remote(states={"a": ("down", "连不上")}), kind="swap")
         self.assertIn("先点「关机」", op["error"])
         F.state_dir().mkdir(parents=True, exist_ok=True)
         save_json(F.state_file("platform.json"), {"running": [{"id": "old", "name": "AA", "pool": PRIV}, {"id": "o2", "name": "AA", "pool": PUB}]})
         op = self.renew(["a"], Remote(states={"a": ("down", "连不上")}), kind="off")
         self.assertIsNone(op["error"], op)
-        self.assertEqual(op["steps"][-1]["note"], "平台上已没有它的作业，只在看板上标为已关机")
+        self.assertEqual(op["steps"][-1]["note"], "平台上已没有它的作业，已从清单删掉登记")
         # #86：上次核对存的同名同池的行是过时的（平台上已没有），删掉，预览不再当 AA 占着；别的池同名的不动
         self.assertEqual([x["id"] for x in FO.platform_state()["running"]], ["o2"])
-        self.assertEqual(F.off_servers()["a"]["holder"], "AA")
+        self.assertEqual((self.hosts, FO.boot()["a"]["dropped"]["holder"]), ([("remove", "a")], "AA"))
         self.assertEqual([p for p in self.paths() if p[0] == "/workManage/stop"], [])
 
     def test_off_needs_ack(self):
@@ -885,7 +992,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("没确认", op["error"])
         self.assertIn("什么都没动", op["server"])
         self.assertEqual(self.paths(), [])
-        self.assertEqual(F.off_servers(), {})
+        self.assertEqual((self.hosts, FO.boot().get("a", {}).get("dropped")), ([], None))
 
     def local_disk(self, sid, gib=3.2):
         """这台本地盘开机以来 labmon 之外写了 gib GiB（#149）：组内服务器写进探测状态（样本的根盘与扫出的路径），自用主机写进工作台快照（overview._annotate 算的 lw）。"""
@@ -966,24 +1073,71 @@ class FleetOpsTest(unittest.TestCase):
         with self.assertRaises(P.PlatformError):
             FO.start("open", cfg(self.plat.url), pool="不认得的池", person="EE")
 
-    def test_swap_submit_fails_then_boot(self):
-        """停了旧的、新的没提交成：这台标成关机，详情页「开机」接着开（沿用原端口，不再停什么）。"""
+    def test_swap_fails_after_adopt_keeps_new(self):
+        """#638 审查：换人沿用同一个 id，_adopt 已把主机清单改成 DD（新作业在跑）之后出错：不能当成“新的没登记上”把这台删掉。"""
+        self.sync()
+        with unittest.mock.patch.object(FO, "_clear_stopped", side_effect=OSError("写不进")):
+            op = self.renew(["a"], code=None, kind="swap", person="DD")
+        self.assertIn("写不进", op["error"])
+        self.assertEqual(self.hosts, [("holder", "a", "DD", "DD")])               # 只改了 holder，没删 a
+        self.assertNotIn("dropped", FO.boot().get("a", {}))
+
+    def test_open_reused_id_clears_leftovers(self):
+        """#632：关机删掉的那台（boot.json 记着 dropped）按原节点原端口开回来、同一个 id 重新登记：前任留在共享盘这台目录下的
+        临时指令整份删掉（不只借用的）、队列只留新使用人的；dropped 去掉。新 id 的开机不碰这些。"""
+        self.sync()
+        F.edit_state("boot.json", lambda b: b.setdefault("29-15001", {}).update(
+            pool=PRIV, dropped={"t": 1, "holder": "GG", "port": 15001, "pool": PRIV, "ssh": "root@198.51.100.29"}))
+        self.plat.jobs[0]["runningCount"] = 0                                  # 原来那台 AA 已停，15001 空着
+        c = cfg(self.plat.url)
+        c["servers"] = [s for s in c["servers"] if s["id"] != "a"]
+        calls = []
+        FO.SESS["captcha_at"] = 0
+        self.hosts = []
+        FO.start("open", c, None, ids=[], person="GG", pool=PRIV, probe=Remote().probe,
+                 ssh_fn=Remote().ssh, forget_fn=Remote().forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
+                 tcp=lambda nd, p: False, hosts=self.fake_hosts(),
+                 clear_ovr=lambda hid, **k: calls.append((hid, k.get("borrow_only"), k.get("clear_queues") is not None)) or (True, "已清"))
+        for t in threading.enumerate():
+            if t.name == "fleet-open":
+                t.join(10)
+        op = FO.op()
+        self.assertIsNone(op["error"], op)
+        self.assertEqual(self.hosts, [("add", "29-15001", "GG", "root@198.51.100.29", 15001, PRIV, "GG")])   # GG 上次关掉的端口沿用，同一个 id
+        self.assertTrue(op["conn"]["reused"])
+        self.assertEqual(calls, [("29-15001", False, True)])
+        self.assertNotIn("dropped", FO.boot()["29-15001"])
+
+    def test_swap_submit_fails_then_open(self):
+        """停了旧的、新的没提交成（#632）：旧的那台与关机一样删掉登记，在这个池「+ 开新的」接着开（这人上次关掉的端口优先，不再停什么）。"""
         self.sync()
         self.plat.fail["/submitWork/addWorkTask"] = "资源不足"
-        op = self.renew(["a"], code=None, kind="swap", person="AA")
+        op = self.renew(["a"], code=None, kind="swap", person="DD")
         self.assertIn("资源不足", op["error"])
-        self.assertIn("已标成关机", op["server"])
-        self.assertIn("「开机」", op["server"])
-        self.assertEqual(F.off_servers()["a"]["holder"], "AA")
+        self.assertIn("这台从清单删掉登记", op["server"])
+        self.assertIn("「+ 开新的」", op["server"])
+        self.assertEqual(self.hosts, [("remove", "a")])
+        self.assertEqual(FO.boot()["a"]["dropped"]["holder"], "AA")
         del self.plat.fail["/submitWork/addWorkTask"]
-        n = len(self.plat.calls)
-        op = self.renew(["a"], code=None, kind="open", person="EE")
+        c = cfg(self.plat.url)
+        c["servers"] = [s for s in c["servers"] if s["id"] != "a"]             # 主机清单真删了以后的样子
+        with self.assertRaises(P.PlatformError) as cm:
+            FO.start("open", c, ids=["a"], person="AA", pool=PRIV)             # 关了的不能按 id 重开
+        self.assertIn("只选资源池", str(cm.exception))
+        n, self.hosts = len(self.plat.calls), []
+        FO.SESS["captcha_at"] = 0
+        FO.start("open", c, None, ids=[], person="AA", pool=PRIV, probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
+                 ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
+        for t in threading.enumerate():
+            if t.name == "fleet-open":
+                t.join(10)
+        op = FO.op()
         self.assertIsNone(op["error"], op)
-        self.assertEqual([x["name"] for x in op["steps"]], ["登录", "核对", "EE：提交新作业、等运行", "EE：等 ssh、开保活"])
-        self.assertEqual(self.paths(n), [("/submitWork/addWorkTask", "EE")])
+        self.assertEqual([x["name"] for x in op["steps"]], ["登录", "核对", "AA：提交新作业、等运行", "AA：等 ssh、开保活"])
+        self.assertEqual(self.paths(n), [("/submitWork/addWorkTask", "AA")])
         self.assertEqual(self.submits(n)[0]["taskRoleAddDTOList"][0]["taskHostPortAddDTOList"][0]["hostPort"], "15001")
-        self.assertEqual(self.hosts, [("holder", "a", "EE", "EE")])
-        self.assertNotIn("a", F.off_servers())
+        self.assertEqual(self.hosts, [("add", "29-15001", "AA", "root@198.51.100.29", 15001, PRIV, "AA")])
+        self.assertNotIn("dropped", FO.boot()["29-15001"])
 
     def test_open_new_slot(self):
         """开新的：公用池按模板作业（BB 的）开，新的人用新的人默认的镜像；端口挑 15151 起的空闲端口（15151 本机连得上，算占着），主机清单加一块。"""
@@ -1218,7 +1372,7 @@ class FleetOpsTest(unittest.TestCase):
         op = self.renew(["29"], code=None, kind="off", probe_mine=lambda h: ("idle", ""))
         self.assertIsNone(op["error"], op)
         self.assertEqual(self.hosts, [("return_mine", "29")])
-        self.assertNotIn("29", F.off_servers())
+        self.assertNotIn("dropped", FO.boot().get("29", {}))
 
     def test_reopen_for_me_after_off(self):
         """自用主机关了再给自己开新的（11-09）：平台账号只写在已归还的自用主机上也能登录；上次核对存的运行中作业里删掉已停的 ALICE，
@@ -1256,8 +1410,9 @@ class FleetOpsTest(unittest.TestCase):
         self.sync()
         op = self.renew(["a"], code=None, kind="off", ack=["a"])
         self.assertIsNone(op["error"], op)
-        self.assertIn("a", F.off_servers())
+        self.assertEqual(self.hosts, [("remove", "a")])
         c = cfg(self.plat.url)
+        c["servers"] = [s for s in c["servers"] if s["id"] != "a"]             # 登记删了：端口从 boot.json 的 dropped 取
         self.assertEqual(FB.back_port(c, PRIV, "AA"), 15001)
         self.assertIsNone(FB.back_port(c, PUB, "AA"))
         pv = FB.preview(c, "open", None, "AA", PRIV, tcp=lambda n, p: False)
@@ -1446,7 +1601,7 @@ class FleetOpsTest(unittest.TestCase):
         next(j for j in self.plat.jobs if j["id"] == "jz")["spec"] = "sA"
 
     def test_open_and_swap_choose_spec(self):
-        """开机（开新的、重开已关机）与换人可选规格：缺省沿用原规格，改选后提交带新的 specificationId 并落到新节点。"""
+        """开机（开新的）与换人可选规格：缺省沿用原规格，改选后提交带新的 specificationId 并落到新节点。"""
         self._multi_spec_pub(avail_a=1, avail_b=2)
         self.sync()
         c = cfg(self.plat.url)
@@ -1493,19 +1648,11 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(self.hosts, [("add", "28-15002", "DD", "root@198.51.100.28", 15002, PUB, "DD"), ("remove", "b")])
         self.assertNotIn("b", FO.boot())
         self.assertEqual(FO.view(c)["boot"]["28-15002"]["spec"], "sB")
-        # 关机后重开改选 sA：停掉 n2 并用旧 id 重开（这里直接测试对已关机的 b 重开选 sB）
-        F.edit_state("boot.json", lambda b: b.update({"c": {**b["28-15002"], "off": {"t": 1, "holder": "CC"}, "holder": "CC"}}))
-        n = len(self.plat.calls)
-        self.hosts = []
-        FO.start("open", c, None, ids=["c"], person="CC", spec="sA", probe=self.remote.probe, ssh_fn=self.remote.ssh,
-                 forget_fn=self.remote.forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
-                 tcp=lambda nd, p: False, hosts=self.fake_hosts())
-        for t in threading.enumerate():
-            if t.name == "fleet-open":
-                t.join(10)
-        op = FO.op()
-        self.assertIsNone(op["error"], op)
-        self.assertEqual(self.submits(n)[0]["taskRoleAddDTOList"][0]["specificationId"], "sA")
+        # 开机不再按 id 重开一台（关了机的已删掉登记，#632）：预览与开始都只收资源池
+        with self.assertRaises(P.PlatformError):
+            FB.preview(c, "open", "c", "CC", PUB, tcp=lambda n, p: False, spec="sA")
+        with self.assertRaises(P.PlatformError):
+            FO.start("open", c, None, ids=["c"], person="CC", spec="sA")
 
     def test_spec_unavailable_blocks_and_same_spec_freed(self):
         """目标规格无空位时（开新的、换人改选规格、换节点）预览与提交前均拦截、平台上什么都不动；换人沿用原规格空位 0 仍放行（freed=True）。"""
@@ -1704,7 +1851,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(self.paths(n), [])
         self.local_disk("b", 0.2)
         # 停旧后提交被拒：_note 给续开指引
-        self.assertIn("点「开机」", FO._note("move", c["servers"][1], "BB", {"stopped": True}))
+        self.assertIn("点「+ 开新的」", FO._note("move", c["servers"][1], "BB", {"stopped": True}))
         self.assertIn("点「+ 开新的」", FO._note("move", {"id": "29", "label": "29", "holder": "ALICE", "mine": True}, "ALICE", {"stopped": True}))
         # 新容器落在未知网段的不同 IP（ext_host 换算不出）：不误落回旧节点
         Path(os.environ["LABMON_HOSTS"]).write_text("")

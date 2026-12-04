@@ -99,7 +99,7 @@ SCAN_S = 60                     # 探针扫路径最多跑这么久，超时这�
 SCAN_GAP = 3600                 # 两次扫路径至少隔这么久；没扫完的间隔翻倍，最长一天
 SCAN_TOP = 8                    # 存下的目录取前这么多个，其余合成一项（同 worker 的 LOCAL_TOP）
 STATES = ("job", "unknown", "keepalive", "idle", "down")     # 同一小时里取占多数的；一样多时按这个顺序
-NAMES = {"job": "实验", "unknown": "未识别", "keepalive": "只有保活", "idle": "空闲", "down": "掉线", "off": "已关机"}
+NAMES = {"job": "实验", "unknown": "未识别", "keepalive": "只有保活", "idle": "空闲", "down": "掉线"}
 SHELLS = {"sh", "bash", "zsh", "dash", "fish", "tmux", "screen", "nohup", "setsid", "timeout", "sudo", "su", "login",
           "sshd:", "sshd", "sleep", "tini", "dumb-init", "env", "stdbuf", "nice", "ionice", "xargs", "parallel"}
 
@@ -510,14 +510,14 @@ def server_lw(st: dict) -> dict | None:
     return local_writes(a.get("root"), w if w and w.get("started") == a.get("started") else None) if a else None
 
 
-def scan_due(s: dict, st: dict, t: float, off: bool = False) -> float | None:
+def scan_due(s: dict, st: dict, t: float) -> float | None:
     """这一次探测要不要顺带扫路径（维护者 11-10 允许扫别人的，#149），要就返回开机时刻（探针只数它以后新写的）。
-    只扫根盘测得准（overlay + 配额）、知道开机时刻、没在借用（扫出来的混着我们的）、没关机的；对方在跑实验照样扫（维护者 11-10 定，#155：开销实测不到 1 秒）；
+    只扫根盘测得准（overlay + 配额）、知道开机时刻、没在借用（扫出来的混着我们的）的；对方在跑实验照样扫（维护者 11-10 定，#155：开销实测不到 1 秒）；
     这个容器还没扫过（已用不到 WROTE_DRIFT 的不扫），或根盘已用比上次扫时变了 WROTE_DRIFT；两次至少隔 SCAN_GAP，没扫完的间隔翻倍、最长一天；
     扫不了的（没有 GNU find）这个容器不再扫。"""
     a = st.get("sample") or {}
     r, started = a.get("root") or {}, a.get("started")
-    if off or borrowed(s) or not r.get("ok") or not started:
+    if borrowed(s) or not r.get("ok") or not started:
         return None
     w, used = st.get("wrote") or {}, r["used"] * GIB
     if w.get("started") != started:
@@ -818,16 +818,44 @@ def _add(acc: dict, a: dict | None) -> None:
             acc["nr"] += 1
 
 
-def _hour(st: dict, s: dict, a: dict | None, t: float, by: str | None = None) -> None:
-    """计入当前小时；进了新的一小时就把上一小时写进 hours/<id>.jsonl。a 为 None 是掉线。
-    by：借用中，这次样本另计进 acc["bw"][by]（行的总数照旧是整台的；按人统计时这部分算给借的人，见 fleetview._parts）。"""
-    h = int(t // 3600 * 3600)
+def _roll_hour(sid: str, st: dict, t: float) -> None:
+    """整点落历史：st 里的累计已不是 t 这一小时的，就写进 hours/<id>.jsonl 并从 st 去掉。一台一小时只有一行。
+    _hour 每次计样本前调；清单里删掉的服务器（关机删登记）没有样本，_tick 每轮替它调（#632）。"""
     acc = st.get("acc")
-    if acc and acc["h"] != h:
-        append_row(state_dir() / "hours" / f"{s['id']}.jsonl", acc, HOURS_KEEP, t)
-        acc = None
+    if acc and acc["h"] != int(t // 3600 * 3600):
+        append_row(state_dir() / "hours" / f"{sid}.jsonl", acc, HOURS_KEEP, t)
+        st.pop("acc")
+
+
+def _merge_acc(dst: dict, src: dict) -> None:
+    """同一台同一小时的两份累计合成一份：数值相加，按人拆的 bw 与各状态计数 c 逐层相加；h、holder 留 dst 的。"""
+    for k, v in src.items():
+        if isinstance(v, dict):
+            _merge_acc(dst.setdefault(k, {}), v)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and k != "h":
+            dst[k] = dst.get(k, 0) + v
+
+
+def _take_acc(sid: str, st: dict, acc: dict, t: float) -> None:
+    """把这台在另一处记的累计接过来（组内服务器的 state.json 与自用主机的 mine.json 之间，换给自己、自用主机换给别人时同一个 id 换了地方，#632）：
+    同一小时的合成一份，不同小时的早的那份照常整点写出、晚的接着用。一台一小时只留一份、只写一行。"""
+    cur = st.get("acc")
+    if not cur:
+        st["acc"] = acc
+    elif cur["h"] == acc["h"]:
+        _merge_acc(cur, acc)
+    else:
+        old, st["acc"] = sorted((cur, acc), key=lambda x: x["h"])
+        _roll_hour(sid, {"acc": old}, t)
+
+
+def _hour(st: dict, s: dict, a: dict | None, t: float, by: str | None = None) -> None:
+    """计入当前小时；进了新的一小时就把上一小时写进 hours/<id>.jsonl（_roll_hour）。a 为 None 是掉线。
+    by：借用中，这次样本另计进 acc["bw"][by]（行的总数照旧是整台的；按人统计时这部分算给借的人，见 fleetview._parts）。"""
+    _roll_hour(s["id"], st, t)
+    acc = st.get("acc")
     if not acc:
-        acc = {"h": h, "holder": s["holder"], "c": {}}
+        acc = {"h": int(t // 3600 * 3600), "holder": s["holder"], "c": {}}
     acc["holder"] = s["holder"]
     _add(acc, a)
     if by:
@@ -837,23 +865,48 @@ def _hour(st: dict, s: dict, a: dict | None, t: float, by: str | None = None) ->
 
 def record_mine(xs: list[dict], t: float, cfg: dict) -> None:
     """自用主机记进使用记录（每轮全局采集后调）：xs 是 fleetboot.mine 给了快照的各行。掉线记掉线；没有新鲜样本的（本机不在内网、
-    worker 状态过期或停了）不记，等同探针的“没探到”。当前小时的累计在 mine.json（_tick 会删掉 state.json 里不在 [[fleet.servers]] 的键）。
+    worker 状态过期或停了）不记，等同探针的“没探到”。当前小时的累计在 mine.json（_tick 会删掉 state.json 里不在 [[fleet.servers]] 的键）；
+    同一个 id 在两处换了地方（换给自己、自用主机换给别人）这里把累计接过来合成一份（_take_acc），归还了不再用的整点写出后去掉（#632）。
     逐次样本 series/<id>.jsonl 与探针同形（_series_row），每台每 interval 最多一行（与探针同样的密度；上次写的时刻记在 series_t），
     组内页抽屉的曲线读它；小时行照旧每轮记。"""
+    mine_ids = {x["id"] for x in xs}
     xs = [x for x in xs if x.get("sample") or x.get("state") == "down"]
-    if not xs:
+    sf, mf = state_file("state.json"), state_file("mine.json")
+    if not xs and not mf.exists():
         return
     state_dir().mkdir(parents=True, exist_ok=True)
     with open(state_dir() / "lock", "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        sts = load_json(state_file("mine.json"), {})
+        sts, fsts = load_json(mf, {}), _load_state()
+        fleet_ids = {s["id"] for s in cfg["servers"]}
+        moved = False
+        for k in list(sts):                          # 不再是自用主机的：同一个 id 成了组内服务器的，累计交给 state.json；都不是的（已归还），整点写出后去掉
+            if k in mine_ids:
+                continue
+            acc = sts[k].pop("acc", None)
+            if acc and k in fleet_ids:
+                _take_acc(k, fsts.setdefault(k, {}), acc, t)
+                moved = True
+            elif acc:
+                sts[k]["acc"] = acc
+                _roll_hour(k, sts[k], t)
+            if not sts[k].get("acc"):
+                sts.pop(k)
+        for k in mine_ids & set(fsts):               # 组内服务器换给自己、同一个 id 接成自用主机：_tick 留着的这一小时累计接过来
+            if acc := fsts[k].pop("acc", None):
+                _take_acc(k, sts.setdefault(k, {}), acc, t)
+                moved = True
+            if not fsts[k]:
+                fsts.pop(k)
         for x in xs:
             st, a = sts.setdefault(x["id"], {}), None if x.get("state") == "down" else x["sample"]
             _hour(st, x, a, t)
             if t - st.get("series_t", 0) >= cfg["interval"]:
                 append_row(state_dir() / "series" / f"{x['id']}.jsonl", _series_row(a, t), SERIES_KEEP, t)
                 st["series_t"] = round(t)
-        save_json(state_file("mine.json"), sts)
+        save_json(mf, sts)
+        if moved:
+            save_json(sf, fsts)
 
 
 def accs() -> dict:
@@ -884,7 +937,7 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
     if a is None:
         st["error"] = err
         st["idle_since"] = None
-        if link_step(st, False, t) == "down" and not s.get("off"):     # 关机的服务器连不上是应该的
+        if link_step(st, False, t) == "down":
             end = lease_end(st, cfg)
             why = "租期到了，需在平台续租" if end and t >= end - 3600 else f"连不上（{err}）"
             st["down"] = why
@@ -957,10 +1010,10 @@ def _guard_track(s: dict, st: dict, cfg: dict, t: float, a: dict | None, prev: f
     """保存这一轮连续零利用率的起点。新容器、进程、卡数、缺样或任何活动都打断旧证据。
     停了没开成的缺口（guard_gap）只在见到肯定的变化时清：换了容器、GPU 上有了负载、借用中、关了守护；没探到的那次不动它。"""
     gap = st.get("guard_gap")
-    if gap and (s.get("off") or borrowed(s) or not guard_on(s, cfg) or a and (a["state"] != "idle" or a["started"] != gap.get("container"))):
+    if gap and (borrowed(s) or not guard_on(s, cfg) or a and (a["state"] != "idle" or a["started"] != gap.get("container"))):
         st.pop("guard_gap")
     stall = _guard_stall(a or {})
-    if not stall or s.get("off") or borrowed(s) or not guard_on(s, cfg):
+    if not stall or borrowed(s) or not guard_on(s, cfg):
         st.pop("guard_zero", None)
         return
     z = st.get("guard_zero") or {}
@@ -991,7 +1044,7 @@ def _guard_repair(st: dict, stall: dict, t: float, managed: bool) -> dict | None
 def guard_state(s: dict, st: dict, cfg: dict, t: float, busy: bool = False) -> dict:
     """保活守护的判定（唯一一处）：这一台现在怎样、要不要动手。页面的状态与 guard_act 都取它。
     status：ours（labmon 开的保活在跑）、wait（GPU 连着空闲，计时中）、fail（上次没开成，隔一阵再试）、
-    busy（有人在用，或在做平台操作）、off（没开守护）、down（掉线、关机、上次没探到）、borrowed（借来在用：保活由 worker 停启，守护不管）、
+    busy（有人在用，或在做平台操作）、off（没开守护）、down（掉线、上次没探到）、borrowed（借来在用：保活由 worker 停启，守护不管）、
     worker（自用主机，fleetboot.mine 的行：保活一直由 worker 停启，守护从来不管它；#58 以前它的行没有 guard，页面当作没探到）。
     since：GPU 连着空闲从几点起（没开守护的也给，页面写现状）。
     act：yield（服务器上盯的时间已过，有了别的负载；关了守护也照样让）；repair（保活持续空转）、warn（自行开启的保活空转但无法核实）；
@@ -1002,7 +1055,7 @@ def guard_state(s: dict, st: dict, cfg: dict, t: float, busy: bool = False) -> d
     a, on = st.get("sample") or {}, guard_on(s, cfg)
     if borrowed(s):
         return {"on": on, "status": "borrowed"}
-    if s.get("off") or st.get("down") or st.get("error") or not a:
+    if st.get("down") or st.get("error") or not a:
         return {"on": on, "status": "down"}
     g, work = a.get("guard") or {}, a.get("work") or []
     reg = {"on": on, "status": "ours", "t": g["t"], "by": g.get("by"), "until": g["until"]} if g.get("running") else None
@@ -1226,7 +1279,7 @@ def set_guard(sid: str | None = None, on: bool | None = None, idle_min=None, wat
 def set_member_manage(sid: str, on: bool, by: str, *, stop_fn=None, clear_relaunch_fn=None, clear_stopped_fn=None) -> dict:
     """单台组员服务器一键切换「接入调度 / 仅监控（停 worker）」（#224/#236，POST /api/fleet/manage 调用）：
     - 过 lease.need 主备守门；
-    - 仅适用于已开通看板账号、未在 [[hosts]] 显式配置、未关机且未借出的 [[fleet.servers]]；
+    - 仅适用于已开通看板账号、未在 [[hosts]] 显式配置且未借出的 [[fleet.servers]]；
     - 严格与 worker 代码部署分离：本路由绝不上传或替换 worker 代码（代码推送与升级仍仅限管理员在内网经 /api/worker/start 执行）；
     - 切为仅监控（on=False）：先尝试经 stop_managed_worker 停掉该台 worker（仅停进程并记 auto:monitor 标记，在跑任务继续跑完；连不上不阻塞退出），再落盘 manage = false；
     - 切回接入调度或恢复拉起（on=True）：清除 manage 键恢复默认自动接入，清 relaunch 冷却与已下发缓存，并尽力清除远端/共享盘 hosts/<id>/stopped 停用标记，
@@ -1248,8 +1301,6 @@ def set_member_manage(sid: str, on: bool, by: str, *, stop_fn=None, clear_relaun
         raise ConfigError(f"{sid} 已在主机清单 [[hosts]] 单独配置，请直接在 [[hosts]] 管理")
     if borrowed(s):
         raise ConfigError(f"{sid} 当前处于借用中，请先归还后再切换调度接入")
-    if sid in off_servers():
-        raise ConfigError(f"{sid} 当前已关机，开机后再切换调度接入")
     if not ms["account"]:
         raise ConfigError(f"{s['holder']} 尚未开通看板账号（或账号关联异常），服务器保持只读，不能开启调度接入")
 
@@ -1357,11 +1408,11 @@ def lease_end(st: dict, cfg: dict) -> float | None:
     return _lease_end(st.get("started"), cfg.get("lease_days"))
 
 
-def lease_notices(cfg: dict, sts: dict, t: float, off=(), per_user: dict[str, list[str]] | None = None) -> list[str]:
+def lease_notices(cfg: dict, sts: dict, t: float, per_user: dict[str, list[str]] | None = None) -> list[str]:
     """组内服务器的租期提醒（判定在 health.lease_due，与看板主机共用：到期前 24、6 小时各一次，已进 6 小时内的不再报 24；
-    同一轮里相近到期（MERGE_S 内）的合成一条）。关机的服务器不提醒。
+    同一轮里相近到期（MERGE_S 内）的合成一条）。
     per_user 非空时，对未入共有算力池的组内服务器按单台生成独立提醒写入 per_user[持有人非管理员账号]（不泄露他人主机，#489）。"""
-    srv = [s for s in cfg["servers"] if s["id"] not in off]
+    srv = cfg["servers"]
     ends = [(sts.get(s["id"]) or {}, lease_end(sts.get(s["id"]) or {}, cfg)) for s in srv]
     out = []
     for grp in lease_due(ends, t, MERGE_S):
@@ -1407,16 +1458,15 @@ def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: 
                      ssh_fn or (ssh if fetch_fn is None else None), busy, groups=groups, per_user=per_user)
 
 
-def off_servers() -> dict:
-    """在看板上关了机的服务器：{id: {"t", "holder"}}（记在 boot.json，开机时去掉）。"""
-    return {k: e["off"] for k, e in load_json(state_file("boot.json"), {}).items() if e.get("off")}
-
-
 def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, lan: bool = False, ssh_fn=None, busy=(),
           *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None) -> list[str]:
     sts = _load_state()
     for k in [k for k in sts if k not in {s["id"] for s in cfg["servers"]}]:
-        sts.pop(k)                                   # 清单里删掉的服务器
+        acc = sts.pop(k).get("acc")                  # 清单里删掉的服务器（关机删登记、换了 id）：探测状态丢掉，
+        st = {"acc": acc} if acc else {}             # 这一小时没满的用量留着：同一小时按原地址开回来接着累加，到整点照常写进历史（#632）
+        _roll_hour(k, st, t)
+        if st:
+            sts[k] = st
     out = []
 
     def _emit_link(srv: dict, msgs: list[str]) -> None:
@@ -1433,15 +1483,14 @@ def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, 
         st = sts.get(s["id"]) or {}
         gap = TICK if st.get("fails") and not st.get("down") else cfg["interval"]
         return t - st.get("last", 0) - gap
-    off = off_servers()                              # 关了机的服务器不探
     pick = next((s for s in cfg["servers"] if s["id"] == force), None) if force else \
-        max((s for s in cfg["servers"] if s["id"] not in busy and s["id"] not in off and due(s) >= -1), key=due, default=None)
+        max((s for s in cfg["servers"] if s["id"] not in busy and due(s) >= -1), key=due, default=None)
     if pick and probe:
-        scan = None if force else scan_due(pick, sts.get(pick["id"]) or {}, t, pick["id"] in off)   # 点的、平台操作要的立即探测不顺带扫（要快）
+        scan = None if force else scan_due(pick, sts.get(pick["id"]) or {}, t)   # 点的、平台操作要的立即探测不顺带扫（要快）
         raw, err = fetch_fn(pick, scan) if scan else fetch_fn(pick)
         if raw is not None or not lan or L.check(t)["ok"]:        # 连不上时先看是不是刚离开内网：是就不记
             st = sts.setdefault(pick["id"], {})
-            _emit_link(pick, record({**pick, "off": pick["id"] in off}, raw, err, cfg, st, t))
+            _emit_link(pick, record(pick, raw, err, cfg, st, t))
             if ssh_fn and raw is not None:
                 act, more = guard_act(pick, st, cfg, t, pick["id"] in busy, ssh_fn)
                 if more:
@@ -1451,7 +1500,7 @@ def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, 
                 if act in ("start", "already", "adopt"):   # 已确认保活占 GPU、登记了：再探一次，页面马上看到
                     raw, err = fetch_fn(pick)
                     _emit_link(pick, record(pick, raw, err, cfg, st, t + 1))
-    lmsgs = lease_notices(cfg, sts, t, off, per_user=per_user)
+    lmsgs = lease_notices(cfg, sts, t, per_user=per_user)
     if lmsgs:
         out.extend(lmsgs)
         if groups is not None:

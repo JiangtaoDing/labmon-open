@@ -4,7 +4,7 @@
   占着服务器的人第一次读到他现有作业的克隆配置时自动记进名单（只记一次，之后照名单）；新的人按「新的人默认」（defaults.json，
   没存过就取各台作业里最常见的镜像与启动命令）预填，存下来就是这人的设置。名单外的名字不列，要用就在页面上加。占着服务器的人不能删。
 - 名字与作业名分开：作业名缺省就是名字，同名作业已在跑（比如自己已有 ALICE）就加后缀 ALICE-2，记进 [[fleet.servers]] 的 job。
-- 池：模板作业 = boot.json 里这个池最近一份克隆配置（重开一台、换人时先用这台自己的），给出 poolId、规格、挂载卷、启动命令与环境变量。
+- 池：模板作业 = boot.json 里这个池最近一份克隆配置（换人、换节点时先用这台自己的；关机删了登记的那台的开机参数也留着当模板，#632），给出 poolId、规格、挂载卷、启动命令与环境变量。
   与平台核对时顺带读回资源池、规格（空卡、能否排队）、存储卷与镜像，存进 pools.json，供页面预览与提交前核对。
 - 端口：换人沿用原来那台的端口；开新的在 [fleet] port_range（缺省 15151–15199，须在平台规定的 10000–20000 内）里
   挑最小的空闲端口：这个池的节点上，登记的服务器、自用主机、平台上运行中的作业都没占，本机连过去也被拒（别的账号的容器也避开）。
@@ -29,6 +29,7 @@ from .state import load_json, save_json
 from .users import person_of
 
 PORT_RANGE = (15151, 15199)
+OPEN_POOL_ONLY = "开机只选资源池开新的：关了机的服务器已从清单删掉（#632）"
 
 
 # ---------- 人 ----------
@@ -102,7 +103,7 @@ def mine(cfg: dict | None, hosts: list[dict] = ()) -> list[dict]:
 
 
 def slots(cfg: dict | None) -> list[dict]:
-    """能换人、关机的服务器：组内服务器（含关了机的）加自用主机。"""
+    """能换人、关机的服务器：组内服务器（关了机的已从清单删掉，#632）加自用主机。"""
     return list((cfg or {}).get("servers") or []) + mine(cfg)
 
 
@@ -114,7 +115,7 @@ def _from_jobs() -> dict:
     """各人现有作业的镜像与启动命令：{使用人: {"image", "run_cmd"}}，同一人取最近的一份；没有克隆配置的不算。"""
     out = {}
     for _, e in sorted(load_json(F.state_file("boot.json"), {}).items(), key=lambda kv: kv[1].get("t", 0)):
-        if e.get("holder") and e.get("clone") and not e.get("off"):
+        if e.get("holder") and e.get("clone") and not e.get("dropped"):
             out[e["holder"]] = {"image": image_of(e), "run_cmd": run_cmd_of(e)}
     return out
 
@@ -179,37 +180,35 @@ def people(cfg: dict | None = None) -> dict:
     """{名字: {"image", "run_cmd", "note", "src", "saved", "slots"}}。
     占着服务器的也在：读到克隆配置前先列出来，image 为空。
     src：job 从现有作业读的、default 按新的人默认、manual 页面上设置的、roster 只登记了姓名。"""
-    saved, off, servers = _seed(cfg), F.off_servers(), slots(cfg)
+    saved, servers = _seed(cfg), slots(cfg)
     blank = {"image": None, "run_cmd": None, "note": None, "src": None, "saved": False}
     out: dict[str, dict] = {n: {**blank, **{k: p.get(k) for k in ("image", "run_cmd", "note", "src", "t")}, "saved": True} for n, p in saved.items()}
     for s in servers:
-        if s["holder"] and s["id"] not in off:
+        if s["holder"]:
             out.setdefault(s["holder"], dict(blank))
     for name, p in out.items():
-        p["slots"] = [s["id"] for s in servers if s["holder"] == name and s["id"] not in off]
+        p["slots"] = [s["id"] for s in servers if s["holder"] == name]
     return out
 
 
 def taken_jobs(cfg: dict, release: str | None = None, running=None) -> set[str]:
-    """已在用的平台作业名：各台（关了机的不算）、在用的自用主机，加上平台上运行中的。release：马上要停掉的那个。
+    """已在用的平台作业名：登记的各台、在用的自用主机，加上平台上运行中的。release：马上要停掉的那个。
     running：刚读的平台作业列表里运行中的名字（真操作时给，只认它）；没给（预览）用上次核对存的 platform.json，
     labmon 自己停掉的作业已从里面删去（fleetops._mark_off），免得关了的自用主机还算占着名字。"""
-    off = F.off_servers()
     if running is None:
         running = [r.get("name") for r in load_json(F.state_file("platform.json"), {}).get("running") or [] if r.get("name")]
-    return ({s["job"] for s in slots(cfg) if s["id"] not in off} | set(running)) - {release}
+    return ({s["job"] for s in slots(cfg)} | set(running)) - {release}
 
 
 def back_port(cfg: dict, pool: str, name: str | None) -> int | None:
-    """给一个人在池里开新的：这人在这个池里上次关掉的那台（最近关的；组内服务器看 boot.json 的 off，自己的看已归还的自用主机）的端口，
-    开回来优先沿用它。端口不变则作业多半落回同一 ssh 与端口：组内服务器登记回原来那台（_adopt 去掉 off），自用主机由 config.add_mine_host 恢复那一块，
+    """给一个人在池里开新的：这人在这个池里上次关掉的那台（最近关的；组内服务器看 boot.json 的 dropped（关机时删了登记，#632），自己的看已归还的自用主机）的端口，
+    开回来优先沿用它。端口不变则作业多半落回同一 ssh 与端口：组内服务器按同一个 id 重新登记（_adopt 去掉 dropped），自用主机由 config.add_mine_host 恢复那一块，
     这人本机的 ssh 配置不用改（新容器的主机密钥会变：看板这边的旧条目由 run_swap 在等 ssh 前删掉，自用主机连同拉起 worker 用的那份）；
     被占了 pick_port 照常往后挑。"""
     if not name:
         return None
-    off = F.off_servers()
-    cands = [(e.get("t") or 0, s["port"]) for s in cfg.get("servers") or [] if s.get("pool") == pool and s.get("port")
-             and (e := off.get(s["id"])) is not None and e.get("holder", s.get("holder")) == name]
+    cands = [(d.get("t") or 0, d["port"]) for e in load_json(F.state_file("boot.json"), {}).values()
+             if (d := e.get("dropped")) and d.get("pool") == pool and d.get("port") and d.get("holder") == name]
     if h := last_mine(pool, cfg=cfg, holder=name):
         cands.append((parse_time(str(h["returned"])) or 0, h["port"]))
     return int(max(cands, key=lambda x: x[0])[1]) if cands else None
@@ -402,11 +401,13 @@ def _octet(x: str) -> str:
 
 
 def ext_host(ip: str | None, cfg: dict) -> str | None:
-    """平台给的内网 IP（192.0.2.29）→ 本机连它用的 ssh 目标（root@198.51.100.29）：按已知的服务器与开机参数换算。"""
+    """平台给的内网 IP（192.0.2.29）→ 本机连它用的 ssh 目标（root@198.51.100.29）：按已知的服务器与开机参数换算。
+    关了机删掉登记的那几台（boot.json 的 dropped 记着 ssh，#632）也算：池里最后一台关了，开新的照样认得出节点。"""
     if not ip:
         return None
     b = load_json(F.state_file("boot.json"), {})
     pairs = [(b[s["id"]]["ip"], s["ssh"]) for s in slots(cfg) if (b.get(s["id"]) or {}).get("ip")]
+    pairs += [(e["ip"], d["ssh"]) for e in b.values() if e.get("ip") and (d := e.get("dropped")) and d.get("ssh")]
     for kip, ssh in pairs:
         if kip == ip:
             return ssh
@@ -427,10 +428,9 @@ def pool_nodes(cfg: dict, pool: str) -> list[str]:
 
 
 def used_ports(cfg: dict, extra=()) -> dict[str, set[int]]:
-    """各节点上已占的 ssh 端口：登记的服务器（关了机的不算）、自用主机，加上平台上没登记的运行中作业（extra：(节点, 端口)）。"""
-    off = F.off_servers()
+    """各节点上已占的 ssh 端口：登记的服务器、自用主机，加上平台上没登记的运行中作业（extra：(节点, 端口)）。"""
     out: dict[str, set[int]] = {}
-    pairs = [(s["ssh"], s["port"]) for s in cfg["servers"] if s["id"] not in off]
+    pairs = [(s["ssh"], s["port"]) for s in cfg["servers"]]
     pairs += [(h["ssh"], h["port"]) for h in active_hosts() if h.get("platform_job") and h.get("ssh") and h.get("port")]
     for node, port in list(pairs) + list(extra):
         if node and port:
@@ -673,16 +673,15 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     端口试连的结果按 tcp_cached 缓存：页面每改一下就取一次预览，不能每次都去连节点的 sshd。"""
     if kind not in ("open", "swap", "move"):
         raise P.PlatformError(f"不支持这种向导预览：{kind}")
+    if kind == "open" and sid:
+        raise P.PlatformError(OPEN_POOL_ONLY)
     srv = {s["id"]: s for s in slots(cfg)}
     old = srv.get(sid) if sid else None
-    off = F.off_servers()
     if old is None and sid:
         raise P.PlatformError(f"组内服务器里没有 {sid}")
     if kind == "move":
         if old is None:
             raise P.PlatformError("换节点要选一台在用的服务器")
-        if old["id"] in off:
-            raise P.PlatformError(f"{old['id']} 已关机：要换规格点「开机」")
     pool = old["pool"] if old else pool
     if not pool:
         raise P.PlatformError("要选资源池")
@@ -693,7 +692,7 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
         pp = ppl.get(name) or {}
         mine = bool(old.get("mine"))
     else:
-        name = (person or ((old or {}).get("holder") if kind == "open" else "") or "").strip()     # 换人不默认原来的人
+        name = (person or "").strip()     # 换人不默认原来的人
         pp = ppl.get(name) or {}
         actor, error = person_of(account)
         if error:
@@ -702,10 +701,9 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
         if mine:
             name = actor
             pp = ppl.get(name) or {}
-    live = old and old["id"] not in off
-    stopping = bool(live and kind in ("swap", "move"))
+    stopping = bool(old and kind in ("swap", "move"))
     job_n = job_name(name, taken_jobs(cfg, old["job"] if stopping else None)) if P.NAME_RE.match(name) else name
-    job, base, ref_sid = ref(pool, old["id"] if old else None)        # 换人、换节点、重开一台：先用这台自己的克隆配置
+    job, base, ref_sid = ref(pool, old["id"] if old else None)        # 换人、换节点：先用这台自己的克隆配置
     info = pools_info()
     specs = ((info.get("pools") or {}).get(pool) or {}).get("specs") or []
     orig_spec = summary(base)["spec"] if base else None
@@ -755,7 +753,7 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
         items[-1] = {"item": "镜像", "ok": None, "note": f"还没读到 {name} 现有作业的镜像，先「与平台核对」；现在会用默认的 {img}"}
     priv = is_private(cfg, pool)
     lim = cfg.get("private_max") if priv else cfg.get("public_max")
-    n = sum(1 for s in cfg["servers"] if s["id"] not in off and is_private(cfg, s["pool"]) == priv)
+    n = sum(1 for s in cfg["servers"] if is_private(cfg, s["pool"]) == priv)
     n += sum(1 for h in active_hosts() if h.get("platform_job") and h.get("platform_pool")
              and is_private(cfg, h["platform_pool"]) == priv)
     after = n - (1 if stopping else 0) + 1

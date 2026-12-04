@@ -3044,7 +3044,7 @@ class RelaunchTest(unittest.TestCase):
                 O.relaunch({"hosts": [e]}, start=lambda hid: calls.append(hid) or (0, ""))
                 self.assertEqual(calls, [])
                 s = {"id": "m", "holder": "bob"}
-                ms = K.member_manage_state(s, [], links={"bob": ("bob", None)}, off={}, snap_e=e)
+                ms = K.member_manage_state(s, [], links={"bob": ("bob", None)}, snap_e=e)
                 self.assertEqual((ms["state"], ms["blocked"]), ("slow", False))
                 self.assertIn("worker 在但这一轮慢", ms["why"])
                 for k in ("error", "status_error", "lan_off"):                # 连不上、状态读不出、不在内网：没核实，不算慢

@@ -34,7 +34,7 @@ from labmon import overview as O  # noqa: E402
 from labmon.config import ConfigError  # noqa: E402
 from labmon.health import container_step, lease_due  # noqa: E402
 from labmon.records import EVENT_KEEP_S, log_events, records  # noqa: E402
-from labmon.state import load_rows, save_json, state_dir  # noqa: E402
+from labmon.state import load_json, load_rows, save_json, state_dir  # noqa: E402
 
 class ParseTest(unittest.TestCase):
     def test_parse(self):
@@ -354,6 +354,42 @@ class TickTest(unittest.TestCase):
         rows = [json.loads(l) for l in (F.state_dir() / "series" / "a.jsonl").read_text().splitlines()]
         self.assertEqual([r["st"] for r in rows], ["keepalive", "down", "keepalive"])   # 第一次连不上不记
 
+    def test_off_same_hour_reopen_one_row(self):
+        """#632：关机删了登记、同一小时又按原地址开回来（同一个 id）：这一小时的累计接着用，只出一行，人员统计这一小时算 1 小时。"""
+        c = cfg()
+        c2 = {**c, "servers": [s for s in c["servers"] if s["id"] != "a"]}
+        f = F.state_dir() / "hours" / "a.jsonl"
+        F.tick(T0, self.fetch, c, force="a")
+        F.tick(T0 + 60, self.fetch, c2)                        # 关机：删了登记
+        F.tick(T0 + 120, self.fetch, c2)
+        self.assertFalse(f.exists())                           # 没到整点不写
+        self.assertEqual(F.accs()["a"]["n"], 1)                # 这一小时的用量还在，人员统计照算
+        F.tick(T0 + 180, self.fetch, c, force="a")             # 同一小时开回来
+        self.assertEqual(F.accs()["a"]["n"], 2)
+        h = int(T0 // 3600 * 3600)
+        F.tick(h + 3600 + 60, self.fetch, c, force="a")        # 过了整点：上一小时只写一行
+        rows = load_rows(f)
+        self.assertEqual([(r["h"], r["n"]) for r in rows], [(h, 2)])
+        hrs = FV.person("AA", t=h + 3600 + 60)["total"]["hours"]
+        self.assertEqual(hrs, 2.0)                             # 关开前后那一小时算 1，整点后这一份算 1（同一小时两份各算 1 就会是 3）
+
+    def test_off_then_closes_at_hour(self):
+        """#632：关机删了登记、不再开：这一小时的用量留到整点，下一轮照常写进历史，只写一次，之后状态里不留它。"""
+        c = cfg()
+        c2 = {**c, "servers": [s for s in c["servers"] if s["id"] != "a"]}
+        f = F.state_dir() / "hours" / "a.jsonl"
+        F.tick(T0, self.fetch, c, force="a")
+        acc = F.accs()["a"]
+        F.tick(T0 + 60, self.fetch, c2)
+        self.assertFalse(f.exists())
+        h = int(T0 // 3600 * 3600)
+        F.tick(h + 3600 + 30, self.fetch, c2)
+        F.tick(h + 3600 + 90, self.fetch, c2)
+        self.assertEqual([(r["h"], r["n"], r["holder"]) for r in load_rows(f)], [(acc["h"], acc["n"], "AA")])
+        self.assertNotIn("a", F.accs())
+        self.assertNotIn("a", F._load_state())
+        self.assertGreater(FV.person("AA", t=h + 3600 + 90)["total"]["hours"], 0)
+
     def test_hours_and_view(self):
         c = cfg()
         for k in range(8):                                     # 跨过两个整点
@@ -514,6 +550,51 @@ class TickTest(unittest.TestCase):
         append_row(F.state_dir() / "hours" / "q.jsonl", {"h": h, "holder": "X", "n": 6, "c": {"job": 6}, **blank, "uj": 480.0}, 10 ** 9, T0)
         st = FV.person("X", t=T0 + 3600)["total"]
         self.assertEqual((st["hours"], st["frac"]["job"], st["frac"]["idle"], st["util_job"]), (2, 0.5, 0.5, 80.0))
+
+    def test_acc_moves_between_fleet_and_mine(self):
+        """#632：同一个 id 在组内服务器（state.json）与自用主机（mine.json）之间换了地方，这一小时的累计接过去合成一份，一台一小时只写一行：
+        换给自己接成自用主机、自用主机换给别人成了组内服务器都这样；归还了不再用的自用主机到整点照常写出、之后不留。"""
+        hf = Path(self.tmp.name) / "hosts.toml"
+        hf.write_text('')
+        os.environ["LABMON_HOSTS"] = str(hf)
+        g = {"info": {"gpus": [{"used": 9000, "total": 46000, "util": 90}], "mem": {"used": 10, "limit": 100}, "cpu_used": 4, "cpu_quota": 16}}
+        e = lambda hid: {"id": hid, "worker_up": True, "lan_off": False, "status": fake_status(gpu_procs=[{"owner": "job", "pid": 5, "mb": 9000}], **g)}  # noqa: E731
+        mine_toml = lambda hid: f'[[hosts]]\nid = "{hid}"\nssh = "root@198.51.100.29"\nport = 15001\nplatform_job = "AA"\nplatform_pool = "P"\n'  # noqa: E731
+        h = int(T0 // 3600 * 3600)
+        rows = lambda hid: [(r["h"], r["n"]) for r in load_rows(F.state_dir() / "hours" / f"{hid}.jsonl")] if (F.state_dir() / "hours" / f"{hid}.jsonl").exists() else []  # noqa: E731
+        try:
+            c = cfg()
+            c2 = {**c, "servers": [x for x in c["servers"] if x["id"] != "a"]}
+            # 换给自己：a 从组内服务器变成自用主机，同一小时
+            F.tick(T0, self.fetch, c, force="a")
+            hf.write_text(mine_toml("a"))
+            F.record_mine(FB.mine(c2, [e("a")]), T0 + 60, c2)
+            F.tick(T0 + 120, self.fetch, c2)
+            self.assertEqual(F.accs()["a"]["n"], 2)
+            self.assertNotIn("a", F._load_state())
+            F.record_mine(FB.mine(c2, [e("a")]), h + 3600 + 60, c2)
+            F.tick(h + 3600 + 90, self.fetch, c2)
+            self.assertEqual(rows("a"), [(h, 2)])
+            # 自用主机 a 换给别人：同一个 id 又成了组内服务器，下一小时里
+            F.tick(h + 3600 + 120, self.fetch, c, force="a")
+            hf.write_text('')
+            F.record_mine(FB.mine(c, []), h + 3600 + 180, c)
+            self.assertNotIn("a", load_json(F.state_file("mine.json"), {}))
+            self.assertEqual(F.accs()["a"]["n"], 2)                           # 这一小时自用那份 1 + 组内这份 1
+            F.tick(h + 7200 + 60, self.fetch, c, force="a")
+            self.assertEqual(rows("a"), [(h, 2), (h + 3600, 2)])
+            # 归还了、不再用的自用主机：整点照常写出，之后 mine.json 不留它
+            hf.write_text(mine_toml("m"))
+            F.record_mine(FB.mine(c, [e("m")]), h + 7200 + 120, c)
+            hf.write_text('')
+            F.record_mine(FB.mine(c, []), h + 7200 + 180, c)
+            self.assertEqual(rows("m"), [])
+            F.record_mine(FB.mine(c, []), h + 3 * 3600 + 30, c)
+            F.record_mine(FB.mine(c, []), h + 3 * 3600 + 90, c)
+            self.assertEqual(rows("m"), [(h + 7200, 1)])
+            self.assertNotIn("m", load_json(F.state_file("mine.json"), {}))
+        finally:
+            os.environ["LABMON_HOSTS"] = NO_HOSTS
 
     def test_mine_usage_hours(self):
         """自用主机也有使用记录（#52）：每轮按 worker 状态记一次（fleet.from_worker，与探针同口径），view 给它逐小时条与统计，人员里有这人。
@@ -805,7 +886,6 @@ class LocalWritesTest(unittest.TestCase):
         self.assertEqual(F.scan_due(s, st, T0), st0)                                   # 这个容器还没扫过
         self.assertEqual(F.scan_due(s, {"sample": self.sample("job")}, T0), st0)       # 对方在跑实验照样扫（维护者 11-10 定，#155）
         self.assertIsNone(F.scan_due({**s, "borrow_since": "2026-11-10 10:00"}, st, T0))   # 借用中：扫出来的混着我们的
-        self.assertIsNone(F.scan_due(s, st, T0, off=True))
         self.assertIsNone(F.scan_due(s, {"sample": self.sample(used=0.01)}, T0))      # 几乎没写：不扫
         self.assertIsNone(F.scan_due(s, {"sample": dict(self.sample(), root={"used": 5.0, "total": 750.0, "ok": False})}, T0))   # 测不准
         sc = F.parse(probe_out(rootfs=self.ROOTFS, scan=self.SCAN))["scan"]

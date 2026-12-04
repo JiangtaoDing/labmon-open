@@ -238,7 +238,7 @@ def _server(sid: str, holder: str, state: str | None, **kw) -> dict:
         "t": int(NOW - 300)}
     wrote = kw.pop("wrote", None)
     base = {"id": sid, "holder": holder, "job": holder, "label": holder, "ssh": "root@192.0.2.9", "port": 15100 + len(sid), "pool": "pool-public", "public": True,
-            "last": NOW - 300, "error": None, "down": None, "fails": 0, "since": None, "started": NOW - 3 * 86400, "lease_end": NOW + 4 * 86400, "off": None,
+            "last": NOW - 300, "error": None, "down": None, "fails": 0, "since": None, "started": NOW - 3 * 86400, "lease_end": NOW + 4 * 86400,
             "last_job": NOW - 100, "state": state, "sample": sample, "strip": _strip(state or "idle"), "h0": int(NOW // 3600 * 3600) - 167 * 3600, "idle_h": 0,
             "s7": _stats(0.2, 0.7), "s30": _stats(0.3, 0.6), "guard": {"on": False, "status": "off", "since": None}, "borrow": None, "using": "",
             "manage": {"on": False, "auto": False, "opt_out": False, "hosted": False, "account": None, "can_toggle": False, "worker_up": False, "state": "no_account", "blocked": False, "why": "未开通看板账号，保持只读"},
@@ -271,8 +271,6 @@ def _fleet(mine_host: dict) -> dict:
                 guard={"on": True, "status": "ours", "since": NOW - 2 * H, "t": NOW - H, "until": NOW + 5 * 60, "by": "看板", "at": NOW - H}),
         _server("srv-e", "PERSON4", "down", down="连不上：timeout", since=NOW - H, last=NOW - H, fails=3, lease_end=NOW + 2 * 86400, strip=[None] * 168,
                 guard={"on": True, "status": "fail", "fail": {"msg": "ssh 失败"}, "at": NOW + 600, "since": NOW - H}, reserve=None),
-        _server("srv-f", "PERSON5", "off", off={"t": NOW - 86400, "holder": "PERSON5"}, lease_end=None, guard={"on": False, "status": "off", "since": None}, reserve=None, idle_h=0, strip=[None] * 168,
-                manage={"on": False, "auto": False, "opt_out": False, "hosted": False, "account": None, "can_toggle": False, "worker_up": False, "state": "off", "blocked": False, "why": "已关机"}),
         _server("srv-g", "PERSON6", "idle", pool="pool-private", public=False, guard={"on": True, "status": "wait", "since": NOW - 30 * 60, "at": NOW + 30 * 60}),
         _server("srv-h", "PERSON7", "job", guard={"on": False, "status": "off", "since": None}, reserve=None)]
     # 自用主机（#58）：字段与组内服务器同名，sample 与探针的 analyze 同形（fleet.from_worker 由 worker 状态换出：按任务归组、不带 pid、没有保活进程树单独的量）
@@ -322,7 +320,7 @@ def _fleet(mine_host: dict) -> dict:
             "unknown": [{"id": "srv-d", "holder": "PERSON3", "kind": "unknown", "label": "宿主机 PID 777（容器里找不到）", "mb": 5000, "cwd": None, "chain": [], "names": []}],
             "quota": {"private": 2, "private_max": 4, "public": 3, "public_max": 2, "private_pools": ["pool-private"]},
             "interval": 600, "share": {"vram": 0.3, "util": 30, "cpu": 0.3, "mem": 0.3},
-            "names": {"job": "实验", "unknown": "未识别", "keepalive": "只有保活", "idle": "空闲", "down": "掉线", "off": "已关机"}}
+            "names": {"job": "实验", "unknown": "未识别", "keepalive": "只有保活", "idle": "空闲", "down": "掉线"}}
 
 
 def _disk() -> dict:

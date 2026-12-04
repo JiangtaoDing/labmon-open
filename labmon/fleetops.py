@@ -16,7 +16,8 @@
 停旧作业 → 停下就立即提交新作业（这段每几秒查一次，空档十几秒）→ 等运行 →
 改主机清单（换人改 holder，开新的加一块；换给自己就把这台移成自用主机，自用主机换给别人就标成已归还）与开机参数
 → 等 ssh、开保活 → 给出连接信息。作业名缺省是使用人的名字，同名作业已在跑就加后缀（见 fleetboot.job_name）。
-换人沿用原来那台的端口；开新的挑空闲端口；开已关机的服务器先试它原来的端口。关机后 boot.json 记下 off，之后不探、不提醒租期、不算配额。
+换人沿用原来那台的端口；开新的挑空闲端口，这人在这个池上次关掉的那台的端口优先。关机后从主机清单删掉这一台的登记（#632），
+boot.json 里它的开机参数留着（池的模板作业、新的人默认）并记下 dropped（关机时刻、当时的使用人、端口、池：开新的沿用端口用）。
 停旧作业、提交新作业这两步续租与换人、开机共用（stop_job、submit_job）：进度记在 op.json 这一台的 stop_sent / stopped / submit_sent / up，
 平台明确没收提交的（Refused）把 submit_sent 清掉；出错时页面上这一台此刻的状态由 _note 按这几个标记写。
 平台给的作业创建时间（createTime，"2026-11-05 10:00:00"）：比较按 config.parse_time 换成时刻，文案按 _created 写；
@@ -397,9 +398,11 @@ def _check_hosted_fleet(cfg: dict, ids, kind: str) -> None:
 
 def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:
     """开始前的本地检查（不连平台）：选的服务器、人、池、规格。续租、开保活、关机、换人、换节点也可以选自用主机。"""
-    known, off = {x["id"] for x in (cfg["servers"] if kind == "open" else FB.slots(cfg))}, F.off_servers()
     if kind == "sync":
         return
+    if kind == "open" and ids:
+        raise P.PlatformError(FB.OPEN_POOL_ONLY)
+    known = {x["id"] for x in FB.slots(cfg)}
     if any(i not in known for i in ids) or (not ids and kind != "open"):
         raise P.PlatformError(f"要选组内服务器里有的服务器：{ids}")
     if kind not in ("borrow", "renew", "recover"):    # 借来在用的：关机、换人、换节点、开保活都会动到自己的 worker 与借用状态，先还；续租与自动拉起允许保持借用
@@ -409,13 +412,8 @@ def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:
     _check_hosted_fleet(cfg, ids, kind)
     if kind in ("off", "swap", "move", "open", "recover") and len(ids) > 1:
         raise P.PlatformError("关机、换人、换节点、开机与自动拉起一次一台")
-    if kind == "open":
-        if ids and ids[0] not in off:
-            raise P.PlatformError(f"{ids[0]} 没关机：要换人用「换人」")
-        if not ids and kw.get("pool") not in FB.pool_names(cfg):
-            raise P.PlatformError(f"要选看板认得的资源池：{kw.get('pool')}")
-    elif any(i in off for i in ids):
-        raise P.PlatformError(f"{'、'.join(i for i in ids if i in off)} 已关机：要用就开机")
+    if kind == "open" and kw.get("pool") not in FB.pool_names(cfg):
+        raise P.PlatformError(f"要选看板认得的资源池：{kw.get('pool')}")
     if kind in ("swap", "move", "open"):
         kw["spec"] = str(kw.get("spec") or "").strip() or None
     if kind == "move":
@@ -933,8 +931,8 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
         if old.get("mine"):
             return (f"你的自用主机 {old['id']} 的作业已停、已标成归还"
                     + (f"；{name} 的新作业还没提交：要接着开就在这个池点「+ 开新的」。" if kind in ("swap", "move") else "。"))
-        return (f"{old['holder']} 的作业已停，这台已标成关机"
-                + ("；新作业还没提交：要接着开就在这台的详情页点「开机」。" if kind in ("swap", "move") else "。"))
+        return (f"{old['holder']} 的作业已停，这台从清单删掉登记（这次没删成的，看板下一轮自动再删）"
+                + ("；新作业还没登记上：要接着开就在这个池点「+ 开新的」。" if kind in ("swap", "move") else "。"))
     if x.get("stop_sent"):
         return f"{old['label'] if old.get('mine') else old['holder']} 的停止请求已发出，还没确认停下：到平台上看它的状态。"
     return "平台上什么都没动。"
@@ -1221,7 +1219,7 @@ def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack, probe, probe_min
         return None, [], st
     if not run:
         raise P.PlatformError(f"平台上没有运行中的 {old['job']}（{old['pool']}）；什么都没动"
-                              + ("：连不上的服务器先点「关机」标为已关机，再开机" if st == "down" and kind in ("swap", "move") else ""))
+                              + ("：连不上的服务器先点「关机」（平台上已没有它的作业时直接删掉登记），再在这个池点「+ 开新的」" if st == "down" and kind in ("swap", "move") else ""))
     oj, roles, why = find_job(cli, run, old, r.human)
     if oj is None:
         raise P.PlatformError(f"{why}；什么都没动")
@@ -1240,7 +1238,7 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
         if not base or not P.clone_port_ok(base, old["port"]):
             raise P.PlatformError(f"克隆出的配置端口不是 22→{old['port']}（作业 {oj['id']}）；什么都没动")
     else:
-        base = FB.ref(pl, prev["id"] if prev else None)[1]       # 重开已关机的服务器：用它自己的克隆配置
+        base = FB.ref(pl)[1]                                      # 开新的：这个池最近一份克隆配置（含关机删了登记的那台留下的）
         if base is None:
             raise P.PlatformError(f"开机参数里没有 {pl} 的克隆配置做模板：先与平台核对；什么都没动")
     orig_spec = FB.summary(base)["spec"]
@@ -1278,9 +1276,9 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
             + (f"，规格 {sp_label}" if sp_label else "") + f"，端口 {port}（{why}）"}
 
 
-def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float) -> None:
+def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float, *, drop: bool = True) -> None:
     """旧作业已停（或平台上已没有它）：自用主机在主机清单里标成已归还（看板不再连它、不起 worker，之后可在别处开回来）；
-    组内服务器在 boot.json 记 off（之后不探、不提醒租期、不算配额）。记 fleet_off。"""
+    组内服务器关机（drop）时删掉登记（_drop，#632）；换人、换节点先留着登记（_adopt 要在原块上改 holder），新服务器没登记上就出错时 run_swap 再删。记 fleet_off。"""
     sid = old["id"]
     # 上次核对存的运行中作业里删掉它：预览（taken_jobs）不再当它的名字占着。停了的按作业 id；平台上已没有它（oj 为空）的，
     # _old_job 刚读的列表里这个池已没有这个名字在运行，存着的同名同池的行都是过时的
@@ -1288,11 +1286,84 @@ def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float) -> None:
     F.edit_state("platform.json", lambda d: d.get("running") is not None and d.update(running=[x for x in d["running"] if not gone(x)]))
     if old.get("mine"):
         hosts["return_mine"](sid)
-    else:
-        F.edit_state("boot.json", lambda b: b.setdefault(sid, {}).update(off={"t": round(t1), "holder": old["holder"]},
-                                                                     **({"job_id": oj.get("id"), "job": old["job"]} if oj else {})))
-    F._event("fleet_off", sid, f"{old['holder']}（{sid}）关机：" + (f"{_created(oj)} 创建的作业已停" if oj else "平台上已没有它的作业，只在看板上标为已关机")
-             + ("，自用主机已标成归还" if old.get("mine") else ""), t1, old["holder"])
+    elif drop:
+        _drop(hosts, old, {"t": round(t1), "holder": old["holder"]}, oj)
+    F._event("fleet_off", sid, f"{old['holder']}（{sid}）关机：" + (f"{_created(oj)} 创建的作业已停" if oj else "平台上已没有它的作业")
+             + ("，自用主机已标成归还" if old.get("mine") else "，已从清单删掉登记" if drop else ""), t1, old["holder"])
+
+
+def _drop(hosts: dict, s: dict, rec: dict, oj: dict | None = None) -> None:
+    """组内服务器关了机就删掉登记（#632，维护者 12-04 定：不收起、不留关机的卡）：boot.json 这一台记 dropped
+    （rec 的关机时刻 t 与当时的使用人 holder，加端口、池与 ssh 目标：开新的时 fleetboot.back_port 沿用端口，fleetboot.ext_host 换算节点地址），
+    开机参数留着当池的模板作业与新的人默认；再从主机清单删掉 [[fleet.servers]] 这一块（hosts["remove"]，即 config.remove_fleet_server）。
+    先记 pending 再删、删成了才去掉：删块出错时这次报错，主看板下一轮 finish_drops 再删。"""
+    F.edit_state("boot.json", lambda b: _mark_dropped(b, s, rec, oj, pending=True))
+    hosts["remove"](s["id"])
+    _forget_id(s["id"])
+    F.edit_state("boot.json", lambda b: _unpend(b, s["id"]))
+
+
+def _forget_id(sid: str) -> None:
+    """这台从清单删掉了（关机删登记、换人换节点换了 id）：本机按它的 id 记的平台操作状态一并去掉——自动续租与自动拉起的豁免、熔断、提醒与冷却，
+    预备续租的进度（renew.json）。之后同一个 id 开回来（可能是别人、新作业）从头算，不沿用上一台的「本期不续」「不自动拉起」「预备续租」（#632）。
+    使用记录（hours、series）、事件与审计不动；共享盘上这台目录下的临时指令与队列在开回来时清（run_swap 按 conn["reused"]）。"""
+    for name in ("auto_renew.json", "auto_recover.json"):
+        if F.state_file(name).exists():
+            F.edit_state(name, lambda d: [v.pop(sid, None) for v in d.values() if isinstance(v, dict)])
+    if any(sid in v for v in R.state().values() if isinstance(v, dict)):
+        R._update(lambda st: [v.pop(sid, None) for v in st.values() if isinstance(v, dict)])
+
+
+def _mark_dropped(b: dict, s: dict, rec: dict, oj: dict | None = None, *, pending: bool) -> None:
+    e = b.setdefault(s["id"], {})
+    e.pop("off", None)
+    e.update(dropped={**rec, "port": int(s.get("port") or 0), "pool": s.get("pool"), "ssh": s.get("ssh"), **({"pending": True} if pending else {})},
+             **({"job_id": oj.get("id"), "job": s["job"]} if oj else {}))
+
+
+def _unpend(b: dict, sid: str) -> None:
+    ((b.get(sid) or {}).get("dropped") or {}).pop("pending", None)
+
+
+def drop_pending(e: dict | None) -> bool:
+    """这一台在看板上关了机、登记还没删成（dropped.pending）：自动续租与自动拉起的候选（_active_slots）不算它，finish_drops 下一轮再删。"""
+    return bool(((e or {}).get("dropped") or {}).get("pending"))
+
+
+def finish_drops() -> list[str]:
+    """关了机、登记还没删成的（_drop 删块那步出错，或 #632 迁移刚换上的），主看板每轮再删一次；删成了去掉 pending（#632）。
+    只认 pending：之后手工重新登记同一个 id 的不动。有平台操作在做时这轮不动。返回给服务日志的话；删不成的照旧抛出，下一轮再试。"""
+    if op().get("active"):
+        return []
+    todo = [sid for sid, e in boot().items() if drop_pending(e)]
+    if not todo:
+        return []
+    reg = {x["id"]: x for x in (F.conf() or {"servers": []})["servers"]}
+    out = []
+    for sid in todo:
+        if sid in reg:
+            C.remove_fleet_server(sid)
+            out.append(f"{reg[sid].get('holder')}（{sid}）已关机，从清单删掉登记")
+        _forget_id(sid)
+        F.edit_state("boot.json", lambda b, k=sid: _unpend(b, k))
+    return out
+
+
+def migrate_off(t: float | None = None) -> None:
+    """可删（#632 迁移）：部署后主看板的组内探测线程跑过一轮就删，最晚 2026-12-18（连同 serve.Fleet.tick 里调它的那一行）。
+    #632 之前关机只在 boot.json 记 off、登记留着：把 off 换成 dropped（端口、池、ssh 取登记，已不在清单里的取开机参数；还登记着的记 pending），
+    删登记交给紧接着的 finish_drops（删不成下一轮再删）。只认旧键 off，换完不再触发；有平台操作在做时这轮不动。"""
+    if op().get("active") or not any(isinstance(e.get("off"), dict) for e in boot().values()):
+        return
+    reg = {x["id"]: x for x in (F.conf() or {"servers": []})["servers"]}
+    now = round(time.time() if t is None else t)
+
+    def upd(b):
+        for sid, e in b.items():
+            if isinstance(o := e.get("off"), dict):
+                s = reg.get(sid) or {"id": sid, "pool": e.get("pool"), "port": (e.get("ports") or {}).get("22") or 0}
+                _mark_dropped(b, s, {"t": o.get("t") or now, "holder": o.get("holder") or e.get("holder")}, pending=sid in reg)
+    F.edit_state("boot.json", upd)
 
 
 def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[dict], plan: dict, nj: dict, name: str, hosts: dict, t1: float, to_me: bool) -> tuple[dict, dict]:
@@ -1313,6 +1384,7 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
     if to_me:                                      # 换给自己 / 自用主机换节点：组内服务器里这台去掉，主机清单加一台自用主机
         if prev and not prev.get("mine") and prev["id"] in fleet_ids:
             hosts["remove"](prev["id"])
+            _forget_id(prev["id"])
         if nsid in fleet_ids and (not prev or nsid != prev["id"]):
             hosts["remove"](nsid)
         nsid = hosts["add_mine"](nsid, job, node, nport, pl, f"{nsid}（自用）", name)
@@ -1326,13 +1398,17 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
             hosts["add"](nsid, name, node, nport, pl, job)
         if prev and not prev.get("mine"):
             hosts["remove"](prev["id"])
+            _forget_id(prev["id"])
     new = {"id": nsid, "holder": name, "job": job, "ssh": node, "port": nport, "pool": pl}
+
+    reused = []                                    # 开新的落回关机删掉的那台的 ssh 与端口：同一个 id 重新登记（上一任可能是别人）
 
     def upd(b):
         if prev and prev["id"] != nsid:
             b.pop(prev["id"], None)
         x = b.setdefault(nsid, {})
-        x.pop("off", None)
+        if d0 := x.pop("dropped", None):
+            reused.append(d0.get("holder"))
         x.update(d, holder=name, job=job, job_id=nj.get("id"), created=nj.get("createTime"), clone=plan["c"], clone_job=nj.get("id"),
                  clone_t=round(t1), src={"swap": "换人", "move": "换节点", "open": "开机"}[kind], t=round(t1))
     F.edit_state("boot.json", upd)
@@ -1345,7 +1421,7 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
         msg = f"{name}（{nsid}）开机：新作业 {_created(nj)} 创建{was}"
     F._event("fleet_boot", nsid, msg + (f"，作业名 {job}" if job != name else "") + ("，接成自用主机" if to_me else ""), t1, name)
     conn = {"sid": nsid, "holder": name, "cmd": f"ssh -p {nport} {node}", "image": FB.summary(plan["c"])["image"],
-            "spec": plan.get("spec_name") or FB.summary(plan["c"])["spec"], "mine": to_me}
+            "spec": plan.get("spec_name") or FB.summary(plan["c"])["spec"], "mine": to_me, "reused": bool(reused)}
     F.edit_state("op.json", lambda st: st.update(conn=conn))
     return new, conn
 
@@ -1365,13 +1441,13 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
              probe=_probe, probe_mine=_probe_mine, ssh_fn=None, forget_fn=None, tcp=None, hosts=None, t: float | None = None,
              account: str | None = None, clear_ovr=None) -> None:
     """后台线程：关机（off）、换人（swap：同一个池，停旧作业后立刻开新的，沿用端口，可选换规格）、
-    换节点（move：同人同池，停旧作业后立刻按新规格开新的，端口按现有规则挑）、开机（open：重开一台已关机的，或在一个池开新的，可选规格）。
+    换节点（move：同人同池，停旧作业后立刻按新规格开新的，端口按现有规则挑）、开机（open：在一个池开新的，可选规格；关了机的已删掉登记，#632）。
     登录 → 核对（_old_job：探旧服务器、在平台上找到旧作业；_new_job：拼好新作业并逐项核对），有一项不对就什么都不动 →
-    停旧作业（stop_job，停旧到提交新之间每 fast 秒查一次，空档只有十几秒；停下就记关机或归还，_mark_off）→ 关机到此为止；
+    停旧作业（stop_job，停旧到提交新之间每 fast 秒查一次，空档只有十几秒；停下就记关机或归还，_mark_off）→ 关机到此为止（删掉登记）；
     提交新作业、等运行（submit_job）→ 登记新服务器（_adopt）→ 等 ssh、开保活 → 给出连接命令。出错停在那一步，不自动重试。
     旧服务器可以是自用主机：worker 有任务在跑就拒绝（先在主机页暂停队列），停了作业后标成已归还；
     新的使用人是自己时（或自用主机换节点），开好的服务器接成自用主机（也先开保活，worker 由看板下一轮采集拉起），并清掉同 id 遗留的借用指令（guest、target=borrow 的 deadline）。
-    关机时连不上、平台上也没有它运行中的作业：只在看板上标为已关机。
+    关机时连不上、平台上也没有它运行中的作业：直接删掉登记。换人、换节点停了旧作业、新服务器还没登记上就出错时，旧的那台也删掉登记（_drop）。
     hosts：改主机清单的函数（holder、add、remove 管组内服务器，add_mine、return_mine 管自用主机），测试替换用。"""
     ssh_fn, forget_fn, tcp = ssh_fn or F.ssh, forget_fn or F.forget, tcp or FB.tcp_open
     ovr_run = (lambda h, cmd: ssh_fn(h, cmd)[:2]) if ssh_fn is not F.ssh else None
@@ -1382,10 +1458,18 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
     srv = {x["id"]: x for x in FB.slots(cfg)}
     sid0 = ids[0] if ids else None
     old = srv[sid0] if sid0 and kind in ("off", "swap", "move") else None      # 要停掉的服务器
-    prev = srv[sid0] if sid0 else None                                         # 新作业接替的服务器（换人/换节点：旧服务器；开机：已关机的服务器）
+    prev = old                                                                 # 新作业接替的服务器（换人/换节点：旧服务器；开机开的是新的）
     key = sid0 or "new"                                                        # op.json 里这一台进度的键
     name = old["holder"] if kind == "move" and old else (person or (prev or {}).get("holder"))
     r = _Run(pace)
+    stopped, touched = False, []                                               # 旧作业停了；_adopt 已改过主机清单（改 holder、加新的、删旧的）：出错时据此决定删不删旧登记
+
+    def track(f):
+        def g(*a):
+            out = f(*a)
+            touched.append(f)
+            return out
+        return g
     try:
         _check_hosted_fleet(cfg, ids, kind)
         url, user = platform_conf(cfg)
@@ -1396,7 +1480,7 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
             if oj is None:
                 r.step(f"连不上，平台上也没有运行中的 {old['job']}（{old['pool']}）")
                 _mark_off(hosts, old, None, time.time() if t is None else t)
-                r.done("平台上已没有它的作业，只在看板上标为已关机")
+                r.done("平台上已没有它的作业，已从清单删掉登记")
                 return
             notes.append(f"{old['holder']}：{_created(oj)} 创建，现在{F.NAMES.get(st, '没探到')}")
         to_me = False
@@ -1415,9 +1499,10 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
         r.step("；".join(notes))
         if old:
             stop_job(r, cli, key, oj, old["job"], wait_s, fast)
-            _mark_off(hosts, old, oj, time.time() if t is None else t)
+            stopped = True
+            _mark_off(hosts, old, oj, time.time() if t is None else t, drop=kind == "off")
             if kind == "off":
-                r.done("已停；自用主机已标成归还，看板不再连它" if old.get("mine") else "已停；这台不再探，也不提醒租期")
+                r.done("已停；自用主机已标成归还，看板不再连它" if old.get("mine") else "已停；已从清单删掉登记（开机参数、事件与用量留着）")
                 notify([f"{old['holder']}（{sid0}）关机完成"], cat="fleet_ops")
                 return
             r.step(f"{_created(oj)} 创建的已停")
@@ -1425,7 +1510,8 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
             r.human()
         nj = submit_job(r, cli, key, plan["c"], plan["job"], plan["pool"], wait_s, poll)
         r.human()
-        new, conn = _adopt(cli, cfg, kind, prev, roles, plan, nj, name, hosts, time.time() if t is None else t, to_me)
+        new, conn = _adopt(cli, cfg, kind, prev, roles, plan, nj, name, {**hosts, **{k: track(hosts[k]) for k in ("holder", "add", "add_mine", "remove")}},
+                           time.time() if t is None else t, to_me)
         r.step(f"{_created(nj)} 创建，{new['id']}" + ("（自用主机）" if conn["mine"] else ""))
         # 接成自用主机的用 fleetboot.mine 里那一项（与续租同口径）：它带着拉起 worker 用的那份 known_hosts。
         # forget 删掉里面这个 host:port 的旧条目（同一 ssh 与端口开回来时旧容器的密钥还在，accept-new 会拒连），
@@ -1434,13 +1520,13 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
         ovr_cleared, ovr_msg, mine_h = False, "", None
         if conn["mine"]:
             mine_h = _mine_host_spec(new["id"], tgt)
-            ovr_cleared, ovr_msg = ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=True, skip={new["id"]}, ssh_fn=ovr_run)
+            ovr_cleared, ovr_msg = ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=not conn.get("reused"), skip={new["id"]}, ssh_fn=ovr_run)
         forget_fn(tgt)
         note = keepalive(tgt, cfg, ssh_fn, ssh_poll, ssh_wait_s)
         _srv(key, ka=True)
         if conn["mine"]:
             if not ovr_cleared:
-                ovr_cleared, ovr_msg = ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=True, target=mine_h, ssh_fn=ovr_run)
+                ovr_cleared, ovr_msg = ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run)
             if ovr_cleared and ovr_msg.startswith("已清"):
                 note += f"；{ovr_msg}"
                 log(f"接成自用主机 {new['id']}：{ovr_msg}")
@@ -1452,16 +1538,21 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
             from . import overview as O
             from .config import _member_account
             from .users import people_of
-            if kind == "swap":
+            if kind == "swap" or conn.get("reused"):    # 换人、开回关机删掉的同一个 id：前任留在这台目录下的队列与临时指令清掉，只留新使用人的
                 acct = _member_account(new.get("holder"), people_of())
                 q_pol = {"keep_projects": O._host_allowed_projects({"member_auto": True, "users": [acct]}) if acct else set(), "rm_sched": True}
                 mine_h = _mine_host_spec(new["id"], new)
-                ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=True, target=mine_h, ssh_fn=ovr_run, clear_queues=q_pol)
+                ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run, clear_queues=q_pol)
             O.clear_sent(new["id"])
             O.clear_relaunch(new["id"])
         r.done(note)
         notify([f"{name}（{new['id']}）{'换节点' if kind == 'move' else '开机'}完成：{conn['cmd']}"], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
+        if stopped and not touched and kind in ("swap", "move") and not old.get("mine"):
+            try:                                     # 旧作业停了、主机清单还没被 _adopt 动过：旧的那台与关机一样删掉登记，要接着开就在池里「+ 开新的」（#632）
+                _drop(hosts, old, {"t": round(time.time() if t is None else t), "holder": old["holder"]}, oj)
+            except Exception as y:  # noqa: BLE001 — 删登记没成只记下，原来的错照常报
+                log(f"{OP_NAMES[kind]} {sid0} 停下后没删成登记：{y!r}")
         note = _note(kind, old, name, op().get("servers", {}).get(key, {}))
         r.fail(x, note)
         notify([f"{name or key} {OP_NAMES[kind]}停下：{x}"], cat="fleet_ops")
@@ -1554,13 +1645,13 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
 
 
 def _active_slots(cfg: dict, hosts: list[dict] | None = None) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
-    """全部未关机的受管 SCM 主机（自用 + 组内）、按 id 索引的快照 hosts 与组内探测 state。"""
-    off = F.off_servers()
+    """全部受管 SCM 主机（自用 + 组内；关了机的已从清单删掉，#632；还没删成的 drop_pending 也不算，自动续租、自动拉起都不碰它）、
+    按 id 索引的快照 hosts 与组内探测 state。"""
     hosts_list = hosts if hosts is not None else (snapshot().get("hosts") or [])
     hosts_by_id = {e["id"]: e for e in hosts_list if e.get("id")}
     fleet_sts = F._load_state()
-    slots = [s for s in FB.slots(cfg) if s["id"] not in off]
-    return slots, hosts_by_id, fleet_sts
+    b = boot()
+    return [s for s in FB.slots(cfg) if not drop_pending(b.get(s["id"]))], hosts_by_id, fleet_sts
 
 
 def auto_renew_state() -> dict:
@@ -1938,7 +2029,7 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
                       start_fn=None, notify_fn=None) -> list[str]:
     """平台异常停机自动核对并重新开机保卡（#321，默认关闭）：
     - 仅主租约节点、开启 [fleet] auto_recover、无在途平台操作、服务未准备重启时执行；
-    - 仅对未关机（非 off）、未设单台「不自动拉起」豁免且 boot.json 存有有效克隆配置的主机生效；
+    - 仅对登记着的（关了机的已删掉登记）、未设单台「不自动拉起」豁免且 boot.json 存有有效克隆配置的主机生效；
     - 触发条件：SSH 连续失联满门槛（fails >= 2 且持续 >= auto_recover_min 分钟，排除单次瞬断）；
     - 登录态失效绝不尝试登录/不填验证码，按掉线事件去重推紧急告警附补登指引；
     - 登录态有效时只读查 1 次平台作业列表：仍在运行/排队中则加 30 分钟冷却不动平台；确认已停机则走唯一 submit_job 流程拉起；

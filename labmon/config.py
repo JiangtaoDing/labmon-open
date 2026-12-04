@@ -651,23 +651,19 @@ def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_
     return {"can_relaunch": True, "blocked": False, "code": "pending", "why": "等待自动拉起 worker"}
 
 
-def member_manage_state(s: dict, hosts: list[dict], *, links: dict | None = None, off: dict | None = None,
+def member_manage_state(s: dict, hosts: list[dict], *, links: dict | None = None,
                         snap_e: dict | None = None, relaunch_rec=None) -> dict:
     """单台 [[fleet.servers]] 自动接入本人调度的状态唯一判定（#224/#236）：
     user_hosts()、fleetview.view()、fleet.set_member_manage() 共用；开启后的拉起状态统一复用 relaunch_state()。"""
     if links is None:
         from .users import people_of
         links = people_of()
-    if off is None:
-        from .fleet import off_servers
-        off = off_servers()
     sid = str(s.get("id") or "")
     holder = str(s.get("holder") or "")
     acct = _member_account(holder, links)
     ids, pairs = _fleet_conflict_hosts(hosts)
     pair = _ssh_port_pair(s)
     hosted = sid in ids or (pair is not None and pair in pairs)
-    is_off = sid in off
     is_borrowed = bool(s.get("borrow_since")) and not s.get("borrow_returned")
     opt_out = s.get("manage") is False
     worker_up = bool((snap_e or {}).get("worker_up"))
@@ -679,9 +675,6 @@ def member_manage_state(s: dict, hosts: list[dict], *, links: dict | None = None
         return {"on": False, "auto": False, "opt_out": opt_out, "hosted": False, "account": acct,
                 "can_toggle": False, "worker_up": worker_up, "state": "borrowed", "blocked": False,
                 "why": "当前处于借用中，归还后按本人设置恢复"}
-    if is_off:
-        return {"on": False, "auto": False, "opt_out": opt_out, "hosted": False, "account": acct,
-                "can_toggle": False, "worker_up": False, "state": "off", "blocked": False, "why": "已关机"}
     if not acct:
         return {"on": False, "auto": False, "opt_out": opt_out, "hosted": False, "account": None,
                 "can_toggle": False, "worker_up": False, "state": "no_account", "blocked": False,
@@ -770,11 +763,10 @@ def user_hosts() -> list[dict]:
         check_fleet_manage(hf, s)
     extra: list[dict] = []
     if servers:
-        from .fleet import off_servers
         from .users import people_of
-        links, off = people_of(), off_servers()
+        links = people_of()
         for s in servers:
-            ms = member_manage_state(s, hosts, links=links, off=off)
+            ms = member_manage_state(s, hosts, links=links)
             if ms.get("hosted"):
                 continue
             if s.get("borrow_since") and not s.get("borrow_returned"):

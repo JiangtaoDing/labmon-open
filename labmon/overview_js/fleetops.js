@@ -123,11 +123,11 @@ async function fopAct(act, body) {
     }
     else if (act === "offpick") popToggle("off", body.ids[0]);
     else if (act === "offgo") { await dismissDone(); await startOp("off", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
-    else if (act === "wiz") {                         // 换人/换节点：沿用这台的池；开机：已关机的服务器缺省还给原来的人；开新的：选了池
+    else if (act === "wiz") {                         // 换人/换节点：沿用这台的池；开新的：选了池（关了机的服务器已删掉登记，#632）
       const x = body.ids ? srvById(body.ids[0]) : null, move = body.kind === "move";
       await panel();
       FWIZ = {kind: body.kind, sid: x?.id || null, pool: x?.pool || body.pool,
-              person: move ? x?.holder || null : body.name || (body.kind === "open" && x ? x.off?.holder || x.holder : null),
+              person: move ? x?.holder || null : body.name || null,
               spec: null, ack: false, newp: "", adv: false};
       wizPreview(); toPanel();          // 从人员抽屉、卡片墙点的：打开那一台（或那个池「开新的」）的抽屉，向导在里面
     } else if (act === "wizcancel") FWIZ = null;
@@ -231,7 +231,7 @@ const capBox = () => {
 // 单台按期「本期不续」豁免（#319）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页共用
 const skipInfo = x => { const r = x?.lease_end ? fops().auto_renew?.skip?.[x.id] : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };
 const skipBadge = x => { const r = skipInfo(x); return r ? `<span class="badge b-warn" ${tip(`已标「本期不续」（${ts(r.lease_end)} 到期这一期不自动续租${r.by ? "，由 " + r.by + " 设置" : ""}），换期自动清除`)}>本期不续</span>` : ""; };
-const autoRenewBlockReason = x => x && !x.off && !skipInfo(x) ? (fops().auto_renew?.blocked?.[x.id] || "") : "";
+const autoRenewBlockReason = x => x && !skipInfo(x) ? (fops().auto_renew?.blocked?.[x.id] || "") : "";
 function autoRenewBlockText(x) {
   const why = autoRenewBlockReason(x);
   if (!why) return "";
@@ -239,7 +239,7 @@ function autoRenewBlockText(x) {
   return `暂未自动续租：${why}${fm > 0 ? `；将于到期前 ${fm} 分钟强续` : ""}`;
 }
 function skipRenewBtn(x) {
-  if (!canOps() || !x || x.off || !x.lease_end) return "";
+  if (!canOps() || !x || !x.lease_end) return "";
   const sk = skipInfo(x), ar = fops().auto_renew;
   if (!ar?.enabled && !sk) return "";
   const dis = fops().op?.active ? "disabled" : "";
@@ -249,7 +249,7 @@ function skipRenewBtn(x) {
 const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
 const skipRecoverBadge = x => { const r = skipRecoverInfo(x); return r ? `<span class="badge b-warn" ${tip(`已设「不自动拉起」（平台异常停机时不自动重新开机${r.by ? "，由 " + r.by + " 设置" : ""}）`)}>不自动拉起</span>` : ""; };
 function skipRecoverBtn(x) {
-  if (!canOps() || !x || x.off) return "";
+  if (!canOps() || !x) return "";
   const sk = skipRecoverInfo(x), rec = fops().auto_recover;
   if (!rec?.enabled && !sk) return "";
   const dis = fops().op?.active ? "disabled" : "";
@@ -302,13 +302,13 @@ const riskMore = body => body ? `<details class="rk-more" ${POP?.more ? "open" :
 function offAsk(x) {
   const down = x.state === "down", busy = x.mine && x.state === "job";
   const what = x.mine ? `在平台上停掉 ${esc(x.holder)} 的作业 ${esc(x.job)}，主机清单里这台标成已归还（看板不再连它，也不再拉起 worker）。之后要用可以在这个池点「开新的」。`
-    : `在平台上停掉它的作业（作业名、资源池、端口 22→${esc(x.port)} 都对上才停；开始前再探一次）。之后这台不再探、不提醒租期、不算配额；要用时点「开机」。`;
-  const head = `<b>关机${x.mine ? (myFleetHost(x) ? "（我的自用主机）" : "（自用主机）") : " " + esc(x.holder)}</b>：${x.mine ? "停掉作业，这台标成已归还" : "停掉作业，之后不再探、不提醒租期"}。`;
+    : `在平台上停掉它的作业（作业名、资源池、端口 22→${esc(x.port)} 都对上才停；开始前再探一次）。停了以后从清单删掉这台的登记，开机参数、事件与用量留着；要用就在这个池点「开新的」。`;
+  const head = `<b>关机${x.mine ? (myFleetHost(x) ? "（我的自用主机）" : "（自用主机）") : " " + esc(x.holder)}</b>：${x.mine ? "停掉作业，这台标成已归还" : "停掉作业，这台从清单删掉"}。`;
   return `<div class="rk-say">${head}${busy ? "" : esc(riskSay(x))}</div>`
     + (busy ? `<div class="rn-err">worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="#/host/${encodeURIComponent(x.id)}">主机页</a>暂停队列。</div>`
       : riskNeed(x, "关机", "data-pack", POP.ack))
     + riskMore(`<div>${what}</div>${x.mine ? "" : `<div class="mut">要接着给别人用，点「换人」更好：停旧后立刻开新的，这台不会被别人占走。</div>`}`
-      + (down && !x.mine ? `<div class="pop-w">现在连不上：平台上要是已经没有它运行中的作业，就只在看板上标为已关机。</div>` : ""));
+      + (down && !x.mine ? `<div class="pop-w">现在连不上：平台上要是已经没有它运行中的作业，就直接从清单删掉这台的登记。</div>` : ""));
 }
 const offGo = x => `<button class="btn pri dz" data-fop="offgo" data-id="${esc(x.id)}" ${x.mine && x.state === "job" || FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>关机</button>`;
 // 换人、换节点、开机向导：选人（换节点同人免选）与规格 → 一句话核对 → 一个按钮。镜像与参数收在「高级」里
@@ -320,7 +320,7 @@ function wizForm() {
   if (W.sid && !x) return `<div class="rn-note">组内服务器里已经没有 ${esc(W.sid)}。</div><div class="rn">${fopBtn("wizcancel", "关掉")}</div>`;
   const q = move ? `换到哪个节点（规格）？<span class="sm mut">同一个人（${esc(x.holder)}）、同一个池：停掉旧作业后立刻按新规格开，空档十几秒</span>`
     : swap ? `把这台换给谁？<span class="sm mut">停掉 ${esc(x.holder)} 的作业后立刻开新的，沿用端口，空档十几秒</span>`
-    : x ? `重开这一台给谁用？` : `在这个池开一台给谁用？<span class="sm mut">端口自动挑</span>`;
+    : `在这个池开一台给谁用？<span class="sm mut">端口自动挑</span>`;
   let ppHtml = "";
   if (!move) {
     const names = Object.keys(ppl).sort(byName).filter(n => !(swap && n === x.holder));     // 选人只按首字母：要分给的多半是还没服务器的
@@ -409,9 +409,9 @@ function renewWarn(x, {local = true, risk = true} = {}) {
 // 勾上了又有风险的（FRISKY）在本行勾「已说好」。勾选记在 RPICK（按抽屉地址建、关抽屉清掉）；没登录时验证码出在底部（FCAP.pop = "renew"），开始后进度在顶上；
 // 输验证码、提交中勾选锁住（lock）：要提交的已记进 FCAP.next，改了也不会跟着变
 let RPICK = null;          // {key: 抽屉地址, sel: 勾了要续的, ack: 勾了「已说好」的, busy}
-const rpList = () => [...D.fleet.servers, ...D.fleet.mine].filter(x => !offHidden(x));     // 池已开满的已关机不列（#591）
+const rpList = () => [...D.fleet.servers, ...D.fleet.mine];
 const rpBorrowed = x => !x.mine && borrowOf(x);
-const rpBody = R => { const ids = rpList().filter(x => R.sel.has(x.id) && !x.off).map(x => x.id); return {ids, ack: ids.filter(i => R.ack.has(i))}; };
+const rpBody = R => { const ids = rpList().filter(x => R.sel.has(x.id)).map(x => x.id); return {ids, ack: ids.filter(i => R.ack.has(i))}; };
 function renewDrawer(id) {
   const key = DH.renew(id), op = fops().op, sv = rpList(), ops = canOps();
   if (RPICK?.key !== key) {                         // 换了地址就是另一份勾选：缺省勾上 24 小时内到期、没在跑实验且没借用中的；从单台入口打开（id 有值）时默认勾上它；上一份的验证码作废
@@ -419,10 +419,9 @@ function renewDrawer(id) {
     if (FCAP?.pop === "renew") FCAP = null;
   }
   const R = RPICK, lock = !ops || FCAP?.pop === "renew" || R.busy, {ids} = rpBody(R), need = sv.filter(x => ids.includes(x.id) && FRISKY(x) && !R.ack.has(x.id));
-  const row = x => { const br = rpBorrowed(x), dis = !!x.off, on = R.sel.has(x.id) && !dis;
-    const w = x.off ? ["已关机：要用就开机"]
-      : [...(br ? ["正借来在用：续租会重启容器并重新拉起借用 worker"] : []), ...renewWarn(x)], nm = x.mine ? x.label : x.holder;
-    return `<div class="rp-row"><input type="checkbox" data-rsel="${esc(x.id)}" ${on ? "checked" : ""} ${dis || lock ? "disabled" : ""} aria-label="续租 ${esc(nm)}">
+  const row = x => { const br = rpBorrowed(x), on = R.sel.has(x.id);
+    const w = [...(br ? ["正借来在用：续租会重启容器并重新拉起借用 worker"] : []), ...renewWarn(x)], nm = x.mine ? x.label : x.holder;
+    return `<div class="rp-row"><input type="checkbox" data-rsel="${esc(x.id)}" ${on ? "checked" : ""} ${lock ? "disabled" : ""} aria-label="续租 ${esc(nm)}">
       <div class="rp-m"><div class="rp-h"><b>${esc(nm)}</b><span class="sm mut">${esc(x.id)} · ${fKind(x)}</span>${fState(x)}<span class="sp"></span><span class="sm nw">${x.lease_end ? leaseHtml(x.lease_end) : "—"}</span></div>
       ${w.length ? `<div class="sm rp-w">${esc(w.join("；"))}</div>` : ""}
       ${on && FRISKY(x) ? `<label class="sm rp-ack"><input type="checkbox" data-rack="${esc(x.id)}" ${R.ack.has(x.id) ? "checked" : ""} ${lock ? "disabled" : ""}> ${ackText(x)}</label>` : ""}</div></div>`; };
@@ -468,7 +467,7 @@ function useBar(h) {
     <div class="sm mut usage-caption">实验 ${fpct(f.job ?? 0)}</div>`;
 }
 const slotChip = id => { const x = srvById(id), h = DH.srv(id);
-  return x ? `<a class="slc" href="${esc(h)}" data-drw="${esc(h)}" ${tip(`${fName(x)}：${x.off ? "已关机" : x.state ? FSN[x.state] : "还没探到"}\n${x.pool || ""}`)}>
+  return x ? `<a class="slc" href="${esc(h)}" data-drw="${esc(h)}" ${tip(`${fName(x)}：${x.state ? FSN[x.state] : "还没探到"}\n${x.pool || ""}`)}>
     <span class="cdot" style="background:${fDot(x)}"></span><span class="server-caption">${esc(x.mine ? x.id : x.port)} · ${fKind(x)}</span></a>` : `<span class="slc"><span class="server-caption">${esc(id)}</span></span>`; };
 // 这人正借着的服务器：虚线框小签「借 DANA · 15151」，点开那台的抽屉
 const borrowChips = n => (D.fleet?.servers || []).filter(x => borrowOf(x) && x.borrow.by === n).map(x => { const h = DH.srv(x.id);
@@ -550,7 +549,7 @@ function personSections(n, p, hasAccount) {
     const U = fUtil(x), a = x.sample || {}, vr = [a.vram_real, a.vram_total];
     return `<div class="drow" data-drw="${esc(hh)}" tabindex="0" role="button"><span class="cdot" style="background:${fDot(x)}"></span><b>${esc(x.id)}</b>
       <span class="sm mut">${fKind(x)}</span>${fBusy(x) || fBadge(x)}<span class="sp"></span>
-      <span class="sm num">${x.off ? "" : `GPU ${U.big} · ${vr[1] ? `${mb2g(vr[0])} / ${mb2g(vr[1])} GiB` : "—"}`}</span>${icon("chev")}</div>`; });
+      <span class="sm num">GPU ${U.big} · ${vr[1] ? `${mb2g(vr[0])} / ${mb2g(vr[1])} GiB` : "—"}</span>${icon("chev")}</div>`; });
   const borrowed = borrowChips(n);
   const give = p && canOps() ? `<span class="sp"></span>${givePop(n, "drawer")}` : "";
   s += dSec("服务器", (rows.length ? `<div class="drows">${rows.join("")}</div>` : "")
@@ -600,13 +599,12 @@ function givePop(n, place) {
     ${fops().op?.active ? "disabled" : ""}>${icon("server")}分配一台</button>`;
   return popConfirm(btn, open, open ? givePicker(n) : "", "", true);
 }
-// 分配一台：先挑一台（在用的换人、关着的开机、池里还有空就开新的），点了打开那台的抽屉，向导里人已选好
+// 分配一台：先挑一台（在用的换人、池里还有空就开新的），点了打开那台的抽屉，向导里人已选好
 function givePicker(n) {
   const dis = fops().op?.active ? "disabled" : "";
   const b = (attrs, av, t, sub, dot) => `<button class="pchip" data-fop="wiz" data-name="${esc(n)}" ${attrs} ${dis}><span class="fav sm">${av}${dot ? `<span class="cdot" style="background:${dot}"></span>` : ""}</span><span class="pc-t"><b>${t}</b><span>${sub}</span></span></button>`;
   const rows = fPools().map(([p, priv]) => {
-    const bs = poolMembers(p).filter(x => !offHidden(x)).map(x => x.off ? b(`data-kind="open" data-id="${esc(x.id)}"`, "关", "开机", `${esc(x.port)} · 已关机`)
-      : x.holder === n || x.state === "down" ? "" : b(`data-kind="swap" data-id="${esc(x.id)}"`, esc(pabbr(x.holder)), esc(x.holder), `${esc(x.mine ? "自用 " + x.id : x.port)} · ${x.state ? FSN[x.state] : "还没探到"}`, fDot(x)));
+    const bs = poolMembers(p).map(x => x.holder === n || x.state === "down" ? "" : b(`data-kind="swap" data-id="${esc(x.id)}"`, esc(pabbr(x.holder)), esc(x.holder), `${esc(x.mine ? "自用 " + x.id : x.port)} · ${x.state ? FSN[x.state] : "还没探到"}`, fDot(x)));
     if (p && fops().pools?.[p]?.ref && !poolQuota(priv).full) bs.push(b(`data-kind="open" data-pool="${esc(p)}"`, "+", "开新的", "端口自动挑"));
     return bs.join("") ? `<div class="pg-row"><span class="k" ${tip(p || "没写资源池")}>${priv ? "专用池" : "公用池"}</span><div class="pchips">${bs.join("")}</div></div>` : "";
   }).join("");
@@ -771,7 +769,7 @@ function autoOpsLeave() {
 function autoOpsLink() {
   if (!D.fleet || D.fleet.error || (LIVE && ME && !ME.admin)) return "";
   const cur = autoCur(), onCnt = (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
-  const gdOn = (D.fleet.servers || []).filter(x => !x.off && x.guard?.on).length;
+  const gdOn = (D.fleet.servers || []).filter(x => x.guard?.on).length;
   return `<button class="btn" id="auto-ops-fleet" data-drw="${DH.auto()}" ${tip("打开「自动运维」抽屉：统一管理保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}自动运维 <span class="mut">${gdOn}</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</button>`;
 }
 function autoOpsDrawer() {
@@ -779,7 +777,7 @@ function autoOpsDrawer() {
   if (!F || F.error || (LIVE && ME && !ME.admin)) return "";
   const ops = canOps(), dis = ops ? "" : "disabled", iv = Math.round((F.interval || 600) / 60);
   const cur = autoCur(), dr = autoDraft();
-  const gdOn = F.servers.filter(x => !x.off && x.guard?.on).length;
+  const gdOn = F.servers.filter(x => x.guard?.on).length;
   const limits = gdLimits(), gdBad = gdCheck().bad;
   const {bad: acBad, errs: acErrs} = autoCheck();
   const gdNum = (id, name, k) => {

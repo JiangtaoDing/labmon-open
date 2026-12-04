@@ -23,33 +23,32 @@ module.exports = function register(ctx) {
   t("overview", "组内服务器页：指标、各状态的卡片、未识别进程；人员与共享盘选项卡", () => {
     const h = page(O, "#/fleet");
     has(h, "2 / 4 台", "专用池"); has(h, "3 / 2 台", "公用池"); has(h, "超过全组上限"); has(h, "未识别的 GPU 进程"); has(h, "宿主机 PID 777");
-    has(h, "PERSON4 的作业在平台上找不到", "核对的提醒"); has(h, "已关机"); has(h, "掉线");
+    has(h, "PERSON4 的作业在平台上找不到", "核对的提醒"); has(h, "掉线");
     const p = page(O, "#/fleet/people"); has(p, "NEWBIE"); has(page(O, "#/fleet/people/NEWBIE"), "下个月来");
     const d = page(O, "#/fleet/disk"); has(d, "OWNER"); has(d, "stray_dir");
   });
-  // #591：同类池已开满时，已关机的卡收进池组末尾的折叠，开机灰掉；分配一台、续租抽屉不列；有空位就放回
-  t("overview", "池已开满：已关机的卡收起，开机灰掉；有空位就放回（#591）", () => {
+  // #632：关机即删掉登记，页面上不再有“已关机”的卡、收起折叠与按 id 的「开机」；要用只在池里「+ 开新的」
+  t("overview", "关机删登记：没有已关机的卡与收起，开机只剩「+ 开新的」，关机确认说清删登记（#632）", () => {
     const O = ovCtx(OV, RR);
     ok(run(O, "canOps()") === true, "离线预览里应能看到平台操作");
-    ok(run(O, "poolQuota(false).full") === true && run(O, "poolQuota(true).full") === false, "快照里公用 3/2 已满、专用 2/4 未满");
-    let h = page(O, "#/fleet");
-    ok(!h.includes('id="fc-srv-f"'), "开满时已关机的卡还在卡片墙上（折叠没展开时也不该渲染）");
-    has(h, "已收起 1 台已关机（公用池已开满，开不了机；有空位后自动放回）"); has(h, 'data-fold="fleetoff:pool-public"');
-    ok(!run(O, 'givePicker("NEWBIE")').includes('data-id="srv-f"'), "分配一台里还列着开不了机的那台");
-    ok(!run(O, "rpList().some(x => x.id === 'srv-f')"), "续租抽屉还列着开不了机的那台");
-    const dr = page(O, "#/fleet/srv/srv-f");               // 抽屉开着的正是收起的那台：折叠跟着展开，开机灰着并说原因
-    ok(/class="fc[^"]*" id="fc-srv-f"/.test(dr), "抽屉开着收起的那台时折叠没展开");
-    ok(/data-kind="open" data-id="srv-f" disabled/.test(dr), "开满时开机按钮没灰");
-    has(dr, "池已开满：先关掉一台");
-    has(ovSrc, 'k.startsWith("fleetoff:")', "展开收起的已关机卡时要重画（卡片只在展开时渲染）");
-    run(O, 'const G1 = ST.get; ST.get = (k, d) => k === "cardOpen" ? {"fleetoff:pool-public": true} : G1(k, d)');
-    ok(/<details class="fold pg-off" data-fold="fleetoff:pool-public" open>[\s\S]*?id="fc-srv-f"/.test(page(O, "#/fleet")), "记着展开时重画后没列出收起的卡");
-    run(O, 'SAVEDQ = D.fleet.quota; D = {...D, fleet: {...D.fleet, quota: {...SAVEDQ, public: 1}}}');
-    h = page(O, "#/fleet");
-    has(h, 'id="fc-srv-f"', "有空位了已关机的卡没放回"); ok(!h.includes("已收起"), "有空位还在收起");
-    ok(/data-kind="open" data-id="srv-f" +>开机/.test(h), "有空位时开机按钮还灰着");
-    has(run(O, 'givePicker("NEWBIE")'), 'data-id="srv-f"', "有空位时分配一台里应能开机");
-    run(O, 'D = {...D, fleet: {...D.fleet, quota: SAVEDQ}}');
+    ok(run(O, 'typeof offHidden === "undefined" && typeof OFF_FULL_TIP === "undefined"'), "#591 的收起判定还在");
+    ok(run(O, "D.fleet.servers.every(x => !('off' in x))"), "快照里组内服务器还带 off");
+    const h = page(O, "#/fleet");
+    ok(!h.includes("已收起") && !h.includes("fleetoff:") && !h.includes("pg-off"), "卡片墙还有收起已关机的折叠");
+    ok(!h.includes("已关机"), "卡片墙还有“已关机”");
+    ok(!/data-kind="open" data-id=/.test(h), "卡片上还有按 id 的「开机」");
+    has(h, 'data-kind="open" data-pool="pool-private"', "专用池没满时应有「+ 开新的」");
+    ok(!/data-kind="open" data-pool="pool-public"/.test(h), "公用池已满（3/2）不该有「+ 开新的」");
+    const gp = run(O, 'givePicker("NEWBIE")');
+    ok(!/data-kind="open" data-id=/.test(gp), "分配一台里还有按 id 的「开机」");
+    has(gp, 'data-kind="open" data-pool="pool-private"', "分配一台里应有专用池的开新的");
+    const dr = page(O, "#/fleet/srv/srv-b");
+    ok(!/data-kind="open" data-id=/.test(dr), "抽屉里还有「开机」");
+    has(tips(run(O, 'srvBtns(D.fleet.servers.find(x => x.id === "srv-h"))')), "并从清单删掉这台的登记", "关机按钮的提示没说删登记");
+    const ask = run(O, '(() => { const P0 = POP; POP = {k: "off", id: "srv-h", ack: false}; const r = offAsk(D.fleet.servers.find(x => x.id === "srv-h")); POP = P0; return r; })()');
+    has(ask, "停掉作业，这台从清单删掉"); has(ask, "要用就在这个池点「开新的」");
+    ok(run(O, "rpList().length") === run(O, "D.fleet.servers.length + D.fleet.mine.length"), "续租抽屉应列出全部登记着的");
+    has(ovSrc, 'if (k.startsWith("rec:")) render(false);', "展开折叠的重画只剩记录卡");
   });
   t("overview", "人员页（#15）：头像分得清人、卡上没有无字图标、账号与服务器分两行标、提醒在人员选项卡收成一行、设置浮窗够宽", () => {
     const O = ovCtx(OV, RR);
@@ -125,7 +124,7 @@ module.exports = function register(ctx) {
     // 人员抽屉里的那一行与抽屉标题同一句池类型（fKind）：以前写成“自用 srv-a 专用”
     const pm = page(O, "#/fleet/people/ME"), r0 = pm.indexOf('class="drow" data-drw="#/fleet/srv/srv-a"'), row = pm.slice(r0, pm.indexOf("</div>", r0));
     ok(r0 >= 0, "人员抽屉里没有 srv-a 那一行"); has(row, "自用"); ok(!row.includes("专用"), "人员抽屉把自用主机写成专用：" + row);
-    ok(run(O, "D.fleet.servers.concat(D.fleet.mine).map(fKind).join()") === "公用,公用,公用,公用,专用,公用,自用");
+    ok(run(O, "D.fleet.servers.concat(D.fleet.mine).map(fKind).join()") === "公用,公用,公用,专用,公用,自用");
     // 掉线的自用主机：红点、提醒条有它（以前 fleetAlerts 只看组内服务器）；租期快到的也提醒
     const dn = run(O, `(() => { const m = D.fleet.mine[0], o = {...m}; Object.assign(m, {state: "down", down: "连不上", since: ${NOW - 600}, sample: null, lease_end: ${NOW + 3 * H}});
       const r = [fDot(m), fleetAlerts().filter(a => a.startsWith("ME（srv-a）")), fleetDue().map(x => x.id)]; Object.assign(m, o); return r; })()`);
@@ -165,7 +164,7 @@ module.exports = function register(ctx) {
   });
   t("overview", "fleetAlerts / guardText / gdIcon", () => {
     const al = run(O, "fleetAlerts()"); ok(al.some(a => a.includes("PERSON3")), "srv-d 20 小时内到期该提醒：" + JSON.stringify(al)); ok(!leak(al.join("\n")));
-    const g = run(O, "D.fleet.servers.map(guardText)"); has(g[1], `（${run(O, `tsHM(${NOW - H})`)} 开）`); has(g[0], "借来在用"); has(g[2], "没开成：ssh 失败"); has(g[3], "没开守护"); has(run(O, "guardText({...D.fleet.servers[3], guard: null})"), "已关机");
+    const g = run(O, "D.fleet.servers.map(guardText)"); has(g[1], `（${run(O, `tsHM(${NOW - H})`)} 开）`); has(g[0], "借来在用"); has(g[2], "没开成：ssh 失败"); has(g[4], "没开守护"); has(run(O, "guardText({...D.fleet.servers[4], guard: null})"), "掉线或还没探到");
     const manual = run(O, `guardText({...D.fleet.servers[2], guard: {on: true, status: "fail", fail: {msg: "保活持续空转，请核对脚本"}}})`);
     ok(manual === "保活持续空转，请核对脚本", manual);
     ok(!leak(g.join("\n")), JSON.stringify(g));
@@ -463,7 +462,6 @@ module.exports = function register(ctx) {
       fleet_servers: [
         {id: "srv-d", label: "srv-d", holder: "OWNER", pool: "pool-public", state: "monitor_only", status: "仅监控", why: "仅监控，尚未登记为常驻主机（可点击右侧「登记为常驻」以加入算力池）", can_manage: true, can_promote: true},
         {id: "srv-e", label: "srv-e", holder: "PERSON2", pool: "pool-public", state: "borrowed", status: "借用中", why: "借用中，不可入池（共有算力池仅支持常驻主机，与借卡解耦）", can_manage: false, can_promote: false},
-        {id: "srv-off", label: "srv-off", holder: "PERSON3", pool: "pool-priv", state: "off", status: "已关机", why: "已关机，暂不可登记入池（请先在组内页开机）", can_manage: false, can_promote: false},
       ],
       users: [{name: "amy", fleet_person: "OWNER"}, {name: "bob", fleet_person: "PERSON3"}],
       error: null,
@@ -524,11 +522,10 @@ module.exports = function register(ctx) {
     ok(!drwNew.includes("已锁定共享目录"), "不应再出现易混淆的「已锁定共享目录」文案");
     ok(!drwNew.includes("请先在 hosts.toml 登记为常驻"), "旧静态提示文案应已移除");
     has(drwNew, "池内调度元数据目录"); has(drwNew, "user_root_prefix"); has(drwNew, "{user}"); has(drwNew, "{person}");
-    has(drwNew, "可选调度主机"); has(drwNew, "组内服务器（未登记为常驻 · 3 台）");
-    has(drwNew, "借用中，不可入池"); has(drwNew, "已关机，暂不可登记入池");
+    has(drwNew, "可选调度主机"); has(drwNew, "组内服务器（未登记为常驻 · 2 台）");
+    has(drwNew, "借用中，不可入池"); ok(!drwNew.includes("已关机"), "入池候选里不该再有已关机的组内服务器（#632）");
     has(drwNew, 'data-pl="promask" data-v="srv-d"');
     ok(!drwNew.includes('data-pl="promask" data-v="srv-e"'), "借用中组内服务器不应出现登记为常驻按钮");
-    ok(!drwNew.includes('data-pl="promask" data-v="srv-off"'), "已关机组内服务器不应出现登记为常驻按钮");
     has(drwNew, 'data-pl="demask" data-v="srv-c"', "源自组内且未入池空闲主机应出现撤回常驻按钮");
     has(tips(drwNew), "主机上仍有 1 个在跑任务，暂不可撤回常驻");
     has(drwNew, 'href="#/fleet/srv/srv-d"'); has(drwNew, 'href="#/fleet"');

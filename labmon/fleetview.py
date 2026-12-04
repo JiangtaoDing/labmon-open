@@ -122,7 +122,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
     if not cfg:
         return None
     t = time.time() if t is None else t
-    sts, off, busy, accs = F._load_state(), F.off_servers(), FO.busy(), F.accs()
+    sts, busy, accs = F._load_state(), FO.busy(), F.accs()
     hf = hosts_file()
     hosts_raw = [dict(h) for h in (_read_toml(hf).get("hosts") or [])] if hf.exists() else []
     links = U.people_of()
@@ -138,12 +138,11 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         st = sts.get(s["id"]) or {}
         rows = _rows(s["id"], accs.get(s["id"]), since=since30)
         strip, idle_h = _strip(rows, h0)
-        o = off.get(s["id"])
         snap_e = snap.get(s["id"])
-        ms = member_manage_state(s, hosts_raw, links=links, off=off, snap_e=snap_e, relaunch_rec=relaunch_map.get(s["id"]))
+        ms = member_manage_state(s, hosts_raw, links=links, snap_e=snap_e, relaunch_rec=relaunch_map.get(s["id"]))
         # 借用中或已自动接入调度且 worker 状态新鲜（与自用主机同一门槛 fleet.worker_fresh，#174、#224）：实时 sample 改用 worker 状态，避免滞后最多 10 分钟；
         # worker 过期、不在内网或掉线时回退探测样本。小时使用记录（hours/ 的 bw）仍由探针统一记，保持同一小时采样密度一致。
-        e = snap_e if not o and (F.borrowed(s) or ms["on"]) else None
+        e = snap_e if F.borrowed(s) or ms["on"] else None
         live = F.worker_fresh(e)
         smp = F.from_worker(e["status"], cfg, s["holder"], job_owner=F.borrower(s, cfg) if F.borrowed(s) else s["holder"]) if live else st.get("sample") or {}
         if smp:                                          # 每组实验归谁：按路径，对不上算兜底归属（借用中 labmon 任务归借用方，其余归使用人）
@@ -152,33 +151,33 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
                                    for w in smp.get("work", [])]}
         # 借用中且 worker 新鲜时，平台操作口径 state / work 复用 fleetboot.worker_probe_state（与 fleetops._probe_mine 同源，覆盖纯 CPU 任务与原持有人/外来 GPU 进程，#316、#332）
         b_state, b_work = FB.worker_probe_state(e, borrowed=True) if (live and F.borrowed(s)) else (None, None)
-        lease = None if o else F.lease_end(st, cfg)
+        lease = F.lease_end(st, cfg)
         servers.append({**{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
-                        "public": s["pool"] not in cfg["private_pools"], "last": st.get("last"), "error": None if o or live else st.get("error"),
-                        "down": None if o or live else st.get("down"), "fails": 0 if live else st.get("fails", 0), "since": None if o or live else st.get("since"),
+                        "public": s["pool"] not in cfg["private_pools"], "last": st.get("last"), "error": None if live else st.get("error"),
+                        "down": None if live else st.get("down"), "fails": 0 if live else st.get("fails", 0), "since": None if live else st.get("since"),
                         "started": (smp.get("started") if live else None) or st.get("started"),
-                        "lease_end": lease, "lease_cut": B.cutoff({"holder": s["holder"]}, lease)[0], "off": o,   # lease_cut：借用最晚截止到它（借来用的表单提示）
+                        "lease_end": lease, "lease_cut": B.cutoff({"holder": s["holder"]}, lease)[0],   # lease_cut：借用最晚截止到它（借来用的表单提示）
                         "last_job": st.get("last_job"),
-                        "state": "off" if o else b_state if (live and F.borrowed(s)) else smp["state"] if live else "down" if st.get("down") else smp.get("state"),
+                        "state": b_state if (live and F.borrowed(s)) else smp["state"] if live else "down" if st.get("down") else smp.get("state"),
                         **({"work": b_work} if (live and F.borrowed(s)) else {}),
-                        "sample": None if o else smp or None,
+                        "sample": smp or None,
                         # 本地盘开机以来的新写入（#149）：借用中优先取快照 worker 侧 lw（与 fleetops._lw 对齐，#316），回退探针记录
-                        "lw": None if o else ((snap_e.get("lw") if snap_e and F.borrowed(s) else None) or F.server_lw(st)),
-                        "strip": strip, "h0": h0, "idle_h": 0 if o else idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
-                        "guard": F.guard_state({**s, "off": o}, st, cfg, t, s["id"] in busy),
+                        "lw": (snap_e.get("lw") if snap_e and F.borrowed(s) else None) or F.server_lw(st),
+                        "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
+                        "guard": F.guard_state(s, st, cfg, t, s["id"] in busy),
                         "manage": ms,
                         "borrow": {"since": parse_time(s.get("borrow_since")), "until": parse_time(s.get("borrow_until")), "for": s.get("borrow_for"), "by": F.borrower(s, cfg),
                                    "away": parse_time(s.get("borrow_away")), "returned": parse_time(s.get("borrow_returned"))} if s.get("borrow_since") else None,   # 时刻都是 epoch 秒
                         # 借得了（对方空着或轻用）的：对方在用什么、借来用时给对方留的量（按对方近 7 天轻用时的用量推荐）
                         "using": B.using(smp) if smp else "",
-                        "reserve": B.reserve_for(s["id"], t) if smp and not o and not st.get("down") and not F.borrowed(s) and not ms.get("hosted") and B.can_borrow(smp) else None})
+                        "reserve": B.reserve_for(s["id"], t) if smp and not st.get("down") and not F.borrowed(s) and not ms.get("hosted") and B.can_borrow(smp) else None})
     mine = []
     for x in FB.mine(cfg, hosts or []):                  # 自用主机：使用记录与组内服务器同一套（fleet.record_mine 记的）
         rows = _rows(x["id"], accs.get(x["id"]), since=since30)
         strip, idle_h = _strip(rows, h0)
         mine.append({**x, "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
                      "guard": F.guard_state(x, {}, cfg, t)})
-    allx = [x for x in servers if not x["off"]] + mine
+    allx = servers + mine
     priv = sum(1 for x in allx if x.get("pool") in cfg["private_pools"])
     pub = len(allx) - priv
     unknown = [{"id": x["id"], "holder": x["holder"], **w} for x in servers for w in (x["sample"] or {}).get("work", []) if w["kind"] == "unknown"]
