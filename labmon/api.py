@@ -247,7 +247,7 @@ def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: fl
         return f"worker：暂无快照状态（主机 {hid} 等待看板采集）\n"
     if e.get("error"):
         return f"worker：连不上（{e['error']}）\n"
-    return format_status(e.get("status") or {}, up=bool(e.get("worker_up")), projects=projects, now=now)
+    return format_status(e.get("status") or {}, up=bool(e.get("worker_up") or e.get("worker_slow")), projects=projects, now=now)   # 慢的（#599）进程在：写运行中，状态时刻看得出旧
 
 
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
@@ -1048,7 +1048,8 @@ def records(pid: str, host: str | None = None, cat: str | None = None, q: str | 
         elif host not in hosts:
             o.err(f"[labmon] 主机 {host} 不在项目 {pid} 用的主机里（{'、'.join(hosts) or '还没有'}）")
             return o.done(3, data=[])
-    rows = project_rows(pid, hosts, host_filter, cat, q, limit, see)
+    ev_v = U.event_view(who)
+    rows = [ev_v(e) for e in project_rows(pid, hosts, host_filter, cat, q, limit, see)]
     if not rows:
         o.p("[labmon] 没有符合的记录")
     for e in rows:

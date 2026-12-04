@@ -605,6 +605,7 @@ def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_
     """单台主机此刻自动拉起 worker 的唯一状态判定（overview.relaunch 与 config.member_manage_state 共用，#236）。
     返回 {can_relaunch, blocked, code, why}：
     - running：worker 正常运行中；
+    - slow：worker 进程在、只是这一轮还没写完状态（#599），不拉起也不算受阻；
     - pending：可自动拉起，等待下一次拉起；
     - relaunch_failed：可自动拉起，但最近一次拉起退出码非 0（等待冷却后重试）；
     - manual_stopped / ssh_error / status_error / lan_off / not_auto / ephemeral：当前阻断或不自动拉起。"""
@@ -614,6 +615,10 @@ def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_
         return {"can_relaunch": False, "blocked": False, "code": "ephemeral", "why": "临时主机不自动拉起"}
     if h.get("worker_up") and (h.get("status") or member_auto):
         return {"can_relaunch": False, "blocked": False, "code": "running", "why": "worker 运行中"}
+    if h.get("worker_slow"):                 # 进程在、这一轮还没写完状态（overview.worker_slow，#599）：替换也要等它这一轮跑完，不拉
+        st_t = (h.get("status") or {}).get("t")
+        return {"can_relaunch": False, "blocked": False, "code": "slow",
+                "why": "worker 在但这一轮慢（" + (f"状态停在 {fmt_time(st_t)}" if st_t else "还没写出状态") + "），不替换"}
     is_ma = bool(h.get("member_auto")) if member_auto is None else bool(member_auto)
     auto = bool(h.get("auto")) if "auto" in h else is_ma
     if not auto:

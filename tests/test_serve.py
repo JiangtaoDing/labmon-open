@@ -829,6 +829,20 @@ class AuthTest(unittest.TestCase):
                 self.assertEqual(self.call(path, body, tok=amy)[0], 201)       # 过了 24 小时又能交
         self.assertEqual(len(json.loads(self.call(index, tok=watcher)[2])["reports"]), 4)
 
+    def test_records_relaunch_detail_admin_only(self):
+        # #599 审查：同机普通用户经 /records.json 看得到主机级的拉起记录，但看不到 worker 原始输出（detail）；管理员照看
+        admin = make_token(scopes=("admin",))
+        amy = make_token("amy", role="user", scopes=("read",))
+        K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy"]\n')
+        log_events([{"kind": "relaunch", "host": "a", "msg": "a：worker 不在，已重新拉起", "detail": "清单 /data/bob/secret/jobs.txt"}])
+        def rows(tok, q=""):
+            return [r for r in json.loads(self.call(self.lan + "/records.json" + q, tok=tok)[2])["rows"] if r["kind"] == "relaunch"]
+        mine = rows(amy)
+        self.assertEqual(len(mine), 1)
+        self.assertNotIn("detail", mine[0])
+        self.assertEqual(rows(amy, "?q=secret"), [])
+        self.assertEqual(rows(admin)[0]["detail"], "清单 /data/bob/secret/jobs.txt")
+
     def test_report_kind_and_triage_isolation(self):
         admin = make_token("boss", role="admin", scopes=("admin",))
         watcher = make_token("boss", role="admin", scopes=("reports",))
@@ -2928,6 +2942,118 @@ class RelaunchTest(unittest.TestCase):
             self.assertIn("已重新拉起", msgs[0])
             self.assertTrue(msgs[0].endswith("\n队列 2 条"))                                 # worker 的输出跟在消息后面，进带时间戳的服务日志
             self.assertEqual(ev[0]["detail"], "队列 2 条")
+
+    def test_slow_worker_alive_not_replaced(self):
+        # #599：worker 进程活着、只是这一轮慢（状态过了 STALE_S 还没写）——真实 fetch（本机 bash）→ _host_entry → _annotate → relaunch：
+        # 进程在 → worker_slow、不调 start、同一次慢只记一条 worker_slow 事件；PID 不在或被别的进程占了（容器重启后）→ 照旧拉起
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            env = {"LABMON_STATE": td, "LABMON_HOSTS": str(Path(td) / "none.toml")}
+            old = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            wk = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "labmon_worker.py", "run"])
+            gone = subprocess.Popen([sys.executable, "-c", "pass", "labmon_worker.py"])
+            gone.wait()
+            try:
+                wh = Path(td) / "wh"
+                hd = wh / "hosts" / "h1"
+                hd.mkdir(parents=True)
+                now = time.time()
+                (hd / "status.json").write_text(json.dumps({"t": now - 400, "pid": wk.pid, "running": [], "external": [], "waiting": []}))
+                (hd / "worker.log").write_text("2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒\n"
+                                               "2026-12-04 10:00:01 清单 /data/other-user/secret/jobs.txt 文件有变动\n")
+                h = {"id": "h1", "label": "H1", "worker_home": str(wh), "ssh": None, "port": 22, "worker": "auto"}
+                sd = state_dir()
+
+                def entry(pid):
+                    (hd / "worker.pid").write_text(str(pid))
+                    raw, err = O.fetch(h)
+                    self.assertIsNone(err)
+                    e = O._host_entry(h, raw, err, False, None, sd, now)
+                    O._annotate(e, h, [], {}, {}, now)
+                    return e
+
+                calls = []
+                start = lambda hid: calls.append(hid) or (0, "")          # noqa: E731
+                e = entry(wk.pid)
+                self.assertEqual((e["worker_up"], e["worker_alive"], e["worker_slow"]), (False, True, True))
+                self.assertEqual(K.relaunch_state(e)["code"], "slow")
+                msgs = O.relaunch({"hosts": [e]}, start=start)
+                O.relaunch({"hosts": [entry(wk.pid)]}, start=start)             # 同一次慢：不重复记
+                self.assertEqual(calls, [])
+                self.assertEqual(len(msgs), 1)
+                self.assertIn("H1：worker 在但这一轮慢（状态停在", msgs[0])
+                evs = [r for r in records(host="h1") if r["kind"] == "worker_slow"]
+                self.assertEqual(len(evs), 1)
+                self.assertEqual(evs[0]["detail"], "2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒")   # 只带耗时那一行，别的日志行（别人的清单路径）不进记录
+                for pid in (gone.pid, os.getpid()):                            # 已退出的 PID、被别的进程占用的 PID（命令行不含 labmon_worker）
+                    e = entry(pid)
+                    self.assertEqual((e["worker_alive"], e["worker_slow"]), (False, False))
+                self.assertEqual(K.relaunch_state(e)["code"], "pending")
+                msgs = O.relaunch({"hosts": [e]}, start=start)
+                self.assertEqual(calls, ["h1"])
+                self.assertIn("worker 不在", msgs[0])
+                (hd / "worker.pid").unlink()
+                e = entry(0)                                                   # 写成 0 的坏 PID 同样算不在
+                self.assertFalse(e["worker_alive"])
+                e2 = O._host_entry(h, None, "ssh 超时", False, None, sd, now)      # 连不上：不知道，不算慢
+                O._annotate(e2, h, [], {}, {}, now)
+                self.assertEqual((e2["worker_alive"], e2.get("worker_slow")), (None, False))
+            finally:
+                wk.kill()
+                wk.wait()
+                for k, v in old.items():
+                    os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+
+    def test_relaunch_raw_detail_admin_only(self):
+        # #599 审查：拉起记录的 detail 是 worker 原始输出（worker ls 列着同机各项目的清单路径与任务名），主机级、无项目归属，
+        # 同机普通用户看得到这条记录：只给正文、不给 detail，按词搜也搜不到它的 detail；管理员原样；worker_slow 的耗时行照给
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.get("LABMON_STATE")
+            os.environ["LABMON_STATE"] = td
+            try:
+                log_events([{"kind": "relaunch", "host": "h", "msg": "H：worker 不在，已重新拉起", "detail": "队列 /data/bob/secret/jobs.txt"},
+                            {"kind": "worker_slow", "host": "h", "msg": "H：worker 在但这一轮慢", "detail": "这一轮用了 290 秒：推演 280 秒"}])
+                rows = records(host="h")
+                usr, adm = U.event_view(U.Ident("alice", "user", frozenset(), "session", "k")), U.event_view(U.Ident("root", "admin", frozenset(), "session", "k"))
+                by = {e["kind"]: e for e in rows}
+                self.assertNotIn("detail", usr(by["relaunch"]))
+                self.assertEqual(adm(by["relaunch"])["detail"], "队列 /data/bob/secret/jobs.txt")
+                self.assertEqual(usr(by["worker_slow"])["detail"], "这一轮用了 290 秒：推演 280 秒")
+                self.assertEqual(records(host="h", q="secret"), [])
+                self.assertEqual(len(records(host="h", q="推演")), 1)
+            finally:
+                os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
+
+    def test_slow_worker_first_tick_and_member_manage(self):
+        # 新容器里刚拉起的 worker 第一轮就慢、还没写出 status.json：进程在也算慢、不再拉；组员服务器卡片的说明跟着 relaunch_state 走（#599）
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.get("LABMON_STATE")
+            os.environ["LABMON_STATE"] = td
+            try:
+                e = {"id": "m", "label": "M", "auto": True, "member_auto": True, "status": None, "worker_alive": True, "error": None, "lan_off": False}
+                e["worker_slow"] = O.worker_slow(e)
+                self.assertTrue(e["worker_slow"])
+                rs = K.relaunch_state(e, member_auto=True)
+                self.assertEqual((rs["code"], rs["can_relaunch"], rs["blocked"]), ("slow", False, False))
+                self.assertIn("还没写出状态", rs["why"])
+                calls = []
+                O.relaunch({"hosts": [e]}, start=lambda hid: calls.append(hid) or (0, ""))
+                self.assertEqual(calls, [])
+                s = {"id": "m", "holder": "bob"}
+                ms = K.member_manage_state(s, [], links={"bob": ("bob", None)}, off={}, snap_e=e)
+                self.assertEqual((ms["state"], ms["blocked"]), ("slow", False))
+                self.assertIn("worker 在但这一轮慢", ms["why"])
+                for k in ("error", "status_error", "lan_off"):                # 连不上、状态读不出、不在内网：没核实，不算慢
+                    self.assertFalse(O.worker_slow({**e, k: "x"}))
+                from labmon import api as A, queuectl as QC
+                self.assertIn("这一轮慢", QC._kill_down("m", e))                   # 受控终止：说清是慢，不说离线
+                self.assertIn("当前离线或 worker 未运行", QC._kill_down("m", {**e, "worker_slow": False}))
+                st = {"t": time.time() - 400, "running": [], "external": [], "waiting": [], "queues": []}
+                txt = A._worker_status_text("m", {"hosts": [{**e, "status": st}]}, {"p"})
+                self.assertTrue(txt.startswith("worker：运行中（状态"), txt)       # 普通用户的 worker status：进程在写运行中，状态时刻看得出旧
+            finally:
+                os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
 
 
 class DiskTest(unittest.TestCase):

@@ -2606,6 +2606,13 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     }
 
 
+def _kill_down(hid: str, e: dict) -> str:
+    """受控终止时这台的 worker 收不了请求的原因：进程在、只是这一轮慢（overview.worker_slow，#599）时状态里的在跑任务是旧的，等它写完状态再终止。"""
+    if not e.get("error") and e.get("worker_slow"):
+        return f"主机 {hid} 的 worker 这一轮慢、状态还没更新，请等它写完状态再试"
+    return f"主机 {hid} 当前离线或 worker 未运行"
+
+
 def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
              requeue: bool = False, root: str | None = None,
              snap: dict | None = None, ssh_fn=None, actor_override: str | None = None) -> dict:
@@ -2692,7 +2699,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         if not want_pool:
             e0 = snap_hosts.get(hid)
             if e0 and (e0.get("error") or not e0.get("worker_up")):
-                raise QueueError(409, f"主机 {hid} 当前离线或 worker 未运行，无法经 worker 受控终止任务 {job_name}")
+                raise QueueError(409, f"{_kill_down(hid, e0)}，无法经 worker 受控终止任务 {job_name}")
         raise QueueError(404, f"{target_label} 上未找到项目 {project} 正在运行的任务 {job_name}")
 
     if len(matches) > 1:
@@ -2704,7 +2711,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     e = chosen["entry"]
     j = chosen["job"]
     if e.get("error") or not e.get("worker_up"):
-        raise QueueError(409, f"主机 {th} 当前离线或 worker 未运行，无法经 worker 受控终止任务 {job_name}")
+        raise QueueError(409, f"{_kill_down(th, e)}，无法经 worker 受控终止任务 {job_name}")
     pid = j.get("pid")
     if not isinstance(pid, int) or pid <= 1:
         raise QueueError(409, f"主机 {th} 上任务 {job_name} 缺少有效的运行进程 PID，无法下发终止")

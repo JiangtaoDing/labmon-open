@@ -169,6 +169,8 @@
 工作台的快照在状态目录 `overview/snapshot.json`（`overview.collect` 写，页面经 `/overview.json` 取），不进 schema 号。与项目快照不同的几处：
 
 - `hosts[]` 每台在用主机一条：`error` 只表示连不上（进掉线判定）；`status_error` 是连得上但 `status.json` 读不出（半行、坏文件），页面另标，不算掉线，也不触发自动拉起 worker。
+  `worker_up` 是状态新鲜（距状态里的 `t` 不到 `STALE_S`，调度判断只信它）；`worker_alive` 是这一轮核实的 worker 进程在不在（`worker.pid` 的命令行含 `labmon_worker`，SSH 主机随采集那条命令顺带查，Agent 主机只在状态过期时查；没核实为 null）；
+  `worker_slow` 为真表示状态不新鲜、进程却在（这一轮慢，`overview.worker_slow`，#599）：页面写「worker 慢」，不自动拉起。
   `status` 是 worker 的 `status.json` 原样：`running[]` 的开始时刻是 `t0`（epoch 秒），等待项的 `start` 是推演的预计开始（epoch 秒），
   `queues[]` 的 `par` 是清单声明的并行数（`# labmon: par=N`，没写为 1，#147）：并行清单在 `running[]`、等待项与 `plan.lanes[].jobs` 里同一条清单可有几项（车道仍按 `root`、`queue` 认），状态目录的 `current` 一行一个在跑的；`sleeping` 为真表示该登记空满 2 天已转休眠，`empty_since` 为连续空置起点（epoch 秒，非空为 null）；顶层 `reg_idle` 记各空置队列的 `{since, sig, rsig, sleep}` 供 worker 重启接管恢复（#164）；
   等待项的 `miss` 为真表示缺本地文件又补不了（看板的提醒与主机页按它认，不按 `why` 的文字）；`dep` 是依赖没满足（`wait`，以及出提醒的 `failed`、`missing`、`cycle`，见 [worker.md「依赖」](worker.md#依赖)）；
@@ -273,7 +275,7 @@
 | `overview/usage/<主机>.jsonl` | worker 用量记录的尾巴（30 天，按 开始\|任务\|目录 去重）：`{t 结束, s 开始（都是 epoch 秒，取 worker 行的 t1、t0）, n 任务名, p 项目, root, queue, g 用的卡 UUID, gi 记下时的卡序号（换容器后 UUID 全变了还能按序号画）, st done\|failed\|stop, wait 放行前等了几分钟, u 所用卡的平均利用率（worker 行的 gpu_util；11-17 前的行没有）}`；时间线的已跑占用、调度卡的平均等待、项目的平均利用率（`gpu_mine`）取它 |
 | `overview/series/<主机>.jsonl` | 主机曲线（7 天，每分钟一行）：`{t, mem, lim, cpu, thr, nfs, busy, gpu [[已用, 总量, 此刻利用率, 吃满程度 m10]]}`；`thr`、`nfs`、`busy` 取状态的 `info.press`（11-08 前的行没有）；卡的第 4 项是 `gpu_busy` 的 `m10`（#51，11-17 前的行没有，主机页的利用率小曲线与 24 小时平均只用有它的行） |
 | `overview/health.json` | 各主机的连通状态，只留 `fails`、`down`、`since`、`warned`、`started`、`miss`、`lease_end` 这几个键（`HEALTH_KEYS`），别的键不再写 |
-| `overview/events.jsonl` | 记录（一年）：`{t, kind, msg, host?, hosts?, who?, project?, target?, detail?}`；`relaunch`（自动拉起 worker）事件的 `detail` 是命令输出；`container_new`（换了新容器）带 `started`（容器启动时刻，epoch 秒），项目页的重启标记只画带它的 |
+| `overview/events.jsonl` | 记录（一年）：`{t, kind, msg, host?, hosts?, who?, project?, target?, detail?}`；`relaunch`（自动拉起 worker）事件的 `detail` 是命令输出，只给管理员（普通用户的记录与项目 `events.json` 去掉它，搜索也不搜它：`records.RAW_DETAIL_KINDS`、`users.event_view`）；`worker_slow`（worker 进程在、这一轮慢，没有替换，每次慢一条）的 `detail` 只有 worker 写的那行各阶段耗时（没有就不带）；`container_new`（换了新容器）带 `started`（容器启动时刻，epoch 秒），项目页的重启标记只画带它的 |
 | `overview/hostlog/<主机>.jsonl` | worker 事件续存（30 天，任务起止的不存） |
 | `overview/projects.json` | 已归档的项目 `{"archived": {id: {id, title, t, revision, by, regs, skipped}}}`（`projects.archive` 写、`restore` 和 `delete` 删；#161 之前归档的条目还带着 `config` 配置文件路径，不再读）；看板服务按它跳过与摘下项目，全局快照的 `archived[]` 取它 |
 | `overview/hostcheck.json` | 看板服务所在机的体检状态（`hostcheck.tick` 写，#166）：上一轮读到的 `win`、`wsl`，`since`（各项从何时起）、`upd`（待装更新与各条第一次看到的 `seen`）、`oom`（计数与近 24 小时的增量）、`warn`、`sent`（各 key 推过的本地日期）、`err` |

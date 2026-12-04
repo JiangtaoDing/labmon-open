@@ -152,6 +152,7 @@ function alertsOf(h) {
   else if (hl.state === "down") add("user", `${h.label}：掉线 ${dur(D.generated - hl.since)}。${hl.why}`);
   else if (h.error) add("user", `${h.label}：连不上（${h.error}），持续 3 分钟才算掉线`);
   else if (h.status_error) add("user", `${h.label}：连得上，但 worker 的状态文件读不出（${h.status_error}），下一轮通常就好`);
+  else if (h.worker_slow) add("user", `${h.label}：worker 在，但这一轮${h.status ? `已 ${dur(h.age)}` : "还"}没写完状态（看板不替换它；一直不动就看 worker.log 末尾各阶段的耗时）`);
   else if (!h.status) add("user", `${h.label}：没有 worker 状态（${LIVE && ME && !ME.admin ? "等待管理员部署或拉起" : "尚未部署或未拉起"}）`);
   else if (!h.worker_up) add("user", `${h.label}：worker 已 ${dur(h.age)}没更新状态（容器可能已重启，${LIVE && ME && !ME.admin ? "请联系管理员拉起" : "请重新拉起"}）`);
   const m = h.status?.info?.mem;
@@ -175,7 +176,7 @@ function alertsOf(h) {
   if (h.renew?.state === "ready") add("user", `${h.label}：可以续租了（${h.renew.why}），${srvById(h.id) ? "到主机页点「续租」" : "请到平台手动续租（未配置组内服务器管理）"}`);
   else if (leaseSoon(h.lease_end)) add("user", `${h.label}：${leaseText(h)}（${ts(h.lease_end)} 到期）${h.renew ? "，已预备续租：" + h.renew.why : h.platform_kind === "other" ? "，请在外平台手动续租或提前迁移任务" : h.platform ? "，到主机页点「预备续租」" : "，找个任务间隙在平台续租"}`);
   const sBlock = h.stopped_blocks != null ? !!h.stopped_blocks : !!h.stopped;
-  if (h.auto && !h.error && !h.status_error && !h.lan_off && h.status && !h.worker_up && !sBlock) add("user", `${h.label}：worker 不在，看板会自动拉起（10 分钟内一次）`);
+  if (h.auto && !h.error && !h.status_error && !h.lan_off && h.status && !h.worker_up && !h.worker_slow && !sBlock) add("user", `${h.label}：worker 不在，看板会自动拉起（10 分钟内一次）`);
   else if (h.auto && !h.error && !h.lan_off && !h.worker_up && sBlock) add("user", `${h.label}：worker 已手动停用（${String(h.stopped || "").replace(/^manual:/, "")}），不会自动拉起`);
   return out;
 }
@@ -232,6 +233,8 @@ function standaloneBadge(h, {tr = false} = {}) {
   const ag = tr && h.transport === "agent" ? ` <span class="badge b-mute" ${tip("出站 Agent（免开入站 SSH）")}>Agent</span>` : "";
   return ` <span class="badge ${info.cls}" ${tip(info.tip)}>${esc(info.label)}</span>${ag}`;
 }
+// worker 没在写状态时的短词（#599）：进程在、只是这一轮慢（overview.worker_slow）写「worker 慢」，其余「worker 不在」
+const wkDownWord = h => h?.worker_slow ? "worker 慢" : "worker 不在";
 function workerBadge(h) {
   if (h.ephemeral) {
     const st = ephemeralState(h);
@@ -240,7 +243,9 @@ function workerBadge(h) {
   const st = h.status, opL = hostOpLabel(h);
   return h.lan_off ? `<span class="badge b-mute" ${tip("本机不在内网，下面是离开前的数据")}>本机不在内网</span>`
     : h.error && opL ? hostOpBadge(h)
-    : h.error ? `<span class="badge b-bad">连不上</span>` : !st ? `<span class="badge b-mute">无 worker</span>`
+    : h.error ? `<span class="badge b-bad">连不上</span>`
+    : h.worker_slow ? `<span class="badge b-warn" ${tip(`进程${st?.pid ? ` PID ${st.pid}` : ""}在，这一轮还没写完状态；看板不替换它`)}>${wkDownWord(h)}${st ? `（${dur(h.age)}未更新）` : ""}</span>`
+    : !st ? `<span class="badge b-mute">无 worker</span>`
     : h.worker_up ? `<span class="badge b-ok" ${tip(`PID ${st.pid}，${Math.round(h.age)} 秒前更新`)}>worker 运行中</span>`
     : `<span class="badge b-bad">worker 不在（${dur(h.age)}未更新）</span>`;
 }
@@ -255,7 +260,7 @@ function hostDot(h) {
   if (h.ephemeral) return h.worker_up ? (ephemeralGrace(h, D?.generated) || forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)") : (!h.released && h.health?.why) ? "var(--bad)" : "var(--faint)";
   const o = renewOp(h.id), opL = hostOpLabel(h);
   return h.lan_off ? "var(--faint)" : o?.error ? "var(--bad)" : o?.active || (h.error && opL) ? "var(--warn)"
-  : h.error || !h.status || !h.worker_up ? "var(--bad)" : forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)"; }
+  : h.worker_slow ? "var(--warn)" : h.error || !h.status || !h.worker_up ? "var(--bad)" : forUser(alertsOf(h)).length ? "var(--warn)" : "var(--ok)"; }
 
 /* ---------- 左侧导航与顶栏 ---------- */
 const ST = mkStore("labmon:");           // 本机存的设置（common.js 的 mkStore）：折叠、展开、时间线视图、小曲线的时段
@@ -359,7 +364,7 @@ function navModel(r) {
   const n = alN + projAlerts().length;
   const flN = D.fleet && !D.fleet.error ? fleetAlerts().length : 0;
   const hal = h => forUser(alertsOf(h)).length;
-  const hostState = h => h.ephemeral ? ephemeralState(h).label : h.lan_off ? "本机不在内网" : h.error ? (hostOpLabel(h) || "连不上") : !h.status || !h.worker_up ? "worker 不在" : hal(h) ? "有告警" : "正常";
+  const hostState = h => h.ephemeral ? ephemeralState(h).label : h.lan_off ? "本机不在内网" : h.error ? (hostOpLabel(h) || "连不上") : !h.status || !h.worker_up ? wkDownWord(h) : hal(h) ? "有告警" : "正常";
   const top = [{k: "home", href: "#/", ico: icon("dash"), label: "总览", on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : "总览"}];
   if (D.pool?.pools?.length || D.pool?.error || (LIVE && ME?.admin)) {
     const ps = D.pool?.pools || [], pbad = (D.pool?.error ? 1 : 0) + Object.values(D.pool?.lists || {}).filter(x => x.nofit).length;

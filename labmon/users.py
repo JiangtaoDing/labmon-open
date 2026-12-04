@@ -43,7 +43,7 @@ from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_owner, host_users, is_other_private_host, is_personal_host, is_pool_id, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
-from .records import EVENT_CATS, cat_of, log_events, schedule_project
+from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import is_hold, other_load, same_list  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -1497,6 +1497,13 @@ def _admin_hidden_hosts(who: Ident, snap: dict | None, adm_projs: set[str]) -> s
         elif hid not in cfg_by_id and is_other_private_host(h, who):
             hidden.add(hid)
     return hidden
+
+
+def event_view(who: Ident):
+    """记录行给看的人的样子（唯一实现）：管理员与本机直调（who=None）原样；普通用户去掉 RAW_DETAIL_KINDS 的 detail。与 visible 配对用（先筛再投影）。"""
+    if who is None or who.role == "admin":
+        return lambda e: e
+    return lambda e: {k: v for k, v in e.items() if k != "detail"} if e.get("kind") in RAW_DETAIL_KINDS else e
 
 
 _ADMIN_OPS_KINDS = frozenset({"report", "report_triage", "account", "hostcheck", "maint", "server", "disk"})

@@ -2090,7 +2090,8 @@ class Handler(BaseHTTPRequestHandler):
                 f = dict(host=host_q, who=who_q, q=q_str, see=U.visible(who))
                 cats = Counter() if has_cats else None
                 rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats)
-                raw = json.dumps({"rows": rows[:n], "more": len(rows) > n, "cats": cats}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ev_v = U.event_view(who)
+                raw = json.dumps({"rows": [ev_v(e) for e in rows[:n]], "more": len(rows) > n, "cats": cats}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)
                 if records_sig() == rec_sig:
                     _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
@@ -2190,6 +2191,7 @@ class Handler(BaseHTTPRequestHandler):
                     keep_occ = False
                     see = U.visible(who, acc)
                 out_occ = U.clean_occ(ev.get("occ"), own_projs, keep_others=keep_occ)
+                ev_v = U.event_view(who)
                 color_projs = set(own_projs)
                 if is_admin:
                     for rows in out_occ.values():
@@ -2198,7 +2200,7 @@ class Handler(BaseHTTPRequestHandler):
                                 if isinstance(r, dict) and r.get("p"):
                                     color_projs.add(str(r["p"]))
                 out_ev = {
-                    "events": {h: [e for e in es if see(e)] for h, es in ev["events"].items()},
+                    "events": {h: [ev_v(e) for e in es if see(e)] for h, es in ev["events"].items()},
                     "occ": out_occ,
                     "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
                 }

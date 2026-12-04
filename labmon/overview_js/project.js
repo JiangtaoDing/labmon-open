@@ -74,7 +74,7 @@ function regTo(x, pid) {
     const h = D.hosts.find(e => e.id === y.host), b = h?.borrow, ov = h?.status?.overrides || [];
     const no = b?.for?.length && !b.for.includes(pid) ? `借来的，只给 ${b.for.join("、")} 用`
       : !projAllowsHost(pid, y.host) ? "不在本项目可用算力范围内，先在上方「可用算力」开启" : "";
-    const note = no || [ov.some(o => o.kind === "drain") ? "drain 中，不放行" : "", !h?.worker_up ? "worker 没在跑，拉起后放行" : ""].filter(Boolean).join("，");
+    const note = no || [ov.some(o => o.kind === "drain") ? "drain 中，不放行" : "", h?.worker_slow ? "worker 这一轮慢，写完状态后放行" : !h?.worker_up ? "worker 没在跑，拉起后放行" : ""].filter(Boolean).join("，");
     return {id: y.host, name: h ? hostShort(h) : y.label || y.host, no: !!no, note, info: [freeCards(h), h ? leaseText(h) : ""].filter(Boolean).join(" · ")};
   });
 }
@@ -262,7 +262,7 @@ function projComputeSec(p) {
       const ck = sel.has(h.id);
       const tags = [h.standalone ? `<span class="badge b-mute">外部</span>` : "", h.member_auto ? `<span class="badge b-mute">个人</span>` : "",
         h.pool_id ? `<span class="badge b-mute">开放池</span>` : "", regHosts.has(h.id) ? `<span class="chip">已登记</span>` : ""].filter(Boolean).join(" ");
-      const info = [freeCards(h), leaseText(h), !h.worker_up ? "worker 不在" : ""].filter(Boolean).join(" · ");
+      const info = [freeCards(h), leaseText(h), !h.worker_up ? wkDownWord(h) : ""].filter(Boolean).join(" · ");
       return `<label class="cs-item${write ? "" : " ro"}"><input type="checkbox" data-csel="${esc(h.id)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
         + `<b>${esc(hostShort(h))}</b>${tags ? " " + tags : ""}<span class="sp"></span>${info ? `<span class="sm mut nw">${esc(info)}</span>` : ""}</label>`;
     }).join("");

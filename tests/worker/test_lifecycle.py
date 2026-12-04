@@ -1212,3 +1212,24 @@ class QueueKillTest(UnitBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TickSlowLogTest(UnitBase):
+    """#599：一轮 tick 超过 TICK_SLOW_S 时在 worker.log 记一行各阶段耗时（慢在哪一段），不慢不记。"""
+
+    def test_slow_tick_logs_phases(self):
+        log = Path(self.w.p.log)
+        self.w.tick(self.w.registry(), True)
+        self.assertNotIn("这一轮用了", log.read_text() if log.exists() else "")
+        real = self.w.forecast
+
+        def slow_forecast(*a, **kw):
+            time.sleep(0.6)
+            return real(*a, **kw)
+
+        with mock.patch.object(self.m.common, "TICK_SLOW_S", 0.5), mock.patch.object(self.w, "forecast", side_effect=slow_forecast):
+            self.w.tick(self.w.registry(), False)
+        line = [ln for ln in log.read_text().splitlines() if "这一轮用了" in ln]
+        self.assertEqual(len(line), 1, log.read_text())
+        self.assertIn("推演 1 秒", line[0])            # 0.6 秒按整秒写；不到 0.5 秒的阶段不列
+        self.assertNotIn("写状态", line[0])

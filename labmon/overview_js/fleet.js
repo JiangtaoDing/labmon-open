@@ -1141,7 +1141,7 @@ function workerSec(x) {
   const h = (x.mine || x.manage?.on) && D.hosts.find(e => e.id === x.id);
   if (!h) return "";
   const run = hostRun(x), wait = h.status?.waiting || [], al = forUser(alertsOf(h)), rc = renewChip(h), hp = `#/host/${encodeURIComponent(x.id)}`;
-  const kv = [["状态", x.error || !h.worker_up ? `<span style="color:var(--warn)">${esc(x.error || "worker 不在")}</span>` : `在写状态 <span class="mut">${dur(h.age || 0)} 前</span>`],
+  const kv = [["状态", x.error || !h.worker_up ? `<span style="color:var(--warn)">${esc(x.error || wkDownWord(h))}</span>` : `在写状态 <span class="mut">${dur(h.age || 0)} 前</span>`],
     ["在跑", run.length ? run.map(j => isOtherJob(j) ? "他人占用" : projName(j.project) + esc(j.name)).join("、") : `<span class="mut">没有任务</span>`],
     ["排队", wait.length ? `${wait.length} 个` : `<span class="mut">没有</span>`], ...rc ? [["续租", rc]] : [],
     ...al.length ? [["告警", `<a href="${hp}" style="color:var(--bad)" ${tip(al.join("\n"))}>${al.length} 条</a>`]] : []];

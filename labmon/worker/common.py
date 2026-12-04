@@ -30,6 +30,28 @@ HOME = os.path.expanduser(os.environ.get("LABMON_HOME") or BASE_DIR)
 TICK = float(os.environ.get("LABMON_TICK", "10"))
 
 
+TICK_SLOW_S = 60         # 一轮 tick 超过这么久就在 worker.log 记一行各阶段耗时（STALE_S 的三分之一：再慢看板就要等不到状态，#599）
+
+
+class Laps:
+    """一轮里各阶段的耗时（单调时钟）：lap("推演") 记下从上一个打点到现在；text() 按耗时从多到少写成一句，给 worker.log 定位慢在哪一段（#599）。"""
+
+    def __init__(self):
+        self.t0 = self.t = time.monotonic()
+        self.parts = []
+
+    def __call__(self, name):
+        now = time.monotonic()
+        self.parts.append((name, now - self.t))
+        self.t = now
+
+    def total(self):
+        return self.t - self.t0
+
+    def text(self):
+        return "、".join("%s %.0f 秒" % (n, s) for n, s in sorted(self.parts, key=lambda x: -x[1]) if s >= 0.5) or "各阶段都不到 1 秒"
+
+
 KA_CHECK_S = 3 * TICK    # 空闲时多久看一次要不要拉起保活
 
 

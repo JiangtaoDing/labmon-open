@@ -354,7 +354,7 @@ module.exports = function register(ctx) {
   /* ---------- 工作台：字段大量缺省 ---------- */
   let S;
   t("sparse", "缺省快照装得起来", () => { S = ovCtx(OVS, RR); has(el(S, "view").innerHTML, "运行 / 等待"); });
-  for (const r of ["#/", "#/host/srv-c", "#/host/srv-old", "#/host/srv-lan", "#/host/srv-bad", "#/log"])
+  for (const r of ["#/", "#/host/srv-c", "#/host/srv-old", "#/host/srv-lan", "#/host/srv-bad", "#/host/srv-slow", "#/log"])
     t("sparse", `路由 ${r} 渲染不报错、不漏 NaN/undefined`, () => clean(page(S, r), r));
   t("sparse", "总览：不在内网、组内与共享盘读不了的错误都写出来；没有调度卡", () => {
     const h = page(S, "#/"); has(h, "组内服务器数据读不了：boom"); has(h, "共享盘数据读不了：boom"); has(h, "没有排队的任务"); ok(!h.includes("按份额轮流"));

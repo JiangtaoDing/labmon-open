@@ -619,7 +619,13 @@ def overview_sparse() -> dict:
                 {"id": "srv-lan", "label": "srv-lan", "error": "本机不在内网", "status_error": None, "status": None, "log": [], "done": [], "lan_off": True,
                  "auto": False, "platform": None, "health": {"state": "lan", "fails": 0, "since": None, "why": None}},
                 {"id": "srv-bad", "label": "srv-bad", "error": None, "status_error": "status.json 解析不了", "status": None, "log": [], "done": [], "lan_off": False,
-                 "auto": True, "platform": None, "health": {"state": "ok", "fails": 0, "since": None, "why": None}}],
+                 "auto": True, "platform": None, "health": {"state": "ok", "fails": 0, "since": None, "why": None}},
+                # worker 进程在、这一轮推演慢了 5 分钟还没写状态（#599）：黄色「worker 慢」，不说“容器可能已重启”“看板会自动拉起”
+                {"id": "srv-slow", "label": "srv-slow", "error": None, "status_error": None, "lan_off": False, "auto": True, "platform": None,
+                 "status": {"t": NOW - 300, "pid": 4321, "host": "srv-slow", "info": {"gpus": [], "mem": {"limit": 61.0, "used": 2.2, "anon": 0.8, "src": "cgroup"}, "started": NOW - 7200},
+                            "running": [], "external": [], "waiting": [], "gpu_procs": []},
+                 "log": ["2026-11-01 00:00:00 worker 启动"], "done": [], "clock": int(NOW), "stopped": None, "age": 300.0, "worker_up": False,
+                 "worker_alive": True, "worker_slow": True, "health": {"state": "ok", "fails": 0, "since": None, "why": None}}],
             "projects": [{"id": "proj-a", "title": None, "alerts": 0, "alert_msgs": [], "generated": None, "no_work_since": NOW - 86400,
                           "lanes": [], "markers": None}]}
 

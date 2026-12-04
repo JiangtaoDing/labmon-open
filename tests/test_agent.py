@@ -2147,6 +2147,57 @@ class AgentAutoRelaunchTest(unittest.TestCase):
             self.assertEqual(O.relaunch(snap_stop), [])
             self.assertEqual(len(dispatched), 1)
 
+    def test_slow_worker_alive_not_relaunched(self):
+        # #599：Agent 主机 worker 活着、这一轮慢——Agent 状态过期时核实进程在（worker_alive），经 sync → overview.collect → relaunch 不派 worker_start；
+        # 核实不在照旧派；旧版 Agent 不带字段（None）行为同改前
+        self.hosts.write_text('[[hosts]]\nid = "ag-slow"\nlabel = "慢机"\ntransport = "agent"\n', encoding="utf-8")
+        now = time.time()
+        stale_st = {"t": int(now - CF.STALE_S - 120), "running": [], "external": [], "waiting": []}
+        dispatched: list[str] = []
+
+        def fake_dispatch(hid, op, payload=None, **kw):
+            dispatched.append(op)
+            return {"ok": True, "rc": 0, "out": "worker：运行中 (pid 12345)\n"}
+
+        def snap_for(alive):
+            body = {"clock": int(now), "status": stale_st, "stopped": None}
+            if alive is not None:
+                body["worker_alive"] = alive
+            AG.sync("ag-slow", body, t=now)
+            return next(h for h in O.collect([])["hosts"] if h["id"] == "ag-slow")
+
+        e = snap_for(True)
+        self.assertEqual((e["worker_up"], e["worker_alive"], e["worker_slow"]), (False, True, True))
+        self.assertEqual(CF.relaunch_state(e)["code"], "slow")
+        with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch), mock.patch.object(AG, "_bundle_sha", return_value="sha-test"):
+            msgs = O.relaunch({"hosts": [e]})
+            self.assertEqual(dispatched, [])
+            self.assertIn("worker 在但这一轮慢", msgs[0])
+            for alive in (False, None):
+                O.clear_relaunch("ag-slow")
+                e = snap_for(alive)
+                self.assertEqual((e["worker_alive"], e["worker_slow"]), (alive, False))
+                O.relaunch({"hosts": [e]})
+            self.assertEqual(dispatched, ["worker_start", "worker_start"])
+
+    def test_agent_client_checks_alive_only_when_stale(self):
+        # #599：Agent 客户端只在状态过了看板下发的 worker_stale 时才起 labmon_worker.py ls 核实，至多 ALIVE_CHECK_S 一次；状态新鲜、没收到探针规格不查
+        ag = LA.LabmonAgent(["https://127.0.0.1:8765"], "ag-x", "lma_test", worker_home=str(self.tmp / "wh"))
+        calls = []
+        with mock.patch.object(ag, "_worker_running", side_effect=lambda: calls.append(1) or True):
+            now = time.time()
+            self.assertIsNone(ag._stale_alive({"t": now - 999}))                       # 还没收到探针规格
+            ag._probe_spec = {"worker_stale": CF.STALE_S}
+            self.assertIsNone(ag._stale_alive({"t": now - 10}))                        # 新鲜
+            self.assertIsNone(ag._stale_alive(None))
+            self.assertTrue(ag._stale_alive({"t": now - 999}))
+            self.assertTrue(ag._stale_alive({"t": now - 999}))                         # 60 秒内沿用上次结果
+            self.assertEqual(len(calls), 1)
+            ag._alive_chk = (now - LA.ALIVE_CHECK_S - 1, True)
+            ag._stale_alive({"t": now - 999})
+            self.assertEqual(len(calls), 2)
+        self.assertFalse(ag._worker_running())                                         # 没装 worker：不在
+
     def test_agent_op_worker_stop_writes_stopped_even_when_uninstalled(self):
         wh = self.tmp / "wh"
         wh.mkdir(parents=True, exist_ok=True)

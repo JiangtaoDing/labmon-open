@@ -89,7 +89,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     lz = LS.remote_sh(h, h["lease"]) if h.get("lease") else "lease=; lok=0; "
     ix_cmd = "" if is_standalone(h) else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen()} ] && cat {ix}; "
     remote = (f"{lz}put=; {put}cat {d}/status.json 2>/dev/null; echo; echo {SEP}; tail -n 40 {d}/worker.log 2>/dev/null; "
-              f"echo {SEP}; tail -n {n} {d}/usage.jsonl 2>/dev/null; echo {SEP}; date +%s; "
+              f"echo {SEP}; tail -n {n} {d}/usage.jsonl 2>/dev/null; echo {SEP}; date +%s; {_alive_sh(d)}"
               f"echo {SEP}; tail -n 100 {d}/events.jsonl 2>/dev/null; echo {SEP}; cat {d}/stopped 2>/dev/null; echo; "
               f"echo {SEP}; {ix_cmd}echo; echo {SEP}; {_reg_cmd(h)}echo {SEP}; echo \"$lease\"; echo {SEP}; echo \"$put\"")
     if h.get("ssh"):
@@ -111,6 +111,23 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
         if n in new:
             _SENT[(h["id"], n)] = _sig(new[n])
     return out, None
+
+
+def _alive_sh(d: str) -> str:
+    """fetch 时钟段里第二行 pid=<PID 或空>：这台的 worker 进程在不在（#599），与 worker.common.alive 同一口径——
+    hosts/<id>/worker.pid 里的 PID 的命令行含 labmon_worker（没有 /proc 的 macOS 退回 ps；僵尸进程命令行为空，算不在）。
+    只读一个几字节的文件和 /proc，跟在同一条 ssh 命令里，不另连。"""
+    return (f"_wp=$(cat {d}/worker.pid 2>/dev/null); case \"$_wp\" in ''|*[!0-9]*) _wp=;; *) "
+            f"if [ -d /proc/self ]; then tr '\\000' ' ' < /proc/$_wp/cmdline 2>/dev/null | grep -q labmon_worker || _wp=; "
+            f"else ps -p \"$_wp\" -o args= 2>/dev/null | grep -q labmon_worker || _wp=; fi;; esac; echo \"pid=$_wp\"; ")
+
+
+def _clock_alive(seg: str) -> tuple[int | None, bool | None]:
+    """fetch 时钟段 → (主机时钟, worker 进程在不在)：第一行 date +%s，第二行 _alive_sh 的 pid=；没有那一行为 None（不知道）。"""
+    lines = [ln.strip() for ln in (seg or "").splitlines() if ln.strip()]
+    clock = int(lines[0]) if lines and lines[0].isdigit() else None
+    pl = next((ln for ln in lines if ln.startswith("pid=")), None)
+    return clock, (None if pl is None else pl[4:].isdigit())
 
 
 def lease_part(raw: str | None) -> dict | None:
@@ -711,7 +728,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     pk, standalone = host_platform(h), is_standalone(h)
     is_ma = bool(h.get("member_auto"))
     e = {"id": h["id"], "label": h.get("label", h["id"]), "transport": host_transport(h), "error": err, "status_error": None, "status": None, "log": [], "done": [],
-         "lan_off": lan_off, "auto": h.get("worker") == "auto", "member_auto": is_ma,
+         "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto", "member_auto": is_ma,
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
          "host_kind": host_kind(h), "shared_count": len(host_shared_users(h)),
@@ -733,6 +750,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         e["done"] = [r for r in (raw.get("usage") or []) if isinstance(r, dict)]
         clk = raw.get("clock")
         e["clock"] = int(clk) if isinstance(clk, int) and not isinstance(clk, bool) else None
+        e["worker_alive"] = raw["worker_alive"] if isinstance(raw.get("worker_alive"), bool) else None   # Agent 只在状态过期时核对（#599），旧版 Agent 不带
         if e["clock"]:
             _CLOCK[h["id"]] = e["clock"] - round(t)
         e["stopped"] = (raw.get("stopped") or "").strip() or None
@@ -748,8 +766,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         e["status_error"] = "status.json 解析不了"
     e["log"] = [l for l in (parts[1] if len(parts) > 1 else "").splitlines() if l.strip()]
     e["done"] = parse_rows(parts[2] if len(parts) > 2 else "")
-    clock = (parts[3] if len(parts) > 3 else "").strip()
-    e["clock"] = int(clock) if clock.isdigit() else None
+    e["clock"], e["worker_alive"] = _clock_alive(parts[3] if len(parts) > 3 else "")
     if e["clock"]:
         _CLOCK[h["id"]] = e["clock"] - round(t)
     e["stopped"] = (parts[5] if len(parts) > 5 else "").strip() or None   # 停用标记：是否阻断自动拉起统一由 stopped_blocks_relaunch 判定
@@ -762,10 +779,19 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     return e
 
 
+def worker_slow(e: dict) -> bool:
+    """worker 慢的唯一判定（#599）：状态不新鲜（或还没有状态），但这一轮采集核实 worker 进程还在（worker_alive，fetch 的 _alive_sh 或 Agent 的 ls）。
+    连不上、状态读不出、本机不在内网（沿用旧数据，没核实进程）都不算。worker_up 仍只表示状态新鲜（调度判断照旧不信旧状态）；
+    慢的不自动拉起（config.relaunch_state 的 slow），页面写「worker 慢」不写「worker 不在」。"""
+    return (e.get("worker_alive") is True and not e.get("worker_up") and not e.get("error")
+            and not e.get("status_error") and not e.get("lan_off"))
+
+
 def _annotate(e: dict, h: dict, projects: list[dict], prog: dict, colors: dict, t: float) -> None:
     """按 worker 状态补页面要的：状态新旧（按主机自己的时钟）、任务链到项目页与配色、运行中任务的进度、资源曲线、本地盘开机以来的新写入（lw）。"""
     st = e["status"]
     if not st:
+        e["worker_slow"] = worker_slow(e)
         return
     sg = st.get("storage") or {}
     e["lw"] = None if e.get("standalone") else F.local_writes((st.get("info") or {}).get("rootfs"), sg.get("wrote"), sg.get("own"))   # 借来的主机上 scan 只数借来以后的（归还确认列它）
@@ -773,6 +799,7 @@ def _annotate(e: dict, h: dict, projects: list[dict], prog: dict, colors: dict, 
     now = e.get("clock") or t
     e["age"] = now - st.get("t", 0)
     e["worker_up"] = e["age"] < STALE_S
+    e["worker_slow"] = worker_slow(e)
     ids = {p["id"] for p in projects}
     for j in st["running"] + st["external"] + st["waiting"] + e["done"]:
         if j.get("project"):                  # worker 写的项目 id（就是看板的）：看板上有这个项目就链到项目页
@@ -1384,6 +1411,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
     return out
 
 
+TICK_SLOW_MARK = "这一轮用了"                          # worker 单轮慢时写进 worker.log 的那一行的开头（worker.core.Worker.tick，#599）
 HEALTH_KEYS = ("fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects")
 RELAUNCH_GAP = 600
 
@@ -1408,6 +1436,8 @@ def relaunch(snap: dict, start=None) -> list[str]:
     - 手动 labmon worker stop 写下的 manual:* 标记不自动拉起，status.json 读不出的也不拉（worker 多半还在）；
     - 对自动接入的组员服务器（member_auto，#224/#236）：auto:* 生命周期停机与旧版历史纯时间戳 stopped 均自动放行，
       且默认走 deploy="if_missing"：共享盘已有 worker 代码时绝不覆盖代码或 --replace 运行中 worker。
+    - worker 进程在、只是这一轮慢（relaunch_state 的 slow，#599）：不拉起（--replace 也要等它这一轮跑完），每次慢只记一条 worker_slow 事件，
+      去重记在 relaunch.json 这台记录的 slow（那次慢的状态时刻），不动拉起冷却。
     拉起记在本机 events.jsonl（输出放 detail），最近一次结果 {t, rc, err} 写入 relaunch.json 供 manage.why 展示；
     返回的消息带上输出，调用方记进服务日志。start(主机) 返回 (退出码, 输出)。"""
     sd = state_dir()
@@ -1417,7 +1447,18 @@ def relaunch(snap: dict, start=None) -> list[str]:
         last = {}
     out = []
     for h in snap["hosts"]:
-        if not relaunch_state(h)["can_relaunch"]:
+        rs = relaunch_state(h)
+        if rs["code"] == "slow":                     # 进程在、这一轮慢（#599）：不替换；同一次慢（按状态时刻认）只记一条
+            rec = last.get(h["id"]) if isinstance(last.get(h["id"]), dict) else {}
+            key = (h.get("status") or {}).get("t") or 0
+            if rec.get("slow") != key:
+                last[h["id"]] = {**rec, "slow": key}
+                msg = f"{h['label']}：{rs['why']}"
+                tl = next((ln for ln in reversed(h.get("log") or []) if TICK_SLOW_MARK in ln), None)   # 只带 worker 自己写的各阶段耗时那一行：别的日志行可能有别人的清单路径、任务名（同机普通用户看得到这条记录）
+                log_events([{"kind": "worker_slow", "host": h["id"], "msg": msg, **({"detail": tl} if tl else {})}])
+                out.append(msg)
+            continue
+        if not rs["can_relaunch"]:
             continue
         rec = last.get(h["id"])
         # 兼容 2026-11-27 #236 前旧版 relaunch.json 的纯浮点时间戳，下次拉起或清冷却即覆盖为 dict，2026-12-28 后可删

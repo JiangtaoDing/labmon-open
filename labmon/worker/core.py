@@ -1780,8 +1780,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def tick(self, queues, first):
         """一轮：收尾跑完的、读指令与设置 → 收集各队列队首与单元申请 → 采样、补全请求 → 保活与 GPU 现状 → 按 admit 放行 → 推演 → 记等待 → 扫本地与共享盘 → 写状态。"""
+        lap = _C.Laps()                           # 各阶段耗时：整轮超过 TICK_SLOW_S 记一行（#599）
         limits, pol = self.settle(queues)
+        lap("收尾")
         waiting, reqs = self.requests(queues, first)
+        lap("读请求")
         try:
             self.sample(queues)                   # 先读主机现状：准入要用当前的内存与各任务实测
             self.apply_cpu_quota(self.info, pol)  # 将外部主机配置的 cpu_quota 接入准入、推演与 fit 容量
@@ -1791,6 +1794,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if self.noted.get("_sample") != str(e):
                 self.wlog("用量统计出错：%r" % e)
                 self.noted["_sample"] = str(e)
+        lap("采样")
         self.queue_durs(queues)                   # 截止前的准入（req_dur）也要用各清单的估时
         now = _C.time.time()
         self.vram_release(now)                    # 用卡的进程已退出、同类不回卡的在跑任务让出显存（#582）：这一轮的快照、推演与状态都按它
@@ -1799,6 +1803,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         reqs = self.gang_doomed(reqs, now)        # 同一次开跑的同伴在这边跟上之前就失败了：没开跑的也记失败
         for r in reqs:
             self.prep(r, now, limits)
+        lap("依赖与预处理")
         gpus, apps = self.gpu_state(reqs, now)
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
         use = self.share(now, pol)
@@ -1821,7 +1826,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 pos["until"] = u and round(u)
         self.gang_recheck(limits, gpus, apps, now)   # 成组：放掉这一轮没重新留的；这一轮回填的可能用了留着的资源，留着的成员按放行后的快照再看一遍
         self.gang_commit(reqs, waiting, now)      # 成组：本机成员都留好、别的主机的都此刻就能，一起放行
+        lap("准入")
         self.forecast(queues, reqs, limits, now, pol)
+        lap("推演")
         for w in waiting:                         # 同轮推演更新了 self.ends：用同一份最新口径刷新依赖等待原因，保证 why 与 start 一致（#166）
             if w.get("dep") and w["dep"][0] == "wait":
                 d = self.dep_block(w, now)
@@ -1829,8 +1836,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     w["dep"], w["why"] = d, d[1]
         self.gang_publish(waiting, now)           # 推演之后：本机成员此刻怎样（eta 取这一轮推演的）写进 gang.json
         self.note_waits(waiting, reqs, now)
+        lap("记等待")
         self.scan_local(queues, now)
+        lap("扫本地盘")
         self.write_status(queues, waiting, limits, pol, use, now)
+        lap("写状态")
+        if lap.total() >= _C.TICK_SLOW_S:         # 看板那边会显示「worker 慢」：这里记下慢在哪一段
+            self.wlog("这一轮用了 %.0f 秒（超过 %d 秒）：%s" % (lap.total(), _C.TICK_SLOW_S, lap.text()))
 
     def settle(self, queues):
         """一轮开头：原地转成共享的清单上在跑的行先换成共享的这份（shared_bind）、记下并行清单此刻跑着几行（par_note，收尾之前）、推进进行中的人工终止宽限、

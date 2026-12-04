@@ -50,6 +50,7 @@ DEFAULT_DATA_ROOT = "~/.local/share/labmon/work"
 DEFAULT_INTERVAL = 15
 POLL_TIMEOUT_S = 25
 START_CHECK_S = 3
+ALIVE_CHECK_S = 60      # 状态过期时至多隔多久核实一次 worker 进程在不在（#599）
 JOB_LOG_MAX_BYTES = 64 * 1024
 SYNC_GZIP_THRESHOLD = 64 * 1024    # 请求体超过 64 KiB 时自动启用 gzip 压缩传输
 SYNC_MIN_BATCH_BYTES = 16 * 1024   # 增量 JSONL 最小批次字节预算（16 KiB）
@@ -883,6 +884,7 @@ class LabmonAgent:
         self._batch_bytes: int = 512 * 1024  # 单类 JSONL 批次默认字节预算（512 KiB），遇 413 自动减半缩批
         self._skip_probe_once: bool = False   # 连续 413 且缩批见底后，下一轮跳过 probe 仅发核心心跳
         self._minimal_sync_once: bool = False  # 跳过 probe 后连 status 也超限时，下一轮发精简心跳保在线
+        self._alive_chk: Optional[Tuple[float, bool]] = None   # 状态过期时最近一次核实 worker 进程在不在（时刻, 结果），至多 ALIVE_CHECK_S 一次（#599）
 
     def _host_dir(self, wh: Optional[str] = None) -> str:
         return os.path.join(wh or self.worker_home, "hosts", self.host_id)
@@ -1358,6 +1360,7 @@ class LabmonAgent:
             "status": status,
             "status_error": status_error,
             "stopped": stopped,
+            "worker_alive": self._stale_alive(status),
             "log_lines": log_lines,
             "events": events,
             "usage": usage,
@@ -1492,6 +1495,35 @@ class LabmonAgent:
         py = self._effective_python(p.get("python"))
         env = self._build_worker_env(p.get("env") if isinstance(p.get("env"), dict) else None, worker_home=wh)
         return wh, py, env
+
+    def _worker_running(self) -> bool:
+        """worker 进程在不在：复用 labmon_worker.py ls 的「worker：运行中」（与 _op_worker_start 同一口径，跨平台由 worker 自己判 PID 与命令行）。"""
+        wh, py, env = self._worker_script({})
+        wpath = os.path.join(wh, "labmon_worker.py")
+        if not os.path.isfile(wpath):
+            return False
+        try:
+            r = subprocess.run([py, wpath, "ls", "--host", self.host_id], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               env=env, timeout=15, shell=False, **_no_window_kwargs())
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return (r.stdout or "").strip().startswith("worker：运行中")
+
+    def _stale_alive(self, status: Any) -> Optional[bool]:
+        """状态已过看板下发的 worker_stale（探针规格里的 STALE_S）时核实 worker 进程在不在，带进 sync 让看板分清“慢”与“不在”（#599）；
+        状态新鲜、没有状态文件或还没收到探针规格时不查（None）。至多 ALIVE_CHECK_S 秒查一次，免得 worker 真停着时每轮都起一个 Python。"""
+        with self._cfg_lock:
+            stale = (self._probe_spec or {}).get("worker_stale") if isinstance(self._probe_spec, dict) else None
+        t_st = status.get("t") if isinstance(status, dict) else None
+        if not isinstance(stale, (int, float)) or not isinstance(t_st, (int, float)):
+            return None
+        now = time.time()
+        if now - t_st < stale:
+            self._alive_chk = None
+            return None
+        if self._alive_chk is None or now - self._alive_chk[0] >= ALIVE_CHECK_S:
+            self._alive_chk = (now, self._worker_running())
+        return self._alive_chk[1]
 
     def _op_worker_start(self, p: dict) -> dict:
         wh, py, env = self._worker_script(p)

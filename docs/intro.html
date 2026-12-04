@@ -1453,6 +1453,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
       <ul>
         <li><b>原因</b>：按主机清单的 <code>lease_days</code>（从容器启动时间算）与 <code>platform</code>（掉线时探一下能否打开）给：租期到了、平台本身打不开、或平台能打开而这台连不上（作业多半被平台停掉）。掉线、恢复、换了新容器都记进事件。</li>
         <li><b>本机不在内网</b>（电脑带出去用）：最近 3 分钟 ssh 连上过、之后没有连不上就算在内网，不试连；有连不上时才先试平台网页端口、再并发试各主机。离线期间不连 ssh、不报掉线，页面沿用离开前的数据（日志多久没更新、一直没进度行这类按旧数据算不准的告警也不报；在内网、只是某台探针没读成时同样），要连网的操作直接提示“回到内网再操作”；服务器上的 worker 与实验不受影响。</li>
+        <li><b>worker 慢不算不在</b>（#599）：连得上、状态却超过 3 分钟没更新时，看板顺带看 worker 进程还在不在（同一条 ssh 读 <code>worker.pid</code> 的命令行）。进程在就是这一轮慢（如推演跑了几分钟）：显示黄色「worker 慢」，不自动拉起、不替换（替换也要等它这一轮跑完）；worker 那边整轮超过 60 秒会在 worker.log 记一行各阶段耗时。进程不在才是红色「worker 不在」，标了 <code>worker = "auto"</code> 的由看板拉起。</li>
         <li><b>连接</b>：所有 ssh 走 ControlMaster 复用（<code>ControlPersist=15m</code>），每个 sshd 只保持一条长连接；服务器对短时间大量新连接限流，会失联约 10 分钟。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#连通内网与租期">workbench.md「连通、内网与租期」</a></p>

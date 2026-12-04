@@ -230,7 +230,7 @@ function home() {
     const body = info
       ? `${hostGpuBlock(h, gs)}<div class="hc-res">${cpuSpan}${memSpan}${diskSpan}</div>`
       : `<div class="hc-off-msg sm">${h.error && opL ? `<span class="mut" ${tip(hostOpTip(h))}>${esc(opL)}，完成后自动恢复</span>` : h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : `<span class="mut">${h.lan_off ? "不在内网，暂停采集" : "等待首次采集"}</span>`}</div>`;
-    return `<div class="hc${!info || !h.worker_up ? " off" : ""}" tabindex="0" role="button" data-go="${esc(DH.host(h.id))}" aria-label="${esc(h.label)} 的详情">
+    return `<div class="hc${!info || (!h.worker_up && !h.worker_slow) ? " off" : ""}" tabindex="0" role="button" data-go="${esc(DH.host(h.id))}" aria-label="${esc(h.label)} 的详情">
       <div class="hc-hd"><div class="hc-t"><span class="cdot" style="background:${hostDot(h)}"></span><b class="hc-name">${esc(h.label)}</b>${h.ephemeral ? " " + ephemeralBadge(h) : standaloneBadge(h, {tr: true})}${autoTag}${poolTag}</div><div class="hc-st">${wrkOk ? "" : workerBadge(h)}</div><div class="hc-meta">${jobSum}${leaseBody ? `<span class="hc-lease nw" ${leaseTip}>${leaseBody}</span>` : ""}</div></div>
       ${body}</div>`;
   };
