@@ -228,6 +228,15 @@ class StandaloneHistAndCrossHostTest(unittest.TestCase):
                 names = [r["name"] for r in payload["rows"]]
                 self.assertIn("exp_light_s0", names)
                 self.assertEqual(sum(1 for n in names if n.startswith("exp_heavy_")), 20)
+                # #582：GPU 段字段经真实 _keep_usage → _hist_payload 转给独立主机（vram_tail_ok 按 v_back 判），没用过卡的不带
+                O._keep_usage(ST.state_dir(), "srv-a", [
+                    {"t0": now - 600, "t1": now - 300, "project": "proj-a", "name": "tail_s0", "min": 5.0, "rc": "0", "vram_peak": 4096.0,
+                     "gpus": ["GPU-0"], "gpu": "A100", "tag": "tail", "v_back": 1, "v_tail": 3.5},
+                    {"t0": now - 600, "t1": now - 200, "project": "proj-a", "name": "cpu_s0", "min": 5.0, "rc": "0", "ram_peak": 1.0,
+                     "gpus": [], "tag": "cpu", "v_back": None, "v_tail": None}], now, {"GPU-0": 0})
+                rows = {r["name"]: r for r in O._hist_payload(h_ext, [{"id": "proj-a"}], now)["rows"]}
+                self.assertEqual((rows["tail_s0"]["v_back"], rows["tail_s0"]["v_tail"]), (1, 3.5))
+                self.assertNotIn("v_back", rows["cpu_s0"])
 
 
 class DiskGateWorkDiskCleanTest(unittest.TestCase):

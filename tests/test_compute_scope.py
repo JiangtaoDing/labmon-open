@@ -22,13 +22,18 @@ from labmon import serve as S
 from labmon import users as U
 from labmon import workerctl as W
 from labmon.records import told
-from labmon.state import save_json, state_dir
+from labmon.state import save_json, state_dir, write_atomic
 from tests import fixtures as FX
 
 
+_PINNED_NS = 1_700_000_000 * 10**9
+
+
 def _write_hosts(hf: Path, text: str) -> None:
-    hf.parent.mkdir(parents=True, exist_ok=True)
-    hf.write_text(text)
+    """照看板改清单的写法整份原子替换（新 inode），再把修改时刻钉成同一个值：模拟同一时间戳粒度里连改、
+    且改前改后大小相同的最坏情况（#628），配置缓存只能靠 inode 认出变了；原地 write_text 在这里必然读到旧内容。"""
+    write_atomic(hf, text)
+    os.utime(hf, ns=(_PINNED_NS, _PINNED_NS))
 
 
 class ComputeScopeTest(unittest.TestCase):

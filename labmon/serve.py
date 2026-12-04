@@ -2091,7 +2091,8 @@ class Handler(BaseHTTPRequestHandler):
                 f = dict(host=host_q, who=who_q, q=q_str, see=U.visible(who))
                 cats = Counter() if has_cats else None
                 rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats)
-                raw = json.dumps({"rows": rows[:n], "more": len(rows) > n, "cats": cats}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ev_v = U.event_view(who)
+                raw = json.dumps({"rows": [ev_v(e) for e in rows[:n]], "more": len(rows) > n, "cats": cats}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)
                 if records_sig() == rec_sig:
                     _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
@@ -2190,6 +2191,7 @@ class Handler(BaseHTTPRequestHandler):
                     keep_occ = False
                     see = U.visible(who, acc)
                 out_occ = U.clean_occ(ev.get("occ"), own_projs, keep_others=keep_occ)
+                ev_v = U.event_view(who)
                 color_projs = set(own_projs)
                 if is_admin:
                     for rows in out_occ.values():
@@ -2198,7 +2200,7 @@ class Handler(BaseHTTPRequestHandler):
                                 if isinstance(r, dict) and r.get("p"):
                                     color_projs.add(str(r["p"]))
                 out_ev = {
-                    "events": {h: [e for e in es if see(e)] for h, es in ev["events"].items()},
+                    "events": {h: [ev_v(e) for e in es if see(e)] for h, es in ev["events"].items()},
                     "occ": out_occ,
                     "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
                 }
@@ -2513,6 +2515,10 @@ class Handler(BaseHTTPRequestHandler):
                     if mw is not None and not isinstance(mw, dict):
                         raise U.Denied(400, "member_weights 要是对象映射")
                     extra_kw["member_weights"] = mw
+                if "shared" in body:                   # 共享队列（#581）：池内各台逐行认领，切换由 pool.tick 对账
+                    if not isinstance(body.get("shared"), bool):
+                        raise U.Denied(400, "shared 要是布尔值")
+                    extra_kw["shared"] = body["shared"]
                 snap = snapshot()
                 old_pm = {}
                 if not create:
@@ -2730,11 +2736,12 @@ class Handler(BaseHTTPRequestHandler):
                     jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
                 res = QCTL.retry_jobs(
                     who, s("project").strip(), s("host").strip(), s("jobs").strip(),
-                    jnames, all_failed=bool(body.get("all_failed")),
+                    jnames, all_failed=bool(body.get("all_failed")), force=body.get("force") is True,
                     root=s("root").strip() or None, snap=snapshot(),
                 )
                 self.board.overview.wake.set()
-                log(f"队列 API（{who.name}）：retry {s('project')} {s('host')}:{s('jobs')} {len(res.get('retried') or [])} all_failed={bool(res.get('all_failed'))}")
+                log(f"队列 API（{who.name}）：retry {s('project')} {s('host')}:{s('jobs')} {len(res.get('retried') or [])} all_failed={bool(res.get('all_failed'))}"
+                    + (f" force={len(res.get('forced') or [])}" if res.get("forced") else ""))
                 return self._json(200, res)
             r = self._cli(act, body, who)
             if r is not None:

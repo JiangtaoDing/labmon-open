@@ -10,6 +10,19 @@ module.exports = function register(ctx) {
     const bare = page(O, "#/host/没有的主机"); has(bare, "没有这台主机");
     has(run(O, 'hostPage("bare")'), "没有这台主机");
   });
+  t("overview", "worker 进程在、这一轮慢（#599）：黄色「worker 慢」与黄点，不说容器重启、不说看板会拉起；进程不在的照旧红色「worker 不在」", () => {
+    const S = ovCtx(OVS, RR), hs = run(S, "D.hosts"), slow = hs.find(h => h.id === "srv-slow");
+    const al = run(S, `alertsOf(${JSON.stringify(slow)}).map(a => a.msg).join("\\n")`);
+    has(al, "srv-slow：worker 在，但这一轮已 5 分钟没写完状态（看板不替换它"); ok(!al.includes("容器可能已重启") && !al.includes("看板会自动拉起"), al);
+    const b = run(S, `workerBadge(${JSON.stringify(slow)})`); has(b, "b-warn"); has(b, "worker 慢（5 分钟未更新）"); has(b, "PID 4321");
+    ok(run(S, `hostDot(${JSON.stringify(slow)})`) === "var(--warn)", "慢的该是黄点");
+    const dead = {...slow, worker_alive: false, worker_slow: false};
+    has(run(S, `workerBadge(${JSON.stringify(dead)})`), "worker 不在（5 分钟未更新）");
+    has(run(S, `alertsOf(${JSON.stringify(dead)}).map(a => a.msg).join("\\n")`), "worker 不在，看板会自动拉起");
+    ok(run(S, `hostDot(${JSON.stringify(dead)})`) === "var(--bad)", "进程不在的该是红点");
+    const hp = page(S, "#/host/srv-slow"); clean(hp, "srv-slow"); has(hp, "worker 慢"); ok(!hp.includes("容器可能已重启"), "主机页不该说容器重启");
+    has(run(S, `wkDownWord(${JSON.stringify(slow)})`), "worker 慢"); has(run(S, `wkDownWord(${JSON.stringify(dead)})`), "worker 不在");
+  });
   t("overview", "在跑的占位任务写了 after=：预计结束与依据取项目看板（来自推演），详情不再写清单估时", () => {
     const j = {...OV.hosts[0].status.running[1], h: OV.hosts[0]};
     const e = run(O, `etaOf(${JSON.stringify(j)})`); ok(e.ts === NOW + H && e.src === "等 proj-a 的 alpha_train_s1、beta_eval_s7 跑完", JSON.stringify(e));
@@ -191,6 +204,9 @@ module.exports = function register(ctx) {
     const S = ovCtx(OVS, RR), old = page(S, "#/host/srv-old"); ok(!old.includes("记账 ") && !old.includes("可放 "), "旧 worker 没有 room 也画了记账、可放");
     const d = run(O, `jobDetail(${JSON.stringify({...OV.hosts[0].status.running[0], h: OV.hosts[0]})})`);
     has(d, "CPU 4.0 核（内存、显存 = max(估计值, 实测)"); has(d, "CPU 4 核（提示值）"); has(d, "cpus= 进 CPU 记账，io= 只记录");
+    // #582：用卡的进程退出、同类不回卡的显存让出：记账一行写“显存已让出（GPU 段几点结束）”，没让出的不写
+    const r0 = OV.hosts[0].status.running[0], dv = run(O, `jobDetail(${JSON.stringify({...r0, vrel: r0.t0 + 600, acct: {...r0.acct, vram: 0}, h: OV.hosts[0]})})`);
+    has(dv, "显存 0.0 GiB"); has(dv, "，显存已让出（GPU 段 "); has(dv, "显存按实测让出"); ok(!d.includes("显存已让出"), "没让出的也写了显存已让出");
     const w = run(O, "waitingTable(D.hosts[0].status.waiting.map(x => ({...x, h: D.hosts[0]})), false)");
     has(tips(w), "CPU 8 核（同名 近 3 次峰值 ×1.1）"); has(w, "CPU 不够：要 8 核");
     // #61：内存与显存的估计来源不同时分开写，相同时只写一次；没有 ram_src 的（#61 之前放行、被接管的）按同一来源

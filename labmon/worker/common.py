@@ -1,4 +1,5 @@
 """worker 基础常量、环境变量路径、文件与锁、JSONL 与通用辅助函数（Python 3.8 标准库）。"""
+import bisect
 import contextlib
 import glob
 import json
@@ -28,6 +29,28 @@ HOME = os.path.expanduser(os.environ.get("LABMON_HOME") or BASE_DIR)
 
 
 TICK = float(os.environ.get("LABMON_TICK", "10"))
+
+
+TICK_SLOW_S = 60         # 一轮 tick 超过这么久就在 worker.log 记一行各阶段耗时（STALE_S 的三分之一：再慢看板就要等不到状态，#599）
+
+
+class Laps:
+    """一轮里各阶段的耗时（单调时钟）：lap("推演") 记下从上一个打点到现在；text() 按耗时从多到少写成一句，给 worker.log 定位慢在哪一段（#599）。"""
+
+    def __init__(self):
+        self.t0 = self.t = time.monotonic()
+        self.parts = []
+
+    def __call__(self, name):
+        now = time.monotonic()
+        self.parts.append((name, now - self.t))
+        self.t = now
+
+    def total(self):
+        return self.t - self.t0
+
+    def text(self):
+        return "、".join("%s %.0f 秒" % (n, s) for n, s in sorted(self.parts, key=lambda x: -x[1]) if s >= 0.5) or "各阶段都不到 1 秒"
 
 
 KA_CHECK_S = 3 * TICK    # 空闲时多久看一次要不要拉起保活
@@ -111,6 +134,10 @@ MPS_MEM_RESERVE_GIB = 4.0  # Apple Silicon MPS 逻辑卡默认至少为 macOS �
 WAIT_CAP_S = 1800        # 缺省：请求卡在资源上等了这么久，排在它后面的就不能再越过它，只能回填（预计在它放行前跑完的才放）；sched.json 的 wait_cap_min 可改
 
 
+STARVE_S = 4 * 3600      # 防饿死：请求等了这么久（不少于 wait_cap），排到所有没等这么久的前面（公平份额更优先的也不例外）；还卡在资源上就成屏障，
+                         # 前后的都只许回填（admit，#586）。只防长期饿死，等得短时仍按公平份额排
+
+
 HALF_LIFE_S = 86400      # 缺省：项目之间比的 GPU 用量（卡·时）按这个半衰期衰减；sched.json 的 half_life_h 可改
 
 
@@ -184,7 +211,10 @@ TIGHT_FREE_MB = 1024     # 借来的主机：对方超出预留、某卡空闲�
 TIGHT_MEM = 0.95         # 借来的主机：对方超出预留、容器里收不回的内存（不算页缓存）到上限的这个比例时算快撞上限
 
 
-SQUEEZE_MAX = 2          # 借来的主机上同一任务被对方挤掉（OOM）后重新排队的次数上限，再被挤掉就记失败
+SHARED_CAP = "shq1"      # 认得算力池共享队列逐行认领协议（清单锁内认领、attempt 隔离、待核验，#581）的 worker 在状态 caps 里报它
+CAPS = (SHARED_CAP,)     # worker 状态的 caps：这版 worker 会的协议，看板与 pool-mode 切换前核对
+SHQ_FC_HYST_S = 600      # 共享清单的积压推演机（#581）：现任的“下一行最早何时能起”比最早的那台晚不过这么多就不换，免得每轮来回换（pure.backlog_host）
+SQUEEZE_MAX = 2          # 同一任务被挤掉（借来的主机上被对方挤掉、或同卡让出显存的任务回卡，#582）后重新排队的次数上限，再被挤掉就记失败
 
 
 GUEST_ADJ = 1000         # 借来的主机上我们任务的 oom_score_adj：撞容器内存上限时内核先杀我们的，不杀对方的
@@ -271,6 +301,11 @@ FORECAST_S = 7 * 86400   # 推演（simulate）往后排多远
 FORECAST_EVERY = 120     # 推演的输入没变时多久重算一次（在跑的超了预计，后面的跟着往后挪）
 
 
+DURK_MAX = 20000         # dur_k 的缓存最多留几条（各条按用到的历史组自己失效，不随历史整份清；多了整份清一次）
+FORECAST_BUDGET_S = 30   # 一轮推演（forecast）的时间预算（兜底，#598）：主推演做完一遍后已超过它，就不再做依赖收敛的后几遍、
+                         # 共享清单的“下一行最早何时能起”另推与能接别处的任务（offers 沿用上一次的），先把这一轮的状态写出去（看板 3 分钟不见新状态就当 worker 不在）
+
+
 MOVE_MAX = 20            # 能接别处的任务（offers）：每个项目一次至多挑几行（从排得最晚的清单队尾往前取；挪来的几行比原处剩下的晚跑完就不再往下挑，
 
 
@@ -344,6 +379,11 @@ CPU_ALERT_CODES = ("cpu_est", "cpu_other", "nofit_cpu")   # 其中要告警的�
 CPU_WARM_S = 180         # 运行中任务开跑（接管后从开始量起）满这么久，CPU 记账从估计改按近这么久的 1 分钟峰值（回收开头加载阶段之后没用上的核，#65、#292）
 
 
+VRAM_REL_S = 180         # 运行中任务用卡的进程都退出、连续这么久没有显存（GPU 段结束、进了纯 CPU 尾段）后，显存记账按实测让出（Worker.vram_release，#582）
+VRAM_REL_N = 2           # 让出要同类历史证明 GPU 段结束后不回卡：同类第一档带 v_back 的用量行至少这么多条，且都没回过卡（vram_tail_ok）
+VRAM_REL_HIST = 5        # 只看同类最近这么多条带 v_back 的用量行
+
+
 CPU_FIT_WARM_S = 600     # cpu_fit 核数给多/给少告警与 gpu_slack 的防误报观察窗（秒，与 UTIL_WIN_S 对齐，#46、#292）
 
 
@@ -372,11 +412,17 @@ def now_str(t=None):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
 
 
-def read(p, default=None):
+def read(p, default=None, strict=False):
+    """文本文件的内容（去掉首尾空白）。读不了返回 default；strict 时只有文件不存在才返回 default，别的读错（共享盘一时出错）抛 OSError：
+    锁内事务与结果提交（共享清单的认领、收尾、代收与接管，#581）不能把“读不了”当成“没有”。"""
     try:
         with open(p, encoding="utf-8", errors="replace") as f:
             return f.read().strip()
+    except FileNotFoundError:
+        return default
     except OSError:
+        if strict:
+            raise
         return default
 
 
@@ -702,9 +748,9 @@ def fsig(path):
     return _P.file_sig(path, strict=True)
 
 
-def load_jsonl(path):
-    """JSONL 的全部行（用量记录、事件、主机压力历史共用；写坏的行跳过，解析唯一实现在 pure.parse_jsonl）。"""
-    return _P.parse_jsonl(read(path, ""))
+def load_jsonl(path, strict=False):
+    """JSONL 的全部行（用量记录、事件、主机压力历史共用；写坏的行跳过，解析唯一实现在 pure.parse_jsonl）。strict 同 read：文件读不了（不是不存在）抛 OSError。"""
+    return _P.parse_jsonl(read(path, "", strict))
 
 
 def append_jsonl(path, row, keep_s=None):
@@ -723,57 +769,141 @@ def append_jsonl(path, row, keep_s=None):
             write(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in load_jsonl(path) if (r.get("t") or 0) >= now - keep_s))
 
 
+HIST_LOG_MAX = 256   # HistRows.log 最多留几批追加（索引与 worker 落后更多批时整份重建）
+
+
+class HistRows(list):
+    """worker 读的用量历史（load_hist 的结果）：按结束时刻排好的行，原地增量维护（#612）。
+    v 每有变化加一；base 每次整份重建加一（换了一批行，按增量跟的都要重建）；log 是 base 之后各批追加 [(v, [行])]，
+    索引（sched.hist_index）、份额、依赖完成表按它只处理新行（since）。ts 是与行一一对应的结束时刻，插入时二分用（Python 3.8 的 bisect 没有 key）。"""
+
+    def __init__(self, rows=()):
+        super().__init__(rows)
+        self.ts = [h.get("t1") or 0 for h in self]
+        self.v, self.base, self.log = 0, 0, []
+
+    def reset(self, rows):
+        self[:] = rows
+        self.ts = [h.get("t1") or 0 for h in self]
+        self.v += 1
+        self.base += 1
+        self.log = []
+
+    def add(self, rows):
+        """新行按结束时刻归并进来（同一时刻的排在已有的后面；大多是追加在末尾）。"""
+        for h in rows:
+            t = h.get("t1") or 0
+            i = bisect.bisect_right(self.ts, t)
+            self.ts.insert(i, t)
+            self.insert(i, h)
+        self.v += 1
+        self.log.append((self.v, list(rows)))
+        del self.log[:-HIST_LOG_MAX]
+
+    def since(self, v, base):
+        """(v, base) 之后追加的行；整份重建过或落后太多批（log 里已没有）返回 None：调用方整份重算。"""
+        if len(self) != len(self.ts):             # 有人绕过 add 直接改了列表（测试里 append）：重排一遍、整份重建
+            self.reset(sorted(self, key=lambda h: h.get("t1") or 0))
+            return None
+        if base != self.base:
+            return None
+        if v == self.v:
+            return []
+        if not self.log or self.log[0][0] > v + 1:
+            return None
+        return [h for u, rows in self.log if u > v for h in rows]
+
+
+def _hist_tail(path, off, n=64):
+    """文件里 off 之前的最后 n 个字节：增量读之前核对已读部分没被原地改写过（同一 inode、长度没变短的重写）。"""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, off - n))
+            return fh.read(min(n, off))
+    except OSError:
+        return None
+
+
 def load_hist(cache, host=None, standalone=False):
     """各主机的 usage.jsonl（共享盘上同一个 HOME）：资源与时长都看所有主机的同类记录，借来的主机一上来就有历史。
     独立主机（standalone=True）只读本机 usage.jsonl，并一并读入看板经 put 转送的 hist_shared.json（标 shared_hist=True，同 (host, t0, name) 本机优先去重）。
     shared_hist 仅用于 estimate/duration，share()/dep_state()/disk_ends() 显式跳过它。
-    cache 为 {文件: (fsig, 记录)}，文件没变不重读；有变化返回按结束时刻排好的全部记录（记上主机），没变返回 None。
+    cache 记各文件的读到哪（inode、偏移，#612）与合起来的 HistRows：usage.jsonl 只追加，按（inode, 偏移）只读新增的行（pure.scan_jsonl，同 tail -F），
+    归并进 HistRows；换了 inode 或变短（整理重写过）、hist_shared.json 变了、新行与转送的跨机历史重了才整份重读、重排。
+    有变化返回那个 HistRows（同一个对象，原地改；v、base、log 说明改了什么），没变返回 None。
     几秒内就结束、没量到用量的（ram_peak 为空）也留着：依赖要看到这次的结果（别的主机上起不来就失败的），资源估计（estimate）自己跳过它们。"""
-    changed = False
+    full, added = False, []
     usage_files = [os.path.join(HOME, "hosts", host, "usage.jsonl")] if (standalone and host) else glob.glob(os.path.join(HOME, "hosts", "*", "usage.jsonl"))
     shared_files = [os.path.join(HOME, "hosts", host, "hist_shared.json")] if host else glob.glob(os.path.join(HOME, "hosts", "*", "hist_shared.json"))
+    files = cache.setdefault("files", {})        # usage.jsonl → [inode, 偏移, 签名, 行, 偏移前的末尾字节]；hist_shared.json → [签名, 行]
     live = set()
     for f in usage_files:
+        c = files.get(f)
         try:
-            m = fsig(f)
+            st = os.stat(f)
         except OSError:
             continue
         live.add(f)
-        if cache.get(f, (None,))[0] != m:
-            hname = os.path.basename(os.path.dirname(f))
-            cache[f] = (m, [dict(h, host=h.get("host") or hname) for h in load_jsonl(f)])
-            changed = True
+        if c is not None and c[2] == (st.st_ino, st.st_mtime_ns, st.st_size):
+            continue
+        hname = os.path.basename(os.path.dirname(f))
+        if c is not None and c[0] == st.st_ino and st.st_size >= c[1] and _hist_tail(f, c[1]) == c[4]:
+            sig, off, rows, stable = _P.scan_jsonl(f, c[1], expect_ino=c[0])
+            if rows is not None:
+                new = [dict(h, host=h.get("host") or hname) for _, h in rows]
+                c[1], c[2], c[4] = off, sig if stable else None, _hist_tail(f, off) if off != c[1] else c[4]
+                c[3].extend(new)
+                added.extend(new)
+                continue
+        sig, off, rows, stable = _P.scan_jsonl(f)   # 头一次、换了 inode、变短或已读部分被改过（原地重写）：整份重读
+        if rows is None:
+            continue
+        files[f] = [sig[0], off, sig if stable else None, [dict(h, host=h.get("host") or hname) for _, h in rows], _hist_tail(f, off)]
+        full = True
     for sf in shared_files:
         try:
             m = fsig(sf)
         except OSError:
-            if sf in cache:
-                cache.pop(sf, None)
-                changed = True
+            if sf in files:
+                files.pop(sf, None)
+                full = True
             continue
         live.add(sf)
-        if cache.get(sf, (None,))[0] != m:
+        if files.get(sf, (None,))[0] != m:
             try:
                 raw = json.loads(read(sf, "") or "{}")
                 rows = raw.get("rows") if isinstance(raw, dict) else []
                 rows = [dict(r, shared_hist=True) for r in (rows or []) if isinstance(r, dict)]
             except ValueError:
                 rows = []
-            cache[sf] = (m, rows)
-            changed = True
-    for k in list(cache):
+            files[sf] = [m, rows]
+            full = True
+    for k in list(files):
         if k not in live and (k.endswith("hist_shared.json") or (standalone and k.endswith("usage.jsonl"))):
-            cache.pop(k, None)
-            changed = True
-    if not changed:
-        return None
-    local_rows, shared_rows = [], []
-    for _, rows in cache.values():
-        for h in rows:
-            (shared_rows if h.get("shared_hist") else local_rows).append(h)
-    seen = {(h.get("host"), h.get("t0"), h.get("name")) for h in local_rows}
-    merged = local_rows + [h for h in shared_rows if (h.get("host"), h.get("t0"), h.get("name")) not in seen]
-    return sorted(merged, key=lambda h: h.get("t1") or 0)
+            files.pop(k, None)
+            full = True
+    hr = cache.get("rows")
+    if hr is None:
+        hr = cache["rows"] = HistRows()
+        full = True
+    if not full and added and any(k.endswith("hist_shared.json") for k in files):
+        keys = {(h.get("host"), h.get("t0"), h.get("name")) for h in hr if h.get("shared_hist")}
+        full = any((h.get("host"), h.get("t0"), h.get("name")) in keys for h in added)   # 新行盖掉转送来的同一条：整份重排去重
+    if full:
+        local_rows, shared_rows = [], []
+        for k, c in files.items():
+            if k.endswith("hist_shared.json"):
+                shared_rows.extend(c[1])
+            else:
+                local_rows.extend(c[3])
+        seen = {(h.get("host"), h.get("t0"), h.get("name")) for h in local_rows}
+        merged = local_rows + [h for h in shared_rows if (h.get("host"), h.get("t0"), h.get("name")) not in seen]
+        hr.reset(sorted(merged, key=lambda h: h.get("t1") or 0))
+        return hr
+    if added:
+        hr.add(added)
+        return hr
+    return None
 
 
 def hist_reset_path():
@@ -896,16 +1026,30 @@ def lane_key(j):
     return j["q"]["key"] if j.get("q") else j["key"]
 
 
-def hist_key(h, kind):
-    """同类记录的键（estimate、duration 用）。没记 project 的旧行按目录名猜，只供估时；份额（share）不认它们。"""
+HIST_KINDS = ("tag_name", "tag", "name", "queue")    # 同类记录的四种键（hist_keys）
+
+
+def hist_keys(h, kinds=HIST_KINDS):
+    """同类记录的键（estimate、duration、历史索引 HistIndex 与水印过滤用，唯一构造处）：按 kinds 的顺序给出元组，项目与同类名每行只算一次。
+    没记 project 的旧行按目录名猜，只供估时；份额（share）不认它们。"""
     proj = h.get("project") or (project_of(h["root"]) if h.get("root") else None)
-    if kind == "tag_name":
-        return ("tag_name", proj, h.get("tag"), base_name(h.get("name") or ""))
-    if kind == "tag":
-        return ("tag", proj, h.get("tag"))
-    if kind == "name":
-        return ("name", proj, base_name(h.get("name") or ""))
-    return ("queue", h.get("root"), h.get("queue"))
+    bn = base_name(h.get("name") or "") if "name" in kinds or "tag_name" in kinds else None
+    out = []
+    for kind in kinds:
+        if kind == "tag_name":
+            out.append(("tag_name", proj, h.get("tag"), bn))
+        elif kind == "tag":
+            out.append(("tag", proj, h.get("tag")))
+        elif kind == "name":
+            out.append(("name", proj, bn))
+        else:
+            out.append(("queue", h.get("root"), h.get("queue")))
+    return out
+
+
+def hist_key(h, kind):
+    """同类记录的一种键（hist_keys 取一个）。"""
+    return hist_keys(h, (kind,))[0]
 
 
 def ovr_fields(o, act):

@@ -30,6 +30,64 @@ document.addEventListener("click", e => {
   if (a && !typingEl(t) && !typingEl(t?.closest?.("label")?.control)) a.blur();
 }, true);
 
+/* ---------- 局部更新（#601） ----------
+   morphHtml(el, html)：把新拼的 HTML 合进 el 现有的子节点，只改变了的属性、文字与节点，没变的节点原样留着（焦点、选区、悬停、滚动位置、图片都不动）。
+   做法照 morphdom / idiomorph：先解析进 <template>，再逐层比对。同一层的子节点按 key 对齐（id，或列表行上的 data-mk），没 key 的按位置、同标签才复用；
+   对不上的整块换新的。表单控件照新 HTML 同步 value / checked / selected（与整块替换时一样，值相同不碰，不打断光标）。
+   带 data-own 的元素内容归脚本管（时间线的图、按钮与图例由 drawTimeline 画进去）：属性与子节点都不动。
+   DOM 桩（tests/pages/dom.js）没有 template.content（MORPH_OK 为假）：退回整块替换 */
+let MORPH_OK = !!document.createElement("template").content;
+const mKey = n => n.nodeType === 1 ? n.id || n.getAttribute("data-mk") || null : null;
+const mSame = (a, b) => a.nodeType === b.nodeType && a.nodeName === b.nodeName && !mKey(a) && !mKey(b);
+function morphHtml(el, html) {
+  if (!MORPH_OK) { el.innerHTML = html; return; }
+  const t = document.createElement("template");
+  t.innerHTML = html;
+  morphKids(el, t.content);
+}
+function morphKids(from, to) {
+  let cur = from.firstChild, keyed = null, want = null;     // keyed：旧的这一层还没对上的带 key 节点；want：新的这一层有哪些 key
+  for (let n = to.firstChild; n; ) {
+    const next = n.nextSibling, k = mKey(n);
+    let m = null;
+    if (k && !keyed) {
+      keyed = new Map(); want = new Set();
+      for (let c = cur; c; c = c.nextSibling) { const ck = mKey(c); if (ck && !keyed.has(ck)) keyed.set(ck, c); }
+      for (let c = n; c; c = c.nextSibling) { const ck = mKey(c); if (ck) want.add(ck); }
+    }
+    while (want && cur && mKey(cur) && !want.has(mKey(cur))) { const x = cur; cur = cur.nextSibling; from.removeChild(x); }     // 新的里没有了的行先删，后面的行不用挪
+    if (k) {
+      m = keyed.get(k);
+      if (m && m.nodeName === n.nodeName) keyed.delete(k); else m = null;
+    } else if (cur && mSame(cur, n)) m = cur;
+    else if (cur && !mKey(cur) && cur.nextSibling && mSame(cur.nextSibling, n) && !(next && mSame(cur, next))) {     // 新的少了一个：删掉多的那个再对齐
+      const x = cur; cur = cur.nextSibling; from.removeChild(x); m = cur;
+    }
+    if (m) {
+      if (m === cur) cur = cur.nextSibling; else from.insertBefore(m, cur);
+      morphNode(m, n);
+    } else from.insertBefore(n, cur);
+    n = next;
+  }
+  while (cur) { const x = cur; cur = cur.nextSibling; from.removeChild(x); }
+}
+function morphNode(a, b) {
+  if (a.nodeType !== 1) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
+  if (a.hasAttribute("data-own") && b.hasAttribute("data-own")) return;
+  const aa = a.attributes, ba = b.attributes;
+  for (let i = aa.length - 1; i >= 0; i--) { const n = aa[i].name; if (!b.hasAttribute(n)) a.removeAttribute(n); }
+  for (let i = 0; i < ba.length; i++) { const {name, value} = ba[i]; if (a.getAttribute(name) !== value) a.setAttribute(name, value); }
+  const tag = a.nodeName;
+  if (tag === "TEXTAREA") { if (a.value !== b.value) a.value = b.value; return; }
+  const si = tag === "SELECT" ? Math.max(0, [...b.options].findIndex(o => o.hasAttribute("selected"))) : -1;     // 先记下：新加的 option 会被 morphKids 从 b 挪走
+  morphKids(a, b);
+  if (tag === "INPUT") {
+    if (a.type === "checkbox" || a.type === "radio") { if (a.checked !== b.hasAttribute("checked")) a.checked = b.hasAttribute("checked"); }
+    else if (a.type !== "file") { const v = b.getAttribute("value") ?? ""; if (a.value !== v) a.value = v; }
+  } else if (tag === "OPTION") { if (a.selected !== b.hasAttribute("selected")) a.selected = b.hasAttribute("selected"); }
+  else if (tag === "SELECT" && !a.multiple && a.selectedIndex !== si) a.selectedIndex = si;
+}
+
 /* ---------- 拖动排顺序（pointer 事件，鼠标与触屏同一套；页面单文件内联，不引外部库） ----------
    sortBind({handle, row, drop})：handle 把手的选择器（只从它起拖，免得和点名字改名冲突），row 行的选择器（同一个父元素下的这些行算一个列表），
    松手后调 drop(row, from, to)（取消了、没挪也调，to === from）；可选的 cover 是盖在滚动容器下边的元素（吸底的保存条）的选择器，自动滚的下边取它的上沿。按下后挪过 4 像素才算拖：被拖的行跟着指针走、抬起（sort-lift），
@@ -856,10 +914,10 @@ const TL_MIN = 1800, TL_MAX = 60 * 86400;
 // 每页调一次 tlInit：get、set 读写本机存的设置（视图 tlv、预设 tl），now() 是页面上的“现在”，all() 给「全部」要包住的 [最早, 最晚]（经 tlSpan 算），
 // near() 给近景定宽用的任务 [[开始, 结束, 在跑或推演里排队], …]（经 tlFit 算），draw() 重画
 // key：窄屏上图例点开了没有；fw：近景上一次取的宽度档（滞回用，不存本机）；lk/lkt/last/cur：拖动与滚轮缩放平移时的布局锁（#143）
-const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, save: 0, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null};
+const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, save: 0, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, box: null, pv: null};
 function tlInit(cfg) {
   TL.cfg = cfg;
-  clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.last = null; TL.cur = null;
+  clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.last = null; TL.cur = null;
   const v = cfg.get("tlv", null); TL.v = Number.isFinite(v?.a) && Number.isFinite(v?.b) ? v : null;
 }
 // 拖动/滚轮平移或缩放期间锁住行结构（#143）：行不消失、行高与左栏宽只升不缩，松手或停止滚动后再收紧。两页共用
@@ -875,7 +933,7 @@ function tlUnlock(delay = 0) {
   clearTimeout(TL.lkt); TL.lkt = 0;
   if (!TL.lk) return;
   if (delay > 0) { TL.lkt = setTimeout(() => tlUnlock(0), delay); return; }
-  TL.lk = null;
+  TL.lk = null; TL.wh = 0;
   if (!TL.raf) TL.raf = setTimeout(() => { TL.raf = 0; TL.cfg?.draw(); }, 16);
 }
 function tlLockFlag(key, val) {
@@ -937,14 +995,40 @@ function tlView(r, persist = true) {
   t0 = Math.min(now + 30 * 86400 - span, Math.max(now - TL_MAX, t0));     // 往前最多 60 天、往后 30 天
   TL.v = {a: t0 - now, b: t0 + span - now};
   if (persist) { clearTimeout(TL.save); TL.save = setTimeout(() => TL.cfg.set("tlv", TL.v), 250); }
+  if (tlBusy()) return tlPreview();                                     // 拖着、滚着：只做变换预览，停下再画（#602）
   if (!TL.raf) TL.raf = setTimeout(() => { TL.raf = 0; TL.cfg.draw(); }, 16);   // 约一帧画一次（页面在后台时 rAF 不触发，用定时器）
+}
+// 拖动、滚轮平移缩放期间（#602）：不每帧整张重画，只把已画好的那张按新窗口做横向变换（平移、缩放）预览，左栏与右边距由一份副本盖住不动；
+// 停下（松手、滚轮停了 250ms，见 tlUnlock）后照新窗口重画一次。期间别的重画（定时刷新、开关抽屉）由各页 drawTimeline 推迟到停下
+const tlBusy = () => !!(TL.d?.moved || TL.wh);
+// 屏幕横坐标 → 时刻（滚轮缩放锚点、双击放大、悬停读数共用）：拖着、滚着时图已按当前窗口做了变换预览，按 tlRange 换算；否则按上次画的 TL.g
+function tlAt(box, cx) { const g = TL.g, r = tlBusy() ? tlRange() : g, b = box.getBoundingClientRect(); return r.t0 + (cx - b.left - g.L) / g.PW * (r.t1 - r.t0); }
+function tlPreview() {
+  const box = TL.box, svg = box?.querySelector?.(":scope > svg"), g = TL.g;
+  if (!svg || !g) return;
+  const {t0, t1} = tlRange(), a = (g.t1 - g.t0) / (t1 - t0), b = g.L + g.PW * (g.t0 - t0) / (t1 - t0) - a * g.L;
+  if (!TL.pv) {
+    const cover = svg.cloneNode(true), r = g.L + g.PW;
+    cover.style.cssText = `position:absolute;left:0;top:0;pointer-events:none;background:var(--card);`
+      + `clip-path:polygon(evenodd,0 0,${g.W}px 0,${g.W}px 100%,0 100%,0 0,${g.L}px 0,${g.L}px 100%,${r}px 100%,${r}px 0,${g.L}px 0)`;
+    box.style.position = "relative"; box.style.overflow = "hidden"; svg.style.transformOrigin = "0 0";
+    svg.style.clipPath = `inset(0px ${g.W - r}px 0px ${g.L}px)`;          // 移动的那张只留绘图区：左栏的行名不跟着拖进图里
+    box.append(cover);
+    TL.pv = {svg, cover};
+  }
+  svg.style.transform = `matrix(${a},0,0,1,${b},0)`;
+}
+function tlPreviewEnd(box) {
+  if (!TL.pv) return;
+  TL.pv.cover.remove(); TL.pv.svg.style.transform = TL.pv.svg.style.clipPath = ""; box.style.position = box.style.overflow = "";
+  TL.pv = null;
 }
 function tlZoom(f, ta) {
   const r = tlRange();
   ta = ta ?? (r.t0 + r.t1) / 2;
   tlView({t0: ta - (ta - r.t0) * f, t1: ta + (r.t1 - ta) * f});
 }
-function tlFollow() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.v = null; TL.cfg.set("tlv", null); TL.cfg.draw(); }
+function tlFollow() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.v = null; TL.cfg.set("tlv", null); TL.cfg.draw(); }
 // 时间线右上的按钮；点击由各页的 click 交给 tlClick（data-tl 换预设，data-tz 缩放或回到现在，data-tlkey 窄屏开关图例）
 function tlBar() {
   const mode = TL.cfg.get("tl", "near"), r = tlRange();
@@ -973,7 +1057,7 @@ function tlTicks(t0, t1, n) {
 function tlBind(box) {
   if (box._tl) return;
   box._tl = 1;
-  const tAt = cx => { const b = box.getBoundingClientRect(); return TL.g.t0 + (cx - b.left - TL.g.L) / TL.g.PW * (TL.g.t1 - TL.g.t0); };
+  const tAt = cx => tlAt(box, cx);
   box.addEventListener("pointerdown", e => {
     if (e.button || !TL.g || e.target.closest("[data-tlall],[data-tz]")) return;
     TL.d = {x: e.clientX, r: tlRange(), moved: false};
@@ -1002,12 +1086,12 @@ function tlBind(box) {
     const r = tlRange(), span = r.t1 - r.t0;
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      tlLock();
+      tlLock(); TL.wh = 1;
       tlZoom(Math.exp(Math.max(-1, Math.min(1, e.deltaY * (e.deltaMode ? 0.05 : 0.01)))), tAt(e.clientX));
       tlUnlock(250);
     } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       e.preventDefault();
-      tlLock();
+      tlLock(); TL.wh = 1;
       const k = span / TL.g.PW * (e.deltaMode ? 16 : 1);
       tlView({t0: r.t0 + e.deltaX * k, t1: r.t1 + e.deltaX * k});
       tlUnlock(250);
@@ -1031,7 +1115,7 @@ function tlSvg(box, rows, o = {}) {
   // 左栏缺省宽屏 116、窄屏 82；o.lw 是行名要多宽（项目页按车道名算，#108），在缺省与上限（宽屏 200、不超过整宽的 30%；窄屏 128、不超过 34%）之间取
   const W = Math.max(300, box.clientWidth), narrow = W < 600, L0 = narrow ? 82 : 116, R = narrow ? 8 : 84;
   const L = Math.round(Math.max(L0, Math.min(lw, narrow ? 128 : 200, W * (narrow ? .34 : .3)))), PW = W - L - R;
-  TL.g = {L, PW, t0, t1};
+  TL.g = {L, PW, W, t0, t1};
   const X = t => L + PW * (t - t0) / (t1 - t0);
   const c = {t0, t1, W, L, R, PW, narrow, X, cl: t => Math.max(L, Math.min(W - R, X(t))), win: (a, b) => a != null && b != null && b > t0 && a < t1, seen};
   const rowGap = (r, i) => !i ? 0 : r.sep ? (o.sepGap ?? 4) : (r.gap ?? 2);
@@ -1086,7 +1170,9 @@ function tlSvg(box, rows, o = {}) {
 // 只列图上出现了的（seen）；里程碑与现在线各页都有，接在最后
 function tlShow(box, rows, o = {}) {
   const seen = new Set();
-  box.innerHTML = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar}) + (o.more || "");
+  TL.box = box; tlPreviewEnd(box);
+  const html = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar}) + (o.more || "");
+  if (box._tlh !== html) box.innerHTML = box._tlh = html;              // 图没变（开关抽屉、点浮窗）就不动它（#602）；box 换了新的（换页、整块重画）_tlh 为空照画
   const items = [...(o.items ? o.items(seen) : []),
     ["marker", "里程碑", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--fg)" stroke-dasharray="4 3" stroke-opacity=".6"/>`, 12)],
     ["now", "现在", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-width="1.5"/>`, 12)]];

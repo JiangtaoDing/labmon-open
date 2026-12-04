@@ -35,7 +35,7 @@
     labmon queue par <host|pool> <jobs> <N> [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
     labmon queue new <host|pool> <jobs> [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
     labmon queue kill <host|pool> <job> [--project P] [--requeue] [--root R] [--json]  受控终止单个运行中任务（进程组优雅 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）
-    labmon queue retry <host|pool> <jobs> --project P (--job name [...] | --all-failed) [--root R] [--json]  受控重跑失败任务（锁内校验无环、删 .failed/.rc 并唤醒休眠清单）
+    labmon queue retry <host|pool> <jobs> --project P (--job name [...] [--force] | --all-failed) [--root R] [--json]  受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单；--force 收回共享清单里所在主机失联的认领行）
     labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
     labmon project init <主机|pool|pool:<id>> [项目名]      按共享盘/算力池/独立机目录规范建目录（给了项目名连项目目录一起建），列出可共用的环境与数据集
@@ -1029,13 +1029,15 @@ def cmd_queue(argv: list[str]) -> int:
     p_kill.add_argument("--root", help="清单所在目录（同主机/池多条目录跑同名任务时消歧）")
     p_kill.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_retry = sub.add_parser("retry", help="受控重跑失败任务（锁内校验无环、删 .failed/.rc 并唤醒休眠清单）")
+    p_retry = sub.add_parser("retry", help="受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单）")
     p_retry.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
     p_retry.add_argument("jobs", help="清单文件名（相对 root，如 jobs.txt）")
     p_retry.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_retry.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
-    p_retry.add_argument("--job", action="append", dest="job_names", help="要重跑的失败任务名（可多次指定）")
-    p_retry.add_argument("--all-failed", action="store_true", dest="all_failed", help="重跑该清单中全部未运行、未完成的失败任务")
+    p_retry.add_argument("--job", action="append", dest="job_names", help="要重跑的失败或待核验任务名（可多次指定）")
+    p_retry.add_argument("--all-failed", action="store_true", dest="all_failed", help="重跑该清单中全部未运行、未完成的失败任务（不含待核验的：先核对输出再逐个 --job）")
+    p_retry.add_argument("--force", action="store_true",
+                         help="算力池共享清单里所在主机失联满 10 分钟或已归还的认领行：确认那台不在跑了，收回重排（那台回来时这份结果作废并停下）")
     p_retry.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
     p_retry.add_argument("--json", action="store_true", help="输出原始 JSON")
 
@@ -1165,9 +1167,12 @@ def cmd_queue(argv: list[str]) -> int:
     if a.sub == "retry":
         if bool(a.job_names) == bool(a.all_failed):
             ap.error("queue retry 必须二选一指定 --job <名> 或 --all-failed")
+        if a.force and not a.job_names:
+            ap.error("--force 只能和 --job 一起用")
         body = {
             "project": pid, "host": a.host, "jobs": a.jobs,
             **({"names": list(a.job_names)} if a.job_names else {"all_failed": True}),
+            **({"force": True} if a.force else {}),
             **({"root": a.root} if a.root else {}),
         }
         r = _call("POST", "/api/queue/retry", body)

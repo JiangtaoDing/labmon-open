@@ -16,6 +16,10 @@ IDLE_REG_S = 2 * 86400         # 跑空的登记满这么久自动休眠（只�
 POOL = "pool"                  # 算力池的保留主机 id：默认池待放清单登记在 hosts/pool/queues/
 POOL_PREFIX = "pool:"          # 命名共有池的伪主机 id 前缀：pool:<id> 对应 hosts/pool:<id>/queues/
 POOL_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+SHARED_SUB = "shared"          # 共享队列（#581）：池开了共享模式后清单登记在 hosts/<池伪主机 id>/shared/，池内各台逐行认领；
+                               # 旧代码只扫 hosts/*/queues/，看不到这个目录（协议边界：旧 worker 与旧 pool.tick 不会把它当普通队列放行或整条搬）
+VERIFY_EXT = ".verify"         # 共享行待核验标记（#581）：接管时进程已不在、没有本次退出码，不自动重跑，等项目方 labmon queue retry
+_ATTEMPT_RE = re.compile(r"^a(\d{1,9})$")
 
 
 def pool_host_id(pid):
@@ -40,6 +44,33 @@ def pool_id_of(hid):
     if not is_pool_id(hid):
         return None
     return POOL if hid == POOL else hid[len(POOL_PREFIX):]
+
+
+def shared_key(phid):
+    """池伪主机 id → 它的共享登记目录（hosts/<phid>/shared）在各主机登记目录表（worker reg_dirs、看板 regs）里的键："pool:a100/shared"（唯一实现，#581）。"""
+    if not is_pool_id(phid):
+        raise ValueError("不是算力池伪主机 id：%r" % (phid,))
+    return "%s/%s" % (phid, SHARED_SUB)
+
+
+def shared_host_of(key):
+    """登记目录表的键是共享登记目录（shared_key 的写法）时返回池伪主机 id，否则 None（#581）。"""
+    if not isinstance(key, str) or not key.endswith("/" + SHARED_SUB):
+        return None
+    base = key[:-len(SHARED_SUB) - 1]
+    return base if is_pool_id(base) else None
+
+
+def attempt_tok(n):
+    """current 一行第 6 段：共享认领是这一行的第几次（attempt），写成 a<N>（#581）；普通清单不写这一段。"""
+    return "a%d" % int(n)
+
+
+def parse_attempt(tok):
+    """状态目录 current 一行的第 6 段 a<N> → 共享认领是这一行的第几次（attempt）；没写（普通清单、旧版写的）或写坏了为 None（#581）。"""
+    m = _ATTEMPT_RE.match(tok or "")
+    return int(m.group(1)) if m else None
+
 
 # 占位任务（清单里插的“等条件再放行”的 hold / pause）：按词认，不占卡、不独占、不进估时比值与等待统计
 HOLD_RE = re.compile(r"(?i)(?:^|[_.\-\d])(?:hold|pause)(?:$|[_.\-\d])")
@@ -207,6 +238,8 @@ def standalone_project_root(root, data_root, user_root_prefix=None):
 def file_sig(path, *, strict=False):
     """文件变没变的签名 (inode, 修改时刻纳秒, 大小)。按文件缓存读出内容的都拿它比：
     只比 st_mtime 时同一时间戳粒度里连写两次会漏读第二次（#31）。
+    同一粒度里原地改写且大小不变时三项都不变，所以程序（含测试）改写缓存读的文件一律用 state.write_atomic：
+    临时文件在旧文件还在时分配，inode 必与缓存里的不同（#628）。
     strict=False 时读不到返回 None（看板侧）；strict=True 时抛 OSError（worker 侧 fsig）。"""
     try:
         st = os.stat(path)
@@ -226,6 +259,54 @@ def parse_jsonl(text):
         except ValueError:
             pass
     return out
+
+
+def read_jsonl_from(path, offset=0, expect_ino=None):
+    """以二进制模式从 offset 起读取 JSONL 字节块（唯一实现；看板 state.cached_rows_state 与 scan_jsonl 共用），返回 (sig, chunk, stable)：
+    - 读不到返回 (None, None, False)；
+    - expect_ino 指定且打开后 inode 变化或文件小于 offset 时，返回 (sig, None, False) 指示回退全量重读；
+    - stable 为真表示读前读后 fstat 一致，可安全写入缓存。"""
+    try:
+        with open(path, "rb") as f:
+            st1 = os.fstat(f.fileno())
+            sig1 = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
+            if expect_ino is not None and (st1.st_ino != expect_ino or st1.st_size < offset):
+                return sig1, None, False
+            if offset > 0:
+                f.seek(offset)
+            chunk = f.read()
+            st2 = os.fstat(f.fileno())
+            sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
+            return sig2, chunk, (sig1 == sig2)
+    except OSError:
+        return None, None, False
+
+
+def scan_jsonl(path, offset=0, expect_ino=None):
+    """只追加的 JSONL 按字节偏移增量读（唯一实现，#609；worker 的用量历史增量读用，#612）：从 offset 起读到最后一个完整行，
+    返回 (sig, 读完的完整行末尾偏移, [(行首偏移, 行)], stable)，前三项与 stable 的含义同 read_jsonl_from。
+    读不到或 expect_ino 指定而 inode 变了、文件比 offset 短（被整理重写过）时行为 None，调用方从头重读。
+    末尾没写完的半行不读、偏移不越过它；坏行与非字典行跳过。文件只追加时已读到的偏移一直有效，下次从它接着读。"""
+    sig, chunk, stable = read_jsonl_from(path, offset, expect_ino)
+    if sig is None or chunk is None:
+        return sig, offset, None, False
+    last = chunk.rfind(b"\n")
+    out = []
+    if last < 0:
+        return sig, offset, out, stable
+    pos = offset
+    for line in chunk[:last].split(b"\n"):
+        at = pos
+        pos += len(line) + 1
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            out.append((at, r))
+    return sig, offset + last + 1, out, stable
 
 
 # ---------- 清单与任务名 ----------
@@ -306,6 +387,29 @@ def list_path(root, jobs):
     if WIN_DRIVE_RE.match(j) or j.startswith("//"):
         return norm_path(j)
     return norm_path(posixpath.join(r, j))
+
+
+def pool_backlog(ln, run=False):
+    """一条车道（worker 状态 todo 或 plan.lanes 的一项）里的这些行是不是算力池共享清单还没认领的积压（#581）：
+    共享清单的积压只在池里那台积压推演机的推演里排一次、各成员 todo 里都列着，由哪台认领还不定，不算任何一台主机的负载与占用；
+    按主机算的（主机页占用、主机负载 other_load、池放行的忙闲估计、租期前跑不完）只算本机在跑的（run 为真）。"""
+    return bool(ln.get("shared")) and not run
+
+
+def backlog_host(cands, hyst):
+    """算力池共享清单（#581）由哪台把还没认领的行推演进自己的 plan（积压推演机，全池只推一次）。cands：{主机: (这条清单下一行最早何时能起或 None, 上一轮是不是它)}，
+    各成员上一轮写在状态 shared_lists 里的 next 与 fc（本机取自己上一轮的）。取最早能起的那台，同时刻按主机 id；
+    现任（fc 为真的，几台都说是取最早的）比最早的晚不过 hyst 秒就不换（滞回防抖）；都说不出何时能起时留现任，没有现任取 id 最小的。cands 为空返回 None。
+    各成员按同一份状态算，结果一致；状态晚一轮时可能有一轮两台都推或都不推，看板合并时同名的取最早的一条（collect._shared_plans）。"""
+    if not cands:
+        return None
+    have = {h: n for h, (n, _) in cands.items() if n is not None}
+    best = min(have, key=lambda h: (have[h], h)) if have else None
+    cur = sorted((h for h, (_, f) in cands.items() if f), key=lambda h: (have.get(h, float("inf")), h))
+    keep = cur[0] if cur else None
+    if keep is not None and (best is None or (keep in have and have[keep] <= have[best] + hyst)):
+        return keep
+    return best if best is not None else min(cands)
 
 
 def same_list(q, root, jobs):
@@ -643,6 +747,8 @@ def other_load(st, project):
         if item.get("held") in ("paused", "pause"):
             paused_lanes.add((p, item.get("root"), item.get("queue")))
             continue
+        if pool_backlog(item):                    # 共享清单的积压不算哪一台的（在跑的已按 running 计）
+            continue
         root, queue = item.get("root"), item.get("queue")
         for n in item.get("jobs") or []:
             if is_hold(n):
@@ -674,7 +780,7 @@ def other_load(st, project):
         for j in ln.get("jobs") or []:
             if not isinstance(j, dict) or is_hold(j.get("name")):
                 continue
-            if is_paused and not j.get("run"):
+            if (is_paused and not j.get("run")) or pool_backlog(ln, j.get("run")):
                 continue
             if not j.get("run"):
                 q_plan += 1
@@ -701,6 +807,16 @@ def other_load(st, project):
         if isinstance(au, (int, float)) and not isinstance(au, bool) and au > 0:
             until = float(au) if until is None or float(au) > until else until
     return {"running": run_n, "queued": queued, "until": until}
+
+
+def barrier_of(st):
+    """一台主机的状态 st（status.json）里此刻的屏障：上一轮 admit 里卡在资源上又等满 wait_cap（或等满防饿死门槛排到最前）的那一格（waiting 里 pos.barrier），
+    没有为 None。它在等的资源是为它腾的：新来的（算力池搬来的、挪来的）只有预计在它放行前（pos.until）跑完的才放，
+    所以看板侧数“这台有空卡可接”时不把有屏障的主机算进去，能不能回填由 fit（FitHost.queue_block，同真放行的 admit）判（#592）。"""
+    for w in (st or {}).get("waiting") or []:
+        if isinstance(w, dict) and isinstance(w.get("pos"), dict) and w["pos"].get("barrier"):
+            return w
+    return None
 
 
 def other_load_text(load, now=None, show_until=False):

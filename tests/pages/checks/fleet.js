@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O} = ctx;
+  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O, J} = ctx;
 
   // #72：换人登记了新的一台、旧的从列表去掉后，开着旧那台的抽屉跟到新的那台（地址原地换掉），不停在“已经没有这一台”
   t("overview", "换人后抽屉跟到新的那台", () => {
@@ -26,6 +26,30 @@ module.exports = function register(ctx) {
     has(h, "PERSON4 的作业在平台上找不到", "核对的提醒"); has(h, "已关机"); has(h, "掉线");
     const p = page(O, "#/fleet/people"); has(p, "NEWBIE"); has(page(O, "#/fleet/people/NEWBIE"), "下个月来");
     const d = page(O, "#/fleet/disk"); has(d, "OWNER"); has(d, "stray_dir");
+  });
+  // #591：同类池已开满时，已关机的卡收进池组末尾的折叠，开机灰掉；分配一台、续租抽屉不列；有空位就放回
+  t("overview", "池已开满：已关机的卡收起，开机灰掉；有空位就放回（#591）", () => {
+    const O = ovCtx(OV, RR);
+    ok(run(O, "canOps()") === true, "离线预览里应能看到平台操作");
+    ok(run(O, "poolQuota(false).full") === true && run(O, "poolQuota(true).full") === false, "快照里公用 3/2 已满、专用 2/4 未满");
+    let h = page(O, "#/fleet");
+    ok(!h.includes('id="fc-srv-f"'), "开满时已关机的卡还在卡片墙上（折叠没展开时也不该渲染）");
+    has(h, "已收起 1 台已关机（公用池已开满，开不了机；有空位后自动放回）"); has(h, 'data-fold="fleetoff:pool-public"');
+    ok(!run(O, 'givePicker("NEWBIE")').includes('data-id="srv-f"'), "分配一台里还列着开不了机的那台");
+    ok(!run(O, "rpList().some(x => x.id === 'srv-f')"), "续租抽屉还列着开不了机的那台");
+    const dr = page(O, "#/fleet/srv/srv-f");               // 抽屉开着的正是收起的那台：折叠跟着展开，开机灰着并说原因
+    ok(/class="fc[^"]*" id="fc-srv-f"/.test(dr), "抽屉开着收起的那台时折叠没展开");
+    ok(/data-kind="open" data-id="srv-f" disabled/.test(dr), "开满时开机按钮没灰");
+    has(dr, "池已开满：先关掉一台");
+    has(ovSrc, 'k.startsWith("fleetoff:")', "展开收起的已关机卡时要重画（卡片只在展开时渲染）");
+    run(O, 'const G1 = ST.get; ST.get = (k, d) => k === "cardOpen" ? {"fleetoff:pool-public": true} : G1(k, d)');
+    ok(/<details class="fold pg-off" data-fold="fleetoff:pool-public" open>[\s\S]*?id="fc-srv-f"/.test(page(O, "#/fleet")), "记着展开时重画后没列出收起的卡");
+    run(O, 'SAVEDQ = D.fleet.quota; D = {...D, fleet: {...D.fleet, quota: {...SAVEDQ, public: 1}}}');
+    h = page(O, "#/fleet");
+    has(h, 'id="fc-srv-f"', "有空位了已关机的卡没放回"); ok(!h.includes("已收起"), "有空位还在收起");
+    ok(/data-kind="open" data-id="srv-f" +>开机/.test(h), "有空位时开机按钮还灰着");
+    has(run(O, 'givePicker("NEWBIE")'), 'data-id="srv-f"', "有空位时分配一台里应能开机");
+    run(O, 'D = {...D, fleet: {...D.fleet, quota: SAVEDQ}}');
   });
   t("overview", "人员页（#15）：头像分得清人、卡上没有无字图标、账号与服务器分两行标、提醒在人员选项卡收成一行、设置浮窗够宽", () => {
     const O = ovCtx(OV, RR);
@@ -539,6 +563,11 @@ module.exports = function register(ctx) {
     run(A, `poolInput({dataset: {plf: "user_root_prefix"}, value: "/root/data1/{user}"}, "change");`);
     const afterPick = el(A, "drwp").innerHTML;
     clean(afterPick, "#240/#330 选机后异域主机标灰");
+    has(afterPick, 'aria-checked="true" class="on" data-pl="smode" data-v="0"', "新建池缺省整条调度");
+    // #581 调度方式：切到共享队列写明 par 是全池合计、要严格先后写 after=
+    run(A, `poolAct("smode", {v: "1"})`);
+    const drwSh = el(A, "drwp").innerHTML; clean(drwSh, "#581 调度方式切到共享队列");
+    has(drwSh, 'aria-checked="true" class="on" data-pl="smode" data-v="1"'); has(drwSh, "全池合计"); has(drwSh, "after=");
     has(afterPick, "worker_home 不同"); has(afterPick, "池调度目录");
     ok(!afterPick.includes("已锁定共享目录"), "选机后也不应出现「已锁定共享目录」");
     await run(A, `poolAct("save", {})`);
@@ -546,6 +575,7 @@ module.exports = function register(ctx) {
     ok(saved && saved[0] === "api/pools/save" && saved[1].id === "gpu2" && saved[1].create === true && saved[1].exclusive === false
        && saved[1].hosts[0] === "srv-c" && saved[1].members[0] === "amy" && saved[1].user_root_prefix === "/root/data1/{user}",
        "保存载荷不对：" + JSON.stringify(saved));
+    ok(saved[1].shared === true, "调度方式选了共享队列：载荷 shared 为真");
 
     // 编辑态：ID 只读，删除走 popConfirm，有活跃清单时默认禁用确认、勾强制删除后提交 api/pools/remove
     page(A, "#/pool/edit/shared");
@@ -1340,6 +1370,15 @@ module.exports = function register(ctx) {
     ok(wbarM && !wbarM[0].includes("<span>"),
        "成员调度份额分段条内不应再强塞 <span> 截断文字");
     has(admPool, 'data-drw="#/pool/edit/shared">调权重</button>');
+    // #581 池卡上的调度方式：开了共享队列的写认领中几行、积压几行；还没切过去的写原因（pool.mode_text 同一说法）
+    const SM = accCtx(J("overview_shared.json"), ADMIN_ME);
+    const smPool = page(SM, "#/pool"); clean(smPool, "#581 共享队列池卡");
+    has(smPool, ">共享队列</span>"); has(smPool, "共享队列（池内各台逐行认领）；认领中 srv-a 2 行；积压 3 行");
+    const SWM = accCtx({...OV, pool: {...OV.pool, pools: OV.pool.pools.map(p => ({...p, shared: true,
+      mode: {want: "shared", now: "whole", why: "还不能切到共享队列：srv-a 的 worker 还没升级", lists: 0}}))}}, ADMIN_ME);
+    const swPool = page(SWM, "#/pool"); clean(swPool, "#581 待切共享池卡");
+    has(swPool, ">待切共享</span>"); has(swPool, "整条调度，正切到共享队列；还不能切到共享队列：srv-a 的 worker 还没升级");
+    ok(!admPool.includes("调度方式") && !admPool.includes("共享队列（"), "整条调度的池卡不多写一行");
 
     // 2. 本池普通成员（OVUP）算力池页：只读可见本池权重分布条与「你」标示，绝无编辑/调权重按钮，仍无他人项目泄露
     const UM = accCtx(OVUP, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});

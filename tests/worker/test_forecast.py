@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -140,6 +141,33 @@ class SimulateTest(unittest.TestCase):
         self.assertEqual(self.m.cut_min(self.job("x", dur=50)), 60.0)
         self.assertIsNone(self.m.cut_min(self.job("x", dur=None)))
 
+    def test_barrier_reservation_reused(self):
+        # #598：屏障的预约（shadow）推出来以后只有回填（结束在它之前）排上时沿用，与每一步都重推的结果逐项相同，推演次数少
+        import random
+        F = self.m.forecast
+        rnd = random.Random(598)
+        calls = {True: 0, False: 0}
+        real = F.simulate
+        for case in range(40):
+            run = [self.ran("r%d" % i, "r%d" % i, rnd.choice([10, 30, 45, 90, 200]), rnd.choice([8000.0, 12000.0, 20000.0])) for i in range(rnd.randint(1, 3))]
+            qs = []
+            for i in range(rnd.randint(4, 9)):
+                jobs = [self.job("q%d_%d" % (i, k), vram=float(rnd.choice([2, 6, 12, 18, 26, 34])), dur=rnd.choice([5, 15, 40, 90, None if case % 7 == 0 else 60]))
+                        for k in range(rnd.randint(2, 6))]
+                qs.append(dict(self.q("q%d" % i, jobs, since=rnd.choice([0, 1800, 5 * 3600]), project="p%d" % (i % 3)), par=rnd.choice([1, 1, 2])))
+            res = {}
+            for reuse in (True, False):
+                n = [0]
+
+                def count(*a, **kw):
+                    n[0] += 1
+                    return real(*a, **kw)
+                with mock.patch.object(F, "RESERVE_REUSE", reuse), mock.patch.object(F, "simulate", count):
+                    res[reuse] = self.run_([(0, "A", 40000.0)], [dict(x) for x in run], [dict(q, jobs=[dict(j) for j in q["jobs"]]) for q in qs])
+                calls[reuse] += n[0]
+            self.assertEqual(res[True], res[False], case)
+        self.assertLess(calls[True], calls[False])
+
     def ran(self, key, name, end_min, vram_mb, t0=None):
         """开始时在卡 A 上跑着的任务（快照 jobs 的形状，显存记账 vram_mb），end_min 分钟后结束。"""
         return {"key": key, "project": key, "name": name, "t0": self.now if t0 is None else t0, "t1": self.now + end_min * 60, "gpus": ["A"],
@@ -215,6 +243,15 @@ class SimulateTest(unittest.TestCase):
         self.assertEqual(out["small"][:2], (0.0, 10.0))
         self.assertEqual(out["slow"][:2], (20.0, 50.0))
 
+    def test_starving_barrier_in_forecast(self):
+        # #586：lo 用得少、一条清单接连要 16 GiB；g 要 30 GiB、已等 5 小时。以前 r1 跑完后 lo 每一行都先放，g 等 lo 的清单跑空（第 200 分钟）；
+        # 推演与真放行同一份 admit：g 等满防饿死门槛排到最前，r1 跑完当时就放
+        lo = [self.job("lo%d" % i, 16.0, 60) for i in range(1, 4)]
+        out, _ = self.run_([(0, "A", 40000.0)], [self.ran("r", "r1", 20, 30000.0)],
+                           [self.q("lo", lo, since=60), self.q("g", [self.job("g1", 30.0, 30)], since=5 * 3600)], use={"g": 10.0})
+        self.assertEqual(out["g1"][:2], (20.0, 50.0))
+        self.assertEqual(out["lo1"][0], 50.0)
+
     def test_unknown_duration_not_zero(self):
         # 时长不明的 a1 排上后不知道何时结束：同队列的 a2 与要等它腾显存的 b1 都排不上、写明原因（以前按 0 分钟算，几个都挤在同一刻）；
         # 放得下的 c1 照排
@@ -261,6 +298,237 @@ class SimulateTest(unittest.TestCase):
         cs = self.m.card_share
         self.assertEqual((cs(1, 12.0, None, 48.0, 2), cs(1, 12.0, "gpu", 48.0, 2), cs(1, 0.0, "host", 48.0, 2), cs(0, 0.0, None, 48.0, 2)),
                          (0.25, 1.0, 2.0, 0.0))
+
+
+class HistIndexTest(unittest.TestCase):
+    """用量历史的分组索引（HistIndex，#598）：各组与逐行过滤的结果一样、先后不变；同一份历史只建一次，原地改了认得出。"""
+
+    def setUp(self):
+        self.m = load_worker({})
+
+    def hist(self, n=800):
+        import random
+        rnd = random.Random(7)
+        rows = []
+        for i in range(n):
+            rows.append(usage_row(rnd.choice(["a_x_s%d" % i, "a_y_seed%d" % i, "b-z_s1", "plain", "hold_w"]), rnd.choice(["pa", "pb", None]),
+                                  i * 60, i * 60 + 600, root=rnd.choice(["/r/pa", "/r/pb", None]), queue=rnd.choice(["jobs/q.txt", "jobs/o.txt"]),
+                                  tag=rnd.choice([None, "t1", "t2"]), rc=rnd.choice(["0", "0", "1", None]), kind=rnd.choice(["queue", "slot"]),
+                                  requeued=rnd.random() < 0.1, gpu=rnd.choice([None, "A100", "H100"]), est_min=rnd.choice([None, 10, 30]),
+                                  min=rnd.choice([0, 5.0, 12.0])))
+        return rows
+
+    def test_groups_match_scan(self):
+        M, C = self.m, self.m.common
+        hist = self.hist()
+        ix = M.hist_index(hist)
+        self.assertIs(M.hist_index(hist), ix)                                          # 同一份只建一次
+        for h in hist:
+            self.assertEqual({k for k, v in ix.by.items() if any(x is h for x in v)}, set(C.hist_keys(h)))   # 索引与查询同一个键构造（hist_keys）
+            for kind in ("tag_name", "tag", "name", "queue"):
+                k = C.hist_key(h, kind)
+                self.assertEqual(k, C.hist_keys(h)[C.HIST_KINDS.index(kind)])
+                self.assertEqual(list(ix.rows(k)), [x for x in hist if C.hist_key(x, kind) == k])
+        for proj in ("pa", "pb", None):
+            ok = [h for h in hist if h.get("min") and M.ran_ok(h) and not h.get("requeued") and C.hist_key(h, "name")[1] == proj]
+            for model in (None, "A100"):
+                mine, other = ix.split(proj, model)
+                self.assertEqual(mine, [h for h in ok if not model or not h.get("gpu") or h["gpu"] == model])
+                self.assertEqual(other, [h for h in ok if model and h.get("gpu") and h["gpu"] != model])
+                for cls in ("a_x", "a_y", "b-z", "plain"):
+                    self.assertEqual(ix.cls(proj, cls, model), [h for h in mine if C.base_name(h["name"]) == cls])
+                    self.assertEqual(ix.cls(proj, cls, model, True), [h for h in other if C.base_name(h["name"]) == cls])
+                rated, by = ix.tiers(mine)
+                self.assertEqual(rated, [h for h in mine if h.get("est_min") and not C.is_hold(h.get("name"))])
+                pre = lambda n: (C.GROUP_RE.match(n or "") or [None])[0]   # noqa: E731
+                for h in rated:
+                    self.assertEqual(by[("tag", h.get("tag"))], [x for x in rated if x.get("tag") == h.get("tag")])
+                    self.assertEqual(by[("pre", pre(h["name"]))], [x for x in rated if pre(x.get("name")) == pre(h["name"])])
+                    self.assertEqual(by[("q", h.get("root"), h.get("queue"))], [x for x in rated if (x.get("root"), x.get("queue")) == (h.get("root"), h.get("queue"))])
+        resets = [{"project": "pa", "tag": "t1", "t": 300 * 60}]
+        self.assertEqual([h for k_, v in M.hist_index(hist, resets).by.items() for h in v if k_[0] == "name"],
+                         [h for k_, v in M.HistIndex(M.hist_after_reset(hist, resets)).by.items() for h in v if k_[0] == "name"])   # 水印过滤后的另建一份
+        hist.append(usage_row("a_x_s9999", "pa", 0, 60, root="/r/pa"))                # 原地追加（测试会这么写）：认得出变了
+        self.assertIsNot(M.hist_index(hist), ix)
+        self.assertEqual(M.hist_index(hist).rows(C.hist_key(hist[-1], "name"))[-1], hist[-1])
+
+
+class HistLogTest(UnitBase):
+    """用量历史按（inode, 偏移）增量读、索引与份额、依赖完成表只并新行（#612）：结果与整份重读重建的一样，追加一行只解析这一行。"""
+
+    def rows(self, n, host, t_end, seed=0):
+        import random
+        rnd = random.Random(seed)
+        out = []
+        for i in range(n):
+            t1 = t_end - rnd.uniform(60, 20 * 86400)
+            mn = rnd.uniform(5, 90)
+            out.append(usage_row("%s_%d_s%d" % (rnd.choice(["a", "b", "c", "d"]), rnd.randrange(6), rnd.randrange(5)), rnd.choice(["pa", "pb", "pc"]),
+                                 t1 - mn * 60, t1, root="/r/" + rnd.choice(["pa", "pb", "pc"]), tag=rnd.choice([None, "t1", "t2"]),
+                                 rc=rnd.choice(["0", "0", "0", "1"]), cards=rnd.choice([0.0, 1.0, 2.0]), est_min=rnd.choice([None, 30]),
+                                 ram_peak=rnd.uniform(1, 9), vram_peak=rnd.uniform(1, 20), gpu=rnd.choice([None, "A100"]), host=host))
+        return out
+
+    def fresh(self):
+        """不带缓存整份读一遍：增量的结果要与它一样。"""
+        return list(self.m.load_hist({}))
+
+    def test_append_parses_only_new_rows(self):
+        M, C = self.m, self.m.common
+        now = time.time()
+        for i, h in enumerate(("h0", "h1", "h2")):
+            self.hosts.usage(h, sorted(self.rows(2000, h, now - 3600, i), key=lambda r: r["t1"]))
+        cache = {}
+        hr = M.load_hist(cache)
+        self.assertEqual(len(hr), 6000)
+        ix = M.hist_index(hr)
+        self.assertIsNone(M.load_hist(cache))                                        # 没变不读
+        base, v, uid = hr.base, hr.v, ix.uid
+        seen = []
+        orig = C._P.scan_jsonl
+
+        def spy(*a, **k):
+            r = orig(*a, **k)
+            seen.append(len(r[2] or ()))
+            return r
+        late = usage_row("b_1_s0", "pb", now - 3 * 86400 - 600, now - 3 * 86400, root="/r/pb", cards=1.0, est_min=30, host="h1")   # 结束得比末尾早：插在中间
+        with mock.patch.object(C._P, "scan_jsonl", spy), mock.patch.object(M.HistIndex, "__init__", side_effect=AssertionError("不该整份重建")):
+            self.hosts.usage("h1", [late])
+            self.assertIs(M.load_hist(cache), hr)
+            self.assertIs(M.hist_index(hr), ix)
+        self.assertEqual(seen, [1])                                                   # 只解析新加的那一行，不随历史总量
+        self.assertEqual((hr.base, hr.v, ix.uid), (base, v + 1, uid))
+        self.assertEqual([(h["host"], h["name"], h["t1"]) for h in hr], [(h["host"], h["name"], h["t1"]) for h in self.fresh()])
+        self.assertEqual(ix.kv.get(C.hist_key(late, "name")), hr.v)
+        fresh_ix = M.HistIndex(self.fresh())
+        for k, v_ in fresh_ix.by.items():
+            self.assertEqual([(h["host"], h["t1"]) for h in ix.rows(k)], [(h["host"], h["t1"]) for h in v_])
+
+    def test_rewrite_rotate_and_partial_line(self):
+        M = self.m
+        now = time.time()
+        self.hosts.usage("h0", self.rows(5, "h0", now))
+        f = self.hosts.home / "hosts" / "h0" / "usage.jsonl"
+        cache = {}
+        hr = M.load_hist(cache)
+        b0 = hr.base
+        with open(f, "a") as fh:                                                      # 写到一半的行：不读、偏移不越过它
+            fh.write(json.dumps(usage_row("x_s1", "pa", now - 60, now - 30))[:40])
+        self.assertIsNone(M.load_hist(cache) and None)
+        self.assertEqual(len(hr), 5)
+        with open(f, "a") as fh:
+            fh.write(json.dumps(usage_row("x_s1", "pa", now - 60, now - 30))[40:] + "\n")
+        M.load_hist(cache)
+        self.assertEqual((len(hr), hr.base), (6, b0))
+        rows = [json.loads(x) for x in f.read_text().splitlines()][:3]                # 原地改写（同一 inode）：已读部分变了，整份重读
+        f.write_text("".join(json.dumps(dict(r, name="z_s9")) + "\n" for r in rows) + json.dumps(usage_row("y_s2", "pa", now - 9, now - 1)) * 3 + "\n")
+        M.load_hist(cache)
+        self.assertEqual((len(hr), hr.base), (3, b0 + 1))
+        self.assertEqual({h["name"] for h in hr}, {"z_s9"})
+        tmp = f.with_name("usage.tmp")                                                # 整理后换文件（新 inode）
+        tmp.write_text(json.dumps(usage_row("w_s1", "pc", now - 9, now - 1)) + "\n")
+        os.replace(tmp, f)
+        M.load_hist(cache)
+        self.assertEqual(([h["name"] for h in hr], hr.base), (["w_s1"], b0 + 2))
+
+    def test_worker_incremental_matches_full(self):
+        """份额（DecayAcc）、依赖完成表与估计/时长：一行一行追加之后与新起一个 worker（整份读）的一样；别的项目的新行不让本机的估时缓存失效。"""
+        now = time.time()
+        self.hosts.usage("h0", sorted(self.rows(400, "h0", now - 600, 1), key=lambda r: r["t1"]))
+        qs = self.hosts.queues({"q": ["a_1_s0|true   # est_min=30", "b_2_s1|true   # tag=t1 vram=3"]}, "pa")
+        w = self.w
+        w.reload_hist()
+        pol = {"hl": 12 * 3600, "cap": 0, "w": {}}
+        w.queue_durs(qs)
+        k0 = w.durs_key
+        self.hosts.usage("h0", [usage_row("c_0_s1", "pc", now - 900, now - 300, root="/r/pc", cards=1.0, est_min=30, host="h0")])   # 别的项目（新主机的文件头一次出现才整份重排）
+        w.reload_hist()
+        w.queue_durs(qs)
+        self.assertEqual(w.durs_key, k0)                                              # 不重算、推演不因它重推
+        for i, r in enumerate(self.rows(30, "h0", now - 60, 7)):
+            self.hosts.usage("h0", [dict(r, t1=now - 100 + i, t0=now - 2000 + i)])
+            w.reload_hist()
+            w.share(now, pol)
+            w.dep_state(qs, now)
+            w.queue_durs(qs)
+        self.hosts.usage("h0", [usage_row("a_1_s3", "pa", now - 1800, now - 50, root=str(qs[0]["root"]), queue="jobs/q.txt", est_min=30, rc="0", ram_peak=2.0)])
+        w.reload_hist()
+        w.queue_durs(qs)
+        self.assertNotEqual(w.durs_key, k0)                                           # 同类有新行：重算
+        x = self.hosts.worker("t2")
+        self.assertEqual(w.hist_last(), x.hist_last())
+        a, b = w.share(now, pol), x.share(now, pol)
+        self.assertEqual(sorted(a), sorted(b))
+        for p in a:
+            self.assertAlmostEqual(a[p], b[p], places=9)
+        x.queue_durs(qs)
+        self.assertEqual((w.durs, w.qest), (x.durs, x.qest))
+
+    def test_running_job_deps_in_durs_key(self):
+        """在跑的单元申请不在任何清单里：它同类的新行也要让缓存键变（推演重推，run_end 跟着变）。"""
+        now = time.time()
+        self.hosts.usage("h0", sorted(self.rows(50, "h0", now - 600, 2), key=lambda r: r["t1"]))
+        w = self.w
+        w.reload_hist()
+        w.running["s1"] = {"key": "s1", "kind": "slot", "name": "u_1_s9", "project": "pz", "t0": now - 600, "gpus": [], "use": {}, "est_min": 30, "tag": None}
+        w.queue_durs([])
+        k0 = w.durs_key
+        self.hosts.usage("h0", [usage_row("u_1_s3", "pz", now - 3000, now - 60, est_min=30, rc="0")])
+        w.reload_hist()
+        w.queue_durs([])
+        self.assertNotEqual(w.durs_key, k0)
+
+    def test_waiting_unit_request_replans(self):
+        """等着的单元申请不在清单里：同类有新行、它的预计时长变了，推演当轮重推（不等 FORECAST_EVERY）。"""
+        now = time.time()
+        self.hosts.usage("h0", [usage_row("u_s1", "p", now - 1200, now - 600, est_min=10, rc="0")])
+        w = self.w
+        w.reload_hist()
+        r = self.req(name="u_s2", est_min=10)
+        w.forecast([], [r], {}, now, self.m.POLICY)
+        k0 = w.plan_key
+        self.hosts.usage("h0", [usage_row("u_s3", "p", now - 4500, now - 300, est_min=10, rc="0")])
+        w.reload_hist()
+        r = self.req(name="u_s2", est_min=10)
+        w.forecast([], [r], {}, now + 1, self.m.POLICY)
+        self.assertNotEqual(w.plan_key, k0)
+
+    def test_decay_acc_window(self):
+        """30 天窗口：worker 一直开着，累计进去的行滑出窗口后不再计（与整份重算时的过滤一样）。"""
+        import random
+        M = self.m
+        rnd = random.Random(5)
+        hl, now, win = 720 * 3600.0, 1.7e9, 30 * 86400
+        rows = []
+        for _ in range(200):
+            b = now - rnd.uniform(-200, 35 * 86400)
+            rows.append((rnd.choice(["pa", "pb", "pc", "pd"]), rnd.choice([1, 2]), b - rnd.uniform(60, 86400), b))
+        acc = M.DecayAcc(hl, now, win)
+        for r in rows:
+            acc.add(*r, now)
+        for t in (now, now + 2 * 86400, now + 20 * 86400, now + 40 * 86400):
+            want, got = M.usage([r for r in rows if r[3] > t - win], t, hl), acc.value(t)
+            self.assertEqual(sorted(want), sorted(got))
+            for p in want:
+                self.assertAlmostEqual(got[p], want[p], delta=1e-7 * max(1.0, want[p]))
+
+    def test_decay_acc_matches_usage(self):
+        import random
+        M = self.m
+        rnd = random.Random(3)
+        hl, now = 3600.0, 1.7e9
+        rows = []
+        for _ in range(300):
+            b = now - rnd.uniform(-300, 20 * 86400)
+            rows.append((rnd.choice(["pa", "pb", "pc"]), rnd.choice([0.5, 1, 2]), b - rnd.uniform(-60, 7200), b))
+        acc = M.DecayAcc(hl, now - 30 * 86400)
+        for r in rows:
+            acc.add(*r, now)
+        for t in (now, now + 3600, now + 60 * hl):                                    # 最后一个挪过参考时刻
+            want, got = M.usage(rows, t, hl), acc.value(t)
+            self.assertEqual(sorted(want), sorted(got))
+            for p in want:
+                self.assertAlmostEqual(got[p], want[p], delta=1e-9 * max(1.0, want[p]))
 
 
 class DurationTest(unittest.TestCase):
@@ -671,7 +939,7 @@ class DurationTest(unittest.TestCase):
         self.assertEqual(self.m.hist_key(w.hist[1], "name"), ("name", "bp", "x"))       # 估时仍按目录名归项目
         use = w.share(now, {"hl": 12 * 3600, "cap": 0, "w": {}})
         self.assertEqual(sorted(use), ["a1", "bp"])
-        self.assertEqual([r[0] for r in w.hrows], ["bp", "a1"])
+        self.assertEqual(sorted(w.hacc.s), ["a1", "bp"])                               # 份额的累加里只有记了 project、30 天内的
 
 
 if __name__ == "__main__":

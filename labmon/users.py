@@ -43,7 +43,7 @@ from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_owner, host_users, is_other_private_host, is_personal_host, is_pool_id, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
-from .records import EVENT_CATS, cat_of, log_events, schedule_project
+from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import is_hold, other_load, same_list  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -1499,6 +1499,13 @@ def _admin_hidden_hosts(who: Ident, snap: dict | None, adm_projs: set[str]) -> s
     return hidden
 
 
+def event_view(who: Ident):
+    """记录行给看的人的样子（唯一实现）：管理员与本机直调（who=None）原样；普通用户去掉 RAW_DETAIL_KINDS 的 detail。与 visible 配对用（先筛再投影）。"""
+    if who is None or who.role == "admin":
+        return lambda e: e
+    return lambda e: {k: v for k, v in e.items() if k != "detail"} if e.get("kind") in RAW_DETAIL_KINDS else e
+
+
 _ADMIN_OPS_KINDS = frozenset({"report", "report_triage", "account", "hostcheck", "maint", "server", "disk"})
 _ADMIN_OPS_CATS = frozenset({"op", "keepalive", "borrow"})
 
@@ -1575,7 +1582,7 @@ def _clean_with(items: list | None, own_names: set[str]) -> list:
 
 def _anon_job(j: dict) -> dict:
     """将非本人项目的 running/external 条目脱敏为匿名资源占位（#442）：
-    保留卡位、资源用量、记账、起跑时刻与独占/占位标记，彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 等明细。"""
+    保留卡位、资源用量、记账（含显存让出时刻 vrel）、起跑时刻与独占/占位标记，彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 等明细。"""
     u = j.get("use") if isinstance(j.get("use"), dict) else {}
     clean_u = {k: u[k] for k in _ANON_USE_KEYS if k in u}
     gpus = list(j.get("gpus") or [])
@@ -1591,6 +1598,7 @@ def _anon_job(j: dict) -> dict:
         "excl": j.get("excl"),
         "use": clean_u,
         "acct": dict(j["acct"]) if isinstance(j.get("acct"), dict) else None,
+        "vrel": j.get("vrel"),                # 显存已让出的时刻（#582）：只是时刻，不带任务明细
     }
     if j.get("est_min") is not None:
         out["est_min"] = j["est_min"]
@@ -1727,6 +1735,25 @@ def _trim_done(rows: list[dict]) -> list[dict]:
     return sorted(rows, key=lambda r: r.get("t1") or 0)[-VIEW_DONE_MAX:]
 
 
+def _lite_plan_todo(nst: dict) -> None:
+    """lite 视图（HTTP）把推演与还会跑的清单换成页面用到的汇总（#603，管理员与普通用户共用，在各自脱敏之后做）：
+    plan.lanes[] 留车道字段、加 end（全部行最晚的 t1），jobs 只留在跑的行（按名找在跑任务的预计结束、共享清单按主机只算在跑的）；
+    todo[] 去掉逐行的 jobs、deps、gang，加 n（这条清单还会跑几行，在跑的在内）。原地改 nst（已是 _clean_host 的拷贝），不动 snap。"""
+    pl = nst.get("plan")
+    if isinstance(pl, dict) and isinstance(pl.get("lanes"), list):
+        lanes = []
+        for ln in pl["lanes"]:
+            if not isinstance(ln, dict):
+                continue
+            jobs = [j for j in ln.get("jobs") or [] if isinstance(j, dict)]
+            lanes.append({**{k: v for k, v in ln.items() if k != "jobs"},
+                          "end": max((j.get("t1") or 0 for j in jobs), default=0), "jobs": [j for j in jobs if j.get("run")]})
+        nst["plan"] = {**pl, "lanes": lanes}
+    if isinstance(nst.get("todo"), list):
+        nst["todo"] = [{**{k: v for k, v in t.items() if k not in ("jobs", "deps", "gang")}, "n": len(t.get("jobs") or [])}
+                       for t in nst["todo"] if isinstance(t, dict)]
+
+
 def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
                 keep_others: bool | None = None, exclude_projs: set[str] | None = None) -> dict:
     """共享/算力池/公共主机快照的唯一投影函数（#442/#479/#518/#528/#550，管理员与普通用户共用）：
@@ -1736,7 +1763,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
       保留各人各项目的真实在跑/排队/等待/推演/已完成/gpu_procs/share/overrides/work_disk/borrow 明细，不脱敏为他人占用；
       若传入 exclude_projs（仅在隐藏私有主机/他人个人共享机上运行的项目），从跨主机汇总的 status.share 中裁剪这些私有项目记账；
     - 两者均在视图层剥离前端零消费的后端内部字段（status.offers / status.pool_heads / status.reg_idle / status.dep_miss）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
-    - lite=True（HTTP 视图）剥离单机 24h 曲线 series（原非空时标 series_omitted=True，由 /api/host/<id>/series.json 按需拉取）；
+    - lite=True（HTTP 视图）剥离单机 24h 曲线 series（原非空时标 series_omitted=True，由 /api/host/<id>/series.json 按需拉取），
+      status.plan / status.todo 换成汇总（_lite_plan_todo，#603）；
     - 绝不原地修改共享 snap 及其嵌套结构。"""
     own_set = set(own or ())
     show_others = bool(admin) if keep_others is None else bool(admin and keep_others)
@@ -1808,6 +1836,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
             nst["watchdogs"] = None
         if not is_admin_borrow and isinstance(st.get("guest"), dict) and isinstance(st["guest"].get("back"), list) and st["guest"]["back"]:
             nst["guest"] = {**st["guest"], "back": ["对方正在使用"]}
+        if lite:
+            _lite_plan_todo(nst)
         nh["status"] = nst
         return nh
 
@@ -1874,6 +1904,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         nst["plan"] = pl
     if isinstance(st.get("voided"), list):
         nst["voided"] = [v for v in st["voided"] if isinstance(v, dict) and v.get("project") in own_set]
+    if isinstance(st.get("shared_lists"), list):   # 算力池共享清单（#581）每项带项目名与清单路径：只留本人项目的
+        nst["shared_lists"] = [x for x in st["shared_lists"] if isinstance(x, dict) and x.get("project") in own_set]
     # 前端零消费的后端内部字段在视图层彻底剔除（落盘 snapshot.json 不受影响，#518）
     nst.pop("dep_miss", None)
     nst.pop("offers", None)
@@ -1954,7 +1986,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         nst["watchdogs"] = None
     if not is_admin_borrow and isinstance(st.get("guest"), dict) and isinstance(st["guest"].get("back"), list) and st["guest"]["back"]:
         nst["guest"] = {**st["guest"], "back": ["对方正在使用"]}
-
+    if lite:
+        _lite_plan_todo(nst)
     nh["status"] = nst
     return nh
 
@@ -2514,7 +2547,7 @@ def _mark_omitted_cpu_occ(hosts: list[dict], raw_occ: dict, lite_occ: dict) -> N
 def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = False) -> dict:
     """看的人能看到的全局快照（#17、#211、#236、#442、#479、#528）：
     - lite=False（缺省）：返回完整权限投影（兼容既有单测、file:// 离线导出与 CLI）；
-    - lite=True（HTTP /、/overview.json、POST /collect）：剥离 hosts[].series（非空时标 series_omitted=True）、
+    - lite=True（HTTP /、/overview.json、POST /collect）：剥离 hosts[].series（非空时标 series_omitted=True）、hosts[].status.plan / todo 换成汇总（#603）、
       将 occ 裁剪为近 48 小时（VIEW_LITE_OCC_DAYS=2，附 occ_days=2）、剥离 disk.owners[].units 与 disk.hist
       （标 detail_omitted=True），由 3 个带签名 LRU 与强 ETag/304 的只读按需接口补全。
     - 管理员保留运维管理字段（fleet、disk（仅 ours 按本人/无主项目裁剪）、pool（保留全池架构/成员/权重/主机水位与聚合待放/nofit 计数，待放明细仅本人/无主项目）、

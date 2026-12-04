@@ -196,7 +196,8 @@ class AdmitTest(UnitBase):
         reqs = [big, self.rq("small", "b", 60, dur=10), self.rq("slow", "c", 30, dur=60), self.rq("hold_x", "d", 5)]
         out = self.m.admit(reqs, set(), self.m.POLICY, {}, self.NOW, place, shadow)
         self.assertEqual([(r["key"], pos["n"]) for r, _, pos in out], [("big", 1), ("slow", 2)])     # small 回填（10×1.2 分钟内跑完），占位任务不受屏障管
-        self.assertEqual(out[0][2], {"n": 1, "puse": 0.0, "focus": False, "ratio": 0.0, "barrier": True})
+        self.assertEqual(out[0][2], {"n": 1, "puse": 0.0, "focus": False, "ratio": 0.0, "barrier": True,
+                                     "until": round(self.NOW + cap)})                       # 推出的预计放行时刻记在屏障的排位上（fit 判回填照它，#592）
         self.assertEqual(out[1][2]["behind"], ["a", "big"])
         self.assertEqual(out[1][1], "让位：a 的 big 已等 31 分钟（等了 30 分钟以上的不再被越过；它预计 %s 能放行，这之前跑得完的才放）"
                          % self.m.now_str(self.NOW + cap)[5:16])
@@ -205,12 +206,55 @@ class AdmitTest(UnitBase):
         self.assertEqual(out[1][1], "让位：a 的 big 已等 31 分钟（等了 30 分钟以上的不再被越过）")       # 推不出何时放行：一律让位
         out = self.m.admit([big], set(), self.m.POLICY, {}, self.NOW, place, shadow)
         self.assertEqual((len(out), shadows), (1, ["big"]))                                 # 只有屏障自己：不推
+        self.assertNotIn("until", out[0][2])                                                # 没推就不写（真放行由 Worker.tick 补）
         out = self.m.admit([self.rq("big", "a", 100), self.rq("slow", "c", 30, dur=60)], set(), self.m.POLICY, {}, self.NOW, place)
         self.assertEqual([r["key"] for r, _, _ in out], ["big"])                            # 没等满 cap：不成屏障
         self.assertNotIn("barrier", out[0][2])
         place2 = lambda r: ("缺本地文件", False) if r["key"] == "big" else None             # 不是卡在资源上：等再久也不挡人
         out = self.m.admit([big, self.rq("slow", "c", 30, dur=60)], set(), self.m.POLICY, {}, self.NOW, place2)
         self.assertEqual([r["key"] for r, _, _ in out], ["big"])
+
+    def test_starving_request_goes_first(self):
+        # #586：公平份额更优先的 lo 每轮先放，腾出的显存总被它用掉，等了 19 小时的 geo 永远凑不够；
+        # 等满防饿死门槛（STARVE_S）后 geo 排到最前：放得下就先放，lo 的大行再看剩下的
+        room = [20.0]
+        need = {"geo": 19.0, "lo1": 16.0, "lo2": 4.6, "lo_short": 1.0}
+
+        def place(r):
+            if need[r["key"]] > room[0]:
+                return "没有可用显存", True
+            room[0] -= need[r["key"]]
+        reqs = [self.rq("geo", "g", 19 * 3600, dur=60), self.rq("lo1", "lo", 29 * 60, dur=92), self.rq("lo2", "lo", 60, dur=60)]
+        out = self.m.admit(reqs, set(), self.m.POLICY, {"lo": 1.0, "g": 40.0}, self.NOW, place, lambda r: self.NOW + 1800)
+        self.assertEqual([r["key"] for r, _, _ in out], ["lo1", "lo2"])                    # geo 先放（20 ≥ 19），lo 的两行剩 1 GiB 放不下
+        self.assertNotIn("starve", out[0][2])
+        # geo 自己也放不下时成屏障，前面的 lo 也只许回填：lo1 92 分钟跑不完让位，lo_short 10 分钟回填
+        room[0], need["geo"] = 18.0, 30.0
+        reqs = [self.rq("geo", "g", 19 * 3600, dur=60), self.rq("lo1", "lo", 29 * 60, dur=92), self.rq("lo_short", "lo", 60, dur=10)]
+        out = self.m.admit(reqs, set(), self.m.POLICY, {"lo": 1.0, "g": 40.0}, self.NOW, place, lambda r: self.NOW + 1800)
+        self.assertEqual([(r["key"], pos["n"]) for r, _, pos in out], [("geo", 1), ("lo1", 2)])
+        self.assertEqual((out[0][2]["barrier"], out[0][2]["starve"]), (True, 240))
+        self.assertEqual(out[1][2]["behind"], ["g", "geo"])
+        self.assertEqual(out[1][1], "让位：g 的 geo 已等 1140 分钟（等了 240 分钟以上的排到最前、谁都不再越过它；它预计 %s 能放行，这之前跑得完的才放）"
+                         % self.m.now_str(self.NOW + 1800)[5:16])
+        self.assertEqual(room[0], 17.0)
+
+    def test_starving_keeps_fair_order_and_skips_non_resource(self):
+        # 都等满门槛时之间仍按公平份额排；等满的不是卡在资源上（缺本地文件之类）不成屏障、不挡人；没等满的照旧按公平份额
+        order = []
+        place = lambda r: ("缺本地文件", False) if r["key"] == "g2" else order.append(r["key"])
+        reqs = [self.rq("g1", "g", 5 * 3600), self.rq("l1", "lo", 5 * 3600), self.rq("g2", "g", 6 * 3600), self.rq("l2", "lo", 60)]
+        out = self.m.admit(reqs, set(), self.m.POLICY, {"lo": 1.0, "g": 40.0}, self.NOW, place)
+        self.assertEqual(order, ["l1", "g1", "l2"])                                         # 等满的里 lo 用得少先；g 里先来的 g2 先轮到（不是资源，不挡）
+        self.assertEqual([(r["key"], pos.get("barrier")) for r, _, pos in out], [("g2", None)])
+        order.clear()
+        reqs = [self.rq("g1", "g", 3 * 3600), self.rq("l2", "lo", 60)]
+        self.m.admit(reqs, set(), self.m.POLICY, {"lo": 1.0, "g": 40.0}, self.NOW, place)
+        self.assertEqual(order, ["l2", "g1"])                                               # 不到门槛：照旧按公平份额
+        pol = dict(self.m.POLICY, cap=6 * 3600)                                             # 屏障门槛比 4 小时还长时，防饿死门槛跟着它
+        order.clear()
+        self.m.admit([self.rq("g1", "g", 5 * 3600), self.rq("l2", "lo", 60)], set(), pol, {"lo": 1.0, "g": 40.0}, self.NOW, place)
+        self.assertEqual((order, self.m.starve_s(pol)), (["l2", "g1"], 6 * 3600))
 
     def test_fits_before(self):
         f = self.m.fits_before

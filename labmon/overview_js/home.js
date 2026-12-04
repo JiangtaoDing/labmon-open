@@ -46,6 +46,48 @@ function logTabs(f) {
 }
 const dayName = t => { const d = new Date(t * 1000), n = new Date(); return (d.toDateString() === n.toDateString() ? "今天 · " : "") + `${tsMD(t)} 周${"日一二三四五六"[d.getDay()]}`; };
 const LOGKEEP = "问题报告、掉线与恢复、平台操作、登录退出、主机清单与人员的改动、租期、保活守护、共享盘告警、看板自身的采集出错保留一年；队列与 worker 的保留 30 天。";
+// 记录页的列表按天一块（.lgblk：这天的表头加 recList），#lglist 归脚本管（data-own），render 的局部更新不碰它（#604）。
+// 每次 render 之后 logSync 按天对齐：签名没变的块原样留着，变了的块内部经 morphHtml 局部更新（行带 data-mk，只插新来的），新的天插入、没了的删掉。
+// 来了新的一轮只动最前面那天，「加载更早」只动末尾；签名要包住影响这块输出的全部状态（行、展开、处置浮窗、服务器名与使用人、项目、哪几行正是开着的抽屉），漏一项就会显示旧的
+function logDays(f) {
+  const ctx = JSON.stringify([f.host || "", LIVE, !!ME?.admin, D.hosts.map(h => [h.id, h.label]), D.fleet ? [...D.fleet.servers, ...D.fleet.mine].map(x => [x.id, x.holder]) : 0,
+    Object.keys(fops().people || {}), D.projects.map(p => [p.id, p.title]), D.proj_meta || 0, D.colors, D.event_kinds || 0]);
+  const out = [], pop = POP?.k === "rtriage" ? JSON.stringify([POP.draft, POP.err, POP.busy]) : "";
+  const here = location.hash.startsWith("#/log") ? null : location.hash;        // 开着抽屉：指向它的那几行不再是链接（recTarget），只标这几行
+  let day = null, cur = null;
+  for (const e of LOG.rows) {
+    const d = new Date(e.t * 1000).toDateString();
+    if (d !== day) { day = d; out.push(cur = {k: d, rows: [], sig: [ctx, dayName(e.t)]}); }
+    const k = rowKey(e);
+    cur.rows.push(e);
+    cur.sig.push(k + (REXP.has(k) ? "\n+" : "") + (here && recDest(e) === here ? "\n=" : "") + (e.report_id ? "\n" + JSON.stringify(e.triage || 0) + (pop && POP.id === e.report_id ? pop : "") : ""));
+  }
+  for (const d of out) d.sig = d.sig.join("\n");
+  return out;
+}
+const logInner = (d, f) => `<div class="lgday"><b>${dayName(d.rows[0].t)}</b><span class="sm mut">${d.rows.length} 条</span></div>` + recList(d.rows, {showHost: !f.host, day: true});
+const logBlock = (d, f) => `<section class="lgblk" data-mk="d:${esc(d.k)}">${logInner(d, f)}</section>`;
+function logSync(f) {
+  const box = MORPH_OK && LOG?.rows && document.getElementById("lglist");
+  if (!box) return;
+  const days = logDays(f);
+  if (!box.firstElementChild) {                        // 刚整块写过（换页、换筛选）：一次写进去
+    box.innerHTML = days.map(d => logBlock(d, f)).join("");
+    days.forEach((d, i) => { box.children[i]._sig = d.sig; });
+    return;
+  }
+  const have = new Map([...box.children].map(el => [el.getAttribute("data-mk"), el]));
+  let at = box.firstElementChild;
+  for (const d of days) {
+    const k = "d:" + d.k;
+    let el = have.get(k);
+    if (el) { have.delete(k); if (el._sig !== d.sig) { morphHtml(el, logInner(d, f)); el._sig = d.sig; } }
+    else { const t = document.createElement("template"); t.innerHTML = logBlock(d, f); el = t.content.firstElementChild; el._sig = d.sig; }
+    if (el === at) at = at.nextElementSibling;
+    else box.insertBefore(el, at);
+  }
+  for (const el of have.values()) el.remove();
+}
 function logPage(f) {
   if (!LIVE) return `<div class="card"><div class="empty">记录要经看板服务（labmon serve）打开才看得到。</div></div>`;
   const key = new URLSearchParams(f).toString();
@@ -71,14 +113,7 @@ function logPage(f) {
   s += `<div class="card rlog${L.stale ? " stale" : ""}">`;
   if (!L.rows) return s + `<div class="empty">读取中…</div></div>`;
   if (!L.rows.length) s += `<div class="empty" style="padding:14px 0">${key ? "没有符合筛选的记录。" : "还没有记录。"}</div>`;
-  let day = null, grp = [];
-  const flush = () => { if (grp.length) s += `<div class="lgday"><b>${dayName(grp[0].t)}</b><span class="sm mut">${grp.length} 条</span></div>` + recList(grp, {showHost: !f.host, day: true}); };
-  for (const e of L.rows) {
-    const d = new Date(e.t * 1000).toDateString();
-    if (d !== day) { flush(); day = d; grp = []; }
-    grp.push(e);
-  }
-  flush();
+  s += `<div id="lglist" data-own>${MORPH_OK ? "" : logDays(f).map(d => logBlock(d, f)).join("")}</div>`;   // 列表由 render 之后的 logSync 填；DOM 桩里没有真 DOM，直接内联
   if (L.more) s += `<div class="lgmore"><button class="btn" data-lg="more" ${L.busy ? "disabled" : ""}>${L.busy ? "读取中…" : "加载更早"}</button></div>`;
   if (L.err) s += `<div class="rn-err">${esc(L.err)}</div>`;
   return s + `</div>`;
@@ -146,7 +181,7 @@ function home() {
   const U = utilText(utilAvg(gu.map(g => gpuBusy(g.h, g.i)), gu.map(g => g.util))), now = D.generated;
   const lease = D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0];
   // 全部跑完：worker 推演里最晚的结束（与任务卡标题、项目表同一来源）
-  const fin = D.hosts.flatMap(h => planLanes(h).flatMap(l => l.jobs.map(j => ({p: l.project, t1: j.t1 || 0})))).sort((a, b) => b.t1 - a.t1)[0];
+  const fin = D.hosts.flatMap(h => planLanes(h).map(l => ({p: l.project, t1: laneEnd(l)}))).sort((a, b) => b.t1 - a.t1)[0];
   const last = fin && fin.t1 > now ? fin : null;
   const mk = D.projects.flatMap(p => (p.markers || []).map(m => ({...m, p}))).filter(m => m.ts > now).sort((a, b) => a.ts - b.ts)[0];   // 几个项目时写明是谁的
   const na = al.length + fal.length + pal.length;
@@ -230,7 +265,7 @@ function home() {
     const body = info
       ? `${hostGpuBlock(h, gs)}<div class="hc-res">${cpuSpan}${memSpan}${diskSpan}</div>`
       : `<div class="hc-off-msg sm">${h.error && opL ? `<span class="mut" ${tip(hostOpTip(h))}>${esc(opL)}，完成后自动恢复</span>` : h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : `<span class="mut">${h.lan_off ? "不在内网，暂停采集" : "等待首次采集"}</span>`}</div>`;
-    return `<div class="hc${!info || !h.worker_up ? " off" : ""}" tabindex="0" role="button" data-go="${esc(DH.host(h.id))}" aria-label="${esc(h.label)} 的详情">
+    return `<div class="hc${!info || (!h.worker_up && !h.worker_slow) ? " off" : ""}" tabindex="0" role="button" data-go="${esc(DH.host(h.id))}" aria-label="${esc(h.label)} 的详情">
       <div class="hc-hd"><div class="hc-t"><span class="cdot" style="background:${hostDot(h)}"></span><b class="hc-name">${esc(h.label)}</b>${h.ephemeral ? " " + ephemeralBadge(h) : standaloneBadge(h, {tr: true})}${autoTag}${poolTag}</div><div class="hc-st">${wrkOk ? "" : workerBadge(h)}</div><div class="hc-meta">${jobSum}${leaseBody ? `<span class="hc-lease nw" ${leaseTip}>${leaseBody}</span>` : ""}</div></div>
       ${body}</div>`;
   };
@@ -288,7 +323,7 @@ function home() {
       })()
       : "主机清单里没有在用的主机。"}</div>`) + `${cleanBanner}${releasedFold}</div>`;
   s += poolSummaryCard() + schedCard() + tasksCard(D.hosts, jobs, allw, true);
-  const pEnd = id => Math.max(0, ...D.hosts.flatMap(h => planLanes(h).filter(l => l.project === id).flatMap(l => l.jobs.map(j => j.t1 || 0))));   // 这个项目在各主机推演里最晚的结束
+  const pEnd = id => Math.max(0, ...D.hosts.flatMap(h => planLanes(h).filter(l => l.project === id).map(l => laneEnd(l))));   // 这个项目在各主机推演里最晚的结束
   s += `<div class="card"><div class="chd"><b>项目</b></div><div class="scroll"><table class="projtbl"><tr class="m-hd"><th>项目</th><th>更新</th><th>预计全部跑完</th><th>下一个里程碑</th><th>告警</th></tr>` +
     (D.projects.map(p => { const m = (p.markers || []).filter(x => x.ts > now).sort((a, b) => a.ts - b.ts)[0];
       return `<tr class="link" tabindex="0" data-go="#/p/${encodeURIComponent(p.id)}"><td><span class="dot" style="background:${color(p.id)}"></span> ${esc(p.title || p.id)}</td>
@@ -355,7 +390,11 @@ function svcCard() {
     + `</div></details></div>`;
 }
 // worker 推演（status.plan）：各车道的任务何时开始结束。planEnd 是这台最晚的结束；stuckWhy 是等待中的任务排不上的原因（它那条车道的 stuck：队列按目录与清单认，单元按项目）
-const planLanes = h => h.status?.plan?.lanes || [], planEnd = h => Math.max(0, ...planLanes(h).flatMap(l => l.jobs.map(j => j.t1 || 0)));
+// 共享清单（l.shared，#581）的积压只记在池里那台推演机的推演里、由哪台认领还不定：全局与项目的“全部跑完”照算一次，按主机算（租期）时只算本机在跑的
+// laneEnd 是一条车道最晚的结束（own：共享清单只算在跑的）：/overview.json 的车道带汇总 end、jobs 只留在跑的行（users._lite_plan_todo，#603）；离线导出是全量、按行算
+const planLanes = h => h.status?.plan?.lanes || [], jobsEnd = js => Math.max(0, ...js.map(j => j.t1 || 0));
+const laneEnd = (l, own) => own && l.shared ? jobsEnd(l.jobs.filter(j => j.run)) : l.end ?? jobsEnd(l.jobs);
+const planEnd = (h, own) => Math.max(0, ...planLanes(h).map(l => laneEnd(l, own)));
 const stuckWhy = x => planLanes(x.h).find(l => l.kind === "slot" ? x.kind === "slot" && l.project === x.project : l.root === x.root && l.queue === x.queue)?.stuck;
 // worker 状态里的一条队列（推演的车道、等待项、borrow.late：有 root、queue）对应快照里 projects[].lanes 的那一条（有 label，交给 laneName）；
 // 对不上的（没接入看板的项目）用队列名
@@ -366,7 +405,7 @@ function tasksCard(hs, jobs, allw, showHost) {
   const qs = hs.flatMap(h => h.status?.queues || []), qn = qs.filter(q => !q.empty).length, qe = qs.length - qn;
   const waits = allw.filter(w => w.name);
   // 全部跑完：推演里最晚的结束；排到租期之后的主机标红，推演里排不上的车道单独写
-  const end = Math.max(0, ...hs.map(planEnd)), late = hs.filter(h => h.lease_end && planEnd(h) > h.lease_end);
+  const end = Math.max(0, ...hs.map(h => planEnd(h))), late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end);
   const stuck = hs.flatMap(h => planLanes(h).filter(l => l.stuck).map(l => `${projName(l.project, {always: true, plain: true})}${laneName(laneOf(h, l), hs)}：${l.stuck}`));
   const head = [`运行 ${jobs.length}`, `等待 ${waits.length}`, `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>`,
     end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
@@ -374,10 +413,23 @@ function tasksCard(hs, jobs, allw, showHost) {
   TLH = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted)) ? {hs, showHost} : null;
   return `<div class="card"><div class="chd wrap"><b>任务</b><span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
-      ${TLH ? `<span id="tlbar"></span>` : ""}</div>
-    ${TLH ? `<div class="tl-ctl" id="tlctl"></div><div class="sm" id="tllegend"></div><div id="tlbox"></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}"></div>` : ""}${jobsTable(jobs, showHost)}
-    ${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost)}` : ""}</div>`;
+      ${TLH ? `<span id="tlbar" data-own></span>` : ""}</div>
+    ${TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : ""}${jobsTable(jobs, showHost, hs.length > 1)}
+    ${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost, hs.length > 1)}` : ""}</div>`;
 }
+// 总览任务卡的行数上限（#605）：等待表每台主机先列排位最前的 TK_WAIT 条，在跑表超过 TK_RUN 行时先列前 TK_RUN 行（按主机顺序）；
+// 要人看的行一直列（tkPinW、tkPinJ）。其余折成一行「还有 M 条」，点「展开」才拼（展开记在 cardOpen 的 tk:…，同收起）；只多藏一行时不折。
+// 主机页的任务卡只一台，不折：它就是完整明细
+const TK_WAIT = 3, TK_RUN = 30;
+const tkPinW = x => !!(x.miss || (x.dep && x.dep !== "wait") || x.cpu_wait);          // 缺本地文件补不了、依赖失败、因 CPU 被挡（与 alertsOf 同一组字段）
+const tkPinJ = j => !isOtherJob(j) && (OPEN.has(jobKey(j)) || !!(j.excl && j.use?.with_gpu?.length) || etaOf(j)?.rem < 0);   // 展开着的、独占被打扰、超时
+function tkFold(rows, n, pin, k) {
+  if (rows.length <= n + 1) return {rows, hid: 0, open: false};
+  const show = rows.filter((x, i) => i < n || pin(x)), hid = rows.length - show.length, open = !!ST.get("cardOpen", {})["tk:" + k];
+  return hid < 2 ? {rows, hid: 0, open: false} : {rows: open ? rows : show, hid, open};
+}
+// 折叠行：没展开时「还有 M 条…」+「展开」，展开着时「收起」；窄屏按 m-empty 整行显示
+const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empty tkmore" data-mk="tm:${esc(k)}"><td colspan="${cols}" class="sm mut">${f.open ? "" : `${what}还有 ${f.hid} 条 · `}<button class="lnk" type="button" data-tkopen="${esc(k)}" aria-expanded="${f.open}">${f.open ? "收起" : "展开"}</button>${link}</td></tr>`;
 
 // 任务卡里的占用时间线（common.js 的时间线引擎）：每台主机每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色。已跑的是工作台存的用量记录，往后是 worker 推演（overview.occupancy）。
 // TLH 是 tasksCard 定的这次画哪些主机；render 之后调；TL_POOL 记总览时间线按算力池筛选的当前组（"" 全部、"__other__" 未入池、或 pool_id）
@@ -460,7 +512,7 @@ tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), 
     return tlSpan(xs.map(x => x.t0), [...xs.map(x => x.t1), ...hs.map(h => h.lease_end).filter(Boolean), ...hs.map(ephemeralTtlEnd).filter(Boolean)]); },
   near: () => (TLH?.hs || []).flatMap(h => occOf(h.id)).map(x => [x.t0, x.t1, x.st === "run" || x.st === "plan"])});
 function drawTimeline() {
-  const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH) return;
+  const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH || tlBusy()) return;     // 拖着、滚着时先不画，停下再画（#602）
   tlBind(box); tlFrame();
   ensureOverviewOcc();
   const pGroups = TLH.showHost ? groupHostsByPool(TLH.hs) : [];
@@ -585,9 +637,10 @@ function etaOf(j) {
   return null;
 }
 
-function jobsTable(rows, showHost) {
+function jobsTable(rows, showHost, fold = false) {
   if (!rows.length) return `<div class="empty">没有任务在跑。</div>`;
-  const n = showHost ? 10 : 9;
+  const n = showHost ? 10 : 9, f = fold ? tkFold(rows, TK_RUN, tkPinJ, "run") : {rows, hid: 0};
+  rows = f.rows;
   return `<div class="scroll"><table class="jobtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>进度</th><th>预计结束</th><th class="r">已运行</th><th>GPU</th>
     <th class="r">显存 GiB</th><th class="r">内存 GiB</th><th class="r">核</th></tr>` + rows.map(j => {
     const h = j.h, idx = Object.fromEntries((h?.status?.info?.gpus || []).map(g => [g.uuid, g.i]));
@@ -604,15 +657,15 @@ function jobsTable(rows, showHost) {
       : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: barBg, cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw">估</span></div>` : `<span class="mut">—</span>`;
     const eta = e ? `<span class="nw" ${tip("依据：" + e.src)}>${e.rem < 0 ? `<span style="color:var(--warn)">超时 ${dur(-e.rem)}</span>` : `剩 ${dur(e.rem)} · ${tsHM(e.ts)}`}</span>` : `<span class="mut">—</span>`;
     const nameHtml = anon ? `<span class="nw mut">他人占用</span>` : `<span class="nw">${esc(j.name)}</span>`;
-    const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}"`;
+    const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）
     let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameHtml} ${old}${ex}</td>
       ${showHost ? `<td class="nw"><a href="#/host/${encodeURIComponent(h.id)}">${esc(hostShort(h))}</a></td>` : ""}
       <td>${prog}</td><td class="sm">${eta}</td><td class="r">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm">${(j.gpus || []).map(x => idx[x] ?? "?").join(",") || "—"}</td>
       <td class="r">${mb2g(u.vram)} <span class="mut">/ ${mb2g(u.vram_peak)}</span></td>
       <td class="r">${g1(u.ram)} <span class="mut">/ ${g1(u.ram_peak)}</span></td><td class="r">${g1(u.cores)}</td></tr>`;
-    if (open) tr += `<tr class="detail"><td colspan="${n}">${jobDetail(j)}</td></tr>`;
+    if (open) tr += `<tr class="detail" data-mk="jd:${esc(key)}"><td colspan="${n}">${jobDetail(j)}</td></tr>`;
     return tr;
-  }).join("") + `</table></div>`;
+  }).join("") + tkMore("run", f, n, "在跑的") + `</table></div>`;
 }
 
 // 任务的 CPU 与读写（运行中的 use、跑完的用量行同一套字段）：峰值是 1 分钟窗口的；读写是 read/write 的量，共享盘与命中页缓存的都算
@@ -641,7 +694,7 @@ function jobDetail(j) {
       : e ? `${p.progress ? `暂无速度（进度 ${esc(p.progress[0])}/${esc(p.progress[1])}）` : "没有进度行"}，预计结束依据：${esc(e.src)}` : "—"],
     ["同卡", wg.length ? esc(wg.join("、")) : "无"], ["同机", wh.length ? esc(wh.join("、")) : "无"],
   ];
-  if (j.est) kv.push(["记账", `内存 ${g1(j.acct?.ram)} GiB、显存 ${mb2g(j.acct?.vram)} GiB${j.acct?.cpu != null ? `、CPU ${g1(j.acct.cpu)} 核` : ""}（内存、显存 = max(估计值, 实测)；CPU 开跑满 3 分钟后按近 3 分钟窗口核数回收；估计 ${esc(estText(j.est))}）`]);
+  if (j.est) kv.push(["记账", `内存 ${g1(j.acct?.ram)} GiB、显存 ${mb2g(j.acct?.vram)} GiB${j.acct?.cpu != null ? `、CPU ${g1(j.acct.cpu)} 核` : ""}${j.vrel ? `，显存已让出（GPU 段 ${tsNear(j.vrel)} 结束）` : ""}（内存、显存 = max(估计值, 实测)；用卡的进程都退出满 3 分钟、同类近几次 GPU 段结束后都没再回卡时，显存按实测让出；CPU 开跑满 3 分钟后按近 3 分钟窗口核数回收；估计 ${esc(estText(j.est))}）`]);
   if (j.tag || j.stop) kv.push(["tag / 停法", `${esc(j.tag || "—")} / ${esc(j.stop || "—")}`]);
   if (u.rd != null || u.cores_peak != null) kv.push(["CPU 与读写", [`此刻 ${g1(u.cores)} 核、读 ${g1(u.rd)} / 写 ${g1(u.wr)} MiB/s`, ioText(u)].filter(Boolean).join("；")]);
   if (hintText(j)) kv.push(["资源提示", `${esc(hintText(j))} <span class="mut">（${HINT_NOTE}）</span>`]);
@@ -650,17 +703,24 @@ function jobDetail(j) {
     + (visibleProject(j.link) ? `<div class="sm" style="margin-top:6px"><a href="#/p/${encodeURIComponent(j.link)}">在项目页看 →</a></div>` : "");
 }
 
-function waitingTable(w, showHost) {
+function waitingTable(w, showHost, fold = false) {
   // 两种：任务在等资源（有任务名），整条队列受阻（被旧 gpu_queue 占着、暂停、目录不在）
-  // 同一台主机按 worker 的排位（admit）排，被临时指令挡住的（没有排位）放后面
+  // 同一台主机按 worker 的排位（admit）排，被临时指令挡住的（没有排位）放后面；fold（总览）时每台只列前 TK_WAIT 条，其余折起（#605）
   const hi = x => D.hosts.findIndex(h => h.id === x.h?.id), jobs = w.filter(x => x.name).sort((a, b) => hi(a) - hi(b) || (a.pos?.n ?? 1e9) - (b.pos?.n ?? 1e9));
   const qs = w.filter(x => !x.name);
   if (!w.length) return `<div class="empty">没有在等的任务。</div>`;
-  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>` + jobs.map(x => `<tr>
+  const groups = [];
+  for (const x of jobs) { const g = groups.at(-1); if (g && g.h === x.h) g.rows.push(x); else groups.push({h: x.h, rows: [x]}); }
+  const cols = showHost ? 7 : 6;
+  const row = x => `<tr data-mk="w:${esc([x.h?.id, x.root, x.queue, x.name].map(v => v ?? "").join("|"))}">
     <td class="sm nw" ${tip(rankTip(x, jobs))}>${x.pos ? `第 ${x.pos.n}${x.pos.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}` : `<span class="mut">—</span>`}</td><td>${projCell(x)}</td>
     <td ${x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : ""}>${esc(x.name)}${x.kind === "slot" ? ` <span class="badge b-mute">单元</span>` : ""}${x.excl ? ` <span class="badge b-warn">独占</span>` : ""}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}
     <td class="sm mut">${esc(x.why)}</td><td class="r sm">${x.since ? dur(D.generated - x.since) : "—"}</td>
-    <td class="sm nw" ${x.start ? "" : tip(x.pos || x.dep ? `推演里排不上${stuckWhy(x) ? "：" + stuckWhy(x) : ""}` : "被临时指令挡住的不推演")}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td></tr>`).join("") + `</table></div>`
+    <td class="sm nw" ${x.start ? "" : tip(x.pos || x.dep ? `推演里排不上${stuckWhy(x) ? "：" + stuckWhy(x) : ""}` : "被临时指令挡住的不推演")}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td></tr>`;
+  const grp = g => { const k = "w:" + (g.h?.id ?? ""), f = fold ? tkFold(g.rows, TK_WAIT, tkPinW, k) : {rows: g.rows, hid: 0};
+    return f.rows.map(row).join("") + tkMore(k, f, cols, `${esc(hostShort(g.h))} `, g.h ? ` · <a href="#/host/${encodeURIComponent(g.h.id)}">看主机页</a>` : ""); };
+  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>`
+    + groups.map(grp).join("") + `</table></div>`
     : `<div class="empty">没有任务在等资源。</div>`;
   if (qs.length) s += `<div class="sub">队列受阻</div><div class="scroll"><table class="waittbl wqtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>队列</th>${showHost ? "<th>主机</th>" : ""}<th>原因</th></tr>` + qs.map(x => `<tr><td>${projCell(x)}</td>
     <td class="sm">${esc(x.queue.replace(/^jobs\//, ""))}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}<td class="sm mut">${esc(x.why)}</td></tr>`).join("") + `</table></div>`;

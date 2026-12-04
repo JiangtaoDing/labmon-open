@@ -601,10 +601,17 @@ def stopped_blocks_relaunch(stopped: str | None, *, member_auto: bool = False) -
     return not member_auto
 
 
+def worker_on(h: dict | None) -> bool:
+    """工作台快照里这台的 worker 进程在不在的唯一判定（#614）：状态新鲜（worker_up），或进程在、只是单轮慢（overview.worker_slow，#599）。
+    连不上、状态过期且进程不在（或没核实）都算不在。看「worker 在不在管事」的都用它（api 的 status 写运行中、collect 判登记车道有没有 worker 在管）。"""
+    return bool(h and (h.get("worker_up") or h.get("worker_slow")))
+
+
 def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_rec=None) -> dict:
     """单台主机此刻自动拉起 worker 的唯一状态判定（overview.relaunch 与 config.member_manage_state 共用，#236）。
     返回 {can_relaunch, blocked, code, why}：
     - running：worker 正常运行中；
+    - slow：worker 进程在、只是这一轮还没写完状态（#599），不拉起也不算受阻；
     - pending：可自动拉起，等待下一次拉起；
     - relaunch_failed：可自动拉起，但最近一次拉起退出码非 0（等待冷却后重试）；
     - manual_stopped / ssh_error / status_error / lan_off / not_auto / ephemeral：当前阻断或不自动拉起。"""
@@ -614,6 +621,10 @@ def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_
         return {"can_relaunch": False, "blocked": False, "code": "ephemeral", "why": "临时主机不自动拉起"}
     if h.get("worker_up") and (h.get("status") or member_auto):
         return {"can_relaunch": False, "blocked": False, "code": "running", "why": "worker 运行中"}
+    if h.get("worker_slow"):                 # 进程在、这一轮还没写完状态（overview.worker_slow，#599）：替换也要等它这一轮跑完，不拉
+        st_t = (h.get("status") or {}).get("t")
+        return {"can_relaunch": False, "blocked": False, "code": "slow",
+                "why": "worker 在但这一轮慢（" + (f"状态停在 {fmt_time(st_t)}" if st_t else "还没写出状态") + "），不替换"}
     is_ma = bool(h.get("member_auto")) if member_auto is None else bool(member_auto)
     auto = bool(h.get("auto")) if "auto" in h else is_ma
     if not auto:
@@ -1247,7 +1258,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights")
+POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "shared")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove"})
 _UNSET = object()
 
@@ -1273,7 +1284,7 @@ def _last_pool_end(lines: list[str]) -> int:
 
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
-              exclusive: bool = True, user_root_prefix=_UNSET, member_weights=_UNSET,
+              exclusive: bool = True, user_root_prefix=_UNSET, member_weights=_UNSET, shared=_UNSET,
               create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
     """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330/#455，唯一落盘入口）：
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
@@ -1306,6 +1317,8 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
             raise ConfigError(f"池成员账号不存在：{'、'.join(missing)}（请先在「组内服务器 → 人员」开通账号）")
     if not isinstance(exclusive, bool):
         raise ConfigError("提交模式 exclusive 要是布尔值")
+    if shared is not _UNSET and not isinstance(shared, bool):
+        raise ConfigError("共享队列 shared 要是布尔值")
     norm_urp = _UNSET
     if user_root_prefix is not _UNSET:
         if user_root_prefix is None:
@@ -1354,6 +1367,8 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         kv["user_root_prefix"] = norm_urp
     if norm_mw is not _UNSET:
         kv["member_weights"] = norm_mw
+    if shared is not _UNSET:                     # 共享队列（#581）：关着时不写这一行（缺省 false）
+        kv["shared"] = True if shared else None
     if create:
         if any(re.match(r"\s*%s\s*=" % re.escape(pid), l) for s, end, _ in _blocks(lines, "[pools]") for l in lines[s + 1:end]):
             raise ConfigError(f"{p} 里 [pools] 已含 {pid} 内联定义，请先清理或改写成 [pools.{pid}] 段")
@@ -1398,7 +1413,8 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     mem_txt = "全部用户" if norm_members == ["*"] else ("、".join(norm_members) if norm_members else "仅管理员")
     mw_saved = saved.get("member_weights") or {}
     mw_txt = f"，权重：{'、'.join(f'{k}×{v:g}' for k, v in sorted(mw_saved.items()))}" if mw_saved else ""
-    why = f"{by} {action}了共有算力池「{saved['label']}」（{saved['host_id']}，{mode_txt}，主机：{'、'.join(norm_hosts)}，成员：{mem_txt}{mw_txt}）"
+    sh_txt = "，共享队列" if saved.get("shared") else ""
+    why = f"{by} {action}了共有算力池「{saved['label']}」（{saved['host_id']}，{mode_txt}{sh_txt}，主机：{'、'.join(norm_hosts)}，成员：{mem_txt}{mw_txt}）"
     _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
     removed_hosts = [h for h in (existing.get(pid) or {}).get("hosts", []) if h not in norm_hosts] if not create else []
     extra = f"；移出主机 {'、'.join(removed_hosts)} 上待跑的本池清单将在下一轮自动撤离（不中断在跑任务）" if removed_hosts else ""
@@ -1456,7 +1472,7 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
 
 def pools(data: dict | None = None) -> dict[str, dict]:
     """共有型算力池配置解析与强校验唯一实现（hosts.toml 的 [pools.<id>]，#212，热读取免重启）。
-    返回 {pid: {id, host_id, label, hosts, active_hosts, members, exclusive, worker_home}}（保序）。
+    返回 {pid: {id, host_id, label, hosts, active_hosts, members, exclusive, shared, worker_home}}（保序）；shared 是共享队列模式（#581，生产入口未开放前只认 false）。
     强校验：
     - 池 id 匹配 POOL_ID_RE，且不得与任何 [[hosts]] 或 [[fleet.servers]] 的 id 重名；
     - hosts 必选非空，每台须在 [[hosts]] 声明、满足 share_host（非看板本机与回环 SSH）、非独立主机、非借用主机；
@@ -1553,6 +1569,12 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         excl = sec.get("exclusive", True)
         if not isinstance(excl, bool):
             raise ConfigError(f"{hf} 的 [pools.{pid}] exclusive 要写 true 或 false")
+        shared = sec.get("shared", False)
+        if not isinstance(shared, bool):
+            raise ConfigError(f"{hf} 的 [pools.{pid}] shared 要写 true 或 false")
+        agents = [hid for hid in hids if is_agent(host_by[hid])]
+        if shared and agents:                    # 出站 Agent 主机的 worker 不在共享盘上逐行认领（Agent 侧 queue retry 不认 .verify），共享队列只给共享 worker_home 的常驻主机（#581）
+            raise ConfigError(f"{hf} 的 [pools.{pid}] shared：池里有出站 Agent 主机（{'、'.join(agents)}），这种池暂不支持共享队列")
         lbl = sec.get("label")
         if lbl is not None and (not isinstance(lbl, str) or not lbl.strip()):
             raise ConfigError(f"{hf} 的 [pools.{pid}] label 要写非空字符串")
@@ -1568,6 +1590,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             "members": members,
             "member_weights": mw,
             "exclusive": excl,
+            "shared": shared,
             "worker_home": wh,
             "user_root_prefix": urp,
         }

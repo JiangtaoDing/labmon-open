@@ -26,6 +26,7 @@ const MODULES = [
   "./checks/ephemeral.js",
   "./checks/mobile.js",
   "./checks/help.js",
+  "./checks/morph.js",
 ];
 
 for (const mod of MODULES) {

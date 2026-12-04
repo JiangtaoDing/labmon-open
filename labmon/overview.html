@@ -388,7 +388,9 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .rlog.stale .rl { opacity: .55; transition: opacity .15s; }
 .lgday { position: sticky; top: var(--toph, 0px); z-index: 1; display: flex; gap: 8px; align-items: baseline; margin: 0 -12px 2px; padding: 10px 12px 6px;
          background: var(--card); border-bottom: 1px solid var(--line); font-size: 12.5px; }
-.lgday:first-child { border-radius: 10px 10px 0 0; }
+.lgblk:first-child .lgday { border-radius: 10px 10px 0 0; }
+.lgblk { margin: 0 -12px; padding: 0 12px; content-visibility: auto; contain-intrinsic-size: auto 600px; }     /* 一天一块：翻得深时屏幕外的几天不排版（#604） */
+.lgblk:has(.pop) { content-visibility: visible; }      /* 这天开着处置浮窗：解除包含，浮窗不被这块裁掉，窄屏贴底仍以视口为准 */
 .rlog .rl { padding: 4px 0 8px; }
 .lgmore { display: flex; justify-content: center; padding: 6px 0 10px; }
 [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -736,6 +738,8 @@ svg text { font-size: 11px; fill: var(--muted); }
 .chd.wrap { flex-wrap: wrap; }
 .pg + .pg { margin-top: 16px; }
 .pg-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 2px 0 8px; }
+.pg-off { margin-top: 10px; }
+.pg-off > summary { display: flex; align-items: center; gap: 4px; cursor: pointer; }   /* 池已开满时收起的已关机卡（#591） */
 .fwall { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(268px, 100%), 1fr)); gap: 10px; }   /* 最窄 268px：地址、名字与「只有保活」这样的状态标签并排放得下，不省略 */
 .fc { position: relative; display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px;
       background: var(--card); color: inherit; font: inherit; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: border-color .15s, box-shadow .15s, transform .1s; }

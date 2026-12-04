@@ -112,9 +112,16 @@ class DepsMixin:
             seen.add(q["key"])
             run = self.lane(q["key"])             # 在跑的（并行清单有几行，#147）
             cur = [j["name"] for j in run]
-            ms, left = _Q.rows_left(q["state"], c[1], cur)
+            # 共享清单别的主机认领着的行在那台的 todo 里（#581）；所在主机失联（状态过期或 worker stop 过、看板没说归还）的冻结着，那台的 todo 可能已读不到，
+            # 这里照样列（frozen，依赖按还会跑认、不报找不到；offers 不挪）
+            cl = _Q.claims(q, cur)
+            frozen = [x[0] for x in cl if x[3] and x[3] != self.host and x[3] not in self.peer_st and x[3] not in self.gone]
+            ms, left = _Q.rows_left(q["state"], c[1], cur + [x[0] for x in cl if x[0] not in frozen])
             ms = ms or set()
+            # 待核验的行（#581）：依赖照样按还会跑认，但项目方重试之前不会开跑，推演不排它（rows_left 的 skip_verify）；另列出来，offers 不挪、不算进整批
+            verify = [n for n, _ in left if n + _P.VERIFY_EXT in ms]
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {}, **({"pool": q["pool"]} if q.get("pool") else {}),
+                  **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
                   "held": "paused" if "paused" in ms else (self.override_hit({"project": q["project"]}, ("pause",))
                                                            or self.override_hit({"project": q["project"]}, ("drain",)) or [None])[0]}
@@ -144,6 +151,22 @@ class DepsMixin:
                   "gang": {j["name"]: [j["gang"], j.get("gn")]} if j.get("gang") else {}, "held": None} for j in extra]
         self.marks, self.todo, self.gang_local = marks, todo, gl
 
+    def hist_last(self):
+        """各任务最近一次跑完的结果 {(项目, 任务): (done|failed, 结束时刻)}：用量历史按结束时刻排好，后面的盖前面的；
+        看板转送的跨机历史（shared_hist）、停下重排的与作废的不算。只把新行并进去（hist_since，#612），历史整份重建过才从头扫。"""
+        new, self.hlast_at = self.hist_since(getattr(self, "hlast_at", None))
+        if new is None:
+            self.hlast, new = {}, self.hist
+        last = self.hlast
+        for h in new:
+            if h.get("shared_hist") or h.get("requeued") or h.get("void"):
+                continue
+            k, t = (h.get("project"), h.get("name")), h.get("t1") or 0
+            if k in last and last[k][1] > t:          # 晚到的、结束更早的旧行不盖
+                continue
+            last[k] = ("done" if h.get("rc") == "0" else "failed", t)
+        return last
+
     def dep_state(self, queues, now, reqs=()):
         """各任务此刻的状态 {(项目, 任务): pending|done|failed}（self.dep_idx，跑失败的另记 self.dead），依赖的放行判定（dep_block）与推演都按它。依次：
         - pending：还会跑的：本机清单里没标完的、在跑的（list_state），别的主机状态里的 todo（peers；那台 worker 不在、又没 worker stop 的
@@ -160,12 +183,7 @@ class DepsMixin:
                 and not any(ln.get("deps") or ln.get("gang") for _, _, _, ln in self.peer_todo)):
             self.dep_idx, self.dead, self.dep_where, self.dep_lanes, self.dep_miss = {}, set(), {}, [], {}
             return
-        last = {}
-        for h in self.hist:                       # 按结束时刻排好的：后面的盖前面的；看板转送的跨机历史不进依赖完成判定
-            if h.get("shared_hist"):
-                continue
-            if not h.get("requeued") and not h.get("void"):
-                last[(h.get("project"), h.get("name"))] = ("done" if h.get("rc") == "0" else "failed", h.get("t1") or 0)
+        last = self.hist_last()
         idx = {k: v for k, (v, _) in last.items()}
         idx.update((k, v if v != "?" else idx.get(k, "failed")) for k, v in self.marks.items())
         where, lanes = {}, [(None, 0.0, now, ln) for ln in self.todo] + self.peer_todo
@@ -243,7 +261,35 @@ class DepsMixin:
         for k, (host, _, _) in self.dep_where.items():
             if host is not None and k in self.peer_ends.get(host, ()):
                 ends[k] = self.peer_ends[host][k]
+        # 算力池共享清单还没认领的行（#581）：各成员的 todo 都列着，dep_where 取到的那台（状态最新的）不一定推它，只有积压推演机推，取那台 plan 里的。
+        # 本机消费这条清单时按本机这一轮选的（shq 的 fch）；池外主机按各成员状态 shared_lists 里报 fc 的那台（独立审计 N4：以前随 dep_where 选到的成员来回变）
+        fch = self.backlog_hosts()
+        for ln in self.todo + [x[3] for x in self.peer_todo]:
+            if not (ln.get("shared") and ln.get("root") and ln.get("queue")):
+                continue
+            for h in fch.get(_P.path_key(_P.list_path(ln["root"], ln["queue"]))) or ():
+                pe = self.peer_ends.get(h) if h != self.host else None
+                for n in ln["jobs"] if pe else ():
+                    if (ln["project"], n) in pe:
+                        ends.setdefault((ln["project"], n), pe[(ln["project"], n)])
         return ends
+
+    def backlog_hosts(self):
+        """各算力池共享清单的积压推演机 {清单路径键（path_key）: [主机…]}（#581，dep_base_ends 取还没认领的行的预计结束用）：
+        本机消费的取本机这一轮选的（shq 的 fch，本机是推演机时它的行在本机推演里，不另取）；
+        别的取 peers 读到的各成员状态 shared_lists 里报 fc 的（状态晚一轮时可能有两台，按主机 id 排，先取到的为准）。"""
+        out = {}
+        for s in (getattr(self, "shq", None) or {}).values():
+            if s.get("pk") and s.get("fch"):
+                out[s["pk"]] = [s["fch"]]
+        mine = set(out)
+        for h, st in sorted(self.peer_st.items()):
+            for x in st.get("shared_lists") or []:
+                if x.get("fc") and x.get("root") and x.get("jobs"):
+                    k = _P.path_key(_P.list_path(x["root"], x["jobs"]))
+                    if k not in mine:
+                        out.setdefault(k, []).append(h)
+        return out
 
     def dep_waiting(self, project, h):
         """只读判断清单行（hints h）此刻是否有未满足的依赖（查 dep_idx，不改 dep_miss）：offers 判并行窗口是否被等依赖的行占满用（#166）。"""

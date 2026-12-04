@@ -470,6 +470,31 @@ class LocalDepsTest(WorkerBase):
         self.assertIn("stage", kinds())
 
 
+class SinceRestartTest(UnitBase):
+    """#586：worker 重启接管（状态没过期）时，清单行开始等的时刻沿用上一个 worker 记的，屏障与防饿死门槛不因每次部署重启从头计时；
+    被临时指令、依赖挡着的照旧从解除时起算；状态过期了从头计时。"""
+
+    def test_since_survives_restart(self):
+        qa, qb, qc = self.hosts.queues({"a": ["big|true   # gpus=0"], "b": ["held_one|true   # gpus=0"], "c": ["fresh_one|true   # gpus=0"]}, "pa")
+        for n in ("a", "b", "c"):
+            self.hosts.register("t", n, "pa")
+        now = self.hosts.now()
+        wt = lambda q, name, since, **kw: dict({"kind": "queue", "root": q["root"], "queue": q["jobs"], "project": "pa", "name": name, "why": "等",
+                                                "since": since, "held": None, "dep": None}, **kw)
+        waiting = [wt(qa, "big", now - 5 * 3600), wt(qb, "held_one", now - 5 * 3600, held="pause"), wt(qc, "other_name", now - 5 * 3600)]
+
+        def since_after_restart(age):
+            self.hosts.status("t", age=age, waiting=waiting)
+            w = self.hosts.worker("t")
+            return {r["name"]: now - r["since"] for r in (w.prep(r, now, {}) for r in w.requests(w.registry(), False)[1])}
+        got = since_after_restart(0)
+        self.assertAlmostEqual(got["big"], 5 * 3600, delta=1)             # 沿用
+        self.assertAlmostEqual(got["held_one"], 0, delta=1)               # 上一个 worker 那里被挡着：从现在起算
+        self.assertAlmostEqual(got["fresh_one"], 0, delta=1)              # 上一个 worker 没见过这一行
+        got = since_after_restart(self.m.STATUS_STALE_S + 60)
+        self.assertAlmostEqual(got["big"], 0, delta=1)                    # 停久了：从头计时
+
+
 class IdleSleepTest(UnitBase):
     """#164：跑空登记满 IDLE_REG_S（2 天）自动休眠：不摘登记、每轮只 stat 清单文件（不读 .env、状态目录、清单正文）；
     清单文件变动或重新 worker add 自动醒来；worker 重启从 status.json 恢复休眠态；
@@ -786,11 +811,11 @@ class IdleSleepTest(UnitBase):
         real_read = self.m.common.read
         fail_once = [True]
 
-        def flaky_read(p, default=None):
+        def flaky_read(p, default=None, strict=False):
             if fail_once[0] and str(p) == str(q["jobs_path"]):
                 fail_once[0] = False
                 return default
-            return real_read(p, default)
+            return real_read(p, default, strict)
 
         with mock.patch.object(self.m.common, "read", side_effect=flaky_read):
             self.w.tick(self.w.registry(), False)
@@ -825,7 +850,7 @@ class IdleSleepTest(UnitBase):
         qs = w2.registry()
         # 1) 模拟清单正文临时读失败：不得缓存空快照
         real_read = self.m.common.read
-        with mock.patch.object(self.m.common, "read", side_effect=lambda p, default=None: default if str(p) == str(qa["jobs_path"]) else real_read(p, default)):
+        with mock.patch.object(self.m.common, "read", side_effect=lambda p, default=None, strict=False: default if str(p) == str(qa["jobs_path"]) else real_read(p, default, strict)):
             w2.tick(qs, True)
         self.assertEqual(w2.sleep_marks, {})
         self.assertIsNone(w2.dep_idx.get(("pa", "A")))
@@ -857,7 +882,7 @@ class IdleSleepTest(UnitBase):
         self.assertIsNotNone(self.w.list_of(qp["jobs_path"]))
         self.w.opars.clear()
         real_read = self.m.common.read
-        with mock.patch.object(self.m.common, "read", side_effect=lambda p, default=None: default if str(p) == str(qp["jobs_path"]) else real_read(p, default)):
+        with mock.patch.object(self.m.common, "read", side_effect=lambda p, default=None, strict=False: default if str(p) == str(qp["jobs_path"]) else real_read(p, default, strict)):
             self.w.pool_todo(self.hosts.now())
         # 临时读取失败不得把 par=1 写进 opars
         self.assertNotIn(qp["jobs_path"], self.w.opars)
@@ -1187,3 +1212,24 @@ class QueueKillTest(UnitBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TickSlowLogTest(UnitBase):
+    """#599：一轮 tick 超过 TICK_SLOW_S 时在 worker.log 记一行各阶段耗时（慢在哪一段），不慢不记。"""
+
+    def test_slow_tick_logs_phases(self):
+        log = Path(self.w.p.log)
+        self.w.tick(self.w.registry(), True)
+        self.assertNotIn("这一轮用了", log.read_text() if log.exists() else "")
+        real = self.w.forecast
+
+        def slow_forecast(*a, **kw):
+            time.sleep(0.6)
+            return real(*a, **kw)
+
+        with mock.patch.object(self.m.common, "TICK_SLOW_S", 0.5), mock.patch.object(self.w, "forecast", side_effect=slow_forecast):
+            self.w.tick(self.w.registry(), False)
+        line = [ln for ln in log.read_text().splitlines() if "这一轮用了" in ln]
+        self.assertEqual(len(line), 1, log.read_text())
+        self.assertIn("推演 1 秒", line[0])            # 0.6 秒按整秒写；不到 0.5 秒的阶段不列
+        self.assertNotIn("写状态", line[0])

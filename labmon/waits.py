@@ -24,6 +24,7 @@ from .state import file_sig, load_json, save_json, snapshot, state_dir
 from .worker.pure import cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
+LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
 JOB_BAD_RC = 4        # wait --job 都有了结果、但不全是成功（失败、作废、找不到、不会再跑）的退出码；1 是新告警，2、3 已被参数错、配置错占着
 HOLD_MAX = 25         # 长轮询一次最多挂这么久（秒）：小于 TX 上 nginx 的 proxy_read_timeout（60 秒）
 POLL_S = 30           # 挂着时文件没变也至少这么久再判一次（collector_stale 按时间判，同以前每 30 秒读一次）
@@ -210,6 +211,15 @@ def wait_check(cfg: dict, out: Path, sf: Path, overview: Path | None = None, ext
     return {k: current[k] for k in _new_alerts(sf, current)}
 
 
+def _fresh_live(snap: dict | None, name: str) -> bool:
+    """快照里 name 还在跑或排队，是这一轮真采到的（#614）：不是不在内网时的旧快照（lan），所在车道也不是探针失败沿用上一次的（stale）。"""
+    snap = snap or {}
+    if snap.get("lan"):
+        return False
+    stale = {ln["id"] for ln in snap.get("lanes", []) if ln.get("stale")}
+    return not any(j["lane"] in stale for j in snap.get("jobs", []) if j["id"] == name and j["status"] in ("running", "queued"))
+
+
 def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dict:
     """一个任务此刻的状态（labmon wait --job）：snap 是它所在项目的快照（None 为没有），rows 是工作台存的用量记录里
     这个项目这个任务的行 [(主机, 行)]（SQLite usage 表，30 天；车道收起后快照里没有它时才看）。返回 {st, text}：
@@ -289,8 +299,10 @@ class JobWatch:
     final 的条件（快照是上一轮采的，刚加的行、刚删掉 .done 重排的任务上一份快照里还是“找不到”“已跑完”，#56 同一教训）：
     - 这次等的过程中见过它在跑或排队、之后跑完了（done / failed）：当场算；
     - 其余的结束、找不到、不会再跑：要连着 JOB_CONFIRM 份开始等之后写出的快照都这样（看板那台不在内网的、有车道沿用上一次探针数据（stale）的那份不算：数据不是这一轮的）；
-    - 开始等之后全局快照 wake 里新出现了它的 void:（作废、被对方挤掉，已重新排队）：当场算，st 为 voided；
+    - 开始等之后全局快照 wake 里新出现了它的 void:（作废、被挤掉，已重新排队）：当场算，st 为 voided；
     - 别的项目不在看板上（含已归档）：当场算 missing。
+    快照里没有这一行、退到用量记录时，比最后一次真采到它在跑或排队的那份快照（live_g；不在内网、车道 stale 的不算）早 LIVE_SLACK_S 以上结束的记录
+    不是这一次的结果（#614：搬家那一轮车道一度不在快照里，曾把前一日另一台同名任务的失败当成结果；留余量是因为 generated 是整轮采集结束时刻、记录的 t 是容器时钟）。
     被等的别的项目采集停了（collector_stale）记进 self.stale {collector_stale:<项目>: 那句}，wait 并进 wait_check 当告警报（本项目的 wait_check 自己报）。
     内部状态经 state() 交给客户端、下一次请求经 restore() 带回（#162：服务端不记会话）。overview：测试换一份全局快照用。"""
 
@@ -298,10 +310,11 @@ class JobWatch:
         self.pid, self.out, self.ov, self.t0 = cfg["id"], out, overview, time.time()
         self.keys = list(dict.fromkeys(job_key(n, self.pid) for n in names))
         self.live, self.streak, self.final, self.voids0, self.void_keys, self.stale = set(), {}, {}, None, set(), {}
+        self.live_g: dict = {}          # 最后一次见到它在跑或排队的那份快照的 generated
 
     def state(self) -> dict:
         """要交给客户端带回的内部状态（JSON）。"""
-        return {"t0": self.t0, "live": sorted(_k(k) for k in self.live), "streak": {_k(k): [s, sorted(g)] for k, (s, g) in self.streak.items()},
+        return {"t0": self.t0, "live": sorted(_k(k) for k in self.live), "live_g": {_k(k): g for k, g in sorted(self.live_g.items())}, "streak": {_k(k): [s, sorted(g)] for k, (s, g) in self.streak.items()},
                 "final": {_k(k): v for k, v in self.final.items()}, "voids0": None if self.voids0 is None else sorted(self.voids0),
                 "void_keys": sorted(self.void_keys)}
 
@@ -311,6 +324,7 @@ class JobWatch:
             key = lambda s: tuple(s.split("/", 1))     # noqa: E731
             self.t0 = float(st.get("t0") or self.t0)
             self.live = {key(s) for s in st.get("live") or []}
+            self.live_g = {key(s): float(g) for s, g in (st.get("live_g") or {}).items()}
             self.streak = {key(s): (v[0], set(v[1])) for s, v in (st.get("streak") or {}).items()}
             self.final = {key(s): v for s, v in (st.get("final") or {}).items()}
             self.voids0 = None if st.get("voids0") is None else set(st["voids0"])
@@ -364,15 +378,18 @@ class JobWatch:
             if rows is None and not any(j["id"] == k[1] for j in (snap or {}).get("jobs", [])):
                 needed_projs = {x[0] for x in self.keys if x not in self.final}
                 rows = DB.query_usage(projects=needed_projs, since_t=time.time() - USAGE_KEEP_S)
-            st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k])
+            seen_g = self.live_g.get(k, 0)
+            st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k and (r.get("t") or 0) > seen_g - LIVE_SLACK_S])
+            gen = (snap or {}).get("generated") or 0
             if st["st"] in ("running", "queued"):
                 self.live.add(k)
+                if _fresh_live(snap, k[1]):              # 沿用旧数据的（不在内网、探针失败的车道）不推进：快照时刻新、数据却是旧的，会挡掉真在那之后结束的记录
+                    self.live_g[k] = max(seen_g, gen)
                 self.streak.pop(k, None)
                 continue
             if k in self.live and st["st"] in ("done", "failed"):
                 self.final[k] = st
                 continue
-            gen = (snap or {}).get("generated") or 0
             old = self.streak.get(k)
             seen = old[1] if old and old[0] == st["st"] else set()
             if gen > self.t0 and not (snap or {}).get("lan") and not any(ln.get("stale") for ln in (snap or {}).get("lanes", [])):

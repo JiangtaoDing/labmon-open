@@ -825,6 +825,7 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
     except (TypeError, ValueError):
         clock = round(t)
     stopped = str(body.get("stopped")).strip()[:200] if body.get("stopped") else None
+    worker_alive = body["worker_alive"] if isinstance(body.get("worker_alive"), bool) else None   # 状态过期时 Agent 核实的 worker 进程在不在（#599）
     log_lines = _clean_lines(body.get("log_lines"), LOG_MAX_LINES)
     events = _clean_rows(body.get("events"), EVENTS_MAX_ROWS)
     usage = _clean_rows(body.get("usage"), USAGE_MAX_ROWS)
@@ -868,6 +869,7 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         "status": status,
         "status_error": status_error,
         "stopped": stopped,
+        "worker_alive": worker_alive,
         "log": log_lines,
         "events": recent_events,
         "usage": recent_usage,

@@ -1,6 +1,7 @@
 """worker 命令行入口（slot_main / main）。"""
 import argparse
 import contextlib
+import glob
 import json
 import os
 import shutil
@@ -346,14 +347,15 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
         gw = [w for w in j.get("gang_with") or [] if not scoped or (len(w) >= 2 and w[0] in projs)]
         gang = "，成组 %s（与 %s 一起开跑）" % (j["gang"], "、".join("%s（%s）" % (w[1], w[0]) for w in gw) or "—") if j.get("gang") else ""
         cores = (j.get("acct") or {}).get("cpu")
-        lines.append("  运行 %s：%s（PID %d，%s 起，GPU %s%s%s）%s" % (
+        rel = "，显存已让出（GPU 段 %s 结束）" % _C.now_str(j["vrel"])[11:16] if j.get("vrel") else ""   # #582
+        lines.append("  运行 %s：%s（PID %d，%s 起，GPU %s%s%s%s）%s" % (
             j.get("queue") or "单元 " + str(j.get("project")), j["name"], j["pid"], _C.now_str(j["t0"]),
-            ",".join(j.get("gpus") or []) or "无", "，CPU 记 %g 核" % cores if cores else "", gang, _S.shrunk_text(j.get("est"))))
+            ",".join(j.get("gpus") or []) or "无", "，CPU 记 %g 核" % cores if cores else "", rel, gang, _S.shrunk_text(j.get("est"))))
     for w in st.get("waiting") or []:               # 排位与预计开始取状态里的 pos、start，与看板的等待表一致；被临时指令挡住的没有排位
         if scoped and w.get("project") not in projs:
             continue
         pos, start = w.get("pos"), w.get("start")
-        rank = "（排第 %d%s，预计开始 %s）" % (pos["n"], "，屏障" if pos.get("barrier") else "",
+        rank = "（排第 %d%s%s，预计开始 %s）" % (pos["n"], "，等满 %d 分钟排到最前" % pos["starve"] if pos.get("starve") else "", "，屏障" if pos.get("barrier") else "",
                                           ("马上" if start <= st.get("t", 0) + 60 else _C.now_str(start)[5:16]) if start else "—") if pos else ""
         lines.append("  等待 %s%s：%s%s%s" % (
             w.get("queue") or "单元 " + str(w.get("project")), " 的 " + w["name"] if w.get("name") else "", w.get("why") or "", rank,
@@ -373,12 +375,80 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
     return "\n".join(lines) + "\n"
 
 
+def pool_mode(phid, mode):
+    """算力池切换共享 / 整条调度（#581，看板 pool.tick 对账时经一条 ssh 调；幂等，输出一行 JSON 摘要）。整段在登记锁（reg_lock）里搬登记文件：
+    - shared：池待放目录 hosts/<池>/queues 与各主机目录下池放过去的（登记里 pool 是本池）的登记搬进 hosts/<池>/shared。同一个文件名（qslug），
+      车道 key 不变：原主机手上在跑的行原样跑，下一轮按共享的规矩认作自己的认领行。登记着它的主机（搬之前这一轮还可能按整条放新的一行）
+      与这条清单 current 里出现的主机（看板已标归还的除外）有没在状态里报 caps shq1、
+      或状态里的 shared_pool 不是这个池的（旧版 worker；借用、独立或已不在这个池的主机读不到共享登记，收尾时都按整条的办法不加锁改 current），就先不搬，
+      记在 skipped，下一轮再试；
+    - whole：hosts/<池>/shared 下的登记搬回池待放目录，回到整条调度；各台手上认领着的行由各自跑完收尾，待放清单按 elsewhere 规则等它们收尾后再落机。"""
+    pid = _P.pool_id_of(phid)
+    hd = os.path.join(_C.HOME, "hosts")
+    qdir, sdir = os.path.join(hd, phid, "queues"), os.path.join(hd, phid, _P.SHARED_SUB)
+    moved, skipped = [], []
+    gone = set()                                  # 看板写给各台的已归还主机（returned.json）：那些行由池内成员代收，不等它们升级
+    for rf in glob.glob(os.path.join(hd, "*", "returned.json")):
+        try:
+            gone |= set(json.loads(_C.read(rf, "{}") or "{}").get("hosts") or [])
+        except (ValueError, AttributeError, TypeError):
+            pass
+
+    def unready(h):
+        """这台手上的行收尾时会不会按整条的办法不加锁改 current：返回原因，不会的为 None。"""
+        try:
+            st = json.loads(_C.read(os.path.join(hd, h, "status.json"), "{}") or "{}")
+        except ValueError:
+            st = {}
+        st = st if isinstance(st, dict) else {}
+        if _C.SHARED_CAP not in (st.get("caps") or []):
+            return "worker 还没升级（状态里没有 %s）" % _C.SHARED_CAP
+        if st.get("shared_pool") != pid:
+            return "不消费这个池的共享清单（借用、独立或已不在这个池）"
+        return None
+    with _Q.reg_lock(required=True):
+        if mode == "shared":
+            srcs = [f for f, _ in _Q.regs(qdir)] if os.path.isdir(qdir) else []
+            for d in sorted(glob.glob(os.path.join(hd, "*", "queues"))):
+                if not _P.is_pool_id(os.path.basename(os.path.dirname(d))):
+                    srcs += [f for f, reg in _Q.regs(d) if isinstance(reg, dict) and reg.get("pool") == pid]
+            dst_dir = sdir
+        else:
+            srcs, dst_dir = ([f for f, _ in _Q.regs(sdir)] if os.path.isdir(sdir) else []), qdir
+        for f in srcs:
+            try:
+                reg = json.loads(_C.read(f) or "")
+                q = _Q.load_queue(dict(reg, _slug=os.path.basename(f)[:-5]))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                skipped.append({"file": f, "kind": "reg", "why": "登记读不了：%r" % (e,)})
+                continue
+            item = {"root": reg.get("root"), "jobs": reg.get("jobs"), "project": reg.get("project"), "from": os.path.basename(os.path.dirname(os.path.dirname(f)))}
+            own = {item["from"]} if not _P.is_pool_id(item["from"]) else set()
+            try:                                  # current 读不了（不是没有）：在跑行在哪几台说不准，先不搬
+                hs = sorted(h for h in own | {c[3] for c in _Q.read_current(q["state"], strict=True) if c[3]} if h not in gone) if mode == "shared" else []
+            except OSError as e:
+                skipped.append(dict(item, kind="state", why="状态目录的 current 读不了：%s" % e))
+                continue
+            old = [(h, why) for h in hs for why in [unready(h)] if why]
+            dst = os.path.join(dst_dir, os.path.basename(f))
+            if old:
+                skipped.append(dict(item, kind="host", why="；".join("主机 %s %s" % hw for hw in old)))
+            elif os.path.exists(dst):
+                skipped.append(dict(item, kind="dup", why="目标目录已有同名登记"))
+            else:
+                os.makedirs(dst_dir, exist_ok=True)
+                os.replace(f, dst)
+                moved.append(item)
+    print(json.dumps({"ok": True, "pool": pid, "mode": mode, "moved": moved, "skipped": skipped}, ensure_ascii=False))
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["slot"]:
         return slot_main(argv[1:])
     ap = argparse.ArgumentParser(prog="labmon_worker.py")
-    ap.add_argument("cmd", choices=["run", "add", "rm", "ls", "stop", "limit", "override", "fit", "thaw", "clean"])
+    ap.add_argument("cmd", choices=["run", "add", "rm", "ls", "stop", "limit", "override", "fit", "thaw", "clean", "pool-mode"])
     ap.add_argument("args", nargs="*", help="add / rm：ROOT JOBS；limit：tag=N…；override：add|rm KIND [目标] 或 ls；fit：任务名…（--list 时 ROOT JOBS）")
     ap.add_argument("--host", required=True)
     ap.add_argument("--idle", action="store_true", help="add：仅在清单空闲时更换资源")
@@ -409,6 +479,10 @@ def main(argv=None):
     ap.add_argument("--yes", action="store_true", help="clean：确认执行清理（否则仅预览）")
     a = ap.parse_args(argv)
     p = _C.Paths(a.host)
+    if a.cmd == "pool-mode":
+        if a.args not in (["shared"], ["whole"]) or not _P.is_pool_id(a.host):
+            ap.error("pool-mode 用法：pool-mode shared|whole --host pool:<id>")
+        return pool_mode(a.host, a.args[0])
     if a.cmd == "run":
         if a.daemon:
             child_argv = [x for x in argv if x != "--daemon"]
@@ -464,7 +538,9 @@ def main(argv=None):
         # 核对项目、查状态目录、登记与搬走，整段经同一把登记锁。
         with _Q.reg_lock(required=bool(a.expect_project or a.expect_from)):
             dirs = _Q.reg_dirs()
-            old_regs = _Q.matching_regs(p.queues, root, a.args[1], by_file=a.cmd == "rm")
+            # 登记到池的：池的共享登记目录（#581）也算这个池自己的，共享模式下的清单 rm、重登记都就地改，不搬出共享队列
+            own = [p.queues] + ([dirs[_P.shared_key(a.host)]] if _P.is_pool_id(a.host) and _P.shared_key(a.host) in dirs else [])
+            old_regs = [x for d in own for x in _Q.matching_regs(d, root, a.args[1], by_file=a.cmd == "rm")]
             if a.cmd == "add" and a.expect_from and not (dirs.get(a.expect_from) and _Q.reg_files(dirs[a.expect_from], root, a.args[1])):
                 print("这条清单已不在 %s 上（撤回或搬走了）：不搬" % a.expect_from, file=sys.stderr)
                 return 2
@@ -543,7 +619,7 @@ def main(argv=None):
             # 只删比这次登记旧的（共享盘修改时间，一样新按主机 id，同 Worker.registry 的认法）：两个会话同时登记到两台时只留晚的那份，不会互相删光
             mine, moving, newer = (os.stat(f).st_mtime, a.host), {}, []
             for h, d in dirs.items():
-                for x in (_Q.reg_files(d, root, a.args[1]) if h != a.host else []):
+                for x in (_Q.reg_files(d, root, a.args[1]) if a.host not in (h, _P.shared_host_of(h)) else []):
                     try:
                         later = (os.stat(x).st_mtime, h) > mine
                     except OSError:

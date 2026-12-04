@@ -231,7 +231,7 @@ class SingleSourceIdentityTest(unittest.TestCase):
 
             # 共用 format_status：全量与按 projects 集合脱敏同一份实现
             st_full = dict(st, running=[
-                {"project": "p1", "name": "my_a", "queue": "q1", "pid": 11, "t0": now - 10, "gpus": ["GPU-0"]},
+                {"project": "p1", "name": "my_a", "queue": "q1", "pid": 11, "t0": now - 10, "gpus": ["GPU-0"], "vrel": now - 5},
                 {"project": "p_other", "name": "secret_run", "queue": "q2", "pid": 22, "t0": now - 20, "gpus": ["GPU-0"]},
             ])
             full_txt = WC.format_status(st_full, up=True, pid=999, now=now)
@@ -241,7 +241,11 @@ class SingleSourceIdentityTest(unittest.TestCase):
             self.assertNotIn("PID 999", scoped_txt)
             self.assertNotIn("secret_run", scoped_txt)
             self.assertIn("my_a", scoped_txt)
+            self.assertIn("GPU GPU-0，显存已让出（GPU 段 %s 结束））" % WCM.now_str(now - 5)[11:16], scoped_txt)   # #582
             self.assertIn("其他项目负载：", scoped_txt)
+            st_w = dict(st, running=[], waiting=[{"project": "p1", "name": "big", "queue": "q1", "why": "没有可用显存", "since": now - 5 * 3600,   # #586
+                                      "pos": {"n": 1, "starve": 240, "barrier": True}, "start": None}])
+            self.assertIn("（排第 1，等满 240 分钟排到最前，屏障，预计开始 —）", WC.format_status(st_w, up=True, pid=999, now=now))
 
     def test_standalone_worker_import_has_no_labmon_dependency(self):
         """模拟服务器上脱离 labmon 包直接导入 labmon_worker 与 worker.pure，不导入 labmon 其余模块。"""

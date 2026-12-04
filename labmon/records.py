@@ -59,7 +59,7 @@ EVENT_KINDS = {
     "start": ("开始", "mute", "queue"), "grant": ("放行", "mute", "queue"), "done": ("完成", "ok", "queue"), "end": ("结束", "mute", "queue"),
     "failed": ("失败", "bad", "queue"), "interrupt": ("中断", "warn", "queue"), "stop": ("暂停", "warn", "queue"), "gate": ("闸门", "bad", "queue"),
     "failcnt": ("撞上限", "bad", "queue"), "void": ("作废", "bad", "queue"), "squeeze": ("被挤掉", "warn", "queue"), "gang": ("成组", "warn", "queue"), "override": ("指令", "warn", "queue"), "worker": ("worker", "mute", "queue"),
-    "relaunch": ("拉起", "warn", "queue"), "wait": ("等待", "mute", "queue"), "dep": ("依赖", "bad", "queue"), "qend": ("队列结束", "mute", "queue"),
+    "relaunch": ("拉起", "warn", "queue"), "worker_slow": ("worker 慢", "warn", "queue"), "wait": ("等待", "mute", "queue"), "dep": ("依赖", "bad", "queue"), "qend": ("队列结束", "mute", "queue"),
     "queue_edit": ("改队列", "mute", "queue"),                             # 受控队列 API 增删挪行审计（queuectl.py，#304）
     "kill": ("人工终止", "warn", "queue"),                                 # 受控终止运行中任务（queuectl.py / worker，#340）
     "collect": ("采集", "bad", "board"), "hostcheck": ("看板服务", "warn", "board"),     # hostcheck：看板服务所在机的体检提醒（#166）
@@ -68,6 +68,11 @@ EVENT_KINDS = {
     "session_notify": ("会话推送", "mute", "board"),                      # 实验会话主动推送审计（含发出与策略拦截，#370）
     "report_triage": ("报告处置", "mute", "board"),                        # 管理员标定问题报告处置回执的审计（#379）
 }
+
+
+# 无项目归属、对这台主机的普通用户可见，但 detail 是 worker 原始输出的记录（拉起时 worker ls 列着各项目的清单路径与任务名、worker.log 末尾）：
+# 普通用户只看正文、不给 detail（users.event_view，/records.json、项目页 events.json、labmon records 共用）；搜索也不搜它的 detail（免得按词试出内容），#599 审查
+RAW_DETAIL_KINDS = frozenset({"relaunch"})
 
 
 def log_events(evs: list[dict], t: float | None = None) -> None:
@@ -81,7 +86,7 @@ def log_events(evs: list[dict], t: float | None = None) -> None:
     DB.append_events(rows, keep_s=EVENT_KEEP_S, t=t)
 
 
-REPORT_DAY = 10       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events 表
+REPORT_DAY = 30       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events 表
 REPORT_KINDS = ("bug", "friction", "idea")
 REPORT_TRIAGE_STATUSES = ("accepted", "duplicate", "out_of_scope", "wontfix", "need_info")
 REPORT_TRIAGE_LABELS = {
@@ -430,7 +435,8 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
     def _hay(e: dict, stem: str | None) -> str:
         tr = _triage_of(e, stem)
         extra = f" {tr.get('note') or ''} #{tr['issue']}" if isinstance(tr, dict) and tr.get("issue") is not None else (f" {tr.get('note') or ''}" if isinstance(tr, dict) else "")
-        return f"{e.get('msg') or ''} {e.get('detail') or ''} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
+        det = "" if e.get("kind") in RAW_DETAIL_KINDS else (e.get("detail") or "")
+        return f"{e.get('msg') or ''} {det} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
 
     include_hl = not (cat == "report" and out_cats is None)
     stream = DB.iter_records_merged(

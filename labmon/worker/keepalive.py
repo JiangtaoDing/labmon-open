@@ -821,8 +821,12 @@ class KeepaliveMixin:
         self.tight = why
 
     def squeezed_by(self, j, oom):
-        """借来的主机上失败的清单任务是不是被对方挤掉的（oom 是 oom_of 认出的这一次 OOM）：容器内存撞上限被内核杀掉——我们的 oom_score_adj 最高，
-        先杀的是我们；或 CUDA OOM 且对方在它的卡上用过显存。是就返回说明；被挤掉的不算我们的 OOM，不抬同类的估计（finish）。"""
+        """失败的清单任务是不是被挤掉的（oom 是 oom_of 认出的这一次 OOM）。是就返回说明；被挤掉的不算我们的 OOM，不抬同类的估计，重新排队（finish）。
+        - 同卡让出显存的任务回到卡上（#582）：运行期间同卡有让出了显存的任务回卡（vram_release 记的 use.vback），这一次 CUDA OOM 是让出造成的，不是它自己要得多；
+        - 借来的主机上被对方挤掉：容器内存撞上限被内核杀掉——我们的 oom_score_adj 最高，先杀的是我们；或 CUDA OOM 且对方在它的卡上用过显存。"""
+        vb = (j.get("use") or {}).get("vback")
+        if oom == "vram" and vb:
+            return "同卡让出显存的%s回到卡上，显存不够（CUDA out of memory）" % ("别的项目的任务" if vb is True else "任务 %s " % vb)
         if not self.guest():
             return None
         if oom == "ram":

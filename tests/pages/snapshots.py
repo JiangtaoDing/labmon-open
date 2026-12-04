@@ -200,7 +200,7 @@ def _host_b() -> dict:
                                                                   "with_host": [], "with_gpu": ["stray_proc"], "cores": 1.2},
                      "cmd": "python eval.py --seed 7",   # est 没有 ram_src：#61 之前放行、新 worker 接管的任务
                      "est": {"ram": 3.0, "vram": 7.0, "util": 80, "src": "提示值", "cpus": 1, "cpu_src": "缺省 1 核"},
-                     "acct": {"ram": 3.0, "vram": 7168, "cpu": 1.2},
+                     "acct": {"ram": 3.0, "vram": 7168, "cpu": 1.2}, "vrel": None,
                      "log": "logs/beta_eval_s7.log", "tail": ["eval batch 3"], "vram": 7.0, "excl": None, "est_min": 180.0, "oom0": None, "owner_gpu": None,
                      "wait": 0.5, "link": "proj-b", "t0": NOW - H}],
         "external": [], "waiting": [{"kind": "queue", "queue": "jobs/b3.txt", "root": root, "project": "proj-b", "name": "beta_big_s1", "excl": None, "est": None,
@@ -619,7 +619,13 @@ def overview_sparse() -> dict:
                 {"id": "srv-lan", "label": "srv-lan", "error": "本机不在内网", "status_error": None, "status": None, "log": [], "done": [], "lan_off": True,
                  "auto": False, "platform": None, "health": {"state": "lan", "fails": 0, "since": None, "why": None}},
                 {"id": "srv-bad", "label": "srv-bad", "error": None, "status_error": "status.json 解析不了", "status": None, "log": [], "done": [], "lan_off": False,
-                 "auto": True, "platform": None, "health": {"state": "ok", "fails": 0, "since": None, "why": None}}],
+                 "auto": True, "platform": None, "health": {"state": "ok", "fails": 0, "since": None, "why": None}},
+                # worker 进程在、这一轮推演慢了 5 分钟还没写状态（#599）：黄色「worker 慢」，不说“容器可能已重启”“看板会自动拉起”
+                {"id": "srv-slow", "label": "srv-slow", "error": None, "status_error": None, "lan_off": False, "auto": True, "platform": None,
+                 "status": {"t": NOW - 300, "pid": 4321, "host": "srv-slow", "info": {"gpus": [], "mem": {"limit": 61.0, "used": 2.2, "anon": 0.8, "src": "cgroup"}, "started": NOW - 7200},
+                            "running": [], "external": [], "waiting": [], "gpu_procs": []},
+                 "log": ["2026-11-01 00:00:00 worker 启动"], "done": [], "clock": int(NOW), "stopped": None, "age": 300.0, "worker_up": False,
+                 "worker_alive": True, "worker_slow": True, "health": {"state": "ok", "fails": 0, "since": None, "why": None}}],
             "projects": [{"id": "proj-a", "title": None, "alerts": 0, "alert_msgs": [], "generated": None, "no_work_since": NOW - 86400,
                           "lanes": [], "markers": None}]}
 
@@ -787,6 +793,30 @@ def project_longq() -> dict:
     la = d["lanes"][0]["id"]
     d["jobs"] += [{"id": f"{g}x_s{k}", "est_min": 30.0, "status": "done", "start_ts": NOW - (8 + k) * H, "end_ts": NOW - (7.5 + k) * H, "lane": la, "hold": False, "group": g,
                    "dur_min": 30.0, "dur_src": "清单估时", "actual_min": 30.0} for k, g in enumerate(["eval_", "old_"])]
+    return d
+
+
+def overview_shared() -> dict:
+    """#581：共有算力池开了共享队列（已切过去）：池卡写调度方式、认领中几行、积压几行（pool.mode_text 同一说法）。"""
+    d = copy.deepcopy(overview())
+    for p in d["pool"]["pools"]:
+        p.update(shared=True, mode={"want": "shared", "now": "shared", "why": None, "lists": 1, "claims": {"srv-a": 2}, "backlog": 3})
+    return d
+
+
+def project_shared() -> dict:
+    """#581：proj-a 有一条算力池共享清单（collect._shared_view）：一条逻辑车道画在池那一组下，par 2 是全池合计；
+    在跑的行带认领它的主机（srv-b 那台失联，冻结），排队的取积压推演机推的时刻，待核验的不排、不画。"""
+    d = copy.deepcopy(project())
+    sl = "ps/jobs/s.txt"
+    d["lanes"].append(dict(d["lanes"][3], id=sl, root="/data/me/proj-a/ps", queue="jobs/s.txt", state_dir="/data/me/proj-a/ps/results/_queue", shared="shared", par=2,
+                           running_n=2, waiting=None, pool_since=None, total=5, done=1, failed=0, unfinished=4, eta_ts=NOW + 100 * 60))
+    job = lambda id_, status, **kw: {"id": id_, "est_min": 60.0, "status": status, "lane": sl, "hold": False, "group": None, "dur_min": 60.0, "dur_src": "清单估时", **kw}  # noqa: E731
+    d["jobs"] += [job("sh_1", "running", host="srv-a", start_ts=NOW - 20 * 60, elapsed_min=20.0, remaining_min=40.0, eta_ts=NOW + 40 * 60, speed=[], eta_source="清单估时"),
+                  job("sh_2", "running", host="srv-b", frozen=True, start_ts=NOW - 50 * 60, elapsed_min=50.0, remaining_min=10.0, eta_ts=NOW + 10 * 60, speed=[], eta_source="清单估时"),
+                  job("sh_3", "queued", plan_start_ts=NOW + 40 * 60, eta_ts=NOW + 100 * 60),
+                  job("sh_v", "queued", verify=True),
+                  job("sh_0", "done", host="srv-b", start_ts=NOW - 3 * H, end_ts=NOW - 2 * H, actual_min=60.0)]
     return d
 
 
@@ -1055,6 +1085,17 @@ def overview_dense() -> dict:
     return d
 
 
+def overview_lite() -> dict:
+    """#603：页面经 /overview.json 拿到的 lite 形状：overview() 的各主机 status.plan / todo 经 users._lite_plan_todo 汇总（车道带 end、jobs 只留在跑的；todo 只带 n）。
+    checks/home.js 断言它与全量快照渲染出的总览、主机页逐字一致。"""
+    from labmon import users as U
+    d = overview()
+    for h in d["hosts"]:
+        if isinstance(h.get("status"), dict):
+            U._lite_plan_todo(h["status"])
+    return d
+
+
 ALL = {"overview": overview, "overview_evil": overview_evil, "overview_sparse": overview_sparse,
        "project": project, "project_evil": project_evil, "project_sparse": project_sparse}
 def overview_user() -> dict:
@@ -1304,7 +1345,7 @@ def project_ephemeral() -> dict:
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "project_pool_back": project_pool_back, "events_overdue": project_events_overdue,
-         "project_dense": project_dense, "overview_dense": overview_dense, "project_many": project_many,
-         "project_deps": project_deps, "project_par10": project_par10,
+         "project_dense": project_dense, "overview_dense": overview_dense, "overview_lite": overview_lite, "project_many": project_many,
+         "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral}
 

@@ -108,11 +108,13 @@ function render(how) {
   FRAME = null; view.hidden = false; frames.hidden = true; TLH = null;
   const html = standbyBar() + lanBar() + (r.kind === "home" ? sessionBar() : "") + (r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "fleet" ? fleetPage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab)}</div>` : home());
-  if (how === true || html !== LAST) {
-    const m = document.getElementById("main"), y = m.scrollTop;
+  if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;
-    m.scrollTop = how === true ? 0 : y;
+    document.getElementById("main").scrollTop = 0;
+  } else if (html !== LAST) {                           // 同一页内容变了：只改变了的节点（#601），滚动位置、焦点、展开的都不动
+    morphHtml(view, html); LAST = html;
   }
+  if (r.kind === "log") logSync(r.f);                  // 记录页的列表归它自己按天局部更新（#604）
   drawer(r);
   if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); if (el?.type === "search") el.selectionStart = el.selectionEnd = el.value.length; FFOCUS = null; }
   if (FSCROLL) { const el = document.getElementById(FSCROLL); FSCROLL = null; el?.scrollIntoView({block: "nearest"}); }      // 不用平滑滚动：预览回来再重画会把它打断
@@ -172,14 +174,13 @@ function drawer(r) {
     : d.k === "arch" ? archDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
   const previous = pane.dataset.section;
-  if (html !== DLAST || key !== DKEY) {
-    const changedSection = key === DKEY && section !== previous;
-    const focus = changedSection && pane.contains(document.activeElement);
-    const y = key === DKEY && !changedSection ? pane.querySelector(".db")?.scrollTop || 0 : 0;
+  if (key !== DKEY || section !== previous) {           // 换了抽屉或抽屉里的选项卡：整块换，从顶上看
+    const focus = key === DKEY && pane.contains(document.activeElement);
     pane.dataset.section = section;
     pane.innerHTML = DLAST = html;
-    const db = pane.querySelector(".db"); if (db) db.scrollTop = y;
     if (focus) pane.querySelector('.drawer-tabs [aria-current="page"]')?.focus({preventScroll: true});
+  } else if (html !== DLAST) {                          // 同一个抽屉内容变了：只改变了的节点（#601），滚动位置留着
+    morphHtml(pane, html); DLAST = html;
   }
   if (!DKEY) {
     void pane.offsetWidth;                                       // 先排一次版，滑入动画才有起点
@@ -282,7 +283,7 @@ document.addEventListener("toggle", e => {
     const f = ST.get("cardOpen", {}), k = e.target.dataset.fold;
     if (!!f[k] === e.target.open) return;
     f[k] = e.target.open; ST.set("cardOpen", f);
-    if (k.startsWith("rec:")) render(false);           // 记录卡只渲染打开的那一项
+    if (k.startsWith("rec:") || k.startsWith("fleetoff:")) render(false);    // 记录卡只渲染打开的那一项；池开满收起的已关机卡展开才渲染（#591）
   }
 }, true);
 document.addEventListener("keydown", e => {
@@ -456,6 +457,8 @@ document.addEventListener("click", e => {
   const ps = e.target.closest?.("button[data-pop-seg]");
   if (ps && POP?.draft && !ps.disabled) { POP.draft[ps.dataset.popSeg] = ps.dataset.val; return render(false); }
   if (e.target.closest?.("[data-alexp]")) { AL_EXP = !AL_EXP; return render(false); }
+  const tko = e.target.closest?.("[data-tkopen]");
+  if (tko) { const f = ST.get("cardOpen", {}), k = "tk:" + tko.dataset.tkopen; f[k] = !f[k]; ST.set("cardOpen", f); return render(false); }   // 总览任务卡折起的行（#605）
   const plb = e.target.closest?.("[data-pl]");
   if (plb) { if (!plb.disabled) poolAct(plb.dataset.pl, plb.dataset); return; }
   const fm = e.target.closest?.("[data-fman]");

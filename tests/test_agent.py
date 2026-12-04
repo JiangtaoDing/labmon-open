@@ -1576,6 +1576,35 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertTrue(r_log.get("ok"), r_log)
         self.assertIn("done_ok", (r_log.get("data") or {}).get("lines") or [])
 
+    def test_agent_queue_move_ops_by_content(self):
+        """#581：queue move 经 Agent 写目标、删源都按内容幂等：same_ok 整行一字不差已在的算写过、同名内容不同照拒；
+        expect 只删一字不差的行、已不在的算删过、改过的不删；共享清单才用的剪行与写回不静默当成普通操作。"""
+        qroot = self.work_dir / "projects" / "proj-mv"
+        qroot.mkdir(parents=True, exist_ok=True)
+        q = qroot / "q.txt"
+        q.write_text("a|echo a\nb|echo b\n", encoding="utf-8")
+        add = lambda items, **kw: self.agent._op_queue_add(dict({"root": str(qroot), "jobs": "q.txt", "project": "proj-a", "items": items}, **kw))
+        rm = lambda names, **kw: self.agent._op_queue_rm(dict({"root": str(qroot), "jobs": "q.txt", "names": names}, **kw))
+        r = add([{"name": "a", "line": "a|echo a"}, {"name": "c", "line": "c|echo c"}], same_ok=True)
+        self.assertTrue(r.get("ok"), r)
+        self.assertEqual((r["data"]["added"], r["data"]["already"]), (["c"], ["a"]))
+        self.assertEqual(q.read_text(encoding="utf-8").count("a|echo a"), 1)
+        r = add([{"name": "b", "line": "b|echo other"}], same_ok=True)
+        self.assertEqual(r["data"]["code"], 409, r)
+        r = add([{"name": "a", "line": "a|echo a"}])                              # 不带 same_ok：照旧按同名拒
+        self.assertEqual(r["data"]["code"], 409, r)
+        r = rm(["b"], expect={"b": "b|echo changed"})
+        self.assertEqual(r["data"]["code"], 409, r)
+        self.assertIn("b|echo b", q.read_text(encoding="utf-8"))
+        r = rm(["b", "zz"], expect={"b": "b|echo b", "zz": "zz|echo z"})
+        self.assertTrue(r.get("ok"), r)
+        self.assertEqual((r["data"]["removed"], r["data"]["gone"]), (["b"], ["zz"]))
+        r = self.agent._op_queue_extract({"root": str(qroot), "jobs": "q.txt", "names": ["a"], "cut": True})
+        self.assertEqual(r["data"]["code"], 400, r)
+        r = add([{"name": "d", "line": "d|echo d"}], restore=True)
+        self.assertEqual(r["data"]["code"], 400, r)
+        self.assertEqual(q.read_text(encoding="utf-8"), "a|echo a\nc|echo c\n")
+
     def test_sync_persists_all_backfill_events_and_usage_before_overview_consumes(self):
         """P2 回归：连续多批补传超过旧缓冲上限（3×200 条 events、4×900 条 usage）时，即使 overview 尚未消费也全部可靠落盘不丢一行。"""
         now = round(time.time())
@@ -2120,6 +2149,57 @@ class AgentAutoRelaunchTest(unittest.TestCase):
         with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch):
             self.assertEqual(O.relaunch(snap_stop), [])
             self.assertEqual(len(dispatched), 1)
+
+    def test_slow_worker_alive_not_relaunched(self):
+        # #599：Agent 主机 worker 活着、这一轮慢——Agent 状态过期时核实进程在（worker_alive），经 sync → overview.collect → relaunch 不派 worker_start；
+        # 核实不在照旧派；旧版 Agent 不带字段（None）行为同改前
+        self.hosts.write_text('[[hosts]]\nid = "ag-slow"\nlabel = "慢机"\ntransport = "agent"\n', encoding="utf-8")
+        now = time.time()
+        stale_st = {"t": int(now - CF.STALE_S - 120), "running": [], "external": [], "waiting": []}
+        dispatched: list[str] = []
+
+        def fake_dispatch(hid, op, payload=None, **kw):
+            dispatched.append(op)
+            return {"ok": True, "rc": 0, "out": "worker：运行中 (pid 12345)\n"}
+
+        def snap_for(alive):
+            body = {"clock": int(now), "status": stale_st, "stopped": None}
+            if alive is not None:
+                body["worker_alive"] = alive
+            AG.sync("ag-slow", body, t=now)
+            return next(h for h in O.collect([])["hosts"] if h["id"] == "ag-slow")
+
+        e = snap_for(True)
+        self.assertEqual((e["worker_up"], e["worker_alive"], e["worker_slow"]), (False, True, True))
+        self.assertEqual(CF.relaunch_state(e)["code"], "slow")
+        with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch), mock.patch.object(AG, "_bundle_sha", return_value="sha-test"):
+            msgs = O.relaunch({"hosts": [e]})
+            self.assertEqual(dispatched, [])
+            self.assertIn("worker 在但这一轮慢", msgs[0])
+            for alive in (False, None):
+                O.clear_relaunch("ag-slow")
+                e = snap_for(alive)
+                self.assertEqual((e["worker_alive"], e["worker_slow"]), (alive, False))
+                O.relaunch({"hosts": [e]})
+            self.assertEqual(dispatched, ["worker_start", "worker_start"])
+
+    def test_agent_client_checks_alive_only_when_stale(self):
+        # #599：Agent 客户端只在状态过了看板下发的 worker_stale 时才起 labmon_worker.py ls 核实，至多 ALIVE_CHECK_S 一次；状态新鲜、没收到探针规格不查
+        ag = LA.LabmonAgent(["https://127.0.0.1:8765"], "ag-x", "lma_test", worker_home=str(self.tmp / "wh"))
+        calls = []
+        with mock.patch.object(ag, "_worker_running", side_effect=lambda: calls.append(1) or True):
+            now = time.time()
+            self.assertIsNone(ag._stale_alive({"t": now - 999}))                       # 还没收到探针规格
+            ag._probe_spec = {"worker_stale": CF.STALE_S}
+            self.assertIsNone(ag._stale_alive({"t": now - 10}))                        # 新鲜
+            self.assertIsNone(ag._stale_alive(None))
+            self.assertTrue(ag._stale_alive({"t": now - 999}))
+            self.assertTrue(ag._stale_alive({"t": now - 999}))                         # 60 秒内沿用上次结果
+            self.assertEqual(len(calls), 1)
+            ag._alive_chk = (now - LA.ALIVE_CHECK_S - 1, True)
+            ag._stale_alive({"t": now - 999})
+            self.assertEqual(len(calls), 2)
+        self.assertFalse(ag._worker_running())                                         # 没装 worker：不在
 
     def test_agent_op_worker_stop_writes_stopped_even_when_uninstalled(self):
         wh = self.tmp / "wh"

@@ -83,6 +83,8 @@ def _db_lock(path: Path) -> threading.RLock:
 
 def close_all(path: Path | None = None) -> None:
     """清理进程内初始化与目录扫描缓存（本模块每次操作后均立即关闭连接，此处供 backup.restore 与测试复位调用）。"""
+    with USAGE_INDEX_LOCK:
+        _UIDX.clear()
     with _LOCKS_GUARD:
         if path is None:
             _INITIALIZED.clear()
@@ -1126,6 +1128,8 @@ def _delete_usage_keys_in_tx(
             qs = ",".join("?" for _ in ids)
             cur = conn.execute(f"DELETE FROM usage WHERE id IN ({qs})", ids)
             deleted += max(0, cur.rowcount)
+    if deleted:
+        _bump_gen(conn, "usage_del")      # 按键删了中间的行：usage_index 的增量索引要从头建（只按保留期删最旧的不算，见 usage_index）
     return deleted
 
 
@@ -1170,6 +1174,7 @@ def query_usage(
     timeout_inst: str | None = None,
     require_root: bool = False,
     require_wait: bool = False,
+    st_in: list[str] | set[str] | tuple[str, ...] | None = None,
     order_by: str = "id ASC",
 ) -> list[tuple[str, dict]]:
     """usage 表统一复合索引查询入口（occupancy / sched_view / gpu_mine / _attempts / _hist_payload / disk / waits / ephemeral / queuectl 共用）。"""
@@ -1224,6 +1229,12 @@ def query_usage(
         clauses.append("root != ''")
     if require_wait:
         clauses.append("wait IS NOT NULL")
+    if st_in is not None:
+        slist = sorted({str(x) for x in st_in})
+        if not slist:
+            return []
+        clauses.append(f"st IN ({','.join('?' for _ in slist)})")
+        params.extend(slist)
     allowed_orders = {"id ASC", "id DESC", "t ASC, id ASC", "t DESC, id DESC", "s ASC, id ASC", "s DESC, id DESC"}
     ob = order_by if order_by in allowed_orders else "id ASC"
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -1238,6 +1249,74 @@ def query_usage(
             continue
         if isinstance(r, dict):
             out.append((str(h), r))
+    return out
+
+
+_UIDX: dict[str, tuple] = {}          # usage_index：索引名 → ((库路径, inode, usage_del 代号), 已读到的最大 id, 调用方的索引对象)
+USAGE_INDEX_LOCK = threading.RLock()    # 读 usage_index 返回的索引对象时持着它：下一次增量会原地改同一个对象
+
+
+def usage_index(name: str, new, add):
+    """usage 表的增量索引（唯一实现，#609 的按文件索引搬到 SQLite 上）：按 name 缓存调用方自己的索引对象，只存定位（行 id）不存整行。
+    表只插入时只把 id 比上次大的新行 [(id, 主机, 行)] 交给 add(idx, rows)（AUTOINCREMENT 的 id 单调，写事务串行，提交次序即 id 次序）；
+    换了库（恢复、测试换状态目录）或按键删过中间的行（usage_del 代号变了：替换、重连修正）就 idx = new() 从头 add。
+    按保留期删最旧的行不让索引失效：调用方挑行时自己按保留期截断，挑出的 id 取回时不在了（usage_rows_by_id 少了）就 usage_index_drop 后重挑。
+    返回 idx，库还没建返回 None。"""
+    migrate_usage()
+    path = db_path()
+    with USAGE_INDEX_LOCK:
+        try:
+            ino = os.stat(path).st_ino
+        except OSError:
+            _UIDX.pop(name, None)
+            return None
+        with _read_conn(path) as conn:
+            ver = (str(path), ino) + _get_gens(conn, ("usage_del",))
+            hit = _UIDX.get(name)
+            if hit is not None and hit[0] == ver:
+                last, idx = hit[1], hit[2]
+            else:
+                last, idx = 0, new()
+            cur = conn.execute("SELECT id, host, payload FROM usage WHERE id > ? ORDER BY id", (last,))
+            rows = []
+            for rid, h, raw in cur:
+                last = rid
+                try:
+                    r = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    rows.append((rid, str(h), r))
+        if rows or hit is None or hit[2] is not idx:
+            add(idx, rows)
+        _UIDX[name] = (ver, last, idx)
+        return idx
+
+
+def usage_index_drop(name: str) -> None:
+    """丢掉一个 usage_index（调用方按 id 取回时发现行不在了），下次从头建。"""
+    with USAGE_INDEX_LOCK:
+        _UIDX.pop(name, None)
+
+
+def usage_rows_by_id(ids) -> dict[int, tuple[str, dict]]:
+    """按行 id 取回用量行：{id: (主机, 行)}，已删掉的不在里面（usage_index 挑出的行只取回这几行）。"""
+    ids = sorted({int(i) for i in ids})
+    path = db_path()
+    if not ids or not path.is_file():
+        return {}
+    out: dict[int, tuple[str, dict]] = {}
+    with _read_conn(path) as conn:
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            qs = ",".join("?" for _ in part)
+            for rid, h, raw in conn.execute(f"SELECT id, host, payload FROM usage WHERE id IN ({qs})", part):
+                try:
+                    r = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out[int(rid)] = (str(h), r)
     return out
 
 

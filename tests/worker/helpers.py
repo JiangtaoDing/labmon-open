@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,17 @@ class WorkerBase(unittest.TestCase):
         for p in self.procs:
             p.terminate()
             p.wait()
-        self.tmp.cleanup()
+        # 停在闸门上的任务（worker 的孙进程，worker 退出后照跑）先放走，再删目录：它们退出时收尾会往状态目录写 .rc，
+        # 和删目录撞上就报 “Directory not empty”（#185 同一类，CI 上 test_exclusive_gpu_takes_free_card 撞到过）。删不掉就等它写完再删
+        shutil.rmtree(self.d / "gates", ignore_errors=True)
+        for i in range(50):
+            try:
+                self.tmp.cleanup()
+                break
+            except OSError:
+                if i == 49:
+                    raise
+                time.sleep(0.1)
 
     def w(self, *args):
         return subprocess.run([sys.executable, str(WORKER), *args, "--host", "t"], env=self.env,

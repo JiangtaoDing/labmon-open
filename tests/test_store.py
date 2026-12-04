@@ -433,6 +433,8 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
                     "lines": ["j_child | python run.py # gpus=1 after=dep_done"],
                     "disk_done": [], "disk_failed": [], "disk_pending": [],
                 }
+            if op == "queue_ls":                 # 动源之前只读预检目标清单：插前锚点在
+                return {"items": [{"rows": [{"name": "j_target", "line": "j_target | python t.py", "status": "pending"}]}]}
             return {"ok": True}
 
         with mock.patch.object(Q.LS, "need"), \
@@ -443,7 +445,7 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
                 before="j_target", snap=snap,
             )
             self.assertTrue(res["ok"])
-            self.assertEqual(calls, ["queue_extract", "queue_add", "queue_rm"])
+            self.assertEqual([c for c in calls if c != "queue_ls"], ["queue_extract", "queue_add", "queue_rm"])
             spy_qu.assert_called_once()
             self.assertEqual(spy_qu.call_args.kwargs.get("projects"), ["pa"])
 

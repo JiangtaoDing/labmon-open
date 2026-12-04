@@ -949,6 +949,15 @@ function poolCandBar(admin) {
     </div></details>`;
 }
 
+// 池的调度方式一句话（#581，pool.mode_text 同一说法）：共享队列 / 整条调度 / 切换中，认领中几行、积压几行、切不过去的原因
+function poolModeText(p) {
+  const m = p.mode || {}, now = m.now || "whole", want = p.shared ? "shared" : "whole";
+  let s = ({shared: "共享队列（池内各台逐行认领）", mixed: "整条与共享混着"})[now] || "整条调度";
+  if (now !== want) s += "，正切到" + (p.shared ? "共享队列" : "整条调度");
+  const cl = Object.entries(m.claims || {}).sort(([a], [b]) => a < b ? -1 : 1);
+  const bits = [cl.length ? "认领中 " + cl.map(([h, n]) => `${h} ${n} 行`).join("、") : "", m.backlog ? `积压 ${m.backlog} 行` : "", m.why || ""].filter(Boolean);
+  return s + (bits.length ? "；" + bits.join("；") : "");
+}
 function poolPage() {
   const P = D.pool, admin = LIVE && !!ME?.admin, msg = PMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(PMSG)}</div>` : "";
   if (!P || (!P.error && !(P.pools || []).length)) {
@@ -1001,8 +1010,11 @@ function poolPage() {
     const queueHtml = (pLists.length || otherPend > 0)
       ? `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">待放清单（${pPend} 条）</span></div>${pLists.length ? `<div class="pqlist">${pLists.map(v => poolQueueRow(v, now)).join("")}</div>` : ""}${otherNote}</div>`
       : `<div class="pq-empty sm mut">当前无待放清单 · 可向 <code>${esc(p.host_id)}</code> 提交实验清单，看板按公平份额自动分配主机</div>`;
-    const metaParts = [memTag, `<span class="sm mut">已落机 ${p.placed} 条 · 待放 ${p.pending} 条</span>`].filter(Boolean);
-    s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}<span class="sp"></span>
+    const pm = p.mode || {}, shOn = !!p.shared || (pm.now && pm.now !== "whole");
+    const shTag = shOn ? `<span class="badge ${pm.now === "shared" ? "b-ok" : "b-warn"}" ${tip(poolModeText(p))}>${pm.now === "shared" ? "共享队列" : pm.now === "mixed" ? "切换中" : "待切共享"}</span>` : "";
+    const metaParts = [memTag, `<span class="sm mut">已落机 ${p.placed} 条 · 待放 ${p.pending} 条</span>`,
+      shOn ? `<span class="sm mut">${esc(poolModeText(p))}</span>` : ""].filter(Boolean);
+    s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${shTag}${helpTip("pool_mode")}<span class="sp"></span>
       <span class="sm mut num">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡</span>${poolEditBtn(p.id)}</div>
       <div class="row wrap" style="gap:4px 12px;margin:-4px 0 8px">${metaParts.join("")}</div>
       ${weightHtml}${waterHtml}${racksHtml}${queueHtml}</div>`;
@@ -1031,6 +1043,7 @@ function poolFillForm(st, p) {
     id: p ? p.id : "",
     label: p ? (p.label || "") : "",
     exclusive: p ? p.exclusive !== false : true,
+    shared: !!p?.shared,
     user_root_prefix: p ? (p.user_root_prefix || "") : "",
     hosts: new Set(hs),
     members: new Set(all ? [] : mems),
@@ -1201,6 +1214,16 @@ function poolDrawer(id) {
       <div class="sm mut" style="margin-top:5px">${f.exclusive
         ? "推荐：禁止对池内单台主机直接 <code>worker add</code>，所有任务统一经池入口公平调度。"
         : "开放：既可经池入口提交，也允许有权限的用户直投池内单台主机。"}</div>
+    </div>
+    <div style="margin-top:10px">
+      <div class="sm mut" style="margin-bottom:5px">调度方式</div>
+      <div class="seg form-seg" role="radiogroup" aria-label="调度方式">
+        <button type="button" role="radio" aria-checked="${!f.shared}" class="${!f.shared ? "on" : ""}" data-pl="smode" data-v="0"${dis}>整条调度</button>
+        <button type="button" role="radio" aria-checked="${f.shared}" class="${f.shared ? "on" : ""}" data-pl="smode" data-v="1"${dis}>共享队列</button>
+      </div>
+      <div class="sm mut" style="margin-top:5px">${f.shared
+        ? "共享队列：池里的清单不再整条落到一台，池内各台逐行认领；<code>par=N</code> 是全池合计同时跑几行（缺省 1 仍串行），行序只作领取先后，严格先后写 <code>after=</code>。切换不停在跑的任务；要求池内各台 worker 已升级。"
+        : "整条调度：清单整条落到一台，空闲时整条窃取到别的主机。"}</div>
     </div>
     <div style="margin-top:10px">
       <label>成员项目目录围栏 <code>user_root_prefix</code>（可选）
@@ -1414,6 +1437,10 @@ async function poolAct(act, d) {
     f.exclusive = d.v === "1"; st.dirty = true; st.err = null;
     return render(false);
   }
+  if (act === "smode") {
+    f.shared = d.v === "1"; st.dirty = true; st.err = null;
+    return render(false);
+  }
   if (act === "pwe" && d.v) {
     const low = String(d.v).toLowerCase(), cur = f.weights[low] > 0 ? f.weights[low] : 1;
     f.editW = {user: low, val: wtxt(cur)};
@@ -1538,6 +1565,7 @@ async function poolAct(act, d) {
         members: f.allMembers ? ["*"] : [...f.members],
         member_weights: mw,
         exclusive: !!f.exclusive,
+        shared: !!f.shared,
         user_root_prefix: f.user_root_prefix.trim() || null,
         create: st.isNew,
       };
@@ -1741,6 +1769,7 @@ function rankTip(x, ws) {
   const sp = y => D.sched?.projects?.find(p => p.id === y.project), sx = sp(x), sprev = prev && sp(prev), many = schedPeople();
   const mate = !!prev && (prev.project === x.project || (!!sx && !!sprev && pkOf(sprev) === pkOf(sx)));
   const ahead = !prev ? "没有排在它前面的"
+    : prev.pos.starve && !P.starve ? `前面的 ${prev.project === x.project ? prev.name : pname(prev.project)} 已等满 ${dur(prev.pos.starve * 60)}，排到最前（防饿死）`
     : prev.pos.owner_prio && !P.owner_prio ? `前面的 ${pname(prev.project)} 属于本机机主，个人共享机有空资源时机主优先放行`
     : !mate && (prev.pos.puse ?? 0) < (P.puse ?? 0) - 1e-9
       ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期${prev.pos.pw || P.pw ? "按权重折算" : ""}用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`
@@ -1754,7 +1783,8 @@ function rankTip(x, ws) {
       : `先比人：${sx ? who(sx) : "所属人员"}名下几个项目的用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),
     P.focus ? `${pname(x.project)} 优先（focus），排在${many ? "同一人" : ""}不优先的项目前面` : "没有优先（focus）",
     `轮到它时 ${pname(x.project)} 的用量 ÷ 权重 = ${P.ratio}${sx ? `（权重 ${wtxt(swVal(sx))}）` : ""}；${ahead}`,
-    `已等 ${x.since ? dur(D.generated - x.since) : "—"}` + (P.barrier ? `，等满 ${cap} 分钟又卡在资源上，成了屏障：后面的只放它放行前跑得完的`
+    `已等 ${x.since ? dur(D.generated - x.since) : "—"}` + (P.starve ? `，等满 ${dur(P.starve * 60)}，排到所有没等这么久的前面（防饿死）` : "")
+      + (P.barrier ? `，等满 ${cap} 分钟又卡在资源上，成了屏障：${P.starve ? "前后的" : "后面的"}都只放它放行前跑得完的`
       : P.behind ? `${P.behind[0] ? `；${pname(P.behind[0])} 的 ${P.behind[1]}` : `；${P.behind[1] || "他人任务"}`} 等满 ${cap} 分钟成了屏障，这个在它放行前跑不完，让它先` : D.generated - x.since < cap * 60 ? `，还没等满 ${cap} 分钟` : ""),
     `在等：${x.why}`].join("\n");
 }
@@ -1836,14 +1866,15 @@ function recText(e) {
   const t = e.msg.replace(new RegExp(`^(?:${ns.join("|")})(?:（[^）]*）)?\\s*`), "");
   return t || e.msg;
 }
-// 点一行去哪：自用主机去主机页，组内服务器开它的抽屉，保活守护的设置开守护抽屉，人员的改动开这人的抽屉；已经在那儿了就不链
-function recTarget(e) {
+// 点一行去哪：自用主机去主机页，组内服务器开它的抽屉，保活守护的设置开守护抽屉，人员的改动开这人的抽屉；已经在那儿了就不链（recDest 是不看当前地址的去处）
+const recTarget = e => { const h = recDest(e); return h && h !== location.hash ? h : null; };
+function recDest(e) {
   const hs = hostsOf(e), id = hs[0];
   let h = null;
   if (hs.length === 1) h = D.hosts.some(x => x.id === id) ? "#/host/" + encodeURIComponent(id) : D.fleet?.servers.some(x => x.id === id) ? DH.srv(id) : null;
   else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
     : e.project && D.projects.some(p => p.id === e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
-  return h && h !== location.hash ? h : null;
+  return h;
 }
 const recNav = h => !h ? "" : `${parseDrw(h) ? "data-drw" : "data-go"}="${esc(h)}" tabindex="0" role="link"`;
 function reportTriagePop(e) {
@@ -1907,7 +1938,7 @@ function recList(rows, o = {}) {
     return `<span class="nw">${tm(e.t)}</span><span class="k" style="color:var(--${c === "mute" ? "muted" : c})">${e.msg.startsWith(k) ? "" : esc(k)}</span><span>${esc(e.msg)}${e.detail ? `<span class="mut"> · ${esc(e.detail)}</span>` : ""}</span>`; }).join("");
   const row = r => {
     const open = r.kids && REXP.has(r.key), go = recNav(r.target);
-    return `<div class="rr ${r.tone}${r.tone === "mute" ? " dim" : ""}" ${go}><span class="rr-tm">${r.time}</span><span class="rr-ic">${icon(RCAT[r.cat] || "list")}</span>
+    return `<div class="rr ${r.tone}${r.tone === "mute" ? " dim" : ""}" data-mk="r:${esc(r.key)}" ${go}><span class="rr-tm">${r.time}</span><span class="rr-ic">${icon(RCAT[r.cat] || "list")}</span>
       <div class="rr-b"><div class="rr-m">${r.label ? `<span class="rr-k">${esc(r.label)}</span>` : ""}${r.chips}<span class="rr-x">${r.text}</span>${r.badge || ""}${r.kids
         ? `<button class="rr-n${open ? " on" : ""}" data-rexp="${esc(r.key)}" aria-expanded="${open}">${r.more}${icon("chev")}</button>` : ""}</div>
       ${r.extra || ""}${r.detail ? `<div class="rr-d">${esc(r.detail)}</div>` : ""}${open ? `<div class="rr-kids">${r.kids}</div>` : ""}</div>${go ? icon("chevr") : ""}</div>`;

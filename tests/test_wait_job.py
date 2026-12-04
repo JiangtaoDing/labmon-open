@@ -163,6 +163,55 @@ class JobWatchTest(_Base):
         w = W.JobWatch(self.cfg, self.out, ["old"], self.ov)
         self.assertEqual(w.check()[("p1", "old")]["st"], "missing")
 
+    def test_seen_queued_ignores_older_usage_rows(self):
+        """#614：等的过程中见过它排队，之后车道一度不在快照里（登记搬家那一轮）：用量记录里早于那份快照结束的同名任务（前一日另一台的失败）
+        不是这一次的结果，不当场报失败；车道回来照样排队。真在那之后跑完的记录照算。见过它的时刻随 state() 带回。"""
+        now = time.time()
+        hid = "27"
+        DB.keep_usage(hid, [{"t": now - 86400, "s": now - 90000, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "failed"}], t=now, keep_s=None)
+        self.put([job("x", "a", "queued")], gen=now + 1)
+        w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
+        self.assertEqual(w.check()[("p1", "x")]["st"], "queued")
+        self.put([], gen=now + 2)                                           # 车道这一轮不在快照里
+        st = w.check()[("p1", "x")]
+        self.assertEqual((st["st"], st["final"]), ("missing", False))
+        w2 = W.JobWatch(self.cfg, self.out, ["x"], self.ov).restore(json.loads(json.dumps(w.state())))
+        self.assertEqual(w2.check()[("p1", "x")]["st"], "missing")          # 带回的状态照样认
+        self.put([job("x", "a", "queued")], gen=now + 3)
+        self.assertEqual(w2.check()[("p1", "x")]["st"], "queued")
+        DB.keep_usage(hid, [{"t": now + 4, "s": now + 3.5, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "failed"}], t=now, keep_s=None)   # 之后真跑完了（车道又收起）：照算
+        self.put([], gen=now + 5)
+        st = w2.check()[("p1", "x")]
+        self.assertEqual((st["st"], st["final"]), ("failed", True))
+
+    def test_stale_lane_does_not_raise_seen_bound(self):
+        """#614（Codex 审）：探针失败时车道沿用上一次的数据（stale），快照时刻却是新的：拿它推进“见过在跑”的时刻，
+        会把真在那之后结束的记录挡掉。stale 的那轮不推进；之后车道收起，结束记录照算。"""
+        now = time.time()
+        save_json(self.out / "snapshot.json", psnap([job("x", "a", "running")], [lane("a", "29")], now + 1))
+        w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
+        self.assertEqual(w.check()[("p1", "x")]["st"], "running")
+        save_json(self.out / "snapshot.json", psnap([job("x", "a", "running")], [lane("a", "29", stale=True)], now + 10))   # 断连：旧数据
+        self.assertEqual(w.check()[("p1", "x")]["st"], "running")
+        hid = "29"
+        DB.keep_usage(hid, [{"t": now + 5, "s": now, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}], t=now, keep_s=None)   # 断连期间跑完了
+        self.put([], gen=now + 20)                                         # 恢复连接时车道已收起
+        st = w.check()[("p1", "x")]
+        self.assertEqual((st["st"], st["final"]), ("done", True))
+
+    def test_seen_bound_allows_end_before_generated(self):
+        """#614（Codex 复审）：generated 是整轮采集结束时刻（等所有主机探完才 build），用量记录的 t 是那台容器的时钟：
+        探针读到在跑之后、这一轮 build 之前就跑完的（或容器时钟慢几分钟），结束时刻早于 generated，照算这次的结果。"""
+        now = time.time()
+        self.put([job("x", "a", "running")], gen=now + 100)
+        w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
+        self.assertEqual(w.check()[("p1", "x")]["st"], "running")
+        hid = "29"
+        DB.keep_usage(hid, [{"t": now + 95, "s": now, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}], t=now, keep_s=None)
+        self.put([], gen=now + 160)                                        # 下一轮车道已收起
+        st = w.check()[("p1", "x")]
+        self.assertEqual((st["st"], st["final"]), ("done", True))
+
     def test_other_project_collector_stale(self):
         # 等别的项目的任务：那个项目的采集停了（快照太旧、没有快照）要报 collector_stale:<项目>，不无限等（Codex 审 #138）
         self.put([])

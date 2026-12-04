@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -329,10 +330,9 @@ class BorrowTest(Base):
         with mock.patch.object(F, "parse", lambda raw: raw), mock.patch.object(F, "analyze", lambda smp, cfg: a), \
                 mock.patch.object(B, "begin", fake):
             FO.start("borrow", F.conf(), None, ids=[SID], projects=["a1"], account="second")
-            for _ in range(100):
-                if not FO.op().get("active"):
-                    break
-                time.sleep(0.05)
+            for th in threading.enumerate():               # 等线程退出，不只看 active（r.done 先清 active，#615）
+                if th.name == "fleet-borrow":
+                    th.join(10)
         op = FO.op()
         self.assertEqual(self.server()["borrow_by"], "second")
         self.assertFalse(op.get("error"))

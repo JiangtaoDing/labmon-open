@@ -7,6 +7,30 @@ module.exports = function register(ctx) {
 
   t("overview", "正常快照装得起来，打开就是总览", () => { O = ctx.O = ovCtx(OV, RR); has(el(O, "view").innerHTML, "运行 / 等待", "总览"); });
   for (const r of ROUTES) t("overview", `路由 ${r} 渲染不报错、不漏 NaN/undefined`, () => clean(page(O, r), r));
+  t("overview", "#581 算力池共享清单的积压只在积压推演机的推演里：全部跑完照算，按主机算（租期前跑不完）只算本机在跑的", () => {
+    const h = {status: {plan: {lanes: [{shared: "a100", jobs: [{name: "s1", run: true, t1: NOW + H}, {name: "s2", t0: NOW + H, t1: NOW + 9 * H}]},
+                                       {jobs: [{name: "q1", t0: NOW, t1: NOW + 2 * H}]}]}}};
+    ok(run(O, `planEnd(${JSON.stringify(h)})`) === NOW + 9 * H, "全局与项目的全部跑完算上积压");
+    ok(run(O, `planEnd(${JSON.stringify(h)}, true)`) === NOW + 2 * H, "按主机算只算本机在跑的与本机的清单");
+    const D2 = clone(OV), a = D2.hosts.find(x => x.id === "srv-a");
+    a.lease_end = NOW + 3 * H; a.status.plan = {t: NOW, lanes: [...(a.status.plan?.lanes || []).map(l => ({...l, jobs: l.jobs.filter(j => (j.t1 || 0) < NOW + 3 * H)})), h.status.plan.lanes[0]]};
+    const X = ovCtx(D2, RR), hp = page(X, "#/host/srv-a"); clean(hp, "#581 主机页");
+    ok(!hp.includes("（晚于租期）"), "积压不算这台租期前跑不完");
+  });
+  t("overview", "#603 /overview.json 的推演与 todo 只带汇总：总览（预计全部跑完、项目表、任务卡）与主机页和全量快照逐字一致，regLeft 读 n", () => {
+    const OVL = ctx.J("overview_lite.json"), L = ovCtx(OVL, RR);
+    ok(OVL.hosts.every(h => (h.status?.plan?.lanes || []).every(l => typeof l.end === "number" && l.jobs.every(j => j.run))), "lite 车道带 end、只留在跑的行");
+    ok(OVL.hosts.some(h => (h.status?.plan?.lanes || []).some(l => l.end > Math.max(0, ...l.jobs.map(j => j.t1 || 0)))), "快照里得有排队行决定最晚结束的车道，否则比不出差别");
+    for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) ok(page(L, r) === page(O, r), `${r} 与全量快照渲染不一致`);
+    for (const h of OV.hosts) ok(run(L, `planEnd(D.hosts.find(x => x.id === ${JSON.stringify(h.id)}), true)`) === run(O, `planEnd(D.hosts.find(x => x.id === ${JSON.stringify(h.id)}), true)`), `${h.id} 按主机的全部跑完`);
+    const sh = {shared: "a100", end: NOW + 9 * H, jobs: [{name: "s1", run: true, t1: NOW + H}]};
+    ok(run(L, `laneEnd(${JSON.stringify(sh)})`) === NOW + 9 * H && run(L, `laneEnd(${JSON.stringify(sh)}, true)`) === NOW + H, "共享清单：全局取 end、按主机只算在跑的");
+    const args = JSON.stringify({host: "srv-a", state: "active"}) + ", " + JSON.stringify({root: "/r", jobs: "q.txt"}) + ", null";
+    run(L, `D.hosts.find(x => x.id === "srv-a").status.todo = [{project: "proj-a", root: "/r", queue: "q.txt", n: 3}]`);
+    run(O, `D.hosts.find(x => x.id === "srv-a").status.todo = [{project: "proj-a", root: "/r", queue: "q.txt", jobs: ["a", "b", "c"]}]`);
+    ok(run(L, `regLeft(${args}).left`) === 3 && run(O, `regLeft(${args}).left`) === 3, "regLeft：lite 读 n、全量数 jobs");
+    run(O, `delete D.hosts.find(x => x.id === "srv-a").status.todo`);
+  });
   for (const tab of TABS) t("overview", `总览与主机页的记录卡：${tab}`, () => {
     O.RTAB = tab;
     for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) { const h = page(O, r); clean(h, r + " " + tab); if (tab === "events") has(h, 'class="rl', r); }
@@ -121,6 +145,12 @@ module.exports = function register(ctx) {
     has(w[1], "排第 3"); has(w[2], "被临时指令挡住，不参与排队"); has(w[3], "已等 —"); has(w[4], "依赖还没满足，不参与排队");
     has(h, "等的 beta_prep 跑失败了", "等待表写依赖原因");
     ok(!leak(w.join("\n")), "rankTip 漏 NaN/undefined");
+    // #586 防饿死：等满门槛排到最前的屏障，与排在它后面、原本更优先的
+    const sv = run(O, `(() => { const h = D.hosts[0]; const ws = h.status.waiting.map(w => ({...w, h}));
+      ws[0] = {...ws[0], pos: {...ws[0].pos, starve: 240}}; return [rankTip(ws[0], ws), rankTip(ws[1], ws)]; })()`);
+    has(sv[0], "等满 4.0 小时，排到所有没等这么久的前面（防饿死）"); has(sv[0], "成了屏障：前后的都只放它放行前跑得完的");
+    has(sv[1], "前面的 alpha_train_s2 已等满 4.0 小时，排到最前（防饿死）");
+    ok(!leak(sv.join("\n")), "防饿死 rankTip 漏 NaN/undefined");
   });
   t("overview", "调度卡：规则一句话短，算法细节（减半）只在 ⓘ 的提示里；权重、优先、暂停", () => {
     const h = run(O, "schedCard()"); clean(h, "调度卡");
@@ -211,6 +241,87 @@ module.exports = function register(ctx) {
     const frag = run(O, "recSlice({}, 20)"); has(frag, `class="rr-tm">${run(O, `ts(${NOW - 60})`)}</span>`, "片段");
     has(frag, 'href="#/log"', "链到记录页"); has(run(O, "recSlice({host: 'srv-a'}, 40)"), 'href="#/log?host=srv-a"');
     has(h, "worker 新加的事件", "未知种类照样列出");
+  });
+  // #605：总览任务卡的行数上限。srv-a 再加 12 条普通等待、40 个在跑；告警行（缺文件、依赖失败、因 CPU 被挡）与展开着的照列
+  t("overview", "总览任务卡：等待表每台先列前 3 条、在跑超 30 行折起，告警行照列，展开不丢行，主机页不折（#605）", () => {
+    const S = clone(OV), a = S.hosts.find(h => h.id === "srv-a"), w0 = a.status.waiting.find(w => w.name), r0 = a.status.running[0];
+    a.status.waiting.push(...Array.from({length: 12}, (_, i) => ({...w0, name: `extra_w${i}`, miss: false, dep: null, cpu_wait: null, pos: {n: 20 + i}})));
+    a.status.running.push(...Array.from({length: 40}, (_, i) => ({...r0, name: `extra_r${i}`, pid: 9000 + i, excl: null, use: {...r0.use, with_gpu: []}})));
+    const named = h => (h.status.waiting || []).filter(w => w.name), pin = w => !!(w.miss || (w.dep && w.dep !== "wait") || w.cpu_wait);
+    const C = ovCtx(S, RR, "#/");
+    run(C, 'OPEN.clear(); CO = {}; const g0 = ST.get, s0 = ST.set; ST.get = (k, d) => k === "cardOpen" ? CO : g0(k, d); ST.set = (k, v) => k === "cardOpen" ? (CO = v) : s0(k, v)');   // ovCtx 把 cardOpen 钉死了：换成可写的
+    const v = () => el(C, "view").innerHTML, rows = (h, id) => (h.match(new RegExp(`data-mk="w:${id}\\|`, "g")) || []).length;
+    let h = page(C, "#/");
+    for (const x of S.hosts) {
+      const all = named(x), want = all.filter((w, i) => i < 3 || pin(w)).length, shown = rows(h, x.id);
+      const fold = all.length - want >= 2;
+      ok(shown === (fold ? want : all.length), `${x.id}：应列 ${fold ? want : all.length} 条，实列 ${shown}`);
+      if (fold) has(h, `${run(C, `hostShort(D.hosts.find(h => h.id === "${x.id}"))`)} 还有 ${all.length - want} 条`, `${x.id} 的折叠行`);
+    }
+    for (const w of named(a).filter(pin)) has(h, w.name, "告警行照列");
+    const jobsN = S.hosts.reduce((n, x) => n + (x.status.running || []).length + (x.status.external || []).length, 0);
+    ok((h.match(/<tr class="link job/g) || []).length <= 30 + 3 && /在跑的还有 \d+ 条/.test(h), `在跑表应折到 30 行左右：${(h.match(/<tr class="link job/g) || []).length} / ${jobsN}`);
+    ok(h.length < 300 * 1024, `总览 HTML 应在 300 KB 内：${Math.round(h.length / 1024)} KB`);
+    clickOn(C, "[data-tkopen]", {tkopen: "w:srv-a"});
+    ok(rows(v(), "srv-a") === named(a).length && /data-tkopen="w:srv-a"[^>]*>收起/.test(v()), `展开后 srv-a 的 ${named(a).length} 条应都在：${rows(v(), "srv-a")}`);
+    clickOn(C, "[data-tkopen]", {tkopen: "run"});
+    const mine = S.hosts.flatMap(x => [...(x.status.running || []), ...(x.status.external || [])]).filter(j => j.project && !j.other).length;
+    ok((v().match(/<tr class="link job/g) || []).length === mine && !/在跑的还有/.test(v()), `展开在跑表后 ${mine} 行应都列出：${(v().match(/<tr class="link job/g) || []).length}`);
+    clickOn(C, "[data-tkopen]", {tkopen: "w:srv-a"});
+    ok(rows(v(), "srv-a") < named(a).length, "再点收起");
+    const hp = page(C, "#/host/srv-a");
+    ok(rows(hp, "srv-a") === named(a).length && !hp.includes("tkmore"), "主机页是完整明细，不折");
+    // 原快照的 srv-a：折起来只能藏 1 条，不折；记着展开也不该出「收起」
+    const C2 = ovCtx(clone(OV), RR, "#/"), a2 = OV.hosts.find(h => h.id === "srv-a");
+    ok(named(a2).length > 4 && named(a2).length - named(a2).filter((w, i) => i < 3 || pin(w)).length < 2, "前提：原快照 srv-a 只多出 1 条");
+    run(C2, 'ST.get = (k, d) => k === "cardOpen" ? {"tk:w:srv-a": true} : d');
+    ok(!page(C2, "#/").includes('data-mk="tm:w:srv-a"'), "只多一条时展开着也不该有折叠行");
+  });
+  // #604：翻得深时每轮刷新不重拼整张表。DOM 桩里没有真 DOM：给 #lglist 一个只认按天块的假容器，morphHtml、template 换成计数的，看 logSync 动了哪些块
+  t("overview", "记录页：来了新的一轮只动最前那天，加载更早只接末尾，别的刷新不动列表（#604）", () => {
+    const L = ovCtx(clone(OV), RR, "#/log");
+    const row = (k, msg) => ({t: NOW - 120 - k * 400, kind: "queue", msg: msg || `第 ${k} 条`, host: k % 3 ? "srv-a" : "srv-b"});
+    const rows = Array.from({length: 1000}, (_, k) => row(k)), days = rs => new Set(rs.map(e => new Date(e.t * 1000).toDateString())).size;
+    const W = {morph: [], mk: 0, rm: 0, ins: 0, inner: 0}, reset = () => Object.assign(W, {morph: [], mk: 0, rm: 0, ins: 0, inner: 0});
+    class Blk {
+      constructor(mk) { this.mk = mk; this.parent = null; }
+      getAttribute(k) { return k === "data-mk" ? this.mk : null; }
+      get nextElementSibling() { const p = this.parent; return p ? p.kids[p.kids.indexOf(this) + 1] || null : null; }
+      remove() { W.rm++; this.parent.kids.splice(this.parent.kids.indexOf(this), 1); this.parent = null; }
+    }
+    const parse = h => [...h.matchAll(/<section class="lgblk" data-mk="([^"]*)">/g)].map(m => new Blk(m[1]));
+    const box = {kids: [], get children() { return this.kids; }, get firstElementChild() { return this.kids[0] || null; },
+      set innerHTML(h) { W.inner++; this.kids = parse(h); this.kids.forEach(k => { k.parent = this; }); },
+      insertBefore(n, ref) { W.ins++; if (n.parent) n.parent.kids.splice(n.parent.kids.indexOf(n), 1); n.parent = this; this.kids.splice(ref ? this.kids.indexOf(ref) : this.kids.length, 0, n); return n; }};
+    Object.assign(L, {__box: box, __W: W, __parse: parse});
+    run(L, `MORPH_OK = true; LOG = {key: "", rows: ${JSON.stringify(rows)}, cats: {queue: 1000}, gen: D.generated, more: true};
+      const gid = document.getElementById; document.getElementById = id => id === "lglist" ? __box : gid(id);
+      const ce = document.createElement; document.createElement = tag => tag === "template" ? {set innerHTML(h) { __W.mk++; this.content = {firstElementChild: __parse(h)[0]}; }} : ce(tag);
+      morphHtml = (el, h) => { if (el.mk) __W.morph.push(el.mk); }`);
+    run(L, "render(true)");
+    const n0 = days(rows), first = [...box.kids];
+    ok(W.inner === 1 && box.kids.length === n0 && n0 >= 4, `首屏应一次写进 ${n0} 天：写 ${W.inner} 次、${box.kids.length} 块`);
+    reset(); run(L, "render(false); render('keep'); render(false)");
+    ok(!W.morph.length && !W.mk && !W.ins && !W.rm && !W.inner, "数据没变的刷新不该动列表：" + JSON.stringify(W));
+    reset(); run(L, `LOG.rows = [${JSON.stringify([-3, -2, -1].map(k => row(k / 10, "新来的 " + k)))}, ...LOG.rows].flat(); render(false)`);
+    ok(W.morph.length === 1 && W.morph[0] === first[0].mk && !W.mk && !W.ins && !W.rm && !W.inner, "来了 3 条只该局部更新最前那天：" + JSON.stringify(W));
+    ok(box.kids.every((b, i) => b === first[i]), "别的天应原样留着");
+    const older = Array.from({length: 400}, (_, k) => row(1000 + k)), add = days([...rows, ...older]) - n0;
+    reset(); run(L, `LOG.rows = [...LOG.rows, ...${JSON.stringify(older)}]; render(false)`);
+    ok(W.morph.length <= 1 && W.mk === add && W.ins === add && !W.rm && !W.inner && add >= 1, `加载更早只接末尾 ${add} 天（最后那天可能续上）：` + JSON.stringify(W));
+    ok(first.slice(0, -1).every((b, i) => box.kids[i] === b), "前面的天应原样留着");
+    reset(); run(L, `REXP.add(rowKey(LOG.rows[600])); render("keep")`);
+    ok(W.morph.length === 1 && W.morph[0] === run(L, `"d:" + new Date(LOG.rows[600].t * 1000).toDateString()`), "展开一条只该动它那天：" + JSON.stringify(W));
+    reset(); run(L, `D.hosts[0].label = "改名了"; render(false)`);
+    ok(W.morph.length === box.kids.length, "服务器改名后各天都该更新：" + JSON.stringify(W));
+  });
+  t("overview", "记录页：按天块的 content-visibility 包含不困住处置浮窗，开着浮窗的那天解除（#604 审查）", () => {
+    // content-visibility: auto 带布局与绘制包含：浮窗（.pop，窄屏 position: fixed）会被这天裁掉、定位参照变成这块
+    ok(/\.lgblk\s*\{[^}]*content-visibility:\s*auto/.test(ovHtml), "按天块应有 content-visibility: auto");
+    ok(/\.lgblk:has\(\.pop\)\s*\{\s*content-visibility:\s*visible;?\s*\}/.test(ovHtml), "开着浮窗的那天应解除包含（.lgblk:has(.pop)）");
+    const adm = ovCtx(OV, [{kind: "report", report_id: "R-x", reporter: "amy", host: "srv-a", t: NOW - 5, msg: "R-x · 现象"}], "#/log");
+    run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}; LOG = {key: "", rows: [{kind: "report", report_id: "R-x", reporter: "amy", host: "srv-a", t: ' + (NOW - 5) + ', msg: "R-x · 现象"}], gen: D.generated}; popToggle("rtriage", "R-x", {draft: {status: "accepted"}}); render(false)');
+    ok(/<section class="lgblk"[^>]*>(?:(?!<\/section>)[\s\S])*class="pop[ "]/.test(el(adm, "view").innerHTML), "处置浮窗应在它那天的块里（由上面的样式解除包含）");
   });
   t("overview", "问题报告可在记录页逐条查看，现象和多行证据转义，分类徽标、处置回执与管理员弹窗隔离正确", () => {
     const evidence = "<img src=x>\n第二行";
@@ -338,7 +449,7 @@ module.exports = function register(ctx) {
   /* ---------- 工作台：字段大量缺省 ---------- */
   let S;
   t("sparse", "缺省快照装得起来", () => { S = ovCtx(OVS, RR); has(el(S, "view").innerHTML, "运行 / 等待"); });
-  for (const r of ["#/", "#/host/srv-c", "#/host/srv-old", "#/host/srv-lan", "#/host/srv-bad", "#/log"])
+  for (const r of ["#/", "#/host/srv-c", "#/host/srv-old", "#/host/srv-lan", "#/host/srv-bad", "#/host/srv-slow", "#/log"])
     t("sparse", `路由 ${r} 渲染不报错、不漏 NaN/undefined`, () => clean(page(S, r), r));
   t("sparse", "总览：不在内网、组内与共享盘读不了的错误都写出来；没有调度卡", () => {
     const h = page(S, "#/"); has(h, "组内服务器数据读不了：boom"); has(h, "共享盘数据读不了：boom"); has(h, "没有排队的任务"); ok(!h.includes("按份额轮流"));
