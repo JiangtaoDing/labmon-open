@@ -83,7 +83,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.hinted, self.hint_v, self.hint_ix = set(), -1, None   # 已按跑完提前重扫过的用量行（disk_ends）、那时的 hist_v 与索引
         self.reload_hist()
         self.qlists, self.durs, self.durs_key = {}, {}, None   # 各清单的 (fsig, [(名称, 资源提示)])、预计时长（queue_durs）
-        self.durk, self.durk_v = {}, None                     # (项目, 任务, 清单估时, tag, 清单 root, queue, 在跑同类的总长, 同卡任务数 k) → duration 的结果（dur_k；历史或型号变了清掉）
+        self.durk, self.durk_v = {}, None                     # (项目, 任务, 清单估时, tag, 清单 root, queue, 在跑同类的总长, 同卡任务数 k) → (索引编号, 用到的组, 版本, duration 的结果)（dur_k）
+        self.durs_dep = (set(), set())                        # 上一次 queue_durs 用到的历史组（duration 的、estimate 的）：缓存键按它们的版本（#612）
         self.qest = {}                        # 队列 key → {任务: 资源估计（estimate）}（queue_durs 与预计时长一起算）
         self.plan, self.plan_key = {"t": 0, "lanes": []}, None   # 推演结果（forecast）与算它时的输入
         self.starts = {}                      # (请求 key, 任务) → 推演里预计何时开始（forecast 算，写进等待列表）
@@ -94,7 +95,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.dep_miss = {}                    # 依赖等的、哪里都找不到的任务 {(项目, 任务): 起算时刻}：满 DEP_MISS_S 才报找不到（dep_block；写进状态，接管时找回）
         self.eta, self.eta_prog, self.eta_t, self.eta_m = {}, set(), 0, None   # 看板写来的运行中任务预计结束与其中按进度外推的（load_eta）
         self._lease_dl = None                 # 上一轮 sched.json 生效的外租机租期截止时刻（变了才记 override 事件，供项目页时间线画租期截止带，#421）
-        self.hrows, self.hrows_v = [], -1     # 跑完的任务 [(项目, 卡数, 开始, 结束)]（share 按 hist 换算，hist 变了才重算）
+        self.hacc, self.hacc_at = None, None  # 跑完的任务各项目衰减用量的累加（hist_use 的 DecayAcc）与跟到的历史 (对象, (v, base))
+        self.hlast, self.hlast_at = {}, None  # 各任务最近一次跑完的结果（hist_last）与跟到的历史位置
         self.peer, self.peer_t = [], 0.0      # 别的主机在跑的任务（peers）
         self.peer_ends = {}                   # 别的主机 plan 里各任务的预计结束 {主机: {(项目, 任务): 时刻}}（peers 一起读）
         self.peer_todo = []                   # 别的主机还会跑的任务 [(主机, 状态已多久没更新, 状态时刻, 清单项)]（各自状态里的 todo，peers 一起读）
@@ -2212,8 +2214,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if self.hint_v == self.hist_v:
             return
         self.hint_v = self.hist_v
-        cur = {(h.get("host"), h.get("root"), h.get("name"), h.get("t0")): h for h in self.hist
-               if not h.get("shared_hist") and h.get("root") and (h.get("t1") or 0) >= now - 3600}
+        tail = []                                 # 历史按结束时刻排好：从末尾往前只看近一小时的（#612）
+        for h in reversed(self.hist):
+            if (h.get("t1") or 0) < now - 3600:
+                break
+            tail.append(h)
+        cur = {(h.get("host"), h.get("root"), h.get("name"), h.get("t0")): h for h in reversed(tail) if not h.get("shared_hist") and h.get("root")}
         for k, h in cur.items():
             if k not in self.hinted and _C.project_dir(h["root"]):
                 d.hint(_C.project_dir(h["root"]))

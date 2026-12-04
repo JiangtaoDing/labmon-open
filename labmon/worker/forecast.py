@@ -427,7 +427,7 @@ class ForecastMixin:
         for r in wait:
             info.setdefault(r["key"], {"root": None, "queue": None, "project": r["project"], "kind": r["kind"]})
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
-        use = _S.usage(self.hrows + self.peer, now, pol["hl"])
+        use = _S.usage(self.peer, now, pol["hl"], self.hist_use(now, pol["hl"]))
         waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(dict(x, project=q["project"])) for q in qs for x in q["jobs"]}     # 写了依赖的任务
         waits.update({(k, j["name"]): _DP.dep_keys(j) for k, j in self.running.items()})
         waits = {k: v for k, v in waits.items() if v}
