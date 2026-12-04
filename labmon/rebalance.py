@@ -129,7 +129,7 @@ def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = 
           host_pool: dict | None = None) -> str:
     """建议的一句话（告警与两个页面都用它）：把哪台哪条清单（写全目录：同项目几个目录下常有同名清单）的哪几行挪到哪台、接在哪
     （要新建的写出原清单的目录与项目 id：任务在清单的目录下跑、读这条清单的 .env，挪来的一批同一种环境）、整批从何时提前到何时、
-    目标主机缺可自补本地文件时的并发预建提醒（#190）、按几点的推演。
+    目标主机缺可自补本地文件时的并发预建提醒（#190）、按几点的推演。新开的是并行清单（par，#594）时写多开几条、清单的 par。
     目标属于独占共有池（pool_target）或同池拆分时，无论新建还是接已有清单，均明确指向 pool / pool:<id>（#516）。"""
     src: dict = {}
     for j in reversed(p["jobs"]):      # 挪的顺序是从队尾往前，写的时候照原清单的先后
@@ -169,17 +169,22 @@ def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = 
                     f"请用 labmon queue move --to {add_to}:{p['lane'][1]}{before_arg}{tail}）："
                     f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
         return f"把 {what} 挪到同一台上另一条早跑完的清单（{where}{tail}）：{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}"
+    # 新开的是并行清单（offer 的 par，#594）：一条清单同时跑 n 行，一次摊开，不分几轮挪；池入口的 queue new 带 --par，单机登记后 queue par
+    n = 1 if lane else int(p.get("par") or 1)
+    lanes = f" {n} 条" if n > 1 else "一条"
+    par_new = f" --par {n}" if n > 1 else ""
+    par_set = f"，再 labmon queue par {tid} 新清单 {n} --root {j0['root']} --project {proj}（同时跑 {n} 行）" if n > 1 else ""
     if p.get("local"):                 # 同机多开一条车道（#43）：剪到新的长期清单，与原清单同目录、同环境
         if add_to:
             # 独占共有池或同池拆分（add_to）须经池入口操作，不带单机专属的 --gpus（#516）
-            return (f"在算力池 {add_to}（{label.get(tid, tid)} 有空余）多开一条车道：可用 labmon queue par {add_to} {j0['queue']} <N> 调大并行数，"
-                    f"或把 {what} 拆到同目录新清单（labmon queue new {add_to} 新清单.txt --env-from {j0['queue']} --root {j0['root']} --project {proj} "
+            return (f"在算力池 {add_to}（{label.get(tid, tid)} 有空余）多开{lanes}车道：可用 labmon queue par {add_to} {j0['queue']} <N> 调大并行数，"
+                    f"或把 {what} 拆到同目录新清单（labmon queue new {add_to} 新清单.txt --env-from {j0['queue']} --root {j0['root']} --project {proj}{par_new} "
                     f"并 labmon queue move --to {add_to}:新清单.txt{tail}）："
                     f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
         # 推演只在没吃满的卡上排（offer 的 gpus）：单机登记时照样限卡，否则真放行可能放到吃满的卡上（Codex 审 #63）
         gp = f" --gpus {','.join(map(str, p['gpus']))}" if p.get("gpus") else ""
-        return (f"在 {label.get(tid, tid)} 上多开一条车道：把 {what} 剪到同目录新清单（独立 QUEUE_STATE/QUEUE_LOGS，见 alerts.md）并 "
-                f"labmon worker add {tid} {j0['root']} 新清单 --project {proj}{gp}{tail}："
+        return (f"在 {label.get(tid, tid)} 上多开{lanes}车道：把 {what} 剪到同目录新清单（独立 QUEUE_STATE/QUEUE_LOGS，见 alerts.md）并 "
+                f"labmon worker add {tid} {j0['root']} 新清单 --project {proj}{gp}{par_set}{tail}："
                 f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
     if add_to:
         if lane:
@@ -187,11 +192,11 @@ def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = 
                     f"请用 labmon queue move --to {add_to}:{p['lane'][1]}{before_arg}{tail}）："
                     f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
         return (f"把 {what} 拆到算力池 {add_to}（{label.get(tid, tid)} 可承接；用 "
-                f"labmon queue new {add_to} 新清单.txt --env-from {j0['queue']} --root {j0['root']} --project {proj} "
-                f"建独立清单并 labmon queue move --to {add_to}:新清单.txt{tail}）："
+                f"labmon queue new {add_to} 新清单.txt --env-from {j0['queue']} --root {j0['root']} --project {proj}{par_new} "
+                f"建独立清单{f'（同时跑 {n} 行）' if n > 1 else ''}并 labmon queue move --to {add_to}:新清单.txt{tail}）："
                 f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}")
     where = where or (f"新建同目录清单（独立 QUEUE_STATE/QUEUE_LOGS，见 alerts.md）并 "
-                      f"labmon worker add {tid} {j0['root']} 新清单 --project {proj}")
+                      f"labmon worker add {tid} {j0['root']} 新清单 --project {proj}{par_set}")
     return f"把 {what} 挪到 {label.get(tid, tid)}（{where}{tail}）：{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}"
 
 
@@ -419,6 +424,18 @@ def _job_slots(j: dict, cap: int) -> int:
     return min(c, max(1, _job_ngpu(j)))
 
 
+def _lanes(o: dict, k: int) -> int:
+    """offer o 挪前 k 行时在目标机上同时至多占几条车道（#594）：新开的并行清单（lane 为空、带 par）取 min(par, k)，其余（串行新清单、
+    接在已有清单后面）为 1。全局联合规划扣槽（_apply_reserved、_reserve_target）与建议句里的并行数都按它。"""
+    return max(1, min(int(o.get("par") or 1), k)) if not o.get("lane") else 1
+
+
+def _need_slots(o: dict, k: int, cap: int) -> int:
+    """offer o 挪前 k 行在目标机上要占的并发槽位数（#545/#594）：前 k 行里最大的单行槽位（_job_slots）× 同时跑的条数（_lanes），不超过 cap。"""
+    one = max((_job_slots(j, cap) for j in o["jobs"][:k]), default=1)
+    return min(max(1, cap), one * _lanes(o, k))
+
+
 def _host_cutoff(e: dict) -> float | None:
     """目标主机当前生效的最早截止时刻（borrow / lease / renew 等 deadline override，与 worker.cutoff 同口径，#545）。"""
     ovrs = (e.get("status") or {}).get("overrides") or []
@@ -473,7 +490,7 @@ def _host_cap(e: dict, host_offers: list[dict]) -> int:
 def _apply_reserved(o: dict, res: dict | None, t: float, cutoff: float | None = None) -> dict:
     """在评估低优项目对目标机的 offer 前，叠加高优项目已选定挪入该机的虚拟负载（#289/#545）：
     - 同机挪到另一条已有清单（local 且 lane 非 None）不新增车道，不扣减；
-    - 按前 i 行的最大槽位需求（ngpu / excl="host"）取最早可用槽位组延迟 shift，将 jobs[i]["end"]（及目标机本有排队时的 own）往后平移 shift；
+    - 按前 i 行的槽位需求（最大的单行 ngpu / excl="host" × 并行清单同时跑的条数，_need_slots，#594）取最早可用槽位组延迟 shift，将 jobs[i]["end"]（及目标机本有排队时的 own）往后平移 shift；
     - 平移后若目标机存在借用/续租截止时间 cutoff 且新预计结束超截止，截断超截止行（首行即超则不再输出）；
     - 目标机已被高优项目占用（used > 0）时清除 idle，并将 room["lanes"] 扣减 used（扣至 0 则清掉 room）。"""
     if not res or res["used"] <= 0 or (o.get("local") and o.get("lane")):
@@ -482,12 +499,10 @@ def _apply_reserved(o: dict, res: dict | None, t: float, cutoff: float | None = 
     cap = len(sorted_slots)
     o2 = dict(o)
     has_own = o.get("free") is not None and o["free"] > t
-    pref_need = 1
     cur_shift = 0.0
     new_jobs = []
-    for j in o["jobs"]:
-        pref_need = max(pref_need, _job_slots(j, cap))
-        shift = max(cur_shift, sorted_slots[pref_need - 1])
+    for i, j in enumerate(o["jobs"]):
+        shift = max(cur_shift, sorted_slots[_need_slots(o, i + 1, cap) - 1])
         cur_shift = shift
         new_end = j["end"] + shift
         if shift > 0 and cutoff is not None and new_end > cutoff:
@@ -506,7 +521,7 @@ def _apply_reserved(o: dict, res: dict | None, t: float, cutoff: float | None = 
 
 
 def _reserve_target(reserved: dict, tid: str, best: dict, orig_o: dict, t: float) -> None:
-    """高优项目选定往 tid 挪前 k 行后，按实际占卡数/整机独占扣减对应数量最早可用槽位并递增已占槽位数（#289/#545）。
+    """高优项目选定往 tid 挪前 k 行后，按实际占卡数/整机独占（新开并行清单再乘同时跑的条数，_need_slots，#594）扣减对应数量最早可用槽位并递增已占槽位数（#289/#545）。
     同机挪到另一条已有清单（local 且 lane 非 None）不新增车道，不扣减。"""
     if best.get("local") and best.get("lane"):
         return
@@ -521,7 +536,7 @@ def _reserve_target(reserved: dict, tid: str, best: dict, orig_o: dict, t: float
     else:
         span = max(0.0, orig_end - t)
     cap = len(res["slots"])
-    need_slots = max((_job_slots(j, cap) for j in best["jobs"]), default=1)
+    need_slots = _need_slots(orig_o, k, cap)
     picked = sorted(range(cap), key=lambda idx: res["slots"][idx])[:need_slots]
     start_shift = max(res["slots"][idx] for idx in picked)
     for idx in picked:
@@ -622,21 +637,35 @@ def _ramping(prev: dict, pool_moves: list[dict] | None, pool_recv: dict[str, flo
     return set(recv)
 
 
-def _under_ok(proj: str, was: dict | None, opt: dict, under: dict, ramping: set[str]) -> bool:
+def _under_ok(proj: str, was: dict | None, opt: dict, under: dict, ramping: set[str], live: dict) -> bool:
     """候选 opt 的目标机本身吃不满（_under）、可按吃不满放宽门槛、豁免同池冷却、写 room 句首（#145/#544/#580）：
     刚接到清单还在爬坡宽限期（_ramping）的不算，正在展示的同一条建议（_is_same_active）照旧，不闪烁。"""
     tid = opt["target"]
-    return tid in under and (tid not in ramping or _is_same_active(proj, was, opt))
+    return tid in under and (tid not in ramping or _is_same_active(proj, was, opt, live))
 
 
-def _is_same_active(proj: str, was: dict | None, opt: dict) -> bool:
-    """判断候选 opt 是否沿用上一轮正在展示的同一条活跃跨机建议（双方均经 move_key 唯一身份核对，含目标、源主机、清单与第一行），
-    即使上一轮展示告警 key 因吃不满改写为 rebalance:<项目>:room:... 也不误判闪烁，同时拆走队尾后换了清单或第一行仍正常受冷却约束（#569）。"""
+def _is_same_active(proj: str, was: dict | None, opt: dict, live: dict) -> bool:
+    """判断候选 opt 是否沿用上一轮正在展示、还没照做的同一条跨机建议：同一目标，且 move_key 相同（含目标、源主机、清单与第一行），
+    或上一轮那批行这一轮在原处都还在、没开跑（_not_acted：来源几条清单完工时刻相近、谁排最晚每轮在换，第一行跟着换，不算新的一条，#594）。
+    即使上一轮展示告警 key 因吃不满改写为 rebalance:<项目>:room:... 也不误判闪烁；照做剪走了那批行（或来源这一轮没读到、核对不了）
+    换了清单或第一行的仍正常受冷却与爬坡宽限期约束（#569/#580）。"""
     if not isinstance(was, dict) or not was.get("key") or was.get("est") or was.get("local") or opt.get("local"):
         return False
     if not was.get("target") or not was.get("jobs") or not opt.get("target") or not opt.get("jobs"):
         return False
-    return move_key(proj, was) == move_key(proj, opt)
+    if str(was["target"]) != str(opt["target"]):
+        return False
+    return move_key(proj, was) == move_key(proj, opt) or _not_acted(was["jobs"], live)
+
+
+def _not_acted(jobs: list, live: dict) -> bool:
+    """上一轮建议挪的那批行这一轮在原处都还在（来源这一轮读到了、行还在那条清单的 todo 里、没开跑）：会话还没照做（#594）。
+    来源有一台这一轮没读到的核对不了，不算（同 _fresh 的口径，但读不到时取保守的一边）。"""
+    for j in jobs:
+        src = live.get(j.get("host"))
+        if not src or (j.get("root"), j.get("queue"), j.get("name")) in src[0] or j.get("name") not in src[1].get((j.get("root"), j.get("queue")), ()):
+            return False
+    return True
 
 
 def _guest_stuck_lanes(hosts: list[dict]) -> set[str]:
@@ -741,7 +770,8 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     报过真实挪法建议（排除 :est 缺估时告警）的项目门槛减半（滞回）；上一轮的目标主机仍够门槛、跑完的时刻比最优的晚不到 STICK_S 时沿用它，免得几台一样空时每轮换一句。
     建议 {key 告警 key, target 挪到哪台, lane 接在它哪条清单后面, before 插在那条清单里哪一行前面（它写了依赖；None 接在末尾）,
     jobs [{host, root, queue, name, there, rest, end, own, dep 这一行写了 after=}], from 原来整批何时跑完
-    （推不出为 None）, to 挪后（推不出为 None）, cut 其中被借用约定挡住的清单 ["主机|目录|清单"], local 是不是同机的挪法（lane 为 None 是多开一条车道，否则挪到同一台的那条清单）, text}；
+    （推不出为 None）, to 挪后（推不出为 None）, cut 其中被借用约定挡住的清单 ["主机|目录|清单"], local 是不是同机的挪法（lane 为 None 是多开一条车道，否则挪到同一台的那条清单）,
+    par 新开的那条是并行清单时同时跑几行（offer 的 par 与挪的行数取小，_lanes；串行的不带，#594）, text}；
     pool_recv：近 UNDER_GRACE_S 内池落机/搬移到各主机的时刻（pool.recent_recv），与 pool_moves、各项目 dirs 一起定爬坡宽限期（_ramping，#580）。
     有吃不满的主机（_under，#145；目标机在爬坡宽限期内的不算，正在展示的同一条除外，#580）时那台的挪法门槛放宽到 GAIN_MIN_S，建议另带 room {hosts {主机: 还能开几条}, busy {主机: 吃满程度 %}, lanes 合计, rows 本项目还有几行排队}、
     句首加 _room_text，不是按整批门槛收下的 key 换成 rebalance:<项目>:room:<主机,…>（带 loose: True 的是放宽门槛收下的）；
@@ -860,6 +890,8 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                        "before": None if any(j.get("dep") for j in o["jobs"][:k]) else o.get("before"),
                        "jobs": o["jobs"][:k], "from": f, "to": new,
                        "local": bool(o.get("local")), "gpus": o.get("gpus"), "_orig": orig_o}
+                if _lanes(o, k) > 1:           # 新开的是并行清单：这 k 行同时至多跑几行（#594）
+                    opt["par"] = _lanes(o, k)
                 if _is_reverse(opt, pdirs, urgent, host_pool_id):
                     continue
                 sp = _is_same_pool_split(opt, host_pool_id)
@@ -871,8 +903,8 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                     # 同池别的主机有空卡、吃不满不放开往满载机的拆分（#580）。仅对需要 GPU 的候选抑制顺向链式连续拆碎清单
                     # （纯 CPU 候选不受 GPU 满载冷却误拦，沿用正在展示的同一活跃建议不闪烁，#569）
                     needs_gpu = any(_job_ngpu(j) > 0 for j in opt["jobs"])
-                    if (needs_gpu and sp in pcool and hid not in free_hosts and not _under_ok(proj, was, opt, under, ramping)
-                            and not _is_same_active(proj, was, opt)):
+                    if (needs_gpu and sp in pcool and hid not in free_hosts and not _under_ok(proj, was, opt, under, ramping, live)
+                            and not _is_same_active(proj, was, opt, live)):
                         continue
                 there = _idle_gain(o["jobs"][:k], GAIN_MIN_S * half) if o.get("idle") and not o.get("local") else False
                 if there is not False:
@@ -881,7 +913,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                     continue
                 if f is not None and f - new < _need(f, t) * half:
                     # 这台吃不满（#145）：整批早 GAIN_MIN_S 就建议（报过的减半），不要求到 _need；早得更少的不报，免得只早几分钟也叫醒
-                    if not _under_ok(proj, was, opt, under, ramping) or f - new < GAIN_MIN_S * half:
+                    if not _under_ok(proj, was, opt, under, ramping, live) or f - new < GAIN_MIN_S * half:
                         continue
                     opt["loose"] = True
                 opts.append(opt)
@@ -951,7 +983,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         if any(j.get("par_dep_full") for j in best["jobs"]):
             best["par_dep_full"] = True
         best["text"] = _text(best, proj, label, t, pool_target, host_pool_id)
-        if _under_ok(proj, prev.get(proj), best, under, ramping):
+        if _under_ok(proj, prev.get(proj), best, under, ramping, live):
             # 主推目标机本身吃不满（#145/#544；刚接到清单还在爬坡的不算，#580）：句首写合计还能开几条、还有多少行排队；目标不同台时不误拼无关吃不满主语
             rm = {h: r for h, r in under.items() if h == best["target"] or h not in ramping}   # 别的还在爬坡的主机不列进“还能多开几条”
             best["room"] = {"hosts": {h: r["lanes"] for h, r in sorted(rm.items())}, "busy": {h: r["busy"] for h, r in sorted(rm.items())},
@@ -959,6 +991,9 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             best["text"] = _room_text(best, proj, label, pool_target, host_pool_id) + best["text"]
             if best.get("loose") or best.get("idle"):
                 best["key"] = f"rebalance:{proj}:room:{','.join(sorted(rm))}"
+        pk = (prev.get(proj) or {}).get("key") or ""
+        if _keep_key(proj, pk, best["key"]) and _is_same_active(proj, prev.get(proj), best, live):
+            best["key"] = pk                   # 还没照做、目标没换：第一行在换或门槛减半后换了收法，不算新的挪法，不每轮换 key、不再叫醒（#594）
         if not best.get("local"):
             cur_dir = {"src": sorted({j["host"] for j in best["jobs"]}), "dst": best["target"], "t": t}
             best["dirs"] = _merge_dirs(pdirs + [cur_dir], t)
@@ -967,7 +1002,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         sp_best = _is_same_pool_split(best, host_pool_id)
         if sp_best and any(_job_ngpu(j) > 0 for j in best["jobs"]):
             pcool = dict(pcool)
-            if sp_best not in pcool or not _is_same_active(proj, prev.get(proj), best):
+            if sp_best not in pcool or not _is_same_active(proj, prev.get(proj), best, live):
                 pcool[sp_best] = t
         if pcool:
             best["pool_cool"] = pcool
@@ -1064,6 +1099,19 @@ def move_key(proj: str, p: dict) -> str:
     （同一挪法消失后 6 小时内再出现仍不叫醒，waits.REWAKE_S）。提前多少不进 key：每轮都在漂，句子里写最新的。同机的两种挪法（挪到另一条清单、多开一条车道）目标都是原主机。"""
     j = p["jobs"][0]
     return f"rebalance:{proj}:{p['target']}:{j['host']}/{j['queue']}/{j['name']}"
+
+
+def _key_kind(proj: str, key: str) -> str | None:
+    """项目 proj 的建议 key 是哪种：move（move_key，带挪法）、room（只因吃不满或按行比收下的）、est（缺估时）；不是这个项目的为 None。"""
+    rest = key[len(f"rebalance:{proj}:"):] if key.startswith(f"rebalance:{proj}:") else ""
+    return None if not rest else "est" if rest == "est" else "room" if rest.startswith("room:") else "move"
+
+
+def _keep_key(proj: str, pk: str, key: str) -> bool:
+    """同一条还没照做的建议（_is_same_active）这一轮换出的 key 要不要沿用上一轮的 pk（#594）：move 换 move（来源几条清单完工相近、第一行每轮在换）、
+    room 与 move 互换（报过一次后门槛减半，整批规则收下了，或反过来）都沿用，同一条不再叫醒；两边都是 room key（吃不满的主机变了）照原设计再叫醒，est 不沿用。"""
+    kinds = {_key_kind(proj, pk), _key_kind(proj, key)}
+    return bool(pk) and pk != key and kinds <= {"move", "room"} and kinds != {"room"}
 
 
 def _est_text(est: list, proj: str, label: dict) -> str:

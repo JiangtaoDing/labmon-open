@@ -3,6 +3,7 @@
 随 labmon/worker/ 一起单连接打包发到服务器，看板侧直接 `from .worker.pure import ...` 复用，
 消除“worker 不 import 本包，各一份、口径相同”的重复实现。
 """
+import hashlib
 import json
 import os
 import posixpath
@@ -840,3 +841,103 @@ def other_load_text(load, now=None, show_until=False):
             same_day = now is not None and lt[:3] == time.localtime(now)[:3]
             s += "，忙至 " + time.strftime("%H:%M" if same_day else "%m-%d %H:%M", lt)
     return s
+
+
+# ---------- Agent 同步两级内容哈希与清单级增量合并（#572，唯一实现，Python 3.8 纯函数） ----------
+def sync_content_hash(obj, *, ignore_keys=()):
+    """计算 JSON 对象的确定性内容 SHA-256 哈希（唯一实现，#572）。
+    ignore_keys 非空且 obj 为 dict 时，剔除指定顶层易变键后再规范化序列化。"""
+    if ignore_keys and isinstance(obj, dict):
+        skip = set(ignore_keys)
+        data = {k: v for k, v in obj.items() if k not in skip}
+    else:
+        data = obj
+    raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def probe_queue_hashes(probe):
+    """probe['queues'] 各清单条目的确定性 SHA-256 映射 {queue_key: sha256}（唯一实现，#572）。"""
+    qs = probe.get("queues") if isinstance(probe, dict) else None
+    if not isinstance(qs, dict):
+        return {}
+    return {k: sync_content_hash(v) for k, v in qs.items() if isinstance(k, str)}
+
+
+def probe_hashes(probe, queue_shas=None):
+    """整份 probe 的哈希与各清单哈希 (probe_sha, {queue_key: sha256})（唯一实现，#572）；非 dict 返回 (None, {})。
+    整份哈希 = 顶层除采集时刻 t 外的字段、queues 换成各清单哈希后的哈希：每条清单正文只序列化一次；
+    增量合并时未变清单直接沿用已核对过的哈希（queue_shas），不再整份重算。"""
+    if not isinstance(probe, dict):
+        return None, {}
+    if queue_shas is None:
+        queue_shas = probe_queue_hashes(probe)
+    top = {k: v for k, v in probe.items() if k != "t"}
+    if isinstance(top.get("queues"), dict):
+        top["queues"] = queue_shas
+    return sync_content_hash(top), queue_shas
+
+
+def build_probe_delta(probe, acked_queue_shas, queue_shas=None):
+    """按清单键级摘要构造 probe 增量载荷（唯一实现，#572）。queue_shas 是本轮已算好的 probe_queue_hashes(probe)，不给就现算。
+    返回 (payload_probe, unchanged_queues, is_delta)：
+    - 至少有 1 条清单与 acked_queue_shas 一致时启用增量（is_delta=True）：payload_probe['queues'] 只留新增/变动清单正文，
+      unchanged_queues 记 {queue_key: sha256}；已删除清单不在两者并集中，服务端合并时自动剔除；
+    - 无可跳过清单或入参非 dict 时回退全量（is_delta=False）。"""
+    if not isinstance(probe, dict) or not isinstance(acked_queue_shas, dict) or not acked_queue_shas:
+        return probe, {}, False
+    qs = probe.get("queues")
+    if not isinstance(qs, dict) or not qs:
+        return probe, {}, False
+    if queue_shas is None:
+        queue_shas = probe_queue_hashes(probe)
+    changed = {}
+    unchanged = {}
+    for qk, qv in qs.items():
+        qsha = queue_shas.get(qk) if isinstance(qk, str) else None
+        if qsha is not None and acked_queue_shas.get(qk) == qsha:
+            unchanged[qk] = qsha
+        else:
+            changed[qk] = qv
+    if not unchanged:
+        return probe, {}, False
+    delta_probe = dict(probe)
+    delta_probe["queues"] = changed
+    return delta_probe, unchanged, True
+
+
+def merge_probe_delta(prev_probe, delta_probe, unchanged_queues, *, expected_probe_sha=None, prev_queue_shas=None):
+    """把客户端上报的清单级增量 probe 并到服务端上次落盘的 prev_probe 上并校验零漂移（唯一实现，#572）。
+    返回 (merged_probe, probe_sha, queue_shas, error_reason)，出错时前三项为 None：
+    - 合并后的 queues 键集严格等于 delta_probe['queues'] ∪ unchanged_queues，已删除清单自动剔除；
+    - 每条 unchanged_queues 须在 prev_probe['queues'] 里且哈希一致（prev_queue_shas 是落盘时算好的，一致就不重算）；
+    - 只对变动清单算哈希，整份哈希由各清单哈希合成（probe_hashes）；给了 expected_probe_sha 时须一致。"""
+    if not isinstance(delta_probe, dict) or not isinstance(unchanged_queues, dict):
+        return None, None, None, "probe_delta 格式非法"
+    delta_qs = delta_probe.get("queues")
+    if delta_qs is not None and not isinstance(delta_qs, dict):
+        return None, None, None, "probe.queues 格式非法"
+    merged_qs = dict(delta_qs) if isinstance(delta_qs, dict) else {}
+    merged_shas = {k: sync_content_hash(v) for k, v in merged_qs.items() if isinstance(k, str)}
+    if unchanged_queues:
+        if not isinstance(prev_probe, dict) or not isinstance(prev_probe.get("queues"), dict):
+            return None, None, None, "缺少上次落盘 probe 基线"
+        prev_qs = prev_probe["queues"]
+        cached_shas = prev_queue_shas if isinstance(prev_queue_shas, dict) else {}
+        for qk, want_sha in unchanged_queues.items():
+            if not isinstance(qk, str) or not isinstance(want_sha, str) or not want_sha:
+                return None, None, None, "probe_unchanged_queues 项格式非法"
+            if qk in merged_qs:
+                return None, None, None, "清单键同时出现在变动集与未变集：%s" % qk
+            if qk not in prev_qs:
+                return None, None, None, "服务端缺失清单基线：%s" % qk
+            if cached_shas.get(qk) != want_sha and sync_content_hash(prev_qs[qk]) != want_sha:
+                return None, None, None, "清单哈希失配：%s" % qk
+            merged_qs[qk] = prev_qs[qk]
+            merged_shas[qk] = want_sha
+    merged = dict(delta_probe)
+    merged["queues"] = merged_qs
+    probe_sha, _ = probe_hashes(merged, merged_shas)
+    if expected_probe_sha is not None and probe_sha != expected_probe_sha:
+        return None, None, None, "合并后 probe 整份哈希失配"
+    return merged, probe_sha, merged_shas, None
