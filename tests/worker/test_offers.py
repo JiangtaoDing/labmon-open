@@ -347,8 +347,10 @@ class OffersTest(UnitBase):
         self.assertEqual([self.rel(j["rest"]) for j in o["jobs"][:3]], [10, 8, 6])
         s = RB.suggest([{"id": "t", "label": "t", "worker_up": True, "status": {"offers": self.w.offer, "todo": self.w.todo}}], None, self.now)["pa"]
         self.assertEqual(([j["name"] for j in s["jobs"]], self.rel(s["from"]), self.rel(s["to"]), s["local"]), (["b5", "b4", "b3"], 12, 6, True))
-        self.assertIn("在 t 上多开一条车道：把 t 上 %s/jobs/L.txt 的 b3、b4、b5 剪到同目录新清单" % (self.d / "a"), s["text"])
-        self.assertIn("labmon worker add t %s 新清单 --project pa" % (self.d / "a"), s["text"])
+        # 行有实测、卡上还放得下 2 条（room）：新车道按并行清单推演，建议句写多开几条、登记后 queue par（#594）
+        self.assertEqual((o["par"], s["par"]), (2, 2))
+        self.assertIn("在 t 上多开 2 条车道：把 t 上 %s/jobs/L.txt 的 b3、b4、b5 剪到同目录新清单" % (self.d / "a"), s["text"])
+        self.assertIn("labmon worker add t %s 新清单 --project pa，再 labmon queue par t 新清单 2 --root %s --project pa（同时跑 2 行）" % (self.d / "a", self.d / "a"), s["text"])
         # 卡吃满了（近 10 分钟 ≥90%）、容器在限流：不出同机的
         self.w.uwin = {"GPU-a": [(self.now - 60 * i, 95) for i in range(5)]}
         self.assertNotIn("pa", self.offer([q], [r]))
@@ -426,6 +428,75 @@ class OffersTest(UnitBase):
         # #145：跨主机的 offer 同样带 room：t 一张 46 GiB 的空卡，o 上 pa 的行各 20 GiB：此刻 t 能开 2 条
         self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
         self.assertEqual(self.offer()["pa"]["room"]["lanes"], 2)
+
+    def test_cross_host_par_lane_multi_card(self):
+        # #594：t 四张 46 GiB 的空卡、o 上 pa 一条 12 行的清单（a0 在跑还要 1 小时，其余各 2 小时，排到 23 小时后）。
+        # 以前新车道按一条串行清单推演：挪 k 行要 2k 小时，至多早到 12 小时后上下；现在按并行清单（par=还能开几条）一次摊开：
+        # 9 行四张卡同时跑，6 小时后跑完。行只有提示值（没有实测）：同 fit 只放空卡，par 不超过空卡数 4（room 按显存算是 8）
+        self.cards(46000.0, 46000.0, 46000.0, 46000.0, total=46000.0)
+        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(12)], run=1)
+        o = self.offer()["pa"]
+        self.assertEqual((o["room"]["lanes"], o["par"], o["lane"]), (8, 4, None))
+        self.assertEqual([self.rel(j["end"]) for j in o["jobs"]], [2, 2, 2, 2, 4, 4, 4, 4, 6])
+        s = self.suggest()["pa"]
+        self.assertEqual((s["par"], len(s["jobs"]), self.rel(s["from"]), self.rel(s["to"])), (4, 9, 23, 6))
+        self.assertIn("labmon worker add t %s 新清单 --project pa，再 labmon queue par t 新清单 4 --root %s --project pa（同时跑 4 行）"
+                      % (self.d / "a", self.d / "a"), s["text"])
+        # 照做：t 上新建 par=4 的清单放这 9 行，t 的推演里它们何时跑完与建议里的一样（同一份 simulate）
+        names = [j["name"] for j in s["jobs"]][::-1]
+        qb, = self.hosts.queues({"b": ["# labmon: par=4"] + ["%s|true   # est_min=120 vram=20" % n for n in names]}, "pa")
+        os.makedirs(qb["state"])
+        self.w.queue_durs([qb])
+        r = self.w.prep(self.m.new_req("queue", qb["key"], "pa", q=qb, root=qb["root"], queue=qb["jobs"], **self.m.next_jobs(qb)[0]), self.now, {})
+        self.offer([qb], [r])
+        plan = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
+        self.assertEqual(max(plan[n]["t1"] for n in names), s["to"])
+        # 只剩一张卡：开不了两条，照旧一条串行清单（不带 par，句子不写 queue par）
+        self.cards(46000.0, total=46000.0)
+        o = self.offer()["pa"]
+        self.assertNotIn("par", o)
+        self.assertNotIn("queue par", self.suggest()["pa"]["text"])
+
+    def test_par_lane_offer_cost_bounded(self):
+        # #594 性能：四张卡、o 上 40 行时并行新车道一路试到 MOVE_MAX 行；一遍 forecast 的推演次数不超过主推演 1 次 + 每个候选前缀 1 次（MOVE_MAX），
+        # 每行的 job_spec（估计、按并发的时长）这一遍只拼一次（以前挪前 k 行时前 k 行都重拼，40 行时 211 次）
+        self.cards(46000.0, 46000.0, 46000.0, 46000.0, total=46000.0)
+        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(40)], run=1)
+        FC = type(self.w).offers.__globals__["_FC"]
+        n = {"sim": 0, "spec": 0}
+        rs, rj = FC.simulate, type(self.w).job_spec
+
+        def sim(*a, **k):
+            n["sim"] += 1
+            return rs(*a, **k)
+
+        def spec(*a, **k):
+            n["spec"] += 1
+            return rj(*a, **k)
+        with mock.patch.object(FC, "simulate", sim), mock.patch.object(type(self.w), "job_spec", spec):
+            o = self.offer()["pa"]
+        self.assertEqual((o["par"], len(o["jobs"])), (4, self.m.MOVE_MAX))
+        self.assertLessEqual(n["sim"], 1 + self.m.MOVE_MAX)
+        self.assertLessEqual(n["spec"], 1 + self.m.MOVE_MAX)
+
+    def test_room_opens_par_lane_instead_of_serial_tail(self):
+        # #594：t 上已有 pa 的串行清单 r（同目录、还要 1 小时），四张空卡还能开几条：不接在 r 后面一行行排，新开一条并行清单；
+        # r 自己是并行清单（par=2）时照旧接在它后面，用它自己的窗口
+        self.cards(46000.0, 46000.0, 46000.0, 46000.0, total=46000.0)
+        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(12)], run=1)
+
+        def local(head):
+            (self.d / "a" / "jobs" / "r.txt").write_text(head + "b0|true   # est_min=60 vram=20\n")
+            qb = self.m.load_queue({"_slug": "r", "root": str(self.d / "a"), "jobs": "jobs/r.txt", "project": "pa"})
+            os.makedirs(qb["state"], exist_ok=True)
+            self.w.queue_durs([qb])
+            r = self.w.prep(self.m.new_req("queue", qb["key"], "pa", q=qb, root=qb["root"], queue=qb["jobs"], **self.m.next_jobs(qb)[0]), self.now, {})
+            return self.offer([qb], [r])["pa"], qb
+        o, qb = local("")
+        self.assertEqual((o["lane"], o["par"]), (None, 4))
+        o, qb = local("# labmon: par=2\n")
+        self.assertEqual(o["lane"], [qb["root"], "jobs/r.txt"])
+        self.assertNotIn("par", o)
 
     def test_gain_threshold_short_batch(self):
         # #43：门槛 max(15 分钟, min(1 小时, 剩余 30%), 剩余 10%)：剩 2 小时要早 36 分钟（旧门槛要 1 小时），剩 20 小时要 2 小时

@@ -201,6 +201,7 @@ class OffersMixin:
                 continue
             cands, o["why"] = self.move_cands(lns, now, waiters, skip=idle, skip_idle_pool=self_pool)
             o["room"] = self.lane_room(p, cands, sum(len(ln["pend"]) for ln in lns), cx["base"], now)    # 这台吃不满、还能多开几条（#145）
+            par = self.lane_par(p, cands, o["room"])   # 这台此刻还能开几条：新车道按并行清单推演，一次摊开（#594）
             # 接在本机这个项目、与挪来的行同一种环境（目录与 .env）的清单里预计最早跑完的那条后面（推演里在排的才算）；没有就当新的一条
             # 若候选包含同池拆分来源，强制新建独立清单提交到 pool:<id>（lane=None），绝不塞进单机已有清单（#516）
             ends = {(ln["root"], ln["queue"]): ln["end"] for ln in mine_p}
@@ -211,13 +212,17 @@ class OffersMixin:
                  and self.list_env(info[q["key"]]["root"], info[q["key"]]["queue"]) == env),
                 key=lambda q: ends.get((info[q["key"]]["root"], info[q["key"]]["queue"])) or now,
             )[:1]
+            if tgt and par > 1 and (tgt[0].get("par") or 1) <= 1:
+                tgt = []                          # 还能多开几条时不接在串行清单后面排队，新开一条并行清单（#594）；已是并行清单的照接，用它自己的窗口
             if tgt and cands:
                 cands = self._trim_for_target(p, cands, tgt[0], ends.get((info[tgt[0]["key"]]["root"], info[tgt[0]["key"]]["queue"])))
             o["lane"] = [info[tgt[0]["key"]]["root"], info[tgt[0]["key"]]["queue"]] if tgt and cands else None
             o["before"] = self.move_before(p, cands, tgt[0]) if o["lane"] else None
+            if par > 1 and not tgt:
+                o["par"] = par
             src = {(ln["host"], ln["root"], ln["queue"]): ln["end"] for ln in lns}    # 原处各清单挪走前 k 行后何时跑完
             for k in range(1, len(cands) + 1):
-                got = self.try_move(p, cands[:k], tgt[0]["key"] if tgt else None, cx, before=o["before"])
+                got = self.try_move(p, cands[:k], tgt[0]["key"] if tgt else None, cx, before=o["before"], par=o.get("par") or 1)
                 if isinstance(got, dict):
                     o.update(got)
                     break
@@ -324,6 +329,9 @@ class OffersMixin:
                     out.append(dict(o, stop=nd, why=None, nodur=True))
                 continue
             o["room"] = self.lane_room(p, cands, sum(len(ln["pend"]) for ln in split_lns), cx["base"], now)    # 这台吃不满、还能多开几条（#145）
+            par = self.lane_par(p, cands, o["room"])
+            if par > 1:                              # 还能开几条就把新车道推演成并行清单，一次摊开（#594）
+                o["par"] = par
             self.local_moves(o, p, cands, None, cx, now, local=cards)
             if o["jobs"] or o["stop"]:
                 out.append(o)
@@ -334,7 +342,7 @@ class OffersMixin:
         结果记进 offer o 的 jobs（rest 是新推演里原清单何时跑完：整条剪空、也没在跑的现在就跑完了）；排不上的那一行与原因记进 o（try_move 的 stop、why、nodur）。
         挪来的已比本机剩下的晚跑完（moved_past）就不再往下试。"""
         for k in range(1, len(cands) + 1):
-            got = self.try_move(p, cands[:k], tgt, cx, local=local, before=o.get("before"))
+            got = self.try_move(p, cands[:k], tgt, cx, local=local, before=o.get("before"), par=o.get("par") or 1)
             if isinstance(got, dict):
                 o.update(got)
                 return
@@ -468,11 +476,12 @@ class OffersMixin:
             return None, heal[:3], blocks
         return None, [], blocks
 
-    def try_move(self, p, cs, tgt, cx, local=False, before=None):
+    def try_move(self, p, cs, tgt, cx, local=False, before=None, par=1):
         """假设把项目 p 的候选 cs 挪到这台推演一遍（同一份 simulate，本机的快照、截止、公平份额与依赖都照真推演）：
         返回 (它们都跑完的时刻, 这时本机这个项目自己的清单何时都跑完, 本机原清单何时跑完 {(目录, 清单): 时刻}（同机挪时才有）)；
         有排不上的返回 {stop 那一行, why 推演里的原因, nodur 是不是因为那一行没有估时（看板据此提醒会话写 est_min，#43）}。
         tgt：接在后面的本机清单的 key（None：当新的一条）；cx：forecast 这一遍的输入（qs、base、info…）。
+        par：新的一条按并行清单推演、同时至多跑几行（lane_par，#594；接在已有清单后面时不用，那条清单自己的 par 照旧）。
         挪来的几行按在那条车道里的位置认（接在原有的行后面，车道按顺序放），不按名字：同项目几条清单可能有同名的行。
         local（同机的挪法，local_offers；不是 False 时）：候选是本机清单的队尾，从原队列里拿掉（原样搬过去，估计与时长不另算），接进 tgt 那条本机清单
         （同机挪到另一条清单，lane_offer），没给 tgt 就放进只许用这几张卡的新车道（local 是卡号列表；None 不限）；队尾与候选对不上（清单刚变过）就不挪。
@@ -492,10 +501,14 @@ class OffersMixin:
             qs.append(q)
         if None in cut:
             return {"stop": cut[None][0], "why": "推演里没有它所在的清单", "nodur": False}
+        specs = cx.setdefault("specs", {})       # 前 k 行逐个加进推演时每行的 job_spec 只拼一次（这一遍 offers 内输入不变，#594）
         for c in sorted(cs, key=lambda c: (c["lane"], c["i"])) if local is False else ():
-            f = self.dur_k(dict(c["h"], name=c["name"], project=p, root=c["root"], queue=c["queue"]))   # 与 forecast 拼本机清单行同口径：dur 取此刻的 k，durk 给推演按开跑时同卡的条数取
-            jobs.append(self.job_spec(c["name"], c["h"], _S.estimate(self.hist, dict(c["h"], name=c["name"], project=p, root=c["root"], queue=c["queue"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None)),
-                                      (f(self.k_now()) or {}).get("min"), f, (f(self.k_now()) or {}).get("cut")))
+            sk = (p, c["host"], c["root"], c["queue"], c["name"])
+            if sk not in specs:
+                f = self.dur_k(dict(c["h"], name=c["name"], project=p, root=c["root"], queue=c["queue"]))   # 与 forecast 拼本机清单行同口径：dur 取此刻的 k，durk 给推演按开跑时同卡的条数取
+                specs[sk] = self.job_spec(c["name"], c["h"], _S.estimate(self.hist, dict(c["h"], name=c["name"], project=p, root=c["root"], queue=c["queue"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None)),
+                                          (f(self.k_now()) or {}).get("min"), f, (f(self.k_now()) or {}).get("cut"))
+            jobs.append(specs[sk])
         jobs = [x for x in jobs if not self.dep_waiting(p, x)] + [x for x in jobs if self.dep_waiting(p, x)]
         key, n0 = tgt or "offer:" + p, 0
         for i, q in enumerate(qs):
@@ -505,7 +518,7 @@ class OffersMixin:
         if not tgt:
             # 跨机新建独立车道（含同池拆分）在推演中受 card_cap 满载并发容量约束，杜绝在满载卡上凭空叠出并发槽位（#569）
             qs.append({"key": key, "kind": "queue", "project": p, "allowed": None if local is False else local, "since": cx["now"], "jobs": jobs,
-                       **({"cap_new": True} if local is False else {})})
+                       **({"cap_new": True} if local is False else {}), **({"par": par} if par > 1 else {})})
         out, stuck = _FC.simulate(cx["now"], cx["base"], qs, cx["focus"], self.cutoff(), pol=cx["pol"], use=cx["use"], ends=self.ends, dead=self.dead, gangs=self.gsim,
                                   card_cap=cx.get("card_cap"), owner_extra=cx.get("owner_extra"))
         moved = sorted((e for e in out if e["lane"] == key and n0 <= e["_i"] < n0 + len(jobs)), key=lambda e: e["_i"])   # 按在车道里的位置（并行车道可能不按顺序开跑，#147）
@@ -579,3 +592,19 @@ class OffersMixin:
             S["jobs"].append(_S.acct_job(y, cs, now, None, S["cpu_cap"], _S.snap_ngpus(S)))
             n += 1
         return {"busy": busy, "lanes": n}
+
+    def lane_par(self, p, cands, room):
+        """新开的那条车道按几行并行推演（#594）：这台此刻还能开的条数（lane_room 的 lanes，至多 MOVE_MAX：一次至多挪这么多行）；
+        开不了两条（room 为 None、lanes 不到 2）为 1，照旧一条串行清单。同 Slurm 作业数组的 %N：一条清单、同时至多跑 N 行（par=N，#147），
+        各行落哪张卡、卡上放不放得下仍由推演逐行 place（不预先切成 N 条清单，资源形状不同的行照样按真准入排；place 先挑最空的卡，几行先各占一张）。
+        第一行的显存只有清单提示值（没有实测）时同 fit：只放空卡、不与别的任务同卡，条数不超过此刻能放的卡里没有 labmon 任务的那几张（按每行要几张卡折算）。"""
+        n = (room or {}).get("lanes") or 0
+        if n >= 2 and cands:
+            c = cands[0]
+            r = dict(c["h"], name=c["name"], project=p, root=c["root"], queue=c["queue"])
+            if c["h"]["ngpu"] and _S.estimate(self.hist, r, live=self.live_cpu(), resets=getattr(self, "hist_resets", None))["src"] == "提示值":
+                cards, _ = self.local_cards()
+                uu = {g["i"]: g["uuid"] for g in self.info.get("gpus") or []}
+                busy = {u for j in self.running.values() if not _C.is_hold(j["name"]) for u in j.get("gpus") or ()}
+                n = min(n, sum(1 for i in cards or () if uu.get(i) not in busy) // c["h"]["ngpu"])
+        return min(n, _C.MOVE_MAX) if n >= 2 else 1
