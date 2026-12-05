@@ -34,7 +34,7 @@ from . import projects as PJ
 from . import store as DB
 from .config import GIB, POOL, all_hosts, pick_color
 from .records import log_events
-from .state import file_sig, load_json, read_rows_since, save_json, state_dir
+from .state import file_sig, load_json, save_json, state_dir
 from .worker.pure import overrun_left
 
 EPHEMERAL_QUEUE = "ephemeral"
@@ -161,6 +161,45 @@ def is_running_phase(phase: str | None) -> bool:
 def phase_label(phase: str | None) -> str:
     """返回阶段的中文展示标签（唯一实现，#576）。"""
     return PHASE_LABELS.get(phase or "running", str(phase or "运行中"))
+
+
+HIGH_RAM_GB = 40.0
+SPEC_UNKNOWN = "未知规格"
+_SPEC_VENDOR = re.compile(r"^(NVIDIA|Tesla)\s+", re.I)
+HIGH_RAM_SUFFIX = " 高内存"
+
+
+def rec_mem_gb(rec: dict) -> float | None:
+    """临时主机记录里的实例内存上限（GiB），没报或为 0 时为 None。"""
+    mem = rec.get("mem") if isinstance(rec, dict) else None
+    lim = mem.get("limit_gb") if isinstance(mem, dict) else None
+    if isinstance(lim, bool) or not isinstance(lim, (int, float)) or not math.isfinite(float(lim)) or lim <= 0:
+        return None
+    return round(float(lim), 2)
+
+
+def spec_of(accel, mem_gb=None) -> str:
+    """临时实例的规格名（唯一实现，#677）：抢卡随机分配、关掉开不回来，历史与分组按规格不按实例名。
+    规格 = 客户端上报的 accel（L4、2xT4、TPU v5e-1、CPU…，去掉 NVIDIA / Tesla 前缀、空白合一，空为“未知规格”），内存上限 ≥ HIGH_RAM_GB 时加“ 高内存”。"""
+    a = _SPEC_VENDOR.sub("", " ".join(str(accel or "").split())) or SPEC_UNKNOWN
+    if isinstance(mem_gb, (int, float)) and not isinstance(mem_gb, bool) and math.isfinite(float(mem_gb)) and float(mem_gb) >= HIGH_RAM_GB:
+        return a + HIGH_RAM_SUFFIX
+    return a
+
+
+def rec_accel(rec: dict) -> str:
+    """一条临时主机记录的加速器型号（唯一入口）：上报的 accel，旧客户端没报时取首卡型号；都没有为空串。
+    规格（rec_spec）、实时用量与终态用量行（_record_usage）都经它取，实例结束后仍归同一规格。"""
+    accel = str(rec.get("accel") or "").strip()
+    if not accel:
+        g0 = (rec.get("gpus") or [None])[0]
+        accel = str(g0.get("name") or "").strip() if isinstance(g0, dict) else ""
+    return accel
+
+
+def rec_spec(rec: dict) -> str:
+    """一条临时主机记录的规格名（spec_of 的记录入口）。"""
+    return spec_of(rec_accel(rec), rec_mem_gb(rec))
 
 
 def _clean_text(raw, label: str, limit: int, *, required: bool = False, truncate: bool = False) -> str | None:
@@ -438,6 +477,7 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
     hid, pid = rec["host_id"], rec["project"]
     u2i, i2u, i2util = _gpu_idx_map(rec)
     root = _root_for(hid)
+    mem_gb = rec_mem_gb(rec)
     rows: list[dict] = []
     rep_keys: set[tuple[int, str, str, str]] = set()
     for j in jobs:
@@ -466,10 +506,12 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             row["vram_peak"] = j["vram_peak"]
         if j.get("ram_peak") is not None:
             row["ram_peak"] = j["ram_peak"]
-        if rec.get("accel"):
-            row["accel"] = rec["accel"]
+        if rec_accel(rec):
+            row["accel"] = rec_accel(rec)
         if rec.get("cu_rate") is not None:
             row["cu_rate"] = rec["cu_rate"]
+        if mem_gb is not None:
+            row["mem_gb"] = mem_gb               # 规格的内存档位（#677，spec_of）
         if j.get("timeout_settled") and rec.get("instance_id"):
             row["timeout_inst"] = rec["instance_id"]
         rows.append(row)
@@ -1081,20 +1123,67 @@ def _job_eta(j: dict, prog_map: dict, pid: str, t: float, *, phase: str | None =
     return max(t + 600.0, s0 + 600.0)
 
 
-def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> list[dict]:
-    """为 overview.collect 构造临时主机条目（含同构精简 status、plan.lanes、series），直接复用 overview.occupancy。"""
+def _done_rows(rec: dict, proj_ids: set[str]) -> list[dict]:
+    """一条临时主机记录里跑完（done/failed）的任务，做成工作台「最近跑完」的行（在线主机条目与结束记录共用，最多 60 条）。"""
+    hid, pid = rec["host_id"], rec["project"]
+    _, i2u, _ = _gpu_idx_map(rec)
+    root = _root_for(hid)
+    out: list[dict] = []
+    for j in rec.get("jobs") or []:
+        if j["status"] not in ("done", "failed"):
+            continue
+        s0 = j.get("start_ts") or j.get("end_ts") or rec["last_seen"]
+        e1 = j.get("end_ts") or rec["last_seen"]
+        out.append({
+            "min": round(max(0.0, e1 - s0) / 60.0, 1), "kind": "ephemeral",
+            "root": root, "queue": EPHEMERAL_QUEUE, "project": pid, "name": j["id"],
+            "rc": "0" if j["status"] == "done" else str(j["rc"] if j.get("rc") is not None else 1),
+            "gpus": [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []],
+            "link": pid if pid in proj_ids else None,
+            "t0": round(s0), "t1": round(e1),
+            "artifact_dir": j.get("artifact_dir"),
+            "with_host": [], "with_gpu": [],
+        })
+    return out[-60:]
+
+
+def _ended_entry(rec: dict, proj_ids: set[str]) -> dict:
+    """已结束（已释放或心跳超时离线）的临时实例在工作台上的记录（#677）：关掉的实例开不回来，不再作为主机条目，
+    只留规格、项目、结束原因、中断的任务与跑完的任务；进快照 ephemeral_ended，不进 hosts / occ / 可见主机集合。"""
+    released = bool(rec.get("released"))
+    # 字段名与项目快照的临时主机条目（collect 的 ephemeral 分支）一致，页面的 ephemeralState / ephemeralUptime / ephemeralSpec 直接复用
+    return {
+        "id": rec["host_id"], "label": rec.get("label") or rec["host_id"], "project": rec["project"], "ephemeral": True,
+        "spec": rec_spec(rec), "accel": rec.get("accel"), "instance_id": rec.get("instance_id"),
+        "started_at": rec.get("started_at") or rec.get("first_seen"),
+        "down_at": rec.get("down_at") or rec.get("last_seen"),
+        "released": released,
+        "release_reason": rec.get("release_reason") if released else None,
+        "error": None if released else (rec.get("down_reason") or "临时主机已离线"),
+        "lost_jobs": [] if released else list(rec.get("lost_jobs") or []),
+        "cu_rate": rec.get("cu_rate"),
+        "done": _done_rows(rec, proj_ids),
+    }
+
+
+def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> tuple[list[dict], list[dict]]:
+    """为 overview.collect 构造临时主机：返回 (在线实例的主机条目, 刚结束实例的记录)。
+    主机条目含同构精简 status、plan.lanes、series，直接复用 overview.occupancy；已结束的只在 OVERVIEW_HIDE_S（已释放）/
+    OVERVIEW_LOST_HIDE_S（中断了任务）内留一条 _ended_entry 记录，不再作为主机（#677）。"""
     from . import overview as O
 
     proj_ids = {p["id"] for p in projects}
     out: list[dict] = []
+    ended: list[dict] = []
     for rec in tick(t):
         hid, pid = rec["host_id"], rec["project"]
-        online = rec["state"] == "online"
-        if not online:
+        if rec["state"] != "online":
             down_t = float(rec.get("down_at") or rec.get("last_seen") or 0)
             limit = OVERVIEW_LOST_HIDE_S if rec.get("lost_jobs") else OVERVIEW_HIDE_S
-            if t - down_t >= limit:
-                continue
+            if t - down_t < limit:
+                pick_color(colors, pid)
+                ended.append(_ended_entry(rec, proj_ids))
+            continue
         pick_color(colors, pid)
         gpus = rec.get("gpus") or []
         _, i2u, _ = _gpu_idx_map(rec)
@@ -1117,11 +1206,10 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "press": {"thr": None, "psi": None, "nfs": None, "disk": None},
         }
         root = _root_for(hid)
-        eff_phase = effective_phase(rec.get("phase"), online=online, grace_until=rec.get("grace_until") if online else None)
+        eff_phase = effective_phase(rec.get("phase"), online=True, grace_until=rec.get("grace_until"))
         running_rows = []
         waiting_rows = []
         plan_jobs = []
-        done_rows = []
         for j in rec.get("jobs") or []:
             if j["status"] == "running":
                 eta_ts = _job_eta(j, prog, pid, t, phase=eff_phase)
@@ -1154,20 +1242,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                     "name": j["id"], "t0": round(j.get("start_ts") or rec["last_seen"]),
                     "t1": round(eta_ts), "gpus": list(j.get("gpus") or []), "run": True,
                 })
-            elif j["status"] in ("done", "failed"):
-                s0 = j.get("start_ts") or j.get("end_ts") or rec["last_seen"]
-                e1 = j.get("end_ts") or rec["last_seen"]
-                done_rows.append({
-                    "min": round(max(0.0, e1 - s0) / 60.0, 1), "kind": "ephemeral",
-                    "root": root, "queue": EPHEMERAL_QUEUE, "project": pid, "name": j["id"],
-                    "rc": "0" if j["status"] == "done" else str(j["rc"] if j.get("rc") is not None else 1),
-                    "gpus": [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []],
-                    "link": pid if pid in proj_ids else None,
-                    "t0": round(s0), "t1": round(e1),
-                    "artifact_dir": j.get("artifact_dir"),
-                    "with_host": [], "with_gpu": [],
-                })
-            elif online and j["status"] == "queued":
+            elif j["status"] == "queued":
                 waiting_rows.append({
                     "kind": "ephemeral", "root": root, "queue": EPHEMERAL_QUEUE, "project": pid,
                     "name": j["id"], "why": "等待前序任务完成（同实例顺序复用）",
@@ -1189,46 +1264,36 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             },
             "share": None, "disk": None, "storage": None, "keepalive": None, "kafight": None, "watchdogs": None, "throttle": None,
         }
-        released = (not online) and bool(rec.get("released"))
-        release_reason = rec.get("release_reason") if released else None
         tp = task_progress(rec.get("jobs"), task_total=rec.get("task_total"))
+        want_stop = bool(rec.get("want_stop"))
         entry = {
             "id": hid, "label": rec.get("label") or hid, "ephemeral": True,
             "project": pid, "instance_id": rec["instance_id"],
-            "started_at": started_at, "ttl_end": ttl_end(started_at) if online else None,
-            "accel": rec.get("accel"), "cu_rate": rec.get("cu_rate"),
-            "released": released, "release_reason": release_reason,
-            "grace_until": rec.get("grace_until") if online else None,
+            "started_at": started_at, "ttl_end": ttl_end(started_at),
+            "accel": rec.get("accel"), "spec": rec_spec(rec), "cu_rate": rec.get("cu_rate"),
+            "released": False, "release_reason": None,
+            "grace_until": rec.get("grace_until"),
             "phase": eff_phase,
-            "handover_until": rec.get("handover_until") if online else None,
+            "handover_until": rec.get("handover_until"),
             "task_total": rec.get("task_total"),
             "task_progress": tp,
-            "want_stop": bool(rec.get("want_stop")) if online else False,
-            "stop_by": rec.get("stop_by") if (online and rec.get("want_stop")) else None,
-            "stop_at": rec.get("stop_at") if (online and rec.get("want_stop")) else None,
-            "error": None if (online or released) else (rec.get("down_reason") or "临时主机已离线"),
-            "status_error": None, "status": st, "log": [], "done": done_rows[-60:],
+            "want_stop": want_stop,
+            "stop_by": rec.get("stop_by") if want_stop else None,
+            "stop_at": rec.get("stop_at") if want_stop else None,
+            "error": None,
+            "status_error": None, "status": st, "log": [], "done": _done_rows(rec, proj_ids),
             "lan_off": False, "auto": False, "platform": None, "borrow": None,
             "clock": round(t), "stopped": None, "age": round(max(0.0, t - rec["last_seen"]), 1),
-            "worker_up": online,
+            "worker_up": True,
             "storage": rec.get("storage") or [],
-            "health": {"state": "ok" if online else ("released" if released else "down"),
-                       "fails": 0 if (online or released) else 1,
-                       "since": None if online else rec.get("down_at"),
-                       "why": None if (online or released) else rec.get("down_reason")},
+            "health": {"state": "ok", "fails": 0, "since": None, "why": None},
         }
-        if online:
-            rows = O._series({"id": hid}, st, t)
-            entry["series"] = O._thin(rows)
-            if gpus:
-                entry["busy"] = O.gpu_busy(st, rows)
-        else:
-            sf = state_dir() / "series" / f"{hid}.jsonl"
-            rows = read_rows_since(sf, t - O.SHOW_S, ts_key="t") if sf.is_file() else []
-            if rows:
-                entry["series"] = O._thin(rows)
+        rows = O._series({"id": hid}, st, t)
+        entry["series"] = O._thin(rows)
+        if gpus:
+            entry["busy"] = O.gpu_busy(st, rows)
         out.append(entry)
-    return out
+    return out, ended
 
 
 def project_hosts(pid: str, t: float | None = None, hide_s: float = 24 * 3600) -> list[dict]:
@@ -1289,6 +1354,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
         "started_at": started_at,
         "ttl_end": ttl_end(started_at) if online else None,
         "accel": rec.get("accel"),
+        "spec": rec_spec(rec),
         "cu_rate": rec.get("cu_rate"),
         "down_at": rec.get("down_at"),
         "down_reason": None if released else rec.get("down_reason"),
@@ -2124,8 +2190,11 @@ def _merge_instance_cu_spans(spans: list[tuple[float, float, float | None]]) -> 
 
 
 def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
-    """聚合近 days（7 或 30）天临时主机用量（#395）：合并 SQLite usage 表中 queue == EPHEMERAL_QUEUE 的历史行与在线实时任务，
-    严格按登录用户有权查看的项目过滤，纯 CPU 任务保留 0 卡时，CU 按同实例运行区间并集估算避免并发重复计费，历史无 cu_rate 行单独计入 unrated_hours。"""
+    """聚合近 days（7 或 30）天临时实例用量（#395、#677）：合并 SQLite usage 表中 queue == EPHEMERAL_QUEUE 的历史行与在线实时任务，
+    严格按登录用户有权查看的项目过滤。明细按规格（spec_of）分组，不按实例名：抢卡随机分配、关掉的开不回来，实例名没有回看价值；
+    每个规格给出被哪些项目用了多久、花了多少。纯 CPU 任务卡时为 0、时长照计；时长与 CU 按同一实例同一项目的运行区间并集算，
+    避免并发任务重复计费；历史无 cu_rate 的单独计入 unrated_hours。
+    缺内存上限的行（旧客户端、#677 前的用量行）：同一 accel 在窗口里报了内存的行全是高内存时并入高内存那组，否则归不带后缀的那组。"""
     from . import users as U
 
     if isinstance(days, bool) or days not in USAGE_DAYS_ALLOWED:
@@ -2152,69 +2221,8 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
     win_start = buckets[0][0]
     win_end = t
 
-    total_gpu_h = 0.0
-    total_cu = 0.0
-    unrated_h = 0.0
-    jobs_done = 0
-    jobs_failed = 0
-    jobs_running = 0
-    inst_map: dict[tuple[str, str], dict] = {}
-    inst_spans: dict[tuple[str, str], list[tuple[float, float, float | None]]] = {}
-
-    def _add_span(s0: float, e1: float, cards: int, cu_rate: float | None, st: str, hid: str, accel: str, pid: str) -> None:
-        nonlocal total_gpu_h, jobs_done, jobs_failed, jobs_running
-        if e1 < s0:
-            s0 = e1
-        if e1 < win_start or s0 > win_end:
-            return
-        cs = max(s0, win_start)
-        ce = min(e1, win_end)
-        span_h = max(0.0, ce - cs) / 3600.0
-        n_cards = max(0, cards)
-        gpu_h = span_h * n_cards
-
-        total_gpu_h += gpu_h
-
-        if st == "done":
-            jobs_done += 1
-        elif st == "failed":
-            jobs_failed += 1
-        elif st == "running":
-            jobs_running += 1
-
-        end_idx = days - 1
-        for idx, (d0, d1_ts, _, _) in enumerate(buckets):
-            if d0 <= ce < d1_ts:
-                end_idx = idx
-            if n_cards > 0:
-                ov = min(ce, d1_ts) - max(cs, d0)
-                if ov > 0:
-                    daily[idx]["gpu_hours"] += (ov / 3600.0) * n_cards
-        daily[end_idx]["jobs"] += 1
-
-        key = (hid, accel)
-        item = inst_map.get(key)
-        if item is None:
-            item = {
-                "host_id": hid, "accel": accel, "gpu_hours": 0.0, "cu": 0.0,
-                "unrated_hours": 0.0, "jobs_done": 0, "jobs_failed": 0,
-                "jobs_running": 0, "projects": set(), "last_active": 0.0,
-            }
-            inst_map[key] = item
-        item["gpu_hours"] += gpu_h
-        if ce > cs:
-            inst_spans.setdefault(key, []).append((cs, ce, cu_rate))
-        if st == "done":
-            item["jobs_done"] += 1
-        elif st == "failed":
-            item["jobs_failed"] += 1
-        elif st == "running":
-            item["jobs_running"] += 1
-        item["projects"].add(pid)
-        if ce > item["last_active"]:
-            item["last_active"] = ce
-
-    # 1) 历史终态行（SQLite usage 表，经 idx_usage_queue_t 复合索引筛选 queue == EPHEMERAL_QUEUE）
+    # 1) 收齐窗口内的任务区间：(s0, e1, 卡数, cu_rate, 状态, 实例名, accel, 内存上限, 项目)
+    spans: list[tuple[float, float, int, float | None, str, str, str, float | None, str]] = []
     for hid, r in DB.query_usage(queue=EPHEMERAL_QUEUE, projects=allowed_projects, since_t=win_start):
         pid = str(r.get("p") or "").strip()
         if not pid or (allowed_projects is not None and pid not in allowed_projects):
@@ -2225,41 +2233,112 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
         ngpu = r.get("ngpu")
         if isinstance(ngpu, bool) or not isinstance(ngpu, int) or ngpu < 0:
             ngpu = len(r.get("g") or [])
-        accel = str(r.get("accel") or "").strip()
-        cu_rate = _valid_cu_rate(r.get("cu_rate"))
-        st = str(r.get("st") or "done")
-        _add_span(float(s_raw), float(e_raw), ngpu, cu_rate, st, hid, accel, pid)
-
-    # 2) 当前运行中临时主机的实时任务
+        mem_gb = r.get("mem_gb")
+        mem_gb = float(mem_gb) if isinstance(mem_gb, (int, float)) and not isinstance(mem_gb, bool) and mem_gb > 0 else None
+        spans.append((float(s_raw), float(e_raw), ngpu, _valid_cu_rate(r.get("cu_rate")), str(r.get("st") or "done"),
+                      hid, str(r.get("accel") or "").strip(), mem_gb, pid))
+    # 当前在线实例的实时任务（在线台数也按规格数，只数看的人有权看的项目）
     with _locked():
         live_recs = [rec for rec in _load_all_unlocked() if rec.get("state") == "online"]
+    live_by_spec: dict[str, tuple[int, str]] = {}
     for rec in live_recs:
         pid = str(rec.get("project") or "").strip()
         if not pid or (allowed_projects is not None and pid not in allowed_projects):
             continue
-        hid = str(rec.get("host_id") or "")
-        accel = str(rec.get("accel") or "").strip()
-        cu_rate = _valid_cu_rate(rec.get("cu_rate"))
+        sp = rec_spec(rec)
+        live_by_spec[sp] = (live_by_spec.get(sp, (0, ""))[0] + 1, rec_accel(rec))
         for j in rec.get("jobs") or []:
             if j.get("status") != "running":
                 continue
             s_raw = j.get("start_ts")
             s0 = float(s_raw) if isinstance(s_raw, (int, float)) and not isinstance(s_raw, bool) else win_end
-            ngpu = len(j.get("gpus") or [])
-            _add_span(s0, win_end, ngpu, cu_rate, "running", hid, accel, pid)
+            spans.append((s0, win_end, len(j.get("gpus") or []), _valid_cu_rate(rec.get("cu_rate")), "running",
+                          str(rec.get("host_id") or ""), rec_accel(rec), rec_mem_gb(rec), pid))
 
-    # 3) 按实例运行区间并集计算 CU 与未计入速率时长（避免同实例并发任务重复计费）
-    for key, spans in inst_spans.items():
-        item = inst_map[key]
-        for a, b, rate in _merge_instance_cu_spans(spans):
+    # 2) 缺内存的行归到哪组：同一 accel 报了内存的全是高内存才并入高内存
+    tiers: dict[str, set[bool]] = {}
+    for x in spans:
+        if x[7] is not None:
+            tiers.setdefault(spec_of(x[6]), set()).add(x[7] >= HIGH_RAM_GB)
+
+    def _spec(accel: str, mem_gb: float | None) -> str:
+        if mem_gb is None and tiers.get(spec_of(accel)) == {True}:
+            return spec_of(accel, HIGH_RAM_GB)
+        return spec_of(accel, mem_gb)
+
+    total_gpu_h = 0.0
+    total_cu = 0.0
+    unrated_h = 0.0
+    jobs_done = jobs_failed = jobs_running = 0
+    by_spec: dict[str, dict] = {}
+    union_spans: dict[tuple[str, str, str], list[tuple[float, float, float | None]]] = {}
+    st_key = {"done": "jobs_done", "failed": "jobs_failed", "running": "jobs_running"}
+
+    def _blank(spec: str, accel: str) -> dict:
+        return {"spec": spec, "accel": accel, "gpu_hours": 0.0, "hours": 0.0, "cu": 0.0, "unrated_hours": 0.0,
+                "jobs_done": 0, "jobs_failed": 0, "jobs_running": 0, "last_active": 0.0, "projects": {}}
+
+    def _proj(item: dict, pid: str) -> dict:
+        pj = item["projects"].get(pid)
+        if pj is None:
+            pj = item["projects"][pid] = {"id": pid, "hours": 0.0, "gpu_hours": 0.0, "cu": 0.0, "unrated_hours": 0.0, "jobs": 0}
+        return pj
+
+    for s0, e1, cards, cu_rate, st, hid, accel, mem_gb, pid in spans:
+        if e1 < s0:
+            s0 = e1
+        if e1 < win_start or s0 > win_end:
+            continue
+        cs, ce = max(s0, win_start), min(e1, win_end)
+        n_cards = max(0, cards)
+        gpu_h = max(0.0, ce - cs) / 3600.0 * n_cards
+        total_gpu_h += gpu_h
+        if st == "done":
+            jobs_done += 1
+        elif st == "failed":
+            jobs_failed += 1
+        elif st == "running":
+            jobs_running += 1
+        end_idx = days - 1
+        for idx, (d0, d1_ts, _, _) in enumerate(buckets):
+            if d0 <= ce < d1_ts:
+                end_idx = idx
+            if n_cards > 0:
+                ov = min(ce, d1_ts) - max(cs, d0)
+                if ov > 0:
+                    daily[idx]["gpu_hours"] += (ov / 3600.0) * n_cards
+        daily[end_idx]["jobs"] += 1
+
+        spec = _spec(accel, mem_gb)
+        item = by_spec.get(spec)
+        if item is None:
+            item = by_spec[spec] = _blank(spec, accel)
+        item["gpu_hours"] += gpu_h
+        if st in st_key:
+            item[st_key[st]] += 1
+        item["last_active"] = max(item["last_active"], ce)
+        pj = _proj(item, pid)
+        pj["gpu_hours"] += gpu_h
+        pj["jobs"] += 1
+        if ce > cs:
+            union_spans.setdefault((spec, hid, pid), []).append((cs, ce, cu_rate))
+
+    # 3) 时长与 CU：同一实例同一项目的运行区间取并集（并发任务不重复计），再记到规格、项目与每日
+    for (spec, _hid, pid), xs in union_spans.items():
+        item = by_spec[spec]
+        pj = _proj(item, pid)
+        for a, b, rate in _merge_instance_cu_spans(xs):
             seg_h = (b - a) / 3600.0
+            item["hours"] += seg_h
+            pj["hours"] += seg_h
             if rate is not None:
-                seg_cu = seg_h * rate
-                total_cu += seg_cu
-                item["cu"] += seg_cu
+                total_cu += seg_h * rate
+                item["cu"] += seg_h * rate
+                pj["cu"] += seg_h * rate
             else:
                 unrated_h += seg_h
                 item["unrated_hours"] += seg_h
+                pj["unrated_hours"] += seg_h
             for idx, (d0, d1_ts, _, _) in enumerate(buckets):
                 ov = min(b, d1_ts) - max(a, d0)
                 if ov > 0:
@@ -2269,37 +2348,41 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
                     else:
                         daily[idx]["unrated_hours"] += dh
 
+    for sp, (_n, accel) in live_by_spec.items():      # 在线但还没跑任务（准备中、待交棒）的规格也列出来
+        if sp not in by_spec:
+            by_spec[sp] = dict(_blank(sp, accel), last_active=win_end)
+
     for b in daily:
         b["gpu_hours"] = round(b["gpu_hours"], 2)
         b["cu"] = round(b["cu"], 2)
         b["unrated_hours"] = round(b["unrated_hours"], 2)
 
-    instances = []
-    for item in sorted(inst_map.values(), key=lambda x: (-x["last_active"], x["host_id"], x["accel"])):
-        instances.append({
-            "host_id": item["host_id"],
-            "accel": item["accel"],
-            "gpu_hours": round(item["gpu_hours"], 2),
-            "cu": round(item["cu"], 2),
-            "unrated_hours": round(item["unrated_hours"], 2),
-            "jobs_done": item["jobs_done"],
-            "jobs_failed": item["jobs_failed"],
-            "jobs_running": item["jobs_running"],
-            "projects": sorted(item["projects"]),
+    r2 = lambda v: round(v, 2)  # noqa: E731
+    specs = []
+    for item in sorted(by_spec.values(), key=lambda x: (-x["cu"], -x["hours"], x["spec"])):
+        specs.append({
+            "spec": item["spec"], "accel": item["accel"],
+            "hours": r2(item["hours"]), "gpu_hours": r2(item["gpu_hours"]),
+            "cu": r2(item["cu"]), "unrated_hours": r2(item["unrated_hours"]),
+            "jobs_done": item["jobs_done"], "jobs_failed": item["jobs_failed"], "jobs_running": item["jobs_running"],
+            "online": live_by_spec.get(item["spec"], (0, ""))[0],
             "last_active": round(item["last_active"]),
+            "projects": [{**pj, "hours": r2(pj["hours"]), "gpu_hours": r2(pj["gpu_hours"]), "cu": r2(pj["cu"]),
+                          "unrated_hours": r2(pj["unrated_hours"])}
+                         for pj in sorted(item["projects"].values(), key=lambda p: (-p["cu"], -p["hours"], p["id"]))],
         })
 
     return {
         "days": days,
         "since": round(win_start),
         "until": round(win_end),
-        "total_gpu_hours": round(total_gpu_h, 2),
-        "total_cu": round(total_cu, 2),
-        "unrated_hours": round(unrated_h, 2),
+        "total_hours": r2(sum(x["hours"] for x in by_spec.values())),
+        "total_gpu_hours": r2(total_gpu_h),
+        "total_cu": r2(total_cu),
+        "unrated_hours": r2(unrated_h),
         "jobs_done": jobs_done,
         "jobs_failed": jobs_failed,
         "jobs_running": jobs_running,
-        "instance_count": len(instances),
         "daily": daily,
-        "instances": instances,
+        "specs": specs,
     }

@@ -2550,6 +2550,11 @@ def _mark_omitted_cpu_occ(hosts: list[dict], raw_occ: dict, lite_occ: dict) -> N
             h["occ_cpu_omitted"] = True
 
 
+def _ended_view(snap: dict, projects) -> list[dict]:
+    """刚结束的临时实例记录（#677，ephemeral.overview_hosts 出）只给看得到它所属项目的人：管理员按 admin_projects，普通用户按本人项目。"""
+    return [e for e in snap.get("ephemeral_ended") or [] if isinstance(e, dict) and e.get("project") in projects]
+
+
 def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = False) -> dict:
     """看的人能看到的全局快照（#17、#211、#236、#442、#479、#528）：
     - lite=False（缺省）：返回完整权限投影（兼容既有单测、file:// 离线导出与 CLI）；
@@ -2592,6 +2597,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                                if isinstance(p, dict) and p.get("id") in adm_projs]
         if isinstance(snap.get("archived"), list):
             out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
+        out["ephemeral_ended"] = _ended_view(snap, adm_projs)
         if isinstance(snap.get("rebalance"), dict):
             out["rebalance"] = {k: v for k, v in snap["rebalance"].items() if k in adm_projs}
         if isinstance(snap.get("regs"), list):
@@ -2663,6 +2669,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out["hosts"] = [_clean_host(h, acc.projects, lite=lite) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
+    out["ephemeral_ended"] = _ended_view(snap, acc.projects)
     out["rebalance"] = {k: v for k, v in (snap.get("rebalance") or {}).items() if k in acc.projects}
     out["colors"] = {k: v for k, v in (snap.get("colors") or {}).items() if k in acc.projects}
     out["regs"] = [{**x, "queues": None if x.get("queues") is None else [q for q in x["queues"] if q.get("project") in acc.projects]}

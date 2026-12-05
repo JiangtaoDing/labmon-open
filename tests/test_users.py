@@ -597,7 +597,8 @@ class ViewTest(UsersBase):
                          "alerts": [{"key": "low"}, {"key": "soon"}, {"key": "burst:zz"}, {"key": "x"}]}}
         v = U.view(amy, snap, U.Access({"p"}, {"h"}, {"h"}))
         self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "rebalance", "regs", "occ",
-                                  "colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access"})
+                                  "colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access",
+                                  "ephemeral_ended"})
         self.assertEqual(len(v["hosts"]), 1)
         self.assertEqual(v["hosts"][0]["id"], "h")
         self.assertEqual(v["hosts"][0]["status"]["running"], [{

@@ -205,7 +205,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         eph_usage = snap.get("ephemeral_usage") or {
             "days": 7, "since": int(snap["generated"] - 6 * 86400), "until": int(snap["generated"]),
             "total_gpu_hours": 0.0, "total_cu": 0.0, "unrated_hours": 0.0,
-            "jobs_done": 0, "jobs_failed": 0, "jobs_running": 0, "instance_count": 0, "daily": [], "instances": [],
+            "jobs_done": 0, "jobs_failed": 0, "jobs_running": 0, "total_hours": 0.0, "daily": [], "specs": [],
         }
         (out / "api" / "ephemeral" / "usage.json").write_text(json.dumps(eph_usage, ensure_ascii=False))
         if listing:

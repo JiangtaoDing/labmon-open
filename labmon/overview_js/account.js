@@ -778,9 +778,9 @@ function colabUsageSec(opts = {}) {
     const unrH = Number(U.unrated_hours) || 0;
     const jDone = Number(U.jobs_done) || 0, jFail = Number(U.jobs_failed) || 0, jRun = Number(U.jobs_running) || 0;
     const jTotal = jDone + jFail + jRun;
-    const insts = Array.isArray(U.instances) ? U.instances : [];
+    const specs = Array.isArray(U.specs) ? U.specs : [];
     const daily = Array.isArray(U.daily) ? U.daily : [];
-    if (totalH <= 0 && jTotal === 0 && !insts.length) {
+    if (totalH <= 0 && jTotal === 0 && !specs.length) {
       body = `${errInline}<div class="sm mut">近 ${U.days || days} 天还没有临时实例运行记录。</div>`;
     } else {
       const cuSub = unrH > 0 ? `<span class="sm mut">（另 ${colabNum(unrH)} 卡·时未计入速率）</span>` : "";
@@ -794,33 +794,34 @@ function colabUsageSec(opts = {}) {
         <span class="colab-stat">总运行 <b>${colabNum(totalH)}</b> 卡·时</span>
         <span class="colab-stat">估算消耗 ${cuVal}</span>
         <span class="colab-stat">任务 <b>${jTotal}</b>（${jobParts.join(" / ")}）</span>
-        <span class="colab-stat">实例 <b>${Number(U.instance_count) || insts.length}</b> 台</span>
+        <span class="colab-stat">实例运行 <b>${colabNum(U.total_hours)}</b> 小时</span>
+        <span class="colab-stat">规格 <b>${specs.length}</b> 种</span>
       </div>`;
       const chart = colabUsageChart(daily, U.days || days);
-      const liveIds = new Set((D.hosts || []).map(h => h.id));
-      const instRows = insts.length ? `<div class="ulist colab-usage-insts">${insts.map(x => {
-        const hid = String(x.host_id || "");
-        const nameHtml = liveIds.has(hid) ? `<a href="#/host/${encodeURIComponent(hid)}"><b>${esc(hid)}</b></a>` : `<b>${esc(hid)}</b>`;
-        const accHtml = x.accel ? ` <span class="badge b-mute">${esc(x.accel)}</span>` : "";
-        const projs = (x.projects || []).map(p => visibleProject(p) ? `<a href="#/p/${encodeURIComponent(p)}">${esc(p)}</a>` : esc(p)).join("、");
-        const xCu = Number(x.cu) || 0, xUnr = Number(x.unrated_hours) || 0;
-        const xCuTxt = xCu > 0
-          ? (xUnr > 0 ? `约 ${colabNum(xCu)} CU（另 ${colabNum(xUnr)} 卡·时未计速率）` : `约 ${colabNum(xCu)} CU`)
-          : (xUnr > 0 ? "速率未记" : "0 CU");
-        const xJobs = (Number(x.jobs_done) || 0) + (Number(x.jobs_failed) || 0) + (Number(x.jobs_running) || 0);
-        const xFail = Number(x.jobs_failed) || 0, xRun = Number(x.jobs_running) || 0;
+      // 明细按规格一行（#677）：抢卡随机分配、关掉的开不回来，按实例名列没有回看价值；下一行列各项目用了多久、多少 CU
+      const cuTxt = (cu, unr) => cu > 0 ? (unr > 0 ? `约 ${colabNum(cu)} CU（另 ${colabNum(unr)} 小时未计速率）` : `约 ${colabNum(cu)} CU`)
+        : (unr > 0 ? "速率未记" : "0 CU");
+      const specRows = specs.length ? `<div class="ulist colab-usage-specs">${specs.map(x => {
+        const jDoneX = Number(x.jobs_done) || 0, xFail = Number(x.jobs_failed) || 0, xRun = Number(x.jobs_running) || 0;
         const xJobDetail = [xFail > 0 ? `${xFail} 失败` : "", xRun > 0 ? `${xRun} 运行中` : ""].filter(Boolean).join("、");
+        const gh = Number(x.gpu_hours) || 0;
+        const onl = Number(x.online) || 0;
+        const projs = (x.projects || []).map(p => {
+          const pn = visibleProject(p.id) ? `<a href="#/p/${encodeURIComponent(p.id)}">${esc(p.id)}</a>` : esc(p.id);
+          return `<span class="nw">${pn} ${colabNum(p.hours)} 小时 · ${esc(cuTxt(Number(p.cu) || 0, Number(p.unrated_hours) || 0))}</span>`;
+        }).join("；");
         return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
-          ${nameHtml}${accHtml}${projs ? ` <span class="sm mut">· ${projs}</span>` : ""}
-          <div class="sm mut">${colabNum(x.gpu_hours)} 卡·时 · ${xJobs} 个任务${xJobDetail ? `（${xJobDetail}）` : ""} · ${xCuTxt}${x.last_active ? ` · 最近活跃 ${tsNear(x.last_active)}` : ""}</div>
+          <b>${esc(x.spec || "未知规格")}</b>${onl ? ` <span class="badge b-ok">在线 ${onl} 台</span>` : ""}
+          <div class="sm">${colabNum(x.hours)} 小时${gh > 0 ? ` · ${colabNum(gh)} 卡·时` : ""} · ${esc(cuTxt(Number(x.cu) || 0, Number(x.unrated_hours) || 0))} · ${jDoneX + xFail + xRun} 个任务${xJobDetail ? `（${xJobDetail}）` : ""}${x.last_active ? ` · 最近 ${tsNear(x.last_active)}` : ""}</div>
+          ${projs ? `<div class="sm mut">${projs}</div>` : ""}
         </div></div></div>`;
       }).join("")}</div>` : "";
-      body = `${errInline}${kpis}${chart}${instRows}`;
+      body = `${errInline}${kpis}${chart}${specRows}`;
     }
   }
   if (opts.card) {
     return `<section class="card colab-usage-card">
-      <div class="chd wrap"><b>近期使用情况</b><span class="sm mut">每日卡·时与历史实例明细</span><span class="sp"></span>${seg}</div>
+      <div class="chd wrap"><b>近期使用情况</b><span class="sm mut">每日卡·时与按规格的用量</span><span class="sp"></span>${seg}</div>
       ${body}
     </section>`;
   }
@@ -833,7 +834,7 @@ function myColabBody(M, where = "me", opts = {}) {
   const C = M.colab || {}, now = D.generated || Date.now() / 1000;
   const isPage = !!opts.page;
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
-  const endedEphs = (D.hosts || []).filter(h => h.ephemeral && !h.worker_up);
+  const endedEphs = D.ephemeral_ended || [];       // 刚结束的临时实例只是记录，不是主机（#677）
   const statParts = colabStatItems(C, now);
   const statHtml = statParts.length
     ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("")
@@ -862,19 +863,7 @@ function myColabBody(M, where = "me", opts = {}) {
           <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephStopPop(h, where)}</div></div>`;
       }).join("")}</div>`
     : `<div class="sm mut">当前没有在线的 Colab 实例。</div>`;
-  const endedSec = endedEphs.length ? `<div class="colab-ended-sec">
-    <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">已结束的临时实例</b><span class="sm mut">${endedEphs.length} 台</span>${ephCleanAllPop(endedEphs, where)}</div>
-    ${EPH_CLEAN_MSG?.where === where ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
-    ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
-    <div class="ulist colab-inst-list">${endedEphs.map(h => {
-      const st = ephemeralState(h), up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, "");
-      const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "";
-      const note = h.released ? (h.release_reason || "已正常释放") : (h.health?.why || h.error || "已离线");
-      return `<div class="urow sm-row" style="${h.released ? "opacity:.82" : ""}"><div class="u">${icon("cloud")}<div class="t">
-        <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)} <span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>${projHtml ? ` <span class="sm mut">· ${projHtml}</span>` : ""}
-        <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""} · ${esc(note)}</div></div></div>
-        <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephCleanPop(h, where, "清理")}</div></div>`;
-    }).join("")}</div></div>` : "";
+  const endedSec = endedEphs.length ? `<div class="colab-ended-sec">${ephEndedSec(endedEphs, where)}</div>` : "";
   if (isPage) {
     const {active, parts, stale} = colabSummaryParts(M);
     const badge = `<span class="badge ${active && !stale ? "b-ok" : "b-mute"}"${stale ? ` ${tip(stale.tip)}` : ""}>${esc(parts.join(" · "))}</span>`;

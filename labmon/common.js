@@ -696,13 +696,10 @@ const hostShort = (h, {top = false} = {}) => h.pool || h.eph_spec ? h.label || "
   : h.ephemeral ? (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : `临时 ${h.id}`)
   : top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : h.id;
 const isColabHost = h => !!(h?.ephemeral && (/^colab/i.test(h.id || "") || /colab/i.test(h.label || "") || h.accel));
-// 临时实例的规格分组键（唯一实现，#674）：抢卡随机分配、关掉的实例开不回来，已关闭的按规格（L4、T4、A100、TPU v2…）归到一起，不按实例名各占一行。
-// 取上报的 accel，没有就取首卡型号去掉 NVIDIA / Tesla 前缀；都没有记「未知规格」。key 不分大小写、空白合一；label 如「Colab L4」
-function ephemeralSpec(h) {
-  const raw = String(h?.accel || h?.gpus?.[0]?.name || "").replace(/^\s*(NVIDIA|Tesla)\s+/i, "").replace(/\s+/g, " ").trim();
-  return {key: raw.toUpperCase() || "?", label: `${isColabHost(h) ? "Colab" : "临时"} ${raw || "未知规格"}`};
-}
-// 临时实例已关闭（离线或已释放，#674）：时间线上不再单占一行，历史任务按 ephemeralSpec 归组
+// 临时实例的规格（唯一入口，#677、#674）：抢卡随机分配、关掉的开不回来，分组与历史按规格不按实例名。
+// 规格名只在后端 ephemeral.spec_of / rec_spec 生成（主机条目、刚结束记录与项目快照都带 spec），这里只读；没带 spec 的旧快照退回 accel
+const ephemeralSpec = h => String(h?.spec || h?.accel || "未知规格");
+// 临时实例已关闭（离线或已释放，#674）：项目页时间线上不再单占一行，历史任务按 ephemeralSpec 归组（工作台的 hosts 里已经只有在线的，#677）
 const ephemeralClosed = h => !!(h?.ephemeral && !(h.worker_up ?? h.ok));
 // 临时主机阶段元数据与唯一判定（两页共用，#576）：provisioning/staging/running/grace
 const EPHEMERAL_PHASES = {
@@ -821,7 +818,7 @@ const ephemeralRateHtml = (h, cls = "mut") => {
 // Colab / 临时主机徽标（两页共用，#281、#366）：有硬件规格时副标与悬停可见
 function ephemeralBadge(h) {
   if (!h?.ephemeral) return "";
-  const colab = isColabHost(h), acc = h.accel ? String(h.accel) : "", st = ephemeralState(h), rt = ephemeralRateText(h);
+  const colab = isColabHost(h), acc = h.spec || h.accel ? ephemeralSpec(h) : "", st = ephemeralState(h), rt = ephemeralRateText(h);
   const lines = [colab ? "Colab 推模式临时实例" : "推模式临时主机",
     acc ? `硬件规格：${acc}` : "",
     rt ? `估算消耗：${rt}` : "",

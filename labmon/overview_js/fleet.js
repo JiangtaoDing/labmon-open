@@ -644,8 +644,9 @@ function hostWorkSec(h, {srv = null} = {}) {
 function hostDrawer(id) {
   const h = (D.hosts || []).find(x => x.id === id);
   if (!h) {
-    return dHead(`<span class="fav">${icon("srv")}</span>`, esc(id), "主机详情")
-      + `<div class="db"><div class="card"><div class="empty">当前列表里没有这台主机（可能已下线、已清理或无权查看）。</div></div></div>`;
+    const e = (D.ephemeral_ended || []).find(x => x.id === id);     // 已结束的临时实例不是主机（#677）
+    return dHead(`<span class="fav">${icon(e ? "cloud" : "srv")}</span>`, esc(e ? ephemeralSpec(e) : id), e ? "已结束的临时实例" : "主机详情")
+      + `<div class="db">${e ? ephEndedCard(e, "host-drw") : `<div class="card"><div class="empty">当前列表里没有这台主机（可能已下线、已清理或无权查看）。</div></div>`}</div>`;
   }
   const now = D.generated || Date.now() / 1000;
   const selfView = LIVE && ME && !ME.admin;
@@ -664,29 +665,22 @@ function hostDrawer(id) {
   let acts = [`<a class="btn pri mini-btn" href="#/host/${encodeURIComponent(h.id)}">打开完整主机页</a>`];
   let feedback = "";
   if (isEph) {
-    const st = ephemeralState(h);
     const up = ephemeralUptime(h, now);
     const rt = ephemeralRateHtml(h, "");
     const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : `<span class="mut">—</span>`;
     kv.push(
-      ["运行状态", h.worker_up ? `${workerBadge(h)} <span class="sm mut">· 运行 ${run.length}</span>` : `<span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>`],
+      ["运行状态", `${workerBadge(h)} <span class="sm mut">· 运行 ${run.length}</span>`],
+      ["规格", esc(ephemeralSpec(h))],
       ["归属项目", projHtml],
       ["运行与心跳", `<span ${tip(up.tip)}>${up.html}</span>${h.status?.t ? ` · 心跳 ${tsNear(h.status.t)}` : ""}`],
     );
     const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab} : null);
     const balTxt = isColab && M?.colab?.balance != null ? `剩余 <b>${M.colab.balance} CU</b>` : "";
     if (rt || balTxt) kv.push(["消耗与余额", [rt, balTxt].filter(Boolean).join(" · ")]);
-    if (h.worker_up) {
-      const sp = ephStopPop(h, "host-drw");
-      if (sp) acts.push(sp);
-    } else {
-      const cp = ephCleanPop(h, "host-drw", "清理");
-      if (cp) acts.push(cp);
-    }
+    const sp = ephStopPop(h, "host-drw");      // 主机里的临时实例都在线（#677）
+    if (sp) acts.push(sp);
     if (EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host-drw") feedback += `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>`;
     if (EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host-drw") feedback += `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>`;
-    if (EPH_CLEAN_MSG?.where === "host-drw") feedback += `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>`;
-    if (EPH_CLEAN_ERR?.where === "host-drw") feedback += `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>`;
   } else if (isStandalone) {
     kv.push(...standaloneKv(h, meta, {showSelfOwner: true}));
     const wb = standaloneWkBtn(h);

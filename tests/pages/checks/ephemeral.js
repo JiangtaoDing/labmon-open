@@ -16,17 +16,28 @@ module.exports = function register(ctx) {
     has(home, "已跑 21h / 24h");
     has(home, '<span class="mut">约 1.96 CU/hr</span>', "总览在线临时主机行应直接显示 CU/hr");
     has(home, '<span class="mut">约 2.4 CU/hr</span>', "总览在线 TPU 临时主机行应直接显示 CU/hr");
-    has(home, "共跑 0.8h</span> · <span>约 4.82 CU/hr</span>", "总览已释放临时主机折叠行应直接显示 CU/hr");
-    ok(!home.includes("我的 Colab"), "从未用过 Colab（无 my_colab）时总览完全隐藏个人摘要");
+    has(home, "共跑 0.8h</span> · <span>约 4.82 CU/hr</span>", "总览刚结束临时实例行应直接显示 CU/hr");
+    ok(!home.includes('class="card colab-bar"') && !home.includes("<b>我的 Colab</b>"), "从未用过 Colab（无 my_colab）时总览完全隐藏个人摘要");
     has(home, "Google Drive 剩 12.4 GiB");
     has(home, 'style="color:var(--bad);font-weight:600"', "云盘 < 1 GiB 标红");
     has(home, "Google Drive 剩 0.6 GiB");
-    has(home, "已离线");
-    has(home, "已释放的临时主机（1 台）");
+    // #677：已结束的实例不是主机——主机墙、侧栏、时间线、主机链接里都没有；只在卡片墙下面留「刚结束的临时实例」，主名是规格
+    ok(!home.includes("已释放的临时主机"), "总览不应再有「已释放的临时主机」折叠");
+    has(home, "刚结束的临时实例（2 个）");
+    has(home, '<details class="dfold" data-fold="ephEnd" open>', "有中断任务的记录时折叠默认展开");
+    has(home, "<b ", "规格名带悬停"); has(home, "L4 高内存"); has(home, "意外掉线"); has(home, "中断的任务：colab_lost_1");
     has(home, "任务完成并释放（--unassign）");
+    has(home, "L4 高内存（已关闭）", "最近完成的任务里，已关闭实例的主机列写规格");
+    for (const id of ["colab-l4-down", "colab-l4-rel"]) {
+      ok(!run(C, `D.hosts.some(h => h.id === ${JSON.stringify(id)})`), `${id} 不应在 hosts 里`);
+      ok(!home.includes(`href="#/host/${id}"`), `总览不应再链到已结束实例 ${id} 的主机页`);
+      ok(!home.includes(`Colab L4 ${id === "colab-l4-down" ? "离线" : "已释放"}`), `已结束实例 ${id} 的主机名不应作主名出现`);
+    }
     ok(!run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-t4-01"))').some(a => a.msg.includes("worker 不在")), "在线临时主机不报 worker 不在");
-    ok(!run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-l4-down"))').some(a => a.msg.includes("labmon worker start")), "离线临时主机不提示 labmon worker start");
-    ok(run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-l4-rel")).length') === 0, "已释放临时主机不应产生任何告警");
+    const al = run(C, "allAlerts()");
+    ok(al.some(a => a.includes("L4 高内存 临时实例") && a.includes("意外掉线")), "中断了任务的已结束实例仍要提示意外掉线");
+    ok(!al.some(a => a.includes("labmon worker start")), "已结束实例不提示 labmon worker start");
+    ok(al.filter(a => a.includes("临时实例")).length === 1, "正常释放的实例不产生告警");
     // 用过 Colab（快照带 my_colab，无需 enabled 字段）时，主机表上方自动渲染独立紧凑 .colab-bar（不复用 .strip，避免窄屏底部孤行）
     const withColab = JSON.parse(JSON.stringify(OVEPH));
     withColab.my_colab = {balance: 85.5, rate: 1.96, active: 1, updated: withColab.generated - 120, expire_at: "2026-12-01"};
@@ -49,11 +60,14 @@ module.exports = function register(ctx) {
     ok(!hp.includes("接上原来的项目"), "临时主机页不应出现接上卡");
     const hpLow = page(C, "#/host/colab-t4-02"); clean(hpLow, "ephemeral #/host/colab-t4-02");
     has(hpLow, "低于 1 GiB");
+    // 旧的主机地址（#677）：已结束实例给一张说明卡，不再渲染主机页（没有曲线、任务表与停止按钮）
     const hpDown = page(C, "#/host/colab-l4-down"); clean(hpDown, "ephemeral #/host/colab-l4-down");
-    has(hpDown, "已离线"); has(hpDown, "实例已断连，重启后可从云端检查点续跑"); ok(!hpDown.includes("--resume"), "断连态不应再显示 --resume");
-    has(hpDown, "<svg class=\"spark\"", "离线保留期临时主机详情页应展示只读历史小曲线");
+    has(hpDown, "这台临时实例已结束"); has(hpDown, "L4 高内存"); has(hpDown, "意外掉线"); has(hpDown, "中断的任务：colab_lost_1");
+    has(hpDown, "/content/drive/MyDrive/labmon/proj-a/runs/colab_lost_1"); has(hpDown, "我的 Colab → 近期使用情况");
+    ok(!hpDown.includes("<svg class=\"spark\"") && !hpDown.includes("Colab 运行时"), "已结束实例不再渲染主机页");
     const hpRel = page(C, "#/host/colab-l4-rel"); clean(hpRel, "ephemeral #/host/colab-l4-rel");
-    has(hpRel, "已释放"); has(hpRel, "任务完成并释放（--unassign）"); has(hpRel, "共跑 0.8h");
+    has(hpRel, "这台临时实例已结束"); has(hpRel, "任务完成并释放（--unassign）"); has(hpRel, "共跑 0.8h");
+    has(page(C, "#/host/no-such"), "没有这台主机");
     // 任务详情展示产物目录与临时实例来源
     const det = run(C, '(() => { const h = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...h.status.running[0], h}); })()');
     has(det, "产物目录"); has(det, "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1"); has(det, "proj-a 的临时主机上报");
@@ -63,7 +77,11 @@ module.exports = function register(ctx) {
     bh.label = "云" + BAD; bh.instance_id = "id" + BAD; bh.accel = "T4" + BAD;
     bh.storage[0].label = "盘" + BAD; bh.storage[0].path = "/drv/" + BAD;
     bh.status.running[0].artifact_dir = "/art/" + BAD;
+    const be = badSnap.ephemeral_ended[0];
+    be.spec = "L4" + BAD; be.project = "p" + BAD; be.error = "err" + BAD; be.release_reason = "r" + BAD; be.instance_id = "i" + BAD;
+    be.lost_jobs[0].id = "j" + BAD; be.lost_jobs[0].artifact_dir = "/a/" + BAD; be.done[0].name = "n" + BAD;
     const BC = ovCtx(badSnap, RR);
+    clean(page(BC, "#/host/colab-l4-down"), "ephemeral evil ended card");
     clean(page(BC, "#/"), "ephemeral evil #/");
     clean(page(BC, "#/host/colab-t4-01"), "ephemeral evil #/host/colab-t4-01");
   });
@@ -73,7 +91,7 @@ module.exports = function register(ctx) {
     const usage30 = {
       ...structuredClone(usage7),
       days: 30, total_gpu_hours: 14.5, total_cu: 28.4, unrated_hours: 1.5,
-      jobs_done: 7, jobs_failed: 2, jobs_running: 1, instance_count: 3,
+      jobs_done: 7, jobs_failed: 2, jobs_running: 1, total_hours: 15.5,
       daily: Array.from({length: 30}, (_, i) => ({
         date: `2026-11-${String((i % 28) + 1).padStart(2, "0")}`,
         label: `11-${String((i % 28) + 1).padStart(2, "0")}`,
@@ -123,7 +141,11 @@ module.exports = function register(ctx) {
     has(meHtml, 'class="colab-usage-chart"');
     has(meHtml, 'class="colab-bar-fill"');
     ok(!meHtml.includes('class="colab-usage-svg"'), "柱状图应改用纯 CSS Flex 实现，不再使用等比拉伸 SVG");
-    has(meHtml, "colab-t4-01"); has(meHtml, "colab-l4-rel");
+    // #677：用量明细按规格一行，下一行列各项目用了多久、多少 CU；不再按实例名列
+    has(meHtml, 'class="ulist colab-usage-specs"'); has(meHtml, "规格 <b>2</b> 种"); has(meHtml, "实例运行 <b>7</b> 小时");
+    has(meHtml, "<b>T4</b> <span class=\"badge b-ok\">在线 1 台</span>"); has(meHtml, "<b>L4 高内存</b>");
+    has(meHtml, "proj-b</a> 2 小时 · 约 4 CU"); has(meHtml, "约 4.82 CU（另 0.5 小时未计速率）");
+    ok(!meHtml.includes("colab-usage-insts"), "用量不应再按实例列");
     ok(calls.some(([u]) => u === "api/ephemeral/usage?days=7"), "进入我的 Colab 应自动请求近 7 天用量");
     // 切换近 30 天应请求 api/ephemeral/usage?days=30 并刷新汇总与柱状图
     await run(A, `accAct("colab-days", {days: "30"})`);
@@ -132,7 +154,7 @@ module.exports = function register(ctx) {
     has(el(A, "view").innerHTML, "14.5</b> 卡·时");
     has(el(A, "view").innerHTML, "28.4</b> CU");
     // 恶意字符串在用量实例明细里必须全部转义
-    run(A, `ACC.colabUsage = {...ACC.colabUsage, instances: [{host_id: "h" + ${JSON.stringify(BAD)}, accel: "T4" + ${JSON.stringify(BAD)}, gpu_hours: 1, cu: 2, unrated_hours: 0, jobs_done: 1, jobs_failed: 0, jobs_running: 0, projects: ["p" + ${JSON.stringify(BAD)}], last_active: D.generated}]}; render(false);`);
+    run(A, `ACC.colabUsage = {...ACC.colabUsage, specs: [{spec: "T4" + ${JSON.stringify(BAD)}, accel: "T4", hours: 1, gpu_hours: 1, cu: 2, unrated_hours: 0, jobs_done: 1, jobs_failed: 0, jobs_running: 0, online: 0, projects: [{id: "p" + ${JSON.stringify(BAD)}, hours: 1, gpu_hours: 1, cu: 2, unrated_hours: 0, jobs: 1}], last_active: D.generated}]}; render(false);`);
     clean(el(A, "view").innerHTML, "#395 evil usage");
     // 主机详情页：有写权限在线 Colab 实例显示停止按钮，二次确认后调用 POST api/ephemeral/colab-t4-01/stop 并切换为等待生效禁用态
     const hp = page(A, "#/host/colab-t4-01");
@@ -145,25 +167,26 @@ module.exports = function register(ctx) {
     await run(A, `ephStopAct("go", {host: "colab-t4-01", where: "host"})`);
     ok(calls.some(([u]) => u === "api/ephemeral/colab-t4-01/stop"), "应调用 POST api/ephemeral/colab-t4-01/stop");
     has(el(A, "view").innerHTML, "已下发停止，等待下次心跳生效（≤30s）");
-    // 离线实例与无写权限用户不显示停止按钮；已结束实例显示清理按钮并经二次确认调用 POST api/ephemeral/cleanup（#366）
+    // 已结束实例不显示停止按钮，旧主机地址的说明卡里能清除；清除经二次确认调用 POST api/ephemeral/cleanup（#366、#677）
     const hpDown = page(A, "#/host/colab-l4-down");
-    ok(!hpDown.includes('data-ephstop="open"'), "离线 Colab 实例不应显示停止按钮");
+    ok(!hpDown.includes('data-ephstop="open"'), "已结束 Colab 实例不应显示停止按钮");
     has(hpDown, 'data-ephclean="open"');
-    has(meHtml, "已结束的临时实例");
+    has(meHtml, "刚结束的临时实例");
     has(meHtml, "<span>约 4.82 CU/hr</span>", "我的 Colab 已结束实例行也应显示 CU/hr");
     has(meHtml, 'data-ephclean="open-all"');
     run(A, `ephCleanAct("open", {host: "colab-l4-down", where: "host"});`);
-    has(el(A, "view").innerHTML, "确认清理");
+    has(el(A, "view").innerHTML, "确认清除");
     has(el(A, "view").innerHTML, "保留 30 天用量历史");
     ok(!el(A, "view").innerHTML.includes("usage.jsonl"), "清理弹窗不应暴露底层文件名 usage.jsonl");
     await run(A, `ephCleanAct("go", {host: "colab-l4-down", where: "host"})`);
     ok(calls.some(([u, b]) => u === "api/ephemeral/cleanup" && b?.host_id === "colab-l4-down"), "应调用 POST api/ephemeral/cleanup 清理单台");
-    ok(!run(A, 'D.hosts.some(h => h.id === "colab-l4-down")'), "清理后应立即从当前 hosts 列表移除");
-    // 总览展开「已释放的临时主机」并打开清理确认框时，重绘后折叠块必须保持展开（#366 Codex P2）
+    ok(!run(A, 'D.ephemeral_ended.some(e => e.id === "colab-l4-down")'), "清除后应立即从刚结束的记录里移除");
+    // 总览「刚结束的临时实例」打开清除确认框时，重绘后折叠块必须保持展开（#366 Codex P2；剩下的已释放记录本身不会让它默认展开）
     page(A, "#/");
+    ok(!el(A, "view").innerHTML.includes('data-fold="ephEnd" open'), "只剩已释放记录时折叠默认收起");
     run(A, `ephCleanAct("open", {host: "colab-l4-rel", where: "home"});`);
-    has(el(A, "view").innerHTML, '<details class="dfold" data-fold="ephRel" open>');
-    has(el(A, "view").innerHTML, "确认清理");
+    has(el(A, "view").innerHTML, '<details class="dfold" data-fold="ephEnd" open>');
+    has(el(A, "view").innerHTML, "确认清除");
     const roUser = {...meUser, write: false, own: []};
     const R = mkCtx(ovSrc, JSON.parse(JSON.stringify(OVEPH)), {hash: "#/host/colab-t4-01", filename: "overview.js", me: roUser});
     ok(!page(R, "#/host/colab-t4-01").includes('data-ephstop="open"'), "无项目写权限用户不应显示停止按钮");
@@ -202,7 +225,7 @@ module.exports = function register(ctx) {
     run(C, "ACC.me = {...ME};");
     delete nextSnap.my_colab;
     await run(C, "poll()");
-    ok(!el(C, "view").innerHTML.includes("我的 Colab"), "无 my_colab 时总览应自动隐藏 Colab 摘要条");
+    ok(!el(C, "view").innerHTML.includes('class="card colab-bar"'), "无 my_colab 时总览应自动隐藏 Colab 摘要条");
     ok(run(C, "ME.colab?.balance === null && ME.colab?.expire_at === null"), "my_colab 消失时应清空 ME.colab 缓存");
     ok(run(C, "ACC.me?.colab?.balance === null && ACC.me?.colab?.expire_at === null"), "my_colab 消失时应清空 ACC.me.colab 缓存");
     // 3) 在「Colab」独立子页不再出现手动开关与冗余说明；保存到期日后 D.my_colab 与 ME.colab 立即同步，切回总览立刻可见
@@ -239,7 +262,7 @@ module.exports = function register(ctx) {
       }
       if (u === "api/ephemeral/cleanup") {
         const rem = body?.host_id ? [body.host_id] : ["colab-l4-down", "colab-l4-rel"];
-        S0.hosts = S0.hosts.filter(x => !rem.includes(x.id));
+        S0.ephemeral_ended = S0.ephemeral_ended.filter(x => !rem.includes(x.id));
         return {ok: true, status: 200, json: async () => ({ok: true, removed: rem, projects: ["proj-a"], skipped_online: ["colab-t4-01"], msg: "已清理临时主机记录"})};
       }
       const nextSnap = JSON.parse(JSON.stringify(S0));
@@ -286,10 +309,10 @@ module.exports = function register(ctx) {
     ok(calls.some(([u]) => u === "api/ephemeral/colab-t4-01/stop"), "抽屉内应能发起远程停机");
     has(el(C, "drwp").innerHTML, "已下发停止，等待下次心跳生效（≤30s）");
     run(C, 'ephCleanAct("open", {host: "colab-l4-rel", where: "colab"})');
-    has(el(C, "drwp").innerHTML, "确认清理");
+    has(el(C, "drwp").innerHTML, "确认清除");
     await run(C, 'ephCleanAct("go", {host: "colab-l4-rel", where: "colab"})');
     ok(calls.some(([u, b]) => u === "api/ephemeral/cleanup" && b?.host_id === "colab-l4-rel"), "抽屉内应能清理已结束实例");
-    ok(!run(C, 'D.hosts.some(h => h.id === "colab-l4-rel")'), "抽屉内清理后应立即从总览 hosts 移除");
+    ok(!run(C, 'D.ephemeral_ended.some(e => e.id === "colab-l4-rel")'), "抽屉内清除后应立即从刚结束的记录里移除");
     // 关闭抽屉回到总览
     run(C, "closeDrw()");
     ok(run(C, "DKEY") === null && !el(C, "drw").classList.contains("on"), "closeDrw 应关闭 #/colab 抽屉");
@@ -326,9 +349,10 @@ module.exports = function register(ctx) {
     S.hosts.push(pubExt, ownExt, colabLive);
     S.my_colab = {balance: 66.5, rate: 1.96, active: 1, expire_at: "2026-12-31"};
     const usageResp = {
-      days: 7, total_gpu_hours: 4.5, total_cu: 8.8, unrated_hours: 0, jobs_done: 3, jobs_failed: 0, jobs_running: 1, instance_count: 1,
+      days: 7, total_gpu_hours: 4.5, total_cu: 8.8, unrated_hours: 0, jobs_done: 3, jobs_failed: 0, jobs_running: 1, total_hours: 4.5,
       daily: [{date: "2026-11-26", label: "11-26", gpu_hours: 1.5, cu: 2.9, unrated_hours: 0, jobs: 1}, {date: "2026-11-27", label: "11-27", gpu_hours: 3.0, cu: 5.9, unrated_hours: 0, jobs: 2}],
-      instances: [{host_id: "colab-t4-live", accel: "T4", gpu_hours: 4.5, cu: 8.8, unrated_hours: 0, jobs_done: 3, jobs_failed: 0, jobs_running: 1, projects: ["proj-a"], last_active: S.generated - 10}],
+      specs: [{spec: "T4", accel: "T4", hours: 4.5, gpu_hours: 4.5, cu: 8.8, unrated_hours: 0, jobs_done: 3, jobs_failed: 0, jobs_running: 1, online: 1,
+               projects: [{id: "proj-a", hours: 4.5, gpu_hours: 4.5, cu: 8.8, unrated_hours: 0, jobs: 4}], last_active: S.generated - 10}],
     };
     let hostMetaCalls = 0;
     const mkFetch = (isAdm) => async u => {
@@ -539,8 +563,8 @@ module.exports = function register(ctx) {
     ok(run(C, 'EPHEMERAL_MAX_H === 24 && EPHEMERAL_MAX_S === 86400'), "前端统一 24h 常量");
     const t1 = run(C, 'ephemeralTtlEnd(D.hosts.find(h => h.id === "colab-t4-01"))');
     ok(Math.abs(t1 - (now + 20.5 * 3600)) < 2, "在线临时主机应返回 ttl_end");
-    ok(run(C, 'ephemeralTtlEnd(D.hosts.find(h => h.id === "colab-l4-down"))') === null, "离线临时主机不返回 ttl_end");
-    ok(run(C, 'ephemeralTtlEnd(D.hosts.find(h => h.id === "colab-l4-rel"))') === null, "已释放临时主机不返回 ttl_end");
+    ok(run(C, 'ephemeralTtlEnd(D.ephemeral_ended.find(e => e.id === "colab-l4-down"))') === null, "离线临时主机不返回 ttl_end");
+    ok(run(C, 'ephemeralTtlEnd(D.ephemeral_ended.find(e => e.id === "colab-l4-rel"))') === null, "已释放临时主机不返回 ttl_end");
     ok(run(C, `ephemeralTtlEnd({ephemeral: true, ok: true, started_at: ${now - 3600}})` ) === now + 23 * 3600, "缺失 ttl_end 时按 started_at + 24h 回退");
     const upOnline = run(C, `ephemeralUptime(D.hosts.find(h => h.id === "colab-t4-01"), ${now})`);
     ok(upOnline.end === t1 && upOnline.rem > 0 && upOnline.tip.includes("参考 24h 释放时刻") && upOnline.tip.includes("剩余约"), "ephemeralUptime 在线返回 end/rem 与参考释放悬停");
@@ -585,7 +609,7 @@ module.exports = function register(ctx) {
     const stG = run(C, `ephemeralState(D.hosts.find(h => h.id === "colab-t4-01"), ${now})`);
     ok(stG.kind === "grace" && stG.badgeCls === "b-warn", "带有效 grace_until 的在线临时主机应判定为 grace 琥珀态");
     ok(stG.grace && stG.grace.text.includes("失败保修中") && stG.grace.text.includes("12 分钟"), "保修文案应复用 dur() 展示剩余时长");
-    ok(run(C, `ephemeralGrace(D.hosts.find(h => h.id === "colab-l4-down"), ${now})`) === null, "离线临时主机不进入保修态");
+    ok(run(C, `ephemeralGrace(D.ephemeral_ended.find(e => e.id === "colab-l4-down"), ${now})`) === null, "离线临时主机不进入保修态");
 
     // 2) 总览主机卡片与主机详情页顶部条：展示失败保修状态且保留停止实例按钮
     const homeHtml = page(C, "#/");
@@ -725,7 +749,7 @@ module.exports = function register(ctx) {
     ok(run(C, 'alertsOf(D.hosts.find(h => h.id === "colab-t4-02"))').length === 0, "交棒待命期不应产生任何掉线或异常告警");
     // 失败保修优先级高于交棒待命
     ok(run(C, `ephemeralHandover({ephemeral: true, worker_up: true, grace_until: ${now + 300}, handover_until: ${now + 600}}, ${now})`) === null, "失败保修态优先级应高于交棒态");
-    ok(run(C, `ephemeralHandover(D.hosts.find(h => h.id === "colab-l4-down"), ${now})`) === null, "离线临时主机不进入交棒态");
+    ok(run(C, `ephemeralHandover(D.ephemeral_ended.find(e => e.id === "colab-l4-down"), ${now})`) === null, "离线临时主机不进入交棒态");
 
     // 2) 总览主机卡片连续展示多任务 k/N 进度与待交棒状态
     const homeHtml = page(C, "#/");
@@ -773,12 +797,10 @@ module.exports = function register(ctx) {
   t("project", "#674 Colab 多任务进项目页时间线：同一实例同时跑的几条分道画、排队的接在后面，已关闭的实例按规格归一行，顶栏不再另列", () => {
     const C = pjCtx(PJEPH, EVN);
     app(C);
-    // 规格分组键唯一实现（common.js）：accel 优先，没有取首卡型号去掉厂商前缀，大小写与空白归一
-    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", accel: "L4"}).key') === "L4", "accel 为规格键");
-    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", gpus: [{name: "Tesla T4"}]}).key') === "T4", "没有 accel 时取首卡型号去掉 Tesla");
-    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", accel: "tpu  v2"}).key') === run(C, 'ephemeralSpec({ephemeral: true, id: "colab-y", accel: "TPU v2"}).key'), "规格键不分大小写、空白归一");
-    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", accel: "A100"}).label') === "Colab A100", "规格名写成 Colab A100");
-    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "kg-1"}).label') === "临时 未知规格", "缺规格的写未知规格");
+    // 规格名唯一入口（common.js，#677）：只读后端给的 spec（ephemeral.spec_of 已去厂商前缀、空白合一、加高内存后缀），旧快照没有时退回 accel
+    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", spec: "L4 高内存", accel: "L4"})') === "L4 高内存", "spec 优先");
+    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", accel: "A100"})') === "A100", "没有 spec 退回 accel");
+    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "kg-1"})') === "未知规格", "缺规格的写未知规格");
     // 顶栏：在线实例照常列，已关闭的不列；多任务进度、CU/hr 不再另写
     const top = run(C, 'topline().replace(alertBox(D.alerts, SS.get("agal", false)), "")');     // 告警框里照样写离线的那台，不算
     has(top, "Colab T4 #1");

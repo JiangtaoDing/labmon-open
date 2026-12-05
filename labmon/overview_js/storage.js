@@ -510,32 +510,69 @@ async function ephStopAct(act, d = {}) {
     }
   }
 }
-// 清理已结束临时主机记录（POST /api/ephemeral/cleanup，#366）：总览、主机详情页与「我的 Colab」共用唯一实现
-let EPH_CLEAN_MSG = null, EPH_CLEAN_ERR = null, EPH_CLEAN_T = 0;
-function canCleanEphemeral(h) {
-  if (!LIVE || !ME?.write || !h?.ephemeral || h.worker_up) return false;
-  if (ME.admin) return true;
-  return !!(h.project && (ME.own || []).includes(h.project));
+// 刚结束的临时实例（#677）：关掉的实例开不回来，不再作为主机（快照 ephemeral_ended，不在 hosts）。总览、「我的 Colab」与旧主机地址共用这一份列表：
+// 主名是规格，实例名只在悬停里；中断了任务的标红并列出任务与产物目录（意外掉线的提示也从这里出：endedAlerts）
+const ephEndedLost = e => !e?.released && !!(e?.lost_jobs || []).length;
+const endedAlerts = () => (D.ephemeral_ended || []).filter(ephEndedLost)
+  .map(e => ({to: "user", msg: `${ephemeralSpec(e)} 临时实例（${pname(e.project)}）意外掉线：${e.error || "心跳超时"}`}));
+function ephEndedRows(es, where) {
+  const now = D.generated || Date.now() / 1000;
+  return `<div class="ulist colab-inst-list">${es.map(e => {
+    const st = ephemeralState(e), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, ""), lostRun = ephEndedLost(e);
+    const projHtml = e.project ? ` <span class="sm mut">· ${visibleProject(e.project) ? `<a href="#/p/${encodeURIComponent(e.project)}">${esc(e.project)}</a>` : esc(e.project)}</span>` : "";
+    const lost = (e.lost_jobs || []).map(j => `${esc(j.id)}${j.artifact_dir ? `（产物 <code>${esc(j.artifact_dir)}</code>）` : ""}`).join("、");
+    const note = e.released ? (e.release_reason || "已正常释放") : (e.error || "已离线");
+    const nameTip = `实例 ${e.id}${e.instance_id ? `（${e.instance_id}）` : ""}\n关掉的实例开不回来，再要卡重新抢；用量按规格记在「我的 Colab → 近期使用情况」`;
+    return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
+      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${lostRun ? "b-bad" : st.badgeCls}" ${tip(st.tip)}>${lostRun ? "意外掉线" : esc(st.label)}</span>${projHtml}
+      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} 结束` : ""} · ${esc(note)}</div>
+      ${lost ? `<div class="sm eph-lost">中断的任务：${lost}</div>` : ""}</div></div>
+      <div class="acts">${ephCleanPop(e, where, "清除")}</div></div>`;
+  }).join("")}</div>`;
 }
-function ephCleanPop(h, where = "host", label = "清理记录") {
-  if (!canCleanEphemeral(h)) return "";
-  const key = `${h.id}:${where}`, open = popIs("eph-clean", key);
-  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(label)}</button>`;
-  const body = open ? `<b>清理临时主机 ${esc(h.label || h.id)} 的记录？</b>
-    <div class="rn-note">仅从看板移除该已结束临时主机的状态与曲线文件，<b>保留 30 天用量历史</b>。</div>
+// 一段「刚结束的临时实例」：标题、清除全部、反馈与列表（总览与「我的 Colab」共用；总览的折叠标题已写了名字与个数，title=false 时只留中断数）
+function ephEndedSec(es, where, title = true) {
+  if (!es.length) return "";
+  const lostN = es.filter(ephEndedLost).length;
+  const lostHtml = lostN ? `<span style="color:var(--bad)">${lostN} 个中断了任务</span>` : "";
+  return `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">${title ? `<b class="sm">刚结束的临时实例</b><span class="sm mut">${es.length} 个${lostHtml ? `，${lostHtml}` : ""}</span>` : lostHtml ? `<span class="sm">${lostHtml}</span>` : ""}
+      <span class="sm mut" ${tip("关掉的临时实例开不回来，不再作为主机显示；已释放的留 1 小时，中断了任务的留 24 小时。用量按规格记在「我的 Colab → 近期使用情况」")}>ⓘ</span><span class="sp"></span>${ephCleanAllPop(es, where)}</div>
+    ${EPH_CLEAN_MSG?.where === where ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
+    ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
+    ${ephEndedRows(es, where)}`;
+}
+// 旧的主机地址（#/host/<已结束实例>）：给一张已结束说明，不再当主机页渲染
+function ephEndedCard(e, where = "host") {
+  return `<div class="card"><div class="chd wrap"><b>这台临时实例已结束</b><span class="sm mut">关掉的实例开不回来，不再作为主机显示</span></div>
+    <div style="padding:0 14px 12px">${ephEndedSec([e], where, false)}
+    <div class="sm mut" style="margin-top:6px">再要卡请重新抢；这次的用量按规格记在 <a href="${esc(DH.colab())}" data-drw="${esc(DH.colab())}">我的 Colab → 近期使用情况</a>。<a href="#/">回总览</a></div></div></div>`;
+}
+// 清除刚结束临时实例的记录（POST /api/ephemeral/cleanup，#366）：只删看板上的状态与曲线文件，保留 30 天用量
+let EPH_CLEAN_MSG = null, EPH_CLEAN_ERR = null, EPH_CLEAN_T = 0;
+function canCleanEphemeral(e) {
+  if (!LIVE || !ME?.write || !e?.project) return false;
+  if (ME.admin) return true;
+  return (ME.own || []).includes(e.project);
+}
+function ephCleanPop(e, where = "host", label = "清除") {
+  if (!canCleanEphemeral(e)) return "";
+  const key = `${e.id}:${where}`, open = popIs("eph-clean", key);
+  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open" data-host="${esc(e.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(label)}</button>`;
+  const body = open ? `<b>清除这条 ${esc(ephemeralSpec(e))} 临时实例记录？</b>
+    <div class="rn-note">只从看板移除这条已结束记录（实例 ${esc(e.id)} 的状态与曲线文件），<b>保留 30 天用量历史</b>。</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
-  const go = `<button type="button" class="btn pri" data-ephclean="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清理中…" : "确认清理"}</button>`;
+  const go = `<button type="button" class="btn pri" data-ephclean="go" data-host="${esc(e.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清除中…" : "确认清除"}</button>`;
   return popConfirm(btn, open, body, go, true);
 }
-function ephCleanAllPop(hosts, where = "home") {
-  const cands = (hosts || []).filter(canCleanEphemeral);
-  if (!cands.length) return "";
+function ephCleanAllPop(es, where = "home") {
+  const cands = (es || []).filter(canCleanEphemeral);
+  if (cands.length < 2) return "";
   const key = `all:${where}`, open = popIs("eph-clean", key);
-  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open-all" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">清理全部（${cands.length}）</button>`;
-  const body = open ? `<b>清理全部已结束临时主机记录？</b>
-    <div class="rn-note">将移除当前账号名下所有已释放或已离线的临时主机看板记录，跳过所有在线实例，<b>保留 30 天用量历史</b>。</div>
+  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open-all" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">全部清除（${cands.length}）</button>`;
+  const body = open ? `<b>清除全部刚结束的临时实例记录？</b>
+    <div class="rn-note">移除你有权管理的项目下所有已结束临时实例的看板记录，在线实例不动，<b>保留 30 天用量历史</b>。</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
-  const go = `<button type="button" class="btn pri" data-ephclean="go-all" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清理中…" : "确认清理"}</button>`;
+  const go = `<button type="button" class="btn pri" data-ephclean="go-all" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清除中…" : "确认清除"}</button>`;
   return popConfirm(btn, open, body, go, true);
 }
 async function ephCleanAct(act, d = {}) {
@@ -544,8 +581,8 @@ async function ephCleanAct(act, d = {}) {
   const key = isAll ? `all:${where}` : `${host}:${where}`;
   if (act === "open" || act === "open-all") {
     if (!isAll) {
-      const h = (D.hosts || []).find(x => x.id === host);
-      if (!h || !canCleanEphemeral(h)) return;
+      const e = (D.ephemeral_ended || []).find(x => x.id === host);
+      if (!e || !canCleanEphemeral(e)) return;
     }
     popToggle("eph-clean", key, {busy: false, err: null});
     EPH_CLEAN_ERR = null;
@@ -560,12 +597,12 @@ async function ephCleanAct(act, d = {}) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       const removed = new Set(j.removed || (isAll ? [] : [host]));
-      if (removed.size && Array.isArray(D.hosts)) {
-        D.hosts = D.hosts.filter(x => !removed.has(x.id));
+      if (removed.size && Array.isArray(D.ephemeral_ended)) {
+        D.ephemeral_ended = D.ephemeral_ended.filter(x => !removed.has(x.id));
       }
       if (POP === pop) popClose();
       EPH_CLEAN_ERR = null;
-      EPH_CLEAN_MSG = {where, m: j.msg || "已清理临时主机记录"};
+      EPH_CLEAN_MSG = {where, m: j.msg || "已清除临时实例记录"};
       clearTimeout(EPH_CLEAN_T);
       EPH_CLEAN_T = setTimeout(() => { EPH_CLEAN_MSG = null; render(false); }, 15000);
       const curHost = /^#\/host\/([^/?#]+)/.exec(location.hash || "");
@@ -587,7 +624,7 @@ function hostStrip(h) {
   const info = h.status?.info || {}, now = D.generated;
   const it = (ic, html, t = "") => `<span class="it" ${t ? tip(t) : ""}>${icon(ic)}<span>${html}</span></span>`;
   if (h.ephemeral) {
-    const colab = isColabHost(h), acc = h.accel || (info.gpus?.[0]?.name ? info.gpus[0].name.replace(/^NVIDIA |^Tesla /, "") : "");
+    const colab = isColabHost(h), acc = ephemeralSpec(h);
     const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h);
     let es = it("cloud", `${colab ? "Colab 运行时" : "推模式临时主机"}${acc ? ` <b>${esc(acc)}</b>` : ""}${rt ? ` ${rt}` : ""}${h.instance_id ? ` <span class="mut">实例 ${esc(h.instance_id)}</span>` : ""}${h.project && visibleProject(h.project) ? ` · <a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : ""}`,
       "仅监控上报，不接入队列调度、平台操作与实验室共享盘");
@@ -610,17 +647,10 @@ function hostStrip(h) {
       es += it("hourglass", `<span style="color:var(--accent);font-weight:600">${esc(st.handover.text)}</span>`, st.tip);
     } else if (st.kind === "phase") {
       es += it("hourglass", `<span style="color:var(--warn);font-weight:600">当前阶段：${esc(st.label)}（暂停 noprogress 与 ETA 推演）</span>`, st.tip);
-    } else if (st.kind === "released") {
-      es += it("clock", `<span class="mut">已释放${h.release_reason ? `（${esc(h.release_reason)}）` : ""}</span>`, st.tip);
-    } else if (st.kind === "down") {
-      es += it("zap", `<span class="mut">实例已断连，重启后可从云端检查点续跑</span>`,
-        "临时实例可能被平台回收，建议将检查点及时写入云端存储");
     }
-    const actBtn = h.worker_up ? ephStopPop(h, "host") : ephCleanPop(h, "host");
-    const msg = (EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host" ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "")
-      + (EPH_CLEAN_MSG?.where === "host" ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : "");
-    const err = (EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host" ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "")
-      + (EPH_CLEAN_ERR?.where === "host" ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : "");
+    const actBtn = ephStopPop(h, "host");     // 主机里的临时实例都在线（#677：已结束的不是主机）
+    const msg = EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host" ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "";
+    const err = EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host" ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "";
     return `<div class="card strip"><div class="info"><div class="line">${es}</div></div>${actBtn ? `<div class="rn">${actBtn}</div>` : ""}${msg}${err}</div>`;
   }
   const deps = h.status?.local?.jobs || [], bad = deps.filter(r => !r.heal), miss = missW(h);
@@ -674,7 +704,10 @@ function queueRow(h, q) {
 }
 function hostPage(id) {
   const h = D.hosts.find(x => x.id === id);
-  if (!h) return `<div class="card empty">没有这台主机（可能已归还）。<a href="#/">回总览</a></div>`;
+  if (!h) {
+    const e = (D.ephemeral_ended || []).find(x => x.id === id);
+    return e ? ephEndedCard(e) : `<div class="card empty">没有这台主机（可能已归还，或是已结束的临时实例）。<a href="#/">回总览</a></div>`;
+  }
   const st = h.status;
   let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostStrip(h) + (h.ephemeral ? "" : renewCard(h));
   const evTab = {id: "events", name: "事件", note: recNote({host: h.id}, 40), body: () => recSlice({host: h.id}, 40)};

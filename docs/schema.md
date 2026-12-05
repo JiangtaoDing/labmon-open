@@ -39,7 +39,7 @@
     "cpu_pct": 72.9, "loadavg": [14.8, 15.4, 15.9],
     "mounts": [{"path": "/tmp", "label": "容器 /tmp", "total_gb": 1024.0, "avail_gb": 24.9, "used_pct": 97.6,
                 "min_gb": 10, "kind": "cloud|local"}],   // 容量与 min_gb 都是 GiB（2^30）；disk_low 按 min_gb 与配置的 max_used_pct 判；临时主机的挂载点带 kind（cloud 云盘默认 min_gb=1.0 并出 ephemeral_disk_low，local 为实例本地盘，#213）
-    "ephemeral": false, "instance_id": null,    // 推模式临时主机时 ephemeral=true 并带 instance_id，不经 SSH 探测、不计入实验室共享盘（#213）；在线时另带 ttl_end（started_at + 24h 参考释放时刻，离线/已释放为 null，#561）、grace_until（失败热停保修截止，#570）、handover_until（多任务交棒待命截止，#578）、task_total 与 task_progress（{done, failed, running, queued, total, current}，普通单任务为 null，#578）、phase（provisioning/staging/running/grace，非 running 暂停 noprogress 与 ETA 推演，#576）
+    "ephemeral": false, "instance_id": null,    // 推模式临时主机时 ephemeral=true 并带 instance_id，不经 SSH 探测、不计入实验室共享盘（#213）；在线时另带 ttl_end（started_at + 24h 参考释放时刻，离线/已释放为 null，#561）、spec（规格：accel，实例内存上限 ≥ 40 GiB 时加「 高内存」，空为「未知规格」，`ephemeral.spec_of`，#677；工作台与项目快照都带）、grace_until（失败热停保修截止，#570）、handover_until（多任务交棒待命截止，#578）、task_total 与 task_progress（{done, failed, running, queued, total, current}，普通单任务为 null，#578）、phase（provisioning/staging/running/grace，非 running 暂停 noprogress 与 ETA 推演，#576）
     "out_of_scope": true,                       // 可选（#417）：仅当该主机已不在本项目可用算力范围（projects.compute_scope）内、但因仍有在跑/排队任务而临时保留时写入；无活跃任务的范围外主机直接从 hosts[] 剔除
     "pool_id": "a6000", "pool_label": "A6000 共有池",   // 可选（#251）：仅当常驻主机归属共有算力池且项目主人为管理员或该池成员时写入，否则缺省
     "checks": [{"id": "keepalive", "label": "GPU 保活在跑", "state": "ok|fail|na", "out": "…", "detail": ["…"]}]
@@ -170,6 +170,7 @@
 
 工作台的快照在状态目录 `overview/snapshot.json`（`overview.collect` 写，页面经 `/overview.json` 取），不进 schema 号。与项目快照不同的几处：
 
+- `ephemeral_ended[]`（#677）：刚结束的临时实例，不是主机，不进 `hosts` 与 `occ`：`{id, label, project, ephemeral: true, spec, accel, instance_id, started_at, down_at, released, release_reason, error（意外掉线的原因，已释放为 null）, lost_jobs [{id, artifact_dir}]（已释放为空）, cu_rate, done[]（这台上最近完成的任务，同 `hosts[].done`）}`；已释放的留 1 小时，中断了任务的留 24 小时（`ephemeral.overview_hosts`）。临时主机只有在线的进 `hosts[]`。
 - `hosts[]` 每台在用主机一条：`error` 只表示连不上（进掉线判定）；`status_error` 是连得上但 `status.json` 读不出（半行、坏文件），页面另标，不算掉线，也不触发自动拉起 worker。
   `worker_up` 是状态新鲜（距状态里的 `t` 不到 `STALE_S`，调度判断只信它）；`worker_alive` 是这一轮核实的 worker 进程在不在（`worker.pid` 的命令行含 `labmon_worker`，SSH 主机随采集那条命令顺带查，Agent 主机只在状态过期时查；没核实为 null）；
   `worker_slow` 为真表示状态不新鲜、进程却在（这一轮慢，`overview.worker_slow`，#599）：页面写「worker 慢」，不自动拉起。

@@ -147,10 +147,7 @@ function projCell(j, {title = false} = {}) {
 // 借来的约定挡住两边都要：这里写给用户的那句（borrow.late_say），会话的那份在项目告警 borrow_cut 里
 function alertsOf(h) {
   const out = [], add = (to, msg) => out.push({to, msg});
-  if (h.ephemeral) {
-    if (!h.released && h.health?.state === "down" && h.health.why) add("user", `${h.label}（临时主机）：${h.health.why}`);
-    return out;
-  }
+  if (h.ephemeral) return out;                   // 主机里的临时实例都在线；意外掉线的提示随刚结束的记录出（endedAlerts，#677）
   const hl = h.health || {};
   if (hl.state === "lan") {}                     // 本机不在内网：不是这台的问题，页顶统一说
   else if (hl.state === "renew" || (h.error && hostOpLabel(h))) {}  // 在途平台操作期间连不上是预期的，不报掉线或连不上告警（#562）
@@ -185,7 +182,7 @@ function alertsOf(h) {
   else if (h.auto && !h.error && !h.lan_off && !h.worker_up && sBlock) add("user", `${h.label}：worker 已手动停用（${String(h.stopped || "").replace(/^manual:/, "")}），不会自动拉起`);
   return out;
 }
-const allAlerts = () => D.hosts.flatMap(h => forUser(alertsOf(h)));
+const allAlerts = () => [...D.hosts.flatMap(h => forUser(alertsOf(h))), ...forUser(endedAlerts())];
 // CPU 被配额限流（worker 写的 throttle，#39；门槛只在 worker 的 thr_step、cpu_over，页面只读）：告警的那句、主机表与资源卡上限流比例的颜色与悬停
 const thrOver = th => th.over.map(o => `${pname(o.project)} 的 ${o.name} 实测 ${g1(o.cores)} 核（给 ${o.give} 核）`).join("、");
 function thrText(h) {
@@ -262,12 +259,9 @@ const leaseRem = end => leaseLeft(end) > 0 ? `剩 ${dur(leaseLeft(end))}` : "已
 const leaseText = h => !h.lease_end ? "" : "租期" + leaseRem(h.lease_end);
 const leaseHtml = (end, pre = "") => leaseLeft(end) > 0 ? `${pre}剩 <b style="${leaseSoon(end) ? "color:var(--bad)" : ""}">${dur(leaseLeft(end))}</b>` : `<b style="color:var(--bad)">${pre}已过</b>`;
 function hostDot(h) {
-  if (h.ephemeral) {
-    if (h.worker_up) {
-      const es = ephemeralState(h, D?.generated);
-      return (es.kind === "grace" || es.kind === "phase" || forUser(alertsOf(h)).length) ? "var(--warn)" : "var(--ok)";
-    }
-    return (!h.released && h.health?.why) ? "var(--bad)" : "var(--faint)";
+  if (h.ephemeral) {                             // 主机里的临时实例都在线（#677）
+    const es = ephemeralState(h, D?.generated);
+    return es.kind === "grace" || es.kind === "phase" ? "var(--warn)" : "var(--ok)";
   }
   const o = renewOp(h.id), opL = hostOpLabel(h);
   return h.lan_off ? "var(--faint)" : o?.error ? "var(--bad)" : o?.active || (h.error && opL) ? "var(--warn)"

@@ -146,8 +146,8 @@
      ```
 3. **网页远程安全停机止损**：在看板主机详情页或「我的账号 → 概览 → 我的 Colab」点「停止实例」（或调用 `POST /api/ephemeral/<host_id>/stop`，仅本人有写权限的项目可用），看板记录 `want_stop` 并在下次心跳（≤30s）返回 `action: "stop"`。`labmon_ephemeral.py run` 收到后会向子进程发 `SIGTERM`、等 `--grace` 回写 checkpoint、上报终态并**自动尝试 `google.colab.runtime.unassign()`** 释放实例止损（即使未传 `--unassign`；Notebook `track()` 模式也可在循环里检查 `run.stop_requested` 提前保存并退出）。
 4. **强制收尾与清理看板记录**：实验跑完或提前中止后，**必须执行 `labmon colab stop [-s <会话>] [--colab-config <PATH>]`**：本机 `colab stop` 释放实例，再自动查 `colab usage` 核对活跃数并同步看板；活跃数仍多于看板在线数时会提示逐个停，避免 `--unassign` 在极端断网下未生效而持续空烧 CU。
-   - 正常结束或经 `--unassign` / 远程停止释放的实例，看板会自动标为「已释放」并在总览折叠弱化（区别于心跳超时「已离线」告警）。
-   - 如需立即从看板移除已结束（已释放或已离线）的临时主机记录（**保留 30 天 `usage.jsonl` 用量历史**，活跃在线实例自动拦截不删），可在网页总览/主机详情页/「我的 Colab」点「清理记录」，或在终端执行：
+   - 正常结束或经 `--unassign` / 远程停止释放的实例，看板不挂告警（区别于心跳超时的「意外掉线」）。已结束的实例不再算主机：主机卡片、`labmon status` 的主机列表里只有在线实例，刚结束的在「刚结束的临时实例」里按规格留一条记录；用量历史按规格（如 `L4`、`L4 高内存`）汇总在「我的 Colab → 近期使用情况」。
+   - 如需立即从看板移除已结束（已释放或已离线）的临时实例记录（**保留 30 天用量历史**，活跃在线实例自动拦截不删），可在网页总览或「我的 Colab」的「刚结束的临时实例」里点「清除」，或在终端执行：
      ```bash
      labmon colab cleanup <host_id>      # 清理单台已结束临时主机记录
      labmon colab cleanup --project <id> # 清理指定项目下已结束临时主机

@@ -1150,7 +1150,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         hosts.append(e)
     for p in projects:                                # 看板上的项目都有配色，还没跑过任务的也有（以前灰色，与“labmon 之外”分不开）
         pick_color(colors, p["id"])
-    eph_hosts = EP.overview_hosts(projects, prog, colors, t)
+    eph_hosts, eph_ended = EP.overview_hosts(projects, prog, colors, t)     # 在线的是主机；刚结束的只留记录（#677）
     save_json(sd / "colors.json", colors)
     per_host: dict[str, list[str]] = {}
     per_user: dict[str, list[str]] = {}
@@ -1195,6 +1195,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             # 各项目的挪法建议（worker 的 offers 汇的；项目看板据此告警）；不在内网时沿用上一轮的，回来后不重复叫醒
             "rebalance": rebal,
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
+            "ephemeral_ended": eph_ended,           # 刚结束的临时实例（#677）：关掉开不回来，不是主机；users.view 按项目权限过滤
             "fleet": fleet, "disk": disk, "pool": pool_data, "occ": occupancy(all_view_hosts, projects, t - KEEP_S),
             "sched": sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people, pool_map=pm, fcfg=fleet_cfg or fcfg),
             "regs": regs,   # 登记的全局视图：项目「管理」抽屉的主机与队列
@@ -1605,8 +1606,8 @@ def _keep_usage(
         row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
                "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
                "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
-        # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）
-        for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "v_back", "v_tail"):
+        # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）与规格内存档位 mem_gb（#677）
+        for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "v_back", "v_tail"):
             if r.get(k) is not None:
                 row[k] = r[k]
         row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)

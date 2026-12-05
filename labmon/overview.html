@@ -194,8 +194,10 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .colab-bar-txt { position: absolute; left: 50%; transform: translateX(-50%); top: 3px; white-space: nowrap; font-size: 11px; line-height: 1.2; color: var(--muted); }
 .colab-bar-txt.edge-l { left: 0; transform: none; }
 .colab-bar-txt.edge-r { left: auto; right: 0; transform: none; }
-.colab-usage-insts { margin-top: 4px; }
+.colab-usage-specs { margin-top: 4px; }
 .colab-ended-sec { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 10px; }
+.eph-lost { color: var(--bad); }
+.eph-lost code { color: inherit; word-break: break-all; }
 .colab-exp-lbl { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .colab-exp-grp { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 /* Colab 独立子页（#/fleet/colab）PC 宽屏卡片化分区与网格排布（#453） */
@@ -205,8 +207,8 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .colab-ov-main { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .colab-ov-main .colab-stats { font-size: 13px; gap: 4px 16px; }
 .colab-ov-ctl { flex: 0 1 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.colab-page .colab-inst-list, .colab-page .colab-usage-insts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); gap: 8px; }
-.colab-page .colab-inst-list .urow, .colab-page .colab-usage-insts .urow { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--soft); }
+.colab-page .colab-inst-list, .colab-page .colab-usage-specs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); gap: 8px; }
+.colab-page .colab-inst-list .urow, .colab-page .colab-usage-specs .urow { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--soft); }
 .colab-row-click { cursor: pointer; transition: border-color .15s, background .15s; }
 .colab-page .colab-row-click:hover, .colab-page .colab-row-click.sel { border-color: var(--accent); background: var(--card); }
 .colab-row-click:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

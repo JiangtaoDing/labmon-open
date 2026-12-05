@@ -1178,7 +1178,7 @@ def overview_ephemeral() -> dict:
     h1 = {
         "id": "colab-t4-01", "label": "Colab T4 #1", "ephemeral": True, "project": "proj-a", "instance_id": "inst-t4-01",
         "phase": "running",
-        "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "cu_rate": 1.96,
+        "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "spec": "T4", "cu_rate": 1.96,
         "handover_until": None, "task_total": 3,
         "task_progress": {"done": 1, "failed": 0, "running": 1, "queued": 1, "total": 3, "current": "colab_s1"},
         "error": None, "status_error": None, "status": st1, "log": [],
@@ -1199,7 +1199,7 @@ def overview_ephemeral() -> dict:
     st2["plan"] = {"t": NOW - 15, "lanes": []}
     h2 = {
         "id": "colab-t4-02", "label": "Colab T4 低余量", "ephemeral": True, "project": "proj-a", "instance_id": "inst-t4-02",
-        "started_at": NOW - 21 * 3600, "ttl_end": NOW + 3 * 3600, "accel": "TPU v6e-1", "cu_rate": 2.4,
+        "started_at": NOW - 21 * 3600, "ttl_end": NOW + 3 * 3600, "accel": "TPU v6e-1", "spec": "TPU v6e-1", "cu_rate": 2.4,
         "error": None, "status_error": None, "status": st2, "log": [], "done": [],
         "lan_off": False, "auto": False, "platform": None, "borrow": None, "clock": int(NOW), "stopped": None, "age": 15.0, "worker_up": True,
         "storage": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 0.6}],
@@ -1207,35 +1207,23 @@ def overview_ephemeral() -> dict:
         "series": _series(6, 12.7, 1),
         "busy": [{"i": 0, "now": 5.0, "m10": 5.0, "h1": 5.0, "cov": 600, "d1": 5.0, "d1cov": 600}],
     }
-    st3 = copy.deepcopy(st2)
-    st3["host"] = "colab-l4-down"
-    h3 = {
-        "id": "colab-l4-down", "label": "Colab L4 离线", "ephemeral": True, "project": "proj-a", "instance_id": "inst-l4-down",
-        "released": False, "release_reason": None,
-        "error": "心跳超时（临时主机可能已失联或被回收）", "status_error": None, "status": st3, "log": [],
-        "done": [{"min": 22.0, "kind": "ephemeral", "root": "ephemeral/colab-l4-down", "queue": "ephemeral", "project": "proj-a", "name": "colab_lost_1",
-                  "rc": "-1", "gpus": ["ephemeral-colab-l4-down-gpu-0"], "link": "proj-a", "t0": int(NOW - 2100), "t1": int(NOW - 780),
-                  "artifact_dir": art_lost, "with_host": [], "with_gpu": []}],
-        "lan_off": False, "auto": False, "platform": None, "borrow": None, "clock": int(NOW), "stopped": None, "age": 780.0, "worker_up": False,
-        "storage": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 9.8}],
-        "health": {"state": "down", "fails": 1, "since": NOW - 780, "why": "心跳超时（临时主机可能已失联或被回收）"},
-        "series": _series(6, 12.7, 1),
-    }
-    st4 = copy.deepcopy(st2)
-    st4["host"] = "colab-l4-rel"
-    h4 = {
-        "id": "colab-l4-rel", "label": "Colab L4 已释放", "ephemeral": True, "project": "proj-a", "instance_id": "inst-l4-rel",
-        "started_at": NOW - 5400, "accel": "L4", "cu_rate": 4.82,
-        "released": True, "release_reason": "任务完成并释放（--unassign）",
-        "error": None, "status_error": None, "status": st4, "log": [],
-        "done": [{"min": 45.0, "kind": "ephemeral", "root": "ephemeral/colab-l4-rel", "queue": "ephemeral", "project": "proj-a", "name": "colab_done_1",
-                  "rc": "0", "gpus": ["ephemeral-colab-l4-rel-gpu-0"], "link": "proj-a", "t0": int(NOW - 5400), "t1": int(NOW - 2700),
-                  "artifact_dir": art0, "with_host": [], "with_gpu": []}],
-        "lan_off": False, "auto": False, "platform": None, "borrow": None, "clock": int(NOW), "stopped": None, "age": 2700.0, "worker_up": False,
-        "storage": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 11.2}],
-        "health": {"state": "released", "fails": 0, "since": NOW - 2700, "why": None},
-    }
-    d["hosts"].extend([h1, h2, h3, h4])
+    # 已结束的实例不是主机（#677）：只在快照 ephemeral_ended 留一条记录（字段与项目快照的临时主机条目同名）
+    d["ephemeral_ended"] = [
+        {"id": "colab-l4-down", "label": "Colab L4 离线", "project": "proj-a", "ephemeral": True, "spec": "L4 高内存", "accel": "L4",
+         "instance_id": "inst-l4-down", "started_at": NOW - 3 * 3600, "down_at": NOW - 780,
+         "released": False, "release_reason": None, "error": "心跳超时（临时主机可能已失联或被回收）",
+         "lost_jobs": [{"id": "colab_lost_1", "artifact_dir": art_lost}], "cu_rate": 4.82,
+         "done": [{"min": 22.0, "kind": "ephemeral", "root": "ephemeral/colab-l4-down", "queue": "ephemeral", "project": "proj-a", "name": "colab_lost_1",
+                   "rc": "-1", "gpus": ["ephemeral-colab-l4-down-gpu-0"], "link": "proj-a", "t0": int(NOW - 2100), "t1": int(NOW - 780),
+                   "artifact_dir": art_lost, "with_host": [], "with_gpu": []}]},
+        {"id": "colab-l4-rel", "label": "Colab L4 已释放", "project": "proj-a", "ephemeral": True, "spec": "L4 高内存", "accel": "L4",
+         "instance_id": "inst-l4-rel", "started_at": NOW - 5400, "down_at": NOW - 2700,
+         "released": True, "release_reason": "任务完成并释放（--unassign）", "error": None, "lost_jobs": [], "cu_rate": 4.82,
+         "done": [{"min": 45.0, "kind": "ephemeral", "root": "ephemeral/colab-l4-rel", "queue": "ephemeral", "project": "proj-a", "name": "colab_done_1",
+                   "rc": "0", "gpus": ["ephemeral-colab-l4-rel-gpu-0"], "link": "proj-a", "t0": int(NOW - 5400), "t1": int(NOW - 2700),
+                   "artifact_dir": art0, "with_host": [], "with_gpu": []}]},
+    ]
+    d["hosts"].extend([h1, h2])
     d["occ"]["colab-t4-01"] = [
         {"p": "proj-a", "n": "colab_s0", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 4800), "t1": int(NOW - 2400), "g": [0], "st": "done"},
         {"p": "proj-a", "n": "colab_s1", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 1800), "t1": int(NOW + 3600), "g": [0], "st": "run"},
@@ -1250,7 +1238,7 @@ def overview_ephemeral() -> dict:
         "jobs_done": 3,
         "jobs_failed": 1,
         "jobs_running": 1,
-        "instance_count": 2,
+        "total_hours": 7.0,
         "daily": [
             {"date": "2026-11-25", "label": "11-25", "gpu_hours": 0.0, "cu": 0.0, "unrated_hours": 0.0, "jobs": 0},
             {"date": "2026-11-26", "label": "11-26", "gpu_hours": 1.5, "cu": 2.94, "unrated_hours": 0.0, "jobs": 1},
@@ -1260,11 +1248,15 @@ def overview_ephemeral() -> dict:
             {"date": "2026-11-30", "label": "11-30", "gpu_hours": 1.0, "cu": 4.82, "unrated_hours": 0.0, "jobs": 1},
             {"date": "2026-12-01", "label": "12-01", "gpu_hours": 1.5, "cu": 3.12, "unrated_hours": 0.0, "jobs": 1},
         ],
-        "instances": [
-            {"host_id": "colab-t4-01", "accel": "T4", "gpu_hours": 5.0, "cu": 9.98, "unrated_hours": 0.0,
-             "jobs_done": 2, "jobs_failed": 0, "jobs_running": 1, "projects": ["proj-a"], "last_active": int(NOW - 12)},
-            {"host_id": "colab-l4-rel", "accel": "L4", "gpu_hours": 1.5, "cu": 4.82, "unrated_hours": 0.5,
-             "jobs_done": 1, "jobs_failed": 1, "jobs_running": 0, "projects": ["proj-a"], "last_active": int(NOW - 2700)},
+        # 按规格（#677）：每种规格的时长、卡·时、CU 与各项目的用量
+        "specs": [
+            {"spec": "T4", "accel": "T4", "hours": 5.0, "gpu_hours": 5.0, "cu": 9.98, "unrated_hours": 0.0,
+             "jobs_done": 2, "jobs_failed": 0, "jobs_running": 1, "online": 1, "last_active": int(NOW - 12),
+             "projects": [{"id": "proj-a", "hours": 3.0, "gpu_hours": 3.0, "cu": 5.98, "unrated_hours": 0.0, "jobs": 2},
+                          {"id": "proj-b", "hours": 2.0, "gpu_hours": 2.0, "cu": 4.0, "unrated_hours": 0.0, "jobs": 1}]},
+            {"spec": "L4 高内存", "accel": "L4", "hours": 2.0, "gpu_hours": 1.5, "cu": 4.82, "unrated_hours": 0.5,
+             "jobs_done": 1, "jobs_failed": 1, "jobs_running": 0, "online": 0, "last_active": int(NOW - 2700),
+             "projects": [{"id": "proj-a", "hours": 2.0, "gpu_hours": 1.5, "cu": 4.82, "unrated_hours": 0.5, "jobs": 2}]},
         ],
     }
     return d

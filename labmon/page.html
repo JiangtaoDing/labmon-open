@@ -250,10 +250,10 @@ function ephGroups(d) {
   const by = new Map();
   for (const h of d?.hosts || []) {
     if (!ephemeralClosed(h)) continue;
-    const sp = ephemeralSpec(h), id = "ephspec:" + sp.key;
+    const name = ephemeralSpec(h), key = name.toUpperCase(), id = "ephspec:" + key;     // 规格名由后端给（common.js），分组不分大小写
     let g = by.get(id);
-    if (!g) by.set(id, g = {host: {id, label: sp.label + " · 已关闭", eph_spec: sp.key, members: []},
-      lane: {id, host: id, label: "历史任务", eph_spec: sp.key, ephemeral: true, par: 1, total: 0, done: 0, failed: 0, unfinished: 0, started: true, members: [], inst: new Map()}});
+    if (!g) by.set(id, g = {host: {id, label: `${isColabHost(h) ? "Colab" : "临时"} ${name} · 已关闭`, eph_spec: key, members: []},
+      lane: {id, host: id, label: "历史任务", eph_spec: key, ephemeral: true, par: 1, total: 0, done: 0, failed: 0, unfinished: 0, started: true, members: [], inst: new Map()}});
     g.host.members.push(h);
     for (const l of d.lanes || []) {
       if (l.host !== h.id) continue;

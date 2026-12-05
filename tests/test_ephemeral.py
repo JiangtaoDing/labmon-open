@@ -223,7 +223,7 @@ class EphemeralUnitTest(unittest.TestCase):
         series_f = ST.state_dir() / "series" / "colab-1.jsonl"
         series_f.parent.mkdir(parents=True, exist_ok=True)
         series_f.write_text('{"t": 1}\n')
-        self.assertEqual(EP.overview_hosts([], {}, {}, t=t0 + 240.0 + EP.OVERVIEW_HIDE_S + 10), [])
+        self.assertEqual(EP.overview_hosts([], {}, {}, t=t0 + 240.0 + EP.OVERVIEW_HIDE_S + 10)[0], [])
         self.assertTrue(EP._file("colab-1").exists())
         EP.tick(t=t0 + 240.0 + EP.PURGE_S + 10)
         self.assertFalse(EP._file("colab-1").exists())
@@ -321,7 +321,7 @@ class EphemeralUnitTest(unittest.TestCase):
         self.assertIsNotNone(j1.get("eta_ts"))
 
         # 验证 labmon/disk.py 完全不被临时主机污染
-        ehs_chk = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t=t0 + 120)
+        ehs_chk = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t=t0 + 120)[0]
         dk_res, dk_notes = DK.update(ehs_chk, t0 + 120)
         self.assertEqual(dk_notes, [])
         self.assertNotIn("colab-1", json.dumps(dk_res or {}, ensure_ascii=False))
@@ -365,7 +365,7 @@ class EphemeralUnitTest(unittest.TestCase):
         # 普通用户隔离：bob 看不到 proj-a 的临时主机，amy（proj-a 主人）能看到
         FX.make_token("bob", role="user", scopes=("project",))
         FX.make_token("amy", role="user", scopes=("project",))
-        ehs = EP.overview_hosts([{"id": "proj-a"}, {"id": "proj-b"}], {}, {}, t=t0 + 120)
+        ehs = EP.overview_hosts([{"id": "proj-a"}, {"id": "proj-b"}], {}, {}, t=t0 + 120)[0]
         ov_snap = {"hosts": ehs, "projects": [{"id": "proj-a", "owner": "amy"}, {"id": "proj-b", "owner": "bob"}]}
         bob_ident = U.Ident("bob", "user", frozenset({"read", "project"}), "token", "k")
         bob_acc = U.access(bob_ident, ov_snap)
@@ -1449,7 +1449,7 @@ class EphemeralColabV2Test(unittest.TestCase):
         self.assertIsNone(EP.get_colab("boss")["last_ended_at"])
 
         # 真实上游集成：users.view(alice) 透传 my_colab.last_ended_at
-        base_snap = {"generated": t_rel + 30.0, "lan": True, "hosts": EP.overview_hosts([{"id": "proj-alice-520"}], {}, {}, t_rel + 30.0),
+        base_snap = {"generated": t_rel + 30.0, "lan": True, "hosts": EP.overview_hosts([{"id": "proj-alice-520"}], {}, {}, t_rel + 30.0)[0],
                      "projects": [], "archived": [], "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "event_kinds": {}}
         alice_id = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
         va = U.view(alice_id, base_snap)
@@ -1457,7 +1457,7 @@ class EphemeralColabV2Test(unittest.TestCase):
 
         # 3) 离线超过 1 小时从 overview_hosts() 隐去后，get_colab / colab_view 依然保留 last_ended_at
         t_hidden = t_rel + EP.OVERVIEW_HIDE_S + 60.0
-        self.assertEqual(EP.overview_hosts([{"id": "proj-alice-520"}], {}, {}, t_hidden), [])
+        self.assertEqual(EP.overview_hosts([{"id": "proj-alice-520"}], {}, {}, t_hidden)[0], [])
         self.assertEqual(EP.get_colab("alice")["last_ended_at"], t_rel)
         self.assertEqual(EP.colab_view("alice")["last_ended_at"], t_rel)
 
@@ -1508,7 +1508,7 @@ class EphemeralColabV2Test(unittest.TestCase):
             "gpus": [{"index": 0, "name": "NVIDIA A100", "mem_used": 4096, "mem_total": 40960, "util": 65}],
             "jobs": [{"id": "j1", "status": "running", "gpus": [0]}],
         }, who="admin", t=t0 + 30.0)
-        ohs = EP.overview_hosts([{"id": "proj-v2"}], {}, {}, t0 + 35.0)
+        ohs = EP.overview_hosts([{"id": "proj-v2"}], {}, {}, t0 + 35.0)[0]
         self.assertEqual(len(ohs), 1)
         self.assertEqual(ohs[0]["accel"], "A100")
         self.assertEqual(ohs[0]["cu_rate"], 11.77)
@@ -1622,7 +1622,7 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertEqual(body["stop_by"], "amy")
         code2, _ = self._req("/api/ephemeral/colab-a1/stop", {}, token=self.boss_tok)
         self.assertEqual(code2, 200)
-        ohs = EP.overview_hosts([{"id": "proj-a"}], {}, {}, time.time() + 1)
+        ohs = EP.overview_hosts([{"id": "proj-a"}], {}, {}, time.time() + 1)[0]
         self.assertTrue(ohs[0]["want_stop"])
         self.assertEqual(ohs[0]["stop_by"], "amy")
         from labmon import records as RC
@@ -1654,7 +1654,7 @@ class EphemeralSelfService288Test(unittest.TestCase):
         code, new_res = self._req("/api/ephemeral/push", p2_new, token=self.amy_tok)
         self.assertEqual(code, 200)
         self.assertNotIn("action", new_res)
-        ohs2 = [h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, time.time() + 1) if h["id"] == "colab-a2"]
+        ohs2 = [h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, time.time() + 1)[0] if h["id"] == "colab-a2"]
         self.assertFalse(ohs2[0]["want_stop"])
 
     def test_push_conflict_hides_other_project_for_non_admin(self):
@@ -1940,13 +1940,16 @@ class EphemeralSelfService288Test(unittest.TestCase):
         EP.push(bob_rel, who="bob", t=t0 + 30)
 
         now = time.time()
-        ov_hosts = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}, {"id": "proj-b"}], {}, {}, now)}
-        self.assertTrue(ov_hosts["colab-rel"]["released"])
-        self.assertEqual(ov_hosts["colab-rel"]["health"]["state"], "released")
-        self.assertIsNone(ov_hosts["colab-rel"]["error"])
-        self.assertFalse(ov_hosts["colab-lost"]["released"])
-        self.assertEqual(ov_hosts["colab-lost"]["health"]["state"], "down")
-        self.assertIsNotNone(ov_hosts["colab-lost"]["error"])
+        ov_live, ov_ended = EP.overview_hosts([{"id": "proj-a"}, {"id": "proj-b"}], {}, {}, now)
+        self.assertEqual({h["id"] for h in ov_live}, {"colab-live"}, "只有在线实例是主机（#677）")
+        ended = {e["id"]: e for e in ov_ended}
+        self.assertTrue(ended["colab-rel"]["released"])
+        self.assertIsNone(ended["colab-rel"]["error"])
+        self.assertEqual(ended["colab-rel"]["release_reason"], "任务完成并释放（--unassign）")
+        self.assertFalse(ended["colab-lost"]["released"])
+        self.assertIn("心跳超时", ended["colab-lost"]["error"])
+        self.assertEqual(ended["colab-lost"]["spec"], "T4")     # 没报 accel，取首卡型号 Tesla T4
+        self.assertEqual([j["id"] for j in ended["colab-lost"]["lost_jobs"]], ["colab_s1"])
 
         # 项目采集与 api.status 区分「已释放」与「已离线」，且已释放不产生 ephemeral_down 告警
         cfg = PJ.load_cfg("proj-a")
@@ -1959,8 +1962,9 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertTrue(any(k.startswith("ephemeral_down:colab-lost:") for k in alert_keys))
         self.assertFalse(any(k.startswith("ephemeral_down:colab-rel:") for k in alert_keys))
         st_res = API.status("proj-a")
+        self.assertIn("已结束的临时实例", st_res["out"])
         self.assertIn("已释放", st_res["out"])
-        self.assertIn("已离线", st_res["out"])
+        self.assertIn("意外离线", st_res["out"])
 
         # 确认 SQLite usage 已写入，且写一份 series 文件验证会被清理
         self.assertTrue(DB.has_usage("colab-rel"), "前置：应已写入 usage")
@@ -2185,7 +2189,7 @@ class EphemeralGpuMetricsTest(unittest.TestCase):
         # 1. 旧客户端（无 m10/h1/cov/util_mean/peak）：m10/h1 必须为 None，绝不伪造 10 分钟均值
         old_body = _sample_payload(host_id="colab-old", instance_id="inst-old", client_t=t0)
         EP.push(old_body, who="boss", t=t0)
-        ov_old = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 5)
+        ov_old = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 5)[0]
         e_old = next(h for h in ov_old if h["id"] == "colab-old")
         g_uuid_old = e_old["status"]["info"]["gpus"][0]["uuid"]
         self.assertIsNone(e_old["status"]["gpu_busy"][g_uuid_old]["m10"])
@@ -2197,7 +2201,7 @@ class EphemeralGpuMetricsTest(unittest.TestCase):
         new_body["gpus"][0].update(util=92.0, m10=86.5, h1=84.0, cov=1200, mem_used=6144.0)
         new_body["jobs"][0].update(util_mean=83.0, vram_peak=9216.0, ram_peak=6.8)
         EP.push(new_body, who="boss", t=t0)
-        ov = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 10)
+        ov = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 10)[0]
         e_new = next(h for h in ov if h["id"] == "colab-new")
         g_uuid = e_new["status"]["info"]["gpus"][0]["uuid"]
         self.assertEqual(e_new["status"]["gpu_busy"][g_uuid]["m10"], 86.5)
@@ -2240,14 +2244,15 @@ class EphemeralGpuMetricsTest(unittest.TestCase):
         self.assertEqual(urows[0]["vram_peak"], 9216.0)
         self.assertEqual(urows[0]["ram_peak"], 6.8)
 
-        # 完成后离线保留期：gpu_mine 仍为 83.0，且 overview_hosts 只读提供历史 series、不追加新点
+        # 完成后离线保留期：gpu_mine 仍为 83.0；已结束的实例不再是主机（#677），只留结束记录，series 不追加新点
         sf = ST.state_dir() / "series" / "colab-new.jsonl"
         before_n = len(ST.load_rows(sf))
-        ov_down = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 120)
-        e_down = next(h for h in ov_down if h["id"] == "colab-new")
-        self.assertFalse(e_down["worker_up"])
-        self.assertEqual(len(e_down.get("series") or []), before_n)
-        self.assertEqual(len(ST.load_rows(sf)), before_n, "离线保留期只读 series，不得追加新行")
+        ov_down, ov_ended = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 120)
+        self.assertFalse(any(h["id"] == "colab-new" for h in ov_down))
+        e_down = next(h for h in ov_ended if h["id"] == "colab-new")
+        self.assertTrue(e_down["released"])
+        self.assertNotIn("series", e_down)
+        self.assertEqual(len(ST.load_rows(sf)), before_n, "离线保留期不得追加 series 新行")
         gm_done = C.gpu_mine("proj-a", ["colab-new"], {"hosts": ov_down}, t0 + 120)
         self.assertIsNotNone(gm_done)
         self.assertEqual(gm_done["util"], 83.0)
@@ -2443,9 +2448,17 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
         self.assertEqual(d7["jobs_done"], 1)
         self.assertEqual(d7["jobs_failed"], 0)
         self.assertEqual(d7["jobs_running"], 1)
-        self.assertEqual(d7["instance_count"], 2)
-        inst_ids = {x["host_id"] for x in d7["instances"]}
-        self.assertEqual(inst_ids, {"colab-t4-a", "colab-a100-a"})
+        # #677：明细按规格，不按实例名；每个规格写明哪个项目用了多久、多少 CU，以及此刻在线几台
+        self.assertNotIn("instances", d7)
+        by_spec = {x["spec"]: x for x in d7["specs"]}
+        self.assertEqual(set(by_spec), {"T4", "A100"})
+        self.assertAlmostEqual(by_spec["T4"]["hours"], 2.0, delta=0.05)
+        self.assertAlmostEqual(by_spec["T4"]["cu"], 2.0 * 1.96, delta=0.1)
+        self.assertEqual(by_spec["T4"]["online"], 0)
+        self.assertEqual(by_spec["A100"]["online"], 1)
+        self.assertEqual([(p["id"], p["jobs"]) for p in by_spec["T4"]["projects"]], [("proj-a", 1)])
+        self.assertAlmostEqual(by_spec["T4"]["projects"][0]["cu"], 2.0 * 1.96, delta=0.1)
+        self.assertEqual(d7["specs"][0]["spec"], "T4", "按 CU 从多到少排")
 
         # amy 近 30 天：包含 10 天前无速率的 legacy_fail（1h 计入 unrated_hours，不瞎估 CU）
         code, d30 = self._get("/api/ephemeral/usage?days=30", token=self.amy_tok)
@@ -2458,19 +2471,20 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
         self.assertEqual(d30["jobs_done"], 1)
         self.assertEqual(d30["jobs_failed"], 1)
         self.assertEqual(d30["jobs_running"], 1)
-        self.assertEqual(d30["instance_count"], 3)
+        self.assertEqual({x["spec"] for x in d30["specs"]}, {"T4", "A100", EP.SPEC_UNKNOWN})
 
         # bob 无项目：严格为空，绝不泄露 proj-a / proj-b
         code, dbob = self._get("/api/ephemeral/usage?days=30", token=self.bob_tok)
         self.assertEqual(code, 200)
         self.assertEqual(dbob["total_gpu_hours"], 0.0)
-        self.assertEqual(dbob["instances"], [])
+        self.assertEqual(dbob["specs"], [])
 
         # #479：管理员 boss 的 Colab 用量统计仅汇总本人/无主项目（proj-b），绝不混入 amy 的 proj-a
         code, dboss = self._get("/api/ephemeral/usage?days=7", token=self.boss_tok)
         self.assertEqual(code, 200)
         self.assertAlmostEqual(dboss["total_gpu_hours"], 1.0, delta=0.05)
-        self.assertEqual({x["host_id"] for x in dboss["instances"]}, {"colab-l4-b"})
+        self.assertEqual({x["spec"] for x in dboss["specs"]}, {"L4"})
+        self.assertEqual([p["id"] for p in dboss["specs"][0]["projects"]], ["proj-b"])
 
     def test_cpu_only_zero_gpu_hours_concurrent_cu_union_and_dst_boundary(self):
         """Codex P2 回归：纯 CPU 保留 0 GPU 卡时、同实例并发任务按并集计 CU 不重复计费、跨夏令时自然日边界准确。"""
@@ -2501,12 +2515,14 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
 
         code, res = self._get("/api/ephemeral/usage?days=7", token=self.amy_tok)
         self.assertEqual(code, 200)
-        by_id = {x["host_id"]: x for x in res["instances"]}
-        self.assertEqual(by_id["colab-cpu-1"]["gpu_hours"], 0.0)
-        self.assertEqual(by_id["colab-cpu-1"]["jobs_done"], 1)
-        self.assertAlmostEqual(by_id["colab-cpu-1"]["cu"], 0.5, delta=0.02)
-        self.assertEqual(by_id["colab-t4-ov"]["jobs_done"], 2)
-        self.assertAlmostEqual(by_id["colab-t4-ov"]["cu"], 1.96, delta=0.05)
+        by_spec = {x["spec"]: x for x in res["specs"]}
+        self.assertEqual(by_spec["CPU"]["gpu_hours"], 0.0)
+        self.assertAlmostEqual(by_spec["CPU"]["hours"], 1.0, delta=0.02, msg="纯 CPU 卡时为 0、时长照计")
+        self.assertEqual(by_spec["CPU"]["jobs_done"], 1)
+        self.assertAlmostEqual(by_spec["CPU"]["cu"], 0.5, delta=0.02)
+        self.assertEqual(by_spec["T4"]["jobs_done"], 2)
+        self.assertAlmostEqual(by_spec["T4"]["cu"], 1.96, delta=0.05)
+        self.assertAlmostEqual(by_spec["T4"]["hours"], 1.0, delta=0.02, msg="同实例并发任务时长按并集")
 
         # 3) 跨夏令时切换（America/New_York 2026-11-01 回拨 1 小时）：10-31 当地 00:10–00:40 必须落在 2026-10-31
         old_tz = os.environ.get("TZ")
@@ -2537,6 +2553,96 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
                 os.environ["TZ"] = old_tz
             if hasattr(time, "tzset"):
                 time.tzset()
+
+    def test_spec_grouping_high_ram_merge_and_projects_split_677(self):
+        """#677：规格 = accel + 高内存后缀（唯一实现 spec_of）；用量行记 mem_gb；缺内存的旧行按同 accel 已知行归组；同规格多项目分开记。"""
+        self.assertEqual(EP.spec_of("L4", 53.0), "L4 高内存")
+        self.assertEqual(EP.spec_of(" A100 ", EP.HIGH_RAM_GB), "A100 高内存")
+        self.assertEqual(EP.spec_of("L4", 22.5), "L4")
+        self.assertEqual(EP.spec_of("T4"), "T4")
+        self.assertEqual(EP.spec_of("", None), EP.SPEC_UNKNOWN)
+        self.assertEqual(EP.rec_spec({"accel": "T4", "mem": {"limit_gb": 12.7}}), "T4")
+        self.assertEqual(EP.rec_spec({"accel": "L4", "mem": {"limit_gb": 0}}), "L4")
+        self.assertEqual(EP.spec_of("  TPU   v2 "), "TPU v2", "空白合一")
+        self.assertEqual(EP.spec_of("NVIDIA A100-SXM4-40GB"), "A100-SXM4-40GB", "去掉厂商前缀")
+        self.assertEqual(EP.rec_spec({"gpus": [{"name": "Tesla T4"}]}), "T4", "没报 accel 的旧客户端取首卡型号（#674 的口径收到后端）")
+        self.assertEqual(EP.rec_spec({"accel": "", "gpus": []}), EP.SPEC_UNKNOWN)
+        _reg_project("proj-c", "amy", "Amy 另一个项目")
+        now = time.time()
+
+        def push(hid, pid, accel, mem_gb, h, who="amy", closing=True, rate=4.82):
+            jobs = [{"id": f"{hid}_job", "status": "done" if closing else "running", "gpus": [0], "start_ts": now - h * 3600,
+                     **({"end_ts": now, "rc": 0} if closing else {})}]
+            body = _sample_payload(host_id=hid, instance_id="i-" + hid, project=pid, client_t=now, closing=closing, jobs=jobs)
+            body["accel"], body["cu_rate"] = accel, rate
+            body["mem"] = {"used_gb": 3.0, "limit_gb": mem_gb}
+            EP.push(body, who=who, t=now)
+
+        push("colab-l4-x", "proj-a", "L4", 53.0, 1.0)
+        push("colab-l4-y", "proj-c", "L4", 53.0, 2.0)
+        self.assertEqual(_usage_rows("colab-l4-x")[0].get("mem_gb"), 53.0, "用量行要记实例内存上限，事后才分得出高内存")
+        push("colab-a100-hi", "proj-a", "A100", 83.5, 1.0, rate=11.77)
+        push("colab-a100-lo", "proj-a", "A100", 40.0 - 0.1, 1.0, rate=11.77)
+        push("colab-l4-live", "proj-c", "L4", 53.0, 0.5, closing=False)
+        # #677 前的旧用量行没有 mem_gb：L4 已知行全是高内存 → 并入「L4 高内存」；A100 有高有低 → 归不带后缀的「A100」
+        for hid, accel in (("colab-l4-old", "L4"), ("colab-a100-old", "A100")):
+            DB.keep_usage(hid, [{"t": round(now - 60), "s": round(now - 3660), "n": hid + "_job", "p": "proj-a",
+                                 "root": "ephemeral/" + hid, "queue": EP.EPHEMERAL_QUEUE, "g": ["g0"], "gi": [0],
+                                 "st": "done", "wait": 0.0, "ngpu": 1, "accel": accel, "cu_rate": 4.82}],
+                          keep_s=O.USAGE_KEEP_S, t=now)
+
+        amy = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
+        res = EP.usage_summary(amy, days=7, now=now + 1)
+        by = {x["spec"]: x for x in res["specs"]}
+        self.assertEqual(set(by), {"L4 高内存", "A100 高内存", "A100"})
+        l4 = by["L4 高内存"]
+        self.assertEqual(l4["online"], 1, "在线台数按规格数")
+        self.assertAlmostEqual(l4["hours"], 1.0 + 2.0 + 0.5 + 1.0, delta=0.05)
+        projs = {p["id"]: p for p in l4["projects"]}
+        self.assertEqual(set(projs), {"proj-a", "proj-c"}, "同一规格被两个项目用，分开记")
+        self.assertAlmostEqual(projs["proj-a"]["hours"], 2.0, delta=0.05, msg="proj-a：新行 1h + 并入的旧行 1h")
+        self.assertAlmostEqual(projs["proj-c"]["hours"], 2.5, delta=0.05)
+        self.assertAlmostEqual(projs["proj-c"]["cu"], 2.5 * 4.82, delta=0.1)
+        self.assertEqual(l4["projects"][0]["id"], "proj-c", "项目按 CU 从多到少")
+        self.assertAlmostEqual(by["A100"]["hours"], 2.0, delta=0.05, msg="A100：低内存那台 + 缺内存的旧行")
+        self.assertAlmostEqual(by["A100 高内存"]["hours"], 1.0, delta=0.05)
+        self.assertAlmostEqual(res["total_hours"], sum(x["hours"] for x in res["specs"]), delta=0.02)
+
+        # 在线主机条目与项目快照都带 spec（前端 ephemeralSpec 只读这个字段，不再按 GPU 名推）
+        hosts, ended = EP.overview_hosts([{"id": "proj-a"}, {"id": "proj-c"}], {}, {}, now + 1)
+        self.assertEqual({h["id"]: h["spec"] for h in hosts}, {"colab-l4-live": "L4 高内存"})
+        self.assertEqual({e["id"]: e["spec"] for e in ended}["colab-a100-lo"], "A100")
+        self.assertTrue(all(e["released"] and e["error"] is None for e in ended))
+
+    def test_no_accel_client_groups_by_first_gpu_everywhere_677(self):
+        """Codex P2（#682）：旧客户端只报 gpus[].name、不报 accel 时，在线台数、实时任务与终态用量行都按首卡型号归同一规格，不拆出「未知规格」。"""
+        now = time.time()
+        live = _sample_payload(host_id="colab-noacc-live", instance_id="i-live", project="proj-a", client_t=now,
+                               jobs=[{"id": "na_run", "status": "running", "gpus": [0], "start_ts": now - 1800}])
+        done = _sample_payload(host_id="colab-noacc-done", instance_id="i-done", project="proj-a", client_t=now, closing=True,
+                               jobs=[{"id": "na_done", "status": "done", "gpus": [0], "start_ts": now - 3600, "end_ts": now, "rc": 0}])
+        for b in (live, done):
+            self.assertNotIn("accel", b)
+            EP.push(b, who="amy", t=now)
+        self.assertEqual(_usage_rows("colab-noacc-done")[0].get("accel"), "Tesla T4", "终态用量行保留首卡型号")
+        amy = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
+        res = EP.usage_summary(amy, days=7, now=now + 1)
+        self.assertEqual([x["spec"] for x in res["specs"]], ["T4"])
+        t4 = res["specs"][0]
+        self.assertEqual(t4["online"], 1)
+        self.assertAlmostEqual(t4["hours"], 1.5, delta=0.05, msg="在线实例的实时任务与已结束实例的用量都记在 T4 下")
+
+    def test_view_filters_ended_records_by_project_677(self):
+        """#677：快照 ephemeral_ended 按看的人可见项目投影——普通用户只见本人项目，管理员只见本人/无主项目。"""
+        snap = {"generated": time.time(), "hosts": [], "projects": [],
+                "ephemeral_ended": [{"id": "e-a", "project": "proj-a", "spec": "T4"}, {"id": "e-b", "project": "proj-b", "spec": "L4"},
+                                    "坏记录", {"id": "e-x", "project": None}]}
+        amy = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
+        boss = U.Ident(name="boss", role="admin", scopes=("read", "admin"), via="token", key="k2")
+        bob = U.Ident(name="bob", role="user", scopes=("read",), via="token", key="k3")
+        self.assertEqual([e["id"] for e in U.view(amy, snap)["ephemeral_ended"]], ["e-a"])
+        self.assertEqual([e["id"] for e in U.view(boss, snap)["ephemeral_ended"]], ["e-b"])
+        self.assertEqual(U.view(bob, snap)["ephemeral_ended"], [])
 
     def test_colab_view_read_path_never_takes_flock_and_invalidates(self):
         """#518：ephemeral.colab_view() 与 colab_sig() 读路径彻底脱离 flock(LOCK_EX)，并随文件增删改实时失效。"""
@@ -3350,7 +3456,7 @@ class TestEphemeralTtl561(unittest.TestCase):
         EP.push(_mk("colab-past", "inst-past", now - 24.5 * 3600, []), who="alice", t=now)
 
         # 验证 overview_hosts() 与 collect.build() 的 ttl_end 一致性
-        ov_hosts = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now)}
+        ov_hosts = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now)[0]}
         self.assertEqual(ov_hosts["colab-ok"]["ttl_end"], now + 14 * 3600)
         self.assertEqual(ov_hosts["colab-near"]["ttl_end"], now + 1.5 * 3600)
 
@@ -3388,9 +3494,8 @@ class TestEphemeralTtl561(unittest.TestCase):
         ), who="alice", t=now + 10)
         # 让 colab-over 心跳超时（> 180s）
         t_later = now + 240.0
-        ov_later = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_later)}
-        self.assertIsNone(ov_later["colab-near"]["ttl_end"])
-        self.assertIsNone(ov_later["colab-over"]["ttl_end"])
+        self.assertIsNone(EP.as_probe("colab-near", t_later)[0]["ttl_end"])
+        self.assertIsNone(EP.as_probe("colab-over", t_later)[0]["ttl_end"])
 
         snap_later = self._collect_snap(t_later)
         hosts_later = {h["id"]: h for h in snap_later["hosts"]}
@@ -3545,7 +3650,7 @@ class TestEphemeralFailGrace(unittest.TestCase):
             if not b.get("closing") and b["jobs"][0]["status"] == "failed" and not mid_snap:
                 self.assertTrue(wake, "进入失败保修期必须触发采集唤醒")
                 mid_snap.append(self._collect_snap(cur_t))
-                mid_ov.append(EP.overview_hosts([{"id": "proj-a"}], {}, {}, cur_t))
+                mid_ov.append(EP.overview_hosts([{"id": "proj-a"}], {}, {}, cur_t)[0])
             tag = "close" if b.get("closing") else f"open:{b['jobs'][0]['status']}"
             events.append((tag, time.monotonic()))
             return 200, resp
@@ -3596,11 +3701,11 @@ class TestEphemeralFailGrace(unittest.TestCase):
         self.assertTrue(close_body["released"])
         self.assertNotIn("grace_until", close_body)
         self.assertIn("失败保修期满自动释放", close_body["release_reason"])
-        ov_end = EP.overview_hosts([{"id": "proj-a"}], {}, {}, base_t[0])
+        ov_live, ov_end = EP.overview_hosts([{"id": "proj-a"}], {}, {}, base_t[0])
+        self.assertFalse(any(h["id"] == "colab-fg-tmo" for h in ov_live), "已结束的实例不再是主机（#677）")
         h_end = next(h for h in ov_end if h["id"] == "colab-fg-tmo")
-        self.assertFalse(h_end["worker_up"])
         self.assertTrue(h_end["released"])
-        self.assertIsNone(h_end["grace_until"])
+        self.assertIsNone(EP.as_probe("colab-fg-tmo", base_t[0])[0]["grace_until"])
 
     def test_fail_grace_remote_stop_aborts_immediately_and_unassigns(self):
         """保修期内收到看板远程 stop：立即提前退出保修循环、上报 closing=True 并 unassign。"""
@@ -3695,7 +3800,7 @@ class TestEphemeralFailGrace(unittest.TestCase):
             "client_t": now, "grace_until": now + 900,
             "jobs": [{"id": "j1", "status": "running"}],
         }, who="alice", t=now)
-        ov1 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now)}
+        ov1 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now)[0]}
         self.assertIsNone(ov1["colab-fg-v"]["grace_until"])
 
         # 3) 转 failed 且 closing=False 生效并按 client_t 偏移校准（客户端慢 60s）
@@ -3704,13 +3809,13 @@ class TestEphemeralFailGrace(unittest.TestCase):
             "client_t": now + 10 - 60, "grace_until": now + 10 - 60 + 900,
             "jobs": [{"id": "j1", "status": "failed", "rc": 1}],
         }, who="alice", t=now + 10)
-        ov2 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now + 10)}
+        ov2 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now + 10)[0]}
         self.assertEqual(ov2["colab-fg-v"]["grace_until"], now + 910.0)
 
         # 4) 超时转 down 自动清空 grace_until
-        ov3 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, now + 300)}
-        self.assertFalse(ov3["colab-fg-v"]["worker_up"])
-        self.assertIsNone(ov3["colab-fg-v"]["grace_until"])
+        pr3 = EP.as_probe("colab-fg-v", now + 300)[0]
+        self.assertFalse(pr3["online"])
+        self.assertIsNone(pr3["grace_until"])
 
     def test_fail_grace_heartbeat_bounded_by_deadline_and_lock_timeout(self):
         """Codex P2-1 回归：保修期在线心跳严格受保修剩余预算与锁超时约束，慢响应或在途锁阻塞绝不拖延自动 unassign。"""
@@ -4045,7 +4150,7 @@ class EphemeralPhaseTest(unittest.TestCase):
             "jobs": [{"id": "j0", "status": "running", "start_ts": t0}],
         }, who="alice", t=t0)
         self.assertTrue(resp["ok"] and wake)
-        ov0 = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)
+        ov0 = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)[0]
         h0 = next(x for x in ov0 if x["id"] == "colab-ph-def")
         self.assertEqual(h0["phase"], "running")
 
@@ -4078,9 +4183,10 @@ class EphemeralPhaseTest(unittest.TestCase):
             "closing": True, "released": True,
             "jobs": [{"id": "j1", "status": "done", "start_ts": t0, "end_ts": t0 + 10.0}],
         }, who="alice", t=t0 + 10.0)
-        ov1 = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 10.0)
-        h1 = next(x for x in ov1 if x["id"] == "colab-ph-1")
-        self.assertIsNone(h1["phase"])
+        ov1, ended1 = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 10.0)
+        self.assertFalse(any(x["id"] == "colab-ph-1" for x in ov1), "已结束的实例不再是主机（#677）")
+        self.assertTrue(next(x for x in ended1 if x["id"] == "colab-ph-1")["released"])
+        self.assertIsNone(EP.as_probe("colab-ph-1", t0 + 10.0)[0]["phase"])
 
         # 5) 未传 phase 但带有效 grace_until 自动归一化为 grace；无有效 grace_until 时直传裸 grace 安全归回 running
         EP.push({
@@ -4088,7 +4194,7 @@ class EphemeralPhaseTest(unittest.TestCase):
             "grace_until": t0 + 900.0,
             "jobs": [{"id": "j_fail", "status": "failed", "rc": 1, "start_ts": t0 - 60, "end_ts": t0}],
         }, who="alice", t=t0)
-        ov_gr = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)
+        ov_gr = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)[0]
         h_gr = next(x for x in ov_gr if x["id"] == "colab-ph-gr")
         self.assertEqual(h_gr["phase"], "grace")
 
@@ -4097,7 +4203,7 @@ class EphemeralPhaseTest(unittest.TestCase):
             "phase": "grace",
             "jobs": [{"id": "j_run_bare", "status": "running", "start_ts": t0}],
         }, who="alice", t=t0)
-        ov_bare = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)
+        ov_bare = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0)[0]
         h_bare = next(x for x in ov_bare if x["id"] == "colab-ph-bare-gr")
         self.assertEqual(h_bare["phase"], "running")
 
@@ -4465,7 +4571,7 @@ class EphemeralPhaseTest(unittest.TestCase):
             EP.push({"project": "proj-a", "host_id": "colab-ov", "instance_id": "inst-ov", "phase": phase, "started_at": t0,
                      "jobs": [{"id": "j_ov", "status": "running", "start_ts": t0, "est_min": 120.0, "log_mtime": t}]},
                     who="alice", t=t)
-            h = next(x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t) if x["id"] == "colab-ov")
+            h = next(x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t)[0] if x["id"] == "colab-ov")
             nst = json.loads(json.dumps(h["status"]))
             U._lite_plan_todo(nst)
             return h["status"]["plan"]["lanes"][0], nst["plan"]["lanes"][0]
@@ -4488,7 +4594,7 @@ class EphemeralPhaseTest(unittest.TestCase):
                      "gpus": [{"index": 0, "name": "T4", "mem_total": 15360, "mem_used": 1024, "util": 50}],
                      "jobs": [{"id": "j_tl", "status": "running", "start_ts": t0, "est_min": 120.0, "gpus": [0], "log_mtime": t}]},
                     who="alice", t=t)
-            hs = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t)
+            hs = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t)[0]
             occ = O.occupancy(hs, [{"id": "proj-a"}], t - 86400)
             return next(r for r in occ.get("colab-tl") or [] if r["n"] == "j_tl")
 
@@ -4616,7 +4722,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             "jobs": [{"id": "j2", "status": "running", "gpus": [0], "start_ts": t_ho + 1}],
         }, who="alice", t=t_ho + 1)
         self.assertTrue(wake3)
-        ov_mid = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_ho + 1)}
+        ov_mid = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_ho + 1)[0]}
         h_mid = ov_mid["colab-m1"]
         self.assertTrue(h_mid["worker_up"])
         self.assertIsNone(h_mid["handover_until"])
@@ -4694,7 +4800,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             iid1 = sess_data["instance_id"]
 
             # 校验服务端仍在线待交棒、进度 1/2
-            ov1 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)}
+            ov1 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)[0]}
             self.assertTrue(ov1["colab-kv"]["worker_up"])
             self.assertIsNotNone(ov1["colab-kv"]["handover_until"])
             self.assertEqual(ov1["colab-kv"]["task_progress"]["done"], 1)
@@ -4709,7 +4815,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             ])
             self.assertEqual(rc2, 0)
             self.assertEqual(unassigned, [])
-            ov2 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)}
+            ov2 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)[0]}
             self.assertEqual(ov2["colab-kv"]["instance_id"], iid1)
             self.assertEqual(ov2["colab-kv"]["task_progress"], {"done": 2, "failed": 0, "running": 0, "queued": 0, "total": 2, "current": None})
 
@@ -4722,11 +4828,12 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             self.assertEqual(rc3, 0)
             self.assertEqual(len(unassigned), 1)
             self.assertFalse(Path(sess_path).exists(), "释放后应清理本地会话文件")
-            ov3 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)}
-            self.assertFalse(ov3["colab-kv"]["worker_up"])
-            self.assertTrue(ov3["colab-kv"]["released"])
-            self.assertEqual(len(ov3["colab-kv"]["done"]), 2)
-            self.assertEqual(ov3["colab-kv"]["task_progress"]["done"], 2)
+            ov3, ended3 = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)
+            self.assertFalse(any(h["id"] == "colab-kv" for h in ov3))
+            e3 = next(e for e in ended3 if e["id"] == "colab-kv")
+            self.assertTrue(e3["released"])
+            self.assertEqual(len(e3["done"]), 2)
+            self.assertEqual(EP.as_probe("colab-kv", t_cur[0] + 10)[0]["task_progress"]["done"], 2)
 
     def test_cli_batch_sequential_success_continue_and_remote_stop(self):
         """单进程 batch：顺序执行全量 queued→running→done 不断连、--continue-on-fail 与远程 stop 优先释放。"""
@@ -4760,9 +4867,9 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         # 首跳即包含 b1(running) 与 b2/b3(queued)
         first_jobs = {j["id"]: j["status"] for j in sent[0]["jobs"]}
         self.assertEqual(first_jobs, {"b1": "running", "b2": "queued", "b3": "queued"})
-        ov_ok = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}
-        self.assertTrue(ov_ok["colab-batch-ok"]["released"])
-        self.assertEqual(ov_ok["colab-batch-ok"]["task_progress"], {"done": 3, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None})
+        pr_ok = EP.as_probe("colab-batch-ok", t_cur[0] + 1)[0]
+        self.assertTrue(pr_ok["released"])
+        self.assertEqual(pr_ok["task_progress"], {"done": 3, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None})
 
         # 2) --continue-on-fail + --tasks-file JSON：中间失败仍跑完后续任务，返回首个非零退出码
         unassigned.clear()
@@ -4782,8 +4889,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             ])
         self.assertEqual(rc2, 3)
         self.assertEqual(len(unassigned), 1)
-        ov_cf = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}
-        self.assertEqual(ov_cf["colab-batch-cf"]["task_progress"], {"done": 1, "failed": 1, "running": 0, "queued": 0, "total": 2, "current": None})
+        self.assertEqual(EP.as_probe("colab-batch-cf", t_cur[0] + 1)[0]["task_progress"], {"done": 1, "failed": 1, "running": 0, "queued": 0, "total": 2, "current": None})
 
         # 3) 远程 stop 优先于 --keep-vm：立即中止当前任务并释放，绝不跑下一条任务
         unassigned.clear()
@@ -4838,9 +4944,12 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertEqual(len(unassigned), 1, "fail-grace 期满应自动释放实例")
         self.assertTrue(any(b.get("grace_until") is not None and not b.get("closing") for b in sent), "应上报在线失败保修 grace_until")
         self.assertTrue(sent[-1]["closing"] and sent[-1]["released"])
-        # 已释放实例中残留未跑的 queued 任务不得出现在总览 status.waiting 幽灵等待列表里
-        ov_fg = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}
-        self.assertEqual(ov_fg["colab-batch-fg"]["status"]["waiting"], [])
+        # 已释放实例中残留未跑的 queued 任务不得变成幽灵等待：它已不是主机（#677），只在已结束记录里，且记录不带等待列表
+        hosts_fg, ended_fg = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)
+        self.assertNotIn("colab-batch-fg", {h["id"] for h in hosts_fg})
+        e_fg = {e["id"]: e for e in ended_fg}["colab-batch-fg"]
+        self.assertTrue(e_fg["released"])
+        self.assertNotIn("status", e_fg)
 
     def test_notebook_session_context_manager(self):
         """Notebook session() 上下文管理器：多 job 顺序切换全程在线不关闭，退出 sess 才统一释放。"""
@@ -5052,7 +5161,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                 "--", sys.executable, "-c", "print('j3 ok')",
             ])
             self.assertEqual(rc3, 0)
-            ov = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}
+            ov = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)[0]}
             self.assertTrue(ov["colab-takeover"]["worker_up"])
             self.assertNotEqual(ov["colab-takeover"]["instance_id"], iid1)
             self.assertIn("j3", [r["name"] for r in ov["colab-takeover"]["done"]])
@@ -5541,10 +5650,10 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                 mock.patch.object(LE, "unassign_runtime", return_value=True):
             self.assertEqual(LE.main(base + ["--batch-total", "5", "--task", "a1::" + ok]), 0)
             self.assertEqual(LE.main(base + ["--task", "a2::" + ok]), 0)
-            tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-total"]["task_progress"]
+            tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)[0]}["colab-total"]["task_progress"]
             self.assertEqual((tp["done"], tp["total"]), (2, 5))
             self.assertEqual(LE.main(base + ["--task=a{}::{}".format(i, ok) for i in range(3, 7)]), 0)
-            tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-total"]["task_progress"]
+            tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)[0]}["colab-total"]["task_progress"]
             self.assertEqual((tp["done"], tp["total"]), (6, 6))
 
     def test_switch_resume_batch_over_instance_limit_rejected(self):
@@ -5583,7 +5692,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                           "--", sys.executable, "-c", "print('ok')"])
         self.assertEqual(rc, 0)
         self.assertEqual(failed_once, [1])
-        h = {x["id"]: x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-ack"]
+        h = {x["id"]: x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)[0]}["colab-ack"]
         self.assertTrue(h["worker_up"])
         self.assertIsNotNone(h["handover_until"])
         self.assertEqual([r["name"] for r in h["done"]], ["k1"])
@@ -5736,7 +5845,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                     with sess.job("会话任务" * 20 + "{:03d}".format(i), artifact_dir=long_dir):
                         pass
         self.assertTrue(any(len(json.dumps(b, ensure_ascii=False).encode("utf-8")) > 100 * 1024 for b in sent))
-        h = {x["id"]: x for x in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-sess-trim"]
+        h = EP.as_probe("colab-sess-trim", t_cur[0] + 1)[0]
         self.assertEqual(h["task_progress"]["done"], n)
 
     # ---- 同名重跑：客户端与服务端统一按任务 id 计 ----
@@ -5801,7 +5910,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             self.assertEqual(LE.main(base + ["--job", "exp1", "--", sys.executable, "-c", "pass"]), 0)
             self.assertEqual(LE.main(base + ["--job", "exp2", "--", sys.executable, "-c", "pass"]), 0)
         self.assertNotIn("lm_tok", Path(sess_path).read_text(encoding="utf-8"))
-        tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)}["colab-ids"]["task_progress"]
+        tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)[0]}["colab-ids"]["task_progress"]
         self.assertEqual((tp["done"], tp["total"]), (2, 2))
 
     def test_session_failed_then_same_id_retry_ok_finishes_ok(self):

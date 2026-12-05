@@ -773,8 +773,12 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
     o.p("主机：")
     g_hosts = {e.get("id"): e for e in (glob or {}).get("hosts") or [] if e.get("id")}
     wst = {hid: e.get("status") for hid, e in g_hosts.items() if e.get("worker_up")}   # worker 不在时状态是旧的，不报保活
+    eph_ended = []
     for h in snap.get("hosts") or []:
         name = h.get("label") or h["id"]
+        if h.get("ephemeral") and not h.get("ok"):  # 已结束的临时实例关掉就开不回来，不算主机，下面单列（#677）
+            eph_ended.append(h)
+            continue
         if h.get("returned"):
             o.p(f"  {name}：已归还（{fmt_time(h['returned'])}）")
             continue
@@ -782,23 +786,18 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
             o.p(f"  {name}：交给池、还没放到哪台的清单在这里等" + ("" if h.get("ok") else f"；这一轮没读到池里的清单（{h.get('error') or '代读的主机连不上'}）"))
             continue
         if h.get("ephemeral"):                     # 推模式临时主机（#213、#366、#570、#576、#578）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
-            if h.get("ok"):
-                gu = h.get("grace_until")
-                hu = h.get("handover_until")
-                now_t = snap.get("generated") or time.time()
-                ph = EP.effective_phase(h.get("phase"), online=True, grace_until=gu)
-                if gu is not None and float(gu) > now_t:
-                    st = f"在线（失败保修中，剩 {fmt_dur(float(gu) - now_t)}）"
-                elif hu is not None and float(hu) > now_t:
-                    st = f"在线（待交棒，剩 {fmt_dur(float(hu) - now_t)}）"
-                elif not EP.is_running_phase(ph):
-                    st = f"在线（{EP.phase_label(ph)}）"
-                else:
-                    st = "在线"
-            elif h.get("released"):
-                st = f"已释放（{h['release_reason']}）" if h.get("release_reason") else "已释放"
+            gu = h.get("grace_until")
+            hu = h.get("handover_until")
+            now_t = snap.get("generated") or time.time()
+            ph = EP.effective_phase(h.get("phase"), online=True, grace_until=gu)
+            if gu is not None and float(gu) > now_t:
+                st = f"在线（失败保修中，剩 {fmt_dur(float(gu) - now_t)}）"
+            elif hu is not None and float(hu) > now_t:
+                st = f"在线（待交棒，剩 {fmt_dur(float(hu) - now_t)}）"
+            elif not EP.is_running_phase(ph):
+                st = f"在线（{EP.phase_label(ph)}）"
             else:
-                st = f"已离线：{h.get('error') or '离线'}"
+                st = "在线"
             tp = h.get("task_progress")
             if isinstance(tp, dict) and (tp.get("total") or 0) >= 2:
                 tp_s = f"多任务 {tp.get('done', 0)}/{tp['total']} 完成"
@@ -825,6 +824,13 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
         for ln in ka_lines(hst) + unacct_lines(hst) + [cpu_line(hst)] if hst else []:   # 这台的 GPU 保活（#61）、外部占卡（#114）与 CPU 配额、已记的核（#112）
             if ln:
                 o.p(f"    {ln}")
+    if eph_ended:
+        o.p("已结束的临时实例（关掉的开不回来，再要卡重新抢；历史按规格记）：")
+        for h in eph_ended:
+            st = (f"已释放（{h['release_reason']}）" if h.get("release_reason") else "已释放") if h.get("released") \
+                else f"意外离线：{h.get('error') or '离线'}"
+            when = f"，{fmt_time(h['down_at'])} 结束" if h.get("down_at") else ""
+            o.p(f"  {h.get('spec') or EP.spec_of(h.get('accel'))}（{h['id']}）：{st}{when}")
     lanes = {ln["id"]: ln for ln in snap.get("lanes") or []}
     o.p("车道：")
     active_lanes = [ln for ln in lanes.values() if not ln.get("done_lane")]

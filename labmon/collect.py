@@ -746,6 +746,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                   "ttl_end": (p.get("ttl_end") if p.get("ttl_end") is not None else EP.ttl_end(p.get("started_at"))) if (p and online) else None,
                   "down_at": p.get("down_at") if (p and not online) else None,
                   "accel": p.get("accel") if p else None,
+                  "spec": p.get("spec") if p else None,      # 规格（#677，ephemeral.spec_of）：页面经 common.js ephemeralSpec 分组
                   "cu_rate": p.get("cu_rate") if p else None}
             raw_by_host[h["id"]] = p
             rec = {"t": t, "host": h["id"], "ok": online}
