@@ -1180,7 +1180,7 @@ def overview_ephemeral() -> dict:
         "phase": "running",
         "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "spec": "T4", "cu_rate": 1.96,
         "handover_until": None, "task_total": 3,
-        "task_progress": {"done": 1, "failed": 0, "running": 1, "queued": 1, "total": 3, "current": "colab_s1"},
+        "task_progress": {"done": 1, "failed": 0, "running": 1, "queued": 1, "total": 3, "current": "colab_s1", "running_ids": ["colab_s1"], "par": 1},
         "error": None, "status_error": None, "status": st1, "log": [],
         "done": [{"min": 40.0, "kind": "ephemeral", "root": root1, "queue": "ephemeral", "project": "proj-a", "name": "colab_s0",
                   "rc": "0", "gpus": ["ephemeral-colab-t4-01-gpu-0"], "link": "proj-a", "t0": int(NOW - 4800), "t1": int(NOW - 2400),
@@ -1264,7 +1264,7 @@ def overview_ephemeral() -> dict:
 
 def project_ephemeral() -> dict:
     """#213 项目页临时主机与 Drive 共享存储：在线正常、在线云盘 < 1 GiB 标红、心跳超时离线 + 三类告警与 artifact_dir。
-    #674：Colab T4 #1 同时跑 3 条（colab_s1–s3）、还有 1 条排队（colab_s4，接在最早结束的那条后面）；两台已关闭的 L4（一台离线、一台已释放）在时间线上归成「Colab L4 · 已关闭」一行。"""
+    #674、#684：Colab T4 #1 用 batch --par 3 同时跑 3 条（colab_s1–s3）、还有 1 条排队（colab_s4，接在最早结束的那条后面）；两台已关闭的 L4（一台离线、一台已释放）在时间线上归成「Colab L4 · 已关闭」一行。"""
     d = project()
     art1 = "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1"
     art0 = "/content/drive/MyDrive/labmon/proj-a/runs/colab_s0"
@@ -1273,8 +1273,9 @@ def project_ephemeral() -> dict:
         {"id": "colab-t4-01", "label": "Colab T4 #1", "ephemeral": True, "instance_id": "inst-t4-01",
          "phase": "running",
          "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "cu_rate": 1.96,
-         "handover_until": None, "task_total": 5,
-         "task_progress": {"done": 1, "failed": 0, "running": 3, "queued": 1, "total": 5, "current": "colab_s1"},
+         "handover_until": None, "task_total": 5, "par": 3,
+         "task_progress": {"done": 1, "failed": 0, "running": 3, "queued": 1, "total": 5, "current": "colab_s1",
+                           "running_ids": ["colab_s1", "colab_s2", "colab_s3"], "par": 3},
          "ok": True, "error": None, "borrow": None, "stale": False, "last_ok": NOW - 12,
          "gpus": [{"index": 0, "name": "Tesla T4", "util": 88.0, "mem_used": 8192.0, "mem_total": 15360.0, "temp": None, "power": None, "power_limit": None}],
          "busy": [{"i": 0, "now": 88.0, "m10": 86.0, "h1": 84.0, "cov": 1800, "d1": 84.0, "d1cov": 1800}],
@@ -1310,7 +1311,7 @@ def project_ephemeral() -> dict:
         {"id": "ephemeral:colab-t4-01", "label": "临时 · Colab T4 #1", "host": "colab-t4-01", "type": "ephemeral",
          "ephemeral": True, "alive": True, "pid": None, "missing": False, "stale": False, "started": True,
          "paused": None, "managed": False, "waiting": None, "held": None, "held_t": None, "dep": None, "head": None,
-         "stuck": None, "cpu_wait": None, "par": 1, "running_n": 3, "bad": {}, "holding": False, "has_hold": False,
+         "stuck": None, "cpu_wait": None, "par": 3, "running_n": 3, "bad": {}, "holding": False, "has_hold": False,
          "state_dir": None, "logs_dir": None, "returned": None, "read_via": None, "pool": False, "frozen_at": None,
          "fs_skew": None, "root": "ephemeral/colab-t4-01", "queue": "ephemeral", "overrun": False,
          "total": 5, "done": 1, "failed": 0, "unfinished": 4, "no_gpu": 0, "eta_ts": NOW + 4200},

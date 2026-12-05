@@ -803,8 +803,11 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
                 tp_s = f"多任务 {tp.get('done', 0)}/{tp['total']} 完成"
                 if tp.get("failed"):
                     tp_s += f"（失败 {tp['failed']}）"
-                if tp.get("current"):
-                    tp_s += f"，当前 {tp['current']}"
+                run_ids = tp.get("running_ids") or ([tp["current"]] if tp.get("current") else [])
+                if (tp.get("par") or 1) > 1:                       # batch --par（#684）：这一台同时跑几路、各是哪条
+                    tp_s += f"，并行 {len(run_ids)}/{tp['par']}" + (f"：{'、'.join(run_ids)}" if run_ids else "")
+                elif run_ids:
+                    tp_s += f"，当前 {run_ids[0]}"
                 st = f"{st}；{tp_s}"
             cards = "，".join(_card(g) for g in h.get("gpus") or [])
             mounts = "，".join(

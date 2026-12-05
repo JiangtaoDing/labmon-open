@@ -805,14 +805,19 @@ module.exports = function register(ctx) {
     const top = run(C, 'topline().replace(alertBox(D.alerts, SS.get("agal", false)), "")');     // 告警框里照样写离线的那台，不算
     has(top, "Colab T4 #1");
     for (const x of ["Colab L4 离线", "Colab L4 已释放", "1/5 完", ">约 1.96 CU/hr<"]) ok(!top.includes(x), "项目页顶栏不应再有：" + x);
-    // 时间线：同一实例同时跑 3 条分 3 道、车道名写「同时 3 个」；排队的那条画在后面
+    // 时间线：同一实例同时跑 3 条分 3 道、车道名写「并行 3/3」（旧客户端没报 par 时写「同时 3 个」）；排队的那条画在后面
     run(C, 'TL.cfg.set("tl", "all"); tlFollow();');
     const tl = el(C, "tlbox").innerHTML; clean(tl, "#674 timeline");
     const lane = 'D.lanes.find(l => l.id === "ephemeral:colab-t4-01")';
     ok(run(C, `parPack(${lane}, rowJobs(${lane}, "colab-t4-01")).n`) === 3, "同时跑 3 条应分 3 道");
     const ks = run(C, `(() => { const pk = parPack(${lane}, rowJobs(${lane}, "colab-t4-01")); return ["colab_s1", "colab_s2", "colab_s3"].map(id => pk.k.get(parKey({lane: "ephemeral:colab-t4-01", id}))); })()`);
     ok(new Set(ks).size === 3, "同时跑的 3 条应各在一道：" + JSON.stringify(ks));
-    has(tl, "同时 3 个");
+    has(tl, "并行 3/3", "batch --par 3 的车道名写并行几路，与 worker 并行清单同一口径（#684）");
+    const noPar = JSON.parse(JSON.stringify(PJEPH));
+    noPar.lanes.find(l => l.id === "ephemeral:colab-t4-01").par = 1;
+    const NP = pjCtx(noPar, EVN); app(NP);
+    run(NP, 'TL.cfg.set("tl", "all"); tlFollow();');
+    has(el(NP, "tlbox").innerHTML, "同时 3 个", "没报 par 的旧客户端照旧写同时几个");
     for (const id of ["colab_s1", "colab_s2", "colab_s3", "colab_s4", "colab_s0"]) has(tl, `data-id="${id}"`, "时间线应画出 " + id);
     // 已关闭的两台 L4（离线、已释放）归成一行，不各占一个主机行；任务条悬停写原来的实例
     has(tl, "Colab L4 · 已关闭");
@@ -839,5 +844,32 @@ module.exports = function register(ctx) {
     bad.hosts.find(h => h.id === "colab-l4-down").label = "离" + BAD;
     const B = pjCtx(bad, EVN); clean(app(B), "#674 evil project");
     run(B, 'TL.cfg.set("tl", "all"); tlFollow();'); clean(el(B, "tlbox").innerHTML, "#674 evil timeline");
+  });
+
+  t("overview", "#684 batch --par：一台临时实例下 N 路同时跑，进度写并行几路与各是哪条（工作台主机页 + 项目页资源卡）", () => {
+    // 项目页快照里的 Colab T4 #1 是 --par 3 同时跑 3 条
+    const P = pjCtx(PJEPH, EVN);
+    app(P);
+    const tp = run(P, 'ephemeralTasksInfo(D.hosts.find(h => h.id === "colab-t4-01"))');
+    ok(tp && tp.par === 3 && tp.text.includes("并行 3/3：colab_s1、colab_s2、colab_s3"), "并行时列出全部在跑的任务：" + (tp && tp.text));
+    ok(tp.tip.includes("同实例 3 路并行"), "悬停写几路并行");
+    const rc = run(P, 'SS.set("resOpen", true); resourcesCard()');
+    clean(rc, "#684 project res");
+    // 工作台主机页：顶部信息条写并行几路
+    const snap = JSON.parse(JSON.stringify(OVEPH));
+    const h = snap.hosts.find(x => x.id === "colab-t4-01");
+    h.par = 2;
+    h.task_progress = {done: 1, failed: 0, running: 2, queued: 1, total: 4, current: "colab_s1", running_ids: ["colab_s1", "colab_s9"], par: 2};
+    const C = ovCtx(snap, RR);
+    const hp = page(C, "#/host/colab-t4-01");
+    clean(hp, "#684 host");
+    has(hp, "多任务 1/4 完成 · 并行 2/2：colab_s1、colab_s9");
+    ok(!hp.includes("当前 colab_s1"), "并行时不只写最早那一路");
+    // 顺序（par 1）照旧写「当前」
+    const seq = run(C, '({...D.hosts.find(x => x.id === "colab-t4-01"), task_progress: {done: 1, total: 3, running: 1, current: "s1", running_ids: ["s1"], par: 1}})');
+    ok(run(C, `ephemeralTasksInfo(${JSON.stringify(seq)}).text`).includes("当前 s1"), "顺序时照旧写当前任务");
+    // 恶意任务名转义
+    h.task_progress.running_ids = ["x" + BAD, "colab_s1"];
+    clean(page(ovCtx(snap, RR), "#/host/colab-t4-01"), "#684 evil host");
   });
 };

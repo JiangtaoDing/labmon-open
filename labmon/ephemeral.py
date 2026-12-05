@@ -58,6 +58,7 @@ MAX_ACTIVE_PER_PROJECT = 5
 STORAGE_MAX = 4
 GPUS_MAX = 16
 JOBS_MAX = 128
+PAR_MAX = 16                     # batch --par 同一实例最多同时跑几路（与客户端 labmon_ephemeral.PAR_MAX 一致，#684）
 LABEL_MAX = 60
 ACCEL_MAX = 32
 LAST_LINE_MAX = 200
@@ -156,6 +157,15 @@ def effective_phase(raw_phase: str | None, *, online: bool, grace_until: float |
 def is_running_phase(phase: str | None) -> bool:
     """判断阶段是否处于正式运行态（唯一实现，#576）：省略或 running 视为运行态，非 running 阶段暂停 noprogress 与 ETA 推演。"""
     return phase is None or phase == "running"
+
+
+def job_phase(j: dict, inst_phase: str | None) -> str | None:
+    """一路在跑任务的有效阶段（唯一实现，#684）：实例离线为 None、失败保修（grace）随实例；
+    任务行自报的合法阶段优先（grace 只由实例的 grace_until 派生，任务行报的不算），旧客户端不报的随实例。"""
+    if inst_phase is None or inst_phase == "grace":
+        return inst_phase
+    ph = j.get("phase")
+    return ph if ph in PHASE_SET and ph != "grace" else inst_phase
 
 
 def phase_label(phase: str | None) -> str:
@@ -410,6 +420,10 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
                 progress = [prog_raw[0], prog_raw[1]]
             else:
                 raise EphemeralError(400, f"任务 {jid} 的 progress 须为 [已完成步数, 总步数]")
+        try:
+            j_phase = normalize_phase(j.get("phase")) if st == "running" else None   # 每路自报的阶段（#684），只对在跑的行有意义
+        except EphemeralError as e:
+            raise EphemeralError(400, f"任务 {jid} 的 {e.msg}") from e
         last_line = _clean_text(j.get("last_line"), "last_line", LAST_LINE_MAX, truncate=True)
         log_mtime = _cal_ts(j.get("log_mtime"), offset, t)
         if same_run and st in ("done", "failed"):
@@ -434,7 +448,7 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
         prev_rp = prev.get("ram_peak") if same_run else None
         if prev_rp is not None:
             ram_peak = max(float(prev_rp), ram_peak) if ram_peak is not None else float(prev_rp)
-        out.append({
+        row = {
             "id": jid, "status": st, "gpus": gpus,
             "start_ts": round(start_ts, 3) if start_ts is not None else None,
             "end_ts": round(end_ts, 3) if end_ts is not None else None,
@@ -445,7 +459,10 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
             "util_mean": round(util_mean, 1) if util_mean is not None else None,
             "vram_peak": round(vram_peak, 1) if vram_peak is not None else None,
             "ram_peak": round(ram_peak, 2) if ram_peak is not None else None,
-        })
+        }
+        if j_phase is not None:
+            row["phase"] = j_phase
+        out.append(row)
     return out
 
 
@@ -611,8 +628,9 @@ def _unlink_ephemeral_state(hid: str) -> None:
             pass
 
 
-def task_progress(jobs: list[dict] | None, *, task_total: int | None = None) -> dict | None:
-    """汇总同一临时主机顺序多任务进度（唯一实现，#578）：普通单任务返回 None，多任务返回 {done, failed, running, queued, total, current}。"""
+def task_progress(jobs: list[dict] | None, *, task_total: int | None = None, par: int | None = None) -> dict | None:
+    """汇总同一临时主机多任务进度（唯一实现，#578、#684）：普通单任务返回 None，
+    多任务返回 {done, failed, running, queued, total, current, running_ids, par}：current 是最早那一路，running_ids 是在跑的全部，par 是并行路数（顺序为 1）。"""
     rows = [j for j in (jobs or []) if isinstance(j, dict) and j.get("id")]
     tt = task_total if (isinstance(task_total, int) and not isinstance(task_total, bool) and task_total > 0) else None
     total = max(tt, len(rows)) if tt is not None else len(rows)
@@ -629,6 +647,8 @@ def task_progress(jobs: list[dict] | None, *, task_total: int | None = None) -> 
         "queued": queued_n,
         "total": total,
         "current": running_ids[0] if running_ids else None,
+        "running_ids": running_ids,
+        "par": par if isinstance(par, int) and not isinstance(par, bool) and par > 1 else 1,
     }
 
 
@@ -857,6 +877,10 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     if raw_task_total is not None:
         if isinstance(raw_task_total, bool) or not isinstance(raw_task_total, int) or raw_task_total < 1 or raw_task_total > JOBS_MAX:
             raise EphemeralError(400, f"task_total 须为 1–{JOBS_MAX} 的正整数")
+    raw_par = body.get("par")                      # batch --par 并行路数（#684），顺序报 1，不带（旧客户端）即顺序
+    if raw_par is not None:
+        if isinstance(raw_par, bool) or not isinstance(raw_par, int) or raw_par < 1 or raw_par > PAR_MAX:
+            raise EphemeralError(400, f"par 须为 1–{PAR_MAX} 的正整数")
     raw_accel = _clean_text(body.get("accel"), "accel", ACCEL_MAX, truncate=True)
     raw_cu_rate = _num(body.get("cu_rate"), "cu_rate", lo=0.0, hi=10_000.0)
 
@@ -912,6 +936,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
 
         # 预计算本轮多任务总数、保修截止、交棒截止与阶段，供节流放行与 wake 统一判定（#570、#576、#578）
         eff_task_total = raw_task_total if raw_task_total is not None else (old.get("task_total") if same_inst else None)
+        eff_par = raw_par            # 新客户端每跳都报（顺序报 1），不沿用上一批；旧客户端不报即顺序
         has_running = any(j["status"] == "running" for j in jobs)
         grace_until: float | None = None
         if not closing and raw_grace_until is not None and any(j["status"] == "failed" for j in jobs) and not has_running:
@@ -933,8 +958,9 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             j["status"] in ("done", "failed") and (prev_jobs.get(j["id"]) or {}).get("status") != j["status"]
             for j in jobs
         )
-        running_changed = {j["id"] for j in jobs if j["status"] == "running"} != {
-            jid for jid, pj in prev_jobs.items() if pj.get("status") == "running"
+        # 在跑的哪几路、各路阶段（#684：并行时某一路从准备切到训练也要放行）
+        running_changed = {(j["id"], j.get("phase")) for j in jobs if j["status"] == "running"} != {
+            (jid, pj.get("phase")) for jid, pj in prev_jobs.items() if pj.get("status") == "running"
         }
         prev_grace_on = (old.get("grace_until") is not None) if same_inst else False
         prev_ho_on = (old.get("handover_until") is not None) if same_inst else False
@@ -1050,6 +1076,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             "grace_until": grace_until,
             "handover_until": handover_until,
             "task_total": eff_task_total,
+            "par": eff_par,
             "want_stop": want_stop,
             "stop_by": stop_by,
             "stop_at": stop_at,
@@ -1210,9 +1237,13 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
         running_rows = []
         waiting_rows = []
         plan_jobs = []
+        par = rec.get("par") or 1
+        prep = False
         for j in rec.get("jobs") or []:
             if j["status"] == "running":
-                eta_ts = _job_eta(j, prog, pid, t, phase=eff_phase)
+                jph = job_phase(j, eff_phase)           # 每路各自的阶段（#684）
+                prep = prep or not is_running_phase(jph)
+                eta_ts = _job_eta(j, prog, pid, t, phase=jph)
                 pj = prog.get((pid, j["id"]))
                 g_uuids = [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []]
                 vram_sum = sum(g["mem_used"] for g in gpus if g["index"] in (j.get("gpus") or []))
@@ -1229,7 +1260,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                     "link": pid if pid in proj_ids else None,
                     "t0": j.get("start_ts") or rec["last_seen"],
                     "artifact_dir": j.get("artifact_dir"),
-                    "phase": eff_phase,
+                    "phase": jph,
                     "use": {
                         "t": rec["last_seen"], "nproc": 1,
                         "ram": ram_now, "ram_peak": round(ram_pk, 2) if ram_pk is not None else None,
@@ -1245,7 +1276,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             elif j["status"] == "queued":
                 waiting_rows.append({
                     "kind": "ephemeral", "root": root, "queue": EPHEMERAL_QUEUE, "project": pid,
-                    "name": j["id"], "why": "等待前序任务完成（同实例顺序复用）",
+                    "name": j["id"], "why": f"等空出并行槽位（同实例 {par} 路并行）" if par > 1 else "等待前序任务完成（同实例顺序复用）",
                     "est_min": j.get("est_min"), "link": pid if pid in proj_ids else None,
                     "artifact_dir": j.get("artifact_dir"),
                 })
@@ -1256,15 +1287,15 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "queues": [{"root": root, "jobs": EPHEMERAL_QUEUE, "project": pid, "empty": (not running_rows and not waiting_rows), "ephemeral": True}],
             "plan": {"t": rec["last_seen"], "lanes": [{"root": root, "queue": EPHEMERAL_QUEUE, "project": pid, "kind": "ephemeral",
                                                        "stuck": None, "stuck_dep": None, "jobs": plan_jobs,
-                                                       # 非 running 阶段（#576）：t1 只给占用条画，完成汇总（预计全部跑完）按未知算
-                                                       "prep": not is_running_phase(eff_phase)}]} if plan_jobs else {"t": rec["last_seen"], "lanes": []},
+                                                       # 有一路在非 running 阶段（#576、#684）：t1 只给占用条画，完成汇总（预计全部跑完）按未知算
+                                                       "prep": prep}]} if plan_jobs else {"t": rec["last_seen"], "lanes": []},
             "gpu_busy": {
                 g["uuid"]: {"now": g["util"], "m10": g.get("m10"), "h1": g.get("h1"), "cov": int(g.get("cov") or 0)}
                 for g in gpus if g.get("util") is not None
             },
             "share": None, "disk": None, "storage": None, "keepalive": None, "kafight": None, "watchdogs": None, "throttle": None,
         }
-        tp = task_progress(rec.get("jobs"), task_total=rec.get("task_total"))
+        tp = task_progress(rec.get("jobs"), task_total=rec.get("task_total"), par=par)
         want_stop = bool(rec.get("want_stop"))
         entry = {
             "id": hid, "label": rec.get("label") or hid, "ephemeral": True,
@@ -1276,6 +1307,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "phase": eff_phase,
             "handover_until": rec.get("handover_until"),
             "task_total": rec.get("task_total"),
+            "par": par,
             "task_progress": tp,
             "want_stop": want_stop,
             "stop_by": rec.get("stop_by") if want_stop else None,
@@ -1338,7 +1370,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
     }
     started_at = rec.get("started_at") or rec.get("first_seen")
     eff_phase = effective_phase(rec.get("phase"), online=online, grace_until=rec.get("grace_until") if online else None)
-    tp = task_progress(rec.get("jobs"), task_total=rec.get("task_total"))
+    tp = task_progress(rec.get("jobs"), task_total=rec.get("task_total"), par=rec.get("par"))
     probe = {
         "t": rec["last_seen"],
         "ephemeral": True,
@@ -1349,6 +1381,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
         "phase": eff_phase,
         "handover_until": rec.get("handover_until") if online else None,
         "task_total": rec.get("task_total"),
+        "par": rec.get("par") or 1,
         "task_progress": tp,
         "instance_id": rec["instance_id"],
         "started_at": started_at,
@@ -1373,6 +1406,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
                 "online": online,
                 "released": released,
                 "phase": eff_phase,
+                "par": rec.get("par") or 1,
                 "instance_id": rec["instance_id"],
                 "activity": rec["last_seen"],
                 "jobs": (rec.get("jobs") or []) if online else _drop_queued_jobs(rec.get("jobs") or []),

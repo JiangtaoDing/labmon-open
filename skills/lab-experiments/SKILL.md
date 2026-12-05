@@ -169,7 +169,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 Google Colab 等无 SSH 入口、无实验室共享盘的短生命周期 GPU / TPU 实例，首选官方 `google-colab-cli` 无头工作流并走推模式监控上报（浏览器 Notebook 退为兜底）。流程与目录规范全在 [colab.md](colab.md)，这里只留路由：
 - **分流与开卡**：先核实验室队列，再分流；开卡前确认 `monitor.toml` 已 `labmon project push`、备好 `LABMON_URL`（`labmon url <proj>`）与 `LABMON_TOKEN`，用 `colab usage` + `labmon colab sync` 查余量（colab.md 步骤 1）。目标规格无货时按步骤 2 起本机后台静默轮询，**开抢前先问用户**是否允许阶梯降级或回退实验室队列；并发实例用独立 `--config <会话状态文件.json>` + `-s` 隔离（步骤 3）。
 - **存储**：热数据与代码放 `/content/work/`；Drive 分常驻共享层与项目隔离层，严禁放 `.git/`、碎图目录、高频日志与令牌。多实例并发或跨 VM 续跑首选 `rclone` 免弹窗，`colab drivemount` 只给单台 VM 临时用，几小时内跑完的短任务可免 Drive（colab.md 步骤 4 与「长任务与大产物免交互同步」「大文件传输选型」）。
-- **启动、保活与收尾（只用短 exec，不前台附着）**：本机 `labmon colab launch -s <会话> run|batch|attach …` 脱离 kernel 启动并核对心跳上线（没上线退出 3，按提示止损）；上线后后台跑它打出的 `labmon colab keepalive …` 与 `labmon wait --job`；内网看板用 `launch -- <命令>` 裸启动再接 `labmon colab relay`。末条必须带 `--unassign` 或 `release --unassign`，结束后 `labmon colab stop -s <会话>` 停实例并核对活跃数，防空烧（colab.md 步骤 5、6）。
+- **启动、保活与收尾（只用短 exec，不前台附着）**：本机 `labmon colab launch -s <会话> run|batch|attach …` 脱离 kernel 启动并核对心跳上线（没上线退出 3，按提示止损）；上线后后台跑它打出的 `labmon colab keepalive …` 与 `labmon wait --job`；内网看板用 `launch -- <命令>` 裸启动再接 `labmon colab relay`。末条必须带 `--unassign` 或 `release --unassign`，结束后 `labmon colab stop -s <会话>` 停实例并核对活跃数，防空烧（colab.md 步骤 5、6）。单路吃不满卡时同一实例用 `batch --par N` 多路并行、全部跑完才释放，不拆假 `host_id`（colab.md「同一实例多路并行」）。
 - **断连与告警**：`ephemeral_down:` 按 `artifact_dir` 在新实例 `--resume` 续跑；`ephemeral_dup:` 立刻停掉重复实例；`ephemeral_disk_low:` 定向清理 Drive 旧 `runs/`，严禁对 Drive 跑 `du` / `find`（[alerts.md](alerts.md)）。
 
 ## 主动通知用户

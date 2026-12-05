@@ -282,7 +282,7 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
             "last_line": j.get("last_line"), "log_mtime": j.get("log_mtime"),
         }
         if j["status"] == "running" and phase:
-            row["phase"] = phase
+            row["phase"] = EP.job_phase(j, phase)     # 每路各自的阶段（#684），没报的随实例
         if j.get("progress"):
             row["progress"] = j["progress"]
         if j.get("artifact_dir"):
@@ -296,30 +296,35 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
         "alive": online, "pid": None, "state_dir": None, "logs_dir": None,
         "paused": None, "managed": True, "waiting": None, "held": None, "held_t": None,
         "dep": None, "head": None, "bad": {}, "stuck": None, "cpu_wait": None,
-        "par": 1, "running_n": sum(j["status"] == "running" for j in jobs),
+        "par": raw.get("par") or 1, "running_n": sum(j["status"] == "running" for j in jobs),   # batch --par 并行路数（#684）
         "ephemeral": True, "instance_id": raw.get("instance_id"),
         "phase": phase,
     }
     return lane, jobs
 
 
-def ephemeral_plans(jobs: list[dict], t: float) -> dict:
-    """临时实例车道排队任务的推演输入（#674）：临时实例没有 worker 推演，客户端 batch 按上报顺序一条接一条跑。
-    排队的接在在跑任务最早的预计结束之后（没有在跑的从现在起），按估时 dur_min 依次排，返回 {任务: {"t0", "t1"}} 交给 _queued_times 对齐；
+def ephemeral_plans(jobs: list[dict], t: float, par: int = 1) -> dict:
+    """临时实例车道排队任务的推演输入（#674、#684）：临时实例没有 worker 推演，客户端 batch 按上报顺序补位，最多 par 路同时跑。
+    par 个槽位：在跑的各占一个、到它的预计结束空出，其余从现在起空着；排队的按顺序放进最早空出的槽位，按估时 dur_min 占用，
+    返回 {任务: {"t0", "t1"}} 交给 _queued_times（par=1 时对齐，par>1 时照搬）。
     在跑的推演不出结束（准备阶段 eta_ts 为空；没估时也没进度时 _job_times 写 eta_source「无估时」、eta_ts 只是占位的现在）
     或排到的这条没估时，从这条起都不排（不画、全部完成按未知算）。"""
     ends = [None if j.get("eta_source") == "无估时" else j.get("eta_ts") for j in jobs if j["status"] == "running"]
     if None in ends:
         return {}
-    s, out = min(ends) if ends else t, {}
+    par = max(1, par)
+    slots = sorted(ends)[:par] + [t] * (par - len(ends))     # 在跑的比 par 多（没报 par 的旧客户端）时只取最早结束的 par 路
+    out = {}
     for j in jobs:
         if j["status"] != "queued":
             continue
         d = j.get("dur_min")
         if not d:
             break
+        k = min(range(len(slots)), key=slots.__getitem__)
+        s = slots[k]
         out[j["id"]] = {"t0": s, "t1": s + d * 60}
-        s += d * 60
+        slots[k] = s + d * 60
     return out
 
 
@@ -739,6 +744,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                   "phase": EP.effective_phase(p.get("phase"), online=online, grace_until=grace_until) if p else None,
                   "handover_until": p.get("handover_until") if (p and online) else None,
                   "task_total": p.get("task_total") if p else None,
+                  "par": (p.get("par") or 1) if p else 1,
                   "task_progress": p.get("task_progress") if p else None,
                   "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
                   "instance_id": p.get("instance_id") if p else None,
@@ -1291,7 +1297,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                                 f"共享清单 {q.get('jobs')} 的 {j['id']} 上次中断、退出结果未知（{where}），不会自动重跑：先核对它的输出，"
                                 f"要重跑执行 labmon queue retry {q['host']} {q.get('jobs')} --project {cfg['id']} --job {j['id']}"))
     if q["type"] == "ephemeral" and host_ok:
-        plans = ephemeral_plans(jobs, t)
+        plans = ephemeral_plans(jobs, t, lane.get("par") or 1)
     _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1, exact=sv is not None)
     snap["jobs"].extend(jobs)
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}

@@ -301,8 +301,8 @@ class TestTruncatedReadKeepsStateLines(unittest.TestCase):
             self.assertGreater(logp.stat().st_size, 2 * CR.MAX_LOG_CHUNK_BYTES - 32 * 1024)
             probe_round(False)
             self.assertEqual(tr.phase, "running")
-            self.assertEqual(tr._progress, [5, 10])                    # 跳过段的行先喂，末尾的进度后到、仍以末尾为准
-            self.assertEqual(tr._last_line, "step tail")
+            self.assertEqual(tr.active_jobs()[0].progress, [5, 10])                    # 跳过段的行先喂，末尾的进度后到、仍以末尾为准
+            self.assertEqual(tr.active_jobs()[0].last_line, "step tail")
 
     def test_first_round_tail_keeps_earlier_phase_and_progress(self):
         """attach 首轮只预读末尾 32 KiB：更早的 PHASE running 与最后一条进度照样恢复（同一个读取实现）。"""
@@ -314,7 +314,7 @@ class TestTruncatedReadKeepsStateLines(unittest.TestCase):
             tr = self._tracker("staging")
             LE._LogTailer(str(logp)).init_read(tr)
             self.assertEqual(tr.phase, "running")
-            self.assertEqual(tr._progress, [2, 4])
+            self.assertEqual(tr.active_jobs()[0].progress, [2, 4])
 
     def test_state_lines_bounded_and_ordered(self):
         lines = LE._state_lines(iter([b"PROGRESS 1/9\nPHASE staging\nPROGRESS 2/9 a\rPROGRESS 3/9 b\n", b"x" * (LE.ATTACH_LOG_PENDING_MAX + 10),

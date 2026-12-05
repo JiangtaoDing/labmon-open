@@ -4707,7 +4707,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         hd_ho = next(h for h in snap_ho["hosts"] if h["id"] == "colab-m1")
         self.assertTrue(hd_ho["ok"])
         self.assertEqual(hd_ho["handover_until"], now + 601.0)
-        self.assertEqual(hd_ho["task_progress"], {"done": 1, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None})
+        self.assertEqual(hd_ho["task_progress"], {"done": 1, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None, "running_ids": [], "par": 1})
         self.assertFalse(any(a["key"].startswith("ephemeral_down:") for a in snap_ho["alerts"]))
         # API.status 真实上游集成断言（直接读取 C.collect 落盘快照，零 mock）
         st_res = API.status("proj-a", glob={}, now=t_ho)
@@ -4726,7 +4726,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         h_mid = ov_mid["colab-m1"]
         self.assertTrue(h_mid["worker_up"])
         self.assertIsNone(h_mid["handover_until"])
-        self.assertEqual(h_mid["task_progress"], {"done": 1, "failed": 0, "running": 1, "queued": 0, "total": 3, "current": "j2"})
+        self.assertEqual(h_mid["task_progress"], {"done": 1, "failed": 0, "running": 1, "queued": 0, "total": 3, "current": "j2", "running_ids": ["j2"], "par": 1})
         self.assertEqual([r["name"] for r in h_mid["done"]], ["j1"])
         self.assertEqual([r["name"] for r in h_mid["status"]["running"]], ["j2"])
 
@@ -4817,7 +4817,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             self.assertEqual(unassigned, [])
             ov2 = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 10)[0]}
             self.assertEqual(ov2["colab-kv"]["instance_id"], iid1)
-            self.assertEqual(ov2["colab-kv"]["task_progress"], {"done": 2, "failed": 0, "running": 0, "queued": 0, "total": 2, "current": None})
+            self.assertEqual(ov2["colab-kv"]["task_progress"], {"done": 2, "failed": 0, "running": 0, "queued": 0, "total": 2, "current": None, "running_ids": [], "par": 1})
 
             # 3) 显式 release --unassign：合并保留 2 条已完成任务、标 released=True、清会话文件并释放 VM
             rc3 = LE.main([
@@ -4869,7 +4869,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertEqual(first_jobs, {"b1": "running", "b2": "queued", "b3": "queued"})
         pr_ok = EP.as_probe("colab-batch-ok", t_cur[0] + 1)[0]
         self.assertTrue(pr_ok["released"])
-        self.assertEqual(pr_ok["task_progress"], {"done": 3, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None})
+        self.assertEqual(pr_ok["task_progress"], {"done": 3, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None, "running_ids": [], "par": 1})
 
         # 2) --continue-on-fail + --tasks-file JSON：中间失败仍跑完后续任务，返回首个非零退出码
         unassigned.clear()
@@ -4889,7 +4889,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             ])
         self.assertEqual(rc2, 3)
         self.assertEqual(len(unassigned), 1)
-        self.assertEqual(EP.as_probe("colab-batch-cf", t_cur[0] + 1)[0]["task_progress"], {"done": 1, "failed": 1, "running": 0, "queued": 0, "total": 2, "current": None})
+        self.assertEqual(EP.as_probe("colab-batch-cf", t_cur[0] + 1)[0]["task_progress"], {"done": 1, "failed": 1, "running": 0, "queued": 0, "total": 2, "current": None, "running_ids": [], "par": 1})
 
         # 3) 远程 stop 优先于 --keep-vm：立即中止当前任务并释放，绝不跑下一条任务
         unassigned.clear()
@@ -5002,7 +5002,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertFalse(any(j["status"] == "queued" for j in snap1["jobs"]))
         self.assertEqual(W.job_state(snap1, "a2", [])["st"], "missing")
         hd1 = next(h for h in snap1["hosts"] if h["id"] == "colab-q-close")
-        self.assertEqual(hd1["task_progress"], {"done": 0, "failed": 1, "running": 0, "queued": 0, "total": 3, "current": None})
+        self.assertEqual(hd1["task_progress"], {"done": 0, "failed": 1, "running": 0, "queued": 0, "total": 3, "current": None, "running_ids": [], "par": 1})
 
         # 2) 交棒超时（含 queued）：丢弃 queued、标 released=True 且文案诚实提示可能仍在计费
         EP.push({
@@ -5630,8 +5630,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             holder["tr"] = tr
             holder["interleave"] = True
             tr._sample_once()
-        with tr._lock:
-            snap = tr._snapshot_active_job_unlocked()
+        snap = tr.active_jobs()[0].snapshot()
         self.assertEqual(snap["id"], "j2")
         self.assertIsNone(snap["util_mean"])
         self.assertIsNone(snap["vram_peak"])

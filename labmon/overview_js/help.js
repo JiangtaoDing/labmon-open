@@ -159,7 +159,7 @@ const HELP_SECTIONS = [
           "若看板仅部署在内网无公网/边缘入口，可在内网本机运行 labmon colab relay --project <项目ID> --job <任务ID> [--pid <PID>] [--log <PATH>] [--stop-vm] 中继上报远端指标与进度并响应网页「停止实例」，无需把看板令牌下发到远端实例。",
           "高难抢规格实例可在 run 中加 --fail-grace 900：正常跑完照旧释放，非零失败时立即唤醒告警并保留实例进入失败保修期（可原地接管修 bug、网页点「停止实例」提前止损，或到期自动释放防空烧）。",
           "抢卡或下载大体积数据/权重等准备阶段可传 --phase staging（或日志打印 PHASE staging / PHASE running）：非 running 阶段会展示阶段标签并暂停 noprogress 告警与 ETA 推演，进入 running 后自动恢复。",
-          "同一实例要连续跑多个共享权重的实验时，可用 labmon_ephemeral.py batch（或 run --keep-vm 与 release）在同一 host_id 上顺序复用：卡片连续显示已完成 k/N 与当前任务，交棒待命期保持在线不误报掉线；跨进程 --keep-vm 交棒期无进程存活，超时收尾不会自动关机，末条务必加 --unassign 或运行 release --unassign 并确认已 colab stop 防空烧。",
+          "同一实例要连续跑多个共享权重的实验时，可用 labmon_ephemeral.py batch（或 run --keep-vm 与 release）在同一 host_id 上复用：卡片连续显示已完成 k/N 与当前任务；batch --par N 让同一实例最多 N 路同时跑，写「并行 r/N」与各路任务名，全部跑完才统一释放，不要拆假 host_id 各自 --unassign；交棒待命期保持在线不误报掉线；跨进程 --keep-vm 交棒期无进程存活，超时收尾不会自动关机，末条务必加 --unassign 或运行 release --unassign 并确认已 colab stop 防空烧。",
           "在线实例在工作台与项目页时间线上会绘制琥珀色虚线 24h 参考释放屏障（与实验室服务器红色租期线区分）；连续运行满 22h 或在跑任务预计越过 24h 释放线时，会同时推送用户与实验会话预警（ephemeral_ttl_warn），提醒及时同步 checkpoint 并准备换新实例。",
           "Colab 上的活跃实例连续两次 labmon colab sync 都多于看板在线的临时主机时，会报 ephemeral_unmonitored：多出的实例在计费却没接上看板，请补挂监控或用 labmon colab stop 停掉止损（同步快照已过时不报）。",
         ],
