@@ -2,6 +2,23 @@
 // 所有 ? 气泡与 #/help 指南章节集中维护于此（单一真相源，见 docs/concepts.md 第 200 条），由 CI 校验零死 key / 零孤儿 key、路由有效及权限隔离。
 const helpIsAdmin = () => !LIVE || !!ME?.admin;
 
+// 新用户上手的说法（#655）：要向管理员拿什么、拿到后怎么交给 AI。首页「开始使用」、设置码旁的接入指引、本帮助的「快速上手」都从这里取，不另写。
+// 内部做法（代码怎么传、任务交到哪）由 lab-experiments skill 讲，这里不写。
+const ONBOARD = {
+  account: "看板网址、登录名和一次性设置码（设置码 24 小时内有效，用一次就作废）",
+  hosts: "给你开通能用的服务器，或把你加入共有算力池",
+  ssh: "上传代码用的 SSH 登录：把你电脑上的 SSH 公钥（如 ~/.ssh/id_ed25519.pub）发给管理员，换回 SSH 地址（用户名@地址和端口）；已经能 SSH 登录实验室服务器的不用再要",
+  ai: [
+    "在「我的账号 → 命令行」点「复制给 AI 的上手指令」，粘贴给 AI 编码助手（如 Claude Code、Codex），它会装好 labmon 和配套 skill",
+    "AI 停下来提示时，你本人在终端运行 labmon login 登录",
+    "把 SSH 地址告诉 AI，它会按 skill 接入当前项目",
+  ],
+  never: "口令、设置码、令牌和 SSH 私钥只留在自己手里，不发给 AI。",
+  manual: "不用 AI 时：在「我的账号 → 命令行」复制一键安装命令到终端运行，再运行 labmon login，之后按 lab-experiments skill 接入项目。",
+};
+
+// 页面上列出 ONBOARD 的几条（首页「开始使用」用）；labmon login 按命令样式显示
+const onboardList = (items, tag = "ul") => `<${tag} class="onboard-list">${items.map(x => `<li>${esc(x).replace("labmon login", "<code>labmon login</code>")}</li>`).join("")}</${tag}>`;
 const HELP_SECTIONS = [
   {
     id: "quickstart",
@@ -9,28 +26,21 @@ const HELP_SECTIONS = [
     short: "快速上手",
     admin: false,
     pages: ["home", "p"],
-    intro: "实验代码、环境和依赖由本地终端或 AI 会话按 skill 准备，labmon 负责排队、资源准入与实时监控。",
+    intro: "实验代码、环境和数据由你和 AI 助手按 skill 准备，labmon 负责排队、分配资源和监控。",
     blocks: [
       {
-        h: "第 1 步：安装客户端与配套 skill",
-        items: [
-          "到「我的账号」复制对应系统的一键安装命令在本地终端运行（内网自签 HTTPS 可顺手下载 ca.crt），即可装好 labmon 命令行与 lab-experiments skill。",
-          "使用 AI 编码助手时，可直接点「复制给 AI 的上手指令」，让它按 skill 接入当前项目，不绕过看板直接 SSH 跑实验。",
-        ],
+        h: "第 1 步：向管理员要齐这些",
+        items: [ONBOARD.account, ONBOARD.hosts, ONBOARD.ssh],
       },
       {
-        h: "第 2 步：本机终端登录",
-        items: [
-          "在自己电脑的终端执行 labmon login，按提示输入账号与口令，工具会自动保存受限访问令牌。",
-          "不要把口令、设置码或令牌发给任何对话或脚本；需要换设备或吊销时在「我的账号」处理。",
-        ],
+        h: "第 2 步：交给 AI 助手",
+        items: [...ONBOARD.ai, ONBOARD.never, ONBOARD.manual],
       },
       {
-        h: "第 3 步：写清单排队与值守",
+        h: "第 3 步：排队与查看进度",
         items: [
-          "先用 labmon host list 查看可用主机、共有算力池入口（pool[:<id>]）与个人受控目录；纯算力池用户经管理员提供的共享盘入口机 SSH 传代码与配环境，初始化目录（labmon project init pool[:<id>]）、建队列与跑任务一律走 pool[:<id>]。",
-          "用 labmon queue 往指定主机或算力池写入任务清单，worker 会按显存、内存、CPU 与公平份额自动放行。",
-          "用 labmon wait 持续盯看板和告警；平时若提示客户端或 skill 落后，可直接运行 labmon update 原地更新。",
+          "AI 按 skill 写任务清单、经 labmon 排队，worker 按显存、内存、CPU 和公平份额自动放行。",
+          "在看板总览和项目页看进度与告警；命令行提示客户端或 skill 落后时，运行 labmon update 更新。",
         ],
       },
     ],

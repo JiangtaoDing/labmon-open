@@ -138,7 +138,8 @@ module.exports = function register(ctx) {
 
   t("auth", "刚加入的普通用户有入门提示，命令行下载保留公网路径前缀", () => {
     const U = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "public"}, "#/", {path: "/pfx/"});
-    const h = page(U, "#/"); has(h, "请管理员在「组内服务器 → 人员」里打开你"); has(h, "把上手指令发给 AI 助手完成项目接入"); ok(!h.includes("「账号」"), "入门提示还指向已并进人员的「账号」");
+    const h = page(U, "#/"); has(h, "请管理员给你开通能用的服务器，或把你加入共有算力池"); has(h, "然后交给 AI 助手"); has(h, "上传代码用的 SSH 登录"); has(h, "<code>labmon login</code>");
+    for (const inner of ["入口机", "pool[:", "共享盘", "计算走算力池"]) ok(!h.includes(inner), "首页上手提示不应写内部细节：" + inner); ok(!h.includes("「账号」"), "入门提示还指向已并进人员的「账号」");
     run(U, "ACC.at.me = 1");
     const m = page(U, "#/me");
     ok(!m.includes("看板版本 <code>a1b2c3d</code>"), "正常看板版本 commit hash 应收入 tooltip 而不直接裸露");
@@ -193,7 +194,7 @@ module.exports = function register(ctx) {
       "lab-experiments",
       "labmon host list",
       "共有算力池",
-      "pool[:<id>]",
+      "需要上传代码用的 SSH 地址时问我",
       "labmon update",
       "nohup",
       "tmux",
@@ -201,7 +202,7 @@ module.exports = function register(ctx) {
     ]) {
       ok(prompt.includes(kw), "AI 上手指令缺少关键内容：" + kw);
     }
-    for (const stale of ["~/Downloads/labmon-install.sh", "bash ~/Downloads", "申请客户端证书", "客户端证书私钥"]) {
+    for (const stale of ["~/Downloads/labmon-install.sh", "bash ~/Downloads", "申请客户端证书", "客户端证书私钥", "入口机", "pool[:", "共享盘"]) {
       ok(!prompt.includes(stale), "通用跨平台 AI 上手指令不应包含过时或绑定 POSIX 的细节：" + stale);
     }
     for (const dup of ["labmon project init", "labmon project push", "labmon queue", "labmon wait"]) {
@@ -213,6 +214,17 @@ module.exports = function register(ctx) {
     const lanPrompt = run(U, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan")');
     has(lanPrompt, "本地 CA 公钥证书");
     ok(!prompt.includes("本地 CA 公钥证书"), "公网入口上手指令不应提本地 CA 证书");
+    // #655 首页、接入指引、帮助「快速上手」的上手说法同出 ONBOARD 一处，且不写内部细节
+    const ob = run(U, "[ONBOARD.ssh, ...ONBOARD.ai, ONBOARD.never]");
+    const qs = JSON.stringify(run(U, 'HELP_SECTIONS.find(s => s.id === "quickstart")'));
+    const g655 = run(U, 'setupGuideText("amy", "https://board.example/")');
+    for (const x of ob) {
+      ok(qs.includes(x), "帮助快速上手没取 ONBOARD：" + x);
+      ok(g655.includes(x), "接入指引没取 ONBOARD：" + x);
+    }
+    ok(qs.includes(run(U, "ONBOARD.account")) && qs.includes(run(U, "ONBOARD.hosts")), "帮助快速上手缺要向管理员拿的账号或主机");
+    has(h, run(U, "esc(ONBOARD.ssh)")); has(h, run(U, "esc(ONBOARD.never)"));
+    for (const inner of ["入口机", "pool[:", "共享盘"]) ok(!qs.includes(inner), "帮助快速上手不应写内部细节：" + inner);
   });
 
   ta("auth", "同一轮概览刷新更新项目和主机权限", async () => {
@@ -221,7 +233,7 @@ module.exports = function register(ctx) {
       access: {own: [], hosts: []}, projects: [], archived: [], hosts: []})});`);
     await run(U, "poll()");
     ok(!run(U, 'canWrite("proj-a") || canUseHost("srv-a")'), "权限改动到下一轮仍没刷新");
-    has(page(U, "#/"), "请管理员在「组内服务器 → 人员」里打开你");
+    has(page(U, "#/"), "请管理员给你开通能用的服务器，或把你加入共有算力池");
   });
 
   t("auth", "已能用主机的普通用户不再看到「开始使用」的开主机提示（#15）", () => {
@@ -973,7 +985,7 @@ module.exports = function register(ctx) {
     const homeH = page(EU, "#/");
     clean(homeH, "#352 empty home guide");
     has(homeH, "开始使用", "无项目普通用户首页应显示开始使用引导");
-    has(homeH, "前往我的账号下载脚本", "空首页引导应直达我的账号下载脚本");
+    has(homeH, "不用 AI，手动安装", "空首页引导应直达我的账号手动安装");
     has(homeH, "复制给 AI 的上手指令", "空首页引导应可一键复制给 AI 的上手指令");
     has(homeH, "设置手机推送", "空首页引导应提供设置手机推送入口");
   });
@@ -1179,7 +1191,8 @@ module.exports = function register(ctx) {
     const codeDrw = page(A, "#/admin/users/amy"); clean(codeDrw, "设置码面板接入指引");
     has(codeDrw, "复制设置码"); has(codeDrw, "复制接入指引");
     const guide = run(A, 'setupGuideText("amy", "https://board.example/pfx/")');
-    has(guide, "https://board.example/pfx"); has(guide, "用设置码设口令"); has(guide, "切勿把口令或设置码发给 AI");
+    has(guide, "https://board.example/pfx"); has(guide, "用设置码设口令"); has(guide, "不发给 AI"); has(guide, "上传代码用的 SSH 登录"); has(guide, "复制给 AI 的上手指令");
+    ok(!guide.includes("入口机") && !guide.includes("共享盘"), "接入指引不应写内部细节");
     ok(!guide.includes("SECRET-CODE-9999"), "接入指引不应包含设置码原文");
 
     // 5. 所属算力池主机均已归还（total === 0）时，首页给出准确提示，不误报「你的账号还没有能用的主机」

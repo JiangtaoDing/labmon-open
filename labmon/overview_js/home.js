@@ -154,17 +154,19 @@ function home() {
     ? `<p>你名下有 ${optOutN} 台服务器当前处于仅监控状态：可在<a href="#/fleet">我的服务器</a>或<a href="#/me">我的账号</a>一键重新接入本人调度，也可请管理员分配其他主机或加入共有算力池。</p>`
     : fleetN
     ? `<p>你名下有 ${fleetN} 台组内服务器（当前暂未接入调度，可在<a href="#/fleet">我的服务器</a>查看）：开机并空闲后会自动接入本人调度，也可请管理员分配主机或加入共有算力池。</p>`
-    : '<p>你的账号还没有能用的主机：请管理员在「组内服务器 → 人员」里打开你，在「账号与权限」给你分配主机，或将你加入共有算力池。</p>';
+    : `<p>你的账号还没有能用的主机：请管理员${esc(ONBOARD.hosts)}。</p>`;
   const noHostActs = (!noHost && !(!myHosts().length && poolAllReturned)) || !LIVE || !ME || ME.admin ? "" : [
     poolAllReturned ? `<a class="btn mini-btn" href="#/pool">查看算力池</a>` : "",
     fleetN ? `<a class="btn mini-btn" href="#/fleet">前往我的服务器</a>` : "",
     ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : "",
   ].filter(Boolean).join(" ");
   const homeBase = typeof location !== "undefined" ? new URL(".", location.href).href : "";
-  const noProjHtml = D.projects.length ? "" : `<p>名下还没有项目，3 步快速上手：① 前往<a href="#/me">我的账号</a>复制一键安装命令并在本机运行；② 本机终端执行 <code>labmon login</code> 登录；③ 把上手指令发给 AI 助手完成项目接入（仅用共有算力池时经入口机 SSH 传代码，计算走算力池）。</p>
+  const noProjHtml = D.projects.length ? "" : `<p>名下还没有项目。还没拿到的话，先向管理员要${esc(ONBOARD.ssh)}。</p>
+    <p>然后交给 AI 助手：</p>${onboardList(ONBOARD.ai, "ol")}
+    <p class="sm mut">${esc(ONBOARD.never)}</p>
     <div class="row wrap" style="gap:8px;margin-top:6px">
-      <a class="btn pri mini-btn" href="#/me">前往我的账号下载脚本</a>
-      <button type="button" class="btn mini-btn" data-copy="${esc(aiOnboardPrompt(homeBase, ME?.entry))}">复制给 AI 的上手指令</button>
+      <button type="button" class="btn pri mini-btn" data-copy="${esc(aiOnboardPrompt(homeBase, ME?.entry))}">复制给 AI 的上手指令</button>
+      <a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>
       <a class="btn mini-btn" href="#/me/push">设置手机推送</a>
     </div>`;
   const intro = LIVE && ME && !ME.admin && (!D.projects.length || noHost || (!myHosts().length && poolAllReturned)) ? dSec("开始使用", `

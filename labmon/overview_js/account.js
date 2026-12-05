@@ -305,16 +305,16 @@ async function accAct(act, d = {}) {
   if (act === "prestore" && d.p) return projPost("project/restore", {project: d.p});
   if (act === "pdelgo" && popIs("acc-pdel", d.p)) return projPost("project/delete", {project: d.p, revision: POP.rev || d.rev || ""});
 }
-// 管理员发给新成员的接入指引（不含设置码本身，动态取当前看板网址，绝不硬编码真实域名）
+// 管理员发给新成员的接入指引（不含设置码本身，动态取当前看板网址，绝不硬编码真实域名）；说法取 help.js 的 ONBOARD（#655）
 function setupGuideText(name, base) {
   const url = String(base || (typeof location !== "undefined" ? new URL(".", location.href).href : "")).trim().replace(/\/+$/, "");
-  const openPart = url ? `打开看板网址：${url}` : "打开看板网址";
   return [
     `labmon 账号接入指引（登录名：${name}）：`,
-    `1. ${openPart}`,
-    `2. 在登录页点「用设置码设口令」，填写登录名 ${name}、管理员另发的一次性设置码与新口令（24 小时有效、用一次作废，切勿把口令或设置码发给 AI）。`,
-    "3. 登录后进入「我的账号 → 命令行」，点「复制给 AI 的上手指令」发给 AI 助手由它自动安装与配置，再按提示在本机终端亲自运行 labmon login（不用 AI 助手时，直接复制页面里的一键安装命令手动安装即可）。",
-    "4. 若仅使用共有算力池，请配合管理员提供的共享盘入口机 SSH 上传代码/配环境，初始化目录、建队列与跑任务统一走算力池。",
+    `1. 登录看板：打开 ${url || "看板网址"}，在登录页点「用设置码设口令」，填登录名 ${name}、管理员另发的设置码（24 小时内有效，用一次就作废）和新口令。`,
+    `2. ${ONBOARD.ssh}。`,
+    "3. 交给 AI：",
+    ...ONBOARD.ai.map(x => `   - ${x}。`),
+    ONBOARD.never,
   ].join("\n");
 }
 // 只显示这一次的令牌原文、设置码：复制、知道了
@@ -326,7 +326,7 @@ function accShow(k, where, name) {
       <button class="btn mini-btn" data-copy="${esc(S.v)}">复制${tok ? "" : "设置码"}</button>${tok ? "" : `<button class="btn mini-btn" data-copy="${esc(setupGuideText(S.name))}">复制接入指引</button>`}<button class="btn mini-btn" data-acc="showx">知道了</button></div>
     <code class="v">${esc(S.v)}</code>
     <div class="sm mut">${tok ? `只显示这一次，关掉或离开这页就看不到了（看板只存哈希）。脚本里带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>${S.until ? `；${tsNear(S.until)} 过期` : ""}。`
-      : `24 小时内有效、用一次就作废，只显示这一次（切勿把口令或设置码发给 AI）。交给这人：打开看板，登录页点「用设置码设口令」，填名字 <b>${esc(S.name)}</b>、设置码与新口令；登录后进「我的账号 → 命令行」，把「给 AI 的上手指令」发给 AI 助手自动安装与配置，再亲自在终端运行 <code>labmon login</code>（不用 AI 时可直接复制一键安装命令手动装）。`}</div></div>`;
+      : `24 小时内有效、用一次就作废，只显示这一次。把设置码和「复制接入指引」分开交给这人，接入指引里写了怎么登录、还要什么、怎么交给 AI。另外记得给这人开通能用的服务器或共有算力池，并把这人的 SSH 公钥加到上传代码用的服务器上。`}</div></div>`;
 }
 const accGo = (act, n, text, danger = false) => `<button class="btn pri${danger ? " dz" : ""}" data-acc="${act}" data-n="${esc(n)}" ${ACC.busy ? "disabled" : ""}>${text}</button>`;
 const accScopes = (ss, info) => ss.map(s => `<span class="chip" ${tip(info?.[s]?.[1] || "")}>${esc(info?.[s]?.[0] || s)}</span>`).join(" ");
@@ -627,26 +627,18 @@ function clientInstallCmd(base, os = "unix") {
   }
   return `curl -fsSL ${CLI_REPO_RAW}/install.sh | bash -s -- --url "${b}"`;
 }
+// 复制给 AI 的上手指令（#655）：只让 AI 安装、等用户本人登录、读 skill 接入；代码怎么传、任务交到哪由 skill 讲，这里不写内部做法
 function aiOnboardPrompt(base, entry) {
   const b = String(base || "").trim().replace(/\/+$/, "");
   const urlPart = b ? `（看板地址：${b}）` : "";
-  const caPart = entry === "public" ? "" : "（若内网使用自签 HTTPS，请按需配置本地 CA 公钥证书）";
+  const caPart = entry === "public" ? "" : "；内网自签 HTTPS 时按需配置本地 CA 公钥证书";
   return [
-    `请帮我在这台机器上安装并接入 labmon${urlPart}：`,
+    `请帮我在这台电脑上安装 labmon，并用它接入当前项目${urlPart}：`,
     "",
-    "1. 安装与自检：",
-    `   - 按当前操作系统（macOS / Linux / Windows），从 https://github.com/SmallSpider0/labmon-open 将 labmon 安装到独立虚拟环境，配置看板地址${caPart}，并同步 lab-experiments skill。`,
-    "   - 确认 `labmon --version` 与 `labmon skill status` 正常。",
-    "2. 停下来让我本人登录（安全红线）：",
-    "   - 停下来提示我自己在本机终端运行 `labmon login` 完成登录。",
-    "   - 绝不要向我索要看板口令、设置码、访问令牌或任何私钥；我也不会把任何口令或令牌发给你。",
-    "3. 读取 skill、核对算力并接入当前项目：",
-    "   - 我登录完成后，读取已安装的 `lab-experiments` skill（`SKILL.md`），先运行 `labmon host list` 查看可用主机、共有算力池及个人受控项目目录，再按 skill 流程接入当前项目。",
-    "   - 若仅有共有算力池（无直分单机），通过管理员提供的共享盘入口机 SSH 上传代码/配环境，初始化目录、建队列与跑任务一律走 `pool[:<id>]`。",
-    "   - 平时如 CLI 提示客户端或 skill 落后，可直接自主执行 `labmon update` 并重读变更章节。",
-    "4. 彻底切换到仅用 labmon 跑实验，绝不绕过：",
-    "   - 检查并清理当前项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 偷跑流程、自管 GPU 保活脚本及旧直连说明。",
-    "   - 后续所有实验严格按 `lab-experiments` skill 经 labmon 排队与值守，不再绕过 labmon 直接上卡。",
+    "1. 安装：按当前操作系统（macOS / Linux / Windows），从 https://github.com/SmallSpider0/labmon-open 把 labmon 装进独立虚拟环境，配置上面的看板地址" + caPart + "，并同步 lab-experiments skill；确认 `labmon --version` 和 `labmon skill status` 正常。",
+    "2. 停下来让我登录：提示我本人在终端运行 `labmon login`。绝不要向我索要看板口令、设置码、令牌或任何私钥，我也不会发给你。",
+    "3. 接入项目：我登录后，读已安装的 `lab-experiments` skill（SKILL.md），运行 `labmon host list` 看我能用的服务器和共有算力池，再按 skill 接入当前项目。代码怎么上传、任务交到哪里都以 skill 为准；需要上传代码用的 SSH 地址时问我（我只给地址，私钥留在本机）。",
+    "4. 以后只经 labmon 跑实验：清理项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 后台跑法、自管 GPU 保活脚本和相关旧说明；之后所有实验按 skill 经 labmon 排队，不再绕过 labmon 直接上卡。命令行提示客户端或 skill 落后时，自己运行 `labmon update`。",
   ].join("\n");
 }
 function clientSec(M) {
