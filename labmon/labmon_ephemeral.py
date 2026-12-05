@@ -1183,7 +1183,7 @@ class EphemeralTracker:
         with self._lock:
             self._switch_phase_unlocked(norm)
         if push and not self._finished:
-            self.push_once(closing=False, budget_s=self.push_timeout)   # 主线程同步心跳有墙钟预算，看板慢响应不卡住交接与停止检查
+            self.heartbeat()
         return norm
 
     def feed_line(self, line: str) -> None:
@@ -1390,7 +1390,7 @@ class EphemeralTracker:
             self._vram_peak = None
             self._ram_peak = None
         if push and not self._finished:
-            self.push_once(closing=False, budget_s=self.push_timeout)   # 主线程同步心跳有墙钟预算，看板慢响应不卡住交接与停止检查
+            self.heartbeat()
 
     def finish_job(
         self,
@@ -1409,7 +1409,7 @@ class EphemeralTracker:
             self._grace_until = None
             self._handover_until = round(now + hgrace, 3) if (hgrace is not None and hgrace > 0.0) else None
         if push and not self._finished:
-            self.push_once(closing=False, budget_s=self.push_timeout)   # 主线程同步心跳有墙钟预算，看板慢响应不卡住交接与停止检查
+            self.heartbeat()
 
     def build_payload(self, *, closing: bool = False) -> Dict[str, Any]:
         return self._build_payload_acks(closing=closing)[0]
@@ -1546,6 +1546,19 @@ class EphemeralTracker:
         """运行期心跳已持续失联（连续失败达到门槛，或从未成功且已有失败）。"""
         return self._consec_fail >= DEGRADED_FAIL_STREAK or (not self._ever_ok and self._consec_fail >= 1)
 
+    def heartbeat(self, *, within: Optional[float] = None, allow_finished: bool = False) -> Tuple[int, Dict[str, Any]]:
+        """在线心跳（closing=False）的唯一发送入口（#577）：后台心跳循环、run / batch / attach 的立即上报（阶段切换、换任务、
+        单条结束）、失败保修期、重发到确认与 colab relay 主循环都走这里。
+
+        墙钟上限只在这里定：每个入口各给一次 push_timeout（主备入口都轮得到一遍），within 给定时不超过调用方剩余时间；
+        看板慢响应、慢 DNS 都不会卡住调用方（经 _call_poster_bounded）。换入口重发由 push_once 按 self.urls 轮换，
+        relay 也把 client.toml 的各入口交给这里，不靠 client 自己的切换。
+        """
+        budget = self.push_timeout * max(1, len(self.urls))
+        if within is not None:
+            budget = min(budget, float(within))
+        return self.push_once(closing=False, budget_s=max(0.05, budget), allow_finished=allow_finished)
+
     def push_once(
         self,
         *,
@@ -1553,6 +1566,8 @@ class EphemeralTracker:
         budget_s: Optional[float] = None,
         allow_finished: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
+        if not closing and budget_s is None:            # 在线心跳的墙钟上限只在 heartbeat 定（#577）：不带预算的调用也经它
+            return self.heartbeat(allow_finished=allow_finished)
         trigger_stop = False
         code, body = 0, {}
         start_mono = time.monotonic()
@@ -1571,18 +1586,16 @@ class EphemeralTracker:
                     flush=True,
                 )
                 return 0, {"error": "degraded_lock_timeout"}
-        elif budget_s is not None:
+        else:
             deadline = start_mono + max(0.05, float(budget_s))
             lock_wait = max(0.0, deadline - time.monotonic())
             if not self._push_lock.acquire(timeout=lock_wait):
                 print(
-                    "[labmon-ephemeral] 保修期心跳已按预算跳过：在途心跳超时未返回",
+                    "[labmon-ephemeral] 心跳已按墙钟预算跳过：在途心跳超时未返回",
                     file=sys.stderr,
                     flush=True,
                 )
                 return 0, {"error": "grace_lock_timeout"}
-        else:
-            self._push_lock.acquire()
 
         try:
             if not closing and self._finished and not allow_finished:
@@ -1601,21 +1614,15 @@ class EphemeralTracker:
             for attempt in range(retries):
                 start_idx = self._url_idx
                 for offset in range(n_urls):
-                    if deadline is not None:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0.05:
-                            break
-                        req_timeout = min(per_try_timeout, rem)
-                    else:
-                        req_timeout = per_try_timeout
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.05:
+                        break
+                    req_timeout = min(per_try_timeout, rem)
                     idx = (start_idx + offset) % n_urls
                     target_url = self.urls[idx]
                     req_payload = dict(payload)
                     req_payload["client_t"] = round(time.time(), 3)
-                    if closing or deadline is not None:
-                        code, body = self._call_poster_bounded(target_url, req_payload, req_timeout)
-                    else:
-                        code, body = self._call_poster(target_url, req_payload, req_timeout)
+                    code, body = self._call_poster_bounded(target_url, req_payload, req_timeout)
                     if code == 200:
                         succeeded = True
                         if idx != self._url_idx:
@@ -1709,7 +1716,7 @@ class EphemeralTracker:
     def _loop(self) -> None:
         try:
             if not self._finished and not self._stop.is_set():
-                self.push_once(closing=False)
+                self.heartbeat()
             self._last_push_mono = time.monotonic()
         finally:
             self._first_push_done.set()
@@ -1720,7 +1727,7 @@ class EphemeralTracker:
             self._sample_once()
             now_m = time.monotonic()
             if now_m - self._last_push_mono >= self.interval - 1e-6:
-                self.push_once(closing=False)
+                self.heartbeat()
                 self._last_push_mono = time.monotonic()
 
     def _finish_fail_grace(self, *, rc: int, eff_note: Optional[str]) -> None:
@@ -1741,7 +1748,7 @@ class EphemeralTracker:
         # 立即发送一次受保修预算约束的 closing=False 在线心跳，触发任务失败告警唤醒 labmon wait 并携带 grace_until
         first_rem = deadline_mono - time.monotonic()
         if first_rem > 0.05:
-            self.push_once(closing=False, budget_s=min(self.push_timeout, first_rem), allow_finished=True)
+            self.heartbeat(within=first_rem, allow_finished=True)
         d_str = _fmt_delay_s(self.fail_grace)
         print(
             "[labmon-ephemeral] 任务非零退出（rc={}），进入 {} 秒失败热停保修期"
@@ -1776,7 +1783,7 @@ class EphemeralTracker:
                     rem_push = deadline_mono - time.monotonic()
                     if rem_push <= 0.05:
                         break
-                    self.push_once(closing=False, budget_s=min(self.push_timeout, rem_push), allow_finished=True)
+                    self.heartbeat(within=rem_push, allow_finished=True)
             except KeyboardInterrupt:
                 cancelled = True
             finally:
@@ -1828,7 +1835,7 @@ class EphemeralTracker:
         deadline = time.monotonic() + (self.degraded_budget if self._is_degraded() else self.finish_budget)
         attempt = 0
         while True:
-            code, _ = self.push_once(closing=False, budget_s=max(0.05, deadline - time.monotonic()), allow_finished=allow_finished)
+            code, _ = self.heartbeat(within=deadline - time.monotonic(), allow_finished=allow_finished)
             with self._lock:
                 pending = set(self._unacked) if ids is None else (ids & set(self._unacked))
             if code == 200 and not pending:

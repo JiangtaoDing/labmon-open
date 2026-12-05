@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -323,6 +324,36 @@ class TestTruncatedReadKeepsStateLines(unittest.TestCase):
         self.assertEqual(LE._state_lines(iter([b"no state here\n"])), b"")
 
 
+class TestRelayHeartbeatBudget(unittest.TestCase):
+    def test_slow_board_does_not_block_relay_loop_or_ctrl_c(self):
+        """看板慢响应：中继主循环的同步心跳与 attach 等同走 EphemeralTracker.heartbeat 的墙钟上限，Ctrl+C 不用等整个响应读完。"""
+        proc = _spawn("import time; time.sleep(30)")
+        self.addCleanup(_reap, proc)
+        posted: list = []
+
+        timers: list = []
+
+        def slow_poster(url, token, payload, timeout=8.0):
+            posted.append(time.monotonic())
+            if len(posted) == 1:                                   # 第一跳发出后不久本机按 Ctrl+C
+                timers.append(threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT)))
+                timers[-1].start()
+            time.sleep(3.0)                                        # 慢速流式响应：socket 超时管不住整段
+            return 200, {"ok": True}
+
+        relay = CR.ColabRelay(colab_bin="colab", colab_config=None, server=None, pid=proc.pid, log_path=None, drive_root=None,
+                              interval=5.0, grace_s=1.0, probe_timeout=20.0, max_probe_fails=10, runner=_local_kernel([]))
+        with mock.patch("sys.stderr"), mock.patch.object(LE, "collect_gpus", return_value=[]):
+            rc = relay.run(url="http://127.0.0.1:9", token="", poster=slow_poster, project="proj-a", job="j1",
+                           host_id="colab-slow", push_timeout=0.5)
+            done = time.monotonic()
+        for t in timers:
+            t.join(timeout=2.0)
+        self.assertEqual(rc, 128 + signal.SIGINT)
+        self.assertTrue(posted)
+        self.assertLess(done - posted[0], 2.0, "同步心跳没有墙钟上限，Ctrl+C 要等慢响应读完")
+
+
 class TestTrackerInjection(unittest.TestCase):
     def test_tracker_uses_injected_sampler_and_releaser(self):
         """EphemeralTracker 的采样与释放可注入：payload 全取注入的采样，远程 stop 收尾调注入的释放，不碰本机 collect_* 与 unassign。"""
@@ -470,6 +501,57 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         self.assertEqual((job["id"], job["status"], job["rc"], job["progress"]), ("exp1", "done", 0, [100, 100]))
         self.assertIn("--stop-vm", rec["release_reason"])
         self.assertEqual(rec["accel"], LE.detect_accel(LE.collect_gpus()))   # 硬件在远端识别（这里远端就是本机）
+
+    def test_first_probe_seeing_exit_finishes_like_later_rounds(self):
+        """首轮探测就发现目标已退出：与后续轮次同一个分支，直接收尾并按 --stop-vm 释放，不先报 running、不等下一轮。"""
+        proc = _spawn("import time; time.sleep(30)")
+        self.addCleanup(_reap, proc)
+        calls: list = []
+        real = _local_kernel(calls)
+        n = [0]
+
+        def runner(argv, timeout, stdin_text=None):
+            if stdin_text and "'relay_probe'" in stdin_text:
+                n[0] += 1
+                if n[0] > 1:
+                    return 1, "", "kernel busy"                    # 之后的探测都失败：旧代码会连续失败退出 3、不报终态
+                rc, out, err = real(argv, timeout, stdin_text)
+                self.assertIn('"alive": true', out)
+                _reap(proc)                                        # 首轮核对之后、采样途中目标退出
+                return rc, out.replace('"alive": true', '"alive": false'), err
+            return real(argv, timeout, stdin_text)
+
+        rc = self._relay(runner, pid=proc.pid, host_id="colab-first-exit", stop_vm=True, max_probe_fails=2)
+        self.assertEqual(rc, 0)
+        self.assertEqual(n[0], 1)
+        self.assertEqual(len([c for c in calls if "stop" in c[0]]), 1)
+        rec = EP.load_json(EP._file("colab-first-exit"), None)
+        self.assertEqual((rec["state"], rec["released"], rec["jobs"][0]["status"]), ("down", True, "done"))
+
+    def test_heartbeat_fails_over_to_next_client_entry(self):
+        """client.toml 首个入口持续 504：心跳经 EphemeralTracker 的入口轮换发到后面健康的入口（同 attach 的多 --url）。"""
+        real_srvs = client.servers()
+        dead = dict(real_srvs[0], url="http://192.0.2.1:9")
+        real_once = client._once
+        hits: list = []
+
+        def once(srv, *a, **kw):
+            hits.append(srv["url"])
+            if srv["url"] == dead["url"]:
+                return 504, {"error": "gateway timeout"}, {}
+            return real_once(srv, *a, **kw)
+
+        proc = _spawn("import time; time.sleep(0.8)")
+        self.addCleanup(_reap, proc)
+        with mock.patch.object(client, "servers", return_value=[dead] + real_srvs), \
+                mock.patch.object(client, "_once", side_effect=once), mock.patch("sys.stderr"):
+            rc = self._relay(_local_kernel([]), pid=proc.pid, host_id="colab-failover")
+        self.assertEqual(rc, 0)
+        rec = EP.load_json(EP._file("colab-failover"), None)
+        self.assertIsNotNone(rec)
+        self.assertEqual((rec["state"], rec["jobs"][0]["status"]), ("down", "done"))
+        self.assertIn(real_srvs[0]["url"], hits)
+        self.assertLessEqual(hits.count(dead["url"]), 1)              # 记住健康入口后不再每跳先撞坏入口
 
     def test_board_remote_stop_terms_then_kills_and_releases(self):
         proc = _spawn("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)")

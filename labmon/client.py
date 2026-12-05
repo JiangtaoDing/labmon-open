@@ -293,9 +293,10 @@ class _Down(Exception):
 
 
 def call(method: str, path: str, body=None, *, admin: bool = False, timeout: float = 60, patience: float = PATIENCE, idem: bool | None = None,
-         headers: dict | None = None, token_path: Path | None = None) -> dict:
+         headers: dict | None = None, token_path: Path | None = None, only: str | None = None) -> dict:
     """发到看板接口，回 JSON。几个地址依次试；连不上按模块说明退避重试到 patience 秒（0 是各试一遍就算）。
-    idem：做两遍也没事（缺省 GET 是）；4xx 与别的 5xx 抛 Failed，都不通抛 Unreachable。"""
+    idem：做两遍也没事（缺省 GET 是）；4xx 与别的 5xx 抛 Failed，都不通抛 Unreachable。
+    only：只发到 client.toml 里这一个地址（调用方自己轮换入口时用，如 colab relay 的心跳交给 EphemeralTracker 轮换，#577）。"""
     idem = method == "GET" if idem is None else idem
     hd = dict(headers or {})
     if admin and token_path is None and not os.environ.get("LABMON_TOKEN"):
@@ -311,6 +312,10 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
         srvs = servers()
     except config.ConfigError as e:
         raise Failed(0, str(e)) from e
+    if only is not None:
+        srvs = [s for s in srvs if s["url"] == only]
+        if not srvs:
+            raise Failed(0, f"client.toml 里没有这个地址：{only}")
     t0, wait, why = time.time(), 1.0, {}
     while True:
         standby = None

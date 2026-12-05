@@ -192,10 +192,11 @@ def _default_runner(argv: Sequence[str], timeout: float, stdin_text: Optional[st
 def post_via_client(url: str, token: str, payload: Dict[str, Any], timeout: float = LE.DEFAULT_PUSH_TIMEOUT) -> Tuple[int, Dict[str, Any]]:
     """EphemeralTracker 的 poster：经 client.call 内网直连 POST /api/ephemeral/push。
 
-    url 与 token 不用：地址、私有 CA、主备切换与令牌都由 client 从本机 client.toml / client.token 取；重试由 tracker 管（patience=0）。
+    url 是 tracker 轮到的那个 client.toml 入口（只发这一个，换入口与墙钟上限由 EphemeralTracker.heartbeat 管）；
+    token 不用：私有 CA 与令牌由 client 从本机 client.toml / client.token 取。
     """
     try:
-        return 200, client.call("POST", "/api/ephemeral/push", payload, timeout=max(0.5, float(timeout)), patience=0)
+        return 200, client.call("POST", "/api/ephemeral/push", payload, timeout=max(0.5, float(timeout)), patience=0, only=url)
     except client.Failed as exc:
         return exc.code, exc.data if isinstance(exc.data, dict) else {"error": exc.msg}
     except client.Unreachable as exc:
@@ -401,10 +402,14 @@ class ColabRelay:
             print("[labmon-colab-relay] 已启动（project={}，job={}，host_id={}{}；令牌只在本机）".format(
                 tracker.project, tracker.job_id, tracker.host_id, "，pid={}".format(self.pid) if self.pid else ""),
                 file=sys.stderr, flush=True)
-            self._ingest(tracker, sampler, first)
-            fails = 0
+            data, fails = first, 0
             while True:
-                code, _ = tracker.push_once(closing=False)
+                if not self._ingest(tracker, sampler, data):   # 首轮与后续轮次同一个“目标已退出”分支
+                    if self.tailer is not None:
+                        self.tailer.flush(tracker)
+                    assert self.pid is not None
+                    return LE._finish_attached_exit(tracker, self.pid, kind="远端进程", flag="--stop-vm")
+                code, _ = tracker.heartbeat()
                 if self.local_sig:
                     return self._detach()
                 if tracker._is_non_retryable_4xx(code):
@@ -428,11 +433,6 @@ class ColabRelay:
                             return 3
                 if self.local_sig:                              # 探测期间收到的中断：先脱离，不进收尾与释放
                     return self._detach()
-                if not self._ingest(tracker, sampler, data):
-                    if self.tailer is not None:
-                        self.tailer.flush(tracker)
-                    assert self.pid is not None
-                    return LE._finish_attached_exit(tracker, self.pid, kind="远端进程", flag="--stop-vm")
         finally:
             if prev is not None:
                 signal.signal(signal.SIGTERM, prev[0])
@@ -511,7 +511,7 @@ def relay_cli(
         return 2
     try:
         return relay.run(
-            url=srvs[0]["url"], token="", poster=post_via_client, project=project, job=job,
+            url=[s["url"] for s in srvs], token="", poster=post_via_client, project=project, job=job,
             host_id=host_id, instance_id=instance_id, label=label, est_min=est_min, gpus=parsed_gpus,
             ttl_s=ttl_s, artifact_dir=artifact_dir, accel=accel, cu_rate=cu_rate, phase=phase, unassign=stop_vm,
         )
