@@ -194,7 +194,7 @@ members = ["alice"]
         再切回整条：共享登记回池里待放，车道在池里等着。"""
         reg = dict(self.reg, pool="xp")
         (self.regdir("h2") / "la.json").write_text(json.dumps(reg))
-        cap = {"caps": [P.SHARED_CAP], "shared_pool": "xp"}
+        cap = {"caps": [P.SHARED_CAP], "shared_pools": ["xp"]}
         self.status("h1", [], **cap)
         self.status("h2", [reg], **cap)
         self.glob()                                                          # 看板这一轮：h2 还列着

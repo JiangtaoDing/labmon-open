@@ -1884,7 +1884,7 @@ class SchedMixin:
     # ---- 调度设置与公平份额 ----
     def policy(self):
         """调度设置：看板写来的 sched.json（用户级主机清单的 [sched]），没写的用缺省（POLICY）。返回 {cap 秒, hl 秒, w {项目: 权重}, own {项目: 人员键},
-        pw {人员键: 权重}, standalone, disk_warn_gb, disk_stop_gb, disk_quota_gb}。
+        pw {人员键: 权重}, pool, claim, standalone, disk_warn_gb, disk_stop_gb, disk_quota_gb}。
         own 是看板按项目主人写的（owner，#23；人员名的短哈希，不是名字）：同一个键的几个项目在 fair_key 里合起来算一份；
         pw 是算力池按成员配置的权重映射（person_weight，#455；键同 own 的短哈希，未写为 1.0）。"""
         try:
@@ -1918,6 +1918,8 @@ class SchedMixin:
         pool_raw = d.get("pool")
         if isinstance(pool_raw, str) and pool_raw.strip():
             out["pool"] = pool_raw.strip()
+        if isinstance(d.get("claim"), list):    # 从哪几个池的共享清单逐行认领（#671，看板 pool.claim_sources 写；逐条在 core.shared_sources 里核）
+            out["claim"] = d["claim"]
         if "allowed_projects" in d:
             ap = d.get("allowed_projects")
             out["allowed_projects"] = [str(x) for x in ap] if isinstance(ap, list) else None

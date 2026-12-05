@@ -751,7 +751,8 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
                          + (f"，到 {fmt_time(cut)}：之前跑得完的任务才放行（按预计时长估：同类跑过的实际耗时，或按 实际/估时 折算的 est_min）" if cut else "")
                          + (f"，只给 {'、'.join(ps)} 用" if ps else "")
                          + (f"；{keep_text(kp)}" + ("" if kp.get("away") else "，对方超出的部分不放新任务，正在跑的照常跑完") if kp else "")
-                         + f"。登记队列：labmon worker add {hid} ROOT JOBS --project <项目>；独占的等对方用完才跑，被对方打扰会作废重排"})
+                         + "。同一共享盘上算力池里这些项目的共享清单，它下一轮起自动逐行认领（不用挪行；要还了、对方用回就停领，剩下的池接着领）"
+                         + f"；只在它上面跑的清单另登记：labmon worker add {hid} ROOT JOBS --project <项目>；独占的等对方用完才跑，被对方打扰会作废重排"})
         if back and not away_on:                     # key 带这一次借用（#129）；不带对方开始超出的时刻：back 一轮为空就清掉重记，门槛上下来回会反复叫醒
             wake.append({"key": f"borrow_back:{ep}", "projects": ps, "host": hid, "msg": f"{who} 在用 {hid}（{'；'.join(back[:3])}）：这部分不再放新任务"})
         ab = st.get("away_back")                     # 说好不用被对方作废：一小时内 wait 都报（back 可能为空：hold 为真且在预留以内、因 OOM 作废）

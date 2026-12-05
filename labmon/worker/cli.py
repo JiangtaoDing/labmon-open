@@ -380,7 +380,8 @@ def pool_mode(phid, mode):
     - shared：池待放目录 hosts/<池>/queues 与各主机目录下池放过去的（登记里 pool 是本池）的登记搬进 hosts/<池>/shared。同一个文件名（qslug），
       车道 key 不变：原主机手上在跑的行原样跑，下一轮按共享的规矩认作自己的认领行。登记着它的主机（搬之前这一轮还可能按整条放新的一行）
       与这条清单 current 里出现的主机（看板已标归还的除外）有没在状态里报 caps shq1、
-      或状态里的 shared_pool 不是这个池的（旧版 worker；借用、独立或已不在这个池的主机读不到共享登记，收尾时都按整条的办法不加锁改 current），就先不搬，
+      或状态里没报会读这条清单的共享登记（pure.consumes 按池与这条的项目问：旧版 worker，独立、不领这个池、已不在这个池，或借来只领别的项目的主机
+      读不到它，收尾时都按整条的办法不加锁改 current，#671），就先不搬，
       记在 skipped，下一轮再试；
     - whole：hosts/<池>/shared 下的登记搬回池待放目录，回到整条调度；各台手上认领着的行由各自跑完收尾，待放清单按 elsewhere 规则等它们收尾后再落机。"""
     pid = _P.pool_id_of(phid)
@@ -394,8 +395,8 @@ def pool_mode(phid, mode):
         except (ValueError, AttributeError, TypeError):
             pass
 
-    def unready(h):
-        """这台手上的行收尾时会不会按整条的办法不加锁改 current：返回原因，不会的为 None。"""
+    def unready(h, project):
+        """这台手上这个项目的行收尾时会不会按整条的办法不加锁改 current：返回原因，不会的为 None。"""
         try:
             st = json.loads(_C.read(os.path.join(hd, h, "status.json"), "{}") or "{}")
         except ValueError:
@@ -403,8 +404,8 @@ def pool_mode(phid, mode):
         st = st if isinstance(st, dict) else {}
         if _C.SHARED_CAP not in (st.get("caps") or []):
             return "worker 还没升级（状态里没有 %s）" % _C.SHARED_CAP
-        if st.get("shared_pool") != pid:
-            return "不消费这个池的共享清单（借用、独立或已不在这个池）"
+        if not _P.consumes(st, pid, project):
+            return "不会读这条共享清单（独立、不领这个池、已不在这个池，或只领这个池里别的项目）"
         return None
     with _Q.reg_lock(required=True):
         if mode == "shared":
@@ -429,7 +430,7 @@ def pool_mode(phid, mode):
             except OSError as e:
                 skipped.append(dict(item, kind="state", why="状态目录的 current 读不了：%s" % e))
                 continue
-            old = [(h, why) for h in hs for why in [unready(h)] if why]
+            old = [(h, why) for h in hs for why in [unready(h, item["project"])] if why]
             dst = os.path.join(dst_dir, os.path.basename(f))
             if old:
                 skipped.append(dict(item, kind="host", why="；".join("主机 %s %s" % hw for hw in old)))

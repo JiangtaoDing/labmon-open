@@ -397,6 +397,22 @@ def pool_backlog(ln, run=False):
     return bool(ln.get("shared")) and not run
 
 
+def consumes(st, pid, project=None):
+    """一台 worker 的状态 st 里报的是不是在按共享协议领、收尾算力池 pid 的共享清单（#581、#671，唯一判定）：状态 shared_pools 列着它。
+    池内成员与借来认领这个池的主机都算；worker 的积压推演机候选、pool-mode 核对、看板池卡与共享车道都按它认。
+    给了 project 时另问这台会不会读这个项目在这个池里的共享登记（Worker.shared_regs 的口径）：状态 shared_scope {池: 项目名单或 None 不限}
+    是认领来源（shared_sources）与这台允许的项目（allowed_projects）的交集；来源已撤、只剩手上的认领行在收尾的池不在里面。
+    借来的主机只领借用项目的，领着同一个池的别的项目不算（pool-mode 切共享、共享车道有没有人管、孤儿认领代收都按清单的项目问）。"""
+    if pid not in (st.get("shared_pools") or ()):
+        return st.get("shared_pool") == pid      # 兼容：2026-12-04 以前的 worker 只报一个 shared_pool（池内成员领整池）；全部 worker 按新代码重拉起后不再产生，2026-12-18 可删
+    sc = st.get("shared_scope")
+    if project is None or sc is None:            # 没有 shared_scope 的只有同一版之前的 worker：池内成员领整池（同上，2026-12-18 可删）
+        return True
+    if pid not in sc:
+        return False
+    return sc[pid] is None or project in sc[pid]
+
+
 def backlog_host(cands, hyst):
     """算力池共享清单（#581）由哪台把还没认领的行推演进自己的 plan（积压推演机，全池只推一次）。cands：{主机: (这条清单下一行最早何时能起或 None, 上一轮是不是它)}，
     各成员上一轮写在状态 shared_lists 里的 next 与 fc（本机取自己上一轮的）。取最早能起的那台，同时刻按主机 id；

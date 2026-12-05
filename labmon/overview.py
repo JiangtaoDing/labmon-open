@@ -41,6 +41,7 @@ from . import pool as PO
 from . import rebalance as RB
 from . import renew as R
 from . import store as DB
+from . import projects as PJ
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
@@ -723,6 +724,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：worker 不在时负载均衡的提示不让它们挡（#25）。
     sched.json 是这一轮读的调度设置 sw（config.sched：权重与项目级的暂停、优先；collect 加上 owner：各项目算在谁名下，#23）；
     属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455），池外主机维持均分且不下发 pool；
+    要领共享清单的另带 claim：从哪几个池的共享清单逐行认领（pool.claim_sources，#671：池内成员领自己池的，同共享盘借来的主机领借用项目的，归还阶段起去掉）；
     独立主机（或配了磁盘水位/配额的主机）另随 sched.json 下发 standalone、disk_warn_gb、disk_stop_gb、disk_quota_gb（改配置免重启 worker 即时生效）。"""
     prog = {(p["id"], j["id"]): j for p in projects for j in p.get("running") or []}
     jobs = {f"{p}|{j}": round(x["eta_ts"] / 60) * 60 for (p, j), x in prog.items() if x.get("eta_ts")}
@@ -735,6 +737,20 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             pool_map = {}
     pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights") or {}, fcfg)
                   for pid, p in (pool_map or {}).items() if p.get("member_weights")}
+    caps = {str(e.get("id")): (e.get("status") or {}).get("caps") or () for e in (snap or {}).get("hosts") or []}
+    regs = (snap or {}).get("regs") or []
+    borrow_st: list = []                  # 借用的要还状态（borrow.json）与项目可用范围：有借来的主机时才读，一轮一次
+    scopes: dict = {}
+
+    def returning(hid: str) -> bool:
+        if not borrow_st:
+            borrow_st.append(load_json(state_dir() / "borrow.json", {}) or {})
+        return bool((borrow_st[0].get(hid) or {}).get("returning"))
+
+    def scope(p: str) -> dict:
+        if p not in scopes:
+            scopes[p] = PJ.compute_scope(p, pool_map=pool_map)
+        return scopes[p]
 
     def for_host(h: dict) -> dict:
         sh = dict(sw)
@@ -769,6 +785,10 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             sh["owner_projects"] = None
         if standalone:
             sh["standalone"] = True
+        claim = PO.claim_sources(h, pool_map or {}, regs, caps=caps.get(str(h["id"])) or (),
+                                 returning=PJ._is_direct_borrow(h) and returning(str(h["id"])), scope=scope)
+        if claim:                         # 不领的不写：worker 没有 claim 又没有 pool 就不领（core.shared_sources）
+            sh["claim"] = claim
         for k in ("disk_warn_gb", "disk_stop_gb", "disk_quota_gb"):
             if h.get(k) is not None:
                 sh[k] = h[k]

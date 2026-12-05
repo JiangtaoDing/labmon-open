@@ -38,7 +38,7 @@ from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_du
 from .fleet import worker_fresh
 from .health import link_step
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, consumes, is_hold, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
 HERE = Path(__file__).resolve().parent
@@ -1474,21 +1474,22 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
 
 
 def _shared_view(q: dict, wst: dict, t: float) -> dict:
-    """算力池共享车道（#581）按池内各台的 worker 状态（工作台快照，没过期、shared_pool 是这个池的）合出来的：
+    """算力池共享车道（#581）按领这个池的各台（池内成员与同共享盘借来的主机，#671）的 worker 状态（工作台快照，没过期、pure.consumes 认它在领这个池的）合出来的：
     plans {任务: 推演里的那一条}：在跑的取认领它的那台（run 条），没认领的取积压推演机推的那一条（状态晚一轮时两台都推了的取开始最早的）；
     waiting 等待原因（各台 waiting 里这条清单的第一条）、stuck 推演里排不上的原因、par（shared_lists 的）；
-    up 有没有一台在管：池里有消费这个池（shared_pool）、worker 进程在的（config.worker_on：新鲜或慢）就算，共享登记是全池的，
-    刚切到共享还没列进 shared_lists、或 worker 慢状态没跟上时照样有人接（#614）；推演与等待原因只取状态新鲜的。
+    up 有没有一台在管：池内成员在领这个池（consumes）、worker 进程在的（config.worker_on：新鲜或慢）就算，共享登记是全池的，
+    刚切到共享还没列进 shared_lists、或 worker 慢状态没跟上时照样有人接（#614）；按这条的项目问 consumes（状态 shared_scope）：借来只领别的项目的、来源已撤只收尾的不算；推演与等待原因只取状态新鲜的。
     认领行冻结不按这一轮哪台读到了状态判（探针一轮出错、刚出池都会读不到），按 pool.frozen_claim（与 queue retry --force 同一门槛）。"""
     pid = q["reg_shared"]
     plans: dict = {}
     out = {"plans": plans, "waiting": None, "stuck": None, "par": None, "up": False}
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
-        if not worker_on(e) or e.get("error") or st.get("shared_pool") != pid:
+        if not worker_on(e) or e.get("error") or not consumes(st, pid):
             continue
-        out["up"] = True
         sl = next((x for x in st.get("shared_lists") or [] if same_list(x, q.get("root"), q.get("jobs"))), None)
+        if consumes(st, pid, q.get("project")):   # 会读这个项目的共享登记才算在管：借来只领别的项目的、来源已撤只收尾的不算（#671）
+            out["up"] = True
         if sl is None or not e.get("worker_up"):
             continue
         out["par"] = out["par"] or sl.get("par")

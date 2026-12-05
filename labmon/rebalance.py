@@ -25,7 +25,7 @@ from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, host_
 from . import projects as PJ
 from .pool import _free_gpu_count
 from .worker.common import GUEST_STUCK_S, UTIL_WIN_S
-from .worker.pure import barrier_of, is_hold, is_pool_id, list_path, path_key, person_use, same_list
+from .worker.pure import barrier_of, is_hold, is_pool_id, list_path, path_key, person_use
 from .worker.sched import _person_weight, fair_key
 
 GAIN_S = 3600          # 整批完工至少提前这么多秒才建议（剩余时间短的批按 GAIN_SHORT_FRAC 放宽，不低于 GAIN_MIN_S）
@@ -231,44 +231,25 @@ def keep_offers(hosts: list[dict], old: dict | None, t: float) -> None:
             e["offers_kept"] = kept
 
 
-def shared_lists(hosts: list[dict]) -> dict[str, str]:
-    """这一轮各主机状态里正被消费的算力池共享清单（worker 状态 shared_lists，#581）{清单路径键（path_key）: 池 id}：
-    rebalance.suggest 丢掉同池的拆分建议、dep_chain_wakes 不把还没认领的行算成被某一台挡住，看板 collect 认共享车道都按它。"""
-    out: dict[str, str] = {}
+def _claim_split(hosts: list[dict], host_pool_id: dict[str, str]) -> dict[str, dict[str, set[str]]]:
+    """借来的主机与它认领的池（#671）：{项目: {池 id: 领这个项目在这个池里的共享清单的主机}}，只列有池外主机（借来的）在领的。
+    这些主机从同一条共享清单逐行认领，去处在开跑时由真放行定：它们之间不出挪法（suggest），免得池与借来主机之间来回挪。"""
+    out: dict[str, dict[str, set[str]]] = {}
     for e in hosts:
         for x in (e.get("status") or {}).get("shared_lists") or []:
-            if x.get("root") and x.get("jobs") and x.get("pool"):
-                out[path_key(list_path(x["root"], x["jobs"]))] = str(x["pool"])
-    return out
+            if x.get("pool") and x.get("project") and not x.get("drain"):
+                out.setdefault(str(x["project"]), {}).setdefault(str(x["pool"]), set()).add(str(e["id"]))
+    return {p: {pid: hs for pid, hs in d.items() if any(host_pool_id.get(h) != pid for h in hs)} for p, d in out.items()}
 
 
 def _live(hosts: list[dict]) -> dict:
-    """这一轮读到了 worker 状态的主机：{主机: (在跑的 {(目录, 清单, 任务)}, 还会跑的 {(目录, 清单): {任务}})}，核对 offers 里的行还在不在原处。
-    算力池共享清单（#581）的候选行来源写成池伪主机（pool:<id>）：按这一轮读到的各消费成员合起来记在池伪主机下，
-    在跑的取各台在跑的并集（被哪一台认领了都算不在原处），还会跑的取各台 todo 里没在跑的交集（哪一台说它已不在了都算不在）。"""
+    """这一轮读到了 worker 状态的主机：{主机: (在跑的 {(目录, 清单, 任务)}, 还会跑的 {(目录, 清单): {任务}})}，核对 offers 里的行还在不在原处。"""
     out = {}
-    sh_run: dict = {}
-    sh_left: dict = {}
     for e in hosts:
         st = e.get("status")
         if st and e.get("worker_up") and not e.get("lan_off") and not e.get("stopped"):
             run = {(j.get("root"), j.get("queue"), j.get("name")) for j in st.get("running") or []}
             out[e["id"]] = (run, {(ln.get("root"), ln.get("queue")): set(ln.get("jobs") or []) for ln in st.get("todo") or []})
-            for x in st.get("shared_lists") or []:
-                if not (x.get("pool") and x.get("root") and x.get("jobs")):
-                    continue
-                ph, k = pool_host_id(str(x["pool"])), (x["root"], x["jobs"])
-                sh_run.setdefault(ph, set()).update(r for r in run if same_list({"root": r[0], "jobs": r[1]}, *k))
-                todo = set().union(*[set(ln.get("jobs") or []) for ln in st.get("todo") or []
-                                     if ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, *k)])
-                left = sh_left.setdefault(ph, {})
-                left[k] = todo if k not in left else left[k] & todo
-    for ph, left in sh_left.items():
-        if ph in out:
-            continue
-        run = sh_run.get(ph) or set()
-        runk = {(k[0], k[1], r[2]) for k in left for r in run if same_list({"root": r[0], "jobs": r[1]}, *k)}
-        out[ph] = (runk, {k: v - {n for (a, b, n) in runk if (a, b) == k} for k, v in left.items()})
     return out
 
 
@@ -802,7 +783,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     pm, host_pool_id, excl_hosts, pool_target = _pool_maps(hosts, pool_map)
     free_hosts = _free_hosts(hosts)
     ramping = _ramping(prev, pool_moves, pool_recv, t)
-    shared = shared_lists(hosts)
+    split = _claim_split(hosts, host_pool_id)
     moved_pool_projs: set[tuple[str, str]] = set()
     pool_move_dirs: dict[str, list[dict]] = {}
     pool_move_ts: dict[str, dict[str, float]] = {}
@@ -835,12 +816,11 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             proj = o["project"]
             fo = _fresh(o, live)
             jobs_fresh = fo.get("jobs") or []
-            # 算力池共享清单（#581）：同池成员本来就逐行认领，不拆、不补车道；切换前缓存（offers_kept、按整条算的旧 offers）里同池的建议一并丢掉。
-            # 池外的主机（独立、借来的、别的池）可以接走还没认领的行（worker 只给这些行），按普通清单处理
-            if any((sh := shared.get(path_key(list_path(j.get("root") or "", j.get("queue") or "")))) and (fo.get("local") or tgt_pool == sh)
-                   for j in jobs_fresh):
+            # 借来的主机与它认领的池（#671）：两边从同一条共享清单逐行领，去处在开跑时由真放行定，它们之间不出挪法（约定前跑不完等紧急抢救除外）
+            if any(eid in hs and any(str(j["host"]) in hs for j in jobs_fresh) for hs in (split.get(proj) or {}).values()) \
+                    and not ({_lane(j) for j in jobs_fresh} & urgent):
                 continue
-            job_pool_items = [j for j in jobs_fresh if j.get("src_pool") and not shared.get(path_key(list_path(j.get("root") or "", j.get("queue") or "")))]
+            job_pool_items = [j for j in jobs_fresh if j.get("src_pool")]
             end_pool_vals = {str(v) for v in (fo.get("end_pools") or {}).values() if v}
             if job_pool_items:
                 # 共有算力池来源双保险（#498/#516）：

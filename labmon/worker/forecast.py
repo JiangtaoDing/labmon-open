@@ -293,13 +293,14 @@ class ForecastMixin:
 
     def shared_peers(self, q):
         """算力池共享清单 q（#581）的各消费成员上一轮报的 {主机: (下一行最早何时能起或 None, 是不是积压推演机)}（pure.backlog_host 的 cands）：
-        peers 读到的没过期、没 worker stop 的状态里 shared_pool 是这个池、报了 SHARED_CAP、shared_lists 里有这条的；本机取自己上一轮算的（self.shq）。"""
+        peers 读到的没过期、没 worker stop 的状态里在领这个池（pure.consumes：池内成员与借来认领的主机，#671）、报了 SHARED_CAP、
+        shared_lists 里有这条、且不是来源已撤只等收尾（drain）的；本机取自己上一轮算的（self.shq）。"""
         out = {}
         for h, st in self.peer_st.items():
-            if st.get("shared_pool") != q["shared"] or _C.SHARED_CAP not in (st.get("caps") or []):
+            if not _P.consumes(st, q["shared"]) or _C.SHARED_CAP not in (st.get("caps") or []):
                 continue
             s = next((x for x in st.get("shared_lists") or [] if _P.same_list(q, x.get("root"), x.get("jobs"))), None)
-            if s is not None:
+            if s is not None and not s.get("drain"):
                 out[h] = (s.get("next"), bool(s.get("fc")))
         mine = (getattr(self, "shq", None) or {}).get(q["key"]) or {}
         out[self.host] = (mine.get("next"), bool(mine.get("fc")))
@@ -377,10 +378,10 @@ class ForecastMixin:
             marks, pend = _Q.rows_left(q["state"], self.qlists[k][1], list(cur) + [c[0] for c in cl], skip_verify=True)
             if marks is None:
                 continue
-            if "paused" in marks:                 # 清单暂停着（状态目录的 paused）：不放行未开跑的行，推演也不排它们，在跑的照推（共享清单没有请求也会走到这里，#581）
+            if "paused" in marks or q.get("drain"):   # 清单暂停着（状态目录的 paused）、共享清单的认领来源已撤（drain，#671）：不放行未开跑的行，推演也不排它们，在跑的照推（共享清单没有请求也会走到这里，#581）
                 pend = []
             ext, fc = None, True
-            if q.get("shared"):                   # 别处认领着的行按它所在那台 plan 的预计结束占住全池 par；所在主机失联的不知道何时跑完（None）
+            if q.get("shared") and not q.get("drain"):                   # 别处认领着的行按它所在那台 plan 的预计结束占住全池 par；所在主机失联的不知道何时跑完（None）
                 ext = [None if c[3] not in self.peer_st else (self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) for c in cl if c[3] != self.host]
                 fch = _P.backlog_host(self.shared_peers(q), _C.SHQ_FC_HYST_S)
                 fc = fch == self.host

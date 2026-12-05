@@ -212,7 +212,8 @@ TIGHT_MEM = 0.95         # 借来的主机：对方超出预留、容器里收�
 
 
 SHARED_CAP = "shq1"      # 认得算力池共享队列逐行认领协议（清单锁内认领、attempt 隔离、待核验，#581）的 worker 在状态 caps 里报它
-CAPS = (SHARED_CAP,)     # worker 状态的 caps：这版 worker 会的协议，看板与 pool-mode 切换前核对
+CLAIM_CAP = "shq2"       # 认得 sched.json 的 claim（从哪几个池的共享清单、只领哪些项目的行，#671）：看板只给报了它的借来主机下发借用来源
+CAPS = (SHARED_CAP, CLAIM_CAP)   # worker 状态的 caps：这版 worker 会的协议，看板与 pool-mode 切换前核对
 SHQ_FC_HYST_S = 600      # 共享清单的积压推演机（#581）：现任的“下一行最早何时能起”比最早的那台晚不过这么多就不换，免得每轮来回换（pure.backlog_host）
 SQUEEZE_MAX = 2          # 同一任务被挤掉（借来的主机上被对方挤掉、或同卡让出显存的任务回卡，#582）后重新排队的次数上限，再被挤掉就记失败
 

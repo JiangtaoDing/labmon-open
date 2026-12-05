@@ -802,10 +802,10 @@ def project_longq() -> dict:
 
 
 def overview_shared() -> dict:
-    """#581：共有算力池开了共享队列（已切过去）：池卡写调度方式、认领中几行、积压几行（pool.mode_text 同一说法）。"""
+    """#581：共有算力池开了共享队列（已切过去）：池卡写调度方式、认领中几行、借来的卡认领几行（#671）、积压几行（pool.mode_text 同一说法）。"""
     d = copy.deepcopy(overview())
     for p in d["pool"]["pools"]:
-        p.update(shared=True, mode={"want": "shared", "now": "shared", "why": None, "lists": 1, "claims": {"srv-a": 2}, "backlog": 3})
+        p.update(shared=True, mode={"want": "shared", "now": "shared", "why": None, "lists": 1, "claims": {"srv-a": 2}, "aid": {"n": 1, "rows": 1}, "backlog": 3})
     return d
 
 

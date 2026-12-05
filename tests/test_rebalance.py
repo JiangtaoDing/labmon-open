@@ -690,6 +690,33 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
             out_alice = RB.suggest([hp1, hb_any, hext_alice], None, NOW, scope_hosts=scope_hosts, pool_map=pm)
             self.assertNotIn("p_alice", out_alice)
 
+    def test_no_moves_between_pool_and_borrowed_claimers(self):
+        """#671：借来的主机 b 与池成员 p1 都在逐行认领 pa 在池 a100 里的共享清单（状态 shared_lists）时，两台之间不出挪法（去处在开跑时由真放行定），
+        免得 b 的行挪到池里、池里的又建议挪回 b 来回挪；b 约定前跑不完（borrow.late，urgent）的照旧给出抢救建议；b 不领这个池时照旧。
+        改前没有这条：p1 ← b 的建议照出。"""
+        pm = {"a100": {"id": "a100", "host_id": "pool:a100", "label": "A100", "hosts": ["p1"], "active_hosts": ["p1"], "exclusive": False}}
+        scope_hosts = [{"id": "p1"}, {"id": "b"}]
+        sl = [{"root": "/s", "jobs": "jobs/s.txt", "pool": "a100", "project": "pa"}]
+
+        def hosts(*, b_claims=True, late=False):
+            hp1 = _host("p1", [_offer("pa", "b", src_end_h=10, step_h=2, n=3, idle=True)])
+            hb = _host("b", [], todo=[{"project": "pa", "root": "/proj", "queue": "q.txt", "jobs": ["pa_j1", "pa_j2", "pa_j3"]}],
+                       borrow_late=[{"root": "/proj", "queue": "q.txt"}] if late else None)
+            hb.setdefault("borrow", {}).update({"for": ["pa"], "since": NOW})
+            hp1["status"]["shared_lists"] = sl
+            if b_claims:
+                hb["status"]["shared_lists"] = sl
+            return [hp1, hb]
+
+        self.assertIn("pa", RB.suggest(hosts(b_claims=False), None, NOW, scope_hosts=scope_hosts, pool_map=pm))
+        self.assertNotIn("pa", RB.suggest(hosts(), None, NOW, scope_hosts=scope_hosts, pool_map=pm))
+        self.assertIn("pa", RB.suggest(hosts(late=True), None, NOW, scope_hosts=scope_hosts, pool_map=pm))
+        drain = hosts()
+        drain[1]["status"]["shared_lists"] = [dict(sl[0], drain=True)]                 # 归还阶段只收尾、不再领：不算在领
+        self.assertIn("pa", RB.suggest(drain, None, NOW, scope_hosts=scope_hosts, pool_map=pm))
+        self.assertEqual(RB._claim_split(hosts(), {"p1": "a100"}), {"pa": {"a100": {"p1", "b"}}})
+        self.assertEqual(RB._claim_split([hosts()[0]], {"p1": "a100"}), {"pa": {}})   # 只有池内成员在领：不算
+
     def test_double_guard_rejects_same_pool_exclusive_pool_and_local_offers(self):
         """看板双保险（#498/#516）：拦截未开跑同池清单、塞入同池已有清单、跨池目标、池外 local 与同池空 jobs 的 why/nodur。"""
         pm = {

@@ -1454,7 +1454,7 @@ module.exports = function register(ctx) {
     // #581 池卡上的调度方式：开了共享队列的写认领中几行、积压几行；还没切过去的写原因（pool.mode_text 同一说法）
     const SM = accCtx(J("overview_shared.json"), ADMIN_ME);
     const smPool = page(SM, "#/pool"); clean(smPool, "#581 共享队列池卡");
-    has(smPool, ">共享队列</span>"); has(smPool, "共享队列（池内各台逐行认领）；认领中 srv-a 2 行；积压 3 行");
+    has(smPool, ">共享队列</span>"); has(smPool, "共享队列（池内各台逐行认领）；认领中 srv-a 2 行；借来的卡 1 台认领 1 行；积压 3 行");
     const SWM = accCtx({...OV, pool: {...OV.pool, pools: OV.pool.pools.map(p => ({...p, shared: true,
       mode: {want: "shared", now: "whole", why: "还不能切到共享队列：srv-a 的 worker 还没升级", lists: 0}}))}}, ADMIN_ME);
     const swPool = page(SWM, "#/pool"); clean(swPool, "#581 待切共享池卡");

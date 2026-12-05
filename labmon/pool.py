@@ -25,8 +25,8 @@ from .records import tell
 from .renew import MARGIN_S
 from .service import log
 from .state import load_json, save_json, snapshot, state_dir
-from .worker.common import SHARED_CAP
-from .worker.pure import POOL, barrier_of, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, person_use, pool_backlog, pool_host_id, same_list
+from .worker.common import CLAIM_CAP, SHARED_CAP
+from .worker.pure import POOL, barrier_of, consumes, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, person_use, pool_backlog, pool_host_id, same_list
 from .worker.sched import fair_key
 
 POOL_TELL_S = 2 * 3600         # 池待放满 2 小时给实验会话报 pool_wait:（全池 nofit 立即报 pool_wait:...:nofit）
@@ -72,6 +72,39 @@ def frozen_claim(hid: str | None, view: dict[str, set[str]] | None = None) -> bo
         return False
     v = claim_view() if view is None else view
     return hid not in v["live"] and hid not in v["returned"]
+
+
+def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = None, *, caps=(), returning: bool = False,
+                  scope=None) -> list[dict]:
+    """一台主机从哪几个算力池的共享清单逐行认领（#581、#671，唯一实现；overview._to_worker 写进它的 sched.json 的 claim，worker 的 shared_sources 读）：
+    [{pool: 池 id, projects: 只领这些项目的行（排好序）或 None 不限}]。
+    - 池内成员（config.host_pool，不是独立主机、不是自动接入的组员服务器）：领自己池的全部共享清单；
+    - 直接借来的组内服务器（borrow 不是 swap）：与池同一个 worker_home（config.home_key，共享盘上的清单锁、current 跨主机才认得）、
+      worker 报了 CLAIM_CAP（caps：上一轮状态的；旧版 worker 不下发，免得它把借用来源当成整池来领）、还没进入归还阶段（returning：borrow.json 的要还、到了约定时间）时，
+      领各池里这几个项目的共享清单：regs（全局快照的登记视图，池伪主机下带 shared 的）里有共享清单、借给了它（borrow.for，不写为全部）、
+      项目可用算力范围（projects.compute_scope 的 borrowed_hosts，scope(项目) 缺省现算）允许这台的。没有这样的项目不列这个池。
+    借用约束（给对方留的、对方回来用、约定前跑不完的不放）照旧由 worker 的真放行守住，这里不另判。"""
+    hid = str(h.get("id"))
+    if CF.is_standalone(h) or h.get("member_auto"):
+        return []
+    hp = CF.host_pool(hid, pool_map)
+    if hp:
+        return [{"pool": hp["id"], "projects": None}]
+    if not PJ._is_direct_borrow(h) or returning or CLAIM_CAP not in (caps or ()):
+        return []
+    scope = scope or (lambda p: PJ.compute_scope(p))
+    bfor = set(h["borrow"].get("for") or ()) or None
+    hk = CF.home_key(h)
+    out = []
+    for pid, pcfg in pool_map.items():
+        if CF.home_key({"id": pcfg["host_id"], "worker_home": pcfg["worker_home"]}) != hk:
+            continue
+        cand = {str(q["project"]) for x in regs or [] if x.get("host") == pcfg["host_id"] for q in x.get("queues") or []
+                if q.get("shared") == pid and q.get("project")}
+        ps = sorted(p for p in cand if (bfor is None or p in bfor) and hid in (scope(p).get("borrowed_hosts") or ()))
+        if ps:
+            out.append({"pool": pid, "projects": ps})
+    return out
 
 
 # ---------- 成员、池主机与权限查询 ----------
@@ -358,7 +391,7 @@ def _default_mode(pcfg: dict, mode: str) -> dict | None:
 MODE_SKIP_TEXT = {                       # pool-mode 先不搬的几类（skipped[].kind，#581）→ 池卡上的说法
     "reg": "登记读不了",
     "state": "清单的状态目录读不了",
-    "host": "有主机还不能按共享规矩收尾（worker 没升级，或不消费这个池的共享清单）",
+    "host": "有主机还不能按共享规矩收尾（worker 没升级，或读不到这条共享清单）",
     "dup": "目标目录已有同名登记",
 }
 
@@ -367,7 +400,7 @@ def _mode_step(pid: str, pcfg: dict, regs: list[dict], by_host: dict[str, dict],
                mode_at: dict[str, dict], mode_fn) -> tuple[dict, bool]:
     """算力池整条 / 共享队列模式对账（#581）：期望（[pools.<id>] shared）与登记实际所在（hosts/<池>/shared 与池待放目录、各台带 pool 的登记）不一致时，
     持主租约、在内网（can_act）才经一条 ssh 调 pool-mode 搬登记（mode_fn，缺省 _default_mode）；调过还没对上的隔 POOL_MODE_COOL_S 再调。
-    开共享要求这一轮读到了 worker 状态的池内主机都报了 SHARED_CAP 且 shared_pool 是这个池（读不到状态的主机不核：旧 worker 本来就看不到共享登记，
+    开共享要求这一轮读到了 worker 状态的池内主机都报了 SHARED_CAP 且在领这个池（pure.consumes；读不到状态的主机不核：旧 worker 本来就看不到共享登记，
     它手上在跑的行 pool-mode 逐条清单再核）；没满足就不切，留在整条调度，原因写进 why。切动了（moved 非空）经 records.tell 告诉这几条清单的项目会话。
     返回 (写进 snap.pool.pools[].mode 的 {want, now: whole|shared|mixed, why, lists 共享登记几条}, 这一轮刚搬过登记的清单 {清单路径键}）：
     这一轮读到的登记里它们还是搬之前的样子，tick 这一轮不再按整条去落机、窃取、撤离它们；其余还没转成共享的整条清单照整条的规矩调度
@@ -392,8 +425,8 @@ def _mode_step(pid: str, pcfg: dict, regs: list[dict], by_host: dict[str, dict],
             continue
         if SHARED_CAP not in (st.get("caps") or []):
             lacking.append(f"{hid} 的 worker 还没升级")
-        elif st.get("shared_pool") != pid:
-            lacking.append(f"{hid} 不消费这个池的共享清单（借用、独立或池设置还没下发）")
+        elif not consumes(st, pid):
+            lacking.append(f"{hid} 不消费这个池的共享清单（池设置还没下发）")
     now = "mixed" if shared_q and whole_q else "shared" if shared_q else "whole"
     if want == "whole" and not shared_q:
         mode_at.pop(pid, None)
@@ -437,19 +470,25 @@ def _mode_step(pid: str, pcfg: dict, regs: list[dict], by_host: dict[str, dict],
 
 
 def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict]) -> dict:
-    """共享队列模式下池卡上的统计（#581）：各台此刻认领着几行（claims {主机: 行数}，状态 running 里所在清单在 shared_lists 的）、
+    """共享队列模式下池卡上的统计（#581）：池内各台此刻认领着几行（claims {主机: 行数}，状态 running 里所在清单在 shared_lists 的）、
+    同共享盘借来的主机认领着的（aid {台数 n, 行数 rows}，#671：只给数，池卡对池成员可见，不带借用人与主机名）、
     还没认领的积压共几行（backlog：各台 todo 里这个池的共享清单去掉在跑、冻结与待核验的，按 (项目, 任务) 去重，几台都列也只算一次）。"""
     claims: dict[str, int] = {}
+    aid = {"n": 0, "rows": 0}
     left: set[tuple[str, str]] = set()
     run: set[tuple[str, str]] = set()
     frozen: set[tuple[str, str]] = set()
-    for hid in pcfg["hosts"]:
+    for hid in sorted(by_host):
         st = (by_host.get(hid) or {}).get("status") or {}
-        if st.get("shared_pool") != pid:
+        if not consumes(st, pid):
             continue
         mine = [x for x in st.get("shared_lists") or [] if x.get("pool") == pid]
         n = sum(1 for j in st.get("running") or [] if any(same_list(x, j.get("root"), j.get("queue")) for x in mine))
-        if n:
+        if hid not in pcfg["hosts"]:
+            if n:
+                aid["n"] += 1
+                aid["rows"] += n
+        elif n:
             claims[hid] = n
         for j in st.get("running") or []:
             run.add((str(j.get("project")), str(j.get("name"))))
@@ -457,7 +496,7 @@ def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict]) -> dict:
             if ln.get("shared") == pid:     # 冻结的行（所在主机失联）不算积压：它占着认领，等项目方确认后重试；哪台看到它冻结都算
                 left |= {(str(ln.get("project")), str(n)) for n in ln.get("jobs") or []}
                 frozen |= {(str(ln.get("project")), str(n)) for n in list(ln.get("frozen") or ()) + list(ln.get("verify") or ())}   # 待核验的同样不算（重试前不会跑）
-    return {"claims": claims, "backlog": len(left - run - frozen)}
+    return {"claims": claims, "backlog": len(left - run - frozen), **({"aid": aid} if aid["n"] else {})}
 
 
 def _default_move(to: str, item: dict, pid: str, reason: str) -> None:
@@ -741,8 +780,10 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
     down_state: dict[str, dict] = {k: dict(v) for k, v in (pst.get("down_state") or {}).items() if isinstance(v, dict)}
     mode_at: dict[str, dict] = {k: dict(v) for k, v in (pst.get("mode_at") or {}).items() if isinstance(v, dict)}
 
-    # 1. 更新池内主机连续失联状态（复用 health.link_step 唯一实现，离网 ok=None 清零未判掉线的计数）
-    all_pool_hids = {hid for p in pool_map.values() for hid in p["hosts"]}
+    # 1. 更新池内主机与借来的主机（可能认领共享清单的行，#671）连续失联状态（复用 health.link_step 唯一实现，离网 ok=None 清零未判掉线的计数）：
+    # 失联满 POOL_DOWN_S 的，它认领着的行在 claim_view 里冻结、queue retry --force 收得回；撤离只看池内主机
+    all_pool_hids = {hid for p in pool_map.values() for hid in p["hosts"]} | {
+        hid for hid, h in all_h.items() if not h.get("returned") and PJ._is_direct_borrow(h)}
     for hid in all_pool_hids:
         e = by_host.get(hid)
         if not e:
@@ -1655,6 +1696,8 @@ def mode_text(mode: dict, *, shared: bool) -> str:
     bits = []
     if cl:
         bits.append("认领中 " + "、".join(f"{h} {n} 行" for h, n in sorted(cl.items())))
+    if (mode or {}).get("aid"):
+        bits.append(f"借来的卡 {mode['aid']['n']} 台认领 {mode['aid']['rows']} 行")
     if (mode or {}).get("backlog"):
         bits.append(f"积压 {mode['backlog']} 行")
     if (mode or {}).get("why"):

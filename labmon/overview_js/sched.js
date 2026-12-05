@@ -1018,7 +1018,8 @@ function poolModeText(p) {
   let s = ({shared: "共享队列（池内各台逐行认领）", mixed: "整条与共享混着"})[now] || "整条调度";
   if (now !== want) s += "，正切到" + (p.shared ? "共享队列" : "整条调度");
   const cl = Object.entries(m.claims || {}).sort(([a], [b]) => a < b ? -1 : 1);
-  const bits = [cl.length ? "认领中 " + cl.map(([h, n]) => `${h} ${n} 行`).join("、") : "", m.backlog ? `积压 ${m.backlog} 行` : "", m.why || ""].filter(Boolean);
+  const bits = [cl.length ? "认领中 " + cl.map(([h, n]) => `${h} ${n} 行`).join("、") : "", m.aid ? `借来的卡 ${m.aid.n} 台认领 ${m.aid.rows} 行` : "",
+    m.backlog ? `积压 ${m.backlog} 行` : "", m.why || ""].filter(Boolean);
   return s + (bits.length ? "；" + bits.join("；") : "");
 }
 function poolPage() {
