@@ -584,7 +584,8 @@ def notify_sessions(commit: str, commits: list[str], files: list[str], *,
 
 def reports_deployed(before: float) -> str:
     """核对全部通过后经 POST /api/report/deployed 把 before 之前标为已修复的问题报告推进为已部署、告诉报告人（#657）；
-    回结论里的一行（推进了几份、还有几份待处理及其中超过 REPORT_STALE_S 的，给总控看积压），都没有时回空串。失败只写一行，不改变部署结论。"""
+    回结论里的一行（推进了几份、还有几份待处理及其中超过 REPORT_STALE_S 的，给总控看积压）；都没有也写一行，总控分得清“没有积压”与“没调接口”（#686）。
+    失败只写一行，不改变部署结论。"""
     try:
         code, body = http("POST", "/api/report/deployed", timeout=30, body={"before": round(before, 3)})
         d = json.loads(body) if body else {}
@@ -595,12 +596,8 @@ def reports_deployed(before: float) -> str:
         say(f"警告：推进问题报告失败（不影响部署）：{msg}")
         return f"问题报告：推进为已部署失败（不影响部署）：{msg}"
     n, pend, stale = d.get("advanced") or 0, d.get("pending") or 0, d.get("stale") or 0
-    if not (n or pend):
-        return ""
-    parts = [f"{n} 份推进为已部署并已告诉报告人"] if n else []
-    if pend:
-        parts.append(f"待处理 {pend} 份" + (f"（超过 {REPORT_STALE_S // 86400} 天 {stale} 份，总控补写处置回执）" if stale else ""))
-    return "问题报告：" + "；".join(parts)
+    return ("问题报告：" + (f"{n} 份推进为已部署并已告诉报告人" if n else "没有要推进为已部署的")
+            + f"；待处理 {pend} 份" + (f"（超过 {REPORT_STALE_S // 86400} 天 {stale} 份，总控补写处置回执）" if stale else ""))
 
 
 def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | None = None) -> tuple[int, list[str]]:
@@ -711,8 +708,7 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
             tell_note = f"（通知会话失败，不影响部署：{msg}）"
     if not fail:
         say("推进问题报告")
-        if (line := reports_deployed(pulled)):
-            out.append(line)
+        out.append(reports_deployed(pulled))
     out.append(f"结论：核对全部通过{tell_note}。" if not fail else f"结论：{len(fail)} 项核对没过，不报完成：查原因或回退。")
     return (1 if fail else 0), head(u["old"], u["new"], u["commits"], MAX_LINES - len(out)) + out
 

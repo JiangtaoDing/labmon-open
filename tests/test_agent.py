@@ -2295,6 +2295,56 @@ class AgentWindowsNoWindowTest(unittest.TestCase):
                 self.assertEqual(kw.get("creationflags"), 0x08000000, f"未传 CREATE_NO_WINDOW：{cmd}")
 
 
+class AgentWorkerHandoffTest(unittest.TestCase):
+    """#686：--replace 拉起时新 worker 等旧的做完这一轮、退出后才写 worker.pid；核对按 pid 文件换成新 PID 为准，与 workerctl 同一口径。"""
+
+    def _start(self, td: str, handoff_after: int | None) -> tuple[dict, int]:
+        """旧 worker PID 100 在跑；run 让旧的退出、删 pid 文件，第 handoff_after 次 sleep 时新 worker（PID 200）写 pid（None：一直不交接）。"""
+        wh = Path(td) / "wh"
+        hdir = wh / "hosts" / "win-ag"
+        hdir.mkdir(parents=True)
+        (wh / "labmon_worker.py").write_text("# worker\n", encoding="utf-8")
+        pidf = hdir / "worker.pid"
+        pidf.write_text("100", encoding="utf-8")
+        ag = LA.LabmonAgent(["https://127.0.0.1:8765"], "win-ag", "lma_test", data_root=td, worker_home=str(wh))
+        sleeps = []
+
+        def fake_run(cmd, **kw):
+            r = mock.Mock(returncode=0, stderr="")
+            if cmd[2] == "ls":
+                p = pidf.read_text(encoding="utf-8").strip() if pidf.exists() else ""
+                r.stdout = f"worker：运行中 PID {p}（状态 12-04 10:00:00）\n" if p else "worker：未运行\n"
+            else:
+                if handoff_after is not None:
+                    pidf.unlink()
+                r.stdout = ""
+            return r
+
+        def fake_sleep(s):
+            sleeps.append(s)
+            if handoff_after is not None and len(sleeps) == handoff_after:
+                pidf.write_text("200", encoding="utf-8")
+
+        with mock.patch.object(ag, "ensure_bundle", return_value=(True, "")), \
+                mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(LA.time, "sleep", side_effect=fake_sleep):
+            return ag._op_worker_start({"worker_home": str(wh)}), len(sleeps)
+
+    def test_handoff_gap_waits_for_new_pid(self):
+        with tempfile.TemporaryDirectory() as td:
+            res, n = self._start(td, handoff_after=2)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("PID 200", res["out"])
+
+    def test_old_pid_still_running_is_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            res, n = self._start(td, handoff_after=None)
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["rc"], 3)
+        self.assertIn("旧 worker（PID 100）", res["error"])
+        self.assertEqual(n, LA.START_WAIT_S + 1)        # 每秒看一次 pid 文件，等满后再隔 START_CHECK_S 看 ls
+
+
 class AgentSyncWakePrecisionTest(unittest.TestCase):
     """Issue #542：Agent 周期 sync 仅在状态跃迁时精确唤醒 overview 与对应项目，例行心跳不触发全量唤醒。"""
 

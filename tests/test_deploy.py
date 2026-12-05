@@ -288,7 +288,7 @@ class DeployTest(unittest.TestCase):
         r_none = self.rig(files=[], commits=[])
         rc, out = r_none.run()
         self.assertEqual((rc, len(r_none.reports)), (0, 1))
-        self.assertFalse([l for l in out if l.startswith("问题报告")], out)      # 没推进、没积压时不占一行
+        self.assertIn("问题报告：没有要推进为已部署的；待处理 0 份", out)      # #686：没推进、没积压也写一行，总控分得清没调接口
 
         r_fail = self.rig(files=["labmon/serve.py"])
         r_fail.reports_resp = (404, b'{"error": "not found"}')
@@ -505,7 +505,8 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertLessEqual(len(out), 15, "\n".join(out))
         text = "\n".join(out)
-        self.assertIn("另 6 个", text)
+        self.assertIn("另 7 个", text)                 # 「问题报告」一行总在（#686），提交少列一个
+        self.assertIn("问题报告：", text)
         self.assertIn("核对 HTML 文档 docs/workflow.html", text)
         self.assertIn("在内置浏览器里核对改动处（labmon/overview.html、labmon/common.js；", text)
 
@@ -616,6 +617,24 @@ class DeployTest(unittest.TestCase):
         r = self.rig(files=[], hosts=hosts)
         r.run()
         self.assertFalse([c for c in r.calls if c.startswith("start")], "补上了就不再拉")
+
+    def test_reports_advanced_on_retry_after_failed_run(self):
+        """#686：上次改了 worker、拉起没过（不推进问题报告）；这次 main 没有新提交、只补拉起与核对，全部通过：照样推进，
+        before 取这次拉代码前的时刻（晚于上次那批的拉取，那批里已修复的都在），结论里有「问题报告」一行。"""
+        hosts = [{"id": "a", "auto": True, "status": {"t": 1}, "worker_up": True, "age": 5}]
+        r = self.rig(files=["labmon/labmon_worker.py"], hosts=hosts)
+        r.worker_start = lambda hid: (r.calls.append(f"start {hid}"), (3, "worker：未运行\n"))[1]
+        rc, out = r.run()
+        self.assertEqual((rc, r.reports), (1, []), out)
+        self.assertFalse([l for l in out if l.startswith("问题报告")], out)
+        r = self.rig(files=[], hosts=hosts)
+        r.reports_resp = (200, json.dumps({"advanced": 1, "pending": 0, "stale": 0}).encode())
+        t0 = r.t
+        rc, out = r.run()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("main 没有新提交（aaa1111），只核对", out)
+        self.assertEqual(r.reports, [{"before": t0}])
+        self.assertIn("问题报告：1 份推进为已部署并已告诉报告人；待处理 0 份", out)
 
     def test_collect_failed_worker_update_kept(self):
         """改了 worker、重启了但采集没完成（504）：一台也没拉起，记下全部要补；下次跑（main 没有新提交）补拉起（Codex 审查）。"""

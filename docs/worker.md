@@ -11,7 +11,7 @@
 `start`、`stop`、`limit` 要管理员的 `admin` 令牌（`labmon login --admin`；`start` 只在内网入口），实验会话的 `project` 令牌做不了（[api.md「命令行」](api.md#命令行162)）：
 
 ```bash
-labmon worker start 29                                   # 部署 main 上已提交的版本（工作区没提交的、分支上没合并的都不带）并拉起；已在跑则无缝替换（任务不受影响）；3 秒后不在就报失败（退出码 3，附 worker.log 末尾）
+labmon worker start 29                                   # 部署 main 上已提交的版本（工作区没提交的、分支上没合并的都不带）并拉起；已在跑则无缝替换（任务不受影响）：等旧 worker 做完这一轮、把 worker.pid 交给新 worker（最多 60 秒），再隔 3 秒看它在不在；不在、或 60 秒还是旧的，就报失败（退出码 3，附 worker.log 末尾）
 labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--gpus 0,1] [--stop term]
                                                           # 登记一条队列：ROOT 是服务器上的绝对路径，JOBS 相对 ROOT；
                                                           # --project 必写（不写报错退出），是 monitor.toml 的 id：暂停、优先、借卡的

@@ -50,6 +50,8 @@ DEFAULT_DATA_ROOT = "~/.local/share/labmon/work"
 DEFAULT_INTERVAL = 15
 POLL_TIMEOUT_S = 25
 START_CHECK_S = 3
+START_WAIT_S = 20       # 有旧 worker 时最多等多久让它把 worker.pid 交给新 worker（#686；看板侧 agent.START_TIMEOUT_S 留出这段）
+LS_PID_RE = re.compile(r"^worker：运行中 PID (\d+)")
 ALIVE_CHECK_S = 60      # 状态过期时至多隔多久核实一次 worker 进程在不在（#599）
 JOB_LOG_MAX_BYTES = 64 * 1024
 SYNC_GZIP_THRESHOLD = 64 * 1024    # 请求体超过 64 KiB 时自动启用 gzip 压缩传输
@@ -1631,6 +1633,7 @@ class LabmonAgent:
         deploy = p.get("deploy", True)
         wpath = os.path.join(wh, "labmon_worker.py")
         want_sha = p.get("bundle_sha")
+        old_pid = ""
         if deploy == "if_missing":
             if not os.path.isfile(wpath):
                 ok, msg = self.ensure_bundle(expected_sha=want_sha, force=True)
@@ -1644,19 +1647,37 @@ class LabmonAgent:
             ok, msg = self.ensure_bundle(expected_sha=want_sha, force=bool(want_sha and want_sha != self._bundle_sha) or not os.path.isfile(wpath))
             if not ok:
                 return {"ok": False, "rc": 1, "out": msg, "error": msg}
+            r_ls = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False, **_no_window_kwargs())
+            old = LS_PID_RE.match((r_ls.stdout or "").strip())     # 在跑的旧 worker：--replace 要等它交接（#686）
+            old_pid = old.group(1) if old else ""
             cmd = [py, wpath, "run", "--host", hid, "--replace", "--daemon"]
         if p.get("standalone", True):
             cmd.append("--standalone")
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False, **_no_window_kwargs())
         if r.returncode != 0:
             return {"ok": False, "rc": r.returncode, "out": r.stdout + r.stderr, "error": (r.stderr or r.stdout).strip()}
+        # 拉起核对（#686，与 workerctl.run_out("start") 的远端脚本同一口径）：新 worker 等旧的做完这一轮、退出后才写 worker.pid，
+        # 其间 ls 报“未运行”；有旧 worker 就等 pid 文件换成别的 PID，最多 START_WAIT_S 秒，再隔 START_CHECK_S 秒看 ls，“运行中”且不是旧 PID 才算成了
+        pidf = os.path.join(wh, "hosts", hid, "worker.pid")
+        for _ in range(START_WAIT_S if old_pid else 0):
+            try:
+                with open(pidf, encoding="utf-8") as f:
+                    now_pid = f.read().strip()
+            except OSError:
+                now_pid = ""
+            if now_pid and now_pid != old_pid:
+                break
+            time.sleep(1)
         time.sleep(START_CHECK_S)
         r_chk = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False, **_no_window_kwargs())
         out = (r_chk.stdout or "") + (r_chk.stderr or "")
-        if out.strip().startswith("worker：运行中"):
+        m = LS_PID_RE.match(out.strip())
+        stuck = bool(old_pid and m and m.group(1) == old_pid)
+        if out.strip().startswith("worker：运行中") and not stuck:
             return {"ok": True, "rc": 0, "out": out}
         tail = "\n".join(self._read_log_tail(os.path.join(wh, "hosts", hid, "worker.log"), 12))
-        return {"ok": False, "rc": 3, "out": out + ("\n---- worker.log 末尾\n" + tail if tail else ""), "error": "worker 拉起后未保持运行"}
+        why = "旧 worker（PID %s）%d 秒内没交接给新 worker（新 worker 等它做完这一轮退出）" % (old_pid, START_WAIT_S) if stuck else "worker 拉起后未保持运行"
+        return {"ok": False, "rc": 3, "out": out + ("\n---- worker.log 末尾\n" + tail if tail else "") + ("\n---- " + why if stuck else ""), "error": why}
 
     def _op_worker_stop(self, p: dict) -> dict:
         wh, py, env = self._worker_script(p)

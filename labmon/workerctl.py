@@ -111,6 +111,8 @@ def via(hid: str, home: str | tuple | None = None) -> dict:
 
 DEPLOY_REF = "main"     # 部署到服务器上的只取这个分支：在分支的 worktree 里跑 labmon 也不会把没合并的版本推上去
 START_CHECK_S = 3       # 拉起 worker 后隔多久看它还在不在（启动即崩的报“拉起失败”）
+START_WAIT_S = 60       # 有旧 worker 时最多等多久让它交接（新 worker 等旧的做完这一轮、退出后才写 worker.pid，#686）；
+                        # 超过 worker.TICK_SLOW_S（60 秒）的一轮本身就算慢
 
 
 def committed(name: str) -> str:
@@ -787,8 +789,25 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         # 最后后台拉起（--replace 让旧 worker 退出、由新进程接管任务）。后台那句单独写、不接在 cd 或 && 后面，否则 ssh 会挂到进程结束。
         # deploy="if_missing"（主服务后台自动拉起 member_auto，#224）：远端已有 labmon_worker.py 时绝不覆盖共享盘代码也不 --replace，
         # 仅在首次尚未安装时落地 main 已提交版本，彻底将常规自动拉起与管理员内网代码升级分离。
-        # START_CHECK_S 秒后看它还在不在：启动即崩的（输出接的是 /dev/null）带上 worker.log 末尾、退出码 3，调用方报“拉起失败”而不是“已拉起”
+        # 拉起核对（#686）：拉起前记下在跑的旧 worker 的 PID；有旧的就等 worker.pid 换成别的 PID（--replace 时新 worker 等旧的做完这一轮、
+        # 退出并删掉 pid 文件后才写自己的，其间 ls 报“未运行”，日志末尾是旧 worker 的告别行），最多 START_WAIT_S 秒；
+        # 再隔 START_CHECK_S 秒看 ls：“运行中”且 PID 不是旧的才算拉起成了。启动即崩（输出接的是 /dev/null）与旧的没交接出去，
+        # 都带上 worker.log 末尾、退出码 3，调用方报“拉起失败”而不是“已拉起”。没有旧 worker 的不等（$old 为空时第一个分支匹配不上：运行中总带 PID）。
         log = shell_path(f"{home.rstrip('/')}/hosts/{hid}/worker.log")
+        pidf = shell_path(f"{home.rstrip('/')}/hosts/{hid}/worker.pid")
+        old_pid = f'old=$(cat {pidf} 2>/dev/null); case "$old" in ""|*[!0-9]*) old=;; *) kill -0 "$old" 2>/dev/null || old=;; esac\n'
+        check = (
+            f'if [ -n "$old" ]; then i=0; while [ "$i" -lt {START_WAIT_S} ]; do '
+            f'n=$(cat {pidf} 2>/dev/null); [ -n "$n" ] && [ "$n" != "$old" ] && break; sleep 1; i=$((i+1)); done; fi\n'
+            f"sleep {START_CHECK_S}; o=$({w} ls --host {hq}); echo \"$o\"\n"
+            f'case "$o" in\n'
+            f'  "worker：运行中 PID $old"|"worker：运行中 PID $old"[!0-9]*) '
+            f"echo '---- worker.log 末尾'; tail -n 12 {log}; "
+            f'echo "---- 旧 worker（PID $old）{START_WAIT_S} 秒内没交接给新 worker（新 worker 等它做完这一轮退出）"; exit 3;;\n'
+            f"  worker：运行中*) ;;\n"
+            f"  *) echo '---- worker.log 末尾'; tail -n 12 {log}; exit 3;;\n"
+            f"esac"
+        )
         hq_home = shell_path(home.rstrip("/"))
         b64, pkg_names = worker_bundle()
         if pkg_names:
@@ -816,15 +835,14 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
                 f"fi\n"
                 f"o=$({w} ls --host {hq} 2>/dev/null)\n"
                 f"case \"$o\" in worker：运行中*) echo \"$o\"; exit 0;; esac\n"
+                + old_pid +
                 f"if {w} run --help 2>&1 | grep -q -- --daemon; then\n"
                 f"  {w} run --host {hq} --daemon{sh}{sa}\n"
                 f"elif command -v setsid >/dev/null 2>&1; then\n"
                 f"  setsid nohup {w} run --host {hq}{sh}{sa} > /dev/null 2>&1 < /dev/null &\n"
                 f"else\n"
                 f"  nohup {w} run --host {hq}{sh}{sa} > /dev/null 2>&1 < /dev/null &\n"
-                f"fi\n"
-                f"sleep {START_CHECK_S}; o=$({w} ls --host {hq}); echo \"$o\"\n"
-                f"case \"$o\" in worker：运行中*) ;; *) echo '---- worker.log 末尾'; tail -n 12 {log}; exit 3;; esac"
+                f"fi\n" + check
             )
         else:
             remote = (
@@ -833,9 +851,8 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
                 f'mv "$d/ka.sh" {hq_home}/ka.sh && '
                 f'mv "$d/labmon_worker.py" {hq_home}/labmon_worker.py); then rm -rf "$d"; exit 1; fi\n'
                 f'rm -rf "$d"\n'
-                f"{w} run --host {hq} --replace --daemon{sh}{sa}\n"
-                f"sleep {START_CHECK_S}; o=$({w} ls --host {hq}); echo \"$o\"\n"
-                f"case \"$o\" in worker：运行中*) ;; *) echo '---- worker.log 末尾'; tail -n 12 {log}; exit 3;; esac"
+                + old_pid +
+                f"{w} run --host {hq} --replace --daemon{sh}{sa}\n" + check
             )
         rc, out = ssh(h, remote, b64)
         dirty = subprocess.run(["git", "-C", str(HERE), "diff", "--quiet", DEPLOY_REF, "--", "labmon_worker.py", "worker", "ka.sh"]).returncode

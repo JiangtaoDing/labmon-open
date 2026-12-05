@@ -59,6 +59,75 @@ class StartTest(unittest.TestCase):
                 if rel.startswith("worker/"):
                     self.assertEqual((d / "alice" / "labmon" / rel).read_text(), body)
 
+    def _handoff(self, d: Path, run_sh: str, *, check_s: float, wait_s: int) -> tuple[int, str, int]:
+        """#686：--replace 交接的假环境。旧 worker 是一个活着的 sleep，PID 写在 worker.pid；假 python 的 ls 按 pid 文件里的进程在不在报，
+        run 在后台跑 run_sh（$0 是 pid 文件、$1 是 worker.log）。返回 (退出码, 输出, 旧 PID)，后台进程在用例结束时收掉。"""
+        import base64
+        import io
+        import signal
+        import tarfile
+        wh = d / "alice" / "labmon"
+        hdir = wh / "hosts" / "here"
+        hdir.mkdir(parents=True)
+        pidf, log = hdir / "worker.pid", hdir / "worker.log"
+        log.write_text("worker 启动 PID=1\n")
+        old = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (old.kill(), old.wait()))
+        pidf.write_text(str(old.pid))
+
+        def kill_new():
+            p = pidf.read_text().strip() if pidf.exists() else ""
+            if p.isdigit() and int(p) != old.pid:
+                try:
+                    os.kill(int(p), signal.SIGKILL)
+                except OSError:
+                    pass
+        self.addCleanup(kill_new)
+        py = d / "py"
+        py.write_text("#!/bin/sh\n"
+                      f"pidf={pidf}; log={log}\n"
+                      'case "$2" in\n'
+                      '  ls) p=$(cat "$pidf" 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "worker：运行中 PID $p"; '
+                      'else echo "worker：未运行"; fi; exit 0;;\n'
+                      f"  run) sh -c '{run_sh}' \"$pidf\" \"$log\" >/dev/null 2>&1 </dev/null & exit 0;;\n"
+                      "esac\n")
+        py.chmod(0o755)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name in ("labmon_worker.py", "ka.sh"):
+                ti = tarfile.TarInfo(name)
+                ti.size = 2
+                tf.addfile(ti, io.BytesIO(b"#\n"))
+        h = {"id": "here", "worker_home": str(wh), "python": str(py), "shared": []}
+        with mock.patch.object(workerctl, "host_conf", return_value=h), \
+                mock.patch.object(workerctl.LS, "need"), \
+                mock.patch.object(workerctl, "worker_bundle", return_value=(base64.b64encode(buf.getvalue()).decode(), [])), \
+                mock.patch.object(workerctl, "START_CHECK_S", check_s), \
+                mock.patch.object(workerctl, "START_WAIT_S", wait_s):
+            rc, out = workerctl.run_out("start", "here", [])
+        return rc, out, old.pid
+
+    def test_replace_handoff_gap_is_not_failure(self):
+        """#686：--replace 时旧 worker 做完这一轮才退出、删掉 pid 文件，新 worker 等它消失后才写自己的 PID；
+        核对那一刻落在这段空档里（ls 未运行、日志末尾是旧 worker 的告别行）不算拉起失败：等 pid 文件换成新 PID 再看。"""
+        no_git_env(self)
+        with tempfile.TemporaryDirectory() as td:
+            gap = ('sleep 0.3; rm -f "$0"; echo "worker 退出（运行中的任务继续跑，下次启动时接管）" >> "$1"; '
+                   'sleep 1.5; echo $$ > "$0"; exec sleep 60')
+            rc, out, old = self._handoff(Path(td).resolve(), gap, check_s=0.8, wait_s=10)
+            self.assertEqual(rc, 0, out)
+            self.assertRegex(out, r"worker：运行中 PID \d+")
+            self.assertNotIn(f"PID {old}", out)
+
+    def test_replace_without_handoff_is_failure(self):
+        """#686：旧 worker 一直没把 pid 文件交出去（新 worker 启动即崩、或旧的这一轮做不完），ls 看到的“运行中”是旧 PID：报拉起失败，写明没交接。"""
+        no_git_env(self)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, old = self._handoff(Path(td).resolve(), "exit 0", check_s=0.1, wait_s=1)
+            self.assertEqual(rc, 3, out)
+            self.assertIn(f"worker：运行中 PID {old}", out)
+            self.assertIn(f"旧 worker（PID {old}）1 秒内没交接给新 worker", out)
+
     def test_worker_environment_uses_explicit_host_paths(self):
         """路径可含空格或 shell 字符，按 shell 参数转义。"""
         import shlex
