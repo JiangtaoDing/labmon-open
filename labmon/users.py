@@ -9,8 +9,8 @@
 读改写整段互斥（_edit：进程内锁 + 旁边 users.lock 上的 flock；看板服务与命令行 labmon user 会同时改）；读按 inode、修改时刻、大小缓存（_read），
 每次请求都查、改了就重读，所以吊销、撤管理员下一次请求就生效。
 
-作用域（SCOPES）：read 只读；project 项目的写操作（立即采集、调度、登记、归档、改配置），含 read；deploy 部署核对（读与立即采集），含 read；
-backup 备份（#163），含 read；reports 只读问题报告元数据（#200）；admin 全部，1 小时过期。另有只给浏览器会话的 account：改自己的口令、管自己的令牌（令牌不能再造令牌）。
+作用域（SCOPES）：read 只读；project 项目的写操作（立即采集、调度、登记、归档、改配置），含 read；deploy 部署核对（读与立即采集，核对通过后推进问题报告为已部署，#657），含 read；
+backup 备份（#163），含 read；reports 总控的等待：读问题报告元数据（#200），按已关闭的公开单号把回执推进为已修复（#657）；admin 全部，1 小时过期。另有只给浏览器会话的 account：改自己的口令、管自己的令牌（令牌不能再造令牌）。
 实际权限 = 令牌的作用域（会话取角色的全部）∩ 角色能做的（ROLE_SCOPES：管理员全部，普通用户只读与项目）。
 普通用户的项目写操作另按对象核（#167）：只能动自己是主人的项目（owns，owner_of），只能用主机清单里列着他的主机（may_host，config.host_users），
 清单登记按全局快照的 regs 认是谁的（need_reg、need_list）；serve.Handler._own 按路由表的 own 列调这几个。看的也只有自己的（access、view、visible）。
@@ -61,7 +61,7 @@ PW_MIN = 8
 COOKIE = "labmon_s"
 SCOPES = {"read": "只读", "project": "项目", "deploy": "部署", "backup": "备份", "reports": "问题报告", "admin": "管理员"}
 SCOPE_HELP = {"read": "看页面与数据（GET）", "project": "项目的写操作：立即采集、调度的优先与暂停、搬与移除登记、项目配置、归档与恢复、提交问题报告",
-              "deploy": "部署脚本：读数据、立即采集", "backup": "备份脚本：读数据、取冷备（GET /api/admin/backup，#163）", "reports": "总控的等待：只读报告编号、报告人和提交时间", "admin": "全部，含账号与平台操作；1 小时过期"}
+              "deploy": "部署脚本：读数据、立即采集、核对通过后把已修复的问题报告推进为已部署", "backup": "备份脚本：读数据、取冷备（GET /api/admin/backup，#163）", "reports": "总控的等待：读报告编号、报告人和提交时间，按已关闭的公开单号把已采纳的报告推进为已修复", "admin": "全部，含账号与平台操作；1 小时过期"}
 IMPLIES = {"read": {"read"}, "project": {"project", "read"}, "deploy": {"deploy", "read"}, "backup": {"backup", "read"}, "reports": {"reports"}, "admin": set(SCOPES)}
 ACCOUNT = "account"
 ROLES = {"admin": "管理员", "user": "普通用户"}

@@ -2169,11 +2169,21 @@ _ASSET_CACHE: tuple[tuple, dict[str, tuple[bytes, bytes, str]], dict[str, str], 
 _INLINE_CACHE: dict[str, tuple[tuple, str]] = {}
 
 
+_PY_SLOT = re.compile(r"/\*__PY:([a-z_]+)__\*/null")
+
+
+def _py_consts() -> dict[str, str]:
+    """页面脚本里 /*__PY:<名>__*/null 换成的 Python 常量（JSON）：后端唯一定义的取值表，页面不另写一份（#657）。"""
+    from .records import REPORT_PENDING_LABEL, REPORT_TRIAGE
+    return {"report_triage": json.dumps({"statuses": [list(x) for x in REPORT_TRIAGE], "pending": REPORT_PENDING_LABEL}, ensure_ascii=False)}
+
+
 def _read_pkg_js(rel: str) -> str:
     p = (HERE / rel).resolve()
     if not p.is_relative_to(HERE) or not p.is_file():
         raise FileNotFoundError(f"找不到内联脚本：{rel}")
-    return p.read_text(encoding="utf-8")
+    consts = _py_consts()
+    return _PY_SLOT.sub(lambda m: consts[m.group(1)], p.read_text(encoding="utf-8"))
 
 
 def _inline_js(html: str) -> str:
@@ -2206,6 +2216,7 @@ def _compute_ui_version(sources: list[Path] | None = None) -> str:
         h.update(b"\0")
         h.update(p.read_bytes())
         h.update(b"\0")
+    h.update(json.dumps(_py_consts(), sort_keys=True).encode("utf-8"))     # 注入页面的后端常量变了也算前端变了
     return h.hexdigest()[:12]
 
 

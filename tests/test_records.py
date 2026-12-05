@@ -746,6 +746,42 @@ class StateCacheBudgetAndRecordsTriage530Test(unittest.TestCase):
         hit_q2 = RC.records(cat="report")
         self.assertEqual(hit_q2[0]["triage"]["note"], "缓存预算修复")
 
+    def test_report_advance_sources_and_backlog(self):
+        """#657：已修复只从 accepted / duplicate 且单号在已关闭集合里推进；已部署只从 fixed、按标为已修复的时刻对 before；
+        旧五种回执原样可读（新表的子集）；待处理与超期只算没有回执的。"""
+        now = time.time()
+        st = {"a": "accepted", "d": "duplicate", "o": "out_of_scope", "n": "need_info", "x": "accepted"}
+        RC.log_events([{"kind": "report", "report_id": f"R-{k}", "reporter": "amy", "msg": f"R-{k} · amy：现象{k}"} for k in [*st, "p", "q"]],
+                      t=now - 3 * 86400)
+        RC.log_events([{"kind": "report", "report_id": "R-new", "reporter": "amy", "msg": "R-new · amy：刚报的"}], t=now - 60)
+        RC.log_events([{"kind": "report_triage", "report_id": f"R-{k}", "reporter": "amy", "status": s, "by": "boss",
+                        "issue": 9 if k != "x" else 10, "msg": "旧回执"} for k, s in st.items()], t=now - 86400)
+        self.assertEqual({r["report_id"]: r["triage"]["status"] for r in RC.records(cat="report") if r.get("triage")}, {f"R-{k}": s for k, s in st.items()})
+        res = RC.advance_reports("fixed", by="boss", issues=[9], t=now - 100)
+        self.assertEqual(sorted(res["advanced"]), ["R-a", "R-d"])
+        self.assertEqual((res["pending"], res["stale"]), (3, 2))       # R-p、R-q 超过 2 天，R-new 没有
+        self.assertEqual(RC.advance_reports("fixed", by="boss", issues=[9])["advanced"], [])
+        with mock.patch("labmon.service.notify"):
+            self.assertEqual(RC.advance_reports("deployed", by="boss", before=now - 200)["advanced"], [])
+            self.assertEqual(sorted(RC.advance_reports("deployed", by="boss", before=now)["advanced"]), ["R-a", "R-d"])
+        got = {r["report_id"]: r["triage"] for r in RC.records(cat="report") if r.get("triage")}
+        self.assertEqual((got["R-a"]["status"], got["R-a"]["issue"], got["R-o"]["status"], got["R-x"]["status"]),
+                         ("deployed", 9, "out_of_scope", "accepted"))
+        with self.assertRaises(ValueError):
+            RC.advance_reports("closed", by="boss")
+        with self.assertRaises(ValueError):
+            RC.advance_reports("deployed", by="boss")
+
+    def test_report_triage_single_definition(self):
+        """#657：处置状态只在 records.REPORT_TRIAGE 定义；页面经 collect._read_pkg_js 注入，common.js 里不另写文字。"""
+        src = (Path(ROOT) / "labmon" / "common.js").read_text(encoding="utf-8")
+        for _, lab, _ in RC.REPORT_TRIAGE:
+            self.assertNotIn(f'"{lab}"', src, lab)
+        js = C._read_pkg_js("common.js")
+        self.assertNotIn("/*__PY:", js)
+        self.assertIn(json.dumps([list(x) for x in RC.REPORT_TRIAGE], ensure_ascii=False), js)
+        self.assertEqual(RC.REPORT_TRIAGE_STATUSES[:4], ("accepted", "fixed", "deployed", "closed"))
+
 
 if __name__ == "__main__":
     unittest.main()

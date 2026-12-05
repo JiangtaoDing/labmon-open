@@ -22,6 +22,10 @@
 - 报告经 labmon CLI 只读获取（`labmon report --list`），另一份已见列表记报告编号。无令牌时只查 Issue。脚本自身支持 Python 3.8+。
 - 看板不认报告令牌（labmon 退出码 4：无效、过期、吊销、作用域不够、令牌文件读不了）不重试：打完本轮新条目，
   往 stderr 说原因与重建办法，退出码 3（AUTH_RC）。总控按 AGENTS.md 非 0 不重挂，先换令牌（#658）。
+- 有令牌时，每轮把 gh 看到的“以 completed 关闭”的单号经 `labmon report fixed` 交给看板：
+  看板把关联这些单号的已采纳、重复报告推进为已修复（#657）。推进是幂等的、没推进时不写记录；集合没变也照交，
+  因为管理员可能事后才把报告归并到早已关闭的单，只看 GitHub 一侧的变化会漏掉它。这一路任何失败（含令牌被拒）都只按 FAIL_SAY 提示、下轮重交，
+  不挡新 Issue 与新报告；令牌被拒由读报告那一路发现并退出。
 """
 from __future__ import annotations
 
@@ -89,7 +93,7 @@ def save_seen(path: Path, seen: set) -> None:
 def gh_issues() -> list:
     """本仓库的全部 Issue（不含 PR）；gh 出错抛 RuntimeError。"""
     cmd = ["gh", "issue", "list", "--repo", REPO, "--state", "all", "--limit", "1000",
-           "--json", "number,title,state,labels,author,createdAt,url"]
+           "--json", "number,title,state,stateReason,labels,author,createdAt,url"]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=GH_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -143,18 +147,36 @@ def board_reports(token: Path) -> list:
         raise RuntimeError("读取报告失败") from e
 
 
+def board_fixed(token: Path, closed: set) -> None:
+    """把已关闭（completed）的单号交给看板，关联它们的已采纳报告推进为已修复（#657）。匹配在看板里做，这里拿不到报告编号。"""
+    try:
+        r = subprocess.run(["labmon", "report", "fixed", "--token-file", str(token), *map(str, sorted(closed))],
+                           capture_output=True, text=True, timeout=GH_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError("推进已修复失败") from e
+    if r.returncode:            # 令牌被拒也只当一般失败：读报告那一路会发现并退出，这一路不单独停下
+        last = (r.stderr or "").strip().splitlines()
+        raise RuntimeError(f"推进已修复退出码 {r.returncode}：{last[-1] if last else '—'}")
+
+
+def closed_done(issues: list) -> set:
+    """以 completed 关闭的单号：PR 用 Closes 关单、急修事后关单都是这种；not planned 关的不算。"""
+    return {x["number"] for x in issues if x.get("state") == "CLOSED" and x.get("stateReason") == "COMPLETED"}
+
+
 def new_issues(path: Path, seen: set | None) -> tuple:
+    """返回 (新 Issue, 已见, 已关闭（completed）的单号)。"""
     seen = merge_seen(path, seen)
     issues = gh_issues()
     if seen is None:
         seen = {x["number"] for x in issues}
         save_seen(path, seen)
-        return [], seen
+        return [], seen, closed_done(issues)
     unseen = [x for x in issues if x["number"] not in seen]
     if unseen:      # 已关的一并记为已见、不报：停久了重挂时只报还开着的（#658）
         seen = merge_seen(path, seen | {x["number"] for x in unseen})
         save_seen(path, seen)
-    return sorted((x for x in unseen if x.get("state") != "CLOSED"), key=lambda x: x["number"]), seen
+    return sorted((x for x in unseen if x.get("state") != "CLOSED"), key=lambda x: x["number"]), seen, closed_done(issues)
 
 
 def new_reports(path: Path, token: Path) -> list:
@@ -170,15 +192,22 @@ def new_reports(path: Path, token: Path) -> list:
 
 def wait(every: float, path: Path, report_token: Path | None = None) -> int:
     seen = None
+    closed = None          # 这轮 gh 看到的已关闭（completed）单号，每轮都交给看板（#657）
 
     def check_issues():
-        nonlocal seen
-        rows, seen = new_issues(path, seen)
+        nonlocal seen, closed
+        rows, seen, closed = new_issues(path, seen)
         return rows
+
+    def check_fixed():             # 单列一路：失败照常按 FAIL_SAY 提示、下轮重交，不挡新报告
+        if closed:                 # 还没有关掉的单就没什么可交
+            board_fixed(report_token, closed)
+        return []
 
     checks = [("gh", check_issues)]
     if report_token:
         checks.append(("看板", lambda: new_reports(path.with_name(path.stem + "-reports.json"), report_token)))
+        checks.append(("看板推进已修复", check_fixed))
     failed = {}       # source -> [开始失败的时刻, 上次说的时刻, 最近的原因]
     while True:
         found, denied = {}, None

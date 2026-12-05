@@ -81,6 +81,8 @@ class Rig:
         self.tok, self.me = "lm_部署令牌", 200   # 部署令牌（#160）与看板认不认它（/api/me 的状态码）
         self.tells: list[dict] = []             # 记下发给 POST /api/deploy/tell 的请求体
         self.tell_resp: tuple[int, bytes] = (200, json.dumps({"notified": ["p1"], "skipped": [], "msg": "已通知 1 个活跃项目"}).encode())
+        self.reports: list[dict] = []           # 记下发给 POST /api/report/deployed 的请求体（#657）
+        self.reports_resp: tuple[int, bytes] = (200, json.dumps({"advanced": 0, "pending": 0, "stale": 0}).encode())
 
     # ---- 假的外部动作 ----
     def git(self, *a):
@@ -129,6 +131,9 @@ class Rig:
         if method == "POST" and path == "/api/deploy/tell":
             self.tells.append(dict(body or {}))
             return self.tell_resp
+        if method == "POST" and path == "/api/report/deployed":
+            self.reports.append(dict(body or {}))
+            return self.reports_resp
         raise AssertionError(f"没想到的请求 {method} {path}")
 
     def kickstart(self):
@@ -267,6 +272,33 @@ class DeployTest(unittest.TestCase):
         rc, out = r_bad.run()
         self.assertEqual(rc, 1, out)
         self.assertEqual(r_bad.tells, [])
+
+    def test_reports_deployed_after_checks_pass(self):
+        """#657：核对全部通过才推进问题报告（没新提交、--no-notify 也推进），before 是拉代码前的时刻；积压写进结论；失败只写一行、不改结论；核对没过不推进。"""
+        r = self.rig(files=["labmon/serve.py"])
+        r.reports_resp = (200, json.dumps({"advanced": 2, "pending": 3, "stale": 1}).encode())
+        t0 = r.t
+        rc, out = r.run(notify=False)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(r.reports, [{"before": t0}])
+        self.assertLess(r.calls.index("pull"), r.calls.index("POST /api/report/deployed"))
+        self.assertIn("问题报告：2 份推进为已部署并已告诉报告人；待处理 3 份（超过 2 天 1 份，总控补写处置回执）", out)
+        self.assertTrue(out[-1].startswith("结论：核对全部通过"), out)
+
+        r_none = self.rig(files=[], commits=[])
+        rc, out = r_none.run()
+        self.assertEqual((rc, len(r_none.reports)), (0, 1))
+        self.assertFalse([l for l in out if l.startswith("问题报告")], out)      # 没推进、没积压时不占一行
+
+        r_fail = self.rig(files=["labmon/serve.py"])
+        r_fail.reports_resp = (404, b'{"error": "not found"}')
+        rc, out = r_fail.run()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("问题报告：推进为已部署失败（不影响部署）：not found", out)
+
+        r_bad = self.rig(files=["labmon/serve.py"], hosts=[{"id": "a", "auto": True, "status": {"t": 1}, "worker_up": False, "age": 500}])
+        rc, out = r_bad.run()
+        self.assertEqual((rc, r_bad.reports), (1, []))
 
     def test_deploy_tell_projects_and_failure_warning(self):
         """#275：支持 --tell 定向过滤与 --no-notify；通知接口失败只打警告，不把成功的部署标为失败。"""

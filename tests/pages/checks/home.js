@@ -352,6 +352,12 @@ module.exports = function register(ctx) {
       {kind: "report", report_id: "R-c", reporter: "amy", report_kind: "idea", project: "proj-a",
        t: NOW - 2, msg: "R-c · reporter：改进建议", detail: "建议内容",
        triage: {status: "need_info", note: "请补充日志", by: "boss", t: NOW - 10}},
+      {kind: "report", report_id: "R-d", reporter: "amy", project: "proj-a", t: NOW - 3, msg: "R-d · reporter：已上线的修复",
+       triage: {status: "deployed", issue: 380, note: "修复已随部署上线", by: "boss", t: NOW - 5}},
+      {kind: "report", report_id: "R-e", reporter: "amy", project: "proj-a", t: NOW - 4, msg: "R-e · reporter：合并待上线",
+       triage: {status: "fixed", issue: 381, by: "boss", t: NOW - 6}},
+      {kind: "report", report_id: "R-f", reporter: "amy", project: "proj-a", t: NOW - 5, msg: "R-f · reporter：上线前的旧报告",
+       triage: {status: "closed", by: "boss", t: NOW - 7}},
     ];
     // 管理员视角：可见分类徽标、回执状态、单号、转义后说明、待处理，以及「处置 / 改处置」按钮与弹窗
     const adm = ovCtx(OV, rows);
@@ -373,10 +379,18 @@ module.exports = function register(ctx) {
     has(out, ">待补充</span>", "need_info 回执徽标");
     has(out, 'data-rtriage="open" data-rid="R-a">改处置</button>', "已处置显示改处置");
     has(out, 'data-rtriage="open" data-rid="R-b">处置</button>', "未处置显示处置");
+    // 生命周期各状态（#657）：文字来自后端注入的唯一定义
+    has(out, ">已部署</span>", "deployed 回执徽标");
+    has(out, ">已修复</span>", "fixed 回执徽标");
+    has(out, ">已完成</span>", "closed 回执徽标");
+    has(out, "#380", "已部署的关联单号");
     run(adm, 'reportTriageAct("open", "R-a")');
     const popHtml = el(adm, "view").innerHTML;
     has(popHtml, "处置回执 · R-a", "管理员可打开处置弹窗");
     has(popHtml, 'data-rtriage="save" data-rid="R-a"', "弹窗含保存按钮");
+    const optOrder = [...popHtml.matchAll(/<option value="([a-z_]+)"/g)].map(m => m[1]).join(",");
+    ok(optOrder === "accepted,fixed,deployed,closed,duplicate,out_of_scope,wontfix,need_info", "下拉按生命周期列全部 8 种：" + optOrder);
+    has(popHtml, "已修复、已部署随合并与部署自动推进", "弹窗说明自动推进的两种");
     // 全部记录中 report_triage 审计行与同 report_id 的原报告相邻时，不得合并为同一行导致分类/回执/改处置按钮丢失
     const mixed = [
       {kind: "report_triage", report_id: "R-a", reporter: "amy", status: "accepted", issue: 379, by: "boss",

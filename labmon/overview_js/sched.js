@@ -1950,6 +1950,7 @@ function reportTriagePop(e) {
   const opts = Object.entries(REPORT_TRIAGE_META).map(([k, [lab]]) => `<option value="${esc(k)}"${d.status === k ? " selected" : ""}>${esc(lab)}</option>`).join("");
   const body = open ? `<div class="rt-form"><b>处置回执 · ${esc(rid)}</b>
     <label>状态<select data-pop-field="status">${opts}</select></label>
+    <span class="sm mut">${esc(REPORT_TRIAGE_META.fixed?.[0] || "")}、${esc(REPORT_TRIAGE_META.deployed?.[0] || "")}随合并与部署自动推进，这里只用来更正</span>
     <label>关联公开单号（可选）<input type="number" min="1" step="1" inputmode="numeric" data-pop-field="issue" placeholder="例如 379" value="${esc(d.issue ?? "")}"></label>
     <label>一句话说明（可选，留空清空）<input type="text" maxlength="200" data-pop-field="note" placeholder="简述原因或处理方式" value="${esc(d.note ?? "")}"></label>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}</div>` : "";

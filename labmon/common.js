@@ -1406,21 +1406,17 @@ function clipNames(names, max = 3, unit = "个前置") {
 }
 // 推演里排在谁后面（[[项目, 任务]]）；self 是本项目时只写任务名，匿名他人前置（p 为 null）直接写任务占位，多前置时按上限截断
 const afterText = (af, self, max = 3) => clipNames(af.map(([p, n]) => !p ? (n || "他人任务") : p === self ? n : `${p} 的 ${n}`), max);
-// 问题报告分类与处置回执状态（#379，唯一实现）：页面上所有报告分类徽标与处置回执文案都经这里生成
+// 问题报告分类与处置回执状态（#379，唯一实现）：页面上所有报告分类徽标与处置回执文案都经这里生成。
+// 处置状态的键、文字、色调与生命周期顺序只在 records.REPORT_TRIAGE 定义，出页面时由 collect._read_pkg_js 注入（#657）
 const REPORT_KIND_META = {bug: ["故障", "bad"], friction: ["摩擦", "warn"], idea: ["建议", "ok"]};
-const REPORT_TRIAGE_META = {
-  accepted: ["已采纳", "ok"],
-  duplicate: ["重复", "mute"],
-  out_of_scope: ["超出范围", "mute"],
-  wontfix: ["暂不做", "mute"],
-  need_info: ["待补充", "warn"],
-};
+const REPORT_TRIAGE_DEF = /*__PY:report_triage__*/null;
+const REPORT_TRIAGE_META = Object.fromEntries((REPORT_TRIAGE_DEF?.statuses || []).map(([k, lab, tone]) => [k, [lab, tone]]));
 const reportKindMeta = k => REPORT_KIND_META[k] || null;
 const reportTriageMeta = st => REPORT_TRIAGE_META[st] || null;
 const reportKindBadge = k => { const m = reportKindMeta(k); return m ? `<span class="badge b-${m[1]}">${esc(m[0])}</span>` : ""; };
 function reportTriageHtml(tr, {showPending = false} = {}) {
   const m = tr && reportTriageMeta(tr.status);
-  if (!m) return showPending ? `<span class="badge b-mute">待处理</span>` : "";
+  if (!m) return showPending ? `<span class="badge b-mute">${esc(REPORT_TRIAGE_DEF?.pending || "")}</span>` : "";
   const who = [tr.by ? esc(tr.by) : "", tr.t ? ts(tr.t) : ""].filter(Boolean).join(" · ");
   return `<span class="badge b-${m[1]}">${esc(m[0])}</span>`
     + (tr.issue != null ? `<span class="rr-ti">#${esc(tr.issue)}</span>` : "")

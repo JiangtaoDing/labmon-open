@@ -501,6 +501,12 @@ def records() -> list[dict]:
               triage={"status": "accepted", "issue": 379, "note": "已建单跟进", "by": "boss", "t": NOW - 90}),
             r(NOW - 4 * 60, "report", "R-demo2 · amy：队列新建说明可以更精简", report_id="R-demo2", reporter="amy", report_kind="idea",
               project="proj-a", detail="建议支持一行示例"),
+            r(NOW - 5 * 60, "report", "R-demo3 · amy：等待时长偶尔不刷新", report_id="R-demo3", reporter="amy", report_kind="bug",
+              project="proj-a", detail="刷新后恢复",
+              triage={"status": "deployed", "issue": 380, "note": "修复已随部署上线", "by": "boss", "t": NOW - 60}),
+            r(NOW - 6 * 60, "report", "R-demo4 · amy：日志页偶尔空白", report_id="R-demo4", reporter="amy", report_kind="bug",
+              project="proj-a", detail="重开浏览器后正常",
+              triage={"status": "fixed", "issue": 381, "note": "关联公开单已关闭，修复已合并", "by": "boss", "t": NOW - 70}),
             r(NOW - 50 * H, "unknown_kind", "worker 新加的事件", host="srv-a")]
     return sorted(rows, key=lambda e: -e["t"])
 

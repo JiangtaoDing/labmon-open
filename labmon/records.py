@@ -89,14 +89,25 @@ def log_events(evs: list[dict], t: float | None = None) -> None:
 
 REPORT_DAY = 30       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events 表
 REPORT_KINDS = ("bug", "friction", "idea")
-REPORT_TRIAGE_STATUSES = ("accepted", "duplicate", "out_of_scope", "wontfix", "need_info")
-REPORT_TRIAGE_LABELS = {
-    "accepted": "已采纳",
-    "duplicate": "重复",
-    "out_of_scope": "超出范围",
-    "wontfix": "暂不做",
-    "need_info": "待补充",
-}
+# 问题报告处置回执的状态（#379、#657，唯一定义）：键、页面文字、徽标色调，按生命周期排（页面下拉同序；common.js 的 REPORT_TRIAGE_META 由
+# collect._read_pkg_js 从这里注入）。没有回执的报告算「待处理」（REPORT_PENDING_LABEL）。主线：已采纳（带公开单号）→ 已修复 → 已部署 → 已完成；
+# 中途结束为重复、超出范围、暂不做、待补充。fixed、deployed 平时由 advance_reports 自动推进，管理员也能手工更正；closed 只由管理员标。
+REPORT_TRIAGE = (
+    ("accepted", "已采纳", "ok"),
+    ("fixed", "已修复", "ok"),
+    ("deployed", "已部署", "ok"),
+    ("closed", "已完成", "mute"),
+    ("duplicate", "重复", "mute"),
+    ("out_of_scope", "超出范围", "mute"),
+    ("wontfix", "暂不做", "mute"),
+    ("need_info", "待补充", "warn"),
+)
+REPORT_PENDING_LABEL = "待处理"
+REPORT_TRIAGE_STATUSES = tuple(k for k, _, _ in REPORT_TRIAGE)
+REPORT_TRIAGE_LABELS = {k: lab for k, lab, _ in REPORT_TRIAGE}
+REPORT_FIXED_FROM = ("accepted", "duplicate")   # 关联单号关闭后推进为已修复的来源状态（带单号的重复报告跟着原单走）
+REPORT_STALE_S = 2 * 86400                      # 无回执超过这么久算积压（部署结论里报给总控）
+REPORT_BATCH = 200                              # 一次最多标几份（labmon report triage 一次给多个编号）
 _REPORT_LOCK = threading.Lock()
 
 
@@ -125,32 +136,95 @@ def report(name: str, title: str, evidence: str, project: str | None, host: str 
     return rid
 
 
-def triage_report(report_id: str, status: str, *, by: str, note: str | None = None, issue: int | None = None) -> dict:
-    """管理员标定问题报告的处置回执状态（#379）：仅主节点可写（lease.need），在 _REPORT_LOCK 内核对目标报告存在后，
-    追加一条 kind=report_triage 审计事件并返回最新回执对象。"""
+def _triage_event(rid: str, reporter, status: str, by: str, note: str | None, issue: int | None) -> dict:
+    """一条 report_triage 审计事件（triage_report 与 advance_reports 共用）。"""
+    parts = [f"{rid} · {by} 标为{REPORT_TRIAGE_LABELS[status]}"]
+    if issue is not None:
+        parts.append(f"（#{issue}）")
+    if note:
+        parts.append(f"：{note}")
+    return {"kind": "report_triage", "report_id": rid, "reporter": reporter,
+            "status": status, "note": note, "issue": issue, "by": by, "msg": "".join(parts)}
+
+
+def triage_report(report_ids: str | list[str], status: str, *, by: str, note: str | None = None, issue: int | None = None) -> dict:
+    """管理员标定问题报告的处置回执状态（#379；#657 起一次可标多份，最多 REPORT_BATCH）：仅主节点可写（lease.need），
+    在 _REPORT_LOCK 内先核对每份报告都在（缺一份抛 LookupError、一份不写），再各追加一条 kind=report_triage 审计事件，返回最新回执对象。"""
     from . import lease as LS
     LS.need("标记问题报告处置状态")
     if status not in REPORT_TRIAGE_STATUSES:
         raise ValueError(f"处置状态只能是 {'、'.join(REPORT_TRIAGE_STATUSES)}")
+    rids = list(dict.fromkeys([report_ids] if isinstance(report_ids, str) else report_ids))
+    if not rids or len(rids) > REPORT_BATCH:
+        raise ValueError(f"一次标 1 到 {REPORT_BATCH} 份报告")
     with _REPORT_LOCK:
-        orig = DB.find_report(report_id)
-        if orig is None:
-            raise LookupError(f"找不到问题报告 {report_id}")
+        origs = {rid: DB.find_report(rid) for rid in rids}
+        missing = [rid for rid, o in origs.items() if o is None]
+        if missing:
+            raise LookupError(f"找不到问题报告 {'、'.join(missing)}")
         t = time.time()
-        label = REPORT_TRIAGE_LABELS[status]
-        parts = [f"{report_id} · {by} 标为{label}"]
-        if issue is not None:
-            parts.append(f"（#{issue}）")
-        if note:
-            parts.append(f"：{note}")
-        log_events([{"kind": "report_triage", "report_id": report_id, "reporter": orig.get("reporter"),
-                     "status": status, "note": note, "issue": issue, "by": by, "msg": "".join(parts)}], t)
+        log_events([_triage_event(rid, o.get("reporter"), status, by, note, issue) for rid, o in origs.items()], t)
     out: dict = {"status": status, "by": by, "t": round(t)}
     if note:
         out["note"] = note
     if issue is not None:
         out["issue"] = issue
     return out
+
+
+def _report_title(e: dict) -> str:
+    """报告的一句话现象（report 写的 msg 是「<编号> · <报告人>：<现象>」）。"""
+    return (e.get("msg") or "").partition("：")[2].strip() or e.get("report_id") or ""
+
+
+def advance_reports(to: str, *, by: str, issues=None, before: float | None = None, t: float | None = None) -> dict:
+    """问题报告回执的自动推进（#657，唯一实现），只往前推、不回退，重复调用不重复写；仅主节点（lease.need）。
+    - to="fixed"：最新回执在 REPORT_FIXED_FROM、关联单号在 issues（已关闭且为 completed 的公开单号）里的推进为已修复
+      （总控等待经 POST /api/report/fixed；匹配只在看板里做，调用方拿不到报告编号）；
+    - to="deployed"：最新回执是 fixed、且标为已修复的时刻不晚于 before（部署脚本拉代码前的服务端时刻）的推进为已部署，
+      再告诉报告人：报告带的项目还登记着就经 tell 让实验会话的 labmon wait 报一次（每项目一条），并推给报告人本人（每人一条，project_alert 类别）。
+    返回 {"advanced": [报告编号…], "pending": 无回执几份, "stale": 其中超过 REPORT_STALE_S 的几份}。"""
+    from . import lease as LS
+    if to not in ("fixed", "deployed"):
+        raise ValueError("只能自动推进为 fixed 或 deployed")
+    if to == "deployed" and before is None:
+        raise ValueError("推进为已部署要给出部署拉代码的时刻")
+    LS.need("推进问题报告处置状态")
+    want = {int(n) for n in issues or ()}
+    note = "关联公开单已关闭，修复已合并" if to == "fixed" else "修复已随部署上线"
+    with _REPORT_LOCK:
+        now = time.time() if t is None else t
+        latest = DB.latest_report_triage()
+        if to == "fixed":
+            hit = [rid for rid, tr in latest.items() if tr["status"] in REPORT_FIXED_FROM and tr.get("issue") in want]
+        else:
+            hit = [rid for rid, tr in latest.items() if tr["status"] == "fixed" and (tr.get("t") or 0) <= before]
+        origs = {rid: o for rid in hit if (o := DB.find_report(rid)) is not None}    # 报告本身过了保留期的不再推进
+        log_events([_triage_event(rid, o.get("reporter"), to, by, note, latest[rid].get("issue")) for rid, o in origs.items()], now)
+    if to == "deployed" and origs:
+        _tell_deployed(origs, latest)
+    pend = [h["t"] for h in report_headers() if h["report_id"] not in latest]
+    return {"advanced": list(origs), "pending": len(pend), "stale": sum(now - x > REPORT_STALE_S for x in pend)}
+
+
+def _tell_deployed(origs: dict[str, dict], latest: dict[str, dict]) -> None:
+    """已部署的报告告诉报告人：项目还登记着的经 tell 给实验会话，报告人本人经个人推送（推送失败只记日志，不影响状态）。"""
+    from . import projects as PJ
+    from .service import notify
+    active = set(PJ.project_ids())
+    by_proj: dict[str, list[str]] = {}
+    by_user: dict[str, list[str]] = {}
+    for rid, o in origs.items():
+        iss = latest[rid].get("issue")
+        line = f"{rid}（{_report_title(o)[:40]}）" + (f"，#{iss}" if iss is not None else "")
+        if o.get("project") in active:
+            by_proj.setdefault(o["project"], []).append(line)
+        if o.get("reporter"):
+            by_user.setdefault(o["reporter"], []).append(line)
+    for pid, lines in by_proj.items():
+        tell(pid, "report", f"问题报告的修复已部署上线：{'；'.join(lines)}。照常使用，仍有问题再用 labmon report 报", src="部署")
+    for name, lines in by_user.items():
+        notify([f"你提交的问题报告已修复并部署上线：{'；'.join(lines)}"], to=[name], cat="project_alert")
 
 
 def _collect_triage(events) -> dict[str, dict]:

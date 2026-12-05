@@ -151,6 +151,25 @@ class CallTest(_Base):
             self.assertEqual(M.main(argv), 3)
         self.assertIn("连不上看板服务", err.getvalue())
 
+    def test_report_triage_batch_and_fixed_cli(self):
+        """#657：labmon report triage 一次给多个编号走 report_ids；labmon report fixed 用等待的令牌交已关闭单号，只打条数。"""
+        base, hits = self.fake([(200, {"rc": 0, "out": "已更新"}), (200, {"rc": 0, "advanced": 2, "pending": 1, "stale": 0, "out": "x"})])
+        self.servers(base)
+        watcher = self.d / "reports.token"
+        watcher.write_text("watcher-token\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(M.main(["report", "triage", "R-a", "R-b", "R-c", "closed", "--note", "上线前的报告"]), 0)
+            self.assertEqual(M.main(["report", "fixed", "--token-file", str(watcher), "12", "655"]), 0)
+        self.assertEqual(json.loads(hits[0][3]), {"report_ids": ["R-a", "R-b", "R-c"], "status": "closed", "issue": None, "note": "上线前的报告"})
+        self.assertEqual((hits[1][1], hits[1][2]["Authorization"]), ("/api/report/fixed", "Bearer watcher-token"))
+        self.assertEqual(json.loads(hits[1][3]), {"issues": [12, 655]})
+        self.assertIn('"advanced": 2', out.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            M.main(["report", "triage", "R-a", "R-b", "fixd"])           # 状态写错照样被 choices 拦下
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            M.main(["report", "fixed", "0"])
+
     def test_fallback_and_backoff(self):
         # 第一个地址连不上、第二个先 503 两次：做两遍也没事的 GET 依次试、退避 1、2 秒后拿到
         url, hits = self.fake([(503, {"error": "忙"}), (503, {}), (200, {"ok": 1})])

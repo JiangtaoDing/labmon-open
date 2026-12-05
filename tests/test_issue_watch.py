@@ -84,6 +84,41 @@ class WaitTest(unittest.TestCase):
                 IW.wait(300, self.path, token)
         self.assertEqual(out.getvalue().count(report["report_id"]), 1)
 
+    def test_closed_issues_go_to_board_every_round(self):
+        """#657：有令牌时，以 completed 关闭的单号每轮都交给看板（not planned 不算）；集合没变也交：
+        管理员事后把报告归并到早已关闭的单，下一轮就推进。这一路失败不挡新报告，下轮重交。"""
+        token = self.path.with_name("reports.token")
+        IW.save_seen(self.path, {1, 2, 3})
+        done = dict(issue(1), state="CLOSED", stateReason="COMPLETED")
+        skip = dict(issue(2), state="CLOSED", stateReason="NOT_PLANNED")
+        later = dict(issue(3), state="CLOSED", stateReason="COMPLETED")
+        rounds = [[done, skip, issue(3)], [done, skip, issue(3)], [done, skip, later], [done, skip, later]]
+        sent, report = [], {"report_id": "R-" + "e" * 32, "reporter": "amy", "t": 1}
+        fail = [True]
+
+        def fixed(tok, closed):
+            sent.append(sorted(closed))
+            if fail[0]:
+                fail[0] = False
+                raise RuntimeError("旧版 labmon 不认 report fixed")
+
+        def gh():
+            if not rounds:
+                raise Stop
+            return rounds.pop(0)
+        boards = [[], [report]]
+        with mock.patch.object(IW, "gh_issues", gh), mock.patch.object(IW, "board_fixed", fixed), \
+                mock.patch.object(IW, "board_reports", lambda tok: boards[0] if len(boards) == 1 else boards.pop(0)), \
+                mock.patch.object(IW, "_sleep", lambda s: None), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(IW.wait(300, self.path, token), 0)       # 第二轮报了新报告就退出
+        self.assertIn(report["report_id"], out.getvalue())
+        self.assertEqual(sent, [[1], [1]])                            # 第一轮失败、第二轮重交
+        with mock.patch.object(IW, "gh_issues", gh), mock.patch.object(IW, "board_fixed", fixed), \
+                mock.patch.object(IW, "board_reports", lambda tok: [report]), \
+                mock.patch.object(IW, "_sleep", lambda s: None), self.assertRaises(Stop):
+            IW.wait(300, self.path, token)
+        self.assertEqual(sent, [[1], [1], [1, 3], [1, 3]])            # 重挂后每轮照交（#3 这时已关），集合没变也交
+
     def test_first_run_reports_nothing(self):
         rc, out, err, n = self.run_wait([[issue(1), issue(2)], [issue(1), issue(2)]])
         self.assertIsNone(rc)                  # 一直等着

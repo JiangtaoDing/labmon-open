@@ -76,7 +76,8 @@ ephemeral_urls = ["https://edge.example.com"]               # 可选：海外推
 |---|---|
 | `read` 只读 | 看页面与数据（GET） |
 | `project` 项目 | 项目的写操作：立即采集、调度的优先与暂停、搬与移除登记、项目配置、归档与恢复；含 `read` |
-| `deploy` 部署 | 部署脚本：读数据、立即采集（`POST /collect`），管理员的另能部署与拉起 worker（[部署接口](#部署接口)）；含 `read` |
+| `deploy` 部署 | 部署脚本：读数据、立即采集（`POST /collect`），管理员的另能部署与拉起 worker（[部署接口](#部署接口)）、核对通过后把问题报告推进为已部署（[问题报告](#问题报告)）；含 `read` |
+| `reports` 问题报告 | 总控的等待：读问题报告编号、报告人与提交时间，按已关闭的公开单号把回执推进为已修复（[问题报告](#问题报告)）；不含 `read` |
 | `backup` 备份 | 备份脚本：读数据，管理员的另能取冷备（`GET /api/admin/backup`，[deploy.md「冷备与恢复」](deploy.md#冷备与恢复)）；含 `read` |
 | `admin` 管理员 | 全部，含账号与平台操作；**1 小时过期** |
 
@@ -230,6 +231,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/admin/deploy[?diag=1]` | `{"commit"（在跑的）, "started", "head"（checkout 现在的）, "busy"（正在做平台操作的服务器）, "tracebacks"（这次启动以来服务日志里每个 Traceback 的异常行）}`；仅在内网入口可用（`admin=True, lan=True`）。默认无参数时响应与开销完全不变；仅传入 `?diag=1` 时额外附加只读自诊字段 `diag`（`rss_mb`、`gc_counts`、`threads`（活跃线程名/ID/daemon/Linux 累计 CPU 秒数与最多 4 帧 `文件名:行号 函数名`，不含局部变量值）、`caches`（`rows`/`snap`/`sqlite`（内置 SQLite `labmon.db` 存在态、体积、WAL 模式与四表行数）/`disk_view`/`serve` 各缓存与存储摘要）、`top_files`（状态根目录前 15 个最大文件的相对路径与 MiB，跳过符号链接与 `*.lock`，不读文件内容），绝不暴露任何密钥/凭据，#536、#511） |
 | `POST /api/admin/deploy {"bundle": git bundle 的 base64}` | `{"old", "new", "commits", "files", "restart", "worker", "msg"}`；不部署回 409 与原因 |
 | `POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}` | `{"notified", "skipped", "text", "msg"}`：部署验收通过后经 `records.tell(pid, "deploy", text, src="部署")` 通知未归档活跃项目（`projects` 指定时仅发指定活跃项目）并唤醒全局采集；仅主服务可写，备用看板回 409（#275） |
+| `POST /api/report/deployed {"before"}` | `{"rc", "advanced", "pending", "stale", "out"}`：核对全部通过后把 `before` 之前已修复的问题报告推进为已部署并告诉报告人（#657，[问题报告](#问题报告)）；仅主服务 |
 | `POST /api/worker/start {"host"}` | `{"rc", "out", "err"}`：拉起这台的 worker（推上去的是 checkout 里 main 上已提交的版本）；`labmon worker start` 与部署脚本（本机、远端模式）都经它 |
 
 - 收 bundle 前查：checkout 在 main、没有未提交的改动、没有进行中的平台操作、没有另一次部署在做。bundle 先 `git bundle verify`，`git fetch` 后要是快进（checkout 现在的提交在新提交的历史里），再 `merge --ff-only`；服务端的 main 有别处来的提交就拒绝，不覆盖。
@@ -393,11 +395,14 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 ## 问题报告
 
 - `POST /api/report` 需要 `project` 作用域。JSON 字段 `title`（现象，最多 200 字）和 `evidence`（证据，最多 12000 字）必填，`kind`（可选问题分类：`bug` / `friction` / `idea`，缺省为空以兼容旧客户端与历史记录）、`project`、`host`、`occurred`（发生时刻，epoch 秒）可省略。报告人取登录身份，提交时间由看板记录。普通用户只能指定自己的项目和能看见的主机（含本人有权使用的算力池入口 `pool` / `pool:<id>`），24 小时内最多交 30 份（`records.REPORT_DAY`，#18），多了回 429、写明多久后能再交；管理员不受限。成功回 201，含 `report_id` 及命令行输出。备用看板回 409 standby。
-- `POST /api/report/triage` 需要管理员的 `admin` 作用域（`admin=True`），仅主节点可写（经 `_standby` 与 `lease.need` 保护，备用看板回 409 standby）。JSON 字段 `report_id`（必填，目标报告编号，不存在回 404）、`status`（必填：`accepted` / `duplicate` / `out_of_scope` / `wontfix` / `need_info`）、`note`（可选一句话说明，最多 200 字，传空串可清空）、`issue`（可选关联公开 Issue 编号，正整数）。写入后追加一条 `report_triage` 审计日志并返回 `{"rc":0,"out":"…","report_id":"R-…","triage":{"status":"…","by":"…","t":…}}`。命令行复用同一接口：`labmon report triage <report_id> <status> [--issue N] [--note "..."]`。
+- 处置回执的状态（#379、#657）只在 `records.REPORT_TRIAGE` 定义，看板、命令行与接口共用：没有回执算「待处理」；主线 `accepted`（已采纳，带公开单号）→ `fixed`（已修复）→ `deployed`（已部署）→ `closed`（已完成）；中途结束为 `duplicate`（重复）、`out_of_scope`（超出范围）、`wontfix`（暂不做）、`need_info`（待补充）。`fixed`、`deployed` 平时自动推进（下两条），管理员也能手工更正；`closed` 只由管理员标。
+- `POST /api/report/triage` 需要管理员的 `admin` 作用域（`admin=True`），仅主节点可写（经 `_standby` 与 `lease.need` 保护，备用看板回 409 standby）。JSON 字段 `report_id`（目标报告编号）或 `report_ids`（一次标多份，1 到 200 个；先核对全部存在，缺一份回 404、一份不写）二选一，`status`（必填，上面 8 种之一）、`note`（可选一句话说明，最多 200 字，传空串可清空）、`issue`（可选关联公开 Issue 编号，正整数）。每份追加一条 `report_triage` 审计日志并返回 `{"rc":0,"out":"…","report_id":"R-…","report_ids":["R-…"],"triage":{"status":"…","by":"…","t":…}}`。命令行复用同一接口：`labmon report triage <report_id>… <status> [--issue N] [--note "..."]`，可给多个编号。
+- `POST /api/report/fixed` 需要管理员的 `reports` 作用域（总控的等待用，`admin` 也可），仅主节点。JSON 字段 `issues`：已关闭且为 completed 的公开单号列表。最新回执是 `accepted` 或 `duplicate`、关联单号在列表里的报告推进为 `fixed`；只回 `{"rc":0,"advanced":N,"pending":N,"stale":N}`，不回报告编号。重复调用不重复写，等待每轮都交一次全部已关闭单号（报告可能事后才关联到早已关闭的单）。命令行：`labmon report fixed <单号…> --token-file <报告令牌>`（等待自动调，不用手跑）。
+- `POST /api/report/deployed` 需要管理员的 `deploy` 作用域、只在内网入口，仅主节点。JSON 字段 `before`（epoch 秒）：部署脚本核对全部通过后传入它拉代码之前的服务端时刻，最新回执是 `fixed`、标为已修复的时刻不晚于 `before` 的报告推进为 `deployed`，再告诉报告人：报告带的项目还登记着就经 `records.tell` 让实验会话的 `labmon wait` 报一次，报告人本人收一条个人推送（`project_alert` 类别）。回 `{"rc":0,"advanced":N,"pending":N,"stale":N}`：推进了几份、没有回执的几份、其中超过 2 天的几份，部署结论据此写「问题报告」一行。
 - 管理员在「记录 → 问题报告」按报告编号查询原文、查看分类徽标，并可通过行内「处置 / 改处置」弹窗更新回执；普通用户在「记录 → 问题报告」仅能看到本人提交的报告及最新处置回执（后端 `users.visible` 强制按 `reporter == who.name` 过滤，严格隔离他人报告）。记录保留一年，随冷备保存。报告里的文字用于核实问题，提交前去掉口令、令牌及其他秘密。
-- `GET /api/reports` 需要管理员的 `reports` 作用域，回 `{"reports":[{"report_id":"R-…","reporter":"账号","t":1794551400}]}`。这个作用域只读报告元数据，可长期使用；`admin` 令牌也可访问。备用看板回 409 standby。
+- `GET /api/reports` 需要管理员的 `reports` 作用域，回 `{"reports":[{"report_id":"R-…","reporter":"账号","t":1794551400}]}`。这个作用域读报告元数据，另只能经 `POST /api/report/fixed` 按已关闭单号推进已修复（#657），看不到原文、不能写别的回执，可长期使用；`admin` 令牌也可访问。备用看板回 409 standby。
 
-总控的等待用已安装的 `labmon`，沿用本机的 `client.toml`。在看板以服务账号为维护者生成独立令牌，例如 `labmon user token <管理员> --scope reports --name 等待 --out ~/.config/labmon/reports.token`，或从「我的账号」生成同作用域的令牌。在总控所在电脑保存为权限 600 的 `~/.config/labmon/reports.token`，然后在仓库主 checkout 运行 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`。可用 `labmon report --list --token-file ~/.config/labmon/reports.token` 核对配置：退出码 0 成功；4 是令牌不认（看板回 401 无效、过期或吊销，403 作用域不够）或令牌文件读不了；3 是连不上看板或看板别的拒绝（如备用看板），原因都打在标准错误（#658）。等待遇到 4 不重试、以退出码 3 退出，说明原因与上面这条重建命令；令牌由维护者重建后再挂。未传令牌文件时只查 GitHub Issue。
+总控的等待用已安装的 `labmon`，沿用本机的 `client.toml`。在看板以服务账号为维护者生成独立令牌，例如 `labmon user token <管理员> --scope reports --name 等待 --out ~/.config/labmon/reports.token`，或从「我的账号」生成同作用域的令牌。在总控所在电脑保存为权限 600 的 `~/.config/labmon/reports.token`，然后在仓库主 checkout 运行 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`。可用 `labmon report --list --token-file ~/.config/labmon/reports.token` 核对配置：退出码 0 成功；4 是令牌不认（看板回 401 无效、过期或吊销，403 作用域不够）或令牌文件读不了；3 是连不上看板或看板别的拒绝（如备用看板），原因都打在标准错误（#658）。等待遇到 4 不重试、以退出码 3 退出，说明原因与上面这条重建命令；令牌由维护者重建后再挂。未传令牌文件时只查 GitHub Issue，也不推进已修复。
 
 ### 管理员公网平台操作（#275）
 

@@ -28,6 +28,7 @@
     GET  /api/admin/deploy[?diag=1]  只在内网入口：在跑的提交（commit）、checkout 现在的（head）、启动时刻、正在做的平台操作（busy）、这次启动以来日志里的 Traceback；带 diag=1 另附轻量只读进程自诊 diag（#536）
     POST /api/admin/deploy {"bundle": git bundle 的 base64}  只在内网入口：快进 checkout 的 main（不是快进、平台操作在做时 409），改了代码的等平台操作做完后重启
     POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}  只在内网入口（仅主服务，#275）：部署验收通过后经 records.tell 通知未归档活跃实验会话
+    POST /api/report/deployed {"before"}  只在内网入口（仅主服务，#657）：部署核对通过后把 before 之前标为已修复的问题报告推进为已部署、告诉报告人，回待处理条数
     POST /api/worker/start {"host"}  双路径鉴权（#483）：管理员限内网入口 + deploy/admin 作用域，普通用户限本人名下独立外部主机（不限入口），回 {"rc", "out"}
     GET  /api/me 另带 commit、started：在跑的代码是哪个提交、何时启动
 
@@ -138,8 +139,8 @@ from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
-from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, log_events,
-                      project_host_events, records, records_sig, report, report_headers, tell, triage_report)
+from .records import (NotifyQuota, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
+                      log_events, project_host_events, records, records_sig, report, report_headers, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import cached_json, file_sig, snapshot, state_dir
 from . import store as DB
@@ -1265,7 +1266,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         minimum = self.board.min_client_commit
         commit = self.headers.get(CLIENT_HEADER, "")
-        recovery = path in ("/api/client/wheel", "/api/me", "/api/users", "/api/reports", "/collect", "/api/worker/start") or path.startswith("/api/admin/")
+        recovery = path in ("/api/client/wheel", "/api/me", "/api/users", "/api/reports", "/api/report/fixed", "/collect", "/api/worker/start") or path.startswith("/api/admin/")
         # 只拦确认低于最低版本的；比不出先后的（比看板新、分支上跑、冷备回退后：unknown）放行，账号详情与 wait 只提示（#17）
         if minimum and who.via == "token" and commit and not recovery:
             if DI.client_status(commit, DP.RUNNING["commit"], minimum) == "below_minimum":
@@ -2832,7 +2833,12 @@ class Handler(BaseHTTPRequestHandler):
             return 201, {"rc": 0, "out": f"[labmon] 已提交问题报告 {rid}\n", "report_id": rid}
         if act == "report/triage":
             LS.need("标记问题报告处置状态")
-            rid = (_report_text(body, "report_id", "报告编号", 80, required=True) or "").strip()
+            if body.get("report_ids") is not None:              # 一次标多份（#657：labmon report triage 给多个编号）
+                rids = [x.strip() for x in _strings(body, "report_ids")]
+                if not 1 <= len(rids) <= REPORT_BATCH or any(not x or len(x) > 80 for x in rids):
+                    raise U.Denied(400, f"report_ids 要是 1 到 {REPORT_BATCH} 个报告编号")
+            else:
+                rids = [(_report_text(body, "report_id", "报告编号", 80, required=True) or "").strip()]
             status = body.get("status")
             if not isinstance(status, str) or status not in REPORT_TRIAGE_STATUSES:
                 raise U.Denied(400, f"处置状态只能是 {'、'.join(REPORT_TRIAGE_STATUSES)}")
@@ -2842,12 +2848,34 @@ class Handler(BaseHTTPRequestHandler):
             if issue is not None and (type(issue) is not int or not 1 <= issue <= 10**7):
                 raise U.Denied(400, "关联单号要是正整数")
             try:
-                tr = triage_report(rid, status, by=who.name, note=note, issue=issue)
+                tr = triage_report(rids, status, by=who.name, note=note, issue=issue)
             except LookupError as x:
                 raise U.Denied(404, str(x)) from x
-            log(f"问题报告处置：{rid} -> {status}（{who.name}）")
-            return 200, {"rc": 0, "out": f"[labmon] 已更新问题报告 {rid} 处置状态：{REPORT_TRIAGE_LABELS[status]}\n",
-                         "report_id": rid, "triage": tr}
+            rids = list(dict.fromkeys(rids))
+            what = rids[0] if len(rids) == 1 else f"{len(rids)} 份"
+            log(f"问题报告处置：{what} -> {status}（{who.name}）")
+            return 200, {"rc": 0, "out": f"[labmon] 已更新问题报告 {what} 处置状态：{REPORT_TRIAGE_LABELS[status]}\n",
+                         "report_id": rids[0], "report_ids": rids, "triage": tr}
+        if act in ("report/fixed", "report/deployed"):
+            # 回执自动推进（#657，records.advance_reports）：fixed 由总控等待按已关闭的公开单号调（reports 作用域），
+            # deployed 由部署脚本核对通过后调（deploy 作用域、只在内网入口）；只回条数，不回报告编号
+            to = act.split("/")[1]
+            if to == "fixed":
+                issues = body.get("issues")
+                if (not isinstance(issues, list) or len(issues) > 20000
+                        or any(type(n) is not int or not 1 <= n <= 10**7 for n in issues)):
+                    raise U.Denied(400, "issues 要是正整数列表")
+                res = advance_reports("fixed", by=who.name, issues=issues)
+            else:
+                before = body.get("before")
+                if type(before) not in (int, float) or not 0 < before <= time.time() + 300:
+                    raise U.Denied(400, "before 要是已过去的时刻（epoch 秒）")
+                res = advance_reports("deployed", by=who.name, before=before)
+            n = len(res["advanced"])
+            if n:
+                log(f"问题报告自动推进：{n} 份 -> {to}（{who.name}）")
+            return 200, {"rc": 0, "advanced": n, "pending": res["pending"], "stale": res["stale"],
+                         "out": f"[labmon] {n} 份问题报告推进为{REPORT_TRIAGE_LABELS[to]}\n"}
         if act == "wait":
             try:
                 self.connection.settimeout(None)       # labmon wait 长轮询期间取消空闲读超时，防止误杀（#518）
@@ -3611,6 +3639,8 @@ ROUTES = [
     _R("GET", r"/api/reports", "reports", admin=True),
     _R("POST", r"/api/report", "project", own="report"),
     _R("POST", r"/api/report/triage", "admin", admin=True),
+    _R("POST", r"/api/report/fixed", "reports", admin=True),             # 总控等待按已关闭的公开单号把回执推进为已修复（#657）
+    _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True),   # 部署脚本核对通过后推进为已部署并告诉报告人（#657）
     _R("POST", r"/api/notify/send", "project", own="body"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
     _R("POST", r"/api/ephemeral/push", "project", own="body"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
     _R("GET", r"/api/ephemeral/colab", "read"),                         # 个人 Colab 额度摘要读取（#281，仅本人）

@@ -920,6 +920,68 @@ class AuthTest(unittest.TestCase):
         triage_audits = [r for r in adm_board if r.get("kind") == "report_triage" and r.get("report_id") == rid1]
         self.assertEqual(len(triage_audits), 2)
 
+    def test_report_lifecycle_batch_and_auto_advance(self):
+        """#657：一次标多份（缺一份整批 404、一份不写）；reports 令牌只能按已关闭单号推进为已修复，deploy 令牌只在内网推进为已部署、告诉报告人。"""
+        admin = make_token("boss", role="admin", scopes=("admin",))
+        watcher = make_token("boss", role="admin", scopes=("reports",))
+        deployer = make_token("boss", role="admin", scopes=("deploy",))
+        amy = make_token("amy", role="user", scopes=("project",))
+        K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy"]\n')
+        PJ.put_config("owned", 'id = "owned"\n', {}, owner="amy")
+        rids = [json.loads(self.call(self.wan + "/api/report", {"title": f"现象{i}", "evidence": "e", "project": "owned"}, tok=amy)[2])["report_id"]
+                for i in range(3)]
+        triage, fixed, deployed = (self.wan + "/api/report/" + x for x in ("triage", "fixed", "deployed"))
+        lan_deployed = self.lan + "/api/report/deployed"
+
+        def states():
+            rows = json.loads(self.call(self.lan + "/records.json?cat=report", tok=amy)[2])["rows"]
+            return {r["report_id"]: (r.get("triage") or {}).get("status") for r in rows}
+        # 批量：缺一份整批 404、一份不写；参数校验
+        self.assertEqual(self.call(triage, {"report_ids": rids[:2] + ["R-nonexistent"], "status": "closed"}, tok=admin)[0], 404)
+        self.assertEqual(set(states().values()), {None})
+        for bad in ([], [""], "R-x", [1], ["R-x"] * (RC.REPORT_BATCH + 1)):
+            self.assertEqual(self.call(triage, {"report_ids": bad, "status": "closed"}, tok=admin)[0], 400, bad)
+        st, _, raw = self.call(triage, {"report_ids": rids[:2], "status": "accepted", "issue": 700}, tok=admin)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["report_ids"], rids[:2])
+        self.assertEqual(self.call(triage, {"report_id": rids[2], "status": "accepted", "issue": 701}, tok=admin)[0], 200)
+        # 已修复：只有 reports（或 admin）作用域；普通用户、deploy 令牌不行；单号没关的不动
+        self.assertEqual(self.call(fixed, {"issues": [700]}, tok=amy)[0], 403)
+        self.assertEqual(self.call(fixed, {"issues": [700]}, tok=deployer)[0], 403)
+        self.assertEqual(self.call(triage, {"report_id": rids[0], "status": "closed"}, tok=watcher)[0], 403)
+        for bad in (None, "700", [0], [True], ["700"]):
+            self.assertEqual(self.call(fixed, {"issues": bad}, tok=watcher)[0], 400, bad)
+        st, _, raw = self.call(fixed, {"issues": [700, 999]}, tok=watcher)
+        self.assertEqual((st, json.loads(raw)["advanced"]), (200, 2))
+        self.assertNotIn(rids[0], raw.decode())                  # 只回条数，不回报告编号
+        self.assertEqual(states(), {rids[0]: "fixed", rids[1]: "fixed", rids[2]: "accepted"})
+        self.assertEqual(json.loads(self.call(fixed, {"issues": [700]}, tok=watcher)[2])["advanced"], 0)   # 重复交不重复写
+        # 已部署：只在内网入口、只给 deploy；before 早于已修复的时刻不推进
+        t_fixed = time.time()
+        self.assertEqual(self.call(deployed, {"before": t_fixed}, tok=deployer)[0], 404)
+        self.assertEqual(self.call(lan_deployed, {"before": t_fixed}, tok=watcher)[0], 403)
+        self.assertEqual(self.call(lan_deployed, {"before": t_fixed}, tok=amy)[0], 403)
+        for bad in (None, "1", 0, time.time() + 3600):
+            self.assertEqual(self.call(lan_deployed, {"before": bad}, tok=deployer)[0], 400, bad)
+        self.assertEqual(json.loads(self.call(lan_deployed, {"before": t_fixed - 3600}, tok=deployer)[2])["advanced"], 0)
+        with mock.patch("labmon.service.notify") as push:
+            st, _, raw = self.call(lan_deployed, {"before": t_fixed + 1}, tok=deployer)
+        self.assertEqual((st, json.loads(raw)["advanced"], json.loads(raw)["pending"]), (200, 2, 0))
+        self.assertEqual(states(), {rids[0]: "deployed", rids[1]: "deployed", rids[2]: "accepted"})
+        push.assert_called_once()                                  # 同一报告人两份合成一条
+        self.assertEqual((push.call_args.kwargs["to"], push.call_args.kwargs["cat"]), (["amy"], "project_alert"))
+        self.assertIn("现象0", push.call_args.args[0][0])
+        told = [r for r in RC.told() if r["projects"] == ["owned"]]
+        self.assertEqual(len(told), 1)
+        self.assertIn(rids[1], told[0]["msg"])
+        # 备用不推进
+        with mock.patch.object(S.LS, "primary", return_value=False):
+            self.assertEqual(self.call(fixed, {"issues": [701]}, tok=watcher)[0], 409)
+        self.assertEqual(states()[rids[2]], "accepted")
+        # 管理员手动标已完成
+        self.assertEqual(self.call(triage, {"report_ids": rids, "status": "closed"}, tok=admin)[0], 200)
+        self.assertEqual(set(states().values()), {"closed"})
+
     def test_report_host_pool_visibility(self):
         """#560：report --host 支持算力池入口 pool / pool:<id>，普通用户按 resolve_pool(..., who=who) 校验可见性，管理员放行。"""
         admin = make_token("boss", role="admin", scopes=("project",))

@@ -799,22 +799,48 @@ def cmd_collect(cfg_path: str) -> int:
 
 
 def _cmd_report_triage(argv: list[str]) -> int:
-    from .records import REPORT_TRIAGE_STATUSES
-    ap = argparse.ArgumentParser(prog="labmon report triage", description="管理员标记问题报告的处置回执状态")
-    ap.add_argument("report_id", help="问题报告编号（如 R-...）")
-    ap.add_argument("status", choices=REPORT_TRIAGE_STATUSES, help="处置状态：accepted/duplicate/out_of_scope/wontfix/need_info")
+    from .records import REPORT_BATCH, REPORT_TRIAGE, REPORT_TRIAGE_STATUSES
+    ap = argparse.ArgumentParser(prog="labmon report triage", description="管理员标记问题报告的处置回执状态（一次可标多份）")
+    ap.add_argument("report_ids", nargs="+", metavar="report_id", help=f"问题报告编号（如 R-...），可给多个，一次最多 {REPORT_BATCH} 个")
+    ap.add_argument("status", choices=REPORT_TRIAGE_STATUSES, help="处置状态：" + "、".join(f"{k}（{lab}）" for k, lab, _ in REPORT_TRIAGE))
     ap.add_argument("--issue", type=int, help="关联公开 Issue 编号（正整数）")
     ap.add_argument("--note", help="一句话处置说明（最多 200 字；传空串可清空）")
     a = ap.parse_args(argv)
     if a.issue is not None and a.issue < 1:
         ap.error("--issue 要是正整数")
-    return client.run("POST", "/api/report/triage", {"report_id": a.report_id, "status": a.status,
-                                                      "issue": a.issue, "note": a.note}, admin=True, ap=ap, timeout=30)
+    if len(a.report_ids) > REPORT_BATCH:
+        ap.error(f"一次最多标 {REPORT_BATCH} 份报告")
+    body = {"report_id": a.report_ids[0]} if len(a.report_ids) == 1 else {"report_ids": a.report_ids}
+    return client.run("POST", "/api/report/triage", {**body, "status": a.status, "issue": a.issue, "note": a.note},
+                      admin=True, ap=ap, timeout=30)
+
+
+def _cmd_report_fixed(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon report fixed",
+                                 description="总控的等待用：给出已关闭（completed）的公开单号，看板把关联这些单号的已采纳报告推进为已修复")
+    ap.add_argument("issues", nargs="*", type=int, help="已关闭的公开 Issue 编号")
+    ap.add_argument("--token-file", type=Path, help="等待专用令牌文件（reports 作用域）")
+    a = ap.parse_args(argv)
+    if any(n < 1 for n in a.issues):
+        ap.error("单号要是正整数")
+    try:
+        r = client.call("POST", "/api/report/fixed", {"issues": a.issues}, timeout=30, patience=0,
+                        token_path=a.token_file.expanduser() if a.token_file else None)
+    except client.Failed as e:          # 退出码与 --list 一致：认证失败 4，别的 3（#658）
+        print(f"[labmon] {e}", file=sys.stderr)
+        return 4 if e.code in (401, 403) else 3
+    except client.Unreachable as e:
+        print(f"[labmon] {e}", file=sys.stderr)
+        return 3
+    print(json.dumps({k: r.get(k) for k in ("advanced", "pending", "stale")}, ensure_ascii=False))
+    return 0
 
 
 def cmd_report(argv: list[str]) -> int:
     if argv[:1] == ["triage"] and "--evidence" not in argv:
         return _cmd_report_triage(argv[1:])
+    if argv[:1] == ["fixed"] and "--evidence" not in argv:
+        return _cmd_report_fixed(argv[1:])
     from .records import REPORT_KINDS
     ap = argparse.ArgumentParser(prog="labmon report", description="将 labmon 的问题提交给看板（管理员处置用 labmon report triage）")
     ap.add_argument("title", nargs="?", help="一句话现象")
