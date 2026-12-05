@@ -1260,6 +1260,8 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                     pool_since=None if done else pv.get("since"))     # 从何时起在池里等（页面上写已等多久，#89）
     if lane.get("held") and not lane.get("paused") and not any(j["status"] == "running" for j in jobs):
         lane["paused"] = lane["waiting"]          # 被临时指令挡住（drain、本项目暂停、续租截止、约定归还）：按暂停算，不报空转（约定归还挡住的另报 borrow_cut）
+    if not lane.get("paused") and not returned:
+        _par_hint(q, lane, cfg, work, alerts, where)
     if lane.get("dep") not in (None, "wait"):    # 队首等的依赖跑失败了、找不到、成环：不改就一直不放行（labmon wait 与实验会话据此处理）
         # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
         alerts.append(alert(f"dep:{q['id']}:{lane.get('head')}:{lane['dep']}", "agent", f"{where} 卡在依赖上：{lane['waiting']}"))
@@ -1481,6 +1483,38 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             key = f"log_silent:{j['id']}{run}:{tier}" if tier else f"log_silent:{j['id']}{run}"
             extra_hint = "（长静默升级提醒：请核查是否卡死，确认卡死可用 labmon queue kill 受控终止）" if tier else ""
             alerts.append(alert(key, "agent", f"任务 {j['id']} 的日志已 {raw_silent / 60:.0f} 分钟没更新{extra_hint}"))
+
+
+def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list, where: str) -> None:
+    """调 par 提示（#671 PR3）：清单的并行窗口占满、还有行没开跑，领它的台此刻还能再放行时出 par:<项目>:<车道>:<现在的 par> 只给实验会话。
+    数据是 worker 推演写在 plan 车道上的 more（forecast.par_hints：本机清单由所在那台出，共享清单由这个池的积压推演机合各台的出），这里只从出它的那台找出来写成一句；
+    key 带现在的 par：同一个 par 一直可调只叫醒一次，调过以后还能再加是新的一件。早多少按推演比，只是估计，真放行照样过加行门槛。"""
+    root, jobs, pid = lane.get("root"), lane.get("queue"), q.get("reg_shared")
+    if not root or not jobs:
+        return
+    # 只读出这条提示的那台：本机清单是登记它的主机；共享清单是这个池、本项目这条的积压推演机（shared_lists 的 fc）。
+    # 别的主机上同路径的清单（独立主机目录可以相同）、别的项目、别的池的提示不套到这条上
+    st = lambda e: (e.get("status") or {}) if e.get("worker_up") and not e.get("error") else {}       # worker 不在、读失败的不算
+    srcs = [st(work["wst"].get(q["host"]) or {})] if not pid else [
+        st(e) for _, e in sorted(work["wst"].items())
+        if any(x.get("fc") and x.get("pool") == pid and x.get("project") == cfg["id"] and same_list(x, root, jobs) for x in st(e).get("shared_lists") or ())]
+    h = next((ln["more"] for s in srcs for ln in (s.get("plan") or {}).get("lanes") or []
+              if ln.get("more") and ln.get("project") == cfg["id"] and ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, root, jobs)), None)
+    if not h:
+        return
+    hcfg = work["hcfg"]
+    per = "、".join(f"{(hcfg.get(x) or {}).get('label') or x} {n} 行" for x, n in sorted(h["hosts"].items()))
+    a, b = h.get("from"), h.get("to")
+    gain = (f"按推演这 {h['left']} 行约 {fmt_time(a)} 跑完，调到 {h['n']} 后约 {fmt_time(b)}" if a and b
+            else f"按推演调到 {h['n']} 后这 {h['left']} 行约 {fmt_time(b)} 跑完（现在的推演排不出何时跑完）" if b
+            else "调后何时跑完推演排不出（有行放不下或在等别处）")
+    caveat = ("共享清单的积压推演不建模留卡与屏障回填、卡的利用率、加行门槛等（docs/worker.md「积压推演不建模的约束」）"
+              if q.get("reg_shared") else "推演按此刻的空卡与余量")
+    alerts.append(alert(
+        f"par:{cfg['id']}:{q['id']}:{h['par']}", "agent",
+        f"{where} 并行窗口已占满（par={h['par']}，还有 {h['left']} 行没开跑），此刻还能再放：{per}。"
+        f"要多跑就执行 labmon queue par {q['host']} {jobs} {h['n']} --project {cfg['id']} --root {root}；{gain}。"
+        f"只是估计：{caveat}，真放行照样过加行门槛（卡吃满、容器限流时不加行）"))
 
 
 def _shared_view(q: dict, wst: dict, t: float) -> dict:

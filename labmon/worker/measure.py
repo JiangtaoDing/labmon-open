@@ -627,7 +627,7 @@ def thr_step(since, thr, t):
 
 
 def util_full(was, util):
-    """一张卡吃满没有（Worker.local_cards 每次调，并行清单加行、推演的 card_cap 与同机多开车道都按它，#579）：util 是近 UTIL_WIN_S 的利用率（util10），
+    """一张卡吃满没有（Worker.local_cards 每次调，并行清单加行、推演的 card_cap 与调 par 提示都按它，#579）：util 是近 UTIL_WIN_S 的利用率（util10），
     was 是上一次的结论。不低于 UTIL_FULL 算满，吃满后降到 UTIL_FULL_CLEAR 以下才算不满，中间沿用 was（滞回，同 thr_step）；没有样本（None）不算满。"""
     if util is None:
         return False
@@ -942,7 +942,7 @@ class MeasureMixin:
         return ext
 
     def util10(self, t):
-        """各卡近 UTIL_WIN_S 的「在用时多高」{UUID: %}（不算保活在的那几轮；样本少于 3 个的不列，win_mean）：状态的 util10（fit 读它）、同机多开车道的门槛（local_cards）共用。"""
+        """各卡近 UTIL_WIN_S 的「在用时多高」{UUID: %}（不算保活在的那几轮；样本少于 3 个的不列，win_mean）：状态的 util10（fit 读它）、并行清单加行门槛（local_cards）共用。"""
         return {k: round(v) for k, w in self.uwin.items() for v in [win_mean(w, t, _C.UTIL_WIN_S)] if v is not None}
 
     def util_window(self, gpus, gp, t):

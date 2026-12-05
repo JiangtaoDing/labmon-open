@@ -1284,9 +1284,8 @@ class SharedBacklogTest(UnitBase):
         # 按主机算的负载不算积压：t 没有在跑的就是空闲，o 只算它在跑的两行
         self.assertEqual(self.m.other_load(st, None), {"running": 0, "queued": 0, "until": None})
         self.assertEqual(self.m.other_load(so, None)["queued"], 0)
-        from labmon import overview as OV, rebalance as RB
+        from labmon import overview as OV
         hosts = [{"id": "t", "status": st}, {"id": "o", "status": so}]
-        self.assertEqual(RB._queued(hosts, "pa"), 3)                                  # 汇总句的排队行数只数一次
         occ = OV.occupancy(hosts, [], time.time() - 60)
         self.assertEqual(occ["t"], [])                                               # 主机页只画本机在跑的，积压不画在推演机上
         self.assertEqual(sorted(r["n"] for r in occ["o"]), ["j1", "j2"])
@@ -1375,9 +1374,8 @@ class SharedBacklogTest(UnitBase):
         self.assertIn("jv", ln["jobs"])                                               # 依赖按还会跑认
         self.assertEqual(ln.get("verify"), ["jv"])
         self.assertNotIn("jv", self.plan_rows(st))
-        from labmon import pool as PO, rebalance as RB
+        from labmon import pool as PO
         hosts = [{"id": "t", "status": st}, {"id": "o", "status": so}]
-        self.assertEqual(RB._queued(hosts, "pa"), 2)                                  # 汇总句的排队行数不算待核验的
         pc = {"hosts": ["t", "o"]}
         self.assertEqual(PO._shared_stats("a100", pc, {h["id"]: h for h in hosts})["backlog"], 2)
 
@@ -1576,9 +1574,17 @@ class SharedScaleTest(UnitBase):
                 # 积压推演机另给每条积压行按开跑时的同卡任务数取一次时长（dur_on → dur_k，同 simulate，#671 PR2）：每行常数次，不随历史长
                 fc = any(x["fc"] for x in st["shared_lists"])
                 self.assertLess(names, hist // 2 + (25 * self.LISTS * self.ROWS if fc else 0), (w.host, names, hist, fc))
+        self.check_hints(res)
         # 积压不进各台的 simulate（#671 PR2）：改前积压推演机把百余行积压放进自己的推演（屏障在每一步预约），别的成员再另推一遍（probes），
         # 同机同输入每台每轮平均 simulate 一百多到三百多次；改后只推本机在跑的与自己的车道，积压由事件堆推，平均约 3 次
         self.assertLess(sum(x[3] for x in res) / len(res), 20)
+
+    def check_hints(self, res):
+        """调 par 提示（#671 PR3）的开销：每台每轮至多算一次，几条清单一起换 par 只重推一遍（本机清单 simulate、共享清单 backlog_sched 各至多 1 次），
+        不随窗口占满的清单条数涨；超了时间预算的那一轮不算。"""
+        for (w, st, *_), (n, hs, hb) in zip(res, self.hints):
+            self.assertLessEqual(n, 1, w.host)
+            self.assertLessEqual((hs, hb), (1, 1), w.host)
 
     def measure(self, rounds=2):
         """各台认领、等满防饿死门槛后，每台每轮都重推（plan_key、durs_key 清掉），逐台给出 (Worker, 状态, 秒数, simulate 次数, 同类名次数, 积压事件堆操作次数, place 次数)。
@@ -1587,28 +1593,42 @@ class SharedScaleTest(UnitBase):
             for w in self.ws:
                 self.tick(w)
         self.hosts.advance(5 * 3600)                    # 都等了 5 小时：等满防饿死门槛，推演里每一步都有屏障
-        cnt = {"sim": 0, "bn": 0, "heap": 0, "place": 0}
+        cnt = {"sim": 0, "bn": 0, "heap": 0, "place": 0, "bs": 0, "hint": 0, "hsim": 0, "hbs": 0}
         hm = next((m for m in (self.m.pure, self.m.forecast) if getattr(m, "heapq", None)), None)   # #671 PR2 之前没有事件堆
         real_sim, real_bn, real_pl = self.m.forecast.simulate, self.m.common.base_name, self.m.sched.place
+        real_bs, real_ph = self.m.forecast.backlog_sched, getattr(type(self.w), "par_hints", None)   # #671 PR3 之前没有调 par 提示
 
-        def counted(f, k):
+        def counted(f, k, inner=None):
             def g(*a, **kw):
                 cnt[k] += 1
+                if inner and cnt["hint"] > cnt.get("_done", 0):
+                    cnt[inner] += 1                  # 调 par 提示里那一次重推（par_hints 调 rerun）
                 return f(*a, **kw)
             return g
+
+        def hint(*a, **kw):
+            cnt["hint"] += 1
+            try:
+                return real_ph(*a, **kw)
+            finally:
+                cnt["_done"] = cnt["hint"]
+        ph = contextlib.nullcontext() if real_ph is None else mock.patch.object(type(self.w), "par_hints", hint)
         real_hq = hm and hm.heapq
         hq = contextlib.nullcontext() if hm is None else mock.patch.object(hm, "heapq", mock.Mock(
             wraps=real_hq, heappush=counted(real_hq.heappush, "heap"), heappop=counted(real_hq.heappop, "heap"), heapify=counted(real_hq.heapify, "heap")))
         out = []
-        with mock.patch.object(self.m.forecast, "simulate", counted(real_sim, "sim")), mock.patch.object(self.m.common, "base_name", counted(real_bn, "bn")), \
-                mock.patch.object(self.m.sched, "place", counted(real_pl, "place")), hq:
+        self.hints = []                                 # 每台每轮调 par 提示的 (par_hints 调了几次, 其中重推 simulate 几次, 重推 backlog_sched 几次)
+        with mock.patch.object(self.m.forecast, "simulate", counted(real_sim, "sim", "hsim")), mock.patch.object(self.m.common, "base_name", counted(real_bn, "bn")), \
+                mock.patch.object(self.m.sched, "place", counted(real_pl, "place")), \
+                mock.patch.object(self.m.forecast, "backlog_sched", counted(real_bs, "bs", "hbs")), hq, ph:
             for _ in range(rounds):
                 for w in self.ws:
                     w.plan_key = w.durs_key = None      # 每台每轮都重推、重算估时（生产上在跑任务的实测核数一变就是这样）
-                    cnt.update(sim=0, bn=0, heap=0, place=0)
+                    cnt.update(sim=0, bn=0, heap=0, place=0, hint=0, hsim=0, hbs=0, _done=0)
                     t0 = time.monotonic()
                     st = self.tick(w)
                     out.append((w, st, time.monotonic() - t0, cnt["sim"], cnt["bn"], cnt["heap"], cnt["place"]))
+                    self.hints.append((cnt["hint"], cnt["hsim"], cnt["hbs"]))
         return out
 
 
@@ -1657,6 +1677,7 @@ class SharedScaleBorrowTest(SharedScaleTest):
 
     def test_pool_tick_scales(self):
         res = self.bench()
+        self.check_hints(res)
         rows = self.LISTS * self.ROWS
         for w, st, took, sims, names, heap, _ in res:
             self.assertLess(took, 5.0, (w.host, took))
@@ -1666,6 +1687,15 @@ class SharedScaleBorrowTest(SharedScaleTest):
             self.assertLessEqual(heap, 10 * (rows + len(self.ws) * 16), (w.host, heap))
         fc = [w.host for w, st, *_ in res[-len(self.ws):] if any(x["fc"] for x in st["shared_lists"])]
         self.assertTrue(fc)                                                          # 有人推积压
+        # 调 par 提示（#671 PR3）：8 卡的台大多空着、窗口占满：真出了提示，只由积压推演机出（各台把本机还能放几行报进 shared_lists 的 more）
+        for w, st, *_ in res:
+            hint = [ln["more"] for ln in st["plan"]["lanes"] if ln.get("more")]
+            self.assertTrue(not hint or any(x["fc"] for x in st["shared_lists"]), w.host)
+            for h in hint:
+                self.assertGreater(h["n"], h["par"])
+                self.assertTrue(set(h["hosts"]) <= {x.host for x in self.ws})
+        self.assertTrue(any(ln.get("more") for _, st, *_ in res for ln in st["plan"]["lanes"]))
+        self.assertTrue(any(x.get("more") for _, st, *_ in res for x in st["shared_lists"]))
         sb = next(st for w, st, *_ in res[-len(self.ws):] if w.host == "b0")
         self.assertEqual(sorted({x["project"] for x in sb["shared_lists"]}), ["p0", "p1"])
         cut = sb["shared_room"]["cut"]                                               # 借来的主机：容量快照报约定归还的截止，约定前跑不完的 place 不放
@@ -1765,15 +1795,15 @@ class SelfPoolTest(UnitBase):
             self.w.peer_t = 0
             self.w.tick([], True)
             st_pool = json.loads(Path(self.w.p.status).read_text())
-            by_p_same = {o["project"]: o for o in st_pool["offers"] if not o.get("local")}
+            by_p_same = {o["project"]: o for o in st_pool["offers"]}
             self.assertEqual(set(by_p_same), {"pg", "pc"})
             for pid in ("pg", "pc"):
                 o = by_p_same[pid]
-                self.assertIsNone(o["lane"])
+                self.assertNotIn("lane", o)
                 self.assertTrue(o["jobs"], o)
                 self.assertTrue(all(j.get("src_pool") == "a100" and j.get("src_busy") for j in o["jobs"]), o["jobs"])
 
-            # 2b) 即使本机已有同环境短清单，同池拆分也强制 lane=None（绝不塞进单机已有清单）
+            # 2b) 即使本机已有同环境短清单，同池拆分也只建议新清单（绝不塞进单机已有清单；#671 PR3 起挪法一律新建）
             q_loc = Path(qg["root"]) / "jobs" / "local.txt"
             q_loc.write_text("loc1|sleep 5   # vram=20 est_min=30\n")
             q_loc_env = Path(qg["root"]) / "jobs" / "local.env"
@@ -1785,8 +1815,8 @@ class SelfPoolTest(UnitBase):
             self.w.peer_t = 0
             self.w.tick(self.w.registry(), True)
             st_pool_loc = json.loads(Path(self.w.p.status).read_text())
-            o_pg = next(o for o in st_pool_loc["offers"] if o["project"] == "pg" and not o.get("local"))
-            self.assertIsNone(o_pg["lane"])
+            o_pg = next(o for o in st_pool_loc["offers"] if o["project"] == "pg")
+            self.assertNotIn("lane", o_pg)
             self.assertTrue(o_pg["jobs"])
             for j in list(self.w.running.values()):
                 os.killpg(j["pid"], 9)

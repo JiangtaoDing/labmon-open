@@ -88,7 +88,7 @@ class FitHost:
         self.cards = [dict(c, util=u10.get(c["uuid"])) for c in self.S["cards"]]
         self.slack = _S.gpu_slack(self.cards, st.get("running") or [], st.get("throttle"), self.S["cpu_cap"], hist=self.hist, resets=self.resets)
         self.lanes, self.say, self.why = [], [], None     # 这次假设开的 [(任务, 卡号)] 与各行的说明；最近一行没开成的原因
-        self.solo, self.solo_host = {}, None              # 这次分给只有提示值的行的卡 {uuid: 任务}（之后哪一行都不与它同卡）；不用卡的那种占了整台：任务名
+        self.solo = {}                                    # 这次分给只有提示值的行的卡 {uuid: 任务}（之后哪一行都不与它同卡；"" 键是不用卡的那种占了整台，sched.solo_cards）
         self.last_nofit = False                           # 最近一次 open 是否因整机硬件放不下（nofit）拒放
 
     def card_lines(self, project=None):
@@ -228,14 +228,10 @@ class FitHost:
         hit = None if why else self.w.override_hit(x, ("deadline",), lasting=True)    # 续租、约定归还的截止前跑不完的不放（同真放行，按这一行的预计时长）
         if why or hit:
             return None, why or hit[1]
-        if self.solo_host:
-            return None, "这次已把没有实测的 %s 分到这台（只在这台没有别的 labmon 任务时开） → 不再与它同开" % self.solo_host
+        if "" in self.solo:
+            return None, "这次已把没有实测的 %s 分到这台（只在这台没有别的 labmon 任务时开） → 不再与它同开" % self.solo[""]
         S, gpu = self.S, x["ngpu"] > 0
         hint = e["src" if gpu else "ram_src"] == "提示值"
-        # 有别的任务的卡：labmon 在跑的、旧 gpu_queue.sh 的、卡上 labmon 之外的进程与外部未归因占卡（保活不算：放任务前 worker 先停它）
-        busy = ({u for j in S["jobs"] if not j["hold"] for u in j["gpus"]} | {u for j in S["ext"] for u in j.get("gpus") or []}
-                | {g["uuid"] for g in self.st.get("gpu_procs") or [] if g.get("owner") != "keepalive"}
-                | {c["uuid"] for c in S["cards"] if c.get("unacct_busy") or c.get("unacct_mb", 0) >= _C.UNACCT_VRAM_MB})
         free = _S.card_free(S)
         scratch = lambda: dict(S, holds=dict(S["holds"]), gholds=dict(S["gholds"]))   # place 会在留卡、成组留资源里记这一行：判断用副本，不改快照
         S0 = scratch()
@@ -243,14 +239,14 @@ class FitHost:
         if full[0] is None and (S0["code"] or "").startswith("nofit"):    # labmon 全停也放不下（nofit）：这台跑不了，排在已有车道后面也不会跑（#94）
             self.last_nofit = True
             return None, full[1] + " → 这台跑不了"
+        sel = _S.solo_cards(S, x, hint, [c["i"] for c in S["cards"] if (x["allowed"] is None or c["i"] in x["allowed"])
+                                         and c["uuid"] not in self.slack["bound"]] if gpu else None, self.solo)
         if gpu:
-            sel = [c["i"] for c in S["cards"] if (x["allowed"] is None or c["i"] in x["allowed"])
-                   and c["uuid"] not in self.slack["bound"] and c["uuid"] not in self.solo and not (hint and c["uuid"] in busy)]
             cs, why, _ = _S.place(dict(x, allowed=sel), scratch(), t)
             solo = [self.solo[u] for u in (c["uuid"] for c in (full[0] or [])) if u in self.solo]
             if cs is None and solo and not hint:
                 return None, "这次已把没有实测的 %s 分到卡 %s → 不与它同卡" % ("、".join(solo), ",".join(str(c["i"]) for c in full[0] if c["uuid"] in self.solo))
-        elif hint and any(not j["hold"] for j in S["jobs"]):
+        elif sel == []:
             cs, why = None, None
         else:
             cs, why = full[0], full[1]
@@ -292,8 +288,7 @@ class FitHost:
         S["jobs"].append(_S.acct_job(x, cs, t, None, S["cpu_cap"], _S.snap_ngpus(S)))
         self.lanes.append((r["name"], [y["i"] for y in cs]))
         if hint:                                          # 没有实测的不与别的同卡（同一次 fit 后面分的也算）
-            self.solo.update({y["uuid"]: r["name"] for y in cs})
-            self.solo_host = None if gpu else r["name"]
+            _S.solo_note(self.solo, x, cs, r["name"])
         return say, None
 
 

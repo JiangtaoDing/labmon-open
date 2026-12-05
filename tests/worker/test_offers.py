@@ -307,7 +307,9 @@ class OffersTest(UnitBase):
         self.assertEqual([self.rel(j["end"]) for j in o["jobs"]], [2, 4, 6])
         self.assertEqual([self.rel(j["rest"]) for j in o["jobs"]], [9, 7, 5])
         self.assertEqual([self.rel(j["there"]) for j in o["jobs"]], [11, 9, 7])
-        self.assertEqual((self.rel(o["free"]), o["lane"], o["why"]), (0, None, None))
+        self.assertEqual((self.rel(o["free"]), o["why"]), (0, None))
+        for x in ("lane", "before", "par", "room", "local", "nodur"):        # #671 PR3：只建议新建清单，这几个字段不再有
+            self.assertNotIn(x, o)
         self.assertEqual([self.rel(v) for v in o["ends"].values()], [11])
         s = self.suggest()["pa"]
         self.assertEqual((s["target"], [j["name"] for j in s["jobs"]], self.rel(s["from"]), self.rel(s["to"])), ("t", ["a5", "a4", "a3"], 11, 6))
@@ -335,215 +337,18 @@ class OffersTest(UnitBase):
         r = self.w.prep(self.m.new_req("queue", q["key"], "pa", q=q, root=q["root"], queue=q["jobs"], **self.m.next_jobs(q)[0]), self.now, {})
         return q, r
 
-    def test_local_lane_offer(self):
-        # #43：t 上 pa 只有一条清单 b0–b5（各 2 小时），一张 46 GiB 的卡还放得下第二条：同机多开一条车道，把队尾 3 行剪过去，
-        # 整批从 12 小时后提前到 6 小时后（旧 offers 只看别的主机，同机的不出）
-        self.hosts.usage("t", [usage_row("b_old", "pa", self.now - 9000, self.now - 1800, tag="bt", ram_peak=1.0, vram_peak=19000.0, gpus=["GPU-a"])])
-        self.w.reload_hist()
-        q, r = self.local_lane(["b%d|true   # est_min=120 vram=20 tag=bt" % i for i in range(6)])
-        o = self.offer([q], [r])["pa"]
-        self.assertTrue(o["local"])
-        self.assertEqual([j["name"] for j in o["jobs"]][:3], ["b5", "b4", "b3"])
-        self.assertEqual([self.rel(j["rest"]) for j in o["jobs"][:3]], [10, 8, 6])
-        s = RB.suggest([{"id": "t", "label": "t", "worker_up": True, "status": {"offers": self.w.offer, "todo": self.w.todo}}], None, self.now)["pa"]
-        self.assertEqual(([j["name"] for j in s["jobs"]], self.rel(s["from"]), self.rel(s["to"]), s["local"]), (["b5", "b4", "b3"], 12, 6, True))
-        # 行有实测、卡上还放得下 2 条（room）：新车道按并行清单推演，建议句写多开几条、登记后 queue par（#594）
-        self.assertEqual((o["par"], s["par"]), (2, 2))
-        self.assertIn("在 t 上多开 2 条车道：把 t 上 %s/jobs/L.txt 的 b3、b4、b5 剪到同目录新清单" % (self.d / "a"), s["text"])
-        self.assertIn("labmon worker add t %s 新清单 --project pa，再 labmon queue par t 新清单 2 --root %s --project pa（同时跑 2 行）" % (self.d / "a", self.d / "a"), s["text"])
-        # 卡吃满了（近 10 分钟 ≥90%）、容器在限流：不出同机的
-        self.w.uwin = {"GPU-a": [(self.now - 60 * i, 95) for i in range(5)]}
-        self.assertNotIn("pa", self.offer([q], [r]))
-        self.w.uwin = {}
-        self.w.info = dict(self.w.info, press={"thr": 40.0})
-        self.assertIn("pa", self.offer([q], [r]))                       # 一轮的 thr 不算：限流按 thr_step 的这一段（状态的 throttle，#39）
-        self.w.thr_since = self.now - 600
-        self.assertNotIn("pa", self.offer([q], [r]))
-
-    def test_local_lane_offer_allowed_with_lease_deadline(self):
-        # #421（Codex 复审）：外租短租机配置远期 lease_until（target="lease"）不视为预备续租，同机多开车道建议仍正常产出
-        self.hosts.usage("t", [usage_row("b_old", "pa", self.now - 9000, self.now - 1800, tag="bt", ram_peak=1.0, vram_peak=19000.0, gpus=["GPU-a"])])
-        self.w.reload_hist()
-        q, r = self.local_lane(["b%d|true   # est_min=120 vram=20 tag=bt" % i for i in range(6)])
-        self.w.ovr = [{"kind": "deadline", "target": "lease", "at": self.now + 72 * 3600, "until": None}]
-        o = self.offer([q], [r]).get("pa")
-        self.assertIsNotNone(o)
-        self.assertTrue(o["local"])
-        self.assertEqual([j["name"] for j in o["jobs"]][:3], ["b5", "b4", "b3"])
-        # 对比：SCM 预备续租 deadline（target=None）仍按原规则禁用同机优化建议
-        self.w.ovr = [{"kind": "deadline", "target": None, "at": self.now + 72 * 3600, "until": None}]
-        self.assertNotIn("pa", self.offer([q], [r]))
-
-    def test_local_lane_pins_cards_used_in_forecast(self):
-        # #43（Codex 审 #63）：两张卡里 GPU-a 吃满了（近 10 分钟 95%）、只有 GPU-b 放：推演只在卡 1 上排新车道，
-        # 建议的登记命令要带 --gpus 1，否则真放行按空闲显存可能放到吃满的卡 0
-        self.cards(46000.0, 30000.0, total=46000.0)
-        self.hosts.usage("t", [usage_row("b_old", "pa", self.now - 9000, self.now - 1800, tag="bt", ram_peak=1.0, vram_peak=19000.0, gpus=["GPU-a"])])
-        self.w.reload_hist()
-        self.w.uwin = {"GPU-a": [(self.now - 60 * i, 95) for i in range(5)]}
-        q, r = self.local_lane(["b%d|true   # est_min=120 vram=20 tag=bt" % i for i in range(6)])
-        o = self.offer([q], [r])["pa"]
-        self.assertEqual((o["local"], o["gpus"]), (True, [1]))
-        s = RB.suggest([{"id": "t", "label": "t", "worker_up": True, "status": {"offers": self.w.offer, "todo": self.w.todo}}], None, self.now)["pa"]
-        self.assertTrue(s["local"])
-        self.assertIn("新清单 --project pa --gpus 1", s["text"])
-        self.cards(46000.0, 30000.0, total=46000.0)
-        self.w.uwin = {}                                                  # 两张卡都能放：不限卡，不写 --gpus
-        o = self.offer([q], [r])["pa"]
-        self.assertIsNone(o["gpus"])
-
-    def test_local_lane_without_duration_asks_for_est(self):
-        # #43（Codex 审 #63）：只在本机排队、显存有同 tag 实测、卡也放得下，但任务名没有时长历史又没写 est_min：原推演何时跑完推不出，
-        # 照样给一条同机的 nodur，看板出 rebalance:pa:est（旧代码 free 为 None 时整个项目跳过，什么都不出）
-        self.hosts.usage("t", [usage_row("b_old", "pa", self.now - 9000, self.now - 1800, tag="bt", ram_peak=1.0, vram_peak=19000.0, gpus=["GPU-a"])])
-        self.w.reload_hist()
-        q, r = self.local_lane(["n%d|true   # vram=20 tag=bt" % i for i in range(6)])
-        o = self.offer([q], [r])["pa"]
-        self.assertEqual((o["local"], o["jobs"], o["nodur"]), (True, [], True))
-        s = RB.suggest([{"id": "t", "label": "t", "worker_up": True, "status": {"offers": self.w.offer, "todo": self.w.todo}}], None, self.now)["pa"]
-        self.assertEqual((s["key"], s["est"]), ("rebalance:pa:est", True))
-        self.assertIn("t（同机多开一条车道）接 %s 时没有估时" % o["stop"], s["text"])
-
-    def test_local_lane_skips_hint_only_rows(self):
-        # 只有提示值（没有实测）的 GPU 行不作同机来源：同卡并行怕 OOM（同 fit）
-        q, r = self.local_lane(["c%d|true   # est_min=120 vram=20" % i for i in range(4)], name="H")
-        self.w.reload_hist()
-        o = self.offer([q], [r]).get("pa")
-        self.assertTrue(o is None or not o["jobs"], o)
-
-    def test_local_lane_room(self):
-        # #145：同机多开的 offer 带 room：一张 46 GiB 的卡、每行估 20 GiB（另留 1 GiB）此刻还能再开 2 条；能放的卡近 30 分钟吃满程度 40%。
-        # 吃满程度的窗口不满 30 分钟时 busy 为 None（看板不算吃不满）
-        self.hosts.usage("t", [usage_row("b_old", "pa", self.now - 9000, self.now - 1800, tag="bt", ram_peak=1.0, vram_peak=19000.0, gpus=["GPU-a"])])
-        self.w.reload_hist()
-        q, r = self.local_lane(["b%d|true   # est_min=120 vram=20 tag=bt" % i for i in range(6)])
-        o = self.offer([q], [r])["pa"]
-        self.assertEqual(o["room"], {"busy": None, "lanes": 2})
-        self.w.bwin = {"GPU-a": [(self.now - 60 * i, 40) for i in range(30, -1, -1)]}
-        self.assertEqual(self.offer([q], [r])["pa"]["room"], {"busy": 40.0, "lanes": 2})
-        self.w.bwin = {"GPU-a": [(self.now - 60 * i, 40) for i in range(9, -1, -1)]}      # 只有 10 分钟的样本
-        self.assertIsNone(self.offer([q], [r])["pa"]["room"]["busy"])
-
-    def test_cross_host_room(self):
-        # #145：跨主机的 offer 同样带 room：t 一张 46 GiB 的空卡，o 上 pa 的行各 20 GiB：此刻 t 能开 2 条
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
-        self.assertEqual(self.offer()["pa"]["room"]["lanes"], 2)
-
-    def test_cross_host_par_lane_multi_card(self):
-        # #594：t 四张 46 GiB 的空卡、o 上 pa 一条 12 行的清单（a0 在跑还要 1 小时，其余各 2 小时，排到 23 小时后）。
-        # 以前新车道按一条串行清单推演：挪 k 行要 2k 小时，至多早到 12 小时后上下；现在按并行清单（par=还能开几条）一次摊开：
-        # 9 行四张卡同时跑，6 小时后跑完。行只有提示值（没有实测）：同 fit 只放空卡，par 不超过空卡数 4（room 按显存算是 8）
-        self.cards(46000.0, 46000.0, 46000.0, 46000.0, total=46000.0)
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(12)], run=1)
-        o = self.offer()["pa"]
-        self.assertEqual((o["room"]["lanes"], o["par"], o["lane"]), (8, 4, None))
-        self.assertEqual([self.rel(j["end"]) for j in o["jobs"]], [2, 2, 2, 2, 4, 4, 4, 4, 6])
-        s = self.suggest()["pa"]
-        self.assertEqual((s["par"], len(s["jobs"]), self.rel(s["from"]), self.rel(s["to"])), (4, 9, 23, 6))
-        self.assertIn("labmon worker add t %s 新清单 --project pa，再 labmon queue par t 新清单 4 --root %s --project pa（同时跑 4 行）"
-                      % (self.d / "a", self.d / "a"), s["text"])
-        # 照做：t 上新建 par=4 的清单放这 9 行，t 的推演里它们何时跑完与建议里的一样（同一份 simulate）
-        names = [j["name"] for j in s["jobs"]][::-1]
-        qb, = self.hosts.queues({"b": ["# labmon: par=4"] + ["%s|true   # est_min=120 vram=20" % n for n in names]}, "pa")
-        os.makedirs(qb["state"])
-        self.w.queue_durs([qb])
-        r = self.w.prep(self.m.new_req("queue", qb["key"], "pa", q=qb, root=qb["root"], queue=qb["jobs"], **self.m.next_jobs(qb)[0]), self.now, {})
-        self.offer([qb], [r])
-        plan = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
-        self.assertEqual(max(plan[n]["t1"] for n in names), s["to"])
-        # 只剩一张卡：开不了两条，照旧一条串行清单（不带 par，句子不写 queue par）
-        self.cards(46000.0, total=46000.0)
-        o = self.offer()["pa"]
-        self.assertNotIn("par", o)
-        self.assertNotIn("queue par", self.suggest()["pa"]["text"])
-
-    def test_par_lane_offer_cost_bounded(self):
-        # #594 性能：四张卡、o 上 40 行时并行新车道一路试到 MOVE_MAX 行；一遍 forecast 的推演次数不超过主推演 1 次 + 每个候选前缀 1 次（MOVE_MAX），
-        # 每行的 job_spec（估计、按并发的时长）这一遍只拼一次（以前挪前 k 行时前 k 行都重拼，40 行时 211 次）
-        self.cards(46000.0, 46000.0, 46000.0, 46000.0, total=46000.0)
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(40)], run=1)
-        FC = type(self.w).offers.__globals__["_FC"]
-        n = {"sim": 0, "spec": 0}
-        rs, rj = FC.simulate, type(self.w).job_spec
-
-        def sim(*a, **k):
-            n["sim"] += 1
-            return rs(*a, **k)
-
-        def spec(*a, **k):
-            n["spec"] += 1
-            return rj(*a, **k)
-        with mock.patch.object(FC, "simulate", sim), mock.patch.object(type(self.w), "job_spec", spec):
-            o = self.offer()["pa"]
-        self.assertEqual((o["par"], len(o["jobs"])), (4, self.m.MOVE_MAX))
-        self.assertLessEqual(n["sim"], 1 + self.m.MOVE_MAX)
-        self.assertLessEqual(n["spec"], 1 + self.m.MOVE_MAX)
-
-    def test_room_opens_par_lane_instead_of_serial_tail(self):
-        # #594：t 上已有 pa 的串行清单 r（同目录、还要 1 小时），四张空卡还能开几条：不接在 r 后面一行行排，新开一条并行清单；
-        # r 自己是并行清单（par=2）时照旧接在它后面，用它自己的窗口
-        self.cards(46000.0, 46000.0, 46000.0, 46000.0, total=46000.0)
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(12)], run=1)
-
-        def local(head):
-            (self.d / "a" / "jobs" / "r.txt").write_text(head + "b0|true   # est_min=60 vram=20\n")
-            qb = self.m.load_queue({"_slug": "r", "root": str(self.d / "a"), "jobs": "jobs/r.txt", "project": "pa"})
-            os.makedirs(qb["state"], exist_ok=True)
-            self.w.queue_durs([qb])
-            r = self.w.prep(self.m.new_req("queue", qb["key"], "pa", q=qb, root=qb["root"], queue=qb["jobs"], **self.m.next_jobs(qb)[0]), self.now, {})
-            return self.offer([qb], [r])["pa"], qb
-        o, qb = local("")
-        self.assertEqual((o["lane"], o["par"]), (None, 4))
-        o, qb = local("# labmon: par=2\n")
-        self.assertEqual(o["lane"], [qb["root"], "jobs/r.txt"])
-        self.assertNotIn("par", o)
-
     def test_gain_threshold_short_batch(self):
         # #43：门槛 max(15 分钟, min(1 小时, 剩余 30%), 剩余 10%)：剩 2 小时要早 36 分钟（旧门槛要 1 小时），剩 20 小时要 2 小时
         t = self.now
         self.assertEqual([RB._need(t + h * self.H, t) for h in (0.5, 1, 2, 5, 20)], [900, 1080, 2160, 3600, 7200])
 
-    def test_no_duration_asks_for_est(self):
-        # #43：o 上 pa 排得很晚、t 空着，但挪来的那一行没有估时：推演算不出能提前多少，不给挪法，出一条只给会话的 rebalance:pa:est
+    def test_no_duration_no_suggestion(self):
+        # #43、#671 PR3：o 上 pa 排得很晚、t 空着，但挪来的那一行没有估时：推演算不出能提前多少，不给挪法；
+        # 以前另出一条只给会话的 rebalance:pa:est，现在不出（时长不明在推演的 stuck 与项目页里已有说法）
         self.origin(["a%d|true   # vram=20" % i for i in range(4)], run=1)
         o = self.offer()["pa"]
-        self.assertEqual((o["jobs"], o["stop"], o["nodur"]), ([], "a3", True))
-        s = self.suggest()["pa"]
-        self.assertEqual((s["key"], s["est"]), ("rebalance:pa:est", True))
-        self.assertIn("t 接 a3 时没有估时", s["text"])
-        self.assertIn("写 est_min=", s["text"])
-
-    def test_insert_before_dep_row(self):
-        # #43：t 上 pa 的清单 r 里第二行写了 after=：挪来的插在它前面（接在后面会被它堵住），建议句写明
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
-        q, r = self.local_lane(["b0|true   # est_min=60 vram=20", "b1|true   # est_min=60 vram=20 after=b0"], name="r")
-        self.offer([q], [r])
-        o = next(x for x in self.w.offer if x["project"] == "pa" and not x.get("local"))
-        self.assertEqual((o["lane"], o["before"]), ([q["root"], "jobs/r.txt"], "b1"))
-        s = self.suggest()["pa"]
-        if not s.get("local"):
-            self.assertIn("插在 %s/jobs/r.txt 里 b1 前面" % q["root"], s["text"])
-
-    def test_insert_before_dep_row_not_ahead_of_own_dep(self):
-        # #43（Codex 审 #63 第二轮）：挪来的 a5 写了 after=b1，而 b1 就是目标清单里第一条写了依赖的行：插在 b1 前面会成环（a5 等 b1、b1 排在 a5 后面），
-        # 所以不插、接在末尾
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(5)] + ["a5|true   # est_min=120 vram=20 after=b1"], run=1)
-        q, r = self.local_lane(["b0|true   # est_min=60 vram=20", "b1|true   # est_min=60 vram=20 after=b0"], name="r")
-        self.offer([q], [r])
-        o = next(x for x in self.w.offer if x["project"] == "pa" and not x.get("local"))
-        self.assertEqual((o["lane"], o["before"]), ([q["root"], "jobs/r.txt"], None))
-        self.assertEqual(o["jobs"][0]["name"], "a5")
-
-    def test_insert_before_dep_row_not_ahead_of_indirect_dep(self):
-        # #43（Codex 审 #63 第三轮）：a5 写 after=x，另一条本机清单上的 x 写 after=b1：a5 间接等 b1，插在 b1 前面同样成环，接在末尾
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(5)] + ["a5|true   # est_min=120 vram=20 after=x"], run=1)
-        q, r = self.local_lane(["b0|true   # est_min=60 vram=20", "b1|true   # est_min=60 vram=20 after=b0"], name="r")
-        (self.d / "a" / "jobs" / "s.env").write_text("QUEUE_STATE=state_s\n")      # 另一条清单：状态目录各写各的
-        q2, r2 = self.local_lane(["x|true   # est_min=60 vram=20 after=b1"], name="s")
-        self.w.queue_durs([q, q2])                                        # local_lane 每次只登记它那一条
-        self.offer([q, q2], [r, r2])
-        o = next(x for x in self.w.offer if x["project"] == "pa" and not x.get("local"))
-        self.assertEqual(o["before"], None)
+        self.assertEqual((o["jobs"], o["stop"]), ([], "a3"))
+        self.assertNotIn("key", self.suggest().get("pa") or {})
 
     def test_borrowed_unstoppable_keepalive_card_cannot_take(self):
         # #45：t 是借来只给 pa 用的，唯一的卡上有对方另起、ka.sh 停不了的保活（只占 6 GiB）：真放行一直不放这张卡，t 的推演也不放，
@@ -567,19 +372,6 @@ class OffersTest(UnitBase):
         self.origin(["m_s%d|true   # vram=1" % i for i in range(6, 10)], run=1, step=3)
         o = self.offer()["pa"]
         self.assertEqual(self.rel(o["jobs"][0]["end"]), 1.0)
-
-    def test_appends_to_existing_lane(self):
-        # t 上已有 pa 的清单（同一目录、还要 1 小时）：挪来的接在它后面（不另开车道），建议写明接在哪条清单后面
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
-        (self.d / "a" / "jobs" / "r.txt").write_text("b0|true   # est_min=60 vram=20\n")
-        qb = self.m.load_queue({"_slug": "r", "root": str(self.d / "a"), "jobs": "jobs/r.txt", "project": "pa"})
-        os.makedirs(qb["state"], exist_ok=True)                         # tick 里 requests 建的
-        self.w.queue_durs([qb])
-        r = self.w.prep(self.m.new_req("queue", qb["key"], "pa", q=qb, root=qb["root"], queue=qb["jobs"], **self.m.next_jobs(qb)[0]), self.now, {})
-        o = self.offer([qb], [r])["pa"]
-        self.assertEqual((o["lane"], self.rel(o["free"])), ([qb["root"], "jobs/r.txt"], 1))
-        self.assertEqual([self.rel(j["end"]) for j in o["jobs"][:2]], [3, 5])
-        self.assertIn("接在 %s/jobs/r.txt 后面" % qb["root"], self.suggest()["pa"]["text"])
 
     def test_cannot_move_reasons(self):
         # 挪不了的只写原因（页面上），不给建议：显存放不下、依赖不知道何时满足、借来的主机约定前跑不完、借来的主机只给别的项目用；
@@ -680,21 +472,20 @@ class OffersTest(UnitBase):
         self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
         q, r = self.local_lane(["sum_x|true   # gpus=0 est_min=10 after=%s" % ",".join("a%d" % i for i in range(6))], name="s")
         o = self.cross([q], [r])
-        self.assertEqual((o["lane"], o["before"]), ([q["root"], "jobs/s.txt"], "sum_x"))
         self.assertEqual([j["name"] for j in o["jobs"]], ["a5", "a4", "a3"])
         self.assertEqual([self.rel(j["own"]) for j in o["jobs"]], [9.17, 7.17, 6.17])   # sum_x 等 o 上剩下的与挪来的都跑完
         s = self.suggest()["pa"]
         self.assertEqual((s["target"], [j["name"] for j in s["jobs"]], self.rel(s["from"]), self.rel(s["to"])), ("t", ["a5", "a4", "a3"], 11.17, 6.17))
-        self.assertIn("插在 %s/jobs/s.txt 里 sum_x 前面" % q["root"], s["text"])
+        self.assertIn("新建同目录清单", s["text"])                       # 挪来的当新的一条清单（#671 PR3：不插进 sum_x 那条）
 
     def test_local_waiter_only_partly_late(self):
         # #167：sum_x 只等 a3（7 小时后跑完）：free 是 7 小时 10 分，以前挑到 o 剩下的不晚于它（a5、a4）就停；a3 有 sum_x 等着也不挑。
-        # 现在 a3 照挑（sum_x 在 t 上、本项目，跟着重推）：整批到 6 小时 10 分。别的项目在 t 上等着 a3 的照旧不挪（它何时开始不进 own）
+        # 现在 a3 照挑（sum_x 在 t 上、本项目，跟着重推）：挪来的新清单先跑 a3（2 小时后），sum_x 跟着 2 小时 10 分跑完，整批到 6 小时后。别的项目在 t 上等着 a3 的照旧不挪（它何时开始不进 own）
         self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
         q, r = self.local_lane(["sum_x|true   # gpus=0 est_min=10 after=a3"], name="s")
         o = self.cross([q], [r])
         self.assertEqual([j["name"] for j in o["jobs"]], ["a5", "a4", "a3"])
-        self.assertEqual(self.rel(self.suggest()["pa"]["to"]), 6.17)
+        self.assertEqual(self.rel(self.suggest()["pa"]["to"]), 6.0)
         (self.d / "pb" / "jobs").mkdir(parents=True)
         (self.d / "pb" / "jobs" / "w.txt").write_text("w|true   # gpus=0 est_min=10 after=pa/a3\n")
         qw = self.m.load_queue({"_slug": "w", "root": str(self.d / "pb"), "jobs": "jobs/w.txt", "project": "pb"})
@@ -1049,7 +840,7 @@ class OffersTest(UnitBase):
         self.assertEqual([j.get("needs_miss") for j in o["jobs"]], [[str(redo_done)]] * 3)
         s = self.suggest()["pa"]
         self.assertEqual(s.get("needs_miss"), [str(redo_done)])
-        self.assertIn("目标主机当前缺本地文件 %s，首次运行会现场重建/拷贝；多车道并行前请先单行预建并用 after= 串起" % redo_done, s["text"])
+        self.assertIn("目标主机当前缺本地文件 %s，首次运行会现场重建/拷贝；多行并行前请先单行预建并用 after= 串起" % redo_done, s["text"])
         self.assertEqual(s["text"].count(str(redo_done)), 1)
         self.assertTrue(s["text"].endswith("；按 %s 的推演" % fmt_time(self.now, date=False)))
         self.assertNotIn("；按 ", RB.log_text(s["text"]))
@@ -1249,42 +1040,6 @@ class OffersTest(UnitBase):
         self.assertNotIn("par_dep_full", s3)
         self.assertNotIn("原清单的并行窗口被等依赖的行占满", s3["text"])
 
-    def test_target_lane_same_root_and_env(self):
-        # #25 D：只接到与挪来的行目录相同、.env 一样的清单后面（任务在清单的目录下跑、读那条清单的 .env）；不同目录的当新的一条
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
-        qb, = self.hosts.queues({"b": ["b0|true   # est_min=60 vram=20"]}, "pa")         # 另一个目录
-        os.makedirs(qb["state"])
-        (self.d / "a" / "jobs" / "r.txt").write_text("r0|true   # est_min=60 vram=20\n")    # 同目录的另一条清单
-        qr = self.m.load_queue({"_slug": "r", "root": str(self.d / "a"), "jobs": "jobs/r.txt", "project": "pa"})
-        os.makedirs(qr["state"], exist_ok=True)
-
-        def lane(qs):
-            self.w.queue_durs(qs)
-            rs = [self.w.prep(self.m.new_req("queue", q["key"], "pa", q=q, root=q["root"], queue=q["jobs"], **self.m.next_jobs(q)[0]), self.now, {}) for q in qs]
-            return self.offer(qs, rs)["pa"]["lane"]
-        self.assertIsNone(lane([qb]))
-        self.assertEqual(lane([qb, qr]), [str(self.d / "a"), "jobs/r.txt"])
-        (self.d / "a" / "jobs" / "r.env").write_text("X=1\n")                                # .env 不一样
-        self.assertIsNone(lane([qb, qr]))
-
-    def test_env_ignores_queue_state(self):
-        # #25 审查阻塞：同目录的几条清单按规矩靠各自 .env 的 QUEUE_STATE（QUEUE_LOGS）分开状态目录，比“同一种环境”时不看这两行：
-        # .env 只差 QUEUE_STATE 的能接上；任务的环境（PY）不同的接不上。以前整份比，正确配置的清单永远接不上
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
-        (self.d / "a" / "jobs" / "q.env").write_text("PY=python3\nQUEUE_STATE=results/_q\nQUEUE_LOGS=results/_ql\n")
-        (self.d / "a" / "jobs" / "r.txt").write_text("r0|true   # est_min=60 vram=20\n")
-        (self.d / "a" / "jobs" / "r.env").write_text("PY=python3\nQUEUE_STATE=results/_r\nQUEUE_LOGS=results/_rl\n")
-        qr = self.m.load_queue({"_slug": "r", "root": str(self.d / "a"), "jobs": "jobs/r.txt", "project": "pa"})
-        os.makedirs(qr["state"], exist_ok=True)
-
-        def lane():
-            self.w.queue_durs([qr])
-            r = self.w.prep(self.m.new_req("queue", qr["key"], "pa", q=qr, root=qr["root"], queue=qr["jobs"], **self.m.next_jobs(qr)[0]), self.now, {})
-            return self.offer([qr], [r])["pa"]["lane"]
-        self.assertEqual(lane(), [str(self.d / "a"), "jobs/r.txt"])
-        (self.d / "a" / "jobs" / "r.env").write_text("PY=python3.11\nQUEUE_STATE=results/_r\n")
-        self.assertIsNone(lane())
-
     def test_new_lane_own_state_dir(self):
         # #25 审查阻塞：新建清单那句不能让人整份照抄 .env（照抄后状态目录与原清单相同，两台 worker 互相覆盖 current、lock 与完成标记）：
         # 写明 QUEUE_STATE（与 QUEUE_LOGS）写这条自己的；照这句做出来的新清单状态目录与原清单不同
@@ -1296,32 +1051,6 @@ class OffersTest(UnitBase):
         (self.d / "a" / "jobs" / "new.env").write_text("QUEUE_STATE=results/_new\nQUEUE_LOGS=results/_new_logs\n")
         qn = self.m.load_queue({"_slug": "n", "root": str(self.d / "a"), "jobs": "jobs/new.txt", "project": "pa"})
         self.assertNotEqual(qn["state"], q["state"])
-
-    def test_env_missing_vs_only_queue_lines(self):
-        # #25 复核阻塞：原清单没有 .env、照新建那句建的清单 .env 只写 QUEUE_STATE、QUEUE_LOGS：去掉这两行（与空行）后什么都不剩，
-        # 与没有 .env 同一种环境，下一轮接在它后面（以前 None 对 ""，永远接不上、反复建议新建）；反方向（原清单 .env 只写 QUEUE_STATE、
-        # 接收方没有 .env）同样接得上；两条都没有 .env 时也接得上。句子写明原清单没有 .env 时也新建一个、只写这两行
-        q = self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
-        self.offer()
-        text = self.suggest()["pa"]["text"]
-        jobs = self.d / "a" / "jobs"
-        (jobs / "new.txt").write_text("n0|true   # est_min=60 vram=20\n")
-
-        def lane():
-            self.w.olists.clear()
-            qn = self.m.load_queue({"_slug": "n", "root": str(self.d / "a"), "jobs": "jobs/new.txt", "project": "pa"})
-            os.makedirs(qn["state"], exist_ok=True)
-            self.w.queue_durs([qn])
-            r = self.w.prep(self.m.new_req("queue", qn["key"], "pa", q=qn, root=qn["root"], queue=qn["jobs"], **self.m.next_jobs(qn)[0]), self.now, {})
-            return self.offer([qn], [r])["pa"]["lane"]
-        (jobs / "new.env").write_text("QUEUE_STATE=results/_new\n\nQUEUE_LOGS=results/_new_logs\n")
-        self.assertEqual(lane(), [str(self.d / "a"), "jobs/new.txt"])           # 原清单没有 .env，新清单只写 QUEUE_*
-        (jobs / "new.env").unlink()
-        self.assertEqual(lane(), [str(self.d / "a"), "jobs/new.txt"])           # 两条都没有
-        (jobs / "q.env").write_text("QUEUE_STATE=results/_q\n")
-        self.assertEqual(lane(), [str(self.d / "a"), "jobs/new.txt"])           # 原清单只写 QUEUE_STATE，接收方没有
-        self.assertIn("独立 QUEUE_STATE/QUEUE_LOGS，见 alerts.md", text)
-        self.assertTrue(q["state"])
 
     def test_plan_redone_after_marks_change(self):
         # #25 审查非阻塞 2：删掉 .failed 重跑（清单没改、队首没变）：推演的输入里有还会跑的行，当轮重推；以前 FORECAST_EVERY 内 plan 少这一行，
@@ -1495,93 +1224,24 @@ class OffersTest(UnitBase):
     def test_long_lane_of_short_rows_moves_more_than_five(self):
         # #110：o 上 pa 三条清单：a、b 各 20 行 12 小时后跑完；c 40 行（各 36 分钟）排在它们后面（同卡只放得下两条），32 小时后才跑完。
         # t 上 pa 有一条与 c 同目录、同一种环境的清单 r，12 小时后跑完。以前至多挑 5 行：整批只早 3 小时，不到剩余的 10%（3.2 小时），一直不建议；
-        # 现在挑到挪来的比原处剩下的晚跑完为止（第 17 行：r 22.2 小时后跑完，c 剩下的 21.8 小时），整批早近 10 小时
+        # 现在挑到挪来的比原处剩下的晚跑完为止，至多 MOVE_MAX 行。挪来的当 t 上新的一条清单（#671 PR3：不接在 r 后面），与 r 同卡并排跑：
+        # 20 行 12 小时后跑完，c 剩下的 20 小时后，整批早 12 小时
         st = 0.6
         rows = lambda p, n: ["%s%d|true   # est_min=36 vram=20" % (p, i) for i in range(n)]      # noqa: E731
         self.lanes_on("o", [("a", rows("a", 20), st, st, st, None), ("b", rows("b", 20), st, st, st, None), ("c", rows("c", 40), None, 8, st, None)])
         r = self.lane_at("c", "r", rows("r", 20))
         o = self.offer([r], self.heads([r]))["pa"]
-        self.assertEqual((o["lane"], len(o["jobs"]), o["jobs"][0]["name"], o["jobs"][-1]["name"]), ([r["root"], "jobs/r.txt"], 17, "c39", "c23"))
-        self.assertEqual([self.rel(o["jobs"][k][x]) for k in (4, 16) for x in ("rest", "end")], [29, 15, 21.8, 22.2])
+        self.assertEqual((len(o["jobs"]), o["jobs"][0]["name"], o["jobs"][-1]["name"]), (self.m.MOVE_MAX, "c39", "c20"))
+        self.assertEqual([self.rel(o["jobs"][k][x]) for k in (4, 19) for x in ("rest", "end")], [29, 3, 20, 12])
         s = self.suggest()["pa"]
-        self.assertEqual((len(s["jobs"]), self.rel(s["from"]), self.rel(s["to"])), (17, 32, 22.2))
-        self.assertIn("接在 %s/jobs/r.txt 后面" % r["root"], s["text"])
-        self.assertIn("（早 9.8 小时）", s["text"])
-        # 照做：这 17 行接到 r 后面，t 的推演里 r 何时跑完与建议里的一样（同一份 simulate）
+        self.assertEqual((len(s["jobs"]), self.rel(s["from"]), self.rel(s["to"])), (20, 32, 20))
+        self.assertIn("新建同目录清单", s["text"])
+        self.assertIn("（早 12.0 小时）", s["text"])
+        # 照做：这 20 行放进 t 上同目录的新清单 n，t 的推演里它何时跑完与 offer 里的一样（同一份 simulate）
         moved = [ln for ln in rows("c", 40) if ln.split("|")[0] in {j["name"] for j in s["jobs"]}]
-        Path(r["jobs_path"]).write_text("\n".join(rows("r", 20) + moved) + "\n")
-        self.offer([r], self.heads([r]))
-        self.assertEqual(self.lane_end(r["root"], r["jobs"]), s["to"])
-
-    def test_same_host_serial_lane_moves_to_shorter_lane(self):
-        # #110：t 一张 46 GiB 的卡上 pa 三条同目录的清单，每行 vram=20（同时只放得下两条）：x、y 各 20 行，z 40 行（各 36 分钟）。
-        # 推演里 z 与 x、y 轮着跑，x、y 跑完后 z 一条占着卡又跑十多个小时、卡空着一半。卡近 10 分钟吃满了（不出新开车道），以前什么都不建议；
-        # 现在把 z 的队尾接到最早跑完的那条后面：车道数不变、两条一起跑到最后，整批明显提前
-        rows = lambda p, n: ["%s%d|true   # est_min=36 vram=20" % (p, i) for i in range(n)]      # noqa: E731
-        qs = [self.lane_at("w", n, rows(n, k)) for n, k in (("x", 20), ("y", 20), ("z", 40))]
-        self.w.uwin = {"GPU-a": [(self.now - 60 * i, 95) for i in range(5)]}
-        self.offer(qs, self.heads(qs))
-        ends = {q["key"]: self.rel(self.lane_end(q["root"], q["jobs"])) for q in qs}
-        self.assertGreater(ends["z"] - max(ends["x"], ends["y"]), 10)
-        o, = [o for o in self.w.offer if o["project"] == "pa"]
-        first = min(("x", "y"), key=ends.get)
-        self.assertEqual((o["local"], o["lane"], o["gpus"], o["jobs"][0]["name"]), (True, [qs[0]["root"], "jobs/%s.txt" % first], None, "z39"))
-        s = RB.suggest([{"id": "t", "label": "t", "worker_up": True, "status": {"offers": self.w.offer, "todo": self.w.todo}}], None, self.now)["pa"]
-        self.assertTrue(s["local"])
-        self.assertEqual(s["key"], "rebalance:pa:t:t/jobs/z.txt/z39")
-        self.assertGreater(self.rel(s["from"]) - self.rel(s["to"]), 4)
-        self.assertIn("挪到同一台上另一条早跑完的清单（接在 %s/jobs/%s.txt 后面）" % (qs[0]["root"], first), s["text"])
-        self.assertNotIn("多开一条车道", s["text"])
-        # 照做：从 z 剪掉、接到那条后面，t 的推演里整批何时跑完与建议里的一样
-        names = {j["name"] for j in s["jobs"]}
-        Path(qs[2]["jobs_path"]).write_text("\n".join(ln for ln in rows("z", 40) if ln.split("|")[0] not in names) + "\n")
-        i = ("x", "y").index(first)
-        Path(qs[i]["jobs_path"]).write_text("\n".join(rows(first, 20) + [ln for ln in rows("z", 40) if ln.split("|")[0] in names]) + "\n")
-        self.offer(qs, self.heads(qs))
-        self.assertEqual(max(self.lane_end(q["root"], q["jobs"]) for q in qs), s["to"])
-        # 另一个目录（或 .env 不同）的清单不是同一种环境：不往那里挪
-        for q in qs[:2]:
-            Path(q["env"]).write_text("QUEUE_STATE=state_%s\nCUDA_HOME=/opt/%s\n" % (q["key"], q["key"]))
-        Path(qs[2]["jobs_path"]).write_text("\n".join(rows("z", 40)) + "\n")
-        Path(qs[i]["jobs_path"]).write_text("\n".join(rows(first, 20)) + "\n")
-        self.offer(qs, self.heads(qs))
-        self.assertEqual([o for o in self.w.offer if o["project"] == "pa"], [])
-
-    def test_done_after_dep_not_treated_as_blocking_or_inserted_before(self):
-        # #273：目标清单里有行写了 after=pre_done，但 pre_done 早已完成（dep_waiting 为假）：
-        # 不再误判阻塞、不插队（before 为 None，接在末尾）；挪来的行写了已完成 after= 也不标 dep、不排到最后
-        self.hosts.usage("t", [usage_row("pre_done", "pa", self.now - 7200, self.now - 3600, ram_peak=1.0, vram_peak=1000.0, gpus=["GPU-a"])])
-        self.w.reload_hist()
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(5)]
-                    + ["a5|true   # est_min=120 vram=20 after=pre_done"], run=1)
-        q, r = self.local_lane(["b0|true   # est_min=60 vram=20", "b1|true   # est_min=60 vram=20 after=pre_done"], name="r")
-        o = self.cross([q], [r])
-        self.assertEqual((o["lane"], o["before"]), ([q["root"], "jobs/r.txt"], None))
-        self.assertTrue(o["jobs"])
-        self.assertFalse(o["jobs"][0]["dep"])
-        s = self.suggest()["pa"]
-        if not s.get("local"):
-            self.assertIn("接在 %s/jobs/r.txt 后面" % q["root"], s["text"])
-            self.assertNotIn("插在", s["text"])
-            self.assertNotIn("放最后", s["text"])
-
-    def test_fast_lane_not_inserted_into_slower_target_lane(self):
-        # #273：源主机快车道（5 小时后完）绝不被挪去目标主机更晚完工的慢车道（12 小时后完）插队；
-        # 无论目标清单里的 after= 是已完成还是仍在等别处不相关的任务，只要目标清单不等源候选行，都不挪
-        self.hosts.usage("t", [usage_row("pre_done", "pa", self.now - 7200, self.now - 3600, ram_peak=1.0, vram_peak=1000.0, gpus=["GPU-a"])])
-        self.w.reload_hist()
-        self.origin(["a0|true   # est_min=120 vram=20", "a1|true   # est_min=120 vram=20", "a2|true   # est_min=120 vram=20"], run=1)
-        # 1) 目标慢车道含已完成 after=pre_done（共 12 小时）
-        q_done, r_done = self.local_lane(["b0|true   # est_min=360 vram=20", "b1|true   # est_min=360 vram=20 after=pre_done"], name="r_done")
-        o1 = self.cross([q_done], [r_done])
-        self.assertEqual((o1["jobs"], o1["before"]), ([], None))
-        self.assertNotIn("pa", self.suggest())
-        # 2) 目标慢车道含真实未满足的外部依赖 after=ext_wait（与 a1/a2 无关，目标清单 12 小时后完）
-        self.origin(["ext_wait|true   # est_min=360 vram=20"], run=6, host="o2", name="ext")
-        q_wait, r_wait = self.local_lane(["b1|true   # est_min=360 vram=20 after=ext_wait"], name="r_wait")
-        o2 = self.cross([q_wait], [r_wait])
-        self.assertEqual((o2["jobs"], o2["before"]), ([], None))
-        self.assertNotIn("pa", self.suggest())
+        n = self.lane_at("c", "n", moved)
+        self.offer([r, n], self.heads([r, n]))
+        self.assertEqual(self.lane_end(n["root"], n["jobs"]), o["jobs"][-1]["end"])
 
     def test_rebalance_rejects_makespan_regression_including_idle_gain(self):
         # #273：rebalance.suggest 硬底线（含空机按行比 _idle_gain）：若挪动后含被插队车道 own 在内的新完工 new 晚于原全局 makespan f，直接拒绝
@@ -1603,70 +1263,6 @@ class OffersTest(UnitBase):
         s = RB.suggest(hosts_ok, None, t)["pa"]
         self.assertTrue(s["idle"])
         self.assertEqual((s["target"], s["jobs"][0]["name"]), ("t", "a1"))
-
-    def test_real_waiting_after_dep_still_inserts_before(self):
-        # #273：目标清单确实存在未满足的 after= 依赖（b1 等别处还在跑的 ext_wait），且源清单比目标清单更晚时，仍保留合理插队
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(6)], run=1)
-        self.origin(["ext_wait|true   # est_min=240 vram=20"], run=4, host="o2", name="ext")
-        q, r = self.local_lane(["b0|true   # est_min=60 vram=20", "b1|true   # est_min=60 vram=20 after=ext_wait"], name="r_real")
-        o = self.cross([q], [r])
-        self.assertEqual((o["lane"], o["before"]), ([q["root"], "jobs/r_real.txt"], "b1"))
-        self.assertTrue(o["jobs"])
-        s = self.suggest()["pa"]
-        self.assertIn("插在 %s/jobs/r_real.txt 里 b1 前面" % q["root"], s["text"])
-        self.assertLess(s["to"], s["from"])
-
-    def test_insert_before_skipped_when_moved_job_has_waiting_after_dep(self):
-        # #291：目标清单存在未满足 after= 阻塞行 b1，而被迁任务 a5 自身也带有未满足的 after=ext_a 依赖（即使与 b1 无环）：
-        # 禁止插在 b1 前面（避免逆序依赖或用未就绪迁移行反阻塞前段），改为追加到目标清单末尾，不产生「插在 X 前面」文案
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(5)]
-                    + ["a5|true   # est_min=120 vram=20 after=ext_a"], run=1)
-        self.origin(["ext_a|true   # est_min=60 vram=20", "ext_b|true   # est_min=120 vram=20"], run=2, host="o2", name="ext")
-        q, r = self.local_lane(["b0|true   # est_min=60 vram=20", "b1|true   # est_min=60 vram=20 after=ext_b"], name="r_wait")
-        o = self.cross([q], [r])
-        self.assertEqual((o["lane"], o["before"]), ([q["root"], "jobs/r_wait.txt"], None))
-        self.assertTrue(o["jobs"])
-        self.assertTrue(o["jobs"][0]["dep"])
-        s = self.suggest()["pa"]
-        self.assertIsNone(s["before"])
-        self.assertIn("接在 %s/jobs/r_wait.txt 后面" % q["root"], s["text"])
-        self.assertNotIn("插在", s["text"])
-
-    def test_insert_before_still_applies_when_moved_job_after_is_done(self):
-        # #291：被迁任务 a5 的 after=pre_done 已完成（dep_waiting 为假），目标清单存在真实未满足 after= 阻塞行 b1 时，照常插在 b1 前面
-        self.hosts.usage("t", [usage_row("pre_done", "pa", self.now - 7200, self.now - 3600, ram_peak=1.0, vram_peak=1000.0, gpus=["GPU-a"])])
-        self.w.reload_hist()
-        self.origin(["a%d|true   # est_min=120 vram=20" % i for i in range(5)]
-                    + ["a5|true   # est_min=120 vram=20 after=pre_done"], run=1)
-        self.origin(["ext_b|true   # est_min=240 vram=20"], run=4, host="o2", name="ext")
-        q, r = self.local_lane(["b0|true   # est_min=60 vram=20", "b1|true   # est_min=60 vram=20 after=ext_b"], name="r_done_src")
-        o = self.cross([q], [r])
-        self.assertEqual((o["lane"], o["before"]), ([q["root"], "jobs/r_done_src.txt"], "b1"))
-        self.assertTrue(o["jobs"])
-        self.assertFalse(o["jobs"][0]["dep"])
-        s = self.suggest()["pa"]
-        self.assertIn("插在 %s/jobs/r_done_src.txt 里 b1 前面" % q["root"], s["text"])
-
-    def test_rebalance_suggest_and_text_drop_before_when_job_has_dep(self):
-        # #291：看板侧兜底（兼容未升级的旧 worker）：若选中迁移行含 dep=True，即使 offer 带了 before，也归一为 None 且不输出「插在 X 前面」
-        t, H = self.now, self.H
-        base_offer = {
-            "project": "pa", "lane": ["/r", "jobs/r.txt"], "before": "b1", "idle": False,
-            "free": t + 4 * H,
-            "ends": {"o|/r|jobs/q.txt": t + 10 * H},
-            "why": None, "stop": None,
-            "jobs": [{"host": "o", "root": "/r", "queue": "jobs/q.txt", "name": "a5",
-                      "there": t + 10 * H, "rest": t + 6 * H, "end": t + 6 * H, "own": t + 4 * H, "dep": True}],
-        }
-        s_dep = RB.suggest([{"id": "t", "label": "t", "worker_up": True, "status": {"offers": [base_offer]}}], None, t)["pa"]
-        self.assertIsNone(s_dep["before"])
-        self.assertIn("接在 /r/jobs/r.txt 后面", s_dep["text"])
-        self.assertNotIn("插在", s_dep["text"])
-        # 对照：dep=False 时照常保留 before 与「插在 X 前面」
-        ok_offer = dict(base_offer, jobs=[dict(base_offer["jobs"][0], dep=False)])
-        s_ok = RB.suggest([{"id": "t", "label": "t", "worker_up": True, "status": {"offers": [ok_offer]}}], None, t)["pa"]
-        self.assertEqual(s_ok["before"], "b1")
-        self.assertIn("插在 /r/jobs/r.txt 里 b1 前面", s_ok["text"])
 
     def test_offers_carry_ngpu_and_excl(self):
         # #545：worker offers 透传候选任务的 ngpu、excl 与 card_share（复用 card_share() 唯一口径）
@@ -1817,118 +1413,40 @@ class OffersTest(UnitBase):
         self.assertEqual(off_cpu["jobs"][0]["end"], round(now + 1 * H))
 
 
-class RoomSuggestTest(unittest.TestCase):
-    """吃不满的主机（#145）：offer 带 room（worker 的 lane_room）、能放的卡近 30 分钟吃满程度低于 80% 时，整批早 15 分钟就建议，
-    句首写合计还能开几条、还有多少行排队、先 fit --list；只因吃不满才收下的 key 不带第一行。offers 是手写的（数从 worker 来的部分见 OffersTest）。"""
+class PoolCommandSuggestTest(unittest.TestCase):
+    """挪法建议句里的命令目标（#516）：独占共有算力池的主机一律指向 pool / pool:<id>（queue new / move），不暴露单机直投命令；
+    非独占开放池与普通主机照单机写 worker add。offers 是手写的（数从 worker 来的部分见 OffersTest）。
+    #671 PR3 起挪法只建议新建清单（不接在已有清单后面、不同机多开），这几种句子随之删掉。"""
 
     H = 3600
 
     def setUp(self):
         self.now = 1_800_000_000
 
-    def host(self, hid, gain_min, busy=40.0, lanes=3, todo=8, room=True):
-        """hid 上 pa 的一条同机多开 offer：原推演 10 小时后跑完，剪 b5 过去后整批早 gain_min 分钟；todo 是这台状态里还会跑的行数。"""
+    def make_host(self, hid, pool_id=None, pool_exclusive=False):
         t, f = self.now, self.now + 10 * self.H
-        new = f - gain_min * 60
-        o = {"project": "pa", "local": True, "lane": None, "free": f, "ends": {}, "why": None, "stop": None, "gpus": None, "idle": False,
-             "jobs": [{"host": hid, "root": "/r", "queue": "jobs/L.txt", "name": "b5", "there": f, "rest": new, "end": t + 5 * self.H, "own": new, "dep": False}]}
-        if room:
-            o["room"] = {"busy": busy, "lanes": lanes}
-        st = {"offers": [o], "running": [], "todo": [{"project": "pa", "root": "/r", "queue": "jobs/L.txt", "jobs": ["b%d" % i for i in range(todo)]}]}
-        return {"id": hid, "label": hid.upper(), "worker_up": True, "status": st}
-
-    def test_underused_relaxes_gain(self):
-        # 早 20 分钟（剩 10 小时的门槛是 1 小时）：旧代码不建议；吃不满的这台照报，key 按吃不满的主机、不带第一行
-        self.assertEqual(RB.suggest([self.host("t", 20, room=False)], None, self.now), {})
-        s = RB.suggest([self.host("t", 20)], None, self.now)["pa"]
-        self.assertEqual(s["key"], "rebalance:pa:room:t")
-        self.assertEqual(s["room"], {"hosts": {"t": 3}, "busy": {"t": 40.0}, "lanes": 3, "rows": 8})
-        self.assertIn("T 吃不满（30 分钟 T 40%），合计还可开 3 条车道，本项目还有约 8 行在排队", s["text"])
-        self.assertIn("labmon worker fit t /r jobs/L.txt --list --project pa", s["text"])
-        self.assertIn("在 T 上多开一条车道", s["text"])
-        # 早不到 15 分钟的不报：收益小的不叫醒
-        self.assertEqual(RB.suggest([self.host("t", 10)], None, self.now), {})
-        # 吃满程度 85%：不算吃不满；报过的沿用到 90%（滞回）
-        self.assertEqual(RB.suggest([self.host("t", 20, busy=85)], None, self.now), {})
-        self.assertEqual(RB.suggest([self.host("t", 20, busy=85)], {"pa": s}, self.now)["pa"]["key"], "rebalance:pa:room:t")
-        self.assertEqual(RB.suggest([self.host("t", 20, busy=92)], {"pa": s}, self.now), {})
-        # 窗口不满 30 分钟（busy None）、此刻一条也开不了的不算
-        self.assertEqual(RB.suggest([self.host("t", 20, busy=None)], None, self.now), {})
-        self.assertEqual(RB.suggest([self.host("t", 20, lanes=0)], None, self.now), {})
-
-    def test_underused_hosts_summed(self):
-        # 两台都吃不满：句首写合计与各台几条，key 带两台；整批够门槛（早 2 小时）的仍按挪法 key，句首照样写合计
-        s = RB.suggest([self.host("t", 20, lanes=3), self.host("u", 25, busy=0.0, lanes=8)], None, self.now)["pa"]
-        self.assertEqual(s["key"], "rebalance:pa:room:t,u")
-        self.assertIn("T、U 吃不满（30 分钟 T 40%、U 0%），合计还可开 11 条车道（T 3、U 8），本项目还有约 16 行在排队", s["text"])
-        s = RB.suggest([self.host("t", 120)], None, self.now)["pa"]
-        self.assertEqual(s["key"], "rebalance:pa:t:t/jobs/L.txt/b5")
-        self.assertIn("合计还可开 3 条车道", s["text"])
+        new = f - 2 * self.H
+        o = {"project": "pa", "free": f, "ends": {}, "why": None, "stop": None, "idle": False,
+             "jobs": [{"host": "srv-a", "root": "/r", "queue": "jobs/L.txt", "name": "b5",
+                       "there": f, "rest": new, "end": t + 5 * self.H, "own": new, "dep": False}]}
+        h = {"id": hid, "label": hid, "worker_up": True,
+             "status": {"offers": [o], "running": [], "todo": [{"project": "pa", "root": "/r", "queue": "jobs/L.txt", "jobs": ["b5"]}]}}
+        if pool_id is not None:
+            h["pool_id"] = pool_id
+            h["pool_exclusive"] = pool_exclusive
+        return h
 
     def test_exclusive_pool_rebalance_commands(self):
-        # #516：独占共有算力池主机无论新建、同机多开还是接已有清单，操作目标一律统一指向 pool / pool:<id>
-        # （labmon queue new / move / par），不暴露单机直投命令与 --gpus；_room_text 同步指向池入口；
-        # 非独占开放池（非池源）与普通主机保持原单机行为。
-        t, f = self.now, self.now + 10 * self.H
-
-        def make_host(hid, *, local=True, lane=None, before=None, gpus=None, room=False, pool_id=None, pool_exclusive=False):
-            new = f - 2 * self.H
-            o = {"project": "pa", "local": local, "lane": lane, "before": before, "free": f, "ends": {}, "why": None, "stop": None,
-                 "gpus": gpus, "idle": False,
-                 "jobs": [{"host": "srv-a", "root": "/r", "queue": "jobs/L.txt", "name": "b5",
-                           "there": f, "rest": new, "end": t + 5 * self.H, "own": new, "dep": False}]}
-            if room:
-                o["room"] = {"busy": 40.0, "lanes": 2}
-            h = {"id": hid, "label": hid, "worker_up": True,
-                 "status": {"offers": [o], "running": [],
-                            "todo": [{"project": "pa", "root": "/r", "queue": "jobs/L.txt", "jobs": ["b5"]}]}}
-            if pool_id is not None:
-                h["pool_id"] = pool_id
-                h["pool_exclusive"] = pool_exclusive
-            return h
-
-        # 1. 独占命名池（pool:demo）跨机新建清单
-        s = RB.suggest([make_host("srv-b", local=False, pool_id="demo", pool_exclusive=True)], None, self.now)["pa"]
+        s = RB.suggest([self.make_host("srv-b", pool_id="demo", pool_exclusive=True)], None, self.now)["pa"]
         self.assertIn("算力池 pool:demo", s["text"])
         self.assertIn("labmon queue new pool:demo 新清单.txt --env-from jobs/L.txt --root /r --project pa", s["text"])
         self.assertIn("labmon queue move --to pool:demo:新清单.txt", s["text"])
-        self.assertNotIn("labmon worker add srv-b", s["text"])
-        self.assertNotIn("labmon queue new srv-b", s["text"])
-        self.assertNotIn("--to srv-b:", s["text"])
-
-        # 2. 独占默认池（pool）同机多开 + gpus=[1] + 吃不满：去掉 --gpus，fit / par / new / move 均指 pool
-        s = RB.suggest([make_host("srv-b", local=True, gpus=[1], room=True, pool_id="pool", pool_exclusive=True)],
-                       None, self.now)["pa"]
-        self.assertIn("labmon worker fit pool /r jobs/L.txt --list --project pa", s["text"])
-        self.assertIn("labmon queue par pool jobs/L.txt <N>", s["text"])
-        self.assertIn("labmon queue new pool 新清单.txt --env-from jobs/L.txt --root /r --project pa", s["text"])
-        self.assertIn("labmon queue move --to pool:新清单.txt", s["text"])
-        self.assertNotIn("--gpus", s["text"])
-        self.assertNotIn("labmon worker add srv-b", s["text"])
-        self.assertNotIn("labmon worker fit srv-b", s["text"])
-        self.assertNotIn("labmon queue new srv-b", s["text"])
-
-        # 3. 独占池已有可追加清单（末尾与 --before）：明确指向 pool:demo 与 queue move --to pool:demo:<清单>，不诱导直投物理机
-        s = RB.suggest([make_host("srv-b", local=False, lane=["/r", "jobs/r.txt"], pool_id="demo", pool_exclusive=True)],
-                       None, self.now)["pa"]
-        self.assertIn("算力池 pool:demo", s["text"])
-        self.assertIn("接在 /r/jobs/r.txt 后面", s["text"])
-        self.assertIn("labmon queue move --to pool:demo:jobs/r.txt", s["text"])
-        self.assertNotIn("labmon worker add", s["text"])
-        self.assertNotIn("--to srv-b:", s["text"])
-
-        s_bf = RB.suggest([make_host("srv-b", local=False, lane=["/r", "jobs/r.txt"], before="dep_j", pool_id="demo", pool_exclusive=True)],
-                          None, self.now)["pa"]
-        self.assertIn("插在 /r/jobs/r.txt 里 dep_j 前面", s_bf["text"])
-        self.assertIn("labmon queue move --to pool:demo:jobs/r.txt --before dep_j", s_bf["text"])
-        self.assertNotIn("--to srv-b:", s_bf["text"])
-
-        # 4. 非独占共有池（exclusive=False，非池源）与普通主机：保持原单机行为与 --gpus
-        for h in (make_host("srv-b", local=True, gpus=[1], room=True, pool_id="demo", pool_exclusive=False),
-                  make_host("srv-b", local=True, gpus=[1], room=True)):
+        for bad in ("labmon worker add srv-b", "labmon queue new srv-b", "--to srv-b:", "--gpus", "queue par"):
+            self.assertNotIn(bad, s["text"])
+        for h in (self.make_host("srv-b", pool_id="demo", pool_exclusive=False), self.make_host("srv-b")):
             s = RB.suggest([h], None, self.now)["pa"]
-            self.assertIn("labmon worker fit srv-b /r jobs/L.txt --list --project pa", s["text"])
-            self.assertIn("labmon worker add srv-b /r 新清单 --project pa --gpus 1", s["text"])
+            self.assertIn("labmon worker add srv-b /r 新清单 --project pa", s["text"])
+            self.assertNotIn("--gpus", s["text"])
 
 
 if __name__ == "__main__":

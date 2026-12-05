@@ -509,6 +509,13 @@ def backlog_next(now, q, view):
     return None if best is None else round(best)
 
 
+def lane_end(out, k, n):
+    """推演结果 out（simulate 或 backlog_sched 排上的）里车道 k 还没开跑的 n 行最晚何时跑完（调 par 提示比调前调后，#671 PR3）：
+    有排不上、不知道何时跑完的为 None。只看还没开跑的行（调 par 只改它们何时开跑；在跑的何时跑完两边一样）。"""
+    ts = [e["t1"] for e in out if (e.get("lane") or e["key"]) == k]
+    return None if len(ts) < n or None in ts else max(ts)
+
+
 def pool_cands(sts, pid):
     """池 pid 的积压推演机候选（pure.backlog_host 的 cands {主机: (这台在本池各条清单里最早的 next 或 None, 有没有一条报 fc)}，#671 PR2）。
     积压推演机按池选一台：池里各条清单的积压在它的一次 backlog_sched 里一起记账，同一台的卡不被几台推演机重复预约。
@@ -613,7 +620,101 @@ class ForecastMixin:
             hosts = [h for h, p in speers[k].items() if h != self.host and p.get("take")] + ([self.host] if v["take"] else [])
             run = [(y["project"], y["name"], y["t1"]) for y in base["jobs"] if (y.get("lane") or y["key"]) == k] + list(x["ext"] or ())
             lists.append(dict(x, hosts=hosts, run=run))
+        self.blin = (lists, views, dict(ends))   # 这一遍积压推演的输入：调 par 提示照原样换掉 par 再推一次（par_hints）
         return backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep) if lists else ([], {})
+
+    def spare_cards(self, cards, now):
+        """此刻还能再放一行的卡（调 par 提示，#671 PR3）：并行清单加行门槛认的卡（local_cards 的 cards：容器限流、吃满了（util_full 滞回）、
+        利用率低而上面在跑的被 CPU 卡住、MPS、外部占卡暂停放行的都不在里面），且近 UTIL_WIN_S 内上面没有新开跑的 labmon 任务：
+        刚开跑的行利用率还在爬坡，近 10 分钟的平均还反映不出它。按行的开跑时刻算，池放的、提 par 后加的、借来认领的都一样（#580 的宽限只管了池落机）。"""
+        if not cards:
+            return []
+        t0 = {}
+        for j in self.running.values():
+            if not _C.is_hold(j["name"]):
+                for u in j.get("gpus") or ():
+                    t0[u] = max(t0.get(u, j["t0"]), j["t0"])
+        uu = {g["i"]: g["uuid"] for g in self.info.get("gpus") or []}
+        return [i for i in cards if uu.get(i) not in t0 or now - t0[uu[i]] >= _C.UTIL_WIN_S]
+
+    def par_rows(self, q):
+        """调 par 能让它早开跑的行（par_more 逐行问、par_hints 封顶 N）：清单 q（forecast 的队列项）里还没开跑的非占位、非成组、依赖此刻已满足的，
+        至多 PAR_MAX 行。等依赖的行调了 par 也要等依赖，占位任务不占资源，成组的要整组一起放。"""
+        return [x for x in q["jobs"] if not x["hold"] and not x.get("gang") and not self.dep_waiting(q["project"], x)][:_C.PAR_MAX]
+
+    def par_more(self, full, S0, now, spare, hot):
+        """调 par 提示（#671 PR3）：并行窗口已占满（本机在跑的加别处认领着的 = par）、还有行没开跑的几条清单 full {队列 key: forecast 的队列项}，
+        这台此刻各还能再放几行 {队列 key: 行数}。逐行问准入核心 place（同真放行：此刻的快照 S0，含独占留卡；截止按 cutoff），放上的按 acct_job
+        记进快照再问下一行；几条清单在同一份快照里轮流各放一行（按 since，同 backlog_sched 的轮流），一张空卡不算给两条。
+        要卡的行只放在 spare（spare_cards）里且是这条清单能用的卡，不用卡的只要容器没在限流（hot）：都同并行清单加行门槛（par_gate）；
+        估计只有提示值（没有实测）的行同 fit 开车道双向隔离（sched.solo_cards）：它只放空卡、之后哪一行都不与它同卡，不用卡的只在这台没有 labmon 任务时放、
+        之后什么都不再放，免得按清单写的提示值把几行叠到一张卡上、真跑起来爆显存。独占留卡（holds）与成组成员留着的资源（gholds）照真放行扣：
+        place 会在里面记这一行，判断用副本，不改快照里的。
+        快照只会越放越满，同一类行（spec_key，加上项目与能用的卡）放不下一次就不再问 place（同 backlog_sched 的放不下缓存）。"""
+        S = dict(S0, jobs=list(S0["jobs"]), holds=dict(S0.get("holds") or {}), gholds=dict(S0.get("gholds") or {}), cut=self.cutoff())   # S0 是 snapshot 加这一轮的 gp
+        solo = {}
+        rows = {k: self.par_rows(q) for k, q in full.items()}
+        out = {k: 0 for k in full}
+        bad = set()
+        go = True
+        while go:
+            go = False
+            for k in sorted(full, key=lambda k: (full[k]["since"], k)):
+                q = full[k]
+                while rows[k]:
+                    x = rows[k].pop(0)
+                    hint = x["src" if x["ngpu"] > 0 else "ram_src"] == "提示值"
+                    al = _S.solo_cards(S, x, hint, q["allowed"] if x["ngpu"] <= 0 else [i for i in spare if q["allowed"] is None or i in q["allowed"]], solo)
+                    if (x["ngpu"] <= 0 and hot) or al == []:
+                        continue
+                    sk = (spec_key(x), q["project"], None if al is None else tuple(al))
+                    if sk in bad:
+                        continue
+                    y = dict(x, key=_Q.run_key(q, x["name"]), lane=k, project=q["project"], allowed=al)
+                    cs, _, _ = _S.place(y, S, now)
+                    if cs is None:
+                        bad.add(sk)
+                        continue
+                    S["jobs"].append(_S.acct_job(y, cs, now, None, S["cpu_cap"], _S.snap_ngpus(S)))
+                    if hint:
+                        _S.solo_note(solo, x, cs, x["name"])
+                    out[k] += 1
+                    go = True
+                    break
+        return out
+
+    def par_hints(self, now, full, more, shq, speers, out, rerun):
+        """调 par 提示（#671 PR3，写进 plan 车道的 more，看板出 par:<项目>:<车道> 只给实验会话）：并行窗口占满、还有行没开跑、
+        领它的台此刻还能再放行（par_more）的清单 {队列 key: {par 现在的, n 建议调到, left 还没开跑几行, hosts {主机: 此刻还能再放几行},
+        from 还没开跑的这几行按现在的推演何时都跑完, to 调到 n 后（推不出为 None）}}。
+        本机的清单（不是共享的）本机就是全部；共享清单只由这个池的积压推演机出：本机的加上各消费者上一轮报的（shared_lists 的 more，领它的才算）。
+        n = par + 各台合计还能放的（不超过 par_rows 的行数与 PAR_MAX）。早多少同一个推演：rerun({队列 key: n}) 把这几条的 par 换成 n、别的输入原样
+        再推一次（本机清单再推一遍 simulate，共享清单再推一遍 backlog_sched），几条一起换，一张空卡不算两次；按推演早不到 PAR_GAIN_MIN_S 的不提示。
+        只是估计：共享清单的积压推演不建模卡的利用率与留卡等（docs/worker.md「积压推演不建模的约束」），真放行照样过加行门槛。"""
+        hints = {}
+        for k, q in full.items():
+            if k in shq:
+                if not shq[k]["fc"]:
+                    continue
+                hs = {h: p["more"] for h, p in speers[k].items() if h != self.host and p.get("take") and p.get("more")}
+            else:
+                hs = {}
+            if more.get(k):
+                hs[self.host] = more[k]
+            if hs:
+                n = min(_C.PAR_MAX, q["par"] + min(sum(hs.values()), len(self.par_rows(q))))
+                if n > q["par"]:
+                    hints[k] = {"par": q["par"], "n": n, "left": len(q["jobs"]), "hosts": hs}
+        if not hints:
+            return {}
+        o2 = rerun({k: h["n"] for k, h in hints.items()})
+        for k, h in list(hints.items()):
+            a, b = lane_end(out, k, len(full[k]["jobs"])), lane_end(o2, k, len(full[k]["jobs"]))
+            if a is not None and b is not None and a - b < _C.PAR_GAIN_MIN_S:
+                del hints[k]
+                continue
+            h.update({"from": a and round(a), "to": b and round(b)})
+        return hints
 
     def pool_fc(self, queues, pol):
         """各池的积压推演机 {池 id: 主机}（pure.backlog_host 按 pool_cands 挑，#671 PR2）：别的台取 peers 读到的状态，
@@ -659,15 +760,16 @@ class ForecastMixin:
         fchs = self.pool_fc(queues, pol)          # 各池的积压推演机（按池选一台，池里各条清单一起推）
         cards, shut = self.local_cards()         # 并行清单加行的门槛（par_gate）：推演里区分瞬态 CFS 限流与持久卡吃满（#147、#297）
         throttled = bool(self.throttle(now))
+        spare = self.spare_cards(cards, now)     # 此刻还能再放一行的卡（调 par 提示，#671 PR3）：新开跑的行过了爬坡宽限当轮重推
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
-        key += (bool(shut), throttled, tuple(cards or ()), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
+        key += (bool(shut), throttled, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 # 共享清单（#581）：积压推演机换了、别处认领着的行（及其所在主机 plan 里的预计结束，按分取整）变了当轮重推；
                 # 本机推积压时另看别的消费者领不领（take）与报的容量快照（room_key 取粗，#671 PR2）：只让积压推演机重推，别的成员不随它变
                 tuple((q["key"], fchs.get(q["shared"]),
                        tuple(sorted((c[0], c[3], c[3] in self.peer_st and round(((self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) or 0) / 60))
                                     for c in _Q.claims(q))),
-                       tuple(sorted((h, bool(x.get("take")), room_key(self.peer_st[h].get("shared_room")))
+                       tuple(sorted((h, bool(x.get("take")), x.get("more"), room_key(self.peer_st[h].get("shared_room")))
                                     for h, x in speers[q["key"]].items() if h != self.host)) if fchs.get(q["shared"]) == self.host else ())
                       for q in queues if q.get("shared")))
         if key == self.plan_key and now - self.plan["t"] < _C.FORECAST_EVERY:
@@ -695,7 +797,8 @@ class ForecastMixin:
             heads[_C.lane_key(r)] = r
         for j in self.running.values():
             lanes.setdefault(_C.lane_key(j), []).append(j["name"])
-        shq, shl = {}, {}                         # 共享清单（#581）：各条的 take、next、fc；还没认领的行（不进本机 simulate，backlog_sched 推）
+        shq, shl = {}, {}                         # 共享清单（#581）：各条的 take、next、fc、more；还没认领的行（不进本机 simulate，backlog_sched 推）
+        full = {}                                 # 并行窗口占满（本机在跑的加别处认领着的 = par）、还有行没开跑的清单：调 par 提示看它们（#671 PR3）
         for q in queues:
             k = q["key"]
             # 本机是这个池的积压推演机：本机被临时指令挡住的清单照样推（别的消费者照领），只是本机不领（take 为假）
@@ -754,6 +857,8 @@ class ForecastMixin:
                 shl[k] = dict(qe, ext=ext)
             else:
                 qs.append(qe)
+            if jobs and len(cur) + len(cl) >= par:
+                full[k] = qe
         for r in wait:
             if r["kind"] == "slot" and _C.lane_key(r) not in held:
                 qs.append({"key": r["key"], "kind": "slot", "project": r["project"], "allowed": None, "since": r["since"],
@@ -765,6 +870,13 @@ class ForecastMixin:
                             {"root": jq["root"], "queue": jq["jobs"], "project": j.get("project"), "kind": "queue", "shared": jq["shared"]})
         for r in wait:
             info.setdefault(r["key"], {"root": None, "queue": None, "project": r["project"], "kind": r["kind"]})
+        # 调 par 提示（#671 PR3）：窗口占满的清单这台此刻还能各再放几行（本机领的才问）；共享清单的报进 shared_lists 的 more 给积压推演机合。
+        # 快照带上这一轮 sample 认过归属的 GPU 进程（gp）：只有提示值的行只放空卡，卡上有 labmon 之外的进程不算空，同 fit（fit_snapshot 读状态的 gpu_procs）
+        more = self.par_more({k: q for k, q in full.items() if k not in shq or shq[k]["take"]}, dict(base, gp=list(self.gp)), now, spare,
+                             bool(shut and throttled)) if full else {}
+        for k, n in more.items():
+            if k in shq and n:
+                shq[k]["more"] = n
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
         peer_runs, hist_use = self.share_base(now, pol)       # 同真放行的份额口径（池成员只算池内，#683）
         use = _S.usage(peer_runs, now, pol["hl"], hist_use)
@@ -778,6 +890,7 @@ class ForecastMixin:
         t_go = _time.monotonic()
         over = False                              # 超了时间预算（FORECAST_BUDGET_S，兜底）：后几遍与 offers 先不做
         self.shv = None                          # 本机的容量快照（shared_room）：这一轮没有要领的共享清单时不报
+        self.blin = ([], {}, {})                 # 积压推演的输入（shared_backlog 记，调 par 提示再推一次用）
         for i in range(max_pass):
             ends_in = dict(base_ends)
             ends_in.update(local_ends)
@@ -811,12 +924,25 @@ class ForecastMixin:
         for k, why in guest_stuck_lanes.items():
             stuck.setdefault(k, why)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
+
+        def rerun(pars):
+            """调 par 提示：把这几条清单的 par 换掉、别的输入照最后一遍原样再推一次（本机清单 simulate，共享清单 backlog_sched），返回排上的。"""
+            o2 = []
+            q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
+            if any(k in pars for k in (q["key"] for q in qs)):
+                o2, _ = simulate(now, base, q2, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, gangs=gangs, card_cap=card_cap, owner_extra=g_gpus)
+            lists, views, ends = self.blin
+            if any(L["key"] in pars for L in lists):
+                o2 += backlog_sched(now, [dict(L, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead)[0]
+            return o2
+        hints = {} if over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)
+        over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
         if over and self.noted.get("_fc_budget") != self.plan_key:
-            self.wlog("推演一轮用了 %.0f 秒，超过预算 %d 秒：这一轮只做了 %d 遍主推演，能接别处的任务先不算" % (
+            self.wlog("推演一轮用了 %.0f 秒，超过预算 %d 秒：这一轮只做了 %d 遍主推演，调 par 提示与能接别处的任务先不算" % (
                 _time.monotonic() - t_go, _C.FORECAST_BUDGET_S, i + 1))
             self.noted["_fc_budget"] = self.plan_key
         self.shq = shq
-        self.plan = {"t": now, "lanes": self.plan_lanes(base["jobs"], out, stuck, info, waits, on_dep),
+        self.plan = {"t": now, "lanes": self.plan_lanes(base["jobs"], out, stuck, info, waits, on_dep, more=hints),
                      **({"over": round(_time.monotonic() - t_go)} if over else {})}   # 超了时间预算：这份没做完依赖收敛等后几步（秒数），看得出“没算完”
         self.starts = {(e["key"], e["name"]): round(e["t0"]) for e in out}
         self.gang_eta = first
@@ -834,10 +960,11 @@ class ForecastMixin:
                 self.wlog("算能接别处的任务出错：%r" % e)
                 self.noted["_offers"] = str(e)
 
-    def plan_lanes(self, run, out, stuck, info, waits, on_dep=None):
-        """推演结果（simulate 的排上的与排不上的，加开始时在跑的 run）→ 状态里 plan 的车道 [{root, queue, project, kind, jobs, stuck, stuck_dep}]。
+    def plan_lanes(self, run, out, stuck, info, waits, on_dep=None, more=None):
+        """推演结果（simulate 的排上的与排不上的，加开始时在跑的 run）→ 状态里 plan 的车道 [{root, queue, project, kind, jobs, stuck, stuck_dep, more}]。
         forecast 写状态、offers 读假设推演里本机各车道何时跑完都经它。info：请求 key → {root, queue, project, kind}；waits：写了依赖的任务；
-        on_dep：simulate 记的停在依赖上的队列 {key: 那一行}，写成车道的 stuck_dep（别的主机的 offers 据此不当“原处跑不了”，#183）。"""
+        on_dep：simulate 记的停在依赖上的队列 {key: 那一行}，写成车道的 stuck_dep（别的主机的 offers 据此不当“原处跑不了”，#183）；
+        more：调 par 提示（par_hints，#671 PR3）{队列 key: 提示}，写成车道的 more（看板出 par: 只给实验会话），没有的车道不带。"""
         idx = {g["uuid"]: g["i"] for g in self.info.get("gpus") or []}
         lanes = {}
         for e in [dict(x, run=True) for x in run] + out:
@@ -855,4 +982,6 @@ class ForecastMixin:
         for k, why in stuck.items():
             ln = lanes.setdefault(k, dict(info[k], jobs=[], stuck=None, stuck_dep=None))
             ln["stuck"], ln["stuck_dep"] = why, (on_dep or {}).get(k)
+        for k, h in (more or {}).items():
+            lanes.setdefault(k, dict(info[k], jobs=[], stuck=None, stuck_dep=None))["more"] = h
         return list(lanes.values())

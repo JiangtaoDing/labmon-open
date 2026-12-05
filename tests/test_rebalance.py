@@ -17,10 +17,7 @@ def _offer(
     step_h: float,
     n: int,
     free_h: float = 0.0,
-    lane: list[str] | None = None,
     idle: bool = False,
-    room: dict | None = None,
-    local: bool = False,
     queue: str = "q.txt",
     root: str = "/proj",
     ngpu: int | None = None,
@@ -57,16 +54,12 @@ def _offer(
         jobs.append(item)
     return {
         "project": proj,
-        "lane": lane,
-        "before": None,
         "free": NOW + free_h * H,
         "ends": {f"{src_host}|{root}|{queue}": NOW + src_end_h * H},
         "jobs": jobs,
         "why": None,
         "stop": None,
         "idle": idle,
-        "room": room,
-        "local": local,
     }
 
 
@@ -272,9 +265,9 @@ class GlobalRebalanceTest(unittest.TestCase):
                 out_bad = RB.suggest([h1, h2, h3], None, NOW, sw=sw_c, scope_hosts=[], pool_map=pm)
             self.assertEqual(out_bad.get("za", {}).get("target"), "h1")
 
-    def test_idle_and_room_cleared_after_high_priority_takes_host(self):
-        """目标机原本 idle / room 被高优项目占掉后，低优项目不再按 idle 或 room 放宽门槛误报。"""
-        # 场景 A：idle 放宽门槛（整批被原处另一条长清单撑到 20h 无法提前，单项目靠 idle 按行比成立）
+    def test_idle_cleared_after_high_priority_takes_host(self):
+        """目标机原本 idle 被高优项目占掉后，低优项目不再按 idle 放宽门槛误报（#671 PR3 起没有吃不满的 room 放宽）。"""
+        # idle 放宽门槛（整批被原处另一条长清单撑到 20h 无法提前，单项目靠 idle 按行比成立）
         o_pb = _offer("pb", "o2", src_end_h=10, step_h=3, n=2, idle=True)
         o_pa_idle = _offer("pa", "o1", src_end_h=8, step_h=2, n=1, idle=True)
         o_pa_idle["ends"]["o1|/proj|long.txt"] = NOW + 20 * H  # 撑住整批 f=20h，只能走 _idle_gain
@@ -282,19 +275,6 @@ class GlobalRebalanceTest(unittest.TestCase):
         out_idle = RB.suggest([t_idle], None, NOW, sw={"focus": {"pb": None}})
         self.assertEqual(out_idle["pb"]["target"], "t_idle")
         self.assertNotIn("pa", out_idle)
-
-        # 场景 B：room 放宽门槛（1 卡机 room.lanes=1, busy=20%；pa 整批只早 25 分钟 < _need，原本靠 room 放宽到 15 分钟）
-        o_pb2 = _offer("pb", "o2", src_end_h=10, step_h=2, n=2, room={"busy": 20.0, "lanes": 1})
-        o_pa_room = _offer("pa", "o1", src_end_h=10, step_h=0.5, n=1, room={"busy": 20.0, "lanes": 1})
-        t_room = _host("t_room", [o_pa_room, o_pb2], ngpus=1)
-        # 验证单项目时 pa 确实会靠 room 报出
-        solo_pa = RB.suggest([_host("t_room", [o_pa_room], ngpus=1)], None, NOW)
-        self.assertIn("pa", solo_pa)
-        self.assertTrue(solo_pa["pa"].get("loose"))
-        # 联合规划时 pb 拿走唯一 room 槽位，pa 的 room 扣至 0 且平移 4h，不再误报
-        out_room = RB.suggest([t_room], None, NOW, sw={"focus": {"pb": None}})
-        self.assertEqual(out_room["pb"]["target"], "t_room")
-        self.assertNotIn("pa", out_room)
 
     def test_multi_gpu_host_allows_parallel_projects_up_to_cap(self):
         """2 卡空机允许前 2 个项目各自占 1 张卡不互相阻塞，第 3 个项目才看到排队平移。"""
@@ -335,7 +315,7 @@ class GlobalRebalanceTest(unittest.TestCase):
             [_offer("pa", "o1", src_end_h=8, step_h=3, n=2, free_h=0.5)],
             ngpus=1,
         )
-        prev = {"pa": {"key": "rebalance:pa:t1:o1/q.txt/pa_j2", "target": "t1", "local": False}}
+        prev = {"pa": {"key": "rebalance:pa:t1:o1/q.txt/pa_j2", "target": "t1"}}
         out = RB.suggest([t1, t2], prev, NOW, sw={"focus": {"pb": None}})
         self.assertEqual(out["pb"]["target"], "t1")
         self.assertEqual(out["pa"]["target"], "t2")
@@ -373,22 +353,6 @@ class GlobalRebalanceTest(unittest.TestCase):
         self.assertEqual(out["pa"]["target"], "t2")
         self.assertEqual(out["pa"]["cut"], ["o_guest|/proj|qa.txt"])
 
-    def test_local_lane_move_does_not_reserve_target_slot(self):
-        """同机挪到另一条已有清单（local=True, lane!=None）不新增车道，不扣减目标机对其他项目的余量。"""
-        o_pb_local = _offer("pb", "t1", src_end_h=10, step_h=3, n=2, lane=["/proj", "fast.txt"], local=True)
-        o_pa_cross = _offer("pa", "o1", src_end_h=8, step_h=3, n=2)
-        t1 = _host(
-            "t1",
-            [o_pb_local, o_pa_cross],
-            ngpus=1,
-            todo=[{"project": "pb", "root": "/proj", "queue": "q.txt", "jobs": ["pb_j1", "pb_j2"]}],
-        )
-        out = RB.suggest([t1], None, NOW, sw={"focus": {"pb": None}})
-        self.assertEqual(out["pb"]["target"], "t1")
-        self.assertTrue(out["pb"]["local"])
-        # pb 只是同机挪到已有清单，t1 未被额外占用，pa 仍可正常挪入 t1
-        self.assertEqual(out["pa"]["target"], "t1")
-
     def test_reverse_direction_suppressed_within_cooldown(self):
         """#297/#545：A→B 发出后 30 分钟内（含中间有一轮无建议）抑制反向 B→A，超过 REV_COOL_S 后恢复。"""
         hb = _host("B", [_offer("pa", "A", src_end_h=10, step_h=2, n=3, idle=True)])
@@ -413,8 +377,8 @@ class GlobalRebalanceTest(unittest.TestCase):
         self.assertEqual(out3["pa"]["target"], "A")
         self.assertEqual(out3["pa"]["dirs"], [{"src": ["B"], "dst": "A", "t": NOW + RB.REV_COOL_S}])
 
-    def test_reverse_cooldown_allows_non_reverse_local_and_borrow_cut(self):
-        """#297/#545：冷却期内非反向（A→C）、同机挪法（local=True）及 borrow_cut 紧急抢救均不受抑制。"""
+    def test_reverse_cooldown_allows_non_reverse_and_borrow_cut(self):
+        """#297/#545：冷却期内非反向（A→C）及 borrow_cut 紧急抢救均不受抑制（同机挪法 #671 PR3 起没有了）。"""
         hb = _host("B", [_offer("pa", "A", src_end_h=10, step_h=2, n=3, idle=True)])
         out1 = RB.suggest([hb], None, NOW)
         self.assertEqual(out1["pa"]["target"], "B")
@@ -423,17 +387,6 @@ class GlobalRebalanceTest(unittest.TestCase):
         hc = _host("C", [_offer("pa", "B", src_end_h=10, step_h=2, n=3, idle=True)])
         out_c = RB.suggest([hc], out1, NOW + 300)
         self.assertEqual(out_c["pa"]["target"], "C")
-
-        # 同机挪法：B 上同机多开不受跨主机反向冷却影响，且透传原 dirs
-        hb_local = _host(
-            "B",
-            [_offer("pa", "B", src_end_h=10, step_h=2, n=3, local=True)],
-            todo=[{"project": "pa", "root": "/proj", "queue": "q.txt", "jobs": ["pa_j1", "pa_j2", "pa_j3"]}],
-        )
-        out_loc = RB.suggest([hb_local], out1, NOW + 300)
-        self.assertEqual(out_loc["pa"]["target"], "B")
-        self.assertTrue(out_loc["pa"]["local"])
-        self.assertEqual(out_loc["pa"]["dirs"][0]["dst"], "B")
 
         # borrow_cut 紧急抢救：B 马上要还卡，允许立即反向 B→A
         hb_late = _host(
@@ -483,8 +436,6 @@ class GlobalRebalanceTest(unittest.TestCase):
         }
         off_a = {
             "project": "pa",
-            "local": False,
-            "lane": None,
             "free": NOW,
             "ends": {"B|/proj|q.txt": None},
             "jobs": [
@@ -717,8 +668,8 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
         self.assertEqual(RB._claim_split(hosts(), {"p1": "a100"}), {"pa": {"a100": {"p1", "b"}}})
         self.assertEqual(RB._claim_split([hosts()[0]], {"p1": "a100"}), {"pa": {}})   # 只有池内成员在领：不算
 
-    def test_double_guard_rejects_same_pool_exclusive_pool_and_local_offers(self):
-        """看板双保险（#498/#516）：拦截未开跑同池清单、塞入同池已有清单、跨池目标、池外 local 与同池空 jobs 的 why/nodur。"""
+    def test_double_guard_rejects_same_pool_and_exclusive_pool_offers(self):
+        """看板双保险（#498/#516）：拦截未开跑同池清单、跨池目标与同池空 jobs 的 why（塞入已有清单、同机 local #671 PR3 起 worker 不再给）。"""
         pm = {
             "a100": {"id": "a100", "host_id": "pool:a100", "label": "A100", "hosts": ["p1", "p2"], "active_hosts": ["p1", "p2"], "exclusive": False},
             "h100": {"id": "h100", "host_id": "pool:h100", "label": "H100", "hosts": ["h1"], "active_hosts": ["h1"], "exclusive": True},
@@ -729,8 +680,8 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
         hp2_unbusy = _host("p2", [self._pool_offer("pa", "p1", "a100", src_end_h=10, step_h=2, n=3, idle=True)])
         hp2_unbusy["pool_id"] = "a100"
         hp2_why = _host("p2", [{
-            "project": "pa", "lane": None, "free": NOW, "ends": {"p1|/proj|q.txt": NOW + 10 * H},
-            "end_pools": {"p1|/proj|q.txt": "a100"}, "jobs": [], "why": "显存不足", "stop": "j1", "nodur": True, "idle": True,
+            "project": "pa", "free": NOW, "ends": {"p1|/proj|q.txt": NOW + 10 * H},
+            "end_pools": {"p1|/proj|q.txt": "a100"}, "jobs": [], "why": "显存不足", "stop": "j1", "idle": True,
         }])
         hp2_why["pool_id"] = "a100"
         # 2) 源主机在线但刚变未开跑（running=[]）：即使 p2 尚未刷新仍带 src_busy=True，实时 _live_busy 仍立刻拦截（留给 pool.tick 窃取）
@@ -738,28 +689,22 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
         hp1_idle["pool_id"] = "a100"
         hp2_stale_busy = _host("p2", [self._pool_offer("pa", "p1", "a100", src_busy=True, src_end_h=10, step_h=2, n=3, idle=True)])
         hp2_stale_busy["pool_id"] = "a100"
-        # 3) 同池已开跑但试图塞入已有清单（lane 非 None）-> 被拒绝
+        # 3) 同池已开跑
         hp1_busy = _host(
             "p1", [],
             running=[{"root": "/proj", "queue": "q.txt", "name": "pa_j0", "gpus": ["g0"]}],
             todo=[{"project": "pa", "root": "/proj", "queue": "q.txt", "jobs": ["pa_j0", "pa_j1", "pa_j2", "pa_j3"], "pool": "a100"}],
         )
         hp1_busy["pool_id"] = "a100"
-        hp2_existing_lane = _host("p2", [self._pool_offer("pa", "p1", "a100", src_busy=True, lane=["/proj", "q2.txt"], src_end_h=10, step_h=2, n=3, idle=True)])
-        hp2_existing_lane["pool_id"] = "a100"
-        # 4) 跨池（独占池 h100 接 a100，即便 src_busy=True 且 lane=None）-> 被拒绝
+        # 4) 跨池（独占池 h100 接 a100，即便 src_busy=True）-> 被拒绝
         hh1 = _host("h1", [self._pool_offer("pa", "p1", "a100", src_busy=True, src_end_h=10, step_h=2, n=3, idle=True)])
         hh1["pool_id"] = "h100"
         hh1["pool_exclusive"] = True
-        # 5) 池外主机 local=True 带 src_pool -> 被拒绝
-        hext_local = _host("ext1", [self._pool_offer("pa", "p1", "a100", src_busy=True, src_end_h=10, step_h=2, n=3, local=True)])
 
         self.assertEqual(RB.suggest([hp2_unbusy], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
         self.assertEqual(RB.suggest([hp2_why], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
         self.assertEqual(RB.suggest([hp1_idle, hp2_stale_busy], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
-        self.assertEqual(RB.suggest([hp1_busy, hp2_existing_lane], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
         self.assertEqual(RB.suggest([hp1_busy, hh1], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
-        self.assertEqual(RB.suggest([hext_local], None, NOW, scope_hosts=scope_hosts, pool_map=pm), {})
 
     def test_same_pool_busy_long_list_split_and_pure_pool_user_integration(self):
         """真实上游集成（#516）：同池已开跑长清单在同池空闲机产出指向 pool:<id> 的新清单拆分建议（纯算力池普通成员可用），
@@ -808,7 +753,7 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
             self.assertIn("p_alice", out)
             s = out["p_alice"]
             self.assertEqual(s["target"], "h2")
-            self.assertIsNone(s["lane"])
+            self.assertNotIn("lane", s)
             self.assertIn("算力池 pool:demo", s["text"])
             self.assertIn("labmon queue new pool:demo 新清单.txt --env-from jobs/long.txt --root /data/alice/p --project p_alice", s["text"])
             self.assertIn("labmon queue move --to pool:demo:新清单.txt", s["text"])
@@ -905,7 +850,7 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
                 {"id": "h4", "label": "h4", "worker_up": True, "status": st_h4},
             ]
             # h1 的 offer 里 free 真实大于 now+10h，不会压过空闲池外机 h4
-            o_h1 = [o for o in st_h1["offers"] if o["project"] == "pa" and not o.get("local")]
+            o_h1 = [o for o in st_h1["offers"] if o["project"] == "pa"]
             self.assertTrue(o_h1)
             self.assertGreater(o_h1[0]["free"], now + 10 * 3600)
             out = RB.suggest(board_hosts, None, now, scope_hosts=scope_hosts, pool_map=pm)
@@ -939,7 +884,7 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
         self.assertNotIn("labmon worker add p2", w1[0]["msg"])
 
         # 2) 已有跨机 rebalance 建议指向独占池主机 p2：文案明确指向算力池 pool:demo
-        w2 = RB.dep_chain_wakes([hb_down, hc_wait, hp_free], {"pa": {"target": "p2", "local": False}}, NOW)
+        w2 = RB.dep_chain_wakes([hb_down, hc_wait, hp_free], {"pa": {"target": "p2"}}, NOW)
         self.assertEqual(len(w2), 1)
         self.assertIn("指向算力池 pool:demo（可落机 池机p2）", w2[0]["msg"])
 
@@ -964,38 +909,6 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
         self.assertIn("pc", out)
         self.assertEqual(out["pc"]["target"], "b_cpu")
         self.assertIn("labmon worker add b_cpu /proj 新清单 --project pc", out["pc"]["text"])
-
-    def test_underused_room_not_prepended_when_best_target_is_other_host(self):
-        """#544：吃不满主机（node-4）与最优挪法目标（node-2）不同台时，不把无关主机的吃不满句首拼在 node-2 示例挪法前面。"""
-        # node-4 吃不满（78%，早 1.5h 够门槛），node-2 不吃不满但整批更早（早 3h）
-        o_n4 = _offer("proj-a", "node-1", src_end_h=10, step_h=1.5, n=1, room={"busy": 78.0, "lanes": 1})
-        o_n2 = _offer("proj-a", "node-1", src_end_h=10, step_h=3.0, n=1, room=None)
-        h_n4 = _host("node-4", [o_n4], ngpus=1)
-        h_n2 = _host("node-2", [o_n2], ngpus=1)
-        out = RB.suggest([h_n4, h_n2], None, NOW)
-        self.assertIn("proj-a", out)
-        self.assertEqual(out["proj-a"]["target"], "node-2")
-        self.assertNotIn("room", out["proj-a"])
-        self.assertNotIn("吃不满", out["proj-a"]["text"])
-        self.assertNotIn("node-4", out["proj-a"]["text"])
-        self.assertEqual(out["proj-a"]["key"], "rebalance:proj-a:node-2:node-1/q.txt/proj-a_j1")
-
-        # 若 node-2 本身也吃不满（在 under 中），则主语包含 node-2，照常拼接 room 句首
-        o_n2_room = _offer("proj-a", "node-1", src_end_h=10, step_h=3.0, n=1, room={"busy": 50.0, "lanes": 2})
-        out_both = RB.suggest([h_n4, _host("node-2", [o_n2_room], ngpus=1)], None, NOW)
-        self.assertEqual(out_both["proj-a"]["target"], "node-2")
-        self.assertIn("room", out_both["proj-a"])
-        self.assertIn("node-2", out_both["proj-a"]["room"]["hosts"])
-        self.assertIn("node-4", out_both["proj-a"]["room"]["hosts"])
-        self.assertIn("吃不满", out_both["proj-a"]["text"])
-
-        # 若仅 node-4 靠 loose 吃不满放宽门槛收下（早 20 分钟），照常拼接 node-4 吃不满句首
-        o_n4_loose = _offer("proj-a", "node-1", src_end_h=10, step_h=20 / 60, n=1, room={"busy": 78.0, "lanes": 1})
-        out_loose = RB.suggest([_host("node-4", [o_n4_loose], ngpus=1)], None, NOW)
-        self.assertEqual(out_loose["proj-a"]["target"], "node-4")
-        self.assertIn("room", out_loose["proj-a"])
-        self.assertEqual(out_loose["proj-a"]["key"], "rebalance:proj-a:room:node-4")
-        self.assertIn("node-4 吃不满", out_loose["proj-a"]["text"])
 
     def test_same_pool_unstarted_queue_preserved_in_ends_no_false_gain(self):
         """#544 真实上游集成：同池节点生成 offer 时，保留别机未开跑同池清单参与 ends 计算，
@@ -1058,7 +971,7 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
             finally:
                 hosts_fx.close()
 
-            o_n2 = next(o for o in st_n2["offers"] if o["project"] == "proj-a" and not o.get("local"))
+            o_n2 = next(o for o in st_n2["offers"] if o["project"] == "proj-a")
             k_q1 = f"node-1|{q1['root']}|jobs/q.txt"
             k_q2 = f"node-4|{q2['root']}|jobs/q.txt"
             # ends 必须同时包含已开跑 q1 与未开跑 q2
@@ -1424,21 +1337,8 @@ class RebalanceBoundary545Test(unittest.TestCase):
                 self.assertNotIn("srv-pub", wakes_ok[0]["msg"])
                 self.assertNotIn("srv-p2", wakes_ok[0]["msg"])
 
-    def test_est_alert_does_not_trigger_half_hysteresis(self):
-        """#545-5：上一轮为 :est 缺估时告警时，补齐估时首轮不启用 0.5 倍滞回门槛。"""
-        # 原完工 10h，need = 1h；挪 1 行提前 0.7h（在 0.5h 与 1.0h 之间）：正常不触发，仅真实建议滞回时才触发
-        h = _host("t1", [_offer("pa", "o1", src_end_h=10, step_h=0.7, n=1)])
-        prev_est = {"pa": {"key": "rebalance:pa:est", "est": True, "text": "没有估时", "why": [], "from": NOW + 10 * H}}
-        out_after_est = RB.suggest([h], prev_est, NOW)
-        self.assertNotIn("pa", out_after_est)
-
-        # 对照：上一轮是真实挪法建议（无 est）时，0.7h >= 0.5h 触发滞回保持
-        prev_real = {"pa": {"key": "rebalance:pa:t1:o1/q.txt/pa_j1", "target": "t1", "local": False}}
-        out_after_real = RB.suggest([h], prev_real, NOW)
-        self.assertEqual(out_after_real["pa"]["target"], "t1")
-
-    def test_three_host_cycle_cooldown_and_legacy_dir_compat(self):
-        """#545-6：A→B→C 保留多条冷却方向，抑制 30 分钟内 B→A 与 C→A 环路，放行不成环 C→D，并兼容读取旧 snapshot.json 单条 dir。"""
+    def test_three_host_cycle_cooldown(self):
+        """#545-6：A→B→C 保留多条冷却方向，抑制 30 分钟内 B→A 与 C→A 环路，放行不成环 C→D（旧 snapshot.json 单条 dir 的兼容 #671 PR3 删了）。"""
         # t=0: A → B
         out1 = RB.suggest([_host("B", [_offer("pa", "A", src_end_h=10, step_h=2, n=2, idle=True)])], None, NOW)
         self.assertEqual(out1["pa"]["target"], "B")
@@ -1464,12 +1364,6 @@ class RebalanceBoundary545Test(unittest.TestCase):
         self.assertEqual(out_ca_exp["pa"]["target"], "A")
         out_cb_still = RB.suggest([_host("B", [_offer("pa", "C", src_end_h=10, step_h=2, n=2, idle=True)])], out2, NOW + RB.REV_COOL_S)
         self.assertNotIn("key", out_cb_still.get("pa", {}))
-
-        # 兼容旧 snapshot.json 的单条 dir 字段：抑制 B→A 并平滑迁出 dirs
-        legacy_prev = {"pa": {"dir": {"src": ["A"], "dst": "B", "t": NOW}}}
-        out_leg = RB.suggest([_host("A", [_offer("pa", "B", src_end_h=10, step_h=2, n=2, idle=True)])], legacy_prev, NOW + 600)
-        self.assertNotIn("key", out_leg.get("pa", {}))
-        self.assertEqual(out_leg["pa"]["dirs"], [{"src": ["A"], "dst": "B", "t": NOW}])
 
     def test_shared_gpu_small_vram_charges_by_card_share(self):
         """#545 P1 回归：非独占共享卡小显存任务按 worker card_share 口径累加虚拟用量，不按整卡 ngpu 过度降权同人其他项目。"""
@@ -1605,14 +1499,9 @@ class RebalanceBoundary545Test(unittest.TestCase):
         }
         scope_hosts = [{"id": hid} for hid in ("h1", "h2", "h3", "h4")]
 
-        def mk_pool_host(hid, *, free_gpu=False, offers=(), running_q=None, room=None, todo=("r0", "j1", "j2")):
+        def mk_pool_host(hid, *, free_gpu=False, offers=(), running_q=None, todo=("r0", "j1", "j2")):
             run = [] if free_gpu else [{"name": "r0", "project": "pa", "root": "/r", "queue": running_q or f"q_{hid}.txt", "gpus": [f"G-{hid}"]}]
-            offs = []
-            for o in offers:
-                o2 = dict(o)
-                if room is not None:
-                    o2["room"] = room
-                offs.append(o2)
+            offs = [dict(o) for o in offers]
             return {
                 "id": hid, "label": hid, "worker_up": True, "pool_id": "p1", "pool_exclusive": True,
                 "status": {
@@ -1626,7 +1515,7 @@ class RebalanceBoundary545Test(unittest.TestCase):
 
         def split_offer(src_h, dst_end_h=2, src_end_h=10, *, job_name="j2", ngpu=1):
             return {
-                "project": "pa", "lane": None, "free": NOW,
+                "project": "pa", "free": NOW,
                 "ends": {f"{src_h}|/r|q_{src_h}.txt": NOW + src_end_h * H},
                 "end_pools": {f"{src_h}|/r|q_{src_h}.txt": "p1"},
                 "jobs": [{
@@ -1696,16 +1585,6 @@ class RebalanceBoundary545Test(unittest.TestCase):
                 r3 = RB.suggest(h_free, r2, NOW + 120, scope_hosts=scope_hosts, pool_map=pm)
                 self.assertEqual(r3["pa"]["target"], "h3")
 
-                # 4) 或池内全无空卡但目标机吃不满（under）：同样解禁
-                h_under = [
-                    mk_pool_host("h1"),
-                    mk_pool_host("h2"),
-                    mk_pool_host("h3", offers=[split_offer("h1")], room={"busy": 40.0, "lanes": 2}),
-                    mk_pool_host("h4"),
-                ]
-                r4 = RB.suggest(h_under, r2, NOW + 120, scope_hosts=scope_hosts, pool_map=pm)
-                self.assertEqual(r4["pa"]["target"], "h3")
-
                 # 5) 活跃同向建议不闪烁：无 pool_moves 时首轮产出 h1→h2，次轮继续 h1→h2 保持稳定，但换目标顺向链式 h1→h3 被冷却拦截
                 h_first = [
                     mk_pool_host("h1"),
@@ -1747,49 +1626,9 @@ class RebalanceBoundary545Test(unittest.TestCase):
                 r_cpu = RB.suggest(h_cpu, r1, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
                 self.assertEqual(r_cpu["pa"]["target"], "h3")
 
-                # 8) 上一轮因吃不满产出 rebalance:<proj>:room:<host>，下一轮吃满度升至 95% 且全池无空卡：
-                #    整批剩余 4 小时、拆分提前 40 分钟（满足半价滞回 30 分钟门槛），同一条未执行建议按 move_key 身份仍应保留不闪烁（Codex P2）
-                def room_split_offer():
-                    return {
-                        "project": "pa", "lane": None, "free": NOW,
-                        "ends": {"h1|/r|q_h1.txt": NOW + 4 * H},
-                        "end_pools": {"h1|/r|q_h1.txt": "p1"},
-                        "jobs": [{
-                            "host": "h1", "root": "/r", "queue": "q_h1.txt", "name": "j2",
-                            "there": NOW + 4 * H, "rest": NOW + 4 * H - 40 * 60,
-                            "end": NOW + 4 * H - 40 * 60, "own": NOW + 2 * H,
-                            "src_pool": "p1", "src_busy": True, "ngpu": 1,
-                        }],
-                        "why": None,
-                    }
-
-                prev_cool = {"pa": {"pool_cool": {"p1": NOW - 60}}}
-                h_room1 = [
-                    mk_pool_host("h1"),
-                    mk_pool_host("h2"),
-                    mk_pool_host("h3", offers=[room_split_offer()], room={"busy": 70.0, "lanes": 2}),
-                    mk_pool_host("h4"),
-                ]
-                r_room1 = RB.suggest(h_room1, prev_cool, NOW, scope_hosts=scope_hosts, pool_map=pm)
-                self.assertEqual(r_room1["pa"]["key"], "rebalance:pa:room:h3")
-                self.assertEqual(r_room1["pa"]["target"], "h3")
-
-                h_room2 = [
-                    mk_pool_host("h1"),
-                    mk_pool_host("h2"),
-                    mk_pool_host("h3", offers=[room_split_offer()], room={"busy": 95.0, "lanes": 2}),
-                    mk_pool_host("h4"),
-                ]
-                r_room2 = RB.suggest(h_room2, r_room1, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
-                self.assertEqual(r_room2["pa"]["target"], "h3")
-                # #594：还没照做的同一条从吃不满收下改成按整批收下，key 沿用上一轮的 room key，不再叫醒第二次（以前换成 move_key）
-                self.assertEqual(r_room2["pa"]["key"], "rebalance:pa:room:h3")
-                self.assertNotIn("room", r_room2["pa"])
-
-
 
 class PoolCoolGrace580Test(unittest.TestCase):
-    """#580：同池拆分冷却只按目标机自己豁免（有空卡且没屏障、或本身吃不满），刚接到清单的主机 UNDER_GRACE_S 内不凭吃不满放宽。"""
+    """#580：同池拆分冷却只按目标机自己豁免（有空卡且没屏障）；吃不满的豁免与爬坡宽限 #671 PR3 删了（加并行改由调 par 提示说）。"""
 
     PM = {
         "p1": {
@@ -1801,14 +1640,14 @@ class PoolCoolGrace580Test(unittest.TestCase):
     SCOPE = [{"id": hid} for hid in ("h1", "h2", "h3", "h4")]
 
     @staticmethod
-    def _ph(hid, *, free_gpu=False, offers=(), room=None, barrier=False):
+    def _ph(hid, *, free_gpu=False, offers=(), barrier=False):
         run = [] if free_gpu else [{"name": "r0", "project": "pa", "root": "/r", "queue": f"q_{hid}.txt", "gpus": [f"G-{hid}"]}]
         st = {
             "t": NOW,
             "info": {"gpus": [{"i": 0, "uuid": f"G-{hid}", "total": 46000.0, "used": 0.0 if free_gpu else 20000.0}]},
             "running": run,
             "todo": [{"project": "pa", "root": "/r", "queue": f"q_{hid}.txt", "jobs": ["r0", "j1", "j2"]}],
-            "offers": [dict(o, **({"room": room} if room is not None else {})) for o in offers],
+            "offers": list(offers),
         }
         if barrier:
             st["waiting"] = [{"key": "pb|/r|big.txt", "pos": {"barrier": True, "until": NOW + 2 * H}}]
@@ -1818,7 +1657,7 @@ class PoolCoolGrace580Test(unittest.TestCase):
     def _split(src_h, *, end_h=2.0, rest_h=5.0, name="j2"):
         """同池已开跑清单 src_h 的队尾 name 拆到目标：原处整批 10 小时，挪后原处 rest_h、目标 end_h 跑完。"""
         return {
-            "project": "pa", "lane": None, "free": NOW,
+            "project": "pa", "free": NOW,
             "ends": {f"{src_h}|/r|q_{src_h}.txt": NOW + 10 * H},
             "end_pools": {f"{src_h}|/r|q_{src_h}.txt": "p1"},
             "jobs": [{
@@ -1834,91 +1673,18 @@ class PoolCoolGrace580Test(unittest.TestCase):
 
     def test_only_target_itself_lifts_pool_cool(self):
         cool = {"pa": {"pool_cool": {"p1": NOW - 60}}}
-        tiny = self._split("h1", end_h=9.95, rest_h=9.95)     # h2 自己的挪法只早 3 分钟，不成建议，但 h2 吃不满
-        # 同池别的主机（h2）吃不满：不放开往满载机 h3 的拆分
-        hs = [self._ph("h1"), self._ph("h2", offers=[tiny], room={"busy": 30.0, "lanes": 2}),
-              self._ph("h3", offers=[self._split("h1")]), self._ph("h4")]
-        self.assertNotIn("key", self._sug(hs, cool, NOW).get("pa", {}))
         # 同池别的主机（h4）有空卡：同样不放开
         hs = [self._ph("h1"), self._ph("h2"), self._ph("h3", offers=[self._split("h1")]), self._ph("h4", free_gpu=True)]
         self.assertNotIn("key", self._sug(hs, cool, NOW).get("pa", {}))
         # 目标机自己有空卡、但空卡是给屏障腾的（pure.barrier_of，#592）：不算
         hs = [self._ph("h1"), self._ph("h2"), self._ph("h3", free_gpu=True, barrier=True, offers=[self._split("h1")]), self._ph("h4")]
         self.assertNotIn("key", self._sug(hs, cool, NOW).get("pa", {}))
-        # 目标机自己有空卡（没屏障）或自己吃不满：照旧解禁
+        # 目标机自己有空卡（没屏障）：照旧解禁
         hs = [self._ph("h1"), self._ph("h2"), self._ph("h3", free_gpu=True, offers=[self._split("h1")]), self._ph("h4")]
         self.assertEqual(self._sug(hs, cool, NOW)["pa"]["target"], "h3")
-        hs = [self._ph("h1"), self._ph("h2"), self._ph("h3", offers=[self._split("h1")], room={"busy": 30.0, "lanes": 2}), self._ph("h4")]
-        self.assertEqual(self._sug(hs, cool, NOW)["pa"]["target"], "h3")
-
-    def test_grace_after_real_pool_landing(self):
-        """真实上游 pool.tick() 把新清单落到 h3（_note_move 落盘），10 分钟内 h3 吃不满也不豁免同池冷却，满了宽限期才解禁。"""
-        import os
-        import tempfile
-        from pathlib import Path
-        from unittest import mock
-        from labmon import lease as LS
-        from labmon import pool as PO
-
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            hosts_toml = d / "hosts.toml"
-            hosts_toml.write_text(
-                '[pools.p1]\nhosts = ["h1", "h2", "h3", "h4"]\nexclusive = true\n'
-                + "".join(f'[[hosts]]\nid = "{hid}"\nssh = "root@192.0.2.{10+i}"\nworker_home = "/shared/home"\n'
-                          for i, hid in enumerate(("h1", "h2", "h3", "h4"))))
-            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state"), "LABMON_HOSTS": str(hosts_toml)}), \
-                    mock.patch.object(LS, "primary", return_value=True):
-                hs = [self._ph(h) for h in ("h1", "h2", "h3", "h4")]
-                hs[0]["status"]["pool_heads"] = {"pool:p1|/r|new.txt": {"head": "n0", "n": 2}}
-                regs = [{"host": "pool:p1", "queues": [{"root": "/r", "jobs": "new.txt", "project": "pa", "pool": "p1"}]}]
-                moves: list = []
-
-                def fit(pcfg, it, ev):
-                    return {"head": "n0", "dur": 60, "need": {"ngpu": 1},
-                            "hosts": {h: ({"ok": True, "free_cards": 1, "load": {"running": 0, "queued": 0}} if h == "h3"
-                                          else {"ok": False, "nofit": False, "free_cards": 0, "load": {"running": 1, "queued": 1, "until": NOW + H}})
-                                      for h in ev}}
-                PO.tick(hs, regs, {}, NOW, pool_map=self.PM, fcfg={}, moves_out=moves, fit_fn=fit, move_fn=lambda to, it, pid, rsn: None)
-                self.assertEqual([m["dst"] for m in moves], ["h3"])
-                r0 = self._sug(hs, None, NOW, pool_moves=moves, pool_recv=PO.recent_recv(NOW, RB.UNDER_GRACE_S))
-                self.assertEqual(r0["pa"]["pool_cool"], {"p1": NOW})
-
-                def round_at(dt, prev):
-                    h_now = [self._ph("h1"), self._ph("h2"),
-                             self._ph("h3", offers=[self._split("h1")], room={"busy": 30.0, "lanes": 2}), self._ph("h4")]
-                    return self._sug(h_now, prev, NOW + dt, pool_recv=PO.recent_recv(NOW + dt, RB.UNDER_GRACE_S))
-
-                self.assertEqual(PO.recent_recv(NOW + 300, RB.UNDER_GRACE_S), {"h3": NOW})
-                r1 = round_at(300, r0)             # 刚落机 5 分钟：h3 的低利用率还在爬坡，不豁免冷却
-                self.assertNotIn("key", r1.get("pa", {}))
-                self.assertIn("p1", r1["pa"]["pool_cool"])
-                self.assertEqual(PO.recent_recv(NOW + 700, RB.UNDER_GRACE_S), {})
-                r2 = round_at(700, r1)             # 满 10 分钟仍吃不满：真吃不满，解禁
-                self.assertEqual(r2["pa"]["target"], "h3")
-
-    def test_grace_after_split_suggestion_blocks_creeping_moves(self):
-        """池外主机 x 吃不满、照做了一批挪行后（dirs 的 dst），10 分钟内不凭吃不满放宽门槛再挪下一小批；正在展示的同一条照旧不闪烁。"""
-        def offer(name):
-            o = _offer("pa", "o1", src_end_h=10, step_h=25 / 60, n=1, room={"busy": 20.0, "lanes": 2})
-            o["jobs"][0]["name"] = name
-            return o
-
-        def hosts(name):
-            return [_host("x", [offer(name)])]          # 源主机 o1 不在本轮列表：行照 offer 原样（同 #145 的用例）
-
-        r0 = RB.suggest(hosts("j9"), None, NOW)          # 整批只早 25 分钟，只因 x 吃不满才报
-        self.assertTrue(r0["pa"]["loose"])
-        self.assertEqual(r0["pa"]["key"], "rebalance:pa:room:x")
-        r1 = RB.suggest(hosts("j9"), r0, NOW + 120)      # 还没照做：同一条照旧，key 不变
-        self.assertEqual(r1["pa"]["key"], r0["pa"]["key"])
-        self.assertIn("room", r1["pa"])
-        r2 = RB.suggest(hosts("j8"), r1, NOW + 240)      # 照做了 j9，又只早一点：x 刚接到行、在爬坡，不再按吃不满放宽
-        self.assertNotIn("key", r2.get("pa", {}))
-        r3 = RB.suggest(hosts("j8"), r2, NOW + 120 + RB.UNDER_GRACE_S + 60)    # 最后一次展示满 10 分钟后仍吃不满：再报
-        self.assertTrue(r3["pa"]["loose"])
-        self.assertEqual(r3["pa"]["target"], "x")
-
+        # 目标机满载、只是以前算“吃不满”的（offer 不再带 room）：冷却期内不解禁
+        hs = [self._ph("h1"), self._ph("h2"), self._ph("h3", offers=[self._split("h1")]), self._ph("h4")]
+        self.assertNotIn("key", self._sug(hs, cool, NOW).get("pa", {}))
 
 class PoolNodeReverse595Test(unittest.TestCase):
     """#595：反向/成环冷却把算力池成员与 pool:<id> 归成一个池节点判定，池与借来主机之间来回挪在 REV_COOL_S 内拦住；dirs 照旧按主机记。"""
@@ -1954,7 +1720,7 @@ class PoolNodeReverse595Test(unittest.TestCase):
         self.assertEqual(r["proj-a"]["target"], "srv-p4")
         self.assertIn({"src": ["srv-b1"], "dst": "srv-p4", "t": NOW}, r["proj-a"]["dirs"])
         # 池内互挪（p1 → p2）之后，同池别的拆分不因池节点自环被拦
-        h2 = _host("srv-p3", [dict(_offer("proj-a", "srv-p4", src_end_h=10, step_h=2, n=2, idle=True), lane=None)])
+        h2 = _host("srv-p3", [_offer("proj-a", "srv-p4", src_end_h=10, step_h=2, n=2, idle=True)])
         h2["pool_id"] = "pool-a"
         r2 = RB.suggest([h2], dirs(("srv-p1", "srv-p2")), NOW, scope_hosts=self.SCOPE, pool_map=self.PM)
         self.assertEqual(r2["proj-a"]["target"], "srv-p3")
@@ -2012,53 +1778,11 @@ class PoolNodeReverse595Test(unittest.TestCase):
         self.assertNotIn("key", RB.suggest(board, prev, now, scope_hosts=self.SCOPE, pool_map=self.PM).get("proj-a", {}))
 
 
-class MultiLane594Test(unittest.TestCase):
-    """#594：新车道按并行清单（offer 的 par）一次摊开：建议带 par、句子写 queue par / --par，全局联合规划按“单行槽位 × 同时跑的条数”扣槽；
-    来源几条清单完工相近、第一行每轮在换时，还没照做的同一条建议不消失、不换 key。"""
+class JitterKey594Test(unittest.TestCase):
+    """#594：来源几条清单完工相近、第一行每轮在换时，还没照做的同一条建议不消失、不换 key；照做了接着建议下一批换 key。
+    （新车道按并行清单摊开、吃不满放宽 #671 PR3 删了：挪来的当串行新清单，加并行由调 par 提示说。）"""
 
-    def _par_offer(self, proj="pa", *, n=3, par=3, ngpu=1, end_h=2.0):
-        """o1 上 proj 一条清单排到 10 小时后，每行 2 小时；挪到目标机新开 par 条并行，几行都在 end_h 小时后跑完。"""
-        o = _offer(proj, "o1", src_end_h=10, step_h=2, n=n, ngpu=ngpu)
-        for j in o["jobs"]:
-            j["end"] = NOW + end_h * H
-        o["par"] = par
-        return o
-
-    def test_par_in_suggestion_and_text(self):
-        s = RB.suggest([_host("t", [self._par_offer()], ngpus=4)], None, NOW)["pa"]
-        self.assertEqual((s["par"], len(s["jobs"]), s["to"]), (3, 3, NOW + 4 * H))
-        self.assertIn("labmon worker add t /proj 新清单 --project pa，再 labmon queue par t 新清单 3 --root /proj --project pa（同时跑 3 行）", s["text"])
-        # 只挪 1 行时不写并行（min(par, k)）；串行新清单（没有 par）照旧
-        one = self._par_offer(n=1)
-        s1 = RB.suggest([_host("t", [one], ngpus=4)], None, NOW)["pa"]
-        self.assertNotIn("par", s1)
-        self.assertNotIn("queue par", s1["text"])
-        # 独占共有池：经池入口 queue new 带 --par；同机多开写多开几条
-        p = dict(s, target="t")
-        txt = RB._text(p, "pa", {}, NOW, pool_target={"t": "pool:demo"})
-        self.assertIn("labmon queue new pool:demo 新清单.txt --env-from q.txt --root /proj --project pa --par 3 建独立清单（同时跑 3 行）", txt)
-        txt = RB._text(dict(p, local=True), "pa", {}, NOW, pool_target={"t": "pool:demo"})
-        self.assertIn("多开 3 条车道", txt)
-        self.assertIn("--project pa --par 3 并 labmon queue move --to pool:demo:新清单.txt", txt)
-        txt = RB._text(dict(p, local=True), "pa", {}, NOW)
-        self.assertIn("在 t 上多开 3 条车道", txt)
-
-    def test_joint_plan_reserves_slots_times_lanes(self):
-        # 4 卡目标机、借用截止在 4 小时后：高优 pb 新开 4 条并行（每行 1 卡、3 小时）占满 4 卡；低优 pa 要 2 卡、2 小时，
-        # 要等 pb 跑完（3 小时后）才排得上，5 小时后才跑完、超了截止，不建议。以前 pb 只扣 1 槽，pa 照样拿到这台
-        t = _host("t", [self._par_offer("pb", n=4, par=4, end_h=3), _offer("pa", "o2", src_end_h=10, step_h=2, n=1, ngpu=2)],
-                  ngpus=4, overrides=[{"kind": "deadline", "target": "borrow", "at": NOW + 4 * H}],
-                  share={"use": {"pb": 1.0, "pa": 10.0}, "weight": {}})
-        out = RB.suggest([t], None, NOW)
-        self.assertEqual((out["pb"]["target"], out["pb"]["par"]), ("t", 4))
-        self.assertNotIn("pa", out)
-        # 直接核对两处扣槽：同时跑 4 条、每行 1 卡要 4 个槽位，cap 封顶
-        o = self._par_offer("pb", n=4, par=4)
-        self.assertEqual([RB._need_slots(o, k, 4) for k in (1, 2, 3, 4)], [1, 2, 3, 4])
-        self.assertEqual(RB._need_slots(o, 4, 3), 3)
-        self.assertEqual(RB._need_slots(dict(o, lane=["/proj", "r.txt"]), 4, 4), 1)    # 接在已有清单后面不新开车道
-
-    def _jitter(self, gain_min, r, *, todo=None, room=True):
+    def _jitter(self, gain_min, r, *, todo=None):
         """目标 t 的 offer：o 上 pa 两条清单 L、M 完工只差 1 分钟，谁排最晚每轮在换（第一行 b7 / c7 交替）；挪两行后整批早 gain_min 分钟。"""
         f = NOW + 10 * H
         a, b = (("L", "b7"), ("M", "c7")) if r % 2 == 0 else (("M", "c7"), ("L", "b7"))
@@ -2066,10 +1790,8 @@ class MultiLane594Test(unittest.TestCase):
                  "own": NOW, "dep": False, "ngpu": 1},
                 {"host": "o", "root": "/r", "queue": f"jobs/{b[0]}.txt", "name": b[1], "there": f - 60, "rest": f - gain_min * 60, "end": NOW + 6 * H,
                  "own": NOW, "dep": False, "ngpu": 1}]
-        o = {"project": "pa", "local": False, "lane": None, "free": NOW, "why": None, "stop": None, "gpus": None, "idle": False, "jobs": jobs,
+        o = {"project": "pa", "free": NOW, "why": None, "stop": None, "idle": False, "jobs": jobs,
              "ends": {f"o|/r|jobs/{a[0]}.txt": f, f"o|/r|jobs/{b[0]}.txt": f - 60}}
-        if room:
-            o["room"] = {"busy": 40.0, "lanes": 3}
         if todo is None:
             todo = {"L": [f"b{i}" for i in range(8)], "M": [f"c{i}" for i in range(8)]}
         src = {"id": "o", "label": "o", "worker_up": True, "status": {"offers": [], "running": [], "todo": [
@@ -2079,38 +1801,24 @@ class MultiLane594Test(unittest.TestCase):
     def _rounds(self, gain_min, n=6, **kw):
         prev, keys = None, []
         for r in range(n):
-            prev = RB.suggest(self._jitter(gain_min, r, **kw), prev, NOW + r * 120, scope_hosts=[], pool_map={}, pool_recv={})
+            prev = RB.suggest(self._jitter(gain_min, r, **kw), prev, NOW + r * 120, scope_hosts=[], pool_map={})
             keys.append(prev.get("pa", {}).get("key"))
         return keys
 
     def test_jittering_first_row_does_not_flicker(self):
-        # 只因 t 吃不满收下（早 20 分钟）：以前第二轮第一行换了，t 因自己这条建议进了爬坡宽限期，建议消失 10 分钟再出现（报了又收）
-        self.assertEqual(self._rounds(20), ["rebalance:pa:room:t"] * 6)
         # 够门槛（早 70 分钟）：以前 key 在 …/L.txt/b7 与 …/M.txt/c7 间每轮换，每轮都是“新的挪法”
         self.assertEqual(self._rounds(70), ["rebalance:pa:t:o/jobs/L.txt/b7"] * 6)
-        # 介于半门槛与门槛之间（早 40 分钟）：第一轮按吃不满收下（room key），报过后门槛减半按整批收下，key 不换、不叫醒第二次
-        self.assertEqual(self._rounds(40), ["rebalance:pa:room:t"] * 6)
-        # t 不吃不满：照旧按整批门槛，key 一样稳定
-        self.assertEqual(self._rounds(70, room=False), ["rebalance:pa:t:o/jobs/L.txt/b7"] * 6)
+        # 不够门槛（早 20 分钟）：不再凭吃不满放宽（#671 PR3），一直不出
+        self.assertEqual(self._rounds(20), [None] * 6)
 
-    def test_acted_suggestion_still_cools(self):
-        # 照做了（b7、c7 已从 o 的清单剪走，接着建议 b6）：不是同一条，t 刚接到行在爬坡，不再按吃不满放宽（#580 照旧）
-        r0 = RB.suggest(self._jitter(20, 0), None, NOW, scope_hosts=[], pool_map={}, pool_recv={})
-        self.assertEqual(r0["pa"]["key"], "rebalance:pa:room:t")
+    def test_acted_suggestion_new_key(self):
+        # 够门槛的照做了（b7、c7 已从 o 的清单剪走）、接着建议 b6：新的挪法，换 key
         cut = {"L": [f"b{i}" for i in range(7)], "M": [f"c{i}" for i in range(7)]}
-        hosts = self._jitter(20, 0, todo=cut)
-        hosts[0]["status"]["offers"][0]["jobs"][0]["name"] = "b6"
-        hosts[0]["status"]["offers"][0]["jobs"][1]["name"] = "c6"
-        self.assertNotIn("key", RB.suggest(hosts, r0, NOW + 120, scope_hosts=[], pool_map={}, pool_recv={}).get("pa", {}))
-        # 来源这一轮没读到：核对不了有没有照做，按照做了算（不放宽）
-        hosts = self._jitter(20, 1)[:1]
-        self.assertNotIn("key", RB.suggest(hosts, r0, NOW + 120, scope_hosts=[], pool_map={}, pool_recv={}).get("pa", {}))
-        # 够门槛的照做后接着建议 b6：新的挪法，换 key
-        r0 = RB.suggest(self._jitter(70, 0), None, NOW, scope_hosts=[], pool_map={}, pool_recv={})
+        r0 = RB.suggest(self._jitter(70, 0), None, NOW, scope_hosts=[], pool_map={})
         hosts = self._jitter(70, 0, todo=cut)
         hosts[0]["status"]["offers"][0]["jobs"][0]["name"] = "b6"
         hosts[0]["status"]["offers"][0]["jobs"][1]["name"] = "c6"
-        self.assertEqual(RB.suggest(hosts, r0, NOW + 120, scope_hosts=[], pool_map={}, pool_recv={})["pa"]["key"], "rebalance:pa:t:o/jobs/L.txt/b6")
+        self.assertEqual(RB.suggest(hosts, r0, NOW + 120, scope_hosts=[], pool_map={})["pa"]["key"], "rebalance:pa:t:o/jobs/L.txt/b6")
 
 
 class PoolShareScopeTest(unittest.TestCase):

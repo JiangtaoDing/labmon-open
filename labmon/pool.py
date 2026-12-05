@@ -360,20 +360,6 @@ def _move_cool(last: dict | None, host: str, head: str | None) -> float:
     return float(POOL_MOVE_COOL_S)
 
 
-def recent_recv(t: float, win: float) -> dict[str, float]:
-    """近 win 秒内各物理主机最后一次接到池落机/搬移的时刻 {主机: 时刻}（读 tick 持久化的 _note_move 记录 moved_at；退回池伪主机的不算）。
-    看板的挪法建议据此给刚接到清单的主机留利用率爬坡宽限期（rebalance._ramping，#580）。"""
-    out: dict[str, float] = {}
-    for v in ((load_json(state_file(), {}) or {}).get("moved_at") or {}).values():
-        if not isinstance(v, dict) or not v.get("host") or is_pool_id(str(v["host"])):
-            continue
-        ts = v.get("t")
-        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and t - float(ts) < win:
-            h = str(v["host"])
-            out[h] = max(out.get(h, 0.0), float(ts))
-    return out
-
-
 def _default_mode(pcfg: dict, mode: str) -> dict | None:
     """经一条 ssh 在池里一台在用主机上跑 labmon_worker.py pool-mode shared|whole --host <池伪主机>（#581，workerctl.run_out 对池入口经 via 代办）：
     返回它打的那行 JSON 摘要 {ok, moved [...], skipped [{..., why}]}；跑不了、没有摘要为 None（下一轮冷却过了再试，不重试）。"""

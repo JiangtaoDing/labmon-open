@@ -716,7 +716,11 @@ def project() -> dict:
                         "换到别的在用主机（labmon worker add）；截止取的是 OWNER 的租期到期，提前 1 小时，延长约定推不迟它",
                         "page": "srv-b（借 OWNER） 车道 2 还有 2 个任务不会在这台放行：约定归还 11-14 09:00 前跑不完（估 330 分钟）；"
                         "截止取的是 OWNER 的租期到期，提前 1 小时，延长约定推不迟它，由实验会话换到别的在用主机"},
-                       {"key": REBAL["key"], "to": "agent", "msg": REBAL["text"]}],          # collect._rebalance 出的：整句只给实验会话（#40）
+                       {"key": REBAL["key"], "to": "agent", "msg": REBAL["text"]},          # collect._rebalance 出的：整句只给实验会话（#40）
+                       # collect._par_hint 出的调 par 提示（#671 PR3）：只给实验会话，页面上收在折叠里
+                       {"key": "par:proj-a:q1:2", "to": "agent", "msg": "srv-a 车道 1 并行窗口已占满（par=2，还有 6 行没开跑），此刻还能再放：srv-a 2 行。"
+                        "要多跑就执行 labmon queue par srv-a jobs.txt 4 --project proj-a --root /data/a；按推演这 6 行约 11-11 03:00 跑完，调到 4 后约 11-11 00:30。"
+                        "只是估计：推演按此刻的空卡与余量，真放行照样过加行门槛（卡吃满、容器限流时不加行）"}],
             "markers": [{"date": "2026-11-13 19:59", "label": "投稿截止", "ts": NOW + 3 * 86400}, {"date": "2026-11-01 10:00", "label": "开题", "ts": NOW - 6 * 86400}],
             "spans": [[NOW - 40 * H, NOW - 30 * H], [NOW - 29 * H, NOW]], "util_hourly": {"srv-a": [[NOW - k * 3600, 80.0 + k % 9] for k in range(30 * 24, 0, -1)], "srv-b": [[NOW - 3600, 85.0]]},
             "cpu_hourly": {"srv-a": [[NOW - k * 3600, 52.0 + k % 17] for k in range(30 * 24, 0, -1)], "srv-b": [[NOW - 3600, 14.0]]},

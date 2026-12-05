@@ -110,7 +110,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.bad_reg = set()                  # 坏了的登记文件（registry 跳过，只记一次事件）
         self.reg_cache = {}                   # 本机登记文件 {路径: (fsig, st_mtime, reg 或 Exception)}：未变时不重读 JSON
         self.shared_cache = {}                # 本池共享登记目录的同样缓存（#581）
-        self.shq = {}                         # 共享清单的积压推演（forecast 写，#581、#671 PR2）{队列 key: {take 本机领不领, next 本机最早何时能接一行, fc 是不是本机推这个池的积压, fch 推积压的那台, pool, project, pk 清单路径键}}
+        self.shq = {}                         # 共享清单的积压推演（forecast 写，#581、#671 PR2）{队列 key: {take 本机领不领, next 本机最早何时能接一行, fc 是不是本机推这个池的积压, fch 推积压的那台, pool, project, pk 清单路径键, more 窗口占满时本机还能再放几行（PR3）}}
         self.shv = None                       # 本机给积压推演机的容量快照（forecast.shared_room，状态 shared_room）
         self.unsettled = {}                   # 共享清单收尾时清单锁不上、还没提交的结果 {(队列 key, 任务, attempt 或 PID): {j, marks, gang, done, mins, rec}}：drain_unsettled 每轮重试
         self.reg_idle = {}                    # 空置计时与休眠态 {队列 key: {since, sig, sleep}}（#164；重启经 load_prev 找回）
@@ -858,7 +858,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def par_gate(self, r, now, dry=False, running_n=None):
         """并行清单加行的门槛（#147）：这条清单已有行在跑时，再加一行要过它（第一行不过，同以前）。返回 (能放的卡号或 None 不限, 不加的原因或 None)。
-        与 fit、offers 同机多开车道同一条规则（local_cards：容器在限流不加；吃满了的卡（util_full 滞回，#579）、利用率低而上面在跑的被 CPU 卡住的卡不放），
+        与 fit、调 par 提示同一条规则（local_cards：容器在限流不加；吃满了的卡（util_full 滞回，#579）、利用率低而上面在跑的被 CPU 卡住的卡不放），
         不用卡的行只看限流；要卡的另外同一条清单两次往上加行至少隔 PAR_STEP_S（利用率窗口来得及反映新加的那行）。
         补位（在跑的少于 par_level，#176）不等间隔、不因卡吃满不补：那个行数刚跑过、门槛没否掉它；只在有没吃满的卡时放在它们上面（同推演的 allowed）。
         容器在限流时补位也不补，记的行数降到此刻在跑的。真放行在 place 的 pre 里调；推演按此刻的结论当常量（forecast）。
@@ -873,7 +873,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if hot:                                   # 限流：补位也不补，记的行数降到此刻在跑的，之后往上加照间隔与利用率来
             if not dry:
                 self.par_hi[k] = (n, now)
-            return None, why.replace("不在这台多开车道", "不再给这条清单加行")
+            return None, why
         if r["ngpu"] <= 0:                        # 不用卡的行：只看限流（CPU 记账另由 place 管），不等利用率
             return None, None
         if n < self.par_level(k, now):            # 补位：有这条清单能用的、没吃满的卡就只放它们，没有（卡都吃满）不限（同推演的 allowed 与 gpar）
@@ -884,7 +884,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         left = _C.PAR_STEP_S - (now - self.par_t.get(k, 0))
         if left > 0:
             return None, "这条清单刚加过一行，%d 秒后看卡的利用率再决定加不加（并行 par=%d）" % (math.ceil(left), r["q"].get("par") or 1)
-        return cards, why and why.replace("不在这台多开车道", "不再给这条清单加行")
+        return cards, why
 
     def alive_job(self, j):
         if j.get("kind") == "slot":
@@ -2319,7 +2319,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def write_status(self, queues, waiting, limits, pol, use, now):
         """写 status.json（看板探针读；字段是看板 ↔ worker 的契约，tests/test_contract.py 守着）。"""
         S = self.snapshot(limits)
-        u10 = self.util10(now)                # 各卡「在用时多高」：fit、cpu_fit 与同机多开车道（local_cards）用
+        u10 = self.util10(now)                # 各卡「在用时多高」：fit、cpu_fit 与并行清单加行门槛（local_cards）用
         self.cpu_hints(S, u10)
         hits = [round(t) for t in self.ka_hits if t > now - _K.FIGHT_S]   # 近 FIGHT_S 秒保活被拉起的时刻（kafight，重启后 load_prev 找回）
         _C.write(self.p.status, json.dumps({
@@ -2370,10 +2370,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # take：这台领不领这条（有要领的行、没被持久的临时指令挡住）：积压推演机只派给领的台，逐行能不能放由 place 判（#671 PR2）；
             # next：这台最早何时能接这条清单的一行（forecast.backlog_next，各类行经 place 判取最早），只用来挑积压推演机；
             # fc：这台是这个池的积压推演机，池里各条还没认领的行由它合上各消费者的容量快照（shared_room）一起推进自己的 plan（按池选一台，forecast.pool_cands、pure.backlog_host；forecast.backlog_sched 推）；
-            # drain：认领来源已撤（借用进入归还阶段等，#671），只等手上在跑的行收尾，不再认领、不当积压推演机
+            # drain：认领来源已撤（借用进入归还阶段等，#671），只等手上在跑的行收尾，不再认领、不当积压推演机；
+            # more：全池并行窗口占满、这台此刻还能再放几行（forecast.par_more，有才带）：积压推演机合各台的出调 par 提示（#671 PR3）
             "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1,
                               "empty": q.get("empty", False), "take": bool(sq.get("take")), "next": sq.get("next"),
-                              "fc": bool(sq.get("fc")), **({"drain": True} if q.get("drain") else {})}
+                              "fc": bool(sq.get("fc")), **({"drain": True} if q.get("drain") else {}), **({"more": sq["more"]} if sq.get("more") else {})}
                              for q in queues if q.get("shared") for sq in [self.shq.get(q["key"]) or {}]],
             # 这台给积压推演机的容量快照（forecast.shared_room，#671 PR2）：place 要读的快照字段与本机 plan 还没跑完的各行记账，逐行原样报；
             # 积压推演机拼回快照交给准入核心 place 判（forecast.backlog_sched）。这一轮没有要领的共享清单为 null

@@ -60,7 +60,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 - 进度行：脚本必须输出随步骤推进的 `PROGRESS k/N`（有效步进 `k > 0`，只增不减，flush 到 stdout；严禁外层 shell 打 `0/1` / `1/1` 假壳，主流框架回调写法见 [lists.md](lists.md#进度行必须)）。
 - 缓存：可重算缓存放 `$LABMON_CACHE` 并用 `needs=` 声明；中间产物及时清理。
 - 长期清单：每台按资源类建立固定的长期清单；新建清单与 `.env`、调整 `par=N`、增删任务行及 `rebalance:` 挪行**一律走 `labmon queue new / par / add / rm / move`**（自动做语法/重名/成环与窗口死锁校验、权限隔离、防覆盖与远端 `flock` 原子替换，底层仍保留 `.txt` 为唯一真相源），不直接 SSH 手改队列 `.txt` / `.env`。
-- 多机与并行：同一台上多任务并行用 `labmon queue par <主机|pool> <清单> <N>` 调整并行数，不拆清单；跨主机分流用 `labmon queue new ... --env-from` 新建登记并 `labmon queue move` 挪行；加车道前先跑 `labmon worker fit <主机> <目录> <清单> --list --project <id>` 评估分配；多机同步写 `gang=组名:人数`。
+- 多机与并行：同一台上多任务并行用 `labmon queue par <主机|pool> <清单> <N>` 调整并行数，不拆清单；窗口占满、卡还有空时看板发 `par:` 提示，照它给的 N 调（[alerts.md](alerts.md#挪法建议)）；跨主机分流用 `labmon queue new ... --env-from` 新建登记并 `labmon queue move` 挪行；加车道前先跑 `labmon worker fit <主机> <目录> <清单> --list --project <id>` 评估分配；多机同步写 `gang=组名:人数`。
 - 依赖：前后关系写 `after=` / `afterany=`，严禁在 GPU 命令里 sleep 轮询。
 - 先训练后 CPU 汇总的一条命令不必为腾显存拆成两行：用卡的进程退出满 3 分钟、同类近几次都没再回卡时 worker 自动让出这条的显存；训练、评测交替用卡的同类会被认出来不让（[worker.md「准入」](../../docs/worker.md#准入)）。仅当后段需要独立重试，或 CPU 配额要另算时才拆成两行用 `after=` 串（[alerts.md](alerts.md) `cpu_high:`）。
 - OOM 与旧峰值重置：worker 自动抬高估计，不改名、不换 tag、不拆清单；若代码修复内存/显存泄漏大幅瘦身后仍被旧历史尖峰或 OOM 下限卡住队首，用 `labmon worker reset-hist <主机|pool|all> --project <id> [--tag <tag>] [--name <任务名或前缀>]` 显式写入时间戳水印（不删 `usage.jsonl`，不影响公平份额与时长）。

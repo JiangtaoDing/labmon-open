@@ -235,7 +235,7 @@ class MpsAndDarwinQuotaTest(unittest.TestCase):
             self.assertEqual(out[0]["t0"], 1000.0)
             self.assertEqual(out[1]["t0"], out[0]["t1"])
 
-            # offers.local_cards 不对 MPS 逻辑卡建议同机多开车道
+            # local_cards 不把 MPS 逻辑卡算作能加行的卡（并行清单加行门槛与调 par 提示共用）
             cards_ok, why_lc = w.local_cards()
             self.assertIsNone(cards_ok)
             self.assertIn("MPS", why_lc)

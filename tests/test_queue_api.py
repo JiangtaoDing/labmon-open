@@ -1886,7 +1886,7 @@ class QueueRetryTest(unittest.TestCase):
                 "pool:gpu": {"id": "pool:gpu", "label": "共有池", "returned": False},
                 "colab1": {"id": "colab1", "label": "Colab", "returned": False},
             },
-            "running": set(), "prev_jobs": {}, "prev_lanes": {}, "attempts": {}, "segs": {},
+            "running": set(), "prev_jobs": {}, "prev_lanes": {}, "attempts": {}, "segs": {}, "wst": {},
         }
         raw_norm = {
             "pool:gpu": {

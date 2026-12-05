@@ -14,11 +14,12 @@ module.exports = function register(ctx) {
     // 收在红框下面默认折叠的「给实验会话的提示」里，不算告警数
     const box = h.slice(h.indexOf('<div class="alerts">'), h.indexOf("</div></div>", h.indexOf('<div class="alerts">')));
     has(box, "由实验会话换到别的在用主机", "红框里是给用户的那句（late_say）"); ok(!box.includes("labmon worker add"), "红框里不该有给会话的命令：" + box);
-    for (const s of ["alpha_probe_s9", "GPU 利用率已 15 分钟", run(P, "esc(D.rebalance.text)")]) ok(!box.includes(s), "只给实验会话的进了红框：" + s);
+    for (const s of ["alpha_probe_s9", "GPU 利用率已 15 分钟", run(P, "esc(D.rebalance.text)"), "并行窗口已占满"]) ok(!box.includes(s), "只给实验会话的进了红框：" + s);
     has(h, "⚠ 1 条告警", "告警数不算只给实验会话的");
     const ag = h.slice(h.indexOf('<details class="agal'), h.indexOf("</details>", h.indexOf('<details class="agal')));
-    has(ag, "给实验会话的提示 3 条"); ok(!/<details class="agal[^>]*\bopen\b/.test(ag), "给实验会话的提示该默认折叠");
-    for (const s of ["labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9", "GPU 利用率已 15 分钟", run(P, "esc(D.rebalance.text)")]) has(ag, s, "折叠里该有：" + s);
+    has(ag, "给实验会话的提示 4 条"); ok(!/<details class="agal[^>]*\bopen\b/.test(ag), "给实验会话的提示该默认折叠");
+    for (const s of ["labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9", "GPU 利用率已 15 分钟", run(P, "esc(D.rebalance.text)"),
+                     "labmon queue par srv-a jobs.txt 4 --project proj-a --root /data/a"]) has(ag, s, "折叠里该有：" + s);   // 调 par 提示（#671 PR3）
     ok(!ag.includes("不会在这台放行"), "两边都要的不该再进折叠");
     run(P, 'SS.set("agal", true); render()'); ok(/<details class="agal[^>]*\bopen\b/.test(app(P)), "展开过的重画后照旧展开");
     run(P, 'SS.set("agal", false); render()');

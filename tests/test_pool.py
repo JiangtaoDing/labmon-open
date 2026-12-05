@@ -749,7 +749,7 @@ members = ["alice", "bob"]
             "jobs": [{"name": "big1", "est_min": 60.0}], "done": [], "failed": [], "current": [], "lock_alive": False,
         }}}}
         snap = {"hosts": [{"id": "pool:a100", "ok": True}], "lanes": [], "jobs": [], "alerts": [], "pool": res["lists"]}
-        work = {"running": set(), "hcfg": {"pool:a100": h_pool}, "ratios": {}, "multi": set()}
+        work = {"running": set(), "hcfg": {"pool:a100": h_pool}, "ratios": {}, "multi": set(), "wst": {}}
         C._lane(qcfg, cfg, snap, raw_by_host, work, self.t + 10)
         self.assertTrue(any("pool_wait:" in a["key"] and a["key"].endswith(":nofit") for a in snap["alerts"]), snap["alerts"])
 

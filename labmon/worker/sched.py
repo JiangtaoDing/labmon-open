@@ -92,7 +92,7 @@ def cut_min(x):
 
 def acct_job(x, cs, t, t1, cap, cards=()):
     """开跑的（推演里）或留着资源的（成组成员，place）任务在快照 jobs 里的记账：显存按估计值记在选中的卡 cs 上（MB）、内存（GiB）、核数（cpu_give 封顶到该任务的上限）。
-    t、t1 是开始与预计结束（不知道为 None）。simulate 的 launch、place 的成组留资源、fit 与 offers 的 lane_room 共用。"""
+    t、t1 是开始与预计结束（不知道为 None）。simulate 的 launch、place 的成组留资源、fit 与调 par 提示（forecast.par_more）共用。"""
     return {"key": x["key"], "lane": x.get("lane") or x["key"], "name": x["name"], "project": x["project"], "t0": t, "t1": t1, "gpus": [c["uuid"] for c in cs],
             "vram": {c["uuid"]: x["vram"] * 1024 for c in cs}, "ram": x["ram"], "cpu": float(cpu_give(x["cpus"], cap, x["ngpu"], cards)),
             "excl": x["excl"], "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x["cards"]}
@@ -155,6 +155,35 @@ def ram_margin(limit_gib):
     if limit_gib < 64.0:
         return min(8.0, max(1.0, 0.125 * limit_gib))
     return max(8.0, 0.05 * limit_gib)
+
+
+def busy_cards(S):
+    """快照里有别的任务的卡 {UUID}：labmon 在跑的（占位任务不算）、旧 gpu_queue.sh 的（ext）、卡上 labmon 之外的进程（gp，保活不算：放任务前 worker 先停它）
+    与外部未归因占卡。估计只有提示值（没有实测）的 GPU 行只放不在这里面的卡、不与别的任务同卡：fit 开车道与调 par 提示（forecast.par_more）同一口径。"""
+    return ({u for j in S["jobs"] if not j["hold"] for u in j["gpus"]} | {u for j in S["ext"] for u in j.get("gpus") or []}
+            | {g["uuid"] for g in S.get("gp") or () if g.get("owner") != "keepalive"}
+            | {c["uuid"] for c in S["cards"] if c.get("unacct_busy") or c.get("unacct_mb", 0) >= _C.UNACCT_VRAM_MB})
+
+
+def solo_cards(S, x, hint, allowed, solo):
+    """估计只有提示值（没有实测，hint）的行与别的任务双向隔离（fit 开车道与调 par 提示（forecast.par_more）共用，#671 PR3）：
+    要卡的：hint 行只放空卡（busy_cards 之外）；谁都不放到这一次已分给 hint 行的卡上（solo {UUID: 任务名}，solo_note 记）；
+    不用卡的 hint 行只在这台没有 labmon 任务时放；这一次已有不用卡的 hint 行占了整台（solo 的 "" 键）就什么都不再放。
+    提示值可能远小于真用量，按它把几行叠到一张卡（或一台）上，真跑起来会爆显存、内存。返回这一行能用的卡号（None 不限、[] 放不了）。"""
+    if "" in solo:
+        return []
+    if x["ngpu"] > 0:
+        busy = busy_cards(S) if hint else ()
+        return [c["i"] for c in S["cards"] if (allowed is None or c["i"] in allowed) and c["uuid"] not in solo and c["uuid"] not in busy]
+    return [] if hint and any(not j["hold"] for j in S["jobs"]) else allowed
+
+
+def solo_note(solo, x, cs, name):
+    """solo_cards 的另一半：把这一次分给只有提示值的行 x 的卡（不用卡的记整台，"" 键）记进 solo。"""
+    if x["ngpu"] > 0:
+        solo.update({c["uuid"]: name for c in cs})
+    else:
+        solo[""] = name
 
 
 def card_free(S):
@@ -1501,7 +1530,7 @@ def cpu_fit(j, cap, util, room=None, cards=(), hist_peak=None, thread_cap=None, 
 
 
 def gpu_slack(cards, jobs, th, cap, hist=None, env_of=None, resets=None):
-    """卡吃不满是不是真有余量（fit 开车道、offers 同机多开车道共用一条规则，#35、#37）：
+    """卡吃不满是不是真有余量（fit 开车道、并行清单加行门槛（local_cards）共用一条规则，#35、#37）：
     cards [{uuid, util 近 10 分钟利用率 %（样本不够为 None）}]；jobs 在跑的（状态 running 的形状：name、gpus、est、use）；
     th 是状态的 throttle（Worker.throttle：这一段限流，门槛 THR_HOT、THR_COOL 只在 thr_step；没在限流为 None）；cap 记账上限（cpu_cap）；
     hist 与 env_of 可选，传给 job_thread_cap / cpu_higher_peak 与 cpu_fit 保持唯一口径，避免锁线程或加核无效的单线程任务阻拦同卡开新车道（#286）。
