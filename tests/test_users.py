@@ -1704,6 +1704,7 @@ class AdminIsolation479Test(UsersBase):
                     "queues": [{"project": "my-proj", "root": "/r", "jobs": "j.txt", "dur": dict(raw_dur)}],
                     "offers": [{"project": "my-proj"}],
                     "pool_heads": {"pool|/r|j.txt": {"project": "my-proj"}},
+                    "shared_room": {"cards": [[0, int(T0), 40960, 0]], "jobs": [[int(T0) + 60, None, "secret-tag"]], "tags": {"secret-tag": 1}},
                     "reg_idle": {"k": {"since": int(T0)}},
                     "dep_miss": [["my-proj", "d1", int(T0)]],
                 },
@@ -1715,7 +1716,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual(len(h["done"]), 20)
         self.assertEqual([r["name"] for r in h["done"]], [f"j{i}" for i in range(5, 25)])
         self.assertEqual(h["status"]["queues"][0]["dur"], {"run_now": 12.5})
-        for k in ("offers", "pool_heads", "reg_idle", "dep_miss"):
+        for k in ("offers", "pool_heads", "reg_idle", "dep_miss", "shared_room"):
             self.assertNotIn(k, h["status"])
         # 原始快照未被原地修改
         self.assertEqual(len(snap["hosts"][0]["done"]), 35)
@@ -1724,7 +1725,7 @@ class AdminIsolation479Test(UsersBase):
         # 管理员视图同样剔除 notice_groups 与后端内部字段
         v_adm = U.view(boss, snap)
         self.assertNotIn("notice_groups", v_adm)
-        for k in ("offers", "pool_heads", "reg_idle", "dep_miss"):
+        for k in ("offers", "pool_heads", "reg_idle", "dep_miss", "shared_room"):
             self.assertNotIn(k, v_adm["hosts"][0]["status"])
 
     def test_admin_pool_vis_550_no_cross_contamination_and_immutable_snap(self):

@@ -38,7 +38,7 @@ from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_du
 from .fleet import worker_fresh
 from .health import link_step
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, consumes, is_hold, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, consumes, event_sched, is_hold, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
 HERE = Path(__file__).resolve().parent
@@ -306,7 +306,7 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
 def ephemeral_plans(jobs: list[dict], t: float, par: int = 1) -> dict:
     """临时实例车道排队任务的推演输入（#674、#684）：临时实例没有 worker 推演，客户端 batch 按上报顺序补位，最多 par 路同时跑。
     par 个槽位：在跑的各占一个、到它的预计结束空出，其余从现在起空着；排队的按顺序放进最早空出的槽位，按估时 dur_min 占用，
-    返回 {任务: {"t0", "t1"}} 交给 _queued_times（par=1 时对齐，par>1 时照搬）。
+    返回 {任务: {"t0", "t1"}} 交给 _queued_times（par=1 时对齐，par>1 时照搬）。按离散事件推进，与算力池积压推演同一个核心（worker.pure.event_sched）。
     在跑的推演不出结束（准备阶段 eta_ts 为空；没估时也没进度时 _job_times 写 eta_source「无估时」、eta_ts 只是占位的现在）
     或排到的这条没估时，从这条起都不排（不画、全部完成按未知算）。"""
     ends = [None if j.get("eta_source") == "无估时" else j.get("eta_ts") for j in jobs if j["status"] == "running"]
@@ -314,17 +314,21 @@ def ephemeral_plans(jobs: list[dict], t: float, par: int = 1) -> dict:
         return {}
     par = max(1, par)
     slots = sorted(ends)[:par] + [t] * (par - len(ends))     # 在跑的比 par 多（没报 par 的旧客户端）时只取最早结束的 par 路
-    out = {}
-    for j in jobs:
-        if j["status"] != "queued":
-            continue
-        d = j.get("dur_min")
-        if not d:
-            break
-        k = min(range(len(slots)), key=slots.__getitem__)
-        s = slots[k]
-        out[j["id"]] = {"t0": s, "t1": s + d * 60}
-        slots[k] = s + d * 60
+    out, L = {}, {"left": [j for j in jobs if j["status"] == "queued"]}
+
+    def step(L, now, push):
+        d = L["left"][0].get("dur_min")
+        if not d:                             # 没估时：从这条起都不排
+            L["left"] = []
+            return False
+        k = min(range(par), key=slots.__getitem__)
+        if slots[k] > now:
+            return False
+        out[L["left"].pop(0)["id"]] = {"t0": now, "t1": now + d * 60}
+        slots[k] = now + d * 60
+        push(slots[k])
+        return True
+    event_sched(min(slots), [L], step, slots)  # 时钟从最早空出的槽位起（在跑的超时没报完时可早于现在，同原来按槽位时刻排）
     return out
 
 

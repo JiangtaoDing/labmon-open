@@ -1729,6 +1729,8 @@ def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
 
 
 VIEW_DONE_MAX = 20          # 视图层每台主机最多下发最近 20 条已完成记录（覆盖首页 10 条与主机页 15 条，不改落盘快照，#518）
+# 视图层剥离的 worker 状态内部字段（前端零消费，#518；shared_room 是给积压推演机的容量快照，带本机 plan 各行的名称、记账、tag 与时刻，#671 PR2）：管理员与成员视图共用
+VIEW_INTERNAL = ("dep_miss", "offers", "reg_idle", "pool_heads", "shared_room")
 VIEW_LITE_OCC_DAYS = 2      # HTTP 轻量化总览视图默认内联近 48 小时占用（完整 7 天经 /api/overview/occ.json 按需拉取，#528）
 
 
@@ -1768,7 +1770,7 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     - 管理员查看可见的公共/算力池/本人主机（admin=True 且 keep_others 不为 False）：
       保留各人各项目的真实在跑/排队/等待/推演/已完成/gpu_procs/share/overrides/work_disk/borrow 明细，不脱敏为他人占用；
       若传入 exclude_projs（仅在隐藏私有主机/他人个人共享机上运行的项目），从跨主机汇总的 status.share 中裁剪这些私有项目记账；
-    - 两者均在视图层剥离前端零消费的后端内部字段（status.offers / status.pool_heads / status.reg_idle / status.dep_miss）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
+    - 两者均在视图层剥离前端零消费的后端内部字段（VIEW_INTERNAL：status.offers / pool_heads / reg_idle / dep_miss / shared_room）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
     - lite=True（HTTP 视图）剥离单机 24h 曲线 series（原非空时标 series_omitted=True，由 /api/host/<id>/series.json 按需拉取），
       status.plan / status.todo 换成汇总（_lite_plan_todo，#603）；
     - 绝不原地修改共享 snap 及其嵌套结构。"""
@@ -1821,10 +1823,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
             nst["plan"] = dict(st["plan"])
         if isinstance(st.get("voided"), list):
             nst["voided"] = [v for v in st["voided"] if isinstance(v, dict)]
-        nst.pop("dep_miss", None)
-        nst.pop("offers", None)
-        nst.pop("reg_idle", None)
-        nst.pop("pool_heads", None)
+        for k in VIEW_INTERNAL:
+            nst.pop(k, None)
         if isinstance(st.get("disk"), dict):
             nst["disk"] = {**st["disk"], "now": None}
         if exclude_projs and isinstance(st.get("share"), dict):
@@ -1913,10 +1913,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     if isinstance(st.get("shared_lists"), list):   # 算力池共享清单（#581）每项带项目名与清单路径：只留本人项目的
         nst["shared_lists"] = [x for x in st["shared_lists"] if isinstance(x, dict) and x.get("project") in own_set]
     # 前端零消费的后端内部字段在视图层彻底剔除（落盘 snapshot.json 不受影响，#518）
-    nst.pop("dep_miss", None)
-    nst.pop("offers", None)
-    nst.pop("reg_idle", None)
-    nst.pop("pool_heads", None)
+    for k in VIEW_INTERNAL:
+        nst.pop(k, None)
     if isinstance(st.get("throttle"), dict):
         th = dict(st["throttle"])
         if isinstance(th.get("over"), list):

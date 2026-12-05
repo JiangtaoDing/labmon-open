@@ -1158,10 +1158,10 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#算力池">fleet.md「算力池」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md">api.md</a></p>
     </div></details>
-    <p class="prose"><b>共享队列：池内各台逐行认领。</b>池的「调度方式」切到共享队列（<code>shared = true</code>）后，池里的清单不再整条落到一台：池内各台 worker 在清单旁的短锁里逐行认领，<code>par=N</code> 是全池合计同时跑几行（缺省 1 仍串行），行序只作领取先后，严格先后写 <code>after=</code>。还没认领的行全池只由一台“积压推演机”推一次，项目页仍是一条车道，在跑的行写由哪台认领。别的成员领不到行（剩下的都被认领了，或全池已跑满 <code>par</code>）是清单在正常跑，总览不列进「队列受阻」；认领它的主机失联、那一行冻结时由项目页的「冻结」与推演排不上的原因说明。同一共享盘上借来的服务器按借用项目一起逐行认领（<code>par</code> 照样是全部认领者合计），给对方留的、对方回来用、约定前跑不完的不领；要还了起只把在跑的跑完、在锁里收尾，剩下的池接着领。共享清单的行不出挪法建议，去处在开跑时由各台的真放行定。</p>
+    <p class="prose"><b>共享队列：池内各台逐行认领。</b>池的「调度方式」切到共享队列（<code>shared = true</code>）后，池里的清单不再整条落到一台：池内各台 worker 在清单旁的短锁里逐行认领，<code>par=N</code> 是全池合计同时跑几行（缺省 1 仍串行），行序只作领取先后，严格先后写 <code>after=</code>。还没认领的行每个池只由一台“积压推演机”推一次（池里几条共享清单一起推，同一台的卡只算一份）：各台报自己的资源快照与本机计划里还没跑完的各行（卡与显存、内存、CPU、独占、tag、截止），它把这些原样交给真放行同一套准入规则，判各台在每个时刻放不放得下（只往本机计划留下的空当里放），按“最早放得下的那台领下一行”把各台合起来推，池的预计完工按多台一起领来算，项目页仍是一条车道，在跑的行写由哪台认领。别的成员领不到行（剩下的都被认领了，或全池已跑满 <code>par</code>）是清单在正常跑，总览不列进「队列受阻」；认领它的主机失联、那一行冻结时由项目页的「冻结」与推演排不上的原因说明。同一共享盘上借来的服务器按借用项目一起逐行认领（<code>par</code> 照样是全部认领者合计），给对方留的、对方回来用、约定前跑不完的不领；要还了起只把在跑的跑完、在锁里收尾，剩下的池接着领。共享清单的行不出挪法建议，去处在开跑时由各台的真放行定。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 210" role="img" aria-label="共享清单登记在池伪主机的 shared 目录；主机 A、B 在清单锁里逐行认领，全池同时最多 par 行；还没认领的积压只由下一行最早能起的那台积压推演机推一次（10 分钟滞回）；认领它的主机失联时那一行冻结，结果未知的行待核验，都等项目方 labmon queue retry">
+        <svg viewBox="0 0 760 210" role="img" aria-label="共享清单登记在池伪主机的 shared 目录；主机 A、B 在清单锁里逐行认领，全池同时最多 par 行；还没认领的积压每个池只由一台积压推演机按各台报的容量、用准入规则一起推一次（最早放得下的领下一行）；认领它的主机失联时那一行冻结，结果未知的行待核验，都等项目方 labmon queue retry">
           <defs>
             <marker id="ash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -1176,7 +1176,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
           <text class="s" x="304" y="72">核对没被领走、全池未满 par</text>
           <rect class="node" x="292" y="100" width="190" height="56" rx="6"/>
           <text class="t" x="304" y="122">主机 B · 积压推演机</text>
-          <text class="s" x="304" y="142">下一行最早能起 · 10 分钟滞回</text>
+          <text class="s" x="304" y="142">合各台容量 · 最早放得下的领下一行</text>
           <path class="edge" d="M216,62 H288" marker-end="url(#ash)"/>
           <path class="edge" d="M216,124 H288" marker-end="url(#ash)"/>
           <rect class="band" x="520" y="30" width="224" height="126" rx="6"/>
