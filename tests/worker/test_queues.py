@@ -375,8 +375,8 @@ class DepsTest(UnitBase):
 
 
 class PoolListTest(UnitBase):
-    """交给算力池的清单（#24）：worker add --host pool 登记在共享盘 HOME/hosts/pool/queues/（池没有 worker、没有状态）；
-    收的清单有限制，停法缺省 term；别处 after= 等池里的行算还会跑，不报找不到。"""
+    """交给算力池的清单（#24）：worker add --host pool 登记在共享盘 HOME/hosts/pool/shared/（#671 PR4a 起池只用共享队列，池内各台逐行认领）；
+    收的清单有限制（不收 --gpus 与成组）；清单还有行在跑时，跑它的主机得能按共享的规矩收尾才收。"""
 
     def setUp(self):
         super().setUp()
@@ -389,16 +389,30 @@ class PoolListTest(UnitBase):
             rc = self.m.main(["add", self.q["root"], jobs, "--host", "pool", "--project", "pa", *extra])
         return rc, out.getvalue()
 
-    def regs(self):
-        return [json.loads(f.read_text()) for f in (self.hosts.home / "hosts" / "pool" / "queues").glob("*.json")]
+    def regs(self, sub="shared"):
+        return [json.loads(f.read_text()) for f in (self.hosts.home / "hosts" / "pool" / sub).glob("*.json")]
+
+    def test_cur_lock_takes_list_lock_for_every_list(self):
+        # #671 PR4a（Codex 审查）：清单随时可能被 worker add 交给池，放它的那台这一轮还拿着改登记前的队列对象（没有 pool、shared）收尾，
+        # 池内别的主机已在清单短锁里认领：整条清单改 current 也一律在这把锁里（不再只锁池放过来的），目录写不了时照旧不加锁
+        from labmon.worker import queue as WQ
+        with mock.patch.object(WQ._C, "flock", side_effect=lambda *a, **k: contextlib.nullcontext()) as fl:
+            with WQ.cur_lock(self.q):
+                pass
+        fl.assert_called_once_with(self.q["jobs_path"], required=False)
+        with mock.patch.object(WQ._C, "flock") as fl, mock.patch.object(WQ.os, "access", return_value=False):
+            with WQ.cur_lock(self.q):
+                pass
+        fl.assert_not_called()
 
     def test_add_pool_keeps_stop_and_allows_boundary_hold(self):
         # #87、#212：共有型算力池不再强改 --stop term，允许默认 boundary 与占位任务 hold_*
         rc, out = self.add()
         self.assertEqual(rc, 0, out)
         reg, = self.regs()
-        self.assertEqual((reg["project"], reg.get("stop")), ("pa", None))
+        self.assertEqual((reg["project"], reg.get("stop"), reg.get("pool")), ("pa", None, None))
         self.assertIsNone(reg.get("gpus"))
+        self.assertEqual(self.regs("queues"), [])                                  # 不再写池待放目录
         rc, out = self.add("--stop", "boundary")
         self.assertEqual(rc, 0, out)
         Path(self.q["jobs_path"]).write_text("hold_wait|sleep 1\n")
@@ -416,95 +430,46 @@ class PoolListTest(UnitBase):
         self.assertIn("成组", out)
         self.assertEqual(self.regs(), [])
 
-    def test_after_pool_row_waits_not_missing(self):
-        # t 上的 B 等池里的 A：池目录里登记着、A 还没跑，算还会跑；满 DEP_MISS_S 也不报找不到，原因写在池里等
+    def test_add_pool_writes_shared_and_drops_old_copies(self):
+        # #671 PR4a：登记到池只写共享目录；同一条清单在池待放目录或某台上的旧登记一并搬走（同一个文件名，状态目录不变）
+        old = self.hosts.register("pool", "p", "pa")
+        self.assertEqual(old.parent.name, "queues")
+        on_t = self.hosts.register("t", "p", "pa")
+        for f in (old, on_t):                     # 都是这次之前登记的（同一秒里登记，按修改时间认先后）
+            os.utime(f, (time.time() - 60, time.time() - 60))
         rc, out = self.add()
         self.assertEqual(rc, 0, out)
-        qb, = self.hosts.queues({"b": ["B|true   # gpus=0 after=A"]}, "pa")
-        self.w.tick([qb], True)
-        st = json.loads(Path(self.w.p.status).read_text())
-        (x,) = [x for x in st["waiting"] if x["name"] == "B"]
-        self.assertIn("在算力池里等着放到某台", x["why"])
-        self.hosts.advance(self.m.DEP_MISS_S + 1)
-        self.w.peer_t = 0
-        self.w.tick([qb], False)
-        st = json.loads(Path(self.w.p.status).read_text())
-        (x,) = [x for x in st["waiting"] if x["name"] == "B"]
-        self.assertNotEqual(x.get("dep"), "missing")
-        self.assertEqual(self.events("dep"), [])
-        self.assertEqual(self.w.running, {})
+        self.assertEqual([r["project"] for r in self.regs()], ["pa"])
+        self.assertFalse(old.exists())
+        self.assertFalse(on_t.exists())
+        self.assertEqual([f.name for f in (self.hosts.home / "hosts" / "pool" / "shared").glob("*.json")],
+                         [self.m.qslug(self.q["root"], "jobs/q.txt") + ".json"])
 
-
-    def test_pool_heads_dep(self):
-        # #25：worker 状态的 pool_heads 给看板池清单的队首、还剩几行、依赖满足没有（按这台的 dep_state：别的主机还在跑的算 wait）、暂停；
-        # 跑完的不列（旧代码状态里没有 pool_heads）
-        Path(self.q["jobs_path"]).write_text("A|true   # gpus=1 after=X\nA2|true   # gpus=1\n")
+    def test_add_pool_refuses_while_unready_host_runs_rows(self):
+        # #671 PR4a：清单还有行在 o 上跑、o 的 worker 不会按共享的规矩收尾（旧版、或不领这个池）：不收，原来的登记不动；
+        # o 升级并领这个池以后照收，在跑的行原样跑；已归还的主机不等
+        on_o = self.hosts.register("o", "p", "pa")
+        Path(self.q["state"], "current").write_text("A %d %s o\n" % (dead_pid(), self.m.now_str()))
+        self.hosts.status("o")
+        rc, out = self.add()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("主机 o worker 还没升级", out)
+        self.assertIn("这条清单还有行在跑", out)
+        self.assertTrue(on_o.exists())
+        self.assertEqual(self.regs(), [])
+        self.hosts.status("o", caps=["shq1"], shared_pools=["h100"])
+        rc, out = self.add()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("不会读这条共享清单", out)
+        Path(self.w.p.returned).write_text(json.dumps({"hosts": ["o"]}))           # 看板说 o 已归还：它的行由池内成员代收
         rc, out = self.add()
         self.assertEqual(rc, 0, out)
-        qx, = self.hosts.queues({"x": ["X|true   # gpus=0"]}, "pa")
-        self.hosts.status("o", running=[running_job("X", "pa", root=qx["root"])],
-                          todo=[{"project": "pa", "root": qx["root"], "queue": "jobs/q.txt", "jobs": ["X"], "deps": {}, "held": None}])
-        self.w.tick([], True)
-        st = json.loads(Path(self.w.p.status).read_text())
-        k = "pool|%s|jobs/q.txt" % os.path.normpath(self.q["root"])
-        h = st["pool_heads"][k]
-        self.assertEqual((h["head"], h["n"], h["held"]), ("A", 2, None))
-        self.assertEqual(h["dep"][0], "wait")
-        Path(self.q["state"], "A.done").write_text("")
-        self.w.peer_t = 0
-        self.w.tick([], False)
-        h = json.loads(Path(self.w.p.status).read_text())["pool_heads"][k]
-        self.assertEqual((h["head"], h["n"], h["dep"]), ("A2", 1, None))
-        Path(self.q["state"], "A2.done").write_text("")
-        self.w.peer_t = 0
-        self.w.tick([], False)
-        h = json.loads(Path(self.w.p.status).read_text())["pool_heads"][k]      # 都跑完了照样列（#86）：head 为 null
-        self.assertEqual((h["head"], h["n"], h["dep"]), (None, 0, None))
-
-
-    def test_pool_heads_par_window(self):
-        # Codex 审 #159 第四轮：池里的并行清单（par=2）A after=B 在前、B 独立：队首取窗口里依赖满足的 B，不把 A 判成 B 排在它后面的环、挡住整条
-        Path(self.q["jobs_path"]).write_text("# labmon: par=2\nA|true   # gpus=1 after=B\nB|true   # gpus=1\n")
-        rc, out = self.add()
-        self.assertEqual(rc, 0, out)
-        self.w.tick([], True)
-        k = "pool|%s|jobs/q.txt" % os.path.normpath(self.q["root"])
-        h = json.loads(Path(self.w.p.status).read_text())["pool_heads"][k]
-        self.assertEqual((h["head"], h["n"], h["dep"]), ("B", 2, None))
-
-    def test_pool_todo_multi_pool_readd_wakes_sleeping(self):
-        # Codex P2：同 worker_home 下存在多个池目录时，各池目录登记缓存相互独立；
-        # 池清单跑空满 2 天进入 sleeping 后，删除 .done 并重新 worker add 必须触发 changed=True 立即唤醒，不被另一池目录清空缓存。
-        out = io.StringIO()
-        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
-            rc = self.m.main(["add", self.q["root"], "jobs/q.txt", "--host", "pool:a100", "--project", "pa"])
-        self.assertEqual(rc, 0, out.getvalue())
-        # 同时存在第二个合法池目录（哪怕空着，rtx4090 排在 a100 之后）
-        (self.hosts.home / "hosts" / "pool:rtx4090" / "queues").mkdir(parents=True, exist_ok=True)
-        for name in ("A", "A2"):
-            Path(self.q["state"], f"{name}.done").write_text("")
-        self.w.peer_t = 0
-        self.w.tick([], True)
-        self.hosts.advance(self.m.IDLE_REG_S + 10)
-        self.w.peer_t = 0
-        self.w.tick([], False)
-        k = "pool:a100|%s|jobs/q.txt" % os.path.normpath(self.q["root"])
-        st = json.loads(Path(self.w.p.status).read_text())
-        self.assertTrue(st["pool_heads"][k].get("sleeping"), st["pool_heads"])
-        # 删除 .done 并重新 worker add（不改清单文件），应立刻唤醒
-        Path(self.q["state"], "A.done").unlink()
-        self.hosts.advance(2)
-        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
-            rc = self.m.main(["add", self.q["root"], "jobs/q.txt", "--host", "pool:a100", "--project", "pa"])
-        self.assertEqual(rc, 0, out.getvalue())
-        self.w.peer_t = 0
-        self.w.tick([], False)
-        h = json.loads(Path(self.w.p.status).read_text())["pool_heads"][k]
-        self.assertFalse(h.get("sleeping"), h)
-        self.assertEqual((h["head"], h["n"]), ("A", 1))
+        self.assertFalse(on_o.exists())
+        self.assertEqual(len(self.regs()), 1)
+        self.assertTrue(Path(self.q["state"], "current").read_text().startswith("A "))   # 在跑的行不动
 
     def test_fit_list_read_failure_returns_error(self):
-        # Codex P2：清单文件存在但读取失败（_jobs_ok=False）时，fit --list --json 返回非 0 错误，绝不返回退出码 0 + head=null 误判为已完成。
+        # Codex P2：清单文件存在但读取失败（_jobs_ok=False）时，fit --list 返回非 0 错误，不当成没有要跑的行。
         self.w.tick([], True)
         cmod = self.m.fit_list.__globals__["_C"]
         orig_read = cmod.read
@@ -517,14 +482,13 @@ class PoolListTest(UnitBase):
         out = io.StringIO()
         with mock.patch.object(cmod, "read", side_effect=fail_jobs), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
-            rc = self.m.fit_list(self.w.p, self.q["root"], "jobs/q.txt", "pa", [self.w.host], as_json=True)
+            rc = self.m.fit_list(self.w.p, self.q["root"], "jobs/q.txt", "pa", [self.w.host])
         self.assertEqual(rc, 2, out.getvalue())
-        self.assertNotIn('"head": null', out.getvalue())
 
 
 class SharedBoundaryTest(UnitBase):
     """算力池共享队列的逻辑身份与协议边界（#581 PR1）：登记在 hosts/<池伪主机 id>/shared/，旧的扫法（hosts/*/queues）看不到，
-    worker 不当普通清单放行、不进池待放；登记目录表（reg_dirs）把它算一处，查状态目录冲突与搬登记都认得；current 第 6 段 a<N> 与 .verify 标记读得出。"""
+    不领这个池的 worker 不当普通清单放行；登记目录表（reg_dirs）把它算一处，查状态目录冲突与搬登记都认得；current 第 6 段 a<N> 与 .verify 标记读得出。"""
 
     def setUp(self):
         super().setUp()
@@ -566,7 +530,7 @@ class SharedBoundaryTest(UnitBase):
         self.assertIsNone(self.m.run_elsewhere("t", self.q, cur[0], set()))
 
     def test_next_jobs_skips_verify(self):
-        # 待核验（.verify）的行不进窗口：清单切回整条调度后同样不重跑，等 queue retry
+        # 待核验（.verify）的行不进窗口，等 queue retry
         Path(self.q["state"], "j1.verify").write_text(json.dumps({"attempt": 1, "host": "o"}))
         self.assertEqual([j["name"] for j in self.m.next_jobs(self.q)], ["j2"])
         raw = P.queue_gpu_queue({"root": self.q["root"], "jobs": "jobs/q.txt", "me": "t"})
@@ -581,20 +545,14 @@ class SharedBoundaryTest(UnitBase):
         self.assertNotIn("attempt", c)
 
     def test_shared_registration_invisible_to_worker(self):
-        # 协议边界：共享目录里的登记不是本机登记、也不是池待放（pool_todo 只扫 hosts/*/queues），worker 不放行、不列队首
+        # 协议边界：共享目录里的登记不是本机登记；这台不领这个池（sched.json 没有 pool）就不放行
         self.shared_reg()
-        self.hosts.register("pool:a100", "s", "pa").unlink()      # 池伪主机目录在、queues 空
         self.w.tick(self.w.registry(), True)
         st = json.loads(Path(self.w.p.status).read_text())
         self.assertEqual(self.w.running, {})
         self.assertEqual(st["queues"], [])
-        self.assertEqual(st.get("pool_heads") or {}, {})
+        self.assertNotIn("pool_heads", st)                         # #671 PR4a 起不再写池队首
         self.assertFalse(Path(self.q["state"], "current").exists())
-        # 对照：同一条清单登记在 hosts/pool:a100/queues（整条交给池）时池队首照常列出
-        self.hosts.register("pool:a100", "s", "pa")
-        self.w.peer_t = 0
-        self.w.tick(self.w.registry(), False)
-        self.assertEqual(len(json.loads(Path(self.w.p.status).read_text())["pool_heads"]), 1)
 
     def test_reg_dirs_and_state_conflict_see_shared(self):
         # 共享目录也算一处登记：别的清单共用它的状态目录被拒，提示写明在哪个池的共享队列里
@@ -704,7 +662,7 @@ class SharedClaimTest(UnitBase):
         self.assertEqual(q["par"], 2)                                                  # 不改这一轮的 q（车道 key 照这一轮的 par）
 
     def test_inplace_converted_row_finishes_under_lock(self):
-        # 整条时 t 放的行（旧行，没有 attempt），pool-mode 转成共享后跑完：这一轮开头收尾时就按共享的规矩在清单锁内收尾，
+        # 整条时 t 放的行（旧行，没有 attempt），pool-migrate 转成共享后跑完：这一轮开头收尾时就按共享的规矩在清单锁内收尾，
         # 不用整条清单不加锁的 drop_current（池内别的主机正在同一把锁里认领，不加锁的读改写会吞掉对方刚写的认领行）
         q, = self.hosts.queues({"s": ["j1|true   # gpus=0", "j2|true   # gpus=0"]}, "pa")
         d = self.hosts.home / "hosts" / "t" / "queues"
@@ -721,7 +679,7 @@ class SharedClaimTest(UnitBase):
         (k, j), = self.w.running.items()
         self.assertEqual((j["name"], j.get("attempt"), bool(j["q"].get("shared"))), ("j1", None, False))
         self.wait_gone(j["pid"])
-        self.assertEqual([m["project"] for m in self.pool_mode("shared")[1]["moved"]], ["pa"])
+        self.assertEqual([m["project"] for m in self.migrate()[1]["moved"]], ["pa"])
         calls, real_settle, real_drop = [], self.m.queue.settle, self.m.queue.drop_current
 
         def spy(tag, real):
@@ -740,7 +698,7 @@ class SharedClaimTest(UnitBase):
         self.assertEqual(sorted((j["name"], j["attempt"]) for j in self.w.running.values()), [("j1", 1), ("j2", 1)])
         self.assertEqual(sorted(l.split()[0] + " " + " ".join(l.split()[2:]) for l in self.cur(q)), ["j1 t a1", "j2 t a1"])
         self.assertEqual(st["caps"], ["shq1", "shq2"])
-        self.assertEqual(st["queues"], [])                                           # 不进 queues：看板 pool.tick 不当整条清单撤离
+        self.assertEqual(st["queues"], [])                                           # 不进 queues：共享清单另列在 shared_lists
         self.assertEqual([(x["jobs"], x["pool"], x["par"]) for x in st["shared_lists"]], [("jobs/q.txt", "a100", 2)])
         so = self.tick(self.o)
         self.assertEqual(self.o.running, {})                                         # 全池已跑满 par=2：o 不认领
@@ -1137,13 +1095,14 @@ class SharedClaimTest(UnitBase):
             Path(self.w.p.sched).write_text(json.dumps(sched))
             self.assertEqual(self.w.registry(), [], sched)
 
-    def pool_mode(self, mode):
+    def migrate(self):
+        """pool-migrate（#671 PR4a，看板部署后一次迁移）：返回 (退出码, 那行 JSON 摘要)。"""
         out = io.StringIO()
         with mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
-            rc = self.m.main(["pool-mode", mode, "--host", "pool:a100"])
+            rc = self.m.main(["pool-migrate", "--host", "pool:a100"])
         return rc, json.loads(out.getvalue().strip().splitlines()[-1])
 
-    def test_pool_mode_round_trip_keeps_running_rows(self):
+    def test_pool_migrate_keeps_running_rows(self):
         qa, qb, qc, qd, qe = self.hosts.queues({n: [n + "1|true"] for n in "abcde"})
         hd = self.hosts.home / "hosts"
 
@@ -1165,7 +1124,7 @@ class SharedClaimTest(UnitBase):
         self.hosts.status("t", caps=["shq1"], shared_pools=["a100"])
         self.hosts.status("o")
         self.hosts.status("g", caps=["shq1"], shared_pools=[])
-        rc, res = self.pool_mode("shared")
+        rc, res = self.migrate()
         self.assertEqual(rc, 0)
         self.assertEqual(sorted(m["project"] for m in res["moved"]), ["a", "b"])
         why = {s["project"]: s["why"] for s in res["skipped"]}
@@ -1176,14 +1135,13 @@ class SharedClaimTest(UnitBase):
         self.assertEqual(len(list((hd / "pool:a100" / "shared").glob("*.json"))), 2)
         self.assertEqual(len(list((hd / "t" / "queues").glob("*.json"))), 1)         # 只剩 t 自己的 d
         self.assertEqual(len(list((hd / "g" / "queues").glob("*.json"))), 1)         # g 那条先不搬
-        self.assertEqual(self.pool_mode("shared")[1]["moved"], [])                   # 幂等
-        rc, res = self.pool_mode("whole")                                            # 关回整条：共享登记搬回池待放目录
-        self.assertEqual(sorted(m["project"] for m in res["moved"]), ["a", "b"])
-        self.assertEqual(list((hd / "pool:a100" / "shared").glob("*.json")), [])
-        self.assertEqual(len(list((hd / "pool:a100" / "queues").glob("*.json"))), 2)
-        self.assertEqual(Path(qb["state"], "current").read_text(), cur_b)
+        self.assertEqual(self.migrate()[1]["moved"], [])                             # 幂等
+        self.assertEqual(list((hd / "pool:a100" / "queues").glob("*.json")), [])     # 池待放目录搬空了
+        with self.assertRaises(SystemExit):                                        # 旧子命令 pool-mode 已删
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.m.main(["pool-mode", "shared", "--host", "pool:a100"])
 
-    def test_pool_mode_skips_when_current_unreadable(self):
+    def test_pool_migrate_skips_when_current_unreadable(self):
         # current 读不了（不是没有）：在跑行在哪几台说不准，这条先不搬
         q, = self.hosts.queues({"a": ["a1|true"]})
         d = self.hosts.home / "hosts" / "o" / "queues"
@@ -1193,21 +1151,20 @@ class SharedClaimTest(UnitBase):
         Path(q["state"], "current").write_text("a1 %d %s o\n" % (dead_pid(), self.m.now_str()))
         self.hosts.status("o", caps=["shq1"], shared_pools=["a100"])
         with read_eio(os.sep + "current"):
-            rc, res = self.pool_mode("shared")
+            rc, res = self.migrate()
         self.assertEqual(res["moved"], [])
         self.assertIn("current 读不了", res["skipped"][0]["why"])
         self.assertEqual(res["skipped"][0]["kind"], "state")
-        # 真实上游：这份摘要经看板对账写进池卡（池成员都看得到）：只写归类后的原因，不带原文里的清单路径与系统报错
+        # 真实上游：这份摘要经看板写进池卡（池成员都看得到）：只写归类后的原因，不带原文里的清单路径与系统报错
         from labmon import pool as PL
-        pcfg = {"host_id": "pool:a100", "label": "池", "shared": True, "active_hosts": ["o"]}
+        pcfg = {"host_id": "pool:a100", "label": "池", "active_hosts": ["o"]}
         whole = [{"host": "o", "queues": [{"root": q["root"], "jobs": "jobs/q.txt", "project": q["project"], "pool": "a100"}]}]
-        by = {"o": {"id": "o", "worker_up": True, "status": {"t": 1, "caps": ["shq1"], "shared_pools": ["a100"]}}}
-        m, _ = PL._mode_step("a100", pcfg, whole, by, 1000.0, can_act=True, mode_at={}, mode_fn=lambda pc, w: res)
-        self.assertEqual(m["why"], "1 条清单这次先不搬：清单的状态目录读不了")
-        self.assertNotIn(q["root"], m["why"])
-        self.assertEqual(self.pool_mode("shared")[1]["moved"][0]["project"], q["project"])
+        with mock.patch.object(PL, "log"):
+            m = PL._migrate_step("a100", pcfg, whole, 1000.0, can_act=True, migrate_at={}, migrate_fn=lambda pc: res)
+        self.assertEqual(m, {"left": 1, "why": "这次先不搬：清单的状态目录读不了"})
+        self.assertEqual(self.migrate()[1]["moved"][0]["project"], q["project"])
 
-    def test_pool_mode_checks_owner_host(self):
+    def test_pool_migrate_checks_owner_host(self):
         # 落到 o 的池清单此刻没有在跑的行（current 空），但 o 的 worker 还是旧版：转换那一刻 o 可能正按整条的办法放新的一行，先不搬；
         # 落到已归还主机 r 上的不等它
         qa, qb = self.hosts.queues({n: [n + "1|true"] for n in "ab"})
@@ -1218,7 +1175,7 @@ class SharedClaimTest(UnitBase):
             (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": q["project"], "pool": "a100"}))
         self.hosts.status("o")
         Path(self.w.p.returned).write_text(json.dumps({"hosts": ["r"]}))
-        rc, res = self.pool_mode("shared")
+        rc, res = self.migrate()
         self.assertEqual([m["project"] for m in res["moved"]], ["b"])
         self.assertEqual([(s["project"], s["why"]) for s in res["skipped"]], [("a", "主机 o worker 还没升级（状态里没有 shq1）")])
 
@@ -1360,7 +1317,7 @@ class SharedBacklogTest(UnitBase):
         sx = self.tick(x)
         self.assertFalse([j for o in sx.get("offers") or [] for j in o.get("jobs") or [] if j.get("root") == q["root"]])
         for h, s in (("t", st), ("o", so)):
-            self.assertEqual(x.proj_lanes(h, s["todo"], s["plan"], {}, include_pool=True), [])
+            self.assertEqual(x.proj_lanes(h, s["todo"], s["plan"], {}), [])
 
     def test_verify_rows_not_offered_nor_block_batch_end(self):
         # 待核验的行（.verify）：依赖照样按还会跑认（todo 列着），但推演不排它（项目方重试前不会跑）。独立审计 N3：以前 proj_lanes 在推演里找不到它，
@@ -1377,7 +1334,7 @@ class SharedBacklogTest(UnitBase):
         from labmon import pool as PO
         hosts = [{"id": "t", "status": st}, {"id": "o", "status": so}]
         pc = {"hosts": ["t", "o"]}
-        self.assertEqual(PO._shared_stats("a100", pc, {h["id"]: h for h in hosts})["backlog"], 2)
+        self.assertEqual(PO._shared_stats("a100", pc, {h["id"]: h for h in hosts}, [])["backlog"], 2)
 
     def test_outside_after_shared_backlog_row_uses_backlog_host_plan(self):
         # 池外主机 x 的行 after= 共享清单还没认领的行 j5：预计何时满足取积压推演机（t）plan 里的那一条。独立审计 N4：以前按 dep_where
@@ -1493,7 +1450,7 @@ class SharedBacklogTest(UnitBase):
         why = " ".join(str(w.get("why")) for w in st["waiting"])
         self.assertNotIn("找不到", why)
         self.assertEqual([e for e in self.events() if "找不到" in (e.get("msg") or "")], [])
-        self.assertEqual(self.w.proj_lanes("t", st["todo"], st["plan"], {}, include_pool=True), [])   # 共享清单不出挪法（#671）
+        self.assertEqual(self.w.proj_lanes("t", st["todo"], st["plan"], {}), [])   # 共享清单不出挪法（#671）
 
     def test_shared_lists_never_offered(self):
         # 共享清单（#581）的行由各消费者逐行认领，去处在开跑时由真放行定：同池成员、池外主机都不拿它出挪法（#671 起池外也不出，
@@ -1503,8 +1460,8 @@ class SharedBacklogTest(UnitBase):
         run = {(q["root"], "jobs/q.txt"): {"j1", "j2"}}
         x = self.hosts.worker("x")
         for w in (self.w, x):
-            self.assertEqual(w.proj_lanes("o", so["todo"], so["plan"], run, include_pool=True), [])
-            self.assertEqual(w.proj_lanes("t", st["todo"], st["plan"], {}, include_pool=True), [])
+            self.assertEqual(w.proj_lanes("o", so["todo"], so["plan"], run), [])
+            self.assertEqual(w.proj_lanes("t", st["todo"], st["plan"], {}), [])
 
 
 class SharedScaleTest(UnitBase):
@@ -1702,218 +1659,6 @@ class SharedScaleBorrowTest(SharedScaleTest):
         self.assertTrue(cut and all(x["next"] is None or x["next"] < cut[0] for x in sb["shared_lists"]))
 
 
-class SelfPoolTest(UnitBase):
-    """入池的自用主机（#79）：看板把池清单放到这台时 worker add --pool，登记里记 pool；它与主人自己的清单在同一台按人的份额排（不另设优先），
-    状态的 queues、todo 带 pool，offers 不叫会话挪它（落点由看板定）。"""
-
-    def add(self, q, *extra):
-        out = io.StringIO()
-        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
-            rc = self.m.main(["add", q["root"], "jobs/q.txt", "--host", "t", "--project", q["project"], *extra])
-        return rc, out.getvalue()
-
-    def test_pool_flag_and_person_order(self):
-        own, pooled = self.hosts.queues({n: [n + "1|sleep 5   # vram=30 est_min=10"] for n in "ac"})
-        for q in (own, pooled):
-            os.makedirs(q["state"])
-        self.assertEqual(self.add(own)[0], 0)
-        rc, out = self.add(pooled, "--pool")
-        self.assertEqual(rc, 0, out)
-        regs = {json.loads(f.read_text())["project"]: json.loads(f.read_text()) for f in (self.hosts.home / "hosts" / "t" / "queues").glob("*.json")}
-        self.assertEqual((regs["a"].get("pool"), regs["c"].get("pool")), (None, "pool"))
-        # 主人 amy 的 a 与池里 bob 的 c 同在 t、卡上一次只放得下一个：amy 在别的主机上正用着卡，按人比先放 bob 的池清单
-        now = time.time()
-        self.hosts.status("o", share={"run": [["b", 1.0, now - 3600, now + 3600]]})
-        Path(self.w.p.sched).write_text(json.dumps({"owner": {"a": "k-amy", "b": "k-amy", "c": "k-bob"}}))
-        os.environ["LABMON_GPUS"] = "GPU-aaa:40000:40000"
-        try:
-            qs = self.w.registry()
-            self.assertEqual({q["project"]: q["pool"] for q in qs}, {"a": None, "c": "pool"})
-            self.w.tick(qs, True)
-            st = json.loads(Path(self.w.p.status).read_text())
-            self.assertEqual([j["name"] for j in st["running"]], ["c1"])
-            self.assertEqual(st["waiting"][0]["name"], "a1")
-            self.assertEqual({q["project"]: q.get("pool") for q in st["queues"]}, {"a": None, "c": "pool"})
-            self.assertEqual({ln["project"]: ln.get("pool") for ln in st["todo"]}, {"a": None, "c": "pool"})
-            lanes = self.w.proj_lanes("t", st["todo"], st["plan"], {})
-            self.assertEqual([x["project"] for x in lanes], ["a"])            # 池放的不进挪法建议
-        finally:
-            os.environ.pop("LABMON_GPUS")
-            for j in self.w.running.values():
-                os.killpg(j["pid"], 9)
-
-    def test_pool_offers_external_vs_same_pool_and_cpu_only(self):
-        # #498/#516：
-        # - 池外主机（sched.json 无 pool）读取别机时纳入任意算力池排队清单（无论是否开跑）并透传 src_pool / end_pools；
-        # - 同池主机（sched.json 带 pool="a100"）：仅对已在原机开跑（busy=True）且有未跑队尾的同池长清单产出拆分 offer（强制 lane=None，透传 src_busy=True），
-        #   对未开跑（busy=False）的同池清单继续跳过交由 pool.tick 整条窃取；跨池（pool="h100"）继续跳过。
-        qg, qc = self.hosts.queues({
-            "pg": ["g1|sleep 5   # vram=20 est_min=120", "g2|sleep 5   # vram=20 est_min=180", "g3|sleep 5   # vram=20 est_min=180"],
-            "pc": ["c1|sleep 5   # gpus=0 cpus=2 est_min=120", "c2|sleep 5   # gpus=0 cpus=2 est_min=180", "c3|sleep 5   # gpus=0 cpus=2 est_min=180"],
-        })
-        now = time.time()
-        p1_todo = [
-            {"project": "pg", "root": qg["root"], "queue": "jobs/q.txt", "jobs": ["g1", "g2", "g3"], "deps": {}, "gang": {}, "pool": "a100", "held": None},
-            {"project": "pc", "root": qc["root"], "queue": "jobs/q.txt", "jobs": ["c1", "c2", "c3"], "deps": {}, "gang": {}, "pool": "a100", "held": None},
-        ]
-        p1_plan = {"t": now, "lanes": [
-            {"kind": "queue", "project": "pg", "root": qg["root"], "queue": "jobs/q.txt", "stuck": None, "stuck_dep": None, "jobs": [
-                {"name": "g1", "t0": now - 600, "t1": now + 6600, "run": True},
-                {"name": "g2", "t0": now + 6600, "t1": now + 17400},
-                {"name": "g3", "t0": now + 17400, "t1": now + 28200},
-            ]},
-            {"kind": "queue", "project": "pc", "root": qc["root"], "queue": "jobs/q.txt", "stuck": None, "stuck_dep": None, "jobs": [
-                {"name": "c1", "t0": now - 600, "t1": now + 6600, "run": True},
-                {"name": "c2", "t0": now + 6600, "t1": now + 17400},
-                {"name": "c3", "t0": now + 17400, "t1": now + 28200},
-            ]},
-        ]}
-        p1_run = [
-            {"root": qg["root"], "queue": "jobs/q.txt", "name": "g1", "project": "pg"},
-            {"root": qc["root"], "queue": "jobs/q.txt", "name": "c1", "project": "pc"},
-        ]
-        self.hosts.status("p1", running=p1_run, todo=p1_todo, plan=p1_plan)
-        # 1) 池外主机（sched.json 无 pool）：默认 proj_lanes 仍跳过池清单，但 offers 对 GPU 与纯 CPU 池清单均产出建议并透传 src_pool / end_pools / src_busy
-        Path(self.w.p.sched).write_text(json.dumps({}))
-        os.environ["LABMON_GPUS"] = "GPU-ext:40000:40000"
-        try:
-            self.assertEqual(self.w.proj_lanes("p1", p1_todo, p1_plan, {}), [])
-            self.w.peer_t = 0
-            self.w.tick([], True)
-            st = json.loads(Path(self.w.p.status).read_text())
-            by_p = {o["project"]: o for o in st["offers"] if not o.get("local")}
-            self.assertEqual(set(by_p), {"pg", "pc"})
-            for pid, q in (("pg", qg), ("pc", qc)):
-                o = by_p[pid]
-                self.assertTrue(o["jobs"], o)
-                self.assertTrue(all(j.get("src_pool") == "a100" and j.get("src_busy") for j in o["jobs"]), o["jobs"])
-                lk = "p1|%s|jobs/q.txt" % q["root"]
-                self.assertEqual((o.get("end_pools") or {}).get(lk), "a100")
-
-            # 2) 同池主机（sched.json 带 pool="a100"）：对已在原机开跑（busy=True）的同池长清单产出拆分 offer，强制 lane=None 并带 src_busy=True
-            Path(self.w.p.sched).write_text(json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
-            self.w.peer_t = 0
-            self.w.tick([], True)
-            st_pool = json.loads(Path(self.w.p.status).read_text())
-            by_p_same = {o["project"]: o for o in st_pool["offers"]}
-            self.assertEqual(set(by_p_same), {"pg", "pc"})
-            for pid in ("pg", "pc"):
-                o = by_p_same[pid]
-                self.assertNotIn("lane", o)
-                self.assertTrue(o["jobs"], o)
-                self.assertTrue(all(j.get("src_pool") == "a100" and j.get("src_busy") for j in o["jobs"]), o["jobs"])
-
-            # 2b) 即使本机已有同环境短清单，同池拆分也只建议新清单（绝不塞进单机已有清单；#671 PR3 起挪法一律新建）
-            q_loc = Path(qg["root"]) / "jobs" / "local.txt"
-            q_loc.write_text("loc1|sleep 5   # vram=20 est_min=30\n")
-            q_loc_env = Path(qg["root"]) / "jobs" / "local.env"
-            q_loc_env.write_text("QUEUE_STATE=%s/st_loc\nQUEUE_LOGS=%s/lg_loc\n" % (qg["root"], qg["root"]))
-            os.makedirs(Path(qg["root"]) / "st_loc", exist_ok=True)
-            with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
-                rc = self.m.main(["add", qg["root"], "jobs/local.txt", "--host", "t", "--project", "pg", "--pool", "a100"])
-            self.assertEqual(rc, 0)
-            self.w.peer_t = 0
-            self.w.tick(self.w.registry(), True)
-            st_pool_loc = json.loads(Path(self.w.p.status).read_text())
-            o_pg = next(o for o in st_pool_loc["offers"] if o["project"] == "pg")
-            self.assertNotIn("lane", o_pg)
-            self.assertTrue(o_pg["jobs"])
-            for j in list(self.w.running.values()):
-                os.killpg(j["pid"], 9)
-            self.w.running.clear()
-            for f in (self.hosts.home / "hosts" / "t" / "queues").glob("*.json"):
-                f.unlink()
-
-            # 3) 跨池主机（sched.json 带 pool="h100"）：即使原机 busy=True 也继续跳过其他池清单
-            Path(self.w.p.sched).write_text(json.dumps({"pool": "h100"}))
-            self.w.peer_t = 0
-            self.w.tick([], True)
-            st_other_pool = json.loads(Path(self.w.p.status).read_text())
-            self.assertEqual([o for o in st_other_pool["offers"] if not o.get("local")], [])
-
-            # 4) 未开跑的同池清单（busy=False，running=[]）：同池主机跳过不产 offer（留给 pool.tick 空闲窃取），池外主机仍可分流
-            self.hosts.status("p1", running=[], todo=p1_todo, plan=p1_plan)
-            Path(self.w.p.sched).write_text(json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
-            self.w.peer_t = 0
-            self.w.tick([], True)
-            st_unstarted = json.loads(Path(self.w.p.status).read_text())
-            self.assertEqual([o for o in st_unstarted["offers"] if not o.get("local")], [])
-        finally:
-            os.environ.pop("LABMON_GPUS", None)
-            for j in list(self.w.running.values()):
-                try:
-                    os.killpg(j["pid"], 9)
-                except OSError:
-                    pass
-        # 5) 无 GPU 的纯 CPU 池外主机：仍能对纯 CPU 池清单产出空闲分流 offer
-        self.hosts.status("p1", running=p1_run, todo=p1_todo, plan=p1_plan)
-        Path(self.w.p.sched).write_text(json.dumps({}))
-        os.environ["LABMON_GPUS"] = ""
-        try:
-            self.w.peer_t = 0
-            self.w.tick([], True)
-            st_cpu = json.loads(Path(self.w.p.status).read_text())
-            by_p = {o["project"]: o for o in st_cpu["offers"] if not o.get("local")}
-            self.assertIn("pc", by_p)
-            self.assertTrue(by_p["pc"]["idle"])
-            self.assertTrue(by_p["pc"]["jobs"])
-            self.assertTrue(all(j.get("src_pool") == "a100" for j in by_p["pc"]["jobs"]))
-        finally:
-            os.environ.pop("LABMON_GPUS", None)
-
-    def test_loaded_pool_host_own_includes_pool_queues_no_false_free_now(self):
-        # #516 缺陷 1：满载池机 offers() 与 try_move() 计算 own 时必须纳入本机池清单（include_pool=True），
-        # 避免把满载池机误报为 free=now、选错目标 lane 或在 try_move 里算出虚假 own=now 压过池外真实救火建议。
-        q_pool, q_ext = self.hosts.queues({
-            "pa": [
-                "p1|sleep 60   # vram=30 est_min=180",
-                "p2|sleep 60   # vram=30 est_min=180",
-                "p3|sleep 60   # vram=30 est_min=180",
-                "p4|sleep 60   # vram=30 est_min=180",
-            ],
-            "ext": [
-                "e1|sleep 60   # vram=30 est_min=60",
-                "e2|sleep 60   # vram=30 est_min=60",
-                "e3|sleep 60   # vram=30 est_min=60",
-            ],
-        })
-        os.makedirs(q_pool["state"], exist_ok=True)
-        self.assertEqual(self.add(q_pool, "--pool", "a100")[0], 0)
-        now = time.time()
-        # 池外主机 h4 有同项目 pa 的较短非池清单（约 3 小时完工），而本机 t（池机）排着 12 小时池清单
-        h4_todo = [{"project": "pa", "root": q_ext["root"], "queue": "jobs/q.txt", "jobs": ["e1", "e2", "e3"], "deps": {}, "gang": {}, "held": None}]
-        h4_plan = {"t": now, "lanes": [{
-            "kind": "queue", "project": "pa", "root": q_ext["root"], "queue": "jobs/q.txt", "stuck": None, "stuck_dep": None,
-            "jobs": [
-                {"name": "e1", "t0": now - 300, "t1": now + 3300, "run": True},
-                {"name": "e2", "t0": now + 3300, "t1": now + 6900},
-                {"name": "e3", "t0": now + 6900, "t1": now + 10500},
-            ],
-        }]}
-        self.hosts.status("h4", running=[{"root": q_ext["root"], "queue": "jobs/q.txt", "name": "e1", "project": "pa"}],
-                          todo=h4_todo, plan=h4_plan)
-        Path(self.w.p.sched).write_text(json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
-        os.environ["LABMON_GPUS"] = "GPU-pool:40000:40000"
-        try:
-            self.w.peer_t = 0
-            self.w.tick(self.w.registry(), True)
-            st = json.loads(Path(self.w.p.status).read_text())
-            o_pa = next(o for o in st["offers"] if o["project"] == "pa" and not o.get("local"))
-            # free 与 try_move() 返回的 own 必须真实反映本机 ~12 小时池清单负载，绝不能误报为 now；
-            # 挪入后整批完工（max(own, end)）必不早于 free，绝不产出虚假提前完工
-            self.assertGreater(o_pa["free"], now + 10 * 3600)
-            for j in o_pa["jobs"]:
-                self.assertGreater(j["own"], now + 10 * 3600)
-                self.assertGreaterEqual(max(j["own"], j["end"]), o_pa["free"])
-        finally:
-            os.environ.pop("LABMON_GPUS", None)
-            for j in list(self.w.running.values()):
-                try:
-                    os.killpg(j["pid"], 9)
-                except OSError:
-                    pass
-
-
 class RegDupTest(UnitBase):
     """同一条清单登记在两台（#88）：借来的主机还了再借回、自用主机恢复时，旧登记还在那台。两台共享 HOME（fixtures.Hosts）；
     o 的状态是假的（hosts.status），它容器里的任务 PID 在 t 这边看不到（dead_pid）。回来那台不能把 o 手上的任务当中断、删 current、重跑。"""
@@ -1987,19 +1732,6 @@ jobs = "jobs/q.txt"
         st = WT.job_state(snap, "j1", [])
         self.assertEqual(st["st"], "running")
         self.assertTrue(st["text"].startswith("在 o 上跑"), st["text"])
-
-    def test_add_expect_from_requires_source(self):
-        # 算力池搬清单（#25）带 --expect-from 原来那台：在登记锁里核对那台还登记着它；会话已撤回、已搬走的不再重新登记（Codex 审查 #75）
-        self.ft.unlink()
-        self.fo.unlink()
-        rc, out = self.add("t", "--expect-from", "o")
-        self.assertEqual(rc, 2, out)
-        self.assertIn("已不在 o 上", out)
-        self.assertEqual(list((self.hosts.home / "hosts" / "t" / "queues").glob("*.json")), [])
-        self.fo = self.hosts.register("o", "s", "pa")
-        rc, out = self.add("t", "--expect-from", "o")
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(self.fo.exists())
 
     def test_guarded_add_and_rm_reject_stale_project(self):
         # 看板采到的主人已过期时，worker 在登记锁内按当前文件核对。
@@ -2247,40 +1979,28 @@ jobs = "jobs/q.txt"
     def why(self):
         return [w["why"] for w in json.loads(Path(self.w.p.status).read_text())["waiting"]]
 
-    def test_pool_head_running_elsewhere(self):
-        # #80：清单从 o 交给池（worker add pool）时 o 正在跑 j1（那格由 o 跑完）。池里这条的队首不算 j1、记 elsewhere [o, j1]，看板等它跑完再放；
-        # 别处 after=j1 的原因照 j1 实际在哪写（在 o 上跑），不写“在算力池里等着放到某台”。o 跑完后 elsewhere 没了、队首是 j2。
-        # 登记在 t 上（看板放过来）的这条清单在 t 的等待项也带 elsewhere，看板据此把它收回池里
+    def test_add_pool_while_running_on_ready_host(self):
+        # #80、#671 PR4a：清单从 o 交给池（worker add pool）时 o 正在跑 j1：o 的 worker 不会按共享的规矩收尾（旧版）就不收，o 上的登记不动；
+        # o 升级并领这个池后照收，j1 原样留在 o 上跑完；别处 after=j1 的原因照 j1 实际在哪写
         self.ft.unlink()
-        extra = {"project": "pa", "root": None, "queue": None, "jobs": ["j1"], "deps": {}, "gang": {}, "held": None}   # o 的登记搬走后在跑的那格（list_state 的 extra）
+        extra = {"project": "pa", "root": None, "queue": None, "jobs": ["j1"], "deps": {}, "gang": {}, "held": None}
         self.o_runs(who="o", todo=[extra])
         rc, out = self.add("pool")
-        self.assertEqual(rc, 0, out)
-        qb, = self.hosts.queues({"b": ["B|true   # gpus=0 after=j1"]}, "pa")
-        self.w.tick([qb], True)
-        st = json.loads(Path(self.w.p.status).read_text())
-        k = "pool|%s|jobs/q.txt" % os.path.normpath(self.q["root"])
-        h = st["pool_heads"][k]
-        self.assertEqual((h["head"], h["n"], h.get("elsewhere"), h["dep"]), ("j2", 1, ["o", "j1"], None))
-        (x,) = [x for x in st["waiting"] if x["name"] == "B"]
-        self.assertIn("等 j1 跑完", x["why"])
-        self.assertNotIn("在算力池里等着放到某台", x["why"])
-        self.assertEqual(self.add("t")[0], 0)            # 看板（旧代码）照样放到了 t：t 一行也开不了，等待项带 elsewhere
-        self.w.peer_t = 0
-        self.w.tick(self.w.registry() + [qb], False)
-        (x,) = [x for x in json.loads(Path(self.w.p.status).read_text())["waiting"] if x["queue"] == "jobs/q.txt" and x["root"] == self.q["root"]]
-        self.assertEqual(x["elsewhere"], ["o", "j1"])
-        self.assertEqual(self.w.running, {})
-        for f in (self.hosts.home / "hosts" / "t" / "queues").glob("*.json"):
-            self.newer(f, -10)                        # 同一秒里搬两次：t 那份比这次旧，worker add 才搬得回池里（按修改时间认先后）
+        self.assertEqual(rc, 2, out)
+        self.assertIn("主机 o worker 还没升级", out)
+        self.assertTrue(self.fo.exists())
+        self.o_runs(who="o", todo=[extra], caps=["shq1"], shared_pools=["pool"])
+        cur = Path(self.q["state"], "current").read_text()
         rc, out = self.add("pool")
         self.assertEqual(rc, 0, out)
-        Path(self.q["state"], "j1.done").write_text("")
-        Path(self.q["state"], "current").unlink()
-        self.hosts.status("o", running=[], todo=[])
-        self.w.tick([qb], False)
-        h = json.loads(Path(self.w.p.status).read_text())["pool_heads"][k]
-        self.assertEqual((h["head"], h["n"], h["elsewhere"]), ("j2", 1, None))
+        self.assertFalse(self.fo.exists())
+        self.assertEqual(len(list((self.hosts.home / "hosts" / "pool" / "shared").glob("*.json"))), 1)
+        self.assertEqual(Path(self.q["state"], "current").read_text(), cur)        # 在跑的行不停、不改
+        qb, = self.hosts.queues({"b": ["B|true   # gpus=0 after=j1"]}, "pa")
+        self.w.tick([qb], True)
+        (x,) = [x for x in json.loads(Path(self.w.p.status).read_text())["waiting"] if x["name"] == "B"]
+        self.assertIn("等 j1 跑完", x["why"])
+        self.assertEqual(self.w.running, {})
 
     def test_comeback_does_not_rerun_job_running_elsewhere(self):
         # 旧格式的 current（没写主机）、o 的状态里列着 j1：t 第一轮不当 j1 中断、不删 current、不重跑；o 跑完（j1.done、current 收掉）后 t 接着放 j2

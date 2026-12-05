@@ -301,7 +301,7 @@ exclusive = true
         self.assertIn("可用算力范围", qe.exception.msg)
         ssh_mock.assert_not_called()
 
-        # 3. serve.reg_move：人工搬移拒绝范围外主机 srv-b，放行范围内 srv-a / lent-p2；算力池引擎自动撤离（pool 非 None）即使缩小范围仍放行
+        # 3. serve.reg_move：人工搬移拒绝范围外主机 srv-b，放行范围内 srv-a / lent-p2（#671 PR4a 起池不再自动搬，没有放行例外）
         it = {"host": "srv-a", "root": "/data/p2", "jobs": "q.txt", "project": "p2"}
         with mock.patch.object(W, "run_out", return_value=(0, "已搬")) as m_mv:
             with self.assertRaises(C.ConfigError) as me:
@@ -311,11 +311,6 @@ exclusive = true
 
             S.reg_move("lent-p2", [it], who=self.admin_id)
             self.assertEqual(m_mv.call_count, 1)
-
-            # 缩小 p2 范围去掉 pool:gpu 后，池引擎紧急撤离已落机清单仍应放行以免困死故障机
-            PJ.set_compute("p2", ["srv-a"], "boss", who=self.admin_id)
-            S.reg_move("p-2", [dict(it, host="p-1")], pool="gpu", pool_reason="p-1 drain")
-            self.assertEqual(m_mv.call_count, 2)
 
     def test_api_hosts_and_cli_host_list_project_filter(self):
         _write_hosts(self.hf, self._base_hosts_toml())

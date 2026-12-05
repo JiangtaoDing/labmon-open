@@ -157,7 +157,7 @@ labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker�
 labmon/renew.py         自用主机的预备续租，以及续租后拉起 worker、放行；运行中任务的预计结束 eta_of（续租与借用的截止判断共用）
 labmon/rebalance.py     多主机负载均衡的提示：把各主机 worker 算的 offers 汇成每个项目一条挪法建议（rebalance: 告警），不改清单与放行
 labmon/borrow.py        借用组内服务器：借来拉起 worker、按对方历史用量推荐给这人留的量、约定时间准入、跑完自动归还；给 labmon wait 的全局消息
-labmon/pool.py          共有型算力池：多池配置与权限隔离、按人公平份额即时落机、Work-Stealing 空闲窃取与异常自动撤离、共享队列模式对账（逐行认领）、池状态摘要与命令行排版（docs/fleet.md「算力池」）
+labmon/pool.py          共有型算力池：多池配置与权限隔离、共享队列统计与失联冻结（池内各台逐行认领）、部署那次的整条登记迁移、池状态摘要与命令行排版（docs/fleet.md「算力池」）
 labmon/fleet.py         组内服务器的探测、归类、保活守护（fleet_guard.sh）与状态文件
 labmon/fleetview.py     组内服务器页面的数据（概览、详情曲线、按人）与命令行 labmon fleet status
 labmon/fleetops.py      平台操作：核对、续租（自用主机与组内服务器共用）、开保活、关机、换人、开机、借来用的后台执行与进度

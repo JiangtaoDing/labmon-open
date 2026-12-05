@@ -7,7 +7,7 @@
 4. api.hosts & labmon host list 展示池 data_root 与 user_root；
 5. 普通用户 pause --now 不再误扫全站无权机 403，pause/resume --host pool[:<id>] 经 expand_pool_hosts 展开与 need_pause 核对；
 6. via_candidates(fallback_peers=True) / queuectl._run_remote 255 回退、new_queue --root 提示、parse_queue_target 漏文件名拦截、
-   api.worker fit 仅 255 回退、pool.status_text 普通用户他人待放数字聚合；
+   api.worker fit 仅 255 回退、pool.status_text 普通用户他人清单数字聚合；
 7. disk._ours 收录 user_root_prefix 池项目、api.records 并入 compute_scope pool_host_ids、
    _resolve_hosts 拦截 [[hosts]] 写池 ID、put_config 403 提示、api.check 空登记提示与 users.listing() 返回 pools。
 """
@@ -434,7 +434,7 @@ exclusive = true
         self.assertEqual(set(c["id"] for c in cands), {"h1", "h2", "h3", "h4"})
         self.assertEqual([c["id"] for c in W.via_candidates("solo", fallback_peers=True)], ["solo"])
 
-        # 5b. queuectl._run_remote 在落机物理机 h1 返回 255 时自动回退到同域在线机 h3
+        # 5b. queuectl._run_remote 在池内物理机 h1 返回 255 时自动回退到同域在线机 h3
         tried = []
 
         def fake_remote_ssh(cand, cmd, stdin=""):
@@ -483,23 +483,24 @@ exclusive = true
         self.assertEqual(rf2["rc"], 0)
         self.assertEqual(len(fit_calls2), 2)
 
-        # 5f. pool.status_text 对普通用户也展示他人待放纯数字聚合，且不泄露他人项目名
+        # 5f. pool.status_text 对普通用户也展示他人共享清单纯数字聚合，且不泄露他人项目名
         pcfg = CF.resolve_pool("pool:a100", who=self.alice)
         now = time.time()
         snap = {
             "hosts": [{"id": "h1", "worker_up": True, "status": {"info": {"gpus": [{"index": 0}]}, "running": []}}],
-            "pool": {"lists": {
-                "k1": {"pool": "a100", "project": "pa", "root": "/r/pa", "jobs": "q.txt", "head": "j1", "since": now - 60, "why": "等空卡"},
-                "k2": {"pool": "a100", "project": "secret_other", "root": "/r/other", "jobs": "q2.txt", "head": "j2", "since": now - 60, "why": "放不下", "nofit": True},
-            }},
+            "regs": [{"host": "pool:a100", "queues": [
+                {"project": "pa", "root": "/r/pa", "jobs": "q.txt", "shared": "a100"},
+                {"project": "secret_other", "root": "/r/other", "jobs": "q2.txt", "shared": "a100"},
+            ]}],
         }
         txt_own = PO.status_text(pcfg, snap, own=True, projects={"pa"}, now=now)
-        self.assertIn("另有 1 条他人待放清单", txt_own)
-        self.assertIn("其中 1 条放不下", txt_own)
+        self.assertIn("共享清单（1 条）", txt_own)
+        self.assertIn("另有 1 条他人清单", txt_own)
         self.assertNotIn("secret_other", txt_own)
-        # 本人无待放但他人有待放
+        self.assertNotIn("/r/other", txt_own)
+        # 本人没有清单、他人有
         txt_only_other = PO.status_text(pcfg, snap, own=True, projects={"p_none"}, now=now)
-        self.assertIn("待放清单：2 条（他人待放", txt_only_other)
+        self.assertIn("共享清单：2 条（他人）", txt_only_other)
         self.assertNotIn("secret_other", txt_only_other)
 
     # ---------- 6. disk._ours、records、config 校验、put_config、check、users.listing ----------
@@ -539,13 +540,13 @@ exclusive = true
         view_alice = U.view(self.alice, snap)
         self.assertEqual([d["p"] for d in view_alice["disk"]["ours"]["dirs"]], ["pa"])
 
-        # 6b. api.records 将 compute_scope pool_host_ids 并入允许主机集合（快照只有落机物理机 h1 时仍支持 --host pool / pool:a100）
+        # 6b. api.records 将 compute_scope pool_host_ids 并入允许主机集合（快照只有池内物理机 h1 时仍支持 --host pool / pool:a100）
         self.hf.write_text(self.hf.read_text().split("[pools.empty]")[0])
         PJ.put_config("pb", 'id = "pb"\n', owner="bob")
         ST.save_json(PJ.out_dir("pb") / "snapshot.json", {"hosts": [{"id": "h3"}]})
         RC.log_events([
             {"kind": "queue_edit", "host": "pool:h800", "project": "pb", "msg": "bob 在 pool:h800 新建清单"},
-            {"kind": "pool", "hosts": ["h3", "pool:h800"], "project": "pb", "msg": "落机到 h3"},
+            {"kind": "pool", "hosts": ["h3", "pool:h800"], "project": "pb", "msg": "撤回 h3 上的登记"},
         ], t=t)
         rec_all = A.records("pb", who=self.bob)
         self.assertEqual(rec_all["rc"], 0)

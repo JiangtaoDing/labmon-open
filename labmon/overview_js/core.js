@@ -372,11 +372,11 @@ function navModel(r) {
   const hostState = h => h.ephemeral ? ephemeralState(h).label : h.lan_off ? "本机不在内网" : h.error ? (hostOpLabel(h) || "连不上") : !h.status || !h.worker_up ? wkDownWord(h) : hal(h) ? "有告警" : "正常";
   const top = [{k: "home", href: "#/", ico: icon("dash"), label: "总览", on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : "总览"}];
   if (D.pool?.pools?.length || D.pool?.error || (LIVE && ME?.admin)) {
-    const ps = D.pool?.pools || [], pbad = (D.pool?.error ? 1 : 0) + Object.values(D.pool?.lists || {}).filter(x => x.nofit).length;
-    const pPend = ps.reduce((a, p) => a + (p.pending || 0), 0), pFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), pGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
+    const ps = D.pool?.pools || [], pbad = D.pool?.error ? 1 : 0;
+    const pPend = ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0), pFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), pGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
     top.push({k: "pool", href: "#/pool", ico: icon("zap"), label: "算力池", ab: "算力池", on: r.kind === "pool", bad: pbad,
-      full: D.pool?.error ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，待放 ${pPend} 条` : "算力池：尚未配置共有型算力池",
-      sub: D.pool?.error ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 待放 ${pPend}` : "尚未配置 · 点击管理"});
+      full: D.pool?.error ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，积压 ${pPend} 行` : "算力池：尚未配置共有型算力池",
+      sub: D.pool?.error ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : "尚未配置 · 点击管理"});
   }
   if (LIVE) top.push({k: "log", href: "#/log", ico: icon("clock"), label: "记录", on: r.kind === "log", full: "记录：事件、平台操作、配置改动", sub: "事件、平台操作、配置改动"});
   const secs = [

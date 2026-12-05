@@ -538,7 +538,7 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
   .bar.pool-wbar .bar-fill > i:hover { opacity: 1; filter: brightness(1.08); }
   .pw-qk:hover:not(:disabled):not(.on) { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--fg); }
 }
-/* 算力池页可视化改版（#437/#496/#662）：全池算力、显存、CPU、内存四行水位条 + 主机实体卡槽矩阵与 CPU 占用栏 + 紧凑待放流 + 池外候选轻量条 */
+/* 算力池页可视化改版（#437/#496/#662）：全池算力、显存、CPU、内存四行水位条 + 主机实体卡槽矩阵与 CPU 占用栏 + 共享队列统计 + 池外候选轻量条 */
 .pool-wb { display: flex; flex-direction: column; gap: 8px; margin: 2px 0 12px; }
 .pool-wb-row { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
 .pool-wb-lbl { flex: none; width: 32px; font-size: 11px; font-weight: 650; color: var(--muted); line-height: 22px; letter-spacing: .02em; }
@@ -618,15 +618,6 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .prc-pcnt { color: var(--muted); font-weight: 500; }
 .pq-sec { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
 .pq-hd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
-.pqlist { display: flex; flex-direction: column; gap: 4px; }
-.pqrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 9px; border-radius: 7px;
-         background: var(--soft); font-size: 12.5px; line-height: 1.4; min-width: 0; }
-.pq-proj { flex: none; font-weight: 600; }
-.pq-head { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
-.pq-q { color: var(--muted); background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; font-size: 11px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pq-meta { flex: none; }
-.pq-st { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-left: auto; min-width: 0; }
-.pq-why { overflow-wrap: anywhere; }
 .pq-empty { margin-top: 10px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
 .pool-cand { padding: 8px 12px; }
 .pcand-sum { display: flex; align-items: center; gap: 8px; list-style: none; cursor: pointer; font-size: 12.5px; -webkit-tap-highlight-color: transparent; }
@@ -1524,12 +1515,11 @@ body.more-open { overflow: hidden; }
   .pooltbl tr:not(.m-hd):not(.m-empty) > td:nth-child(2)::before { content: "在线"; display: block; }
   .pooltbl tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before { content: "空/总卡"; display: block; }
   .pooltbl tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before { content: "跑/排"; display: block; }
-  .pooltbl tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "已落机"; display: block; }
-  .pooltbl tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before { content: "待放"; display: block; }
+  .pooltbl tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "共享清单"; display: block; }
+  .pooltbl tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before { content: "积压行"; display: block; }
   .pracks { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .pslots.c8 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .pool-leg-free { margin-left: 0; }
-  .pq-st { margin-left: 0; flex-basis: 100%; }
 
   .donetbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: baseline; }
   .donetbl tr:last-child { border-bottom: 0; }

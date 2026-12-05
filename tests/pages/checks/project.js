@@ -371,20 +371,6 @@ module.exports = function register(ctx) {
     has(h, "借 OWNER 车道 1 · b2（在 srv-a 上跑完）", "运行中卡片");
     run(A, 'SS.set("jobsOpen", true); render()'); has(app(A), '<span class="sm mut nw">在 srv-a 上跑完</span>', "任务明细"); has(app(A), "在 srv-z 上跑完", "任务明细");
   });
-  t("project", "#99 清单交回算力池后：跑过、在跑的任务与失败的尝试画在实际跑的那台下（另起一行），还没放的不进时间线，视图范围也算上它们", () => {
-    const A = pjCtx(J("project_pool_back.json"), EVN); run(A, `TL.v = {a: ${-6 * H}, b: ${6 * H}}; drawTimeline()`);
-    const tl = el(A, "tlbox").innerHTML, labs = [...tl.matchAll(/<text class="lab"[^>]*>(.*?)<\/text>/g)].map(m => m[1]);
-    ok(JSON.stringify(labs.slice(-2)) === JSON.stringify(["srv-y", "车道 1 · p（在这台跑完）"]), "回池的车道该在 srv-y 下另起一行：" + JSON.stringify(labs));
-    clean(tl, "时间线");
-    for (const id of ["alpha_pool_s0", "alpha_pool_s4"]) ok((tl.match(new RegExp(`data-id="${id}"`, "g")) || []).length === 1, id + " 该画一次");
-    ok(!tl.includes('data-id="alpha_pool_s1"'), "还在池里待放的不该画");
-    has(tips(tl), "失败的尝试", "srv-y 上失败的尝试该画在那一行");
-    has(tips(tl), "在 srv-y 上跑完（清单已交回算力池）", "条的悬停");
-    has(tips(tl), "清单已交回算力池，之后的任务等看板放到某台", "行名的悬停");
-    has(tl, "算力池 车道 1 · p（1 个任务）不在图上", "时间线下只数还没放的");
-    const near = run(A, "JSON.stringify(D.jobs.filter(j => !inPool(j)).map(j => j.id))");
-    ok(near.includes("alpha_pool_s0") && near.includes("alpha_pool_s4") && !near.includes("alpha_pool_s1"), "视图范围该算上跑过的、不算待放的：" + near);
-  });
   t("project", "#108 车道名的清单名长、计划项多：左栏按行名放宽，放不下时留住「车道 N」与清单名末段，圆点收成个数，悬停是全名", () => {
     const A = pjCtx(J("project_longq.json"), EVN), labs = () => [...el(A, "tlbox").innerHTML.matchAll(/<text class="lab"[^>]*>(.*?)<\/text>/g)].map(m => m[1]);
     for (const w of [1200, 375, 330]) {
@@ -638,17 +624,18 @@ module.exports = function register(ctx) {
     has(h, run(Q, "NO_WORK")); has(h, "探针超时", "主机照列");
     run(Q, 'LS.get = (k, d) => k === "filter" ? "all" : d; render()'); clean(app(Q), "任务明细筛全部");
   });
-  t("project", "项目页的算力池（#24）：顶栏一个「算力池」，车道写在池里等着，资源小图不画它", () => {
+  t("project", "项目页的算力池（#24、#671 迁移窗口）：顶栏一个「算力池」，还没迁成共享的整条清单写等迁移，不画进时间线，资源小图不画它", () => {
     const C = pjCtx(PJ, EVN), h = app(C);
-    has(h, "算力池"); has(tips(h), "交给算力池、还没放到哪台的清单");
-    ok(run(C, 'laneState(D.lanes.find(l => l.host === "pool"))') === "等待中：在算力池里等着放到某台：池里主机都放不下（srv-h：显存不够）（已等 60 分钟）", "池车道的状态：原因与已等多久（#89）");
+    has(h, "算力池"); has(tips(h), "这几条整条交给池的清单等看板迁进共享队列");
+    ok(run(C, 'laneState(D.lanes.find(l => l.host === "pool"))') === "等待中：等看板迁进算力池的共享队列", "池车道的状态：等迁移");
     ok(run(C, 'laneName(D.lanes.find(l => l.host === "pool"), D.hosts)') === "算力池 车道 1 · p", "池车道名前写算力池");
     ok(run(C, 'laneName(D.lanes.find(l => l.host === "pool"), [{id: "srv-a"}, {id: "pool", pool: true, label: "算力池"}])') === "算力池 车道 1 · p", "只有一台真主机时池车道也写算力池");
     ok(run(C, 'laneName(D.lanes.find(l => l.host === "srv-a"), [{id: "srv-a"}, {id: "pool", pool: true, label: "算力池"}])') === "车道 1 · q1", "算力池不算进几台主机");
-    has(h, "算力池里待放 1 条清单", "顶栏写池里待放几条，不当成一台主机");
+    has(h, "算力池还有 1 条清单等迁进共享队列", "顶栏写还有几条等迁，不当成一台主机");
+    ok(!h.includes("共享清单 0 条"), "只有等迁的时不写“共享清单 0 条”");
     run(C, "drawTimeline()"); const tl = el(C, "tlbox").innerHTML;
     ok(![...tl.matchAll(/<text class="lab"[^>]*>(.*?)<\/text>/g)].some(m => m[1].includes("算力池") || m[1] === "车道 1 · p"), "时间线不该有算力池行（#89）");
-    has(tl, "算力池 车道 1 · p（1 个任务）不在图上：等待中：在算力池里等着放到某台：池里主机都放不下（srv-h：显存不够）（已等 60 分钟）", "时间线下写池里待放的原因与已等多久");
+    ok(!tl.includes("不在图上"), "时间线下不再写池里待放");
     const rc = run(C, "resourcesCard()");
     ok(!rc.includes("</span> 算力池</b>"), "资源小图不该画算力池"); has(rc, "srv-h", "项目主机照常画");
     ok(run(C, 'hostShort(D.hosts.find(h => h.pool))') === "算力池", "短名");
@@ -1188,10 +1175,9 @@ module.exports = function register(ctx) {
   });
   t("project", "#581 算力池共享清单：一条稳定的逻辑车道画在池那一组下，在跑的行写认领它的那台，失联的标冻结，待核验的不排", () => {
     const A = pjCtx(J("project_shared.json"), EVN), h = app(A); clean(h, "项目页");
-    has(h, "算力池里待放 1 条清单"); has(h, "算力池共享清单 1 条"); has(tips(h), "全池同时最多 2 行");   // 顶栏：共享清单不算“待放”，另写一项
+    has(h, "算力池共享清单 1 条"); has(h, "算力池还有 1 条清单等迁进共享队列"); has(tips(h), "全池同时最多 2 行");   // 顶栏：共享清单与迁移窗口里还没迁的各写一项
     const only = pjCtx({...J("project_shared.json"), lanes: J("project_shared.json").lanes.filter(l => !l.pool || l.shared)}, EVN), ho = app(only);
-    ok(!ho.includes("里待放 0 条") && ho.includes("算力池共享清单 1 条"), "只有共享清单时不写“里待放 0 条”：" + (ho.match(/.{60}里待放.{30}/) || [""])[0]);
-    ok(run(A, "inPool(D.jobs.find(j => j.id === 'sh_3'))") === false, "共享车道的排队行不算“还在池里待放”");
+    ok(!ho.includes("等迁进") && ho.includes("算力池共享清单 1 条"), "只有共享清单时不写等迁");
     ok(run(A, "awayText(D.jobs.find(j => j.id === 'sh_1'))") === "由 srv-a 认领", "在跑的行写认领它的那台");
     has(run(A, "awayText(D.jobs.find(j => j.id === 'sh_2'))"), "所有权冻结", "失联主机认领的行标冻结");
     ok(run(A, "stOf(D.jobs.find(j => j.id === 'sh_v'))[0]") === "待核验" && run(A, "stOf(D.jobs.find(j => j.id === 'sh_2'))[0]") === "冻结", "状态徽标");
@@ -1219,7 +1205,7 @@ module.exports = function register(ctx) {
       clean(tl, "时间线");
       ok(!keys.includes("host:srv-m"), `池成员只因共享清单的尝试不该单列一组（显示全部=${all}）：` + JSON.stringify(keys));
       ok(keys.filter(k => k.endsWith(":" + sl)).length === 1 && keys.includes("lane:pool:" + sl), `共享清单只画池那一条（显示全部=${all}）：` + JSON.stringify(keys));
-      ok(!keys.includes("lane:pool:pq/jobs/p.txt"), `整条交给池的清单不画在池那一组（还没放的写在图下）：` + JSON.stringify(keys));
+      ok(!keys.includes("lane:pool:pq/jobs/p.txt"), `还没迁成共享的整条清单不画在池那一组：` + JSON.stringify(keys));
       rows.push(tl);
     }
     const tp = tips(rows[1]);

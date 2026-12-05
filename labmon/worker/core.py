@@ -101,7 +101,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.peer, self.peer_t, self.peer_by = [], 0.0, {}      # 别的主机在跑的任务（peers；peer_by 按来源主机分开）
         self.peer_ends = {}                   # 别的主机 plan 里各任务的预计结束 {主机: {(项目, 任务): 时刻}}（peers 一起读）
         self.peer_todo = []                   # 别的主机还会跑的任务 [(主机, 状态已多久没更新, 状态时刻, 清单项)]（各自状态里的 todo，peers 一起读）
-        self.pool_heads = []                  # 算力池里待放的各清单的队首（pool_todo 读，pool_view 判依赖，#25）
         self.elsewhere = {}                   # 别的主机放行、这台不动的清单任务 {队列: (主机, 任务)}（run_elsewhere）：变了才记事件
         self.gone = set()                     # 看板说已归还的主机（returned.json，peers 一起读）：worker 不在时 offers 不把它的清单当说不准
         self.peer_st = {}                     # 别的在用主机的状态 {主机: status.json}（没过期、没 worker stop 过的；peers 一起读，offers 用）
@@ -115,9 +114,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.unsettled = {}                   # 共享清单收尾时清单锁不上、还没提交的结果 {(队列 key, 任务, attempt 或 PID): {j, marks, gang, done, mins, rec}}：drain_unsettled 每轮重试
         self.reg_idle = {}                    # 空置计时与休眠态 {队列 key: {since, sig, sleep}}（#164；重启经 load_prev 找回）
         self.sleep_marks = {}                 # 休眠队列的标记快照 {队列 key: {任务名: done|failed}}（转休眠时记，list_state 零 I/O 合入）
-        self.pool_reg_cache = {}              # 算力池登记文件缓存 {池登记目录: {路径: (fsig, st_mtime, reg)}}（pool_todo 按池目录隔离）
-        self.pool_idle = {}                   # 算力池待放清单的空置计时与休眠态 {队列 key: {since, sig, sleep}}（#164）
-        self.opars = {}                       # 算力池清单并行数缓存 {路径: (fsig, par)}（pool_todo 用）
         self.peer_regs = {}                   # 别的在用主机（peer_st）登记的清单 {(目录, 清单): [(登记文件修改时间, 主机)]}（peers 一起读，registry 认同一条清单归谁，#95）
         self.yielded = {}                     # 本机登记着、但别的在用主机登记得更晚的清单 {队列 key: 那台主机}（registry 不交给 tick，变了才记事件）
         self.stagers = {}                     # (请求 key, 任务) → 后台拷本地依赖的线程与结果（stage_bg）
@@ -1642,7 +1638,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def shared_scope(self, pol=None):
         """状态 shared_scope：{池 id: 这台会读哪些项目在这个池里的共享登记（排好序）或 None 不限}，shared_sources 与 allowed_projects 的交集，
-        与 shared_regs 读登记的口径一致；pure.consumes(st, 池, 项目) 按它认（pool-mode 切共享、看板共享车道、孤儿认领代收）。来源已撤、只在收尾的池不列。"""
+        与 shared_regs 读登记的口径一致；pure.consumes(st, 池, 项目) 按它认（pool-migrate 与 add 到池核对、看板共享车道、孤儿认领代收）。来源已撤、只在收尾的池不列。"""
         pol = self.policy() if pol is None else pol
         allowed = self.allowed_projects(pol)
         out = {}
@@ -1656,7 +1652,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def shared_pools(self, pol=None):
         """状态 shared_pools：这台此刻按共享规矩领、收尾哪几个池的清单（认领来源，加上来源已撤、手上还有认领行在跑的池），排好序。
-        别的成员（积压推演机候选、pure.consumes）、pool-mode 与看板按它认这台是不是在领这个池。"""
+        别的成员（积压推演机候选、pure.consumes）、pool-migrate 与看板按它认这台是不是在领这个池。"""
         return sorted({pid for pid, _ in self.shared_sources(pol)}
                       | {j["q"]["shared"] for j in self.running.values() if (j.get("q") or {}).get("shared")})
 
@@ -1932,9 +1928,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return limits, self.policy()
 
     def shared_bind(self, queues):
-        """在跑的清单任务所在清单这一轮已是共享清单（pool-mode shared 原地转来的，#581）：收尾前就换成共享的这份，
+        """在跑的清单任务所在清单这一轮已是共享清单（pool-migrate 原地转来的，#581、#671）：收尾前就换成共享的这份，
         finish 按共享的规矩在清单锁内核对行身份再写标记、删行，不再用整条清单不加锁的 drop_current 改 current（池内别的主机正在同一把锁里认领）。
-        按状态目录认（同 rekey）；只往共享换，转回整条时手上认领过的行仍按共享的规矩收尾。"""
+        按状态目录认（同 rekey）；只往共享换。也管 worker add 把在跑的整条清单登记到池（池内成员原地接着跑）。"""
         sq = {os.path.normpath(q["state"]): q for q in queues if q.get("shared")}
         if not sq:
             return
@@ -2379,16 +2375,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 这台给积压推演机的容量快照（forecast.shared_room，#671 PR2）：place 要读的快照字段与本机 plan 还没跑完的各行记账，逐行原样报；
             # 积压推演机拼回快照交给准入核心 place 判（forecast.backlog_sched）。这一轮没有要领的共享清单为 null
             "shared_room": self.shv,
-            "caps": list(_C.CAPS),                # 这版 worker 认得的协议（pool-mode 切共享前核对在跑行所在的主机都有 SHARED_CAP，#581）
-            "shared_pools": self.shared_pools(pol),  # 这台逐行认领哪几个池的共享清单（池内成员、同共享盘借来的主机，#671）：pure.consumes 认它，pool-mode 同样核对
+            "caps": list(_C.CAPS),                # 这版 worker 认得的协议（登记进池、迁移前核对在跑行所在的主机都有 SHARED_CAP，#581）
+            "shared_pools": self.shared_pools(pol),  # 这台逐行认领哪几个池的共享清单（池内成员、同共享盘借来的主机，#671）：pure.consumes 认它，登记进池与迁移同样核对
             "shared_scope": self.shared_scope(pol),  # 各池会读哪些项目的共享登记（None 不限）：pure.consumes 按清单的项目问
             "reg_idle": {k: {"since": round(v["since"]), "sig": list(v["sig"]) if v.get("sig") else None,
                              "rsig": list(v["rsig"]) if v.get("rsig") else None, "sleep": bool(v.get("sleep"))}
                          for k, v in sorted(self.reg_idle.items())},   # 跑空登记的空置起点与休眠签名（#164；重启接管时找回）
             "plan": self.plan,                    # 推演（forecast）：各队列与单元每个任务的预计开始、结束、用哪几张卡
             "todo": self.todo,                    # 还会跑的任务（list_state）：别的主机的依赖按它认谁还会跑、排在谁后面
-            "pool_heads": self.pool_view(now),    # 算力池里待放的各清单还要跑什么、队首依赖满足没有（#25）：看板据此放、借
-            "pool_t": round(self.peer_t),          # pool_heads 是何时读的池目录（peers 每 PEER_EVERY 秒一次）：看板逐条取读得最晚的那台（#86）
             "dep_miss": [[p, n, int(t)] for (p, n), t in sorted(self.dep_miss.items())],   # 依赖等的、哪里都找不到的任务与起算时刻（dep_block；接管时找回，取整往前不往后）
             "offers": self.offer,                 # 能接别的主机上哪些任务、接来后几点跑完（offers）：看板汇总成挪法建议
             # 公平份额：生效的设置、这一轮开始时各项目衰减后的 GPU 用量（卡·时）、本机在跑的（别的主机读它算进用量）

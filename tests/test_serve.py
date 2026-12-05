@@ -1610,29 +1610,6 @@ class AuthTest(unittest.TestCase):
                 self.assertEqual(self.call(self.lan + "/api/worker/add", data, tok=token)[0], 200)
                 self.assertEqual(run.call_args.kwargs["stop"], "file:signals/stop")
 
-    def test_reg_move_pool_expects_source(self):
-        # 算力池搬（pool 不为 None）带上原来那台给 worker 在锁里核对（--expect-from）；页面上的搬不带（Codex 审查 #75）
-        PJ.put_config("exp", 'id = "exp"\n')
-        it = {"host": "pool", "project": "exp", "root": "/root", "jobs": "q.txt", "stop": "term"}
-        with mock.patch.object(S.W, "run_out", return_value=(0, "完成")) as run, mock.patch.object(S, "tell"):
-            S.reg_move("g", [it], pool="")
-            self.assertEqual(run.call_args.kwargs.get("expect_from"), "pool")
-            S.reg_move("g", [it])
-            self.assertIsNone(run.call_args.kwargs.get("expect_from"))
-
-    def test_reg_move_pool_no_tell(self):
-        # #88、#212：算力池放、搬、回池只记 sched 分类下的 pool 事件，不写 tell.jsonl（不叫醒会话）；页面上的搬照旧告诉
-        PJ.put_config("exp", 'id = "exp"\n')
-        it = {"host": "pool", "project": "exp", "root": "/root", "jobs": "q.txt", "stop": "term"}
-        n0 = len(records(cat="sched"))
-        with mock.patch.object(S.W, "run_out", return_value=(0, "完成")):
-            S.reg_move("g", [it], pool="pool")
-            S.reg_move("pool", [dict(it, host="g")], pool="pool", pool_reason="g 已还")
-            self.assertEqual(told(), [])
-            self.assertEqual(len(records(cat="sched")) - n0, 2)          # 事件照记并归入调度分类
-            S.reg_move("g", [it])
-        self.assertEqual([x["key"].split(":")[1] for x in told()], ["move"])
-
     def test_project_compute_permissions_and_removed_host_assign(self):
         # #357：旧 POST /host/assign 已删除；POST /project/compute 与 GET /api/hosts?project=<id> 权限、参数校验、tell 通知与主备租约
         admin = make_token("boss", role="admin", scopes=("project",))
@@ -4059,13 +4036,11 @@ class PoolChangeTellTest(unittest.TestCase):
                     self.assertIn("直投池内单机", msg)
 
                     # 4. 修改 a100（移除 alice、改为开放模式）：
-                    #    先模拟 p_alice 在 a100 有待放清单，验证 p_alice 仅收到脱敏调整提示（不泄露新主机/新模式），bob 仍不收
+                    #    先模拟 p_alice 在 a100 的共享队列里有清单，验证 p_alice 仅收到脱敏调整提示（不泄露新主机/新模式），bob 仍不收
                     clear_tells()
                     ST.save_json(ST.state_dir() / "snapshot.json", {
-                        "pool": {"lists": {"a100|/data/lab/p_alice|jobs/q.txt": {
-                            "pool": "a100", "project": "p_alice", "root": "/data/lab/p_alice", "jobs": "jobs/q.txt", "done": False,
-                        }}},
-                        "regs": [],
+                        "regs": [{"host": "pool:a100", "state": "pool", "queues": [
+                            {"root": "/data/lab/p_alice", "jobs": "jobs/q.txt", "project": "p_alice", "shared": "a100"}]}],
                     })
                     st, out = self._post(base, "/api/pools/save", admin_tok, {
                         "id": "a100", "label": "A100 池", "hosts": ["h1"],
@@ -4083,7 +4058,7 @@ class PoolChangeTellTest(unittest.TestCase):
 
                     # 5. 清空快照后再次修改 a100（仍不含 alice）：无待放记录的非成员 alice 与 bob 均绝不收到通知
                     clear_tells()
-                    ST.save_json(ST.state_dir() / "snapshot.json", {"pool": {"lists": {}}, "regs": []})
+                    ST.save_json(ST.state_dir() / "snapshot.json", {"regs": []})
                     st, out = self._post(base, "/api/pools/save", admin_tok, {
                         "id": "a100", "label": "A100 池", "hosts": ["h1", "h2"],
                         "members": [], "exclusive": True, "create": False,
@@ -5967,11 +5942,8 @@ class ServeLazyOverview528Test(unittest.TestCase):
                         ],
                     },
                     "pool": {
-                        "pools": [{"id": "a100", "host_id": "pool:a100", "members": ["alice", "bob"], "pending": 2, "placed": 1}],
-                        "lists": {
-                            "/a|q.txt": {"pool": "a100", "project": "p-alice", "root": "/a", "jobs": "q.txt"},
-                            "/b|q.txt": {"pool": "a100", "project": "p-bob", "root": "/b", "jobs": "q.txt", "nofit": True},
-                        },
+                        "pools": [{"id": "a100", "host_id": "pool:a100", "members": ["alice", "bob"],
+                                   "queue": {"lists": 2, "claims": {}, "backlog": 3}}],
                     },
                 }
                 snap_path = S.state_dir() / "snapshot.json"
@@ -6002,7 +5974,7 @@ class ServeLazyOverview528Test(unittest.TestCase):
                         self.assertEqual([p["id"] for p in ov["projects"]], ["p-boss"])
                         self.assertEqual(ov["proj_meta"]["p-alice"], {"title": "爱丽丝视觉", "person": "ALICE"})
                         self.assertEqual(ov["proj_meta"]["p-bob"], {"title": "鲍勃语音", "person": "BOB"})
-                        self.assertEqual(set(ov["pool"]["lists"]), {"/a|q.txt", "/b|q.txt"})
+                        self.assertEqual(ov["pool"]["pools"][0]["members"], ["alice", "bob"])
                         self.assertEqual([p["id"] for p in ov["sched"]["projects"]], ["p-boss", "p-alice", "p-bob"])
                         self.assertIn("alice_secret_run", [x["n"] for x in ov["occ"]["pool-1"]])
                         self.assertIn("bob_old_5d", [x["n"] for x in occ["occ"]["pool-1"]])
@@ -6010,7 +5982,8 @@ class ServeLazyOverview528Test(unittest.TestCase):
 
                     # 普通用户 alice 断言（紧接管理员请求后零泄露、无 proj_meta）
                     self.assertNotIn("proj_meta", ov_u)
-                    self.assertEqual(list(ov_u["pool"]["lists"]), ["/a|q.txt"])
+                    self.assertEqual(ov_u["pool"]["pools"][0]["queue"]["lists"], 2)
+                    self.assertNotIn("members", ov_u["pool"]["pools"][0])
                     self.assertEqual([p["id"] for p in ov_u["sched"]["projects"]], ["p-alice"])
                     dump_u = json.dumps({"ov": ov_u, "occ": occ_u}, ensure_ascii=False)
                     for leak in ("p-boss", "老板实验", "boss_run", "p-bob", "鲍勃语音", "bob_secret_wait", "bob_old_5d", "bob_priv_only", "ext-bob", "proj_meta"):
@@ -6018,7 +5991,7 @@ class ServeLazyOverview528Test(unittest.TestCase):
 
                     # 普通用户 bob 断言（反向请求零泄露、无 proj_meta）
                     self.assertNotIn("proj_meta", ov_b)
-                    self.assertEqual(list(ov_b["pool"]["lists"]), ["/b|q.txt"])
+                    self.assertEqual(ov_b["pool"]["pools"][0]["queue"]["backlog"], 3)
                     self.assertEqual([p["id"] for p in ov_b["sched"]["projects"]], ["p-bob"])
                     dump_b = json.dumps({"ov": ov_b, "occ": occ_b}, ensure_ascii=False)
                     for leak in ("p-boss", "老板实验", "boss_run", "p-alice", "爱丽丝视觉", "alice_secret_run", "proj_meta"):

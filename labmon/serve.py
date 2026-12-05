@@ -1669,7 +1669,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ConfigError as e:
                     res_err = e
                 if sub == "rm" and p is None and len(args) == 2:
-                    # 命名池已被强制删除时，允许普通用户经 need_reg 撤回自己项目在该池的残留待放/已落机登记
+                    # 命名池已被强制删除时，允许普通用户经 need_reg 撤回自己项目在该池的残留登记
                     target_h = PO.locate(*args, pid=pool_id_of(hid))
                     if PO.reg_home(target_h, *args) or not is_pool_id(target_h):
                         body["project"] = U.need_reg(who, target_h, *args)
@@ -1687,7 +1687,7 @@ class Handler(BaseHTTPRequestHandler):
             if sub == "add":
                 U.need_project(who, s("project"))
                 U.need_list(who, *args, s("project"))
-            elif sub == "rm":                          # 共有池（#24、#212）：按清单此刻登记在哪核（池待放或已落机的池主机；api.worker 同经 pool.locate）
+            elif sub == "rm":                          # 共有池（#24、#212）：按清单此刻登记在哪核（池的共享队列或池入口；api.worker 同经 pool.locate）
                 if not rm_checked:
                     target_h = PO.locate(*args, pid=p["id"] if p else None) if (is_pool_id(hid) and len(args) == 2) else hid
                     body["project"] = U.need_reg(who, target_h, *args)
@@ -2553,10 +2553,6 @@ class Handler(BaseHTTPRequestHandler):
                     if mw is not None and not isinstance(mw, dict):
                         raise U.Denied(400, "member_weights 要是对象映射")
                     extra_kw["member_weights"] = mw
-                if "shared" in body:                   # 共享队列（#581）：池内各台逐行认领，切换由 pool.tick 对账
-                    if not isinstance(body.get("shared"), bool):
-                        raise U.Denied(400, "shared 要是布尔值")
-                    extra_kw["shared"] = body["shared"]
                 snap = snapshot()
                 old_pm = {}
                 if not create:
@@ -3408,24 +3404,22 @@ def _qlist(qs: list[str]) -> str:
     return "、".join(qs[:3]) + (f" 等 {len(qs)} 条" if len(qs) > 3 else "")
 
 
-def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, pool_reason: str | None = None, *, who: U.Ident | None = None) -> str:
+def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = None) -> str:
     """把几条登记搬到在用主机 to（项目抽屉的「整台搬到…」、主机页的接上卡）：逐条 workerctl.run_out("add")，带登记的 project 与 stop，不带 --gpus（原主机的卡号）。
     原主机上的那份由 worker add 删掉（原主机手上在跑的跑完后 to 接着放；别处刚登记了更晚的退出码 2，原样报错）。一条失败就停，前面搬成的照样记；
     搬成的按项目各告诉一次实验会话（records.tell，中途失败也告诉已搬的）。返回给页面的一句话。
-    人工搬移（pool is None）禁止搬往独占共有池内的单台常驻主机（exclusive=true，引导改用池入口）。
-    pool：共有池引擎（#212）落机/搬移的池 id 字符串（to 可以是 pool / pool:<id> 退回待放）。记 kind="pool" 事件、不告诉会话（#88：会话不用动手，
-    wait --job 按快照车道认任务，去向在 kind=pool 的事件里，labmon records 与项目页时间线看得到；要会话动手的有 pool_wait: 兜着）。"""
+    to 是池入口（pool / pool:<id>）时登记进这个池的共享队列（#671 PR4a，worker add 写 hosts/<池>/shared）；不能搬往独占共有池内的单台常驻主机（exclusive=true，引导改用池入口）。"""
     if not to or not items:
         raise ConfigError("没说搬到哪台、搬哪几条")
     if is_pool_id(to) or str(to).startswith("pool:"):
         pcfg = resolve_pool(str(to), who=who)
         if pcfg:
             to = pcfg["host_id"]
-        elif pool is None:
+        else:
             if who is not None and who.role != "admin":
                 raise ConfigError(f"你没有使用算力池 {to} 的权限或未配置该算力池")
             raise ConfigError(f"未配置算力池 {to}（先在 hosts.toml 里定义 [pools.<id>]）")
-    elif pool is None:
+    else:
         if ep := PO.exclusive_pool(to):
             raise ConfigError(f"主机 {to} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），不能手动搬到单台；请改用 {ep['host_id']}")
     known = {str(h["id"]): h for h in all_hosts()}
@@ -3439,7 +3433,7 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
     to_h = known.get(to)
     to_ma_allowed = None
     if to_h:
-        if pool is None and is_other_private_host(to_h, who):
+        if is_other_private_host(to_h, who):
             holder = to_h.get("member_holder") or host_owner(to_h) or "他人"
             raise ConfigError(f"{to} 是 {holder} 的个人私有主机，不能把他人项目的登记搬过去")
         if is_personal_host(to_h):
@@ -3450,11 +3444,11 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
             root, jobs, pid, frm = str(it.get("root") or ""), str(it.get("jobs") or ""), str(it.get("project") or ""), str(it.get("host") or "")
             if not (root and jobs and pid):
                 raise ConfigError("登记缺目录、清单或项目")
-            if pool is None and who is not None and frm and is_other_private_host(known.get(frm), who):
+            if who is not None and frm and is_other_private_host(known.get(frm), who):
                 raise ConfigError(f"{frm} 是他人的个人私有主机，不能操作其队列登记")
             if to_ma_allowed is not None and pid not in to_ma_allowed:
                 raise ConfigError(f"{to} 仅限机主及已授权成员名下的项目使用，不能把项目 {pid} 搬过去")
-            if pool is None and (err := PJ.check_compute_target(pid, to, who=who)):
+            if err := PJ.check_compute_target(pid, to, who=who):
                 raise ConfigError(err)
             if frm and frm != to:
                 frm_h = known.get(frm)
@@ -3464,7 +3458,7 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
                 if frm_dom and to_dom and frm_dom != to_dom:
                     raise ConfigError(f"不能跨不同 worker 目录搬登记（{frm} 与 {to} 不在同一块共享盘）")
             non_owner_mv = bool(
-                pool is None and who is not None
+                who is not None
                 and (U.is_non_owner_personal(who, to_h) or (frm and U.is_non_owner_personal(who, known.get(frm))))
             )
             if non_owner_mv:
@@ -3473,18 +3467,12 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
                 if reason := A.unknown_project(pid, require=True):
                     raise ConfigError(reason)
                 rc, out = W.run_out("add", to, [root, jobs], project=pid, stop=it.get("stop") or None,
-                                    **({"expect_project": pid} if (own or non_owner_mv) else {}),
-                                    **({"expect_from": frm} if pool is not None and frm and frm != to else {}),   # 算力池按上一轮快照搬：worker 在锁里核对原来那台还登记着（#25）
-                                    **({"pool": pool} if pool is not None and not is_pool_id(to) else {}))        # 池放过去的登记带显式池 id（#212）
+                                    **({"expect_project": pid} if (own or non_owner_mv) else {}))
             text = " ".join(out.strip().splitlines()[-2:])
             if rc != 0:
                 raise ConfigError(f"{_qname(root, jobs)} 没搬到 {to}：{text}" + (f"（已搬 {len(done)} 条）" if done else ""))
             what = f"{_qname(root, jobs)}" + (f" 从 {frm}" if frm and frm != to else "") + f" 搬到 {to}"
-            if pool is not None:
-                log_events([{"kind": "pool", "hosts": sorted({to, frm} - {""}), "project": pid,
-                             "msg": f"算力池（{pool}）把 {what}" + (f"：{pool_reason}" if pool_reason else ""), "detail": text}])
-            else:
-                log_events([{"kind": "config", "hosts": sorted({to, frm} - {""}), "project": pid, "msg": f"看板把队列登记 {what}", "detail": text}])
+            log_events([{"kind": "config", "hosts": sorted({to, frm} - {""}), "project": pid, "msg": f"看板把队列登记 {what}", "detail": text}])
             done.append(text)
             m = moved.setdefault(pid, {"from": [], "qs": []})
             if frm and frm != to and frm not in m["from"]:
@@ -3492,9 +3480,8 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
             m["qs"].append(jobs)
     finally:
         for pid, m in moved.items():
-            if pool is None:
-                tell(pid, "move", f"把 {pid}" + (f" 在 {'、'.join(m['from'])} 上" if m["from"] else "") + f"的 {len(m['qs'])} 条清单登记搬到 {to}（{_qlist(m['qs'])}）："
-                     f"之后由 {to} 放行，原主机上在跑的跑完为止；再登记新清单写 {to}（labmon worker add {to} ROOT JOBS --project {pid}）")
+            tell(pid, "move", f"把 {pid}" + (f" 在 {'、'.join(m['from'])} 上" if m["from"] else "") + f"的 {len(m['qs'])} 条清单登记搬到 {to}（{_qlist(m['qs'])}）："
+                 f"之后由 {to} 放行，原主机上在跑的跑完为止；再登记新清单写 {to}（labmon worker add {to} ROOT JOBS --project {pid}）")
     return "；".join(done)
 
 

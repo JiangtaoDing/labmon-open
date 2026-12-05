@@ -10,9 +10,9 @@ module.exports = function register(ctx) {
     has(side(O), 'href="#/pool"', "有共有池时侧栏该有算力池入口");
     const html = page(O, "#/p/proj-a/manage");
     for (const word of ["运行资源", "池任务记录"]) ok(!html.includes(word), "项目管理抽屉不该再有" + word);
-    has(html, "等着放到某台"); has(html, "从算力池撤回");
+    has(html, ">共享队列</span>"); has(html, "从算力池撤回");
     const pp = page(O, "#/pool"); clean(pp, "管理员 #/pool");
-    has(pp, "共有算力池"); has(pp, "amy、bob"); has(pp, "alpha_pool_s1");
+    has(pp, "共有算力池"); has(pp, "amy、bob"); has(pp, "共享清单 1 条；认领中 srv-a 2 行；积压 3 行");
     // 无共有池的快照（sparse）：管理员侧栏常驻算力池入口并显示空态新建；普通用户非池成员严格隐藏
     const S = accCtx(OVS, ADMIN_ME);
     has(side(S), 'href="#/pool"', "管理员无共有池时侧栏应常驻算力池入口（#240）");
@@ -669,13 +669,13 @@ module.exports = function register(ctx) {
     ok(run(A, "RELOADED") === 1, "管理员被降级为普通用户快照时未触发 location.reload");
   });
   ta("auth", "共有型算力池前端权限隔离、独占池屏蔽与首页 noHost 提示收口（#212）", async () => {
-    // 1. 普通池成员（OVUP）：侧栏见「算力池」，#/pool 见所属池与本人待放清单，绝不泄露 members 或他人待放任务
+    // 1. 普通池成员（OVUP）：侧栏见「算力池」，#/pool 见所属池与共享队列的统计数，绝不泄露 members
     const P_ME = {...OWNER_ME, hosts: [], pools: ["pool"], pool_member: true};
     const UP = accCtx(OVUP, P_ME);
     has(side(UP), 'href="#/pool"', "池成员侧栏应有算力池入口");
     const pp = page(UP, "#/pool"); clean(pp, "池成员 #/pool");
-    has(pp, "共有算力池"); has(pp, "alpha_pool_s1");
-    for (const bad of ["amy、bob", "beta_secret_job", "jobs/pb.txt"]) ok(!pp.includes(bad), "池成员 #/pool 泄露：" + bad);
+    has(pp, "共有算力池"); has(pp, "共享清单 1 条；认领中 srv-a 2 行；积压 3 行");
+    ok(!pp.includes("amy、bob"), "池成员 #/pool 泄露成员名单");
     // 2. 非池成员（OVU）：侧栏无算力池入口，#/pool 提示无可用共有池
     const UN = accCtx(OVU, {...OWNER_ME, pools: [], pool_member: false});
     ok(!side(UN).includes('href="#/pool"'), "非池成员侧栏不该出现算力池");
@@ -1159,17 +1159,17 @@ module.exports = function register(ctx) {
     ];
     snap.hosts[0].status = {...(snap.hosts[0].status || {}), overrides: [{kind: "pause", target: "proj-a", by: "owner", global: false}]};
     const basePool = {...JSON.parse(JSON.stringify(OVUP.pool.pools[0])), id: "gpu", host_id: "pool:gpu", label: "GPU 池", exclusive: true, online: 1, total: 1, gpus_free: 2, gpus_total: 4, hosts: [{id: "srv-p1", returned: false}]};
-    snap.pool = {pools: [basePool], lists: {}};
+    snap.pool = {pools: [basePool]};
     snap.regs = [{host: "srv-p1", state: "active", home: "/data/w", queues: [{project: "proj-a", root: "/data/u/p", jobs: "jobs/a.txt", running: 0, left: 1}]}];
     const P_ONLY = {...OWNER_ME, name: "owner", hosts: [], pools: ["pool:gpu"], pool_member: true, own: ["proj-a"], write: true, admin: false};
     const U = accCtx(snap, P_ONLY);
     run(U, "ACC.at.me = 1");
-    ok(run(U, 'canUseHost("srv-p1")'), "纯池成员对所属共有池落机物理机 canUseHost 应为 true");
+    ok(run(U, 'canUseHost("srv-p1")'), "纯池成员对所属共有池的池内物理机 canUseHost 应为 true");
     ok(!run(U, 'canUseHost("srv-other")'), "纯池成员对非所属池物理机 canUseHost 应为 false");
     ok(!run(U, 'csStaticOpts().some(h => h.id === "srv-p1")'), "独占池物理机仍不应出现在项目可用算力静态主机选项");
     ok(!run(U, 'regTo(D.regs[0], "proj-a").some(t => t.id === "srv-p1")'), "独占池物理机仍不应出现在换到目标列表");
     const btns = run(U, 'regHostBtns(D.regs[0], D.regs[0].queues, D.projects[0])');
-    has(btns, "不用这台", "纯池用户已落机清单应恢复「不用这台」按钮");
+    has(btns, "不用这台", "纯池用户登记在池内主机上的清单应恢复「不用这台」按钮");
     ok(run(U, 'canOvrUndo({kind: "pause", target: "proj-a", by: "owner", global: false, h: D.hosts[0]})'), "纯池用户池内物理机单机暂停应恢复可撤销");
 
     // 2. #/me 展示「所属算力池」，剔除所属池物理机不误报「你的项目还在 X 上有任务」
@@ -1199,7 +1199,7 @@ module.exports = function register(ctx) {
     const retSnap = JSON.parse(JSON.stringify(snap));
     retSnap.hosts = [];
     retSnap.projects = [];
-    retSnap.pool = {pools: [{...basePool, online: 0, total: 0, gpus_free: 0, gpus_total: 0, pending: 0, hosts: [{id: "srv-p1", returned: true}]}], lists: {}};
+    retSnap.pool = {pools: [{...basePool, online: 0, total: 0, gpus_free: 0, gpus_total: 0, hosts: [{id: "srv-p1", returned: true}]}]};
     const hpRet = page(accCtx(retSnap, {...P_ONLY, own: []}), "#/"); clean(hpRet, "纯池全归还首页");
     has(hpRet, "所属算力池当前暂无在用主机");
     ok(!hpRet.includes("你的账号还没有能用的主机"), "池主机全归还时不应误报未分配主机");

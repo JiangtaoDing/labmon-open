@@ -15,7 +15,7 @@ import time
 GIB = 2 ** 30                  # 容量单位（字节 → GiB）
 STALE_S = 180                  # status.json 这么久没更新（按里面的 t）就算那台 worker 不在
 IDLE_REG_S = 2 * 86400         # 跑空的登记满这么久自动休眠（只看清单 file_sig，不再读状态目录与 .env；#164）
-POOL = "pool"                  # 算力池的保留主机 id：默认池待放清单登记在 hosts/pool/queues/
+POOL = "pool"                  # 算力池的保留主机 id：默认池的共享清单登记在 hosts/pool/shared/
 POOL_PREFIX = "pool:"          # 命名共有池的伪主机 id 前缀：pool:<id> 对应 hosts/pool:<id>/queues/
 POOL_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 SHARED_SUB = "shared"          # 共享队列（#581）：池开了共享模式后清单登记在 hosts/<池伪主机 id>/shared/，池内各台逐行认领；
@@ -400,10 +400,10 @@ def pool_backlog(ln, run=False):
 
 def consumes(st, pid, project=None, whole=False):
     """一台 worker 的状态 st 里报的是不是在按共享协议领、收尾算力池 pid 的共享清单（#581、#671，唯一判定）：状态 shared_pools 列着它。
-    池内成员与借来认领这个池的主机都算；worker 的积压推演机候选、pool-mode 核对、看板池卡与共享车道都按它认。
+    池内成员与借来认领这个池的主机都算；worker 的积压推演机候选、pool-migrate 与 add 到池的核对、看板池卡与共享车道都按它认。
     给了 project 时另问这台会不会读这个项目在这个池里的共享登记（Worker.shared_regs 的口径）：状态 shared_scope {池: 项目名单或 None 不限}
     是认领来源（shared_sources）与这台允许的项目（allowed_projects）的交集；来源已撤、只剩手上的认领行在收尾的池不在里面。
-    借来的主机只领借用项目的，领着同一个池的别的项目不算（pool-mode 切共享、共享车道有没有人管、孤儿认领代收都按清单的项目问）。
+    借来的主机只领借用项目的，领着同一个池的别的项目不算（迁共享、add 到池、共享车道有没有人管、孤儿认领代收都按清单的项目问）。
     whole=True 时问这台是不是读这个池全部项目的共享登记（shared_scope 里这个池不限项目）：积压推演机要推池里每一条清单，按它选候选（forecast.pool_cands）。"""
     if pid not in (st.get("shared_pools") or ()):
         return st.get("shared_pool") == pid      # 兼容：2026-12-04 以前的 worker 只报一个 shared_pool（池内成员领整池）；全部 worker 按新代码重拉起后不再产生，2026-12-18 可删
@@ -693,7 +693,7 @@ def pick_share(sts, scope=None):
     池外主机算的含同一 worker_home 下所有主机（不带 pool），几处各取“最新一份”会在两种口径之间来回跳，所以按口径取。
     scope：池 id 取这个池的；None 取池外口径的；"*" 有池口径的取报的主机最多的那个池（相同按池 id），没有再取池外口径。
     同口径里取 t 最新的一份；没有同口径的（旧 worker 还没写 pool）退回全部里最新的一份；都没带 share 时为 {}。
-    算力池落机（pool.tick）、调度卡（overview.sched_view）与全局挪法排序（rebalance._rank_ctx）共用。"""
+    调度卡（overview.sched_view）与全局挪法排序（rebalance._rank_ctx）共用。"""
     sts = [s for s in sts if isinstance(s, dict) and isinstance(s.get("share"), dict)]
     if not sts:
         return {}

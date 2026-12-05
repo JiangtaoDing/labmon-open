@@ -212,11 +212,7 @@ const ST = {done: ["完成", "b-ok"], failed: ["失败", "b-bad"], running: ["�
 const stOf = j => j.verify && j.status === "queued" ? ["待核验", "b-warn"] : j.frozen && j.status === "running" ? ["冻结", "b-warn"] : j.suspended && j.status === "running" ? ["已挂起", "b-warn"] : j.hold ? ({running: ["暂停中", "b-warn"], queued: ["暂停（排队）", "b-mute"], done: ["已放行", "b-mute"], failed: ["暂停出错", "b-bad"]})[j.status]
   : j.status === "failed" && j.killed ? ["被终止", "b-warn"] : ST[j.status];
 const retShown = h => D.lanes.some(l => l.host === h.id && l.unfinished);     // 已归还的主机还单列：它上面还有任务没跑完
-// 交给算力池、还没放到哪台的车道（#89）：池不是主机，没有卡、没有推演，池车道不画一行，在时间线下面与「运行中」里写原因；
-// 它跑过、在跑的任务带着实际那台（host：跑完的按用量记录补，collect._attempts，#99），照 #100 画在那台下面，只有还没放的不进时间线
-const poolLanes = () => D.lanes.filter(l => l.pool && !l.shared);     // 池里待放的整条清单；算力池共享清单（#581）由池内各台逐行认领，不是“待放”
-// 算力池共享车道（#581，lane.shared）不算“还没放到哪台”：池内各台逐行认领，整条清单在池那一组下画成一条稳定的逻辑车道
-const inPool = j => !j.host && poolLanes().some(l => l.id === j.lane);
+// 算力池的清单只在共享队列里（#581、#671）：池内各台逐行认领，整条清单在池那一组下画成一条稳定的逻辑车道（lane.shared）
 // 车道此刻的状态类别：判断顺序只在这一处，laneState 的整句与紧凑视图“没在跑”那一行的计数都按它（#86）
 const laneKind = l => l.returned ? "returned" : l.paused ? "paused" : l.holding ? "holding" : l.alive ? "alive" : l.waiting ? "waiting"
   : l.started === false ? "unstarted" : l.unfinished ? (l.managed ? "managed" : "gone") : "done";
@@ -225,7 +221,7 @@ const laneState = l => ({
   paused: () => "已暂停：" + l.paused,
   holding: () => D.jobs.some(j => j.lane === l.id && j.suspended) ? "任务被挂起（SIGSTOP，kill -CONT 恢复）" : "暂停中（等条件放行）",
   alive: () => "队列在跑（PID " + l.pid + "）",
-  waiting: () => "等待中：" + l.waiting + (l.pool && l.pool_since ? `（已等 ${dur(NOW - l.pool_since)}）` : "") + (l.stuck ? "；推演不出何时轮到：" + l.stuck : ""),
+  waiting: () => "等待中：" + l.waiting + (l.stuck ? "；推演不出何时轮到：" + l.stuck : ""),
   unstarted: () => "未启动",
   managed: () => "排队中（worker 在管）" + (l.stuck ? "；推演不出何时跑完：" + l.stuck : ""),
   gone: () => "队列进程不在，排队任务没有预计时间",
@@ -450,9 +446,12 @@ const outOfScopeBadge = h => h.out_of_scope && !h.returned
 function topline() {
   const al = forUser(D.alerts);
   const age = Date.now() / 1000 - NOW, stale = age > (D.thresholds?.stale_s ?? 420);   // 与 labmon wait 的 collector_stale 同一门槛（config.stale_limit，缺省配置是 7 分钟）
-  const pl = poolLanes().filter(l => l.unfinished), shl = D.lanes.filter(l => l.pool && l.shared && l.unfinished);
+  const shl = D.lanes.filter(l => l.shared && l.unfinished);
+  // 池里还没迁成共享的整条清单（collect 的 POOL_MIGRATE_WAIT，#671 PR4a）：顶栏写一句等迁移，不画进时间线。
+  // 可删（2026-12-05 起不再产生，部署后看板一轮迁完）：2026-12-19 连同 pool._migrate_step 一起删
+  const mgl = D.lanes.filter(l => l.pool && !l.shared && l.unfinished);
   // 已关闭的临时实例不列（#674）：开不回来，历史任务在时间线上按规格归组；意外离线的另有告警
-  const visibleHosts = D.hosts.filter(h => !ephemeralClosed(h) && (!h.returned || retShown(h)) && (!h.pool || pl.some(l => l.host === h.id) || shl.some(l => l.host === h.id) || !h.ok));
+  const visibleHosts = D.hosts.filter(h => !ephemeralClosed(h) && (!h.returned || retShown(h)) && (!h.pool || shl.some(l => l.host === h.id) || mgl.some(l => l.host === h.id) || !h.ok));
   // 同池且正常在线、无借用、无严重 CPU 限流告警、在可用算力范围内的主机 >= 2 台时聚合为紧凑药丸，异常/离线/借用/范围外/已归还主机单独前置（#259、#417、#473）
   const isPoolNorm = h => !h.pool && !h.returned && !h.ephemeral && !h.out_of_scope && h.ok && !h.stale && !h.borrow && !!h.pool_label && !cpuView(h).alert;
   const poolNorm = new Map();
@@ -464,11 +463,11 @@ function topline() {
   const aggPools = new Set([...poolNorm.entries()].filter(([, a]) => a.length >= 2).map(([k]) => k));
   const renderHost = h => {
     if (h.pool) {
-      const ph = pl.filter(l => l.host === h.id), sh = shl.filter(l => l.host === h.id);
-      const bad = h.ok ? "" : "\n" + (h.error || "这一轮没读到池里的清单"), name = esc(h.label || "算力池");
-      const shTxt = sh.length ? `<span class="nw ${h.ok ? "mut" : ""}" ${tip("算力池共享清单：池内各台逐行认领，par 是全池合计同时跑几行\n" + sh.map(l => `${laneName(l, D.hosts)}：全池同时最多 ${l.par || 1} 行`).join("\n") + bad)}>${name}共享清单 ${sh.length} 条</span>` : "";
-      if (sh.length && !ph.length) return shTxt;
-      return `<span class="nw ${h.ok ? "mut" : ""}" style="${h.ok ? "" : "color:var(--bad)"}" ${tip("交给算力池、还没放到哪台的清单：看板挑一台算力池服务器放过去\n" + (ph.map(l => `${laneName(l, D.hosts)}：${laneState(l)}`).join("\n") || "") + bad)}>${name}里待放 ${ph.length} 条清单</span>` + (shTxt ? " " + shTxt : "");
+      const sh = shl.filter(l => l.host === h.id), mg = mgl.filter(l => l.host === h.id);
+      const bad = h.ok ? "" : "\n" + (h.error || "这一轮没读到池里的清单"), name = esc(h.label || "算力池"), sty = h.ok ? "" : ` style="color:var(--bad)"`;
+      const shTxt = `<span class="nw ${h.ok ? "mut" : ""}"${sty} ${tip("算力池共享清单：池内各台逐行认领，par 是全池合计同时跑几行\n" + sh.map(l => `${laneName(l, D.hosts)}：全池同时最多 ${l.par || 1} 行`).join("\n") + bad)}>${name}共享清单 ${sh.length} 条</span>`;
+      const mgTxt = mg.length ? `<span class="nw ${h.ok ? "mut" : ""}"${sty} ${tip("算力池只用共享队列了：这几条整条交给池的清单等看板迁进共享队列，迁完由池内各台逐行认领\n" + mg.map(l => `${laneName(l, D.hosts)}：${laneState(l)}`).join("\n") + bad)}>${name}还有 ${mg.length} 条清单等迁进共享队列</span>` : "";
+      return [sh.length || !mg.length ? shTxt : "", mgTxt].filter(Boolean).join(" ");
     }
     const shortName = hostShort(h, {top: true}), fullLine = h.label && h.label !== shortName ? h.label + "\n" : "";
     if (h.returned) return `<span class="nw mut" ${tip(`${fullLine}已归还（${ts(h.returned)}），不再连接；还有任务没跑完`)}><span class="cdot" style="background:var(--faint)"></span> ${esc(shortName)} · 已归还</span>`;
@@ -727,8 +726,8 @@ const GAP_S = 600;
 let EV = {events: {}, occ: {}, colors: {}};   // 经 serve 打开时取 events.json：主机 30 天事件、同机别的项目的占用与配色（本项目的存储在快照的 storage）
 const evs = h => EV.events?.[h] || [];
 tlInit({get: (k, d) => LS.get(k, d), set: (k, v) => LS.set(k, v), now: () => NOW, draw: () => drawTimeline(),
-  all: () => { const js = D.jobs.filter(j => !inPool(j)); return tlSpan([...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)], [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(ephemeralTtlEnd).filter(Boolean)]); },
-  near: () => D.jobs.filter(j => !inPool(j)).map(j => [jobT0(j), barT1(j), j.status === "running" || j.status === "queued"])});
+  all: () => { const js = D.jobs; return tlSpan([...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)], [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(ephemeralTtlEnd).filter(Boolean)]); },
+  near: () => D.jobs.map(j => [jobT0(j), barT1(j), j.status === "running" || j.status === "queued"])});
 
 // 临时指令事件 → {act, okind, target, until, at, glob}：worker 记事件时就带这些字段；glob 是项目级的（所有主机，serve.proj_events 标的），
 // 与这台单独下的同种指令各自配对增撤
@@ -946,7 +945,7 @@ function drawTimeline() {
     ...D.jobs.map(j => j.host),
     ...(D.attempts || []).map(j => j.host),
   ].filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
-  // 算力池伪主机那一组只放共享清单（#581）；整条交给池的清单跑过的按实际那台画（下面的 left），还没放的写在图下（poolLanes）
+  // 算力池伪主机那一组只放共享清单（#581、#671）
   // 已关闭的临时实例按规格归组画（EPH_GRP，#674），不各占一行
   const allShown = [...D.hosts.filter(h => !ephemeralClosed(h) && (!h.pool || D.lanes.some(l => l.shared && l.host === h.id))), ...[...EPH_GRP.values()].map(g => g.host), ...extra].map(h => {
     const lanes = h.eph_spec ? [EPH_GRP.get(h.id).lane] : D.lanes.filter(l => l.host === h.id && !l.missing && (!h.pool || l.shared)), ran = (l, hid) => rowAtt(l, hid).some(x => win(x.t0, x.t1));
@@ -958,7 +957,7 @@ function drawTimeline() {
       else if (tlLockFlag(`lane:${h.id}:${l.id}`, inWin)) vis.push(l);
       else hidden++;
     }
-    // 清单已搬到别的主机、这台还在跑完手上那一格（#100），或交回算力池的清单在这台跑过、在跑的（#99）：照这条车道另起一行挂在这台下面，只画这台的那几格；
+    // 清单已搬到别的主机、这台还在跑完手上那一格（#100）：照这条车道另起一行挂在这台下面，只画这台的那几格；
     // 算力池共享清单的任务与失败的尝试都画在池那一行（onRow），不在认领它的成员下另起一行（#649）
     const left = D.lanes.filter(l => l.host !== h.id && (rowJobs(l, h.id).length || rowAtt(l, h.id).length));
     const away = left.filter(l => showAll || tlLockFlag(`away:${h.id}:${l.id}`, rowJobs(l, h.id).some(j => j.status === "running" || win(jobT0(j), barT1(j))) || ran(l, h.id)));
@@ -994,13 +993,10 @@ function drawTimeline() {
       rows.push({key: `lane:${l.away || l.host}:${l.id}`, h: pk.h, draw: (y, hh, c) => laneRow(l, hb, y, hh, c, used, pk), lab: (y, hh, c) => laneLab(l, multi ? gsOf(l) : [], y, hh, c, pk)});
     });
   }
-  // 池里待放的（#89）：一条清单一行，写原因与已等多久
-  const left = l => jobsOf(l.id).filter(j => inPool(j) && (j.status === "queued" || j.status === "running")).length;     // 跑过、在跑的已画在那台下（#99）
-  const pool = poolLanes().filter(left).map(l => `<div class="sm mut" style="margin-top:2px" ${tip("交给算力池、还没放到哪台：放到某台后这条车道跟到那台画；已经跑过的按实际跑的主机画")}>${esc(laneName(l, D.hosts))}（${left(l)} 个任务）不在图上：${esc(laneState(l))}</div>`).join("");
   const hideMsg = [hiddenDone ? `${hiddenDone} 条已跑完` : "", hidden ? `${hidden} 条这段时间没有任务` : ""].filter(Boolean).join("、");
   const hasDone = foldDone && D.lanes.some(l => l.done_lane);
   const emptyHf = hostFilterOn && !shown.length ? `<div class="sm mut" style="margin-top:4px">当前筛选下没有主机，<span class="more" data-tlhf="all">显示全部 ${allShown.length} 台</span></div>` : "";
-  const more = emptyHf + pool + (hideMsg || showAll ? `<div class="sm mut" style="margin-top:2px"><span class="more" data-tlall="1">${showAll ? (hasDone ? "收起已跑完与这段时间没有任务的车道" : "收起这段时间没有任务的车道") : `另有 ${hideMsg}的车道，显示`}</span></div>` : "");
+  const more = emptyHf + (hideMsg || showAll ? `<div class="sm mut" style="margin-top:2px"><span class="more" data-tlall="1">${showAll ? (hasDone ? "收起已跑完与这段时间没有任务的车道" : "收起这段时间没有任务的车道") : `另有 ${hideMsg}的车道，显示`}</span></div>` : "");
   // 左栏要多宽（#108）：主机短名（入池主机留出角标宽）、车道名（从 x=18 起，右边留计划项圆点）都写得下；tlSvg 再按上限截
   const lw = Math.max(0, ...shown.flatMap(([h, vis]) => [textW(hostShort(h)) + (h.pool_label ? POOL_BADGE_W + 4 : 0) + 8,
     ...vis.map(l => 26 + 7 * Math.min(4, multi ? gsOf(l).length : 0) + textW(laneLabel(l) + laneTail(l, packOf(l).n > 1)))]));
@@ -1239,8 +1235,7 @@ function laneLab(l, gs, y, h, c, pk) {
   const js = rowJobs(l, l.away || l.host);
   pk ||= parPack(l, js);
   const lt = l.eph_spec ? `${hostOf(l.host).label || l.host}：已关闭的临时实例按规格归在这一行，悬停任务条看是哪台实例\n实例：${[...new Set(l.inst.values())].join("、")}\n完成 ${l.done}/${l.total}${l.failed ? " · 失败 " + l.failed : ""}`
-    : l.away ? `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n` + (l.pool ? `清单已交回算力池，之后的任务等看板放到某台；这一行是它在 ${hostOf(l.away).label || l.away} 跑过、在跑的任务`
-    : `清单已登记到 ${hostOf(l.host).label || l.host}，之后的任务在那台跑；这一格是登记搬走前 ${hostOf(l.away).label || l.away} 放行的，在这台跑完`) : `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n计划项：${laneGroups(js).map(g => GROUPS[g]?.label || g).join("、") || "—"}\n完成 ${l.done}/${l.total} · 排队 ${js.filter(j => j.status === "queued").length}${l.failed ? " · 失败 " + l.failed : ""}\n${l.shared ? `算力池共享清单：池内各台逐行认领，全池同时最多 ${l.par || 1} 行，此刻在跑 ${l.running_n || 0} 行；行序只是领取先后，排队行的预计时刻取积压推演机的推演\n` : l.par > 1 ? `并行清单：同时最多 ${l.par} 行，此刻在跑 ${l.running_n || 0} 行（卡吃满、在限流时 worker 不再加行）\n` : ""}${laneState(l)}${l.eta_ts ? "\n本车道完成 " + ts(l.eta_ts) + (l.has_hold ? holdGuess(js) ? "（含暂停，时长是猜的）" : "（含暂停，按它等的任务算）" : "") + (l.overrun ? "（当前任务已超估时，会更晚）" : "") : ""}${l.fs_skew ? `\n共享盘时钟${l.fs_skew > 0 ? "快" : "慢"} ${f1(Math.abs(l.fs_skew) / 60)} 分（已校正）` : ""}`;
+    : l.away ? `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n` + `清单已登记到 ${hostOf(l.host).label || l.host}，之后的任务在那台跑；这一格是登记搬走前 ${hostOf(l.away).label || l.away} 放行的，在这台跑完` : `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n计划项：${laneGroups(js).map(g => GROUPS[g]?.label || g).join("、") || "—"}\n完成 ${l.done}/${l.total} · 排队 ${js.filter(j => j.status === "queued").length}${l.failed ? " · 失败 " + l.failed : ""}\n${l.shared ? `算力池共享清单：池内各台逐行认领，全池同时最多 ${l.par || 1} 行，此刻在跑 ${l.running_n || 0} 行；行序只是领取先后，排队行的预计时刻取积压推演机的推演\n` : l.par > 1 ? `并行清单：同时最多 ${l.par} 行，此刻在跑 ${l.running_n || 0} 行（卡吃满、在限流时 worker 不再加行）\n` : ""}${laneState(l)}${l.eta_ts ? "\n本车道完成 " + ts(l.eta_ts) + (l.has_hold ? holdGuess(js) ? "（含暂停，时长是猜的）" : "（含暂停，按它等的任务算）" : "") + (l.overrun ? "（当前任务已超估时，会更晚）" : "") : ""}${l.fs_skew ? `\n共享盘时钟${l.fs_skew > 0 ? "快" : "慢"} ${f1(Math.abs(l.fs_skew) / 60)} 分（已校正）` : ""}`;
   const dc = l.away ? "var(--ok)" : l.eph_spec ? "var(--faint)" : l.returned ? "var(--faint)" : l.paused || l.holding || l.waiting ? "var(--warn)" : l.alive || l.managed && l.unfinished ? "var(--ok)" : l.unfinished && l.started !== false ? "var(--bad)" : "var(--faint)";
   // 车道名缩进挂在主机表头下面，一行；跑的计划项是标签栏右端的小圆点（各车道对齐，最多 4 个），名字见悬停。
   // 车道名放不下时圆点收成一个点加个数，车道名按 laneFit 截（留住「车道 N · 」与清单名的头尾，#108）
@@ -1283,7 +1278,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
     const tt = `${j.id}\n${stOf(j)[0]} · ${ts(a0)} → ${ts(e0)}` + (j.hold && j.status !== "done" ? `（${j.deps ? clipWaitWhy(j.dur_src) : "时长按估时猜"}）` : "")
       + (j.deps && !j.hold ? `\n${j.status === "queued" && j.wait ? `等 ${afterText(j.wait, D.id)} 跑完才开始` : "依赖 " + afterText(j.deps, D.id)}` : "") + (j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
       + (j.dur_min ? `\n预计 ${dur(j.dur_min * 60)}` : "") + (j.overrun_min ? ` · 已超 ${dur(j.overrun_min * 60)}` : "") + (j.actual_min != null ? ` · 实际 ${dur(j.actual_min * 60)}` : "")
-      + (j.status === "running" && !j.hold && j.eta_source ? `\n预计结束依据：${j.eta_source}` : "") + (j.host ? `\n${awayText(j)}（${l.shared ? "算力池共享清单，池内各台逐行认领" : l.pool ? "清单已交回算力池" : "清单已搬到 " + hostShort(hostOf(l.host))}）` : "")
+      + (j.status === "running" && !j.hold && j.eta_source ? `\n预计结束依据：${j.eta_source}` : "") + (j.host ? `\n${awayText(j)}（${l.shared ? "算力池共享清单，池内各台逐行认领" : "清单已搬到 " + hostShort(hostOf(l.host))}）` : "")
       + (j.verify ? "\n上次中断、退出结果未知，不会自动重跑：核对输出后用 labmon queue retry 重跑" : "")
       + (l.eph_spec ? `\n实例：${l.inst.get(j.lane) || j.lane}（已关闭）` : "")
       + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "")

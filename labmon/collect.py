@@ -34,7 +34,7 @@ from . import pool as PO
 from . import projects as PJ
 from . import store as DB
 from . import users as U
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pool_id_of, pools, stale_limit, user_hosts, with_queues, worker_on
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_pool_id, is_standalone, parse_time, pick_color, pools, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import link_step
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
@@ -53,7 +53,7 @@ IDLE_GRACE_S = 5 * 60         # 保活与任务都不在要连续这么久才报
 # 告警给谁看（#142，维护者 11-10 定：很多告警是给实验会话的，不都在看板上显眼列）：
 # user 要用户处理（只有用户能做，或机器出了要人看的事）；agent 只给实验会话（会话自己能处理）；both 两边都要（page 给用户写人话，msg 给会话写操作）
 AUDIENCE = ("user", "agent", "both")
-POOL_WAIT = "在算力池里等着放到某台"   # 池车道的等待原因（#24；放到哪台由看板定，C 之后会写具体原因）
+POOL_MIGRATE_WAIT = "等看板迁进算力池的共享队列"   # 池待放目录里还没迁的整条登记的等待原因（#671 PR4a；可删 2026-12-19，见 _lane）
 REG_GONE_S = 2 * STALE_S      # 登记“暂时看不到”不算没了（#614）：在用主机的登记取自它的 worker 状态，比共享盘上的登记文件最多晚 STALE_S，全局快照再晚至多一轮
 REG_KEEP_S = 24 * 3600        # 登记没了（worker rm、快照里这轮没有）的车道再按上次见到的主机留这么久（有活跃队列进程或在跑任务的防闪丢，monitor.toml 写的到期回原主机；无活跃进程与在跑任务的已摘登记（不见满 REG_GONE_S）收起并淘汰，#164、#431、#463）
 
@@ -64,7 +64,7 @@ def probe_spec(cfg: dict, host: dict) -> dict:
             "checks": [{k: c[k] for k in ("id", "if", "cmd", "detail", "timeout") if k in c} for c in host["checks"]],
             # 本机的队列，以及已归还主机上由本机经共享盘代读的队列（readonly：只读文件，PID 属于别的机器，不查进程；已确认全跑完的带 done_sig 短路，#164）；
             # 算力池里的（pool，#78）同样代读，但清单是刚从别处搬回池里的：那边手上在跑的还在跑，current 里放行的主机不是这台的照 #95 按在跑算
-            "queues": [{k: v for k, v in q.items() if k not in ("label", "host", "read_via", "reg", "reg_t", "reg_live", "reg_sleeping", "reg_stop", "reg_pool", "reg_shared", "done_sig", "done_act")}
+            "queues": [{k: v for k, v in q.items() if k not in ("label", "host", "read_via", "reg", "reg_t", "reg_live", "reg_sleeping", "reg_stop", "reg_shared", "done_sig", "done_act")}
                        | ({"sleep_skip": True} if q.get("reg") else {})
                        | ({"readonly": True, **({"done_sig": q["done_sig"], "done_act": q.get("done_act")} if q.get("done_sig") else {})} if q["read_via"] else {})
                        | ({"pool": True} if is_pool_id(q["host"]) else {})
@@ -82,7 +82,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
     id 是「目录末级名/清单」（撞了接目录的短哈希），排在 monitor.toml 的后面，按看板第一次见到的先后（同时见到的按清单路径）编号。
     同一清单登记在两台（#88）取在用的、再取登记晚的；主机清单里没有的主机（unlisted）、这轮没读到的（queues 为 None）不算。
     登记没了的再按上次见到的主机留 REG_KEEP_S，之后 monitor.toml 写了的回到它写的主机，没写的收起。
-    登记“暂时看不到”不算没了（reg_live 仍为真，#614）：清单在搬（池落机、撤离、worker add 换主机、pool-mode 整条↔共享），目的地 worker 的状态还没跟上时
+    登记“暂时看不到”不算没了（reg_live 仍为真，#614）：清单在搬（worker add 换主机、pool-migrate 整条迁共享），目的地 worker 的状态还没跟上时
     regs 里哪儿都没有它：上次见到不满 REG_GONE_S，或同一共享域（config.home_key，独立主机各自一个）里有 worker 慢的主机（slow：工作台快照 worker_slow，它的登记取自旧状态）。
     通配符队列不动：登记过的清单进探针的 explicit_jobs，自动发现跳过它们。
     同一清单两台都登记时比的登记时刻各是那台容器的时钟（状态里的 added_t、登记文件的 added），差几分钟，只在两份登记相隔较久时分得准。
@@ -107,7 +107,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
         # done_sig 仅对同一台仍处于已归还状态且同一份登记的清单有效；主机恢复使用（active）或重新登记后立即失效（#164）
         keep_done = st == "returned" and om.get("host") == hid and om.get("done_sig") is not None and om.get("reg_added") == q.get("added")
         new[k] = {"id": om.get("id"), "host": hid, "root": q["root"], "jobs": q["jobs"], "first": om.get("first", t), "seen": t,
-                  "reg_t": q.get("added_t"), "reg_added": q.get("added"), "reg_stop": q.get("stop"), "reg_pool": q.get("pool"),
+                  "reg_t": q.get("added_t"), "reg_added": q.get("added"), "reg_stop": q.get("stop"),
                   "reg_shared": q.get("shared"),
                   "sleeping": bool(q.get("sleeping")),
                   **({"done_sig": om["done_sig"], "done_act": om.get("done_act")} if keep_done else {})}
@@ -125,7 +125,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
     for q in cfg["queues"]:
         k = None if q["discover"] else list_path(q.get("root"), q.get("jobs"))
         used.add(k)
-        out.append(dict(q, host=new[k]["host"], reg_stop=new[k].get("reg_stop"), reg_pool=new[k].get("reg_pool"), reg_shared=new[k].get("reg_shared"),
+        out.append(dict(q, host=new[k]["host"], reg_stop=new[k].get("reg_stop"), reg_shared=new[k].get("reg_shared"),
                         reg_live=live_of(k, new[k])) if k in new else q)
     extra = sorted((k for k in new if k not in used), key=lambda k: (new[k]["first"], k))
     # 车道 id 定下来就记在 mem 里一直沿用（撞名的那条先没了，后一条也不改名：进度采样、挂起累计按 车道/任务 记）
@@ -142,7 +142,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
         # 暂时看不到的不误标为已摘，live_of）；reg_sleeping：worker 已将该登记转休眠
         live = live_of(k, m)
         out.append({"id": m["id"], "host": m["host"], "root": m["root"], "jobs": m["jobs"], "reg": True, "reg_t": m.get("reg_t"), "reg_live": live,
-                    "reg_sleeping": bool(m.get("sleeping")) if k in found else False, "reg_stop": m.get("reg_stop"), "reg_pool": m.get("reg_pool"), "reg_shared": m.get("reg_shared"),
+                    "reg_sleeping": bool(m.get("sleeping")) if k in found else False, "reg_stop": m.get("reg_stop"), "reg_shared": m.get("reg_shared"),
                     **({"done_sig": m["done_sig"], "done_act": m.get("done_act")} if m.get("done_sig") else {})})
     return out, new
 
@@ -352,38 +352,17 @@ def _last_act(q: dict, raw: dict) -> float:
     return float(raw.get("activity") or max((raw.get("marks") or {}).values(), default=0) or 0)
 
 
-def _pool_rec(pool: dict | None, q: dict, hcfg: dict | None = None) -> dict:
-    """按池 id + 清单键在 pool.lists 里查找对应待放记录（隔离跨共享盘域同名路径），兼顾旧两段键与单池默认名。"""
-    if not pool:
-        return {}
-    root, jobs, host = q.get("root"), q.get("jobs"), q.get("host")
-    pid = ((hcfg or {}).get(host) or {}).get("pool_id") or pool_id_of(host)
-    if pid:
-        r = pool.get(PO.key(root, jobs, pid))
-        if r is not None:
-            return r
-    rk = PO.key(root, jobs)
-    if rk in pool:
-        return pool[rk]
-    for v in pool.values():
-        if isinstance(v, dict) and v.get("pool_host") == host and PO.key(v.get("root"), v.get("jobs")) == rk:
-            return v
-    return {}
-
-
-def _sleeping_of(q: dict, raw: dict | None, pool: dict | None = None) -> bool:
+def _sleeping_of(q: dict, raw: dict | None) -> bool:
     """这条队列此刻是不是已休眠（#164）：在用主机有探针现场结果时只认现场（raw.sleeping / raw.worker.sleeping），
-    不因 worker 状态过期（raw.worker 为 None）误回退旧快照的 reg_sleeping；算力池看 pool.lists[].sleeping；其余才退回 reg_sleeping。"""
+    不因 worker 状态过期（raw.worker 为 None）误回退旧快照的 reg_sleeping；算力池入口下的（共享队列）只看 raw.sleeping；其余才退回 reg_sleeping。"""
     if is_pool_id(q.get("host")):
-        if _pool_rec(pool, q).get("sleeping"):
-            return True
         return bool(raw.get("sleeping")) if raw is not None else bool(q.get("reg_sleeping"))
     if raw is not None:
         return bool(raw.get("sleeping") or (raw.get("worker") or {}).get("sleeping"))
     return bool(q.get("reg_sleeping"))
 
 
-def _quiet(q: dict, raw: dict | None, returned: bool, t: float, pool: dict | None = None) -> bool:
+def _quiet(q: dict, raw: dict | None, returned: bool, t: float) -> bool:
     """不是 monitor.toml 写明的车道（只在登记里有的、通配符自动发现的）收不收起（#117、#164、#431、#463）：
     - 这一轮没有这条清单的数据（刚登记、探针还没读到）：不收；
     - 探针已确认休眠短路（raw.sleeping）或已归还且确认全跑完短路（readonly_done）：立即收起；
@@ -409,7 +388,7 @@ def _quiet(q: dict, raw: dict | None, returned: bool, t: float, pool: dict | Non
         return True
     if any(j["status"] == "queued" for j in jobs):
         return False
-    if _sleeping_of(q, raw, pool):
+    if _sleeping_of(q, raw):
         return True
     if raw.get("jobs_err"):
         return False
@@ -431,7 +410,7 @@ def _is_done_lane(q: dict, raw: dict | None, returned: bool, t: float) -> bool:
     return bool(jobs) and all(j["status"] == "done" for j in jobs)
 
 
-def _lane_specs(cfg: dict, raw_by_host: dict, t: float, pool: dict | None = None) -> tuple[list[dict], float, list[dict]]:
+def _lane_specs(cfg: dict, raw_by_host: dict, t: float) -> tuple[list[dict], float, list[dict]]:
     """配置里的队列 → 车道规格、收起的车道里最晚的一次活动（_no_work 用；没有收起的为 0）、收起的只在登记里有的车道 [{host, root, queue, last, sleeping}]
     （快照的 quiet：项目「管理」抽屉逐条清单里不列这些，#121、#164；last 是最后一次活动，没有为 0；sleeping：worker 已转休眠）。
     通配符队列按探针发现的清单展开；展开出的与只在登记里有的车道按 _quiet 收起，monitor.toml 写明的一直显示。
@@ -443,11 +422,11 @@ def _lane_specs(cfg: dict, raw_by_host: dict, t: float, pool: dict | None = None
     def keep(q: dict, raw: dict | None) -> None:
         nonlocal last
         ret = bool(returned[q["host"]])
-        if _quiet(q, raw, ret, t, pool):
+        if _quiet(q, raw, ret, t):
             act = _last_act(q, raw) if raw else 0.0
             last = max(last, act)
             if q.get("reg"):
-                hid.append({"host": q["host"], "root": q["root"], "queue": q["jobs"], "last": round(act), "sleeping": _sleeping_of(q, raw, pool)})
+                hid.append({"host": q["host"], "root": q["root"], "queue": q["jobs"], "last": round(act), "sleeping": _sleeping_of(q, raw)})
         else:
             out.append((q, _is_done_lane(q, raw, ret, t)))
     for q in cfg["queues"]:
@@ -507,7 +486,7 @@ def _sync_returned_done(cfg: dict, raw_by_host: dict, sd: Path, t: float) -> Non
             save_json(f, mem)
 
 
-def _prune_dead_reg_lanes(cfg: dict, probes: dict, sd: Path, t: float, pool: dict | None = None) -> None:
+def _prune_dead_reg_lanes(cfg: dict, probes: dict, sd: Path, t: float) -> None:
     """采集收尾及时淘汰 reg_lanes.json（#431）：对本轮已确认 reg=True、reg_live=False、
     本轮实时探针（probes[src][0]）读到结果且被 _quiet() 收起的条目直接移除，使其下一轮彻底退出 queues/explicit_jobs 与范围外主机探测。"""
     f = sd / "reg_lanes.json"
@@ -523,7 +502,7 @@ def _prune_dead_reg_lanes(cfg: dict, probes: dict, sd: Path, t: float, pool: dic
         raw = ((p or {}).get("queues") or {}).get(q["id"])
         if raw is None:
             continue
-        if _quiet(q, raw, returned.get(q["host"], False), t, pool):
+        if _quiet(q, raw, returned.get(q["host"], False), t):
             dead[list_path(q.get("root"), q.get("jobs"))] = q["host"]
     if not dead:
         return
@@ -623,12 +602,10 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
     _history(cfg, snap, state, hist, hist_legacy, t, new_rows)
     snap["gpu_mine"] = gpu_mine(cfg["id"], [h["id"] for h in snap["hosts"]], glob_snap, t)
     snap["rebalance"] = (glob_snap.get("rebalance") or {}).get(cfg["id"])    # 挪法建议（rebalance.suggest 在工作台那一轮算好的）：_lane 的 borrow_cut 与 _rebalance 用
-    # 算力池里这个项目待放的清单为什么还没放、从何时起等（全局快照 pool.lists）：池车道的等待原因与 pool_wait 告警用
-    snap["pool"] = {k: v for k, v in ((glob_snap.get("pool") or {}).get("lists") or {}).items() if v.get("project") == cfg["id"]}
     ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t, glob_snap)
     _prune_out_of_scope_hosts(snap, cfg["id"], glob_snap)
     _sync_returned_done(cfg, raw_by_host, sd, t)
-    _prune_dead_reg_lanes(cfg, probes, sd, t, snap.get("pool"))
+    _prune_dead_reg_lanes(cfg, probes, sd, t)
     _groups(cfg, snap, state, ratios)
     _host_alerts(cfg, snap, state, hist, glob_snap, t)
     _ephemeral_alerts(cfg, snap, raw_by_host, t)
@@ -1127,7 +1104,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "running": set(),                                        # 运行中任务的 车道/任务 键
             "hcfg": {h["id"]: h for h in cfg["hosts"]},
             "wst": {e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")}}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
-    specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t, snap.get("pool"))
+    specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
     _state_dir_dup_alerts(snap, work)
@@ -1248,16 +1225,17 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     sv = _shared_view(q, work["wst"], t) if q.get("reg_shared") else None
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
         lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
-                    waiting=None if lane.get("paused") else sv["waiting"], stuck=sv["stuck"], pool_since=None)
+                    waiting=None if lane.get("paused") else sv["waiting"], stuck=sv["stuck"])
+        nm = None if sv["up"] else PO.member_block(q["reg_shared"], cfg["id"])
+        if nm:                                       # 项目主人已不是池成员：池内各台不领它（pool.claim_sources），写明原因，不报队列进程不在
+            lane.update(managed=True, waiting=None if lane.get("paused") else nm)
         for j in jobs:
             j["plan"] = sv["plans"].get(j["id"]) if j["status"] in ("running", "queued") and not j.get("verify") else None
             if j["status"] == "running" and PO.frozen_claim(j.get("where"), work.setdefault("claims", PO.claim_view())):
                 j["frozen"] = True                    # 认领它的主机失联满 10 分钟、看板没说归还：所有权冻结，别的主机不动它（与 queue retry --force 同一门槛）
-    elif hcfg[q["host"]].get("pool"):                # 算力池里待放的（#24）：没有 worker 管，等看板放到某台；不报队列进程不在
-        pv = _pool_rec(snap.get("pool"), q, hcfg)     # 为什么还没放（全局快照 pool.lists）
-        done = pv.get("done")                         # 池里跑完了的（pool.lists 的 done，#86）：不算在等、不写已等多久
-        lane.update(pool=True, managed=True, alive=False, waiting=None if lane.get("paused") or done else POOL_WAIT + (f"：{pv['why']}" if pv.get("why") else ""),
-                    pool_since=None if done else pv.get("since"))     # 从何时起在池里等（页面上写已等多久，#89）
+    elif hcfg[q["host"]].get("pool"):                # 池待放目录里还没迁成共享的整条登记（#671 PR4a）：没有 worker 放它，等看板 pool._migrate_step 迁；不报队列进程不在
+        # 可删（2026-12-05 起不再产生，部署后看板一轮迁完）：2026-12-19 连同 pool._migrate_step 一起删
+        lane.update(pool=True, managed=True, alive=False, waiting=None if lane.get("paused") else POOL_MIGRATE_WAIT)
     if lane.get("held") and not lane.get("paused") and not any(j["status"] == "running" for j in jobs):
         lane["paused"] = lane["waiting"]          # 被临时指令挡住（drain、本项目暂停、续租截止、约定归还）：按暂停算，不报空转（约定归还挡住的另报 borrow_cut）
     if not lane.get("paused") and not returned:
@@ -1324,16 +1302,8 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                 failed=sum(j["status"] == "failed" for j in jobs), unfinished=unfinished, no_gpu=no_gpu,
                 eta_ts=max(ends) if unfinished and None not in ends and not lane.get("paused") else None)   # 有推演不出的（stuck）就不写
     snap["lanes"].append(lane)
-    pv = _pool_rec(snap.get("pool"), q, hcfg) if lane.get("pool") else {}
-    if pv.get("since") and unfinished and not pv.get("done") and not lane.get("paused") and (pv.get("nofit") or t - pv["since"] >= PO.POOL_TELL_S):
-        # 池里待放满 2 小时，或全池所有健康主机均放不下（nofit）立即报：一条清单一条，只给会话（池里排队是常态，不标红）。
-        nofit = bool(pv.get("nofit"))
-        alerts.append(alert(f"pool_wait:{cfg['id']}:{q['id']}" + (":nofit" if nofit else ""), "agent",
-                            f"{q.get('jobs')} 在{hcfg[q['host']]['label']}里等了 {fmt_dur(t - pv['since'])}（{pv.get('why') or '还没放到哪台'}）。"
-                            + ("池里此刻放不下它：要早点跑就登记到自己能用的主机" if nofit else "不急就接着等；要早点跑可以登记到自己能用的主机")
-                            + "（labmon worker add <主机> ROOT JOBS --project <项目>，一条清单只归一台，它就出了池）"))
     if returned:
-        if unfinished and not q.get("reg_pool"):
+        if unfinished:
             left = f"{hcfg[q['host']]['label']} 已归还，{q['name']} 还有 {unfinished} 个任务没跑完"
             # key 带主机与归还时刻（#129）：搬到别的主机、那台又还掉是新的一件；归还期间不变
             alerts.append(alert(f"returned_unfinished:{q['id']}:{q['host']}:{int(returned)}", "both",

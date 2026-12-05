@@ -1,4 +1,4 @@
-"""worker 开并行车道与算力池选台评估（fit / fit_list / fit_head / FitHost）。"""
+"""worker 开并行车道评估（fit / fit_list / FitHost）。"""
 import glob
 import json
 import math
@@ -298,7 +298,7 @@ def fit_deps(p, q, rows, hist, now):
     状态文件都按别的主机读（这台自己的 status.json 也读：它的 todo 里有别的清单还会跑的行）。"""
     w = object.__new__(_W.Worker)
     w.host, w.p, w.info, w.ovr, w.running, w.hist = p.host, types.SimpleNamespace(status=None, returned=p.returned), {}, [], {}, hist
-    w.qlists, w.olists, w.pool_heads, w.dep_miss, w.peer_t = {q["key"]: (None, [(n, _Q.hints(c)) for n, c in rows])}, {}, [], {}, -math.inf
+    w.qlists, w.olists, w.dep_miss, w.peer_t = {q["key"]: (None, [(n, _Q.hints(c)) for n, c in rows])}, {}, {}, -math.inf
     w.dep_state([q], now)
     w.ends = w.dep_base_ends()                # 与推演共用同一份基础依赖结束表：等待原因写“预计几点”（#166）
     return w
@@ -363,16 +363,13 @@ def fit(p, names, project=None):
     return 0
 
 
-def fit_list(p, root, jobs, project, hosts, as_json=False):
+def fit_list(p, root, jobs, project, hosts):
     """一条清单里还会跑、互不依赖的行此刻能在几台主机上再开几条车道（labmon worker fit 主机 ROOT JOBS --list --project P，#35 B）：
     行取清单文件里没标完（.done、.failed）、不在哪台跑着的（rows_left）；单列、不分的：前置还没满足的（after= 没跑成功、afterany= 没跑完、等不来、成环，
     同真放行的 dep_block，fit_deps）、有别的行写了依赖等着它的（同 offers 的 cant_move：挪走后等它的何时开始会变，dep_waiters）、gang=、占位任务（#144）。
     主机是 hosts（看板按共用 worker 目录的在用主机给，config.home_peers；不给只看这台），在这台上读它们的 status.json（共享 HOME，不多连 ssh），
     状态过期的写明没算。按清单顺序逐行，每行先在这次分到车道最少的那台上试（一样少的按 hosts 的顺序），判断同单行的 fit（FitHost.open）；
-    哪台都放不下的到此为止，其余排在后面。只回答此刻放得下多少：怎么拆清单、开不开由实验会话定。
-    as_json（--json，算力池往哪台放，pool.fit_head，#25）：只看队首（还会跑、没在跑的第一行；依赖由 worker 状态的 pool_heads 管，这里不判），
-    打一行 JSON {head, need {ngpu, vram 每卡 GiB, src 显存估计的来源（提示值的才要装得下，按历史估的超过整卡按整卡算：card_need）, ram GiB, cpus}, dur 分钟（不知道为 null）, hosts {主机: {ok, why}}}；
-    各台的判断同上（FitHost.open），没有能算的主机也给 need；没有还要跑的行 head 为 null。"""
+    哪台都放不下的到此为止，其余排在后面。只回答此刻放得下多少：怎么拆清单、开不开由实验会话定。"""
     now = _C.time.time()
     root = os.path.abspath(root)
     path = os.path.normpath(os.path.join(root, jobs))
@@ -383,12 +380,9 @@ def fit_list(p, root, jobs, project, hosts, as_json=False):
         if project and q["project"] != project:
             print("%s 登记在 %s 上，属于项目 %s，不是 %s" % (path, reg[0], q["project"], project))
             return 2
-        if q.get("shared"):                       # 算力池共享清单（#581）：池内各台逐行认领，不用拆清单开车道，也不走整条落机
-            if as_json:
-                print(json.dumps({"head": None, "shared": q["shared"], "hosts": {}}, ensure_ascii=False))
-            else:
-                print("%s 是算力池 %s 的共享清单：池内各台逐行认领，全池最多同时跑 par=%d 行，不用拆清单开车道；要多跑几行同时起，调 par（labmon queue par）"
-                      % (path, q["shared"], _Q.list_par(_C.read(q["jobs_path"], ""))))
+        if q.get("shared"):                       # 算力池共享清单（#581）：池内各台逐行认领，不用拆清单开车道
+            print("%s 是算力池 %s 的共享清单：池内各台逐行认领，全池最多同时跑 par=%d 行，不用拆清单开车道；要多跑几行同时起，调 par（labmon queue par）"
+                  % (path, q["shared"], _Q.list_par(_C.read(q["jobs_path"], ""))))
             return 0
     else:
         if not project:
@@ -405,7 +399,7 @@ def fit_list(p, root, jobs, project, hosts, as_json=False):
     hist, fhs, skip = _C.load_hist({}, host=p.host) or [], [], {}
     resets = _C.load_hist_resets({}, host=p.host, standalone=os.environ.get("LABMON_STANDALONE") == "1") or []
     running = set()
-    for h in hosts if as_json else hosts or [p.host]:        # --json 只看给的几台（池目录没有 worker，不看这台）
+    for h in hosts or [p.host]:
         hp = _C.Paths(h)
         st, why = fit_status(hp, h, now)
         if st is None:
@@ -433,13 +427,6 @@ def fit_list(p, root, jobs, project, hosts, as_json=False):
         return 2
     pend = _Q.first_rows(pend)
     pend = [(n, c) for n, c in pend.items() if n not in running]
-    if as_json:
-        head = pend[0] if pend else None
-        if (q.get("par") or 1) > 1 and pend:   # 并行清单（#147）：同 pool_view 取窗口里第一行依赖满足的
-            dw = fit_deps(p, q, rows, hist, now)
-            head = next((x for x in pend[:q["par"]] if not dw.dep_block(dict(_Q.job_of(*x), project=q["project"]), now)), head)
-        print(json.dumps(fit_head(q, head, fhs, skip, hist, now), ensure_ascii=False))
-        return 0
     skip = list(skip.values())
     apart, todo = [], []
     dw = fit_deps(p, q, rows, hist, now)
@@ -502,35 +489,3 @@ def fit_list(p, root, jobs, project, hosts, as_json=False):
     else:
         print("此刻哪台都不再开车道：%s" % ("这些行排在已有车道后面" if todo else "没有能分的行"))
     return 0
-
-
-def fit_head(q, head, fhs, skip, hist, now):
-    """fit --list --json 的那一行（fit_list）：清单 q 的队首 head（(任务名, 命令)，没有为 None）要多少、在各台（fhs：FitHost，skip：没算的 {主机: 原因}）放不放得下。
-    need 不看哪台（没有能算的主机也给）：按一台空的 FitHost 拼请求（与真放行同一个 job_spec，只是没有型号与在跑同类）。
-    每台在 fhs 中的主机另返回 nofit（整机硬件放不下）、load（复用 pure.other_load 统计整机聚合负载）、free_cards（空闲卡数）、
-    free_vram（各卡可用显存之和 MiB）与 same_proj（该台已有同项目任务或队列，供 $LABMON_CACHE 亲和打分，#212）。"""
-    if head is None:
-        return {"head": None, "need": None, "dur": None,
-                "hosts": {h: {"ok": False, "why": "清单里没有还要跑的行", "nofit": False} for h in [f.host for f in fhs] + list(skip)}}
-    n, c = head
-    r, e, x = FitHost(q.get("_host") or "", {}, hist, {}).req(q, n, c, None)
-    out = {"head": n, "need": {"ngpu": x["ngpu"], "vram": round(x["vram"] or 0.0, 2), "src": x["src"], "ram": round(x["ram"] or 0.0, 2), "cpus": x["cpus"]},
-           "dur": x["dur"] and round(x["dur"]),
-           "hosts": {h: {"ok": False, "why": why, "nofit": False, "skip": True} for h, why in skip.items()}}
-    for fh in fhs:
-        S = fh.S
-        busy = ({u for j in S["jobs"] if not j["hold"] for u in j["gpus"]} | {u for j in S["ext"] for u in j.get("gpus") or []}
-                | {g["uuid"] for g in fh.st.get("gpu_procs") or [] if g.get("owner") != "keepalive"})
-        free_cards = sum(1 for card in S["cards"] if card["uuid"] not in busy)
-        free_vram = round(sum(max(0.0, v) for v in _S.card_free(S).values()), 1)
-        load = _P.other_load(fh.st, None)
-        proj = q.get("project")
-        same_proj = bool(proj) and (
-            any(j.get("project") == proj for j in fh.st.get("running") or [])
-            or any(qq.get("project") == proj for qq in fh.st.get("queues") or [])
-        )
-        r, e, x = fh.req(q, n, c, None)
-        say, why = fh.open(r, e, x, now)
-        out["hosts"][fh.host] = {"ok": bool(say), "why": say or why, "nofit": bool(fh.last_nofit),
-                                 "load": load, "free_cards": free_cards, "free_vram": free_vram, "same_proj": same_proj}
-    return out

@@ -375,47 +375,55 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
     return "\n".join(lines) + "\n"
 
 
-def pool_mode(phid, mode):
-    """算力池切换共享 / 整条调度（#581，看板 pool.tick 对账时经一条 ssh 调；幂等，输出一行 JSON 摘要）。整段在登记锁（reg_lock）里搬登记文件：
-    - shared：池待放目录 hosts/<池>/queues 与各主机目录下池放过去的（登记里 pool 是本池）的登记搬进 hosts/<池>/shared。同一个文件名（qslug），
-      车道 key 不变：原主机手上在跑的行原样跑，下一轮按共享的规矩认作自己的认领行。登记着它的主机（搬之前这一轮还可能按整条放新的一行）
-      与这条清单 current 里出现的主机（看板已标归还的除外）有没在状态里报 caps shq1、
-      或状态里没报会读这条清单的共享登记（pure.consumes 按池与这条的项目问：旧版 worker，独立、不领这个池、已不在这个池，或借来只领别的项目的主机
-      读不到它，收尾时都按整条的办法不加锁改 current，#671），就先不搬，
-      记在 skipped，下一轮再试；
-    - whole：hosts/<池>/shared 下的登记搬回池待放目录，回到整条调度；各台手上认领着的行由各自跑完收尾，待放清单按 elsewhere 规则等它们收尾后再落机。"""
-    pid = _P.pool_id_of(phid)
-    hd = os.path.join(_C.HOME, "hosts")
-    qdir, sdir = os.path.join(hd, phid, "queues"), os.path.join(hd, phid, _P.SHARED_SUB)
-    moved, skipped = [], []
-    gone = set()                                  # 看板写给各台的已归还主机（returned.json）：那些行由池内成员代收，不等它们升级
-    for rf in glob.glob(os.path.join(hd, "*", "returned.json")):
+def _gone_hosts():
+    """看板写给各台的已归还主机（各台 returned.json 的并集）：那些行由池内成员代收，不等它们升级。"""
+    gone = set()
+    for rf in glob.glob(os.path.join(_C.HOME, "hosts", "*", "returned.json")):
         try:
             gone |= set(json.loads(_C.read(rf, "{}") or "{}").get("hosts") or [])
         except (ValueError, AttributeError, TypeError):
             pass
+    return gone
 
-    def unready(h, project):
-        """这台手上这个项目的行收尾时会不会按整条的办法不加锁改 current：返回原因，不会的为 None。"""
-        try:
-            st = json.loads(_C.read(os.path.join(hd, h, "status.json"), "{}") or "{}")
-        except ValueError:
-            st = {}
-        st = st if isinstance(st, dict) else {}
-        if _C.SHARED_CAP not in (st.get("caps") or []):
-            return "worker 还没升级（状态里没有 %s）" % _C.SHARED_CAP
-        if not _P.consumes(st, pid, project):
-            return "不会读这条共享清单（独立、不领这个池、已不在这个池，或只领这个池里别的项目）"
-        return None
+
+def unready(h, pid, project):
+    """主机 h 手上这个项目的行收尾时会不会按整条的办法不加锁改 current（#581、#671；pool-migrate 与 add 到池共用）：返回原因，不会的为 None。
+    状态里没报 caps shq1（旧版 worker），或没报会读这个项目在池 pid 里的共享登记（pure.consumes：独立、不领这个池、已不在这个池，或借来只领别的项目）都算不会。"""
+    try:
+        st = json.loads(_C.read(os.path.join(_C.HOME, "hosts", h, "status.json"), "{}") or "{}")
+    except ValueError:
+        st = {}
+    st = st if isinstance(st, dict) else {}
+    if _C.SHARED_CAP not in (st.get("caps") or []):
+        return "worker 还没升级（状态里没有 %s）" % _C.SHARED_CAP
+    if not _P.consumes(st, pid, project):
+        return "不会读这条共享清单（独立、不领这个池、已不在这个池，或只领这个池里别的项目）"
+    return None
+
+
+def _reg_pool(reg):
+    """旧整条登记里的池 id（#212 存池 id 字符串；更早的写 1/True 算默认池）。"""
+    rp = reg.get("pool") if isinstance(reg, dict) else None
+    return rp if isinstance(rp, str) and rp else (_P.POOL if rp else None)
+
+
+def pool_migrate(phid):
+    """把算力池还没迁的整条登记一次迁成共享队列（#671 PR4a，看板 pool._migrate_step 经一条 ssh 调；幂等，输出一行 JSON 摘要）。
+    可删（2026-12-05 引入）：池只用共享队列以后不再产生整条登记，2026-12-19 连同 pool._migrate_step 一起删。
+    整段在登记锁（reg_lock）里搬登记文件：池待放目录 hosts/<池>/queues 与各主机目录下池放过去的（登记里 pool 是本池）的登记搬进 hosts/<池>/shared。
+    同一个文件名（qslug），车道 key 与状态目录不变：原主机手上在跑的行原样跑，下一轮按共享的规矩认作自己的认领行（core.shared_bind）。
+    登记着它的主机（搬之前这一轮还可能按整条放新的一行）与这条清单 current 里出现的主机（看板已标归还的除外）有一台 unready 就先不搬，
+    记在 skipped，下一轮再试。"""
+    pid = _P.pool_id_of(phid)
+    hd = os.path.join(_C.HOME, "hosts")
+    qdir, sdir = os.path.join(hd, phid, "queues"), os.path.join(hd, phid, _P.SHARED_SUB)
+    moved, skipped = [], []
+    gone = _gone_hosts()
     with _Q.reg_lock(required=True):
-        if mode == "shared":
-            srcs = [f for f, _ in _Q.regs(qdir)] if os.path.isdir(qdir) else []
-            for d in sorted(glob.glob(os.path.join(hd, "*", "queues"))):
-                if not _P.is_pool_id(os.path.basename(os.path.dirname(d))):
-                    srcs += [f for f, reg in _Q.regs(d) if isinstance(reg, dict) and reg.get("pool") == pid]
-            dst_dir = sdir
-        else:
-            srcs, dst_dir = ([f for f, _ in _Q.regs(sdir)] if os.path.isdir(sdir) else []), qdir
+        srcs = [f for f, _ in _Q.regs(qdir)] if os.path.isdir(qdir) else []
+        for d in sorted(glob.glob(os.path.join(hd, "*", "queues"))):
+            if not _P.is_pool_id(os.path.basename(os.path.dirname(d))):
+                srcs += [f for f, reg in _Q.regs(d) if _reg_pool(reg) == pid]
         for f in srcs:
             try:
                 reg = json.loads(_C.read(f) or "")
@@ -426,21 +434,21 @@ def pool_mode(phid, mode):
             item = {"root": reg.get("root"), "jobs": reg.get("jobs"), "project": reg.get("project"), "from": os.path.basename(os.path.dirname(os.path.dirname(f)))}
             own = {item["from"]} if not _P.is_pool_id(item["from"]) else set()
             try:                                  # current 读不了（不是没有）：在跑行在哪几台说不准，先不搬
-                hs = sorted(h for h in own | {c[3] for c in _Q.read_current(q["state"], strict=True) if c[3]} if h not in gone) if mode == "shared" else []
+                hs = sorted(h for h in own | {c[3] for c in _Q.read_current(q["state"], strict=True) if c[3]} if h not in gone)
             except OSError as e:
                 skipped.append(dict(item, kind="state", why="状态目录的 current 读不了：%s" % e))
                 continue
-            old = [(h, why) for h in hs for why in [unready(h, item["project"])] if why]
-            dst = os.path.join(dst_dir, os.path.basename(f))
+            old = [(h, why) for h in hs for why in [unready(h, pid, item["project"])] if why]
+            dst = os.path.join(sdir, os.path.basename(f))
             if old:
                 skipped.append(dict(item, kind="host", why="；".join("主机 %s %s" % hw for hw in old)))
             elif os.path.exists(dst):
                 skipped.append(dict(item, kind="dup", why="目标目录已有同名登记"))
             else:
-                os.makedirs(dst_dir, exist_ok=True)
+                os.makedirs(sdir, exist_ok=True)
                 os.replace(f, dst)
                 moved.append(item)
-    print(json.dumps({"ok": True, "pool": pid, "mode": mode, "moved": moved, "skipped": skipped}, ensure_ascii=False))
+    print(json.dumps({"ok": True, "pool": pid, "moved": moved, "skipped": skipped}, ensure_ascii=False))
     return 0
 
 
@@ -449,15 +457,13 @@ def main(argv=None):
     if argv[:1] == ["slot"]:
         return slot_main(argv[1:])
     ap = argparse.ArgumentParser(prog="labmon_worker.py")
-    ap.add_argument("cmd", choices=["run", "add", "rm", "ls", "stop", "limit", "override", "fit", "thaw", "clean", "pool-mode"])
+    ap.add_argument("cmd", choices=["run", "add", "rm", "ls", "stop", "limit", "override", "fit", "thaw", "clean", "pool-migrate"])
     ap.add_argument("args", nargs="*", help="add / rm：ROOT JOBS；limit：tag=N…；override：add|rm KIND [目标] 或 ls；fit：任务名…（--list 时 ROOT JOBS）")
     ap.add_argument("--host", required=True)
     ap.add_argument("--idle", action="store_true", help="add：仅在清单空闲时更换资源")
     ap.add_argument("--gpus", help="add：只用这些卡（nvidia-smi 序号，逗号分隔）")
     ap.add_argument("--project", help="add：看板的项目 id（必写）；fit：按这个项目的历史估（缺省取同名任务最近一次的项目）；clean：仅清理该项目")
     ap.add_argument("--expect-project", help="add / rm：在登记锁内核对这条清单所属的项目")
-    ap.add_argument("--pool", nargs="?", const=_P.POOL, default=None, help="add：算力池放过来的（登记里记池 id，用于区分池放的清单）")
-    ap.add_argument("--expect-from", help="add：在登记锁内核对这条清单此刻还登记在这台（算力池搬清单用，#25：会话已撤回、已搬走的不再重新登记）")
     ap.add_argument("--stop", help="add：暂停时怎么停：boundary（缺省，等当前任务跑完）/ term / file:<相对 ROOT 的路径>")
     ap.add_argument("--until", type=float, help="override add：到期时刻（epoch 秒）")
     ap.add_argument("--now", action="store_true", help="override add pause：立即按停法停下正在跑的")
@@ -469,7 +475,6 @@ def main(argv=None):
     ap.add_argument("--keep", type=json.loads, help='override add guest：给对方留的量，JSON {"vram": 每张对方的卡 GiB, "ram": GiB, "cpu": 核, "hold": 预先留出, "away": 对方说好不用到几点（epoch 秒，那以前不留）}')
     ap.add_argument("--list", action="store_true", help="fit：位置参数是 ROOT JOBS，看这条清单还会跑的行能在几台上再开几条车道")
     ap.add_argument("--hosts", help="fit --list：看哪几台（逗号分隔；看板按共用 worker 目录的在用主机给，缺省只看这台）")
-    ap.add_argument("--json", action="store_true", help="fit --list：只看队首，打一行 JSON（算力池往哪台放用，#25）")
     ap.add_argument("--replace", action="store_true", help="run：已有 worker 时让它退出后接管（升级用）")
     ap.add_argument("--daemon", action="store_true", help="run：以独立会话/脱离进程组在后台启动 worker 后立即返回（Linux/macOS/Windows 通用）")
     ap.add_argument("--shared", help="run：组里共用的那块盘的挂载点（如 /root/data1），给了就参与统计它的用量")
@@ -480,10 +485,10 @@ def main(argv=None):
     ap.add_argument("--yes", action="store_true", help="clean：确认执行清理（否则仅预览）")
     a = ap.parse_args(argv)
     p = _C.Paths(a.host)
-    if a.cmd == "pool-mode":
-        if a.args not in (["shared"], ["whole"]) or not _P.is_pool_id(a.host):
-            ap.error("pool-mode 用法：pool-mode shared|whole --host pool:<id>")
-        return pool_mode(a.host, a.args[0])
+    if a.cmd == "pool-migrate":
+        if a.args or not _P.is_pool_id(a.host):
+            ap.error("pool-migrate 用法：pool-migrate --host pool:<id>")
+        return pool_migrate(a.host)
     if a.cmd == "run":
         if a.daemon:
             child_argv = [x for x in argv if x != "--daemon"]
@@ -509,7 +514,7 @@ def main(argv=None):
                 except (OSError, ValueError) as e:
                     print(str(e), file=sys.stderr)
                     return 2
-            return _FT.fit_list(p, a.args[0], a.args[1], a.project, [h for h in (a.hosts or "").split(",") if h], a.json)
+            return _FT.fit_list(p, a.args[0], a.args[1], a.project, [h for h in (a.hosts or "").split(",") if h])
         if not a.args:
             ap.error("fit 需要任务名")
         return _FT.fit(p, a.args, a.project)
@@ -537,14 +542,12 @@ def main(argv=None):
                 print(str(e), file=sys.stderr)
                 return 2
         # 核对项目、查状态目录、登记与搬走，整段经同一把登记锁。
-        with _Q.reg_lock(required=bool(a.expect_project or a.expect_from)):
+        with _Q.reg_lock(required=bool(a.expect_project) or _P.is_pool_id(a.host)):
             dirs = _Q.reg_dirs()
-            # 登记到池的：池的共享登记目录（#581）也算这个池自己的，共享模式下的清单 rm、重登记都就地改，不搬出共享队列
+            # 登记到池的：池的共享登记目录（#581）与池待放目录（p.queues）都算这个池自己的，rm、重登记就地改。
+            # 可删（#671 PR4a）：池待放目录只剩迁移前留下的整条登记，2026-12-19 迁移代码删掉时这里只留共享目录
             own = [p.queues] + ([dirs[_P.shared_key(a.host)]] if _P.is_pool_id(a.host) and _P.shared_key(a.host) in dirs else [])
             old_regs = [x for d in own for x in _Q.matching_regs(d, root, a.args[1], by_file=a.cmd == "rm")]
-            if a.cmd == "add" and a.expect_from and not (dirs.get(a.expect_from) and _Q.reg_files(dirs[a.expect_from], root, a.args[1])):
-                print("这条清单已不在 %s 上（撤回或搬走了）：不搬" % a.expect_from, file=sys.stderr)
-                return 2
             if a.expect_project:
                 matches = list(old_regs)
                 if a.cmd == "add":
@@ -590,8 +593,10 @@ def main(argv=None):
             if guest and a.project not in guest["target"].split(","):
                 print("主机 %s 是借来的，只给 %s 用（这条队列的项目是 %s）" % (a.host, "、".join(guest["target"].split(",")), a.project), file=sys.stderr)
                 return 2
-            os.makedirs(p.queues, exist_ok=True)
-            f = old[0] if old else os.path.join(p.queues, _Q.qslug(root, a.args[1]) + ".json")
+            # 池只用共享队列（#671 PR4a）：登记写进 hosts/<池>/shared，池内各台逐行认领；池待放目录里旧的整条登记一并删掉（old 里非共享目录的）
+            qd = os.path.join(_C.HOME, "hosts", a.host, _P.SHARED_SUB) if _P.is_pool_id(a.host) else p.queues
+            os.makedirs(qd, exist_ok=True)
+            f = next((x for x in old if os.path.dirname(x) == qd), os.path.join(qd, _Q.qslug(root, a.args[1]) + ".json"))
             if a.expect_project and not old and os.path.lexists(f):
                 print("登记文件名已被占用：请找管理员", file=sys.stderr)
                 return 2
@@ -600,8 +605,6 @@ def main(argv=None):
                 reg["gpus"] = [int(x) for x in a.gpus.split(",")]
             if a.stop:
                 reg["stop"] = a.stop
-            if a.pool and not _P.is_pool_id(a.host):
-                reg["pool"] = a.pool
             # 两条队列共用状态目录：current、lock、完成标记会互相覆盖。各主机共用同一块盘，别的主机上登记的也算（#314）
             q_new = _Q.load_queue(dict(reg, _slug="new"))
             st = q_new["state"]
@@ -612,8 +615,22 @@ def main(argv=None):
             if conflict:
                 print(conflict, file=sys.stderr)
                 return 2
-            for x in old[1:]:
-                os.remove(x)
+            if _P.is_pool_id(a.host):
+                # 在跑的行要由池内（或借来领这个池的）能按共享规矩收尾的主机跑：别的主机收尾时不加锁改 current，会和认领的行打架（#671 PR4a）
+                gone = _gone_hosts()
+                try:
+                    hs = sorted({c[3] for c in _Q.read_current(st, strict=True) if c[3]} - gone)
+                except OSError as e:
+                    print("清单的状态目录读不了（%s）：在跑的行在哪几台说不准，先不登记到池" % e, file=sys.stderr)
+                    return 2
+                bad = [(h, why) for h in hs for why in [unready(h, _P.pool_id_of(a.host), a.project)] if why]
+                if bad:
+                    print("这条清单还有行在跑，跑它的主机不能按共享规矩收尾（%s）：等这几行跑完，或先 labmon queue kill，再登记到池"
+                          % "；".join("主机 %s %s" % hw for hw in bad), file=sys.stderr)
+                    return 2
+            for x in old:
+                if x != f:
+                    os.remove(x)
             _C.write(f, json.dumps(reg, ensure_ascii=False))
             # 同一条清单只登记在一台（#95）：别的主机（含已归还的、主机清单里已没有的，那边的 worker 删不了）上的登记搬过来，否则两台轮流放这条清单。
             # 那台手上正在跑的照样跑完，这台等它跑完再接着放（requests 里 run_elsewhere 挡着）。

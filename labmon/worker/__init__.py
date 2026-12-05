@@ -34,7 +34,7 @@ _EXPORTS = (
     (forecast, ['RESERVE_REUSE', 'ROOM_JOB', '_RoomHost', 'backlog_next', 'backlog_sched', 'card_cap_allowed', 'dur_on', 'pool_cands', 'room_key', 'shared_room', 'sim_snapshot', 'simulate', 'spec_key', 'ForecastMixin']),
     (offers, ['OffersMixin']),
     (core, ['Worker']),
-    (fit, ['FitHost', 'fit', 'fit_deps', 'fit_eta', 'fit_head', 'fit_list', 'fit_snapshot', 'fit_status', 'known_lists', 'list_row']),
+    (fit, ['FitHost', 'fit', 'fit_deps', 'fit_eta', 'fit_list', 'fit_snapshot', 'fit_status', 'known_lists', 'list_row']),
     (cli, ['clean_local', 'format_status', 'main', 'slot_main']),
 )
 

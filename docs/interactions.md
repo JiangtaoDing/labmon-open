@@ -259,8 +259,8 @@ labmon 已从单一“同共享盘常驻自用机”演进为“共有算力池 
 
 - **共有算力池（`pool`）**：
   - 独占池与开放池入口约束：池配置经 `config.pools` 热读取、单机单池互斥强校验（`config.host_pool` / `pool.exclusive_pool`）；独占池与同池拆分的目标入口统一指向逻辑池 ID `pool:<id>`（`worker.pure.pool_host_id`），禁止绕过池直接把清单登记到独占池单台主机或跨池误搬。
-  - `pool.tick` 与 `rebalance.suggest` 分工一致：`pool.tick` 负责待放清单即时落机、排队满 `POOL_WAIT_S` 后的空闲窃取（Work-Stealing）以及主机失联/维护/移出池撤离；`rebalance.suggest`（配合 worker `offers`）负责已开跑长清单拆队尾分流与跨池/池外分流。同池未开跑清单必须保留参与 `ends` 整批完工计算、仅在抽行阶段跳过，避免两套调度重复搬移或低估原池负载。
-  - `member_weights` 人员权重与冷启动公平份额：成员权重经 `pool.pool_shares` 与 `fleet.pool_person_weights` 写入 `sched.json`，由 `fair_key` + `person_use` 跨机按人算公平份额；冷启动或低用量成员按权重优先获得落机与放行机会，多用户跨机仲裁需累加虚拟用量（`charge`）防所有待跑任务集中压向同一台机。
+  - 池只用共享队列（#671 PR4a）：`pool.tick` 不落机、不搬，只记失联（冻结认领行）、迁还没迁的整条登记与出池卡统计；共享清单的行不出挪法（`rebalance.suggest` 不给），去处由各台开跑时的真放行定。新加跨主机逻辑别再让看板替各台估“立刻可放行”再搬清单：估不准就来回搬（#592 一条清单 1.5 小时搬了 6 台）。
+  - `member_weights` 人员权重与冷启动公平份额：成员权重经 `pool.pool_shares` 与 `fleet.pool_person_weights` 写入 `sched.json`，由 `fair_key` + `person_use` 跨机按人算公平份额；冷启动或低用量成员按权重优先获得认领与放行机会，多用户跨机仲裁需累加虚拟用量（`charge`）防所有待跑任务集中压向同一台机。
   - 纯算力池无个人主机用户的 GUI/CLI 闭环：当普通用户名下没有任何个人 `[[hosts]]`、仅作为共有算力池成员使用时，工作台导航（含共享盘入口）、按人共享盘投影（`disk.person_storage` / `labmon disk --me`）、`user_root_prefix` 目录围栏（含 `{user}`/`{user_lower}`/`{person}`/`{disk_dir}` 占位符）及 `labmon host list` / `worker` / `queue` 命令必须全部闭环，不因“无个人主机”隐藏入口或报错。
 - **多主机形态适用与排除边界**：
   - **独立主机（`standalone`）**：统一经 `config.host_kind` 区分 `public` / `personal` / `owner_shared`（配置态与 `overview._host_entry()` 快照态 100% 等价）。没有共享盘（跨机 `worker_home` 隔离、仅靠 `hist_shared.json` 转送估时历史且不串份额）；受本地工作盘准入闸门（`DISK_WARN_GB`/`DISK_STOP_GB` 含滞回）、敏感目录与 `user_root_prefix` 围栏约束；个人共享独立机支持机主非抢占优先（`owner_projects`）；兼容原生 Windows（无 POSIX `setsid`/`.ps1` 启动/跳过重解析点）与 macOS（Apple Silicon MPS 单逻辑卡互斥 `WHY["mps_busy"]`、桌面默认留核 `MACOS_RESERVE_CPUS`）。
@@ -302,7 +302,7 @@ labmon 已从单一“同共享盘常驻自用机”演进为“共有算力池 
 - #581 共享队列上线后，真实规模（4 台主机、十几条共享清单、上百行排队、有屏障）下 worker 单轮推演要近 5 分钟（#598），超过状态过期阈值，看板把它当掉线反复替换（#599）；设计时没有估最坏规模下的单轮耗时。
 - 服务端响应缓存曾直接把包含 `mtime`/版本签名的元组用作字典键，每次快照刷新都追加新条目且大 JSONL 全量常驻缓存，长时间运行后进程 RSS 持续爬坡（#530 改成稳定逻辑键原地覆写并加 16 MiB 原始字节预算）。
 - 出站 Agent 每次周期心跳无条件触发全项目采集唤醒，叠加 `history.jsonl` 高频无防抖追加写，看板空闲时也持续 CPU 空转（#542 改成精确状态跃迁唤醒与写盘防抖压实）。
-- 共有算力池全池满载时若不对空闲算力做短路判断，每轮 `pool.tick` 会对多条待放清单串行发起 SSH `fit` 探测，拖慢采集周期并触发服务器 SSH 限流。
+- 共有算力池以前整条落机时，全池满载若不对空闲算力做短路判断，每轮 `pool.tick` 会对多条待放清单串行发起 SSH `fit` 探测，拖慢采集周期并触发服务器 SSH 限流（#554；#671 PR4a 删掉整条调度后 `pool.tick` 不再连 ssh，只在部署那次的迁移里调一次）。
 - 前端多轮性能返工：静态资源与快照没有 `ETag`/`304`、后台标签照样轮询（#460）；项目页首屏被 `events.json` 阻塞、记录每次全量读（#513）；隐藏 iframe 轮询风暴、折叠里的重组件首屏就渲染、冗余请求（#519）；服务端视图没瘦身、records 多遍扫描（#518、#524）；工作台快照带着 `hosts[].series`、7 天占用与磁盘明细整包下发（#528 拆成按需 `ETag` 接口）。都是设计时没估真实规模下的渲染耗时与载荷。
 
 ## 设计说明模板

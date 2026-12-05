@@ -309,7 +309,7 @@ const hostInMyPool = id => {
   return canUsePool(`pool:${pid}`) || (pid === "pool" && canUsePool("pool"));
 };
 const canUseHost = id => LIVE && (!!ME?.admin || !!ME?.hosts?.includes(id)
-  || (isPoolId(id) && canUsePool(id)) || hostInMyPool(id));   // 共有型算力池（#212、#501）：池成员能交、能撤，也能对落机物理机撤登记/撤销单机暂停
+  || (isPoolId(id) && canUsePool(id)) || hostInMyPool(id));   // 共有型算力池（#212、#501）：池成员能交、能撤，也能对池内物理机撤登记/撤销单机暂停
 const OPS_NOTE = "请从内网入口操作，或为此管理员开启公网平台操作";
 const opsNote = (cls = "sm mut") => LIVE && ME?.admin && !ME.ops ? `<span class="${cls} opsn">${OPS_NOTE}</span>` : "";
 function toLogin() {
@@ -932,7 +932,7 @@ function colabStatItems(c, nowSec) {
 }
 // 车道名：车道的 label（采集时按主机编号的“车道 N”，接可选的用途），后面接清单名（清单文件名去掉扩展名，#47：登记多了好认），
 // 页面上有几台真主机时前面加主机短名。lane {host: 主机 id, label, queue?: 清单路径}，hosts 是页面上的主机表；laneLabel 不带主机（时间线行挂在主机表头下面）。
-// 算力池（#89）不是主机、不算进“几台”：池里待放的车道总写「算力池」在前，免得和真主机的“车道 1”混在一起
+// 算力池（#89）不是主机、不算进“几台”：池里的共享车道总写「算力池」在前，免得和真主机的“车道 1”混在一起
 const laneQ = lane => lane.queue ? lane.queue.replace(/^.*\//, "").replace(/(.)\.[^.]*$/, "$1") : "";
 const laneLabel = lane => lane.label + (lane.queue ? " · " + laneQ(lane) : "");
 // laneLabel 截到 px 宽（时间线左栏，#108）：「车道 N · 」原样留着，清单名省略中间，头上的 gpu_/cpu_ 与尾上区分清单的序号都看得到；

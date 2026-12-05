@@ -12,6 +12,7 @@ import tempfile
 import time
 import tomllib
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -415,13 +416,13 @@ class RegLanesTest(Base):
         self.assertEqual(snap["alerts"], [])
 
     def test_pool_lane(self):
-        # #24、#417：交给算力池的清单（regs 里 host 为 pool）：项目页上有「算力池」小卡与一条池车道，等着放到某台；
-        # 项目处于不限模式时同时按 compute_scope 展开可用主机 here；池里没有 worker 管，不报队列进程不在
+        # #24、#417：池里的清单（regs 里 host 为 pool）：项目页上有「算力池」小卡与一条车道；#671 PR4a 起不再有“等着放到某台”（pool_wait 删了），
+        # 迁移前留在池待放目录的整条登记照样出车道、不报警；项目处于不限模式时同时按 compute_scope 展开可用主机 here
         self.regs(("pool", "pool", [("p1", str(self.root), "jobs/q.txt")]), ("here", "active", []))
         snap = C.collect(self.cfg())
         self.assertEqual([(h["id"], h["label"], h.get("pool")) for h in snap["hosts"]], [("here", "here", None), ("pool", "算力池", True)])
         ln, = snap["lanes"]
-        self.assertEqual((ln["host"], ln.get("pool"), ln["alive"], ln["waiting"]), ("pool", True, False, C.POOL_WAIT))
+        self.assertEqual((ln["host"], ln.get("pool"), ln["alive"], ln["waiting"]), ("pool", True, False, C.POOL_MIGRATE_WAIT))
         self.assertIn("a_done", {j["id"] for j in snap["jobs"]})          # 清单状态经 here 代读到了
         self.assertEqual([a["key"] for a in snap["alerts"]], [])
 
@@ -437,137 +438,6 @@ class RegLanesTest(Base):
         self.assertEqual({j["id"]: j["status"] for j in snap["jobs"]}["a_run"], "running")
         (st / "current").write_text(" ".join(cur[:4]))
         self.assertEqual({j["id"]: j["status"] for j in C.collect(self.cfg())["jobs"]}["a_run"], "queued")
-
-    def test_pool_placed_lane_follows(self):
-        # #78/#99：池清单落到主机 a 后车道跟到 a；回到池里后，按用量记录跑完的与失败尝试仍带原主机 a，未放的不带主机
-        from unittest import mock
-        from labmon import store as DB, waits as WT
-        from labmon.state import save_json, state_dir
-        hf = self.d / "hosts.toml"
-        hf.write_text(hf.read_text() + '\n[[hosts]]\nid = "a"\nlabel = "主机 A"\nssh = "root@h"\nport = 1\n')
-        st = self.root / "state"
-        cur = (st / "current").read_text().split()
-        (st / "current").write_text(" ".join(cur[:4] + ["a"]))
-        q = {"root": str(self.root), "jobs": "jobs/q.txt", "project": "p1", "stop": "term", "gpus": None, "pool": True}
-        save_json(state_dir() / "snapshot.json", {"hosts": [], "regs": [
-            {"host": "here", "state": "active", "queues": []},
-            {"host": "a", "state": "active", "queues": [q]},
-        ]})
-        local = C.run_probe
-        with mock.patch.object(C, "run_probe", lambda cfg, h: local(cfg, dict(h, ssh=None))), \
-                mock.patch("labmon.lan.check", return_value={"ok": True, "since": None}):
-            snap = C.collect(self.cfg())
-        self.assertIn("a", [h["id"] for h in snap["hosts"]])
-        ln, = snap["lanes"]
-        self.assertEqual((ln["host"], ln.get("pool")), ("a", None))
-        self.assertEqual({j["id"]: j["status"] for j in snap["jobs"]}["a_run"], "running")
-        self.assertEqual(WT.job_state(snap, "a_run", [])["st"], "running")
-        # 清单回到池里：跑完的 a_done 与失败尝试仍按用量记录带原主机 a
-        (st / "current").unlink()
-        save_json(state_dir() / "snapshot.json", {"hosts": [], "regs": [
-            {"host": "here", "state": "active", "queues": []},
-            {"host": "pool", "state": "pool", "queues": [{k: v for k, v in q.items() if k != "pool"}]},
-        ]})
-        now, row = time.time(), {"p": "p1", "root": str(self.root), "queue": "jobs/q.txt", "n": "a_done", "g": []}
-        DB.keep_usage("a", [
-            dict(row, s=now - 3000, t=now - 2900, st="failed"),
-            dict(row, s=now - 2800, t=now - 2000, st="done"),
-            dict(row, n="x", s=now - 2800, t=now - 2000, st="done"),
-        ], keep_s=86400, t=now)
-        snap = C.collect(self.cfg())
-        ln, = snap["lanes"]
-        self.assertEqual((ln["host"], ln.get("pool")), ("pool", True))
-        done = next(j for j in snap["jobs"] if j["id"] == "a_done")
-        self.assertEqual(done["status"], "done")
-        self.assertTrue(done["start_ts"] and done["end_ts"])
-        self.assertEqual(done.get("host"), "a")
-        self.assertEqual([(x["name"], x.get("host")) for x in snap["attempts"]], [("a_done", "a")])
-        self.assertNotIn("host", next(j for j in snap["jobs"] if j["status"] == "queued"))
-        self.assertEqual(WT.job_state(snap, "a_done", [])["st"], "done")
-
-    def test_pool_lane_why_and_wait(self):
-        # #25：池车道的等待原因接上 pool.tick 写的为什么还没放；待放满 POOL_TELL_S 给实验会话一条 pool_wait:（只给会话、key 带开始等的时刻）
-        import time
-        from labmon import pool as PO
-        from labmon.state import load_json, save_json, state_dir
-        self.regs(("pool", "pool", [("p1", str(self.root), "jobs/q.txt")]), ("here", "active", []))
-        k = PO.key(str(self.root), "jobs/q.txt")
-        since = round(time.time() - 600)
-        snap = load_json(state_dir() / "snapshot.json", {})
-        snap["pool"] = {"lists": {k: {"project": "p1", "since": since, "why": "池里没有借着、空得出来的服务器"}}}
-        save_json(state_dir() / "snapshot.json", snap)
-        out = C.collect(self.cfg())
-        ln, = out["lanes"]
-        self.assertEqual(ln["waiting"], C.POOL_WAIT + "：池里没有借着、空得出来的服务器")
-        self.assertEqual(ln["pool_since"], since)          # 页面上写已等多久（#89）
-        self.assertEqual(out["alerts"], [])
-        snap["pool"]["lists"][k]["since"] = since - PO.POOL_TELL_S
-        save_json(state_dir() / "snapshot.json", snap)
-        out = C.collect(self.cfg())
-        a, = out["alerts"]
-        # #130：一条清单一条（key 带项目与车道，不带起点）；清单回池重新计时（since 变了）key 不变，不再叫醒
-        lid = ln["id"]
-        self.assertEqual((a["key"], a["to"]), (f"pool_wait:p1:{lid}", "agent"))
-        self.assertIn("jobs/q.txt 在算力池里等了", a["msg"])
-        snap["pool"]["lists"][k]["since"] = since - 2 * PO.POOL_TELL_S
-        save_json(state_dir() / "snapshot.json", snap)
-        self.assertEqual([a["key"] for a in C.collect(self.cfg())["alerts"]], [f"pool_wait:p1:{lid}"])
-        snap["pool"]["lists"][k].update(nofit=True, why="池里借着的服务器都放不下（a：卡不够）；没有能借的入池服务器（借着 1 台）")
-        save_json(state_dir() / "snapshot.json", snap)
-        a, = C.collect(self.cfg())["alerts"]                # 放不下、也借不到：换一个 key，另报一次
-        self.assertEqual(a["key"], f"pool_wait:p1:{lid}:nofit")
-        self.assertIn("池里借着的服务器都放不下", a["msg"])
-        snap["pool"]["lists"][k].pop("nofit")
-        snap["pool"]["lists"][k].update(why="清单里的行都跑完了", done=True)    # #86：池里跑完了的不算在等
-        save_json(state_dir() / "snapshot.json", snap)
-        out = C.collect(self.cfg())
-        self.assertIsNone(out["lanes"][0]["waiting"])
-
-    def test_pool_wait_each_list(self):
-        # #130：池里两条清单先后等满 POOL_TELL_S：第二条另报一次（旧代码 key 只带项目，第一条报过以后第二条、转成放不下都不再叫醒）；
-        # 叫没叫醒经 waits._new_alerts 认：清单放出去又回池里重新等满（REWAKE_S 内）、在等着与放不下之间来回，都不再叫醒
-        import time
-        from labmon import pool as PO
-        from labmon import waits as WT
-        from labmon.state import load_json, save_json, state_dir
-        (self.root / "jobs" / "r.txt").write_text("c_one|echo e\n")
-        (self.root / "jobs" / "r.env").write_text("QUEUE_STATE=state2\nQUEUE_LOGS=logs2\n")
-        (self.root / "state2").mkdir()
-        (self.root / "logs2").mkdir()
-        self.regs(("pool", "pool", [("p1", str(self.root), "jobs/q.txt"), ("p1", str(self.root), "jobs/r.txt")]), ("here", "active", []))
-        kq, kr = PO.key(str(self.root), "jobs/q.txt"), PO.key(str(self.root), "jobs/r.txt")
-        now = time.time()
-        snap = load_json(state_dir() / "snapshot.json", {})
-        lists = {kq: {"project": "p1", "since": now - PO.POOL_TELL_S - 60, "why": "正在借 AA 的 a"},
-                 kr: {"project": "p1", "since": now - 600, "why": "正在借 AA 的 a"}}
-        sf, t = self.d / "wait_state.json", now
-
-        def wake(**upd):
-            nonlocal t
-            for kk, v in upd.items():
-                lists[kk].update(v)
-                [lists[kk].pop(x) for x in [x for x, y in v.items() if y is None]]
-            snap["pool"] = {"lists": lists}
-            save_json(state_dir() / "snapshot.json", snap)
-            out = C.collect(self.cfg())
-            t += 300
-            return out["alerts"], WT._new_alerts(sf, {a["key"]: a["msg"] for a in out["alerts"]}, t)
-
-        al, new = wake()
-        self.assertEqual(len(new), 1, al)
-        self.assertTrue(new[0].startswith("pool_wait:p1:") and new[0].endswith("q.txt"), new)
-        al, new = wake(**{kr: {"since": now - PO.POOL_TELL_S - 60}})       # 第二条也等满：另报
-        self.assertEqual(len(al), 2)
-        self.assertEqual(len(new), 1)
-        self.assertTrue(new[0].endswith("r.txt"), new)
-        al, new = wake(**{kr: {"nofit": True}})                              # r 放不下、也借不到：换 key，另报一次
-        self.assertEqual(new, [new[0]])
-        self.assertTrue(new[0].endswith("r.txt:nofit"), new)
-        self.assertEqual(wake(**{kr: {"nofit": None}})[1], [])               # 来回不再叫醒
-        self.assertEqual(wake(**{kr: {"nofit": True}})[1], [])
-        al, new = wake(**{kq: {"since": now - 60}})                          # q 放出去又回池里重新计时：没等满，不报
-        self.assertEqual(new, [])
-        self.assertEqual(wake(**{kq: {"since": now - PO.POOL_TELL_S - 60}})[1], [])   # 再等满（REWAKE_S 内）：不再叫醒
 
     def test_registration_overrides_returned_host(self):
         # monitor.toml 写着 host = 已还的 gone，清单已登记到 here：车道在 here 上、id 与用途沿用 monitor.toml 的，不报 returned_unfinished（旧代码会报）

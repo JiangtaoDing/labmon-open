@@ -507,7 +507,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
         "added_t": int(t),
     }
     if is_pool and pool_id:
-        q_entry["pool"] = pool_id
+        q_entry["shared"] = pool_id                 # 池里的清单只登记在共享队列（#671 PR4a），与采集到的共享登记同一个样子
     sd_key = str(ST.state_dir())
     entry = {
         "t": t,
@@ -618,11 +618,9 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
     return regs
 
 
-def _reg_pool_id(q: dict) -> str | None:
-    v = q.get("pool")
-    if isinstance(v, str) and v:
-        return v
-    return WP.POOL if v else None
+def _reg_pool_id(reg_host: str, q: dict) -> str | None:
+    """登记所属的算力池 id：池里的清单只登记在池入口下（共享队列的带 shared: <池 id>，#671 PR4a）；不在池入口下的为 None。"""
+    return q.get("shared") or (WP.pool_id_of(reg_host) if WP.is_pool_id(reg_host) else None)
 
 
 def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None) -> bool:
@@ -632,8 +630,6 @@ def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None)
         pid = pcfg["id"]
         phid = pcfg["host_id"]
         if reg_host == phid or (pid == WP.POOL and reg_host == WP.POOL):
-            return True
-        if _reg_pool_id(reg_q) == pid and reg_host in pcfg["hosts"]:
             return True
     return False
 
@@ -695,8 +691,8 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             if qp == project:
                 matches.append({
                     "host": xh, "root": str(qr), "jobs": str(qj), "project": project,
-                    "pool": _reg_pool_id(q), "home": xhome, "standalone": bool(x.get("standalone")),
-                    "is_pool": bool(WP.is_pool_id(xh) or _reg_pool_id(q)),
+                    "pool": _reg_pool_id(xh, q), "home": xhome, "standalone": bool(x.get("standalone")),
+                    "is_pool": bool(WP.is_pool_id(xh)),
                     "shared": q.get("shared") or None,   # 算力池共享队列的登记（#581）：清单逐行由池内各台认领
                 })
             elif qp:
@@ -710,7 +706,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         code = 403 if (who is not None and who.role != "admin") else 404
         raise QueueError(code, f"看板上未找到项目 {project} 在 {hid} 上的队列登记 {jobs}（请先 worker add 登记，或等下一轮采集）")
 
-    # 同清单既在待放又在落机瞬间重复时优先取已落机的非池主机
+    # 同清单在池入口与某台主机上同时出现（登记刚搬、快照还没跟上）时优先取非池主机
     uniq: dict[tuple[str, str], dict] = {}
     for m in matches:
         k = (WP.path_key(m["root"]), WP.path_key(m["jobs"]))
@@ -1749,7 +1745,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
             if host and not _host_matches(xh, q, host, pcfg if want_pool else None):
                 continue
             if who is not None and not U.may_host(who, xh):
-                qp = _reg_pool_id(q)
+                qp = _reg_pool_id(xh, q)
                 if who.role == "admin" or not (qp and PO.member(who, qp)):
                     continue
             if adm_projs is not None and not WP.is_pool_id(xh) and not U.can_host_project(who, cfg_by_id.get(xh), project, own_projs=adm_projs):
@@ -1766,7 +1762,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                     continue
             found.append({
                 "host": xh, "root": WP.norm_path(str(qr)), "jobs": WP.norm_path(str(qj)),
-                "project": project, "pool": _reg_pool_id(q), "home": xhome,
+                "project": project, "pool": _reg_pool_id(xh, q), "home": xhome,
                 "standalone": bool(x.get("standalone")),
             })
     if blocked_personal and not found:
@@ -2359,12 +2355,12 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
                 continue
             if qp == project:
                 if who is not None and who.role != "admin" and not U.may_host(who, xh):
-                    qpool = _reg_pool_id(q)
+                    qpool = _reg_pool_id(xh, q)
                     if not (qpool and PO.member(who, qpool)):
                         continue
                 matches.append({
                     "host": xh, "root": WP.norm_path(str(qr)), "jobs": WP.norm_path(str(qj)),
-                    "project": project, "pool": _reg_pool_id(q), "home": xhome,
+                    "project": project, "pool": _reg_pool_id(xh, q), "home": xhome,
                     "standalone": bool(x.get("standalone")),
                 })
             elif qp:
@@ -2644,7 +2640,7 @@ def _kill_down(hid: str, e: dict) -> str:
 def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
              requeue: bool = False, root: str | None = None,
              snap: dict | None = None, ssh_fn=None, actor_override: str | None = None) -> dict:
-    """受控终止单个正在运行的任务（#340）：校验主租约、权限隔离、快照定位运行实例（支持共有池自动落机定位），
+    """受控终止单个正在运行的任务（#340）：校验主租约、权限隔离、快照定位运行实例（算力池共享清单的行定位到认领它的那台），
     向目标机 hosts/<host>/kills.json 写入控制请求，由 worker 按进程组优雅 SIGTERM → SIGKILL 终止并干净记账。"""
     try:
         LS.need("终止运行中任务")

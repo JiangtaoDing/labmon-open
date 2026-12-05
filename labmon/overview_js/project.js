@@ -99,7 +99,7 @@ function regHostBtns(x, qs, p) {
       "暂停时怎么停跟着走；实验会话会收到一条消息"].filter(Boolean).join("。")}。</div>${err()}`, go("mvgo", "换过去"), true);
   const pool = x.state === "pool", rmText = pool ? "从算力池撤回" : "不用这台";
   const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", rmText, run ? `有 ${run} 个任务在跑：先暂停或等跑完` : `${from} 不再跑这项目的 ${n} 条清单（清单文件、结果和日志都不删）`, !!run), popIs("rrm", id), !popIs("rrm", id) ? "" :
-    `<div class="rn-note">${pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：不再放到别的服务器上跑` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
+    `<div class="rn-note">${pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：池内各台不再认领其中的任务` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
     <div class="sm mut">清单文件、结果和日志都不删；要再用，可在实验会话重新提交清单。有任务在跑时会拒绝。实验会话会收到一条消息。</div>${err()}`, go("rmgo", rmText));
   return `<div class="rg-b">${mv}${rm}</div>`;
 }
@@ -191,7 +191,7 @@ async function adoptGo(hid) {
   render(false);
 }
 /* 项目级「可用算力」配置（#357，位于「主机与队列」上半区）：
-   - 切换「不限」/「指定范围」；指定范围时勾选静态自用/外部主机与共有算力池 pool:<id>（自动跟随池扩缩容/换机/撤离）；
+   - 切换「不限」/「指定范围」；指定范围时勾选静态自用/外部主机与共有算力池 pool:<id>（自动跟随池扩缩容/换机）；
    - 下方只读展示由 borrow_for 实时派生的借用中主机（含到期时刻与跳转组内页链接），绝不写入 compute；
    - 已归还/下线主机或已移除算力池放入 stale 温和提示并支持一键清理；保存经 POST /project/compute 写 meta.json 并经 records.tell 通知实验会话。 */
 let CSE = Object.create(null), CSMSG = null;              // CSE[pid]：{baseMode, baseSel, mode, sel, busy, err}；CSMSG：{pid, msg}
@@ -270,7 +270,7 @@ function projComputeSec(p) {
       const ref = `pool:${pl.id}`, ck = sel.has(ref), n = (pl.hosts || []).length;
       const modeTag = pl.exclusive === false ? `<span class="badge b-mute">开放</span>` : `<span class="badge b-acc">独占</span>`;
       const info = `${n} 台主机 · 空 ${pl.free_gpus ?? 0}/${pl.gpus ?? 0} 卡`;
-      return `<label class="cs-item${write ? "" : " ro"}" ${tip("按逻辑池引用，自动跟随池内扩缩容、换机、drain 与撤离")}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
+      return `<label class="cs-item${write ? "" : " ro"}" ${tip("按逻辑池引用，自动跟随池内扩缩容、换机与 drain")}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
         + `<b>${esc(pl.label || pl.id)}</b> <code>${esc(ref)}</code> ${modeTag}<span class="sp"></span><span class="sm mut nw">${esc(info)}</span></label>`;
     }).join("");
     pickHtml = (statics.length ? `<div class="cs-grp"><div class="cs-glbl">自用与外部主机</div>${hostRows}</div>` : "")
@@ -358,7 +358,7 @@ function projRegSec(p) {
     const name = h ? `<a href="#/host/${encodeURIComponent(x.host)}" ${tip(h.label)}>${esc(hostShort(h))}</a>`
       : pool ? `<a href="#/pool" ${tip(x.host)}>${esc(x.label || x.host)}</a>`
       : `<span ${tip(x.host)}>${esc(x.label || x.host)}</span>`;
-    const tags = [pool ? `<span class="badge b-acc" ${tip("交给共有算力池、还没落到单台的清单：看板挑一台算力池服务器放过去")}>等着放到某台</span>` : x.state === "unlisted" ? `<span class="badge b-mute" ${tip("主机清单里已经没有这一台，它的清单记录还留在共享盘上")}>主机清单里没有</span>`
+    const tags = [pool ? `<span class="badge b-acc" ${tip("交给共有算力池的清单，登记在池的共享队列里：池内各台逐行认领，在跑的行跑在认领它的那台")}>共享队列</span>` : x.state === "unlisted" ? `<span class="badge b-mute" ${tip("主机清单里已经没有这一台，它的清单记录还留在共享盘上")}>主机清单里没有</span>`
       : off ? `<span class="badge b-mute">已归还${x.returned ? " " + esc(ts(x.returned)) : ""}</span>` : "",
       x.stale ? `<span class="badge b-warn" ${tip(off ? "代读它的那台在用主机这一轮没连上，或本机不在内网" : "这台这一轮没读到状态")}>这轮没读到，用的是 ${x.t ? esc(ts(x.t)) : "上一轮"} 的</span>` : ""].filter(Boolean);
     const shown = qs.filter(q => !regQuiet(p, x, q)), hid = qs.length - shown.length;

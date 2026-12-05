@@ -21,9 +21,8 @@ import re
 
 from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, host_shared_users, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
-from .pool import _free_gpu_count
 from .worker.common import GUEST_STUCK_S
-from .worker.pure import barrier_of, is_hold, is_pool_id, list_path, path_key, person_use, pick_share
+from .worker.pure import barrier_of, is_hold, person_use, pick_share
 from .worker.sched import _person_weight, fair_key
 
 GAIN_S = 3600          # 整批完工至少提前这么多秒才建议（剩余时间短的批按 GAIN_SHORT_FRAC 放宽，不低于 GAIN_MIN_S）
@@ -106,26 +105,17 @@ def _pool_maps(hosts: list[dict], pool_map: dict[str, dict] | None = None) -> tu
     return pm, host_pool_id, excl_hosts, pool_target
 
 
-def _pool_entry_for(p: dict, pool_target: dict | None, host_pool: dict | None = None) -> str | None:
-    """解析建议操作应使用的共有算力池入口（pool / pool:<id>）：
-    - 目标属于独占共有池（pool_target[tid]）：一律返回池入口，绝不诱导直投物理机；
-    - 属于同池长清单拆分（源清单 src_pool 与目标所属池一致，即使该池为开放模式）：同样返回池入口交 pool.tick 自动落机；
-    - 其余返回 None（按普通单机处理）。"""
-    tid = str(p["target"])
-    if pool_target and tid in pool_target:
-        return pool_target[tid]
-    tp = (host_pool or {}).get(tid)
-    if tp and any(str(j.get("src_pool") or "") == tp for j in p.get("jobs") or ()):
-        return pool_host_id(tp)
-    return None
+def _pool_entry_for(p: dict, pool_target: dict | None) -> str | None:
+    """解析建议操作应使用的共有算力池入口（pool / pool:<id>）：目标属于独占共有池（pool_target[tid]）时一律返回池入口，绝不诱导直投物理机；
+    其余返回 None（按普通单机处理）。"""
+    return (pool_target or {}).get(str(p["target"]))
 
 
-def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = None,
-          host_pool: dict | None = None) -> str:
+def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = None) -> str:
     """建议的一句话（告警与两个页面都用它）：把哪台哪条清单（写全目录：同项目几个目录下常有同名清单）的哪几行挪到哪台新建的一条清单
     （写出原清单的目录与项目 id：任务在清单的目录下跑、读这条清单的 .env，挪来的一批同一种环境）、整批从何时提前到何时、
     目标主机缺可自补本地文件时的并发预建提醒（#190）、按几点的推演。新清单按串行建：开跑后窗口占满、卡还有空时另有调 par 提示（#671 PR3）。
-    目标属于独占共有池（pool_target）或同池拆分时，明确指向 pool / pool:<id>（#516）。"""
+    目标属于独占共有池（pool_target）时，明确指向 pool / pool:<id>（#516）。"""
     src: dict = {}
     for j in reversed(p["jobs"]):      # 挪的顺序是从队尾往前，写的时候照原清单的先后
         src.setdefault((j["host"], j["root"], j["queue"]), []).append(j["name"])
@@ -151,7 +141,7 @@ def _text(p: dict, proj: str, label: dict, t: float, pool_target: dict | None = 
         cache = ""
     dep = [j["name"] for j in p["jobs"] if j.get("dep")]
     tail = f"；带 after= 的 {'、'.join(dep)} 放最后" if dep and len(dep) < len(p["jobs"]) else ""
-    add_to = _pool_entry_for(p, pool_target, host_pool)
+    add_to = _pool_entry_for(p, pool_target)
     j0 = p["jobs"][0]
     end = f"{when}{blk}{par_dep}{cache}{TAIL % fmt_time(t, date=False)}"
     if add_to:
@@ -213,31 +203,6 @@ def _live(hosts: list[dict]) -> dict:
             run = {(j.get("root"), j.get("queue"), j.get("name")) for j in st.get("running") or []}
             out[e["id"]] = (run, {(ln.get("root"), ln.get("queue")): set(ln.get("jobs") or []) for ln in st.get("todo") or []})
     return out
-
-
-def _live_busy(hosts: list[dict]) -> dict[str, set[str]]:
-    """这一轮读到了 worker 状态的主机上此刻正在跑（含 external）的清单键集合（与 pool.py:tick 同口径，复用 worker.pure.path_key/list_path，#516）。"""
-    out: dict[str, set[str]] = {}
-    for e in hosts:
-        st = e.get("status")
-        if st and e.get("worker_up") and not e.get("lan_off") and not e.get("stopped"):
-            out[e["id"]] = {
-                path_key(list_path(j["root"], j["queue"]))
-                for j in (st.get("running") or []) + (st.get("external") or [])
-                if j.get("root") and j.get("queue")
-            }
-    return out
-
-
-def _src_lane_busy(j: dict, live_busy: dict[str, set[str]]) -> bool:
-    """判断池清单拆分候选所在源清单此刻是否在原机已开跑（#516）：
-    原主机本轮在线时以实时 running+external 为准（原机刚跑完变为未开跑立刻截断，留给 pool.tick 整条窃取）；
-    原主机本轮未读到时回退核对 worker 透传的 src_busy。"""
-    sh = j.get("host")
-    if sh in live_busy:
-        r, q = j.get("root"), j.get("queue")
-        return bool(r and q and path_key(list_path(r, q)) in live_busy[sh])
-    return bool(j.get("src_busy"))
 
 
 def _fresh(o: dict, live: dict) -> dict:
@@ -497,37 +462,6 @@ def _prev_dirs(was: dict | None, t: float) -> list[dict]:
     return _merge_dirs(list(was["dirs"]) if isinstance(was.get("dirs"), list) else [], t)
 
 
-def _prev_pool_cool(was: dict | None, t: float) -> dict[str, float]:
-    """从上一轮项目建议取未过期的同池拆分/落机冷却表 {pool_id: t}（#569）。"""
-    if not isinstance(was, dict) or not isinstance(was.get("pool_cool"), dict):
-        return {}
-    out: dict[str, float] = {}
-    for pid, ts in was["pool_cool"].items():
-        if pid and isinstance(ts, (int, float)) and not isinstance(ts, bool) and t - float(ts) < REV_COOL_S:
-            out[str(pid)] = float(ts)
-    return out
-
-
-def _is_same_pool_split(opt: dict, host_pool_id: dict[str, str]) -> str | None:
-    """判断候选 opt 是否为同池跨机拆清单建议，是则返回该池 id，否则返回 None（#569）。"""
-    tp = host_pool_id.get(str(opt.get("target") or ""))
-    if tp and any(str(j.get("src_pool") or "") == tp for j in opt.get("jobs") or ()):
-        return tp
-    return None
-
-
-def _free_hosts(hosts: list[dict]) -> set[str]:
-    """此刻有空卡可接的在线主机（复用 pool._free_gpu_count 唯一口径）：有屏障的主机空着的卡是给屏障腾的，不算（pure.barrier_of，#592）。
-    同池拆分冷却只按目标机自己有没有空卡豁免（#569/#580）。"""
-    out: set[str] = set()
-    for e in hosts:
-        st = e.get("status") or {}
-        if (e.get("worker_up") and not e.get("error") and not e.get("lan_off") and not e.get("stopped")
-                and barrier_of(st) is None and _free_gpu_count(st) > 0):
-            out.add(str(e["id"]))
-    return out
-
-
 def _is_same_active(proj: str, was: dict | None, opt: dict, live: dict) -> bool:
     """判断候选 opt 是否沿用上一轮正在展示、还没照做的同一条跨机建议：同一目标，且 move_key 相同（含目标、源主机、清单与第一行），
     或上一轮那批行这一轮在原处都还在、没开跑（_not_acted：来源几条清单完工时刻相近、谁排最晚每轮在换，第一行跟着换，不算新的一条，#594）。
@@ -640,8 +574,7 @@ def _host_allows_project(e: dict, proj: str, cfg_by_id: dict[str, dict], scope_h
 
 
 def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = None, *,
-            scope_hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
-            pool_moves: list[dict] | None = None) -> dict:
+            scope_hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
     """各项目的挪法建议 {项目: 建议}。hosts：工作台这一轮的各主机（worker 状态在 status，借用的 borrow.late 已由 borrow.check 补上）；
     prev：上一轮的结果（滞回用）；sw：当前调度设置（weight、focus、owner，用于全局联合规划排序，缺省时从 hosts 的 share 回退）。
     只读 worker 在跑、状态新鲜、这轮连上了的主机（过期、worker stop 过的不读；本机不在内网时 overview 沿用上一轮的结果）；
@@ -663,7 +596,6 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     offs: dict = {}
     host_offs: dict[str, list[dict]] = {}
     live = _live(hosts)
-    live_busy = _live_busy(hosts)
     if scope_hosts is None:
         cfg_hosts = active_hosts()
         scope_h = cfg_hosts if cfg_hosts else hosts
@@ -677,24 +609,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         owner_fn = U.owner_of
     scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
     pm, host_pool_id, excl_hosts, pool_target = _pool_maps(hosts, pool_map)
-    free_hosts = _free_hosts(hosts)
     split = _claim_split(hosts, host_pool_id)
-    moved_pool_projs: set[tuple[str, str]] = set()
-    pool_move_dirs: dict[str, list[dict]] = {}
-    pool_move_ts: dict[str, dict[str, float]] = {}
-    for m in pool_moves or ():
-        if not isinstance(m, dict):
-            continue
-        mp, mpid = m.get("project"), m.get("pool")
-        if not mp or not mpid:
-            continue
-        mp_s, mpid_s = str(mp), str(mpid)
-        mt = float(m["t"]) if m.get("t") is not None else t
-        moved_pool_projs.add((mp_s, mpid_s))
-        pool_move_ts.setdefault(mp_s, {})[mpid_s] = max(pool_move_ts.get(mp_s, {}).get(mpid_s, 0.0), mt)
-        msrc, mdst = m.get("src"), m.get("dst")
-        if msrc and mdst and not is_pool_id(str(msrc)) and not is_pool_id(str(mdst)) and str(msrc) != str(mdst):
-            pool_move_dirs.setdefault(mp_s, []).append({"src": [str(msrc)], "dst": str(mdst), "t": mt})
     scope_cache: dict[str, dict] = {}
     host_cutoffs = {e["id"]: _host_cutoff(e) for e in hosts}
     host_ngpus = {e["id"]: max(1, len(((e.get("status") or {}).get("info") or {}).get("gpus") or [])) for e in hosts}
@@ -705,8 +620,6 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         else:
             got = (e.get("offers_kept") or {}).get("offers") or []
         eid = str(e["id"])
-        tgt_pool = host_pool_id.get(eid)
-        tgt_excl = eid in excl_hosts
         for o in got:
             proj = o["project"]
             fo = _fresh(o, live)
@@ -715,21 +628,6 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             if any(eid in hs and any(str(j["host"]) in hs for j in jobs_fresh) for hs in (split.get(proj) or {}).values()) \
                     and not ({_lane(j) for j in jobs_fresh} & urgent):
                 continue
-            job_pool_items = [j for j in jobs_fresh if j.get("src_pool")]
-            end_pool_vals = {str(v) for v in (fo.get("end_pools") or {}).values() if v}
-            if job_pool_items:
-                # 共有算力池来源双保险（#498/#516）：
-                # - 池外主机（tgt_pool is None）：允许跨机分流（禁独占目标）；
-                # - 池内主机（tgt_pool 非空）：仅放行「同池 + 每条池源清单在原机已开跑（busy=True）」，
-                #   拦截跨池及未开跑同池清单（留给 pool.tick 整条窃取）。
-                if tgt_pool is None:
-                    if tgt_excl:
-                        continue
-                elif not all(str(j["src_pool"]) == tgt_pool and _src_lane_busy(j, live_busy) for j in job_pool_items):
-                    continue
-            elif not jobs_fresh and end_pool_vals:
-                if tgt_excl or tgt_pool:
-                    continue
             if not _host_allows_project(e, proj, cfg_by_id, scope_h, scope_known, pm, owner_fn, scope_cache):
                 continue
             offs.setdefault(proj, []).append((e["id"], fo))
@@ -743,11 +641,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         xs_pairs = [(hid, _apply_reserved(o, reserved.get(hid), t, cutoff=host_cutoffs.get(hid)), o) for hid, o in raw_xs]
         xs = [(hid, o) for hid, o, _ in xs_pairs]
         was = prev.get(proj) or {}
-        pdirs = _merge_dirs(_prev_dirs(was, t) + pool_move_dirs.get(proj, []), t)
-        pcool = _prev_pool_cool(was, t)
-        for mpid, mt in (pool_move_ts.get(proj) or {}).items():
-            if t - mt < REV_COOL_S:
-                pcool[mpid] = max(pcool.get(mpid, 0.0), mt)
+        pdirs = _merge_dirs(_prev_dirs(was, t), t)
         opts, why, idles = [], [], []
         half = 0.5 if was.get("key") else 1
         for hid, o, orig_o in xs_pairs:
@@ -760,16 +654,6 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                 opt = {"target": hid, "jobs": o["jobs"][:k], "from": f, "to": new, "_orig": orig_o}
                 if _is_reverse(opt, pdirs, urgent, host_pool_id):
                     continue
-                sp = _is_same_pool_split(opt, host_pool_id)
-                if sp and not ({_lane(j) for j in opt["jobs"]} & urgent):
-                    # 同轮 pool.tick() 刚为本项目做过池落机/搬移：旧快照与 offers 已过时，本轮抑制同池跨机拆清单（#569）
-                    if (proj, sp) in moved_pool_projs:
-                        continue
-                    # 冷却窗内只按目标机自己有没有空卡（屏障留的不算）豁免；同池别的主机有空卡不放开往满载机的拆分（#580）。
-                    # 仅对需要 GPU 的候选抑制顺向链式连续拆碎清单（纯 CPU 候选不受 GPU 满载冷却误拦，沿用正在展示的同一活跃建议不闪烁，#569）
-                    needs_gpu = any(_job_ngpu(j) > 0 for j in opt["jobs"])
-                    if needs_gpu and sp in pcool and hid not in free_hosts and not _is_same_active(proj, was, opt, live):
-                        continue
                 there = _idle_gain(o["jobs"][:k], GAIN_MIN_S * half) if o.get("idle") else False
                 if there is not False:
                     most = dict(opt, idle=True, there=there, done=o["jobs"][k - 1]["end"])
@@ -794,23 +678,16 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                 best, same = min(idles, key=rank), [x for x in idles if x["target"] == was.get("target")]
             best = dict(min(same or [best], key=rank))
             orig_o = best.pop("_orig")
-            return best, orig_o, xs, why, pdirs, pcool
-        return None, None, xs, why, pdirs, pcool
+            return best, orig_o, xs, why, pdirs
+        return None, None, xs, why, pdirs
 
-    def _finish_none(proj: str, xs, why, pdirs, pcool):
+    def _finish_none(proj: str, xs, why, pdirs):
         if why:
             out[proj] = {"why": why, "from": _top([_top(list(o["ends"].values()) + [o["free"]]) for _, o in xs])}
             if pdirs:
                 out[proj]["dirs"] = pdirs
-            if pcool:
-                out[proj]["pool_cool"] = pcool
-        elif pdirs or pcool:
-            rec: dict = {}
-            if pdirs:
-                rec["dirs"] = pdirs
-            if pcool:
-                rec["pool_cool"] = pcool
-            out[proj] = rec
+        elif pdirs:
+            out[proj] = {"dirs": pdirs}
 
     pending = {}
     proj_targets = {p: {hid for hid, _ in raw_xs} for p, raw_xs in offs.items()}
@@ -831,7 +708,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             win_p = min(ps, key=lambda p: proj_key(p, tid))
             winners.append((proj_key(win_p, tid), win_p, tid))
         _, proj, pick_tid = min(winners, key=lambda item: item[0])
-        best, orig_o, xs, why, pdirs, pcool = pending.pop(proj)
+        best, orig_o, xs, why, pdirs = pending.pop(proj)
         best["key"] = move_key(proj, best)
         best["cut"] = sorted({_lane(j) for j in best["jobs"]} & late)
         miss = _needs_miss(best["jobs"])
@@ -839,19 +716,12 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             best["needs_miss"] = miss
         if any(j.get("par_dep_full") for j in best["jobs"]):
             best["par_dep_full"] = True
-        best["text"] = _text(best, proj, label, t, pool_target, host_pool_id)
+        best["text"] = _text(best, proj, label, t, pool_target)
         pk = (prev.get(proj) or {}).get("key") or ""
         if pk.startswith(f"rebalance:{proj}:") and pk != best["key"] and _is_same_active(proj, prev.get(proj), best, live):
             best["key"] = pk                   # 还没照做、目标没换：第一行在换，不算新的挪法，不每轮换 key、不再叫醒（#594）
         cur_dir = {"src": sorted({j["host"] for j in best["jobs"]}), "dst": best["target"], "t": t}
         best["dirs"] = _merge_dirs(pdirs + [cur_dir], t)
-        sp_best = _is_same_pool_split(best, host_pool_id)
-        if sp_best and any(_job_ngpu(j) > 0 for j in best["jobs"]):
-            pcool = dict(pcool)
-            if sp_best not in pcool or not _is_same_active(proj, prev.get(proj), best, live):
-                pcool[sp_best] = t
-        if pcool:
-            best["pool_cool"] = pcool
         charge_use(proj, _plan_charge(best, orig_o, t, host_ngpus.get(pick_tid, 1)))
         _reserve_target(reserved, best["target"], best, orig_o, t)
         out[proj] = best
@@ -863,21 +733,11 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                 else:
                     pending.pop(other)
                     _finish_none(other, *res[2:])
-    for proj in set(prev) | set(pool_move_ts) | set(pool_move_dirs):
+    for proj in set(prev):
         if proj not in out:
-            was = prev.get(proj)
-            pdirs = _merge_dirs(_prev_dirs(was, t) + pool_move_dirs.get(proj, []), t)
-            pcool = _prev_pool_cool(was, t)
-            for mpid, mt in (pool_move_ts.get(proj) or {}).items():
-                if t - mt < REV_COOL_S:
-                    pcool[mpid] = max(pcool.get(mpid, 0.0), mt)
-            if pdirs or pcool:
-                rec = {}
-                if pdirs:
-                    rec["dirs"] = pdirs
-                if pcool:
-                    rec["pool_cool"] = pcool
-                out[proj] = rec
+            pdirs = _merge_dirs(_prev_dirs(prev.get(proj), t), t)
+            if pdirs:
+                out[proj] = {"dirs": pdirs}
     return out
 
 
@@ -1022,7 +882,7 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float, *,
             if rb_target:
                 tgt_pool = pool_target.get(str(rb_target))
                 if tgt_pool:
-                    hint = f"已有跨机挪法建议指向算力池 {tgt_pool}（可落机 {label.get(rb_target, rb_target)}），请尽快挪走该上游任务解堵"
+                    hint = f"已有跨机挪法建议指向算力池 {tgt_pool}（池内 {label.get(rb_target, rb_target)} 有空），请尽快挪走该上游任务解堵"
                 else:
                     hint = f"已有跨机挪法建议指向 {label.get(rb_target, rb_target)}（目标 {rb_target}），请尽快挪走该上游任务解堵"
             else:

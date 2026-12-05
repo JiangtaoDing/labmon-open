@@ -299,7 +299,7 @@ def compute(pid: str) -> list[str] | None:
 def compute_scope(pid: str, *, who=None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
     """项目可用算力范围唯一三层动态求值（#357）：
     1. 静态自用/外部主机层：与当前在用主机（非直接借用、非独占池单机）及账号权限取交集；已归还/下线项收集进 stale 不报错；
-    2. 共有算力池层：按逻辑引用 pool:<id> 实时展开 config.pools() 并校验 pool.member，自动跟随扩缩容、换机、drain 与撤离；
+    2. 共有算力池层：按逻辑引用 pool:<id> 实时展开 config.pools() 并校验 pool.member，自动跟随扩缩容、换机与 drain；
     3. 临时借用层（不写入 compute）：由 borrow_for 实时动态派生（借给本项目或未限定项目且借用人有权），借入即现、归还即消。
     返回 {project, restricted, configured, hosts(set), static_hosts, pools, pool_host_ids(set), pool_hosts, borrowed_hosts, stale}。"""
     from . import pool as PO

@@ -142,24 +142,19 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 
 ## 交给算力池
 
-用户授权且为共有算力池成员时，统一经池入口提交：`labmon worker add pool <目录> <清单> --project <id>`（多池时用 `pool:<id>`；单池时 `pool` 自动指向该池），由看板按人公平份额即时落机与空闲窃取（[docs/fleet.md「算力池」](../../docs/fleet.md#算力池)）。
-池有两种调度方式，看板 `pool` 类提示和 `labmon worker status pool[:<id>]` 的「调度方式」一行都会写；先看是哪种，再往下读对应一条：
+用户授权且为共有算力池成员时，统一经池入口提交：`labmon worker add pool <目录> <清单> --project <id>`（多池时用 `pool:<id>`；单池时 `pool` 自动指向该池）。池里的清单一律登记在池的共享队列：不整条落到一台，池内各台逐行认领（[docs/fleet.md「算力池」](../../docs/fleet.md#算力池)）。
 
-| | 池开了共享队列 | 池没开共享队列 |
-|---|---|---|
-| 清单 | 一条共享清单，池内各台逐行认领，不整条落一台 | 整条清单按人公平份额落到某台，空闲时被窃取 |
-| 并行 | `par=N` 是全池合计同时跑几行，要多跑就调 `labmon queue par`，不照 `fit --list` 拆 | 按 `fit --list` 评估各机可开车道数 |
-| 拆清单 | 不拆，不会出拆分建议 | 单条长清单已在某机开跑而同池有空闲机时，按 `rebalance:` 建议拆出队尾 |
-
-- **池开了共享队列时**：清单照样经 `pool[:<id>]` 提交，要在池里跑的行都写进这条共享清单（`labmon queue add pool[:<id>] …`），不为池内某几台手动拆清单、开车道。行序只是领取先后，`par>1` 时要严格先后的写 `after=`。看到“待核验”（`verify:` 提示：上次中断、结果未知）先核对那一行的输出，要重跑再 `labmon queue retry pool[:<id>] <清单> --project <id> --job <名>`；认领它的主机失联、行被冻结的，确认那台确实不在跑后才加 `--force` 收回（[docs/worker.md「共享队列」](../../docs/worker.md#共享队列)）。
-  - 同一共享盘上借来的卡：借用项目的共享清单由它和池内各台一起逐行认领（`par` 是全部认领者合计），会话不挪行、不为它另建清单；对方用回、约定前跑不完的行它不领，留给池；要还了起它只把在跑的跑完，剩下的池接着领（[docs/worker.md「共享队列」](../../docs/worker.md#共享队列)）。共享清单的行不出挪法建议，也不按名字手动拆。
-- **池没开共享队列时**：交付后照常挂 `labmon wait`，池内未开跑清单的自动落机、窃取与撤离不打扰会话；若单条长清单已在某机开跑而同池仍有空闲机，看板会发出指向 `pool[:<id>]` 的 `rebalance:` 拆分建议，按建议执行 `labmon queue new pool[:<id>] <新清单.txt> --env-from <原清单> --project <id>` + `labmon queue move --from pool[:<id>]:<原清单> --to pool[:<id>]:<新清单.txt>` 将未跑队尾拆出即可由池自动落机；若全池放不下（`pool_wait:...:nofit`）或等待超 2 小时（`pool_wait:`），有自用主机可按需转回，无自用主机则按下面纯算力池流程第 5 步核对并调整。
+- 要在池里跑的行都写进这条共享清单（`labmon queue add pool[:<id>] …`），不为池内某几台手动拆清单、开车道，也不会出拆分建议。`par=N` 是全池合计同时跑几行（缺省 1 仍串行），要多跑就调 `labmon queue par`，不照 `fit --list` 拆。行序只是领取先后，`par>1` 时要严格先后的写 `after=`。
+- 看到“待核验”（`verify:` 提示：上次中断、结果未知）先核对那一行的输出，要重跑再 `labmon queue retry pool[:<id>] <清单> --project <id> --job <名>`；认领它的主机失联、行被冻结的，确认那台确实不在跑后才加 `--force` 收回（[docs/worker.md「共享队列」](../../docs/worker.md#共享队列)）。
+- 同一共享盘上借来的卡：借用项目的共享清单由它和池内各台一起逐行认领（`par` 是全部认领者合计），会话不挪行、不为它另建清单；对方用回、约定前跑不完的行它不领，留给池；要还了起它只把在跑的跑完，剩下的池接着领。
+- 交付后照常挂 `labmon wait`。以前整条交给池的清单，部署后由看板原地迁成共享（在跑的行原样跑完），迁动了会收到一条 `pool` 消息；还没迁的在项目页写「等看板迁进算力池的共享队列」，不用处理。
+- `worker add pool…` 回“这条清单还有行在跑”时：跑它的主机还不能按共享规矩收尾，等这几行跑完再交，或先 `labmon queue kill`。
 - **纯算力池普通用户（无直分单机）完整流程**：
   1. `labmon host list` 查看所属算力池入口（`pool` / `pool:<id>`）与展开后的个人受控目录 `user_root`；
   2. `labmon project init pool[:<id>] <项目名>` 自动在池目录围栏下建好规范目录并列出共享盘共用 `envs/datasets/weights`；
   3. 项目根目录 `monitor.toml` 仅写 `id`、`title`（及可选 `[[markers]]`），**不要写 `[[hosts]]` 与 `[[queues]]`**，执行 `labmon check` 与 `labmon project push` 完成登记；
   4. 上传代码、配置环境与拉回结果经管理员提供的同共享盘入口机 SSH（地址向用户要，用户只给地址、私钥不经手；打包传输、绝不直跑训练）；其余建队列、调并行、加删挪行、查看日志与清理缓存全走 `pool[:<id>]`（如 `labmon queue new/add/rm/move/log pool[:<id>] ...`、`labmon worker clean pool[:<id>]`）；
-  5. 遇 `pool_wait:` 且名下无自用主机时，先跑 `labmon worker status pool[:<id>]` 与 `labmon worker fit pool[:<id>] <目录> <清单> --list --project <id>` 核对硬件/资源需求，按需调低资源配置、拆分任务或联系管理员。
+  5. 积压的行久久没人认领、名下又无自用主机时，先跑 `labmon worker status pool[:<id>]` 与 `labmon worker fit pool[:<id>] <目录> <清单> --list --project <id>` 核对硬件/资源需求，按需调低资源配置、拆分任务或联系管理员。
 - 池内禁止 `--gpus` 与成组起跑 `gang=`（默认 `--stop boundary` 与占位任务 `hold_*` 均可入池）；代码与数据须放在该池共用的共享盘。
 - 独占共有池（缺省 `exclusive = true`）禁止直接对池内单台主机执行 `worker add`；池状态用 `labmon worker status pool[:<id>]`、`labmon worker fit pool[:<id>] <目录> <清单> --list --project <id>` 与 `labmon host list` 查看。池内清单的新建、调并行度与增删挪行一律走 `labmon queue ls / new / par / add / rm / move`（独占池目标一律写 `pool` / `pool:<id>`），不直接手改 `.txt` / `.env`。
 - 撤回用 `labmon worker rm pool[:<id>] <目录> <清单>`；转回自用主机直接在自用主机 `worker add`。

@@ -20,7 +20,7 @@ def qslug(root, jobs):
 
 def regs(qdir, *, cache=None, with_meta=False):
     """一台主机登记目录（Paths.queues）下的登记：[(文件, 登记内容（带 _slug）或读坏了时的异常)]，按登记文件名（qslug）的顺序，不是登记先后。
-    登记文件只在这里读：reg_files、registry（worker add 查状态目录、fit 找清单行）、Worker.registry、Worker.pool_todo 都经它（#164）。
+    登记文件只在这里读：reg_files、registry（worker add 查状态目录、fit 找清单行）、Worker.registry、pool-migrate 都经它（#164）。
     cache：可选的 {文件: (rsig, st_mtime, reg)} 缓存；只缓存成功读到的 dict，临时读取失败或坏 JSON 不缓存，下一轮自动重试；已消失的文件一并清理。
     with_meta=True 时返回 [(文件, 登记内容或异常, rsig, st_mtime, changed)]（rsig 为文件签名，changed 表示相较缓存有更新）。"""
     out, seen = [], set()
@@ -127,7 +127,7 @@ def reg_dirs():
 def queue_state_conflict(queue, host, directories):
     """登记锁内检查状态目录唯一（worker add 用，#314）：
     复用 worker.pure.same_list（加 samefile 软链兜底）排除同一清单的重登记/搬主机，
-    若同 worker_home（含算力池待放目录）已有另一条不同清单使用相同规整 state 目录，返回中文拒绝原因。"""
+    若同 worker_home（含算力池的共享登记目录）已有另一条不同清单使用相同规整 state 目录，返回中文拒绝原因。"""
     q_state = queue.get("state")
     if not q_state:
         return None
@@ -201,7 +201,9 @@ def load_queue(reg, *, read_env=True):
             "env": ev, "_env_ok": env_ok, "gpus": reg.get("gpus"),
             # 项目 id 就是登记时写的 --project（add 必写）
             "project": project, "stop": reg.get("stop") or "boundary",
-            "pool": reg.get("pool") if isinstance(reg.get("pool"), str) and reg.get("pool") else (_P.POOL if reg.get("pool") else None),        # 算力池放过来的（#212 存池 id 字符串；兼容旧 1/True）：看板精确认归属，offers 不叫会话挪它
+            # 算力池放过来的整条登记（#212 存池 id 字符串；兼容旧 1/True）：看板据它认出还没迁的（pool._whole_regs），cur_lock 据它加锁，offers 不叫会话挪它。
+            # 可删（#671 PR4a，2026-12-05 起不再产生：worker add 到池只写共享目录，--pool 已删）：部署后看板一轮迁完，2026-12-19 连同 pool-migrate 一起删
+            "pool": reg.get("pool") if isinstance(reg.get("pool"), str) and reg.get("pool") else (_P.POOL if reg.get("pool") else None),
             "added_t": reg_added(reg),            # 登记时刻（epoch 秒）：状态里带出去，看板在同一清单登记在两台在用主机上时取晚的（collect.reg_queues）
             "state": st, "logs": lg}
 
@@ -321,7 +323,7 @@ def next_jobs(q, busy=(), rows=None):
     for name, cmd in rows:
         if len(out) >= n:
             break
-        # 待核验（.verify，#581）：共享行接管时退出结果未知，不进窗口、等 queue retry；清单切回整条调度后同样不跑
+        # 待核验（.verify，#581）：共享行接管时退出结果未知，不进窗口、等 queue retry
         if name in seen or marked(ms, name):
             seen.add(name)
             continue
@@ -356,7 +358,7 @@ def read_current(state, strict=False):
     放行的主机 11-10 起 worker 写（#88），旧 gpu_queue.sh 与之前的 worker 不写，为 None。PID 写坏了为 0；没写时刻的（很旧的文件）算现在。
     attempt 只有算力池共享队列的认领行写（第 6 段 a<N>，#581），别的为 None；按位置取的（c[:4]、c[3]）不受影响。
     接管（adopt）、别的主机在不在管它（run_elsewhere）与旁观旧 gpu_queue.sh 的任务（ext_jobs）共用。
-    strict 同 common.read：读不了（不是没有）抛 OSError，要据此做决定的（pool-mode 核在跑行的主机）用它。"""
+    strict 同 common.read：读不了（不是没有）抛 OSError，要据此做决定的（pool-migrate 与 add 到池核在跑行的主机）用它。"""
     out = []
     for line in (_C.read(os.path.join(state, "current"), "", strict) or "").splitlines():
         p = line.split()
@@ -398,16 +400,18 @@ ATTEMPTS = "attempts.json"       # 状态目录里每行最后一次认领的 at
 
 
 def list_lock(q, required=False):
-    """清单短锁：清单旁的 <清单>.lock（queuectl 远端脚本锁的同一个文件）。共享清单的认领、握手、收尾与受控编辑，池放的整条清单改 current（cur_lock）都在它里面，
+    """清单短锁：清单旁的 <清单>.lock（queuectl 远端脚本锁的同一个文件）。共享清单的认领、握手、收尾与受控编辑，整条清单改 current（cur_lock）都在它里面，
     required=True 锁不上就抛 OSError（不写）。锁顺序：reg_lock → 清单锁。"""
     return _C.flock(q["jobs_path"], required=required)
 
 
 def cur_lock(q):
-    """整条清单的 worker 改 current（开跑写行、收尾与接管删行）用的锁：池放过来的清单（登记里有 pool）可能正被 pool-mode 原地转成共享，
-    池内别的主机已经在清单短锁里认领，这边也在同一把锁里读改写，不互相吞掉对方刚写的行（#581）；锁不上照旧不加锁。
-    别的清单只有放它的那一台改 current，不加锁（同以前）。"""
-    if q.get("pool") and os.path.isdir(os.path.dirname(q["jobs_path"])):
+    """整条清单的 worker 改 current（开跑写行、收尾与接管删行）用的锁：一律在清单短锁里读改写（#581、#671 PR4a）。
+    清单随时可能被 worker add 交给算力池（或部署那次被 pool-migrate 原地转成共享）：放它的那台这一轮还拿着改登记前的队列对象收尾，
+    池内别的主机已经在这把锁里认领，两边不在同一把锁里就会互相吞掉对方刚写的 current 行。开跑、收尾都是逐个任务一次，开销可忽略。
+    清单目录不在或写不了（建不了 .lock）时照旧不加锁，不因此不开跑；锁不上（共享盘没起 lockd）同样照旧。"""
+    d = os.path.dirname(q.get("jobs_path") or "")
+    if d and os.path.isdir(d) and os.access(d, os.W_OK):
         return list_lock(q)
     return contextlib.nullcontext()
 
@@ -434,7 +438,7 @@ def is_claim(c, name, pid, host, attempt):
 
 def shared_row(q, attempt=None):
     """这一格按不按共享协议收尾（#581，唯一判定；finish、adopt、fail_unstarted 共用）：共享认领的（有 attempt），或所在清单此刻是共享的
-    （pool-mode 原地转来、转换前就在跑的旧行没有 attempt，按 PID 认）。是就只在清单锁内核对行身份才算提交结果（settle；没认领过的行用 mark_free），
+    （pool-migrate 原地转来、转换前就在跑的旧行没有 attempt，按 PID 认；可删：2026-12-19 迁移窗口过后只剩有 attempt 的）。是就只在清单锁内核对行身份才算提交结果（settle；没认领过的行用 mark_free），
     结果消息与提交之后的事（成组结果、完成或失败事件、主副本）等提交了再做（Worker.after_commit）。"""
     return bool(attempt or q.get("shared"))
 

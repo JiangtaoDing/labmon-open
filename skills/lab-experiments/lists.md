@@ -15,7 +15,7 @@ labmon worker clean ext-4090 [--project <id>] [--cache|--scratch] [--yes]   # �
 labmon worker rm 29 <目录> <清单> / labmon worker stop 29
 labmon project init pool[:<池id>] <项目>                         # 纯算力池用户按目录围栏自动建在个人受控 user_root 下并列出共享资源
 labmon worker add pool[:<池id>] <目录> <清单> --project <id>    # 提交给共有算力池（单池直接写 pool）；撤回用 worker rm pool[:<池id>] <目录> <清单>
-labmon worker status pool[:<池id>]                              # 查看共有算力池各机余量与待放清单
+labmon worker status pool[:<池id>]                              # 查看共有算力池各机余量与共享队列
 labmon worker fit pool[:<池id>] <目录> <清单> --list --project <id>   # 评估该清单在共有池各机可开车道
 labmon queue log <主机|pool[:<池id>]> <清单> <任务名> --project <id>   # 查看任务日志尾部（纯算力池或免 SSH 主机同样支持）
 labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]   # 查看已登记队列及任务行状态（只读）

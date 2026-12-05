@@ -177,8 +177,8 @@ class BorrowClaimTest(UnitBase):
         v = json.loads(Path(q["state"], "j1.verify").read_text())
         self.assertIn("已不再领这条共享清单", v["why"])
 
-    def test_pool_mode_waits_for_borrowed_host_claiming_other_project(self):
-        # 池切共享时，pb 的整条清单 current 里有借来的 b，b 却只领这个池里 pa 的共享清单：它读不到搬过去的 pb 登记，收尾会按整条不加锁改 current，先不搬
+    def test_pool_migrate_waits_for_borrowed_host_claiming_other_project(self):
+        # 池迁共享时（#671 PR4a 部署那次），pb 的整条清单 current 里有借来的 b，b 却只领这个池里 pa 的共享清单：它读不到搬过去的 pb 登记，收尾会按整条不加锁改 current，先不搬
         q, = self.hosts.queues({"wb": ["j1|true   # gpus=0"]}, "pb")
         d = self.hosts.home / "hosts" / "pool:a100" / "queues"
         d.mkdir(parents=True, exist_ok=True)
@@ -187,18 +187,18 @@ class BorrowClaimTest(UnitBase):
         os.makedirs(q["state"], exist_ok=True)
         Path(q["state"], "current").write_text("j1 %d %s b\n" % (os.getpid(), self.m.now_str(self.hosts.now())))
         self.tick(self.b)                         # b 真 worker 的状态：shared_pools 有 a100，shared_scope 只有 pa
-        res = self.pool_mode("shared")
+        res = self.migrate()
         self.assertEqual(res["moved"], [])
         self.assertIn("只领这个池里别的项目", res["skipped"][0]["why"])
         self.assertTrue(f.exists())
         self.lend(["pa", "pb"])
         self.tick(self.b)
-        self.assertEqual([m["project"] for m in self.pool_mode("shared")["moved"]], ["pb"])
+        self.assertEqual([m["project"] for m in self.migrate()["moved"]], ["pb"])
 
-    def pool_mode(self, mode):
+    def migrate(self):
         out = io.StringIO()
         with mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
-            self.m.main(["pool-mode", mode, "--host", "pool:a100"])
+            self.m.main(["pool-migrate", "--host", "pool:a100"])
         return json.loads(out.getvalue().strip().splitlines()[-1])
 
     def test_old_board_sched_without_claim(self):

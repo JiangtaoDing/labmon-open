@@ -712,13 +712,7 @@ class ViewTest(UsersBase):
                     {"root": "/data/other/p2", "jobs": "jobs/b.txt", "project": "p2", "pool": True},
                 ]},
             ],
-            "pool": {
-                "lists": {
-                    "k1": {"project": "p1", "root": "/data/owner/p1", "jobs": "jobs/a.txt", "host": "srv-other", "since": T0 - 600,
-                           "why": "池里借着的服务器都放不下（srv-other：显存不够）；正在借 OTHER 的 srv-other"},
-                    "k2": {"project": "p2", "root": "/data/other/secret", "jobs": "jobs/b.txt", "host": "pool", "since": T0 - 300, "why": "等待"},
-                },
-            },
+            "pool": {"pools": []},
         }
         acc = U.Access({"p1"}, {"srv-mine"}, {"srv-mine"})
         v0 = U.view(amy, snap, acc)
@@ -844,12 +838,9 @@ class ViewTest(UsersBase):
                         {"user": "bob", "name": "BOB", "weight": 1, "pct": 33.3, "admin": False},
                     ],
                     "hosts": [{"id": "srv-a", "online": True, "gpus": 4, "free_gpus": 2}],
-                    "online": 1, "total": 1, "gpus": 4, "free_gpus": 2, "running": 2, "queued": 0, "pending": 1, "placed": 1,
+                    "online": 1, "total": 1, "gpus": 4, "free_gpus": 2, "running": 2, "queued": 0,
+                    "queue": {"lists": 2, "claims": {"srv-a": 2}, "backlog": 1},
                 }],
-                "lists": {
-                    "/d/p1|q.txt": {"pool": "a100", "project": "p1", "root": "/d/p1", "jobs": "q.txt"},
-                    "/d/secret|q.txt": {"pool": "a100", "project": "secret-other", "root": "/d/secret", "jobs": "q.txt"},
-                },
             },
         }
         pm = {"a100": {"id": "a100", "host_id": "pool:a100", "label": "A100 池", "hosts": ["srv-a"], "active_hosts": ["srv-a"],
@@ -858,17 +849,17 @@ class ViewTest(UsersBase):
             va = U.view(boss, snap)
             vu = U.view(amy, snap, U.Access({"p1"}, {"srv-a"}, {"srv-a"}))
             vc = U.view(carol, snap, U.Access(set(), set(), set()))
-        # 1. #550：管理员保留完整池管理（members/member_weights/shares/pending）与全池各人待放明细 lists，并在 sched 中看到各人项目
+        # 1. #550：管理员保留完整池管理（members/member_weights/shares/共享队列统计），并在 sched 中看到各人项目
         self.assertEqual(va["pool"]["pools"][0]["member_weights"], {"amy": 2})
         self.assertEqual(va["pool"]["pools"][0]["members"], ["amy", "bob"])
-        self.assertEqual(set(va["pool"]["lists"]), {"/d/p1|q.txt", "/d/secret|q.txt"})
+        self.assertEqual(va["pool"]["pools"][0]["queue"]["lists"], 2)
         self.assertEqual(va["sched"]["people_w"], 3.0)
         self.assertEqual([p["id"] for p in va["sched"]["projects"]], ["p1", "secret-other"])
         self.assertIn("proj_meta", va)
         self.assertNotIn("proj_meta", vu)
         self.assertNotIn("proj_meta", vc)
         # 2. 本池普通成员 amy：调度卡带纯匿名 people_w=3.0、绝不含他人项目；主机 status.share 剥离 person_weight；
-        #    本池 pool 只读保留 shares 与 member_weights，剥离原始 members，待放清单只留本人 p1
+        #    本池 pool 只读保留 shares、member_weights 与共享队列统计（只有数），剥离原始 members
         self.assertEqual([p["id"] for p in vu["sched"]["projects"]], ["p1"])
         self.assertEqual((vu["sched"]["people_n"], vu["sched"]["people_w"]), (2, 3.0))
         self.assertNotIn("secret-other", json.dumps(vu["sched"], ensure_ascii=False))
@@ -876,7 +867,8 @@ class ViewTest(UsersBase):
         self.assertNotIn("members", vu["pool"]["pools"][0])
         self.assertEqual(vu["pool"]["pools"][0]["member_weights"], {"amy": 2})
         self.assertEqual([s["user"] for s in vu["pool"]["pools"][0]["shares"]], ["amy", "bob"])
-        self.assertEqual(list(vu["pool"]["lists"]), ["/d/p1|q.txt"])
+        self.assertEqual(vu["pool"]["pools"][0]["queue"], {"lists": 2, "claims": {"srv-a": 2}, "backlog": 1})
+        self.assertNotIn("secret-other", json.dumps(vu["pool"], ensure_ascii=False))
         # 3. 非池成员 carol：pool 严格为 None，彻底不可见池权重与成员
         self.assertIsNone(vc["pool"])
         self.assertEqual(vc["sched"]["people_w"], 3.0)
@@ -1497,11 +1489,7 @@ class AdminIsolation479Test(UsersBase):
                          "projects": {"p-boss": {"b": 1}, "p-alice": {"b": 2}}},
             },
             "pool": {
-                "pools": [{"id": "gpu", "host_id": "pool:gpu", "members": ["alice"], "pending": 2, "placed": 0}],
-                "lists": {
-                    "/d/b|q.txt": {"pool": "gpu", "project": "p-boss", "root": "/d/b", "jobs": "q.txt", "nofit": False},
-                    "/d/a|s.txt": {"pool": "gpu", "project": "p-alice", "root": "/d/a", "jobs": "secret.txt", "nofit": True},
-                },
+                "pools": [{"id": "gpu", "host_id": "pool:gpu", "members": ["alice"], "queue": {"lists": 2, "claims": {}, "backlog": 4}}],
             },
             "notices": ["公共机 1 掉线", "ext-a 掉线"],
             "host_notices": {"ext-a": ["ext-a 掉线"], "pub-1": ["公共机 1 掉线"]},
@@ -1520,7 +1508,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual(va["projects"][0]["compute"]["hosts"], ["pub-1"])
         self.assertEqual([a["id"] for a in va["archived"]], ["p-boss"])
         self.assertEqual(list(va["rebalance"]), ["p-boss"])
-        # #550：公共机 pub-1 上的他人项目 p-alice 保留在 colors / proj_meta / hosts / occ / regs / sched / pool.lists 中，
+        # #550：公共机 pub-1 上的他人项目 p-alice 保留在 colors / proj_meta / hosts / occ / regs / sched 中，
         #       而他人私有主机 ext-a / ma-a / colab-alice 与日常防打扰边界（projects/archived/rebalance/notices/wake/disk.ours）仍严格隔离
         self.assertEqual(set(va["colors"]), {"p-boss", "p-alice"})
         self.assertIn("p-alice", va["proj_meta"])
@@ -1535,8 +1523,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual(va["disk"]["owners"][0]["name"], "ALICE")
         self.assertEqual(list(va["disk"]["ours"]["projects"]), ["p-boss"])
         self.assertEqual(va["pool"]["pools"][0]["members"], ["alice"])
-        self.assertEqual(va["pool"]["pools"][0]["nofit"], 1)
-        self.assertEqual(set(va["pool"]["lists"]), {"/d/b|q.txt", "/d/a|s.txt"})
+        self.assertEqual(va["pool"]["pools"][0]["queue"]["backlog"], 4)
         self.assertEqual(va["notices"], ["公共机 1 掉线"])
         self.assertEqual([w["key"] for w in va["wake"]], ["k1", "k4"])
         dumped_work = json.dumps({k: va[k] for k in ("hosts", "projects", "archived", "rebalance", "colors", "regs", "occ", "sched", "notices", "wake", "proj_meta")}, ensure_ascii=False)
@@ -1812,11 +1799,7 @@ class AdminIsolation479Test(UsersBase):
                 ],
             },
             "pool": {
-                "pools": [{"id": "a100", "host_id": "pool:a100", "members": ["alice", "bob"], "pending": 2, "placed": 1}],
-                "lists": {
-                    "/a|q.txt": {"pool": "a100", "project": "p-alice", "root": "/a", "jobs": "q.txt"},
-                    "/b2|q.txt": {"pool": "a100", "project": "p-bob", "root": "/b2", "jobs": "q.txt", "nofit": True},
-                },
+                "pools": [{"id": "a100", "host_id": "pool:a100", "members": ["alice", "bob"], "queue": {"lists": 2, "claims": {}, "backlog": 0}}],
             },
         }
         orig = copy.deepcopy(snap)
@@ -1846,7 +1829,7 @@ class AdminIsolation479Test(UsersBase):
             self.assertEqual([j["name"] for j in v["hosts"][0]["status"]["running"]], ["boss_run", "alice_run_secret"])
             self.assertEqual([w["name"] for w in v["hosts"][0]["status"]["waiting"]], ["bob_wait_secret"])
             self.assertEqual([p["id"] for p in v["sched"]["projects"]], ["p-boss", "p-alice", "p-bob"])
-            self.assertEqual(set(v["pool"]["lists"]), {"/a|q.txt", "/b2|q.txt"})
+            self.assertEqual(v["pool"]["pools"][0]["members"], ["alice", "bob"])
             self.assertNotIn("bob_priv_only", json.dumps(v, ensure_ascii=False))
         self.assertEqual(set(vo_a["occ"]), {"pool-1"})
         self.assertEqual([x["n"] for x in vo_a["occ"]["pool-1"]], ["boss_run", "alice_run_secret"])
@@ -1855,7 +1838,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertNotIn("proj_meta", vu)
         self.assertNotIn("proj_meta", vb)
         self.assertEqual([p["id"] for p in vu["sched"]["projects"]], ["p-alice"])
-        self.assertEqual(list(vu["pool"]["lists"]), ["/a|q.txt"])
+        self.assertNotIn("members", vu["pool"]["pools"][0])
         vu_dump = json.dumps(vu, ensure_ascii=False)
         vo_u_dump = json.dumps(vo_u, ensure_ascii=False)
         for leak in ("p-boss", "老板实验", "boss_run", "boss_done", "p-bob", "鲍勃语音", "bob_wait_secret", "bob_priv_only", "ext-bob", "proj_meta"):

@@ -1,7 +1,7 @@
-"""登记搬家与 worker 慢时的车道判定（#614）：池内整条清单搬家、池里待放落机、pool-mode 整条↔共享切换的那几轮，
+"""登记搬家与 worker 慢时的车道判定（#614）：池里整条清单一次迁成共享（pool-migrate，#671 PR4a）的那几轮，
 以及 worker 单轮慢（状态过期、进程在，#599）时，在线主机上的车道不误报 lock_dead、不被当成 worker rm 收起。
 
-走真实上游：tests/fixtures.Hosts 的共享 HOME（各台 hosts/<主机>/ 下的状态与登记）、真 pool-mode 搬登记、
+走真实上游：tests/fixtures.Hosts 的共享 HOME（各台 hosts/<主机>/ 下的状态与登记）、真 pool-migrate 搬登记、
 真 overview.collect（本机 fetch：读状态、登记文件与 worker.pid，_host_entry、_regs）写全局快照，再由真 collect.collect（本机探针）出项目快照。
 
     python -m unittest tests.test_pool_flux -v
@@ -25,7 +25,7 @@ from fixtures import Hosts, dead_pid, fake_status  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import lease as LS  # noqa: E402
 from labmon import overview as OV  # noqa: E402
-from labmon import pool as P  # noqa: E402
+from labmon.worker.common import SHARED_CAP  # noqa: E402
 from labmon.config import load  # noqa: E402
 from labmon.state import load_json  # noqa: E402
 
@@ -90,11 +90,8 @@ members = ["alice"]
         (self.H.home / "hosts" / host / "worker.pid").write_text(str(p.pid))
 
     def glob(self) -> dict:
-        """工作台一轮（真 overview.collect，本机 fetch）：池的落机、模式对账打桩成不动。"""
-        with mock.patch.object(LS, "decide", return_value="primary"), mock.patch.object(LS, "primary", return_value=True), \
-                mock.patch.object(P, "_default_move", side_effect=AssertionError("这里不让池自己搬")), \
-                mock.patch.object(P, "_default_mode", return_value={"moved": [], "skipped": []}), \
-                mock.patch.object(P, "_default_fit", return_value=None):
+        """工作台一轮（真 overview.collect，本机 fetch；不走 ssh，看板这一侧的迁移不调）。"""
+        with mock.patch.object(LS, "decide", return_value="primary"), mock.patch.object(LS, "primary", return_value=True):
             return OV.collect(use_ssh=False)
 
     def proj(self) -> dict:
@@ -107,16 +104,16 @@ members = ["alice"]
     def no_lock_dead(self, snap: dict) -> None:
         self.assertFalse([a["key"] for a in snap["alerts"] if a["key"].startswith("lock_dead:")])
 
-    def pool_mode(self, mode: str) -> dict:
+    def pool_migrate(self) -> dict:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(self.H.m.main(["pool-mode", mode, "--host", "pool:xp"]), 0)
+            self.assertEqual(self.H.m.main(["pool-migrate", "--host", "pool:xp"]), 0)
         return json.loads(out.getvalue().strip().splitlines()[-1])
 
     def test_slow_worker_is_not_lock_dead(self):
         """worker 单轮慢（状态过期 >STALE_S、进程在，#598 那天约 290 秒一轮）：登记在这台、锁里是别的容器的 PID，算 worker 在管，不报 lock_dead；
         进程真不在（状态过期、worker.pid 指着的进程没了）照报。"""
-        reg = dict(self.reg, pool="xp")
+        reg = self.reg
         (self.regdir("h2") / "la.json").write_text(json.dumps(reg))
         self.status("h1", [])
         self.status("h2", [reg], age=C.STALE_S + 220)
@@ -135,70 +132,18 @@ members = ["alice"]
         self.assertFalse(self.lane(snap)["managed"])
         self.assertIn(f"lock_dead:la/jobs/q.txt:{self.foreign}", [a["key"] for a in snap["alerts"]])
 
-    def test_whole_list_moves_inside_pool(self):
-        """整条清单池内搬家 h1 → h2：h1 已重读、h2 的状态还没跟上的那一轮，登记在 regs 里哪儿都没有。
-        车道留在 h1（不当 worker rm 收起、不从 reg_lanes.json 淘汰），h1 的 worker 在就算在管，不报 lock_dead；h2 跟上后车道跟过去。"""
-        reg = dict(self.reg, pool="xp")
-        f = self.regdir("h1") / "la.json"
-        f.write_text(json.dumps(reg))
-        self.regdir("h2")
-        self.status("h1", [reg])
-        self.status("h2", [])
-        self.glob()
-        self.assertEqual(self.lane(self.proj())["host"], "h1")
-        f.rename(self.H.home / "hosts" / "h2" / "queues" / "la.json")      # 池撤离 / 窃取（reg_move → worker add --pool）
-        self.status("h1", [])
-        g = self.glob()
-        self.assertFalse(any(q["jobs"] == "jobs/q.txt" for x in g["regs"] for q in x.get("queues") or []))
-        snap = self.proj()
-        ln = self.lane(snap)
-        self.assertEqual((ln["host"], ln["managed"], ln["unfinished"]), ("h1", True, 2))
-        self.no_lock_dead(snap)
-        self.assertIsNone(snap.get("no_work_since"))
-        self.assertIn(self.key, load_json(self.d / "out" / ".labmon" / "reg_lanes.json", {}))
-        self.status("h2", [reg])
-        self.glob()
-        snap = self.proj()
-        self.assertEqual((self.lane(snap)["host"], self.lane(snap)["managed"]), ("h2", True))
-        self.no_lock_dead(snap)
-
-    def test_pool_pending_lands_on_slow_worker(self):
-        """池里待放的落到 h2，而 h2 的 worker 慢（状态比 REG_GONE_S 还旧，进程在）：落机后好几轮 regs 里都没有它。
-        车道留在池那一格等着（同一 worker_home 有 worker 慢的主机，登记看不全），不收起、不报 lock_dead；h2 跟上后车道到 h2。"""
-        pd = self.regdir("pool:xp")
-        (pd / "la.json").write_text(json.dumps(self.reg))
-        self.regdir("h2")
-        self.status("h1", [])
-        self.status("h2", [], age=C.REG_GONE_S + 60)
-        self.alive("h2")
-        self.glob()
-        self.assertEqual(self.lane(self.proj())["host"], "pool:xp")
-        (pd / "la.json").rename(self.H.home / "hosts" / "h2" / "queues" / "la.json")
-        self.glob()
-        mem = load_json(self.d / "out" / ".labmon" / "reg_lanes.json", {})
-        mem[self.key]["seen"] -= C.REG_GONE_S + 1                          # 已经好几轮没见到它
-        (self.d / "out" / ".labmon" / "reg_lanes.json").write_text(json.dumps(mem))
-        snap = self.proj()
-        ln = self.lane(snap)
-        self.assertEqual((ln["host"], ln["managed"], ln["unfinished"]), ("pool:xp", True, 2))
-        self.no_lock_dead(snap)
-        self.status("h2", [dict(self.reg, pool="xp")])
-        self.glob()
-        snap = self.proj()
-        self.assertEqual((self.lane(snap)["host"], self.lane(snap)["managed"]), ("h2", True))
-        self.no_lock_dead(snap)
-
-    def test_pool_mode_whole_to_shared_and_back(self):
-        """pool-mode 整条 → 共享（真 pool-mode 搬登记）：全局快照还按 h2 上一轮状态把车道放在 h2、h2 新状态已不列它的那一轮，
+    def test_pool_migrate_whole_to_shared(self):
+        """整条 → 共享（真 pool-migrate 搬登记，#671 PR4a 部署那次的一次迁移）：全局快照还按 h2 上一轮状态把车道放在 h2、h2 新状态已不列它的那一轮，
         h2 的 worker 在就算在管；刚转成共享、各台还没列进 shared_lists（或都慢）时，池里有消费这个池的 worker 就算有人接，不报 lock_dead。
-        再切回整条：共享登记回池里待放，车道在池里等着。"""
+        再跑一次 pool-migrate 什么也不搬（幂等）。"""
         reg = dict(self.reg, pool="xp")
         (self.regdir("h2") / "la.json").write_text(json.dumps(reg))
-        cap = {"caps": [P.SHARED_CAP], "shared_pools": ["xp"]}
+        cap = {"caps": [SHARED_CAP], "shared_pools": ["xp"]}
         self.status("h1", [], **cap)
         self.status("h2", [reg], **cap)
         self.glob()                                                          # 看板这一轮：h2 还列着
-        self.assertEqual([m["jobs"] for m in self.pool_mode("shared")["moved"]], ["jobs/q.txt"])
+        self.assertEqual([m["jobs"] for m in self.pool_migrate()["moved"]], ["jobs/q.txt"])
+        self.assertEqual(self.pool_migrate()["moved"], [])                  # 幂等：已经没有整条登记
         self.status("h2", [], **cap)                                         # 之后 h2 重读：整条登记没了，共享清单还没载入
         snap = self.proj()
         ln = self.lane(snap)
@@ -222,19 +167,10 @@ members = ["alice"]
         snap = self.proj()
         self.assertFalse(self.lane(snap)["managed"])
         self.assertIn(f"lock_dead:la/jobs/q.txt:{self.foreign}", [a["key"] for a in snap["alerts"]])
-        # 切回整条：回到池里待放
-        for h in ("h1", "h2"):
-            self.status(h, [], **cap)
-        self.assertEqual([m["jobs"] for m in self.pool_mode("whole")["moved"]], ["jobs/q.txt"])
-        self.glob()
-        snap = self.proj()
-        ln = self.lane(snap)
-        self.assertEqual((ln["host"], ln.get("shared"), ln["managed"]), ("pool:xp", None, True))
-        self.no_lock_dead(snap)
 
     def test_removed_registration_folds_after_grace(self):
         """真 worker rm：登记不见不满 REG_GONE_S 车道照留（这台 worker 在，不报 lock_dead）；满了还不见就照 #463 收起并淘汰。"""
-        reg = dict(self.reg, pool="xp")
+        reg = self.reg
         f = self.regdir("h1") / "la.json"
         f.write_text(json.dumps(reg))
         self.status("h1", [reg])

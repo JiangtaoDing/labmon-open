@@ -1714,9 +1714,9 @@ class LabmonAgent:
         if p.get("gpus"):
             argv.extend(["--gpus", str(p["gpus"])])
         opts = p.get("opts") if isinstance(p.get("opts"), dict) else {}
-        bool_flags = {"idle": "--idle", "list": "--list", "json": "--json", "cache": "--cache",
+        bool_flags = {"idle": "--idle", "list": "--list", "cache": "--cache",
                       "scratch": "--scratch", "dry_run": "--dry-run", "yes": "--yes"}
-        val_flags = {"project": "--project", "stop": "--stop", "pool": "--pool",
+        val_flags = {"project": "--project", "stop": "--stop",
                      "expect_project": "--expect-project", "hosts": "--hosts"}
         for k, flag in bool_flags.items():
             if opts.get(k):

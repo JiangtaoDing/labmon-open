@@ -450,8 +450,8 @@ module.exports = function register(ctx) {
   });
   ta("overview", "共有型算力池管理员 GUI 新建/编辑/删除与公网/普通用户权限隔离（#240、#330）", async () => {
     const OPTS = {
-      pools: [{id: "shared", host_id: "pool", label: "共有算力池", hosts: ["srv-a"], members: ["amy", "bob"], exclusive: false, worker_home: "/data/me/labmon", user_root_prefix: "/data/{user}", pending: 1, placed: 1},
-              {id: "otherp", host_id: "pool:otherp", label: "另一个池", hosts: ["srv-busy"], members: ["bob"], exclusive: true, worker_home: "/data/me/labmon", user_root_prefix: null, pending: 0, placed: 0}],
+      pools: [{id: "shared", host_id: "pool", label: "共有算力池", hosts: ["srv-a"], members: ["amy", "bob"], exclusive: false, worker_home: "/data/me/labmon", user_root_prefix: "/data/{user}", lists: 2},
+              {id: "otherp", host_id: "pool:otherp", label: "另一个池", hosts: ["srv-busy"], members: ["bob"], exclusive: true, worker_home: "/data/me/labmon", user_root_prefix: null, lists: 0}],
       hosts: [
         {id: "srv-a", label: "srv-a（A6000）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "shared", pool_label: "共有算力池", from_fleet: false, fleet_holder: "", can_demote: false, demote_why: ""},
         {id: "srv-c", label: "srv-c（同域空闲）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null, from_fleet: true, fleet_holder: "OWNER", can_demote: true, demote_why: ""},
@@ -560,11 +560,7 @@ module.exports = function register(ctx) {
     run(A, `poolInput({dataset: {plf: "user_root_prefix"}, value: "/root/data1/{user}"}, "change");`);
     const afterPick = el(A, "drwp").innerHTML;
     clean(afterPick, "#240/#330 选机后异域主机标灰");
-    has(afterPick, 'aria-checked="true" class="on" data-pl="smode" data-v="0"', "新建池缺省整条调度");
-    // #581 调度方式：切到共享队列写明 par 是全池合计、要严格先后写 after=
-    run(A, `poolAct("smode", {v: "1"})`);
-    const drwSh = el(A, "drwp").innerHTML; clean(drwSh, "#581 调度方式切到共享队列");
-    has(drwSh, 'aria-checked="true" class="on" data-pl="smode" data-v="1"'); has(drwSh, "全池合计"); has(drwSh, "after=");
+    ok(!afterPick.includes('data-pl="smode"') && !afterPick.includes("调度方式"), "#671 PR4a：池只用共享队列，抽屉没有调度方式开关");
     has(afterPick, "worker_home 不同"); has(afterPick, "池调度目录");
     ok(!afterPick.includes("已锁定共享目录"), "选机后也不应出现「已锁定共享目录」");
     await run(A, `poolAct("save", {})`);
@@ -572,7 +568,7 @@ module.exports = function register(ctx) {
     ok(saved && saved[0] === "api/pools/save" && saved[1].id === "gpu2" && saved[1].create === true && saved[1].exclusive === false
        && saved[1].hosts[0] === "srv-c" && saved[1].members[0] === "amy" && saved[1].user_root_prefix === "/root/data1/{user}",
        "保存载荷不对：" + JSON.stringify(saved));
-    ok(saved[1].shared === true, "调度方式选了共享队列：载荷 shared 为真");
+    ok(!("shared" in saved[1]), "保存载荷不再带 shared");
 
     // 编辑态：ID 只读，删除走 popConfirm，有活跃清单时默认禁用确认、勾强制删除后提交 api/pools/remove
     page(A, "#/pool/edit/shared");
@@ -589,7 +585,7 @@ module.exports = function register(ctx) {
     run(A, `poolAct("delask", {})`);
     const drwDel = el(A, "drwp").innerHTML;
     clean(drwDel, "#240 删除二次确认弹窗");
-    has(drwDel, "1 条待放清单"); has(drwDel, "1 条已落机清单");
+    has(drwDel, "该算力池当前仍有 2 条没跑完的清单");
     ok(/data-pl="delgo"[^>]*disabled/.test(drwDel), "有活跃清单未勾强制删除时确认按钮应禁用");
     run(A, `poolInput({dataset: {plf: "forceDel"}, checked: true}, "change")`);
     ok(!/data-pl="delgo"[^>]*disabled/.test(el(A, "drwp").innerHTML), "勾选强制删除后确认按钮应可点");
@@ -819,8 +815,8 @@ module.exports = function register(ctx) {
     ok(!hNoForce.includes("将于到期前 0 分钟强续"), "force_renew_min 为 0 时不应出现强续尾巴");
   });
 
-  t("overview", "#437 算力池页可视化改版（全池水位条 + 实体 GPU 卡槽矩阵 + 紧凑待放流 + 池外候选条 + 普通用户隐私隔离）", () => {
-    // 构造多形态算力池快照：单池含 2 卡主机（在跑 + 外部进程）、4 卡全忙主机（带 until 预计空出）、8 卡主机、无 GPU 主机、离线主机、池外常驻主机，以及带 nofit 的待放清单
+  t("overview", "#437 算力池页可视化改版（全池水位条 + 实体 GPU 卡槽矩阵 + 共享队列统计 + 池外候选条 + 普通用户隐私隔离）", () => {
+    // 构造多形态算力池快照：单池含 2 卡主机（在跑 + 外部进程）、4 卡全忙主机（带 until 预计空出）、8 卡主机、无 GPU 主机、离线主机、池外常驻主机
     const S = JSON.parse(JSON.stringify(OV));
     const hA = S.hosts[0];
     hA.pool_id = "shared"; hA.pool_label = "共有算力池";
@@ -873,12 +869,8 @@ module.exports = function register(ctx) {
       {id: "srv-cpu", label: h0.label, online: true, returned: false, drain: true, deadline: false, gpus: 0, free_gpus: 0, running: 0, queued: 0, until: null, lease_end: null},
       {id: "srv-off-p", label: "srv-off-p（离线）", online: false, returned: false, drain: false, deadline: false, gpus: 2, free_gpus: 0, running: 0, queued: 0, until: null, lease_end: null},
     ];
-    S.pool.lists["/data/me/proj-a/pq2|jobs/big.txt"] = {
-      pool: "shared", pool_host: "pool", project: "proj-a", root: "/data/me/proj-a/pq2",
-      jobs: "jobs/big.txt", head: "alpha_big_s0", n: 3, since: NOW - 900, why: "全池单机显存不足 80G", nofit: true, done: false,
-    };
 
-    // 1. 管理员视角：完整水位条、机架卡与卡槽矩阵、until 空出时间、紧凑待放流与池外候选条，且无旧表格类名
+    // 1. 管理员视角：完整水位条、机架卡与卡槽矩阵、until 空出时间、共享队列统计与池外候选条，且无旧表格类名
     const A = accCtx(S, ADMIN_ME);
     const hAdmin = page(A, "#/pool");
     clean(hAdmin, "#437 管理员算力池页");
@@ -917,9 +909,8 @@ module.exports = function register(ctx) {
     clean(hAdmin550, "#550 管理员携带 proj_meta 算力池页");
     has(hAdmin550, "DJT · 秘密视觉", "#550 管理员算力池页应直接显示他人项目的所属人与中文标题");
     has(tips(hAdmin550), "secret_job_1", "#550 管理员算力池页悬停应显示他人真实任务名");
-    has(hAdmin, 'class="pqlist"', "待放清单应渲染为紧凑队列流 .pqlist");
-    has(hAdmin, 'class="badge b-bad">放不下</span>', "nofit 待放项应标红胶囊");
-    has(tips(hAdmin), "/data/me/proj-a/pq2/jobs/big.txt", "待放队列短名悬停应显示完整路径");
+    ok(!hAdmin.includes("pqlist") && !hAdmin.includes("待放"), "#671 PR4a：池页不再有待放清单流");
+    has(hAdmin, "共享清单 1 条；认领中 srv-a 2 行；积压 3 行", "池卡写共享队列统计");
     has(hAdmin, 'class="card pool-cand"', "管理员应看到池外候选资源轻量条");
     has(hAdmin, "srv-free-cand", "池外候选条应列出未入池常驻主机");
 
@@ -1191,7 +1182,6 @@ module.exports = function register(ctx) {
     SU.colors = {"proj-a": "#7F77DD"};
     SU.hosts[0].status.waiting = SU.hosts[0].status.waiting.filter(w => w.project === "proj-a");
     if (SU.sched?.projects) SU.sched.projects = SU.sched.projects.filter(p => p.id === "proj-a");
-    if (SU.pool?.lists) SU.pool.lists = Object.fromEntries(Object.entries(SU.pool.lists).filter(([, v]) => v.project === "proj-a"));
     delete SU.pool.pools[0].members;
     const U = accCtx(SU, {...OWNER_ME, admin: false, own: ["proj-a"], pools: ["pool"], pool_member: true});
     const hUser = page(U, "#/pool");
@@ -1281,7 +1271,6 @@ module.exports = function register(ctx) {
     SU.projects = SU.projects.filter(p => p.id === "proj-a");
     SU.colors = {"proj-a": "#7F77DD"};
     if (SU.sched?.projects) SU.sched.projects = SU.sched.projects.filter(p => p.id === "proj-a");
-    if (SU.pool?.lists) SU.pool.lists = Object.fromEntries(Object.entries(SU.pool.lists).filter(([, v]) => v.project === "proj-a"));
     delete SU.pool.pools[0].members;
     const hUser = page(accCtx(SU, {...OWNER_ME, admin: false, own: ["proj-a"], pools: ["pool"], pool_member: true}), "#/pool");
     clean(hUser, "#662 普通成员算力池内存水位");
@@ -1424,7 +1413,7 @@ module.exports = function register(ctx) {
   ta("overview", "#455 算力池多用户调度权重可视化 GUI（抽屉实时调权、池卡片只读/管理份额条与调度卡加权）", async () => {
     const OPTS = {
       pools: [{id: "shared", host_id: "pool", label: "共有算力池", hosts: ["srv-a"], members: ["amy", "bob"],
-               member_weights: {amy: 2}, exclusive: false, worker_home: "/root/data1/labmon", pending: 0, placed: 1}],
+               member_weights: {amy: 2}, exclusive: false, worker_home: "/root/data1/labmon", lists: 1}],
       hosts: [
         {id: "srv-a", label: "srv-a（A6000）", worker_home: "/root/data1/labmon", gpus: 4, returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "shared", pool_label: "共有算力池"},
         {id: "srv-c", label: "srv-c（A6000）", worker_home: "/root/data1/labmon", gpus: 4, returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null},
@@ -1451,15 +1440,13 @@ module.exports = function register(ctx) {
     ok(wbarM && !wbarM[0].includes("<span>"),
        "成员调度份额分段条内不应再强塞 <span> 截断文字");
     has(admPool, 'data-drw="#/pool/edit/shared">调权重</button>');
-    // #581 池卡上的调度方式：开了共享队列的写认领中几行、积压几行；还没切过去的写原因（pool.mode_text 同一说法）
+    // #581、#671 池卡上的共享队列：认领中几行、借来的卡、积压几行；还没迁成共享的整条清单写条数与原因（pool.queue_text 同一说法）
     const SM = accCtx(J("overview_shared.json"), ADMIN_ME);
     const smPool = page(SM, "#/pool"); clean(smPool, "#581 共享队列池卡");
-    has(smPool, ">共享队列</span>"); has(smPool, "共享队列（池内各台逐行认领）；认领中 srv-a 2 行；借来的卡 1 台认领 1 行；积压 3 行");
-    const SWM = accCtx({...OV, pool: {...OV.pool, pools: OV.pool.pools.map(p => ({...p, shared: true,
-      mode: {want: "shared", now: "whole", why: "还不能切到共享队列：srv-a 的 worker 还没升级", lists: 0}}))}}, ADMIN_ME);
-    const swPool = page(SWM, "#/pool"); clean(swPool, "#581 待切共享池卡");
-    has(swPool, ">待切共享</span>"); has(swPool, "整条调度，正切到共享队列；还不能切到共享队列：srv-a 的 worker 还没升级");
-    ok(!admPool.includes("调度方式") && !admPool.includes("共享队列（"), "整条调度的池卡不多写一行");
+    has(smPool, "共享清单 1 条；认领中 srv-a 2 行；借来的卡 1 台认领 1 行；积压 3 行；还有 1 条整条清单没迁成共享（这次先不搬：有在跑行的主机还不能按共享规矩收尾");
+    has(smPool, "另有 1 条整条清单待迁", "KPI 写还有几条待迁");
+    has(page(SM, "#/"), "1 条待迁</span>", "总览池表的共享清单列带待迁徽标");
+    ok(!admPool.includes("待迁") && !admPool.includes("调度方式"), "迁完的池卡不写待迁，也没有调度方式");
 
     // 2. 本池普通成员（OVUP）算力池页：只读可见本池权重分布条与「你」标示，绝无编辑/调权重按钮，仍无他人项目泄露
     const UM = accCtx(OVUP, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});
@@ -1467,7 +1454,7 @@ module.exports = function register(ctx) {
     clean(uPool, "#455 普通池成员算力池页");
     has(uPool, "成员调度份额"); has(uPool, "OWNER"); has(uPool, "×2"); has(uPool, ">你</span>");
     ok(!uPool.includes("调权重") && !uPool.includes('data-drw="#/pool/edit/'), "普通池成员不应出现编辑或调权重按钮");
-    ok(!uPool.includes("beta_secret_job") && !uPool.includes("jobs/pb.txt"), "普通池成员仍不得看到他人待放任务");
+    ok(!uPool.includes("amy、bob"), "普通池成员仍不得看到成员名单");
 
     // 3. 管理员打开编辑抽屉：多用户调度权重可视化区完整交互（快捷档、步进、滑块、点击直输、管理员纳入、恢复均分与保存载荷）
     page(A, "#/pool/edit/shared");

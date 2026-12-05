@@ -195,8 +195,7 @@ class DepsMixin:
                 if k not in where or age < where[k][1]:                 # 几处都有的取本机的、再取状态最新的
                     where[k] = (host, age, ln.get("held"))
         idx.update((k, "pending") for k in where)
-        want = ({(p, x) for ln in self.todo for ds in ln["deps"].values() for p, x in ds} | {k[:2] for r in reqs for k in dep_keys(r)}
-                | {k[:2] for r in self.pool_heads for x in [r] + [dict(h, project=r["project"]) for _, h in r.get("win") or ()] for k in dep_keys(x)})
+        want = {(p, x) for ln in self.todo for ds in ln["deps"].values() for p, x in ds} | {k[:2] for r in reqs for k in dep_keys(r)}
         # 重启后恢复休眠态的队列尚未缓存 sleep_marks：当有同项目的依赖查询时按需懒读一次该休眠队列的状态目录，
         # 无论 usage.jsonl 是否已有旧记录（如历史失败后手工 .done 或反之），都以本机标记为准并与非休眠队列同口径覆盖 idx（#164）
         want_p = {p for p, _ in want}
@@ -219,40 +218,6 @@ class DepsMixin:
                                 idx[mk] = self.marks[mk] if self.marks[mk] != "?" else hist_idx.get(mk, "failed")
         self.dep_idx, self.dead, self.dep_where, self.dep_lanes = idx, {k for k, v in idx.items() if v == "failed"}, where, lanes
         self.dep_miss = {k: t for k, t in self.dep_miss.items() if k in want and k not in idx}
-
-    def pool_view(self, now):
-        """共有型算力池里待放的各清单还要跑的（#25、#212）：{"<pool_host_id>|目录|清单": {pool, pool_id, head 队首（并行清单取窗口里第一行依赖满足的，#147）,
-        n 还要跑几行, dep 队首的依赖没满足时 [状态, 原因]（dep_block）, dep_end 预计依赖满足时刻（可省）, held 清单暂停,
-        elsewhere 交给池之前在别的主机放行、还没收尾的那一格 [主机, 任务]（不算在 head、n 里，#80）}}；
-        池里登记着的每条都列（#86）：都跑完了的 head 为 null、n 为 0；这台读不到清单文件的另带 err（一句原因，head 为 null）。
-        池目录没有 worker：同一 worker_home 下各台的 worker 都按自己的 dep_state 算一份写进状态的 pool_heads，看板（pool._heads）逐条取最新的那份
-        （读得到的优先）：哪一份里都没有的是还没有 worker 读到，不当成跑完了；有行要跑、依赖满足、没暂停、没有 elsewhere 的才落机。"""
-        ends = getattr(self, "ends", None)
-        if not isinstance(ends, dict):
-            ends = self.dep_base_ends()
-
-        def head(r):                              # 并行清单（#147）取窗口里第一行依赖满足的；都没满足报第一行的
-            blk, b_req = None, None
-            for n, h in r.get("win") or [(r["name"], r)]:
-                req = dict(r, name=n, deps=h.get("deps"), deps_any=h.get("deps_any"))
-                b = self.dep_block(req, now)
-                if not b:
-                    return n, None, None
-                if blk is None:
-                    blk, b_req = b, req
-            de = dep_end(dep_keys(b_req), now, ends, self.dead) if blk and blk[0] == "wait" and b_req else None
-            return r["name"], list(blk), (round(de) if de and de > 0 else None)
-        out = {}
-        for r in self.pool_heads:
-            phid = r.get("pool_host") or _P.POOL
-            pid = r.get("pool_id") or _P.POOL
-            n, dep, de = head(r) if r["name"] else (None, None, None)
-            out["%s|%s|%s" % (phid, os.path.normpath(r["root"]), r["queue"])] = dict(
-                {"pool": phid, "pool_id": pid, "head": n, "n": r["n"], "held": r["held"], "elsewhere": r["elsewhere"], "dep": dep},
-                **({"dep_end": de} if de is not None else {}),
-                **({"err": r["err"]} if r.get("err") else {}),
-                **({"sleeping": True} if r.get("sleeping") else {}))
-        return out
 
     def dep_base_ends(self):
         """依赖推演的基础预计结束表 {(项目, 任务): 时刻}（forecast 与 fit_deps 共用）：已跑完的（dep_state 认的）为 0；
@@ -333,9 +298,7 @@ class DepsMixin:
         """还会跑、眼下却不会动的被等任务的说明（等待原因里写）：所在清单暂停、drain，或在 worker 不在的主机上；照常在排的为 None。"""
         host, age, held = self.dep_where.get(k, (None, 0, None))
         why = [{"paused": "所在清单暂停中", "pause": "所在项目暂停中", "drain": "所在主机 drain 中"}.get(held, held)] if held else []
-        if host == _C.POOL:
-            why.append("在算力池里等着放到某台")
-        elif host is not None and age > _C.STATUS_STALE_S:
+        if host is not None and age > _C.STATUS_STALE_S:
             why.append("在 %s 上，那台 worker 已 %d 分钟没更新" % (host, age / 60))
         return "%s %s" % (dep_names([k + (False,)], project), "，".join(why)) if why else None
 
@@ -366,9 +329,9 @@ class DepsMixin:
 
     def dep_waiters(self, sim=False):
         """谁写了 after= / afterany= 等着谁：{(项目, 任务): {等它的 (项目, 任务)}}，取本机与别的主机还会跑的（todo、peer_todo：peer_st 的，
-        另有 worker 不在、已归还的与池里待放的：接收方空着时跳过说不出何时放行的清单，那边的行可能正等着这里的候选，#62）。
+        另有 worker 不在、已归还的：接收方空着时跳过说不出何时放行的清单，那边的行可能正等着这里的候选，#62）。
         有人等着的行不挪、不分到新车道：挪走后等它的何时开始会变（offers 的 cant_move、fit --list 共用，#144）。
-        sim（offers 用）：本机清单里等同一个项目的任务的行不算（暂停的、算力池放的清单除外）：try_move 把它们连同挪来的行一起重推，
+        sim（offers 用）：本机清单里等同一个项目的任务的行不算（暂停的、迁移窗口里池整条放过来的清单除外）：try_move 把它们连同挪来的行一起重推，
         它们何时跑完进 own，看板按整批比（#167：本机的汇总行 after= 等别处的训练行时，那几行照样能挪过来）。"""
         out = {}
         for ln in self.todo + [x[3] for x in self.peer_todo]:

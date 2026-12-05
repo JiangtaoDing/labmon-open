@@ -1250,7 +1250,10 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
+# 可删（#671 PR4a，2026-12-31 后可删）：shared 是池只用共享队列以前的整条/共享开关，已不起作用；这一版照旧认得、不报“不认识”，
+# 页面保存这个池时去掉这一行（save_pool）。到期后从 POOL_KEYS 删掉，还写着的按“不认识”报错。
 POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "shared")
+POOL_AGENT_WHY = "出站 Agent 主机不在共享盘上逐行认领，不能入池（按独立主机使用）"   # 池只用共享队列（#671 PR4a）：config.pools 报错与池编辑页候选主机共用
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove"})
 _UNSET = object()
 
@@ -1276,7 +1279,7 @@ def _last_pool_end(lines: list[str]) -> int:
 
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
-              exclusive: bool = True, user_root_prefix=_UNSET, member_weights=_UNSET, shared=_UNSET,
+              exclusive: bool = True, user_root_prefix=_UNSET, member_weights=_UNSET,
               create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
     """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330/#455，唯一落盘入口）：
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
@@ -1309,8 +1312,6 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
             raise ConfigError(f"池成员账号不存在：{'、'.join(missing)}（请先在「组内服务器 → 人员」开通账号）")
     if not isinstance(exclusive, bool):
         raise ConfigError("提交模式 exclusive 要是布尔值")
-    if shared is not _UNSET and not isinstance(shared, bool):
-        raise ConfigError("共享队列 shared 要是布尔值")
     norm_urp = _UNSET
     if user_root_prefix is not _UNSET:
         if user_root_prefix is None:
@@ -1359,8 +1360,7 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         kv["user_root_prefix"] = norm_urp
     if norm_mw is not _UNSET:
         kv["member_weights"] = norm_mw
-    if shared is not _UNSET:                     # 共享队列（#581）：关着时不写这一行（缺省 false）
-        kv["shared"] = True if shared else None
+    kv["shared"] = None                          # 可删（#671 PR4a，同 POOL_KEYS 的 shared）：已不起作用的旧开关，保存时去掉这一行
     if create:
         if any(re.match(r"\s*%s\s*=" % re.escape(pid), l) for s, end, _ in _blocks(lines, "[pools]") for l in lines[s + 1:end]):
             raise ConfigError(f"{p} 里 [pools] 已含 {pid} 内联定义，请先清理或改写成 [pools.{pid}] 段")
@@ -1390,11 +1390,9 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         if old_pool and old_pool["worker_home"].rstrip("/") != saved["worker_home"].rstrip("/"):
             from .pool import pool_activity
             act = pool_activity(pid, snap=snap, pool_map=old_pm)
-            if act["pending"] or act["placed"]:
-                bits = [x for x in (f"{act['pending']} 条待放清单" if act["pending"] else "",
-                                    f"{act['placed']} 条已落机清单" if act["placed"] else "") if x]
+            if act["lists"]:
                 raise ConfigError(
-                    f"算力池 {pid} 仍有 {' 和 '.join(bits)}，不能切换到另一共享域"
+                    f"算力池 {pid} 仍有 {act['lists']} 条没跑完的清单，不能切换到另一共享域"
                     f"（{old_pool['worker_home']} → {saved['worker_home']}）；请先等清单跑完或撤回后再切换"
                 )
     if not create and new_text == old_text:
@@ -1405,18 +1403,17 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     mem_txt = "全部用户" if norm_members == ["*"] else ("、".join(norm_members) if norm_members else "仅管理员")
     mw_saved = saved.get("member_weights") or {}
     mw_txt = f"，权重：{'、'.join(f'{k}×{v:g}' for k, v in sorted(mw_saved.items()))}" if mw_saved else ""
-    sh_txt = "，共享队列" if saved.get("shared") else ""
-    why = f"{by} {action}了共有算力池「{saved['label']}」（{saved['host_id']}，{mode_txt}{sh_txt}，主机：{'、'.join(norm_hosts)}，成员：{mem_txt}{mw_txt}）"
+    why = f"{by} {action}了共有算力池「{saved['label']}」（{saved['host_id']}，{mode_txt}，主机：{'、'.join(norm_hosts)}，成员：{mem_txt}{mw_txt}）"
     _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
     removed_hosts = [h for h in (existing.get(pid) or {}).get("hosts", []) if h not in norm_hosts] if not create else []
-    extra = f"；移出主机 {'、'.join(removed_hosts)} 上待跑的本池清单将在下一轮自动撤离（不中断在跑任务）" if removed_hosts else ""
+    extra = f"；移出的主机 {'、'.join(removed_hosts)} 不再认领本池的行（在跑的照常跑完）" if removed_hosts else ""
     return {"pool": saved, "changed": True, "msg": f"已{action}算力池「{saved['label']}」（{saved['host_id']}）{extra}"}
 
 
 @_hosts_edit
 def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict | None = None) -> str:
     """管理员删除共有型算力池 [pools.<id>]（#240，唯一落盘入口）：
-    默认拦截仍有待放或已落机池清单的算力池；force=True 时移除段落（不中断已在主机上运行的任务）。"""
+    默认拦截共享队列里还有清单（含还没迁的整条清单）的算力池；force=True 时移除段落（不中断已在主机上运行的任务）。"""
     from .pool import pool_activity
     pid = str(pid or "").strip()
     if not pid:
@@ -1434,10 +1431,8 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
     except ConfigError:
         pm, pcfg = {}, None
     act = pool_activity(pid, snap=snap, pool_map=pm)
-    if (act["pending"] or act["placed"]) and not force:
-        bits = [x for x in (f"{act['pending']} 条待放清单" if act["pending"] else "",
-                            f"{act['placed']} 条已落机清单" if act["placed"] else "") if x]
-        raise ConfigError(f"算力池 {pid} 仍有 {' 和 '.join(bits)}：请先撤回或等待跑完后再删除，或勾选强制删除")
+    if act["lists"] and not force:
+        raise ConfigError(f"算力池 {pid} 仍有 {act['lists']} 条没跑完的清单：请先撤回或等待跑完后再删除，或勾选强制删除")
     lines = p.read_text().splitlines(keepends=True)
     bl = _find_pool_block(lines, pid)
     if not bl:
@@ -1449,25 +1444,18 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
     new_text = "".join(lines[:s] + sep + lines[end:])
     label = (pcfg or {}).get("label") or pid
     phid = (pcfg or {}).get("host_id") or (POOL if pid == POOL else f"{POOL_PREFIX}{pid}")
-    why = f"{by} 删除了共有算力池「{label}」（{phid}）" + ("（强制）" if force and (act["pending"] or act["placed"]) else "")
+    why = f"{by} 删除了共有算力池「{label}」（{phid}）" + ("（强制）" if force and act["lists"] else "")
     _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
-    if act["pending"] and act["placed"]:
-        tail = f"（在跑任务不受中断，已落机清单留在原主机继续跑完；待放目录残留清单可用 labmon worker rm {phid} ROOT JOBS 清理）"
-    elif act["pending"]:
-        tail = f"（待放目录残留清单可用 labmon worker rm {phid} ROOT JOBS 清理）"
-    elif act["placed"]:
-        tail = "（在跑任务不受中断，已落机清单留在原主机继续跑完）"
-    else:
-        tail = ""
+    tail = (f"（在跑的任务不受中断、照常跑完；池里残留的清单可用 labmon worker rm {phid} ROOT JOBS 清理）" if act["lists"] else "")
     return f"已删除算力池「{label}」（{phid}）{tail}"
 
 
 def pools(data: dict | None = None) -> dict[str, dict]:
     """共有型算力池配置解析与强校验唯一实现（hosts.toml 的 [pools.<id>]，#212，热读取免重启）。
-    返回 {pid: {id, host_id, label, hosts, active_hosts, members, exclusive, shared, worker_home}}（保序）；shared 是共享队列模式（#581，生产入口未开放前只认 false）。
+    返回 {pid: {id, host_id, label, hosts, active_hosts, members, exclusive, worker_home}}（保序）；池里的清单只走共享队列（#581、#671）。
     强校验：
     - 池 id 匹配 POOL_ID_RE，且不得与任何 [[hosts]] 或 [[fleet.servers]] 的 id 重名；
-    - hosts 必选非空，每台须在 [[hosts]] 声明、满足 share_host（非看板本机与回环 SSH）、非独立主机、非借用主机；
+    - hosts 必选非空，每台须在 [[hosts]] 声明、满足 share_host（非看板本机与回环 SSH）、非独立主机、非借用主机、非出站 Agent 主机（POOL_AGENT_WHY）；
     - 同池所有主机必须共用同一个 worker_home（同一共享盘域）；
     - 一台主机至多属于一个共有池（互斥）。"""
     hf = hosts_file()
@@ -1537,6 +1525,8 @@ def pools(data: dict | None = None) -> dict[str, dict]:
                 raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid} 是借用主机，不能配入共有池")
             if not share_host(h):
                 raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid} 是看板本机或回环 SSH，不能配入共有池")
+            if is_agent(h):
+                raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid}：{POOL_AGENT_WHY}")
             if is_standalone(h):
                 raise ConfigError(f"{hf} 的 [pools.{pid}] 主机 {hid} 是独立主机，不共享 worker_home，不能配入共有池")
             if hid in seen_host:
@@ -1561,12 +1551,6 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         excl = sec.get("exclusive", True)
         if not isinstance(excl, bool):
             raise ConfigError(f"{hf} 的 [pools.{pid}] exclusive 要写 true 或 false")
-        shared = sec.get("shared", False)
-        if not isinstance(shared, bool):
-            raise ConfigError(f"{hf} 的 [pools.{pid}] shared 要写 true 或 false")
-        agents = [hid for hid in hids if is_agent(host_by[hid])]
-        if shared and agents:                    # 出站 Agent 主机的 worker 不在共享盘上逐行认领（Agent 侧 queue retry 不认 .verify），共享队列只给共享 worker_home 的常驻主机（#581）
-            raise ConfigError(f"{hf} 的 [pools.{pid}] shared：池里有出站 Agent 主机（{'、'.join(agents)}），这种池暂不支持共享队列")
         lbl = sec.get("label")
         if lbl is not None and (not isinstance(lbl, str) or not lbl.strip()):
             raise ConfigError(f"{hf} 的 [pools.{pid}] label 要写非空字符串")
@@ -1582,7 +1566,6 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             "members": members,
             "member_weights": mw,
             "exclusive": excl,
-            "shared": shared,
             "worker_home": wh,
             "user_root_prefix": urp,
         }
@@ -1665,7 +1648,7 @@ def host_pool(hid: str, pool_map: dict[str, dict] | None = None) -> dict | None:
 
 def pool_home(pid_or_hid: str | None = None, hosts: list[dict] | None = None) -> str | None:
     """算力池登记所在的 worker_home（#24、#212）：优先取 [pools.<id>] 对应池的 worker_home；
-    尚未配置 [pools.*] 或清理已删池的历史待放目录时，回退到自用模板主机的 worker_home。"""
+    尚未配置 [pools.*] 或清理已删池的历史登记时，回退到自用模板主机的 worker_home。"""
     try:
         pm = pools()
     except ConfigError:
@@ -1772,7 +1755,7 @@ def _resolve_hosts(cfg: dict, owner=_UNSET) -> None:
 
 def _reader(q: dict, hosts: list[dict]) -> str | None:
     """队列所在主机已归还时，找一台在用的、与它共用队列目录的主机代读队列状态（只读文件，不看进程）。
-    算力池（h 的 pool，#24）：池里待放的清单由与池同一个 worker_home 的在用主机代读（home_host）。"""
+    算力池（h 的 pool，#24）：池共享队列里的清单由与池同一个 worker_home 的在用主机代读（home_host）。"""
     h = next(x for x in hosts if x["id"] == q["host"])
     if h.get("pool"):
         o = home_host(h["worker_home"], [x for x in hosts if not x["returned"] and not x.get("pool")])

@@ -258,7 +258,7 @@ class JobWatchTest(_Base):
         self.assertEqual(w.void_keys, {new[0]["key"]})
 
     def test_cycle_wake_cross_lane_and_dedup(self):
-        # #334：上游车道（含 par=3 窗口死锁与算力池待放清单）出现 cycle 时，经 overview._cycle_wakes 与 waits.wait_check
+        # #334：上游车道（含 par=3 窗口死锁）出现 cycle 时，经 overview._cycle_wakes 与 waits.wait_check
         # 主动唤醒 labmon wait（即使只盯住下游车道末尾任务），且 overview.wake 与项目快照 dep:...:cycle 严格去重只唤醒一次
         hosts = [{
             "id": "29", "label": "29（A6000）", "worker_up": True,
@@ -268,12 +268,8 @@ class JobWatchTest(_Base):
                 {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J3", "dep": "cycle", "why": "窗口内任务均在等窗口外靠后的任务"},
             ]},
         }]
-        pool_data = {"lists": {
-            "pool|/r/p1|pq.txt": {"pool_host": "pool", "project": "p1", "root": "/r/p1", "jobs": "pq.txt",
-                                  "head": "P1", "dep": ["cycle", "依赖成环：P1 等 P2"]},
-        }}
-        wakes = O._cycle_wakes(hosts, pool_data)
-        self.assertEqual(len(wakes), 2)
+        wakes = O._cycle_wakes(hosts)
+        self.assertEqual(len(wakes), 1)
         up_wake = next(w for w in wakes if "up.txt" in w["msg"])
         self.assertEqual(up_wake["projects"], ["p1"])
         self.assertNotIn("host", up_wake)

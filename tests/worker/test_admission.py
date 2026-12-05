@@ -1,8 +1,6 @@
 """Worker 准入控制（3b 记账放行、历史估计、tag 限额、内存闸门与防饿死）测试。"""
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import os
 import subprocess
@@ -880,62 +878,9 @@ class AdmissionUnitTest(UnitBase):
         self.assertIn("  t3 ← 卡 1", out)
         self.assertIn("不再开：t5：", out)                 # 参与分了，只是两张卡都分出去了（只有提示值的行只放空卡）
 
-    def test_fit_list_json_head(self):
-        # #25：算力池往哪台放（pool.fit_head）问 fit --list --json：只看队首（跑完的、在跑的跳过），打一行 JSON：要多少（没有能算的主机也给）、
-        # 各台放不放得下与原因（同 FitHost.open）、状态过期的写原因；池目录（--host pool）没有 worker，不看它自己（旧代码不认 --json）
-        now = self.hosts.now()
-        self.hosts.usage("t", [usage_row("j_s0", "bp", now - 3600, now - 1800, ram_peak=2.0, vram_peak=20000.0, cores_peak=1.0)])
-        q, = self.hosts.queues({"L": ["j_s1|true", "j_s2|true", "j_s3|true   # gpus=3"]}, project="bp")
-        os.makedirs(q["state"])
-        Path(q["state"], "j_s1.done").write_text("")
-        self.hosts.register(self.m.POOL, "L", "bp")
-        self.fit_two_cards(running=[])
-        self.hosts.status("old", age=900, info={"gpus": []})
-        import contextlib
-        import io
-
-        def ask(hosts):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                rc = self.m.fit_list(self.m.Paths(self.m.POOL), str(self.d / "L"), "jobs/q.txt", "bp", list(hosts), True)
-            self.assertEqual(rc, 0, out.getvalue())
-            return json.loads(out.getvalue().strip().splitlines()[-1])
-        r = ask(("t", "old"))
-        self.assertEqual(r["head"], "j_s2")
-        self.assertEqual((r["need"]["ngpu"], round(r["need"]["vram"]), r["need"]["cpus"], r["need"]["src"]), (1, 21, 1, "同名 近 1 次峰值 ×1.1"))
-        self.assertTrue(r["hosts"]["t"]["ok"], r)
-        self.assertIn("可用", r["hosts"]["t"]["why"])
-        self.assertEqual(r["hosts"]["old"], {"ok": False, "why": "old 的 worker 没在跑（状态 15 分钟没更新）", "nofit": False, "skip": True})
-        self.assertNotIn(self.m.POOL, r["hosts"])
-        self.assertEqual(ask(())["need"]["ngpu"], 1)                           # 没有候选主机也给 need（池据此挑服务器来借）
-        Path(q["state"], "j_s2.done").write_text("")
-        r = ask(("t",))
-        self.assertEqual((r["head"], r["need"]["ngpu"]), ("j_s3", 3))       # 要 3 张卡，t 只有 2 张
-        self.assertFalse(r["hosts"]["t"]["ok"])
-        Path(q["state"], "j_s3.done").write_text("")
-        self.assertIsNone(ask(("t",))["head"])
-        # 池借的主机 gone 换了容器、清单回池里：current 里还记着它放的 j_s3（容器没了，任务也没了）。看板说 gone 已归还（returned.json）时
-        # 不算在跑，j_s3 重新当队首；没说的照旧当在跑、不再分（Codex 审查 #75）
-        os.remove(Path(q["state"], "j_s3.done"))
-        Path(q["state"], "current").write_text("j_s3 4242 %s gone\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
-        self.assertIsNone(ask(("t",))["head"])
-        Path(self.m.Paths("t").returned).write_text(json.dumps({"hosts": ["gone"]}))
-        self.assertEqual(ask(("t",))["head"], "j_s3")
-
-    def test_fit_list_json_head_par(self):
-        # 并行清单（#147）：池问 fit --list --json 时队首同 pool_view，取窗口里第一行依赖满足的（A after=B 在前、B 独立：问的是 B）
-        q, = self.hosts.queues({"L": ["# labmon: par=2", "A|true   # after=B", "B|true"]}, project="bp")
-        os.makedirs(q["state"])
-        self.hosts.register(self.m.POOL, "L", "bp")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = self.m.fit_list(self.m.Paths(self.m.POOL), str(self.d / "L"), "jobs/q.txt", "bp", [], True)
-        self.assertEqual(rc, 0, out.getvalue())
-        self.assertEqual(json.loads(out.getvalue().strip().splitlines()[-1])["head"], "B")
-
     def barrier_on_t(self, wait_min, a_use=0.0):
         """真 worker t 上做出一个屏障（#592）：两张 40 GB 卡，bp 的 r1 占着一张跑（预计 30 分钟），a 的 big1 要两张卡、放不下、已等 wait_min 分钟；
-        a_use 是 a 之前在别的主机上用过的卡·时（usage.jsonl）。另建池里的清单 L（bp 的 s1，只有提示值、预计 120 分钟，空着的卡 1 放得下）。
+        a_use 是 a 之前在别的主机上用过的卡·时（usage.jsonl）。另建清单 L（bp 的 s1，只有提示值、预计 120 分钟，空着的卡 1 放得下）。
         返回 (t 的几条清单, L)。调用方负责清掉 LABMON_GPUS。"""
         now = self.hosts.now()
         if a_use:
@@ -944,7 +889,7 @@ class AdmissionUnitTest(UnitBase):
         qr, qbig, ql = self.hosts.queues({"r": ["r1|sleep 30   # vram=30 est_min=30"], "big": ["big1|true   # gpus=2 vram=30 est_min=60"],
                                           "L": ["s1|true   # vram=10 est_min=120"]})
         qr["project"], qbig["project"], ql["project"] = "bp", "a", "bp"
-        self.hosts.register(self.m.POOL, "L", "bp")
+        self.hosts.register("t", "L", "bp")
         os.environ["LABMON_GPUS"] = "GPU-aaa:40000:40000,GPU-bbb:40000:40000"
         self.w.tick([qr], True)                                       # r1 先占上一张卡
         self.assertEqual([j["name"] for j in self.w.running.values()], ["r1"])
@@ -952,54 +897,46 @@ class AdmissionUnitTest(UnitBase):
         self.w.tick([qr, qbig], False)
         return [qr, qbig], ql
 
-    def ask_pool_fit(self, hosts=("t",)):
-        """算力池问 fit --list --json（pool.fit_head）：L 的队首在各台放不放得下。"""
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = self.m.fit_list(self.m.Paths(self.m.POOL), str(self.d / "L"), "jobs/q.txt", "bp", list(hosts), True)
-        self.assertEqual(rc, 0, out.getvalue())
-        return json.loads(out.getvalue().strip().splitlines()[-1])
+    def ask_fit(self):
+        """fit --list 问 L 在 t 上还能开几条车道（文字版）。"""
+        rc, out = self.fit_list_out(self.d / "L")
+        self.assertEqual(rc, 0, out)
+        return out
 
-    def test_pool_fit_respects_target_barrier(self):
-        # #592：目标机上 a 的 big1 等满 wait_cap（30 分钟）成了屏障，卡 1 空着是给它腾的。池以前只按资源判“立刻可放行”，把 L 搬过去，
-        # 那台 worker 让位，下一轮又被搬走。现在 fit 与真放行同一个 admit：s1 预计 120 分钟、屏障预计 30 分钟后放行，判让位；
-        # 真把 L 放到 t 上 tick 一轮，worker 同样让位
+    def test_fit_respects_target_barrier(self):
+        # #592：目标机上 a 的 big1 等满 wait_cap（30 分钟）成了屏障，卡 1 空着是给它腾的。fit 与真放行同一个 admit：
+        # s1 预计 120 分钟、屏障预计 30 分钟后放行，判让位；真把 L 放到 t 上 tick 一轮，worker 同样让位
         try:
             qs, ql = self.barrier_on_t(31)
             st = json.loads(Path(self.w.p.status).read_text())
             big = next(w for w in st["waiting"] if w["name"] == "big1")
             self.assertTrue(big["pos"]["barrier"])
             self.assertAlmostEqual(big["pos"]["until"], self.hosts.now() + 1800, delta=120)   # 后面没人也推一次 shadow，写进状态
-            h = self.ask_pool_fit()["hosts"]["t"]
-            self.assertFalse(h["ok"], h)
-            self.assertIn("这台他项任务已等 31 分钟（等了 30 分钟以上的不再被越过），它预计", h["why"])
-            self.assertIn("这一行预计 120 分钟、那之前跑不完 → 排在它后面，此刻不放", h["why"])
-            self.assertNotIn("big1", h["why"])                                                # 别的项目不写名字（#197）
-            self.assertFalse(h["nofit"])
+            out = self.ask_fit()
+            self.assertIn("一条也不再开：s1：这台他项任务已等 31 分钟（等了 30 分钟以上的不再被越过），它预计", out)
+            self.assertIn("这一行预计 120 分钟、那之前跑不完 → 排在它后面，此刻不放", out)
+            self.assertNotIn("big1", out)                                                     # 别的项目不写名字（#197）
             self.w.tick(qs + [ql], False)
             st = json.loads(Path(self.w.p.status).read_text())
             self.assertTrue(next(w for w in st["waiting"] if w["name"] == "s1")["why"].startswith("让位：a 的 big1 已等 31 分钟"))
         finally:
             os.environ.pop("LABMON_GPUS", None)
 
-    def test_pool_fit_ahead_of_barrier_by_fair_share(self):
+    def test_fit_ahead_of_barrier_by_fair_share(self):
         # 同一个屏障，但 a 之前用得多：s1 按公平份额排在屏障前面，真放行照放（屏障只拦排在它后面的），fit 也说放得下
         try:
             qs, ql = self.barrier_on_t(31, a_use=50.0)
-            h = self.ask_pool_fit()["hosts"]["t"]
-            self.assertTrue(h["ok"], h)
+            self.assertIn("s1 ← 卡", self.ask_fit())
             self.w.tick(qs + [ql], False)
             self.assertIn("s1", [j["name"] for j in self.w.running.values()])
         finally:
             os.environ.pop("LABMON_GPUS", None)
 
-    def test_pool_fit_respects_starving_barrier(self):
+    def test_fit_respects_starving_barrier(self):
         # 防饿死（#586）：a 用得多，但 big1 已等 5 小时，排到最前、谁都不再越过它：fit 判让位，真放行也让位
         try:
             qs, ql = self.barrier_on_t(300, a_use=50.0)
-            h = self.ask_pool_fit()["hosts"]["t"]
-            self.assertFalse(h["ok"], h)
-            self.assertIn("这台他项任务已等 300 分钟（等了 240 分钟以上的排到最前、谁都不再越过它）", h["why"])
+            self.assertIn("这台他项任务已等 300 分钟（等了 240 分钟以上的排到最前、谁都不再越过它）", self.ask_fit())
             self.w.tick(qs + [ql], False)
             st = json.loads(Path(self.w.p.status).read_text())
             self.assertIn("等了 240 分钟以上的排到最前", next(w for w in st["waiting"] if w["name"] == "s1")["why"])
@@ -1012,7 +949,7 @@ class AdmissionUnitTest(UnitBase):
         try:
             qs, ql = self.barrier_on_t(31)
             Path(ql["jobs_path"]).write_text("s1|true   # vram=10 est_min=10\n")
-            self.assertTrue(self.ask_pool_fit()["hosts"]["t"]["ok"])
+            self.assertIn("s1 ← 卡", self.ask_fit())
             Path(ql["jobs_path"]).write_text("s1|true   # vram=10 est_min=120\n")
             rc, out = self.fit_list_out(self.d / "L")
             self.assertIn("一条也不再开：s1：这台他项任务已等 31 分钟", out)

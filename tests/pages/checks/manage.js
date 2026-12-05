@@ -510,10 +510,11 @@ module.exports = function register(ctx) {
     const m = drw(E, "#/p/evil/manage"); clean(m, "evil 的归档节"); has(m, "因" + BADESC);
     page(E, "#/"); clean(el(E, "side").innerHTML, "侧栏"); ok(!raw(tips(el(E, "side").innerHTML)), "侧栏悬停没转义");
   });
-  t("reg", "交给算力池的清单（#24）：项目抽屉里一行「算力池 · 等着放到某台」、能撤回；接上卡不搬池里的；池成员能撤", () => {
+  t("reg", "交给算力池的清单（#24、#671）：项目抽屉里一行「算力池 · 共享队列」、能撤回；接上卡不搬池里的；池成员能撤", () => {
     const C = ovCtx(OV, RR);
-    const h = page(C, "#/p/proj-a/manage"); has(h, "算力池"); has(h, "等着放到某台"); has(h, "jobs/p.txt"); has(h, "从算力池撤回");
-    const i = h.indexOf("等着放到某台"); ok(i > 0 && i < h.indexOf("主机清单里没有"), "池里的该排在已不在用的前面");
+    const h = page(C, "#/p/proj-a/manage"); has(h, "算力池"); has(h, ">共享队列</span>"); has(h, "jobs/p.txt"); has(h, "从算力池撤回");
+    ok(!h.includes("等着放到某台"), "池里的清单不再写等着放到某台");
+    const i = h.indexOf(">共享队列</span>"); ok(i > 0 && i < h.indexOf("主机清单里没有"), "池里的该排在已不在用的前面");
     run(C, "D.regs[0].queues = []; D.hosts[0].status.queues = []; ADOPT = null");
     ok(!run(C, 'hostPage("srv-a")').includes("jobs/p.txt"), "接上卡不该列池里的清单");
     const U = accCtx(OVU, {...OWNER_ME, pool_member: true}); ok(run(U, 'canUseHost("pool")'), "池成员该能用 pool");

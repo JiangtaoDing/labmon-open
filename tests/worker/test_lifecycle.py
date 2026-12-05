@@ -498,7 +498,7 @@ class SinceRestartTest(UnitBase):
 class IdleSleepTest(UnitBase):
     """#164：跑空登记满 IDLE_REG_S（2 天）自动休眠：不摘登记、每轮只 stat 清单文件（不读 .env、状态目录、清单正文）；
     清单文件变动或重新 worker add 自动醒来；worker 重启从 status.json 恢复休眠态；
-    多主机（fixtures.Hosts）下休眠清单作为 after= 被等方仍能正常认出；池待放清单同样休眠与唤醒。"""
+    多主机（fixtures.Hosts）下休眠清单作为 after= 被等方仍能正常认出。"""
 
     def add(self, q, host="t", *extra):
         out = io.StringIO()
@@ -682,22 +682,6 @@ class IdleSleepTest(UnitBase):
         qs = self.w.registry()
         self.assertEqual(len(qs), 1)
         self.assertEqual(qs[0]["jobs"], q["jobs"])
-        # 池目录同理：临时 OSError 后下一轮恢复
-        self.assertEqual(self.add(q, host="pool")[0], 0)
-        pf = next((self.hosts.home / "hosts" / "pool" / "queues").glob("*.json"))
-        boom[0] = True
-
-        def flaky_pool_open(path, *a, **k):
-            if boom[0] and str(path) == str(pf):
-                boom[0] = False
-                raise OSError("transient NFS read error")
-            return real_open(path, *a, **k)
-
-        with mock.patch("builtins.open", side_effect=flaky_pool_open):
-            self.w.pool_todo(self.hosts.now())
-            self.assertEqual(self.w.pool_heads, [])
-        self.w.pool_todo(self.hosts.now())
-        self.assertEqual(len(self.w.pool_heads), 1)
 
     def test_restart_restores_sleep_marks_over_hist(self):
         # 主审意见 #2：休眠清单的 A 在 usage.jsonl 有历史失败记录，但状态目录里手工放了 A.done；
@@ -733,7 +717,7 @@ class IdleSleepTest(UnitBase):
 
     def test_sleep_race_append_after_read_not_missed(self):
         # 主审意见 #5：worker 读完清单判定无待办后、存休眠签名之前，实验会话恰好追加新行 j2；
-        # 必须对比读前读后签名，内容已变则本轮不转休眠，下一轮立即读到并放行 j2（pool_todo 同理）。
+        # 必须对比读前读后签名，内容已变则本轮不转休眠，下一轮立即读到并放行 j2。
         q, = self.hosts.queues({"s": ["j1|true   # gpus=0"]}, "pa")
         os.makedirs(q["state"], exist_ok=True)
         Path(q["state"], "j1.done").write_text("")
@@ -766,36 +750,6 @@ class IdleSleepTest(UnitBase):
                     os.killpg(j["pid"], 9)
                 except OSError:
                     pass
-
-    def test_pool_sleep_race_append_after_read_not_missed(self):
-        # 主审意见 #5（算力池 pool_todo 路径）：读完 rows 后、进入休眠前追加新行 p2，不能带着新签名进入休眠
-        qp, = self.hosts.queues({"p": ["p1|true   # gpus=0"]}, "pa")
-        os.makedirs(qp["state"], exist_ok=True)
-        Path(qp["state"], "p1.done").write_text("")
-        self.assertEqual(self.add(qp, host="pool")[0], 0)
-        self.w.pool_todo(self.hosts.now())
-        h0 = next(x for x in self.w.pool_heads if x["root"] == qp["root"])
-        self.assertFalse(h0.get("sleeping"))
-        self.hosts.advance(self.m.IDLE_REG_S + 10)
-        real_left = self.m.queue.rows_left
-        pinj = [False]
-
-        def hook_left(*a, **k):
-            res = real_left(*a, **k)
-            if not pinj[0]:
-                pinj[0] = True
-                with Path(qp["jobs_path"]).open("a") as f:
-                    f.write("p2|true   # gpus=0\n")
-            return res
-
-        with mock.patch.object(self.m.queue, "rows_left", side_effect=hook_left):
-            self.w.pool_todo(self.hosts.now())
-        self.assertTrue(pinj[0])
-        h1 = next(x for x in self.w.pool_heads if x["root"] == qp["root"])
-        self.assertFalse(h1.get("sleeping"))
-        self.w.pool_todo(self.hosts.now())
-        h2 = next(x for x in self.w.pool_heads if x["root"] == qp["root"])
-        self.assertEqual((h2["name"], h2["n"]), ("p2", 1))
 
     def test_transient_jobs_read_error_does_not_sleep(self):
         # 第二轮主审意见 #1：清单满 2 天且已追加待办，但本轮读清单正文遇到临时 OSError（返回 None）：
@@ -871,27 +825,6 @@ class IdleSleepTest(UnitBase):
                     os.killpg(j["pid"], 9)
                 except OSError:
                     pass
-
-    def test_pool_opars_retries_after_transient_read_error(self):
-        # 第四轮主审意见 #1：算力池 par=2 清单在 list_of 命中缓存但读取 par 发生临时 I/O 错误时，
-        # 不能把缺省 par=1 缓存进 opars；恢复可读后应读出 par=2 并把无依赖的 B 放进窗口。
-        qp, = self.hosts.queues({"p": ["# labmon: par=2", "A|true   # gpus=0 after=B", "B|true   # gpus=0"]}, "pa")
-        os.makedirs(qp["state"], exist_ok=True)
-        self.assertEqual(self.add(qp, host="pool")[0], 0)
-        # 先预热 list_of 缓存，但清空 opars（模拟 list_of 缓存命中而本次读取 par 遇到临时读失败）
-        self.assertIsNotNone(self.w.list_of(qp["jobs_path"]))
-        self.w.opars.clear()
-        real_read = self.m.common.read
-        with mock.patch.object(self.m.common, "read", side_effect=lambda p, default=None, strict=False: default if str(p) == str(qp["jobs_path"]) else real_read(p, default, strict)):
-            self.w.pool_todo(self.hosts.now())
-        # 临时读取失败不得把 par=1 写进 opars
-        self.assertNotIn(qp["jobs_path"], self.w.opars)
-        # 恢复正常后，下一轮读出 par=2，win 包含 (A, B)，pool_view 选中无依赖的 B
-        self.w.pool_todo(self.hosts.now())
-        h = next(x for x in self.w.pool_heads if x["root"] == qp["root"])
-        self.assertEqual(len(h.get("win") or []), 2)
-        self.assertEqual([n for n, _ in h["win"]], ["A", "B"])
-
 
 class WorkerPackageTest(unittest.TestCase):
     """#168 第 1 步：worker 拆成 labmon/worker/ 子包后，默认路径、薄入口转发与模块级打桩透传均保持与原单文件一致。"""

@@ -33,7 +33,7 @@ from pathlib import Path
 from . import agent as AG
 from . import lan as L
 from . import lease as LS
-from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_other_private_host, is_personal_host, is_pool_id, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
+from .config import ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_other_private_host, is_personal_host, is_pool_id, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -860,10 +860,6 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     extra = " ".join(shlex.quote(a) for a in args) + (f" --gpus {shlex.quote(gpus)}" if gpus else "")
     extra += " --idle" if opts.pop("idle", False) else ""
     extra += " --list" if opts.pop("list", False) else ""    # fit --list（#35 B）：位置参数是 ROOT JOBS，hosts 是看哪几台
-    extra += " --json" if opts.pop("json", False) else ""    # fit --list --json（#25、#212）：共有池单连接评估队首
-    pool_opt = opts.pop("pool", None)
-    if pool_opt:                                             # add：共有池落机标记池 id（#212）
-        extra += f" --pool {shlex.quote(pool_opt if isinstance(pool_opt, str) else POOL)}"
     extra += " --cache" if opts.pop("cache", False) else ""
     extra += " --scratch" if opts.pop("scratch", False) else ""
     extra += " --dry-run" if opts.pop("dry_run", False) else ""

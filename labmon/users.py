@@ -1730,6 +1730,7 @@ def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
 
 VIEW_DONE_MAX = 20          # 视图层每台主机最多下发最近 20 条已完成记录（覆盖首页 10 条与主机页 15 条，不改落盘快照，#518）
 # 视图层剥离的 worker 状态内部字段（前端零消费，#518；shared_room 是给积压推演机的容量快照，带本机 plan 各行的名称、记账、tag 与时刻，#671 PR2）：管理员与成员视图共用
+# pool_heads：#671 PR4a 起 worker 不再写（池只用共享队列）；部署前那版 worker 的状态里还带着（含别人池清单的队首），各台按新代码拉起、写过一轮状态后可删，最晚 2026-12-19
 VIEW_INTERNAL = ("dep_miss", "offers", "reg_idle", "pool_heads", "shared_room")
 VIEW_LITE_OCC_DAYS = 2      # HTTP 轻量化总览视图默认内联近 48 小时占用（完整 7 天经 /api/overview/occ.json 按需拉取，#528）
 
@@ -1770,7 +1771,7 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     - 管理员查看可见的公共/算力池/本人主机（admin=True 且 keep_others 不为 False）：
       保留各人各项目的真实在跑/排队/等待/推演/已完成/gpu_procs/share/overrides/work_disk/borrow 明细，不脱敏为他人占用；
       若传入 exclude_projs（仅在隐藏私有主机/他人个人共享机上运行的项目），从跨主机汇总的 status.share 中裁剪这些私有项目记账；
-    - 两者均在视图层剥离前端零消费的后端内部字段（VIEW_INTERNAL：status.offers / pool_heads / reg_idle / dep_miss / shared_room）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
+    - 两者均在视图层剥离前端零消费的后端内部字段（VIEW_INTERNAL：status.offers / reg_idle / dep_miss / shared_room，旧版 worker 的 pool_heads）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
     - lite=True（HTTP 视图）剥离单机 24h 曲线 series（原非空时标 series_omitted=True，由 /api/host/<id>/series.json 按需拉取），
       status.plan / status.todo 换成汇总（_lite_plan_todo，#603）；
     - 绝不原地修改共享 snap 及其嵌套结构。"""
@@ -2232,11 +2233,6 @@ def _admin_private_projects(snap: dict | None, own_projects: set[str], detail_ho
         for q in x.get("queues") or []:
             if isinstance(q, dict) and q.get("project"):
                 target.add(str(q["project"]))
-    plists = (snap.get("pool") or {}).get("lists")
-    if isinstance(plists, dict):
-        for v in plists.values():
-            if isinstance(v, dict) and v.get("project"):
-                pub_projs.add(str(v["project"]))
     return priv_projs - pub_projs - own_projects
 
 
@@ -2495,11 +2491,6 @@ def _collect_view_projects(out: dict, base: set[str], *, raw_occ: dict | None = 
     for p in (out.get("sched") or {}).get("projects") or []:
         if isinstance(p, dict) and p.get("id"):
             pids.add(str(p["id"]))
-    plists = (out.get("pool") or {}).get("lists")
-    if isinstance(plists, dict):
-        for v in plists.values():
-            if isinstance(v, dict) and v.get("project"):
-                pids.add(str(v["project"]))
     for x in out.get("regs") or []:
         if isinstance(x, dict):
             for q in x.get("queues") or []:
@@ -2559,7 +2550,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     - lite=True（HTTP /、/overview.json、POST /collect）：剥离 hosts[].series（非空时标 series_omitted=True）、hosts[].status.plan / todo 换成汇总（#603）、
       将 occ 裁剪为近 48 小时（VIEW_LITE_OCC_DAYS=2，附 occ_days=2）、剥离 disk.owners[].units 与 disk.hist
       （标 detail_omitted=True），由 3 个带签名 LRU 与强 ETag/304 的只读按需接口补全。
-    - 管理员保留运维管理字段（fleet、disk（仅 ours 按本人/无主项目裁剪）、pool（保留全池架构/成员/权重/主机水位与聚合待放/nofit 计数，待放明细仅本人/无主项目）、
+    - 管理员保留运维管理字段（fleet、disk（仅 ours 按本人/无主项目裁剪）、pool（保留全池架构/成员/权重/主机水位与共享队列统计）、
       hostcheck、server、event_cats、event_kinds、lan、generated、avatars、my_colab），
       日常工作台数据严格按 admin_projects(who) 与可见主机（排除他人个人私有主机与非管理员项目 ephemeral 主机）投影脱敏：
       projects / archived / rebalance / colors / regs / sched / occ / wake / notices 均收口，剩余公共/池主机经 _clean_host 脱敏他人任务；
@@ -2577,7 +2568,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
         detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
         exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
-        pool_view = PO.summary(snap.get("pool"), who, own_projects=adm_projs)
+        pool_view = PO.summary(snap.get("pool"), who)
 
         out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
         if av_map:

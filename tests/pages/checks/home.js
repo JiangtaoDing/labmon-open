@@ -535,15 +535,16 @@ module.exports = function register(ctx) {
     has(wdb, "预览清理缓存", "workDiskBlock 应保留右侧 GUI 预览清理缓存按钮");
     const wdRes = run(C, 'resCard(D.hosts.find(x => x.id === "ext-4090"))');
     has(wdRes, '<span class="badge b-bad">已暂停放新任务</span></span><div class="spk"><span class="sm mut">持久保存</span></div>', "本地工作盘告警徽标应位于 .v 数值列而非隐藏的 .spk");
-    // P1-6：总览算力池副标题说人话，共有池待放清单显示项目标题
+    // P1-6：总览算力池副标题说人话；池页写共享队列的统计（#671 PR4a：池只用共享队列）
     const SP = JSON.parse(JSON.stringify(OV));
-    SP.pool = {pools: [{id: "p1", label: "共有池", host_id: "pool:p1", exclusive: true, online: 1, total: 1, free_gpus: 1, gpus: 2, running: 1, queued: 0, placed: 1, pending: 1, members: ["*"], hosts: []}],
-      lists: {l1: {pool: "p1", project: "proj-a", root: "/r", jobs: "j.txt", head: "h1", n: 2, since: NOW - 60, why: "等待落机"}}};
+    SP.pool = {pools: [{id: "p1", label: "共有池", host_id: "pool:p1", exclusive: true, online: 1, total: 1, free_gpus: 1, gpus: 2, running: 1, queued: 0,
+      queue: {lists: 1, claims: {}, backlog: 2}, members: ["*"], hosts: []}]};
     const CP = ovCtx(SP, RR);
     const homeP = page(CP, "#/");
-    has(homeP, "按人公平份额自动挑机", "总览算力池副标题应说人话");
+    has(homeP, "池内各台按人公平份额逐行认领", "总览算力池副标题应说人话");
+    ok(!homeP.includes("落机") && !homeP.includes("窃取"), "总览算力池不该再写落机、窃取");
     const poolP = page(CP, "#/pool");
-    has(poolP, SP.projects[0].title, "共有池待放清单应显示项目标题");
+    has(poolP, "共享清单 1 条；积压 2 行", "池页写共享队列统计");
     // P1-8（已由 #357 项目抽屉「可用算力」取代）：项目抽屉上半区「可用算力」包含模式切换与借用机只读区
     const CA = accCtx(JSON.parse(JSON.stringify(OV)), ADMIN_ME, "#/p/proj-b/manage");
     const dCs = drw(CA, "#/p/proj-b/manage");
