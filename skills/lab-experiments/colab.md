@@ -286,6 +286,11 @@ Colab 本地盘 `/content` 读写快但回收即清零；Google Drive `/content/
 
 **`datasets/`、`weights/` 怎么填**：公开资源在 Colab 云端直接下载并缓存，私有资产才上传，见「大文件传输选型」。
 
+**共享层命名、查重与保留**（多个项目共用一块 Drive 时防重复）：
+- **命名**：资产用小写 slug，如 `datasets/<slug>/`、`weights/<org>--<model>/`；不在 `labmon/` 根目录散放文件，不跨项目重复建同一资产（同一数据集不因大小写各建一份）。可选在目录里放一行来源说明（URL 或 revision、日期），不要求哈希或清单，几十 TiB 的资产不为此重读一遍。
+- **先查重再拉取**：拉数据集或权重前，先用 `rclone lsf` / `rclone lsl` 列共享层里这一个指定目录（如 `gdrive:labmon/datasets/`），不递归全盘。名称和大小一致就只读复用，不在 `projects/<proj>/` 下另存副本。
+- **分级保留**：共享层只读，项目脚本不得自动删除其中任何文件；项目正式产物（`projects/<proj>/runs/`）按实验留存；一次性大体积中转块放单独的子目录（如 `labmon/tmp-transfer/`），不与前两类混放。用完怎么清理见 [lists.md](lists.md)「大体量共享盘中转」，这里不重复。
+
 ### 严禁放进 Google Drive 的内容与避坑规范
 - **不要直接从云盘 FUSE 目录 mmap 加载大模型权重（如 `.safetensors`）**：Google Drive FUSE 挂载对大文件随机 `mmap` 读取极易触发 `OSError` / I/O 报错或读取超时；请先将权重文件拷贝至容器本地热盘目录（如 `/content/work/weights/`）后再加载。
 - **严禁放代码仓库（`.git/`）**：海量碎文件会拖垮 Drive FUSE 同步，且易产生冲突副本；代码按需打包/拉取到 `/content/work/src/`。
