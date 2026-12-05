@@ -299,6 +299,48 @@ class ShareTest(UnitBase):
         w("o2", [["z", 2.0, now, now + 60]], reread=False)
         self.assertEqual(len(self.w.peers(now + 10)), 1)                                   # PEER_EVERY 内不重读
 
+    def test_pool_share_only_counts_pool_members(self):
+        """#683 多主机：池的份额只算池成员主机（sched.json 的 pool_hosts）。本机 t 与 p2 是池成员，x1 是同盘未入池的自用机，
+        g1 是借来的卡（不入池）：x1、g1 上项目 pa 跑完的（usage.jsonl）与在跑的（share.run）都不进本机的份额，pa 因此排在 pb 前面；
+        推演（share_base）与真放行同一口径；状态 share 带 pool；名单变了 DecayAcc 当轮整份重算；池外主机（没有 pool_hosts）照旧算整盘。"""
+        now = self.hosts.now()
+        for h, p, n in (("x1", "pa", 4.0), ("g1", "pa", 2.0), ("p2", "pb", 1.0)):
+            self.hosts.usage(h, [usage_row("j-" + h, p, now - 3 * 3600, now - 2 * 3600, cards=n, host=h)])
+            self.hosts.status(h, share={"run": [[p, 1.0, now - 600, now + 600]]})
+        self.w.reload_hist()
+        Path(self.w.p.sched).write_text(json.dumps({"owner": {"pa": "pk_amy", "pb": "pk_bob"}, "pool": "a100", "pool_hosts": ["t", "p2"]}))
+        pol = self.w.policy()
+        self.assertEqual(pol["pool_hosts"], ["p2", "t"])
+        use = self.w.share(now, pol)
+        self.assertNotIn("pa", use)                                                        # 池外 x1、借来的 g1 都不算
+        self.assertGreater(use["pb"], 0.9)                                                 # 池成员 p2 跑完的 1 卡·时（衰减一点）+ 在跑的
+        runs, base = self.w.share_base(now, pol)                                           # 推演取同一份
+        self.assertEqual(runs, [("pb", 1.0, now - 600, now + 600)])
+        self.assertEqual(set(base), {"pb"})
+        acc = self.w.hacc
+        self.w.share(now + 5, self.w.policy())                                             # 名单没变：跑完的那部分照旧增量累加，不整份重算（热路径，#612）
+        self.assertIs(self.w.hacc, acc)
+        order = []
+        reqs = [{"key": k, "kind": "queue", "project": p, "name": k, "since": now - 60, "dur": None, "charge": 0.0} for k, p in (("b1", "pb"), ("a1", "pa"))]
+        self.m.admit(reqs, set(), pol, use, now, lambda r: order.append(r["key"]))
+        self.assertEqual(order, ["a1", "b1"])                                              # pa（池内没用过）先
+        st = self.w.tick([], True) or json.loads(Path(self.w.p.status).read_text())
+        self.assertEqual(st["share"]["pool"], "a100")                                      # 状态里的用量是这个池的口径（看板 pick_share 按它取）
+        self.assertNotIn("pa", st["share"]["use"])
+        # x1 入池：名单变了，跑完的整份重算一次，x1 的历史与在跑的随即计入
+        Path(self.w.p.sched).write_text(json.dumps({"pool": "a100", "pool_hosts": ["t", "p2", "x1"]}))
+        use2 = self.w.share(now, self.w.policy())
+        self.assertIsNot(self.w.hacc, acc)
+        self.assertGreater(use2["pa"], 4.0)
+        self.assertEqual(len(self.w.share_base(now, self.w.policy())[0]), 2)              # 在跑的：p2、x1 的，借来的 g1 仍不算
+        # 池外主机（看板不写 pool_hosts）照旧算同一 worker_home 下所有主机，状态不带 pool
+        Path(self.w.p.sched).write_text(json.dumps({}))
+        pol_out = self.w.policy()
+        self.assertNotIn("pool_hosts", pol_out)
+        use3 = self.w.share(now, pol_out)
+        self.assertGreater(use3["pa"], 6.0)                                                # x1 4 + g1 2 + 两台在跑的
+        self.assertGreater(use3["pa"], use3["pb"])
+
     def test_cross_host_person_weights(self):
         """#455 多主机用例（tests/fixtures.Hosts）：共享 HOME 两台主机经 peers 合并用量后，按 sched.json 下发的 person_weight 公平排序。"""
         now = time.time()

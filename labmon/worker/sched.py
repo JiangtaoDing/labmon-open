@@ -1884,7 +1884,8 @@ class SchedMixin:
     # ---- 调度设置与公平份额 ----
     def policy(self):
         """调度设置：看板写来的 sched.json（用户级主机清单的 [sched]），没写的用缺省（POLICY）。返回 {cap 秒, hl 秒, w {项目: 权重}, own {项目: 人员键},
-        pw {人员键: 权重}, pool, claim, standalone, disk_warn_gb, disk_stop_gb, disk_quota_gb}。
+        pw {人员键: 权重}, pool, pool_hosts, claim, standalone, disk_warn_gb, disk_stop_gb, disk_quota_gb}。
+        pool_hosts 是所在共有池的成员主机（含本机，排好序的列表；池外主机没有）：份额只算它们的用量（share_base，#683）。
         own 是看板按项目主人写的（owner，#23；人员名的短哈希，不是名字）：同一个键的几个项目在 fair_key 里合起来算一份；
         pw 是算力池按成员配置的权重映射（person_weight，#455；键同 own 的短哈希，未写为 1.0）。"""
         try:
@@ -1918,6 +1919,9 @@ class SchedMixin:
         pool_raw = d.get("pool")
         if isinstance(pool_raw, str) and pool_raw.strip():
             out["pool"] = pool_raw.strip()
+            ph = d.get("pool_hosts")
+            if isinstance(ph, list):        # 池的份额只算池成员主机（#683）：看板只给池成员写，并上本机
+                out["pool_hosts"] = sorted({str(x) for x in ph if x} | {self.host})   # 列表：pol 要能进推演的 json 键
         if isinstance(d.get("claim"), list):    # 从哪几个池的共享清单逐行认领（#671，看板 pool.claim_sources 写；逐条在 core.shared_sources 里核）
             out["claim"] = d["claim"]
         if "allowed_projects" in d:
@@ -1989,19 +1993,33 @@ class SchedMixin:
         return self.cards(len(j["gpus"]), (j.get("est") or {}).get("vram") or 0.0, j.get("excl"))
 
     def share(self, now, pol):
-        """各项目衰减后的 GPU 用量（卡·时，usage）：各主机跑完的（usage.jsonl）、别的主机在跑的（peers）与本机在跑的（own_runs，按预计结束先记一笔）。"""
-        return usage(self.peers(now) + self.own_runs(now), now, pol["hl"], self.hist_use(now, pol["hl"]))
+        """各项目衰减后的 GPU 用量（卡·时，usage）：各主机跑完的（usage.jsonl）、别的主机在跑的（peers）与本机在跑的（own_runs，按预计结束先记一笔）。
+        池成员只算池成员主机的（pol["pool_hosts"]，#683），见 share_base。"""
+        self.peers(now)
+        runs, base = self.share_base(now, pol)
+        return usage(runs + self.own_runs(now), now, pol["hl"], base)
 
-    def hist_use(self, now, hl):
+    def share_base(self, now, pol):
+        """份额里别的主机的那部分：(别的主机在跑的 [(项目, 卡数, 开始, 预计结束)]（peers 已读好的）, 各主机跑完的各项目衰减用量 hist_use)。
+        份额的口径只在这里定（share 与推演 forecast 共用）：pol 带 pool_hosts（池成员，含本机）时只算这几台的（#683：借来给池干活的卡、
+        同盘未入池的主机都不算）；没有时（池外主机）算同一 worker_home 下的所有主机。"""
+        sc = pol.get("pool_hosts")
+        runs = self.peer if sc is None else [x for h, rows in self.peer_by.items() if h in sc for x in rows]
+        return runs, self.hist_use(now, pol["hl"], tuple(sc) if sc is not None else None)
+
+    def hist_use(self, now, hl, hosts=None):
         """各主机跑完的（usage.jsonl）各项目衰减后的用量（卡·时）：DecayAcc 只把新行累加进去（HistRows.since，#612），
-        历史整份重建过、半衰期或历史对象换了才从头加。share 与推演（forecast）共用。"""
+        历史整份重建过、半衰期、口径（hosts：只算这几台的行，None 为全部，#683）或历史对象换了才从头加。经 share_base 给 share 与推演（forecast）。"""
         acc = getattr(self, "hacc", None)
-        new, self.hacc_at = self.hist_since(getattr(self, "hacc_at", None) if acc is not None and acc.hl == hl else None)
+        same = acc is not None and acc.hl == hl and getattr(self, "hacc_hosts", None) == hosts
+        new, self.hacc_at = self.hist_since(getattr(self, "hacc_at", None) if same else None)
         if new is None:
             acc = self.hacc = DecayAcc(hl, now, 30 * 86400)
+            self.hacc_hosts = hosts
             new = self.hist
+        hs = None if hosts is None else set(hosts)
         for x in new:
-            if x.get("shared_hist"):
+            if x.get("shared_hist") or (hs is not None and x.get("host") not in hs):
                 continue
             # 只认记了 project 的行（看板的项目 id）：没记的旧行按目录名猜出来的（如 project-a）与项目 id 对不上，
             # 份额里会冒出幽灵项目，所以不计（只留给估时用，hist_key）；半衰期 12 小时，它们很快就不起作用
@@ -2035,6 +2053,7 @@ class SchedMixin:
         有没有更新看状态里那台 worker 自己写的时刻 t，不看文件修改时间：修改时间是共享盘服务器的时钟，比各容器慢 3 分多钟，看上去总超过 STATUS_STALE_S。"""
         if now - self.peer_t >= _C.PEER_EVERY:
             self.peer_t, self.peer, self.peer_ends, self.peer_todo, self.peer_box, self.peer_st = now, [], {}, [], [], {}
+            self.peer_by = {}
             self.peer_regs, self.pool_heads = {}, []
             try:
                 self.gone = set(json.loads(_C.read(self.p.returned, "{}") or "{}").get("hosts") or [])
@@ -2059,7 +2078,10 @@ class SchedMixin:
                         self.peer_st[h] = st
                         self.peer_ends[h] = {(ln.get("project"), j["name"]): j.get("t1")
                                              for ln in (st.get("plan") or {}).get("lanes") or [] for j in ln.get("jobs") or []}
-                    self.peer += [tuple(x) for x in (st.get("share") or {}).get("run") or []]
+                    run = [tuple(x) for x in (st.get("share") or {}).get("run") or []]
+                    self.peer += run
+                    if run:
+                        self.peer_by[h] = run            # 按来源主机分开：池的份额只取池成员的（share_base，#683）
                     if addr and (((st.get("info") or {}).get("press") or {}).get("nfs") or {}).get("addr") == addr:
                         self.peer_box += [(st.get("host") or h, j.get("project"), j["name"]) for j in st.get("running") or [] if not j.get("hold")]
                 except (OSError, ValueError, TypeError, AttributeError, KeyError):

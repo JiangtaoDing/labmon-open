@@ -188,6 +188,9 @@ module.exports = function register(ctx) {
     has(r[3], "先比人：其他人名下几个项目的用量合计 1.0 卡·时"); has(r[3], "这人近期用得更少（0.5 < 1.0 卡·时）");
     ok(!leak(r.join("\n")), "按人的调度卡漏 NaN/undefined");
     const one = run(O, "schedCard()"); has(one, "按份额轮流（"); ok(!one.includes("sch-pp"), "只有一个人时不分组");
+    // #683：份额的口径写在 ⓘ 里：池成员算的只含池内用量（pool_only），池外主机算的含同一共享盘各主机
+    const sc = run(O, `(() => { const S = D.sched, old = S.pool_only; S.pool_only = true; const a = schedCard(); S.pool_only = false; const b = schedCard(); S.pool_only = old; return [a, b]; })()`);
+    has(tips(sc[0]), "只算算力池成员主机上的卡·时，借来的卡与池外主机不算"); has(tips(sc[1]), "是同一共享盘各主机上的卡·时");
   });
   t("overview", "#645 管理员总览的调度卡只列本人的项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重", () => {
     const snap = clone(OV);

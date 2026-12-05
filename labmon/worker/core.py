@@ -98,7 +98,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self._lease_dl = None                 # 上一轮 sched.json 生效的外租机租期截止时刻（变了才记 override 事件，供项目页时间线画租期截止带，#421）
         self.hacc, self.hacc_at = None, None  # 跑完的任务各项目衰减用量的累加（hist_use 的 DecayAcc）与跟到的历史 (对象, (v, base))
         self.hlast, self.hlast_at = {}, None  # 各任务最近一次跑完的结果（hist_last）与跟到的历史位置
-        self.peer, self.peer_t = [], 0.0      # 别的主机在跑的任务（peers）
+        self.peer, self.peer_t, self.peer_by = [], 0.0, {}      # 别的主机在跑的任务（peers；peer_by 按来源主机分开）
         self.peer_ends = {}                   # 别的主机 plan 里各任务的预计结束 {主机: {(项目, 任务): 时刻}}（peers 一起读）
         self.peer_todo = []                   # 别的主机还会跑的任务 [(主机, 状态已多久没更新, 状态时刻, 清单项)]（各自状态里的 todo，peers 一起读）
         self.pool_heads = []                  # 算力池里待放的各清单的队首（pool_todo 读，pool_view 判依赖，#25）
@@ -2388,7 +2388,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "share": {"wait_cap_min": pol["cap"] / 60, "half_life_h": pol["hl"] / 3600, "weight": pol["w"],
                       **({"person_weight": pol["pw"]} if pol.get("pw") else {}),
                       **({"owner_projects": pol["owner_projects"]} if pol.get("owner_projects") else {}),
-                      "use": {k: round(v, 3) for k, v in use.items()}, "run": self.own_runs(now)},
+                      "use": {k: round(v, 3) for k, v in use.items()}, "run": self.own_runs(now),
+                      **({"pool": pol["pool"]} if pol.get("pool_hosts") else {})},   # use 只算这个池的成员主机（#683）；池外主机不带
             "running": [dict(self.job_view(j), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
                              oom0=j.get("oom0"), fc0=j.get("fc0"), owner_gpu=j.get("owner_gpu"), wait=j.get("wait"), cpus=j.get("cpus"), io=j.get("io"),
                              io_sus=j.get("io_sus"),   # 记过读写拥塞嫌疑的时刻（io_suspect；接管时找回，同一任务不重复记）

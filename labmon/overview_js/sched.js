@@ -1694,7 +1694,7 @@ function schedCard(mine = false) {
     grouped && activeGroups.length ? `按人轮流（${activeGroups.map(g => `${esc(who(g[0]))}${Math.abs(pwOf(g[0]) - 1) > 1e-6 ? ` ×${wtxt(pwOf(g[0]))}` : ""}：${list(g)}`).join("；")}）`
       : `${fo.length ? "其余" : ""}按份额轮流（${(on.length ? on : ps).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join("、")}）`,
     pa.length ? `${pa.map(p => esc(pname(p.id) + flagText("paused", p))).join("、")} 暂停中` : ""].filter(Boolean).join("；");
-  const how = `份额按人算：先比人，同一人的几个项目的近期 GPU 用量合起来除以人员权重（默认 1，可在算力池按成员调整），小的先放；同一人的项目之间优先的先，再比用量 ÷ 项目权重，小的先（用量是所有主机上的卡·时，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`;
+  const how = `份额按人算：先比人，同一人的几个项目的近期 GPU 用量合起来除以人员权重（默认 1，可在算力池按成员调整），小的先放；同一人的项目之间优先的先，再比用量 ÷ 项目权重，小的先（用量${S.pool_only ? "只算算力池成员主机上的卡·时，借来的卡与池外主机不算" : "是同一共享盘各主机上的卡·时"}，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`;
   const edit = ps.some(p => canWrite(p.id));
   const row = p => {
     const now = [p.cards ? `占 ${wtxt(p.cards)} 张卡` : "", p.queued ? `排队 ${p.queued}` : "", p.waiting ? `${p.waiting} 个在等` : ""].filter(Boolean).join(" · ");

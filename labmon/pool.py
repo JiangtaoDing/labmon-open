@@ -26,7 +26,7 @@ from .renew import MARGIN_S
 from .service import log
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, SHARED_CAP
-from .worker.pure import POOL, barrier_of, consumes, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, person_use, pool_backlog, pool_host_id, same_list
+from .worker.pure import POOL, barrier_of, consumes, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, person_use, pick_share, pool_backlog, pool_host_id, same_list
 from .worker.sched import fair_key
 
 POOL_TELL_S = 2 * 3600         # 池待放满 2 小时给实验会话报 pool_wait:（全池 nofit 立即报 pool_wait:...:nofit）
@@ -842,10 +842,8 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
         idle_by_host = {h: 0 if barrier_of(by_host[h].get("status")) else _free_gpu_count((by_host[h].get("status") or {})) for h in healthy}
         vram_room_by_host = {h: _host_has_vram_room((by_host[h].get("status") or {})) for h in healthy}
 
-        # 收集本池共享盘最新 share（供公平份额 fair_key，含本池 member_weights → person_weight）
-        pool_sts = [(by_host[h].get("status") or {}) for h in pcfg["active_hosts"]
-                    if h in by_host and (by_host[h].get("status") or {}).get("share")]
-        sh = max(pool_sts, key=lambda s: s.get("t", 0))["share"] if pool_sts else {}
+        # 本池成员算的最新 share（只含池成员主机的用量，#683；供公平份额 fair_key，含本池 member_weights → person_weight）
+        sh = pick_share([by_host[h].get("status") for h in pcfg["active_hosts"] if h in by_host], pid)
         pw = F.pool_person_weights(pcfg.get("member_weights") or {}, fcfg, users_map=users_map, names=links)
         pol = {"own": sw.get("owner") or {}, "w": {**(sw.get("weight") or {}), **(sh.get("weight") or {})}, "pw": pw}
         use = dict(sh.get("use") or {})

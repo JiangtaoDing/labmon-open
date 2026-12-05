@@ -657,6 +657,26 @@ def person_use(pol, use):
     return out
 
 
+def pick_share(sts, scope=None):
+    """看板从几台 worker 状态里取一份公平份额 share（#683）：池成员算的只含池成员主机的用量（share 带 pool：池 id），
+    池外主机算的含同一 worker_home 下所有主机（不带 pool），几处各取“最新一份”会在两种口径之间来回跳，所以按口径取。
+    scope：池 id 取这个池的；None 取池外口径的；"*" 有池口径的取报的主机最多的那个池（相同按池 id），没有再取池外口径。
+    同口径里取 t 最新的一份；没有同口径的（旧 worker 还没写 pool）退回全部里最新的一份；都没带 share 时为 {}。
+    算力池落机（pool.tick）、调度卡（overview.sched_view）与全局挪法排序（rebalance._rank_ctx）共用。"""
+    sts = [s for s in sts if isinstance(s, dict) and isinstance(s.get("share"), dict)]
+    if not sts:
+        return {}
+    if scope == "*":
+        n = {}
+        for s in sts:
+            k = s["share"].get("pool")
+            if k:
+                n[k] = n.get(k, 0) + 1
+        scope = min(n, key=lambda k: (-n[k], k)) if n else None
+    hit = [s for s in sts if s["share"].get("pool") == scope] or sts
+    return max(hit, key=lambda s: s.get("t") or 0)["share"]
+
+
 def mem_unevictable(use, active_file, inactive_file):
     """容器里收不回的内存（字节）：cgroup 用量 − 文件页（活跃 + 不活跃页缓存）。
     v1 是 memory.usage_in_bytes − total_active_file − total_inactive_file，

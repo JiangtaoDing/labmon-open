@@ -51,7 +51,7 @@ from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, person_use, pool_backlog, shared_host_of
+from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, person_use, pick_share, pool_backlog, shared_host_of
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -723,7 +723,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     整分钟取整，免得每轮都写。写的时刻 t 是 worker 拿来与任务开始时刻（服务器时钟）比的，按这台的时钟差换算（第一轮还不知道，按本机的）。
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：worker 不在时负载均衡的提示不让它们挡（#25）。
     sched.json 是这一轮读的调度设置 sw（config.sched：权重与项目级的暂停、优先；collect 加上 owner：各项目算在谁名下，#23）；
-    属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455），池外主机维持均分且不下发 pool；
+    属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机）与成员主机 pool_hosts（份额只算它们的用量，#683），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455），池外主机维持均分且不下发 pool；
     要领共享清单的另带 claim：从哪几个池的共享清单逐行认领（pool.claim_sources，#671：池内成员领自己池的，同共享盘借来的主机领借用项目的，归还阶段起去掉）；
     独立主机（或配了磁盘水位/配额的主机）另随 sched.json 下发 standalone、disk_warn_gb、disk_stop_gb、disk_quota_gb（改配置免重启 worker 即时生效）。"""
     prog = {(p["id"], j["id"]): j for p in projects for j in p.get("running") or []}
@@ -763,6 +763,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             hp = host_pool(h["id"], pool_map)
             if hp:
                 sh["pool"] = hp["id"]
+                sh["pool_hosts"] = sorted(str(x) for x in hp["hosts"])   # 池的份额只算池成员主机（#683）
                 if pw_by_pool.get(hp["id"]):
                     sh["person_weight"] = dict(pw_by_pool[hp["id"]])
         allowed = _host_allowed_projects(h)
@@ -1294,7 +1295,8 @@ def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, f
 
 def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | None = None, people: dict | None = None,
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None) -> dict | None:
-    """工作台的调度卡：生效的设置与各项目的用量取最新一份 worker 状态的 share（各 worker 都按所有主机算，缺省值只在 worker）；
+    """工作台的调度卡：生效的设置与各项目的用量取一份 worker 状态的 share（pick_share 的 "*"：有算力池的取池成员算的、只含池内用量，
+    没有的取池外主机算的、含同一 worker_home 下所有主机，#683；pool_only 为真是池口径（不写池 id，普通用户也看得到这张卡）；缺省值只在 worker）；
     各项目算在谁名下（people：fleet.project_people，缺省现算；#23 份额按人）：person 是名字、pk 是 sched.json 里的人员键（同一个 pk 的合起来算一份），
     看板上没有的项目两者都为 None（worker 里它们合起来算一份）；puse 是这人名下各项目的用量合计，取完整的 share.use（含已归档、卡上不列的项目），
     pw 是这人当前生效的算力池调度权重（未配为 1，#455），
@@ -1307,10 +1309,9 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     项目取看板上的，另加此刻在跑、在等的别的项目名；没有 worker 状态带 share 时为 None。"""
     hosts = [h for h in hosts if not h.get("ephemeral")]
     cluster = [h["status"] for h in hosts if not h.get("standalone") and (h.get("status") or {}).get("share")]
-    sts = cluster or [h["status"] for h in hosts if (h.get("status") or {}).get("share")]
-    if not sts:
+    sh = pick_share(cluster or [h.get("status") for h in hosts], "*")
+    if not sh:
         return None
-    sh = max(sts, key=lambda s: s.get("t", 0))["share"]
     allst = [h.get("status") or {} for h in hosts]
     ids = [p["id"] for p in projects]
     for st in allst:
@@ -1353,7 +1354,7 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
                     "waiting": sum(1 for st in allst for w in st.get("waiting") or [] if w.get("project") == pid and w.get("pos")),
                     "wait_avg": round(sum(waits) / len(waits), 1) if waits else None, "wait_n": len(waits),
                     "focus": flag("focus", pid), "paused": flag("pause", pid)})
-    return {"cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": round(sum(sh["use"].values()), 3), "projects": out}
+    return {"cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": round(sum(sh["use"].values()), 3), "pool_only": bool(sh.get("pool")), "projects": out}
 
 
 def platform_ok(url: str) -> bool:

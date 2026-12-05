@@ -2602,6 +2602,9 @@ class PoolMemberWeightsTest(Base):
         h3_cfg = CF.host_defaults({"id": "h3", "ssh": "root@10.0.0.3", "worker_home": "/data/lab/labmon"})
         self.assertEqual(put(h1_cfg)["sched.json"].get("person_weight"), {pk_alice: 2})
         self.assertNotIn("person_weight", put(h3_cfg)["sched.json"])
+        # 池的份额只算池成员主机（#683）：成员名单随 pool 只写给池成员，池外 h3 不写
+        self.assertEqual((put(h1_cfg)["sched.json"]["pool"], put(h1_cfg)["sched.json"]["pool_hosts"]), ("a100", ["h1"]))
+        self.assertNotIn("pool_hosts", put(h3_cfg)["sched.json"])
         # 2. pool.tick 挑机：alice 已用 3.0（权重 2 → 1.5）< bob 已用 2.0（权重 1 → 2.0），仅 1 台健康机 h1，应优先落 alice 的清单 pa
         hosts = [{
             "id": "h1", "label": "主机 1", "worker_up": True, "error": None,

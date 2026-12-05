@@ -25,7 +25,7 @@ from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, host_
 from . import projects as PJ
 from .pool import _free_gpu_count
 from .worker.common import GUEST_STUCK_S, UTIL_WIN_S
-from .worker.pure import barrier_of, is_hold, is_pool_id, list_path, path_key, person_use
+from .worker.pure import barrier_of, is_hold, is_pool_id, list_path, path_key, person_use, pick_share
 from .worker.sched import _person_weight, fair_key
 
 GAIN_S = 3600          # 整批完工至少提前这么多秒才建议（剩余时间短的批按 GAIN_SHORT_FRAC 放宽，不低于 GAIN_MIN_S）
@@ -353,24 +353,26 @@ def _host_owner_projects_map(hosts: list[dict], cfg_by_id: dict[str, dict] | Non
 def _rank_ctx(hosts: list[dict], sw: dict | None, t: float, pm: dict[str, dict] | None = None,
               cfg_by_id: dict[str, dict] | None = None):
     """构造全局联合规划复用的 fair_key 上下文（#289/#455/#545）：
-    share 用量/项目权重口径与 overview.sched_view 一致（排除 ephemeral，优先非 standalone 的最新 share）；
+    share 用量按目标主机的口径取（pick_share：池成员取本池的、只含池内用量，池外主机取池外口径的，#683），项目权重与 overview.sched_view 一致（排除 ephemeral，优先非 standalone）；
     人员权重按各目标主机所属算力池独立解析（_host_person_weights），个人共享独立机补传 owner_projects 对齐机主非抢占优先位；
     返回 (proj_key, charge_use)：每轮定案后经 charge_use 累加虚拟卡·时并刷新 person_use，避免冷启动/低用量阶段单人多项目垄断多台空机；
     冷启动 use=0 打平时以 -_person_weight 为第一 tie-breaker，先让高权重用户拿到第 1 台，累加虚拟卡·时后第 2 台自动让给其他用户。"""
     valid = [h for h in hosts if not h.get("ephemeral")]
     cluster = [h["status"] for h in valid if not h.get("standalone") and (h.get("status") or {}).get("share")]
-    sts = cluster or [h["status"] for h in valid if (h.get("status") or {}).get("share")]
-    sh = max(sts, key=lambda s: s.get("t", 0))["share"] if sts else {}
+    sts = cluster or [h.get("status") for h in valid]
+    sh = pick_share(sts, "*")
     sw = sw or {}
     w = {**(sh.get("weight") or {}), **(sw.get("weight") or {})}
     own = dict(sw.get("owner") or {})
-    use = dict(sh.get("use") or {})
+    _, host_pool, _, _ = _pool_maps(hosts, pm or {})
+    # 各口径（池 id / 池外 None）各一份用量与按人合计；目标主机按所属池取（#683）
+    uses = {sc: dict(pick_share(sts, sc).get("use") or {}) for sc in {None, *host_pool.values()}}
+    tots = {sc: person_use({"own": own}, u) for sc, u in uses.items()}
     focus = set(sw.get("focus") or ())
     for h in valid:
         for o in (h.get("status") or {}).get("overrides") or []:
             if o.get("kind") == "focus" and o.get("target") and (o.get("until") is None or o["until"] > t):
                 focus.add(o["target"])
-    tot = person_use({"own": own}, use)
     pw_by_host = _host_person_weights(hosts, pm or {}, sw)
     op_by_host = _host_owner_projects_map(hosts, cfg_by_id)
 
@@ -380,13 +382,14 @@ def _rank_ctx(hosts: list[dict], sw: dict | None, t: float, pm: dict[str, dict] 
         if op:
             pol["owner_projects"] = op
         pw_val = _person_weight(pol, own.get(proj))
-        return (fair_key({"project": proj, "since": 0.0}, focus, pol, use, tot), -pw_val, -float(w.get(proj) or 1.0), proj)
+        sc = host_pool.get(str(target_hid)) if target_hid else None
+        return (fair_key({"project": proj, "since": 0.0}, focus, pol, uses[sc], tots[sc]), -pw_val, -float(w.get(proj) or 1.0), proj)
 
     def charge_use(proj: str, card_hours: float) -> None:
         if card_hours > 0:
-            use[proj] = use.get(proj, 0.0) + card_hours
-            tot.clear()
-            tot.update(person_use({"own": own}, use))
+            for sc, u in uses.items():       # 虚拟卡·时各口径都记（只为把后面几台让给别的项目）
+                u[proj] = u.get(proj, 0.0) + card_hours
+                tots[sc] = person_use({"own": own}, u)
 
     return proj_key, charge_use
 

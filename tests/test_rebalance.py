@@ -2112,5 +2112,46 @@ class MultiLane594Test(unittest.TestCase):
         hosts[0]["status"]["offers"][0]["jobs"][1]["name"] = "c6"
         self.assertEqual(RB.suggest(hosts, r0, NOW + 120, scope_hosts=[], pool_map={}, pool_recv={})["pa"]["key"], "rebalance:pa:t:o/jobs/L.txt/b6")
 
+
+class PoolShareScopeTest(unittest.TestCase):
+    """#683：池成员算的份额只含池成员主机的用量（share.pool），池外主机算整盘（不带 pool）。看板取份额按口径取（pure.pick_share），
+    调度卡、全局挪法排序与 pool.tick 不在两种口径之间来回跳。"""
+
+    def setUp(self):
+        sh = lambda use, pool=None: {"wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {}, "use": use, "run": [], **({"pool": pool} if pool else {})}   # noqa: E731
+        # 池 a100 两台成员（p1、p2）在池内 pa 没用过；同盘池外 x1 的整盘口径里 pa 用了很多，且 x1 的状态最新
+        self.hosts = [_host("p1", [], share=sh({"pb": 2.0}, "a100"), t=NOW - 30),
+                      _host("p2", [], share=sh({"pb": 2.1}, "a100"), t=NOW - 20),
+                      _host("x1", [], share=sh({"pa": 9.0, "pb": 2.1}), t=NOW)]
+        for h in self.hosts[:2]:
+            h["pool_id"] = "a100"
+        self.pm = {"a100": {"id": "a100", "label": "A100", "hosts": ["p1", "p2"], "active_hosts": ["p1", "p2"], "exclusive": False, "member_weights": {}}}
+
+    def test_pick_share(self):
+        from labmon.worker.pure import pick_share
+        sts = [h["status"] for h in self.hosts]
+        self.assertEqual(pick_share(sts, "a100")["use"], {"pb": 2.1})                    # 池口径里最新的 p2
+        self.assertEqual(pick_share(sts, None)["use"], {"pa": 9.0, "pb": 2.1})            # 池外口径
+        self.assertEqual(pick_share(sts, "*")["use"], {"pb": 2.1})                        # 有池口径的先取池（报的主机最多的那个池）
+        self.assertEqual(pick_share(sts[2:], "a100")["use"], {"pa": 9.0, "pb": 2.1})      # 没有同口径的（旧 worker）退回最新一份
+        self.assertEqual(pick_share([None, {"t": 1}], "*"), {})
+
+    def test_sched_view_scope(self):
+        from labmon import overview as O
+        v = O.sched_view(self.hosts, [{"id": "pa"}, {"id": "pb"}], NOW, {"weight": {}}, {"pa": None, "pb": None}, pool_map=self.pm, fcfg={})
+        self.assertIs(v["pool_only"], True)
+        self.assertEqual({p["id"]: p["use"] for p in v["projects"]}, {"pa": 0.0, "pb": 2.1})
+        v2 = O.sched_view(self.hosts[2:], [{"id": "pa"}], NOW, {"weight": {}}, {"pa": None}, pool_map={}, fcfg={})
+        self.assertIs(v2["pool_only"], False)
+
+    def test_rank_ctx_uses_target_scope(self):
+        """全局挪法排序：目标主机在池里时按池内用量比（pa 没用过、排在 pb 前），池外目标按整盘（pa 用得多、排在后）。"""
+        proj_key, charge_use = RB._rank_ctx(self.hosts, {"weight": {}}, NOW, self.pm)
+        self.assertLess(proj_key("pa", "p1"), proj_key("pb", "p1"))
+        self.assertGreater(proj_key("pa", "x1"), proj_key("pb", "x1"))
+        charge_use("pa", 5.0)                                                             # 虚拟卡·时各口径都记
+        self.assertGreater(proj_key("pa", "p1"), proj_key("pb", "p1"))
+
+
 if __name__ == "__main__":
     unittest.main()
