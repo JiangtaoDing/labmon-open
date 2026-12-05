@@ -87,8 +87,9 @@
 2. **看板与任务隔离**：不同实例分配不同 `--host-id`（如 `colab-l4-01`、`colab-l4-02`，不与 `hosts.toml` 重名，单项目最多 5 台同时在线）与不同 `--job`（如 `exp1_s0`、`exp1_s1`）。
 3. **产物目录隔离**：每个任务独占 `--artifact-dir` 子目录（`projects/<proj>/runs/<job_id>/`）；若误在两台实例跑了同一 `--job`，看板会立即返回 `warnings: ["duplicate_job:<job_id>"]` 并触发 `ephemeral_dup:` 告警——**立刻停掉多余实例**。
 
-### 步骤 4：挂载 Google Drive（`colab drivemount` 绑定当前 VM）
-1. 新实例启动后执行 `colab drivemount` 挂载到 `/content/drive/MyDrive`。**注意**：浏览器 OAuth 授权**仅绑定当前单个 VM 的生命周期**（同一 VM 内重挂无需重复确认），每次换新实例都必须重新完成一次浏览器确认，并非单账号只授权一次。
+### 步骤 4：接 Google Drive（多实例/跨 VM 首选 rclone，drivemount 仅单 VM 临时用）
+0. **多实例并发或会换 VM 续跑时，首选 rclone**：本机授权一次，之后每台新 VM 靠环境变量注入、0 弹窗，做法见下文「长任务与大产物免交互同步」，该路线省略 `--drive-root`，不用做下面的 drivemount。下面是单台 VM 临时用的备选。
+1. 单台 VM 临时用时，启动后执行 `colab drivemount` 挂载到 `/content/drive/MyDrive`。**注意**：浏览器 OAuth 授权**仅绑定当前单个 VM 的生命周期**（同一 VM 内重挂无需重复确认），每次换新实例都必须重新完成一次浏览器确认，并非单账号只授权一次。
    - 若为几小时内可跑完、无需跨 VM 续跑的短任务，可跳过此步，直接走下文「短跑免 Drive 模式」实现全程 0 弹窗。
 2. **禁止裸写未挂载路径**：使用 Drive 模式时，启动训练前由 `labmon_ephemeral.py --drive-root /content/drive/MyDrive/labmon` 自动校验挂载点确为非根独立文件系统，未挂载直接退出码 2 拒绝启动，防止 checkpoint 悄悄写进 `/content` 容器盘在回收后丢失。
 
@@ -246,7 +247,8 @@
 2. 本地 `labmon wait` 返回完成后，立即在宽限期内用 `colab pull` 把 `/content/work/runs/exp1_short` 拉回本机，确认落盘后再执行 `colab stop` 释放实例并复核活跃数归零。
 3. **大产物（百 MB 级以上）与高价卡省 CU 提示**：A100/H100 等高单价实例产出较大时，宽限期内本机直拉既占卡计费又易因网络波动耗尽宽限或超时。优先改用下文「免交互同步（rclone）」在远端速传云端后直接配 `--unassign` 立刻停卡，本机随后慢拉；若仍走 `--unassign-delay` 宽限直拉，建议先拆包并按**目标文件字节持续增长（stall-only）**等待（仅长时间无增量时判停），避免固定总时长超时误杀正常传输。
 
-### 长任务与大产物免交互同步（可选）
+### 长任务与大产物免交互同步（多实例/跨 VM 首选）
+多实例并发或跨 VM 续跑时，把它当默认做法，`colab drivemount` 只留给单台 VM 的临时场景。
 需要跨实例断连续跑且不想每次换 VM 点一次 Drive OAuth，或高单价卡产出较大、希望跑完在 Google 内网/云端速传后立刻 `--unassign` 停卡省 CU（本机事后慢拉）时，可在本机一次性配好 `rclone`，运行期经临时环境变量注入远端内存替代 `colab drivemount`（同样**省略 `--drive-root`**）。
 
 - **为什么优于 CPU 实例中转或反复 `colab drivemount`**：Colab 实例间内网隔离，CPU 实例同样消耗 CU 且受 24h / 空闲回收限制，无法充当稳定中转机；而 `rclone` 直连 Google Drive API 走 Google 内部链路直传，本机只需一次性 OAuth 授权，后续新开任意多台 Colab GPU 实例均 **0 浏览器弹窗、0 额外中转机、支持多线程与断点续传**。
@@ -315,6 +317,16 @@ rclone copy /content/work/runs/exp1_s0 store:my-bucket/proj-a/runs/exp1_s0
 ```
 - **凭据隔离（硬约束）**：`rclone` / Google Drive OAuth token / 对象存储的密钥与配置**只放在本机（如 `chmod 600` 环境文件）或运行期临时环境变量中**，绝不交给看板、绝不写进 `monitor.toml`、绝不写入日志或提交进仓库。
 
+## 大文件传输选型
+
+只用现有工具，labmon 不提供传输。先问数据在哪、要去哪，再选路：
+
+1. **公开数据集与预训练权重（能从官方或镜像源直接拉取的）**：在目标机或 Colab 云端直接下载，不从本机或国内服务器经代理中转上传（白耗代理流量，上传也慢）。放 Colab 时缓存到 Drive 的 `datasets/`、`weights/`（同名已在就不重下）。
+2. **私有资产或云端拿不到的**：从本地一次性上传到 Drive（或对象存储），之后各 Colab 实例用 rclone 拉，见上文「长任务与大产物免交互同步」。
+3. **算力池共享盘 与 Colab 之间**：共享盘走入口机 SSH，Colab 没有共享盘与 SSH，两边都经同一个 Drive/对象存储交接：共享盘一侧用 `rclone`（或打包 tar 后上传）推到 Drive，Colab 侧 rclone 拉；回传反向。有流量速率差时，大头走有 Drive 的那一侧机器，别让本机当中转。
+4. **无 SSH 的 Agent 独立机**：labmon 的 Agent 只执行队列与 worker 白名单动作，不收发文件（[docs/api.md](../../docs/api.md) 的 Agent 一节）。文件怎么进出，按该机的现有入口（该机自己的网络、用户已有的拷贝方式，或在该机上跑 rclone 对接同一个 Drive/对象存储）；不要指望经 labmon 传。
+5. **速率怎么权衡**：同一云内（Colab↔Drive，机房↔对象存储）远快于经本机家用带宽；上百 GB 的数据尽量让两端各自直连同一个云存储，本机只做授权与少量控制文件。高价卡上别占着卡传大文件，传输放在 `--unassign` 之后或交给低价/CPU 侧。拿不准时先小文件测一次速，再估总时长。
+
 ---
 
 ## 2. Google Drive 共享盘目录规范（类比实验室 `/root/data1`）
@@ -339,7 +351,7 @@ Colab 本地盘 `/content` 读写快但回收即清零；Google Drive `/content/
                 └── DONE               # 最终完成标记
 ```
 
-**`datasets/`、`weights/` 怎么填**：公开数据集与预训练权重凡能从官方或镜像源直接拉取的，一律在 Colab 云端下载并缓存到 Drive 这两个目录（同名已在就不重下）；不要从本机或国内服务器经代理中转上传，那样白耗代理流量、上传也慢。只有私有资产，或云端拿不到的，才从本地同步上传。
+**`datasets/`、`weights/` 怎么填**：公开资源在 Colab 云端直接下载并缓存，私有资产才上传，见「大文件传输选型」。
 
 ### 严禁放进 Google Drive 的内容与避坑规范
 - **不要直接从云盘 FUSE 目录 mmap 加载大模型权重（如 `.safetensors`）**：Google Drive FUSE 挂载对大文件随机 `mmap` 读取极易触发 `OSError` / I/O 报错或读取超时；请先将权重文件拷贝至容器本地热盘目录（如 `/content/work/weights/`）后再加载。
