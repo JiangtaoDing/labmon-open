@@ -324,6 +324,8 @@ Colab 本地盘 `/content` 读写快但回收即清零；Google Drive `/content/
                 └── DONE               # 最终完成标记
 ```
 
+**`datasets/`、`weights/` 怎么填**：公开数据集与预训练权重凡能从官方或镜像源直接拉取的，一律在 Colab 云端下载并缓存到 Drive 这两个目录（同名已在就不重下）；不要从本机或国内服务器经代理中转上传，那样白耗代理流量、上传也慢。只有私有资产，或云端拿不到的，才从本地同步上传。
+
 ### 严禁放进 Google Drive 的内容与避坑规范
 - **不要直接从云盘 FUSE 目录 mmap 加载大模型权重（如 `.safetensors`）**：Google Drive FUSE 挂载对大文件随机 `mmap` 读取极易触发 `OSError` / I/O 报错或读取超时；请先将权重文件拷贝至容器本地热盘目录（如 `/content/work/weights/`）后再加载。
 - **严禁放代码仓库（`.git/`）**：海量碎文件会拖垮 Drive FUSE 同步，且易产生冲突副本；代码按需打包/拉取到 `/content/work/src/`。
