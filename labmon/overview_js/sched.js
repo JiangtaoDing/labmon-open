@@ -294,7 +294,7 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
   return `<div class="pw-box${compact ? " compact" : ""}"${id ? ` id="${id}"` : ""}>${hd}${segBar(segs, {cls: `bar pool-wbar${compact ? " compact" : ""}`, tip: barTip})}<div class="pw-leg">${leg.join("")}</div></div>`;
 }
 
-// 算力池可视化辅助（#437、#548）：型号简写、项目归属人标签、逐卡归属、全池三行水位条、机架卡、紧凑待放行、池外候选轻量条
+// 算力池可视化辅助（#437、#548、#662）：型号简写、项目归属人标签、逐卡归属、全池四行水位条、机架卡、紧凑待放行、池外候选轻量条
 function poolProjLabel(pid) {
   const nm = pname(pid);
   const person = D?.proj_meta?.[pid]?.person;
@@ -468,6 +468,19 @@ function poolVramState(h, eh) {
   }
   return {totMb, usedMb, freeMb, byProj, otherMb, extMb, gpuCount: gs.length};
 }
+// 水位条分段按顺序累加、超过 100% 的截掉（显存、CPU、内存三行与机架卡共用）
+function poolClipSegs(raw) {
+  const segs = [];
+  let sum = 0;
+  for (const s of raw) {
+    if (sum >= 100) break;
+    const w = Math.min(s.w, 100 - sum);
+    if (w <= 0) continue;
+    sum += w;
+    segs.push({...s, w});
+  }
+  return segs;
+}
 function poolVramSegs(totMb, byProj, otherMb, extMb, showLabels) {
   if (!(totMb > 0)) return [];
   const raw = [];
@@ -488,16 +501,7 @@ function poolVramSegs(totMb, byProj, otherMb, extMb, showLabels) {
     raw.push({w, bg: "var(--muted)", cls: "hatch", label: showLabels ? `外部 ${mb2g(extMb)}G` : "",
       tip: `外部 / 保活 / 占位：${mb2g(extMb)} / ${mb2g(totMb)} GiB（${Math.round(Math.min(100, w))}%）`});
   }
-  const segs = [];
-  let sum = 0;
-  for (const s of raw) {
-    if (sum >= 100) break;
-    const w = Math.min(s.w, 100 - sum);
-    if (w <= 0) continue;
-    sum += w;
-    segs.push({...s, w});
-  }
-  return segs;
+  return poolClipSegs(raw);
 }
 function poolCpuState(h, eh) {
   if (!h.online || !eh?.status?.info) return null;
@@ -570,18 +574,45 @@ function poolCpuSegs(tot, hasUsed, byProj, otherN, otherBarCores, sysCores, unkn
     raw.push({w, bg: "var(--faint)", cls: "hatch", label: "",
       tip: `待采集（暂无实时用量）：${g1(unknownCores)} / ${g1(tot)} 核（${Math.round(Math.min(100, w))}%）`});
   }
-  const segs = [];
-  let sum = 0;
-  for (const s of raw) {
-    if (sum >= 100) break;
-    const w = Math.min(s.w, 100 - sum);
-    if (w <= 0) continue;
-    sum += w;
-    segs.push({...s, w});
-  }
-  return segs;
+  return poolClipSegs(raw);
 }
-function poolWaterBar(p, hostsById, cpuByHost, admin) {
+// 单台池主机的内存拆分（#662）：非占位在跑任务的实测 use.ram 按可见项目累加，他人与不可见项目合为他人占用，再经 memParts 逐机归一化
+function poolMemState(h, eh) {
+  const m = eh?.status?.info?.mem;
+  if (!h.online || !m || !(Number(m.limit) > 0)) return null;
+  const byProj = new Map();
+  let otherRam = 0, jobRam = 0;
+  for (const j of (eh.status.running || [])) {
+    if (j.hold) continue;
+    const r = Math.max(0, Number(j.use?.ram || 0));
+    if (!(r > 0)) continue;
+    jobRam += r;
+    if (!isOtherJob(j) && visibleProject(j.project)) byProj.set(j.project, (byProj.get(j.project) || 0) + r);
+    else otherRam += r;
+  }
+  const mp = memParts(m, jobRam);
+  for (const [pid, r] of byProj.entries()) byProj.set(pid, r * mp.scale);
+  return {...mp, byProj, otherRam: otherRam * mp.scale};
+}
+const POOL_CACHE_BG = "color-mix(in srgb, var(--muted) 32%, var(--card))";   // 页缓存：可回收，比「系统与其他」浅，又要和空闲底色分得开
+const poolMemSort = byProj => [...byProj.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+// 单机内存明细（全池内存行逐机悬停与机架卡内存栏悬停共用）
+const poolMemDets = M => [...poolMemSort(M.byProj).map(([pid, r]) => [poolProjLabel(pid), r]),
+  ["他人占用", M.otherRam], ["系统与其他", M.sys], ["页缓存", M.cache]].filter(([, r]) => r >= 0.05).map(([nm, r]) => `${nm} ${g1(r)}G`);
+function poolMemSegs(M) {
+  if (!(M.lim > 0)) return [];
+  const raw = [], pc = v => Math.round(Math.min(100, 100 * v / M.lim));
+  for (const [pid, r] of poolMemSort(M.byProj)) {
+    if (r < 0.05) continue;
+    const nm = poolProjLabel(pid);
+    raw.push({w: 100 * r / M.lim, bg: color(pid), tip: `${nm}：${g1(r)} / ${g1(M.lim)} GiB（${pc(r)}%）`});
+  }
+  if (M.otherRam >= 0.05) raw.push({w: 100 * M.otherRam / M.lim, bg: "var(--faint)", tip: `他人占用：${g1(M.otherRam)} / ${g1(M.lim)} GiB（${pc(M.otherRam)}%）`});
+  if (M.sys >= 0.05) raw.push({w: 100 * M.sys / M.lim, bg: "var(--muted)", tip: `系统与其他（保活、其他进程与内核）：${g1(M.sys)} / ${g1(M.lim)} GiB（${pc(M.sys)}%）`});
+  if (M.cache >= 0.05) raw.push({w: 100 * M.cache / M.lim, bg: POOL_CACHE_BG, tip: `页缓存：${g1(M.cache)} / ${g1(M.lim)} GiB（${pc(M.cache)}%）\n读写文件留下的，内核要内存时先回收；放行与内存闸门不算它`});
+  return poolClipSegs(raw);
+}
+function poolWaterBar(p, hostsById, cpuByHost, memByHost, admin) {
   let totGpus = 0, freeGpus = 0, mpsGpus = 0, gpuRunTot = 0;
   const allBs = [], allRaws = [], utilHostLines = [];
   let vramTotMb = 0, vramUsedMb = 0, vramFreeMb = 0, vramOtherMb = 0, vramExtMb = 0;
@@ -589,6 +620,7 @@ function poolWaterBar(p, hostsById, cpuByHost, admin) {
   let cpuTot = 0, cpuUsed = 0, cpuFree = 0, cpuUnknownTot = 0, hasCpuUsed = false;
   let cpuOtherN = 0, cpuOtherPureN = 0, cpuOtherBarCores = 0, cpuJobTot = 0, cpuPureN = 0, cpuSys = 0;
   const cpuByProj = new Map(), cpuHostLines = [];
+  const memAll = {lim: 0, used: 0, anon: 0, sys: 0, cache: 0, free: 0, otherRam: 0, byProj: new Map()}, memHostLines = [];
   let onlineN = 0;
   for (const h of p.hosts || []) {
     if (!h.online) continue;
@@ -695,6 +727,13 @@ function poolWaterBar(p, hostsById, cpuByHost, admin) {
       const pureNote = cpu.cpuJobN > 0 ? `；纯 CPU ${cpu.cpuJobN}` : "";
       cpuHostLines.push(`· ${hName}：${uTxt}${dets.length ? `（${dets.join("、")}${pureNote}）` : (cpu.cpuJobN > 0 ? `（纯 CPU ${cpu.cpuJobN}）` : "")}`);
     }
+    const mem = memByHost?.get(h.id);
+    if (mem) {
+      for (const k of ["lim", "used", "anon", "sys", "cache", "free", "otherRam"]) memAll[k] += mem[k];
+      for (const [pid, r] of mem.byProj.entries()) memAll.byProj.set(pid, (memAll.byProj.get(pid) || 0) + r);
+      const dets = poolMemDets(mem);
+      memHostLines.push(`· ${hName}：${g1(mem.used)} / ${g1(mem.lim)} GiB${dets.length ? `（${dets.join("、")}）` : ""}`);
+    }
   }
   // 1. GPU 利用率行（去保活全池吃满度）
   let utilRow = "";
@@ -782,9 +821,26 @@ function poolWaterBar(p, hostsById, cpuByHost, admin) {
   } else if (onlineN > 0) {
     cpuRow = `<div class="pool-wb-row pool-wb-cpu"><span class="pool-wb-lbl">CPU</span><div class="pool-wb-main"><div class="bar pool-bar pool-bar-cpu empty-bar" ${tip("在线主机暂未上报 CPU 配额或核数")}></div><div class="pool-leg pool-leg-cpu sm mut">暂无 CPU 数据</div></div></div>`;
   }
-  return `<div class="pool-wb">${utilRow}${vramRow}${cpuRow}</div>`;
+  // 4. 内存行（#662：在跑任务实测按项目 / 他人 + 系统与其他 + 页缓存 + 空闲，与主机页 memSegs 同一拆分 memParts）
+  let memRow = "";
+  if (memAll.lim > 0) {
+    const mLeg = [];
+    for (const [pid, r] of poolMemSort(memAll.byProj)) {
+      if (r < 0.05) continue;
+      mLeg.push(`<span><i class="dot" style="background:${color(pid)}"></i>${esc(poolProjLabel(pid))} <b class="num">${g1(r)}</b><span class="mut"> GiB</span></span>`);
+    }
+    if (memAll.otherRam >= 0.05) mLeg.push(`<span><i class="dot" style="background:var(--faint)"></i>他人占用 <b class="num">${g1(memAll.otherRam)}</b><span class="mut"> GiB</span></span>`);
+    if (memAll.sys >= 0.1) mLeg.push(`<span><i class="dot" style="background:var(--muted)"></i>系统与其他 <b class="num">${g1(memAll.sys)}</b><span class="mut"> GiB</span></span>`);
+    if (memAll.cache >= 0.1) mLeg.push(`<span><i class="dot" style="background:${POOL_CACHE_BG}"></i>页缓存 <b class="num">${g1(memAll.cache)}</b><span class="mut"> GiB</span></span>`);
+    mLeg.push(`<span class="pool-leg-free"><i class="dot free-dot"></i>空闲 <b class="num">${g1(memAll.free)}</b><span class="mut"> / ${g1(memAll.lim)} GiB</span></span>`);
+    const mHead = `全池在线内存：已用 ${g1(memAll.used)} / ${g1(memAll.lim)} GiB（${pct(memAll.used, memAll.lim) ?? 0}%），其中收不回 ${g1(memAll.anon)} GiB、页缓存 ${g1(memAll.cache)} GiB；空闲 ${g1(memAll.free)} GiB`;
+    memRow = `<div class="pool-wb-row pool-wb-mem"><span class="pool-wb-lbl">内存</span><div class="pool-wb-main">${segBar(poolMemSegs(memAll), {cls: "bar pool-bar pool-bar-mem", tip: [mHead, ...memHostLines].join("\n")})}<div class="pool-leg pool-leg-mem">${mLeg.join("")}</div></div></div>`;
+  } else if (onlineN > 0) {
+    memRow = `<div class="pool-wb-row pool-wb-mem"><span class="pool-wb-lbl">内存</span><div class="pool-wb-main"><div class="bar pool-bar pool-bar-mem empty-bar" ${tip("在线主机暂未上报内存数据")}></div><div class="pool-leg pool-leg-mem sm mut">暂无内存数据</div></div></div>`;
+  }
+  return `<div class="pool-wb">${utilRow}${vramRow}${cpuRow}${memRow}</div>`;
 }
-function poolRackCard(h, eh, cards, cpu, admin, now) {
+function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
   const canGo = !!eh;
   const goAttr = canGo ? ` data-go="${esc(DH.host(h.id))}" tabindex="0" role="button" aria-label="${esc(h.label || h.id)} 的主机详情"` : "";
   const dotBg = eh ? hostDot(eh) : h.returned ? "var(--faint)" : h.online ? "var(--ok)" : "var(--bad)";
@@ -825,7 +881,7 @@ function poolRackCard(h, eh, cards, cpu, admin, now) {
   } else {
     slotsHtml = `<div class="prc-empty sm mut">在线 · 空 ${h.free_gpus}/${h.gpus} 卡</div>`;
   }
-  let cpuHtml = "";
+  let cpuRowHtml = "", cpuTagsHtml = "", memRowHtml = "";
   if (h.online && cpu && cpu.tot > 0) {
     const cSegs = poolCpuSegs(cpu.tot, cpu.used != null, cpu.byProj, cpu.otherN, cpu.otherBarCores, cpu.sysCores, 0, false);
     const valTxt = `${cpu.used != null ? g1(cpu.used) : "—"}/${g1(cpu.tot)} 核`;
@@ -857,8 +913,15 @@ function poolRackCard(h, eh, cards, cpu, admin, now) {
       tags.push(`<span class="prc-ctag other" ${tip(opTip)}>他人纯 CPU ×${cpu.otherPureN}</span>`);
     }
     const cBar = segBar(cSegs, {cls: cpu.used != null ? "bar prc-cpu-bar" : "bar prc-cpu-bar empty-bar", tip: tipLines.join("\n")});
-    cpuHtml = `<div class="prc-cpu"><div class="prc-cpu-row"><span class="prc-cpu-lbl">CPU</span>${cBar}<span class="prc-cpu-val num">${valTxt}</span></div>${tags.length ? `<div class="prc-cpu-tags">${tags.join("")}</div>` : ""}</div>`;
+    cpuRowHtml = `<div class="prc-cpu-row"><span class="prc-cpu-lbl">CPU</span>${cBar}<span class="prc-cpu-val num">${valTxt}</span></div>`;
+    if (tags.length) cpuTagsHtml = `<div class="prc-cpu-tags">${tags.join("")}</div>`;
   }
+  // 单机内存栏（#662）：与 CPU 栏同框同高，分段同全池内存行
+  if (mem) {
+    const mTip = [`内存：${g1(mem.used)} / ${g1(mem.lim)} GiB（收不回 ${g1(mem.anon)}），空闲 ${g1(mem.free)} GiB`, ...poolMemDets(mem).map(x => `· ${x}`)];
+    memRowHtml = `<div class="prc-cpu-row"><span class="prc-cpu-lbl">内存</span>${segBar(poolMemSegs(mem), {cls: "bar prc-cpu-bar", tip: mTip.join("\n")})}<span class="prc-cpu-val num">${g1(mem.used)}/${g1(mem.lim)} G</span></div>`;
+  }
+  const cpuHtml = cpuRowHtml || memRowHtml ? `<div class="prc-cpu">${cpuRowHtml}${memRowHtml}${cpuTagsHtml}</div>` : "";
   // 紧凑项目摘要行（#548）：仅统计当前视图下后端放行的可见项目（在跑/排队），普通用户仅见本人项目，管理员在 #550 后可见全池各人项目
   let projsHtml = "";
   if (h.online && eh?.status) {
@@ -988,18 +1051,19 @@ function poolPage() {
     const modeTag = p.exclusive
       ? `<span class="badge b-mute" ${tip("独占模式：禁止向池内单台主机直投，请经算力池统一提交")}>独占 · 仅经 ${esc(p.host_id)}</span>`
       : `<span class="badge b-ok" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放 · 允许直投</span>`;
-    const cardsByHost = new Map(), cpuByHost = new Map();
+    const cardsByHost = new Map(), cpuByHost = new Map(), memByHost = new Map();
     for (const h of p.hosts || []) {
       const eh = hostsById.get(h.id);
       cardsByHost.set(h.id, poolCardStates(h, eh, showFull));
       cpuByHost.set(h.id, poolCpuState(h, eh));
+      memByHost.set(h.id, poolMemState(h, eh));
     }
     const shareAct = canPoolManage() ? `<button class="btn mini-btn" type="button" data-drw="${esc(DH.pool(p.id))}">调权重</button>` : "";
     const weightHtml = Array.isArray(p.shares) && p.shares.length
       ? poolWeightBar(p.shares, p.gpus, {compact: true, meName: ME?.name || "", actionHtml: shareAct}) : "";
-    const waterHtml = poolWaterBar(p, hostsById, cpuByHost, showFull);
+    const waterHtml = poolWaterBar(p, hostsById, cpuByHost, memByHost, showFull);
     const racksHtml = (p.hosts || []).length
-      ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), cpuByHost.get(h.id), showFull, now)).join("")}</div>`
+      ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), cpuByHost.get(h.id), memByHost.get(h.id), showFull, now)).join("")}</div>`
       : `<div class="empty">这个池里还没有配置主机。</div>`;
     const pPend = p.pending != null ? p.pending : pLists.length;
     const pNofit = p.nofit != null ? p.nofit : pLists.filter(v => v.nofit).length;

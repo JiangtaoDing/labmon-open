@@ -1226,6 +1226,89 @@ module.exports = function register(ctx) {
     has(hFall, "空闲 <b class=\"num\">95.0</b><span class=\"mut\"> / 160.0 GiB</span>", "仅摘要降级时应展示总显存与空闲显存");
   });
 
+  t("overview", "#662 算力池第四行内存水位：任务实测按项目 / 他人 + 系统与其他 + 页缓存 + 空闲，机架卡加内存栏，普通成员脱敏", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    // 单台池主机：内存上限 64 GiB，用量 40 GiB，收不回 30 GiB（页缓存 10 GiB）；
+    // 在跑：proj-a 8.0 GiB、proj-b 6.0 GiB、他人匿名 4.0 GiB、占位任务 1.0 GiB（不计入项目）→ 系统与其他 = 30 − 18 = 12 GiB，空闲 24 GiB
+    const hMem = {
+      id: "srv-mem", label: "srv-mem（内存）", pool_id: "shared", pool_label: "共有算力池", worker_up: true, error: null, lease_end: NOW + 48 * 3600,
+      status: {
+        t: NOW - 5,
+        info: {cpu_quota: 16, nproc: 32, cpu_used: 4.0, mem: {limit: 64.0, used: 40.0, anon: 30.0, src: "cgroup"},
+          gpus: [{i: 0, uuid: "GPU-M-0", name: "NVIDIA A100-SXM4-80GB", used: 2048, total: 81920, free: 79872, util: 50}]},
+        running: [
+          {project: "proj-a", name: "train", gpus: ["GPU-M-0"], pid: 101, hold: false, t0: NOW - 1200, use: {cores: 1.0, ram: 8.0, vram: 1024}},
+          {project: "proj-b", name: "prep", gpus: [], pid: 102, hold: false, t0: NOW - 900, use: {cores: 1.0, ram: 6.0}},
+          {other: true, project: null, name: null, gpus: [], hold: false, t0: NOW - 600, use: {cores: 1.0, ram: 4.0}},
+          {project: "proj-a", name: "_hold", gpus: [], hold: true, t0: NOW - 600, use: {cores: 0, ram: 1.0}},
+        ],
+        external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+      },
+      busy: [{i: 0, now: 50, m10: 50, h1: 50, cov: 3600}],
+    };
+    S.hosts = [hMem];
+    S.proj_meta = {"proj-a": {title: "实验 A", person: "Alice"}, "proj-b": {title: "实验 B", person: "Bob"}};
+    Object.assign(S.pool.pools[0], {online: 1, total: 1, gpus: 1, free_gpus: 0});
+    S.pool.pools[0].hosts = [{id: "srv-mem", label: hMem.label, online: true, returned: false, drain: false, deadline: false, gpus: 1, free_gpus: 0,
+      running: 3, queued: 0, until: null, lease_end: hMem.lease_end, util: 50.0, vram_used_mb: 2048, vram_total_mb: 81920}];
+    const memLeg = h => (h.match(/<div class="pool-leg pool-leg-mem">([\s\S]*?)<\/div><\/div><\/div>/) || [])[1] || "";
+
+    // 1. 管理员：各项目实测、他人、系统与其他、页缓存、空闲；占位任务不算进项目
+    const hAdmin = page(accCtx(S, ADMIN_ME), "#/pool");
+    clean(hAdmin, "#662 管理员算力池内存水位");
+    has(hAdmin, '<span class="pool-wb-lbl">内存</span>', "池顶应有内存行");
+    has(hAdmin, 'class="bar pool-bar pool-bar-mem"', "内存行应复用 segBar 细条");
+    const lA = memLeg(hAdmin);
+    has(lA, "8.0</b><span class=\"mut\"> GiB</span>", "proj-a 实测 8.0 GiB（不含占位任务）");
+    has(lA, "6.0</b><span class=\"mut\"> GiB</span>", "纯 CPU 任务 proj-b 6.0 GiB 也按项目拆");
+    has(lA, "Alice · ", "带 proj_meta 时标归属人");
+    has(lA, "他人占用 <b class=\"num\">4.0</b>", "他人任务 4.0 GiB");
+    has(lA, "系统与其他 <b class=\"num\">12.0</b>", "收不回 30 − 任务 18 = 12.0 GiB");
+    has(lA, "页缓存 <b class=\"num\">10.0</b>", "用量 40 − 收不回 30 = 页缓存 10.0 GiB");
+    has(lA, "空闲 <b class=\"num\">24.0</b><span class=\"mut\"> / 64.0 GiB</span>", "空闲 = 上限 − 用量");
+    has(tips(hAdmin), "全池在线内存：已用 40.0 / 64.0 GiB（63%），其中收不回 30.0 GiB、页缓存 10.0 GiB；空闲 24.0 GiB", "悬停总览");
+    has(tips(hAdmin), "· srv-mem（内存）：40.0 / 64.0 GiB（", "悬停逐机明细");
+    has(hAdmin, '<span class="prc-cpu-lbl">内存</span>', "机架卡应有内存栏");
+    has(hAdmin, '<span class="prc-cpu-val num">40.0/64.0 G</span>', "机架卡内存栏右侧写已用/上限");
+    // 与主机页同一拆分：memParts 是唯一实现
+    const mp = run(accCtx(S, ADMIN_ME), "memParts({limit: 64, used: 40, anon: 30}, 18)");
+    ok(mp.sys === 12 && mp.cache === 10 && mp.free === 24 && mp.jobCap === 18, "memParts 拆分不对：" + JSON.stringify(mp));
+
+    // 2. 普通成员（只见 proj-a）：proj-b 与匿名任务合为他人占用 10.0 GiB，零泄露
+    const SU = JSON.parse(JSON.stringify(S));
+    delete SU.proj_meta;
+    SU.projects = SU.projects.filter(p => p.id === "proj-a");
+    SU.colors = {"proj-a": "#7F77DD"};
+    if (SU.sched?.projects) SU.sched.projects = SU.sched.projects.filter(p => p.id === "proj-a");
+    if (SU.pool?.lists) SU.pool.lists = Object.fromEntries(Object.entries(SU.pool.lists).filter(([, v]) => v.project === "proj-a"));
+    delete SU.pool.pools[0].members;
+    const hUser = page(accCtx(SU, {...OWNER_ME, admin: false, own: ["proj-a"], pools: ["pool"], pool_member: true}), "#/pool");
+    clean(hUser, "#662 普通成员算力池内存水位");
+    const lU = memLeg(hUser);
+    has(lU, "8.0</b><span class=\"mut\"> GiB</span>", "普通成员看到本人 proj-a 8.0 GiB");
+    has(lU, "他人占用 <b class=\"num\">10.0</b>", "他人项目与匿名任务合并为他人占用 10.0 GiB");
+    ok(!hUser.includes("proj-b") && !hUser.includes("Bob") && !hUser.includes("prep"), "普通成员不得看到他人项目、归属人或任务名");
+
+    // 3. 任务实测合计超过收不回（采样时差）：按比例压回，系统与其他为 0，各段之和不超过上限
+    const SO = JSON.parse(JSON.stringify(S));
+    SO.hosts[0].status.info.mem = {limit: 64.0, used: 12.0, anon: 9.0, src: "cgroup"};
+    const hOver = page(accCtx(SO, ADMIN_ME), "#/pool");
+    clean(hOver, "#662 任务合计超过收不回");
+    const lO = memLeg(hOver);
+    has(lO, "4.0</b><span class=\"mut\"> GiB</span>", "proj-a 8 × 9/18 = 4.0 GiB");
+    has(lO, "3.0</b><span class=\"mut\"> GiB</span>", "proj-b 6 × 9/18 = 3.0 GiB");
+    has(lO, "他人占用 <b class=\"num\">2.0</b>", "他人 4 × 9/18 = 2.0 GiB");
+    ok(!lO.includes("系统与其他"), "压回后系统与其他应为 0，不写进图例");
+
+    // 4. 主机没上报内存：内存行写暂无，机架卡不画内存栏
+    const SN = JSON.parse(JSON.stringify(S));
+    delete SN.hosts[0].status.info.mem;
+    const hNo = page(accCtx(SN, ADMIN_ME), "#/pool");
+    clean(hNo, "#662 无内存数据");
+    has(hNo, "暂无内存数据", "没有内存数据时内存行写暂无");
+    ok(!hNo.includes('<span class="prc-cpu-lbl">内存</span>'), "没有内存数据时机架卡不画内存栏");
+  });
+
   ta("overview", "#448/#483 组内服务器侧栏平级子页、独立主机权限隔离、本人主机 worker 启停、Colab 子页与 #/me 收口", async () => {
     const S = JSON.parse(JSON.stringify(OV));
     const baseH = JSON.parse(JSON.stringify(OV.hosts[0]));

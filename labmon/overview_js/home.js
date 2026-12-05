@@ -847,6 +847,14 @@ function gpuSegs(h, g) {
   return {segs, mark};
 }
 
+// 一台主机内存的拆分（唯一实现，主机页 memSegs 与算力池 poolMemState 共用，#662）：
+// 收不回 = anon（老 worker 没有时退回 used）；任务实测合计封顶到收不回；系统与其他 = 收不回 − 任务；页缓存 = 用量 − 收不回；空闲 = 上限 − 用量
+function memParts(m, jobRam = 0) {
+  const lim = Math.max(0, Number(m?.limit) || 0), used = Math.max(0, Number(m?.used) || 0);
+  const anon = Math.max(0, Math.min(used, Number(m?.anon ?? used) || 0)), jr = Math.max(0, Number(jobRam) || 0);
+  const jobCap = Math.min(anon, jr);
+  return {lim, used, anon, jobCap, scale: jr > 0 ? jobCap / jr : 0, sys: anon - jobCap, cache: used - anon, free: Math.max(0, lim - used)};
+}
 function memSegs(h) {
   const m = h.status.info.mem, jobs = jobsOf(h).filter(j => j.use && (j.use.ram || j.acct));
   const segs = [], resvLines = [];
@@ -863,9 +871,9 @@ function memSegs(h) {
         : `${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est ? ramSrc(j.est) : ""}）`);
     }
   }
-  const anon = m.anon ?? m.used, rest = anon - jobs.reduce((a, j) => a + (j.use.ram || 0), 0);
-  if (rest > 0.2) segs.push(seg(100 * rest / m.limit, "var(--muted)", `其他进程与内核占用 ${g1(rest)} GiB`, "", "hatch"));
-  if (m.used - anon > 0.2) segs.push(seg(100 * (m.used - anon) / m.limit, "var(--line)", `页缓存 ${g1(m.used - anon)} GiB\n读写文件留下的，内核要内存时先回收；放行与内存闸门不算它`));
+  const mp = memParts(m, jobs.reduce((a, j) => a + (j.use.ram || 0), 0)), anon = mp.anon;
+  if (mp.sys > 0.2) segs.push(seg(100 * mp.sys / m.limit, "var(--muted)", `其他进程与内核占用 ${g1(mp.sys)} GiB`, "", "hatch"));
+  if (mp.cache > 0.2) segs.push(seg(100 * mp.cache / m.limit, "var(--line)", `页缓存 ${g1(mp.cache)} GiB\n读写文件留下的，内核要内存时先回收；放行与内存闸门不算它`));
   // 记账标线按放行口径（anon + sum(resv)）定位，不叠加页缓存
   const sumW = Math.min(100, segs.filter(x => x.w > 0).reduce((a, x) => a + x.w, 0));
   const acctRam = anon + resvSum, acctPct = m.limit ? Math.min(100, 100 * acctRam / m.limit) : 0;
