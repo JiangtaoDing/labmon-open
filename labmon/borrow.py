@@ -588,13 +588,14 @@ def _late_text(late: list[dict], why: str | None, user: bool = False) -> str:
     return f"；排着的 {sum(x['n'] for x in late)} 个任务在约定前跑不完、不会在这台放（{by}）：{late_do(why, user)}"
 
 
-def _say(st: dict, key: str, kind: str, hid: str, who: str | None, msg: str, evs: list, msgs: list) -> None:
-    """一件事只提醒一次（key 记在 warned 里）：进记录、弹通知。"""
+def _say(st: dict, key: str, kind: str, hid: str, who: str | None, msg: str, evs: list, msgs: list, *, push: bool = True) -> None:
+    """一件事只提醒一次（key 记在 warned 里）：进记录、弹通知（push=False 只进记录）。"""
     if key in st["warned"]:
         return
     st["warned"].append(key)
     evs.append({"kind": kind, "host": hid, "who": who, "msg": msg})
-    msgs.append(msg)
+    if push:
+        msgs.append(msg)
 
 
 def _back_has_gpu(back_kinds: list[str] | None, back: list[str], swap: bool) -> bool:
@@ -637,6 +638,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
         st.setdefault("warned", [])
         ws = (e.get("status") or {}) if e.get("worker_up") else {}      # worker 不在时不算“跑完了”
         run = [j for j in ws.get("running", []) if not j.get("hold")]
+        busy = bool(run or any(ln.get("jobs") for ln in ws.get("todo") or []))   # 我们在这台有任务在跑或在排：对方回来用才影响到用户（#646）
         late = late_jobs(ws)                         # 截止前跑不完、不会在这台放的（borrow_due 提醒附上，看板的 borrow_cut 告警按它认）
         g = ws.get("guest") or {}                    # worker 量的对方用量、超出预留的几项、内核杀了对方进程的时刻
         back = g.get("back") or ([f"PID {p.get('hpid')}（{p.get('comm') or 'labmon 之外'}）" for p in ws.get("gpu_procs") or [] if p.get("owner") == "other"]
@@ -649,7 +651,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
             late, back, back_kinds, tight = ((st.get("last") or {}).get(k) for k in ("late", "back", "back_kinds", "tight"))   # 免得 borrow_cut、borrow_back 消失再出现、labmon wait 重复叫醒
             late, back = late or [], back or []      # worker 不在时项目探针那边车道没有 held，沿用的 late 不会报出 borrow_cut
         who, name, msgs = b.get("holder") or "原使用人", e.get("label", hid), []
-        say = lambda key, kind, msg: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs)   # noqa: E731
+        say = lambda key, kind, msg, push=True: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs, push=push)   # noqa: E731
         hl = e.get("health") or {}                   # #171：掉线判定（health.link_step）+ 平台核对作业不在运行 → 按已停归还
         if not swap and hl.get("state") == "down" and FO.job_stopped(hid, after=b.get("since"), down_since=hl.get("since"))[0]:
             try:
@@ -673,7 +675,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
                 st["back"] = round(t)
                 st.setdefault("notify_at", {})["gpu" if _back_has_gpu(back_kinds, back, swap) else "cpu_ram"] = round(t)
             say(f"away:{aw['end']}", "borrow_back", f"{name} 上 {who} 说好 {fmt_time(aw['until'])} 前不用，现在回来了（{aw.get('why') or '在用'}）："
-                "恢复按预留借卡，超出的部分不再放新任务，" + ("正在跑的照常跑完" if run else "现在没有任务在跑") + f"；和 {who} 商量要不要现在还")
+                "恢复按预留借卡，超出的部分不再放新任务" + ("，正在跑的照常跑完" if run else ""), push=busy)   # 我们闲着：只进记录（#646）
         away_on = bool(b.get("away") and t < b["away"])   # 说好不用还有效：新出现的对方 GPU 进程连着两轮才算回来（worker），一轮的不提醒
         if ws and not st.get("returning"):
             _sync(hid, ovr, ws.get("overrides") or [], lease)
@@ -696,10 +698,10 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
             has_gpu = _back_has_gpu(back_kinds, back, swap)
             cat = "gpu" if has_gpu else "cpu_ram"
             _say_cool(st, cat, t, "borrow_back", hid, b.get("holder"), f"{name} 上" + (
-                f"有了别人的 GPU 进程（{'、'.join(back[:3])}）：不再放新任务，" if swap else
-                f" {who} 用得比预留多（{'；'.join(back[:3])}）：这部分不再放新任务，") + (
-                "正在跑的照常跑完" if run else "可以还了") + ("" if swap else f"；和 {who} 商量要不要现在还"),
-                evs, msgs, push=has_gpu)
+                f"有了别人的 GPU 进程（{'、'.join(back[:3])}）：不再放新任务" if swap else
+                f" {who} 用得比预留多（{'；'.join(back[:3])}）：这部分不再放新任务") + (
+                "，正在跑的照常跑完" if run else ""),
+                evs, msgs, push=has_gpu and busy)   # 我们在这台没任务在跑也没在排：只进记录，不推（#646）
         elif ws and not back:
             st["back"] = None
         if tight:

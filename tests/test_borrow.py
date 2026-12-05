@@ -242,11 +242,12 @@ class BorrowTest(Base):
         away = K.parse_time(self.server()["borrow_away"])
         ov = [{"kind": "guest", "target": None, "keep": dict(self.KEEP, away=round(away))},
               {"kind": "deadline", "target": "borrow", "at": K.parse_time(self.server()["borrow_until"])}]
-        e = self.host_entry(back=["卡 0：对方用 0.5 GiB 显存，借来时对方空着"], overrides=ov)
+        e = self.host_entry(running=[("x1", 5)], back=["卡 0：对方用 0.5 GiB 显存，借来时对方空着"], overrides=ov)
         e["status"]["guest"]["away"] = {"until": round(away), "end": round(t), "why": "卡 0 上有了对方的 GPU 进程"}
         self.keeps.clear()
         msgs, wake = B.check([e], t, ovr=self.ovr)
         self.assertTrue(any("说好" in m and "前不用，现在回来了（卡 0 上有了对方的 GPU 进程）" in m and "恢复按预留借卡" in m for m in msgs))
+        self.assertFalse(any("要不要现在还" in m for m in msgs))              # #646：不提示提前归还
         self.assertEqual(len(msgs), 1, msgs)                                  # 同一件事一条：不再另说“用得比预留多”
         self.assertNotIn("borrow_away", self.server())
         self.assertNotIn("away", self.keeps[-1])
@@ -603,12 +604,29 @@ class BorrowTest(Base):
         ov = [{"kind": "guest", "target": None, "keep": self.KEEP}, {"kind": "deadline", "target": "borrow", "at": K.parse_time(self.server()["borrow_until"])}]
         back = ["卡 0：对方用 5.0 GiB 显存，预留 2"]
         self.calls.clear()
-        msgs, wake = B.check([self.host_entry(back=back, overrides=ov)], t, ovr=self.ovr)
-        self.assertTrue(any("用得比预留多（卡 0" in m for m in msgs))
+        msgs, wake = B.check([self.host_entry(running=[("x1", 5)], back=back, overrides=ov)], t, ovr=self.ovr)
+        self.assertTrue(any("用得比预留多（卡 0" in m and "这部分不再放新任务" in m and "正在跑的照常跑完" in m for m in msgs))
         self.assertIn(f"borrow_back:{SID}:{self.ep()}", [w["key"] for w in wake])
-        msgs, _ = B.check([self.host_entry(back=back, overrides=ov)], t + 60, ovr=self.ovr)
+        msgs, _ = B.check([self.host_entry(running=[("x1", 5)], back=back, overrides=ov)], t + 60, ovr=self.ovr)
         self.assertFalse(any("用得比预留多" in m for m in msgs))             # 同一段只提醒一次
         self.assertEqual(self.calls, [])                                      # 预留没变：不重下指令
+
+    def test_check_back_no_early_return(self):
+        """#646：对方回来用时不再提示提前归还（“可以还了”“商量要不要现在还”），只说这部分不再放新任务；
+        我们在这台既没有任务在跑也没有排队时只进记录、不推给用户，wait 照报。"""
+        t = time.time()
+        self.begin(until=t + 86400)
+        ov = [{"kind": "guest", "target": None, "keep": self.KEEP}, {"kind": "deadline", "target": "borrow", "at": K.parse_time(self.server()["borrow_until"])}]
+        back = ["卡 0：对方用 5.0 GiB 显存，预留 2"]
+        msgs, wake = B.check([self.host_entry(back=back, overrides=ov)], t, ovr=self.ovr)
+        self.assertEqual(msgs, [])                                            # 闲着：不推
+        evs = [r for r in records() if r["kind"] == "borrow_back"]
+        self.assertEqual(len(evs), 1)
+        self.assertIn("这部分不再放新任务", evs[0]["msg"])
+        self.assertIn(f"borrow_back:{SID}:{self.ep()}", [w["key"] for w in wake])
+        for m in [r["msg"] for r in records()] + [w["msg"] for w in wake]:
+            self.assertNotIn("可以还了", m)
+            self.assertNotIn("要不要现在还", m)
 
     def test_check_tight_once(self):
         """快撞上限：提醒一次，说正在跑的照常跑完、要停和对方商量。"""
