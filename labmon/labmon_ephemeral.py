@@ -1610,9 +1610,10 @@ class EphemeralTracker:
                 deadline = min(deadline, time.monotonic() + self.degraded_budget) if deadline is not None else (
                     time.monotonic() + self.degraded_budget
                 )
+            build_t0 = time.monotonic()
             payload, acks = self._build_payload_acks(closing=closing)
-            if not closing:                             # 采样与发送预算分开：同步采样（nvidia-smi 慢）不吃掉发送的墙钟预算
-                deadline = time.monotonic() + max(0.05, float(budget_s))
+            if not closing and deadline is not None:    # 只补回同步采样（nvidia-smi 慢）用掉的时间；等锁已用的仍从预算里扣
+                deadline += time.monotonic() - build_t0
             retries = (1 if degraded else FINISH_RETRIES) if closing else 1
             per_try_timeout = (self.degraded_timeout if degraded else self.finish_timeout) if closing else self.push_timeout
             n_urls = len(self.urls)

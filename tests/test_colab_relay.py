@@ -397,6 +397,21 @@ class TestHeartbeatEntry(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(posted, ["http://a"])
 
+    def test_lock_wait_still_counts_against_caller_budget(self):
+        """heartbeat(within=剩余时间)：等在途心跳释放锁的时间仍从预算里扣（失败保修期、交棒确认的截止时间不被拉长）。"""
+        def slow_poster(url, token, payload, timeout=8.0):
+            time.sleep(2.0)
+            return 200, {"ok": True}
+
+        tr = self._tracker(["http://a"], slow_poster)
+        tr._push_lock.acquire()
+        threading.Timer(0.4, tr._push_lock.release).start()
+        t0 = time.monotonic()
+        code, _ = tr.heartbeat(within=0.5)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(code, 0)
+        self.assertLess(elapsed, 0.75, "等锁时间没算进预算：调用方剩余时间上限失效")
+
 
 class TestTrackerInjection(unittest.TestCase):
     def test_tracker_uses_injected_sampler_and_releaser(self):
