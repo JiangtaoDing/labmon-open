@@ -234,21 +234,27 @@ const laneState = l => ({
 let GROUPS = Object.fromEntries((D?.groups || []).map(g => [g.id, g]));
 const gcolor = id => GROUPS[id]?.color || "#888780";
 const badge = (t, c) => `<span class="badge ${c}">${esc(t)}</span>`;
-let JOBS_BY_LANE = new Map();
-function indexJobs(d) {
-  JOBS_BY_LANE = new Map();
-  for (const j of d?.jobs || []) {
-    let a = JOBS_BY_LANE.get(j.lane);
-    if (!a) JOBS_BY_LANE.set(j.lane, a = []);
-    a.push(j);
+let JOBS_BY_LANE = new Map(), ATT_BY_LANE = new Map();
+const byLane = xs => {
+  const m = new Map();
+  for (const x of xs || []) {
+    let a = m.get(x.lane);
+    if (!a) m.set(x.lane, a = []);
+    a.push(x);
   }
-}
+  return m;
+};
+function indexJobs(d) { JOBS_BY_LANE = byLane(d?.jobs); ATT_BY_LANE = byLane(d?.attempts); }     // 任务与失败的尝试（collect._attempts）按车道索引
 indexJobs(D);
 const jobsOf = lane => JOBS_BY_LANE.get(lane) || [];
 // 运行中、在车道之外的主机上跑的那一格（#100：清单搬走前那台放行的，在那台跑完，任务的 host 是那台）：时间线按格子实际在哪台分行（rowJobs），
 // 车道名后面标「在 X 上跑完」（jobLane）；主机不在本项目的主机表里的（那台已没有本项目的登记）只写 id
 const hostOf = id => D.hosts.find(h => h.id === id) || {id, label: id};
-const rowJobs = (l, hid) => l.shared ? (hid === l.host ? jobsOf(l.id) : []) : jobsOf(l.id).filter(j => (j.host || l.host) === hid);
+// 一条任务或失败的尝试画在时间线的哪一行（唯一判断，#649）：算力池共享清单（#581）是池那一组下一条稳定的逻辑车道，认领它的是哪台都画在池那一行；
+// 其余车道按实际跑的那台（x.host，#99、#100），没有就是车道所在主机
+const onRow = (l, hid, x) => l.shared ? hid === l.host : (x.host || l.host) === hid;
+const rowJobs = (l, hid) => jobsOf(l.id).filter(j => onRow(l, hid, j));
+const rowAtt = (l, hid) => (ATT_BY_LANE.get(l.id) || []).filter(x => onRow(l, hid, x));
 // 共享车道（#581）的运行行写认领它的那台；那台失联（frozen）时所有权冻结，确认它不在跑后由项目方 queue retry --force
 const awayText = j => !j.host ? "" : D.lanes.find(l => l.id === j.lane)?.shared
   ? `由 ${hostShort(hostOf(j.host))} 认领` + (j.frozen ? "（所在主机失联，所有权冻结）" : "") : `在 ${hostShort(hostOf(j.host))} 上跑完`;
@@ -804,14 +810,14 @@ function gapWhy(l, a, b, hb) {
   for (const w of waits.values()) {
     out.push({p: 5, t: w.t, short: "等待：" + w.why, text: `${ts(w.t)} 等待${w.name ? " " + w.name : ""}：${w.why}${w.n > 1 ? `（共 ${w.n} 次）` : ""}`});
   }
-  const fa = (D.attempts || []).filter(x => x.lane === l.id && x.t1 > a && x.t0 < b);
+  const fa = rowAtt(l, l.host).filter(x => x.t1 > a && x.t0 < b);
   if (fa.length) out.push({p: 5.5, t: Math.max(...fa.map(x => x.t1 || 0)), short: `${fa.length} 次失败`, text: `${fa.length} 次失败尝试：` + [...new Set(fa.map(x => x.name))].slice(0, 4).join("、") + (fa.length > 4 ? " 等" : "")});
   const seen = new Set();
   return out.sort((x, y) => (x.p - y.p) || ((y.t ?? y.t1 ?? 0) - (x.t ?? x.t1 ?? 0))).filter(x => !seen.has(x.text) && seen.add(x.text));
 }
 function laneGaps(l, js, hb) {
   const run = [...js.filter(j => j.status !== "queued" && j.start_ts).map(j => [j.start_ts, j.status === "running" ? NOW : j.end_ts || NOW]),
-    ...(D.attempts || []).filter(x => x.lane === l.id).map(x => [x.t0, x.t1])].sort((x, y) => x[0] - y[0]);
+    ...rowAtt(l, l.host).map(x => [x.t0, x.t1])].sort((x, y) => x[0] - y[0]);
   const gaps = [];
   let end = null;
   for (const [a, b] of run) {
@@ -911,13 +917,14 @@ function drawTimeline() {
   const showAll = LS.get("tlall", false), rows = [], used = new Set();
   const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
   let hidden = 0, hiddenDone = 0;
-  const att = D.attempts || [], extra = [...new Set([
+  const extra = [...new Set([
     ...D.lanes.filter(l => !l.pool).map(l => l.host),
     ...D.jobs.map(j => j.host),
-    ...att.map(j => j.host),
+    ...(D.attempts || []).map(j => j.host),
   ].filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
+  // 算力池伪主机那一组只放共享清单（#581）；整条交给池的清单跑过的按实际那台画（下面的 left），还没放的写在图下（poolLanes）
   const allShown = [...D.hosts.filter(h => !h.pool || D.lanes.some(l => l.shared && l.host === h.id)), ...extra].map(h => {
-    const lanes = D.lanes.filter(l => l.host === h.id && !l.missing), ran = (l, hid) => att.some(x => x.lane === l.id && (x.host || l.host) === hid && win(x.t0, x.t1));
+    const lanes = D.lanes.filter(l => l.host === h.id && !l.missing && (!h.pool || l.shared)), ran = (l, hid) => rowAtt(l, hid).some(x => win(x.t0, x.t1));
     const vis = [];
     for (const l of lanes) {
       const inWin = l.unfinished || rowJobs(l, h.id).some(j => win(jobT0(j), barT1(j))) || ran(l, h.id);
@@ -926,8 +933,9 @@ function drawTimeline() {
       else if (tlLockFlag(`lane:${h.id}:${l.id}`, inWin)) vis.push(l);
       else hidden++;
     }
-    // 清单已搬到别的主机、这台还在跑完手上那一格（#100），或交回算力池的清单在这台跑过、在跑的（#99）：照这条车道另起一行挂在这台下面，只画这台的那几格
-    const left = D.lanes.filter(l => l.host !== h.id && (rowJobs(l, h.id).length || att.some(x => x.lane === l.id && x.host === h.id)));
+    // 清单已搬到别的主机、这台还在跑完手上那一格（#100），或交回算力池的清单在这台跑过、在跑的（#99）：照这条车道另起一行挂在这台下面，只画这台的那几格；
+    // 算力池共享清单的任务与失败的尝试都画在池那一行（onRow），不在认领它的成员下另起一行（#649）
+    const left = D.lanes.filter(l => l.host !== h.id && (rowJobs(l, h.id).length || rowAtt(l, h.id).length));
     const away = left.filter(l => showAll || tlLockFlag(`away:${h.id}:${l.id}`, rowJobs(l, h.id).some(j => j.status === "running" || win(jobT0(j), barT1(j))) || ran(l, h.id)));
     hidden += left.length - away.length;
     return [h, [...vis, ...away.map(l => ({...l, away: h.id}))]];
@@ -1266,7 +1274,7 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
     }
   }
   // 失败的尝试（后来重跑成功的也留着）：车道底部细红条＋圆标，横向相距不到 14px 的合成一个标
-  const fa = (D.attempts || []).filter(x => x.lane === l.id && (x.host || l.host) === (l.away || l.host) && c.win(x.t0, x.t1)).sort((a, b) => a.t0 - b.t0), cs = [];
+  const fa = rowAtt(l, l.away || l.host).filter(x => c.win(x.t0, x.t1)).sort((a, b) => a.t0 - b.t0), cs = [];
   for (const x of fa) {
     const xa = c.cl(x.t0);
     s += `<rect x="${xa}" y="${y + h - 4}" width="${Math.max(2.5, c.cl(x.t1) - xa)}" height="3" rx="1" fill="var(--bad)"/>`;
@@ -1275,7 +1283,7 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
   }
   for (const m of cs) {
     c.seen.add("attempt");
-    const n = m.xs.length, list = m.xs.slice(0, 8).map(x => `${ts(x.t0)} ${x.name}（${dur(x.min * 60)}）`).join("\n");
+    const n = m.xs.length, list = m.xs.slice(0, 8).map(x => `${ts(x.t0)} ${x.name}（${dur(x.t1 - x.t0)}${l.shared && x.host ? ` · ${hostShort(hostOf(x.host))}` : ""}）`).join("\n");     // 时长按起止算（collect._attempts 只给 t0、t1）；共享清单的尝试画在池那一行，写是哪台
     s += attemptMark((m.x0 + m.x1) / 2, y + h - 6, n, `style="cursor:default" ${tip(`失败的尝试${n > 1 ? ` ${n} 次` : ""}（后来重跑成功的也留着）\n${list}${n > 8 ? `\n… 另 ${n - 8} 次` : ""}`)}`);
   }
   s += ephemeralTtlLine(hostOf(l.away || l.host), y, h, c, NOW);

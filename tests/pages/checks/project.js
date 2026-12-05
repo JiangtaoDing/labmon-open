@@ -1196,4 +1196,28 @@ module.exports = function register(ctx) {
     has(tips(tl), "算力池共享清单：池内各台逐行认领，全池同时最多 2 行", "行名悬停");
     has(tips(tl), "由 srv-a 认领（算力池共享清单，池内各台逐行认领）", "条的悬停");
   });
+  t("project", "#649 共享清单的失败尝试画在池那条逻辑车道上，不在认领它的成员下另起一行；池那一组不放整条交给池的清单", () => {
+    const d = J("project_shared.json"), sl = "ps/jobs/s.txt";
+    // srv-m：池成员，本项目在它上面没有自己的车道；srv-b：本项目另有车道的成员。两台都有共享清单的失败尝试
+    d.hosts.push({...d.hosts[0], id: "srv-m", label: "srv-m（池成员）", pool_id: "shared", pool_label: "共有算力池"});
+    d.attempts = [...d.attempts, {name: "sh_x", lane: sl, t0: NOW - 2.5 * H, t1: NOW - 2.5 * H + 90, host: "srv-m"},
+      {name: "sh_y", lane: sl, t0: NOW - 1.5 * H, t1: NOW - 1.5 * H + 60, host: "srv-b"}];
+    const A = pjCtx(d, EVN), rows = [];
+    run(A, "const __ts = tlShow; tlShow = (b, rs, o) => { __rows = rs.map(r => r.key); return __ts(b, rs, o); }");
+    for (const all of [false, true]) {
+      run(A, `LS.set("tlall", ${all}); TL.v = {a: ${-4 * H}, b: ${4 * H}}; drawTimeline()`);
+      const keys = run(A, "__rows"), tl = el(A, "tlbox").innerHTML;
+      clean(tl, "时间线");
+      ok(!keys.includes("host:srv-m"), `池成员只因共享清单的尝试不该单列一组（显示全部=${all}）：` + JSON.stringify(keys));
+      ok(keys.filter(k => k.endsWith(":" + sl)).length === 1 && keys.includes("lane:pool:" + sl), `共享清单只画池那一条（显示全部=${all}）：` + JSON.stringify(keys));
+      ok(!keys.includes("lane:pool:pq/jobs/p.txt"), `整条交给池的清单不画在池那一组（还没放的写在图下）：` + JSON.stringify(keys));
+      rows.push(tl);
+    }
+    const tp = tips(rows[1]);
+    // 尝试只有起止（collect._attempts），时长按 t1 - t0 算，不再写成「—」
+    const dx = run(A, "dur(90)"), dy = run(A, "dur(60)");
+    has(tp, `sh_x（${dx} · srv-m）`, "尝试画在池那条车道上，悬停写是哪台");
+    has(tp, `sh_y（${dy} · ${run(A, "hostShort(hostOf(\"srv-b\"))")}）`, "在别的成员上的尝试同样画在池那条车道上：" + (tp.match(/.{0,80}sh_y.{0,40}/) || [""])[0]);
+    ok(run(A, `rowAtt(D.lanes.find(l => l.id === "${sl}"), "srv-b").length`) === 0 && run(A, `rowAtt(D.lanes.find(l => l.id === "${sl}"), "pool").length`) === 2, "rowAtt 按 onRow 归到池那一行");
+  });
 };
