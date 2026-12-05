@@ -19,7 +19,7 @@ from fixtures import no_git_env  # noqa: E402
 class SettingsTest(unittest.TestCase):
     def test_session_start_hook(self):
         d = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
-        (entry,) = d["hooks"]["SessionStart"]
+        (entry,) = [e for e in d["hooks"]["SessionStart"] if not any("wait_hint.sh" in h["command"] for h in e["hooks"])]   # 查等待的那条见 test_issue_watch（#658）
         self.assertEqual(set(entry["matcher"].split("|")), {"compact", "resume"})
         (hook,) = entry["hooks"]
         out = subprocess.run(hook["command"], shell=True, capture_output=True, text=True, check=True, cwd=ROOT).stdout

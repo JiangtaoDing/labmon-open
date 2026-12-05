@@ -185,9 +185,10 @@ Issue、PR、评论、源码、测试夹具和 CI 输出均可公开阅读。只
 定档、合批也由主会话做（[「怎么开发」](#怎么开发)）。例外只有[第 0 档急修](#怎么开发)：维护者在场明说当场修时，主会话自己在 worktree 里改、测、推到 main，再按[部署步骤](#部署到本机看板)部署，事后在 Issue 上记一笔。
 PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `unbind_pr`，将其关掉），栏里只留没合并的。
 
-**总控的等待**（2026-11-09 维护者定，Issue #44；Issue #58 改成总控自己挂，不再另起值守会话）：总控在后台挂一个常驻等待，不靠转告也知道有新 Issue（如实验会话开的 `from-experiment`）与新报告。续接、应用重启后后台命令断了，总控重新挂上。
+**总控的等待**（2026-11-09 维护者定，Issue #44；Issue #58 改成总控自己挂，不再另起值守会话）：总控在后台挂一个常驻等待，不靠转告也知道有新 Issue（如实验会话开的 `from-experiment`）与新报告。续接、应用重启后后台命令断了，总控重新挂上；Claude 环境下 `.claude/settings.json` 的 SessionStart hook（`tools/wait_hint.sh`，启动、续接、压缩、清空之后都跑，只读本机进程表、不连网）会说等待在不在跑，没在跑就提醒总控重挂（#658）。
 
-- 在主 checkout 里后台跑 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`，用安装好的 `labmon` 和 [报告令牌](docs/api.md#问题报告)。输出不重定向。脚本每 5 分钟查仓库 Issue 与看板报告，任一路失败不影响另一条，连续失败满 1 小时才往 stderr 提示。首次运行把现有 Issue 记为已见，首次看到的报告照报。两路的已见列表分别落盘。
+- 在主 checkout 里后台跑 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`，用安装好的 `labmon` 和 [报告令牌](docs/api.md#问题报告)。输出不重定向。脚本每 5 分钟查仓库 Issue 与看板报告，任一路网络类失败不影响另一条，连续失败满 1 小时才往 stderr 提示；因新条目退出时，还在失败的那一路另在 stderr 说一句失败了多久。首次运行把现有 Issue 记为已见，首次看到的报告照报。没见过但已关的 Issue 直接记为已见、不报，停久了重挂只报还开着的。两路的已见列表分别落盘。
+- 看板不认报告令牌（无效、过期、吊销、作用域不够、令牌文件读不了；`labmon report --list` 退出码 4）时不重试：脚本打完本轮新条目，往 stderr 说原因与重建办法，**退出码 3**。总控按下一条不重挂，请维护者按 [docs/api.md「问题报告」](docs/api.md#问题报告) 重建令牌（令牌由维护者建），其间可先去掉 `--reports-token` 只挂 Issue 这一路。
 - 脚本退出码 0 时，总控先用相同命令重新挂上，再处理新 Issue（号、标题、标签与作者）与新报告（编号、报告人和时刻）。脚本非 0 或打出 Traceback 时**不重挂**，总控看最后几行查原因。
 - 等待只读报告元数据。凡捕获到新问题报告，或非维护者提交的新 GitHub Issue（如带 `needs-triage` 标签的外部 Issue），总控不直接建单或派开发，先按需派一只**只读分诊子代理（Triage）**（单条或同一批新条目一次审完即回收，不常驻；按角色表选轻量/常规只读档）做 4 步核查：
   1. **三处查重**：查公开仓库 open / 近期 closed Issue 与在途 PR；查本地私有分诊台账（`python3 -I tools/issue_watch.py triage find <关键词>` / `list`）；同批多条报告或 Issue 互查归并。

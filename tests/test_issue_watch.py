@@ -74,10 +74,11 @@ class WaitTest(unittest.TestCase):
         report = {"report_id": "R-" + "f" * 32, "reporter": "reporter", "t": 1000, "detail": "不回显"}
         with mock.patch.object(IW, "gh_issues", side_effect=RuntimeError("EOF")), \
                 mock.patch.object(IW, "board_reports", return_value=[report]) as board, \
-                contextlib.redirect_stdout(io.StringIO()) as out:
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(IW.wait(300, self.path, token), 0)
             self.assertIn(report["report_id"], out.getvalue())
             self.assertNotIn(report["detail"], out.getvalue())
+            self.assertIn("gh 这一路仍在失败", err.getvalue())
             board.assert_called_once_with(token)
             with mock.patch.object(IW, "_sleep", side_effect=Stop), self.assertRaises(Stop):
                 IW.wait(300, self.path, token)
@@ -149,12 +150,54 @@ class WaitTest(unittest.TestCase):
         self.assertNotIn("#5", out)
         self.assertEqual(IW.load_seen(self.path), {1, 5, 6, 7})
 
-    def test_closed_issue_is_marked(self):
+    def test_closed_unseen_issues_are_marked_not_reported(self):
+        """停久了重挂：没见过的已关 Issue 直接记为已见、不报，只报还开着的（#658）。"""
         IW.save_seen(self.path, {1})
-        rc, out, _, _ = self.run_wait([[issue(1), dict(issue(7), state="CLOSED"), dict(issue(8), state="OPEN")]])
+        closed = [dict(issue(n), state="CLOSED") for n in range(2, 200)]
+        rc, out, _, _ = self.run_wait([[issue(1), *closed, dict(issue(200), state="OPEN")]])
         self.assertEqual(rc, 0)
-        self.assertIn("#7（已关） [无标签]", out)
-        self.assertIn("#8 [无标签]", out)
+        self.assertEqual(out.splitlines(), ["1 个新 Issue：", "#200 [无标签] t — someone https://github.com/SmallSpider0/labmon-open/issues/200"])
+        self.assertEqual(IW.load_seen(self.path), set(range(1, 201)))
+
+    def test_only_closed_unseen_keeps_waiting(self):
+        IW.save_seen(self.path, {1})
+        rc, out, err, n = self.run_wait([[issue(1), dict(issue(2), state="CLOSED")], [issue(1), dict(issue(2), state="CLOSED")]])
+        self.assertIsNone(rc)
+        self.assertEqual((out, err), ("", ""))
+        self.assertEqual(IW.load_seen(self.path), {1, 2})
+
+    def test_report_token_denied_exits_at_once(self):
+        """看板不认报告令牌：不静默重试，打完本轮新 Issue 再说原因与重建办法，退出码 AUTH_RC（#658）。"""
+        IW.save_seen(self.path, {1})
+        token = self.path.with_name("reports.token")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(IW, "gh_issues", return_value=[issue(1), issue(9)]), \
+                mock.patch.object(IW, "board_reports", side_effect=IW.AuthFailed("[labmon] 令牌无效、已过期或已吊销")), \
+                mock.patch.object(IW, "_sleep", side_effect=Stop), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(IW.wait(300, self.path, token), IW.AUTH_RC)
+        self.assertNotEqual(IW.AUTH_RC, 0)
+        self.assertIn("#9", out.getvalue())
+        self.assertIn("令牌无效、已过期或已吊销", err.getvalue())
+        self.assertIn("--scope reports", err.getvalue())
+        self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
+
+    def test_exit_mentions_source_still_failing(self):
+        """因新 Issue 退出时，报告这一路还在失败要说一句，不被新 Issue 吞掉（#658）。"""
+        IW.save_seen(self.path, {1})
+        token = self.path.with_name("reports.token")
+        rounds = [[issue(1)], [issue(1)], [issue(1), issue(4)]]
+
+        def sleep(s):
+            self.t += s
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(IW, "gh_issues", side_effect=rounds), \
+                mock.patch.object(IW, "board_reports", side_effect=RuntimeError("读取报告退出码 3：[labmon] 连不上看板服务")), \
+                mock.patch.object(IW, "_sleep", sleep), mock.patch.object(IW, "_now", lambda: self.t), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(IW.wait(300, self.path, token), 0)
+        self.assertIn("#4", out.getvalue())
+        self.assertEqual(err.getvalue().strip(), "issue_watch：看板 这一路仍在失败（已 10 分钟）：读取报告退出码 3：[labmon] 连不上看板服务")
 
     def test_corrupt_state_counts_as_first_run(self):
         self.path.write_text("{not json")
@@ -176,10 +219,61 @@ class GhTest(unittest.TestCase):
             with mock.patch.object(IW.subprocess, "run", run), self.assertRaises(RuntimeError):
                 IW.gh_issues()
 
+    def test_board_reports_splits_auth_from_other_failures(self):
+        """labmon report --list 退出码 4 是令牌被拒（AuthFailed），别的非零是可重试的 RuntimeError，带 stderr 最后一行（#658）。"""
+        token = Path("/nonexistent/reports.token")
+        denied = subprocess.CompletedProcess([], 4, "", "[labmon] 令牌无效、已过期或已吊销\n")
+        with mock.patch.object(IW.subprocess, "run", return_value=denied), self.assertRaises(IW.AuthFailed) as e:
+            IW.board_reports(token)
+        self.assertIn("令牌无效", str(e.exception))
+        down = subprocess.CompletedProcess([], 3, "", "[labmon] 连不上看板服务（试过 x）\n")
+        with mock.patch.object(IW.subprocess, "run", return_value=down), self.assertRaises(RuntimeError) as e:
+            IW.board_reports(token)
+        self.assertNotIsInstance(e.exception, IW.AuthFailed)
+        self.assertIn("连不上看板服务", str(e.exception))
+
     def test_gh_ok(self):
         r = subprocess.CompletedProcess([], 0, json.dumps([issue(3)]), "")
         with mock.patch.object(IW.subprocess, "run", return_value=r):
             self.assertEqual([x["number"] for x in IW.gh_issues()], [3])
+
+
+class WaitHintHookTest(unittest.TestCase):
+    """SessionStart hook：启动、续接、压缩之后查本机等待在不在跑，只读进程表（#658）。pgrep 打桩，不看本机真进程。"""
+    ROOT = _P.parent.parent
+
+    def hook(self):
+        hooks = json.loads((self.ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        found = [h["command"] for e in hooks for h in e["hooks"] if "wait_hint.sh" in h["command"]]
+        self.assertEqual(len(found), 1)
+        matcher = next(e["matcher"] for e in hooks for h in e["hooks"] if "wait_hint.sh" in h["command"])
+        for src in ("startup", "resume", "compact"):
+            self.assertRegex(src, f"^(?:{matcher})$")
+        return found[0]
+
+    def run_hook(self, pgrep: str | None) -> str:
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "sh").symlink_to("/bin/sh")       # PATH 只放 sh 与打桩的 pgrep：不看本机真进程
+            if pgrep is not None:
+                stub = Path(d) / "pgrep"
+                stub.write_text("#!/bin/sh\n" + pgrep + "\n")
+                stub.chmod(0o755)
+            env = {"PATH": d, "CLAUDE_PROJECT_DIR": str(self.ROOT)}
+            r = subprocess.run(["/bin/sh", "-c", self.hook()], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return r.stdout
+
+    def test_not_running_says_how_to_rehang(self):
+        out = self.run_hook("exit 1")
+        self.assertIn("没有 tools/issue_watch.py wait 在跑", out)
+        self.assertIn("python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token", out)
+
+    def test_running_names_pids(self):
+        out = self.run_hook("[ \"$1\" = -f ] && [ \"$2\" = '^[^ ]*python[^ ]* .*issue_watch[.]py wait' ] && echo 4242 && echo 4343")
+        self.assertIn("在跑（进程 4242 4343）", out)
+
+    def test_no_pgrep(self):
+        self.assertIn("查不了", self.run_hook(None))
 
 
 class StatePathTest(unittest.TestCase):

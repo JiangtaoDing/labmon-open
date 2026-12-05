@@ -304,8 +304,8 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
             raise Failed(401, expired)
     try:
         tok = token(admin) if token_path is None else token_path.read_text(encoding="utf-8").strip()
-    except OSError as e:
-        raise Failed(0, f"读不了令牌文件 {token_path}：{e.strerror}") from e
+    except OSError as e:     # 指定的令牌文件读不了，和看板不认令牌一样是凭据问题（401），调用方按认证失败处理（#658）
+        raise Failed(401, f"读不了令牌文件 {token_path}：{e.strerror}") from e
     if tok:
         hd["Authorization"] = f"Bearer {tok}"
     try:

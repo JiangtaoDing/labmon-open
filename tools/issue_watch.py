@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """issue_watch：总控的常驻等待，本仓库出现新 Issue 或看板有新问题报告才退出（Issue #44）。
 
-    python3 -I tools/issue_watch.py wait [--every 300] [--reports-token 文件]   # 后台跑；有新 Issue 时打印每条并退出（退出码 0）
+    python3 -I tools/issue_watch.py wait [--every 300] [--reports-token 文件]   # 后台跑；有新 Issue 或新报告时打印每条并退出（退出码 0）
     python3 -I tools/issue_watch.py mark 48 49           # 把这几个号记为已见（自己 gh issue create 开的，紧接着跑）
     python3 -I tools/issue_watch.py seen                 # 列出已见的 Issue 号
     python3 -I tools/issue_watch.py forget 43 44         # 把这几个号标回未见（测试用：下一次 wait 会报它们）
     python3 -I tools/issue_watch.py triage add/list/find # 读写本地私有分诊台账（$LABMON_STATE/issue_watch/triage.jsonl）
 
 - 每 --every 秒用 `gh issue list --state all` 查一次，与已见列表比；没有新的就接着睡，什么都不输出。
-- 新 Issue 每条一行：号、标签、标题、作者、链接，已经关了的标“已关”；打印前先记为已见，下次不再报。
+- 新 Issue 每条一行：号、标签、标题、作者、链接；打印前先记为已见，下次不再报。没见过但已经关了的直接记为已见、不报
+  （停久了重挂不刷屏，#658）；报告没有“关闭”，照报。
 - 已见列表在状态根目录（labmon.state.state_root：$LABMON_STATE，缺省 ~/.local/state/labmon）的 issue_watch/<owner>--<name>.json，
   读写经 labmon.state；没有或写坏了当作首次运行：把现有 Issue 全记为已见、不报，接着等
   （成功返回空列表也初始化，支持刚创建、没有 Issue 的仓库）。
@@ -16,8 +17,11 @@
   （Issue #50）。所以 forget 只对下一次启动的 wait 生效，正在跑的那个内存里还记着。
 - mark 时还没有已见列表（首次 wait 之前）就什么都不写、退出码 0：首次 wait 会把那时现有的 Issue 全记为已见，
   这几个号自然在内；这时若只写这几个号，首次 wait 会把列表当成已有的，把其余现有 Issue 全当新的报。
-- gh 出错（网络、超时、输出不是 JSON）静默重试；连续失败满 FAIL_SAY 秒才往 stderr 打一行，接着等，不退出。
-- 报告经 labmon CLI 只读获取，另一份已见列表记报告编号。无令牌时只查 Issue。脚本自身支持 Python 3.8+。
+- gh 或读报告出错（网络、超时、输出不是 JSON）静默重试；连续失败满 FAIL_SAY 秒才往 stderr 打一行，接着等，不退出。
+  因新条目退出时，还在失败的那一路在 stderr 补一行失败了多久、原因，不被新条目吞掉（#658）。
+- 报告经 labmon CLI 只读获取（`labmon report --list`），另一份已见列表记报告编号。无令牌时只查 Issue。脚本自身支持 Python 3.8+。
+- 看板不认报告令牌（labmon 退出码 4：无效、过期、吊销、作用域不够、令牌文件读不了）不重试：打完本轮新条目，
+  往 stderr 说原因与重建办法，退出码 3（AUTH_RC）。总控按 AGENTS.md 非 0 不重挂，先换令牌（#658）。
 """
 from __future__ import annotations
 
@@ -37,6 +41,11 @@ REPO = "SmallSpider0/labmon-open"
 EVERY = 300          # 缺省多久查一次（秒）
 FAIL_SAY = 3600      # gh 连续失败多久才说一句（秒）；说过之后再满这么久才说下一句
 GH_TIMEOUT = 60
+LABMON_AUTH_RC = 4   # labmon report --list 认证失败的退出码（__main__.cmd_report）
+AUTH_RC = 3          # 本脚本因报告令牌被拒而退出的退出码
+TOKEN_FIX = ("重建报告令牌（docs/api.md「问题报告」）：在看板那台以服务账号跑 "
+             "labmon user token <管理员> --scope reports --name 等待 --out ~/.config/labmon/reports.token，"
+             "放到这台同一路径、权限 600，用 labmon report --list --token-file ~/.config/labmon/reports.token 核对后再重挂")
 TRIAGE_DECISIONS = (
     "ACCEPT_AUTO",
     "ACCEPT_NEED_APPROVAL",
@@ -48,6 +57,10 @@ TRIAGE_DECISIONS = (
 
 _now = time.time      # 测试打桩
 _sleep = time.sleep
+
+
+class AuthFailed(Exception):
+    """看板不认报告令牌：重试没用，要人换令牌。"""
 
 
 def state_file() -> Path:
@@ -95,8 +108,7 @@ def line(x: dict) -> str:
     labels = ",".join(l.get("name", "") for l in x.get("labels") or []) or "无标签"
     who = (x.get("author") or {}).get("login") or "?"
     url = x.get("url") or f"https://github.com/{REPO}/issues/{x['number']}"
-    closed = "（已关）" if x.get("state") == "CLOSED" else ""
-    return f"#{x['number']}{closed} [{labels}] {x.get('title', '')} — {who} {url}"
+    return f"#{x['number']} [{labels}] {x.get('title', '')} — {who} {url}"
 
 
 def merge_seen(path: Path, seen):
@@ -108,12 +120,17 @@ def merge_seen(path: Path, seen):
 
 
 def board_reports(token: Path) -> list:
-    """经已安装的 labmon 复用看板连接与认证。只接收固定格式的元数据。"""
+    """经已安装的 labmon 复用看板连接与认证。只接收固定格式的元数据。
+    令牌被拒（退出码 LABMON_AUTH_RC）抛 AuthFailed，别的失败抛 RuntimeError（带 labmon 的最后一行 stderr）。"""
     try:
         r = subprocess.run(["labmon", "report", "--list", "--token-file", str(token)],
                            capture_output=True, text=True, timeout=GH_TIMEOUT)
         if r.returncode:
-            raise RuntimeError(f"读取报告退出码 {r.returncode}")
+            last = (r.stderr or "").strip().splitlines()
+            why = last[-1] if last else f"退出码 {r.returncode}"
+            if r.returncode == LABMON_AUTH_RC:
+                raise AuthFailed(why)
+            raise RuntimeError(f"读取报告退出码 {r.returncode}：{why}")
         rows = json.loads(r.stdout)["reports"]
         if not isinstance(rows, list) or any(
                 not isinstance(e, dict)
@@ -133,11 +150,11 @@ def new_issues(path: Path, seen: set | None) -> tuple:
         seen = {x["number"] for x in issues}
         save_seen(path, seen)
         return [], seen
-    new = sorted((x for x in issues if x["number"] not in seen), key=lambda x: x["number"])
-    if new:
-        seen = merge_seen(path, seen | {x["number"] for x in new})
+    unseen = [x for x in issues if x["number"] not in seen]
+    if unseen:      # 已关的一并记为已见、不报：停久了重挂时只报还开着的（#658）
+        seen = merge_seen(path, seen | {x["number"] for x in unseen})
         save_seen(path, seen)
-    return new, seen
+    return sorted((x for x in unseen if x.get("state") != "CLOSED"), key=lambda x: x["number"]), seen
 
 
 def new_reports(path: Path, token: Path) -> list:
@@ -162,19 +179,22 @@ def wait(every: float, path: Path, report_token: Path | None = None) -> int:
     checks = [("gh", check_issues)]
     if report_token:
         checks.append(("看板", lambda: new_reports(path.with_name(path.stem + "-reports.json"), report_token)))
-    failed = {}
+    failed = {}       # source -> [开始失败的时刻, 上次说的时刻, 最近的原因]
     while True:
-        found = {}
+        found, denied = {}, None
         for source, check in checks:
             try:
                 found[source] = check()
+            except AuthFailed as e:
+                denied = e
             except RuntimeError as e:
                 t = _now()
-                since = failed.setdefault(source, t)
-                if t - since >= FAIL_SAY:
-                    print(f"issue_watch：{source} 已连续失败 {round((t - since) / 60)} 分钟，接着重试：{e}",
+                f = failed.setdefault(source, [t, t, e])
+                f[2] = e
+                if t - f[1] >= FAIL_SAY:
+                    print(f"issue_watch：{source} 已连续失败 {round((t - f[0]) / 60)} 分钟，接着重试：{e}",
                           file=sys.stderr, flush=True)
-                    failed[source] = t
+                    f[1] = t
             else:
                 failed.pop(source, None)
         if found.get("gh"):
@@ -185,7 +205,14 @@ def wait(every: float, path: Path, report_token: Path | None = None) -> int:
             print(f"{len(found['看板'])} 个新问题报告（到看板「记录」按编号查阅）：")
             for x in found["看板"]:
                 print(f"{x['report_id']} — {x['reporter']}，提交时间戳 {x['t']}")
+        if denied is not None:
+            print(f"issue_watch：看板不认报告令牌（{denied}），报告这一路停了，等待退出、别重挂。{TOKEN_FIX}",
+                  file=sys.stderr, flush=True)
+            return AUTH_RC
         if any(found.values()):
+            for source, (since, _, e) in failed.items():
+                print(f"issue_watch：{source} 这一路仍在失败（已 {round((_now() - since) / 60)} 分钟）：{e}",
+                      file=sys.stderr, flush=True)
             return 0
         _sleep(every)
 

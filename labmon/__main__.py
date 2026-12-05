@@ -823,7 +823,8 @@ def cmd_report(argv: list[str]) -> int:
     ap.add_argument("--project", help="项目 id，缺省取当前目录的 monitor.toml")
     ap.add_argument("--host", help="主机 id")
     ap.add_argument("--at", help="发生时刻，缺省只记录提交时间")
-    ap.add_argument("--list", action="store_true", help="供总控的等待读取报告编号、报告人和时间（JSON）")
+    ap.add_argument("--list", action="store_true", help="供总控的等待读取报告编号、报告人和时间（JSON）；"
+                                                        "退出码 4 是令牌不认或读不了（401/403），3 是连不上或看板别的拒绝")
     ap.add_argument("--token-file", type=Path, help="等待专用令牌文件，仅用于 --list")
     a = ap.parse_args(argv)
     if a.token_file and not a.list:
@@ -833,7 +834,10 @@ def cmd_report(argv: list[str]) -> int:
             ap.error("--list 不能和提交报告的参数同用")
         try:
             print(json.dumps(client.call("GET", "/api/reports", timeout=8, patience=0, token_path=a.token_file.expanduser() if a.token_file else None), ensure_ascii=False))
-        except (client.Failed, client.Unreachable) as e:
+        except client.Failed as e:      # 认证失败（令牌无效、过期、吊销、作用域不够、令牌文件读不了）退出码 4，等待脚本据此立刻停下（#658）
+            print(f"[labmon] {e}", file=sys.stderr)
+            return 4 if e.code in (401, 403) else 3
+        except client.Unreachable as e:
             print(f"[labmon] {e}", file=sys.stderr)
             return 3
         return 0

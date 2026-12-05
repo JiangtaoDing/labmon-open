@@ -128,6 +128,29 @@ class CallTest(_Base):
             self.assertEqual(M.main(["report", "triage", "R-abc", "duplicate", "--note", "重复"]), 0)
         self.assertEqual(hits2[0][2]["Authorization"], "Bearer admin-tok")
 
+    def test_report_list_exit_codes_split_auth_from_network(self):
+        """labmon report --list：令牌不认（401）、作用域不够（403）、令牌文件读不了退出码 4；连不上、备用看板退出码 3（#658）。"""
+        watcher = self.d / "reports.token"
+        watcher.write_text("watcher-token\n")
+        argv = ["report", "--list", "--token-file", str(watcher)]
+        cases = [((401, {"error": "令牌无效、已过期或已吊销"}), 4, "令牌无效、已过期或已吊销"),
+                 ((403, {"error": "这个令牌没有报告权限"}), 4, "没有报告权限"),
+                 ((409, {"error": "看板服务是备用", "standby": True}), 3, "备用")]
+        for reply, rc, said in cases:
+            base, _ = self.fake([reply])
+            self.servers(base)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(M.main(argv), rc, reply)
+            self.assertIn(said, err.getvalue())
+            self.assertNotIn("watcher-token", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(M.main(["report", "--list", "--token-file", str(self.d / "没有这个文件")]), 4)
+        self.assertIn("读不了令牌文件", err.getvalue())
+        self.servers(f"http://127.0.0.1:{closed_port()}")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(M.main(argv), 3)
+        self.assertIn("连不上看板服务", err.getvalue())
+
     def test_fallback_and_backoff(self):
         # 第一个地址连不上、第二个先 503 两次：做两遍也没事的 GET 依次试、退避 1、2 秒后拿到
         url, hits = self.fake([(503, {"error": "忙"}), (503, {}), (200, {"ok": 1})])
