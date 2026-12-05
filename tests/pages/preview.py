@@ -123,7 +123,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     ov, pj, rec, ev = (getattr(S, n) for n in KINDS[kind])
     snap = ov()
     out.mkdir(parents=True, exist_ok=True)
-    me = None
+    me = home = None
     if who:
         from labmon import config as CF, fleet as F, users as U
         ident, entry = who
@@ -145,6 +145,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         }
         with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
             acc = U.access(ident, snap) if ident.role != "admin" else None
+            home = U.view(ident, snap, home=True) if ident.role == "admin" else None   # 管理员总览的口径（#645）：首屏内联它，/overview.json?scope=home 也给它
             snap, me = U.view(ident, snap, acc), U.me(ident, entry)
             listing = U.listing(directory=True) if ident.role == "admin" else None
         from labmon import push as P
@@ -270,9 +271,11 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                 if NAME_RE.fullmatch(n):
                     (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False))
     fill = (lambda f: f.write_text(C.fill(f.read_text(), "ME", me))) if me else (lambda f: None)
-    C.write_page("overview.html", snap, out / "index.html", title="调度总览")
+    C.write_page("overview.html", home or snap, out / "index.html", title="调度总览")
     fill(out / "index.html")
     (out / "overview.json").write_text(json.dumps(snap, ensure_ascii=False))
+    if home:
+        (out / "overview-home.json").write_text(json.dumps(home, ensure_ascii=False))
     from labmon.records import cat_of
     rows = rec()                                    # 形状照 serve 的 /records.json：{rows, more, cats}（不按查询串筛，各分类的条数照实给）
     if who and (see := U.visible(ident, acc)):
@@ -304,6 +307,8 @@ class Handler(SimpleHTTPRequestHandler):
 
     def translate_path(self, path):
         p = urlsplit(path).path
+        if p == self.prefix + "/overview.json" and "scope=home" in urlsplit(path).query:    # 管理员总览的口径（#645）
+            return super().translate_path(self.prefix + "/overview-home.json")
         al = {self.prefix + k: self.prefix + v for k, v in self.ALIAS.items()}
         if p in al:
             return super().translate_path(al[p])

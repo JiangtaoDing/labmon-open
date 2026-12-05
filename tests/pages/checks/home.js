@@ -31,6 +31,33 @@ module.exports = function register(ctx) {
     ok(run(L, `regLeft(${args}).left`) === 3 && run(O, `regLeft(${args}).left`) === 3, "regLeft：lite 读 n、全量数 jobs");
     run(O, `delete D.hosts.find(x => x.id === "srv-a").status.todo`);
   });
+  ta("overview", "#645 管理员总览只看本人与无主项目：别人的在跑合成「他人占用」、不列别人的项目与任务；任务卡与项目表排在主机墙前；取数口径跟着底页走", async () => {
+    const OVH = ctx.J("overview_admin_home.json");
+    ok(OVH.scope === "home" && !OVH.access, "总览口径的快照带 scope、不带 access");
+    const X = ovCtx(OVH, RR), v = page(X, "#/");
+    clean(v, "#645 总览");
+    // 本人任务自己声明的依赖（悬停里的「等 proj-a 的 … 跑完」）是本人的信息，照留；正文里不出别人的项目与任务
+    ok(!v.includes("Alpha 实验"), "总览里不该有别人的项目标题");
+    for (const s of ["alpha_train_s1", "alpha_train_s2", "alpha_warm_s3"]) ok(!text(v).includes(s), "总览正文里不该有别人的任务 " + s);
+    has(v, "他人占用", "总览在跑表");
+    has(v, "beta_eval_s7", "本人的在跑照列");
+    const at = k => v.indexOf(`<b>${k}</b>`), [iT, iP, iH, iS] = ["任务", "项目", "主机", "调度"].map(at);
+    ok(iT >= 0 && iT < iP && iP < iH && iH < iS, `总览顺序应是 任务 → 项目 → 主机 → 调度：${[iT, iP, iH, iS]}`);
+    const vf = page(ovCtx(OV, RR), "#/pool");
+    has(vf, "Alpha 实验", "算力池页（全量口径）照旧列别人的项目");
+    // 取数：总览取 ?scope=home，换到算力池取全量；回到总览时同一轮采集的那份直接换上、不再等请求
+    X.FULLF = OV; X.FULLH = OVH;
+    run(X, `CALLS = []; fetch = u => { CALLS.push(u); const b = u.includes("scope=home") ? FULLH : FULLF;
+      return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => JSON.parse(JSON.stringify(b))}); }`);
+    await run(X, "poll()");
+    page(X, "#/pool");
+    ok(run(X, "D.scope") === "home", "全量还没取到时先用手上的画");
+    await run(X, "poll()");
+    ok(run(X, "JSON.stringify(CALLS)") === JSON.stringify(["overview.json?scope=home", "overview.json"]), "取数口径：" + run(X, "JSON.stringify(CALLS)"));
+    ok(run(X, "D.scope") === undefined && el(X, "view").innerHTML.includes("Alpha 实验"), "算力池页换成全量");
+    const back = page(X, "#/");
+    ok(run(X, "D.scope") === "home" && !back.includes("Alpha 实验") && run(X, "CALLS.length") === 2, "回到总览直接换上留着的总览口径");
+  });
   for (const tab of TABS) t("overview", `总览与主机页的记录卡：${tab}`, () => {
     O.RTAB = tab;
     for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) { const h = page(O, r); clean(h, r + " " + tab); if (tab === "events") has(h, 'class="rl', r); }

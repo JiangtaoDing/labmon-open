@@ -181,6 +181,9 @@ function alertsOf(h) {
   return out;
 }
 const allAlerts = () => D.hosts.flatMap(h => forUser(alertsOf(h)));
+// 一个共有池里全池放不下的待放清单条数（#645，侧栏、总览池卡与算力池页共用）：管理员快照每池带聚合的 nofit（含别人的，总览口径的 lists 只剩本人的），
+// 普通用户的快照没有，数本人还没放完的清单
+const poolNofit = p => p.nofit != null ? p.nofit : Object.values(D.pool?.lists || {}).filter(v => v.pool === p.id && !v.done && v.nofit).length;
 // CPU 被配额限流（worker 写的 throttle，#39；门槛只在 worker 的 thr_step、cpu_over，页面只读）：告警的那句、主机表与资源卡上限流比例的颜色与悬停
 const thrOver = th => th.over.map(o => `${pname(o.project)} 的 ${o.name} 实测 ${g1(o.cores)} 核（给 ${o.give} 核）`).join("、");
 function thrText(h) {
@@ -373,7 +376,7 @@ function navModel(r) {
   const hostState = h => h.ephemeral ? ephemeralState(h).label : h.lan_off ? "本机不在内网" : h.error ? (hostOpLabel(h) || "连不上") : !h.status || !h.worker_up ? wkDownWord(h) : hal(h) ? "有告警" : "正常";
   const top = [{k: "home", href: "#/", ico: icon("dash"), label: "总览", on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : "总览"}];
   if (D.pool?.pools?.length || D.pool?.error || (LIVE && ME?.admin)) {
-    const ps = D.pool?.pools || [], pbad = (D.pool?.error ? 1 : 0) + Object.values(D.pool?.lists || {}).filter(x => x.nofit).length;
+    const ps = D.pool?.pools || [], pbad = (D.pool?.error ? 1 : 0) + ps.reduce((a, p) => a + poolNofit(p), 0);
     const pPend = ps.reduce((a, p) => a + (p.pending || 0), 0), pFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), pGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
     top.push({k: "pool", href: "#/pool", ico: icon("zap"), label: "算力池", ab: "算力池", on: r.kind === "pool", bad: pbad,
       full: D.pool?.error ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，待放 ${pPend} 条` : "算力池：尚未配置共有型算力池",

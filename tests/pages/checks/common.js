@@ -285,7 +285,8 @@ module.exports = function register(ctx) {
     run(O2, spy + `collectNow(); collectNow(true); renewAct("reserve", "srv-a"); probeNow("srv-a")`);
     run(P2, spy + `collectNow()`);
     const got = C => run(C, "JSON.stringify(SF)");
-    ok(got(O2) === JSON.stringify([["collect", "POST", "application/json", "{}"], ["collect?fresh=1", "POST", "application/json", "{}"],
+    // 管理员在总览：立即采集带总览口径（#645）
+    ok(got(O2) === JSON.stringify([["collect?scope=home", "POST", "application/json", "{}"], ["collect?fresh=1&scope=home", "POST", "application/json", "{}"],
       ["renew/srv-a/reserve", "POST", "application/json", "{}"], ["fleet/probe/srv-a", "POST", "application/json", "{}"]]), "工作台：" + got(O2));
     ok(got(P2) === JSON.stringify([["collect", "POST", "application/json", "{}"]]), "项目页：" + got(P2));
   });
@@ -304,7 +305,7 @@ module.exports = function register(ctx) {
     await run(O, 'probeNow("srv-a")');
     ok(run(O, 'N === 2 && !PERR["srv-a"] && !PROBING'), "收响应前断开后没有自动恢复");
     run(O, `N = 0; R = 0; fetch = u => {
-      if (u === "overview.json") { R++; return Promise.resolve({ok: true, json: async () => D}); }
+      if (u.startsWith("overview.json")) { R++; return Promise.resolve({ok: true, json: async () => D}); }
       N++; return Promise.resolve({ok: true, json: async () => { throw new TypeError("Load failed"); }});
     };`);
     await run(O, 'probeNow("srv-a")');
@@ -327,7 +328,7 @@ module.exports = function register(ctx) {
     // 立即采集：连不上两次后连上，自动重试到成
     run(O, `SF = []; NOT = false; N = 0; fetch = u => { SF.push(u); return ++N <= 2 ? Promise.reject(new TypeError("Load failed")) : Promise.resolve({ok: true, json: () => Promise.resolve(JSON.parse(JSON.stringify(D)))}); }`);
     await run(O, "collectNow()");
-    ok(run(O, "SF.filter(u => u === 'collect').length") === 3 && run(O, "OFFLINE") === null && !run(O, "BUSY"), "立即采集没自动重试到成：" + run(O, "JSON.stringify([SF, OFFLINE])"));
+    ok(run(O, "SF.filter(u => u.startsWith('collect')).length") === 3 && run(O, "OFFLINE") === null && !run(O, "BUSY"), "立即采集没自动重试到成：" + run(O, "JSON.stringify([SF, OFFLINE])"));
     // 一直连不上：重试完说一句，不露原始报错
     run(O, `SF = []; ${NETFAIL}`); await run(O, "collectNow()");
     ok(run(O, "SF.length") === run(O, "NET_WAIT.length") + 1, "立即采集重试次数：" + run(O, "SF.length"));
@@ -401,7 +402,7 @@ module.exports = function register(ctx) {
       };
     `);
     await run(O, "poll()");
-    ok(run(O, "RENDERS") === 1 && run(O, 'ETAGS["overview.json"]') === '"ov-v1"', "首次 200 应记录 ETag 并重画");
+    ok(run(O, "RENDERS") === 1 && run(O, 'ETAGS["overview.json?scope=home"]') === '"ov-v1"', "首次 200 应记录 ETag 并重画（管理员在总览取总览口径，#645）");
     await run(O, "poll()");
     ok(run(O, "RENDERS") === 1, "304 不应触发重绘：" + run(O, "RENDERS"));
     ok(run(O, "CALLS[1][1]") === '"ov-v1"', "第二次轮询应带 If-None-Match：" + run(O, "JSON.stringify(CALLS)"));
@@ -422,7 +423,7 @@ module.exports = function register(ctx) {
     run(O, "document.hidden = false");
     fire(O, "visibilitychange", O.document);
     await new Promise(r => setImmediate(r));
-    ok(run(O, "CALLS.length") === 1 && run(O, "CALLS[0][0]") === "overview.json" && run(O, "CALLS[0][1]") === '"ov-v1"',
+    ok(run(O, "CALLS.length") === 1 && run(O, "CALLS[0][0]") === "overview.json?scope=home" && run(O, "CALLS[0][1]") === '"ov-v1"',
       "切回前台应立即带 If-None-Match 补拉一次：" + run(O, "JSON.stringify(CALLS)"));
     ok(run(O, "IVS.size") === 1 && [...O.IVS.values()][0].ms === 15000, "切回前台应恢复 15s 定时器");
     run(O, "document.hidden = true");

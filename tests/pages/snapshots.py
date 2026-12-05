@@ -1106,6 +1106,15 @@ def overview_user() -> dict:
                 Access({"proj-a", "proj-old"}, {"srv-a"}, {"srv-a"}))
 
 
+def overview_admin_home() -> dict:
+    """#645：管理员 boss 的总览口径（经真实 users.view(home=True) 产出）：只有本人的 proj-b，别人的在跑合成「他人占用」，调度卡与待放清单只留本人。"""
+    from unittest.mock import patch
+    from labmon import users as U
+    hosts = [{"id": "srv-a", "label": "主机 A", "users": ["amy"]}, {"id": "srv-b", "label": "主机 B"}]
+    with patch.object(U, "admin_projects", return_value={"proj-b"}), patch.object(U, "user_hosts", return_value=hosts):
+        return view(Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "k"), overview(), home=True)
+
+
 def overview_user_member() -> dict:
     """#211：绑定组内人员 OWNER 的普通用户快照（经真实 users.view 产出；非共有池成员，本人服务器与共享盘正常）。"""
     from unittest.mock import patch
@@ -1350,7 +1359,7 @@ def project_ephemeral() -> dict:
     return d
 
 
-EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
+EXTRA = {"overview_user": overview_user, "overview_admin_home": overview_admin_home, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "project_pool_back": project_pool_back, "events_overdue": project_events_overdue,
          "project_dense": project_dense, "overview_dense": overview_dense, "overview_lite": overview_lite, "project_many": project_many,

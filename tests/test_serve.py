@@ -5737,6 +5737,24 @@ class ServeLazyOverview528Test(unittest.TestCase):
                     self.assertIn("old_6d", [x["n"] for x in do7["occ"]["pub-1"]])
                     self.assertIn("alice_secret_5d", [x["n"] for x in do7["occ"]["pub-1"]], "#550 管理员在公共机 7 天占用保留真实他人任务名")
                     self.assertNotIn("他人占用", [x["n"] for x in do7["occ"]["pub-1"]])
+                    # #645 管理员总览口径：时间线、/overview.json、立即采集与首屏内联都只留本人与无主项目，他人合成「他人占用」；普通用户传了也一样
+                    dh7 = json.loads(self._req(lan, "/api/overview/occ.json?days=7&scope=home", tok=tok_boss)[2])
+                    self.assertIn("他人占用", [x["n"] for x in dh7["occ"]["pub-1"]])
+                    self.assertNotIn("alice_secret_5d", json.dumps(dh7, ensure_ascii=False))
+                    self.assertIn("old_6d", [x["n"] for x in dh7["occ"]["pub-1"]])
+                    st_h, _, b_h = self._req(lan, "/overview.json?scope=home", tok=tok_boss)
+                    ov_h = json.loads(b_h)
+                    self.assertEqual((st_h, ov_h["scope"], ov_h["occ_days"]), (200, "home", 2))
+                    self.assertNotIn("alice_secret", b_h.decode())
+                    self.assertNotIn("scope", json.loads(self._req(lan, "/overview.json", tok=tok_boss)[2]))
+                    self.assertNotIn("scope", json.loads(self._req(lan, "/overview.json?scope=home", tok=tok_alice)[2]))
+                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="done"):
+                        self.assertEqual(json.loads(self._req(lan, "/collect?fresh=1&scope=home", method="POST", tok=tok_boss, headers=hd_js, body=b"{}")[2])["scope"], "home")
+                    with mock.patch.object(srv_lan.overview, "collect_now", return_value="cached"):
+                        self.assertEqual(json.loads(self._req(lan, "/collect?scope=home", method="POST", tok=tok_boss, headers=hd_js, body=b"{}")[2])["scope"], "home")
+                    html_b = self._req(lan, "/", tok=tok_boss)[2].decode()
+                    self.assertIn('"scope":"home"', html_b)
+                    self.assertNotIn("alice_secret", html_b)
                     # days 钳位：0→1、99→7、NaN/abc/inf→7、3.5→3.5
                     self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=0", tok=tok_boss)[2])["days"], 1.0)
                     self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=99", tok=tok_boss)[2])["days"], 7.0)
@@ -6080,7 +6098,8 @@ class ServeMemCache530Test(unittest.TestCase):
                         for c in all_caches:
                             c.clear()
 
-                    # 连续 5 轮采集（每轮 snap_sig / ps_sig / rec_sig 均变化）：所有单用户单路由缓存 len 恒保持为 1（_HTML_CACHE 覆盖 / 与 /p/pa/ 恒为 2）
+                    # 连续 5 轮采集（每轮 snap_sig / ps_sig / rec_sig 均变化）：所有单用户单路由缓存 len 恒保持为 1（_HTML_CACHE 覆盖 / 与 /p/pa/ 恒为 2；
+                    # 管理员的总览口径与全量口径各占一格（#645：/ 内联总览口径），_OVERVIEW_CACHE 与 _OVERVIEW_OCC_CACHE 恒为 2）
                     for r in range(5):
                         write_round(r)
                         self.assertEqual(self._req(lan, "/overview.json", tok=tok_boss)[0], 200)
@@ -6090,17 +6109,19 @@ class ServeMemCache530Test(unittest.TestCase):
                         self.assertEqual(self._req(lan, "/p/pa/events.json?days=7", tok=tok_boss)[0], 200)
                         self.assertEqual(self._req(lan, "/records.json?limit=50", tok=tok_boss)[0], 200)
                         self.assertEqual(self._req(lan, "/api/overview/occ.json?days=7", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/overview.json?scope=home", tok=tok_boss)[0], 200)
+                        self.assertEqual(self._req(lan, "/api/overview/occ.json?days=7&scope=home", tok=tok_boss)[0], 200)
                         self.assertEqual(self._req(lan, "/api/disk/detail.json", tok=tok_boss)[0], 200)
                         self.assertEqual(self._req(lan, "/api/host/pub-1/series.json", tok=tok_boss)[0], 200)
 
                     with SV._RESP_CACHE_LOCK:
-                        self.assertEqual(len(SV._OVERVIEW_CACHE), 1)
+                        self.assertEqual(len(SV._OVERVIEW_CACHE), 2)
                         self.assertEqual(len(SV._PROJ_SNAP_CACHE), 1)
                         self.assertEqual(len(SV._HTML_CACHE), 2)   # overview + page
                         self.assertEqual(len(SV._RECORDS_CACHE), 1)
                         self.assertEqual(len(SV._EVENTS_RESP_CACHE), 1)
                         self.assertEqual(len(SV._HOST_SERIES_CACHE), 1)
-                        self.assertEqual(len(SV._OVERVIEW_OCC_CACHE), 1)
+                        self.assertEqual(len(SV._OVERVIEW_OCC_CACHE), 2)
                         self.assertEqual(len(SV._DISK_DETAIL_CACHE), 1)
                         # 验证大响应在缓存中确实仅存 gz（raw=None）
                         ov_packed = next(iter(SV._OVERVIEW_CACHE.values()))[1]
@@ -6138,7 +6159,7 @@ class ServeMemCache530Test(unittest.TestCase):
                     self.assertIn(b'"entry": "public"', b_pub)
                     self.assertIn(b'"entry": "lan"', b_lan)
                     with SV._RESP_CACHE_LOCK:
-                        self.assertEqual(len(SV._OVERVIEW_CACHE), 2)   # boss + alice
+                        self.assertEqual(len(SV._OVERVIEW_CACHE), 3)   # boss 全量 + boss 总览口径（#645）+ alice
                         self.assertEqual(len(SV._HTML_CACHE), 3)       # boss-lan-ov + boss-lan-page + boss-pub-ov
                 finally:
                     srv_pub.shutdown()

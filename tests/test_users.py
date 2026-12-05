@@ -1726,12 +1726,8 @@ class AdminIsolation479Test(UsersBase):
         for k in ("offers", "pool_heads", "reg_idle", "dep_miss"):
             self.assertNotIn(k, v_adm["hosts"][0]["status"])
 
-    def test_admin_pool_vis_550_no_cross_contamination_and_immutable_snap(self):
-        """#550：同进程同快照下管理员与普通用户交替调用 view() / view_occ()（正反两序）：
-        - 管理员看到公共/算力池主机他人项目明细 + colors + proj_meta，隐藏他人私有主机，日常防打扰边界不变；
-        - 普通用户严格脱敏为「他人占用」、绝不含他人项目 ID/标题/任务名/proj_meta；
-        - 共享 snap 全程零原地修改。"""
-        import copy
+    def _pool_vis_snap(self):
+        """#550/#645 共用：管理员 boss、普通用户 alice/bob；池机 pool-1 上三人各有任务，ext-bob 是 bob 的私有机。返回 (boss, alice, bob, snap)。"""
         from labmon import config as CF, projects as PJ
         self.admin()
         fixtures.add_account("alice", "user", "boss", t=T0, person="ALICE")
@@ -1817,6 +1813,15 @@ class AdminIsolation479Test(UsersBase):
                 },
             },
         }
+        return boss, alice, bob, snap
+
+    def test_admin_pool_vis_550_no_cross_contamination_and_immutable_snap(self):
+        """#550：同进程同快照下管理员与普通用户交替调用 view() / view_occ()（正反两序）：
+        - 管理员看到公共/算力池主机他人项目明细 + colors + proj_meta，隐藏他人私有主机，日常防打扰边界不变；
+        - 普通用户严格脱敏为「他人占用」、绝不含他人项目 ID/标题/任务名/proj_meta；
+        - 共享 snap 全程零原地修改。"""
+        import copy
+        boss, alice, bob, snap = self._pool_vis_snap()
         orig = copy.deepcopy(snap)
 
         # 顺序 1：先管理员后普通用户（lite=True 与 lite=False + view_occ）
@@ -1860,6 +1865,72 @@ class AdminIsolation479Test(UsersBase):
             self.assertNotIn(leak, vu_dump, f"普通用户 view 绝不能泄露 {leak}")
             self.assertNotIn(leak, vo_u_dump, f"普通用户 view_occ 绝不能泄露 {leak}")
         self.assertEqual([x["n"] for x in vo_u["occ"]["pool-1"]], ["他人占用", "alice_run_secret"])
+
+    def test_admin_home_scope_only_own_645(self):
+        """#645：管理员总览口径（home=True）与普通用户同一条脱敏路径：
+        - 他人在跑变匿名占位（卡位、显存留着），等待、推演、已完成、队列、记账只剩本人；时间线他人段脱敏，sched / pool.lists / regs 只留本人；
+        - 不含他人项目 ID、标题、任务名；proj_meta、colors 只剩出现过的本人项目；带 scope="home"，不带 access；
+        - 全量口径（home=False）不变；view_occ(home=True) 与之同口径；共享 snap 不被改。"""
+        import copy
+        boss, alice, _, snap = self._pool_vis_snap()
+        snap["sched"]["projects"][0]["paused"] = {"hosts": ["pool-1", "ext-bob"], "by": {"pool-1": "boss", "ext-bob": "boss"}}
+        orig = copy.deepcopy(snap)
+        vh = U.view(boss, snap, lite=True, home=True)
+        voh = U.view_occ(boss, snap, days=7, home=True)
+        vf = U.view(boss, snap, lite=True)
+        self.assertEqual(snap, orig)
+        self.assertEqual(vh["scope"], "home")
+        self.assertNotIn("scope", vf)
+        self.assertNotIn("access", vh)
+        h = vh["hosts"][0]
+        self.assertEqual([h["id"] for h in vh["hosts"]], ["pool-1"])
+        self.assertEqual([j.get("name") for j in h["status"]["running"]], ["boss_run", None])
+        anon = h["status"]["running"][1]
+        self.assertTrue(anon["other"])
+        self.assertEqual((anon["gpus"], anon["use"]), (["G1"], {"vram": 12288}))
+        self.assertEqual(h["status"]["waiting"], [])
+        self.assertEqual(h["status"]["plan"]["lanes"], [])
+        self.assertEqual([r["name"] for r in h["done"]], ["boss_done"])
+        self.assertEqual(set(h["status"]["share"]["use"]), {"p-boss"})
+        self.assertEqual(h["status"]["share"]["use_total"], 14.0)
+        self.assertEqual([p["id"] for p in vh["sched"]["projects"]], ["p-boss"])
+        self.assertEqual(vh["sched"]["people_n"], 3)
+        self.assertEqual(vh["sched"]["projects"][0]["paused"]["hosts"], ["pool-1"])      # 看不到的主机引用照样裁掉
+        self.assertEqual(vh["pool"]["lists"], {})
+        self.assertEqual(vh["pool"]["pools"][0]["nofit"], 1)                              # 聚合数照全池算
+        self.assertEqual(vh["regs"][0]["queues"], [{"project": "p-boss", "root": "/b", "jobs": "q.txt"}])
+        for occ in (vh["occ"]["pool-1"], voh["occ"]["pool-1"]):
+            self.assertEqual([x["n"] for x in occ], ["boss_run", "他人占用"])
+        self.assertEqual(set(vh["colors"]), {"p-boss"})
+        self.assertEqual(set(vh["proj_meta"]), {"p-boss"})
+        dump = json.dumps([vh, voh], ensure_ascii=False)
+        for leak in ("p-alice", "爱丽丝视觉", "alice_run_secret", "alice_done", "p-bob", "鲍勃语音", "bob_wait_secret", "bob_priv_only", "ext-bob"):
+            self.assertNotIn(leak, dump, f"管理员总览口径不该带 {leak}")
+        # 全量口径照旧：算力池页、主机页用它
+        self.assertEqual([j["name"] for j in vf["hosts"][0]["status"]["running"]], ["boss_run", "alice_run_secret"])
+        self.assertEqual([p["id"] for p in vf["sched"]["projects"]], ["p-boss", "p-alice", "p-bob"])
+        self.assertEqual(set(vf["pool"]["lists"]), {"/a|q.txt", "/b2|q.txt"})
+        # 普通用户传 home 也一样（本来就只有本人的）
+        acc = U.access(alice, snap)
+        self.assertEqual(U.view(alice, snap, acc, lite=True, home=True), U.view(alice, snap, acc, lite=True))
+
+    def test_clean_occ_merges_adjacent_anon_645(self):
+        """#645：他人占位同一组卡、同一状态首尾相接（间隔不超过 OCC_ANON_GAP_S）的并成一段；在跑的、本人的、隔得远的、换了卡的不并。"""
+        g = U.OCC_ANON_GAP_S
+        rows = [{"p": "x", "n": "a", "t0": 0, "t1": 100, "g": [0], "st": "done"},
+                {"p": "y", "n": "b", "t0": 100 + g, "t1": 300, "g": [0], "st": "done"},
+                {"p": "x", "n": "c", "t0": 301 + 2 * g, "t1": 900, "g": [0], "st": "done"},
+                {"p": "x", "n": "d", "t0": 900, "t1": 950, "g": [1], "st": "done"},
+                {"p": "me", "n": "m", "t0": 950, "t1": 960, "g": [0], "st": "done"},
+                {"p": "x", "n": "e", "t0": 960, "t1": 1000, "g": [0], "st": "run"},
+                {"p": "x", "n": "f", "t0": 1000, "t1": 1100, "g": [0], "st": "run"},
+                {"p": "x", "n": "p1", "t0": 1100, "t1": 1200, "g": [0], "st": "plan"},
+                {"p": "x", "n": "p2", "t0": 1200, "t1": 1300, "g": [0], "st": "plan"}]
+        out = U.clean_occ({"h": rows}, {"me"})["h"]
+        self.assertEqual([(x["n"], x["t0"], x["t1"], x["st"]) for x in out],
+                         [("他人占用", 0, 300, "done"), ("他人占用", 301 + 2 * g, 900, "done"), ("他人占用", 900, 950, "done"),
+                          ("m", 950, 960, "done"), ("他人占用", 960, 1000, "run"), ("他人占用", 1000, 1100, "run"), ("他人占用", 1100, 1300, "plan")])
+        self.assertEqual(rows[0]["t1"], 100)                                             # 不改入参
 
     def test_admin_shared_personal_host_desensitized_and_sched_occ_scope_550(self):
         """#550 复审回归：

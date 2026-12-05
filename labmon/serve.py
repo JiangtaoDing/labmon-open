@@ -41,8 +41,8 @@
 
 路由：
     /                       全局调度页：各主机现读的容量与各任务用量（读 worker 的状态，只读），并列出全部项目
-    /overview.json          全局页的数据，页面每 15 秒取一次
-    POST /collect[?fresh]   立即重读一次各主机（project 或 deploy 作用域），返回全局快照；离上一轮不到 MIN_GAP 秒时不采，返回现有快照并带 "cached": true；
+    /overview.json[?scope=home]  全局页的数据，页面每 15 秒取一次；scope=home 是管理员总览的口径（只列本人与无主项目，他人合成「他人占用」，#645），首屏 / 给管理员内联的就是它
+    POST /collect[?fresh][&scope=home]   立即重读一次各主机（project 或 deploy 作用域），返回全局快照；离上一轮不到 MIN_GAP 秒时不采，返回现有快照并带 "cached": true；
                             带 fresh（页面刚改了配置或状态）不受 MIN_GAP 限制，且等请求之后才开始的那一轮
     /p/<id>/                看板（id 是登记的项目 id）
     /p/<id>/snapshot.json   快照，页面每 15 秒取一次、原地更新
@@ -265,16 +265,23 @@ def _vis_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int] | None = None)
     return lkey, ver
 
 
-def _overview_packed(who: U.Ident) -> _Packed | None:
-    """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528/#530）。"""
+def _home_scope(who: U.Ident, path: str) -> bool:
+    """请求要不要管理员总览的口径（`?scope=home`，#645）：只对管理员有意义，普通用户的快照本来就只有本人的。"""
+    return who.role == "admin" and parse_qs(urlsplit(path).query).get("scope", [""])[0] == "home"
+
+
+def _overview_packed(who: U.Ident, home: bool = False) -> _Packed | None:
+    """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528/#530）。
+    home：管理员总览的口径（users.view(home=True)，#645），进稳定逻辑键，两份各占一格、互不覆盖。"""
     f = state_dir() / "snapshot.json"
     snap_sig = file_sig(f)
     if snap_sig is None:
         return None
     lkey, ver = _overview_cache_parts(who, snap_sig)
+    lkey = (*lkey, home)
     packed = _ver_cache_get(_OVERVIEW_CACHE, lkey, ver)
     if packed is None:
-        raw = json.dumps(U.view(who, live_snapshot(), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(U.view(who, live_snapshot(), lite=True, home=home), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         packed = _pack_response(raw)
         if file_sig(f) == snap_sig:
             _ver_cache_put(_OVERVIEW_CACHE, lkey, ver, packed, _OVERVIEW_CACHE_MAX)
@@ -2022,11 +2029,12 @@ class Handler(BaseHTTPRequestHandler):
                         days = max(1.0, min(7.0, d))
                 except (ValueError, TypeError):
                     pass
+            home = _home_scope(who, self.path)
             vis_lkey, ver = _vis_cache_parts(who, snap_sig)
-            lkey = (vis_lkey, round(days, 3))
+            lkey = (vis_lkey, round(days, 3), home)
             packed = _ver_cache_get(_OVERVIEW_OCC_CACHE, lkey, ver)
             if packed is None:
-                raw = json.dumps(U.view_occ(who, snapshot(), days=days), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                raw = json.dumps(U.view_occ(who, snapshot(), days=days, home=home), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 packed = _pack_response(raw)
                 if file_sig(f) == snap_sig:
                     _ver_cache_put(_OVERVIEW_OCC_CACHE, lkey, ver, packed, _OVERVIEW_OCC_CACHE_MAX)
@@ -2098,7 +2106,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"备份由 {who.name} 取走：{name}，{len(data) // 1024} KiB")
             return self._send(200, data, "application/gzip", extra={"Content-Disposition": f'attachment; filename="{name}"'})
         if path in ("/", "/index.html"):
-            packed = _overview_packed(who)
+            packed = _overview_packed(who, home=who.role == "admin")     # 落地多半是总览：管理员内联总览口径，别的页面前端再取全量（#645）
             if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
                 return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
             me_json, me_sig = self._me_packed(who)
@@ -2134,7 +2142,7 @@ class Handler(BaseHTTPRequestHandler):
                     _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
             return self._send_packed(packed, "application/json", cache="private, no-cache")
         if path == "/overview.json":
-            packed = _overview_packed(who)
+            packed = _overview_packed(who, _home_scope(who, self.path))
             if packed is None:
                 return self._send(503, "{}", "application/json")
             return self._send_packed(packed, "application/json", cache="private, no-cache")
@@ -2316,8 +2324,8 @@ class Handler(BaseHTTPRequestHandler):
                 snap = live_snapshot() or None
                 if snap is None:
                     return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
-                return self._json(200, {**U.view(who, snap, lite=True), "cached": True})
-            packed = _overview_packed(who)
+                return self._json(200, {**U.view(who, snap, lite=True, home=_home_scope(who, self.path)), "cached": True})
+            packed = _overview_packed(who, _home_scope(who, self.path))
             if packed is None:
                 return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
             use_gz = packed[1] is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))

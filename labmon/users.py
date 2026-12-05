@@ -1998,11 +1998,19 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     return nh
 
 
+OCC_ANON_GAP_S = 120       # 他人占位相邻两段相隔不超过这么多秒就并成一段（同一组卡、同一状态；worker 一轮内就放下一条，#645）
+
+
+def _num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def clean_occ(occ: dict | None, own_projects, *, since: float | None = None,
               keep_others: bool | set[str] | frozenset[str] = False) -> dict:
     """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528/#550，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
     - keep_others=False（普通用户缺省）：本人项目条目原样保留；非本人项目条目仅保留时间区间、卡位与状态供时间线画占位，
-      将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名。
+      将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名；
+      同一组卡、同一状态（在跑的 run 除外）的占位按列表顺序首尾相接（间隔不超过 OCC_ANON_GAP_S）的并成一段，只说“这里被占着”，不逐条下发（#645）。
     - keep_others=True 或集合（仅命中的公共/算力池主机）：保留各人各项目的真实色块、项目名与任务名；未命中的他人个人共享机继续脱敏。
     since 非空时裁剪掉已结束且 t1 < since 的历史条目，始终保留在跑（run）、推演（plan）与无 t1 的条目。"""
     if not isinstance(occ, dict):
@@ -2015,6 +2023,7 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None,
             continue
         keep_this = (str(hid) in keep_set) if keep_set is not None else bool(keep_others)
         cleaned = []
+        tail: dict = {}             # (卡位, 状态) → 上一段他人占位，后一段接得上就并进去
         for r in rows:
             if not isinstance(r, dict):
                 continue
@@ -2029,7 +2038,7 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None,
             elif r.get("p") in own:
                 cleaned.append({**r, "after": _clean_after(r["after"], own)} if r.get("after") else r)
             else:
-                cleaned.append({
+                a = {
                     "p": None,
                     "n": "他人占用",
                     "lane": None,
@@ -2038,7 +2047,15 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None,
                     "g": list(r.get("g") or []),
                     "st": r.get("st"),
                     "other": True,
-                })
+                }
+                if a["st"] != "run" and _num(a["t0"]) and _num(a["t1"]):
+                    k = (tuple(a["g"]), a["st"])
+                    prev = tail.get(k)
+                    if prev is not None and prev["t0"] <= a["t0"] <= prev["t1"] + OCC_ANON_GAP_S:
+                        prev["t1"] = max(prev["t1"], a["t1"])
+                        continue
+                    tail[k] = a
+                cleaned.append(a)
         out[hid] = cleaned
     return out
 
@@ -2263,6 +2280,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
                  snap: dict | None = None, exclude_projs: set[str] | None = None) -> dict | None:
     """调度卡投影的唯一实现（#441/#455/#479/#550，管理员与普通用户共用）：
     - 普通用户（keep_others=False）：projects 仅保留 id in own_projects，并基于全站活跃人员附纯匿名 people_n 与（有自定义权重时）people_w 供准确计算应得份额；
+      管理员总览（keep_others=False 且传 vis_hosts，#645）同此口径，另把本人项目 focus/paused 里不可见主机的引用裁掉；
     - 管理员（keep_others=True）：按可见公共/算力池主机范围（detail_hosts）保留各人各项目的权重、卡·时与排队明细，
       排除仅在他人私有主机或他人个人共享机上运行的项目，扣减非 detail_hosts 的 cards/queued/waiting 贡献，并裁剪 focus/paused 中不可见主机引用。"""
     if not isinstance(sc, dict):
@@ -2279,7 +2297,10 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
     has_pw = any(abs(v - 1.0) >= 1e-6 for v in act_pw.values())
     extra_sc = {"people_w": round(sum(act_pw.values()), 3)} if has_pw else {}
     if not keep_others:
-        return {**sc, "projects": [p for p in all_ps if p.get("id") in own_projects], "people_n": people_n, **extra_sc}
+        own_ps = [p for p in all_ps if p.get("id") in own_projects]
+        if vis_hosts is not None:
+            own_ps = [{**p, **{k: _clean_sched_flag(p[k], vis_hosts) for k in ("focus", "paused") if k in p}} for p in own_ps]
+        return {**sc, "projects": own_ps, "people_n": people_n, **extra_sc}
     if detail_hosts is None or snap is None:
         return {**sc, "projects": [dict(p) for p in all_ps], "people_n": people_n, **extra_sc}
 
@@ -2451,9 +2472,10 @@ def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None
     return {"id": shid, "series": list(ser) if isinstance(ser, list) else [], "generated": snap.get("generated")}
 
 
-def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None = None) -> dict:
-    """总览时间线占用按需投影（GET /api/overview/occ.json?days=N，#528/#550）：
-    days 钳位 [1, 7]，复用 _view_scope 与 clean_occ 同口径投影（管理员仅对公共/算力池/本人主机保留他人项目明细，他人个人共享机与普通用户脱敏）。"""
+def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None = None, *, home: bool = False) -> dict:
+    """总览时间线占用按需投影（GET /api/overview/occ.json?days=N[&scope=home]，#528/#550/#645）：
+    days 钳位 [1, 7]，复用 _view_scope 与 clean_occ 同口径投影（管理员仅对公共/算力池/本人主机保留他人项目明细，他人个人共享机与普通用户脱敏）；
+    home=True 是管理员总览的口径（与 view(home=True) 一致）：哪台都不留他人明细，同普通用户。"""
     try:
         d = float(days)
         if not math.isfinite(d):
@@ -2466,7 +2488,7 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
         return {"occ": {}, "days": days_out, "generated": None}
     own_projs, vis_hosts, occ_hosts, _, _ = _view_scope(who, snap, acc)
     raw_occ = snap.get("occ")
-    keep_others: bool | set[str] = _admin_detail_hosts(who, snap, vis_hosts) if who.role == "admin" else False
+    keep_others: bool | set[str] = _admin_detail_hosts(who, snap, vis_hosts) if who.role == "admin" and not home else False
     cleaned = clean_occ({k: v for k, v in raw_occ.items() if str(k) in occ_hosts}, own_projs,
                         since=_occ_since(snap, d), keep_others=keep_others) if isinstance(raw_occ, dict) else {}
     return {"occ": cleaned, "days": days_out, "generated": snap.get("generated")}
@@ -2550,7 +2572,7 @@ def _mark_omitted_cpu_occ(hosts: list[dict], raw_occ: dict, lite_occ: dict) -> N
             h["occ_cpu_omitted"] = True
 
 
-def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = False) -> dict:
+def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = False, home: bool = False) -> dict:
     """看的人能看到的全局快照（#17、#211、#236、#442、#479、#528）：
     - lite=False（缺省）：返回完整权限投影（兼容既有单测、file:// 离线导出与 CLI）；
     - lite=True（HTTP /、/overview.json、POST /collect）：剥离 hosts[].series（非空时标 series_omitted=True）、hosts[].status.plan / todo 换成汇总（#603）、
@@ -2561,6 +2583,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
       日常工作台数据严格按 admin_projects(who) 与可见主机（排除他人个人私有主机与非管理员项目 ephemeral 主机）投影脱敏：
       projects / archived / rebalance / colors / regs / sched / occ / wake / notices 均收口，剩余公共/池主机经 _clean_host 脱敏他人任务；
       管理员快照严禁写入 access 字段（与 overview_js/app.js 角色切换判定严格对应，避免无限刷新）。
+    - home=True（HTTP `?scope=home`，#645）：管理员总览的口径。可留他人明细的主机取空，hosts / occ / regs / sched / pool.lists
+      一律走普通用户的同一条脱敏路径（他人占用只留匿名占位与聚合数），快照带 scope="home"；算力池页、主机页等仍取缺省的全量口径。普通用户忽略此参数。
     - 普通用户按白名单取（VIEW_KEYS 原样；主机只留给他看的并经 _clean_host 投影；occ 经 clean_occ 脱敏；
       共享盘经 disk.person_storage；服务器经 _self_fleet；共有池经 pool.summary；调度卡经 _clean_sched）。"""
     if not snap:
@@ -2572,9 +2596,9 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     occ_since = _occ_since(snap, VIEW_LITE_OCC_DAYS) if lite else None
     if who.role == "admin":
         adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
-        detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
-        exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
-        pool_view = PO.summary(snap.get("pool"), who, own_projects=adm_projs)
+        detail_hosts = set() if home else _admin_detail_hosts(who, snap, vis_hosts)
+        exclude_projs = set() if home else _admin_private_projects(snap, adm_projs, detail_hosts)
+        pool_view = PO.summary(snap.get("pool"), who, own_projects=adm_projs if home else None)
 
         out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
         if av_map:
@@ -2615,7 +2639,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                 out["occ_days"] = VIEW_LITE_OCC_DAYS
                 _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
         if "sched" in snap:
-            out["sched"] = _clean_sched(snap.get("sched"), adm_projs, keep_others=True,
+            out["sched"] = _clean_sched(snap.get("sched"), adm_projs, keep_others=not home,
                                         detail_hosts=detail_hosts, vis_hosts=vis_hosts, snap=snap,
                                         exclude_projs=exclude_projs)
         if "pool" in snap:
@@ -2645,6 +2669,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out.pop("user_notice_groups", None)
         if isinstance(snap.get("wake"), list):
             out["wake"] = _clean_admin_wake(snap["wake"], adm_projs, hidden)
+        if home:
+            out["scope"] = "home"
         return out
     _, _, _, acc, _ = _view_scope(who, snap, acc)
     assert acc is not None

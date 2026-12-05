@@ -1608,6 +1608,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             pool_map: dict[str, dict] | None = None, *, own_projects: set[str] | None = None) -> dict | None:
     """按查看者身份投影全局快照的 pool 字段（users.view 唯一实现，#212/#479/#550）：
     - 管理员保留所有共有池的完整管理视图（主机水位、成员列表、权重分布、聚合 pending/nofit 计数与池内各人各项目的待放清单 lists 明细）；
+      传 own_projects 时（管理员总览，users.view(home=True)，#645）待放清单只留这些项目的，聚合计数照旧按全池算；
     - 普通池成员仅看到所属共有池聚合概况、池内主机只读摘要与本池成员权重分布（member_weights / shares 只读透明，剥离原始 members 列表），待放清单仅留本人项目；
     - 非池成员返回 None（不可见池概况）。"""
     if not isinstance(snap_pool, dict):
@@ -1616,7 +1617,6 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
     if who.role == "admin":
         if snap_pool.get("error"):
             return dict(snap_pool)
-        _ = own_projects
         nofit_by_pool: dict[str, int] = {}
         for v in raw_lists.values():
             if isinstance(v, dict) and not v.get("done") and v.get("nofit") and v.get("pool"):
@@ -1626,7 +1626,8 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             {**p, "nofit": nofit_by_pool.get(str(p.get("id")), 0)} if isinstance(p, dict) else p
             for p in snap_pool.get("pools") or []
         ]
-        lists_out = {k: dict(v) for k, v in raw_lists.items() if isinstance(v, dict)}
+        lists_out = {k: dict(v) for k, v in raw_lists.items()
+                     if isinstance(v, dict) and (own_projects is None or v.get("project") in own_projects)}
         return {"pools": pools_out, "lists": lists_out}
     if snap_pool.get("error"):
         return None

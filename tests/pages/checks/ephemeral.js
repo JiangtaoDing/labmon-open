@@ -178,7 +178,7 @@ module.exports = function register(ctx) {
                     own: [], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"], colab: {...S0.my_colab}};
     const fakeFetch = async (u, o) => {
       const body = o?.body ? JSON.parse(o.body) : null;
-      if (u === "overview.json") return {ok: true, status: 200, json: async () => structuredClone(nextSnap)};
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(nextSnap)};
       if (u === "api/me") return {ok: true, status: 200, json: async () => ({...structuredClone(meUser), colab: {...savedColab}})};
       if (u === "api/ephemeral/usage?days=7") return {ok: true, status: 200, json: async () => structuredClone(S0.ephemeral_usage)};
       if (u === "api/ephemeral/usage?days=30") return {ok: true, status: 200, json: async () => ({...structuredClone(S0.ephemeral_usage), days: 30, total_gpu_hours: 12.0})};

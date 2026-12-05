@@ -308,6 +308,7 @@ function home() {
     + (EPH_CLEAN_ERR?.where === "home" ? `<div class="rn-err" style="padding:4px 14px">${esc(EPH_CLEAN_ERR.m)}</div>` : "");
   // 个人 Colab 紧凑摘要（#281、#364、#386、#468）：用过 Colab 时由后端自动注入 my_colab 并渲染，点「管理」直接打开右侧抽屉
   const mc = D.my_colab;
+  let colabHtml = "";
   if (mc) {
     const items = colabStatItems(mc, now, {hosts: D.hosts});
     if (!items.length) {
@@ -315,9 +316,9 @@ function home() {
       if (liveColabs) items.push(`在线 <b>${liveColabs}</b> 台`);
       items.push('<span class="mut">运行 <code>labmon colab sync</code> 同步余额</span>');
     }
-    s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
+    colabHtml = `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
   }
-  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 1 小时利用率；点击卡片看详情")}>点卡片看详情</span>${addExtBtn}</div>` +
+  const hostHtml = `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 1 小时利用率；点击卡片看详情")}>点卡片看详情</span>${addExtBtn}</div>` +
     (hostWallHtml || `<div class="empty">${releasedEphs.length
       ? "当前没有在线主机（下方有已释放的临时主机记录）。"
       : selfView
@@ -327,14 +328,15 @@ function home() {
         return `当前没有可用主机${ls.length ? "：" + ls.join("，或 ") : "。"}`;
       })()
       : "主机清单里没有在用的主机。"}</div>`) + `${cleanBanner}${releasedFold}</div>`;
-  s += poolSummaryCard() + schedCard() + tasksCard(D.hosts, jobs, allw, true);
   const pEnd = id => Math.max(0, ...D.hosts.flatMap(h => planLanes(h).filter(l => l.project === id).map(l => laneEnd(l))));   // 这个项目在各主机推演里最晚的结束
-  s += `<div class="card"><div class="chd"><b>项目</b></div><div class="scroll"><table class="projtbl"><tr class="m-hd"><th>项目</th><th>更新</th><th>预计全部跑完</th><th>下一个里程碑</th><th>告警</th></tr>` +
+  const projHtml = `<div class="card"><div class="chd"><b>项目</b></div><div class="scroll"><table class="projtbl"><tr class="m-hd"><th>项目</th><th>更新</th><th>预计全部跑完</th><th>下一个里程碑</th><th>告警</th></tr>` +
     (D.projects.map(p => { const m = (p.markers || []).filter(x => x.ts > now).sort((a, b) => a.ts - b.ts)[0];
       return `<tr class="link" tabindex="0" data-go="#/p/${encodeURIComponent(p.id)}"><td><span class="dot" style="background:${color(p.id)}"></span> ${esc(p.title || p.id)}</td>
       <td class="sm">${ts(p.generated)}</td><td class="sm">${p.no_work_since ? noWorkBadge(p.no_work_since) : D.hosts.some(h => planPrep(h, p.id)) ? `<span class="mut">${PREP_END}</span>` : ts(pEnd(p.id))}${rebalMark(D.rebalance?.[p.id])}</td><td class="sm">${m ? `${esc(m.label)} ${tsMD(m.ts)} <span class="mut">（${dur(m.ts - now)}后）</span>` : "—"}</td>
       <td>${p.alerts ? `<span class="badge b-bad">${p.alerts} 条</span>` : `<span class="badge b-ok">无</span>`}</td></tr>`; }).join("")
       || `<tr class="m-empty"><td colspan="5" class="empty">看板服务里没有项目。</td></tr>`) + `</table></div></div>`;
+  // 打开首页最想看的是自己的实验（#645）：告警之后先是任务（在跑、等待与时间线）与项目，再是主机墙与调度、池的全局情况，记录收在最后
+  s += tasksCard(D.hosts, jobs, allw, true) + projHtml + colabHtml + hostHtml + poolSummaryCard() + schedCard();
   s += svcCard();
   const d = D.hosts.flatMap(h => (h.done || []).map(r => ({...r, h}))).sort((a, b) => b.t1 - a.t1).slice(0, 10);
   const ovr = D.hosts.flatMap(h => (h.status?.overrides || []).map(o => ({...o, h})))       // 项目级的（global）每台都有一份，只列一次
@@ -445,7 +447,8 @@ const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empt
 // HTTP 轻量化视图（D.occ_days = 2，#528）默认秒画近 48h；切到 7 天/全部或左拖超出 42h 时按需 etagFetch 拉取 api/overview/occ.json?days=7 并局部重绘
 const isCpuOcc = x => !x.g || !x.g.length;
 let TLH = null, TL_POOL = "";
-let OCC_FULL = {occ: null, days: 0, gen: null, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null};
+// sc：取的是哪个口径（D.scope，管理员总览是 "home"，#645）；口径对不上的不拿来画，换口径时重取
+let OCC_FULL = {occ: null, days: 0, gen: null, sc: "", inflight: 0, req: 0, reqGen: null, reqSc: "", prom: null, err: null, errGen: null};
 function occNeedDays() {
   const base = D.occ_days;
   if (base == null || base >= 7) return base || 7;
@@ -459,24 +462,25 @@ function occNeedDays() {
 function occSource() {
   const base = D.occ_days;
   if (base == null || base >= 7) return D.occ || {};
-  if (OCC_FULL.occ && OCC_FULL.days > base && (OCC_FULL.gen === D.generated || occNeedDays() > base)) return OCC_FULL.occ;
+  if (OCC_FULL.occ && OCC_FULL.sc === (D.scope || "") && OCC_FULL.days > base && (OCC_FULL.gen === D.generated || occNeedDays() > base)) return OCC_FULL.occ;
   return D.occ || {};
 }
 const occOf = hid => occSource()[hid] || [];
 function loadOverviewOcc(days = 7, {force = false} = {}) {
   const reqDays = Math.max(1, Math.min(7, Math.ceil(days || 7)));
-  const gen = D.generated;
+  const gen = D.generated, sc = D.scope || "";
   if (!LIVE) return Promise.resolve(false);
-  if (!force && OCC_FULL.prom && OCC_FULL.inflight >= reqDays && OCC_FULL.reqGen === gen) return OCC_FULL.prom;
-  const key = "occ:" + reqDays;
-  if (!OCC_FULL.occ || OCC_FULL.days !== reqDays) etagClear(key);
+  if (!force && OCC_FULL.prom && OCC_FULL.inflight >= reqDays && OCC_FULL.reqGen === gen && OCC_FULL.reqSc === sc) return OCC_FULL.prom;
+  const key = "occ:" + reqDays + (sc ? ":" + sc : "");
+  if (!OCC_FULL.occ || OCC_FULL.days !== reqDays || OCC_FULL.sc !== sc) etagClear(key);
   const seq = ++OCC_FULL.req;
   const hadHint = !OCC_FULL.occ || !!OCC_FULL.err;
   OCC_FULL.inflight = reqDays;
   OCC_FULL.reqGen = gen;
+  OCC_FULL.reqSc = sc;
   const p = (async () => {
     try {
-      const res = await etagFetch(`api/overview/occ.json?days=${reqDays}`, key, {retry: true});
+      const res = await etagFetch(`api/overview/occ.json?days=${reqDays}${sc ? "&scope=" + sc : ""}`, key, {retry: true});
       if (seq !== OCC_FULL.req) return false;
       if (res.notModified) {
         OCC_FULL.gen = gen;
@@ -487,6 +491,7 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
       OCC_FULL.occ = res.body?.occ || {};
       OCC_FULL.days = res.body?.days || reqDays;
       OCC_FULL.gen = gen;
+      OCC_FULL.sc = sc;
       OCC_FULL.err = null;
       OCC_FULL.errGen = null;
       return true;
@@ -508,10 +513,10 @@ function ensureOverviewOcc() {
   if (!LIVE || base == null || base >= 7 || !TLH || TL.d || TL.lk) return;
   const need = occNeedDays();
   if (need <= base) return;
-  const gen = D.generated;
-  if (OCC_FULL.occ && OCC_FULL.days >= need && OCC_FULL.gen === gen) return;
+  const gen = D.generated, sc = D.scope || "";
+  if (OCC_FULL.occ && OCC_FULL.days >= need && OCC_FULL.gen === gen && OCC_FULL.sc === sc) return;
   if (OCC_FULL.err && OCC_FULL.errGen === gen) return;
-  if (OCC_FULL.prom && OCC_FULL.inflight >= need && OCC_FULL.reqGen === gen) return;
+  if (OCC_FULL.prom && OCC_FULL.inflight >= need && OCC_FULL.reqGen === gen && OCC_FULL.reqSc === sc) return;
   loadOverviewOcc(need).then(changed => {
     if ((changed || OCC_FULL.err) && !TL.d && TLH) drawTimeline();
   });

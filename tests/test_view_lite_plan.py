@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import fixtures  # noqa: F401  （测试环境：不发通知、不碰钥匙串）
+import fixtures  # 测试环境：不发通知、不碰钥匙串；建账号走真实入口
 from labmon import config as CF
 from labmon import projects as PJ
 from labmon import users as U
@@ -131,6 +131,56 @@ class LitePlanTest(unittest.TestCase):
         self.assertEqual(self.snap, orig)
         self.assertEqual(full["hosts"][0]["status"]["plan"], orig["hosts"][0]["status"]["plan"])
         self.assertEqual(full["hosts"][0]["status"]["todo"], orig["hosts"][0]["status"]["todo"])
+
+
+def occ_rows(i: int) -> list[dict]:
+    """一台主机 48 小时里每张卡 20 段已跑完的占用，前后相隔 60 秒（worker 一轮内放下一条），项目轮流换。"""
+    rows = []
+    for g in range(8):
+        for k in range(20):
+            pid = f"proj-{(i * 3 + g + k) % NPROJ:02d}"
+            t0 = NOW - 46 * 3600 + k * 7200
+            rows.append({"p": pid, "n": f"{pid}_r{k:03d}", "lane": "exp/jobs.txt", "t0": t0, "t1": t0 + 7140, "g": [g], "st": "done"})
+    return rows
+
+
+class HomeScopeBudgetTest(unittest.TestCase):
+    """#645：同一合成规模（40 台、30 个项目，boss 只有其中 3 个），管理员总览口径（home=True）只带本人项目的明细，
+    他人占用合成匿名占位、时间线他人段首尾相接的并成一段；字节数是确定值，改前改后的真实规模数字在 PR 正文里。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.td = tempfile.TemporaryDirectory()
+        cls.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(Path(cls.td.name) / "state"), "LABMON_HOSTS": str(Path(cls.td.name) / "hosts.toml")})
+        cls.env.start()
+        CF.hosts_file().write_text("".join(f'[[hosts]]\nid = "h{i:02d}"\nssh = "u@192.0.2.{i + 1}"\n\n' for i in range(NH)))
+        fixtures.add_account("boss", "admin", "本机命令行")
+        fixtures.add_account("amy", "user", "boss", person="AMY")
+        for p in range(NPROJ):
+            PJ.put_config(f"proj-{p:02d}", f'id = "proj-{p:02d}"\ntitle = "项目 {p}"\n', owner="boss" if p < 3 else "amy")
+        cls.snap = {**big_snap(), "occ": {f"h{i:02d}": occ_rows(i) for i in range(NH)}}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.stop()
+        cls.td.cleanup()
+
+    def test_home_scope_bytes_and_no_others(self):
+        """全量约 0.81 MB；总览口径约 0.16 MB，上限 0.2 MB 且不到全量的四分之一；不带别人的项目名与任务名。"""
+        full = U.view(BOSS, self.snap, lite=True)
+        home = U.view(BOSS, self.snap, lite=True, home=True)
+        self.assertEqual(home["scope"], "home")
+        self.assertGreater(nbytes(full), 700_000, nbytes(full))
+        self.assertLessEqual(nbytes(home), 200_000, nbytes(home))
+        self.assertLess(nbytes(home) * 4, nbytes(full), (nbytes(home), nbytes(full)))
+        dump = json.dumps(home, ensure_ascii=False)
+        for p in range(3, NPROJ):
+            self.assertNotIn(f'"proj-{p:02d}', dump)
+        self.assertEqual({p["id"] for p in home["projects"]}, {"proj-00", "proj-01", "proj-02"})
+        # 时间线：每张卡上他人的段并起来，本人的段照旧逐条
+        occ = home["occ"]["h05"]
+        self.assertLess(len(occ), len(full["occ"]["h05"]) // 3)
+        self.assertTrue(all(x.get("other") or x["p"] in {"proj-00", "proj-01", "proj-02"} for x in occ))
 
 
 if __name__ == "__main__":

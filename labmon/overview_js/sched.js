@@ -234,7 +234,7 @@ function poolSummaryCard() {
   const ps = P.pools || [];
   if (!ps.length) return "";
   const rows = ps.map(p => {
-    const nofit = p.nofit != null ? p.nofit : Object.values(P.lists || {}).filter(v => v.pool === p.id && !v.done && v.nofit).length;
+    const nofit = poolNofit(p);
     return `<tr class="link" tabindex="0" data-go="#/pool">
       <td><b>${esc(p.label)}</b> <code class="sm">${esc(p.host_id)}</code> ${p.exclusive ? `<span class="badge b-mute" ${tip("独占模式：禁止向池内单台主机直投，请经算力池统一提交")}>独占</span>` : `<span class="badge b-ok" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放</span>`}</td>
       <td class="r">${p.online} / ${p.total}</td>
@@ -975,7 +975,7 @@ function poolPage() {
   const totFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), totGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
   const totRun = ps.reduce((a, p) => a + (p.running || 0), 0), totQ = ps.reduce((a, p) => a + (p.queued || 0), 0);
   const totPend = ps.reduce((a, p) => a + (p.pending != null ? p.pending : lists.filter(v => v.pool === p.id).length), 0);
-  const nofitN = ps.reduce((a, p) => a + (p.nofit != null ? p.nofit : lists.filter(v => v.pool === p.id && v.nofit).length), 0);
+  const nofitN = ps.reduce((a, p) => a + poolNofit(p), 0);
   let s = msg + `<div class="kpis">
     <div class="kpi"><div class="k">共有算力池</div><div class="v">${ps.length}<small> 个</small></div><div class="s">${ps.map(p => esc(p.host_id)).join(" · ")}</div></div>
     <div class="kpi"><div class="k">在线主机</div><div class="v">${totOnline}<small> / ${totHosts} 台</small></div><div class="s">运行 ${totRun} · 排队 ${totQ}</div></div>
@@ -1002,7 +1002,7 @@ function poolPage() {
       ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), cpuByHost.get(h.id), showFull, now)).join("")}</div>`
       : `<div class="empty">这个池里还没有配置主机。</div>`;
     const pPend = p.pending != null ? p.pending : pLists.length;
-    const pNofit = p.nofit != null ? p.nofit : pLists.filter(v => v.nofit).length;
+    const pNofit = poolNofit(p);
     const otherPend = Math.max(0, pPend - pLists.length);
     const otherNofit = Math.max(0, pNofit - pLists.filter(v => v.nofit).length);
     const otherNote = otherPend > 0

@@ -71,6 +71,7 @@ function render(how) {
       return render(how);
     }
   }
+  if (LIVE) snapSync(r);                                 // 管理员总览与别的页取的口径不同（#645）
   RKEY = rkey(r); BG = baseRoute(r);
   if (how === true && PROJ_POP) PROJ_POP = false;
   accLeave(r);
@@ -547,17 +548,34 @@ function syncAvatarFromSnap() {
     if (ACC.me) ACC.me = {...ACC.me, avatar_v: nextV};
   }
 }
+// 管理员的总览只看本人与无主项目（#645）：底页是总览（含叠在它上面的抽屉）时取 overview.json?scope=home（他人合成「他人占用」，与普通用户同一条脱敏，users.view(home=True)），
+// 其余页取全量。两份各留最近一份（SNAPS，与 ETAGS 里那份对应）；换到另一口径时，留着的是同一轮采集的就直接换上，否则先画手上的、立即取一次（ETag/304 照用）
+const snapScope = (r = route()) => LIVE && ME?.admin && r.kind === "home" ? "home" : "";
+const snapUrl = sc => "overview.json" + (sc ? "?scope=" + sc : "");
+const SNAPS = {[D.scope || ""]: D};
+let SNAP_GO = false;
+function snapSync(r) {
+  const sc = snapScope(r), kept = SNAPS[sc];
+  if (kept === D || (D.scope || "") === sc) return;
+  if (kept?.generated === D.generated) { D = kept; return; }
+  if (!SNAP_GO) { SNAP_GO = true; setTimeout(() => { SNAP_GO = false; poll(); }, 0); }
+}
 async function poll() {
   if (TL.d) return;                                       // 正拖着时间线：这次不刷新
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
   const myColab = JSON.stringify(D.my_colab ?? null), avatars = JSON.stringify(D.avatars ?? null);
-  let unchanged = false;
+  let unchanged = false, swapped = false;
   try {
-    const res = await etagFetch("overview.json");
+    const sc = snapScope();
+    const res = await etagFetch(snapUrl(sc));
     OFFLINE = pollNet(null);
-    if (res.notModified) {
+    if (!res.notModified) SNAPS[sc] = res.body;
+    if (sc !== snapScope()) {                             // 取的途中换了页：这份留着备用，不换 D（换页时已另取）
       unchanged = true;
+    } else if (res.notModified) {                         // 没变：换页回来时手上是另一口径的，换成留着的这份
+      if (SNAPS[sc] && SNAPS[sc] !== D) { D = SNAPS[sc]; swapped = true; } else unchanged = true;
     } else {
+      swapped = (D.scope || "") !== (res.body?.scope || "");   // 换了口径：同一轮采集也要重画
       D = res.body;
       const a = D.access;                                 // 普通用户的授权与概览由同一次请求取得
       if (ME && (ME.admin ? !!a : !a)) return location.reload();   // 角色变了，重新载入完整的身份与入口（以 D.access 严格区分管理员与普通用户快照）
@@ -584,7 +602,7 @@ async function poll() {
     if (OFFLINE !== was || PENDING) render(false);
     return;
   }
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.avatars ?? null) !== avatars || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  if (D.generated !== gen || swapped || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.avatars ?? null) !== avatars || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
 async function collectNow(fresh = false) {
@@ -598,14 +616,15 @@ async function collectNow(fresh = false) {
   try { frameWin()?.collectNow?.(); } catch (e) {}
   try {
     const wait = () => { OFFLINE = netText("poll"); render(false); };           // 立即采集做两遍也没事：连不上自动重试，等的时候顶栏说一句
-    const r = await postJSON(fresh ? "collect?fresh=1" : "collect", {}, {retry: true, timeoutMs: 50000, onWait: wait});
+    const sc = snapScope(), q = [fresh ? "fresh=1" : "", sc ? "scope=" + sc : ""].filter(Boolean).join("&");
+    const r = await postJSON(q ? "collect?" + q : "collect", {}, {retry: true, timeoutMs: 50000, onWait: wait});
     if (r.status === 504) {
       const j = await r.json().catch(() => ({}));
       OFFLINE = j.error || "后台仍在采集，页面将自动刷新";
     } else if (!r.ok) {
       throw new Error("HTTP " + r.status);
     } else {
-      D = await r.json(); OFFLINE = null; etagClear("overview.json");
+      D = SNAPS[sc] = await r.json(); OFFLINE = null; etagClear(snapUrl(sc));
       OCC_FULL.errGen = null; DISK_DET.errGen = null;
       for (const v of Object.values(HSER)) v.errGen = null;
       syncColabFromSnap();
