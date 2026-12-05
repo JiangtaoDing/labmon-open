@@ -23,5 +23,5 @@ python3.11 tests/pages/preview.py --port 8799 [--kind normal|evil|sparse] [--as 
   不 ssh、不连平台、不发通知，不碰真看板（dashboard-host 上的主、笔记本上的冷备）与 `~/.local/state/labmon`。页面定时取的 `/overview.json`、`/records.json`、
   项目页的 `snapshot.json`、`events.json` 都放了同一份快照；组内服务器详情（`/fleet/<id>.json` 等）返回 404、所有 POST（立即采集、平台操作）返回 501，
   控制台里只该有这两类，别的报错都是页面的问题。看真数据的效果只在部署后由部署 agent 在真看板上看。
-- 更多参数（`--kind` 的全部取值等）见 `preview.py` 开头的说明。
+- 更多参数（`--kind` 的全部取值等）见 `preview.py` 开头的说明。`--kind scale` 是时间线性能基准用的真实规模数据（40 台 × 8 卡、24 小时内约 3800 条占用，项目页约 1900 个任务，#650）：改时间线的画法后在它上面拖、缩放，看每帧耗时。
 - 用完按 [AGENTS.md「怎么测」](../../AGENTS.md#怎么测)的清理规则关掉自己开的标签、停掉预览服务。

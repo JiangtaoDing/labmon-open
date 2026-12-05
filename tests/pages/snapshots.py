@@ -1350,6 +1350,74 @@ def project_ephemeral() -> dict:
     return d
 
 
+SCALE_PROJ = [f"proj-{c}" for c in "abcdefgh"]
+SCALE_COLORS = ["#7F77DD", "#D85A30", "#1D9E75", "#378ADD", "#BA7517", "#D4537E", "#639922", "#888780"]
+
+
+def _scale_runs(rnd, t_from: float, t_to: float, lo: float = 0.5, hi: float = 4.0) -> list[tuple[float, float, str]]:
+    """一串首尾相接的任务（时长 lo–hi 小时、间隔 0–1 小时）：[(开始, 结束, 状态 done/failed/stop/run/plan)]，跑完的按 NOW 分。"""
+    out, t = [], t_from + rnd.uniform(0, 2) * H
+    while t < t_to:
+        t1 = t + rnd.uniform(lo, hi) * H
+        r = rnd.random()
+        st = "run" if t <= NOW < t1 else "plan" if t > NOW else "failed" if r < .05 else "stop" if r < .08 else "done"
+        out.append((t, t1, st))
+        t = t1 + rnd.uniform(0, 1) * H
+    return out
+
+
+def overview_scale() -> dict:
+    """时间线性能基准用（#650，离线预览 --kind scale）：40 台 × 8 卡、8 个项目，近 7 天到往后 1 天每张卡一串 0.5–4 小时的任务，
+    每台另有两张卡叠一串并行的（分两道）：约 2.4 万条占用，24 小时窗口里约 3 千条。前两台沿用 normal 的 srv-a、srv-b（任务表对得上）。"""
+    import random
+    rnd = random.Random(650)
+    d = overview()
+    a = d["hosts"][0]
+    hosts, occ = [], {}
+    for i in range(40):
+        h = d["hosts"][i] if i < 2 else {**copy.deepcopy(a), "id": f"srv-{i + 1:02d}", "label": f"srv-{i + 1:02d}（A100）", "lease_end": NOW + (1 + i % 9) * 86400}
+        info = h["status"]["info"]
+        info["gpus"] = [{"i": g, "uuid": f"GPU-{i:02d}-{g}", "name": "NVIDIA A100", "total": 81920.0, "used": 20000.0, "free": 61920.0, "util": 80.0} for g in range(8)]
+        xs = []
+        for g in range(8):
+            for par in range(2 if g < 2 else 1):
+                for t0, t1, st in _scale_runs(rnd, NOW - 7 * 86400, NOW + 86400):
+                    p = SCALE_PROJ[rnd.randrange(len(SCALE_PROJ))]
+                    xs.append({"p": p, "n": f"{p[-1]}_run_{len(xs)}", "lane": f"车道 {g + 1}", "t0": t0, "t1": t1, "g": [g] if par == 0 else [g, (g + 1) % 8], "st": st})
+        hosts.append(h)
+        occ[h["id"]] = xs
+    d["hosts"], d["occ"] = hosts, occ
+    d["colors"] = dict(zip(SCALE_PROJ, SCALE_COLORS))
+    return d
+
+
+def project_scale() -> dict:
+    """项目页时间线性能基准用（#650，离线预览 --kind scale）：proj-a 在 srv-a、srv-b、srv-h 上 40 条车道，每条近 7 天到往后 1 天一串任务（约 1.8 千个）。"""
+    import random
+    rnd = random.Random(651)
+    d = project()
+    lane0, jobs, lanes = d["lanes"][0], [], []
+    for i in range(40):
+        lid, host = f"auto:s{i}/s{i}", ("srv-a", "srv-b", "srv-h")[i % 3]
+        mine = []
+        for t0, t1, st in _scale_runs(rnd, NOW - 7 * 86400, NOW + 86400, 1.0, 6.0):
+            j = {"id": f"s{i}_j{len(mine)}", "est_min": round((t1 - t0) / 60), "lane": lid, "hold": False, "group": "alpha_", "dur_min": round((t1 - t0) / 60), "dur_src": "清单估时"}
+            if st == "run":
+                j.update(status="running", start_ts=t0, eta_ts=t1, elapsed_min=(NOW - t0) / 60, remaining_min=(t1 - NOW) / 60, eta_source="清单估时", speed=[])
+            elif st == "plan":
+                j.update(status="queued", plan_start_ts=t0, eta_ts=t1)
+            else:
+                j.update(status="failed" if st == "failed" else "done", start_ts=t0, end_ts=t1, actual_min=(t1 - t0) / 60)
+            mine.append(j)
+        jobs += mine
+        un = sum(j["status"] in ("running", "queued") for j in mine)
+        lanes.append({**copy.deepcopy(lane0), "id": lid, "label": f"车道 {i // 3 + 1}", "host": host, "root": f"/data/me/proj-a/s{i}", "queue": f"jobs/s{i}.txt",
+                      "total": len(mine), "done": sum(j["status"] == "done" for j in mine), "failed": sum(j["status"] == "failed" for j in mine), "unfinished": un,
+                      "eta_ts": max([j.get("eta_ts") or 0 for j in mine if j["status"] != "done"], default=0) or None, "fs_skew": None})
+    d["jobs"], d["lanes"], d["attempts"] = jobs, lanes, []
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "project_pool_back": project_pool_back, "events_overdue": project_events_overdue,

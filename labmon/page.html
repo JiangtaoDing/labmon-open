@@ -108,7 +108,6 @@ svg rect.j { cursor: pointer; }
 #tlbox .jg { transition: opacity .12s; }
 #tlbox.dh .jg:not(.on) { opacity: .25; }
 #tlbox { touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; }
-#tlbox.drag, #tlbox.drag * { cursor: grabbing; }
 .ch { width: 100%; cursor: crosshair; }
 #tip { position: fixed; z-index: 9; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
        font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(60vh, 360px); overflow: hidden; display: none; }
@@ -906,14 +905,14 @@ function ocPack(hid, visOc) {
   return tlRowLayout(lk.n, OCC_OTHER_LAY);
 }
 function drawTimeline() {
-  const box = document.getElementById("tlbox"); if (!box?.clientWidth || tlBusy()) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画；拖着、滚着时停下再画（#602）
+  const box = document.getElementById("tlbox"); if (!box?.clientWidth) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画
   TLH = {};
   if (!TL.lk) OC_LK.clear();
   tlBind(box); tlFrame();
   DEPH.ch = depChain(DEPH.id); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
   const depShow = LS.get("tldep", true);
   box.classList.toggle("nodep", !depShow);
-  const {t0, t1} = tlRange(), win = (a, b) => a != null && b != null && b > t0 && a < t1;
+  const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
   const showAll = LS.get("tlall", false), rows = [], used = new Set();
   const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
   let hidden = 0, hiddenDone = 0;
@@ -957,16 +956,16 @@ function drawTimeline() {
   for (const [h, vis] of shown) {
     const hb = hostBands(h.id), allOc = (EV.occ?.[h.id] || []).map(x => ({...x}));
     const visOc = allOc.filter(x => win(x.t0, x.t1));     // 按当前窗口可见任务重排分道与行高（#247），拖动中由 tlLockFlag/tlLockRow 防跳动
-    const ocHas = tlLockFlag(`occ:${h.id}`, visOc.length > 0);
+    const ocHas = tlLockFlag(`occ:${h.id}`, visOc.length > 0), bufOc = B.k ? allOc.filter(x => x.t1 > B.bt0 && x.t0 < B.bt1) : visOc;     // 多画的那段里的也分道、画上
     const ev = tlLockFlag(`ev:${h.id}`, hb.iv.some(x => win(x.t0, x.t1)) || hb.ticks.some(x => x.t >= t0 && x.t <= t1));     // 看的这段有事件：表头底边加一条色带
-    rows.push({key: `host:${h.id}`, h: ev ? 36 : 22, sep: true, draw: (y, hh, c) => hostRow(h, hb, ev, y, hh, c)});
+    rows.push({key: `host:${h.id}`, h: ev ? 36 : 22, sep: true, draw: (y, hh, c) => hostRow(h, hb, ev, y, hh, c), lab: (y, hh, c) => hostLab(h, ev, y, hh, c)});
     if (ocHas) {
-      const ocLay = ocPack(h.id, visOc);
-      rows.push({key: `occ:${h.id}`, h: ocLay.h, draw: (y, hh, c) => othersRow(h, visOc, ocLay, y, hh, c, allOc)});
+      const ocLay = ocPack(h.id, bufOc);
+      rows.push({key: `occ:${h.id}`, h: ocLay.h, draw: (y, hh, c) => othersRow(h, bufOc, ocLay, y, hh, c), lab: (y, hh, c) => othersLab(h, visOc, allOc, y, hh, c)});
     }
     vis.forEach(l => {
       const pk = packOf(l);
-      rows.push({key: `lane:${l.away || l.host}:${l.id}`, h: pk.h, draw: (y, hh, c) => laneRow(l, hb, multi ? gsOf(l) : [], y, hh, c, used, pk)});
+      rows.push({key: `lane:${l.away || l.host}:${l.id}`, h: pk.h, draw: (y, hh, c) => laneRow(l, hb, y, hh, c, used, pk), lab: (y, hh, c) => laneLab(l, multi ? gsOf(l) : [], y, hh, c, pk)});
     });
   }
   // 池里待放的（#89）：一条清单一行，写原因与已等多久
@@ -994,7 +993,7 @@ function drawTimeline() {
     if (pre) bar.innerHTML = pre + bar.innerHTML;
   }
   const lg = document.getElementById("tllegend");
-  if (lg) lg.innerHTML = D.groups.filter(g => used.has(g.id)).map(g => `<span class="nw"><span class="dot" style="background:${g.color}"></span> ${esc(g.label)}</span>`).join(" &nbsp;");   // 只列这段时间图上有的
+  if (lg) { const h = D.groups.filter(g => used.has(g.id)).map(g => `<span class="nw"><span class="dot" style="background:${g.color}"></span> ${esc(g.label)}</span>`).join(" &nbsp;"); if (lg._tlh !== h) lg.innerHTML = lg._tlh = h; }   // 只列这段时间图上有的；拖着时每帧都调，没变不写
   ensureEvents();
 }
 // 依赖连线（#111）：任务写了 after= / afterany=（worker 推演的 deps）、等的是本项目图上画出来的任务时连线；等别的项目的、等的不在图上的只写在悬停里，
@@ -1056,7 +1055,7 @@ function depLines(c) {
     DEPH.edges.push({a, b, t, pts: depPts(A, B, mid).pts});
     s += `<g class="dl${k ? " k" : ""}${t ? " t" : ""}${depOn(DEPH.ch, a, b, t) ? " on" : ""}" data-a="${esc(a)}" data-b="${esc(b)}"><path d="${d}"/><path class="ar" d="${ar}"/></g>`;
   }
-  return `<g clip-path="url(#tlclip)" style="pointer-events:none">${s}</g>`;
+  return `<g style="pointer-events:none">${s}</g>`;     // 裁剪与平移由 tlSvg 的 un 层统一套
 }
 // 悬停时间线有依赖链的任务条时，返回高亮折线段与关联任务块的视口矩形供 placeTip 避让
 function depAvoid(e, el) {
@@ -1117,22 +1116,26 @@ function tlHostHover(rect, e) {
 }
 // 主机表头一行（上面有分隔线，这台的车道缩进挂在下面）：主机短名；整机 GPU 利用率画成浅蓝底，同轴叠加青绿色 CPU 占用折线（0–100%，#208）；
 // ev 时底边一条事件色带（连不上、drain、暂停、续租截止、没在采集），竖线是换容器、续租与作废重排
-function hostRow(host, hb, ev, y, h, c) {
-  // 逐次采样只留 24 小时：更早的、或看的区间超过一天半时用每小时平均（保留 30 天）
-  const H = HIST(host.id), long = c.t1 - c.t0 > 36 * 3600;
-  const gpuS = hostSeries(H.filter(p => p.busy), D.util_hourly?.[host.id], p => avg(p.busy), c, long);
-  const cpuS = hostSeries(H.filter(p => p.cpu_pct != null), D.cpu_hourly?.[host.id], p => p.cpu_pct, c, long);
-  const ub = y + (ev ? h - 15 : h - 2), Y = v => ub - (ub - y - 3) * v / 100;     // 利用率的底边与高度（GPU 与 CPU 同轴 0–100%；ev 时底边事件带下方留 4px 呼吸间距，#247）
-  const cv = cpuView(host), cy = y + (ub - y) / 2, bw = host.pool_label ? POOL_BADGE_W + 4 : 0;
+const hostLong = c => c.vt1 - c.vt0 > 36 * 3600;     // 看的区间超过一天半：逐次采样换每小时平均（按看得见的窗口算，拖着平移多画的那段不改它）
+// 主机表头的行名（左栏，不随平移动）
+function hostLab(host, ev, y, h, c) {
+  const long = hostLong(c), ub = y + (ev ? h - 15 : h - 2), cv = cpuView(host), cy = y + (ub - y) / 2, bw = host.pool_label ? POOL_BADGE_W + 4 : 0;
   const htxt = fit(hostShort(host), Math.max(24, c.L - 6 - bw));
   const bx = Math.min(c.L - 4 - POOL_BADGE_W, textW(htxt) + 4);
-  let s = `<text class="lab" x="0" y="${cy + 5}" style="font-weight:600" ${tip(`${host.label}`
+  return `<text class="lab" x="0" y="${cy + 5}" style="font-weight:600" ${tip(`${host.label}`
     + (host.pool_label ? "\n" + poolBadgeTip(host) : "")
     + `\n蓝底蓝线：整机 GPU 平均利用率（含同机别的项目${long ? "，每小时平均" : ""}）\n青绿线：整机 CPU 占用率（同轴，按容器配额或可用核数换算）`
     + (cv.has ? `\n此刻 CPU ${cv.short}${cv.thrStr ? " · " + cv.thrStr : ""}` : "")
     + (ev ? "\n底边色带：连不上、drain、暂停、续租截止、labmon 没在采集；竖线是换容器、续租与作废重排" : ""))}>${esc(htxt)}</text>`
     + poolBadge(host, {x: bx, y: cy + 0.5});
-  s += `<g clip-path="url(#tlclip)">`;
+}
+function hostRow(host, hb, ev, y, h, c) {
+  // 逐次采样只留 24 小时：更早的、或看的区间超过一天半时用每小时平均（保留 30 天）
+  const H = HIST(host.id), long = hostLong(c);
+  const gpuS = hostSeries(H.filter(p => p.busy), D.util_hourly?.[host.id], p => avg(p.busy), c, long);
+  const cpuS = hostSeries(H.filter(p => p.cpu_pct != null), D.cpu_hourly?.[host.id], p => p.cpu_pct, c, long);
+  const ub = y + (ev ? h - 15 : h - 2), Y = v => ub - (ub - y - 3) * v / 100;     // 利用率的底边与高度（GPU 与 CPU 同轴 0–100%；ev 时底边事件带下方留 4px 呼吸间距，#247）
+  let s = "";
   for (const sg of gpuS.segs) {
     const l = sg.map((p, i) => (i ? "L" : "M") + c.X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join("");
     c.seen.add("util");
@@ -1143,7 +1146,6 @@ function hostRow(host, hb, ev, y, h, c) {
     c.seen.add("cpu");
     s += `<path d="${l}" fill="none" stroke="var(--cpu)" stroke-width="1.25" stroke-opacity=".9"/>`;
   }
-  s += `</g>`;
   if (gpuS.pts.length || cpuS.pts.length) {
     TLH[host.id] = {host, gpuPts: gpuS.pts, cpuPts: cpuS.pts, long};
     s += `<rect class="tl-h" data-thost="${esc(host.id)}" x="${c.L}" y="${y}" width="${c.PW}" height="${Math.max(4, ub - y)}" fill="transparent"/>`;
@@ -1170,11 +1172,15 @@ function hostRow(host, hb, ev, y, h, c) {
   return s;
 }
 // 同机别的项目的占用情况（工作台 occupancy：已跑的、在跑的、worker 推演的排队，含 GPU 与纯 CPU 任务，#244），重叠的分道；本项目的车道空着时看这一行就知道资源被谁占着
-function othersRow(host, oc, lay, y, h, c, all = oc) {
-  const isOth = x => !!(x.other || !x.p);
-  const who = [...new Set((oc.length ? oc : all).map(x => isOth(x) ? "他人占用" : x.p))];
-  let s = `<text x="10" y="${y + h / 2 + 4}" style="font-size:10.5px" ${tip(`${host.label} 上别的项目占用情况（含 GPU 与纯 CPU 任务）：${who.join("、")}\n实色已跑，描边在跑，淡色是 worker 按同一套放行规则推演的排队；本项目车道上的“让位”就是在等它们`)}>${esc(fit("别的项目", c.L - 16))}</text>`;
-  s += `<rect x="${c.L}" y="${y + h / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
+const ocOth = x => !!(x.other || !x.p);
+// 行名：悬停列出看得见的窗口里有哪些项目（一个都没有时列全部）
+function othersLab(host, vis, all, y, h, c) {
+  const who = [...new Set((vis.length ? vis : all).map(x => ocOth(x) ? "他人占用" : x.p))];
+  return `<text x="10" y="${y + h / 2 + 4}" style="font-size:10.5px" ${tip(`${host.label} 上别的项目占用情况（含 GPU 与纯 CPU 任务）：${who.join("、")}\n实色已跑，描边在跑，淡色是 worker 按同一套放行规则推演的排队；本项目车道上的“让位”就是在等它们`)}>${esc(fit("别的项目", c.L - 16))}</text>`;
+}
+function othersRow(host, oc, lay, y, h, c) {
+  const isOth = ocOth;
+  const s = `<rect x="${c.L}" y="${y + h / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
   return s + occBars(oc, y, h, c, {layout: lay, color: p => (p && EV.colors?.[p]) || "var(--faint)",
     label: x => isOth(x) ? "他人占用" : x.n,
     pre: x => (isOth(x) ? "" : x.p + " ") + (x.g?.length ? "" : "[CPU] "),
@@ -1196,12 +1202,11 @@ function parPack(l, js) {
   xs.forEach(x => k.set(x.id, x.k));
   return {...lay, k};
 }
-function laneRow(l, hb, gs, y, h, c, used, pk) {
+// 车道的行名（左栏）与右边距里的「⏸ 已暂停」「→ 窗口外的结束时刻」：按看得见的窗口算，不随平移动
+function laneLab(l, gs, y, h, c, pk) {
   let s = "";
-  const r = c.nrow = (c.nrow || 0) + 1;     // 行号：依赖连线认同一行（depLines）
   const js = rowJobs(l, l.away || l.host);
   pk ||= parPack(l, js);
-  const th = (h - 6) / pk.n, bh = Math.max(4, th - (pk.n > 1 ? 1.5 : 0));
   const lt = l.away ? `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n` + (l.pool ? `清单已交回算力池，之后的任务等看板放到某台；这一行是它在 ${hostOf(l.away).label || l.away} 跑过、在跑的任务`
     : `清单已登记到 ${hostOf(l.host).label || l.host}，之后的任务在那台跑；这一格是登记搬走前 ${hostOf(l.away).label || l.away} 放行的，在这台跑完`) : `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n计划项：${laneGroups(js).map(g => GROUPS[g]?.label || g).join("、") || "—"}\n完成 ${l.done}/${l.total} · 排队 ${js.filter(j => j.status === "queued").length}${l.failed ? " · 失败 " + l.failed : ""}\n${l.shared ? `算力池共享清单：池内各台逐行认领，全池同时最多 ${l.par || 1} 行，此刻在跑 ${l.running_n || 0} 行；行序只是领取先后，排队行的预计时刻取积压推演机的推演\n` : l.par > 1 ? `并行清单：同时最多 ${l.par} 行，此刻在跑 ${l.running_n || 0} 行（卡吃满、在限流时 worker 不再加行）\n` : ""}${laneState(l)}${l.eta_ts ? "\n本车道完成 " + ts(l.eta_ts) + (l.has_hold ? holdGuess(js) ? "（含暂停，时长是猜的）" : "（含暂停，按它等的任务算）" : "") + (l.overrun ? "（当前任务已超估时，会更晚）" : "") : ""}${l.fs_skew ? `\n共享盘时钟${l.fs_skew > 0 ? "快" : "慢"} ${f1(Math.abs(l.fs_skew) / 60)} 分（已校正）` : ""}`;
   const dc = l.away ? "var(--ok)" : l.returned ? "var(--faint)" : l.paused || l.holding || l.waiting ? "var(--warn)" : l.alive || l.managed && l.unfinished ? "var(--ok)" : l.unfinished && l.started !== false ? "var(--bad)" : "var(--faint)";
@@ -1214,6 +1219,18 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
     <text class="lab" x="18" y="${ly}">${esc(laneFit(l, room, tail))}</text>${two ? `<text x="18" y="${ly + 14}" style="font-size:10px;fill:var(--muted)">${esc(parTag(l))}</text>` : ""}
     ${fold ? `<circle cx="${room + 25}" cy="${ly - 4}" r="2.5" fill="${gcolor(gs[0])}"/><text x="${room + 29}" y="${ly}" style="font-size:9.5px;fill:var(--muted)">${gs.length}</text>`
       : ds.map((g, k) => `<circle cx="${c.L - 8 - 7 * (ds.length - 1 - k)}" cy="${ly - 4}" r="2.5" fill="${gcolor(g)}"/>`).join("")}</g>`;
+  if (l.away || c.R <= 20) return s;
+  if (l.paused) return s + `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--warn)">⏸ 已暂停</text>`;
+  let beyond = null;
+  for (const j of js) { const e0 = barT1(j); if (e0 != null && e0 > c.t1 && j.status !== "done" && jobT0(j) != null) beyond = Math.max(beyond || 0, e0); }
+  return beyond ? s + `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--fg)">→ ${ts(beyond)}</text>` : s;
+}
+function laneRow(l, hb, y, h, c, used, pk) {
+  let s = "";
+  const r = c.nrow = (c.nrow || 0) + 1;     // 行号：依赖连线认同一行（depLines）
+  const js = rowJobs(l, l.away || l.host);
+  pk ||= parPack(l, js);
+  const th = (h - 6) / pk.n, bh = Math.max(4, th - (pk.n > 1 ? 1.5 : 0));
   // 空档：中线虚线＋原因（最可能的一条），悬停列出全部
   for (const g of l.away ? [] : laneGaps(l, js, hb)) {
     if (!c.win(g.a, g.b)) continue;
@@ -1250,14 +1267,12 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
     }
     return out + "</g>";
   };
-  let beyond = null;
   const over = [];
   for (const j of js) {
     const a0 = jobT0(j), e0 = barT1(j);
     if (a0 == null || e0 == null) continue;
-    if (e0 > c.t1 && j.status !== "done") beyond = Math.max(beyond || 0, e0);
     if (e0 < c.t0 || a0 > c.t1) continue;
-    used.add(j.group);
+    if (e0 > c.vt0 && a0 < c.vt1) used.add(j.group);     // 计划项图例只算看得见的窗口（拖着平移时左右多画的不算）
     const k = pk.k.get(j.id) || 0;
     if (pk.over && k >= pk.n - 1) over.push({j, t0: a0, t1: e0});
     else s += drawJob(j, a0, e0, k);
@@ -1286,11 +1301,7 @@ function laneRow(l, hb, gs, y, h, c, used, pk) {
     const n = m.xs.length, list = m.xs.slice(0, 8).map(x => `${ts(x.t0)} ${x.name}（${dur(x.t1 - x.t0)}${l.shared && x.host ? ` · ${hostShort(hostOf(x.host))}` : ""}）`).join("\n");     // 时长按起止算（collect._attempts 只给 t0、t1）；共享清单的尝试画在池那一行，写是哪台
     s += attemptMark((m.x0 + m.x1) / 2, y + h - 6, n, `style="cursor:default" ${tip(`失败的尝试${n > 1 ? ` ${n} 次` : ""}（后来重跑成功的也留着）\n${list}${n > 8 ? `\n… 另 ${n - 8} 次` : ""}`)}`);
   }
-  s += ephemeralTtlLine(hostOf(l.away || l.host), y, h, c, NOW);
-  if (l.away) return s;
-  if (l.paused && c.R > 20) s += `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--warn)">⏸ 已暂停</text>`;
-  else if (beyond && c.R > 20) s += `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--fg)">→ ${ts(beyond)}</text>`;
-  return s;
+  return s + ephemeralTtlLine(hostOf(l.away || l.host), y, h, c, NOW);
 }
 /* ---------- 计划项 ---------- */
 // 大量小规模并行时的紧凑视图（Issue #69）：计划项多于 groups 个时完成的全收进一行；在跑的多于 run 个时运行中卡按计划项分组、一个任务一行
@@ -1744,8 +1755,7 @@ document.addEventListener("input", e => {
   const t = e.target?.closest?.("[data-jq]");
   if (!t) return;
   SS.set("jq", t.value);
-  clearTimeout(JQ_T);
-  JQ_T = setTimeout(() => { JQ_T = 0; patchJobDetails(); }, 150);
+  if (!JQ_T) JQ_T = requestAnimationFrame(() => { JQ_T = 0; patchJobDetails(); });     // 敲一个字下一帧就筛（同一帧里连敲的合成一次），不等停手（#650）
 });
 document.addEventListener("click", e => {
   const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-rw],[data-rv],[data-f],[data-g],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
@@ -1770,7 +1780,7 @@ document.addEventListener("click", e => {
   else if (t.dataset.more) { const m = SS.get("more", {}); m[t.dataset.more] = Math.max(JDET_INIT, Number(m[t.dataset.more]) || JDET_INIT) + JDET_STEP; SS.set("more", m); patchJobDetails(); }
   else if (t.dataset.less) { const m = SS.get("more", {}); delete m[t.dataset.less]; SS.set("more", m); patchJobDetails(); }
   else if (t.matches("[data-jq-clear]")) {
-    clearTimeout(JQ_T); JQ_T = 0;
+    cancelAnimationFrame(JQ_T); JQ_T = 0;
     SS.set("jq", "");
     const inp = document.querySelector("[data-jq]");
     if (inp) inp.value = "";
@@ -1818,7 +1828,7 @@ document.addEventListener("pointerover", e => {
   depHover(g ? g.dataset.j : null);
 });
 window.addEventListener("beforeunload", saveView);
-let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(drawTimeline, 150); });
+window.addEventListener("resize", tlResize);     // 窗口宽度变着时时间线每帧跟着画（#650）
 function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d); rebuildHist(d); }
 let lastDraw = Date.now(), lastPollOk = Date.now();
 let FRAME_ACTIVE = (() => { try { return !window.frameElement?.hidden; } catch (e) { return true; } })();
@@ -1869,10 +1879,10 @@ function loadEvents(days = evNeedDays(), {force = false} = {}) {
   return p;
 }
 function ensureEvents() {
-  if (!LIVE || TL.d || TL.lk || (!EVOK && !EV_INFLIGHT)) return;
+  if (!LIVE || (!EVOK && !EV_INFLIGHT)) return;     // 拖着往前看超出已取的天数时也马上去取、取到就画（#650），不等松手
   const need = evNeedDays();
   if (need > EV_DAYS && need > EV_INFLIGHT) {
-    loadEvents(need).then(changed => { if (changed && !TL.d) drawTimeline(); });
+    loadEvents(need).then(changed => { if (changed) drawTimeline(); });
   }
 }
 async function poll() {
@@ -1891,8 +1901,8 @@ async function poll() {
   const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
   if (!TL.d && (hasNew || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000)) redraw();
   // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
-  if (hasNew) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed && !TL.d) drawTimeline(); });
-  else if (evMiss) loadEvents().then(changed => { if (changed && !TL.d) drawTimeline(); });
+  if (hasNew) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed) drawTimeline(); });
+  else if (evMiss) loadEvents().then(changed => { if (changed) drawTimeline(); });
 }
 async function collectNow() {
   BUSY = true; rerender(); tellTop();
@@ -1911,13 +1921,13 @@ async function collectNow() {
     }
   } catch (e) { OFFLINE = e?.timeout ? e.message : "立即采集失败：" + (e.message || e); }
   BUSY = false; rerender(); lastDraw = Date.now(); tellTop();
-  if (gotNew) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed && !TL.d) drawTimeline(); });
+  if (gotNew) loadEvents(evNeedDays(), {force: true}).then(changed => { if (changed) drawTimeline(); });
 }
 // 嵌在看板里：看板顶栏显示这里的更新时间、采集中与连不上的提示（经 embedState 取），立即采集也由看板调 collectNow
 function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
 function tellTop() { if (EMBED) try { parent.frameChanged?.(); } catch (e) {} }
 function first() { render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
-if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(changed => { if (changed && !TL.d) drawTimeline(); }); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
+if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(changed => { if (changed) drawTimeline(); }); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
 else { first(); setTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }
 </script>
 </body>

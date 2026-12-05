@@ -362,7 +362,7 @@ module.exports = function register(ctx) {
     clean(high, "#257 高时间线双刻度");
   });
 
-  // #602：图没变不重写；拖动期间不整张重画、松手画一次。给 tlbox 的 innerHTML 加计数，定时器排进队列手动跑（桩里的 setTimeout 不触发）
+  // #602：图没变不重写。#650：拖动、滚轮、缩放、改窗口宽时每帧按当前窗口画。给 tlbox 的 innerHTML 加计数，定时器与下一帧排进队列手动跑（桩里的 setTimeout、requestAnimationFrame 不触发）
   function tlCount(C) {
     const box = el(C, "tlbox"), L = {};
     let n = 0, v = box.innerHTML;
@@ -370,7 +370,10 @@ module.exports = function register(ctx) {
     box.addEventListener = (type, fn) => { (L[type] ||= []).push(fn); };
     box.setPointerCapture = () => {};
     box._tl = 0; box._tlh = null;                     // 页面装进来时已画过、绑过：重新绑到计数的监听上，下一次照画
-    run(C, "Q = []; setTimeout = f => { Q.push(f); return Q.length; }; clearTimeout = () => {}; flush = () => { while (Q.length) Q.shift()(); }");
+    run(C, `Q = []; QI = 0; const q = raf => f => { const e = {f, raf, id: ++QI}; Q.push(e); return e.id; };
+      setTimeout = q(false); requestAnimationFrame = q(true); clearTimeout = cancelAnimationFrame = id => { for (const e of Q) if (e.id === id) e.f = null; };
+      flush = () => { while (Q.length) { const e = Q.shift(); if (e.f) e.f(); } };
+      frame = () => { const fs = Q.filter(e => e.raf); Q = Q.filter(e => !e.raf); for (const e of fs) if (e.f) e.f(); };`);     // frame：只跑排到下一帧的
     return {n: () => n, L};
   }
   t("timeline", "时间线：数据与窗口没变时 render(false)、render(\"keep\") 不重写图，换一轮数据才重画（#602）", () => {
@@ -387,19 +390,111 @@ module.exports = function register(ctx) {
     run(P2, "drawTimeline()"); const m = p.n(); run(P2, "drawTimeline(); drawTimeline()");
     ok(p.n() === m, `项目页图没变却重写了 ${p.n() - m} 次`);
   });
-  t("timeline", "时间线：拖动 10 帧期间不重写图，松手后按新窗口画一次（#602）", () => {
+  t("timeline", "时间线：拖动中每帧按当前窗口画（左右多画一个窗口宽），松手后照看的窗口整张画一次（#650）", () => {
     const C = ovCtx(clone(OV), RR, "#/");
     const c = tlCount(C);
     run(C, "render(true); flush()");
     const n0 = c.n(), r0 = run(C, "tlRange()"), tgt = {closest: () => null};
     c.L.pointerdown[0]({button: 0, clientX: 600, target: tgt});
-    for (let i = 1; i <= 10; i++) { c.L.pointermove[0]({clientX: 600 - 20 * i, pointerId: 1, target: tgt}); run(C, "flush()"); }
-    ok(c.n() === n0, `拖动期间重写了 ${c.n() - n0} 次`);
-    run(C, `D.generated = ${NOW} + 60; render(false); flush()`);
-    ok(c.n() === n0, "拖动期间的定时刷新应推迟到松手");
-    c.L.pointerup[0]({}); run(C, "flush()");
+    for (let i = 1; i <= 10; i++) {
+      c.L.pointermove[0]({clientX: 600 - 20 * i, pointerId: 1, target: tgt}); run(C, "flush()");
+      const g = run(C, "[TL.g.t0, TL.g.t1, tlRange().t0, tlRange().t1, TL.pb.k]");
+      ok(Math.abs(g[0] - g[2]) < 1 && Math.abs(g[1] - g[3]) < 1, `第 ${i} 帧画的窗口没跟上：${JSON.stringify(g)}`);
+      ok(g[4] === 1, `拖着平移时应左右各多画一个窗口宽：k=${g[4]}`);
+    }
+    ok(c.n() >= n0 + 10, `拖动 10 帧应每帧都画：写了 ${c.n() - n0} 次`);
+    const html = el(C, "tlbox").innerHTML;
+    ok(html.includes('class="tl-pan"'), "绘图区应包在平移层里");
     const r1 = run(C, "tlRange()");
-    ok(c.n() === n0 + 1 && r1.t0 > r0.t0, `松手后应按新窗口画一次：写 ${c.n() - n0} 次，t0 ${r0.t0} → ${r1.t0}`);
+    ok(r1.t0 > r0.t0, "往左拖应看更晚的");
+    c.L.pointerup[0]({}); run(C, "flush()");
+    ok(run(C, "TL.pb.k") === 0 && !run(C, "tlBusy()"), "松手后应按看的窗口整张画（不再多画）");
+  });
+  t("timeline", "时间线：拖着平移在多画的范围内只挪平移层不重画，用完七成再画；缩放每帧重画（#650）", () => {
+    const C = ovCtx(clone(OV), RR, "#/");
+    const c = tlCount(C), box = el(C, "tlbox");
+    run(C, "render(true); flush()");
+    const tgt = {closest: () => null};
+    c.L.pointerdown[0]({button: 0, clientX: 600, target: tgt});
+    c.L.pointermove[0]({clientX: 590, pointerId: 1, target: tgt}); run(C, "flush()");
+    // 桩里找不到各块（querySelector 给 null）：装上假的块与平移层，走浏览器里的那条路
+    const pan = {attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; }};
+    box._tle = new Map([["", {setAttribute() {}}], ...[...box._tlp.keys()].map(k => [k, {innerHTML: ""}])]); box._tlpan = [pan]; box.isConnected = true;
+    run(C, "DRAWS = 0; { const d0 = TL.cfg.draw; TL.cfg.draw = () => { DRAWS++; d0(); }; }");
+    const g = run(C, "TL.g"), span = g.t1 - g.t0;
+    c.L.pointermove[0]({clientX: 590 - g.PW * .3, pointerId: 1, target: tgt}); run(C, "flush()");
+    ok(run(C, "DRAWS") === 0, "多画的范围内平移不该重画");
+    const dx = run(C, "TL.dx"), want = -g.PW * (run(C, "tlRange().t0") - g.t0) / span;
+    ok(Math.abs(dx - want) < .01 && /^translate\(-?[\d.]+,0\)$/.test(pan.attrs.transform || ""), `平移层应挪 ${want}：${dx}，${pan.attrs.transform}`);
+    c.L.pointermove[0]({clientX: 590 - g.PW * .8, pointerId: 1, target: tgt}); run(C, "flush()");
+    ok(run(C, "DRAWS") === 1 && !pan.attrs.transform, "用过七成应按新窗口重画一次，平移归零");
+    c.L.pointerup[0]({}); run(C, "flush()");
+    const d1 = run(C, "DRAWS"), ev = o => ({deltaMode: 0, deltaX: 0, deltaY: 0, preventDefault() {}, ...o});
+    for (let i = 0; i < 3; i++) { c.L.wheel[0](ev({ctrlKey: true, deltaY: -20, clientX: 600})); run(C, "frame()"); }
+    ok(run(C, "DRAWS") === d1 + 3, `缩放 3 下应各画一次：${run(C, "DRAWS") - d1}`);
+    ok(Math.abs(run(C, "TL.g.t1 - TL.g.t0") - run(C, "tlRange().t1 - tlRange().t0")) < 1, "缩放后画的宽度应与看的窗口一致（条与刻度不变形）");
+  });
+  t("timeline", "时间线：tlSvg 多画时行名与右边距按看的窗口、绘图区按多画的范围，块各自包一层 data-tp（#650）", () => {
+    const C = ovCtx(clone(OV), RR, "#/");
+    run(C, "render(true)");
+    const r = run(C, `(() => { const box = document.getElementById("tlbox"), R = tlRange(), span = R.t1 - R.t0, got = {};
+      const rows = [{key: "a", h: 20, sep: true, draw: (y, h, c) => { got.d = [c.t0, c.t1, c.vt0, c.vt1]; return '<rect class="pl"/>'; }, lab: (y, h, c) => { got.l = [c.t0, c.t1]; return '<text class="lb">名</text>'; }},
+                    {key: "b", h: 20, draw: () => '<rect class="pl2"/>'}];
+      const out = {}, html = tlSvg(box, rows, {range: R, ov: 1, out});
+      return {span, R, got, html, parts: out.parts.map(([k]) => k)}; })()`);
+    ok(Math.abs(r.got.d[0] - (r.R.t0 - r.span)) < 1 && Math.abs(r.got.d[1] - (r.R.t1 + r.span)) < 1, "draw 应拿多画的范围：" + JSON.stringify(r.got.d));
+    ok(Math.abs(r.got.d[2] - r.R.t0) < 1 && Math.abs(r.got.l[0] - r.R.t0) < 1 && Math.abs(r.got.l[1] - r.R.t1) < 1, "lab 与 vt0/vt1 应是看的窗口：" + JSON.stringify(r.got));
+    ok(JSON.stringify(r.parts) === JSON.stringify(["cp", "ax", "al", "un", "r0", "r1", "l0", "l1", "mk", "ms"]), JSON.stringify(r.parts));
+    const pans = r.html.split('class="tl-pan"').slice(1);
+    ok(pans.some(x => x.includes('class="pl"')) && !pans.some(x => x.split("</g></g>")[0].includes('class="lb"')), "绘图区的条该在平移层里，行名不在");
+    ok(r.html.indexOf('data-tp="l0"') < r.html.indexOf('data-tp="r0"'), "行名先于绘图区");
+    clean(r.html, "多画的 tlSvg");
+  });
+  t("timeline", "时间线：逐块更新只写变了的块，拖着平移时左栏行名不重写；忙时图例不因只画看得见的行而少项（#650）", () => {
+    const C = ovCtx(clone(OV), RR, "#/");
+    const c = tlCount(C), box = el(C, "tlbox");
+    // 桩里没有选择器：按 innerHTML 里的 data-tp 造各块的假元素，记每块写了几次
+    const W = {};
+    const mk = k => { let v = ""; const e = {dataset: {tp: k}, setAttribute() {}, removeAttribute() {}}; Object.defineProperty(e, "innerHTML", {get: () => v, set: x => { W[k] = (W[k] || 0) + 1; v = x; }}); return e; };
+    box.querySelector = q => q === "svg" ? {setAttribute() {}} : null;
+    box.querySelectorAll = q => q === "[data-tp]" ? [...box.innerHTML.matchAll(/data-tp="([^"]+)"/g)].map(m => mk(m[1])) : [];
+    run(C, "render(true); flush()");
+    ok(box._tle && box._tle.size > 5, "各块应找得到");
+    const n0 = c.n();
+    for (const k in W) delete W[k];
+    run(C, "drawTimeline(); flush()");
+    ok(c.n() === n0 && !Object.keys(W).length, "没变时一块都不该写：" + JSON.stringify(W));
+    run(C, "TL.wh = 1; tlZoom(0.9); flush()");
+    ok(c.n() === n0, "结构没变时缩放不该整张写");
+    ok(Object.keys(W).some(k => /^r\d+$/.test(k)) && W.ax, "缩放应改绘图区与刻度：" + JSON.stringify(W));
+    ok(!Object.keys(W).some(k => /^l\d+$/.test(k)), "缩放、平移不该重写左栏行名：" + JSON.stringify(W));
+    run(C, "TL.seen.add('zz_test')");
+    run(C, "drawTimeline(); flush()");
+    ok(run(C, "TL.seen.has('zz_test')"), "忙时图例应并上之前画到的");
+    run(C, "TL.wh = 0; drawTimeline(); flush()");
+    ok(!run(C, "TL.seen.has('zz_test')"), "静下来整张画后图例按这次的");
+  });
+  t("timeline", "时间线：改窗口宽时每帧跟着画，停下后再整张画一次（#650）", () => {
+    const C = ovCtx(clone(OV), RR, "#/");
+    const c = tlCount(C);
+    run(C, "render(true); flush()");
+    const n0 = c.n(), box = el(C, "tlbox");
+    box.clientWidth = 700; run(C, "tlResize()");
+    ok(run(C, "tlBusy()") === true, "改宽中应算忙");
+    run(C, "frame()");
+    ok(c.n() === n0 + 1 && run(C, "TL.g.W") === 700, `改宽的那一帧就应按新宽画：${c.n() - n0}，W=${run(C, "TL.g.W")}`);
+    run(C, "flush()");
+    ok(run(C, "tlBusy()") === false, "停下后不再算忙");
+  });
+  t("timeline", "时间线：拖着往前看超出已取的天数时马上去取，不等松手（#650）", () => {
+    const P2 = pjCtx(clone(PJ), EVN);
+    run(P2, `EVOK = true; EV_DAYS = 2; EV_INFLIGHT = 0; CALLS = []; loadEvents = n => { CALLS.push(n); return Promise.resolve(false); };
+      TL.v = {a: -5 * 86400, b: -4 * 86400}; TL.d = {x: 0, r: tlRange(), moved: true}; tlLock(); ensureEvents()`);
+    ok(run(P2, "CALLS.length") === 1 && run(P2, "CALLS[0]") === 7, "项目页拖着时应去取 7 天的事件：" + JSON.stringify(run(P2, "CALLS")));
+    const C = ovCtx(clone(OV), RR, "#/");
+    run(C, `D.occ_days = 2; CALLS = []; loadOverviewOcc = n => { CALLS.push(n); return Promise.resolve(false); };
+      TL.v = {a: -5 * 86400, b: -4 * 86400}; TL.d = {x: 0, r: tlRange(), moved: true}; tlLock(); ensureOverviewOcc()`);
+    ok(run(C, "CALLS.length") === 1, "工作台拖着时应去取 7 天的占用：" + JSON.stringify(run(C, "CALLS")));
   });
 
   // #619 审查：滚轮后 250ms 内点预设，忙碌标记要一并清掉；预览只移动绘图区；预览期间滚轮缩放的锚点按当前窗口换算
@@ -413,21 +508,6 @@ module.exports = function register(ctx) {
     ok(run(C, "tlBusy()") === false, "点了预设后仍算忙：之后的刷新都画不出来");
     const n = c.n(); run(C, `D.generated = ${NOW} + 600; render(false); flush()`);
     ok(c.n() === n + 1, `点预设后换一轮数据应重画：${c.n() - n}`);
-  });
-  t("timeline", "时间线：拖动预览只移动绘图区，左栏与右边距不跟着走（#602 审查）", () => {
-    const C = ovCtx(clone(OV), RR, "#/");
-    const c = tlCount(C), box = el(C, "tlbox");
-    run(C, "render(true); flush()");
-    const svg = {style: {}, cloneNode: () => ({style: {}, remove() {}})};
-    box.querySelector = q => q === ":scope > svg" ? svg : null;
-    const tgt = {closest: () => null};
-    c.L.pointerdown[0]({button: 0, clientX: 300, target: tgt});
-    for (let i = 1; i <= 5; i++) c.L.pointermove[0]({clientX: 300 + 50 * i, pointerId: 1, target: tgt});
-    const g = run(C, "TL.g");
-    ok(/^matrix\(/.test(svg.style.transform || ""), "拖动中应给图做变换预览");
-    ok(svg.style.clipPath === `inset(0px ${g.W - g.L - g.PW}px 0px ${g.L}px)`, `移动的那张应只留绘图区：${svg.style.clipPath}`);
-    c.L.pointerup[0]({}); run(C, "flush()");
-    ok(!svg.style.clipPath && !svg.style.transform, "松手后应清掉预览的变换与裁剪");
   });
   t("timeline", "时间线：横向平移预览中缩放，锚点按当前窗口换算（#602 审查）", () => {
     const C = ovCtx(clone(OV), RR, "#/");

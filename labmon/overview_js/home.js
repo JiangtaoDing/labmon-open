@@ -507,7 +507,7 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
 }
 function ensureOverviewOcc() {
   const base = D.occ_days;
-  if (!LIVE || base == null || base >= 7 || !TLH || TL.d || TL.lk) return;
+  if (!LIVE || base == null || base >= 7 || !TLH) return;     // 拖着往前看超出已取的 48 小时时也马上去取（#650），不等松手
   const need = occNeedDays();
   if (need <= base) return;
   const gen = D.generated;
@@ -515,7 +515,7 @@ function ensureOverviewOcc() {
   if (OCC_FULL.err && OCC_FULL.errGen === gen) return;
   if (OCC_FULL.prom && OCC_FULL.inflight >= need && OCC_FULL.reqGen === gen) return;
   loadOverviewOcc(need).then(changed => {
-    if ((changed || OCC_FULL.err) && !TL.d && TLH) drawTimeline();
+    if ((changed || OCC_FULL.err) && TLH) drawTimeline();     // 拖着时也马上画上（#650）
   });
 }
 tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), now: () => D.generated, draw: () => drawTimeline(),
@@ -523,7 +523,7 @@ tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), 
     return tlSpan(xs.map(x => x.t0), [...xs.map(x => x.t1), ...hs.map(h => h.lease_end).filter(Boolean), ...hs.map(ephemeralTtlEnd).filter(Boolean)]); },
   near: () => (TLH?.hs || []).flatMap(h => occOf(h.id)).map(x => [x.t0, x.t1, x.st === "run" || x.st === "plan"])});
 function drawTimeline() {
-  const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH || tlBusy()) return;     // 拖着、滚着时先不画，停下再画（#602）
+  const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH) return;
   tlBind(box); tlFrame();
   ensureOverviewOcc();
   const pGroups = TLH.showHost ? groupHostsByPool(TLH.hs) : [];
@@ -533,10 +533,10 @@ function drawTimeline() {
   const visHs = !showPoolFilter || !TL_POOL ? TLH.hs : (pGroups.find(g => grpKey(g) === TL_POOL)?.hosts || TLH.hs);
   const {t0, t1} = tlRange(), rows = [], used = new Set();
   const hostRows = visHs.map(h => {
-    const oc = occOf(h.id), gs = h.status?.info?.gpus || [];
-    const cpu = oc.filter(isCpuOcc).map(x => ({...x}));     // 纯 CPU 任务（#207）：有才动态追加 CPU 行，无则不画
-    return {h, oc, gs, cpu, n: gs.length + (cpu.length ? 1 : 0)};
+    const oc = occRows(occOf(h.id)), gs = h.status?.info?.gpus || [];
+    return {h, oc, gs, cpu: oc.cpu, n: gs.length + (oc.cpu.length ? 1 : 0)};     // 纯 CPU 任务（#207）：有才动态追加 CPU 行，无则不画
   });
+  const inWin = xs => { let on = false; for (const x of xs) if (x.t1 > t0 && x.t0 < t1) { on = true; used.add(x.other || !x.p ? "__other__" : x.p); } return on; };
   const totalRows = hostRows.reduce((a, r) => a + r.n, 0);
   const canHideIdle = totalRows > 12, hideIdle = canHideIdle && ST.get("tlIdle", true);
   let idleCount = 0, hiddenIdle = 0;
@@ -546,22 +546,20 @@ function drawTimeline() {
     let first = true;
     const hGrp = grp ? h.id : "", hCls = h.online === false ? "off" : "";
     for (const g of gs) {
-      const xs = oc.filter(x => x.g?.includes(g.i)).map(x => ({...x}));     // 多卡任务每张卡各画一条，各自分道
-      const active = xs.some(x => x.t1 > t0 && x.t0 < t1);
+      const {xs, lay} = oc.card(g.i), active = inWin(xs);     // 多卡任务每张卡各画一条，各自分道
       const key = `card:${h.id}:${g.i}`;
       if (canHideIdle && !active && !TL.lk?.rows.has(key)) {
         idleCount++;
         if (hideIdle) { hiddenIdle++; continue; }
       }
-      xs.forEach(x => { if (x.t1 > t0 && x.t0 < t1) used.add(x.other || !x.p ? "__other__" : x.p); });
-      const lay = tlRowLayout(tlPack(xs), OCC_CARD_LAY), isFirst = first;
-      rows.push({key, h: lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => cardRow(h, g, xs, lay, y, hh, c, isFirst)});
+      const isFirst = first;
+      rows.push({key, h: lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => cardRow(h, g, xs, lay, y, hh, c), lab: (y, hh, c) => cardLab(h, g, y, hh, c, isFirst)});
       first = false;
     }
     if (cpu.length) {
-      cpu.forEach(x => { if (x.t1 > t0 && x.t0 < t1) used.add(x.other || !x.p ? "__other__" : x.p); });
-      const lay = tlRowLayout(tlPack(cpu), OCC_CARD_LAY), isFirst = first;
-      rows.push({key: `cpu:${h.id}`, h: lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => cardRow(h, null, cpu, lay, y, hh, c, isFirst)});
+      inWin(cpu);
+      const lay = oc.cpuLay, isFirst = first;
+      rows.push({key: `cpu:${h.id}`, h: lay.h, gap: 0, sep: sep && isFirst, grp: hGrp, grpCls: hCls, draw: (y, hh, c) => cardRow(h, null, cpu, lay, y, hh, c), lab: (y, hh, c) => cardLab(h, null, y, hh, c, isFirst)});
     }
   }
   const ctl = document.getElementById("tlctl");
@@ -574,7 +572,8 @@ function drawTimeline() {
         : `<button type="button" class="lnk sm" data-tlidle aria-pressed="false">隐藏空闲卡（${idleCount} 张）</button>`) : "";
     const occHint = OCC_FULL.inflight > 0 && !OCC_FULL.occ ? `<span class="sm mut">加载 7 天历史中…</span>`
       : OCC_FULL.err && !OCC_FULL.occ && occNeedDays() > (D.occ_days || 7) ? `<span class="sm mut">7 天历史取不到</span>` : "";
-    ctl.innerHTML = pflt + idleBtn + occHint;
+    const h = pflt + idleBtn + occHint;
+    if (ctl._tlh !== h) ctl.innerHTML = ctl._tlh = h;     // 拖着时每帧都画：没变不写
   }
   const marks = [...new Map(D.projects.flatMap(p => p.markers || []).map(m => [m.label + m.ts, m])).values()];
   const hasOmittedCpu = visHs.some(h => h.occ_cpu_omitted) && !OCC_FULL.occ && LIVE;
@@ -588,24 +587,36 @@ function drawTimeline() {
     ["lease", "租期到期", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-dasharray="3 2" stroke-width="1.5"/>`, 12)],
     ephemeralTtlLegend()]});
   const lg = document.getElementById("tllegend");
-  if (lg) lg.innerHTML = [...used].map(p => p === "__other__"
+  const lgh = [...used].map(p => p === "__other__"
     ? `<span class="nw"><span class="dot" style="background:var(--faint)"></span> 他人占用</span>`
     : projName(p, {always: true})).join(" &nbsp;");     // 只列这段时间图上有的
+  if (lg && lg._tlh !== lgh) lg.innerHTML = lg._tlh = lgh;
 }
-function cardRow(h, g, xs, lay, y, hh, c, isFirst = true) {
+// 一台主机的占用按卡拆好、各自分道（#650）：只随数据（occOf 给的数组）变，拖动、缩放每帧不再重拆重排。分道按全部任务排，不随视图变（#143）
+const OCC_ROWS = new WeakMap();
+function occRows(oc) {
+  let r = OCC_ROWS.get(oc);
+  if (r) return r;
+  const cards = new Map(), cpu = oc.filter(isCpuOcc).map(x => ({...x}));
+  r = {cpu, cpuLay: tlRowLayout(tlPack(cpu), OCC_CARD_LAY),
+    card: i => { if (!cards.has(i)) { const xs = oc.filter(x => x.g?.includes(i)).map(x => ({...x})); cards.set(i, {xs, lay: tlRowLayout(tlPack(xs), OCC_CARD_LAY)}); } return cards.get(i); }};
+  OCC_ROWS.set(oc, r);
+  return r;
+}
+// 一张卡（g 为空是纯 CPU）一行的左栏行名（时间线的 lab，#650：拖着平移时不跟着绘图区挪）
+function cardLab(h, g, y, hh, c, isFirst = true) {
   const info = h.status?.info, q = info?.cpu_quota || info?.nproc;
   const rowTip = g ? `${h.label} GPU ${g.i}：现在 ${mb2g(g.used)} / ${mb2g(g.total)} GiB`
     : `${h.label} 纯 CPU 任务${info?.cpu_used != null && q ? `：现在 CPU ${g1(info.cpu_used)} / ${g1(q)} 核` : ""}`;
   const suf = g ? "卡 " + g.i : "CPU";
-  let s;
-  if (TLH.showHost) {
-    const hn = hostShort(h), fullLab = `${hn} ${suf}`, tx = 9;
-    const fitHn = fit(hn, Math.max(24, c.L - tx - 6 - textW(" " + suf)));
-    s = `<text class="tl-lbl" x="${tx}" y="${y + hh / 2 + 3.5}" aria-label="${esc(fullLab)}" ${tip(rowTip)}><tspan class="tl-hn${isFirst ? "" : " tl-hn-sub"}">${esc(fitHn)}</tspan><tspan class="tl-hs"> ${esc(suf)}</tspan></text>`;
-  } else {
-    s = `<text x="0" y="${y + hh / 2 + 3.5}" style="font-size:10.5px" ${tip(rowTip)}>${esc(fit(suf, c.L - 6))}</text>`;
-  }
-  s += `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
+  if (!TLH.showHost) return `<text x="0" y="${y + hh / 2 + 3.5}" style="font-size:10.5px" ${tip(rowTip)}>${esc(fit(suf, c.L - 6))}</text>`;
+  const hn = hostShort(h), fullLab = `${hn} ${suf}`, tx = 9;
+  const fitHn = fit(hn, Math.max(24, c.L - tx - 6 - textW(" " + suf)));
+  return `<text class="tl-lbl" x="${tx}" y="${y + hh / 2 + 3.5}" aria-label="${esc(fullLab)}" ${tip(rowTip)}><tspan class="tl-hn${isFirst ? "" : " tl-hn-sub"}">${esc(fitHn)}</tspan><tspan class="tl-hs"> ${esc(suf)}</tspan></text>`;
+}
+// 一张卡一行的绘图区：中线、占用条、租期到期线、临时主机参考释放线（时间线的 draw；c 可能是左右多画的范围，#650）
+function cardRow(h, g, xs, lay, y, hh, c) {
+  let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
   s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)", label: x => x.other || !x.p ? "他人占用" : x.n,
     text: x => (x.other || !x.p ? "他人占用" : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n}`)
       + `\n${occState(x)} · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`

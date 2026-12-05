@@ -978,12 +978,57 @@ const TL_WIN = {near: ["近景", null, null], day: ["24 小时", -6, 18], week: 
 const TL_MIN = 1800, TL_MAX = 60 * 86400;
 // 每页调一次 tlInit：get、set 读写本机存的设置（视图 tlv、预设 tl），now() 是页面上的“现在”，all() 给「全部」要包住的 [最早, 最晚]（经 tlSpan 算），
 // near() 给近景定宽用的任务 [[开始, 结束, 在跑或推演里排队], …]（经 tlFit 算），draw() 重画
-// key：窄屏上图例点开了没有；fw：近景上一次取的宽度档（滞回用，不存本机）；lk/lkt/last/cur：拖动与滚轮缩放平移时的布局锁（#143）
-const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, save: 0, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, box: null, pv: null};
+// key：窄屏上图例点开了没有；fw：近景上一次取的宽度档（滞回用，不存本机）；lk/lkt/last/cur：拖动与滚轮缩放平移时的布局锁（#143）；
+// wh：滚轮平移缩放中，rz/rzt：窗口缩放中（tlResize）；raf：已排了下一帧；full：下一帧要重画（不只是挪）；seen：上次整张画时图上出现过的画法（只画看得见的行时图例照它）；
+// pb：上次画的窗口 {t0, span, k}（k 是左右各多画了几个窗口宽）与 dx：之后只挪没画时绘图区平移了多少像素（#650）
+const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, full: false, save: 0, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, rz: 0, rzt: 0,
+  box: null, seen: null, pb: null, dx: 0, sc: 0, cv: null};
 function tlInit(cfg) {
   TL.cfg = cfg;
-  clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.last = null; TL.cur = null;
+  clearTimeout(TL.lkt); clearTimeout(TL.rzt); TL.lkt = TL.rzt = 0; TL.lk = null; TL.wh = TL.rz = 0; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null;
   const v = cfg.get("tlv", null); TL.v = Number.isFinite(v?.a) && Number.isFinite(v?.b) ? v : null;
+  // 拖着、滚着时页面上下滚动（滚轮缩放后接着滚页面）：新滚进视口的行下一帧补画（tlShow 只画看得见的行）
+  if (!TL.sc) { TL.sc = 1; document.addEventListener("scroll", () => { if (tlBusy()) tlReq(); }, {capture: true, passive: true}); }
+}
+// 排下一帧（#650）：同一帧里多次拖动、滚轮只处理一次。full 为假（tlView 平移、缩放）时，拖着平移且上次多画的还够用就只挪不画（tlTick）。
+// 页面在后台时 rAF 不触发，用定时器
+function tlReq(full = true) {
+  if (full) TL.full = true;
+  if (TL.raf) return;
+  TL.raf = !document.hidden && typeof requestAnimationFrame === "function" ? requestAnimationFrame(tlTick) : setTimeout(tlTick, 16);
+}
+// 拖着平移（窗口宽度不变）时：上次左右各多画了 k 个窗口宽（TL_OV），挪出去不到它的 TL_OV_USE 就只给绘图区改平移（不重拼、不重排），
+// 新露出的一段是已画好的真实内容；用到这一步或缩放了（宽度变了）才重画（借地图瓦片与虚拟滚动的 overscan，#650）
+const TL_OV = 1, TL_OV_USE = .7;
+// 这一帧画的范围（#650）：拖着平移、窗口宽度与上次画的相同时左右各多画 TL_OV 个窗口宽（k），缩放、静止时 k 为 0。
+// {t0, t1} 是看的窗口，[bt0, bt1] 是画的范围；页面按窗口挑要画的东西时（项目页「别的项目」那一行）按 bt0、bt1 挑，tlShow 照同一个画
+function tlBuf(r = tlRange()) {
+  const span = r.t1 - r.t0, k = (TL.d?.moved || TL.wh) && TL.pb && Math.abs(TL.pb.span - span) <= span * 1e-9 ? TL_OV : 0;
+  return {t0: r.t0, t1: r.t1, k, bt0: r.t0 - k * span, bt1: r.t1 + k * span};
+}
+function tlTick() {
+  TL.raf = 0;
+  const full = TL.full, pb = TL.pb, box = TL.box;
+  TL.full = false;
+  if (!full && pb?.k && tlBusy() && box?._tle && box.isConnected && TL.g) {
+    const {t0, t1} = tlRange(), span = t1 - t0, sh = t0 - pb.t0;
+    if (Math.abs(span - pb.span) <= span * 1e-9 && Math.abs(sh) <= pb.k * span * TL_OV_USE) {
+      tlPan(box, -TL.g.PW * sh / span);
+      const rg = document.querySelector?.("#tlbar .tl-rng"); if (rg) rg.textContent = `${ts(t0)} – ${ts(t1)}`;
+      return;
+    }
+  }
+  TL.cfg?.draw();
+}
+function tlPan(box, dx) {
+  if (dx === TL.dx) return;
+  TL.dx = dx;
+  for (const g of box._tlpan || []) dx ? g.setAttribute("transform", `translate(${dx.toFixed(2)},0)`) : g.removeAttribute("transform");
+}
+// 窗口宽度在变（两页的 resize）：每帧按新宽度画看得见的行，停了 150ms 再整张画一次（#650）
+function tlResize() {
+  TL.rz = 1; tlReq();
+  clearTimeout(TL.rzt); TL.rzt = setTimeout(() => { TL.rz = 0; TL.rzt = 0; tlReq(); }, 150);
 }
 // 拖动/滚轮平移或缩放期间锁住行结构（#143）：行不消失、行高与左栏宽只升不缩，松手或停止滚动后再收紧。两页共用
 function tlFrame() { TL.cur = {rows: new Map(), lw: 0, flags: Object.create(null)}; }
@@ -999,7 +1044,7 @@ function tlUnlock(delay = 0) {
   if (!TL.lk) return;
   if (delay > 0) { TL.lkt = setTimeout(() => tlUnlock(0), delay); return; }
   TL.lk = null; TL.wh = 0;
-  if (!TL.raf) TL.raf = setTimeout(() => { TL.raf = 0; TL.cfg?.draw(); }, 16);
+  tlReq();
 }
 function tlLockFlag(key, val) {
   const on = !!val || !!TL.lk?.flags[key];
@@ -1060,33 +1105,18 @@ function tlView(r, persist = true) {
   t0 = Math.min(now + 30 * 86400 - span, Math.max(now - TL_MAX, t0));     // 往前最多 60 天、往后 30 天
   TL.v = {a: t0 - now, b: t0 + span - now};
   if (persist) { clearTimeout(TL.save); TL.save = setTimeout(() => TL.cfg.set("tlv", TL.v), 250); }
-  if (tlBusy()) return tlPreview();                                     // 拖着、滚着：只做变换预览，停下再画（#602）
-  if (!TL.raf) TL.raf = setTimeout(() => { TL.raf = 0; TL.cfg.draw(); }, 16);   // 约一帧画一次（页面在后台时 rAF 不触发，用定时器）
+  tlReq(false);                                                         // 每帧最多处理一次，拖着、滚着时也是真实内容（#650，见 tlTick）
 }
-// 拖动、滚轮平移缩放期间（#602）：不每帧整张重画，只把已画好的那张按新窗口做横向变换（平移、缩放）预览，左栏与右边距由一份副本盖住不动；
-// 停下（松手、滚轮停了 250ms，见 tlUnlock）后照新窗口重画一次。期间别的重画（定时刷新、开关抽屉）由各页 drawTimeline 推迟到停下
-const tlBusy = () => !!(TL.d?.moved || TL.wh);
-// 屏幕横坐标 → 时刻（滚轮缩放锚点、双击放大、悬停读数共用）：拖着、滚着时图已按当前窗口做了变换预览，按 tlRange 换算；否则按上次画的 TL.g
+// 拖动、滚轮平移缩放、窗口缩放期间（#650）：每帧照新窗口画，只画视口里看得见的行（上下各多 TL_BAND 像素），其余行留着、停下（松手、滚轮停了 250ms，
+// 见 tlUnlock；窗口停了 150ms，见 tlResize）后整张画一次。期间的定时刷新照常画（同样只画看得见的行）
+const tlBusy = () => !!(TL.d?.moved || TL.wh || TL.rz);
+// 屏幕横坐标 → 时刻（滚轮缩放锚点、双击放大、悬停读数共用）：拖着、滚着时窗口可能已变、这一帧还没画，按 tlRange 换算；否则按上次画的 TL.g
 function tlAt(box, cx) { const g = TL.g, r = tlBusy() ? tlRange() : g, b = box.getBoundingClientRect(); return r.t0 + (cx - b.left - g.L) / g.PW * (r.t1 - r.t0); }
-function tlPreview() {
-  const box = TL.box, svg = box?.querySelector?.(":scope > svg"), g = TL.g;
-  if (!svg || !g) return;
-  const {t0, t1} = tlRange(), a = (g.t1 - g.t0) / (t1 - t0), b = g.L + g.PW * (g.t0 - t0) / (t1 - t0) - a * g.L;
-  if (!TL.pv) {
-    const cover = svg.cloneNode(true), r = g.L + g.PW;
-    cover.style.cssText = `position:absolute;left:0;top:0;pointer-events:none;background:var(--card);`
-      + `clip-path:polygon(evenodd,0 0,${g.W}px 0,${g.W}px 100%,0 100%,0 0,${g.L}px 0,${g.L}px 100%,${r}px 100%,${r}px 0,${g.L}px 0)`;
-    box.style.position = "relative"; box.style.overflow = "hidden"; svg.style.transformOrigin = "0 0";
-    svg.style.clipPath = `inset(0px ${g.W - r}px 0px ${g.L}px)`;          // 移动的那张只留绘图区：左栏的行名不跟着拖进图里
-    box.append(cover);
-    TL.pv = {svg, cover};
-  }
-  svg.style.transform = `matrix(${a},0,0,1,${b},0)`;
-}
-function tlPreviewEnd(box) {
-  if (!TL.pv) return;
-  TL.pv.cover.remove(); TL.pv.svg.style.transform = TL.pv.svg.style.clipPath = ""; box.style.position = box.style.overflow = "";
-  TL.pv = null;
+// 拖着、滚着时要画的纵向范围（图内坐标，图顶与 box 顶对齐）：视口上下各多 TL_BAND 像素；拿不到视口高度时整张画
+const TL_BAND = 120;
+function tlBand(box) {
+  const vh = window.innerHeight || document.documentElement?.clientHeight, top = box.getBoundingClientRect().top;
+  return vh > 0 && Number.isFinite(top) ? [-top - TL_BAND, vh - top + TL_BAND] : null;
 }
 function tlZoom(f, ta) {
   const r = tlRange();
@@ -1097,7 +1127,7 @@ function tlFollow() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0;
 // 时间线右上的按钮；点击由各页的 click 交给 tlClick（data-tl 换预设，data-tz 缩放或回到现在，data-tlkey 窄屏开关图例）
 function tlBar() {
   const mode = TL.cfg.get("tl", "near"), r = tlRange();
-  return (TL.v ? `<span class="sm mut nw hide-sm">${ts(r.t0)} – ${ts(r.t1)}</span><button class="btn" data-tz="now">回到现在</button>` : "")
+  return (TL.v ? `<span class="sm mut nw hide-sm tl-rng">${ts(r.t0)} – ${ts(r.t1)}</span><button class="btn" data-tz="now">回到现在</button>` : "")
     + `<div class="seg"><button data-tz="out" ${tip("缩小（看更长）")}>−</button><button data-tz="in" ${tip("放大")}>＋</button></div>`
     + `<div class="seg">${Object.entries(TL_WIN).map(([k, v]) => `<button data-tl="${k}" class="${!TL.v && k === mode ? "on" : ""}">${v[0]}</button>`).join("")}</div>`;
 }
@@ -1118,6 +1148,12 @@ function tlTicks(t0, t1, n) {
   }
   return {out, st};
 }
+// 拖着时盖一层透明的罩子显示抓手光标（#650）：以前给 #tlbox 加类、让里面每个元素都换光标，上万个节点时一开一关各要重算一遍样式（7 天视图约 25ms）
+function tlCover(on) {
+  if (!on) { TL.cv?.remove?.(); return; }
+  if (!TL.cv) { TL.cv = document.createElement("div"); TL.cv.style.cssText = "position:fixed;inset:0;z-index:2147483647;cursor:grabbing"; }
+  document.body.appendChild(TL.cv);
+}
 // 拖动平移、⌘/Ctrl＋滚轮或双指捏合缩放、横向滚动平移、双击放大（Shift 缩小）；box 本身不随重画替换，只绑一次
 function tlBind(box) {
   if (box._tl) return;
@@ -1132,7 +1168,7 @@ function tlBind(box) {
     const dx = e.clientX - TL.d.x;
     if (!TL.d.moved) {
       if (Math.abs(dx) < 4) return;
-      TL.d.moved = true; box.setPointerCapture(e.pointerId); box.classList.add("drag"); hideTip(); tlLock();
+      TL.d.moved = true; box.setPointerCapture(e.pointerId); tlCover(true); hideTip(); tlLock();
     }
     const k = (TL.d.r.t1 - TL.d.r.t0) / TL.g.PW;
     tlView({t0: TL.d.r.t0 - dx * k, t1: TL.d.r.t1 - dx * k});
@@ -1140,7 +1176,7 @@ function tlBind(box) {
   const up = () => {
     const moved = !!TL.d?.moved;
     if (moved) { TL.sw = true; setTimeout(() => { TL.sw = false; }, 0); }
-    TL.d = null; box.classList.remove("drag");
+    TL.d = null; tlCover(false);
     if (moved) tlUnlock(0);
   };
   box.addEventListener("pointerup", up);
@@ -1171,10 +1207,17 @@ function tlBind(box) {
 const TL_DEFS = `<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
   <line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2.2" stroke-opacity=".55"/></pattern>
   <pattern id="hatchw" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="var(--warn)" fill-opacity=".12"/><line x1="0" y1="0" x2="0" y2="5" stroke="var(--warn)" stroke-width="2" stroke-opacity=".6"/></pattern></defs>`;
-// 画一张时间线：rows [{h 行高, draw(y, h, c) → SVG, sep 一组的开头（上面画一条贯通的分隔线，第一行不画）}]，c 是坐标换算 {t0, t1, W, L, R, PW, narrow, X, cl, win, seen}；
-// o.markers [{label, ts}] 里程碑（视图之外的在右上角提示），o.seen 收集图上出现了哪些画法（图例只列这些），o.under(c) 画完各行后调、结果压在各行下面。TL.g 记下布局给拖动、缩放换算
+// 画一张时间线：rows [{h 行高, draw(y, h, c) → 绘图区里的 SVG, lab(y, h, c) → 左栏行名与右边距的 SVG（可省）, sep 一组的开头（上面画一条贯通的分隔线，第一行不画）}]，
+// c 是坐标换算 {t0, t1, vt0, vt1, W, L, R, PW, narrow, X, cl, win, seen}；o.markers [{label, ts}] 里程碑（视图之外的在右上角提示），o.seen 收集图上出现了哪些画法（图例只列这些），
+// o.under(c) 画完各行后调、结果压在各行下面。TL.g 记下布局给拖动、缩放换算。
+// 多画（#650）：o.ov = k 时绘图区左右各多画 k 个窗口宽，给 draw、under 的 c 换成多画的范围（t0、t1、L、PW、cl、win 都按它，X 不变；vt0、vt1 仍是看的窗口），
+// lab 拿看的窗口。绘图区的东西（刻度、行的 draw、under、里程碑与现在线）各包在裁到绘图区的 <g class="tl-pan"> 里，之后只挪不画时改它们的平移（tlPan）。
+// 图分成几块，各包一层 <g data-tp>：裁剪框 cp、刻度线 ax 与刻度字 al、压在下面的 un、每行的 l<序号>（lab）与 r<序号>（draw）、里程碑与现在线 mk、视图外的提示 ms；
+// 行的纵向位置、分隔线与组底色是骨架，只随结构签名（总高、左栏宽、各行的键、高与分组）变。o.out 给了就填 {sig, W, H, parts: [[块, 串或 null]], part}：
+// o.band（[上, 下]，图内坐标）给了时只画与它相交的行，别的行为 null：o.prev 等于这次的签名时（part 为真）留着页面上的、返回 null；
+// 签名变了照样返回整张，只是带外的行先空着（tlShow 记成没画，之后进了带或松手再补）。项目页有 o.under（依赖连线要各行的条位置）时不分带
 function tlSvg(box, rows, o = {}) {
-  const {t0, t1} = tlRange(), now = TL.cfg.now(), seen = o.seen || new Set();
+  const {t0, t1} = o.range || tlRange(), now = TL.cfg.now(), seen = o.seen || new Set();
   for (const r of rows) if (r.key) r.h = tlLockRow(r.key, r.h);
   const lw = tlLockLw(o.lw || 0);
   // 左栏缺省宽屏 116、窄屏 82；o.lw 是行名要多宽（项目页按车道名算，#108），在缺省与上限（宽屏 200、不超过整宽的 30%；窄屏 128、不超过 34%）之间取
@@ -1182,72 +1225,105 @@ function tlSvg(box, rows, o = {}) {
   const L = Math.round(Math.max(L0, Math.min(lw, narrow ? 128 : 200, W * (narrow ? .34 : .3)))), PW = W - L - R;
   TL.g = {L, PW, W, t0, t1};
   const X = t => L + PW * (t - t0) / (t1 - t0);
-  const c = {t0, t1, W, L, R, PW, narrow, X, cl: t => Math.max(L, Math.min(W - R, X(t))), win: (a, b) => a != null && b != null && b > t0 && a < t1, seen};
+  const c = {t0, t1, vt0: t0, vt1: t1, W, L, R, PW, narrow, X, cl: t => Math.max(L, Math.min(W - R, X(t))), win: (a, b) => a != null && b != null && b > t0 && a < t1, seen};
+  const k = o.ov || 0, bt0 = t0 - k * (t1 - t0), bt1 = t1 + k * (t1 - t0), xl = X(bt0), xr = X(bt1);
+  const cb = !k ? c : {...c, t0: bt0, t1: bt1, L: xl, PW: xr - xl, W: xr + R, cl: t => Math.max(xl, Math.min(xr, X(t))), win: (a, b) => a != null && b != null && b > bt0 && a < bt1};
   const rowGap = (r, i) => !i ? 0 : r.sep ? (o.sepGap ?? 4) : (r.gap ?? 2);
   const bodyH = rows.reduce((acc, r, i) => acc + rowGap(r, i) + r.h, 0);
   const dual = 14 + bodyH + 18 > 400;                     // 高时间线（H > 400）顶部也渲染一行时间刻度，与底部共用 tlTicks
-  const top = dual ? 28 : 14, H = top + bodyH + 18, tk = tlTicks(t0, t1, Math.min(10, PW / 64));
+  const top = dual ? 28 : 14, H = top + bodyH + 18, tk = tlTicks(bt0, bt1, Math.min(10, PW / 64) * (1 + 2 * k));
+  // 各行的纵向位置与结构签名：不用画行就定得下
+  const ys = [];
+  let y = top, sig = `${H}|${L}|${o.grpBar ? 1 : 0}`;
+  rows.forEach((r, i) => { const g = rowGap(r, i); y += g; ys.push(y); y += r.h; sig += `|${r.key ?? i}:${r.h}:${g}:${r.sep ? 1 : 0}:${r.grp ?? ""}:${r.grpCls ?? ""}`; });
+  // 只画看得见的行：项目页的依赖连线（o.under）要各行的条位置，照旧各行都画
+  const bd = !!(o.band && !o.under), part = bd && o.prev === sig, [b0, b1] = o.band || [];
   const tickLab = (x, y, lab, sty, pos) => `<text class="tl-tick tl-tick-${pos}" x="${x}" y="${y}" text-anchor="middle" style="${sty}">${lab}</text>`;
-  let s = "", y = top;
+  let ax = "", al = "";
   for (const t of tk.out) {
     const d = new Date(t * 1000), mid = !d.getHours() && !d.getMinutes();
     const lab = mid || tk.st >= 1440 ? tsMD(t) : tsHM(t);
     const sty = mid && tk.st < 1440 ? "fill:var(--fg)" : "";
-    s += `<line x1="${X(t)}" x2="${X(t)}" y1="${top - 2}" y2="${H - 16}" stroke="var(--line)"/>`
-      + (dual ? tickLab(X(t), top - 6, lab, sty, "top") : "")
-      + tickLab(X(t), H - 3, lab, sty, "bot");
+    ax += `<line x1="${X(t)}" x2="${X(t)}" y1="${top - 2}" y2="${H - 16}" stroke="var(--line)"/>`;
+    al += (dual ? tickLab(X(t), top - 6, lab, sty, "top") : "") + tickLab(X(t), H - 3, lab, sty, "bot");
   }
+  const vis = (r, i) => !bd || (ys[i] + r.h >= b0 && ys[i] <= b1);
+  const rs = rows.map((r, i) => vis(r, i) ? r.draw(ys[i], r.h, cb) : null);
+  const ls = rows.map((r, i) => vis(r, i) ? (r.lab ? r.lab(ys[i], r.h, c) : "") : null);
+  const un = o.under ? o.under(cb) : "";     // 压在各行下面的（项目页的依赖连线：行里把条的位置记进 c，画完各行再连，插到各行前面，条盖住线）
+  const ms = o.markers || [], off = ms.filter(m => m.ts > t1);
+  let mk = "", mo = "";
+  if (ms.some(m => m.ts >= t0 && m.ts <= t1)) seen.add("marker");
+  for (const m of ms) if (m.ts >= bt0 && m.ts <= bt1) mk += `<line x1="${X(m.ts)}" x2="${X(m.ts)}" y1="2" y2="${H - 16}" stroke="var(--fg)" stroke-dasharray="4 3" stroke-opacity=".6"/>
+      <text x="${X(m.ts) + 3}" y="9" style="fill:var(--fg)">${esc(m.label)}</text>`;
+  if (off.length) mo += `<text x="${W}" y="9" text-anchor="end" style="fill:var(--fg)" ${tip(off.map(m => `${m.label}  ${ts(m.ts)}`).join("\n"))}>${esc(off[0].label)} ${tsMD(off[0].ts)} ›</text>`;
+  if (now >= bt0 && now <= bt1) mk += `<line x1="${X(now)}" x2="${X(now)}" y1="2" y2="${H - 16}" stroke="var(--bad)" stroke-width="1.5"/>`;
+  if (now >= t0 && now <= t1) seen.add("now");
+  else mo += `<text x="${now < t0 ? L : W - R}" y="${H - 3}" text-anchor="${now < t0 ? "start" : "end"}" class="more" data-tz="now" style="fill:var(--accent);cursor:pointer">${now < t0 ? "‹ 现在" : "现在 ›"}</text>`;
+  if (TL.cur) { TL.last = TL.cur; TL.cur = null; }
+  // 绘图区裁剪：tlclip 是绘图区；刻度字左右各放宽 24（贴边的字不切半）
+  const cp = `<clipPath id="tlclip"><rect x="${L}" y="0" width="${PW}" height="${H}"/></clipPath><clipPath id="tlclipw"><rect x="${L - 24}" y="0" width="${PW + 48}" height="${H}"/></clipPath>`;
+  const parts = [["cp", cp], ["ax", ax], ["al", al], ["un", un], ...rs.map((s, i) => ["r" + i, s]), ...ls.map((s, i) => ["l" + i, s]), ["mk", mk], ["ms", mo]];
+  if (o.out) Object.assign(o.out, {sig, W, H, parts, part});
+  if (part) return null;
+  const P = (k, s) => `<g data-tp="${k}">${s}</g>`, pan = (s, cl = "tlclip") => `<g clip-path="url(#${cl})"><g class="tl-pan">${s}</g></g>`;
+  // 骨架：分隔线与组底色横向铺满（100%），窗口变宽变窄不用重画；一组（同一台主机）或一段不分组的行（到下一条分隔线为止）：先各行行名，再一个裁到绘图区的平移层放各行的 draw
   let body = "", gi = 0;
   for (let i = 0; i < rows.length; ) {
-    const r = rows[i], g = rowGap(r, i);
-    y += g;
-    if (r.sep && i) body += `<line x1="0" x2="${W}" y1="${y - g / 2}" y2="${y - g / 2}" stroke="var(--muted)" stroke-opacity=".4"/>`;
-    if (r.grp) {
-      const grp = r.grp, cls = r.grpCls ? " " + r.grpCls : "", gy0 = y;
-      let gBody = "";
-      while (i < rows.length && rows[i].grp === grp) {
-        if (i > 0 && rows[i - 1].grp === grp) y += rowGap(rows[i], i);
-        gBody += rows[i].draw(y, rows[i].h, c);
-        y += rows[i].h;
-        i++;
-      }
-      const gy1 = y, bg = `<rect class="tl-hbg" x="0" y="${gy0 - 2}" width="${W}" height="${gy1 - gy0 + 4}" rx="4"/>`;
-      const ind = o.grpBar ? `<rect class="tl-hind" x="1" y="${gy0 + 1}" width="3" height="${Math.max(8, gy1 - gy0 - 2)}" rx="1.5"/>` : "";
-      body += `<g class="tl-hgrp${gi % 2 ? " alt" : ""}${cls}">${bg}${ind}${gBody}</g>`;
-      gi++;
-    } else {
-      body += r.draw(y, r.h, c); y += r.h;
-      i++;
+    const grp = rows[i].grp, gy0 = ys[i], i0 = i;
+    let labs = "", plots = "";
+    for (; i < rows.length && (grp ? rows[i].grp === grp : !rows[i].grp && (i === i0 || !rows[i].sep)); i++) {
+      const g = rowGap(rows[i], i);
+      if (rows[i].sep && i) { const ln = `<line x1="0" x2="100%" y1="${ys[i] - g / 2}" y2="${ys[i] - g / 2}" stroke="var(--muted)" stroke-opacity=".4"/>`; if (grp && ys[i] > gy0) labs += ln; else body += ln; }
+      labs += P("l" + i, ls[i] ?? ""); plots += P("r" + i, rs[i] ?? "");
     }
+    if (grp) {
+      const cls = rows[i - 1].grpCls ? " " + rows[i - 1].grpCls : "", gy1 = ys[i - 1] + rows[i - 1].h;
+      const bg = `<rect class="tl-hbg" x="0" y="${gy0 - 2}" width="100%" height="${gy1 - gy0 + 4}" rx="4"/>`;
+      const ind = o.grpBar ? `<rect class="tl-hind" x="1" y="${gy0 + 1}" width="3" height="${Math.max(8, gy1 - gy0 - 2)}" rx="1.5"/>` : "";
+      body += `<g class="tl-hgrp${gi % 2 ? " alt" : ""}${cls}">${bg}${ind}${labs}${pan(plots)}</g>`;
+      gi++;
+    } else body += labs + pan(plots);
   }
-  s += (o.under ? o.under(c) : "") + body;     // 压在各行下面的（项目页的依赖连线：行里把条的位置记进 c，画完各行再连，插到各行前面，条盖住线）
-  const ms = o.markers || [], off = ms.filter(m => m.ts > t1);
-  if (ms.some(m => m.ts >= t0 && m.ts <= t1)) seen.add("marker");
-  for (const m of ms) if (m.ts >= t0 && m.ts <= t1) s += `<line x1="${X(m.ts)}" x2="${X(m.ts)}" y1="2" y2="${H - 16}" stroke="var(--fg)" stroke-dasharray="4 3" stroke-opacity=".6"/>
-      <text x="${X(m.ts) + 3}" y="9" style="fill:var(--fg)">${esc(m.label)}</text>`;
-  if (off.length) s += `<text x="${W}" y="9" text-anchor="end" style="fill:var(--fg)" ${tip(off.map(m => `${m.label}  ${ts(m.ts)}`).join("\n"))}>${esc(off[0].label)} ${tsMD(off[0].ts)} ›</text>`;
-  if (now >= t0 && now <= t1) { seen.add("now"); s += `<line x1="${X(now)}" x2="${X(now)}" y1="2" y2="${H - 16}" stroke="var(--bad)" stroke-width="1.5"/>`; }
-  else s += `<text x="${now < t0 ? L : W - R}" y="${H - 3}" text-anchor="${now < t0 ? "start" : "end"}" class="more" data-tz="now" style="fill:var(--accent);cursor:pointer">${now < t0 ? "‹ 现在" : "现在 ›"}</text>`;
-  if (TL.cur) { TL.last = TL.cur; TL.cur = null; }
-  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${TL_DEFS}<defs><clipPath id="tlclip"><rect x="${L}" y="0" width="${PW}" height="${H}"/></clipPath></defs>${s}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${TL_DEFS}${P("cp", cp)}${pan(P("ax", ax))}${pan(P("al", al), "tlclipw")}${pan(P("un", un))}${body}${pan(P("mk", mk))}${P("ms", mo)}</svg>`;
 }
 // 画进页面：#tlbox 放图（下面接 o.more），#tlkey 放图例，#tlbar 放按钮。o.items(seen) 在画完后调，给图例条目 [[画法, 说明, 样例, 可选悬停详述]]，
-// 只列图上出现了的（seen）；里程碑与现在线各页都有，接在最后
+// 只列图上出现了的（seen）；里程碑与现在线各页都有，接在最后。
+// 只重写变了的块（#650）：结构签名与图下的 o.more 都没变、页面上各块找得到时，逐块比上次写的串，变了才写那一块（窗口变宽只改 svg 的宽与 viewBox）；
+// 否则整张写（图与上次写的整串相同就不动，#602）。拖着、滚着时（tlBusy）只画看得见的行，图例照上次整张画的并上这次画的，不会一拖就少几项；
+// 拖着平移（tlTick 判宽度没变）时左右各多画 TL_OV 个窗口宽，之后几帧只挪不画
 function tlShow(box, rows, o = {}) {
-  const seen = new Set();
-  TL.box = box; tlPreviewEnd(box);
-  const html = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar}) + (o.more || "");
-  if (box._tlh !== html) box.innerHTML = box._tlh = html;              // 图没变（开关抽屉、点浮窗）就不动它（#602）；box 换了新的（换页、整块重画）_tlh 为空照画
+  TL.box = box;
+  const busy = tlBusy(), seen = new Set(busy && TL.seen || []), more = o.more || "", out = {}, B = tlBuf(), range = {t0: B.t0, t1: B.t1}, span = B.t1 - B.t0, ov = B.k;
+  const ok = !!box._tle && box._tlm === more;
+  const html = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar, range, ov,
+    band: busy && ok ? tlBand(box) : null, prev: ok ? box._tls : null, out});
+  if (ok && box._tls === out.sig) {
+    if (box._tlW !== out.W) { const sv = box._tle.get(""); sv.setAttribute("viewBox", `0 0 ${out.W} ${out.H}`); sv.setAttribute("width", out.W); box._tlW = out.W; }
+    for (const [k, s] of out.parts) if (s != null && box._tlp.get(k) !== s) { box._tle.get(k).innerHTML = s; box._tlp.set(k, s); }
+  } else if (box._tlh !== html + more) {          // 图没变（开关抽屉、点浮窗）就不动它（#602）；box 换了新的（换页、整块重画）照画
+    box.innerHTML = html + more;
+    const sv = box.querySelector?.("svg"), els = [...(box.querySelectorAll?.("[data-tp]") || [])];
+    box._tls = out.sig; box._tlm = more; box._tlW = out.W; box._tlp = new Map(out.parts);
+    box._tle = sv && els.length === out.parts.length ? new Map([["", sv], ...els.map(e => [e.dataset.tp, e])]) : null;
+    box._tlpan = box._tle ? [...box.querySelectorAll(".tl-pan")] : null;
+    box._tlh = box._tle ? null : html + more;     // 找得到各块时以后逐块比，不再留整串
+    TL.dx = 0;
+  }
+  tlPan(box, 0);                                   // 新画的按这次的窗口，平移归零
+  TL.pb = {t0: range.t0, span, k: ov};
+  TL.seen = seen;                                  // 忙时 seen 从上次的并起，只增不减；静下来整张画时换成这次的
   const items = [...(o.items ? o.items(seen) : []),
     ["marker", "里程碑", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--fg)" stroke-dasharray="4 3" stroke-opacity=".6"/>`, 12)],
     ["now", "现在", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-width="1.5"/>`, 12)]];
   const key = document.getElementById("tlkey");
   if (key) {
-    key.innerHTML = `<button class="btn tlkey-b" data-tlkey>${TL.key ? "收起图例" : "图例"}</button><div class="tlkey-l">${items.filter(([k]) => seen.has(k)).map(([, t, sw, h]) => `<span${h ? " " + tip(h) : ""}>${sw}${t}</span>`).join("")}
+    const h = `<button class="btn tlkey-b" data-tlkey>${TL.key ? "收起图例" : "图例"}</button><div class="tlkey-l">${items.filter(([k]) => seen.has(k)).map(([, t, sw, h]) => `<span${h ? " " + tip(h) : ""}>${sw}${t}</span>`).join("")}
       <span class="mut ops">拖动平移 · ⌘/Ctrl＋滚轮或双指捏合缩放 · 双击放大，Shift＋双击缩小</span></div>`;
+    if (key._tlh !== h) key.innerHTML = key._tlh = h;     // 拖着时每帧都调：没变不写
     key.classList.toggle("open", TL.key);
   }
-  const bar = document.getElementById("tlbar"); if (bar) bar.innerHTML = tlBar();
+  const bar = document.getElementById("tlbar"); if (bar) bar.innerHTML = tlBar();     // 项目页随后在前面接筛选按钮，照旧每次整写
   return seen;
 }
 const tlSw = (svg, w = 22) => `<svg width="${w}" height="12" viewBox="0 0 ${w} 12">${svg}</svg>`;     // 图例里的小样例

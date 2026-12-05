@@ -620,7 +620,7 @@ if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
 if (LIVE) visPoll(poll, 15000);
 else setTimeout(() => location.reload(), 60000);
-let rzT; window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); syncTopHeight(); clearTimeout(rzT); rzT = setTimeout(drawTimeline, 150); });
+window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); syncTopHeight(); tlResize(); });     // 时间线随窗口宽度每帧跟着画（#650）
 document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);

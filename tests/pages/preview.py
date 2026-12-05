@@ -1,6 +1,6 @@
 """改页面时的离线预览：用页面测试的快照（snapshots.py）经 collect.write_page 渲染两页到临时目录（退出时删掉），起一个只读的静态服务看。
 
-    python3.11 tests/pages/preview.py [--port 8799] [--kind normal|evil|sparse|dense|many|overdue|longq|moved|deps|lite] [--as admin|public|user|empty] [--prefix /pfx]
+    python3.11 tests/pages/preview.py [--port 8799] [--kind normal|evil|sparse|dense|many|overdue|longq|moved|deps|scale|lite] [--as admin|public|user|empty] [--prefix /pfx]
 
 不 ssh、不连平台、不发通知，不碰 8765 上的看板与 ~/.local/state/labmon（状态目录指到临时目录）。
 目录布局照看板服务：/ 是工作台，/p/<项目>/ 是项目页，页面定时取的 /overview.json、/records.json、
@@ -44,6 +44,7 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "par10": ("overview", "project_par10", "records", "project_events"),
          "shared": ("overview_shared", "project_shared", "records", "project_events"),
          "ephemeral": ("overview_ephemeral", "project_ephemeral", "records", "project_events"),
+         "scale": ("overview_scale", "project_scale", "records", "project_events"),     # #650：时间线性能基准（40 台 × 8 卡约 2.4 万条占用、项目页 40 条车道）
          "lite": ("overview_lite", "project", "records", "project_events")}     # #603：/overview.json 的汇总形状（推演车道只带 end 与在跑的行、todo 只带 n）
 
 
@@ -316,7 +317,7 @@ class Handler(SimpleHTTPRequestHandler):
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=8799)
-    ap.add_argument("--kind", choices=KINDS, default="normal", help="快照：正常、恶意字符串、字段大量缺省、高并行短任务、大量小规模并行（项目页的紧凑视图）、借来的主机过了约定时间、车道的清单名长、清单搬走后原主机在跑完一格、依赖多且跨两台主机、算力池开了共享队列（#581）")
+    ap.add_argument("--kind", choices=KINDS, default="normal", help="快照：正常、恶意字符串、字段大量缺省、高并行短任务、大量小规模并行（项目页的紧凑视图）、借来的主机过了约定时间、车道的清单名长、清单搬走后原主机在跑完一格、依赖多且跨两台主机、算力池开了共享队列（#581）、时间线性能基准（#650）")
     ap.add_argument("--as", dest="who", choices=AS, default="admin", help="我是谁：内网管理员、公网管理员、普通用户、刚加入的普通用户")
     ap.add_argument("--prefix", default="", help="照反代挂在这个路径前缀下（如 /pfx，#165）")
     a = ap.parse_args()

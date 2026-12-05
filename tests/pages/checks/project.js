@@ -310,7 +310,7 @@ module.exports = function register(ctx) {
     // 没有进度行也没有估时：预计结束就是现在，不能写成 100%；进度到头的照写 100%
     Object.assign(j, {progress: null, dur_min: null, start_ts: NOW - 5 * 3600, eta_ts: NOW, remaining_min: 0, eta_source: "无估时"});
     const B = pjCtx(N, EVN); run(B, "drawTimeline()"); const tb = el(B, "tlbox").innerHTML;
-    has(tb, ">train_s1 · 无估时<", "无估时"); ok(!tb.includes("100%"), "无估时写成了 100%");
+    has(tb, ">train_s1 · 无估时<", "无估时"); ok(!tb.includes("· 100%"), "无估时写成了 100%");
     Object.assign(j, {progress: [100, 100], dur_min: 257, eta_source: "近期速度"});
     const C = pjCtx(N, EVN); run(C, "drawTimeline()"); has(el(C, "tlbox").innerHTML, ">train_s1 · 100%<", "进度到头");
     ok(!tips(app(C)).includes("ETA 依据"), "运行中卡片还写着 ETA 依据");
@@ -1040,20 +1040,22 @@ module.exports = function register(ctx) {
     fire(C, "click", lessBtn);
     has(el(C, "jdet-body").innerHTML, 'data-more="lane-a">再显示 50 个（剩余 56）<', "点击收起后应还原为默认 12 条");
     ok(run(C, "globalThis._rr519Cnt === 0"), "收起按钮同样不触发整页 rerender");
-    // 5. #519：JOBS_BY_LANE 索引、CH 清理、折叠区 toggle 展开补渲染与搜索 150ms debounce
+    // 5. #519：JOBS_BY_LANE 索引、CH 清理、折叠区 toggle 展开补渲染与搜索按帧刷新（#650）
     ok(run(C, 'JOBS_BY_LANE instanceof Map && jobsOf("lane-a").length === 68'), "setData/初始化应预建 JOBS_BY_LANE 索引");
     run(C, 'CH.staleKey = {dummy: true}; render();');
     ok(run(C, '!("staleKey" in CH)'), "render() 应清空旧 CH 引用");
     run(C, `
-      globalThis._jqTimers = [];
+      globalThis._jqTimers = []; globalThis._jqFrames = [];
       setTimeout = (fn, ms) => { globalThis._jqTimers.push({fn, ms}); return globalThis._jqTimers.length; };
       clearTimeout = () => {};
+      requestAnimationFrame = fn => { globalThis._jqFrames.push(fn); return globalThis._jqFrames.length; };
     `);
     const inp = {value: "needle_dir", closest: s => s.includes("[data-jq]") ? inp : null};
-    fire(C, "input", inp);
-    ok(run(C, 'globalThis._jqTimers.length === 1 && globalThis._jqTimers[0].ms === 150'), "搜索框 input 应走 150ms debounce");
-    run(C, 'globalThis._jqTimers[0].fn()');
-    has(el(C, "jdet-body").innerHTML, 'id="job-hist_done_56"', "debounce 到期后应局部刷新匹配结果");
+    fire(C, "input", inp); fire(C, "input", inp);
+    // #650：不等停手，下一帧就筛；同一帧里连敲的合成一次
+    ok(run(C, 'globalThis._jqTimers.length === 0 && globalThis._jqFrames.length === 1'), "搜索框 input 应排到下一帧、不走定时器防抖，同一帧连敲只排一次");
+    run(C, 'globalThis._jqFrames[0]()');
+    has(el(C, "jdet-body").innerHTML, 'id="job-hist_done_56"', "下一帧应局部刷新匹配结果");
     // 折叠区展开补渲染（hydrateLazy）
     const lazyJobs = {open: true, dataset: {lazy: "jobs"}, removed: false, body: {innerHTML: ""}, matches: s => s === "details",
       removeAttribute(k) { if (k === "data-lazy") { delete this.dataset.lazy; this.removed = true; } },
