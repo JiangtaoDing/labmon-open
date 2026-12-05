@@ -52,7 +52,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 GIB = float(1 << 30)
 PROGRESS_RE = re.compile(r"PROGRESS\s+(\d+)/(\d+)")
@@ -73,6 +73,7 @@ DEFAULT_GRACE = 15
 DEFAULT_ATTACH_POLL = 0.5
 ATTACH_LOG_TAIL_BYTES = 32 * 1024
 ATTACH_LOG_PENDING_MAX = 64 * 1024
+ATTACH_LOG_READ_CHUNK = 64 * 1024
 LAST_LINE_MAX = 200
 STORAGE_MAX = 4
 JOBS_MAX = 128
@@ -338,53 +339,72 @@ def collect_cpu_count(cg_root: Optional[str] = None) -> Optional[float]:
     return float(host_n) if host_n else None
 
 
+def _read_cg_cpu_s(cg_root: Optional[str] = None) -> Optional[float]:
+    """容器 CPU 累计用时（秒）：cgroup v2 cpu.stat 的 usage_usec，或 v1 cpuacct.usage（纳秒）；都读不到返回 None。"""
+    root = _cg_root(cg_root)
+    st = _cg_stat_dict(_cg_read(root, "cpu.stat"))
+    if "usage_usec" in st:
+        return st["usage_usec"] / 1e6
+    raw = _cg_read(root, "cpuacct/cpuacct.usage", "cpu,cpuacct/cpuacct.usage")
+    if raw:
+        try:
+            return int(raw) / 1e9
+        except ValueError:
+            pass
+    return None
+
+
+def _read_proc_cpu() -> Optional[Tuple[int, int]]:
+    """/proc/stat 首行的 (总 jiffies, 空闲 jiffies)；不可读返回 None。"""
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as fh:
+            line = fh.readline()
+        if not line.startswith("cpu "):
+            return None
+        vals = [int(x) for x in line.split()[1:]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        return sum(vals), idle
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def read_cpu_raw(cg_root: Optional[str] = None) -> Dict[str, Any]:
+    """读一次 CPU 原始累计值供 _CpuSampler 差分：cgroup 优先（cg 秒数，附配额核数 cap），读不到回退 /proc/stat（proc）。
+
+    本机采样与 colab relay 的远端探测（#577）共用这一处读法；远端读回的值经 JSON 带回本机再差分。
+    """
+    cg = _read_cg_cpu_s(cg_root)
+    if cg is not None:
+        return {"cg": cg, "proc": None, "cap": collect_cpu_count(cg_root)}
+    return {"cg": None, "proc": _read_proc_cpu(), "cap": None}
+
+
 class _CpuSampler:
     """优先读容器 cgroup v2/v1 CPU 累计用时、回退 /proc/stat 两次采样差分计算 CPU 占用百分比。
 
     两次采样间隔小于 CPU_MIN_DT_S 时不更新基准并返回 None，避免极短 dt 产生 0%/100% 假值。
+    raw 与 now_mono 缺省读本机；colab relay 传入远端 read_cpu_raw() 的结果与远端单调时钟（#577）。
     """
 
-    def __init__(self, cg_root: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        cg_root: Optional[str] = None,
+        raw: Optional[Dict[str, Any]] = None,
+        now_mono: Optional[float] = None,
+    ) -> None:
         self._cg_root = cg_root
-        self._prev_t: float = time.monotonic()
-        self._prev_cg: Optional[float] = self._read_cg_s()
-        self._prev_proc: Optional[Tuple[int, int]] = None if self._prev_cg is not None else self._read_proc()
+        self._prev_t: float = time.monotonic() if now_mono is None else float(now_mono)
+        base = read_cpu_raw(cg_root) if raw is None else raw
+        self._prev_cg: Optional[float] = base.get("cg")
+        self._prev_proc: Optional[Sequence[int]] = None if self._prev_cg is not None else base.get("proc")
 
-    def _read_cg_s(self) -> Optional[float]:
-        root = _cg_root(self._cg_root)
-        # cgroup v2: cpu.stat 的 usage_usec（微秒）
-        st = _cg_stat_dict(_cg_read(root, "cpu.stat"))
-        if "usage_usec" in st:
-            return st["usage_usec"] / 1e6
-        # cgroup v1: cpuacct.usage（纳秒）
-        raw = _cg_read(root, "cpuacct/cpuacct.usage", "cpu,cpuacct/cpuacct.usage")
-        if raw:
-            try:
-                return int(raw) / 1e9
-            except ValueError:
-                pass
-        return None
-
-    @staticmethod
-    def _read_proc() -> Optional[Tuple[int, int]]:
-        try:
-            with open("/proc/stat", "r", encoding="utf-8") as fh:
-                line = fh.readline()
-            if not line.startswith("cpu "):
-                return None
-            vals = [int(x) for x in line.split()[1:]]
-            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
-            total = sum(vals)
-            return total, idle
-        except (OSError, ValueError, IndexError):
-            return None
-
-    def sample(self, now_mono: Optional[float] = None) -> Optional[float]:
+    def sample(self, now_mono: Optional[float] = None, raw: Optional[Dict[str, Any]] = None) -> Optional[float]:
         now = time.monotonic() if now_mono is None else float(now_mono)
         wall = now - self._prev_t
         if wall < CPU_MIN_DT_S:
             return None
-        cur_cg = self._read_cg_s()
+        cur = read_cpu_raw(self._cg_root) if raw is None else raw
+        cur_cg = cur.get("cg")
         if cur_cg is not None:
             prev_cg = self._prev_cg
             self._prev_cg = cur_cg
@@ -395,9 +415,9 @@ class _CpuSampler:
             du = cur_cg - prev_cg
             if du < 0:
                 return None
-            cap = collect_cpu_count(self._cg_root) or 1.0
+            cap = cur.get("cap") or 1.0
             return round(max(0.0, min(100.0, du / (wall * cap) * 100.0)), 1)
-        cur_proc = self._read_proc()
+        cur_proc = cur.get("proc")
         if cur_proc is None:
             return None
         prev_proc = self._prev_proc
@@ -411,6 +431,31 @@ class _CpuSampler:
         if dt <= 0:
             return None
         return round(max(0.0, min(100.0, (dt - di) / float(dt) * 100.0)), 1)
+
+
+class LocalSampler:
+    """EphemeralTracker 的缺省采样：读本机的 GPU、CPU、内存与盘。
+
+    colab relay（#577）注入同样方法的远端采样（每轮经 colab exec 探测一次），payload、滑窗与峰值仍只在 EphemeralTracker 算。
+    """
+
+    def __init__(self) -> None:
+        self._cpu = _CpuSampler()
+
+    def gpus(self) -> List[Dict[str, Any]]:
+        return collect_gpus()
+
+    def cpu_pct(self) -> Optional[float]:
+        return self._cpu.sample()
+
+    def cpu_count(self) -> Optional[float]:
+        return collect_cpu_count()
+
+    def mem(self) -> Optional[Dict[str, float]]:
+        return collect_mem()
+
+    def storage(self, drive_root: Optional[str], local_paths: Optional[List[str]]) -> List[Dict[str, Any]]:
+        return collect_storage(drive_root, local_paths)
 
 
 def collect_mem(cg_root: Optional[str] = None) -> Optional[Dict[str, float]]:
@@ -963,6 +1008,8 @@ class EphemeralTracker:
         degraded_lock_wait: float = DEGRADED_LOCK_WAIT_S,
         on_stop=None,
         poster=None,
+        sampler=None,
+        releaser=None,
     ) -> None:
         delay = _validate_nonneg_seconds(unassign_delay, "unassign_delay")
         fgrace = _validate_nonneg_seconds(fail_grace, "fail_grace")
@@ -988,6 +1035,7 @@ class EphemeralTracker:
         self._poster = post_push if poster is None else poster
         self._poster_has_timeout, self._poster_has_ca = self._inspect_poster(self._poster)
         self._on_stop = on_stop
+        self._releaser = releaser   # 释放实例：缺省 unassign_runtime，colab relay 注入本机 colab stop（#577）
         self.ca = resolve_ca(ca) if ca is not None else None
         self.unassign_delay = delay
         self.unassign = bool(unassign) or (delay > 0.0)
@@ -1006,8 +1054,8 @@ class EphemeralTracker:
         self.degraded_timeout = max(0.1, float(degraded_timeout))
         self.degraded_budget = max(0.1, float(degraded_budget))
         self.degraded_lock_wait = max(0.0, float(degraded_lock_wait))
-        self._cpu = _CpuSampler()
-        init_gpus = collect_gpus()
+        self._sampler = LocalSampler() if sampler is None else sampler
+        init_gpus = self._sampler.gpus()
         self.accel = (accel or "").strip()[:32] or detect_accel(init_gpus)
         self.host_id = host_id or default_host_id(init_gpus, self.accel)
         self.instance_id = instance_id or ("run-" + secrets.token_hex(4))
@@ -1024,6 +1072,7 @@ class EphemeralTracker:
 
         self._lock = threading.Lock()
         self._push_lock = threading.Lock()
+        self._inflight: Dict[str, threading.Thread] = {}   # 各入口超时放弃、还没返回的在线心跳请求（每个入口最多一个，#577）
         self._stop = threading.Event()
         self._remote_stop = threading.Event()
         self._delay_cancel = threading.Event()
@@ -1083,6 +1132,13 @@ class EphemeralTracker:
         self._vram_peak: Optional[float] = None
         self._ram_peak: Optional[float] = None
 
+    def _release(self) -> None:
+        """释放实例的唯一入口：缺省 google.colab.runtime.unassign()，colab relay 换成本机 colab stop。"""
+        if self._releaser is None:
+            unassign_runtime()
+        else:
+            self._releaser()
+
     @property
     def stop_requested(self) -> bool:
         """是否已收到看板下发的单向远程安全停止指令（action == 'stop'）。"""
@@ -1128,7 +1184,7 @@ class EphemeralTracker:
         with self._lock:
             self._switch_phase_unlocked(norm)
         if push and not self._finished:
-            self.push_once(closing=False, budget_s=self.push_timeout)   # 主线程同步心跳有墙钟预算，看板慢响应不卡住交接与停止检查
+            self.heartbeat()
         return norm
 
     def feed_line(self, line: str) -> None:
@@ -1161,9 +1217,9 @@ class EphemeralTracker:
         ts = time.time() if now is None else float(now)
         with self._lock:
             gen0 = self._gen
-        gpus = collect_gpus()
-        cpu_pct = self._cpu.sample()
-        mem = collect_mem()
+        gpus = self._sampler.gpus()
+        cpu_pct = self._sampler.cpu_pct()
+        mem = self._sampler.mem()
         with self._lock:
             if self._finished and not (allow_grace and self._grace_until is not None):
                 return
@@ -1335,7 +1391,7 @@ class EphemeralTracker:
             self._vram_peak = None
             self._ram_peak = None
         if push and not self._finished:
-            self.push_once(closing=False, budget_s=self.push_timeout)   # 主线程同步心跳有墙钟预算，看板慢响应不卡住交接与停止检查
+            self.heartbeat()
 
     def finish_job(
         self,
@@ -1354,7 +1410,7 @@ class EphemeralTracker:
             self._grace_until = None
             self._handover_until = round(now + hgrace, 3) if (hgrace is not None and hgrace > 0.0) else None
         if push and not self._finished:
-            self.push_once(closing=False, budget_s=self.push_timeout)   # 主线程同步心跳有墙钟预算，看板慢响应不卡住交接与停止检查
+            self.heartbeat()
 
     def build_payload(self, *, closing: bool = False) -> Dict[str, Any]:
         return self._build_payload_acks(closing=closing)[0]
@@ -1371,7 +1427,7 @@ class EphemeralTracker:
                     need_sample = True
             if need_sample:
                 self._sample_once(now=now, allow_grace=in_grace)
-        storage = collect_storage(self.drive_root, self.local_paths)
+        storage = self._sampler.storage(self.drive_root, self.local_paths)
         with self._lock:
             ref_t = self._last_sample_t if (closing and self._last_sample_t is not None) else now
             gpus: List[Dict[str, Any]] = []
@@ -1418,7 +1474,7 @@ class EphemeralTracker:
             "accel": self.accel,
             "gpus": gpus,
             "cpu_pct": cpu_pct,
-            "cpu_count": collect_cpu_count(),
+            "cpu_count": self._sampler.cpu_count(),
             "mem": mem,
             "storage": storage,
             "jobs": jobs_list,
@@ -1462,9 +1518,19 @@ class EphemeralTracker:
             kwargs["ca"] = self.ca
         return self._poster(target_url, self.token, payload, **kwargs)
 
-    def _call_poster_bounded(self, target_url: str, payload: Dict[str, Any], timeout: float) -> Tuple[int, Dict[str, Any]]:
-        """在独立 daemon 线程中执行上报并做墙钟截止时间等待，防止慢速流式响应或慢 DNS 绕过 socket timeout。"""
+    def _call_poster_bounded(
+        self, target_url: str, payload: Dict[str, Any], timeout: float, *, one_inflight: bool = False
+    ) -> Tuple[int, Dict[str, Any]]:
+        """在独立 daemon 线程中执行上报并做墙钟截止时间等待，防止慢速流式响应或慢 DNS 绕过 socket timeout。
+
+        one_inflight（在线心跳）：到期只放弃等待、线程不会被杀，所以每个入口最多留一个在途请求；上一个还没返回就不再发，
+        按一次失败返回，由 push_once 转去下一个入口（#577）。在途请求返回后照常回收。终态上报不受此限，免得被卡住的旧心跳挡掉。
+        """
         wait_s = max(0.05, float(timeout))
+        if one_inflight:
+            prev = self._inflight.get(target_url)
+            if prev is not None and prev.is_alive():
+                return 0, {"error": "上一个请求还在途，跳过这个入口"}
         done = threading.Event()
         box: List[Tuple[int, Dict[str, Any]]] = []
 
@@ -1479,25 +1545,55 @@ class EphemeralTracker:
         th = threading.Thread(target=_worker, name="labmon-ephemeral-post", daemon=True)
         th.start()
         if not done.wait(timeout=wait_s):
+            if one_inflight:
+                self._inflight[target_url] = th
             return 0, {"error": "request deadline exceeded"}
+        if one_inflight:
+            self._inflight.pop(target_url, None)
         return box[0] if box else (0, {"error": "empty response"})
 
     @staticmethod
-    def _is_non_retryable_4xx(code: int) -> bool:
-        """4xx 鉴权/参数/冲突/载荷错误（除 429 限流外）不盲目切换其他入口或重试。"""
+    def _is_non_retryable_4xx(code: int, body: Optional[Dict[str, Any]] = None) -> bool:
+        """4xx 鉴权/参数/冲突/载荷错误（除 429 限流外）不盲目切换其他入口或重试。
+
+        备用看板回的 409（带 standby，#163）不算：请求没做，照下一个入口试（同 client.call 的切换语义，#577）。
+        """
+        if code == 409 and isinstance(body, dict) and body.get("standby"):
+            return False
         return 400 <= code < 500 and code != 429
 
     def _is_degraded(self) -> bool:
         """运行期心跳已持续失联（连续失败达到门槛，或从未成功且已有失败）。"""
         return self._consec_fail >= DEGRADED_FAIL_STREAK or (not self._ever_ok and self._consec_fail >= 1)
 
+    def heartbeat(self, *, within: Optional[float] = None, allow_finished: bool = False) -> Tuple[int, Dict[str, Any]]:
+        """在线心跳（closing=False）的唯一发送入口（#577）：后台心跳循环、run / batch / attach 的立即上报（阶段切换、换任务、
+        单条结束）、失败保修期、重发到确认与 colab relay 主循环都走这里。
+
+        墙钟预算契约只在这里定（push_once 照办）：
+        - 发送预算 B = push_timeout × 入口数（主备入口各轮得到一次）。从调用开始算，等锁用掉的从 B 里扣；
+          载荷里的同步采样（nvidia-smi 慢时走满自身超时）不算进 B，采完 B 剩多少就还能发多久。
+        - within（失败保修期、交棒确认、同名重跑前重发的剩余时间）是从调用开始算的绝对截止：等锁、采样、发送都从里面扣，
+          上面按 B 算出的截止再被它封顶，所以采样慢时宁可这一跳不发也不越过调用方的截止；等完锁已没剩余时间就连采样也不做。
+          采样一旦开始不中途打断，最多越过采样自身的超时（nvidia-smi 8 秒）。
+        看板慢响应、慢 DNS 都不会卡住调用方（经 _call_poster_bounded）。换入口重发由 push_once 按 self.urls 轮换（备用看板的 409 照下一个入口试），
+        relay 也把 client.toml 的各入口交给这里，不靠 client 自己的切换。
+        """
+        until = None if within is None else time.monotonic() + max(0.0, float(within))
+        return self.push_once(
+            closing=False, budget_s=self.push_timeout * max(1, len(self.urls)), until=until, allow_finished=allow_finished
+        )
+
     def push_once(
         self,
         *,
         closing: bool = False,
         budget_s: Optional[float] = None,
+        until: Optional[float] = None,
         allow_finished: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
+        if not closing and budget_s is None:            # 在线心跳的墙钟上限只在 heartbeat 定（#577）：不带预算的调用也经它
+            return self.heartbeat(allow_finished=allow_finished)
         trigger_stop = False
         code, body = 0, {}
         start_mono = time.monotonic()
@@ -1516,28 +1612,34 @@ class EphemeralTracker:
                     flush=True,
                 )
                 return 0, {"error": "degraded_lock_timeout"}
-        elif budget_s is not None:
-            deadline = start_mono + max(0.05, float(budget_s))
+        else:
+            net_budget = max(0.05, float(budget_s))     # 在线心跳：契约见 heartbeat
+            deadline = start_mono + net_budget if until is None else min(start_mono + net_budget, until)
             lock_wait = max(0.0, deadline - time.monotonic())
             if not self._push_lock.acquire(timeout=lock_wait):
                 print(
-                    "[labmon-ephemeral] 保修期心跳已按预算跳过：在途心跳超时未返回",
+                    "[labmon-ephemeral] 心跳已按墙钟预算跳过：在途心跳超时未返回",
                     file=sys.stderr,
                     flush=True,
                 )
                 return 0, {"error": "grace_lock_timeout"}
-        else:
-            self._push_lock.acquire()
 
         try:
             if not closing and self._finished and not allow_finished:
                 return 0, {}
+            if until is not None and until - time.monotonic() <= 0.05:   # 等锁已用完调用方的剩余时间：不再采样、不发
+                return 0, {"error": "调用方剩余时间已用完"}
             degraded = self._is_degraded()
             if closing and degraded and budget_s is None:
                 deadline = min(deadline, time.monotonic() + self.degraded_budget) if deadline is not None else (
                     time.monotonic() + self.degraded_budget
                 )
+            build_t0 = time.monotonic()
             payload, acks = self._build_payload_acks(closing=closing)
+            if not closing:                             # 同步采样不算发送预算（等锁已用的仍扣），再按调用方截止封顶
+                deadline = start_mono + net_budget + (time.monotonic() - build_t0)
+                if until is not None:
+                    deadline = min(deadline, until)
             retries = (1 if degraded else FINISH_RETRIES) if closing else 1
             per_try_timeout = (self.degraded_timeout if degraded else self.finish_timeout) if closing else self.push_timeout
             n_urls = len(self.urls)
@@ -1546,21 +1648,15 @@ class EphemeralTracker:
             for attempt in range(retries):
                 start_idx = self._url_idx
                 for offset in range(n_urls):
-                    if deadline is not None:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0.05:
-                            break
-                        req_timeout = min(per_try_timeout, rem)
-                    else:
-                        req_timeout = per_try_timeout
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.05:
+                        break
+                    req_timeout = min(per_try_timeout, rem)
                     idx = (start_idx + offset) % n_urls
                     target_url = self.urls[idx]
                     req_payload = dict(payload)
                     req_payload["client_t"] = round(time.time(), 3)
-                    if closing or deadline is not None:
-                        code, body = self._call_poster_bounded(target_url, req_payload, req_timeout)
-                    else:
-                        code, body = self._call_poster(target_url, req_payload, req_timeout)
+                    code, body = self._call_poster_bounded(target_url, req_payload, req_timeout, one_inflight=not closing)
                     if code == 200:
                         succeeded = True
                         if idx != self._url_idx:
@@ -1587,7 +1683,7 @@ class EphemeralTracker:
                                 self.stop_reason = "看板远程停止"
                                 trigger_stop = True
                         break
-                    if self._is_non_retryable_4xx(code):
+                    if self._is_non_retryable_4xx(code, body):
                         non_retryable = True
                         print(
                             "[labmon-ephemeral] 上报被拒（HTTP {}）：{}".format(code, body.get("error") or body),
@@ -1654,7 +1750,7 @@ class EphemeralTracker:
     def _loop(self) -> None:
         try:
             if not self._finished and not self._stop.is_set():
-                self.push_once(closing=False)
+                self.heartbeat()
             self._last_push_mono = time.monotonic()
         finally:
             self._first_push_done.set()
@@ -1665,7 +1761,7 @@ class EphemeralTracker:
             self._sample_once()
             now_m = time.monotonic()
             if now_m - self._last_push_mono >= self.interval - 1e-6:
-                self.push_once(closing=False)
+                self.heartbeat()
                 self._last_push_mono = time.monotonic()
 
     def _finish_fail_grace(self, *, rc: int, eff_note: Optional[str]) -> None:
@@ -1686,7 +1782,7 @@ class EphemeralTracker:
         # 立即发送一次受保修预算约束的 closing=False 在线心跳，触发任务失败告警唤醒 labmon wait 并携带 grace_until
         first_rem = deadline_mono - time.monotonic()
         if first_rem > 0.05:
-            self.push_once(closing=False, budget_s=min(self.push_timeout, first_rem), allow_finished=True)
+            self.heartbeat(within=first_rem, allow_finished=True)
         d_str = _fmt_delay_s(self.fail_grace)
         print(
             "[labmon-ephemeral] 任务非零退出（rc={}），进入 {} 秒失败热停保修期"
@@ -1721,7 +1817,7 @@ class EphemeralTracker:
                     rem_push = deadline_mono - time.monotonic()
                     if rem_push <= 0.05:
                         break
-                    self.push_once(closing=False, budget_s=min(self.push_timeout, rem_push), allow_finished=True)
+                    self.heartbeat(within=rem_push, allow_finished=True)
             except KeyboardInterrupt:
                 cancelled = True
             finally:
@@ -1763,7 +1859,7 @@ class EphemeralTracker:
         self.push_once(closing=True)
         if do_unassign:
             _clear_session_state(self.session_file)
-            unassign_runtime()
+            self._release()
         else:
             print("[labmon-ephemeral] 失败保修期已接管，跳过自动释放，保留实例", file=sys.stderr, flush=True)
 
@@ -1773,12 +1869,12 @@ class EphemeralTracker:
         deadline = time.monotonic() + (self.degraded_budget if self._is_degraded() else self.finish_budget)
         attempt = 0
         while True:
-            code, _ = self.push_once(closing=False, budget_s=max(0.05, deadline - time.monotonic()), allow_finished=allow_finished)
+            code, body = self.heartbeat(within=deadline - time.monotonic(), allow_finished=allow_finished)
             with self._lock:
                 pending = set(self._unacked) if ids is None else (ids & set(self._unacked))
             if code == 200 and not pending:
                 return True
-            if self.stop_requested or self._is_non_retryable_4xx(code):
+            if self.stop_requested or self._is_non_retryable_4xx(code, body):
                 return not pending
             attempt += 1
             pause = min(FINISH_BACKOFF_S * attempt, deadline - time.monotonic() - 0.1)
@@ -1799,7 +1895,7 @@ class EphemeralTracker:
             self._release_reason = "看板远程停止并释放"
         self.push_once(closing=True)
         _clear_session_state(self.session_file)
-        unassign_runtime()
+        self._release()
 
     def finish(
         self,
@@ -1866,7 +1962,7 @@ class EphemeralTracker:
             self._thread.join(timeout=0.2)
         _clear_session_state(self.session_file)
         if self.stop_requested:
-            unassign_runtime()
+            self._release()
         elif self.unassign:
             if self.unassign_delay > 0.0:
                 d_str = _fmt_delay_s(self.unassign_delay)
@@ -1883,7 +1979,7 @@ class EphemeralTracker:
                 if cancelled:
                     print("[labmon-ephemeral] 宽限等待已取消，跳过自动释放", file=sys.stderr, flush=True)
                     return
-            unassign_runtime()
+            self._release()
 
 
 @contextlib.contextmanager
@@ -2274,7 +2370,7 @@ def check_batch_payload(tasks: Sequence[Dict[str, Any]], tracker: EphemeralTrack
     tracker.plan_jobs([str(t["id"]) for t in tasks], batch=True)
     tracker.merge_jobs = True      # 多任务：已确认的旧终态可从心跳里裁掉，看板按同实例合并保留（#578）
     payload = tracker.build_payload(closing=True)
-    payload["gpus"] = [dict(g, m10=100.0, h1=100.0, cov=86400) for g in collect_gpus()]
+    payload["gpus"] = [dict(g, m10=100.0, h1=100.0, cov=86400) for g in tracker._sampler.gpus()]
     payload["jobs"] = [
         {
             "id": str(t["id"]), "status": "failed",
@@ -2578,9 +2674,147 @@ def _signal_attached(
         return False
 
 
+def _log_open(
+    path: str,
+    inode: Optional[Tuple[int, int]] = None,
+    offset: int = 0,
+    *,
+    tail_bytes: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+) -> Optional[Tuple[Any, Tuple[int, int], int, bool, bool]]:
+    """日志增量读取的上层（#577）：按 (st_dev, st_ino) 与偏移判定轮转、截断与截头，打开一次并定位到起读处。
+
+    轮转（inode 变了）或截断（变短）从头读并要求清空半行缓冲；tail_bytes 只读末尾（首轮预读），
+    max_bytes 一次最多带回这么多、多出的只留末尾（relay 远端用）；这两种截了头的返回被跳过区间的起点 skip_from（否则 None），
+    由调用方丢掉被截断的半行、从跳过的区间里补回状态行（_state_lines）。
+    返回 (fh, inode, 起读偏移, 是否清空半行缓冲, skip_from)；没有新增时 fh 为 None 且不打开文件；读不了返回 None。fh 由调用方关闭。
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if tail_bytes is None and inode is not None and (st.st_dev, st.st_ino) == tuple(inode) and st.st_size == offset:
+        return None, (st.st_dev, st.st_ino), int(offset), False, None
+    try:
+        fh = open(path, "rb")
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fh.fileno())
+        cur = (fst.st_dev, fst.st_ino)
+        size = fst.st_size
+        reset = False
+        start = 0 if tail_bytes is not None else int(offset)
+        if tail_bytes is None and inode is not None and cur != tuple(inode):
+            start, reset = 0, True
+        elif size < start:
+            start, reset = 0, True
+        base = start
+        if tail_bytes is not None and size - start > tail_bytes:
+            start = size - int(tail_bytes)
+        if max_bytes is not None and size - start > max_bytes:
+            start, reset = size - int(max_bytes), True
+        fh.seek(start)
+    except OSError:
+        fh.close()
+        return None
+    return fh, cur, start, reset, (base if start > base else None)
+
+
+def _log_blocks(fh: Any, block: int = ATTACH_LOG_READ_CHUNK, limit: Optional[int] = None) -> Iterator[bytes]:
+    """日志增量读取的底层（#577）：在同一个已打开的描述符上按块顺序读到它的末尾（limit 给定时最多读这么多）。
+
+    整个积压都在这一个描述符上读完，读的途中日志被轮转也不会跳到新文件、丢掉旧文件余下的内容。
+    """
+    left = limit
+    while left is None or left > 0:
+        n = block if left is None else min(block, left)
+        data = fh.read(n)
+        if data:
+            yield data
+            if left is not None:
+                left -= len(data)
+        if len(data) < n:
+            return
+
+
+def _state_lines(blocks: Iterable[bytes]) -> bytes:
+    """截头读取时被跳过的那段里最后一条阶段行与最后一条进度行（按原先后顺序，各一行带换行），没有就是空。
+
+    PHASE 这类只出现一次的状态行不能随截头一起丢（#577）：判定只用 parse_phase / parse_progress，
+    切行同 _LogTailer（按换行与 \\r 分段，超长无换行的段按 ATTACH_LOG_PENDING_MAX 截断处理），内存不随区间长度涨。
+    """
+    last: Dict[str, Tuple[int, bytes]] = {}
+    pos = 0
+    buf = b""
+
+    def scan(raw: bytes) -> None:
+        for seg in raw.split(b"\r"):
+            text = seg.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            if parse_phase(text) is not None:
+                last["phase"] = (pos, seg.strip())
+            if parse_progress(text) is not None:
+                last["progress"] = (pos, seg.strip())
+
+    for block in blocks:
+        buf += block
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            scan(buf[:nl])
+            pos += 1
+            buf = buf[nl + 1:]
+        if len(buf) > ATTACH_LOG_PENDING_MAX:
+            scan(buf)
+            pos += 1
+            buf = b""
+    if buf:
+        scan(buf)
+    picked = sorted(set(last.values()))
+    return b"".join(seg + b"\n" for _, seg in picked)
+
+
+def _read_log_chunk(
+    path: str,
+    inode: Optional[Tuple[int, int]] = None,
+    offset: int = 0,
+    *,
+    tail_bytes: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+) -> Optional[Tuple[Tuple[int, int], int, bytes, bool]]:
+    """单次读取（attach 首轮预读、colab relay 远端每轮探测）：_log_open 打开定位，_log_blocks 读到末尾。
+
+    截了头时（首轮只取末尾、relay 一轮超过 max_bytes）把跳过的那段在同一描述符上顺序读完，
+    其中最后一条 PHASE 行与最后一条 PROGRESS 行（_state_lines）放在末尾数据之前一起返回，由同一个解析入口喂给 tracker。
+    返回 (inode, 新偏移, 读到的字节, 是否要清空半行缓冲)；文件读不了返回 None。
+    """
+    opened = _log_open(path, inode, offset, tail_bytes=tail_bytes, max_bytes=max_bytes)
+    if opened is None:
+        return None
+    fh, cur, start, reset, skip_from = opened
+    if fh is None:
+        return cur, start, b"", False
+    try:
+        with fh:
+            data = b"".join(_log_blocks(fh, limit=max_bytes))
+            new_off = fh.tell()
+            if skip_from is not None:
+                nl = data.find(b"\n")
+                cut_to = start + nl + 1 if nl >= 0 else start        # 被截断的半行也算跳过的那段
+                fh.seek(skip_from)
+                head = _state_lines(_log_blocks(fh, limit=cut_to - skip_from))
+                data = head + (data[nl + 1:] if nl >= 0 else data)
+    except OSError:
+        return None
+    return cur, new_off, data, reset
+
+
 class _LogTailer:
     """对目标进程日志做零扫盘增量追读：启动预读末尾最多 32 KiB 恢复已有 PROGRESS，
-    随后按文件 inode 与字节偏移增量读取新行（自动处理截断、轮转与 \\r 覆盖进度行）。"""
+    随后按文件 inode 与字节偏移增量读取新行（读法见 _log_open / _log_blocks；这里只管按行切分与 \\r 覆盖进度行）。"""
 
     def __init__(self, path: str, tail_bytes: int = ATTACH_LOG_TAIL_BYTES) -> None:
         self.path = os.path.abspath(os.path.expanduser(path))
@@ -2622,66 +2856,96 @@ class _LogTailer:
             self._feed_text(self._pending.decode("utf-8", errors="replace"), tracker)
             self._pending = b""
 
+    def apply(self, res: Optional[Tuple[Tuple[int, int], int, bytes, bool]], tracker: EphemeralTracker) -> None:
+        """把一次 _read_log_chunk 的结果喂进行解析（colab relay 用远端读回的结果调它）。"""
+        if res is None:
+            return
+        inode, offset, data, reset = res
+        if reset:
+            self._pending = b""
+        self._inode = (int(inode[0]), int(inode[1]))
+        self._offset = int(offset)
+        self._consume_bytes(data, tracker)
+
+    def read_args(self, *, first: bool = False) -> Dict[str, Any]:
+        """下一次 _read_log_chunk 的参数（首轮预读末尾，之后从上次偏移续读）。"""
+        if first:
+            return {"inode": None, "offset": 0, "tail_bytes": self.tail_bytes}
+        return {"inode": list(self._inode) if self._inode is not None else None, "offset": self._offset, "tail_bytes": None}
+
     def init_read(self, tracker: EphemeralTracker) -> None:
         """启动时预读末尾最多 tail_bytes 恢复已有 PROGRESS（文件尚未创建时静默等待）。"""
-        try:
-            with open(self.path, "rb") as fh:
-                st = os.fstat(fh.fileno())
-                self._inode = (st.st_dev, st.st_ino)
-                size = st.st_size
-                truncated_head = size > self.tail_bytes
-                if truncated_head:
-                    fh.seek(size - self.tail_bytes)
-                chunk = fh.read()
-                self._offset = fh.tell()
-        except OSError:
-            return
-        if truncated_head:
-            nl = chunk.find(b"\n")
-            if nl >= 0:
-                chunk = chunk[nl + 1:]
-        self._consume_bytes(chunk, tracker)
+        a = self.read_args(first=True)
+        self.apply(_read_log_chunk(self.path, a["inode"], a["offset"], tail_bytes=a["tail_bytes"]), tracker)
 
     def poll(self, tracker: EphemeralTracker, *, flush: bool = False) -> None:
-        """仅凭 os.stat 元数据判断是否增量可读，处理日志轮转与截断回退。"""
-        try:
-            st = os.stat(self.path)
-        except OSError:
-            if flush:
-                self.flush(tracker)
-            return
-        cur_inode = (st.st_dev, st.st_ino)
-        cur_size = st.st_size
-        if self._inode is not None and cur_inode != self._inode:
-            self._offset = 0
-            self._pending = b""
-            self._inode = cur_inode
-        elif cur_size < self._offset:
-            self._offset = 0
-            self._pending = b""
-        if cur_size > self._offset:
-            try:
-                with open(self.path, "rb") as fh:
-                    fst = os.fstat(fh.fileno())
-                    f_inode = (fst.st_dev, fst.st_ino)
-                    if self._inode is not None and f_inode != self._inode:
-                        self._offset = 0
-                        self._pending = b""
-                    elif fst.st_size < self._offset:
-                        self._offset = 0
-                        self._pending = b""
-                    fh.seek(self._offset)
-                    while True:
-                        chunk = fh.read(65536)
-                        if not chunk:
-                            break
-                        self._consume_bytes(chunk, tracker)
-                    self._offset = fh.tell()
-                    self._inode = f_inode
-            except OSError:
-                pass
+        """仅凭 os.stat 元数据判断是否增量可读，处理日志轮转与截断回退；积压在同一描述符上按 64 KiB 分块读、逐块解析。
+
+        这一轮途中日志被轮转时先把旧文件读完，下一轮再按 inode 变化从新文件开头接着读。
+        """
+        opened = _log_open(self.path, self._inode, self._offset)
+        if opened is not None:
+            fh, cur, off, reset, _skip = opened
+            if fh is None:
+                self.apply((cur, off, b"", reset), tracker)
+            else:
+                with fh:
+                    try:
+                        for data in _log_blocks(fh):
+                            off += len(data)
+                            self.apply((cur, off, data, reset), tracker)
+                            reset = False
+                    except OSError:
+                        pass
+                    if reset:
+                        self.apply((cur, off, b"", reset), tracker)
         if flush:
             self.flush(tracker)
+
+
+def _anchor_target(pid: int, proc_root: Optional[str] = None) -> Optional[int]:
+    """补挂前核对目标进程在跑并记下启动时钟（防 PID 复用）；不在跑抛 RuntimeError。attach 与 colab relay 远端共用。"""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise RuntimeError("请提供合法的正整数目标进程 --pid")
+    proot = _proc_root(proc_root)
+    if os.path.isdir(proot):
+        info = _read_proc_stat(pid, proc_root=proot)
+        if info is None:
+            raise RuntimeError("目标进程 PID {} 不存在或已退出".format(pid))
+        state, starttime = info
+        if state in ("Z", "X", "x"):
+            raise RuntimeError("目标进程 PID {} 已退出（状态 {}）".format(pid, state))
+        return starttime
+    if not _pid_alive_kill(pid):
+        raise RuntimeError("目标进程 PID {} 不存在或已退出".format(pid))
+    return None
+
+
+def _finish_attached_exit(tracker: EphemeralTracker, pid: int, *, kind: str = "补挂进程", flag: str = "--unassign") -> int:
+    """补挂的目标自然退出后的收尾（attach 与 colab relay 共用）：拿不到非子进程退出码，按监控收尾上报 rc=0。"""
+    if tracker.unassign and tracker.unassign_delay > 0.0:
+        rel_reason = "{}已退出（非子进程无退出码），将于 {} 秒后自动释放（--unassign-delay）".format(
+            kind, _fmt_delay_s(tracker.unassign_delay)
+        )
+    elif tracker.unassign:
+        rel_reason = "{}已退出并释放（{}，非子进程无退出码）".format(kind, flag)
+    else:
+        rel_reason = "{}已退出（非子进程无退出码，按监控收尾）".format(kind)
+
+    with tracker._lock:
+        has_line = bool(tracker._last_line)
+    note = (
+        None
+        if has_line
+        else "目标进程 PID {} 已退出（attach 模式无法获取非子进程退出码，按监控收尾上报）".format(pid)
+    )
+    print(
+        "[labmon-ephemeral] 目标进程 PID {} 已退出（attach 模式无法获取非子进程的真实退出码，已按监控收尾上报 rc=0）".format(pid),
+        file=sys.stderr,
+        flush=True,
+    )
+    tracker.finish(ok=True, rc=0, note=note, release_reason=rel_reason)
+    return 0
 
 
 def attach_process(
@@ -2698,20 +2962,8 @@ def attach_process(
     边界：非子进程无法获取操作系统真实退出码，目标自然退出后按监控收尾上报 rc=0；
     监控期间收到本地 SIGINT/SIGTERM 仅脱离监控、不终止目标进程也不触发 unassign。
     """
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        raise RuntimeError("请提供合法的正整数目标进程 --pid")
     proot = _proc_root(proc_root)
-    expected_starttime: Optional[int] = None
-    if os.path.isdir(proot):
-        info = _read_proc_stat(pid, proc_root=proot)
-        if info is None:
-            raise RuntimeError("目标进程 PID {} 不存在或已退出".format(pid))
-        state, expected_starttime = info
-        if state in ("Z", "X", "x"):
-            raise RuntimeError("目标进程 PID {} 已退出（状态 {}）".format(pid, state))
-    else:
-        if not _pid_alive_kill(pid):
-            raise RuntimeError("目标进程 PID {} 不存在或已退出".format(pid))
+    expected_starttime = _anchor_target(pid, proc_root=proot)
 
     tailer = _LogTailer(log_file) if log_file else None
     if tailer is not None:
@@ -2788,19 +3040,19 @@ def attach_process(
                 )
             else:
                 still_alive = _is_target_alive(pid, expected_starttime, proc_root=proot)
-            if not still_alive:
-                with stop_lock:
-                    if stop_sent_at[0] is None:
-                        detached_flag[0] = True
-                        tracker._on_stop = None
-                break
-            if local_sig[0]:
+            if local_sig[0]:                         # 本机中断先于退出判定：同一轮目标恰好退出也只脱离，不收尾、不释放（同 relay）
                 with stop_lock:
                     if stop_sent_at[0] is None:
                         detached_flag[0] = True
                         tracker._on_stop = None
                         detached = True
                         break
+            if not still_alive:
+                with stop_lock:
+                    if stop_sent_at[0] is None:
+                        detached_flag[0] = True
+                        tracker._on_stop = None
+                break
             if sent_at is not None:
                 now_m = time.monotonic()
                 if kill_sent_at is None:
@@ -2848,33 +3100,78 @@ def attach_process(
             tracker.finish(ok=False, rc=rc)
             return rc
 
-        if tracker.unassign and tracker.unassign_delay > 0.0:
-            rel_reason = "补挂进程已退出（非子进程无退出码），将于 {} 秒后自动释放（--unassign-delay）".format(
-                _fmt_delay_s(tracker.unassign_delay)
-            )
-        elif tracker.unassign:
-            rel_reason = "补挂进程已退出并释放（--unassign，非子进程无退出码）"
-        else:
-            rel_reason = "补挂进程已退出（非子进程无退出码，按监控收尾）"
-
-        with tracker._lock:
-            has_line = bool(tracker._last_line)
-        note = (
-            None
-            if has_line
-            else "目标进程 PID {} 已退出（attach 模式无法获取非子进程退出码，按监控收尾上报）".format(pid)
-        )
-        print(
-            "[labmon-ephemeral] 目标进程 PID {} 已退出（attach 模式无法获取非子进程的真实退出码，已按监控收尾上报 rc=0）".format(pid),
-            file=sys.stderr,
-            flush=True,
-        )
-        tracker.finish(ok=True, rc=0, note=note, release_reason=rel_reason)
-        return 0
+        return _finish_attached_exit(tracker, pid)
     finally:
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, prev_term)
             signal.signal(signal.SIGINT, prev_int)
+
+
+def relay_probe(args: Dict[str, Any]) -> Dict[str, Any]:
+    """colab relay（#577）在远端 Colab kernel 里跑的一次只读探测：只调本文件现成的采样、进程核对与日志读取。
+
+    args：first（首轮：核对云盘挂载与目标进程、记实例启动时刻与硬件）、drive_root、pid、starttime、pgid、
+    log（路径）与 _LogTailer.read_args() 给的 inode/offset/tail_bytes、max_bytes。
+    返回可 JSON 化的 dict；首轮核对不过时只带 error。不写盘、不遍历目录（停止宽限期内 pgid 存活核对除外，同 attach）。
+    """
+    import base64
+    now = time.time()
+    out: Dict[str, Any] = {"now": round(now, 3)}
+    first = bool(args.get("first"))
+    drive_root = args.get("drive_root")
+    pid = args.get("pid")
+    try:
+        if first:
+            check_drive_mount(drive_root)
+            if pid:
+                out["starttime"] = _anchor_target(int(pid))
+    except RuntimeError as e:
+        out["error"] = str(e)
+        return out
+    gpus = collect_gpus()
+    if first:
+        out["started_at"] = detect_started_at(now)
+        out["accel"] = detect_accel(gpus)
+    out["gpus"] = gpus
+    out["mono"] = round(time.monotonic(), 3)            # 紧挨着读 CPU 累计值，差分的时间段与累计值同一段（nvidia-smi 慢也不偏）
+    out["cpu"] = read_cpu_raw()
+    out["cpu_count"] = collect_cpu_count()
+    out["mem"] = collect_mem()
+    out["storage"] = collect_storage(drive_root)
+    if pid:
+        st = out.get("starttime", args.get("starttime"))
+        alive = _is_target_alive(int(pid), st)
+        pgid = args.get("pgid")
+        if not alive and pgid:
+            alive = _is_pgroup_alive(int(pgid), expected_starttime=st)
+        out["alive"] = alive
+    log = args.get("log")
+    if log:
+        res = _read_log_chunk(
+            os.path.abspath(os.path.expanduser(log)),
+            args.get("inode"),
+            int(args.get("offset") or 0),
+            tail_bytes=args.get("tail_bytes"),
+            max_bytes=args.get("max_bytes"),
+        )
+        if res is not None:
+            out["log"] = [list(res[0]), res[1], base64.b64encode(res[2]).decode("ascii"), res[3]]
+    return out
+
+
+def relay_signal(args: Dict[str, Any]) -> Dict[str, Any]:
+    """colab relay（#577）在远端发停止信号：与 attach 收到远程 stop 时同一套（核对启动时钟，只对独立进程组首进程 killpg）。
+
+    args：pid、starttime、sig（TERM/KILL）、pgid（已按进程组停过时给，只清组内残留）。返回 {"sent": bool, "pgid": 进程组或 None}。
+    """
+    pid = int(args["pid"])
+    st = args.get("starttime")
+    sig = signal.SIGKILL if str(args.get("sig") or "").upper() == "KILL" else signal.SIGTERM
+    pgid = args.get("pgid")
+    if pgid:
+        return {"sent": _signal_pgroup_remaining(int(pgid), sig, expected_starttime=st), "pgid": int(pgid)}
+    is_pg = _is_target_alive(pid, st) and _is_isolated_pgroup_leader(pid)
+    return {"sent": _signal_attached(pid, sig, st), "pgid": pid if is_pg else None}
 
 
 def _parse_gpus(raw: Optional[str]) -> Optional[List[int]]:
@@ -2886,19 +3183,8 @@ def _parse_gpus(raw: Optional[str]) -> Optional[List[int]]:
     return [int(x.strip()) for x in raw.split(",") if x.strip() != ""]
 
 
-def _add_common_args(
-    parser: argparse.ArgumentParser,
-    *,
-    need_job: bool = True,
-    need_host_id: bool = False,
-    allow_handover: bool = True,
-) -> None:
-    """run、batch、attach 与 release 子命令共用的唯一 CLI 参数定义。"""
-    parser.add_argument(
-        "--url", action="append", default=None,
-        help="看板公网入口地址，支持逗号分隔或多次传入主备地址（缺省读 LABMON_URL 或 Colab Secrets）",
-    )
-    parser.add_argument("--token", default=None, help="project 令牌（缺省读 LABMON_TOKEN 或 Colab Secrets）")
+def _add_track_args(parser: argparse.ArgumentParser, *, need_job: bool = True, need_host_id: bool = False) -> None:
+    """run、batch、attach、release 与本机 `labmon colab relay`（#577）共用的任务与上报参数（唯一定义）。"""
     parser.add_argument("--project", required=True, help="项目 id（与 monitor.toml 一致）")
     if need_job:
         parser.add_argument("--job", required=True, help="任务 id")
@@ -2921,6 +3207,37 @@ def _add_common_args(
         help="云盘根目录（如 /content/drive/MyDrive/labmon），启动前校验挂载并只读 statvfs 上报余量",
     )
     parser.add_argument("--artifact-dir", default=None, help="本次任务的云盘持久产物目录（上限 256 字符）")
+    parser.add_argument(
+        "--phase", default=None, choices=PHASES,
+        help="初始运行阶段（provisioning/staging/running/grace，缺省 running；非 running 阶段暂停 noprogress 告警与 ETA 推演，日志输出 PHASE <phase> 可动态切换）",
+    )
+    parser.add_argument("--accel", default=None, help="硬件规格标签（如 T4 / A100 / TPU v6e1 / CPU，缺省自动识别）")
+    parser.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")
+
+
+def _add_target_args(parser: argparse.ArgumentParser, *, pid_required: bool = True) -> None:
+    """attach 与 `labmon colab relay` 共用的补挂目标参数（relay 不给 --pid 时只报实例指标）。"""
+    parser.add_argument("--pid", type=int, required=pid_required, default=None, help="要补挂监控的在跑目标进程 PID（正整数）")
+    parser.add_argument(
+        "--log", default=None,
+        help="可选：目标进程正在写入的日志路径（启动预读末尾 32 KiB 并补回更早的最后一条 PHASE / PROGRESS 行，随后增量追读）",
+    )
+
+
+def _add_common_args(
+    parser: argparse.ArgumentParser,
+    *,
+    need_job: bool = True,
+    need_host_id: bool = False,
+    allow_handover: bool = True,
+) -> None:
+    """run、batch、attach 与 release 子命令共用的唯一 CLI 参数定义：任务参数加上只在 Colab 实例里用的地址、令牌、释放与交棒参数。"""
+    parser.add_argument(
+        "--url", action="append", default=None,
+        help="看板公网入口地址，支持逗号分隔或多次传入主备地址（缺省读 LABMON_URL 或 Colab Secrets）",
+    )
+    parser.add_argument("--token", default=None, help="project 令牌（缺省读 LABMON_TOKEN 或 Colab Secrets）")
+    _add_track_args(parser, need_job=need_job, need_host_id=need_host_id)
     parser.add_argument("--ca", default=None, help="自定义服务端 CA 证书路径（缺省读 LABMON_CA）")
     parser.add_argument(
         "--unassign", action="store_true",
@@ -2931,12 +3248,6 @@ def _add_common_args(
         help="目标进程结束并上报终态后延迟释放运行时的宽限秒数（非负，>0 隐含启用自动释放；收到远程 stop 跳过延迟，默认 0）",
     )
     parser.add_argument("--started-at", type=float, default=None, help="实例启动 Unix 时间戳（缺省自动估算）")
-    parser.add_argument(
-        "--phase", default=None, choices=PHASES,
-        help="初始运行阶段（provisioning/staging/running/grace，缺省 running；非 running 阶段暂停 noprogress 告警与 ETA 推演，日志输出 PHASE <phase> 可动态切换）",
-    )
-    parser.add_argument("--accel", default=None, help="硬件规格标签（如 T4 / A100 / TPU v6e1 / CPU，缺省自动识别）")
-    parser.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")
     parser.add_argument("--allow-unmounted", action="store_true", help="跳过 --drive-root 的挂载点防呆校验（仅用于离线测试）")
     parser.add_argument(
         "--session-file", default=None,
@@ -2990,11 +3301,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     at = sub.add_parser("attach", help="零中断补挂监控已在跑的进程并定期上报心跳与日志进度")
     _add_common_args(at, need_job=True)
-    at.add_argument("--pid", type=int, required=True, help="要补挂监控的在跑目标进程 PID（正整数）")
-    at.add_argument(
-        "--log", default=None,
-        help="可选：目标进程正在写入的日志路径（启动预读末尾 32 KiB 恢复已有 PROGRESS，随后增量追读）",
-    )
+    _add_target_args(at)
 
     rel = sub.add_parser("release", help="显式收尾释放处于 --keep-vm 交棒待命态的临时主机实例")
     _add_common_args(rel, need_job=False, need_host_id=True, allow_handover=False)
