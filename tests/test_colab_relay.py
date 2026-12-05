@@ -354,6 +354,50 @@ class TestRelayHeartbeatBudget(unittest.TestCase):
         self.assertLess(done - posted[0], 2.0, "同步心跳没有墙钟上限，Ctrl+C 要等慢响应读完")
 
 
+class TestHeartbeatEntry(unittest.TestCase):
+    """EphemeralTracker.heartbeat 是 run / batch / attach / relay 共用的在线心跳入口。"""
+
+    @staticmethod
+    def _tracker(urls, poster, sampler=None, **kw):
+        return LE.EphemeralTracker(url=urls, token="t", project="proj-a", job="j1", host_id="colab-hb", accel="L4",
+                                   started_at=1.0, allow_unmounted=True, start_wait=0.0, poster=poster,
+                                   sampler=sampler or mock.Mock(**{"gpus.return_value": [], "cpu_pct.return_value": None,
+                                                                   "mem.return_value": None, "storage.return_value": [],
+                                                                   "cpu_count.return_value": 2.0}), **kw)
+
+    def test_multi_url_standby_409_moves_to_next_entry(self):
+        """attach / run 的多 --url 同理：备用看板回 409 standby 时换下一个入口，不当作被拒。"""
+        hits: list = []
+
+        def poster(url, token, payload, timeout=8.0):
+            hits.append(url)
+            if url == "http://a":
+                return 409, {"error": "这台是备用", "standby": True}
+            return 200, {"ok": True}
+
+        tr = self._tracker(["http://a", "http://b"], poster)
+        with mock.patch("sys.stderr"):
+            code, _ = tr.heartbeat()
+        self.assertEqual(code, 200)
+        self.assertEqual(hits, ["http://a", "http://b"])
+        self.assertFalse(tr._is_non_retryable_4xx(409, {"standby": True}))
+        self.assertTrue(tr._is_non_retryable_4xx(409, {"error": "冲突"}))
+
+    def test_slow_sampling_does_not_eat_send_budget(self):
+        """心跳前的同步采样（nvidia-smi 走满超时）不吃掉发送预算：单入口照样发出这一跳。"""
+        posted: list = []
+        slow = mock.Mock(**{"cpu_pct.return_value": None, "mem.return_value": None, "storage.return_value": [],
+                            "cpu_count.return_value": 2.0})
+        slow.gpus.side_effect = lambda: (time.sleep(0.6), [])[1]
+        tr = self._tracker(["http://a"], lambda u, t, b, timeout=8.0: (posted.append(u), (200, {"ok": True}))[1],
+                           sampler=slow, push_timeout=0.3)
+        with tr._lock:
+            tr._last_sample_t = None                                # 采样已过期：这一跳要先同步采样
+        code, _ = tr.heartbeat()
+        self.assertEqual(code, 200)
+        self.assertEqual(posted, ["http://a"])
+
+
 class TestTrackerInjection(unittest.TestCase):
     def test_tracker_uses_injected_sampler_and_releaser(self):
         """EphemeralTracker 的采样与释放可注入：payload 全取注入的采样，远程 stop 收尾调注入的释放，不碰本机 collect_* 与 unassign。"""
@@ -552,6 +596,26 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         self.assertEqual((rec["state"], rec["jobs"][0]["status"]), ("down", "done"))
         self.assertIn(real_srvs[0]["url"], hits)
         self.assertLessEqual(hits.count(dead["url"]), 1)              # 记住健康入口后不再每跳先撞坏入口
+
+    def test_standby_entry_is_skipped_to_primary(self):
+        """client.toml 首个入口是备用看板（409 standby）：心跳照下一个入口试，不当作被拒退出 3（同 client.call 的切换语义）。"""
+        real_srvs = client.servers()
+        standby = dict(real_srvs[0], url="http://192.0.2.2:9")
+        real_once = client._once
+
+        def once(srv, *a, **kw):
+            if srv["url"] == standby["url"]:
+                return 409, {"error": "这台是备用", "standby": True}, {}
+            return real_once(srv, *a, **kw)
+
+        proc = _spawn("import time; time.sleep(0.8)")
+        self.addCleanup(_reap, proc)
+        with mock.patch.object(client, "servers", return_value=[standby] + real_srvs), \
+                mock.patch.object(client, "_once", side_effect=once), mock.patch("sys.stderr"):
+            rc = self._relay(_local_kernel([]), pid=proc.pid, host_id="colab-standby")
+        self.assertEqual(rc, 0)
+        rec = EP.load_json(EP._file("colab-standby"), None)
+        self.assertEqual((rec["state"], rec["jobs"][0]["status"]), ("down", "done"))
 
     def test_board_remote_stop_terms_then_kills_and_releases(self):
         proc = _spawn("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)")

@@ -1538,8 +1538,13 @@ class EphemeralTracker:
         return box[0] if box else (0, {"error": "empty response"})
 
     @staticmethod
-    def _is_non_retryable_4xx(code: int) -> bool:
-        """4xx 鉴权/参数/冲突/载荷错误（除 429 限流外）不盲目切换其他入口或重试。"""
+    def _is_non_retryable_4xx(code: int, body: Optional[Dict[str, Any]] = None) -> bool:
+        """4xx 鉴权/参数/冲突/载荷错误（除 429 限流外）不盲目切换其他入口或重试。
+
+        备用看板回的 409（带 standby，#163）不算：请求没做，照下一个入口试（同 client.call 的切换语义，#577）。
+        """
+        if code == 409 and isinstance(body, dict) and body.get("standby"):
+            return False
         return 400 <= code < 500 and code != 429
 
     def _is_degraded(self) -> bool:
@@ -1550,8 +1555,8 @@ class EphemeralTracker:
         """在线心跳（closing=False）的唯一发送入口（#577）：后台心跳循环、run / batch / attach 的立即上报（阶段切换、换任务、
         单条结束）、失败保修期、重发到确认与 colab relay 主循环都走这里。
 
-        墙钟上限只在这里定：每个入口各给一次 push_timeout（主备入口都轮得到一遍），within 给定时不超过调用方剩余时间；
-        看板慢响应、慢 DNS 都不会卡住调用方（经 _call_poster_bounded）。换入口重发由 push_once 按 self.urls 轮换，
+        墙钟上限只在这里定：每个入口各给一次 push_timeout（主备入口都轮得到一遍，不含载荷里的同步采样），within 给定时不超过调用方剩余时间；
+        看板慢响应、慢 DNS 都不会卡住调用方（经 _call_poster_bounded）。换入口重发由 push_once 按 self.urls 轮换（备用看板的 409 照下一个入口试），
         relay 也把 client.toml 的各入口交给这里，不靠 client 自己的切换。
         """
         budget = self.push_timeout * max(1, len(self.urls))
@@ -1606,6 +1611,8 @@ class EphemeralTracker:
                     time.monotonic() + self.degraded_budget
                 )
             payload, acks = self._build_payload_acks(closing=closing)
+            if not closing:                             # 采样与发送预算分开：同步采样（nvidia-smi 慢）不吃掉发送的墙钟预算
+                deadline = time.monotonic() + max(0.05, float(budget_s))
             retries = (1 if degraded else FINISH_RETRIES) if closing else 1
             per_try_timeout = (self.degraded_timeout if degraded else self.finish_timeout) if closing else self.push_timeout
             n_urls = len(self.urls)
@@ -1649,7 +1656,7 @@ class EphemeralTracker:
                                 self.stop_reason = "看板远程停止"
                                 trigger_stop = True
                         break
-                    if self._is_non_retryable_4xx(code):
+                    if self._is_non_retryable_4xx(code, body):
                         non_retryable = True
                         print(
                             "[labmon-ephemeral] 上报被拒（HTTP {}）：{}".format(code, body.get("error") or body),
@@ -1835,12 +1842,12 @@ class EphemeralTracker:
         deadline = time.monotonic() + (self.degraded_budget if self._is_degraded() else self.finish_budget)
         attempt = 0
         while True:
-            code, _ = self.heartbeat(within=deadline - time.monotonic(), allow_finished=allow_finished)
+            code, body = self.heartbeat(within=deadline - time.monotonic(), allow_finished=allow_finished)
             with self._lock:
                 pending = set(self._unacked) if ids is None else (ids & set(self._unacked))
             if code == 200 and not pending:
                 return True
-            if self.stop_requested or self._is_non_retryable_4xx(code):
+            if self.stop_requested or self._is_non_retryable_4xx(code, body):
                 return not pending
             attempt += 1
             pause = min(FINISH_BACKOFF_S * attempt, deadline - time.monotonic() - 0.1)

@@ -409,10 +409,10 @@ class ColabRelay:
                         self.tailer.flush(tracker)
                     assert self.pid is not None
                     return LE._finish_attached_exit(tracker, self.pid, kind="远端进程", flag="--stop-vm")
-                code, _ = tracker.heartbeat()
+                code, body = tracker.heartbeat()
                 if self.local_sig:
                     return self._detach()
-                if tracker._is_non_retryable_4xx(code):
+                if tracker._is_non_retryable_4xx(code, body):
                     return 3
                 if tracker.stop_requested:
                     return self._stop_target(tracker)
