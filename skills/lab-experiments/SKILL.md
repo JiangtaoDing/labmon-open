@@ -13,7 +13,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 ## 红线
 
 - **先核对持久盘挂载**：共享盘（如 `/data`）按主机清单的 `data_root` 和 `shared` 使用；容器本地盘重启/续租时重置。项目文件放 `projects/<项目>/`；`envs/`、`datasets/`、`weights/` 共享且只读引用、不另存副本。文件放置规范见 [lists.md](lists.md)「文件放哪」。
-- **不扫盘**：禁止跑 du、find 遍历共享盘（抢 NFS IO）。用量统一用 `labmon disk` 查看。
+- **不扫盘**：禁止跑 du、find 遍历共享盘（抢 NFS IO）。用量统一用 `labmon disk` 查看。预计往共享盘临时中转超过约 20 GiB 的，投前核对余量并配 `after=` 清理收尾行，见 [lists.md](lists.md)「大体量共享盘中转」。
 - **ssh 不轮询与打包传输**：严禁定时 ssh 查状态；短时间频繁新建连接会被限流约 10 分钟。多文件一条连接 tar：上传 `tar czf - 文件… | ssh … "tar xzf - -C 目标"`，取回 `ssh … 'cd 目录 && tar cf - 文件' | tar xf -`。经 ssh 起后台进程：先 `cd`，再单独执行 `setsid nohup … > /dev/null 2>&1 < /dev/null &`。
 - **禁止自己 SSH kill 正在跑的任务**：手动 SSH kill 容易漏杀 DataLoader/多卡子进程、误杀他人进程或保活，且缺审计与规范记账；确需中止卡死或跑偏的运行中任务时，一律改用 `labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]`（详见「暂停与让路」）。
 - **不绕过 labmon 调度与 CPU 记账**：严禁因排队或资源紧张绕过 labmon 直接 ssh/后台起训练或计算进程；**已在 labmon 接入的个人本机（macOS/Windows/Linux）或免 SSH 固定 Agent 服务器上跑正式实验/耗时训练/评测/批处理时，同样必须走 `labmon queue` 排队与 `labmon wait` 盯盘**（免代码同步，但保留资源记账、防卡顿软上限、历史估时、看板监控与通知；仅秒级短命令如单测、lint、快速调试可直接本地执行）。也严禁把耗核任务的清单写成 `cpus=0` 逃避 CPU 记账（`cpus=0` 仅限几乎不占核的轻量监督/等待脚本）；带 GPU 的主机会自动为 GPU 预留保底 CPU 核并将纯 CPU 任务自动封顶、降优先级，遇排队异常用 `labmon report` 上报。
