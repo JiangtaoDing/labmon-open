@@ -1271,7 +1271,8 @@ def overview_ephemeral() -> dict:
 
 
 def project_ephemeral() -> dict:
-    """#213 项目页临时主机与 Drive 共享存储：在线正常、在线云盘 < 1 GiB 标红、心跳超时离线 + 三类告警与 artifact_dir。"""
+    """#213 项目页临时主机与 Drive 共享存储：在线正常、在线云盘 < 1 GiB 标红、心跳超时离线 + 三类告警与 artifact_dir。
+    #674：Colab T4 #1 同时跑 3 条（colab_s1–s3）、还有 1 条排队（colab_s4，接在最早结束的那条后面）；两台已关闭的 L4（一台离线、一台已释放）在时间线上归成「Colab L4 · 已关闭」一行。"""
     d = project()
     art1 = "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1"
     art0 = "/content/drive/MyDrive/labmon/proj-a/runs/colab_s0"
@@ -1280,8 +1281,8 @@ def project_ephemeral() -> dict:
         {"id": "colab-t4-01", "label": "Colab T4 #1", "ephemeral": True, "instance_id": "inst-t4-01",
          "phase": "running",
          "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "cu_rate": 1.96,
-         "handover_until": None, "task_total": 3,
-         "task_progress": {"done": 1, "failed": 0, "running": 1, "queued": 1, "total": 3, "current": "colab_s1"},
+         "handover_until": None, "task_total": 5,
+         "task_progress": {"done": 1, "failed": 0, "running": 3, "queued": 1, "total": 5, "current": "colab_s1"},
          "ok": True, "error": None, "borrow": None, "stale": False, "last_ok": NOW - 12,
          "gpus": [{"index": 0, "name": "Tesla T4", "util": 88.0, "mem_used": 8192.0, "mem_total": 15360.0, "temp": None, "power": None, "power_limit": None}],
          "busy": [{"i": 0, "now": 88.0, "m10": 86.0, "h1": 84.0, "cov": 1800, "d1": 84.0, "d1cov": 1800}],
@@ -1299,7 +1300,7 @@ def project_ephemeral() -> dict:
          "cpu_pct": 10.0, "loadavg": None,
          "mounts": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 0.6, "used_pct": 96.0, "min_gb": 1.0}],
          "checks": []},
-        {"id": "colab-l4-down", "label": "Colab L4 离线", "ephemeral": True, "instance_id": "inst-l4-down",
+        {"id": "colab-l4-down", "label": "Colab L4 离线", "ephemeral": True, "instance_id": "inst-l4-down", "accel": "L4",
          "released": False, "release_reason": None,
          "ok": False, "error": "心跳超时（临时主机可能已失联或被回收）", "borrow": None, "stale": False, "last_ok": NOW - 780,
          "gpus": [], "gpu_procs": [], "cgroup": {}, "cpu": None, "cpu_pct": None, "loadavg": None,
@@ -1317,10 +1318,10 @@ def project_ephemeral() -> dict:
         {"id": "ephemeral:colab-t4-01", "label": "临时 · Colab T4 #1", "host": "colab-t4-01", "type": "ephemeral",
          "ephemeral": True, "alive": True, "pid": None, "missing": False, "stale": False, "started": True,
          "paused": None, "managed": False, "waiting": None, "held": None, "held_t": None, "dep": None, "head": None,
-         "stuck": None, "cpu_wait": None, "par": 1, "running_n": 1, "bad": {}, "holding": False, "has_hold": False,
+         "stuck": None, "cpu_wait": None, "par": 1, "running_n": 3, "bad": {}, "holding": False, "has_hold": False,
          "state_dir": None, "logs_dir": None, "returned": None, "read_via": None, "pool": False, "frozen_at": None,
          "fs_skew": None, "root": "ephemeral/colab-t4-01", "queue": "ephemeral", "overrun": False,
-         "total": 2, "done": 1, "failed": 0, "unfinished": 1, "no_gpu": 0, "eta_ts": NOW + 3600},
+         "total": 5, "done": 1, "failed": 0, "unfinished": 4, "no_gpu": 0, "eta_ts": NOW + 4200},
         {"id": "ephemeral:colab-l4-down", "label": "临时 · Colab L4 离线", "host": "colab-l4-down", "type": "ephemeral",
          "ephemeral": True, "alive": False, "pid": None, "missing": False, "stale": False, "started": True,
          "paused": None, "managed": False, "waiting": None, "held": None, "held_t": None, "dep": None, "head": None,
@@ -1328,6 +1329,13 @@ def project_ephemeral() -> dict:
          "state_dir": None, "logs_dir": None, "returned": None, "read_via": None, "pool": False, "frozen_at": None,
          "fs_skew": None, "root": "ephemeral/colab-l4-down", "queue": "ephemeral", "overrun": False,
          "total": 1, "done": 0, "failed": 1, "unfinished": 0, "no_gpu": 0, "eta_ts": None},
+        {"id": "ephemeral:colab-l4-rel", "label": "临时 · Colab L4 已释放", "host": "colab-l4-rel", "type": "ephemeral",
+         "ephemeral": True, "alive": False, "pid": None, "missing": False, "stale": False, "started": True,
+         "paused": None, "managed": False, "waiting": None, "held": None, "held_t": None, "dep": None, "head": None,
+         "stuck": None, "cpu_wait": None, "par": 1, "running_n": 0, "bad": {}, "holding": False, "has_hold": False,
+         "state_dir": None, "logs_dir": None, "returned": None, "read_via": None, "pool": False, "frozen_at": None,
+         "fs_skew": None, "root": "ephemeral/colab-l4-rel", "queue": "ephemeral", "overrun": False,
+         "total": 1, "done": 1, "failed": 0, "unfinished": 0, "no_gpu": 0, "eta_ts": None},
     ])
     d["jobs"].extend([
         {"id": "colab_s0", "lane": "ephemeral:colab-t4-01", "group": "colab_", "status": "done", "hold": False,
@@ -1337,13 +1345,23 @@ def project_ephemeral() -> dict:
          "est_min": 90.0, "dur_min": 90.0, "dur_src": "近期速度", "start_ts": NOW - 1800, "elapsed_min": 30.0,
          "remaining_min": 60.0, "eta_ts": NOW + 3600, "eta_source": "近期速度", "progress": [30, 100], "rate_per_min": 1.1,
          "speed": [[NOW - 600, 1.0], [NOW - 60, 1.1]], "last_line": "PROGRESS 30/100 loss=0.42", "artifact_dir": art1},
+        {"id": "colab_s2", "lane": "ephemeral:colab-t4-01", "group": "colab_", "status": "running", "hold": False,
+         "est_min": 60.0, "dur_min": 60.0, "dur_src": "清单估时", "start_ts": NOW - 1200, "elapsed_min": 20.0,
+         "remaining_min": 40.0, "eta_ts": NOW + 2400, "eta_source": "估时（进度刚开始）", "progress": [12, 60], "speed": []},
+        {"id": "colab_s3", "lane": "ephemeral:colab-t4-01", "group": "colab_", "status": "running", "hold": False,
+         "est_min": 40.0, "dur_min": 40.0, "dur_src": "清单估时", "start_ts": NOW - 600, "elapsed_min": 10.0,
+         "remaining_min": 30.0, "eta_ts": NOW + 1800, "eta_source": "估时（进度刚开始）", "speed": []},
+        {"id": "colab_s4", "lane": "ephemeral:colab-t4-01", "group": "colab_", "status": "queued", "hold": False,
+         "est_min": 40.0, "dur_min": 40.0, "dur_src": "清单估时", "plan_start_ts": NOW + 1800, "eta_ts": NOW + 4200},
+        {"id": "colab_done_1", "lane": "ephemeral:colab-l4-rel", "group": "colab_", "status": "done", "hold": False,
+         "est_min": 45.0, "dur_min": 45.0, "dur_src": "清单估时", "start_ts": NOW - 5400, "end_ts": NOW - 2700, "actual_min": 45.0},
         {"id": "colab_lost_1", "lane": "ephemeral:colab-l4-down", "group": "colab_", "status": "failed", "hold": False,
          "est_min": 60.0, "dur_min": 60.0, "dur_src": "清单估时", "start_ts": NOW - 2100, "end_ts": NOW - 780, "actual_min": 22.0,
          "artifact_dir": art_lost},
     ])
     d["groups"].append({"id": "colab_", "label": "colab_*", "color": "#378ADD", "auto": True, "done_when": None,
-                        "status": "有失败", "total": 3, "done": 1, "failed": 1, "running": 1, "queued": 0,
-                        "eta_ts": NOW + 3600, "ratios": []})
+                        "status": "有失败", "total": 7, "done": 2, "failed": 1, "running": 3, "queued": 1,
+                        "eta_ts": NOW + 4200, "ratios": []})
     d["alerts"].extend([
         {"key": "ephemeral_down:colab-l4-down:inst-l4-down", "to": "both",
          "msg": f"临时主机 Colab L4 离线（colab-l4-down）心跳超时离线，中断任务：colab_lost_1；可在新实例挂载云盘后从 {art_lost} 续跑",

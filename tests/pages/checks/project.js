@@ -350,7 +350,7 @@ module.exports = function register(ctx) {
     const lb = [...el(B, "tlbox").innerHTML.matchAll(/<text class="lab"[^>]*>(.*?)<\/text>/g)].map(m => m[1]);
     ok(lb.includes("车道 3 · sweep（并行 1/3）"), "只有一道时接在车道名后面：" + JSON.stringify(lb));
     has(tips(tl), "并行清单：同时最多 3 行，此刻在跑 2 行", "行名的悬停");
-    const P2 = run(A, `(() => { const l = D.lanes.find(x => x.id === ${JSON.stringify(ld)}); const p = parPack(l, rowJobs(l, l.host)); return [p.n, ...["sweep_s1", "sweep_s2", "sweep_s3", "sweep_s4"].map(i => p.k.get(i))]; })()`);
+    const P2 = run(A, `(() => { const l = D.lanes.find(x => x.id === ${JSON.stringify(ld)}); const p = parPack(l, rowJobs(l, l.host)); return [p.n, ...["sweep_s1", "sweep_s2", "sweep_s3", "sweep_s4"].map(i => p.k.get(parKey({lane: l.id, id: i})))]; })()`);
     ok(JSON.stringify(P2) === JSON.stringify([2, 0, 1, 0, 1]), "两格同时在跑分两道、后面的接在先空出的那道：" + JSON.stringify(P2));
     ok(run(A, `parPack(D.lanes[0], rowJobs(D.lanes[0], D.lanes[0].host)).n`) === 1, "串行车道该只有一道");
   });

@@ -385,6 +385,52 @@ class EphemeralUnitTest(unittest.TestCase):
         self.assertFalse(EP._file("colab-2").exists())
         self.assertFalse(EP._file("colab-3").exists())
 
+    def test_multi_task_queued_get_times_for_timeline(self):
+        """#674 真实链路 push → collect：同一实例同时跑几条，排队的接在最早结束的那条后面按估时依次排（时间线画得出、全部完成有值）；
+        在跑的推演不出结束（准备阶段）时排队的不排。"""
+        t0 = time.time() - 100.0
+        jobs = [{"id": f"cj{i}", "status": "running", "gpus": [0], "start_ts": t0 - 600 * (i + 1), "est_min": 60.0, "progress": [10 * (i + 1), 100]}
+                for i in range(3)]
+        jobs += [{"id": "cj_q1", "status": "queued", "est_min": 30.0}, {"id": "cj_q2", "status": "queued", "est_min": 20.0},
+                 {"id": "cj_q3", "status": "queued"}]
+        EP.push(_sample_payload(host_id="colab-m", instance_id="im", client_t=t0, jobs=jobs), who="boss", t=t0)
+        PJ.set_compute("proj-a", [], "boss")
+        cfg = PJ.load_cfg("proj-a")
+        with mock.patch.object(C.time, "time", return_value=t0), mock.patch.object(EP.time, "time", return_value=t0):
+            snap = C.collect(cfg)
+        by = {j["id"]: j for j in snap["jobs"] if j["lane"] == "ephemeral:colab-m"}
+        first = min(by[f"cj{i}"]["eta_ts"] for i in range(3))
+        self.assertAlmostEqual(by["cj_q1"]["plan_start_ts"], first, delta=1)
+        self.assertAlmostEqual(by["cj_q1"]["eta_ts"], first + 30 * 60, delta=1)
+        self.assertAlmostEqual(by["cj_q2"]["plan_start_ts"], by["cj_q1"]["eta_ts"], delta=1)
+        self.assertAlmostEqual(by["cj_q2"]["eta_ts"], by["cj_q1"]["eta_ts"] + 20 * 60, delta=1)
+        self.assertIsNone(by["cj_q3"].get("plan_start_ts"), "没估时的排队任务不排")
+        self.assertIsNone(next(x for x in snap["lanes"] if x["id"] == "ephemeral:colab-m")["eta_ts"], "有一条排不出时整条车道的完成按未知算")
+        # 都有估时时整条车道与项目的全部完成有值
+        jobs2 = [dict(j, est_min=j.get("est_min") or 10.0) for j in jobs]
+        EP.push(_sample_payload(host_id="colab-m", instance_id="im", client_t=t0 + 30, jobs=jobs2), who="boss", t=t0 + 30)
+        with mock.patch.object(C.time, "time", return_value=t0 + 30), mock.patch.object(EP.time, "time", return_value=t0 + 30):
+            snap = C.collect(cfg)
+        ln = next(x for x in snap["lanes"] if x["id"] == "ephemeral:colab-m")
+        q3 = next(j for j in snap["jobs"] if j["id"] == "cj_q3")
+        self.assertAlmostEqual(ln["eta_ts"], q3["eta_ts"], delta=1)
+        self.assertAlmostEqual(snap["all_done_ts"], q3["eta_ts"], delta=1)
+        # 准备阶段：在跑的不推演结束，排队的也不排
+        p = _sample_payload(host_id="colab-m", instance_id="im", client_t=t0 + 60, jobs=jobs2)
+        p["phase"] = "staging"
+        EP.push(p, who="boss", t=t0 + 60)
+        with mock.patch.object(C.time, "time", return_value=t0 + 60), mock.patch.object(EP.time, "time", return_value=t0 + 60):
+            snap = C.collect(cfg)
+        self.assertTrue(all(j.get("plan_start_ts") is None for j in snap["jobs"] if j["status"] == "queued"))
+        # 在跑的没估时也没进度（eta_source 为「无估时」，eta_ts 只是占位的现在）：排队的同样不排，全部完成按未知算
+        jobs3 = [{"id": "cj_noest", "status": "running", "gpus": [0], "start_ts": t0 - 600}, {"id": "cj_q", "status": "queued", "est_min": 30.0}]
+        EP.push(_sample_payload(host_id="colab-n", instance_id="in", client_t=t0 + 90, jobs=jobs3), who="boss", t=t0 + 90)
+        with mock.patch.object(C.time, "time", return_value=t0 + 90), mock.patch.object(EP.time, "time", return_value=t0 + 90):
+            snap = C.collect(cfg)
+        q = next(j for j in snap["jobs"] if j["id"] == "cj_q")
+        self.assertIsNone(q.get("plan_start_ts"), "前序在跑的结束未知时排队任务不该按现在开始排")
+        self.assertIsNone(q.get("eta_ts"))
+
     def test_codex_review_regressions(self):
         """覆盖 PR #220 审查发现的 5 项服务端/采集边界（大小写冲突、重连修正 usage、终态重试幂等、乱序非 closing 忽略、离网保留临时日志告警）。"""
         t0 = time.time() - 600.0

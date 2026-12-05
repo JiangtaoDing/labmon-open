@@ -303,6 +303,26 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
     return lane, jobs
 
 
+def ephemeral_plans(jobs: list[dict], t: float) -> dict:
+    """临时实例车道排队任务的推演输入（#674）：临时实例没有 worker 推演，客户端 batch 按上报顺序一条接一条跑。
+    排队的接在在跑任务最早的预计结束之后（没有在跑的从现在起），按估时 dur_min 依次排，返回 {任务: {"t0", "t1"}} 交给 _queued_times 对齐；
+    在跑的推演不出结束（准备阶段 eta_ts 为空；没估时也没进度时 _job_times 写 eta_source「无估时」、eta_ts 只是占位的现在）
+    或排到的这条没估时，从这条起都不排（不画、全部完成按未知算）。"""
+    ends = [None if j.get("eta_source") == "无估时" else j.get("eta_ts") for j in jobs if j["status"] == "running"]
+    if None in ends:
+        return {}
+    s, out = min(ends) if ends else t, {}
+    for j in jobs:
+        if j["status"] != "queued":
+            continue
+        d = j.get("dur_min")
+        if not d:
+            break
+        out[j["id"]] = {"t0": s, "t1": s + d * 60}
+        s += d * 60
+    return out
+
+
 QUEUE_PARSERS = {"gpu_queue": parse_gpu_queue, "ephemeral": parse_ephemeral_queue}
 
 
@@ -1269,6 +1289,8 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             alerts.append(alert(f"verify:{cfg['id']}:{q['id']}:{j['id']}", "agent",
                                 f"共享清单 {q.get('jobs')} 的 {j['id']} 上次中断、退出结果未知（{where}），不会自动重跑：先核对它的输出，"
                                 f"要重跑执行 labmon queue retry {q['host']} {q.get('jobs')} --project {cfg['id']} --job {j['id']}"))
+    if q["type"] == "ephemeral" and host_ok:
+        plans = ephemeral_plans(jobs, t)
     _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1, exact=sv is not None)
     snap["jobs"].extend(jobs)
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}

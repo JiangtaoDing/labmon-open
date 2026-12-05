@@ -691,11 +691,19 @@ function alertBox(al, open = false) {
 // 主机的名字只有三种写法：短名 hostShort（表格的主机列、小图与时间线的行名、车道名、KPI 的注、项目页顶栏（top:true 去 h.label 末尾括号备注）；直接借来的叫「借 EVA」，其余用 id）；
 // 全名 h.label（主机清单里写的，借来的是「节点（借 EVA）」：告警、标题、悬停里的整句话）；组内服务器 fName「使用人（id）」（overview.html）
 // pool：项目快照里的算力池；ephemeral：推模式临时主机（#213、#281）；top:true 供项目页顶栏缩短单机宽度（#473）
-const hostShort = (h, {top = false} = {}) => h.pool ? h.label || "算力池"
+const hostShort = (h, {top = false} = {}) => h.pool || h.eph_spec ? h.label || "算力池"
   : h.borrow && !h.borrow.swap ? `借 ${h.borrow.holder}`
   : h.ephemeral ? (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : `临时 ${h.id}`)
   : top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : h.id;
 const isColabHost = h => !!(h?.ephemeral && (/^colab/i.test(h.id || "") || /colab/i.test(h.label || "") || h.accel));
+// 临时实例的规格分组键（唯一实现，#674）：抢卡随机分配、关掉的实例开不回来，已关闭的按规格（L4、T4、A100、TPU v2…）归到一起，不按实例名各占一行。
+// 取上报的 accel，没有就取首卡型号去掉 NVIDIA / Tesla 前缀；都没有记「未知规格」。key 不分大小写、空白合一；label 如「Colab L4」
+function ephemeralSpec(h) {
+  const raw = String(h?.accel || h?.gpus?.[0]?.name || "").replace(/^\s*(NVIDIA|Tesla)\s+/i, "").replace(/\s+/g, " ").trim();
+  return {key: raw.toUpperCase() || "?", label: `${isColabHost(h) ? "Colab" : "临时"} ${raw || "未知规格"}`};
+}
+// 临时实例已关闭（离线或已释放，#674）：时间线上不再单占一行，历史任务按 ephemeralSpec 归组
+const ephemeralClosed = h => !!(h?.ephemeral && !(h.worker_up ?? h.ok));
 // 临时主机阶段元数据与唯一判定（两页共用，#576）：provisioning/staging/running/grace
 const EPHEMERAL_PHASES = {
   provisioning: {label: "抢卡中", badgeCls: "b-warn", tip: "临时主机正在抢卡/分配实例，暂停 noprogress 告警与 ETA 推演"},

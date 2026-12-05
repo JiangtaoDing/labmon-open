@@ -420,8 +420,6 @@ module.exports = function register(ctx) {
     const C = pjCtx(PJEPH, EVN), h = app(C);
     clean(h, "ephemeral project");
     has(h, "Colab T4 #1"); has(h, "Colab · T4");
-    has(h, '<span class="mut sm">约 1.96 CU/hr</span>', "项目页顶部临时主机条目应直接显示 CU/hr");
-    has(h, "Colab L4 已释放"); has(h, "已释放");
     has(h, "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1");
     has(h, "临时主机 Colab L4 离线（colab-l4-down）心跳超时离线");
     // 资源卡：第一台实验室主机（srv-a）仍展示共享盘，临时主机展示云盘与本地盘且 < 1 GiB 标红（4 台默认折叠懒渲染，展开后核对）
@@ -433,6 +431,7 @@ module.exports = function register(ctx) {
     run(C, "drawTimeline()");
     const tl = el(C, "tlbox").innerHTML; clean(tl, "ephemeral timeline");
     has(tl, "colab_s1");
+    has(rc, "Colab L4 已释放"); has(rc, "已释放");
     // 恶意字符串在项目页临时主机与 artifact_dir 中必须转义
     const badPj = JSON.parse(JSON.stringify(PJEPH));
     badPj.hosts.find(x => x.id === "colab-t4-01").mounts[0].label = "云" + BAD;
@@ -757,8 +756,9 @@ module.exports = function register(ctx) {
     const P = pjCtx(pj578, EVN);
     const pjBody = app(P);
     clean(pjBody, "#578 project");
-    has(pjBody, "1/3 完", "项目页顶栏应展示多任务进度");
-    has(pjBody, "待交棒 8 分钟", "项目页顶栏应展示待交棒倒计时徽标");
+    const top578 = run(P, "topline()");
+    ok(!top578.includes("2/3 完"), "项目页顶栏不再另写多任务进度（#674：各条任务画在时间线上）");
+    has(top578, "待交棒 8 分钟", "项目页顶栏应展示待交棒倒计时徽标");
     const rc578 = run(P, 'SS.set("resOpen", true); resourcesCard()');
     clean(rc578, "#578 project res");
     has(rc578, "2/3 完", "项目页资源卡应展示多任务进度");
@@ -770,5 +770,54 @@ module.exports = function register(ctx) {
     const BC = ovCtx(bad578, RR);
     clean(page(BC, "#/"), "#578 evil home");
     clean(page(BC, "#/host/colab-t4-01"), "#578 evil host");
+  });
+
+  t("project", "#674 Colab 多任务进项目页时间线：同一实例同时跑的几条分道画、排队的接在后面，已关闭的实例按规格归一行，顶栏不再另列", () => {
+    const C = pjCtx(PJEPH, EVN);
+    app(C);
+    // 规格分组键唯一实现（common.js）：accel 优先，没有取首卡型号去掉厂商前缀，大小写与空白归一
+    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", accel: "L4"}).key') === "L4", "accel 为规格键");
+    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", gpus: [{name: "Tesla T4"}]}).key') === "T4", "没有 accel 时取首卡型号去掉 Tesla");
+    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", accel: "tpu  v2"}).key') === run(C, 'ephemeralSpec({ephemeral: true, id: "colab-y", accel: "TPU v2"}).key'), "规格键不分大小写、空白归一");
+    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", accel: "A100"}).label') === "Colab A100", "规格名写成 Colab A100");
+    ok(run(C, 'ephemeralSpec({ephemeral: true, id: "kg-1"}).label') === "临时 未知规格", "缺规格的写未知规格");
+    // 顶栏：在线实例照常列，已关闭的不列；多任务进度、CU/hr 不再另写
+    const top = run(C, 'topline().replace(alertBox(D.alerts, SS.get("agal", false)), "")');     // 告警框里照样写离线的那台，不算
+    has(top, "Colab T4 #1");
+    for (const x of ["Colab L4 离线", "Colab L4 已释放", "1/5 完", ">约 1.96 CU/hr<"]) ok(!top.includes(x), "项目页顶栏不应再有：" + x);
+    // 时间线：同一实例同时跑 3 条分 3 道、车道名写「同时 3 个」；排队的那条画在后面
+    run(C, 'TL.cfg.set("tl", "all"); tlFollow();');
+    const tl = el(C, "tlbox").innerHTML; clean(tl, "#674 timeline");
+    const lane = 'D.lanes.find(l => l.id === "ephemeral:colab-t4-01")';
+    ok(run(C, `parPack(${lane}, rowJobs(${lane}, "colab-t4-01")).n`) === 3, "同时跑 3 条应分 3 道");
+    const ks = run(C, `(() => { const pk = parPack(${lane}, rowJobs(${lane}, "colab-t4-01")); return ["colab_s1", "colab_s2", "colab_s3"].map(id => pk.k.get(parKey({lane: "ephemeral:colab-t4-01", id}))); })()`);
+    ok(new Set(ks).size === 3, "同时跑的 3 条应各在一道：" + JSON.stringify(ks));
+    has(tl, "同时 3 个");
+    for (const id of ["colab_s1", "colab_s2", "colab_s3", "colab_s4", "colab_s0"]) has(tl, `data-id="${id}"`, "时间线应画出 " + id);
+    // 已关闭的两台 L4（离线、已释放）归成一行，不各占一个主机行；任务条悬停写原来的实例
+    has(tl, "Colab L4 · 已关闭");
+    ok(!tl.includes(">临时 colab-l4-down<") && !tl.includes(">临时 colab-l4-rel<"), "已关闭的实例不应各占一个主机行");
+    has(tl, 'data-id="colab_lost_1"'); has(tl, 'data-id="colab_done_1"');
+    has(tl, "实例：Colab L4 离线（已关闭）"); has(tl, "实例：Colab L4 已释放（已关闭）");
+    ok(run(C, 'EPH_GRP.size') === 1 && run(C, '[...EPH_GRP.values()][0].host.members.length') === 2, "两台已关闭的 L4 归成一组");
+    // 同规格两台已关闭实例里有同名、时间重叠的任务：分道按「车道 + 任务」认，各占一道，不互相盖住
+    const dup = JSON.parse(JSON.stringify(PJEPH));
+    const rel = dup.jobs.find(j => j.id === "colab_done_1");
+    dup.jobs.push({...rel, lane: "ephemeral:colab-l4-down", status: "failed", start_ts: rel.start_ts + 600, end_ts: rel.end_ts - 600});
+    const D2 = pjCtx(dup, EVN); app(D2);
+    const dk = run(D2, '(() => { const l = [...EPH_GRP.values()][0].lane, pk = parPack(l, rowJobs(l, l.host)); return [pk.n, pk.k.get(parKey({lane: "ephemeral:colab-l4-rel", id: "colab_done_1"})), pk.k.get(parKey({lane: "ephemeral:colab-l4-down", id: "colab_done_1"}))]; })()');
+    ok(dk[0] === 2 && dk[1] !== dk[2], "同名重叠的两条应各占一道：" + JSON.stringify(dk));
+    run(D2, 'TL.cfg.set("tl", "all"); tlFollow();');
+    const ys = [...el(D2, "tlbox").innerHTML.matchAll(/<g class="jg[^"]*" data-j="colab_done_1">.*?<rect[^>]*?\by="([\d.]+)"/g)].map(m => m[1]);
+    ok(ys.length === 2 && ys[0] !== ys[1], "同名的两条应画在不同的道上：" + JSON.stringify(ys));
+    // 运行中卡：同一车道同时跑的每一条都列
+    const rc = run(C, "runningCard()"); clean(rc, "#674 runningCard");
+    for (const id of ["colab_s1", "colab_s2", "colab_s3"]) has(rc, id, "运行中卡应列出 " + id);
+    // 恶意字符串：规格、实例名都转义
+    const bad = JSON.parse(JSON.stringify(PJEPH));
+    bad.hosts.find(h => h.id === "colab-l4-rel").accel = "L4" + BAD;
+    bad.hosts.find(h => h.id === "colab-l4-down").label = "离" + BAD;
+    const B = pjCtx(bad, EVN); clean(app(B), "#674 evil project");
+    run(B, 'TL.cfg.set("tl", "all"); tlFollow();'); clean(el(B, "tlbox").innerHTML, "#674 evil timeline");
   });
 };
