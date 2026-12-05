@@ -487,7 +487,8 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
     free_g = _free_gpu_count(st) if online else 0
     ld = other_load(st, None) if online else {"running": 0, "queued": 0, "until": None}
     busy_list = (e or {}).get("busy") or []
-    vals = [b.get("h1") if b.get("h1") is not None else b.get("m10") if b.get("m10") is not None else b.get("now")
+    # 与页面 utilText 大字同口径：近 10 分钟优先，样本不够退回 1 小时、此刻（#665）
+    vals = [b.get("m10") if b.get("m10") is not None else b.get("h1") if b.get("h1") is not None else b.get("now")
             for b in busy_list if isinstance(b, dict)]
     vals = [v for v in vals if v is not None]
     util = round(sum(vals) / len(vals), 1) if vals else None

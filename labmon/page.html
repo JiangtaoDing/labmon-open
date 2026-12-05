@@ -522,19 +522,18 @@ function kpis() {
     const gpuSum = gl.length >= 4;
     const gname = g => multi ? hostShort(g.host) + ((g.host.gpus || []).length > 1 ? "·" + g.index : "") : "GPU" + g.index;
     const dot = (k, txt) => `<span class="nw"><span class="cdot" style="background:${CC[k % CC.length]}"></span> ${txt}</span>`;
-    // 利用率：近 1 小时的吃满程度（只有保活时按 0，worker 的 10 秒样本，#51），utilText 出字；曲线是各卡近 10 分钟平均
+    // 利用率：近 10 分钟的吃满程度（只有保活时按 0，worker 的 10 秒样本，#51、#665），utilText 出字；曲线同样是各卡近 10 分钟平均
     const series = gl.map((g, k) => ({name: gl.length > 1 ? gname(g) : "", color: CC[k % CC.length],
       pts: HIST(g.host.id).filter(r => r.busy && r.busy[g.index] != null).map(r => [r.t, r.busy[g.index]])}));
     const ut = g => utilText(gpuBusy(g.host, g.index), g.util), U = utilText(utilAvg(gl.map(g => gpuBusy(g.host, g.index)), gl.map(g => g.util)));
-    const gval = g => { const b = gpuBusy(g.host, g.index); return b?.h1 ?? b?.m10 ?? b?.now ?? g.util ?? null; };
     const mine = utilMine(D.gpu_mine);
     // 卡与显存是整台主机的（含同机别的项目与 labmon 之外的进程）：本项目没任务在跑时写明，免得看成自己的
     const whole = "整台主机的数字，含同机别的项目与 labmon 之外的进程；本项目在跑 " + D.jobs.filter(j => j.status === "running" && !j.hold).length + " 个任务\n";
-    // 是不是别人在用按此刻值判（只有保活时按 0）：近 1 小时平均里有本项目刚跑完的负载（#54 审查）
+    // 是不是别人在用按此刻值判（只有保活时按 0）：近 10 分钟平均里可能还有本项目刚跑完的负载（#54 审查）
     const notMine = !D.jobs.some(j => j.status === "running" && !j.hold) && (avg(gl.map(g => gpuBusy(g.host, g.index)?.now ?? g.util)) || 0) > 5;
     let sub;
     if (gpuSum) {
-      const ranked = gl.map(g => ({g, v: gval(g), t: ut(g)})).filter(x => x.v != null).sort((a, b) => b.v - a.v);
+      const ranked = gl.map(g => { const t = ut(g); return {g, v: t.v, t}; }).filter(x => x.v != null).sort((a, b) => b.v - a.v);
       const hi = ranked[0], lo = ranked[ranked.length - 1];
       const ext = hi && lo ? (hi.g === lo.g || Math.round(hi.v) === Math.round(lo.v)
         ? `全卡 ${hi.t.big}`
@@ -547,10 +546,10 @@ function kpis() {
       sub = [gl.length > 1 ? gl.map((g, k) => dot(k, `${esc(gname(g))} ${ut(g).big}`)).join(" · ") : esc(U.sub), mine ? esc(mine.sub) : "",
         notMine ? "本项目没有任务在跑：是别的项目或进程在用" : ""].filter(Boolean);
     }
-    const gTipItems = gl.map(g => ({
-      val: gval(g) ?? -1,
-      text: `${g.host.label} GPU${g.index} ${g.name}\n  利用率 ${ut(g).big}（${ut(g).span}）${ut(g).sub ? " · " + ut(g).sub : ""} · ${f1(g.temp, 0)}°C · ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W`,
-    }));
+    const gTipItems = gl.map(g => { const t = ut(g); return {
+      val: t.v ?? -1,
+      text: `${g.host.label} GPU${g.index} ${g.name}\n  利用率 ${t.big}（${t.span}）${t.sub ? " · " + t.sub : ""} · ${f1(g.temp, 0)}°C · ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W`,
+    }; });
     const gChart = gpuSum
       ? summaryChart(series, {t0: since, t1: NOW, ymax: 100, H: 22, color: "var(--accent)", fmt: v => f1(v, 0) + "%"})
       : chart({series, t0: since, t1: NOW, ymax: 100, H: 22, area: gl.length === 1, fmt: v => f1(v, 0) + "%"});

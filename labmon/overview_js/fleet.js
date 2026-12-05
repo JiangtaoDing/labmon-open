@@ -189,7 +189,7 @@ function fUtil(x) {
 const FLEET_HOW = "探针此刻的样本：5 秒内每 0.5 秒采一次取平均；只有保活时按 0 算";
 // 组内页一张卡的利用率（小方块、抽屉悬停）：自用主机取 worker 的平均值，组内服务器取探针此刻的样本（按整台的状态认只有保活）
 const fCardU = (g, st) => utilText(g.busy || (g.util == null ? null : st === "keepalive" ? {now: 0, ka: g.util, how: FLEET_HOW} : {now: g.util, how: FLEET_HOW}));
-// 每张卡一排小方块（渲染统一走 common.js 的 gpuTiles）：一块一张 GPU，填充高度是利用率（自用主机是 worker 的近 1 小时平均，组内服务器是探针此刻的样本）；只有保活时是灰的、高度是保活顶出来的
+// 每张卡一排小方块（渲染统一走 common.js 的 gpuTiles）：一块一张 GPU，填充高度是利用率（自用主机是 worker 的近 10 分钟平均，组内服务器是探针此刻的样本）；只有保活时是灰的、高度是保活顶出来的
 function fleetGpuTiles(gs, st) {
   if (!gs?.length) return "";
   return gpuTiles(gs.map((g, k) => {

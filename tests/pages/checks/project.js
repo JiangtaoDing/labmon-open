@@ -34,20 +34,26 @@ module.exports = function register(ctx) {
     const ag = h.slice(h.indexOf('<details class="agal'), h.indexOf("</details>", h.indexOf('<details class="agal')));
     ok(!ag.includes("没在挂 labmon wait"), "只给用户的不该进给会话的折叠");
   });
-  t("project", "GPU 利用率（#51/#259）：大字是近 1 小时的吃满程度（保活按 0），≥ 4 卡走多机摘要模式、≤ 3 卡逐卡显示；没有 worker 数据的卡退回探针此刻值", () => {
+  t("project", "GPU 利用率（#51/#259/#665）：大字是近 10 分钟的吃满程度（保活按 0），≥ 4 卡走多机摘要模式、≤ 3 卡逐卡显示；没有 worker 数据的卡退回探针此刻值", () => {
     const h = app(P), i0 = h.lastIndexOf('<div class="kpi"', h.indexOf("GPU 利用率 · ")), kpi = h.slice(i0, h.indexOf('<div class="kpi"', i0 + 1));
-    has(kpi, "GPU 利用率 · 4 卡 · 整机"); has(kpi, '62<small>% 近 1 小时 平均');                 // (72.3 + 4.2 + 90 + 80) / 4：srv-b 没有 busy，按探针此刻值逐卡补进平均（#54 审查）
+    has(kpi, "GPU 利用率 · 4 卡 · 整机"); has(kpi, '65<small>% 近 10 分钟 平均');               // (88.4 + 0 + 90 + 80) / 4：srv-b 没有 busy，按探针此刻值逐卡补进平均（#54 审查）
     has(kpi, 'class="ch-band"', "≥ 4 卡应画包络带");
-    has(kpi, "高 借 OWNER 90% · 低 srv-a·1 4%"); has(kpi, "本项目近 24 小时 63%");
-    const tt = tips(kpi); has(tt, "近 1 小时平均 62%"); has(tt, "其中 1 张卡没有 worker 数据"); has(tt, "只有保活（顶到 99%）"); has(tt, "保活按 0 算"); has(tt, "14.5 卡·时，平均把所用的卡用到 63%");
-    has(tt, "GPU0"); has(tt, "利用率 72%"); has(tt, "利用率 4%"); has(tt, "利用率 90%"); has(tt, "利用率 80%");
+    has(kpi, "高 借 OWNER 90% · 低 srv-a·1 0%"); has(kpi, "本项目近 24 小时 63%");
+    const tt = tips(kpi); has(tt, "近 10 分钟平均 65%"); has(tt, "其中 1 张卡没有 worker 数据"); has(tt, "只有保活（顶到 99%）"); has(tt, "保活按 0 算"); has(tt, "14.5 卡·时，平均把所用的卡用到 63%");
+    has(tt, "GPU0"); has(tt, "利用率 88%（近 10 分钟）"); has(tt, "利用率 0%（近 10 分钟）"); has(tt, "利用率 90%"); has(tt, "利用率 80%");
     // ≤ 3 卡保持逐卡展示
     const P3 = pjCtx({...PJ, hosts: PJ.hosts.filter(x => x.id !== "srv-h")}, EVN), h3 = app(P3);
     const k3 = h3.slice(h3.lastIndexOf('<div class="kpi"', h3.indexOf("GPU 利用率 · ")), h3.indexOf('<div class="kpi"', h3.lastIndexOf('<div class="kpi"', h3.indexOf("GPU 利用率 · ")) + 1));
-    has(k3, "srv-a·0 72%"); has(k3, "srv-a·1 4%"); has(k3, "借 OWNER 90%"); ok(!k3.includes('class="ch-band"'), "≤ 3 卡不画包络带");
-    has(h, '38%<span class="mut" style="font-weight:400"> 近 1 小时</span>');                    // 主机小图
-    ok(run(P, "utilText({now: 0, m10: 0, h1: 4.2, cov: 1200, ka: 99}).span") === "近 20 分钟", "worker 刚起不满 1 小时该写实际多久");
-    has(run(P, "utilText({now: 0, m10: 0, h1: 4.2, cov: 1200, ka: 99}).sub"), "只有保活（顶到 99%）");
+    has(k3, "srv-a·0 88%"); has(k3, "srv-a·1 0%"); has(k3, "借 OWNER 90%"); ok(!k3.includes('class="ch-band"'), "≤ 3 卡不画包络带");
+    has(h, '44%<span class="mut" style="font-weight:400"> 近 10 分钟</span>');                   // 主机小图
+    // 大字是近 10 分钟（#665）；近 1 小时只进悬停，不满 1 小时写实际多久；worker 不满 10 分钟时大字写实际多久、悬停不另写 1 小时
+    const u20 = run(P, "utilText({now: 0, m10: 0, h1: 4.2, cov: 1200, ka: 99})");
+    ok(u20.span === "近 10 分钟" && u20.big === "0%" && u20.tip.includes("近 20 分钟 4%"), "起满 10 分钟：大字近 10 分钟，近 1 小时按实际多久进悬停：" + JSON.stringify(u20));
+    has(u20.sub, "只有保活（顶到 99%）"); ok(!u20.sub.includes("4%"), "近 1 小时不进小字");
+    const u5 = run(P, "utilText({now: 50, m10: 40, h1: 40, cov: 300})");
+    ok(u5.span === "近 5 分钟" && u5.big === "40%" && !u5.tip.includes("近 5 分钟 40%\n近 5 分钟"), "worker 刚起不满 10 分钟该写实际多久：" + JSON.stringify(u5));
+    const uh = run(P, "utilText({now: 50, m10: null, h1: 30, cov: 3600})");
+    ok(uh.span === "近 1 小时" && uh.big === "30%", "近 10 分钟样本不够时退回近 1 小时：" + JSON.stringify(uh));
     const raw = run(P, "utilText(null, 55)"); ok(raw.span === "此刻" && raw.big === "55%" && raw.tip.includes("含保活"), "没有 worker 数据该退回探针此刻值并写明");
     // 多卡里有卡没有 worker 数据（#54 审查）：那张按探针此刻值算进平均，悬停写明，不把部分卡当整机
     const mix = run(P, "utilText(utilAvg([{now: 0, m10: 0, h1: 0, cov: 3600}, null], [0, 100]))");
@@ -55,9 +61,9 @@ module.exports = function register(ctx) {
     ok(run(P, "utilText(utilAvg([null], [40])).span") === "此刻", "全是探针值时按此刻写");
     ok(run(P, "utilText(utilAvg([{now: 30, m10: null, h1: null, cov: 20}]))").span === "此刻", "样本不够时不该冒充 10 分钟平均");
     ok(run(P, "utilText(null).big") === "—" && run(P, "utilMine(null)") === null, "没有数据该是空");
-    // 本项目刚跑完、卡此刻空着（近 1 小时平均还高）：不该说是别的项目在用（#54 审查：按此刻值判）
+    // 本项目刚跑完、卡此刻空着（近 10 分钟平均还高）：不该说是别的项目在用（#54 审查：按此刻值判）
     const Q = pjCtx({...PJ, jobs: PJ.jobs.filter(j => j.status !== "running"), hosts: PJ.hosts.map(x => ({...x, gpus: (x.gpus || []).map(g => ({...g, util: 0})),
-      busy: (x.busy || []).map(b => ({...b, now: 0, h1: 70}))}))}, EVN);
+      busy: (x.busy || []).map(b => ({...b, now: 0, m10: 70, h1: 70}))}))}, EVN);
     ok(!app(Q).includes("是别的项目或进程在用"), "历史平均高、此刻空着也说别的项目在用");
     run(Q, "D.hosts[1].gpus[0].util = 60; render()"); has(app(Q), "是别的项目或进程在用");
     // 时间线主机行的浅底、利用率小图按 history 的 busy：前一半旧行没有 busy，不画

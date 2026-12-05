@@ -86,7 +86,7 @@ module.exports = function register(ctx) {
     ok(run(O, "alertsOf(D.hosts[0]).find(a => a.msg.includes('限流')).to") === "both");
     const home = page(O, "#/");
     has(home, 'class="hc-gpu"'); has(home, 'class="bar xs"');
-    has(tips(home), "（46%）"); has(tips(home), "近 1 小时平均 72%"); has(tips(home), "近 1 小时平均 4%");     // 近 1 小时吃满程度（#51 + #404）
+    has(tips(home), "（46%）"); has(tips(home), "近 10 分钟平均 88%"); has(tips(home), "近 10 分钟平均 0%");     // 近 10 分钟吃满程度（#51 + #404 + #665）
     has(home, 'style="color:var(--bad)"'); has(home, "限流 38.5%"); has(tips(home), "超核：Alpha 实验 的 alpha_train_s1 实测 9.2 核（给 4 核）");
     ok(!/限流 —|限流 null/.test(home), "没有限流计数的主机也写了");
     const a = page(O, "#/host/srv-a"); has(a, "限流 38.5%"); has(tips(a), "超核：给 4 核，1 分钟窗口实测 9.2 核"); has(tips(a), "持续限流 25 分钟");

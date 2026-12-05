@@ -933,6 +933,13 @@ members = ["bob"]
         hv_off = next(h for h in out0["pools"][0]["hosts"] if h["id"] == "h2")
         self.assertEqual(hv_off["vram_total_mb"], 0)
         self.assertEqual(hv_off["vram_used_mb"], 0)
+        # #665：util 与页面 utilText 大字同口径，取近 10 分钟（m10），样本不够退回 1 小时、此刻
+        h_dl["busy"] = [{"i": 0, "now": 95.0, "m10": 80.0, "h1": 20.0, "cov": 3600}]
+        hv = next(h for h in P.tick([h_dl], [], self.sw, self.t, lan_ok=True, use_ssh=False)["pools"][0]["hosts"] if h["id"] == "h1")
+        self.assertEqual(hv["util"], 80.0)
+        h_dl["busy"] = [{"i": 0, "now": 95.0, "m10": None, "h1": 20.0, "cov": 3600}]
+        hv = next(h for h in P.tick([h_dl], [], self.sw, self.t, lan_ok=True, use_ssh=False)["pools"][0]["hosts"] if h["id"] == "h1")
+        self.assertEqual(hv["util"], 20.0)
 
         # ② 单健康机池原机已 nofit：退回待放以便下一轮标 nofit=True 并告警
         (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""

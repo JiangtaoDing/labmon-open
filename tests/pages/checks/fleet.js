@@ -1158,10 +1158,11 @@ module.exports = function register(ctx) {
     has(hAdmin, '<span class="pool-wb-lbl">算力</span>', "应渲染 GPU 利用率（算力）行");
     has(hAdmin, '<span class="pool-wb-lbl">显存</span>', "应渲染显存分段行");
     has(hAdmin, '<span class="pool-wb-lbl">CPU</span>', "应渲染 CPU 行");
-    // 算力行：全池平均去保活 40%，悬停含逐卡明细（#0 80% · #1 0%）与保活按 0 算说明
+    // 算力行：全池近 10 分钟平均去保活 42%（近 1 小时 40% 在悬停），悬停含逐卡明细（#0 84% · #1 0%）与保活按 0 算说明
     has(hAdmin, 'class="bar pool-bar pool-bar-util"', "算力行应复用 segBar");
-    has(hAdmin, "近 1 小时平均 <b class=\"num\">40%</b>", "全池去保活 GPU 利用率应为 40%（保活按 0 算）");
-    has(tips(hAdmin), "srv-share（同卡共享）：40%（2 卡，在跑 3 任务）— #0 80% · #1 0%", "算力行悬停应列出逐机与逐卡利用率及任务数");
+    has(hAdmin, "近 10 分钟平均 <b class=\"num\">42%</b>", "全池去保活 GPU 利用率应为近 10 分钟 42%（保活按 0 算，#665）");
+    has(tips(hAdmin), "srv-share（同卡共享）：42%（2 卡，在跑 3 任务）— #0 84% · #1 0%", "算力行悬停应列出逐机与逐卡利用率及任务数");
+    has(tips(hAdmin), "近 1 小时 40%", "近 1 小时平均进悬停（#665）");
     has(tips(hAdmin), "1 张卡只有保活", "算力行应复用 utilText 保留保活口径说明");
     // 显存行：proj-a 16.0 GiB、proj-b 24.0 GiB、他人占用 20.0 GiB、外部/占位 5.0 GiB（GPU0 外部 4G + GPU1 保活 1G）、空闲 95.0 / 160.0 GiB
     has(hAdmin, "Alice · ", "带 proj_meta 时应展示项目归属人 Alice");

@@ -205,7 +205,7 @@ function home() {
     s += `<div class="alerts">${head}${extra}</div>`;
   }
   const addExtBtn = LIVE && ME && (ME.admin ? canOps() : ME.write) ? `<span class="sp"></span><button class="btn mini-btn" data-drw="#/ext/new">+ 添加外部主机</button>` : "";
-  // 总览主机卡片的紧凑 GPU 核心行（#415）：卡数 + 显存已用/总量 + 利用率 + 4px 极细水平显存微条（悬停保留每卡明细与近 1 小时利用率）
+  // 总览主机卡片的紧凑 GPU 核心行（#415）：卡数 + 显存已用/总量 + 利用率 + 4px 极细水平显存微条（悬停保留每卡明细与近 10 分钟利用率）
   const hostGpuBlock = (h, gs) => {
     if (!gs.length) return `<div class="hc-nogpu sm mut">无 GPU（仅 CPU）</div>`;
     const allMps = gs.every(g => g.backend === "mps");
@@ -319,7 +319,7 @@ function home() {
     }
     s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
   }
-  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 1 小时利用率；点击卡片看详情")}>点卡片看详情</span>${addExtBtn}</div>` +
+  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 10 分钟利用率；点击卡片看详情")}>点卡片看详情</span>${addExtBtn}</div>` +
     (hostWallHtml || `<div class="empty">${releasedEphs.length
       ? "当前没有在线主机（下方有已释放的临时主机记录）。"
       : selfView
@@ -965,7 +965,7 @@ function resCard(h) {
     const gsBar = gpuSegs(h, g);
     s += row(nm + (isMps ? "显存（MPS）" : "显存"), big(gsBar.segs, gsBar.mark), `${mb2g(g.used)} / ${mb2g(g.total)} GiB${uNote}`,
       sp(r => r.gpu?.[k] ? 100 * r.gpu[k][0] / r.gpu[k][1] : null), `GPU ${g.i}：${g.name || ""}${isMps ? "\nApple Silicon 统一内存保守估算，默认单卡互斥" : ""}`);
-    const U = utilText(gpuBusy(h, g.i), g.util);      // 吃满程度（只有保活时按 0，#51）：条与数是近 1 小时平均，小曲线是近 10 分钟平均（series 卡的第 4 项）
+    const U = utilText(gpuBusy(h, g.i), g.util);      // 吃满程度（只有保活时按 0，#51）：条、数与小曲线都是近 10 分钟平均（小曲线是 series 卡的第 4 项，#665）
     if (isMps) {
       s += row(nm + "利用率", big([]), `—<span class="mut">MPS 不采集实时利用率</span>`, `<span class="sm mut">—</span>`,
         `${g.name || "Apple Silicon (MPS)"}\n不依赖 Metal 实时利用率采集，不误报 GPU 空转`);

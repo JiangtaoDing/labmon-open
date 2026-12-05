@@ -38,14 +38,15 @@ module.exports = function register(ctx) {
   });
   t("overview", "GPU 利用率（#51）：首页、主机表、资源卡、组内卡片都由 utilText 出字，保活按 0、带此刻值与 24 小时平均", () => {
     const home = page(O, "#/");
-    has(home, "近 20 分钟利用率 54%");                                                         // 三张卡 h1 平均；srv-b 的 worker 才起 20 分钟，按覆盖最短的写
+    has(home, "近 10 分钟利用率 58%");                                                         // 三张卡 m10 平均（#665：大字是近 10 分钟）；srv-b 的 worker 起了 20 分钟，已满 10 分钟
+    has(tips(home), "近 20 分钟 54%");                                                          // 近 1 小时进悬停：srv-b 不满 1 小时，按覆盖最短的写实际多久
     const a = page(O, "#/host/srv-a");
-    has(a, '72%<span class="mut">此刻 95% · 4.8 小时 74%</span>'); has(a, "只有保活（顶到 99%）");
+    has(a, '88%<span class="mut">此刻 95% · 4.8 小时 74%</span>'); has(a, "只有保活（顶到 99%）"); has(tips(a), "近 10 分钟平均 88%"); has(tips(a), "近 1 小时 72%");
     has(run(O, `SPKG["h:srv-a"].at(${NOW})`), "近 10 分钟利用率 0%");                                // 曲线悬停按 series 卡的第 4 项
-    const m = run(O, "fUtil(D.fleet.mine[0])"); ok(m.span === "近 1 小时" && m.big === "38%", "自用主机该取 worker 的平均值：" + JSON.stringify(m));
+    const m = run(O, "fUtil(D.fleet.mine[0])"); ok(m.span === "近 10 分钟" && m.big === "44%", "自用主机该取 worker 的近 10 分钟平均：" + JSON.stringify(m));
     const ka = run(O, "fUtil(D.fleet.servers.find(x => x.id === 'srv-d'))");
     ok(ka.big === "0%" && ka.span === "此刻" && ka.sub.includes("只有保活（顶到 82%）") && ka.tip.includes("探针此刻的样本"), "组内服务器只有保活：" + JSON.stringify(ka));
-    has(run(O, "fleetGpuTiles(D.fleet.mine[0].sample.gpus, 'job')"), "利用率 4%（近 1 小时）· 显存");
+    has(run(O, "fleetGpuTiles(D.fleet.mine[0].sample.gpus, 'job')"), "利用率 0%（近 10 分钟）· 显存");
   });
   t("overview", "总览：告警链到项目页 #/p/<id>，没有 /p/ 的绝对链接", () => {
     const h = page(O, "#/"); has(h, 'href="#/p/proj-a"', "总览"); ok(!/href="\/p\//.test(h), "有 href=\"/p/…\"");
