@@ -684,10 +684,9 @@ function clientSec(M) {
 const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at));
 function colabSummaryParts(M) {
   const C = M?.colab || {};
-  const now = D.generated || Date.now() / 1000;
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
   const active = colabHasData(C) || liveColabs.length > 0;
-  const stale = colabSyncStale(C, D.hosts, now);
+  const stale = colabSyncStale(C);
   const parts = [
     C.balance != null ? `剩 ${C.balance} CU` : "",
     !stale && C.rate != null ? `${C.rate} CU/hr` : "",
@@ -835,7 +834,7 @@ function myColabBody(M, where = "me", opts = {}) {
   const isPage = !!opts.page;
   const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
   const endedEphs = (D.hosts || []).filter(h => h.ephemeral && !h.worker_up);
-  const statParts = colabStatItems(C, now, {hosts: D.hosts});
+  const statParts = colabStatItems(C, now);
   const statHtml = statParts.length
     ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("")
     : '<span class="mut">尚未上报个人 CU 摘要（在终端运行 <code>labmon colab sync</code> 即可同步）。</span>';

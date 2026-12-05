@@ -2664,10 +2664,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.board.overview.wake.set()
                 return self._json(200, res)
             if act == "ephemeral/colab":
-                backfilled: list[str] = []
-                colab = EP.save_colab(who.name, body, backfilled=backfilled)
-                if backfilled:
-                    for pid in backfilled:
+                wake: list[str] = []
+                colab = EP.save_colab(who.name, body, wake=wake)
+                if wake:
+                    for pid in dict.fromkeys(wake):
                         if p := self.board.projects.get(pid):
                             p.wake.set()
                     self.board.overview.wake.set()

@@ -1773,7 +1773,8 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
     """推模式临时主机专属告警（#213、#561）：
     - ephemeral_down（to=both）：运行中失联/被回收；
     - ephemeral_ttl_warn（to=both）：在线且连续运行满 22h（距 24h 上限 ≤ 2h），或在跑任务预计结束明显越过 24h 释放线；
-    - ephemeral_dup（to=agent）：同项目多实例重复 job_id。"""
+    - ephemeral_dup（to=agent）：同项目多实例重复 job_id；
+    - ephemeral_unmonitored（to=both）：项目主人的 Colab 活跃数连续两次同步都多于看板在线临时主机数（EP.unmonitored_colab，#676）。"""
     alerts = snap["alerts"]
     lane_host = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     for hd in snap["hosts"]:
@@ -1837,6 +1838,16 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             f"ephemeral_dup:{cfg['id']}:{jid}", "agent",
             f"同项目多个临时实例同时在跑任务 {jid}（{hosts_s}）{art_s}：存在云盘并发写入冲突风险，请核对并停止重复实例",
         ))
+    for um in EP.unmonitored_colab(cfg["id"], t):
+        extra = um["active"] - um["online"]
+        head = (f"Colab 上有 {um['active']} 台实例在计费，看板只在线 {um['online']} 台：{extra} 台没接上看板"
+                f"（{fmt_time(um['since'])} 起连续同步都多，最近一次 {fmt_time(um['updated'])}），可能卡在接入监控之前空烧额度")
+        page_msg = f"{head}。请让实验会话补挂监控，或用 labmon colab stop 停掉多出的实例止损"
+        agent_msg = (f"{head}。在本机按各会话（-s）核对是哪台没上报：本会话开的、训练还在跑就用 "
+                     f"labmon colab launch -s <会话> attach --pid <PID> [--log <PATH>] 补挂（见 colab.md 步骤 5）；"
+                     f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
+                     f"处理完 labmon colab sync 一次，活跃数不再多于在线数告警即消失")
+        alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, page_msg))
 
 
 def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float) -> None:

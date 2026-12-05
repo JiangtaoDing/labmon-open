@@ -470,7 +470,7 @@ module.exports = function register(ctx) {
     const snapEnded = {...JSON.parse(JSON.stringify(base)), hosts: endedHosts};
     const tSync = now - 300;
     const tEnd = now - 60;
-    snapEnded.my_colab = {balance: 85.5, rate: 1.96, active: 1, updated: tSync, expire_at: "2026-12-15", last_ended_at: tEnd};
+    snapEnded.my_colab = {balance: 85.5, rate: 1.96, active: 1, updated: tSync, expire_at: "2026-12-15", last_ended_at: tEnd, sync_stale: {reason: "ended", age_s: 300}};
     const meStale = {
       name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "lan", entry_name: "内网",
       own: ["proj-a"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"],
@@ -478,15 +478,13 @@ module.exports = function register(ctx) {
     };
     const C = mkCtx(ovSrc, snapEnded, {hash: "#/", filename: "overview.js", me: meStale});
     C.RR = RR;
-    // 1) 纯函数 colabSyncStale 边界：条件 A、有在线不触发条件 A、条件 B（>=1800s）、已归零不标过时
-    const rA = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${tSync}, last_ended_at: ${tEnd}}, [], ${now})`);
-    ok(rA && rA.stale && rA.reason === "ended" && rA.tip.includes("1.96 CU/hr") && rA.tip.includes("活跃 1 台"), "仅靠 last_ended_at（实例隐去/清理后）也应命中条件 A");
-    const rLive = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${tSync}, last_ended_at: ${tEnd}}, [{id: "colab-t4-01", ephemeral: true, worker_up: true, accel: "T4"}], ${now})`);
-    ok(rLive === null, "仍有在线 Colab 实例且未满 30 分钟时不命中过时");
-    const rB = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${now - 1800}, last_ended_at: null}, [{id: "colab-t4-01", ephemeral: true, worker_up: true, accel: "T4"}], ${now})`);
-    ok(rB && rB.stale && rB.reason === "age", "同步满 30 分钟应命中条件 B 兜底");
-    const rZero = run(C, `colabSyncStale({balance: 85.5, rate: 0, active: 0, updated: ${now - 7200}, last_ended_at: ${tEnd}}, [], ${now})`);
-    ok(rZero === null, "已归零的静止快照（rate=0, active=0）绝不标过时");
+    // 1) colabSyncStale 只读服务端 sync_stale（判定在 ephemeral.colab_sync_stale，#676），这里只核文案与无字段时不标
+    const rA = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${tSync}, last_ended_at: ${tEnd}, sync_stale: {reason: "ended", age_s: 300}})`);
+    ok(rA && rA.stale && rA.reason === "ended" && rA.tip.includes("1.96 CU/hr") && rA.tip.includes("活跃 1 台") && rA.tip.includes("已结束"), "sync_stale.reason=ended 应给释机后未同步的提示");
+    const rNo = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${tSync}, last_ended_at: ${tEnd}, sync_stale: null})`);
+    ok(rNo === null, "服务端没标过时（sync_stale 为空）页面不自行判过时");
+    const rB = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${now - 1800}, sync_stale: {reason: "age", age_s: 1800}})`);
+    ok(rB && rB.stale && rB.reason === "age" && rB.tip.includes("已过 30 分钟"), "sync_stale.reason=age 应写距上次同步多久");
 
     // 2) 总览 .colab-bar：保留余额（hover 注明时间），弱化隐藏过期速率与活跃数
     const homeHtml = page(C, "#/");

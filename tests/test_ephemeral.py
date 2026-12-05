@@ -1332,6 +1332,7 @@ class EphemeralColabV2Test(unittest.TestCase):
         # 从未用过 Colab：返回空字段且 colab_view 为 None（总览自动隐藏）
         self.assertEqual(EP.get_colab("alice"), {
             "balance": None, "rate": None, "active": None, "updated": None, "expire_at": None, "last_ended_at": None,
+            "active_at": None, "over_since": None, "over_project": None, "sync_stale": None,
         })
         self.assertIsNone(EP.colab_view("alice"))
 
@@ -1531,7 +1532,7 @@ class EphemeralColabV2Test(unittest.TestCase):
         EP.push(_sample_payload(host_id="colab-old", instance_id="inst-old", project="proj-alice", ttl_s=180, client_t=t0), who="alice", t=t0)
         EP.push(_sample_payload(host_id="colab-new", instance_id="inst-new", project="proj-alice", ttl_s=180, client_t=t0 + 250.0), who="alice", t=t0 + 250.0)
         bf: list[str] = []
-        EP.save_colab("alice", {"balance": 50.0, "rate": 2.34, "active": 1}, t=t0 + 260.0, backfilled=bf)
+        EP.save_colab("alice", {"balance": 50.0, "rate": 2.34, "active": 1}, t=t0 + 260.0, wake=bf)
         self.assertEqual(bf, ["proj-alice"])
         self.assertIsNone(ST.load_json(EP._file("colab-old"), {}).get("cu_rate"))
         self.assertEqual(ST.load_json(EP._file("colab-old"), {}).get("state"), "down")
@@ -3806,6 +3807,171 @@ class TestEphemeralFailGrace(unittest.TestCase):
         self.assertEqual(gp["jobs"][0]["util_mean"], 95.0)
         self.assertEqual(gp["jobs"][0]["vram_peak"], 12000.0)
         self.assertEqual(gp["jobs"][0]["ram_peak"], 10.0)
+
+
+class TestEphemeralUnmonitored676(unittest.TestCase):
+    """#676：Colab 活跃数连续两次同步都多于看板在线临时主机数时报 ephemeral_unmonitored；过时判定 colab_sync_stale 唯一在服务端。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        (self.root / "hosts.toml").write_text("", encoding="utf-8")
+        self._env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.root / "state"),
+            "LABMON_HOSTS": str(self.root / "hosts.toml"),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        self._env.start()
+        LS.set_marker(True, "test")
+        FX.make_token("alice", role="user", scopes=("read", "project"))
+        for pid in ("proj-a", "proj-b"):
+            PJ.put_config(pid, f'id = "{pid}"\ntitle = "{pid}"\ninterval = 60\nrefresh = 60\n', {}, None, owner="alice")
+            (self.root / pid).mkdir()
+
+    def tearDown(self):
+        self._env.stop()
+        self._tmp.cleanup()
+
+    def _alerts(self, pid: str, now: float) -> dict:
+        """真实上游：project_hosts / as_probe → collect.build（与 TestEphemeralTtl561._collect_snap 同一接法）。"""
+        cfg = PJ.load_cfg(pid)
+        for rec in EP.project_hosts(pid, now):
+            hid = rec["host_id"]
+            cfg["hosts"].append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None})
+            cfg["queues"].append({
+                "id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}",
+                "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
+                "name": f"临时 · {hid}", "state_dir": None, "logs_dir": None, "hide_done_hours": 24,
+            })
+        probes = {h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if h.get("ephemeral")}
+        with mock.patch("labmon.collect.time.time", return_value=now):
+            snap = C.build(cfg, probes, self.root / pid / "out", glob_snap={"hosts": [], "projects": []})
+        return {a["key"]: a for a in snap["alerts"] if a["key"].startswith("ephemeral_unmonitored:")}
+
+    def _beat(self, hid: str, now: float, project: str = "proj-a") -> None:
+        p = _sample_payload(host_id=hid, instance_id=f"i-{hid}", project=project, client_t=now, ttl_s=600)
+        EP.push(p, who="alice", t=now)
+
+    def test_colab_sync_stale_boundaries(self):
+        t = 1_793_900_000.0
+        base = {"balance": 85.5, "rate": 1.96, "active": 1, "updated": t - 300, "last_ended_at": t - 60}
+        self.assertEqual(EP.colab_sync_stale(base, 0, t), {"reason": "ended", "age_s": 300})
+        self.assertIsNone(EP.colab_sync_stale(base, 1, t), "仍有在线 Colab 实例且未满 30 分钟时不算过时")
+        aged = dict(base, updated=t - EP.COLAB_SYNC_STALE_S, last_ended_at=None)
+        self.assertEqual(EP.colab_sync_stale(aged, 1, t)["reason"], "age")
+        zero = dict(base, rate=0.0, active=0, updated=t - 7200)
+        self.assertIsNone(EP.colab_sync_stale(zero, 0, t), "已归零的静止快照不标过时")
+        self.assertIsNone(EP.colab_sync_stale(dict(base, updated=None), 0, t))
+
+    def test_unmonitored_alert_integration(self):
+        t0 = 1_793_900_000.0
+        key = f"ephemeral_unmonitored:alice:{round(t0)}"
+        self._beat("colab-a1", t0)
+        # 首次偏高：只记 over_since，不报
+        res = EP.save_colab("alice", {"balance": 80.0, "rate": 3.9, "active": 2}, t=t0)
+        self.assertEqual(res["online_count"], 1)
+        self.assertEqual(res["over_since"], t0)
+        self.assertEqual(self._alerts("proj-a", t0 + 10), {})
+        # 隔不满 10 分钟的第二次同步不算
+        self._beat("colab-a1", t0 + 300)
+        EP.save_colab("alice", {"active": 2}, t=t0 + 300)
+        self.assertEqual(self._alerts("proj-a", t0 + 310), {})
+        # 隔满 10 分钟仍偏高：报在最近用 Colab 的 proj-a，两边都给；proj-b 不重复报
+        self._beat("colab-a1", t0 + 700)
+        EP.save_colab("alice", {"active": 2}, t=t0 + 700)
+        # 网页只改到期日（不带 active）不动 over_since
+        EP.save_colab("alice", {"expire_at": "2026-12-31"}, t=t0 + 710)
+        self.assertEqual(EP.get_colab("alice")["over_since"], t0)
+        al = self._alerts("proj-a", t0 + 720)
+        self.assertEqual(list(al), [key])
+        self.assertEqual(al[key]["to"], "both")
+        self.assertIn("2 台实例在计费", al[key]["page"])
+        self.assertIn("看板只在线 1 台", al[key]["page"])
+        self.assertIn("labmon colab launch -s <会话> attach", al[key]["msg"])
+        self.assertIn("labmon colab stop -s <会话>", al[key]["msg"])
+        self.assertEqual(self._alerts("proj-b", t0 + 720), {})
+        # 快照过时（满 30 分钟没再同步）不报
+        t_old = t0 + 700 + EP.COLAB_SYNC_STALE_S
+        self._beat("colab-a1", t_old)
+        self.assertEqual(self._alerts("proj-a", t_old + 1), {})
+        # 再同步仍偏高：同一段偏高 key 不变
+        t1 = t_old + 60
+        self._beat("colab-a1", t1)
+        EP.save_colab("alice", {"active": 2}, t=t1)
+        self.assertEqual(list(self._alerts("proj-a", t1 + 5)), [key])
+        # 补挂上第二台：此刻在线数追上，立刻不报；下一次同步不再偏高就清掉 over_since
+        self._beat("colab-a2", t1 + 10)
+        self.assertEqual(self._alerts("proj-a", t1 + 20), {})
+        EP.save_colab("alice", {"active": 2}, t=t1 + 30)
+        self.assertIsNone(EP.get_colab("alice")["over_since"])
+
+    def test_unmonitored_without_colab_records_goes_to_first_project(self):
+        """从没有实例接上过看板（卡在接入前）时，挂在名下项目 id 最小的那个。"""
+        t0 = 1_793_900_000.0
+        key = f"ephemeral_unmonitored:alice:{round(t0)}"
+        EP.save_colab("alice", {"balance": 80.0, "rate": 1.96, "active": 1}, t=t0)
+        EP.save_colab("alice", {"active": 1}, t=t0 + 900)
+        al = self._alerts("proj-a", t0 + 905)
+        self.assertEqual(list(al), [key])
+        self.assertIn("看板只在线 0 台", al[key]["page"])
+        self.assertEqual(self._alerts("proj-b", t0 + 905), {})
+
+    def test_partial_sync_is_not_a_second_observation(self):
+        """审查意见：之后只同步余额、速率（不带 active）不算第二次偏高，也不让旧活跃数一直不过时。"""
+        t0 = 1_793_900_000.0
+        EP.save_colab("alice", {"balance": 80.0, "rate": 1.96, "active": 1}, t=t0)
+        EP.save_colab("alice", {"balance": 79.0, "rate": 1.96}, t=t0 + 900)
+        self.assertEqual(self._alerts("proj-a", t0 + 905), {})
+        # 带 active 的第二次观测才算；只同步余额续不了活跃数的“新鲜”
+        EP.save_colab("alice", {"active": 1}, t=t0 + 1000)
+        self.assertEqual(len(self._alerts("proj-a", t0 + 1005)), 1)
+        EP.save_colab("alice", {"balance": 78.0, "rate": 1.96}, t=t0 + 1000 + EP.COLAB_SYNC_STALE_S)
+        self.assertEqual(self._alerts("proj-a", t0 + 1001 + EP.COLAB_SYNC_STALE_S), {})
+
+    def test_home_project_given_away_is_rechosen(self):
+        """审查意见：挂靠项目转给别人后，告警改挂原用户自己的另一个项目，不会两头都不报。"""
+        FX.make_token("bob", role="user", scopes=("read", "project"))
+        t0 = 1_793_900_000.0
+        EP.save_colab("alice", {"active": 1}, t=t0)
+        self.assertEqual(EP.get_colab("alice")["over_project"], "proj-a")
+        PJ.set_owner("proj-a", "bob", "boss")
+        self.assertEqual(self._alerts("proj-a", t0 + 5), {})
+        EP.save_colab("alice", {"active": 1}, t=t0 + 900)
+        self.assertEqual(EP.get_colab("alice")["over_project"], "proj-b")
+        self.assertEqual(list(self._alerts("proj-b", t0 + 905)), [f"ephemeral_unmonitored:alice:{round(t0)}"])
+        self.assertEqual(self._alerts("proj-a", t0 + 905), {})
+
+    def test_two_admins_on_same_unowned_project_both_reported(self):
+        """审查意见：两个管理员都挂到同一无主项目时各报一条，不互相遮蔽。"""
+        FX.make_token("boss2", role="admin", scopes=("admin",))
+        PJ.put_config("proj-0", 'id = "proj-0"\ntitle = "无主"\n', {}, None, owner=None)
+        (self.root / "proj-0").mkdir()
+        t0 = 1_793_900_000.0
+        for name in ("boss", "boss2"):
+            EP.save_colab(name, {"active": 1}, t=t0)
+            EP.save_colab(name, {"active": 1}, t=t0 + 900)
+        self.assertEqual(sorted(self._alerts("proj-0", t0 + 905)),
+                         [f"ephemeral_unmonitored:boss2:{round(t0)}", f"ephemeral_unmonitored:boss:{round(t0)}"])
+
+    def test_home_project_stays_put_and_sync_wakes_it(self):
+        """审查意见：同一段偏高挂靠项目不随两个项目交替心跳来回换；带 active 的同步唤醒挂靠项目重采。"""
+        t0 = 1_793_900_000.0
+        self._beat("colab-a1", t0)
+        self._beat("colab-b1", t0 + 5, project="proj-b")
+        wake: list[str] = []
+        EP.save_colab("alice", {"active": 3}, t=t0 + 10, wake=wake)
+        self.assertEqual(wake, ["proj-b"])
+        self._beat("colab-a1", t0 + 600)
+        wake.clear()
+        EP.save_colab("alice", {"active": 3}, t=t0 + 700, wake=wake)
+        self.assertEqual(wake, ["proj-b"])
+        for k in range(3):
+            t = t0 + 720 + 20 * k
+            self._beat("colab-a1" if k % 2 == 0 else "colab-b1", t, project="proj-a" if k % 2 == 0 else "proj-b")
+            self.assertEqual(self._alerts("proj-a", t + 1), {})
+            self.assertEqual(len(self._alerts("proj-b", t + 1)), 1)
 
 
 class EphemeralPhaseTest(unittest.TestCase):

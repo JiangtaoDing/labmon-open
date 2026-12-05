@@ -62,6 +62,7 @@
 
 - `ephemeral_down:<主机>:<实例>`：推模式临时主机超过 TTL 无心跳离线，看板已将残留 `running` 任务结转为 `failed`。按告警中给出的 `artifact_dir` 检查云盘 checkpoint 完整性，在新实例挂载 Google Drive 后以 `--resume` 续跑（细则见 [colab.md](colab.md)）。
 - `ephemeral_ttl_warn:<主机>:<实例>`：在线临时主机连续运行满 22h（距 24h 参考上限 ≤ 2h），或当前在跑任务按估算剩余时间明显将越过 24h 参考释放线。立即确认 checkpoint 已原子同步到 Google Drive、勿在该实例再开新任务并准备新开实例续跑（细则见 [colab.md](colab.md)）。
+- `ephemeral_unmonitored:<账号>:<时刻>`：本人 Colab 活跃实例连续两次同步都多于看板在线临时主机，多出的在计费却没接上看板（常见是卡在进入 `labmon_ephemeral.py` 之前）。按各会话（`-s`）核对是哪台：本会话开的、训练还在跑就用 `labmon colab launch -s <会话> attach` 补挂（[colab.md](colab.md) 步骤 5）；卡住或不再需要的 `labmon colab stop -s <会话>` 止损；不是本会话开的先问用户。处理完 `labmon colab sync` 一次，告警即消失。
 - `ephemeral_dup:<项目>:<任务>`：同一项目有两台以上在线临时实例同时上报相同 `job_id` 为 `running`，存在互写覆盖云盘产物风险。立即核对各实例分工并停掉多余的重复实例。
 - `ephemeral_disk_low:<主机>:<路径>`：临时主机上报的云盘剩余空间低于 1 GiB。用 `labmon disk` 查看临时主机存储区，及时清理旧 checkpoint 或中间产物，避免写盘失败。
 

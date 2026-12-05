@@ -71,6 +71,8 @@ TTL_OVERRUN_MARGIN_S = 15 * 60
 OVERVIEW_HIDE_S = 3600
 OVERVIEW_LOST_HIDE_S = 24 * 3600
 PURGE_S = 7 * 86400
+COLAB_SYNC_STALE_S = 1800        # 个人 Colab 同步快照满 30 分钟算过时（colab_sync_stale，#520）
+UNMONITORED_GAP_S = 600          # ephemeral_unmonitored：首次偏高后要再隔满 10 分钟的一次同步仍偏高才报（避开开卡空档与 --unassign-delay 300 宽限，#676）
 
 JOB_STATUSES = frozenset({"running", "done", "failed", "queued"})
 STORAGE_KINDS = frozenset({"cloud", "local"})
@@ -1359,6 +1361,9 @@ def _blank_colab() -> dict:
         "updated": None,
         "expire_at": None,
         "last_ended_at": None,
+        "active_at": None,
+        "over_since": None,
+        "over_project": None,
     }
 
 
@@ -1425,7 +1430,7 @@ def _read_colab_file(user: str) -> dict:
     if not isinstance(raw, dict):
         return _blank_colab()
     base = _blank_colab()
-    for k in ("balance", "rate", "updated", "last_ended_at"):
+    for k in ("balance", "rate", "updated", "last_ended_at", "active_at", "over_since"):
         v = raw.get(k)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
             base[k] = float(v)
@@ -1435,6 +1440,9 @@ def _read_colab_file(user: str) -> dict:
     exp = raw.get("expire_at")
     if isinstance(exp, str) and DATE_RE.fullmatch(exp):
         base["expire_at"] = exp
+    op = raw.get("over_project")
+    if isinstance(op, str) and PJ.ID_RE.fullmatch(op):
+        base["over_project"] = op
     if file_sig(p) == sig:
         with _READ_CACHE_LOCK:
             _COLAB_FILE_CACHE[key] = (sig, base)
@@ -1488,25 +1496,28 @@ def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
         save_json(p, cur)
 
 
-def _user_colab_hosts_info(user: str) -> tuple[bool, float | None]:
-    """无锁扫描缓存中的临时主机记录，返回 (是否存在归属该用户的 Colab 实例, 已结束 Colab 实例的最大结束时间戳)。"""
+def _user_colab_hosts_info(user: str) -> tuple[bool, float | None, int]:
+    """无锁扫描缓存中的临时主机记录，返回 (是否存在归属该用户的 Colab 实例, 已结束 Colab 实例的最大结束时间戳, 在线 Colab 实例数)。"""
     from . import users as U
 
     acc = U.account(user)
     if acc is None:
-        return False, None
+        return False, None, 0
     has_host = False
     max_ended: float | None = None
+    live_n = 0
     for rec in _load_all_cached():
         if _is_colab_rec(rec) and _belongs_to_user(rec, acc):
             has_host = True
-            if rec.get("state") != "online":
+            if rec.get("state") == "online":
+                live_n += 1
+            else:
                 end_t = rec.get("down_at") or rec.get("last_seen")
                 if isinstance(end_t, (int, float)) and not isinstance(end_t, bool) and math.isfinite(float(end_t)) and float(end_t) > 0:
                     val = float(end_t)
                     if max_ended is None or val > max_ended:
                         max_ended = val
-    return has_host, max_ended
+    return has_host, max_ended, live_n
 
 
 def _user_used_colab_usage(user: str) -> bool:
@@ -1525,16 +1536,39 @@ def _user_used_colab_usage(user: str) -> bool:
     return False
 
 
-def _colab_with_context(user: str) -> tuple[dict, bool]:
+def colab_sync_stale(d: dict, live_n: int, t: float) -> dict | None:
+    """个人 Colab 同步快照过时判定（唯一实现，#520、#676；页面 common.js colabSyncStale 只读这里算出的 sync_stale 拼文案）：
+    只在快照记着非零速率或活跃数时判（已归零的静止快照不标过时）：
+    - 条件 A（释机后未同步，reason="ended"）：本人在线 Colab 实例数为 0，且本人 Colab 实例最大结束时刻晚于上次同步；
+    - 条件 B（时间兜底，reason="age"）：距上次同步已满 COLAB_SYNC_STALE_S。
+    返回 {reason, age_s} 或 None。"""
+    upd = d.get("updated")
+    if upd is None or upd <= 0:
+        return None
+    if not ((d.get("rate") or 0) > 0 or (d.get("active") or 0) > 0):
+        return None
+    age = max(0.0, t - upd)
+    if live_n == 0 and (d.get("last_ended_at") or 0) > upd:
+        reason = "ended"
+    elif age >= COLAB_SYNC_STALE_S:
+        reason = "age"
+    else:
+        return None
+    return {"reason": reason, "age_s": round(age)}
+
+
+def _colab_with_context(user: str, t: float | None = None) -> tuple[dict, bool]:
     """get_colab() 与 colab_view() 共用的无锁只读内部实现（#520）：
-    合并落盘与现存已结束 Colab 实例的最大结束时间戳，派生只读 last_ended_at（绝不覆写 rate/active）。"""
+    合并落盘与现存已结束 Colab 实例的最大结束时间戳，派生只读 last_ended_at（绝不覆写 rate/active），
+    并按此刻派生只读 sync_stale（colab_sync_stale，#676）。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
-        return _blank_colab(), False
+        return dict(_blank_colab(), sync_stale=None), False
     d = _read_colab_file(user)
-    has_host, rec_ended = _user_colab_hosts_info(user)
+    has_host, rec_ended, live_n = _user_colab_hosts_info(user)
     stored_end = d.get("last_ended_at")
     if rec_ended is not None:
         d["last_ended_at"] = round(max(stored_end, rec_ended), 3) if stored_end is not None else round(rec_ended, 3)
+    d["sync_stale"] = colab_sync_stale(d, live_n, time.time() if t is None else t)
     return d, has_host
 
 
@@ -1564,6 +1598,69 @@ def colab_view(user: str) -> dict | None:
     return None
 
 
+def _user_online(acc: dict, recs) -> list[dict]:
+    """当前账号在线的临时主机记录（唯一实现：save_colab 回的 online_count 与 ephemeral_unmonitored 告警共用，#676）。"""
+    return [r for r in recs if r.get("state") == "online" and _belongs_to_user(r, acc)]
+
+
+def _rec_active_t(rec: dict) -> float:
+    """临时主机记录最近一次活动的时刻（最后心跳、离线、开机里取最晚的），挑 ephemeral_unmonitored 挂哪个项目用。"""
+    ts = [rec.get(k) for k in ("last_seen", "down_at", "started_at")]
+    return max([float(x) for x in ts if isinstance(x, (int, float)) and not isinstance(x, bool)] + [0.0])
+
+
+def _own_projects(acc: dict) -> list[str]:
+    """这人能挂 ephemeral_unmonitored 的项目：名下的、没归档的（管理员含无主项目，与 _belongs_to_user 同口径），按 id 排。"""
+    from . import users as U
+
+    return sorted(p for p in PJ.project_ids() if U.owner_of(p) == acc["name"] or (U.owner_of(p) is None and acc.get("role") == "admin"))
+
+
+def _home_project(acc: dict, recs) -> str | None:
+    """ephemeral_unmonitored 挂在这人的哪个项目（#676）：Colab 实例记录里最近活动的那个；没有记录时取名下项目 id 最小的（管理员含无主项目）。
+    save_colab 在一段偏高开始时算一次存进 over_project，这段期间不随心跳换项目。"""
+    own = _own_projects(acc)
+    mine = [r for r in recs if r.get("project") in own and _belongs_to_user(r, acc)]
+    if mine:
+        return max(mine, key=_rec_active_t)["project"]
+    return own[0] if own else None
+
+
+def unmonitored_colab(pid: str, t: float) -> list[dict]:
+    """ephemeral_unmonitored 告警的判定（唯一实现，#676）：项目 pid 的主人（无主项目按各管理员）有没有 Colab 实例在计费却没接上看板。
+    对每个账号要同时满足：
+    - 至少两次带活跃数的 labmon colab sync 都是活跃数多于在线数：save_colab 记下首次偏高的 over_since 与最近一次带活跃数的 active_at，相隔满 UNMONITORED_GAP_S；
+    - 此刻活跃数仍多于看板在线临时主机数（_user_online，补挂上了立刻不报）；
+    - 活跃数那次观测没过时（colab_sync_stale 按 active_at 判，只同步了余额、速率不算新观测）；
+    - pid 是这段偏高挂靠的项目（over_project；项目归档或换了主人、不再是这人的，按 _home_project 重挑），一人只挂一个项目。
+    返回每个成立账号的 {user, active, online, since, updated}，没有就是空表。"""
+    from . import users as U
+
+    owner = U.owner_of(pid)
+    names = [owner] if owner else U.admins()
+    recs = _load_all_cached()
+    out: list[dict] = []
+    for name in names:
+        acc = U.account(name)
+        if acc is None:
+            continue
+        d, _ = _colab_with_context(acc["name"], t)
+        since, seen, active = d.get("over_since"), d.get("active_at"), d.get("active")
+        if since is None or seen is None or active is None or seen - since < UNMONITORED_GAP_S:
+            continue
+        if colab_sync_stale(dict(d, updated=seen), _user_colab_hosts_info(acc["name"])[2], t):
+            continue
+        online = len(_user_online(acc, recs))
+        if active <= online:
+            continue
+        home = d.get("over_project")
+        if home not in _own_projects(acc):
+            home = _home_project(acc, recs)
+        if home == pid:
+            out.append({"user": acc["name"], "active": active, "online": online, "since": since, "updated": seen})
+    return out
+
+
 def _belongs_to_user(rec: dict, acc: dict) -> bool:
     """判断临时主机记录是否归属当前账号（按 users.owner_of 判定，绝不跨用户匹配他人项目）。"""
     pid = rec.get("project")
@@ -1581,11 +1678,13 @@ def _belongs_to_user(rec: dict, acc: dict) -> bool:
     return pushed_by is None or pushed_by.lower() == me.lower()
 
 
-def save_colab(user: str, body: dict, *, t: float | None = None, backfilled: list[str] | None = None) -> dict:
+def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str] | None = None) -> dict:
     """增量保存指定登录用户的个人 Colab 状态（走主备租约，存 ephemeral/users/<user>.json）。
 
     当本次同步携带 active == 1 且正数 rate > 0，且当前用户所属项目下恰好仅有 1 台在线（未释放、未超时）
     临时主机且其 cu_rate 为 None 时，自动将该实测 rate 回填为该实例的 cu_rate（不覆盖已有显式 cu_rate）。
+    本次同步带 active 时顺带记 active_at（这次观测的时刻）与 over_since / over_project（#676）：活跃数多于在线数且还没记就记下这次时刻与挂靠项目，
+    不多了清空；ephemeral_unmonitored 据此判“连续两次”。wake：要立刻重采的项目（回填了 cu_rate 的、偏高挂靠的），调用方唤醒。
     返回值附带只读字段 online_count（当前用户在线临时主机数，不落盘）。
     """
     LS.need("保存个人 Colab 状态")
@@ -1624,21 +1723,35 @@ def save_colab(user: str, body: dict, *, t: float | None = None, backfilled: lis
         elif usage_touched:
             cur["updated"] = round(t, 3)
 
-        p.parent.mkdir(parents=True, exist_ok=True)
-        save_json(p, cur)
-
         from . import users as U
         acc = U.account(user)
         mine_online: list[dict] = []
         if acc is not None:
             recs = _expire_unlocked(t)
-            mine_online = [r for r in recs if r.get("state") == "online" and _belongs_to_user(r, acc)]
+            mine_online = _user_online(acc, recs)
+        if "active" in body:
+            seen = cur["updated"] or round(t, 3)
+            cur["active_at"] = seen
+            prev_home = cur.get("over_project")
+            if acc is not None and cur["active"] is not None and cur["active"] > len(mine_online):
+                if cur.get("over_since") is None or prev_home not in _own_projects(acc):
+                    cur["over_since"] = cur.get("over_since") or seen
+                    cur["over_project"] = _home_project(acc, recs)
+            else:
+                cur["over_since"] = cur["over_project"] = None
+            if wake is not None:
+                wake.extend(x for x in {prev_home, cur["over_project"]} if x)
+
+        p.parent.mkdir(parents=True, exist_ok=True)
+        save_json(p, cur)
+
+        if acc is not None:
             if "active" in body and "rate" in body and cur["active"] == 1 and cur["rate"] is not None and cur["rate"] > 0:
                 if len(mine_online) == 1 and mine_online[0].get("cu_rate") is None:
                     rec = dict(mine_online[0], cu_rate=cur["rate"])
                     save_json(_file(rec["host_id"]), rec)
-                    if backfilled is not None and rec.get("project"):
-                        backfilled.append(rec["project"])
+                    if wake is not None and rec.get("project"):
+                        wake.append(rec["project"])
     res = get_colab(user)
     res["online_count"] = len(mine_online)
     return res
