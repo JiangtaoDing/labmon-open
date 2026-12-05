@@ -8,7 +8,8 @@
   待装更新每 UPD_EVERY 秒读一次（read_updates）：SYSTEM 计划任务写的 wu.json 新就用它，否则自己跑 tools/win/labmon-wu.ps1 做离线搜索；
   WSL 侧读 /proc 的 MemAvailable、oom_kill 计数、本进程 RSS 与隧道单元的状态（read_wsl）。
 - “持续多久”都从 labmon 第一次看到起算，记在状态目录的 hostcheck.json（服务重启不丢）。
-- 提醒（judge）：每件事一个稳定的 key；推送（due）只在白天 DAY、每个本地日历日最多一次，计划维护期间（maint_until）不推。
+- 提醒（judge）：每件事一个稳定的 key；推送（due）只在白天 DAY、每个本地日历日最多一次，计划维护期间（maint_until）不推；
+  NO_PUSH 里的（待装更新 updates，#652）只在小卡与命令行显示，不推、不记。
   推送走 service.notify，另记一条记录（事件种类 hostcheck）。页面上的「看板服务」小卡读 view()（全局快照的 hostcheck）。
 """
 from __future__ import annotations
@@ -289,14 +290,18 @@ def daytime(t: float) -> bool:
     return DAY[0] <= time.localtime(t).tm_hour < DAY[1]
 
 
+# 只在小卡与命令行显示、不推送也不记提醒记录的 key（#652 维护者定：待装更新不推）
+NO_PUSH = frozenset({"updates"})
+
+
 def due(st: dict, warn: dict[str, str], t: float, maint_until: float | None = None) -> list[str]:
-    """该推的：白天、不在计划维护期间、这个 key 今天（本地日历日）还没推过。推了的记进 st["sent"]。"""
+    """该推的：白天、不在计划维护期间、不在 NO_PUSH 里、这个 key 今天（本地日历日）还没推过。推了的记进 st["sent"]。"""
     if not daytime(t) or (maint_until and t < maint_until):
         return []
     day, sent = time.strftime("%Y-%m-%d", time.localtime(t)), st.setdefault("sent", {})
     out = []
     for k, m in warn.items():
-        if sent.get(k) != day:
+        if k not in NO_PUSH and sent.get(k) != day:
             sent[k] = day
             out.append(m)
     return out
@@ -399,7 +404,8 @@ def cli(t: float | None = None) -> int:
     if v["maint"]:
         lines.append(f"  计划维护    到 {fmt_time(v['maint'])}，期间不推（labmon server maint off 提前结束）")
     lines += [f"  出错：{k} {e}" for k, e in v["err"].items()]
-    lines += ["会提醒（白天 %d–%d 点推送，每件事一天一次）：" % tuple(DAY)] + [f"  · {m}" for m in v["warn"].values()] if v["warn"] else ["没有要提醒的"]
+    lines += ["会提醒（白天 %d–%d 点推送，每件事一天一次）：" % tuple(DAY)] + [f"  · {m}" + ("（只显示，不推送）" if k in NO_PUSH else "")
+                                                                         for k, m in v["warn"].items()] if v["warn"] else ["没有要提醒的"]
     for line in lines:
         print(line)
     return 0

@@ -280,6 +280,20 @@ class SendTest(Base):
         self.assertEqual([r["kind"] for r in rows], ["hostcheck"])
         self.assertIn("hostcheck", EVENT_KINDS)
 
+    def test_updates_shown_not_pushed(self):
+        """待装更新（#652）：小卡与命令行照旧显示，不推、不记提醒记录；同一轮别的提醒照推。"""
+        self.win = win(boot=at(1, 9))                                      # 开机不到 30 天
+        self.upd = upd(item("s1", sec=True))
+        HC.tick(at(1, 10), push=False, force_updates=True)                 # 第一次看到
+        self.assertEqual(self.tick(at(10, 10)), [])
+        self.assertIn("updates", HC.view(at(10, 10))["warn"])
+        self.assertEqual(records(cat="board"), [])
+        self.win = win(boot=at(1, 9) - 40 * DAY_S)                         # 再加一条 uptime：只推它
+        m = self.tick(at(10, 11))
+        self.assertEqual(len(m), 1)
+        self.assertIn("开机", m[0])
+        self.assertEqual({"updates", "uptime"}, set(HC.view(at(10, 11))["warn"]))
+
     def test_maintenance_window_suppresses(self):
         """计划维护（U8 的 maint）期间只记状态、不推；卡上照样标出来。"""
         self.assertEqual(self.tick(at(10, 10), maint_until=at(10, 11)), [])

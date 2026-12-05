@@ -367,7 +367,7 @@ function svcCard() {
     tile("开机", V.boot ? dur(now - V.boot) : "—", V.boot ? `${ts(V.boot)} 起` : "", ["uptime"], `开机超过 ${L.uptime_d} 天提醒装更新、重启一次`),
     tile("待重启", V.reboot ? "要重启" : V.boot ? "不用" : "—", V.reboot ? `等了 ${dur(now - V.reboot)}` : "没有挂着的", ["reboot"], `装完更新等重启超过 ${dur(L.reboot_s)} 提醒`),
     tile("待装更新", ul == null ? "—" : ul.length ? `${ul.length}<small>个</small>` : "无", u.err && ul == null ? "读不了" : ul && ul.length ? (sec ? `安全更新 ${sec} 个` : "没有安全更新") : u.at ? `${src} ${tsNear(u.at)}` : "",
-      ["updates"], [`${src}${u.at ? ` ${ts(u.at)}` : ""}；安全更新挂了 ${dur(L.sec_s)}、其余挂了 ${dur(L.any_s)} 以上提醒`, ...(ul || []).map(x => `${x.sec ? "[安全] " : ""}${x.title}${x.since ? `（已挂 ${dur(now - x.since)}）` : ""}`),
+      ["updates"], [`${src}${u.at ? ` ${ts(u.at)}` : ""}；安全更新挂了 ${dur(L.sec_s)}、其余挂了 ${dur(L.any_s)} 以上标出（只在这里显示，不推送）`, ...(ul || []).map(x => `${x.sec ? "[安全] " : ""}${x.title}${x.since ? `（已挂 ${dur(now - x.since)}）` : ""}`),
         u.err ? `这次没读出：${u.err}` : ""].filter(Boolean).join("\n")),
     tile("更新方式", au ? (au.manual ? "手动装" : "自动装") : "—", pause ? `暂停到 ${tsMD(pause)}` : au ? esc(au.text) : "", ["pause"],
       [au ? `${au.text}${au.manual ? "" : "：会自动装更新并在夜里重启，建议改为通知后手动装"}` : "", pause ? `暂停更新到 ${ts(pause)}，${dur(L.pause_s)} 内到期提醒` : ""].filter(Boolean).join("\n"), au && !au.manual ? "cau subhit" : "subhit"),
@@ -379,7 +379,7 @@ function svcCard() {
       tn.state === "down" && tn.since ? `已断 ${dur(now - tn.since)}` : tn.state === "none" ? "公网入口还没装" : tn.state === "active" ? "到公网入口" : "",
       ["tunnel"], `${tn.unit || ""}：到公网入口的反向隧道，断了超过 ${dur(L.tunnel_s)} 提醒`, tn.state === "none" ? "off" : "")];
   const how = `每 ${dur(V.tick)}看一次所在的 Windows 机与 WSL，待装更新每 ${dur(V.upd_every)}查一次。格子染色表示提醒成立；`
-    + `成立的推到手机，只在白天 ${V.day[0]}–${V.day[1]} 点推、每件事一天一次。悬停各格看门槛。`;
+    + `成立的推到手机（待装更新只在卡上显示、不推），只在白天 ${V.day[0]}–${V.day[1]} 点推、每件事一天一次。悬停各格看门槛。`;
   const old = now - V.t > 5 * V.tick;
   const errs = Object.entries(E).map(([k, e]) => `<div class="mut">读不了${k === "win" ? " Windows" : " WSL"}：${esc(e)}</div>`);
   const inMaint = !!(V.maint && V.maint > now);
