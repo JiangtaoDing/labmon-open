@@ -327,7 +327,7 @@ function home() {
         return `当前没有可用主机${ls.length ? "：" + ls.join("，或 ") : "。"}`;
       })()
       : "主机清单里没有在用的主机。"}</div>`) + `${cleanBanner}${releasedFold}</div>`;
-  s += poolSummaryCard() + schedCard() + tasksCard(D.hosts, jobs, allw, true);
+  s += poolSummaryCard() + schedCard(LIVE && !!ME?.admin) + tasksCard(D.hosts, jobs, allw, true);
   const pEnd = id => Math.max(0, ...D.hosts.flatMap(h => planLanes(h).filter(l => l.project === id).map(l => laneEnd(l))));   // 这个项目在各主机推演里最晚的结束
   s += `<div class="card"><div class="chd"><b>项目</b></div><div class="scroll"><table class="projtbl"><tr class="m-hd"><th>项目</th><th>更新</th><th>预计全部跑完</th><th>下一个里程碑</th><th>告警</th></tr>` +
     (D.projects.map(p => { const m = (p.markers || []).filter(x => x.ts > now).sort((a, b) => a.ts - b.ts)[0];

@@ -188,6 +188,23 @@ module.exports = function register(ctx) {
     ok(!leak(r.join("\n")), "按人的调度卡漏 NaN/undefined");
     const one = run(O, "schedCard()"); has(one, "按份额轮流（"); ok(!one.includes("sch-pp"), "只有一个人时不分组");
   });
+  t("overview", "#645 管理员总览的调度卡只列本人的项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重", () => {
+    const snap = clone(OV);
+    snap.sched.projects.push({id: "proj-x", person: "bob", pk: "kb", puse: 9.0, pw: 1, w: 3, use: 9.0, cards: 2, queued: 1, waiting: 1, wait_avg: null, wait_n: 0, focus: null, paused: null});
+    snap.sched.use_sum += 9.0;
+    const A = accCtx(snap, ADMIN_ME);
+    const home = page(A, "#/"); clean(home, "管理员总览");
+    const card = run(A, "schedCard(true)");
+    has(card, 'href="#/p/proj-a"'); has(card, 'data-sch="wu" data-p="proj-b"', "本人项目照旧能改权重");
+    ok(!card.includes("proj-x") && !card.includes("bob"), "管理员总览调度卡不该出现他人项目或人名：" + card);
+    ok(!home.includes('data-p="proj-x"') && !/<b>bob<\/b>/.test(home), "总览页面上不该有他人项目的调度行");
+    has(card, 'href="#/pool">全部项目</a>', "藏了他人项目时给出去算力池页的入口");
+    has(tips(run(A, "shareBar(D.sched.projects[0])")), "应得 1 ÷ 2 人", "应得仍按全站两人算");
+    ok(run(A, "D.sched.projects.length") === 3, "快照里的调度数据不能被裁剪");
+    const pool = page(A, "#/pool"); clean(pool, "管理员算力池页");
+    has(pool, 'data-sch="wu" data-p="proj-x"', "算力池页的调度卡仍能改他人项目的权重"); has(pool, "<b>bob</b>");
+    ok(!run(accCtx(OV, ADMIN_ME), "schedCard(true)").includes("全部项目</a>"), "没藏项目时不写入口");
+  });
   t("overview", "#23 人的用量合计取看板按完整用量算的 puse（含已归档、卡上不列的项目），不只加卡上列着的几行", () => {
     const r = run(O, `(() => { const S = D.sched, old = JSON.stringify(S), save = JSON.stringify(S.projects);
       Object.assign(S.projects[0], {person: "张三", pk: "k1", puse: 22.1}); Object.assign(S.projects[1], {person: "李四", pk: "k2", puse: 33.2});   // 李四已归档的项目还有 30 卡·时

@@ -1607,10 +1607,14 @@ async function poolAct(act, d) {
   }
 }
 
-function schedCard() {
-  const S = D.sched;
-  if (!S || !(S.projects || []).length) return "";
-  const ps = S.projects, {on} = schedOn(), fo = ps.filter(p => p.focus), pa = ps.filter(p => p.paused), many = schedPeople();
+// mine：只列本人的项目（管理员总览，#645）。D.projects 就是管理员日常工作台的项目集合（users.admin_projects：本人名下与无主），
+// 与普通用户快照里 sched 只留本人项目（#441）同一口径；应得份额照旧按全站在用人员（schedOn）算，算力池页不传、仍列全部
+function schedCard(mine = false) {
+  const S = D.sched, known = p => D.projects.some(x => x.id === p.id);
+  const ps = (S?.projects || []).filter(p => !mine || known(p));
+  if (!ps.length) return "";
+  const hid = ps.length < S.projects.length;
+  const {on: allOn} = schedOn(), on = allOn.filter(p => ps.includes(p)), fo = ps.filter(p => p.focus), pa = ps.filter(p => p.paused), many = schedPeople();
   // 按人分组（#23）：pk 相同的排在一起，组按这人近期用量合计从小到大（与放行的先后一致），组内照原顺序
   // 普通用户只下发本人项目（#441），groups.length <= 1 时不再渲染多余的人分组头与空「按人轮流」副标题
   const groups = [];
@@ -1629,8 +1633,7 @@ function schedCard() {
   const edit = ps.some(p => canWrite(p.id));
   const row = p => {
     const now = [p.cards ? `占 ${wtxt(p.cards)} 张卡` : "", p.queued ? `排队 ${p.queued}` : "", p.waiting ? `${p.waiting} 个在等` : ""].filter(Boolean).join(" · ");
-    const known = D.projects.some(x => x.id === p.id);
-    return `<tr><td><span class="nw"><span class="dot" style="background:${color(p.id)}"></span> ${known ? `<a href="#/p/${encodeURIComponent(p.id)}">${esc(pname(p.id))}</a>` : esc(p.id)}</span>
+    return `<tr><td><span class="nw"><span class="dot" style="background:${color(p.id)}"></span> ${known(p) ? `<a href="#/p/${encodeURIComponent(p.id)}">${esc(pname(p.id))}</a>` : esc(p.id)}</span>
         ${p.focus ? ` <span class="badge b-ok" ${tip(flagTip("focus", p))}>优先${p.focus.hosts ? "（部分主机）" : ""}</span>` : ""}${p.paused ? ` <span class="badge b-mute" ${tip(flagTip("paused", p))}>暂停中${p.paused.hosts ? "（部分主机）" : ""}</span>` : ""}</td>
       <td class="nw">${schedW(p)}</td><td style="min-width:170px">${shareBar(p)}</td><td class="sm">${now || `<span class="mut">—</span>`}</td>
       <td class="sm nw" ${p.wait_n ? tip(`近 1 天开始的 ${p.wait_n} 个任务，从排到队首（单元：申请）到放行平均等的时间`) : ""}>${p.wait_avg == null ? `<span class="mut">—</span>` : dur(p.wait_avg * 60)}</td>
@@ -1643,7 +1646,7 @@ function schedCard() {
       <td class="sm mut" colspan="${edit ? 3 : 2}">合计 ${g1(gUse(g))} 卡·时</td></tr>`;
   };
   return `<div class="card"><div class="chd wrap"><b>调度</b>${helpTip("sched")}<span class="sm mut">${rule}
-      <span class="ii" ${tip(how + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。")}>ⓘ</span></span></div>
+      <span class="ii" ${tip(how + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。" + (hid ? "\n这里只列你的项目；全部项目的调度在算力池页。" : ""))}>ⓘ</span>${hid ? ` <a href="#/pool">全部项目</a>` : ""}</span></div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("颜色条：近期用量（衰减后的卡·时）占的比例；竖线：应得的比例（份额按人算，再按权重分给这人的项目）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>
     ${grouped ? groups.map(g => head(g) + g.map(row).join("")).join("") : ps.map(row).join("")}</table></div></div>`;
