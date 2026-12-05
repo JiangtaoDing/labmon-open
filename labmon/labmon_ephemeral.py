@@ -1072,6 +1072,7 @@ class EphemeralTracker:
 
         self._lock = threading.Lock()
         self._push_lock = threading.Lock()
+        self._inflight: Dict[str, threading.Thread] = {}   # 各入口超时放弃、还没返回的在线心跳请求（每个入口最多一个，#577）
         self._stop = threading.Event()
         self._remote_stop = threading.Event()
         self._delay_cancel = threading.Event()
@@ -1517,9 +1518,19 @@ class EphemeralTracker:
             kwargs["ca"] = self.ca
         return self._poster(target_url, self.token, payload, **kwargs)
 
-    def _call_poster_bounded(self, target_url: str, payload: Dict[str, Any], timeout: float) -> Tuple[int, Dict[str, Any]]:
-        """在独立 daemon 线程中执行上报并做墙钟截止时间等待，防止慢速流式响应或慢 DNS 绕过 socket timeout。"""
+    def _call_poster_bounded(
+        self, target_url: str, payload: Dict[str, Any], timeout: float, *, one_inflight: bool = False
+    ) -> Tuple[int, Dict[str, Any]]:
+        """在独立 daemon 线程中执行上报并做墙钟截止时间等待，防止慢速流式响应或慢 DNS 绕过 socket timeout。
+
+        one_inflight（在线心跳）：到期只放弃等待、线程不会被杀，所以每个入口最多留一个在途请求；上一个还没返回就不再发，
+        按一次失败返回，由 push_once 转去下一个入口（#577）。在途请求返回后照常回收。终态上报不受此限，免得被卡住的旧心跳挡掉。
+        """
         wait_s = max(0.05, float(timeout))
+        if one_inflight:
+            prev = self._inflight.get(target_url)
+            if prev is not None and prev.is_alive():
+                return 0, {"error": "上一个请求还在途，跳过这个入口"}
         done = threading.Event()
         box: List[Tuple[int, Dict[str, Any]]] = []
 
@@ -1534,7 +1545,11 @@ class EphemeralTracker:
         th = threading.Thread(target=_worker, name="labmon-ephemeral-post", daemon=True)
         th.start()
         if not done.wait(timeout=wait_s):
+            if one_inflight:
+                self._inflight[target_url] = th
             return 0, {"error": "request deadline exceeded"}
+        if one_inflight:
+            self._inflight.pop(target_url, None)
         return box[0] if box else (0, {"error": "empty response"})
 
     @staticmethod
@@ -1630,7 +1645,7 @@ class EphemeralTracker:
                     target_url = self.urls[idx]
                     req_payload = dict(payload)
                     req_payload["client_t"] = round(time.time(), 3)
-                    code, body = self._call_poster_bounded(target_url, req_payload, req_timeout)
+                    code, body = self._call_poster_bounded(target_url, req_payload, req_timeout, one_inflight=not closing)
                     if code == 200:
                         succeeded = True
                         if idx != self._url_idx:

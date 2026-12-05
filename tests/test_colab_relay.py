@@ -413,6 +413,56 @@ class TestHeartbeatEntry(unittest.TestCase):
         self.assertLess(elapsed, 0.75, "等锁时间没算进预算：调用方剩余时间上限失效")
 
 
+    def test_slow_board_inflight_threads_bounded_by_entries(self):
+        """看板持续慢速返回：超时放弃的请求没回收前，同一入口不再起新请求（跳过、算一次失败），在途线程数不超过入口数。"""
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_poster(url, token, payload, timeout=8.0):
+            release.wait(10.0)                                     # 慢流响应：一直不结束
+            return 200, {"ok": True}
+
+        def inflight():
+            return sum(1 for t in threading.enumerate() if t.name == "labmon-ephemeral-post" and t.is_alive())
+
+        base = inflight()
+        tr = self._tracker(["http://a", "http://b"], slow_poster, push_timeout=0.1)
+        with mock.patch("sys.stderr"):
+            for _ in range(5):
+                code, _ = tr.heartbeat()
+                self.assertEqual(code, 0)
+        self.assertLessEqual(inflight() - base, 2, "超时请求没回收前又起新请求：在途线程随轮次累积")
+        self.assertGreaterEqual(tr._consec_fail, 5)
+
+    def test_inflight_entry_skipped_to_next(self):
+        """上一个请求还在途的入口直接跳过，转去下一个入口；它返回后照常回收、下轮又能用。"""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        hits: list = []
+
+        def poster(url, token, payload, timeout=8.0):
+            hits.append(url)
+            if url == "http://a" and len(hits) == 1:
+                release.wait(10.0)
+            return 200, {"ok": True}
+
+        tr = self._tracker(["http://a", "http://b"], poster, push_timeout=0.1)
+        with mock.patch("sys.stderr"):
+            self.assertEqual(tr.heartbeat()[0], 200)                # a 超时，b 成功
+            tr._url_idx = 0                                         # 让下一跳从 a 开始
+            self.assertEqual(tr.heartbeat()[0], 200)                # a 仍在途：跳过，不再发给 a
+            self.assertEqual(hits, ["http://a", "http://b", "http://b"])
+            release.set()
+            for _ in range(50):
+                th = tr._inflight.get("http://a")
+                if th is None or not th.is_alive():
+                    break
+                time.sleep(0.02)
+            tr._url_idx = 0
+            self.assertEqual(tr.heartbeat()[0], 200)                # a 已返回、回收：照常用
+        self.assertEqual(hits[-1], "http://a")
+
+
 class TestTrackerInjection(unittest.TestCase):
     def test_tracker_uses_injected_sampler_and_releaser(self):
         """EphemeralTracker 的采样与释放可注入：payload 全取注入的采样，远程 stop 收尾调注入的释放，不碰本机 collect_* 与 unassign。"""
