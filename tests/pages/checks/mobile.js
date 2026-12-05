@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {ok, t, text, clean, has, pgSrc, ovHtml, pgHtml, lgHtml, OVE, OVS, PJ, PJE, RR, RRE, EVN, EVE, NOW, mkCtx, run, ovCtx, el, app, drw, page, O, P} = ctx;
+  const {ok, t, text, clean, has, clone, pgSrc, ovHtml, pgHtml, lgHtml, OV, OVE, OVS, PJ, PJE, RR, RRE, EVN, EVE, NOW, mkCtx, run, ovCtx, pjCtx, el, app, drw, page, O, P} = ctx;
 
   /* ---------- 移动端防溢出与首屏优先级布局回归（#354） ---------- */
   // 检查一段渲染出的 HTML 里所有 <table 均位于 .scroll 容器内，防止裸表格在窄屏下撑爆视口
@@ -203,5 +203,79 @@ module.exports = function register(ctx) {
     fire(AP, "click", run(AP, `__mkProjLink("#/p/proj-b")`));
     const navCalls = run(AP, `globalThis.__navCalls`);
     ok(JSON.stringify(navCalls) === JSON.stringify([["#/p/proj-a", true], ["#/p/proj-b", true]]), "点击 #projpop 链接须以 bar=true 调用 nav：" + JSON.stringify(navCalls));
+  });
+  /* ---------- 窄屏整页只有窗口一个竖向滚动容器（#660） ---------- */
+  // 窄屏 CSS 里 #main 不限高（overflow 为 visible），滚的是窗口：换页滚回顶上、返回恢复位置都要作用在窗口上，不能写 #main.scrollTop
+  t("mobile", "#660 窄屏换页滚回顶上作用在窗口上，宽屏仍是 #main", () => {
+    const N = ovCtx(OV, RR, "#/");
+    run(N, `getComputedStyle = () => ({overflowY: "visible"}); document.scrollingElement = document.createElement("html");
+      document.scrollingElement.scrollTop = 1200; document.getElementById("main").scrollTop = 77;`);
+    ok(run(N, `pageScroller() === document.scrollingElement`), "窄屏 pageScroller 应是窗口（document.scrollingElement）");
+    run(N, `location.hash = "#/fleet"; render(true)`);
+    ok(run(N, `document.scrollingElement.scrollTop`) === 0, "窄屏换页后窗口应滚回顶上：" + run(N, `document.scrollingElement.scrollTop`));
+    ok(run(N, `document.getElementById("main").scrollTop`) === 77, "窄屏换页不应去改 #main.scrollTop");
+    const W = ovCtx(OV, RR, "#/");
+    run(W, `document.scrollingElement = document.createElement("html"); document.scrollingElement.scrollTop = 300; document.getElementById("main").scrollTop = 900;`);
+    ok(run(W, `pageScroller() === document.getElementById("main")`), "宽屏 pageScroller 应是 #main");
+    run(W, `location.hash = "#/fleet"; render(true)`);
+    ok(run(W, `document.getElementById("main").scrollTop`) === 0 && run(W, `document.scrollingElement.scrollTop`) === 300, "宽屏换页只滚回 #main 的顶上");
+    has(ovHtml, "pageScroller().scrollTop = y", "返回时滚回离开时的位置须经 pageScroller");
+    ok(!/getElementById\("main"\)\.scrollTop/.test(ovHtml), "不应再直接读写 #main.scrollTop");
+  });
+
+  // 窄屏项目页的 iframe 跟内容一样高（iframe 自己的 ResizeObserver 量 body），宽屏或离开项目页时撤掉、交还 CSS 定高
+  t("mobile", "#660 窄屏项目页 iframe 跟内容一样高，宽屏与离开项目页时复原", () => {
+    const C = ovCtx(OV, RR, "#/p/proj-b");
+    run(C, `
+      globalThis.__ro = []; globalThis.__narrow = true;
+      getComputedStyle = () => ({overflowY: __narrow ? "visible" : "auto"});
+      document.scrollingElement = document.createElement("html");
+      const mkFrame = (p, h) => ({dataset: {p}, style: {height: ""}, hidden: false,
+        contentWindow: {location: {href: "http://127.0.0.1:8765/p/" + p + "/"},
+          ResizeObserver: class { constructor(cb) { this.cb = cb; this.on = false; __ro.push(this); } observe(b) { this.on = true; this.b = b; } disconnect() { this.on = false; } }},
+        contentDocument: {body: {h, getBoundingClientRect() { return {height: this.h}; }}}});
+      globalThis.__fa = mkFrame("proj-b", 1234.2); globalThis.__fb = mkFrame("proj-a", 800);
+      const qsa = document.querySelectorAll;
+      document.querySelectorAll = sel => sel === "#frames iframe" ? [__fa, __fb] : qsa(sel);
+      FRAME = "proj-b"; frameFit();`);
+    ok(run(C, `__fa.style.height`) === "1235px", "窄屏 iframe 高度应等于内容高度（向上取整）：" + run(C, `__fa.style.height`));
+    run(C, `__fa.contentDocument.body.h = 2000; __ro[0].cb()`);
+    ok(run(C, `__fa.style.height`) === "2000px", "内容变高后 iframe 跟着变高");
+    run(C, `frameFit()`);
+    ok(run(C, `__ro.length`) === 1, "同一个 iframe、同一份 document 重复调用不重复挂观察者");
+    run(C, `FRAME = "proj-a"; frameFit()`);
+    ok(run(C, `__fa.style.height`) === "" && run(C, `__ro[0].on`) === false, "换到别的项目：原来的 iframe 撤掉观察者、交还 CSS 定高");
+    ok(run(C, `__fb.style.height`) === "800px", "新显示的项目 iframe 跟内容一样高");
+    run(C, `__fb.contentDocument = {body: {h: 900, getBoundingClientRect() { return {height: this.h}; }}}; frameFit()`);
+    ok(run(C, `__fb.style.height`) === "900px" && run(C, `__ro[1].on`) === false, "iframe 重新载入换了 document：改挂到新的 body 上");
+    run(C, `__narrow = false; frameFit()`);
+    ok(run(C, `__fb.style.height`) === "", "宽屏（#main 自己滚）iframe 不定高");
+    run(C, `__narrow = true; frameFit(); FRAME = null; frameFit()`);
+    ok(run(C, `__fb.style.height`) === "", "离开项目页：iframe 交还 CSS 定高");
+    run(C, `__fa.contentWindow.location.href = "about:blank"; FRAME = "proj-b"; frameFit()`);
+    ok(run(C, `__fa.style.height`) === "", "iframe 还没载入（about:blank）不量，等 load");
+    has(ovHtml, `f.addEventListener("load", frameFit)`, "新建项目页 iframe 时须在 load 后重新量高");
+  });
+
+  // 嵌在窄屏工作台里的项目页：悬停提示按外层窗口里露出来的那段放，不放到屏幕外
+  t("mobile", "#660 嵌着的项目页提示限在外层可见范围内", () => {
+    const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    run(P, `window.frameElement = {getBoundingClientRect: () => ({top: -1000})}; window.parent = {innerHeight: 800}; innerHeight = 3000;`);
+    ok(JSON.stringify(run(P, `viewBand()`)) === "[1000,1800]", "iframe 视口里露出来的是 [1000, 1800]：" + JSON.stringify(run(P, `viewBand()`)));
+    const Q = mkCtx(pgSrc, PJ, {filename: "page.js"});
+    ok(JSON.stringify(run(Q, `viewBand()`)) === "[0,800]", "不在 iframe 里就是整个视口");
+  });
+
+  // 窄屏项目页 iframe 跟内容变高、手机工具栏收起只改高度：时间线不当成改宽去每帧重画；拖着时只画外层看得见的那段
+  t("mobile", "#660 只改高度不触发时间线改宽重画，拖着时按外层可见范围画", () => {
+    const P = pjCtx(clone(PJ), EVN);
+    run(P, `innerWidth = 375; tlResize(); TL.rz = 0`);
+    run(P, `innerHeight = 4000; tlResize()`);
+    ok(run(P, `TL.rz`) === 0, "宽度没变不应算改宽");
+    run(P, `innerWidth = 700; tlResize()`);
+    ok(run(P, `TL.rz`) === 1, "宽度变了照常每帧跟着画");
+    run(P, `window.frameElement = {getBoundingClientRect: () => ({top: -1000})}; window.parent = {innerHeight: 800}; innerHeight = 3000;`);
+    const band = run(P, `JSON.stringify(tlBand({getBoundingClientRect: () => ({top: 600})}))`);
+    ok(band === "[280,1320]", "拖着时画的是外层露出来的那段上下各多 120：" + band);
   });
 };

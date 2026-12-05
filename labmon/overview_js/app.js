@@ -41,6 +41,20 @@ function setTop(html) {
   return true;
 }
 function frameChanged() { if (FRAME) setTop(topbar(route())); }
+// 窄屏项目页的 iframe 跟内容一样高，整页只剩窗口一个竖向滚动容器（#660）。iframe 自己滚时，在它里面起手的一次滑动只滚它；
+// 外层又因 100vh 比手机的可视区高（工具栏展开时）、顶栏折行而能多滚一截：滑到头要再起一次手才动，iOS 上底下一截压在底栏下面滑不出来。
+// 用 iframe 自己的 ResizeObserver 量它的 body（内容变高变矮都跟着）；宽屏 #main 自己滚，iframe 照旧由 CSS 定高、自己滚
+let FIT = null;
+function frameFit() {
+  const f = FRAME ? frameEl(FRAME) : null;
+  let doc = null;
+  try { if (f && pageScroller() !== document.getElementById("main") && f.contentWindow?.ResizeObserver && f.contentWindow.location.href !== "about:blank") doc = f.contentDocument; } catch (e) {}
+  if (FIT && (FIT.f !== f || FIT.doc !== doc)) { FIT.ro.disconnect(); FIT.f.style.height = ""; FIT = null; }
+  if (FIT || !doc?.body) return;
+  const b = doc.body, fit = () => { f.style.height = Math.ceil(b.getBoundingClientRect().height) + "px"; };
+  FIT = {f, doc, ro: new f.contentWindow.ResizeObserver(fit)};
+  FIT.ro.observe(b); fit();
+}
 function syncFrameActive(activeFrame) {
   const frames = document.getElementById("frames");
   if (!frames) return;
@@ -86,8 +100,9 @@ function render(how) {
   setIcon(nm.alN + nm.flN + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
   if (r.kind === "p" && !visibleProject(r.id) && !(D.archived || []).some(p => p.id === r.id)) {
     syncFrameActive(null);
-    view.hidden = false; frames.hidden = true; FRAME = null;
+    view.hidden = false; frames.hidden = true; FRAME = null; frameFit();
     view.innerHTML = LAST = '<div class="card empty">看板上没有这个项目，或你的账号无权查看。</div>';
+    if (how === true) pageScroller().scrollTop = 0;
     return drawer(r);
   }
   if (r.kind === "p") {
@@ -95,22 +110,24 @@ function render(how) {
     if (!f) {
       f = document.createElement("iframe");
       f.src = `p/${encodeURIComponent(r.id)}/`; f.title = r.id; f.dataset.p = r.id;
+      f.addEventListener("load", frameFit);               // 载入（含页面自己刷新）后换了 document：重新量高
       frames.append(f);
     }
     const back = f.hidden || frames.hidden;
     view.hidden = true; frames.hidden = false; FRAME = r.id; LAST = "";
-    syncFrameActive(f);
+    syncFrameActive(f); frameFit();
+    if (how === true) pageScroller().scrollTop = 0;
     if (back) try { f.contentWindow?.drawTimeline?.(); } catch (e) {}       // 隐藏期间它的时间线没画
     drawer(r);
     return fitPops();                                   // 项目页的「管理」抽屉里也有弹窗（#143：以前这条路不量，靠右的伸出屏幕）
   }
   syncFrameActive(null);
-  FRAME = null; view.hidden = false; frames.hidden = true; TLH = null;
+  FRAME = null; frameFit(); view.hidden = false; frames.hidden = true; TLH = null;
   const html = standbyBar() + lanBar() + (r.kind === "home" ? sessionBar() : "") + (r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "fleet" ? fleetPage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab)}</div>` : home());
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;
-    document.getElementById("main").scrollTop = 0;
+    pageScroller().scrollTop = 0;
   } else if (html !== LAST) {                           // 同一页内容变了：只改变了的节点（#601），滚动位置、焦点、展开的都不动
     morphHtml(view, html); LAST = html;
   }
@@ -620,7 +637,7 @@ if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
 if (LIVE) visPoll(poll, 15000);
 else setTimeout(() => location.reload(), 60000);
-window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); syncTopHeight(); tlResize(); });     // 时间线随窗口宽度每帧跟着画（#650）
+window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); syncTopHeight(); frameFit(); tlResize(); });     // 时间线随窗口宽度每帧跟着画（#650）；跨过窄屏断点时项目页 iframe 定不定高跟着变（#660）
 document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);

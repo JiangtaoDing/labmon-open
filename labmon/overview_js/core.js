@@ -88,6 +88,11 @@ const withBg = (st, r) => {
   if (r.drw) o.bg = pageHref(r); else delete o.bg;
   return o;
 };
+// 页面的竖向滚动容器：宽屏 #main 定高、自己滚；窄屏（CSS 断点里 #main 不限高）滚的是窗口。换页滚回顶上、返回时滚回离开时的位置、项目页 iframe 定不定高都看它（#660）
+function pageScroller() {
+  const m = document.getElementById("main");
+  return getComputedStyle(m).overflowY === "visible" ? document.scrollingElement || document.documentElement : m;
+}
 function onRoute() {                                  // 只开关抽屉（页面与选项卡不变）时不滚回顶上
   if (location.hash === RHASH) return;
   RHASH = location.hash;
@@ -95,13 +100,13 @@ function onRoute() {                                  // 只开关抽屉（页�
   if (POP?.route && POP.route !== RHASH) popClose();
   const r = route(), keep = rkey(r) === RKEY, y = history.state?.y;
   render(keep ? "keep" : true);
-  if (!keep && y) document.getElementById("main").scrollTop = y;
+  if (!keep && y) pageScroller().scrollTop = y;
 }
 function nav(href, bar = false) {                     // bar：从侧栏、底栏、「更多」点的
   const st = history.state || {}, d = st.d || 0, a = route(), b = route(href);
   if (samePage(a, b)) { history.replaceState(withBg(st, b), "", href); return onRoute(); }
   const base = d ? st.b : a.kind === "home", lv = base && b.kind !== "home" ? 1 : 0;
-  history.replaceState({...st, y: document.getElementById("main").scrollTop}, "");
+  history.replaceState({...st, y: pageScroller().scrollTop}, "");
   if (!bar) history.pushState(withBg({d: d + 1, b: base}, b), "", href);
   else if (d > lv) { NAVTO = href; return history.go(lv - d); }
   else if (d === lv) history.replaceState(withBg({d, b: base}, b), "", href);

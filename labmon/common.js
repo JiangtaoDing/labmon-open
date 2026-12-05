@@ -488,19 +488,29 @@ if (LIVE && ME) {
 /* ---------- 悬停提示（两个页面同一套外壳）：#tip 元素、显示与收起、鼠标与触屏的绑定；页面只在 tipBind 里给自己的悬停（曲线十字线、嵌着的另一页） ---------- */
 const TIP = document.getElementById("tip") || document.body.appendChild(Object.assign(document.createElement("div"), {id: "tip"}));
 const TIPS = {el: null, t: 0, hover: null, hide: null, avoid: null, txt: null, w: 0, h: 0, raf: 0, ev: null};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器；avoid：避让矩形回调；txt/w/h：同文本宽高缓存防 60Hz 布局抖动（#519）
+// 本页视口里真正看得见的竖向范围 [上, 下]（本页视口坐标）：窄屏项目页的 iframe 跟内容一样高（#660），它的视口就是整页内容，按外层窗口里露出来的那段算。
+// 悬停提示往哪放、时间线拖着时画哪一段都按它
+function viewBand() {
+  const h = window.innerHeight || document.documentElement?.clientHeight || 0;
+  try {
+    const f = window.frameElement;
+    if (f && parent !== window) { const r = f.getBoundingClientRect(); return [Math.max(0, -r.top), Math.max(0, Math.min(h, parent.innerHeight - r.top))]; }
+  } catch (e) {}
+  return [0, h];
+}
 function placeTip(e, text) {
   const same = TIP.style.display === "block" && TIPS.txt === text && TIPS.w > 0 && TIPS.h > 0;
   if (!same) {
     TIP.textContent = text; TIP.style.display = "block";
     TIPS.txt = text; TIPS.w = TIP.offsetWidth; TIPS.h = TIP.offsetHeight;
   }
-  const w = TIPS.w, hgt = TIPS.h, vw = innerWidth, vh = innerHeight, pad = 4, dx = 12, dy = 14;
+  const [vt, vh] = viewBand(), w = TIPS.w, hgt = TIPS.h, vw = innerWidth, pad = 4, dx = 12, dy = 14;
   const cx = x => Math.max(pad, Math.min(Math.max(pad, vw - w - pad), x));
-  const cy = y => Math.max(pad, Math.min(Math.max(pad, vh - hgt - pad), y));
+  const cy = y => Math.max(vt + pad, Math.min(Math.max(vt + pad, vh - hgt - pad), y));
   const av = TIPS.avoid?.(e, TIPS.el);
   if (!av?.length) {
     TIP.style.left = cx(e.clientX + dx) + "px";
-    TIP.style.top = cy(e.clientY + dy + hgt > vh - pad && e.clientY - hgt - 10 >= pad ? e.clientY - hgt - 10 : e.clientY + dy) + "px";
+    TIP.style.top = cy(e.clientY + dy + hgt > vh - pad && e.clientY - hgt - 10 >= vt + pad ? e.clientY - hgt - 10 : e.clientY + dy) + "px";
     return;
   }
   const cands = [
@@ -512,7 +522,7 @@ function placeTip(e, text) {
   let best = null, bestS = Infinity;
   for (let i = 0; i < cands.length; i++) {
     const [rx, ry] = cands[i], x = cx(rx), y = cy(ry);
-    const ov = Math.max(0, pad - rx) + Math.max(0, rx + w - (vw - pad)) + Math.max(0, pad - ry) + Math.max(0, ry + hgt - (vh - pad));
+    const ov = Math.max(0, pad - rx) + Math.max(0, rx + w - (vw - pad)) + Math.max(0, vt + pad - ry) + Math.max(0, ry + hgt - (vh - pad));
     let hit = 0;
     for (const b of av) {
       const ox = Math.max(0, Math.min(x + w, b.x1) - Math.max(x, b.x0));
@@ -1029,7 +1039,8 @@ function tlPan(box, dx) {
 }
 // 窗口宽度在变（两页的 resize）：每帧按新宽度画看得见的行，停了 150ms 再整张画一次（#650）
 function tlResize() {
-  TL.rz = 1; tlReq();
+  if (innerWidth === TL.rw) return;          // 只有宽度变了才重画：手机工具栏收起、窄屏项目页 iframe 跟内容变高（#660）都只改高度
+  TL.rw = innerWidth; TL.rz = 1; tlReq();
   clearTimeout(TL.rzt); TL.rzt = setTimeout(() => { TL.rz = 0; TL.rzt = 0; tlReq(); }, 150);
 }
 // 拖动/滚轮平移或缩放期间锁住行结构（#143）：行不消失、行高与左栏宽只升不缩，松手或停止滚动后再收紧。两页共用
@@ -1114,11 +1125,11 @@ function tlView(r, persist = true) {
 const tlBusy = () => !!(TL.d?.moved || TL.wh || TL.rz);
 // 屏幕横坐标 → 时刻（滚轮缩放锚点、双击放大、悬停读数共用）：拖着、滚着时窗口可能已变、这一帧还没画，按 tlRange 换算；否则按上次画的 TL.g
 function tlAt(box, cx) { const g = TL.g, r = tlBusy() ? tlRange() : g, b = box.getBoundingClientRect(); return r.t0 + (cx - b.left - g.L) / g.PW * (r.t1 - r.t0); }
-// 拖着、滚着时要画的纵向范围（图内坐标，图顶与 box 顶对齐）：视口上下各多 TL_BAND 像素；拿不到视口高度时整张画
+// 拖着、滚着时要画的纵向范围（图内坐标，图顶与 box 顶对齐）：看得见的那段（viewBand）上下各多 TL_BAND 像素；拿不到视口高度时整张画
 const TL_BAND = 120;
 function tlBand(box) {
-  const vh = window.innerHeight || document.documentElement?.clientHeight, top = box.getBoundingClientRect().top;
-  return vh > 0 && Number.isFinite(top) ? [-top - TL_BAND, vh - top + TL_BAND] : null;
+  const [vt, vb] = viewBand(), top = box.getBoundingClientRect().top;
+  return vb > vt && Number.isFinite(top) ? [vt - top - TL_BAND, vb - top + TL_BAND] : null;
 }
 function tlZoom(f, ta) {
   const r = tlRange();

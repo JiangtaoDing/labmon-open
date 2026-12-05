@@ -176,7 +176,7 @@
 | 167 | 固定配色 | `config.pick_color` |
 | 168 | 页面渲染；往页面里填一块数据；HTTP 外链带哈希静态资源表 | `collect.render_page`（默认 `_inline_js` 单文件内联；传 `asset_prefix` 时拆外链静态 JS/CSS）、`collect.static_assets`（按 `file_sig` 缓存内存白名单与预压缩 gzip）、`collect.write_page`；`collect.fill` |
 | 169 | 页面上的租期文字 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（overview_js/core.js） |
-| 170 | 悬停提示 | common.js 的 `TIP`、`placeTip`、`showTip`、`flashTip`、`hideTip`、`tipCheck`、`tipBind` |
+| 170 | 悬停提示 | common.js 的 `TIP`、`placeTip`（竖向范围 `viewBand`）、`showTip`、`flashTip`、`hideTip`、`tipCheck`、`tipBind` |
 | 171 | 工作台的导航与手机端可编辑底栏 | `navModel`、`tabbarCatalog`、`tabbarSlots`、`tabbarEditAct`、`projPop`（overview_js/core.js），`side`、`tabbar`、`morePanel` 只管画；独立主机与 Colab 子页、页内选项卡、共享字段与独立主机/Colab 就地详情抽屉 `standaloneHosts`、`standaloneMetaNeed`、`standaloneKv`、`standaloneFeedback`、`standaloneTab`、`colabTab`、`fleetTabs`、`hostDrawer`（overview_js/fleet.js） |
 | 172 | 换地址、浏览器历史与抽屉底页叠加 | `nav`、`route`、`parsePage`、`parseDrw`、`pageHref`、`baseRoute`、`BG`、`closeDrw`（overview_js/core.js），`canOpenDrawer`、`drawer`（overview_js/app.js），链接、抽屉与行的点击都经 `nav`（抽屉就地叠加当前底页、直达无底页回退默认底页、`history.state.bg` 还原前进/后退）；例外是换人后抽屉跟到新的那台 `srvMoved`（overview_js/fleet.js，`history.replaceState`） |
 | 173 | 测试里的多主机；不读本机 /proc 与 cgroup；不连 ssh；用闸门看运行中状态；git 不认继承的 `GIT_*` | `tests/fixtures.Hosts`（`Clock`）；`tests/fixtures.no_host`（`worker_env`、`worker_module`）；`tests/bin/ssh`（`fixtures.SSH_GUARD`）；`tests/fixtures.gate`、`release`（`WorkerBase.usage`）；`tests/fixtures.no_git_env`（`setUp`、`setUpModule`） |
@@ -214,6 +214,7 @@
 | 205 | 总览任务卡的行数上限：等待表每台先列前几条、在跑表超过上限折起，要人看的行照列（#605） | `tkFold`、`tkMore`、`TK_WAIT`、`TK_RUN`、`tkPinW`、`tkPinJ`（overview_js/home.js，`jobsTable`、`waitingTable` 的 `fold`）；展开记在 `cardOpen` 的 `tk:…`，点击在 app.js 的 `data-tkopen` |
 | 206 | 服务端热表内置 SQLite（WAL）混合存储与无损迁移 | 唯一存储层 `labmon/store.py`（标准库 `sqlite3`、要求 SQLite ≥ 3.24、`<state_root>/labmon.db`、`0600` 权限、WAL 模式与复合索引，无第三方依赖；按库常驻连接 `_Pool`（`_write_tx` / `_read_conn`，#639）、worker 上一批已写过的行跳过 `_recent_split`）：`db_path`、`db_ident`、`close_all`、`record_days`、`record_rows`、`records_sig`、`usage_sig`、`append_events`、`find_report`、`latest_report_triage`、`query_session_notify`、`iter_records_merged`、`query_project_events`、`keep_hostlog`、`keep_usage`、`drop_usage_rows`、`has_usage`、`query_usage`、`colab_usage_projects`、`read_history`、`append_history`、`replace_history`、`delete_history`、`backup_to`、`check_db_file`、`restore_from`、`stats`、`usage_index`（`usage_index_drop`、`usage_rows_by_id`、`USAGE_INDEX_LOCK`）；一次性迁移（可删）`migrate_events`、`migrate_hostlogs`、`migrate_usage`、`migrate_history`、`migrate_all`；全链路收口 `records.py`、`overview.py`（含 `occupancy` 逐台窗口查询、独立机历史转送的 `usage_index` 增量索引）、`collect.py`（含 `history` 防抖与超密压实）、`ephemeral.py`、`disk.py`、`waits.py`、`queuectl.py`、`projects.py`（删项目清 `history`）、`serve.py`、`backup.py`、`deploy.py`（`diag.caches.sqlite`） |
 | 207 | 新用户上手说法：要向管理员拿什么、拿到后怎么交给 AI；复制给 AI 的上手指令 | `ONBOARD`、`onboardList`（overview_js/help.js）；用它的：首页「开始使用」`home`（overview_js/home.js）、设置码旁「复制接入指引」`setupGuideText` 与设置码说明 `accShow`、帮助「快速上手」`HELP_SECTIONS`；AI 上手指令 `aiOnboardPrompt`（overview_js/account.js，首页与「我的账号 → 命令行」共用） |
+| 208 | 工作台的页面滚动容器；窄屏项目页 iframe 跟内容一样高（#660） | `pageScroller`（overview_js/core.js）；`frameFit`（overview_js/app.js） |
 
 ## 现有的兼容代码
 
@@ -635,3 +636,6 @@
 
 207. **新用户上手说法**：新用户要向管理员拿的三样（看板网址、登录名与一次性设置码；能用的服务器或共有算力池；上传代码用的 SSH 登录）和拿到后怎么交给 AI（复制上手指令给 AI、本人在终端 `labmon login`、把 SSH 地址告诉 AI），只在 `ONBOARD` 写一次，首页「开始使用」、接入指引与帮助「快速上手」都从这里取；口令、设置码、令牌与 SSH 私钥不发给 AI。复制给 AI 的上手指令只由 `aiOnboardPrompt` 生成，只写安装、停下等本人登录、读 skill 接入与不绕过 labmon，代码怎么传、任务交到哪由 skill 讲（#655）。`docs/onboarding.md` 照抄这两处的原文。
    实现：`ONBOARD`、`onboardList`（overview_js/help.js）；`aiOnboardPrompt`、`setupGuideText`、`accShow`（overview_js/account.js）；`home`（overview_js/home.js）
+
+208. **工作台的页面滚动容器；窄屏项目页 iframe 跟内容一样高**：宽屏 `#main` 定高、自己滚；窄屏 CSS 里 `#main` 不限高，滚的是窗口。换页滚回顶上、返回时滚回离开时的位置都经 `pageScroller`，不直接写 `#main.scrollTop`。窄屏的项目页 iframe 由 `frameFit` 用 iframe 自己的 `ResizeObserver` 量 `body`、高度跟内容走，整页只剩窗口一个竖向滚动容器（两层滚动时，在 iframe 里起手的一次滑动只滚 iframe，外层因 100vh 比可视区高还能多滚一截：滑到头要再起手，iOS 上底下一截压在底栏下面滑不出来）；宽屏、离开项目页时撤掉，交还 CSS 定高。嵌着的项目页里“看得见的竖向范围”按外层窗口里露出来的那段算（`viewBand`）：悬停提示往哪放、时间线拖着时画哪一段（`tlBand`）都按它；时间线随窗口改宽重画（`tlResize`）只认宽度变化，iframe 跟内容变高、手机工具栏收起不触发。
+   实现：`pageScroller`（overview_js/core.js）；`frameFit`（overview_js/app.js：`render` 进出项目页、iframe 的 `load`、窗口 `resize` 时调）；`viewBand`、`tlBand`、`tlResize`（common.js）
