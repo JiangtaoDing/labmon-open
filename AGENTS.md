@@ -398,6 +398,7 @@ python3.11 -I tools/deploy.py
 - 行为变了就同步更新文档，旧说法一并删掉：`README.md`（导览、命令块与模块列表）、`docs/workbench.md`（看板与工作台的行为、告警）、
   `docs/worker.md`（worker 的命令、清单与准入）、`docs/fleet.md`、`docs/schema.md`、`docs/scheduler.md`（设计与改动记录），
   以及 `skills/lab-experiments/SKILL.md`（只写实验会话要做的事，细节链接到 docs）。一件事只在一处写全，别处一句话加链接。
+  增改 skill 前先看整体结构：高频红线放在 `SKILL.md` 与 `colab.md` 开头的「红线」，正文只补做法，不逐段往上堆（#696）。
   用户看得到的功能或关键算法变了，另改 `docs/intro.html` 的概括（见[项目介绍页](#项目介绍页)）。
 - 推送到 `origin`（GitHub 公开仓库 SmallSpider0/labmon-open）；不必再问的事见[「事先同意的事」](#事先同意的事与要等维护者的事)，哪些改动能直接提交 main 见[「怎么开发」](#怎么开发)。
   提交信息用中文，写做了什么、为什么。
