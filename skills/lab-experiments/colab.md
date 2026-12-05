@@ -23,7 +23,7 @@
    labmon colab sync           # 本机调用 colab usage 解析并推送到 POST /api/ephemeral/colab（同步后总览自动展示个人摘要）
    labmon colab sync --dry-run # 仅打印解析结果，不推送
    ```
-   若本机未装或未登录 `google-colab-cli`，命令会返回非零并打印安装/登录指引（`colab login`）。若同步后检测到本机活跃实例数大于看板当前在线临时主机数，命令会在终端追加一行提示，引导用下文步骤 5 的 `labmon_ephemeral.py attach` 零中断补挂监控。也可在看板侧栏「Colab」子页或总览「我的 Colab → 管理」抽屉查看在线实例与近期用量。
+   若本机未装或未登录 `google-colab-cli`，命令会返回非零并打印安装/登录指引（`colab login`）。若同步后检测到本机活跃实例数大于看板当前在线临时主机数，命令会在终端追加一行提示，引导用下文步骤 5 的 `labmon colab launch … attach` 零中断补挂监控。也可在看板侧栏「Colab」子页或总览「我的 Colab → 管理」抽屉查看在线实例与近期用量。
 
 #### 可选：本机定时自动刷新 CU 摘要
 - 总览提示「快照已过时」或用户问余额为何不自动刷新时，经用户同意为本机配每 15 分钟一次的 `labmon colab sync`，模板（launchd、cron、systemd、Windows 计划任务）见文末[附录 A](#附录-a本机定时自动刷新-cu-摘要)。
@@ -49,45 +49,15 @@
    - 若为几小时内可跑完、无需跨 VM 续跑的短任务，可跳过此步，直接走下文「短跑免 Drive 模式」实现全程 0 弹窗。
 2. **禁止裸写未挂载路径**：使用 Drive 模式时，启动训练前由 `labmon_ephemeral.py --drive-root /content/drive/MyDrive/labmon` 自动校验挂载点确为非根独立文件系统，未挂载直接退出码 2 拒绝启动，防止 checkpoint 悄悄写进 `/content` 容器盘在回收后丢失。
 
-### 步骤 5：启动训练（自动套 `labmon_ephemeral.py run --unassign` + 本地 `labmon wait`）
-1. **自动获取含海外边缘入口的 `LABMON_URL`**：若看板 `[server]` 配置了海外推模式边缘入口（`ephemeral_urls`），先在本机跑 `labmon url <proj>`（或 `labmon url --json`）即可自动拿到按「边缘入口在前、原公网入口在后」拼接好的 `LABMON_URL`（无需手工记忆或口头核对）：
+### 步骤 5：启动训练（`labmon colab launch` 脱离启动并核对上线 → `labmon colab keepalive` 保活 + 本地 `labmon wait`）
+
+**只用短 `colab exec`，不要前台附着长连接**：`colab exec --timeout 0` 这类前台长连接一断（本机代理偶发断 WebSocket），远端可能还没进 `labmon_ephemeral` 就僵住，看板看不到、Colab 照样计费。启动、核对、保活、收尾都用下面的 `labmon colab` 命令，它们每次只发一条带超时的短 exec。
+
+1. 按需把本次运行所需的最小代码包传到 `/content/work/src`（**不要把 git 仓库放进 Google Drive**），并把只读数据压缩包从 Drive 解压到热盘 `/content/work/data`（传输与环境准备由实验会话按下文「大文件传输选型」做，labmon 不管）。
+2. 本机备好 `LABMON_TOKEN`（`project` 令牌）。看板地址缺省用 `labmon url <proj>` 现成拼好的推模式入口（含海外边缘入口），要指定就本机 `export LABMON_URL=…` 或在参数里写 `--url`（可多次或逗号分隔，主备自动回退）；看板只在内网、没有公网或边缘入口时走下面第 6 条。
+3. **在本机前台跑 `labmon colab launch`**，子命令（`run` / `batch` / `attach`）之后的参数原样交给远端 `labmon_ephemeral.py`：
    ```bash
-   labmon url proj-a             # 若服务端配了 ephemeral_urls，自动输出「推模式入口（Colab LABMON_URL）：...」
-   LABMON_URL=$(labmon url --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["labmon_url"])')
-   ```
-2. 获取零依赖客户端 `labmon_ephemeral.py`（Python 3.8+ 纯标准库；若公网入口使用自签名 CA，加 `--ca <ca.pem>` 或设 `LABMON_CA`）：
-   - **常规（远端直连下载）**：在远端实例用 Python 标准库从看板拉取：
-     ```bash
-     python3 -c '
-     import os, urllib.request
-     base = os.environ["LABMON_URL"].split(",")[0].strip().rstrip("/")
-     req = urllib.request.Request(
-         base + "/api/client/ephemeral.py",
-         headers={"Authorization": "Bearer " + os.environ["LABMON_TOKEN"]},
-     )
-     with urllib.request.urlopen(req, timeout=15) as r, open("/content/labmon_ephemeral.py", "wb") as f:
-         f.write(r.read())
-     '
-     ```
-   - **海外实例直连超时兜底（推荐）**：当 Colab 等海外实例直连国内公网入口拉取客户端超时时，**先在本机（内网或可用入口）预下载 `labmon_ephemeral.py`，随代码包一起上传**到 `/content/labmon_ephemeral.py`（无需在远端硬等下载超时）：
-     ```bash
-     # 本机预下载（从内网或可用公网入口取一份，随最小代码包一起上传到 /content/labmon_ephemeral.py）
-     python3 -c '
-     import os, urllib.request
-     req = urllib.request.Request(
-         os.environ["LABMON_LOCAL_URL"].rstrip("/") + "/api/client/ephemeral.py",
-         headers={"Authorization": "Bearer " + os.environ["LABMON_TOKEN"]},
-     )
-     with urllib.request.urlopen(req, timeout=15) as r, open("/tmp/labmon_ephemeral.py", "wb") as f:
-         f.write(r.read())
-     '
-     ```
-3. 按需把本次运行所需的最小代码包传到 `/content/work/src`（**不要把 git 仓库放进 Google Drive**），并把只读数据压缩包从 Drive 解压到热盘 `/content/work/data`。
-4. 统一用 `labmon_ephemeral.py run --unassign` 包装训练命令；若部署了海外边缘入口，直接将步骤 1 经 `labmon url` 获取的主备 `LABMON_URL` 传给 `--url`（或设为 `LABMON_URL` 环境变量）即可开启主备自动回退：
-   ```bash
-   python3 /content/labmon_ephemeral.py run \
-     --url "https://edge.example.com/LABMON_PREFIX" \
-     --url "https://board.example.com/LABMON_PREFIX" \
+   labmon colab launch -s session-1 [--colab-config <会话状态文件.json>] run \
      --project proj-a \
      --host-id colab-l4-01 \
      --job exp1_s0 \
@@ -100,6 +70,9 @@
           --out /content/drive/MyDrive/labmon/projects/proj-a/runs/exp1_s0 \
           --resume
    ```
+   - 它先在本机用同一个解析器校验参数（写错直接报，不白占卡），把本机这份客户端写到远端 `/tmp/labmon/labmon_ephemeral.py`（不用再手工下载；`--client <路径>` 可改用远端已有的一份），再在远端脱离 kernel（新会话）拉起，标准输出与错误写 `/tmp/labmon/<host-id>-<时刻>.log`。令牌只放进远端子进程的环境变量，不进命令行。`--host-id` 必填。
+   - 随后每 15 秒一次短 exec 核对：远端日志里出现 `LABMON_ONLINE`（看板已收到心跳）就算上线，顺手跑一次 `labmon colab sync`，打出下一步命令后退出 0。
+   - **没上线就退出 3**：远端进程先退出（令牌、地址、参数或云盘挂载不对）或等满 `--wait`（默认 180 秒），打远端日志末尾和止损命令。能修就改好参数在同一实例重新 `launch`；不用了立刻按提示 `labmon colab stop -s <会话>` 止损。启动那条 exec 就失败（多半是代理拦了 `wss://`）同样先止损，见下文「故障排查」。
    - **多入口主备与防阻塞降级**：`--url` 支持多次传入或逗号分隔（`LABMON_URL="https://edge.example.com/...,https://board.example.com/..."` 同样支持）；遇到连接失败、超时或 5xx 时按顺序自动切换到下一个入口并记住当前健康入口（4xx 鉴权/参数错误不盲目切换）。首跳异步发出、不阻塞训练主进程启动；终态 `closing=True` 上报受总时间预算约束（运行期持续失联时快速降级），断网或跨境超时下绝不长时间拖慢 `--unassign` 释放；
    - 自动上报 `started_at`（看板显示 `已跑 Xh / 24h`）、`accel`（兼容 GPU / TPU / 纯 CPU）、`PROGRESS k/N` 进度与 `os.statvfs` 磁盘余量；
    - 收到 `SIGTERM` 透传子进程并等待 `--grace`（默认 15s）回写最后一次 checkpoint；
@@ -108,18 +81,25 @@
      - **正常完成（`rc == 0`）**：忽略 `--fail-grace`，完全按 `--unassign` 或 `--unassign-delay` 立即释放或走产物拉取宽限；
      - **非零失败（`rc != 0` 且未收到远程 `stop`）**：立即以在线态（`closing=false`）上报 `failed`、退出码、尾行日志与 `grace_until`，马上触发失败告警唤醒本地 `labmon wait`，同时在保修期内保持轻量心跳不销毁实例；
      - **原地接管热续跑**：收到唤醒后若确认是脚本小 bug，可直接在当前实例改代码并向 `labmon_ephemeral.py` 发 `SIGINT`/`SIGTERM` 中断保修（会上报终态并**跳过 `unassign`**，保留热盘与缓存），随即原地重跑；
-     - **提前止损与超时兜底**：若确认不再复用，直接执行远程停止（`POST /api/ephemeral/<host_id>/stop`）或在 `colab stop` 收尾，客户端下次心跳收到 `action: "stop"` 会立刻中止保修并 `unassign`；无人接管则在保修期满自动 `unassign` 防空烧。
+     - **提前止损与超时兜底**：若确认不再复用，直接执行远程停止（`POST /api/ephemeral/<host_id>/stop`，客户端下次心跳收到 `action: "stop"` 会立刻中止保修并 `unassign`），或用 `labmon colab stop -s <会话>` 直接停实例；无人接管则在保修期满自动 `unassign` 防空烧。
      - 若同时传 `--unassign-delay 300 --fail-grace 900`：正常完成走 300 秒产物拉取宽限，非零失败走 900 秒失败热停保修。
    - **同 `host_id` 顺序复用多任务与交棒保活（`batch` / `run --keep-vm` / `release`，#578）**：同一热实例已加载大模型权重/环境、需连续跑多条实验时，避免每条任务释放重建重复抢卡：
-     - **单进程顺序模式（推荐，全程持续心跳不断连）**：`python3 /content/labmon_ephemeral.py batch --project proj-a --host-id colab-a100-01 --task "s0::python3 train.py --seed 0" --task "s1::python3 train.py --seed 1" --unassign`（或 `--tasks-file tasks.json`，可选 `--continue-on-fail`、`--fail-grace 900`）；看板同一主机卡片连续显示 `k/N 完` 与当前运行任务，全部跑完或收到远程 `stop` 时才统一释放标 `released=true`。
-     - **跨进程交棒复用模式**：前序任务带 `--host-id colab-a100-01 --keep-vm --batch-total 3`（可选 `--handover-grace 600`），跑完不释放 VM 并以 `closing=false` 进入蓝色「待交棒」态（本地临时会话文件仅存 `instance_id`/`started_at` 等元数据，绝不存令牌），下一条同 `--host-id` 任务自动续接同一实例并合并历史进度，最后一条任务**务必不带 `--keep-vm` 并加 `--unassign`**，或显式执行 `labmon_ephemeral.py release --project proj-a --host-id colab-a100-01 --unassign` 统一释放；**空烧风险提示**：跨进程 `--keep-vm` 交棒期间容器内无保活进程存活，看板远程 `stop` 需等下一进程接入才生效，交棒等待超时后服务端自动标 `released=true` 仅收尾看板状态、**不会替 VM 调用 `unassign`**，若中途放弃后续任务请立即在本机执行 `colab stop` 并确认活跃实例归零。
+     - **单进程顺序模式（推荐，全程持续心跳不断连）**：`labmon colab launch -s <会话> batch --project proj-a --host-id colab-a100-01 --task "s0::python3 train.py --seed 0" --task "s1::python3 train.py --seed 1" --unassign`（或 `--tasks-file tasks.json`，可选 `--continue-on-fail`、`--fail-grace 900`）；看板同一主机卡片连续显示 `k/N 完` 与当前运行任务，全部跑完或收到远程 `stop` 时才统一释放标 `released=true`。
+     - **跨进程交棒复用模式**：前序任务带 `--host-id colab-a100-01 --keep-vm --batch-total 3`（可选 `--handover-grace 600`），跑完不释放 VM 并以 `closing=false` 进入蓝色「待交棒」态（本地临时会话文件仅存 `instance_id`/`started_at` 等元数据，绝不存令牌），下一条同 `--host-id` 任务自动续接同一实例并合并历史进度，最后一条任务**务必不带 `--keep-vm` 并加 `--unassign`**，或在实例里经一次短 `colab exec` 跑 `python3 /tmp/labmon/labmon_ephemeral.py release --project proj-a --host-id colab-a100-01 --unassign` 统一释放；**空烧风险提示**：跨进程 `--keep-vm` 交棒期间容器内无保活进程存活，看板远程 `stop` 需等下一进程接入才生效，交棒等待超时后服务端自动标 `released=true` 仅收尾看板状态、**不会替 VM 调用 `unassign`**，若中途放弃后续任务请立即在本机执行 `labmon colab stop -s <会话>`（停实例并核对活跃数）。
      - **计划总数、上限与中断**：续接时省略 `--batch-total` 沿用会话里的 N，按不同任务 id 计（同名重跑不算新任务，与看板 k/N 同口径），开跑过的 id 加本批 id 超过 N 时自动取大者；同一实例累计超过 128 个不同任务 id，或本批按最坏情况（每条都已结束并带满末行）估算的心跳超过 128 KiB 时，`batch` 启动前直接退出（退出码 2，不跑命令），请缩短任务 id 与产物目录或拆批。刚结束的任务在看板确认收到终态之前不会被裁出心跳，`--keep-vm` 收尾的交棒心跳没送到会在收尾预算内重发；同名重跑前也会先把上一次的终态重发到看板确认，送不到就拒绝重跑并提示检查网络或换一个任务 id；离上次结束不到 10 秒会先等够再开跑（看板靠起点区分同名任务的两次运行）。`batch --continue-on-fail` 里只要有任务失败，整批退出码就非 0，配 `--fail-grace` 时末条成功也照样进失败保修期，不直接释放。`batch` 的 `--est`、`--artifact-dir` 是整批默认（任务条目自己写的优先），`--log-dir` 下每条任务一个 `<序号>_<任务 id>.log`；Notebook `session()` 同一实例最多 128 条不同任务，超了在进入任务体之前抛 `ValueError`。`run`/`batch` 运行中任何时刻按 Ctrl+C 或收到 SIGTERM 都会立刻转给在跑任务并中止整批；进入 `--unassign-delay` 宽限期后再按才是跳过释放。
-5. **事后零中断补挂在跑进程（`attach` 子命令）**：若训练已直接启动但启动时漏包 `labmon_ephemeral.py run`、或开卡后才补做 `labmon project push`（本机执行 `labmon colab sync` 看到活跃实例多于看板在线实例时也会给出提示），无需重启训练，直接在实例内用 `attach` 补挂监控（与 `run` 共用全部公共参数，复用 10s 采样、多入口主备心跳、远程 `stop` 与 `--unassign`/`--unassign-delay`）：
+4. **上线后放后台两条**（`launch` 会把带好 PID 与会话参数的命令打出来）：
    ```bash
-   python3 /content/labmon_ephemeral.py attach \
+   labmon colab keepalive -s session-1 --pid <launch 打出的 PID> --project proj-a --host-id colab-l4-01
+   labmon wait --project proj-a --job exp1_s0
+   ```
+   - **为什么要保活**：脱离 kernel 启动后若再没有任何 `colab exec`，即使 GPU 满载、心跳正常，Colab 也可能约 20 分钟后判 kernel 闲置并回收实例（约 3 分钟后看板报 `ephemeral_down:`）。`keepalive` 每 5 分钟（`--every`，下限 60 秒）发一条短 exec 查远端 labmon 进程在不在，这条 exec 本身就让 kernel 保持活跃。
+   - 远端进程退出（任务跑完、交棒或被远程停止）就退出 0；连续 3 次连不上远端时查看板：这台已释放算正常结束（退出 0），否则退出 3 并提示 `labmon colab stop` 核对止损。它与 `labmon wait` 各自独立跑，不要互相嵌套。
+   - `--keep-vm` 交棒：首条进程退出后保活就停（交棒等待缺省 600 秒，短于空闲回收）；下一条同 `--host-id` 任务再 `launch` + `keepalive`。
+5. **事后零中断补挂在跑进程**：训练已直接启动但漏包监控、或开卡后才补做 `labmon project push`（`labmon colab sync` 看到活跃实例多于看板在线实例时也会提示），用 `launch` 的 `attach` 子命令补挂，不重启训练（与 `run` 共用全部公共参数，复用 10s 采样、多入口主备心跳、远程 `stop` 与 `--unassign`/`--unassign-delay`），上线后同样放 `keepalive`：
+   ```bash
+   labmon colab launch -s session-1 attach \
      --pid <训练进程PID> \
      --log /tmp/train.log \
-     --url "$LABMON_URL" \
      --project proj-a \
      --host-id colab-l4-01 \
      --job exp1_s0 \
@@ -128,13 +108,14 @@
      --unassign-delay 300
    ```
    - **防 PID 复用与日志恢复**：Linux 下读取 `/proc/<pid>/stat` 核对启动时钟与非僵尸态 `Z` 防止 PID 复用误判；传入 `--log <PATH>` 时，启动先读取末尾最多 32 KiB 恢复此前已输出的 `PROGRESS k/N`，更早的部分顺序读一遍只取最后一条 `PHASE` 行与 `PROGRESS` 行，随后按偏移增量追读（不扫目录，自动处理截断与轮转）。
-   - **安全远程停止与退出码边界**：收到看板远程 `stop` 时默认只向目标 `--pid` 发送 `SIGTERM`（仅当其为独立进程组首进程且非监控自身进程组时才 `killpg`，绝不误杀宿主 Jupyter / shell 进程组），等待 `--grace` 后必要时 `SIGKILL` 并尝试释放运行时；**明确边界**：操作系统无法获取非子进程的真实退出码，目标进程自然退出后按监控收尾上报 `rc=0`（并保留日志尾行），请以产物目录或日志确认训练成功与否；监控期间对 `attach` 按 Ctrl+C 仅脱离监控，不终止在跑训练进程。
-6. **纯内网无公网入口看板：本机侧中继上报（`labmon colab relay`）**：当看板仅部署在内网且未配置公网或海外边缘 `ephemeral_urls`、远端 Colab VM 无法直连看板时，**无需将 `LABMON_TOKEN` 下发到远端**，直接在本机运行：
+   - **安全远程停止与退出码边界**：收到看板远程 `stop` 时默认只向目标 `--pid` 发送 `SIGTERM`（仅当其为独立进程组首进程且非监控自身进程组时才 `killpg`，绝不误杀宿主 Jupyter / shell 进程组），等待 `--grace` 后必要时 `SIGKILL` 并尝试释放运行时；**明确边界**：操作系统无法获取非子进程的真实退出码，目标进程自然退出后按监控收尾上报 `rc=0`（并保留日志尾行），请以产物目录或日志确认训练成功与否。
+6. **纯内网无公网入口看板：裸启动 + 本机侧中继上报（`labmon colab relay`）**：看板只在内网、远端 Colab VM 连不到时，**不把 `LABMON_TOKEN` 下发到远端**。先只给 `-- 命令` 裸启动训练（只脱离启动，不送客户端、不带令牌，打出远端 PID），再在本机后台跑中继：
    ```bash
+   labmon colab launch -s session-1 -- bash -lc 'python3 /content/work/src/train.py > /tmp/train.log 2>&1'
    labmon colab relay \
      --project proj-a \
      --job exp1_s0 \
-     --pid <远端训练进程PID> \
+     --pid <launch 打出的 PID> \
      --log /tmp/train.log \
      --host-id colab-l4-01 \
      --drive-root /content/drive/MyDrive/labmon \
@@ -143,17 +124,12 @@
      -s session-1 \
      --stop-vm
    ```
-   - **前提与边界**：远端训练必须以 `setsid` / `start_new_session=True` 等后台脱离 Jupyter kernel 的方式启动（若训练同步阻塞占满 kernel，`colab exec` 会排队或超时）；中继每 `--interval` 秒经 `colab [--config <PATH>] exec [-s <SESSION>] --timeout <SEC>` 的 stdin 把 `labmon_ephemeral.py` 的只读探测送进远端跑一次，按 `attach` 同一套上报（首轮同样核对云盘挂载与 `--pid`，不过就退出码 2）；收到看板远程 `stop` 时同 `attach` 先 `SIGTERM`、超过 `--grace` 再 `SIGKILL`，并一律在本机执行 `colab [--config <PATH>] stop [-s <SESSION>]` 释放实例；`--stop-vm` 另让目标自然退出后也释放；远端连续探测失败达到 `--max-probe-fails`（默认 10 次）后退出（退出码 3，不上报 `closing`，交由看板按 `ttl_s` 触发断连告警）；本机按 Ctrl+C 仅脱离中继监控，不终止远端训练。
-7. 实例启动后，顺手在本机执行一次 `labmon colab sync` 刷新个人余额与单实例实时速率（本人仅 1 台在线且未显式传 `--cu-rate` 时，看板会自动将实测 `CU/hr` 回填到该实例）。
-8. 本地实验会话照常挂 `labmon wait --project proj-a --job exp1_s0` 等待完成或断连唤醒。
-9. **无头 CLI 后台脱离 kernel 启动的空闲回收避坑**：
-   - **现象与风险**：经 `colab exec` 以独立后台会话（如 `start_new_session=True` / `setsid`）脱离 Jupyter kernel 启动训练后，若本机随后仅挂 `labmon wait` 而不再向该 session 发送任何 `colab exec`，即使 GPU 满载且 `labmon_ephemeral.py` 心跳正常，Colab 仍可能在约 20 分钟后判定 kernel 闲置并直接回收实例（约 3 分钟后看板触发 `ephemeral_down:`）。
-   - **推荐做法**：常规情况优先保持 `colab exec` 前台附着执行（必要时本机另挂 `labmon wait`）；若确需后台脱离启动并配合 `labmon wait`，由实验会话在本机另附极低频（如每 5 分钟一次）的轻量无副作用 `colab exec` 维持该 session 的 kernel 活跃。低频 `colab exec` 保活应与 `labmon wait` 分别独立运行，不要在同一个 Python 保活脚本中嵌套拉起 `labmon wait`（确需脚本编排须透传固定 `LABMON_SESSION`，见 [sessions.md](sessions.md)）。
-   - **护栏约束**：严禁高频轮询刷 `colab exec` 触发平台风控；任务结束、异常退出或 `labmon wait` 返回后，**必须立即终止该本机 keepalive** 并核实 `colab stop` 与活跃实例数归零，避免空烧计算单元。
+   - 中继每 `--interval` 秒经一次短 `colab [--config <PATH>] exec [-s <SESSION>] --timeout <SEC>` 把 `labmon_ephemeral.py` 的只读探测送进远端跑一次，按 `attach` 同一套上报（首轮同样核对云盘挂载与 `--pid`，不过就退出码 2）；这些 exec 本身就保活，**不用另跑 `keepalive`**。收到看板远程 `stop` 时同 `attach` 先 `SIGTERM`、超过 `--grace` 再 `SIGKILL`，并一律在本机执行 `colab stop` 释放实例；`--stop-vm` 另让目标自然退出后也释放；远端连续探测失败达到 `--max-probe-fails`（默认 10 次）后退出（退出码 3，不上报 `closing`，交由看板按 `ttl_s` 触发断连告警）；本机按 Ctrl+C 仅脱离中继监控，不终止远端训练。
+7. 任务结束、异常退出或 `labmon wait` 返回后，确认 `keepalive` 已自行退出（没退就停掉它），再按步骤 6 收尾。
 
-10. **阶段标注（抢卡/拉数据期间防误报）**：抢卡或拉取权重、数据准备阶段可传 `--phase staging`（或在脚本日志打印 `PHASE staging` / `PHASE running` 动态切换）；非 `running` 阶段自动暂停 `noprogress` 告警与 ETA 推演并展示阶段标签。
+8. **阶段标注（抢卡/拉数据期间防误报）**：抢卡或拉取权重、数据准备阶段可传 `--phase staging`（或在脚本日志打印 `PHASE staging` / `PHASE running` 动态切换）；非 `running` 阶段自动暂停 `noprogress` 告警与 ETA 推演并展示阶段标签。
 
-### 步骤 6：断连续跑、网页远程安全停机与强制 `colab stop` 收尾
+### 步骤 6：断连续跑、网页远程安全停机与 `labmon colab stop` 收尾
 1. **断连 / 被回收后续跑**：超过 180s 无心跳看板自动标 `down`、把残留 `running` 结转 `failed` 并触发 `ephemeral_down:`（含 `artifact_dir`）唤醒 `labmon wait`。开新实例、挂载 Drive、核对 `<artifact_dir>/ckpt.pt` 完整性后，用相同 `--job` / `--artifact-dir` 和 `--resume` 续跑即可。
 2. **24h 截止屏障、临期预警与客户端剩余时间检查**：
    - 看板时间线上会为在线临时实例绘制 24h 参考释放屏障（`started_at + 24h`，与实验室服务器租期线区分）。当实例连续运行满 22h（距 24h 上限 ≤ 2h），或当前在跑任务按估算剩余时间明显将越过 24h 释放线时，看板会发出 `ephemeral_ttl_warn:<主机>:<实例>` 告警（同时推送实验会话与用户）：请立即确认 checkpoint 已原子同步至 Google Drive、勿在该实例继续新开任务，并准备新开实例续跑。
@@ -169,7 +145,7 @@
              ...
      ```
 3. **网页远程安全停机止损**：在看板主机详情页或「我的账号 → 概览 → 我的 Colab」点「停止实例」（或调用 `POST /api/ephemeral/<host_id>/stop`，仅本人有写权限的项目可用），看板记录 `want_stop` 并在下次心跳（≤30s）返回 `action: "stop"`。`labmon_ephemeral.py run` 收到后会向子进程发 `SIGTERM`、等 `--grace` 回写 checkpoint、上报终态并**自动尝试 `google.colab.runtime.unassign()`** 释放实例止损（即使未传 `--unassign`；Notebook `track()` 模式也可在循环里检查 `run.stop_requested` 提前保存并退出）。
-4. **强制收尾与清理看板记录**：实验跑完或提前中止后，**必须确认执行 `colab stop`（对应 `-s` / `--config`）** 并复核 `colab usage` 活跃数归零，避免 `--unassign` 在极端断网下未生效而持续空烧 CU；顺手执行 `labmon colab sync` 同步最新余额给看板。
+4. **强制收尾与清理看板记录**：实验跑完或提前中止后，**必须执行 `labmon colab stop [-s <会话>] [--colab-config <PATH>]`**：本机 `colab stop` 释放实例，再自动查 `colab usage` 核对活跃数并同步看板；活跃数仍多于看板在线数时会提示逐个停，避免 `--unassign` 在极端断网下未生效而持续空烧 CU。
    - 正常结束或经 `--unassign` / 远程停止释放的实例，看板会自动标为「已释放」并在总览折叠弱化（区别于心跳超时「已离线」告警）。
    - 如需立即从看板移除已结束（已释放或已离线）的临时主机记录（**保留 30 天 `usage.jsonl` 用量历史**，活跃在线实例自动拦截不删），可在网页总览/主机详情页/「我的 Colab」点「清理记录」，或在终端执行：
      ```bash
@@ -182,16 +158,15 @@
 - **现象**：`colab usage`、`colab new`、`colab stop` 等走 HTTPS REST 的命令全部正常，但执行 `colab ssh` 或 `colab exec` 时连接失败，报 `wss://` 返回 HTTP 403 或 `WebSocketConnectionClosedException`。
 - **根因**：本机代理、公司/校园网关或隧道节点不支持或拦截了 WebSocket 升级握手（`wss://`）。
 - **处置顺序（防空烧 CU）**：
-  1. **立刻止损**：若刚执行 `colab new` 分配了实例，先马上执行 `colab stop` 释放实例，并用 `colab usage` 核实活跃实例数归零，避免实例无人连入而持续空烧 CU；
+  1. **立刻止损**：若刚执行 `colab new` 分配了实例（`labmon colab launch` 启动那条 exec 失败也是这种情况），先马上执行 `labmon colab stop -s <会话>` 释放实例并核对活跃数，避免实例无人连入而持续空烧 CU；
   2. **排查代理**：检查本机代理客户端/节点是否允许 WebSocket（`wss://`）转发，必要时切换支持 WebSocket 的节点或调整分流规则后重试；
   3. **回退路径**：若当前网络环境无法放通 `wss://`，按任务优先级回退实验室主机队列（`labmon queue`），或改用下文「兜底方案：浏览器 Notebook 接入」。
 
 ### 短跑免 Drive 模式（0 弹窗）
 单次几小时内可跑完、无需跨 VM 自动续跑的短周期实验（如快速消融、单次评测），可直接跳过 `colab drivemount`，全程在容器热盘 `/content/work/` 运行，实现 **0 浏览器弹窗**：
-1. 启动训练时，`labmon_ephemeral.py run` **省略 `--drive-root`**，保留 `--artifact-dir /content/work/runs/<job_id>` 指明热盘产物路径；**不要传立即释放的 `--unassign`**，推荐改传 **`--unassign-delay 300`**（子进程正常或失败退出后先上报 `closing=True` 立即唤醒本地 `labmon wait`，随后保留 300 秒宽限期供本机拉取产物，若本机断网或会话异常中止则超时后远端自动 `unassign()` 兜底防空烧；若在**运行期间**收到看板远程停止，会跳过宽限立刻释放止损；进入宽限期后看板已标为结束，拉完产物直接在本机执行 `colab stop` 即可）：
+1. 用 `labmon colab launch … run` 启动时（上线后同样放 `keepalive`）**省略 `--drive-root`**，保留 `--artifact-dir /content/work/runs/<job_id>` 指明热盘产物路径；**不要传立即释放的 `--unassign`**，推荐改传 **`--unassign-delay 300`**（子进程正常或失败退出后先上报 `closing=True` 立即唤醒本地 `labmon wait`，随后保留 300 秒宽限期供本机拉取产物，若本机断网或会话异常中止则超时后远端自动 `unassign()` 兜底防空烧；若在**运行期间**收到看板远程停止，会跳过宽限立刻释放止损；进入宽限期后看板已标为结束，拉完产物直接在本机执行 `labmon colab stop -s <会话>` 即可）：
    ```bash
-   python3 /content/labmon_ephemeral.py run \
-     --url "$LABMON_URL" \
+   labmon colab launch -s session-1 run \
      --project proj-a \
      --host-id colab-l4-01 \
      --job exp1_short \
@@ -202,7 +177,7 @@
           --data /content/work/data \
           --out /content/work/runs/exp1_short
    ```
-2. 本地 `labmon wait` 返回完成后，立即在宽限期内用 `colab download -s <会话> /content/work/runs/exp1_short <本机目录>`（子命令是 `download` / `upload`，没有 pull）拉回本机，确认落盘后再执行 `colab stop` 释放实例并复核活跃数归零。
+2. 本地 `labmon wait` 返回完成后，立即在宽限期内用 `colab download -s <会话> /content/work/runs/exp1_short <本机目录>`（子命令是 `download` / `upload`，没有 pull）拉回本机，确认落盘后再执行 `labmon colab stop -s <会话>` 释放实例并核对活跃数。
 3. **大产物（百 MB 级以上）与高价卡省 CU 提示**：A100/H100 等高单价实例产出较大时，宽限期内本机直拉既占卡计费又易因网络波动耗尽宽限或超时。优先改用下文「免交互同步（rclone）」在远端速传云端后直接配 `--unassign` 立刻停卡，本机随后慢拉；若仍走 `--unassign-delay` 宽限直拉，建议先拆包并按**目标文件字节持续增长（stall-only）**等待（仅长时间无增量时判停），避免固定总时长超时误杀正常传输。
 
 ### 长任务与大产物免交互同步（多实例/跨 VM 首选）
@@ -234,10 +209,9 @@
   rclone copy gdrive:labmon/datasets/imagenet_sub.tar.gz /content/work/
   rclone copy gdrive:labmon/projects/proj-a/runs/exp1_s0 /content/work/runs/exp1_s0
 
-  # 4) 在容器热盘运行训练，阶段性/结束后同步回 Drive（配合原子写出的 ckpt.pt），
-  #    跑完即 --unassign 立刻停卡省 CU（省略 --drive-root）
-  python3 /content/labmon_ephemeral.py run \
-    --url "$LABMON_URL" \
+  # 4) 在本机用 labmon colab launch 脱离启动（拉起的进程继承 kernel 的环境变量，上面的 RCLONE_* 要设进 kernel 的 os.environ），
+  #    在容器热盘运行训练，阶段性/结束后同步回 Drive（配合原子写出的 ckpt.pt），跑完即 --unassign 立刻停卡省 CU（省略 --drive-root）
+  labmon colab launch -s session-1 run \
     --project proj-a \
     --host-id colab-a100-01 \
     --job exp1_s0 \

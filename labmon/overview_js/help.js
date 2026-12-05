@@ -154,7 +154,7 @@ const HELP_SECTIONS = [
         h: "免 Drive 宽限期、事后补挂与 24h 截止预警",
         items: [
           "运行短实验时可不挂载 Google Drive，在宽限期内直接上报心跳与结果，减少反复授权和 I/O 卡顿。",
-          "推荐把长任务放到脱离 notebook kernel 的子进程中并配合客户端心跳上报，避免页面断连导致任务丢失或被误判空转回收；若训练已直接跑起但漏包 run，可用 labmon_ephemeral.py attach --pid <PID> [--log <PATH>] 零中断补挂监控与日志进度。",
+          "在本机用 labmon colab launch -s <会话> run … 经短 colab exec 脱离 kernel 启动并核对心跳上线（没上线会报错并给出止损命令），上线后后台跑 labmon colab keepalive 每 5 分钟短 exec 保活，收尾用 labmon colab stop 停实例并核对活跃数；若训练已直接跑起但漏包 run，可用 labmon colab launch … attach --pid <PID> [--log <PATH>] 零中断补挂监控与日志进度。",
           "若看板仅部署在内网无公网/边缘入口，可在内网本机运行 labmon colab relay --project <项目ID> --job <任务ID> [--pid <PID>] [--log <PATH>] [--stop-vm] 中继上报远端指标与进度并响应网页「停止实例」，无需把看板令牌下发到远端实例。",
           "高难抢规格实例可在 run 中加 --fail-grace 900：正常跑完照旧释放，非零失败时立即唤醒告警并保留实例进入失败保修期（可原地接管修 bug、网页点「停止实例」提前止损，或到期自动释放防空烧）。",
           "抢卡或下载大体积数据/权重等准备阶段可传 --phase staging（或日志打印 PHASE staging / PHASE running）：非 running 阶段会展示阶段标签并暂停 noprogress 告警与 ETA 推演，进入 running 后自动恢复。",

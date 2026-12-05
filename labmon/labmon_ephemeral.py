@@ -94,6 +94,10 @@ DEGRADED_FAIL_STREAK = 2
 DEGRADED_TIMEOUT_S = 2.0
 DEGRADED_BUDGET_S = 4.0
 DEGRADED_LOCK_WAIT_S = 1.5
+# 第一次收到看板 200 时打到标准错误的上线标记（#675）：`labmon colab launch` 经短 exec 在远端日志里找它，确认这台已在看板在线
+ONLINE_MARK = "LABMON_ONLINE"
+LAUNCH_DIR = "/tmp/labmon"            # labmon colab launch 在远端放客户端与启动日志的目录（容器本地盘）
+LAUNCH_TAIL_BYTES = 2048
 
 
 def _colab_secret(name: str) -> Optional[str]:
@@ -1668,6 +1672,9 @@ class EphemeralTracker:
                         self._url_idx = idx
                         self.url = target_url
                         self._consec_fail = 0
+                        if not self._ever_ok:
+                            print("[labmon-ephemeral] {} 看板已收到心跳（project={}，host_id={}，instance_id={}）".format(
+                                ONLINE_MARK, self.project, self.host_id, self.instance_id), file=sys.stderr, flush=True)
                         self._ever_ok = True
                         with self._lock:              # 终态已上报：只认这份载荷里带的那一代，期间同名重跑的新终态不被误确认
                             for jid, g in acks.items():
@@ -3172,6 +3179,86 @@ def relay_signal(args: Dict[str, Any]) -> Dict[str, Any]:
         return {"sent": _signal_pgroup_remaining(int(pgid), sig, expected_starttime=st), "pgid": int(pgid)}
     is_pg = _is_target_alive(pid, st) and _is_isolated_pgroup_leader(pid)
     return {"sent": _signal_attached(pid, sig, st), "pgid": pid if is_pg else None}
+
+
+def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
+    """`labmon colab launch`（#675）在远端 kernel 里跑的一次启动：脱离 kernel（新会话）拉起命令，立刻返回，不等它跑完。
+
+    args：argv（命令；给了 client_path 时是 labmon_ephemeral 的子命令与参数）、log（标准输出与错误都写这里，覆盖）、cwd、
+    env（只放进子进程环境，如本机带来的 LABMON_URL / LABMON_TOKEN；不进 kernel 的 os.environ、不写盘）、
+    client_path 与 client_z（zlib 压缩再 base64 的客户端源码，给了就先原子写到 client_path）。
+    返回 {pid, starttime, log}；起不来只带 error。
+    """
+    import base64
+    import zlib
+    log = os.path.abspath(os.path.expanduser(str(args["log"])))
+    client = args.get("client_path")
+    argv = [str(x) for x in args.get("argv") or []]
+    cwd = args.get("cwd") or None
+    try:
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        if client:
+            client = os.path.abspath(os.path.expanduser(str(client)))
+            if args.get("client_z"):
+                os.makedirs(os.path.dirname(client), exist_ok=True)
+                tmp = client + ".tmp"
+                with open(tmp, "wb") as fh:
+                    fh.write(zlib.decompress(base64.b64decode(args["client_z"])))
+                os.replace(tmp, client)
+            if not os.path.isfile(client):
+                return {"error": "远端没有 labmon 客户端 {}（去掉 --client 让 launch 自带一份）".format(client)}
+            argv = [sys.executable, "-u", client] + argv
+        if not argv:
+            return {"error": "没有要启动的命令"}
+        if cwd and not os.path.isdir(cwd):
+            return {"error": "远端工作目录不存在：{}".format(cwd)}
+        env = dict(os.environ)
+        env.update({str(k): str(v) for k, v in (args.get("env") or {}).items()})
+        env["PYTHONUNBUFFERED"] = "1"
+        with open(log, "wb") as out:
+            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    start_new_session=True, close_fds=True)
+    except (OSError, ValueError) as e:
+        return {"error": "远端启动失败：{}".format(e)}
+    info = _read_proc_stat(proc.pid)
+    return {"pid": proc.pid, "starttime": info[1] if info else None, "log": log}
+
+
+def launch_check(args: Dict[str, Any]) -> Dict[str, Any]:
+    """`labmon colab launch` 核对上线与 `labmon colab keepalive` 保活（#675）在远端跑的一次短查：进程还在不在、日志里有没有上线标记。
+
+    args：pid、starttime（缺省现读，回给本机记住防 PID 复用）、log 与上一次的 inode/offset（增量读新内容找 ONLINE_MARK）、tail（要不要带日志末尾）。
+    返回 {alive, starttime, online, inode, offset, tail}；不写盘、不动进程。
+    """
+    pid = int(args["pid"])
+    st = args.get("starttime")
+    if st is None:
+        info = _read_proc_stat(pid)
+        st = info[1] if info else None
+    out: Dict[str, Any] = {"alive": _is_target_alive(pid, st), "starttime": st, "online": False}
+    log = args.get("log")
+    if log:
+        log = os.path.abspath(os.path.expanduser(str(log)))
+        mark = ONLINE_MARK.encode("ascii")
+        # 新内容按块流式扫一遍找标记（不截头：标记之后写了再多也认得出），块与块、两次核对之间各留标记长度减一的重叠
+        start = int(args.get("offset") or 0)
+        opened = _log_open(log, args.get("inode"), max(0, start - len(mark) + 1) if args.get("inode") else start)
+        if opened is not None:
+            fh, cur, pos, _reset, _skip = opened
+            out["inode"], out["offset"] = list(cur), pos
+            if fh is not None:
+                with fh:
+                    carry = b""
+                    for blk in _log_blocks(fh):
+                        if mark in carry + blk:
+                            out["online"] = True
+                            break
+                        carry = (carry + blk)[1 - len(mark):]
+                    out["offset"] = fh.tell()
+        if args.get("tail"):
+            res = _read_log_chunk(log, tail_bytes=LAUNCH_TAIL_BYTES)
+            out["tail"] = res[2].decode("utf-8", "replace") if res is not None else ""
+    return out
 
 
 def _parse_gpus(raw: Optional[str]) -> Optional[List[int]]:

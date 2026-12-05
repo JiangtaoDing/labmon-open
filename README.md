@@ -108,6 +108,9 @@ labmon server lease [--take | --release]   # 服务租约：这台看板服务�
 labmon backup pull --to 看板地址 [--ca 证书] | schedule --to … | list | make   # 冷备：笔记本每天经 API 取一份、留 14 份（不含秘密）
 labmon server restore <备份>              # 从冷备恢复成这台的看板服务（原来的状态挪到旁边）
 labmon secret set|rm platform [--user 账号]   # 在看板服务那台机器上放（或删）平台密码：macOS 钥匙串，Linux 600 权限的文件（docs/deploy.md）
+
+labmon colab launch -s <会话> run|batch|attach <labmon_ephemeral 参数>   # 个人 Colab（skills/lab-experiments/colab.md）：短 exec 脱离启动并核对心跳上线，没上线退出 3 并给止损命令；-- <命令> 为裸启动（接 relay）
+labmon colab keepalive -s <会话> --pid N [--project P --host-id H] | stop -s <会话> | sync | cleanup <host_id> | relay …   # 每 5 分钟短 exec 保活 / 停实例并核对活跃数 / 同步 CU 摘要 / 清理已结束记录 / 纯内网中继
 ```
 
 `labmon --help` 列出全部子命令；各命令的含义与规则见上面的文档索引。
@@ -159,6 +162,7 @@ labmon/fleet.py         组内服务器的探测、归类、保活守护（fleet
 labmon/fleetview.py     组内服务器页面的数据（概览、详情曲线、按人）与命令行 labmon fleet status
 labmon/fleetops.py      平台操作：核对、续租（自用主机与组内服务器共用）、开保活、关机、换人、开机、借来用的后台执行与进度
 labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业、端口；自用主机当成组内的一台 mine
+labmon/colab_launch.py  本机 Colab 启动链（labmon colab launch / keepalive / stop）：经短 colab exec 把 labmon_ephemeral 写到远端并脱离 kernel 启动、核对心跳上线（没上线报错并给止损命令）、低频保活、停实例后核对活跃数
 labmon/colab_relay.py   纯内网无公网入口看板的本机侧 Colab 中继上报（labmon colab relay）：经 colab exec 把 labmon_ephemeral 的只读探测送去远端，结果交给 EphemeralTracker 经 client.call 上报、响应远程 stop（令牌不下发远端）
 labmon/platform.py      SCM 平台的接口（登录、作业列表、克隆、停止、提交）
 labmon/disk.py          共享盘：取回 worker 的扫描索引，按人汇总用量、增量、冷数据，快满与暴涨告警；GPU 负载按归属表归人 whose

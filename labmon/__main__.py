@@ -42,7 +42,8 @@
     labmon project push|pull [-c monitor.toml]               把项目目录里的配置推到看板上（第一次推就是登记）/ 拉回看板上的（页面上改的；见 projsync.py）
     labmon project push --admin [-c monitor.toml]            改了 [[hosts]]、[[queues]] 时：用 labmon login --admin 建的管理员令牌推
     labmon project archive|restore <项目 id>                 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回（见 projects.py）
-    labmon colab sync|cleanup|relay [...]                    个人 Colab 自助命令：同步 CU 摘要、清理已结束记录、或纯内网本机侧中继上报（见 colab_relay.py）
+    labmon colab launch|keepalive|stop|sync|cleanup|relay [...]  个人 Colab 自助命令：脱离启动并核对上线、短 exec 保活、停实例收尾（colab_launch.py）、
+                                                             同步 CU 摘要、清理已结束记录、纯内网本机侧中继上报（colab_relay.py）
 
 只在看板服务那台机器上用的（管的是那台机器上的状态与秘密，不经接口）：
 
@@ -918,13 +919,23 @@ def cmd_notify(argv: list[str]) -> int:
 
 
 def cmd_colab(argv: list[str]) -> int:
-    """labmon colab sync / cleanup / relay：个人 Colab 自助命令（同步个人 CU 摘要、清理已结束记录、本机侧中继上报）。"""
+    """labmon colab sync / cleanup / relay / launch / keepalive / stop：个人 Colab 自助命令（同步个人 CU 摘要、清理已结束记录、本机侧中继上报、
+    经短 colab exec 脱离启动并核对上线、低频保活、停实例收尾，#675 见 colab_launch.py）。"""
+    from . import colab_launch as CL
     from . import colab_relay as CR
     from . import ephemeral as EP
     from . import labmon_ephemeral as LE
 
+    if argv[:1] == ["launch"] and not {"-h", "--help"} & set(CL.split_launch_argv(argv[1:])[0]):
+        return CL.launch_cli(argv[1:])           # 子命令之后的参数原样交给远端 labmon_ephemeral，不经这里的解析器
     ap = argparse.ArgumentParser(prog="labmon colab", description="个人 Google Colab 自助命令（绝不向看板上传 Google 凭据）")
     sub = ap.add_subparsers(dest="sub", required=True)
+    sub.add_parser("launch", add_help=False,
+                   help="经短 colab exec 在远端脱离 kernel 启动 labmon_ephemeral run|batch|attach 并核对心跳上线（或 -- 裸启动给 relay 用）")
+    kp = sub.add_parser("keepalive", help="每 5 分钟一次短 colab exec 保活，远端 labmon 进程退出或看板显示已释放就停")
+    CL.add_keepalive_args(kp)
+    stp = sub.add_parser("stop", help="本机 colab stop 释放实例，再核对活跃数并同步看板")
+    CL.add_colab_args(stp)
     sp = sub.add_parser("sync", help="调用本机 `colab usage` 解析剩余 CU / 消耗速率 / 活跃数并同步到看板")
     sp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
@@ -935,15 +946,20 @@ def cmd_colab(argv: list[str]) -> int:
     rp = sub.add_parser("relay", help="纯内网看板中继模式：本机拉取远端 Colab 指标与日志增量并直连转发看板（绝不下发令牌到远端）")
     LE._add_track_args(rp)
     LE._add_target_args(rp, pid_required=False)
-    rp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
-    rp.add_argument("--colab-config", default=None, help="透传给 `colab --config <PATH>`（多实例状态文件隔离）")
-    rp.add_argument("-s", "--session", "--server", dest="server", default=None, help="透传给 `colab exec/stop -s <SESSION>`（多实例会话隔离）")
+    CL.add_colab_args(rp)
     rp.add_argument("--stop-vm", action="store_true", help="目标自然退出后也在本机执行 `colab stop` 释放实例（收到看板远程停止时一律释放）")
     rp.add_argument("--probe-timeout", type=float, default=CR.DEFAULT_PROBE_TIMEOUT, help="单次远端探测超时秒数（同步透传给 `colab exec --timeout`，默认 20）")
     rp.add_argument("--max-probe-fails", type=int, default=CR.DEFAULT_MAX_PROBE_FAILS, help="远端连续探测失败达到此次数后退出中继（退出码 3，设 0 不限次，默认 10）")
+    if argv[:1] == ["launch"]:
+        return CL.launch_cli(["--help"])
     a = ap.parse_args(argv)
     if a.sub == "sync":
         return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run)
+    if a.sub == "keepalive":
+        return CL.keepalive_cli(pid=a.pid, project=a.project, host_id=a.host_id, every=a.every, max_fails=a.max_fails,
+                                colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server)
+    if a.sub == "stop":
+        return CL.stop_cli(colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server)
     if a.sub == "cleanup":
         return EP.cleanup_cli(host_id=a.host_id, project=a.project, all_ended=a.all_ended)
     if a.sub == "relay":

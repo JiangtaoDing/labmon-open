@@ -1860,8 +1860,9 @@ def parse_colab_usage(text: str) -> dict:
     return out
 
 
-def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False) -> int:
-    """本机 CLI `labmon colab sync`：调用 `colab usage` 并推送个人 CU 摘要到看板（绝不上传 Google 凭据）。"""
+def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, after_stop: bool = False) -> int:
+    """本机 CLI `labmon colab sync`：调用 `colab usage` 并推送个人 CU 摘要到看板（绝不上传 Google 凭据）。
+    活跃数多于看板在线数时提示：平时提示用 `labmon colab launch … attach` 补挂监控；after_stop（`labmon colab stop` 收尾，#675）提示逐个停掉多出来的。"""
     from . import client
 
     try:
@@ -1939,11 +1940,17 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False) -> 
         if isinstance(raw_oc, int) and not isinstance(raw_oc, bool):
             online_count = raw_oc
     if isinstance(active, int) and not isinstance(active, bool) and online_count is not None and active > online_count:
-        print(
-            f"[labmon] 提示：当前检测到 {active} 台活跃 Colab 实例，看板仅在线 {online_count} 台；"
-            "若训练已在跑但未接入监控，可在实例内执行："
-            "python3 labmon_ephemeral.py attach --pid <PID> [--log <PATH>] --project <项目ID> --job <任务ID>"
-        )
+        if after_stop:
+            print(
+                f"[labmon] 提示：还有 {active} 台活跃 Colab 实例，看板仅在线 {online_count} 台；"
+                "多出来的若不是别的会话在用，按各自的会话逐个执行 labmon colab stop [--colab-config <PATH>] -s <会话> 止损"
+            )
+        else:
+            print(
+                f"[labmon] 提示：当前检测到 {active} 台活跃 Colab 实例，看板仅在线 {online_count} 台；"
+                "若训练已在跑但未接入监控，在本机执行："
+                "labmon colab launch [-s <会话>] attach --pid <PID> [--log <PATH>] --project <项目ID> --host-id <主机> --job <任务ID>"
+            )
     return 0
 
 

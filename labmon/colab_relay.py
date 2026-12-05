@@ -37,7 +37,8 @@ DEFAULT_PROBE_TIMEOUT = 20.0
 DEFAULT_MAX_PROBE_FAILS = 10
 STOP_POLL_S = 1.0
 MAX_LOG_CHUNK_BYTES = 64 * 1024
-_REMOTE_ENTRIES = ("relay_probe", "relay_signal")
+_RELAY_ENTRIES = ("relay_probe", "relay_signal")
+_REMOTE_ENTRIES = _RELAY_ENTRIES + ("launch_detached", "launch_check")      # 后两个给 labmon colab launch / keepalive（#675，colab_launch.py）
 
 Runner = Callable[[Sequence[str], float, Optional[str]], Tuple[int, str, str]]
 
@@ -73,9 +74,9 @@ def _strip_docstrings(src: str) -> str:
     return ast.unparse(tree)
 
 
-@functools.lru_cache(maxsize=1)
-def remote_source() -> str:
-    """送到远端的源码：从 relay_probe / relay_signal 出发，按引用自动收齐 labmon_ephemeral 里用到的函数、常量与模块。
+@functools.lru_cache(maxsize=None)
+def remote_source(entries: Tuple[str, ...] = _RELAY_ENTRIES) -> str:
+    """送到远端的源码：从 entries（缺省 relay_probe / relay_signal）出发，按引用自动收齐 labmon_ephemeral 里用到的函数、常量与模块。
 
     直接用 inspect.getsource 取现成实现（同 queuectl._REMOTE_NEW 的做法），不另写一份；Python 3.8+ 标准库。
     """
@@ -102,7 +103,7 @@ def remote_source() -> str:
         elif obj is not None and name not in ("Any", "Dict", "List", "Optional", "Sequence", "Tuple"):
             raise RuntimeError("远端源码不支持引用 {}（{}）".format(name, type(obj).__name__))
 
-    for entry in _REMOTE_ENTRIES:
+    for entry in entries:
         visit(entry)
     head = ["from __future__ import annotations"]
     head += ["import {}".format(m) for m in sorted(mods)]
@@ -113,7 +114,7 @@ def remote_source() -> str:
 
 
 def build_remote_py_source(entry: str, args: Dict[str, Any]) -> str:
-    """一次 colab exec 的 stdin：在私有命名空间里加载 remote_source() 并调 entry(args)，结果夹在标记之间打印。
+    """一次 colab exec 的 stdin：在私有命名空间里加载 entry 用到的那部分 remote_source 并调 entry(args)，结果夹在标记之间打印。
 
     全是 ASCII（非 ASCII 字符一律转义），不用 sys.argv，跑完删掉临时函数，不留在 kernel 的全局变量里。
     """
@@ -130,7 +131,7 @@ def build_remote_py_source(entry: str, args: Dict[str, Any]) -> str:
         "    print(%r)\n"
         "_labmon_relay(%s, %s, %s)\n"
         "del _labmon_relay\n"
-    ) % (_BEGIN_MARK, _END_MARK, ascii(remote_source()), ascii(entry), ascii(json.dumps(args, ensure_ascii=True)))
+    ) % (_BEGIN_MARK, _END_MARK, ascii(remote_source((entry,))), ascii(entry), ascii(json.dumps(args, ensure_ascii=True)))
 
 
 def build_colab_argv(
@@ -187,6 +188,28 @@ def _default_runner(argv: Sequence[str], timeout: float, stdin_text: Optional[st
         env=env,
     )
     return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def exec_remote(
+    runner: Runner,
+    colab_bin: str,
+    entry: str,
+    args: Dict[str, Any],
+    *,
+    colab_config: Optional[str] = None,
+    server: Optional[str] = None,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+) -> Dict[str, Any]:
+    """经一次短 `colab [--config P] exec [-s S] --timeout T` 在远端跑 labmon_ephemeral 的 entry(args)，取回 JSON（relay 与 launch 共用，#675）。"""
+    argv = build_colab_argv(colab_bin, "exec", colab_config=colab_config, server=server, extra_args=["--timeout", "{:g}".format(timeout)])
+    try:
+        rc, out, err = runner(argv, timeout + 5.0, build_remote_py_source(entry, args))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ProbeError("colab exec 没跑成：{}".format(exc)) from exc
+    combined = "\n".join(x for x in (out, err) if x)
+    if rc != 0:
+        raise ProbeError("colab exec 退出码 {}：{}".format(rc, _ANSI_RE.sub("", combined).strip()[:240] or "无输出"))
+    return parse_marked_json(combined)
 
 
 def post_via_client(url: str, token: str, payload: Dict[str, Any], timeout: float = LE.DEFAULT_PUSH_TIMEOUT) -> Tuple[int, Dict[str, Any]]:
@@ -281,18 +304,8 @@ class ColabRelay:
 
     # ---- colab exec 一层 ----
     def call_remote(self, entry: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        argv = build_colab_argv(
-            self.colab_bin, "exec", colab_config=self.colab_config, server=self.server,
-            extra_args=["--timeout", "{:g}".format(self.probe_timeout)],
-        )
-        try:
-            rc, out, err = self._runner(argv, self.probe_timeout + 5.0, build_remote_py_source(entry, args))
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ProbeError("colab exec 没跑成：{}".format(exc)) from exc
-        combined = "\n".join(x for x in (out, err) if x)
-        if rc != 0:
-            raise ProbeError("colab exec 退出码 {}：{}".format(rc, _ANSI_RE.sub("", combined).strip()[:240] or "无输出"))
-        return parse_marked_json(combined)
+        return exec_remote(self._runner, self.colab_bin, entry, args, colab_config=self.colab_config, server=self.server,
+                           timeout=self.probe_timeout)
 
     def probe(self, *, first: bool = False, pgid: Optional[int] = None) -> Dict[str, Any]:
         args: Dict[str, Any] = {"first": first, "drive_root": self.drive_root, "pid": self.pid,

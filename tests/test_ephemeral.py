@@ -3152,7 +3152,7 @@ class EphemeralAttachAndSyncHintTest(unittest.TestCase):
             self.assertEqual(rc1, 0)
             lines1 = [ln for ln in out1.getvalue().splitlines() if ln.strip()]
             self.assertEqual(len(lines1), 2)
-            self.assertIn("labmon_ephemeral.py attach --pid <PID> [--log <PATH>]", lines1[1])
+            self.assertIn("labmon colab launch [-s <会话>] attach --pid <PID> [--log <PATH>]", lines1[1])
             self.assertIn("1 台活跃 Colab 实例", lines1[1])
             self.assertIn("仅在线 0 台", lines1[1])
 
@@ -3182,7 +3182,7 @@ class EphemeralAttachAndSyncHintTest(unittest.TestCase):
             self.assertEqual(rc4, 0)
             lines4 = [ln for ln in out4.getvalue().splitlines() if ln.strip()]
             self.assertEqual(len(lines4), 2)
-            self.assertIn("labmon_ephemeral.py attach --pid <PID> [--log <PATH>]", lines4[1])
+            self.assertIn("labmon colab launch [-s <会话>] attach --pid <PID> [--log <PATH>]", lines4[1])
             self.assertIn("2 台活跃 Colab 实例", lines4[1])
             self.assertIn("仅在线 1 台", lines4[1])
 
