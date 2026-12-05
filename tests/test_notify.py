@@ -1140,6 +1140,34 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         v_adm = self.U.view(ident_boss, {"generated": t_slot + 240, "lan": {"ok": True}, **snap_slot_down})
         self.assertNotIn("host_active_projects", v_adm)
 
+    def test_wait_gone_push_grace(self):
+        """#669：wait_gone 页面照 15 分钟出，推手机等满 WAIT_GONE_PUSH_S（起点同 gone_since：max(上次来等, 看板启动)）；宽限内回来就不推。"""
+        from labmon import deploy as DP
+        from labmon import serve as SV
+        from labmon import waits as WT
+        self.PJ.put_config("p-amy", 'title = "成员项目"\nid = "p-amy"\n', {}, None, owner="amy", by="test", ops=True)
+        sent = []
+        last = 100000.0
+        gone = [{"key": f"wait_gone:{round(last)}", "to": "user", "msg": "会话没在等"}]
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: sent.append(list(msgs))), \
+                mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
+            p = SV.Project("p-amy")
+            p.push_owner([], t=last)                                              # 首轮基线
+            self.assertEqual(p.push_owner(gone, t=last + WT.WAIT_GONE_S), [])    # 页面已出，手机先不响
+            self.assertEqual(p.push_owner(gone, t=last + WT.WAIT_GONE_PUSH_S - 1), [])
+            self.assertEqual(p.push_owner(gone, t=last + WT.WAIT_GONE_PUSH_S), ["会话没在等"])   # 满宽限还没回来才推
+            self.assertEqual(p.push_owner(gone, t=last + WT.WAIT_GONE_PUSH_S + 60), [])         # 不重推
+            back = [{"key": f"wait_gone:{round(last + 3000)}", "to": "user", "msg": "又断了"}]
+            p.push_owner([], t=last + 3000 + 60)                                  # 重挂后告警消失
+            self.assertEqual(p.push_owner(back, t=last + 3000 + WT.WAIT_GONE_S), [])
+            self.assertEqual(p.push_owner([], t=last + 3000 + WT.WAIT_GONE_S + 60), [])   # 宽限内回来：这一件一次也不推
+        self.assertEqual(sent, [["成员项目：会话没在等"]])
+        with mock.patch.dict(DP.RUNNING, {"started": last + 7200}):             # 看板重启：起点取启动时刻，不一出页面告警就推
+            self.assertTrue(WT.push_held(f"wait_gone:{round(last)}", t=last + 7200 + WT.WAIT_GONE_S))
+            self.assertFalse(WT.push_held(f"wait_gone:{round(last)}", t=last + 7200 + WT.WAIT_GONE_PUSH_S))
+        self.assertFalse(WT.push_held("disk_low:h1", t=last))
+        self.assertFalse(WT.push_held("wait_gone:w1", t=last))
+
     def test_admin_project_alert_real_switch_and_frontend_cats_sync(self):
         from labmon import serve as SV
         self.PJ.put_config("p-boss1", 'title = "管理员项目"\nid = "p-boss1"\n', {}, None, owner="boss1", by="test", ops=True)

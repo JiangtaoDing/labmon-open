@@ -522,9 +522,10 @@ class Project(_Collector):
         """项目的给用户告警（collect.user_alerts，连不上主机的不算：掉线另推给相关成员）推给项目主人（#167/#489）。
         - 有明确主人的项目（含普通用户与管理员本人名下项目）推给主人本人，遵循其个人推送 mute 开关；
         - 无主项目（历史遗留或原主人账号已删）推给管理员（多管理员按各自 mute 与推送端点去重）；
-        同一条（按 key）一直在、或消失不到 PUSH_AGAIN_S 又出现的不重推；服务重启后的第一轮只记不推。返回推了的文字（测试看）。"""
+        同一条（按 key）一直在、或消失不到 PUSH_AGAIN_S 又出现的不重推；服务重启后的第一轮只记不推。返回推了的文字（测试看）。
+        wait_gone 在推送宽限内（waits.push_held，#669）的先不推也不记：页面上照样列出，满宽限还在才推。"""
         t = time.time() if t is None else t
-        cur = [(k, m) for k, m in C.user_alerts(alerts, keys=True) if not k.startswith("ssh_fail:")]
+        cur = [(k, m) for k, m in C.user_alerts(alerts, keys=True) if not k.startswith("ssh_fail:") and not WT.push_held(k, t)]
         first, seen = self.pushed is None, {k: v for k, v in (self.pushed or {}).items() if v > t - PUSH_AGAIN_S}
         new = [m for k, m in cur if k not in seen]
         self.pushed = seen | {k: t for k, _ in cur}

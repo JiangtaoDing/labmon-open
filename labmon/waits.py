@@ -35,6 +35,8 @@ REWAKE_S = 6 * 3600   # 报过的告警消失后这么久内再出现不再叫�
                       # 同一处的第二件事靠 key 带“这一次”（开跑时刻、PID、归还时刻、借用起点、指令时刻、这一段的起点，#129）分开，不在这里另判
 EACH_TIME = ("failed:",)      # 每次出现都是新的一次、不受 REWAKE_S 挡：删了 .failed 重跑又失败，会话要再处理
 WAIT_GONE_S = 15 * 60         # 项目还有活、这么久没有 wait 来等：会话的 wait 断了，告诉用户（#141）；等这个项目的会话这么久没来就让出（#142）
+WAIT_GONE_PUSH_S = 30 * 60    # wait_gone 推到手机的宽限（#669）：页面照 WAIT_GONE_S 出，会话常在 wait 退出后先和用户讨论一阵才重挂，这么久还没回来才推；
+                              # holder 让出（_claim）仍按 WAIT_GONE_S，不随它延后
 DUP_SHOW_S = 3600             # 别的会话被拦下后，这么久内给用户一条 wait_dup（#142）
 OLD_WID_MAX = 32              # 同一会话里已被新普通 wait 接替的旧实例标识最多留这么多条（#165）
 
@@ -71,6 +73,19 @@ def gone_since(out: Path, t: float | None = None) -> float | None:
     if not started or not isinstance(last, (int, float)) or t - max(last, started) < WAIT_GONE_S:
         return None
     return last
+
+
+def push_held(key: str, t: float | None = None) -> bool:
+    """这条告警此刻先不推手机（#669）：wait_gone:<上次来等的时刻> 离 max(上次来等, 看板启动时刻)（与 gone_since 同一起点）不满 WAIT_GONE_PUSH_S。
+    别的告警、key 里取不出时刻的都不压。压着的不算推过，满宽限那一轮作为新的一条推（serve.Project.push_owner）。"""
+    if not key.startswith("wait_gone:"):
+        return False
+    try:
+        last = float(key.split(":", 1)[1])
+    except ValueError:
+        return False
+    t = time.time() if t is None else t
+    return t - max(last, DP.RUNNING.get("started") or 0) < WAIT_GONE_PUSH_S
 
 
 def _claim(pid: str, sf: Path, sess: str | None, who: str | None, take: bool, mine: bool, t: float, wid: str | None = None) -> None:
