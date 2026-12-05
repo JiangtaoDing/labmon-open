@@ -20,7 +20,7 @@
 
 - `failed:<任务>`：执行 `labmon status` 查看退出码、错误日志位置与日志末尾；若确认是 OOM 被杀（提示中含“同类下次估计抬高”），worker 已自动调整估计值，直接执行 `labmon queue retry <主机|pool> <清单> --project <id> --job <名称>`（或 `--all-failed`）重跑即可，无需手动修改 `vram=` 或更换 tag。若任务在主机续租或换新容器后因缺少 `$LABMON_CACHE` 预热文件/环境而秒挂，说明下游只写了 `after=` 漏写 `needs=` 或未做幂等检查重建——按 [lists.md](lists.md#文件放哪) 补齐 `needs=`（或命令开头幂等重建），再用 `labmon queue retry` 重跑失败任务（如需重跑已完成前置则按需处理前置）。若代码已修复内存/显存泄漏或大幅瘦身、但旧历史尖峰或 OOM 下限仍卡死队首无法先跑出 3 次低峰触发自动滑出，**严禁改名或换 tag 绕开**，请执行 `labmon worker reset-hist <主机|pool|all> --project <id> [--tag <tag>] [--name <任务名或前缀>]`（`--tag` 与 `--name` 至少指定一个）写入时间戳水印，使旧峰值与 OOM 下限在下一轮失效（不删 `usage.jsonl`，不影响时间线、公平份额与时长统计）。
 - `cpu_low:<来源>:<类>`：任务跑满分配核数但 GPU 利用率低（核给少了）。将清单中尚未开跑的同类任务调整为建议的 `cpus=`（不得超过单机配额），确保程序根据环境变量 `$LABMON_CPUS` 设定线程与 DataLoader 进程数。若任务因确定性等原因需锁单线程，可在队列 `.env` 或命令行显式设置 `OMP_NUM_THREADS=1`（或历史已验证加核仍未吃核），worker 会自动抑制 `cpu_low`。
-- `cpu_high:<来源>:<类>`：清单声明的 `cpus=` 远大于实测峰值。运行满 3 次后 worker 会自动按实测记账，**无需修改清单**；若需立刻释放核配额可调小未开跑任务的 `cpus=`。若任务属于“前段 GPU 训练 + 后段纯 CPU 核验”这类多阶段流程，请拆成两行并用 `after=` 串起（后段写 `gpus=0 vram=0`），既不占 GPU 槽位也不互相拉扯核数。
+- `cpu_high:<来源>:<类>`：清单声明的 `cpus=` 远大于实测峰值。运行满 3 次后 worker 会自动按实测记账，**无需修改清单**；若需立刻释放核配额可调小未开跑任务的 `cpus=`。“前段 GPU 训练 + 后段纯 CPU 汇总/核验”的一条命令**不必拆行**：用卡进程退出满 3 分钟后 worker 自动让出显存（[SKILL.md「写清单要点」](SKILL.md#写清单要点)）；仅当后段需要独立重试，或 CPU 配额要另算时，才拆成两行用 `after=` 串起（后段写 `gpus=0 vram=0`）。
 - `noprogress:<任务>:…`：运行超时且一直没有有效进度更新（未输出 `PROGRESS k/N` 或仅停在 `0/1` / `0/N` 未推进到 `k > 0`）；若同时严重超估时且日志连续静默满 `1h / 2h / 4h / 8h`，会按阶梯后缀（`:1h` 等）再次唤醒 `labmon wait`。通过 `labmon status` 确认日志与 CPU 是否活跃：仍在推进则切勿终止，给未开跑的脚本按 [lists.md](lists.md#进度行必须) 补齐随真实 epoch/step 推进的 `PROGRESS k/N`（严禁用外层 shell `PROGRESS 0/1` / `1/1` 假壳应付）；若确认卡死且不再推进，可用 `labmon queue kill` 受控终止并排查，避免继续阻塞依赖或同批等待。
 - `log_silent:<任务>:…`：日志长期无更新（超过配置门槛后按 `1h / 2h / 4h / 8h` 阶梯升级唤醒）。检查是否卡死：若确认卡死可用 `labmon queue kill` 受控终止；若属于阶段性静默，补齐进度行或在项目配置调大 `log_silent_min`。
 - `void:…`：独占任务被打扰作废或被借用方挤掉，worker 已自动重新排队，无需手动删 `.failed`。
@@ -70,9 +70,8 @@
 - `rebalance:<项目>:<目标>:<原主机>/<清单>/<第一行>`：系统推演出更优调度方案。
   1. 通过 `labmon status` 核对最新推演建议；若建议已消失则不处理。
   2. **优先使用 `labmon queue move` 执行挪行**：`labmon queue move --project <id> --from <原主机|pool|pool:<id>>:<原清单> --to <目标主机|pool|pool:<id>>:<目标清单> --job <任务名> [...] [--before <任务名>]`（锁内校验未跑、先写目标再删源绝不丢任务、且自动拦截带未完 `after=` 的逆序插前）。
-  3. 若目标主机尚无相应环境清单（或建议“在同一台上多开一条车道”/“拆到算力池 `pool:<id>`”），优先按建议用 `labmon queue par <主机|pool[:<id>]> <清单> <N>` 调大并行数，或用 `labmon queue new <目标主机|pool[:<id>]> <新清单.txt> --env-from <原清单.txt> --project <id>` 一键新建并登记独立 `QUEUE_STATE` 清单，再用 `labmon queue move --to <目标主机|pool[:<id>]>:<新清单.txt>` 迁入未跑任务。
-     建议写“多开 N 条车道”“同时跑 N 行”时，新清单按并行清单建（`queue new … --par N`，或登记后 `labmon queue par <主机> <新清单> N`），这几行一次摊开同时跑，不要拆成 N 条清单、也不要接在串行清单后面（[workbench.md「挪法建议」](../../docs/workbench.md#挪法建议)，#594）。
-  4. **共有算力池内长清单分流与独占池目标**：池内单条长清单已在某机开跑而同池其他主机空闲时，看板会建议将未跑队尾拆成独立新清单投回 `pool:<id>`（由算力池自动即时落机到空闲机）；目标属于独占共有池时，无论新建还是追加到已有池清单，**一律以 `pool` / `pool:<id>` 作为命令目标**（如 `--to pool:<id>:<清单>`），不要直接向独占池物理机下单。
+  3. **先看目标是不是开了共享队列的算力池**（`labmon worker status pool[:<id>]` 的「调度方式」一行）：开了的话池内不会出拆分建议，建议只涉及池外主机，按建议把没人领的行挪过去，或把借来主机上没开跑的行挪回池里的共享清单，不拆零碎清单；`par=N` 是全池合计，要多跑就调 `labmon queue par`（见 [SKILL.md「交给算力池」](SKILL.md#交给算力池)）。
+  4. **池没开共享队列、或目标是普通主机时**：目标主机尚无相应环境清单（或建议“在同一台上多开一条车道”/“拆到算力池 `pool:<id>`”）时，优先按建议用 `labmon queue par <主机|pool[:<id>]> <清单> <N>` 调大并行数，或用 `labmon queue new <目标主机|pool[:<id>]> <新清单.txt> --env-from <原清单.txt> --project <id>` 一键新建并登记独立 `QUEUE_STATE` 清单，再用 `labmon queue move --to <目标主机|pool[:<id>]>:<新清单.txt>` 迁入未跑任务。建议写“多开 N 条车道”“同时跑 N 行”时，新清单按并行清单建（`queue new … --par N`，或登记后 `labmon queue par <主机> <新清单> N`），这几行一次摊开同时跑，不要拆成 N 条清单、也不要接在串行清单后面（[workbench.md「挪法建议」](../../docs/workbench.md#挪法建议)，#594）。池内单条长清单已在某机开跑而同池其他主机空闲时，看板会建议把未跑队尾拆成独立新清单投回 `pool:<id>`；目标属于独占共有池时，无论新建还是追加到已有池清单，**一律以 `pool` / `pool:<id>` 作为命令目标**（如 `--to pool:<id>:<清单>`），不要直接向独占池物理机下单。
   5. 涉及跨机拷贝大文件时综合权衡耗时；若决定不采纳，向用户说明原因。
 - `rebalance:<项目>:room:<主机>`：相关主机算力未吃满，运行 `fit --list` 并将排队任务分散至空闲主机。
 - `rebalance:<项目>:est`：队首缺失时长估计导致无法推演，补齐 `est_min=`。

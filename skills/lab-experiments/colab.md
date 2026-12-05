@@ -5,12 +5,13 @@
 **职责分工（硬边界）**：
 - **labmon 只做轻量监控与按用户隔离的个人额度展示**：接收 `labmon_ephemeral.py` 的心跳、画统一时间线、发 `labmon wait` 唤醒、按用户是否用过 Colab 自动展示本人 CU 摘要。
 - **绝不**把个人 Google OAuth 凭据交给看板、**绝不**让看板替用户抢卡、**绝不**把 labmon 当代码同步或文件传输服务。抢卡、挂载 Drive、环境与数据准备、断连续跑与停机收尾全部由实验会话按本指南完成。
+- **要人动手的节点先通知**：`colab login`、抢卡降级是否允许的确认、`colab drivemount` 浏览器授权、rclone 一次性授权这类只有用户能做的步骤，除了在对话里说，同时按 [SKILL「主动通知用户」](SKILL.md#主动通知用户)发 `labmon notify send`（说清要用户做什么），免得用户没盯着聊天窗口而干等。
 
 ---
 
 ## 1. 无头透明工作流（首选：`google-colab-cli`）
 
-优先使用官方 `google-colab-cli`（`colab` 命令）在终端无头操作 Colab，**浏览器 Notebook 仅作兜底**。完整闭环按以下 6 步执行：
+优先使用官方 `google-colab-cli`（`colab` 命令）在终端无头操作 Colab，**浏览器 Notebook 仅作兜底**（[附录 B](#附录-b浏览器-notebook-兜底接入)）。完整闭环按以下 6 步执行：
 
 ### 步骤 1：分流决策、开卡前登记核对 + 查余额并顺手推个人摘要
 1. 先看实验室卡况（`labmon status` / `labmon host list`）：仅当实验室 GPU 排队拥堵、需要 A100/L4/TPU 突发算力或短跑消融时才分流到 Colab；长周期多卡训练仍优先实验室主机。
@@ -24,53 +25,8 @@
    ```
    若本机未装或未登录 `google-colab-cli`，命令会返回非零并打印安装/登录指引（`colab login`）。若同步后检测到本机活跃实例数大于看板当前在线临时主机数，命令会在终端追加一行提示，引导用下文步骤 5 的 `labmon_ephemeral.py attach` 零中断补挂监控。也可在看板侧栏「Colab」子页或总览「我的 Colab → 管理」抽屉查看在线实例与近期用量。
 
-#### 可选：本机定时自动刷新 CU 摘要（每 15 分钟）
-- **原理与红线**：Google / Colab OAuth 凭据绝不上传看板，看板服务端无法代查个人余额；超过 30 分钟未同步时，总览会提示「快照已过时」。在个人本机配一个每 15 分钟（900 秒，小于 30 分钟过时阈值）执行一次 `labmon colab sync` 的轻量系统定时任务，即可在电脑开机期间自动保持余额、速率与活跃实例数常新（单次仅几百毫秒，零常驻内存，断网或未登录时静默退出不弹窗）。
-- **实验会话行为**：当用户首次使用 Colab、执行 `labmon colab sync` 或询问总览 Colab 余额为何不会自动刷新 / 提示快照过时时，主动提示该做法，经用户同意后顺手为其本机配好对应平台的定时任务（配置前用 `command -v labmon` 与 `command -v colab` 确认实际可执行路径）。
-- **macOS（`launchd`）**：写入 `~/Library/LaunchAgents/com.labmon.colab-sync.plist`（将 `/path/to/labmon`、`/path/to/colab` 与 `PATH` 中的目录替换为本机实际路径；`PATH` **务必包含 `/usr/sbin:/sbin`**，因为 Python `urllib`/`requests` 自动感知 macOS 系统代理依赖 `/usr/sbin/scutil`，缺少它会导致无代理直连 Google 报 TLS EOF；同时可传 `--colab-bin` 双保险）：
-  ```xml
-  <?xml version="1.0" encoding="UTF-8"?>
-  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-  <plist version="1.0">
-  <dict>
-    <key>Label</key><string>com.labmon.colab-sync</string>
-    <key>ProgramArguments</key>
-    <array>
-      <string>/path/to/labmon</string>
-      <string>colab</string>
-      <string>sync</string>
-      <string>--colab-bin</string>
-      <string>/path/to/colab</string>
-    </array>
-    <key>EnvironmentVariables</key>
-    <dict>
-      <key>PATH</key><string>/path/to/labmon-bin:/path/to/colab-bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    </dict>
-    <key>StartInterval</key><integer>900</integer>
-    <key>RunAtLoad</key><true/>
-    <key>ProcessType</key><string>Background</string>
-    <key>LowPriorityIO</key><true/>
-  </dict>
-  </plist>
-  ```
-  启用与卸载：
-  ```bash
-  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.labmon.colab-sync.plist
-  # 卸载：
-  launchctl bootout "gui/$(id -u)/com.labmon.colab-sync" && rm -f ~/Library/LaunchAgents/com.labmon.colab-sync.plist
-  ```
-- **Linux（`cron` 或 `systemd --user`）**：若环境需代理访问 Google，请一并在 `crontab` 或 `Service` 单元中按需注入 `https_proxy` / `http_proxy` / `ALL_PROXY` 环境变量。
-  - `crontab -e` 加入一行（补齐 `labmon` 与 `colab` 所在 `PATH`）：
-    ```cron
-    */15 * * * * PATH=/path/to/labmon-bin:/path/to/colab-bin:/usr/local/bin:/usr/bin:/bin labmon colab sync >/dev/null 2>&1
-    ```
-  - 或在 `~/.config/systemd/user/` 建 `labmon-colab-sync.service`（`Type=oneshot`，`ExecStart=/path/to/labmon colab sync`）与 `labmon-colab-sync.timer`（`OnUnitActiveSec=15min`、`OnBootSec=1min`），执行 `systemctl --user enable --now labmon-colab-sync.timer`。
-- **Windows（计划任务）**：
-  ```powershell
-  schtasks /Create /TN "LabmonColabSync" /SC MINUTE /MO 15 /TR "cmd /c labmon colab sync >NUL 2>&1" /F
-  # 卸载：
-  schtasks /Delete /TN "LabmonColabSync" /F
-  ```
+#### 可选：本机定时自动刷新 CU 摘要
+- 总览提示「快照已过时」或用户问余额为何不自动刷新时，经用户同意为本机配每 15 分钟一次的 `labmon colab sync`，模板（launchd、cron、systemd、Windows 计划任务）见文末[附录 A](#附录-a本机定时自动刷新-cu-摘要)。
 
 ### 步骤 2：规格选择与本机后台静默轮询抢卡（防空烧与防卡死）
 1. 开抢前先确认已完成步骤 1 的项目登记（`monitor.toml` 已 `labmon project push`）并备好 `LABMON_URL` / `LABMON_TOKEN`；按任务显存需求选目标规格（例如 `A100` / `L4` / `G4` / `T4`，或 TPU `v6e-1`），**开抢前必须先询问用户确认**是否允许按阶梯降级（如 `A100` → `L4`/`G4`）或回退实验室队列，不得未经用户同意擅自降级。
@@ -83,7 +39,7 @@
 
 ### 步骤 3：多实例并发隔离（`--config` + `-s`）
 同时开多台 Colab 跑不同 seed / 消融时，务必做到**三层隔离**：
-1. **CLI 会话隔离**：每个并发实例使用独立的 `--config <dir>` 与独立会话标识 `-s <session>`（避免复用同一个本地配置状态互相顶掉连接）。
+1. **CLI 会话隔离**：每个并发实例使用独立的 `--config <会话状态文件.json>`（会话状态 JSON 文件路径，缺省 `~/.config/colab-cli/sessions.json`，不是目录）与独立会话标识 `-s <session>`（避免复用同一个本地配置状态互相顶掉连接）。
 2. **看板与任务隔离**：不同实例分配不同 `--host-id`（如 `colab-l4-01`、`colab-l4-02`，不与 `hosts.toml` 重名，单项目最多 5 台同时在线）与不同 `--job`（如 `exp1_s0`、`exp1_s1`）。
 3. **产物目录隔离**：每个任务独占 `--artifact-dir` 子目录（`projects/<proj>/runs/<job_id>/`）；若误在两台实例跑了同一 `--job`，看板会立即返回 `warnings: ["duplicate_job:<job_id>"]` 并触发 `ephemeral_dup:` 告警——**立刻停掉多余实例**。
 
@@ -195,6 +151,8 @@
    - **推荐做法**：常规情况优先保持 `colab exec` 前台附着执行（必要时本机另挂 `labmon wait`）；若确需后台脱离启动并配合 `labmon wait`，由实验会话在本机另附极低频（如每 5 分钟一次）的轻量无副作用 `colab exec` 维持该 session 的 kernel 活跃。低频 `colab exec` 保活应与 `labmon wait` 分别独立运行，不要在同一个 Python 保活脚本中嵌套拉起 `labmon wait`（确需脚本编排须透传固定 `LABMON_SESSION`，见 [sessions.md](sessions.md)）。
    - **护栏约束**：严禁高频轮询刷 `colab exec` 触发平台风控；任务结束、异常退出或 `labmon wait` 返回后，**必须立即终止该本机 keepalive** 并核实 `colab stop` 与活跃实例数归零，避免空烧计算单元。
 
+10. **阶段标注（抢卡/拉数据期间防误报）**：抢卡或拉取权重、数据准备阶段可传 `--phase staging`（或在脚本日志打印 `PHASE staging` / `PHASE running` 动态切换）；非 `running` 阶段自动暂停 `noprogress` 告警与 ETA 推演并展示阶段标签。
+
 ### 步骤 6：断连续跑、网页远程安全停机与强制 `colab stop` 收尾
 1. **断连 / 被回收后续跑**：超过 180s 无心跳看板自动标 `down`、把残留 `running` 结转 `failed` 并触发 `ephemeral_down:`（含 `artifact_dir`）唤醒 `labmon wait`。开新实例、挂载 Drive、核对 `<artifact_dir>/ckpt.pt` 完整性后，用相同 `--job` / `--artifact-dir` 和 `--resume` 续跑即可。
 2. **24h 截止屏障、临期预警与客户端剩余时间检查**：
@@ -244,7 +202,7 @@
           --data /content/work/data \
           --out /content/work/runs/exp1_short
    ```
-2. 本地 `labmon wait` 返回完成后，立即在宽限期内用 `colab pull` 把 `/content/work/runs/exp1_short` 拉回本机，确认落盘后再执行 `colab stop` 释放实例并复核活跃数归零。
+2. 本地 `labmon wait` 返回完成后，立即在宽限期内用 `colab download -s <会话> /content/work/runs/exp1_short <本机目录>`（子命令是 `download` / `upload`，没有 pull）拉回本机，确认落盘后再执行 `colab stop` 释放实例并复核活跃数归零。
 3. **大产物（百 MB 级以上）与高价卡省 CU 提示**：A100/H100 等高单价实例产出较大时，宽限期内本机直拉既占卡计费又易因网络波动耗尽宽限或超时。优先改用下文「免交互同步（rclone）」在远端速传云端后直接配 `--unassign` 立刻停卡，本机随后慢拉；若仍走 `--unassign-delay` 宽限直拉，建议先拆包并按**目标文件字节持续增长（stall-only）**等待（仅长时间无增量时判停），避免固定总时长超时误杀正常传输。
 
 ### 长任务与大产物免交互同步（多实例/跨 VM 首选）
@@ -377,7 +335,57 @@ def save_ckpt_atomic(state, path: pathlib.Path):
 
 ---
 
-## 4. 兜底方案：浏览器 Notebook 接入
+## 附录 A：本机定时自动刷新 CU 摘要
+- **原理与红线**：Google / Colab OAuth 凭据绝不上传看板，看板服务端无法代查个人余额；超过 30 分钟未同步时，总览会提示「快照已过时」。在个人本机配一个每 15 分钟（900 秒，小于 30 分钟过时阈值）执行一次 `labmon colab sync` 的轻量系统定时任务，即可在电脑开机期间自动保持余额、速率与活跃实例数常新（单次仅几百毫秒，零常驻内存，断网或未登录时静默退出不弹窗）。
+- **实验会话行为**：当用户首次使用 Colab、执行 `labmon colab sync` 或询问总览 Colab 余额为何不会自动刷新 / 提示快照过时时，主动提示该做法，经用户同意后顺手为其本机配好对应平台的定时任务（配置前用 `command -v labmon` 与 `command -v colab` 确认实际可执行路径）。
+- **macOS（`launchd`）**：写入 `~/Library/LaunchAgents/com.labmon.colab-sync.plist`（将 `/path/to/labmon`、`/path/to/colab` 与 `PATH` 中的目录替换为本机实际路径；`PATH` **务必包含 `/usr/sbin:/sbin`**，因为 Python `urllib`/`requests` 自动感知 macOS 系统代理依赖 `/usr/sbin/scutil`，缺少它会导致无代理直连 Google 报 TLS EOF；同时可传 `--colab-bin` 双保险）：
+  ```xml
+  <?xml version="1.0" encoding="UTF-8"?>
+  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+  <plist version="1.0">
+  <dict>
+    <key>Label</key><string>com.labmon.colab-sync</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>/path/to/labmon</string>
+      <string>colab</string>
+      <string>sync</string>
+      <string>--colab-bin</string>
+      <string>/path/to/colab</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>PATH</key><string>/path/to/labmon-bin:/path/to/colab-bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StartInterval</key><integer>900</integer>
+    <key>RunAtLoad</key><true/>
+    <key>ProcessType</key><string>Background</string>
+    <key>LowPriorityIO</key><true/>
+  </dict>
+  </plist>
+  ```
+  启用与卸载：
+  ```bash
+  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.labmon.colab-sync.plist
+  # 卸载：
+  launchctl bootout "gui/$(id -u)/com.labmon.colab-sync" && rm -f ~/Library/LaunchAgents/com.labmon.colab-sync.plist
+  ```
+- **Linux（`cron` 或 `systemd --user`）**：若环境需代理访问 Google，请一并在 `crontab` 或 `Service` 单元中按需注入 `https_proxy` / `http_proxy` / `ALL_PROXY` 环境变量。
+  - `crontab -e` 加入一行（补齐 `labmon` 与 `colab` 所在 `PATH`）：
+    ```cron
+    */15 * * * * PATH=/path/to/labmon-bin:/path/to/colab-bin:/usr/local/bin:/usr/bin:/bin labmon colab sync >/dev/null 2>&1
+    ```
+  - 或在 `~/.config/systemd/user/` 建 `labmon-colab-sync.service`（`Type=oneshot`，`ExecStart=/path/to/labmon colab sync`）与 `labmon-colab-sync.timer`（`OnUnitActiveSec=15min`、`OnBootSec=1min`），执行 `systemctl --user enable --now labmon-colab-sync.timer`。
+- **Windows（计划任务）**：
+  ```powershell
+  schtasks /Create /TN "LabmonColabSync" /SC MINUTE /MO 15 /TR "cmd /c labmon colab sync >NUL 2>&1" /F
+  # 卸载：
+  schtasks /Delete /TN "LabmonColabSync" /F
+  ```
+
+---
+
+## 附录 B：浏览器 Notebook 兜底接入
 
 仅在 `google-colab-cli` 不可用或需要交互式调试时退回浏览器 Notebook：
 
