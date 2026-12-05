@@ -1570,20 +1570,26 @@ class EphemeralTracker:
         """在线心跳（closing=False）的唯一发送入口（#577）：后台心跳循环、run / batch / attach 的立即上报（阶段切换、换任务、
         单条结束）、失败保修期、重发到确认与 colab relay 主循环都走这里。
 
-        墙钟上限只在这里定：每个入口各给一次 push_timeout（主备入口都轮得到一遍，不含载荷里的同步采样），within 给定时不超过调用方剩余时间；
+        墙钟预算契约只在这里定（push_once 照办）：
+        - 发送预算 B = push_timeout × 入口数（主备入口各轮得到一次）。从调用开始算，等锁用掉的从 B 里扣；
+          载荷里的同步采样（nvidia-smi 慢时走满自身超时）不算进 B，采完 B 剩多少就还能发多久。
+        - within（失败保修期、交棒确认、同名重跑前重发的剩余时间）是从调用开始算的绝对截止：等锁、采样、发送都从里面扣，
+          上面按 B 算出的截止再被它封顶，所以采样慢时宁可这一跳不发也不越过调用方的截止；等完锁已没剩余时间就连采样也不做。
+          采样一旦开始不中途打断，最多越过采样自身的超时（nvidia-smi 8 秒）。
         看板慢响应、慢 DNS 都不会卡住调用方（经 _call_poster_bounded）。换入口重发由 push_once 按 self.urls 轮换（备用看板的 409 照下一个入口试），
         relay 也把 client.toml 的各入口交给这里，不靠 client 自己的切换。
         """
-        budget = self.push_timeout * max(1, len(self.urls))
-        if within is not None:
-            budget = min(budget, float(within))
-        return self.push_once(closing=False, budget_s=max(0.05, budget), allow_finished=allow_finished)
+        until = None if within is None else time.monotonic() + max(0.0, float(within))
+        return self.push_once(
+            closing=False, budget_s=self.push_timeout * max(1, len(self.urls)), until=until, allow_finished=allow_finished
+        )
 
     def push_once(
         self,
         *,
         closing: bool = False,
         budget_s: Optional[float] = None,
+        until: Optional[float] = None,
         allow_finished: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
         if not closing and budget_s is None:            # 在线心跳的墙钟上限只在 heartbeat 定（#577）：不带预算的调用也经它
@@ -1607,7 +1613,8 @@ class EphemeralTracker:
                 )
                 return 0, {"error": "degraded_lock_timeout"}
         else:
-            deadline = start_mono + max(0.05, float(budget_s))
+            net_budget = max(0.05, float(budget_s))     # 在线心跳：契约见 heartbeat
+            deadline = start_mono + net_budget if until is None else min(start_mono + net_budget, until)
             lock_wait = max(0.0, deadline - time.monotonic())
             if not self._push_lock.acquire(timeout=lock_wait):
                 print(
@@ -1620,6 +1627,8 @@ class EphemeralTracker:
         try:
             if not closing and self._finished and not allow_finished:
                 return 0, {}
+            if until is not None and until - time.monotonic() <= 0.05:   # 等锁已用完调用方的剩余时间：不再采样、不发
+                return 0, {"error": "调用方剩余时间已用完"}
             degraded = self._is_degraded()
             if closing and degraded and budget_s is None:
                 deadline = min(deadline, time.monotonic() + self.degraded_budget) if deadline is not None else (
@@ -1627,8 +1636,10 @@ class EphemeralTracker:
                 )
             build_t0 = time.monotonic()
             payload, acks = self._build_payload_acks(closing=closing)
-            if not closing and deadline is not None:    # 只补回同步采样（nvidia-smi 慢）用掉的时间；等锁已用的仍从预算里扣
-                deadline += time.monotonic() - build_t0
+            if not closing:                             # 同步采样不算发送预算（等锁已用的仍扣），再按调用方截止封顶
+                deadline = start_mono + net_budget + (time.monotonic() - build_t0)
+                if until is not None:
+                    deadline = min(deadline, until)
             retries = (1 if degraded else FINISH_RETRIES) if closing else 1
             per_try_timeout = (self.degraded_timeout if degraded else self.finish_timeout) if closing else self.push_timeout
             n_urls = len(self.urls)

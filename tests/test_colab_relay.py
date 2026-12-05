@@ -412,6 +412,86 @@ class TestHeartbeatEntry(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertLess(elapsed, 0.75, "等锁时间没算进预算：调用方剩余时间上限失效")
 
+    @staticmethod
+    def _slow_sampler(delay, calls=None):
+        slow = mock.Mock(**{"cpu_pct.return_value": None, "mem.return_value": None, "storage.return_value": [],
+                            "cpu_count.return_value": 2.0})
+        slow.gpus.side_effect = lambda: ((calls.append(1) if calls is not None else None), time.sleep(delay), [])[2]
+        return slow
+
+    def _blocking_tracker(self, sampler, posted=None, **kw):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def poster(url, token, payload, timeout=8.0):
+            if posted is not None:
+                posted.append((time.monotonic(), payload.get("closing")))
+            release.wait(5.0)
+            return 200, {"ok": True}
+
+        tr = self._tracker(["http://a"], poster, sampler=sampler, **kw)
+        with tr._lock:
+            tr._last_sample_t = None                                # 采样已过期：这一跳要先同步采样
+        return tr
+
+    def test_explicit_within_counts_sampling_time(self):
+        """within 是从调用开始算的绝对截止：同步采样用掉的时间也从里面扣，不补回（7f10b99 补回了，约 0.6 秒才返回）。"""
+        tr = self._blocking_tracker(self._slow_sampler(0.25), push_timeout=2.0)
+        t0 = time.monotonic()
+        code, _ = tr.heartbeat(within=0.35)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(code, 0)
+        self.assertLess(elapsed, 0.5, "显式剩余时间没扣同步采样：越过调用方截止时间还在等网络")
+
+    def test_within_longer_than_send_budget_keeps_send_after_sampling(self):
+        """within 比发送预算宽时：采样不吃发送预算（采完照样发），但整次调用仍不越过 within。"""
+        posted: list = []
+        tr = self._blocking_tracker(self._slow_sampler(0.4), posted, push_timeout=0.4)
+        t0 = time.monotonic()
+        tr.heartbeat(within=0.6)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(len(posted), 1, "采样后剩余的调用方时间里没发这一跳")
+        self.assertLess(elapsed, 0.72, "采样耗时补回后越过了调用方截止")
+
+    def test_lock_wait_exhausting_within_skips_sampling(self):
+        """等在途心跳释放锁已用完调用方剩余时间：不再同步采样（采样会把调用拖过截止），也不发。"""
+        calls: list = []
+        tr = self._blocking_tracker(self._slow_sampler(0.3, calls), push_timeout=2.0)
+        calls.clear()                                               # 建 tracker 时探测过一次 GPU
+        tr._push_lock.acquire()
+        threading.Timer(0.42, tr._push_lock.release).start()
+        t0 = time.monotonic()
+        code, _ = tr.heartbeat(within=0.45)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [], "截止已到还在同步采样")
+        self.assertLess(elapsed, 0.6)
+
+    def test_fail_grace_releases_on_time_with_slow_sampling(self):
+        """失败保修期（fail_grace=0.3）：采样与看板都慢时，保修期的心跳不越过截止，到点就发终态（7f10b99 约 0.53 秒）。"""
+        posted: list = []
+        tr = self._blocking_tracker(self._slow_sampler(0.22), posted, fail_grace=0.3, finish_budget=0.2,
+                                    degraded_budget=0.2, finish_lock_wait=0.2, degraded_lock_wait=0.2)
+        tr.begin_next_job("j1", push=False)
+        t0 = time.monotonic()
+        with mock.patch("sys.stderr"):
+            tr.finish(ok=False, rc=1)
+        closing_at = [t for t, c in posted if c]
+        self.assertTrue(closing_at, "保修期满没发终态")
+        self.assertLess(closing_at[0] - t0, 0.45, "保修期心跳越过了保修截止，实例晚放")
+
+    def test_push_until_acked_stays_within_finish_budget(self):
+        """交棒确认 / 同名重跑前的重发到确认：采样慢、看板慢时整段不越过收尾预算（7f10b99 首跳就补回采样耗时越界）。"""
+        tr = self._blocking_tracker(self._slow_sampler(0.3), push_timeout=0.4, finish_budget=0.5, degraded_budget=0.5)
+        with tr._lock:
+            tr._unacked["j1"] = 1
+        t0 = time.monotonic()
+        with mock.patch("sys.stderr"):
+            ok = tr._push_until_acked()
+        elapsed = time.monotonic() - t0
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 0.62, "重发到确认越过了收尾预算")
+
 
     def test_slow_board_inflight_threads_bounded_by_entries(self):
         """看板持续慢速返回：超时放弃的请求没回收前，同一入口不再起新请求（跳过、算一次失败），在途线程数不超过入口数。"""
