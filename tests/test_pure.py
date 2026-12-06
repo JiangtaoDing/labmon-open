@@ -357,6 +357,142 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertEqual((h["ngpu"], h["est_min"], h["vram"], h["deps"]), (1, 30.0, 8.0, ["p0"]))
         self.assertIs(LE._load_worker_pure(), P)
 
+    def test_phase_unique_parse_read_and_aggregate(self):
+        """#786：唯一 PHASE 解析、逆向日志读取与多路汇总由 worker/pure.py 统一实现。"""
+        import tempfile
+        from pathlib import Path
+        from labmon import colab_relay as CR
+        from labmon import ephemeral as EP
+        from labmon import labmon_ephemeral as LE
+
+        self.assertIn("postprocess", P.PHASES)
+        self.assertIs(EP.PHASES, P.PHASES)
+        self.assertIs(EP.PHASE_SET, P.PHASE_SET)
+        self.assertEqual(P.parse_phase("PHASE postprocess packing tar"), "postprocess")
+        self.assertEqual(LE.parse_phase("PHASE postprocess"), "postprocess")
+        self.assertEqual(EP.normalize_phase("POSTPROCESS"), "postprocess")
+        self.assertEqual(LE.normalize_phase(" postprocess "), "postprocess")
+        self.assertIsNone(P.parse_phase("[info] PHASE postprocess"))
+        self.assertIsNone(P.parse_phase("PHASE POSTPROCESS"))
+        self.assertIsNone(P.parse_phase("PHASE unknown"))
+        with self.assertRaises(ValueError):
+            P.normalize_phase("unknown")
+        with self.assertRaises(EP.EphemeralError):
+            EP.normalize_phase("unknown")
+
+        # colab_relay.remote_source 必须直接打包 worker/pure.py 的 parse_phase 与含 postprocess 的 PHASE_RE
+        src = CR.remote_source()
+        self.assertIn("def parse_phase(", src)
+        self.assertIn("postprocess", src)
+
+        # read_log_phase：支持长日志逆向回溯、\\r 进度条、忽略 grace、不串上一次重试分隔行前的旧 PHASE
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "exp1.log"
+            lf.write_text(
+                "===== 2026-12-07 01:00:00 开始（a1）=====\n"
+                "PHASE postprocess old attempt\n"
+                "===== 2026-12-07 02:00:00 开始（a2）=====\n"
+                "step 1\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(P.read_log_phase(str(lf)))
+
+            # 本次开跑打了 PHASE postprocess，随后跟超长输出与 \r 进度条（远超小块 block_bytes=256）
+            big_tail = ("tick " + "x" * 120 + "\r") * 30 + "PHASE grace ignored\n"
+            lf.write_text(
+                "===== 2026-12-07 02:00:00 开始（a2）=====\n"
+                "PHASE staging\n"
+                "PHASE running\n"
+                "PHASE postprocess verify and tar\n"
+                + big_tail,
+                encoding="utf-8",
+            )
+            self.assertEqual(P.read_log_phase(str(lf), block_bytes=256), "postprocess")
+
+            # 后续切回 PHASE running 后应反映最新阶段
+            with lf.open("a", encoding="utf-8") as fh:
+                fh.write("\nPHASE running resume gpu\n")
+            self.assertEqual(P.read_log_phase(str(lf), block_bytes=256), "running")
+
+        # aggregate_phases：多路混排含 running 必返回 running；全非 running 且含 postprocess 返回 postprocess
+        self.assertEqual(P.aggregate_phases([]), "running")
+        self.assertEqual(P.aggregate_phases(["postprocess"]), "postprocess")
+        self.assertEqual(P.aggregate_phases(["postprocess", "running"]), "running")
+        self.assertEqual(P.aggregate_phases(["postprocess", None]), "running")
+        self.assertEqual(P.aggregate_phases(["staging", "postprocess"]), "postprocess")
+        self.assertEqual(P.aggregate_phases(["staging", "staging"]), "staging")
+
+    def test_read_log_phase_cached_avoids_rescan_and_handles_append_reset_truncate(self):
+        """#786 审查回归（P1）：未变化日志命中缓存零读盘（含 None 负缓存），追加增量解析，重试与截断正确重置。"""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "train.log"
+            lf.write_text("===== 2026-12-07 01:00:00 开始（a1）=====\nstep 1\n", encoding="utf-8")
+            ph1, ent = P.read_log_phase_cached(str(lf), None)
+            self.assertIsNone(ph1)
+            self.assertIsNotNone(ent)
+
+            # 文件未变：命中负缓存，绝不调用 open 或 read_log_phase
+            with mock.patch("builtins.open", side_effect=AssertionError("未变化文件不应重读磁盘")):
+                ph2, ent2 = P.read_log_phase_cached(str(lf), ent)
+            self.assertIsNone(ph2)
+            self.assertIs(ent2, ent)
+
+            # 追加 PHASE postprocess：只增量读新增字节，不触发整文件 read_log_phase 回扫
+            with lf.open("a", encoding="utf-8") as fh:
+                fh.write("PHASE postprocess packing\n")
+            with mock.patch.object(P, "read_log_phase", side_effect=AssertionError("纯追加不应整文件回扫")):
+                ph3, ent3 = P.read_log_phase_cached(str(lf), ent2)
+            self.assertEqual(ph3, "postprocess")
+
+            # 追加新开跑分隔行：增量重置为 None
+            with lf.open("a", encoding="utf-8") as fh:
+                fh.write("===== 2026-12-07 02:00:00 开始（a2）=====\ninit\n")
+            with mock.patch.object(P, "read_log_phase", side_effect=AssertionError("纯追加不应整文件回扫")):
+                ph4, ent4 = P.read_log_phase_cached(str(lf), ent3)
+            self.assertIsNone(ph4)
+
+            # 截断重写：自动回退全扫并更新结果
+            lf.write_text("PHASE staging\n", encoding="utf-8")
+            ph5, ent5 = P.read_log_phase_cached(str(lf), ent4)
+            self.assertEqual(ph5, "staging")
+
+            # #786 审查回归（P2）：首次建立缓存时恰好停在半行 `PHASE run`，随后追加 `ning\ntraining\n` 必须正确切到 running
+            lf2 = Path(td) / "split_init.log"
+            lf2.write_text("PHASE staging\nPHASE run", encoding="utf-8")
+            ph_s1, ent_s1 = P.read_log_phase_cached(str(lf2), None)
+            self.assertEqual(ph_s1, "staging")
+            with lf2.open("a", encoding="utf-8") as fh:
+                fh.write("ning\ntraining output\n")
+            with mock.patch.object(P, "read_log_phase", side_effect=AssertionError("纯追加不应整文件回扫")):
+                ph_s2, ent_s2 = P.read_log_phase_cached(str(lf2), ent_s1)
+            self.assertEqual(ph_s2, "running")
+
+            # 增量追加遇半行 `PHASE post` -> 再追加 `process\n` 正确切换
+            with lf2.open("a", encoding="utf-8") as fh:
+                fh.write("PHASE post")
+            ph_s3, ent_s3 = P.read_log_phase_cached(str(lf2), ent_s2)
+            self.assertEqual(ph_s3, "running")
+            with lf2.open("a", encoding="utf-8") as fh:
+                fh.write("process\n")
+            ph_s4, ent_s4 = P.read_log_phase_cached(str(lf2), ent_s3)
+            self.assertEqual(ph_s4, "postprocess")
+
+            # 末尾超长无换行行（> 4 KiB）：推进 offset 至文件尾，不每轮重读整段
+            lf3 = Path(td) / "long_line.log"
+            lf3.write_text("PHASE staging\n" + ("a" * 4096), encoding="utf-8")
+            ph_l1, ent_l1 = P.read_log_phase_cached(str(lf3), None)
+            self.assertEqual(ph_l1, "staging")
+            self.assertEqual(ent_l1["offset"], lf3.stat().st_size)
+            with lf3.open("a", encoding="utf-8") as fh:
+                fh.write("b" * 2048)
+            ph_l2, ent_l2 = P.read_log_phase_cached(str(lf3), ent_l1)
+            self.assertEqual(ph_l2, "staging")
+            self.assertEqual(ent_l2["offset"], lf3.stat().st_size)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -834,11 +834,12 @@ const hostShort = (h, {top = false} = {}) => h.pool || h.eph_spec ? h.label || "
 const ephemeralSpec = h => String(h?.spec || h?.accel || "未知规格");
 // 临时实例已关闭（离线或已释放，#674）：项目页时间线上不再单占一行，历史任务按 ephemeralSpec 归组（工作台的 hosts 里已经只有在线的，#677）
 const ephemeralClosed = h => !!(isEphemeralHost(h) && !(h.worker_up ?? h.ok));
-// 临时主机阶段元数据与唯一判定（两页共用，#576）：provisioning/staging/running/grace
+// 临时主机阶段元数据与唯一判定（两页共用，#576、#786）：provisioning/staging/running/postprocess/grace
 const EPHEMERAL_PHASES = {
   provisioning: {label: "抢卡中", badgeCls: "b-warn", tip: "临时主机正在抢卡/分配实例，暂停 noprogress 告警与 ETA 推演"},
   staging:      {label: "准备中", badgeCls: "b-warn", tip: "临时主机正在拉取数据/权重或安装依赖，暂停 noprogress 告警与 ETA 推演"},
   running:      {label: "运行中", badgeCls: "b-ok",   tip: "临时主机正式运行中，按进度推演 ETA 与判定停滞"},
+  postprocess:  {label: "收尾中", badgeCls: "b-info", tip: "任务显式声明进入 CPU 收尾阶段（如核验/打包），20 分钟内豁免 gpu_idle 并暂停 noprogress 与 ETA 推演；超时后恢复 gpu_idle 告警"},
   grace:        {label: "保修中", badgeCls: "b-warn", tip: "临时主机处于失败热停保修期，暂停 noprogress 告警与 ETA 推演"},
 };
 function ephemeralPhase(obj) {
@@ -947,6 +948,9 @@ function hostState(h, now) {
     const ph = ephemeralPhase(h);
     if (ph && ph.key !== "running") {
       const ageLine = h?.age != null ? `\n${Math.round(h.age)} 秒前上报` : "";
+      if (ph.key === "postprocess") {
+        return {code: "run", label: "在跑", cls: ph.badgeCls, dot: "var(--ok)", detail: ph.label, kind: "phase", phase: ph.key, tip: `${ph.tip}${ageLine}`};
+      }
       return {code: "prep", label: "准备中", cls: ph.badgeCls, dot: "var(--warn)", detail: ph.label, kind: "phase", phase: ph.key, tip: `${ph.tip}${ageLine}`};
     }
   }

@@ -600,6 +600,153 @@ class ColabAlertsTest(unittest.TestCase):
             f"interval=180s 连续空转 6 分钟应触发 gpu_idle，实际：{snap['alerts']}",
         )
 
+    def test_postprocess_exempts_within_hard_cap_and_alerts_after_cap(self):
+        """#786：显式 postprocess 收尾阶段在 20 分钟硬上限内豁免 gpu_idle，超过 20 分钟当轮立即恢复 gpu_idle 告警并提示超时。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+
+        # t=0：先正常训练 GPU 90%
+        _push_colab(
+            hid="colab-pp", label="Colab A100 PP", accel="A100", cu_rate=11.8,
+            gpu_util=90.0, phase="running", job_id="j_pp", t=T0,
+        )
+        _build_with_ephemeral(cfg, out_dir, "colab-pp", t=T0)
+
+        # t=60 ~ t=1140（收尾持续 18 分钟 < 20 分钟硬上限）：GPU 0% 绝不误报 gpu_idle，且暂停 noprogress
+        for dt in (60, 360, 660, 960, 1140):
+            _push_colab(
+                hid="colab-pp", label="Colab A100 PP", accel="A100", cu_rate=11.8,
+                gpu_util=0.0, phase="postprocess", job_id="j_pp", t=T0 + dt,
+            )
+            snap = _build_with_ephemeral(cfg, out_dir, "colab-pp", t=T0 + dt)
+            self.assertFalse(
+                any(a["key"].startswith("gpu_idle:colab-pp:") for a in snap["alerts"]),
+                f"收尾期第 {(dt - 60) // 60} 分钟不应误报 gpu_idle：{snap['alerts']}",
+            )
+            self.assertFalse(any(a["key"].startswith("noprogress:") for a in snap["alerts"]))
+
+        # t=1260（收尾满 20 分钟，1260 - 60 = 1200s >= POSTPROCESS_MAX_S）：当轮立即恢复常规 gpu_idle 告警
+        _push_colab(
+            hid="colab-pp", label="Colab A100 PP", accel="A100", cu_rate=11.8,
+            gpu_util=0.0, phase="postprocess", job_id="j_pp", t=T0 + 1260,
+        )
+        snap_over = _build_with_ephemeral(cfg, out_dir, "colab-pp", t=T0 + 1260)
+        gi = [a for a in snap_over["alerts"] if a["key"].startswith("gpu_idle:colab-pp:")]
+        self.assertEqual(len(gi), 1, f"收尾超 20 分钟应立刻恢复 gpu_idle 告警：{snap_over['alerts']}")
+        self.assertEqual(gi[0]["to"], "both")
+        self.assertIn("收尾阶段（postprocess）已持续", gi[0]["msg"])
+        self.assertIn("超过 20 分钟上限", gi[0]["msg"])
+
+    def test_postprocess_return_to_running_resets_work_since_and_timer(self):
+        """#786：从 postprocess 正常切回 running 时清零收尾计时并重置 work_since，不拿收尾期低利用率历史立刻误报。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+        for dt in (0, 300, 600):
+            _push_colab(
+                hid="colab-ppr", label="Colab A100 PPR", accel="A100", cu_rate=11.8,
+                gpu_util=0.0, phase="postprocess", job_id="j_ppr", t=T0 + dt,
+            )
+            _build_with_ephemeral(cfg, out_dir, "colab-ppr", t=T0 + dt)
+
+        # t=660 切回 running（第 0 秒 GPU 仍在加载）：不应被收尾期的 0% 历史立刻顶锅
+        _push_colab(
+            hid="colab-ppr", label="Colab A100 PPR", accel="A100", cu_rate=11.8,
+            gpu_util=0.0, phase="running", job_id="j_ppr", t=T0 + 660,
+        )
+        snap_back = _build_with_ephemeral(cfg, out_dir, "colab-ppr", t=T0 + 660)
+        self.assertFalse(any(a["key"].startswith("gpu_idle:colab-ppr:") for a in snap_back["alerts"]))
+
+        # 切回 running 后持续 0% 满 5 分钟（t=960）才正常触发 gpu_idle
+        _push_colab(
+            hid="colab-ppr", label="Colab A100 PPR", accel="A100", cu_rate=11.8,
+            gpu_util=0.0, phase="running", job_id="j_ppr", t=T0 + 960,
+        )
+        snap_idle = _build_with_ephemeral(cfg, out_dir, "colab-ppr", t=T0 + 960)
+        self.assertTrue(any(a["key"].startswith("gpu_idle:colab-ppr:") for a in snap_idle["alerts"]))
+
+    def test_running_phase_high_cpu_and_progress_never_suppresses_gpu_idle(self):
+        """#786 红线反例：普通 running 阶段即使 CPU 98% 且 PROGRESS 持续推进，GPU 0% 满门槛照常报 gpu_idle，绝不自动压制。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+        for step, dt in enumerate((0, 150, 300), start=1):
+            EP.push({
+                "project": "proj-colab",
+                "host_id": "colab-cpu-hot",
+                "instance_id": "inst-cpu-hot",
+                "label": "Colab A100 HotCPU",
+                "accel": "A100",
+                "cu_rate": 11.8,
+                "started_at": T0 - 60,
+                "phase": "running",
+                "cpu_pct": 98.5,
+                "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 2048, "mem_total": 40960}],
+                "jobs": [{"id": "j_hot", "status": "running", "gpus": [0], "start_ts": T0 - 60, "est_min": 60,
+                          "progress": [step * 10, 100]}],
+            }, who="alice", who_role="admin", t=T0 + dt)
+            snap = _build_with_ephemeral(cfg, out_dir, "colab-cpu-hot", t=T0 + dt)
+        self.assertTrue(
+            any(a["key"].startswith("gpu_idle:colab-cpu-hot:") for a in snap["alerts"]),
+            f"running 阶段高 CPU + PROGRESS 推进不得压制 gpu_idle：{snap['alerts']}",
+        )
+
+    def test_phase_gpu_idle_mode_mixed_parallel_jobs(self):
+        """#786：多路混排只要存在任意 running 要卡任务就绝不豁免；全非 running 且含 postprocess 走硬上限模式。"""
+        self.assertEqual(EP.phase_gpu_idle_mode("running", [{"phase": "postprocess"}, {"phase": "running"}]), "running")
+        self.assertEqual(EP.phase_gpu_idle_mode("postprocess", [{"phase": "postprocess"}, {"phase": None}]), "running")
+        self.assertEqual(EP.phase_gpu_idle_mode("running", [{"phase": "postprocess"}, {"phase": "staging"}]), "postprocess")
+        self.assertEqual(EP.phase_gpu_idle_mode("postprocess", []), "postprocess")
+        self.assertEqual(EP.phase_gpu_idle_mode("staging", []), "prep")
+
+    def test_postprocess_timer_per_job_not_reset_when_peer_job_ends_or_changes(self):
+        """#786 审查回归（P2）：多路并行时任务 A 从 t=0 持续 postprocess，任务 B 处于 staging 并在第 19 分钟结束/换 C，
+        不得重置 A 的收尾计时；第 20 分钟必须准时解除豁免恢复 gpu_idle 告警。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+        hcfg = {
+            "id": "colab-pp-par", "label": "Colab A100 Par", "ephemeral": True,
+            "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": "",
+        }
+        qcfg = {
+            "id": "ephemeral:colab-pp-par", "host": "colab-pp-par", "root": "ephemeral/colab-pp-par",
+            "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False,
+            "reg": True, "reg_live": True, "hide_done_hours": cfg["hide_done_hours"],
+            "read_via": None, "label": "",
+        }
+        ecfg = dict(cfg, hosts=[*cfg["hosts"], hcfg], queues=[*cfg["queues"], qcfg])
+
+        def _run_at(dt: int, jobs_list: list[dict]) -> dict:
+            t = T0 + dt
+            probe = {
+                "t": t,
+                "gpu": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 100, "mem_total": 40960}],
+                "gpu_procs": [], "cgroup": {}, "mounts": {}, "checks": [],
+                "ephemeral": True, "online": True, "instance_id": "inst-pp-par",
+                "accel": "A100", "cu_rate": 11.8, "started_at": T0 - 60, "phase": "running",
+                "queues": {
+                    "ephemeral:colab-pp-par": {
+                        "online": True, "instance_id": "inst-pp-par", "phase": "running",
+                        "jobs": jobs_list,
+                    }
+                },
+            }
+            with mock.patch("labmon.collect.time.time", return_value=t):
+                return C.build(ecfg, {"colab-pp-par": (probe, None)}, out_dir, {"ok": True, "since": None}, {"hosts": []})
+
+        job_a = {"id": "job_a", "status": "running", "gpus": [0], "start_ts": T0 - 60, "est_min": 60, "phase": "postprocess"}
+        job_b = {"id": "job_b", "status": "running", "gpus": [0], "start_ts": T0 - 30, "est_min": 60, "phase": "staging"}
+        job_c = {"id": "job_c", "status": "running", "gpus": [0], "start_ts": T0 + 1140, "est_min": 60, "phase": "staging"}
+
+        # t=0..960：A=postprocess 与 B=staging 并行，未满 20 分钟豁免
+        for dt in (0, 300, 600, 960):
+            s = _run_at(dt, [job_a, job_b])
+            self.assertFalse(any(a["key"].startswith("gpu_idle:colab-pp-par:") for a in s["alerts"]))
+
+        # t=1140（第 19 分钟）：B 结束、换 C=staging（或仅剩 A），仍未满 20 分钟，且绝不重置 A 的起点
+        s19 = _run_at(1140, [job_a, job_c])
+        self.assertFalse(any(a["key"].startswith("gpu_idle:colab-pp-par:") for a in s19["alerts"]))
+
+        # t=1200（第 20 分钟）：A 已累计 postprocess 满 20 分钟，当轮立刻解除豁免报 gpu_idle
+        s20 = _run_at(1200, [job_a])
+        gi = [a for a in s20["alerts"] if a["key"].startswith("gpu_idle:colab-pp-par:")]
+        self.assertEqual(len(gi), 1, f"B 结束不应重置 A 的 20 分钟硬上限：{s20['alerts']}")
+        self.assertIn("超过 20 分钟上限", gi[0]["msg"])
+
 
 if __name__ == "__main__":
     unittest.main()

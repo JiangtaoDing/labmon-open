@@ -437,7 +437,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
       "accel": "T4",                   // 可选，硬件规格标签（如 T4 / A100 / TPU v6e-1 / CPU，最长 32 字符）
       "cu_rate": 1.96,                 // 可选，估算 CU/hr 消耗速率
       "closing": false,                // true 表示优雅退出，立即标 down 且不报 host_down
-      "phase": "running",              // 可选，实例当前阶段（#576）：provisioning（抢卡中）/ staging（准备中）/ running（运行中）/ grace（保修中，仅由有效 grace_until 派生），缺省按 running；非 running 阶段暂停 noprogress 告警与 ETA 推演（保留 log_silent）
+      "phase": "running",              // 可选，实例当前阶段（#576、#786）：provisioning（抢卡中）/ staging（准备中）/ running（运行中）/ postprocess（收尾中，20 分钟硬上限内豁免 gpu_idle，超时立即恢复告警）/ grace（保修中，仅由有效 grace_until 派生），缺省按 running；非 running 阶段暂停 noprogress 告警与 ETA 推演（保留 log_silent）；C4 统一 worker（labmon_agent.py）与最薄推模式共用 worker.pure 唯一解析任务日志行首 PHASE 行并透传
       "grace_until": 1793777160.0,     // 可选，失败热停保修截止 Unix 时间戳（#570）；仅当 closing=false 且任务已 failed（无 running）时生效，经 client_t 偏移校准，终态/重跑/超时自动清空
       "released": true,                // 可选，closing=true 时标记已正常释放（与心跳超时「已离线」区分，#366）
       "release_reason": "任务完成并释放（--unassign）", // 可选，释放说明（最长 120 字符）

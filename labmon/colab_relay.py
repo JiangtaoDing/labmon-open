@@ -89,10 +89,15 @@ def remote_source(entries: Tuple[str, ...] = _RELAY_ENTRIES) -> str:
     consts: Dict[str, Any] = {}
     mods: set = set()
 
-    def visit(name: str) -> None:
+    def visit(name: str, *, prefer_mod: Any = None) -> None:
         if name in funcs or name in consts or name in mods:
             return
-        obj = WP.detect_started_at if name == "detect_started_at" else getattr(LE, name, None)
+        if name in ("detect_started_at", "parse_phase"):
+            obj = getattr(WP, name, None)
+        elif prefer_mod is not None and hasattr(prefer_mod, name):
+            obj = getattr(prefer_mod, name)
+        else:
+            obj = getattr(LE, name, None)
         if isinstance(obj, types.ModuleType):
             mods.add(name)
         elif inspect.isfunction(obj) and obj.__module__ in (LE.__name__, WP.__name__):
@@ -103,7 +108,7 @@ def remote_source(entries: Tuple[str, ...] = _RELAY_ENTRIES) -> str:
                 if src_mod is WP and isinstance(getattr(WP, n, None), types.ModuleType):
                     mods.add(n)
                 else:
-                    visit(n)
+                    visit(n, prefer_mod=src_mod)
         elif isinstance(obj, (bool, int, float, str)) and name.isupper():
             consts[name] = obj
         elif isinstance(obj, re.Pattern) and name.isupper():      # 模块级预编译正则（如阶段行、进度行）按原样重编译

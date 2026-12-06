@@ -37,6 +37,7 @@ from . import store as DB
 from .config import GIB, POOL, all_hosts, fmt_dur, fmt_time, pick_color
 from .records import log_events
 from .state import file_sig, load_json, save_json, state_dir, state_root
+from .worker import pure as WP
 from .worker.pure import overrun_left
 
 EPHEMERAL_QUEUE = "ephemeral"
@@ -104,14 +105,17 @@ UNMONITORED_GAP_S = 600          # ephemeral_unmonitored：首次偏高后要再
 
 JOB_STATUSES = frozenset({"running", "done", "failed"})
 STORAGE_KINDS = frozenset({"cloud", "local"})
-PHASES = ("provisioning", "staging", "running", "grace")
-PHASE_SET = frozenset(PHASES)
+PHASES = WP.PHASES
+PHASE_SET = WP.PHASE_SET
 PHASE_LABELS = {
     "provisioning": "抢卡中",
     "staging": "准备中",
     "running": "运行中",
+    "postprocess": "收尾中",
     "grace": "保修中",
 }
+POSTPROCESS_MAX_MIN = 20                     # postprocess 收尾阶段 gpu_idle 豁免硬时长上限（分钟，#786）：防忘切回或卡死无限空烧 CU
+POSTPROCESS_MAX_S = POSTPROCESS_MAX_MIN * 60
 
 _LOCK = threading.Lock()
 _READ_CACHE_LOCK = threading.Lock()
@@ -153,21 +157,12 @@ def _locked():
 
 
 def normalize_phase(raw, *, allow_none: bool = True) -> str | None:
-    """校验并规范化临时主机心跳 phase（唯一实现，#576）：允许 provisioning/staging/running/grace，大小写不敏感。"""
-    if raw is None:
-        if allow_none:
-            return None
-        raise EphemeralError(400, "缺少 phase")
-    if not isinstance(raw, str):
-        raise EphemeralError(400, "phase 须为字符串")
-    s = raw.strip().lower()
-    if not s:
-        if allow_none:
-            return None
-        raise EphemeralError(400, "phase 不能为空")
-    if s not in PHASE_SET:
-        raise EphemeralError(400, f"phase {raw!r} 不合法：仅支持 {'/'.join(PHASES)}")
-    return s
+    """校验并规范化临时主机心跳 phase（唯一实现位于 worker.pure.normalize_phase，#576、#786）：
+    允许 provisioning/staging/running/postprocess/grace，大小写不敏感。"""
+    try:
+        return WP.normalize_phase(raw, allow_none=allow_none)
+    except ValueError as e:
+        raise EphemeralError(400, str(e)) from None
 
 
 def effective_phase(raw_phase: str | None, *, online: bool, grace_until: float | None = None) -> str | None:
@@ -198,6 +193,25 @@ def job_phase(j: dict, inst_phase: str | None) -> str | None:
 def phase_label(phase: str | None) -> str:
     """返回阶段的中文展示标签（唯一实现，#576）。"""
     return PHASE_LABELS.get(phase or "running", str(phase or "运行中"))
+
+
+def phase_gpu_idle_mode(host_phase: str | None, running_gpu_jobs=()) -> str:
+    """统一判定一台主机此刻对 gpu_idle 的阶段豁免模式（唯一实现，#786）：
+    - "prep"：处于 provisioning / staging / grace 准备或保修阶段，豁免 gpu_idle；
+    - "postprocess"：处于显式收尾阶段，仅在 POSTPROCESS_MAX_S 硬时长上限内豁免 gpu_idle，超时恢复告警；
+    - "running"：正式运行态（含多路混排只要存在任意 running 要卡任务），绝不豁免 gpu_idle。"""
+    if host_phase in ("provisioning", "staging", "grace"):
+        return "prep"
+    jobs = list(running_gpu_jobs or ())
+    if jobs:
+        if any(is_running_phase(j.get("phase")) for j in jobs):
+            return "running"
+        if any(j.get("phase") == "postprocess" for j in jobs):
+            return "postprocess"
+        return "prep"
+    if host_phase == "postprocess":
+        return "postprocess"
+    return "running"
 
 
 HIGH_RAM_GB = 40.0

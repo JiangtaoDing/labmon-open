@@ -50,9 +50,6 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 
 GIB = float(1 << 30)
 PROGRESS_RE = re.compile(r"PROGRESS\s+(\d+)/(\d+)")
-PHASES = ("provisioning", "staging", "running", "grace")
-PHASE_SET = frozenset(PHASES)
-PHASE_RE = re.compile(r"^PHASE\s+(provisioning|staging|running|grace)(?:\s|$)")
 DEFAULT_INTERVAL = 30
 DEFAULT_SAMPLE_INTERVAL = 10.0
 UTIL_WIN_S = 600.0
@@ -680,33 +677,17 @@ def parse_progress(line: str) -> Optional[List[int]]:
 
 
 def normalize_phase(raw: Optional[str], *, allow_none: bool = True) -> Optional[str]:
-    """校验并规范化临时主机心跳 phase（Python 3.8 兼容，#576）：允许 provisioning/staging/running/grace。"""
-    if raw is None:
-        if allow_none:
-            return None
-        raise ValueError("phase 不能为空")
-    if not isinstance(raw, str):
-        raise ValueError("phase 须为字符串")
-    s = raw.strip().lower()
-    if not s:
-        if allow_none:
-            return None
-        raise ValueError("phase 不能为空")
-    if s not in PHASE_SET:
-        raise ValueError("phase 无效（仅支持 {}）：{}".format("/".join(PHASES), raw))
-    return s
+    """校验并规范化临时主机心跳 phase（唯一实现位于 worker/pure.py，#576、#786）。"""
+    return _load_worker_pure().normalize_phase(raw, allow_none=allow_none)
 
 
 def parse_phase(line: str) -> Optional[str]:
-    """从日志行解析 PHASE <provisioning|staging|running|grace> 阶段切换标记。"""
-    m = PHASE_RE.search(line)
-    if not m:
-        return None
-    return m.group(1).lower()
+    """从日志行解析 PHASE <phase> 阶段切换标记（唯一实现位于 worker/pure.py，#576、#786）。"""
+    return _load_worker_pure().parse_phase(line)
 
 
 _PURE_MOD_CACHE: Dict[str, Any] = {}
-_EMBEDDED_PURE_Z: Optional[str] = None  # 仅由服务端 GET /api/client/ephemeral.py 动态注入 worker/pure.py（供 detect_started_at 单点复用，零源码重复）
+_EMBEDDED_PURE_Z: Optional[str] = None  # 仅由服务端 GET /api/client/ephemeral.py 动态注入 worker/pure.py（供 detect_started_at / PHASE 解析单点复用，零源码重复）
 
 
 def _load_worker_pure() -> Any:
@@ -2481,8 +2462,8 @@ def _add_track_args(
     )
     parser.add_argument("--artifact-dir", default=None, help="本次任务的云盘持久产物目录（上限 256 字符）")
     parser.add_argument(
-        "--phase", default=None, choices=PHASES,
-        help="初始运行阶段（provisioning/staging/running/grace，缺省 running；非 running 阶段暂停 noprogress 告警与 ETA 推演，日志输出 PHASE <phase> 可动态切换）",
+        "--phase", default=None, choices=_load_worker_pure().PHASES,
+        help="初始运行阶段（provisioning/staging/running/postprocess/grace，缺省 running；非 running 阶段暂停 noprogress 告警与 ETA 推演，postprocess 享 20 分钟 gpu_idle 豁免，日志输出 PHASE <phase> 可动态切换）",
     )
     parser.add_argument("--accel", default=None, help="硬件规格标签（如 T4 / A100 / TPU v6e1 / CPU，缺省自动识别）")
     parser.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")

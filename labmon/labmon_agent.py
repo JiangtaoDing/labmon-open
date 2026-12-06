@@ -604,9 +604,10 @@ class LabmonAgent:
         self._ack_status_sha: Optional[str] = None
         self._ack_probe_sha: Optional[str] = None
         self._ack_probe_q_shas: Dict[str, str] = {}
+        self._log_phase_cache: Dict[str, Dict[str, Any]] = {}
         self._auto_update_bundle: bool = True
 
-    def _extra_sync_fields(self) -> Dict[str, Any]:
+    def _extra_sync_fields(self, *, status: Optional[dict] = None, probe: Optional[dict] = None) -> Dict[str, Any]:
         """子类扩展同步载荷（如临时 Agent 的 ephemeral_meta）；常驻 Agent 返回空字典。"""
         return {}
 
@@ -936,7 +937,45 @@ class LabmonAgent:
                 if isinstance(qv, dict) and qid in q_by_id:
                     qsrc = q_by_id[qid]
                     qv["_key"] = "%s|%s" % (qsrc.get("root"), qsrc.get("jobs"))
+            self._enrich_probe_phases(out)
         return out if isinstance(out, dict) else None
+
+    def _read_cached_log_phase(self, wp: Any, path: str) -> Optional[str]:
+        """按文件签名缓存并增量解析任务日志 PHASE（避免每 15s 重复回扫未变日志，#786）。"""
+        if hasattr(wp, "read_log_phase_cached"):
+            ph, entry = wp.read_log_phase_cached(path, self._log_phase_cache.get(path))
+            if entry is None:
+                self._log_phase_cache.pop(path, None)
+            else:
+                if len(self._log_phase_cache) >= 128 and path not in self._log_phase_cache:
+                    self._log_phase_cache.clear()
+                self._log_phase_cache[path] = entry
+            return ph
+        return wp.read_log_phase(path) if hasattr(wp, "read_log_phase") else None
+
+    def _enrich_probe_phases(self, probe: dict) -> None:
+        """复用 worker/pure.py 的唯一 PHASE 日志解析函数（带文件签名缓存与增量追读），为 probe 里各在跑任务补齐 phase 字段（#786）。"""
+        qs = probe.get("queues")
+        if not isinstance(qs, dict):
+            return
+        wp = _load_worker_pure(self.worker_home, require="read_log_phase")
+        if wp is None:
+            return
+        for qv in qs.values():
+            if not isinstance(qv, dict):
+                continue
+            logs_dir = qv.get("logs_dir")
+            if not isinstance(logs_dir, str) or not logs_dir:
+                continue
+            for cur in qv.get("current") or ():
+                if not isinstance(cur, dict) or not cur.get("alive"):
+                    continue
+                name = cur.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                ph = self._read_cached_log_phase(wp, os.path.join(logs_dir, name + ".log"))
+                if ph:
+                    cur["phase"] = ph
 
     def _collect_meta(self, data_root: Optional[str] = None) -> dict:
         dr = _expand(data_root or self.data_root)
@@ -1085,7 +1124,7 @@ class LabmonAgent:
             "put_sig": send_put_sig,
             "meta": self._collect_meta(),
         }
-        extra = self._extra_sync_fields()
+        extra = self._extra_sync_fields(status=status, probe=probe)
         if extra:
             base_body.update(extra)
         body: Dict[str, Any] = dict(base_body, status=status, probe=probe)
@@ -2065,8 +2104,59 @@ class EphemeralAgent(LabmonAgent):
             p["python"] = self.python_bin
         return super().execute_op(op, p)
 
-    def _extra_sync_fields(self) -> Dict[str, Any]:
+    def _extra_sync_fields(self, *, status: Optional[dict] = None, probe: Optional[dict] = None) -> Dict[str, Any]:
+        self._refresh_phase(status=status, probe=probe)
         return {"ephemeral_meta": self._build_ephemeral_meta()}
+
+    def _resolve_job_logs_dir(self, root: str, jobs_rel: str) -> str:
+        """从清单旁 .env 解析 QUEUE_LOGS（与 probe.py 同口径），供未跑 probe 时直接读取任务日志 PHASE。"""
+        env_rel = re.sub(r"\.txt$", ".env", jobs_rel)
+        ep = os.path.join(root, env_rel)
+        env_txt = ""
+        try:
+            with open(ep, "r", encoding="utf-8", errors="replace") as fh:
+                env_txt = fh.read()
+        except OSError:
+            pass
+        m = re.search(r'^(?:export\s+)?QUEUE_LOGS=("[^"]*"|\'[^\']*\'|\S+)', env_txt, re.M)
+        raw = (m.group(1) if m else "results/_logs").strip("\"'")
+        return os.path.join(root, os.path.expanduser(raw))
+
+    def _refresh_phase(self, *, status: Optional[dict] = None, probe: Optional[dict] = None) -> None:
+        """从在跑任务日志汇总当前实例级 phase（#786）：
+        - 保修期（_grace_until 有效）优先保持 grace；
+        - 优先复用本轮 probe 已解析的在跑任务 phase；未跑 probe 时从 status.running 对应日志用 worker/pure.py 唯一实现读取；
+        - 多路混排经 worker.pure.aggregate_phases 汇总，确保有任意 running 路时实例级绝不误豁免。"""
+        if self._grace_until is not None:
+            self._phase = "grace"
+            return
+        wp = _load_worker_pure(self.worker_home, require="aggregate_phases")
+        if wp is None:
+            return
+        phases: List[Optional[str]] = []
+        found_from_probe = False
+        if isinstance(probe, dict) and isinstance(probe.get("queues"), dict):
+            for qv in probe["queues"].values():
+                if not isinstance(qv, dict):
+                    continue
+                for cur in qv.get("current") or ():
+                    if isinstance(cur, dict) and cur.get("alive"):
+                        found_from_probe = True
+                        phases.append(cur.get("phase") or "running")
+        if not found_from_probe and isinstance(status, dict):
+            for r in status.get("running") or ():
+                if not isinstance(r, dict):
+                    continue
+                name = r.get("name")
+                root = r.get("root")
+                qrel = r.get("queue")
+                if not (isinstance(name, str) and name and isinstance(root, str) and root and isinstance(qrel, str) and qrel):
+                    phases.append("running")
+                    continue
+                ldir = self._resolve_job_logs_dir(root, qrel)
+                ph = self._read_cached_log_phase(wp, os.path.join(ldir, name + ".log"))
+                phases.append(ph or "running")
+        self._phase = wp.aggregate_phases(phases)
 
     def request_remote_stop(self) -> None:
         self._remote_stop.set()
@@ -2316,7 +2406,8 @@ class EphemeralAgent(LabmonAgent):
             self._grace_until = None
             self._handover_until = None
             self._unassign_at = None
-            self._phase = "running"
+            if self._phase == "grace":
+                self._phase = "running"
             if changed:
                 self._wake_sync.set()
             return False
@@ -2341,7 +2432,8 @@ class EphemeralAgent(LabmonAgent):
             self._grace_until = None
             self._handover_until = None
             self._unassign_at = None
-            self._phase = "running"
+            if self._phase == "grace":
+                self._phase = "running"
             if changed:
                 self._wake_sync.set()
             return False

@@ -2221,6 +2221,131 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         self.assertIn("全部 tag", r_rh_all["out"])
         self.assertEqual(reset_targets, [(["colab-pnow-a"], False), (["colab-pnow-a"], True)])
 
+    def test_c4_worker_phase_postprocess_log_passthrough_and_gpu_idle_cap(self):
+        """#786 真实上游集成：C4 统一 worker（EphemeralAgent）解析任务日志 PHASE postprocess 透传至 probe 与 ephemeral_meta，
+        collect.collect 端到端在 20 分钟硬上限内豁免 gpu_idle、超过 20 分钟恢复告警，且多路混排含 running 路绝不误豁免。"""
+        from labmon import labmon_agent as LA
+
+        reg_t0 = float(int(time.time())) - 60
+        st_reg, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-c4-pp", "instance_id": "inst-c4-pp",
+            "label": "Colab A100 C4", "accel": "A100", "cu_rate": 11.8,
+            "worker_home": str(self.tmp / "wh_pp"), "data_root": str(self.tmp / "dr_pp"),
+            "started_at": reg_t0, "ttl_s": 180,
+            "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0, "mem_used": 100, "mem_total": 40960}],
+        }, token=self.alice_tok)
+        self.assertEqual(st_reg, 200, reg)
+
+        logs_dir = self.tmp / "dr_pp" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "j1.log").write_text(
+            "===== 2026-12-07 01:00:00 开始（a1）=====\n"
+            "PROGRESS 100/100\n"
+            "PHASE postprocess verifying and packing\n",
+            encoding="utf-8",
+        )
+        (logs_dir / "j2.log").write_text(
+            "===== 2026-12-07 01:00:00 开始（a1）=====\n"
+            "PHASE running training\n",
+            encoding="utf-8",
+        )
+
+        # 1. 验证 EphemeralAgent._enrich_probe_phases + _extra_sync_fields 单任务与多路混排行为
+        ea = LA.EphemeralAgent(
+            urls=[self.base_url], token="", agent_token=reg["agent_token"],
+            project="proj-a", host_id="colab-c4-pp", instance_id="inst-c4-pp",
+            worker_home=str(self.tmp / "wh_pp"), worker_dir=str(self.tmp / "dr_pp"),
+        )
+        q_root = str(self.tmp / "dr_pp" / "proj")
+        probe_single = {
+            "t": reg_t0 + 60,
+            "gpu": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 100, "mem_total": 40960}],
+            "gpu_procs": [], "cgroup": {}, "mounts": {}, "checks": [],
+            "queues": {
+                "q_pp": {
+                    "_key": f"{q_root}|jobs.txt",
+                    "logs_dir": str(logs_dir),
+                    "state_dir": str(logs_dir),
+                    "jobs": [{"name": "j1", "est_min": 60, "cmd": "python3 train.py"}],
+                    "marks": {},
+                    "current": [{"name": "j1", "pid": 1234, "t0": reg_t0, "alive": True, "log_mtime": reg_t0 + 50}],
+                    "log_tail": [],
+                }
+            },
+        }
+        ea._enrich_probe_phases(probe_single)
+        self.assertEqual(probe_single["queues"]["q_pp"]["current"][0].get("phase"), "postprocess")
+        extra_single = ea._extra_sync_fields(probe=probe_single)
+        self.assertEqual(extra_single["ephemeral_meta"]["phase"], "postprocess")
+
+        # 多路混排（j1=postprocess, j2=running）：probe 各自保留，实例级 phase 保持 running 不误豁免
+        probe_mixed = json.loads(json.dumps(probe_single))
+        probe_mixed["queues"]["q_pp"]["jobs"].append({"name": "j2", "est_min": 60, "cmd": "python3 train2.py"})
+        probe_mixed["queues"]["q_pp"]["current"].append({"name": "j2", "pid": 1235, "t0": reg_t0, "alive": True, "log_mtime": reg_t0 + 50})
+        ea._enrich_probe_phases(probe_mixed)
+        self.assertEqual(probe_mixed["queues"]["q_pp"]["current"][0].get("phase"), "postprocess")
+        self.assertEqual(probe_mixed["queues"]["q_pp"]["current"][1].get("phase"), "running")
+        extra_mixed = ea._extra_sync_fields(probe=probe_mixed)
+        self.assertEqual(extra_mixed["ephemeral_meta"]["phase"], "running")
+
+        # 2. 走真实 AG.sync + collect.collect：单任务 postprocess 在 20 分钟内不报 gpu_idle，满 20 分钟立即恢复告警
+        cfg_a = PJ.load_cfg("proj-a")
+        base_t = reg_t0 + 60
+        for dt in range(0, 1200, 120):
+            now = base_t + dt
+            pr = json.loads(json.dumps(probe_single))
+            pr["t"] = now
+            pr["queues"]["q_pp"]["current"][0]["log_mtime"] = now - 5
+            st_doc = {
+                "t": now, "host": "colab-c4-pp", "pid": 999,
+                "info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-C4", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
+                "running": [{"name": "j1", "project": "proj-a", "root": q_root, "queue": "jobs.txt", "gpus": [0]}],
+                "waiting": [],
+                "queues": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt", "empty": False}],
+                "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now, "lanes": []},
+            }
+            AG.sync("colab-c4-pp", {
+                "clock": int(now), "status": st_doc, "probe": pr,
+                "regs": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt"}],
+                "ephemeral_meta": {"phase": "postprocess", "started_at": reg_t0, "accel": "A100", "cu_rate": 11.8},
+            }, t=now)
+            with mock.patch("labmon.overview.time.time", return_value=now), \
+                 mock.patch("labmon.collect.time.time", return_value=now):
+                O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+                psnap = C.collect(cfg_a, use_ssh=False, write_html=False)
+            j_row = next(j for j in psnap["jobs"] if j["id"] == "j1")
+            self.assertEqual(j_row.get("phase"), "postprocess")
+            self.assertFalse(
+                any(a["key"].startswith("gpu_idle:colab-c4-pp:") for a in psnap["alerts"]),
+                f"C4 worker 收尾期 dt={dt}s 不应误报 gpu_idle：{psnap['alerts']}",
+            )
+
+        # dt=1200（满 20 分钟硬上限）：立刻恢复常规 gpu_idle 告警
+        over_t = base_t + 1200
+        pr_over = json.loads(json.dumps(probe_single))
+        pr_over["t"] = over_t
+        pr_over["queues"]["q_pp"]["current"][0]["log_mtime"] = over_t - 5
+        st_over = {
+            "t": over_t, "host": "colab-c4-pp", "pid": 999,
+            "info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-C4", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
+            "running": [{"name": "j1", "project": "proj-a", "root": q_root, "queue": "jobs.txt", "gpus": [0]}],
+            "waiting": [],
+            "queues": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt", "empty": False}],
+            "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": over_t, "lanes": []},
+        }
+        AG.sync("colab-c4-pp", {
+            "clock": int(over_t), "status": st_over, "probe": pr_over,
+            "regs": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt"}],
+            "ephemeral_meta": {"phase": "postprocess", "started_at": reg_t0, "accel": "A100", "cu_rate": 11.8},
+        }, t=over_t)
+        with mock.patch("labmon.overview.time.time", return_value=over_t), \
+             mock.patch("labmon.collect.time.time", return_value=over_t):
+            O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+            psnap_over = C.collect(cfg_a, use_ssh=False, write_html=False)
+        gi = [a for a in psnap_over["alerts"] if a["key"].startswith("gpu_idle:colab-c4-pp:")]
+        self.assertEqual(len(gi), 1, f"C4 worker 收尾超 20 分钟应恢复 gpu_idle：{psnap_over['alerts']}")
+        self.assertIn("收尾阶段（postprocess）已持续", gi[0]["msg"])
+
 
 if __name__ == "__main__":
     unittest.main()

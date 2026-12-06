@@ -1375,3 +1375,253 @@ def apply_task_env(env, proj_root, shared_root=None, *, case_insensitive=False):
     env.update(vals)
     return env
 
+
+# ---------- 统一任务运行阶段（PHASE）解析与汇总（#576、#786，唯一实现，Python 3.8 纯函数） ----------
+PHASES = ("provisioning", "staging", "running", "postprocess", "grace")
+PHASE_SET = frozenset(PHASES)
+PHASE_RE = re.compile(r"^PHASE\s+(provisioning|staging|running|postprocess|grace)(?:\s|$)")
+LOG_START_RE = re.compile(r"===== .* 开始（")   # 任务日志里每次开跑的分隔行（与 worker / probe.py 同一口径）
+
+
+def normalize_phase(raw, *, allow_none=True):
+    """校验并规范化任务/实例运行阶段（唯一实现，Python 3.8 兼容）：
+    允许 provisioning / staging / running / postprocess / grace（大小写不敏感）；非法抛出 ValueError。"""
+    if raw is None:
+        if allow_none:
+            return None
+        raise ValueError("phase 不能为空")
+    if not isinstance(raw, str):
+        raise ValueError("phase 须为字符串")
+    s = raw.strip().lower()
+    if not s:
+        if allow_none:
+            return None
+        raise ValueError("phase 不能为空")
+    if s not in PHASE_SET:
+        raise ValueError("phase 无效（仅支持 %s）：%r" % ("/".join(PHASES), raw))
+    return s
+
+
+def parse_phase(line):
+    """从单行日志解析行首 `PHASE <provisioning|staging|running|postprocess|grace>` 阶段切换标记（唯一实现）。"""
+    if not isinstance(line, str):
+        return None
+    m = PHASE_RE.search(line)
+    if not m:
+        return None
+    return m.group(1).lower()
+
+
+def read_log_phase(path, *, block_bytes=65536, max_scan_bytes=64 * 1024 * 1024, end_pos=None):
+    """从任务日志文件逆向分块读取最新一次开跑分隔行（LOG_START_RE）之后的最后一条合法 PHASE 行（唯一实现，#786）。
+
+    - 逆向按 block_bytes 读盘，命中最后一条 PHASE 行或遇到最新一次开跑分隔行即立刻停止，内存恒定 O(block_bytes)；
+    - 兼容 \\r 覆盖进度条与 \\n 换行；忽略 `grace`（grace 仅由实例失败保修 grace_until 派生）；
+    - end_pos 可选：只扫描 [0, end_pos) 区间（供 read_log_phase_cached 首次建缓存跳过末尾未完成半行）；
+    - 文件不存在、不可读或本次开跑尚未打印 PHASE 行时返回 None。"""
+    if not path:
+        return None
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None
+    limit = size if end_pos is None else min(size, max(0, int(end_pos)))
+    if limit <= 0:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            pos = limit
+            scanned = 0
+            carry = b""
+            while pos > 0 and scanned < max_scan_bytes:
+                step = min(block_bytes, pos, max_scan_bytes - scanned)
+                pos -= step
+                scanned += step
+                fh.seek(pos)
+                chunk = fh.read(step)
+                if not chunk:
+                    break
+                buf = chunk + carry
+                if pos > 0:
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        nl = buf.find(b"\r")
+                    if nl >= 0:
+                        carry = buf[:nl + 1]
+                        body = buf[nl + 1:]
+                    else:
+                        carry = buf
+                        continue
+                else:
+                    carry = b""
+                    body = buf
+                text = body.decode("utf-8", errors="replace").replace("\r", "\n")
+                for raw_line in reversed(text.splitlines()):
+                    clean = raw_line.strip()
+                    if not clean:
+                        continue
+                    if LOG_START_RE.match(clean):
+                        return None
+                    ph = parse_phase(clean)
+                    if ph is not None and ph != "grace":
+                        return ph
+            if carry:
+                text = carry.decode("utf-8", errors="replace").replace("\r", "\n")
+                for raw_line in reversed(text.splitlines()):
+                    clean = raw_line.strip()
+                    if not clean:
+                        continue
+                    if LOG_START_RE.match(clean):
+                        return None
+                    ph = parse_phase(clean)
+                    if ph is not None and ph != "grace":
+                        return ph
+    except OSError:
+        return None
+    return None
+
+
+_PHASE_TAIL_MAX = 1024  # 末尾未换行短半行回退上限（PHASE 行极短；超过此长度的无换行行直接推进 offset 避免重复重读）
+
+
+def _apply_phase_line(phase, raw_bytes):
+    """按单行字节更新阶段（LOG_START_RE 重置为 None；合法非 grace PHASE 更新；其余保持原值）。"""
+    clean = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not clean:
+        return phase
+    if LOG_START_RE.match(clean):
+        return None
+    ph = parse_phase(clean)
+    if ph is not None and ph != "grace":
+        return ph
+    return phase
+
+
+def _tail_unterminated(fh, size, max_pending=_PHASE_TAIL_MAX):
+    """定位文件末尾最后一个 \\n/\\r 之后的未完成短半行，返回 (committed_off, partial_bytes)：
+    - 若末尾为换行符或未完成行超过 max_pending（超长无换行行），推进 committed_off = size 且 partial = b""；
+    - 否则 committed_off 停在该短半行行首，供下轮追加时从行首完整解析。"""
+    if size <= 0:
+        return 0, b""
+    start = max(0, size - max_pending)
+    fh.seek(start)
+    tail = fh.read(size - start)
+    sep = max(tail.rfind(b"\n"), tail.rfind(b"\r"))
+    if sep >= 0:
+        partial = tail[sep + 1:]
+        return (start + sep + 1, partial) if partial else (size, b"")
+    if start == 0 and len(tail) <= max_pending:
+        return 0, tail
+    return size, b""
+
+
+def read_log_phase_cached(path, entry=None, *, block_bytes=65536, max_scan_bytes=64 * 1024 * 1024):
+    """带文件签名缓存与追加增量解析的日志 PHASE 读取（唯一实现，#786）：
+    统一状态不变式：
+    - entry["phase"] 仅记录 offset 之前所有已完成换行行的阶段；
+    - entry["offset"] 停在末尾未完成短半行（<= 1 KiB）的行首（超长无换行行直接推进至 size 防重复重读）；
+    - entry["eff_phase"] 为含当前短半行即时判定的有效返回值；文件签名未变时直接命中缓存零读盘（含 None 负缓存）；
+    - 纯追加时仅从 entry["offset"] 增量读取新增字节；首次建缓存、换 inode 或截断时同样保留末尾短半行，不漏分片写入的 PHASE 行。
+    返回 (phase, new_entry)，文件不存在/不可读时返回 (None, None)。"""
+    if not path:
+        return None, None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, None
+    dev = getattr(st, "st_dev", 0)
+    ino = getattr(st, "st_ino", 0)
+    size = int(st.st_size)
+    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+    if size <= 0:
+        return None, {
+            "dev": dev, "ino": ino, "size": 0, "mtime_ns": mtime_ns,
+            "offset": 0, "phase": None, "eff_phase": None,
+        }
+    if (
+        isinstance(entry, dict)
+        and entry.get("dev") == dev
+        and entry.get("ino") == ino
+        and entry.get("size") == size
+        and entry.get("mtime_ns") == mtime_ns
+    ):
+        return entry.get("eff_phase"), entry
+    if (
+        isinstance(entry, dict)
+        and entry.get("dev") == dev
+        and entry.get("ino") == ino
+        and isinstance(entry.get("offset"), int)
+        and 0 <= entry["offset"] <= size
+    ):
+        committed_off = entry["offset"]
+        phase = entry.get("phase")
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(committed_off)
+                pending = b""
+                pending_start = committed_off
+                while True:
+                    chunk = fh.read(block_bytes)
+                    if not chunk:
+                        break
+                    buf = pending + chunk
+                    sep = max(buf.rfind(b"\n"), buf.rfind(b"\r"))
+                    if sep >= 0:
+                        complete = buf[:sep + 1]
+                        for raw_line in complete.replace(b"\r", b"\n").splitlines():
+                            phase = _apply_phase_line(phase, raw_line)
+                        committed_off = pending_start + sep + 1
+                        pending = buf[sep + 1:]
+                        pending_start = committed_off
+                    else:
+                        pending = buf
+                        if len(pending) > _PHASE_TAIL_MAX:
+                            # 超长无换行行不可能是 PHASE 行，直接推进 offset 防每轮重读
+                            committed_off = pending_start + len(pending)
+                            pending = b""
+                            pending_start = committed_off
+            if pending and len(pending) <= _PHASE_TAIL_MAX:
+                eff_phase = _apply_phase_line(phase, pending)
+                next_off = pending_start
+            else:
+                eff_phase = phase
+                next_off = pending_start + len(pending)
+            return eff_phase, {
+                "dev": dev, "ino": ino, "size": size, "mtime_ns": mtime_ns,
+                "offset": next_off, "phase": phase, "eff_phase": eff_phase,
+            }
+        except OSError:
+            return None, None
+    try:
+        with open(path, "rb") as fh:
+            committed_off, partial = _tail_unterminated(fh, size)
+    except OSError:
+        return None, None
+    phase = read_log_phase(path, block_bytes=block_bytes, max_scan_bytes=max_scan_bytes, end_pos=committed_off) if committed_off > 0 else None
+    eff_phase = _apply_phase_line(phase, partial) if partial else phase
+    return eff_phase, {
+        "dev": dev, "ino": ino, "size": size, "mtime_ns": mtime_ns,
+        "offset": committed_off, "phase": phase, "eff_phase": eff_phase,
+    }
+
+
+def aggregate_phases(phases):
+    """把同一实例上多路在跑任务的阶段汇总为实例级阶段（唯一实现，#786）：
+    - 无在跑任务或存在任意 running（含 None/空）时返回 "running"（绝不因一路收尾/准备误豁免另一路 running）；
+    - 全部在跑任务均为非 running 阶段时：全部一致返回该阶段；混合且含 postprocess 时返回 "postprocess"（受硬时长上限约束）；
+      否则返回首个合法阶段。"""
+    items = []
+    for p in (phases or ()):
+        if p is None or p == "" or p == "running":
+            return "running"
+        if p in PHASE_SET and p != "grace":
+            items.append(p)
+        else:
+            return "running"
+    if not items:
+        return "running"
+    if "postprocess" in items:
+        return "postprocess"
+    return items[0]
+
+

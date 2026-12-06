@@ -283,6 +283,14 @@ def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
                 row["progress"] = [int(m.group(1)), int(m.group(2))]
             row["last_line"] = cur.get("last_line")
             row["log_mtime"] = cur.get("log_mtime")
+            raw_ph = cur.get("phase")
+            if isinstance(raw_ph, str):
+                try:
+                    norm_ph = EP.normalize_phase(raw_ph)
+                except EP.EphemeralError:
+                    norm_ph = None
+                if norm_ph and norm_ph != "grace":
+                    row["phase"] = norm_ph
             if cur.get("stopped"):
                 row["suspended"] = True                  # 任务进程被 SIGSTOP 挂起（kill -CONT 恢复）
         else:
@@ -1721,26 +1729,23 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         # 占位、暂停、队首在等依赖的车道不算：卡空着是在等别的任务（依赖等不来另有 dep 告警）；不用卡的任务（车道的 no_gpu，#73）不算：卡本来就不用
         gpu_left = {ln["id"]: ln.get("unfinished", 0) - ln.get("no_gpu", 0) for ln in lanes}
         unfinished = sum(gpu_left[ln["id"]] for ln in lanes if not ln.get("holding") and not ln.get("paused") and not ln.get("dep"))
-        # 按时/按 CU 计费临时实例（#690 S7 / #726）：
-        # 实例级非 running 阶段（provisioning/staging/grace）豁免；
-        # 否则仅看当前正在执行的要卡任务：若存在在跑要卡任务且全部处于非 running 准备阶段则豁免
-        # （既避免多路并行混排 running 路被误豁免，也不让尚未占槽的 queued 排队任务否定正在准备的 GPU 任务的豁免）
+        # 按时/按 CU 计费临时实例（#690 S7 / #726 / #786）：
+        # 经唯一 ephemeral.phase_gpu_idle_mode 判定阶段豁免模式：
+        # - "prep"（provisioning/staging/grace）：豁免 gpu_idle；
+        # - "postprocess"（显式收尾阶段）：仅在 EP.POSTPROCESS_MAX_S（默认 20 分钟）硬上限内豁免，超时立即恢复常规 gpu_idle 告警防空烧；
+        # - "running"（含多路混排只要存在任意 running 要卡任务）：绝不豁免。
         if tight_idle:
-            if not EP.is_running_phase(hd.get("phase")):
-                in_prep_phase = True
-            else:
-                running_gpu_jobs = [
-                    j for j in snap["jobs"]
-                    if (j.get("host") or lane_host_map.get(j.get("lane"))) == hd["id"]
-                    and j.get("status") == "running"
-                    and not j.get("hold")
-                    and not j.get("no_gpu")
-                ]
-                in_prep_phase = bool(running_gpu_jobs) and all(
-                    not EP.is_running_phase(j.get("phase")) for j in running_gpu_jobs
-                )
+            running_gpu_jobs = [
+                j for j in snap["jobs"]
+                if (j.get("host") or lane_host_map.get(j.get("lane"))) == hd["id"]
+                and j.get("status") == "running"
+                and not j.get("hold")
+                and not j.get("no_gpu")
+            ]
+            phase_mode = EP.phase_gpu_idle_mode(hd.get("phase"), running_gpu_jobs)
         else:
-            in_prep_phase = False
+            running_gpu_jobs = []
+            phase_mode = "running"
         if tight_idle:
             if EP._valid_cu_rate(hd.get("cu_rate")) is None and spec_rates is None:
                 spec_rates = EP.spec_cu_rates(t)
@@ -1749,15 +1754,56 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
             eff_min, rate_desc = float(al_cfg["gpu_idle_min"]), ""
         win = eff_min * 60
         hs = hstate.setdefault(hd["id"], {})
-        # 同 host_id 更换 instance_id 时重置空转段、切入时刻与历史起点，避免旧实例去重键吞掉新实例空转告警或旧历史误顶锅（#726）
+        # 同 host_id 更换 instance_id 时重置空转段、切入时刻、收尾计时与历史起点，避免旧实例去重键吞掉新实例空转告警或旧历史误顶锅（#726、#786）
         inst_id = hd.get("instance_id") if tight_idle else None
         if inst_id:
             if hs.get("instance_id") and hs["instance_id"] != inst_id:
                 hs["gpu_idle"] = None
                 hs["work_since"] = 0
                 hs["inst_since"] = round(t)
+                hs["postprocess_jobs"] = None
+                hs["postprocess_exempt"] = False
             hs["instance_id"] = inst_id
         inst_since = (hs.get("inst_since") or 0) if inst_id else 0
+        # 显式 postprocess 收尾阶段硬时长上限计时（#786）：按单个任务的运行身份保留收尾起点，
+        # 绝不因同机其他并行任务结束或切换而重置仍在收尾任务的计时；
+        # 有效豁免期内免报 gpu_idle；任一收尾任务超时后立即解除豁免且不再追加 work_since 宽限，当轮即可恢复 gpu_idle 告警。
+        hs.pop("postprocess_since", None)
+        hs.pop("postprocess_key", None)
+        old_pp = hs.get("postprocess_jobs") if isinstance(hs.get("postprocess_jobs"), dict) else {}
+        was_pp_exempt = bool(hs.get("postprocess_exempt"))
+        postprocess_expired = False
+        postprocess_elapsed_s = 0.0
+        if tight_idle and unfinished:
+            new_pp: dict[str, int] = {}
+            for j in running_gpu_jobs:
+                if j.get("phase") == "postprocess":
+                    st_s = str(round(float(j["start_ts"]))) if j.get("start_ts") is not None else ""
+                    rk = f"{j.get('lane') or ''}/{j['id']}:{st_s}"
+                    new_pp[rk] = int(old_pp.get(rk) or round(t))
+            if not running_gpu_jobs and hd.get("phase") == "postprocess":
+                new_pp["__host__"] = int(old_pp.get("__host__") or round(t))
+            hs["postprocess_jobs"] = new_pp or None
+            if phase_mode == "postprocess" and new_pp:
+                oldest_pp = min(new_pp.values())
+                postprocess_elapsed_s = max(0.0, t - float(oldest_pp))
+                if postprocess_elapsed_s >= EP.POSTPROCESS_MAX_S:
+                    postprocess_expired = True
+                    in_prep_phase = False
+                    hs["postprocess_exempt"] = False
+                else:
+                    in_prep_phase = True
+                    hs["postprocess_exempt"] = True
+            else:
+                hs["postprocess_exempt"] = False
+                in_prep_phase = (phase_mode == "prep")
+                if was_pp_exempt and not in_prep_phase:
+                    # 从 postprocess 正常退出切回 running：给新 running 阶段重置 work_since，避免收尾期低利用率历史立刻误顶锅
+                    hs["work_since"] = round(t)
+        else:
+            hs["postprocess_jobs"] = None
+            hs["postprocess_exempt"] = False
+            in_prep_phase = (phase_mode == "prep")
         if tight_idle:
             # 按时计费临时实例按“最后一次活跃/非 ok 之后的连续低利用率尾段”判断空转时长（#726）：
             # 既不受较大采集间隔（如 interval=180s > win/2）截断边界点的困扰，也不被单点采样误触发
@@ -1776,10 +1822,12 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         # 旧状态缺键时 hs.get("work_since") 为 None（非 0），ws==0 → work_long==True，不压制已持续空转的老项目首轮告警
         if not unfinished or in_prep_phase:
             hs["work_since"] = 0
+        elif postprocess_expired:
+            hs["work_since"] = 0
         elif hs.get("work_since") == 0:
             hs["work_since"] = round(t)
         ws = hs.get("work_since") or 0
-        work_long = not ws or t - ws >= win
+        work_long = True if postprocess_expired else (not ws or t - ws >= win)
         # 去保活实时利用率守门（#491）：常驻主机看 worker 去保活 now（仅保活时为 0）；
         # 按时计费临时实例无 ka.sh 保活，直接看客户端实时 util，与 raw_util=True 历史口径一致（#726）
         if tight_idle:
@@ -1819,6 +1867,8 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 elif j.get("log_mtime"):
                     why.append(f"{j['id']} 日志 {(t - j['log_mtime']) / 60:.0f} 分钟前更新")
             why = [w for w in why if w]
+            if postprocess_expired:
+                why.insert(0, f"收尾阶段（postprocess）已持续 {postprocess_elapsed_s / 60:.0f} 分钟，超过 {EP.POSTPROCESS_MAX_MIN} 分钟上限")
             if tight_idle:
                 rate_s = f"（{rate_desc}，门槛按 CU 速率收紧至 {eff_min:g} 分钟）" if rate_desc else f"（按时计费，门槛收紧至 {eff_min:g} 分钟）"
                 head = (f"{hd['label']}{rate_s}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
@@ -2709,8 +2759,30 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
     out_dir.mkdir(parents=True, exist_ok=True)
     glob_snap = snapshot()                             # 工作台上一轮的全局快照：本项目的登记（车道按它）、借来的主机、同机别的项目
     now = time.time()
-    cfg = lanes_cfg(cfg, glob_snap, out_dir / ".labmon", now)
     ephs = EP.project_hosts(cfg["id"], now, hide_s=cfg["hide_done_hours"] * 3600)
+    # 在线临时 Agent 主机（C4 统一 worker）须在 lanes_cfg 之前进入 cfg["hosts"]，
+    # 否则 with_queues 认不出该主机（临时主机不进 hosts.toml）会把 glob_snap["regs"] 里该机登记的真实 gpu_queue 车道滤掉（#786）
+    if ephs:
+        pre_hs = list(cfg["hosts"])
+        pre_seen = {h["id"] for h in pre_hs}
+        for rec in ephs:
+            if not (EP._is_agent_rec(rec) and rec.get("state") == "online"):
+                continue
+            hid = rec["host_id"]
+            eph_cfg = EP._agent_host_cfg(rec)
+            eph_cfg.update({
+                "grace_until": rec.get("grace_until"),
+                "phase": EP.effective_phase(rec.get("phase"), online=True, grace_until=rec.get("grace_until")),
+                "handover_until": rec.get("handover_until"),
+                "want_stop": bool(rec.get("want_stop")),
+            })
+            if hid in pre_seen:
+                pre_hs = [({**x, **eph_cfg} if x["id"] == hid else x) for x in pre_hs]
+            else:
+                pre_hs.append(eph_cfg)
+                pre_seen.add(hid)
+        cfg = dict(cfg, hosts=pre_hs)
+    cfg = lanes_cfg(cfg, glob_snap, out_dir / ".labmon", now)
     if ephs:
         ehs = list(cfg["hosts"])
         eqs = list(cfg["queues"])

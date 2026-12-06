@@ -51,6 +51,7 @@
      - 原生支持 `labmon queue ls/new/add/rm/par/kill/retry/log`、`labmon worker status/fit/reset-hist`、`labmon pause/drain/resume`、`# labmon: par=N`（上限 32）、`after=`/`afterany=`（含跨主机）、`vram=`/`ram=`/`cpus=`/`needs=`；状态与队列锁一律留在容器本地盘 `/tmp/labmon/<host-id>`，绝不放 Drive FUSE；
      - 高抢卡成本实例加 `--fail-grace 900`（失败热停保修：保留热盘 15 分钟供原地修 bug 并 `labmon queue retry` 续跑，正常完成走 `--unassign` / `--unassign-delay`）；
      - 队列跑完还想接着追加新任务加 `--keep-vm`（可选 `--handover-grace 600`），交棒待命期内直接 `labmon queue add` 即可续跑；
+     - **混合任务显式收尾阶段（防 `gpu_idle` 误报）**：GPU 训练结束后若需 10–15 分钟多核 CPU 核验或打大单包，在脚本进入收尾前于日志行首打印 `PHASE postprocess`（统一 worker 与 `attach`/`track`/`relay` 均自动解析透传），20 分钟硬上限内豁免 `gpu_idle` 并暂停 `noprogress`（超时立刻恢复告警防忘切回空烧；切回训练打印 `PHASE running`；绝不因高 CPU / `PROGRESS` 自动压制 `gpu_idle`）。
    - **兜底模式（非统一 worker）**：
      - 补挂已在跑的单进程：`labmon colab launch -s <会话> attach --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> [--unassign]`（自然退出一律报 `rc=0`，成败核产物/日志；不支持 `queue`/`pause`）；
      - 纯内网看板远端连不通时：用 `labmon colab launch -s <会话> -- <裸命令>` 脱离启动后，本机后台跑 `labmon colab relay --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> --stop-vm`（中继自带短 exec，无需另跑 `keepalive`；默认 `--probe-timeout 30`、首轮探活至少 45s 且遇瞬时网络失败自动短退避重试，未显式传 `--ttl` 时按 `--interval` 与 `--probe-timeout` 自动保底，上限 600s）。`colab relay` 仅用于无法走公网推模式的轻量单进程附着，受限于非子进程无退出码且遵循单执行器原则，不提供 `--stop-vm-on-success` 或原地热切新 PID；需要失败宽限、留盘抢救或多任务队列时，统一使用主力模式 `labmon colab launch worker`（`--fail-grace` / `--keep-vm`）。
@@ -73,4 +74,4 @@
 
 ## 附录 B：浏览器 Notebook 兜底接入
 
-仅 `google-colab-cli` 不可用或需交互调试时使用：在 Colab 左侧 Secrets 放 `LABMON_URL` 与 `LABMON_TOKEN`（不写单元格），挂载 Drive 后从 `/api/client/ephemeral.py` 下载最薄客户端，用 `with labmon_ephemeral.track(project=..., host_id=..., job=..., est_min=..., drive_root=..., artifact_dir=..., unassign=True) as run:` 包裹单条训练循环并调用 `run.progress(step, total)`（支持 `run.stop_requested` 检查远程停止、`run.set_phase("staging"|"running")`、`fail_grace=` 与 `remaining_seconds()`）。
+仅 `google-colab-cli` 不可用或需交互调试时使用：在 Colab 左侧 Secrets 放 `LABMON_URL` 与 `LABMON_TOKEN`（不写单元格），挂载 Drive 后从 `/api/client/ephemeral.py` 下载最薄客户端，用 `with labmon_ephemeral.track(project=..., host_id=..., job=..., est_min=..., drive_root=..., artifact_dir=..., unassign=True) as run:` 包裹单条训练循环并调用 `run.progress(step, total)`（支持 `run.stop_requested` 检查远程停止、`run.set_phase("staging"|"running"|"postprocess")`、`fail_grace=` 与 `remaining_seconds()`）。

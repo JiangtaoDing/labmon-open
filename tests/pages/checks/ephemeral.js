@@ -693,6 +693,13 @@ module.exports = function register(ctx) {
     ok(stP.kind === "phase" && stP.code === "prep" && stP.label === "准备中" && stP.cls === "b-warn", "非 running 阶段在线临时主机应判定为准备中琥珀态");
     const bRun = run(C, `ephemeralPhaseBadge({phase: "running"})`);
     ok(bRun === "", "running 阶段不额外渲染冗余阶段徽标");
+    // #786：显式收尾阶段 postprocess 展示为「收尾中」（b-info），主机状态保持「在跑 · 收尾中」
+    const phPP = run(C, `ephemeralPhase({phase: "postprocess"})`);
+    ok(phPP && phPP.key === "postprocess" && phPP.label === "收尾中" && phPP.badgeCls === "b-info", "ephemeralPhase 应识别 postprocess 为「收尾中」");
+    const bPP = run(C, `ephemeralPhaseBadge({phase: "postprocess"})`);
+    ok(bPP.includes("收尾中") && bPP.includes("b-info"), `postprocess 应渲染收尾中徽标：${bPP}`);
+    const stPP = run(C, `hostState({...D.hosts.find(h => h.id === "colab-t4-01"), phase: "postprocess"}, ${now})`);
+    ok(stPP.kind === "phase" && stPP.code === "run" && stPP.label === "在跑" && stPP.detail === "收尾中", `postprocess 主机状态应为在跑·收尾中：${JSON.stringify(stPP)}`);
     // 总览任务表与调度卡共用的 etaOf：准备阶段不拿 worker 推演或估时补一个预计结束（#576 审查）
     const etaRun = run(C, `(() => { const h = D.hosts.find(h => h.id === "colab-t4-01"); return etaOf({...h.status.running[0], phase: "running", h}); })()`);
     ok(etaRun && etaRun.ts > 0, "running 阶段照常有预计结束（对照）");
