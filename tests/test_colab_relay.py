@@ -67,7 +67,11 @@ def _local_kernel(calls: list, *, secret: str | None = None, tc: unittest.TestCa
 
 def _spawn(code: str) -> subprocess.Popen:
     """远端训练进程的替身：独立会话启动（同 colab.md 要求的 setsid 脱离 kernel）。"""
-    return subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+    proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+    if not os.path.isdir("/proc"):
+        # 无 /proc 的平台（如 macOS）下 _is_target_alive 退化为 os.kill(pid, 0)，直接子进程退出后若未回收会保持 zombie 被误判存活
+        threading.Thread(target=proc.wait, daemon=True).start()
+    return proc
 
 
 def _reap(proc: subprocess.Popen) -> None:
@@ -629,12 +633,83 @@ class TestCli(unittest.TestCase):
             self.assertEqual(CLI.main(["colab", "relay", "--project", "p", "--job", "j", "--phase", "staging", "--grace", "3"]), 0)
         self.assertTrue(m_track.called)
         self.assertEqual(m_target.call_args.kwargs, {"pid_required": False})
-        self.assertEqual((m.call_args.kwargs["phase"], m.call_args.kwargs["grace_s"], m.call_args.kwargs["pid"]), ("staging", 3.0, None))
+        self.assertEqual((m.call_args.kwargs["phase"], m.call_args.kwargs["grace_s"], m.call_args.kwargs["pid"],
+                          m.call_args.kwargs["ttl_s"], m.call_args.kwargs["probe_timeout"]),
+                         ("staging", 3.0, None, None, CR.DEFAULT_PROBE_TIMEOUT))
+        self.assertEqual(CR.DEFAULT_PROBE_TIMEOUT, 30.0)
         for bad in ("--url", "--token", "--unassign"):
             with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
                 CLI.main(["colab", "relay", "--project", "p", "--job", "j", bad] + ([] if bad == "--unassign" else ["x"]))
         at = LE.build_parser().parse_args(["attach", "--project", "p", "--job", "j", "--pid", "7", "--log", "/tmp/l", "--url", "http://x"])
-        self.assertEqual((at.pid, at.log, at.url), (7, "/tmp/l", ["http://x"]))
+        self.assertEqual((at.pid, at.log, at.url, at.ttl), (7, "/tmp/l", ["http://x"], LE.DEFAULT_TTL))
+
+    def test_resolve_ttl_s_auto_floor_cap_and_explicit_override(self):
+        """未传 --ttl 时按 interval 与 probe_timeout 自动保底并封顶 600s；显式传 --ttl 时尊重用户值。"""
+        self.assertEqual(CR.resolve_ttl_s(30.0, 30.0, None), 210)
+        self.assertEqual(CR.resolve_ttl_s(60.0, 30.0, None), 300)
+        self.assertEqual(CR.resolve_ttl_s(30.0, 60.0, None), 300)
+        self.assertEqual(CR.resolve_ttl_s(120.0, 120.0, None), EP.TTL_MAX)
+        self.assertEqual(CR.resolve_ttl_s(5.0, 5.0, None), EP.TTL_DEFAULT)
+        self.assertEqual(CR.resolve_ttl_s(60.0, 60.0, 150), 150)
+
+    def test_probe_timeout_first_round_widened_and_retries_transient_errors(self):
+        """首轮探测超时至少 45s，遇瞬时 ProbeError 按短退避重试；明确核对错误不重试；Ctrl+C 立即脱离。"""
+        seen_timeouts: list = []
+        waits: list = []
+        ok_out = _wrap_json({"alive": True, "now": time.time(), "mono": 1.0, "cpu": {}, "gpus": [], "storage": []})
+
+        # 1) 前 2 次瞬时失败，第 3 次成功；且首轮超时 >= 45s、后续轮次按 probe_timeout
+        def flaky_runner(argv, timeout, stdin_text=None):
+            seen_timeouts.append(argv[argv.index("--timeout") + 1])
+            if len(seen_timeouts) <= 2:
+                return 1, "", "websocket timeout"
+            return 0, ok_out, ""
+
+        relay = CR.ColabRelay(probe_timeout=30.0, runner=flaky_runner)
+        with mock.patch.object(relay, "_wait", side_effect=waits.append), mock.patch("sys.stderr"):
+            tracker, _sampler, _first = CR.start(relay, url="http://127.0.0.1:1", token="", project="proj-a", job="j1",
+                                                 host_id="colab-retry", poster=lambda *a, **k: (200, {"ok": True}))
+            relay.probe()
+        self.assertEqual(seen_timeouts, ["45", "45", "45", "30"])
+        self.assertEqual(waits, list(CR.FIRST_PROBE_BACKOFF_S))
+        self.assertEqual(tracker.ttl_s, 210)
+
+        # 用户显式传入更大 probe_timeout=60 时首轮不缩小
+        seen_timeouts.clear()
+        relay_wide = CR.ColabRelay(probe_timeout=60.0, runner=lambda argv, t, s=None: (seen_timeouts.append(argv[argv.index("--timeout") + 1]), (0, ok_out, ""))[1])
+        relay_wide.probe(first=True)
+        self.assertEqual(seen_timeouts, ["60"])
+
+        # 2) 连续失败耗尽重试次数抛 ProbeError
+        fails = [0]
+        waits.clear()
+        relay_fail = CR.ColabRelay(runner=lambda *a: (fails.__setitem__(0, fails[0] + 1), (1, "", "connect failed"))[1])
+        with mock.patch.object(relay_fail, "_wait", side_effect=waits.append), mock.patch("sys.stderr"):
+            with self.assertRaises(CR.ProbeError):
+                CR.start(relay_fail, url="http://127.0.0.1:1", token="", project="proj-a", job="j1", host_id="colab-fail")
+        self.assertEqual(fails[0], 1 + CR.FIRST_PROBE_RETRIES)
+        self.assertEqual(len(waits), CR.FIRST_PROBE_RETRIES)
+
+        # 3) 远端返回明确 error（确定性核对失败）立即抛 RuntimeError，不重试
+        err_calls = [0]
+        err_out = _wrap_json({"error": "目标进程 PID 999 不存在或已退出"})
+        relay_err = CR.ColabRelay(pid=999, runner=lambda *a: (err_calls.__setitem__(0, err_calls[0] + 1), (0, err_out, ""))[1])
+        with mock.patch("sys.stderr"):
+            with self.assertRaises(RuntimeError):
+                CR.start(relay_err, url="http://127.0.0.1:1", token="", project="proj-a", job="j1", host_id="colab-err")
+        self.assertEqual(err_calls[0], 1)
+
+        # 4) 首轮退避期间收到本机中断：立即脱离返回 128+SIGINT
+        sig_calls = [0]
+        relay_sig = CR.ColabRelay(runner=lambda *a: (sig_calls.__setitem__(0, sig_calls[0] + 1), (1, "", "timeout"))[1])
+
+        def interrupt_wait(_sec):
+            os.kill(os.getpid(), signal.SIGINT)
+
+        with mock.patch.object(relay_sig, "_wait", side_effect=interrupt_wait), mock.patch("sys.stderr"):
+            rc = relay_sig.run(url="http://127.0.0.1:1", token="", project="proj-a", job="j1", host_id="colab-sig")
+        self.assertEqual(rc, 128 + signal.SIGINT)
+        self.assertEqual(sig_calls[0], 1)
 
 
 class TestRelayEndToEndBoard(unittest.TestCase):
@@ -843,6 +918,29 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         self.assertEqual(rec["state"], "online")                   # 不伪造终态，交给看板按 ttl_s 判断连
         self.assertFalse(rec.get("released"))
         self.assertIsNone(live.poll())
+
+    def test_cli_to_board_auto_ttl_floor_and_explicit_override(self):
+        """端到端上游集成：经 CLI.main 调真实 relay_cli 到临时看板，未传 --ttl 自动保底，显式传 --ttl 尊重用户值。"""
+        # 1) 未传 --ttl，调大 --interval 60 与 --probe-timeout 45 -> 自动保底 3*(60+45)+30 = 345
+        proc1 = _spawn("import time; time.sleep(0.5)")
+        self.addCleanup(_reap, proc1)
+        real_runner = _local_kernel([])
+        with mock.patch.object(CR, "_default_runner", side_effect=real_runner), mock.patch("sys.stderr"):
+            rc1 = CLI.main(["colab", "relay", "--project", "proj-a", "--job", "exp-auto-ttl", "--pid", str(proc1.pid),
+                            "--host-id", "colab-auto-ttl", "--interval", "60", "--probe-timeout", "45"])
+        self.assertEqual(rc1, 0)
+        rec1 = EP.load_json(EP._file("colab-auto-ttl"), None)
+        self.assertEqual(rec1["ttl_s"], 345)
+
+        # 2) 显式传 --ttl 150 -> 尊重用户值 150
+        proc2 = _spawn("import time; time.sleep(0.5)")
+        self.addCleanup(_reap, proc2)
+        with mock.patch.object(CR, "_default_runner", side_effect=real_runner), mock.patch("sys.stderr"):
+            rc2 = CLI.main(["colab", "relay", "--project", "proj-a", "--job", "exp-explicit-ttl", "--pid", str(proc2.pid),
+                            "--host-id", "colab-explicit-ttl", "--interval", "60", "--probe-timeout", "45", "--ttl", "150"])
+        self.assertEqual(rc2, 0)
+        rec2 = EP.load_json(EP._file("colab-explicit-ttl"), None)
+        self.assertEqual(rec2["ttl_s"], 150)
 
 
 if __name__ == "__main__":

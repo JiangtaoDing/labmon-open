@@ -15,6 +15,7 @@ import ast
 import functools
 import inspect
 import json
+import math
 import os
 import re
 import signal
@@ -34,7 +35,10 @@ _BEGIN_MARK = "__LABMON_RELAY_JSON_BEGIN__"
 _END_MARK = "__LABMON_RELAY_JSON_END__"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
-DEFAULT_PROBE_TIMEOUT = 20.0
+DEFAULT_PROBE_TIMEOUT = 30.0
+FIRST_PROBE_TIMEOUT_MIN = 45.0
+FIRST_PROBE_RETRIES = 2
+FIRST_PROBE_BACKOFF_S = (2.0, 4.0)
 DEFAULT_MAX_PROBE_FAILS = 10
 STOP_POLL_S = 1.0
 MAX_LOG_CHUNK_BYTES = 64 * 1024
@@ -269,6 +273,16 @@ def _log_result(data: Dict[str, Any]) -> Optional[Tuple[Tuple[int, int], int, by
     return (int(inode[0]), int(inode[1])), int(off), base64.b64decode(b64 or ""), bool(reset)
 
 
+def resolve_ttl_s(interval: float, probe_timeout: float, ttl_s: Optional[int] = None) -> int:
+    """计算 relay 实际生效的 ttl_s（唯一实现）：显式传入时尊重用户值，缺省按 interval 与 probe_timeout 自动保底（上限 TTL_MAX）。"""
+    if ttl_s is not None:
+        return int(ttl_s)
+    iv = max(5.0, float(interval))
+    pt = max(1.0, float(probe_timeout))
+    auto = int(math.ceil(3.0 * (iv + pt) + 30.0))
+    return max(EP.TTL_DEFAULT, min(EP.TTL_MAX, auto))
+
+
 class ColabRelay:
     """一台远端 Colab 的中继：每轮一次 colab exec 探测，结果交给 EphemeralTracker 上报。"""
 
@@ -309,9 +323,10 @@ class ColabRelay:
         self.sync = EP.PeriodicSync(colab_bin)     # 中继不跑 keepalive，余额同样每 15 分钟顺带同步（#700）
 
     # ---- colab exec 一层 ----
-    def call_remote(self, entry: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    def call_remote(self, entry: str, args: Dict[str, Any], *, timeout: Optional[float] = None) -> Dict[str, Any]:
+        eff = self.probe_timeout if timeout is None else max(1.0, float(timeout))
         return exec_remote(self._runner, self.colab_bin, entry, args, colab_config=self.colab_config, server=self.server,
-                           timeout=self.probe_timeout)
+                           timeout=eff)
 
     def probe(self, *, first: bool = False, pgid: Optional[int] = None) -> Dict[str, Any]:
         args: Dict[str, Any] = {"first": first, "drive_root": self.drive_root, "pid": self.pid,
@@ -320,7 +335,8 @@ class ColabRelay:
             args["log"] = self.log_path
             args.update(self.tailer.read_args(first=first))
             args["max_bytes"] = None if first else MAX_LOG_CHUNK_BYTES
-        return self.call_remote("relay_probe", args)
+        timeout = max(self.probe_timeout, FIRST_PROBE_TIMEOUT_MIN) if first else self.probe_timeout
+        return self.call_remote("relay_probe", args, timeout=timeout)
 
     def release_vm(self) -> None:
         """释放远端实例：本机 colab [--config P] stop [-s S]（EphemeralTracker 的 releaser）。"""
@@ -415,11 +431,17 @@ class ColabRelay:
             signal.signal(signal.SIGTERM, _on_sig)
             signal.signal(signal.SIGINT, _on_sig)
         try:
-            tracker, sampler, first = start(self, **tracker_kw)
+            try:
+                tracker, sampler, first = start(self, **tracker_kw)
+            except ProbeError:
+                if self.local_sig:
+                    return self._detach()
+                raise
             if self.local_sig:
                 return self._detach()
-            print("[labmon-colab-relay] 已启动（project={}，job={}，host_id={}{}；令牌只在本机）".format(
-                tracker.project, tracker.job_id, tracker.host_id, "，pid={}".format(self.pid) if self.pid else ""),
+            print("[labmon-colab-relay] 已启动（project={}，job={}，host_id={}{}，ttl={}s；令牌只在本机）".format(
+                tracker.project, tracker.job_id, tracker.host_id,
+                "，pid={}".format(self.pid) if self.pid else "", tracker.ttl_s),
                 file=sys.stderr, flush=True)
             data, fails = first, 0
             while True:
@@ -462,15 +484,37 @@ class ColabRelay:
 def start(relay: ColabRelay, **tracker_kw: Any) -> Tuple[LE.EphemeralTracker, _RemoteSampler, Dict[str, Any]]:
     """首轮探测（核对云盘挂载、目标进程，取实例启动时刻与硬件），再按远端结果建 EphemeralTracker。
 
-    远端核对不过抛 RuntimeError（同 attach），colab exec 不通抛 ProbeError。
+    首轮遇到瞬时 ProbeError 按短退避重试（不重试远端明确返回的 error，如目标不存在/云盘未挂）。
+    远端核对不过抛 RuntimeError（同 attach），colab exec 连续不通抛 ProbeError。
     """
-    first = relay.probe(first=True)
+    attempts = 1 + max(0, int(FIRST_PROBE_RETRIES))
+    first: Optional[Dict[str, Any]] = None
+    for idx in range(attempts):
+        try:
+            first = relay.probe(first=True)
+            break
+        except ProbeError as exc:
+            if relay.local_sig or idx + 1 >= attempts:
+                raise
+            delay = FIRST_PROBE_BACKOFF_S[min(idx, len(FIRST_PROBE_BACKOFF_S) - 1)]
+            print(
+                "[labmon-colab-relay] 首轮远端探测失败（第 {}/{} 次），{:g} 秒后重试：{}".format(
+                    idx + 1, attempts, delay, exc
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            relay._wait(delay)
+            if relay.local_sig:
+                raise
+    assert first is not None
     if first.get("error"):
         raise RuntimeError(str(first["error"]))
     relay.starttime = first.get("starttime")
     offset = time.time() - float(first.get("now") or time.time())
     sampler = _RemoteSampler(first)
     accel = tracker_kw.pop("accel", None) or first.get("accel")
+    tracker_kw["ttl_s"] = resolve_ttl_s(relay.interval, relay.probe_timeout, tracker_kw.get("ttl_s"))
     tracker = LE.EphemeralTracker(
         sampler=sampler,
         releaser=relay.release_vm,
@@ -497,7 +541,7 @@ def relay_cli(
     est_min: Optional[float] = None,
     gpus: Optional[str] = None,
     interval: float = LE.DEFAULT_INTERVAL,
-    ttl_s: int = LE.DEFAULT_TTL,
+    ttl_s: Optional[int] = None,
     grace_s: float = LE.DEFAULT_GRACE,
     drive_root: Optional[str] = None,
     artifact_dir: Optional[str] = None,

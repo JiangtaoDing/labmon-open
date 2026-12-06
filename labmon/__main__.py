@@ -1019,11 +1019,15 @@ def cmd_colab(argv: list[str]) -> int:
     cp.add_argument("--project", default=None, help="仅清理指定项目下已结束的临时主机")
     cp.add_argument("--all", action="store_true", dest="all_ended", help="清理当前账号有权清理的全部已结束临时主机（跳过在线实例）")
     rp = sub.add_parser("relay", help="纯内网看板中继模式：本机拉取远端 Colab 指标与日志增量并直连转发看板（绝不下发令牌到远端）")
-    LE._add_track_args(rp)
+    LE._add_track_args(
+        rp,
+        ttl_default=None,
+        ttl_help="服务端失联超时秒数（90–600；缺省按 --interval 与 --probe-timeout 自动保底，上限 600）",
+    )
     LE._add_target_args(rp, pid_required=False)
     CL.add_colab_args(rp)
     rp.add_argument("--stop-vm", action="store_true", help="目标自然退出后也在本机执行 `colab stop` 释放实例（收到看板远程停止时一律释放）")
-    rp.add_argument("--probe-timeout", type=float, default=CR.DEFAULT_PROBE_TIMEOUT, help="单次远端探测超时秒数（同步透传给 `colab exec --timeout`，默认 20）")
+    rp.add_argument("--probe-timeout", type=float, default=CR.DEFAULT_PROBE_TIMEOUT, help="单次远端探测超时秒数（同步透传给 `colab exec --timeout`，默认 30；首轮至少 45）")
     rp.add_argument("--max-probe-fails", type=int, default=CR.DEFAULT_MAX_PROBE_FAILS, help="远端连续探测失败达到此次数后退出中继（退出码 3，设 0 不限次，默认 10）")
     if argv[:1] == ["launch"]:
         return CL.launch_cli(["--help"])

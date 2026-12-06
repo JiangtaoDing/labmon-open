@@ -8,7 +8,7 @@
 
 - **职责边界与凭据只在本机**：labmon 只负责调度监控、画时间线、唤醒 `labmon wait` 与展示个人 CU 摘要，不代抢卡、不管文件传输、不收 Google OAuth 凭据。`LABMON_TOKEN`、rclone OAuth token 只放本机 `chmod 600` 文件、运行期临时环境变量或 Colab Secrets，不写进仓库、`monitor.toml`、日志或 Drive。
 - **开卡前已登记、降级先问用户**：开卡前先 `labmon project push` 并备好 `LABMON_TOKEN`；目标规格无货是否降级（如 `A100` → `L4`）或回退实验室队列，先问用户并同步发 `labmon notify send`。
-- **只用短 exec，不空烧 CU**：统一走 `labmon colab launch / keepalive / relay / stop`（短超时 exec），不用 `colab exec --timeout 0` 长连接。每台队列结束带 `--unassign`（短跑带 `--unassign-delay`）；跑完、放弃或启动失败立刻 `labmon colab stop -s <会话>`；后台抢卡进程每会话最多一个，不用即停。
+- **只用短 exec，不空烧 CU**：统一走 `labmon colab launch / keepalive / relay / stop`（`labmon` 全部 `colab` 封装调用均已带外层硬超时兜底），**勿在实验会话中裸跑无外层超时的上游 `colab exec` 命令**（更不用 `colab exec --timeout 0` 长连接）。每台队列结束带 `--unassign`（短跑带 `--unassign-delay`）；跑完、放弃或启动失败立刻 `labmon colab stop -s <会话>`；后台抢卡进程每会话最多一个，不用即停。
 - **Drive 两层存储与单包中转**：训练读写在容器热盘 `/content/work/`；Drive 只放打包的数据集、权重、checkpoint 与最终产物，不放 `.git/`、碎文件与高频日志，不直接 mmap Drive FUSE 权重，不对 Drive 跑 `du` / `find`；多个小文件一律打单 `.tar` 经 Drive 中转。
 
 ## 1. 无头 CLI 工作流（`google-colab-cli` + 统一 worker）
@@ -53,7 +53,7 @@
      - 队列跑完还想接着追加新任务加 `--keep-vm`（可选 `--handover-grace 600`），交棒待命期内直接 `labmon queue add` 即可续跑；
    - **兜底模式（非统一 worker）**：
      - 补挂已在跑的单进程：`labmon colab launch -s <会话> attach --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> [--unassign]`（自然退出一律报 `rc=0`，成败核产物/日志；不支持 `queue`/`pause`）；
-     - 纯内网看板远端连不通时：用 `labmon colab launch -s <会话> -- <裸命令>` 脱离启动后，本机后台跑 `labmon colab relay --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> --stop-vm`（中继自带短 exec，无需另跑 `keepalive`）。
+     - 纯内网看板远端连不通时：用 `labmon colab launch -s <会话> -- <裸命令>` 脱离启动后，本机后台跑 `labmon colab relay --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> --stop-vm`（中继自带短 exec，无需另跑 `keepalive`；默认 `--probe-timeout 30`、首轮探活至少 45s 且遇瞬时网络失败自动短退避重试，未显式传 `--ttl` 时按 `--interval` 与 `--probe-timeout` 自动保底，上限 600s）。`colab relay` 仅用于无法走公网推模式的轻量单进程附着，受限于非子进程无退出码且遵循单执行器原则，不提供 `--stop-vm-on-success` 或原地热切新 PID；需要失败宽限、留盘抢救或多任务队列时，统一使用主力模式 `labmon colab launch worker`（`--fail-grace` / `--keep-vm`）。
 5. **收尾、远程停机与清理**：
    - 24h 参考上限前（满 22h 报 `host_expiring:`）：确认 checkpoint 已原子同步至 Drive，脚本循环内可调 `labmon_ephemeral.remaining_seconds(max_hours=24.0)` 提前换实例。
    - 网页「停止实例」在统一 worker 模式下经长轮询秒级排空并优雅终止在跑任务，随后自动调用 `runtime.unassign()`；推模式兜底（`attach`/`track`）在下次心跳（≤ 30s）触发同样链路。

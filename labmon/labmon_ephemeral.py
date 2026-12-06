@@ -2449,7 +2449,14 @@ def _parse_gpus(raw: Optional[str]) -> Optional[List[int]]:
     return [int(x.strip()) for x in raw.split(",") if x.strip() != ""]
 
 
-def _add_track_args(parser: argparse.ArgumentParser, *, need_job: bool = True, need_host_id: bool = False) -> None:
+def _add_track_args(
+    parser: argparse.ArgumentParser,
+    *,
+    need_job: bool = True,
+    need_host_id: bool = False,
+    ttl_default: Optional[int] = DEFAULT_TTL,
+    ttl_help: Optional[str] = None,
+) -> None:
     """attach 与本机 `labmon colab relay`（#577）共用的任务与上报参数（唯一定义）。"""
     parser.add_argument("--project", required=True, help="项目 id（与 monitor.toml 一致）")
     if need_job:
@@ -2463,7 +2470,7 @@ def _add_track_args(parser: argparse.ArgumentParser, *, need_job: bool = True, n
     parser.add_argument("--est", type=float, default=None, help="预计时长（分钟）")
     parser.add_argument("--gpus", default=None, help="所用 GPU 序号，逗号分隔；纯 CPU 写 none")
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL, help="心跳间隔秒数（默认 30）")
-    parser.add_argument("--ttl", type=int, default=DEFAULT_TTL, help="服务端失联超时秒数（90–600，默认 180）")
+    parser.add_argument("--ttl", type=int, default=ttl_default, help=ttl_help or "服务端失联超时秒数（90–600，默认 180）")
     parser.add_argument(
         "--grace", type=float, default=DEFAULT_GRACE,
         help="收到终止/远程停止指令后等待目标进程回写 checkpoint 的宽限秒数（默认 15）",
