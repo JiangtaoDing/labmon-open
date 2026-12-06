@@ -461,6 +461,71 @@ if (!html.includes("45.5<small> / 100 GiB</small>") || !html.includes("全盘扫
             r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, f"真实上游 Drive-only 端到端渲染失败：\n{r.stderr}")
 
+    def test_colab_subscription_upstream_to_frontend_e2e(self):
+        """#742：真实 save_colab(subscription + balance) → colab_view → users.view → 前端精确批次与订阅表单交互。"""
+        from labmon import ephemeral as EP
+        from labmon import users as U
+
+        now = float(time.time())
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d}):
+            EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 100.0, "start_date": None}}, t=now)
+            EP.save_colab("alice", {"balance": 145.0, "rate": 2.5}, t=now)
+            cv = EP.colab_view("alice")
+            self.assertIsNotNone(cv)
+            self.assertEqual(cv["subscription"]["grant_day"], 15)
+            self.assertEqual(len(cv["lots"]), 2)
+            self.assertFalse(cv["pre_open"])
+
+            ident = U.Ident(name="alice", role="user", scopes=frozenset({"read", "project", "account"}), via="session", key="k1")
+            base_snap = S.overview()
+            base_snap["generated"] = now
+            base_snap["my_colab"] = None
+            with mock.patch.object(U, "user_hosts", return_value=[]):
+                acc = U.access(ident, base_snap)
+                viewed = U.view(ident, base_snap, acc)
+                me_obj = U.me(ident, "lan")
+            self.assertIsNotNone(viewed.get("my_colab"))
+
+            ov_js = Path(self.tmp.name, "overview.js")
+            snap_f = Path(d, "viewed.json")
+            me_f = Path(d, "me.json")
+            snap_f.write_text(json.dumps(viewed, ensure_ascii=False), encoding="utf-8")
+            me_f.write_text(json.dumps(me_obj, ensure_ascii=False), encoding="utf-8")
+            js_check = r"""
+const fs = require("fs");
+const {mkCtx, run, leak} = require("./tests/pages/dom.js");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const snap = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const me = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const C = mkCtx(src, snap, {hash: "#/fleet/colab", filename: "overview.js", me});
+run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true; syncColabFromSnap(); render(true);");
+const html = C.document.getElementById("view").innerHTML;
+if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
+if (!html.includes("按月度订阅推算：每月 <b>15</b> 日发放 <b>100</b> CU")) {
+  throw new Error("页面未渲染月度订阅摘要");
+}
+if (!html.includes("按 FIFO 消耗顺序：") || !html.includes("45 CU") || !html.includes("100 CU")) {
+  throw new Error("页面未渲染多期 FIFO 批次明细");
+}
+if (html.includes("记账前余额到期日")) {
+  throw new Error("已配订阅且无超额余额时不应显示记账前余额手填框");
+}
+// 展开编辑态，验证表单控件、快捷填入与独立草稿在校验失败/重绘后不被覆盖（#742 PR #779 P2-3）
+run(C, "accAct('colab-sub-toggle', {});");
+const editHtml = C.document.getElementById("view").innerHTML;
+if (!editHtml.includes("accolabsubday") || !editHtml.includes("accolabsubcu") || !editHtml.includes("Pro+ 500 CU")) {
+  throw new Error("订阅编辑表单缺少预期控件");
+}
+run(C, "ACC.colabSubDraft.grant_day = '99'; ACC.colabSubDraft.monthly_cu = '500'; ACC.colabSubDraft.start_date = '2026-02-01'; accAct('colab-sub-save', {});");
+const afterErrHtml = C.document.getElementById("view").innerHTML;
+if (!afterErrHtml.includes("每月发放日须为 1–31 的整数")) throw new Error("未展示订阅校验错误");
+if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"') || !afterErrHtml.includes('value="2026-02-01"')) {
+  throw new Error("校验失败重绘后订阅表单草稿被清空或覆盖");
+}
+"""
+            r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, f"真实上游 Colab 订阅端到端渲染失败：\n{r.stderr}")
+
     def test_overview_profiles_snapshot_contract(self):
         """#690 U2 + S5：全档案快照覆盖 CAP_PROFILES 全部 10 类主机，且各工作台快照主机均带合法 caps 与 tags。"""
         from labmon import caps as CP

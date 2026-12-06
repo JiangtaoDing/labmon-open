@@ -1168,7 +1168,7 @@ function diskLine(h, opts = {}) {
   }
   return null;
 }
-// 个人 Colab CU 到期提醒（#281、#700）：lot 是服务端批次账（ephemeral.colab_lots）里最近到期的一批 {cu, exp_date, pre}；
+// 个人 Colab CU 到期提醒（#281、#700、#742）：lot 是服务端批次账（ephemeral.colab_lots）里最近到期的一批 {cu, exp_date, pre, sub?, grant_date?}；
 // 没有 lot 时（还没开始记账）按手填的 expireAt 提醒整份余额
 function colabExpireInfo(expireAt, nowSec, lot) {
   if (lot) expireAt = lot.exp_date;
@@ -1177,9 +1177,11 @@ function colabExpireInfo(expireAt, nowSec, lot) {
   if (!m) return null;
   const target = new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59).getTime() / 1000;
   const days = Math.floor((target - (nowSec || Date.now() / 1000)) / 86400);
-  const what = lot ? `最近一批约 ${lot.cu} CU ` : "";
-  const src = lot && !lot.pre ? "按余额上升推算的发放批次：发放后 90 天到期、先用最早的一批（以 Colab 页面为准，同步间隔长时日期是约数）"
-    : (lot ? "开始记账前的余额，到期日是手填的" : "手动填写的到期/刷新日");
+  const what = lot ? (lot.sub ? `最近一批 ${lot.cu} CU ` : `最近一批约 ${lot.cu} CU `) : "";
+  const src = lot && lot.sub
+    ? (lot.grant_date ? `按月度订阅推算的批次（${lot.grant_date} 发放 + 90 天到期，FIFO 逆序反推）` : "按月度订阅推算的批次（发放后 90 天到期，FIFO 逆序反推）")
+    : (lot && !lot.pre ? "按余额上升推算的发放批次：发放后 90 天到期、先用最早的一批（以 Colab 页面为准，同步间隔长时日期是约数）"
+      : (lot ? "开始记账前的余额，到期日是手填的" : "手动填写的到期/刷新日"));
   const tipText = `${src}：${expireAt}`;
   if (days < 0) return {text: `${what}已过期 ${-days} 天（${expireAt}）`, level: "bad", tip: tipText};
   if (days === 0) return {text: `${what}今日到期（${expireAt}）`, level: "bad", tip: tipText};

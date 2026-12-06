@@ -1006,6 +1006,11 @@ def cmd_colab(argv: list[str]) -> int:
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
     sp.add_argument("--drive-remote", default=None, help="本机 rclone 的 Drive 远端名（只配了一个时自动找；顺带推 Drive 额度，没装 rclone 跳过）")
     sp.add_argument("--scan-drive", action="store_true", help="强制触发一次 Google Drive 占用分布脱敏扫描（忽略 64 MiB 变动与冷却门槛）")
+    subp = sub.add_parser("subscription", help="查看、设置或清除个人 Colab 月度订阅参数，按每月发放日与实时余额精确推算 CU 到期日")
+    subp.add_argument("--grant-day", type=int, default=None, help="每月发放日（1–31，遇短月自动对齐月末）")
+    subp.add_argument("--monthly-cu", type=float, default=None, help="每期月度赠额 CU（如 Pro 为 100，Pro+ 为 500）")
+    subp.add_argument("--start-date", default=None, help="可选首期订阅日（YYYY-MM-DD，不早于该日生成订阅批次）")
+    subp.add_argument("--clear", action="store_true", help="清除月度订阅配置，回退原批次账/手动到期日模式")
     dcp = sub.add_parser("drive-cleanup", help="在本机调用 rclone cleanup 清空 Google Drive 回收站并同步最新额度（沿用本机凭据环境，看板不存凭据）")
     dcp.add_argument("--drive-remote", default=None, help="本机 rclone 的 Drive 远端名（只配了一个时自动找）")
     dcp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（清空后自动同步用）")
@@ -1025,6 +1030,8 @@ def cmd_colab(argv: list[str]) -> int:
     a = ap.parse_args(argv)
     if a.sub == "sync":
         return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run, drive_remote=a.drive_remote, scan_drive=a.scan_drive)
+    if a.sub == "subscription":
+        return EP.colab_subscription_cli(grant_day=a.grant_day, monthly_cu=a.monthly_cu, start_date=a.start_date, clear=a.clear)
     if a.sub == "drive-cleanup":
         return EP.drive_cleanup_cli(drive_remote=a.drive_remote, colab_bin=a.colab_bin)
     if a.sub == "keepalive":

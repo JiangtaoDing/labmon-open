@@ -1,7 +1,7 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
 const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, tokOpen: false,
-             colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
+             colabSubEdit: false, colabSubDraft: null, colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
 function uaName(ua) {                                  // 会话的浏览器写成「Safari · macOS」，全文在悬停里
@@ -22,6 +22,8 @@ function accLeave(r) {
   if (r.kind !== "me" && !colabView) {
     delete ACC.at.me;
     ACC.tokOpen = false;
+    ACC.colabSubEdit = false;
+    ACC.colabSubDraft = null;
     ACC.colabUsageAt = null;
     ACC.colabUsageErr = null;
   }
@@ -223,6 +225,61 @@ async function accAct(act, d = {}) {
   }
   if (act === "colab-clear-exp") {
     return accPost("ephemeral/colab", {expire_at: null}, "colab", "me", syncColab);
+  }
+  if (act === "colab-sub-toggle") {
+    ACC.colabSubEdit = !ACC.colabSubEdit;
+    if (ACC.colabSubEdit) {
+      const sub = (ACC.me || ME)?.colab?.subscription || D.my_colab?.subscription || null;
+      ACC.colabSubDraft = {
+        grant_day: sub?.grant_day != null ? String(sub.grant_day) : "",
+        monthly_cu: sub?.monthly_cu != null ? String(sub.monthly_cu) : "",
+        start_date: sub?.start_date || "",
+      };
+    } else {
+      ACC.colabSubDraft = null;
+    }
+    if (ACC.err?.k === "colab") ACC.err = null;
+    return render(false);
+  }
+  if (act === "colab-sub-preset") {
+    if (d.cu) {
+      ACC.colabSubDraft ||= {grant_day: v("accolabsubday"), monthly_cu: "", start_date: v("accolabsubstart")};
+      ACC.colabSubDraft.monthly_cu = String(d.cu);
+      const el = document.getElementById("accolabsubcu");
+      if (el) { el.value = String(d.cu); el.focus(); }
+    }
+    return;
+  }
+  if (act === "colab-sub-save") {
+    const dayStr = (ACC.colabSubDraft?.grant_day ?? v("accolabsubday")).trim();
+    const cuStr = (ACC.colabSubDraft?.monthly_cu ?? v("accolabsubcu")).trim();
+    const startStr = (ACC.colabSubDraft?.start_date ?? v("accolabsubstart")).trim();
+    ACC.colabSubDraft = {grant_day: dayStr, monthly_cu: cuStr, start_date: startStr};
+    const gd = Number(dayStr), mcu = Number(cuStr);
+    if (!/^\d+$/.test(dayStr) || !Number.isInteger(gd) || gd < 1 || gd > 31) {
+      ACC.err = {k: "colab", m: "每月发放日须为 1–31 的整数"};
+      return render(false);
+    }
+    if (!cuStr || !Number.isFinite(mcu) || mcu <= 0 || mcu > 100000) {
+      ACC.err = {k: "colab", m: "每期月度赠额须大于 0 且不超过 100000 CU"};
+      return render(false);
+    }
+    if (startStr && !/^\d{4}-\d{2}-\d{2}$/.test(startStr)) {
+      ACC.err = {k: "colab", m: "首期订阅日须为 YYYY-MM-DD 格式"};
+      return render(false);
+    }
+    return accPost("ephemeral/colab", {subscription: {grant_day: gd, monthly_cu: mcu, start_date: startStr || null}}, "colab", "me", j => {
+      ACC.colabSubEdit = false;
+      ACC.colabSubDraft = null;
+      syncColab(j);
+    });
+  }
+  if (act === "colab-sub-clear") {
+    return accPost("ephemeral/colab", {subscription: null}, "colab", "me", j => {
+      ACC.colabSubEdit = false;
+      ACC.colabSubDraft = null;
+      syncColab(j);
+    });
   }
   if (act === "cli-os") {
     ACC.cliOs = d.os === "win" ? "win" : "unix";
@@ -766,7 +823,7 @@ function clientSec(M) {
     `${helpTip("acc_cli")}${M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : ""}`);
 }
 // 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448、#468、#736）：总览右侧抽屉（#/colab）与「Colab」独立子页（#/fleet/colab）共用同一份实现与交互
-const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
+const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || c.subscription || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
 function colabSummaryParts(M) {
   const C = M?.colab || {};
   const liveColabs = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up);
@@ -919,6 +976,78 @@ function colabUsageSec(opts = {}) {
     ${body}
   </div>`;
 }
+function colabLotsHtml(C, now) {
+  const lots = Array.isArray(C.lots) ? C.lots : [];
+  if (!lots.length || (!C.subscription && lots.length <= 1)) return "";
+  const items = lots.map(x => {
+    const src = x.sub && x.grant_date ? `${esc(x.grant_date)} 发放` : (x.pre ? "额外/记账前" : "批次账");
+    let expTxt = '<span class="mut">到期日未填</span>';
+    if (x.exp_date) {
+      const days = x.exp != null ? Math.floor((x.exp - now) / 86400) : null;
+      const cls = days != null && days <= 0 ? "color:var(--bad);font-weight:600" : (days != null && days <= 3 ? "color:var(--warn);font-weight:600" : "");
+      const left = days == null ? "" : (days < 0 ? `（已过期 ${-days} 天）` : (days === 0 ? "（今日到期）" : `（剩 ${days} 天）`));
+      expTxt = `<span${cls ? ` style="${cls}"` : ""}>${esc(x.exp_date)} 到期${left}</span>`;
+    }
+    return `<span class="colab-lot-item"><span class="mut">${src}</span> · <b>${esc(String(x.cu))} CU</b> · ${expTxt}</span>`;
+  }).join("");
+  return `<div class="colab-lots sm"><span class="colab-lots-lbl mut">按 FIFO 消耗顺序：</span><div class="colab-lots-list">${items}</div></div>`;
+}
+function colabSubSec(C) {
+  const sub = C.subscription || null;
+  if (!ACC.colabSubEdit) {
+    if (sub) {
+      const sd = sub.start_date ? ` · 首期 ${esc(sub.start_date)}` : "";
+      return `<div class="colab-sub-box sm">
+        <div class="colab-sub-hd">
+          <span>按月度订阅推算：每月 <b>${esc(String(sub.grant_day))}</b> 日发放 <b>${esc(String(sub.monthly_cu))}</b> CU${sd}</span>
+          <span class="colab-sub-acts">
+            <button type="button" class="btn mini-btn" data-acc="colab-sub-toggle" ${ACC.busy ? "disabled" : ""}>修改</button>
+            <button type="button" class="btn mini-btn" data-acc="colab-sub-clear" ${ACC.busy ? "disabled" : ""}>清除</button>
+          </span>
+        </div>
+      </div>`;
+    }
+    return `<div class="colab-sub-box sm">
+      <div class="colab-sub-hd">
+        <span class="mut">按月度订阅自动推算到期日（填一次每月发放日与月赠额，按 90 天 FIFO 精确反推）</span>
+        <span class="colab-sub-acts">
+          <button type="button" class="btn mini-btn" data-acc="colab-sub-toggle" ${ACC.busy ? "disabled" : ""}>设置月度订阅</button>
+        </span>
+      </div>
+    </div>`;
+  }
+  const draft = ACC.colabSubDraft || {
+    grant_day: sub?.grant_day != null ? String(sub.grant_day) : "",
+    monthly_cu: sub?.monthly_cu != null ? String(sub.monthly_cu) : "",
+    start_date: sub?.start_date || "",
+  };
+  const dayVal = draft.grant_day ?? "";
+  const cuVal = draft.monthly_cu ?? "";
+  const startVal = draft.start_date ?? "";
+  return `<div class="colab-sub-box editing sm">
+    <div class="colab-sub-hd">
+      <b>月度订阅参数</b>
+      <span class="colab-sub-presets">
+        <span class="mut">快捷填入：</span>
+        <button type="button" class="btn mini-btn" data-acc="colab-sub-preset" data-cu="100" ${ACC.busy ? "disabled" : ""}>Pro 100 CU</button>
+        <button type="button" class="btn mini-btn" data-acc="colab-sub-preset" data-cu="500" ${ACC.busy ? "disabled" : ""}>Pro+ 500 CU</button>
+      </span>
+    </div>
+    <div class="colab-sub-fields">
+      <label class="colab-sub-field"><span class="mut">每月发放日 (1–31)</span><input id="accolabsubday" data-colab-sub="grant_day" class="ain colab-sub-num" type="number" min="1" max="31" step="1" placeholder="如 15" value="${esc(dayVal)}" ${ACC.busy ? "disabled" : ""}></label>
+      <label class="colab-sub-field"><span class="mut">每期月赠额 (CU)</span><input id="accolabsubcu" data-colab-sub="monthly_cu" class="ain colab-sub-num" type="number" min="0.01" max="100000" step="any" placeholder="如 100" value="${esc(cuVal)}" ${ACC.busy ? "disabled" : ""}></label>
+      <label class="colab-sub-field"><span class="mut">首期订阅日 (可选)</span><input id="accolabsubstart" data-colab-sub="start_date" class="ain colab-sub-date" type="date" value="${esc(startVal)}" ${ACC.busy ? "disabled" : ""}></label>
+    </div>
+    <div class="colab-sub-foot">
+      <span class="mut">遇短月/2 月自动对齐月末；超出近 90 天订阅额的额外买包自动退回批次账/手动日期兜底。</span>
+      <span class="colab-sub-acts">
+        <button type="button" class="btn pri mini-btn" data-acc="colab-sub-save" ${ACC.busy ? "disabled" : ""}>保存订阅</button>
+        <button type="button" class="btn mini-btn" data-acc="colab-sub-toggle" ${ACC.busy ? "disabled" : ""}>取消</button>
+        ${sub ? `<button type="button" class="btn mini-btn" data-acc="colab-sub-clear" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}
+      </span>
+    </div>
+  </div>`;
+}
 function myColabBody(M, where = "me", opts = {}) {
   const C = M.colab || {}, now = D.generated || Date.now() / 1000;
   const isPage = !!opts.page;
@@ -928,9 +1057,11 @@ function myColabBody(M, where = "me", opts = {}) {
   const statHtml = statParts.length
     ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("")
     : '<span class="mut">尚未上报个人 CU 摘要（在终端运行 <code>labmon colab sync</code> 即可同步）。</span>';
-  // 到期日由服务端批次账推算（#700）；手填的只管开始记账前就有的余额，账里没有这部分了就不再显示
+  const lotsHtml = colabLotsHtml(C, now);
+  const subSec = colabSubSec(C);
+  // 到期日由服务端批次账/月度订阅推算（#700、#742）；手填的只管来源不明的记账前/超额余额，账里没有这部分了就不再显示
   const expForm = C.pre_open === false ? "" : `<div class="colab-exp-form">
-    <label class="sm mut colab-exp-lbl" for="accolabexp" ${tip("开始记账前就有的余额来源不明，填它的到期日；之后的发放看板按余额上升自动记批次、按 90 天推算")}>记账前余额到期日</label>
+    <label class="sm mut colab-exp-lbl" for="accolabexp" ${tip("开始记账前或超出订阅总额的余额来源不明，填它的到期日；订阅批次或之后新增批次按 90 天自动推算")}>${C.subscription ? "额外余额到期日" : "记账前余额到期日"}</label>
     <div class="colab-exp-row">
       <input id="accolabexp" class="ain colab-exp-in" type="date" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}>
       <button type="button" class="btn mini-btn" data-acc="colab-save" ${ACC.busy ? "disabled" : ""}>保存日期</button>
@@ -954,6 +1085,8 @@ function myColabBody(M, where = "me", opts = {}) {
           </div>
           ${expForm ? `<div class="colab-ov-ctl">${expForm}</div>` : ""}
         </div>
+        ${lotsHtml}
+        ${subSec}
         ${accLine("colab")}
       </section>
       ${driveSec}
@@ -967,6 +1100,8 @@ function myColabBody(M, where = "me", opts = {}) {
   return `<div style="display:flex;flex-direction:column;gap:10px">
       <div class="sm mut">个人付费算力，不计入组内份额</div>
       <div class="sm colab-stats colab-stat-grid">${statHtml}</div>
+      ${lotsHtml}
+      ${subSec}
       ${expForm}
       ${accLine("colab")}
       ${driveSec}

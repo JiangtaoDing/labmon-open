@@ -274,6 +274,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("pushcat" in d && POP?.k === "acc-push") { POP.mute ||= new Set(); t.checked ? POP.mute.delete(d.pushcat) : POP.mute.add(d.pushcat); return; }
   if ("sessproj" in d || "sesshol" in d || "sessall" in d || "sesstime" in d) return sessInput(t);
   if ("popField" in d && POP?.draft && (t.type === "radio" || t.tagName === "SELECT")) { POP.draft[d.popField] = t.value; return; }
+  if ("colabSub" in d && ACC.colabSubEdit) { ACC.colabSubDraft ||= {}; ACC.colabSubDraft[d.colabSub] = t.value; return; }
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
   if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池
@@ -305,6 +306,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
   if (e.target.dataset?.sesstime) sessInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
+  if (e.target.dataset?.colabSub && ACC.colabSubEdit) { ACC.colabSubDraft ||= {}; ACC.colabSubDraft[e.target.dataset.colabSub] = e.target.value; }
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;
   if (e.target.dataset?.plwin && PM?.form?.editW?.user === e.target.dataset.plwin) PM.form.editW.val = e.target.value;
 });
@@ -595,7 +597,7 @@ document.addEventListener("submit", e => {                // 账号表单与验�
   if (!ACC.busy) accAct(f.dataset.accf);
 });
 
-const BLANK_COLAB = {balance: null, rate: null, active: null, updated: null, expire_at: null, last_ended_at: null, drive: null};
+const BLANK_COLAB = {balance: null, rate: null, active: null, updated: null, expire_at: null, subscription: null, last_ended_at: null, drive: null};
 // 将快照里的 D.my_colab 同步回 ME.colab / ACC.me.colab（#364、#468）：my_colab 消失时同步清空缓存防残留旧日期
 function syncColabFromSnap() {
   if (!ME) return;

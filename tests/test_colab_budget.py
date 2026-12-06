@@ -1,6 +1,7 @@
 """#700：Colab 额度交给实验会话规划——labmon status 的「Colab 额度」段、colab_budget 告警、保活顺带同步与 Drive 额度。"""
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import os
@@ -305,7 +306,7 @@ class CuLedgerTest(unittest.TestCase):
         self.assertEqual(led["lots"], [{"t": None, "cu": 20.0, "pre": True}])
         # 又过 2 小时余额到 115：升幅 95 + 期间消耗 10 = 发放 105，时刻取两次同步的中点；消耗先扣记账前那批
         led = EP._ledger_apply(led, 115.0, 5.0, 5.0, T0 + 14400)
-        self.assertEqual(led["lots"], [{"t": None, "cu": 10.0, "pre": True}, {"t": round(T0 + 10800), "cu": 105.0, "pre": False}])
+        self.assertEqual(led["lots"], [{"t": None, "cu": 10.0, "pre": True}, {"t": round(T0 + 10800), "cu": 105.0, "pre": False, "gap": 7200}])
         # 读数误差内的小涨不算发放
         self.assertEqual(len(EP._ledger_apply(led, 115.5, 0.0, 5.0, T0 + 14500)["lots"]), 2)
         # 记账前那批用完后，手填到期日不再适用，最近到期的是推算的那批
@@ -862,6 +863,242 @@ class PeriodicSyncTest(unittest.TestCase):
             now[0] += 60
             self.assertFalse(ps.tick())
         self.assertEqual(sync.call_count, 1)
+
+
+class ColabSubscriptionExpiryTest(unittest.TestCase):
+    """#742：按月度订阅周期与实时余额 FIFO 逆序精确推算 CU 到期日（含短月/闰年、90 天过期、超额买包兜底、校验与 CLI）。"""
+
+    @staticmethod
+    def _ts(date_s: str, hour: int = 12, minute: int = 0, second: int = 0) -> float:
+        y, m, d = (int(x) for x in date_s.split("-"))
+        return datetime.datetime(y, m, d, hour, minute, second).timestamp()
+
+    def test_first_period_and_start_date_boundaries(self):
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-03-15"}
+        # 早于首期订阅日：无有效订阅期，余额退回 expire_at/pre 兜底不丢数额
+        d_before = {"subscription": sub, "balance": 60.0, "expire_at": "2026-04-30"}
+        lots_before = EP.colab_lots(d_before, self._ts("2026-03-14"))
+        self.assertEqual([(x["cu"], x["exp_date"], x["pre"]) for x in lots_before], [(60.0, "2026-04-30", True)])
+
+        # 首期未满月（2026-03-20）：仅 3/15 一期，剩余 72.5 CU 于 3/15 + 90 天 = 2026-06-13 到期
+        d_first = {"subscription": sub, "balance": 72.5}
+        lots_first = EP.colab_lots(d_first, self._ts("2026-03-20"))
+        self.assertEqual(len(lots_first), 1)
+        self.assertEqual(lots_first[0]["cu"], 72.5)
+        self.assertEqual(lots_first[0]["grant_date"], "2026-03-15")
+        self.assertEqual(lots_first[0]["exp_date"], "2026-06-13")
+        self.assertTrue(lots_first[0]["sub"])
+        self.assertFalse(lots_first[0]["pre"])
+
+    def test_multi_period_rollover_fifo_and_long_unsynced_recovery(self):
+        # 多月未同步（无 ledger），一次同步余额 235 CU → 逆序分配到最新 3 期，按 FIFO 从旧到新返回
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": None}
+        d = {"subscription": sub, "balance": 235.0}
+        lots = EP.colab_lots(d, self._ts("2026-06-01"))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots],
+            [
+                ("2026-03-15", 35.0, "2026-06-13"),
+                ("2026-04-15", 100.0, "2026-07-14"),
+                ("2026-05-15", 100.0, "2026-08-13"),
+            ],
+        )
+        # 2 期滚存：余额 140 CU → 4/15 剩 40、5/15 剩 100
+        lots2 = EP.colab_lots({"subscription": sub, "balance": 140.0}, self._ts("2026-06-01"))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots2],
+            [("2026-04-15", 40.0, "2026-07-14"), ("2026-05-15", 100.0, "2026-08-13")],
+        )
+
+    def test_month_end_and_leap_year_alignment(self):
+        # 平年 2026 年 grant_day=31：2 月对齐 2/28，4 月对齐 4/30
+        sub31 = {"grant_day": 31, "monthly_cu": 100.0, "start_date": None}
+        lots_non_leap = EP.colab_lots({"subscription": sub31, "balance": 260.0}, self._ts("2026-05-10"))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots_non_leap],
+            [
+                ("2026-02-28", 60.0, "2026-05-29"),
+                ("2026-03-31", 100.0, "2026-06-29"),
+                ("2026-04-30", 100.0, "2026-07-29"),
+            ],
+        )
+        # 闰年 2028 年 grant_day=29/31：2 月对齐 2/29
+        sub29 = {"grant_day": 29, "monthly_cu": 100.0, "start_date": None}
+        lots_leap = EP.colab_lots({"subscription": sub29, "balance": 180.0}, self._ts("2028-04-10"))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots_leap],
+            [
+                ("2028-02-29", 80.0, "2028-05-29"),
+                ("2028-03-29", 100.0, "2028-06-27"),
+            ],
+        )
+
+    def test_exact_90_day_expiry_window_and_short_feb_boundary(self):
+        # 2026-01-31 + 90 天 = 2026-05-01：5/1 23:59:58 仍有效（含 4 期），5/2 00:00:00 自动过期
+        sub31 = {"grant_day": 31, "monthly_cu": 100.0, "start_date": None}
+        d = {"subscription": sub31, "balance": 350.0}
+        lots_day90 = EP.colab_lots(d, self._ts("2026-05-01", 23, 59, 58))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots_day90],
+            [
+                ("2026-01-31", 50.0, "2026-05-01"),
+                ("2026-02-28", 100.0, "2026-05-29"),
+                ("2026-03-31", 100.0, "2026-06-29"),
+                ("2026-04-30", 100.0, "2026-07-29"),
+            ],
+        )
+        # 次日 00:00:00，1/31 那期过期，350 CU 超出剩余 3 期（300 CU）的 50 CU 走兜底不丢数额
+        lots_day91 = EP.colab_lots({"subscription": sub31, "balance": 250.0}, self._ts("2026-05-02", 0, 0, 0))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots_day91],
+            [
+                ("2026-02-28", 50.0, "2026-05-29"),
+                ("2026-03-31", 100.0, "2026-06-29"),
+                ("2026-04-30", 100.0, "2026-07-29"),
+            ],
+        )
+
+    def test_excess_balance_topup_fallback_preserves_total(self):
+        # 首期 2026-05-15，5/20 时仅有 1 期（100 CU），实时余额 160 CU（另买了 60 CU 散包）
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-05-15"}
+        t = self._ts("2026-05-20")
+        d = {"subscription": sub, "balance": 160.0, "expire_at": "2026-07-01"}
+        lots = EP.colab_lots(d, t)
+        self.assertAlmostEqual(sum(x["cu"] for x in lots), 160.0, places=2)
+        self.assertEqual([(x["cu"], x["exp_date"], x["pre"]) for x in lots], [
+            (60.0, "2026-07-01", True),
+            (100.0, "2026-08-13", False),
+        ])
+        # 未填 expire_at 时超额部分仍保留为 pre=True、exp=None，且 next_lot 仍可跳过它取到订阅批次
+        d_no_exp = {"subscription": sub, "balance": 160.0, "expire_at": None}
+        lots_no_exp = EP.colab_lots(d_no_exp, t)
+        self.assertAlmostEqual(sum(x["cu"] for x in lots_no_exp), 160.0, places=2)
+        self.assertTrue(lots_no_exp[0]["pre"])
+        self.assertIsNone(lots_no_exp[0]["exp"])
+        self.assertEqual(lots_no_exp[1]["exp_date"], "2026-08-13")
+
+    def test_validation_save_view_budget_and_clear_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {
+                "LABMON_STATE": tmp, "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"}):
+            LS.set_marker(True, "test")
+            FX.make_token("alice", role="user", scopes=("read", "project"))
+            FX.make_token("bob", role="user", scopes=("read", "project"))
+
+            for bad in (
+                "bad",
+                {"grant_day": 0, "monthly_cu": 100},
+                {"grant_day": 32, "monthly_cu": 100},
+                {"grant_day": True, "monthly_cu": 100},
+                {"grant_day": 15.5, "monthly_cu": 100},
+                {"grant_day": 15, "monthly_cu": 0},
+                {"grant_day": 15, "monthly_cu": -10},
+                {"grant_day": 15, "monthly_cu": float("inf")},
+                {"grant_day": 15, "monthly_cu": 100001},
+                {"grant_day": 15, "monthly_cu": 100, "start_date": "2026-02-30"},
+                {"grant_day": 15, "monthly_cu": 100, "start_date": "2026/03/01"},
+            ):
+                with self.assertRaises(EP.EphemeralError):
+                    EP.save_colab("alice", {"subscription": bad})
+
+            # 仅配置订阅（无余额）：colab_view 不返回 None，pre_open 为 False，不影响他人 bob
+            v0 = EP.save_colab("alice", {"subscription": {"grant_day": 10, "monthly_cu": 100, "start_date": None}})
+            self.assertEqual(v0["subscription"], {"grant_day": 10, "monthly_cu": 100.0, "start_date": None})
+            self.assertFalse(v0["pre_open"])
+            self.assertIsNotNone(EP.colab_view("alice"))
+            self.assertIsNone(EP.colab_view("bob"))
+
+            # 同步余额后自动按订阅推算 lots、next_lot 与 colab_budget
+            now = round(time.time())
+            v1 = EP.save_colab("alice", {"balance": 135.0, "rate": 5.0}, t=now)
+            self.assertEqual(len(v1["lots"]), 2)
+            self.assertTrue(all(x.get("sub") for x in v1["lots"]))
+            self.assertFalse(v1["pre_open"])
+            self.assertIsNotNone(v1["next_lot"])
+
+            # 清除订阅：回退原 ledger / expire_at 逻辑
+            v2 = EP.save_colab("alice", {"subscription": None}, t=now + 10)
+            self.assertIsNone(v2["subscription"])
+            self.assertTrue(v2["pre_open"])
+            self.assertTrue(all(not x.get("sub") for x in v2["lots"]))
+
+    def test_snapshot_updated_time_prevents_stale_reallocation_across_grant_day(self):
+        # 回归（PR #779 P2-1）：3/14 同步余额 80 CU，3/15 查询不把旧余额错误延后到 3/15 新一期；
+        # 5/17 查询时 2/15 批次（5/16 到期）按查询时刻过滤过期。
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": None}
+        upd = self._ts("2026-03-14", 12, 0, 0)
+        d = {"subscription": sub, "balance": 80.0, "updated": upd}
+        lots_on_grant = EP.colab_lots(d, self._ts("2026-03-15", 12, 0, 0))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots_on_grant],
+            [("2026-02-15", 80.0, "2026-05-16")],
+        )
+        # 与 colab_budget 按 updated 计算的批次完全一致
+        self.assertEqual(lots_on_grant, EP.colab_lots(d, upd))
+        # 超过 5/16 后按查询时刻自动过期不列
+        self.assertEqual(EP.colab_lots(d, self._ts("2026-05-17", 0, 0, 0)), [])
+
+    def test_short_gap_topup_preserved_even_below_subscription_capacity(self):
+        # 回归（PR #779 P2-2）：5/15 订阅 100 CU 用完后，5/20 额外买包 50 CU（短间隔同步 <= 2 天），
+        # 即使总余额 50 <= 100 仍保留 5/20 买包批次（8/18 到期，不标 sub），不误归入 5/15 订阅期。
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-05-15"}
+        t_zero = self._ts("2026-05-19", 18, 0, 0)
+        t_topup = self._ts("2026-05-20", 12, 0, 0)
+        led = EP._ledger_apply(None, 0.0, 0.0, None, t_zero)
+        led = EP._ledger_apply(led, 50.0, 0.0, 0.0, t_topup)
+        d = {"subscription": sub, "balance": 50.0, "updated": t_topup, "ledger": led}
+        lots = EP.colab_lots(d, self._ts("2026-05-21", 12, 0, 0))
+        self.assertEqual(len(lots), 1)
+        self.assertEqual(lots[0]["cu"], 50.0)
+        self.assertFalse(lots[0].get("sub", False))
+        self.assertFalse(lots[0]["pre"])
+        self.assertEqual(lots[0]["exp_date"], "2026-08-18")
+
+        # 若 5/15 订阅还剩 70 + 5/20 买包 50 = 120 CU：先用 5/15（8/13 到期，订阅），后用 5/20（8/18 到期，买包）
+        d_mix = {"subscription": sub, "balance": 120.0, "updated": t_topup, "ledger": led}
+        lots_mix = EP.colab_lots(d_mix, self._ts("2026-05-21", 12, 0, 0))
+        self.assertEqual(
+            [(x["cu"], x["exp_date"], bool(x.get("sub"))) for x in lots_mix],
+            [(70.0, "2026-08-13", True), (50.0, "2026-08-18", False)],
+        )
+
+        # 对照：长间隔未同步（如隔 40 天同步导致中点落在月中）不误判为额外买包，仍按月度订阅精确反推
+        t_old = self._ts("2026-04-10", 12, 0, 0)
+        led_long = EP._ledger_apply(None, 20.0, 0.0, None, t_old)
+        led_long = EP._ledger_apply(led_long, 80.0, 0.0, 0.0, t_topup)
+        d_long = {"subscription": sub, "balance": 80.0, "updated": t_topup, "ledger": led_long}
+        lots_long = EP.colab_lots(d_long, self._ts("2026-05-21", 12, 0, 0))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"], bool(x.get("sub"))) for x in lots_long],
+            [("2026-05-15", 80.0, "2026-08-13", True)],
+        )
+
+    def test_cli_subscription_commands(self):
+        calls: list[tuple] = []
+
+        def fake_call(method, path, body=None):
+            calls.append((method, path, body))
+            if method == "POST" and body == {"subscription": None}:
+                return {"ok": True, "colab": {"subscription": None, "lots": []}}
+            return {
+                "ok": True,
+                "colab": {
+                    "subscription": {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-03-15"},
+                    "lots": [{"cu": 80.0, "exp_date": "2026-06-13", "grant_date": "2026-03-15", "pre": False, "sub": True}],
+                },
+            }
+
+        with mock.patch("labmon.client.call", side_effect=fake_call), redirect_stdout(io.StringIO()) as out:
+            rc = EP.colab_subscription_cli(grant_day=15, monthly_cu=100.0, start_date="2026-03-15")
+            self.assertEqual(rc, 0)
+            self.assertIn("每月 15 日发放 100 CU", out.getvalue())
+            self.assertIn("2026-06-13 到期", out.getvalue())
+            self.assertEqual(EP.colab_subscription_cli(clear=True), 0)
+        self.assertEqual(calls[0][0], "POST")
+        self.assertEqual(calls[0][1], "/api/ephemeral/colab")
+        self.assertEqual(calls[1][2], {"subscription": None})
+
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(EP.colab_subscription_cli(grant_day=15), 2)
 
 
 if __name__ == "__main__":

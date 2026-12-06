@@ -1312,7 +1312,7 @@ class EphemeralColabV2Test(unittest.TestCase):
     def test_user_colab_storage_isolation_and_validation(self):
         # 从未用过 Colab：返回空字段且 colab_view 为 None（总览自动隐藏）
         self.assertEqual(EP.get_colab("alice"), {
-            "balance": None, "rate": None, "active": None, "updated": None, "expire_at": None, "last_ended_at": None,
+            "balance": None, "rate": None, "active": None, "updated": None, "expire_at": None, "subscription": None, "last_ended_at": None,
             "active_at": None, "over_since": None, "over_project": None, "drive": None, "sync_stale": None,
             "lots": [], "next_lot": None, "pre_open": True,
         })

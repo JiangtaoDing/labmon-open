@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import calendar
 from collections import OrderedDict
 import datetime
 try:
@@ -75,7 +76,9 @@ PURGE_S = 7 * 86400
 COLAB_SYNC_STALE_S = 1800        # 个人 Colab 同步快照满 30 分钟算过时（colab_sync_stale，#520）
 COLAB_LOW_CU = 20.0              # colab_budget：余额低于这么多 CU 算偏低（约 A100 1.5 小时、L4 4 小时，#700）
 SPEC_RATE_DAYS = 30              # colab_budget：规格的 CU/hr 回看最近这么多天的用量行（spec_cu_rates，#700）
-CU_LOT_TTL_S = 90 * 86400        # 一批 CU 发放后多久到期：Colab 公开说明是 90 天（以 Colab 页面为准），批次账按它推算（#700）
+CU_LOT_TTL_DAYS = 90             # 一批 CU 发放后多久到期（天）：Colab 公开说明是 90 天（以 Colab 页面为准，#700、#742）
+CU_LOT_TTL_S = CU_LOT_TTL_DAYS * 86400
+SUB_MONTHLY_CU_MAX = 100_000.0   # 月度订阅单期赠额校验上限（#742）
 CU_GRANT_TOL = 1.0               # 两次同步之间余额上升超过这么多 CU 才记一批发放（读数两位小数，期间消耗按速率估有误差）
 CU_LOTS_MAX = 24                 # 批次账最多留几批（按月发放约两年），多了把最早的两批并成一批
 DRIVE_FULL_PCT = 90.0            # labmon status：Drive 用量到这个百分比提示回收站占多少（#700）
@@ -2311,6 +2314,7 @@ def _blank_colab() -> dict:
         "active": None,
         "updated": None,
         "expire_at": None,
+        "subscription": None,
         "last_ended_at": None,
         "active_at": None,
         "over_since": None,
@@ -2330,6 +2334,7 @@ def _has_colab_data(d: dict) -> bool:
         or (d.get("active") is not None and d["active"] > 0)
         or d.get("updated") is not None
         or bool(d.get("expire_at"))
+        or bool(d.get("subscription"))
         or has_drive
     )
 
@@ -2501,7 +2506,11 @@ def _norm_ledger(raw) -> dict | None:
         lt = None if pre else _fnum(x.get("t"))
         if not pre and lt is None:
             continue
-        lots.append({"t": lt, "cu": float(x["cu"]), "pre": pre})
+        item = {"t": lt, "cu": float(x["cu"]), "pre": pre}
+        gap = _fnum(x.get("gap"))
+        if not pre and gap is not None and gap >= 0:
+            item["gap"] = round(gap)
+        lots.append(item)
     return {"since": float(raw["since"]), "bal": float(raw["bal"]), "at": float(raw["at"]), "lots": lots[:CU_LOTS_MAX]}
 
 
@@ -2528,7 +2537,7 @@ def _ledger_apply(led: dict | None, bal: float, rate: float | None, prev_rate: f
     rise = bal - led["bal"]
     if rise > CU_GRANT_TOL:
         _take_cu(lots, burn)
-        lots.append({"t": round((led["at"] + t) / 2), "cu": rise + burn, "pre": False})
+        lots.append({"t": round((led["at"] + t) / 2), "cu": rise + burn, "pre": False, "gap": round(max(0.0, t - led["at"]))})
     total = sum(x["cu"] for x in lots)
     if total > bal:
         _take_cu(lots, total - bal)
@@ -2544,10 +2553,8 @@ def _ledger_apply(led: dict | None, bal: float, rate: float | None, prev_rate: f
     return {"since": led["since"], "bal": bal, "at": t, "lots": lots}
 
 
-def colab_lots(d: dict, t: float) -> list[dict]:
-    """个人摘要里的 CU 各批（页面、labmon status 与续航共用，#700）：按先用的顺序 [{cu, exp, exp_date, pre}]，
-    exp 是到期时刻（发放 + CU_LOT_TTL_S；记账前那批用手填的 expire_at 当天结束，没填为 None），已过期的不列。
-    还没开始记账时整份余额算一批记账前余额。"""
+def _legacy_colab_lots(d: dict, t: float) -> list[dict]:
+    """未配置月度订阅（或订阅超额兜底）时的原 CU 批次账视图（#700）。"""
     led = d.get("ledger")
     if led:
         raw = led["lots"]
@@ -2561,6 +2568,167 @@ def colab_lots(d: dict, t: float) -> list[dict]:
         out.append({"cu": x["cu"], "exp": exp, "exp_date": time.strftime("%Y-%m-%d", time.localtime(exp)) if exp is not None else None,
                     "pre": x["pre"]})
     return out
+
+
+def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
+    total = year * 12 + (month - 1) + delta
+    return divmod(total, 12)[0], divmod(total, 12)[1] + 1
+
+
+def _sub_grant_dates_near(ref_today: datetime.date, grant_day: int) -> list[datetime.date]:
+    """返回围绕 ref_today（前 5 个月到后 1 个月）的所有月度订阅发放日，供判定额外买包距离使用。"""
+    out: list[datetime.date] = []
+    for delta in range(-5, 2):
+        y, m = _shift_month(ref_today.year, ref_today.month, delta)
+        out.append(datetime.date(y, m, min(grant_day, calendar.monthrange(y, m)[1])))
+    return out
+
+
+def colab_lots(d: dict, t: float) -> list[dict]:
+    """个人摘要里的 CU 各批（唯一实现，页面、labmon status、告警与续航共用，#700、#742）：
+    按 FIFO 先用顺序返回 [{cu, exp, exp_date, pre, (sub?, grant_date?)}]，已过期的不列。
+    - 已配置月度订阅（subscription）且 balance > 0：
+      1) 以余额同步时刻 ref_t = min(updated, t)（无 updated 时取 t）为基准还原当时有效订阅期（避免跨发放日未同步时把旧余额错误延后到新一期），
+         按每月发放日（短月/闰年自动对齐月末）、不早于 start_date、发放日 + 90 天 > ref_t 枚举；
+      2) 若 ledger 中存在短间隔（<= 2 天）明确观测到且距所有订阅发放日均 > 2 天的非 pre 额外买包批次，一并纳入候选发放流保留其真实到期日；
+      3) 按时间从新到旧 FIFO 逆序分配 min(rem, cap)，超出总量部分退回既有 ledger / expire_at 兜底不丢数额；
+      4) 最后按查询时刻 t 过滤已过期批次，保证与 colab_budget() 口径一致。
+    - 未配置订阅：沿用既有 ledger / expire_at 批次账逻辑。"""
+    sub = d.get("subscription")
+    if not isinstance(sub, dict) or not sub.get("grant_day") or not sub.get("monthly_cu"):
+        return _legacy_colab_lots(d, t)
+    bal = _fnum(d.get("balance"))
+    if bal is None or bal < 0.005:
+        return []
+    grant_day = int(sub["grant_day"])
+    monthly_cu = float(sub["monthly_cu"])
+    start_s = sub.get("start_date")
+    start_d = None
+    if isinstance(start_s, str) and start_s:
+        try:
+            start_d = datetime.date.fromisoformat(start_s)
+        except ValueError:
+            start_d = None
+    upd = _fnum(d.get("updated"))
+    ref_t = min(upd, t) if (upd is not None and upd > 0) else t
+    ref_today = datetime.datetime.fromtimestamp(ref_t).date()
+    # 候选发放流元素：(sort_ts, cap_cu, lot_template)
+    sources: list[tuple[float, float, dict]] = []
+    # 往前枚举 5 个月：覆盖 2 月短月边界下 90 天窗口内最多 4 期同时有效的边界（如 1/31 + 90 天 = 5/1）
+    for back in range(5):
+        y, m = _shift_month(ref_today.year, ref_today.month, -back)
+        gdate = datetime.date(y, m, min(grant_day, calendar.monthrange(y, m)[1]))
+        if gdate > ref_today:
+            continue
+        if start_d is not None and gdate < start_d:
+            continue
+        exp_date = gdate + datetime.timedelta(days=CU_LOT_TTL_DAYS)
+        exp = _day_end(exp_date.isoformat())
+        if exp is None or exp <= ref_t:
+            continue
+        g_ts = datetime.datetime(gdate.year, gdate.month, gdate.day).timestamp()
+        sources.append((g_ts, monthly_cu, {
+            "exp": exp,
+            "exp_date": exp_date.isoformat(),
+            "grant_date": gdate.isoformat(),
+            "pre": False,
+            "sub": True,
+        }))
+    # 合并 ledger 中短间隔观测到且远离订阅发放日（> 2 天）的明确额外买包批次
+    used_topup_ts: set[float] = set()
+    led = d.get("ledger")
+    if isinstance(led, dict) and isinstance(led.get("lots"), list):
+        near_gdates = _sub_grant_dates_near(ref_today, grant_day)
+        for x in led["lots"]:
+            if not isinstance(x, dict) or x.get("pre"):
+                continue
+            lt = _fnum(x.get("t"))
+            cu = _fnum(x.get("cu"))
+            gap = _fnum(x.get("gap"))
+            if lt is None or cu is None or cu < 0.005 or gap is None or gap > 2 * 86400:
+                continue
+            exp = lt + CU_LOT_TTL_S
+            if exp <= ref_t or lt > ref_t + 60:
+                continue
+            lot_d = datetime.datetime.fromtimestamp(lt).date()
+            if all(abs((lot_d - gd).days) > 2 for gd in near_gdates):
+                used_topup_ts.add(lt)
+                sources.append((lt, cu, {
+                    "exp": exp,
+                    "exp_date": time.strftime("%Y-%m-%d", time.localtime(exp)),
+                    "pre": False,
+                }))
+    sources.sort(key=lambda item: item[0], reverse=True)
+    rem = round(bal, 2)
+    alloc_lots: list[dict] = []
+    for _sort_ts, cap, tpl in sources:
+        if rem < 0.005:
+            break
+        take = round(min(rem, cap), 2)
+        if take < 0.005:
+            continue
+        alloc_lots.append(dict(tpl, cu=take))
+        rem = round(rem - take, 2)
+    alloc_lots.reverse()
+    merged = alloc_lots
+    if rem >= 0.005:
+        # 余额超出有效订阅与已识别买包总额（如早于首期 start_date 或长间隔未同步期间另买加量包）：退回 ledger / expire_at 兜底不丢数额
+        extra: list[dict] = []
+        need = rem
+        for x in _legacy_colab_lots(d, ref_t):
+            if need < 0.005:
+                break
+            if not x["pre"] and x["exp"] is not None and (x["exp"] - CU_LOT_TTL_S) in used_topup_ts:
+                continue
+            take = round(min(need, float(x["cu"])), 2)
+            if take < 0.005:
+                continue
+            extra.append(dict(x, cu=take))
+            need = round(need - take, 2)
+        if need >= 0.005:
+            exp_s = d.get("expire_at")
+            exp = _day_end(exp_s) if exp_s else None
+            if exp is not None and exp <= ref_t:
+                exp, exp_s = None, None
+            extra.append({"cu": need, "exp": exp, "exp_date": exp_s if exp is not None else None, "pre": True})
+        merged = extra + alloc_lots
+    # 按查询时刻 t 滤掉 ref_t 到 t 之间已到期的批次；无到期日的兜底批置前，其余按到期时刻升序（FIFO）
+    live = [x for x in merged if x["exp"] is None or x["exp"] > t]
+    return sorted(live, key=lambda x: (0, 0.0) if x["exp"] is None else (1, x["exp"]))
+
+
+def _norm_date_str(raw, field: str) -> str | None:
+    """严格校验可选 YYYY-MM-DD 日期字符串（None 或空串返回 None）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise EphemeralError(400, f"{field} 须为 YYYY-MM-DD 日期字符串")
+    s = raw.strip()
+    if not s:
+        return None
+    if not DATE_RE.fullmatch(s):
+        raise EphemeralError(400, f"{field} 日期格式须为 YYYY-MM-DD")
+    try:
+        datetime.date.fromisoformat(s)
+    except ValueError as e:
+        raise EphemeralError(400, f"{field} 不是有效日期：{s}") from e
+    return s
+
+
+def _norm_subscription(raw) -> dict | None:
+    """校验个人 Colab 月度订阅配置（唯一实现，#742）：{grant_day: 1–31, monthly_cu: >0, start_date?: YYYY-MM-DD} 或 null。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise EphemeralError(400, "subscription 须为对象或 null")
+    gd = raw.get("grant_day")
+    if isinstance(gd, bool) or not isinstance(gd, int) or gd < 1 or gd > 31:
+        raise EphemeralError(400, "subscription.grant_day 须为 1–31 的整数")
+    mcu = _num(raw.get("monthly_cu"), "subscription.monthly_cu", lo=0.0, hi=SUB_MONTHLY_CU_MAX, allow_none=False)
+    if mcu is None or mcu <= 0:
+        raise EphemeralError(400, "subscription.monthly_cu 须大于 0")
+    sd = _norm_date_str(raw.get("start_date"), "subscription.start_date")
+    return {"grant_day": gd, "monthly_cu": round(mcu, 2), "start_date": sd}
 
 
 def _norm_expire_at(raw) -> str | None:
@@ -2618,6 +2786,12 @@ def _read_colab_file(user: str) -> dict:
     exp = raw.get("expire_at")
     if isinstance(exp, str) and DATE_RE.fullmatch(exp):
         base["expire_at"] = exp
+    sub = raw.get("subscription")
+    if isinstance(sub, dict):
+        try:
+            base["subscription"] = _norm_subscription(sub)
+        except EphemeralError:
+            base["subscription"] = None
     op = raw.get("over_project")
     if isinstance(op, str) and PJ.ID_RE.fullmatch(op):
         base["over_project"] = op
@@ -2757,7 +2931,7 @@ def _colab_with_context(user: str, t: float | None = None, *, keep_ledger: bool 
     lots = colab_lots(d, t)                       # 批次账只给派生视图（#700）：各批、最近到期的一批、记账前余额还剩没剩
     d["lots"] = lots
     d["next_lot"] = next((x for x in lots if x["exp"] is not None), None)
-    d["pre_open"] = any(x["pre"] for x in lots) or not lots
+    d["pre_open"] = any(x["pre"] for x in lots) or (not lots and not d.get("subscription"))
     if not keep_ledger:
         d.pop("ledger", None)
     return d, has_host
@@ -2891,7 +3065,8 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
     watch = bool(rate) and d.get("sync_stale") is None and any(h.get("ok") for h in hosts.values())
     return {
         "user": acc["name"], "balance": bal, "rate": rate, "updated": upd, "sync_stale": d.get("sync_stale"),
-        "expire_at": d.get("expire_at"), "until": until, "waste": waste, "next_lot": d["next_lot"], "pre_open": d["pre_open"],
+        "expire_at": d.get("expire_at"), "subscription": d.get("subscription"),
+        "until": until, "waste": waste, "next_lot": d["next_lot"], "pre_open": d["pre_open"],
         "run_end": run_end,
         "queued_n": queued_n, "queued_cu": round(queued_cu, 1), "queued_unknown": unknown,
         "short": watch and run_end is not None and until is not None and until < run_end,
@@ -2914,7 +3089,9 @@ def colab_budget_text(b: dict, t: float) -> str:
             s += f"，其间约 {b['waste']:g} CU 来不及用就到期"
     nl = b.get("next_lot")
     if nl:
-        s += f"；最近一批约 {nl['cu']:g} CU {nl['exp_date']} 到期" + ("（手填）" if nl["pre"] else "")
+        tag = "（手填）" if nl["pre"] else ""
+        approx = "" if nl.get("sub") else "约 "
+        s += f"；最近一批{approx}{nl['cu']:g} CU {nl['exp_date']} 到期{tag}"
     return s
 
 
@@ -3052,6 +3229,8 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
                 usage_touched = True
         if "expire_at" in body:
             cur["expire_at"] = _norm_expire_at(body["expire_at"])
+        if "subscription" in body:
+            cur["subscription"] = _norm_subscription(body["subscription"])
         if "drive" in body:                       # Drive 额度与脱敏占用分布（rclone，#700、#712）：自带时刻，不动 updated
             prev_dr = cur.get("drive")
             dr = _norm_drive(body["drive"], at=t, prev=prev_dr)
@@ -3793,6 +3972,52 @@ def drive_cleanup_cli(
         return 3
     print(f"[labmon] 已清空 Google Drive 回收站（远端 {remote}:），正在同步最新额度…")
     return sync_colab_usage(colab_bin=colab_bin, drive_remote=remote)
+
+
+def colab_subscription_cli(
+    *,
+    grant_day: int | None = None,
+    monthly_cu: float | None = None,
+    start_date: str | None = None,
+    clear: bool = False,
+) -> int:
+    """本机 CLI `labmon colab subscription`：查看、设置或清除个人 Colab 月度订阅参数（#742）。"""
+    from . import client
+
+    try:
+        if clear:
+            resp = client.call("POST", "/api/ephemeral/colab", {"subscription": None})
+            print("[labmon] 已清除个人 Colab 月度订阅配置，已回退原批次账/手动到期日模式。")
+            return 0
+        if grant_day is not None or monthly_cu is not None or start_date is not None:
+            if grant_day is None or monthly_cu is None:
+                print("[labmon] 设置订阅须同时提供 --grant-day（1–31）与 --monthly-cu（>0）。", file=sys.stderr)
+                return 2
+            sub = _norm_subscription({"grant_day": grant_day, "monthly_cu": monthly_cu, "start_date": start_date})
+            resp = client.call("POST", "/api/ephemeral/colab", {"subscription": sub})
+            c = resp.get("colab") if isinstance(resp, dict) else {}
+        else:
+            c = client.call("GET", "/api/ephemeral/colab")
+    except EphemeralError as e:
+        print(f"[labmon] 参数错误：{e.msg}", file=sys.stderr)
+        return 2
+    except Exception as e:
+        print(f"[labmon] 请求看板失败：{e}", file=sys.stderr)
+        return 3
+
+    sub = c.get("subscription") if isinstance(c, dict) else None
+    if sub:
+        sd = f"，首期 {sub['start_date']}" if sub.get("start_date") else ""
+        print(f"[labmon] 当前 Colab 月度订阅：每月 {sub['grant_day']} 日发放 {sub['monthly_cu']:g} CU{sd}")
+    else:
+        print("[labmon] 当前未配置 Colab 月度订阅（可用 --grant-day <1-31> --monthly-cu <CU> [--start-date YYYY-MM-DD] 设置）。")
+    lots = (c.get("lots") or []) if isinstance(c, dict) else []
+    for x in lots:
+        gd = f"{x['grant_date']} 发放 · " if x.get("grant_date") else ""
+        exp = f"{x['exp_date']} 到期" if x.get("exp_date") else "到期日未填"
+        tag = "（订阅）" if x.get("sub") else ("（额外/记账前）" if x.get("pre") else "（批次账）")
+        print(f"  - {gd}{x['cu']:g} CU · {exp}{tag}")
+    return 0
 
 
 def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, after_stop: bool = False,
