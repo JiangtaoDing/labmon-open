@@ -13,6 +13,7 @@
   - **无写权限（Fork PR）**：首次 PR 的 GitHub Actions CI 可能需维护者点击批准运行；CI 全绿后，由维护者在 PR 下评论 `@codex review` 触发审查（可在 PR 留言提醒维护者）。
   - **已有写权限（受邀协作者）**：推分支开 PR 后，先用 `gh pr view <N> --json mergeable,mergeStateStatus` 确认无冲突（有冲突时 CI 不会触发，须先变基到最新 `origin/main`），等 CI 全绿后再按第 4 节触发审查。
 - **PR 模板填写**：[`.github/pull_request_template.md`](.github/pull_request_template.md) 兼容维护者内部流程；标有“维护者填写 / 外部合作者可略”的项（急修提交、部署批、向总控复盘）可直接留空或写“略”，小改动或纯文档 PR 的影响清单只需展开涉及的维度，其余合并写“其余维度无关”。
+- **设计前先参考成熟项目**：涉及新功能、核心机制/架构演进、调度/推演算法、异构算力/存储、权限协作或重要交互改动，动手前先按 [`docs/interactions.md`「先参考现有成熟项目设计」](docs/interactions.md#先参考现有成熟项目设计)调研成熟开源项目与业界实践，在 Issue 或 PR 说明“查了哪些、借鉴什么、不照搬什么及理由”，既不闭门造车也不引入重型依赖。
 
 ---
 
