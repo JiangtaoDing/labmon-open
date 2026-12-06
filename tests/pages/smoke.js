@@ -56,10 +56,11 @@ t("工作台装载", () => {
 });
 if (O) {
   const F = D.fleet || {}, enc = encodeURIComponent;
-  const routes = ["#/", ...(D.hosts || []).map(h => "#/host/" + enc(h.id)), "#/log", "#/help"];
+  const routes = ["#/", "#/hosts", "#/hosts/custom", "#/hosts/colab", ...(D.hosts || []).map(h => "#/host/" + enc(h.id)), "#/log", "#/help"];
+  if (D.disk?.df) routes.push("#/disk");
   if (D.fleet) {
-    routes.push("#/fleet", "#/fleet/people", "#/fleet/disk", "#/fleet/guard");
-    for (const s of [...(F.servers || []), ...(F.mine || [])]) routes.push("#/fleet/srv/" + enc(s.id));
+    routes.push("#/hosts/scm", "#/people", "#/hosts/scm/auto");
+    for (const s of [...(F.servers || []), ...(F.mine || [])]) routes.push("#/hosts/scm/srv/" + enc(s.id));
   }
   for (const r of routes) t("工作台 " + r, () => {
     O.location.hash = r;

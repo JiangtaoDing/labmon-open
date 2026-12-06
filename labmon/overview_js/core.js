@@ -8,8 +8,8 @@ const pct = (a, b) => b ? Math.round(100 * a / b) : null;
 const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h?.status ? [...(h.status.running || []).map(j => ({...j, src: "worker"})), ...(h.status.external || []).map(j => ({...j, src: "gpu_queue"}))] : [];
 
-/* ---------- 路由：#/、#/log[?筛选]、#/host/<id>、#/p/<id>、#/fleet[/<选项卡>]、#/me（我的账号）；
-   全站右侧抽屉（#/fleet/*、#/ext/*、#/colab、#/pool/new|edit/*、#/archived、#/p/<id>/manage）统一在当前底页上就地叠加，
+/* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
+   全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/help/*）统一在当前底页上就地叠加，
    直达书签无底页时优雅回退到各抽屉默认底页 ---------- */
 let BG = null;              // 当前底页路由（不含 drw）：打开抽屉时保留原背景页与滚动位置，直达抽屉书签时为 null
 function baseRoute(r) {
@@ -22,15 +22,17 @@ function baseRoute(r) {
 }
 function pageHref(r) {
   if (!r || r.kind === "home") return "#/";
+  if (r.kind === "hosts") return !r.tab || r.tab === "all" ? "#/hosts" : "#/hosts/" + encodeURIComponent(r.tab);
   if (r.kind === "host") return "#/host/" + encodeURIComponent(r.id);
   if (r.kind === "p") return "#/p/" + encodeURIComponent(r.id);
   if (r.kind === "pool") return "#/pool";
+  if (r.kind === "disk") return "#/disk";
+  if (r.kind === "people") return "#/people";
   if (r.kind === "me") return !r.tab || r.tab === "overview" ? "#/me" : "#/me/" + encodeURIComponent(r.tab);
   if (r.kind === "log") {
     const q = new URLSearchParams(r.f || {}).toString();
     return q ? "#/log?" + q : "#/log";
   }
-  if (r.kind === "fleet") return !r.tab || r.tab === "slots" ? "#/fleet" : "#/fleet/" + encodeURIComponent(r.tab);
   return "#/";
 }
 function parseDrw(h) {
@@ -51,29 +53,32 @@ function parseDrw(h) {
   if ((d = h.match(/^#\/ext\/([^/]+)$/))) return {drw: {k: "ext", id: d[1] === "new" ? "" : dec(d[1])}, fallback: {kind: "home"}};
   if (h === "#/pool/new") return {drw: {k: "pool", id: ""}, fallback: {kind: "pool"}};
   if ((d = h.match(/^#\/pool\/edit\/([^/]+)$/))) return {drw: {k: "pool", id: dec(d[1])}, fallback: {kind: "pool"}};
-  if (h === "#/fleet/auto" || h === "#/fleet/guard") return {drw: {k: "auto", id: ""}, fallback: {kind: "fleet", tab: "slots"}};
-  if ((d = h.match(/^#\/fleet\/renew(?:\/(.+))?$/))) return {drw: {k: "renew", id: d[1] ? dec(d[1]) : ""}, fallback: {kind: "fleet", tab: "slots"}};
-  if ((d = h.match(/^#\/fleet\/srv\/(.+)$/))) return {drw: {k: "srv", id: dec(d[1])}, fallback: {kind: "fleet", tab: "slots"}};
-  if ((d = h.match(/^#\/fleet\/new\/(.+)$/))) return {drw: {k: "new", id: dec(d[1])}, fallback: {kind: "fleet", tab: "slots"}};
-  if ((d = h.match(/^#\/fleet\/people\/([^/]+)(?:\/(account))?$/))) return {drw: {k: "person", id: dec(d[1]), section: d[2]}, fallback: {kind: "fleet", tab: "people"}};
+  if (h === "#/hosts/scm/auto") return {drw: {k: "auto", id: ""}, fallback: {kind: "hosts", tab: "scm"}};
+  if ((d = h.match(/^#\/hosts\/scm\/renew(?:\/(.+))?$/))) return {drw: {k: "renew", id: d[1] ? dec(d[1]) : ""}, fallback: {kind: "hosts", tab: "scm"}};
+  if ((d = h.match(/^#\/hosts\/scm\/srv\/(.+)$/))) return {drw: {k: "srv", id: dec(d[1])}, fallback: {kind: "hosts", tab: "scm"}};
+  if ((d = h.match(/^#\/hosts\/scm\/new\/(.+)$/))) return {drw: {k: "new", id: dec(d[1])}, fallback: {kind: "hosts", tab: "scm"}};
+  if ((d = h.match(/^#\/people\/([^/]+)(?:\/(account))?$/))) return {drw: {k: "person", id: dec(d[1]), section: d[2]}, fallback: {kind: "people"}};
   return null;
 }
 function parsePage(h) {
   const dec = decodeURIComponent;
   if (h === "#/pool") return {kind: "pool"};
+  if (h === "#/disk") return {kind: "disk"};
+  if (h === "#/people") return {kind: "people"};
+  const hs = h.match(/^#\/hosts(?:\/(scm|custom|colab))?$/);
+  if (hs) return {kind: "hosts", tab: hs[1] || "all"};
   const account = h.match(/^#\/me(?:\/(security|tokens|push))?$/);
   if (account) {
     const raw = account[1] || "overview";
     return raw === "tokens" ? {kind: "me", tab: "security", openTokens: true} : {kind: "me", tab: raw};
   }
   const user = h.match(/^#\/admin\/users(?:\/([^/]+)(?:\/(usage))?)?$/);
-  if (user) return {kind: "fleet", tab: "people", oldAccount: user[1] ? dec(user[1]) : "", oldUsage: Boolean(user[2])};
+  if (user) return {kind: "people", oldAccount: user[1] ? dec(user[1]) : "", oldUsage: Boolean(user[2])};
   const m = h.match(/^#\/(host|p)\/(.+)$/);
   if (m) return {kind: m[1], id: dec(m[2])};
   const d = h.match(/^#\/log(?:\?(.*))?$/);
   if (d) return {kind: "log", f: Object.fromEntries(new URLSearchParams(d[1] || ""))};
-  const f = h.match(/^#\/fleet(?:\/(colab|people|disk))?$/);
-  return f ? {kind: "fleet", tab: f[1] || "slots"} : {kind: "home"};
+  return {kind: "home"};
 }
 function route(h = location.hash, bg = BG) {
   const dr = parseDrw(h);
@@ -169,6 +174,14 @@ function projCell(j, {title = false} = {}) {
 // 一台主机的告警（页面上现算，不进 labmon wait）：[{to, msg}]，to 给谁看同项目告警（#142，common.js 的 forUser、forAgent、alertBox）。
 // 依赖等不来、因 CPU 被挡是实验会话的事（项目告警 dep:、cpu: 已送到会话），只折在主机页「给实验会话的提示」里；其余要用户看。
 // 借来的约定挡住两边都要：这里写给用户的那句（borrow.late_say），会话的那份在项目告警 host_cut 里
+// 独立主机本地工作盘告警状态唯一判定（#114、#775）：alertsOf、hostsCustomTab 摘要条与 hostCard 共用
+function workDiskAlertState(h) {
+  const dg = h?.status?.disk_gate?.on ? h.status.disk_gate : h?.work_disk?.disk_gate, wd = h?.work_disk;
+  if (dg?.on) return {kind: "gate", level: "bad", dg, msg: `${h.label}：${dg.why || "本地工作盘空间不足，已暂停放行新任务"}`};
+  if (wd?.low) return {kind: "low", level: "bad", wd, msg: `${h.label}：本地工作盘 ${wd.root} 剩 ${GB(wd.free)} GiB（低于预警线 ${wd.warn_gb} GiB）`};
+  if (wd?.quota_warn) return {kind: "quota", level: "warn", wd, msg: `${h.label}：本地工作盘 ${wd.root} 已用 ${GB(wd.work_b)} GiB，接近软配额 ${wd.quota_gb} GiB`};
+  return null;
+}
 function alertsOf(h) {
   const out = [], add = (to, msg) => out.push({to, msg});
   if (isEphemeralHost(h)) return out;            // 主机里的临时实例都在线；意外掉线的提示随刚结束的记录出（endedAlerts，#677）
@@ -183,10 +196,8 @@ function alertsOf(h) {
   else if (!h.worker_up) add("user", `${h.label}：worker 已 ${dur(h.age)}没更新状态（容器可能已重启，${LIVE && ME && !ME.admin ? "请联系管理员拉起" : "请重新拉起"}）`);
   const m = h.status?.info?.mem;
   if (m && m.limit && m.anon / m.limit >= 0.9) add("user", `${h.label}：收不回的内存 ${g1(m.anon)} / ${g1(m.limit)} GiB，超过 90%${h.status?.gate?.on ? "，已停止放行" : ""}`);
-  const dg = h.status?.disk_gate || h.work_disk?.disk_gate, wd = h.work_disk;
-  if (dg?.on) add("both", `${h.label}：${dg.why || "本地工作盘空间不足，已暂停放行新任务"}`);
-  else if (wd?.low) add("both", `${h.label}：本地工作盘 ${wd.root} 剩 ${GB(wd.free)} GiB（低于预警线 ${wd.warn_gb} GiB）`);
-  else if (wd?.quota_warn) add("both", `${h.label}：本地工作盘 ${wd.root} 已用 ${GB(wd.work_b)} GiB，接近软配额 ${wd.quota_gb} GiB`);
+  const wda = workDiskAlertState(h);
+  if (wda) add("both", wda.msg);
   for (const w of missW(h)) {
     if (!w.project || !LIVE || !ME?.admin || D.projects.some(p => p.id === w.project)) add("user", `${h.label}：${w.name} ${w.why}`);
   }
@@ -331,21 +342,45 @@ function setIcon(n) {
     .replace("</svg>", n > 0 ? '<circle cx="26" cy="6" r="6" fill="#E24B4A" stroke="#fff" stroke-width="1.5"/></svg>' : "</svg>");
   document.getElementById("favicon").href = "data:image/svg+xml," + encodeURIComponent(svg);
 }
-// 导航（宽屏的侧栏、窄屏的底栏与「更多」面板同用这一份）：上段总览、记录；分组是主机、项目、组内服务器、管理（管理员）；
-// me 是「我的账号」（侧栏底部、「更多」最后一组；file:// 打开时没有）
+// 导航（宽屏的侧栏、窄屏的底栏与「更多」面板同用这一份，#775）：
+// 顶层核心区：总览（#/）、主机（#/hosts）、算力池（#/pool）、共享盘（#/disk，管理员与普通用户入口完全一致）；
+// 折叠列表区：主机（末尾 + 接入主机）、项目（末尾 + 新项目）；底部管理区：人员与账号（#/people，仅管理员）、记录（#/log）；
+// me 是「我的账号」（侧栏底部、「更多」顶部快捷栏；file:// 打开时没有）
 // 每项 {href, ico, label, on, bad（告警数）, full（悬停全名）, ab（收起时的简写）, sub（「更多」里的一行说明）}
+const canAddHost = () => !LIVE || !!(ME && (ME.admin ? canOps() : ME.write));
+function addHostItem(r) {
+  if (!canAddHost()) return [];
+  return [{href: "#/ext/new", drw: "#/ext/new", ico: `<span class="hico">${icon("plus")}</span>`, label: "接入主机", ab: "接入",
+    on: r.drw?.k === "ext" && !r.drw.id, cls: "nav-add",
+    full: "接入主机：个人电脑或外部服务器", sub: "个人电脑 / 外部服务器"}];
+}
 function navModel(r) {
   const alN = allAlerts().length;
-  const n = alN + projAlerts().length;
-  const flN = D.fleet && !D.fleet.error ? fleetAlerts().length : 0;
+  const pAlN = projAlerts().length;
+  const flOnlyN = D.fleet ? fleetAlerts(false, false).length : 0;
+  const dkN = diskNotifyAlerts().length;
+  const n = alN + flOnlyN + dkN + pAlN;
   const hal = h => forUser(alertsOf(h)).length;
-  const top = [{k: "home", href: "#/", ico: icon("dash"), label: "总览", on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : "总览"}];
+  const selfView = LIVE && ME && !ME.admin;
+  const hostsUp = (D.hosts || []).filter(h => h.worker_up).length, hostsTotal = (D.hosts || []).length;
+  const hostsBad = alN + flOnlyN;
+  const top = [
+    {k: "home", href: "#/", ico: icon("dash"), label: "总览", on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : "总览"},
+    {k: "hosts", href: "#/hosts", ico: icon("server"), label: "主机", ab: "主机", on: r.kind === "hosts", bad: hostsBad,
+      full: hostsBad ? `主机：${hostsUp}/${hostsTotal} 台在线，${hostsBad} 条提醒` : `主机：${hostsUp}/${hostsTotal} 台在线`,
+      sub: hostsTotal ? `${hostsUp}/${hostsTotal} 台在线` : "查看与接入主机"},
+  ];
   if (D.pool?.pools?.length || D.pool?.error || (LIVE && ME?.admin)) {
     const ps = D.pool?.pools || [], pbad = D.pool?.error ? 1 : 0;
     const pPend = ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0), pFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), pGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
     top.push({k: "pool", href: "#/pool", ico: icon("zap"), label: "算力池", ab: "算力池", on: r.kind === "pool", bad: pbad,
       full: D.pool?.error ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，积压 ${pPend} 行` : "算力池：尚未配置共有型算力池",
       sub: D.pool?.error ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : "尚未配置 · 点击管理"});
+  }
+  if (D.disk?.df || D.disk?.error) {
+    const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : "读取失败";
+    top.push({k: "disk", href: "#/disk", ico: icon("db"), label: "共享盘", ab: "共享盘", on: r.kind === "disk", bad: dkN,
+      full: dkN ? `共享盘（${diskSubTxt}，${dkN} 条提醒）` : `共享盘（${diskSubTxt}）`, sub: diskSubTxt});
   }
   const sidePoolIds = new Set(D.hosts.map(h => h.pool_id).filter(Boolean));
   const multiSidePool = sidePoolIds.size > 1;
@@ -362,56 +397,17 @@ function navModel(r) {
         label: h.label, tag: [borTag, poolTag].filter(Boolean).join(""), bad: hal(h), ab: short(h.label),
         full: `${h.label}（${st.label}${st.detail && st.detail !== st.label ? ` · ${st.detail}` : ""}）：运行 ${jobsOf(h).length}，等待 ${(h.status?.waiting || []).length}${poolNote}${borNote}${hal(h) ? `，${hal(h)} 条告警` : ""}`,
         sub: `${st.label}${poolNote}${borNote} · 运行 ${jobsOf(h).length} · 等待 ${(h.status?.waiting || []).length}`};
-    })},
+    }).concat(addHostItem(r))},
     {id: "proj", name: "项目", ct: D.projects.length, empty: "没有项目", items: D.projects.map(p => ({id: p.id, href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
       ico: `<span class="av" style="background:${color(p.id)};color:${inkOn(D.colors[p.id])}">${esc(abbr(p.id))}</span>`, label: p.title || p.id, bad: p.alerts || 0,
       full: `${p.title || p.id}${p.alerts ? `：${p.alerts} 条告警` : ""}${p.no_work_since ? `（${NO_WORK}）` : ""}`,
       sub: p.no_work_since ? NO_WORK : p.generated ? `${ts(p.generated)} 更新` : ""})).concat(archItem(r), newProjItem(r))},
   ];
-  // 侧栏收拢为「接入与管理」（#690 Q5 + S2、#766）：接入主机 / 平台服务器 / Colab 额度 / 共享盘（普通用户唯一外层入口；管理员仅在平台服务器页内 Tab）/ 人员与账号（管理员）/ 记录
-  const selfView = LIVE && ME && !ME.admin;
-  const canAddHost = !LIVE || (ME && (ME.admin ? canOps() : ME.write));
-  const colabLive = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
-  const colabC = (ACC.me || ME)?.colab || D.my_colab || {};
-  const colabSub = colabC.balance != null
-    ? `剩 ${colabC.balance} CU${colabLive ? ` · 在线 ${colabLive} 台` : ""}`
-    : colabLive ? `在线 ${colabLive} 台` : "";
-  const hasDisk = !!D.disk?.df;
-  const F = D.fleet && !D.fleet.error ? D.fleet : null, nSrv = F ? F.servers.length + F.mine.length : 0;
   const manageItems = [];
-  if (canAddHost) {
-    manageItems.push({k: "manage:add", href: "#/ext/new", drw: "#/ext/new", ico: icon("plus"), label: "接入主机", ab: "接入",
-      on: r.drw?.k === "ext" && !r.drw.id, bad: 0,
-      full: "接入主机", sub: "个人电脑 / 外部服务器"});
-  }
-  if (selfView) {
-    if (nSrv) {
-      manageItems.push({k: "fleet:slots", href: "#/fleet", ico: icon("server"), label: "平台服务器", ab: "平台",
-        on: r.kind === "fleet" && r.tab === "slots", bad: flN,
-        full: flN ? `平台服务器：${flN} 条提醒` : "平台服务器（本人名下 SCM 服务器）", sub: `${nSrv} 台`});
-    }
-    manageItems.push({k: "fleet:colab", href: "#/fleet/colab", ico: icon("cloud"), label: "Colab 额度", ab: "Colab",
-      on: r.kind === "fleet" && r.tab === "colab", bad: 0,
-      full: colabSub ? `Colab 额度（${colabSub}）` : "Colab 额度", sub: colabSub});
-    if (hasDisk) {
-      const da = (D.disk.alerts || []).filter(a => a.notify).length;
-      const diskSubTxt = `剩 ${GB(D.disk.df.free)} GiB`;
-      manageItems.push({k: "fleet:disk", href: "#/fleet/disk", ico: icon("db"), label: "共享盘", ab: "共享盘",
-        on: r.kind === "fleet" && r.tab === "disk", bad: da,
-        full: da ? `共享盘（${diskSubTxt}，${da} 条提醒）` : `共享盘（${diskSubTxt}）`, sub: diskSubTxt});
-    }
-  } else {
+  if (!selfView) {
     const pplN = Object.keys(fops(false).people || {}).length;
-    const scmSubs = F ? [["自动运维", DH.auto(), icon("shield")]] : [];
-    manageItems.push({k: "fleet:slots", href: "#/fleet", ico: icon("server"), label: "平台服务器", ab: "平台",
-      on: r.kind === "fleet" && (r.tab === "slots" || r.tab === "disk"), bad: flN,
-      full: flN ? `平台服务器：${flN} 条提醒` : "平台服务器（SCM）", sub: F ? `${nSrv} 台` : "未配置平台",
-      subs: scmSubs});
-    manageItems.push({k: "fleet:colab", href: "#/fleet/colab", ico: icon("cloud"), label: "Colab 额度", ab: "Colab",
-      on: r.kind === "fleet" && r.tab === "colab", bad: 0,
-      full: colabSub ? `Colab 额度（${colabSub}）` : "Colab 额度", sub: colabSub});
-    manageItems.push({k: "fleet:people", href: "#/fleet/people", ico: icon("users"), label: "人员与账号", ab: "人员",
-      on: r.kind === "fleet" && r.tab === "people", bad: 0,
+    manageItems.push({k: "people", href: "#/people", ico: icon("users"), label: "人员与账号", ab: "人员",
+      on: r.kind === "people", bad: 0,
       full: "人员与账号管理", sub: pplN ? `${pplN} 人` : "组内人员与账号"});
   }
   if (LIVE) {
@@ -419,11 +415,11 @@ function navModel(r) {
       on: r.kind === "log", bad: 0,
       full: "记录：系统事件、平台操作、配置改动", sub: "系统事件"});
   }
-  secs.push({id: "manage", name: "接入与管理", ct: "", sep: true, items: manageItems});
+  if (manageItems.length) secs.push({id: "manage", name: "管理", ct: "", sep: true, items: manageItems});
   const me = LIVE && ME ? {k: "me", href: "#/me", ico: accAv(ME.name, " nv"), label: ME.name, ab: "我", on: r.kind === "me", cls: "me",
     full: ME.admin ? `我的账号：${ME.name}（${ME.role_name}，从${ME.entry_name}来）` : `我的账号：${ME.name}（${ME.role_name}）`,
     sub: ME.admin ? `${ME.role_name} · ${ME.entry_name}` : ME.role_name} : null;
-  return {top, secs, me, alN, flN};
+  return {top, secs, me, alN, flN: flOnlyN, dkN};
 }
 // 项目段末尾的「已归档 N 个」（有归档的项目时才有）：打开已归档的抽屉，在那里恢复（#97）
 function archItem(r) {
@@ -460,15 +456,17 @@ function side(r, nm = navModel(r)) {
     aria-expanded="${!fold[id]}">${icon("chev")}${name}<span class="ct">${n}</span></div><div class="grp">${body}</div>`;
   const item = x => `<a class="nav ${x.on ? "on" : ""}${x.cls ? " " + x.cls : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""} ${mini ? tip(x.full || x.label) : ""}>
     ${x.ico}<span class="lbl">${esc(x.label)}</span>${x.tag ? `<span class="nav-tag">${x.tag}</span>` : ""}${x.ab ? `<span class="ab">${esc(x.ab)}</span>` : ""}${x.bad ? `<span class="ct bad">${x.bad}</span>` : ""}</a>`;
-  // 侧边栏「主机」区统一平铺为一级列表（#756）：复用 groupHostsByPool 让同池主机相邻在前、池外主机在后，组间用极淡 1px 分隔线轻微区隔
+  // 侧边栏「主机」区统一平铺为一级列表（#756、#775）：复用 groupHostsByPool 让同池主机相邻在前、池外主机在后，组间用极淡 1px 分隔线轻微区隔，末尾保留轻量「+ 接入主机」
   const hostBody = g => {
-    if (!g.items.length) return `<div class="nav" style="cursor:default;color:var(--side-mut)"><span class="lbl">${g.empty}</span></div>`;
+    const tail = g.items.filter(x => !x.id), real = g.items.filter(x => x.id);
+    const tailHtml = tail.map(item).join("");
+    if (!real.length) return `<div class="nav" style="cursor:default;color:var(--side-mut)"><span class="lbl">${g.empty}</span></div>` + tailHtml;
     const rawGroups = groupHostsByPool(D.hosts);
-    if (!rawGroups.some(pg => pg.pool)) return g.items.map(item).join("");
+    if (!rawGroups.some(pg => pg.pool)) return real.map(item).join("") + tailHtml;
     const groups = [...rawGroups.filter(pg => pg.pool), ...rawGroups.filter(pg => !pg.pool)];
-    const byHref = new Map(g.items.map(x => [x.href, x]));
+    const byHref = new Map(real.map(x => [x.href, x]));
     const chunks = groups.map(pg => pg.hosts.map(h => byHref.get(`#/host/${encodeURIComponent(h.id)}`)).filter(Boolean).map(item).join("")).filter(Boolean);
-    return chunks.join('<div class="nav-sep" role="separator"></div>');
+    return chunks.join('<div class="nav-sep" role="separator"></div>') + tailHtml;
   };
   let s = `<div class="brand-bar"><a class="brand" href="#/" aria-label="labmon 工作台">${LOGO()}<span class="lbl"><b>labmon</b><small>调度与实验工作台</small></span></a>`
     + `<button type="button" class="side-tgl" data-side title="${mini ? "展开侧边栏（[）" : "收起侧边栏（[）"}" aria-label="${mini ? "展开侧边栏" : "收起侧边栏"}">${icon(mini ? "expand" : "collapse")}</button></div>`;
@@ -486,14 +484,7 @@ let MORE = false, MORE_EDIT = false, MORE_ERR = "", MORE_HOSTS_ALL = false, PROJ
 const TABBAR_MAX = 4, MORE_HOST_LIMIT = 4;
 const tabbarKey = () => `tabbar:${LIVE && ME ? `${ME.admin ? "admin" : "user"}:${ME.name}` : "static"}`;
 function tabbarDefaults() {
-  const hasPool = !!(D.pool?.pools?.length || D.pool?.error);
-  if (LIVE && ME && !ME.admin) {
-    const colabLive = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
-    const colabC = (ACC.me || ME)?.colab || D.my_colab || {};
-    const third = (colabHasData(colabC) || colabLive > 0) ? "fleet:colab" : (hasPool ? "pool" : "fleet:disk");
-    return ["home", "projects", third, "me"];
-  }
-  return ["home", "projects", "fleet:slots", hasPool ? "pool" : "me"];
+  return ["home", "projects", "hosts", "me"];
 }
 function tabbarCatalog(r, nm = navModel(r)) {
   const {top, secs, me} = nm;
@@ -509,11 +500,15 @@ function tabbarCatalog(r, nm = navModel(r)) {
     sub: D.projects.length ? `共 ${D.projects.length} 个项目${D.projects.length > 1 ? " · 点击展开列表" : " · 点击直达"}` : (canNewProject() ? "暂无项目 · 点击新建" : "暂无项目"),
     isProjAgg: true,
   });
+  const hosts = top.find(x => x.k === "hosts");
+  if (hosts) push("hosts", "常用功能", {...hosts, tbLabel: "主机"});
   const pool = top.find(x => x.k === "pool");
   if (pool) push("pool", "常用功能", {...pool, tbLabel: "算力池"});
+  const disk = top.find(x => x.k === "disk");
+  if (disk) push("disk", "常用功能", {...disk, tbLabel: "共享盘"});
   if (me) push("me", "常用功能", {...me, label: "我的账号", tbLabel: "我的"});
   for (const x of fsec?.items || []) {
-    const tbLabel = x.k === "manage:add" ? "接入" : x.k === "fleet:slots" ? "平台" : x.k === "fleet:colab" ? "Colab" : x.k === "fleet:people" ? "人员" : x.k === "fleet:disk" ? "共享盘" : x.k === "log" ? "记录" : x.ab || x.label;
+    const tbLabel = x.k === "people" ? "人员" : x.k === "log" ? "记录" : x.ab || x.label;
     push(x.k, fsec.name, {...x, tbLabel});
   }
   for (const x of secs.find(g => g.id === "proj")?.items || []) {
@@ -627,45 +622,59 @@ function morePanel(r, nm = navModel(r)) {
   const row = x => `<a class="mrow${x.on ? " on" : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""}><span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b>${x.sub ? `<span class="sm mut">${esc(x.sub)}</span>` : ""}</span>
     ${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : ""}${icon("chevr")}</a>`;
   const grp = (name, rows) => rows.length ? `<div class="mgrp">${name}</div><div class="mcard">${rows.join("")}</div>` : "";
-  const quick = [];
-  if (me) {
-    quick.push(`<a class="mq-item${me.on ? " on" : ""}" href="${me.href}"><span class="mic">${me.ico}</span><span class="mt"><b>${esc(me.label)}</b><span class="sm mut">${esc(me.sub || "我的账号")}</span></span></a>`);
-  }
-  quick.push(`<a class="mq-item${r.drw?.k === "help" ? " on" : ""}" href="#/help"><span class="mic">${icon("help")}</span><span class="mt"><b>使用说明</b><span class="sm mut">快速上手与指南</span></span></a>`);
+  const quick = [], quickTopKeys = new Set();
+  const qItem = x => `<a class="mq-item${x.on ? " on" : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""}><span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b><span class="sm mut">${esc(x.sub || "")}</span></span>${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : ""}</a>`;
+  // 右下「更多」第一排直达共享盘（#775）：有共享盘时排首位，随后算力池 / 我的账号 / 使用说明，并与下方「工作台」去重
+  const diskTop = top.find(x => x.k === "disk");
+  if (diskTop) { quick.push(qItem(diskTop)); quickTopKeys.add("disk"); }
+  const poolTop = top.find(x => x.k === "pool");
+  if (poolTop) { quick.push(qItem(poolTop)); quickTopKeys.add("pool"); }
+  if (me) quick.push(qItem({...me, sub: me.sub || "我的账号"}));
+  quick.push(qItem({href: "#/help", ico: icon("help"), label: "使用说明", sub: "快速上手与指南", on: r.drw?.k === "help"}));
   const quickBar = `<div class="mquick${quick.length === 1 ? " single" : ""}">${quick.join("")}</div>`;
   const renderSec = g => {
-    if (g.id === "host" && g.items.length > MORE_HOST_LIMIT) {
-      const shown = MORE_HOSTS_ALL ? g.items : g.items.slice(0, MORE_HOST_LIMIT);
-      const left = g.items.length - MORE_HOST_LIMIT;
-      const tgl = `<button type="button" class="mrow mmore-tgl" data-mhosts="1" aria-expanded="${MORE_HOSTS_ALL}">
-        <span class="mt"><b>${MORE_HOSTS_ALL ? "收起" : `展开全部 ${g.items.length} 台主机`}</b>${MORE_HOSTS_ALL ? `<span class="sm mut">仅显示前 ${MORE_HOST_LIMIT} 台</span>` : `<span class="sm mut">还有 ${left} 台</span>`}</span>${icon("chev")}</button>`;
-      return grp(g.name, [...shown.map(row), tgl]);
+    if (g.id === "host") {
+      const real = g.items.filter(x => x.id), tail = g.items.filter(x => !x.id);
+      if (real.length > MORE_HOST_LIMIT) {
+        const shown = MORE_HOSTS_ALL ? real : real.slice(0, MORE_HOST_LIMIT);
+        const left = real.length - MORE_HOST_LIMIT;
+        const tgl = `<button type="button" class="mrow mmore-tgl" data-mhosts="1" aria-expanded="${MORE_HOSTS_ALL}">
+          <span class="mt"><b>${MORE_HOSTS_ALL ? "收起" : `展开全部 ${real.length} 台主机`}</b>${MORE_HOSTS_ALL ? `<span class="sm mut">仅显示前 ${MORE_HOST_LIMIT} 台</span>` : `<span class="sm mut">还有 ${left} 台</span>`}</span>${icon("chev")}</button>`;
+        return grp(g.name, [...shown.map(row), tgl, ...tail.map(row)]);
+      }
+      return grp(g.name, [...real.map(row), ...tail.map(row)]);
     }
     return grp(g.name, g.items.flatMap(x => [row(x), ...(x.subs || []).map(([label, href, ico]) => row({label, href, ico, on: location.hash === href}))]));
   };
+  const restTop = top.filter(x => !quickTopKeys.has(x.k));
   return `<div class="mhd"><b>全部</b><div class="mhd-acts"><button type="button" class="btn mini-btn" data-tb="edit">编辑底栏</button><button class="ib" data-more aria-label="收起">${icon("x")}</button></div></div>`
     + quickBar
-    + grp("工作台", top.map(row)) + secs.map(renderSec).join("");
+    + grp("工作台", restTop.map(row)) + secs.map(renderSec).join("");
 }
 document.body.classList.toggle("mini", ST.get("mini", false));
 
 function topbar(r) {
   const fs = r.kind === "p" ? frameState() : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
   const age = Date.now() / 1000 - gen, stale = age > 300;
-  let title = "调度总览", crumb = "调度", extra = "";
-  if (r.kind === "host") {
+  let title = "调度总览", crumb = "调度", extra = "", rightAct = "";
+  if (r.kind === "hosts") {
+    title = "主机"; crumb = "";
+    extra = hostsTabs(r.tab);
+    if (canAddHost()) {
+      rightAct = `<button type="button" class="btn pri mini-btn hosts-add-btn" data-drw="#/ext/new" ${tip("接入个人电脑或外部服务器")}>${icon("plus")}<span>接入主机</span></button>`;
+    }
+  } else if (r.kind === "host") {
     const h = D.hosts.find(x => x.id === r.id);
     title = h ? h.label : r.id; crumb = "主机"; extra = h ? hostStateBadge(h, D?.generated) : "";
   } else if (r.kind === "pool") {
-    title = "算力池"; crumb = "调度";
+    title = "算力池"; crumb = "";
     extra = poolNewBtn("mini-btn pri");
+  } else if (r.kind === "disk") {
+    title = "共享盘"; crumb = "";
+  } else if (r.kind === "people") {
+    title = "人员与账号"; crumb = "";
   } else if (r.kind === "log") {
     title = "记录"; crumb = ""; extra = LIVE ? logTabs(r.f) : "";
-  } else if (r.kind === "fleet") {
-    const titles = {slots: "平台服务器", colab: "Colab 额度", people: "人员与账号", disk: "共享盘"};
-    title = titles[r.tab] || "平台服务器";
-    crumb = "接入与管理";
-    extra = fleetTabs(r.tab);
   } else if (r.kind === "p") {
     const p = D.projects.find(x => x.id === r.id);
     title = p ? p.title || p.id : r.id; crumb = "项目";
@@ -685,6 +694,7 @@ function topbar(r) {
   return `${crumb ? `<span class="crumb">${crumb} /</span>` : ""}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>
     ${offBadge(off)}
     ${upd}
+    ${rightAct}
     ${canWrite() ? `<button class="btn" data-now ${BUSY ? "disabled" : ""} ${tip("立即采集一次")} aria-label="立即采集">${icon("renew")}<span class="dsk">${BUSY ? "采集中…" : "立即采集"}</span></button>` : ""}
     `;
 }

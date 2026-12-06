@@ -65,9 +65,9 @@ module.exports = function register(ctx) {
     const OE = ovCtx(OVE, RRE);
     const OS = ovCtx(OVS, RR);
     for (const [label, ctx, routes] of [
-      ["normal", O, ["#/", "#/host/srv-a", "#/pool", "#/fleet/disk"]],
-      ["evil", OE, ["#/", "#/host/srv-a", "#/pool", "#/fleet/disk"]],
-      ["sparse", OS, ["#/", "#/host/srv-old", "#/host/srv-c"]],
+      ["normal", O, ["#/", "#/hosts", "#/hosts/scm", "#/hosts/custom", "#/hosts/colab", "#/host/srv-a", "#/pool", "#/disk", "#/people"]],
+      ["evil", OE, ["#/", "#/hosts", "#/hosts/scm", "#/hosts/custom", "#/hosts/colab", "#/host/srv-a", "#/pool", "#/disk", "#/people"]],
+      ["sparse", OS, ["#/", "#/hosts", "#/hosts/custom", "#/host/srv-old", "#/host/srv-c"]],
     ]) {
       for (const r of routes) {
         const h = page(ctx, r);
@@ -107,28 +107,28 @@ module.exports = function register(ctx) {
     }
   });
 
-  t("mobile", "#448 手机端 4 主 + 1 窄更多底栏、项目浮层与可编辑底栏持久化及越权过滤", () => {
+  t("mobile", "#448/#775 手机端 4 主 + 1 窄更多底栏（默认统一：总览·项目·主机·我的）、项目浮层与可编辑底栏持久化及越权过滤", () => {
     const {ovSrc, OV, OVU, ADMIN_ME, OWNER_ME, accCtx} = ctx;
     has(ovHtml, ".tb.tb-more", "overview.html 须为稍窄「更多」定义 .tb.tb-more");
     has(ovHtml, 'id="projpop"', "overview.html 须包含底栏多项目浮层容器 #projpop");
 
-    // 1. 管理员（OV 有池）默认 4 主 + 1 窄更多：总览 / 项目 / 平台 / 算力池 + 更多（#766）
+    // 1. 管理员默认 4 主 + 1 窄更多：总览 / 项目 / 主机 / 我的 + 更多（#775）
     const A = accCtx(OV, ADMIN_ME, "#/");
     page(A, "#/");
     const aBar = el(A, "tabbar").innerHTML;
-    clean(aBar, "#448 管理员手机底栏");
-    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>平台</span>", "<span>算力池</span>", "<span>更多</span>"]) {
+    clean(aBar, "#448/#775 管理员手机底栏");
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>主机</span>", "<span>我的</span>", "<span>更多</span>"]) {
       has(aBar, lbl, `管理员默认底栏应包含 ${lbl}`);
     }
     has(aBar, 'class="tb tb-more"', "最右「更多」应使用稍窄样式 .tb-more");
     ok((aBar.match(/class="tb\b/g) || []).length === 5, "管理员默认底栏应为 4 主 + 1 更多共 5 格");
 
-    // 2. 普通用户（OVU 无 Colab、无池、有共享盘）默认 4 主 + 1 窄更多：总览 / 项目 / 共享盘 / 我的 + 更多（#766）
+    // 2. 普通用户默认 4 主 + 1 窄更多同样统一为：总览 / 项目 / 主机 / 我的 + 更多（#775）
     const U = accCtx(OVU, OWNER_ME, "#/");
     page(U, "#/");
     const uBar = el(U, "tabbar").innerHTML;
-    clean(uBar, "#448 普通用户手机底栏");
-    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>共享盘</span>", "<span>我的</span>", "<span>更多</span>"]) {
+    clean(uBar, "#448/#775 普通用户手机底栏");
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>主机</span>", "<span>我的</span>", "<span>更多</span>"]) {
       has(uBar, lbl, `普通用户默认底栏应包含 ${lbl}`);
     }
     ok(!uBar.includes("人员"), "普通用户底栏不得出现人员与账号");
@@ -140,30 +140,30 @@ module.exports = function register(ctx) {
     has(pp, "选择项目"); has(pp, 'href="#/p/proj-a"'); has(pp, 'href="#/p/proj-b"'); has(pp, 'href="#/project/new"');
     ok(run(U, `tabbarCatalog(route()).find(x => x.id === "projects").href`) === "#/p/proj-a", "单可见项目时「项目」槽位应直达该项目");
 
-    // 4. 编辑底栏：进入编辑态、增删、满 4 提示、调序、持久化、恢复默认
+    // 4. 编辑底栏：进入编辑态、增删（保留用户自定义换上共享盘）、满 4 提示、调序、持久化、恢复默认
     run(A, `tabbarEditAct("edit")`);
     const ed0 = el(A, "morep").innerHTML;
     clean(ed0, "#448 底栏编辑态");
     has(ed0, "编辑底栏"); has(ed0, "恢复默认"); has(ed0, "完成"); has(ed0, "固定");
     // 满 4 个时再加入应提示
-    run(A, `tabbarEditAct("toggle", "fleet:colab")`);
+    run(A, `tabbarEditAct("toggle", "disk")`);
     has(el(A, "morep").innerHTML, "底栏最多放 4 项");
-    // 移出 fleet:slots，加入 fleet:colab，左移 fleet:colab 调序
-    run(A, `tabbarEditAct("rm", "fleet:slots")`);
-    run(A, `tabbarEditAct("toggle", "fleet:colab")`);
-    run(A, `tabbarEditAct("left", "fleet:colab")`);
+    // 移出 me，加入共享盘（disk），左移 disk 调序
+    run(A, `tabbarEditAct("rm", "me")`);
+    run(A, `tabbarEditAct("toggle", "disk")`);
+    run(A, `tabbarEditAct("left", "disk")`);
     const saved = run(A, `ST.get(tabbarKey())`);
-    ok(JSON.stringify(saved) === JSON.stringify(["home", "projects", "fleet:colab", "pool"]), "调序与增删结果应持久化进 ST：" + JSON.stringify(saved));
-    has(el(A, "tabbar").innerHTML, "<span>Colab</span>");
+    ok(JSON.stringify(saved) === JSON.stringify(["home", "projects", "disk", "hosts"]), "调序与增删结果应持久化进 ST：" + JSON.stringify(saved));
+    has(el(A, "tabbar").innerHTML, "<span>共享盘</span>");
     // 恢复默认
     run(A, `tabbarEditAct("reset")`);
     ok(run(A, `ST.get(tabbarKey())`) === null, "恢复默认应清空自定义槽位");
-    has(el(A, "tabbar").innerHTML, "<span>平台</span>");
+    has(el(A, "tabbar").innerHTML, "<span>我的</span>");
 
-    // 5. 越权/失效槽位自动过滤：普通用户若本地存了 fleet:people 与已删除项目，渲染时自动剔除；全失效则回退默认
-    run(U, `ST.set(tabbarKey(), ["fleet:people", "p:deleted-proj", "host:gone"])`);
+    // 5. 越权/失效槽位自动过滤：普通用户若本地存了 people 与已删除项目，渲染时自动剔除；全失效则回退默认
+    run(U, `ST.set(tabbarKey(), ["people", "p:deleted-proj", "host:gone"])`);
     const uFallback = run(U, `tabbarSlots(route()).ids`);
-    ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "fleet:disk", "me"]), "失效或越权槽位应自动过滤并回退默认：" + JSON.stringify(uFallback));
+    ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "hosts", "me"]), "失效或越权槽位应自动过滤并回退默认：" + JSON.stringify(uFallback));
 
     // 6. Codex P1 回归：tabbarCatalog 必须直接复用 navModel 的主机状态（lan_off=true 且保留旧 worker_up=true 时必须显示「本机不在内网」而非「运行中」）
     const SLan = JSON.parse(JSON.stringify(OV));
@@ -212,13 +212,13 @@ module.exports = function register(ctx) {
     run(N, `getComputedStyle = () => ({overflowY: "visible"}); document.scrollingElement = document.createElement("html");
       document.scrollingElement.scrollTop = 1200; document.getElementById("main").scrollTop = 77;`);
     ok(run(N, `pageScroller() === document.scrollingElement`), "窄屏 pageScroller 应是窗口（document.scrollingElement）");
-    run(N, `location.hash = "#/fleet"; render(true)`);
+    run(N, `location.hash = "#/hosts/scm"; render(true)`);
     ok(run(N, `document.scrollingElement.scrollTop`) === 0, "窄屏换页后窗口应滚回顶上：" + run(N, `document.scrollingElement.scrollTop`));
     ok(run(N, `document.getElementById("main").scrollTop`) === 77, "窄屏换页不应去改 #main.scrollTop");
     const W = ovCtx(OV, RR, "#/");
     run(W, `document.scrollingElement = document.createElement("html"); document.scrollingElement.scrollTop = 300; document.getElementById("main").scrollTop = 900;`);
     ok(run(W, `pageScroller() === document.getElementById("main")`), "宽屏 pageScroller 应是 #main");
-    run(W, `location.hash = "#/fleet"; render(true)`);
+    run(W, `location.hash = "#/hosts/scm"; render(true)`);
     ok(run(W, `document.getElementById("main").scrollTop`) === 0 && run(W, `document.scrollingElement.scrollTop`) === 300, "宽屏换页只滚回 #main 的顶上");
     has(ovHtml, "pageScroller().scrollTop = y", "返回时滚回离开时的位置须经 pageScroller");
     ok(!/getElementById\("main"\)\.scrollTop/.test(ovHtml), "不应再直接读写 #main.scrollTop");
@@ -280,68 +280,69 @@ module.exports = function register(ctx) {
     ok(band === "[280,1320]", "拖着时画的是外层露出来的那段上下各多 120：" + band);
   });
 
-  t("mobile", "#766 统一共享盘入口、桌面侧栏减负、手机默认底栏自适应、「更多」顶部横栏与主机折叠、项目浮层 + 新项目", () => {
+  t("mobile", "#766/#775 统一共享盘与主机顶层入口、桌面侧栏定案、手机底栏固定 4 格、「更多」第一排直达共享盘与主机折叠、项目浮层 + 新项目", () => {
     const {OVU, OVUM, OVUP, ADMIN_ME, OWNER_ME, accCtx, side, clickOn} = ctx;
 
-    // 1. 统一共享盘入口：管理员仅在平台服务器页内 fleetTabs 保留共享盘，外层侧栏/更多/底栏候选无重复
-    const A = accCtx(OV, ADMIN_ME, "#/fleet");
-    page(A, "#/fleet");
+    // 1. 桌面侧栏顶层核心区（总览 / 主机 / 算力池 / 共享盘）：管理员与普通用户共享盘入口完全一致（#775）
+    const A = accCtx(OV, ADMIN_ME, "#/hosts");
+    page(A, "#/hosts");
     const aSide = side(A);
-    ok(!aSide.includes('href="#/fleet/disk"'), "管理员侧栏外层不应重复展示独立共享盘入口");
-    const aMore = run(A, `morePanel(route())`);
-    ok(!aMore.includes('href="#/fleet/disk"'), "管理员「更多」菜单不应重复展示共享盘入口");
-    ok(!run(A, `tabbarCatalog(route()).some(x => x.id === "fleet:disk")`), "管理员底栏候选不应重复列入 fleet:disk");
-    has(el(A, "top").innerHTML, 'href="#/fleet/disk"', "管理员平台服务器页顶栏 fleetTabs 应保留共享盘入口");
-    page(A, "#/fleet/disk");
-    has(el(A, "top").innerHTML, 'href="#/fleet"', "管理员共享盘页顶栏 fleetTabs 应保留返回服务器 Tab");
+    const top1Match = aSide.match(/<div class="top1">([\s\S]*?)<\/div>/);
+    ok(top1Match, "桌面侧栏应存在顶层核心区 .top1");
+    has(top1Match[1], 'href="#/"');
+    has(top1Match[1], 'href="#/hosts"');
+    has(top1Match[1], 'href="#/pool"');
+    has(top1Match[1], 'href="#/disk"', "管理员侧栏顶层应统一展示独立共享盘入口 #/disk");
+    ok(!top1Match[1].includes('href="#/log"'), "「记录」应位于底部管理区而非顶层 .top1");
+    has(aSide, 'data-sec="host"');
+    has(aSide, 'href="#/ext/new"', "侧栏折叠「主机」组末尾应含轻量 + 接入主机");
+    has(aSide, 'href="#/project/new"', "侧栏折叠「项目」组末尾应含轻量 + 新项目");
+    has(aSide, 'data-sec="manage"');
+    ok(/data-sec="manage"[^>]*>[\s\S]*?<span class="ct"><\/span>/.test(aSide), "底部管理区分组标题旁计数应为空");
+    has(aSide, 'href="#/people"');
+    has(aSide, 'href="#/log"');
+    ok(!aSide.includes("#/fleet"), "侧栏不得残留任何旧 #/fleet 路由");
+    const logItem = run(A, `navModel(route()).secs.find(g => g.id === "manage").items.find(x => x.k === "log")`);
+    ok(logItem && logItem.sub === "系统事件", "「记录」应位于管理区且副说明为「系统事件」");
+    has(aSide, 'class="sfoot"'); has(aSide, 'help-nav'); has(aSide, 'href="#/help"'); has(aSide, "使用说明");
 
-    // 2. 统一共享盘入口：普通用户无论名下有无平台服务器，均在侧栏外层唯一展示共享盘，且顶栏不挂 fleetTabs
+    // 2. 普通用户与管理员顶层共享盘入口完全一致，且进入 #/disk 无冗余 ftabs
     const uWithSrv = clone(OVUM);
     uWithSrv.disk = clone(OVU.disk);
-    const UM = accCtx(uWithSrv, {...OWNER_ME, fleet_person: "张三"}, "#/fleet");
-    page(UM, "#/fleet");
+    const UM = accCtx(uWithSrv, {...OWNER_ME, fleet_person: "张三"}, "#/hosts");
+    page(UM, "#/hosts");
     const umSide = side(UM);
-    has(umSide, 'href="#/fleet"', "普通用户名下有平台服务器时侧栏应显示平台服务器");
-    has(umSide, 'href="#/fleet/disk"', "普通用户名下有平台服务器时侧栏外层也应唯一保留共享盘");
-    ok(!el(UM, "top").innerHTML.includes("ftabs"), "普通用户平台服务器页顶栏不应挂 fleetTabs");
-    page(UM, "#/fleet/disk");
-    ok(!el(UM, "top").innerHTML.includes("ftabs"), "普通用户共享盘页顶栏不应挂 fleetTabs");
+    const umTop1 = umSide.match(/<div class="top1">([\s\S]*?)<\/div>/);
+    ok(umTop1 && umTop1[1].includes('href="#/hosts"') && umTop1[1].includes('href="#/disk"'), "普通用户顶层应与管理员一致展示主机与共享盘");
+    ok(!umSide.includes('href="#/people"'), "普通用户侧栏不应显示人员与账号");
+    page(UM, "#/disk");
+    ok(!el(UM, "top").innerHTML.includes("ftabs"), "共享盘页顶栏不应挂 ftabs");
     const umMore = run(UM, `morePanel(route())`);
-    ok((umMore.match(/href="#\/fleet\/disk"/g) || []).length === 1, "普通用户「更多」菜单共享盘应恰好出现 1 次");
-    ok(run(UM, `tabbarCatalog(route()).filter(x => x.id === "fleet:disk").length`) === 1, "普通用户底栏候选 fleet:disk 应恰好出现 1 次");
+    ok((umMore.match(/href="#\/disk"/g) || []).length === 1, "普通用户「更多」菜单共享盘应恰好出现 1 次");
+    ok(run(UM, `tabbarCatalog(route()).filter(x => x.id === "disk").length`) === 1, "普通用户底栏候选 disk 应恰好出现 1 次");
+    const aMore0 = run(A, `morePanel(route())`);
+    ok((aMore0.match(/href="#\/disk"/g) || []).length === 1, "管理员「更多」菜单共享盘也应恰好出现 1 次");
+    ok(run(A, `tabbarCatalog(route()).filter(x => x.id === "disk").length`) === 1, "管理员底栏候选 disk 应恰好出现 1 次");
+    // 右下「更多」顶部 .mquick 第一排首位直达共享盘
+    const mqMatch = aMore0.match(/<div class="mquick[^"]*">([\s\S]*?)<\/div>/);
+    ok(mqMatch && mqMatch[1].indexOf('href="#/disk"') >= 0 && mqMatch[1].indexOf('href="#/disk"') < mqMatch[1].indexOf('href="#/help"'),
+      "右下「更多」第一排应首位直达共享盘");
 
-    // 3. 桌面侧边栏优化：分组计数清空、「记录」下移至接入与管理末尾、底部显眼「使用说明」入口
-    has(aSide, 'data-sec="manage"');
-    ok(/data-sec="manage"[^>]*>[\s\S]*?<span class="ct"><\/span>/.test(aSide), "「接入与管理」分组标题旁计数应为空");
-    const top1Match = aSide.match(/<div class="top1">([\s\S]*?)<\/div>/);
-    ok(top1Match && !top1Match[1].includes('href="#/log"'), "「记录」应从顶部 .top1 黄金区下移");
-    has(aSide, 'href="#/log"', "侧栏「接入与管理」区应保留「记录」入口");
-    const logItem = run(A, `navModel(route()).secs.find(g => g.id === "manage").items.find(x => x.k === "log")`);
-    ok(logItem && logItem.sub === "系统事件", "「记录」应位于接入与管理区且副说明为「系统事件」");
-    has(aSide, 'class="sfoot"');
-    has(aSide, 'help-nav');
-    has(aSide, 'href="#/help"');
-    has(aSide, "使用说明");
-
-    // 4. 手机默认底栏按需分配
-    // 4a. 管理员无池（OVS）：home / projects / fleet:slots / me
+    // 3. 手机默认底栏全部场景统一固定为 4 格：总览 · 项目 · 主机 · 我的
     const ANoPool = accCtx(OVS, ADMIN_ME, "#/");
-    ok(JSON.stringify(run(ANoPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "fleet:slots", "me"]), "管理员无池时默认底栏应为 home/projects/fleet:slots/me");
-    // 4b. 普通用户有 Colab 数据：home / projects / fleet:colab / me
+    ok(JSON.stringify(run(ANoPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts", "me"]), "管理员无池默认底栏应为 home/projects/hosts/me");
     const uColabSnap = clone(OVU);
     uColabSnap.my_colab = {balance: 42.5, updated: NOW};
     const UColab = accCtx(uColabSnap, OWNER_ME, "#/");
-    ok(JSON.stringify(run(UColab, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "fleet:colab", "me"]), "普通用户有 Colab 数据时默认底栏应优先展示 Colab");
-    // 4c. 普通用户无 Colab、有池（OVUP）：home / projects / pool / me
+    ok(JSON.stringify(run(UColab, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts", "me"]), "普通用户有 Colab 默认底栏仍统一为 home/projects/hosts/me");
     const UPool = accCtx(OVUP, {...OWNER_ME, pools: ["pool"], pool_member: true}, "#/");
-    ok(JSON.stringify(run(UPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "pool", "me"]), "普通用户无 Colab 有池时默认底栏应给算力池");
-    // 4d. 普通用户无 Colab、无池、无共享盘：自然缩为 3 项（home / projects / me）
+    ok(JSON.stringify(run(UPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts", "me"]), "普通用户有池默认底栏仍统一为 home/projects/hosts/me");
     const uMinSnap = clone(OVU);
     uMinSnap.disk = null;
     const UMin = accCtx(uMinSnap, OWNER_ME, "#/");
-    ok(JSON.stringify(run(UMin, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "me"]), "普通用户无 Colab 无池无共享盘时默认底栏应缩为 3 项");
+    ok(JSON.stringify(run(UMin, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "hosts", "me"]), "普通用户无共享盘默认底栏仍为 4 格 home/projects/hosts/me");
 
-    // 5. 手机「更多」菜单顶部紧凑横栏 + 主机超过 4 台折叠与原地展开/收起
+    // 4. 手机「更多」菜单顶部紧凑横栏 + 主机超过 4 台折叠与原地展开/收起（末尾保留 + 接入主机）
     const multiSnap = clone(OV);
     const baseH = multiSnap.hosts[0];
     multiSnap.hosts = Array.from({length: 6}, (_, i) => ({...clone(baseH), id: `srv-m${i + 1}`, label: `主机 M${i + 1}`}));
@@ -349,9 +350,10 @@ module.exports = function register(ctx) {
     page(AM, "#/");
     run(AM, `MORE = true; drawNav();`);
     const m0 = el(AM, "morep").innerHTML;
-    clean(m0, "#766 手机更多面板（折叠态）");
+    clean(m0, "#766/#775 手机更多面板（折叠态）");
     has(m0, 'class="mquick"', "「更多」菜单顶部应渲染紧凑横栏 .mquick");
-    ok(m0.indexOf('class="mquick"') < m0.indexOf("工作台"), "「我的账号 + 使用说明」横栏应位于工作台上方");
+    ok(m0.indexOf('class="mquick"') < m0.indexOf("工作台"), "顶部快捷横栏应位于工作台上方");
+    has(m0, 'href="#/disk"');
     has(m0, 'href="#/me"');
     has(m0, 'href="#/help"');
     ok((m0.match(/href="#\/help"/g) || []).length === 1, "「使用说明」在「更多」面板中不应底部重复");
@@ -359,6 +361,7 @@ module.exports = function register(ctx) {
     ok(!m0.includes("主机 M5"), "超过 4 台主机时默认只展示前 4 台");
     has(m0, 'data-mhosts="1"');
     has(m0, "展开全部 6 台主机");
+    has(m0, 'href="#/ext/new"', "主机组末尾应始终保留「+ 接入主机」");
     // 点击展开：原地展示全部 6 台且不关闭「更多」面板
     clickOn(AM, "[data-mhosts]", {mhosts: "1"});
     ok(run(AM, `MORE`) === true, "点击展开主机列表不应关闭「更多」面板");
@@ -369,7 +372,7 @@ module.exports = function register(ctx) {
     clickOn(AM, "[data-mhosts]", {mhosts: "1"});
     ok(!el(AM, "morep").innerHTML.includes("主机 M5"), "点击收起后应回到仅展示前 4 台");
 
-    // 6. 手机底栏「项目」弹出浮层：0 个项目也能弹出含「暂无项目 + 新项目」；只读用户不显示新项目
+    // 5. 手机底栏「项目」弹出浮层：0 个项目也能弹出含「暂无项目 + 新项目」；只读用户不显示新项目
     const zeroSnap = clone(OVU);
     zeroSnap.projects = [];
     const UZ = accCtx(zeroSnap, OWNER_ME, "#/");
@@ -401,6 +404,7 @@ module.exports = function register(ctx) {
     has(narrow, ".dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:not(:first-child) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "共享盘目录表窄屏 3 列带标签网格");
     has(narrow, ".dkp tr.link { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "共享盘按人表窄屏 3 列带标签网格");
     has(narrow, "[data-storage-card] .kpi .v { font-size: 15px; white-space: normal;", "存储总览卡 KPI 数值窄屏应允许换行防截断");
+    has(narrow, ".fsum.usum { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));", "统一顶部指标摘要条窄屏 2 列卡片网格（#775）");
     has(narrow, ".colab-stat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));", "Colab 额度指标窄屏 2 列网格");
     has(narrow, ".colab-exp-form { width: 100%; flex-direction: column;", "到期日表单窄屏垂直整齐排布");
     has(narrow, ".colab-lbl-dsk { display: none; }", "30 天柱状图中间标签窄屏应抽稀防重叠");
@@ -446,9 +450,9 @@ module.exports = function register(ctx) {
       label: `11-${String(i + 1).padStart(2, "0")}`,
       gpu_hours: (i % 5) + 1.2, cu: ((i % 5) + 1.2) * 1.96, unrated_hours: 0, jobs: 2,
     }));
-    const A = accCtx(snap, {...ADMIN_ME, colab: colabData}, "#/fleet/colab");
+    const A = accCtx(snap, {...ADMIN_ME, colab: colabData}, "#/hosts/colab");
     run(A, `ACC.colabUsageDays = 30; ACC.colabUsage = {days: 30, total_gpu_hours: 96, total_hours: 96, total_cu: 188, unrated_hours: 0, jobs_done: 50, jobs_failed: 2, jobs_running: 1, daily: ${JSON.stringify(daily30)}, specs: [{spec: "L4", hours: 96, gpu_hours: 96, cu: 188, unrated_hours: 0, jobs_done: 50, jobs_failed: 2, jobs_running: 1, online: 1, projects: [{id: "proj-a", hours: 96, cu: 188, unrated_hours: 0}]}]}; ACC.colabUsageAt = {days: 30, ts: Date.now()};`);
-    const colabPage = page(A, "#/fleet/colab");
+    const colabPage = page(A, "#/hosts/colab");
     clean(colabPage, "#768 Colab 独立页（30 天）");
     has(colabPage, 'class="sm colab-stats colab-stat-grid"', "Colab 额度卡应使用 .colab-stat-grid");
     has(colabPage, 'class="colab-exp-form"', "到期日表单应使用 .colab-exp-form");
@@ -461,12 +465,12 @@ module.exports = function register(ctx) {
     assertAllTablesInScroll(colabPage, "#768 colabPage");
 
     // 4. 管理员共享盘页与普通用户共享盘页：表格均在 .scroll 内且零异常泄漏
-    const admDisk = page(A, "#/fleet/disk");
+    const admDisk = page(A, "#/disk");
     clean(admDisk, "#768 管理员共享盘页");
     has(admDisk, '<table class="dkp">');
     assertAllTablesInScroll(admDisk, "#768 admDisk");
-    const U = accCtx(OVU, OWNER_ME, "#/fleet/disk");
-    const usrDisk = page(U, "#/fleet/disk");
+    const U = accCtx(OVU, OWNER_ME, "#/disk");
+    const usrDisk = page(U, "#/disk");
     clean(usrDisk, "#768 普通用户共享盘页");
     assertAllTablesInScroll(usrDisk, "#768 usrDisk");
   });

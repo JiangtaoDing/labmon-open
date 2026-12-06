@@ -1222,7 +1222,9 @@ class SmokeTest(unittest.TestCase):
         self.assertTrue(res and all(x["ok"] for x in res), [x for x in res or [] if not x["ok"]])
         ws = {x["w"] for x in res}
         self.assertIn("工作台 #/", ws)
-        self.assertIn("工作台 #/fleet", ws)
+        self.assertIn("工作台 #/hosts", ws)
+        self.assertIn("工作台 #/hosts/scm", ws)
+        self.assertIn("工作台 #/disk", ws)
         for i in self.ids:
             self.assertIn("项目页 " + i, ws)
 

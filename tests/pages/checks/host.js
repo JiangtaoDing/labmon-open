@@ -131,12 +131,12 @@ module.exports = function register(ctx) {
     }
     ok(run(O, `lwLeft({lw: {scan: {b: 0.0001, top: []}}}, "x")`) === "" && run(O, "lwLeft(undefined, 'x')") === "", "不到 1 MiB 的不该说");
     // 组内：过门槛的卡片有小标，没过的没有；抽屉里一行总量条、一节明细（没扫的说为什么）
-    const f = page(O, "#/fleet"), card = id => { const i = f.indexOf(`id="fc-${id}"`), j = f.indexOf('id="fc-', i + 5); return f.slice(i, j < 0 ? undefined : j); };
+    const f = page(O, "#/hosts/scm"), card = id => { const i = f.indexOf(`id="fc-${id}"`), j = f.indexOf('id="fc-', i + 5); return f.slice(i, j < 0 ? undefined : j); };
     has(card("srv-d"), "本地盘 6.2 GiB"); ok(!card("srv-g").includes("本地盘"), "没过门槛的也标了");
-    const d = page(O, "#/fleet/srv/srv-d"); has(d, "<b>本地盘</b>"); has(d, "/<wbr>root/<wbr>data/<wbr>out/<wbr>run1"); has(d, "其余 5 处"); has(d, "扫于 30 分钟前");
+    const d = page(O, "#/hosts/scm/srv/srv-d"); has(d, "<b>本地盘</b>"); has(d, "/<wbr>root/<wbr>data/<wbr>out/<wbr>run1"); has(d, "其余 5 处"); has(d, "扫于 30 分钟前");
     has(d, "labmon 之外 <span class=\"heat-n hi\">6.2</span>");
-    has(page(O, "#/fleet/srv/srv-b"), "借用中不扫：扫出来的混着我们的"); has(page(O, "#/fleet/srv/srv-g"), "下一次探测时扫");
-    has(page(O, "#/fleet/srv/srv-a"), "/<wbr>root/<wbr>work/<wbr>ckpt", "自用主机的抽屉");
+    has(page(O, "#/hosts/scm/srv/srv-b"), "借用中不扫：扫出来的混着我们的"); has(page(O, "#/hosts/scm/srv/srv-g"), "下一次探测时扫");
+    has(page(O, "#/hosts/scm/srv/srv-a"), "/<wbr>root/<wbr>work/<wbr>ckpt", "自用主机的抽屉");
     // 确认：过门槛的要勾（同 fleetops._risk），勾选框说清是清空还是中断；续租一台、关机、换人、批量续租都一样
     ok(run(O, 'FRISKY(srvById("srv-d")) && !FBUSY(srvById("srv-d")) && !FRISKY(srvById("srv-g"))'), "FRISKY 没算上本地盘");
     const LD = v => `本地盘开机以来 labmon 之外写了 6.2 GiB（/root/data/out/run1、/root/.vscode-server、/home/u/.cache/pip），${v}会清空，要留的先挪到共享盘`;

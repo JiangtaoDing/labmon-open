@@ -17,7 +17,7 @@ python3.11 tests/pages/preview.py --port 8799 [--kind normal|evil|sparse] [--as 
   - **Codex / CLI 等无原生内置浏览器环境**：在 worktree 启动 `preview.py` 后，使用无头脚本（如 headless Playwright / curl 桩）抓取核对，或交总控核验。
 - **窄屏**：按 375 宽（如 mobile 预设或无头浏览器窗口预设）核对响应式布局，窄屏贴底与抽屉显示正常。
 - **控制台**：确认无异常报错（控制台日志里只该有 404 与 501 两类预期返回，别的报错都是页面的问题）；页面文本与版面结构正常。
-- **身份**：`--as` 定“我是谁”（缺省从内网入口来的管理员；`public` 是从公网入口来的管理员，`user` 是普通用户），改了按身份收起的按钮、账号自助与人员管理（`#/me`、`#/fleet/people`）或登录页（`/login`）的三种都看。
+- **身份**：`--as` 定“我是谁”（缺省从内网入口来的管理员；`public` 是从公网入口来的管理员，`user` 是普通用户），改了按身份收起的按钮、账号自助与人员管理（`#/me`、`#/people`）或登录页（`/login`）的三种都看。
   项目页按身份不同：管理员只看本人与无主项目（#479），预览里是 `#/p/proj-b`；`user`（amy）是 `#/p/proj-a`；`empty` 没有项目。启动时打印的路由按身份列出。
 - **它做什么**：把 `snapshots.py` 的快照经 `collect.write_page` 渲染到临时目录（退出时删掉：Ctrl-C、kill（SIGTERM）、关掉终端（SIGHUP）都行，`kill -9` 会留下 `/tmp/labmon-preview-*`），起一个只读的静态服务，目录布局照看板服务。
   不 ssh、不连平台、不发通知，不碰真看板（dashboard-host 上的主、笔记本上的冷备）与 `~/.local/state/labmon`。页面定时取的 `/overview.json`、`/records.json`、

@@ -9,23 +9,23 @@ module.exports = function register(ctx) {
     run(O, `SAVED = [D, OPS, history.replaceState]; history.replaceState = (s, t, h) => { location.hash = h; };
       D = {...D, fleet: {...D.fleet, servers: D.fleet.servers.filter(s => s.id !== "srv-d")}};
       OPS = {t: D.generated + 1, op: {kind: "swap", person: "PERSON4", active: true, ids: ["srv-d"], t0: D.generated, steps: [{name: "登录", state: "ok"}], conn: {sid: "srv-e", holder: "PERSON4", cmd: "ssh -p 1 x"}}}`);
-    const h = page(O, "#/fleet/srv/srv-d");
-    ok(O.location.hash === "#/fleet/srv/srv-e", "抽屉没跟到新的那台：" + O.location.hash);
+    const h = page(O, "#/hosts/scm/srv/srv-d");
+    ok(O.location.hash === "#/hosts/scm/srv/srv-e", "抽屉没跟到新的那台：" + O.location.hash);
     ok(!h.includes("组内服务器里已经没有这一台"), "换人后抽屉停在“已经没有这一台”");
     has(h, "swap（→ PERSON4）进行中", "新的那台抽屉里接着给进度");
     run(O, 'OPS = {...OPS, op: {...OPS.op, conn: null}}');            // 不知道换到了哪台：照旧说一句
-    has(page(O, "#/fleet/srv/srv-d"), "组内服务器里已经没有这一台"); ok(O.location.hash === "#/fleet/srv/srv-d");
+    has(page(O, "#/hosts/scm/srv/srv-d"), "组内服务器里已经没有这一台"); ok(O.location.hash === "#/hosts/scm/srv/srv-d");
     run(O, 'OPS = {...OPS, op: {...OPS.op, ids: ["srv-x"], conn: {sid: "srv-e", holder: "PERSON4", cmd: "ssh -p 1 x"}}}');   // 别的操作的 conn：不把无关的抽屉带走
-    has(page(O, "#/fleet/srv/srv-d"), "组内服务器里已经没有这一台"); ok(O.location.hash === "#/fleet/srv/srv-d", "op.ids 不含这一台也跳走了：" + O.location.hash);
+    has(page(O, "#/hosts/scm/srv/srv-d"), "组内服务器里已经没有这一台"); ok(O.location.hash === "#/hosts/scm/srv/srv-d", "op.ids 不含这一台也跳走了：" + O.location.hash);
     run(O, "[D, OPS, history.replaceState] = SAVED");
   });
   t("overview", "short：去掉括号、超过 5 个字截成 4 个加省略号", () => { ok(run(O, 'short("abcdefg")') === "abcd…"); ok(run(O, 'short("主机（A6000）")') === "主机"); });
   t("overview", "组内服务器页：指标、各状态的卡片、未识别进程；人员与共享盘选项卡", () => {
-    const h = page(O, "#/fleet");
+    const h = page(O, "#/hosts/scm");
     has(h, "2 / 4 台", "专用池"); has(h, "3 / 2 台", "公用池"); has(h, "超过全组上限"); has(h, "未识别的 GPU 进程"); has(h, "宿主机 PID 777");
     has(h, "PERSON4 的作业在平台上找不到", "核对的提醒"); has(h, "掉线");
-    const p = page(O, "#/fleet/people"); has(p, "NEWBIE"); has(page(O, "#/fleet/people/NEWBIE"), "下个月来");
-    const d = page(O, "#/fleet/disk"); has(d, "OWNER"); has(d, "stray_dir");
+    const p = page(O, "#/people"); has(p, "NEWBIE"); has(page(O, "#/people/NEWBIE"), "下个月来");
+    const d = page(O, "#/disk"); has(d, "OWNER"); has(d, "stray_dir");
   });
   // #632：关机即删掉登记，页面上不再有“已关机”的卡、收起折叠与按 id 的「开机」；要用只在池里「+ 开新的」
   t("overview", "关机删登记：没有已关机的卡与收起，开机只剩「+ 开新的」，关机确认说清删登记（#632）", () => {
@@ -33,7 +33,7 @@ module.exports = function register(ctx) {
     ok(run(O, "canOps()") === true, "离线预览里应能看到平台操作");
     ok(run(O, 'typeof offHidden === "undefined" && typeof OFF_FULL_TIP === "undefined"'), "#591 的收起判定还在");
     ok(run(O, "D.fleet.servers.every(x => !('off' in x))"), "快照里组内服务器还带 off");
-    const h = page(O, "#/fleet");
+    const h = page(O, "#/hosts/scm");
     ok(!h.includes("已收起") && !h.includes("fleetoff:") && !h.includes("pg-off"), "卡片墙还有收起已关机的折叠");
     ok(!h.includes("已关机"), "卡片墙还有“已关机”");
     ok(!/data-kind="open" data-id=/.test(h), "卡片上还有按 id 的「开机」");
@@ -42,7 +42,7 @@ module.exports = function register(ctx) {
     const gp = run(O, 'givePicker("NEWBIE")');
     ok(!/data-kind="open" data-id=/.test(gp), "分配一台里还有按 id 的「开机」");
     has(gp, 'data-kind="open" data-pool="pool-private"', "分配一台里应有专用池的开新的");
-    const dr = page(O, "#/fleet/srv/srv-b");
+    const dr = page(O, "#/hosts/scm/srv/srv-b");
     ok(!/data-kind="open" data-id=/.test(dr), "抽屉里还有「开机」");
     has(tips(run(O, 'srvBtns(D.fleet.servers.find(x => x.id === "srv-h"))')), "并从清单删掉这台的登记", "关机按钮的提示没说删登记");
     const ask = run(O, '(() => { const P0 = POP; POP = {k: "off", id: "srv-h", ack: false}; const r = offAsk(D.fleet.servers.find(x => x.id === "srv-h")); POP = P0; return r; })()');
@@ -54,42 +54,49 @@ module.exports = function register(ctx) {
     const O = ovCtx(OV, RR);
     const ab = run(O, '["PERSON3", "PERSON4", "PERSON12", "OWNER", "alice-2", "ab_cd", "张三丰", ""].map(pabbr).join(",")');
     ok(ab === "P3,P4,P12,OW,A2,AC,张三,?", "缩写：" + ab);
-    const p = page(O, "#/fleet/people");
+    const p = page(O, "#/people");
     has(p, ">P3</span>"); has(p, ">P4</span>"); ok(!p.includes(">PER</span>"), "人员卡头像还是 PER");
     has(p, 'style="--pc:', "共享盘上有配色的人，头像沿用那份配色");
     const grid = p.slice(p.indexOf("people-grid"));
     ok(!/class="ib"|data-place="card"/.test(grid), "人员卡上还有没文字的图标按钮");
     has(grid, '<span class="pk sm">服务器</span>'); has(grid, '<span class="pk">看板账号</span>');
     has(p, ">修改默认设置</button>", "默认设置是带文字的按钮");
-    has(page(O, "#/fleet/people/OWNER"), "分配一台</button>", "分配一台在人员抽屉里");
-    // 提醒：服务器选项卡完整显示、指标条在；人员与共享盘收成一行可展开，不放指标条
-    const sv = page(O, "#/fleet"); has(sv, '<div class="fsum">'); has(sv, '<div class="alerts"><div>⚠');
-    for (const r of ["#/fleet/people", "#/fleet/disk"]) {
-      const h = page(O, r); ok(!h.includes('<div class="fsum">'), r + " 还有指标条");
-      ok(/<details class="alerts fold fleet-al" data-fold="fleetal" ><summary>[\s\S]*?⚠ 组内 \d+ 条提醒/.test(h), r + " 的提醒没收成一行");
-    }
+    has(page(O, "#/people/OWNER"), "分配一台</button>", "分配一台在人员抽屉里");
+    // 提醒：平台服务器选项卡完整显示、指标条在；人员页收成一行可展开不放指标条；共享盘页独立无平台提醒条（#775）
+    const sv = page(O, "#/hosts/scm"); has(sv, '<div class="fsum usum">'); has(sv, '<div class="alerts"><div>⚠');
+    const ph = page(O, "#/people"); ok(!ph.includes('<div class="fsum'), "#/people 还有指标条");
+    ok(/<details class="alerts fold fleet-al" data-fold="fleetal" ><summary>[\s\S]*?⚠ 组内 \d+ 条提醒/.test(ph), "#/people 的提醒没收成一行");
+    const dh = page(O, "#/disk"); ok(!dh.includes('<div class="fsum'), "#/disk 还有指标条"); has(dh, "data-storage-card");
+    // 独立共享盘页（#/disk）必须完整保留 notify: true 与 notify: false 两类告警，与侧栏告警角标一致（#775 复审回归）
+    has(dh, "共享盘：OWNER 24 小时涨了 40 GiB", "管理员共享盘页必须显示 notify:true 的暴涨告警");
+    has(dh, "ME 超过提醒线 100 GiB", "管理员共享盘页必须同时保留 notify:false 的提醒线告警");
+    const dkBadge = run(O, 'navModel(route()).top.find(x => x.k === "disk").bad');
+    ok(dkBadge === 1, "共享盘侧栏角标应计入 notify:true 告警：" + dkBadge);
+    // 统一主机页（#/hosts）顶部提醒条与侧栏「主机」角标口径一致：无重复自用机，但展示平台服务器非重复告警并链向 #/hosts/scm
+    const ha = page(O, "#/hosts");
+    has(ha, '<a href="#/hosts/scm">平台服务器</a>', "#/hosts 应展示平台服务器告警并链向平台选项卡");
     run(O, 'const G0 = ST.get; ST.get = (k, d) => k === "cardOpen" ? {fleetal: true} : G0(k, d)');
-    has(page(O, "#/fleet/people"), 'data-fold="fleetal" open>', "展开后重画又收起");
+    has(page(O, "#/people"), 'data-fold="fleetal" open>', "展开后重画又收起");
     has(ovHtml, ".pop:has(> .pform) { width: min(560px", "人员设置浮窗的宽度");
   });
   t("overview", "人员卡按当前管理员显示我（#70）", () => {
     const O = ovCtx(OV, RR);
     run(O, 'ME = {...ME, fleet_person: "ME"}');
-    has(page(O, "#/fleet/people"), '>ME</b><span class="chip">我</span>');
+    has(page(O, "#/people"), '>ME</b><span class="chip">我</span>');
     run(O, 'ME = {...ME, fleet_person: "PERSON3"}');
-    has(page(O, "#/fleet/people"), '>PERSON3</b><span class="chip">我</span>');
-    ok(!page(O, "#/fleet/people").includes('>ME</b><span class="chip">我</span>'));
+    has(page(O, "#/people"), '>PERSON3</b><span class="chip">我</span>');
+    ok(!page(O, "#/people").includes('>ME</b><span class="chip">我</span>'));
   });
 
   t("overview", "人员卡（#52）：借卡的用量算给借的人，主人那边记“借出”；自用主机也有占比条与逐小时条", () => {
-    const p = page(O, "#/fleet/people");
+    const p = page(O, "#/people");
     ok(!p.includes("看主机页") && !p.includes("自用主机的用量"), "自用主机不再特殊化");
     const card = n => { const i = p.indexOf(`aria-label="${n} 的详情"`); const j = p.indexOf('class="fc pc', i); return p.slice(i, j < 0 ? undefined : j); };
     const me = card("ME"), ow = card("OWNER");
-    has(me, "实验 88%"); has(me, "+1 台"); has(page(O, "#/fleet/people/ME"), "借 OWNER · 15105"); has(me, "借 OWNER 的 15105 16 小时");
+    has(me, "实验 88%"); has(me, "+1 台"); has(page(O, "#/people/ME"), "借 OWNER · 15105"); has(me, "借 OWNER 的 15105 16 小时");
     has(ow, "借出 16 小时（35%）"); has(ow, "借给 ME 16 小时（15105）"); ok(!ow.includes("实验时利用率"), "借出不算进主人的利用率");
-    has(page(O, "#/fleet"), "fc-hs", "卡片墙"); ok((page(O, "#/fleet").match(/class="fc-hs"/g) || []).length === 6, "自用主机的卡也有逐小时条（关机的那台没有）");
-    const sa = page(O, "#/fleet/srv/srv-a"); has(sa, "近 7 天"); has(sa, "近 30 天");
+    has(page(O, "#/hosts/scm"), "fc-hs", "卡片墙"); ok((page(O, "#/hosts/scm").match(/class="fc-hs"/g) || []).length === 6, "自用主机的卡也有逐小时条（关机的那台没有）");
+    const sa = page(O, "#/hosts/scm/srv/srv-a"); has(sa, "近 7 天"); has(sa, "近 30 天");
     has(run(O, 'hourStrip(D.fleet.servers[0], true)'), "借给 ME");
     const hsCard = run(O, 'hourStrip(D.fleet.servers[0], false)');
     has(hsCard, '<svg class="hs-svg" viewBox="0 0 168 10" preserveAspectRatio="none"', "#519 卡片态 hourStrip 应输出合并段 SVG");
@@ -102,7 +109,7 @@ module.exports = function register(ctx) {
     has(po, "借出 16 小时"); has(po, "借出</span>", "图例"); clean(po, "主人的近 30 天");
     // #716：人员页与人员抽屉标注三套按人用量口径；公共固定机在 perHist 中标注「公共固定机」并链向主机页，不误标「已不在清单里」
     has(p, 'data-help="usage_scopes"', "人员页应挂三套用量口径问号提示");
-    has(page(O, "#/fleet/people/ME"), 'data-help="usage_scopes"', "人员抽屉近 30 天应挂三套用量口径问号提示");
+    has(page(O, "#/people/ME"), 'data-help="usage_scopes"', "人员抽屉近 30 天应挂三套用量口径问号提示");
     const pubHist = run(O, `(() => {
       const prev = D.hosts.slice();
       D.hosts.push({id: "pub-4090", label: "公共 4090", standalone: true, host_kind: "public"});
@@ -121,7 +128,7 @@ module.exports = function register(ctx) {
     const secs = h => [...h.matchAll(/<section class="card"[^>]*><div class="chd wrap"><b>([^<]*)<\/b>/g)].map(m => m[1]);
     const keys = h => { const i = h.indexOf("<b>概况</b>"), j = h.indexOf("</section>", i); return [...h.slice(i, j).matchAll(/<div class="kv">([\s\S]*?)<\/div>/g)]
       .flatMap(m => [...m[1].matchAll(/<span>([^<]*)<\/span><span>/g)].map(x => x[1])); };     // kvHtml：<span>键</span><span>值…
-    const sa = page(O, "#/fleet/srv/srv-a"), sd = page(O, "#/fleet/srv/srv-d");
+    const sa = page(O, "#/hosts/scm/srv/srv-a"), sd = page(O, "#/hosts/scm/srv/srv-d");
     ok(JSON.stringify(secs(sa)) === JSON.stringify(["概况", "worker", "现在", "在跑什么", "本地盘", "近 7 天", "开机参数", "事件"]), "自用主机的节：" + JSON.stringify(secs(sa)));
     ok(JSON.stringify(secs(sd).filter(s => s !== "借用")) === JSON.stringify(secs(sa).filter(s => s !== "worker")), "与组内服务器的节对不上：" + JSON.stringify(secs(sd)));
     // 「算力池」（入池，#24）：自用主机也能入池（#79），两边同一行
@@ -137,7 +144,7 @@ module.exports = function register(ctx) {
     has(sa, "registry.local/lab/ubuntu:me", "开机参数");
     clean(sa, "自用主机抽屉");
     // 人员抽屉里的那一行与抽屉标题同一句池类型（fKind）：以前写成“自用 srv-a 专用”
-    const pm = page(O, "#/fleet/people/ME"), r0 = pm.indexOf('class="drow" data-drw="#/fleet/srv/srv-a"'), row = pm.slice(r0, pm.indexOf("</div>", r0));
+    const pm = page(O, "#/people/ME"), r0 = pm.indexOf('class="drow" data-drw="#/hosts/scm/srv/srv-a"'), row = pm.slice(r0, pm.indexOf("</div>", r0));
     ok(r0 >= 0, "人员抽屉里没有 srv-a 那一行"); has(row, "自用"); ok(!row.includes("专用"), "人员抽屉把自用主机写成专用：" + row);
     ok(run(O, "D.fleet.servers.concat(D.fleet.mine).map(fKind).join()") === "公用,公用,公用,专用,公用,自用");
     // 掉线的自用主机：红点、提醒条有它（以前 fleetAlerts 只看组内服务器）；租期快到的也提醒
@@ -147,7 +154,7 @@ module.exports = function register(ctx) {
     ok(dn[1].some(a => a.includes("掉线")) && dn[1].some(a => a.includes("续租")), "提醒条该有自用主机的掉线与租期：" + JSON.stringify(dn[1]));
     ok(dn[2].includes("srv-a"), "租期快到的自用主机也进批量续租的缺省勾选");
     // 卡片：显存同一个口径（去掉保活），利用率取样本；worker 状态过期（没有样本）时写“—”，不拿旧数
-    const fw = page(O, "#/fleet"), ca = fw.slice(fw.indexOf('id="fc-srv-a"'), fw.indexOf('id="fc-', fw.indexOf('id="fc-srv-a"') + 5));
+    const fw = page(O, "#/hosts/scm"), ca = fw.slice(fw.indexOf('id="fc-srv-a"'), fw.indexOf('id="fc-', fw.indexOf('id="fc-srv-a"') + 5));
     has(ca, "显存（去掉保活）"); ok(!fw.includes("显存（实验）"));
     ok(run(O, "fUtil({...D.fleet.mine[0], sample: null}).v") === null, "没有样本时利用率该是空");
     // 首页只列一次（审查 B1）：自用主机的掉线、租期快到由主机自己的告警（alertsOf）报，组内提醒不再重复；「告警」指标卡同一口径
@@ -204,7 +211,7 @@ module.exports = function register(ctx) {
     has(narrow, ".dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:not(:first-child) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "窄屏 3 列带标签网格行");
     has(narrow, ".dku.storage-bktbl tr:not(:first-child) { display: grid; grid-template-columns: minmax(0, 1fr) auto;", "Drive 分布表窄屏专用 2 列网格");
     has(narrow, ".dkp tr.link { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "按人表窄屏 3 列带标签网格行");
-    const d = page(O, "#/fleet/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
+    const d = page(O, "#/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
     ok(hd.length > 20, "按人表没有 dkp");
     for (const c of ["7 天", "近 30 天", "文件数", "最近修改"]) has(hd, `hide-sm">${c}</th>`, "窄屏收起 " + c);
     for (const c of ["24 小时", "90 天没改", "统计于"]) has(hd, `<th class="r">${c}</th>`, "窄屏留着 " + c);
@@ -229,11 +236,11 @@ module.exports = function register(ctx) {
     run(O, "D.disk.df.free = SAVED");
     const h = run(O, `diskHeat({d24: ${free / 3}, d7: 0})`);
     has(h.why, "约 3 天占满剩余"); has(h.why, "照近 24 小时的速度");
-    const d = page(O, "#/fleet/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
-    const own = hd.slice(hd.indexOf('data-drw="#/fleet/people/OWNER"') - 80); ok(own.slice(0, 80).includes("heat-hi"), "OWNER 有暴涨告警：行标高");
+    const d = page(O, "#/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
+    const own = hd.slice(hd.indexOf('data-drw="#/people/OWNER"') - 80); ok(own.slice(0, 80).includes("heat-hi"), "OWNER 有暴涨告警：行标高");
     has(own, '⇈暴涨</span>', "带文字与箭头"); has(own, '<span class="heat-n hi">+6.5</span>', "24 小时数字同色加粗");
     ok(!hd.includes("color:var(--bad)\">+"), "增量不再用告警红");
-    const people = page(O, "#/fleet/people");
+    const people = page(O, "#/people");
     has(people, "⇈暴涨</span> · 共享盘", "人员卡把增长标记放在共享盘读数前");
     const css = ovHtml.replace(/\s+/g, " ");
     ok(/--heat: #[0-9a-f]{6}/.test(css) && !/--heat: var\(--(bad|warn|ok|accent)\)/.test(css), "关注档有自己的颜色");
@@ -247,7 +254,7 @@ module.exports = function register(ctx) {
     ok(run(O, "noWorkBadge(null)") === "");
   });
   ta("overview", "保活守护时间：草稿有效且有变化才可点保存或按回车，不合法时当场写范围", async () => {
-    const C = accCtx(OV, ADMIN_ME, "#/fleet/auto");
+    const C = accCtx(OV, ADMIN_ME, "#/hosts/scm/auto");
     run(C, `D.fleet.interval = 635; render(true);
       POSTS = []; fleetPost = async (kind, body) => { POSTS.push([kind, body]); throw new Error("测试保存失败"); };
       SAVE = {disabled: true, toggleAttribute(k, on) { if (k === "disabled") this.disabled = on; }};
@@ -284,7 +291,7 @@ module.exports = function register(ctx) {
     has(run(C, "autoOpsDrawer()"), 'value="0"', "保存失败后丢草稿");
   });
   ta("overview", "批量续租：验证码回来前抽屉关了或换了一份勾选，旧回执作废（Codex 审查 #20）", async () => {
-    const C = accCtx(OV, ADMIN_ME, "#/fleet/renew/srv-d");
+    const C = accCtx(OV, ADMIN_ME, "#/hosts/scm/renew/srv-d");
     run(C, `render(true); OPS = {...fops(), session: {logged_in: false}}; RPICK.ack.add("srv-d");
       fleetPost = async k => { if (k === "captcha") { RPICK = {key: DH.renew("srv-e"), sel: new Set(["srv-e"]), ack: new Set()}; return {code: "c1", tok: "t1"}; } return {}; }`);
     await run(C, 'startOp("renew", rpBody(RPICK), "renew")');
@@ -296,20 +303,20 @@ module.exports = function register(ctx) {
     const h = run(C, 'RPICK = {key: DH.renew("srv-d"), sel: new Set(["srv-d"]), ack: new Set(["srv-d"])}; FCAP = {code: "c3", tok: "t3", input: "", t: Date.now(), next: {act: "renew", body: rpBody(RPICK)}, pop: "renew"}; renewDrawer("srv-e")');
     ok(run(C, "FCAP") === null && h.includes('data-fop="renewgo"') && !h.includes("fcapin"), "换了抽屉地址，旧的验证码还留着");
     // 从续租抽屉切到别的抽屉（服务器抽屉）再关：离开续租那一刻就作废，在途的回执也不再记下（Codex 审查 #20）
-    drw(C, "#/fleet/renew/srv-d");
+    drw(C, "#/hosts/scm/renew/srv-d");
     run(C, 'RPICK.ack.add("srv-d"); FCAP = {code: "c4", tok: "t4", input: "", t: Date.now(), next: {act: "renew", body: rpBody(RPICK)}, pop: "renew"}');
-    drw(C, "#/fleet/srv/srv-e");
+    drw(C, "#/hosts/scm/srv/srv-e");
     ok(run(C, "RPICK") === null && run(C, "FCAP") === null, "切到服务器抽屉后，续租的勾选与验证码还留着");
-    drw(C, "#/fleet/renew/srv-d");
-    run(C, 'RPICK.ack.add("srv-d"); fleetPost = async k => { if (k === "captcha") { location.hash = "#/fleet/srv/srv-e"; render(true); return {code: "c5", tok: "t5"}; } return {}; }');
+    drw(C, "#/hosts/scm/renew/srv-d");
+    run(C, 'RPICK.ack.add("srv-d"); fleetPost = async k => { if (k === "captcha") { location.hash = "#/hosts/scm/srv/srv-e"; render(true); return {code: "c5", tok: "t5"}; } return {}; }');
     await run(C, 'startOp("renew", rpBody(RPICK), "renew")');
-    drw(C, "#/fleet");
+    drw(C, "#/hosts/scm");
     ok(run(C, "FCAP") === null && run(C, "RPICK") === null, "离开续租抽屉后回来的验证码回执还是记进了 FCAP");
-    ok(!drw(C, "#/fleet/renew/srv-d").includes("fcapin"), "重新打开续租抽屉恢复了旧的验证码");
+    ok(!drw(C, "#/hosts/scm/renew/srv-d").includes("fcapin"), "重新打开续租抽屉恢复了旧的验证码");
   });
   ta("overview", "与平台核对的验证码在原按钮旁，取消后不接收旧请求", async () => {
-    const A = accCtx(OV, ADMIN_ME, "#/fleet");
-    page(A, "#/fleet");
+    const A = accCtx(OV, ADMIN_ME, "#/hosts/scm");
+    page(A, "#/hosts/scm");
     run(A, `D.fleet.ops = {...D.fleet.ops, session: {logged_in: false}};
       ANSWER = null; fleetPost = () => new Promise(resolve => { ANSWER = resolve; });`);
     const start = run(A, 'fopAct("sync")');
@@ -319,20 +326,20 @@ module.exports = function register(ctx) {
     ok(run(A, "FCAP === null"), "取消后接收了旧验证码");
     run(A, 'fleetPost = async () => ({code: "测试验证码", tok:"t2"})');
     await run(A, 'fopAct("sync")');
-    const h = page(A, "#/fleet");
+    const h = page(A, "#/hosts/scm");
     has(h, 'role="dialog"'); has(h, "测试验证码");
     ok(run(A, "FCAP.pop && !fPanel().h"), "验证码出现在页面内的操作面板");
   });
   /* ---------- 旧借用型算力池 UI 已彻底移除（#212 PR 1） ---------- */
   t("overview", "旧借用型算力池 UI 已移除（#212）：组内页、服务器抽屉、主机页、我的账号与侧栏不再出现入池/收回/旧池抽屉", () => {
-    const C = ovCtx(OV, RR, "#/fleet");
-    const fl = page(C, "#/fleet"); clean(fl, "组内页");
+    const C = ovCtx(OV, RR, "#/hosts/scm");
+    const fl = page(C, "#/hosts/scm"); clean(fl, "组内页");
     for (const bad of ['data-drw="#/fleet/pool"', "台入池", "没有服务器入池", ">入池</span>"]) {
       ok(!fl.includes(bad), "组内页残留旧池 UI：" + bad);
     }
     ok(!run(C, "morePanel(route())").includes("#/fleet/pool"), "「更多」里不该再有旧算力池子项");
     for (const id of ["srv-a", "srv-g", "srv-h"]) {
-      const dr = page(C, "#/fleet/srv/" + id); clean(dr, "抽屉 " + id);
+      const dr = page(C, "#/hosts/scm/srv/" + id); clean(dr, "抽屉 " + id);
       ok(!dr.includes('data-lend=') && !dr.includes("入池设置") && !dr.includes("算力池借着"), `${id} 抽屉残留旧入池/收回 UI`);
     }
     const hp = page(C, "#/host/srv-a"); clean(hp, "主机页");
@@ -345,8 +352,8 @@ module.exports = function register(ctx) {
     ok(!m.includes("我的服务器") && !m.includes("入池设置"), "我的账号页残留旧入池节");
   });
   t("overview", "选规格与同池换节点（#172）：多规格池分组显示各规格空位、换节点按钮按池规格显隐、开机/换人/换节点向导选规格与空位拦截、进度条新连接命令", () => {
-    const C = ovCtx(OV, RR, "#/fleet");
-    const fl = page(C, "#/fleet");
+    const C = ovCtx(OV, RR, "#/hosts/scm");
+    const fl = page(C, "#/hosts/scm");
     has(fl, "各规格空：nodeA-1GPU 2/4 · nodeB-1GPU 0/4");
     has(fl, "平台上这种规格空 2 / 4");
     // 多规格池（pool-public）显示可用「换节点」按钮；单规格池（pool-private）不显示；未核对过规格时置灰提示先核对
@@ -382,8 +389,8 @@ module.exports = function register(ctx) {
     run(C, "FWIZ = null");
   });
   t("overview", "资源池实时余量弹窗（#328）：操作栏入口、各池规格与满池提示、未登录不触发验证码、刷新同步更新状态", () => {
-    const C = ovCtx(OV, RR, "#/fleet");
-    const fl = page(C, "#/fleet");
+    const C = ovCtx(OV, RR, "#/hosts/scm");
+    const fl = page(C, "#/hosts/scm");
     has(fl, 'id="fleet-pools"');
     has(fl, "池余量");
     // 打开弹窗：展示所有池与规格余量、不可排队/排队数与满池空规格提示
@@ -391,7 +398,7 @@ module.exports = function register(ctx) {
       D.fleet.ops.pools["pool-full"] = {private: false, specs: []};
       D.fleet.ops.pools["pool-public"].specs[1].isSchedule = "0";
       D.fleet.ops.session = {logged_in: true, state: "ok"};
-      POP = {k: "pools", id: "", route: "#/fleet", trigger: "fleet-pools"};
+      POP = {k: "pools", id: "", route: "#/hosts/scm", trigger: "fleet-pools"};
       return poolsPop();
     })()`);
     has(popOpen, "pool-public");
@@ -408,17 +415,17 @@ module.exports = function register(ctx) {
     // syncPoolsState 同步更新 OPS 与 D.fleet.ops
     const synced = run(C, 'syncPoolsState({t: 1794000999, pools: {"pool-x": {known: false, private: true, specs: [{specificationId: "sx", specificationName: "gpu-x", quantityAvailable: 3, specificationAmount: 4}]}}, session: {logged_in: true, state: "ok"}}); JSON.stringify({t: fops().pools_t, n: Object.keys(fops().pools).length, sp: poolSpecs("pool-x")[0]?.quantityAvailable})');
     ok(synced === JSON.stringify({t: 1794000999, n: 1, sp: 3}), `syncPoolsState 结果不符：${synced}`);
-    // known: false 的陌生池出现在 poolsPop() 中，但绝不污染卡片墙 fPools() / fleetPage()
+    // known: false 的陌生池出现在 poolsPop() 中，但绝不污染卡片墙 fPools() / hostsPage()
     const fpNames = run(C, 'JSON.stringify(fPools().map(x => x[0]))');
     ok(!JSON.parse(fpNames).includes("pool-x"), `known:false 池不应进入卡片墙 fPools：${fpNames}`);
     has(run(C, "poolsPop()"), "pool-x");
-    ok(!run(C, "POP = null; fleetPage(route())").includes("pool-x"), "known:false 池不应在卡片墙渲染空分组");
+    ok(!run(C, "POP = null; hostsPage()").includes("pool-x"), "known:false 池不应在卡片墙渲染空分组");
   });
   ta("overview", "refreshPools（#328）：正确解析 postJSON Response（成功同步状态、HTTP 409/403 报错且不误报成功）", async () => {
-    const C = ovCtx(OV, RR, "#/fleet");
+    const C = ovCtx(OV, RR, "#/hosts/scm");
     // 1) 成功分支：Response.json() 解析并同步 OPS / D.fleet.ops
     await run(C, `(() => {
-      POP = {k: "pools", id: "", route: "#/fleet", trigger: "fleet-pools"};
+      POP = {k: "pools", id: "", route: "#/hosts/scm", trigger: "fleet-pools"};
       fetch = async (u, o) => {
         if (u !== "fleet/pools/refresh" || o.method !== "POST") throw new Error("unexpected " + u);
         return {ok: true, status: 200, json: async () => ({
@@ -442,20 +449,20 @@ module.exports = function register(ctx) {
     ok(!run(C, 'POP.note'), "HTTP 409 不应设置成功 note");
   });
   ta("overview", "kamark 二次确认（#396）：点「这是保活」弹出 popConfirm 展示匹配关键字，确认后才 POST fleet/keepalive", async () => {
-    const C = ovCtx(OV, RR, "#/fleet/srv/srv-h"), sent = [];
+    const C = ovCtx(OV, RR, "#/hosts/scm/srv/srv-h"), sent = [];
     run(C, "probeNow = async () => {};");
     C.fetch = async (u, o) => {
       sent.push([u, o?.body ? JSON.parse(o.body) : null]);
       if (u === "fleet/op/keepalive") return {ok: true, status: 200, json: async () => ({ok: true})};
       return {ok: true, status: 200, json: async () => structuredClone(OV)};
     };
-    const d0 = drw(C, "#/fleet/srv/srv-h");
+    const d0 = drw(C, "#/hosts/scm/srv/srv-h");
     has(d0, 'data-fop="kamark" data-id="srv-h" data-name="100"');
     ok(!d0.includes('data-fop="kamarkgo"'), "未点按钮前不应展开确认弹窗");
     // 点击「这是保活」只打开确认弹窗，不直接发 POST
     await run(C, 'fopAct("kamark", {ids: ["srv-h"], name: "100"})');
     ok(sent.length === 0, "点「这是保活」不应绕过二次确认直接 POST");
-    const d1 = drw(C, "#/fleet/srv/srv-h");
+    const d1 = drw(C, "#/hosts/scm/srv/srv-h");
     has(d1, "将「train.py」标记为保活？");
     has(d1, "<code>/data/share/person7/exp/train.py</code>", "弹窗应明确展示要写入的匹配关键字");
     has(d1, 'data-fop="kamarkgo" data-id="srv-h" data-name="100"');
@@ -544,7 +551,7 @@ module.exports = function register(ctx) {
     ok(!drwNew.includes('data-pl="promask" data-v="srv-e"'), "借用中组内服务器不应出现登记为常驻按钮");
     has(drwNew, 'data-pl="demask" data-v="srv-c"', "源自组内且未入池空闲主机应出现撤回常驻按钮");
     has(tips(drwNew), "主机上仍有 1 个在跑任务，暂不可撤回常驻");
-    has(drwNew, 'href="#/fleet/srv/srv-d"'); has(drwNew, 'href="#/fleet"');
+    has(drwNew, 'href="#/hosts/scm/srv/srv-d"'); has(drwNew, 'href="#/hosts/scm"');
     has(drwNew, "检测到多个不同");
     // #434：测试「登记为常驻」二次确认勾选与提交后刷新 options，以及「撤回常驻」流程
     run(A, `poolAct("promask", {v: "srv-d"})`);
@@ -658,13 +665,13 @@ module.exports = function register(ctx) {
     has(hLost, ">立即登录</button>", "expired 应提供「立即登录」按钮");
 
     // 组内卡片与抽屉展示「本期不续」徽标与「恢复自动续租」/「本期不续」切换按钮
-    const hFleet = page(OL, "#/fleet");
+    const hFleet = page(OL, "#/hosts/scm");
     clean(hFleet, "fleet skipBadge");
     has(hFleet, ">本期不续</span>", "标了本期不续的服务器卡片应显示「本期不续」徽标");
-    const hDrwB = page(OL, "#/fleet/srv/srv-b");
+    const hDrwB = page(OL, "#/hosts/scm/srv/srv-b");
     clean(hDrwB, "fleet srv-b drawer");
     has(hDrwB, ">恢复自动续租</button>", "已豁免服务器抽屉应显示「恢复自动续租」按钮");
-    const hDrwD = page(OL, "#/fleet/srv/srv-d");
+    const hDrwD = page(OL, "#/hosts/scm/srv/srv-d");
     clean(hDrwD, "fleet srv-d drawer");
     has(hDrwD, ">本期不续</button>", "开启自动续租后未豁免服务器抽屉应显示「本期不续」按钮");
   });
@@ -683,13 +690,13 @@ module.exports = function register(ctx) {
     has(hHome, "自动拉起已暂停", "补登条文案应提及自动拉起");
     has(hHome, ">立即登录</button>", "应提供「立即登录」按钮");
 
-    const hFleet = page(OR, "#/fleet");
+    const hFleet = page(OR, "#/hosts/scm");
     clean(hFleet, "fleet skipRecoverBadge");
     has(hFleet, ">不自动拉起</span>", "已豁免主机卡片应显示「不自动拉起」徽标");
-    const hDrwD = page(OR, "#/fleet/srv/srv-d");
+    const hDrwD = page(OR, "#/hosts/scm/srv/srv-d");
     clean(hDrwD, "fleet srv-d recover drawer");
     has(hDrwD, ">恢复自动拉起</button>", "已豁免主机抽屉应显示「恢复自动拉起」按钮");
-    const hDrwE = page(OR, "#/fleet/srv/srv-e");
+    const hDrwE = page(OR, "#/hosts/scm/srv/srv-e");
     clean(hDrwE, "fleet srv-e recover drawer");
     has(hDrwE, ">不自动拉起</button>", "掉线未豁免主机抽屉也应显示「不自动拉起」按钮");
     const hHostA = page(OR, "#/host/srv-a");
@@ -758,6 +765,55 @@ module.exports = function register(ctx) {
     run(OO, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     ok(!el(OO, "view").innerHTML.includes('id="home-psess"'), "无 ops 许可的管理员不应展示平台登录有效期胶囊");
 
+    // 4b. #775 统一「主机」页（#/hosts 及全部 4 个子 Tab）的平台登录提示条与唯一 #home-plogin 契约
+    const OV_LOST2 = structuredClone(OV_OK);
+    OV_LOST2.fleet.ops.session = {logged_in: false, at: null, until: null, state: "expired", probe_t: OV.generated - 300, probe_err: "401", lost_at: OV.generated - 300, lost_why: "会话已失效"};
+    for (const [label, snap, barExpected] of [["ok", OV_OK, false], ["expiring", OV_EX, true], ["expired", OV_LOST2, true]]) {
+      for (const tabHash of ["#/hosts", "#/hosts/scm", "#/hosts/custom", "#/hosts/colab"]) {
+        const OH = ovCtx(snap, RR, tabHash);
+        run(OH, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+        const hh = el(OH, "view").innerHTML;
+        ok(hh.includes('id="sessbar"') === barExpected, `${tabHash} (${label}) #sessbar 预期=${barExpected}`);
+        const wantBtn = barExpected || tabHash === "#/hosts" ? 1 : 0;
+        ok(count(hh, 'id="home-plogin"') === wantBtn, `${tabHash} (${label}) #home-plogin 数量应为 ${wantBtn}，实际 ${count(hh, 'id="home-plogin"')}`);
+      }
+    }
+    // 普通用户与未配 SCM 环境在 #/hosts 各 Tab 绝不误显 #sessbar 或 #home-plogin
+    const OHU = ovCtx(OV_EX, RR, "#/hosts");
+    run(OHU, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
+    ok(!el(OHU, "view").innerHTML.includes('id="sessbar"') && !el(OHU, "view").innerHTML.includes('id="home-plogin"'), "普通用户在 #/hosts 不得误显平台补登入口");
+    const OV_NOSCM = structuredClone(OV_EX);
+    OV_NOSCM.fleet = null;
+    const OHN = ovCtx(OV_NOSCM, RR, "#/hosts");
+    run(OHN, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    ok(!el(OHN, "view").innerHTML.includes('id="sessbar"') && !el(OHN, "view").innerHTML.includes('id="home-plogin"'), "未配置 SCM 时 #/hosts 不得误显平台补登入口");
+
+    // 4c. #775 独立主机工作盘告警唯一实现 workDiskAlertState：软配额预警（quota_warn）与 work_disk.disk_gate 均同步反映到 #/hosts/custom 摘要与告警条
+    const OV_WD = structuredClone(OV_OK);
+    OV_WD.hosts.push({
+      id: "ext-quota-1", label: "EXT-Q1", worker_up: true, standalone: true, transport: "agent", log: [],
+      caps: {source: "hosts", link: "agent", ops: ["status", "queue", "log"], runner: "worker", home: ["local", "ext-quota-1"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "personal", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人", cls: "b-mute"}],
+      status: {t: OV.generated, running: [], waiting: [], info: {nproc: 8, gpus: []}},
+      work_disk: {root: "/data/work", total: 600 * 1073741824, free: 500 * 1073741824, used: 100 * 1073741824, work_b: 95 * 1073741824, warn_gb: 20, stop_gb: 10, quota_gb: 100, low: false, quota_warn: true, projects: {}, dirs: [], reclaimable: []},
+    });
+    const OWD = ovCtx(OV_WD, RR, "#/hosts/custom");
+    const hCustomQ = el(OWD, "view").innerHTML;
+    has(hCustomQ, "1 台接近软配额", "quota_warn 独立机在 #/hosts/custom 摘要条应显示接近软配额");
+    has(hCustomQ, 'class="fs warn"', "quota_warn 摘要项应标 warn 色");
+    has(hCustomQ, "接近软配额 100 GiB", "#/hosts/custom 应渲染独立主机软配额告警正文");
+    // work_disk.disk_gate.on 且 status.disk_gate = {on: false} 时不得被真值对象短路漏判（#775 预审回归）
+    run(OWD, 'const h = D.hosts.find(x => x.id === "ext-quota-1"); h.status.disk_gate = {on: false, free_gb: 500}; h.work_disk.disk_gate = {on: true, why: "可用空间不足 10 GiB"}; render(true)');
+    const hCustomG = el(OWD, "view").innerHTML;
+    has(hCustomG, "1 台空间告警", "status.disk_gate.on=false 而 work_disk.disk_gate.on=true 时应标为空间告警");
+    has(hCustomG, 'class="fs bad"', "disk_gate 摘要项应标 bad 色");
+    has(page(OWD, "#/host/ext-quota-1"), "磁盘闸门已触发", "单机页应共用 workDiskAlertState 显示 work_disk.disk_gate");
+    // fleetops onFleetPage()：#/hosts/scm 与 #/people 上触发 #fpanel 自动滚动，其余页不误触发（#775 预审回归）
+    for (const [hsh, want] of [["#/hosts/scm", true], ["#/people", true], ["#/hosts", false], ["#/", false]]) {
+      const OFP = ovCtx(OV_OK, RR, hsh);
+      ok(run(OFP, "onFleetPage()") === want, `onFleetPage() 在 ${hsh} 预期=${want}`);
+    }
+
     // 5. 移动端 .pop 锁定防位移：CSS 规则 + pointerdown/mousedown 锁住 fitPops 与 body.pop-tap-lock，解锁后恢复
     has(ovHtml, "body.pop-tap-lock #tabbar", "CSS 应在 pop-tap-lock 期间保持隐藏底栏");
     has(ovHtml, "body.pop-tap-lock .pop", "移动端 CSS 应在 pop-tap-lock 期间保持 .pop 贴底");
@@ -797,28 +853,28 @@ module.exports = function register(ctx) {
     OV_AC.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
     OV_AC.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
 
-    // 1. 管理员+ops：首页顶栏不再渲染自动运维入口（#388），导航模型保留「组内 → 自动运维」子入口；默认关闭且未登录时不弹 #sessbar
+    // 1. 管理员+ops：首页顶栏不再渲染自动运维入口（#388），平台服务器页保留「自动运维」抽屉入口（#775）；默认关闭且未登录时不弹 #sessbar
     const OA = accCtx(OV_AC, {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}, "#/");
     run(OA, "render(true)");
     const topHome = el(OA, "top").innerHTML;
     clean(topHome, "home topbar without auto-ops-home");
     ok(!topHome.includes('id="auto-ops-home"') && !topHome.includes("auto-ops-"), "管理员首页顶栏不应再显示「自动运维」按钮");
     ok(!topHome.includes("auto-cfg-") && !topHome.includes("auto-form"), "首页顶栏不应再挂复杂下拉表单浮层");
-    ok(run(OA, 'navModel({kind: "home"}).secs.find(s => s.id === "manage")?.items?.find(x => x.k === "fleet:slots")?.subs?.some(x => x[0] === "自动运维" && x[1] === "#/fleet/auto")'), "导航模型应保留「平台服务器 → 自动运维」入口");
+    ok(run(OA, 'navModel({kind: "home"}).top.some(x => x.k === "hosts" && x.href === "#/hosts")'), "导航模型顶层应提供统一「主机」入口");
     ok(!el(OA, "view").innerHTML.includes('id="sessbar"'), "自动续租与自动拉起均关闭且未登录时首页不应显示补登条");
 
-    // 2. 组内服务器页：删除旧页内折叠卡片，点击标题行「自动运维」按钮走通用抽屉机制（#/fleet/auto 与 #/fleet/guard 均打开右侧抽屉）
-    const hFleet = page(OA, "#/fleet");
+    // 2. 组内服务器页：删除旧页内折叠卡片，点击标题行「自动运维」按钮走通用抽屉机制（#/hosts/scm/auto 与 #/hosts/scm/auto 均打开右侧抽屉）
+    const hFleet = page(OA, "#/hosts/scm");
     clean(hFleet, "fleet page without inline autoOpsCard");
     has(hFleet, 'id="auto-ops-fleet"', "组内服务器标题行应显示「自动运维」抽屉入口按钮");
-    has(hFleet, 'data-drw="#/fleet/auto"', "组内「自动运维」按钮应通过 data-drw 打开抽屉");
+    has(hFleet, 'data-drw="#/hosts/scm/auto"', "组内「自动运维」按钮应通过 data-drw 打开抽屉");
     ok(!hFleet.includes("展开并定位到下方"), "组内「自动运维」按钮提示文案不应再提下方折叠模块");
     ok(!hFleet.includes('id="fleet-auto-ops"'), "组内服务器页正文不应再渲染旧页内折叠模块");
     ok(!hFleet.includes("auto-cfg-"), "组内操作区不应残留旧 autoCfgPop 按钮");
 
-    const openHtml = drw(OA, "#/fleet/auto");
+    const openHtml = drw(OA, "#/hosts/scm/auto");
     clean(openHtml, "fleet autoOpsDrawer");
-    has(openHtml, 'id="fleet-auto-ops"', "打开 #/fleet/auto 应在抽屉内渲染自动运维主体");
+    has(openHtml, 'id="fleet-auto-ops"', "打开 #/hosts/scm/auto 应在抽屉内渲染自动运维主体");
     has(openHtml, 'id="ao-guard"', "自动运维抽屉应包含保活守护区块");
     has(openHtml, 'id="ao-renew"', "自动运维抽屉应包含自动续租区块");
     has(openHtml, 'id="ao-recover"', "自动运维抽屉应包含平台异常停机自动拉起区块");
@@ -832,8 +888,8 @@ module.exports = function register(ctx) {
     has(openHtml, 'data-gdsave', "应包含保活守护时间保存按钮");
     has(openHtml, 'class="dft ao-dft"', "抽屉底部应包含固定操作栏");
     has(openHtml, 'data-acsave', "应包含自动运维保存按钮");
-    has(drw(OA, "#/fleet/guard"), 'id="fleet-auto-ops"', "历史地址 #/fleet/guard 也应直接打开自动运维抽屉");
-    drw(OA, "#/fleet/auto");
+    has(drw(OA, "#/hosts/scm/auto"), 'id="fleet-auto-ops"', "历史地址 #/hosts/scm/auto 也应直接打开自动运维抽屉");
+    drw(OA, "#/hosts/scm/auto");
 
     // 3. 草稿校验、保存交互（POST /fleet/op/auto_config）、重置与关闭抽屉清理
     ok(run(OA, "autoPayload() === null"), "未修改任何配置时保存 payload 应为空");
@@ -863,15 +919,15 @@ module.exports = function register(ctx) {
     // 4. 权限控制：普通用户完全不可见且打不开抽屉；无 ops 管理员只读（控件禁用且无保存按钮）
     run(OA, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
     ok(!el(OA, "top").innerHTML.includes("auto-ops-"), "普通用户首页顶栏不应看到自动运维入口");
-    const hFleetUser = page(OA, "#/fleet");
+    const hFleetUser = page(OA, "#/hosts/scm");
     ok(!hFleetUser.includes("fleet-auto-ops") && !hFleetUser.includes("auto-ops-"), "普通用户组内页不应看到自动运维入口");
-    page(OA, "#/fleet/auto");
-    ok(run(OA, "DKEY === null"), "普通用户访问 #/fleet/auto 不应打开自动运维抽屉");
+    page(OA, "#/hosts/scm/auto");
+    ok(run(OA, "DKEY === null"), "普通用户访问 #/hosts/scm/auto 不应打开自动运维抽屉");
     run(OA, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     ok(!el(OA, "top").innerHTML.includes("auto-ops-home"), "无 ops 权限管理员首页顶栏不应看到自动运维跳转入口");
-    const hNoOps = page(OA, "#/fleet");
+    const hNoOps = page(OA, "#/hosts/scm");
     has(hNoOps, 'id="auto-ops-fleet"', "无 ops 权限管理员组内页应保留只读入口按钮");
-    const dNoOps = drw(OA, "#/fleet/auto");
+    const dNoOps = drw(OA, "#/hosts/scm/auto");
     has(dNoOps, 'id="fleet-auto-ops"', "无 ops 权限管理员可只读打开自动运维抽屉");
     ok(!dNoOps.includes("data-acsave") && !dNoOps.includes("data-gdsave"), "无 ops 权限管理员不应看到保存按钮");
     ok(run(OA, "autoPayload() === null && gdPayload() === null"), "无 ops 权限管理员不能产出保存 payload");
@@ -903,7 +959,7 @@ module.exports = function register(ctx) {
         ...(s1 ? {[s1.id]: "平台未登录"} : {}),
       },
     };
-    const OUX = ovCtx(OV_UX, RR, "#/fleet");
+    const OUX = ovCtx(OV_UX, RR, "#/hosts/scm");
     run(OUX, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const hFleet = el(OUX, "view").innerHTML;
     clean(hFleet, "fleet blocked line");
@@ -920,7 +976,7 @@ module.exports = function register(ctx) {
 
     // force_renew_min === 0 时不写强续尾巴
     run(OUX, 'OPS = {...fops(), t: D.generated + 20, auto_renew: {...fops().auto_renew, force_renew_min: 0}};');
-    const hNoForce = page(OUX, "#/fleet");
+    const hNoForce = page(OUX, "#/hosts/scm");
     has(hNoForce, "暂未自动续租：本地盘写入 4.2 GiB", "force_renew_min 为 0 时仍应展示未触发原因");
     ok(!hNoForce.includes("将于到期前 0 分钟强续"), "force_renew_min 为 0 时不应出现强续尾巴");
   });
@@ -1449,18 +1505,36 @@ module.exports = function register(ctx) {
       return {ok: true, status: 200, json: async () => ({ok: true})};
     };
 
-    // 1. 管理员视角：侧栏「接入与管理」（接入主机 / 平台服务器 / Colab 额度 / 人员与账号）；独立主机并入总览主机墙与统一抽屉
+    // 1. 管理员视角：侧栏顶层「总览 / 主机 / 算力池 / 共享盘」，折叠「主机」末含「+ 接入主机」，底部「管理」含「人员与账号」「记录」（#775）
     const A = mkCtx(ovSrc, S, {hash: "#/", filename: "overview.js", me: {...ADMIN_ME, scopes: ["read", "project", "admin", "deploy"]}, fetch: mkFetch(true)});
     A.RR = RR;
     page(A, "#/");
     await new Promise(r => setTimeout(r, 0));
     const aSide = el(A, "side").innerHTML;
-    has(aSide, "接入与管理");
-    for (const [href, lbl] of [["#/ext/new", "接入主机"], ["#/fleet", "平台服务器"], ["#/fleet/colab", "Colab 额度"], ["#/fleet/people", "人员与账号"]]) {
+    for (const [href, lbl] of [["#/hosts", "主机"], ["#/ext/new", "接入主机"], ["#/people", "人员与账号"]]) {
       has(aSide, `href="${href}"`, `管理员侧栏缺少 ${href}`);
       has(aSide, lbl, `管理员侧栏缺少 ${lbl}`);
     }
-    ok(!aSide.includes("#/fleet/standalone"), "独立主机已并入统一主机列表，侧栏不再保留 #/fleet/standalone");
+    ok(!aSide.includes("#/fleet"), "侧栏不得残留旧 #/fleet 路由");
+    // 统一主机页「独立主机」选项卡（#/hosts/custom）集中展示独立 SSH 与出站 Agent 主机
+    const aCustom = page(A, "#/hosts/custom");
+    await new Promise(r => setTimeout(r, 0));
+    const aCustom2 = el(A, "view").innerHTML;
+    clean(aCustom2, "#775 管理员独立主机选项卡");
+    has(aCustom2, 'class="fsum usum"');
+    has(aCustom2, "主动连 Agent");
+    has(aCustom2, "lab@192.0.2.88:2222");
+    has(aCustom2, 'data-hcard="custom"');
+    has(aCustom2, 'data-go="#/host/mac-admin"');
+    // 全部主机选项卡（#/hosts）点击卡片主区直达单机详情页
+    const aAll = page(A, "#/hosts");
+    clean(aAll, "#775 管理员全部主机选项卡");
+    has(aAll, 'class="fsum usum"');
+    has(aAll, 'data-hcard="hosts"');
+    has(aAll, 'data-go="#/host/mac-admin"');
+    has(aAll, 'data-drw="#/host-drw/mac-admin"');
+    page(A, "#/");
+    await new Promise(r => setTimeout(r, 0));
     const aHome = el(A, "view").innerHTML;
     clean(aHome, "#448/#723 管理员总览独立主机");
     has(aHome, "接入主机");
@@ -1484,7 +1558,7 @@ module.exports = function register(ctx) {
     await run(A, `standaloneWkAct("go-stop", "mac-admin")`);
     ok(calls.some(([u, b]) => u === "api/worker/stop" && b?.host === "mac-admin"), "应调用 POST api/worker/stop");
 
-    // 2. 普通用户视角（无平台服务器）：分组名「接入与管理」，含接入主机与 Colab 额度，隐藏平台服务器与人员与账号；公共固定机纯只读且绝不泄露 users
+    // 2. 普通用户视角（无平台服务器）：顶层「总览 / 主机」，折叠「主机」末含「+ 接入主机」，隐藏人员与账号且主机页隐藏「平台服务器」选项卡；公共固定机纯只读且绝不泄露 users
     const SU = JSON.parse(JSON.stringify(S));
     SU.hosts = [ownExt, pubExt];
     SU.fleet = null;
@@ -1495,12 +1569,27 @@ module.exports = function register(ctx) {
     page(U, "#/");
     await new Promise(r => setTimeout(r, 0));
     const uSide = el(U, "side").innerHTML;
-    has(uSide, "接入与管理");
-    has(uSide, 'href="#/ext/new"'); has(uSide, 'href="#/fleet/colab"');
-    ok(!uSide.includes("#/fleet/standalone"), "普通用户侧栏不应再出现 #/fleet/standalone");
-    ok(!uSide.includes("未开启摘要"), "侧栏 Colab 副标题不应再出现「未开启摘要」");
-    ok(!uSide.includes('href="#/fleet"'), "普通用户无平台服务器时侧栏应隐藏平台服务器");
-    ok(!uSide.includes("#/fleet/people"), "普通用户侧栏绝不能出现人员与账号");
+    has(uSide, 'href="#/hosts"');
+    has(uSide, 'href="#/ext/new"');
+    ok(!uSide.includes("#/fleet"), "普通用户侧栏不得残留任何 #/fleet 路由");
+    ok(!uSide.includes("#/people"), "普通用户侧栏绝不能出现人员与账号");
+    // 普通用户进入 #/hosts/custom 查看本人私有机与公共固定机，且进入 #/hosts/scm 自动显示空态
+    const uCustom = page(U, "#/hosts/custom");
+    clean(uCustom, "#775 普通用户独立主机选项卡");
+    has(uCustom, "mac-alice"); has(uCustom, "lab-fix-1");
+    ok(!uCustom.includes("charlie"), "普通用户独立主机页不得泄露公共机 users 名单");
+    const uScmEmpty = page(U, "#/hosts/scm");
+    clean(uScmEmpty, "#775 普通用户无平台机直访 #/hosts/scm 空态");
+    has(uScmEmpty, "你名下当前没有持有的平台服务器");
+    // 0 台独立主机时 #/hosts/custom 渲染统一引导空态
+    const SU0 = JSON.parse(JSON.stringify(SU));
+    SU0.hosts = [];
+    const U0 = mkCtx(ovSrc, SU0, {hash: "#/hosts/custom", filename: "overview.js", me: uMe, fetch: mkFetch(false)});
+    const emptyCustom = page(U0, "#/hosts/custom");
+    clean(emptyCustom, "#775 0 台独立主机空态");
+    has(emptyCustom, 'class="hosts-empty"'); has(emptyCustom, "尚未接入独立主机"); has(emptyCustom, 'data-drw="#/ext/new"');
+    page(U, "#/");
+    await new Promise(r => setTimeout(r, 0));
     const uHome = el(U, "view").innerHTML;
     clean(uHome, "#448/#723 普通用户总览独立主机");
     has(uHome, ">个人</span>"); has(uHome, ">本机盘</span>");
@@ -1523,10 +1612,10 @@ module.exports = function register(ctx) {
     const uPubDrw = drw(U, "#/host-drw/lab-fix-1");
     ok(!uPubDrw.includes('data-wstart="lab-fix-1"'), "普通用户在公共固定机抽屉绝不能看到启动 worker 按钮");
     ok(!uPubDrw.includes("bob") && !uPubDrw.includes("charlie"), "普通用户在公共固定机抽屉绝不能看到授权名单");
-    // 彻底拦截 #/fleet/people 与 #/fleet/people/OWNER
-    has(page(U, "#/fleet/people"), "组内人员与账号管理只有管理员看得到");
-    page(U, "#/fleet/people/OWNER");
-    ok(!run(U, "DKEY"), "普通用户访问 #/fleet/people/OWNER 不得打开人员抽屉");
+    // 彻底拦截 #/people 与 #/people/OWNER
+    has(page(U, "#/people"), "组内人员与账号管理只有管理员看得到");
+    page(U, "#/people/OWNER");
+    ok(!run(U, "DKEY"), "普通用户访问 #/people/OWNER 不得打开人员抽屉");
     // #/me 收口（#756）：移除重复的「我的算力」表、外部主机卡片墙与 Colab 区块，保留页头紧凑摘要与命令行
     const uMeHtml = page(U, "#/me");
     clean(uMeHtml, "#448/#756 我的账号瘦身");

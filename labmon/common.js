@@ -1204,10 +1204,15 @@ function colabSyncStale(c) {
     : `上次同步于 ${tsNear(upd)}（已过 ${dur(Number(ss.age_s) || 0)}${hist ? `，当时记录：${hist}` : ""}）；运行 labmon colab sync 刷新真实余额与速率`;
   return {stale: true, reason, tip: tipText};
 }
+// 个人 Colab 当前应展示的到期信息（唯一实现，#700、#775）：优先服务端批次账 next_lot，其次受 pre_open 门控的手填 expire_at
+function colabExpireFor(c, nowSec) {
+  if (!c) return null;
+  return c.next_lot ? colabExpireInfo(null, nowSec, c.next_lot) : (c.pre_open !== false ? colabExpireInfo(c.expire_at, nowSec) : null);
+}
 // 个人 Colab 额度摘要项（唯一实现，#364、#520）：总览摘要条与「我的 Colab」抽屉/子页共用，避免重复拼接
 function colabStatItems(c, nowSec) {
   if (!c) return [];
-  const exp = c.next_lot ? colabExpireInfo(null, nowSec, c.next_lot) : (c.pre_open !== false ? colabExpireInfo(c.expire_at, nowSec) : null);
+  const exp = colabExpireFor(c, nowSec);
   const st = colabSyncStale(c);
   const balHtml = c.balance != null
     ? (st ? `<span ${tip(`上次同步于 ${tsNear(c.updated)} 的余额`)}>剩余 <b>${c.balance} CU</b></span>` : `剩余 <b>${c.balance} CU</b>`)

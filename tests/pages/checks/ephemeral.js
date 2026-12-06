@@ -143,9 +143,9 @@ module.exports = function register(ctx) {
     const meUser = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "public", entry_name: "公网",
                     own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"],
                     colab: {balance: 85.5, rate: 1.96, active: 1}};
-    const A = mkCtx(ovSrc, S, {hash: "#/fleet/colab", filename: "overview.js", path: "/pfx/", fetch: fakeFetch, me: meUser});
+    const A = mkCtx(ovSrc, S, {hash: "#/hosts/colab", filename: "overview.js", path: "/pfx/", fetch: fakeFetch, me: meUser});
     A.RR = RR;
-    page(A, "#/fleet/colab");
+    page(A, "#/hosts/colab");
     await new Promise(r => setTimeout(r, 0));
     const meHtml = el(A, "view").innerHTML;
     clean(meHtml, "#288/#395 我的 Colab 聚合与近期用量");
@@ -254,7 +254,7 @@ module.exports = function register(ctx) {
     ok(run(C, "ME.colab?.balance === null && ME.colab?.expire_at === null"), "my_colab 消失时应清空 ME.colab 缓存");
     ok(run(C, "ACC.me?.colab?.balance === null && ACC.me?.colab?.expire_at === null"), "my_colab 消失时应清空 ACC.me.colab 缓存");
     // 3) 在「Colab」独立子页不再出现手动开关与冗余说明；保存到期日后 D.my_colab 与 ME.colab 立即同步，切回总览立刻可见
-    const colabSub = page(C, "#/fleet/colab");
+    const colabSub = page(C, "#/hosts/colab");
     ok(!colabSub.includes("colab-toggle") && !colabSub.includes("开启总览摘要") && !colabSub.includes("关闭总览摘要"), "Colab 子页不应再显示手动开关");
     ok(!colabSub.includes("关闭时总览完全隐藏") && !colabSub.includes("也不替你抢卡"), "Colab 子页不应再显示冗余说明文字");
     savedColab = {balance: null, rate: null, active: null, updated: null, expire_at: null};
@@ -307,6 +307,16 @@ module.exports = function register(ctx) {
     ok(!run(C, 'colabStatItems({balance: 5, pre_open: false, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("过期"), "记账前余额用完后手填日期不再提醒");
     ok(run(C, 'colabStatItems({balance: 5, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("已过期"), "还没开始记账时仍按手填日期提醒");
     ok(!run(C, 'myColabBody({colab: {balance: 5, pre_open: false}}, "me")').includes("accolabexp"), "记账前余额用完后不显示补录到期日");
+    // #775 复审回归：「主机 → Colab」顶部 summaryStrip 必须经 colabExpireFor 与 colabStatItems 保持同口径（next_lot 优先、pre_open 门控、bad/warn 着色）
+    const ctLot = run(C, '(() => { const prev = ACC.me; ACC.me = {colab: {balance: 120, next_lot: {cu: 100, exp_date: "2000-01-01", pre: false}, pre_open: false, expire_at: "2099-01-01"}, admin: false, own: []}; const h = colabTab(); ACC.me = prev; return h; })()');
+    has(ctLot, "额度到期", "#/hosts/colab 摘要条存在 next_lot 时必须展示额度到期");
+    has(ctLot, "最近一批约 100 CU 已过期", "#/hosts/colab 摘要条应按 next_lot 口径渲染");
+    has(ctLot, 'class="fs bad"', "已过期批次在摘要条应标 bad 告警色");
+    const ctPreClosed = run(C, '(() => { const prev = ACC.me; ACC.me = {colab: {balance: 5, pre_open: false, expire_at: "2000-01-01"}, admin: false, own: []}; const h = colabTab(); ACC.me = prev; return h; })()');
+    ok(!ctPreClosed.includes("额度到期"), "pre_open=false 且无 next_lot 时摘要条不应展示手填过期日");
+    const ctWarn = run(C, '(() => { const prev = ACC.me; const d2 = new Date((D.generated + 2 * 86400) * 1000); const iso = d2.getFullYear() + "-" + String(d2.getMonth() + 1).padStart(2, "0") + "-" + String(d2.getDate()).padStart(2, "0"); ACC.me = {colab: {balance: 40, expire_at: iso, drive: {total_gb: 100, free_gb: 10}}, admin: false, own: []}; const h = colabTab(); ACC.me = prev; return h; })()');
+    has(ctWarn, 'class="fs warn"', "3 天内到期与高占比 Drive 在摘要条应标 warn");
+    has(ctWarn, "已用 90%", "仅给 free_gb 时 Drive 摘要条应按 colabDriveMetrics 反推已用百分比");
     // 打开总览：管理按钮指向右侧抽屉 #/colab
     const homeHtml = page(C, "#/");
     has(homeHtml, 'data-drw="#/colab"');
@@ -400,32 +410,34 @@ module.exports = function register(ctx) {
       if (u === "api/me") return {ok: true, status: 200, json: async () => isAdm ? {...ADMIN_ME, colab: S.my_colab} : {name: "alice", role: "user", account: true, admin: false, write: true, own: ["proj-a"], colab: S.my_colab}};
       return {ok: true, status: 200, json: async () => structuredClone(S)};
     };
-    // 1. 管理员顶栏选项卡去重：SCM / 共享盘仅含「服务器」「共享盘」；standalone / colab / people 无 ftabs
-    const Adm = mkCtx(ovSrc, S, {hash: "#/fleet", filename: "overview.js", path: "/pfx/", fetch: mkFetch(true), me: ADMIN_ME});
-    page(Adm, "#/fleet");
+    // 1. 统一「主机」页顶栏选项卡（#/hosts*）与独立「共享盘（#/disk）」「人员与账号（#/people）」页无跨页 ftabs（#775）
+    const Adm = mkCtx(ovSrc, S, {hash: "#/hosts/scm", filename: "overview.js", path: "/pfx/", fetch: mkFetch(true), me: ADMIN_ME});
+    page(Adm, "#/hosts/scm");
     const topScm = el(Adm, "top").innerHTML;
-    has(topScm, 'class="ftabs"'); has(topScm, ">服务器<"); has(topScm, ">共享盘<");
-    ok(!topScm.includes(">独立主机<") && !topScm.includes(">Colab<") && !topScm.includes(">人员与账号<"), "SCM 顶栏不应重复展示跨页选项卡");
-    page(Adm, "#/fleet/disk");
-    const topDisk = el(Adm, "top").innerHTML;
-    has(topDisk, 'class="ftabs"'); has(topDisk, ">服务器<"); has(topDisk, ">共享盘<");
-    for (const [r, t] of [["#/fleet/colab", "Colab 额度"], ["#/fleet/people", "人员与账号"]]) {
+    has(topScm, 'class="ftabs"'); has(topScm, ">全部<"); has(topScm, ">平台服务器<"); has(topScm, ">独立主机<"); has(topScm, ">Colab<");
+    has(topScm, 'data-drw="#/ext/new"', "主机页顶栏右上角应常驻 + 接入主机");
+    ok(!topScm.includes(">共享盘<") && !topScm.includes(">人员与账号<"), "主机页顶栏不应混入共享盘或人员选项卡");
+    for (const [r, t] of [["#/disk", "共享盘"], ["#/people", "人员与账号"]]) {
       page(Adm, r);
       const tp = el(Adm, "top").innerHTML;
       ok(!tp.includes('class="ftabs"'), `${r} 顶栏不应展示跨页选项卡`);
       has(tp, `<h1>${t}</h1>`);
     }
-    // 2. 普通用户只有共享盘无平台服务器：进入 #/fleet/disk 不显示多余单选项卡
+    // 2. 普通用户无平台服务器：进入 #/disk 无 ftabs，进入 #/hosts 选项卡栏自动隐藏「平台服务器」
     const SNoScm = JSON.parse(JSON.stringify(S));
     SNoScm.fleet = {servers: [], mine: [], interval: 600};
     const Usr = mkCtx(ovSrc, SNoScm, {
-      hash: "#/fleet/disk", filename: "overview.js", path: "/pfx/", fetch: mkFetch(false),
+      hash: "#/disk", filename: "overview.js", path: "/pfx/", fetch: mkFetch(false),
       me: {name: "alice", role: "user", account: true, admin: false, write: true, own: ["proj-a"], hosts: [], scopes: ["read", "project"], colab: S.my_colab},
     });
-    page(Usr, "#/fleet/disk");
-    ok(!el(Usr, "top").innerHTML.includes('class="ftabs"'), "普通用户仅共享盘无平台服务器时顶栏不应重复显示单选项卡");
+    page(Usr, "#/disk");
+    ok(!el(Usr, "top").innerHTML.includes('class="ftabs"'), "普通用户进入 #/disk 顶栏不应有选项卡");
+    page(Usr, "#/hosts");
+    const usrHostsTop = el(Usr, "top").innerHTML;
+    has(usrHostsTop, ">全部<"); has(usrHostsTop, ">独立主机<"); has(usrHostsTop, ">Colab<");
+    ok(!usrHostsTop.includes(">平台服务器<"), "普通用户名下无平台服务器时选项卡栏应自动隐藏平台服务器");
     // 3. Colab 独立子页 PC 宽屏卡片化分区 + 复用唯一主机卡
-    page(Usr, "#/fleet/colab");
+    page(Usr, "#/hosts/colab");
     await new Promise(r => setTimeout(r, 0));
     const colabPageHtml = el(Usr, "view").innerHTML;
     clean(colabPageHtml, "#453 Colab 独立页");
@@ -435,7 +447,7 @@ module.exports = function register(ctx) {
     has(colabPageHtml, "colab-usage-card");
     has(colabPageHtml, 'class="colab-usage-chart"');
     has(colabPageHtml, 'data-go="#/host-drw/colab-t4-live"');
-    // 4. Colab 在线实例卡片就地弹出统一主机抽屉，关闭回原页 #/fleet/colab
+    // 4. Colab 在线实例卡片就地弹出统一主机抽屉，关闭回原页 #/hosts/colab
     run(Usr, 'nav("#/host-drw/colab-t4-live")');
     ok(el(Usr, "drw").classList.contains("on"), "点击 Colab 实例应打开右侧详情抽屉");
     const colabDrw = el(Usr, "drwp").innerHTML;
@@ -444,7 +456,7 @@ module.exports = function register(ctx) {
     has(colabDrw, 'href="#/host/colab-t4-live"'); has(colabDrw, "打开完整主机页");
     has(colabDrw, 'data-ephstop="open"');
     run(Usr, "closeDrw()");
-    ok(Usr.location.hash === "#/fleet/colab", "关闭 Colab 实例抽屉应留在 #/fleet/colab：" + Usr.location.hash);
+    ok(Usr.location.hash === "#/hosts/colab", "关闭 Colab 实例抽屉应留在 #/hosts/colab：" + Usr.location.hash);
     // 5. 独立主机并入总览，点击卡片主体就地弹出统一主机抽屉：管理员可见 users 授权与编辑，普通用户对公共机脱敏且隐藏无权按钮
     page(Adm, "#/");
     await new Promise(r => setTimeout(r, 10));
@@ -555,7 +567,7 @@ module.exports = function register(ctx) {
     ok(!homeHtml.includes("速率 <b>1.96 CU/hr</b>"), "过时态总览 .colab-bar 不应粗体展示过期速率");
     ok(!homeHtml.includes("活跃 <b>1</b> 台"), "过时态总览 .colab-bar 不应粗体展示过期活跃数");
 
-    // 3) #/colab 抽屉与 #/fleet/colab 子页及标题徽标同步弱化
+    // 3) #/colab 抽屉与 #/hosts/colab 子页及标题徽标同步弱化
     page(C, "#/");
     const dHtml = drw(C, "#/colab");
     clean(dHtml, "#520 drawer stale");
@@ -565,7 +577,7 @@ module.exports = function register(ctx) {
     ok(!dHtml.includes("剩 85.5 CU · 1.96 CU/hr"), "过时态抽屉标题徽标不应展示过期速率");
     ok(!dHtml.includes("速率 <b>1.96 CU/hr</b>"), "过时态抽屉主体不应粗体展示过期速率");
 
-    const subHtml = page(C, "#/fleet/colab");
+    const subHtml = page(C, "#/hosts/colab");
     clean(subHtml, "#520 fleet/colab stale");
     has(subHtml, "快照已过时 · 运行 <code>labmon colab sync</code> 刷新");
     has(subHtml, "剩 85.5 CU · 快照已过时");
@@ -582,7 +594,7 @@ module.exports = function register(ctx) {
     has(homeOk, "活跃 <b>0</b> 台");
     ok(!homeOk.includes("快照已过时"), "归零同步后总览不应再提示快照已过时");
 
-    const subOk = page(C, "#/fleet/colab");
+    const subOk = page(C, "#/hosts/colab");
     clean(subOk, "#520 fleet/colab recovered");
     has(subOk, 'class="badge b-ok"');
     has(subOk, "剩 82 CU · 0 CU/hr");
@@ -722,7 +734,7 @@ module.exports = function register(ctx) {
     clean(hostHtml, "#576 host");
     has(hostHtml, "当前阶段：准备中（暂停 noprogress 与 ETA 推演）", "主机详情页顶部条应展示当前阶段与暂停提示");
 
-    const colabHtml = page(C, "#/fleet/colab");
+    const colabHtml = page(C, "#/hosts/colab");
     clean(colabHtml, "#576 colab");
     has(colabHtml, "准备中", "我的 Colab 列表应展示在线实例当前阶段标签");
 
@@ -870,7 +882,7 @@ module.exports = function register(ctx) {
     const mkCtxColab = drive => {
       const S = JSON.parse(JSON.stringify(OVEPH));
       S.my_colab = {balance: 62.5, rate: 1.96, active: 1, updated: now - 120, drive};
-      const C = mkCtx(ovSrc, S, {hash: "#/fleet/colab", filename: "overview.js", me: mkColabMe(drive)});
+      const C = mkCtx(ovSrc, S, {hash: "#/hosts/colab", filename: "overview.js", me: mkColabMe(drive)});
       C.RR = RR;
       run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true;");
       return C;
@@ -878,7 +890,7 @@ module.exports = function register(ctx) {
 
     // 1. 无 drive 数据空态
     const C0 = mkCtxColab(null);
-    const h0 = page(C0, "#/fleet/colab");
+    const h0 = page(C0, "#/hosts/colab");
     clean(h0, "#736 drive 空态");
     has(h0, "Google Drive");
     has(h0, "尚未同步 Google Drive 额度");
@@ -886,7 +898,7 @@ module.exports = function register(ctx) {
 
     // 2. 仅 about 额度（无 scan、有回收站可清理）
     const C1 = mkCtxColab({remote: "gdrive", total_gb: 100.0, used_gb: 88.0, trash_gb: 9.5, free_gb: 12.0, at: now - 180});
-    const h1 = page(C1, "#/fleet/colab");
+    const h1 = page(C1, "#/hosts/colab");
     clean(h1, "#736 drive 仅 about");
     has(h1, "仅额度");
     has(h1, "88.0<small> / 100 GiB</small>");
@@ -917,7 +929,7 @@ module.exports = function register(ctx) {
       ],
     };
     const C2 = mkCtxColab(driveFull);
-    const h2 = page(C2, "#/fleet/colab");
+    const h2 = page(C2, "#/hosts/colab");
     clean(h2, "#736 drive full 子页");
     has(h2, 'data-storage-card="card"', "应复用唯一 storageOverviewCard 组件");
     has(h2, "全盘扫描");
@@ -961,7 +973,7 @@ module.exports = function register(ctx) {
       history: [{t: now - 60, used_gb: 60.0, trash_gb: 1.0, free_gb: 40.0, total_gb: 100.0}],
     };
     const C3 = mkCtxColab(driveDegraded);
-    const h3 = page(C3, "#/fleet/colab");
+    const h3 = page(C3, "#/hosts/colab");
     clean(h3, "#736 drive labmon_only");
     has(h3, "仅扫描 labmon/");
     has(h3, "未扫全盘 · 总额反推");
@@ -975,7 +987,7 @@ module.exports = function register(ctx) {
       remote: "gdrive", total_gb: 100.0, used_gb: 90.0, trash_gb: 0.0, free_gb: 10.0, at: now - 30,
       scan: {at: now - 1800, scope: "full", projects: {"proj-a": 10.0}, shared: {datasets: 0, weights: 0, envs: 0, cache: 0, "tmp-transfer": 0}, other_drive_gb: 0.0, trashed_gb: 0.0},
     };
-    const hGrow = page(mkCtxColab(driveGrow), "#/fleet/colab");
+    const hGrow = page(mkCtxColab(driveGrow), "#/hosts/colab");
     clean(hGrow, "#736 drive 正向漂移");
     const growBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hGrow);
     ok(growBarM && Math.abs(Number(growBarM[1]) - 90) < 0.2, "正向漂移时总占用条宽应为 90%，实际：" + (growBarM && growBarM[1]));
@@ -986,7 +998,7 @@ module.exports = function register(ctx) {
       remote: "gdrive", total_gb: 100.0, used_gb: 30.0, trash_gb: 0.0, free_gb: 70.0, at: now - 30,
       scan: {at: now - 1800, scope: "full", projects: {"proj-a": 40.0}, shared: {datasets: 0, weights: 0, envs: 0, cache: 0, "tmp-transfer": 0}, other_drive_gb: 20.0, trashed_gb: 0.0},
     };
-    const hShrink = page(mkCtxColab(driveShrink), "#/fleet/colab");
+    const hShrink = page(mkCtxColab(driveShrink), "#/hosts/colab");
     clean(hShrink, "#736 drive 负向漂移");
     const shrinkBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hShrink);
     ok(shrinkBarM && Math.abs(Number(shrinkBarM[1]) - 30) < 0.2, "负向漂移时总占用条宽应缩放为 30%，实际：" + (shrinkBarM && shrinkBarM[1]));
@@ -997,7 +1009,7 @@ module.exports = function register(ctx) {
     driveEvil.remote = "gd" + BAD;
     driveEvil.scan.projects["p" + BAD] = 3.2;
     const CE = mkCtxColab(driveEvil);
-    clean(page(CE, "#/fleet/colab"), "#736 drive evil 子页");
+    clean(page(CE, "#/hosts/colab"), "#736 drive evil 子页");
     clean(drw(CE, "#/colab"), "#736 drive evil 抽屉");
   });
 };

@@ -112,7 +112,7 @@ module.exports = function register(ctx) {
     ok(!page(O, "#/").includes("<b>备用</b>"), "是主也出了横幅"); ok(!page(ovCtx(OVS, RR), "#/").includes("<b>备用</b>"), "没跑过租约也出了横幅");
     const S = JSON.parse(JSON.stringify(OV));
     S.server = {role: "standby", id: "mac-1", holder: "dashboard-host-1", say: "这台看板服务是备用：主是 dashboard-host-1"};
-    for (const r of ["#/", "#/host/srv-a", "#/fleet", "#/log"]) has(page(ovCtx(S, RR), r), '<div class="lanbar"><b>备用</b><span>这台看板服务是备用：主是 dashboard-host-1</span></div>', r);
+    for (const r of ["#/", "#/host/srv-a", "#/hosts/scm", "#/log"]) has(page(ovCtx(S, RR), r), '<div class="lanbar"><b>备用</b><span>这台看板服务是备用：主是 dashboard-host-1</span></div>', r);
     const e = page(ovCtx(OVE, RRE), "#/"); clean(e, "evil 横幅"); has(e, "<b>备用</b><span>主是 " + BADESC);
   });
   t("overview", "「看板服务」小卡：恶意字符串都转义", () => {
@@ -450,7 +450,7 @@ module.exports = function register(ctx) {
     for (const r of ROUTES) { const h = page(E, r); ok(!raw(h), r + " 没转义"); }
     for (const tab of TABS) { E.RTAB = tab; for (const r of ["#/", "#/host/srv-a", "#/host/srv-b"]) ok(!raw(page(E, r)), `${r} ${tab} 没转义`); }
     E.RTAB = "done";
-    for (const [r, what] of [["#/", "总览"], ["#/host/srv-a", "主机页"], ["#/fleet", "组内"], ["#/fleet/disk", "共享盘"], ["#/fleet/srv/srv-d", "服务器抽屉"], ["#/fleet/srv/srv-a", "自用主机抽屉"], ["#/fleet/people/NEWBIE", "人员抽屉"], ["#/log", "记录页"], ["#/fleet/guard", "保活守护"], ["#/fleet/renew", "批量续租抽屉"]])
+    for (const [r, what] of [["#/", "总览"], ["#/host/srv-a", "主机页"], ["#/hosts/scm", "组内"], ["#/disk", "共享盘"], ["#/hosts/scm/srv/srv-d", "服务器抽屉"], ["#/hosts/scm/srv/srv-a", "自用主机抽屉"], ["#/people/NEWBIE", "人员抽屉"], ["#/log", "记录页"], ["#/hosts/scm/auto", "保活守护"], ["#/hosts/scm/renew", "批量续租抽屉"]])
       has(page(E, r), BADESC, what + " 没把恶意串转义后写出来：");
     E.RTAB = "log"; has(page(E, "#/host/srv-a"), BADESC, "worker 日志");
     E.RTAB = "ovr"; has(page(E, "#/host/srv-a"), "proj-b", "临时指令");
@@ -462,7 +462,7 @@ module.exports = function register(ctx) {
     const w = run(E, `(() => { const h = D.hosts[0]; const ws = h.status.waiting.map(w => ({...w, h})); return waitingTable(ws, true); })()`); ok(!raw(w), "等待表"); has(w, "因" + BADESC, "排位提示里的原因");
     // 本地盘的路径（#149）：主机页选项卡、抽屉、续租与关机的确认、借用归还的确认（上面把 ST.get 换了，记录卡收着：另起一份）
     const E2 = ovCtx(OVE, RRE); E2.RTAB = "lw"; has(page(E2, "#/host/srv-a"), "/<wbr>root/<wbr>" + BADESC.replaceAll("/", "/<wbr>"), "本地盘选项卡");
-    has(page(E2, "#/fleet/srv/srv-d"), "/<wbr>root/<wbr>" + BADESC.replaceAll("/", "/<wbr>") + "（本层）", "抽屉的本地盘");
+    has(page(E2, "#/hosts/scm/srv/srv-d"), "/<wbr>root/<wbr>" + BADESC.replaceAll("/", "/<wbr>") + "（本层）", "抽屉的本地盘");
     for (const [js, what] of [['POP = {k: "renew", id: "srv-d", ack: false}; renewAsk(srvById("srv-d"))', "续租确认"], ['POP = {k: "off", id: "srv-d", ack: false}; offAsk(srvById("srv-d"))', "关机确认"],
       ['POP = {k: "bret", id: "srv-b"}; borrowBtns(srvById("srv-b"))', "归还确认"], ['POP = {k: "renew", id: "srv-a", ack: false}; renewAsk(srvById("srv-a"))', "自用主机续租确认"]]) {
       const h = run(E2, js); ok(!raw(h), what + " 没转义"); has(h, BADESC, what + " 没写出路径：");
@@ -478,10 +478,10 @@ module.exports = function register(ctx) {
     const h = page(S, "#/"); has(h, "组内服务器数据读不了：boom"); has(h, "共享盘数据读不了：boom"); has(h, "没有排队的任务"); ok(!h.includes("按份额轮流"));
     has(h, "暂时没实验"); has(h, "到期");
   });
-  // overview.collect 读不了组内数据时给的兜底是 {error, servers: [], mine: []}：fleetPage 只写原因，抽屉不开（以前取 F.share.vram 报错、写 NaN）
-  t("sparse", "组内服务器页在 fleet 兜底（只有 error）时渲染：写出原因，共享盘照看，抽屉不开", () => {
-    for (const r of ["#/fleet", "#/fleet/people", "#/fleet/disk", "#/fleet/srv/x", "#/fleet/people/x", "#/fleet/guard"]) clean(page(S, r), r);
-    has(page(S, "#/fleet"), "这一轮组内服务器的数据没读出来"); ok(!run(S, "DKEY"), "兜底时不该开抽屉");
+  // overview.collect 读不了组内数据时给的兜底是 {error, servers: [], mine: []}：hostsScmTab 只写原因，抽屉不开（以前取 F.share.vram 报错、写 NaN）
+  t("sparse", "平台服务器页在 fleet 兜底（只有 error）时渲染：写出原因，共享盘照看，抽屉不开", () => {
+    for (const r of ["#/hosts/scm", "#/people", "#/disk", "#/hosts/scm/srv/x", "#/people/x", "#/hosts/scm/auto"]) clean(page(S, r), r);
+    has(page(S, "#/hosts/scm"), "这一轮平台服务器的数据没读出来"); ok(!run(S, "DKEY"), "兜底时不该开抽屉");
   });
   t("overview", "前端 UI 打磨（#237）：分段按钮组、外部机抽屉重构、窄屏磁盘徽标、算力池标题与告警折叠等 10 项回归", () => {
     // P0-1 & P0-2：推送方式、开通账号角色、外部机平台/密钥分段按钮组；外部机抽屉固定底栏、高级选项默认折叠/非默认展开、独立危险区 popConfirm
@@ -786,7 +786,7 @@ module.exports = function register(ctx) {
     has(hhLow, "same_name：记账还没占上的 4.0 核", "CPU 记账竖标悬停应含预留核数明细");
 
     // 4. 全站其他分段条（fbar / useBar / tallyBar / page.html .meter）均使用 .bar-fill
-    const fleetHtml = page(O, "#/fleet/srv/srv-b");
+    const fleetHtml = page(O, "#/hosts/scm/srv/srv-b");
     has(fleetHtml, 'class="bar-fill"', "组内服务器抽屉 fbar 应走 .bar-fill");
     const projHtml = page(O, "#/p/alpha");
     clean(projHtml, "#367 project overview");
@@ -899,7 +899,7 @@ module.exports = function register(ctx) {
       let n = 0;
       const orig = setTimeout;
       setTimeout = fn => { if (String(fn).includes("loadSer")) n++; return 0; };
-      try { nav("#/fleet/srv/srv-a"); } finally { setTimeout = orig; }
+      try { nav("#/hosts/scm/srv/srv-a"); } finally { setTimeout = orig; }
       return n;
     })()`);
     ok(serSched === 1, `首次打开 srvDrawer 应仅安排 1 次 loadSer，实际 ${serSched} 次`);
@@ -1020,16 +1020,16 @@ module.exports = function register(ctx) {
     await flushTimers();
     ok(calls.filter(([u]) => u === "api/host/srv-a/series.json").length === 1, "切换 6 小时窗口应复用缓存不重发");
 
-    // 5. 共享盘页 #/fleet/disk 与人员抽屉：首帧汇总表无 NaN、人员抽屉显加载占位，到达后自动补绘 units 目录表
+    // 5. 共享盘页 #/disk 与人员抽屉：首帧汇总表无 NaN、人员抽屉显加载占位，到达后自动补绘 units 目录表
     const dkCalls = [], dkTimers = [];
-    const DK = mkCtx(ovSrc, LITE, {hash: "#/fleet/disk", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch(tags, dkCalls)});
+    const DK = mkCtx(ovSrc, LITE, {hash: "#/disk", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch(tags, dkCalls)});
     DK.setTimeout = fn => { dkTimers.push(fn); return dkTimers.length; };
     const flushDk = async () => { while (dkTimers.length) dkTimers.shift()(); await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); };
-    const dkFirst = page(DK, "#/fleet/disk");
+    const dkFirst = page(DK, "#/disk");
     clean(dkFirst, "#528 共享盘页首帧");
     const firstOwner = fullDisk.owners.find(o => o.units?.length)?.name;
     ok(!!firstOwner, "测试快照应含带 units 的 owner");
-    const pDrwBefore = drw(DK, "#/fleet/people/" + encodeURIComponent(firstOwner));
+    const pDrwBefore = drw(DK, "#/people/" + encodeURIComponent(firstOwner));
     clean(pDrwBefore, "#528 人员抽屉加载占位");
     has(pDrwBefore, "目录明细加载中…", "units 到达前人员抽屉应显示目录明细加载占位");
     await flushDk();
@@ -1050,7 +1050,7 @@ module.exports = function register(ctx) {
     has(el(OFF, "tlbox").innerHTML, "occ_old_5d", "离线模式应直接用内联 7 天 occ 绘制");
     const offHost = page(OFF, "#/host/srv-a");
     has(offHost, 'class="spark"', "离线模式应直接用内联 series 绘制单机曲线");
-    const offDisk = page(OFF, "#/fleet/disk");
+    const offDisk = page(OFF, "#/disk");
     clean(offDisk, "#528 离线共享盘页");
     ok(offCalls.length === 0, "离线 file:// 模式绝不应发出任何按需 HTTP 请求：" + JSON.stringify(offCalls));
 

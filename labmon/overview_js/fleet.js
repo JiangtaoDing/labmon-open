@@ -64,12 +64,18 @@ async function manageAct(act, d = {}) {
   }
 }
 let FRANGE = ST.get("frange", 24), SER = {}, PROBING = null, PERR = {}, FKEEP = null;   // FKEEP：立即探测的结果，等全局页采集追上前先用它
-function fleetAlerts(mine = true) {      // mine=false：首页用，自用主机的掉线、租期那里由主机自己的告警（alertsOf）报，不重复
+const diskNotifyAlerts = () => {
+  const out = [];
+  for (const a of D.disk?.alerts || []) if (a.notify) out.push(a.msg);
+  if (D.disk?.error) out.push(D.disk.error);
+  return out;
+};
+function fleetAlerts(mine = true, includeDisk = true) {      // mine=false：首页用，自用主机的掉线、租期那里由主机自己的告警（alertsOf）报，不重复；includeDisk=false：共享盘独立顶层入口分流（#775）
   const F = D.fleet, out = [], now = D.generated;
   if (F) {
     if (F.error) out.push(F.error);
     const q = F.quota || {};
-    for (const x of [...F.servers, ...mine && F.mine || []]) {    // 组内页、侧栏、抽屉也列自用主机的掉线、租期（守护不管它，不会没开成）
+    for (const x of [...F.servers, ...mine && F.mine || []]) {    // 平台页、抽屉也列自用主机的掉线、租期（守护不管它，不会没开成）
       if (x.down) out.push(`${fName(x)}：掉线 ${dur(now - (x.since || x.last))}，${x.down}`);
       if (leaseSoon(x.lease_end)) out.push(`${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租`);
       if (x.guard?.status === "fail") out.push(`${fName(x)}：保活守护${guardText(x)}`);
@@ -77,9 +83,8 @@ function fleetAlerts(mine = true) {      // mine=false：首页用，自用主�
     if (q.public_max != null && q.public > q.public_max) out.push(`公用池开了 ${q.public} 台，超过全组上限 ${q.public_max}：可能被警告甚至强制关机`);
     for (const m of fops().platform?.issues || []) out.push(`与平台核对（${ts(fops().platform.t)}）：${m}`);
   }
-  if (F || (LIVE && ME && !ME.admin && D.disk?.df)) {
-    for (const a of D.disk?.alerts || []) if (a.notify) out.push(a.msg);     // 共享盘快满、某人暴涨（超过提醒线只在共享盘页标红）
-    if (D.disk?.error) out.push(D.disk.error);
+  if (includeDisk && (F || (LIVE && ME && !ME.admin && D.disk?.df))) {
+    out.push(...diskNotifyAlerts());
   }
   return out;
 }
@@ -315,9 +320,9 @@ const STANDALONE_META = {byId: {}, at: 0, load: false, err: null};
 const STANDALONE_META_TTL_MS = 60000;
 let SWK_MSG = null, SWK_ERR = null, SWK_T = 0;
 function standaloneLeave(r) {
-  const keepMeta = r.drw?.k === "host";
+  const keepMeta = r.drw?.k === "host" || (r.kind === "hosts" && r.tab === "custom");
   if (!keepMeta) STANDALONE_META.at = 0;
-  const keepPop = r.kind === "home" || r.kind === "host" || r.drw?.k === "host";
+  const keepPop = r.kind === "home" || r.kind === "host" || r.kind === "hosts" || r.drw?.k === "host";
   if (!keepPop && POP?.k === "swk-stop") popClose();
 }
 function standaloneMetaNeed() {
@@ -404,9 +409,22 @@ function colabTab() {
   if (LIVE && ME && !ACC.at.me) accLoad("me");
   const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab, admin: true, own: []} : null);
   if (!M) {
-    return `<section class="card"><div class="chd wrap"><b>我的 Colab</b><span class="sm mut">仅本人可见</span></div><div class="empty">个人 Colab 设置要经看板服务（labmon serve）打开才看得到。</div></section>`;
+    return `<section class="card"><div class="chd wrap"><b>我的 Colab</b>${helpTip("colab_cu")}<span class="sm mut">仅本人可见</span></div>${hostsEmptyState("个人 Colab 仅在看板服务模式下可用", "经 labmon serve 登录后，可在此查看个人 CU 额度、Google Drive 空间与在线实例。")}</section>`;
   }
-  return `<div class="colab-page">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}${myColabBody(M, "colab-page", {page: true})}</div>`;
+  const C = M.colab || {}, now = D.generated || Date.now() / 1000;
+  const liveN = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
+  const exp = colabExpireFor(C, now);
+  const st = colabSyncStale(C);
+  const dm = colabDriveMetrics(C.drive);
+  const sum = summaryStrip([
+    {k: "CU 余额", v: C.balance != null ? `${C.balance} CU` : "未同步",
+      tip: st ? st.tip : (C.updated ? `最近同步 ${ts(C.updated)}` : "运行 labmon colab sync 同步余额"),
+      warn: !!st || (C.balance != null && C.balance < 15)},
+    {k: "在线实例", v: `${liveN} 台`, tip: "当前连入看板的本人 Colab 临时实例"},
+    exp ? {k: "额度到期", v: esc(exp.text), tip: exp.tip || "", bad: exp.level === "bad", warn: exp.level === "warn"} : null,
+    dm ? {k: "Google Drive 剩", v: `${dm.fmtGb(dm.free)} GiB`, tip: `已用 ${dm.usedPct}%`, bad: dm.usedPct >= 95, warn: dm.high && dm.usedPct < 95} : null,
+  ]);
+  return `${sum}<div class="colab-page">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}${myColabBody(M, "colab-page", {page: true})}</div>`;
 }
 // 抽屉「现在」资源条单行（srvDrawer 与 hostDrawer 共用，唯一实现）
 const resBarRow = (l, bar, v, spk = "", lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
@@ -681,41 +699,180 @@ function hostDrawer(id) {
       ${hostCapsSec(h)}
     </div>`;
 }
-// 平台服务器 / Colab 额度 / 人员与账号 / 共享盘子页：当前子页写在地址里（#/fleet、#/fleet/colab、#/fleet/people、#/fleet/disk）
-function fleetPage() {
-  const F = D.fleet, r = route(), tab = r.tab;
-  const it = (k, v, t = "", bad = false) => `<span class="fs" ${t ? tip(t) : ""}><span class="mut">${k}</span><b style="${bad ? "color:var(--bad)" : ""}">${v}</b></span>`;
+// 统一顶部指标摘要条（#775）：收敛平台服务器、全部主机、独立主机与 Colab 顶部指标到同一视觉规格（宽屏紧凑条、375px 窄屏 2 列卡片网格）
+function summaryStrip(items, opts = {}) {
+  const rows = (items || []).filter(Boolean).map(x =>
+    `<span class="fs${x.bad ? " bad" : x.warn ? " warn" : ""}"${x.tip ? " " + tip(x.tip) : ""}><span class="mut">${x.k}</span><b style="${x.bad ? "color:var(--bad)" : x.warn ? "color:var(--warn)" : ""}">${x.v}</b></span>`
+  );
+  if (!rows.length) return "";
+  return `<div class="fsum usum${opts.cls ? " " + opts.cls : ""}">${rows.join("")}</div>`;
+}
+// 统一空态组件（#775）：4 个主机选项卡共用一致的标题、说明与主操作按钮层级
+function hostsEmptyState(title, desc = "", acts = []) {
+  const btns = (acts || []).filter(Boolean);
+  return `<div class="hosts-empty"><div class="he-t">${title}</div>${desc ? `<p class="sm mut he-d">${desc}</p>` : ""}${btns.length ? `<div class="row wrap he-acts">${btns.join("")}</div>` : ""}</div>`;
+}
+// 平台服务器选项卡可见性唯一判定（#775）：未配置 SCM 或普通用户名下无平台机时自动隐藏
+function hasScmTab() {
+  const F = D.fleet, selfView = LIVE && ME && !ME.admin;
+  return selfView ? !!(F && !F.error && (F.servers.length + F.mine.length > 0)) : !!F;
+}
+// 统一「主机」页选项卡栏（#/hosts、#/hosts/scm、#/hosts/custom、#/hosts/colab，#775）：胶囊计数，窄屏横向可滑不折断
+function hostsTabs(tab) {
+  const allN = (D.hosts || []).length;
+  const F = D.fleet;
+  const customN = standaloneHosts().length;
+  const colabN = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
+  const flWarn = hasScmTab() && F && (!!F.error || fleetAlerts(true, false).length > 0);
+  const tabs = [
+    ["all", "全部", `<span class="ct">${allN}</span>`],
+  ];
+  if (hasScmTab()) {
+    const scmN = F && !F.error ? F.servers.length + F.mine.length : (F?.error ? "!" : "");
+    tabs.push(["scm", "平台服务器", scmN !== "" ? `<span class="ct${flWarn ? " bad" : ""}">${scmN}</span>` : ""]);
+  }
+  tabs.push(["custom", "独立主机", `<span class="ct">${customN}</span>`]);
+  tabs.push(["colab", "Colab", colabN ? `<span class="ct">${colabN}</span>` : ""]);
+  return `<nav class="ftabs" aria-label="主机类型">${tabs.map(([k, n, c]) =>
+    `<a class="ftab${k === tab ? " on" : ""}" href="#/hosts${k === "all" ? "" : "/" + k}"${k === tab ? ' aria-current="page"' : ""}>${n}${c}</a>`
+  ).join("")}</nav>`;
+}
+// 「主机 → 全部」（#/hosts，#775）：统一列出当前用户可见的全部已接入主机，点卡片直达 #/host/<id> 单机详情页
+function hostsAllTab() {
+  const now = D.generated || Date.now() / 1000;
+  const mainHosts = D.hosts || [], endedEphs = D.ephemeral_ended || [];
+  const upN = mainHosts.filter(h => h.worker_up).length;
+  const hsInfo = mainHosts.filter(h => h.status?.info);
+  const gu = hsInfo.flatMap(h => (h.status.info.gpus || []).map(g => ({...g, h})));
+  const gUsed = gu.reduce((a, g) => a + g.used, 0), gTot = gu.reduce((a, g) => a + g.total, 0);
+  const runN = mainHosts.reduce((a, h) => a + jobsOf(h).length, 0);
+  const waitN = mainHosts.reduce((a, h) => a + (h.status?.waiting || []).length, 0);
+  const customN = standaloneHosts().length;
+  const colabN = mainHosts.filter(isEphemeralHost).length;
+  const sharedN = mainHosts.length - customN - colabN;
+  const lease = mainHosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0];
+  const typeParts = [sharedN ? `共享盘机 ${sharedN}` : "", customN ? `独立 ${customN}` : "", colabN ? `Colab ${colabN}` : ""].filter(Boolean).join(" · ") || "—";
+  const al = allAlerts(), fal = fleetAlerts(false, false);
+  let s = summaryStrip([
+    {k: "在用主机", v: `${upN} / ${mainHosts.length} 台在线`, tip: `按形态：${typeParts}`, warn: mainHosts.length > 0 && upN < mainHosts.length},
+    {k: "GPU 显存", v: gTot ? `${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : "—", tip: gu.length ? `共 ${gu.length} 张卡` : "暂无 GPU 采样"},
+    {k: "运行 / 等待", v: `${runN} / ${waitN}`, tip: "当前全部可见主机上的运行中与等待中任务数"},
+    {k: "主机形态", v: esc(typeParts), tip: "可切上方选项卡按平台服务器、独立主机、Colab 分类管理"},
+    lease ? {k: "最早到期", v: `${leaseHtml(lease.lease_end)} · ${esc(hostShort(lease))}`, tip: `${lease.label || lease.id} ${ts(lease.lease_end)} 到期`, bad: leaseSoon(lease.lease_end)} : null,
+  ]);
+  if (al.length || fal.length) {
+    const flLbl = hasScmTab() ? `<a href="#/hosts/scm">平台服务器</a>` : "平台服务器";
+    const flRows = fal.map(a => `<div>⚠ ${flLbl}：${esc(a)}</div>`);
+    s += `<div class="alerts">${al.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}${flRows.join("")}</div>`;
+  }
+  const sharedDk = sharedParts(), curDrw = route().drw;
+  const hGroups = groupHostsByPool(mainHosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = ST.get("tblPoolFold", {});
+  const hostWallHtml = !mainHosts.length ? "" : !hasPoolGrp
+    ? `<div class="hwall">${mainHosts.map(h => hostCard(h, {mode: "hosts", where: "hosts", shared: sharedDk, curDrw})).join("")}</div>`
+    : hGroups.map(pg => {
+      const fk = pg.pool ? pg.id : "__other__", folded = !!tblFold[fk];
+      const up = pg.hosts.filter(h => h.worker_up).length;
+      const gpus = pg.hosts.reduce((a, h) => a + (h.status?.info?.gpus?.length || 0), 0);
+      const runs = pg.hosts.reduce((a, h) => a + jobsOf(h).length, 0);
+      return `<div class="hpool"><div class="hpool-gh${folded ? " fold" : ""}" data-pfold="tbl:${esc(fk)}" role="button" tabindex="0" aria-expanded="${!folded}">`
+        + `<span class="pgh-in">${icon("chev")}<b>${esc(pg.label)}</b>`
+        + `<span class="sm mut">在线 ${up}/${pg.hosts.length} 台 · ${gpus} 卡${runs ? ` · 运行 ${runs}` : ""}</span>`
+        + `${folded ? `<span class="sm mut">（已折叠）</span>` : ""}</span></div>`
+        + (folded ? "" : `<div class="hwall">${pg.hosts.map(h => hostCard(h, {mode: "hosts", where: "hosts", shared: sharedDk, curDrw})).join("")}</div>`) + `</div>`;
+    }).join("");
+  const ephEndOpen = endedEphs.some(ephEndedLost) || !!(ST.get("cardOpen", {}).ephEnd || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":hosts")));
+  const endedFold = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding:8px 14px"><details class="dfold" data-fold="ephEnd"${ephEndOpen ? " open" : ""}>
+    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">刚结束的临时实例（${endedEphs.length} 个）</span><span class="sm mut">关掉的开不回来，不算主机</span></summary>
+    <div style="margin-top:8px">${ephEndedSec(endedEphs, "hosts", false)}</div></details></div>` : "";
+  const selfView = LIVE && ME && !ME.admin, fleetN = (D.fleet?.servers || []).length;
+  const emptyActs = [
+    selfView && fleetN ? `<a class="btn mini-btn" href="#/hosts/scm">前往平台服务器</a>` : "",
+    canAddHost() ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>` : "",
+  ];
+  const hdRight = homeSessionPill();
+  s += `<div class="card"><div class="chd wrap"><b>全部主机</b>${helpTip("home_hosts")}<span class="sm mut">点击卡片进入单机完整页；右侧按钮可快速预览或管理</span>${hdRight ? `<span class="sp"></span>${hdRight}` : ""}</div>`
+    + (hostWallHtml || hostsEmptyState(
+      endedEphs.length ? "当前没有在线主机" : "当前没有在用的主机",
+      endedEphs.length ? "下方保留刚结束的临时实例记录。" : (selfView ? "可接入个人电脑/外部服务器，或联系管理员分配主机、加入共有算力池。" : "可点右上角「+ 接入主机」添加独立机，或在主机清单配置实验室服务器。"),
+      emptyActs
+    )) + `${endedFold}</div>`;
+  return s;
+}
+// 「主机 → 独立主机」（#/hosts/custom，#775）：集中展示独立 SSH 与个人电脑出站 Agent 主机
+function hostsCustomTab() {
+  standaloneMetaNeed();
+  const list = standaloneHosts(), curDrw = route().drw;
+  const upN = list.filter(h => h.worker_up).length;
+  const agentN = list.filter(isAgentHost).length, sshN = list.length - agentN;
+  const personalN = list.filter(h => { const t = hostCaps(h).tenancy; return t === "personal" || t === "owner_shared"; }).length;
+  const publicN = list.length - personalN;
+  const runN = list.reduce((a, h) => a + jobsOf(h).length, 0);
+  const waitN = list.reduce((a, h) => a + (h.status?.waiting || []).length, 0);
+  const wdStates = list.map(h => workDiskAlertState(h)).filter(Boolean);
+  const diskBadN = wdStates.filter(x => x.level === "bad").length;
+  const diskWarnN = wdStates.filter(x => x.level === "warn").length;
+  const diskItem = diskBadN
+    ? {k: "本地工作盘", v: diskWarnN ? `${diskBadN} 台告警 · ${diskWarnN} 台预警` : `${diskBadN} 台空间告警`, bad: true}
+    : diskWarnN
+    ? {k: "本地工作盘", v: `${diskWarnN} 台接近软配额`, warn: true}
+    : {k: "本地工作盘", v: "正常"};
+  const customAl = list.flatMap(h => forUser(alertsOf(h)));
+  let s = list.length ? summaryStrip([
+    {k: "独立主机", v: `${upN} / ${list.length} 台在线`, warn: upN < list.length},
+    {k: "接入方式", v: `主动连 ${agentN} · SSH ${sshN}`, tip: "个人电脑与内网机推荐使用出站 Agent（免开 SSH）"},
+    {k: "归属类型", v: `个人机 ${personalN} · 公共机 ${publicN}`},
+    {k: "运行 / 等待", v: `${runN} / ${waitN}`},
+    diskItem,
+  ]) : "";
+  if (customAl.length) s += `<div class="alerts">${customAl.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}</div>`;
+  if (STANDALONE_META.err) s += `<div class="rn-err" style="margin-bottom:10px">读取独立主机配置失败：${esc(STANDALONE_META.err)}</div>`;
+  const wall = list.length
+    ? `<div class="hwall custom-wall">${list.map(h => hostCard(h, {mode: "custom", where: "custom", curDrw, meta: STANDALONE_META.byId[h.id] || null})).join("")}</div>`
+    : hostsEmptyState(
+      "尚未接入独立主机",
+      "支持接入个人电脑（推荐主动连 Agent，免开入站 SSH）与外部固定/短租 GPU 服务器（零私钥 SSH），集中管理在线状态、防卡顿上限与按人共享。",
+      canAddHost() ? [`<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>`] : []
+    );
+  s += `<div class="card"><div class="chd wrap"><b>独立主机</b>${helpTip("ext_transport")}<span class="sm mut">独立 SSH 服务器与个人电脑出站 Agent 集中视图；点卡片进入单机页</span></div>${wall}</div>`;
+  return s;
+}
+// 「主机 → 平台服务器」（#/hosts/scm，#775）：承接原 SCM 平台服务器资源池卡片墙、配额、批量续租、平台核对、自动运维与组内借用
+function hostsScmTab() {
+  const F = D.fleet, r = route();
   if (LIVE && ME && !ME.admin) {
-    if (tab === "people") return '<div class="card empty">组内人员与账号管理只有管理员看得到。</div>';
-    if (tab === "colab") return colabTab();
-    if (tab === "disk") return (F && !F.error ? fleetAlertBox(fleetAlerts(), false, true) : "") + diskTab();
-    if (!F || F.error) return `<div class="card empty">你名下当前没有持有的平台服务器。${D.disk?.df ? ' <a href="#/fleet/disk">查看共享盘</a>' : ""}</div>`;
-    const all = [...F.servers, ...F.mine], al = fleetAlerts(), cnt = k => all.filter(x => x.state === k).length;
+    if (!F || F.error || !(F.servers.length + F.mine.length)) {
+      return `<div class="card">${hostsEmptyState("你名下当前没有持有的平台服务器", "可在「全部」查看已授权主机，或点右上角接入个人电脑/外部服务器。", [
+        `<a class="btn mini-btn" href="#/hosts">查看全部主机</a>`,
+        D.disk?.df ? `<a class="btn mini-btn" href="#/disk">查看共享盘</a>` : "",
+      ])}</div>`;
+    }
+    const all = [...F.servers, ...F.mine], al = fleetAlerts(true, false), cnt = k => all.filter(x => x.state === k).length;
     const due = fleetDue(), dueIds = new Set(due.map(x => x.id));
     const lease = all.filter(x => x.lease_end && !dueIds.has(x.id)).sort((a, b) => a.lease_end - b.lease_end)[0];
     const other = ["keepalive", "unknown", "idle", "down"].filter(k => cnt(k)).map(k => `${FSN[k]} ${cnt(k)}`).join("，");
     const pools = fPools();
-    let s = `<div class="fsum">${[
-      it("平台服务器", `${cnt("job")} / ${all.length} 台在跑`, other || "其余没有异常"),
-      D.disk?.df ? it("共享盘剩", `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
-        `已用 ${GB(D.disk.df.used)} / ${GB(D.disk.df.total)} GiB（${D.disk.root}）${D.disk.eta != null ? `\n按近 24 小时的速度约 ${D.disk.eta} 天满` : ""}`, D.disk.df.free < D.disk.warn_gb * GIB) : "",
-      it(due.length ? "下一个到期" : "最早到期", lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.id)}` : "—", lease ? `${lease.id} ${ts(lease.lease_end)} 到期` : due.length ? "其余都没有租期" : "还没探到容器启动时间")].join("")}</div>` + fleetAlertBox(al, false);
+    let s = summaryStrip([
+      {k: "平台服务器", v: `${cnt("job")} / ${all.length} 台在跑`, tip: other || "其余没有异常"},
+      D.disk?.df ? {k: "共享盘剩", v: `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
+        tip: `已用 ${GB(D.disk.df.used)} / ${GB(D.disk.df.total)} GiB（${D.disk.root}）${D.disk.eta != null ? `\n按近 24 小时的速度约 ${D.disk.eta} 天满` : ""}`, bad: D.disk.df.free < D.disk.warn_gb * GIB} : null,
+      {k: due.length ? "下一个到期" : "最早到期", v: lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.id)}` : "—", tip: lease ? `${lease.id} ${ts(lease.lease_end)} 到期` : due.length ? "其余都没有租期" : "还没探到容器启动时间"},
+    ]) + fleetAlertBox(al, false);
     s += `<div class="card"><div class="chd wrap"><b>平台服务器</b><span class="sm mut">按资源池分组，约 ${Math.round((F.interval || 600) / 60)} 分钟只读探一次；点卡片看详情与曲线</span></div>
-      ${pools.map(poolGroup).join("") || `<div class="empty">你名下当前没有持有的服务器。</div>`}${fLegend()}</div>`;
+      ${pools.map(poolGroup).join("") || hostsEmptyState("你名下当前没有持有的服务器")} ${fLegend()}</div>`;
     if (F.unknown?.length) s += `<div class="card"><div class="chd"><b>未识别的 GPU 进程</b><span class="sm mut">显卡上有这些进程，但在这台的容器里找不到</span></div><div class="scroll"><table>
       <tr><th>服务器</th><th>负载</th><th class="r">显存</th><th>目录</th></tr>${F.unknown.map(w => `<tr class="link" tabindex="0" data-drw="${esc(DH.srv(w.id))}"><td class="nw"><b>${esc(w.holder)}</b> <span class="mut sm">${esc(w.id)}</span></td>
         <td class="sm" ${tip((w.chain || []).join("\n"))}>${esc(w.label)}${(w.names || []).length ? nameSum(w.names) : ""}</td><td class="r">${mb2g(w.mb)} GiB</td><td class="sm"><code>${esc(w.cwd || "—")}</code></td></tr>`).join("")}</table></div></div>`;
     return s;
   }
-  if (tab === "colab") return colabTab();
-  if ((!F || F.error) && tab === "people") {
-    const note = F?.error ? fleetAlertBox(fleetAlerts()) : '<div class="card empty">还没有配置组内服务器。可以管理已登记人员的账号；如需新增人员，请管理员在看板主机登记。</div>';
-    return note + peopleTab();
+  if (!F) {
+    return `<div class="card">${hostsEmptyState("尚未配置 SCM 平台服务器管理", "请管理员完成组内服务器配置后再查看，或切回「全部」管理现有主机。", [
+      `<a class="btn mini-btn" href="#/hosts">查看全部主机</a>`,
+    ])}</div>`;
   }
-  if (!F) return `<div class="card empty">尚未配置 SCM 平台服务器管理，请管理员完成组内服务器配置后再查看。</div>`;
-  if (F.error) return fleetAlertBox(fleetAlerts()) + (tab === "disk" ? diskTab()          // 兜底只有 error：共享盘另有数据照样看
-    : `<div class="card empty">这一轮组内服务器的数据没读出来（原因见上），下一轮采集通常就好。</div>`);
-  const q = F.quota || {}, all = [...F.servers, ...F.mine], al = fleetAlerts();
+  if (F.error) {
+    return fleetAlertBox(fleetAlerts(true, false)) + `<div class="card">${hostsEmptyState("这一轮平台服务器的数据没读出来", "具体原因见上方提醒条，下一轮采集通常会自动恢复。")}</div>`;
+  }
+  const q = F.quota || {}, all = [...F.servers, ...F.mine], al = fleetAlerts(true, false);
   const cnt = k => all.filter(x => x.state === k).length;
   const sh = F.servers.filter(x => x.sample?.share && x.state !== "down"), free = F.servers.filter(x => x.idle_h >= FREE_H);
   const due = fleetDue(), dueIds = new Set(due.map(x => x.id));       // 24 小时内到期的已在提醒条里，指标卡给下一个
@@ -723,45 +880,56 @@ function fleetPage() {
   const other = ["keepalive", "unknown", "idle", "down"].filter(k => cnt(k)).map(k => `${FSN[k]} ${cnt(k)}`).join("，");
   const pubFull = poolQuota(false).full;
   const o = fops(), P = fPanel(), pools = fPools(), act = o.op?.active ? "disabled" : "";
-  // 指标条与完整的提醒条只在「SCM 平台」子页（#15）；人员、共享盘只留一行可展开的提醒，共享盘有自己的指标
-  let s = tab === "people" || tab === "disk" ? fleetAlertBox(al, true, true) : `<div class="fsum">${[
-    it("专用池", `${q.private} / ${q.private_max ?? "—"} 台`, (q.private_pools || []).join("\n")),
-    it("公用池", `${q.public} / ${q.public_max ?? "—"} 台${pubFull && q.public <= q.public_max ? " · 已满" : ""}`, q.public_max == null ? "没写上限" : q.public > q.public_max ? "超过全组上限，可能被强制关机" : pubFull ? "到全组上限了，再开会被警告" : `全组还能开 ${q.public_max - q.public} 台`, q.public_max != null && q.public > q.public_max),
-    it("在跑实验", `${cnt("job")} / ${all.length} 台`, other || "其余没有异常"),
-    it("可共享 · 闲置", `${sh.length} · ${free.length} 台`, `可共享：${sh.map(x => x.holder).join("、") || "—"}\n闲置：${free.map(x => x.holder).join("、") || "—"}\n\n可共享：除保活外显存 < ${100 * F.share.vram}%、利用率 < ${F.share.util}%、CPU < ${100 * F.share.cpu}% 配额、内存 < ${100 * F.share.mem}% 上限\n闲置：最近连着 ${FREE_H} 小时以上只有保活或空闲`),
-    D.disk?.df ? it("共享盘剩", `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
-      `已用 ${GB(D.disk.df.used)} / ${GB(D.disk.df.total)} GiB（${D.disk.root}）${D.disk.eta != null ? `\n按近 24 小时的速度约 ${D.disk.eta} 天满` : ""}`, D.disk.df.free < D.disk.warn_gb * GIB) : "",
-    it(due.length ? "下一个到期" : "最早到期", lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.holder)}` : "—", lease ? `${lease.holder} ${ts(lease.lease_end)} 到期${due.length ? `\n${due.map(x => x.holder).join("、")} 一天内到期，见提醒条` : ""}` : due.length ? "其余都没有租期" : "还没探到容器启动时间")].join("")}</div>` + fleetAlertBox(al);
+  let s = summaryStrip([
+    {k: "专用池", v: `${q.private} / ${q.private_max ?? "—"} 台`, tip: (q.private_pools || []).join("\n")},
+    {k: "公用池", v: `${q.public} / ${q.public_max ?? "—"} 台${pubFull && q.public <= q.public_max ? " · 已满" : ""}`, tip: q.public_max == null ? "没写上限" : q.public > q.public_max ? "超过全组上限，可能被强制关机" : pubFull ? "到全组上限了，再开会被警告" : `全组还能开 ${q.public_max - q.public} 台`, bad: q.public_max != null && q.public > q.public_max},
+    {k: "在跑实验", v: `${cnt("job")} / ${all.length} 台`, tip: other || "其余没有异常"},
+    {k: "可共享 · 闲置", v: `${sh.length} · ${free.length} 台`, tip: `可共享：${sh.map(x => x.holder).join("、") || "—"}\n闲置：${free.map(x => x.holder).join("、") || "—"}\n\n可共享：除保活外显存 < ${100 * F.share.vram}%、利用率 < ${F.share.util}%、CPU < ${100 * F.share.cpu}% 配额、内存 < ${100 * F.share.mem}% 上限\n闲置：最近连着 ${FREE_H} 小时以上只有保活或空闲`},
+    D.disk?.df ? {k: "共享盘剩", v: `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
+      tip: `已用 ${GB(D.disk.df.used)} / ${GB(D.disk.df.total)} GiB（${D.disk.root}）${D.disk.eta != null ? `\n按近 24 小时的速度约 ${D.disk.eta} 天满` : ""}`, bad: D.disk.df.free < D.disk.warn_gb * GIB} : null,
+    {k: due.length ? "下一个到期" : "最早到期", v: lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.holder)}` : "—", tip: lease ? `${lease.holder} ${ts(lease.lease_end)} 到期${due.length ? `\n${due.map(x => x.holder).join("、")} 一天内到期，见提醒条` : ""}` : due.length ? "其余都没有租期" : "还没探到容器启动时间"},
+  ]) + fleetAlertBox(al);
   const ph = P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);   // 面板在哪个抽屉里；批量续租、核对不在抽屉里，放在页面上
   if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph)) s += opStrip(P, ph);
   if (P.h && !ph) s += `<div class="card" id="fpanel">${P.h}</div>`;
   if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
-  if (tab === "people") return s + peopleTab();
-  if (tab === "disk") return s + diskTab();
   s += `<div class="card"><div class="chd wrap"><b>平台服务器</b>${helpTip("scm_ops")}<span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
     ${syncLine()}
     ${poolsPop()}
     ${autoOpsLink()}
     ${canOps() ? `${syncPop(`<button class="btn" data-fop="sync" id="fleet-sync" ${act} ${tip("读作业列表，逐台核对作业名、资源池、端口 22→port，更新开机参数，补存克隆配置；再读资源池规格、挂载卷与镜像。只读，不改平台上的作业。对不上的进提醒条，改了的进事件")}>${icon("cloud")}与平台核对</button>`)}
       <button class="btn" data-drw="${DH.renew()}" ${act} ${tip("选几台一起续租：只登录一次，逐台停旧作业、提交新作业、等运行，再 ssh 上去开保活")}>${icon("hourglass")}续租</button>` : opsNote()}</div>
-    ${pools.map(poolGroup).join("") || `<div class="empty">[fleet] 里还没有服务器。</div>`}${fLegend()}</div>`;
+    ${pools.map(poolGroup).join("") || hostsEmptyState("[fleet] 里还没有服务器")} ${fLegend()}</div>`;
   if (F.unknown.length) s += `<div class="card"><div class="chd"><b>未识别的 GPU 进程</b><span class="sm mut">显卡上有这些进程，但在这台的容器里找不到（多半是同一宿主机上别的容器在用这张卡）</span></div><div class="scroll"><table>
     <tr><th>服务器</th><th>负载</th><th class="r">显存</th><th>目录</th></tr>${F.unknown.map(w => `<tr class="link" tabindex="0" data-drw="${esc(DH.srv(w.id))}"><td class="nw"><b>${esc(w.holder)}</b> <span class="mut sm">${esc(w.id)}</span></td>
       <td class="sm" ${tip((w.chain || []).join("\n"))}>${esc(w.label)}${(w.names || []).length ? nameSum(w.names) : ""}</td><td class="r">${mb2g(w.mb)} GiB</td><td class="sm"><code>${esc(w.cwd || "—")}</code></td></tr>`).join("")}</table></div></div>`;
   return s;
 }
-// 页内选项卡仅用于管理员在「SCM 平台（#/fleet）」与「共享盘（#/fleet/disk）」互切；普通用户共享盘统一放侧栏外层，顶栏不挂平台服务器 Tab（#766）
-function fleetTabs(tab) {
-  if (tab !== "slots" && tab !== "disk") return "";
-  if (LIVE && ME && !ME.admin) return "";
-  const F = D.fleet, K = D.disk;
-  const hasScm = !!F;
-  const diskCt = K?.df ? `<span class="ct${(K.alerts || []).some(a => a.notify) ? " bad" : ""}" ${tip(`已用 ${GB(K.df.used)} / ${GB(K.df.total)} GiB`)}>${Math.round(100 * K.df.used / K.df.total)}%</span>` : "";
-  const tabs = [];
-  if (hasScm) tabs.push(["slots", "服务器", F && !F.error ? `<span class="ct">${F.servers.length + F.mine.length}</span>` : ""]);
-  if (K?.df) tabs.push(["disk", "共享盘", diskCt]);
-  if (tabs.length < 2 && !(tabs.length === 1 && tabs[0][0] !== tab)) return "";
-  return `<nav class="ftabs" aria-label="SCM 平台与共享盘">${tabs.map(([k, n, c]) => `<a class="ftab${k === tab ? " on" : ""}" href="#/fleet${k === "slots" ? "" : "/" + k}"${k === tab ? ' aria-current="page"' : ""}>${n}${c}</a>`).join("")}</nav>`;
+// 统一「主机」顶层页入口（#/hosts[/scm|custom|colab]，#775）
+function hostsPage() {
+  const tab = route().tab || "all";
+  if (tab === "scm") return hostsScmTab();
+  if (tab === "custom") return hostsCustomTab();
+  if (tab === "colab") return colabTab();
+  return hostsAllTab();
+}
+// 独立顶层「共享盘」页（#/disk，管理员与普通用户入口完全一致，#775）
+function diskPage() {
+  return diskTab();
+}
+// 独立顶层「人员与账号」页（#/people，仅管理员，#775）
+function peoplePage() {
+  if (LIVE && ME && !ME.admin) return '<div class="card empty">组内人员与账号管理只有管理员看得到。</div>';
+  const F = D.fleet;
+  if (!F) return '<div class="card empty">还没有配置组内服务器。可以管理已登记人员的账号；如需新增人员，请管理员在看板主机登记。</div>' + peopleTab();
+  if (F.error) return fleetAlertBox(fleetAlerts(true, false)) + peopleTab();
+  const r = route(), P = fPanel();
+  const ph = P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);
+  let s = fleetAlertBox(fleetAlerts(true, false), true, true);
+  if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph)) s += opStrip(P, ph);
+  if (P.h && !ph) s += `<div class="card" id="fpanel">${P.h}</div>`;
+  if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
+  return s + peopleTab();
 }
 // 操作面板在某个抽屉里而那个抽屉没开着：页面顶上缩成一条，点「查看」打开它
 function opStrip(P, h) {
@@ -793,9 +961,9 @@ async function probeNow(id) {
 }
 
 /* ---------- 详情抽屉：桌面从右侧滑出、窄屏从底部升起，背后的卡片墙不动。地址写在 hash 里
-   （#/fleet/srv/<id>、#/fleet/people/<名字>、#/fleet/new/<池>，不记历史），Esc、点空白处、右上角 × 都能关 ---------- */
-const DH = {srv: id => "#/fleet/srv/" + encodeURIComponent(id), person: n => "#/fleet/people/" + encodeURIComponent(n), new: p => "#/fleet/new/" + encodeURIComponent(p), auto: () => "#/fleet/auto",
-  renew: (id = "") => "#/fleet/renew" + (id ? "/" + encodeURIComponent(id) : ""),
+   （#/hosts/scm/srv/<id>、#/people/<名字>、#/hosts/scm/new/<池>、#/hosts/scm/auto、#/hosts/scm/renew，不记历史），Esc、点空白处、右上角 × 都能关 ---------- */
+const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n => "#/people/" + encodeURIComponent(n), new: p => "#/hosts/scm/new/" + encodeURIComponent(p), auto: () => "#/hosts/scm/auto",
+  renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
             proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", colab: () => "#/colab",
             host: id => "#/host-drw/" + encodeURIComponent(id),
             ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
@@ -1077,7 +1245,7 @@ function srvDrawer(id) {
   const now = D.generated, a = x.sample || {}, F = D.fleet, selfView = LIVE && ME && !ME.admin, P = selfView ? {} : fPanel(x), nh = holdCount(x.holder), cmd = `ssh -p ${x.port} ${x.ssh}`, ph = DH.person(x.holder);
   const head = dHead(`${pfav(x.holder, `<span class="cdot" style="background:${fDot(x)}"></span>`)}`, esc(x.holder),
     `${esc(fNode(x.ssh))}:${esc(x.port)} · ${fKind(x)}`, `<span class="fc-st">${fBusy(x) || fBadge(x)}</span>${dNav(srvOrder(), id)}`, gdIcon(x));
-  let s = fleetAlertBox(fleetAlerts().filter(m => m.startsWith(fName(x))), false) + (P.h ? `<div class="card" id="fpanel">${P.h}</div>` : "") + fErr();
+  let s = fleetAlertBox(fleetAlerts(true, false).filter(m => m.startsWith(fName(x))), false) + (P.h ? `<div class="card" id="fpanel">${P.h}</div>` : "") + fErr();
   const holderVal = selfView ? esc(x.holder) : `<a href="${esc(ph)}" data-drw="${esc(ph)}">${esc(x.holder)}</a>`;
   const kv = [["使用人", `${holderVal}${nh > 1 ? ` <span class="mut">共占 ${nh} 台</span>` : ""}${x.job && x.job !== x.holder ? ` <span class="mut">· 作业 ${esc(x.job)}</span>` : ""}`],
     ["连接", `<code>${esc(cmd)}</code> <button class="lnk" data-copy="${esc(cmd)}">复制</button>`], ["资源池", esc(x.pool || "—")]];

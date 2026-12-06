@@ -103,8 +103,8 @@ C=(--cacert ~/.config/labmon/ca.crt -H "Authorization: Bearer $(cat ~/.config/la
   快照时刻晚于第 4、5 步；在用的常驻主机 `worker_up` 为真、`age`（距状态里的 `t`）不超过 90 秒；`worker stop` 过、已归还的除外。推模式临时主机（`ephemeral`）短生命周期且不由看板拉起，若已释放（`released`）或心跳超时/未在线仅提示、不阻断常驻部署验收与 `deploy/tell` 广播（在线的正常显示）。
   跑了 `worker start` 的，打印出的 `t` 要晚于拉起的时刻。
 - 页面渲染不报错：脚本把看板上的工作台（`/`、`overview.json`、`records.json`）、各项目页及其外链的带哈希静态资源（`/assets/<name>`，#460）下载下来，用 `tests/pages/smoke.js`（同时兼容离线单文件内联与 HTTP 外链静态资源）在 node 里装进 `tests/pages` 的 DOM 桩，
-  按路由渲染（`#/`、每台主机、`#/log`、`#/fleet` 与它的选项卡、每台组内服务器的抽屉、每个项目页），不抛异常、文字里不漏 NaN/undefined/Infinity
-  （任务日志原文里本来就有的不算，看结论附的上下文判断）。手工时在内置浏览器里打开 `#/`、`#/host/<id>`、`#/p/<id>`、`#/fleet`，`read_console_messages` 没有报错。
+  按路由渲染（`#/`、`#/hosts` 及其选项卡、每台主机、`#/disk`、`#/people`、`#/log`、每台组内服务器的抽屉、每个项目页），不抛异常、文字里不漏 NaN/undefined/Infinity
+  （任务日志原文里本来就有的不算，看结论附的上下文判断）。手工时在内置浏览器里打开 `#/`、`#/hosts`、`#/hosts/scm`、`#/hosts/custom`、`#/hosts/colab`、`#/disk`、`#/people`、`#/host/<id>`、`#/p/<id>`，`read_console_messages` 没有报错。
 - 改了页面模板（`labmon/*.html`、`labmon/*.js` 与 `labmon/overview_js/*.js`，`deploy.is_page`）的，另在内置浏览器里打开真看板核对改动处，按[清理规则](../AGENTS.md#怎么测)关掉自己开的标签，并在部署报告里写明结果。没改页面的批不用开浏览器。
   内网入口用的是 labmon 自签 CA 签的证书：桌面应用所在的电脑要先信任这个 CA（`~/.config/labmon/ca.crt`），否则内置浏览器打不开；没信任时在部署报告里写明没看，以部署脚本的冒烟检查（上一条）为准。
 

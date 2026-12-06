@@ -416,7 +416,7 @@ module.exports = function register(ctx) {
     // 3. proj-b「指定范围」：勾选静态机与逻辑池 pool:shared，下方只读展示自动关联的借用机 srv-b 及组内详情链接
     const db = drw(S, "#/p/proj-b/manage");
     has(db, "指定 2 项"); has(db, 'data-csel="srv-a"'); has(db, 'data-csel="pool:shared"');
-    has(db, "自动关联的借用主机（只读）"); has(db, "自动关联"); has(db, "#/fleet/srv/srv-b"); clean(db, "proj-b 可用算力指定范围");
+    has(db, "自动关联的借用主机（只读）"); has(db, "自动关联"); has(db, "#/hosts/scm/srv/srv-b"); clean(db, "proj-b 可用算力指定范围");
     // 4. 失效项温和提示与清理按钮
     const S2 = ovCtx(OV, RR);
     run(S2, 'D.projects[1].compute = {restricted: true, configured: ["srv-a", "srv-dead", "pool:gone"], static_hosts: ["srv-a"], pools: [], pool_hosts: [], borrowed_hosts: ["srv-b"], hosts: ["srv-a", "srv-b"], stale: ["srv-dead", "pool:gone"]}');

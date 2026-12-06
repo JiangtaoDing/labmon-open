@@ -5,6 +5,7 @@ let FFOCUS = null;         // 重画完把光标放进这个输入框（验证�
 let FWIZ = null;           // 换人、换节点、开机向导：{kind: swap | move | open, sid, pool, person, spec, ack, newp, adv: 展开镜像与参数, pv: 预览, err, busy}
 let FPED = null;           // 添加组内人员的独立抽屉草稿
 const NAME_RE = /^[0-9A-Za-z_~-]{1,32}$/;      // 与 platform.py 一致
+const onFleetPage = () => (route().kind === "hosts" && route().tab === "scm") || route().kind === "people";
 async function startOp(act, body, pop = false) {          // 已登录就直接开始，否则先取验证码（pop：验证码出在发起处，true 是按钮旁的弹窗，"renew" 是批量续租抽屉的底部）
   const here = () => pop === "renew" ? RPICK : POP, anchor = POP, from = here(), wiz = FWIZ;   // from：发起的那个弹窗或批量续租抽屉的勾选，回来时已不是它就丢掉验证码
   if (act === "ka" || fops().session?.logged_in) {
@@ -17,7 +18,7 @@ async function startOp(act, body, pop = false) {          // 已登录就直接�
     const j = await fleetPost("captcha");
     if (pop && here() !== from) return;
     FCAP = {code: j.code, tok: j.tok, input: "", t: Date.now(), next: {act, body}, pop}; FFOCUS = "fcapin";   // tok：这张验证码的标识，提交时带回去（别的页面换过就作废）
-    if (route().kind === "fleet" && !pop) FSCROLL = "fpanel";
+    if (onFleetPage() && !pop) FSCROLL = "fpanel";
   }
 }
 async function dismissDone() { if (fops().op?.steps && !fops().op.active) OPS = await fleetPost("dismiss"); }   // 上一次已结束的操作结果先收起
@@ -66,7 +67,7 @@ function toPanel() {
 // 平台操作：已登录就直接做；否则先取验证码，人输完再做（next 是输完后要做的）
 async function fopAct(act, body) {
   FERR = null;
-  const onFleet = route().kind === "fleet", panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
+  const onFleet = onFleetPage(), panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
     await dismissDone(); FWIZ = null; popClose(); if (onFleet) FSCROLL = "fpanel";
   };
   try {
@@ -405,7 +406,7 @@ function renewWarn(x, {local = true, risk = true} = {}) {
   if (x.lease_end && leaseLeft(x.lease_end) > 2 * 86400) w.push(`租期还${leaseRem(x.lease_end)}，不急`);
   return w;
 }
-// 批量续租的抽屉（#14；#/fleet/renew，从提醒条点的 #/fleet/renew/<id> 只勾那一台）：一台一行，勾选、状态、租期，下一行要注意的；
+// 批量续租的抽屉（#14；#/hosts/scm/renew，从提醒条点的 #/hosts/scm/renew/<id> 只勾那一台）：一台一行，勾选、状态、租期，下一行要注意的；
 // 勾上了又有风险的（FRISKY）在本行勾「已说好」。勾选记在 RPICK（按抽屉地址建、关抽屉清掉）；没登录时验证码出在底部（FCAP.pop = "renew"），开始后进度在顶上；
 // 输验证码、提交中勾选锁住（lock）：要提交的已记进 FCAP.next，改了也不会跟着变
 let RPICK = null;          // {key: 抽屉地址, sel: 勾了要续的, ack: 勾了「已说好」的, busy}

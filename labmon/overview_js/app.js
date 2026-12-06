@@ -116,7 +116,7 @@ function render(how) {
     if (L || !r.oldAccount || r.oldAccount === "+" || !ME?.scopes.includes("admin")) {
       const u = L?.users.find(u => u.name === r.oldAccount);
       const person = directoryPeople(L).has(u?.fleet_person) ? u.fleet_person : null;
-      history.replaceState(history.state, "", person ? DH.person(person) + (r.oldUsage ? "" : "/account") : "#/fleet/people");
+      history.replaceState(history.state, "", person ? DH.person(person) + (r.oldUsage ? "" : "/account") : "#/people");
       return render(how);
     }
   }
@@ -132,7 +132,7 @@ function render(how) {
   const topChanged = setTop(topbar(r));
   if (sideChanged || topChanged) tipCheck();            // 侧边栏、顶栏实际重画后：悬停着的元素没了就收起提示
   document.title = (r.kind === "home" ? "调度总览" : document.querySelector(".bar-top h1")?.textContent) + " · labmon";
-  setIcon(nm.alN + nm.flN + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
+  setIcon(nm.alN + nm.flN + nm.dkN + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
   if (r.kind === "p" && !visibleProject(r.id) && !(D.archived || []).some(p => p.id === r.id)) {
     syncFrameActive(null);
     view.hidden = false; frames.hidden = true; FRAME = null; frameFit();
@@ -158,7 +158,7 @@ function render(how) {
   }
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; frames.hidden = true; TLH = null;
-  const html = standbyBar() + lanBar() + (r.kind === "home" ? sessionBar() : "") + (r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "fleet" ? fleetPage() : r.kind === "log" ? logPage(r.f)
+  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "disk" ? diskPage() : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home());
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;

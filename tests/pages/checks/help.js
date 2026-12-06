@@ -53,14 +53,14 @@ module.exports = function register(ctx) {
 
     // 校验核心页面均有对应帮助章节
     const covered = new Set(secs.flatMap(s => s.pages || []));
-    for (const pg of ["home", "pool", "log", "fleet:slots", "fleet:colab", "fleet:people", "me"]) {
+    for (const pg of ["home", "pool", "log", "hosts:all", "hosts:scm", "hosts:custom", "hosts:colab", "disk", "people", "me"]) {
       ok(covered.has(pg), `核心页面 ${pg} 缺少对应的帮助章节映射`);
     }
   });
 
   t("help", "#456/#769 管理员视角：原地展开图文块（无 target=_blank 跳 intro.html）、保留底页 BG 与离线降级", () => {
     const C = makeOv({
-      hash: "#/fleet/colab",
+      hash: "#/hosts/colab",
       live: true,
       me: {name: "ADMIN", role: "admin", role_name: "管理员", entry: "lan", entry_name: "内网", admin: true, write: true, ops: true, account: true, scopes: ["read", "write", "admin"], own: [], hosts: []},
     });
@@ -107,7 +107,7 @@ module.exports = function register(ctx) {
 
     // 关闭抽屉应回到 Colab 底页
     run(C, "closeDrw()");
-    ok(C.location.hash === "#/fleet/colab", `关闭帮助抽屉后应回到原底页，实际为 ${C.location.hash}`);
+    ok(C.location.hash === "#/hosts/colab", `关闭帮助抽屉后应回到原底页，实际为 ${C.location.hash}`);
 
     // 离线快照模式：不输出外链，展开时展示清晰降级提示
     const off = makeOv({hash: "#/help/overview", protocol: "file:"});
@@ -163,7 +163,7 @@ module.exports = function register(ctx) {
     const banned = [
       "自动续租", "自动拉起", "保活守护", "公网平台操作许可", "public_ops",
       "调权重", "批量续租", "与平台核对", "新建算力池", "人员与账号",
-      "#/fleet/auto", "#/fleet/renew", "#/fleet/people", "#/pool/new",
+      "#/hosts/scm/auto", "#/hosts/scm/renew", "#/people", "#/pool/new",
     ];
     let allUserHtml = "";
     for (const s of vis) {
@@ -343,7 +343,7 @@ module.exports = function register(ctx) {
     ok(M2.location.hash === "#/me/push", `从 #/me/push 打开帮助后关闭应回到 #/me/push，实际为 ${M2.location.hash}`);
 
     // 5. dBackLabel 覆盖所有抽屉类型（含 auto / help / ext 共享设置）
-    ok(run(C, 'dBackLabel("#/fleet/auto")') === "自动运维", "dBackLabel 应覆盖 auto");
+    ok(run(C, 'dBackLabel("#/hosts/scm/auto")') === "自动运维", "dBackLabel 应覆盖 auto");
     ok(run(C, 'dBackLabel("#/help/faq")') === "使用说明", "dBackLabel 应覆盖 help");
     ok(run(C, 'dBackLabel("#/ext/new")') === "接入主机", "dBackLabel 应覆盖接入主机");
     ok(run(C, 'dBackLabel(DH.extShare("h1"))') === "共享设置", "dBackLabel 应覆盖共享设置");

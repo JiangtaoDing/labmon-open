@@ -11,8 +11,8 @@ function uaName(ua) {                                  // 会话的浏览器写�
 }
 const accLine = k => (ACC.msg?.k === k ? `<div class="rn-state">${esc(ACC.msg.m)}</div>` : "") + (ACC.err?.k === k ? `<div class="rn-err">${esc(ACC.err.m)}</div>` : "");
 function accLeave(r) {
-  const directory = (r.kind === "fleet" && r.tab === "people") || r.drw?.k === "person";
-  const colabView = r.drw?.k === "colab" || (r.kind === "fleet" && r.tab === "colab");
+  const directory = r.kind === "people" || r.drw?.k === "person";
+  const colabView = r.drw?.k === "colab" || (r.kind === "hosts" && r.tab === "colab");
   const view = directory || r.kind === "me" || colabView ? location.hash : null;
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
@@ -822,7 +822,7 @@ function clientSec(M) {
   return dSec("命令行", body,
     `${helpTip("acc_cli")}${M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : ""}`);
 }
-// 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448、#468、#736）：总览右侧抽屉（#/colab）与「Colab」独立子页（#/fleet/colab）共用同一份实现与交互
+// 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448、#468、#736、#742、#775）：总览右侧抽屉（#/colab）与「主机 → Colab」（#/hosts/colab）共用同一份实现与交互
 const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || c.subscription || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
 function colabSummaryParts(M) {
   const C = M?.colab || {};

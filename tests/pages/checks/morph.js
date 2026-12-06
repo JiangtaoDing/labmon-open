@@ -120,7 +120,7 @@ module.exports = function register(ctx) {
     O.location.hash = "#/host-drw/srv-a"; run(O, "render('keep')");
     const n = pw; run(O, `MC = 0; D.generated = ${NOW} + 1200; render(false)`);
     ok(pw === n && run(O, "MC") === 2, `同一个抽屉换一轮数据：正文与抽屉都应经 morphHtml，不整块写（抽屉写 ${pw - n} 次，morph ${run(O, "MC")} 次）`);
-    O.location.hash = "#/fleet"; run(O, "MC = 0; render(true)");
+    O.location.hash = "#/hosts/scm"; run(O, "MC = 0; render(true)");
     ok(vw >= 1 && run(O, "MC") === 0, "换页仍整块替换");
   });
 };

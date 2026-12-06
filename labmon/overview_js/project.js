@@ -290,7 +290,7 @@ function projComputeSec(p) {
         const b = h.borrow || {};
         const due = b.until ? `约定 ${ts(b.until)} 还` : h.lease_end ? `租期到 ${ts(h.lease_end)}` : "未约归还时刻";
         const link = LIVE && srvById(h.id) ? `<a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">组内详情</a>`
-          : LIVE && ME?.admin ? `<a href="#/fleet">平台服务器</a>` : "";
+          : LIVE && ME?.admin ? `<a href="#/hosts/scm">平台服务器</a>` : "";
         return `<div class="cs-brow"><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(hostShort(h))}</b></a>`
           + `<span class="badge b-acc" ${tip("借用主机由 borrow_for 实时关联，归还后自动消失，不写入项目配置")}>自动关联</span>`
           + `<span class="sm mut">借 ${esc(b.holder || "?")} · ${esc(due)}</span><span class="sp"></span>${link}</div>`;

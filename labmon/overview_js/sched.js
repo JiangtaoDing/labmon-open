@@ -993,7 +993,7 @@ function poolCandBar(admin) {
     <div class="pcand-body">
       ${outHosts.length ? `<div class="pcand-grp"><span class="sm mut">常驻主机（可直接在新建/编辑算力池中勾选入池）：</span><div class="pcand-chips">${hostChips}</div></div>` : ""}
       ${outFleet.length ? `<div class="pcand-grp"><span class="sm mut">组内服务器（需先在组内页登记为常驻主机后方可入池）：</span><div class="pcand-chips">${fleetChips}</div></div>` : ""}
-      <div class="row wrap" style="gap:8px;margin-top:6px">${poolNewBtn("mini-btn")}<a class="btn mini-btn" href="#/fleet">前往组内服务器</a></div>
+      <div class="row wrap" style="gap:8px;margin-top:6px">${poolNewBtn("mini-btn")}<a class="btn mini-btn" href="#/hosts/scm">前往平台服务器</a></div>
     </div></details>`;
 }
 
@@ -1323,7 +1323,7 @@ function poolDrawer(id) {
       <span class="pl-ops">${promPop}<a class="btn mini-btn" href="${esc(h)}" data-drw="${esc(h)}">去组内页</a></span></div>`;
   }).join("");
   const fleetSec = fleetSrvs.length
-    ? `<div class="sub" style="margin-top:12px;display:flex;align-items:center;gap:8px"><span>组内服务器（未登记为常驻 · ${fleetSrvs.length} 台）</span><span class="sp"></span><a class="btn mini-btn" href="#/fleet">打开组内页</a></div>
+    ? `<div class="sub" style="margin-top:12px;display:flex;align-items:center;gap:8px"><span>组内服务器（未登记为常驻 · ${fleetSrvs.length} 台）</span><span class="sp"></span><a class="btn mini-btn" href="#/hosts/scm">打开平台服务器</a></div>
        <div class="pl-list">${fleetRows}</div>` : "";
   const removedHosts = !isNew ? [...st.origHosts].filter(x => !f.hosts.has(x)) : [];
   const homeIntro = `<div class="sm mut" style="margin-bottom:6px">池内调度元数据目录 <code>worker_home</code>（同池主机须共用；建议设为多用户公共路径如 <code>/root/data1/labmon</code>，各成员项目代码与数据目录由上方 <code>user_root_prefix</code> 按用户各自隔离）。</div>`;

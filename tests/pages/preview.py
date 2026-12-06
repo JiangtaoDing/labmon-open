@@ -171,7 +171,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                 (fdir / f"{s['id']}.json").write_text(json.dumps({"id": s["id"], "series": S._series(30, 61.0, 1)}, ensure_ascii=False))
         (out / "api").mkdir(exist_ok=True)
         (out / "api" / "me.json").write_text(json.dumps(me, ensure_ascii=False))
-        # 外部主机候选人列表与示例独立主机元数据（#481，供离线预览 #/fleet/standalone、#/ext/new、#/ext/share/<id> 零 404 渲染）
+        # 外部主机候选人列表与示例独立主机元数据（#481、#775，供离线预览 #/hosts/custom、#/ext/new、#/ext/share/<id> 零 404 渲染）
         (out / "api" / "hosts" / "external").mkdir(parents=True, exist_ok=True)
         (out / "api" / "hosts" / "external" / "candidates.json").write_text(
             json.dumps(U.share_candidates(), ensure_ascii=False))
@@ -341,7 +341,7 @@ def main() -> None:
         except OSError as e:
             sys.exit(f"端口 {a.port} 用不了（{e.strerror or e}），换一个 --port")
         print(f"预览：http://127.0.0.1:{a.port}{pfx}/  （目录 {out}，退出时删除）")
-        print(f"路由：#/  #/host/{hosts[0] if hosts else '<id>'}  {'  '.join('#/p/' + i for i in ids) or '（这身份没有可见项目）'}  #/fleet  #/me  #/fleet/people  /login（--as {a.who}）", flush=True)
+        print(f"路由：#/  #/hosts  #/hosts/scm  #/hosts/custom  #/hosts/colab  #/disk  #/people  #/host/{hosts[0] if hosts else '<id>'}  {'  '.join('#/p/' + i for i in ids) or '（这身份没有可见项目）'}  #/me  /login（--as {a.who}）", flush=True)
         srv.serve_forever()
     except KeyboardInterrupt:
         pass

@@ -27,7 +27,7 @@ module.exports = function register(ctx) {
     focusText(C, `id: "schp",`); clickOn(C, "[data-sch]", {sch: "pgo", p: "proj-a"});
     ok(run(C, "BL === 1 && PENDING === false"), "点暂停的确认后焦点还在输入框里、重画被挡住"); has(el(C, "view").innerHTML, "正在保存…", "点确认后弹窗没重画");
     // 勾选框（保活守护的开关）：点它的 click 先于 change，change 里的 render(false) 不被挡
-    run(C, `POP = null; location.hash = "#/fleet/guard"; render(true)`);
+    run(C, `POP = null; location.hash = "#/hosts/scm/auto"; render(true)`);
     focusText(C, `id: "gdidle",`);
     const cb = {dataset: {gd: "srv-d"}, type: "checkbox", checked: true, closest(q) { return /input/.test(q) ? this : null; }};
     fire(C, "click", cb); ok(run(C, "BL === 1"), "点勾选框没让输入框失焦"); fire(C, "change", cb); ok(run(C, "PENDING === false"), "勾选框的 change 重画被挡住");
@@ -128,7 +128,7 @@ module.exports = function register(ctx) {
     const C = accCtx(OV, ADMIN_ME, "#/host/srv-a");
     installHist(C);
     run(C, `document.getElementById("main").scrollTop = 260`);
-    for (const [href, dk] of [["#/ext/srv-a", "ext:srv-a"], ["#/ext/edit/srv-a", "ext:srv-a"], ["#/colab", "colab:"], ["#/fleet/auto", "auto:"], ["#/archived", "arch:"], ["#/pool/new", "pool:"]]) {
+    for (const [href, dk] of [["#/ext/srv-a", "ext:srv-a"], ["#/ext/edit/srv-a", "ext:srv-a"], ["#/colab", "colab:"], ["#/hosts/scm/auto", "auto:"], ["#/archived", "arch:"], ["#/pool/new", "pool:"]]) {
       run(C, `nav(${JSON.stringify(href)})`);
       ok(run(C, `route().kind === "host" && route().id === "srv-a"`), `${href} 不应跳走主机底页`);
       ok(run(C, `DKEY === ${JSON.stringify(dk)} && document.getElementById("drw").classList.contains("on")`), `${href} 未打开抽屉 ${dk}`);
@@ -138,12 +138,12 @@ module.exports = function register(ctx) {
       ok(run(C, `location.hash === "#/host/srv-a" && !DKEY && !document.getElementById("drw").classList.contains("on")`), `${href} 关闭后未停回原主机页`);
       ok(run(C, `document.getElementById("main").scrollTop === 260`), `${href} 关闭后丢失滚动位置`);
     }
-    // 2) 在 #/me/security 打开 #/ext/new 与 #/fleet/srv/srv-a：背景保持 #/me/security，关闭回 #/me/security（#756：#/me/tokens 已归并进 security）
+    // 2) 在 #/me/security 打开 #/ext/new 与 #/hosts/scm/srv/srv-a：背景保持 #/me/security，关闭回 #/me/security（#756：#/me/tokens 已归并进 security）
     run(C, `nav("#/me/security"); nav("#/ext/new")`);
     ok(run(C, `route().kind === "me" && route().tab === "security" && DKEY === "ext:"`), "我的账号页打开外部机抽屉不应跳走");
     run(C, "closeDrw()");
     ok(run(C, `location.hash === "#/me/security" && !DKEY`), "关闭外部机抽屉应回到 #/me/security");
-    run(C, `nav("#/fleet/srv/srv-a")`);
+    run(C, `nav("#/hosts/scm/srv/srv-a")`);
     ok(run(C, `route().kind === "me" && route().tab === "security" && DKEY === "srv:srv-a"`), "我的账号页打开服务器详情抽屉不应跳走");
     run(C, "closeDrw()");
     ok(run(C, `location.hash === "#/me/security" && !DKEY`), "关闭服务器详情抽屉应回到 #/me/security");
@@ -152,11 +152,11 @@ module.exports = function register(ctx) {
     ok(run(C, `route().kind === "home" && DKEY === "pool:"`), "总览页新建算力池不应跳到 #/pool");
     run(C, "closeDrw()");
     ok(run(C, `location.hash === "#/" && !DKEY`), "总览页关闭算力池抽屉应回到 #/");
-    // 4) 在 #/fleet/people 打开 #/fleet/auto：背景保持人员选项卡，关闭回 #/fleet/people
-    run(C, `nav("#/fleet/people"); nav("#/fleet/auto")`);
-    ok(run(C, `route().kind === "fleet" && route().tab === "people" && DKEY === "auto:"`), "人员页打开自动运维不应切回服务器选项卡");
+    // 4) 在 #/people 打开 #/hosts/scm/auto：背景保持人员页，关闭回 #/people
+    run(C, `nav("#/people"); nav("#/hosts/scm/auto")`);
+    ok(run(C, `route().kind === "people" && DKEY === "auto:"`), "人员页打开自动运维不应切回主机页");
     run(C, "closeDrw()");
-    ok(run(C, `location.hash === "#/fleet/people" && !DKEY`), "关闭自动运维抽屉应回到 #/fleet/people");
+    ok(run(C, `location.hash === "#/people" && !DKEY`), "关闭自动运维抽屉应回到 #/people");
     // 5) 在项目页 #/p/proj-a 打开 #/archived：背景保持项目页 iframe，关闭回 #/p/proj-a
     run(C, `nav("#/p/proj-a"); nav("#/archived")`);
     ok(run(C, `route().kind === "p" && route().id === "proj-a" && FRAME === "proj-a" && DKEY === "arch:"`), "项目页打开已归档抽屉不应跳走");
@@ -166,9 +166,9 @@ module.exports = function register(ctx) {
     for (const [href, kind, tab, back] of [
       ["#/ext/srv-a", "home", undefined, "#/"],
       ["#/colab", "home", undefined, "#/"],
-      ["#/fleet/auto", "fleet", "slots", "#/fleet"],
+      ["#/hosts/scm/auto", "hosts", "scm", "#/hosts/scm"],
       ["#/pool/new", "pool", undefined, "#/pool"],
-      ["#/fleet/people/OWNER", "fleet", "people", "#/fleet/people"],
+      ["#/people/OWNER", "people", undefined, "#/people"],
     ]) {
       const D0 = accCtx(OV, ADMIN_ME, href);
       installHist(D0);
@@ -181,12 +181,12 @@ module.exports = function register(ctx) {
     installHist(U);
     run(U, `nav("#/pool/new")`);
     ok(run(U, `!DKEY && !document.getElementById("drw").classList.contains("on")`), "普通用户在总览打开 #/pool/new 不应绕过管理员校验");
-    run(U, `nav("#/fleet/auto")`);
-    ok(run(U, `!DKEY && !document.getElementById("drw").classList.contains("on")`), "普通用户在总览打开 #/fleet/auto 不应绕过管理员校验");
+    run(U, `nav("#/hosts/scm/auto")`);
+    ok(run(U, `!DKEY && !document.getElementById("drw").classList.contains("on")`), "普通用户在总览打开 #/hosts/scm/auto 不应绕过管理员校验");
     // 8) 在非 fleet 底页打开人员账号抽屉时，accLeave 同样按抽屉类型追踪并清理一次性设置码原文
     const P1 = accCtx(OV, ADMIN_ME, "#/host/srv-a");
     installHist(P1);
-    run(P1, `nav("#/fleet/people/OWNER/account"); ACC.show = {page: "users", k: "code", where: "list", name: "amy", v: "host-bg-secret"}; const v0 = ACC.visit; closeDrw(); globalThis.__v1 = ACC.visit; nav("#/fleet/people/OWNER/account"); globalThis.__v2 = ACC.visit; globalThis.__v0 = v0;`);
+    run(P1, `nav("#/people/OWNER/account"); ACC.show = {page: "users", k: "code", where: "list", name: "amy", v: "host-bg-secret"}; const v0 = ACC.visit; closeDrw(); globalThis.__v1 = ACC.visit; nav("#/people/OWNER/account"); globalThis.__v2 = ACC.visit; globalThis.__v0 = v0;`);
     ok(run(P1, `ACC.show === null && __v1 > __v0 && __v2 > __v1`), "非 fleet 底页关闭人员账号抽屉应清理 ACC.show 并推进 ACC.visit");
   });
   t("common", "租期：「一天内到期」只由 leaseSoon 判，带配色的只由 leaseHtml 出；页面上别处不再算 lease_end - now", () => {
@@ -203,7 +203,7 @@ module.exports = function register(ctx) {
     // 总览 KPI、主机表、组内指标与卡片都经 leaseHtml
     const h = page(O, "#/"); has(h, `<div class="k">最早到期的租期</div><div class="v">${run(O, "leaseHtml(D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0].lease_end)")}</div>`, "KPI");
     has(h, run(O, 'leaseHtml(D.hosts[0].lease_end, "租期")'), "主机表");
-    const f = page(O, "#/fleet"); ok(f.includes("租期剩 <b"), "组内卡片的租期不经 leaseHtml");
+    const f = page(O, "#/hosts/scm"); ok(f.includes("租期剩 <b"), "组内卡片的租期不经 leaseHtml");
     ok(/(下一个到期|最早到期)<\/span><b style="">(剩 <b style="[^"]*">[^<]+<\/b> · |<b style="color:var\(--bad\)">已过<\/b> · |—)/.test(f), "组内指标「下一个到期」不经 leaseHtml");
   });
   t("common", "主机名只有三种：短名 hostShort（表格的主机列、时间线、KPI 的注）、全名 h.label、组内 fName；表格里借来的主机写「借 EVA」", () => {
@@ -816,24 +816,23 @@ module.exports = function register(ctx) {
     const colabHostH = page(C, "#/host/colab-l4-1");
     has(colabHostH, 'data-hcard="page"', "主机页顶部应复用唯一主机卡 hostCard(page)");
     assertNoDangerInClickArea(colabHostH, "主机页 colab-l4-1");
-    const colabPageH = page(C, "#/fleet/colab");
+    const colabPageH = page(C, "#/hosts/colab");
     has(colabPageH, 'data-hcard="colab"', "我的 Colab 应复用唯一主机卡 hostCard(colab)");
     has(colabPageH, "个人付费算力，不计入组内份额", "我的 Colab 应写明 Q13 个人付费算力不计入组内份额");
     ok(!colabPageH.includes('class="urow"'), "我的 Colab 在线实例不应再手写旧 .urow 行");
     assertNoDangerInClickArea(colabPageH, "我的 Colab");
 
-    // 5. S1（总览卡 + 侧栏借用徽标）、S2（加主机按钮统一叫「接入主机」）、侧栏「接入与管理」
+    // 5. S1（总览卡 + 侧栏借用徽标）、S2（加主机按钮统一叫「接入主机」）、顶层统一「主机」与底部「管理」（#775）
     const sideAdm = el(C, "side").innerHTML;
-    has(sideAdm, 'data-sec="manage"', "侧栏分组应改为「接入与管理」");
-    has(sideAdm, "接入与管理");
-    has(sideAdm, 'href="#/ext/new"', "侧栏应提供「接入主机」入口");
+    has(sideAdm, 'href="#/hosts"', "侧栏顶层应提供统一「主机」入口");
+    has(sideAdm, 'href="#/ext/new"', "侧栏「主机」组末尾应提供「接入主机」入口");
     has(sideAdm, ">接入主机<");
-    has(sideAdm, ">平台服务器<");
-    has(sideAdm, ">Colab 额度<");
+    has(sideAdm, 'data-sec="manage"', "侧栏底部应保留「管理」分组");
+    has(sideAdm, 'href="#/people"', "管理员侧栏底部应提供「人员与账号」入口");
     has(sideAdm, 'class="nav-tag"', "S1：侧栏借用机应显示借用徽标");
     has(homeH, "借自 ", "S1：总览借用主机卡应显示借用徽标");
     has(homeH, 'data-drw="#/ext/new">接入主机</button>', "S2：总览加主机按钮应统一叫「接入主机」");
-    ok(!homeH.includes("添加外部主机") && !sideAdm.includes("#/fleet/standalone"), "旧文案与旧独立主机专页路由应彻底清除");
+    ok(!homeH.includes("添加外部主机") && !sideAdm.includes("#/fleet"), "旧文案与旧 #/fleet 路由应彻底清除");
 
     // 6. S9 + Q13：项目「可用算力」列本项目在线临时实例只读行且注明不计入组内份额
     const S9 = JSON.parse(JSON.stringify(OVP));

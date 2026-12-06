@@ -47,7 +47,7 @@ const HELP_SECTIONS = [
         h: "3. 看进度与加项目",
         items: [
           "总览和项目页看排队进度与告警；新项目点「+ 新项目」或侧栏「新项目」复制指令给 AI。",
-          "加自己的电脑或外部机点侧栏「接入主机」；点主机卡片可在「这台能做什么」看它支持的功能。",
+          "点顶层「主机」统一查看全部算力，点右上角或侧栏「主机」组末尾「+ 接入主机」接入自己的电脑或外部机；点主机卡片可在「这台能做什么」看它支持的功能。",
         ],
       },
     ],
@@ -59,7 +59,7 @@ const HELP_SECTIONS = [
     title: "看懂排队与状态",
     short: "排队与状态",
     admin: false,
-    pages: ["home", "log", "host"],
+    pages: ["home", "log", "host", "hosts:all"],
     intro: "大家怎么轮流用卡、任务为什么在等，以及主机状态怎么看。",
     blocks: [
       {
@@ -92,13 +92,13 @@ const HELP_SECTIONS = [
     title: "接自己的电脑和服务器",
     short: "接入主机",
     admin: false,
-    pages: ["fleet:colab"],
+    pages: ["hosts:custom", "hosts:colab"],
     intro: "接入个人电脑或外部服务器一起排队，以及 Google Colab 用法。",
     blocks: [
       {
         h: "接入个人电脑或外部服务器",
         items: [
-          "点侧栏「接入主机」，选「个人电脑」或「外部服务器（临时租借 / 固定服务器）」，复制提示词给 AI 即可，也可展开手动表单。",
+          "在「主机」页右上角或侧栏「主机」组末尾点「+ 接入主机」，选「个人电脑」或「外部服务器（临时租借 / 固定服务器）」，复制提示词给 AI 即可，也可展开手动表单；接入后可在「主机 → 独立主机」集中管理。",
           "个人电脑和内网机推荐主动连看板（免开 SSH）；外网机用专属公钥授权，不传私钥。每人最多接 3 台。",
         ],
       },
@@ -118,7 +118,7 @@ const HELP_SECTIONS = [
       },
     ],
     deeps: ["colab"],
-    links: [["接入主机", "#/ext/new"], ["我的 Colab", "#/fleet/colab"]],
+    links: [["全部主机", "#/hosts"], ["独立主机", "#/hosts/custom"], ["我的 Colab", "#/hosts/colab"], ["接入主机", "#/ext/new"]],
   },
   {
     id: "faq",
@@ -151,7 +151,7 @@ const HELP_SECTIONS = [
     title: "平台服务器与自动运维",
     short: "平台与运维",
     admin: true,
-    pages: ["fleet:slots", "fleet:disk"],
+    pages: ["hosts:scm", "disk"],
     intro: "组内平台服务器的巡检、保活守护、借用、自动续租与异常拉起。",
     blocks: [
       {
@@ -169,7 +169,7 @@ const HELP_SECTIONS = [
         ],
       },
     ],
-    links: [["平台服务器", "#/fleet"], ["自动运维", "#/fleet/auto"], ["批量续租", "#/fleet/renew"], ["共享盘", "#/fleet/disk"]],
+    links: [["平台服务器", "#/hosts/scm"], ["自动运维", "#/hosts/scm/auto"], ["批量续租", "#/hosts/scm/renew"], ["共享盘", "#/disk"]],
   },
   {
     id: "pool",
@@ -202,7 +202,7 @@ const HELP_SECTIONS = [
     title: "人员与公网权限",
     short: "人员与权限",
     admin: true,
-    pages: ["fleet:people"],
+    pages: ["people"],
     intro: "管理组内人员名册、账号绑定、用量口径与公网操作许可。",
     blocks: [
       {
@@ -219,7 +219,7 @@ const HELP_SECTIONS = [
         ],
       },
     ],
-    links: [["人员与账号", "#/fleet/people"], ["操作记录", "#/log"]],
+    links: [["人员与账号", "#/people"], ["操作记录", "#/log"]],
   },
 ];
 
@@ -524,7 +524,8 @@ function helpSecFor(key) {
 
 function helpDefaultSection(r) {
   const vis = helpVisibleSections();
-  const key = r?.kind === "fleet" ? `fleet:${r.tab || "slots"}` : (r?.kind || "home");
+  const key = r?.kind === "hosts" ? `hosts:${r.tab || "all"}` : (r?.kind || "home");
+  if (key === "disk" && !helpIsAdmin()) return "overview";
   const hit = vis.find(s => (s.pages || []).includes(key));
   return hit ? hit.id : (vis[0]?.id || "quickstart");
 }

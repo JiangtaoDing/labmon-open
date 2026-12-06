@@ -33,15 +33,15 @@ module.exports = function register(ctx) {
     ok(!("pool_observed" in OVU) && !("host_notices" in OVU), "派单库存或主机提醒给了普通用户");
     ok(!page(accCtx(OVU, USER_ME), "#/").includes("svc-t"), "普通用户的总览不该有「看板服务」小卡");
     const U = accCtx(OVU, USER_ME);
-    for (const r of ["#/", "#/host/srv-a", "#/host/srv-b", "#/p/proj-a/manage", "#/fleet", "#/fleet/srv/srv-a", "#/log", "#/me", "#/admin/users"]) {
+    for (const r of ["#/", "#/host/srv-a", "#/host/srv-b", "#/p/proj-a/manage", "#/hosts/scm", "#/hosts/scm/srv/srv-a", "#/log", "#/me", "#/admin/users"]) {
       const h = page(U, r); clean(h + side(U), r);
       ok(!/data-sec="fleet"|data-sec="admin"|#\/admin\/users/.test(side(U)), r + "：侧栏有组内或管理");
       ok(!/data-now|data-renew|data-fop="(rpop|renewone|wiz|bpick|sync)"|data-sch="(f|p|wu|wd)"|data-reg=|data-pj="a"/.test(h), r + "：有写或平台操作的按钮");
       ok(!h.includes("请从内网入口操作，或为此管理员开启公网平台操作"), r + "：普通用户不该看到入口的说法");
     }
     has(side(U), 'href="#/me"', "侧栏的「我」");
-    has(page(U, "#/fleet"), "你名下当前没有持有的平台服务器");
-    has(page(U, "#/fleet/people"), "组内人员与账号管理只有管理员看得到");
+    has(page(U, "#/hosts/scm"), "你名下当前没有持有的平台服务器");
+    has(page(U, "#/people"), "组内人员与账号管理只有管理员看得到");
     has(page(U, "#/admin/users"), "组内人员与账号管理只有管理员看得到");
     page(U, "#/log"); ok(!/平台操作/.test(el(U, "top").innerHTML), "记录的分类里还有平台操作");
     const m = page(U, "#/p/proj-a/manage"); has(m, "只读：你的账号没有项目的写权限"); has(m, " disabled"); ok(!m.includes("归档这个项目"), "普通用户的管理抽屉里有归档");
@@ -280,12 +280,12 @@ module.exports = function register(ctx) {
     ok(/data-fop="rpop"|data-renew=/.test(a), "内网入口的主机页没有续租按钮");
     ok(!/data-fop="rpop"|data-renew=|data-fop="renewone"/.test(b), "公网入口的主机页还有续租按钮"); has(b, "请从内网入口操作，或为此管理员开启公网平台操作");
     has(b, "data-now", "公网入口的立即采集");
-    for (const r of ["#/fleet", "#/fleet/srv/srv-a", "#/fleet/people", "#/fleet/guard", "#/fleet/renew"]) {
+    for (const r of ["#/hosts/scm", "#/hosts/scm/srv/srv-a", "#/people", "#/hosts/scm/auto", "#/hosts/scm/renew"]) {
       const h = page(Pb, r); clean(h, r);
       ok(!/data-fop="(sync|renewgo|wiz|offpick|bpick|ka|padd|pgive|pdef|pedit|logout)"|data-gdsave|data-drw="#\/fleet\/renew/.test(h), r + "：公网入口还有平台操作按钮");
     }
-    has(page(Pb, "#/fleet"), "请从内网入口操作，或为此管理员开启公网平台操作"); has(page(Pb, "#/fleet/srv/srv-a"), "请从内网入口操作，或为此管理员开启公网平台操作");
-    has(page(A, "#/fleet"), 'data-fop="sync"', "内网入口的核对按钮");
+    has(page(Pb, "#/hosts/scm"), "请从内网入口操作，或为此管理员开启公网平台操作"); has(page(Pb, "#/hosts/scm/srv/srv-a"), "请从内网入口操作，或为此管理员开启公网平台操作");
+    has(page(A, "#/hosts/scm"), 'data-fop="sync"', "内网入口的核对按钮");
     ok(!side(A).includes("#/admin/users"), "管理员侧栏仍有独立账号入口"); has(side(A), 'href="#/me"');
   });
 
@@ -293,7 +293,7 @@ module.exports = function register(ctx) {
     for (const [me, lan] of [[PUB_ME, false], [{...PUB_ME, ops: true}, false], [ADMIN_ME, true]]) {
       const O = accCtx(OV, me);
       run(O, `SF = []; fetch = (u, o) => { SF.push(u); return new Promise(() => {}); }`);
-      const people = page(O, "#/fleet/people"), drawer = page(O, "#/fleet/people/OWNER/account");
+      const people = page(O, "#/people"), drawer = page(O, "#/people/OWNER/account");
       const got = run(O, "SF.filter(u => String(u).includes('api/users')).length");
       ok(lan ? got > 0 : got === 0, `${me.entry}：取了 ${got} 次 /api/users`);
       for (const h of [people, drawer]) {
@@ -434,8 +434,8 @@ module.exports = function register(ctx) {
     const A = accCtx(OV, ADMIN_ME, "#/admin/users");
     run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify(USERS)}`);
     const h = page(A, "#/admin/users"); clean(h, "#/admin/users");
-    has(el(A, "top").innerHTML, "接入与管理"); ok(!h.includes("添加账号")); has(run(A, 'accountCardStatus({...ACC.users.users.find(u => u.name === "bob"), lock: null}, ACC.users.roles)'), "1 个待更新");
-    has(h, "等设口令"); has(h, "已锁定"); has(h, 'data-drw="#/fleet/people/OWNER"');
+    has(el(A, "top").innerHTML, "人员与账号"); ok(!h.includes("添加账号")); has(run(A, 'accountCardStatus({...ACC.users.users.find(u => u.name === "bob"), lock: null}, ACC.users.roles)'), "1 个待更新");
+    has(h, "等设口令"); has(h, "已锁定"); has(h, 'data-drw="#/people/OWNER"');
     ok(!h.includes('data-acc="rm"') && !h.includes('data-accf="add"'), "名单展开了添加表单或危险操作");
     const boss = page(A, "#/admin/users/boss");
     has(boss, 'data-acc="role" data-n="boss" disabled', "最后一个管理员的撤销该置灰");
@@ -455,7 +455,7 @@ module.exports = function register(ctx) {
     const list = page(A, "#/admin/users");
     has(list, "OWNER"); has(page(A, "#/admin/users/bob"), "暂无可确认的组内人员");
     has(list, '<span class="pk">看板账号</span><span class="mut">未开通</span>'); has(list, "暂无用量记录");
-    ok((list.match(/data-drw="#\/fleet\/people\/OWNER"/g) || []).length === 1, "同一人重复列在目录");
+    ok((list.match(/data-drw="#\/people\/OWNER"/g) || []).length === 1, "同一人重复列在目录");
     ok(!list.includes("candidate"), "仅有名字的候选人员被当成已有人员");
     const detail = page(A, "#/admin/users/amy");
     has(detail, "账号与权限"); has(detail, "服务器与用量"); has(detail, "访问权限");
@@ -463,18 +463,18 @@ module.exports = function register(ctx) {
     const usage = page(A, "#/admin/users/amy/usage");
     has(usage, "近 30 天"); ok(!usage.includes("测试设置码原文"), "切换区仍显示设置码");
     ok(!page(A, "#/admin/users/amy").includes("测试设置码原文"), "切回后仍显示设置码");
-    const accountPanel = page(A, "#/fleet/people/OWNER/account");
-    const usagePanel = page(A, "#/fleet/people/OWNER");
+    const accountPanel = page(A, "#/people/OWNER/account");
+    const usagePanel = page(A, "#/people/OWNER");
     has(accountPanel, "直接归属项目");
     const header = html => html.match(/<header class="dh">[\s\S]*?<\/header>/)?.[0];
     ok(header(accountPanel) && header(accountPanel) === header(usagePanel), "分区切换改变了人员抽屉标题");
     ok(/<\/header><nav class="ftabs drawer-tabs"/.test(usagePanel), "人员抽屉分区导航随正文滚动");
-    const P = accCtx(OV, PUB_ME, "#/fleet/people/OWNER");
+    const P = accCtx(OV, PUB_ME, "#/people/OWNER");
     run(P, `ACC.at.users = 1; ACC.users = ${JSON.stringify(L)};`);
-    const pub = page(P, "#/fleet/people/OWNER");
+    const pub = page(P, "#/people/OWNER");
     has(pub, "账号与权限"); ok(!pub.includes('data-fop="pedit"'), "公网能改人员设置");
-    const R = accCtx(OV, {...ADMIN_ME, scopes: ["read"], via: "token", account: false, ops: false}, "#/fleet/people/OWNER");
-    const readonly = page(R, "#/fleet/people/OWNER");
+    const R = accCtx(OV, {...ADMIN_ME, scopes: ["read"], via: "token", account: false, ops: false}, "#/people/OWNER");
+    const readonly = page(R, "#/people/OWNER");
     has(readonly, "近 30 天"); ok(!readonly.includes("账号与权限"), "只读令牌能看账号区");
     ok(!page(R, "#/admin/users/amy").includes("访问权限"), "只读令牌直达账号详情");
     const N = accCtx({...OV, fleet: null}, ADMIN_ME, "#/admin/users/amy");
@@ -484,24 +484,24 @@ module.exports = function register(ctx) {
   });
 
   t("auth", "从组内服务器和共享盘打开人员抽屉，离开账号区会清除设置码", () => {
-    for (const origin of ["#/fleet", "#/fleet/disk"]) {
+    for (const origin of ["#/hosts/scm", "#/disk"]) {
       const A = accCtx(OV, ADMIN_ME, origin);
       page(A, origin);
       run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify(USERS)};
         ACC.users.users.push(${JSON.stringify(USERS.users.find(u => u.name === "amy"))});`);
-      has(page(A, "#/fleet/people/OWNER/account"), "访问权限");
+      has(page(A, "#/people/OWNER/account"), "访问权限");
       run(A, 'ACC.show = {page:"users", k:"code", where:"list", name:"amy", v:"来自人员抽屉的设置码"}');
-      has(page(A, "#/fleet/people/OWNER/account"), "来自人员抽屉的设置码");
-      page(A, "#/fleet/people/OWNER");
-      ok(!page(A, "#/fleet/people/OWNER/account").includes("来自人员抽屉的设置码"), "切回仍显示原文");
+      has(page(A, "#/people/OWNER/account"), "来自人员抽屉的设置码");
+      page(A, "#/people/OWNER");
+      ok(!page(A, "#/people/OWNER/account").includes("来自人员抽屉的设置码"), "切回仍显示原文");
       run(A, 'ACC.show = {page:"users", k:"code", where:"list", name:"amy", v:"来自人员抽屉的设置码"}');
       page(A, origin);
-      ok(!page(A, "#/fleet/people/OWNER/account").includes("来自人员抽屉的设置码"), "关了再开仍显示原文");
+      ok(!page(A, "#/people/OWNER/account").includes("来自人员抽屉的设置码"), "关了再开仍显示原文");
     }
   });
 
   ta("auth", "从组内人员开通账号，设置码跟随原抽屉并在离开后清空", async () => {
-    const A = accCtx(OV, ADMIN_ME, "#/fleet/people/OWNER");
+    const A = accCtx(OV, ADMIN_ME, "#/people/OWNER");
     run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...USERS, users: USERS.users.filter(u => u.name !== "amy"), person_choices: ["OWNER"]})}; SF = [];
       fetch = (url, opts) => {
         if (url === "api/users/add") {
@@ -511,16 +511,16 @@ module.exports = function register(ctx) {
         }
         return Promise.resolve({ok:true, json:async () => ACC.users});
       };`);
-    has(page(A, "#/fleet/people/OWNER"), "开通账号");
+    has(page(A, "#/people/OWNER"), "开通账号");
     run(A, 'accAct("open-onboard", {n:"OWNER"})');
-    const opened = page(A, "#/fleet/people/OWNER");
+    const opened = page(A, "#/people/OWNER");
     has(opened, "<b>OWNER</b>"); has(opened, 'data-accf="onboard"'); has(opened, 'class="pop keep"');
     el(A, "acun").value = "amy";
     await run(A, 'accAct("onboard")');
     ok(run(A, "SF[0].person") === "OWNER");
-    has(page(A, "#/fleet/people/OWNER"), "开户设置码");
-    page(A, "#/fleet/people/OWNER/account");
-    ok(!page(A, "#/fleet/people/OWNER").includes("开户设置码"), "切走后设置码仍显示");
+    has(page(A, "#/people/OWNER"), "开户设置码");
+    page(A, "#/people/OWNER/account");
+    ok(!page(A, "#/people/OWNER").includes("开户设置码"), "切走后设置码仍显示");
   });
 
   ta("auth", "人员详情：重置口令确认后发 /api/users/reset 并显示新的设置码；出错写在弹窗里", async () => {
@@ -625,26 +625,26 @@ module.exports = function register(ctx) {
   ta("auth", "普通用户入口开放（#211，无池数据时安全降级）：我的资源侧栏、本人服务器/抽屉、本人共享盘与防泄密；poll 带 D.fleet 不误刷", async () => {
     const MEMBER_ME = {...OWNER_ME, fleet_person: "OWNER", pool_member: false};
     const U = accCtx(OVUM, MEMBER_ME);
-    // 1. 侧栏有「接入与管理」分组（平台服务器、Colab 额度），无池数据时安全降级不报错，不含「人员」「保活守护」与旧独立主机专页
+    // 1. 侧栏顶层含「主机」「共享盘」，折叠「主机」末含「+ 接入主机」，底部「管理」含「记录」，不含「人员」「保活守护」与旧路由（#775）
     const sd = side(U);
-    has(sd, 'data-sec="manage"'); has(sd, "接入与管理"); has(sd, 'href="#/fleet"'); has(sd, 'href="#/fleet/colab"');
-    ok(!sd.includes("#/fleet/standalone"), "独立主机应并入统一主机列表，侧栏不再出现 #/fleet/standalone");
-    ok(!sd.includes("#/fleet/people") && !sd.includes("#/fleet/guard") && !sd.includes("#/fleet/pool"), "普通用户侧栏出现了人员、保活守护或旧算力池");
+    has(sd, 'href="#/hosts"'); has(sd, 'href="#/disk"'); has(sd, 'href="#/ext/new"'); has(sd, 'data-sec="manage"');
+    ok(!sd.includes("#/fleet/"), "侧栏不得残留任何旧 #/fleet/ 路由");
+    ok(!sd.includes("#/people"), "普通用户侧栏不得出现人员与账号");
     // 2. 我的服务器页：含本人 srv-b、保留借用人名 ME、屏蔽对方项目 proj-b 与他人服务器、无平台操作与旧入池按钮
-    const fl = page(U, "#/fleet"); clean(fl, "普通用户我的服务器");
+    const fl = page(U, "#/hosts/scm"); clean(fl, "普通用户我的服务器");
     has(fl, "OWNER"); has(fl, "借给 ME");
-    for (const bad of ["PERSON3", "PERSON4", "PERSON7", "srv-d", "srv-e", "srv-h", "proj-b", 'data-fop="sync"', 'data-drw="#/fleet/renew"', "入池设置"]) {
+    for (const bad of ["PERSON3", "PERSON4", "PERSON7", "srv-d", "srv-e", "srv-h", "proj-b", 'data-fop="sync"', 'data-drw="#/hosts/scm/renew"', "入池设置"]) {
       ok(!fl.includes(bad), "我的服务器页泄露或多余：" + bad);
     }
     // 3. 本人服务器抽屉：可打开且不含平台操作按钮/开机参数/人员链接/旧入池按钮
     const drw = (X, r) => { page(X, r); return run(X, 'DKEY ? document.getElementById("drwp").innerHTML : ""'); };
-    const srv = drw(U, "#/fleet/srv/srv-b"); clean(srv, "普通用户本人服务器抽屉");
+    const srv = drw(U, "#/hosts/scm/srv/srv-b"); clean(srv, "普通用户本人服务器抽屉");
     has(srv, "OWNER"); has(srv, "已借给 ME"); has(srv, "<span>借用人</span><span>ME</span>");
-    for (const bad of ['data-fop="wiz"', 'data-probe=', 'data-drw="#/fleet/people', "开机参数", "proj-b", 'data-lend=']) {
+    for (const bad of ['data-fop="wiz"', 'data-probe=', 'data-drw="#/people', "开机参数", "proj-b", 'data-lend=']) {
       ok(!srv.includes(bad), "本人服务器抽屉泄露或多余：" + bad);
     }
     // 4. 共享盘页：仅总盘 + 本人 OWNER 目录，无他人目录与归属表单
-    const dk = page(U, "#/fleet/disk"); clean(dk, "普通用户共享盘");
+    const dk = page(U, "#/disk"); clean(dk, "普通用户共享盘");
     has(dk, "OWNER"); has(dk, "owner/archives"); has(dk, "其他已用");
     for (const bad of ["PERSON3", "stray_dir", 'data-disk="own"', "设置提醒线"]) {
       ok(!dk.includes(bad), "普通用户共享盘泄露或多余：" + bad);
@@ -652,8 +652,8 @@ module.exports = function register(ctx) {
     // 5. #/fleet/pool 访问安全降级不报错
     clean(page(U, "#/fleet/pool"), "普通用户访问旧 #/fleet/pool 安全降级");
     ok(!run(U, "DKEY"), "访问已删除的 #/fleet/pool 不该打开抽屉");
-    // 6. #/fleet/people 拦截
-    has(page(U, "#/fleet/people"), "组内人员与账号管理只有管理员看得到");
+    // 6. #/people 拦截
+    has(page(U, "#/people"), "组内人员与账号管理只有管理员看得到");
     // 7. poll() 角色变化判定回归：普通用户收到含 D.fleet(scope=self) 的快照不 reload；收到管理员快照（无 access）触发 reload
     run(U, `RELOADED = 0; location.reload = () => { RELOADED++; };
       fetch = () => Promise.resolve({ok: true, json: async () => JSON.parse(JSON.stringify(D))});`);
@@ -689,7 +689,7 @@ module.exports = function register(ctx) {
     // 4. 首页 noHost 收口：② 无分配主机、不在共有池，但名下持有 1 台组内服务器时给明确提示（#212、#224）
     const fleetOnlySnap = {...JSON.parse(JSON.stringify(OVUM)), hosts: [], projects: [], pool: null};
     const hpFleet = page(accCtx(fleetOnlySnap, {...OWNER_ME, hosts: [], pools: [], pool_member: false}), "#/"); clean(hpFleet, "仅名下有组内服务器首页");
-    has(hpFleet, '你名下有 1 台组内服务器（当前暂未接入调度，可在<a href="#/fleet">平台服务器</a>查看）');
+    has(hpFleet, '你名下有 1 台组内服务器（当前暂未接入调度，可在<a href="#/hosts/scm">平台服务器</a>查看）');
     ok(!hpFleet.includes("你的账号还没有能用的主机"), "名下有组内服务器时不该再笼统说没有能用的主机");
     // 5. 首页 noHost 收口：③ 既无主机、不在池、名下也无组内服务器时保留原提示并补充加入共有池引导
     const emptySnap = {...JSON.parse(JSON.stringify(OVU)), hosts: [], projects: [], pool: null, fleet: null};
@@ -731,9 +731,9 @@ module.exports = function register(ctx) {
     ok(!hp.includes("你的账号还没有能用的主机"), "自动接入后不应出现无可用主机提示");
     has(hp, ">个人</span>"); has(hp, "node9（OWNER）");
     // 2. 「平台服务器」卡片与抽屉展示「已接入调度」、调度接入行、切为仅监控弹窗与 worker 节
-    const fl = page(UC, "#/fleet"); clean(fl, "#224 平台服务器卡片");
+    const fl = page(UC, "#/hosts/scm"); clean(fl, "#224 平台服务器卡片");
     has(fl, "已接入调度");
-    const drw = page(UC, "#/fleet/srv/srv-own"); clean(drw, "#224 服务器抽屉");
+    const drw = page(UC, "#/hosts/scm/srv/srv-own"); clean(drw, "#224 服务器抽屉");
     has(drw, "调度接入"); has(drw, "已接入本人调度（worker 运行中）"); has(drw, "切为仅监控"); has(drw, "<b>worker</b>"); has(drw, "#/host/srv-own");
     // 3. 「我的账号」页头保留紧凑数字摘要，不再重复「我的算力」表；在平台服务器抽屉操作切为仅监控
     const me = page(UC, "#/me"); clean(me, "#224/#756 我的账号瘦身");
@@ -742,7 +742,7 @@ module.exports = function register(ctx) {
     // 4. 在平台服务器抽屉点开弹窗并确认提交 POST api/fleet/manage（切为仅监控）
     run(UC, `POSTED = []; fetch = (u, o) => { POSTED.push([u, o?.body]); return Promise.resolve({ok: true, json: async () => ({id: "srv-own", on: false, msg: "已切为仅监控", manage: {on: false, auto: false, opt_out: true, hosted: false, account: "owner", can_toggle: true, worker_up: false, why: "已切为仅监控（不自动拉起 worker）"}})}); }; poll = () => {};`);
     await run(UC, 'manageAct("pick", {id: "srv-own", where: "drw"})');
-    const drwPop = page(UC, "#/fleet/srv/srv-own"); clean(drwPop, "#224 切为仅监控弹窗");
+    const drwPop = page(UC, "#/hosts/scm/srv/srv-own"); clean(drwPop, "#224 切为仅监控弹窗");
     has(drwPop, "容器内正在跑的任务不受影响"); has(drwPop, "确认切为仅监控");
     await run(UC, 'manageAct("go", {id: "srv-own", on: "0", where: "drw"})');
     ok(run(UC, 'POSTED.length === 1 && POSTED[0][0] === "api/fleet/manage" && JSON.parse(POSTED[0][1]).on === false'), "未正确发送 POST api/fleet/manage");
@@ -754,15 +754,15 @@ module.exports = function register(ctx) {
     const UC2 = accCtx(S2, {...U_ME, hosts: []});
     const hp2 = page(UC2, "#/"); clean(hp2, "#224 仅监控首页 noHost");
     has(hp2, "处于仅监控状态"); has(hp2, "一键重新接入本人调度");
-    has(page(UC2, "#/fleet"), "仅监控");
-    has(page(UC2, "#/fleet/srv/srv-own"), "接入调度");
+    has(page(UC2, "#/hosts/scm"), "仅监控");
+    has(page(UC2, "#/hosts/scm/srv/srv-own"), "接入调度");
     // 6. 管理员在组内页与抽屉可看到并代切换，恶意 why 必须转义
     const S3 = JSON.parse(JSON.stringify(OV));
     S3.fleet.servers.find(x => x.id === "srv-d").manage.why = "原因" + BAD;
     const AC = accCtx(S3, ADMIN_ME);
-    clean(page(AC, "#/fleet"), "#224 管理员组内页转义");
-    clean(page(AC, "#/fleet/srv/srv-d"), "#224 管理员抽屉转义");
-    has(page(AC, "#/fleet/srv/srv-d"), "接入调度");
+    clean(page(AC, "#/hosts/scm"), "#224 管理员组内页转义");
+    clean(page(AC, "#/hosts/scm/srv/srv-d"), "#224 管理员抽屉转义");
+    has(page(AC, "#/hosts/scm/srv/srv-d"), "接入调度");
     // 7. #236：manage 受阻（manual_stopped）与拉起失败（relaunch_failed）徽标、恢复拉起弹窗，以及他人 member_auto 不进管理员可用算力/adoptCard/regTo
     const S4 = JSON.parse(JSON.stringify(OV));
     S4.fleet.servers.find(x => x.id === "srv-d").manage = {
@@ -778,13 +778,13 @@ module.exports = function register(ctx) {
     S4.hosts.push(maOther);
     S4.regs.push({host: "srv-other-ma", label: "node9（ALICE）", state: "active", home: S4.regs[0].home, standalone: false, stale: false, queues: []});
     const AC4 = accCtx(S4, ADMIN_ME);
-    const fl4 = page(AC4, "#/fleet"); clean(fl4, "#236 组内页受阻与拉起失败徽标");
+    const fl4 = page(AC4, "#/hosts/scm"); clean(fl4, "#236 组内页受阻与拉起失败徽标");
     has(fl4, "接入受阻"); has(fl4, "拉起失败");
-    const drw4 = page(AC4, "#/fleet/srv/srv-d"); clean(drw4, "#236 手动停用抽屉含恢复拉起");
+    const drw4 = page(AC4, "#/hosts/scm/srv/srv-d"); clean(drw4, "#236 手动停用抽屉含恢复拉起");
     has(drw4, "已手动停用 worker"); has(drw4, "恢复拉起");
     run(AC4, `POSTED = []; fetch = (u, o) => { POSTED.push([u, o?.body]); return Promise.resolve({ok: true, json: async () => ({id: "srv-d", on: true, msg: "已重新接入", manage: {on: true, auto: true, opt_out: false, hosted: false, account: "person3", can_toggle: true, worker_up: false, state: "pending", blocked: false, why: "已接入本人调度（等待自动拉起 worker）"}})}); }; collectNow = () => {};`);
     await run(AC4, 'manageAct("pick", {id: "srv-d", where: "drw", k: "fman-drw-res"})');
-    has(page(AC4, "#/fleet/srv/srv-d"), "确认恢复拉起");
+    has(page(AC4, "#/hosts/scm/srv/srv-d"), "确认恢复拉起");
     await run(AC4, 'manageAct("go", {id: "srv-d", on: "1", where: "drw"})');
     ok(run(AC4, 'POSTED.length === 1 && POSTED[0][0] === "api/fleet/manage" && JSON.parse(POSTED[0][1]).on === true'), "#236 恢复拉起未提交 on:true");
     // 前端双保险：他人 member_auto 不出现在可用算力静态机列表、adoptCard、也不进 regTo
@@ -798,9 +798,9 @@ module.exports = function register(ctx) {
     has(alMan, "已手动停用"); ok(!alMan.includes("看板会自动拉起"), "手动停用不应提示自动拉起");
   });
   ta("overview", "#241/#395 补齐前端实用入口：我的 Colab 近期用量、本地工作盘清理、单机指令撤销与普通用户空态导航", async () => {
-    // 1. 「Colab」独立子页（#/fleet/colab）：复用唯一 myColabBody，无头 CLI 命令块已移除；「我的账号（#/me）」不再重复展示 Colab
-    const colabCtx = mkCtx(ovSrc, OV, {hash: "#/fleet/colab", filename: "overview.js", path: "/pfx/"});
-    const colabHtml = page(colabCtx, "#/fleet/colab");
+    // 1. 「Colab」独立子页（#/hosts/colab）：复用唯一 myColabBody，无头 CLI 命令块已移除；「我的账号（#/me）」不再重复展示 Colab
+    const colabCtx = mkCtx(ovSrc, OV, {hash: "#/hosts/colab", filename: "overview.js", path: "/pfx/"});
+    const colabHtml = page(colabCtx, "#/hosts/colab");
     clean(colabHtml, "Colab 独立子页");
     has(colabHtml, "我的 Colab"); has(colabHtml, "尚未同步余额");
     ok(!colabHtml.includes("默认关闭") && !colabHtml.includes("开启总览摘要"), "Colab 独立子页不应再显示手动开关与默认关闭字样");
@@ -909,7 +909,7 @@ module.exports = function register(ctx) {
     const E1 = mkCtx(ovSrc, emptySnap, {hash: "#/", filename: "overview.js", me: meEmpty});
     const h1 = page(E1, "#/");
     clean(h1, "普通用户有组员机空态");
-    has(h1, 'href="#/fleet">前往平台服务器</a>');
+    has(h1, 'href="#/hosts/scm">前往平台服务器</a>');
     has(h1, 'data-drw="#/ext/new">接入主机</button>');
     // 有项目但无主机（进入主机表空态行）
     emptySnap.projects = [OV.projects[0]];
@@ -917,7 +917,7 @@ module.exports = function register(ctx) {
     const h2 = page(E2, "#/");
     clean(h2, "普通用户主机表空态");
     has(h2, "当前没有可用主机");
-    has(h2, 'href="#/fleet">前往平台服务器</a>接入名下组员机');
+    has(h2, 'href="#/hosts/scm">前往平台服务器</a>接入名下组员机');
     has(h2, 'data-drw="#/ext/new">接入主机</button>');
     // 只读普通用户不显示接入主机
     const E3 = mkCtx(ovSrc, emptySnap, {hash: "#/", filename: "overview.js", me: {...meEmpty, write: false, scopes: ["read"]}});
@@ -979,7 +979,7 @@ module.exports = function register(ctx) {
     has(tokH, "一般无需手动新建", "令牌页应提示一般无需手动新建");
     const ovMeH = page(U, "#/me");
     ok(!ovMeH.includes("我的 Colab") && !ovMeH.includes("我的外部主机"), "#/me 收口后不应再包含 Colab 或外部主机区块");
-    const colabPageH = page(U, "#/fleet/colab");
+    const colabPageH = page(U, "#/hosts/colab");
     has(colabPageH, "我的 Colab", "Colab 独立子页应正常渲染");
     ok(!colabPageH.includes("开启总览摘要") && !colabPageH.includes("Google OAuth"), "Colab 独立子页已移除手动开关与冗余 OAuth 说明");
 
@@ -1229,25 +1229,24 @@ module.exports = function register(ctx) {
       alerts: [],
     };
     const U = accCtx(snap, P_ONLY);
-    // 1. 宽屏侧边栏：「接入与管理」分组下直接出现「共享盘」一级菜单项（与 Colab 额度并列）
+    // 1. 宽屏侧边栏：顶层核心区直接出现「主机」与「共享盘」一级入口（管理员与普通用户入口完全一致，#775）
     const sd = side(U);
-    has(sd, 'data-sec="manage"');
-    has(sd, 'href="#/fleet/colab"');
-    has(sd, 'href="#/fleet/disk"');
+    has(sd, 'href="#/hosts"');
+    has(sd, 'href="#/disk"');
     has(sd, ">共享盘<");
-    // 2. 移动端「更多」抽屉与「编辑底栏」候选：共享盘恰好各出现 1 次（不重复、不缺失）
+    // 2. 移动端「更多」抽屉与「编辑底栏」候选：共享盘恰好各出现 1 次（第一排直达、不重复、不缺失）
     const moreHtml = run(U, 'morePanel(route())');
-    const diskHrefCount = (moreHtml.match(/href="#\/fleet\/disk"/g) || []).length;
+    const diskHrefCount = (moreHtml.match(/href="#\/disk"/g) || []).length;
     ok(diskHrefCount === 1, `移动端更多抽屉共享盘应出现 1 次，实际 ${diskHrefCount} 次`);
-    const catDiskCount = run(U, 'tabbarCatalog(route()).filter(x => x.id === "fleet:disk").length');
-    ok(catDiskCount === 1, `移动端底栏候选 fleet:disk 应出现 1 次，实际 ${catDiskCount} 次`);
+    const catDiskCount = run(U, 'tabbarCatalog(route()).filter(x => x.id === "disk").length');
+    ok(catDiskCount === 1, `移动端底栏候选 disk 应出现 1 次，实际 ${catDiskCount} 次`);
     // 3. 共享盘页：账号名命中本人目录时正常显示；无目录时不再误报「尚未关联组内人员」
-    const dkHit = page(U, "#/fleet/disk"); clean(dkHit, "#549 账号名命中共享盘");
+    const dkHit = page(U, "#/disk"); clean(dkHit, "#549 账号名命中共享盘");
     has(dkHit, "本人目录"); has(dkHit, "pooluser/exp1");
     const emptyDiskSnap = JSON.parse(JSON.stringify(snap));
     emptyDiskSnap.disk.owners = [];
     delete emptyDiskSnap.disk.person;
-    const dkEmpty = page(accCtx(emptyDiskSnap, P_ONLY), "#/fleet/disk"); clean(dkEmpty, "#549 无目录空态");
+    const dkEmpty = page(accCtx(emptyDiskSnap, P_ONLY), "#/disk"); clean(dkEmpty, "#549 无目录空态");
     has(dkEmpty, "共享盘上暂无本人目录。");
     ok(!dkEmpty.includes("尚未关联组内人员"), "纯池用户共享盘空态不应误报尚未关联组内人员");
     // 4. 记录页：普通用户（fops().people 为空且 !f.who）隐藏空的「全部的人」下拉筛选框；带 ?who=xxx 时显示；管理员正常显示
