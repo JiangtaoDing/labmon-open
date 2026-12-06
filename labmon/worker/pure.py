@@ -440,33 +440,48 @@ def consumes(st, pid, project=None, whole=False):
     return sc[pid] is None or (not whole and project in sc[pid])
 
 
-def event_sched(now, lists, step, ev=(), end=None):
-    """“最早空出的领下一行”按离散事件推进（Graham 列表调度）的唯一实现：算力池共享清单的积压推演（forecast.backlog_sched，#671）
-    与临时实例 batch --par 的排队时刻（collect.ephemeral_plans，#684）都调它；worker 本机的推演（simulate）另按准入（admit）逐轮推，不走这里。
-    时钟从 now 起只停在事件时刻（堆里，同一时刻只停一次）：每个时刻按 lists 的顺序轮流让各条领一行（step(L, t, push) 领到返回 True），
-    直到这一时刻谁都领不到，再跳到下一个事件；push(时刻) 登记以后要再看的时刻（领到的那行跑完、依赖满足、资源空出）。
-    ev：开始时已知的事件时刻（在跑的跑完、各台空出）。lists 各项的 left 为还没排的（空了不再让它领）；都排完、没有事件或下一个超过 end 为止。"""
+def event_clock(now, tick, ev=(), end=None):
+    """离散事件时钟推进的唯一纯核心（Python 3.8）：按最小堆只停在事件时刻（同一时刻只停一次）。
+    - now：起始时刻；ev：初始已知未来事件时刻（忽略 None 与 <= now）；end：截止时刻（None 不限）；
+    - tick(t, push)：在时刻 t 执行一轮调度，可通过 push(e) 登记后续事件时刻（仅接受 > t）；
+      返回 False 表示全部待排工作已完成、提前结束，返回 True 表示继续推进到下一事件。
+    返回值：True 表示因下一事件超过 end 而截断（horizon 截断），False 表示已排完或无后续事件。"""
     heap = [e for e in set(ev) if e is not None and e > now]
     heapq.heapify(heap)
+    t = now
 
     def push(e):
         if e is not None and e > t:
             heapq.heappush(heap, e)
-    t = now
+
     while True:
+        if not tick(t, push):
+            return False
+        while heap and heap[0] <= t:
+            heapq.heappop(heap)
+        if not heap:
+            return False
+        if end is not None and heap[0] > end:
+            return True
+        t = heapq.heappop(heap)
+
+
+def event_sched(now, lists, step, ev=(), end=None):
+    """“最早空出的领下一行”按离散事件推进（Graham 列表调度）的唯一实现（复用 event_clock）：
+    算力池/域共享清单的积压推演（forecast.backlog_sched，#671）、临时实例 batch --par 的排队时刻（collect.ephemeral_plans，#684）
+    与调 par 提示的单时刻轮流放行（forecast.par_more，end=now）共用；worker 本机的推演（forecast.simulate）直接复用 event_clock。
+    时钟从 now 起只停在事件时刻（堆里，同一时刻只停一次）：每个时刻按 lists 的顺序轮流让各条领一行（step(L, t, push) 领到返回 True），
+    直到这一时刻谁都领不到，再跳到下一个事件；push(时刻) 登记以后要再看的时刻（领到的那行跑完、依赖满足、资源空出）。
+    ev：开始时已知的事件时刻（在跑的跑完、各台空出）。lists 各项的 left 为还没排的（空了不再让它领）；都排完、没有事件或下一个超过 end 为止。"""
+    def tick(t, push):
         moved = True
         while moved:
             moved = False
             for L in lists:
                 if L["left"] and step(L, t, push):
                     moved = True
-        if not any(L["left"] for L in lists):
-            return
-        while heap and heap[0] <= t:
-            heapq.heappop(heap)
-        if not heap or (end is not None and heap[0] > end):
-            return
-        t = heapq.heappop(heap)
+        return any(L["left"] for L in lists)
+    return event_clock(now, tick, ev, end)
 
 
 def backlog_host(cands, hyst):

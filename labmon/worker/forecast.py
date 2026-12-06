@@ -77,6 +77,23 @@ def card_cap_allowed(r, S, card_cap):
     return None, False
 
 
+def _stuck_reason(k, never, blocked, gang, on_dep, project, dep_keys, *, ext_unk=False, gang_why=None, fallback=None):
+    """推演（simulate 与 backlog_sched 共用）未排完车道的停滞原因归因与 on_dep 标记。"""
+    if on_dep is not None and (never["hold"] if never else blocked or gang):
+        on_dep[k] = (never or blocked or gang)["name"]
+    if never:
+        return "前面的占位任务不知道何时放行" if never["hold"] else "前面的 %s 不知道要跑多久（没估时也没有同类历史）" % never["name"]
+    if blocked:
+        return "%s 等的 %s 跑不成或不知道何时跑完" % (blocked["name"], _DP.dep_names(dep_keys, project))
+    if gang_why and gang:
+        return gang_why
+    if ext_unk:
+        return "共享清单在池内别的主机上认领着的行不知道何时跑完（所在主机失联或推演不出），占满了全池并行数"
+    if gang:
+        return "%s 是成组 %s 的，同组还排不上（凑不齐、成环，或别的主机上的成员说不出何时能放行）" % (gang["name"], gang["gang"])
+    return fallback
+
+
 def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None):
     """推演：从 now 起按 admit 的规则一轮轮放行（place，与真放行同一份），在跑的到预计结束时腾出资源、队列接着取下一个，直到排完或超出 horizon（秒）。
     只模拟显存（各卡按估计值记账；借来的主机上有停不了的保活的卡不放，同真放行）、内存、CPU（按估计核数记账）、独占（留卡与回填）、tag 上限、截止前的准入与公平份额；
@@ -133,6 +150,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         smemo[(r["key"], r["name"])] = (u, len(ends_at))
         return u
 
+    push_box = [None]
+
     def launch(r, cs):
         d = dur_on(r, S, cs)                      # 按开跑时那几张卡上的 labmon 任务数（含自己）取时长（#67）
         e = {"key": r["key"], "lane": r["lane"], "_i": r["_i"], "name": r["name"], "project": r["project"], "t0": t, "gpus": [c["uuid"] for c in cs],
@@ -147,6 +166,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         out.append(e)
         ends_at.append(e["t1"])
         put[r["lane"]].add(r["_i"])
+        if push_box[0] is not None and e["t1"] is not None:
+            push_box[0](e["t1"])
 
     rest_box = [()]
 
@@ -180,78 +201,97 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             gstuck[r["lane"]] = r
         return why, res
 
-    while True:
-        busy, wake, reqs = {}, [], []
-        for y in S["jobs"]:
-            busy[y.get("lane") or y["key"]] = busy.get(y.get("lane") or y["key"], 0) + 1
-        for q in queues:
-            k = q["key"]
-            gu = q.get("gpar_until")
-            gactive = gu is None or t < gu
-            eff_wpar = q.get("wpar") if gactive else None
-            eff_gpar = q.get("gpar") if gactive else None
-            if gu is not None and t < gu and (q.get("wpar") or q.get("gpar")) and len(put[k]) < len(q["jobs"]):
-                wake.append(gu)                   # 瞬态限流/暂缓加行在恢复点自动唤醒，避免把短期限流外推至全队列（#297）
-            xb = sum(1 for e in q.get("ext") or () if e is None or e > t)     # 共享清单别的主机认领着、还没跑完的行占着全池 par（#581）
-            wake += [e for e in q.get("ext") or () if e is not None and e > t and len(put[k]) < len(q["jobs"])]
-            win = [i for i in range(len(q["jobs"])) if i not in put[k]][:max(0, (eff_wpar or q.get("par") or 1) - busy.get(k, 0) - xb)]   # 窗口（同 next_jobs；wpar 为限流缩小的窗口上限）
-            if win:
-                blocked.pop(k, None)
-            for i in win:
-                r = dict(q["jobs"][i], key=_Q.run_key(q, q["jobs"][i]["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=since[k], allowed=q["allowed"],
-                         par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
-                         **({"cap_new": True} if q.get("cap_new") else {}))
-                r["charge"] = r["cards"] * (r["dur"] or 0.0) / 60
-                d = _DP.dep_end(_DP.dep_keys(r), t, ends, dead) if _DP.dep_keys(r) else None
-                if _DP.dep_keys(r) and d is None:     # 依赖满足不了或不知道何时满足：它占着窗口的这一格（串行清单就是停在它这里）
-                    blocked.setdefault(k, r)
-                elif d and d > t:                 # 依赖还没满足：不参加这一轮，到时再看
-                    wake.append(d)
-                else:
-                    if d:                         # 等依赖的时间不算排队（同真放行：依赖满足后才开始等）
-                        since[k] = r["since"] = max(r["since"], d)
-                    reqs.append(r)
-        last.update({r["lane"]: why for r, why, _ in _S.admit(reqs, focus, pol, used(), t, place_, shadow,
-                                                              before=lambda r, rest: rest_box.__setitem__(0, rest))})
-        # 成组：这一轮没重新留的（让位给屏障）放掉；本机的成员都留好了、别的主机上的预计都到点（at）了就一起开跑，没到点的到点再看（同 Worker.gang_commit）
-        S["gholds"] = {k: h for k, h in S["gholds"].items() if h["seen"] >= t}
-        for gk, g in sorted(gangs.items()):
-            loc = sorted(g["local"])
-            hs = [S["gholds"].get(k) for k, _ in loc]
-            if not loc or any(h is None or h["name"] != n for h, (_, n) in zip(hs, loc)):
-                continue
-            if g["at"] <= t:
-                for h in hs:
-                    del S["gholds"][h["key"]]
-                    launch(h["x"], h["cards"])
-            else:
-                wake.append(g["at"])
-        nxt = [y["t1"] for y in S["jobs"] if y["t1"] is not None] + wake
-        if not nxt or min(nxt) > now + horizon:
-            break
-        t = max(t, min(nxt))
-        done = [y for y in S["jobs"] if y["t1"] is not None and y["t1"] <= t]
-        S["jobs"] = [y for y in S["jobs"] if not (y["t1"] is not None and y["t1"] <= t)]
+    def release_done(cur_t):
+        nonlocal freed
+        done = [y for y in S["jobs"] if y["t1"] is not None and y["t1"] <= cur_t]
+        S["jobs"] = [y for y in S["jobs"] if not (y["t1"] is not None and y["t1"] <= cur_t)]
         freed = [[y["project"], y["name"]] for y in done if not y["hold"]]
         for y in done:
-            if (y.get("lane") or y["key"]) in since:
-                since[y.get("lane") or y["key"]] = t
+            lk = y.get("lane") or y["key"]
+            if lk in since:
+                since[lk] = cur_t
+
+    first_tick = [True]
+
+    def tick(cur_t, push):
+        nonlocal t
+        t = cur_t
+        push_box[0] = push
+        if first_tick[0]:
+            first_tick[0] = False
+        else:
+            release_done(t)
+        while True:
+            busy, reqs = {}, []
+            for y in S["jobs"]:
+                busy[y.get("lane") or y["key"]] = busy.get(y.get("lane") or y["key"], 0) + 1
+            for q in queues:
+                k = q["key"]
+                gu = q.get("gpar_until")
+                gactive = gu is None or t < gu
+                eff_wpar = q.get("wpar") if gactive else None
+                eff_gpar = q.get("gpar") if gactive else None
+                if gu is not None and t < gu and (q.get("wpar") or q.get("gpar")) and len(put[k]) < len(q["jobs"]):
+                    push(gu)                      # 瞬态限流/暂缓加行在恢复点自动唤醒，避免把短期限流外推至全队列（#297）
+                xb = sum(1 for e in q.get("ext") or () if e is None or e > t)     # 共享清单别的主机认领着、还没跑完的行占着全池 par（#581）
+                if len(put[k]) < len(q["jobs"]):
+                    for e in q.get("ext") or ():
+                        if e is not None and e > t:
+                            push(e)
+                win = [i for i in range(len(q["jobs"])) if i not in put[k]][:max(0, (eff_wpar or q.get("par") or 1) - busy.get(k, 0) - xb)]   # 窗口（同 next_jobs；wpar 为限流缩小的窗口上限）
+                if win:
+                    blocked.pop(k, None)
+                for i in win:
+                    r = dict(q["jobs"][i], key=_Q.run_key(q, q["jobs"][i]["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=since[k], allowed=q["allowed"],
+                             par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
+                             **({"cap_new": True} if q.get("cap_new") else {}))
+                    r["charge"] = r["cards"] * (r["dur"] or 0.0) / 60
+                    d = _DP.dep_end(_DP.dep_keys(r), t, ends, dead) if _DP.dep_keys(r) else None
+                    if _DP.dep_keys(r) and d is None:     # 依赖满足不了或不知道何时满足：它占着窗口的这一格（串行清单就是停在它这里）
+                        blocked.setdefault(k, r)
+                    elif d and d > t:                 # 依赖还没满足：不参加这一轮，到时再看
+                        push(d)
+                    else:
+                        if d:                         # 等依赖的时间不算排队（同真放行：依赖满足后才开始等）
+                            since[k] = r["since"] = max(r["since"], d)
+                        reqs.append(r)
+            last.update({r["lane"]: why for r, why, _ in _S.admit(reqs, focus, pol, used(), t, place_, shadow,
+                                                                  before=lambda r, rest: rest_box.__setitem__(0, rest))})
+            # 成组：这一轮没重新留的（让位给屏障）放掉；本机的成员都留好了、别的主机上的预计都到点（at）了就一起开跑，没到点的到点再看（同 Worker.gang_commit）
+            S["gholds"] = {k: h for k, h in S["gholds"].items() if h["seen"] >= t}
+            for gk, g in sorted(gangs.items()):
+                loc = sorted(g["local"])
+                hs = [S["gholds"].get(k) for k, _ in loc]
+                if not loc or any(h is None or h["name"] != n for h, (_, n) in zip(hs, loc)):
+                    continue
+                if g["at"] <= t:
+                    for h in hs:
+                        del S["gholds"][h["key"]]
+                        launch(h["x"], h["cards"])
+                else:
+                    push(g["at"])
+            if not any(len(put[q["key"]]) < len(q["jobs"]) for q in queues):
+                return False
+            # 开始时已超时的在跑任务（t1 <= now）或刚放行的 0 时长/已就绪占位任务（t1 <= t）：在当前时刻立刻释放并重排
+            if not any(y["t1"] is not None and y["t1"] <= t for y in S["jobs"]):
+                return True
+            release_done(t)
+
+    ev0 = [y["t1"] for y in S["jobs"] if y["t1"] is not None]
+    hit_end = _P.event_clock(now, tick, ev0, now + horizon)
     never = {y.get("lane") or y["key"]: y for y in S["jobs"] if y["t1"] is None}       # 排上了但不知道何时结束的：它那条队列的后面排不上
     unknown = "、".join(y["name"] for y in never.values() if not y["hold"])
     stuck = {}
     for q in queues:
         if len(put[q["key"]]) >= len(q["jobs"]):
             continue
-        y, b, g = never.get(q["key"]), blocked.get(q["key"]), gstuck.get(q["key"])
-        if on_dep is not None and (y["hold"] if y else b or g):
-            on_dep[q["key"]] = (y or b or g)["name"]
-        xu = None in (q.get("ext") or ())
-        stuck[q["key"]] = ("前面的占位任务不知道何时放行" if y["hold"] else "前面的 %s 不知道要跑多久（没估时也没有同类历史）" % y["name"]) if y \
-            else "%s 等的 %s 跑不成或不知道何时跑完" % (b["name"], _DP.dep_names(_DP.dep_keys(b), b["project"])) if b \
-            else "共享清单在池内别的主机上认领着的行不知道何时跑完（所在主机失联或推演不出），占满了全池并行数" if xu and not put[q["key"]] \
-            else "%s 是成组 %s 的，同组还排不上（凑不齐、成环，或别的主机上的成员说不出何时能放行）" % (g["name"], g["gang"]) if g \
-            else "等 %s 腾出资源，它不知道要跑多久" % unknown if unknown and stuck_res.get(q["key"]) else \
-            "推演到 %d 天后还没轮到" % (horizon / 86400) if nxt else "一直排不上，" + last.get(q["key"], "原因不明")
+        k = q["key"]
+        y, b, g = never.get(k), blocked.get(k), gstuck.get(k)
+        fallback = ("等 %s 腾出资源，它不知道要跑多久" % unknown if unknown and stuck_res.get(k)
+                    else "推演到 %d 天后还没轮到" % (horizon / 86400) if hit_end
+                    else "一直排不上，" + last.get(k, "原因不明"))
+        stuck[k] = _stuck_reason(k, y, b, g, on_dep, b["project"] if b else q["project"], _DP.dep_keys(b) if b else (),
+                                 ext_unk=(None in (q.get("ext") or ()) and not put[k]), fallback=fallback)
     return out, stuck
 
 
@@ -476,15 +516,12 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         L, never, k = s["L"], s["never"], s["L"]["key"]
         b = None if s["blocked"] is None else L["jobs"][s["blocked"]]
         g = None if s["gang"] is None else L["jobs"][s["gang"]]
-        if on_dep is not None and (never["hold"] if never else b or g):
-            on_dep[k] = (never or b or g)["name"]
-        stuck[k] = ("前面的占位任务不知道何时放行" if never["hold"] else "前面的 %s 不知道要跑多久（没估时也没有同类历史）" % never["name"]) if never \
-            else "%s 等的 %s 跑不成或不知道何时跑完" % (b["name"], _DP.dep_names(s["dk"][s["blocked"]], L["project"])) if b \
-            else "%s 是成组 %s 的：共享清单的积压不排成组的行（交给算力池的清单不收 gang=，成组的放到固定主机上跑）" % (g["name"], g["gang"]) if g \
-            else "共享清单在池内别的主机上认领着的行不知道何时跑完（所在主机失联或推演不出），占满了全池并行数" \
-            if any(x[2] is None for x in s["run"]) and len(s["left"]) == len(L["jobs"]) \
-            else "领这条共享清单的主机都没报能接多少（还是旧版 worker，或都被临时指令挡住）" if not s["hosts"] \
-            else "推演到 %d 天后还没轮到%s" % (horizon / 86400, "（最后一次：%s）" % s["why"] if s["why"] else "")
+        g_why = ("%s 是成组 %s 的：共享清单的积压不排成组的行（交给算力池的清单不收 gang=，成组的放到固定主机上跑）" % (g["name"], g["gang"])) if g else None
+        fallback = ("领这条共享清单的主机都没报能接多少（还是旧版 worker，或都被临时指令挡住）" if not s["hosts"]
+                    else "推演到 %d 天后还没轮到%s" % (horizon / 86400, "（最后一次：%s）" % s["why"] if s["why"] else ""))
+        stuck[k] = _stuck_reason(k, never, b, g, on_dep, L["project"], s["dk"][s["blocked"]] if b else (),
+                                 ext_unk=(any(x[2] is None for x in s["run"]) and len(s["left"]) == len(L["jobs"])),
+                                 gang_why=g_why, fallback=fallback)
     return out, stuck
 
 
@@ -661,34 +698,35 @@ class ForecastMixin:
         快照只会越放越满，同一类行（spec_key，加上项目与能用的卡）放不下一次就不再问 place（同 backlog_sched 的放不下缓存）。"""
         S = dict(S0, jobs=list(S0["jobs"]), holds=dict(S0.get("holds") or {}), gholds=dict(S0.get("gholds") or {}), cut=self.cutoff())   # S0 是 snapshot 加这一轮的 gp
         solo = {}
-        rows = {k: self.par_rows(q) for k, q in full.items()}
+        items = [{"k": k, "q": full[k], "left": self.par_rows(full[k])}
+                 for k in sorted(full, key=lambda k: (full[k]["since"], k))]
         out = {k: 0 for k in full}
         bad = set()
-        go = True
-        while go:
-            go = False
-            for k in sorted(full, key=lambda k: (full[k]["since"], k)):
-                q = full[k]
-                while rows[k]:
-                    x = rows[k].pop(0)
-                    hint = x["src" if x["ngpu"] > 0 else "ram_src"] == "提示值"
-                    al = _S.solo_cards(S, x, hint, q["allowed"] if x["ngpu"] <= 0 else [i for i in spare if q["allowed"] is None or i in q["allowed"]], solo)
-                    if (x["ngpu"] <= 0 and hot) or al == []:
-                        continue
-                    sk = (spec_key(x), q["project"], None if al is None else tuple(al))
-                    if sk in bad:
-                        continue
-                    y = dict(x, key=_Q.run_key(q, x["name"]), lane=k, project=q["project"], allowed=al)
-                    cs, _, _ = _S.place(y, S, now)
-                    if cs is None:
-                        bad.add(sk)
-                        continue
-                    S["jobs"].append(_S.acct_job(y, cs, now, None, S["cpu_cap"], _S.snap_ngpus(S)))
-                    if hint:
-                        _S.solo_note(solo, x, cs, x["name"])
-                    out[k] += 1
-                    go = True
-                    break
+
+        def step(item, cur_t, _push):
+            k, q = item["k"], item["q"]
+            while item["left"]:
+                x = item["left"].pop(0)
+                hint = x["src" if x["ngpu"] > 0 else "ram_src"] == "提示值"
+                al = _S.solo_cards(S, x, hint, q["allowed"] if x["ngpu"] <= 0 else [i for i in spare if q["allowed"] is None or i in q["allowed"]], solo)
+                if (x["ngpu"] <= 0 and hot) or al == []:
+                    continue
+                sk = (spec_key(x), q["project"], None if al is None else tuple(al))
+                if sk in bad:
+                    continue
+                y = dict(x, key=_Q.run_key(q, x["name"]), lane=k, project=q["project"], allowed=al)
+                cs, _, _ = _S.place(y, S, cur_t)
+                if cs is None:
+                    bad.add(sk)
+                    continue
+                S["jobs"].append(_S.acct_job(y, cs, cur_t, None, S["cpu_cap"], _S.snap_ngpus(S)))
+                if hint:
+                    _S.solo_note(solo, x, cs, x["name"])
+                out[k] += 1
+                return True
+            return False
+
+        _P.event_sched(now, items, step, end=now)
         return out
 
     def par_hints(self, now, full, more, shq, speers, out, rerun):

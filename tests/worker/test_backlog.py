@@ -282,9 +282,61 @@ class EventSchedTest(UnitBase):
 
     def test_end_and_empty(self):
         n = []
-        self.m.event_sched(T, [{"left": [1]}], lambda L, t, push: n.append(t) or False, [T + 60, T + 7200], end=T + 3600)
+        hit = self.m.event_sched(T, [{"left": [1]}], lambda L, t, push: n.append(t) or False, [T + 60, T + 7200], end=T + 3600)
+        self.assertTrue(hit)
         self.assertEqual(n, [T, T + 60])                                                # 超过 end 的事件不再推
-        self.m.event_sched(T, [{"left": []}], lambda *a: self.fail("没有要排的不调 step"), [T + 60])
+        hit2 = self.m.event_sched(T, [{"left": []}], lambda *a: self.fail("没有要排的不调 step"), [T + 60])
+        self.assertFalse(hit2)
+
+    def test_event_clock_bounds_and_dedup(self):
+        # 同一时刻重复事件只停一次，过期/None 事件自动忽略；返回值精确区分 horizon 截断与正常结束
+        seen = []
+
+        def tick(t, push):
+            seen.append(t)
+            if t == T:
+                push(None)
+                push(T)
+                push(T - 10)
+                push(T + 120)
+                push(T + 120)
+                push(T + 500)
+            return True
+
+        hit = self.m.event_clock(T, tick, [None, T - 5, T, T + 60, T + 60], end=T + 300)
+        self.assertTrue(hit)
+        self.assertEqual(seen, [T, T + 60, T + 120])
+
+        # tick 返回 False 时提前终止，不再消费后续事件
+        early = []
+        hit2 = self.m.event_clock(T, lambda t, push: early.append(t) or False, [T + 60, T + 120], end=T + 300)
+        self.assertFalse(hit2)
+        self.assertEqual(early, [T])
+
+    def test_simulate_overdue_zero_dur_and_horizon(self):
+        # simulate 复用 event_clock 后：开始时已超时的在跑任务（t1 <= now）、0 时长任务在同一时刻释放并接着排，超 horizon 正确归因
+        w = self.w
+        w.info = {"gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 40960.0}],
+                  "mem": {"limit": 128.0, "anon": 0.0}, "cpu_quota": 8.0}
+        w.cpu_n = 2
+        S = w.snapshot({})
+        S["jobs"] = [{"key": "run0", "lane": "run0", "name": "old", "project": "pa", "t0": T - 600, "t1": T - 30,
+                      "gpus": ["GPU-a"], "vram": {"GPU-a": 35000.0}, "ram": 4.0, "cpu": 2.0, "ngpu": 1,
+                      "excl": None, "tag": None, "hold": False, "cards": 1.0}]
+        q = {"key": "q1", "kind": "queue", "project": "pa", "allowed": None, "since": T - 60,
+             "jobs": [row("z0", 0, vram=20.0), row("j1", 30, vram=20.0)]}
+        out, stuck = self.m.simulate(T, S, [q], set(), horizon=3600)
+        self.assertEqual(stuck, {})
+        self.assertEqual([(e["name"], e["t0"], e["t1"]) for e in out], [("z0", T, T), ("j1", T, T + 1800)])
+        self.assertEqual(out[0]["after"], [["pa", "old"]])
+
+        # 在跑任务超过 horizon 才结束：返回“推演到 X 天后还没轮到”而非“一直排不上”
+        S2 = dict(S, jobs=[dict(S["jobs"][0], t1=T + 90000)])
+        q2 = {"key": "q2", "kind": "queue", "project": "pa", "allowed": None, "since": T,
+              "jobs": [row("wait1", 30, vram=20.0)]}
+        out2, stuck2 = self.m.simulate(T, S2, [q2], set(), horizon=86400)
+        self.assertEqual(out2, [])
+        self.assertIn("推演到 1 天后还没轮到", stuck2["q2"])
 
 
 class BacklogForecastTest(UnitBase):
