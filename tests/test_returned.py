@@ -322,7 +322,7 @@ class WaitGoneTest(IdleCheckTest):
 
 
 class ProbeDownTest(Base):
-    """项目页的掉线判定与工作台同一处（health.link_step）：探针连不上要连续至少 2 次、持续 DOWN_S 秒才报 ssh_fail；
+    """项目页的掉线判定与工作台同一处（health.link_step）：探针连不上要连续至少 2 次、持续 DOWN_S 秒才报 host_down；
     本机不在内网那轮不计；连上了就清掉。"""
 
     def build(self, ok: bool, lan: dict | None = None) -> dict:
@@ -351,10 +351,10 @@ class ProbeDownTest(Base):
         self.assertEqual(self.build(False)["alerts"], [])                                       # 第 2 次但没到 DOWN_S
         self.age(DOWN_S)
         snap = self.build(False)
-        self.assertEqual([(a["key"], a["to"]) for a in snap["alerts"]], [("ssh_fail:h", "user")])   # 连不上只有用户能处理（#142）
-        self.assertIn("探针连续失败 3 次", snap["alerts"][0]["msg"])
+        self.assertEqual([(a["key"], a["to"]) for a in snap["alerts"]], [("host_down:h", "user")])   # 连不上只有用户能处理（#142、#715）
+        self.assertIn("SSH 探针连续失败 3 次", snap["alerts"][0]["msg"])
         self.assertEqual(self.state()["fails"], 3)
-        self.assertEqual(self.build(False)["alerts"][0]["key"], "ssh_fail:h")                   # 一直连不上：告警一直在
+        self.assertEqual(self.build(False)["alerts"][0]["key"], "host_down:h")                   # 一直连不上：告警一直在
         snap = self.build(True)
         self.assertEqual(snap["alerts"], [])                                                    # 连上：清掉
         st = self.state()
@@ -697,9 +697,9 @@ class RegLanesTest(Base):
         cfg = self.cfg()
         C.collect(cfg)
         ov = self.d / "ov.json"
-        save_json(ov, {"wake": [{"key": "borrow_due:here", "projects": None, "host": "here", "msg": "要还"},
-                                {"key": "borrow_due:x", "projects": None, "host": "x", "msg": "别的主机"}]})
-        self.assertEqual(wait_check(cfg, PJ.out_dir("p1"), self.d / "w.json", ov), {"borrow_due:here": "要还"})
+        save_json(ov, {"wake": [{"key": "host_expiring:here", "projects": None, "host": "here", "msg": "要还"},
+                                {"key": "host_expiring:x", "projects": None, "host": "x", "msg": "别的主机"}]})
+        self.assertEqual(wait_check(cfg, PJ.out_dir("p1"), self.d / "w.json", ov), {"host_expiring:here": "要还"})
 
     def test_reg_queues_order_keep_and_duplicates(self):
         cfg = self.cfg(f'[[queues]]\nid = "q"\nhost = "here"\nroot = "{self.root}"\njobs = "jobs/q.txt"\n'

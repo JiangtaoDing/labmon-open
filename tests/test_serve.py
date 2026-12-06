@@ -217,7 +217,7 @@ class TellTest(unittest.TestCase):
         out.mkdir()
         save_json(out / "snapshot.json", {"generated": now, "alerts": [{"key": "failed:j", "msg": "任务失败"}], "hosts": []})
         ov, sf = self.d / "ov.json", self.d / "w.json"
-        save_json(ov, {"wake": w + [{"key": "borrow_due:x", "projects": None, "host": "x", "msg": "要还"}]})
+        save_json(ov, {"wake": w + [{"key": "host_expiring:x", "projects": None, "host": "x", "msg": "要还"}]})
         self.assertEqual(wait_check(cfg, out, sf, ov), {"failed:j": "任务失败", w[0]["key"]: m})       # 不按主机定向：项目快照里没有那台照样报
         self.assertEqual(wait_check(cfg, out, sf, ov), {})                                         # 只报一次
         # check：只列 wait 还没报过的页面改动，记成已报（别的告警的记账不动）
@@ -3519,8 +3519,8 @@ class WaitTest(unittest.TestCase):
             self.assertEqual(list(wait()), ["collector_stale"])            # 过了 6 小时再出现照报
 
     def test_user_only_and_rewake(self):
-        """#88：只给用户的告警（ssh_fail:）不叫醒会话；报过的消失后 REWAKE_S 内再出现不叫醒、过了再报；
-        failed: 每次出现都报（删了 .failed 重跑又失败）。旧代码：ssh_fail 照报，消失再出现都再叫醒。"""
+        """#88/#715：只给用户的告警（常驻主机 host_down:）不叫醒会话；报过的消失后 REWAKE_S 内再出现不叫醒、过了再报；
+        failed: 每次出现都报（删了 .failed 重跑又失败）。"""
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             (d / "m.toml").write_text(f'out_dir = "{d}"\n')
@@ -3530,12 +3530,12 @@ class WaitTest(unittest.TestCase):
             def wait(*alerts):
                 save_json(d / "snapshot.json", {"generated": time.time(), "alerts": [{"key": k, "to": to, "msg": k} for k, to in alerts]})
                 return sorted(wait_check(cfg, d, sf, d / "overview.json"))
-            self.assertEqual(wait(("ssh_fail:a", "user"), ("disk:x", "both"), ("no_work", "agent"), ("failed:j", "agent")),
+            self.assertEqual(wait(("host_down:a", "user"), ("disk:x", "both"), ("no_work", "agent"), ("failed:j", "agent")),
                              ["disk:x", "failed:j", "no_work"])
-            self.assertEqual(wait(("ssh_fail:a", "user"), ("no_work", "agent")), [])               # disk、failed 消失；no_work 还在
+            self.assertEqual(wait(("host_down:a", "user"), ("no_work", "agent")), [])               # disk、failed 消失；no_work 还在
             self.assertEqual(wait(("disk:x", "both"), ("no_work", "agent"), ("failed:j", "agent")), ["failed:j"])   # disk 6 小时内回来：不报
             st = json.loads(sf.read_text())
-            self.assertNotIn("ssh_fail:a", st["reported"])
+            self.assertNotIn("host_down:a", st["reported"])
             old = {k: v - W.REWAKE_S - 1 for k, v in st["last"].items()}
             sf.write_text(json.dumps(dict(st, reported=[], last=old)))
             self.assertEqual(wait(("disk:x", "both"), ("no_work", "agent")), ["disk:x", "no_work"])    # 过了 REWAKE_S：照报

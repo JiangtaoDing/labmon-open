@@ -496,7 +496,7 @@ class LocalQueueTest(unittest.TestCase):
         self.assertEqual(_new_alerts(sf, alerts([], [other]), t + 1500), ["cpu_high:name:sm"])
 
     def test_borrow_cut_alert(self):
-        """借来的主机上队首被约定归还挡住（borrow.check 在全局快照里给的 late 非空）：报 borrow_cut:<车道>，写主机全名、车道名与还剩几个任务；
+        """借来的主机上队首被约定归还挡住（borrow.check 在全局快照里给的 late 非空）：报 host_cut:<车道>，写主机全名、车道名与还剩几个任务；
         自用主机被续租截止挡住的（没有 borrow）不报；约定延长、跑得完了（不再 held）就消失；归还后交给 returned_unfinished，不再报它。"""
         root, out = self.d / "proj", PJ.out_dir("out")
         make_queue(root, dead_pid(), self.cur.pid)
@@ -521,21 +521,21 @@ class LocalQueueTest(unittest.TestCase):
         say = "截止取的是 EVA 的租期 11-08 19:00 到期，提前 1 小时，延长约定推不迟它，由实验会话换到别的在用主机"         # late_do(user=True) 给的
         snap = status("deadline", {"holder": "EVA", "late": late, "late_do": do, "late_say": say})
         al = {a["key"]: a["msg"] for a in snap["alerts"]}
-        self.assertIn("borrow_cut:q:here", al)
-        self.assertIn("本机（借 EVA） 车道 1 训练方 还有 3 个任务不会在这台放行", al["borrow_cut:q:here"])
-        self.assertIn(why, al["borrow_cut:q:here"])
-        self.assertTrue(al["borrow_cut:q:here"].endswith("；" + do))                 # 怎么办的那句只由 borrow.late_do 生成
+        self.assertIn("host_cut:q:here", al)
+        self.assertIn("本机（借 EVA） 车道 1 训练方 还有 3 个任务不会在这台放行", al["host_cut:q:here"])
+        self.assertIn(why, al["host_cut:q:here"])
+        self.assertTrue(al["host_cut:q:here"].endswith("；" + do))                 # 怎么办的那句只由 borrow.late_do 生成
         # 两边都要（#142）：会话那份写操作，页面上给用户的写人话（late_say）
-        bc = next(a for a in snap["alerts"] if a["key"] == "borrow_cut:q:here")
+        bc = next(a for a in snap["alerts"] if a["key"] == "host_cut:q:here")
         self.assertEqual(bc["to"], "both")
-        self.assertEqual(C.user_alerts(snap["alerts"]), [al["borrow_cut:q:here"][:-len(do)] + say])
+        self.assertEqual(C.user_alerts(snap["alerts"]), [al["host_cut:q:here"][:-len(do)] + say])
         self.assertEqual(snap["lanes"][0]["paused"], why)                       # 照旧按暂停算，不报空转
-        self.assertNotIn("borrow_cut:q:here", [a["key"] for a in status("deadline", None)["alerts"]])                   # 续租截止
-        self.assertNotIn("borrow_cut:q:here", [a["key"] for a in status("deadline", {"holder": "EVA", "late": []})["alerts"]])   # 续租截止更早
-        self.assertNotIn("borrow_cut:q:here", [a["key"] for a in status(None, {"holder": "EVA", "late": late})["alerts"]])  # 跑得完了
+        self.assertNotIn("host_cut:q:here", [a["key"] for a in status("deadline", None)["alerts"]])                   # 续租截止
+        self.assertNotIn("host_cut:q:here", [a["key"] for a in status("deadline", {"holder": "EVA", "late": []})["alerts"]])   # 续租截止更早
+        self.assertNotIn("host_cut:q:here", [a["key"] for a in status(None, {"holder": "EVA", "late": late})["alerts"]])  # 跑得完了
         ret = status("deadline", {"holder": "EVA", "late": late}, returned=parse_time("2026-11-08 18:00"))["alerts"]
         keys = [a["key"] for a in ret]
-        self.assertNotIn("borrow_cut:q:here", keys)
+        self.assertNotIn("host_cut:q:here", keys)
         self.assertIn(f"returned_unfinished:q:here:{int(parse_time('2026-11-08 18:00'))}", keys)   # 带主机与归还时刻（#129）
         ru = next(a for a in ret if a["key"].startswith("returned_unfinished:q:here:"))       # 两边都要：用户在「管理」里换主机，会话 worker add
         self.assertEqual(ru["to"], "both")
@@ -577,9 +577,9 @@ class LocalQueueTest(unittest.TestCase):
                        ({"held": "drain", "ovr": [{"kind": "drain", "target": "here", "t": t0 - 60}]}, False),
                        ({"held": "drain", "ovr": [{"kind": "drain", "target": "here", "t": t0 + 600}]}, True)],
             "returned_unfinished:": [({"returned": t0 - 3600}, True), ({}, False), ({"returned": t0 - 3600}, False), ({"returned": t0 + 600}, True)],
-            "borrow_cut:": [({"held": "deadline", "borrow": {"holder": "EVA", "since": t0 - 7200, "late": late}}, True), ({}, False),
-                            ({"held": "deadline", "borrow": {"holder": "EVA", "since": t0 - 7200, "late": late}}, False),
-                            ({"held": "deadline", "borrow": {"holder": "EVA", "since": t0 + 300, "late": late}}, True)],
+            "host_cut:": [({"held": "deadline", "borrow": {"holder": "EVA", "since": t0 - 7200, "late": late}}, True), ({}, False),
+                          ({"held": "deadline", "borrow": {"holder": "EVA", "since": t0 - 7200, "late": late}}, False),
+                          ({"held": "deadline", "borrow": {"holder": "EVA", "since": t0 + 300, "late": late}}, True)],
         }
         for kind, seq in steps.items():
             sf = self.d / f"w-{kind[:-1]}.json"

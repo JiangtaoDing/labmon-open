@@ -525,7 +525,7 @@ class Project(_Collector):
         同一条（按 key）一直在、或消失不到 PUSH_AGAIN_S 又出现的不重推；服务重启后的第一轮只记不推。返回推了的文字（测试看）。
         wait_gone 在推送宽限内（waits.push_held，#669）的先不推也不记：页面上照样列出，满宽限还在才推。"""
         t = time.time() if t is None else t
-        cur = [(k, m) for k, m in C.user_alerts(alerts, keys=True) if not k.startswith("ssh_fail:") and not WT.push_held(k, t)]
+        cur = [(k, m) for k, m in C.user_alerts([x for x in alerts if not C.is_host_link_down(x)], keys=True) if not WT.push_held(k, t)]
         first, seen = self.pushed is None, {k: v for k, v in (self.pushed or {}).items() if v > t - PUSH_AGAIN_S}
         new = [m for k, m in cur if k not in seen]
         self.pushed = seen | {k: t for k, _ in cur}
@@ -590,7 +590,7 @@ class Overview(_Collector):
                         "owner": U.owner_of(p.id),       # 项目主人（#167；为空、账号已删的归管理员）：「管理」抽屉的「主人」一行
                         # 给用户的告警（C.user_alerts：只给实验会话的不算，#142）；工作台总览列出、算进告警数，连不上工作台自己报，不重复
                         "alerts": len(C.user_alerts(s.get("alerts", []))),
-                        "alert_msgs": C.user_alerts([x for x in s.get("alerts", []) if not x["key"].startswith("ssh_fail:")])[:8],
+                        "alert_msgs": C.user_alerts([x for x in s.get("alerts", []) if not C.is_host_link_down(x)])[:8],
                         "generated": s.get("generated"),
                         "no_work_since": s.get("no_work_since"),
                         # 运行中任务的进度与预计结束（项目看板按日志算好的），工作台按任务名对上

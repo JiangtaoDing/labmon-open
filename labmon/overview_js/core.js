@@ -147,7 +147,7 @@ function projCell(j, {title = false} = {}) {
 
 // 一台主机的告警（页面上现算，不进 labmon wait）：[{to, msg}]，to 给谁看同项目告警（#142，common.js 的 forUser、forAgent、alertBox）。
 // 依赖等不来、因 CPU 被挡是实验会话的事（项目告警 dep:、cpu: 已送到会话），只折在主机页「给实验会话的提示」里；其余要用户看。
-// 借来的约定挡住两边都要：这里写给用户的那句（borrow.late_say），会话的那份在项目告警 borrow_cut 里
+// 借来的约定挡住两边都要：这里写给用户的那句（borrow.late_say），会话的那份在项目告警 host_cut 里
 function alertsOf(h) {
   const out = [], add = (to, msg) => out.push({to, msg});
   if (h.ephemeral) return out;                   // 主机里的临时实例都在线；意外掉线的提示随刚结束的记录出（endedAlerts，#677）

@@ -9,8 +9,8 @@ module.exports = function register(ctx) {
   t("project", "正常快照渲染不报错、不漏 NaN/undefined，各块都在", () => {
     P = ctx.P = pjCtx(PJ, EVN); const h = app(P); clean(h, "项目页");
     for (const s of ["全部完成", "车道 1", "车道 2", "借 OWNER", "任务明细（12）", "alpha_*", "评估", "投稿截止", "<svg"]) has(h, s);
-    has(h, "车道 2 还有 2 个任务不会在这台放行");                          // collect 的 borrow_cut 告警照常列在告警栏
-    // 告警给谁看（#142）：红框与条数只算给用户的（borrow_cut 两边都要，列给用户的那句）；失败、空转、调 par 提示只给实验会话，
+    has(h, "车道 2 还有 2 个任务不会在这台放行");                          // collect 的 host_cut 告警照常列在告警栏
+    // 告警给谁看（#142）：红框与条数只算给用户的（host_cut 两边都要，列给用户的那句）；失败、空转、调 par 提示只给实验会话，
     // 收在红框下面默认折叠的「给实验会话的提示」里，不算告警数
     const box = h.slice(h.indexOf('<div class="alerts">'), h.indexOf("</div></div>", h.indexOf('<div class="alerts">')));
     has(box, "由实验会话换到别的在用主机", "红框里是给用户的那句（late_say）"); ok(!box.includes("labmon worker add"), "红框里不该有给会话的命令：" + box);

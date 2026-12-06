@@ -99,7 +99,7 @@
    labmon colab keepalive -s session-1 --pid <launch 打出的 PID> --project proj-a --host-id colab-l4-01
    labmon wait --project proj-a --job exp1_s0
    ```
-   - **为什么要保活**：脱离 kernel 启动后再没有 `colab exec`，即使 GPU 满载、心跳正常，Colab 也可能约 20 分钟后判 kernel 闲置回收实例（约 3 分钟后看板报 `ephemeral_down:`）。`keepalive` 每 5 分钟（`--every`，下限 60 秒）发一条短 exec 查远端 labmon 进程在不在，这条 exec 本身就让 kernel 保持活跃；每 15 分钟顺带 `labmon colab sync` 一次，余额撑不住时看板报 `colab_budget:`。
+   - **为什么要保活**：脱离 kernel 启动后再没有 `colab exec`，即使 GPU 满载、心跳正常，Colab 也可能约 20 分钟后判 kernel 闲置回收实例（约 3 分钟后看板报 `host_down:`）。`keepalive` 每 5 分钟（`--every`，下限 60 秒）发一条短 exec 查远端 labmon 进程在不在，这条 exec 本身就让 kernel 保持活跃；每 15 分钟顺带 `labmon colab sync` 一次，余额撑不住时看板报 `colab_budget:`。
    - 远端进程退出（跑完、交棒或被远程停止）它就退出 0；连续 3 次连不上远端时查看板：这台已释放算正常结束（退出 0），否则退出 3 并提示用 `labmon colab stop` 核对止损。
    - `--keep-vm` 交棒：首条进程退出后保活就停（交棒等待缺省 600 秒，短于空闲回收）；下一条同 `--host-id` 任务再 `launch` + `keepalive`。
    - 任务结束、异常退出或 `labmon wait` 返回后，确认 `keepalive` 已自行退出（没退就停掉），再按步骤 6 收尾。
@@ -125,8 +125,8 @@
    - 收到远程 `stop` 时同 `attach` 先 `SIGTERM`、超过 `--grace` 再 `SIGKILL`，并一律在本机 `colab stop` 释放实例；`--stop-vm` 让目标自然退出后也释放。远端连续探测失败到 `--max-probe-fails`（缺省 10 次）后退出码 3（不报 `closing`，由看板按 `ttl_s` 报断连）；本机 Ctrl+C 只脱离中继，不停远端训练。
 
 ### 步骤 6：断连续跑、远程停机与收尾
-1. **断连、被回收后续跑**：超过 180 秒没心跳，看板标 `down`、把残留的 `running` 结转 `failed`，报 `ephemeral_down:`（带 `artifact_dir`）唤醒 `labmon wait`。开新实例、接好存储、核对 `<artifact_dir>/ckpt.pt` 完整后，用相同 `--job` / `--artifact-dir` 加 `--resume` 续跑。
-2. **24 小时上限**：看板为在线临时实例画 `started_at + 24h` 参考释放线。连续运行满 22 小时，或在跑任务按估算会越过这条线时，报 `ephemeral_ttl_warn:<主机>:<实例>`（同时推给会话与用户）：立即确认 checkpoint 已原子同步到 Drive，不在这台再开新任务，准备新实例续跑。多任务、多 seed 循环在开下一个前查剩余窗口，不够就提前收尾换实例：
+1. **断连、被回收后续跑**：超过 180 秒没心跳，看板标 `down`、把残留的 `running` 结转 `failed`，报 `host_down:<主机>:<实例>`（带 `artifact_dir`）唤醒 `labmon wait`。开新实例、接好存储、核对 `<artifact_dir>/ckpt.pt` 完整后，用相同 `--job` / `--artifact-dir` 加 `--resume` 续跑。
+2. **24 小时上限**：看板为在线临时实例画 `started_at + 24h` 参考释放线。连续运行满 22 小时，或在跑任务按估算会越过这条线时，报 `host_expiring:<主机>:<实例>`（同时推给会话与用户）：立即确认 checkpoint 已原子同步到 Drive，不在这台再开新任务，准备新实例续跑。多任务、多 seed 循环在开下一个前查剩余窗口，不够就提前收尾换实例：
    ```python
    import labmon_ephemeral
 
@@ -189,7 +189,7 @@ labmon/
 - 不放 `.git/`：海量碎文件拖垮 FUSE 同步、易出冲突副本；代码按需打包拉到 `/content/work/src/`。
 - 不放临时小文件、高频日志与 TensorBoard 碎事件文件：写 `/content/work/` 或 `/tmp/`，阶段性汇总再落 Drive。
 - 不把碎图数据集解开在 Drive 里：以单个包存在 `datasets/`，实例启动后解到 `/content/work/data/`。
-- 不对 Drive 跑 `du` / `find`：实例心跳只对 `--drive-root` 挂载点做 `os.statvfs`，低于 1 GiB 标红并报 `ephemeral_disk_low:`，收到后定向清理旧 `runs/`。这个读数是否等于账号 Drive 总额度还没在真实例上核实；账号的总额度、已用与回收站以 `labmon status` 的 Drive 一行（本机 `rclone about`）为准。
+- 不对 Drive 跑 `du` / `find`：实例心跳只对 `--drive-root` 挂载点做 `os.statvfs`，低于 1 GiB 标红并报 `disk_low:<主机>:<路径>`，收到后定向清理旧 `runs/`。这个读数是否等于账号 Drive 总额度还没在真实例上核实；账号的总额度、已用与回收站以 `labmon status` 的 Drive 一行（本机 `rclone about`）为准。
 
 ### Drive 中转：单包传输
 

@@ -703,7 +703,7 @@ def project() -> dict:
             # 告警给谁看（collect.alert 的 to，#142）：失败、空转、调 par 提示只给实验会话（页面上折叠）；借用约定挡住两边都要（page 给用户）
             "alerts": [{"key": "failed:alpha_probe_s9", "to": "agent", "msg": "任务被终止（退出码 137）：alpha_probe_s9（srv-a 车道 1）；要重跑请执行 labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9"},
                        {"key": "gpu_idle:srv-b:1793770000", "to": "agent", "msg": "srv-b：还有 1 个任务未完成，GPU 利用率已 15 分钟低于 5%（车道 1 等待中：等 beta_eval_s7 跑完）"},
-                       {"key": "borrow_cut:b3:srv-b:1793700000", "to": "both", "msg": "srv-b（借 OWNER） 车道 2 还有 2 个任务不会在这台放行：约定归还 11-14 09:00 前跑不完（估 330 分钟）；"
+                       {"key": "host_cut:b3:srv-b:1793700000", "to": "both", "msg": "srv-b（借 OWNER） 车道 2 还有 2 个任务不会在这台放行：约定归还 11-14 09:00 前跑不完（估 330 分钟）；"
                         "换到别的在用主机（labmon worker add）；截止取的是 OWNER 的租期到期，提前 1 小时，延长约定推不迟它",
                         "page": "srv-b（借 OWNER） 车道 2 还有 2 个任务不会在这台放行：约定归还 11-14 09:00 前跑不完（估 330 分钟）；"
                         "截止取的是 OWNER 的租期到期，提前 1 小时，延长约定推不迟它，由实验会话换到别的在用主机"},
@@ -1369,12 +1369,12 @@ def project_ephemeral() -> dict:
                         "status": "有失败", "total": 7, "done": 2, "failed": 1, "running": 3, "queued": 1,
                         "eta_ts": NOW + 4200, "ratios": []})
     d["alerts"].extend([
-        {"key": "ephemeral_down:colab-l4-down:inst-l4-down", "to": "both",
+        {"key": "host_down:colab-l4-down:inst-l4-down", "to": "both",
          "msg": f"临时主机 Colab L4 离线（colab-l4-down）心跳超时离线，中断任务：colab_lost_1；可在新实例挂载云盘后从 {art_lost} 续跑",
          "page": "临时主机 Colab L4 离线（colab-l4-down）心跳超时离线，中断任务：colab_lost_1"},
         {"key": "ephemeral_dup:proj-a:colab_s1", "to": "agent",
          "msg": "任务 colab_s1 正在多台临时主机同时运行（Colab T4 #1、Colab T4 低余量），可能互写覆盖共享云盘产物"},
-        {"key": "ephemeral_disk_low:colab-t4-02:/content/drive/MyDrive", "to": "agent",
+        {"key": "disk_low:colab-t4-02:/content/drive/MyDrive", "to": "agent",
          "msg": "临时主机 Colab T4 低余量（colab-t4-02）云盘 Google Drive（/content/drive/MyDrive）剩余仅 0.6 GiB（低于 1.0 GiB），请清理旧产物避免写盘失败"},
     ])
     return d

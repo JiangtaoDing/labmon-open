@@ -10,16 +10,16 @@
   "refresh": 60, "interval": 120,
   "all_done_ts": 1793970791.0,                 // 各车道完成时间的最大值（排不上、不知道时长的车道没有完成时间，不计；有临时主机车道还在准备（lanes[].prep）时为 null，#576）；只在项目页快照，工作台的 projects[] 没有它
   "no_work_since": null,                       // 暂时没实验（清单里没有待办、worker 上也没有本项目在跑在等的）的起点：最后一个任务跑完的时刻；
-                                               // 这时本项目不报主机的事（ssh_fail、disk_low、idle），往清单里加任务就接着跑
+                                               // 这时本项目不报主机的事（常驻主机 host_down、外租 host_expiring、disk_low、idle），往清单里加任务就接着跑
   "lan": {"ok": false, "since": 1793776000, "checked": 1793776260},   // 只在本机不在内网时有（lan.check）：这轮没连 ssh，数据是离开前的，
-                                               // ssh_fail、log_silent、noprogress、gpu_idle 这几条告警不报；页面顶上据此写说明
+                                               // SSH 主机 host_down、log_silent、noprogress、gpu_idle 这几条告警不报；页面顶上据此写说明
   "quiet": [{"host": "29", "root": "/root/data1/alice/projects/a1", "queue": "jobs/old.txt", "last": 1793500000, "sleeping": true}],
                                                // 这一轮收起的只在登记里有的车道（跑完久了/已休眠/空清单/已归还跑完/已摘登记，collect._quiet，#117、#164）；last 最后一次活动（epoch 秒，没有为 0）；
                                                // sleeping：空满 IDLE_REG_S（2 天）已由 worker 转休眠（不再扫状态目录与 .env，清单文件变动自动唤醒）；
                                                // 工作台 projects[] 带上，项目「管理」抽屉的逐条清单不列它们（#121），悬停写其中几条已休眠
 
   "hosts": [{
-    "id": "29", "label": "29（A6000）", "ok": true, "error": null,   // 掉线按 health.link_step 判（连续失败 ≥ 2 次且持续 150 秒），掉线了才报 ssh_fail 告警；处于在途平台操作时暂停计数、不报 ssh_fail，并透传可选字段 op_kind / op_label（普通用户仅见通用状态「续租中」/「维护中」）
+    "id": "29", "label": "29（A6000）", "ok": true, "error": null,   // 掉线按 health.link_step 判（连续失败 ≥ 2 次且持续 150 秒），掉线了才报 host_down 告警；处于在途平台操作时暂停计数、不报 host_down，并透传可选字段 op_kind / op_label（普通用户仅见通用状态「续租中」/「维护中」）
     "stale": false, "last_ok": null,           // 探针失败时显示上次数据：stale=true，last_ok 为其时刻
     "returned": null,                           // 已归还时为归还时刻（主机清单里写的文字由 config 读入时换算）：不再连接，ok=false、error="已归还"，其余字段都没有
     "lease_end": 1794200000.0,                  // 可选：有平台租期的自用/池内主机从全局快照透传的租期到期时刻（Unix 秒，health.lease_end），无租期缺省
@@ -36,7 +36,7 @@
                                                 // 无 worker 或过期时回退探针 cgroup 差分；pct 按 0–100% 封顶（有 quota 按 quota，无 quota 按 cpus 换算）；旧快照没有该字段
     "cpu_pct": 72.9, "loadavg": [14.8, 15.4, 15.9],
     "mounts": [{"path": "/tmp", "label": "容器 /tmp", "total_gb": 1024.0, "avail_gb": 24.9, "used_pct": 97.6,
-                "min_gb": 10, "kind": "cloud|local"}],   // 容量与 min_gb 都是 GiB（2^30）；disk_low 按 min_gb 与配置的 max_used_pct 判；临时主机的挂载点带 kind（cloud 云盘默认 min_gb=1.0 并出 ephemeral_disk_low，local 为实例本地盘，#213）
+                "min_gb": 10, "kind": "cloud|local"}],   // 容量与 min_gb 都是 GiB（2^30）；disk_low 按 min_gb 与配置的 max_used_pct 判；临时主机的挂载点带 kind（cloud 云盘默认 min_gb=1.0 并出 disk_low，local 为实例本地盘，#213、#715）
     "ephemeral": false, "instance_id": null,    // 推模式临时主机时 ephemeral=true 并带 instance_id，不经 SSH 探测、不计入实验室共享盘（#213）；在线时另带 ttl_end（started_at + 24h 参考释放时刻，离线/已释放为 null，#561）、spec（规格：accel，实例内存上限 ≥ 40 GiB 时加「 高内存」，空为「未知规格」，`ephemeral.spec_of`，#677；工作台与项目快照都带）、grace_until（失败热停保修截止，#570）、handover_until（多任务交棒待命截止，#578）、task_total、par（batch --par 并行路数，顺序为 1，#684）与 task_progress（{done, failed, running, queued, total, current, running_ids, par}：current 是最早那一路、running_ids 是在跑的全部，普通单任务为 null，#578、#684）、phase（provisioning/staging/running/grace，非 running 暂停 noprogress 与 ETA 推演，#576）
     "out_of_scope": true,                       // 可选（#417）：仅当该主机已不在本项目可用算力范围（projects.compute_scope）内、但因仍有在跑/排队任务而临时保留时写入；无活跃任务的范围外主机直接从 hosts[] 剔除
     "pool_id": "a6000", "pool_label": "A6000 共有池",   // 可选（#251）：仅当常驻主机归属共有算力池且项目主人为管理员或该池成员时写入，否则缺省

@@ -215,7 +215,7 @@ def wait_check(cfg: dict, out: Path, sf: Path, overview: Path | None = None, ext
         if a.get("to") != "user" and not (
             a["key"].startswith("dep:") and a["key"].endswith(":cycle") and a["key"].split(":")[1] in cycle_lids
         )
-    }   # 只给用户的（ssh_fail:）不叫醒会话，labmon status 照列（#88）；与 cycle_lanes 同一车道的 dep:...:cycle 归一到 cycle_wake_key 去重
+    }   # 只给用户的（常驻主机 host_down:）不叫醒会话，labmon status 照列（#88、#715）；与 cycle_lanes 同一车道的 dep:...:cycle 归一到 cycle_wake_key 去重
     current.update(cycle_lanes)
     hosts = {h["id"] for h in (snap or {}).get("hosts", [])}     # 本项目的主机（与 serve.proj_events 同一口径）：登记所在的都算，车道跑完收起了也算（#117）
     current.update(_wakes(pid, hosts, overview))

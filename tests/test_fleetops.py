@@ -2362,8 +2362,8 @@ class FleetOpsTest(unittest.TestCase):
         self.assertLess(len(long_why), 290)
         self.assertTrue(long_why.endswith("…"))
 
-    def test_collect_suppresses_ssh_fail_and_preserves_health_during_op(self):
-        """collect.build 在平台操作期间暂停 link_step、不发 ssh_fail、保留既有健康历史，并按归属人角色脱敏 op_label（#562）。"""
+    def test_collect_suppresses_host_down_and_preserves_health_during_op(self):
+        """collect.build 在平台操作期间暂停 link_step、不发 host_down、保留既有健康历史，并按归属人角色脱敏 op_label（#562、#715）。"""
         from unittest import mock
         from labmon import collect as COL
         from labmon import users as U
@@ -2382,25 +2382,25 @@ class FleetOpsTest(unittest.TestCase):
                                       "status": {"running": [{"project": "p-op-test", "name": "j1"}]}}]}
             t0 = 1_700_000_000.0
 
-            # 1) 续租期间连续探针失败跨过 DOWN_S：不产生 ssh_fail、不累加 fails、透传 op_kind/op_label
+            # 1) 续租期间连续探针失败跨过 DOWN_S：不产生 host_down、不累加 fails、透传 op_kind/op_label
             with fake_op(["a"], kind="renew"):
                 with mock.patch("labmon.collect.time.time", return_value=t0):
                     s1 = COL.build(cfg_proj, {"a": (None, "ssh 超时")}, out_dir, lan_ok, glob_active)
                 with mock.patch("labmon.collect.time.time", return_value=t0 + 400):
                     s2 = COL.build(cfg_proj, {"a": (None, "ssh 超时")}, out_dir, lan_ok, glob_active)
-            self.assertFalse(any(a["key"] == "ssh_fail:a" for a in s1["alerts"]))
-            self.assertFalse(any(a["key"] == "ssh_fail:a" for a in s2["alerts"]))
+            self.assertFalse(any(a["key"] == "host_down:a" for a in s1["alerts"]))
+            self.assertFalse(any(a["key"] == "host_down:a" for a in s2["alerts"]))
             self.assertEqual((s2["hosts"][0]["op_kind"], s2["hosts"][0]["op_label"]), ("renew", "续租中"))
             st = json.loads((out_dir / ".labmon" / "state.json").read_text())
             self.assertEqual(st["hosts"]["a"].get("fails", 0), 0)
             self.assertIsNone(st["hosts"]["a"].get("down"))
 
-            # 2) 无操作时连续掉线产生 ssh_fail；随后进入自动拉起（recover）时抑制 ssh_fail 且保留既有 down/since 历史
+            # 2) 无操作时连续掉线产生 host_down；随后进入自动拉起（recover）时抑制 host_down 且保留既有 down/since 历史
             with mock.patch("labmon.collect.time.time", return_value=t0 + 500):
                 COL.build(cfg_proj, {"a": (None, "ssh 断开")}, out_dir, lan_ok, glob_active)
             with mock.patch("labmon.collect.time.time", return_value=t0 + 800):
                 s_down = COL.build(cfg_proj, {"a": (None, "ssh 断开")}, out_dir, lan_ok, glob_active)
-            self.assertTrue(any(a["key"] == "ssh_fail:a" for a in s_down["alerts"]))
+            self.assertTrue(any(a["key"] == "host_down:a" for a in s_down["alerts"]))
             prev_st = json.loads((out_dir / ".labmon" / "state.json").read_text())["hosts"]["a"]
             self.assertEqual(prev_st["down"], "ssh 断开")
             self.assertEqual(prev_st["since"], t0 + 500)
@@ -2408,7 +2408,7 @@ class FleetOpsTest(unittest.TestCase):
             with fake_op(["a"], kind="recover"):
                 with mock.patch("labmon.collect.time.time", return_value=t0 + 900):
                     s_rec = COL.build(cfg_proj, {"a": (None, "ssh 断开")}, out_dir, lan_ok, glob_active)
-            self.assertFalse(any(a["key"] == "ssh_fail:a" for a in s_rec["alerts"]))
+            self.assertFalse(any(a["key"] == "host_down:a" for a in s_rec["alerts"]))
             self.assertEqual((s_rec["hosts"][0]["op_kind"], s_rec["hosts"][0]["op_label"]), ("recover", "自动拉起中"))
             kept_st = json.loads((out_dir / ".labmon" / "state.json").read_text())["hosts"]["a"]
             self.assertEqual(kept_st["down"], "ssh 断开")
@@ -2421,7 +2421,7 @@ class FleetOpsTest(unittest.TestCase):
                     with mock.patch("labmon.collect.time.time", return_value=t0 + 950):
                         s_usr = COL.build(cfg_proj, {"a": (None, "ssh 断开")}, out_dir, lan_ok, glob_active)
             self.assertEqual((s_usr["hosts"][0]["op_kind"], s_usr["hosts"][0]["op_label"]), ("maint", "维护中"))
-            self.assertFalse(any(a["key"] == "ssh_fail:a" for a in s_usr["alerts"]))
+            self.assertFalse(any(a["key"] == "host_down:a" for a in s_usr["alerts"]))
 
 
 if __name__ == "__main__":

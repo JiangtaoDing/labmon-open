@@ -442,7 +442,7 @@ class BorrowTest(Base):
         self.assertIn(("add", "drain", SID, None, None), self.calls)        # 到点：不再放新任务，不停正在跑的
         self.assertTrue(any("到了约定时间" in m and "x1 跑完就还" in m for m in msgs))
         self.assertEqual(done, [])
-        self.assertTrue(any(w["key"].startswith(f"borrow_due:{SID}:{self.ep()}:") for w in wake))
+        self.assertTrue(any(w["key"].startswith(f"host_expiring:{SID}:{self.ep()}:") for w in wake))
         msgs, _ = B.check([self.host_entry(running=[("hold_x", 9)], overrides=ov)], cut + 60, finish_fn=fin, ovr=self.ovr)
         self.assertEqual(done, [(SID, [9])])                                  # 只剩占位任务：归还，并停掉占位任务
         self.assertIn("已还", msgs)
@@ -484,7 +484,7 @@ class BorrowTest(Base):
         # 弹给用户的提醒写人话（late_say），给会话的 wake 写操作（late_do），#142
         self.assertFalse([m for m in msgs if "labmon worker add" in m], msgs)
         self.assertTrue(any(m.endswith(B.late_do("约定", user=True)) for m in msgs if "到了约定时间" in m), msgs)
-        due = next(w["msg"] for w in wake if w["key"].startswith(f"borrow_due:{SID}:{self.ep()}:"))
+        due = next(w["msg"] for w in wake if w["key"].startswith(f"host_expiring:{SID}:{self.ep()}:"))
         self.assertIn("给已有清单追加行也不要", due)
         self.assertIn("排着的 4 个任务在约定前跑不完", due)
         self.assertTrue(due.endswith(B.late_do("约定")), due)
@@ -574,7 +574,7 @@ class BorrowTest(Base):
         for k, (act, want) in enumerate((("return", True), ("cancel", False), ("return", True))):
             with mock.patch.object(B.time, "time", return_value=t + 200 + 100 * k):
                 B.request_return(SID, ovr=self.ovr) if act == "return" else B.cancel_return(SID, ovr=self.ovr)
-            self.assertEqual(woke("d.json", t + 250 + 100 * k, "borrow_due:"), ["borrow_due"] if want else [], act)
+            self.assertEqual(woke("d.json", t + 250 + 100 * k, "host_expiring:"), ["host_expiring"] if want else [], act)
 
     def test_rewake_away_voided_again(self):
         """#129：说好不用又被对方作废一次（用户重新勾了“这段时间不用”）是新的一件：key 带作废的时刻，6 小时内也叫醒。"""
@@ -1082,7 +1082,7 @@ class BorrowTest(Base):
         msgs, wake = B.check([e], cut + 1, finish_fn=lambda *a, **k: self.fail("换给自己的不自动还"), ovr=self.ovr)
         self.assertEqual(self.calls, [("add", "deadline", "29", "borrow", round(cut))])   # 只下约定截止，不下 guest、不 drain
         self.assertTrue(any("换回给 CAROL" in m for m in msgs))
-        self.assertEqual([w["key"] for w in wake], [f"borrow_due:29:{round(cut)}"])   # 换给自己的没有起点、没有 returning：取约定时刻
+        self.assertEqual([w["key"] for w in wake], [f"host_expiring:29:{round(cut)}"])   # 换给自己的没有起点、没有 returning：取约定时刻
         B.set_swap("29", None, None, ovr=self.ovr)
         self.assertIn(("rm", "deadline", "29", "borrow", None), self.calls)
         self.assertNotIn("borrow", next(x for x in user_hosts() if x["id"] == "29"))
@@ -1096,7 +1096,7 @@ class BorrowTest(Base):
         ov = self.d / "ov.json"
         save_json(ov, {"wake": [{"key": "borrow:x", "projects": ["a1"], "msg": "借到"}, {"key": "borrow:y", "projects": ["demo-b"], "msg": "别的项目"},
                                 {"key": "void:29:j:1", "projects": None, "msg": "作废"},
-                                {"key": "borrow_due:x", "projects": None, "host": "x", "msg": "要还"}]})   # 只报给在 x 上有车道的项目
+                                {"key": "host_expiring:x", "projects": None, "host": "x", "msg": "要还"}]})   # 只报给在 x 上有车道的项目
         self.assertEqual(wait_check(cfg, out, self.d / "w.json", ov), {"borrow:x": "借到", "void:29:j:1": "作废"})
 
 

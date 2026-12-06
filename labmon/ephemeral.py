@@ -6,7 +6,7 @@
   心跳超时或退出时若仍有 running 任务，自动结转为 failed 并经 overview._keep_usage 写入 SQLite usage 表；
   总览离线满 1 小时（无丢失任务）自动隐去卡片，离线满 7 天自动清理状态文件与曲线文件（usage 保留 30 天）。
 - 协同与隔离：检测同项目多在线实例同时 running 相同 job_id 返回 warnings 并产 ephemeral_dup: 告警；
-  云盘剩余低于 CLOUD_LOW_GB（1 GiB）标红并产项目级会话告警 ephemeral_disk_low:。
+  云盘剩余低于 CLOUD_LOW_GB（1 GiB）标红并产项目级会话告警 disk_low:。
 """
 from __future__ import annotations
 

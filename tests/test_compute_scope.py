@@ -527,14 +527,14 @@ borrow_for = ["p2"]
         self.assertTrue(by_id["srv-a"].get("out_of_scope"))
         self.assertFalse(by_id["srv-b"].get("out_of_scope"))
 
-        # 4. srv-a 任务跑完（unfinished == 0）后下一轮采集自动消失，且不会留下 ssh_fail / disk_low 僵尸告警
+        # 4. srv-a 任务跑完（unfinished == 0）后下一轮采集自动消失，且不会留下 host_down / disk_low 僵尸告警
         with mock.patch.object(CO, "run_probe", side_effect=lambda cfg, h: (dict(ok_probe, queues=q_done if h["id"] == "srv-a" else {}), None)), \
                 mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
             snap_clean = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
         self.assertEqual([h["id"] for h in snap_clean["hosts"]], ["srv-b", "ag-1", "pool-1"])
         self.assertFalse(any("srv-a" in a["key"] for a in snap_clean["alerts"]))
 
-        # 4b. 范围外在用主机 srv-a 仍有活跃登记但尚无缓存探针且连续探测失败（missing=True）：不得误判已完成，须保留主机与 ssh_fail 告警
+        # 4b. 范围外在用主机 srv-a 仍有活跃登记但尚无缓存探针且连续探测失败（missing=True）：不得误判已完成，须保留主机与 host_down 告警
         lp_a = PJ.out_dir("p1") / ".labmon" / "last_probe_srv-a.json"
         if lp_a.exists():
             lp_a.unlink()
@@ -562,7 +562,7 @@ borrow_for = ["p2"]
         by_miss = {h["id"]: h for h in snap_miss["hosts"]}
         self.assertIn("srv-a", by_miss)
         self.assertTrue(by_miss["srv-a"].get("out_of_scope"))
-        self.assertIn("ssh_fail:srv-a", {a["key"] for a in snap_miss["alerts"]})
+        self.assertIn("host_down:srv-a", {a["key"] for a in snap_miss["alerts"]})
 
         # 4c. 登记已从范围外主机 srv-a 搬到范围内主机 srv-b，但原主机 srv-a 上仍有本项目跨机在跑任务（current.host == "srv-a"）：
         #     须将 srv-a 纳入候选探测并以 out_of_scope=True 保留至该跨机任务结束

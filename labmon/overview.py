@@ -44,10 +44,11 @@ from . import renew as R
 from . import store as DB
 from . import projects as PJ
 from . import users as U
+from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
 from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
-from .health import container_step, lease_deadline, lease_due, lease_end, link_step
+from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .service import log
@@ -1433,17 +1434,13 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
             pass
         elif e.get("error"):
             if step == "down":
+                ecaps = host_caps({**{k: v for k, v in e.items() if k != "caps"}, **c, "platform_kind": pk}) if c else caps_of_entry(e)
                 end = lease_end(hs.get("started"), c.get("lease_days"), c.get("lease_until"))
-                if end and t >= end - 3600:
-                    why = "租期到了，请在外平台手动续租或迁移" if pk == "other" else "租期到了，需在平台续租（停止后克隆）"
-                elif pk == "scm" and c.get("platform") and not probe(c["platform"]):
-                    why = "平台网页也打不开，多半是平台出了问题"
-                elif pk == "scm" and c.get("platform"):
-                    why = "平台能打开但这台连不上：作业可能被平台停掉了（平台异常或被误停），需在平台克隆重开"
-                else:
-                    why = "连不上"
+                lease_exp = bool(end and t >= end - 3600)
+                plat_up = probe(c["platform"]) if (not lease_exp and ecaps.platform_ops == "scm" and c.get("platform")) else None
+                why = host_down_why(ecaps, lease_expired=lease_exp, platform_up=plat_up)
                 hs["down"] = why
-                msg = f"{label} 掉线（{fmt_time(hs['since'], date=False)} 起连不上）：{why}"
+                msg = host_down_event_msg(ecaps, label, hs["since"], why)
                 evs.append({"host": e["id"], "kind": "host_down", "msg": msg})
                 if not in_fleet and not is_priv:     # 组内服务器由 fleet.tick 统一报给管理员（#486），个人私有主机只走 per_host 给机主本人（#479）
                     out.append(msg)

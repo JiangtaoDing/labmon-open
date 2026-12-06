@@ -71,7 +71,7 @@ class ReadsTest(unittest.TestCase):
                       {"id": "train_s0", "lane": "L1", "status": "failed", "end_ts": now - 600, "killed": 137, "last_line": "Killed"}],
              "groups": [{"id": "E1", "label": "E1 训练", "status": "运行中", "total": 5, "done": 2, "failed": 1, "running": 1, "queued": 1,
                          "eta_ts": now + 7200, "ratios": [{"cls": "train", "k": 0.8}]}],
-             "alerts": [{"key": "failed:train_s0", "to": "agent", "msg": "train_s0 失败"}, {"key": "ssh_fail:h2", "to": "user", "msg": "h2 连不上"}]}
+             "alerts": [{"key": "failed:train_s0", "to": "agent", "msg": "train_s0 失败"}, {"key": "host_down:h2", "to": "user", "msg": "h2 连不上"}]}
         s.update(kw)
         save_json(PJ.out_dir("p1") / "snapshot.json", s)
 
@@ -95,7 +95,7 @@ class ReadsTest(unittest.TestCase):
                   "排队（2 个）", "train_s2（车道 1（h1））：预计", "big（车道 1（h2））：推演不出何时开始",
                   "train_s0（车道 1（h1））", "退出码 137", "日志 /data/p1/_logs/train_s0.log",
                   "E1 训练：运行中，2/5 跑完，1 在跑，1 排队，失败 1", "train 实际/估时 ×0.80",
-                  "告警（2 条）", "[failed:train_s0] train_s0 失败", "[ssh_fail:h2] h2 连不上（要用户处理）"):
+                  "告警（2 条）", "[failed:train_s0] train_s0 失败", "[host_down:h2] h2 连不上（要用户处理）"):
             self.assertIn(s, out)
         self.assertNotIn("看板没在采集", out)
         # 这台的保活（#61）：nvidia-smi 里的 PID 对得上；连不上、worker 不在的主机不报；#197 同时附他项聚合数

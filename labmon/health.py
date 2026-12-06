@@ -1,10 +1,16 @@
 """连通状态与租期的判定，看板主机（overview.health）、组内服务器（fleet.record）与项目页（collect.build）共用：
-掉线与恢复（link_step）、换了新容器（container_step）、租期到期时刻与提醒档（lease_end、lease_due）。
+掉线与恢复（link_step）、按主机能力生成掉线原因与事件正文（host_down_why、host_down_event_msg）、
+换了新容器（container_step）、租期到期时刻与提醒档（lease_end、lease_due）。
 每台的连通状态 hs 由调用方存：fails（连续连不上几次）、since（第一次连不上的时刻）、down（掉线原因，None 为没掉线）。
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from .config import fmt_time, parse_time
+
+if TYPE_CHECKING:
+    from .caps import HostCaps
 
 DOWN_S = 150                   # 连不上持续这么久（约 3 轮采集）才算掉线，网络抖一下不报
 LEASE_WARN_H = (24, 6)         # 租期到期前这么多小时各提醒一次
@@ -27,6 +33,32 @@ def link_step(hs: dict, ok: bool | None, t: float, down_s: float = DOWN_S) -> st
     if hs["fails"] == 1:
         hs["since"] = t
     return "down" if hs["fails"] >= 2 and t - hs["since"] >= down_s and not hs.get("down") else None
+
+
+def host_down_why(caps: HostCaps, *, lease_expired: bool = False, platform_up: bool | None = None) -> str:
+    """按主机能力 caps 生成贴合连通方式与平台类型的掉线原因与处置（唯一实现，#690 U8 + S3）。
+    overview.health 记入 hs['down'] 与 host_down 事件；项目页 host_down 告警由 collect.host_down_alert 共用同口径。"""
+    if lease_expired:
+        return "租期到了，请在外平台手动续租或迁移" if caps.platform_ops == "remind" else "租期到了，需在平台续租（停止后克隆）"
+    if caps.platform_ops == "scm" and platform_up is False:
+        return "平台网页也打不开，多半是平台出了问题"
+    if caps.platform_ops == "scm" and platform_up is True:
+        return "平台能打开但这台连不上：作业可能被平台停掉了（平台异常或被误停），需在平台克隆重开"
+    if caps.link == "agent":
+        return "出站 Agent 心跳超时（无入站 SSH），请检查目标机网络与本机 labmon-agent 服务"
+    if caps.link == "push":
+        return "推模式实例心跳超时（可能已失联或被回收）"
+    return "SSH 连接失败，请检查网络、主机状态或是否触发 SSH 限流（勿频繁裸 ssh）"
+
+
+def host_down_event_msg(caps: HostCaps, label: str, since: float, why: str) -> str:
+    """按主机能力 caps 生成工作台 host_down 事件与通知正文（唯一实现，#690 U8 + S3）。"""
+    at = fmt_time(since, date=False)
+    if caps.link == "agent":
+        return f"{label} 掉线（{at} 起未收到 Agent 心跳）：{why}"
+    if caps.link == "push":
+        return f"{label} 掉线（{at} 起心跳超时）：{why}"
+    return f"{label} 掉线（{at} 起连不上）：{why}"
 
 
 def lease_end(started: float | None, days, until=None) -> float | None:

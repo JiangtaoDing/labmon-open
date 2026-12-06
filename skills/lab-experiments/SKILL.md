@@ -136,7 +136,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 - 借到后 wait 报 `borrow:<id>:<时刻>`。把已有清单登记到借来的主机等于**搬过去**；两边要同时跑就新建清单再登记。
 - 和开了共享队列的算力池在同一共享盘上时，借用项目的共享清单由借来的主机自动逐行认领，不挪行、不另建清单；要还了它就不再领，剩下的池接着领（见「交给算力池」）。
 - 约定到期前跑不完的任务不放行；到点不杀在跑的，跑完自动归还。
-- 遇 `borrow_due:` 停止追加任务；`borrow_cut:` 等告警按 [alerts.md](alerts.md) 处理。
+- 遇 `host_expiring:` 停止追加任务；`host_cut:` 等告警按 [alerts.md](alerts.md) 处理。
 - 对方的保活与看门狗由 worker 处理，不自行停启对方保活或加锁。
 
 ## 交给算力池
@@ -164,7 +164,7 @@ Google Colab 等没有 SSH 入口与实验室共享盘的短生命周期 GPU / T
 - **开卡前**：先看实验室队列再决定分流；`monitor.toml` 已 `labmon project push`，`LABMON_TOKEN` 备好，`labmon colab sync` 后看 `labmon status` 的「Colab 额度」段（余额、续航、排队约要多少 CU、Drive）（colab.md 步骤 1–3）。
 - **存储**：按 colab.md 步骤 4 的表选：短跑只用 `/content/work/`，多实例或跨 VM 续跑用 rclone，单台临时用 `colab drivemount`；经 Drive 中转多个文件一律打单包（colab.md「Drive 中转：单包传输」）。
 - **启动与收尾**：`labmon colab launch` 启动并核对上线，上线后后台跑 `labmon colab keepalive` 与 `labmon wait --job`；结束后 `labmon colab stop -s <会话>`（colab.md 步骤 5、6）。
-- **告警**：`ephemeral_down:` / `ephemeral_dup:` / `ephemeral_disk_low:` / `colab_budget:` 等按 [alerts.md「临时主机」](alerts.md#临时主机colab-等)处理。
+- **告警**：`host_down:` / `host_expiring:` / `disk_low:` / `ephemeral_dup:` / `colab_budget:` 等按 [alerts.md](alerts.md) 处理。
 
 ## 主动通知用户
 

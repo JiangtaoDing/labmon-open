@@ -30,9 +30,7 @@
       ".get(\"ephemeral\")": 1
     },
     "labmon/collect.py": {
-      ".get(\"ephemeral\")": 10,
-      "is_agent(": 4,
-      "is_standalone(": 1
+      ".get(\"ephemeral\")": 1
     },
     "labmon/common.js": {
       "h.ephemeral": 1,

@@ -303,13 +303,13 @@ class EphemeralUnitTest(unittest.TestCase):
         by_key = {a["key"]: a for a in snap["alerts"]}
         self.assertIn("ephemeral_dup:proj-a:colab_s1", by_key)
         self.assertEqual(by_key["ephemeral_dup:proj-a:colab_s1"]["to"], "agent")
-        self.assertIn("ephemeral_disk_low:colab-2:/content/drive/MyDrive", by_key)
-        self.assertEqual(by_key["ephemeral_disk_low:colab-2:/content/drive/MyDrive"]["to"], "agent")
+        self.assertIn("disk_low:colab-2:/content/drive/MyDrive", by_key)
+        self.assertEqual(by_key["disk_low:colab-2:/content/drive/MyDrive"]["to"], "agent")
         # 本地盘低于 1 GiB 不应触发云盘告警
-        self.assertNotIn("ephemeral_disk_low:colab-2:/content", by_key)
-        self.assertIn("ephemeral_down:colab-3:i3", by_key)
-        self.assertEqual(by_key["ephemeral_down:colab-3:i3"]["to"], "both")
-        self.assertIn("/content/drive/MyDrive/labmon/proj-a/runs/colab_lost", by_key["ephemeral_down:colab-3:i3"]["msg"])
+        self.assertNotIn("disk_low:colab-2:/content", by_key)
+        self.assertIn("host_down:colab-3:i3", by_key)
+        self.assertEqual(by_key["host_down:colab-3:i3"]["to"], "both")
+        self.assertIn("/content/drive/MyDrive/labmon/proj-a/runs/colab_lost", by_key["host_down:colab-3:i3"]["msg"])
 
         # 再次推送进度更新，验证 collect._segment_eta 按进度算速度
         b1_next = _sample_payload(host_id="colab-1", instance_id="i1", client_t=t0 + 120)
@@ -1976,8 +1976,8 @@ class EphemeralSelfService288Test(unittest.TestCase):
         self.assertIsNone(by_id["colab-rel"]["error"])
         self.assertFalse(by_id["colab-lost"]["released"])
         alert_keys = [a["key"] for a in snap["alerts"]]
-        self.assertTrue(any(k.startswith("ephemeral_down:colab-lost:") for k in alert_keys))
-        self.assertFalse(any(k.startswith("ephemeral_down:colab-rel:") for k in alert_keys))
+        self.assertTrue(any(k.startswith("host_down:colab-lost:") for k in alert_keys))
+        self.assertFalse(any(k.startswith("host_down:colab-rel:") for k in alert_keys))
         st_res = API.status("proj-a")
         self.assertIn("已结束的临时实例", st_res["out"])
         self.assertIn("已释放", st_res["out"])
@@ -3483,28 +3483,28 @@ class TestEphemeralTtl561(unittest.TestCase):
         self.assertEqual(hosts_by_id["colab-near"]["ttl_end"], ov_hosts["colab-near"]["ttl_end"])
 
         alerts = {a["key"]: a for a in snap["alerts"]}
-        self.assertNotIn("ephemeral_ttl_warn:colab-ok:inst-ok", alerts)
-        self.assertNotIn("ephemeral_ttl_warn:colab-noest:inst-noest", alerts)
+        self.assertNotIn("host_expiring:colab-ok:inst-ok", alerts)
+        self.assertNotIn("host_expiring:colab-noest:inst-noest", alerts)
 
-        a_near = alerts.get("ephemeral_ttl_warn:colab-near:inst-near")
+        a_near = alerts.get("host_expiring:colab-near:inst-near")
         self.assertIsNotNone(a_near)
         self.assertEqual(a_near["to"], "both")
         self.assertIn("Google Drive", a_near["msg"])
         self.assertIn("Google Drive", a_near["page"])
         self.assertIn("仅剩", a_near["page"])
 
-        a_over = alerts.get("ephemeral_ttl_warn:colab-over:inst-over")
+        a_over = alerts.get("host_expiring:colab-over:inst-over")
         self.assertIsNotNone(a_over)
         self.assertEqual(a_over["to"], "both")
         self.assertIn("j_long", a_over["page"])
         self.assertIn("越过 24h 参考释放线", a_over["page"])
         self.assertIn("/content/drive/MyDrive/labmon/proj-a/runs/j_long", a_over["msg"])
 
-        a_past = alerts.get("ephemeral_ttl_warn:colab-past:inst-past")
+        a_past = alerts.get("host_expiring:colab-past:inst-past")
         self.assertIsNotNone(a_past)
         self.assertIn("已达 24h 参考上限", a_past["page"])
 
-        # 6) 优雅释放（released=True）与心跳超时离线（ok=False）不再产生 ephemeral_ttl_warn 且 ttl_end=None
+        # 6) 优雅释放（released=True）与心跳超时离线（ok=False）不再产生 host_expiring 且 ttl_end=None
         EP.push(_mk(
             "colab-near", "inst-near", now - 22.5 * 3600, [],
             client_t=now + 10, closing=True, released=True, release_reason="主动换机释放",
@@ -3519,10 +3519,10 @@ class TestEphemeralTtl561(unittest.TestCase):
         self.assertIsNone(hosts_later["colab-near"]["ttl_end"])
         self.assertIsNone(hosts_later["colab-over"]["ttl_end"])
         later_keys = {a["key"] for a in snap_later["alerts"]}
-        self.assertNotIn("ephemeral_ttl_warn:colab-near:inst-near", later_keys)
-        self.assertNotIn("ephemeral_ttl_warn:colab-over:inst-over", later_keys)
-        # 失联且有 running 任务的 colab-over 仍正常报 ephemeral_down
-        self.assertIn("ephemeral_down:colab-over:inst-over", later_keys)
+        self.assertNotIn("host_expiring:colab-near:inst-near", later_keys)
+        self.assertNotIn("host_expiring:colab-over:inst-over", later_keys)
+        # 失联且有 running 任务的 colab-over 仍正常报 host_down
+        self.assertIn("host_down:colab-over:inst-over", later_keys)
 
 
 class TestEphemeralFailGrace(unittest.TestCase):
@@ -4725,7 +4725,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertTrue(hd_ho["ok"])
         self.assertEqual(hd_ho["handover_until"], now + 601.0)
         self.assertEqual(hd_ho["task_progress"], {"done": 1, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None, "running_ids": [], "par": 1})
-        self.assertFalse(any(a["key"].startswith("ephemeral_down:") for a in snap_ho["alerts"]))
+        self.assertFalse(any(a["key"].startswith("host_down:") for a in snap_ho["alerts"]))
         # API.status 真实上游集成断言（直接读取 C.collect 落盘快照，零 mock）
         st_res = API.status("proj-a", glob={}, now=t_ho)
         self.assertIn("待交棒", st_res["out"])
@@ -4753,7 +4753,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         hd_lost = next(h for h in snap_lost["hosts"] if h["id"] == "colab-m1")
         self.assertFalse(hd_lost["ok"])
         self.assertFalse(hd_lost["released"])
-        self.assertTrue(any(a["key"] == "ephemeral_down:colab-m1:inst-m1" for a in snap_lost["alerts"]))
+        self.assertTrue(any(a["key"] == "host_down:colab-m1:inst-m1" for a in snap_lost["alerts"]))
 
         # 7) 另起一台交棒等待超时的实例：无 running 任务超时自动标 released=True 且不触发 ephemeral_down
         EP.push({
@@ -4766,7 +4766,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertFalse(hd_to["ok"])
         self.assertTrue(hd_to["released"])
         self.assertIn("交棒等待超时", hd_to["release_reason"])
-        self.assertFalse(any(a["key"].startswith("ephemeral_down:colab-ho-to") for a in snap_to["alerts"]))
+        self.assertFalse(any(a["key"].startswith("host_down:colab-ho-to") for a in snap_to["alerts"]))
 
     def test_server_same_instance_rerun_failed_job_resets_start_ts(self):
         """同 instance_id 原地重跑已失败同名任务时，重新记录新 start_ts 与峰值，不锁死上次失败时间。"""
@@ -5058,7 +5058,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         snap3 = self._build_project_snap(now + 240)
         self.assertFalse(any(j["id"] == "c2" for j in snap3["jobs"]))
         self.assertEqual(W.job_state(snap3, "c2", [])["st"], "missing")
-        self.assertTrue(any(a["key"] == "ephemeral_down:colab-q-lost:inst-ql" for a in snap3["alerts"]))
+        self.assertTrue(any(a["key"] == "host_down:colab-q-lost:inst-ql" for a in snap3["alerts"]))
 
     def test_p2_2_batch_local_signal_stops_continue_on_fail_and_inter_job_stop(self):
         """P2-2 + P3-③ 回归：--continue-on-fail 遇本地信号立即中止整批；交棒间隙遇 KeyboardInterrupt 或远程 stop 不启动下一条且上报终态。"""

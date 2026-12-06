@@ -548,7 +548,7 @@ def _jobs(run: list[dict]) -> str:
 
 
 def late_jobs(ws: dict) -> list[dict]:
-    """借用约定挡住、这台不会再放的清单（看板的 borrow_cut 告警、borrow_due 提醒里跑不完的任务都取它）：worker 状态里队首被截止挡住
+    """借用约定挡住、这台不会再放的清单（看板的 host_cut 告警、到期提醒里跑不完的任务都取它）：worker 状态里队首被截止挡住
     （等待项 held 为 deadline）的队列，前提是约定归还（目标 borrow 的 deadline 指令）是最早的截止，不然挡住它的可能是续租截止。
     ws：worker 状态。返回 [{project, root, queue, name 队首（并行清单取第一条被挡的）, why, n 这条清单还没开跑的任务数（todo 里这条的减去在跑的，找不到算 1）}]。只读，不改放行规则。"""
     ds = [o for o in ws.get("overrides") or [] if o.get("kind") == "deadline" and o.get("at")]
@@ -571,9 +571,9 @@ def late_jobs(ws: dict) -> list[dict]:
 
 
 def late_do(why: str | None, user: bool = False) -> str:
-    """约定截止挡住、这台不会再放的任务该怎么办（看板的 borrow_cut 告警、工作台告警、borrow_due 提醒都用这一句）。
-    两种说法（#142）：给实验会话的写操作（labmon wait 的 borrow_cut、wake 的 borrow_due；快照主机的 borrow.late_do），
-    user=True 给用户的写人话（页面上的告警、弹给用户的 borrow_due 提醒；快照主机的 borrow.late_say）。
+    """约定截止挡住、这台不会再放的任务该怎么办（看板的 host_cut 告警、工作台告警、到期提醒都用这一句）。
+    两种说法（#142）：给实验会话的写操作（labmon wait 的 host_cut、wake 的 host_expiring；快照主机的 borrow.late_do），
+    user=True 给用户的写人话（页面上的告警、弹给用户的到期提醒；快照主机的 borrow.late_say）。
     why：borrow.cutoff 给的依据。截止取的是对方租期时延长约定推不迟它，不提延长。"""
     if user:
         return ("可在主机页「改约定」延长，或让实验会话换主机" if why == "约定"
@@ -583,7 +583,7 @@ def late_do(why: str | None, user: bool = False) -> str:
 
 
 def _late_text(late: list[dict], why: str | None, user: bool = False) -> str:
-    """borrow_due 提醒附的一句：截止前跑不完、不会在这台放的任务（user：弹给用户的那份，见 late_do）。"""
+    """到期提醒（host_expiring / borrow_due 记录）附的一句：截止前跑不完、不会在这台放的任务（user：弹给用户的那份，见 late_do）。"""
     if not late:
         return ""
     by = "、".join(f"{x['project']} 的 {x['queue']} {x['n']} 个" for x in late[:3]) + (" 等" if len(late) > 3 else "")
@@ -641,7 +641,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
         ws = (e.get("status") or {}) if e.get("worker_up") else {}      # worker 不在时不算“跑完了”
         run = [j for j in ws.get("running", []) if not j.get("hold")]
         busy = bool(run or any(ln.get("jobs") for ln in ws.get("todo") or []))   # 我们在这台有任务在跑或在排：对方回来用才影响到用户（#646）
-        late = late_jobs(ws)                         # 截止前跑不完、不会在这台放的（borrow_due 提醒附上，看板的 borrow_cut 告警按它认）
+        late = late_jobs(ws)                         # 截止前跑不完、不会在这台放的（到期提醒附上，看板的 host_cut 告警按它认）
         g = ws.get("guest") or {}                    # worker 量的对方用量、超出预留的几项、内核杀了对方进程的时刻
         back = g.get("back") or ([f"PID {p.get('hpid')}（{p.get('comm') or 'labmon 之外'}）" for p in ws.get("gpu_procs") or [] if p.get("owner") == "other"]
                                  if swap else [])    # 换给自己的没有 guest 指令：别人的 GPU 进程就算
@@ -650,8 +650,8 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
         if ws:
             st["last"] = {"late": late, "back": back, "back_kinds": back_kinds, "tight": tight}
         else:                                        # 这一轮没拿到 worker 状态（读这台失败、状态读不出、worker 不在）：沿用上次的，
-            late, back, back_kinds, tight = ((st.get("last") or {}).get(k) for k in ("late", "back", "back_kinds", "tight"))   # 免得 borrow_cut、borrow_back 消失再出现、labmon wait 重复叫醒
-            late, back = late or [], back or []      # worker 不在时项目探针那边车道没有 held，沿用的 late 不会报出 borrow_cut
+            late, back, back_kinds, tight = ((st.get("last") or {}).get(k) for k in ("late", "back", "back_kinds", "tight"))   # 免得 host_cut、borrow_back 消失再出现、labmon wait 重复叫醒
+            late, back = late or [], back or []      # worker 不在时项目探针那边车道没有 held，沿用的 late 不会报出 host_cut
         who, name, msgs = b.get("holder") or "原使用人", e.get("label", hid), []
         say = lambda key, kind, msg, push=True: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs, push=push)   # noqa: E731
         hl = e.get("health") or {}                   # #171：掉线判定（health.link_step）+ 平台核对作业不在运行 → 按已停归还
@@ -748,8 +748,8 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
         CP.attach_caps(e)
         if st.get("returning") or (cut and t >= cut):           # 要还的原因照实写：到点、用户点了跑完就还、现在停
             due = f"到了约定时间（{fmt_time(cut)}）" if cut and t >= cut else "正在停下，停完就还" if st.get("now") else "要还了（用户点了跑完就还）"
-            # key 再带要还的时刻（#129）：点了跑完就还、撤销、再点是新的一次；换给自己的没有 returning，取约定时刻
-            wake.append({"key": f"borrow_due:{ep}:{st.get('returning') or round(cut)}", "projects": ps, "host": hid,
+            # key 归并到统一事件键 host_expiring（#690 U8 / #715），仍带要还的时刻（#129）：点了跑完就还、撤销、再点是新的一次；换给自己的没有 returning，取约定时刻
+            wake.append({"key": f"host_expiring:{ep}:{st.get('returning') or round(cut)}", "projects": ps, "host": hid,
                          "msg": f"{hid} {due}，不再放新任务" + ("" if swap or st.get("now") else "，跑完就还") + "：别再往它上面加任务，给已有清单追加行也不要" + _late_text(late, why)})
         else:
             gpus = (ws.get("info") or {}).get("gpus") or []

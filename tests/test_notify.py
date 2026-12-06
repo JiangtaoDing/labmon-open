@@ -1251,7 +1251,7 @@ class NotifyMatrixIntegrationTest(NotifyBase):
         # 3. 无主项目：推给所有未静音的管理员（boss1 静音不收，boss2 正常收）；恢复 boss1 且配置同端点时去重只发 1 条
         p_u = SV.Project("p-unowned")
         p_u.push_owner([], t=1000)
-        self.assertEqual(run_push(p_u, [{"key": "ephemeral_down:e1", "msg": "临时机掉线"}], 1060), ["临时机掉线"])
+        self.assertEqual(run_push(p_u, [{"key": "host_down:e1:i1", "to": "both", "msg": "临时机掉线"}], 1060), ["临时机掉线"])
         self.assertEqual(self._sent_topics_msgs(), [("boss2-topic", "无主项目：临时机掉线")])
         self.reqs.clear()
         S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "shared-adm-topic"}, "mute": []})

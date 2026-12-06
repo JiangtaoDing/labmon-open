@@ -34,9 +34,10 @@ from . import pool as PO
 from . import projects as PJ
 from . import store as DB
 from . import users as U
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_shared_host, is_standalone, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
+from .caps import HostCaps, caps_of_entry, host_caps
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
-from .health import link_step
+from .health import LEASE_WARN_H, lease_end, link_step
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
 from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, consumes, event_sched, is_hold, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
@@ -721,8 +722,9 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 save_json(last_path, p)
             raw_by_host[h["id"]] = p
             continue
-        if h.get("ephemeral"):
-            # 推模式临时主机（#213、#366）：数据来自服务端状态文件，不走 SSH/link_step/ssh_fail/disk_low
+        hcaps = host_caps(h)
+        if hcaps.link == "push":
+            # 推模式临时主机（#213、#366）：数据来自服务端状态文件，不走 SSH/link_step，掉线与云盘统一归并到 host_down / disk_low（#715）
             online = bool(p and p.get("online"))
             released = (not online) and bool(p and p.get("released"))
             release_reason = p.get("release_reason") if released else None
@@ -780,11 +782,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                     if online:
                         rec.setdefault("disk", {})[md["path"]] = round(av_gb, 2)
                         if kind == "cloud" and av_gb < EP.CLOUD_LOW_GB:
-                            low = f"临时主机 {h['label']} 云盘 {md['label']} 仅剩 {av_gb:.2f} GiB（低于 {EP.CLOUD_LOW_GB:g} GiB）"
-                            alerts.append(alert(
-                                f"ephemeral_disk_low:{h['id']}:{md['path']}", "agent",
-                                f"{low}：请及时清理云盘上旧 checkpoint 或已无用的归档，避免训练回写失败（严禁对 Google Drive 跑 du/find）",
-                            ))
+                            alerts.append(disk_low_alert(hcaps, h["id"], h["label"], md["path"], md["label"], av_gb, min_gb=EP.CLOUD_LOW_GB))
                 hd["checks"] = []
             if online:
                 if new_rows is not None and _should_persist_hist(hist, rec, cfg["interval"], gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util")):
@@ -804,7 +802,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         bop = busy_ops.get(h["id"])
         # 掉线判定与工作台同一处（link_step：连续至少 2 次、持续 DOWN_S 秒连不上才算）；在途平台操作期间连不上是预期的，暂停计数且保留既有健康历史（#562）
         if not (p is None and bop):
-            if link_step(hs, None if lan_off and h["ssh"] and not is_agent(h) else p is not None, t) == "down":
+            if link_step(hs, None if lan_off and h["ssh"] and hcaps.link == "ssh" else p is not None, t) == "down":
                 hs["down"] = err
         hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "borrow": lent.get(h["id"]) or h.get("borrow")}
         if bop:
@@ -813,6 +811,8 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         if h.get("out_of_scope"):
             hd["out_of_scope"] = True
         le = (w_hosts.get(h["id"]) or {}).get("lease_end")
+        if le is None and h.get("lease_until"):
+            le = lease_end(None, None, h.get("lease_until"))
         if le is not None:
             hd["lease_end"] = le
         hp = host_pool(h["id"], pm) if pm else None
@@ -826,7 +826,11 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             save_json(last_path, p)
         raw_by_host[h["id"]] = p
         if hs.get("down") and not bop:
-            alerts.append(alert(f"ssh_fail:{h['id']}", "user", f"{h['label']}：探针连续失败 {hs['fails']} 次（{fmt_time(hs['since'], date=False)} 起：{err}）"))
+            alerts.append(host_down_alert(hcaps, h["id"], h["label"], fails=hs["fails"], since=hs["since"], err=err))
+        if hcaps.platform_ops == "remind" and le is not None:
+            exp_a = host_expiring_lease_alert(h["id"], h["label"], float(le), t)
+            if exp_a is not None:
+                alerts.append(exp_a)
         rec = {"t": t, "host": h["id"], "ok": hd["ok"]}
         if p:
             gp = [dict(g) for g in (p.get("gpu") or [])]
@@ -891,10 +895,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                     rec.setdefault("disk", {})[m["path"]] = round(md["avail_gb"], 2)
                 if hd["ok"] and ((m.get("min_gb") is not None and md["avail_gb"] < m["min_gb"]) or
                                  (m.get("max_used_pct") is not None and (md["used_pct"] or 0) > m["max_used_pct"])):
-                    low = f"{h['label']} {m['label']} 只剩 {md['avail_gb']:.1f} GiB"
-                    alerts.append(alert(f"disk_low:{h['id']}:{m['path']}", "both",
-                                        f"{low}：先清本项目能重算的中间文件；删结果、旧 checkpoint 前先问用户，不是本项目的告诉用户、不动别人的文件"
-                                        "（是谁占的：本地盘看工作台主机页“本地盘”一行，共享盘看组内服务器页「共享盘」；不跑 du、find）", low))
+                    alerts.append(disk_low_alert(hcaps, h["id"], h["label"], m["path"], m["label"], md["avail_gb"], min_gb=m.get("min_gb")))
             # 自定义检查
             ck = {c["id"]: c for c in p.get("checks") or []}
             hd["checks"] = [{"id": c["id"], "label": c["label"], **{k: ck.get(c["id"], {}).get(k) for k in
@@ -1148,14 +1149,16 @@ def _prune_out_of_scope_hosts(snap: dict, pid: str | None = None, glob_snap: dic
             if e.get("id") and any(j.get("project") == pid for j in (e.get("status") or {}).get("running") or []):
                 active_job_hosts.add(str(e["id"]))
     drop = {h["id"] for h in snap["hosts"]
-            if h.get("out_of_scope") and not h.get("pool") and not h.get("ephemeral") and h["id"] not in active_job_hosts}
+            if h.get("out_of_scope") and not h.get("pool") and caps_of_entry(h).link != "push" and h["id"] not in active_job_hosts}
     if not drop:
         return
     snap["hosts"] = [h for h in snap["hosts"] if h["id"] not in drop]
     snap["lanes"] = [ln for ln in snap["lanes"] if ln.get("host") not in drop]
     snap["history"] = [x for x in snap.get("history", []) if x.get("host") not in drop]
     snap["alerts"] = [a for a in snap["alerts"]
-                      if not any(a["key"] == f"ssh_fail:{hid}" or a["key"].startswith(f"disk_low:{hid}:") for hid in drop)]
+                      if not any(a["key"] == f"host_down:{hid}" or a["key"].startswith(f"host_down:{hid}:")
+                                 or a["key"].startswith(f"disk_low:{hid}:") or a["key"].startswith(f"host_expiring:{hid}:")
+                                 for hid in drop)]
 
 
 def _state_dir_dup_alerts(snap: dict, work: dict) -> None:
@@ -1170,7 +1173,7 @@ def _state_dir_dup_alerts(snap: dict, work: dict) -> None:
         hc = hcfg.get(hid)
         if hc and hc.get("worker_home"):
             scope = home_key(hc)
-        elif hc and is_standalone(hc):
+        elif hc and host_caps(hc).home[0] == "local":
             scope = ("host", str(hid), "")
         else:
             scope = ("shared", "")
@@ -1198,7 +1201,7 @@ def _state_dir_dup_alerts(snap: dict, work: dict) -> None:
 
 def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: float) -> None:
     """一条队列：按它的类型解析成车道与任务（QUEUE_PARSERS），各任务的归组与时间（_job_times），车道的汇总（总数、完成、未完成、预计完成）；
-    已归还主机的队列由别的主机代读或冻在归还前；失败、队列进程不在、借用约定挡住不会再放（borrow_cut）、归还后还有任务没跑完的告警。"""
+    已归还主机的队列由别的主机代读或冻在归还前；失败、队列进程不在、借用约定或外租到期截止挡住不会再放（host_cut）、归还后还有任务没跑完的告警。"""
     alerts, hcfg = snap["alerts"], work["hcfg"]
     src = q.get("read_via") or q["host"]                 # 实际读数据的主机（已归还的经共享盘由别的主机代读）
     hp = raw_by_host.get(src)
@@ -1242,7 +1245,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             if j["status"] == "running" and PO.frozen_claim(j.get("where"), work.setdefault("claims", PO.claim_view())):
                 j["frozen"] = True                    # 认领它的主机失联满 10 分钟、看板没说归还：所有权冻结，别的主机不动它（与 queue retry --force 同一门槛）
     if lane.get("held") and not lane.get("paused") and not any(j["status"] == "running" for j in jobs):
-        lane["paused"] = lane["waiting"]          # 被临时指令挡住（drain、本项目暂停、续租截止、约定归还）：按暂停算，不报空转（约定归还挡住的另报 borrow_cut）
+        lane["paused"] = lane["waiting"]          # 被临时指令挡住（drain、本项目暂停、续租截止、约定归还）：按暂停算，不报空转（约定归还/外租截止挡住的另报 host_cut）
     if not lane.get("paused") and not returned:
         _par_hint(q, lane, cfg, work, alerts, where)
     if lane.get("dep") not in (None, "wait"):    # 队首等的依赖跑失败了、找不到、成环：不改就一直不放行（labmon wait 与实验会话据此处理）
@@ -1314,15 +1317,8 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             alerts.append(alert(f"returned_unfinished:{q['id']}:{q['host']}:{int(returned)}", "both",
                                 f"{left}：把这条清单 labmon worker add 到别的在用主机（车道跟着登记走，monitor.toml 不用改）",
                                 f"{left}：可在项目的「管理」里换到别的主机，或由实验会话登记到别的主机"))
-    elif lane.get("held") == "deadline" and unfinished and (bw := next(x for x in snap["hosts"] if x["id"] == q["host"]).get("borrow") or {}).get("late"):
-
-        # 借来的主机上队首被约定归还挡住（borrow.late_jobs 认定约定归还是这台最早的截止）：这台不会再放它，叫醒会话换主机或请用户延长约定
-        # （怎么办的那句取 borrow.late_do）；只读 worker 已有的状态，不改放行规则。归还后由上面的 returned_unfinished 接手，续租截止挡住的不报
-        # 两边都要：会话那份写怎么办（borrow.late_do）；用户那份写人话（late_say：改约定或交给会话，#40）
-        head = f"{where} 还有 {unfinished} 个任务不会在这台放行：{lane['waiting']}"
-        # key 带主机与这一次借用（借用起点，同 borrow: 的 ep，#109、#129）：换到另一台借来的又被挡是新的一件；不带截止（可能取对方租期，各轮差几秒）
-        ep = f"{q['host']}:{round(bw['since'])}" if bw.get("since") else q["host"]
-        alerts.append(alert(f"borrow_cut:{q['id']}:{ep}", "both", f"{head}；{bw.get('late_do')}", f"{head}；{bw.get('late_say')}"))
+    elif lane.get("held") == "deadline" and unfinished and (cut_a := host_cut_alert(q, where, unfinished, lane["waiting"], next(x for x in snap["hosts"] if x["id"] == q["host"]), hcfg[q["host"]])):
+        alerts.append(cut_a)
     elif host_ok and unfinished and not lane["alive"] and not lane["managed"] and lane["started"] and not lane.get("paused"):
         # key 带锁里的 PID（#129）：拉起后又挂是新的一件；没有锁文件时不带
         alerts.append(alert(f"lock_dead:{q['id']}" + (f":{lane['pid']}" if lane.get("pid") else ""), "agent", f"{where} 的队列进程不在（PID {lane.get('pid')}），还有 {unfinished} 个任务没跑"))
@@ -1345,7 +1341,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
     占位任务的预计结束也取 worker 推演的：写了依赖的是它等的任务预计结束里最晚的（worker 的 dep_end），时长来源写“等 X、Y 跑完”；
     没有推演（不归 worker 管）时按估时猜。
     fresh：这一轮读到了数据；探针失败、车道用的是上一次的（build 里的 last_probe）时为 False，已用时间与日志静默照常长，
-    日志不更新与 noprogress 按它算不准，不报（主机掉线另有 ssh_fail；整个离开内网时 collect 另外整体过滤）。"""
+    日志不更新与 noprogress 按它算不准，不报（主机掉线另有 host_down；整个离开内网时 collect 另外整体过滤）。"""
     key = f"{lane_id}/{j['id']}"
     d, pl = j.pop("dur") or {}, j.pop("plan")   # 预计时长：worker 的 duration（同类历史、实际/估时比值），没有就用清单估时
     j["dur_min"] = d.get("min", j["est_min"])
@@ -1609,7 +1605,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
     al_cfg, alerts, hstate = cfg["alerts"], snap["alerts"], state.setdefault("hosts", {})
     fits = {}                                     # (how, 类按什么认, 类) → [(运行中任务, cpu_fit, 在哪, 哪台)]：cpu_low:、cpu_high: 跨主机合并（_cpu_fit_alerts）
     for hd in snap["hosts"]:
-        if not hd["ok"] or hd.get("ephemeral"):
+        if not hd["ok"] or caps_of_entry(hd).link == "push":
             continue
         lanes = [ln for ln in snap["lanes"] if ln["host"] == hd["id"]]
         # 占位、暂停、队首在等依赖的车道不算：卡空着是在等别的任务（依赖等不来另有 dep 告警）；不用卡的任务（车道的 no_gpu，#73）不算：卡本来就不用
@@ -1786,9 +1782,9 @@ NO_WORK_WAKE_S = 86400   # 项目跑空后这么久内给实验会话那条 no_w
 
 
 def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> None:
-    """推模式临时主机专属告警（#213、#561）：
-    - ephemeral_down（to=both）：运行中失联/被回收；
-    - ephemeral_ttl_warn（to=both）：在线且连续运行满 22h（距 24h 上限 ≤ 2h），或在跑任务预计结束明显越过 24h 释放线；
+    """推模式临时主机告警（#213、#561、#715）：
+    - host_down:<主机>:<实例>（to=both）：运行中失联/被回收（取代旧 ephemeral_down）；
+    - host_expiring:<主机>:<实例>（to=both）：在线且连续运行满 22h（距 24h 上限 ≤ 2h），或在跑任务预计结束明显越过 24h 释放线（取代旧 ephemeral_ttl_warn）；
     - ephemeral_dup（to=agent）：同项目多实例重复 job_id；
     - ephemeral_unmonitored（to=both）：项目主人的 Colab 活跃数连续两次同步都多于看板在线临时主机数（EP.unmonitored_colab，#676）；
     - colab_budget（to=both）：本项目有在线 Colab 实例时，项目主人的 CU 按当前速率撑不到在跑任务的预计结束，或余额低于 EP.COLAB_LOW_CU（EP.colab_budget，#700）。
@@ -1796,7 +1792,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
     alerts = snap["alerts"]
     lane_host = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     for hd in snap["hosts"]:
-        if not hd.get("ephemeral") or hd.get("released"):
+        if caps_of_entry(hd).link != "push" or hd.get("released"):
             continue
         p = raw_by_host.get(hd["id"]) or {}
         if not hd.get("ok"):
@@ -1810,7 +1806,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             page_msg = f"临时主机 {hd['label']} 失联离线（{why}），中断任务：{names}{art_s}"
             agent_msg = f"{page_msg}。请确认旧实例已离线后，在新 Colab 实例挂载云盘并从产物目录的 ckpt/latest.pt 续跑"
             iid = p.get("instance_id") or "none"
-            alerts.append(alert(f"ephemeral_down:{hd['id']}:{iid}", "both", agent_msg, page_msg))
+            alerts.append(alert(f"host_down:{hd['id']}:{iid}", "both", agent_msg, page_msg))
             continue
         end_ts = hd.get("ttl_end") if hd.get("ttl_end") is not None else EP.ttl_end(hd.get("started_at"))
         if end_ts is None:
@@ -1847,7 +1843,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
         page_msg = f"{head}。请确认 checkpoint 已同步 Google Drive，勿在该实例继续新开任务并准备新开实例续跑"
         agent_msg = f"{head}{art_s}。请确认 checkpoint 已原子同步至 Google Drive，勿在该实例再开新任务；如当前任务无法在释放前跑完，请准备新开 Colab 实例挂载云盘续跑"
         iid = hd.get("instance_id") or p.get("instance_id") or "none"
-        alerts.append(alert(f"ephemeral_ttl_warn:{hd['id']}:{iid}", "both", agent_msg, page_msg))
+        alerts.append(alert(f"host_expiring:{hd['id']}:{iid}", "both", agent_msg, page_msg))
     for jid, xs in sorted(EP.duplicate_jobs(cfg["id"], t).items()):
         hosts_s = "、".join(f"{x['label']}（{x['instance_id']}）" for x in xs)
         arts = list(dict.fromkeys(x["artifact_dir"] for x in xs if x.get("artifact_dir")))
@@ -1866,7 +1862,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
                      f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
                      f"处理完 labmon colab sync 一次，活跃数不再多于在线数告警即消失")
         alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, page_msg))
-    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(h.get("ephemeral") and h.get("ok") for h in snap["hosts"]) else None
+    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(caps_of_entry(h).link == "push" and h.get("ok") for h in snap["hosts"]) else None
     if cb and (cb["short"] or cb["low"]):
         kinds = [k for k in ("short", "low") if cb[k]]
         # 项目告警进项目快照，看得到这个项目的管理员也看得到：只写结论，不写余额、速率这些个人数字（只本人可见，见 labmon status 的「Colab 额度」段）
@@ -1888,7 +1884,12 @@ def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float) -> 
     last = max([j.get("end_ts") or 0 for j in snap["jobs"]] + [quiet])
     snap["no_work_since"] = None if wjobs or any(ln.get("unfinished") for ln in snap["lanes"]) else last or t
     if snap["no_work_since"]:
-        snap["alerts"] = [a for a in snap["alerts"] if a["key"].split(":")[0] not in ("ssh_fail", "disk_low", "idle")]
+        snap["alerts"] = [
+            a for a in snap["alerts"]
+            if not is_host_link_down(a)
+            and not (a["key"].startswith("host_expiring:") and a.get("to") == "agent")
+            and a["key"].split(":")[0] not in ("disk_low", "idle")
+        ]
         # 跑空了叫醒实验会话一次（#43；维护者 2026-11-18 定只给会话、不推给用户）：key 带起点，这一段空着只报一次，加了任务再跑空才再报
         since = snap["no_work_since"]
         # 从没跑过任务的（刚登记）不算跑空：起点每轮都是现在，不报；空了一天以上的不再报（快照里的旧任务过了保留期，起点会往前挪）
@@ -1984,6 +1985,89 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float) -> None:
     snap["alerts"].append(alert(f"wait_gone:{round(last)}", "user",
                                 f"实验会话 {fmt_time(last)} 起没在挂 labmon wait：本项目还有任务没跑完，给会话的告警（失败、依赖卡住、借到卡等）送不到它。"
                                 "回到负责这个项目的会话，让它重挂 labmon wait"))
+
+
+def is_host_link_down(a: dict) -> bool:
+    """判断一条告警是否为常驻主机（SSH/Agent）链路掉线告警（host_down:<主机>，to='user'；#690 U8 / #715）。
+    工作台 overview.health 已另行推送与展示，项目侧 push_owner / alert_msgs / _no_work 跳过；
+    推模式临时实例运行中失联（host_down:<主机>:<实例>，to='both'）携带中断任务与续跑目录，不跳过。"""
+    return (a.get("key") or "").startswith("host_down:") and a.get("to") == "user"
+
+
+def host_down_alert(caps: HostCaps, hid: str, label: str, *, fails: int, since: float, err: str | None) -> dict:
+    """按主机能力 caps.link 生成常驻主机统一 host_down:<主机> 告警（唯一实现，#690 U8 + S3 / #715）。"""
+    at = fmt_time(since, date=False)
+    detail = f"：{err}" if err else ""
+    if caps.link == "agent":
+        msg = (f"{label}：出站 Agent 心跳连续超时 {fails} 次（{at} 起{detail}）；"
+               "请检查目标机网络与本机 labmon-agent 服务状态（无入站 SSH）")
+    else:
+        msg = (f"{label}：SSH 探针连续失败 {fails} 次（{at} 起{detail}）；"
+               "请检查主机连通、租期或是否触发 SSH 限流（勿频繁裸 ssh）")
+    return alert(f"host_down:{hid}", "user", msg)
+
+
+def host_expiring_lease_alert(hid: str, label: str, lease_end_ts: float, t: float) -> dict | None:
+    """外租短租主机（caps.platform_ops == 'remind'）临期预警 host_expiring:<主机>:<6h|24h>:<到期时刻>（to='agent'，#715）。
+    复用 health.LEASE_WARN_H 分档；用户侧已由 overview.health 推送 host_lease 与工作台 alertsOf 展示，不重复推手机。"""
+    max_h, min_h = max(LEASE_WARN_H), min(LEASE_WARN_H)
+    left_s = lease_end_ts - t
+    if left_s > max_h * 3600:
+        return None
+    tier = f"{min_h}h" if left_s <= min_h * 3600 else f"{max_h}h"
+    left_txt = f"已过到期时刻（{fmt_time(lease_end_ts)}）" if left_s <= 0 else f"距到期（{fmt_time(lease_end_ts)}）仅剩 {fmt_dur(left_s)}"
+    msg = (f"外租主机 {label} 临近到期（{left_txt}）：请尽快将产物与日志回传本机或持久存储并逐项核对，"
+           f"勿再投跑不完的长任务；如需继续使用请联系用户在外平台续租并更新到期时间（labmon host edit {hid} --until …），"
+           f"退租后执行 labmon host return {hid}")
+    return alert(f"host_expiring:{hid}:{tier}:{round(lease_end_ts)}", "agent", msg)
+
+
+def host_cut_alert(q: dict, where: str, unfinished: int, waiting: str, hd: dict, h_cfg: dict) -> dict | None:
+    """车道队首被截止挡住不会再放行时的统一 host_cut 告警（唯一实现，#690 U8 / #715）：
+    - 借来主机：borrow.late 非空（约定归还是最早截止）发 host_cut:<车道>:<主机>[:<借用起点>]，复用 borrow.late_do / late_say；
+    - 外租短租主机（caps.platform_ops == 'remind' 且 caps.deadline，非借来）：发 host_cut:<车道>:<主机>[:<到期时刻>]；
+    - SCM 预备续租截止（续租后主机还会回来）：返回 None。"""
+    head = f"{where} 还有 {unfinished} 个任务不会在这台放行：{waiting}"
+    bw = hd.get("borrow") or {}
+    if bw.get("late"):
+        ep = f"{q['host']}:{round(bw['since'])}" if bw.get("since") else q["host"]
+        return alert(f"host_cut:{q['id']}:{ep}", "both", f"{head}；{bw.get('late_do')}", f"{head}；{bw.get('late_say')}")
+    hcaps = host_caps(h_cfg)
+    if not bw and hcaps.platform_ops == "remind" and hcaps.deadline:
+        le = hd.get("lease_end")
+        if le is None and h_cfg.get("lease_until"):
+            le = lease_end(None, None, h_cfg.get("lease_until"))
+        ep = f"{q['host']}:{round(le)}" if le else q["host"]
+        agent_msg = (f"{head}；外租主机到期前跑不完，不会在这台放行：请把清单换到其他可用主机（labmon worker add），"
+                     f"或请用户在外平台续租并更新到期时间（labmon host edit {q['host']} --until …）")
+        page_msg = f"{head}；外租主机到期前跑不完，可在外平台续租并更新到期时间，或由实验会话换到其他主机"
+        return alert(f"host_cut:{q['id']}:{ep}", "both", agent_msg, page_msg)
+    return None
+
+
+def disk_low_alert(caps: HostCaps, hid: str, label: str, path: str, mount_label: str, avail_gb: float,
+                   *, min_gb: float | None = None) -> dict:
+    """按主机能力生成统一 disk_low:<主机>:<路径> 告警（唯一实现，#690 U8 / #715，合并旧 ephemeral_disk_low）。"""
+    if caps.link == "push":
+        lim = min_gb if min_gb is not None else EP.CLOUD_LOW_GB
+        low = f"临时主机 {label} 云盘 {mount_label} 仅剩 {avail_gb:.2f} GiB（低于 {lim:g} GiB）"
+        return alert(
+            f"disk_low:{hid}:{path}", "agent",
+            f"{low}：请及时清理云盘上旧 checkpoint 或已无用的归档，避免训练回写失败（严禁对 Google Drive 跑 du/find）",
+        )
+    low = f"{label} {mount_label} 只剩 {avail_gb:.1f} GiB"
+    if caps.disk_scan == "work":
+        return alert(
+            f"disk_low:{hid}:{path}", "both",
+            f"{low}：请运行 labmon disk 查看占用并清理缓存（labmon worker clean {hid}），删结果、旧 checkpoint 前先问用户（不跑 du、find）",
+            low,
+        )
+    return alert(
+        f"disk_low:{hid}:{path}", "both",
+        f"{low}：先清本项目能重算的中间文件；删结果、旧 checkpoint 前先问用户，不是本项目的告诉用户、不动别人的文件"
+        "（是谁占的：本地盘看工作台主机页“本地盘”一行，共享盘看组内服务器页「共享盘」；不跑 du、find）",
+        low,
+    )
 
 
 def alert(key: str, to: str, msg: str, page: str | None = None) -> dict:
@@ -2442,22 +2526,24 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
                         "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
                         "hide_done_hours": cfg["hide_done_hours"], "read_via": None, "label": ""})
         cfg = dict(cfg, hosts=ehs, queues=eqs)
-    live = {h["id"]: h for h in cfg["hosts"] if not h["returned"] and not h.get("pool") and not h.get("ephemeral") and not is_agent(h)}     # 算力池、临时主机与 Agent 主机都不走 SSH 探测
+    caps_by_id = {h["id"]: host_caps(h) for h in cfg["hosts"]}
+    live = {h["id"]: h for h in cfg["hosts"] if not h["returned"] and not h.get("pool") and caps_by_id[h["id"]].link == "ssh"}     # 算力池、临时主机与 Agent 主机都不走 SSH 探测
     lan, probes = L.gather(live, lambda h: run_probe(cfg, h) if (use_ssh or not h["ssh"]) else (None, "未连接（--no-ssh）"),
                            lambda k: use_ssh and bool(live[k]["ssh"])) if live else ({"ok": True, "since": None}, {})     # 本机不在内网：不连，也不算探针失败
     active_agent_hids: set[str] = set()
     for h in cfg["hosts"]:
-        if not h["returned"] and not h.get("pool") and not h.get("ephemeral") and is_agent(h):
+        if not h["returned"] and not h.get("pool") and caps_by_id[h["id"]].link == "agent":
             active_agent_hids.add(h["id"])
             probes[h["id"]] = AG.probe_for_project(cfg, h, now)
     AG.unregister_project(str(cfg["id"]), keep_hids=active_agent_hids)
     probes.update({h["id"]: (None, "已归还") for h in cfg["hosts"] if h["returned"]})     # 不再连接
     probes.update({h["id"]: (None, POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})
-    probes.update({h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if h.get("ephemeral")})
+    probes.update({h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if caps_by_id[h["id"]].link == "push"})
     snap = build(cfg, probes, out_dir, lan, glob_snap)
-    if not lan["ok"]:                                  # 数据是离开内网前的：仅过滤依赖内网旧探针的告警，保留在线临时主机与在线 Agent 主机的新鲜告警（#213、#402）
-        agent_ids = {h["id"] for h in cfg["hosts"] if is_agent(h)}
-        push_online_hosts = {h["id"] for h in snap["hosts"] if (h.get("ephemeral") or h["id"] in agent_ids) and h.get("ok")}
+    if not lan["ok"]:                                  # 数据是离开内网前的：仅过滤依赖内网旧探针的告警，保留出站 Agent 与推模式临时主机的新鲜告警（#213、#402、#715）
+        remote_ids = {hid for hid, c in caps_by_id.items() if c.link in ("agent", "push")}
+        ssh_ids = {hid for hid, c in caps_by_id.items() if c.link == "ssh"}
+        push_online_hosts = {h["id"] for h in snap["hosts"] if h["id"] in remote_ids and h.get("ok")}
         lane_host = {ln["id"]: ln.get("host") for ln in snap["lanes"]}
         push_online_jobs = {j["id"] for j in snap["jobs"] if lane_host.get(j.get("lane")) in push_online_hosts}
 
@@ -2468,7 +2554,9 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
                 return len(parts) > 1 and parts[1] in push_online_jobs
             if kind == "gpu_idle":
                 return len(parts) > 1 and parts[1] in push_online_hosts
-            return kind != "ssh_fail"
+            if kind == "host_down":
+                return not (is_host_link_down(a) and len(parts) > 1 and parts[1] in ssh_ids)
+            return True
 
         snap["alerts"] = [a for a in snap["alerts"] if _keep_offline(a)]
         snap["lan"] = lan
