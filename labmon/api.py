@@ -852,8 +852,10 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
     def where(j):
         ln = lanes.get(j.get("lane"))
         return f"{ln.get('label') or j['lane']}（{ln.get('host')}）" if ln else str(j.get("lane"))
-    cores = {(e.get("id"), r.get("name")): (r.get("use") or {}).get("cores") for e in (glob or {}).get("hosts") or []
-             for r in (e.get("status") or {}).get("running") or [] if r.get("project") == pid}
+    # 临时实例几路同时跑时整台核数分不开各路（#695）：写「整台 CPU」
+    cores = {(e.get("id"), r.get("name")): ((u.get("cores"), "") if u.get("cores") is not None else ((u.get("whole") or {}).get("cores"), "整台 "))
+             for e in (glob or {}).get("hosts") or []
+             for r in (e.get("status") or {}).get("running") or [] if r.get("project") == pid for u in [r.get("use") or {}]}
     run = [j for j in jobs if j.get("status") == "running"]
     if run:
         o.p("运行中：")
@@ -865,7 +867,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
                 f"预计 {fmt_time(j['eta_ts'])} 结束（{j.get('eta_source') or '—'}）" if j.get("eta_ts") else "",
                 f"超估时 {fmt_dur(j['overrun_min'] * 60)}" if j.get("overrun_min") else "",
                 "挂起中（SIGSTOP）" if j.get("suspended") else "",
-                f"CPU {cores[(host, j['id'])]:.1f} 核" if cores.get((host, j["id"])) is not None else ""]
+                f"{cores[(host, j['id'])][1]}CPU {cores[(host, j['id'])][0]:.1f} 核" if (cores.get((host, j["id"])) or (None,))[0] is not None else ""]
         o.p(f"  {j['id']}（{where(j)}）：" + "，".join(b for b in bits if b))
         if j.get("artifact_dir"):
             o.p(f"      产物：{j['artifact_dir']}")

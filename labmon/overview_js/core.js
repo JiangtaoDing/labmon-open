@@ -1,6 +1,9 @@
 const LANOFF = () => D.lan?.ok === false;          // 本机不在内网（看板连不上平台与任何一台服务器）
 const g1 = x => x == null ? "—" : (+x).toFixed(1);
 const mb2g = x => x == null ? "—" : (x / 1024).toFixed(1);
+// 任务用量（核、GiB）：大于 0 但不到 0.1 的写「<0.1」，不写成「0.0」让人读成没在用（#695）；返回纯文字，拼进 HTML 时过 esc
+const g1s = x => x != null && x > 0 && x < 0.1 ? "<0.1" : g1(x);
+const mb2gs = x => g1s(x == null ? null : x / 1024);
 const pct = (a, b) => b ? Math.round(100 * a / b) : null;
 const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h.status ? [...h.status.running.map(j => ({...j, src: "worker"})), ...h.status.external.map(j => ({...j, src: "gpu_queue"}))] : [];

@@ -1,6 +1,6 @@
 """改页面时的离线预览：用页面测试的快照（snapshots.py）经 collect.write_page 渲染两页到临时目录（退出时删掉），起一个只读的静态服务看。
 
-    python3.11 tests/pages/preview.py [--port 8799] [--kind normal|evil|sparse|dense|many|overdue|longq|moved|deps|scale|lite] [--as admin|public|user|empty] [--prefix /pfx]
+    python3.11 tests/pages/preview.py [--port 8799] [--kind normal|evil|sparse|dense|many|overdue|longq|moved|deps|ephemeral|ephemeral_par|scale|lite] [--as admin|public|user|empty] [--prefix /pfx]
 
 不 ssh、不连平台、不发通知，不碰 8765 上的看板与 ~/.local/state/labmon（状态目录指到临时目录）。
 目录布局照看板服务：/ 是工作台，/p/<项目>/ 是项目页，页面定时取的 /overview.json、/records.json、
@@ -44,6 +44,7 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "par10": ("overview", "project_par10", "records", "project_events"),
          "shared": ("overview_shared", "project_shared", "records", "project_events"),
          "ephemeral": ("overview_ephemeral", "project_ephemeral", "records", "project_events"),
+         "ephemeral_par": ("overview_ephemeral_par", "project_ephemeral", "records", "project_events"),     # #695：一台 Colab 上两路同时跑，用量写整台、整卡
          "scale": ("overview_scale", "project_scale", "records", "project_events"),     # #650：时间线性能基准（40 台 × 8 卡约 2.4 万条占用、项目页 40 条车道）
          "lite": ("overview_lite", "project", "records", "project_events")}     # #603：/overview.json 的汇总形状（推演车道只带 end 与在跑的行、todo 只带 n）
 

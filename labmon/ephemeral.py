@@ -58,6 +58,7 @@ MAX_ACTIVE_PER_PROJECT = 5
 STORAGE_MAX = 4
 GPUS_MAX = 16
 JOBS_MAX = 128
+LANE_OVERLAP_TOL_S = 10.0        # 两路运行区间重叠超过客户端一个采样周期（10 秒）才算同时在跑（lane_overlap，#695）
 PAR_MAX = 16                     # batch --par 同一实例最多同时跑几路（与客户端 labmon_ephemeral.PAR_MAX 一致，#684）
 LABEL_MAX = 60
 ACCEL_MAX = 32
@@ -466,6 +467,56 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
     return out
 
 
+def lane_overlap(jobs: list[dict], t: float) -> dict[str, tuple[list[str], list[str]]]:
+    """同一实例上各路任务和谁同时跑过（唯一实现，#695）：返回 {任务 id: (同机的其他路, 其中共用卡的)}，只含开跑过的（running/done/failed 且有 start_ts）。
+    t 是观测截止（这份记录的 last_seen）：运行区间是 [start_ts, min(end_ts 或 t, t)]，只认看到过的那段，不把在跑的延到看不到的时刻
+    （下一跳前就结束的、超时结转时写的 end_ts 都不往后延，#695 审查）；重叠超过 LANE_OVERLAP_TOL_S 才算（顺序复用时上一条的结束与下一条的开始可能差几秒）；
+    再并上记录里这一次运行已记下的 with_host / with_gpu（_carry_overlap：同名重跑会盖掉旧区间，已经发生的重叠不能跟着丢）。
+    Colab 容器里 CPU、内存只读得到整台，显存只读得到整卡：同机过的那一路整台用量分不开，同卡过的整卡显存分不开，不进按任务的历史。"""
+    spans = []
+    acc: dict[str, tuple[set, set]] = {}
+    for j in jobs:
+        if j.get("status") not in ("running", "done", "failed") or j.get("start_ts") is None:
+            continue
+        s0 = float(j["start_ts"])
+        e1 = min(float(j["end_ts"]), float(t)) if j.get("status") != "running" and j.get("end_ts") is not None else float(t)
+        spans.append((s0, max(s0, e1), j["id"], set(j.get("gpus") or [])))
+        acc[j["id"]] = (set(j.get("with_host") or []), set(j.get("with_gpu") or []))
+    spans.sort(key=lambda x: (x[0], x[2]))
+    for i, (s0, e1, jid, g) in enumerate(spans):
+        for s1, e2, oid, og in spans[i + 1:]:
+            if s1 >= e1 - LANE_OVERLAP_TOL_S:          # 按开始排好：后面的开始得更晚，都叠不上了
+                break
+            if min(e1, e2) - s1 <= LANE_OVERLAP_TOL_S:
+                continue
+            acc[jid][0].add(oid)
+            acc[oid][0].add(jid)
+            if g & og:
+                acc[jid][1].add(oid)
+                acc[oid][1].add(jid)
+    return {jid: (sorted(wh), sorted(wg)) for jid, (wh, wg) in acc.items()}
+
+
+def _carry_overlap(old_jobs: list[dict], jobs: list[dict], seen: float) -> list[dict]:
+    """把已经发生的重叠记到这一次运行上（#695 审查）：同名重跑会让 _norm_jobs / _merge_jobs 用新一轮盖掉旧区间，
+    只按当前区间重算会忘掉旧一轮和别的路同时跑过。按上一份记录算出的重叠（截到它的 last_seen：seen，只记已经看到的）并进同一次运行
+    （同 id、同 start_ts）的 with_host / with_gpu；新一轮运行从空开始。"""
+    ov_old = lane_overlap(old_jobs, seen)
+    old_by = {o["id"]: o for o in old_jobs}
+    out = []
+    for j in jobs:
+        o = old_by.get(j["id"])
+        j = {k: v for k, v in j.items() if k not in ("with_host", "with_gpu")}
+        if o is not None and o.get("start_ts") is not None and j.get("start_ts") == o.get("start_ts"):
+            wh, wg = ov_old.get(j["id"], ([], []))
+            if wh:
+                j["with_host"] = wh
+            if wg:
+                j["with_gpu"] = wg
+        out.append(j)
+    return out
+
+
 def _gpu_idx_map(rec: dict) -> tuple[dict[str, int], dict[int, str], dict[int, float]]:
     """从记录中取出 uuid→index、index→uuid、index→util 映射。"""
     hid = rec["host_id"]
@@ -495,11 +546,14 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
     u2i, i2u, i2util = _gpu_idx_map(rec)
     root = _root_for(hid)
     mem_gb = rec_mem_gb(rec)
+    # 和别的路同时跑过的，整台内存峰值不进按任务的历史；同卡过的，整卡显存峰值也不进（#695：会经 _hist_pick 转送给 worker 估资源）
+    ov = lane_overlap(list({**{x["id"]: x for x in rec.get("jobs") or []}, **{x["id"]: x for x in jobs}}.values()), float(rec.get("last_seen") or t))
     rows: list[dict] = []
     rep_keys: set[tuple[int, str, str, str]] = set()
     for j in jobs:
         if j["status"] not in ("done", "failed"):
             continue
+        w_host, w_gpu = ov.get(j["id"], ([], []))
         s0 = j.get("start_ts") or j.get("end_ts") or t
         e1 = j.get("end_ts") or t
         if e1 < s0:
@@ -519,9 +573,9 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             "root": root, "queue": EPHEMERAL_QUEUE, "gpus": g_uuids, "rc": rc_str,
             "wait": 0.0, "gpu_util": gpu_util,
         }
-        if j.get("vram_peak") is not None:
+        if j.get("vram_peak") is not None and not w_gpu:
             row["vram_peak"] = j["vram_peak"]
-        if j.get("ram_peak") is not None:
+        if j.get("ram_peak") is not None and not w_host:
             row["ram_peak"] = j["ram_peak"]
         if rec_accel(rec):
             row["accel"] = rec_accel(rec)
@@ -933,6 +987,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         superseded_running: list[dict] = []
         if same_inst and merge_jobs and old.get("jobs"):
             jobs, superseded_running = _merge_jobs(old.get("jobs") or [], jobs, t, closing=closing)
+        if same_inst:
+            jobs = _carry_overlap(old.get("jobs") or [], jobs, float(old.get("last_seen") or t))
 
         # 预计算本轮多任务总数、保修截止、交棒截止与阶段，供节流放行与 wake 统一判定（#570、#576、#578）
         eff_task_total = raw_task_total if raw_task_total is not None else (old.get("task_total") if same_inst else None)
@@ -1155,10 +1211,12 @@ def _done_rows(rec: dict, proj_ids: set[str]) -> list[dict]:
     hid, pid = rec["host_id"], rec["project"]
     _, i2u, _ = _gpu_idx_map(rec)
     root = _root_for(hid)
+    ov = lane_overlap(rec.get("jobs") or [], float(rec["last_seen"]))
     out: list[dict] = []
     for j in rec.get("jobs") or []:
         if j["status"] not in ("done", "failed"):
             continue
+        w_host, w_gpu = ov.get(j["id"], ([], []))
         s0 = j.get("start_ts") or j.get("end_ts") or rec["last_seen"]
         e1 = j.get("end_ts") or rec["last_seen"]
         out.append({
@@ -1169,7 +1227,7 @@ def _done_rows(rec: dict, proj_ids: set[str]) -> list[dict]:
             "link": pid if pid in proj_ids else None,
             "t0": round(s0), "t1": round(e1),
             "artifact_dir": j.get("artifact_dir"),
-            "with_host": [], "with_gpu": [],
+            "with_host": w_host, "with_gpu": w_gpu,
         })
     return out[-60:]
 
@@ -1191,6 +1249,37 @@ def _ended_entry(rec: dict, proj_ids: set[str]) -> dict:
         "cu_rate": rec.get("cu_rate"),
         "done": _done_rows(rec, proj_ids),
     }
+
+
+def lane_use(j: dict, run_now: list[dict], overlap: tuple[list[str], list[str]], *, gpus: list[dict], cpu_used, mem, t: float) -> dict:
+    """临时实例上一路在跑任务的 use（#695）：能归到这一路的才填，分不开的那几项填 None、原值放进 whole（页面写「整台」「整卡」）。
+    此刻没有别的路在跑：cores、ram 归它；此刻卡上没有别的路：vram 归它；运行期间从没和别的路同时跑（overlap 的同机为空）：ram_peak 归它，
+    从没同卡：vram_peak 归它。nproc 为 None（Colab 容器里看不到这一路有几个进程）。"""
+    w_host, w_gpu = overlap
+    jg = set(j.get("gpus") or [])
+    others = [x for x in run_now if x["id"] != j["id"]]
+    host_now = bool(others)
+    gpu_now = any(jg & set(x.get("gpus") or []) for x in others)
+    vram_now = sum(g["mem_used"] for g in gpus if g["index"] in jg) if jg else 0.0
+    vram_pk = max(float(j["vram_peak"]), vram_now) if j.get("vram_peak") is not None else vram_now
+    ram_now = mem["used_gb"] if mem else None
+    ram_pk = (max(float(j["ram_peak"]), ram_now) if (j.get("ram_peak") is not None and ram_now is not None)
+              else (float(j["ram_peak"]) if j.get("ram_peak") is not None else ram_now))
+    vals = {
+        "cores": (cpu_used, host_now), "ram": (ram_now, host_now),
+        "ram_peak": (round(ram_pk, 2) if ram_pk is not None else None, bool(w_host)),
+        "vram": (vram_now if jg else 0.0, bool(jg) and gpu_now),
+        "vram_peak": (round(vram_pk, 1) if jg else 0.0, bool(jg) and bool(w_gpu)),
+    }
+    use = {"t": t, "nproc": None, "util_mean": j.get("util_mean"), "with_host": list(w_host), "with_gpu": list(w_gpu)}
+    whole = {}
+    for k, (v, shared) in vals.items():
+        use[k] = None if shared else v
+        if shared and v is not None:
+            whole[k] = v
+    if whole:
+        use["whole"] = whole
+    return use
 
 
 def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> tuple[list[dict], list[dict]]:
@@ -1239,6 +1328,8 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
         plan_jobs = []
         par = rec.get("par") or 1
         prep = False
+        ov = lane_overlap(rec.get("jobs") or [], float(rec["last_seen"]))
+        run_now = [j for j in rec.get("jobs") or [] if j["status"] == "running"]
         for j in rec.get("jobs") or []:
             if j["status"] == "running":
                 jph = job_phase(j, eff_phase)           # 每路各自的阶段（#684）
@@ -1246,11 +1337,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                 eta_ts = _job_eta(j, prog, pid, t, phase=jph)
                 pj = prog.get((pid, j["id"]))
                 g_uuids = [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []]
-                vram_sum = sum(g["mem_used"] for g in gpus if g["index"] in (j.get("gpus") or []))
-                vram_pk = max(float(j["vram_peak"]), vram_sum) if j.get("vram_peak") is not None else vram_sum
-                ram_now = mem["used_gb"] if mem else None
-                ram_pk = (max(float(j["ram_peak"]), ram_now) if (j.get("ram_peak") is not None and ram_now is not None)
-                          else (float(j["ram_peak"]) if j.get("ram_peak") is not None else ram_now))
+                use = lane_use(j, run_now, ov.get(j["id"], ([], [])), gpus=gpus, cpu_used=cpu_used, mem=mem, t=rec["last_seen"])
                 running_rows.append({
                     "kind": "ephemeral", "root": root, "queue": EPHEMERAL_QUEUE, "project": pid,
                     "name": j["id"], "pid": 0, "gpus": g_uuids, "tag": None, "hold": False,
@@ -1261,12 +1348,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
                     "t0": j.get("start_ts") or rec["last_seen"],
                     "artifact_dir": j.get("artifact_dir"),
                     "phase": jph,
-                    "use": {
-                        "t": rec["last_seen"], "nproc": 1,
-                        "ram": ram_now, "ram_peak": round(ram_pk, 2) if ram_pk is not None else None,
-                        "vram": vram_sum if g_uuids else 0.0, "vram_peak": round(vram_pk, 1) if g_uuids else 0.0,
-                        "cores": cpu_used, "util_mean": j.get("util_mean"), "with_host": [], "with_gpu": [],
-                    },
+                    "use": use,
                     **({"prog": {k: v for k, v in pj.items() if k != "id"}} if pj else {}),
                 })
                 plan_jobs.append({

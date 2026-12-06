@@ -446,7 +446,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
         "id": "colab_s1", "status": "running", "gpus": [0],
         "start_ts": 1793774460.0, "end_ts": null, "rc": null, "est_min": 90.0,
         "progress": [30, 100], "last_line": "PROGRESS 30/100 loss=0.42",
-        "util_mean": 85.0, "vram_peak": 9216.0, "ram_peak": 6.1, // 可选运行期累计均值与峰值（finish 时冻结，防退出后 0.0 覆盖）；同卡多路并行时各路记的是整卡数
+        "util_mean": 85.0, "vram_peak": 9216.0, "ram_peak": 6.1, // 可选运行期累计均值与峰值（finish 时冻结，防退出后 0.0 覆盖）；Colab 容器里内存只读得到整台、显存只读得到整卡，客户端各路报的都是整台/整卡数，看板按各路运行区间判（`ephemeral.lane_overlap`，#695）：和别的路同时跑过的不把 `ram_peak`、同卡跑过的不把 `vram_peak` 记进按任务的用量历史，工作台在跑行的 `use` 里分不开的那几项为 null、原值在 `use.whole`
         "phase": "running",            // 可选，只对 running 行有意义：这一路自己的阶段（#684，取值同顶层 phase，grace 不认），一路在准备、另一路在训练时看板只暂停准备那路的 noprogress 与 ETA；不带的随顶层 phase（ephemeral.job_phase）
         "artifact_dir": "/content/drive/MyDrive/labmon/projects/proj-a/runs/colab_s1"   // 可选，最长 256 字符
       }]

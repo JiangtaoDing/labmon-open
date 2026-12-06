@@ -85,6 +85,36 @@ module.exports = function register(ctx) {
     clean(page(BC, "#/"), "ephemeral evil #/");
     clean(page(BC, "#/host/colab-t4-01"), "ephemeral evil #/host/colab-t4-01");
   });
+  t("overview", "#695 临时实例每路用量：独自跑的照常归它，几路同时跑写整台、整卡并画成一段合计，小值写 <0.1，基本没用 GPU 直说", () => {
+    // 独自在跑：用量口径写整台容器、整卡；GPU 活动写所用卡近 10 分钟、1 小时
+    const C0 = ovCtx(OVEPH, RR);
+    const d0 = run(C0, '(() => { const h = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...h.status.running[0], h}); })()');
+    has(d0, "这一路独自在这台实例上跑"); has(d0, "所用卡近 10 分钟平均 86.0%、近 1 小时 84.0%"); ok(!d0.includes("基本没用 GPU"), "运行期平均 85% 不该说没用 GPU");
+    // 两路同时在一张 T4 上跑、I/O 型（整卡 337 MiB、利用率 0.2%）：看板给的 use 里分不开的几项是 null、原值在 whole
+    const S = J("overview_ephemeral_par.json"), st = S.hosts.find(x => x.id === "colab-t4-01").status;
+    const C = ovCtx(S, RR), hp = page(C, "#/host/colab-t4-01"); clean(hp, "ephemeral par #/host/colab-t4-01");
+    has(hp, "整台 &lt;0.1", "两路同时跑：核数写整台，小于 0.1 写 <0.1"); has(hp, "整卡 0.3"); has(hp, "整台 3.0");
+    has(hp, "2 路合计：io_a、io_b", "CPU、内存、显存条画成一段合计");
+    has(hp, "看不到各路进程，分不开各路");
+    ok(!hp.includes("其他进程 0.0 核") && !hp.includes("其他进程 &lt;0.1 核"), "整台核数不再被算成其他进程");
+    const ms = run(C, 'memSegs(D.hosts.find(x => x.id === "colab-t4-01")).segs');
+    ok(Math.abs(ms.reduce((a, x) => a + x.w, 0) - 100 * 3.0 / st.info.mem.limit) < 0.01, "内存条只画一份整台，不按路叠两份：" + JSON.stringify(ms.map(x => x.w)));
+    const gs = run(C, '(() => { const hh = D.hosts.find(x => x.id === "colab-t4-01"); return gpuSegs(hh, hh.status.info.gpus[0]).segs; })()');
+    ok(gs.length === 1 && gs[0].label === "2 路", "显存条一段 2 路合计，不按路等分：" + JSON.stringify(gs));
+    const d = run(C, '(() => { const hh = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...hh.status.running[0], h: hh}); })()');
+    has(d, "和 io_b 同时跑过"); has(d, "写「整台」的是整台的 CPU、内存，写「整卡」的是整张卡的显存"); has(d, "这几项峰值不记进按任务的历史");
+    has(d, "这一路基本没用 GPU：运行期平均 0.2%，峰值显存 0.3 GiB（整卡）");
+    has(d, "近 10 分钟内用过 GPU");
+    // 最近跑完的行写出同卡、同机
+    has(hp, "同卡 1 · 同机 1");
+    // 任务名里的恶意字符串在合计段、口径行里都转义
+    const B = JSON.parse(JSON.stringify(S));
+    const bst = B.hosts.find(x => x.id === "colab-t4-01").status;
+    bst.running[0].name = "a" + BAD; bst.running[1].use.with_host = bst.running[1].use.with_gpu = ["a" + BAD];
+    const BC = ovCtx(B, RR);
+    clean(page(BC, "#/host/colab-t4-01"), "ephemeral par evil host");
+    clean(run(BC, '(() => { const hh = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...hh.status.running[1], h: hh}); })()'), "ephemeral par evil detail");
+  });
   ta("overview", "#288/#395 我的 Colab 在线实例聚合、近期使用情况图表与心跳单向远程停机 UI", async () => {
     const S = JSON.parse(JSON.stringify(OVEPH));
     const usage7 = structuredClone(S.ephemeral_usage);
