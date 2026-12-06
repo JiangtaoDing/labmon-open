@@ -917,4 +917,145 @@ module.exports = function register(ctx) {
     h.task_progress.running_ids = ["x" + BAD, "colab_s1"];
     clean(page(ovCtx(snap, RR), "#/host/colab-t4-01"), "#684 evil host");
   });
+
+  t("overview", "#736 U3b Q17：Colab 页与抽屉「Google Drive」存储块（full / labmon_only 口径、回收站提示、走势图、脱敏分布与共源组件）", () => {
+    const now = OVEPH.generated;
+    const mkColabMe = drive => ({
+      ...ADMIN_ME,
+      own: ["proj-a", "proj-b"],
+      colab: {balance: 62.5, rate: 1.96, active: 1, updated: now - 120, drive},
+    });
+    const mkCtxColab = drive => {
+      const S = JSON.parse(JSON.stringify(OVEPH));
+      S.my_colab = {balance: 62.5, rate: 1.96, active: 1, updated: now - 120, drive};
+      const C = mkCtx(ovSrc, S, {hash: "#/fleet/colab", filename: "overview.js", me: mkColabMe(drive)});
+      C.RR = RR;
+      run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true;");
+      return C;
+    };
+
+    // 1. 无 drive 数据空态
+    const C0 = mkCtxColab(null);
+    const h0 = page(C0, "#/fleet/colab");
+    clean(h0, "#736 drive 空态");
+    has(h0, "Google Drive");
+    has(h0, "尚未同步 Google Drive 额度");
+    has(h0, "--scan-drive");
+
+    // 2. 仅 about 额度（无 scan、有回收站可清理）
+    const C1 = mkCtxColab({remote: "gdrive", total_gb: 100.0, used_gb: 88.0, trash_gb: 9.5, free_gb: 12.0, at: now - 180});
+    const h1 = page(C1, "#/fleet/colab");
+    clean(h1, "#736 drive 仅 about");
+    has(h1, "仅额度");
+    has(h1, "88.0<small> / 100 GiB</small>");
+    has(h1, "78.5<small> GiB</small>", "活跃占用应为 used - trash");
+    has(h1, "回收站占用 <b>9.5 GiB</b>");
+    has(h1, "labmon colab sync --scan-drive");
+
+    // 3. full 口径：含 projects / shared / other_drive / trashed + 30 天走势折线图 + 回收站提示
+    const driveFull = {
+      remote: "gdrive",
+      total_gb: 100.0,
+      used_gb: 68.4,
+      trash_gb: 6.2,
+      free_gb: 31.6,
+      at: now - 90,
+      scan: {
+        at: now - 600,
+        scope: "full",
+        projects: {"proj-a": 24.5, "proj-b": 11.2, "proj-hidden": 4.0},
+        shared: {datasets: 8.0, weights: 4.5, envs: 0.0, cache: 1.2, "tmp-transfer": 0.3},
+        other_drive_gb: 8.5,
+        trashed_gb: 6.2,
+      },
+      history: [
+        {t: now - 7 * 86400, used_gb: 42.0, trash_gb: 2.0, free_gb: 58.0, total_gb: 100.0},
+        {t: now - 3 * 86400, used_gb: 55.5, trash_gb: 4.0, free_gb: 44.5, total_gb: 100.0},
+        {t: now - 90, used_gb: 68.4, trash_gb: 6.2, free_gb: 31.6, total_gb: 100.0},
+      ],
+    };
+    const C2 = mkCtxColab(driveFull);
+    const h2 = page(C2, "#/fleet/colab");
+    clean(h2, "#736 drive full 子页");
+    has(h2, 'data-storage-card="card"', "应复用唯一 storageOverviewCard 组件");
+    has(h2, "全盘扫描");
+    has(h2, 'data-storage-trend="1"', "应展示近 30 天容量走势折线图");
+    has(h2, "42.0 GiB → <b>68.4 GiB</b>");
+    has(h2, "回收站占用 <b>6.2 GiB</b>");
+    has(h2, 'href="#/p/proj-a"', "可见项目应渲染项目链接");
+    has(h2, "<b>proj-hidden</b>", "不可见项目不渲染无效链接但保留纯文本");
+    ok(!h2.includes('href="#/p/proj-hidden"'), "不可见项目不应加项目链接");
+    has(h2, "共享数据集（datasets）");
+    has(h2, "共享权重（weights）");
+    has(h2, "Drive 其他文件");
+    has(h2, "非 labmon · 脱敏汇总");
+    has(h2, "回收站（可清理）");
+    // 所有表格必须包裹在 .scroll 内（移动端防溢出）
+    const tblPos = h2.indexOf("storage-bktbl");
+    ok(tblPos > 0 && h2.slice(Math.max(0, tblPos - 120), tblPos).includes('class="scroll"'), "Drive 分布表必须包裹在 .scroll 内");
+    // 右侧抽屉 #/colab 同样渲染紧凑版 Drive 存储块
+    const d2 = drw(C2, "#/colab");
+    clean(d2, "#736 drive full 抽屉");
+    has(d2, 'data-storage-card="inline"');
+    has(d2, "全盘扫描");
+    has(d2, "回收站占用 <b>6.2 GiB</b>");
+
+    // 4. labmon_only 降级口径：仅扫描 labmon/ + 反推 Drive 其他 + --scan-drive 重扫提示
+    const driveDegraded = {
+      remote: "gdrive",
+      total_gb: 100.0,
+      used_gb: 60.0,
+      trash_gb: 1.0,
+      free_gb: 40.0,
+      at: now - 60,
+      scan: {
+        at: now - 300,
+        scope: "labmon_only",
+        projects: {"proj-a": 15.0},
+        shared: {datasets: 5.0, weights: 0.0, envs: 0.0, cache: 0.0, "tmp-transfer": 0.0},
+        other_drive_gb: null,
+        trashed_gb: 1.0,
+      },
+      history: [{t: now - 60, used_gb: 60.0, trash_gb: 1.0, free_gb: 40.0, total_gb: 100.0}],
+    };
+    const C3 = mkCtxColab(driveDegraded);
+    const h3 = page(C3, "#/fleet/colab");
+    clean(h3, "#736 drive labmon_only");
+    has(h3, "仅扫描 labmon/");
+    has(h3, "未扫全盘 · 总额反推");
+    has(h3, "39.0 GiB", "other_drive_gb 为 null 时应按 live - labmonSum = 59 - 20 = 39 GiB 反推");
+    has(h3, "labmon colab sync --scan-drive");
+    has(h3, "攒数据中", "历史不足 2 点应展示攒数据中");
+
+    // 5. 回归（#736 Codex P2）：缓存分布与最新额度存在正向/负向漂移时，总占用条宽度必须严格对齐最新 used/total
+    // 5a. 新增写入（total=100, used=90, trash=0，缓存分布仅 10 GiB）：总条宽度 = 90%（越过 85% 预警线）且标出「未统计变动」
+    const driveGrow = {
+      remote: "gdrive", total_gb: 100.0, used_gb: 90.0, trash_gb: 0.0, free_gb: 10.0, at: now - 30,
+      scan: {at: now - 1800, scope: "full", projects: {"proj-a": 10.0}, shared: {datasets: 0, weights: 0, envs: 0, cache: 0, "tmp-transfer": 0}, other_drive_gb: 0.0, trashed_gb: 0.0},
+    };
+    const hGrow = page(mkCtxColab(driveGrow), "#/fleet/colab");
+    clean(hGrow, "#736 drive 正向漂移");
+    const growBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hGrow);
+    ok(growBarM && Math.abs(Number(growBarM[1]) - 90) < 0.2, "正向漂移时总占用条宽应为 90%，实际：" + (growBarM && growBarM[1]));
+    has(hGrow, "未统计变动");
+    has(hGrow, "80.0 GiB");
+    // 5b. 删除文件（total=100, used=30, trash=0，缓存分布 60 GiB）：总条宽度必须缩放到 30%，不超最新额度
+    const driveShrink = {
+      remote: "gdrive", total_gb: 100.0, used_gb: 30.0, trash_gb: 0.0, free_gb: 70.0, at: now - 30,
+      scan: {at: now - 1800, scope: "full", projects: {"proj-a": 40.0}, shared: {datasets: 0, weights: 0, envs: 0, cache: 0, "tmp-transfer": 0}, other_drive_gb: 20.0, trashed_gb: 0.0},
+    };
+    const hShrink = page(mkCtxColab(driveShrink), "#/fleet/colab");
+    clean(hShrink, "#736 drive 负向漂移");
+    const shrinkBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hShrink);
+    ok(shrinkBarM && Math.abs(Number(shrinkBarM[1]) - 30) < 0.2, "负向漂移时总占用条宽应缩放为 30%，实际：" + (shrinkBarM && shrinkBarM[1]));
+    has(hShrink, "进度条按最新占比缩放");
+
+    // 6. 恶意字符串转义（remote、projects key）
+    const driveEvil = JSON.parse(JSON.stringify(driveFull));
+    driveEvil.remote = "gd" + BAD;
+    driveEvil.scan.projects["p" + BAD] = 3.2;
+    const CE = mkCtxColab(driveEvil);
+    clean(page(CE, "#/fleet/colab"), "#736 drive evil 子页");
+    clean(drw(CE, "#/colab"), "#736 drive evil 抽屉");
+  });
 };

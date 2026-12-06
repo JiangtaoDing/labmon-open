@@ -292,6 +292,105 @@ class PagesTest(unittest.TestCase):
         agents = Path(ROOT, "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("help.js", agents, "AGENTS.md 审查清单未写入同步核对 help.js 的约束")
 
+    def test_u3b_source_contract(self):
+        """#690 U3b / #736 静态源码契约：唯一 aiOnboardPrompt/aiPromptBox、共享盘与 Drive 共用唯一存储组件、无网页直建项目后端写接口。"""
+        pkg = Path(ROOT, "labmon")
+        js_sources = {p.name: p.read_text(encoding="utf-8") for p in sorted((pkg / "overview_js").glob("*.js"))}
+        js_sources["common.js"] = (pkg / "common.js").read_text(encoding="utf-8")
+
+        # 1. aiOnboardPrompt 与 aiPromptBox 全仓唯一定义（不出现第二份实现）
+        for fn in ("aiOnboardPrompt", "aiPromptBox"):
+            defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
+            self.assertEqual(defs, ["account.js"], f"{fn} 应仅在 overview_js/account.js 定义一次，实际：{defs}")
+
+        # 2. 统一存储展示组件（storageBar / storageTrendSvg / storageOverviewCard）在 storage.js 唯一定义，共享盘与 Colab Drive 共用
+        sto = js_sources["storage.js"]
+        for fn in ("storageBar", "storageTrendSvg", "storageOverviewCard", "colabDriveSec"):
+            defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
+            self.assertEqual(defs, ["storage.js"], f"{fn} 应仅在 overview_js/storage.js 定义一次，实际：{defs}")
+        self.assertIn("storageOverviewCard(", sto.split("function diskTab()", 1)[1].split("function personDiskLine", 1)[0])
+        self.assertIn("storageOverviewCard(", sto.split("function colabDriveSec", 1)[1].split("function diskTab()", 1)[0])
+        self.assertIn("storageBar(", sto.split("function diskBar(", 1)[1].split("function diskBarSelf", 1)[0])
+        self.assertIn("storageBar(", sto.split("function colabDriveSec", 1)[1].split("function diskTab()", 1)[0])
+        self.assertIn("storageTrendSvg(", sto.split("const mini =", 1)[1].splitlines()[0])
+
+        # 3. 严禁新增网页直接建项目的后端写接口
+        serve_src = (pkg / "serve.py").read_text(encoding="utf-8")
+        self.assertNotRegex(serve_src, r"/project/new|/api/project/create|/api/projects/new")
+
+        # 4. docs/concepts.md 同步登记唯一实现
+        concepts = Path(ROOT, "docs", "concepts.md").read_text(encoding="utf-8")
+        for tok in ("aiOnboardPrompt", "aiPromptBox", "storageBar", "storageTrendSvg", "storageOverviewCard", "colabDriveSec"):
+            self.assertIn(tok, concepts, f"docs/concepts.md 漏登记 {tok}")
+
+    def test_drive_only_colab_upstream_to_frontend_e2e(self):
+        """回归（#736 Codex P2）：真实 save_colab(仅 drive) → colab_view → users.view 注入 my_colab → 前端 syncColabFromSnap 与渲染不清空。"""
+        from labmon import ephemeral as EP
+        from labmon import users as U
+
+        now = float(S.NOW)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d}):
+            EP.save_colab(
+                "alice",
+                {
+                    "drive": {
+                        "remote": "gdrive",
+                        "total_gb": 100.0,
+                        "used_gb": 45.5,
+                        "trash_gb": 3.5,
+                        "free_gb": 54.5,
+                        "scan": {
+                            "at": now - 120,
+                            "scope": "full",
+                            "projects": {"proj-a": 20.0},
+                            "shared": {"datasets": 5.0},
+                            "other_drive_gb": 17.0,
+                            "trashed_gb": 3.5,
+                        },
+                    }
+                },
+                t=now,
+            )
+            cv = EP.colab_view("alice")
+            self.assertIsNotNone(cv, "仅保存 Drive 额度时服务端 colab_view 不得返回 None")
+            self.assertEqual(cv["drive"]["used_gb"], 45.5)
+            self.assertEqual(EP.colab_sig("alice")[0], "file")
+
+            ident = U.Ident(name="alice", role="user", scopes=frozenset({"read", "project", "account"}), via="session", key="k1")
+            base_snap = S.overview()
+            base_snap["my_colab"] = None
+            with mock.patch.object(U, "user_hosts", return_value=[]):
+                acc = U.access(ident, base_snap)
+                viewed = U.view(ident, base_snap, acc)
+                me_obj = U.me(ident, "lan")
+            self.assertIsNotNone(viewed.get("my_colab"), "users.view 必须为仅含 Drive 额度的本人注入 my_colab")
+            self.assertEqual(viewed["my_colab"]["drive"]["total_gb"], 100.0)
+            self.assertEqual(EP.get_colab("alice")["drive"]["used_gb"], 45.5)
+
+            # 注入真实前端渲染与 syncColabFromSnap()，确认轮询同步后不清空 Drive 存储块（初始 ME 不带 colab，由 viewed.my_colab 注入）
+            ov_js = Path(self.tmp.name, "overview.js")
+            snap_f = Path(d, "viewed.json")
+            me_f = Path(d, "me.json")
+            snap_f.write_text(json.dumps(viewed, ensure_ascii=False), encoding="utf-8")
+            me_f.write_text(json.dumps(me_obj, ensure_ascii=False), encoding="utf-8")
+            js_check = r"""
+const fs = require("fs");
+const {mkCtx, run, leak} = require("./tests/pages/dom.js");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const snap = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const me = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const C = mkCtx(src, snap, {hash: "#/fleet/colab", filename: "overview.js", me});
+run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true; syncColabFromSnap(); render(true);");
+const html = C.document.getElementById("view").innerHTML;
+if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
+if (!run(C, "ME.colab && ME.colab.drive && ME.colab.drive.used_gb === 45.5")) throw new Error("syncColabFromSnap 清空了 ME.colab.drive");
+if (!html.includes("45.5<small> / 100 GiB</small>") || !html.includes("全盘扫描") || !html.includes("回收站占用 <b>3.5 GiB</b>")) {
+  throw new Error("页面未渲染真实上游注入的 Drive 存储块");
+}
+"""
+            r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, f"真实上游 Drive-only 端到端渲染失败：\n{r.stderr}")
+
     def test_overview_profiles_snapshot_contract(self):
         """#690 U2 + S5：全档案快照覆盖 CAP_PROFILES 全部 10 类主机，且各工作台快照主机均带合法 caps 与 tags。"""
         from labmon import caps as CP

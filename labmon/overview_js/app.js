@@ -155,7 +155,7 @@ function renewLeave() { RPICK = null; if (FCAP?.pop === "renew") FCAP = null; } 
 function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
-  if (k === "proj" || k === "arch" || k === "colab" || k === "ext" || k === "host" || k === "help") return true;
+  if (k === "proj" || k === "arch" || k === "newproj" || k === "colab" || k === "ext" || k === "host" || k === "help") return true;
   if (k === "pool") return LIVE && !!ME?.admin;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
@@ -188,7 +188,7 @@ function drawer(r) {
   if (DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) extLeave();
   if (DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) poolLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "colab" ? colabDrawer() : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   const section = d.section || "";
   const previous = pane.dataset.section;
   if (key !== DKEY || section !== previous) {           // 换了抽屉或抽屉里的选项卡：整块换，从顶上看
@@ -296,6 +296,7 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-aorec]")) { if (AO_REC_OPEN !== e.target.open) { AO_REC_OPEN = e.target.open; render(false); } }
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
   if (e.target.matches?.("details[data-extadv]") && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
+  if (e.target.matches?.("details[data-extmanual]") && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
   if (e.target.matches?.("details.fold")) {
     const f = ST.get("cardOpen", {}), k = e.target.dataset.fold;
     if (!!f[k] === e.target.open) return;
@@ -544,7 +545,7 @@ document.addEventListener("submit", e => {                // 账号表单（回�
   if (!ACC.busy) accAct(f.dataset.accf);
 });
 
-const BLANK_COLAB = {balance: null, rate: null, active: null, updated: null, expire_at: null, last_ended_at: null};
+const BLANK_COLAB = {balance: null, rate: null, active: null, updated: null, expire_at: null, last_ended_at: null, drive: null};
 // 将快照里的 D.my_colab 同步回 ME.colab / ACC.me.colab（#364、#468）：my_colab 消失时同步清空缓存防残留旧日期
 function syncColabFromSnap() {
   if (!ME) return;

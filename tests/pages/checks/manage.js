@@ -488,7 +488,7 @@ module.exports = function register(ctx) {
   });
   t("archive", "侧栏「已归档 N 个」与已归档的抽屉：路由、列出（移除的登记折起、没动的）、恢复弹窗、关掉回到总览；归档了的项目的管理抽屉指过去", () => {
     page(O, "#/");
-    const sd = el(O, "side").innerHTML; has(sd, "已归档 2 个"); has(sd, 'href="#/archived"'); has(tips(sd) + run(O, "JSON.stringify(navModel(route()).secs[1].items.at(-1))"), "Gamma 旧实验、proj-older");
+    const sd = el(O, "side").innerHTML; has(sd, "已归档 2 个"); has(sd, 'href="#/archived"'); has(tips(sd) + run(O, 'JSON.stringify(navModel(route()).secs[1].items.find(x => x.href === "#/archived"))'), "Gamma 旧实验、proj-older"); has(run(O, 'JSON.stringify(navModel(route()).secs[1].items.at(-1))'), "#/project/new");
     const r = run(O, 'route("#/archived")'); ok(r.kind === "home" && r.drw.k === "arch", JSON.stringify(r));
     const h = drw(O, "#/archived");
     has(h, "已归档的项目"); has(h, "<b>Gamma 旧实验</b>"); has(h, "<b>proj-older</b>"); has(h, run(O, `ts(${NOW - 3 * 86400})`));

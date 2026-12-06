@@ -1727,13 +1727,16 @@ def _blank_colab() -> dict:
 
 
 def _has_colab_data(d: dict) -> bool:
-    """判断个人 Colab 摘要字典是否包含有效已同步数据或到期日。"""
+    """判断个人 Colab 摘要字典是否包含有效已同步数据、到期日或 Google Drive 额度。"""
+    dr = d.get("drive")
+    has_drive = isinstance(dr, dict) and any(dr.get(k) is not None for k in DRIVE_KEYS)
     return (
         d.get("balance") is not None
         or d.get("rate") is not None
         or (d.get("active") is not None and d["active"] > 0)
         or d.get("updated") is not None
         or bool(d.get("expire_at"))
+        or has_drive
     )
 
 

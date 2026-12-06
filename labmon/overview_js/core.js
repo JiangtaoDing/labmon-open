@@ -38,6 +38,7 @@ function parseDrw(h) {
   let d = h.match(/^#\/p\/([^/]+)\/manage$/);
   if (d) return {drw: {k: "proj", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
   if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
+  if (h === "#/project/new") return {drw: {k: "newproj", id: ""}, fallback: {kind: "home"}};
   if (h === "#/colab") return {drw: {k: "colab", id: ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/host-drw\/([^/]+)$/))) {
@@ -129,7 +130,7 @@ function closeDrw() {
 }
 function stepDrw(dir) {
   const d = route().drw;
-  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "colab" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.k === "help" || d.id === "+") return;
+  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "newproj" || d.k === "colab" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.k === "help" || d.id === "+") return;
   const ids = d.k === "srv" ? srvOrder() : peopleOrder(), k = ids.indexOf(d.id);
   if (k >= 0 && ids.length > 1) nav(DH[d.k](ids[(k + dir + ids.length) % ids.length]));
 }
@@ -339,7 +340,7 @@ function navModel(r) {
     {id: "proj", name: "项目", ct: D.projects.length, empty: "没有项目", items: D.projects.map(p => ({id: p.id, href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
       ico: `<span class="av" style="background:${color(p.id)};color:${inkOn(D.colors[p.id])}">${esc(abbr(p.id))}</span>`, label: p.title || p.id, bad: p.alerts || 0,
       full: `${p.title || p.id}${p.alerts ? `：${p.alerts} 条告警` : ""}${p.no_work_since ? `（${NO_WORK}）` : ""}`,
-      sub: p.no_work_since ? NO_WORK : p.generated ? `${ts(p.generated)} 更新` : ""})).concat(archItem(r))},
+      sub: p.no_work_since ? NO_WORK : p.generated ? `${ts(p.generated)} 更新` : ""})).concat(archItem(r), newProjItem(r))},
   ];
   // 侧栏收拢为「接入与管理」（#690 Q5 + S2）：接入主机 / 平台服务器 / Colab 额度（+ 管理员人员与账号；纯共享盘无 SCM 时列共享盘）
   const selfView = LIVE && ME && !ME.admin;
@@ -398,6 +399,14 @@ function archItem(r) {
   const A = D.archived || [];
   return A.length ? [{href: DH.arch(), on: r.drw?.k === "arch", ico: `<span class="hico">${icon("archive")}</span>`, label: `已归档 ${A.length} 个`, ab: "归档",
     full: `已归档：${A.map(e => e.title || e.id).join("、")}`, sub: A.map(e => e.title || e.id).join("、")}] : [];
+}
+// 常驻「+ 新项目」入口权限与侧栏项（#690 U3b / Q16）：点击打开 AI 登记项目轻量抽屉，不新增网页直建项目的后端写接口
+const canNewProject = () => !LIVE || !!(ME && (ME.admin || ME.write));
+function newProjItem(r) {
+  if (!canNewProject()) return [];
+  return [{href: "#/project/new", drw: "#/project/new", ico: `<span class="hico">${icon("plus")}</span>`, label: "+ 新项目", ab: "新建",
+    on: r.drw?.k === "newproj", cls: "nav-add",
+    full: "+ 新项目：复制提示词交给 AI 助手登记项目", sub: "复制提示词交给 AI 登记项目"}];
 }
 // 按算力池把主机分组（总览主机表、侧边栏主机区与总览时间线池筛选共用）：保持首次出现顺序；未入池主机归入「其他主机」
 function groupHostsByPool(hosts) {

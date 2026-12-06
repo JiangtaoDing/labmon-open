@@ -175,62 +175,367 @@ function lwLeft(h, who) {
 const diskProg = K => (K.pending ? `各目录由 ${K.scanner || "—"} 的 worker 限速轮流统计：还有 ${K.pending} / ${K.units} 个没扫${K.now ? `，正在扫 ${K.now.slice((K.root || "").length + 1)}` : ""}`
   : `各目录由 ${K.scanner || "—"} 的 worker 限速轮流统计，变了的每小时、没变的最长一周再扫；索引更新于 ${ts(K.at)}`)
   + (K.yield ? `\n此刻${K.yield}：先不开始新的扫描，同一件最多推迟 30 分钟` : "");
-// 30 天小曲线（各人每天的占用）
-function mini(pts, c) {
-  const v = pts.filter(p => p[1] != null);
-  if (v.length < 2) return `<span class="sm mut nw">攒数据中</span>`;
-  const lo = Math.min(...v.map(p => p[1])), hi = Math.max(...v.map(p => p[1])), t0 = v[0][0], t1 = v[v.length - 1][0];
-  const xy = v.map(([t, b]) => `${(70 * (t - t0) / (t1 - t0 || 1)).toFixed(1)},${(14 - 12 * (b - lo) / (hi - lo || 1)).toFixed(1)}`).join(" ");
-  return `<svg width="70" height="16" viewBox="0 0 70 16" ${tip(`${ts(t0)} ${GB(v[0][1])} GiB → ${ts(t1)} ${GB(v[v.length - 1][1])} GiB`)}><polyline fill="none" stroke="${c}" stroke-width="1.5" points="${xy}"/></svg>`;
+// 统一容量走势折线图（#690 U3b / Q17，共享盘 30 天小曲线 mini 与 Colab Google Drive 容量走势共用唯一实现）：
+// pts: [[tSec, val], ...]；compact=true 为行内 70x16 迷你折线，compact=false 为带数值与起止日期的宽幅折线块
+function storageTrendSvg(pts, opts = {}) {
+  const v = (Array.isArray(pts) ? pts : []).filter(p => Array.isArray(p) && p[0] != null && p[1] != null && Number.isFinite(Number(p[1])));
+  const compact = opts.compact !== false;
+  const fmt = opts.fmt || (x => `${g1(x)} GiB`);
+  const c = opts.color || "var(--accent)";
+  if (v.length < 2) {
+    return compact
+      ? `<span class="sm mut nw">攒数据中</span>`
+      : `<div class="sm mut storage-trend-empty">容量走势：攒数据中（同步至少 2 次后显示近 30 天变化）</div>`;
+  }
+  const vals = v.map(p => Number(p[1]));
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  const t0 = Number(v[0][0]), t1 = Number(v[v.length - 1][0]);
+  const w = opts.w || (compact ? 70 : 280), h = opts.h || (compact ? 16 : 52);
+  const padX = compact ? 0 : 2, padY = compact ? 2 : 6;
+  const spanX = Math.max(1, t1 - t0), spanY = hi - lo;
+  const yOf = val => spanY > 1e-6
+    ? (h - padY - (h - 2 * padY) * (val - lo) / spanY)
+    : h / 2;
+  const coords = v.map(([t, val]) => [
+    padX + (w - 2 * padX) * (Number(t) - t0) / spanX,
+    yOf(Number(val)),
+  ]);
+  const xy = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const tipStr = `${ts(t0)} ${fmt(vals[0])} → ${ts(t1)} ${fmt(vals[vals.length - 1])}`
+    + (compact ? "" : `\n区间最低 ${fmt(lo)} · 最高 ${fmt(hi)}（共 ${v.length} 个采样点）`);
+  if (compact) {
+    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" ${tip(tipStr)}><polyline fill="none" stroke="${c}" stroke-width="1.5" points="${xy}"/></svg>`;
+  }
+  const first = coords[0], last = coords[coords.length - 1];
+  const area = `${first[0].toFixed(1)},${(h - 1).toFixed(1)} ${xy} ${last[0].toFixed(1)},${(h - 1).toFixed(1)}`;
+  const delta = vals[vals.length - 1] - vals[0];
+  const deltaTxt = Math.abs(delta) >= 0.05 ? `（${delta > 0 ? "+" : ""}${g1(delta)} GiB）` : "";
+  return `<div class="storage-trend" data-storage-trend="1">
+    <div class="storage-trend-hd sm"><span class="mut">${esc(opts.label || "容量走势（近 30 天）")}</span><span class="num">${esc(fmt(vals[0]))} → <b>${esc(fmt(vals[vals.length - 1]))}</b><span class="mut">${esc(deltaTxt)}</span></span></div>
+    <svg class="storage-trend-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${esc(opts.label || "容量走势折线图")}" ${tip(tipStr)}>
+      <polygon fill="${c}" opacity="0.12" points="${area}"/>
+      <polyline fill="none" stroke="${c}" stroke-width="1.8" vector-effect="non-scaling-stroke" points="${xy}"/>
+      <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.6" fill="${c}"/>
+    </svg>
+    <div class="storage-trend-ft sm mut"><span>${esc(tsMD(t0))}</span><span>最低 ${esc(fmt(lo))} · 最高 ${esc(fmt(hi))}</span><span>${esc(tsMD(t1))}</span></div>
+  </div>`;
 }
+// 30 天小曲线（各人每天的占用）：直接委托唯一 storageTrendSvg
+const mini = (pts, c) => storageTrendSvg(pts, {compact: true, color: c, fmt: b => `${GB(b)} GiB`});
+
+// 统一存储额度分段进度条 + 图例（#690 U3b / Q17，共享盘 diskBar / diskBarSelf 与 Colab Google Drive 共用唯一实现）
+function storageBar(segs, opts = {}) {
+  const marks = opts.warnPct != null && Number.isFinite(opts.warnPct)
+    ? `<b style="left:${Math.max(0, Math.min(100, opts.warnPct))}%"${opts.warnTip ? ` ${tip(opts.warnTip)}` : ""}></b>` : "";
+  const lg = (opts.legend || []).length
+    ? `<div class="legend">${opts.legend.map(([c, t, cl]) => `<span><i class="dot ${cl || ""}" style="background:${c}"></i>${esc(t)}</span>`).join("")}</div>` : "";
+  return `${segBar(segs, {cls: opts.cls || "bar big", style: opts.style || "", marks})}${lg}`;
+}
+
+// 统一存储总览展示组件（#690 U3b / Q17，实验室共享盘 diskTab 与 Colab Google Drive colabDriveSec 共用唯一实现）
+function storageOverviewCard({
+  title, sub = "", badges = "", help = "", extra = "",
+  kpis = [], barHtml = "", banners = [], trendHtml = "",
+  breakdownTitle = "", breakdownCols = [], breakdownRows = [],
+  footHtml = "", emptyHtml = "", card = true, cls = "",
+} = {}) {
+  const kpiHtml = kpis.length ? `<div class="kpis">${kpis.map(x => {
+    const sty = x.bad ? "color:var(--bad)" : x.warn ? "color:var(--warn)" : "";
+    return `<div class="kpi"><div class="k">${x.k}</div><div class="v"${sty ? ` style="${sty}"` : ""}>${x.v}</div><div class="s">${x.sub || ""}</div></div>`;
+  }).join("")}</div>` : "";
+  const bannerHtml = (banners || []).filter(Boolean).map(b => {
+    const kind = b.kind || "info";
+    if (kind === "alerts") return `<div class="alerts" style="margin-top:8px">${b.html}</div>`;
+    return `<div class="storage-banner sb-${esc(kind)} sm">${b.html}</div>`;
+  }).join("");
+  const bkHtml = breakdownRows.length
+    ? `${breakdownTitle ? `<div class="storage-bk-hd sm mut">${breakdownTitle}</div>` : ""}<div class="scroll"><table class="dku storage-bktbl"><tr>${breakdownCols.map(([lbl, r]) => `<th${r ? ' class="r"' : ""}>${esc(lbl)}</th>`).join("")}</tr>${breakdownRows.join("")}</table></div>`
+    : "";
+  const body = emptyHtml || `${kpiHtml}${barHtml}${bannerHtml}${trendHtml}${bkHtml}${footHtml ? `<div class="sm mut storage-foot">${footHtml}</div>` : ""}`;
+  if (!card) {
+    return `<div class="storage-inline${cls ? " " + cls : ""}" data-storage-card="inline">
+      <div class="row wrap" style="gap:6px 8px;align-items:center;margin-bottom:6px"><b class="sm">${esc(title)}</b>${help}${badges}${sub ? `<span class="sm mut">${sub}</span>` : ""}${extra}</div>
+      ${body}
+    </div>`;
+  }
+  return `<section class="card${cls ? " " + cls : ""}" data-storage-card="card">
+    <div class="chd wrap"><b>${esc(title)}</b>${help}${badges}${sub ? `<span class="sm mut">${sub}</span>` : ""}${extra}</div>
+    ${body}
+  </section>`;
+}
+
 function diskBar(K) {
   const T = K.df.total, os = K.owners.filter(o => o.b > 0), main = os.slice(0, 7), rest = os.slice(7), rb = rest.reduce((a, o) => a + o.b, 0);
   const segs = main.map(o => seg(100 * o.b / T, DKC(o.name), `${o.name}：${GB(o.b)} GiB（${o.dirs.map(d => d + "/").join("、")}）`, o.name));
   if (rb) segs.push(seg(100 * rb / T, "var(--muted)", `其他 ${rest.length} 个：${GB(rb)} GiB\n` + rest.map(o => `${o.name} ${GB(o.b)}`).join("\n"), "其他"));
   if (K.unscanned > GIB) segs.push(seg(100 * K.unscanned / T, "var(--muted)", `未统计 ${GB(K.unscanned)} GiB：df 已用 − 已统计的各目录${K.pending ? `（还有 ${K.pending} 个目录没扫）` : "（统计以后的变化）"}`, "", "hatch"));
-  const lg = [...main.map(o => [DKC(o.name), `${o.name} ${GB(o.b)}`, ""]), ...(rb ? [["var(--muted)", `其他 ${GB(rb)}`, ""]] : []),
+  const legend = [...main.map(o => [DKC(o.name), `${o.name} ${GB(o.b)}`, ""]), ...(rb ? [["var(--muted)", `其他 ${GB(rb)}`, ""]] : []),
     ...(K.unscanned > GIB ? [["var(--muted)", `未统计 ${GB(K.unscanned)}`, "hatch"]] : []), ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""]];
-  return `${segBar(segs, {cls: "bar big", marks: `<b style="left:${100 - 100 * K.warn_gb * GIB / T}%" ${tip(`剩余低于 ${K.warn_gb} GiB 告警`)}></b>`})}
-    <div class="legend">${lg.map(([c, t, cl]) => `<span><i class="dot ${cl}" style="background:${c}"></i>${esc(t)}</span>`).join("")}</div>`;
+  return storageBar(segs, {warnPct: 100 - 100 * K.warn_gb * GIB / T, warnTip: `剩余低于 ${K.warn_gb} GiB 告警`, legend});
 }
 function diskBarSelf(K, me) {
   const T = K.df.total, myB = me?.b || 0, other = Math.max(0, K.df.used - myB);
   const segs = [];
   if (myB > 0) segs.push(seg(100 * myB / T, DKC(me.name), `${me.name}：${GB(myB)} GiB（${(me.dirs || []).map(d => d + "/").join("、")}）`, me.name));
   if (other > 0) segs.push(seg(100 * other / T, "var(--muted)", `其他已用：${GB(other)} GiB（总已用 − 本人已统计目录）`, "其他已用", "hatch"));
-  const lg = [...(myB > 0 ? [[DKC(me.name), `${me.name} ${GB(myB)} GiB`, ""]] : []),
+  const legend = [...(myB > 0 ? [[DKC(me.name), `${me.name} ${GB(myB)} GiB`, ""]] : []),
     ...(other > 0 ? [["var(--muted)", `其他已用 ${GB(other)} GiB`, "hatch"]] : []), ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""]];
-  return `${segBar(segs, {cls: "bar big", marks: `<b style="left:${100 - 100 * K.warn_gb * GIB / T}%" ${tip(`剩余低于 ${K.warn_gb} GiB 告警`)}></b>`})}
-    <div class="legend">${lg.map(([c, t, cl]) => `<span><i class="dot ${cl}" style="background:${c}"></i>${esc(t)}</span>`).join("")}</div>`;
+  return storageBar(segs, {warnPct: 100 - 100 * K.warn_gb * GIB / T, warnTip: `剩余低于 ${K.warn_gb} GiB 告警`, legend});
 }
+
+// Colab 页「Google Drive」存储块（#690 U3b / Q17，消费 D1 my_colab.drive，复用唯一 storageOverviewCard / storageBar / storageTrendSvg）
+const DRIVE_SHARED_LABELS = {
+  datasets: "共享数据集（datasets）",
+  weights: "共享权重（weights）",
+  envs: "共享环境（envs）",
+  cache: "共享缓存（cache）",
+  "tmp-transfer": "临时中转（tmp-transfer）",
+};
+function colabDriveSec(dr, opts = {}) {
+  const card = !!opts.card;
+  const fmtGb = v => v == null || !Number.isFinite(Number(v)) ? "—" : (Number(v) >= 100 ? String(Math.round(Number(v))) : g1(Number(v)));
+  if (!dr || dr.total_gb == null || Number(dr.total_gb) <= 0) {
+    return storageOverviewCard({
+      title: "Google Drive",
+      sub: "仅本人可见 · 额度、回收站与脱敏分布",
+      help: helpTip("colab_drive"),
+      card,
+      cls: "colab-drive-card",
+      emptyHtml: `<div class="sm mut">尚未同步 Google Drive 额度。在本机配置 rclone 后运行 <code>labmon colab sync</code> 即可同步额度与走势；需要按项目/共享目录分布时加 <code>--scan-drive</code>。</div>`,
+    });
+  }
+  const total = Math.max(0, Number(dr.total_gb) || 0);
+  const freeRaw = dr.free_gb != null ? Math.max(0, Number(dr.free_gb) || 0) : null;
+  const used = dr.used_gb != null ? Math.max(0, Number(dr.used_gb) || 0) : (freeRaw != null ? Math.max(0, total - freeRaw) : 0);
+  const trashRaw = dr.trash_gb ?? dr.trashed_gb ?? dr.scan?.trashed_gb;
+  const hasTrash = trashRaw != null && Number.isFinite(Number(trashRaw));
+  const trash = hasTrash ? Math.max(0, Number(trashRaw)) : 0;
+  const free = freeRaw != null ? freeRaw : Math.max(0, total - used);
+  const live = dr.live_gb != null ? Math.max(0, Number(dr.live_gb) || 0) : Math.max(0, used - trash);
+  const usedPct = total > 0 ? Math.min(100, Math.round(100 * used / total)) : 0;
+  const high = usedPct >= 85;
+  const trashAlert = trash >= 0.5 || (high && trash >= 0.1);
+  const sc = dr.scan && typeof dr.scan === "object" ? dr.scan : null;
+  const scope = sc?.scope === "labmon_only" ? "labmon_only" : sc?.scope === "full" ? "full" : null;
+  const P = gb => total > 0 ? Math.max(0, Math.min(100, 100 * gb / total)) : 0;
+
+  let scopeBadge = `<span class="badge b-mute" ${tip("尚未运行分布扫描，仅展示 rclone about 总额度与回收站")}>仅额度</span>`;
+  if (scope === "full") {
+    scopeBadge = `<span class="badge b-ok" ${tip("全盘脱敏汇总：在本机按白名单聚合项目与共享目录，其余统称 Drive 其他，绝不上传私有文件名或路径")}>全盘扫描</span>`;
+  } else if (scope === "labmon_only") {
+    scopeBadge = `<span class="badge b-warn" ${tip("全盘扫描超时或条目超过 50,000 条已自动降级，仅扫描 labmon/ 目录，Drive 其他区域按总额反推")}>仅扫描 labmon/</span>`;
+  }
+
+  const segs = [];
+  const legend = [];
+  const bkRows = [];
+  const addBkRow = (dotColor, dotCls, nameHtml, kindTxt, gb, note = "") => {
+    const pctNum = total > 0 ? Math.round(1000 * gb / total) / 10 : 0;
+    const barW = total > 0 ? Math.max(gb > 0 ? 1 : 0, Math.min(100, 100 * gb / total)) : 0;
+    bkRows.push(`<tr>
+      <td><i class="dot ${dotCls}" style="background:${dotColor}"></i> ${nameHtml}${kindTxt ? ` <span class="sm mut">${esc(kindTxt)}</span>` : ""}</td>
+      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: barW, bg: dotColor, cls: dotCls}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw">${fmtGb(gb)} GiB</span></div></td>
+      <td class="r sm mut nw">${pctNum.toFixed(1)}%${note ? ` · ${esc(note)}` : ""}</td>
+    </tr>`);
+  };
+
+  let scanDriftNote = "";
+  const scanTimeTxt = sc?.at ? tsNear(sc.at) : "";
+  if (sc) {
+    const projs = Object.entries(sc.projects || {})
+      .map(([k, v]) => [k, Math.max(0, Number(v) || 0)])
+      .filter(([, v]) => v > 0)
+      .sort((a, b) => b[1] - a[1]);
+    const sharedEntries = Object.entries(sc.shared || {})
+      .map(([k, v]) => [k, Math.max(0, Number(v) || 0)])
+      .filter(([, v]) => v > 0)
+      .sort((a, b) => b[1] - a[1]);
+    const projSum = projs.reduce((a, [, v]) => a + v, 0);
+    const sharedSum = sharedEntries.reduce((a, [, v]) => a + v, 0);
+    const labmonSum = projSum + sharedSum;
+    const otherVal = sc.other_drive_gb != null
+      ? Math.max(0, Number(sc.other_drive_gb) || 0)
+      : Math.max(0, live - labmonSum);
+
+    // 始终以最新额度（live + trash = used）决定总占用条宽度（#736 Codex P2）：
+    // 扫描后若新增写入则补「未统计变动」斜纹段；若删除导致缓存分布大于最新活跃占用则等比缩放进 live 宽度并提示重扫
+    const scanLiveSum = labmonSum + otherVal;
+    const liveGap = live - scanLiveSum;
+    const shrinkScale = scanLiveSum > live + 0.05 && scanLiveSum > 0 ? live / scanLiveSum : 1;
+    const barP = gb => P(gb * shrinkScale);
+    const unscanned = liveGap > 0.05 ? liveGap : 0;
+    const driftSuffix = shrinkScale < 1
+      ? `（按最新活跃占比缩放；缓存扫于 ${scanTimeTxt || "早前"}）`
+      : "";
+
+    const topProjs = projs.slice(0, 6), restProjs = projs.slice(6);
+    for (const [p, gb] of topProjs) {
+      segs.push(seg(barP(gb), color(p), `项目 ${p}：${fmtGb(gb)} GiB${driftSuffix}`, p));
+      legend.push([color(p), `${p} ${fmtGb(gb)}`, ""]);
+    }
+    if (restProjs.length) {
+      const rb = restProjs.reduce((a, [, v]) => a + v, 0);
+      segs.push(seg(barP(rb), "var(--faint)", `其余 ${restProjs.length} 个项目：${fmtGb(rb)} GiB${driftSuffix}`, "其他项目"));
+      legend.push(["var(--faint)", `其余项目 ${fmtGb(rb)}`, ""]);
+    }
+    if (sharedSum > 0) {
+      const shTip = sharedEntries.map(([k, v]) => `${DRIVE_SHARED_LABELS[k] || k}：${fmtGb(v)} GiB`).join("\n");
+      segs.push(seg(barP(sharedSum), "var(--faint)", `labmon 共享目录：${fmtGb(sharedSum)} GiB${driftSuffix}\n${shTip}`, "共享"));
+      legend.push(["var(--faint)", `共享目录 ${fmtGb(sharedSum)}`, ""]);
+    }
+    if (otherVal > 0.01) {
+      const othTip = scope === "labmon_only"
+        ? `Drive 其他文件：约 ${fmtGb(otherVal)} GiB（仅扫 labmon/，按活跃占用反推，不含私有路径）${driftSuffix}`
+        : `Drive 其他非 labmon 文件：${fmtGb(otherVal)} GiB（脱敏汇总，不列私有路径）${driftSuffix}`;
+      segs.push(seg(barP(otherVal), "var(--muted)", othTip, "Drive 其他", "hatch"));
+      legend.push(["var(--muted)", `Drive 其他 ${fmtGb(otherVal)}`, "hatch"]);
+    }
+    if (unscanned > 0.05) {
+      const gapTip = `扫描后新增或未统计占用：${fmtGb(unscanned)} GiB（最新活跃 ${fmtGb(live)} GiB − 缓存分布 ${fmtGb(scanLiveSum)} GiB；运行 labmon colab sync --scan-drive 刷新）`;
+      segs.push(seg(P(unscanned), "color-mix(in srgb, var(--accent) 45%, var(--muted))", gapTip, "未统计变动", "hatch"));
+      legend.push(["color-mix(in srgb, var(--accent) 45%, var(--muted))", `未统计变动 ${fmtGb(unscanned)}`, "hatch"]);
+    }
+    if (trash > 0.01) {
+      segs.push(seg(P(trash), "var(--warn)", `回收站：${fmtGb(trash)} GiB（清空 Drive 回收站可释放）`, "回收站", "hatch"));
+      legend.push(["var(--warn)", `回收站 ${fmtGb(trash)}`, "hatch"]);
+    }
+    if (Math.abs(liveGap) >= 0.5) {
+      scanDriftNote = liveGap > 0
+        ? `进度条已按最新额度（已用 ${fmtGb(used)} GiB）绘制；当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布多 ${fmtGb(liveGap)} GiB（已以斜纹标出「未统计变动」），可运行 <code>labmon colab sync --scan-drive</code> 刷新分布。`
+        : `进度条已按最新额度（已用 ${fmtGb(used)} GiB）绘制；当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布少 ${fmtGb(-liveGap)} GiB（进度条按最新占比缩放），可运行 <code>labmon colab sync --scan-drive</code> 刷新分布。`;
+    }
+
+    for (const [p, gb] of projs) {
+      const link = visibleProject(p) ? `<a href="#/p/${encodeURIComponent(p)}"><b>${esc(p)}</b></a>` : `<b>${esc(p)}</b>`;
+      addBkRow(color(p), "", link, "labmon 项目", gb);
+    }
+    for (const [k, gb] of sharedEntries) {
+      addBkRow("var(--faint)", "", esc(DRIVE_SHARED_LABELS[k] || k), "labmon 共享", gb);
+    }
+    if (otherVal > 0.01 || scope === "labmon_only") {
+      addBkRow("var(--muted)", "hatch", "Drive 其他文件", scope === "labmon_only" ? "未扫全盘 · 总额反推" : "非 labmon · 脱敏汇总", otherVal);
+    }
+    if (unscanned > 0.05) {
+      addBkRow("color-mix(in srgb, var(--accent) 45%, var(--muted))", "hatch", "未统计变动", "扫描后新增，待 --scan-drive 更新", unscanned);
+    }
+    if (trash > 0.01) {
+      addBkRow("var(--warn)", "hatch", "回收站（可清理）", "清空 Drive 回收站释放", trash);
+    }
+  } else {
+    if (live > 0.01) {
+      segs.push(seg(P(live), "var(--accent)", `活跃已用：${fmtGb(live)} GiB（已用 − 回收站）`, "活跃已用"));
+      legend.push(["var(--accent)", `活跃已用 ${fmtGb(live)} GiB`, ""]);
+    }
+    if (trash > 0.01) {
+      segs.push(seg(P(trash), "var(--warn)", `回收站：${fmtGb(trash)} GiB（清空 Drive 回收站可释放）`, "回收站", "hatch"));
+      legend.push(["var(--warn)", `回收站 ${fmtGb(trash)} GiB`, "hatch"]);
+    }
+  }
+  legend.push(["var(--bad)", "85% 预警线", ""]);
+
+  const banners = [];
+  if (trashAlert) {
+    const tPct = total > 0 ? Math.round(100 * trash / total) : 0;
+    banners.push({
+      kind: high ? "bad" : "warn",
+      html: `回收站占用 <b>${fmtGb(trash)} GiB</b>${tPct > 0 ? `（占总盘 ${tPct}%）` : ""}：在 Google Drive 清空回收站可立即释放约 ${fmtGb(trash)} GiB 空间。`,
+    });
+  }
+  if (scanDriftNote) {
+    banners.push({kind: "info", html: scanDriftNote});
+  }
+  if (scope === "labmon_only") {
+    banners.push({
+      kind: "info",
+      html: `当前分布为 <b>仅扫描 labmon/</b> 降级口径（全盘超时或条目过多，Drive 其他区域由总额反推）；需要完整分布可在本机运行 <code>labmon colab sync --scan-drive</code>。`,
+    });
+  } else if (!sc) {
+    banners.push({
+      kind: "info",
+      html: `尚未扫描按项占用分布：容量变化超过 64 MiB 且满冷却时会自动扫描，或在本机终端运行 <code>labmon colab sync --scan-drive</code> 立即扫描。`,
+    });
+  }
+
+  const histPts = (Array.isArray(dr.history) ? dr.history : [])
+    .map(p => {
+      if (!p || p.t == null) return null;
+      const hv = p.used_gb != null ? Number(p.used_gb)
+        : (p.total_gb != null && p.free_gb != null ? Math.max(0, Number(p.total_gb) - Number(p.free_gb)) : null);
+      return hv != null && Number.isFinite(hv) ? [p.t, hv] : null;
+    })
+    .filter(Boolean);
+  const trendHtml = storageTrendSvg(histPts, {compact: false, label: "Drive 已用容量走势（近 30 天）", color: high ? "var(--warn)" : "var(--accent)"});
+
+  const subParts = [
+    dr.remote ? `远端 <code>${esc(dr.remote)}</code>` : "",
+    dr.at ? `同步于 ${esc(tsNear(dr.at))}` : "",
+    sc?.at ? `分布扫于 ${esc(tsNear(sc.at))}` : "",
+  ].filter(Boolean).join(" · ");
+
+  return storageOverviewCard({
+    title: "Google Drive",
+    sub: subParts,
+    help: helpTip("colab_drive"),
+    badges: scopeBadge,
+    card,
+    cls: "colab-drive-card",
+    kpis: [
+      {k: "总盘已用", v: `${fmtGb(used)}<small> / ${fmtGb(total)} GiB</small>`, sub: `已用 ${usedPct}% · 剩 ${fmtGb(free)} GiB`, bad: usedPct >= 95, warn: usedPct >= 85 && usedPct < 95},
+      {k: "活跃占用", v: `${fmtGb(live)}<small> GiB</small>`, sub: hasTrash ? "总已用 − 回收站" : "已用容量"},
+      {k: "回收站", v: hasTrash ? `${fmtGb(trash)}<small> GiB</small>` : "—", sub: !hasTrash ? "未上报" : trash >= 0.05 ? "清空回收站可释放" : "无需清理", warn: trashAlert},
+      {k: "剩余可用", v: `${fmtGb(free)}<small> GiB</small>`, sub: scope === "full" ? "全盘脱敏分布" : scope === "labmon_only" ? "仅扫 labmon/" : "rclone about 额度", bad: free < 1},
+    ],
+    barHtml: storageBar(segs, {warnPct: 85, warnTip: "使用率超过 85% 提醒清理 Google Drive 或清空回收站", legend}),
+    banners,
+    trendHtml,
+    breakdownTitle: bkRows.length ? `按项脱敏占用分布${scanTimeTxt ? `（分布扫于 ${esc(scanTimeTxt)}）` : ""}（仅汇总白名单项目与共享目录，不展示私有路径）` : "",
+    breakdownCols: [["分类 / 项目", false], ["占用", false], ["占总盘", true]],
+    breakdownRows: bkRows,
+    footHtml: `仅本人可见 · 手动刷新分布可在本机运行 <code>labmon colab sync --scan-drive</code>。`,
+  });
+}
+
 function diskTab() {
   if (D.disk?.detail_omitted && LIVE) ensureDiskDetail();
   const K = diskDetailData();
   if (!K) return `<div class="card empty">还没有共享盘数据：${LIVE && ME && !ME.admin ? "等待管理员在自用主机启用统计。" : "在自用主机拉起新版 worker 后自动开始统计。"}</div>`;
   if (!K.df) return `<div class="card rn-err">${esc(K.error || "共享盘数据读不了")}</div>`;
   const df = K.df, eta = K.eta ?? K.eta7;
-  const kpi = (k, v, sub, bad = false) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="${bad ? "color:var(--bad)" : ""}">${v}</div><div class="s">${sub}</div></div>`;
   if (LIVE && ME && !ME.admin) {
     const me = (K.owners || [])[0] || null, al = K.alerts || [];
-    const s = `<div class="card"><div class="chd wrap"><b>共享盘</b><span class="sm mut">${esc(K.root)} · 组里各服务器挂的同一块盘；以下为总盘余量与本人目录用量</span></div>
-      <div class="kpis">${kpi("总盘已用", `${GB(df.used)}<small> / ${GB(df.total)} GiB</small>`, `剩 ${GB(df.free)} GiB${eta != null ? `，按近 ${K.eta != null ? "24 小时" : "7 天"}的速度约 ${eta} 天满` : "，最近没在涨"}`, df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days))}
-        ${kpi("本人占用", me ? (me.t0 == null ? "待扫描" : `${GB(me.b)}<small> GiB</small>`) : "—", me ? (me.t0 == null ? `还有 ${me.pending} 个目录排着` : `占全盘 ${Math.round(100 * me.b / df.total)}%${me.limit ? ` · 提醒线 ${me.limit} GiB` : ""}`) : "名下暂无目录", !!me?.over)}
-        ${kpi("本人近 24 小时", me && me.t0 != null ? `${dGB(me.d24)}<small> GiB</small>` : "—", me && me.t0 != null ? `近 7 天 ${dGB(me.d7)} GiB` : "—", !!(me && burstOf(me.name)))}
-        ${kpi("本人 90 天没改过", me && me.t0 != null ? `${GB(me.cold)}<small> GiB</small>` : "—", me && me.t0 != null ? `${me.n.toLocaleString()} 个文件` : "—")}</div>
-      ${diskBarSelf(K, me)}<div class="sm mut" style="margin-top:6px">${esc(diskProg(K))}</div>
-      ${al.length ? `<div class="alerts" style="margin-top:8px">${al.map(a => `<div>⚠ ${esc(a.msg)}</div>`).join("")}</div>` : ""}</div>`;
+    const s = storageOverviewCard({
+      title: "共享盘",
+      sub: `${esc(K.root)} · 组里各服务器挂的同一块盘；以下为总盘余量与本人目录用量`,
+      card: true,
+      kpis: [
+        {k: "总盘已用", v: `${GB(df.used)}<small> / ${GB(df.total)} GiB</small>`, sub: `剩 ${GB(df.free)} GiB${eta != null ? `，按近 ${K.eta != null ? "24 小时" : "7 天"}的速度约 ${eta} 天满` : "，最近没在涨"}`, bad: df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days)},
+        {k: "本人占用", v: me ? (me.t0 == null ? "待扫描" : `${GB(me.b)}<small> GiB</small>`) : "—", sub: me ? (me.t0 == null ? `还有 ${me.pending} 个目录排着` : `占全盘 ${Math.round(100 * me.b / df.total)}%${me.limit ? ` · 提醒线 ${me.limit} GiB` : ""}`) : "名下暂无目录", bad: !!me?.over},
+        {k: "本人近 24 小时", v: me && me.t0 != null ? `${dGB(me.d24)}<small> GiB</small>` : "—", sub: me && me.t0 != null ? `近 7 天 ${dGB(me.d7)} GiB` : "—", bad: !!(me && burstOf(me.name))},
+        {k: "本人 90 天没改过", v: me && me.t0 != null ? `${GB(me.cold)}<small> GiB</small>` : "—", sub: me && me.t0 != null ? `${me.n.toLocaleString()} 个文件` : "—"},
+      ],
+      barHtml: diskBarSelf(K, me),
+      banners: al.length ? [{kind: "alerts", html: al.map(a => `<div>⚠ ${esc(a.msg)}</div>`).join("")}] : [],
+      footHtml: esc(diskProg(K)),
+    });
     return s + (me ? `<div class="card"><div class="chd wrap"><b>本人目录</b><span class="sm mut">按归属汇总的本人共享盘目录（只读）；悬停目录名看里面最大的几项</span></div>${diskOwner(me.name, false)}</div>`
       : `<div class="card empty">${K.person ? `共享盘上暂无归属 ${esc(K.person)} 的目录。` : "共享盘上暂无本人目录。"}</div>`);
   }
   const al = (K.alerts || []).filter(a => !a.notify);
   const top = (k, n = 2) => K.owners.filter(o => o[k] > GIB / 20).sort((a, b) => b[k] - a[k]).slice(0, n).map(o => `${esc(o.name)} ${dGB(o[k])}`).join(" · ") || "没有明显增长";
-  let s = `<div class="card"><div class="chd wrap"><b>共享盘</b><span class="sm mut">${esc(K.root)} · 组里各服务器挂的同一块盘；总量与剩余每分钟读 df，按人的用量见下表</span></div>
-    <div class="kpis">${kpi("已用", `${GB(df.used)}<small> / ${GB(df.total)} GiB</small>`, `剩 ${GB(df.free)} GiB${eta != null ? `，按近 ${K.eta != null ? "24 小时" : "7 天"}的速度约 ${eta} 天满` : "，最近没在涨"}`, df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days))}
-      ${kpi("近 24 小时", `${dGB(K.d24)}<small> GiB</small>`, top("d24"), (K.alerts || []).some(a => a.key.startsWith("burst:")))}
-      ${kpi("近 7 天", `${dGB(K.d7)}<small> GiB</small>`, top("d7"))}
-      ${kpi("90 天没改过", `${GB(K.cold)}<small> GiB</small>`, K.owners.filter(o => o.cold > GIB).sort((a, b) => b.cold - a.cold).slice(0, 2).map(o => `${esc(o.name)} ${GB(o.cold)}`).join(" · ") || "—")}</div>
-    ${diskBar(K)}<div class="sm mut" style="margin-top:6px">${esc(diskProg(K))}</div>
-    ${al.length ? `<div class="alerts" style="margin-top:8px">${al.map(a => `<div>⚠ ${esc(a.msg)}</div>`).join("")}</div>` : ""}</div>`;
+  let s = storageOverviewCard({
+    title: "共享盘",
+    sub: `${esc(K.root)} · 组里各服务器挂的同一块盘；总量与剩余每分钟读 df，按人的用量见下表`,
+    card: true,
+    kpis: [
+      {k: "已用", v: `${GB(df.used)}<small> / ${GB(df.total)} GiB</small>`, sub: `剩 ${GB(df.free)} GiB${eta != null ? `，按近 ${K.eta != null ? "24 小时" : "7 天"}的速度约 ${eta} 天满` : "，最近没在涨"}`, bad: df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days)},
+      {k: "近 24 小时", v: `${dGB(K.d24)}<small> GiB</small>`, sub: top("d24"), bad: (K.alerts || []).some(a => a.key.startsWith("burst:"))},
+      {k: "近 7 天", v: `${dGB(K.d7)}<small> GiB</small>`, sub: top("d7")},
+      {k: "90 天没改过", v: `${GB(K.cold)}<small> GiB</small>`, sub: K.owners.filter(o => o.cold > GIB).sort((a, b) => b.cold - a.cold).slice(0, 2).map(o => `${esc(o.name)} ${GB(o.cold)}`).join(" · ") || "—"},
+    ],
+    barHtml: diskBar(K),
+    banners: al.length ? [{kind: "alerts", html: al.map(a => `<div>⚠ ${esc(a.msg)}</div>`).join("")}] : [],
+    footHtml: esc(diskProg(K)),
+  });
   const rows = K.owners.filter(o => o.t0 != null || o.pending > 0).map(o => { const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name));
     return o.t0 == null ? `<tr class="link" tabindex="0" data-drw="${esc(DH.person(o.name))}">
       <td><i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${o.person || o.public ? "" : ` <span class="sm mut nw">目录</span>`}</td>

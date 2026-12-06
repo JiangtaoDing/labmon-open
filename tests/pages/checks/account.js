@@ -1256,4 +1256,94 @@ module.exports = function register(ctx) {
     const hpA = page(accCtx(OV, ADMIN_ME), `#/host/${encodeURIComponent(OV.hosts[0].id)}`); clean(hpA, "#549 管理员主机页");
     has(hpA, "worker 日志");
   });
+
+  t("auth", "#736 U3b Q15/Q16：AI 优先接入主机抽屉、首页引导两步与自动收起、两处常驻「+ 新项目」按钮与只读隔离", () => {
+    const A = accCtx(OV, ADMIN_ME);
+    // 1. aiOnboardPrompt 统一覆盖 setup / project / host 六类场景，绝不泄露凭据
+    const scenes = run(A, "AI_HOST_SCENES.map(s => s.id)");
+    ok(JSON.stringify(scenes) === JSON.stringify(["auto", "personal", "agent", "standalone", "pool", "colab"]), "AI_HOST_SCENES 场景不完整：" + JSON.stringify(scenes));
+    for (const sc of scenes) {
+      const p = run(A, `aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: ${JSON.stringify(sc)}})`);
+      ok(p.includes("https://board.example") && p.includes("labmon login") && p.includes("绝不要向我索要"), `场景 ${sc} 缺少关键安全与地址约束`);
+      ok(!p.includes("本地 CA 公钥证书"), `公网场景 ${sc} 不应提本地 CA`);
+      for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token="]) ok(!p.includes(bad), `场景 ${sc} 不得含敏感词 ${bad}`);
+    }
+    has(run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "host", scene: "agent"})'), "本地 CA 公钥证书");
+    const stdP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "standalone"})');
+    has(stdP, "--until"); ok(!stdP.includes("--lease-until"), "外租到期参数应为 --until，不得写 --lease-until");
+    has(run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "colab"})'), "labmon colab sync");
+    const projP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "project"})');
+    has(projP, "labmon host list"); has(projP, "lab-experiments"); has(projP, "不在网页手动建项目");
+
+    // 2. 接入主机抽屉（#/ext/new）：默认展示 AI 一键提示词与场景切换，原有手动表单收入 <details data-extmanual> 默认收起
+    const extNew = drw(A, "#/ext/new");
+    clean(extNew, "#736 #/ext/new AI 优先抽屉");
+    has(extNew, "让 AI 帮你接入主机（推荐）");
+    has(extNew, "复制给 AI 的接入提示词");
+    has(extNew, 'data-extseg="ai_scene"');
+    has(extNew, '<details class="dfold ext-manual-fold" data-extmanual>');
+    ok(!extNew.includes('<details class="dfold ext-manual-fold" data-extmanual open>'), "新增接入主机时手动配置表单应默认收起");
+    // 切换场景（colab）实时更新提示词与说明
+    run(A, 'extSegAct("ai_scene", "colab")');
+    const extColab = el(A, "drwp").innerHTML;
+    has(extColab, "labmon colab launch");
+    has(extColab, "--scan-drive");
+    // 手动展开后保持 open；编辑已有主机直接展示表单不折叠
+    run(A, 'EXT.manualOpen = true; render(false);');
+    has(el(A, "drwp").innerHTML, '<details class="dfold ext-manual-fold" data-extmanual open>', "手动展开后应保持展开");
+    const extEdit = drw(A, "#/ext/srv-a");
+    clean(extEdit, "#736 编辑已有主机");
+    ok(!extEdit.includes("data-extmanual"), "编辑已有主机应直接展示表单，不折进新增态手动折叠");
+
+    // 3. 首页引导：0 项目时展示「开始使用」大卡含第 1 步（上手指令）与第 2 步（接入主机 AI 提示词）；有项目且有主机后大卡收起、页底留轻量常驻入口
+    const zeroSnap = JSON.parse(JSON.stringify(OVU));
+    zeroSnap.projects = [];
+    const U0 = accCtx(zeroSnap, {...OWNER_ME, own: []});
+    const h0 = page(U0, "#/");
+    clean(h0, "#736 0 项目首页引导");
+    has(h0, "开始使用");
+    has(h0, "第 1 步：装好命令行并登记项目");
+    has(h0, "第 2 步：接入更多主机（可选）");
+    has(h0, "复制接入主机 AI 提示词");
+    has(h0, 'data-drw="#/ext/new">打开接入主机向导</button>');
+    ok(!h0.includes('class="card guide-mini"'), "0 项目已有大卡时不重复显示页底收起条");
+    // 有项目且有可用主机：大卡自动收起，页底保留默认收起的轻量常驻入口
+    const U1 = accCtx(OVU, OWNER_ME);
+    const h1 = page(U1, "#/");
+    clean(h1, "#736 有项目首页自动收起引导");
+    ok(!h1.includes("开始使用"), "已有项目且有可用主机后大卡必须自动收起");
+    has(h1, 'class="card guide-mini"');
+    has(h1, '<details class="dfold fold guide-fold" data-fold="guide">');
+    ok(!h1.includes('data-fold="guide" open>'), "页底轻量常驻入口默认收起不占首屏");
+    has(h1, "复制接入主机 AI 提示词");
+
+    // 4. Q16 两处常驻「+ 新项目」按钮：总览项目表头 + 左侧栏项目分组末尾；点击打开轻量引导抽屉 #/project/new
+    for (const [label, C] of [["管理员", A], ["普通可写用户", U1]]) {
+      const hm = page(C, "#/");
+      const sd = el(C, "side").innerHTML;
+      has(hm, 'data-drw="#/project/new">+ 新项目</button>', label + "总览项目表头缺少常驻「+ 新项目」");
+      has(sd, 'href="#/project/new"', label + "左侧栏项目分组末尾缺少「+ 新项目」");
+      has(sd, ">+ 新项目<", label + "左侧栏缺少「+ 新项目」文案");
+      const projSec = run(C, 'navModel(route()).secs.find(g => g.id === "proj")');
+      ok(projSec.ct === run(C, "D.projects.length"), label + "侧栏项目计数不应把 + 新项目算进去");
+      ok(projSec.items.at(-1).href === "#/project/new", label + "+ 新项目应位于侧栏项目分组末尾");
+    }
+    const npDrw = drw(U1, "#/project/new");
+    clean(npDrw, "#736 #/project/new 轻量引导抽屉");
+    has(npDrw, "让 AI 帮你登记新项目（推荐）");
+    has(npDrw, "复制给 AI 的登记项目提示词");
+    has(npDrw, "不在网页手动建项目");
+    has(npDrw, "labmon project init &lt;主机|pool|pool:&lt;id&gt;&gt; &lt;项目名&gt;");
+    has(npDrw, "labmon project push -c monitor.toml");
+    ok(!npDrw.includes("--id ") && !npDrw.includes("--title "), "手动登记命令不应包含不受支持的 --id / --title 参数");
+    ok(!npDrw.includes("<form"), "新建项目引导抽屉绝不应包含直接建项目的提交表单");
+
+    // 5. 只读普通用户（write: false）：不显示「+ 新项目」与「接入主机」写引导
+    const RO = accCtx(OVU, {...OWNER_ME, write: false, scopes: ["read"]});
+    const hRo = page(RO, "#/");
+    const sdRo = el(RO, "side").innerHTML;
+    clean(hRo, "#736 只读用户首页");
+    ok(!hRo.includes("+ 新项目") && !sdRo.includes("#/project/new"), "只读普通用户不应显示「+ 新项目」按钮");
+    ok(!hRo.includes("接入主机") && !sdRo.includes("#/ext/new"), "只读普通用户不应显示「接入主机」按钮");
+  });
 };
