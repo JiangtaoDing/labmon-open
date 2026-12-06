@@ -206,28 +206,7 @@ def load_queue(reg, *, read_env=True):
             "state": st, "logs": lg}
 
 
-def hints(cmd):
-    """清单行尾（或单元申请）的资源提示：gpus=（缺省 1；未写 gpus= 且显式写 vram=0 时按 0 不用卡处理）vram=（每张卡 GiB）ram=（GiB）tag= exclusive= est_min=，
-    以及 needs=（这格要用的本地文件，逗号分隔，可写变量与通配符；本地<共享盘主副本 的写了来源，见 check_needs）、
-    after= / afterany=（依赖：等这些任务跑成功 / 结束才开始，逗号分隔，可带 项目/ 前缀，见 dep_keys；记在 deps、deps_any）。
-    cpus=（要几个核：CPU 记账优先按它，没写按同类历史，见 estimate；也是开跑时导出的 LABMON_CPUS，开跑时给的核数）、io=heavy|light（读写重不重：只记录与显示，准入不看）。
-    gang=组名:人数（成组：同项目同组名的几行（可在不同主机、不同清单）都留好资源再一起开跑，见 Worker.gang_sync；记在 gang、gn，没写人数 gn 为 None）。
-    提示键前面不能是 - 或单词字符：命令自己的参数 --gpus=0、--ram=64 不算（旧清单有不带 # 的行内提示，不能只认 # 之后）；needs=、after=、gang= 只认 # 之后。"""
-    f = lambda k: re.search(r"(?<![\w-])%s=(\d+(?:\.\d+)?)" % k, cmd)
-    g, v, r, e, c = f("gpus"), f("vram"), f("ram"), f("est_min"), f("cpus")
-    t, x = re.search(r"(?<![\w-])tag=([\w.-]+)", cmd), re.search(r"(?<![\w-])exclusive=(gpu|host)\b", cmd)
-    io = re.search(r"(?<![\w-])io=(heavy|light)\b", cmd)
-    tail = cmd[len(body(cmd)):]
-    gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)
-    vram = float(v.group(1)) if v else 0.0
-    ngpu = int(float(g.group(1))) if g else (0 if v and vram == 0.0 else 1)
-    return {"ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
-            "tag": t.group(1) if t else None, "excl": x.group(1) if x else None, "est_min": float(e.group(1)) if e else None,
-            "cpus": float(c.group(1)) if c else None, "io": io.group(1) if io else None,
-            "needs": [p for v in re.findall(r"\bneeds=(\S+)", tail) for p in v.split(",") if p],
-            "deps": [a for v in re.findall(r"(?<![\w-])after=(\S+)", tail) for a in v.split(",") if a],
-            "deps_any": [a for v in re.findall(r"(?<![\w-])afterany=(\S+)", tail) for a in v.split(",") if a],
-            "gang": gg.group(1) if gg else None, "gn": int(gg.group(2)) if gg and gg.group(2) else None}
+hints = _P.job_hints
 
 
 def rows_left(state, rows, cur=(), skip_verify=False):
@@ -277,10 +256,8 @@ def list_jobs(q):
 
 
 def list_par(text):
-    """清单声明的并行数（#147）：清单里一行 `# labmon: par=N`（位置不限，取第一处），这条清单在这台上最多同时跑 N 行（算力池共享清单是全池合计，#581）；没写、写错为 1（串行，同以前）。
-    封顶 PAR_MAX。写在清单里，清单搬到哪台（worker add、页面换主机、算力池）都跟着走；旧 worker 当注释，照旧串行。"""
-    m = _C.PAR_RE.search(text or "")
-    return min(_C.PAR_MAX, max(1, int(m.group(1)))) if m else 1
+    """清单声明的并行数（#147）：复用 worker.pure.list_par，封顶 _C.PAR_MAX。"""
+    return _P.list_par(text, max_par=_C.PAR_MAX)
 
 
 def run_key(q, name):
@@ -289,13 +266,7 @@ def run_key(q, name):
     return q["key"] if (q.get("par") or 1) <= 1 else q["key"] + "|" + name
 
 
-def parse_jobs(text):
-    out = []
-    for line in text.splitlines():
-        if line.strip() and not line.lstrip().startswith("#") and "|" in line:
-            name, cmd = line.split("|", 1)
-            out.append((name.strip(), cmd))
-    return out
+parse_jobs = _P.parse_jobs
 
 
 def job_of(name, cmd):
@@ -593,9 +564,7 @@ def cache_dir(project):
     return os.path.join(_C.LOCAL, "cache", _C.NAME_RE.sub("_", project or "_"))
 
 
-def body(cmd):
-    """清单行的命令部分（去掉行尾 # 提示）。"""
-    return re.split(r"\s#", cmd, 1)[0]
+body = _P.job_body
 
 
 def expand(s, env):

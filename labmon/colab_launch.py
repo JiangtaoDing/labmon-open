@@ -97,6 +97,12 @@ def _client_blob() -> str:
     return base64.b64encode(zlib.compress(Path(LE.__file__).read_bytes(), 9)).decode("ascii")
 
 
+def _pure_blob() -> str:
+    """本机安装的共用纯模块 labmon/worker/pure.py（batch --jobs 清单解析唯一实现，#706），压缩后 base64。"""
+    pure_file = Path(LE.__file__).resolve().parent / "worker" / "pure.py"
+    return base64.b64encode(zlib.compress(pure_file.read_bytes(), 9)).decode("ascii")
+
+
 def _print_tail(tail: str, log: str) -> None:
     lines = [ln for ln in (tail or "").splitlines() if ln.strip()][-15:]
     if not lines:
@@ -143,8 +149,11 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         ns = LE.build_parser().parse_args([sub, *rest])           # 与远端同一个解析器：写错在本机就报，不白占卡
         if sub == "run" and not [x for x in ns.cmd if x != "--"]:
             ap.error("run 要在 -- 之后写要执行的命令")
-        if sub == "batch" and not (ns.task or ns.tasks_file):
-            ap.error("batch 要写 --task 或 --tasks-file")
+        if sub == "batch":
+            if not (ns.jobs or "").strip():
+                ap.error("batch 要写 --jobs <清单文件>")
+            if ns.par is not None and (ns.par < 1 or ns.par > LE.PAR_MAX):
+                ap.error("--par 必须为 1–{} 的正整数".format(LE.PAR_MAX))
         if not ns.host_id:
             ap.error("launch 要写 --host-id（核对上线、保活与止损都按它认这台）")
     try:
@@ -163,7 +172,8 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         remote.update(argv=[sub, *rest], env=env,
                       log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
                       client_path=a.client or "{}/labmon_ephemeral.py".format(LE.LAUNCH_DIR),
-                      client_z=None if a.client else _client_blob())
+                      client_z=None if a.client else _client_blob(),
+                      pure_z=None if a.client else _pure_blob())
     hint = stop_hint(a.colab_config, a.server)
     kw = dict(colab_config=a.colab_config, server=a.server)
     try:

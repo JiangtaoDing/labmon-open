@@ -2966,7 +2966,12 @@ class Handler(BaseHTTPRequestHandler):
         wheel 只要包（labmon update）。base 是页面自己的地址（含反代的路径前缀）：要是 http(s) 地址、主机在这个入口认的 Host 里，才写进 client.toml。"""
         try:
             if what == "ephemeral.py":
-                data = (C.HERE / "labmon_ephemeral.py").read_bytes()
+                src = (C.HERE / "labmon_ephemeral.py").read_text(encoding="utf-8")
+                pure_z = base64.b64encode(zlib.compress((C.HERE / "worker" / "pure.py").read_bytes(), 9)).decode("ascii")
+                marker = "_EMBEDDED_PURE_Z: Optional[str] = None"
+                if marker not in src:
+                    raise RuntimeError("labmon_ephemeral.py 缺少 _EMBEDDED_PURE_Z 注入点")
+                data = src.replace(marker, "_EMBEDDED_PURE_Z: Optional[str] = {!r}".format(pure_z), 1).encode("utf-8")
                 return self._send(200, data, "text/x-python; charset=utf-8", extra={"Content-Disposition": 'attachment; filename="labmon_ephemeral.py"'})
             if what == "agent.py":
                 data = (C.HERE / "labmon_agent.py").read_bytes()

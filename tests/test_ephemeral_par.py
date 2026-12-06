@@ -178,16 +178,22 @@ class TestEphemeralPar684(unittest.TestCase):
             self._tracker(tasks, post, par=LE.PAR_MAX + 1)
 
     def test_cli_par_flag_passes_through(self):
+        jf = Path(self._tmp.name) / "jobs.txt"
+        jf.write_text("# labmon: par=2\na | true\nb | true\nc | true\nd | true\n", encoding="utf-8")
         with mock.patch.object(LE, "run_batch_wrapped", return_value=0) as rb, \
                 mock.patch.object(LE, "collect_gpus", return_value=[]):
             rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
-                          "--host-id", "colab-cli", "--par", "3", "--task", "a::true", "--task", "b::true",
-                          "--task", "c::true", "--task", "d::true"])
-        self.assertEqual(rc, 0)
-        self.assertEqual(rb.call_args[0][1].par, 3)
+                          "--host-id", "colab-cli", "--par", "3", "--jobs", str(jf)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(rb.call_args[0][1].par, 3)
+            # 省略 --par 时采纳清单中的 # labmon: par=2（复用 worker/pure.py）
+            rc_list = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
+                               "--host-id", "colab-cli", "--jobs", str(jf)])
+            self.assertEqual(rc_list, 0)
+            self.assertEqual(rb.call_args[0][1].par, 2)
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
-                     "--host-id", "colab-cli", "--par", "0", "--task", "a::true"])
+                     "--host-id", "colab-cli", "--par", "0", "--jobs", str(jf)])
 
     def test_tracker_slots_keep_their_own_phase_progress_and_instance_phase(self):
         """两路各记各的阶段与进度；实例阶段：有一路在 running 就是 running，全在准备时取最早那路的。"""

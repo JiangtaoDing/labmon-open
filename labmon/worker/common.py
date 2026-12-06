@@ -18,6 +18,8 @@ from .pure import (  # noqa: F401 — 经 common 与包顶层兼容导出
     IDLE_REG_S,
     OVER_FRAC,
     OVER_MIN_S,
+    PAR_MAX,
+    PAR_RE,
     POOL,
     STALE_S as STATUS_STALE_S,
     is_hold,
@@ -384,12 +386,6 @@ CPU_LIVE_SHRINK_S = CPU_FIT_WARM_S   # 同变体在跑任务作为排队 cpu_shr
 
 
 MIB = 2 ** 20
-
-
-PAR_RE = re.compile(r"^[ \t]*#[ \t]*labmon:.*?(?<![\w-])par=(\d+)", re.M)   # 清单声明的并行数 `# labmon: par=N`（list_par，#147）
-
-
-PAR_MAX = 32             # 一条清单在一台上最多同时跑这么多行
 
 
 PAR_STEP_S = 60          # 并行清单已有行在跑时，两次往上加行至少隔这么久：让卡的利用率来得及反映新加的那行（加行门槛 Worker.par_gate）

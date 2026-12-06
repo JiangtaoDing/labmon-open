@@ -604,6 +604,58 @@ def job_key(name, project):
     return project, name
 
 
+# 清单声明的并行数 `# labmon: par=N`（list_par，#147）与 worker 单条清单并行上限
+PAR_RE = re.compile(r"^[ \t]*#[ \t]*labmon:.*?(?<![\w-])par=(\d+)", re.M)
+PAR_MAX = 32
+
+
+def list_par(text, max_par=PAR_MAX):
+    """清单声明的并行数（唯一实现，#147、#706）：清单里一行 `# labmon: par=N`（位置不限，取第一处），
+    限制在 1..max_par；没写或写错返回 1。worker 与 Colab batch --jobs 共用。"""
+    m = PAR_RE.search(text or "")
+    return min(int(max_par), max(1, int(m.group(1)))) if m else 1
+
+
+def parse_jobs(text):
+    """解析清单正文为 [(名称, 原始命令含行尾提示)]（唯一实现，#706）：跳过空行、# 注释行与没有 | 的行。
+    worker 与 Colab batch --jobs 共用。"""
+    out = []
+    for line in (text or "").splitlines():
+        if line.strip() and not line.lstrip().startswith("#") and "|" in line:
+            name, cmd = line.split("|", 1)
+            out.append((name.strip(), cmd))
+    return out
+
+
+def job_body(cmd):
+    """清单行的命令正文（去掉行尾 # 提示，唯一实现，#706）：worker 与 Colab batch --jobs 共用。"""
+    return re.split(r"\s#", cmd or "", 1)[0]
+
+
+def job_hints(cmd):
+    """清单行尾（或单元申请）的资源提示（唯一实现，#706）：gpus=（缺省 1；未写 gpus= 且显式写 vram=0 时按 0 不用卡处理）
+    vram=（每张卡 GiB）ram=（GiB）tag= exclusive= est_min=，以及 needs=、after=/afterany=（记在 deps/deps_any）、
+    cpus=、io=heavy|light、gang=组名:人数（记在 gang/gn）。
+    提示键前面不能是 - 或单词字符：命令自己的参数 --gpus=0、--ram=64 不算；needs=、after=、gang= 只认 # 之后。
+    worker 与 Colab batch --jobs 共用。"""
+    s = cmd or ""
+    f = lambda k: re.search(r"(?<![\w-])%s=(\d+(?:\.\d+)?)" % k, s)
+    g, v, r, e, c = f("gpus"), f("vram"), f("ram"), f("est_min"), f("cpus")
+    t, x = re.search(r"(?<![\w-])tag=([\w.-]+)", s), re.search(r"(?<![\w-])exclusive=(gpu|host)\b", s)
+    io = re.search(r"(?<![\w-])io=(heavy|light)\b", s)
+    tail = s[len(job_body(s)):]
+    gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)
+    vram = float(v.group(1)) if v else 0.0
+    ngpu = int(float(g.group(1))) if g else (0 if v and vram == 0.0 else 1)
+    return {"ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
+            "tag": t.group(1) if t else None, "excl": x.group(1) if x else None, "est_min": float(e.group(1)) if e else None,
+            "cpus": float(c.group(1)) if c else None, "io": io.group(1) if io else None,
+            "needs": [p for v in re.findall(r"\bneeds=(\S+)", tail) for p in v.split(",") if p],
+            "deps": [a for v in re.findall(r"(?<![\w-])after=(\S+)", tail) for a in v.split(",") if a],
+            "deps_any": [a for v in re.findall(r"(?<![\w-])afterany=(\S+)", tail) for a in v.split(",") if a],
+            "gang": gg.group(1) if gg else None, "gn": int(gg.group(2)) if gg and gg.group(2) else None}
+
+
 def par_window_blocks(lanes, active, gangs=None):
     """并行清单（par > 1）窗口死锁判定（唯一实现：worker/deps.py 与 queuectl.py 共用，Python 3.8 纯函数）。
 

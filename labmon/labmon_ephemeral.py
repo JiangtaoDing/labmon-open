@@ -2,7 +2,14 @@
 """Google Colab 等无固定 SSH 算力节点的零依赖轻量推模式客户端（Python 3.8+ 标准库）。
 
 仅做纯只读元数据上报与启动前防呆校验（os.statvfs 查云盘/本地盘余量、nvidia-smi、/proc、stdout PROGRESS i/N），
-不遍历云盘目录、不做文件同步或传输服务。
+不做遍历云盘目录、不做文件同步或传输服务。
+
+【客户端执行器范围冻结（#690 C1 / #706）】
+本文件的执行器范围已冻结：仅保留单条 run、补挂 attach 与按 worker 清单格式执行的 batch --jobs（复用 worker/pure.py
+解析“任务名 | 命令”、“# labmon: par=N”与行尾 est_min=）。禁止在本文件内新增任务依赖（after=/afterany=）、
+成组（gang=）、本地依赖（needs=）、资源准入/放行（place/admit/vram=/ram=/cpus=/exclusive=/tag=）、
+临时指令（pause/drain/deadline）或推演（simulate/forecast）等第二套调度执行器逻辑；后续待 C3 实测后再决定切
+统一 worker 或最小执行面。
 
 用法 1（CLI 包装）：
     python3 labmon_ephemeral.py run \\
@@ -12,14 +19,20 @@
         --artifact-dir /content/drive/MyDrive/labmon/projects/proj-a/runs/exp1_seed0 \\
         -- python3 train.py --seed 0
 
-用法 2（补挂已在跑的进程，零中断接入监控）：
+用法 2（批量清单，复用 worker 清单语法）：
+    python3 labmon_ephemeral.py batch \\
+        --url https://board.example.com \\
+        --project proj-a --host-id colab-a100-01 \\
+        --jobs /content/proj-a/jobs.txt --unassign
+
+用法 3（补挂已在跑的进程，零中断接入监控）：
     python3 labmon_ephemeral.py attach \\
         --url https://board.example.com \\
         --project proj-a --job exp1_seed0 \\
         --pid 12345 --log /tmp/train.log \\
         --unassign
 
-用法 3（Notebook 上下文管理器）：
+用法 4（Notebook 上下文管理器）：
     import labmon_ephemeral
     with labmon_ephemeral.track(project="proj-a", job="exp1_seed0",
                                 drive_root="/content/drive/MyDrive/labmon",
@@ -42,7 +55,7 @@ import math
 import os
 import re
 import secrets
-import shlex
+import shutil
 import signal
 import socket
 import ssl
@@ -793,97 +806,116 @@ def _clear_session_state(path: Optional[str]) -> None:
         pass
 
 
-def parse_batch_tasks(
-    inline_tasks: Optional[Sequence[str]] = None,
-    tasks_file: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """解析 batch 子命令任务列表（支持 --task '<id>::<cmd>' 与 --tasks-file JSON/TSV）。"""
+_PURE_MOD_CACHE: Dict[str, Any] = {}
+_EMBEDDED_PURE_Z: Optional[str] = None  # 仅由服务端 GET /api/client/ephemeral.py 动态注入 worker/pure.py（zlib+base64，源码零重复）
+
+
+def _load_worker_pure() -> Any:
+    """加载唯一清单解析模块 worker/pure.py（#706，与常规 worker 100% 同源，绝不写第二份解析代码）：
+    1. 包内导入时直接复用 labmon.worker.pure；
+    2. 远端单文件运行时加载同级 worker/pure.py（由 labmon colab launch 自动下发）或 pure.py；
+    3. 经 GET /api/client/ephemeral.py 下载的单文件版自带 _EMBEDDED_PURE_Z（动态注入自同一份 worker/pure.py）；
+    4. 均不可得时 fail-closed 报错，不回退手写解析。"""
+    if __package__:
+        try:
+            from .worker import pure as _pure  # type: ignore[import-not-found]
+            return _pure
+        except ImportError:
+            pass
+    import importlib.util
+    base = os.path.dirname(os.path.abspath(__file__))
+    for p in (os.path.join(base, "worker", "pure.py"), os.path.join(base, "pure.py")):
+        if not os.path.isfile(p):
+            continue
+        st = os.stat(p)
+        key = "{}:{}:{}".format(p, st.st_mtime_ns, st.st_size)
+        mod = _PURE_MOD_CACHE.get(key)
+        if mod is not None:
+            return mod
+        spec = importlib.util.spec_from_file_location("_labmon_ephemeral_worker_pure", p)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _PURE_MOD_CACHE.clear()
+            _PURE_MOD_CACHE[key] = mod
+            return mod
+    if _EMBEDDED_PURE_Z:
+        cached = _PURE_MOD_CACHE.get("_embedded")
+        if cached is not None:
+            return cached
+        import base64
+        import types
+        import zlib
+        src = zlib.decompress(base64.b64decode(_EMBEDDED_PURE_Z)).decode("utf-8")
+        mod = types.ModuleType("_labmon_ephemeral_worker_pure")
+        mod.__file__ = "<embedded worker/pure.py>"
+        exec(compile(src, mod.__file__, "exec"), mod.__dict__)
+        _PURE_MOD_CACHE["_embedded"] = mod
+        return mod
+    raise RuntimeError(
+        "未找到共用清单解析模块 worker/pure.py：请用 `labmon colab launch` 启动（会自动随客户端下发）、"
+        "经看板 GET /api/client/ephemeral.py 下载，或将 labmon/worker/pure.py 放到与 labmon_ephemeral.py 同级的 worker/pure.py"
+    )
+
+
+def _shell_cmd(cmd_body: str) -> List[str]:
+    """将 worker 清单行的命令正文包装为子 shell argv（兼容 && / 管道 / 重定向 / 环境变量）。"""
+    if os.name == "nt":
+        return ["cmd", "/c", cmd_body]
+    return [shutil.which("bash") or "/bin/sh", "-c", cmd_body]
+
+
+def parse_batch_jobs(jobs_file: str) -> Tuple[List[Dict[str, Any]], int]:
+    """解析 batch --jobs 清单文件（#706，彻底复用 worker/pure.py，已删除旧 --task / --tasks-file 写法）。
+
+    返回 (tasks, list_par)：
+    - tasks：按清单顺序排列的任务列表，每项含 id、cmd（shell argv）与可选 est_min（来自行尾 # est_min=）；
+    - list_par：清单中 `# labmon: par=N` 声明的并行数（经 pure.list_par 封顶 PAR_MAX=16，未写为 1）。
+    - 执行器已冻结（#690 C1 / #706）：不执行 after=/afterany=/gang=/needs=/vram= 等 worker 调度逻辑；
+      清单含依赖或成组提示时仅在 stderr 提醒。
+    """
+    if not jobs_file or not str(jobs_file).strip():
+        raise ValueError("请通过 --jobs 提供清单文件路径")
+    path = os.path.abspath(os.path.expanduser(str(jobs_file).strip()))
+    with open(path, "r", encoding="utf-8") as fh:
+        raw_text = fh.read()
+    pure = _load_worker_pure()
+    list_par = int(pure.list_par(raw_text, max_par=PAR_MAX))
+    rows = pure.parse_jobs(raw_text)
     tasks: List[Dict[str, Any]] = []
     seen_ids = set()
-
-    def _add(
-        jid: str,
-        cmd: List[str],
-        *,
-        est_min: Optional[float] = None,
-        artifact_dir: Optional[str] = None,
-        log_file: Optional[str] = None,
-        gpus: Optional[List[int]] = None,
-    ) -> None:
-        clean_id = str(jid or "").strip()
+    ignored_sched_ids: List[str] = []
+    for raw_name, raw_cmd in rows:
+        clean_id = str(raw_name or "").strip()
         if not clean_id:
             raise ValueError("任务 id 不能为空")
         if clean_id in seen_ids:
-            raise ValueError("顺序任务列表存在重复的任务 id：{}".format(clean_id))
-        if not cmd:
+            raise ValueError("任务列表存在重复的任务 id：{}".format(clean_id))
+        cmd_body = str(pure.job_body(raw_cmd) or "").strip()
+        if not cmd_body:
             raise ValueError("任务 {} 缺少要执行的命令".format(clean_id))
+        h = pure.job_hints(raw_cmd)
+        if h.get("deps") or h.get("deps_any") or h.get("gang"):
+            ignored_sched_ids.append(clean_id)
         seen_ids.add(clean_id)
-        item: Dict[str, Any] = {"id": clean_id, "cmd": [str(x) for x in cmd]}
-        if est_min is not None:
-            item["est_min"] = float(est_min)
-        if artifact_dir:
-            item["artifact_dir"] = str(artifact_dir)
-        if log_file:
-            item["log_file"] = str(log_file)
-        if gpus is not None:
-            item["gpus"] = [int(x) for x in gpus]
+        item: Dict[str, Any] = {"id": clean_id, "cmd": _shell_cmd(cmd_body)}
+        if h.get("est_min") is not None:
+            item["est_min"] = float(h["est_min"])
+        if h.get("ngpu") == 0:
+            item["gpus"] = []
         tasks.append(item)
-
-    if tasks_file:
-        path = os.path.abspath(os.path.expanduser(tasks_file))
-        with open(path, "r", encoding="utf-8") as fh:
-            raw_text = fh.read()
-        stripped = raw_text.lstrip()
-        if stripped.startswith("["):
-            arr = json.loads(raw_text)
-            if not isinstance(arr, list):
-                raise ValueError("--tasks-file JSON 须为数组")
-            for idx, elem in enumerate(arr):
-                if not isinstance(elem, dict):
-                    raise ValueError("--tasks-file 第 {} 项须为对象".format(idx + 1))
-                cmd_raw = elem.get("cmd")
-                if isinstance(cmd_raw, str):
-                    cmd_list = shlex.split(cmd_raw)
-                elif isinstance(cmd_raw, list):
-                    cmd_list = [str(x) for x in cmd_raw]
-                else:
-                    raise ValueError("任务 {} 的 cmd 须为字符串或字符串数组".format(elem.get("id") or idx + 1))
-                gpus_raw = elem.get("gpus")
-                gpus_parsed = _parse_gpus(gpus_raw) if isinstance(gpus_raw, str) else (
-                    [int(x) for x in gpus_raw] if isinstance(gpus_raw, list) else None
-                )
-                _add(
-                    str(elem.get("id") or elem.get("job") or ""),
-                    cmd_list,
-                    est_min=elem.get("est_min", elem.get("est")),
-                    artifact_dir=elem.get("artifact_dir"),
-                    log_file=elem.get("log_file"),
-                    gpus=gpus_parsed,
-                )
-        else:
-            for lineno, line in enumerate(raw_text.splitlines(), 1):
-                s = line.strip()
-                if not s or s.startswith("#"):
-                    continue
-                if "\t" in s:
-                    jid, cmd_s = s.split("\t", 1)
-                elif "::" in s:
-                    jid, cmd_s = s.split("::", 1)
-                else:
-                    raise ValueError("--tasks-file 第 {} 行格式无效（需 '<id><TAB><cmd>' 或 '<id>::<cmd>'）".format(lineno))
-                _add(jid.strip(), shlex.split(cmd_s.strip()))
-
-    for spec in inline_tasks or []:
-        if "::" not in spec:
-            raise ValueError("--task 格式须为 '<job_id>::<cmd>'：{}".format(spec))
-        jid, cmd_s = spec.split("::", 1)
-        _add(jid.strip(), shlex.split(cmd_s.strip()))
-
     if not tasks:
-        raise ValueError("请至少通过 --task 或 --tasks-file 提供一条顺序任务")
+        raise ValueError("清单 {} 中没有可执行的任务行（每行须为 '<任务名> | <命令>'）".format(jobs_file))
     if len(tasks) > JOBS_MAX:
-        raise ValueError("顺序任务总数 {} 超过服务端单实例上限 {} 条，请拆分批次".format(len(tasks), JOBS_MAX))
-    return tasks
+        raise ValueError("任务总数 {} 超过服务端单实例上限 {} 条，请拆分批次".format(len(tasks), JOBS_MAX))
+    if ignored_sched_ids:
+        print(
+            "[labmon-ephemeral] 提示：任务 {} 带有 after=/afterany=/gang= 提示；"
+            "当前 Colab batch 仅按清单顺序/并行数执行，不解析依赖或成组约束".format(", ".join(ignored_sched_ids[:5])),
+            file=sys.stderr,
+            flush=True,
+        )
+    return tasks, list_par
 
 
 def post_push(
@@ -2349,42 +2381,83 @@ def _exec_one_subproc(
             return 126 if isinstance(e, PermissionError) else 127
 
         sig_caught = [0]
+        stop_deadline: List[Optional[float]] = [None]
         grace_timer: List[Optional[threading.Timer]] = [None]
         stop_lock = threading.RLock()      # 主线程的信号处理器可能在主线程持锁时重入
 
+        def _pgroup_alive() -> bool:
+            try:
+                os.killpg(proc.pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except OSError:
+                return False
+
         def _kill_proc() -> None:
+            if os.name == "posix":
+                # shell 包装（bash -c）先被 SIGTERM 退出时，子进程仍可能存活在同一进程组并持有 stdout 管道，
+                # 不能因 proc.poll() 非空就跳过 SIGKILL（#706 审查 P1）
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                return
             if proc.poll() is not None:
                 return
             try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
+                proc.kill()
             except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                pass
+
+        def _wait_pgroup_and_kill() -> None:
+            """POSIX 下 shell 已先退出但进程组仍有子进程（如输出重定向后正在写 checkpoint）时，
+            等满剩余宽限期或直到进程组自然退出后再发 SIGKILL（#706 复审 P1）。"""
+            if os.name != "posix" or not _pgroup_alive():
+                return
+            dl = stop_deadline[0]
+            if dl is None:
+                dl = time.monotonic() + max(0.05, float(grace_s))
+            while _pgroup_alive():
+                rem = dl - time.monotonic()
+                if rem <= 0.0:
+                    _kill_proc()
+                    break
+                time.sleep(min(0.05, rem))
 
         def _trigger_stop(signum: int) -> None:
             with stop_lock:
                 sig_caught[0] = signum
-                if proc.poll() is None:
+                alive = proc.poll() is None
+                signaled = False
+                if os.name == "posix":
                     try:
-                        if os.name == "posix":
-                            os.killpg(proc.pid, signal.SIGTERM)
-                        else:
-                            proc.terminate()
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        signaled = True
                     except OSError:
-                        try:
-                            proc.terminate()
-                        except OSError:
-                            pass
-                    if grace_timer[0] is None:
-                        tm = threading.Timer(max(0.05, float(grace_s)), _kill_proc)
-                        tm.daemon = True
-                        tm.start()
-                        grace_timer[0] = tm
+                        if alive:
+                            try:
+                                proc.terminate()
+                                signaled = True
+                            except OSError:
+                                pass
+                elif alive:
+                    try:
+                        proc.terminate()
+                        signaled = True
+                    except OSError:
+                        pass
+                if signaled and grace_timer[0] is None:
+                    eff_g = max(0.05, float(grace_s))
+                    stop_deadline[0] = time.monotonic() + eff_g
+                    tm = threading.Timer(eff_g, _kill_proc)
+                    tm.daemon = True
+                    tm.start()
+                    grace_timer[0] = tm
 
         def _remote_stop() -> None:
             _trigger_stop(signal.SIGTERM)
@@ -2428,6 +2501,8 @@ def _exec_one_subproc(
                 except subprocess.TimeoutExpired:
                     _kill_proc()
                     proc.wait()
+            elif sig_caught[0] and os.name == "posix":
+                _wait_pgroup_and_kill()
             rl.detach(_trigger_stop)
             tracker.remove_stop_hook(_remote_stop)
             if grace_timer[0] is not None:
@@ -2527,7 +2602,8 @@ def _run_batch_par(
     continue_on_fail: bool = False,
     log_dir: Optional[str] = None,
 ) -> int:
-    """batch --par N（#684）：同一 host_id/instance_id 下最多 N 路同时跑，按清单顺序空出一路补一条；每路一个线程跑 _exec_one_subproc。
+    """batch --par N（#684；执行器范围已冻结，#690 C1 / #706：不再新增依赖/准入等第二套调度逻辑）：
+    同一 host_id/instance_id 下最多 N 路同时跑，按清单顺序空出一路补一条；每路一个线程跑 _exec_one_subproc。
     一路失败且没写 --continue-on-fail、收到远程 stop 或本地信号时不再补位：信号与远程 stop 已转给所有在跑的路，
     其余路跑完（或被停下）后才统一收尾一次（--unassign / --fail-grace / --keep-vm 只在最后一路结束后触发）。"""
     par = tracker.par
@@ -2640,8 +2716,9 @@ def run_batch_wrapped(
     continue_on_fail: bool = False,
     log_dir: Optional[str] = None,
 ) -> int:
-    """同一 host_id/instance_id 下顺序执行多条实验命令，任务交棒全程保活不掉线，全部结束/中止/远程 stop/本地中断时统一收尾。
-    tracker.par > 1（batch --par，#684）时交给 _run_batch_par 同时跑几路。"""
+    """同一 host_id/instance_id 下按清单顺序执行多条实验命令，任务交棒全程保活不掉线，全部结束/中止/远程 stop/本地中断时统一收尾。
+    tracker.par > 1（batch --par，#684）时交给 _run_batch_par 同时跑几路。
+    执行器范围已冻结（#690 C1 / #706）：不在此处新增依赖、准入、临时指令或推演等第二套调度逻辑。"""
     check_batch_payload(tasks, tracker)
     if tracker.par > 1:
         return _run_batch_par(tasks, tracker, grace_s=grace_s, continue_on_fail=continue_on_fail, log_dir=log_dir)
@@ -3432,6 +3509,13 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
                 with open(tmp, "wb") as fh:
                     fh.write(zlib.decompress(base64.b64decode(args["client_z"])))
                 os.replace(tmp, client)
+            if args.get("pure_z"):
+                pure_path = os.path.join(os.path.dirname(client), "worker", "pure.py")
+                os.makedirs(os.path.dirname(pure_path), exist_ok=True)
+                tmp_p = pure_path + ".tmp"
+                with open(tmp_p, "wb") as fh:
+                    fh.write(zlib.decompress(base64.b64decode(args["pure_z"])))
+                os.replace(tmp_p, pure_path)
             if not os.path.isfile(client):
                 return {"error": "远端没有 labmon 客户端 {}（去掉 --client 让 launch 自带一份）".format(client)}
             argv = [sys.executable, "-u", client] + argv
@@ -3603,18 +3687,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="任务非零退出后的失败热停保修秒数（非负，>0 隐含超时自动释放；保修期内保持在线心跳支持原地接管或远程止损，正常退出忽略，默认 0）",
     )
     bp.add_argument(
-        "--task", action="append", default=None,
-        help="顺序任务条目，格式 '<job_id>::<cmd>'，可重复传入多次",
-    )
-    bp.add_argument(
-        "--tasks-file", default=None,
-        help="任务清单文件路径（支持 JSON 对象数组或每行 '<job_id><TAB><cmd>' / '<job_id>::<cmd>'）",
+        "--jobs", required=True,
+        help="任务清单文件路径（与常规 worker 清单同一语法：每行 '<任务名> | <命令>  # est_min=...'，支持 '# labmon: par=N'）",
     )
     bp.add_argument("--continue-on-fail", action="store_true",
                     help="某条任务失败后继续执行后续任务（默认遇错停止：不再开新任务，--par 时其余在跑的跑完再收尾）")
     bp.add_argument(
-        "--par", type=int, default=1,
-        help="同一实例最多同时跑几路（1–{}，默认 1 即顺序）；按清单顺序空出一路补一条，全部跑完才统一收尾与 --unassign 释放".format(PAR_MAX),
+        "--par", type=int, default=None,
+        help="同一实例最多同时跑几路（1–{}；省略时读取清单里的 '# labmon: par=N'，未声明则为 1 即顺序）；按清单顺序空出一路补一条，全部跑完才统一收尾与 --unassign 释放".format(PAR_MAX),
     )
     bp.add_argument("--log-dir", default=None, help="可选：每条任务各写一个本地日志的目录，文件名为 <序号>_<任务 id>.log（默认不额外落盘）")
 
@@ -3637,6 +3717,7 @@ def _build_tracker_from_args(
     est_override: Optional[float] = None,
     gpus_override: Optional[List[int]] = None,
     artifact_override: Optional[str] = None,
+    par_override: Optional[int] = None,
     force_merge: bool = False,
     require_instance: bool = False,
 ) -> EphemeralTracker:
@@ -3660,7 +3741,8 @@ def _build_tracker_from_args(
         phase = normalize_phase(getattr(args, "phase", None))
     except ValueError as e:
         ap.error("--phase 参数无效：{}".format(e))
-    par = getattr(args, "par", 1)
+    raw_par = par_override if par_override is not None else getattr(args, "par", None)
+    par = 1 if raw_par is None else raw_par
     if isinstance(par, bool) or not isinstance(par, int) or par < 1 or par > PAR_MAX:
         ap.error("--par 必须为 1–{} 的正整数".format(PAR_MAX))
     batch_total = getattr(args, "batch_total", None)
@@ -3727,7 +3809,7 @@ def _build_tracker_from_args(
         handover_grace=handover_grace,
         merge_jobs=merge_jobs,
         task_total=batch_total,
-        par=getattr(args, "par", 1),
+        par=par,
         queued_jobs=queued_jobs,
         session_file=sess_file or (default_session_file(host_id) if host_id else None),
         started_at=started_at,
@@ -3757,8 +3839,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         return run_command_wrapped(cmd, tracker, log_file=args.log_file, grace_s=args.grace)
     if args.sub == "batch":
+        if args.par is not None and (isinstance(args.par, bool) or not isinstance(args.par, int) or args.par < 1 or args.par > PAR_MAX):
+            ap.error("--par 必须为 1–{} 的正整数".format(PAR_MAX))
         try:
-            tasks = parse_batch_tasks(args.task, args.tasks_file)
+            tasks, list_par = parse_batch_jobs(args.jobs)
+            eff_par = args.par if args.par is not None else list_par
             for t in tasks:                  # --est、--artifact-dir 是整批默认，任务条目自己写的优先（#578）
                 if t.get("est_min") is None and args.est is not None:
                     t["est_min"] = args.est
@@ -3772,6 +3857,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 queued_jobs=tasks[1:],
                 est_override=first.get("est_min"),
                 artifact_override=first.get("artifact_dir"),
+                par_override=eff_par,
             )
             # 实例默认卡集合（--gpus，缺省自动探测）留给后续任务与排队声明；首条任务自己写的 gpus 只覆盖首条（#578 审查）
             if first.get("gpus") is not None:

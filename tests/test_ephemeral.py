@@ -1,6 +1,8 @@
 """推模式临时主机（Google Colab 等）与云盘共享存储监控测试（#213）。"""
 from __future__ import annotations
 
+import argparse
+import ast
 import io
 import json
 import os
@@ -556,12 +558,26 @@ class EphemeralServerApiTest(unittest.TestCase):
             code, raw = self._req("/api/ephemeral/push", _sample_payload(host_id="colab-sb", project="proj-a"), token=self.amy_tok)
             self.assertEqual(code, 409)
             self.assertTrue(json.loads(raw).get("standby"))
-        # GET /api/client/ephemeral.py：无令牌 401，read 令牌 200 返回客户端源码
+        # GET /api/client/ephemeral.py：无令牌 401，read 令牌 200 返回客户端源码（自动内嵌同源 worker/pure.py，单文件可直接跑 batch --jobs）
         code, _ = self._req("/api/client/ephemeral.py", method="GET", token=None)
         self.assertEqual(code, 401)
         code, raw = self._req("/api/client/ephemeral.py", method="GET", token=self.read_tok)
         self.assertEqual(code, 200)
         self.assertIn(b"def track(", raw)
+        with tempfile.TemporaryDirectory() as dl_dir:
+            dl_py = Path(dl_dir) / "labmon_ephemeral.py"
+            dl_py.write_bytes(raw)
+            jf = Path(dl_dir) / "jobs.txt"
+            jf.write_text("# labmon: par=2\ns0 | echo ok  # est_min=10\n", encoding="utf-8")
+            check_code = (
+                f"import sys; sys.path.insert(0, {dl_dir!r}); "
+                "import labmon_ephemeral as LE; "
+                f"tasks, par = LE.parse_batch_jobs({str(jf)!r}); "
+                "assert 'labmon' not in sys.modules; "
+                "assert par == 2 and len(tasks) == 1 and tasks[0]['id'] == 's0' and tasks[0]['est_min'] == 10.0"
+            )
+            r_dl = subprocess.run([sys.executable, "-I", "-c", check_code], capture_output=True, text=True)
+            self.assertEqual(r_dl.returncode, 0, r_dl.stderr)
 
     def test_colab_http_api_auth_isolation_and_standby(self):
         """#281：GET/POST /api/ephemeral/colab 与 /api/me 用户隔离、只读拒写、8 KiB 上限与备用拒写。"""
@@ -4850,15 +4866,20 @@ class TestEphemeralMultiTask578(unittest.TestCase):
 
         py = sys.executable.replace("\\", "/")
         # 1) 全成功 3 条顺序任务：仅最后一次发送 closing=True + released=True + unassign
+        tf_ok = Path(self._tmp.name) / "jobs_ok.txt"
+        tf_ok.write_text(
+            f"b1 | {py} -c \"print('PROGRESS 1/1')\"\n"
+            f"b2 | {py} -c \"print('PROGRESS 1/1')\"\n"
+            f"b3 | {py} -c \"print('PROGRESS 1/1')\"\n",
+            encoding="utf-8",
+        )
         with mock.patch.object(LE, "post_push", side_effect=srv_post), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
             rc = LE.main([
                 "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
                 "--project", "proj-a", "--host-id", "colab-batch-ok", "--unassign",
-                "--task", f"b1::{py} -c \"print('PROGRESS 1/1')\"",
-                "--task", f"b2::{py} -c \"print('PROGRESS 1/1')\"",
-                "--task", f"b3::{py} -c \"print('PROGRESS 1/1')\"",
+                "--jobs", str(tf_ok),
             ])
         self.assertEqual(rc, 0)
         self.assertEqual(len(unassigned), 1)
@@ -4872,21 +4893,22 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertTrue(pr_ok["released"])
         self.assertEqual(pr_ok["task_progress"], {"done": 3, "failed": 0, "running": 0, "queued": 0, "total": 3, "current": None, "running_ids": [], "par": 1})
 
-        # 2) --continue-on-fail + --tasks-file JSON：中间失败仍跑完后续任务，返回首个非零退出码
+        # 2) --continue-on-fail + --jobs worker 清单：中间失败仍跑完后续任务，返回首个非零退出码
         unassigned.clear()
         sent.clear()
-        tf = Path(self._tmp.name) / "tasks.json"
-        tf.write_text(json.dumps([
-            {"id": "c1", "cmd": [sys.executable, "-c", "import sys; sys.exit(3)"], "est_min": 5},
-            {"id": "c2", "cmd": [sys.executable, "-c", "print('ok')"], "est_min": 5},
-        ]), encoding="utf-8")
+        tf = Path(self._tmp.name) / "jobs_cf.txt"
+        tf.write_text(
+            f"c1 | {py} -c \"import sys; sys.exit(3)\"  # est_min=5\n"
+            f"c2 | {py} -c \"print('ok')\"  # est_min=5\n",
+            encoding="utf-8",
+        )
         with mock.patch.object(LE, "post_push", side_effect=srv_post), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
             rc2 = LE.main([
                 "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
                 "--project", "proj-a", "--host-id", "colab-batch-cf", "--continue-on-fail", "--unassign",
-                "--tasks-file", str(tf),
+                "--jobs", str(tf),
             ])
         self.assertEqual(rc2, 3)
         self.assertEqual(len(unassigned), 1)
@@ -4896,11 +4918,12 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         unassigned.clear()
         sent.clear()
         marker = Path(self._tmp.name) / "ran_second.txt"
-        tf_stop = Path(self._tmp.name) / "tasks_stop.json"
-        tf_stop.write_text(json.dumps([
-            {"id": "st1", "cmd": [sys.executable, "-c", "import time; time.sleep(5)"]},
-            {"id": "st2", "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('1')"]},
-        ]), encoding="utf-8")
+        tf_stop = Path(self._tmp.name) / "jobs_stop.txt"
+        tf_stop.write_text(
+            f"st1 | {py} -c \"import time; time.sleep(5)\"\n"
+            f"st2 | {py} -c \"open({str(marker)!r}, 'w').write('1')\"\n",
+            encoding="utf-8",
+        )
 
         def stop_post(url, token, body, timeout=15.0, ca=None):
             sent.append(json.loads(json.dumps(body)))
@@ -4914,7 +4937,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             rc3 = LE.main([
                 "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
                 "--project", "proj-a", "--host-id", "colab-batch-stop", "--keep-vm", "--grace", "0.5",
-                "--tasks-file", str(tf_stop),
+                "--jobs", str(tf_stop),
             ])
         self.assertNotEqual(rc3, 0)
         self.assertFalse(marker.exists(), "收到远程 stop 后不得启动后续排队任务")
@@ -4926,19 +4949,20 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         # 4) 默认遇错中止 + --fail-grace 联动：保留前面已完成任务并进入唯一失败热停保修窗，超时自动释放
         unassigned.clear()
         sent.clear()
-        tf_fg = Path(self._tmp.name) / "tasks_fg.json"
-        tf_fg.write_text(json.dumps([
-            {"id": "fg1", "cmd": [sys.executable, "-c", "print('done1')"]},
-            {"id": "fg2", "cmd": [sys.executable, "-c", "import sys; sys.exit(2)"]},
-            {"id": "fg3", "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('1')"]},
-        ]), encoding="utf-8")
+        tf_fg = Path(self._tmp.name) / "jobs_fg.txt"
+        tf_fg.write_text(
+            f"fg1 | {py} -c \"print('done1')\"\n"
+            f"fg2 | {py} -c \"import sys; sys.exit(2)\"\n"
+            f"fg3 | {py} -c \"open({str(marker)!r}, 'w').write('1')\"\n",
+            encoding="utf-8",
+        )
         with mock.patch.object(LE, "post_push", side_effect=srv_post), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
             rc4 = LE.main([
                 "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
                 "--project", "proj-a", "--host-id", "colab-batch-fg", "--fail-grace", "0.15",
-                "--tasks-file", str(tf_fg),
+                "--jobs", str(tf_fg),
             ])
         self.assertEqual(rc4, 2)
         self.assertFalse(marker.exists(), "默认遇错中止不应执行 fg3")
@@ -5170,13 +5194,14 @@ class TestEphemeralMultiTask578(unittest.TestCase):
     def test_p2_4_client_guards_jobs_max_128_and_128kib_payload_limit(self):
         """P2-4 回归：客户端启动前拦截 >128 条任务返回 exit 2 且 0 心跳；128 条满载且每条 200 字中文 last_line 仍 ≤128 KiB。"""
         posted: list[dict] = []
-        tf129 = Path(self._tmp.name) / "tasks_129.json"
-        tf129.write_text(json.dumps([{"id": f"t{i}", "cmd": [sys.executable, "-c", "pass"]} for i in range(129)]), encoding="utf-8")
+        tf129 = Path(self._tmp.name) / "jobs_129.txt"
+        py = sys.executable.replace("\\", "/")
+        tf129.write_text("".join(f"t{i} | {py} -c pass\n" for i in range(129)), encoding="utf-8")
         with mock.patch.object(LE, "post_push", side_effect=lambda *a, **k: posted.append(a[2]) or (200, {"ok": True})):
             rc_129 = LE.main([
                 "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
                 "--project", "proj-a", "--host-id", "colab-129",
-                "--tasks-file", str(tf129),
+                "--jobs", str(tf129),
             ])
             self.assertEqual(rc_129, 2)
             rc_bt = LE.main([
@@ -5316,11 +5341,13 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                 seen_mid_last_line.append(b1.get("last_line"))
             return 200, resp
 
-        tf = Path(self._tmp.name) / "tasks_p26.json"
-        tf.write_text(json.dumps([
-            {"id": "b1", "cmd": [sys.executable, "-c", "import sys; print('FATAL: OOM on layer 12', flush=True); sys.exit(1)"]},
-            {"id": "b2", "cmd": [sys.executable, "-c", "print('PROGRESS 1/1 b2 ok', flush=True)"]},
-        ]), encoding="utf-8")
+        tf = Path(self._tmp.name) / "jobs_p26.txt"
+        py = sys.executable.replace("\\", "/")
+        tf.write_text(
+            f"b1 | {py} -c \"import sys; print('FATAL: OOM on layer 12', flush=True); sys.exit(1)\"\n"
+            f"b2 | {py} -c \"print('PROGRESS 1/1 b2 ok', flush=True)\"\n",
+            encoding="utf-8",
+        )
         with mock.patch.object(LE, "post_push", side_effect=srv_post), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "collect_storage", return_value=[]), \
@@ -5328,7 +5355,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             rc = LE.main([
                 "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
                 "--project", "proj-a", "--host-id", "colab-p26-batch",
-                "--continue-on-fail", "--tasks-file", str(tf),
+                "--continue-on-fail", "--jobs", str(tf),
             ])
         self.assertEqual(rc, 1)
         self.assertTrue(seen_mid_last_line, "第 2 条运行期间应推送过心跳")
@@ -5459,11 +5486,13 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         """审查回归：batch 第二条命令不存在时按任务失败（127）走统一收尾：带 --unassign 照样发 closing 并释放实例，不让异常跳过收尾空烧。"""
         unassigned: list[bool] = []
         sent: list[dict] = []
-        tf = Path(self._tmp.name) / "tasks_badcmd.json"
-        tf.write_text(json.dumps([
-            {"id": "ok1", "cmd": [sys.executable, "-c", "print('ok')"]},
-            {"id": "bad2", "cmd": [str(Path(self._tmp.name) / "no-such-binary")]},
-        ]), encoding="utf-8")
+        tf = Path(self._tmp.name) / "jobs_badcmd.txt"
+        py = sys.executable.replace("\\", "/")
+        tf.write_text(
+            f"ok1 | {py} -c \"print('ok')\"\n"
+            f"bad2 | {str(Path(self._tmp.name) / 'no-such-binary')}\n",
+            encoding="utf-8",
+        )
 
         def post(url, token, body, timeout=15.0, ca=None):
             sent.append(json.loads(json.dumps(body)))
@@ -5473,7 +5502,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True):
             rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
-                          "--host-id", "colab-badcmd", "--unassign", "--tasks-file", str(tf)])
+                          "--host-id", "colab-badcmd", "--unassign", "--jobs", str(tf)])
         self.assertEqual(rc, 127)
         self.assertTrue(sent[-1]["closing"])
         bad = next(j for j in sent[-1]["jobs"] if j["id"] == "bad2")
@@ -5481,13 +5510,15 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertEqual(len(unassigned), 1, "启动失败也应按 --unassign 释放实例")
 
     def test_cli_batch_first_task_gpu_override_keeps_instance_default(self):
-        """审查回归：首条任务写 gpus: []（CPU 准备）、后续任务没写且没有全局 --gpus 时，后续任务与排队声明用自动探测到的卡，不被首条的空列表带走。"""
+        """审查回归：首条任务写 # gpus=0（CPU 准备）、后续任务没写且没有全局 --gpus 时，后续任务与排队声明用自动探测到的卡，不被首条的空列表带走。"""
         sent: list[dict] = []
-        tf = Path(self._tmp.name) / "tasks_gpu.json"
-        tf.write_text(json.dumps([
-            {"id": "prep", "gpus": [], "cmd": [sys.executable, "-c", "print('prep')"]},
-            {"id": "train", "cmd": [sys.executable, "-c", "print('train')"]},
-        ]), encoding="utf-8")
+        tf = Path(self._tmp.name) / "jobs_gpu.txt"
+        py = sys.executable.replace("\\", "/")
+        tf.write_text(
+            f"prep | {py} -c \"print('prep')\"  # gpus=0\n"
+            f"train | {py} -c \"print('train')\"\n",
+            encoding="utf-8",
+        )
         gpus = [{"index": 0, "uuid": "GPU-x", "name": "Tesla T4", "mem_total": 15360.0, "mem_used": 0.0, "util": 0.0}]
 
         def post(url, token, body, timeout=15.0, ca=None):
@@ -5498,7 +5529,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                 mock.patch.object(LE, "collect_gpus", return_value=gpus), \
                 mock.patch.object(LE, "unassign_runtime", return_value=True):
             rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
-                          "--host-id", "colab-gpuov", "--tasks-file", str(tf)])
+                          "--host-id", "colab-gpuov", "--jobs", str(tf)])
         self.assertEqual(rc, 0)
         first = sent[0]["jobs"]
         self.assertEqual(next(j for j in first if j["id"] == "prep")["gpus"], [])
@@ -5522,11 +5553,13 @@ class TestEphemeralMultiTask578(unittest.TestCase):
 
     def test_cli_batch_first_start_failure_still_starts_heartbeat_for_next(self):
         """审查回归：batch --continue-on-fail 首条命令启动失败时心跳还没起，第二条照样起心跳线程，不被当成失联。"""
-        tf = Path(self._tmp.name) / "tasks_first_bad.json"
-        tf.write_text(json.dumps([
-            {"id": "bad1", "cmd": [str(Path(self._tmp.name) / "no-such-binary")]},
-            {"id": "ok2", "cmd": [sys.executable, "-c", "print('ok')"]},
-        ]), encoding="utf-8")
+        tf = Path(self._tmp.name) / "jobs_first_bad.txt"
+        py = sys.executable.replace("\\", "/")
+        tf.write_text(
+            f"bad1 | {str(Path(self._tmp.name) / 'no-such-binary')}\n"
+            f"ok2 | {py} -c \"print('ok')\"\n",
+            encoding="utf-8",
+        )
         started: list = []
         orig_start = LE.EphemeralTracker.start
         with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True, "warnings": []})), \
@@ -5534,7 +5567,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                 mock.patch.object(LE, "unassign_runtime", return_value=True), \
                 mock.patch.object(LE.EphemeralTracker, "start", autospec=True, side_effect=lambda self: started.append(1) or orig_start(self)):
             rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
-                          "--host-id", "colab-firstbad", "--continue-on-fail", "--tasks-file", str(tf)])
+                          "--host-id", "colab-firstbad", "--continue-on-fail", "--jobs", str(tf)])
         self.assertEqual(rc, 127)
         self.assertEqual(len(started), 1, "首条启动失败后应由第二条起心跳")
 
@@ -5542,8 +5575,9 @@ class TestEphemeralMultiTask578(unittest.TestCase):
     def test_cli_batch_unassign_delay_ctrl_c_skips_release(self):
         """审查回归：batch --unassign-delay 正常跑完进入产物拉取宽限期后，Ctrl+C 照提示中断并跳过释放。"""
         unassigned: list[bool] = []
-        tf = Path(self._tmp.name) / "tasks_delay.json"
-        tf.write_text(json.dumps([{"id": "d1", "cmd": [sys.executable, "-c", "print('ok')"]}]), encoding="utf-8")
+        tf = Path(self._tmp.name) / "jobs_delay.txt"
+        py = sys.executable.replace("\\", "/")
+        tf.write_text(f"d1 | {py} -c \"print('ok')\"\n", encoding="utf-8")
         timer = threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT))
         with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True, "warnings": []})), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
@@ -5551,7 +5585,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             timer.start()
             try:
                 LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
-                         "--host-id", "colab-delay", "--unassign", "--unassign-delay", "4", "--tasks-file", str(tf)])
+                         "--host-id", "colab-delay", "--unassign", "--unassign-delay", "4", "--jobs", str(tf)])
             finally:
                 timer.cancel()
         self.assertEqual(unassigned, [], "宽限期里 Ctrl+C 应跳过释放")
@@ -5596,18 +5630,21 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         """载荷裁剪：batch 启动前按最坏情况（全部终态 + 末行）估算载荷，超 128 KiB 直接拒绝（退出码 2、零心跳、不跑命令）。"""
         marker = Path(self._tmp.name) / "ran.txt"
         long_dir = "/content/drive/MyDrive/" + "产" * 230
-        tf = Path(self._tmp.name) / "tasks_huge.json"
-        tf.write_text(json.dumps([
-            {"id": "长任务名" * 30 + "{:03d}".format(i), "artifact_dir": long_dir,
-             "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'a').write('1')"]}
-            for i in range(128)
-        ], ensure_ascii=False), encoding="utf-8")
+        tf = Path(self._tmp.name) / "jobs_huge.txt"
+        py = sys.executable.replace("\\", "/")
+        tf.write_text(
+            "".join(
+                f"{'长任务名' * 30}{i:03d} | {py} -c \"open({str(marker)!r}, 'a').write('1')\"\n"
+                for i in range(128)
+            ),
+            encoding="utf-8",
+        )
         posts: list = []
         with mock.patch.object(LE, "post_push", side_effect=lambda *a, **k: posts.append(1) or (200, {"ok": True})), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", return_value=True):
             rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
-                          "--host-id", "colab-huge", "--tasks-file", str(tf)])
+                          "--host-id", "colab-huge", "--artifact-dir", long_dir, "--jobs", str(tf)])
         self.assertEqual(rc, 2)
         self.assertEqual(posts, [])
         self.assertFalse(marker.exists())
@@ -5644,15 +5681,21 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         post, t_cur = self._srv_post(1794000000.0, sent)
         base = ["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
                 "--host-id", "colab-total", "--keep-vm", "--session-file", sess]
-        ok = "{} -c pass".format(sys.executable)
+        ok = "{} -c pass".format(sys.executable.replace("\\", "/"))
+        jf1 = Path(self._tmp.name) / "jobs_tot1.txt"
+        jf2 = Path(self._tmp.name) / "jobs_tot2.txt"
+        jf3 = Path(self._tmp.name) / "jobs_tot3.txt"
+        jf1.write_text(f"a1 | {ok}\n", encoding="utf-8")
+        jf2.write_text(f"a2 | {ok}\n", encoding="utf-8")
+        jf3.write_text("".join(f"a{i} | {ok}\n" for i in range(3, 7)), encoding="utf-8")
         with mock.patch.object(LE, "post_push", side_effect=post), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", return_value=True):
-            self.assertEqual(LE.main(base + ["--batch-total", "5", "--task", "a1::" + ok]), 0)
-            self.assertEqual(LE.main(base + ["--task", "a2::" + ok]), 0)
+            self.assertEqual(LE.main(base + ["--batch-total", "5", "--jobs", str(jf1)]), 0)
+            self.assertEqual(LE.main(base + ["--jobs", str(jf2)]), 0)
             tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)[0]}["colab-total"]["task_progress"]
             self.assertEqual((tp["done"], tp["total"]), (2, 5))
-            self.assertEqual(LE.main(base + ["--task=a{}::{}".format(i, ok) for i in range(3, 7)]), 0)
+            self.assertEqual(LE.main(base + ["--jobs", str(jf3)]), 0)
             tp = {h["id"]: h for h in EP.overview_hosts([{"id": "proj-a"}], {}, {}, t_cur[0] + 1)[0]}["colab-total"]["task_progress"]
             self.assertEqual((tp["done"], tp["total"]), (6, 6))
 
@@ -5661,13 +5704,15 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         sess = str(Path(self._tmp.name) / "sess_over.json")
         Path(sess).write_text(json.dumps({"project": "proj-a", "host_id": "colab-over", "instance_id": "run-over",
                                           "started_at": 1794000000.0, "job_ids": ["old{:03d}".format(i) for i in range(127)]}), encoding="utf-8")
+        jf = Path(self._tmp.name) / "jobs_over.txt"
+        jf.write_text("x1 | true\nx2 | true\n", encoding="utf-8")
         posts: list = []
         with mock.patch.object(LE, "post_push", side_effect=lambda *a, **k: posts.append(1) or (200, {"ok": True})), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", return_value=True):
             rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
                           "--host-id", "colab-over", "--keep-vm", "--session-file", sess,
-                          "--task", "x1::true", "--task", "x2::true"])
+                          "--jobs", str(jf)])
         self.assertEqual(rc, 2)
         self.assertEqual(posts, [])
 
@@ -5700,12 +5745,14 @@ class TestEphemeralMultiTask578(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix" and threading.current_thread() is threading.main_thread(), "需要 POSIX 主线程收信号")
     def test_switch_batch_signal_during_heartbeat_start_forwarded(self):
         """信号转发：batch 首条子进程已起、心跳还在起步（首跳等待）时收到 SIGTERM，立刻转给子进程并中止整批，不等任务自然跑完。"""
-        tf = Path(self._tmp.name) / "tasks_sig_start.json"
+        tf = Path(self._tmp.name) / "jobs_sig_start.txt"
         marker = Path(self._tmp.name) / "sig2.txt"
-        tf.write_text(json.dumps([
-            {"id": "long1", "cmd": [sys.executable, "-c", "import time; time.sleep(12)"]},
-            {"id": "n2", "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('1')"]},
-        ]), encoding="utf-8")
+        py = sys.executable.replace("\\", "/")
+        tf.write_text(
+            f"long1 | {py} -c \"import time; time.sleep(12)\"\n"
+            f"n2 | {py} -c \"open({str(marker)!r}, 'w').write('1')\"\n",
+            encoding="utf-8",
+        )
         orig_start = LE.EphemeralTracker.start
         sent: list = []
 
@@ -5721,7 +5768,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                     mock.patch.object(LE.EphemeralTracker, "start", autospec=True, side_effect=start_and_sig):
                 t0 = time.monotonic()
                 rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
-                              "--host-id", "colab-sigstart", "--grace", "2", "--continue-on-fail", "--tasks-file", str(tf)])
+                              "--host-id", "colab-sigstart", "--grace", "2", "--continue-on-fail", "--jobs", str(tf)])
                 elapsed = time.monotonic() - t0
         finally:
             signal.signal(signal.SIGTERM, prev)
@@ -5761,11 +5808,13 @@ class TestEphemeralMultiTask578(unittest.TestCase):
     def test_switch_batch_signal_between_jobs_still_releases(self):
         """释放：两条任务之间收到的 SIGTERM 是“停下这批”，不是“宽限期里取消释放”；--unassign-delay 到点照常释放。"""
         unassigned: list = []
-        tf = Path(self._tmp.name) / "tasks_gap_sig.json"
-        tf.write_text(json.dumps([
-            {"id": "g1", "cmd": [sys.executable, "-c", "print('g1')"]},
-            {"id": "g2", "cmd": [sys.executable, "-c", "print('g2')"]},
-        ]), encoding="utf-8")
+        tf = Path(self._tmp.name) / "jobs_gap_sig.txt"
+        py = sys.executable.replace("\\", "/")
+        tf.write_text(
+            f"g1 | {py} -c \"print('g1')\"\n"
+            f"g2 | {py} -c \"print('g2')\"\n",
+            encoding="utf-8",
+        )
         orig_fj = LE.EphemeralTracker.finish_job
 
         def fj_then_sig(self_, *a, **k):
@@ -5779,7 +5828,7 @@ class TestEphemeralMultiTask578(unittest.TestCase):
                     mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(True) or True), \
                     mock.patch.object(LE.EphemeralTracker, "finish_job", autospec=True, side_effect=fj_then_sig):
                 rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
-                              "--host-id", "colab-gapsig", "--unassign-delay", "0.5", "--tasks-file", str(tf)])
+                              "--host-id", "colab-gapsig", "--unassign-delay", "0.5", "--jobs", str(tf)])
         finally:
             signal.signal(signal.SIGTERM, prev)
         self.assertEqual(rc, 143)
@@ -5789,13 +5838,15 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         """切换时刻的默认值：batch 的 --artifact-dir、--est 是整批默认，后续任务没写时照样带上，不在换下一条时被清空。"""
         sent: list = []
         post, _ = self._srv_post(1794020000.0, sent)
-        ok = "{} -c pass".format(sys.executable)
+        ok = "{} -c pass".format(sys.executable.replace("\\", "/"))
+        jf = Path(self._tmp.name) / "jobs_defaults.txt"
+        jf.write_text(f"d1 | {ok}\nd2 | {ok}\n", encoding="utf-8")
         with mock.patch.object(LE, "post_push", side_effect=post), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", return_value=True):
             rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
                           "--host-id", "colab-defaults", "--artifact-dir", "/content/drive/MyDrive/runs/x", "--est", "17",
-                          "--task", "d1::" + ok, "--task", "d2::" + ok])
+                          "--jobs", str(jf)])
         self.assertEqual(rc, 0)
         last = {j["id"]: j for j in sent[-1]["jobs"]}
         for jid in ("d1", "d2"):
@@ -5805,14 +5856,20 @@ class TestEphemeralMultiTask578(unittest.TestCase):
     def test_switch_batch_log_dir_one_file_per_job(self):
         """切换时刻的日志归属：--log-dir 按任务各写一个文件，非 ASCII 或含 / 的 id 也不会撞到同一个文件。"""
         log_dir = Path(self._tmp.name) / "logs"
+        jf = Path(self._tmp.name) / "jobs_logs.txt"
+        py = sys.executable.replace("\\", "/")
+        jf.write_text(
+            f"实验一 | {py} -c \"print('one')\"\n"
+            f"实验二 | {py} -c \"print('two')\"\n"
+            f"a/b | {py} -c \"print('ab')\"\n",
+            encoding="utf-8",
+        )
         with mock.patch.object(LE, "post_push", return_value=(200, {"ok": True})), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", return_value=True):
             rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
                           "--host-id", "colab-logs", "--log-dir", str(log_dir),
-                          "--task", "实验一::{} -c \"print('one')\"".format(sys.executable),
-                          "--task", "实验二::{} -c \"print('two')\"".format(sys.executable),
-                          "--task", "a/b::{} -c \"print('ab')\"".format(sys.executable)])
+                          "--jobs", str(jf)])
         self.assertEqual(rc, 0)
         files = sorted(log_dir.iterdir())
         self.assertEqual(len(files), 3)
@@ -5939,14 +5996,20 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             sent.append(json.loads(json.dumps(body)))
             return 200, {"ok": True, "warnings": []}
 
+        jf = Path(self._tmp.name) / "jobs_grace.txt"
+        py = sys.executable.replace("\\", "/")
+        jf.write_text(
+            f"f1 | {py} -c \"raise SystemExit(7)\"\n"
+            f"ok2 | {py} -c pass\n",
+            encoding="utf-8",
+        )
         with mock.patch.object(LE, "post_push", side_effect=post), \
                 mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
             t0 = time.monotonic()
             rc = LE.main(["batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok", "--project", "proj-a",
                           "--host-id", "colab-batch-grace", "--continue-on-fail", "--fail-grace", "1.5", "--unassign",
-                          "--task", "f1::{} -c \"raise SystemExit(7)\"".format(sys.executable),
-                          "--task", "ok2::{} -c pass".format(sys.executable)])
+                          "--jobs", str(jf)])
         self.assertEqual(rc, 7)
         self.assertTrue(any(b.get("grace_until") for b in sent), "整批有失败应先进失败保修期")
         self.assertEqual(len(unassigned), 1)
@@ -6023,6 +6086,211 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             t2 = time.monotonic()
         self.assertLess(t1 - t0, 2.0, "finish_job 的交接心跳应在预算内返回")
         self.assertLess(t2 - t1, 2.0, "begin_next_job 的交接心跳应在预算内返回")
+
+    def test_c1_batch_jobs_reuses_worker_pure_and_drops_legacy_syntax(self):
+        """#706（C1）：batch --jobs 彻底复用 worker/pure.py，删净 --task 与 --tasks-file 旧写法。"""
+        # 1) 旧函数与旧参数彻底删除
+        self.assertFalse(hasattr(LE, "parse_batch_tasks"), "不应再保留旧 parse_batch_tasks")
+        ap = LE.build_parser()
+        with mock.patch("sys.stderr"):
+            for legacy in (
+                ["batch", "--project", "proj-a", "--host-id", "colab-old", "--task", "a::true"],
+                ["batch", "--project", "proj-a", "--host-id", "colab-old", "--tasks-file", "t.json"],
+                ["batch", "--project", "proj-a", "--host-id", "colab-old"],
+            ):
+                with self.assertRaises(SystemExit):
+                    ap.parse_args(legacy)
+
+        # 2) 复用 worker/pure.py 解析：空行、# 注释、# labmon: par=N、行尾 est_min/gpus=0、shell 复合命令、依赖提示仅 stderr 提醒
+        jf = Path(self._tmp.name) / "unified.txt"
+        py = sys.executable.replace("\\", "/")
+        jf.write_text(
+            "# 常规 worker 清单写法\n"
+            "# labmon: par=20\n"
+            "\n"
+            f"prep | {py} -c \"print('a')\" && {py} -c \"print('b')\"  # gpus=0 est_min=12.5\n"
+            f"train | {py} -c \"print('t')\"  # est_min=45 vram=8 after=prep\n",
+            encoding="utf-8",
+        )
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf):
+            tasks, list_par = LE.parse_batch_jobs(str(jf))
+        self.assertEqual(list_par, LE.PAR_MAX, "# labmon: par=20 应按 PAR_MAX=16 封顶")
+        self.assertEqual([t["id"] for t in tasks], ["prep", "train"])
+        self.assertEqual(tasks[0]["est_min"], 12.5)
+        self.assertEqual(tasks[0]["gpus"], [])
+        self.assertEqual(tasks[1]["est_min"], 45.0)
+        self.assertNotIn("gpus", tasks[1])
+        self.assertIn("after=/afterany=/gang=", err_buf.getvalue())
+        # 命令正文不含行尾 # 提示，且 shell 复合命令可正常执行
+        self.assertNotIn("est_min", tasks[0]["cmd"][-1])
+        self.assertNotIn("after=prep", tasks[1]["cmd"][-1])
+        r = subprocess.run(tasks[0]["cmd"], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["a", "b"])
+
+        # 3) 空清单、重复任务名、缺少命令均拒绝
+        for name, content in (
+            ("empty.txt", "# 仅注释\n\n"),
+            ("dup.txt", "j1 | true\nj1 | true\n"),
+            ("nocmd.txt", "j1 |   # est_min=10\n"),
+            ("tsv_old.txt", "j1\ttrue\nj2::true\n"),
+        ):
+            p = Path(self._tmp.name) / name
+            p.write_text(content, encoding="utf-8")
+            with self.assertRaises(ValueError, msg=name):
+                LE.parse_batch_jobs(str(p))
+
+    def test_c1_ephemeral_fail_closed_without_worker_pure(self):
+        """#706（C1）：单文件脱离 labmon 包且同级缺少 worker/pure.py 时 fail-closed 报错，不回退平行解析器。"""
+        iso = Path(self._tmp.name) / "isolated"
+        iso.mkdir()
+        (iso / "labmon_ephemeral.py").write_bytes(Path(LE.__file__).read_bytes())
+        jf = iso / "jobs.txt"
+        jf.write_text("j1 | true\n", encoding="utf-8")
+        code = (
+            f"import sys; sys.path.insert(0, {str(iso)!r}); "
+            "import labmon_ephemeral as LE; "
+            f"LE.parse_batch_jobs({str(jf)!r})"
+        )
+        r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("worker/pure.py", r.stderr)
+        # 放回同级 worker/pure.py 后单文件立刻复用成功，且不导入 labmon 包
+        (iso / "worker").mkdir()
+        (iso / "worker" / "pure.py").write_bytes((Path(LE.__file__).resolve().parent / "worker" / "pure.py").read_bytes())
+        ok_code = (
+            f"import sys; sys.path.insert(0, {str(iso)!r}); "
+            "import labmon_ephemeral as LE; "
+            f"tasks, par = LE.parse_batch_jobs({str(jf)!r}); "
+            "assert 'labmon' not in sys.modules; "
+            "assert [t['id'] for t in tasks] == ['j1'] and par == 1"
+        )
+        r2 = subprocess.run([sys.executable, "-I", "-c", ok_code], capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+    def test_c1_ephemeral_executor_frozen_ast_guard(self):
+        """#706（C1）：冻结 labmon_ephemeral.py 新增依赖/准入/推演等第二套调度执行器逻辑与平行清单解析。"""
+        src = Path(LE.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="labmon_ephemeral.py", feature_version=(3, 8))
+        fn_names = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        assign_names = {
+            t.id for n in ast.walk(tree) if isinstance(n, ast.Assign)
+            for t in n.targets if isinstance(t, ast.Name)
+        }
+        forbidden_fns = {
+            "parse_batch_tasks", "parse_jobs", "list_par", "job_hints", "job_body", "hints",
+            "dep_block", "dep_state", "dep_waiting", "dep_met", "gang_sync", "gang_block",
+            "place", "admit", "simulate", "forecast", "override_hit", "load_overrides",
+        }
+        self.assertEqual(fn_names & forbidden_fns, set(), "labmon_ephemeral.py 禁止平行清单解析或新增调度执行器函数")
+        self.assertNotIn("PAR_RE", assign_names, "labmon_ephemeral.py 不得另写 PAR_RE，必须复用 worker/pure.py")
+        # 冻结 CLI 参数：batch 不允许旧参数或新增调度参数
+        ap = LE.build_parser()
+        batch_opts = set()
+        for act in ap._actions:
+            if isinstance(act, argparse._SubParsersAction):
+                bp = act.choices["batch"]
+                for ba in bp._actions:
+                    batch_opts.update(ba.option_strings)
+        self.assertIn("--jobs", batch_opts)
+        forbidden_opts = {"--task", "--tasks-file", "--after", "--afterany", "--gang", "--needs", "--pause", "--drain"}
+        self.assertEqual(batch_opts & forbidden_opts, set(), "batch 不得保留旧参数或新增冻结的调度参数")
+
+    @unittest.skipUnless(os.name == "posix", "需要 POSIX 进程组信号语义")
+    def test_c1_shell_wrapped_batch_kills_pgroup_when_shell_exits_first(self):
+        """#706 Codex P1 回归：bash -c 复合命令收到 SIGTERM 后 shell 先退、子进程忽略 SIGTERM 仍持管道时，宽限期满必须 SIGKILL 整个进程组。"""
+        child_pid_file = Path(self._tmp.name) / "child.pid"
+        jf = Path(self._tmp.name) / "jobs_ign.txt"
+        py = sys.executable.replace("\\", "/")
+        child_code = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+            "print('READY', flush=True); "
+            "time.sleep(60)"
+        )
+        jf.write_text(f"ign | {py} -c \"{child_code}\" && echo done\n", encoding="utf-8")
+        sent: list[dict] = []
+
+        def stop_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            if not body.get("closing"):
+                deadline = time.monotonic() + 5.0
+                while not child_pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                return 200, {"ok": True, "warnings": [], "action": "stop"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=stop_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            t0 = time.monotonic()
+            rc = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-ign", "--grace", "0.4",
+                "--jobs", str(jf),
+            ])
+            elapsed = time.monotonic() - t0
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(child_pid_file.exists(), "应已启动忽略 SIGTERM 的子进程")
+        self.assertLess(elapsed, 8.0, "子进程忽略 SIGTERM 时应在 grace 后被 SIGKILL，不得卡死管道")
+        self.assertTrue(sent[-1]["closing"])
+        cpid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        time.sleep(0.1)
+        alive = True
+        try:
+            os.kill(cpid, 0)
+        except OSError:
+            alive = False
+        self.assertFalse(alive, "忽略 SIGTERM 的子进程应随进程组被 SIGKILL 清理")
+
+    @unittest.skipUnless(os.name == "posix", "需要 POSIX 进程组信号语义")
+    def test_c1_shell_wrapped_redirected_child_gets_full_grace_for_checkpoint(self):
+        """#706 Codex 复审 P1 回归：输出重定向到文件的复合命令收到 SIGTERM 后 shell 先退，必须等子进程在 --grace 内保存完 checkpoint 退出，不得提前 SIGKILL。"""
+        child_pid_file = Path(self._tmp.name) / "ckpt_child.pid"
+        ckpt_file = Path(self._tmp.name) / "checkpoint.ok"
+        red_log = Path(self._tmp.name) / "train.log"
+        jf = Path(self._tmp.name) / "jobs_ckpt.txt"
+        py = sys.executable.replace("\\", "/")
+        child_code = (
+            "import os, pathlib, signal, sys, time; "
+            "got = [False]; "
+            "signal.signal(signal.SIGTERM, lambda *a: got.__setitem__(0, True)); "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+            "t0 = time.monotonic(); "
+            "\nwhile not got[0] and time.monotonic() - t0 < 30: time.sleep(0.02)\n"
+            "time.sleep(0.35); "
+            f"pathlib.Path({str(ckpt_file)!r}).write_text('saved'); "
+            "sys.exit(0)"
+        )
+        # 写成单行 python -c（无换行）并用 >train.log 2>&1 重定向，使子进程不持有监控管道
+        child_script = Path(self._tmp.name) / "train_ckpt.py"
+        child_script.write_text(child_code, encoding="utf-8")
+        jf.write_text(f"ckpt | {py} {str(child_script)} >{str(red_log)} 2>&1 && echo done\n", encoding="utf-8")
+
+        def stop_post(url, token, body, timeout=15.0, ca=None):
+            if not body.get("closing"):
+                deadline = time.monotonic() + 5.0
+                while not child_pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                return 200, {"ok": True, "warnings": [], "action": "stop"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=stop_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            t0 = time.monotonic()
+            rc = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-ckpt", "--grace", "2.0",
+                "--jobs", str(jf),
+            ])
+            elapsed = time.monotonic() - t0
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(ckpt_file.exists(), "子进程应在 --grace 宽限期内写完 checkpoint，不得在 shell 退出后立刻 SIGKILL")
+        self.assertEqual(ckpt_file.read_text(encoding="utf-8"), "saved")
+        self.assertLess(elapsed, 1.8, "子进程写完退出后应立即结束等待，无需死等完整 --grace")
 
 
 if __name__ == "__main__":

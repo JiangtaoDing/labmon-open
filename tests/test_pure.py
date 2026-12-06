@@ -329,10 +329,33 @@ class SingleSourceIdentityTest(unittest.TestCase):
             "import labmon_worker, worker, worker.pure as p; "
             "assert 'labmon' not in sys.modules; "
             "assert labmon_worker.overrun_left is p.overrun_left; "
-            "assert worker.person_use is p.person_use"
+            "assert worker.person_use is p.person_use; "
+            "assert worker.parse_jobs is p.parse_jobs; "
+            "assert worker.body is p.job_body; "
+            "assert worker.hints is p.job_hints; "
+            "assert worker.PAR_RE is p.PAR_RE"
         )
         r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_pure_list_parsing_matches_worker_and_ephemeral(self):
+        """#706：清单解析唯一实现收口到 worker.pure，worker.queue 与 labmon_ephemeral 共用。"""
+        from labmon import labmon_ephemeral as LE
+        from labmon.worker import pure as P
+        from labmon.worker import queue as WQ
+        self.assertIs(WQ.parse_jobs, P.parse_jobs)
+        self.assertIs(WQ.body, P.job_body)
+        self.assertIs(WQ.hints, P.job_hints)
+        text = "# labmon: par=4\n\n# 注释\nj1 | python3 train.py --gpus=0  # est_min=30 vram=8 after=p0\n"
+        self.assertEqual(P.list_par(text), 4)
+        self.assertEqual(P.list_par(text, max_par=2), 2)
+        rows = P.parse_jobs(text)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "j1")
+        self.assertEqual(P.job_body(rows[0][1]).strip(), "python3 train.py --gpus=0")
+        h = P.job_hints(rows[0][1])
+        self.assertEqual((h["ngpu"], h["est_min"], h["vram"], h["deps"]), (1, 30.0, 8.0, ["p0"]))
+        self.assertIs(LE._load_worker_pure(), P)
 
 
 if __name__ == "__main__":

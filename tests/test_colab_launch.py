@@ -248,7 +248,10 @@ class TestLaunchEndToEnd(LaunchBoardBase):
         with redirect_stderr(io.StringIO()):
             for bad in (["run", "--project", "p", "--job", "j", "--", "true"],                 # 没写 --host-id
                         ["run", "--project", "p", "--host-id", "h", "--job", "j"],              # run 没命令
-                        ["batch", "--project", "p", "--host-id", "h"],                          # batch 没任务
+                        ["batch", "--project", "p", "--host-id", "h"],                          # batch 没写 --jobs
+                        ["batch", "--project", "p", "--host-id", "h", "--task", "a::true"],     # 已删除的旧 --task
+                        ["batch", "--project", "p", "--host-id", "h", "--tasks-file", "t.json"],  # 已删除的旧 --tasks-file
+                        ["batch", "--project", "p", "--host-id", "h", "--jobs", "j.txt", "--par", "0"],
                         ["run", "--project", "p", "--host-id", "h", "--job", "j", "--bogus", "--", "true"],
                         []):
                 with self.assertRaises(SystemExit):
@@ -258,6 +261,37 @@ class TestLaunchEndToEnd(LaunchBoardBase):
         self.assertEqual(rc, 2)
         self.assertIn("LABMON_TOKEN", err)
         self.assertEqual(calls, [])
+
+    def test_launch_batch_jobs_pushes_worker_pure_and_runs_unified_list(self):
+        """#706：labmon colab launch ... batch --jobs 清单.txt 下发 worker/pure.py 并在远端复用同一套清单语法与 # labmon: par=2。"""
+        jf = self.td / "jobs.txt"
+        py = sys.executable.replace("\\", "/")
+        jf.write_text(
+            "# labmon: par=2\n"
+            f"j1 | {py} -c \"import time; print('PROGRESS 1/2', flush=True); time.sleep(2.5)\"  # est_min=10\n"
+            f"j2 | {py} -c \"import time; print('PROGRESS 1/1', flush=True); time.sleep(2.5)\"  # est_min=15\n",
+            encoding="utf-8",
+        )
+        calls: list = []
+        run = _kernel(calls)
+        with mock.patch.dict(os.environ, {"LABMON_URL": self.url}):
+            rc, out, err = self._launch(
+                ["-s", "sb", "--wait", "20", "batch", "--project", "proj-a", "--host-id", "colab-b1",
+                 "--jobs", str(jf), "--interval", "5"],
+                run,
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("colab-b1 已在看板上线", out)
+        self.assertIn('"pure_z"', _args_part(calls[0][1]))
+        remote_pure = self.td / "remote" / "worker" / "pure.py"
+        local_pure = Path(LE.__file__).resolve().parent / "worker" / "pure.py"
+        self.assertTrue(remote_pure.is_file(), "远端应同步写入 worker/pure.py")
+        self.assertEqual(remote_pure.read_bytes(), local_pure.read_bytes())
+        rec = EP.load_json(EP._file("colab-b1"), None)
+        self.assertEqual(rec["par"], 2)
+        self.assertEqual(sorted(j["id"] for j in rec["jobs"]), ["j1", "j2"])
+        pid = int(out.split("远端 PID ")[1].split("，")[0])
+        _wait_dead(pid)
 
     def test_url_falls_back_to_labmon_url_info(self):
         calls: list = []
