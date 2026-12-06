@@ -606,23 +606,8 @@ def detect_accel(gpus: List[Dict[str, Any]], env: Optional[Dict[str, str]] = Non
 
 
 def detect_started_at(now: Optional[float] = None) -> float:
-    """估算容器/实例启动时刻（优先读 /proc/1 ctime 或 /proc/uptime，失败回退当前时刻）。"""
-    cur = time.time() if now is None else float(now)
-    try:
-        st = os.stat("/proc/1")
-        ct = float(st.st_ctime)
-        if 0 < cur - ct < 30 * 86400:
-            return round(ct, 3)
-    except OSError:
-        pass
-    try:
-        with open("/proc/uptime", "r", encoding="utf-8") as fh:
-            up = float(fh.readline().split()[0])
-        if 0 <= up < 30 * 86400:
-            return round(cur - up, 3)
-    except (OSError, ValueError, IndexError):
-        pass
-    return round(cur, 3)
+    """估算容器/实例启动时刻（委托唯一实现 worker.pure.detect_started_at，#739）。"""
+    return float(_load_worker_pure().detect_started_at(now=now))
 
 
 def remaining_seconds(
@@ -3510,7 +3495,18 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
     cwd = args.get("cwd") or None
     try:
         os.makedirs(os.path.dirname(log), exist_ok=True)
-        if client:
+        if args.get("zipapp_path"):
+            zpath = os.path.abspath(os.path.expanduser(str(args["zipapp_path"])))
+            if args.get("zipapp_z"):
+                os.makedirs(os.path.dirname(zpath), exist_ok=True)
+                tmp_z = zpath + ".tmp"
+                with open(tmp_z, "wb") as fh:
+                    fh.write(zlib.decompress(base64.b64decode(args["zipapp_z"])))
+                os.replace(tmp_z, zpath)
+            if not os.path.isfile(zpath):
+                return {"error": "远端没有 labmon worker zipapp {}（去掉 --client 让 launch 自带一份）".format(zpath)}
+            argv = [sys.executable, "-u", zpath] + argv
+        elif client:
             client = os.path.abspath(os.path.expanduser(str(client)))
             if args.get("client_z"):
                 os.makedirs(os.path.dirname(client), exist_ok=True)

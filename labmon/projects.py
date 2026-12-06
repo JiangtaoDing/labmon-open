@@ -425,6 +425,13 @@ def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] |
     允许返回 None，拒绝返回清晰提示引导去项目抽屉「管理 → 主机与队列 → 可用算力」开启。snap：全局快照（域按它看项目已有的域登记在哪块盘，缺省现读）。"""
     if not pid or not target:
         return None
+    t = str(target).strip()
+    from . import ephemeral as EP
+    eph = EP.active_agent_host(t)
+    if eph is not None:
+        if str(eph.get("project") or "") == str(pid):
+            return None
+        return f"临时主机 {t} 归属项目 {eph.get('project')}，不能用于项目 {pid}"
     if hosts is None:
         hosts = active_hosts()
     if pool_map is None:
@@ -435,7 +442,6 @@ def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] |
     else:
         pm = pool_map
     sc = compute_scope(pid, who=who, hosts=hosts, pool_map=pm)
-    t = str(target).strip()
 
     def _allowed_desc() -> str:
         items = list(sc["static_hosts"]) + [f"{POOL_PREFIX}{x}" for x in sc["pools"]] + [f"{x}（借用）" for x in sc["borrowed_hosts"]]

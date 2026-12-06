@@ -26,9 +26,11 @@ from . import caps as CP
 from . import client
 from . import colab_relay as CR
 from . import ephemeral as EP
+from . import labmon_agent as LA
 from . import labmon_ephemeral as LE
+from . import workerctl as W
 
-LAUNCH_SUBS = ("run", "batch", "attach")
+LAUNCH_SUBS = ("run", "batch", "attach", "worker")
 DEFAULT_WAIT_S = 180.0          # 等上线的上限
 FIRST_CHECK_S = 5.0             # 启动后第一次核对（首跳心跳在起来后约 1.5 秒内发出）
 CHECK_EVERY_S = 15.0            # 之后每次核对的间隔：3 分钟约 12 次短 exec
@@ -67,8 +69,8 @@ def launch_parser() -> argparse.ArgumentParser:
     """launch 自己的参数（子命令之前的那段）的唯一定义。"""
     ap = argparse.ArgumentParser(
         prog="labmon colab launch",
-        usage="labmon colab launch [选项] {run,batch,attach} <labmon_ephemeral 参数> | labmon colab launch [选项] -- <命令>",
-        description="经短 colab exec 在远端脱离 kernel 启动并核对心跳上线；子命令之后的参数原样交给远端 labmon_ephemeral.py",
+        usage="labmon colab launch [选项] {worker,run,batch,attach} <子命令参数> | labmon colab launch [选项] -- <命令>",
+        description="经短 colab exec 在远端脱离 kernel 启动并核对心跳上线；worker 走统一 labmon/worker/ 临时 Agent 模式，其余交给远端 labmon_ephemeral.py",
     )
     add_colab_args(ap)
     ap.add_argument("--client", default=None, help="用远端已有的 labmon_ephemeral.py（缺省把本机这份写到远端 {}/）".format(LE.LAUNCH_DIR))
@@ -104,6 +106,11 @@ def _pure_blob() -> str:
     return base64.b64encode(zlib.compress(pure_file.read_bytes(), 9)).decode("ascii")
 
 
+def _worker_zipapp_blob() -> str:
+    """统一 worker/agent 轻量零依赖 zipapp（唯一实现 workerctl.worker_zipapp_bytes，#690 C4 / #739），压缩后 base64。"""
+    return base64.b64encode(zlib.compress(W.worker_zipapp_bytes(), 9)).decode("ascii")
+
+
 def _print_tail(tail: str, log: str) -> None:
     lines = [ln for ln in (tail or "").splitlines() if ln.strip()][-15:]
     if not lines:
@@ -114,13 +121,73 @@ def _print_tail(tail: str, log: str) -> None:
         print("    " + ln, file=sys.stderr)
 
 
-def _remote_env(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
-    """远端子进程要的 LABMON_TOKEN / LABMON_URL：参数里写了的不带；令牌取本机环境，地址取本机环境或 labmon url 现成拼的推模式入口。"""
+def _subparser_of(ap: argparse.ArgumentParser, name: str) -> Optional[argparse.ArgumentParser]:
+    """从含 subparsers 的 ArgumentParser 中取指定子命令解析器（供 _strip_secret_opts 核对可接受缩写）。"""
+    for act in getattr(ap, "_actions", ()):
+        if isinstance(act, argparse._SubParsersAction):
+            sub_p = (act.choices or {}).get(name)
+            if isinstance(sub_p, argparse.ArgumentParser):
+                return sub_p
+    return None
+
+
+def _strip_secret_opts(
+    argv: List[str],
+    opts: Tuple[str, ...],
+    *,
+    parser: Optional[argparse.ArgumentParser] = None,
+) -> List[str]:
+    """从透传给远端的命令行参数中剥离显式令牌选项（含解析器允许的无歧义前缀缩写与 --opt=val 写法），
+    确保明文令牌绝不会出现在远端进程命令行中。"""
+    out: List[str] = []
+    opt_set = set(opts)
+    allow_abbrev = bool(parser is not None and getattr(parser, "allow_abbrev", True))
+    all_long_opts: Tuple[str, ...] = ()
+    if allow_abbrev and parser is not None:
+        all_long_opts = tuple(
+            o for act in getattr(parser, "_actions", ())
+            for o in getattr(act, "option_strings", ())
+            if o.startswith("--")
+        )
+
+    def _is_secret_opt(opt_name: str) -> bool:
+        if opt_name in opt_set:
+            return True
+        if allow_abbrev and opt_name.startswith("--") and len(opt_name) > 2:
+            matched = [o for o in all_long_opts if o.startswith(opt_name)]
+            if len(matched) == 1 and matched[0] in opt_set:
+                return True
+        return False
+
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            out.extend(argv[i:])
+            break
+        if tok.startswith("--"):
+            opt_name, has_eq, _ = tok.partition("=")
+            if _is_secret_opt(opt_name):
+                i += 1 if has_eq else 2
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _remote_env(ns: argparse.Namespace, *, sub: Optional[str] = None) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """远端子进程要的 LABMON_TOKEN / LABMON_AGENT_TOKEN / LABMON_URL：
+    - worker 子命令若提供 --agent-token 或本机 LABMON_AGENT_TOKEN，仅下发 LABMON_AGENT_TOKEN，不要求额外提供用户 project 令牌（#739）；
+    - 令牌一律放进远端子进程环境变量，地址取参数、本机环境或 labmon url 现成拼的推模式入口。"""
     env: Dict[str, str] = {}
-    if not ns.token:
-        tok = (os.environ.get("LABMON_TOKEN") or "").strip()
+    ag_tok = ((getattr(ns, "agent_token", None) or os.environ.get("LABMON_AGENT_TOKEN") or "").strip()) if sub == "worker" else ""
+    if ag_tok:
+        env["LABMON_AGENT_TOKEN"] = ag_tok
+    else:
+        tok = ((getattr(ns, "token", None) or os.environ.get("LABMON_TOKEN") or "").strip())
         if not tok:
-            return None, "本机没有 LABMON_TOKEN（project 令牌），远端没法上报；先在本机 export LABMON_TOKEN 再 launch"
+            hint = "（或为 worker 提供 --agent-token / LABMON_AGENT_TOKEN）" if sub == "worker" else ""
+            return None, "本机没有 LABMON_TOKEN（project 令牌）{}，远端没法上报；先在本机 export LABMON_TOKEN 再 launch".format(hint)
         env["LABMON_TOKEN"] = tok
     if not ns.url:
         url = (os.environ.get("LABMON_URL") or "").strip()
@@ -146,15 +213,24 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     if bare and not rest:
         ap.error("要写远端子命令 run / batch / attach 及其参数，或用 -- 接要裸启动的命令")
     ns: Optional[argparse.Namespace] = None
+    sub_parser: Optional[argparse.ArgumentParser] = None
     if not bare:
-        ns = LE.build_parser().parse_args([sub, *rest])           # 与远端同一个解析器：写错在本机就报，不白占卡
-        if sub == "run" and not [x for x in ns.cmd if x != "--"]:
-            ap.error("run 要在 -- 之后写要执行的命令")
-        if sub == "batch":
-            if not (ns.jobs or "").strip():
-                ap.error("batch 要写 --jobs <清单文件>")
+        if sub == "worker":
+            sub_parser = LA.build_ephemeral_parser()
+            ns = sub_parser.parse_args(rest)                       # 与远端临时 Agent 同一解析器：写错在本机就报，不白占卡
             if ns.par is not None and (ns.par < 1 or ns.par > LE.PAR_MAX):
                 ap.error("--par 必须为 1–{} 的正整数".format(LE.PAR_MAX))
+        else:
+            lep = LE.build_parser()
+            sub_parser = _subparser_of(lep, sub) if sub else None
+            ns = lep.parse_args([sub, *rest])                      # 与远端同一个解析器：写错在本机就报，不白占卡
+            if sub == "run" and not [x for x in ns.cmd if x != "--"]:
+                ap.error("run 要在 -- 之后写要执行的命令")
+            if sub == "batch":
+                if not (ns.jobs or "").strip():
+                    ap.error("batch 要写 --jobs <清单文件>")
+                if ns.par is not None and (ns.par < 1 or ns.par > LE.PAR_MAX):
+                    ap.error("--par 必须为 1–{} 的正整数".format(LE.PAR_MAX))
         if not ns.host_id:
             ap.error("launch 要写 --host-id（核对上线、保活与止损都按它认这台）")
     try:
@@ -166,15 +242,34 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     if ns is None:
         remote.update(argv=rest, log=a.log or "{}/launch-{}.log".format(LE.LAUNCH_DIR, time.strftime("%Y%m%d-%H%M%S")))
     else:
-        env, err = _remote_env(ns)
+        env, err = _remote_env(ns, sub=sub)
         if err:
             print("[labmon] {}".format(err), file=sys.stderr)
             return 2
-        remote.update(argv=[sub, *rest], env=env,
-                      log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
-                      client_path=a.client or "{}/labmon_ephemeral.py".format(LE.LAUNCH_DIR),
-                      client_z=None if a.client else _client_blob(),
-                      pure_z=None if a.client else _pure_blob())
+        if sub == "worker":
+            clean_rest = _strip_secret_opts(rest, ("--agent-token", "--token"), parser=sub_parser)
+            secrets_to_hide = [v for v in (env.get("LABMON_AGENT_TOKEN"), env.get("LABMON_TOKEN")) if v]
+            if any(s in arg for s in secrets_to_hide for arg in clean_rest):
+                print("[labmon] 检测到明文令牌残留在远端参数中，已拒绝启动；请使用 --agent-token / --token 完整选项名或环境变量", file=sys.stderr)
+                return 2
+            remote.update(
+                argv=["ephemeral", *clean_rest],
+                env=env,
+                log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
+                zipapp_path=a.client or "{}/labmon_colab.pyz".format(LE.LAUNCH_DIR),
+                zipapp_z=None if a.client else _worker_zipapp_blob(),
+            )
+        else:
+            clean_rest = _strip_secret_opts(rest, ("--token",), parser=sub_parser)
+            tok_secret = env.get("LABMON_TOKEN") or ""
+            if tok_secret and any(tok_secret in arg for arg in clean_rest):
+                print("[labmon] 检测到明文令牌残留在远端参数中，已拒绝启动；请使用 --token 完整选项名或环境变量 LABMON_TOKEN", file=sys.stderr)
+                return 2
+            remote.update(argv=[sub, *clean_rest], env=env,
+                          log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
+                          client_path=a.client or "{}/labmon_ephemeral.py".format(LE.LAUNCH_DIR),
+                          client_z=None if a.client else _client_blob(),
+                          pure_z=None if a.client else _pure_blob())
     hint = stop_hint(a.colab_config, a.server)
     kw = dict(colab_config=a.colab_config, server=a.server)
     try:
@@ -232,6 +327,8 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     jobs = getattr(ns, "job", None) or "<各任务 id>"
     print("[labmon] 接着放后台：")
     print("  保活：labmon colab keepalive{} --pid {} --project {} --host-id {}".format(flags, pid, ns.project, ns.host_id))
+    if sub == "worker":
+        print("  队列与日志：labmon queue ls --project {} --host {} / labmon queue add {} ...".format(ns.project, ns.host_id, ns.host_id))
     print("  等任务：labmon wait --project {} --job {}".format(ns.project, jobs))
     return 0
 

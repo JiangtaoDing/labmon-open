@@ -839,6 +839,26 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             if link_step(hs, None if lan_off and LK.needs_lan(h, caps=hcaps) else p is not None, t) == "down":
                 hs["down"] = err
         hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "borrow": lent.get(h["id"]) or h.get("borrow")}
+        if hcaps.source == "ephemeral":
+            hd.update({
+                "ephemeral": True,
+                "transport": "agent",
+                "mode": "agent",
+                "project": h.get("project"),
+                "instance_id": h.get("instance_id"),
+                "started_at": h.get("started_at"),
+                "ttl_end": h.get("ttl_end") if h.get("ttl_end") is not None else EP.ttl_end(h.get("started_at")),
+                "accel": h.get("accel"),
+                "spec": h.get("spec"),
+                "cu_rate": h.get("cu_rate"),
+                "released": False,
+                "release_reason": None,
+                "grace_until": h.get("grace_until"),
+                "phase": h.get("phase"),
+                "handover_until": h.get("handover_until"),
+                "artifact_dir": h.get("artifact_dir"),
+                "want_stop": bool(h.get("want_stop")),
+            })
         if bop:
             ov = FO.op_view(bop["kind"], admin=owner_admin)
             hd["op_kind"], hd["op_label"] = ov["kind"], ov["label"]
@@ -930,6 +950,26 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 if hd["ok"] and ((m.get("min_gb") is not None and md["avail_gb"] < m["min_gb"]) or
                                  (m.get("max_used_pct") is not None and (md["used_pct"] or 0) > m["max_used_pct"])):
                     alerts.append(disk_low_alert(hcaps, h["id"], h["label"], m["path"], m["label"], md["avail_gb"], min_gb=m.get("min_gb")))
+            if hcaps.source == "ephemeral":
+                seen_mp = {m["path"] for m in hd["mounts"]}
+                for s in h.get("storage") or []:
+                    sp = s.get("path")
+                    if not sp or sp in seen_mp:
+                        continue
+                    seen_mp.add(sp)
+                    tot_gb = float(s.get("total_gb") or 0.0)
+                    av_gb = float(s.get("avail_gb") or 0.0)
+                    skind = s.get("kind") or "local"
+                    min_gb = EP.CLOUD_LOW_GB if skind == "cloud" else None
+                    md = {"path": sp, "label": s.get("label") or sp, "kind": skind,
+                          "total_gb": tot_gb, "avail_gb": av_gb,
+                          "used_pct": max(0.0, min(100.0, (1.0 - av_gb / tot_gb) * 100.0)) if tot_gb > 0 else None,
+                          "min_gb": min_gb}
+                    hd["mounts"].append(md)
+                    if hd["ok"]:
+                        rec.setdefault("disk", {})[sp] = round(av_gb, 2)
+                        if skind == "cloud" and av_gb < EP.CLOUD_LOW_GB:
+                            alerts.append(disk_low_alert(hcaps, h["id"], h["label"], sp, md["label"], av_gb, min_gb=EP.CLOUD_LOW_GB))
             # 自定义检查
             ck = {c["id"]: c for c in p.get("checks") or []}
             hd["checks"] = [{"id": c["id"], "label": c["label"], **{k: ck.get(c["id"], {}).get(k) for k in
@@ -1230,7 +1270,7 @@ def _prune_out_of_scope_hosts(snap: dict, pid: str | None = None, glob_snap: dic
             if e.get("id") and any(j.get("project") == pid for j in (e.get("status") or {}).get("running") or []):
                 active_job_hosts.add(str(e["id"]))
     drop = {h["id"] for h in snap["hosts"]
-            if h.get("out_of_scope") and not h.get("pool") and caps_of_entry(h).link != "push" and h["id"] not in active_job_hosts}
+            if h.get("out_of_scope") and not h.get("pool") and caps_of_entry(h).source != "ephemeral" and h["id"] not in active_job_hosts}
     if not drop:
         return
     snap["hosts"] = [h for h in snap["hosts"] if h["id"] not in drop]
@@ -1337,8 +1377,13 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     lane["started"] = "activity" not in raw or raw["activity"] is not None   # 从没启动过（预先登记的队列）
     plans = {j["id"]: j.get("plan") for j in jobs}      # worker 推演里的这一条（_job_times 取走，_queued_times 还要按车道排）
     ngpu_by_idx = [j.pop("ngpu", None) for j in jobs]   # 清单行声明的用卡数（#312，不进快照）
+    host_art = (work["hcfg"].get(q["host"]) or {}).get("artifact_dir")
+    host_is_eph = bool(work["hcfg"].get(q["host"]) and host_caps(work["hcfg"][q["host"]]).source == "ephemeral")
+    host_storage = (work["hcfg"].get(q["host"]) or {}).get("storage") or (hp or {}).get("storage")
     for j in jobs:
         j["lane"] = q["id"]
+        if host_art and not j.get("artifact_dir"):
+            j["artifact_dir"] = host_art
         away = j.pop("where", None)                    # current 里放行的主机（#95）：清单搬走前那台放的，那台接着跑完手上这几格
         if j["status"] == "running" and away and away != q["host"]:
             j["host"] = away                           # 运行中的这一格在哪台跑（#100）：车道仍按登记，项目页把它画到那台、标「在 X 上跑完」
@@ -1369,9 +1414,10 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                 q_host = lane.get("host") or q.get("host") or "<主机|pool>"
                 q_file = lane.get("queue") or q.get("jobs") or "<清单>"
                 redo = f"要重跑请执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job {j['id']}"
+                art_tail = f"；产物目录 {EP.artifact_vol_text(art, host_storage)}" if (host_is_eph and art) else ""
                 alerts.append(alert(f"failed:{j['id']}", "agent",
-                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}" if j.get("killed")
-                                    else f"任务失败：{j['id']}（{where}）；{redo}"))
+                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}{art_tail}" if j.get("killed")
+                                    else f"任务失败：{j['id']}（{where}）；{redo}{art_tail}"))
     for j in jobs if sv is not None else ():
         if j.get("verify"):                           # 待核验（#581）：只给实验会话，不进红色告警计数；同一行几台都看见也只有这一个 key
             alerts.append(alert(f"verify:{cfg['id']}:{q['id']}:{j['id']}", "agent",
@@ -1957,7 +2003,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
     alerts = snap["alerts"]
     lane_host = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     for hd in snap["hosts"]:
-        if caps_of_entry(hd).link != "push" or hd.get("released"):
+        if caps_of_entry(hd).source != "ephemeral" or hd.get("released"):
             continue
         p = raw_by_host.get(hd["id"]) or {}
         if not hd.get("ok"):
@@ -2013,6 +2059,8 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             reasons.append(f"在跑任务 {names} 预计 {fmt_time(max_eta)} 结束，将越过 {max_h_s} 参考释放线（{fmt_time(end_f)}）约 {fmt_dur(max_eta - end_f)}")
         art_src = over_jobs or running_on_host
         arts = list(dict.fromkeys(j["artifact_dir"] for j in art_src if j.get("artifact_dir")))
+        if not arts and hd.get("artifact_dir"):
+            arts = [hd["artifact_dir"]]
         storage = p.get("storage") or hd.get("mounts") or []
         art_vols = [(a, EP.artifact_vol(a, storage)) for a in arts]
         art_s = f"；产物目录：{'、'.join(EP.artifact_vol_text(a, storage) for a in arts)}" if arts else ""
@@ -2044,7 +2092,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
                      f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
                      f"处理完 labmon colab sync 一次，活跃数不再多于在线数告警即消失")
         alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, page_msg))
-    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(caps_of_entry(h).link == "push" and h.get("ok") for h in snap["hosts"]) else None
+    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(caps_of_entry(h).source == "ephemeral" and h.get("ok") for h in snap["hosts"]) else None
     if cb and (cb["short"] or cb["low"]):
         kinds = [k for k in ("short", "low") if cb[k]]
         # 项目告警进项目快照，看得到这个项目的管理员也看得到：只写结论，不写余额、速率这些个人数字（只本人可见，见 labmon status 的「Colab 额度」段）
@@ -2703,14 +2751,45 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
         seen_h = {h["id"] for h in ehs}
         for rec in ephs:
             hid = rec["host_id"]
+            is_ag_online = EP._is_agent_rec(rec) and rec.get("state") == "online"
             if hid in seen_h:
+                if is_ag_online:
+                    # lanes_cfg 可能已按 glob_snap["regs"] 补了骨架主机条目：就地补全临时 Agent 配置字段，确保 host_caps 与探针正确
+                    eph_cfg = EP._agent_host_cfg(rec)
+                    eph_cfg.update({
+                        "grace_until": rec.get("grace_until"),
+                        "phase": EP.effective_phase(rec.get("phase"), online=True, grace_until=rec.get("grace_until")),
+                        "handover_until": rec.get("handover_until"),
+                        "want_stop": bool(rec.get("want_stop")),
+                    })
+                    ehs = [({**x, **eph_cfg} if x["id"] == hid else x) for x in ehs]
+                else:
+                    # 临时实例已结束但 lanes_cfg 曾从旧快照补了骨架项与旧 queue 队列：
+                    # 统一降级为已结束临时主机并替换其旧非 ephemeral 队列，防止误走 SSH 或丢失结束/失联摘要（#739）
+                    ehs = [({**x, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None,
+                             "transport": None, "mode": None, "worker_home": ""} if x["id"] == hid else x) for x in ehs]
+                    eqs = [q for q in eqs if not (q.get("host") == hid and q.get("type") != "ephemeral")]
+                    if not any(q.get("id") == f"ephemeral:{hid}" for q in eqs):
+                        eqs.append({"id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}", "jobs": EP.EPHEMERAL_QUEUE,
+                                    "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
+                                    "hide_done_hours": cfg["hide_done_hours"], "read_via": None, "label": ""})
                 continue
             seen_h.add(hid)
-            ehs.append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None,
-                        "mounts": [], "checks": [], "shared": [], "worker_home": ""})
-            eqs.append({"id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}", "jobs": EP.EPHEMERAL_QUEUE,
-                        "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
-                        "hide_done_hours": cfg["hide_done_hours"], "read_via": None, "label": ""})
+            if is_ag_online:
+                eph_cfg = EP._agent_host_cfg(rec)
+                eph_cfg.update({
+                    "grace_until": rec.get("grace_until"),
+                    "phase": EP.effective_phase(rec.get("phase"), online=True, grace_until=rec.get("grace_until")),
+                    "handover_until": rec.get("handover_until"),
+                    "want_stop": bool(rec.get("want_stop")),
+                })
+                ehs.append(eph_cfg)
+            else:
+                ehs.append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None,
+                            "mounts": [], "checks": [], "shared": [], "worker_home": ""})
+                eqs.append({"id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}", "jobs": EP.EPHEMERAL_QUEUE,
+                            "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
+                            "hide_done_hours": cfg["hide_done_hours"], "read_via": None, "label": ""})
         cfg = dict(cfg, hosts=ehs, queues=eqs)
     caps_by_id = {h["id"]: host_caps(h) for h in cfg["hosts"]}
     live = {h["id"]: h for h in cfg["hosts"] if not h["returned"] and not h.get("pool") and caps_by_id[h["id"]].link == "ssh"}     # 算力池、临时主机与 Agent 主机都不走 SSH 探测

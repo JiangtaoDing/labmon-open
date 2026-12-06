@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from . import client
 from . import ephemeral as EP
 from . import labmon_ephemeral as LE
+from .worker import pure as WP
 
 _BEGIN_MARK = "__LABMON_RELAY_JSON_BEGIN__"
 _END_MARK = "__LABMON_RELAY_JSON_END__"
@@ -87,14 +88,18 @@ def remote_source(entries: Tuple[str, ...] = _RELAY_ENTRIES) -> str:
     def visit(name: str) -> None:
         if name in funcs or name in consts or name in mods:
             return
-        obj = getattr(LE, name, None)
+        obj = WP.detect_started_at if name == "detect_started_at" else getattr(LE, name, None)
         if isinstance(obj, types.ModuleType):
             mods.add(name)
-        elif inspect.isfunction(obj) and obj.__module__ == LE.__name__:
+        elif inspect.isfunction(obj) and obj.__module__ in (LE.__name__, WP.__name__):
             raw = inspect.getsource(obj)
             funcs[name] = _strip_docstrings(raw)
+            src_mod = WP if obj.__module__ == WP.__name__ else LE
             for n in _code_names(obj.__code__) + _default_names(raw):
-                visit(n)
+                if src_mod is WP and isinstance(getattr(WP, n, None), types.ModuleType):
+                    mods.add(n)
+                else:
+                    visit(n)
         elif isinstance(obj, (bool, int, float, str)) and name.isupper():
             consts[name] = obj
         elif isinstance(obj, re.Pattern) and name.isupper():      # 模块级预编译正则（如阶段行、进度行）按原样重编译
@@ -173,8 +178,8 @@ def parse_marked_json(text: str) -> Dict[str, Any]:
 
 
 def _default_runner(argv: Sequence[str], timeout: float, stdin_text: Optional[str] = None) -> Tuple[int, str, str]:
-    """在本机跑 colab CLI：去掉 LABMON_TOKEN 环境变量，代码走 stdin，UTF-8 读写。"""
-    env = {k: v for k, v in os.environ.items() if k != "LABMON_TOKEN"}
+    """在本机跑 colab CLI：去掉 LABMON_TOKEN / LABMON_AGENT_TOKEN 环境变量，代码走 stdin，UTF-8 读写。"""
+    env = {k: v for k, v in os.environ.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")}
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
     proc = subprocess.run(

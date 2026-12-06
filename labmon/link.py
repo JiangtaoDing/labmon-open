@@ -364,6 +364,15 @@ class AgentLink(Link):
     def op(self, name: str, payload: dict | None = None, *, timeout: float | None = None,
            need_primary: bool | None = None, **_kw) -> dict:
         self._require_op(name)
+        if name == "stop" and self.caps.source == "ephemeral":
+            from . import ephemeral as EP
+            spec = payload or {}
+            hid = str(self.host.get("id") or "")
+            who = str(spec.get("who") or "system")
+            try:
+                return EP.request_stop(hid, who=who, t=spec.get("t"))
+            except EP.EphemeralError as e:
+                raise LinkError(e.code, e.msg) from e
         from . import agent as AG
         hid = str(self.host["id"])
         eff_timeout = float(timeout) if timeout is not None else (

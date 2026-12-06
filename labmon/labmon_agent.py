@@ -38,7 +38,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import fcntl
@@ -56,6 +56,12 @@ ALIVE_CHECK_S = 60      # 状态过期时至多隔多久核实一次 worker 进�
 SYNC_GZIP_THRESHOLD = 64 * 1024    # 请求体超过 64 KiB 时自动启用 gzip 压缩传输
 SYNC_MIN_BATCH_BYTES = 16 * 1024   # 增量 JSONL 最小批次字节预算（16 KiB）
 PUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+ONLINE_MARK = "LABMON_ONLINE"
+DEFAULT_EPHEMERAL_TTL = 180
+DEFAULT_HANDOVER_GRACE = 600.0
+DEFAULT_STOP_GRACE = 15.0
+MAX_RUN_S = 24 * 3600
 
 # 队列编辑与受限日志操作统一委托唯一实现 worker/ops.py（#690 U6 / #725）
 _QUEUE_OPS = frozenset({
@@ -268,8 +274,15 @@ _PURE_MOD_CACHE: Dict[str, Any] = {}
 
 
 def _load_worker_pure(worker_home: Optional[str] = None, *, require: Optional[str] = None):
-    """优先复用唯一共享模块 worker/pure.py（已部署到 worker_home 或与本文件同目录）；若旧包缺 require 属性则顺延下一候选。"""
+    """优先复用唯一共享模块 worker/pure.py（已部署到 worker_home、包内导入或与本文件同目录）；若旧包缺 require 属性则顺延下一候选。"""
     import importlib.util
+    if __package__:
+        try:
+            from .worker import pure as _pkg_pure  # type: ignore[import-not-found]
+            if not require or hasattr(_pkg_pure, require):
+                return _pkg_pure
+        except Exception:  # noqa: BLE001
+            pass
     cands = []
     if worker_home:
         cands.append(os.path.join(worker_home, "worker", "pure.py"))
@@ -454,6 +467,10 @@ class _HttpClient:
         with self._lock:
             return self.urls[self._idx % len(self.urls)]
 
+    def set_token(self, token: str) -> None:
+        with self._lock:
+            self._token = str(token).strip()
+
     def last_base(self) -> Optional[str]:
         """本线程最近一次拿到 HTTP 响应（含错误码）的入口；另一线程轮转入口不影响它。"""
         return getattr(self._tl, "base", None)
@@ -575,6 +592,7 @@ class LabmonAgent:
         self._bundle_sha: Optional[str] = self._read_bundle_sha()
         self._ev_offset: int = 0
         self._usage_offset: int = 0
+        self._last_sync_has_more: bool = False
         self._log_offset: int = 0
         self._first_sync: bool = True
         self._batch_bytes: int = 512 * 1024  # 单类 JSONL 批次默认字节预算（512 KiB），遇 413 自动减半缩批
@@ -586,6 +604,19 @@ class LabmonAgent:
         self._ack_status_sha: Optional[str] = None
         self._ack_probe_sha: Optional[str] = None
         self._ack_probe_q_shas: Dict[str, str] = {}
+        self._auto_update_bundle: bool = True
+
+    def _extra_sync_fields(self) -> Dict[str, Any]:
+        """子类扩展同步载荷（如临时 Agent 的 ephemeral_meta）；常驻 Agent 返回空字典。"""
+        return {}
+
+    def _on_sync_response(self, resp: dict) -> None:
+        """子类处理 sync 响应扩展字段（如远程停止 action='stop'）。"""
+        return None
+
+    def _on_poll_response(self, resp: dict) -> bool:
+        """子类处理 poll 响应扩展字段（如秒级远程停止 action='stop'）；返回 True 表示终止长轮询。"""
+        return False
 
     def _clear_sync_ack(self) -> None:
         self._ack_url = None
@@ -645,9 +676,10 @@ class LabmonAgent:
 
     @staticmethod
     def _clean_child_env() -> Dict[str, str]:
-        """构造供 worker、探针与系统子进程继承的干净环境，绝不透传 Agent 主机令牌。"""
+        """构造供 worker、探针与系统子进程继承的干净环境，绝不透传 Agent 主机令牌或用户项目令牌。"""
         env = dict(os.environ)
         env.pop("LABMON_AGENT_TOKEN", None)
+        env.pop("LABMON_TOKEN", None)
         return env
 
     _ENV_PATH_KEYS = ("LABMON_DATA_ROOT", "LABMON_LOCAL", "LABMON_USER_ROOT_PREFIX", "LABMON_USER_FENCE", "KA_BIN")
@@ -656,7 +688,7 @@ class LabmonAgent:
         if not isinstance(src, dict):
             return
         for k, v in src.items():
-            if k in ("LABMON_AGENT_TOKEN", "LABMON_HOME"):
+            if k in ("LABMON_AGENT_TOKEN", "LABMON_TOKEN", "LABMON_HOME"):
                 continue
             if isinstance(k, str) and isinstance(v, str) and (k.startswith("LABMON_") or k == "KA_BIN"):
                 env[k] = _expand(v) if k in self._ENV_PATH_KEYS else v
@@ -1053,6 +1085,9 @@ class LabmonAgent:
             "put_sig": send_put_sig,
             "meta": self._collect_meta(),
         }
+        extra = self._extra_sync_fields()
+        if extra:
+            base_body.update(extra)
         body: Dict[str, Any] = dict(base_body, status=status, probe=probe)
         is_inc_body = False
         # 413 降级保心跳轮次、服务端从没确认过哈希（旧服务端）或本机还没有 worker/pure.py 时都发全量；
@@ -1118,6 +1153,7 @@ class LabmonAgent:
         self._minimal_sync_once = False
         self._ev_offset = next_ev_off
         self._usage_offset = next_usage_off
+        self._last_sync_has_more = bool(more_ev or more_usage)
         if not skip_probe and not minimal:
             self._first_sync = False
             if self._batch_bytes < 512 * 1024:
@@ -1181,15 +1217,17 @@ class LabmonAgent:
             self._put_sig = str(resp["put_sig"])
             self._poll_seen_put_sig = self._put_sig
 
-        # 按需拉取最新 worker/probe 代码包（仅在需要时）
+        # 按需拉取最新 worker/probe 代码包（仅在需要时；临时 zipapp 模式自带完整包时仅缺文件拉取）
         want_sha = resp.get("worker_bundle_sha")
-        if want_sha and want_sha != self._bundle_sha:
+        if self._auto_update_bundle and want_sha and want_sha != self._bundle_sha:
             ok, msg = self.ensure_bundle(expected_sha=want_sha)
             if not ok:
                 _log(msg)
 
         for cmd in resp.get("commands") or []:
             self._handle_and_ack(cmd)
+
+        self._on_sync_response(resp)
 
         # 若本轮切换了 worker_home 且响应未携带 put，立即以空 put_sig 补发一轮，确保新目录立刻落盘 sched.json 等配置
         if wh_changed and not isinstance(resp.get("put"), dict) and _retry_wh:
@@ -1676,6 +1714,8 @@ class LabmonAgent:
                     cmds = resp.get("commands") or []
                     for cmd in cmds:
                         self._handle_and_ack(cmd)
+                    if self._on_poll_response(resp):
+                        break
                     if resp.get("has_put"):
                         srv_sig = str(resp.get("put_sig") or "")
                         if srv_sig and srv_sig != self._poll_seen_put_sig:
@@ -1737,6 +1777,829 @@ class LabmonAgent:
     def stop(self) -> None:
         self._stop.set()
         self._wake_sync.set()
+
+
+# ---------------- 临时实例（Colab 等）统一 worker Agent 生命周期编排（#690 C4 / #739） ----------------
+def _unassign_colab_runtime() -> bool:
+    """尝试调用 google.colab.runtime.unassign() 释放 Colab 计费运行时；非 Colab 环境静默返回 False。"""
+    try:
+        from google.colab import runtime as _colab_rt  # type: ignore[import-not-found]
+        _colab_rt.unassign()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _statvfs_storage(drive_root: Optional[str] = None, local_path: str = "/tmp") -> List[Dict[str, Any]]:
+    """只读 statvfs 收集容器本地盘与可选云盘余量（绝不遍历目录）。"""
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    items: List[Tuple[str, str, str]] = []
+    if drive_root:
+        items.append(("cloud", "Google Drive", _expand(drive_root)))
+    lp = _expand(local_path)
+    items.append(("local", "容器本地盘", lp if os.path.exists(lp) else "/tmp"))
+    for kind, label, path in items:
+        if path in seen or not os.path.exists(path):
+            continue
+        seen.add(path)
+        try:
+            st = os.statvfs(path)
+            tot = (st.f_blocks * st.f_frsize) / float(1 << 30)
+            av = (st.f_bavail * st.f_frsize) / float(1 << 30)
+            if tot > 0:
+                out.append({
+                    "kind": kind,
+                    "label": label,
+                    "path": path,
+                    "total_gb": round(tot, 2),
+                    "avail_gb": round(av, 2),
+                })
+        except (OSError, AttributeError):
+            continue
+    return out
+
+
+def _detect_local_gpus() -> Tuple[List[Dict[str, Any]], str]:
+    """轻量探测容器 GPU 列表与默认规格名（仅调一次 nvidia-smi）。"""
+    nvs = shutil.which("nvidia-smi")
+    if not nvs:
+        return [], "CPU"
+    try:
+        out = subprocess.check_output(
+            [nvs, "--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
+            text=True, timeout=6, shell=False, **_no_window_kwargs(),
+        )
+    except Exception:  # noqa: BLE001
+        return [], "CPU"
+    gpus: List[Dict[str, Any]] = []
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) < 6:
+            continue
+        try:
+            idx = int(parts[0])
+            tot = float(parts[3])
+            used = float(parts[4])
+            util = float(parts[5])
+        except ValueError:
+            continue
+        gpus.append({
+            "index": idx,
+            "uuid": parts[1],
+            "name": parts[2],
+            "mem_total": tot,
+            "mem_used": used,
+            "util": util,
+        })
+    if not gpus:
+        return [], "CPU"
+    name0 = gpus[0]["name"]
+    accel = ("%dx%s" % (len(gpus), name0)) if len(gpus) > 1 else name0
+    return gpus, accel
+
+
+def _kill_pgrp(pid: int, grace_s: float = DEFAULT_STOP_GRACE) -> None:
+    """优雅终止单个在跑任务进程组（SIGTERM → 宽限 → SIGKILL）。"""
+    if pid <= 1 or os.name == "nt":
+        return
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + max(0.5, float(grace_s))
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        time.sleep(0.25)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+class EphemeralAgent(LabmonAgent):
+    """Colab 等临时实例统一 worker Agent 编排器（#690 C4 / #739）：
+    - 状态目录、worker_home 与队列锁一律放容器本地盘（缺省 /tmp/labmon/<host_id>），不依赖 Drive FUSE 锁；
+    - 启动用 project 令牌调 POST /api/ephemeral/register 换取绑定单台实例的临时 Agent 令牌，随即清除用户令牌；
+    - 完整复用 LabmonAgent 的 sync/poll/ack/worker/ops 通道与统一 labmon_worker.py 调度器；
+    - 保留 started_at（24h）、--unassign / --unassign-delay / --fail-grace / --keep-vm / 远程 stop 触发 unassign() 与 LABMON_ONLINE 上线核对。"""
+
+    def __init__(
+        self,
+        urls: List[str],
+        project: str,
+        host_id: str,
+        token: str,
+        *,
+        agent_token: Optional[str] = None,
+        instance_id: Optional[str] = None,
+        label: Optional[str] = None,
+        ca_path: Optional[str] = None,
+        worker_dir: Optional[str] = None,
+        worker_home: Optional[str] = None,
+        local_dir: Optional[str] = None,
+        python_bin: Optional[str] = None,
+        interval: int = DEFAULT_INTERVAL,
+        poll_timeout: int = POLL_TIMEOUT_S,
+        ttl_s: int = DEFAULT_EPHEMERAL_TTL,
+        started_at: Optional[float] = None,
+        accel: Optional[str] = None,
+        cu_rate: Optional[float] = None,
+        drive_root: Optional[str] = None,
+        artifact_dir: Optional[str] = None,
+        jobs_file: Optional[str] = None,
+        root_dir: Optional[str] = None,
+        par: Optional[int] = None,
+        unassign: bool = False,
+        unassign_delay: float = 0.0,
+        fail_grace: float = 0.0,
+        keep_vm: bool = False,
+        handover_grace: float = DEFAULT_HANDOVER_GRACE,
+        grace_s: float = DEFAULT_STOP_GRACE,
+        worker_tick_s: Optional[float] = None,
+        tls_server_name: Optional[str] = None,
+        unassign_fn: Optional[Callable[[], bool]] = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        base_dir = _expand(worker_dir or os.path.join("/tmp/labmon", host_id))
+        wh = _expand(worker_home or os.path.join(base_dir, "labmon"))
+        ld = _expand(local_dir or os.path.join(base_dir, "local"))
+        super().__init__(
+            urls=urls,
+            host_id=host_id,
+            token=agent_token or token,
+            ca_path=ca_path,
+            data_root=base_dir,
+            worker_home=wh,
+            python_bin=python_bin,
+            interval=max(1, int(interval)),
+            poll_timeout=poll_timeout,
+            tls_server_name=tls_server_name,
+        )
+        self._auto_update_bundle = False
+        self.project = str(project).strip()
+        self.instance_id = (instance_id or ("inst-" + os.urandom(5).hex())).strip()
+        self.label = (label or host_id).strip()
+        self.local_dir = ld
+        self.ttl_s = int(ttl_s)
+        if started_at is not None:
+            self.started_at = float(started_at)
+        else:
+            wp_st = _load_worker_pure(wh, require="detect_started_at")
+            self.started_at = float(wp_st.detect_started_at(now=float(clock()))) if wp_st is not None else float(clock())
+        self.accel = accel
+        self.cu_rate = cu_rate
+        self.drive_root = _expand(drive_root) if drive_root else None
+        self.artifact_dir = artifact_dir
+        self.jobs_file = jobs_file
+        self.root_dir = _expand(root_dir) if root_dir else None
+        self.par = par
+        self.unassign_delay = max(0.0, float(unassign_delay or 0.0))
+        self.fail_grace = max(0.0, float(fail_grace or 0.0))
+        self.unassign = bool(unassign) or (self.unassign_delay > 0.0) or (self.fail_grace > 0.0)
+        self.keep_vm = bool(keep_vm)
+        self.handover_grace = max(1.0, float(handover_grace or DEFAULT_HANDOVER_GRACE))
+        self.grace_s = max(1.0, float(grace_s or DEFAULT_STOP_GRACE))
+        self.worker_tick_s = worker_tick_s
+        self._reg_token: Optional[str] = None if agent_token else token
+        self._registered: bool = bool(agent_token)
+        self._unassign_fn = unassign_fn or _unassign_colab_runtime
+        self._clock = clock
+
+        self._remote_stop = threading.Event()
+        self._online_printed = False
+        self._saw_work = False
+        self._phase: Optional[str] = "running"
+        self._grace_until: Optional[float] = None
+        self._handover_until: Optional[float] = None
+        self._unassign_at: Optional[float] = None
+        self._closing: bool = False
+        self._released: Optional[bool] = None
+        self._release_reason: Optional[str] = None
+        self._finish_reason: Optional[str] = None
+        self._want_unassign: bool = False
+        self._unassigned: bool = False
+        self._init_put: Dict[str, Any] = {}
+        self._auto_exit: bool = bool(
+            self.unassign or self.unassign_delay > 0.0 or self.fail_grace > 0.0 or self.keep_vm
+        )
+
+    def _apply_host_cfg(self, hc: dict) -> bool:
+        """临时 Agent 锁定容器本地盘目录（防止预颁发令牌场景被服务端缺省路径覆写），仅同步其余配置项。"""
+        if not isinstance(hc, dict):
+            return False
+        patched = dict(hc)
+        patched["data_root"] = self.data_root
+        patched["worker_home"] = self.worker_home
+        patched["local_dir"] = self.local_dir
+        patched["python"] = self.python_bin
+        return super()._apply_host_cfg(patched)
+
+    def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None, *, worker_home: Optional[str] = None) -> Dict[str, str]:
+        env = super()._build_worker_env(extra_env=extra_env, worker_home=worker_home)
+        env["LABMON_DATA_ROOT"] = self.data_root
+        env["LABMON_LOCAL"] = self.local_dir
+        env["LABMON_STANDALONE"] = "1"
+        env["LABMON_NO_KA"] = "1"
+        env["LABMON_RESTRICT_PROJECTS"] = "1"
+        env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
+        if self.drive_root:
+            env["LABMON_SHARED_ROOT"] = self.drive_root
+        if self.worker_tick_s is not None and self.worker_tick_s > 0:
+            env["LABMON_TICK"] = str(self.worker_tick_s)
+        return env
+
+    def _build_ephemeral_meta(self) -> Dict[str, Any]:
+        meta: Dict[str, Any] = {
+            "storage": _statvfs_storage(self.drive_root, self.data_root),
+            "phase": self._phase,
+            "grace_until": self._grace_until,
+            "handover_until": self._handover_until,
+            "started_at": self.started_at,
+            "closing": self._closing,
+            "worker_home": self.worker_home,
+            "data_root": self.data_root,
+            "local_dir": self.local_dir,
+            "python": self.python_bin,
+        }
+        if self.accel:
+            meta["accel"] = self.accel
+        if self.cu_rate is not None:
+            meta["cu_rate"] = self.cu_rate
+        if self.artifact_dir:
+            meta["artifact_dir"] = self.artifact_dir
+        if self._released is not None:
+            meta["released"] = self._released
+        if self._release_reason:
+            meta["release_reason"] = self._release_reason
+        return meta
+
+    def execute_op(self, op: str, payload: dict) -> dict:
+        """临时 Agent 仅托管本实例唯一的 worker_home / data_root：将远端控制指令的目录与解释器字段对齐本实例实际目录，
+        杜绝预颁发令牌场景两端路径漂移导致停止/暂停/队列终止落到旧目录（#739）。"""
+        p = dict(payload) if isinstance(payload, dict) else {}
+        if "worker_home" in p or op in (
+            "worker_start", "worker_stop", "worker_cmd", "override",
+            "clear_stopped", "clear_overrides", "reset_hist", "project_worker_state", "queue_kill",
+        ):
+            p["worker_home"] = self.worker_home
+        if ("data_root" in p and p.get("data_root")) or op in ("ping", "project_init"):
+            p["data_root"] = self.data_root
+        if "python" in p:
+            p["python"] = self.python_bin
+        return super().execute_op(op, p)
+
+    def _extra_sync_fields(self) -> Dict[str, Any]:
+        return {"ephemeral_meta": self._build_ephemeral_meta()}
+
+    def request_remote_stop(self) -> None:
+        self._remote_stop.set()
+        self._wake_sync.set()
+
+    def _on_sync_response(self, resp: dict) -> None:
+        if isinstance(resp, dict) and resp.get("action") == "stop":
+            if not self._remote_stop.is_set():
+                _log("收到看板远程停止指令（sync），准备优雅终止并释放实例")
+            self.request_remote_stop()
+
+    def _on_poll_response(self, resp: dict) -> bool:
+        if isinstance(resp, dict) and resp.get("action") == "stop":
+            if not self._remote_stop.is_set():
+                _log("收到看板远程停止指令（poll），立即触发优雅终止并释放实例")
+            self.request_remote_stop()
+            return True
+        return False
+
+    def register(self) -> Dict[str, Any]:
+        """向看板 POST /api/ephemeral/register 注册临时 Agent 实例并切换为临时受限 Agent 令牌。"""
+        if self._registered:
+            return {"ok": True, "host_id": self.host_id, "instance_id": self.instance_id}
+        gpus, auto_accel = _detect_local_gpus()
+        if not self.accel:
+            self.accel = auto_accel
+        body: Dict[str, Any] = {
+            "project": self.project,
+            "host_id": self.host_id,
+            "instance_id": self.instance_id,
+            "label": self.label,
+            "worker_home": self.worker_home,
+            "data_root": self.data_root,
+            "local_dir": self.local_dir,
+            "python": self.python_bin,
+            "ttl_s": self.ttl_s,
+            "started_at": self.started_at,
+            "client_t": self._clock(),
+            "accel": self.accel,
+            "gpus": gpus,
+            "storage": _statvfs_storage(self.drive_root, self.data_root),
+        }
+        if self.cu_rate is not None:
+            body["cu_rate"] = self.cu_rate
+        if self.artifact_dir:
+            body["artifact_dir"] = self.artifact_dir
+        code, resp = self.http.request("POST", "/api/ephemeral/register", body=body, timeout=30.0)
+        if code != 200 or not isinstance(resp, dict) or not resp.get("agent_token"):
+            err = resp.get("error") if isinstance(resp, dict) else ""
+            raise RuntimeError("注册临时 Agent 主机失败（HTTP %s）：%s" % (code, err or "未知错误"))
+        self.http.set_token(str(resp["agent_token"]))
+        self._reg_token = None
+        self._registered = True
+        if isinstance(resp.get("init_put"), dict):
+            self._init_put = dict(resp["init_put"])
+        elif isinstance(resp.get("hist_shared"), dict):
+            self._init_put = {"hist_shared.json": resp["hist_shared"]}
+        os.environ.pop("LABMON_TOKEN", None)
+        return resp
+
+    def _ensure_local_sched(self) -> None:
+        """启动 worker 前原子落盘服务端初始化 put 载荷（完整 sched.json 含项目 pause/focus/weight、hist_shared.json、deps_board.json 等），
+        绝不在暂停配置生效前抢跑任务（#739）。"""
+        hdir = self._host_dir()
+        os.makedirs(hdir, exist_ok=True)
+        wrote_sched = False
+        for fname, content in (self._init_put or {}).items():
+            if not isinstance(fname, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", fname):
+                continue
+            if not isinstance(content, dict):
+                continue
+            _write_atomic(os.path.join(hdir, fname), json.dumps(content, ensure_ascii=False, separators=(",", ":")) + "\n")
+            if fname == "sched.json":
+                wrote_sched = True
+        sf = os.path.join(hdir, "sched.json")
+        if not wrote_sched and not os.path.isfile(sf):
+            sched = {
+                "t": int(self._clock()),
+                "standalone": True,
+                "allowed_projects": [self.project],
+                "lease_deadline": int(self.started_at + MAX_RUN_S),
+            }
+            _write_atomic(sf, json.dumps(sched, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    def _prepare_initial_queue(self) -> Tuple[str, str]:
+        """解析初始 --jobs 清单，保证 QUEUE_STATE 与队列锁落容器本地盘，绝不依赖 Drive FUSE 锁。"""
+        assert self.jobs_file
+        raw_j = self.jobs_file.strip()
+        if self.root_dir:
+            root = self.root_dir
+            if os.path.isabs(raw_j):
+                rel = os.path.relpath(_expand(raw_j), root)
+            else:
+                rel = raw_j
+            jp = os.path.abspath(os.path.join(root, rel))
+        else:
+            jp = _expand(raw_j)
+            root = os.path.dirname(jp)
+            rel = os.path.basename(jp)
+        if not os.path.isfile(jp):
+            raise RuntimeError("找不到初始任务清单文件：%s" % jp)
+        if self.par is not None:
+            ops_mod = _load_worker_ops(self.worker_home)
+            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+            if ops_mod is not None:
+                new_txt = ops_mod.rewrite_par_header(txt, int(self.par))
+            else:
+                new_txt = "# labmon: par=%d\n%s" % (int(self.par), txt)
+            _write_atomic(jp, new_txt)
+        # 若清单旁无 .env，或 .env 中的 QUEUE_STATE/QUEUE_LOGS 是旧实例自动生成的外置运行目录，
+        # 统一复用 worker.pure.external_run_dirs + rewrite_queue_env 指向当前实例的容器本地盘目录，
+        # 同时完整保留 .env 中用户自定义的其余环境变量（#739）
+        env_rel = re.sub(r"\.txt$", ".env", rel)
+        ep = os.path.join(root, env_rel)
+        wp = _load_worker_pure(self.worker_home, require="external_run_dirs")
+        if wp is None:
+            raise RuntimeError("缺少 worker/pure.py（external_run_dirs），无法生成容器本地盘队列运行目录")
+        st_dir, log_dir, _slug = wp.external_run_dirs(self.data_root, self.project, root, rel)
+        auto_mark = "# labmon-auto-ext-runs"
+        if not os.path.isfile(ep):
+            os.makedirs(st_dir, exist_ok=True)
+            os.makedirs(log_dir, exist_ok=True)
+            env_body, _, _ = wp.rewrite_queue_env(auto_mark + "\n", st_dir, log_dir)
+            _write_atomic(ep, env_body)
+        else:
+            try:
+                with open(ep, "r", encoding="utf-8", errors="replace") as fh:
+                    old_env = fh.read()
+            except OSError:
+                old_env = ""
+            need_rewrite = auto_mark in old_env
+            if not need_rewrite:
+                # 已有自定义 .env 但缺少 QUEUE_STATE / QUEUE_LOGS 时同样补齐指向容器本地盘，
+                # 防止默认落回 Drive FUSE 引发文件锁失败，同时完整保留用户自定义变量（#739）；
+                # 以及兼容先前未带标记自动生成的外置运行目录
+                runs_seg = "/runs/%s/" % self.project
+                for key in ("QUEUE_STATE", "QUEUE_LOGS"):
+                    m = re.search(r'^(?:export\s+)?%s=("[^"]*"|\'[^\']*\'|\S+)' % key, old_env, re.M)
+                    if not m:
+                        need_rewrite = True
+                        break
+                    val = m.group(1).strip().strip("\"'")
+                    if wp.is_abs_path(val) and runs_seg in wp.norm_path(val) and not wp.path_under(val, root) and not wp.path_under(val, self.data_root):
+                        need_rewrite = True
+                        break
+            if need_rewrite:
+                os.makedirs(st_dir, exist_ok=True)
+                os.makedirs(log_dir, exist_ok=True)
+                base_txt = old_env if auto_mark in old_env else (auto_mark + "\n" + old_env)
+                env_body, _, _ = wp.rewrite_queue_env(base_txt, st_dir, log_dir)
+                _write_atomic(ep, env_body)
+        return root, rel
+
+    def start_local_worker(self) -> None:
+        """在容器本地盘拉起统一 labmon_worker.py 并按需登记初始 --jobs 清单。"""
+        os.makedirs(self.data_root, exist_ok=True)
+        os.makedirs(self.worker_home, exist_ok=True)
+        os.makedirs(self.local_dir, exist_ok=True)
+        wpath = os.path.join(self.worker_home, "labmon_worker.py")
+        if not os.path.isfile(wpath):
+            ok, msg = self.ensure_bundle(force=True)
+            if not ok or not os.path.isfile(wpath):
+                raise RuntimeError("准备统一 worker 代码失败：%s" % msg)
+        self._ensure_local_sched()
+        env = self._build_worker_env()
+        if self.jobs_file:
+            root, rel = self._prepare_initial_queue()
+            r_add = subprocess.run(
+                [self.python_bin, wpath, "add", root, rel, "--project", self.project, "--host", self.host_id],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=env, timeout=25, shell=False, **_no_window_kwargs(),
+            )
+            if r_add.returncode != 0:
+                raise RuntimeError("登记初始清单失败：%s" % (r_add.stderr or r_add.stdout).strip())
+        res = self._op_worker_start({
+            "deploy": "if_missing",
+            "standalone": True,
+            "worker_home": self.worker_home,
+            "python": self.python_bin,
+        })
+        if not res.get("ok"):
+            raise RuntimeError("启动统一 worker 失败：%s" % (res.get("error") or res.get("out") or ""))
+
+    def _read_status_local(self) -> Optional[dict]:
+        sp = os.path.join(self._host_dir(), "status.json")
+        if not os.path.isfile(sp):
+            return None
+        try:
+            with open(sp, "r", encoding="utf-8") as fh:
+                raw = fh.read().strip()
+            return json.loads(raw) if raw else None
+        except (OSError, ValueError):
+            return None
+
+    def _inspect_live_queues(self, st: dict) -> Tuple[bool, bool]:
+        """实时核对磁盘上全部已登记队列（合并 status.queues 与本地 queues/*.json），返回 (has_active, has_failed)：
+        - has_active：存在任意 pending / running / verify 任务（消除 queue retry / queue add / worker add 后，
+          磁盘标记已变但 worker 尚未刷新 status.json 的空窗期误释放，#739）；
+        - has_failed：存在任意未清除的 .failed 失败任务。"""
+        ops_mod = _load_worker_ops(self.worker_home)
+        if ops_mod is None:
+            return False, False
+        seen = set()
+        items: List[Dict[str, str]] = []
+        for q in list(st.get("queues") or []) + list(self._read_local_regs(self._host_dir()) or []):
+            if not isinstance(q, dict) or not q.get("root") or not q.get("jobs"):
+                continue
+            key = (str(q["root"]), str(q["jobs"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({"root": key[0], "jobs": key[1]})
+        if not items:
+            return False, False
+        res = ops_mod.run_op("queue_ls", {"items": items}, allow_shared=False)
+        has_active = False
+        has_failed = False
+        for it in res.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            if it.get("running"):
+                has_active = True
+            for row in it.get("rows") or []:
+                if isinstance(row, dict) and row.get("status") in ("pending", "running", "verify"):
+                    has_active = True
+                    break
+            if it.get("failed"):
+                has_failed = True
+        return has_active, has_failed
+
+    def _check_lifecycle(self) -> bool:
+        """检查临时实例生命周期状态机；返回 True 表示应退出主循环进入收尾释放。"""
+        if self._remote_stop.is_set() or self._stop.is_set():
+            return True
+        if not self._auto_exit:
+            return False
+        st = self._read_status_local()
+        if not isinstance(st, dict):
+            return False
+        running = st.get("running") or []
+        waiting = st.get("waiting") or []
+        queues = st.get("queues") or []
+        if running or waiting or any(isinstance(q, dict) and not q.get("empty") for q in queues):
+            self._saw_work = True
+            changed = (self._grace_until is not None) or (self._handover_until is not None) or (self._unassign_at is not None)
+            self._grace_until = None
+            self._handover_until = None
+            self._unassign_at = None
+            self._phase = "running"
+            if changed:
+                self._wake_sync.set()
+            return False
+        # 检查是否已有完成的 usage 记录（极短任务在两次轮询间已完成）
+        if not self._saw_work:
+            uf = os.path.join(self._host_dir(), "usage.jsonl")
+            if os.path.isfile(uf) and os.path.getsize(uf) > 0:
+                self._saw_work = True
+            elif self.jobs_file and queues and all(isinstance(q, dict) and q.get("empty") for q in queues):
+                self._saw_work = True
+        if not self._saw_work:
+            return False
+        if not queues or not all(isinstance(q, dict) and q.get("empty") for q in queues):
+            return False
+
+        now = self._clock()
+        has_live_active, has_failed = self._inspect_live_queues(st)
+        if has_live_active:
+            # 实时磁盘队列已有 pending/running/verify 任务（如刚执行完 queue retry / queue add / worker add，
+            # worker 尚未跑下一轮 tick 刷新 status.json）：取消保修/交棒/释放判定，等待 worker 接续执行（#739）
+            changed = (self._grace_until is not None) or (self._handover_until is not None) or (self._unassign_at is not None)
+            self._grace_until = None
+            self._handover_until = None
+            self._unassign_at = None
+            self._phase = "running"
+            if changed:
+                self._wake_sync.set()
+            return False
+        if has_failed and self.fail_grace > 0.0:
+            if self._grace_until is None:
+                self._grace_until = now + self.fail_grace
+                self._phase = "grace"
+                _log("存在失败任务，进入 %.0f 秒失败热停保修期（可原地修复后 queue retry 或远程停止）" % self.fail_grace)
+                self._wake_sync.set()
+            if now >= self._grace_until:
+                self._finish_reason = "任务失败，保修期满自动释放"
+                self._want_unassign = True
+                return True
+            return False
+
+        if self.keep_vm:
+            if self._handover_until is None:
+                self._handover_until = now + self.handover_grace
+                _log("当前队列已跑完，开启 --keep-vm 进入 %.0f 秒交棒待命（可继续 queue add 或远程停止）" % self.handover_grace)
+                self._wake_sync.set()
+            if now >= self._handover_until:
+                self._finish_reason = "交棒待命超时自动释放"
+                self._want_unassign = True
+                return True
+            return False
+
+        if self.unassign_delay > 0.0:
+            if self._unassign_at is None:
+                self._unassign_at = now + self.unassign_delay
+                _log("全部任务已结束，将在 %.0f 秒后自动释放实例" % self.unassign_delay)
+            if now >= self._unassign_at:
+                self._finish_reason = "队列任务已全部完成，延迟宽限结束自动释放"
+                self._want_unassign = True
+                return True
+            return False
+
+        if self.unassign:
+            self._want_unassign = True
+        self._finish_reason = "队列任务已全部完成，自动释放" if self.unassign else "队列任务已全部完成"
+        return True
+
+    def _has_pending_tail(self) -> bool:
+        """检查 events.jsonl / usage.jsonl 是否还有尚未确认送达服务端的尾部增量数据。"""
+        hdir = self._host_dir()
+        for fname, off in (("events.jsonl", self._ev_offset), ("usage.jsonl", self._usage_offset)):
+            fp = os.path.join(hdir, fname)
+            try:
+                sz = os.path.getsize(fp)
+            except OSError:
+                continue
+            if sz > 0 and (sz > off or sz < off):
+                return True
+        return False
+
+    def _flush_pending_tails(self, *, budget_s: float = 15.0, max_rounds: int = 64) -> bool:
+        """在发送 closing=True 吊销令牌前，先在非 closing 状态下排空全部增量 usage/events 尾部数据（#739）。"""
+        deadline = time.monotonic() + max(1.0, float(budget_s))
+        fails = 0
+        for _ in range(max_rounds):
+            if not self._has_pending_tail() and not self._last_sync_has_more:
+                return True
+            if time.monotonic() >= deadline:
+                break
+            prev_ev, prev_us = self._ev_offset, self._usage_offset
+            try:
+                ok, code = self.sync_once()
+            except Exception as e:  # noqa: BLE001
+                _log("收尾排空增量历史异常：%s" % e)
+                ok, code = False, 0
+            if ok:
+                fails = 0
+                if not self._has_pending_tail() and not self._last_sync_has_more:
+                    return True
+                if self._ev_offset == prev_ev and self._usage_offset == prev_us and not self._last_sync_has_more:
+                    return True
+                continue
+            if code == 401:
+                _log("收尾排空增量历史时令牌失效（401），停止续传")
+                return False
+            if code == 413:
+                # sync_once 已缩批或切降级，不计入失败上限立即重试
+                continue
+            fails += 1
+            if fails >= 3:
+                _log("收尾排空增量历史连续失败 %d 次（最后 HTTP %s）" % (fails, code))
+                return False
+            time.sleep(min(1.0, 0.2 * fails))
+        return (not self._has_pending_tail()) and (not self._last_sync_has_more)
+
+    def _shutdown(self, *, remote_stop: bool = False, auth_failed: bool = False) -> None:
+        """收尾流程：远程停止时先 drain + 优雅停在跑任务，再停 worker，先排空增量历史再发 closing sync，按需调用 unassign()。
+        若因意外 401 退出（auth_failed=True），绝不强杀在跑实验或调用 runtime.unassign() 误释放计费实例。"""
+        self._stop.set()
+        if auth_failed and not remote_stop:
+            _log("因鉴权失效（401）退出守护：保留容器内运行状态，不自动调用 runtime.unassign() 避免误释放仍在跑的实验")
+            return
+        st = self._read_status_local()
+        if remote_stop and isinstance(st, dict):
+            # 1. 先 drain 防止 worker 拉新任务，再按进程组优雅终止在跑任务
+            try:
+                self._op_override({"action": "add", "kind": "drain", "worker_home": self.worker_home})
+            except Exception:  # noqa: BLE001
+                pass
+            killed_any = False
+            for rj in st.get("running") or []:
+                if isinstance(rj, dict) and isinstance(rj.get("pid"), int) and rj["pid"] > 1:
+                    _kill_pgrp(int(rj["pid"]), grace_s=self.grace_s)
+                    killed_any = True
+            # 1b. 等本地 worker 在下一轮 tick 执行 finish() 结转被杀任务并落盘 usage.jsonl，
+            # 避免提前停 worker 导致已跑时长与 CU 永久漏计（#739）
+            if killed_any:
+                tick_est = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 10.0
+                settle_deadline = time.monotonic() + min(15.0, max(3.0, tick_est * 1.5))
+                while time.monotonic() < settle_deadline:
+                    cur_st = self._read_status_local()
+                    if isinstance(cur_st, dict) and not (cur_st.get("running") or []):
+                        break
+                    time.sleep(0.2)
+        # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘
+        try:
+            self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})
+        except Exception:  # noqa: BLE001
+            pass
+        # 3a. 先在非 closing 状态下排空全部增量 events / usage，确认送达服务端后再触发吊销令牌
+        self._closing = False
+        self._grace_until = None
+        self._handover_until = None
+        self._flush_pending_tails(budget_s=15.0)
+        # 3b. 发送终态 closing=True sync（仅在明确远程停止或生命周期状态机确认到达释放条件时才释放，
+        # 运行中遇 SIGTERM/SIGINT/异常退出绝不误炸仍在跑实验的 Colab VM 且绝不谎报 released=True 吞掉 lost_jobs，#739）
+        will_unassign = bool(remote_stop or self._want_unassign)
+        self._closing = True
+        self._released = will_unassign
+        if remote_stop:
+            self._release_reason = "看板远程停止实例"
+        elif will_unassign:
+            self._release_reason = self._finish_reason or "临时实例已正常释放"
+        else:
+            self._release_reason = self._finish_reason or "守护进程已退出（未释放计费实例）"
+        closed_ok = False
+        last_code = 0
+        for attempt in range(3):
+            try:
+                ok, code = self.sync_once()
+            except Exception as e:  # noqa: BLE001
+                _log("发送终态释放 sync 异常（第 %d 次）：%s" % (attempt + 1, e))
+                ok, code = False, 0
+            last_code = code
+            if ok:
+                closed_ok = True
+                break
+            if code == 401:
+                break
+            if attempt < 2:
+                time.sleep(0.3 * (attempt + 1))
+        if not closed_ok:
+            _log("终态释放 sync 未获服务端确认（HTTP %s）" % last_code)
+        # 4. 按需释放 Colab 计费运行时（与上方 will_unassign 严格同源）
+        if will_unassign:
+            self._unassigned = bool(self._unassign_fn())
+            if self._unassigned:
+                _log("已调用 Colab runtime.unassign() 释放计费实例")
+
+    def run_ephemeral(self) -> int:
+        """完整临时 Agent 运行闭环：注册 →（预颁发令牌先同步一次拉取完整 sched.json）→ 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
+        pre_registered = self._registered
+        self.register()
+        if pre_registered and not self._init_put:
+            # 预颁发 --agent-token 跳过 register() 时，在拉起 worker 前先同步一次以落盘服务端最新 sched.json（含项目 pause 等设置，#739）
+            try:
+                self.sync_once()
+            except Exception as e:  # noqa: BLE001
+                _log("预颁发令牌启动前同步调度配置异常（将继续启动并在后台重试）：%s" % e)
+        self.start_local_worker()
+        auth_failed = False
+        try:
+            t_poll = threading.Thread(target=self._poll_loop, name="ephemeral-agent-poll", daemon=True)
+            t_poll.start()
+            backoff = 2.0
+            try:
+                ok, code = self.sync_once()
+            except Exception as e:  # noqa: BLE001
+                _log("首次状态同步网络异常（将在后台重试）：%s" % e)
+                ok, code = False, 0
+            if ok:
+                print("%s host_id=%s instance_id=%s" % (ONLINE_MARK, self.host_id, self.instance_id), flush=True)
+                self._online_printed = True
+                self._next_sync_mono = time.monotonic() + float(self.interval)
+            elif code == 401:
+                _log("首次状态同步鉴权失效（401），结束运行")
+                auth_failed = True
+            else:
+                self._next_sync_mono = time.monotonic() + backoff
+                backoff = min(30.0, backoff * 2.0)
+            while not auth_failed and not self._stop.is_set() and not self._remote_stop.is_set():
+                if self._check_lifecycle():
+                    break
+                wait_s = min(float(self.interval), 1.0 if self._auto_exit else float(self.interval))
+                self._wake_sync.wait(wait_s)
+                woke = self._wake_sync.is_set()
+                self._wake_sync.clear()
+                if self._stop.is_set() or self._remote_stop.is_set():
+                    break
+                if self._check_lifecycle():
+                    break
+                if woke or not self._online_printed or (time.monotonic() >= getattr(self, "_next_sync_mono", 0.0)):
+                    try:
+                        ok, code = self.sync_once()
+                    except Exception as e:  # noqa: BLE001
+                        _log("临时 Agent 同步异常：%s" % e)
+                        ok, code = False, 0
+                    if ok:
+                        backoff = 2.0
+                        self._next_sync_mono = time.monotonic() + float(self.interval)
+                        if not self._online_printed:
+                            print("%s host_id=%s instance_id=%s" % (ONLINE_MARK, self.host_id, self.instance_id), flush=True)
+                            self._online_printed = True
+                    elif code == 401:
+                        _log("临时 Agent 令牌已失效（401），结束运行")
+                        auth_failed = True
+                        break
+                    else:
+                        self._next_sync_mono = time.monotonic() + backoff
+                        backoff = min(30.0, backoff * 2.0)
+        finally:
+            remote_stop = self._remote_stop.is_set()
+            self._shutdown(remote_stop=remote_stop, auth_failed=auth_failed)
+        return 0
+
+
+def build_ephemeral_parser(ap: Optional[argparse.ArgumentParser] = None) -> argparse.ArgumentParser:
+    """构造临时 Agent 统一 worker 模式参数解析器（labmon_agent ephemeral 与 labmon colab launch worker 共用，唯一定义）。"""
+    p = ap if ap is not None else argparse.ArgumentParser(
+        prog="labmon_agent ephemeral",
+        description="在 Colab 等临时实例内以临时出站 Agent 模式运行统一 labmon/worker/",
+        allow_abbrev=False,
+    )
+    p.add_argument("--url", "--server", dest="url", default=None, help="看板公网/边缘入口地址（多个地址逗号分隔；缺省读 LABMON_URL）")
+    p.add_argument("--project", required=True, help="项目 id（与 monitor.toml 一致）")
+    p.add_argument("--host-id", "--host", dest="host_id", required=True, help="临时主机标识（不能与 hosts.toml 重名）")
+    p.add_argument("--token", default=None, help="project 令牌（缺省读 LABMON_TOKEN；注册换取临时 Agent 令牌后即刻抹除）")
+    p.add_argument("--agent-token", default=None, help="可选：已预先颁发的临时 Agent 令牌（lma_...）")
+    p.add_argument("--instance-id", default=None, help="本次实例唯一标识（缺省自动生成）")
+    p.add_argument("--label", default=None, help="页面显示名")
+    p.add_argument("--ca", default=None, help="自定义服务端 CA 证书路径（缺省读 LABMON_CA）")
+    p.add_argument("--tls-server-name", default=os.environ.get("LABMON_TLS_SERVER_NAME") or None, help="可选 HTTPS SNI / 证书校验主机名")
+    p.add_argument("--worker-dir", default=None, help="容器本地盘工作根目录（缺省 /tmp/labmon/<host-id>，绝不放 Drive FUSE）")
+    p.add_argument("--worker-home", default=None, help="容器本地盘 worker 目录（缺省 <worker-dir>/labmon）")
+    p.add_argument("--python", default=None, help="启动 worker 与探针使用的 Python 路径")
+    p.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="状态同步间隔秒数（默认 15）")
+    p.add_argument("--ttl", type=int, default=DEFAULT_EPHEMERAL_TTL, help="服务端失联超时秒数（90–600，默认 180）")
+    p.add_argument("--started-at", type=float, default=None, help="实例启动 Unix 时间戳（缺省自动取当前时刻）")
+    p.add_argument("--accel", default=None, help="硬件规格标签（如 T4 / L4 / A100，缺省自动探测）")
+    p.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")
+    p.add_argument("--drive-root", default=None, help="可选 Google Drive 根目录（仅只读 statvfs 上报余量）")
+    p.add_argument("--artifact-dir", default=None, help="可选产物落盘目录（用于 S8 落盘位置与失联恢复提示）")
+    p.add_argument("--jobs", default=None, help="可选初始任务清单路径（启动后自动经 worker add 登记，支持 par=/after=/gang=/vram= 全部语法）")
+    p.add_argument("--root", default=None, help="可选项目工作目录（供 --jobs 相对路径与 $LABMON_PROJ 使用）")
+    p.add_argument("--par", type=int, default=None, help="可选覆盖初始 --jobs 清单的并行度 par=N")
+    p.add_argument("--unassign", action="store_true", help="队列任务全部跑完后自动调用 google.colab.runtime.unassign() 释放计费实例")
+    p.add_argument("--unassign-delay", type=float, default=0.0, help="任务全部结束后延迟释放的宽限秒数（>0 隐含 --unassign；远程 stop 跳过延迟）")
+    p.add_argument("--fail-grace", type=float, default=0.0, help="有任务失败时的热停保修秒数（>0 隐含超时自动释放；保修期内可 queue retry 续跑）")
+    p.add_argument("--keep-vm", action="store_true", help="队列跑完后不立刻释放，进入交棒待命态等待新 queue add / worker add")
+    p.add_argument("--handover-grace", type=float, default=DEFAULT_HANDOVER_GRACE, help="--keep-vm 交棒待命超时秒数（默认 600）")
+    p.add_argument("--grace", type=float, default=DEFAULT_STOP_GRACE, help="收到远程停止指令后等待在跑任务优雅退出的宽限秒数（默认 15）")
+    p.add_argument("--worker-tick", type=float, default=None, help="可选覆盖 worker tick 周期秒数（缺省 10）")
+    return p
 
 
 # ---------------- 常驻安装/卸载（macOS launchd & Linux systemd --user） ----------------
@@ -1874,7 +2737,11 @@ def _uninstall_service(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(prog="labmon_agent", description="labmon 出站 HTTPS Agent 客户端（免入站 SSH）")
+    ap = argparse.ArgumentParser(
+        prog="labmon_agent",
+        description="labmon 出站 HTTPS Agent 客户端（免入站 SSH）",
+        allow_abbrev=False,
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     for name, desc in (("run", "前台或守护模式运行 Agent"), ("install", "安装为本机常驻服务（macOS launchd / Linux systemd）")):
@@ -1899,15 +2766,74 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_un = sub.add_parser("uninstall", help="卸载本机常驻 Agent 服务并清理令牌文件")
     p_un.add_argument("--host", required=True, help="host_id")
 
+    p_eph = sub.add_parser(
+        "ephemeral",
+        help="在 Colab 等临时实例以临时出站 Agent 模式运行统一 labmon/worker/",
+        allow_abbrev=False,
+    )
+    build_ephemeral_parser(p_eph)
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # 兼容 Windows 计划任务脚本（tools/win/install-worker-task.ps1）省略 run 子命令直接传 --host/--server 的写法
-    if raw_argv and raw_argv[0] not in ("run", "install", "uninstall", "-h", "--help"):
+    if raw_argv and raw_argv[0] not in ("run", "install", "uninstall", "ephemeral", "-h", "--help"):
         raw_argv = ["run"] + raw_argv
     args = ap.parse_args(raw_argv)
     if args.cmd == "install":
         return _install_service(args)
     if args.cmd == "uninstall":
         return _uninstall_service(args)
+    if args.cmd == "ephemeral":
+        raw_url = (args.url or os.environ.get("LABMON_URL") or "").strip()
+        if not raw_url:
+            ap.error("缺少看板地址：请传 --url 或设置 LABMON_URL")
+        urls = [u.strip() for u in raw_url.split(",") if u.strip()]
+        ag_tok = (args.agent_token or os.environ.get("LABMON_AGENT_TOKEN") or "").strip() or None
+        proj_tok = (args.token or os.environ.get("LABMON_TOKEN") or "").strip()
+        if not ag_tok and not proj_tok:
+            ap.error("缺少令牌：请传 --token / 设置 LABMON_TOKEN（或预颁发 --agent-token）")
+        os.environ.pop("LABMON_AGENT_TOKEN", None)
+        os.environ.pop("LABMON_TOKEN", None)
+        eph_agent = EphemeralAgent(
+            urls=urls,
+            project=args.project,
+            host_id=args.host_id,
+            token=proj_tok,
+            agent_token=ag_tok,
+            instance_id=args.instance_id,
+            label=args.label,
+            ca_path=args.ca or os.environ.get("LABMON_CA") or None,
+            worker_dir=args.worker_dir,
+            worker_home=args.worker_home,
+            python_bin=args.python,
+            interval=args.interval,
+            ttl_s=args.ttl,
+            started_at=args.started_at,
+            accel=args.accel,
+            cu_rate=args.cu_rate,
+            drive_root=args.drive_root,
+            artifact_dir=args.artifact_dir,
+            jobs_file=args.jobs,
+            root_dir=args.root,
+            par=args.par,
+            unassign=bool(args.unassign),
+            unassign_delay=args.unassign_delay,
+            fail_grace=args.fail_grace,
+            keep_vm=bool(args.keep_vm),
+            handover_grace=args.handover_grace,
+            grace_s=args.grace,
+            worker_tick_s=args.worker_tick,
+            tls_server_name=args.tls_server_name,
+        )
+
+        def _on_eph_sig(_signum, _frame):
+            eph_agent.stop()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, _on_eph_sig)
+            except (ValueError, OSError):
+                pass
+        return eph_agent.run_ephemeral()
 
     tok = _resolve_token(args.token, args.token_file, args.host)
     # 解析令牌后立即从本进程环境抹除，确保后续任何 worker/探针/实验子进程都不可能继承凭据

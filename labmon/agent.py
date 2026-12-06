@@ -92,6 +92,9 @@ class AgentIdent:
     host_id: str
     token_hash: str
     created_by: str
+    ephemeral: bool = False
+    project: str | None = None
+    instance_id: str | None = None
 
 
 # ---------------- 令牌存储（0600 权限，只存 SHA-256 哈希） ----------------
@@ -196,6 +199,50 @@ def issue_token(hid: str, by: str, *, rotate: bool = False, t: float | None = No
     return raw, _tok_summary(hkey, rec)
 
 
+EPHEMERAL_TOKEN_TTL_S = 25 * 3600  # 临时 Agent 令牌硬过期上限（24h 运行上限 + 1h 收尾缓冲，释放即提前吊销）
+
+
+def issue_ephemeral_token(
+    hid: str,
+    *,
+    project: str,
+    instance_id: str,
+    by: str,
+    ttl_s: float = EPHEMERAL_TOKEN_TTL_S,
+    t: float | None = None,
+) -> tuple[str, dict]:
+    """为临时 Colab Agent 实例颁发绑定 (host_id, instance_id, project) 的受限临时 Agent 令牌（仅存 SHA-256 哈希）。"""
+    t = time.time() if t is None else float(t)
+    hid = str(hid).strip()
+    if not HOST_ID_RE.fullmatch(hid):
+        raise U.Denied(400, f"主机 id 格式不合法：{hid!r}")
+    raw = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    hkey = _h(raw)
+    exp = round(t + max(300.0, min(float(ttl_s), float(EPHEMERAL_TOKEN_TTL_S))))
+    rec = {
+        "host_id": hid,
+        "prefix": raw[:12],
+        "created_by": by,
+        "t": round(t),
+        "seen": round(t),
+        "agent_ver": None,
+        "os": None,
+        "arch": None,
+        "kind": "ephemeral",
+        "project": str(project),
+        "instance_id": str(instance_id),
+        "expires_at": exp,
+    }
+    with _edit_tokens() as d:
+        keep = {
+            k: v for k, v in d["tokens"].items()
+            if not (isinstance(v, dict) and v.get("host_id") == hid)
+        }
+        keep[hkey] = rec
+        d["tokens"] = keep
+    return raw, _tok_summary(hkey, rec)
+
+
 def token_info(hid: str) -> dict | None:
     """读取主机当前有效 Agent 令牌的脱敏摘要（绝不含明文）。"""
     d = _read_tokens()
@@ -205,13 +252,20 @@ def token_info(hid: str) -> dict | None:
     return None
 
 
-def revoke_token(hid: str, by: str = "") -> bool:
-    """吊销主机 hid 的 Agent 令牌，下一次 sync/poll/ack 立即 401 拒绝。"""
+def revoke_token(hid: str, by: str = "", *, token_hash: str | None = None, instance_id: str | None = None) -> bool:
+    """吊销主机 hid 的 Agent 令牌，下一次 sync/poll/ack 立即 401 拒绝。
+    指定 token_hash 或 instance_id 时仅精准吊销对应令牌，防止并发关闭旧实例误删同名新实例刚颁发的令牌（#739）。"""
     removed = False
     with _edit_tokens() as d:
         keep = {}
         for k, v in d["tokens"].items():
             if isinstance(v, dict) and v.get("host_id") == str(hid):
+                if token_hash is not None and k != token_hash:
+                    keep[k] = v
+                    continue
+                if instance_id is not None and str(v.get("instance_id") or "") != str(instance_id):
+                    keep[k] = v
+                    continue
                 removed = True
             else:
                 keep[k] = v
@@ -222,16 +276,20 @@ def revoke_token(hid: str, by: str = "") -> bool:
     return removed
 
 
-def _active_agent_host(hid: str) -> dict | None:
-    """查找在用且连通方式为 agent 的主机配置；已归还、已删除或切回 ssh 返回 None。"""
+def _active_agent_host(hid: str, *, allow_offline_ephemeral: bool = False, instance_id: str | None = None) -> dict | None:
+    """查找在用且连通方式为 agent 的主机配置（含常驻 Agent 主机与活跃临时 Agent 主机）；已归还、已释放或切回 ssh 返回 None。
+    allow_offline_ephemeral=True 仅供 Agent 鉴权与同步协议端点复用：允许心跳超 TTL 但未释放、未被新实例替代且令牌未过期的临时实例重新同步。"""
     for h in active_hosts():
         if str(h.get("id")) == str(hid) and CP.host_caps(h).link == "agent":
             return h
-    return None
+    from . import ephemeral as EP
+    if allow_offline_ephemeral:
+        return EP.auth_agent_host(hid, instance_id=instance_id)
+    return EP.active_agent_host(hid)
 
 
 def auth(headers, *, t: float | None = None) -> AgentIdent:
-    """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机。"""
+    """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机（含临时 Agent 主机）。"""
     t = time.time() if t is None else t
     raw_auth = (headers.get("Authorization") or "").strip()
     kind, _, raw = raw_auth.partition(" ")
@@ -245,14 +303,38 @@ def auth(headers, *, t: float | None = None) -> AgentIdent:
     if not isinstance(rec, dict) or not rec.get("host_id"):
         raise U.Denied(401, "Agent 令牌无效或已吊销")
     hid = str(rec["host_id"])
-    if _active_agent_host(hid) is None:
-        raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道、已归还或已删除")
+    is_eph_tok = rec.get("kind") == "ephemeral"
+    if is_eph_tok:
+        exp = rec.get("expires_at")
+        if isinstance(exp, (int, float)) and t > float(exp):
+            raise U.Denied(401, f"临时主机 {hid} 的 Agent 令牌已过期")
+    h = _active_agent_host(
+        hid,
+        allow_offline_ephemeral=is_eph_tok,
+        instance_id=str(rec["instance_id"]) if is_eph_tok and rec.get("instance_id") else None,
+    )
+    if h is None:
+        raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道、已归还或已释放")
+    if is_eph_tok:
+        if CP.host_caps(h).source != "ephemeral":
+            raise U.Denied(401, f"临时 Agent 令牌不能用于常驻主机 {hid}")
+        if rec.get("instance_id") and h.get("instance_id") != rec.get("instance_id"):
+            raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，旧令牌已失效")
+    elif CP.host_caps(h).source == "ephemeral":
+        raise U.Denied(401, f"常驻 Agent 令牌不能用于临时主机 {hid}")
     if t - (rec.get("seen") or 0) >= TOUCH_S:
         with _edit_tokens() as d:
             cur = d["tokens"].get(hkey)
             if cur is not None and t - (cur.get("seen") or 0) >= TOUCH_S:
                 cur["seen"] = round(t)
-    return AgentIdent(host_id=hid, token_hash=hkey, created_by=str(rec.get("created_by") or ""))
+    return AgentIdent(
+        host_id=hid,
+        token_hash=hkey,
+        created_by=str(rec.get("created_by") or ""),
+        ephemeral=is_eph_tok,
+        project=str(rec["project"]) if is_eph_tok and rec.get("project") else None,
+        instance_id=str(rec["instance_id"]) if is_eph_tok and rec.get("instance_id") else None,
+    )
 
 
 def bootstrap_cmd(hid: str, *, token: str | None = None, base_url: str | None = None) -> str:
@@ -324,10 +406,14 @@ class _HostChan:
         self.hb_last_sync: float = 0.0
         self.hb_clock: int = 0
         self.hb_probe_t: float | None = None
+        self.stop_requested: bool = False  # 临时 Agent 远程停止标志（由 EP.request_stop 秒级唤醒长轮询，#739）
+        self.instance_id: str | None = None  # 临时 Agent 当前活跃实例 ID（防旧实例 poll/ack 跨实例串通道，#739）
+        self.closed: bool = False  # clear_host 清理后置 True，立刻唤醒并终止旧实例在途 poll/ack
 
 
 _HUB_LOCK = threading.Lock()
 _HUBS: dict[tuple[str, str], _HostChan] = {}
+_STATE_IO_LOCK = threading.Lock()  # 纯叶锁：序列化 clear_host 删盘与 sync 写盘，内部绝不嵌套其他锁（防旧 sync 复活状态文件，#739）
 
 
 def _chan(hid: str) -> _HostChan:
@@ -340,6 +426,14 @@ def _chan(hid: str) -> _HostChan:
         return ch
 
 
+def signal_ephemeral_stop(hid: str) -> None:
+    """设置临时 Agent 主机远程停止标志并立即唤醒在途 /api/agent/poll 长轮询（秒级响应，#739）。"""
+    ch = _chan(hid)
+    with ch.cond:
+        ch.stop_requested = True
+        ch.cond.notify_all()
+
+
 def clear_host(hid: str) -> None:
     """删机或切回 SSH 时清理服务端缓存状态、待下发文件与在途指令。"""
     key = (str(_agent_dir()), str(hid))
@@ -347,18 +441,20 @@ def clear_host(hid: str) -> None:
         ch = _HUBS.pop(key, None)
     if ch is not None:
         with ch.cond:
+            ch.closed = True
             ch.pending.clear()
             for pc in ch.inflight.values():
                 pc.result = {"ok": False, "rc": 1, "error": f"主机 {hid} 已移除或退出 Agent 通道"}
                 pc.done.set()
             ch.inflight.clear()
             ch.cond.notify_all()
-    for p in (_state_file(hid), _put_file(hid)):
-        try:
-            if p.exists():
-                p.unlink()
-        except OSError:
-            pass
+    with _STATE_IO_LOCK:
+        for p in (_state_file(hid), _put_file(hid)):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
 
 
 # ---------------- Worker / Probe 代码包缓存（复用 workerctl.worker_bundle） ----------------
@@ -758,7 +854,11 @@ def _merged_probe_spec(hid: str, h: dict) -> dict:
     with ch.cond:
         for pid in [k for k in ch.probe_specs if k in gone]:
             ch.probe_specs.pop(pid, None)
-        specs = list(ch.probe_specs.values())
+        if CP.host_caps(h).source == "ephemeral":
+            bound_pid = str(h.get("project") or "")
+            specs = [sp for pid, sp in ch.probe_specs.items() if pid == bound_pid]
+        else:
+            specs = list(ch.probe_specs.values())
     mounts: list[str] = []
     checks_by_id: dict[str, dict] = {}
     queues_by_key: dict[tuple, dict] = {}
@@ -810,7 +910,7 @@ def _host_cfg_payload(h: dict) -> dict:
         "worker_home": h["worker_home"],
         "local_dir": h.get("local_dir"),
         "python": h.get("python") or "python3",
-        "standalone": caps.home[0] == "local",
+        "standalone": caps.home[0] != "shared",
         "auto_worker": h.get("worker") == "auto",
         "allow_outside_root": bool(h.get("allow_outside_root")),
         "user_root_prefix": h.get("user_root_prefix"),
@@ -843,12 +943,88 @@ def _clean_lines(raw, limit: int) -> list[str]:
     return [str(x)[:1000] for x in raw[-limit:] if isinstance(x, str) and x.strip()]
 
 
-def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, set[str]]:
+def _validate_ephemeral_payload(
+    hid: str,
+    bound_pid: str,
+    *,
+    status: dict | None,
+    events: list[dict],
+    usage: list[dict],
+    regs: list[dict],
+) -> None:
+    """校验临时 Agent 上报的所有项目归属字段严格限定在令牌绑定的单项目 bound_pid 内（#739）：
+    防止仅持有 proj-a 临时令牌的普通用户通过伪造 usage/events/regs/status 污染其他项目的统计、状态或跨主机依赖。"""
+    if not bound_pid:
+        raise U.Denied(403, f"临时主机 {hid} 未绑定有效项目，拒绝同步")
+    for row in usage:
+        p_main = row.get("project")
+        p_short = row.get("p")
+        if p_main is None and p_short is None:
+            raise U.Denied(403, f"临时主机 {hid} 的用量记录缺少所属项目 {bound_pid}")
+        if p_main is not None and str(p_main).strip() != bound_pid:
+            raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的用量记录")
+        if p_short is not None and str(p_short).strip() != bound_pid:
+            raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的用量记录")
+    for row in events:
+        for pk in ("project", "p"):
+            p_val = row.get(pk)
+            if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的事件记录")
+        if row.get("kind") == "override" and row.get("okind") in ("pause", "focus"):
+            t_val = row.get("target")
+            if t_val is not None and str(t_val).strip() not in ("", bound_pid):
+                raise U.Denied(403, f"临时主机 {hid} 的调度覆盖事件仅限作用于所属项目 {bound_pid}")
+    for row in regs:
+        p_val = row.get("project")
+        if p_val is None or str(p_val).strip() != bound_pid:
+            raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的队列登记")
+    if isinstance(status, dict):
+        for key in ("running", "waiting", "external", "queues", "todo", "voided", "missing_needs", "cpu_over"):
+            items = status.get(key)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                p_val = item.get("project")
+                if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                    raise U.Denied(403, f"临时主机 {hid} 的状态仅限包含所属项目 {bound_pid} 的条目")
+        if isinstance(status.get("overrides"), list):
+            for ov in status["overrides"]:
+                if not isinstance(ov, dict):
+                    continue
+                if ov.get("kind") in ("pause", "focus"):
+                    t_val = ov.get("target")
+                    if t_val is not None and str(t_val).strip() not in ("", bound_pid):
+                        raise U.Denied(403, f"临时主机 {hid} 的调度覆盖状态仅限作用于所属项目 {bound_pid}")
+        plan = status.get("plan")
+        if isinstance(plan, dict) and isinstance(plan.get("lanes"), list):
+            for ln in plan["lanes"]:
+                if not isinstance(ln, dict):
+                    continue
+                p_val = ln.get("project")
+                if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                    raise U.Denied(403, f"临时主机 {hid} 的推演计划仅限包含所属项目 {bound_pid} 的条目")
+        storage = status.get("storage")
+        if isinstance(storage, dict) and isinstance(storage.get("projects"), dict):
+            for p_val in storage["projects"].values():
+                if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                    raise U.Denied(403, f"临时主机 {hid} 的存储映射仅限包含所属项目 {bound_pid}")
+
+
+def sync(
+    hid: str,
+    body: dict,
+    *,
+    t: float | None = None,
+    instance_id: str | None = None,
+    token_hash: str | None = None,
+) -> tuple[dict, bool, set[str]]:
     """处理 POST /api/agent/sync：支持两级内容哈希跳过与清单级增量合并（#572），保存 Agent 上报状态并返回待下发配置、put 文件、探针规格与指令。
     返回 (响应 JSON, 是否应唤醒 overview 采集, 应唤醒的项目 id 集合)。"""
     LS.need("Agent 状态同步")
     t = time.time() if t is None else t
-    h = _active_agent_host(hid)
+    h = _active_agent_host(hid, allow_offline_ephemeral=True, instance_id=instance_id)
     if h is None:
         raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道或已归还")
     if not isinstance(body, dict):
@@ -963,6 +1139,32 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
 
         # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
         # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
+        is_eph = CP.host_caps(h).source == "ephemeral"
+        ephemeral_meta = body.get("ephemeral_meta") if (is_eph and isinstance(body.get("ephemeral_meta"), dict)) else None
+        eph_res: dict | None = None
+        bound_pid = str(h.get("project") or "").strip() if is_eph else ""
+        if is_eph:
+            # 落盘任何临时实例状态、事件与用量前，先严格核对载荷全部归属令牌绑定项目，防止跨项目污染（#739）
+            _validate_ephemeral_payload(
+                hid, bound_pid, status=status, events=events, usage=usage, regs=regs,
+            )
+            # 再在 ephemeral 锁内按 instance_id 原子核对并更新临时实例状态：
+            # 若同名主机已被新实例接替，直接 401 拒绝，绝不写入旧实例的 events/usage/state 或吊销新令牌（#739）
+            from . import ephemeral as EP
+            eph_res = EP.sync_agent_state(
+                hid,
+                status=status,
+                meta=ephemeral_meta,
+                usage=usage,
+                client_clock=clock,
+                instance_id=instance_id,
+                t=t,
+            )
+            if not eph_res or eph_res.get("stale_instance"):
+                raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，忽略过期同步")
+            if not eph_res.get("closing"):
+                h = EP.active_agent_host(hid) or h
+        saved_usage = usage
         if events or usage:
             from . import overview as OV
             sd = OV.state_dir()
@@ -975,17 +1177,44 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
                     for g in ((st_idx or {}).get("info") or {}).get("gpus") or []
                     if isinstance(g, dict) and g.get("uuid") is not None and g.get("i") is not None
                 }
-                OV._keep_usage(sd, hid, usage, t, gpu_idx)
+                if is_eph:
+                    # 临时 Agent 主机补全规格与 CU 速率元数据，使 /api/ephemeral/usage 与 spec_cu_rates 透明兼容（#739）
+                    accel_v = (ephemeral_meta or {}).get("accel") or h.get("accel")
+                    if not accel_v:
+                        gs_i = ((st_idx or {}).get("info") or {}).get("gpus") or []
+                        if gs_i and isinstance(gs_i[0], dict):
+                            accel_v = gs_i[0].get("name")
+                    cu_v = (ephemeral_meta or {}).get("cu_rate") if (ephemeral_meta and ephemeral_meta.get("cu_rate") is not None) else h.get("cu_rate")
+                    mem_info = ((st_idx or {}).get("info") or {}).get("mem")
+                    mem_gb = mem_info.get("limit") if isinstance(mem_info, dict) else None
+                    enriched_usage = []
+                    for row in usage:
+                        r2 = dict(row)
+                        r2["project"] = bound_pid
+                        r2["eph"] = 1
+                        if accel_v and not r2.get("accel"):
+                            r2["accel"] = accel_v
+                        if cu_v is not None and r2.get("cu_rate") is None:
+                            r2["cu_rate"] = cu_v
+                        if isinstance(mem_gb, (int, float)) and mem_gb > 0 and r2.get("mem_gb") is None:
+                            r2["mem_gb"] = round(float(mem_gb), 2)
+                        enriched_usage.append(r2)
+                    saved_usage = enriched_usage
+                    OV._keep_usage(sd, hid, enriched_usage, t, gpu_idx)
+                else:
+                    OV._keep_usage(sd, hid, usage, t, gpu_idx)
 
         # 状态文件仅保留最近窗口供 overview._host_entry 展示 e["done"][-60:]，完整历史已安全落盘
         prev_events = prev_disk.get("events") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("events"), list) else []
         prev_usage = prev_disk.get("usage") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("usage"), list) else []
         recent_events = (prev_events + events)[-60:] if events else prev_events[-60:]
-        recent_usage = (prev_usage + usage)[-60:] if usage else prev_usage[-60:]
+        recent_usage = (prev_usage + saved_usage)[-60:] if saved_usage else prev_usage[-60:]
         if not log_lines and isinstance(prev_disk, dict) and isinstance(prev_disk.get("log"), list):
             log_lines = prev_disk["log"][-LOG_MAX_LINES:]
 
-        # 纯心跳零变化时在 HEARTBEAT_PERSIST_S 窗口内跳过重盘重写，仅更新受 file_sig 守卫的内存心跳叠加层
+        is_eph_closing = bool(is_eph and eph_res and eph_res.get("closing"))
+        # 纯心跳零变化时在 HEARTBEAT_PERSIST_S 窗口内跳过重盘重写，仅更新受 file_sig 守卫的内存心跳叠加层；
+        # 临时 Agent 终态 closing=True 时 events/usage 已直落 SQLite，不再重写 state 文件避免清理后复活（#739）
         disk_last = float(prev_disk.get("last_sync") or 0) if prev_disk is not None else 0.0
         skip_persist = (
             prev_disk is not None
@@ -1007,8 +1236,12 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
             and prev_disk.get("probe_sha") == probe_sha
             and 0.0 <= (t - disk_last) < HEARTBEAT_PERSIST_S
         )
-        if skip_persist:
+        if is_eph_closing:
+            pass
+        elif skip_persist:
             with ch.cond:
+                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
+                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
                 ch.hb_sig = disk_sig
                 ch.hb_last_sync = round(t, 3)
                 ch.hb_clock = clock
@@ -1041,14 +1274,17 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
                 ch.probe_verified = False
                 rec.update(probe=probe, probe_sha=probe_sha, probe_queue_shas=probe_queue_shas)
                 raw = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
-            _agent_dir().mkdir(parents=True, exist_ok=True)
-            write_atomic(sf, raw)
-            ch.saved_sig = file_sig(sf)
+            with _STATE_IO_LOCK:
+                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
+                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
+                _agent_dir().mkdir(parents=True, exist_ok=True)
+                write_atomic(sf, raw)
+                ch.saved_sig = file_sig(sf)
             with ch.cond:
                 ch.hb_sig = None
 
-        # 同步更新令牌元数据中的 os / arch / agent_ver（仅变化时写盘）
-        _update_token_meta(hid, clean_meta)
+        # 同步更新令牌元数据中的 os / arch / agent_ver（仅变化时写盘；按 token_hash 精准更新避免误改新实例令牌）
+        _update_token_meta(hid, clean_meta, token_hash=token_hash)
 
         merged_spec = _merged_probe_spec(hid, h)
 
@@ -1064,6 +1300,18 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         wake_overview, wake_projects = sync_wakes(
             prev, status, probe, events, usage, probe_specs, was_offline, stopped=stopped,
         )
+
+    eph_action: str | None = None
+    if is_eph and eph_res:
+        from . import ephemeral as EP
+        if eph_res.get("wake"):
+            wake_overview = True
+            if eph_res.get("project"):
+                wake_projects.add(str(eph_res["project"]))
+        if eph_res.get("want_stop") and not eph_res.get("closing"):
+            eph_action = "stop"
+        if eph_res.get("closing"):
+            EP.finalize_closed_agent(hid, instance_id=instance_id, token_hash=token_hash)
 
     resp = {
         "ok": True,
@@ -1081,27 +1329,36 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         "need_full_status": need_full_status,
         "need_full_probe": need_full_probe,
     }
+    if eph_action:
+        resp["action"] = eph_action
     return resp, wake_overview, wake_projects
 
 
-def _update_token_meta(hid: str, meta: dict) -> None:
+def _update_token_meta(hid: str, meta: dict, *, token_hash: str | None = None) -> None:
     os_v = str(meta.get("os") or "")[:32] or None
     arch_v = str(meta.get("arch") or "")[:32] or None
     ver_v = str(meta.get("agent_ver") or "")[:40] or None
     if not (os_v or arch_v or ver_v):
         return
-    cur = token_info(hid)
-    if not cur or (cur.get("os") == os_v and cur.get("arch") == arch_v and cur.get("agent_ver") == ver_v):
+    if token_hash is not None:
+        cur = _read_tokens()["tokens"].get(token_hash)
+    else:
+        cur = token_info(hid)
+    if not isinstance(cur, dict) or (cur.get("os") == os_v and cur.get("arch") == arch_v and cur.get("agent_ver") == ver_v):
         return
     with _edit_tokens() as d:
-        for v in d["tokens"].values():
-            if isinstance(v, dict) and v.get("host_id") == str(hid):
-                if os_v:
-                    v["os"] = os_v
-                if arch_v:
-                    v["arch"] = arch_v
-                if ver_v:
-                    v["agent_ver"] = ver_v
+        if token_hash is not None:
+            v = d["tokens"].get(token_hash)
+            targets = [v] if isinstance(v, dict) and v.get("host_id") == str(hid) else []
+        else:
+            targets = [v for v in d["tokens"].values() if isinstance(v, dict) and v.get("host_id") == str(hid)]
+        for v in targets:
+            if os_v:
+                v["os"] = os_v
+            if arch_v:
+                v["arch"] = arch_v
+            if ver_v:
+                v["agent_ver"] = ver_v
 
 
 def wake_pollers() -> None:
@@ -1114,19 +1371,29 @@ def wake_pollers() -> None:
 
 
 def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "",
-         stop_ev: threading.Event | None = None) -> dict:
-    """处理 GET /api/agent/poll：轻量长轮询等待控制指令或 put 文件更新。"""
+         stop_ev: threading.Event | None = None, instance_id: str | None = None) -> dict:
+    """处理 GET /api/agent/poll：轻量长轮询等待控制指令或 put 文件更新。
+    临时 Agent 携带 instance_id：通道被关闭或已被同名新实例接替时立即抛 401，防止旧实例偷走新实例的 pending 指令（#739）。"""
     LS.need("Agent 长轮询")
     wait_s = max(0.0, min(float(timeout), float(POLL_MAX_S)))
     ch = _chan(hid)
     deadline = time.monotonic() + wait_s
     with ch.cond:
+        if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
+            raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
         ch.pollers += 1
         try:
             while True:
+                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
+                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
                 if stop_ev is not None and stop_ev.is_set():
                     return {"ok": True, "commands": [], "has_put": False, "put_sig": ch.put_sig,
                             "server_time": round(time.time(), 3), "shutting_down": True}
+                if ch.stop_requested:
+                    cmds = list(ch.pending)
+                    ch.pending.clear()
+                    return {"ok": True, "commands": cmds, "has_put": bool(ch.put_sig and ch.put_sig != since_put_sig),
+                            "put_sig": ch.put_sig, "server_time": round(time.time(), 3), "action": "stop"}
                 if ch.pending:
                     cmds = list(ch.pending)
                     ch.pending.clear()
@@ -1144,7 +1411,7 @@ def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "",
             ch.pollers = max(0, ch.pollers - 1)
 
 
-def ack(hid: str, body: dict) -> dict:
+def ack(hid: str, body: dict, *, instance_id: str | None = None) -> dict:
     """处理 POST /api/agent/ack：接收 Agent 指令执行结果并唤醒等待中的上层调用。"""
     LS.need("Agent 指令回执")
     if not isinstance(body, dict):
@@ -1161,6 +1428,8 @@ def ack(hid: str, body: dict) -> dict:
     }
     ch = _chan(hid)
     with ch.cond:
+        if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
+            raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
         pc = ch.inflight.pop(cid, None)
         if pc is not None:
             pc.result = res
@@ -1341,7 +1610,7 @@ def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, 
         payload = {
             "host": hid,
             "deploy": deploy,
-            "standalone": caps.home[0] == "local",
+            "standalone": caps.home[0] != "shared",
             "worker_home": h["worker_home"],
             "python": h.get("python") or "python3",
             "env": env,
@@ -1416,7 +1685,7 @@ def project_init(h: dict, name: str | None, *, proj_rel: str | None = None, proj
     hid = str(h["id"])
     if name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
         return 2, f"项目目录名含非法字符：{name!r}"
-    is_local = CP.host_caps(h).home[0] == "local"
+    is_local = CP.host_caps(h).home[0] != "shared"
     readme_name = "data_root_standalone_readme.md" if is_local else "data_root_readme.md"
     try:
         readme = W.committed(readme_name)

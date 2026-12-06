@@ -1487,17 +1487,20 @@ def overview_profiles() -> dict:
         }
         hid = raw_cfg["id"]
         if raw_cfg.get("ephemeral"):
+            is_eph_agent = str(raw_cfg.get("transport") or raw_cfg.get("mode") or "").lower() == "agent"
             root = f"ephemeral/{hid}"
             st = {
-                "t": NOW - 10, "pid": 0, "host": hid, "ephemeral": True,
+                "t": NOW - 10, "pid": 5500 + len(hosts) if is_eph_agent else 0, "host": hid, "ephemeral": True,
+                **({"standalone": True} if is_eph_agent else {}),
                 "info": info, "gpu_procs": [], "overrides": [], "waiting": [], "external": [],
-                "running": [], "queues": [{"root": root, "jobs": "ephemeral", "project": "proj-a", "empty": True, "ephemeral": True}],
+                "running": [], "queues": [{"root": root, "jobs": "jobs.txt" if is_eph_agent else "ephemeral", "project": "proj-a", "empty": True, "ephemeral": not is_eph_agent}],
                 "plan": {"t": NOW - 10, "lanes": []},
                 "gpu_busy": {g["uuid"]: {"now": 45.0, "m10": 40.0, "h1": 35.0, "cov": 1800} for g in gpus},
                 "share": None, "disk": None, "storage": None, "keepalive": None, "kafight": None, "watchdogs": None, "throttle": None,
             }
             entry = {
                 "id": hid, "label": raw_cfg.get("label") or hid, "ephemeral": True,
+                **({"transport": "agent", "mode": "agent"} if is_eph_agent else {}),
                 "project": raw_cfg.get("project") or "proj-a", "instance_id": f"inst-{hid}",
                 "started_at": NOW - 3600, "ttl_end": NOW + 23 * 3600,
                 "accel": raw_cfg.get("accel"), "spec": raw_cfg.get("spec") or raw_cfg.get("accel") or "L4",

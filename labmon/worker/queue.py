@@ -577,7 +577,8 @@ def env_of(q, shared_root=None):
     Windows 下同步规范化大小写键并按 PY 注入所属环境 Path。"""
     env = dict(os.environ, QUEUE_ROOT=q["root"], LABMON_CACHE=cache_dir(q["project"]))
     if shared_root is None:
-        shared_root = "" if os.environ.get("LABMON_STANDALONE") == "1" else _C.DATA_ROOT
+        explicit = (os.environ.get("LABMON_SHARED_ROOT") or "").strip()
+        shared_root = explicit if explicit else ("" if os.environ.get("LABMON_STANDALONE") == "1" else _C.DATA_ROOT)
     _P.apply_task_env(env, q["root"], shared_root, case_insensitive=_OS.is_windows())
     if _OS.is_windows():
         env = _OS.merge_env(env, case_insensitive=True)

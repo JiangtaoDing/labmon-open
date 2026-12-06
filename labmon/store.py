@@ -1374,6 +1374,8 @@ def query_usage(
     since_t: float | None = None,
     since_s: float | None = None,
     queue: str | None = None,
+    ephemeral_only: bool = False,
+    ephemeral_queue: str = "ephemeral",
     name: str | None = None,
     timeout_inst: str | None = None,
     require_root: bool = False,
@@ -1423,6 +1425,9 @@ def query_usage(
     if queue is not None:
         clauses.append("queue = ?")
         params.append(queue)
+    elif ephemeral_only:
+        clauses.append("(queue = ? OR accel != '' OR payload LIKE '%\"eph\":1%' OR payload LIKE '%\"eph\": 1%')")
+        params.append(ephemeral_queue)
     if name is not None:
         clauses.append("n = ?")
         params.append(name)
@@ -1452,6 +1457,9 @@ def query_usage(
         except ValueError:
             continue
         if isinstance(r, dict):
+            if ephemeral_only and queue is None:
+                if r.get("queue") != ephemeral_queue and not r.get("eph"):
+                    continue
             out.append((str(h), r))
     return out
 
@@ -1525,18 +1533,33 @@ def usage_rows_by_id(ids) -> dict[int, tuple[str, dict]]:
 
 
 def colab_usage_projects(ephemeral_queue: str) -> set[str]:
-    """经 idx_usage_queue_t 索引直接查出存在 Colab 临时用量历史的项目集合（替代 ephemeral._USAGE_COLAB_CACHE）。"""
+    """查出存在 Colab 临时用量历史的项目集合（兼容推模式 queue == ephemeral_queue 与临时 Agent 模式 eph=1，#739）。"""
     migrate_usage()
     path = db_path()
     if not path.is_file():
         return set()
     with _read_conn(path) as conn:
         rows = conn.execute(
-            "SELECT DISTINCT p FROM usage "
-            "WHERE queue = ? AND p != '' AND (LOWER(host) LIKE 'colab%' OR accel != '')",
+            "SELECT DISTINCT host, p, queue, accel, payload FROM usage "
+            "WHERE p != '' AND (queue = ? OR accel != '' OR payload LIKE '%\"eph\":1%' OR payload LIKE '%\"eph\": 1%')",
             (ephemeral_queue,),
         ).fetchall()
-    return {str(r[0]).strip() for r in rows if r[0] and str(r[0]).strip()}
+    out: set[str] = set()
+    for h, p, q, accel, raw in rows:
+        ps = str(p or "").strip()
+        if not ps:
+            continue
+        is_eph_row = (q == ephemeral_queue)
+        if not is_eph_row:
+            try:
+                r = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or not r.get("eph"):
+                continue
+        if str(h or "").lower().startswith("colab") or bool(accel):
+            out.add(ps)
+    return out
 
 
 # ==============================================================================

@@ -740,11 +740,11 @@ module.exports = function register(ctx) {
     ok(reloads7 === 1, "写请求完成后空闲应自动执行 location.reload()");
   });
 
-  t("common", "hostCaps(h) 为唯一前端能力读取入口且 10 类全档案快照契约完整可渲染（#690 U2 + S5）", () => {
+  t("common", "hostCaps(h) 为唯一前端能力读取入口且 11 类全档案快照契约完整可渲染（#690 U2 + S5 + C4）", () => {
     once("DEFAULT_HOST_CAPS");
     once("hostCaps");
     const OVP = J("overview_profiles.json");
-    ok(Array.isArray(OVP.hosts) && OVP.hosts.length === 10, `全档案快照应含 10 台主机，实际 ${OVP.hosts?.length}`);
+    ok(Array.isArray(OVP.hosts) && OVP.hosts.length === 11, `全档案快照应含 11 台主机，实际 ${OVP.hosts?.length}`);
     const KEYS = ["source", "link", "ops", "runner", "home", "disk_scan", "claim", "lifetime", "deadline", "billing", "platform_ops", "tenancy", "keepalive", "pool"];
     const C = ovCtx(OVP, RR, "#/");
     // 缺省/空值安全回退到冻结默认能力对象

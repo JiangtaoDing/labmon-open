@@ -69,8 +69,9 @@ AGENT_OPS: frozenset[str] = frozenset({
 
 SSH_OPS: frozenset[str] = AGENT_OPS | frozenset({"ssh_direct"})
 
-# 推模式临时实例当前仅支持远程停止实例（#690 Q4 落地后再扩展 drain / queue_kill / job_log）
+# 推模式临时实例当前仅支持远程停止实例；临时 Agent 模式运行统一 worker，支持全部 AGENT_OPS 与远程停止实例（#690 C4 / #739）
 PUSH_OPS: frozenset[str] = frozenset({"stop"})
+EPHEMERAL_AGENT_OPS: frozenset[str] = AGENT_OPS | PUSH_OPS
 
 
 @dataclass(frozen=True)
@@ -172,11 +173,15 @@ def _derive_caps(h: dict | None, *, from_entry: bool, pool_map: dict[str, dict] 
     h = h or {}
     hid = str(h.get("id") or h.get("host_id") or "")
     if h.get("ephemeral"):
+        is_eph_agent = (
+            str(h.get("transport") or "").strip().lower() == "agent"
+            or str(h.get("mode") or "").strip().lower() == "agent"
+        )
         return HostCaps(
             source="ephemeral",
-            link="push",
-            ops=PUSH_OPS,
-            runner="external",
+            link="agent" if is_eph_agent else "push",
+            ops=EPHEMERAL_AGENT_OPS if is_eph_agent else PUSH_OPS,
+            runner="worker" if is_eph_agent else "external",
             home=("ephemeral", hid),
             disk_scan="none",
             claim=False,
@@ -301,22 +306,24 @@ def host_env(
     c = host_caps(h) if caps is None else caps
     env: dict[str, str] = {}
     is_member = c.source == "member"
+    is_eph_worker = c.source == "ephemeral" and c.runner == "worker"
     is_local = c.home[0] == "local"
-    if not is_member and h.get("ka_bin"):
+    is_non_shared = is_local or is_eph_worker
+    if not is_member and not is_eph_worker and h.get("ka_bin"):
         env["KA_BIN"] = str(h["ka_bin"])
     if h.get("data_root"):
         env["LABMON_DATA_ROOT"] = str(h["data_root"])
     if h.get("local_dir"):
         env["LABMON_LOCAL"] = str(h["local_dir"])
-    if is_member:
+    if is_member or is_eph_worker:
         env["LABMON_NO_KA"] = "1"
-    if h.get("member_restrict") or (is_local and c.tenancy in ("personal", "owner_shared", "member_auto")):
+    if h.get("member_restrict") or is_eph_worker or (is_local and c.tenancy in ("personal", "owner_shared", "member_auto")):
         env["LABMON_RESTRICT_PROJECTS"] = "1"
-    if is_local:
+    if is_non_shared:
         env["LABMON_STANDALONE"] = "1"
-        if h.get("allow_outside_root"):
+        if is_eph_worker or h.get("allow_outside_root"):
             env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
-        if h.get("user_root_prefix"):
+        if is_local and h.get("user_root_prefix"):
             env["LABMON_USER_ROOT_PREFIX"] = str(h["user_root_prefix"])
     if h.get("allow_shared_gpu"):
         env["LABMON_ALLOW_SHARED_GPU"] = "1"
@@ -573,7 +580,7 @@ def _check_deps_cross_host(caps: HostCaps, _rt: HostRuntime | None) -> tuple[boo
 
 
 def _check_gang_cross_host(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
-    if caps.runner != "worker":
+    if caps.runner != "worker" or caps.source == "ephemeral":
         return False, "临时实例不支持跨主机成组起跑（gang=）"
     if caps.home[0] != "shared":
         return False, "本机盘主机不共享集群目录，不支持跨主机成组起跑（gang=）"
@@ -595,7 +602,7 @@ def _check_pool_claim(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, st
 
 
 def _check_pool_join(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
-    if caps.runner != "worker":
+    if caps.runner != "worker" or caps.source == "ephemeral":
         return False, "临时实例不可加入共有算力池"
     if caps.link == "agent":
         return False, "出站 Agent 主机不可加入共有算力池"
@@ -643,7 +650,7 @@ def _check_deadline_admit(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool
 
 
 def _check_fair_share(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
-    if caps.runner != "worker":
+    if caps.runner != "worker" or caps.tenancy == "ephemeral":
         return False, "临时实例为个人付费算力，不计入组内公平份额"
     if caps.home[0] != "shared":
         return False, "本机盘主机不共享集群用量历史，仅在本机内做公平份额调度"
@@ -839,7 +846,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "compute_scope": FeatureSpec(
         "项目可用算力范围管控",
         "在项目「可用算力」中勾选或排除目标主机",
-        lambda c, _rt: _need_worker(c, "临时实例按项目临时启动，不通过项目可用算力范围开关控制"),
+        lambda c, _rt: (
+            (False, "临时实例按项目临时启动，不通过项目可用算力范围开关控制")
+            if (c.runner != "worker" or c.source == "ephemeral")
+            else (True, "")
+        ),
     ),
     "fleet_usage": FeatureSpec(
         "纳入组内使用记录",
@@ -926,6 +937,7 @@ CAP_PROFILE_SHORT: dict[str, str] = {
     "leased_other": "外租独立机",
     "pool_member": "算力池成员",
     "colab_ephemeral": "Colab 临时机",
+    "colab_agent": "Colab(Agent)",
 }
 
 
@@ -1160,5 +1172,25 @@ CAP_PROFILES: dict[str, CapProfile] = {
             "ttl_end": 1700086400.0,
         },
         runtime_status={"info": {"nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-C", "name": "NVIDIA L4"}]}},
+    ),
+    "colab_agent": CapProfile(
+        name="colab_agent",
+        label="Colab 临时 Agent 统一 worker 实例",
+        cfg={
+            "id": "colab-a100-1",
+            "label": "Colab A100（worker）",
+            "ephemeral": True,
+            "transport": "agent",
+            "mode": "agent",
+            "project": "proj-a",
+            "worker_home": "/tmp/labmon/colab-a100-1/labmon",
+            "data_root": "/tmp/labmon/colab-a100-1",
+            "accel": "A100",
+            "spec": "A100",
+            "cu_rate": 11.77,
+            "started_at": 1700000000.0,
+            "ttl_end": 1700086400.0,
+        },
+        runtime_status={"info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-CA", "name": "NVIDIA A100-SXM4-40GB"}]}},
     ),
 }

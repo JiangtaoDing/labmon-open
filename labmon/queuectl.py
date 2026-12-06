@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import re
 import threading
 import time
@@ -134,7 +133,8 @@ def _host_cfg_for(hid: str | None) -> dict | None:
     for h in CF.all_hosts():
         if str(h.get("id")) == str(hid):
             return h
-    return None
+    from . import ephemeral as EP
+    return EP.active_agent_host(str(hid))
 
 
 def _expand_user_prefix(tmpl: str, who: U.Ident) -> str:
@@ -341,14 +341,8 @@ def validate_new_queue_name(jobs: str) -> str:
 
 
 def external_run_dirs(data_root: str, project: str, root: str, jobs: str) -> tuple[str, str, str]:
-    """独立主机原地直跑外置运行目录（唯一实现，#422）：
-    返回 (<data_root>/runs/<project>/<slug>/state, <data_root>/runs/<project>/<slug>/logs, <slug>)，
-    其中 slug = <stem>_<hash6>（按规整后的清单全路径取 6 位摘要，避免同项目不同原地目录的同名清单撞目录）。"""
-    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", jobs[:-4]).strip("_") or "queue"
-    digest = hashlib.sha1(WP.path_key(WP.list_path(root, jobs)).encode("utf-8")).hexdigest()[:6]
-    slug = f"{stem}_{digest}"
-    base = WP.list_path(data_root, f"runs/{project}/{slug}")
-    return WP.list_path(base, "state"), WP.list_path(base, "logs"), slug
+    """独立主机与临时 Agent 主机原地直跑外置运行目录（复用唯一实现 worker.pure.external_run_dirs，#422/#739）。"""
+    return WP.external_run_dirs(data_root, project, root, jobs)
 
 
 def build_env_text(jobs: str, base_env: str | None = None, *,
@@ -1592,6 +1586,9 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             )
         hc = next((h for h in CF.active_hosts() if str(h["id"]) == hid), None)
         if hc is None:
+            from . import ephemeral as EP
+            hc = EP.active_agent_host(hid)
+        if hc is None:
             raise QueueError(404, f"主机清单中没有在用主机 {hid}")
         if CF.is_other_private_host(hc, who):
             holder = hc.get("member_holder") or CF.host_owner(hc) or "他人"
@@ -1607,15 +1604,20 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                 raise QueueError(403, f"主机 {hid} 仅限机主及已授权成员名下的项目使用，不能登记项目 {project}")
         target_hid = str(hc["id"])
         target_home = hc.get("worker_home")
-        standalone = CP.host_caps(hc).home[0] == "local"
+        hc_caps = CP.host_caps(hc)
+        standalone = hc_caps.home[0] != "shared"
         eff_pool = pool_for_target(target_hid, who=who)
         non_owner_personal = U.is_non_owner_personal(who, hc)
-        if standalone and hc.get("data_root"):
+        if hc_caps.home[0] == "local" and hc.get("data_root"):
             host_data_root = str(hc["data_root"])
             # 个人共享独立机上非机主（含被共享管理员）不受机主 allow_outside_root 豁免
             allow_outside = bool(hc.get("allow_outside_root")) and not non_owner_personal
             if not allow_outside:
                 data_root = host_data_root
+        elif hc_caps.home[0] == "ephemeral" and hc.get("data_root"):
+            # 临时 Agent 主机状态与日志统一落容器本地盘，绝不依赖 Drive FUSE 文件锁（#739）
+            host_data_root = str(hc["data_root"])
+            allow_outside = True
 
     if err := PJ.check_compute_target(project, target_hid, who=who, snap=snap):
         raise QueueError(403, err)
@@ -1906,7 +1908,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         eff_pool = pcfg or pool_for_target(th, who=who)
         check_user_root_fence(who, chosen["root"], eff_pool, hid=th, project=project)
 
-    hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None)
+    hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None) or _host_cfg_for(th)
     target_home = (hc or {}).get("worker_home") or e.get("home") or (pcfg.get("worker_home") if pcfg else None)
     if not target_home:
         raise QueueError(409, f"无法确定主机 {th} 的 worker_home，无法写入终止请求")
@@ -1964,8 +1966,8 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
         "root": target["root"], "jobs": target["jobs"], "job": job_name,
         "lines": lines, "max_bytes": JOB_LOG_MAX_BYTES,
     }
-    hc = next((h for h in CF.all_hosts() if str(h.get("id")) == target["host"]), None)
-    if hc and CP.host_caps(hc).home[0] == "local" and hc.get("data_root"):
+    hc = _host_cfg_for(target["host"])
+    if hc and CP.host_caps(hc).home[0] != "shared" and hc.get("data_root"):
         _, _, slug = external_run_dirs(str(hc["data_root"]), project, target["root"], target["jobs"])
         log_spec["data_root"] = str(hc["data_root"])
         log_spec["ext_run_rel"] = f"runs/{project}/{slug}"

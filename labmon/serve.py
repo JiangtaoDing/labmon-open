@@ -140,7 +140,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       log_events, project_host_events, records, records_sig, report, report_headers, tell, triage_report)
@@ -1314,7 +1314,7 @@ class Handler(BaseHTTPRequestHandler):
             if size < 0 or size > 16 * 1024:
                 self._json(400 if size < 0 else 413, {"error": "推送请求体长度无效或超过 16 KiB 上限"})
                 return False
-        if path == "/api/ephemeral/push":
+        if path in ("/api/ephemeral/push", "/api/ephemeral/register"):
             try:
                 size = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -1392,8 +1392,27 @@ class Handler(BaseHTTPRequestHandler):
                 if hid:
                     U.need_host_manage(who, hid)
                 return True
+            if sub in ("stop", "limit") and hid:
+                eph = EP.active_agent_host(hid)
+                if eph is not None and U.owns(who, str(eph.get("project") or "")):
+                    return True
             U.need_external_host(who, hid)
             return True
+        if r.own == "drain":                           # drain/undrain 双路径鉴权（#739）：管理员要求 admin 作用域+need_host_manage，普通用户仅限本人项目的活跃临时 Agent 主机
+            body = self._body()
+            if body is None:
+                return False
+            hid = str(body.get("target") or "").strip()
+            if who.role == "admin":
+                if "admin" not in who.scopes:
+                    raise U.Denied(403, "这个令牌没有「管理员」权限：请使用管理员令牌（labmon login --admin）")
+                if hid:
+                    U.need_host_manage(who, hid)
+                return True
+            eph = EP.active_agent_host(hid) if hid else None
+            if eph is not None and U.owns(who, str(eph.get("project") or "")):
+                return True
+            raise U.Denied(403, "这件事只有管理员能做（普通用户仅可 drain 本人项目的临时 Agent 主机）")
         if r.own == "fleet_manage":                    # 组员服务器切换接入调度 / 仅监控（#224）：持有人本人或具平台操作许可的管理员
             if who.role == "admin":
                 if not U.can_ops(who, self.entry):
@@ -1439,7 +1458,7 @@ class Handler(BaseHTTPRequestHandler):
                     return None
                 if _uh_cache[0] is None:
                     _uh_cache[0] = {str(h.get("id")): h for h in user_hosts() if h.get("id")}
-                return _uh_cache[0].get(hid_chk)
+                return _uh_cache[0].get(hid_chk) or EP.active_agent_host(hid_chk)
 
             def _own_projs() -> set[str]:
                 if _adm_projs_cache[0] is None:
@@ -1453,7 +1472,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     hc_t = _hcfg(hid_t)
                     t_home = hc_t.get("worker_home") if hc_t else None
-                    t_sa = bool(hc_t and CP.host_caps(hc_t).home[0] == "local")
+                    t_sa = bool(hc_t and CP.host_caps(hc_t).home[0] != "shared")
                 try:
                     QCTL.check_cross_project(root_t, jobs_t, pid_t, snap_t, home=t_home, host=hid_t, standalone=t_sa)
                 except QCTL.QueueError as e:
@@ -1983,8 +2002,15 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 timeout = float(AG.POLL_MAX_S)
             try:
-                out = AG.poll(who.host_id, timeout=timeout, since_put_sig=(qs.get("put_sig") or "").strip(),
-                              stop_ev=self.board.shutdown_ev)
+                out = AG.poll(
+                    who.host_id,
+                    timeout=timeout,
+                    since_put_sig=(qs.get("put_sig") or "").strip(),
+                    stop_ev=self.board.shutdown_ev,
+                    instance_id=who.instance_id,
+                )
+            except U.Denied as x:
+                return self._json(x.code, {"error": x.msg})
             except ConfigError as x:
                 return self._json(409, {"error": str(x), "standby": True})
             if out.get("shutting_down") or self.board.shutdown_ev.is_set():
@@ -2633,7 +2659,12 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"算力池：{out['msg']}（{who.name}）")
                 return self._json(200, out)
             if act == "agent/sync":
-                res, wake_ov, wake_ps = AG.sync(who.host_id, body)
+                res, wake_ov, wake_ps = AG.sync(
+                    who.host_id,
+                    body,
+                    instance_id=who.instance_id,
+                    token_hash=who.token_hash,
+                )
                 if wake_ov:
                     self.board.overview.wake.set()
                 for pid in wake_ps:
@@ -2641,7 +2672,7 @@ class Handler(BaseHTTPRequestHandler):
                         p.wake.set()
                 return self._json(200, res)
             if act == "agent/ack":
-                res = AG.ack(who.host_id, body)
+                res = AG.ack(who.host_id, body, instance_id=who.instance_id)
                 return self._json(200, res)
             if act == "hosts/external":
                 out = EH.add_external(body, who, base_url=self._req_base_url())
@@ -2686,6 +2717,14 @@ class Handler(BaseHTTPRequestHandler):
             if act == "ephemeral/push":
                 res, wake = EP.push(body, who=who.name, who_role=who.role)
                 pid = res.pop("project", None)
+                if wake:
+                    if pid and (p := self.board.projects.get(pid)):
+                        p.wake.set()
+                    self.board.overview.wake.set()
+                return self._json(200, res)
+            if act == "ephemeral/register":
+                res, wake = EP.register_agent(body, who=who.name, who_role=who.role)
+                pid = res.get("project")
                 if wake:
                     if pid and (p := self.board.projects.get(pid)):
                         p.wake.set()
@@ -2972,7 +3011,7 @@ class Handler(BaseHTTPRequestHandler):
                         U.need_host(who, h)
             allowed = None
             if who.role != "admin" and verb == "pause" and now and not hosts:
-                allowed = [str(h["id"]) for h in own_hosts(who) if U.may_host(who, str(h["id"]))]
+                allowed = [str(h["id"]) for h in A.controllable_hosts_for_project(who, s("target"))]
             r, what = A.override(verb, s("target"), hosts or None, num("until"), now, immediate_hosts=allowed,
                                  by=who.name, check=self.guard, own=who.role != "admin", who=who), f"{verb} {s('target')}"
         elif act == "project/init":
@@ -3502,8 +3541,8 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
             if frm and frm != to:
                 frm_h = known.get(frm)
                 frm_dom = _domain(frm, it)
-                if (to_h and CP.host_caps(to_h).home[0] == "local") or (frm_h and CP.host_caps(frm_h).home[0] == "local"):
-                    raise ConfigError(f"不能跨独立主机搬登记（{frm} 与 {to} 不共享 worker 目录）")
+                if (to_h and CP.host_caps(to_h).home[0] != "shared") or (frm_h and CP.host_caps(frm_h).home[0] != "shared"):
+                    raise ConfigError(f"不能跨独立或临时主机搬登记（{frm} 与 {to} 不共享 worker 目录）")
                 if frm_dom and to_dom and frm_dom != to_dom:
                     raise ConfigError(f"不能跨不同 worker 目录搬登记（{frm} 与 {to} 不在同一块共享盘）")
             non_owner_mv = bool(
@@ -3671,7 +3710,7 @@ OPEN = ""
 AGENT = "__agent__"   # 出站 HTTPS Agent 专用鉴权（#402）：走 agent.auth，绑定单台 host_id，与用户会话/令牌彻底隔离
 # own（#167，Handler._own）：普通用户的这个请求按什么核。path 地址里的项目要是他的；new 同 path，还没登记的也放（第一次推就登记）；
 # body 请求体的 project；worker、override、init、wait、reg 见 _own；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
-OWN = ("path", "new", "body", "report", "worker", "worker_ctrl", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "ephemeral_cleanup", "queue")
+OWN = ("path", "new", "body", "report", "worker", "worker_ctrl", "drain", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "ephemeral_cleanup", "queue")
 _R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False: Route(m, re.compile(p), scope, admin, lan, own, ops)   # noqa: E731
 # 看板服务的路由表（#160）：每条路由要什么权限只在这里写；Handler._allow 按它调 users.check。
 # 没登记的路径 GET 按 read、POST 与 PUT 按管理员的 admin（新写路由忘了登记时从严）。平台操作由 ops 核对账号入口许可；部署等纯内网路由用 lan。
@@ -3687,6 +3726,7 @@ ROUTES = [
     _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True),   # 部署脚本核对通过后推进为已部署并告诉报告人（#657）
     _R("POST", r"/api/notify/send", "project", own="body"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
     _R("POST", r"/api/ephemeral/push", "project", own="body"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
+    _R("POST", r"/api/ephemeral/register", ("project", U.ACCOUNT), own="body"),  # 临时 Agent 统一 worker 实例注册与受限令牌颁发（#690 C4 / #739）
     _R("GET", r"/api/ephemeral/colab", "read"),                         # 个人 Colab 额度摘要读取（#281，仅本人）
     _R("GET", r"/api/ephemeral/usage", "read"),                         # 临时主机近期用量汇总（#395，严格按项目权限过滤）
     _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）
@@ -3711,7 +3751,7 @@ ROUTES = [
     _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host"),
     _R("POST", r"/api/override/(pause|resume|focus|unfocus)", "project", own="override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
-    _R("POST", r"/api/override/(drain|undrain)", "admin", admin=True),
+    _R("POST", r"/api/override/(drain|undrain)", ("admin", "project", U.ACCOUNT), own="drain"),
     _R("POST", r"/api/(borrow|host/return|host/restore)", "admin", admin=True, ops=True),   # 借用与借来的还：会 ssh 到组内服务器
     _R("POST", r"/api/wait", "project", own="wait"),                   # labmon wait 的长轮询（waits.wait）
     _R("POST", r"/api/project/init", "project", own="init"),

@@ -490,7 +490,7 @@ def host_owner(h: dict | None) -> str | None:
     - 非借用独立主机（is_standalone）：取 h["owner"]（小写）；
     - 其余（公共集群机、借用机、未填 owner 的公共固定独立机）：返回 None。
     配置态与 overview._host_entry() 快照态 100% 等价。"""
-    if not h:
+    if not h or h.get("ephemeral"):
         return None
     if _is_member_host(h):
         return member_owner(h)
@@ -501,9 +501,9 @@ def host_owner(h: dict | None) -> str | None:
 
 def is_personal_host(h: dict | None) -> bool:
     """判断主机 h 是否属于个人主机（所有权与管理权的唯一判定，#481）：
-    自动接入组员服务器（member_auto）或填了 owner 的非借用独立主机。
+    自动接入组员服务器（member_auto）或填了 owner 的非借用独立主机（不含临时主机 ephemeral）。
     配置态与 overview._host_entry() 快照态 100% 等价（不依赖 users 或 user_root_prefix）。"""
-    if not h:
+    if not h or h.get("ephemeral"):
         return False
     return _is_member_host(h) or (is_standalone(h) and not h.get("borrow") and bool(host_owner(h)))
 
@@ -864,9 +864,9 @@ def host_users(h: dict | None) -> list[str]:
 
 def is_public_standalone(h: dict | None) -> bool:
     """判定是否为公共固定独立主机（唯一实现，#423/#481）：
-    独立主机、非借用、非自动接入组员服务器，且 owner 留空（凡填了 owner 的独立机一律为个人独立主机）。
+    独立主机、非临时主机、非借用、非自动接入组员服务器，且 owner 留空（凡填了 owner 的独立机一律为个人独立主机）。
     配置态与 overview._host_entry() 快照态 100% 等价。"""
-    if not h or not is_standalone(h) or h.get("borrow") or _is_member_host(h):
+    if not h or h.get("ephemeral") or not is_standalone(h) or h.get("borrow") or _is_member_host(h):
         return False
     return not host_owner(h)
 

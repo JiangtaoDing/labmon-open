@@ -1237,6 +1237,10 @@ def may_host(who: Ident, hid: str) -> bool:
         return bool(p) and member(who, p["id"])
     if any(str(h.get("id")) == str(hid) and who.name.lower() in host_users(h) for h in user_hosts()):
         return True
+    from . import ephemeral as EP
+    eph = EP.active_agent_host(str(hid))
+    if eph is not None:
+        return owns(who, str(eph.get("project") or ""))
     try:
         return str(hid) in user_pool_hosts(who)
     except ConfigError:
@@ -1323,11 +1327,14 @@ def is_external_host(h: dict | None) -> bool:
 
 def can_manage_host(who: Ident | None, h: dict | None) -> bool:
     """主机管理权唯一判定（管理权与使用权彻底解耦，#481）：
+    - 临时 Agent 主机（source == 'ephemeral'）：项目主人或管理员可管理；
     - 个人主机（is_personal_host，含已共享的个人独立机与 member_auto）：严格仅机主本人（host_owner == who.name）可管理，
       即便管理员被机主显式列入 users 白名单也一律无管理权；
     - 非个人主机（公共固定独立机、集群机、借用机）：仅管理员可管理。"""
     if who is None:
         return True
+    if h is not None and CP.host_caps(h).source == "ephemeral":
+        return who.role == "admin" or owns(who, str(h.get("project") or ""))
     if is_personal_host(h):
         return _is(host_owner(h), who.name)
     return who.role == "admin"
@@ -1346,8 +1353,12 @@ def is_non_owner_personal(who: Ident | str | None, h: dict | None) -> bool:
 
 def can_host_project(who: Ident | None, h: dict | None, pid: str, *, own_projs: set[str] | None = None) -> bool:
     """who 在主机 h 上是否允许操作项目 pid（唯一判定，#481）：
+    - 临时 Agent 主机（source == 'ephemeral'）：严格只允许操作该实例所属单个项目（含管理员亦禁止跨项目混跑）；
     - 非个人主机、who 为 None 或 who 为该机机主本人：返回 True；
     - who 为该个人主机的非机主使用者（含被共享管理员）：仅当 pid 归属 who 本人项目（管理员为 admin_projects，普通用户为 access.projects）返回 True。"""
+    if h is not None and CP.host_caps(h).source == "ephemeral":
+        ep_pid = str(h.get("project") or "")
+        return bool(pid) and str(pid) == ep_pid and (who is None or who.role == "admin" or owns(who, ep_pid))
     if who is None or not is_non_owner_personal(who, h):
         return True
     allowed = own_projs if own_projs is not None else (admin_projects(who) if who.role == "admin" else access(who).projects)
@@ -1357,20 +1368,31 @@ def can_host_project(who: Ident | None, h: dict | None, pid: str, *, own_projs: 
 def need_host_project(who: Ident | None, hid: str, pid: str, *, host_cfg: dict | None = None,
                       own_projs: set[str] | None = None,
                       msg: str = "在他人共享的个人主机上只能操作你自己名下的项目") -> None:
-    """在他人共享的个人主机上，强制要求操作对象 pid 归属 who 本人项目（复用 can_host_project，唯一实现，#481）。
-    非个人主机或机主本人不额外限制。"""
+    """在他人共享的个人主机或单项目临时主机上，强制要求操作对象 pid 归属合法项目（复用 can_host_project，唯一实现，#481/#739）。
+    非个人常驻主机或机主本人不额外限制。"""
     if who is None:
         return
     h = host_cfg if host_cfg is not None else next((x for x in user_hosts() if str(x.get("id")) == str(hid)), None)
+    if h is None:
+        from . import ephemeral as EP
+        h = EP.active_agent_host(str(hid))
     if not can_host_project(who, h, pid, own_projs=own_projs):
+        if h is not None and CP.host_caps(h).source == "ephemeral":
+            raise Denied(403, f"临时主机 {hid} 仅归属项目 {h.get('project')}，禁止操作其他项目")
         raise Denied(403, msg)
 
 
 def need_host_manage(who: Ident, hid: str) -> None:
-    """要求 who 对主机 hid 拥有管理权（worker start/stop/limit、整机 drain/undrain、host return/restore 共用，#481）：
-    个人主机严格仅放行 owner 本人（含被共享管理员在内一律 403）；非个人主机仅放行管理员。"""
+    """要求 who 对主机 hid 拥有管理权（worker start/stop/limit、整机 drain/undrain、host return/restore 共用，#481/#739）：
+    临时 Agent 主机放行项目主人与管理员；个人主机严格仅放行 owner 本人（含被共享管理员在内一律 403）；非个人主机仅放行管理员。"""
     raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
     if raw is None:
+        from . import ephemeral as EP
+        eph = EP.active_agent_host(str(hid))
+        if eph is not None:
+            if not can_manage_host(who, eph):
+                raise Denied(403, f"临时主机 {hid} 不属于你的项目，无权管理")
+            return
         if who.role != "admin":
             raise Denied(403, f"主机 {hid} 不属于你管理")
         return

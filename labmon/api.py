@@ -137,6 +137,13 @@ def _host_state_text(raw: dict, se: dict | None) -> str:
 def _ephemeral_state_text(e: dict) -> str:
     if e.get("want_stop"):
         return "停止中"
+    ec = caps_of_entry(e)
+    if ec.runner == "worker":
+        if not worker_on(e):
+            return "在线 · worker 未运行"
+        st = e.get("status") if isinstance(e.get("status"), dict) else {}
+        if any(isinstance(o, dict) and o.get("kind") == "drain" for o in (st.get("overrides") or ())):
+            return "在线 · 排空中"
     ph = str(e.get("phase") or "").strip().lower()
     if ph == "staging":
         return "在线 · 准备中"
@@ -387,12 +394,34 @@ def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: fl
     """普通用户查看具体单机 `labmon worker status <主机>` 的脱敏视图（#444）：
     从全局快照取状态并复用唯一实现 `worker.cli.format_status(..., projects=projects)`。"""
     snap = snap or {}
-    e = next((x for x in snap.get("hosts") or [] if str(x.get("id")) == str(hid) and caps_of_entry(x).source != "ephemeral"), None)
+    e = next((x for x in snap.get("hosts") or [] if str(x.get("id")) == str(hid) and caps_of_entry(x).runner == "worker"), None)
     if e is None:
         return f"worker：暂无快照状态（主机 {hid} 等待看板采集）\n"
     if e.get("error"):
         return f"worker：连不上（{e['error']}）\n"
     return format_status(e.get("status") or {}, up=worker_on(e), projects=projects, now=now)   # 慢的（#599）进程在：写运行中，状态时刻看得出旧
+
+
+def controllable_hosts_for_project(who: U.Ident | None, project: str, *, may=None) -> list[dict]:
+    """返回 who 可对项目 project 下发即时控制或历史水印的全部活跃主机（常驻 own_hosts + 该项目在线临时 Agent，唯一实现，#739）。"""
+    from . import ephemeral as EP
+    own_p = (U.admin_projects(who) if who.role == "admin" else U.access(who).projects) if who is not None else None
+    seen: set[str] = set()
+    out: list[dict] = []
+    for h in list(own_hosts(who)) + EP.active_agent_hosts():
+        hid = str(h.get("id") or "")
+        if not hid or hid in seen:
+            continue
+        seen.add(hid)
+        if may is not None:
+            if not may(hid):
+                continue
+        elif who is not None and who.role != "admin" and not U.may_host(who, hid):
+            continue
+        if not U.can_host_project(who, h, project, own_projs=own_p):
+            continue
+        out.append(h)
+    return out
 
 
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
@@ -429,12 +458,7 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                 if exp_ids:
                     hs = exp_ids
                 else:
-                    own_p = (U.admin_projects(who) if who.role == "admin" else U.access(who).projects) if who is not None else None
-                    hs = [
-                        str(h["id"]) for h in own_hosts(who)
-                        if (who is None or who.role == "admin" or U.may_host(who, str(h["id"])))
-                        and U.can_host_project(who, h, target, own_projs=own_p)
-                    ]
+                    hs = [str(h["id"]) for h in controllable_hosts_for_project(who, target)]
                 tgt = target
                 if action == "add" and (bad := unknown_project(tgt, require=True)):
                     o.err(f"[labmon] {bad}")
@@ -648,9 +672,9 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     add_pool = target_pool
                     t_home, t_sa = target_pool.get("worker_home"), False
                 else:
-                    add_host_cfg = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None)
+                    add_host_cfg = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None) or EP.active_agent_host(str(hid))
                     t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
-                    t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] == "local")
+                    t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared")
                 QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
             QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project)
             uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid, project=project)
@@ -679,7 +703,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     jobs=rest[1],
                     project=project,
                     home=(rm_home if dom else add_pool.get("worker_home") if add_pool else (add_host_cfg.get("worker_home") if add_host_cfg else None)),
-                    standalone=False if want_pool else bool(add_host_cfg and host_caps(add_host_cfg).home[0] == "local"),
+                    standalone=False if want_pool else bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared"),
                     label=(DOMAIN_LABEL if dom else add_pool["label"] if add_pool else ((add_host_cfg.get("label") if add_host_cfg else None) or hid)),
                     is_pool=want_pool,
                     pool_id=(DOMAIN if dom else add_pool["id"] if add_pool else None),
@@ -712,10 +736,8 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
         return o.done(3)
     try:
         if hid == "all":
-            pool_hosts = own_hosts(who)
-            own_p = (U.admin_projects(who) if who.role == "admin" else U.access(who).projects) if who is not None else None
-            cands = [h for h in pool_hosts if may is None or may(str(h["id"]))]
-            targets = [h for h in cands if U.can_host_project(who, h, proj, own_projs=own_p)]
+            cands = [h for h in own_hosts(who) if may is None or may(str(h["id"]))]
+            targets = controllable_hosts_for_project(who, proj, may=may)
             if not targets:
                 if cands:
                     raise U.Denied(403, "在他人共享的个人主机上只能操作你自己名下的项目")
@@ -777,9 +799,13 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
 
 
 def home_text(hid: str, may=None, *, who: U.Ident | None = None) -> str:
-    """worker status 末尾那一行：独立主机注明独立；共享盘主机列出与它共用 worker 目录的在用主机（管理员默认排除他人 member_auto）；只有它自己时为空。may 同 worker。"""
+    """worker status 末尾那一行：独立/临时主机注明独立；共享盘主机列出与它共用 worker 目录的在用主机（管理员默认排除他人 member_auto）；只有它自己时为空。may 同 worker。"""
     act = active_hosts()
     me = next((h for h in act if str(h["id"]) == hid), None)
+    if me is None:
+        me = EP.active_agent_host(hid)
+    if me and host_caps(me).home[0] == "ephemeral":
+        return f"  临时 Agent 主机（不共享集群盘；容器本地盘目录 {me['data_root']}）\n"
     if me and host_caps(me).home[0] == "local":
         return f"  独立主机（不共享集群盘；工作根目录 {me['data_root']}）\n"
     peer_pool = [h for h in act if str(h["id"]) == str(hid) or not is_other_private_host(h, who)] if (who is None or who.role == "admin") else act

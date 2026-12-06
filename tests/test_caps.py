@@ -19,133 +19,133 @@ from labmon import projects as PJ
 
 T0 = 1765000000.0
 
-# 显式能力矩阵期望：CAP_PROFILES 的 10 个档案 × FEATURE_NEEDS 全部 24 项功能。
+# 显式能力矩阵期望：CAP_PROFILES 的 11 个档案 × FEATURE_NEEDS 全部 25 项功能。
 # 元测试强制要求：新增 FEATURE_NEEDS 项或新增 CAP_PROFILES 档案都必须在此表补全期望，防遗漏。
 EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
     "queue": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "deps_local": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "deps_cross_host": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "needs_local": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "gang_local": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "gang_cross_host": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": False, "pool_member": False, "colab_ephemeral": False,
+        "leased_other": False, "pool_member": False, "colab_ephemeral": False, "colab_agent": False,
     },
     "pool_claim": {
         "scm_self": True, "member_auto": False, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": False, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": False, "pool_member": True, "colab_ephemeral": False, "colab_agent": False,
     },
     "pool_join": {
         "scm_self": True, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": False, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": False, "pool_member": True, "colab_ephemeral": False, "colab_agent": False,
     },
     "pause": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "job_kill": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "job_retry": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "job_log": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "admit_resource": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "deadline_admit": {
         "scm_self": False, "member_auto": False, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": True, "pool_member": False, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": False, "colab_ephemeral": False, "colab_agent": True,
     },
     "fair_share": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": False, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": False, "pool_member": True, "colab_ephemeral": False, "colab_agent": False,
     },
     "platform_renew": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": False, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": False, "pool_member": True, "colab_ephemeral": False, "colab_agent": False,
     },
     "lease_remind": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": True,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": True, "colab_agent": True,
     },
     "keepalive": {
         "scm_self": True, "member_auto": False, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": False, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": False, "pool_member": True, "colab_ephemeral": False, "colab_agent": False,
     },
     "disk_scan_shared": {
         "scm_self": True, "member_auto": False, "guest_borrow": False, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": False, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": False, "pool_member": True, "colab_ephemeral": False, "colab_agent": False,
     },
     "disk_scan_work": {
         "scm_self": False, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": False, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": False, "colab_ephemeral": False, "colab_agent": False,
     },
     "worker_ctrl": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": True,
     },
     "compute_scope": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": False,
     },
     "fleet_usage": {
         "scm_self": True, "member_auto": False, "guest_borrow": False, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": False,
     },
     "task_env": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
-        "leased_other": True, "pool_member": True, "colab_ephemeral": True,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": True, "colab_agent": True,
     },
     "gpu_idle_tight": {
         "scm_self": False, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": False, "pool_member": False, "colab_ephemeral": True,
+        "leased_other": False, "pool_member": False, "colab_ephemeral": True, "colab_agent": True,
     },
 }
 
@@ -407,6 +407,25 @@ class HostCapsTest(unittest.TestCase):
         self.assertEqual(CP.caps_of_entry(e), prof_caps)
         self.assertEqual(CP.host_runtime(e), CP.HostRuntime(os="linux", accel="cuda"))
 
+        # 真实上游 ephemeral.register_agent → ephemeral.overview_hosts 与 CAP_PROFILES["colab_agent"] 能力严格等价（#739）
+        EP.register_agent({
+            "host_id": "colab-a100-1",
+            "label": "Colab A100（worker）",
+            "project": "proj-a",
+            "instance_id": "inst-ag-1",
+            "started_at": T0 - 60,
+            "accel": "A100",
+            "cu_rate": 11.77,
+            "worker_home": "/tmp/labmon/colab-a100-1/labmon",
+            "data_root": "/tmp/labmon/colab-a100-1",
+        }, who="admin", t=T0)
+        entries2, _ = EP.overview_hosts([{"id": "proj-a", "title": "A"}], {}, {}, T0 + 1)
+        e_ag = next(x for x in entries2 if x["id"] == "colab-a100-1")
+        prof_ag_caps = CP.host_caps(dict(CP.CAP_PROFILES["colab_agent"].cfg))
+        self.assertEqual(CP.caps_of_entry(e_ag), prof_ag_caps)
+        self.assertEqual(CP.supports(prof_ag_caps, "queue_ops:queue_add"), (True, ""))
+        self.assertEqual(CP.supports(prof_ag_caps, "queue_ops:stop"), (True, ""))
+
     def test_host_tags_order_limit_and_default_empty(self):
         """Q11：服务端 host_tags 顺序固定、最多 4 个、常见默认“共享盘常驻自用机”返回 []。"""
         order_idx = {k: i for i, k in enumerate(CP.TAG_ORDER)}
@@ -649,7 +668,16 @@ class HostCapsTest(unittest.TestCase):
                 cfg = CF.host_defaults(cfg)
             with self.subTest(profile=pname):
                 got = CP.host_env(cfg)
-                self.assertEqual(got, legacy_env(cfg))
+                if pname == "colab_agent":
+                    self.assertEqual(got, {
+                        "LABMON_DATA_ROOT": "/tmp/labmon/colab-a100-1",
+                        "LABMON_NO_KA": "1",
+                        "LABMON_RESTRICT_PROJECTS": "1",
+                        "LABMON_STANDALONE": "1",
+                        "LABMON_ALLOW_OUTSIDE_ROOT": "1",
+                    })
+                else:
+                    self.assertEqual(got, legacy_env(cfg))
 
                 # host_env_sh 与 host_env 一致（无 ~/ 路径时 shlex.split 逐项相等）
                 sh_str = CP.host_env_sh(cfg)
@@ -659,10 +687,10 @@ class HostCapsTest(unittest.TestCase):
                 )
                 self.assertEqual(sh_str, expected_sh)
 
-                if not cfg.get("ephemeral"):
+                if not cfg.get("ephemeral") or pname == "colab_agent":
                     payload = AG._host_cfg_payload(cfg)
                     self.assertEqual(payload["worker_env"], got)
-                    self.assertEqual(payload["standalone"], CF.is_standalone(cfg))
+                    self.assertEqual(payload["standalone"], CP.host_caps(cfg).home[0] != "shared")
                     self.assertNotIn("member_auto", payload)
                     self.assertEqual(payload["restrict_projects"], "LABMON_RESTRICT_PROJECTS" in got)
 
@@ -1110,8 +1138,8 @@ class BackendCapsMigrationIntegrationTest(unittest.TestCase):
                 for pname, e in entries.items():
                     c = CP.caps_of_entry(e)
                     with self.subTest(step="disk", profile=pname):
-                        # _shared_hosts 仅排除本机工作盘（home[0] == "local"）
-                        self.assertEqual(e["id"] in shared_ids, c.home[0] != "local")
+                        # _shared_hosts 仅纳入共享集群盘主机（home[0] == "shared"，排除独立本机盘与临时盘，#739）
+                        self.assertEqual(e["id"] in shared_ids, c.home[0] == "shared")
                         wd = DK.host_work_disk(e, hc_map.get(e["id"]), t=1700001000.0)
                         if c.home[0] == "local":
                             self.assertIsNotNone(wd)
@@ -1311,7 +1339,7 @@ class BackendCapsMigrationIntegrationTest(unittest.TestCase):
                 )
                 r = subprocess.run(["node"], input=probe_js, capture_output=True, text=True, timeout=20)
                 self.assertEqual(r.returncode, 0, f"前端 10 档案单源校验失败：\n{r.stderr}\n{r.stdout}")
-                self.assertIn("OK:10", r.stdout)
+                self.assertIn(f"OK:{len(CP.CAP_PROFILES)}", r.stdout)
             finally:
                 if old_state is None:
                     os.environ.pop("LABMON_STATE", None)

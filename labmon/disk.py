@@ -263,14 +263,23 @@ def whose(cfg: dict | None, hosts: list[dict]):
 
 
 def _is_local_host(e: dict | None, hcfg: dict | None = None) -> bool:
-    """按唯一能力模型判定主机是否使用本机工作盘（配置态与快照态合并兜底）。"""
-    return CP.caps_of_entry(e).home[0] == "local" or (bool(hcfg) and CP.host_caps(hcfg).home[0] == "local")
+    """按唯一能力模型判定主机是否使用常驻本机工作盘（home[0] == 'local'，配置态与快照态合并兜底）。"""
+    return (bool(e) and CP.caps_of_entry(e).home[0] == "local") or (bool(hcfg) and CP.host_caps(hcfg).home[0] == "local")
+
+
+def _is_shared_host(e: dict | None, hcfg: dict | None = None) -> bool:
+    """按唯一能力模型判定主机是否挂载共享集群盘（仅 home[0] == 'shared'，同时排除独立本机盘与临时实例盘，#739）。"""
+    if e and CP.caps_of_entry(e).home[0] != "shared":
+        return False
+    if hcfg and CP.host_caps(hcfg).home[0] != "shared":
+        return False
+    return bool(e or hcfg)
 
 
 def _shared_hosts(hosts: list[dict], hc: dict | None = None) -> list[dict]:
-    """筛出非独立（共享集群盘）主机，防止独立主机本地盘混入集群「共享盘」容量与历史曲线。"""
+    """筛出共享集群盘主机，防止独立本机盘与临时实例盘混入集群「共享盘」容量与历史曲线。"""
     hc = {h["id"]: h for h in active_hosts()} if hc is None else hc
-    return [e for e in hosts if not _is_local_host(e, hc.get(e.get("id")))]
+    return [e for e in hosts if _is_shared_host(e, hc.get(e.get("id")))]
 
 
 def _df(hosts: list[dict], ix: dict) -> dict | None:

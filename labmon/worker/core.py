@@ -164,7 +164,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return bool(getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False))
 
     def shared_root(self):
-        """当前主机对任务可见的共享盘根路径（唯一口径，#721）：独立本机盘主机返回空串，共享盘主机返回 DATA_ROOT。"""
+        """当前主机对任务可见的共享盘根路径（唯一口径，#721/#739）：
+        显式指定 LABMON_SHARED_ROOT（如 Colab 临时 Agent 的 --drive-root）时优先返回，保留本地盘 worker 状态隔离；
+        否则独立本机盘主机返回空串，共享盘主机返回 DATA_ROOT。"""
+        explicit = (os.environ.get("LABMON_SHARED_ROOT") or "").strip()
+        if explicit:
+            return explicit
         return "" if (getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False)) else _C.DATA_ROOT
 
     def allow_shared_gpu(self):

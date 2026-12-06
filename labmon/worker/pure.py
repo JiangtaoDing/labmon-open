@@ -264,6 +264,40 @@ def standalone_project_root(root, data_root, user_root_prefix=None):
     return base + sep + sep.join(sub)
 
 
+def external_run_dirs(data_root, project, root, jobs):
+    """独立主机与临时 Agent 主机原地直跑外置运行目录（唯一实现，#422/#739）：
+    返回 (<data_root>/runs/<project>/<slug>/state, <data_root>/runs/<project>/<slug>/logs, <slug>)，
+    其中 slug = <stem>_<hash6>（按规整后的清单全路径取 6 位 sha1 摘要，避免同名清单撞目录且与 queue log 访问围栏 100% 一致）。"""
+    j_str = str(jobs or "")
+    stem_src = j_str[:-4] if j_str.lower().endswith(".txt") else j_str
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem_src).strip("_") or "queue"
+    digest = hashlib.sha1(path_key(list_path(root, j_str)).encode("utf-8")).hexdigest()[:6]
+    slug = "%s_%s" % (stem, digest)
+    base = list_path(data_root, "runs/%s/%s" % (project, slug))
+    return list_path(base, "state"), list_path(base, "logs"), slug
+
+
+def detect_started_at(now=None):
+    """估算容器/临时实例真实启动时刻（唯一实现，供 labmon_ephemeral 与 labmon_agent 共用，#739）：
+    优先读 Linux 容器 /proc/1 ctime，其次 /proc/uptime，失败回退当前时刻。"""
+    cur = time.time() if now is None else float(now)
+    try:
+        st = os.stat("/proc/1")
+        ct = float(st.st_ctime)
+        if 0 < cur - ct < 30 * 86400:
+            return round(ct, 3)
+    except OSError:
+        pass
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as fh:
+            up = float(fh.readline().split()[0])
+        if 0 <= up < 30 * 86400:
+            return round(cur - up, 3)
+    except (OSError, ValueError, IndexError):
+        pass
+    return round(cur, 3)
+
+
 # ---------- 文件签名与 JSONL ----------
 def file_sig(path, *, strict=False):
     """文件变没变的签名 (inode, 修改时刻纳秒, 大小)。按文件缓存读出内容的都拿它比：
