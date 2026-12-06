@@ -687,6 +687,9 @@ def project() -> dict:
               "loadavg": [1.0, 1.0, 1.0], "cpu_pct": 3.0, "mounts": [], "checks": [], "borrow": None,
               "pool_id": "a6000", "pool_label": "A6000 共有池"},
              {"id": "pool", "label": "算力池", "pool": True, "ok": True, "error": None}]        # 算力池（collect._hosts 的 pool）：一张小卡
+    for h in hosts:
+        if not h.get("pool"):
+            _with_caps(h, pool_label=h.get("pool_label"))
     hist = []
     for k in range(144):
         t = NOW - (144 - k) * 300
@@ -876,8 +879,8 @@ def project_events_evil() -> dict:
 def project_sparse() -> dict:
     """探针失败、没有上次数据的主机，已归还的主机，缺清单的车道（raw 为空），没有任务、没有计划项、没有本机、暂时没实验。"""
     return {"schema": 2, "id": "proj-a", "title": "Alpha 实验", "generated": NOW, "refresh": 60, "interval": 120,
-            "hosts": [{"id": "srv-c", "label": "srv-c", "ok": False, "error": "探针超时", "borrow": None, "stale": False, "last_ok": None},
-                      {"id": "srv-r", "label": "srv-r", "ok": False, "returned": NOW - 6 * 86400, "error": "已归还"}],
+            "hosts": [_with_caps({"id": "srv-c", "label": "srv-c", "ok": False, "error": "探针超时", "borrow": None, "stale": False, "last_ok": None}),
+                      _with_caps({"id": "srv-r", "label": "srv-r", "ok": False, "returned": NOW - 6 * 86400, "error": "已归还"})],
             "lanes": [{"id": "auto:q9/q9", "label": "车道 1", "host": "srv-c", "type": "gpu_queue", "stale": True, "root": "/data/me/proj-a/q9", "queue": "jobs/q9.txt",
                        "missing": True, "alive": False, "total": 0, "done": 0, "unfinished": 0},
                       {"id": "auto:r1/r1", "label": "车道 1", "host": "srv-r", "type": "gpu_queue", "stale": False, "root": "/data/me/proj-a/r1", "queue": "jobs/r1.txt",
@@ -1192,8 +1195,8 @@ def overview_ephemeral() -> dict:
         "series": _series(6, 12.7, 1),
         "busy": [{"i": 0, "now": 5.0, "m10": 5.0, "h1": 5.0, "cov": 600, "d1": 5.0, "d1cov": 600}],
     }
-    # 已结束的实例不是主机（#677）：只在快照 ephemeral_ended 留一条记录（字段与项目快照的临时主机条目同名）
-    d["ephemeral_ended"] = [
+    # 已结束的实例不是主机（#677）：只在快照 ephemeral_ended 留一条记录（字段与项目快照的临时主机条目同名，含 caps/tags）
+    d["ephemeral_ended"] = [_with_caps(e) for e in [
         {"id": "colab-l4-down", "label": "Colab L4 离线", "project": "proj-a", "ephemeral": True, "spec": "L4 高内存", "accel": "L4",
          "instance_id": "inst-l4-down", "started_at": NOW - 3 * 3600, "down_at": NOW - 780,
          "released": False, "release_reason": None, "error": "心跳超时（临时主机可能已失联或被回收）",
@@ -1207,7 +1210,7 @@ def overview_ephemeral() -> dict:
          "done": [{"min": 45.0, "kind": "ephemeral", "root": "ephemeral/colab-l4-rel", "queue": "ephemeral", "project": "proj-a", "name": "colab_done_1",
                    "rc": "0", "gpus": ["ephemeral-colab-l4-rel-gpu-0"], "link": "proj-a", "t0": int(NOW - 5400), "t1": int(NOW - 2700),
                    "artifact_dir": art0, "with_host": [], "with_gpu": []}]},
-    ]
+    ]]
     d["hosts"].extend([_with_caps(h1), _with_caps(h2)])
     d["occ"]["colab-t4-01"] = [
         {"p": "proj-a", "n": "colab_s0", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 4800), "t1": int(NOW - 2400), "g": [0], "st": "done"},
@@ -1282,7 +1285,7 @@ def project_ephemeral() -> dict:
     art1 = "/content/drive/MyDrive/labmon/proj-a/runs/colab_s1"
     art0 = "/content/drive/MyDrive/labmon/proj-a/runs/colab_s0"
     art_lost = "/content/drive/MyDrive/labmon/proj-a/runs/colab_lost_1"
-    d["hosts"].extend([
+    d["hosts"].extend([_with_caps(h) for h in [
         {"id": "colab-t4-01", "label": "Colab T4 #1", "ephemeral": True, "instance_id": "inst-t4-01",
          "phase": "running",
          "started_at": NOW - 3.5 * 3600, "ttl_end": NOW + 20.5 * 3600, "accel": "T4", "cu_rate": 1.96,
@@ -1319,7 +1322,7 @@ def project_ephemeral() -> dict:
          "gpus": [], "gpu_procs": [], "cgroup": {}, "cpu": None, "cpu_pct": None, "loadavg": None,
          "mounts": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 11.2, "used_pct": 25.3, "min_gb": 1.0}],
          "checks": []},
-    ])
+    ]])
     d["lanes"].extend([
         {"id": "ephemeral:colab-t4-01", "label": "临时 · Colab T4 #1", "host": "colab-t4-01", "type": "ephemeral",
          "ephemeral": True, "alive": True, "pid": None, "missing": False, "stale": False, "started": True,

@@ -312,6 +312,10 @@ function hostCaps(h) {
   if (c && typeof c === "object" && typeof c.source === "string" && typeof c.link === "string") return c;
   return DEFAULT_HOST_CAPS;
 }
+const isEphemeralHost = h => hostCaps(h).source === "ephemeral";
+const isLocalDiskHost = h => hostCaps(h).home?.[0] === "local";
+const isAgentHost = h => hostCaps(h).link === "agent";
+const isMemberHost = h => hostCaps(h).source === "member";
 const DOMAIN_ID = "domain";   // 域共享清单入口（#671 B4）：不是一台主机，谁能交、能撤按项目（canWrite）判
 // 共享清单（lane.shared 是认领来源：池 id 或 domain，#581、#671）在页面上的说法，顶栏、车道与任务条悬停、登记卡共用一份
 const sharedWhat = src => src === DOMAIN_ID ? {name: "同盘共享清单", who: "同一共享盘上这个项目能用的几台", all: "各台合计"}
@@ -629,24 +633,107 @@ function borrowText(b, now) {
   if (b.returning) return `要还给 ${who}：不再放新任务，${b.overdue ? "过了约定时间，" : ""}正在跑的跑完就还，还完开保活` + fg;
   return `借 ${who} 的，${cut}到点不停正在跑的，跑完自动还` + (b.for ? `；只给 ${b.for.join("、")} 用` : "") + (b.keep ? `；${keepText(b.keep)}` : "") + fg;
 }
-// 借用的小标签：对方在用、过了约定时间标红；悬停是 borrowText。pre、post：标签前后另加的字
-function borrowBadge(b, now, pre = "", post = "") {
-  const due = b.returning || (b.cutoff && now >= b.cutoff), bad = b.back?.length || b.overdue;
-  const t = b.back?.length ? `${b.holder} 在用` : b.overdue ? "过了约定时间" : due ? (b.swap ? "到了约定时间" : "跑完就还") : b.cutoff ? `到 ${tsNear(b.cutoff)}` : "没约定时间";
-  return `<span class="badge ${bad ? "b-bad" : "b-warn"}" ${tip(borrowText(b, now))}>${esc(pre + t + post)}</span>`;
-}
-// 共有算力池小角标（#251，项目页顶栏/资源卡/时间线与工作台主机表共用唯一实现）：紧凑显示「池」，悬停看所属共有池名（及独占/开放模式）
+// 共有算力池 SVG 紧凑角标（仅用于项目页时间线左栏 SVG 行名；HTML 主机徽章统一走 hostTags）
 const POOL_BADGE_TEXT = "池", POOL_BADGE_W = 16;
 const poolBadgeTip = h => !h?.pool_label ? "" : `所属共有算力池：${h.pool_label}`
   + (h.pool_exclusive != null ? `（${h.pool_exclusive ? "独占，请经池入口提交" : "开放，允许直投单台"}）` : "");
-function poolBadge(h, svg) {
-  if (!h?.pool_label) return "";
+function poolBadgeSvg(h, svg) {
+  if (!h?.pool_label || !svg) return "";
   const t = tip(poolBadgeTip(h));
-  if (svg) {
-    const w = POOL_BADGE_W, hh = 14, x = +svg.x.toFixed(1), y = +(svg.y - hh / 2).toFixed(1);
-    return `<g class="pbadge-svg" ${t}><rect x="${x}" y="${y}" width="${w}" height="${hh}" rx="3.5" fill="var(--accent)" fill-opacity=".14" stroke="var(--accent)" stroke-opacity=".3" stroke-width=".75"/><text x="${+(x + w / 2).toFixed(1)}" y="${+(svg.y + 3.5).toFixed(1)}" text-anchor="middle" style="font-size:9.5px;font-weight:600;fill:var(--accent)">${POOL_BADGE_TEXT}</text></g>`;
+  const w = POOL_BADGE_W, hh = 14, x = +svg.x.toFixed(1), y = +(svg.y - hh / 2).toFixed(1);
+  return `<g class="pbadge-svg" ${t}><rect x="${x}" y="${y}" width="${w}" height="${hh}" rx="3.5" fill="var(--accent)" fill-opacity=".14" stroke="var(--accent)" stroke-opacity=".3" stroke-width=".75"/><text x="${+(x + w / 2).toFixed(1)}" y="${+(svg.y + 3.5).toFixed(1)}" text-anchor="middle" style="font-size:9.5px;font-weight:600;fill:var(--accent)">${POOL_BADGE_TEXT}</text></g>`;
+}
+// 主机展示标签唯一实现（#690 U3a / Q11）：只渲染服务端 h.tags（至多 4 个，固定顺序：归属 → 期限 → 盘 → 连通 → 系统）；
+// 借用态叠加 borrowText 悬停与对方在用/超期标红（S1）；离线旧快照缺 h.tags 时按 hostCaps(h) 兜底
+function _fallbackHostTags(h) {
+  const c = hostCaps(h), out = [];
+  if (c.pool || h?.pool_label) {
+    const pl = String(h?.pool_label || c.pool || "").trim();
+    out.push({k: "tenancy", text: `池·${pl}`, tip: poolBadgeTip(h) || `共有算力池「${pl}」成员`});
+  } else if (c.tenancy === "borrowed" || h?.borrow) {
+    const who = String(h?.borrow?.holder || "").trim();
+    out.push({k: "tenancy", text: who ? `借自 ${who}` : "借来", tip: who ? `借用 ${who} 的组内服务器` : "借用的组内服务器"});
+  } else if (c.source === "member" || c.tenancy === "personal") {
+    out.push({k: "tenancy", text: "个人", tip: c.source === "member" ? "组员本人自动接入的服务器，仅运行本人项目" : "个人私有主机，仅机主本人可见与使用"});
+  } else if (c.tenancy === "owner_shared") {
+    out.push({k: "tenancy", text: "个人·共享", tip: "机主共享给指定成员的个人主机，机主任务优先"});
+  } else if (c.tenancy === "ephemeral") {
+    out.push({k: "tenancy", text: "临时实例", tip: "个人付费临时实例，不计入组内公平份额"});
   }
-  return `<span class="badge b-pool" ${t}>${POOL_BADGE_TEXT}</span>`;
+  if (c.lifetime === "ttl" || c.billing === "hourly") {
+    out.push({k: "lifetime", text: "限时计费", tip: "按时计费且有运行时长上限（如 24 小时）"});
+  } else if (c.platform_ops === "remind") {
+    out.push({k: "lifetime", text: c.deadline ? "外租限时" : "外租", tip: "外平台租用主机，看板仅做租期提醒"});
+  } else if (c.deadline) {
+    out.push({k: "lifetime", text: "限时归还", tip: "有借用约定或到期截止"});
+  }
+  if (c.home?.[0] === "ephemeral") out.push({k: "disk", text: "临时盘", tip: "实例结束即清空本地盘"});
+  else if (c.home?.[0] === "local") out.push({k: "disk", text: "本机盘", tip: "独立工作盘，仅留在本机"});
+  if (c.link === "agent") out.push({k: "link", text: "仅出站", tip: "经出站 Agent 连接看板，免开入站 SSH"});
+  else if (c.link === "push") out.push({k: "link", text: "推模式", tip: "实例主动向看板推送心跳"});
+  return out.slice(0, 4);
+}
+function hostTagList(h, {max = 4, only = null, exclude = null} = {}) {
+  if (!h || typeof h !== "object") return [];
+  const raw = Array.isArray(h.tags) ? h.tags : _fallbackHostTags(h);
+  let xs = raw.filter(t => t && typeof t.text === "string" && t.text);
+  if (only) { const set = new Set(only); xs = xs.filter(t => set.has(t.k)); }
+  if (exclude) { const set = new Set(exclude); xs = xs.filter(t => !set.has(t.k)); }
+  return xs.slice(0, max);
+}
+// 借用标签文案、配色与悬停的唯一计算（#690 U3a / #723）：供 hostTags 常规态、平台卡详版（borrowDetail）与机主借出态（borrowSelf）共用
+function _borrowTagSpec(b, now, {borrowDetail = false, borrowSelf = false, borrowPrefix = "借用中"} = {}) {
+  if (!b) return null;
+  if (borrowSelf) {
+    const by = b.by ? `借给 ${b.by}` : "已借出", til = b.until ? ` · 到 ${tsNear(b.until)}` : "";
+    return {
+      text: b.returning ? `${by} · 跑完就还` : by + til,
+      cls: "b-warn",
+      tip: `${by}（${ts(b.since)} 起）${b.until ? `，约定 ${tsNear(b.until)} 还` : ""}${b.returning ? "，跑完就还" : ""}`,
+    };
+  }
+  const due = b.returning || (b.cutoff && now >= b.cutoff), bad = !!(b.back?.length || b.overdue);
+  if (borrowDetail) {
+    const bt = b.back?.length ? `${b.holder} 在用`
+      : b.overdue ? "过了约定时间"
+      : due ? (b.swap ? "到了约定时间" : "跑完就还")
+      : b.cutoff ? `到 ${tsNear(b.cutoff)}` : "没约定时间";
+    return {
+      text: `${borrowPrefix} · ${bt}${b.for ? " · " + b.for.join("、") : ""}`,
+      cls: bad ? "b-bad" : "b-warn",
+      tip: borrowText(b, now),
+    };
+  }
+  return {cls: bad ? "b-bad" : "b-warn", tip: borrowText(b, now)};
+}
+function hostTags(h, opts = {}) {
+  const xs = hostTagList(h, opts);
+  if (!xs.length) return "";
+  const c = hostCaps(h), now = opts.now ?? (typeof D !== "undefined" && D?.generated != null ? D.generated : Date.now() / 1000);
+  const compact = opts.compact ? " tag-sm" : "";
+  return xs.map(t => {
+    let cls = "b-mute", txt = t.text, tp = t.tip || "";
+    if (t.k === "tenancy") {
+      if (c.pool || h?.pool_label) {
+        cls = "b-pool";
+        if (h?.pool_label) tp = poolBadgeTip(h);
+      } else if (c.tenancy === "borrowed" || h?.borrow) {
+        const bs = _borrowTagSpec(h?.borrow, now, opts);
+        cls = bs ? bs.cls : "b-warn";
+        if (bs?.text) txt = bs.text;
+        if (bs?.tip) tp = bs.tip;
+      } else if (c.tenancy === "ephemeral") {
+        cls = "b-acc";
+      } else if (c.tenancy === "personal" || c.source === "member") {
+        cls = "b-ok";
+      } else if (c.tenancy === "owner_shared") {
+        cls = "b-info";
+      }
+    } else if (t.k === "lifetime") {
+      cls = (c.deadline || c.lifetime === "ttl" || c.billing === "hourly") ? "b-warn" : "b-mute";
+    }
+    return `<span class="badge ${cls}${compact}" data-tag-k="${esc(t.k || "")}"${tp ? " " + tip(tp) : ""}>${esc(txt)}</span>`;
+  }).join(" ");
 }
 // 项目暂时没实验（快照的 no_work_since，collect 算）：两个页面同一个标记、同一句说明
 const NO_WORK = "暂时没实验";
@@ -704,17 +791,16 @@ function alertBox(al, open = false) {
 }
 // 主机的名字只有三种写法：短名 hostShort（表格的主机列、小图与时间线的行名、车道名、KPI 的注、项目页顶栏（top:true 去 h.label 末尾括号备注）；直接借来的叫「借 EVA」，其余用 id）；
 // 全名 h.label（主机清单里写的，借来的是「节点（借 EVA）」：告警、标题、悬停里的整句话）；组内服务器 fName「使用人（id）」（overview.html）
-// pool：项目快照里的算力池；ephemeral：推模式临时主机（#213、#281）；top:true 供项目页顶栏缩短单机宽度（#473）
+// pool：项目快照里的算力池；临时实例（source==="ephemeral"）；top:true 供项目页顶栏缩短单机宽度（#473）
 const hostShort = (h, {top = false} = {}) => h.pool || h.eph_spec ? h.label || "算力池"
   : h.borrow && !h.borrow.swap ? `借 ${h.borrow.holder}`
-  : h.ephemeral ? (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : `临时 ${h.id}`)
+  : isEphemeralHost(h) ? (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : `临时 ${h.id}`)
   : top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : h.id;
-const isColabHost = h => !!(h?.ephemeral && (/^colab/i.test(h.id || "") || /colab/i.test(h.label || "") || h.accel));
 // 临时实例的规格（唯一入口，#677、#674）：抢卡随机分配、关掉的开不回来，分组与历史按规格不按实例名。
 // 规格名只在后端 ephemeral.spec_of / rec_spec 生成（主机条目、刚结束记录与项目快照都带 spec），这里只读；没带 spec 的旧快照退回 accel
 const ephemeralSpec = h => String(h?.spec || h?.accel || "未知规格");
 // 临时实例已关闭（离线或已释放，#674）：项目页时间线上不再单占一行，历史任务按 ephemeralSpec 归组（工作台的 hosts 里已经只有在线的，#677）
-const ephemeralClosed = h => !!(h?.ephemeral && !(h.worker_up ?? h.ok));
+const ephemeralClosed = h => !!(isEphemeralHost(h) && !(h.worker_up ?? h.ok));
 // 临时主机阶段元数据与唯一判定（两页共用，#576）：provisioning/staging/running/grace
 const EPHEMERAL_PHASES = {
   provisioning: {label: "抢卡中", badgeCls: "b-warn", tip: "临时主机正在抢卡/分配实例，暂停 noprogress 告警与 ETA 推演"},
@@ -736,7 +822,7 @@ function ephemeralPhaseBadge(obj) {
 }
 // 临时主机失败热停保修状态（两页共用，#570）：仅在线且带有效 grace_until 时生效，复用 dur() 与 ts()
 function ephemeralGrace(h, now) {
-  if (!h?.ephemeral) return null;
+  if (!isEphemeralHost(h)) return null;
   const up = !!(h?.worker_up ?? h?.ok);
   if (!up || h?.released) return null;
   if (h?.grace_until == null || !Number.isFinite(Number(h.grace_until))) return null;
@@ -749,7 +835,7 @@ function ephemeralGrace(h, now) {
 }
 // 临时主机同 host_id 多任务交棒待命状态（两页共用，#578）：仅在线、未释放、非保修态且带有效 handover_until 时生效
 function ephemeralHandover(h, now) {
-  if (!h?.ephemeral) return null;
+  if (!isEphemeralHost(h)) return null;
   const up = !!(h?.worker_up ?? h?.ok);
   if (!up || h?.released || ephemeralGrace(h, now)) return null;
   if (h?.handover_until == null || !Number.isFinite(Number(h.handover_until))) return null;
@@ -764,7 +850,7 @@ function ephemeralHandover(h, now) {
 // 多任务返回 {done, failed, running, queued, total, current, runIds, par, short, text, tip}
 function ephemeralTasksInfo(h) {
   const tp = h?.task_progress;
-  if (!h?.ephemeral || !tp || typeof tp !== "object") return null;
+  if (!isEphemeralHost(h) || !tp || typeof tp !== "object") return null;
   const total = Number(tp.total || 0);
   if (!Number.isFinite(total) || total < 2) return null;
   const done = Math.max(0, Number(tp.done || 0));
@@ -790,28 +876,6 @@ function ephemeralTasksBadge(h) {
   if (!tp) return "";
   return `<span class="badge b-info" ${tip(tp.tip)}>${esc(tp.short)}</span>`;
 }
-// 临时主机统一终态与阶段判定（两页共用，#366、#570、#576、#578）：区分在线 / 失败保修中 / 交棒待命 / 准备阶段 / 已释放（主动结束或 --unassign）/ 意外离线
-function ephemeralState(h, now) {
-  const up = !!(h?.worker_up ?? h?.ok);
-  if (up) {
-    const gr = ephemeralGrace(h, now);
-    if (gr) return {kind: "grace", phase: "grace", label: gr.short, short: "保修中", badgeCls: "b-warn", tip: `${gr.text}\n保修截止：${ts(gr.until)}`, grace: gr};
-    const ho = ephemeralHandover(h, now);
-    if (ho) return {kind: "handover", label: ho.short, short: "待交棒", badgeCls: "b-info", tip: `${ho.text}\n交棒截止：${ts(ho.until)}`, handover: ho};
-    const ph = ephemeralPhase(h);
-    if (ph && ph.key !== "running") {
-      const ageLine = h?.age != null ? `\n${Math.round(h.age)} 秒前上报` : "";
-      return {kind: "phase", phase: ph.key, label: ph.label, short: ph.label, badgeCls: ph.badgeCls, tip: `${ph.tip}${ageLine}`};
-    }
-    return {kind: "online", phase: "running", label: "临时在线", short: "在线", badgeCls: "b-ok", tip: `临时主机推模式心跳${h?.age != null ? `，${Math.round(h.age)} 秒前上报` : ""}`};
-  }
-  if (h?.released) {
-    const why = h.release_reason || "已正常释放";
-    return {kind: "released", label: "已释放", short: "已释放", badgeCls: "b-mute", tip: `临时主机已释放：${why}`};
-  }
-  const why = h?.health?.why || h?.error || "临时主机已离线";
-  return {kind: "down", label: "已离线", short: "已离线", badgeCls: h?.health?.why || (h?.error && h.error !== "临时主机已离线" && h.error !== "已离线") ? "b-bad" : "b-mute", tip: why};
-}
 // 在途平台操作状态唯一判定与渲染（两页共用，#562）：主机处于平台操作且暂时连不上时，用温和琥珀色徽标替代红色掉线报错
 function hostOpLabel(h) {
   if (!h) return "";
@@ -827,51 +891,109 @@ function hostOpBadge(h) {
   const lbl = hostOpLabel(h);
   return lbl ? `<span class="badge b-warn" ${tip(hostOpTip(h))}>${esc(lbl)}</span>` : "";
 }
+// 主机状态唯一实现（#690 U3a）：全站统一 5 个状态词（在跑 / 空闲 / 准备中 / 暂停接新 / 掉线），取代 workerBadge、ephemeralState 与 navModel 内联状态
+const HOST_STATE_WORDS = Object.freeze(["在跑", "空闲", "准备中", "暂停接新", "掉线"]);
+function hostState(h, now) {
+  const c = hostCaps(h), isEph = c.source === "ephemeral";
+  const ref = now != null ? Number(now) : (typeof D !== "undefined" && D?.generated != null ? Number(D.generated) : Date.now() / 1000);
+  const up = isEph ? !!(h?.worker_up ?? h?.ok) : (h?.worker_up != null ? !!h.worker_up : !!h?.ok);
+  const opL = !isEph ? hostOpLabel(h) : "";
+  const st = h?.status;
+  const hasRunN = h != null && h.running_n != null;
+  const runN = st ? ((st.running || []).length + (st.external || []).length)
+    : hasRunN ? Number(h.running_n)
+    : Number(h?.task_progress?.running || 0);
+  if (h?.lan_off) {
+    return {code: "down", label: "掉线", cls: "b-mute", dot: "var(--faint)", detail: "本机不在内网", tip: "本机不在内网，下面是离开前的数据"};
+  }
+  if (h?.returned) {
+    return {code: "down", label: "掉线", cls: "b-mute", dot: "var(--faint)", detail: "已归还", tip: `已归还${h.returned ? `（${ts(h.returned)}）` : ""}，不再连接`};
+  }
+  if (isEph && !up) {
+    if (h?.released) {
+      const why = h.release_reason || "已正常释放";
+      return {code: "down", label: "掉线", cls: "b-mute", dot: "var(--faint)", detail: "已释放", kind: "released", tip: `临时实例已释放：${why}`};
+    }
+    const why = h?.health?.why || h?.error || "临时实例已离线";
+    const bad = !!(h?.health?.why || (h?.error && h.error !== "临时主机已离线" && h.error !== "已离线"));
+    return {code: "down", label: "掉线", cls: bad ? "b-bad" : "b-mute", dot: bad ? "var(--bad)" : "var(--faint)", detail: "已离线", kind: "down", tip: why};
+  }
+  if (!isEph && h?.error && opL) {
+    return {code: "prep", label: "准备中", cls: "b-warn", dot: "var(--warn)", detail: opL, tip: hostOpTip(h)};
+  }
+  if (!isEph && h?.error) {
+    return {code: "down", label: "掉线", cls: "b-bad", dot: "var(--bad)", detail: "连不上", tip: String(h.error)};
+  }
+  if (!isEph && h?.worker_slow) {
+    const ageTxt = h.age != null ? `（${dur(h.age)}未更新）` : "";
+    return {code: "prep", label: "准备中", cls: "b-warn", dot: "var(--warn)", detail: `worker 慢${ageTxt}`, tip: `worker 慢${ageTxt}：worker 进程${st?.pid ? ` PID ${st.pid}` : ""}在，这一轮还没写完状态；看板不替换它`};
+  }
+  if (!isEph && ((h && "status" in h && !st) || h?.worker_none)) {
+    return {code: "down", label: "掉线", cls: "b-mute", dot: "var(--bad)", detail: "无 worker", tip: "尚未部署或未拉起 worker"};
+  }
+  if (!isEph && !up) {
+    const ageTxt = h?.age != null ? `（${dur(h.age)}未更新）` : "";
+    return {code: "down", label: "掉线", cls: "b-bad", dot: "var(--bad)", detail: `worker 不在${ageTxt}`, tip: h?.error || `worker 不在${ageTxt}`};
+  }
+  if (opL) {
+    return {code: "prep", label: "准备中", cls: "b-warn", dot: "var(--warn)", detail: opL, tip: hostOpTip(h)};
+  }
+  if (isEph) {
+    const gr = ephemeralGrace(h, ref);
+    if (gr) return {code: "prep", label: "准备中", cls: "b-warn", dot: "var(--warn)", detail: gr.short, kind: "grace", grace: gr, tip: `${gr.text}\n保修截止：${ts(gr.until)}`};
+    const ph = ephemeralPhase(h);
+    if (ph && ph.key !== "running") {
+      const ageLine = h?.age != null ? `\n${Math.round(h.age)} 秒前上报` : "";
+      return {code: "prep", label: "准备中", cls: ph.badgeCls, dot: "var(--warn)", detail: ph.label, kind: "phase", phase: ph.key, tip: `${ph.tip}${ageLine}`};
+    }
+  }
+  const drainWhys = [];
+  if (h?.want_stop) drainWhys.push("已下发停止，等待下次心跳释放");
+  if (h?.borrow?.returning) drainWhys.push("借用归还中，不再放新任务");
+  if ((st?.overrides || []).some(o => o.kind === "drain") || h?.draining) drainWhys.push("drain 中，不再放新任务");
+  if (st?.gate?.on || h?.mem_gate) drainWhys.push("内存闸门已触发，暂停放行新任务");
+  if (st?.disk_gate?.on || h?.work_disk?.disk_gate?.on || h?.disk_gate) drainWhys.push(st?.disk_gate?.why || h?.work_disk?.disk_gate?.why || "本地工作盘空间不足，已暂停放行新任务");
+  if (drainWhys.length) {
+    return {code: "draining", label: "暂停接新", cls: "b-warn", dot: "var(--warn)", detail: drainWhys[0], tip: drainWhys.join("\n")};
+  }
+  if (isEph) {
+    const ho = ephemeralHandover(h, ref);
+    if (ho && !runN) {
+      return {code: "idle", label: "空闲", cls: "b-info", dot: "var(--ok)", detail: ho.short, kind: "handover", handover: ho, tip: `${ho.text}\n交棒截止：${ts(ho.until)}`};
+    }
+    const agePart = h?.age != null ? `，${Math.round(h.age)} 秒前上报` : "";
+    if (runN > 0 || (h?.ok && !(h && "status" in h) && !hasRunN && !h?.task_progress)) {
+      return {code: "running", label: "在跑", cls: "b-ok", dot: "var(--ok)", detail: runN ? `运行 ${runN}` : "在线", kind: "online", tip: `临时实例在线${agePart}`};
+    }
+    return {code: "idle", label: "空闲", cls: "b-ok", dot: "var(--ok)", detail: "空闲", kind: "online", tip: `临时实例在线且当前空闲${agePart}`};
+  }
+  const pidPart = st?.pid ? `PID ${st.pid}，` : "";
+  const agePart = h?.age != null ? `${Math.round(h.age)} 秒前更新` : "在线";
+  if (runN > 0 || (h?.ok && !(h && "status" in h) && !hasRunN && (h.gpu_procs || []).length > 0)) {
+    return {code: "running", label: "在跑", cls: "b-ok", dot: "var(--ok)", detail: runN ? `运行 ${runN}` : "在跑", tip: `${pidPart}${agePart}${runN ? `，运行 ${runN} 个任务` : ""}`};
+  }
+  return {code: "idle", label: "空闲", cls: "b-ok", dot: "var(--ok)", detail: "空闲", tip: `${pidPart}${agePart}，当前空闲`};
+}
+function hostStateBadge(h, now, {compact = false} = {}) {
+  const st = hostState(h, now);
+  return `<span class="badge ${st.cls}${compact ? " tag-sm" : ""}" data-hstate="${esc(st.code)}" ${tip(st.tip)}>${esc(st.label)}</span>`;
+}
 // 临时主机单实例 CU/hr 速率（唯一实现，#386）：总览、主机页、项目页与「我的 Colab」抽屉/账号页共用
 const ephemeralRateText = h => h?.cu_rate != null ? `约 ${h.cu_rate} CU/hr` : "";
 const ephemeralRateHtml = (h, cls = "mut") => {
   const t = ephemeralRateText(h);
   return t ? `<span${cls ? ` class="${cls}"` : ""}>${esc(t)}</span>` : "";
 };
-// Colab / 临时主机徽标（两页共用，#281、#366）：有硬件规格时副标与悬停可见
-function ephemeralBadge(h) {
-  if (!h?.ephemeral) return "";
-  const colab = isColabHost(h), acc = h.spec || h.accel ? ephemeralSpec(h) : "", st = ephemeralState(h), rt = ephemeralRateText(h);
-  const lines = [colab ? "Colab 推模式临时实例" : "推模式临时主机",
-    acc ? `硬件规格：${acc}` : "",
-    rt ? `估算消耗：${rt}` : "",
-    st.kind === "released" ? `状态：已释放（${h.release_reason || "正常结束"}）` : st.kind === "down" ? `状态：${st.tip}` : "",
-    h.instance_id ? `实例：${h.instance_id}` : ""].filter(Boolean);
-  const text = colab ? (acc ? `Colab · ${acc}` : "Colab") : "临时";
-  return `<span class="badge b-mute" ${tip(lines.join("\n"))}>${esc(text)}</span>`;
-}
 // 临时主机 24h 参考上限与已跑时长（唯一实现，#281、#366、#561）：
 // 在线按 now 递增并给出参考释放时刻 started_at + 24h；已结束按停机/最后心跳时刻冻结为「共跑 Xh」
 const EPHEMERAL_MAX_H = 24, EPHEMERAL_MAX_S = EPHEMERAL_MAX_H * 3600;
 function ephemeralTtlEnd(h) {
-  if (!h?.ephemeral) return null;
+  if (!isEphemeralHost(h)) return null;
   const up = !!(h?.worker_up ?? h?.ok);
   if (!up || h?.released) return null;
   if (h?.ttl_end != null && Number.isFinite(Number(h.ttl_end))) return Number(h.ttl_end);
   const s = h?.started_at || h?.status?.info?.started;
   return s && Number.isFinite(Number(s)) && Number(s) > 0 ? Number(s) + EPHEMERAL_MAX_S : null;
-}
-function ephemeralTtlTip(h, end, now) {
-  const rem = now != null ? end - now : null;
-  const remStr = rem == null ? "" : rem > 0 ? `（剩余约 ${dur(rem)}）` : `（已达 ${EPHEMERAL_MAX_H}h 参考上限）`;
-  return `${hostShort(h)} ${EPHEMERAL_MAX_H}h 参考释放：${ts(end)}${remStr}\n临时实例最长连续运行参考 ${EPHEMERAL_MAX_H}h（与实验室服务器租期区分），请提前确认 checkpoint 已同步 Google Drive，临近上限勿再开长任务`;
-}
-function ephemeralTtlLine(h, y, hh, c, now) {
-  const end = ephemeralTtlEnd(h);
-  if (end == null || end < c.t0 || end > c.t1) return "";
-  c.seen.add("eph_ttl");
-  const x = c.X(end);
-  return `<line class="tl-ephttl" x1="${x}" x2="${x}" y1="${y}" y2="${y + hh}" stroke="var(--warn)" stroke-dasharray="5 3" stroke-width="1.5"/>`
-    + `<rect class="tl-ephttl-hit" x="${x - 4}" y="${y}" width="8" height="${hh}" fill="transparent" ${tip(ephemeralTtlTip(h, end, now))}/>`;
-}
-function ephemeralTtlLegend() {
-  return ["eph_ttl", `${EPHEMERAL_MAX_H}h 参考释放`, tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--warn)" stroke-dasharray="5 3" stroke-width="1.5"/>`, 12),
-    `临时主机（如 Colab）最长连续运行参考 ${EPHEMERAL_MAX_H}h 截止线，与实验室服务器租期线区分`];
 }
 function ephemeralUptime(h, now) {
   const s = h?.started_at || h?.status?.info?.started;
@@ -882,10 +1004,10 @@ function ephemeralUptime(h, now) {
   const hrs = span / 3600;
   const hTxt = hrs < 10 ? hrs.toFixed(1) : Math.round(hrs);
   if (!up) {
-    const st = ephemeralState(h);
+    const st = hostState(h, now);
     return {
       html: `<span class="mut">共跑 ${hTxt}h</span>`,
-      tip: `实例 ${ts(s)} 启动，${st.label}于 ${ts(endT)}（共运行 ${dur(span)}）`,
+      tip: `实例 ${ts(s)} 启动，${st.detail || st.label}于 ${ts(endT)}（共运行 ${dur(span)}）`,
       end: null,
       rem: null,
     };
@@ -896,10 +1018,152 @@ function ephemeralUptime(h, now) {
   const ttlPart = end != null ? `，参考 ${EPHEMERAL_MAX_H}h 释放时刻 ${ts(end)}（${rem > 0 ? `剩余约 ${dur(rem)}` : `已达 ${EPHEMERAL_MAX_H}h 参考上限`}）` : "";
   return {
     html: `<span${col ? ` style="${col}"` : ""}>${txt}</span>`,
-    tip: `实例 ${ts(s)} 启动，已运行 ${dur(span)}${ttlPart}（Colab 最长连续运行参考 ${EPHEMERAL_MAX_H}h，请确保 checkpoint 原子写入 Google Drive）`,
+    tip: `实例 ${ts(s)} 启动，已运行 ${dur(span)}${ttlPart}（临时实例最长连续运行参考 ${EPHEMERAL_MAX_H}h，请确保重要产物及时同步云盘）`,
     end,
     rem,
   };
+}
+// 租期与到期剩余时间格式化唯一实现（#690 U3a / #723，原 core.js 上移至 common.js 供工作台、平台页、项目页与 expiryOf 共用）：
+// leaseLeft 剩余秒数；leaseSoon 默认一天内到期或已过（支持自定义 soonS）；leaseRem 纯文字「剩 X」/「已过」；
+// leaseText 主机的「租期剩 X」（没登记租期给空）；leaseHtml 带配色的唯一出口：数字加粗，leaseSoon 标红（可配 warnS 分黄红），pre 为前缀
+const _leaseNow = now => now != null ? Number(now) : (typeof D !== "undefined" && D?.generated != null ? Number(D.generated) : Date.now() / 1000);
+const leaseLeft = (end, now) => end - _leaseNow(now);
+const leaseSoon = (end, now, soonS) => !!end && (soonS != null ? leaseLeft(end, now) < soonS : leaseLeft(end, now) < 86400);
+const leaseRem = (end, now) => leaseLeft(end, now) > 0 ? `剩 ${dur(leaseLeft(end, now))}` : "已过";
+const leaseText = (h, now) => !h?.lease_end ? "" : "租期" + leaseRem(h.lease_end, now);
+const leaseHtml = (end, pre = "", {now, soonS, warnS = 0} = {}) => { const rem = leaseLeft(end, now); return rem > 0 ? `${esc(pre)}剩 <b style="${leaseSoon(end, now, soonS) ? (warnS && rem > warnS ? "color:var(--warn)" : "color:var(--bad)") : ""}">${esc(dur(rem))}</b>` : `<b style="color:var(--bad)">${esc(pre)}已过</b>`; };
+// 统一到期原语（#690 U3a）：租期、外平台、借用约定与临时实例 24h 上限一处计算并复用唯一 leaseLeft/leaseSoon/leaseRem/leaseHtml，时间线只画一种到期线
+function expiryOf(h, now) {
+  if (!h || typeof h !== "object") return null;
+  const c = hostCaps(h);
+  const ref = _leaseNow(now);
+  let t = null, kind = "", kindLabel = "", pre = "", act = "", soonS, warnS = 0, extraTip = "";
+  if (c.lifetime === "ttl" || c.source === "ephemeral") {
+    const ttl = ephemeralTtlEnd(h);
+    if (ttl != null) {
+      t = ttl; kind = "ttl"; kindLabel = `${EPHEMERAL_MAX_H}h 上限`; pre = `${EPHEMERAL_MAX_H}h `; act = "保存产物"; soonS = 4 * 3600; warnS = 3600;
+      extraTip = `\n临时实例最长连续运行参考 ${EPHEMERAL_MAX_H}h，请提前确认重要产物已同步云盘，临近上限勿再开长任务`;
+    }
+  } else {
+    const bCut = h.borrow && (h.borrow.cutoff || h.borrow.until) ? Number(h.borrow.cutoff || h.borrow.until) : null;
+    const lEnd = h.lease_end != null && Number.isFinite(Number(h.lease_end)) ? Number(h.lease_end) : null;
+    if (bCut != null && (lEnd == null || bCut <= lEnd)) {
+      t = bCut; kind = "borrow"; kindLabel = h.borrow.swap ? "换回截止" : "归还截止"; pre = h.borrow.swap ? "换回" : "归还";
+      act = h.borrow.swap ? "换回" : "归还";
+      extraTip = "\n" + borrowText(h.borrow, ref);
+    } else if (lEnd != null) {
+      t = lEnd;
+      const isExt = c.platform_ops === "remind";
+      kind = isExt ? "external" : "lease";
+      kindLabel = isExt ? "外租到期" : "租期到期";
+      pre = isExt ? "外租" : "租期";
+      act = isExt ? "外平台续租" : "续租";
+      if (isExt) extraTip = "\n外平台租用主机，看板仅做租期提醒与截止准入，请前往外平台手动续租";
+    }
+  }
+  if (t == null || !Number.isFinite(t)) return null;
+  const rem = leaseLeft(t, ref), overdue = rem <= 0, soon = leaseSoon(t, ref, soonS);
+  const remTxt = leaseRem(t, ref);
+  const text = pre + remTxt;
+  const html = leaseHtml(t, pre, {now: ref, soonS, warnS});
+  const tipStr = `${hostShort(h)} ${kindLabel}：${ts(t)}（${remTxt}）${extraTip}`;
+  return {t, kind, kindLabel, pre, rem, soon, soonS, warnS, overdue, act, text, html, tip: tipStr};
+}
+function expiryHtml(h, now, {pre = true} = {}) {
+  const ex = expiryOf(h, now);
+  if (!ex) return "";
+  const inner = pre ? ex.html : leaseHtml(ex.t, "", {now: _leaseNow(now), soonS: ex.soonS, warnS: ex.warnS});
+  return `<span class="nw" data-expiry-kind="${esc(ex.kind)}" ${tip(ex.tip)}>${inner}</span>`;
+}
+function expiryLine(h, y, hh, c, now) {
+  const ex = expiryOf(h, now);
+  if (!ex || ex.t < c.t0 || ex.t > c.t1) return "";
+  c.seen.add("expiry");
+  const x = c.X(ex.t);
+  return `<line class="tl-expiry" data-expiry-kind="${esc(ex.kind)}" x1="${x}" x2="${x}" y1="${y}" y2="${y + hh}" stroke="var(--bad)" stroke-dasharray="4 3" stroke-width="1.5"/>`
+    + `<rect class="tl-expiry-hit" x="${x - 4}" y="${y}" width="8" height="${hh}" fill="transparent" ${tip(ex.tip)}/>`;
+}
+function expiryLegend() {
+  return ["expiry", "到期截止", tlSw(`<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-dasharray="4 3" stroke-width="1.5"/>`, 12),
+    "主机到期截止线（租期、外平台租期、借用归还截止与临时实例 24h 上限）"];
+}
+// 统一磁盘行原语（#690 U3a）：共享盘、本机盘、临时盘共用同一种进度条与一致文案
+function diskLine(h, opts = {}) {
+  if (!h || typeof h !== "object") return null;
+  const c = hostCaps(h), hk = c.home?.[0] || "shared", compact = !!opts.compact;
+  const fmtGb = v => v == null || isNaN(v) ? "—" : v >= 100 ? String(Math.round(v)) : (+v).toFixed(1);
+  const mkBar = (usedPct, bad) => segBar([{w: Math.max(0, Math.min(100, usedPct || 0)), bg: bad ? "var(--bad)" : "var(--accent)"}], {cls: "bar xs"});
+  if (hk === "ephemeral") {
+    const stos = h.storage || h.mounts || [];
+    if (!stos.length) {
+      return {kind: "ephemeral", scope: "实例结束清空", warn: false, gate: false, text: "临时盘 · 实例结束清空",
+        html: `<span class="dline" data-disk-kind="ephemeral"><span class="dl-v mut">待上报</span><span class="dl-sc mut">实例结束清空</span></span>`, tip: "临时盘（实例结束清空）"};
+    }
+    const loc = stos.find(x => x.kind !== "cloud") || stos[0];
+    const cld = stos.find(x => x.kind === "cloud");
+    const tot = Number(loc.total_gb) || 0, av = Number(loc.avail_gb) || 0;
+    const pctUsed = tot > 0 ? 100 * Math.max(0, tot - av) / tot : 0;
+    const cldLow = !!(cld && Number(cld.avail_gb) < 1);
+    const warn = cldLow || (loc.kind === "cloud" && av < 1);
+    const scope = "实例结束清空";
+    const valTxt = compact ? `剩 ${fmtGb(av)}G` : `剩 ${fmtGb(av)} / ${fmtGb(tot)} GiB`;
+    const cldTxt = cld && cld !== loc ? ` · ${esc(cld.label || "云盘")} 剩 ${fmtGb(cld.avail_gb)}G` : "";
+    const tipStr = stos.map(x => `${x.label || x.path}（${x.kind === "cloud" ? "云盘，不随实例清空" : "实例临时盘，结束清空"}）：剩 ${fmtGb(x.avail_gb)} / ${fmtGb(x.total_gb)} GiB`).join("\n");
+    return {kind: "ephemeral", scope, freeGb: av, totalGb: tot, pct: pctUsed, warn, gate: false,
+      text: `${valTxt} · ${scope}`,
+      html: `<span class="dline" data-disk-kind="ephemeral" ${tip(tipStr)}>${mkBar(pctUsed, warn)}<span class="dl-v num" style="${warn ? "color:var(--bad);font-weight:600" : ""}">${esc(valTxt)}${cldTxt}</span><span class="dl-sc mut">${scope}</span></span>`,
+      tip: tipStr};
+  }
+  if (hk === "local") {
+    const wd = opts.workDisk || h.work_disk || null;
+    const scope = "仅这一台";
+    if (!wd) {
+      const m0 = (h.mounts || [])[0];
+      if (m0) {
+        const tot = Number(m0.total_gb) || 0, av = Number(m0.avail_gb) || 0, pctUsed = tot > 0 ? 100 * Math.max(0, tot - av) / tot : 0;
+        const warn = m0.min_gb != null && av < m0.min_gb;
+        const valTxt = compact ? `剩 ${fmtGb(av)}G` : `剩 ${fmtGb(av)} / ${fmtGb(tot)} GiB`;
+        const tipStr = `${m0.path || ""}：本机盘（${scope}），剩 ${fmtGb(av)} / ${fmtGb(tot)} GiB`;
+        return {kind: "local", scope, freeGb: av, totalGb: tot, pct: pctUsed, warn, gate: false, text: `${valTxt} · ${scope}`,
+          html: `<span class="dline" data-disk-kind="local" ${tip(tipStr)}>${mkBar(pctUsed, warn)}<span class="dl-v num" style="${warn ? "color:var(--bad);font-weight:600" : ""}">${esc(valTxt)}</span><span class="dl-sc mut">${scope}</span></span>`, tip: tipStr};
+      }
+      const tipStr = "独立本机盘（仅这一台），不共享集群盘，等待首次扫描";
+      return {kind: "local", scope, warn: false, gate: false, text: `待扫描 · ${scope}`,
+        html: `<span class="dline" data-disk-kind="local" ${tip(tipStr)}><span class="dl-v mut">—</span><span class="dl-sc mut">${scope}</span></span>`, tip: tipStr};
+    }
+    const tot = (Number(wd.total) || 0) / (1024 ** 3), av = (Number(wd.free) || 0) / (1024 ** 3);
+    const pctUsed = tot > 0 ? 100 * Math.max(0, tot - av) / tot : 0;
+    const gate = !!(wd.disk_gate?.on || h.status?.disk_gate?.on);
+    const warn = gate || !!wd.low;
+    const valTxt = (gate ? "闸门 · " : "") + (compact ? `剩 ${fmtGb(av)}G` : `剩 ${fmtGb(av)} / ${fmtGb(tot)} GiB`);
+    const tipStr = `${wd.root || h.data_root || "本机工作盘"}（${scope}，持久保存）：剩 ${fmtGb(av)} / ${fmtGb(tot)} GiB${gate ? "\n磁盘闸门已触发，已暂停放行新任务" : ""}`;
+    return {kind: "local", scope, freeGb: av, totalGb: tot, pct: pctUsed, warn, gate, text: `${valTxt} · ${scope}`,
+      html: `<span class="dline" data-disk-kind="local" ${tip(tipStr)}>${mkBar(pctUsed, warn)}<span class="dl-v num" style="${warn ? "color:var(--bad);font-weight:600" : ""}">${esc(valTxt)}</span><span class="dl-sc mut">${scope}</span></span>`, tip: tipStr};
+  }
+  const dk = opts.shared?.dk || opts.shared || null;
+  const allH = opts.hosts || (typeof D !== "undefined" ? D?.hosts : null) || [];
+  const wh = c.home?.[1] || "";
+  const peers = allH.filter(x => x && x.id !== h.id && hostCaps(x).home?.[0] === "shared" && (!wh || hostCaps(x).home?.[1] === wh));
+  const scope = peers.length ? `与 ${peers.slice(0, 2).map(x => hostShort(x)).join("、")}${peers.length > 2 ? ` 等 ${peers.length} 台` : ""}互通` : "共享盘";
+  if (dk && dk.total != null) {
+    const tot = Number(dk.total) || 0, av = Number(dk.free) || 0, pctUsed = tot > 0 ? 100 * Math.max(0, tot - av) / tot : 0;
+    const warn = dk.warn_gb != null && av < dk.warn_gb;
+    const eta = dk.eta_days != null && dk.eta_days < 7 ? ` · ${dk.eta_days}天满` : "";
+    const valTxt = compact ? `剩 ${fmtGb(av)}G${eta}` : `剩 ${fmtGb(av)} / ${fmtGb(tot)} GiB${eta}`;
+    const tipStr = `共享盘${dk.path ? `（${dk.path}）` : ""} · ${scope}：剩 ${fmtGb(av)} / ${fmtGb(tot)} GiB${dk.eta_days != null ? `，约 ${dk.eta_days} 天满` : ""}`;
+    return {kind: "shared", scope, freeGb: av, totalGb: tot, pct: pctUsed, warn, gate: false, text: `${valTxt} · ${scope}`,
+      html: `<span class="dline" data-disk-kind="shared" ${tip(tipStr)}>${mkBar(pctUsed, warn)}<span class="dl-v num" style="${warn ? "color:var(--bad);font-weight:600" : ""}">${esc(valTxt)}</span><span class="dl-sc mut">${esc(scope)}</span></span>`, tip: tipStr};
+  }
+  const m0 = (h.mounts || [])[0];
+  if (m0) {
+    const tot = Number(m0.total_gb) || 0, av = Number(m0.avail_gb) || 0, pctUsed = tot > 0 ? 100 * Math.max(0, tot - av) / tot : 0;
+    const warn = m0.min_gb != null && av < m0.min_gb;
+    const valTxt = compact ? `剩 ${fmtGb(av)}G` : `剩 ${fmtGb(av)} / ${fmtGb(tot)} GiB`;
+    const tipStr = `${m0.path || "共享盘"}（${scope}）：剩 ${fmtGb(av)} / ${fmtGb(tot)} GiB`;
+    return {kind: "shared", scope, freeGb: av, totalGb: tot, pct: pctUsed, warn, gate: false, text: `${valTxt} · ${scope}`,
+      html: `<span class="dline" data-disk-kind="shared" ${tip(tipStr)}>${mkBar(pctUsed, warn)}<span class="dl-v num" style="${warn ? "color:var(--bad);font-weight:600" : ""}">${esc(valTxt)}</span><span class="dl-sc mut">${esc(scope)}</span></span>`, tip: tipStr};
+  }
+  return null;
 }
 // 个人 Colab CU 到期提醒（#281、#700）：lot 是服务端批次账（ephemeral.colab_lots）里最近到期的一批 {cu, exp_date, pre}；
 // 没有 lot 时（还没开始记账）按手填的 expireAt 提醒整份余额

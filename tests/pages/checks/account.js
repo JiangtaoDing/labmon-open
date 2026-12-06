@@ -40,7 +40,7 @@ module.exports = function register(ctx) {
       ok(!h.includes("请从内网入口操作，或为此管理员开启公网平台操作"), r + "：普通用户不该看到入口的说法");
     }
     has(side(U), 'href="#/me"', "侧栏的「我」");
-    has(page(U, "#/fleet"), "你名下当前没有持有的 SCM 服务器");
+    has(page(U, "#/fleet"), "你名下当前没有持有的平台服务器");
     has(page(U, "#/fleet/people"), "组内人员与账号管理只有管理员看得到");
     has(page(U, "#/admin/users"), "组内人员与账号管理只有管理员看得到");
     page(U, "#/log"); ok(!/平台操作/.test(el(U, "top").innerHTML), "记录的分类里还有平台操作");
@@ -241,7 +241,7 @@ module.exports = function register(ctx) {
     const U = accCtx(OVU, {...OWNER_ME, hosts: []});
     const h = page(U, "#/"); ok(!h.includes("开始使用") && !h.includes("还没有能用的主机"), "有可用主机仍提示开主机");
     run(U, "ACC.at.me = 1");
-    const m = page(U, "#/me"); has(m, "没有单独分配"); has(m, "你的项目还在 srv-a 上有任务");
+    const m = page(U, "#/me"); has(m, "<b>我的算力</b>"); has(m, "srv-a");
     const A = accCtx(OVU, OWNER_ME); ok(!page(A, "#/").includes("开始使用"), "分配了主机仍有开始使用");
   });
 
@@ -434,7 +434,7 @@ module.exports = function register(ctx) {
     const A = accCtx(OV, ADMIN_ME, "#/admin/users");
     run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify(USERS)}`);
     const h = page(A, "#/admin/users"); clean(h, "#/admin/users");
-    has(el(A, "top").innerHTML, "组内服务器"); ok(!h.includes("添加账号")); has(run(A, 'accountCardStatus({...ACC.users.users.find(u => u.name === "bob"), lock: null}, ACC.users.roles)'), "1 个待更新");
+    has(el(A, "top").innerHTML, "接入与管理"); ok(!h.includes("添加账号")); has(run(A, 'accountCardStatus({...ACC.users.users.find(u => u.name === "bob"), lock: null}, ACC.users.roles)'), "1 个待更新");
     has(h, "等设口令"); has(h, "已锁定"); has(h, 'data-drw="#/fleet/people/OWNER"');
     ok(!h.includes('data-acc="rm"') && !h.includes('data-accf="add"'), "名单展开了添加表单或危险操作");
     const boss = page(A, "#/admin/users/boss");
@@ -625,9 +625,10 @@ module.exports = function register(ctx) {
   ta("auth", "普通用户入口开放（#211，无池数据时安全降级）：我的资源侧栏、本人服务器/抽屉、本人共享盘与防泄密；poll 带 D.fleet 不误刷", async () => {
     const MEMBER_ME = {...OWNER_ME, fleet_person: "OWNER", pool_member: false};
     const U = accCtx(OVUM, MEMBER_ME);
-    // 1. 侧栏有「我的服务器」分组（SCM 平台、独立主机、Colab），无池数据时安全降级不报错，不含「人员」「保活守护」
+    // 1. 侧栏有「接入与管理」分组（平台服务器、Colab 额度），无池数据时安全降级不报错，不含「人员」「保活守护」与旧独立主机专页
     const sd = side(U);
-    has(sd, 'data-sec="myres"'); has(sd, "我的服务器"); has(sd, 'href="#/fleet"'); has(sd, 'href="#/fleet/standalone"'); has(sd, 'href="#/fleet/colab"');
+    has(sd, 'data-sec="manage"'); has(sd, "接入与管理"); has(sd, 'href="#/fleet"'); has(sd, 'href="#/fleet/colab"');
+    ok(!sd.includes("#/fleet/standalone"), "独立主机应并入统一主机列表，侧栏不再出现 #/fleet/standalone");
     ok(!sd.includes("#/fleet/people") && !sd.includes("#/fleet/guard") && !sd.includes("#/fleet/pool"), "普通用户侧栏出现了人员、保活守护或旧算力池");
     // 2. 我的服务器页：含本人 srv-b、保留借用人名 ME、屏蔽对方项目 proj-b 与他人服务器、无平台操作与旧入池按钮
     const fl = page(U, "#/fleet"); clean(fl, "普通用户我的服务器");
@@ -688,7 +689,7 @@ module.exports = function register(ctx) {
     // 4. 首页 noHost 收口：② 无分配主机、不在共有池，但名下持有 1 台组内服务器时给明确提示（#212、#224）
     const fleetOnlySnap = {...JSON.parse(JSON.stringify(OVUM)), hosts: [], projects: [], pool: null};
     const hpFleet = page(accCtx(fleetOnlySnap, {...OWNER_ME, hosts: [], pools: [], pool_member: false}), "#/"); clean(hpFleet, "仅名下有组内服务器首页");
-    has(hpFleet, '你名下有 1 台组内服务器（当前暂未接入调度，可在<a href="#/fleet">我的服务器</a>查看）');
+    has(hpFleet, '你名下有 1 台组内服务器（当前暂未接入调度，可在<a href="#/fleet">平台服务器</a>查看）');
     ok(!hpFleet.includes("你的账号还没有能用的主机"), "名下有组内服务器时不该再笼统说没有能用的主机");
     // 5. 首页 noHost 收口：③ 既无主机、不在池、名下也无组内服务器时保留原提示并补充加入共有池引导
     const emptySnap = {...JSON.parse(JSON.stringify(OVU)), hosts: [], projects: [], pool: null, fleet: null};
@@ -718,24 +719,25 @@ module.exports = function register(ctx) {
     const srv = S.fleet.servers[0];
     srv.id = "srv-own"; srv.holder = "OWNER"; srv.borrow = null;
     srv.manage = {on: true, auto: true, opt_out: false, hosted: false, account: "owner", can_toggle: true, worker_up: true, why: "已接入本人调度（worker 运行中）"};
-    const hostObj = {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-own", label: "node9（OWNER）", member_auto: true};
+    const hostObj = {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-own", label: "node9（OWNER）", member_auto: true,
+      caps: {...OV.hosts[0].caps, source: "member", tenancy: "member_auto"}, tags: [{k: "tenancy", text: "个人", tip: "组员本人自动接入的服务器，仅运行本人项目"}]};
     S.hosts = [hostObj];
     S.projects = [];
     S.pool = null;
     const U_ME = {...OWNER_ME, hosts: ["srv-own"], fleet_person: "OWNER", pools: [], pool_member: false, write: true, admin: false};
     const UC = accCtx(S, U_ME);
-    // 1. 总览：自动接入后不再报 noHost，主机表展示「我的服务器」徽标
+    // 1. 总览：自动接入后不再报 noHost，主机卡展示统一标签「个人」
     const hp = page(UC, "#/"); clean(hp, "#224 自动接入总览");
     ok(!hp.includes("你的账号还没有能用的主机"), "自动接入后不应出现无可用主机提示");
-    has(hp, "我的服务器"); has(hp, "node9（OWNER）");
-    // 2. 「我的服务器」卡片与抽屉展示「已接入调度」、调度接入行、切为仅监控弹窗与 worker 节
-    const fl = page(UC, "#/fleet"); clean(fl, "#224 我的服务器卡片");
+    has(hp, ">个人</span>"); has(hp, "node9（OWNER）");
+    // 2. 「平台服务器」卡片与抽屉展示「已接入调度」、调度接入行、切为仅监控弹窗与 worker 节
+    const fl = page(UC, "#/fleet"); clean(fl, "#224 平台服务器卡片");
     has(fl, "已接入调度");
     const drw = page(UC, "#/fleet/srv/srv-own"); clean(drw, "#224 服务器抽屉");
     has(drw, "调度接入"); has(drw, "已接入本人调度（worker 运行中）"); has(drw, "切为仅监控"); has(drw, "<b>worker</b>"); has(drw, "#/host/srv-own");
-    // 3. 「我的账号 → 概览」展示「我的服务器」卡片及切换按钮
-    const me = page(UC, "#/me"); clean(me, "#224 我的账号含我的服务器");
-    has(me, "<b>我的服务器</b>"); has(me, "srv-own"); has(me, "切为仅监控");
+    // 3. 「我的账号 → 概览」展示统一「我的算力」表及切换按钮
+    const me = page(UC, "#/me"); clean(me, "#224 我的账号含我的算力");
+    has(me, "<b>我的算力</b>"); has(me, "srv-own"); has(me, "切为仅监控");
     // 4. 点开弹窗并确认提交 POST api/fleet/manage（切为仅监控）
     run(UC, `POSTED = []; fetch = (u, o) => { POSTED.push([u, o?.body]); return Promise.resolve({ok: true, json: async () => ({id: "srv-own", on: false, msg: "已切为仅监控", manage: {on: false, auto: false, opt_out: true, hosted: false, account: "owner", can_toggle: true, worker_up: false, why: "已切为仅监控（不自动拉起 worker）"}})}); }; poll = () => {};`);
     await run(UC, 'manageAct("pick", {id: "srv-own", where: "me"})');
@@ -770,7 +772,8 @@ module.exports = function register(ctx) {
       on: true, auto: true, opt_out: false, hosted: false, account: "person6", can_toggle: true, worker_up: false,
       state: "relaunch_failed", blocked: false, why: "已接入本人调度，但上次自动拉起失败（退出码 3）：PermissionError，10 分钟后重试",
     };
-    const maOther = {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-other-ma", label: "node9（ALICE）", member_auto: true, member_account: "alice", status: {...JSON.parse(JSON.stringify(OV.hosts[0].status)), queues: []}};
+    const maOther = {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-other-ma", label: "node9（ALICE）", member_auto: true, member_account: "alice",
+      caps: {...OV.hosts[0].caps, source: "member", tenancy: "member_auto"}, status: {...JSON.parse(JSON.stringify(OV.hosts[0].status)), queues: []}};
     S4.hosts.push(maOther);
     S4.regs.push({host: "srv-other-ma", label: "node9（ALICE）", state: "active", home: S4.regs[0].home, standalone: false, stale: false, queues: []});
     const AC4 = accCtx(S4, ADMIN_ME);
@@ -812,6 +815,7 @@ module.exports = function register(ctx) {
     Object.assign(ext, {
       id: "ext-1", label: "外租机-1", standalone: true, worker_up: true, error: null, owner: "alice",
       platform: null, platform_kind: "other", lw: null, lease_end: null, borrow: null,
+      caps: {...OV.hosts[0].caps, home: ["local", "ext-1"], disk_scan: "work", claim: false, lifetime: "leased", platform_ops: "remind", tenancy: "personal", keepalive: "none", pool: null},
       work_disk: {root: "/data/work", total: 200 * 1024 ** 3, free: 80 * 1024 ** 3, work_b: 12 * 1024 ** 3, warn_gb: 20, stop_gb: 10, projects: {"proj-a": {b: 8 * 1024 ** 3}}, dirs: [], reclaimable: []},
     });
     S.hosts.push(ext);
@@ -904,19 +908,19 @@ module.exports = function register(ctx) {
     const E1 = mkCtx(ovSrc, emptySnap, {hash: "#/", filename: "overview.js", me: meEmpty});
     const h1 = page(E1, "#/");
     clean(h1, "普通用户有组员机空态");
-    has(h1, 'href="#/fleet">前往我的服务器</a>');
-    has(h1, 'data-drw="#/ext/new">+ 添加外部主机</button>');
+    has(h1, 'href="#/fleet">前往平台服务器</a>');
+    has(h1, 'data-drw="#/ext/new">接入主机</button>');
     // 有项目但无主机（进入主机表空态行）
     emptySnap.projects = [OV.projects[0]];
     const E2 = mkCtx(ovSrc, emptySnap, {hash: "#/", filename: "overview.js", me: meEmpty});
     const h2 = page(E2, "#/");
     clean(h2, "普通用户主机表空态");
     has(h2, "当前没有可用主机");
-    has(h2, 'href="#/fleet">前往我的服务器</a>接入名下组员机');
-    has(h2, 'data-drw="#/ext/new">+ 添加外部主机</button>');
-    // 只读普通用户不显示添加外部主机
+    has(h2, 'href="#/fleet">前往平台服务器</a>接入名下组员机');
+    has(h2, 'data-drw="#/ext/new">接入主机</button>');
+    // 只读普通用户不显示接入主机
     const E3 = mkCtx(ovSrc, emptySnap, {hash: "#/", filename: "overview.js", me: {...meEmpty, write: false, scopes: ["read"]}});
-    ok(!page(E3, "#/").includes("添加外部主机"), "只读用户空态不应显示添加外部主机");
+    ok(!page(E3, "#/").includes("接入主机"), "只读用户空态不应显示接入主机");
   });
   ta("auth", "#352 推送弹窗指引、类别开关免重填密钥、令牌/Colab 提示与无项目空首页引导", async () => {
     const userCats = [
@@ -1172,11 +1176,11 @@ module.exports = function register(ctx) {
     has(btns, "不用这台", "纯池用户登记在池内主机上的清单应恢复「不用这台」按钮");
     ok(run(U, 'canOvrUndo({kind: "pause", target: "proj-a", by: "owner", global: false, h: D.hosts[0]})'), "纯池用户池内物理机单机暂停应恢复可撤销");
 
-    // 2. #/me 展示「所属算力池」，剔除所属池物理机不误报「你的项目还在 X 上有任务」
+    // 2. #/me 统一「我的算力」表展示共有算力池，剔除所属池物理机不误报重复行
     const meHtml = page(U, "#/me"); clean(meHtml, "纯池用户 #/me");
-    has(meHtml, "所属算力池"); has(meHtml, "GPU 池"); has(meHtml, "pool:gpu");
-    has(meHtml, "通过所属算力池使用");
-    ok(!meHtml.includes("你的项目还在 srv-p1 上有任务"), "纯池用户 #/me 不应把所属池物理机误报为额外占用");
+    has(meHtml, "<b>我的算力</b>"); has(meHtml, "GPU 池"); has(meHtml, "pool:gpu");
+    has(meHtml, "共有算力池");
+    ok(!meHtml.includes("srv-p1"), "纯池用户 #/me 不应把所属池物理机误报为额外占用");
 
     // 3. 管理员人员页展示 u.pools，不再误报「未分配主机」
     const A = accCtx(snap, ADMIN_ME, "#/admin/users");
@@ -1217,10 +1221,9 @@ module.exports = function register(ctx) {
       alerts: [],
     };
     const U = accCtx(snap, P_ONLY);
-    // 1. 宽屏侧边栏：「我的服务器」分组下直接出现「共享盘」一级菜单项（与独立主机、Colab 并列）
+    // 1. 宽屏侧边栏：「接入与管理」分组下直接出现「共享盘」一级菜单项（与 Colab 额度并列）
     const sd = side(U);
-    has(sd, 'data-sec="myres"');
-    has(sd, 'href="#/fleet/standalone"');
+    has(sd, 'data-sec="manage"');
     has(sd, 'href="#/fleet/colab"');
     has(sd, 'href="#/fleet/disk"');
     has(sd, ">共享盘<");

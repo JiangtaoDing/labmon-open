@@ -213,7 +213,7 @@ module.exports = function register(ctx) {
     ok(!hd.includes("还没扫（0 个"), "不该出现自相矛盾的「还没扫（0 个」");
     has(hd, "stray_dir", "仍有待扫目录的行照常显示");
     has(hd, "还没扫（3 个目录排着）", "pending > 0 时照常写还没扫");
-    ok(run(O, 'diskLine("EXPORT_GONE")') === "", "人员卡不该把只剩已删除单位的行写成待扫描");
+    ok(run(O, 'personDiskLine("EXPORT_GONE")') === "", "人员卡不该把只剩已删除单位的行写成待扫描");
   });
   t("overview", "共享盘增长的关注档（#108）：7 天内占满或暴涨告警「暴涨」，30 天内「在涨」，不只靠颜色、不借告警红", () => {
     const G = 2 ** 30, free = run(O, "D.disk.df.free"), lv = x => run(O, `diskHeat(${JSON.stringify(x)})?.lv ?? null`);
@@ -237,11 +237,11 @@ module.exports = function register(ctx) {
     const css = ovHtml.replace(/\s+/g, " ");
     ok(/--heat: #[0-9a-f]{6}/.test(css) && !/--heat: var\(--(bad|warn|ok|accent)\)/.test(css), "关注档有自己的颜色");
   });
-  t("overview", "afterText / occItems / borrowBadge / hostShort / noWorkBadge", () => {
+  t("overview", "afterText / occItems / hostTags / hostShort / noWorkBadge", () => {
     ok(run(O, 'afterText([["proj-b", "x"], ["proj-a", "y"]], "proj-a")') === "proj-b 的 x、y");
     ok(run(O, 'afterText([["proj-a", "a"], ["proj-a", "b"], ["proj-a", "c"], ["proj-a", "d"], ["proj-a", "e"], ["proj-a", "f"]], "proj-a")') === "a、b、c 等 6 个前置");
     ok(run(O, "hostShort(D.hosts[1])") === "借 OWNER" && run(O, "hostShort(D.hosts[0])") === "srv-a");
-    const b = run(O, "borrowBadge(D.hosts[1].borrow, D.generated)"); clean(b, "borrowBadge"); has(b, "OWNER");
+    const b = run(O, "hostTags(D.hosts[1], {now: D.generated})"); clean(b, "hostTags"); has(b, "OWNER");
     const nw = run(O, `noWorkBadge(${NOW - 86400})`); has(nw, run(O, "NO_WORK")); has(nw, run(O, `ts(${NOW - 86400})`));
     ok(run(O, "noWorkBadge(null)") === "");
   });
@@ -709,7 +709,7 @@ module.exports = function register(ctx) {
     clean(topHome, "home topbar without auto-ops-home");
     ok(!topHome.includes('id="auto-ops-home"') && !topHome.includes("auto-ops-"), "管理员首页顶栏不应再显示「自动运维」按钮");
     ok(!topHome.includes("auto-cfg-") && !topHome.includes("auto-form"), "首页顶栏不应再挂复杂下拉表单浮层");
-    ok(run(OA, 'navModel({kind: "home"}).secs.find(s => s.id === "fleet")?.items?.[0]?.subs?.some(x => x[0] === "自动运维" && x[1] === "#/fleet/auto")'), "导航模型应保留「组内 → 自动运维」入口");
+    ok(run(OA, 'navModel({kind: "home"}).secs.find(s => s.id === "manage")?.items?.find(x => x.k === "fleet:slots")?.subs?.some(x => x[0] === "自动运维" && x[1] === "#/fleet/auto")'), "导航模型应保留「平台服务器 → 自动运维」入口");
     ok(!el(OA, "view").innerHTML.includes('id="sessbar"'), "自动续租与自动拉起均关闭且未登录时首页不应显示补登条");
 
     // 2. 组内服务器页：删除旧页内折叠卡片，点击标题行「自动运维」按钮走通用抽屉机制（#/fleet/auto 与 #/fleet/guard 均打开右侧抽屉）
@@ -1319,12 +1319,18 @@ module.exports = function register(ctx) {
     const baseH = JSON.parse(JSON.stringify(OV.hosts[0]));
     const ownExt = {...baseH, id: "mac-alice", label: "Alice 的 Mac", standalone: true, transport: "agent", platform_kind: "none",
       owner: "alice", host_kind: "personal", shared_count: 0, worker_up: true, lease_end: null, cpu_quota: 6, mem_quota_gb: 24, mps_vram_gb: 16, allow_shared_gpu: false,
+      caps: {...baseH.caps, link: "agent", home: ["local", "mac-alice"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "personal", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人", tip: "个人私有主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}],
       work_disk: {root: "/Users/alice/work", total: 500 * 2 ** 30, free: 180 * 2 ** 30, work_b: 20 * 2 ** 30, warn_gb: 20, stop_gb: 10}};
     const adminExt = {...baseH, id: "mac-admin", label: "管理员 Mac", standalone: true, transport: "agent", platform_kind: "none",
       owner: ADMIN_ME.name, host_kind: "personal", shared_count: 0, worker_up: true, lease_end: null, cpu_quota: 6, mem_quota_gb: 24, mps_vram_gb: 16, allow_shared_gpu: false,
+      caps: {...baseH.caps, link: "agent", home: ["local", "mac-admin"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "personal", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人", tip: "个人私有主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}],
       work_disk: {root: "/Users/admin/work", total: 500 * 2 ** 30, free: 180 * 2 ** 30, work_b: 20 * 2 ** 30, warn_gb: 20, stop_gb: 10}};
     const pubExt = {...baseH, id: "lab-fix-1", label: "实验室固定机-1", standalone: true, transport: "ssh", platform_kind: "other",
       owner: null, host_kind: "public", shared_count: 0, worker_up: false, error: null, lease_end: NOW + 12 * 3600, cpu_quota: 16, mem_quota_gb: 64, vram_quota_gb: 24, allow_shared_gpu: true,
+      caps: {...baseH.caps, link: "ssh", home: ["local", "lab-fix-1"], disk_scan: "work", claim: false, lifetime: "leased", deadline: true, platform_ops: "remind", tenancy: "public", keepalive: "none", pool: null},
+      tags: [{k: "lifetime", text: "外租限时", tip: "外平台租用"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}],
       work_disk: {root: "/data/work", total: 1000 * 2 ** 30, free: 400 * 2 ** 30, work_b: 50 * 2 ** 30, warn_gb: 20, stop_gb: 10}};
     S.hosts = [adminExt, pubExt];
 
@@ -1348,80 +1354,89 @@ module.exports = function register(ctx) {
       return {ok: true, status: 200, json: async () => ({ok: true})};
     };
 
-    // 1. 管理员视角：侧栏「组内服务器」下平级 4 个子页；独立主机页展示归属/授权 users、配额、租期、worker 启停与编辑
-    const A = mkCtx(ovSrc, S, {hash: "#/fleet/standalone", filename: "overview.js", me: {...ADMIN_ME, scopes: ["read", "project", "admin", "deploy"]}, fetch: mkFetch(true)});
+    // 1. 管理员视角：侧栏「接入与管理」（接入主机 / 平台服务器 / Colab 额度 / 人员与账号）；独立主机并入总览主机墙与统一抽屉
+    const A = mkCtx(ovSrc, S, {hash: "#/", filename: "overview.js", me: {...ADMIN_ME, scopes: ["read", "project", "admin", "deploy"]}, fetch: mkFetch(true)});
     A.RR = RR;
-    page(A, "#/fleet/standalone");
+    page(A, "#/");
     await new Promise(r => setTimeout(r, 0));
     const aSide = el(A, "side").innerHTML;
-    has(aSide, "组内服务器");
-    for (const [href, lbl] of [["#/fleet", "SCM 平台"], ["#/fleet/standalone", "独立主机"], ["#/fleet/colab", "Colab"], ["#/fleet/people", "人员与账号"]]) {
+    has(aSide, "接入与管理");
+    for (const [href, lbl] of [["#/ext/new", "接入主机"], ["#/fleet", "平台服务器"], ["#/fleet/colab", "Colab 额度"], ["#/fleet/people", "人员与账号"]]) {
       has(aSide, `href="${href}"`, `管理员侧栏缺少 ${href}`);
       has(aSide, lbl, `管理员侧栏缺少 ${lbl}`);
     }
-    const aStand = el(A, "view").innerHTML;
-    clean(aStand, "#448 管理员独立主机页");
-    has(aStand, "管理实验室公共固定机与本人独立主机", "#479/#481 管理员独立主机页副标题应明确为实验室公共固定机与本人独立主机");
-    ok(!aStand.includes("集中管理全部非 SCM 独立主机"), "#479 旧副标题文案应移除");
-    has(aStand, "+ 接入主机");
-    has(aStand, "出站 Agent"); has(aStand, "入站 SSH");
-    has(aStand, "CPU ≤ 6 核"); has(aStand, "MPS ≤ 16 GiB"); has(aStand, "外部占卡暂停放行");
-    has(aStand, "外部占卡时共享放行"); has(aStand, "lab@192.0.2.88:2222");
-    has(aStand, "alice、bob、charlie", "管理员应看到公共固定机授权名单");
-    has(aStand, 'data-swk="open-stop"', "管理员对本人在线独立机应有停止 worker 按钮");
-    has(aStand, 'data-wstart="lab-fix-1"', "管理员对离线公共机应复用唯一启动 worker 按钮");
-    has(aStand, 'data-drw="#/ext/mac-admin"'); has(aStand, 'data-drw="#/ext/lab-fix-1"');
+    ok(!aSide.includes("#/fleet/standalone"), "独立主机已并入统一主机列表，侧栏不再保留 #/fleet/standalone");
+    const aHome = el(A, "view").innerHTML;
+    clean(aHome, "#448/#723 管理员总览独立主机");
+    has(aHome, "接入主机");
+    has(aHome, 'data-swk="open-stop"', "管理员对本人在线独立机应在独立操作区显示停止 worker 按钮");
+    has(aHome, 'data-wstart="lab-fix-1"', "管理员对离线公共机应复用唯一启动 worker 按钮");
+    has(aHome, 'data-drw="#/ext/mac-admin"'); has(aHome, 'data-drw="#/ext/lab-fix-1"');
+    // 统一主机抽屉「细节」折叠含接入方式、防卡顿上限与公共机授权名单
+    const admMacDrw = drw(A, "#/host-drw/mac-admin");
+    await new Promise(r => setTimeout(r, 0));
+    const admMacDrw2 = el(A, "drwp").innerHTML;
+    has(admMacDrw2, "出站 Agent"); has(admMacDrw2, "CPU ≤ 6 核"); has(admMacDrw2, "MPS ≤ 16 GiB"); has(admMacDrw2, "外部占卡暂停放行");
+    const admPubDrw = drw(A, "#/host-drw/lab-fix-1");
+    await new Promise(r => setTimeout(r, 0));
+    const admPubDrw2 = el(A, "drwp").innerHTML;
+    has(admPubDrw2, "入站 SSH"); has(admPubDrw2, "外部占卡时共享放行"); has(admPubDrw2, "lab@192.0.2.88:2222");
+    has(admPubDrw2, "alice、bob、charlie", "管理员抽屉应看到公共固定机授权名单");
+    run(A, "closeDrw()");
     // 停止 worker 二次确认调用 POST api/worker/stop
     run(A, `standaloneWkAct("open-stop", "mac-admin")`);
     has(el(A, "view").innerHTML, "确认停止");
     await run(A, `standaloneWkAct("go-stop", "mac-admin")`);
     ok(calls.some(([u, b]) => u === "api/worker/stop" && b?.host === "mac-admin"), "应调用 POST api/worker/stop");
 
-    // 2. 普通用户视角（无 SCM 服务器）：分组名「我的服务器」，隐藏 SCM 平台与人员与账号；公共固定机纯只读且绝不泄露 users
+    // 2. 普通用户视角（无平台服务器）：分组名「接入与管理」，含接入主机与 Colab 额度，隐藏平台服务器与人员与账号；公共固定机纯只读且绝不泄露 users
     const SU = JSON.parse(JSON.stringify(S));
     SU.hosts = [ownExt, pubExt];
     SU.fleet = null;
     SU.access = {own: ["proj-a"], hosts: ["mac-alice", "lab-fix-1"], pools: []};
     const uMe = {...OWNER_ME, name: "alice", admin: false, write: true, hosts: ["mac-alice", "lab-fix-1"], colab: {balance: null, rate: null, active: null, updated: null, expire_at: null}};
-    const U = mkCtx(ovSrc, SU, {hash: "#/fleet/standalone", filename: "overview.js", me: uMe, fetch: mkFetch(false)});
+    const U = mkCtx(ovSrc, SU, {hash: "#/", filename: "overview.js", me: uMe, fetch: mkFetch(false)});
     U.RR = RR;
-    page(U, "#/fleet/standalone");
+    page(U, "#/");
     await new Promise(r => setTimeout(r, 0));
     const uSide = el(U, "side").innerHTML;
-    has(uSide, "我的服务器");
-    has(uSide, 'href="#/fleet/standalone"'); has(uSide, 'href="#/fleet/colab"');
+    has(uSide, "接入与管理");
+    has(uSide, 'href="#/ext/new"'); has(uSide, 'href="#/fleet/colab"');
+    ok(!uSide.includes("#/fleet/standalone"), "普通用户侧栏不应再出现 #/fleet/standalone");
     ok(!uSide.includes("未开启摘要"), "侧栏 Colab 副标题不应再出现「未开启摘要」");
-    ok(!uSide.includes('href="#/fleet"'), "普通用户无 SCM 服务器时侧栏应隐藏 SCM 平台");
+    ok(!uSide.includes('href="#/fleet"'), "普通用户无平台服务器时侧栏应隐藏平台服务器");
     ok(!uSide.includes("#/fleet/people"), "普通用户侧栏绝不能出现人员与账号");
-    const uStand = el(U, "view").innerHTML;
-    clean(uStand, "#448 普通用户独立主机页");
-    has(uStand, "本人私有 配额".replace(" ", "")); has(uStand, "个人私有");
-    has(uStand, "实验室公共机");
-    has(uStand, 'data-drw="#/ext/mac-alice"', "本人私有独立主机应允许编辑");
-    has(uStand, 'data-drw="#/ext/share/mac-alice"', "本人私有独立主机应提供快捷共享入口");
-    ok(!uStand.includes('data-drw="#/ext/lab-fix-1"'), "公共固定机绝不能给普通用户编辑按钮");
-    ok(!uStand.includes("bob") && !uStand.includes("charlie") && !uStand.includes("归属与授权"), "普通用户绝不能看到公共固定机 users 授权名单");
+    const uHome = el(U, "view").innerHTML;
+    clean(uHome, "#448/#723 普通用户总览独立主机");
+    has(uHome, ">个人</span>"); has(uHome, ">本机盘</span>");
+    has(uHome, 'data-drw="#/ext/mac-alice"', "本人私有独立主机应允许编辑");
+    has(uHome, 'data-drw="#/ext/share/mac-alice"', "本人私有独立主机应提供快捷共享入口");
+    ok(!uHome.includes('data-drw="#/ext/lab-fix-1"'), "公共固定机绝不能给普通用户编辑按钮");
+    ok(!uHome.includes("bob") && !uHome.includes("charlie"), "普通用户绝不能看到公共固定机 users 授权名单");
     // #483：普通用户对本人私有独立主机可自助启停 worker，公共固定机严格无启停按钮
-    has(uStand, 'data-swk="open-stop" data-id="mac-alice"', "普通用户对本人在线私有独立机应看到停止 worker 按钮");
-    ok(!uStand.includes('data-wstart="lab-fix-1"') && !uStand.includes('data-id="lab-fix-1"'), "公共固定机绝不能给普通用户 worker 启停按钮");
+    has(uHome, 'data-swk="open-stop" data-id="mac-alice"', "普通用户对本人在线私有独立机应看到停止 worker 按钮");
+    ok(!uHome.includes('data-wstart="lab-fix-1"') && !uHome.includes('data-id="lab-fix-1"'), "公共固定机绝不能给普通用户 worker 启停按钮");
     run(U, `standaloneWkAct("open-stop", "mac-alice")`);
     has(el(U, "view").innerHTML, "确认停止");
     calls.length = 0;
     await run(U, `standaloneWkAct("go-stop", "mac-alice")`);
     ok(calls.some(([u, b]) => u === "api/worker/stop" && b?.host === "mac-alice"), "普通用户停止本人主机应调用 POST api/worker/stop");
-    // 本人私有独立主机未启动时，独立主机页与主机抽屉均应显示「启动 worker」按钮（公网入口同样可用）
+    // 本人私有独立主机未启动时，总览主机卡与主机抽屉均应显示「启动 worker」按钮（公网入口同样可用）
     run(U, `D.hosts[0].worker_up = false; ME.entry = "public"; render(false);`);
     has(el(U, "view").innerHTML, 'data-wstart="mac-alice"', "普通用户对本人未启动独立主机应看到启动 worker 按钮");
     has(drw(U, "#/host-drw/mac-alice"), 'data-wstart="mac-alice"', "普通用户在本人独立主机抽屉应看到启动 worker 按钮");
-    ok(!drw(U, "#/host-drw/lab-fix-1").includes('data-wstart="lab-fix-1"'), "普通用户在公共固定机抽屉绝不能看到启动 worker 按钮");
+    const uPubDrw = drw(U, "#/host-drw/lab-fix-1");
+    ok(!uPubDrw.includes('data-wstart="lab-fix-1"'), "普通用户在公共固定机抽屉绝不能看到启动 worker 按钮");
+    ok(!uPubDrw.includes("bob") && !uPubDrw.includes("charlie"), "普通用户在公共固定机抽屉绝不能看到授权名单");
     // 彻底拦截 #/fleet/people 与 #/fleet/people/OWNER
     has(page(U, "#/fleet/people"), "组内人员与账号管理只有管理员看得到");
     page(U, "#/fleet/people/OWNER");
     ok(!run(U, "DKEY"), "普通用户访问 #/fleet/people/OWNER 不得打开人员抽屉");
-    // #/me 收口：无外部主机、无 Colab
+    // #/me 收口：统一「我的算力」表，不再重复外部主机卡片墙与 Colab 区块
     const uMeHtml = page(U, "#/me");
-    clean(uMeHtml, "#448 我的账号收口");
+    clean(uMeHtml, "#448/#723 我的账号收口");
     ok(!uMeHtml.includes("我的外部主机") && !uMeHtml.includes("我的 Colab"), "#/me 应移除重复的外部主机与 Colab 区块");
+    has(uMeHtml, "<b>我的算力</b>");
     has(uMeHtml, "命令行");
   });
 

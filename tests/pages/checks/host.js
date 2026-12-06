@@ -14,10 +14,10 @@ module.exports = function register(ctx) {
     const S = ovCtx(OVS, RR), hs = run(S, "D.hosts"), slow = hs.find(h => h.id === "srv-slow");
     const al = run(S, `alertsOf(${JSON.stringify(slow)}).map(a => a.msg).join("\\n")`);
     has(al, "srv-slow：worker 在，但这一轮已 5 分钟没写完状态（看板不替换它"); ok(!al.includes("容器可能已重启") && !al.includes("看板会自动拉起"), al);
-    const b = run(S, `workerBadge(${JSON.stringify(slow)})`); has(b, "b-warn"); has(b, "worker 慢（5 分钟未更新）"); has(b, "PID 4321");
+    const b = run(S, `hostStateBadge(${JSON.stringify(slow)})`); has(b, "b-warn"); has(b, ">准备中</span>"); has(b, "worker 慢（5 分钟未更新）"); has(b, "PID 4321");
     ok(run(S, `hostDot(${JSON.stringify(slow)})`) === "var(--warn)", "慢的该是黄点");
     const dead = {...slow, worker_alive: false, worker_slow: false};
-    has(run(S, `workerBadge(${JSON.stringify(dead)})`), "worker 不在（5 分钟未更新）");
+    const bd = run(S, `hostStateBadge(${JSON.stringify(dead)})`); has(bd, "b-bad"); has(bd, ">掉线</span>"); has(bd, "worker 不在（5 分钟未更新）");
     has(run(S, `alertsOf(${JSON.stringify(dead)}).map(a => a.msg).join("\\n")`), "worker 不在，看板会自动拉起");
     ok(run(S, `hostDot(${JSON.stringify(dead)})`) === "var(--bad)", "进程不在的该是红点");
     const hp = page(S, "#/host/srv-slow"); clean(hp, "srv-slow"); has(hp, "worker 慢"); ok(!hp.includes("容器可能已重启"), "主机页不该说容器重启");
@@ -170,7 +170,7 @@ module.exports = function register(ctx) {
       "借用中服务器抽屉仍应隐藏换人、换节点、关机、开保活");
     ok(!run(O, 'srvBtns({...D.fleet.servers.find(s => s.id === "srv-b"), state: "down"})').includes('data-fop="renewone"'),
       "掉线的借用机不该显示续租按钮");
-    has(run(O, 'hostStrip(D.hosts.find(h => h.id === "srv-b"))'), 'data-fop="renewone"', "主机页借用机概况条应同步开放续租按钮");
+    has(run(O, 'hostCard(D.hosts.find(h => h.id === "srv-b"), {mode: "page"})'), 'data-fop="renewone"', "主机页借用机统一主机卡应同步开放续租按钮");
     r = run(O, 'RPICK = null; renewDrawer("")');
     ok(!/data-rsel="srv-b"[^>]*checked/.test(r), "批量续租抽屉打开时默认不应自动勾选借用中服务器");
     ok(!/data-rsel="srv-b"[^>]*disabled/.test(r), "借用中的服务器在批量续租里应允许手动勾选");
@@ -247,10 +247,10 @@ module.exports = function register(ctx) {
     ok(!run(O, "alertsOf({...D.hosts[1], borrow: {...D.hosts[1].borrow, late: []}}).map(a => a.msg)").join("\n").includes("不会在这台放行"), "没有 late 也报了约定挡住");
     has(page(O, "#/host/srv-b"), "不会在这台放行");
   });
-  t("overview", "概况条：主机在 [fleet] 里才给「续租」按钮，不在就只有预备 / 取消预备", () => {
-    const h = run(O, "hostStrip(D.hosts[0])"); has(h, "renewone"); has(h, "预备续租"); has(h, "本地依赖 2 格");
-    const S = ovCtx(OVS, RR), h2 = run(S, "hostStrip(D.hosts[1])"); ok(!h2.includes("renewone"), "主机清单没有 [fleet] 段还给了续租一台的按钮"); has(h2, "取消预备");
-    clean(run(O, "hostStrip(D.hosts[1])"), "借来的概况条");
+  t("overview", "主机页卡片操作：主机在 [fleet] 里才给「续租」按钮，不在就只有预备 / 取消预备", () => {
+    const h = run(O, 'hostCard(D.hosts[0], {mode: "page"})'); has(h, "renewone"); has(h, "预备续租"); has(h, "本地依赖 2 格");
+    const S = ovCtx(OVS, RR), h2 = run(S, 'hostCard(D.hosts[1], {mode: "page"})'); ok(!h2.includes("renewone"), "主机清单没有 [fleet] 段还给了续租一台的按钮"); has(h2, "取消预备");
+    clean(run(O, 'hostCard(D.hosts[1], {mode: "page"})'), "借来的主机页卡片");
     const bs = run(O, "borrowSec(D.fleet.servers[0])"); has(bs, `借来</span><span>${run(O, `ts(${NOW - 16 * H})`)}`, "借用抽屉：借来的时刻是 epoch 秒，经 ts");
     ok(run(O, "dtLocal(0)") === "" && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(run(O, `dtLocal(${NOW})`)), "dtLocal：epoch 秒 → 时刻控件的值");
   });
@@ -288,8 +288,8 @@ module.exports = function register(ctx) {
     const bs = run(O, 'borrowSec(D.fleet.servers.find(s => s.id === "srv-b"))');
     has(bs, `约定</span><span>${run(O, `tsNear(${until})`)}</span>`, "借用抽屉的约定"); has(bs, `截止</span><span>${run(O, `tsNear(${NOW + 6 * 86400})`)} `, "借用抽屉的截止");
     ok(run(O, `tsNear(${until})`).endsWith(":37"), "约定要写到分");
-    const soon = NOW + 120, near = run(O, `tsNear(${soon})`), bb = run(O, `borrowBadge({...D.hosts[1].borrow, cutoff: ${soon}, why: "约定"}, D.generated)`);
-    has(bb, `到 ${near}`); clean(bb, "约定在今天的小标签");
+    const soon = NOW + 120, near = run(O, `tsNear(${soon})`), bb = run(O, `hostTags({...D.hosts[1], borrow: {...D.hosts[1].borrow, cutoff: ${soon}, why: "约定"}, tags: undefined}, {now: D.generated})`);
+    has(bb, "借自 OWNER"); has(bb, `${near} 前跑得完的任务才放行（约定）`); clean(bb, "约定在今天的借用标签");
     if (new Date(soon * 1000).toDateString() === new Date().toDateString()) ok(near === run(O, `tsHM(${soon})`), "今天的只写时分：" + near);
     has(run(O, `borrowText({...D.hosts[1].borrow, cutoff: ${soon}, why: "约定"}, D.generated)`), `${near} 前跑得完的任务才放行（约定）`);
     // 借来用的表单（Issue #26）：日期框 + 时、分两个下拉（分按 5 分钟一档，已有的值不在档上时另加它那一分），小签、一句到几点
@@ -430,9 +430,13 @@ module.exports = function register(ctx) {
     Object.assign(ext, {
       id: "ext-1", label: "ext-1（外租机）", platform: null, platform_kind: "other", share: "private", standalone: true,
       lease_end: NOW + 5 * H, renew: null, auto_res: null, lend: null, borrow: null,
+      caps: {...OV.hosts[0].caps, home: ["local", "ext-1"], disk_scan: "work", claim: false, lifetime: "leased", deadline: true, platform_ops: "remind", tenancy: "public", keepalive: "none", pool: null},
+      tags: [{k: "lifetime", text: "外租限时", tip: "外平台租用，看板仅做租期提醒"}, {k: "disk", text: "本机盘", tip: "独立工作盘，不挂集群共享盘"}],
     });
     const ext2 = JSON.parse(JSON.stringify(ext));
-    Object.assign(ext2, {id: "ext-2", label: "ext-2（自有机）", platform_kind: "none", lease_end: null});
+    Object.assign(ext2, {id: "ext-2", label: "ext-2（自有机）", platform_kind: "none", lease_end: null,
+      caps: {...ext.caps, home: ["local", "ext-2"], lifetime: "owned", deadline: false, platform_ops: "none"},
+      tags: [{k: "disk", text: "本机盘", tip: "独立工作盘，不挂集群共享盘"}]});
     S.hosts.push(ext, ext2);
     S.regs.push(
       {host: "ext-1", label: "ext-1（外租机）", state: "active", returned: null, home: "~/.local/share/labmon/work/labmon", standalone: true, stale: false, t: NOW - 4,
@@ -443,13 +447,13 @@ module.exports = function register(ctx) {
     const home = page(C, "#/");
     clean(home, "含独立主机的总览");
     has(home, "ext-1（外租机）");
-    has(home, ">实验室公共机</span>");
-    has(home, "独立主机不挂集群共享盘");
+    has(home, ">外租限时</span>");
+    has(home, ">本机盘</span>");
     has(home, "请在外平台手动续租或提前迁移任务");
     const hp = page(C, "#/host/ext-1");
     clean(hp, "外平台独立主机页");
-    has(hp, "外平台独立主机");
-    has(hp, "外平台手动续租");
+    has(hp, ">外租限时</span>");
+    has(hp, ">本机盘</span>");
     ok(!hp.includes("预备续租"), "外平台独立主机不应显示预备续租按钮");
     // 两台独立主机即使 home 字符串相同，regTo 也不允许互搬登记，且 adoptSrc 返回 null
     ok(run(C, 'regTo(D.regs.find(x => x.host === "ext-1"), "proj-a").length') === 0, "独立主机不应列出可搬目标");
@@ -480,14 +484,16 @@ module.exports = function register(ctx) {
     Object.assign(ext, {
       id: "ext-4090", label: "ext-4090（外租）", platform: null, platform_kind: "other", share: "private", standalone: true,
       owner: ADMIN_ME.name, host_kind: "personal", shared_count: 0, lw: null, work_disk: wd, lease_end: NOW + 5 * 86400, renew: null, auto_res: null, lend: null, borrow: null,
+      caps: {...OV.hosts[0].caps, home: ["local", "ext-4090"], disk_scan: "work", claim: false, lifetime: "leased", deadline: true, platform_ops: "remind", tenancy: "personal", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人", tip: "个人私有主机"}, {k: "lifetime", text: "外租限时", tip: "外平台租用"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}],
     });
     ext.status.disk_gate = wd.disk_gate;
     S.hosts.push(ext);
     const C = ovCtx(S, RR);
     const home = page(C, "#/");
     clean(home, "含本地工作盘与闸门的总览");
-    has(home, "+ 添加外部主机");
-    has(home, "闸门 · 剩 8");
+    has(home, "接入主机");
+    has(home, "暂停接新");
     has(home, "本地盘可用空间不足");
     C.RTAB = "lw";
     const hp = page(C, "#/host/ext-4090");
@@ -498,17 +504,17 @@ module.exports = function register(ctx) {
     has(hp, "可回收");
     ok(!hp.includes("labmon worker clean ext-4090"), "本地工作盘不应再展示 labmon worker clean 复制命令");
     has(hp, "预览清理缓存");
-    has(hp, "管理外部机");
+    has(hp, "编辑配置");
     ok(!hp.includes("续租会清空"), "独立主机资源卡与工作盘不应出现续租清空提示");
-    // 打开新增外部机抽屉
+    // 打开接入主机抽屉
     const drw = page(C, "#/ext/new");
-    clean(drw, "新增外部主机右侧抽屉");
-    has(drw, "添加外部主机");
+    clean(drw, "接入主机右侧抽屉");
+    has(drw, "接入主机");
     has(drw, "保存并生成公钥");
     has(drw, "零私钥上传");
-    // 「独立主机」子页（#/fleet/standalone）集中展示独立主机；「我的账号（#/me）」不再重复外部主机区块
+    // 旧路由 #/fleet/standalone 回退总览（独立主机已并入统一主机列表）；「我的账号（#/me）」使用统一我的算力表
     const stPage = page(C, "#/fleet/standalone");
-    clean(stPage, "独立主机子页");
+    clean(stPage, "旧独立主机路由回退总览");
     has(stPage, "ext-4090（外租）");
     const me = page(C, "#/me");
     clean(me, "我的账号收口");
@@ -673,13 +679,15 @@ module.exports = function register(ctx) {
       id: "lab-win-01", label: "实验室固定机-1", transport: "agent",
       platform: null, platform_kind: "none", share: "private", standalone: true,
       owner: null, lw: null, work_disk: null, lease_end: null, renew: null, auto_res: null, lend: null, borrow: null,
+      caps: {...OV.hosts[0].caps, link: "agent", home: ["local", "lab-win-01"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "public", keepalive: "none", pool: null},
+      tags: [{k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent（免开入站 SSH）"}],
     });
     S.hosts.push(ag);
     const C = ovCtx(S, RR);
     const home = page(C, "#/");
     clean(home, "Agent 主机总览页");
     has(home, "实验室固定机-1");
-    has(home, ">Agent<", "Agent 主机应显示 Agent 徽章");
+    has(home, ">仅出站</span>", "Agent 主机应经 hostTags 显示统一「仅出站」标签");
     has(tips(home), "出站 Agent（免开入站 SSH）");
     // 外部主机抽屉切到出站 Agent 模式：隐藏 SSH 输入、展示公共机授权用户、资源上限（防卡顿）与令牌引导
     const drw = page(C, "#/ext/new");
@@ -803,11 +811,17 @@ module.exports = function register(ctx) {
     const S = JSON.parse(JSON.stringify(OV));
     const baseH = JSON.parse(JSON.stringify(OV.hosts[0]));
     const pubH = {...baseH, id: "pub-fix", label: "公共机", standalone: true, transport: "agent", platform_kind: "none",
-      owner: null, host_kind: "public", shared_count: 0, worker_up: true};
+      owner: null, host_kind: "public", shared_count: 0, worker_up: true,
+      caps: {...baseH.caps, link: "agent", home: ["local", "pub-fix"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "public", keepalive: "none", pool: null},
+      tags: [{k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}]};
     const privH = {...baseH, id: "bob-priv", label: "Bob私有", standalone: true, transport: "agent", platform_kind: "none",
-      owner: "bob", host_kind: "personal", shared_count: 0, worker_up: true};
+      owner: "bob", host_kind: "personal", shared_count: 0, worker_up: true,
+      caps: {...baseH.caps, link: "agent", home: ["local", "bob-priv"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "personal", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人", tip: "个人私有主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}]};
     const shH = {...baseH, id: "bob-sh", label: "Bob共享", standalone: true, transport: "agent", platform_kind: "none",
-      owner: "bob", host_kind: "owner_shared", shared_count: 2, worker_up: true};
+      owner: "bob", host_kind: "owner_shared", shared_count: 2, worker_up: true,
+      caps: {...baseH.caps, link: "agent", home: ["local", "bob-sh"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "owner_shared", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人·共享", tip: "个人共享主机"}, {k: "disk", text: "本机盘", tip: "独立工作盘"}, {k: "link", text: "仅出站", tip: "出站 Agent"}]};
     // 机主优先排位解释（rankTip owner_prio）
     shH.status = {
       ...shH.status,
@@ -854,31 +868,31 @@ module.exports = function register(ctx) {
     const B = mkCtx(ctx.ovSrc, S, {hash: "#/", filename: "overview.js", me: bobMe, fetch: mkFetch(bobApiHosts)});
     B.RR = RR;
     const bobHome = page(B, "#/");
-    clean(bobHome, "#481 机主总览四态徽章");
-    has(bobHome, ">实验室公共机</span>");
-    has(bobHome, ">个人私有</span>");
-    has(bobHome, ">已共享 2 人</span>");
+    clean(bobHome, "#481 机主总览统一标签");
+    has(bobHome, ">本机盘</span>");
+    has(bobHome, ">个人</span>");
+    has(bobHome, ">个人·共享</span>");
     // rankTip 解释机主非抢占优先
     const rTip1 = run(B, '(() => { const h = D.hosts[2], ws = h.status.waiting.map(w => ({...w, h})); return rankTip(ws[0], ws); })()');
     const rTip2 = run(B, '(() => { const h = D.hosts[2], ws = h.status.waiting.map(w => ({...w, h})); return rankTip(ws[1], ws); })()');
     has(rTip1, "机主优先：个人共享机上有空资源时机主本人项目非抢占优先放行");
     has(rTip2, "属于本机机主，个人共享机有空资源时机主优先放行");
 
-    // 2. 被共享管理员（boss）视角：看到「共享自 bob」，且对他人共享机 bob-sh 绝无编辑/共享/启停按钮
+    // 2. 被共享管理员（boss）视角：总览主机墙看到统一标签，且对他人共享机 bob-sh 绝无编辑/共享/启停按钮
     const bossMe = {...ADMIN_ME, name: "boss", scopes: ["read", "project", "admin", "deploy"]};
     const SAdm = JSON.parse(JSON.stringify(S));
     SAdm.hosts = [pubH, shH];
-    const A = mkCtx(ctx.ovSrc, SAdm, {hash: "#/fleet/standalone", filename: "overview.js", me: bossMe, fetch: mkFetch([
+    const A = mkCtx(ctx.ovSrc, SAdm, {hash: "#/", filename: "overview.js", me: bossMe, fetch: mkFetch([
       {id: "pub-fix", standalone: true, transport: "agent", owner: null, host_kind: "public", shared_count: 0, users: ["alice"]},
       {id: "bob-sh", standalone: true, transport: "agent", owner: "bob", host_kind: "owner_shared", shared_count: 2},
     ])});
     A.RR = RR;
-    page(A, "#/fleet/standalone");
+    page(A, "#/");
     await new Promise(r => setTimeout(r, 10));
     const admStand = el(A, "view").innerHTML;
-    clean(admStand, "#481 被共享管理员独立主机页");
-    has(admStand, ">实验室公共机</span>");
-    has(admStand, ">共享自 bob</span>");
+    clean(admStand, "#481 被共享管理员总览");
+    has(admStand, ">本机盘</span>");
+    has(admStand, ">个人·共享</span>");
     has(admStand, 'data-drw="#/ext/pub-fix"', "管理员可编辑实验室公共机");
     ok(!admStand.includes('data-drw="#/ext/bob-sh"') && !admStand.includes('data-drw="#/ext/share/bob-sh"'), "被共享管理员对他人共享机绝不能显示编辑或共享按钮");
     ok(!admStand.includes('data-swk="open-stop" data-id="bob-sh"'), "被共享管理员对他人共享机绝不能显示停止 worker 按钮");

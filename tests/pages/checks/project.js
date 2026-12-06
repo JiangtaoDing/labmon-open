@@ -634,15 +634,13 @@ module.exports = function register(ctx) {
     ok(!rc.includes("</span> 算力池</b>"), "资源小图不该画算力池"); has(rc, "srv-h", "项目主机照常画");
     ok(run(C, 'hostShort(D.hosts.find(h => h.pool))') === "算力池", "短名");
   });
-  t("project", "项目页共有算力池主机小角标（#251）：顶栏、资源卡与时间线主机表头复用紧凑「池」角标，悬停展示所属共有池名，非池主机不受影响且转义恶意字符", () => {
+  t("project", "项目页共有算力池主机统一标签（#251、#690 U3a）：顶栏、资源卡经 hostTags 一处生成池标签，时间线表头复用 poolBadgeSvg，非池主机不受影响且转义恶意字符", () => {
     const C = pjCtx(PJ, EVN), h = app(C);
     const top = run(C, "topline()"), rc = run(C, "resourcesCard()");
-    has(top, '<span class="badge b-pool" data-tip="所属共有算力池：A6000 共有池">池</span>', "顶栏入池主机应展示紧凑池角标且悬停含池名");
-    ok(!top.includes("池 · A6000 共有池"), "顶栏不应再展示过大的「池 · 池名」药丸标签");
-    ok((top.match(/class="badge b-pool"/g) || []).length === 1, "顶栏只有入池主机 srv-h 出池角标");
-    has(rc, '<span class="badge b-pool" data-tip="所属共有算力池：A6000 共有池">池</span>', "资源卡标题处应展示紧凑池角标且悬停含池名");
-    ok(!rc.includes("池 · A6000 共有池"), "资源卡不应再展示过大的「池 · 池名」药丸标签");
-    ok((rc.match(/class="badge b-pool"/g) || []).length === 1, "资源卡只有入池主机 srv-h 出池角标");
+    has(top, 'class="badge b-pool tag-sm" data-tag-k="tenancy" data-tip="所属共有算力池：A6000 共有池">池·A6000 共有池</span>', "顶栏入池主机应经 hostTags 展示统一池标签且悬停含池名");
+    ok((top.match(/class="badge b-pool\b/g) || []).length === 1, "顶栏只有入池主机 srv-h 出池标签");
+    has(rc, 'class="badge b-pool" data-tag-k="tenancy" data-tip="所属共有算力池：A6000 共有池">池·A6000 共有池</span>', "资源卡标题处应经 hostTags 展示统一池标签且悬停含池名");
+    ok((rc.match(/class="badge b-pool\b/g) || []).length === 1, "资源卡只有入池主机 srv-h 出池标签");
     run(C, "drawTimeline()");
     const tl = el(C, "tlbox").innerHTML;
     has(tl, '<g class="pbadge-svg" data-tip="所属共有算力池：A6000 共有池">', "时间线入池主机表头应展示紧凑池角标且悬停含池名");
@@ -662,12 +660,13 @@ module.exports = function register(ctx) {
     const etl = el(E, "tlbox").innerHTML;
     clean(etl, "evil 时间线共有池小角标");
     has(etl, `class="pbadge-svg" data-tip="所属共有算力池：池${BADESC}"`, "evil 时间线池角标应正确转义");
-    // 工作台首页主机表复用同一套 poolBadge
+    // 工作台首页主机卡复用同一套 hostTags
     const ovSnap = JSON.parse(JSON.stringify(OV));
     ovSnap.hosts[0].pool_id = "shared"; ovSnap.hosts[0].pool_label = "A6000 共有池"; ovSnap.hosts[0].pool_exclusive = true;
+    delete ovSnap.hosts[0].tags;
     const ovHome = page(accCtx(ovSnap, ADMIN_ME), "#/");
-    has(ovHome, '<span class="badge b-pool" data-tip="所属共有算力池：A6000 共有池（独占，请经池入口提交）">池</span>', "工作台首页主机表应复用紧凑池角标并在悬停说明独占/开放");
-    ok((ovHome.match(/class="badge b-pool"/g) || []).length === 1, "工作台首页主机表只有入池主机出池角标");
+    has(ovHome, 'class="badge b-pool" data-tag-k="tenancy" data-tip="所属共有算力池：A6000 共有池（独占，请经池入口提交）">池·A6000 共有池</span>', "工作台首页主机卡应复用 hostTags 并在悬停说明独占/开放");
+    ok((ovHome.match(/class="badge b-pool\b/g) || []).length === 1, "工作台首页主机卡只有入池主机出池标签");
   });
   t("project", "项目页 CPU 占用监控（#208）：顶部 CPU 卡片展示核数/配额与限流，时间线主机行同轴叠画不同颜色 CPU 折线与图例、悬停读数，兼容旧快照", () => {
     const C = pjCtx(PJ, EVN), h = app(C);
@@ -761,12 +760,12 @@ module.exports = function register(ctx) {
 
     // 1. 顶栏按池聚合：pool-alpha 有 7 台正常在线（node-1..6 + node-8，node-7 因 throttle_alert 前置），离线/借用/限流告警前置单列
     const top = h.split('<div class="kpis">')[0];
-    has(top, 'class="badge b-pool"', "聚合摘要应复用 poolBadge 紧凑角标");
-    has(top, "pool-alpha · 7台", "同池 >= 2 台正常在线应按池聚合为紧凑药丸");
+    has(top, 'class="badge b-pool tag-sm"', "聚合摘要应复用 hostTags 池标签");
+    has(top, "池·pool-alpha</span> · 7台", "同池 >= 2 台正常在线应按池聚合为紧凑药丸");
     has(tips(top), "共有算力池：pool-alpha（7 台在线）", "聚合悬停含池摘要");
     has(tips(top), "node-1：在线", "聚合悬停含完整主机清单");
     has(tips(top), "node-6：在线", "聚合悬停含完整主机清单");
-    const idxOff = top.indexOf("node-off"), idxBrw = top.indexOf("借 PEER"), idxThr = top.indexOf("node-7"), idxAgg = top.indexOf("pool-alpha · 7台");
+    const idxOff = top.indexOf("node-off"), idxBrw = top.indexOf("借 PEER"), idxThr = top.indexOf("node-7"), idxAgg = top.indexOf("池·pool-alpha</span> · 7台");
     ok(idxOff > 0 && idxBrw > 0 && idxThr > 0 && idxAgg > 0, "离线、借用、限流告警与聚合胶囊都应出现");
     ok(idxOff < idxAgg && idxBrw < idxAgg && idxThr < idxAgg, "离线、借用与限流告警主机应排在聚合胶囊之前");
 
@@ -859,14 +858,14 @@ module.exports = function register(ctx) {
   t("project", "项目页可用算力收口与范围外活跃主机标记（#417）：范围外活跃主机展示「范围外」徽章且不随池折叠、移除旧「已还 N 台」尾巴、空范围显示友好空态", () => {
     const oosHost = {...PJ.hosts[0], id: "srv-oos", label: "srv-oos（范围外）", out_of_scope: true, pool_id: "shared", pool_label: "A6000 共有池"};
     const deadRet = {id: "srv-dead", label: "srv-dead", ok: false, returned: NOW - 86400, error: "已归还"};
-    const mkPool = i => ({...PJ.hosts[0], id: `p-${i}`, label: `p-${i}`, pool_id: "shared", pool_label: "A6000 共有池", borrow: null});
+    const mkPool = i => ({...PJ.hosts[0], id: `p-${i}`, label: `p-${i}`, pool_id: "shared", pool_label: "A6000 共有池", borrow: null, tags: undefined});
     const S = {...PJ, hosts: [oosHost, deadRet, ...[1, 2, 3, 4, 5].map(mkPool)]};
     const C = pjCtx(S, EVN);
     const top = run(C, "topline()"), rc = run(C, 'SS.set("resOpen", true); resourcesCard()');
     clean(top, "范围外顶栏"); clean(rc, "范围外资源卡");
     has(top, '<span class="badge b-warn"', "顶栏范围外活跃主机应有警告徽章");
     has(top, ">范围外</span>", "顶栏范围外活跃主机应标「范围外」");
-    has(top, "A6000 共有池 · 5台", "正常池主机 >= 2 台照常聚合，范围外主机不计入正常池聚合");
+    has(top, "池·A6000 共有池</span> · 5台", "正常池主机 >= 2 台照常聚合，范围外主机不计入正常池聚合");
     ok(!top.includes("已还 1 台"), "顶栏不再展示旧的「已还 N 台」僵尸尾巴");
     has(rc, "srv-oos（范围外）", "资源卡展示范围外活跃主机");
     has(rc, ">范围外</span>", "资源卡范围外活跃主机同样复用「范围外」徽章");
@@ -930,11 +929,11 @@ module.exports = function register(ctx) {
     const top = h.split('<div class="kpis">')[0];
     // 1. 同池仅 2 台正常在线即折叠为紧凑药丸；离线与借用仍前置单列
     has(top, 'data-pool-jump="共有池A"', "同池 2 台正常在线即应折叠为可点击药丸");
-    has(top, "共有池A · 2台", "折叠药丸文案应为紧凑格式");
+    has(top, "池·共有池A</span> · 2台", "折叠药丸文案应为紧凑格式");
     has(tips(top), "共有算力池：共有池A（2 台在线）", "折叠药丸悬停应含逐台在线摘要");
     has(tips(top), "pool-1（A100 节点）：在线", "折叠药丸悬停应含完整主机名");
     ok(!top.includes("pool-1（A100 节点）</span>"), "折叠后的同池正常主机不应再单列在顶栏");
-    ok(top.indexOf("pool-3") < top.indexOf("共有池A · 2台") && top.indexOf("借 PEER") < top.indexOf("共有池A · 2台"), "离线与借用主机应前置在折叠药丸之前，且借用主机顶栏统一用 hostShort 的「借 PEER」");
+    ok(top.indexOf("pool-3") < top.indexOf("池·共有池A</span> · 2台") && top.indexOf("借 PEER") < top.indexOf("池·共有池A</span> · 2台"), "离线与借用主机应前置在折叠药丸之前，且借用主机顶栏统一用 hostShort 的「借 PEER」");
     has(tips(top), "brw-1（借自 PEER）", "借用主机完整 h.label 仍保留在悬停 tip 中");
     // 2. 顶栏单机用短名去掉括号备注，完整 h.label 放 tip，资源卡仍显示完整 h.label
     has(top, "> 34</span>", "顶栏单机应去掉括号内长备注");
@@ -1163,8 +1162,9 @@ module.exports = function register(ctx) {
     run(Q, 'SS.set("resOpen", true); render();');
     const h = app(Q);
     clean(h, "#562 项目页维护中");
-    has(h, '<span class="badge b-warn"', "项目页顶栏与资源卡应显示温和琥珀徽标");
-    has(h, ">维护中</span>", "普通用户项目页应显示脱敏后的维护中");
+    has(h, '<span class="badge b-warn', "项目页顶栏与资源卡应显示温和琥珀状态徽标");
+    has(h, ">准备中</span>", "在途平台操作应归入全站统一 5 状态词「准备中」");
+    has(tips(h), "维护中", "具体原因「维护中」应保留在悬停提示中");
     ok(!h.includes('style="color:var(--bad)">（显示 '), "操作中旧数据提示不应标红");
   });
   t("project", "#581 算力池共享清单：一条稳定的逻辑车道画在池那一组下，在跑的行写认领它的那台，失联的标冻结，待核验的不排", () => {

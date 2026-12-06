@@ -43,14 +43,14 @@ module.exports = function register(ctx) {
 
     // 校验核心页面均有对应帮助章节
     const covered = new Set(secs.flatMap(s => s.pages || []));
-    for (const pg of ["home", "pool", "log", "fleet:slots", "fleet:standalone", "fleet:colab", "fleet:people", "me"]) {
+    for (const pg of ["home", "pool", "log", "fleet:slots", "fleet:colab", "fleet:people", "me"]) {
       ok(covered.has(pg), `核心页面 ${pg} 缺少对应的帮助章节映射`);
     }
   });
 
   t("help", "#456 管理员视角：抽屉滑出、上下文默认章节与保留底页 BG", () => {
     const C = makeOv({
-      hash: "#/fleet/standalone",
+      hash: "#/fleet/colab",
       live: true,
       me: {name: "ADMIN", role: "admin", role_name: "管理员", entry: "lan", entry_name: "内网", admin: true, write: true, ops: true, account: true, scopes: ["read", "write", "admin"], own: [], hosts: []},
     });
@@ -58,18 +58,18 @@ module.exports = function register(ctx) {
     has(sideHtml, 'href="#/help"', "桌面侧栏底部应有使用说明入口");
     has(sideHtml, "使用说明", "桌面侧栏底部应显示「使用说明」");
 
-    // 从独立主机页打开 #/help，应自动定位到 standalone 且保留 BG
+    // 从 Colab 额度页打开 #/help，应自动定位到 colab 且保留 BG
     run(C, 'nav("#/help")');
     const h = drwHtml(C);
     clean(h, "#/help（管理员）");
-    has(h, 'data-help-sec="standalone"', "从独立主机页打开 #/help 应默认定位到 standalone 章节");
-    has(h, "SCM 与运维", "管理员应看到 SCM 平台与自动运维章节");
+    has(h, 'data-help-sec="colab"', "从 Colab 页打开 #/help 应默认定位到 colab 章节");
+    has(h, "平台与运维", "管理员应看到平台服务器与自动运维章节");
     has(h, "算力池", "管理员应看到算力池章节");
     has(h, "人员与权限", "管理员应看到人员与公网权限章节");
 
-    // 关闭抽屉应回到独立主机底页
+    // 关闭抽屉应回到 Colab 底页
     run(C, "closeDrw()");
-    ok(C.location.hash === "#/fleet/standalone", `关闭帮助抽屉后应回到原底页，实际为 ${C.location.hash}`);
+    ok(C.location.hash === "#/fleet/colab", `关闭帮助抽屉后应回到原底页，实际为 ${C.location.hash}`);
 
     // 逐个渲染所有章节确认零报错与零泄漏
     const secs = run(C, "HELP_SECTIONS");

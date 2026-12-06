@@ -756,6 +756,274 @@ class HostCapsTest(unittest.TestCase):
                 else:
                     self.assertNotIn("--standalone", cmd)
 
+    def test_collect_project_hosts_attach_caps_and_pool_visibility(self):
+        """真实上游 collect._hosts() 为项目快照常规机、已归还机与临时机下发 caps/tags，并对不可见池严格隔离 pool_label。"""
+        from labmon import collect as CL
+
+        sd = Path(self.tmp.name) / "proj_sd"
+        sd.mkdir(parents=True, exist_ok=True)
+        pool_cfg = CF.host_defaults({
+            "id": "srv-pool-a", "ssh": "u@198.51.100.10", "label": "池机 A",
+            "worker_home": "/data/labmon/labmon", "platform": "job-pool-a", "platform_kind": "scm",
+            "returned": None, "mounts": [], "checks": [],
+        })
+        ret_cfg = CF.host_defaults({
+            "id": "srv-ret", "ssh": "u@198.51.100.11", "label": "已还机",
+            "returned": T0 - 3600, "mounts": [], "checks": [],
+        })
+        eph_cfg = {"id": "colab-1", "label": "Colab T4", "ephemeral": True, "accel": "T4", "returned": None, "mounts": [], "checks": []}
+        pool_map = {"a6000": {"id": "a6000", "label": "A6000 共有池", "hosts": ["srv-pool-a"], "members": ["alice"]}}
+
+        def _run_hosts(owner_admin: bool, pool_member: bool):
+            cfg = {"id": "proj-x", "hosts": [pool_cfg, ret_cfg, eph_cfg], "queues": []}
+            probes = {
+                "srv-pool-a": ({"gpus": [{"index": 0, "name": "NVIDIA RTX A6000", "util": 20, "mem_used": 1000, "mem_total": 46000}], "mounts": [], "checks": []}, None),
+                "srv-ret": (None, "已归还"),
+                "colab-1": ({"gpus": [{"index": 0, "name": "Tesla T4", "util": 50, "mem_used": 4000, "mem_total": 15000}], "mounts": [], "checks": [], "ephemeral": True, "ok": True, "instance_id": "inst-c1", "started_at": T0 - 600, "accel": "T4"}, None),
+            }
+            snap = {"hosts": [], "alerts": []}
+            state = {}
+            with mock.patch.object(CL, "pools", return_value=pool_map), \
+                    mock.patch.object(CL, "_owner_is_admin", return_value=owner_admin), \
+                    mock.patch.object(CL, "_owner_can_see_pool", return_value=owner_admin or pool_member), \
+                    mock.patch.object(CL.FO, "busy_ops", return_value={}):
+                CL._hosts(cfg, probes, False, {"hosts": []}, snap, state, [], sd, T0)
+            return {e["id"]: e for e in snap["hosts"]}
+
+        # 管理员或池成员可见池标签，且全部主机均带合法 caps / tags
+        vis = _run_hosts(owner_admin=True, pool_member=False)
+        for hid in ("srv-pool-a", "srv-ret", "colab-1"):
+            self.assertIn("caps", vis[hid], f"{hid} 缺少 caps")
+            self.assertIn("tags", vis[hid], f"{hid} 缺少 tags")
+        self.assertEqual(vis["srv-pool-a"]["pool_id"], "a6000")
+        self.assertTrue(any(tg["text"] == "池·A6000 共有池" for tg in vis["srv-pool-a"]["tags"]))
+        self.assertEqual(vis["colab-1"]["caps"]["source"], "ephemeral")
+        self.assertTrue(any(tg["text"] == "临时实例" for tg in vis["colab-1"]["tags"]))
+
+        # 非池成员普通用户：绝不泄露 pool_id / pool_label 到 caps 或 tags
+        hid_map = _run_hosts(owner_admin=False, pool_member=False)
+        self.assertNotIn("pool_id", hid_map["srv-pool-a"])
+        self.assertNotIn("pool_label", hid_map["srv-pool-a"])
+        self.assertIsNone(hid_map["srv-pool-a"]["caps"]["pool"])
+        self.assertFalse(any("A6000" in tg["text"] for tg in hid_map["srv-pool-a"]["tags"]))
+
+    def test_ephemeral_ended_entry_caps_and_frontend_render(self):
+        """回归（#723 Codex P1）：真实 ephemeral._ended_entry() 必须附带 caps/tags，经前端 hostState/ephEndedRows 正确渲染「已释放」而非「worker 不在」。"""
+        import subprocess
+        from labmon import users as U
+
+        PJ.put_config("proj-end", 'id = "proj-end"\ntitle = "Ended"\n')
+        # 1) 正常释放的临时实例
+        EP.push({
+            "host_id": "colab-end-rel", "label": "Colab L4 释放", "project": "proj-end",
+            "instance_id": "inst-rel-1", "started_at": T0 - 3600, "accel": "L4", "cu_rate": 4.82,
+            "closing": True, "release_reason": "任务完成并释放（--unassign）",
+            "gpus": [{"index": 0, "uuid": "GPU-REL", "name": "NVIDIA L4", "mem_total": 23034, "mem_used": 0, "util": 0}],
+            "jobs": [],
+        }, t=T0 - 60)
+        # 2) 心跳超时意外掉线的临时实例（带运行中任务）
+        EP.push({
+            "host_id": "colab-end-down", "label": "Colab T4 掉线", "project": "proj-end",
+            "instance_id": "inst-down-1", "started_at": T0 - 3600, "accel": "T4", "cu_rate": 1.96,
+            "ttl_s": 90,
+            "gpus": [{"index": 0, "uuid": "GPU-DN", "name": "Tesla T4", "mem_total": 15360, "mem_used": 8000, "util": 80}],
+            "jobs": [{"id": "job_lost_1", "status": "running", "t0": T0 - 2000, "artifact_dir": "/content/drive/MyDrive/labmon/proj-end/runs/job_lost_1"}],
+        }, t=T0 - 600)
+        EP.tick(T0)
+        live, ended = EP.overview_hosts([{"id": "proj-end", "title": "Ended"}], {}, {}, T0)
+        self.assertEqual(live, [])
+        by_id = {e["id"]: e for e in ended}
+        self.assertEqual(set(by_id), {"colab-end-rel", "colab-end-down"})
+        for eid, entry in by_id.items():
+            self.assertIn("caps", entry, f"_ended_entry({eid}) 缺少 caps")
+            self.assertIn("tags", entry, f"_ended_entry({eid}) 缺少 tags")
+            self.assertEqual(entry["caps"]["source"], "ephemeral")
+            self.assertEqual(CP.caps_of_entry(entry), CP.host_caps(entry))
+
+        # 经 users._ended_view 透传不丢 caps / tags
+        vis_ended = U._ended_view({"ephemeral_ended": ended}, {"proj-end"})
+        self.assertEqual(len(vis_ended), 2)
+        self.assertTrue(all(e.get("caps", {}).get("source") == "ephemeral" for e in vis_ended))
+
+        # 真实上游输出直接喂给完整渲染的工作台页面（tests/pages/dom.js 真实脚本环境）端到端验证
+        import re
+        from labmon import collect as CL
+        repo = Path(__file__).resolve().parents[1]
+        snap = {
+            "generated": T0, "lan": {"ok": True}, "hosts": [], "projects": [{"id": "proj-end", "title": "Ended"}],
+            "archived": [], "ephemeral_ended": vis_ended, "colors": {"proj-end": "#3b82f6"}, "regs": [],
+            "occ": {}, "notices": [], "wake": [], "event_cats": [], "event_kinds": {},
+        }
+        html = CL.render_page("overview.html", snap, "test")
+        m = re.search(r"<script>([\s\S]*?)</script>", html)
+        self.assertIsNotNone(m)
+        script_file = Path(self.tmp.name) / "ov_ended_script.js"
+        script_file.write_text(m.group(1), encoding="utf-8")
+        js = (
+            "const fs = require('fs'), path = require('path');"
+            "const {mkCtx, run, freezeClock} = require(path.join(process.argv[1], 'tests/pages/dom.js'));"
+            "const snap = JSON.parse(process.argv[2]);"
+            "const script = fs.readFileSync(process.argv[3], 'utf8');"
+            "freezeClock(snap.generated * 1000);"
+            "const C = mkCtx(script, snap, {hash: '#/'});"
+            "const out = run(C, '(() => {"
+            "  const rel = D.ephemeral_ended.find(e => e.id === \"colab-end-rel\");"
+            "  const down = D.ephemeral_ended.find(e => e.id === \"colab-end-down\");"
+            "  return {"
+            "    relState: hostState(rel, D.generated),"
+            "    downState: hostState(down, D.generated),"
+            "    relHtml: ephEndedRows([rel], \"home\"),"
+            "    downHtml: ephEndedRows([down], \"home\"),"
+            "    homeHtml: home(),"
+            "  };"
+            "})()');"
+            "process.stdout.write(JSON.stringify(out));"
+        )
+        proc = subprocess.run(
+            ["node", "-e", js, str(repo), json.dumps(snap, ensure_ascii=False), str(script_file)],
+            capture_output=True, text=True, check=True,
+        )
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["relState"]["detail"], "已释放")
+        self.assertEqual(res["relState"]["cls"], "b-mute")
+        self.assertIn("任务完成并释放（--unassign）", res["relState"]["tip"])
+        self.assertIn(">已释放</span>", res["relHtml"])
+        self.assertNotIn("worker 不在", res["relHtml"])
+        self.assertNotIn("b-bad", res["relHtml"])
+        self.assertIn(">已释放</span>", res["homeHtml"])
+        self.assertNotIn("worker 不在", res["homeHtml"])
+        self.assertEqual(res["downState"]["detail"], "已离线")
+        self.assertIn("意外掉线", res["downHtml"])
+
+    def test_host_state_overview_and_project_snapshot_equivalence(self):
+        """回归（#723 Codex P1）：真实 overview._host_entry() 与 collect._hosts() / ephemeral.as_probe() 在 8 种运行态下经 common.js hostState() 返回完全一致的状态词，且项目快照零隐私泄露。"""
+        import re
+        import subprocess
+        from labmon import collect as CL
+
+        ov_sd = self.state / "overview"
+        ov_sd.mkdir(parents=True, exist_ok=True)
+        pj_sd = Path(self.tmp.name) / "proj_state_eq"
+        pj_sd.mkdir(parents=True, exist_ok=True)
+
+        def mk_cfg(hid: str) -> dict:
+            return CF.host_defaults({
+                "id": hid, "ssh": f"u@198.51.100.{abs(hash(hid)) % 200 + 10}", "label": f"机 {hid}",
+                "worker_home": "/data/labmon/labmon", "returned": None, "mounts": [], "checks": [],
+            })
+
+        def mk_probe(gpu_procs=None) -> dict:
+            return {"t": T0, "gpus": [{"index": 0, "name": "NVIDIA RTX A6000", "util": 0, "mem_used": 200, "mem_total": 46000}],
+                    "gpu_procs": gpu_procs or [], "mounts": [], "checks": []}
+
+        # 构造 7 种常规主机真实工作台条目（经 overview._host_entry）
+        secret_task = "secret_other_project_job_xyz"
+        secret_path = "/root/private/other_user/secret_dir"
+        cases = [
+            # (hid, fetch_data, probe_gpu_procs, expected_code, expected_label, expected_detail_sub)
+            ("h-cpu", {"clock": T0, "status": {"t": T0 - 5, "pid": 101, "running": [{"project": "other-p", "name": secret_task, "gpus": []}], "external": [], "overrides": []}}, [], "running", "在跑", "运行 1"),
+            ("h-drain", {"clock": T0, "status": {"t": T0 - 5, "pid": 102, "running": [{"project": "other-p", "name": secret_task, "gpus": []}], "external": [], "overrides": [{"kind": "drain", "why": secret_task}]}}, [], "draining", "暂停接新", "drain"),
+            ("h-mgate", {"clock": T0, "status": {"t": T0 - 5, "pid": 103, "running": [], "external": [], "overrides": [], "gate": {"on": True}}}, [], "draining", "暂停接新", "内存闸门"),
+            ("h-dgate", {"clock": T0, "status": {"t": T0 - 5, "pid": 104, "running": [], "external": [], "overrides": [], "disk_gate": {"on": True, "why": f"本地工作盘不足（{secret_path}）"}}}, [], "draining", "暂停接新", "本地工作盘"),
+            ("h-slow", {"clock": int(T0), "worker_alive": True, "status": {"t": T0 - 900, "pid": 105, "running": [], "external": [], "overrides": []}}, [], "prep", "准备中", "worker 慢"),
+            ("h-none", {"clock": T0, "status": None}, [], "down", "掉线", "无 worker"),
+            ("h-idle", {"clock": T0, "status": {"t": T0 - 5, "pid": 107, "running": [], "external": [], "overrides": []}}, [{"pid": 999, "cmd": "ka.sh"}], "idle", "空闲", "空闲"),
+        ]
+
+        ov_entries = {}
+        cfgs = []
+        probes = {}
+        for hid, fdata, gprocs, *_ in cases:
+            cfg = mk_cfg(hid)
+            cfgs.append(cfg)
+            st0 = dict(fdata["status"], waiting=[]) if isinstance(fdata.get("status"), dict) else fdata.get("status")
+            fdata = dict(fdata, clock=int(fdata["clock"]), status=st0)
+            e = OV._host_entry(cfg, fdata, None, False, None, ov_sd, T0)
+            OV._annotate(e, cfg, [], {}, {}, T0)
+            ov_entries[hid] = e
+            probes[hid] = (mk_probe(gprocs), None)
+
+        # 另加 2 种在线临时实例（空闲态 + want_stop 态）
+        PJ.put_config("proj-eq", 'id = "proj-eq"\ntitle = "Eq"\n')
+        EP.push({
+            "host_id": "colab-eq-idle", "label": "Colab T4 空闲", "project": "proj-eq",
+            "instance_id": "inst-eq-1", "started_at": T0 - 600, "accel": "T4",
+            "gpus": [{"index": 0, "uuid": "GPU-EQ1", "name": "Tesla T4", "mem_total": 15360, "mem_used": 0, "util": 0}],
+            "jobs": [],
+        }, t=T0 - 10)
+        EP.push({
+            "host_id": "colab-eq-stop", "label": "Colab T4 停机中", "project": "proj-eq",
+            "instance_id": "inst-eq-2", "started_at": T0 - 600, "accel": "T4",
+            "gpus": [{"index": 0, "uuid": "GPU-EQ2", "name": "Tesla T4", "mem_total": 15360, "mem_used": 0, "util": 0}],
+            "jobs": [],
+        }, t=T0 - 10)
+        EP.request_stop("colab-eq-stop", who="boss", t=T0 - 5)
+        ep_live, _ = EP.overview_hosts([{"id": "proj-eq", "title": "Eq"}], {}, {}, T0)
+        for e in ep_live:
+            ov_entries[e["id"]] = e
+        for eid in ("colab-eq-idle", "colab-eq-stop"):
+            cfgs.append({"id": eid, "label": eid, "ephemeral": True, "returned": None, "mounts": [], "checks": []})
+            probes[eid] = EP.as_probe(eid, T0)
+
+        glob_snap = {"generated": T0, "hosts": list(ov_entries.values())}
+        snap = {"hosts": [], "alerts": []}
+        with mock.patch.object(CL, "pools", return_value={}), \
+                mock.patch.object(CL, "_owner_is_admin", return_value=False), \
+                mock.patch.object(CL, "_owner_can_see_pool", return_value=False), \
+                mock.patch.object(CL.FO, "busy_ops", return_value={}):
+            CL._hosts({"id": "proj-eq", "hosts": cfgs, "queues": []}, probes, False, glob_snap, snap, {}, [], pj_sd, T0)
+        pj_entries = {e["id"]: e for e in snap["hosts"]}
+
+        # 严守隐私隔离：项目快照 hosts[] 绝不出现他人任务名或本机敏感路径
+        pj_blob = json.dumps(snap["hosts"], ensure_ascii=False)
+        self.assertNotIn(secret_task, pj_blob)
+        self.assertNotIn(secret_path, pj_blob)
+
+        # 用真实渲染脚本里的 common.js hostState() 逐一比对工作台条目 vs 项目快照条目
+        repo = Path(__file__).resolve().parents[1]
+        html = CL.render_page("overview.html", {
+            "generated": T0, "lan": {"ok": True}, "hosts": [], "projects": [], "archived": [],
+            "ephemeral_ended": [], "colors": {}, "regs": [], "occ": {}, "notices": [], "wake": [],
+            "event_cats": [], "event_kinds": {},
+        }, "test")
+        m = re.search(r"<script>([\s\S]*?)</script>", html)
+        self.assertIsNotNone(m)
+        script_file = Path(self.tmp.name) / "ov_state_eq.js"
+        script_file.write_text(m.group(1), encoding="utf-8")
+        pairs = [{"id": hid, "ov": ov_entries[hid], "pj": pj_entries[hid]} for hid in list(ov_entries)]
+        js = (
+            "const fs = require('fs'), path = require('path');"
+            "const {mkCtx, run, freezeClock} = require(path.join(process.argv[1], 'tests/pages/dom.js'));"
+            "const pairs = JSON.parse(process.argv[2]);"
+            "const now = Number(process.argv[3]);"
+            "const script = fs.readFileSync(process.argv[4], 'utf8');"
+            "freezeClock(now * 1000);"
+            "const C = mkCtx(script, {generated: now, lan: {ok: true}, hosts: [], projects: [], archived: [], ephemeral_ended: [], colors: {}, regs: [], occ: {}, notices: [], wake: [], event_cats: [], event_kinds: {}}, {hash: '#/'});"
+            "C.__PAIRS = pairs; C.__NOW = now;"
+            "const out = run(C, '__PAIRS.map(p => ({id: p.id, ov: hostState(p.ov, __NOW), pj: hostState(p.pj, __NOW)}))');"
+            "process.stdout.write(JSON.stringify(out));"
+        )
+        proc = subprocess.run(
+            ["node", "-e", js, str(repo), json.dumps(pairs, ensure_ascii=False), str(T0), str(script_file)],
+            capture_output=True, text=True, check=True,
+        )
+        results = {r["id"]: r for r in json.loads(proc.stdout)}
+
+        expected_all = [
+            *[(hid, code, lbl, sub) for hid, _, _, code, lbl, sub in cases],
+            ("colab-eq-idle", "idle", "空闲", "空闲"),
+            ("colab-eq-stop", "draining", "暂停接新", "已下发停止"),
+        ]
+        for hid, exp_code, exp_lbl, exp_sub in expected_all:
+            with self.subTest(host=hid):
+                r = results[hid]
+                self.assertEqual(r["ov"]["code"], exp_code, f"{hid} 工作台 code 不符：{r['ov']}")
+                self.assertEqual(r["pj"]["code"], exp_code, f"{hid} 项目快照 code 不符：{r['pj']}")
+                self.assertEqual(r["ov"]["label"], exp_lbl)
+                self.assertEqual(r["pj"]["label"], exp_lbl)
+                self.assertIn(exp_sub, r["ov"]["detail"])
+                self.assertIn(exp_sub, r["pj"]["detail"])
+
 
 class BackendCapsMigrationIntegrationTest(unittest.TestCase):
     """U5b（#730）真实上游构造器集成断言：验证 10 类 CAP_PROFILES 经真实上游

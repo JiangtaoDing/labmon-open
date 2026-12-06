@@ -265,12 +265,9 @@ function fleetCard(x) {
   const gs = a.gpus || [], vr = [a.vram_real, a.vram_total];
   const selfView = D.fleet?.scope === "self";
   if (x.mine) { tags.push(`<span class="chip" ${tip("worker 管任务与保活；续租、换人、关机在这台的详情里，任务与队列在主机页")}>${myFleetHost(x) ? "我的自用主机" : "自用"}</span>`); }
-  else if (borrowOf(x)) { const b = hostBorrow(x);
-    if (selfView) {
-      const by = b.by ? `借给 ${b.by}` : "已借出", til = b.until ? ` · 到 ${tsNear(b.until)}` : "";
-      const tt = `${by}（${ts(b.since)} 起）${b.until ? `，约定 ${tsNear(b.until)} 还` : ""}${b.returning ? "，跑完就还" : ""}`;
-      tags.push(`<span class="badge b-warn" ${tip(tt)}>${esc(b.returning ? `${by} · 跑完就还` : by + til)}</span>`);
-    } else tags.push(borrowBadge(b, now, "借用中 · ", b.for ? " · " + b.for.join("、") : "")); }
+  else if (borrowOf(x)) {
+    tags.push(hostTags({id: x.id, borrow: hostBorrow(x), caps: {tenancy: "borrowed"}}, {only: ["tenancy"], now, borrowDetail: !selfView, borrowSelf: selfView}));
+  }
   else {
     const mb = manageBadge(x);
     if (mb) tags.push(mb);
@@ -312,17 +309,16 @@ function poolGroup([p, priv]) {
   return `<div class="pg"><div class="pg-hd"><b>${esc(p || "没写资源池")}</b><span class="chip">${priv ? "专用" : "公用"}</span><span class="sm mut">${head}</span></div>
     <div class="fwall">${poolMembers(p).map(fleetCard).join("")}${add}</div></div>`;
 }
-// 独立主机唯一列表与元数据缓存（#/fleet/standalone 与侧栏/顶栏共用；LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置）
-const standaloneHosts = () => (D.hosts || []).filter(h => h.standalone);
+// 独立主机元数据缓存（LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置，供 hostDrawer「细节」与编辑抽屉使用）
+const standaloneHosts = () => (D.hosts || []).filter(isLocalDiskHost);
 const STANDALONE_META = {byId: {}, at: 0, load: false, err: null};
 const STANDALONE_META_TTL_MS = 60000;
 let SWK_MSG = null, SWK_ERR = null, SWK_T = 0;
 function standaloneLeave(r) {
-  const inStandalone = (r.kind === "fleet" && r.tab === "standalone") || r.drw?.k === "host";
-  if (!inStandalone) {
-    STANDALONE_META.at = 0;
-    if (POP?.k === "swk-stop") popClose();
-  }
+  const keepMeta = r.drw?.k === "host";
+  if (!keepMeta) STANDALONE_META.at = 0;
+  const keepPop = r.kind === "home" || r.kind === "host" || r.drw?.k === "host";
+  if (!keepPop && POP?.k === "swk-stop") popClose();
 }
 function standaloneMetaNeed() {
   const stale = !STANDALONE_META.at || (Date.now() - STANDALONE_META.at >= STANDALONE_META_TTL_MS);
@@ -398,95 +394,11 @@ function standaloneQuotaTags(h, meta) {
   tags.push(src.allow_shared_gpu ? "外部占卡时共享放行" : "外部占卡暂停放行");
   return tags;
 }
-// 独立主机共享字段与回执渲染（standaloneTab 卡片与 hostDrawer 详情抽屉共用，唯一实现）
-function standaloneKv(h, meta, {extra = [], showSelfOwner = false} = {}) {
-  const isAdm = !LIVE || !!ME?.admin;
-  const isAg = h.transport === "agent";
-  const own = isOwnStandalone(h);
-  const sk = standaloneKindInfo(h);
-  const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
-  const pkText = h.platform_kind === "other" ? "外平台" : "自有机器";
-  const kv = [
-    ["接入方式", `${isAg ? "出站 HTTPS Agent（免开 SSH）" : `入站 SSH${meta?.ssh ? ` · <code>${esc(meta.ssh)}${meta.port && meta.port !== 22 ? ":" + esc(meta.port) : ""}</code>` : ""}`} · ${pkText}`],
-    ["worker 状态", `${workerBadge(h)}${h.worker_up ? ` <span class="sm mut">· 运行 ${runN} · 等待 ${waitN}</span>` : ""}`],
-    ...extra,
-    ["防卡顿上限", standaloneQuotaTags(h, meta).map(x => `<span class="chip">${esc(x)}</span>`).join(" ")],
-  ];
-  const rawUsers = Array.isArray(meta?.users) ? meta.users : null;
-  const ownerLow = (h.owner || "").toLowerCase();
-  const sharedList = rawUsers ? (h.owner ? rawUsers.filter(u => String(u).toLowerCase() !== ownerLow) : rawUsers) : null;
-  if (isAdm || own || showSelfOwner) {
-    let val = standaloneBadge(h).trim();
-    if (sk?.kind === "public") {
-      if (isAdm && sharedList) val += ` <span class="sm mut">· 授权：${sharedList.length ? sharedList.map(esc).join("、") : "未单独指定"}</span>`;
-      else if (!isAdm) val += ` <span class="sm mut">· 管理员管理</span>`;
-    } else if (own || (isAdm && !isOtherPersonalStandalone(h))) {
-      val += ` <span class="sm mut">· 机主 <b>${esc(h.owner)}</b>${sharedList ? (sharedList.length ? ` · 共享给：${sharedList.map(esc).join("、")}` : " · 未共享") : ""}</span>`;
-    } else if (sk?.kind === "owner_shared") {
-      val += ` <span class="sm mut">· 仅可用本人项目与目录围栏，无管理权（机主非抢占优先）</span>`;
-    }
-    kv.splice(1, 0, ["归属与共享", val]);
-  }
-  if (h.lease_end) {
-    kv.push(["租期", `<span ${tip(`${ts(h.lease_end)} 到期`)}>${leaseHtml(h.lease_end)}</span> <span class="sm mut">${ts(h.lease_end)} 到期</span>`]);
-  }
-  if (h.work_disk) {
-    const wd = h.work_disk;
-    kv.push(["本地工作盘", `<span style="${wd.low ? "color:var(--bad);font-weight:600" : ""}">剩 ${GB(wd.free)} / ${GB(wd.total)} GiB</span> <span class="sm mut">（${esc(wd.root || h.data_root || "")}）</span>`]);
-  }
-  return kv;
-}
 function standaloneFeedback(h) {
   return (SWK_MSG?.id === h.id ? `<div class="rn-state">${esc(SWK_MSG.m)}</div>` : "")
     + (WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "")
     + (SWK_ERR?.id === h.id ? `<div class="rn-err">${esc(SWK_ERR.m)}</div>` : "")
     + (WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : "");
-}
-function standaloneTab() {
-  standaloneMetaNeed();
-  const hs = standaloneHosts();
-  const selfView = LIVE && ME && !ME.admin;
-  const isAdm = !LIVE || !!ME?.admin;
-  const ownList = selfView ? hs.filter(isOwnStandalone) : hs;
-  const canAdd = LIVE && ME && (ME.admin ? canOps() : ME.write);
-  const upN = hs.filter(h => h.worker_up).length;
-  const agN = hs.filter(h => h.transport === "agent").length;
-  const sshN = hs.length - agN;
-  const it = (k, v, t = "") => `<span class="fs" ${t ? tip(t) : ""}><span class="mut">${k}</span><b>${v}</b></span>`;
-  const sum = `<div class="fsum">${[
-    it("独立主机", `${upN} / ${hs.length} 台在线`, `共 ${hs.length} 台（Agent ${agN} · SSH ${sshN}）`),
-    it("接入方式", `Agent ${agN} · SSH ${sshN}`),
-    selfView ? it("本人私有配额", `${ownList.length} / 3 台`, "普通用户最多接入 3 台私有独立主机；公共固定机不占配额") : "",
-  ].filter(Boolean).join("")}</div>`;
-  const addBtn = canAdd ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>` : "";
-  const curDrw = route().drw;
-  const cards = hs.map(h => {
-    const meta = STANDALONE_META.byId[h.id] || null;
-    const isAg = h.transport === "agent";
-    const own = isOwnStandalone(h);
-    const editable = canEditExt(h);
-    const trBadge = `<span class="badge b-mute">${isAg ? "出站 Agent" : "入站 SSH"}</span>`;
-    const roleBadge = standaloneBadge(h);
-    const acts = [
-      `<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>`,
-      standaloneWkBtn(h),
-      editable && own ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>` : "",
-      editable ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑</button>` : "",
-    ].filter(Boolean).join("");
-    const dh = DH.host(h.id);
-    const sel = curDrw?.k === "host" && curDrw.id === h.id ? " sel" : "";
-    return `<div class="scard${sel}" id="sc-${esc(h.id)}" data-drw="${esc(dh)}" tabindex="0" role="button" aria-label="${esc(h.label || h.id)} 的详情">
-      <div class="scard-hd">
-        <div class="scard-t"><span class="cdot" style="background:${hostDot(h)}"></span><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a><span class="sm mut">${esc(h.id)}</span>${trBadge}${roleBadge}</div>
-        <div class="scard-acts">${acts}</div>
-      </div>
-      ${kvHtml(standaloneKv(h, meta))}${standaloneFeedback(h)}
-    </div>`;
-  }).join("");
-  const body = hs.length
-    ? `<div class="swall">${cards}</div>`
-    : `<div class="empty">还没有接入独立主机（支持实验室固定自有服务器、外租短租机、个人 Mac/WSL2/Linux；支持免入站 SSH 的出站 Agent 与零私钥上传 SSH）。</div>`;
-  return sum + `<section class="card"><div class="chd wrap"><b>独立主机</b><span class="sm mut">${selfView ? "本人独立主机可自助管理与共享给指定成员；公共固定机与他人共享机仅使用本人项目" : "管理实验室公共固定机与本人独立主机（他人共享机仅使用权）"}</span><span class="sp"></span>${addBtn}</div>${body}</section>`;
 }
 function colabTab() {
   if (LIVE && ME && !ACC.at.me) accLoad("me");
@@ -552,7 +464,8 @@ function srvWorkSec(x, {allowKaMark = true} = {}) {
 
 // 通用主机「现在」资源条区块（复刻 srvNowSec 的 .rs + fbar 视觉组件，省略 7 天曲线与保活斜纹）
 function hostNowSec(h) {
-  const isEph = !!h.ephemeral, hasInfo = !!h.status?.info, info = h.status?.info || {}, gs = info.gpus || [];
+  const c = hostCaps(h), isEph = c.source === "ephemeral", isLoc = c.home?.[0] === "local";
+  const hasInfo = !!h.status?.info, info = h.status?.info || {}, gs = info.gpus || [];
   const cpuTot = info.cpu_quota || info.nproc || 0, mem = info.mem;
   let r = "";
   if (gs.length) {
@@ -591,23 +504,13 @@ function hostNowSec(h) {
     r += resBarRow("内存", fbar([[mem.used || 0, hi ? "var(--bad)" : "var(--accent)", `已用 ${g1(mem.used)} GiB`]], mem.limit || Math.max(mem.used || 1, 1), "big"),
       `${g1(mem.used)} / ${g1(mem.limit)} GiB`, h.mem_quota_gb != null ? `上限 ${h.mem_quota_gb} GiB` : "");
   }
-  if (isEph && h.storage?.length) {
-    for (const x of h.storage) {
-      const low = x.kind === "cloud" && x.avail_gb < 1, used = Math.max(0, (x.total_gb || 0) - (x.avail_gb || 0));
-      r += resBarRow(esc(x.label), fbar([[used, low ? "var(--bad)" : "var(--accent)", `已用 ${g1(used)} GiB`]], x.total_gb || Math.max(used, 1), "big"),
-        `<span style="${low ? "color:var(--bad);font-weight:600" : ""}">剩 ${g1(x.avail_gb)} / ${g1(x.total_gb)} GiB</span>`, x.kind === "cloud" ? "云盘" : "实例盘");
-    }
-  } else if (h.standalone && h.work_disk) {
-    const wd = h.work_disk, gate = wd.disk_gate?.on || h.status?.disk_gate?.on, used = Math.max(0, (wd.total || 0) - (wd.free || 0));
-    r += resBarRow("本地工作盘", fbar([[used, gate || wd.low ? "var(--bad)" : "var(--accent)", `已用 ${GB(used)} GiB`]], wd.total || Math.max(used, 1), "big"),
-      `<span style="${gate || wd.low ? "color:var(--bad);font-weight:600" : ""}">剩 ${GB(wd.free)} / ${GB(wd.total)} GiB</span>`, gate ? `<span style="color:var(--bad)">已触发闸门</span>` : esc(wd.root || ""));
-  } else if (!isEph && !h.standalone) {
-    const sx = sharedParts();
-    if (sx) {
-      const low = sx.dk.free < sx.dk.warn_gb, used = Math.max(0, (sx.dk.total || 0) - (sx.dk.free || 0));
-      r += resBarRow("共享盘", fbar([[used, low ? "var(--bad)" : "var(--accent)", `已用 ${Math.round(used)} GiB`]], sx.dk.total || Math.max(used, 1), "big"),
-        `<span style="${low ? "color:var(--bad);font-weight:600" : ""}">剩 ${Math.round(sx.dk.free)} / ${Math.round(sx.dk.total)} GiB</span>`, sx.dk.eta_days != null ? `约 ${sx.dk.eta_days} 天满` : "");
-    }
+  const dl = diskLine(h, {shared: (isEph || isLoc) ? null : sharedParts()});
+  if (dl && dl.totalGb) {
+    const usedGb = Math.max(0, dl.totalGb - (dl.freeGb || 0));
+    const lbl = dl.kind === "ephemeral" ? "临时盘" : dl.kind === "local" ? "本机盘" : "共享盘";
+    r += resBarRow(lbl, fbar([[usedGb, dl.warn ? "var(--bad)" : "var(--accent)", `已用 ${g1(usedGb)} GiB`]], dl.totalGb || 1, "big"),
+      `<span style="${dl.warn ? "color:var(--bad);font-weight:600" : ""}">剩 ${g1(dl.freeGb)} / ${g1(dl.totalGb)} GiB</span>`,
+      dl.gate ? `<span style="color:var(--bad)">已触发闸门</span>` : `<span class="mut">${esc(dl.scope)}</span>`, dl.tip);
   }
   const opL = hostOpLabel(h);
   const emptyMsg = h.error && opL ? `${esc(opL)}，操作完成后自动恢复。` : h.error ? esc(h.error) : h.lan_off ? "不在内网，暂停采集。" : hasInfo ? "无 GPU（仅 CPU），暂无更多资源采样。" : "暂无采样。";
@@ -639,128 +542,156 @@ function hostWorkSec(h, {srv = null} = {}) {
   return dSec("在跑什么", items.length ? `<div class="dws">${items.join("")}</div>` : `<div class="empty">当前没有在跑或等待中的任务。</div>`);
 }
 
-// 全部主机（集群/算力池/借用/独立/Colab 临时实例）就地右侧详情抽屉（#/host-drw/<id>，#453、#474）：
-// 统一基于 srvDrawer 的「概况」+「现在（.rs 资源条）」+「在跑什么（.dws/.dw 卡片）」共用组件，省略不需要的 SCM 平台操作
+// 统一主机右侧详情抽屉（#/host-drw/<id>，#690 U3a）：
+// 只留一条统一分支：概况固定「状态 / 标签 / 到期 / 盘 / 归属与共享」，底层接入方式、平台、机主、防卡顿上限、实例号统一折进「细节」折叠
 function hostDrawer(id) {
   const h = (D.hosts || []).find(x => x.id === id);
   if (!h) {
     const e = (D.ephemeral_ended || []).find(x => x.id === id);     // 已结束的临时实例不是主机（#677）
-    return dHead(`<span class="fav">${icon(e ? "cloud" : "srv")}</span>`, esc(e ? ephemeralSpec(e) : id), e ? "已结束的临时实例" : "主机详情")
+    return dHead(`<span class="fav">${icon(e ? "cloud" : "server")}</span>`, esc(e ? ephemeralSpec(e) : id), e ? "已结束的临时实例" : "主机详情")
       + `<div class="db">${e ? ephEndedCard(e, "host-drw") : `<div class="card"><div class="empty">当前列表里没有这台主机（可能已下线、已清理或无权查看）。</div></div>`}</div>`;
   }
   const now = D.generated || Date.now() / 1000;
-  const selfView = LIVE && ME && !ME.admin;
-  const isAdm = !LIVE || !!ME?.admin;
-  const isEph = !!h.ephemeral;
-  const isStandalone = !!h.standalone;
-  const isColab = isColabHost(h);
-  const info = h.status?.info || {};
-  const run = jobsOf(h);
-  const wait = h.status?.waiting || [];
-  if (isStandalone) standaloneMetaNeed();
-  const meta = isStandalone ? (STANDALONE_META.byId[h.id] || null) : null;
-  const srv = !isEph && !isStandalone ? srvById(h.id) : null;
+  const c = hostCaps(h), isEph = c.source === "ephemeral", isLoc = c.home?.[0] === "local";
+  const selfView = LIVE && ME && !ME.admin, isAdm = !LIVE || !!ME?.admin;
+  const info = h.status?.info || {}, run = jobsOf(h), wait = h.status?.waiting || [];
+  if (isLoc) standaloneMetaNeed();
+  const meta = isLoc ? (STANDALONE_META.byId[h.id] || null) : null;
+  const srv = !isEph && !isLoc ? srvById(h.id) : null;
   const canSrv = !!(srv && (!selfView || !h.pool_id));
-  const kv = [];
-  let acts = [`<a class="btn pri mini-btn" href="#/host/${encodeURIComponent(h.id)}">打开完整主机页</a>`];
+
+  // 1. 概况固定 5 项：状态 / 标签 / 到期 / 盘 / 归属与共享
+  const st = hostState(h, now), opL = hostOpLabel(h);
+  const stExtra = [
+    st.detail && st.detail !== st.label ? esc(st.detail) : "",
+    h.worker_up ? `运行 ${run.length}${isEph ? "" : ` · 等待 ${wait.length}`}` : "",
+    isEph && ephemeralTasksInfo(h) ? esc(ephemeralTasksInfo(h).short) : "",
+    !isEph && h.error && opL ? "平台操作期间暂不可达，完成后自动恢复" : !isEph && h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : "",
+  ].filter(Boolean).join(" · ");
+  const tagsHtml = hostTags(h, {now});
+  const ex = expiryOf(h, now);
+  const expiryVal = ex
+    ? `${expiryHtml(h, now)} <span class="sm mut">${ts(ex.t)} ${esc(ex.kindLabel)}</span>${!isEph && renewChip(h) ? " " + renewChip(h) : ""}`
+    : `<span class="mut">常驻（无固定租期）</span>`;
+  const dl = diskLine(h, {shared: (isEph || isLoc) ? null : sharedParts()});
+  const diskVal = dl ? dl.html : `<span class="mut">—</span>`;
+
+  // 归属与共享统一生成
+  let ownerVal = "";
+  if (c.pool || h.pool_id) {
+    ownerVal = `共有算力池 <a href="#/pool">${esc(h.pool_label || c.pool || h.pool_id)}</a> <span class="sm mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`;
+  } else if (c.tenancy === "borrowed" || h.borrow) {
+    const srvLink = !h.borrow?.swap && LIVE && srv ? ` · <a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">借用详情</a>` : "";
+    ownerVal = `${esc(h.borrow ? borrowText(h.borrow, now) : "借用主机")}${srvLink}`;
+  } else if (isEph) {
+    const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "个人";
+    ownerVal = `${projHtml} <span class="sm mut">· 个人付费算力，不计入组内份额</span>`;
+  } else if (c.source === "member") {
+    ownerVal = `个人服务器 <span class="sm mut">· 本人名下自动接入调度</span>`;
+  } else if (c.tenancy === "personal" || c.tenancy === "owner_shared") {
+    const own = isOwnStandalone(h);
+    const rawUsers = Array.isArray(meta?.users) ? meta.users : null;
+    const ownerLow = (h.owner || "").toLowerCase();
+    const sharedList = rawUsers ? (h.owner ? rawUsers.filter(u => String(u).toLowerCase() !== ownerLow) : rawUsers) : null;
+    if (own || (isAdm && !isOtherPersonalStandalone(h))) {
+      ownerVal = `机主 <b>${esc(h.owner || "本人")}</b>${sharedList ? (sharedList.length ? ` <span class="sm mut">· 共享给：${sharedList.map(esc).join("、")}</span>` : ` <span class="sm mut">· 未共享</span>`) : ""}`;
+    } else {
+      ownerVal = `机主 <b>${esc(h.owner || "机主")}</b> <span class="sm mut">· 仅可用本人项目与目录围栏，机主非抢占优先</span>`;
+    }
+  } else {
+    const rawUsers = isAdm && Array.isArray(meta?.users) ? meta.users : null;
+    ownerVal = isLoc
+      ? `实验室公共机${rawUsers ? ` <span class="sm mut">· 授权：${rawUsers.length ? rawUsers.map(esc).join("、") : "未单独指定"}</span>` : ""}`
+      : `实验室集群主机`;
+  }
+
+  const kv = [
+    ["状态", `${hostStateBadge(h, now)}${stExtra ? ` <span class="sm mut">· ${stExtra}</span>` : ""}`],
+    ["标签", tagsHtml || `<span class="mut">共享盘常驻主机</span>`],
+    ["到期", expiryVal],
+    ["盘", diskVal],
+    ["归属与共享", ownerVal],
+  ];
+
+  // 2. 底层细节统一折进「细节」折叠（接入方式、平台、机主、防卡顿上限、实例号与速率余额）
+  const detailKv = [];
+  const linkLabel = c.link === "agent" ? "出站 HTTPS Agent（免开入站 SSH）"
+    : c.link === "push" ? "推模式心跳"
+    : `入站 SSH${meta?.ssh ? ` · <code>${esc(meta.ssh)}${meta.port && meta.port !== 22 ? ":" + esc(meta.port) : ""}</code>` : ""}`;
+  detailKv.push(["接入方式", linkLabel]);
+  const platLabel = c.platform_ops === "scm" ? "SCM 平台" : c.platform_ops === "remind" ? "外租平台（仅提醒）" : isEph ? "临时云实例" : "自有机器";
+  detailKv.push(["平台类型", platLabel]);
+  if (h.owner) detailKv.push(["机主", esc(h.owner)]);
+  if (isLoc) {
+    detailKv.push(["防卡顿上限", standaloneQuotaTags(h, meta).map(x => `<span class="chip">${esc(x)}</span>`).join(" ")]);
+    if (h.work_disk?.root || h.data_root) detailKv.push(["工作目录", `<code>${esc(h.work_disk?.root || h.data_root)}</code>`]);
+  }
+  if (isEph) {
+    detailKv.push(["硬件规格", esc(ephemeralSpec(h))]);
+    if (h.instance_id) detailKv.push(["实例号", `<code>${esc(h.instance_id)}</code>`]);
+    const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, "");
+    const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab} : null);
+    const balTxt = M?.colab?.balance != null ? `剩余 <b>${M.colab.balance} CU</b>` : "";
+    detailKv.push(["运行与心跳", `<span ${tip(up.tip)}>${up.html}</span>${h.status?.t ? ` · 心跳 ${tsNear(h.status.t)}` : ""}`]);
+    if (rt || balTxt) detailKv.push(["消耗与余额", [rt, balTxt].filter(Boolean).join(" · ")]);
+  } else if (info.started) {
+    detailKv.push(["运行时间", `已运行 ${dur(now - info.started)} <span class="sm mut">（${ts(info.started)} 启动）</span>`]);
+  }
+  const detailFold = `<details class="dfold host-details" style="margin-top:8px"><summary class="sm mut">细节（接入方式、平台、上限与实例信息）</summary><div style="margin-top:6px">${kvHtml(detailKv)}</div></details>`;
+
+  // 3. 统一操作栏与回执
+  const acts = [`<a class="btn pri mini-btn" href="#/host/${encodeURIComponent(h.id)}">打开完整主机页</a>`];
   let feedback = "";
   if (isEph) {
-    const up = ephemeralUptime(h, now);
-    const rt = ephemeralRateHtml(h, "");
-    const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : `<span class="mut">—</span>`;
-    kv.push(
-      ["运行状态", `${workerBadge(h)} <span class="sm mut">· 运行 ${run.length}</span>`],
-      ["规格", esc(ephemeralSpec(h))],
-      ["归属项目", projHtml],
-      ["运行与心跳", `<span ${tip(up.tip)}>${up.html}</span>${h.status?.t ? ` · 心跳 ${tsNear(h.status.t)}` : ""}`],
-    );
-    const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab} : null);
-    const balTxt = isColab && M?.colab?.balance != null ? `剩余 <b>${M.colab.balance} CU</b>` : "";
-    if (rt || balTxt) kv.push(["消耗与余额", [rt, balTxt].filter(Boolean).join(" · ")]);
-    const sp = ephStopPop(h, "host-drw");      // 主机里的临时实例都在线（#677）
+    const sp = ephStopPop(h, "host-drw");
     if (sp) acts.push(sp);
     if (EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host-drw") feedback += `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>`;
     if (EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host-drw") feedback += `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>`;
-  } else if (isStandalone) {
-    kv.push(...standaloneKv(h, meta, {showSelfOwner: true}));
-    const wb = standaloneWkBtn(h);
-    if (wb) acts.push(wb);
-    if (canEditExt(h)) {
-      if (isOwnStandalone(h)) {
-        acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
-      }
-      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc("#/ext/edit/" + encodeURIComponent(h.id))}">${icon("gear")}编辑配置</button>`);
-    }
-    feedback += standaloneFeedback(h);
   } else {
-    const opL = hostOpLabel(h);
-    const errTxt = h.error && opL ? ` <span class="sm mut">· 平台操作期间暂不可达，完成后自动恢复</span>`
-      : h.error ? ` <span class="sm" style="color:var(--bad)">· ${esc(h.error)}</span>`
-      : h.lan_off ? ` <span class="sm mut">· 不在内网，暂停采集</span>` : "";
-    kv.push(["运行状态", `${workerBadge(h)}${h.worker_up ? ` <span class="sm mut">· 运行 ${run.length} · 等待 ${wait.length}</span>` : ""}${errTxt}`]);
-    if (h.pool_id) {
-      kv.push(["所属算力池", `<a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="sm mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`]);
-    }
-    if (h.borrow) {
-      const srvLink = !h.borrow.swap && LIVE && srv ? ` · <a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">借用详情</a>` : "";
-      kv.push(["借用状态", `${esc(borrowText(h.borrow, now))}${srvLink}`]);
-    }
-    if (h.member_auto) {
-      kv.push(["归属", `<span class="badge b-ok">我的服务器</span> <span class="sm mut">本人名下自动接入调度</span>`]);
-    }
-    if (h.lease_end) {
-      kv.push(["租期", `<span ${tip(`${ts(h.lease_end)} 到期`)}>${leaseHtml(h.lease_end)}</span> <span class="sm mut">${ts(h.lease_end)} 到期</span>${renewChip(h) ? " " + renewChip(h) : ""}`]);
-    }
-    if (info.started) {
-      kv.push(["容器运行", `已运行 ${dur(now - info.started)} <span class="sm mut">（${ts(info.started)} 启动）</span>`]);
-    }
-    const wb = workerStartBtn(h);
+    const wb = isLoc ? standaloneWkBtn(h) : workerStartBtn(h);
     if (wb) acts.push(wb);
-    if (WSTART_MSG?.host === h.id) feedback += `<div class="rn-state">${esc(WSTART_MSG.m)}</div>`;
-    if (WSTART_ERR?.host === h.id) feedback += `<div class="rn-err">${esc(WSTART_ERR.m)}</div>`;
+    if (isLoc && canEditExt(h)) {
+      if (isOwnStandalone(h)) acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
+      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑配置</button>`);
+    }
+    feedback += isLoc ? standaloneFeedback(h) : ((WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "")
+      + (WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : ""));
   }
-  const av = isEph ? `<span class="fav">${icon("cloud")}<span class="cdot" style="background:${hostDot(h)}"></span></span>` : `<span class="fav">${icon("server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`;
-  const mark = isEph ? ` ${ephemeralBadge(h)}` : ` ${workerBadge(h)}`;
-  const sub = isEph
-    ? `${esc(h.id)}${h.project ? ` · ${esc(h.project)}` : ""}`
-    : isStandalone
-    ? `${esc(h.id)} · ${h.transport === "agent" ? "出站 Agent" : "入站 SSH"}`
-    : `${esc(h.id)} · ${h.pool_id ? `算力池 ${esc(h.pool_label || h.pool_id)}` : h.borrow ? "借用主机" : h.member_auto ? "我的服务器" : "集群主机"}`;
-  return dHead(av, esc(h.label || h.id), sub, "", mark)
+
+  const av = `<span class="fav">${icon(c.link === "push" ? "cloud" : "server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`;
+  return dHead(av, esc(h.label || h.id), esc(h.id), "", ` ${hostStateBadge(h, now)}`)
     + `<div class="db">
-      ${dSec("概况", kvHtml(kv) + `<div class="rn">${acts.join("")}</div>` + feedback)}
+      ${dSec("概况", kvHtml(kv) + detailFold + `<div class="rn">${acts.join("")}</div>` + feedback)}
       ${canSrv ? srvNowSec(srv) : hostNowSec(h)}
       ${hostWorkSec(h, {srv: canSrv ? srv : null})}
     </div>`;
 }
-// 组内服务器页：指标与提醒条在上，下面分独立子页；当前子页写在地址里（#/fleet、#/fleet/standalone、#/fleet/colab、#/fleet/people、#/fleet/disk），刷新后不变
+// 平台服务器 / Colab 额度 / 人员与账号 / 共享盘子页：当前子页写在地址里（#/fleet、#/fleet/colab、#/fleet/people、#/fleet/disk）
 function fleetPage() {
   const F = D.fleet, r = route(), tab = r.tab;
   const it = (k, v, t = "", bad = false) => `<span class="fs" ${t ? tip(t) : ""}><span class="mut">${k}</span><b style="${bad ? "color:var(--bad)" : ""}">${v}</b></span>`;
   if (LIVE && ME && !ME.admin) {
     if (tab === "people") return '<div class="card empty">组内人员与账号管理只有管理员看得到。</div>';
-    if (tab === "standalone") return standaloneTab();
     if (tab === "colab") return colabTab();
     if (tab === "disk") return (F && !F.error ? fleetAlertBox(fleetAlerts(), false, true) : "") + diskTab();
-    if (!F || F.error) return `<div class="card empty">你名下当前没有持有的 SCM 服务器。${D.disk?.df ? ' <a href="#/fleet/disk">查看共享盘</a>' : ""}</div>`;
+    if (!F || F.error) return `<div class="card empty">你名下当前没有持有的平台服务器。${D.disk?.df ? ' <a href="#/fleet/disk">查看共享盘</a>' : ""}</div>`;
     const all = [...F.servers, ...F.mine], al = fleetAlerts(), cnt = k => all.filter(x => x.state === k).length;
     const due = fleetDue(), dueIds = new Set(due.map(x => x.id));
     const lease = all.filter(x => x.lease_end && !dueIds.has(x.id)).sort((a, b) => a.lease_end - b.lease_end)[0];
     const other = ["keepalive", "unknown", "idle", "down"].filter(k => cnt(k)).map(k => `${FSN[k]} ${cnt(k)}`).join("，");
     const pools = fPools();
     let s = `<div class="fsum">${[
-      it("我的服务器", `${cnt("job")} / ${all.length} 台在跑`, other || "其余没有异常"),
+      it("平台服务器", `${cnt("job")} / ${all.length} 台在跑`, other || "其余没有异常"),
       D.disk?.df ? it("共享盘剩", `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
         `已用 ${GB(D.disk.df.used)} / ${GB(D.disk.df.total)} GiB（${D.disk.root}）${D.disk.eta != null ? `\n按近 24 小时的速度约 ${D.disk.eta} 天满` : ""}`, D.disk.df.free < D.disk.warn_gb * GIB) : "",
       it(due.length ? "下一个到期" : "最早到期", lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.id)}` : "—", lease ? `${lease.id} ${ts(lease.lease_end)} 到期` : due.length ? "其余都没有租期" : "还没探到容器启动时间")].join("")}</div>` + fleetAlertBox(al, false);
-    s += `<div class="card"><div class="chd wrap"><b>我的服务器</b><span class="sm mut">按资源池分组，约 ${Math.round((F.interval || 600) / 60)} 分钟只读探一次；点卡片看详情与曲线</span></div>
+    s += `<div class="card"><div class="chd wrap"><b>平台服务器</b><span class="sm mut">按资源池分组，约 ${Math.round((F.interval || 600) / 60)} 分钟只读探一次；点卡片看详情与曲线</span></div>
       ${pools.map(poolGroup).join("") || `<div class="empty">你名下当前没有持有的服务器。</div>`}${fLegend()}</div>`;
     if (F.unknown?.length) s += `<div class="card"><div class="chd"><b>未识别的 GPU 进程</b><span class="sm mut">显卡上有这些进程，但在这台的容器里找不到</span></div><div class="scroll"><table>
       <tr><th>服务器</th><th>负载</th><th class="r">显存</th><th>目录</th></tr>${F.unknown.map(w => `<tr class="link" tabindex="0" data-drw="${esc(DH.srv(w.id))}"><td class="nw"><b>${esc(w.holder)}</b> <span class="mut sm">${esc(w.id)}</span></td>
         <td class="sm" ${tip((w.chain || []).join("\n"))}>${esc(w.label)}${(w.names || []).length ? nameSum(w.names) : ""}</td><td class="r">${mb2g(w.mb)} GiB</td><td class="sm"><code>${esc(w.cwd || "—")}</code></td></tr>`).join("")}</table></div></div>`;
     return s;
   }
-  if (tab === "standalone") return standaloneTab();
   if (tab === "colab") return colabTab();
   if ((!F || F.error) && tab === "people") {
     const note = F?.error ? fleetAlertBox(fleetAlerts()) : '<div class="card empty">还没有配置组内服务器。可以管理已登记人员的账号；如需新增人员，请管理员在看板主机登记。</div>';
@@ -792,7 +723,7 @@ function fleetPage() {
   if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
   if (tab === "people") return s + peopleTab();
   if (tab === "disk") return s + diskTab();
-  s += `<div class="card"><div class="chd wrap"><b>SCM 平台</b>${helpTip("scm_ops")}<span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
+  s += `<div class="card"><div class="chd wrap"><b>平台服务器</b>${helpTip("scm_ops")}<span class="sm mut">按资源池分组，约 ${Math.round(F.interval / 60)} 分钟只读探一次；点卡片看详情与操作</span><span class="sp"></span>
     ${syncLine()}
     ${poolsPop()}
     ${autoOpsLink()}

@@ -191,6 +191,10 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   .jdet td:nth-child(6)::before { content: "结束/预计"; display: block; font-size: 10.5px; color: var(--muted); line-height: 1.2; }
   .jdet-art { max-width: 100%; }
 }
+.tag-sm { font-size: 10.5px; padding: 1px 5px; }
+.dline { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.dline .bar.xs { width: 44px; flex: none; }
+.dline .dl-sc { font-size: 10.5px; }
 </style>
 </head>
 <body>
@@ -248,8 +252,8 @@ function ephGroups(d) {
     if (!ephemeralClosed(h)) continue;
     const name = ephemeralSpec(h), key = name.toUpperCase(), id = "ephspec:" + key;     // 规格名由后端给（common.js），分组不分大小写
     let g = by.get(id);
-    if (!g) by.set(id, g = {host: {id, label: `${isColabHost(h) ? "Colab" : "临时"} ${name} · 已关闭`, eph_spec: key, members: []},
-      lane: {id, host: id, label: "历史任务", eph_spec: key, ephemeral: true, par: 1, total: 0, done: 0, failed: 0, unfinished: 0, started: true, members: [], inst: new Map()}});
+    if (!g) by.set(id, g = {host: {id, label: `临时 ${name} · 已关闭`, eph_spec: key, members: []},
+      lane: {id, host: id, label: "历史任务", eph_spec: key, type: "ephemeral", par: 1, total: 0, done: 0, failed: 0, unfinished: 0, started: true, members: [], inst: new Map()}});
     g.host.members.push(h);
     for (const l of d.lanes || []) {
       if (l.host !== h.id) continue;
@@ -450,7 +454,7 @@ function topline() {
   // 已关闭的临时实例不列（#674）：开不回来，历史任务在时间线上按规格归组；意外离线的另有告警
   const visibleHosts = D.hosts.filter(h => !ephemeralClosed(h) && (!h.returned || retShown(h)) && (!h.pool || shl.some(l => l.host === h.id) || !h.ok));
   // 同池且正常在线、无借用、无严重 CPU 限流告警、在可用算力范围内的主机 >= 2 台时聚合为紧凑药丸，异常/离线/借用/范围外/已归还主机单独前置（#259、#417、#473）
-  const isPoolNorm = h => !h.pool && !h.returned && !h.ephemeral && !h.out_of_scope && h.ok && !h.stale && !h.borrow && !!h.pool_label && !cpuView(h).alert;
+  const isPoolNorm = h => !h.pool && !h.returned && !isEphemeralHost(h) && !h.out_of_scope && h.ok && !h.stale && !h.borrow && !!h.pool_label && !cpuView(h).alert;
   const poolNorm = new Map();
   for (const h of visibleHosts) if (isPoolNorm(h)) {
     let a = poolNorm.get(h.pool_label);
@@ -467,18 +471,13 @@ function topline() {
     }
     const shortName = hostShort(h, {top: true}), fullLine = h.label && h.label !== shortName ? h.label + "\n" : "";
     if (h.returned) return `<span class="nw mut" ${tip(`${fullLine}已归还（${ts(h.returned)}），不再连接；还有任务没跑完`)}><span class="cdot" style="background:var(--faint)"></span> ${esc(shortName)} · 已归还</span>`;
-    if (h.ephemeral) {     // 只剩在线的：和别的主机一样写圆点与名字，加规格徽标与保修、准备、待交棒；各条任务在时间线上画（#674），顶栏不另列
-      const cv = cpuView(h), up = ephemeralUptime(h, NOW), st = ephemeralState(h, NOW);
-      const warnSt = st.kind === "grace" || st.kind === "phase", tagSt = warnSt || st.kind === "handover";
-      const tStr = fullLine + (tagSt ? st.tip : "临时主机在线" + (cv.has ? "\n" + cv.tip : "")) + (h.started_at ? "\n" + up.tip : "");
-      return `<span class="nw" ${tip(tStr)}><span class="cdot" style="background:${warnSt ? "var(--warn)" : "var(--ok)"}"></span> ${esc(shortName)} ${ephemeralBadge(h)}${tagSt ? ` <span class="badge ${st.badgeCls}">${esc(st.label)}</span>` : ""}</span>`;
-    }
-    const cv = h.ok ? cpuView(h) : null, opL = !h.ok ? hostOpLabel(h) : "";
-    const pt = h.pool_label ? "\n" + poolBadgeTip(h) : "";
-    const bad = (!h.ok && !opL) || (!!h.stale && !opL) || !!cv?.alert;
-    const dotCol = opL ? "var(--warn)" : bad ? "var(--bad)" : "var(--ok)";
-    const topTip = fullLine + (h.ok ? "探针正常" + (cv?.has ? "\n" + cv.tip : "") : opL ? hostOpTip(h) : h.error || "失败") + pt;
-    return `<span class="nw" ${tip(topTip)}><span class="cdot" style="background:${dotCol}"></span> ${esc(shortName)}</span>${opL ? " " + hostOpBadge(h) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}`;
+    const st = hostState(h, NOW), cv = h.ok ? cpuView(h) : null, ex = expiryOf(h, NOW);
+    const bad = st.code === "down" || (!!h.stale && st.code !== "prep") || !!cv?.alert;
+    const dotCol = st.code === "prep" || st.code === "draining" ? "var(--warn)" : bad ? "var(--bad)" : st.dot;
+    const topTip = [fullLine.trim(), st.tip, cv?.has ? cv.tip : "", ex ? ex.tip : ""].filter(Boolean).join("\n");
+    const tagsHtml = hostTags(h, {now: NOW, compact: true});
+    const stBadge = st.code !== "running" && st.code !== "idle" ? " " + hostStateBadge(h, NOW, {compact: true}) : "";
+    return `<span class="nw" ${tip(topTip)}><span class="cdot" style="background:${dotCol}"></span> ${esc(shortName)}</span>${stBadge}${tagsHtml ? " " + tagsHtml : ""}${outOfScopeBadge(h)}`;
   };
   const renderPoolAgg = label => {
     const list = poolNorm.get(label);
@@ -486,7 +485,7 @@ function topline() {
       const cv = cpuView(h);
       return `${h.label}：在线${cv.has ? " · CPU " + cv.short + (cv.thrStr ? " " + cv.thrStr : "") : ""}`;
     });
-    return `<button type="button" class="top-agg nw" data-pool-jump="${esc(label)}" ${tip(`共有算力池：${label}（${list.length} 台在线）\n` + lines.join("\n") + "\n点击展开并定位到下方「资源」区")}><span class="cdot" style="background:var(--ok)"></span> ${poolBadge(list[0])} ${esc(label)} · ${list.length}台</button>`;
+    return `<button type="button" class="top-agg nw" data-pool-jump="${esc(label)}" ${tip(`共有算力池：${label}（${list.length} 台在线）\n` + lines.join("\n") + "\n点击展开并定位到下方「资源」区")}><span class="cdot" style="background:var(--ok)"></span> ${hostTags(list[0], {only: ["tenancy"], compact: true})} · ${list.length}台</button>`;
   };
   let hostParts;
   if (aggPools.size) {
@@ -722,7 +721,7 @@ const GAP_S = 600;
 let EV = {events: {}, occ: {}, colors: {}};   // 经 serve 打开时取 events.json：主机 30 天事件、同机别的项目的占用与配色（本项目的存储在快照的 storage）
 const evs = h => EV.events?.[h] || [];
 tlInit({get: (k, d) => LS.get(k, d), set: (k, v) => LS.set(k, v), now: () => NOW, draw: () => drawTimeline(),
-  all: () => { const js = D.jobs; return tlSpan([...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)], [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(ephemeralTtlEnd).filter(Boolean)]); },
+  all: () => { const js = D.jobs, t0s = [...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)]; return tlSpan(t0s, t0s.length ? [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(h => expiryOf(h, NOW)?.t).filter(Boolean)] : []); },
   near: () => D.jobs.map(j => [jobT0(j), barT1(j), j.status === "running" || j.status === "queued"])});
 
 // 临时指令事件 → {act, okind, target, until, at, glob}：worker 记事件时就带这些字段；glob 是项目级的（所有主机，serve.proj_events 标的），
@@ -746,7 +745,7 @@ function hostBands(hid) {
   }
   if (down) {
     const h = (D.hosts || []).find(x => x.id === hid);
-    const upT = h && h.ephemeral && h.ok && h.started_at ? Math.min(NOW, h.started_at) : 0;
+    const upT = h && isEphemeralHost(h) && h.ok && h.started_at ? Math.min(NOW, h.started_at) : 0;
     if (upT > down.t) iv.push({k: "down", t0: down.t, t1: upT, p: 0, short: "掉线", text: `${ts(down.t)} → ${ts(upT)} 离线：${down.msg}`});
     else iv.push({k: "down", t0: down.t, t1: NOW, p: 0, short: "掉线", text: `${ts(down.t)} 起连不上：${down.msg}`});
   }
@@ -887,7 +886,7 @@ function tlItems(c) {
     ["ret", "跑完就还", sw(bandRect("ret", 0, 2, 22, 8)), "跑完就还（画到预计归还）"],
     ["nospan", "未采集", sw(bandRect("nospan", 0, 2, 22, 8)), "labmon 没在采集"],
     ["restart", "重开/重排", sw(tickLine(6, 0, 12), 12), "换容器、续租、作废重排"],
-    ephemeralTtlLegend()];
+    expiryLegend()];
 }
 function timelineCard() {
   return `<div class="card" style="margin-top:10px"><div class="row" style="flex-wrap:wrap"><span class="hd">时间线</span><span class="sm mut" id="tllegend"></span><span class="sp"></span>
@@ -1141,7 +1140,7 @@ function hostLab(host, ev, y, h, c) {
   const htxt = fit(hostShort(host), Math.max(24, c.L - 6 - bw));
   const bx = Math.min(c.L - 4 - POOL_BADGE_W, textW(htxt) + 4);
   if (host.eph_spec) return `<text class="lab" x="0" y="${cy + 5}" style="font-weight:600;fill:var(--muted)" ${tip(`${host.label}：已关闭的临时实例（离线或已释放）按规格归在一起，开不回来，不再各占一行\n`
-    + host.members.map(h => `${h.label || h.id}：${ephemeralState(h, NOW).label}${h.instance_id ? `（实例 ${h.instance_id}）` : ""}`).join("\n"))}>${esc(htxt)}</text>`;
+    + host.members.map(h => `${h.label || h.id}：${hostState(h, NOW).detail || hostState(h, NOW).label}${h.instance_id ? `（实例 ${h.instance_id}）` : ""}`).join("\n"))}>${esc(htxt)}</text>`;
   if (host.pool) return `<text class="lab" x="0" y="${cy + 5}" style="font-weight:600" ${tip(`${host.label}\n${sharedWhat(host.id).name}：${sharedWhat(host.id).who}逐行认领，`
     + "不是一台主机：各行跑在认领它的那台，卡与 CPU 看那台的表头")}>${esc(htxt)}</text>`;   // 池与域的伪主机（#581、#671）：没有整机用量可画
   return `<text class="lab" x="0" y="${cy + 5}" style="font-weight:600" ${tip(`${host.label}`
@@ -1149,7 +1148,7 @@ function hostLab(host, ev, y, h, c) {
     + `\n蓝底蓝线：整机 GPU 平均利用率（含同机别的项目${long ? "，每小时平均" : ""}）\n青绿线：整机 CPU 占用率（同轴，按容器配额或可用核数换算）`
     + (cv.has ? `\n此刻 CPU ${cv.short}${cv.thrStr ? " · " + cv.thrStr : ""}` : "")
     + (ev ? "\n底边色带：连不上、drain、暂停、续租截止、labmon 没在采集；竖线是换容器、续租与作废重排" : ""))}>${esc(htxt)}</text>`
-    + poolBadge(host, {x: bx, y: cy + 0.5});
+    + poolBadgeSvg(host, {x: bx, y: cy + 0.5});
 }
 function hostRow(host, hb, ev, y, h, c) {
   // 逐次采样只留 24 小时：更早的、或看的区间超过一天半时用每小时平均（保留 30 天）
@@ -1190,7 +1189,7 @@ function hostRow(host, hb, ev, y, h, c) {
     c.seen.add("restart");
     s += tickLine(c.X(x.t), y, th) + `<rect x="${c.X(x.t) - 4}" y="${y}" width="8" height="${th}" fill="transparent" ${tip(x.text)}/>`;
   }
-  s += ephemeralTtlLine(host, y, h, c, NOW);
+  s += expiryLine(host, y, h, c, NOW);
   return s;
 }
 // 同机别的项目的占用情况（工作台 occupancy：已跑的、在跑的、worker 推演的排队，含 GPU 与纯 CPU 任务，#244），重叠的分道；本项目的车道空着时看这一行就知道资源被谁占着
@@ -1211,7 +1210,8 @@ function othersRow(host, oc, lay, y, h, c) {
 }
 // 一条车道：任务条、空档（标原因）、失败的尝试。gs 是车道名右边画圆点的计划项 id（图上只有一个计划项时为空）
 // 并行清单（#147）的「并行 k/N」：行分了几道时写在车道名下面一行（窄屏车道名截短也看得见），只有一道时接在车道名后面
-const parTag = l => l.par > 1 && !l.away ? `并行 ${l.running_n || 0}/${l.par}` : l.ephemeral && l.running_n > 1 ? `同时 ${l.running_n} 个` : "";
+const isEphLane = l => l.type === "ephemeral" || !!l.eph_spec || isEphemeralHost(hostOf(l.away || l.host));
+const parTag = l => l.par > 1 && !l.away ? `并行 ${l.running_n || 0}/${l.par}` : isEphLane(l) && l.running_n > 1 ? `同时 ${l.running_n} 个` : "";
 const laneTail = (l, two) => (parTag(l) && !two ? `（${parTag(l)}）` : "") + (l.away ? "（在这台跑完）" : l.returned ? "（已归还）" : "");
 // 并行清单（#147、#178、#143）的车道一行里同时有几格：按全部任务稳定分道（tlPack），上限跟 par 走（至多 10 道、整行高至多 86px），
 // 超 4 道压细到 8px/道且条上不写字，仍超上限时多出来的在最后一道经 tlOverflow 合成「+N 个」聚合条；串行车道一道。
@@ -1220,7 +1220,7 @@ const PAR_LAY = {base: 24, step: 14, hi: 4, softH: 66, maxH: 86, pad: 6, minStep
 // 分道按「原车道 + 任务名」认：已关闭实例按规格归成一行时，几台实例里可能有同名任务（#674）
 const parKey = j => j.lane + "\0" + j.id;
 function parPack(l, js) {
-  const k = new Map(), cap = l.par > 1 ? l.par : l.ephemeral ? 10 : 1;
+  const k = new Map(), cap = l.par > 1 ? l.par : isEphLane(l) ? 10 : 1;
   if (!(cap > 1)) return {n: 1, total: 1, cap: 1, over: false, h: 24, k};
   const xs = js.map(j => ({id: parKey(j), t0: jobT0(j), t1: barT1(j)})).filter(x => x.t0 != null && x.t1 != null);
   const lay = tlRowLayout(tlPack(xs), {...PAR_LAY, cap: Math.min(cap, 10)});
@@ -1327,7 +1327,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
     const n = m.xs.length, list = m.xs.slice(0, 8).map(x => `${ts(x.t0)} ${x.name}（${dur(x.t1 - x.t0)}${l.shared && x.host ? ` · ${hostShort(hostOf(x.host))}` : ""}）`).join("\n");     // 时长按起止算（collect._attempts 只给 t0、t1）；共享清单的尝试画在池那一行，写是哪台
     s += attemptMark((m.x0 + m.x1) / 2, y + h - 6, n, `style="cursor:default" ${tip(`失败的尝试${n > 1 ? ` ${n} 次` : ""}（后来重跑成功的也留着）\n${list}${n > 8 ? `\n… 另 ${n - 8} 次` : ""}`)}`);
   }
-  return s + ephemeralTtlLine(hostOf(l.away || l.host), y, h, c, NOW);
+  return s + expiryLine(hostOf(l.away || l.host), y, h, c, NOW);
 }
 /* ---------- 计划项 ---------- */
 // 大量小规模并行时的紧凑视图（Issue #69）：计划项多于 groups 个时完成的全收进一行；在跑的多于 run 个时运行中卡按计划项分组、一个任务一行
@@ -1528,10 +1528,11 @@ function resourcesCardInner() {
       line(H.filter(r => r.cpu_pct != null).map(r => [r.t, Math.min(100, Math.max(0, r.cpu_pct))]), 100, v => f1(v, 0) + "%", {color: "var(--cpu)"}), cv.tip));
     if (cg.mem_rss || cg.mem_used) tiles.push(tile(`内存${cg.mem_limit ? " · " + f1(cg.mem_limit / GIB, 0) + " GiB" : ""}`, f1((cg.mem_rss || 0) / GIB, 1) + " GiB",
       line(H.filter(r => r.ram).map(r => [r.t, r.ram / GIB]), 0, v => f1(v) + " GiB"), `进程 ${f1((cg.mem_rss || 0) / GIB)} GiB · 含缓存 ${f1((cg.mem_used || 0) / GIB)} GiB`));
+    const isEph = isEphemeralHost(h);
     for (const m of h.mounts || []) {     // 采集给的是 GB（历史曲线也是），换成 GiB
       const low = m.min_gb != null && m.avail_gb < m.min_gb;
       const kindNote = m.kind === "cloud" ? "\n云盘存储（不计入实验室共享盘）" : m.kind === "local" ? "\n实例本地盘（回收清空）" : "";
-      const mLabel = esc(m.label) + (m.kind === "cloud" ? " · 云盘" : m.kind === "local" && h.ephemeral ? " · 本地" : "");
+      const mLabel = esc(m.label) + (m.kind === "cloud" ? " · 云盘" : m.kind === "local" && isEph ? " · 本地" : "");
       tiles.push(tile(mLabel, `<span style="${low ? "color:var(--bad)" : ""}">余 ${f1(m.avail_gb)} GiB</span>`,
         line(H.filter(r => r.disk && r.disk[m.path] != null).map(r => [r.t, r.disk[m.path]]), 0, v => "余 " + f1(v) + " GiB", {color: low ? "var(--bad)" : "var(--muted)", thr: m.min_gb != null ? m.min_gb : null}),
         `${m.path}\n总 ${f1(m.total_gb, 0)} GiB · 已用 ${f1(m.used_pct, 1)}%${m.min_gb != null ? " · 告警线 " + f1(m.min_gb, 0) + " GiB（红虚线）" : ""}${kindNote}`));
@@ -1541,14 +1542,13 @@ function resourcesCardInner() {
       chips.push(`<span class="chip" ${tip([c.out, ...(c.detail || [])].filter(Boolean).join("\n") || "无输出")}><span class="cdot" style="background:${col}"></span> ${esc(c.label)}：${c.state === "ok" ? "是" : c.state === "fail" ? "否" : "不适用"}</span>`);
     }
     // 共享盘各服务器挂的是同一块，只在第一台非临时非独立主机上写一次；独立主机按各自本地工作盘显示；本地临时按主机
-    const sg = D.storage || {}, wd = h.ephemeral ? null : sg.standalone?.[h.id];
-    const firstShared = D.hosts.find(x => !x.pool && !x.ephemeral && !sg.standalone?.[x.id]);
-    const sh = !h.ephemeral && !wd && h === firstShared ? sg.dirs || [] : [], loc = h.ephemeral ? null : sg.local?.[h.id], lb = loc ? (loc.cache || 0) + (loc.scratch || 0) : 0;
+    const sg = D.storage || {}, wd = isEph ? null : sg.standalone?.[h.id];
+    const firstShared = D.hosts.find(x => !x.pool && !isEphemeralHost(x) && !sg.standalone?.[x.id]);
+    const sh = !isEph && !wd && h === firstShared ? sg.dirs || [] : [], loc = isEph ? null : sg.local?.[h.id], lb = loc ? (loc.cache || 0) + (loc.scratch || 0) : 0;
     if (wd || sh.length || loc) chips.push(storageChip(sg, sh, loc, lb, wd));
-    const ephSt = h.ephemeral ? ephemeralState(h, NOW) : null, ephTpTag = h.ephemeral ? ephemeralTasksBadge(h) : "", opL = !h.ok && !h.ephemeral ? hostOpLabel(h) : "";
-    const ephWarn = ephSt?.kind === "grace" || ephSt?.kind === "phase", ephTag = ephWarn || ephSt?.kind === "handover";
-    const dotCol = ephWarn ? "var(--warn)" : h.ok ? "var(--ok)" : h.ephemeral ? (ephSt.kind === "released" ? "var(--faint)" : ephSt.badgeCls === "b-bad" ? "var(--bad)" : "var(--faint)") : opL ? "var(--warn)" : "var(--bad)";
-    const head = `<span class="cdot" style="background:${dotCol}" ${tip(h.ephemeral ? ephSt.tip : h.ok ? "探针正常" : opL ? hostOpTip(h) : h.error || "失败")}></span> ${esc(h.label)}${opL ? " " + hostOpBadge(h) : ""}${h.ephemeral ? " " + ephemeralBadge(h) + (ephTpTag ? " " + ephTpTag : "") + (ephTag ? ` <span class="badge ${ephSt.badgeCls}" ${tip(ephSt.tip)}>${esc(ephSt.label)}</span>` : h.ok ? "" : ` <span class="badge ${ephSt.badgeCls}">${esc(ephSt.short)}</span>`) : ""}${h.pool_label ? " " + poolBadge(h) : ""}${h.borrow ? " " + borrowBadge(h.borrow, NOW) : ""}${outOfScopeBadge(h)}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
+    const st = hostState(h, NOW), tpTag = isEph ? ephemeralTasksBadge(h) : "", opL = !h.ok && !isEph ? hostOpLabel(h) : "";
+    const tagsHtml = hostTags(h, {now: NOW}), exHtml = expiryHtml(h, NOW);
+    const head = `<span class="cdot" style="background:${st.dot}" ${tip(st.tip)}></span> ${esc(h.label)} ${hostStateBadge(h, NOW)}${tagsHtml ? " " + tagsHtml : ""}${tpTag ? " " + tpTag : ""}${outOfScopeBadge(h)}${exHtml ? ` <span class="sm mut">· ${exHtml}</span>` : ""}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
     out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">没有数据</div>`], h.pool_label || ""));
   }
   return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">资源</span><span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>

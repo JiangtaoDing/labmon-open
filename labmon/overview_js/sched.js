@@ -971,7 +971,7 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
 function poolCandBar(admin) {
   if (!admin) return "";
   const hostIds = new Set((D.hosts || []).map(h => h.id));
-  const outHosts = (D.hosts || []).filter(h => !h.pool_id && !h.ephemeral && !h.borrow && !h.standalone);
+  const outHosts = (D.hosts || []).filter(h => !h.pool_id && !isEphemeralHost(h) && !h.borrow && !isLocalDiskHost(h));
   const outFleet = (D.fleet?.servers || []).filter(s => s.manage ? !s.manage.hosted : !hostIds.has(s.id));
   if (!outHosts.length && !outFleet.length) return "";
   const parts = [
@@ -1267,7 +1267,7 @@ function poolDrawer(id) {
   const fleetSrvs = st.opts?.fleet_servers || [];
   let targetHome = lockedHome;
   if (!targetHome) for (const h of allHosts) if (f.hosts.has(h.id) && h.worker_home) { targetHome = h.worker_home; break; }
-  const hostState = h => {
+  const poolHostOpt = h => {
     const checked = f.hosts.has(h.id);
     if (h.pool_id && h.pool_id !== (isNew ? "" : id)) return {checked, disabled: true, why: `已归属「${h.pool_label || h.pool_id}」（单机单池互斥）`, ord: 2};
     if (!h.eligible && !checked) return {checked, disabled: true, why: h.why || "不可入池", ord: 3};
@@ -1277,9 +1277,9 @@ function poolDrawer(id) {
     }
     return {checked, disabled: false, why: h.returned ? "已归还（取消勾选即可移出池）" : "", ord: checked ? 0 : 1};
   };
-  const sortedHosts = [...allHosts].sort((a, b) => hostState(a).ord - hostState(b).ord || a.id.localeCompare(b.id));
+  const sortedHosts = [...allHosts].sort((a, b) => poolHostOpt(a).ord - poolHostOpt(b).ord || a.id.localeCompare(b.id));
   const hostRows = sortedHosts.map(h => {
-    const s = hostState(h), lock = !can || st.busy || s.disabled;
+    const s = poolHostOpt(h), lock = !can || st.busy || s.disabled;
     const demOpen = can && h.from_fleet && !h.pool_id && h.can_demote && popIs("pl-dem", h.id);
     const demBtn = can && h.from_fleet && !h.pool_id
       ? (h.can_demote
@@ -1302,7 +1302,7 @@ function poolDrawer(id) {
   const multiHomeTip = multiHomes
     ? `<div class="sm mut" style="margin-top:6px">检测到多个不同 <code>worker_home</code> 的候选主机；如需合并入同一算力池，请在 <code>hosts.toml</code> 中将相关主机的 <code>worker_home</code> 统一设为多用户公共路径（如 <code>/root/data1/labmon</code>）并重启对应 worker。</div>` : "";
   const fleetBadge = fs => fs.state === "borrowed" ? `<span class="badge b-warn">${esc(fs.status)}</span>`
-    : fs.state === "member_auto" ? `<span class="badge b-ok">${esc(fs.status)}</span>`
+    : fs.state && fs.state !== "monitor_only" && fs.state !== "no_account" ? `<span class="badge b-ok">${esc(fs.status)}</span>`
     : `<span class="badge b-mute">${esc(fs.status || "仅监控")}</span>`;
   const fleetRows = fleetSrvs.map(fs => {
     const h = DH.srv(fs.id);

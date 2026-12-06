@@ -245,7 +245,7 @@ function diskTab() {
   return s;
 }
 // 人员卡上的一行
-function diskLine(n) {
+function personDiskLine(n) {
   const o = diskOf(n);
   if (!o || (o.t0 == null && !(o.pending > 0))) return "";
   const total = o.t0 == null ? "待扫描" : `${GB(o.b)} GiB`;
@@ -417,10 +417,10 @@ const isOwnStandalone = h => !!(h?.standalone && ME?.name && h.owner && h.owner.
 const isOtherPersonalStandalone = h => isPersonalStandalone(h) && !isOwnStandalone(h);
 const canEditExt = h => !!(h?.standalone && LIVE && ME && !isOtherPersonalStandalone(h) && (ME.admin ? canOps() : ME.write && isOwnStandalone(h)));
 // 本人名下独立外部主机可自助启停 worker（#483，不限内网入口）；管理员仍受原内网 + deploy/admin 规则约束且对他人个人机无权
-const canCtrlOwnExtWorker = h => !!(h && !h.ephemeral && isOwnStandalone(h) && LIVE && ME && !ME.admin && (ME.write || ME.account));
+const canCtrlOwnExtWorker = h => !!(h && !isEphemeralHost(h) && isOwnStandalone(h) && LIVE && ME && !ME.admin && (ME.write || ME.account));
 // 主机页手动拉起 worker（POST /api/worker/start，#445、#483、#481）：与后端双路径鉴权严格对齐
 let WSTART_BUSY = null, WSTART_MSG = null, WSTART_ERR = null, WSTART_T = 0;
-const canStartWorker = h => !!(h && !h.ephemeral && !h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (
+const canStartWorker = h => !!(h && !isEphemeralHost(h) && !h.worker_up && LIVE && ME && !isOtherPersonalStandalone(h) && (
   (ME.admin && ME.entry === "lan" && (ME.scopes?.includes("deploy") || ME.scopes?.includes("admin")))
   || canCtrlOwnExtWorker(h)
 ));
@@ -459,7 +459,7 @@ async function startWorkerAct(hid) {
 // 临时主机单向远程安全停止（POST /api/ephemeral/<id>/stop，#288）：主机详情页与「我的 Colab」共用唯一实现
 let EPH_STOP_MSG = null, EPH_STOP_ERR = null, EPH_STOP_T = 0;
 function canStopEphemeral(h) {
-  if (!LIVE || !ME?.write || !h?.ephemeral || !h.worker_up) return false;
+  if (!LIVE || !ME?.write || !isEphemeralHost(h) || !h.worker_up) return false;
   if (ME.admin) return true;
   return !!(h.project && (ME.own || []).includes(h.project));
 }
@@ -518,13 +518,13 @@ const endedAlerts = () => (D.ephemeral_ended || []).filter(ephEndedLost)
 function ephEndedRows(es, where) {
   const now = D.generated || Date.now() / 1000;
   return `<div class="ulist colab-inst-list">${es.map(e => {
-    const st = ephemeralState(e), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, ""), lostRun = ephEndedLost(e);
+    const st = hostState(e, now), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, ""), lostRun = ephEndedLost(e);
     const projHtml = e.project ? ` <span class="sm mut">· ${visibleProject(e.project) ? `<a href="#/p/${encodeURIComponent(e.project)}">${esc(e.project)}</a>` : esc(e.project)}</span>` : "";
     const lost = (e.lost_jobs || []).map(j => `${esc(j.id)}${j.artifact_dir ? `（产物 <code>${esc(j.artifact_dir)}</code>）` : ""}`).join("、");
     const note = e.released ? (e.release_reason || "已正常释放") : (e.error || "已离线");
     const nameTip = `实例 ${e.id}${e.instance_id ? `（${e.instance_id}）` : ""}\n关掉的实例开不回来，再要卡重新抢；用量按规格记在「我的 Colab → 近期使用情况」`;
     return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
-      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${lostRun ? "b-bad" : st.badgeCls}" ${tip(st.tip)}>${lostRun ? "意外掉线" : esc(st.label)}</span>${projHtml}
+      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${lostRun ? "b-bad" : st.cls}" ${tip(st.tip)}>${lostRun ? "意外掉线" : esc(st.detail || st.label)}</span>${projHtml}
       <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} 结束` : ""} · ${esc(note)}</div>
       ${lost ? `<div class="sm eph-lost">中断的任务：${lost}</div>` : ""}</div></div>
       <div class="acts">${ephCleanPop(e, where, "清除")}</div></div>`;
@@ -619,74 +619,6 @@ async function ephCleanAct(act, d = {}) {
     }
   }
 }
-// 概况条：租期、容器、本地依赖（续租会清空本地盘），空闲时续租按钮也在这里
-function hostStrip(h) {
-  const info = h.status?.info || {}, now = D.generated;
-  const it = (ic, html, t = "") => `<span class="it" ${t ? tip(t) : ""}>${icon(ic)}<span>${html}</span></span>`;
-  if (h.ephemeral) {
-    const colab = isColabHost(h), acc = ephemeralSpec(h);
-    const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h);
-    let es = it("cloud", `${colab ? "Colab 运行时" : "推模式临时主机"}${acc ? ` <b>${esc(acc)}</b>` : ""}${rt ? ` ${rt}` : ""}${h.instance_id ? ` <span class="mut">实例 ${esc(h.instance_id)}</span>` : ""}${h.project && visibleProject(h.project) ? ` · <a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : ""}`,
-      "仅监控上报，不接入队列调度、平台操作与实验室共享盘");
-    es += it("clock", `${up.html}${h.started_at || info.started ? ` <span class="mut">${ts(h.started_at || info.started)} 起</span>` : ""}`, up.tip);
-    const stos = h.storage || [];
-    if (stos.length) {
-      const stoHtml = stos.map(x => {
-        const low = x.kind === "cloud" && x.avail_gb < 1;
-        return `<span style="${low ? "color:var(--bad);font-weight:600" : ""}">${esc(x.label)} 剩 ${g1(x.avail_gb)}/${g1(x.total_gb)} GiB</span>`;
-      }).join(" · ");
-      es += it("db", stoHtml, stos.map(x => `${x.label}（${x.path}）：剩 ${g1(x.avail_gb)} / ${g1(x.total_gb)} GiB`).join("\n"));
-    }
-    const st = ephemeralState(h, now), tp = ephemeralTasksInfo(h);
-    if (tp) {
-      es += it("flag", `<b>${esc(tp.text)}</b>`, tp.tip);
-    }
-    if (st.kind === "grace") {
-      es += it("hourglass", `<span style="color:var(--warn);font-weight:600">${esc(st.grace.text)}</span>`, st.tip);
-    } else if (st.kind === "handover") {
-      es += it("hourglass", `<span style="color:var(--accent);font-weight:600">${esc(st.handover.text)}</span>`, st.tip);
-    } else if (st.kind === "phase") {
-      es += it("hourglass", `<span style="color:var(--warn);font-weight:600">当前阶段：${esc(st.label)}（暂停 noprogress 与 ETA 推演）</span>`, st.tip);
-    }
-    const actBtn = ephStopPop(h, "host");     // 主机里的临时实例都在线（#677：已结束的不是主机）
-    const msg = EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host" ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "";
-    const err = EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host" ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "";
-    return `<div class="card strip"><div class="info"><div class="line">${es}</div></div>${actBtn ? `<div class="rn">${actBtn}</div>` : ""}${msg}${err}</div>`;
-  }
-  const deps = h.status?.local?.jobs || [], bad = deps.filter(r => !r.heal), miss = missW(h);
-  let s = "";
-  if (h.standalone) {
-    const sk = standaloneKindInfo(h);
-    s += it("server", `${h.platform_kind === "other" ? "外平台独立主机" : "独立主机"}${standaloneBadge(h)} <span class="mut">不共享集群盘${h.owner ? ` · 机主 ${esc(h.owner)}` : ""}</span>`,
-      sk?.tip || "不共享集群 worker_home：不支持借用、算力池与跨主机搬登记");
-  }
-  if (h.status?.disk_gate?.on) s += it("db", `<b style="color:var(--bad)">磁盘闸门已触发</b> <span class="mut">${esc(h.status.disk_gate.why || "已暂停放新任务")}</span>`);
-  if (h.pool_id) s += it("zap", `共有算力池 <a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`,
-    h.pool_exclusive ? "这台主机归属独占共有算力池，请经算力池统一提交任务" : "这台主机归属开放共有算力池，既可经算力池提交也可直投单台");
-  if (h.borrow) s += it("users", `${esc(borrowText(h.borrow, D.generated))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">借用详情</a>` : ""}`
-      + (BMSG?.id === h.id ? `<span class="mut">（${esc(BMSG.msg)}）</span>` : ""),
-    h.borrow.swap ? "如需修改借用约定，请联系管理员调整" : "");
-  if (h.lease_end) s += it("hourglass", `${leaseHtml(h.lease_end, "租期")} <span class="mut">${ts(h.lease_end)} 到期${h.platform_kind === "other" ? "（外平台手动续租）" : ""}</span> ${renewChip(h)}`);
-  const arBlk = autoRenewBlockText(srvById(h.id) || h);
-  if (arBlk) s += it("clock", `<span style="color:var(--warn)">${esc(arBlk)}</span>`);
-  if (info.started) s += it("clock", `容器已运行 ${dur(now - info.started)} <span class="mut">${ts(info.started)} 启动</span>`);
-  const L = h.lw;
-  if (L?.risk && !h.borrow) s += it("db", `${heatNum(lwHeat(L), `本地盘 labmon 之外写了 ${g1(lwOut(L))} GiB`)}，续租会清空`, lwText(L) + "\n各目录在下方「记录 · 本地盘」");
-  if (deps.length || miss.length) s += it("db", (bad.length ? `<b style="color:var(--bad)">本地依赖 ${deps.length} 格，${bad.length} 格续租后会失败</b>` : `本地依赖 ${deps.length} 格，续租后都能自愈`)
-      + (miss.length ? `，<b style="color:var(--bad)">${miss.length} 格缺文件</b>` : ""),
-    deps.map(r => `${r.project} ${r.job}：${r.files.length} 个文件 ${G(r.bytes)}，${healText([r])}`).join("\n") + "\n（明细在下方「记录 · 本地依赖」）");
-  const lent = h.borrow && !h.borrow.swap && LIVE && srvById(h.id);     // 借来的组内服务器：改约定、还，以及在线时可直接续租
-  const scm = h.platform && (!h.platform_kind || h.platform_kind === "scm");
-  const extShareBtn = canEditExt(h) && isOwnStandalone(h) ? `<button class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>` : "";
-  const extBtn = canEditExt(h) ? `${extShareBtn}<button class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}管理外部机</button>` : "";
-  const wStartBtn = workerStartBtn(h);
-  const baseBtn = scm ? renewBtns(h) : lent ? borrowBtns(lent) + (canOps() && lent.state !== "down" ? goRenew(lent) : "") : extBtn;
-  const b = baseBtn + wStartBtn, btn = b ? `<div class="rn">${b}</div>` : "";
-  const wMsg = WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "";
-  const wErr = WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : "";
-  if (!s && !btn && !wMsg && !wErr) return "";
-  return `<div class="card strip"><div class="info"><div class="line">${s}</div></div>${btn}${wMsg}${wErr}${RERR[h.id] ? `<div class="rn-err">${esc(RERR[h.id])}</div>` : baseBtn && !extBtn ? fErr() : ""}</div>`;
-}
 function depsTable(h) {
   const deps = h.status?.local?.jobs || [], miss = missW(h);
   if (!deps.length && !miss.length) return `<div class="empty">没有待跑任务声明本地依赖（清单行尾 needs=）。</div>`;
@@ -708,26 +640,26 @@ function hostPage(id) {
     const e = (D.ephemeral_ended || []).find(x => x.id === id);
     return e ? ephEndedCard(e) : `<div class="card empty">没有这台主机（可能已归还，或是已结束的临时实例）。<a href="#/">回总览</a></div>`;
   }
-  const st = h.status;
-  let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostStrip(h) + (h.ephemeral ? "" : renewCard(h));
+  const st = h.status, isEph = isEphemeralHost(h), isLoc = isLocalDiskHost(h);
+  let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (isEph ? "" : renewCard(h));
   const evTab = {id: "events", name: "事件", note: recNote({host: h.id}, 40), body: () => recSlice({host: h.id}, 40)};
   const opL = hostOpLabel(h);
   if (!st) return s + `<div class="card empty">${esc(h.error && opL ? `${opL}，平台操作期间暂时连不上，完成后自动恢复。` : h.error || h.status_error || "这台主机上还没有 worker 状态。")}</div>` + recCard("host", [evTab]);
-  s += (h.ephemeral ? "" : adoptCard(h)) + resCard(h);
+  s += (isEph ? "" : adoptCard(h)) + resCard(h);
   s += tasksCard([h], jobsOf(h).map(j => ({...j, h})), (st.waiting || []).map(w => ({...w, h})), false);
   const done = (h.done || []).slice(-15).reverse(), ho = st.overrides || [], qs = st.queues || [], tags = Object.entries(st.limits?.tags || {});
   const deps = st.local?.jobs || [];
   const tabs = [{id: "done", name: "最近跑完", note: done.length ? `${ts(done[0].t1)} ${esc(done[0].name || "")}` : "无", body: () => doneTable(done.map(r => ({...r, h})), false)}, evTab];
-  if (!h.ephemeral) {
+  if (!isEph) {
     tabs.push(
       {id: "ovr", name: "临时指令", note: [ho.length ? `${ho.length} 条` : "无", ...tags.map(([k, v]) => `${esc(k)} ≤ ${v}`)].join("，"), body: () => ovrTable(ho.map(o => ({...o, h})), false)},
       {id: "queues", name: "队列", note: nOf(qs.length), body: () => (qs.length ? `<table>${qs.map(q => queueRow(h, q)).join("")}</table>` : `<div class="empty">没有登记队列。</div>`)
         + (qs.length && LIVE ? `<div class="sm mut" style="margin-top:6px">按项目换到别的主机、不用这台，在项目页的「管理」里。</div>` : "")},
       {id: "deps", name: "本地依赖", note: deps.length ? `${deps.length} 格` : "无", body: () => depsTable(h)},
-      {id: "lw", name: h.standalone ? "本地工作盘" : "本地盘",
-        note: h.standalone ? (h.work_disk ? (h.work_disk.disk_gate?.on || h.status?.disk_gate?.on ? "已暂停放行" : `剩 ${GB(h.work_disk.free)} GiB${(h.work_disk.reclaimable || []).length ? ` · ${h.work_disk.reclaimable.length} 处可回收` : ""}`) : "无")
+      {id: "lw", name: isLoc ? "本地工作盘" : "本地盘",
+        note: isLoc ? (h.work_disk ? (h.work_disk.disk_gate?.on || h.status?.disk_gate?.on ? "已暂停放行" : `剩 ${GB(h.work_disk.free)} GiB${(h.work_disk.reclaimable || []).length ? ` · ${h.work_disk.reclaimable.length} 处可回收` : ""}`) : "无")
           : (h.lw?.ok ? `labmon 之外 ${g1(h.lw.user)} GiB` : h.lw ? "测不准" : "无"),
-        body: () => h.standalone ? workDiskBlock(h.work_disk, h)
+        body: () => isLoc ? workDiskBlock(h.work_disk, h)
           : lwBlock(hostLw(h), {started: st.info?.started, loc: st.storage?.local, why: "worker 还没扫到：限速轮流扫，开机或借来后头一轮要一会儿"})});
     if (!(LIVE && ME && !ME.admin)) tabs.push(
       {id: "log", name: "worker 日志", note: h.log.length ? `${Math.min(40, h.log.length)} 行` : "无", body: () => h.log.length ? `<pre>${esc(h.log.slice(-40).join("\n"))}</pre>` : `<div class="empty">没有日志。</div>`});

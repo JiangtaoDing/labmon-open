@@ -512,6 +512,7 @@ module.exports = function register(ctx) {
     Object.assign(ext, {id: "ext-4090", label: "ext-4090", standalone: true, platform: null, platform_kind: "other", owner: "admin",
       work_disk: {root: "/home/u/work", total: 500 * 2 ** 30, free: 8 * 2 ** 30, work_b: 120 * 2 ** 30, warn_gb: 20, stop_gb: 10, low: true,
         disk_gate: {on: true, why: "剩余不足"}, dirs: [], projects: {}, reclaimable: [{u: "projects/old"}]}});
+    ext.caps = {...OV.hosts[0].caps, home: ["local", "ext-4090"], disk_scan: "work", claim: false, platform_ops: "none", keepalive: "none", pool: null};
     ext.status.disk_gate = ext.work_disk.disk_gate;
     S.hosts.push(ext);
     const C = accCtx(S, ADMIN_ME, "#/ext/ext-4090"); run(C, "ACC.at.me = 1");
@@ -525,7 +526,7 @@ module.exports = function register(ctx) {
     ok(!wdb.includes("labmon worker clean"), "workDiskBlock 不应再展示 labmon worker clean 复制框");
     has(wdb, "预览清理缓存", "workDiskBlock 应保留右侧 GUI 预览清理缓存按钮");
     const wdRes = run(C, 'resCard(D.hosts.find(x => x.id === "ext-4090"))');
-    has(wdRes, '<span class="badge b-bad">已暂停放新任务</span></span><div class="spk"><span class="sm mut">持久保存</span></div>', "本地工作盘告警徽标应位于 .v 数值列而非隐藏的 .spk");
+    has(wdRes, '<span class="badge b-bad">已暂停放新任务</span></span><div class="spk"><span class="sm mut">仅这一台</span></div>', "本地工作盘告警徽标应位于 .v 数值列而非隐藏的 .spk");
     // P1-6：总览算力池副标题说人话；池页写共享队列的统计（#671 PR4a：池只用共享队列）
     const SP = JSON.parse(JSON.stringify(OV));
     SP.pool = {pools: [{id: "p1", label: "共有池", host_id: "pool:p1", exclusive: true, online: 1, total: 1, free_gpus: 1, gpus: 2, running: 1, queued: 0,
@@ -815,23 +816,25 @@ module.exports = function register(ctx) {
     has(drwA, 'href="#/host/srv-a"', "抽屉应含打开完整主机页链接");
     has(drwA, "打开完整主机页");
     has(drwA, "公共池 A");
-    has(drwA, "独占 · 请经池入口提交");
+    has(drwA, "独占");
     has(drwA, 'class="rs"', "抽屉应复用 srvDrawer 的 .rs 资源条卡片");
     has(drwA, "在跑什么");
     has(drwA, 'class="dws"', "抽屉应复用 .dws / .dw 任务卡片样式");
     has(drwA, 'data-frange="24"', "有 SCM 记录的主机抽屉应复用 24小时/7天 切换");
-    ok(!drwA.includes("防卡顿上限") && !drwA.includes("接入方式"), "集群机抽屉不应混入独立主机专属字段");
+    has(drwA, 'class="dfold host-details"', "统一主机抽屉应把底层细节折进「细节」折叠");
+    has(drwA, "细节（接入方式、平台、上限与实例信息）", "统一主机抽屉细节折叠摘要应写明收纳内容");
+    ok(!drwA.includes("防卡顿上限"), "集群机抽屉不应混入防卡顿上限");
     ok(!drwA.includes('data-fop="off"') && !drwA.includes('data-fop="kamark"'), "主机抽屉应省略 SCM 关机/标保活等专属平台操作");
     run(C, "closeDrw()");
     ok(C.location.hash === "#/", "从总览打开的主机抽屉关闭后应停留在 #/");
 
-    // 3. 借用机抽屉渲染借用状态，且不请求独立主机元数据
+    // 3. 借用机抽屉渲染统一概况与借用说明，且不请求独立主机元数据
     run(C, 'nav("#/host-drw/srv-b")');
     await new Promise(r => setTimeout(r, 15));
     ok(hostMetaCalls === 0, "借用机打开抽屉不应请求独立主机 api/hosts");
     const drwB = el(C, "drwp").innerHTML;
     clean(drwB, "#474 借用机抽屉");
-    has(drwB, "借用状态"); has(drwB, "借用主机"); has(drwB, 'href="#/host/srv-b"'); has(drwB, 'class="rs"');
+    has(drwB, "归属与共享"); has(drwB, "借 OWNER"); has(drwB, 'href="#/host/srv-b"'); has(drwB, 'class="rs"');
     run(C, "closeDrw()");
 
     // 4. 普通用户看共有池机抽屉：不触发 SCM 曲线与他人详情，走脱敏任务卡片

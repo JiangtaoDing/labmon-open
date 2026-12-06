@@ -41,8 +41,9 @@ module.exports = function register(ctx) {
     }
     has(ovHtml, ".hwall", "overview.html 缺少总览主机卡片墙 .hwall");
     has(ovHtml, ".hc {", "overview.html 缺少总览主机卡片 .hc");
-    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.hc:hover/.test(ovHtml), ".hc:hover 须限定在 @media (hover: hover) and (pointer: fine) 防止触屏粘滞高亮");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.hc:has\(\.hc-main\[data-go\]:hover\)/.test(ovHtml), ".hc 悬停高亮须限定在 @media (hover: hover) and (pointer: fine) 防止触屏粘滞高亮");
     ok(!/\n\.hc:hover\b/.test(ovHtml), ".hc:hover 不得暴露在无媒体查询保护的顶层");
+    ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.hc-acts\s*>\s*\.btn[^}]*width:\s*auto/.test(ovHtml), "窄屏主机卡独立操作区按钮须固定 width: auto，不得拉成整行防误触");
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*tr\.link:hover td/.test(ovHtml), "tr.link:hover td 须限定在 @media (hover: hover) and (pointer: fine) 防止手机端按压拼图底纹");
     ok(!/\ntr\.link:hover td/.test(ovHtml), "tr.link:hover td 不得暴露在无媒体查询保护的顶层");
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.fc:hover/.test(ovHtml), ".fc:hover 须限定在 @media (hover: hover) and (pointer: fine)");
@@ -77,14 +78,14 @@ module.exports = function register(ctx) {
     const hNorm = page(O, "#/");
     has(hNorm, '<div class="hwall">', "首页主机区应渲染响应式卡片墙 .hwall");
     has(hNorm, 'class="hc"', "首页主机应渲染 .hc 卡片");
-    has(hNorm, '<div class="hc-st"></div>', "正常在线主机应隐藏冗余 worker 运行中胶囊");
+    has(hNorm, 'class="hc-main"', "统一主机卡点击区应为独立 .hc-main");
     has(hNorm, 'class="bar xs"', "总览主机卡片应使用 4px 极细水平显存微条");
     ok(!hNorm.includes('class="hc-mk"'), "总览主机资源尾行应采用纯等宽数字行，不再堆叠多余进度条");
     has(hNorm, '<table class="projtbl">', "首页项目表应带 .projtbl 并由 .scroll 包裹");
     const hSparse = page(OS, "#/");
     has(hSparse, 'class="hc off"', "离线或异常 worker 主机应标记 .hc.off");
-    has(hSparse, "worker 不在", "异常 worker 主机应保留异常状态胶囊");
-    has(hSparse, "连不上", "掉线主机应保留掉线状态胶囊");
+    has(hSparse, ">掉线</span>", "离线或异常 worker 主机应显示统一状态词「掉线」");
+    has(hSparse, "worker 不在", "异常 worker 主机应保留具体原因说明");
     const hHost = page(O, "#/host/srv-a");
     has(hHost, 'class="jobtbl no-host"', "主机页运行中任务表应带 no-host");
     has(hHost, 'class="waittbl no-host"', "主机页等待表应带 no-host");
@@ -111,23 +112,23 @@ module.exports = function register(ctx) {
     has(ovHtml, ".tb.tb-more", "overview.html 须为稍窄「更多」定义 .tb.tb-more");
     has(ovHtml, 'id="projpop"', "overview.html 须包含底栏多项目浮层容器 #projpop");
 
-    // 1. 管理员默认 4 主 + 1 窄更多：总览 / 项目 / SCM / 独立机 + 更多
+    // 1. 管理员默认 4 主 + 1 窄更多：总览 / 项目 / 平台 / Colab + 更多
     const A = accCtx(OV, ADMIN_ME, "#/");
     page(A, "#/");
     const aBar = el(A, "tabbar").innerHTML;
     clean(aBar, "#448 管理员手机底栏");
-    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>SCM</span>", "<span>独立机</span>", "<span>更多</span>"]) {
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>平台</span>", "<span>Colab</span>", "<span>更多</span>"]) {
       has(aBar, lbl, `管理员默认底栏应包含 ${lbl}`);
     }
     has(aBar, 'class="tb tb-more"', "最右「更多」应使用稍窄样式 .tb-more");
     ok((aBar.match(/class="tb\b/g) || []).length === 5, "管理员默认底栏应为 4 主 + 1 更多共 5 格");
 
-    // 2. 普通用户默认 4 主 + 1 窄更多：总览 / 项目 / 主机 / Colab + 更多
+    // 2. 普通用户默认 4 主 + 1 窄更多：总览 / 项目 / Colab / 我的 + 更多
     const U = accCtx(OVU, OWNER_ME, "#/");
     page(U, "#/");
     const uBar = el(U, "tabbar").innerHTML;
     clean(uBar, "#448 普通用户手机底栏");
-    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>主机</span>", "<span>Colab</span>", "<span>更多</span>"]) {
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>Colab</span>", "<span>我的</span>", "<span>更多</span>"]) {
       has(uBar, lbl, `普通用户默认底栏应包含 ${lbl}`);
     }
     ok(!uBar.includes("人员"), "普通用户底栏不得出现人员与账号");
@@ -152,17 +153,17 @@ module.exports = function register(ctx) {
     run(A, `tabbarEditAct("toggle", "pool")`);
     run(A, `tabbarEditAct("left", "pool")`);
     const saved = run(A, `ST.get(tabbarKey())`);
-    ok(JSON.stringify(saved) === JSON.stringify(["home", "projects", "pool", "fleet:standalone"]), "调序与增删结果应持久化进 ST：" + JSON.stringify(saved));
+    ok(JSON.stringify(saved) === JSON.stringify(["home", "projects", "pool", "fleet:colab"]), "调序与增删结果应持久化进 ST：" + JSON.stringify(saved));
     has(el(A, "tabbar").innerHTML, "<span>算力池</span>");
     // 恢复默认
     run(A, `tabbarEditAct("reset")`);
     ok(run(A, `ST.get(tabbarKey())`) === null, "恢复默认应清空自定义槽位");
-    has(el(A, "tabbar").innerHTML, "<span>SCM</span>");
+    has(el(A, "tabbar").innerHTML, "<span>平台</span>");
 
     // 5. 越权/失效槽位自动过滤：普通用户若本地存了 fleet:people 与已删除项目，渲染时自动剔除；全失效则回退默认
     run(U, `ST.set(tabbarKey(), ["fleet:people", "p:deleted-proj", "host:gone"])`);
     const uFallback = run(U, `tabbarSlots(route()).ids`);
-    ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "fleet:standalone", "fleet:colab"]), "失效或越权槽位应自动过滤并回退默认：" + JSON.stringify(uFallback));
+    ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "fleet:colab", "me"]), "失效或越权槽位应自动过滤并回退默认：" + JSON.stringify(uFallback));
 
     // 6. Codex P1 回归：tabbarCatalog 必须直接复用 navModel 的主机状态（lan_off=true 且保留旧 worker_up=true 时必须显示「本机不在内网」而非「运行中」）
     const SLan = JSON.parse(JSON.stringify(OV));
@@ -171,7 +172,7 @@ module.exports = function register(ctx) {
     const ALan = accCtx(SLan, ADMIN_ME, "#/");
     const navSub = run(ALan, `navModel(route()).secs.find(g => g.id === "host").items[0].sub`);
     const catSub = run(ALan, `tabbarCatalog(route()).find(x => x.id === "host:" + D.hosts[0].id).sub`);
-    ok(catSub === navSub && catSub.includes("本机不在内网"), `tabbarCatalog 主机状态应与 navModel 唯一一致：got=${catSub} want=${navSub}`);
+    ok(catSub === navSub && catSub.includes("掉线"), `tabbarCatalog 主机状态应与 navModel 唯一一致：got=${catSub} want=${navSub}`);
 
     // 7. Codex P2 回归：点击 #projpop 中项目链接后虽先重画清掉浮层，但仍须保留 fromBar=true 传给 nav(href, true)
     const {fire} = ctx;

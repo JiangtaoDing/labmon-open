@@ -486,7 +486,7 @@ function personCard(n, p, h, u) {
   return `<div class="fc pc people-card${selected ? " sel" : ""}" data-drw="${esc(href)}" tabindex="0" role="button" aria-label="${esc(name)} 的详情">
     <div class="fc-hd">${pfav(name)}
       <div class="fc-t"><span class="fc-n"><b ${tip(u && n && u.name !== n ? `${name} · 账号 ${u.name}` : name)}>${esc(name)}</b>${isMe ? '<span class="chip">我</span>' : ""}</span></div>${icon("chev")}</div>${account}
-    <div class="slcs">${servers}${more}</div><div class="people-overview">${usage}${n ? diskLine(n) : ""}</div></div>`;
+    <div class="slcs">${servers}${more}</div><div class="people-overview">${usage}${n ? personDiskLine(n) : ""}</div></div>`;
 }
 let PER = {};               // 人员抽屉的近 30 天明细（打开时取，2 分钟内不重取）
 async function loadPer(n) {

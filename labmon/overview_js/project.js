@@ -58,7 +58,7 @@ const freeCards = h => { const gs = h?.status?.info?.gpus || [], busy = new Set(
 // 能换去的主机：worker 目录相同（同一块共享盘，换过去时才删得掉原来那份）的别的在用主机；借来的只给别的项目用的置灰（worker 也会拒），drain、worker 没在跑的写在后面；
 // info 是给人挑的：空着几张卡、租期
 // 他人自动接入的组员服务器（#236）：前端双保险，不出现在 regTo / adoptCard / 可用算力勾选
-const isOtherMemberAuto = h => !!(h?.member_auto && (h.member_account ? h.member_account.toLowerCase() !== String(ME?.name || "").toLowerCase() : (!LIVE || !!ME?.admin)));
+const isOtherMemberAuto = h => !!(isMemberHost(h) && (h.member_account ? h.member_account.toLowerCase() !== String(ME?.name || "").toLowerCase() : (!LIVE || !!ME?.admin)));
 // 项目级可用算力范围检查（#357）：未限制或缺字段时放行；指定范围时按后端三层求值的 hosts 判断
 const projAllowsHost = (pid, hid) => {
   const c = D.projects.find(e => e.id === pid)?.compute;
@@ -138,7 +138,7 @@ const regMsg = () => RMSG ? `<div class="rn-state">${esc(RMSG)}</div>` : "";
 // 借来的主机只能勾“只给谁用”里的项目。勾选记在 ADOPT（换了主机就重来）
 let ADOPT = null;                                         // {host, sel: {登记 id: 勾没勾}, busy, err}
 function adoptSrc(h) {
-  if (h.ephemeral || h.pool_exclusive || isOtherMemberAuto(h)) return null;
+  if (isEphemeralHost(h) || h.pool_exclusive || isOtherMemberAuto(h)) return null;
   const me = regOf(h.id);
   if (!canWrite() || !me || me.standalone || h.standalone || me.state !== "active" || me.stale || !Array.isArray(me.queues) || me.queues.length || !h.status) return null;
   const src = D.regs.filter(x => !x.standalone && (x.state === "returned" || x.state === "unlisted") && nrm(x.home) === nrm(me.home) && (x.queues || []).some(q => q.project));
@@ -221,7 +221,7 @@ function csEdit(p) {
   return CSE[p.id];
 }
 function csStaticOpts() {
-  return (D.hosts || []).filter(h => !h.ephemeral && !h.pool_exclusive && !(h.borrow && !h.borrow.swap) && !isOtherMemberAuto(h) && (!LIVE || canUseHost(h.id)));
+  return (D.hosts || []).filter(h => !isEphemeralHost(h) && !h.pool_exclusive && !(h.borrow && !h.borrow.swap) && !isOtherMemberAuto(h) && (!LIVE || canUseHost(h.id)));
 }
 function csPoolOpts() {
   return (D.pool?.pools || []).filter(pl => !LIVE || canUseHost(pl.host_id || `pool:${pl.id}`));
@@ -236,17 +236,21 @@ function csBorrowed(p) {
   }
   return out;
 }
+// 本项目在线临时实例（#690 S9 + Q13）：只读展示，不写入 compute 配置，不计入组内份额
+function csEphemerals(p) {
+  return (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up && h.project === p.id);
+}
 function projComputeSec(p) {
   const write = canWrite(p.id), dis = write ? "" : " disabled";
   const E = csCur(p), b = csBase(p);
   const mode = E ? E.mode : b.mode, sel = E ? E.sel : b.sel, dirty = csDirty(E);
-  const statics = csStaticOpts(), pools = csPoolOpts(), borrowed = csBorrowed(p);
+  const statics = csStaticOpts(), pools = csPoolOpts(), borrowed = csBorrowed(p), ephs = csEphemerals(p);
   const knownKeys = new Set([...statics.map(h => h.id), ...pools.map(pl => `pool:${pl.id}`)]);
   const regHosts = new Set((D.regs || []).filter(x => (x.queues || []).some(q => q.project === p.id)).map(x => x.host));
   const stale = mode === "pick" ? [...sel].filter(k => !knownKeys.has(k)) : [];
   const badge = mode === "all" ? `<span class="badge b-ok">不限</span>`
     : `<span class="badge b-acc">指定 ${sel.size - stale.length} 项</span>`;
-  const help = "控制本项目允许使用的主机与共有算力池：\n• 不限：继承账号全部可用主机、共有算力池与命中本项目的借用机\n• 指定范围：仅允许勾选的静态主机与共有算力池（pool:<id> 实时展开，自动跟随扩缩容/换机/撤离），未在范围内的排任务、换主机与负载均衡推荐会被拒绝\n• 临时借用机按借用约定自动关联，归还后自动移除，不写入配置";
+  const help = "控制本项目允许使用的主机与共有算力池：\n• 不限：继承账号全部可用主机、共有算力池与命中本项目的借用机\n• 指定范围：仅允许勾选的静态主机与共有算力池（pool:<id> 实时展开，自动跟随扩缩容/换机/撤离），未在范围内的排任务、换主机与负载均衡推荐会被拒绝\n• 临时借用机按借用约定自动关联，归还后自动移除，不写入配置\n• 本项目的在线临时实例（如 Colab）为个人付费算力，不计入组内份额，只读显示";
   const da = `data-p="${esc(p.id)}"`;
   const modeBar = write
     ? `<div class="cs-mode" role="radiogroup" aria-label="可用算力模式">`
@@ -260,9 +264,9 @@ function projComputeSec(p) {
   } else {
     const hostRows = statics.map(h => {
       const ck = sel.has(h.id);
-      const tags = [h.standalone ? `<span class="badge b-mute">外部</span>` : "", h.member_auto ? `<span class="badge b-mute">个人</span>` : "",
-        h.pool_id ? `<span class="badge b-mute">开放池</span>` : "", regHosts.has(h.id) ? `<span class="chip">已登记</span>` : ""].filter(Boolean).join(" ");
-      const info = [freeCards(h), leaseText(h), !h.worker_up ? wkDownWord(h) : ""].filter(Boolean).join(" · ");
+      const hTags = hostTags(h, {compact: true});
+      const tags = [hTags, regHosts.has(h.id) ? `<span class="chip">已登记</span>` : ""].filter(Boolean).join(" ");
+      const info = [freeCards(h), expiryOf(h)?.text || "", !h.worker_up ? wkDownWord(h) : ""].filter(Boolean).join(" · ");
       return `<label class="cs-item${write ? "" : " ro"}"><input type="checkbox" data-csel="${esc(h.id)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
         + `<b>${esc(hostShort(h))}</b>${tags ? " " + tags : ""}<span class="sp"></span>${info ? `<span class="sm mut nw">${esc(info)}</span>` : ""}</label>`;
     }).join("");
@@ -286,12 +290,20 @@ function projComputeSec(p) {
         const b = h.borrow || {};
         const due = b.until ? `约定 ${ts(b.until)} 还` : h.lease_end ? `租期到 ${ts(h.lease_end)}` : "未约归还时刻";
         const link = LIVE && srvById(h.id) ? `<a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">组内详情</a>`
-          : LIVE && ME?.admin ? `<a href="#/fleet">组内服务器</a>` : "";
+          : LIVE && ME?.admin ? `<a href="#/fleet">平台服务器</a>` : "";
         return `<div class="cs-brow"><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(hostShort(h))}</b></a>`
           + `<span class="badge b-acc" ${tip("借用主机由 borrow_for 实时关联，归还后自动消失，不写入项目配置")}>自动关联</span>`
           + `<span class="sm mut">借 ${esc(b.holder || "?")} · ${esc(due)}</span><span class="sp"></span>${link}</div>`;
       }).join("")}</div>`
     : `<div class="cs-bor"><div class="sm mut">当前没有自动关联的借用主机（借给本项目或未限定项目的借用机将自动出现在此，归还即消）。</div></div>`;
+  const ephHtml = ephs.length
+    ? `<div class="cs-bor cs-eph"><div class="cs-glbl">本项目的临时实例（只读 · 个人付费算力，不计入组内份额）</div>${ephs.map(h => {
+        const ex = expiryHtml(h), rt = ephemeralRateText(h);
+        return `<div class="cs-brow"><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a>`
+          + `${hostStateBadge(h, D.generated, {compact: true})} ${hostTags(h, {compact: true})}`
+          + `<span class="sm mut">${esc(ephemeralSpec(h))}${rt ? ` · ${esc(rt)}` : ""}${ex ? ` · ${ex}` : ""}</span><span class="sp"></span><a href="#/host/${encodeURIComponent(h.id)}">主机页</a></div>`;
+      }).join("")}</div>`
+    : `<div class="cs-bor cs-eph"><div class="sm mut">本项目的临时实例（只读）：当前没有在线实例（Colab 等临时实例为个人付费算力，不计入组内份额，上线后自动只读显示于此）。</div></div>`;
   const msgHtml = CSMSG?.pid === p.id ? `<div class="rn-state">${esc(CSMSG.msg)}</div>` : "";
   const saveHtml = write && (dirty || E?.err)
     ? `<div class="cs-save"><span class="sm mut">${mode === "all" ? "将切回「不限」" : `将保存 ${sel.size - stale.length} 项可用算力${stale.length ? `（含 ${stale.length} 项未清理失效项）` : ""}`}</span><span class="sp"></span>`
@@ -299,7 +311,7 @@ function projComputeSec(p) {
       + `<button class="btn pri" data-cs="save" ${da}${E?.busy ? " disabled" : ""}>${E?.busy ? "正在保存…" : "保存可用算力"}</button>`
       + (E?.err ? `<div class="rn-err" style="flex-basis:100%">${esc(E.err)}</div>` : "") + `</div>`
     : "";
-  return `<div class="cs-box" id="csbox-${esc(p.id)}"><div class="cs-hd"><b>可用算力</b>${badge}<span class="ii" ${tip(help)}>ⓘ</span></div>${msgHtml}${modeBar}${pickHtml}${borHtml}${saveHtml}</div>`;
+  return `<div class="cs-box" id="csbox-${esc(p.id)}"><div class="cs-hd"><b>可用算力</b>${badge}<span class="ii" ${tip(help)}>ⓘ</span></div>${msgHtml}${modeBar}${pickHtml}${borHtml}${ephHtml}${saveHtml}</div>`;
 }
 function csInput(t) {
   const pid = t.dataset.p, p = D.projects.find(x => x.id === pid);

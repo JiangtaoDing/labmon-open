@@ -684,7 +684,7 @@ function clientSec(M) {
 const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at));
 function colabSummaryParts(M) {
   const C = M?.colab || {};
-  const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
+  const liveColabs = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up);
   const active = colabHasData(C) || liveColabs.length > 0;
   const stale = colabSyncStale(C);
   const parts = [
@@ -833,7 +833,7 @@ function colabUsageSec(opts = {}) {
 function myColabBody(M, where = "me", opts = {}) {
   const C = M.colab || {}, now = D.generated || Date.now() / 1000;
   const isPage = !!opts.page;
-  const liveColabs = (D.hosts || []).filter(h => isColabHost(h) && h.worker_up);
+  const liveColabs = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up);
   const endedEphs = D.ephemeral_ended || [];       // 刚结束的临时实例只是记录，不是主机（#677）
   const statParts = colabStatItems(C, now);
   const statHtml = statParts.length
@@ -845,31 +845,14 @@ function myColabBody(M, where = "me", opts = {}) {
     ${C.expire_at ? `<button type="button" class="btn mini-btn" data-acc="colab-clear-exp" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}`;
   const curDrw = route().drw;
   const instList = liveColabs.length
-    ? `<div class="ulist colab-inst-list">${liveColabs.map(h => {
-        const up = ephemeralUptime(h, now), rt = ephemeralRateHtml(h, ""), st = ephemeralState(h, now);
-        const stTag = (st.kind === "grace" || st.kind === "handover" || st.kind === "phase") ? ` <span class="badge ${st.badgeCls}" ${tip(st.tip)}>${esc(st.label)}</span>` : "";
-        const tpTag = ephemeralTasksBadge(h);
-        const cloud = (h.storage || []).find(x => x.kind === "cloud");
-        const driveHtml = cloud
-          ? ` · <span style="${cloud.avail_gb < 1 ? "color:var(--bad);font-weight:600" : ""}">${esc(cloud.label)} 剩 ${g1(cloud.avail_gb)}/${g1(cloud.total_gb)} GiB</span>`
-          : "";
-        const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "";
-        const stopMsg = EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === where ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "";
-        const stopErr = EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === where ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "";
-        const dh = DH.host(h.id);
-        const sel = curDrw?.k === "host" && curDrw.id === h.id ? " sel" : "";
-        return `<div class="urow sm-row colab-row-click${sel}" data-drw="${esc(dh)}" tabindex="0" role="button" aria-label="${esc(h.label || h.id)} 的详情"><div class="u">${icon("cloud")}<div class="t">
-          <a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> ${ephemeralBadge(h)}${tpTag ? " " + tpTag : ""}${stTag}${projHtml ? ` <span class="sm mut">· ${projHtml}</span>` : ""}
-          <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${driveHtml}</div>${stopMsg}${stopErr}</div></div>
-          <div class="acts"><a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>${ephStopPop(h, where)}</div></div>`;
-      }).join("")}</div>`
+    ? `<div class="hwall">${liveColabs.map(h => hostCard(h, {mode: "colab", where, curDrw})).join("")}</div>`
     : `<div class="sm mut">当前没有在线的 Colab 实例。</div>`;
   const endedSec = endedEphs.length ? `<div class="colab-ended-sec">${ephEndedSec(endedEphs, where)}</div>` : "";
   if (isPage) {
     const {active, parts, stale} = colabSummaryParts(M);
     const badge = `<span class="badge ${active && !stale ? "b-ok" : "b-mute"}"${stale ? ` ${tip(stale.tip)}` : ""}>${esc(parts.join(" · "))}</span>`;
     return `<section class="card colab-overview-card">
-        <div class="chd wrap"><b>我的 Colab</b>${helpTip("colab_cu")}${badge}<span class="sm mut">仅本人可见</span></div>
+        <div class="chd wrap"><b>Colab 额度</b>${helpTip("colab_cu")}${badge}<span class="sm mut">个人付费算力，不计入组内份额 · 仅本人可见</span></div>
         <div class="colab-ov-grid">
           <div class="colab-ov-main">
             <div class="sm colab-stats">${statHtml}</div>
@@ -879,13 +862,14 @@ function myColabBody(M, where = "me", opts = {}) {
         ${accLine("colab")}
       </section>
       <section class="card colab-inst-card">
-        <div class="chd wrap"><b>本人在线 Colab 实例</b><span class="sm mut">${liveColabs.length} 台在线</span></div>
+        <div class="chd wrap"><b>本人在线 Colab 实例</b><span class="sm mut">${liveColabs.length} 台在线 · 点卡片看详情</span></div>
         ${instList}
         ${endedSec}
       </section>
       ${colabUsageSec({card: true})}`;
   }
   return `<div style="display:flex;flex-direction:column;gap:10px">
+      <div class="sm mut">个人付费算力，不计入组内份额</div>
       <div class="sm colab-stats">${statHtml}</div>
       <div class="row wrap" style="gap:8px;align-items:center">${expForm}</div>
       ${accLine("colab")}
@@ -937,21 +921,92 @@ function meCan(M, info) {
   const ss = Object.keys(info).length ? Object.keys(info).filter(s => M.scopes.includes(s)) : M.scopes;
   return `这个令牌能做：${ss.map(s => info[s]?.[1] || info[s]?.[0] || s).join("；")}。`;
 }
-// 「我的账号 → 概览」的「我的服务器」（#224）：本人持有的组内服务器列表，一键切换「接入调度 / 仅监控（停 worker）」
-function myServersSec(M) {
-  const all = D.fleet?.servers || [];
-  const srvs = M.admin ? (M.fleet_person ? all.filter(s => s.holder === M.fleet_person) : []) : all;
-  if (!srvs.length) return "";
+// 「我的账号 → 概览」统一「我的算力」表（#690 Q5）：合并原「我的服务器」「项目与主机（所属算力池/能用的主机）」「Colab 额度」三处为一表
+function myComputeSec(M) {
+  const now = D.generated || Date.now() / 1000;
+  const rows = [];
+  const allFleet = D.fleet?.servers || [];
+  const myFleetSrvs = M.admin ? (M.fleet_person ? allFleet.filter(s => s.holder === M.fleet_person) : []) : allFleet;
+  const fleetById = new Map(myFleetSrvs.map(s => [s.id, s]));
+  const shownHostIds = new Set();
+
+  // 1. 所属共有算力池
+  const myPoolIds = new Set(M.pools || []);
+  const pools = (D.pool?.pools || []).filter(p => M.admin || myPoolIds.has(p.host_id || `pool:${p.id}`) || myPoolIds.has(p.id) || (p.id === "pool" && myPoolIds.has("pool")));
+  for (const pl of pools) {
+    const entry = pl.host_id || (pl.id === "pool" ? "pool" : `pool:${pl.id}`);
+    const free = pl.free_gpus ?? 0, tot = pl.gpus ?? 0;
+    rows.push(`<tr>
+      <td><b>${esc(pl.label || pl.id)}</b> <code class="sm">${esc(entry)}</code></td>
+      <td class="sm nw"><span class="badge ${tot ? "b-ok" : "b-mute"}">${tot ? `空 ${free}/${tot} 卡` : "暂无在用主机"}</span></td>
+      <td><span class="badge b-pool">共有算力池</span>${pl.exclusive === false ? ` <span class="badge b-mute">开放</span>` : ` <span class="badge b-mute">独占</span>`}</td>
+      <td class="nw"><a class="btn mini-btn" href="#/pool">算力池</a></td>
+    </tr>`);
+  }
+  for (const pid of M.pools || []) {
+    if (pools.some(p => (p.host_id || `pool:${p.id}`) === pid || p.id === pid || (pid === "pool" && p.id === "pool"))) continue;
+    rows.push(`<tr>
+      <td>${poolEntryHtml(pid)}</td>
+      <td class="sm nw"><span class="badge b-mute">池入口</span></td>
+      <td><span class="badge b-pool">共有算力池</span></td>
+      <td class="nw"><a class="btn mini-btn" href="#/pool">算力池</a></td>
+    </tr>`);
+  }
+
+  // 2. 在线与已分配主机（含独立主机、自用主机、已接入调度的本人组内机、在线临时实例）
+  const visibleHosts = (D.hosts || []).filter(h => {
+    if (M.admin) return true;
+    return !hostInMyPool(h.id) || (M.hosts || []).includes(h.id) || fleetById.has(h.id) || isEphemeralHost(h);
+  });
+  for (const h of visibleHosts) {
+    shownHostIds.add(h.id);
+    const fs = fleetById.get(h.id);
+    const tags = hostTags(h, {now, compact: true}) || `<span class="badge b-mute">共享盘常驻</span>`;
+    const acts = [`<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>`];
+    if (fs) {
+      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(fs.id))}">详情</button>`, managePop(fs, "me"));
+    } else if (isLocalDiskHost(h) && canEditExt(h)) {
+      if (isOwnStandalone(h)) acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">共享给…</button>`);
+      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">编辑</button>`);
+    }
+    rows.push(`<tr>
+      <td><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> <span class="sm mut">${esc(h.id)}</span></td>
+      <td class="sm nw">${hostStateBadge(h, now)}</td>
+      <td>${tags}${fs ? " " + manageBadge(fs) : ""}</td>
+      <td class="nw mycomp-acts">${acts.filter(Boolean).join(" ")}</td>
+    </tr>`);
+  }
+
+  // 3. 本人名下未接入调度的组内服务器（仅监控 / 关机）
+  for (const x of myFleetSrvs) {
+    if (shownHostIds.has(x.id)) continue;
+    rows.push(`<tr>
+      <td><b>${esc(x.id)}</b> <span class="sm mut">${esc(fNode(x.ssh))}:${esc(x.port)}${x.pool ? ` · ${esc(x.pool)}` : ""}</span></td>
+      <td class="sm nw">${fBadge(x)}</td>
+      <td>${manageBadge(x)} <span class="sm mut">${esc(x.manage?.why || "只读监控")}</span></td>
+      <td class="nw mycomp-acts"><button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(x.id))}">详情</button> ${managePop(x, "me")}</td>
+    </tr>`);
+  }
+
+  // 4. 个人 Colab 额度（如有余额/记录或在线实例）
+  const colabSum = colabSummaryParts(M);
+  if (colabSum.active || D.my_colab) {
+    rows.push(`<tr>
+      <td><b>Colab 额度</b> <span class="sm mut">个人付费算力，不计入组内份额</span></td>
+      <td class="sm nw"><span class="badge ${colabSum.active && !colabSum.stale ? "b-ok" : "b-mute"}">${esc(colabSum.parts.join(" · "))}</span></td>
+      <td><span class="badge b-acc">临时实例</span> <span class="badge b-warn">限时计费</span></td>
+      <td class="nw"><a class="btn mini-btn" href="#/fleet/colab">Colab 额度</a></td>
+    </tr>`);
+  }
+
   const note = MAN.where === "me" ? (MAN.msg ? `<div class="rn-state">${esc(MAN.msg)}</div>` : MAN.err && !popIs("fman-me", MAN.id) ? `<div class="rn-err">${esc(MAN.err)}</div>` : "") : "";
-  const body = `<div class="ulist">${srvs.map(x => {
-    const inHost = x.manage?.on && D.hosts.some(h => h.id === x.id);
-    return `<div class="urow sm-row"><div class="u">${icon("server")}<div class="t">
-      <b>${esc(x.id)}</b> <span class="sm mut">${esc(fNode(x.ssh))}:${esc(x.port)}${x.pool ? ` · ${esc(x.pool)}` : ""}</span> ${fBadge(x)} ${manageBadge(x)}
-      <div class="sm mut">${esc(x.manage?.why || "只读监控")}</div></div></div>
-      <div class="acts">${inHost ? `<a class="btn mini-btn" href="#/host/${encodeURIComponent(x.id)}">主机页</a>` : ""}
-        <button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(x.id))}">详情</button>${managePop(x, "me")}</div></div>`;
-  }).join("")}</div>${note}`;
-  return dSec("我的服务器", body, `<span class="sm mut">${srvs.length} 台 · 默认自动接入本人调度，可单台切为仅监控</span>`);
+  const canAdd = LIVE && ME && (ME.admin ? canOps() : ME.write);
+  const addBtn = canAdd ? `<span class="sp"></span><button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "";
+  const tbl = rows.length
+    ? `<div class="scroll"><table class="mycomp-tbl"><tr class="m-hd"><th>算力</th><th>状态</th><th>标签</th><th>操作</th></tr>${rows.join("")}</table></div>`
+    : `<div class="empty">当前还没有可用算力：可请管理员分配主机或加入共有算力池，或点右上角「接入主机」。</div>`;
+  const projLine = !M.admin ? `<div class="sm mut" style="margin-top:8px">我的项目：${accountList(M.own)}</div>` : "";
+  return dSec("我的算力", tbl + note + projLine, `<span class="sm mut">${rows.length} 项</span>${addBtn}`);
 }
 
 /* ---------- 外部主机右侧抽屉（#/ext/new、#/ext/<id>、#/ext/share/<id>）：
@@ -1521,7 +1576,7 @@ function extHostDrawer(id, mode = "") {
     ? `${revBox}${shareSec}`
     : `${revBox}${shareSec}${dSec("基本信息与连接", mainForm)}${quotaSec}<section class="card">${adv}</section>${dangerSec}`;
   return dHead(`<span class="fav">${icon(isShareMode ? "users" : "server")}</span>`,
-      st.isNew ? "添加外部主机" : isShareMode ? `共享主机 · ${esc(st.id)}` : `外部主机 · ${esc(st.id)}`,
+      st.isNew ? "接入主机" : isShareMode ? `共享主机 · ${esc(st.id)}` : `主机配置 · ${esc(st.id)}`,
       isShareMode ? "个人主机共享 · 机主非抢占优先 · 目录围栏硬隔离" : (isAg ? "独立工作盘 · 出站 HTTPS Agent · 免入站 SSH" : "独立工作盘 · 零私钥上传 · 绝不碰平台操作"))
     + `<div class="db">${st.loading ? `<div class="empty">正在读取配置…</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}${sections}</div>${foot}`;
 }
@@ -1566,16 +1621,7 @@ function mePage(tab) {
       <label>名称<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="如：部署脚本" maxlength="40" autocomplete="off"></label>
       <div class="field"><span>能做什么</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="能做什么">${opts}</div></div>`)}`);
   if (tab === "tokens") return head + toks;
-  // 没单独分配主机、但自己的项目在别的主机上有车道的，照实说在哪几台（排除所属共有池物理机，避免对纯池用户误报）
-  const myPoolItems = (M.pools || []).map(poolEntryHtml);
-  const seen = myHosts().filter(id => !(M.hosts || []).includes(id) && !hostInMyPool(id));
-  const own = M.admin ? "" : dSec("项目与主机", kvHtml([
-    ["我的项目", accountList(M.own)],
-    ...(myPoolItems.length ? [["所属算力池", myPoolItems.join("、")]] : []),
-    ["能用的主机", (M.hosts?.length ? accountList(M.hosts) : myPoolItems.length ? "通过所属算力池使用" : "没有单独分配")
-      + (seen.length ? `<span class="sm mut">；你的项目还在 ${accountList(seen)} 上有任务</span>` : "")]
-  ]));
-  return head + myServersSec(M) + clientSec(M) + own;
+  return head + myComputeSec(M) + clientSec(M);
 }
 function accStatus(u, brief = false) {
   if (u.lock) return `<span class="badge b-bad">${brief ? "已锁定" : `锁到 ${tsNear(u.lock)}`}</span>`;

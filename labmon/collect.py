@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 from . import agent as AG
+from . import caps as CP
 from . import disk as DK
 from . import ephemeral as EP
 from . import fleetops as FO
@@ -743,6 +744,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                   "task_total": p.get("task_total") if p else None,
                   "par": (p.get("par") or 1) if p else 1,
                   "task_progress": p.get("task_progress") if p else None,
+                  "want_stop": bool(p.get("want_stop")) if (p and online) else False,
                   "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
                   "instance_id": p.get("instance_id") if p else None,
                   "started_at": p.get("started_at") if p else None,
@@ -751,6 +753,10 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                   "accel": p.get("accel") if p else None,
                   "spec": p.get("spec") if p else None,      # 规格（#677，ephemeral.spec_of）：页面经 common.js ephemeralSpec 分组
                   "cu_rate": p.get("cu_rate") if p else None}
+            if p and p.get("running_n") is not None:
+                hd["running_n"] = int(p["running_n"])
+            if p and p.get("age") is not None:
+                hd["age"] = p["age"]
             raw_by_host[h["id"]] = p
             rec = {"t": t, "host": h["id"], "ok": online}
             if p:
@@ -798,6 +804,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 ):
                     new_rows.append(rec)
                 hist.append(rec)
+            CP.attach_caps(hd, h)
             snap["hosts"].append(hd)
             continue
         if h["returned"]:
@@ -807,6 +814,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             rhd: dict = {"id": h["id"], "label": h["label"], "ok": False, "returned": h["returned"], "error": "已归还"}
             if h.get("out_of_scope"):
                 rhd["out_of_scope"] = True
+            CP.attach_caps(rhd, h, pool_map={})
             snap["hosts"].append(rhd)
             continue
         bop = busy_ops.get(h["id"])
@@ -913,6 +921,33 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         if new_rows is not None and _should_persist_hist(hist, rec, cfg["interval"], gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util")):
             new_rows.append(rec)
         hist.append(rec)
+        # 透传脱敏运行态摘要（纯布尔/数字，绝不含他人任务名或路径，#690 U3a / #723），供项目页 hostState() 与工作台 100% 等价
+        we_state = w_hosts.get(h["id"])
+        if hd["ok"] and isinstance(we_state, dict) and not we_state.get("error") and not we_state.get("lan_off"):
+            hd["worker_up"] = bool(we_state.get("worker_up"))
+            if we_state.get("worker_slow"):
+                hd["worker_slow"] = True
+            if we_state.get("age") is not None:
+                hd["age"] = we_state["age"]
+            if we_state.get("status") is None and not we_state.get("worker_up") and not we_state.get("worker_slow"):
+                hd["worker_none"] = True
+            wst_s = we_state.get("status") if we_state.get("worker_up") and isinstance(we_state.get("status"), dict) else None
+            if wst_s is not None:
+                hd["running_n"] = len(wst_s.get("running") or []) + len(wst_s.get("external") or [])
+                if any(isinstance(o, dict) and o.get("kind") == "drain" for o in (wst_s.get("overrides") or [])):
+                    hd["draining"] = True
+                if (wst_s.get("gate") or {}).get("on"):
+                    hd["mem_gate"] = True
+                if (wst_s.get("disk_gate") or {}).get("on") or ((we_state.get("work_disk") or {}).get("disk_gate") or {}).get("on"):
+                    hd["disk_gate"] = True
+        _src_h = {**h, **({"borrow": hd["borrow"]} if hd.get("borrow") else {}), **({"lease_end": hd["lease_end"]} if "lease_end" in hd else {})}
+        CP.attach_caps(
+            hd,
+            _src_h,
+            pool_map=pm if hd.get("pool_id") else {},
+            pool_label=hd.get("pool_label"),
+            holder=(hd.get("borrow") or {}).get("holder"),
+        )
         snap["hosts"].append(hd)
     return raw_by_host
 

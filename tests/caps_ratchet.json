@@ -14,45 +14,8 @@
     "isColabHost"
   ],
   "files": {
-    "labmon/common.js": {
-      "h.ephemeral": 1,
-      "isColabHost": 2
-    },
     "labmon/overview.py": {
       "member_auto": 1
-    },
-    "labmon/overview_js/account.js": {
-      "isColabHost": 2
-    },
-    "labmon/overview_js/core.js": {
-      "h.ephemeral": 5,
-      "isColabHost": 1
-    },
-    "labmon/overview_js/fleet.js": {
-      "h.ephemeral": 2,
-      "isColabHost": 1,
-      "member_auto": 2
-    },
-    "labmon/overview_js/home.js": {
-      "h.ephemeral": 15,
-      "isColabHost": 1,
-      "member_auto": 1
-    },
-    "labmon/overview_js/project.js": {
-      "h.ephemeral": 2,
-      "member_auto": 2
-    },
-    "labmon/overview_js/sched.js": {
-      "h.ephemeral": 1,
-      "member_auto": 1
-    },
-    "labmon/overview_js/storage.js": {
-      "h.ephemeral": 6,
-      "isColabHost": 1
-    },
-    "labmon/page.html": {
-      "h.ephemeral": 16,
-      "isColabHost": 1
     },
     "labmon/pool.py": {
       "member_auto": 1
