@@ -43,7 +43,7 @@ from . import caps as CP
 from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import DOMAIN, is_hold, other_load, same_list  # noqa: F401 — 与 worker 共用唯一实现
@@ -2687,3 +2687,42 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     if my_colab is not None:
         out["my_colab"] = my_colab
     return out
+
+
+def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None = None) -> list[dict]:
+    """返回当前用户可见的在线临时实例快照条目（唯一实现，#690 U9 / S4）：
+    - who is None：返回全部在线临时实例；
+    - 管理员：仅返回所属项目在 admin_projects(who) 内的在线临时实例；
+    - 普通用户：仅返回所属项目在 access(who).projects 内的在线临时实例；
+    - 传了 project 时进一步限定为该项目的在线临时实例。"""
+    raw = (snap or {}).get("hosts") or []
+    ephs = [e for e in raw if isinstance(e, dict) and e.get("id") and CP.caps_of_entry(e).source == "ephemeral"]
+    if not ephs:
+        return []
+    if who is not None:
+        projs = admin_projects(who) if who.role == "admin" else access(who).projects
+        ephs = [e for e in ephs if e.get("project") in projs]
+    if project:
+        ephs = [e for e in ephs if e.get("project") == project]
+    return ephs
+
+
+def check_host_feature(hid: str, feature: str, *, who: Ident | None = None, snap: dict | None = None) -> str | None:
+    """检查目标主机是否支持能力 feature（唯一实现，#690 U9）：
+    - 仅当目标不在 hosts.toml 但在快照中为当前用户可见的在线临时实例，或已在 hosts.toml 中时，
+      经 caps.supports(caps, feature, runtime=...) 返回自然中文不支持原因；
+    - 支持或目标未知/无权查看时返回 None（交由原有不存在/权限逻辑处理，绝不泄露他人临时实例）。"""
+    sid = str(hid or "").strip()
+    if not sid:
+        return None
+    snap = snapshot() if snap is None else snap
+    cfg_host = next((h for h in all_hosts() if str(h.get("id")) == sid), None)
+    if cfg_host is not None:
+        se = next((e for e in (snap or {}).get("hosts") or [] if isinstance(e, dict) and str(e.get("id")) == sid), None)
+        ok, why = CP.supports(CP.host_caps(cfg_host), feature, runtime=CP.host_runtime(se))
+        return None if ok else why
+    eph = next((e for e in visible_ephemeral(who, snap) if str(e.get("id")) == sid), None)
+    if eph is not None:
+        ok, why = CP.supports(CP.caps_of_entry(eph), feature, runtime=CP.host_runtime(eph))
+        return None if ok else why
+    return None

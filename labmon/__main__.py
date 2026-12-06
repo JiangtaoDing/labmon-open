@@ -42,7 +42,7 @@
     labmon project push|pull [-c monitor.toml]               把项目目录里的配置推到看板上（第一次推就是登记）/ 拉回看板上的（页面上改的；见 projsync.py）
     labmon project push --admin [-c monitor.toml]            改了 [[hosts]]、[[queues]] 时：用 labmon login --admin 建的管理员令牌推
     labmon project archive|restore <项目 id>                 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回（见 projects.py）
-    labmon colab launch|keepalive|stop|sync|cleanup|relay [...]  个人 Colab 自助命令：脱离启动并核对上线、短 exec 保活、停实例收尾（colab_launch.py）、
+    labmon colab launch|keepalive|stop|sync|cleanup|relay [...]  个人 Colab 自助命令：脱离启动并核对上线、短 exec 会话/连接保活、停实例收尾（colab_launch.py）、
                                                              同步 CU 摘要、清理已结束记录、纯内网本机侧中继上报（colab_relay.py）
 
 只在看板服务那台机器上用的（管的是那台机器上的状态与秘密，不经接口）：
@@ -71,6 +71,7 @@ import subprocess
 import re
 import sys
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -116,6 +117,40 @@ def _call(method: str, path: str, body=None, **kw) -> dict | int:
         return 2
 
 
+def _disp_width(s: str) -> int:
+    """计算终端等宽显示宽度（全角/宽字符按 2 计）。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+
+
+def _pad_cell(s: str, width: int) -> str:
+    pad = max(0, width - _disp_width(s))
+    return s + (" " * pad)
+
+
+def _tags_text(tags) -> str:
+    if not isinstance(tags, list):
+        return "-"
+    parts = [str(t.get("text") or "").strip() for t in tags if isinstance(t, dict) and t.get("text")]
+    return " · ".join(parts) if parts else "-"
+
+
+def _render_host_table(rows: list[tuple[str, str, str, str]]) -> list[str]:
+    """统一单表渲染：算力 | 状态 | 卡 | 标签（#690 U9 / S4）。"""
+    headers = ("算力", "状态", "卡", "标签")
+    widths = [_disp_width(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            widths[i] = max(widths[i], _disp_width(cell))
+    fmt = lambda cols: "  " + " | ".join(
+        _pad_cell(cols[i], widths[i]) if i < len(cols) - 1 else cols[i]
+        for i in range(len(cols))
+    ).rstrip()
+    sep = "  " + "-+-".join("-" * w for w in widths)
+    out = [fmt(headers), sep]
+    out.extend(fmt(r) for r in rows)
+    return out
+
+
 def cmd_host(argv: list[str]) -> int:
     """用户级主机清单与外部主机管理：
     - list / return / restore（查看、标记已归还与恢复在用）；
@@ -123,53 +158,83 @@ def cmd_host(argv: list[str]) -> int:
     sub = argv[0] if argv and not argv[0].startswith("-") else "list"
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
     if sub == "list":
-        ap = argparse.ArgumentParser(prog="labmon host list", description="查看用户级主机清单（可按项目可用算力范围过滤）")
-        ap.add_argument("-p", "--project", help="按项目可用算力范围过滤可用主机、共有算力池与借用机")
+        ap = argparse.ArgumentParser(prog="labmon host list", description="查看可用算力统一单表（含固定/个人/借用/独立主机、共有算力池与在线临时实例）")
+        ap.add_argument("-p", "--project", help="按项目可用算力范围过滤可用主机、共有算力池、借用机与在线临时实例")
         a = ap.parse_args(rest)
         path = f"/api/hosts?project={quote(a.project, safe='')}" if a.project else "/api/hosts"
         r = _call("GET", path)
         if isinstance(r, int):
             return r
-        if r.get("missing"):
+        pools_list = r.get("pools") or []
+        hosts_list = r.get("hosts") or []
+        eph_list = r.get("ephemeral_hosts") or []
+        if r.get("missing") and not eph_list:
             print(f"[labmon] 没有用户级主机清单 {r['missing']}")
             return 1
         cs = r.get("compute_scope") if a.project else None
         if isinstance(cs, dict):
             mode_s = "指定范围" if cs.get("restricted") else "不限"
-            print(f"[labmon] 项目 {a.project} 可用算力范围（{mode_s}）：主机 {len(r['hosts'])} 台，共有算力池 {len(r.get('pools') or [])} 个"
-                  + (f"，含借用机 {len(cs.get('borrowed_hosts') or [])} 台" if cs.get("borrowed_hosts") else ""))
+            print(f"[labmon] 项目 {a.project} 可用算力范围（{mode_s}）：主机 {len(hosts_list)} 台，共有算力池 {len(pools_list)} 个"
+                  + (f"，含借用机 {len(cs.get('borrowed_hosts') or [])} 台" if cs.get("borrowed_hosts") else "")
+                  + (f"，在线临时实例 {len(eph_list)} 台" if eph_list else ""))
             if cs.get("stale"):
                 print(f"[labmon] 注意：已自动忽略失效项 {'、'.join(cs['stale'])}（可在看板项目「管理 → 主机与队列 → 可用算力」清理）")
-        for h in r["hosts"]:
-            st = f"已归还 {h['returned']}" if h.get("returned") else "在用"
-            extra = borrow_text(h.get("borrow"))
-            if h.get("standalone"):
-                tag = ("外部机·Agent" if h.get("transport") == "agent" else "外部机") + (f" · {h['owner']}" if h.get("owner") else "")
-                extra = f"{tag}{' ' + extra if extra else ''}"
-            if not h.get("returned") and h.get("lease_end"):
-                lt = f"租期到 {fmt_time(h['lease_end'])}"
-                extra = f"{extra}  {lt}" if extra else lt
-            ptag = f"  [共有池 {h['pool_host_id']}{'·独占' if h.get('pool_exclusive') else ''}]" if h.get("pool_host_id") else ""
-            addr = "agent(出站HTTPS)" if h.get("transport") == "agent" else f"{h.get('ssh') or '本机'}:{h.get('port', 22)}"
-            print(f"  {h['id']:<10} {st:<22} {addr}  {h.get('label') or ''}  {extra}{ptag}".rstrip())
+        table_rows: list[tuple[str, str, str, str]] = []
+        for p in pools_list:
+            act_hs = "、".join(p.get("active_hosts") or [])
+            st_p = p.get("state_text") or (f"{len(p.get('active_hosts') or [])} 台在用" if act_hs else "暂无在用主机")
+            if act_hs:
+                st_p = f"{st_p}（{act_hs}）"
+            p_tags = _tags_text(p.get("tags"))
+            if p_tags == "-":
+                p_tags = "共有池·独占" if p.get("exclusive", True) else "共有池·开放"
+            if p.get("label") and p["label"] != p.get("id"):
+                p_tags = f"{p_tags} · {p['label']}"
+            table_rows.append((str(p["host_id"]), st_p, str(p.get("gpus_text") or "-"), p_tags))
+        for h in hosts_list:
+            st_parts = [str(h.get("state_text") or (f"已归还 {h['returned']}" if h.get("returned") else "在用"))]
+            if not h.get("returned"):
+                bt = borrow_text(h.get("borrow"))
+                if bt:
+                    st_parts.append(bt)
+                if h.get("lease_end"):
+                    st_parts.append(f"租期到 {fmt_time(h['lease_end'])}")
+            table_rows.append((
+                str(h["id"]),
+                " · ".join(st_parts),
+                str(h.get("gpus_text") or "-"),
+                _tags_text(h.get("tags")),
+            ))
+        for e in eph_list:
+            st_e = [str(e.get("state_text") or "在线")]
+            if e.get("project"):
+                st_e.append(f"项目 {e['project']}")
+            if e.get("ttl_end"):
+                st_e.append(f"24h线 {fmt_time(e['ttl_end'])}")
+            table_rows.append((
+                str(e["id"]),
+                " · ".join(st_e),
+                str(e.get("gpus_text") or e.get("spec") or "-"),
+                _tags_text(e.get("tags")),
+            ))
+        if table_rows:
+            for ln in _render_host_table(table_rows):
+                print(ln)
         groups: dict = {}                   # 共用 worker 目录的在用主机按目录分组（#35 A；旧看板没有 home_with 时不打）
-        for h in r["hosts"]:
+        for h in hosts_list:
             if h.get("home_with") and not h.get("returned"):
                 groups.setdefault(h.get("worker_home"), {str(h["id"])}).update(h["home_with"])
         for home, ids in groups.items():
-            order = [str(h["id"]) for h in r["hosts"] if str(h["id"]) in ids]
+            order = [str(h["id"]) for h in hosts_list if str(h["id"]) in ids]
             print(f"  共用 worker 目录 {home}（同一块共享盘，放在这块盘上的文件各台都读得到）：{'、'.join(order)}")
-        for p in r.get("pools") or []:
-            mode = "独占，仅经池入口提交" if p.get("exclusive", True) else "开放，允许直投单台"
-            hs = "、".join(p.get("active_hosts") or []) or "暂无在用主机"
-            print(f"  共有算力池 {p['host_id']}（{p.get('label') or p['id']}，{mode}）：主机 {hs}")
+        for p in pools_list:
             u_root = p.get("user_root")
             d_root = p.get("data_root")
             if u_root:
-                print(f"    你的项目目录：{u_root}（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
+                print(f"  {p['host_id']} 你的项目目录：{u_root}（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
             elif d_root:
-                print(f"    共享盘目录：{str(d_root).rstrip('/')}/projects/（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
-        if a.project and not r["hosts"] and not (r.get("pools") or []):
+                print(f"  {p['host_id']} 共享盘目录：{str(d_root).rstrip('/')}/projects/（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
+        if a.project and not hosts_list and not pools_list and not eph_list:
             print(f"[labmon] 项目 {a.project} 当前范围内暂无可用主机或算力池：请前往看板项目「管理 → 主机与队列 → 可用算力」开启")
         return 0
     if sub in ("return", "restore"):

@@ -23,7 +23,7 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
-from .caps import caps_of_entry, host_caps
+from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags
 from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
@@ -81,15 +81,109 @@ def unknown_project(pid: str, *, require: bool = False) -> str | None:
     return None
 
 
+def _clean_gpu_name(name: str) -> str:
+    s = " ".join(str(name or "").split())
+    for pfx in ("NVIDIA ", "Tesla ", "GeForce "):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+    return s or "GPU"
+
+
+def _gpus_summary(gpus: list[dict] | None, *, info: dict | None = None,
+                  spec: str | None = None, accel: str | None = None) -> str:
+    """统一单表「卡」列文字汇总（主机、算力池与在线临时实例共用）。"""
+    if isinstance(gpus, list) and gpus:
+        counts: dict[str, int] = {}
+        for g in gpus:
+            if not isinstance(g, dict):
+                continue
+            nm = _clean_gpu_name(str(g.get("name") or ""))
+            counts[nm] = counts.get(nm, 0) + 1
+        if counts:
+            return "+".join(f"{cnt}×{nm}" for nm, cnt in counts.items())
+    if spec:
+        return str(spec).strip()
+    if accel:
+        return str(accel).strip()
+    if isinstance(gpus, list) and not gpus and isinstance(info, dict) and info:
+        return "纯 CPU"
+    return "-"
+
+
+def _host_state_text(raw: dict, se: dict | None) -> str:
+    if raw.get("returned"):
+        return f"已归还 {raw['returned']}"
+    if not isinstance(se, dict):
+        return "在用"
+    op_label = str(se.get("op_label") or "").strip()
+    op_kind = str(se.get("op_kind") or "").strip()
+    h_state = (se.get("health") or {}).get("state") if isinstance(se.get("health"), dict) else None
+    if op_label:
+        return op_label if op_label.endswith("中") else f"{op_label}中"
+    if op_kind:
+        return f"{op_kind}中"
+    if h_state == "renew":
+        return "续租中"
+    if se.get("error"):
+        return "离线"
+    if not worker_on(se):
+        return "worker 未运行"
+    st = se.get("status") if isinstance(se.get("status"), dict) else {}
+    if any(isinstance(o, dict) and o.get("kind") == "drain" for o in (st.get("overrides") or ())):
+        return "排空中"
+    return "在线"
+
+
+def _ephemeral_state_text(e: dict) -> str:
+    if e.get("want_stop"):
+        return "停止中"
+    ph = str(e.get("phase") or "").strip().lower()
+    if ph == "staging":
+        return "在线 · 准备中"
+    if ph == "grace":
+        return "在线 · 保修期"
+    if ph == "handover":
+        return "在线 · 待交棒"
+    return "在线"
+
+
+def _ephemeral_host_rows(who: U.Ident | None, snap_raw: dict, project: str | None = None) -> list[dict]:
+    """将当前用户可见的在线临时实例快照转为 GET /api/hosts 的 ephemeral_hosts 列表（不依赖 hosts.toml）。"""
+    eph_out: list[dict] = []
+    for e in U.visible_ephemeral(who, snap_raw, project=project):
+        ec = caps_of_entry(e)
+        ert = host_runtime(e)
+        e_info = (e.get("status") or {}).get("info") if isinstance(e.get("status"), dict) else None
+        e_gpus = e_info.get("gpus") if isinstance(e_info, dict) else None
+        eph_out.append({
+            "id": str(e["id"]),
+            "label": e.get("label") or str(e["id"]),
+            "project": e.get("project"),
+            "spec": e.get("spec") or "",
+            "accel": e.get("accel") or "",
+            "phase": e.get("phase"),
+            "ttl_end": e.get("ttl_end"),
+            "cu_rate": e.get("cu_rate"),
+            "caps": e["caps"] if isinstance(e.get("caps"), dict) else caps_to_dict(ec),
+            "tags": list(e["tags"]) if isinstance(e.get("tags"), list) else host_tags(ec, runtime=ert),
+            "state_text": _ephemeral_state_text(e),
+            "gpus_text": _gpus_summary(e_gpus, info=e_info, spec=e.get("spec"), accel=e.get("accel")),
+        })
+    return eph_out
+
+
 def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     """GET /api/hosts：用户级主机清单里的主机（labmon host list、labmon borrow 不给参数时列）。没有清单时 missing 是它的路径。
     传了 project 时经唯一三层求值 projects.compute_scope(project, who=who) 过滤为该项目当前可用主机、共有算力池与借用机，并附 compute_scope 摘要（#357）。
     管理员（或 who=None）默认排除他人私有的 member_auto 主机及其 home_with 引用（#236）；普通用户交由 serve.py 按 access 筛选本人可用主机（含本人 member_auto）。
     worker_home 已补缺省值；home_with 是与它共用 worker_home 的别的在用主机（config.home_peers，#35 A；已归还或独立机为 []）。
+    每台主机附带服务端唯一实现 caps / tags（caps.host_tags）与实时状态/卡汇总；顶层 ephemeral_hosts 列出当前用户可见的在线临时实例（不依赖 hosts.toml，#690 U9 / S4）。
     同时返回分类字段与托管公钥指纹（绝不返回私钥路径或原文）。"""
+    snap_raw = snapshot() or {}
+    eph_out = _ephemeral_host_rows(who, snap_raw, project=project)
     hf = hosts_file()
     if not hf.exists():
-        res = {"missing": str(hf), "hosts": [], "pools": []}
+        res = {"missing": str(hf), "hosts": [], "pools": [], "ephemeral_hosts": eph_out}
         if project:
             res["project"] = project
             res["compute_scope"] = PJ.compute_view(project, who=who, hosts=[], pool_map={})
@@ -107,8 +201,7 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     scope = PJ.compute_scope(project, who=who, hosts=act_all, pool_map=pm) if project else None
     if scope is not None:
         act = [h for h in act if str(h.get("id")) in scope["hosts"]]
-    snap_raw = snapshot() or {}
-    snap_hosts = {str(e["id"]): e for e in snap_raw.get("hosts") or [] if e.get("id")}
+    snap_hosts = {str(e["id"]): e for e in snap_raw.get("hosts") or [] if isinstance(e, dict) and e.get("id")}
     from . import exthost as EH
     out = []
     for raw in user_hosts():
@@ -131,6 +224,22 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         hp = host_pool(hid, pm)
         se = snap_hosts.get(hid)
         le = None if raw.get("returned") else ((se.get("lease_end") if se else None) or _lease_end(None, h.get("lease_days"), h.get("lease_until")))
+        hc = host_caps(h, pool_map=pm)
+        hrt = host_runtime(se)
+        borrow_cfg = h.get("borrow") if isinstance(h.get("borrow"), dict) else None
+        if raw.get("returned"):
+            h_tags: list[dict] = []
+        elif isinstance(se, dict) and isinstance(se.get("tags"), list):
+            h_tags = list(se["tags"])
+        else:
+            h_tags = host_tags(
+                hc,
+                runtime=hrt,
+                pool_label=(hp["label"] if hp else None),
+                holder=(borrow_cfg.get("holder") if borrow_cfg else None),
+            )
+        se_info = ((se or {}).get("status") or {}).get("info") if isinstance(se, dict) else None
+        se_gpus = se_info.get("gpus") if isinstance(se_info, dict) else None
         row = {
             **{k: raw.get(k) for k in keys},
             "transport": tr,
@@ -143,7 +252,7 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
             "disk_quota_gb": h.get("disk_quota_gb"),
             "platform_kind": host_platform(h),
             "share": host_share(h),
-            "standalone": host_caps(h).home[0] == "local",
+            "standalone": hc.home[0] == "local",
             "host_kind": host_kind(h),
             "shared_count": len(host_shared_users(h)),
             "ssh_key_mode": sk,
@@ -152,10 +261,14 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
             "pool_id": hp["id"] if hp else None,
             "pool_host_id": hp["host_id"] if hp else None,
             "pool_exclusive": bool(hp["exclusive"]) if hp else False,
+            "caps": caps_to_dict(hc),
+            "tags": h_tags,
+            "state_text": _host_state_text(raw, se),
+            "gpus_text": "-" if raw.get("returned") else _gpus_summary(se_gpus, info=se_info),
         }
         if can_mgr:
             row["users"] = list(raw.get("users") or []) if isinstance(raw.get("users"), list) else []
-            if host_caps(h).home[0] == "local":
+            if hc.home[0] == "local":
                 act_map = EH.host_user_activity(hid, snap=snap_raw)
                 if act_map:
                     row["user_activity"] = act_map
@@ -164,18 +277,48 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         if tr == "agent":
             row["agent"] = AG.host_runtime_view(hid)
         out.append(row)
+
     def _pool_data_root(p: dict) -> str | None:
         for hid in list(p.get("active_hosts") or []) + list(p.get("hosts") or []):
-            hc = full.get(str(hid))
-            if hc and hc.get("data_root"):
-                return str(hc["data_root"])
+            hc_p = full.get(str(hid))
+            if hc_p and hc_p.get("data_root"):
+                return str(hc_p["data_root"])
         return None
 
-    p_out = [{"id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
-              "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"],
-              "data_root": _pool_data_root(p), "user_root": QCTL.user_root_prefix_for(who, pool_cfg=p)[0]}
-             for p in pm.values() if scope is None or p["id"] in scope["pools"]]
-    res = {"missing": None, "hosts": out, "pools": p_out}
+    def _pool_row(p: dict) -> dict:
+        act_ids = [str(x) for x in (p.get("active_hosts") or [])]
+        online_cnt = 0
+        all_gpus: list[dict] = []
+        has_snap = False
+        for pid_h in act_ids:
+            se_p = snap_hosts.get(pid_h)
+            if isinstance(se_p, dict):
+                has_snap = True
+                if not se_p.get("error") and worker_on(se_p):
+                    online_cnt += 1
+                    p_info = (se_p.get("status") or {}).get("info")
+                    if isinstance(p_info, dict) and isinstance(p_info.get("gpus"), list):
+                        all_gpus.extend(p_info["gpus"])
+        if not act_ids:
+            p_state = "暂无在用主机"
+        elif has_snap:
+            p_state = f"{online_cnt}/{len(act_ids)} 在线"
+        else:
+            p_state = f"{len(act_ids)} 台在用"
+        p_tags = [{"k": "pool", "text": "共有池·独占" if p["exclusive"] else "共有池·开放"}]
+        return {
+            "id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
+            "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"],
+            "data_root": _pool_data_root(p), "user_root": QCTL.user_root_prefix_for(who, pool_cfg=p)[0],
+            "online_hosts": online_cnt,
+            "state_text": p_state,
+            "gpus_text": _gpus_summary(all_gpus) if all_gpus else "-",
+            "tags": p_tags,
+        }
+
+    p_out = [_pool_row(p) for p in pm.values() if scope is None or p["id"] in scope["pools"]]
+
+    res = {"missing": None, "hosts": out, "pools": p_out, "ephemeral_hosts": eph_out}
     if scope is not None:
         res["project"] = project
         res["compute_scope"] = PJ.compute_view(project, who=who, hosts=act_all, pool_map=pm)
@@ -266,10 +409,18 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
             if kind == "drain":
                 if host_ids:
                     return usage("drain / undrain 的主机写在位置参数上（labmon drain 29），不用 --host")
+                if why := U.check_host_feature(target, "pause", who=who):
+                    o.err(f"[labmon] {why}")
+                    return o.done(2)
                 if who is not None:
                     U.need_host_manage(who, target)
                 hs, tgt = [target], None
             else:
+                if host_ids:
+                    for h in host_ids:
+                        if not is_entry(h) and (why := U.check_host_feature(h, "pause", who=who)):
+                            o.err(f"[labmon] {why}")
+                            return o.done(2)
                 exp_ids = expand_pool_hosts(host_ids, who=who) if host_ids else None
                 if who is not None and exp_ids:
                     for h in exp_ids:
@@ -447,6 +598,9 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                 else:
                     hid = pcfg["host_id"]
         else:
+            feat = "worker_ctrl" if sub in ("start", "stop", "limit") else "queue"
+            if why := U.check_host_feature(hid, feat, who=who):
+                return {"rc": 2, "out": "", "err": f"[labmon] {why}\n"}
             hc_any = next((h for h in all_hosts() if str(h["id"]) == str(hid)), None)
             if who is not None and is_other_private_host(hc_any, who):
                 return {"rc": 2, "out": "",
@@ -581,6 +735,9 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
                 o.err(f"[labmon] 算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有可用的在用主机")
                 return o.done(3)
         else:
+            if why := U.check_host_feature(hid, "queue", who=who):
+                o.err(f"[labmon] {why}")
+                return o.done(2)
             hc = W.host_conf(hid)
             if who is not None and is_other_private_host(hc, who):
                 o.err(f"[labmon] 主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
@@ -635,6 +792,8 @@ def home_text(hid: str, may=None, *, who: U.Ident | None = None) -> str:
 
 def project_init(hid: str, name: str | None, *, who: U.Ident | None = None) -> dict:
     """labmon project init：按共享盘或独立主机目录规范建目录，列出可共用的环境、数据集与权重。"""
+    if not is_entry(hid) and (why := U.check_host_feature(hid, "queue", who=who)):
+        return {"rc": 2, "out": "", "err": f"[labmon] {why}\n"}
     try:
         rc, out = W.project_init(hid, name, who=who)
     except ConfigError as e:

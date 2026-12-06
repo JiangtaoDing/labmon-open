@@ -609,6 +609,8 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
 
     snap = snapshot() if snap is None else snap
     want_pool_entry = CF.is_entry(hid)
+    if not want_pool_entry and (why := U.check_host_feature(hid, "queue", who=who, snap=snap)):
+        raise QueueError(400, why)
     pcfg, dom_home = _entry_target(who, project, hid, root=root, jobs=jobs, snap=snap)
     if who is not None and not want_pool_entry:
         if who.role == "admin":
@@ -1063,6 +1065,8 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
         LS.need("修改队列清单")
     except CF.ConfigError as e:
         raise QueueError(409, str(e)) from e
+    if host and not CF.is_entry(host) and (why := U.check_host_feature(host, "job_retry", who=who, snap=snap)):
+        raise QueueError(400, why)
     has_names = bool(job_names)
     if all_failed and has_names:
         raise QueueError(400, "不能同时指定任务名与 --all-failed")
@@ -1554,6 +1558,8 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
 
     snap = snapshot() if snap is None else snap
     want_pool = CF.is_entry(hid)
+    if not want_pool and (why := U.check_host_feature(hid, "queue", who=who, snap=snap)):
+        raise QueueError(400, why)
     data_root: str | None = None
     host_data_root: str | None = None
     allow_outside = False
@@ -1802,6 +1808,8 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         norm_r = WP.norm_path(r_raw)
 
     want_pool = CF.is_entry(hid)
+    if not want_pool and (why := U.check_host_feature(hid, "job_kill", who=who, snap=snap)):
+        raise QueueError(400, why)
     pcfg: dict | None = None
     if hid == WP.DOMAIN:                       # 域（#671 B4）：在会领这个项目域清单的那几台上找：可用算力里、在它的域盘上（pool.domain_home、domain_hosts）
         # 再加上快照里在跑本项目域行、在这块盘上的主机：已从可用算力里去掉、还在收尾的主机上的行照样终止得了
@@ -1949,6 +1957,8 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
     job_name = validate_job_name(job)
     if isinstance(lines, bool) or not isinstance(lines, int) or lines < 1 or lines > 1000:
         raise QueueError(400, "lines 必须是 1..1000 之间的整数")
+    if host and not CF.is_entry(host) and (why := U.check_host_feature(host, "job_log", who=who, snap=snap)):
+        raise QueueError(400, why)
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
     log_spec: dict = {
         "root": target["root"], "jobs": target["jobs"], "job": job_name,
