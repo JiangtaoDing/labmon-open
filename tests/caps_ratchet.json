@@ -15,8 +15,6 @@
   ],
   "files": {
     "labmon/agent.py": {
-      "is_agent(": 1,
-      "is_standalone(": 2,
       "member_auto": 1
     },
     "labmon/api.py": {
@@ -55,9 +53,6 @@
     "labmon/fleetops.py": {
       "member_auto": 1
     },
-    "labmon/lan.py": {
-      "is_standalone(": 1
-    },
     "labmon/lease.py": {
       "is_agent(": 1,
       "is_standalone(": 1,
@@ -65,7 +60,7 @@
     },
     "labmon/overview.py": {
       ".get(\"ephemeral\")": 3,
-      "is_agent(": 7,
+      "is_agent(": 6,
       "is_standalone(": 12,
       "member_auto": 15
     },
@@ -111,10 +106,6 @@
     "labmon/projects.py": {
       ".get(\"ephemeral\")": 1
     },
-    "labmon/queuectl.py": {
-      "is_agent(": 2,
-      "is_standalone(": 3
-    },
     "labmon/serve.py": {
       "is_standalone(": 3
     },
@@ -131,10 +122,6 @@
     },
     "labmon/worker/sched.py": {
       "is_standalone(": 4
-    },
-    "labmon/workerctl.py": {
-      "is_agent(": 9,
-      "is_standalone(": 8
     }
   }
 }

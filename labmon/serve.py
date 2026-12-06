@@ -120,6 +120,7 @@ from . import fleetview as FV
 from . import hostcheck as HC
 from . import lan as L
 from . import lease as LS
+from . import link as LK
 from . import maint as MT
 from . import overview as O
 from . import platform as PF
@@ -3159,7 +3160,7 @@ class Handler(BaseHTTPRequestHandler):
         h = next((x for x in active_hosts() if x["id"] == hid), None)
         if h is None:
             return self._json(404, {"error": f"没有主机 {hid}"})
-        if h.get("ssh") and not L.check(force=True)["ok"]:
+        if not LK.ensure_lan(h, force=True)["ok"]:
             return self._json(409, {"error": OFFLINE})
         snap = snapshot()
         e = next((x for x in snap.get("hosts", []) if x["id"] == hid), {})

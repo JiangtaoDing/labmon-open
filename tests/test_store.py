@@ -427,7 +427,7 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
         # 端到端走通跨清单 move_jobs(..., before="j_target")：已完成依赖放行，且仅按依赖项目精准查询 usage
         calls: list[str] = []
 
-        def fake_remote(hid, home, script, spec, *, ssh_fn=None, op=None, who=None):
+        def fake_remote(hid, home, op, spec, *, ssh_fn=None, who=None):
             calls.append(str(op))
             if op == "queue_extract":
                 return {
@@ -451,7 +451,7 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
             self.assertEqual(spy_qu.call_args.kwargs.get("projects"), ["pa"])
 
         # 未完成依赖必须仍被 --before 护栏 400 拦截
-        def fake_remote_blocked(hid, home, script, spec, *, ssh_fn=None, op=None, who=None):
+        def fake_remote_blocked(hid, home, op, spec, *, ssh_fn=None, who=None):
             if op == "queue_extract":
                 return {
                     "lines": ["j_child | python run.py # gpus=1 after=dep_not_done"],

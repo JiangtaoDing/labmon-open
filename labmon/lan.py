@@ -22,7 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .config import ConfigError, active_hosts, host_ssh_key, is_standalone
+from . import caps as CP
+from .config import ConfigError, active_hosts, host_ssh_key
 from .records import log_events
 from .state import load_json, save_json, state_dir
 
@@ -78,7 +79,7 @@ def host_ssh_argv(h: dict, *extra: str, allow_missing_key: bool = False) -> list
     allow_missing_key 仅用于 close_host_ssh 发 -O exit 关控制套接字。"""
     from .platform import ssh_identity               # platform 在顶层 import config，延迟 import 避免循环
     managed = host_ssh_key(h) == "managed"
-    standalone = is_standalone(h)
+    standalone = CP.host_caps(h).home[0] == "local"
     identity = None
     if managed:
         p_id = ssh_identity(h)
@@ -127,11 +128,12 @@ def note(ok: bool, t: float | None = None) -> None:
 
 
 def targets() -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
-    """要试连的 (主机, 端口)：(平台网址, 在用主机与组内服务器的 ssh)。"""
+    """要试连的 (主机, 端口)：(平台网址, 依赖内网的在用主机（link.needs_lan）与组内服务器的 ssh)。"""
     from . import fleet as F                 # fleet 在上层 import 本模块（ssh_argv），这里只能延迟 import
+    from . import link as LK                 # link 顶层 import 本模块，延迟 import 避免循环
     web, out = set(), set()
     for h in active_hosts():
-        if h.get("ssh"):
+        if LK.needs_lan(h) and h.get("ssh"):
             out.add((h["ssh"].split("@")[-1], int(h["port"])))
         if h.get("platform"):
             u = urlparse(h["platform"])

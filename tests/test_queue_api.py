@@ -1203,16 +1203,17 @@ class QueueOpsAndServerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             WCOM.queue_user_fence_ok(str(amy_alias), amy_fence, require_child=True)
         WCOM.queue_user_fence_ok(str(u_proj), amy_fence, require_child=True)
-        import subprocess, sys
-        r_sym = subprocess.run(
-            [sys.executable, "-c", QCTL._REMOTE_NEW],
-            input=json.dumps({
+        from labmon import link as LK
+        cmd_sym, stdin_sym = LK.build_ssh_ops_invocation(
+            {"id": "pub-gpu", "python": sys.executable, "worker_home": ""},
+            "queue_new",
+            {
                 "root": str(amy_alias), "jobs": "queues/hijack.txt",
                 "jobs_text": "", "env_text": "",
                 "data_root": str(pub_root), "user_fence": amy_fence, "user_fence_child": True,
-            }),
-            capture_output=True, text=True,
+            },
         )
+        r_sym = subprocess.run(["bash", "-c", cmd_sym], input=stdin_sym, capture_output=True, text=True)
         self.assertNotEqual(r_sym.returncode, 0)
         self.assertEqual(json.loads(r_sym.stdout.strip())["code"], 403)
         self.assertFalse((bob_victim / "queues" / "hijack.txt").exists())
@@ -2136,9 +2137,9 @@ class SharedQueueCtlTest(unittest.TestCase):
         calls = []
         real = QCTL._run_remote
 
-        def spy(host, home, src, cfg, **kw):
-            calls.append(kw.get("op"))
-            return real(host, home, src, cfg, **kw)
+        def spy(host, home, op, cfg, **kw):
+            calls.append(op)
+            return real(host, home, op, cfg, **kw)
         with mock.patch.object(QCTL, "_run_remote", side_effect=spy):
             QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend"], snap=self.snap, ssh_fn=self._ssh)
         self.assertEqual(calls, ["queue_extract", "queue_ls", "queue_extract", "queue_add"])  # 预读、只读预检目标、锁内再核并剪、写目标；不再另删源
@@ -2155,9 +2156,9 @@ class SharedQueueCtlTest(unittest.TestCase):
         calls = []
         real = QCTL._run_remote
 
-        def spy(host, home, src, cfg, **kw):
-            calls.append((kw.get("op"), bool(cfg.get("cut"))))
-            return real(host, home, src, cfg, **kw)
+        def spy(host, home, op, cfg, **kw):
+            calls.append((op, bool(cfg.get("cut"))))
+            return real(host, home, op, cfg, **kw)
         q2 = self.pa_root / "q2.txt"
         before = self.q_file.read_text()
         q2.write_text("k1 | echo k1\nj_pend | echo other\n")
@@ -2186,10 +2187,10 @@ class SharedQueueCtlTest(unittest.TestCase):
         before = self._names()
         real = QCTL._run_remote
 
-        def fail_dst(host, home, src, cfg, **kw):
-            if kw.get("op") == "queue_add" and cfg.get("jobs") == "q2.txt":
+        def fail_dst(host, home, op, cfg, **kw):
+            if op == "queue_add" and cfg.get("jobs") == "q2.txt":
                 raise QCTL.QueueError(502, "目标主机连不上")
-            return real(host, home, src, cfg, **kw)
+            return real(host, home, op, cfg, **kw)
         with mock.patch.object(QCTL, "_run_remote", side_effect=fail_dst), self.assertRaises(QCTL.QueueError) as cm:
             QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend"], snap=self.snap, ssh_fn=self._ssh)
         self.assertEqual(cm.exception.code, 409)
@@ -2206,16 +2207,16 @@ class SharedQueueCtlTest(unittest.TestCase):
         def lost(times, run_first, ls_ok=True):
             n = {"cut": 0}
 
-            def fn(host, home, src, cfg, **kw):
-                if kw.get("op") == "queue_extract" and cfg.get("cut"):
+            def fn(host, home, op, cfg, **kw):
+                if op == "queue_extract" and cfg.get("cut"):
                     n["cut"] += 1
                     if n["cut"] <= times:
                         if n["cut"] == 1 and run_first:
-                            real(host, home, src, cfg, **kw)
+                            real(host, home, op, cfg, **kw)
                         raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
-                if kw.get("op") == "queue_ls" and not ls_ok and cfg["items"][0]["jobs"] == "q1.txt":
+                if op == "queue_ls" and not ls_ok and cfg["items"][0]["jobs"] == "q1.txt":
                     raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
-                return real(host, home, src, cfg, **kw)
+                return real(host, home, op, cfg, **kw)
             return fn
         q2 = self.pa_root / "q2.txt"
         for times, run_first in ((1, True), (1, False), (2, True)):              # 再发成了、或核出已剪：挪成，只在目标一处
@@ -2277,12 +2278,12 @@ class SharedQueueCtlTest(unittest.TestCase):
         before = self._names()
         real = QCTL._run_remote
 
-        def fail_dst(host, home, src, cfg, **kw):
-            if kw.get("op") == "queue_add" and cfg.get("jobs") == "q2.txt":
+        def fail_dst(host, home, op, cfg, **kw):
+            if op == "queue_add" and cfg.get("jobs") == "q2.txt":
                 with open(self.st_dir / "current", "a", encoding="utf-8") as f:     # 剪下之后 j_y 被池内别的主机认领
                     f.write("j_y 34567 2026-12-03 10:00:00 h2 a1\n")
                 raise QCTL.QueueError(409, "目标清单拒了")
-            return real(host, home, src, cfg, **kw)
+            return real(host, home, op, cfg, **kw)
         with mock.patch.object(QCTL, "_run_remote", side_effect=fail_dst), self.assertRaises(QCTL.QueueError) as cm:
             QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend", "j_x"], snap=self.snap, ssh_fn=self._ssh)
         self.assertIn("已把剪下的行写回源清单", cm.exception.msg)
@@ -2297,19 +2298,18 @@ class SharedQueueCtlTest(unittest.TestCase):
         def mk(times, write_first, ls_ok=True):
             n = {"r": 0}
 
-            def f(host, home, src, cfg, **kw):
-                op = kw.get("op")
+            def f(host, home, op, cfg, **kw):
                 if op == "queue_add" and cfg.get("jobs") == "q2.txt":
                     raise QCTL.QueueError(409, "目标清单拒了")
                 if op == "queue_add" and cfg.get("restore"):
                     n["r"] += 1
                     if n["r"] <= times:
                         if n["r"] == 1 and write_first:
-                            real(host, home, src, cfg, **kw)
+                            real(host, home, op, cfg, **kw)
                         raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
                 if op == "queue_ls" and not ls_ok and cfg["items"][0]["jobs"] == "q1.txt":
                     raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
-                return real(host, home, src, cfg, **kw)
+                return real(host, home, op, cfg, **kw)
             return f
         with mock.patch.object(QCTL, "_run_remote", side_effect=mk(1, True)), self.assertRaises(QCTL.QueueError) as cm:
             QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend"], snap=self.snap, ssh_fn=self._ssh)
@@ -2336,19 +2336,19 @@ class SharedQueueCtlTest(unittest.TestCase):
         def lost(write, times=1, ls_ok=True, plant=None):
             n = {"add": 0}
 
-            def fn(host, home, src, cfg, **kw):
-                calls.append(kw.get("op"))
-                if kw.get("op") == "queue_add" and cfg.get("jobs") == "q2.txt":
+            def fn(host, home, op, cfg, **kw):
+                calls.append(op)
+                if op == "queue_add" and cfg.get("jobs") == "q2.txt":
                     n["add"] += 1
                     if n["add"] <= times:
                         if n["add"] == 1 and write:
-                            real(host, home, src, cfg, **kw)
+                            real(host, home, op, cfg, **kw)
                         if n["add"] == 1 and plant:
                             q2.write_text(q2.read_text() + plant)
                         raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
-                if kw.get("op") == "queue_ls" and not ls_ok and calls.count("queue_ls") > 1:
+                if op == "queue_ls" and not ls_ok and calls.count("queue_ls") > 1:
                     raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
-                return real(host, home, src, cfg, **kw)
+                return real(host, home, op, cfg, **kw)
             return fn
         q2 = self.pa_root / "q2.txt"
 
@@ -2393,25 +2393,25 @@ class SharedQueueCtlTest(unittest.TestCase):
         snap["regs"][1]["queues"].append({"root": str(self.pa_root), "jobs": "q3.txt", "project": "pa", "pool": False})
         real = QCTL._run_remote
 
-        def lost_q3(host, home, src, cfg, **kw):
-            if kw.get("op") == "queue_add" and cfg.get("jobs") == "q3.txt" and not lost_q3.done:
+        def lost_q3(host, home, op, cfg, **kw):
+            if op == "queue_add" and cfg.get("jobs") == "q3.txt" and not lost_q3.done:
                 lost_q3.done = True
-                real(host, home, src, cfg, **kw)
+                real(host, home, op, cfg, **kw)
                 raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
-            if kw.get("op") == "queue_rm" and not lost_q3.rm:
+            if op == "queue_rm" and not lost_q3.rm:
                 lost_q3.rm = True
-                real(host, home, src, cfg, **kw)
+                real(host, home, op, cfg, **kw)
                 raise QCTL.QueueError(502, "无法连接目标主机或代办主机：h1：连接断开")
-            return real(host, home, src, cfg, **kw)
+            return real(host, home, op, cfg, **kw)
         lost_q3.done = lost_q3.rm = False
         with mock.patch.object(QCTL, "_run_remote", side_effect=lost_q3):
             QCTL.move_jobs(self.amy, "pa", "h1", "q2.txt", "h1", "q3.txt", ["j_a"], snap=snap, ssh_fn=self._ssh)
         self.assertNotIn("j_a", q2.read_text())
         self.assertEqual(q3.read_text().count("j_a | echo a"), 1)
 
-        def edit_src(host, home, src, cfg, **kw):
-            res = real(host, home, src, cfg, **kw)
-            if kw.get("op") == "queue_add" and cfg.get("jobs") == "q3.txt":
+        def edit_src(host, home, op, cfg, **kw):
+            res = real(host, home, op, cfg, **kw)
+            if op == "queue_add" and cfg.get("jobs") == "q3.txt":
                 q2.write_text(q2.read_text().replace("j_b | echo b", "j_b | echo b2"))
             return res
         with mock.patch.object(QCTL, "_run_remote", side_effect=edit_src), self.assertRaises(QCTL.QueueError) as cm:
@@ -2427,10 +2427,10 @@ class SharedQueueCtlTest(unittest.TestCase):
         # 预读之后、剪之前这一行被改了：不剪、不写目标（409）
         real = QCTL._run_remote
 
-        def edit_between(host, home, src, cfg, **kw):
-            if kw.get("op") == "queue_extract" and cfg.get("cut"):
+        def edit_between(host, home, op, cfg, **kw):
+            if op == "queue_extract" and cfg.get("cut"):
                 self.q_file.write_text(self.q_file.read_text().replace("j_pend | echo pend", "j_pend | echo changed"))
-            return real(host, home, src, cfg, **kw)
+            return real(host, home, op, cfg, **kw)
         with mock.patch.object(QCTL, "_run_remote", side_effect=edit_between), self.assertRaises(QCTL.QueueError) as cm:
             QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend"], snap=self.snap, ssh_fn=self._ssh)
         self.assertEqual(cm.exception.code, 409)
@@ -2460,21 +2460,28 @@ class SharedQueueCtlTest(unittest.TestCase):
         self.assertIn("j_pend | echo pend", (self.pa_root / "q2.txt").read_text())
 
     def test_remote_list_lock_failure_refuses(self):
-        # 清单短锁锁不上（共享盘没起 lockd 等）：远端脚本打出 503、退出，不往下改
-        class NoLock:
-            def fileno(self):
-                return 2 ** 20                                                   # 不存在的描述符：flock 报 EBADF
-        ns = {}
-        exec("import fcntl, json, sys\n" + QCTL._LIST_LOCK_SRC, ns)
-        out = io.StringIO()
-        with mock.patch("sys.stdout", out), self.assertRaises(SystemExit) as cm:
-            ns["_list_lock"](NoLock())
-        self.assertEqual(cm.exception.code, 2)
-        self.assertEqual(json.loads(out.getvalue())["code"], 503)
-        for name in ("_REMOTE_ADD", "_REMOTE_RM", "_REMOTE_RETRY", "_REMOTE_EXTRACT", "_REMOTE_REORDER", "_REMOTE_PAR", "_REMOTE_NEW"):
-            src = getattr(QCTL, name)
-            self.assertIn("_list_lock(lk)", src, name)
-            self.assertNotIn("except OSError:\n        pass\n", src.split("_list_lock(lk)")[0][-200:], name)
+        # 清单短锁锁不上（共享盘没起 lockd 等）：唯一实现 worker.ops 对全部 7 个清单写操作一律返回 503，不落盘
+        from labmon.worker import ops as WOPS
+        from labmon.worker import osutil as WOS
+        before = self.q_file.read_text(encoding="utf-8")
+        cases = (
+            ("queue_add", {"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa", "items": [{"name": "j_new", "line": "j_new | echo 1"}]}),
+            ("queue_rm", {"root": str(self.pa_root), "jobs": "q1.txt", "names": ["j_pend"]}),
+            ("queue_retry", {"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa", "names": ["j_v"]}),
+            ("queue_extract", {"root": str(self.pa_root), "jobs": "q1.txt", "names": ["j_pend"]}),
+            ("queue_reorder", {"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa", "names": ["j_pend"]}),
+            ("queue_par", {"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa", "par": 3}),
+            ("queue_new", {"root": str(self.pa_root), "jobs": "q_lockfail.txt", "jobs_text": "", "env_text": ""}),
+        )
+        with mock.patch.object(WOS, "lock_file", side_effect=OSError("No locks available")):
+            for op, spec in cases:
+                with self.subTest(op=op):
+                    res = WOPS.run_op(op, spec)
+                    self.assertFalse(res.get("ok"), res)
+                    self.assertEqual(res.get("code"), 503, res)
+                    self.assertIn("清单锁不上", res.get("error", ""))
+        self.assertEqual(self.q_file.read_text(encoding="utf-8"), before)
+        self.assertFalse((self.pa_root / "q_lockfail.txt").exists())
 
 
 if __name__ == "__main__":

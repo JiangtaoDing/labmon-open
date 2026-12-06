@@ -30,6 +30,7 @@ from . import ephemeral as EP
 from . import fleetops as FO
 from . import lan as L
 from . import lease as LS
+from . import link as LK
 from . import pool as PO
 from . import projects as PJ
 from . import store as DB
@@ -802,7 +803,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         bop = busy_ops.get(h["id"])
         # 掉线判定与工作台同一处（link_step：连续至少 2 次、持续 DOWN_S 秒连不上才算）；在途平台操作期间连不上是预期的，暂停计数且保留既有健康历史（#562）
         if not (p is None and bop):
-            if link_step(hs, None if lan_off and h["ssh"] and hcaps.link == "ssh" else p is not None, t) == "down":
+            if link_step(hs, None if lan_off and LK.needs_lan(h, caps=hcaps) else p is not None, t) == "down":
                 hs["down"] = err
         hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "borrow": lent.get(h["id"]) or h.get("borrow")}
         if bop:
@@ -2529,7 +2530,7 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
     caps_by_id = {h["id"]: host_caps(h) for h in cfg["hosts"]}
     live = {h["id"]: h for h in cfg["hosts"] if not h["returned"] and not h.get("pool") and caps_by_id[h["id"]].link == "ssh"}     # 算力池、临时主机与 Agent 主机都不走 SSH 探测
     lan, probes = L.gather(live, lambda h: run_probe(cfg, h) if (use_ssh or not h["ssh"]) else (None, "未连接（--no-ssh）"),
-                           lambda k: use_ssh and bool(live[k]["ssh"])) if live else ({"ok": True, "since": None}, {})     # 本机不在内网：不连，也不算探针失败
+                           lambda k: use_ssh and LK.needs_lan(live[k])) if live else ({"ok": True, "since": None}, {})     # 本机不在内网：不连，也不算探针失败
     active_agent_hids: set[str] = set()
     for h in cfg["hosts"]:
         if not h["returned"] and not h.get("pool") and caps_by_id[h["id"]].link == "agent":

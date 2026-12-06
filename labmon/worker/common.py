@@ -16,6 +16,7 @@ from .pure import (  # noqa: F401 — 经 common 与包顶层兼容导出
     GROUP_RE,
     HOLD_RE,
     IDLE_REG_S,
+    NAME_RE,
     OVER_FRAC,
     OVER_MIN_S,
     PAR_MAX,
@@ -71,9 +72,6 @@ PROC = os.environ.get("LABMON_PROC", "/proc")          # 只用于统计用量�
 
 
 CG = os.environ.get("LABMON_CGROUP", "/sys/fs/cgroup")
-
-
-NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 DATA_ROOT = os.path.expanduser(os.environ.get("LABMON_DATA_ROOT") or os.path.dirname(HOME.rstrip("/\\")))  # 工作根目录（优先 LABMON_DATA_ROOT，兼容旧反推）

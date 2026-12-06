@@ -38,6 +38,7 @@ from . import fleetview as FV
 from . import hostcheck as HC
 from . import lan as L
 from . import lease as LS
+from . import link as LK
 from . import pool as PO
 from . import depchain as DC
 from . import renew as R
@@ -1141,13 +1142,13 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     by_lease = {k: v for k, v in by.items() if k in lease_ids}
     by_other_ssh = {k: v for k, v in by.items() if k not in lease_ids and not is_agent(v)}
     by_other_agent = {k: v for k, v in by.items() if k not in lease_ids and is_agent(v)}
-    lan, got = L.gather(by_lease, fetch, lambda k: bool(by_lease[k].get("ssh")), t) if by_lease else ({"ok": True, "since": None}, {})
+    lan, got = L.gather(by_lease, fetch, lambda k: LK.needs_lan(by_lease[k]), t) if by_lease else ({"ok": True, "since": None}, {})
     readings = {home: [lease_part(got[h["id"]][0]) for h in g] for home, g in homes.items()}
     if LS.decide(readings, list(homes), t) != "primary":   # 租约在别人手里（#163）：这一轮到此为止，先确认主租约再碰不参与仲裁的独立主机
         reset_sent()
         return None
     if by_other_ssh:                                       # 已确认本轮持主租约后，再采集并向不参与仲裁的独立 SSH 主机下发 put（#114）
-        lan2, got2 = L.gather(by_other_ssh, fetch, lambda k: bool(by_other_ssh[k].get("ssh")), t)
+        lan2, got2 = L.gather(by_other_ssh, fetch, lambda k: LK.needs_lan(by_other_ssh[k]), t)
         got.update(got2)
         if not by_lease or (lan["ok"] and not lan2["ok"]):
             lan = lan2
@@ -1177,7 +1178,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     prev = {} if lan["ok"] else {x["id"]: x for x in old.get("hosts", [])}
     hosts = []
     for h in by.values():
-        e = _host_entry(h, *got[h["id"]], not lan["ok"] and bool(h.get("ssh")) and not is_agent(h), prev.get(h["id"]), sd, t)
+        e = _host_entry(h, *got[h["id"]], not lan["ok"] and LK.needs_lan(h), prev.get(h["id"]), sd, t)
         _annotate(e, h, projects, prog, colors, t)
         hosts.append(e)
     for p in projects:                                # 看板上的项目都有配色，还没跑过任务的也有（以前灰色，与“labmon 之外”分不开）

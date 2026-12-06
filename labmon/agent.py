@@ -34,7 +34,7 @@ from . import caps as CP
 from . import lease as LS
 from . import users as U
 from .config import (
-    STANDALONE_DATA_ROOT, STALE_S, active_hosts, is_agent, is_standalone,
+    STANDALONE_DATA_ROOT, STALE_S, active_hosts,
 )
 from .records import log_events
 from .state import file_sig, load_json, save_json, state_dir, state_root, write_atomic
@@ -223,9 +223,9 @@ def revoke_token(hid: str, by: str = "") -> bool:
 
 
 def _active_agent_host(hid: str) -> dict | None:
-    """查找在用且 transport == 'agent' 的主机配置；已归还、已删除或切回 ssh 返回 None。"""
+    """查找在用且连通方式为 agent 的主机配置；已归还、已删除或切回 ssh 返回 None。"""
     for h in active_hosts():
-        if str(h.get("id")) == str(hid) and is_agent(h):
+        if str(h.get("id")) == str(hid) and CP.host_caps(h).link == "agent":
             return h
     return None
 
@@ -1417,14 +1417,15 @@ def project_init(h: dict, name: str | None, *, proj_rel: str | None = None, proj
     hid = str(h["id"])
     if name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
         return 2, f"项目目录名含非法字符：{name!r}"
-    readme_name = "data_root_standalone_readme.md" if is_standalone(h) else "data_root_readme.md"
+    is_local = CP.host_caps(h).home[0] == "local"
+    readme_name = "data_root_standalone_readme.md" if is_local else "data_root_readme.md"
     try:
         readme = W.committed(readme_name)
     except Exception:  # noqa: BLE001
         readme = (W.HERE / readme_name).read_text(encoding="utf-8")
     payload: dict = {
         "data_root": h.get("data_root") or STANDALONE_DATA_ROOT,
-        "standalone": is_standalone(h),
+        "standalone": is_local,
         "name": name,
         "readme": readme,
     }
@@ -1469,22 +1470,6 @@ def stop_managed_worker(h: dict, reason: str) -> tuple[int, str]:
         "env": CP.host_env(h), "reason": reason,
     }, timeout=15.0)
     return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
-
-
-def queue_op(h: dict, op: str, spec: dict) -> dict:
-    """供 queuectl._run_remote 分发到 Agent 主机（严格传白名单 op + 结构化 spec，绝不传脚本代码）。"""
-    from .queuectl import QueueError
-    hid = str(h["id"])
-    if op not in ALLOWED_OPS:
-        raise QueueError(400, f"不允许经 Agent 执行队列动作：{op}")
-    need_p = op not in ("queue_ls", "queue_read_env", "job_log")
-    res = dispatch(hid, op, spec, timeout=CMD_TIMEOUT_S, need_primary=need_p)
-    if res.get("ok") and isinstance(res.get("data"), dict):
-        return res["data"]
-    data = res.get("data") if isinstance(res.get("data"), dict) else {}
-    code = int(data.get("code") or (502 if res.get("rc") == 255 else 400))
-    err = data.get("error") or res.get("error") or res.get("out") or f"Agent 主机 {hid} 执行 {op} 失败"
-    raise QueueError(code, str(err))
 
 
 def project_worker_state(h: dict) -> tuple[dict | None, str | None]:

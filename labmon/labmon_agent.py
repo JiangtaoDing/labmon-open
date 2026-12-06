@@ -53,14 +53,25 @@ START_CHECK_S = 3
 START_WAIT_S = 20       # 有旧 worker 时最多等多久让它把 worker.pid 交给新 worker（#686；看板侧 agent.START_TIMEOUT_S 留出这段）
 LS_PID_RE = re.compile(r"^worker：运行中 PID (\d+)")
 ALIVE_CHECK_S = 60      # 状态过期时至多隔多久核实一次 worker 进程在不在（#599）
-JOB_LOG_MAX_BYTES = 64 * 1024
 SYNC_GZIP_THRESHOLD = 64 * 1024    # 请求体超过 64 KiB 时自动启用 gzip 压缩传输
 SYNC_MIN_BATCH_BYTES = 16 * 1024   # 增量 JSONL 最小批次字节预算（16 KiB）
-
-PAR_RE = re.compile(r"^[ \t]*#[ \t]*labmon:.*?(?<![\w-])par=(\d+)", re.M)
-PAR_ASSIGN_RE = re.compile(r"(?<![\w-])par=\d+")
-NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 PUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# 队列编辑与受限日志操作统一委托唯一实现 worker/ops.py（#690 U6 / #725）
+_QUEUE_OPS = frozenset({
+    "queue_ls",
+    "queue_add",
+    "queue_rm",
+    "queue_reorder",
+    "queue_extract",
+    "queue_par",
+    "queue_read_env",
+    "queue_new",
+    "queue_rollback_new",
+    "queue_kill",
+    "queue_retry",
+    "job_log",
+})
 
 # 双向硬编码白名单：绝不接受任意 shell 命令或远端脚本代码
 ALLOWED_OPS = frozenset({
@@ -287,380 +298,53 @@ def _load_worker_pure(worker_home: Optional[str] = None, *, require: Optional[st
     return None
 
 
-def _par_window_blocks_fallback(lanes, active, gangs=None):
-    """未拉取 worker/pure.py 时的离线兜底：与 worker.pure.par_window_blocks 逐行同口径的不动点滑窗判定。"""
-    act = set(active or ())
-    gang_map = gangs or {}
-    rems = [list(jobs) for _, jobs, _, _ in lanes]
-    node_deps = {}
-    node_lanes = {}
-    for i, (proj, jobs, deps, _par) in enumerate(lanes):
-        dmap = deps or {}
-        for n in jobs:
-            k = (proj, n)
-            node_lanes.setdefault(k, []).append(i)
-            ds = node_deps.setdefault(k, set())
-            for dep in dmap.get(n) or ():
-                dk = (dep[0], dep[1])
-                if dk in act:
-                    ds.add(dk)
-    nodes = set(node_lanes)
-    ok = set()
-    changed = True
-    while changed:
-        changed = False
-        in_win = []
-        for i, (proj, _jobs, _deps, par) in enumerate(lanes):
-            p_eff = par if par and par > 1 else 1
-            in_win.append({(proj, n) for n in rems[i][:p_eff]})
-        ready = set()
-        for k in nodes - ok:
-            if not node_deps.get(k, set()).issubset(ok):
-                continue
-            if all(k in in_win[i] for i in node_lanes[k]):
-                ready.add(k)
-        if not ready:
-            break
-        add = set()
-        for k in ready:
-            mates = gang_map.get(k)
-            if mates:
-                grp = (set(mates) | {k}) & nodes
-                if grp.issubset(ready | ok):
-                    add.add(k)
-            else:
-                add.add(k)
-        if not add:
-            break
-        ok |= add
-        changed = True
-        for i, (proj, _jobs, _deps, _par) in enumerate(lanes):
-            rems[i] = [n for n in rems[i] if (proj, n) not in ok]
-    out = {}
-    for i, (_proj, _jobs, _deps, par) in enumerate(lanes):
-        p_eff = par if par and par > 1 else 1
-        if p_eff > 1 and len(rems[i]) > p_eff:
-            out[i] = (rems[i][:p_eff], rems[i][p_eff:])
-    return out
+_OPS_MOD_CACHE: Dict[str, Any] = {}
 
 
-def _par_window_blocks(lanes, todo_keys, worker_home: Optional[str] = None):
-    """并行清单窗口死锁判定：直接复用唯一 worker.pure.par_window_blocks（离线未解包时回退同算法）。"""
-    mod = _load_worker_pure(worker_home)
-    fn = getattr(mod, "par_window_blocks", None) if mod is not None else None
-    if callable(fn):
-        return fn(lanes, todo_keys)
-    return _par_window_blocks_fallback(lanes, todo_keys)
-
-
-def _list_dep_marks(names, done, failed, running=(), worker_home: Optional[str] = None):
-    """按清单正文筛选实盘标记：优先复用唯一 worker.pure.list_dep_marks。"""
-    mod = _load_worker_pure(worker_home)
-    fn = getattr(mod, "list_dep_marks", None) if mod is not None else None
-    if callable(fn):
-        return fn(names, done, failed, running)
-    present = set(names or ())
-    d_set = set(done or ())
-    f_set = set(failed or ())
-    r_set = set(running or ())
-    m_done = {n for n in present if n in d_set}
-    m_failed = {n for n in present if n not in d_set and n in f_set}
-    m_pending = {n for n in present if n not in d_set and n not in f_set} | r_set
-    return m_done, m_failed, m_pending
-
-
-def _merge_dep_state(board_done, board_failed, board_pending, disk_done, disk_failed, disk_pending,
-                     worker_home: Optional[str] = None):
-    """合并看板快照与远端实盘依赖状态表：优先复用唯一 worker.pure.merge_dep_state。"""
-    mod = _load_worker_pure(worker_home)
-    fn = getattr(mod, "merge_dep_state", None) if mod is not None else None
-    if callable(fn):
-        return fn(board_done, board_failed, board_pending, disk_done, disk_failed, disk_pending)
-    idx = {}
-    for x in (board_done or ()):
-        idx[(x[0], x[1])] = "done"
-    for x in (board_failed or ()):
-        idx[(x[0], x[1])] = "failed"
-    for x in (board_pending or ()):
-        idx[(x[0], x[1])] = "pending"
-    for x in (disk_done or ()):
-        idx[(x[0], x[1])] = "done"
-    for x in (disk_failed or ()):
-        idx[(x[0], x[1])] = "failed"
-    for x in (disk_pending or ()):
-        idx[(x[0], x[1])] = "pending"
-    return idx
-
-
-def _dep_keys_full(cmd: str, project: str) -> List[Tuple[str, str, bool]]:
-    tail = cmd[len(re.split(r"\s#", cmd, 1)[0]):]
-    out = []
-    for k in ("after", "afterany"):
-        for v in re.findall(r"(?<![\w-])%s=(\S+)" % k, tail):
-            for a in v.split(","):
-                if not a:
-                    continue
-                if "/" in a:
-                    p, n = a.split("/", 1)
-                else:
-                    p, n = project, a
-                out.append((p, n, k == "afterany"))
-    return out
-
-
-def _collect_disk_deps(project: str, root: str, jobs: str, parsed, cur: set, done: set, failed: set,
-                       peer_queues, worker_home: Optional[str] = None):
-    """与 queuectl._REMOTE_COMMON._collect_disk_deps 同口径收集本清单及同域其他已登记清单的实盘依赖状态。"""
-    m_done, m_failed, m_pending = _list_dep_marks([nm for _, nm, _, _ in parsed], done, failed, cur, worker_home=worker_home)
-    d_done = {(project, n) for n in m_done}
-    d_failed = {(project, n) for n in m_failed}
-    d_pending = {(project, n) for n in m_pending}
-    for item in (peer_queues or ()):
-        if not isinstance(item, (list, tuple)) or len(item) < 3:
+def _load_worker_ops(worker_home: Optional[str] = None):
+    """加载唯一远端队列操作模块 worker/ops.py（同时绑定同目录 worker/pure.py 与 worker/osutil.py，#690 U6 / #725）。"""
+    import importlib.util
+    import types
+    cands = []
+    if worker_home:
+        cands.append(os.path.join(worker_home, "worker"))
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker"))
+    for wdir in cands:
+        pp = os.path.join(wdir, "pure.py")
+        op_os = os.path.join(wdir, "osutil.py")
+        op_q = os.path.join(wdir, "ops.py")
+        if not (os.path.isfile(pp) and os.path.isfile(op_os) and os.path.isfile(op_q)):
             continue
-        qp, pr, pj = item[0], item[1], item[2]
-        p_cur, p_done, p_failed = _read_queue_state(_env_var(pr, pj, "QUEUE_STATE", "results/_queue", worker_home=worker_home))
-        p_names = []
-        pjp = _safe_join(pr, pj)
-        if pjp and os.path.isfile(pjp):
-            try:
-                with open(pjp, "r", encoding="utf-8", errors="replace") as pfh:
-                    p_names = [pnm for _, pnm, _, _ in _parse_queue_lines(pfh.read())]
-            except OSError:
-                p_names = []
-        pm_done, pm_failed, pm_pending = _list_dep_marks(p_names, p_done, p_failed, p_cur, worker_home=worker_home)
-        d_done |= {(qp, n) for n in pm_done}
-        d_failed |= {(qp, n) for n in pm_failed}
-        d_pending |= {(qp, n) for n in pm_pending}
-    return d_done, d_failed, d_pending
-
-
-def _env_path_for(root: str, jobs: str) -> str:
-    return os.path.join(root, re.sub(r"\.txt$", ".env", jobs))
-
-
-def _env_var(root: str, jobs: str, key: str, default: str, *, worker_home: Optional[str] = None) -> str:
-    """读取清单同名 .env 中的变量（复用唯一 worker.osutil.parse_dotenv，兼容 export 与带空格引号路径）。"""
-    envf = _env_path_for(root, jobs)
-    txt = ""
-    if os.path.isfile(envf):
         try:
-            with open(envf, "r", encoding="utf-8", errors="replace") as fh:
-                txt = fh.read()
-        except OSError:
-            txt = ""
-    rel = ""
-    if txt:
-        osutil = _load_worker_osutil(worker_home)
-        if osutil is not None and hasattr(osutil, "parse_dotenv"):
-            parsed = osutil.parse_dotenv(txt)
-            rel = str(parsed.get(key) or "").strip()
-        else:
-            # 未拉取 worker/osutil.py 时的最小同口径兜底：支持 export 前缀与单/双引号内空格
-            pat = re.compile(r"^\s*(?:export\s+)?%s\s*=\s*(.*)$" % re.escape(key))
-            for line in txt.lstrip("\ufeff").splitlines():
-                s = line.strip()
-                if not s or s.startswith("#"):
-                    continue
-                m = pat.match(s)
-                if not m:
-                    continue
-                rhs = m.group(1).strip()
-                if len(rhs) >= 2 and rhs[0] == "'" and "'" in rhs[1:]:
-                    rel = rhs[1:rhs.find("'", 1)]
-                elif len(rhs) >= 2 and rhs[0] == '"' and '"' in rhs[1:]:
-                    rel = rhs[1:rhs.find('"', 1)]
-                else:
-                    rel = re.split(r"\s+#", rhs, 1)[0].strip()
-    return os.path.join(root, os.path.expanduser(rel or default))
-
-
-def _read_queue_state(st_dir: str) -> Tuple[set, set, set]:
-    cur, done, failed = set(), set(), set()
-    cf = os.path.join(st_dir, "current")
-    if os.path.exists(cf):
-        try:
-            with open(cf, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    p = line.split()
-                    if p:
-                        cur.add(p[0])
-        except OSError:
-            pass
-    try:
-        for fn in os.listdir(st_dir):
-            if fn.endswith(".done"):
-                done.add(fn[:-5])
-            elif fn.endswith(".failed"):
-                failed.add(fn[:-7])
-    except OSError:
-        pass
-    return cur, done, failed
-
-
-def _parse_queue_lines(text: str) -> List[Tuple[int, str, str, str]]:
-    rows = []
-    for idx, line in enumerate((text or "").splitlines()):
-        if line.strip() and not line.lstrip().startswith("#") and "|" in line:
-            nm, cmd = line.split("|", 1)
-            rows.append((idx, nm.strip(), cmd, line))
-    return rows
-
-
-def _dep_keys(cmd: str, project: str) -> List[Tuple[str, str]]:
-    tail = cmd[len(re.split(r"\s#", cmd, 1)[0]):]
-    out = []
-    for k in ("after", "afterany"):
-        for v in re.findall(r"(?<![\w-])%s=(\S+)" % k, tail):
-            for a in v.split(","):
-                if not a:
-                    continue
-                if "/" in a:
-                    p, n = a.split("/", 1)
-                else:
-                    p, n = project, a
-                out.append((p, n))
-    return out
-
-
-def _check_cycle(text: str, project: str, done: set, failed: set, running: set,
-                 worker_home: Optional[str] = None) -> Optional[str]:
-    m = PAR_RE.search(text or "")
-    par = max(1, int(m.group(1))) if m else 1
-    run_order, wait_order, cmds = [], [], {}
-    for _, nm, cmd, _ in _parse_queue_lines(text):
-        if nm in cmds or nm in done or nm in failed:
-            continue
-        cmds[nm] = cmd
-        if nm in running:
-            run_order.append(nm)
-        else:
-            wait_order.append(nm)
-    order = run_order + wait_order
-    active = set(order)
-    adj = {n: [] for n in order}
-    deps_map = {}
-    for n in wait_order:
-        for p, dn in _dep_keys(cmds[n], project):
-            if p == project and dn == n:
-                return "%s → %s（自依赖成环）" % (n, n)
-            if p == project and dn in active and dn not in adj[n]:
-                adj[n].append(dn)
-                deps_map.setdefault(n, []).append((p, dn))
-    if par <= 1:
-        for i in range(1, len(order)):
-            u, v = order[i], order[i - 1]
-            if v not in adj[u]:
-                adj[u].append(v)
-
-    def find_cycle(graph):
-        color, stack, pos = {}, [], {}
-
-        def dfs(u):
-            color[u] = 1
-            pos[u] = len(stack)
-            stack.append(u)
-            for v in graph.get(u, ()):
-                c = color.get(v, 0)
-                if c == 1:
-                    return " → ".join(stack[pos[v]:] + [v])
-                if c == 0:
-                    r = dfs(v)
-                    if r:
-                        return r
-            stack.pop()
-            pos.pop(u, None)
-            color[u] = 2
-            return None
-
-        for n in order:
-            if color.get(n, 0) == 0:
-                r = dfs(n)
-                if r:
-                    return r
-        return None
-
-    direct = find_cycle(adj)
-    if direct:
-        return direct
-    if par > 1:
-        win_blk = _par_window_blocks([(project, order, deps_map, par)], {(project, n) for n in order}, worker_home=worker_home)
-        if 0 in win_blk:
-            win, outside = win_blk[0]
-            w_adj = {n: list(vs) for n, vs in adj.items()}
-            for o in outside:
-                for w in win:
-                    if w not in w_adj[o]:
-                        w_adj[o].append(w)
-            path = find_cycle(w_adj) or ("%s → %s → %s" % (win[0], outside[0], win[0]))
-            return "%s（并行窗口 par=%d 被占满：窗口内任务 %s 均在等窗口外靠后的任务，请将上游行挪到前面）" % (
-                path, par, "、".join(win)
+            st_p, st_o, st_q = os.stat(pp), os.stat(op_os), os.stat(op_q)
+            key = "%s:%d:%d:%d:%d:%d:%d" % (
+                wdir,
+                st_p.st_mtime_ns, st_p.st_size,
+                st_o.st_mtime_ns, st_o.st_size,
+                st_q.st_mtime_ns, st_q.st_size,
             )
+            cached = _OPS_MOD_CACHE.get(key)
+            if cached is not None:
+                return cached
+            pkg_name = "_labmon_agent_worker"
+            pkg = types.ModuleType(pkg_name)
+            pkg.__path__ = [wdir]
+            sys.modules[pkg_name] = pkg
+            for nm, fp in (("pure", pp), ("osutil", op_os), ("ops", op_q)):
+                sp = importlib.util.spec_from_file_location(pkg_name + "." + nm, fp)
+                if not (sp and sp.loader):
+                    raise RuntimeError("无法创建模块加载器：%s" % fp)
+                mod = importlib.util.module_from_spec(sp)
+                sys.modules[pkg_name + "." + nm] = mod
+                sp.loader.exec_module(mod)
+                setattr(pkg, nm, mod)
+            m_ops = sys.modules[pkg_name + ".ops"]
+            _OPS_MOD_CACHE.clear()
+            _OPS_MOD_CACHE[key] = m_ops
+            return m_ops
+        except Exception:  # noqa: BLE001
+            continue
     return None
-
-
-def _safe_join(root: str, rel: str) -> Optional[str]:
-    if not isinstance(root, str) or not isinstance(rel, str):
-        return None
-    if any(c in root or c in rel for c in ("\x00", "\r", "\n")):
-        return None
-    if os.path.isabs(rel) or ".." in rel.replace("\\", "/").split("/"):
-        return None
-    rr = os.path.realpath(os.path.expanduser(root))
-    target = os.path.realpath(os.path.join(rr, rel))
-    try:
-        if os.path.commonpath((rr, target)) != rr:
-            return None
-    except ValueError:
-        return None
-    return target
-
-
-def _safe_inside_projects(data_root: str, root: str, user_root_prefix: Optional[str] = None, *,
-                          worker_home: Optional[str] = None) -> bool:
-    """复用唯一 worker/pure.py 的 standalone_root_inside(resolve=True)；未部署 worker 包时退回最简 projects/ 边界。"""
-    mod = _load_worker_pure(worker_home, require="standalone_root_inside")
-    if mod is not None:
-        return bool(mod.standalone_root_inside(root, data_root, user_root_prefix=user_root_prefix, resolve=True))
-    dr = os.path.expanduser(data_root)
-    proj_base = os.path.realpath(os.path.join(dr, "projects"))
-    real_root = os.path.realpath(os.path.expanduser(root))
-    try:
-        return real_root != proj_base and os.path.commonpath((proj_base, real_root)) == proj_base
-    except ValueError:
-        return False
-
-
-def _sensitive_root_reason(path: str, *, worker_home: Optional[str] = None) -> Optional[str]:
-    """独立主机清单目录安全底线校验：严格调用唯一实现 worker.pure.sensitive_root_reason（缺失时 fail-closed，绝不另写第二套黑名单）。"""
-    mod = _load_worker_pure(worker_home, require="sensitive_root_reason")
-    fn = getattr(mod, "sensitive_root_reason", None) if mod is not None else None
-    if not callable(fn):
-        return "尚未同步最新 worker 代码包（缺少 worker.pure.sensitive_root_reason），无法校验清单目录安全边界"
-    return fn(path)
-
-
-def _rewrite_queue_env(txt: str, st: str, lg: str, *, worker_home: Optional[str] = None) -> Tuple[str, str, str]:
-    """重写清单 .env 的 QUEUE_STATE / QUEUE_LOGS：严格复用唯一实现 worker.pure.rewrite_queue_env。"""
-    mod = _load_worker_pure(worker_home, require="rewrite_queue_env")
-    fn = getattr(mod, "rewrite_queue_env", None) if mod is not None else None
-    if not callable(fn):
-        raise RuntimeError("尚未同步最新 worker 代码包（缺少 worker.pure.rewrite_queue_env）")
-    return fn(txt, st, lg)
-
-
-def _user_fence_inside(root: str, user_fence: str, require_child: bool = False, *,
-                       worker_home: Optional[str] = None) -> bool:
-    """复用唯一 worker/pure.py 的 user_fence_inside。"""
-    mod = _load_worker_pure(worker_home, require="user_fence_inside")
-    if mod is not None:
-        return bool(mod.user_fence_inside(root, user_fence, require_child=require_child))
-    rf = os.path.realpath(_expand(user_fence.strip()))
-    rr_f = os.path.realpath(_expand(root))
-    try:
-        return os.path.commonpath((rf, rr_f)) == rf and (not require_child or rr_f != rf)
-    except ValueError:
-        return False
 
 
 # ---------------- HTTP 客户端（直连不走代理，支持自定义 CA、TLS server_hostname 与多地址切换） ----------------
@@ -1183,12 +867,6 @@ class LabmonAgent:
             self.ensure_bundle()
         return _FileLock(path, worker_home=self.worker_home)
 
-    def _env_var(self, root: str, jobs: str, key: str, default: str) -> str:
-        """读取清单同名 .env 中的变量（确保已同步 worker/osutil.py 后复用唯一 parse_dotenv）。"""
-        if not os.path.isfile(os.path.join(self.worker_home, "worker", "osutil.py")):
-            self.ensure_bundle()
-        return _env_var(root, jobs, key, default, worker_home=self.worker_home)
-
     def _run_probe_spec(self, spec: dict) -> Optional[dict]:
         """复用本机同步的 probe.py 执行只读探针采集（shell=False）。"""
         ppath = os.path.join(self.worker_home, "probe.py")
@@ -1543,11 +1221,41 @@ class LabmonAgent:
         if op not in ("ping", "probe_now", "queue_ls", "queue_read_env", "job_log", "project_worker_state"):
             self._wake_sync.set()
 
+    def _exec_worker_op(self, op: str, payload: dict) -> dict:
+        """经唯一实现 worker/ops.py 执行队列编辑与受限日志操作（#690 U6 / #725）；未同步最新包时 fail-closed。"""
+        ops_mod = _load_worker_ops(self.worker_home)
+        if ops_mod is None:
+            self.ensure_bundle()
+            ops_mod = _load_worker_ops(self.worker_home)
+        if ops_mod is None:
+            return {
+                "ok": False,
+                "rc": 2,
+                "data": {
+                    "ok": False,
+                    "code": 400,
+                    "error": "尚未同步最新 worker 代码包（缺少 worker.ops），无法执行队列操作 %s" % op,
+                },
+            }
+        res = ops_mod.run_op(
+            op,
+            payload,
+            allow_shared=False,
+            default_host=self.host_id,
+            default_worker_home=self.worker_home,
+            default_data_root=self.data_root,
+        )
+        if res.get("ok"):
+            return {"ok": True, "rc": 0, "data": res}
+        return {"ok": False, "rc": 2, "data": res}
+
     def execute_op(self, op: str, payload: dict) -> dict:
         """严格按 ALLOWED_OPS 分发结构化指令，绝不执行任意 shell 或远端代码。"""
         if op not in ALLOWED_OPS:
             return {"ok": False, "rc": 2, "error": "拒绝执行未授权指令：%s" % op}
         try:
+            if op in _QUEUE_OPS:
+                return self._exec_worker_op(op, payload)
             fn = getattr(self, "_op_" + op, None)
             if fn is None:
                 return {"ok": False, "rc": 2, "error": "未实现指令：%s" % op}
@@ -1949,506 +1657,6 @@ class LabmonAgent:
             except (OSError, ValueError):
                 return {"ok": False, "rc": 1, "error": "overrides.json 读失败"}
         return {"ok": True, "rc": 0, "data": {"regs": regs, "status": status, "overrides": overrides}}
-
-    # ---------------- 受控队列纯 Python 操作 ----------------
-    def _op_queue_ls(self, p: dict) -> dict:
-        out = []
-        for item in p.get("items") or []:
-            root, jobs = item.get("root", ""), item.get("jobs", "")
-            jp = _safe_join(root, jobs)
-            if not jp or not os.path.isfile(jp):
-                out.append({"root": root, "jobs": jobs, "error": "清单文件不存在：%s" % (jp or jobs), "rows": [], "par": 1})
-                continue
-            try:
-                with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-                    txt = fh.read()
-            except OSError as e:
-                out.append({"root": root, "jobs": jobs, "error": str(e), "rows": [], "par": 1})
-                continue
-            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
-            cur, done, failed = _read_queue_state(st_dir)
-            m = PAR_RE.search(txt or "")
-            par = max(1, int(m.group(1))) if m else 1
-            rows = []
-            for _, nm, _, raw in _parse_queue_lines(txt):
-                st = "running" if nm in cur else ("done" if nm in done else ("failed" if nm in failed else "pending"))
-                rows.append({"name": nm, "status": st, "line": raw.strip()})
-            out.append({"root": root, "jobs": jobs, "par": par, "rows": rows,
-                        "done": sorted(done), "failed": sorted(failed), "running": sorted(cur)})
-        return {"ok": True, "rc": 0, "data": {"ok": True, "items": out}}
-
-    def _op_queue_add(self, p: dict) -> dict:
-        root, jobs, project = p["root"], p["jobs"], p["project"]
-        new_items = p.get("items") or []
-        before = p.get("before")
-        if p.get("restore"):
-            # 写回剪下的行只用于算力池共享清单（#581），池里不能有出站 Agent 主机：不认的参数不静默当普通写入
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "Agent 主机上没有算力池共享清单，不支持 restore 写回"}}
-        jp = _safe_join(root, jobs)
-        if not jp or not os.path.isfile(jp):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
-        with self._file_lock(jp + ".lock"):
-            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-                txt = fh.read()
-            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
-            cur, done, failed = _read_queue_state(st_dir)
-            parsed = _parse_queue_lines(txt)
-            existing = {nm for _, nm, _, _ in parsed} | cur
-            # same_ok（queue move 写目标，#581）：同名且整行一字不差的已经在了，算已写过（already），可以原样再发；同名但内容不同照旧拒
-            have = {}
-            for _, nm, _, raw in parsed:
-                have.setdefault(nm, raw.strip())
-            already = [it["name"] for it in new_items if p.get("same_ok") and have.get(it["name"]) == it["line"].strip()]
-            dup = [it["name"] for it in new_items if it["name"] in existing and it["name"] not in already]
-            if dup:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "清单中已存在同名任务：%s" % "、".join(dup)}}
-            new_items = [it for it in new_items if it["name"] not in already]
-            raw_lines = txt.splitlines()
-            ins_lines = [it["line"] for it in new_items]
-            if not new_items:
-                merged_lines = raw_lines
-            elif before:
-                hit_idx = None
-                for idx, nm, _, _ in parsed:
-                    if nm == before:
-                        hit_idx = idx
-                        break
-                if hit_idx is None:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "找不到插前目标任务：%s" % before}}
-                if before in cur or before in done or before in failed:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务 %s 已在运行或已结束，不能插在它前面" % before}}
-                merged_lines = raw_lines[:hit_idx] + ins_lines + raw_lines[hit_idx:]
-            else:
-                merged_lines = raw_lines + ins_lines
-            merged_txt = "\n".join(merged_lines) + ("\n" if merged_lines else "")
-            cyc = new_items and _check_cycle(merged_txt, project, done, failed, cur, worker_home=self.worker_home)
-            if cyc:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "写入后依赖成环，已拒绝落盘：%s" % cyc}}
-            if new_items:
-                _write_atomic(jp, merged_txt)
-        return {"ok": True, "rc": 0, "data": {"ok": True, "added": [it["name"] for it in new_items], "already": already,
-                                             "total": len(_parse_queue_lines(merged_txt)), "before": before}}
-
-    def _op_queue_rm(self, p: dict) -> dict:
-        root, jobs, names = p["root"], p["jobs"], p.get("names") or []
-        want = set(names)
-        jp = _safe_join(root, jobs)
-        if not jp or not os.path.isfile(jp):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
-        with self._file_lock(jp + ".lock"):
-            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-                txt = fh.read()
-            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
-            cur, _done, _failed = _read_queue_state(st_dir)
-            busy = [n for n in names if n in cur]
-            if busy:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务正在运行中，禁止删除：%s" % "、".join(busy)}}
-            parsed = _parse_queue_lines(txt)
-            present = {nm for _, nm, _, _ in parsed}
-            expect = p.get("expect")
-            gone = []
-            if expect is not None:
-                # expect（queue move 删源，#581）：{任务: 整行}，只删一字不差的那几行；已经不在的算删过了（gone）；同名但内容变了的不删
-                have = {}
-                for _, nm, _, raw in parsed:
-                    have.setdefault(nm, raw.strip())
-                gone = [n for n in names if n not in present]
-                changed = [n for n in names if n in present and have[n] != (expect.get(n) or "").strip()]
-                if changed:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "源清单里这几行刚被改过，没有删：%s" % "、".join(changed)}}
-                want = set(names) - set(gone)
-            missing = [n for n in names if n not in present and n not in gone]
-            if missing:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单中找不到任务：%s" % "、".join(missing)}}
-            drop_idx = {idx for idx, nm, _, _ in parsed if nm in want}
-            kept = [l for i, l in enumerate(txt.splitlines()) if i not in drop_idx]
-            new_txt = "\n".join(kept) + ("\n" if kept else "")
-            _write_atomic(jp, new_txt)
-        return {"ok": True, "rc": 0, "data": {"ok": True, "removed": [n for n in names if n not in gone], "gone": gone,
-                                             "remaining": len(_parse_queue_lines(new_txt))}}
-
-    def _op_queue_retry(self, p: dict) -> dict:
-        root, jobs, project = p["root"], p["jobs"], p["project"]
-        names = list(p.get("names") or [])
-        all_failed = bool(p.get("all_failed"))
-        jp = _safe_join(root, jobs)
-        if not jp or not os.path.isfile(jp):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
-        with self._file_lock(jp + ".lock"):
-            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-                txt = fh.read()
-            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
-            cur, done, failed = _read_queue_state(st_dir)
-            parsed = _parse_queue_lines(txt)
-            present_order = list(dict.fromkeys(nm for _, nm, _, _ in parsed))
-            present = set(present_order)
-            if all_failed:
-                targets = [nm for nm in present_order if nm in failed and nm not in cur and nm not in done]
-                if not targets:
-                    return {"ok": True, "rc": 0, "data": {"ok": True, "retried": [], "all_failed": True}}
-            else:
-                missing = [n for n in names if n not in present]
-                if missing:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单中找不到任务：%s" % "、".join(missing)}}
-                busy = [n for n in names if n in cur]
-                if busy:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务正在运行中，禁止重跑：%s" % "、".join(busy)}}
-                already_done = [n for n in names if n in done]
-                if already_done:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务已完成（.done），不能用 queue retry 重跑：%s" % "、".join(already_done)}}
-                not_failed = [n for n in names if n not in failed]
-                if not_failed:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务未处于失败状态（缺少 .failed）：%s" % "、".join(not_failed)}}
-                targets = names
-            new_failed = failed - set(targets)
-            cyc = _check_cycle(txt, project, done, new_failed, cur, worker_home=self.worker_home)
-            if cyc:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "恢复待跑后依赖成环，已拒绝重跑：%s" % cyc}}
-            for n in targets:
-                # 先删除旧 .rc，最后删除 .failed，防止队列未休眠时 worker 抢先启动新实例并被误删新 .rc
-                for ext in (".rc", ".failed"):
-                    fp = os.path.join(st_dir, n + ext)
-                    if os.path.exists(fp):
-                        try:
-                            os.remove(fp)
-                        except FileNotFoundError:
-                            pass
-            st0 = os.stat(jp)
-            os.utime(jp, None)
-            if os.stat(jp).st_mtime_ns == st0.st_mtime_ns:
-                os.utime(jp, ns=(st0.st_atime_ns, st0.st_mtime_ns + 1000000000))
-        return {"ok": True, "rc": 0, "data": {"ok": True, "retried": targets, "all_failed": all_failed}}
-
-    def _op_queue_reorder(self, p: dict) -> dict:
-        root, jobs, project = p["root"], p["jobs"], p.get("project", "")
-        names = list(p.get("names") or [])
-        before = p.get("before")
-        want = set(names)
-        jp = _safe_join(root, jobs)
-        if not jp or not os.path.isfile(jp):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
-        with self._file_lock(jp + ".lock"):
-            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-                txt = fh.read()
-            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
-            cur, done, failed = _read_queue_state(st_dir)
-            busy = [n for n in names if n in cur]
-            if busy:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务正在运行中，禁止重排：%s" % "、".join(busy)}}
-            ended = [n for n in names if n in done or n in failed]
-            if ended:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务已结束（.done/.failed），不能重排：%s" % "、".join(ended)}}
-            parsed = _parse_queue_lines(txt)
-            first_row = {}
-            for idx, nm, cmd, raw in parsed:
-                first_row.setdefault(nm, (idx, cmd, raw))
-            missing = [n for n in names if n not in first_row]
-            if missing:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单中找不到任务：%s" % "、".join(missing)}}
-            if before:
-                if before in want:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "插前目标 %s 不能与被重排任务同名" % before}}
-                if before not in first_row:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "找不到插前目标任务：%s" % before}}
-                if before in cur or before in done or before in failed:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务 %s 已在运行或已结束，不能插在它前面" % before}}
-                # 与 queuectl._REMOTE_REORDER 同口径：复用唯一 list_dep_marks + merge_dep_state 拦截未完成依赖插前
-                d_done, d_failed, d_pending = _collect_disk_deps(
-                    project, root, jobs, parsed, cur, done, failed, p.get("peer_queues"), worker_home=self.worker_home,
-                )
-                dep_idx = _merge_dep_state(
-                    p.get("board_done"), p.get("board_failed"), p.get("board_pending"),
-                    d_done, d_failed, d_pending, worker_home=self.worker_home,
-                )
-                dep_blocked = []
-                for n in names:
-                    for dp, dn, anyok in _dep_keys_full(first_row[n][1], project):
-                        st = dep_idx.get((dp, dn))
-                        satisfied = (st == "done") or (anyok and st == "failed")
-                        if not satisfied:
-                            dep_blocked.append(n)
-                            break
-                if dep_blocked:
-                    return {
-                        "ok": False, "rc": 2,
-                        "data": {
-                            "ok": False, "code": 400,
-                            "error": "被重排任务 %s 带有未完成的 after=/afterany= 依赖，禁止使用 --before 插到 %s 前面（防止逆序阻塞或成环）" % ("、".join(dep_blocked), before),
-                        },
-                    }
-            drop_idx = {idx for idx, nm, _, _ in parsed if nm in want}
-            moved_lines = [first_row[n][2] for n in names]
-            raw_lines = txt.splitlines()
-            if before:
-                out_lines: List[str] = []
-                inserted = False
-                for i, l in enumerate(raw_lines):
-                    if i in drop_idx:
-                        continue
-                    if not inserted and i == first_row[before][0]:
-                        out_lines.extend(moved_lines)
-                        inserted = True
-                    out_lines.append(l)
-                if not inserted:
-                    out_lines.extend(moved_lines)
-            else:
-                out_lines = [l for i, l in enumerate(raw_lines) if i not in drop_idx] + moved_lines
-            new_txt = "\n".join(out_lines) + ("\n" if out_lines else "")
-            cyc = _check_cycle(new_txt, project, done, failed, cur, worker_home=self.worker_home)
-            if cyc:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "重排后依赖成环，已拒绝落盘：%s" % cyc}}
-            changed = new_txt != txt
-            if changed:
-                _write_atomic(jp, new_txt)
-        return {"ok": True, "rc": 0, "data": {"ok": True, "changed": changed, "total": len(_parse_queue_lines(new_txt))}}
-
-    def _op_queue_extract(self, p: dict) -> dict:
-        root, jobs, names = p["root"], p["jobs"], p.get("names") or []
-        if p.get("cut"):
-            # 锁内剪行只用于算力池共享清单（#581），池里不能有出站 Agent 主机：不认的参数不静默当只读预检
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "Agent 主机上没有算力池共享清单，不支持剪行"}}
-        jp = _safe_join(root, jobs)
-        if not jp or not os.path.isfile(jp):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "源清单文件不存在：%s" % (jp or jobs)}}
-        with self._file_lock(jp + ".lock"):
-            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-                txt = fh.read()
-            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
-            cur, done, failed = _read_queue_state(st_dir)
-            busy = [n for n in names if n in cur]
-            if busy:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "源任务正在运行中，禁止挪行：%s" % "、".join(busy)}}
-            ended = [n for n in names if n in done or n in failed]
-            if ended:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "源任务已结束（.done/.failed），不能挪行：%s" % "、".join(ended)}}
-            parsed = _parse_queue_lines(txt)
-            by_name = {}
-            for _, nm, _, raw in parsed:
-                by_name.setdefault(nm, raw.strip())
-            missing = [n for n in names if n not in by_name]
-            if missing:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "源清单中找不到任务：%s" % "、".join(missing)}}
-            lines = [by_name[n] for n in names]
-            d_done, d_failed, d_pending = _collect_disk_deps(
-                p.get("project") or "", root, jobs, parsed, cur, done, failed,
-                p.get("peer_queues"), worker_home=self.worker_home,
-            )
-        return {
-            "ok": True, "rc": 0,
-            "data": {
-                "ok": True, "lines": lines, "done": sorted(done), "failed": sorted(failed),
-                "disk_done": [list(x) for x in d_done],
-                "disk_failed": [list(x) for x in d_failed],
-                "disk_pending": [list(x) for x in d_pending],
-            },
-        }
-
-    def _op_queue_par(self, p: dict) -> dict:
-        root, jobs, project, par = p["root"], p["jobs"], p["project"], int(p["par"])
-        jp = _safe_join(root, jobs)
-        if not jp or not os.path.isfile(jp):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
-        with self._file_lock(jp + ".lock"):
-            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-                txt = fh.read()
-            m = PAR_RE.search(txt or "")
-            old_par = max(1, int(m.group(1))) if m else 1
-            raw_lines = (txt or "").splitlines()
-            replaced = False
-            for i, line in enumerate(raw_lines):
-                if PAR_RE.match(line):
-                    raw_lines[i] = PAR_ASSIGN_RE.sub("par=%d" % par, line, count=1)
-                    replaced = True
-                    break
-            if not replaced:
-                raw_lines.insert(0, "# labmon: par=%d" % par)
-            new_txt = "\n".join(raw_lines) + "\n"
-            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
-            cur, done, failed = _read_queue_state(st_dir)
-            cyc = _check_cycle(new_txt, project, done, failed, cur, worker_home=self.worker_home)
-            if cyc:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "调整并行数后依赖成环或窗口死锁，已拒绝落盘：%s" % cyc}}
-            _write_atomic(jp, new_txt)
-        return {"ok": True, "rc": 0, "data": {"ok": True, "old_par": old_par, "par": par}}
-
-    def _op_queue_read_env(self, p: dict) -> dict:
-        root, jobs = p["root"], p["jobs"]
-        env_rel = re.sub(r"\.txt$", ".env", jobs)
-        ep = _safe_join(root, env_rel)
-        if not ep or not os.path.isfile(ep):
-            return {"ok": True, "rc": 0, "data": {"ok": True, "exists": False, "text": ""}}
-        with open(ep, "r", encoding="utf-8", errors="replace") as fh:
-            txt = fh.read()
-        return {"ok": True, "rc": 0, "data": {"ok": True, "exists": True, "text": txt}}
-
-    def _op_queue_new(self, p: dict) -> dict:
-        root, jobs = p["root"], p["jobs"]
-        jobs_text, env_text = p.get("jobs_text", ""), p.get("env_text", "")
-        data_root = p.get("data_root")
-        user_root_prefix = p.get("user_root_prefix")
-        user_fence = p.get("user_fence")
-        user_fence_child = bool(p.get("user_fence_child"))
-        ext_runs = p.get("external_runs")
-        if not os.path.isdir(root):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单目录不存在：%s（请先确认项目目录已初始化）" % root}}
-        real_root = os.path.realpath(os.path.expanduser(root))
-        if not os.path.isfile(os.path.join(self.worker_home, "worker", "pure.py")):
-            self.ensure_bundle()
-        bad_root = _sensitive_root_reason(real_root, worker_home=self.worker_home)
-        if bad_root:
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": bad_root}}
-        if isinstance(user_fence, str) and user_fence.strip():
-            if not _user_fence_inside(root, user_fence, require_child=user_fence_child, worker_home=self.worker_home):
-                rf = os.path.realpath(_expand(user_fence.strip()))
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "清单目录真实路径越出你的受控用户目录 %s（请检查是否存在指向他人目录的符号链接）" % rf}}
-        if data_root and not _safe_inside_projects(data_root, root, user_root_prefix=user_root_prefix, worker_home=self.worker_home):
-            dr_disp = _expand(data_root).rstrip("/\\")
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "独立主机须在 %s/projects/<项目>/（公共独立机普通用户在 %s/users/<账号>/projects/<项目>/）下创建清单，避免污染原代码仓库（如确需原地运行，可开启 allow_outside_root）" % (dr_disp, dr_disp)}}
-        final_state, final_logs = None, None
-        if isinstance(ext_runs, dict) and ext_runs.get("data_root"):
-            if _safe_inside_projects(ext_runs["data_root"], root, user_root_prefix=user_root_prefix, worker_home=self.worker_home):
-                env_text = ext_runs.get("fallback_env_text", env_text)
-                final_state = ext_runs.get("fallback_state")
-                final_logs = ext_runs.get("fallback_logs")
-            else:
-                dr_exp = _expand(ext_runs["data_root"])
-                run_base = os.path.join(dr_exp, "runs", ext_runs["project"], ext_runs["slug"])
-                try:
-                    env_text, final_state, final_logs = _rewrite_queue_env(
-                        env_text,
-                        os.path.join(run_base, "state"),
-                        os.path.join(run_base, "logs"),
-                        worker_home=self.worker_home,
-                    )
-                except RuntimeError as e:
-                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": str(e)}}
-        jp = _safe_join(root, jobs)
-        ep = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
-        if not jp or not ep:
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "清单路径非法"}}
-        parent = os.path.dirname(jp)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with self._file_lock(jp + ".lock"):
-            if os.path.exists(jp):
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "清单文件已存在，禁止覆盖：%s" % jp}}
-            if os.path.exists(ep):
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "配套 .env 文件已存在，禁止覆盖：%s" % ep}}
-            _write_atomic(ep, env_text)
-            _write_atomic(jp, jobs_text)
-        data: Dict[str, Any] = {"ok": True, "jobs_path": jp, "env_path": ep}
-        if final_state:
-            data["queue_state"] = final_state
-        if final_logs:
-            data["queue_logs"] = final_logs
-        return {"ok": True, "rc": 0, "data": data}
-
-    def _op_queue_rollback_new(self, p: dict) -> dict:
-        root, jobs = p["root"], p["jobs"]
-        for rel in (jobs, re.sub(r"\.txt$", ".env", jobs)):
-            target = _safe_join(root, rel)
-            if target and os.path.isfile(target):
-                try:
-                    os.unlink(target)
-                except OSError:
-                    pass
-        return {"ok": True, "rc": 0, "data": {"ok": True}}
-
-    def _op_queue_kill(self, p: dict) -> dict:
-        wh = _expand(p.get("worker_home") or self.worker_home)
-        req = p.get("req") if isinstance(p.get("req"), dict) else {}
-        hdir = os.path.join(wh, "hosts", self.host_id)
-        os.makedirs(hdir, exist_ok=True)
-        kp = os.path.join(hdir, "kills.json")
-        with self._file_lock(kp + ".lock"):
-            cur = []
-            if os.path.exists(kp):
-                try:
-                    with open(kp, "r", encoding="utf-8") as fh:
-                        raw = json.loads(fh.read() or "[]")
-                    if isinstance(raw, list):
-                        cur = raw
-                except (OSError, ValueError):
-                    cur = []
-            key = (req.get("project"), req.get("name"), req.get("pid"))
-            dup = any(isinstance(x, dict) and (x.get("project"), x.get("name"), x.get("pid")) == key for x in cur)
-            if not dup:
-                cur.append(req)
-                _write_atomic(kp, json.dumps(cur, ensure_ascii=False))
-        return {"ok": True, "rc": 0, "data": {"ok": True, "dedup": dup, "path": kp}}
-
-    def _op_job_log(self, p: dict) -> dict:
-        root, jobs, job = p.get("root", ""), p.get("jobs", ""), str(p.get("job") or "").strip()
-        if not job or job in (".", "..") or NAME_RE.search(job):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "任务名非法"}}
-        lines_n = max(1, min(int(p.get("lines") or 200), 1000))
-        max_bytes = max(1024, min(int(p.get("max_bytes") or JOB_LOG_MAX_BYTES), JOB_LOG_MAX_BYTES))
-        root_real = os.path.realpath(os.path.expanduser(root))
-        jp = _safe_join(root_real, jobs)
-        if not jp or not os.path.isfile(jp):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % jobs}}
-        # 强制核对 job 属于目标清单正文或该清单专属 QUEUE_STATE，防止同 root 共用 QUEUE_LOGS 时跨项目越权读日志
-        allowed_jobs = set()
-        try:
-            with open(jp, "r", encoding="utf-8", errors="replace") as jfh:
-                for _, nm, _, _ in _parse_queue_lines(jfh.read()):
-                    allowed_jobs.add(nm)
-        except OSError:
-            pass
-        eff_dr = p.get("data_root") or self.data_root
-        ext_run_real = None
-        ext_run_rel = p.get("ext_run_rel")
-        if eff_dr and ext_run_rel:
-            rel_parts = [x for x in str(ext_run_rel).replace("\\", "/").split("/") if x and x != "."]
-            if rel_parts and ".." not in rel_parts and rel_parts[0] == "runs" and len(rel_parts) >= 3:
-                runs_base = os.path.realpath(os.path.join(_expand(eff_dr), "runs"))
-                cand_run = os.path.realpath(os.path.join(_expand(eff_dr), *rel_parts))
-                try:
-                    if cand_run != runs_base and os.path.commonpath((runs_base, cand_run)) == runs_base:
-                        ext_run_real = cand_run
-                except ValueError:
-                    pass
-
-        def _dir_allowed(d: str) -> bool:
-            try:
-                if os.path.commonpath((root_real, d)) == root_real:
-                    return True
-            except ValueError:
-                pass
-            if ext_run_real:
-                try:
-                    if d != ext_run_real and os.path.commonpath((ext_run_real, d)) == ext_run_real:
-                        return True
-                except ValueError:
-                    pass
-            return False
-
-        st_dir = os.path.realpath(self._env_var(root_real, jobs, "QUEUE_STATE", "results/_queue"))
-        if _dir_allowed(st_dir):
-            cur_j, done_j, fail_j = _read_queue_state(st_dir)
-            allowed_jobs |= cur_j | done_j | fail_j
-        if job not in allowed_jobs:
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "任务 %s 不属于清单 %s，拒绝读取日志" % (job, jobs)}}
-        logs_dir = os.path.realpath(self._env_var(root_real, jobs, "QUEUE_LOGS", "results/_logs"))
-        if not _dir_allowed(logs_dir):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "QUEUE_LOGS 越出队列目录边界"}}
-        lf = os.path.realpath(os.path.join(logs_dir, job + ".log"))
-        try:
-            if os.path.commonpath((logs_dir, lf)) != logs_dir:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "日志文件路径越界"}}
-        except ValueError:
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "日志文件路径越界"}}
-        if not os.path.isfile(lf):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "任务日志不存在：%s.log" % job}}
-        with open(lf, "rb") as fh:
-            fh.seek(0, 2)
-            sz = fh.tell()
-            fh.seek(max(0, sz - max_bytes))
-            raw = fh.read().decode("utf-8", "replace")
-        if sz > max_bytes and "\n" in raw:
-            raw = raw.split("\n", 1)[1]
-        ls = raw.splitlines()[-lines_n:]
-        return {"ok": True, "rc": 0, "data": {"ok": True, "path": lf, "size": sz, "truncated": sz > max_bytes, "lines": ls}}
 
     # ---------------- 主循环：双线程协作 + 退避重连 + 休眠唤醒检测 ----------------
     def _poll_loop(self) -> None:

@@ -607,6 +607,7 @@ def job_key(name, project):
 # 清单声明的并行数 `# labmon: par=N`（list_par，#147）与 worker 单条清单并行上限
 PAR_RE = re.compile(r"^[ \t]*#[ \t]*labmon:.*?(?<![\w-])par=(\d+)", re.M)
 PAR_MAX = 32
+NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def list_par(text, max_par=PAR_MAX):
@@ -616,15 +617,21 @@ def list_par(text, max_par=PAR_MAX):
     return min(int(max_par), max(1, int(m.group(1)))) if m else 1
 
 
-def parse_jobs(text):
-    """解析清单正文为 [(名称, 原始命令含行尾提示)]（唯一实现，#706）：跳过空行、# 注释行与没有 | 的行。
-    worker 与 Colab batch --jobs 共用。"""
+def parse_job_lines(text):
+    """解析清单正文中所有有效任务行（唯一实现，#725）：跳过空行、# 注释行与没有 | 的行。
+    返回 [(行下标, 任务名, 原始命令含行尾提示, 原始整行), ...]，供 parse_jobs 与 worker.ops 共用。"""
     out = []
-    for line in (text or "").splitlines():
+    for idx, line in enumerate((text or "").splitlines()):
         if line.strip() and not line.lstrip().startswith("#") and "|" in line:
             name, cmd = line.split("|", 1)
-            out.append((name.strip(), cmd))
+            out.append((idx, name.strip(), cmd, line))
     return out
+
+
+def parse_jobs(text):
+    """解析清单正文为 [(名称, 原始命令含行尾提示)]（唯一实现，#706）：直接委托 parse_job_lines。
+    worker 与 Colab batch --jobs 共用。"""
+    return [(nm, cmd) for _, nm, cmd, _ in parse_job_lines(text)]
 
 
 def job_body(cmd):

@@ -78,7 +78,7 @@ def _strip_docstrings(src: str) -> str:
 def remote_source(entries: Tuple[str, ...] = _RELAY_ENTRIES) -> str:
     """送到远端的源码：从 entries（缺省 relay_probe / relay_signal）出发，按引用自动收齐 labmon_ephemeral 里用到的函数、常量与模块。
 
-    直接用 inspect.getsource 取现成实现（同 queuectl._REMOTE_NEW 的做法），不另写一份；Python 3.8+ 标准库。
+    直接用 inspect.getsource 取现成实现，不另写一份；Python 3.8+ 标准库。
     """
     funcs: Dict[str, str] = {}
     consts: Dict[str, Any] = {}

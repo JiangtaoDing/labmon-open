@@ -124,6 +124,8 @@ labmon/config.py        读取并补全 monitor.toml 与用户级主机清单（
                         改主机清单（HOSTS_LOCK 下读 → 改 → 校验 → 写）；缺省端口 PORT、worker 存活判定 STALE_S
 labmon/caps.py          唯一主机能力模型（host_caps / caps_of_entry / host_runtime）、功能需求声明（FEATURE_NEEDS / supports）、
                         服务端统一展示标签生成（host_tags）与标准能力档案夹具（CAP_PROFILES）
+labmon/link.py          统一主机传输适配层（Link / SSHLink / AgentLink / PushLink / link_for / needs_lan / ensure_lan），
+                        消费 caps.host_caps(h).link 分发拉取、推送与受控队列操作（调用 worker/ops.py）
 labmon/state.py         本机状态目录与纯文件状态的底层读写：JSON（load_json / save_json，write_atomic 整文件覆盖）、低频 JSONL（parse_rows / load_rows / iter_rows / read_rows_since / cached_rows / append_rows）、全局快照 snapshot()；状态根目录 state_root 与状态目录 state_dir（保持 Python 3.8 兼容）
 labmon/store.py         内置 SQLite（WAL）混合存储层（零第三方依赖，#511）：统一承载服务端高频热表 events / hostlog / usage / history 的索引读写、去重裁剪、流式 2 路归并、旧 JSONL 一次性无损迁移与 sqlite3.backup() 在线一致冷备/恢复
 labmon/records.py       记录：事件、平台操作、配置改动的写入（log_events）与按条件读取（records，底层走 store.py 索引与归并）；事件种类表 EVENT_KINDS / EVENT_CATS；页面改动给会话的消息 tell / told（tell.jsonl）
@@ -154,7 +156,7 @@ labmon/lease.py         服务租约：每个 worker_home 下一份，只有主�
 labmon/backup.py        冷备与恢复：打包状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出）与主机清单（不含秘密），笔记本经 API 取、留 14 份，labmon server restore 验库后恢复并兼容旧纯 JSONL 冷备自动迁移
 labmon/hostcheck.py     看板服务跑在 WSL 里时体检所在的 Windows 机（待装更新、待重启、开机时长、内存、隧道），到时推提醒；总览的「看板服务」小卡（labmon hostcheck）
 labmon/labmon_worker.py 服务器端队列执行器的入口脚本（调用同目录的 worker/ 包，见 docs/worker.md）
-labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
+labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）
 labmon/renew.py         自用主机的预备续租，以及续租后拉起 worker、放行；运行中任务的预计结束 eta_of（续租与借用的截止判断共用）
 labmon/depchain.py      下游依赖链空等的提醒（dep_blocked:）：上游滞留在受阻车道、项目能用的别的主机空着时，建议拆进共享清单（池或同盘域 domain）

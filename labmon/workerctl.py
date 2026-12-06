@@ -34,7 +34,8 @@ from . import agent as AG
 from . import caps as CP
 from . import lan as L
 from . import lease as LS
-from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_entry, is_other_private_host, is_pool_id, is_shared_host, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
+from . import link as LK
+from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_entry, is_other_private_host, is_pool_id, is_shared_host, pool_home, resolve_pool, shell_path, user_hosts
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -72,13 +73,13 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
     non_admin = who is not None and getattr(who, "role", None) != "admin"
     if any(str(h["id"]) == hid for h in act):
         h0 = host_conf(hid)
-        if not fallback_peers or is_standalone(h0):
+        if not fallback_peers or CP.host_caps(h0).home[0] == "local":
             return [h0]
         key = home_key(h0)
         rest = [
             x for x in act
             if str(x["id"]) != hid
-            and not is_standalone(x)
+            and CP.host_caps(x).home[0] != "local"
             and not is_other_private_host(x, who)
             and (not non_admin or U.may_host(who, str(x["id"])))
         ]
@@ -94,7 +95,7 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
         if home is None:
             raise ConfigError("主机清单里没有可用主机：算力池的登记没有地方放")
     old_h = next((h for h in all_hosts() if str(h["id"]) == str(hid)), None)
-    if old_h and is_standalone(old_h):
+    if old_h and CP.host_caps(old_h).home[0] == "local":
         raise ConfigError(f"{hid} 是独立主机且已不在用，没有共享盘代办主机：它的登记现在动不了")
     key = home_key(old_h) if old_h else (("shared", home.rstrip("/")) if isinstance(home, str) else home)
     cands, rest = [], [x for x in act if not is_other_private_host(x, who)]
@@ -206,7 +207,8 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
         cands = [h]
 
     h0 = cands[0]
-    if not want_pool and is_standalone(h0):
+    h0_caps = CP.host_caps(h0)
+    if not want_pool and h0_caps.home[0] == "local":
         root = h0["data_root"].rstrip("/")
         proj_rel: str | None = None
         proj_base: str | None = None
@@ -217,7 +219,7 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
                 proj_base = base if base.endswith("/projects") else f"{base}/projects"
             else:
                 proj_rel = f"users/{who.name}/projects"
-        if is_agent(h0):
+        if h0_caps.link == "agent":
             return AG.project_init(h0, name, proj_rel=proj_rel, proj_base=proj_base)
         rq = shell_path(root)
         if proj_base:
@@ -303,7 +305,7 @@ def override_each(action: str, kind: str, target: str | None, hosts: list[str], 
     out = []
     for hid in hosts:
         h = host_conf(hid)
-        if is_agent(h):
+        if LK.link_for(h).kind == "agent":
             out.append(AG.override_one(h, action, kind, target, until=until, now=now, at=at, keep=keep, once=once, by=by, expect_by=expect_by))
             continue
         w = f"env {CP.host_env_sh(h)} {shlex.quote(h['python'])} {shell_path(h['worker_home'].rstrip('/') + '/labmon_worker.py')}"
@@ -428,7 +430,7 @@ def stop_managed_worker(h: dict, reason: str, *, ssh_fn=None, timeout: float | N
     - peer worker 仍见 hosts/<id>/stopped 存在，停机期间不会误当在用 peer。"""
     LS.need(f"停用受管 worker（{reason}）")
     hc = host_defaults(dict(h))
-    if ssh_fn is None and is_agent(hc):
+    if ssh_fn is None and LK.link_for(hc).kind == "agent":
         return AG.stop_managed_worker(hc, reason)
     hid = str(hc["id"])
     we = CP.host_env_sh(hc)
@@ -453,7 +455,7 @@ def _cleanup_candidates(hid: str, *, home: str | None = None, skip=(), target: d
     skip_ids = {str(x) for x in skip}
     act = [h for h in active_hosts() if str(h["id"]) not in skip_ids]
     known_h = next((h for h in all_hosts() if str(h["id"]) == str(hid)), None)
-    if known_h and is_standalone(known_h):
+    if known_h and CP.host_caps(known_h).home[0] == "local":
         me = next((h for h in act if str(h["id"]) == str(hid)), None)
         wh = home or known_h["worker_home"]
         cands = [me] if me is not None else []
@@ -490,7 +492,7 @@ def clear_stopped(hid: str, *, home: str | None = None, skip=(), ssh_fn=None, ta
     cmd = f"rm -f {sf}"
     last_err = ""
     for cand in cands:
-        if ssh_fn is None and is_agent(cand):
+        if ssh_fn is None and LK.link_for(cand).kind == "agent":
             ok, msg = AG.clear_stopped(cand)
             if ok:
                 return True, msg
@@ -532,7 +534,7 @@ def clear_overrides(hid: str, *, home: str | None = None, borrow_only: bool = Fa
         )
     last_err = ""
     for c in cands:
-        if ssh_fn is None and is_agent(c):
+        if ssh_fn is None and LK.link_for(c).kind == "agent":
             ok, msg = AG.clear_overrides(c, borrow_only=borrow_only, clear_queues=clear_queues)
             if ok:
                 return True, msg
@@ -644,7 +646,7 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
         rc, out, via_id, wt, wname = 255, "", str(ordered[0]["id"]), None, None
         for cand in ordered:
             via_id = str(cand["id"])
-            if ssh_fn is None and is_agent(cand):
+            if ssh_fn is None and LK.link_for(cand).kind == "agent":
                 r = AG.reset_hist(cand, project, tag=tag, name=name)
                 rc, wt, wname, out = r["rc"], r["t"], r["name"], r["out"]
                 if rc == 0 or rc != 255:
@@ -676,10 +678,12 @@ def _check_standalone_root(h: dict, root: str, *, who=None) -> str | None:
     - 始终执行敏感系统目录、根目录、.. 与控制字符校验；
     - 未开 allow_outside_root 时（以及个人共享独立机上的非机主，含被共享管理员，绝不受机主 allow_outside_root 豁免），
       若 data_root 与 root 均为明确路径（或本机无 ssh 可展开）则校验位于合法项目边界内；远端含 ~ 的另由远端 worker 经 realpath 校验。"""
-    if not is_standalone(h):
+    hcaps = CP.host_caps(h)
+    if hcaps.home[0] != "local":
         return None
     from .worker import pure as _WP
-    if not h.get("ssh") and not is_agent(h):
+    is_local_stub = hcaps.link == "ssh" and not h.get("ssh")
+    if is_local_stub:
         import os as _os
         rt = _os.path.expanduser(root)
     else:
@@ -693,7 +697,7 @@ def _check_standalone_root(h: dict, root: str, *, who=None) -> str | None:
     if not dr:
         return None
     urp = h.get("user_root_prefix")
-    if not h.get("ssh") and not is_agent(h):
+    if is_local_stub:
         import os as _os
         dr = _os.path.expanduser(dr)
         urp_eff = _os.path.expanduser(str(urp)) if isinstance(urp, str) and urp.strip() else None
@@ -734,12 +738,13 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
             return 2, bad
     user_fence = opts.pop("user_fence", None)
     user_fence_child = bool(opts.pop("user_fence_child", False))
-    if is_agent(h):
+    h_caps = CP.host_caps(h)
+    if h_caps.link == "agent":
         rc, out = AG.worker_run_out(h, sub, args, gpus=gpus, user_fence=user_fence, user_fence_child=user_fence_child, **opts)
         if sub == "rm" and rc == 0 and len(args) == 2:
             from . import queuectl as QCTL
             QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"))
-        elif sub == "add" and rc == 0 and len(args) == 2 and not is_standalone(h):
+        elif sub == "add" and rc == 0 and len(args) == 2 and h_caps.home[0] != "local":
             from . import queuectl as QCTL
             QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
         return rc, out
@@ -853,7 +858,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     if sub == "rm" and rc == 0 and len(args) == 2:
         from . import queuectl as QCTL
         QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"))
-    elif sub == "add" and rc == 0 and len(args) == 2 and not is_standalone(h):
+    elif sub == "add" and rc == 0 and len(args) == 2 and h_caps.home[0] != "local":
         from . import queuectl as QCTL
         QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
     return rc, out

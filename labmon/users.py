@@ -1089,7 +1089,6 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
     from . import exthost as EH
     EH.cleanup_user_private_hosts(k, by)
     if auto_hosts:
-        from . import lan as L
         from . import lease as LS
         from . import overview as O
         from . import workerctl as W
@@ -1102,11 +1101,13 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
                     stop_fn(h)
                 except Exception:  # noqa: BLE001 — 停 worker 失败不阻塞删账号
                     pass
-            elif hid in snap_up and LS.primary() and (not h.get("ssh") or L.check()["ok"]):
-                try:
-                    W.stop_managed_worker(h, "account_removed", timeout=10)
-                except Exception:  # noqa: BLE001 — 停 worker 失败不阻塞删账号
-                    pass
+            elif hid in snap_up and LS.primary():
+                from . import link as LK
+                if LK.ensure_lan(h)["ok"]:
+                    try:
+                        W.stop_managed_worker(h, "account_removed", timeout=10)
+                    except Exception:  # noqa: BLE001 — 停 worker 失败不阻塞删账号
+                        pass
     _log(f"{by} 删了账号 {k}（连同它的会话与令牌）")
     return f"删了账号 {k}，它的会话与令牌都已失效"
 

@@ -674,17 +674,20 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         blk = WP.par_window_blocks([("proj-a", ["a", "b", "c", "d"], {"b": [("proj-a", "d")], "c": [("proj-a", "d")]}, 2)],
                                    {("proj-a", n) for n in ("a", "b", "c", "d")})
         self.assertTrue(blk)
-        # 核对 labmon_agent._check_cycle 同样拒绝（共享 worker.pure 与离线 fallback 均一致）
-        cyc = LA._check_cycle(txt, "proj-a", set(), set(), set())
+        # 核对唯一实现 worker.ops.check_cycle 与 Agent execute_op("queue_add") 一致拒绝
+        from labmon.worker import ops as WOPS
+        cyc = WOPS.check_cycle(txt, "proj-a", set(), set(), set())
         self.assertIsNotNone(cyc)
         self.assertIn("并行窗口 par=2 被占满", cyc)
-        self.assertEqual(
-            LA._par_window_blocks_fallback(
-                [("proj-a", ["a", "b", "c", "d"], {"b": [("proj-a", "d")], "c": [("proj-a", "d")]}, 2)],
-                {("proj-a", n) for n in ("a", "b", "c", "d")},
-            ),
-            blk,
-        )
+        qroot = self.work_dir / "projects" / "proj-win"
+        qroot.mkdir(parents=True, exist_ok=True)
+        (qroot / "q.txt").write_text("# labmon: par=2\na|echo a\nb|echo b # after=d\nc|echo c # after=d\n", encoding="utf-8")
+        r_add = self.agent.execute_op("queue_add", {
+            "root": str(qroot), "jobs": "q.txt", "project": "proj-a",
+            "items": [{"name": "d", "line": "d|echo d"}],
+        })
+        self.assertFalse(r_add["ok"])
+        self.assertIn("并行窗口 par=2 被占满", (r_add.get("data") or {}).get("error", ""))
 
     def test_worker_home_change_invalidates_put_sig_and_syncs_sched(self):
         """P1 回归：外部机修改 data_root 切换 worker_home 后，必须使旧 _put_sig 失效并在新目录落盘 sched.json。"""
@@ -906,8 +909,8 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertTrue((u_proj / "code").is_dir())
         self.assertTrue((u_proj / "runs").is_dir())
 
-        # 在该受控用户项目目录下通过 _op_queue_new 新建清单应放行
-        qn = self.agent._op_queue_new({
+        # 在该受控用户项目目录下通过 execute_op("queue_new") 新建清单应放行
+        qn = self.agent.execute_op("queue_new", {
             "root": str(u_proj),
             "jobs": "queues/train.txt",
             "jobs_text": "",
@@ -917,7 +920,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertTrue(qn["ok"], qn)
         self.assertTrue((u_proj / "queues" / "train.txt").is_file())
         # 越界到 users/alice 根目录本身应被拦截
-        qn_bad = self.agent._op_queue_new({
+        qn_bad = self.agent.execute_op("queue_new", {
             "root": str(self.work_dir / "users" / "alice"),
             "jobs": "queues/bad.txt",
             "jobs_text": "",
@@ -926,11 +929,11 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         })
         self.assertFalse(qn_bad["ok"])
 
-        # 显式主机级 user_root_prefix 同步在 _op_queue_new 中放行并拦截越界
+        # 显式主机级 user_root_prefix 同步在 queue_new 中放行并拦截越界
         urp_tmpl = str(self.work_dir / "team" / "{user}")
         custom_proj = self.work_dir / "team" / "alice" / "projects" / "exp-c"
         custom_proj.mkdir(parents=True, exist_ok=True)
-        qn_urp = self.agent._op_queue_new({
+        qn_urp = self.agent.execute_op("queue_new", {
             "root": str(custom_proj),
             "jobs": "queues/run.txt",
             "jobs_text": "",
@@ -941,7 +944,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertTrue(qn_urp["ok"], qn_urp)
         other_dir = self.work_dir / "other" / "alice"
         other_dir.mkdir(parents=True, exist_ok=True)
-        qn_urp_bad = self.agent._op_queue_new({
+        qn_urp_bad = self.agent.execute_op("queue_new", {
             "root": str(other_dir),
             "jobs": "queues/bad.txt",
             "jobs_text": "",
@@ -956,7 +959,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         bob_victim.mkdir(parents=True, exist_ok=True)
         alice_alias = self.work_dir / "users" / "alice" / "projects" / "alias"
         alice_alias.symlink_to(bob_victim)
-        qn_sym = self.agent._op_queue_new({
+        qn_sym = self.agent.execute_op("queue_new", {
             "root": str(alice_alias),
             "jobs": "queues/hijack.txt",
             "jobs_text": "",
@@ -1021,10 +1024,10 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         got_names = []
         orig_req = self.agent.http.request
 
-        def spy_req(method, path, body=None, timeout=30.0):
+        def spy_req(method, path, body=None, timeout=30.0, **kw):
             if path == "/api/agent/sync":
                 got_names.extend([r["name"] for r in (body.get("usage") or [])])
-            return orig_req(method, path, body=body, timeout=timeout)
+            return orig_req(method, path, body=body, timeout=timeout, **kw)
 
         with mock.patch.object(self.agent.http, "request", side_effect=spy_req):
             ok1, _ = self.agent.sync_once()
@@ -1106,20 +1109,16 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         c_cross, d_cross = self._req("GET", f"/api/queue/log?project=proj-alice-log&jobs=queues/alice.txt&job=b1&host=ag-node&root={shared_root}", token=alice_tok)
         self.assertEqual(c_cross, 403, d_cross)
 
-        # SSH 远端脚本 _REMOTE_JOB_LOG 同口径校验：拒绝不属于该清单的 b1，放行 a1
+        # SSH 通道经唯一 link.build_ssh_ops_invocation + worker.ops 同口径校验：拒绝不属于该清单的 b1，放行 a1
         import subprocess, sys
-        p_deny = subprocess.run(
-            [sys.executable, "-c", QCTL._REMOTE_JOB_LOG],
-            input=json.dumps({"root": str(shared_root), "jobs": "queues/alice.txt", "job": "b1"}),
-            capture_output=True, text=True,
-        )
+        from labmon import link as LK
+        h_ssh = {"id": "ssh-log", "python": sys.executable, "worker_home": ""}
+        cmd_d, in_d = LK.build_ssh_ops_invocation(h_ssh, "job_log", {"root": str(shared_root), "jobs": "queues/alice.txt", "job": "b1"})
+        p_deny = subprocess.run(["bash", "-c", cmd_d], input=in_d, capture_output=True, text=True)
         self.assertNotEqual(p_deny.returncode, 0)
         self.assertEqual(json.loads(p_deny.stdout.strip())["code"], 403)
-        p_ok = subprocess.run(
-            [sys.executable, "-c", QCTL._REMOTE_JOB_LOG],
-            input=json.dumps({"root": str(shared_root), "jobs": "queues/alice.txt", "job": "a1"}),
-            capture_output=True, text=True,
-        )
+        cmd_o, in_o = LK.build_ssh_ops_invocation(h_ssh, "job_log", {"root": str(shared_root), "jobs": "queues/alice.txt", "job": "a1"})
+        p_ok = subprocess.run(["bash", "-c", cmd_o], input=in_o, capture_output=True, text=True)
         self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
 
     def test_first_sync_respects_byte_budget_and_shrinks_on_413(self):
@@ -1565,12 +1564,12 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         (lg_dir / "donejob.log").write_text("line1\ndone_ok\n", encoding="utf-8")
 
         # 1. queue_extract 必须认出 donejob 已完成并拒绝迁移（不可误当成 pending）
-        r_ext = self.agent._op_queue_extract({
+        r_ext = self.agent.execute_op("queue_extract", {
             "root": str(qroot), "jobs": "q.txt", "names": ["donejob"],
         })
         self.assertFalse(r_ext.get("ok"), f"已完成任务 donejob 不应被误提取：{r_ext}")
         # 2. job_log 必须从带空格的 QUEUE_LOGS 目录正确读出日志
-        r_log = self.agent._op_job_log({
+        r_log = self.agent.execute_op("job_log", {
             "root": str(qroot), "jobs": "q.txt", "job": "donejob", "lines": 20, "max_bytes": 4096,
         })
         self.assertTrue(r_log.get("ok"), r_log)
@@ -1583,8 +1582,8 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         qroot.mkdir(parents=True, exist_ok=True)
         q = qroot / "q.txt"
         q.write_text("a|echo a\nb|echo b\n", encoding="utf-8")
-        add = lambda items, **kw: self.agent._op_queue_add(dict({"root": str(qroot), "jobs": "q.txt", "project": "proj-a", "items": items}, **kw))
-        rm = lambda names, **kw: self.agent._op_queue_rm(dict({"root": str(qroot), "jobs": "q.txt", "names": names}, **kw))
+        add = lambda items, **kw: self.agent.execute_op("queue_add", dict({"root": str(qroot), "jobs": "q.txt", "project": "proj-a", "items": items}, **kw))
+        rm = lambda names, **kw: self.agent.execute_op("queue_rm", dict({"root": str(qroot), "jobs": "q.txt", "names": names}, **kw))
         r = add([{"name": "a", "line": "a|echo a"}, {"name": "c", "line": "c|echo c"}], same_ok=True)
         self.assertTrue(r.get("ok"), r)
         self.assertEqual((r["data"]["added"], r["data"]["already"]), (["c"], ["a"]))
@@ -1599,7 +1598,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         r = rm(["b", "zz"], expect={"b": "b|echo b", "zz": "zz|echo z"})
         self.assertTrue(r.get("ok"), r)
         self.assertEqual((r["data"]["removed"], r["data"]["gone"]), (["b"], ["zz"]))
-        r = self.agent._op_queue_extract({"root": str(qroot), "jobs": "q.txt", "names": ["a"], "cut": True})
+        r = self.agent.execute_op("queue_extract", {"root": str(qroot), "jobs": "q.txt", "names": ["a"], "cut": True})
         self.assertEqual(r["data"]["code"], 400, r)
         r = add([{"name": "d", "line": "d|echo d"}], restore=True)
         self.assertEqual(r["data"]["code"], 400, r)
@@ -1996,25 +1995,26 @@ class AgentTlsServerNameTest(unittest.TestCase):
             ag = LA.LabmonAgent(["http://127.0.0.1:1"], "ag-mac", "lma_test", data_root=str(dr), worker_home=str(wh))
             ag.ensure_bundle = lambda *_a, **_kw: (True, "ok")
 
-            # 0. 未同步 worker/pure.py（且独立运行无包可导入）时 fail-closed，不启用手写第二套黑名单
-            with mock.patch.object(LA, "_load_worker_pure", return_value=None):
-                r_nobundle = ag._op_queue_new({"root": str(repo), "jobs": "q.txt", "jobs_text": "", "env_text": ""})
+            # 0. 未同步 worker/ops.py（且独立运行无包可导入）时 fail-closed，不启用手写第二套黑名单
+            with mock.patch.object(LA, "_load_worker_ops", return_value=None):
+                r_nobundle = ag.execute_op("queue_new", {"root": str(repo), "jobs": "q.txt", "jobs_text": "", "env_text": ""})
             self.assertFalse(r_nobundle["ok"])
             self.assertEqual(r_nobundle["data"]["code"], 400)
-            self.assertIn("worker.pure.sensitive_root_reason", r_nobundle["data"]["error"])
+            self.assertIn("worker.ops", r_nobundle["data"]["error"])
 
-            # 安装真实的 worker/pure.py 到 worker_home/worker/
+            # 安装真实的 worker/{pure,osutil,ops}.py 到 worker_home/worker/
             (wh / "worker").mkdir(parents=True, exist_ok=True)
-            real_pure = Path(LA.__file__).resolve().parent / "worker" / "pure.py"
-            (wh / "worker" / "pure.py").write_text(real_pure.read_text(encoding="utf-8"), encoding="utf-8")
+            real_wdir = Path(LA.__file__).resolve().parent / "worker"
+            for fn in ("pure.py", "osutil.py", "ops.py"):
+                (wh / "worker" / fn).write_text((real_wdir / fn).read_text(encoding="utf-8"), encoding="utf-8")
 
             # 1. 敏感目录被唯一实现拦截
-            r_bad = ag._op_queue_new({"root": "/etc", "jobs": "q.txt", "jobs_text": "", "env_text": ""})
+            r_bad = ag.execute_op("queue_new", {"root": "/etc", "jobs": "q.txt", "jobs_text": "", "env_text": ""})
             self.assertFalse(r_bad["ok"])
             self.assertEqual(r_bad["data"]["code"], 400)
 
             # 2. external_runs 展开写入绝对路径
-            r_new = ag._op_queue_new({
+            r_new = ag.execute_op("queue_new", {
                 "root": str(repo),
                 "jobs": "q.txt",
                 "jobs_text": "j1 | echo ok\n",
@@ -2034,8 +2034,8 @@ class AgentTlsServerNameTest(unittest.TestCase):
             Path(exp_logs).mkdir(parents=True, exist_ok=True)
             (Path(exp_logs) / "j1.log").write_text("agent log ok\n", encoding="utf-8")
 
-            # 3. _op_job_log 仅在匹配 ext_run_rel 时放行本清单外置目录
-            r_log = ag._op_job_log({"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
+            # 3. job_log 仅在匹配 ext_run_rel 时放行本清单外置目录
+            r_log = ag.execute_op("job_log", {"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
             self.assertTrue(r_log["ok"], r_log)
             self.assertEqual(r_log["data"]["lines"], ["agent log ok"])
 
@@ -2048,7 +2048,7 @@ class AgentTlsServerNameTest(unittest.TestCase):
             (pb_lg / "other_j.log").write_text("secret\n", encoding="utf-8")
             (repo / "q.txt").write_text("", encoding="utf-8")
             (repo / "q.env").write_text(f"QUEUE_STATE={pb_st}\nQUEUE_LOGS={pb_lg}\n", encoding="utf-8")
-            r_cross = ag._op_job_log({"root": str(repo), "jobs": "q.txt", "job": "other_j", "ext_run_rel": "runs/pa/q_123456"})
+            r_cross = ag.execute_op("job_log", {"root": str(repo), "jobs": "q.txt", "job": "other_j", "ext_run_rel": "runs/pa/q_123456"})
             self.assertFalse(r_cross["ok"])
             self.assertEqual(r_cross["data"]["code"], 403)
 
@@ -2058,15 +2058,15 @@ class AgentTlsServerNameTest(unittest.TestCase):
             evil.mkdir()
             (evil / "j1.log").write_text("nope\n", encoding="utf-8")
             (repo / "q.env").write_text(f"QUEUE_STATE={dr}/runs/pa/q_123456/state\nQUEUE_LOGS={evil}\n", encoding="utf-8")
-            r_deny = ag._op_job_log({"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
+            r_deny = ag.execute_op("job_log", {"root": str(repo), "jobs": "q.txt", "job": "j1", "ext_run_rel": "runs/pa/q_123456"})
             self.assertFalse(r_deny["ok"])
             self.assertEqual(r_deny["data"]["code"], 403)
 
             # 6. Windows 含空格反斜杠路径经唯一 rewrite_queue_env 序列化为正斜杠，osutil.parse_dotenv 还原不触发 \r/\t 转义
-            from labmon.worker import osutil as WOS
+            from labmon.worker import osutil as WOS, pure as WP
             win_st = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\state"
             win_lg = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\logs"
-            env_txt, norm_st, norm_lg = LA._rewrite_queue_env("FOO=bar\nQUEUE_STATE=old\n", win_st, win_lg, worker_home=str(wh))
+            env_txt, norm_st, norm_lg = WP.rewrite_queue_env("FOO=bar\nQUEUE_STATE=old\n", win_st, win_lg)
             self.assertEqual(norm_st, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/state")
             self.assertEqual(norm_lg, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/logs")
             parsed = WOS.parse_dotenv(env_txt)

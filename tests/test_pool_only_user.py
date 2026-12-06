@@ -443,7 +443,7 @@ exclusive = true
                 return 255, "Connection timed out"
             return 0, json.dumps({"ok": True, "items": []}) + "\n"
 
-        res = QCTL._run_remote("h1", str(self.shared / "labmon"), "print('{}')", {}, ssh_fn=fake_remote_ssh)
+        res = QCTL._run_remote("h1", str(self.shared / "labmon"), "queue_ls", {"items": []}, ssh_fn=fake_remote_ssh)
         self.assertTrue(res["ok"])
         self.assertEqual(tried, ["h1", "h3"])
 
@@ -622,7 +622,7 @@ users = ["carol"]
         touched = []
         with self.assertRaises(QCTL.QueueError) as qe_fb:
             QCTL._run_remote(
-                "h1", wh, "print('{}')", {},
+                "h1", wh, "queue_ls", {"items": []},
                 ssh_fn=lambda cand, cmd, stdin="": touched.append(cand["id"]) or (255, "down"),
                 who=self.alice,
             )
@@ -651,13 +651,18 @@ users = ["carol"]
         })
         self.assertIsNone(W._check_standalone_root(h_sa, str(team_dir)))
 
-        # 真实运行 _REMOTE_NEW 远端脚本验证 USER_PREFIX_PLACEHOLDERS 注入与 resolve=True 放行
-        payload = json.dumps({
-            "root": str(team_dir), "jobs": "q1.txt", "jobs_text": "", "env_text": "QUEUE_STATE=.s\nQUEUE_LOGS=.l\n",
-            "data_root": solo_dr, "user_root_prefix": tmpl_lower,
-            "user_fence": str(self.d / "ext_team" / "alice"), "user_fence_child": False,
-        })
-        proc = subprocess.run([sys.executable, "-c", QCTL._REMOTE_NEW], input=payload, capture_output=True, text=True)
+        # 真实运行唯一实现 link.build_ssh_ops_invocation + worker.ops 验证 USER_PREFIX_PLACEHOLDERS 与 resolve=True 放行
+        from labmon import link as LK
+        cmd_new, stdin_new = LK.build_ssh_ops_invocation(
+            {"id": "pub-lower", "python": sys.executable, "worker_home": ""},
+            "queue_new",
+            {
+                "root": str(team_dir), "jobs": "q1.txt", "jobs_text": "", "env_text": "QUEUE_STATE=.s\nQUEUE_LOGS=.l\n",
+                "data_root": solo_dr, "user_root_prefix": tmpl_lower,
+                "user_fence": str(self.d / "ext_team" / "alice"), "user_fence_child": False,
+            },
+        )
+        proc = subprocess.run(["bash", "-c", cmd_new], input=stdin_new, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertTrue(json.loads(proc.stdout.strip())["ok"])
         self.assertTrue((team_dir / "q1.txt").is_file())

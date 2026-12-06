@@ -1,22 +1,21 @@
 """受控队列 API 与操作引擎（#304）：权限隔离、路径围栏、跨项目互斥、语法/环校验、远端 flock 原子读写与操作审计。
 
 底层仍以共享盘/服务器上的 .txt 清单为唯一真相源（看板重启或断网时 worker 仍可独立运行）。
-解析口径完全复用 labmon/worker/queue.py 与 labmon/worker/deps.py，SSH 复用 workerctl 共用长连接。
+解析口径完全复用 labmon/worker/pure.py 与 labmon/worker/ops.py，传输经 labmon/link.py 统一分发。
 """
 from __future__ import annotations
 
 import hashlib
-import inspect
-import json
 import re
-import shlex
 import threading
 import time
 import uuid
 
 from . import agent as AG
+from . import caps as CP
 from . import config as CF
 from . import lease as LS
+from . import link as LK
 from . import pool as PO
 from . import projects as PJ
 from . import state as ST
@@ -28,7 +27,7 @@ from .records import log_events
 from .state import snapshot
 from .worker import common as WC
 from .worker import deps as WD
-from .worker import osutil as WOS
+from .worker import ops as WOPS
 from .worker import pure as WP
 from .worker import queue as WQ
 
@@ -36,7 +35,6 @@ QUEUE_MAX_BYTES = 256 * 1024   # POST /api/queue/{add,rm,move,par,new,kill,retry
 MAX_BATCH_LINES = 500          # 单次批量追加/移除/挪行上限
 MAX_NAME_LEN = 128             # 单个任务名长度上限
 _QUEUE_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-_PAR_ASSIGN_RE = re.compile(r"(?<![\w-])par=\d+")
 
 
 class QueueError(Exception):
@@ -182,7 +180,7 @@ def _standalone_user_fence(hc: dict, who: U.Ident, desc: str) -> tuple[str, str,
             pref = WP.norm_path(expanded)
         return pref, desc, False
     dr = str(hc.get("data_root") or CF.STANDALONE_DATA_ROOT)
-    if dr.startswith("~/") and CF.is_agent(hc):
+    if dr.startswith("~/") and CP.host_caps(hc).link == "agent":
         rep = AG.reported_data_root(str(hc["id"]))
         if rep and WP.is_abs_path(rep):
             dr = rep
@@ -220,7 +218,7 @@ def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
     if pool_cfg is None and hid == WP.DOMAIN:
         pool_cfg = next(iter(domain_fence_pools(project)), None)
     hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
-    if hc and CF.is_personal_host(hc) and CF.is_standalone(hc):
+    if hc and CF.is_personal_host(hc) and CP.host_caps(hc).home[0] == "local":
         if U.is_non_owner_personal(who, hc):
             label = str(hc.get("label") or hc.get("id") or hid or "个人共享主机")
             return _standalone_user_fence(hc, who, f"个人共享主机「{label}」")
@@ -316,14 +314,8 @@ def validate_par(par) -> int:
 
 
 def rewrite_par_header(text: str, par: int) -> str:
-    """原子更新清单头部 `# labmon: par=N`（无头部则插入首行，已有则就地替换第一处匹配）。"""
-    lines = (text or "").splitlines()
-    for i, line in enumerate(lines):
-        if WC.PAR_RE.match(line):
-            lines[i] = _PAR_ASSIGN_RE.sub(f"par={par}", line, count=1)
-            return "\n".join(lines) + "\n"
-    lines.insert(0, f"# labmon: par={par}")
-    return "\n".join(lines) + "\n"
+    """原子更新清单头部 `# labmon: par=N`（直接复用 worker.ops.rewrite_par_header 唯一实现）。"""
+    return WOPS.rewrite_par_header(text, par)
 
 
 def validate_new_queue_name(jobs: str) -> str:
@@ -381,90 +373,8 @@ def build_env_text(jobs: str, base_env: str | None = None, *,
 
 def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, failed: set[str] | None = None,
                       running: set[str] | None = None) -> str | None:
-    """检查单份清单内未完成任务的 after=/afterany= 依赖是否成环（串行清单含顺序边，并行清单含窗口占满死锁判定）。
-    复用 worker.queue.parse_jobs / job_of / list_par、worker.deps.dep_keys 与 worker.pure.par_window_blocks。
-    无环返回 None，成环或窗口死锁返回清晰环路与修正提示。"""
-    done_set = set(done or ())
-    fail_set = set(failed or ())
-    run_set = set(running or ())
-    rows = WQ.parse_jobs(text or "")
-    par = WQ.list_par(text or "")
-    run_order: list[str] = []
-    wait_order: list[str] = []
-    jobs_map: dict[str, dict] = {}
-    for name, cmd in rows:
-        if name in jobs_map:
-            continue
-        if name in done_set or name in fail_set:
-            continue
-        jobs_map[name] = WQ.job_of(name, cmd)
-        if name in run_set:
-            run_order.append(name)
-        else:
-            wait_order.append(name)
-    order = run_order + wait_order
-    active = set(order)
-    adj: dict[str, list[str]] = {n: [] for n in order}
-    deps_map: dict[str, list[tuple[str, str]]] = {}
-    for n in wait_order:
-        for p, dep_n, _ in WD.dep_keys(dict(jobs_map[n], project=project)):
-            if p == project and dep_n == n:
-                return f"{n} → {n}（自依赖成环）"
-            if p == project and dep_n in active and dep_n not in adj[n]:
-                adj[n].append(dep_n)
-                deps_map.setdefault(n, []).append((p, dep_n))
-    if par <= 1:
-        for i in range(1, len(order)):
-            u, v = order[i], order[i - 1]
-            if v not in adj[u]:
-                adj[u].append(v)
-
-    def find_cycle(graph: dict[str, list[str]]) -> str | None:
-        color: dict[str, int] = {}   # 0 未访，1 栈中，2 已完成
-        stack: list[str] = []
-        pos_in_stack: dict[str, int] = {}
-
-        def dfs(u: str) -> str | None:
-            color[u] = 1
-            pos_in_stack[u] = len(stack)
-            stack.append(u)
-            for v in graph.get(u, ()):
-                c = color.get(v, 0)
-                if c == 1:
-                    cycle = stack[pos_in_stack[v]:] + [v]
-                    return " → ".join(cycle)
-                if c == 0:
-                    res = dfs(v)
-                    if res:
-                        return res
-            stack.pop()
-            pos_in_stack.pop(u, None)
-            color[u] = 2
-            return None
-
-        for n in order:
-            if color.get(n, 0) == 0:
-                res = dfs(n)
-                if res:
-                    return res
-        return None
-
-    direct = find_cycle(adj)
-    if direct:
-        return direct
-    if par > 1:
-        win_blk = WP.par_window_blocks([(project, order, deps_map, par)], {(project, n) for n in order})
-        if 0 in win_blk:
-            win, outside = win_blk[0]
-            w_adj = {n: list(vs) for n, vs in adj.items()}
-            for o in outside:
-                for w in win:
-                    if w not in w_adj[o]:
-                        w_adj[o].append(w)
-            path = find_cycle(w_adj) or f"{win[0]} → {outside[0]} → {win[0]}"
-            return (f"{path}（并行窗口 par={par} 被占满：窗口内任务 {'、'.join(win)} "
-                    f"均在等窗口外靠后的任务，请将上游行挪到前面）")
-    return None
+    """检查单份清单内未完成任务的 after=/afterany= 依赖是否成环或并行窗口占满死锁（直接复用 worker.ops.check_cycle 唯一实现）。"""
+    return WOPS.check_cycle(text, project, done=done or (), failed=failed or (), running=running or ())
 
 
 # ---------- 已登记队列解析与远端执行 ----------
@@ -914,817 +824,29 @@ def _dep_status_context(
     }
 
 
-def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=None, op: str | None = None, who=None) -> dict:
-    """经 workerctl 共用长连接（SSH 主机）或白名单结构化控制指令（Agent 主机，#402）执行远端受控队列原子操作。"""
-    run = ssh_fn or W.ssh
+def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn=None, who=None) -> dict:
+    """经统一传输适配层 link_for(cand).op(...) 执行远端受控队列原子操作（唯一实现 worker/ops.py，#690 U6 / #725）。"""
     try:
         cands = W.via_candidates(hid, home, fallback_peers=True, who=who)
     except CF.ConfigError as e:
         raise QueueError(409, str(e)) from e
-    payload = json.dumps(spec, ensure_ascii=False)
     last_err = ""
-    # 前一台连接断了（rc 255）再换下一台：断在远端已执行之后的话，下一台看到的是做过之后的清单（剪过的行“找不到”、写过的行“已存在”），
+    # 前一台连接断了（LinkTransportError）再换下一台：断在远端已执行之后的话，下一台看到的是做过之后的清单，
     # 它给的拒绝不能当成“明确没做”，带上 maybe 交给调用方按内容核（move_jobs 的 _apply）；报错文字照常，交互操作再补一句提醒
     def refused(code: int, msg: str) -> QueueError:
         if not last_err:
             return QueueError(code, msg)
         return QueueError(code, f"{msg}（先前经 {last_err.split('：')[0]} 的那次连接中途断开，可能已经做成，请先核对清单）", maybe=True)
     for cand in cands:
-        if ssh_fn is None and op and CF.is_agent(cand):
-            return AG.queue_op(cand, op, spec)
-        cmd = f"{shlex.quote(cand['python'])} -c {shlex.quote(script)}"
-        rc, out = run(cand, cmd, stdin=payload)
-        if rc == 255:
-            last_err = f"{cand['id']}：{(out or '').strip() or 'SSH 连接失败'}"
+        lk = LK.SSHLink(cand, CP.host_caps(cand)) if ssh_fn is not None else LK.link_for(cand)
+        try:
+            return lk.op(op, spec, ssh_fn=ssh_fn)
+        except LK.LinkTransportError as e:
+            last_err = e.msg
             continue
-        parsed = None
-        for ln in reversed((out or "").splitlines()):
-            ln = ln.strip()
-            if ln.startswith("{"):
-                try:
-                    d = json.loads(ln)
-                    if isinstance(d, dict) and ("ok" in d or "error" in d):
-                        parsed = d
-                        break
-                except ValueError:
-                    pass
-        if parsed is not None:
-            if parsed.get("ok"):
-                return parsed
-            code = int(parsed.get("code") or (400 if rc == 2 else 500))
-            raise refused(code, str(parsed.get("error") or out.strip() or f"远端执行失败（退出码 {rc}）"))
-        raise refused(502, f"远端执行失败（{cand['id']}，退出码 {rc}）：{(out or '').strip()[:300]}")
+        except LK.LinkError as e:
+            raise refused(e.code, e.msg) from e
     raise QueueError(502, f"无法连接目标主机或代办主机：{last_err or hid}")
-
-
-# ---------- 远端 Python 3.8+ 原子脚本 ----------
-# 远端脚本共用的清单短锁（<清单>.lock，与 worker.queue.list_lock 同一个文件）：锁不上就不改（#581：共享清单几台同时认领、收尾都在这把锁里，没锁写会把别人刚写的行冲掉）
-_LIST_LOCK_SRC = (
-    "def _list_lock(lk):\n"
-    "    try:\n"
-    "        fcntl.flock(lk, fcntl.LOCK_EX)\n"
-    "    except OSError as e:\n"
-    "        print(json.dumps({'ok': False, 'code': 503, 'error': '清单锁不上（%s），没有改动：请稍后重试' % e}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-)
-
-_REMOTE_COMMON = (
-    "import fcntl, json, os, re, sys\n"
-    "PAR_RE = re.compile(r'^[ \\t]*#[ \\t]*labmon:.*?(?<![\\w-])par=(\\d+)', re.M)\n"
-    "PAR_ASSIGN_RE = re.compile(r'(?<![\\w-])par=\\d+')\n"
-) + _LIST_LOCK_SRC + (
-    "def _env_state(root, jobs):\n"
-    "    envf = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
-    "    txt = ''\n"
-    "    if os.path.exists(envf):\n"
-    "        try:\n"
-    "            txt = open(envf, encoding='utf-8', errors='replace').read()\n"
-    "        except OSError:\n"
-    "            txt = ''\n"
-    "    rel = (parse_dotenv(txt).get('QUEUE_STATE') or '').strip() or 'results/_queue'\n"
-    "    return os.path.join(root, os.path.expanduser(rel))\n"
-    "def _soft(e, strict):\n"
-    "    # strict（锁内核对共享清单的认领，#581）：只有不存在才算没有，别的读错抛出，不把读不了当成没认领\n"
-    "    if strict and not isinstance(e, FileNotFoundError):\n"
-    "        raise e\n"
-    "def _read_state(st_dir, strict=False):\n"
-    "    cur, done, failed = set(), set(), set()\n"
-    "    cf = os.path.join(st_dir, 'current')\n"
-    "    if strict or os.path.exists(cf):\n"
-    "        try:\n"
-    "            for l in open(cf).read().splitlines():\n"
-    "                p = l.split()\n"
-    "                if p:\n"
-    "                    cur.add(p[0])\n"
-    "        except OSError as e:\n"
-    "            _soft(e, strict)\n"
-    "    try:\n"
-    "        for fn in os.listdir(st_dir):\n"
-    "            if fn.endswith('.done'):\n"
-    "                done.add(fn[:-5])\n"
-    "            elif fn.endswith('.failed'):\n"
-    "                failed.add(fn[:-7])\n"
-    "    except OSError as e:\n"
-    "        _soft(e, strict)\n"
-    "    return cur, done, failed\n"
-    "def _read_claims(st_dir, strict=False):\n"
-    "    # current 里每行的放行主机与第几次认领（共享清单逐行认领，#581）{任务: (主机, attempt 段)}；待核验 .verify 的行名\n"
-    "    claims, verify = {}, set()\n"
-    "    try:\n"
-    "        for l in open(os.path.join(st_dir, 'current')).read().splitlines():\n"
-    "            p = l.split()\n"
-    "            if p:\n"
-    "                claims[p[0]] = (p[4] if len(p) > 4 else '', p[5] if len(p) > 5 else '')\n"
-    "    except OSError as e:\n"
-    "        _soft(e, strict)\n"
-    "    try:\n"
-    "        verify = {fn[:-7] for fn in os.listdir(st_dir) if fn.endswith('.verify')}\n"
-    "    except OSError as e:\n"
-    "        _soft(e, strict)\n"
-    "    return claims, verify\n"
-    "def _locked_state(st_dir):\n"
-    "    # 清单锁内改清单之前读这条清单的状态（#581 共享清单逐行认领）：只有不存在才算没有；读不了就不改，不把在跑、已认领、已标完的行当成没有\n"
-    "    try:\n"
-    "        return _read_state(st_dir, True) + _read_claims(st_dir, True)\n"
-    "    except OSError as e:\n"
-    "        print(json.dumps({'ok': False, 'code': 503, 'error': '读不了清单的状态目录（%s），这次不改' % e}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "def _parse_lines(text):\n"
-    "    rows = []\n"
-    "    for idx, line in enumerate(text.splitlines()):\n"
-    "        if line.strip() and not line.lstrip().startswith('#') and '|' in line:\n"
-    "            nm, cmd = line.split('|', 1)\n"
-    "            rows.append((idx, nm.strip(), cmd, line))\n"
-    "    return rows\n"
-    "def _dep_keys_full(cmd, project):\n"
-    "    tail = cmd[len(re.split(r'\\s#', cmd, 1)[0]):]\n"
-    "    out = []\n"
-    "    for k in ('after', 'afterany'):\n"
-    "        for v in re.findall(r'(?<![\\w-])%s=(\\S+)' % k, tail):\n"
-    "            for a in v.split(','):\n"
-    "                if not a:\n"
-    "                    continue\n"
-    "                if '/' in a:\n"
-    "                    p, n = a.split('/', 1)\n"
-    "                else:\n"
-    "                    p, n = project, a\n"
-    "                out.append((p, n, k == 'afterany'))\n"
-    "    return out\n"
-    "def _dep_keys(cmd, project):\n"
-    "    return [(p, n) for p, n, _ in _dep_keys_full(cmd, project)]\n"
-    "def _collect_disk_deps(project, root, jobs, parsed, cur, done, failed, peer_queues):\n"
-    "    m_done, m_failed, m_pending = list_dep_marks([nm for _, nm, _, _ in parsed], done, failed, cur)\n"
-    "    d_done = {(project, n) for n in m_done}\n"
-    "    d_failed = {(project, n) for n in m_failed}\n"
-    "    d_pending = {(project, n) for n in m_pending}\n"
-    "    for item in (peer_queues or ()):\n"
-    "        qp, pr, pj = item[0], item[1], item[2]\n"
-    "        p_cur, p_done, p_failed = _read_state(_env_state(pr, pj))\n"
-    "        p_names = []\n"
-    "        pjp = os.path.join(pr, pj)\n"
-    "        if os.path.isfile(pjp):\n"
-    "            try:\n"
-    "                p_names = [pnm for _, pnm, _, _ in _parse_lines(open(pjp).read())]\n"
-    "            except OSError:\n"
-    "                p_names = []\n"
-    "        pm_done, pm_failed, pm_pending = list_dep_marks(p_names, p_done, p_failed, p_cur)\n"
-    "        d_done |= {(qp, n) for n in pm_done}\n"
-    "        d_failed |= {(qp, n) for n in pm_failed}\n"
-    "        d_pending |= {(qp, n) for n in pm_pending}\n"
-    "    return d_done, d_failed, d_pending\n"
-    "def _check_cycle(text, project, done, failed, running=()):\n"
-    "    m = PAR_RE.search(text or '')\n"
-    "    par = max(1, int(m.group(1))) if m else 1\n"
-    "    run_set = set(running or ())\n"
-    "    run_order, wait_order, cmds = [], [], {}\n"
-    "    for _, nm, cmd, _ in _parse_lines(text):\n"
-    "        if nm in cmds or nm in done or nm in failed:\n"
-    "            continue\n"
-    "        cmds[nm] = cmd\n"
-    "        if nm in run_set:\n"
-    "            run_order.append(nm)\n"
-    "        else:\n"
-    "            wait_order.append(nm)\n"
-    "    order = run_order + wait_order\n"
-    "    active = set(order)\n"
-    "    adj = {n: [] for n in order}\n"
-    "    deps_map = {}\n"
-    "    for n in wait_order:\n"
-    "        for p, dn in _dep_keys(cmds[n], project):\n"
-    "            if p == project and dn == n:\n"
-    "                return '%s → %s（自依赖成环）' % (n, n)\n"
-    "            if p == project and dn in active and dn not in adj[n]:\n"
-    "                adj[n].append(dn)\n"
-    "                deps_map.setdefault(n, []).append((p, dn))\n"
-    "    if par <= 1:\n"
-    "        for i in range(1, len(order)):\n"
-    "            u, v = order[i], order[i - 1]\n"
-    "            if v not in adj[u]:\n"
-    "                adj[u].append(v)\n"
-    "    def find_cycle(graph):\n"
-    "        color, stack, pos = {}, [], {}\n"
-    "        def dfs(u):\n"
-    "            color[u] = 1\n"
-    "            pos[u] = len(stack)\n"
-    "            stack.append(u)\n"
-    "            for v in graph.get(u, ()):\n"
-    "                c = color.get(v, 0)\n"
-    "                if c == 1:\n"
-    "                    return ' → '.join(stack[pos[v]:] + [v])\n"
-    "                if c == 0:\n"
-    "                    r = dfs(v)\n"
-    "                    if r:\n"
-    "                        return r\n"
-    "            stack.pop()\n"
-    "            pos.pop(u, None)\n"
-    "            color[u] = 2\n"
-    "            return None\n"
-    "        for n in order:\n"
-    "            if color.get(n, 0) == 0:\n"
-    "                r = dfs(n)\n"
-    "                if r:\n"
-    "                    return r\n"
-    "        return None\n"
-    "    direct = find_cycle(adj)\n"
-    "    if direct:\n"
-    "        return direct\n"
-    "    if par > 1:\n"
-    "        win_blk = par_window_blocks([(project, order, deps_map, par)], {(project, n) for n in order})\n"
-    "        if 0 in win_blk:\n"
-    "            win, outside = win_blk[0]\n"
-    "            w_adj = {n: list(vs) for n, vs in adj.items()}\n"
-    "            for o in outside:\n"
-    "                for w in win:\n"
-    "                    if w not in w_adj[o]:\n"
-    "                        w_adj[o].append(w)\n"
-    "            path = find_cycle(w_adj) or ('%s → %s → %s' % (win[0], outside[0], win[0]))\n"
-    "            return '%s（并行窗口 par=%d 被占满：窗口内任务 %s 均在等窗口外靠后的任务，请将上游行挪到前面）' % (path, par, '、'.join(win))\n"
-    "    return None\n"
-) + (
-    f"_DOTENV_KEY_RE = re.compile({WOS._DOTENV_KEY_RE.pattern!r})\n"
-    f"_VAR_EXP_RE = re.compile({WOS._VAR_EXP_RE.pattern!r})\n"
-    + inspect.getsource(WOS.is_windows) + "\n"
-    + inspect.getsource(WOS._env_get) + "\n"
-    + inspect.getsource(WOS._env_set) + "\n"
-    + inspect.getsource(WOS.merge_env) + "\n"
-    + inspect.getsource(WOS._expand_dotenv_vars) + "\n"
-    + inspect.getsource(WOS.parse_dotenv) + "\n"
-    + inspect.getsource(WP.par_window_blocks) + "\n"
-    + inspect.getsource(WP.list_dep_marks) + "\n"
-    + inspect.getsource(WP.merge_dep_state) + "\n"
-)
-
-_REMOTE_LS = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.stdin.read())\n"
-    "out = []\n"
-    "for item in cfg['items']:\n"
-    "    root, jobs = item['root'], item['jobs']\n"
-    "    jp = os.path.join(root, jobs)\n"
-    "    if not os.path.isfile(jp):\n"
-    "        out.append({'root': root, 'jobs': jobs, 'error': '清单文件不存在：%s' % jp, 'rows': [], 'par': 1})\n"
-    "        continue\n"
-    "    try:\n"
-    "        txt = open(jp).read()\n"
-    "    except OSError as e:\n"
-    "        out.append({'root': root, 'jobs': jobs, 'error': str(e), 'rows': [], 'par': 1})\n"
-    "        continue\n"
-    "    st_dir = _env_state(root, jobs)\n"
-    "    cur, done, failed = _read_state(st_dir)\n"
-    "    claims, verify = _read_claims(st_dir)\n"
-    "    m = PAR_RE.search(txt or '')\n"
-    "    par = max(1, int(m.group(1))) if m else 1\n"
-    "    rows = []\n"
-    "    for _, nm, _, raw in _parse_lines(txt):\n"
-    "        st = 'running' if nm in cur else ('done' if nm in done else ('failed' if nm in failed else ('verify' if nm in verify else 'pending')))\n"
-    "        row = {'name': nm, 'status': st, 'line': raw.strip()}\n"
-    "        if st == 'running' and claims.get(nm, ('', ''))[0]:\n"
-    "            row['host'] = claims[nm][0]\n"
-    "        rows.append(row)\n"
-    "    out.append({'root': root, 'jobs': jobs, 'par': par, 'rows': rows, 'done': sorted(done), 'failed': sorted(failed), 'running': sorted(cur)})\n"
-    "print(json.dumps({'ok': True, 'items': out}, ensure_ascii=False))\n"
-)
-
-_REMOTE_ADD = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs, project = cfg['root'], cfg['jobs'], cfg['project']\n"
-    "new_items = cfg['items']\n"
-    "before = cfg.get('before')\n"
-    "jp = os.path.join(root, jobs)\n"
-    "if not os.path.isfile(jp):\n"
-    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单文件不存在：%s' % jp}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "lk_path = jp + '.lock'\n"
-    "with open(lk_path, 'w') as lk:\n"
-    "    _list_lock(lk)\n"
-    "    txt = open(jp).read()\n"
-    "    st_dir = _env_state(root, jobs)\n"
-    "    cur, done, failed, _cl, _vf = _locked_state(st_dir)\n"
-    "    parsed = _parse_lines(txt)\n"
-    "    existing = {nm for _, nm, _, _ in parsed} | cur\n"
-    "    # same_ok（queue move 写目标、写回源，#581）：同名且整行一字不差的已经在了，算这一行已写过（already），可以原样再发；同名但内容不同照旧拒\n"
-    "    have = {}\n"
-    "    for _, nm, _, raw in parsed:\n"
-    "        have.setdefault(nm, raw.strip())\n"
-    "    already = [it['name'] for it in new_items if cfg.get('same_ok') and have.get(it['name']) == it['line'].strip()]\n"
-    "    dup = [it['name'] for it in new_items if it['name'] in existing and it['name'] not in already]\n"
-    "    if dup:\n"
-    "        print(json.dumps({'ok': False, 'code': 409, 'error': '清单中已存在同名任务：%s' % '、'.join(dup)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    new_items = [it for it in new_items if it['name'] not in already]\n"
-    "    raw_lines = txt.splitlines()\n"
-    "    ins_lines = [it['line'] for it in new_items]\n"
-    "    if not new_items:\n"
-    "        merged_lines = raw_lines\n"
-    "    elif cfg.get('restore'):\n"
-    "        # 写回剪下的行（queue move 的共享清单源，#581）：各插回原位置（item 的 before），那一行此刻在跑、已结束也照插（本来就在它前面）；找不到的放末尾\n"
-    "        pos = {}\n"
-    "        for idx, nm, _, _ in parsed:\n"
-    "            pos.setdefault(nm, idx)\n"
-    "        at, tail = {}, []\n"
-    "        for it in new_items:\n"
-    "            if it.get('before') in pos:\n"
-    "                at.setdefault(pos[it['before']], []).append(it['line'])\n"
-    "            else:\n"
-    "                tail.append(it['line'])\n"
-    "        merged_lines = []\n"
-    "        for i, l in enumerate(raw_lines):\n"
-    "            merged_lines += at.get(i, []) + [l]\n"
-    "        merged_lines += tail\n"
-    "    elif before:\n"
-    "        hit_idx = None\n"
-    "        for idx, nm, _, _ in parsed:\n"
-    "            if nm == before:\n"
-    "                hit_idx = idx\n"
-    "                break\n"
-    "        if hit_idx is None:\n"
-    "            print(json.dumps({'ok': False, 'code': 404, 'error': '找不到插前目标任务：%s' % before}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        if before in cur or before in done or before in failed:\n"
-    "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务 %s 已在运行或已结束，不能插在它前面' % before}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        merged_lines = raw_lines[:hit_idx] + ins_lines + raw_lines[hit_idx:]\n"
-    "    else:\n"
-    "        merged_lines = raw_lines + ins_lines\n"
-    "    merged_txt = '\\n'.join(merged_lines) + ('\\n' if merged_lines else '')\n"
-    "    cyc = new_items and _check_cycle(merged_txt, project, done, failed, cur)\n"
-    "    if cyc:\n"
-    "        print(json.dumps({'ok': False, 'code': 400, 'error': '写入后依赖成环，已拒绝落盘：%s' % cyc}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    if new_items:\n"
-    "        tmp = '%s.tmp.%d' % (jp, os.getpid())\n"
-    "        with open(tmp, 'w') as f:\n"
-    "            f.write(merged_txt)\n"
-    "        os.replace(tmp, jp)\n"
-    "print(json.dumps({'ok': True, 'added': [it['name'] for it in new_items], 'already': already, 'total': len(_parse_lines(merged_txt)), 'before': before}, ensure_ascii=False))\n"
-)
-
-_REMOTE_RM = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs = cfg['root'], cfg['jobs']\n"
-    "names = cfg['names']\n"
-    "want = set(names)\n"
-    "jp = os.path.join(root, jobs)\n"
-    "if not os.path.isfile(jp):\n"
-    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单文件不存在：%s' % jp}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "lk_path = jp + '.lock'\n"
-    "with open(lk_path, 'w') as lk:\n"
-    "    _list_lock(lk)\n"
-    "    txt = open(jp).read()\n"
-    "    st_dir = _env_state(root, jobs)\n"
-    "    cur, done, failed, _cl, _vf = _locked_state(st_dir)\n"
-    "    busy = [n for n in names if n in cur]\n"
-    "    if busy:\n"
-    "        print(json.dumps({'ok': False, 'code': 409, 'error': '任务正在运行中，禁止删除：%s' % '、'.join(busy)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    parsed = _parse_lines(txt)\n"
-    "    present = {nm for _, nm, _, _ in parsed}\n"
-    "    expect = cfg.get('expect')\n"
-    "    gone = []\n"
-    "    if expect is not None:\n"
-    "        # expect（queue move 删源，#581）：{任务: 整行}，只删一字不差的那几行；已经不在的算删过了（gone，可以原样再发）；同名但内容变了的不删\n"
-    "        have = {}\n"
-    "        for _, nm, _, raw in parsed:\n"
-    "            have.setdefault(nm, raw.strip())\n"
-    "        gone = [n for n in names if n not in present]\n"
-    "        changed = [n for n in names if n in present and have[n] != (expect.get(n) or '').strip()]\n"
-    "        if changed:\n"
-    "            print(json.dumps({'ok': False, 'code': 409, 'error': '源清单里这几行刚被改过，没有删：%s' % '、'.join(changed)}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        want = set(names) - set(gone)\n"
-    "    missing = [n for n in names if n not in present and n not in gone]\n"
-    "    if missing:\n"
-    "        print(json.dumps({'ok': False, 'code': 404, 'error': '清单中找不到任务：%s' % '、'.join(missing)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    drop_idx = {idx for idx, nm, _, _ in parsed if nm in want}\n"
-    "    raw_lines = txt.splitlines()\n"
-    "    kept = [l for i, l in enumerate(raw_lines) if i not in drop_idx]\n"
-    "    new_txt = '\\n'.join(kept) + ('\\n' if kept else '')\n"
-    "    tmp = '%s.tmp.%d' % (jp, os.getpid())\n"
-    "    with open(tmp, 'w') as f:\n"
-    "        f.write(new_txt)\n"
-    "    os.replace(tmp, jp)\n"
-    "print(json.dumps({'ok': True, 'removed': [n for n in names if n not in gone], 'gone': gone, 'remaining': len(_parse_lines(new_txt))}, ensure_ascii=False))\n"
-)
-
-_REMOTE_RETRY = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs, project = cfg['root'], cfg['jobs'], cfg['project']\n"
-    "names = list(cfg.get('names') or [])\n"
-    "all_failed = bool(cfg.get('all_failed'))\n"
-    "force = bool(cfg.get('force'))\n"
-    "shared = bool(cfg.get('shared'))\n"
-    "alive = set(cfg.get('alive') or ())\n"
-    "jp = os.path.join(root, jobs)\n"
-    "if not os.path.isfile(jp):\n"
-    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单文件不存在：%s' % jp}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "lk_path = jp + '.lock'\n"
-    "with open(lk_path, 'w') as lk:\n"
-    "    _list_lock(lk)\n"
-    "    txt = open(jp).read()\n"
-    "    st_dir = _env_state(root, jobs)\n"
-    "    cur, done, failed, claims, verify = _locked_state(st_dir)\n"
-    "    parsed = _parse_lines(txt)\n"
-    "    present_order = list(dict.fromkeys(nm for _, nm, _, _ in parsed))\n"
-    "    present = set(present_order)\n"
-    "    forced = []\n"
-    "    if all_failed:\n"
-    "        targets = [nm for nm in present_order if nm in failed and nm not in cur and nm not in done]\n"
-    "        if not targets:\n"
-    "            print(json.dumps({'ok': True, 'retried': [], 'all_failed': True}, ensure_ascii=False))\n"
-    "            sys.exit(0)\n"
-    "    else:\n"
-    "        missing = [n for n in names if n not in present]\n"
-    "        if missing:\n"
-    "            print(json.dumps({'ok': False, 'code': 404, 'error': '清单中找不到任务：%s' % '、'.join(missing)}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        busy = [n for n in names if n in cur]\n"
-    "        if busy and not force:\n"
-    "            held = ['%s（主机 %s）' % (n, claims[n][0]) for n in busy if claims.get(n, ('', ''))[1] or (shared and claims.get(n, ('', ''))[0])]\n"
-    "            tip = '；共享清单的行所在主机失联、确认那台不在跑了，可加 --force 收回：%s' % '、'.join(held) if held else ''\n"
-    "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务正在运行中，禁止重跑：%s%s' % ('、'.join(busy), tip)}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        # --force 只收回共享清单的认领行（#581），且放它的主机已失联满 10 分钟或已归还（看板给的 alive 里没有它）\n"
-    "        not_claim = [n for n in busy if not (claims.get(n, ('', ''))[1] or (shared and claims.get(n, ('', ''))[0]))]\n"
-    "        if not_claim:\n"
-    "            print(json.dumps({'ok': False, 'code': 409, 'error': '--force 只用于共享清单里所在主机失联的行，这些行不是共享认领的：%s' % '、'.join(not_claim)}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        live = ['%s（主机 %s）' % (n, claims[n][0]) for n in busy if claims[n][0] in alive]\n"
-    "        if live:\n"
-    "            print(json.dumps({'ok': False, 'code': 409, 'error': '所在主机还在线，这些行可能还在跑，不能 --force：%s；要停先用 labmon queue kill' % '、'.join(live)}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        already_done = [n for n in names if n in done]\n"
-    "        if already_done:\n"
-    "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务已完成（.done），不能用 queue retry 重跑：%s' % '、'.join(already_done)}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        not_failed = [n for n in names if n not in failed and n not in verify and n not in busy]\n"
-    "        if not_failed:\n"
-    "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务不在失败或待核验状态（缺少 .failed / .verify）：%s' % '、'.join(not_failed)}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        targets = names\n"
-    "        forced = [{'name': n, 'host': claims[n][0], 'attempt': claims[n][1]} for n in busy]\n"
-    "        for f in forced:\n"
-    "            try:\n"
-    "                f['rc'] = open(os.path.join(st_dir, '%s.%s.rc' % (f['name'], f['attempt']))).read().strip()\n"
-    "            except OSError:\n"
-    "                pass\n"
-    "    new_failed = failed - set(targets)\n"
-    "    cur = cur - {f['name'] for f in forced}\n"
-    "    cyc = _check_cycle(txt, project, done, new_failed, cur)\n"
-    "    if cyc:\n"
-    "        print(json.dumps({'ok': False, 'code': 400, 'error': '恢复待跑后依赖成环，已拒绝重跑：%s' % cyc}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    if forced:\n"
-    "        # 收回认领行：删掉它在 current 里那一行（与 worker 同一把清单锁），旧 owner 回来时核不到自己的行，结果作废并停下（attempt 隔离）\n"
-    "        cf = os.path.join(st_dir, 'current')\n"
-    "        gone = {f['name'] for f in forced}\n"
-    "        keep = [l for l in open(cf).read().splitlines() if l.split() and l.split()[0] not in gone]\n"
-    "        if keep:\n"
-    "            tmp = '%s.tmp.%d' % (cf, os.getpid())\n"
-    "            with open(tmp, 'w') as f:\n"
-    "                f.write('\\n'.join(keep) + '\\n')\n"
-    "            os.replace(tmp, cf)\n"
-    "        else:\n"
-    "            os.remove(cf)\n"
-    "    old_rc = []\n"
-    "    try:\n"
-    "        for fn in os.listdir(st_dir):\n"
-    "            m = re.match(r'(.+)\\.a\\d+\\.rc$', fn)\n"
-    "            if m and m.group(1) in targets:\n"
-    "                old_rc.append(fn)\n"
-    "    except OSError:\n"
-    "        pass\n"
-    "    for n in targets:\n"
-    "        for ext in ('.rc', '.failed', '.verify'):\n"
-    "            fp = os.path.join(st_dir, n + ext)\n"
-    "            if os.path.exists(fp):\n"
-    "                try:\n"
-    "                    os.remove(fp)\n"
-    "                except FileNotFoundError:\n"
-    "                    pass\n"
-    "    for fn in old_rc:\n"
-    "        try:\n"
-    "            os.remove(os.path.join(st_dir, fn))\n"
-    "        except OSError:\n"
-    "            pass\n"
-    "    st0 = os.stat(jp)\n"
-    "    os.utime(jp, None)\n"
-    "    if os.stat(jp).st_mtime_ns == st0.st_mtime_ns:\n"
-    "        os.utime(jp, ns=(st0.st_atime_ns, st0.st_mtime_ns + 1000000000))\n"
-    "print(json.dumps({'ok': True, 'retried': targets, 'all_failed': all_failed, 'forced': forced}, ensure_ascii=False))\n"
-)
-
-_REMOTE_EXTRACT = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs, names = cfg['root'], cfg['jobs'], cfg['names']\n"
-    "jp = os.path.join(root, jobs)\n"
-    "if not os.path.isfile(jp):\n"
-    "    print(json.dumps({'ok': False, 'code': 404, 'error': '源清单文件不存在：%s' % jp}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "lk_path = jp + '.lock'\n"
-    "with open(lk_path, 'w') as lk:\n"
-    "    _list_lock(lk)\n"
-    "    txt = open(jp).read()\n"
-    "    st_dir = _env_state(root, jobs)\n"
-    "    cur, done, failed, _cl, unsure = _locked_state(st_dir)\n"
-    "    busy = [n for n in names if n in cur]\n"
-    "    if busy:\n"
-    "        print(json.dumps({'ok': False, 'code': 409, 'error': '源任务正在运行中，禁止挪行：%s' % '、'.join(busy)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    ended = [n for n in names if n in done or n in failed]\n"
-    "    if ended:\n"
-    "        print(json.dumps({'ok': False, 'code': 409, 'error': '源任务已结束（.done/.failed），不能挪行：%s' % '、'.join(ended)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    unsure = [n for n in names if n in unsure]\n"
-    "    if unsure:\n"
-    "        print(json.dumps({'ok': False, 'code': 409, 'error': '源任务待核验（.verify，上次中断、结果未知），先核对输出再 queue retry，不能挪行：%s' % '、'.join(unsure)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    parsed = _parse_lines(txt)\n"
-    "    by_name = {}\n"
-    "    for _, nm, _, raw in parsed:\n"
-    "        by_name.setdefault(nm, raw.strip())\n"
-    "    missing = [n for n in names if n not in by_name]\n"
-    "    if missing:\n"
-    "        print(json.dumps({'ok': False, 'code': 404, 'error': '源清单中找不到任务：%s' % '、'.join(missing)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    lines = [by_name[n] for n in names]\n"
-    "    d_done, d_failed, d_pending = _collect_disk_deps(cfg.get('project') or '', root, jobs, parsed, cur, done, failed, cfg.get('peer_queues'))\n"
-    "    # anchors：每一行原位置后面第一条不挪的行（剪下后写回时各插在它前面；None 是原来就在末尾），不连续的几行也能按原位写回\n"
-    "    want = set(names)\n"
-    "    drop_idx = {idx for idx, nm, _, _ in parsed if nm in want}\n"
-    "    anchors = {nm: next((n2 for i2, n2, _, _ in parsed if i2 > idx and n2 not in want), None) for idx, nm, _, _ in parsed if nm in want}\n"
-    "    if cfg.get('cut'):\n"
-    "        # 算力池共享清单（#581）：核对与剪掉在同一把清单锁里，剪下的行池内各台再也认领不到；只剪预读时看到的原样（expect），这之间被改过就不剪\n"
-    "        if cfg.get('expect') is not None and lines != cfg['expect']:\n"
-    "            print(json.dumps({'ok': False, 'code': 409, 'error': '源清单里这几行刚被改过，没有挪：请重试'}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        kept = [l for i, l in enumerate(txt.splitlines()) if i not in drop_idx]\n"
-    "        tmp = '%s.tmp.%d' % (jp, os.getpid())\n"
-    "        with open(tmp, 'w') as f:\n"
-    "            f.write('\\n'.join(kept) + ('\\n' if kept else ''))\n"
-    "        os.replace(tmp, jp)\n"
-    "print(json.dumps({'ok': True, 'lines': lines, 'anchors': anchors, 'done': sorted(done), 'failed': sorted(failed), 'disk_done': [list(x) for x in d_done], 'disk_failed': [list(x) for x in d_failed], 'disk_pending': [list(x) for x in d_pending]}, ensure_ascii=False))\n"
-)
-
-_REMOTE_REORDER = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs, project = cfg['root'], cfg['jobs'], cfg['project']\n"
-    "names = cfg['names']\n"
-    "before = cfg.get('before')\n"
-    "want = set(names)\n"
-    "jp = os.path.join(root, jobs)\n"
-    "if not os.path.isfile(jp):\n"
-    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单文件不存在：%s' % jp}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "lk_path = jp + '.lock'\n"
-    "with open(lk_path, 'w') as lk:\n"
-    "    _list_lock(lk)\n"
-    "    txt = open(jp).read()\n"
-    "    st_dir = _env_state(root, jobs)\n"
-    "    cur, done, failed, _cl, _vf = _locked_state(st_dir)\n"
-    "    busy = [n for n in names if n in cur]\n"
-    "    if busy:\n"
-    "        print(json.dumps({'ok': False, 'code': 409, 'error': '任务正在运行中，禁止重排：%s' % '、'.join(busy)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    ended = [n for n in names if n in done or n in failed]\n"
-    "    if ended:\n"
-    "        print(json.dumps({'ok': False, 'code': 409, 'error': '任务已结束（.done/.failed），不能重排：%s' % '、'.join(ended)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    parsed = _parse_lines(txt)\n"
-    "    first_row = {}\n"
-    "    for idx, nm, cmd, raw in parsed:\n"
-    "        first_row.setdefault(nm, (idx, cmd, raw))\n"
-    "    missing = [n for n in names if n not in first_row]\n"
-    "    if missing:\n"
-    "        print(json.dumps({'ok': False, 'code': 404, 'error': '清单中找不到任务：%s' % '、'.join(missing)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    before_idx = None\n"
-    "    if before:\n"
-    "        if before in want:\n"
-    "            print(json.dumps({'ok': False, 'code': 400, 'error': '插前目标 %s 不能与被重排任务同名' % before}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        if before not in first_row:\n"
-    "            print(json.dumps({'ok': False, 'code': 404, 'error': '找不到插前目标任务：%s' % before}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        if before in cur or before in done or before in failed:\n"
-    "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务 %s 已在运行或已结束，不能插在它前面' % before}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        before_idx = first_row[before][0]\n"
-    "        d_done, d_failed, d_pending = _collect_disk_deps(project, root, jobs, parsed, cur, done, failed, cfg.get('peer_queues'))\n"
-    "        dep_idx = merge_dep_state(cfg.get('board_done'), cfg.get('board_failed'), cfg.get('board_pending'), d_done, d_failed, d_pending)\n"
-    "        dep_blocked = []\n"
-    "        for n in names:\n"
-    "            for p, dn, anyok in _dep_keys_full(first_row[n][1], project):\n"
-    "                st = dep_idx.get((p, dn))\n"
-    "                satisfied = (st == 'done') or (anyok and st == 'failed')\n"
-    "                if not satisfied:\n"
-    "                    dep_blocked.append(n)\n"
-    "                    break\n"
-    "        if dep_blocked:\n"
-    "            print(json.dumps({'ok': False, 'code': 400, 'error': '被重排任务 %s 带有未完成的 after=/afterany= 依赖，禁止使用 --before 插到 %s 前面（防止逆序阻塞或成环）' % ('、'.join(dep_blocked), before)}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "    move_idx = {idx for idx, nm, _, _ in parsed if nm in want}\n"
-    "    raw_lines = txt.splitlines()\n"
-    "    kept = [(i, l) for i, l in enumerate(raw_lines) if i not in move_idx]\n"
-    "    moved_lines = [first_row[n][2] for n in names]\n"
-    "    if before_idx is not None:\n"
-    "        ins_pos = next(pos for pos, (i, _) in enumerate(kept) if i == before_idx)\n"
-    "        new_lines = [l for _, l in kept[:ins_pos]] + moved_lines + [l for _, l in kept[ins_pos:]]\n"
-    "    else:\n"
-    "        new_lines = [l for _, l in kept] + moved_lines\n"
-    "    changed = (new_lines != raw_lines)\n"
-    "    if changed:\n"
-    "        new_txt = '\\n'.join(new_lines) + ('\\n' if new_lines else '')\n"
-    "        cyc = _check_cycle(new_txt, project, done, failed, cur)\n"
-    "        if cyc:\n"
-    "            print(json.dumps({'ok': False, 'code': 400, 'error': '重排后依赖成环或窗口死锁，已拒绝落盘：%s' % cyc}, ensure_ascii=False))\n"
-    "            sys.exit(2)\n"
-    "        tmp = '%s.tmp.%d' % (jp, os.getpid())\n"
-    "        with open(tmp, 'w') as f:\n"
-    "            f.write(new_txt)\n"
-    "        os.replace(tmp, jp)\n"
-    "print(json.dumps({'ok': True, 'reordered': names, 'changed': changed, 'total': len(_parse_lines('\\n'.join(new_lines)))}, ensure_ascii=False))\n"
-)
-
-_REMOTE_PAR = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs, project, par = cfg['root'], cfg['jobs'], cfg['project'], int(cfg['par'])\n"
-    "jp = os.path.join(root, jobs)\n"
-    "if not os.path.isfile(jp):\n"
-    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单文件不存在：%s' % jp}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "lk_path = jp + '.lock'\n"
-    "with open(lk_path, 'w') as lk:\n"
-    "    _list_lock(lk)\n"
-    "    txt = open(jp).read()\n"
-    "    m = PAR_RE.search(txt or '')\n"
-    "    old_par = max(1, int(m.group(1))) if m else 1\n"
-    "    raw_lines = (txt or '').splitlines()\n"
-    "    replaced = False\n"
-    "    for i, line in enumerate(raw_lines):\n"
-    "        if PAR_RE.match(line):\n"
-    "            raw_lines[i] = PAR_ASSIGN_RE.sub('par=%d' % par, line, count=1)\n"
-    "            replaced = True\n"
-    "            break\n"
-    "    if not replaced:\n"
-    "        raw_lines.insert(0, '# labmon: par=%d' % par)\n"
-    "    new_txt = '\\n'.join(raw_lines) + '\\n'\n"
-    "    st_dir = _env_state(root, jobs)\n"
-    "    cur, done, failed, _cl, _vf = _locked_state(st_dir)\n"
-    "    cyc = _check_cycle(new_txt, project, done, failed, cur)\n"
-    "    if cyc:\n"
-    "        print(json.dumps({'ok': False, 'code': 400, 'error': '调整并行数后依赖成环或窗口死锁，已拒绝落盘：%s' % cyc}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    tmp = '%s.tmp.%d' % (jp, os.getpid())\n"
-    "    with open(tmp, 'w') as f:\n"
-    "        f.write(new_txt)\n"
-    "    os.replace(tmp, jp)\n"
-    "print(json.dumps({'ok': True, 'old_par': old_par, 'par': par}, ensure_ascii=False))\n"
-)
-
-_REMOTE_READ_ENV = (
-    "import json, os, re, sys\n"
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs = cfg['root'], cfg['jobs']\n"
-    "envf = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
-    "if not os.path.isfile(envf):\n"
-    "    print(json.dumps({'ok': True, 'exists': False, 'text': ''}, ensure_ascii=False))\n"
-    "    sys.exit(0)\n"
-    "try:\n"
-    "    txt = open(envf).read()\n"
-    "except OSError as e:\n"
-    "    print(json.dumps({'ok': False, 'code': 502, 'error': '读取源 .env 失败：%s' % e}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "print(json.dumps({'ok': True, 'exists': True, 'text': txt}, ensure_ascii=False))\n"
-)
-
-_REMOTE_NEW = "import fcntl, json, os, posixpath, re, sys\n" + _LIST_LOCK_SRC + (
-    "WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:(?:[\\\\/]|$)')\n"
-    f"USER_PREFIX_PLACEHOLDERS = {WP.USER_PREFIX_PLACEHOLDERS!r}\n"
-    f"_SENSITIVE_POSIX_ROOTS = {WP._SENSITIVE_POSIX_ROOTS!r}\n"
-    f"_SENSITIVE_WIN_TAILS = {WP._SENSITIVE_WIN_TAILS!r}\n"
-    f"_SENSITIVE_SEGMENTS = frozenset({sorted(WP._SENSITIVE_SEGMENTS)!r})\n"
-) + "\n".join(inspect.getsource(fn) for fn in (
-    WP.norm_path, WP.path_parts, WP.path_key, WP.path_under, WP.list_path,
-    WP.sensitive_root_reason, WP.rewrite_queue_env,
-    WP._match_user_prefix_tmpl, WP.realpath_user_prefix, WP.user_fence_inside, WP.standalone_root_inside,
-)) + "\n" + (
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs = cfg['root'], cfg['jobs']\n"
-    "jobs_text, env_text = cfg['jobs_text'], cfg['env_text']\n"
-    "data_root = cfg.get('data_root')\n"
-    "user_root_prefix = cfg.get('user_root_prefix')\n"
-    "user_fence = cfg.get('user_fence')\n"
-    "user_fence_child = bool(cfg.get('user_fence_child'))\n"
-    "ext_runs = cfg.get('external_runs')\n"
-    "if not os.path.isdir(root):\n"
-    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单目录不存在：%s（请先确认项目目录已初始化）' % root}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "real_root = os.path.realpath(os.path.expanduser(root))\n"
-    "bad_root = sensitive_root_reason(real_root)\n"
-    "if bad_root:\n"
-    "    print(json.dumps({'ok': False, 'code': 400, 'error': bad_root}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "if isinstance(user_fence, str) and user_fence.strip():\n"
-    "    if not user_fence_inside(root, user_fence, require_child=user_fence_child):\n"
-    "        rf = os.path.realpath(os.path.expanduser(user_fence.strip()))\n"
-    "        print(json.dumps({'ok': False, 'code': 403, 'error': '清单目录真实路径越出你的受控用户目录 %s（请检查是否存在指向他人目录的符号链接）' % rf}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "if data_root:\n"
-    "    if not standalone_root_inside(root, data_root, user_root_prefix=user_root_prefix, resolve=True):\n"
-    "        dr_disp = os.path.expanduser(data_root).rstrip('/\\\\')\n"
-    "        print(json.dumps({'ok': False, 'code': 400, 'error': '独立主机须在 %s/projects/<项目>/（公共独立机普通用户在 %s/users/<账号>/projects/<项目>/）下创建清单，避免污染原代码仓库（如确需原地运行，可开启 allow_outside_root）' % (dr_disp, dr_disp)}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "final_state, final_logs = None, None\n"
-    "if isinstance(ext_runs, dict) and ext_runs.get('data_root'):\n"
-    "    dr_exp = os.path.expanduser(ext_runs['data_root'])\n"
-    "    inside_proj = standalone_root_inside(root, dr_exp, user_root_prefix=user_root_prefix, resolve=True)\n"
-    "    if inside_proj:\n"
-    "        env_text = ext_runs.get('fallback_env_text', env_text)\n"
-    "        final_state = ext_runs.get('fallback_state')\n"
-    "        final_logs = ext_runs.get('fallback_logs')\n"
-    "    else:\n"
-    "        run_base = os.path.join(dr_exp, 'runs', ext_runs['project'], ext_runs['slug'])\n"
-    "        env_text, final_state, final_logs = rewrite_queue_env(env_text, os.path.join(run_base, 'state'), os.path.join(run_base, 'logs'))\n"
-    "jp = os.path.join(root, jobs)\n"
-    "ep = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
-    "parent = os.path.dirname(jp)\n"
-    "if parent and not os.path.isdir(parent):\n"
-    "    os.makedirs(parent, exist_ok=True)\n"
-    "lk_path = jp + '.lock'\n"
-    "with open(lk_path, 'w') as lk:\n"
-    "    _list_lock(lk)\n"
-    "    if os.path.exists(jp):\n"
-    "        print(json.dumps({'ok': False, 'code': 409, 'error': '清单文件已存在，禁止覆盖：%s' % jp}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    if os.path.exists(ep):\n"
-    "        print(json.dumps({'ok': False, 'code': 409, 'error': '配套 .env 文件已存在，禁止覆盖：%s' % ep}, ensure_ascii=False))\n"
-    "        sys.exit(2)\n"
-    "    etmp = '%s.tmp.%d' % (ep, os.getpid())\n"
-    "    with open(etmp, 'w') as f:\n"
-    "        f.write(env_text)\n"
-    "    os.replace(etmp, ep)\n"
-    "    jtmp = '%s.tmp.%d' % (jp, os.getpid())\n"
-    "    with open(jtmp, 'w') as f:\n"
-    "        f.write(jobs_text)\n"
-    "    os.replace(jtmp, jp)\n"
-    "out = {'ok': True, 'jobs_path': jp, 'env_path': ep}\n"
-    "if final_state:\n"
-    "    out['queue_state'] = final_state\n"
-    "if final_logs:\n"
-    "    out['queue_logs'] = final_logs\n"
-    "print(json.dumps(out, ensure_ascii=False))\n"
-)
-
-_REMOTE_ROLLBACK_NEW = (
-    "import json, os, re, sys\n"
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs = cfg['root'], cfg['jobs']\n"
-    "for p in (os.path.join(root, jobs), os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))):\n"
-    "    try:\n"
-    "        if os.path.isfile(p):\n"
-    "            os.unlink(p)\n"
-    "    except OSError:\n"
-    "        pass\n"
-    "print(json.dumps({'ok': True}, ensure_ascii=False))\n"
-)
-
-_REMOTE_KILL = (
-    "import fcntl, json, os, sys\n"
-    "cfg = json.loads(sys.stdin.read())\n"
-    "wh = os.path.expanduser(cfg.get('worker_home') or '')\n"
-    "host = str(cfg.get('host') or '')\n"
-    "req = cfg.get('req') or {}\n"
-    "if not wh or not host:\n"
-    "    print(json.dumps({'ok': False, 'code': 409, 'error': '缺少目标主机的 worker_home 或主机 id'}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "hdir = os.path.join(wh, 'hosts', host)\n"
-    "os.makedirs(hdir, exist_ok=True)\n"
-    "kp = os.path.join(hdir, 'kills.json')\n"
-    "with open(kp + '.lock', 'w') as lk:\n"
-    "    try:\n"
-    "        fcntl.flock(lk, fcntl.LOCK_EX)\n"
-    "    except OSError:\n"
-    "        pass\n"
-    "    cur = []\n"
-    "    if os.path.exists(kp):\n"
-    "        try:\n"
-    "            raw = json.loads(open(kp).read() or '[]')\n"
-    "            if isinstance(raw, list):\n"
-    "                cur = raw\n"
-    "        except (OSError, ValueError):\n"
-    "            cur = []\n"
-    "    key = (req.get('project'), req.get('name'), req.get('pid'))\n"
-    "    dup = any(isinstance(x, dict) and (x.get('project'), x.get('name'), x.get('pid')) == key for x in cur)\n"
-    "    if not dup:\n"
-    "        cur.append(req)\n"
-    "        tmp = '%s.tmp.%d' % (kp, os.getpid())\n"
-    "        with open(tmp, 'w') as f:\n"
-    "            f.write(json.dumps(cur, ensure_ascii=False))\n"
-    "        os.replace(tmp, kp)\n"
-    "print(json.dumps({'ok': True, 'dedup': dup, 'path': kp}, ensure_ascii=False))\n"
-)
 
 
 # ---------- 四个受控队列操作 ----------
@@ -1807,9 +929,9 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     queues_out: list[dict] = []
     for _gk, items in groups.items():
         rep = items[0]
-        res = _run_remote(rep["host"], rep["home"], _REMOTE_LS,
+        res = _run_remote(rep["host"], rep["home"], "queue_ls",
                           {"items": [{"root": it["root"], "jobs": it["jobs"]} for it in items]},
-                          ssh_fn=ssh_fn, op="queue_ls", who=who)
+                          ssh_fn=ssh_fn, who=who)
         by_rj = {(r["root"], r["jobs"]): r for r in res.get("items") or []}
         for it in items:
             raw = by_rj.get((it["root"], it["jobs"])) or {}
@@ -1878,11 +1000,11 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
     if pre_cyc:
         raise QueueError(400, f"新增任务之间存在依赖成环：{pre_cyc}")
 
-    res = _run_remote(target["host"], target["home"], _REMOTE_ADD, {
+    res = _run_remote(target["host"], target["home"], "queue_add", {
         "root": target["root"], "jobs": target["jobs"], "project": project,
         "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
         "before": before_name,
-    }, ssh_fn=ssh_fn, op="queue_add", who=who)
+    }, ssh_fn=ssh_fn, who=who)
 
     added = res.get("added") or [it["name"] for it in parsed_items]
     actor = who.name if who else "system"
@@ -1923,9 +1045,9 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
     if busy:
         raise QueueError(409, f"任务正在运行中，禁止删除：{'、'.join(busy)}")
 
-    res = _run_remote(target["host"], target["home"], _REMOTE_RM, {
+    res = _run_remote(target["host"], target["home"], "queue_rm", {
         "root": target["root"], "jobs": target["jobs"], "names": clean_names,
-    }, ssh_fn=ssh_fn, op="queue_rm", who=who)
+    }, ssh_fn=ssh_fn, who=who)
 
     removed = res.get("removed") or clean_names
     actor = who.name if who else "system"
@@ -1981,12 +1103,12 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
         if busy:
             raise QueueError(409, f"任务正在运行中，禁止重跑：{'、'.join(busy)}")
 
-    res = _run_remote(target["host"], target["home"], _REMOTE_RETRY, {
+    res = _run_remote(target["host"], target["home"], "queue_retry", {
         "root": target["root"], "jobs": target["jobs"], "project": project,
         "names": clean_names, "all_failed": bool(all_failed),
         **({"shared": True} if target.get("shared") else {}),
         **({"force": True, "alive": sorted(PO.live_hosts())} if force else {}),
-    }, ssh_fn=ssh_fn, op="queue_retry", who=who)
+    }, ssh_fn=ssh_fn, who=who)
 
     retried = list(res.get("retried") or [])
     forced = [f for f in res.get("forced") or [] if isinstance(f, dict)]
@@ -2020,7 +1142,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
               job_names: list[str], *, from_root: str | None = None, to_root: str | None = None,
               before: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
     """同项目跨清单安全挪行（如把被挡住的行挪进共享清单）与同清单内原子重排（#400）：
-    - 当源/目标指向同一清单（或同共享盘文件）时，走单次远端 flock 原子重排（_REMOTE_REORDER）：
+    - 当源/目标指向同一清单（或同共享盘文件）时，走单次远端 flock 原子重排（worker.ops queue_reorder）：
       核对未运行/未结束、--before 锚点与未完成依赖护栏、过 _check_cycle（含 par_window_blocks）后原子落盘并记审计；
     - 跨清单时：
       1. 校验源/目标同项目归属、权限与路径围栏；
@@ -2067,11 +1189,11 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
             raise QueueError(409, f"任务 {before_name} 已在运行，不能插在它前面")
 
         dep_ctx = _dep_status_context(src, snap) if before_name else {}
-        res = _run_remote(src["host"], src["home"], _REMOTE_REORDER, {
+        res = _run_remote(src["host"], src["home"], "queue_reorder", {
             "root": src["root"], "jobs": src["jobs"], "project": project,
             "names": clean_names, "before": before_name,
             **dep_ctx,
-        }, ssh_fn=ssh_fn, op="queue_reorder", who=who)
+        }, ssh_fn=ssh_fn, who=who)
         changed = bool(res.get("changed"))
         actor = who.name if who else "system"
         pos = f"插到 {before_name} 前" if before_name else "移至清单末尾"
@@ -2110,7 +1232,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     cut = bool(src.get("shared"))
     ext_spec = {"root": src["root"], "jobs": src["jobs"], "names": clean_names, "project": project,
                 **({"peer_queues": peer_queues} if peer_queues is not None else {})}
-    ext = _run_remote(src["host"], src["home"], _REMOTE_EXTRACT, ext_spec, ssh_fn=ssh_fn, op="queue_extract", who=who)
+    ext = _run_remote(src["host"], src["home"], "queue_extract", ext_spec, ssh_fn=ssh_fn, who=who)
     raw_lines = ext.get("lines") or []
     d_done = {(x[0], x[1]) for x in (ext.get("disk_done") or ())}
     d_failed = {(x[0], x[1]) for x in (ext.get("disk_failed") or ())}
@@ -2123,8 +1245,8 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     def _rows(reg: dict) -> dict | None:
         """只读读一份清单：{任务: (整行, 状态)}；连不上、读不了 None。"""
         try:
-            res = _run_remote(reg["host"], reg["home"], _REMOTE_LS, {"items": [{"root": reg["root"], "jobs": reg["jobs"]}]},
-                              ssh_fn=ssh_fn, op="queue_ls", who=who)
+            res = _run_remote(reg["host"], reg["home"], "queue_ls", {"items": [{"root": reg["root"], "jobs": reg["jobs"]}]},
+                              ssh_fn=ssh_fn, who=who)
         except QueueError:
             return None
         it = (res.get("items") or [{}])[0]
@@ -2147,12 +1269,12 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
             return "done" if ident == len(want) else "refused" if not ident else "unknown"
         return "done" if not named else "refused" if ident == len(want) else "unknown"
 
-    def _apply(reg: dict, script: str, spec: dict, op: str, kind: str) -> tuple[str, QueueError | None, dict]:
+    def _apply(reg: dict, op: str, spec: dict, kind: str) -> tuple[str, QueueError | None, dict]:
         """挪行的一步写（剪源、写目标、写回源、删源）：done 做成了、refused 没做（远端明确拒了，或核过没做）、unknown 不知道。
         写入带 same_ok、删除带 expect，都按内容幂等；回包丢了（502）原样再发一次，再发还不成就按内容只读核一遍
         （旧版 Agent 不认这两个参数时，再发会报同名已在或找不到，靠这一遍不误判）；核不清就是不知道。"""
         def call() -> dict:
-            return _run_remote(reg["host"], reg["home"], script, spec, ssh_fn=ssh_fn, op=op, who=who)
+            return _run_remote(reg["host"], reg["home"], op, spec, ssh_fn=ssh_fn, who=who)
         try:
             return "done", None, call()
         except QueueError as e:
@@ -2178,10 +1300,10 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
         """共享清单源已剪掉（maybe：剪的那一步结果确定不了）、后面一步失败：按预读的原行写回源清单，各回原位置（anchors）。
         写回按内容幂等：整行原样已在的不重写（没剪）；写不回也核不清就把原行写进报错并记录，绝不静默丢任务。"""
         anchors = ext.get("anchors") or {}
-        st, e, res = _apply(src, _REMOTE_ADD, {
+        st, e, res = _apply(src, "queue_add", {
             "root": src["root"], "jobs": src["jobs"], "project": project, "restore": True, "same_ok": True,
             "items": [{"name": n, "line": ln, "before": anchors.get(n)} for n, ln in zip(clean_names, raw_lines)],
-        }, "queue_add", "add")
+        }, "add")
         code = 502 if maybe else 409
         if st == "done":
             if res.get("added"):
@@ -2236,7 +1358,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     # 步骤 1b：共享清单的源在清单锁内再核一遍（没被认领、没标完、没待核验，行文本还是预读的原样）后剪掉。
     # 远端明确拒了的没剪；回包丢了先原样再发、按内容核，还确定不了就按预读的原行写回（整行原样已在的不重写）
     if cut:
-        st, e, _ = _apply(src, _REMOTE_EXTRACT, dict(ext_spec, cut=True, expect=raw_lines), "queue_extract", "rm")
+        st, e, _ = _apply(src, "queue_extract", dict(ext_spec, cut=True, expect=raw_lines), "rm")
         if st == "refused" and e.code == 502:
             raise QueueError(502, f"从源清单剪下这几行时出错（{e.msg}）；按整行核对过，源清单没动，没有挪") from e
         if st == "refused":
@@ -2246,11 +1368,11 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
 
     # 步骤 2：写入目标清单（整份原子替换；按内容幂等，回包丢了原样再发、按内容核）。明确没写进去：共享清单源写回，别的源本来没动；
     # 确定不了：不写回也不删源，报错带原行并记录，免得同一行两边都能放行
-    st, e, _ = _apply(dst, _REMOTE_ADD, {
+    st, e, _ = _apply(dst, "queue_add", {
         "root": dst["root"], "jobs": dst["jobs"], "project": project, "same_ok": True,
         "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
         "before": before_name,
-    }, "queue_add", "add")
+    }, "add")
     if st == "refused":
         if cut:
             raise _restore(f"写入目标清单 {where_dst} 失败（{e.msg}）") from e
@@ -2263,8 +1385,8 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     # 步骤 3：从源清单删掉原样的这几行（共享清单源在步骤 1b 已剪掉）：只删整行一字不差的，已经不在的算删过；
     # 删不掉或确定不了就报错带原行并记录（任务已在目标清单，绝不静默两边都跑）
     if not cut:
-        st, e, _ = _apply(src, _REMOTE_RM, {"root": src["root"], "jobs": src["jobs"], "names": clean_names, "expect": want},
-                          "queue_rm", "rm")
+        st, e, _ = _apply(src, "queue_rm", {"root": src["root"], "jobs": src["jobs"], "names": clean_names, "expect": want},
+                          "rm")
         if st != "done":
             raise _unresolved(
                 f"任务已写入目标清单 {where_dst}，但从源清单 {where_src} 移除{'失败' if st == 'refused' else '的结果确定不了'}（{e.msg}）；"
@@ -2323,9 +1445,9 @@ def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par, *,
     par_val = validate_par(par)
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
 
-    res = _run_remote(target["host"], target["home"], _REMOTE_PAR, {
+    res = _run_remote(target["host"], target["home"], "queue_par", {
         "root": target["root"], "jobs": target["jobs"], "project": project, "par": par_val,
-    }, ssh_fn=ssh_fn, op="queue_par", who=who)
+    }, ssh_fn=ssh_fn, who=who)
 
     old_par = int(res.get("old_par") or 1)
     actor = who.name if who else "system"
@@ -2493,7 +1615,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                 raise QueueError(403, f"主机 {hid} 仅限机主及已授权成员名下的项目使用，不能登记项目 {project}")
         target_hid = str(hc["id"])
         target_home = hc.get("worker_home")
-        standalone = CF.is_standalone(hc)
+        standalone = CP.host_caps(hc).home[0] == "local"
         eff_pool = pool_for_target(target_hid, who=who)
         non_owner_personal = U.is_non_owner_personal(who, hc)
         if standalone and hc.get("data_root"):
@@ -2574,9 +1696,9 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
 
     base_env: str | None = None
     if src_reg:
-        env_res = _run_remote(src_reg["host"], src_reg["home"], _REMOTE_READ_ENV, {
+        env_res = _run_remote(src_reg["host"], src_reg["home"], "queue_read_env", {
             "root": src_reg["root"], "jobs": src_reg["jobs"],
-        }, ssh_fn=ssh_fn, op="queue_read_env", who=who)
+        }, ssh_fn=ssh_fn, who=who)
         base_env = env_res.get("text") if env_res.get("exists") else None
 
     external_runs: dict | None = None
@@ -2606,7 +1728,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     }
     if external_runs is not None:
         new_spec["external_runs"] = external_runs
-    new_res = _run_remote(target_hid, target_home, _REMOTE_NEW, new_spec, ssh_fn=ssh_fn, op="queue_new", who=who)
+    new_res = _run_remote(target_hid, target_home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
     if isinstance(new_res, dict):
         if new_res.get("queue_state"):
             state_rel = str(new_res["queue_state"])
@@ -2615,7 +1737,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
 
     def _rollback():
         try:
-            _run_remote(target_hid, target_home, _REMOTE_ROLLBACK_NEW, {"root": nr, "jobs": nj}, ssh_fn=ssh_fn, op="queue_rollback_new", who=who)
+            _run_remote(target_hid, target_home, "queue_rollback_new", {"root": nr, "jobs": nj}, ssh_fn=ssh_fn, who=who)
         except Exception:
             pass
 
@@ -2809,9 +1931,9 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         "by": actor,
         "t": now,
     }
-    res = _run_remote(th, target_home, _REMOTE_KILL, {
+    res = _run_remote(th, target_home, "queue_kill", {
         "worker_home": target_home, "host": th, "req": req,
-    }, ssh_fn=ssh_fn, op="queue_kill", who=who)
+    }, ssh_fn=ssh_fn, who=who)
 
     mode_txt = "按作废重排（不写 .failed）" if requeue else "记为人工终止（写 .failed，不自动重拉）"
     via_txt = f"（经 {pcfg['host_id']} 定位到主机 {th}）" if pcfg else ""
@@ -2832,119 +1954,12 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     }
 
 
-JOB_LOG_MAX_BYTES = 64 * 1024  # 读取受限任务日志单次字节上限（64 KiB）
-
-_REMOTE_JOB_LOG = (
-    "import json, os, re, sys\n"
-    "cfg = json.loads(sys.stdin.read())\n"
-    "root, jobs, job = cfg['root'], cfg['jobs'], cfg['job']\n"
-    "lines_n = max(1, min(int(cfg.get('lines') or 200), 1000))\n"
-    "max_bytes = max(1024, min(int(cfg.get('max_bytes') or 65536), 65536))\n"
-    "root_real = os.path.realpath(root)\n"
-    "jp = os.path.realpath(os.path.join(root_real, jobs))\n"
-    "try:\n"
-    "    jp_ok = os.path.commonpath((root_real, jp)) == root_real\n"
-    "except ValueError:\n"
-    "    jp_ok = False\n"
-    "if not jp_ok or not os.path.isfile(jp):\n"
-    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单文件不存在：%s' % jobs}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "envf = os.path.join(root_real, re.sub(r'\\.txt$', '.env', jobs))\n"
-    "txt = ''\n"
-    "if os.path.isfile(envf):\n"
-    "    try:\n"
-    "        txt = open(envf).read()\n"
-    "    except OSError:\n"
-    "        txt = ''\n"
-    "def _env_rel(key, default):\n"
-    "    m = re.search(r'^%s=(\"[^\"]*\"|\\'[^\\']*\\'|\\S+)' % key, txt, re.M)\n"
-    "    return m.group(1).strip('\"\\'') if m else default\n"
-    "ext_run_real = None\n"
-    "if cfg.get('data_root') and cfg.get('ext_run_rel'):\n"
-    "    rel_parts = [x for x in str(cfg['ext_run_rel']).replace('\\\\', '/').split('/') if x and x != '.']\n"
-    "    if rel_parts and '..' not in rel_parts and rel_parts[0] == 'runs' and len(rel_parts) >= 3:\n"
-    "        runs_base = os.path.realpath(os.path.join(os.path.expanduser(cfg['data_root']), 'runs'))\n"
-    "        cand_run = os.path.realpath(os.path.join(os.path.expanduser(cfg['data_root']), *rel_parts))\n"
-    "        try:\n"
-    "            if cand_run != runs_base and os.path.commonpath((runs_base, cand_run)) == runs_base:\n"
-    "                ext_run_real = cand_run\n"
-    "        except ValueError:\n"
-    "            pass\n"
-    "def _dir_allowed(d):\n"
-    "    try:\n"
-    "        if os.path.commonpath((root_real, d)) == root_real:\n"
-    "            return True\n"
-    "    except ValueError:\n"
-    "        pass\n"
-    "    if ext_run_real:\n"
-    "        try:\n"
-    "            if d != ext_run_real and os.path.commonpath((ext_run_real, d)) == ext_run_real:\n"
-    "                return True\n"
-    "        except ValueError:\n"
-    "            pass\n"
-    "    return False\n"
-    "# 强制核对 job 属于目标清单正文或该清单专属 QUEUE_STATE，防止同 root 共用 QUEUE_LOGS 时跨项目越权读日志\n"
-    "allowed_jobs = set()\n"
-    "try:\n"
-    "    for ln in open(jp, encoding='utf-8', errors='replace'):\n"
-    "        s = ln.strip()\n"
-    "        if s and not s.startswith('#') and '|' in s:\n"
-    "            allowed_jobs.add(s.split('|', 1)[0].strip())\n"
-    "except OSError:\n"
-    "    pass\n"
-    "st_dir = os.path.realpath(os.path.join(root_real, os.path.expanduser(_env_rel('QUEUE_STATE', 'results/_queue'))))\n"
-    "st_ok = _dir_allowed(st_dir)\n"
-    "if st_ok and os.path.isdir(st_dir):\n"
-    "    cf = os.path.join(st_dir, 'current')\n"
-    "    if os.path.isfile(cf):\n"
-    "        try:\n"
-    "            for cl in open(cf, encoding='utf-8', errors='replace'):\n"
-    "                ps = cl.split()\n"
-    "                if ps:\n"
-    "                    allowed_jobs.add(ps[0])\n"
-    "        except OSError:\n"
-    "            pass\n"
-    "    try:\n"
-    "        for fn in os.listdir(st_dir):\n"
-    "            if fn.endswith('.done'):\n"
-    "                allowed_jobs.add(fn[:-5])\n"
-    "            elif fn.endswith('.failed'):\n"
-    "                allowed_jobs.add(fn[:-7])\n"
-    "    except OSError:\n"
-    "        pass\n"
-    "if job not in allowed_jobs:\n"
-    "    print(json.dumps({'ok': False, 'code': 403, 'error': '任务 %s 不属于清单 %s，拒绝读取日志' % (job, jobs)}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "logs_dir = os.path.realpath(os.path.join(root_real, os.path.expanduser(_env_rel('QUEUE_LOGS', 'results/_logs'))))\n"
-    "if not _dir_allowed(logs_dir):\n"
-    "    print(json.dumps({'ok': False, 'code': 403, 'error': 'QUEUE_LOGS 越出队列目录边界'}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "lf = os.path.realpath(os.path.join(logs_dir, job + '.log'))\n"
-    "try:\n"
-    "    lf_ok = os.path.commonpath((logs_dir, lf)) == logs_dir\n"
-    "except ValueError:\n"
-    "    lf_ok = False\n"
-    "if not lf_ok:\n"
-    "    print(json.dumps({'ok': False, 'code': 403, 'error': '日志文件路径越界'}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "if not os.path.isfile(lf):\n"
-    "    print(json.dumps({'ok': False, 'code': 404, 'error': '任务日志不存在：%s' % (job + '.log')}, ensure_ascii=False))\n"
-    "    sys.exit(2)\n"
-    "with open(lf, 'rb') as f:\n"
-    "    f.seek(0, 2)\n"
-    "    sz = f.tell()\n"
-    "    f.seek(max(0, sz - max_bytes))\n"
-    "    raw = f.read().decode('utf-8', 'replace')\n"
-    "if sz > max_bytes and '\\n' in raw:\n"
-    "    raw = raw.split('\\n', 1)[1]\n"
-    "ls = raw.splitlines()[-lines_n:]\n"
-    "print(json.dumps({'ok': True, 'path': lf, 'size': sz, 'truncated': sz > max_bytes, 'lines': ls}, ensure_ascii=False))\n"
-)
+JOB_LOG_MAX_BYTES = WOPS.JOB_LOG_MAX_BYTES  # 读取受限任务日志单次字节上限（64 KiB）
 
 
 def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: str, *,
                  root: str | None = None, lines: int = 200, snap: dict | None = None, ssh_fn=None) -> dict:
-    """读取已登记队列下指定任务的受限日志尾部（SSH 与 Agent 统一实现，严守队列归属与日志目录围栏，#402）。"""
+    """读取已登记队列下指定任务的受限日志尾部（经 link.py 与 worker/ops.py 唯一实现，严守队列归属与日志目录围栏，#402/#725）。"""
     job_name = validate_job_name(job)
     if isinstance(lines, bool) or not isinstance(lines, int) or lines < 1 or lines > 1000:
         raise QueueError(400, "lines 必须是 1..1000 之间的整数")
@@ -2954,11 +1969,11 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
         "lines": lines, "max_bytes": JOB_LOG_MAX_BYTES,
     }
     hc = next((h for h in CF.all_hosts() if str(h.get("id")) == target["host"]), None)
-    if hc and CF.is_standalone(hc) and hc.get("data_root"):
+    if hc and CP.host_caps(hc).home[0] == "local" and hc.get("data_root"):
         _, _, slug = external_run_dirs(str(hc["data_root"]), project, target["root"], target["jobs"])
         log_spec["data_root"] = str(hc["data_root"])
         log_spec["ext_run_rel"] = f"runs/{project}/{slug}"
-    res = _run_remote(target["host"], target["home"], _REMOTE_JOB_LOG, log_spec, ssh_fn=ssh_fn, op="job_log", who=who)
+    res = _run_remote(target["host"], target["home"], "job_log", log_spec, ssh_fn=ssh_fn, who=who)
     out_lines = res.get("lines") if isinstance(res.get("lines"), list) else []
     return {
         "ok": True,
