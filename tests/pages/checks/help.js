@@ -21,7 +21,7 @@ module.exports = function register(ctx) {
     const C = makeOv({hash: "#/"});
     const secs = run(C, "HELP_SECTIONS");
     const tips = run(C, "HELP_TIPS");
-    ok(Array.isArray(secs) && secs.length >= 8, "HELP_SECTIONS 应包含普通用户与管理员章节");
+    ok(Array.isArray(secs) && secs.length === 7, `HELP_SECTIONS 应包含 4 个普通用户章节与 3 个管理员章节，实际 ${secs.length} 个`);
     const secIds = new Set(secs.map(s => s.id));
     ok(secIds.size === secs.length, "HELP_SECTIONS 中存在重复章节 id");
 
@@ -58,18 +58,36 @@ module.exports = function register(ctx) {
     has(sideHtml, 'href="#/help"', "桌面侧栏底部应有使用说明入口");
     has(sideHtml, "使用说明", "桌面侧栏底部应显示「使用说明」");
 
-    // 从 Colab 额度页打开 #/help，应自动定位到 colab 且保留 BG
+    // 从 Colab 额度页打开 #/help，应自动定位到 standalone 且保留 BG
     run(C, 'nav("#/help")');
     const h = drwHtml(C);
     clean(h, "#/help（管理员）");
-    has(h, 'data-help-sec="colab"', "从 Colab 页打开 #/help 应默认定位到 colab 章节");
+    has(h, 'data-help-sec="standalone"', "从 Colab 页打开 #/help 应默认定位到 standalone 章节");
+    has(h, 'href="intro.html"', "LIVE 看板帮助抽屉底部应包含按需打开 intro.html 的入口");
+    has(h, "查看完整架构与算法介绍（图文版）↗", "按需入口文案应准确");
     has(h, "平台与运维", "管理员应看到平台服务器与自动运维章节");
     has(h, "算力池", "管理员应看到算力池章节");
     has(h, "人员与权限", "管理员应看到人员与公网权限章节");
 
+    // 旧书签 #/help/colab 与 #/help/account 应平滑落到新章节，并带按需图文锚点入口
+    run(C, 'nav("#/help/colab")');
+    const colabH = drwHtml(C);
+    has(colabH, 'data-help-sec="standalone"', "旧书签 #/help/colab 应映射到 standalone");
+    has(colabH, 'href="intro.html#colab-guide"', "接入主机/Colab 章节应带按需 Colab 图文教程链接");
+    run(C, 'nav("#/help/account")');
+    const faqH = drwHtml(C);
+    has(faqH, 'data-help-sec="faq"', "旧书签 #/help/account 应映射到 faq");
+    has(faqH, 'href="intro.html#push-guide"', "常见问题章节应带按需手机推送配置图解链接");
+    run(C, 'nav("#/help/overview")');
+    has(drwHtml(C), 'href="intro.html#algo"', "看懂排队与状态末尾应提供直达算法区的 intro.html#algo 入口");
+
     // 关闭抽屉应回到 Colab 底页
     run(C, "closeDrw()");
     ok(C.location.hash === "#/fleet/colab", `关闭帮助抽屉后应回到原底页，实际为 ${C.location.hash}`);
+
+    // 离线快照模式不输出 intro.html 死链
+    const off = makeOv({hash: "#/help/overview", protocol: "file:"});
+    ok(!drwHtml(off).includes("intro.html"), "离线快照预览不应输出 intro.html 链接");
 
     // 逐个渲染所有章节确认零报错与零泄漏
     const secs = run(C, "HELP_SECTIONS");
@@ -97,7 +115,7 @@ module.exports = function register(ctx) {
     has(moreHtml, 'href="#/help"', "移动端「更多」面板底部应有使用说明入口");
 
     const vis = run(C, "helpVisibleSections()");
-    ok(vis.length === 5, `普通用户应只看到 5 个章节，实际 ${vis.length} 个`);
+    ok(vis.length === 4, `普通用户应只看到 4 个章节，实际 ${vis.length} 个`);
     ok(vis.every(s => !s.admin), "普通用户可见章节中不得混入 admin 章节");
 
     // 尝试直访管理员章节 URL 必须回退到普通用户章节，不得泄露

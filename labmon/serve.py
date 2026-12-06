@@ -42,6 +42,7 @@
 
 路由：
     /                       全局调度页：各主机现读的容量与各任务用量（读 worker 的状态，只读），并列出全部项目
+    /intro.html             按需读取的图文版架构与算法介绍（复用仓库 docs/intro.html，须登录）
     /overview.json          全局页的数据，页面每 15 秒取一次
     POST /collect[?fresh]   立即重读一次各主机（project 或 deploy 作用域），返回全局快照；离上一轮不到 MIN_GAP 秒时不采，返回现有快照并带 "cached": true；
                             带 fresh（页面刚改了配置或状态）不受 MIN_GAP 限制，且等请求之后才开始的那一轮
@@ -102,6 +103,7 @@ import traceback
 import zlib
 from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -180,6 +182,28 @@ _EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _HOST_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _OVERVIEW_OCC_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _DISK_DETAIL_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
+_INTRO_HTML_PATH = Path(__file__).resolve().parent.parent / "docs" / "intro.html"
+
+
+def _intro_html_packed() -> _Packed | None:
+    """按需读取并缓存仓库 docs/intro.html（单一来源，绝不内联进主看板，#757）。"""
+    path = _INTRO_HTML_PATH
+    if not path.is_file():
+        return None
+    sig = file_sig(path)
+    if sig is None:
+        return None
+    key = ("intro_html", str(path))
+    hit = _ver_cache_get(_HTML_CACHE, key, sig)
+    if hit is not None:
+        return hit
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    packed = _pack_response(raw)
+    _ver_cache_put(_HTML_CACHE, key, sig, packed, _HTML_CACHE_MAX)
+    return packed
 
 
 def _lru_get(cache: OrderedDict, key):
@@ -2102,6 +2126,11 @@ class Handler(BaseHTTPRequestHandler):
             name, data = BK.make_bytes()
             log(f"备份由 {who.name} 取走：{name}，{len(data) // 1024} KiB")
             return self._send(200, data, "application/gzip", extra={"Content-Disposition": f'attachment; filename="{name}"'})
+        if path == "/intro.html":
+            packed = _intro_html_packed()
+            if packed is None:
+                return self._send(404, "not found", "text/plain; charset=utf-8")
+            return self._send_packed(packed, "text/html; charset=utf-8", cache="private, no-cache")
         if path in ("/", "/index.html"):
             packed = _overview_packed(who)
             if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
@@ -3706,6 +3735,7 @@ ROUTES = [
     _R("POST", r"/api/pools/(save|remove)", "admin", admin=True, lan=True),
     _R("POST", r"/api/fleet/(promote|demote)", "admin", admin=True, lan=True),  # 组内服务器一键登记/撤回常驻主机（#434），仅内网管理员
     _R("GET", r"/assets/[A-Za-z0-9._-]+", "read"),                     # 带内容哈希的静态 JS/CSS 白名单资源（#460）：须登录，不匿名暴露
+    _R("GET", r"/intro\.html", "read"),                                 # 按需图文版架构与算法介绍（#757，复用 docs/intro.html，须登录）
     _R("GET", r"/|/index\.html|/overview\.json|/records\.json", "read"),   # 普通用户只看到自己的（users.view、users.visible）
     _R("GET", r"/p/.*", "read", own="path"),                           # 项目页：普通用户只看自己的项目（#167）
     _R("GET", r"/fleet/(op|plan|pools)\.json", "read", admin=True),   # 平台操作进度、向导预览与资源池余量只给管理员

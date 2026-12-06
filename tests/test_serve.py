@@ -6406,3 +6406,70 @@ class UiVersionHeader559Test(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_intro_html_route_auth_cache_404_and_not_inlined(self):
+        """#757：GET /intro.html 须登录、按需读取 docs/intro.html（不内联主页）、支持 ETag/304、文件缺失 404。"""
+        from labmon import fleetboot as FB
+        r = S.route_of("GET", "/intro.html")
+        self.assertEqual(r.scope, "read")
+        self.assertFalse(r.admin)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
+            "LABMON_STATE": td + "/state",
+            "LABMON_HOSTS": str(ROOT / "tests" / "_no_user_hosts.toml"),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        }):
+            d = Path(td)
+            pid = register(write_config(d, d / "proj", d / "out"))
+            FB.set_person("OWNER", create=True, roster_only=True)
+            U.add("boss", "admin", "test", person="OWNER")
+            FB.set_person("ALICE", create=True, roster_only=True)
+            U.add("alice", "user", "test", person="ALICE")
+            sid, _ = U.setup("alice", U.reset("alice", "test"), "alice-secret-pw", "lan")
+            proj = Project(pid, interval=3600)
+            snap_ov = {
+                "generated": 1700000000, "hosts": [], "notices": [], "colors": {},
+                "projects": [{"id": pid, "title": "测试项目", "alerts": 0, "lanes": []}],
+            }
+            save_json(state_dir() / "snapshot.json", snap_ov)
+
+            srv = Server(("127.0.0.1", 0), [proj])
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                # 1. 未登录访问 GET /intro.html 被拦截并 302 跳转登录页（相对路径兼容反代前缀）
+                st0, hd0, bd0 = self._req(base, "/intro.html")
+                self.assertEqual(st0, 302)
+                self.assertEqual(hd0.get("location"), "login?next=intro.html")
+                self.assertNotIn("3 分钟看懂怎么用", bd0.decode("utf-8", errors="ignore"))
+
+                # 2. 已登录普通用户返回 200 + text/html; charset=utf-8，包含分层导览、架构图与算法锚点
+                st1, hd1, bd1 = self._req(base, "/intro.html", cookie=sid)
+                self.assertEqual(st1, 200)
+                self.assertIn("text/html", hd1.get("content-type", ""))
+                self.assertEqual(hd1.get("cache-control"), "private, no-cache")
+                intro_text = bd1.decode("utf-8")
+                self.assertIn("3 分钟看懂怎么用", intro_text)
+                self.assertIn('id="arch"', intro_text)
+                self.assertIn('id="algo"', intro_text)
+                self.assertIn("<svg", intro_text)
+
+                # 3. 带 If-None-Match 命中 304
+                st304, _, b304 = self._req(base, "/intro.html", cookie=sid, headers={"If-None-Match": hd1["etag"]})
+                self.assertEqual(st304, 304)
+                self.assertEqual(b304, b"")
+
+                # 4. 主页 GET / 绝未内联 docs/intro.html
+                st_home, _, bd_home = self._req(base, "/", cookie=sid)
+                self.assertEqual(st_home, 200)
+                home_text = bd_home.decode("utf-8")
+                self.assertNotIn("3 分钟看懂怎么用", home_text)
+                self.assertNotIn('id="a-place"', home_text)
+
+                # 5. 文件缺失时优雅返回 404
+                with mock.patch.object(S, "_INTRO_HTML_PATH", d / "missing-intro.html"):
+                    st404, _, _ = self._req(base, "/intro.html", cookie=sid)
+                    self.assertEqual(st404, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()

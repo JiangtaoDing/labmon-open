@@ -286,6 +286,26 @@ class PagesTest(unittest.TestCase):
         self.assertEqual(dead, [], f"页面引用了未在 help.js 定义的微提示 key：{dead}")
         self.assertEqual(orphan, [], f"help.js 中存在未被页面引用的孤儿微提示 key：{orphan}")
 
+        # 校验全仓所有 DH.help("...") 均命中 HELP_SECTIONS 有效章节（#757）
+        sec_ids = set(re.findall(r'^\s+id:\s*"([a-zA-Z0-9_]+)"', help_src, re.M))
+        dh_refs = set()
+        for p in sorted((pkg / "overview_js").glob("*.js")):
+            dh_refs.update(re.findall(r"""\bDH\.help\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", p.read_text(encoding="utf-8")))
+        self.assertEqual(sorted(dh_refs - sec_ids), [], f"DH.help 引用了不存在的帮助章节：{sorted(dh_refs - sec_ids)}")
+
+        # 校验 docs/intro.html 锚点完整且未内联进 overview.html / help.js（#757）
+        intro_html = Path(ROOT, "docs", "intro.html").read_text(encoding="utf-8")
+        intro_ids = set(re.findall(r'\bid="([^"]+)"', intro_html))
+        intro_hrefs = set(re.findall(r'\bhref="#([^"]+)"', intro_html))
+        self.assertIn("arch", intro_ids, "docs/intro.html 缺少 #arch 锚点")
+        self.assertIn("algo", intro_ids, "docs/intro.html 缺少 #algo 锚点")
+        self.assertIn("push-guide", intro_ids, "docs/intro.html 缺少 #push-guide 锚点")
+        self.assertIn("colab-guide", intro_ids, "docs/intro.html 缺少 #colab-guide 锚点")
+        self.assertEqual(sorted(intro_hrefs - intro_ids), [], f"docs/intro.html 存在死锚点：{sorted(intro_hrefs - intro_ids)}")
+        ov_html = (pkg / "overview.html").read_text(encoding="utf-8")
+        self.assertNotIn("3 分钟看懂怎么用", ov_html, "overview.html 不得内联 docs/intro.html")
+        self.assertNotIn("3 分钟看懂怎么用", help_src, "help.js 不得内联 docs/intro.html")
+
         concepts = Path(ROOT, "docs", "concepts.md").read_text(encoding="utf-8")
         self.assertIn("overview_js/help.js", concepts, "docs/concepts.md 唯一实现表未登记 overview_js/help.js")
         self.assertIn("helpTip", concepts, "docs/concepts.md 唯一实现表未登记 helpTip")

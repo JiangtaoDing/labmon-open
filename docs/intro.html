@@ -53,7 +53,22 @@ h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.25; margin: 6px 0 12px; f
 .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 0 24px; margin: 8px 0 0; padding: 0; list-style: none; }
 .facts li { margin: 0; padding: 8px 0; border-top: 1px solid var(--line); font-size: 13.5px; color: var(--muted); }
 .facts b { display: block; color: var(--ink); font-family: var(--mono); font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
-nav.toc { margin-top: 20px; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 14px; }
+.quick-card { margin: 18px 0 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+.quick-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 12px; }
+.quick-hd h2 { font-size: 18px; margin: 0; }
+.layer-tag { display: inline-block; font-family: var(--mono); font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--soft); color: var(--muted); vertical-align: middle; margin-right: 8px; font-weight: 500; }
+.quick-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+.quick-grid li { margin: 0; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font-size: 13.5px; color: var(--muted); }
+.quick-grid b { display: block; color: var(--ink); font-size: 14px; margin-bottom: 4px; }
+.jump-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.jump-btn { display: inline-flex; align-items: center; gap: 4px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font-size: 13px; font-weight: 500; text-decoration: none; }
+.jump-btn:hover { border-color: var(--link); color: var(--link); }
+.jump-btn.pri { background: var(--lab); border-color: var(--lab); color: #fff; }
+.jump-btn.pri:hover { opacity: .9; color: #fff; }
+.anchor-pt { display: block; scroll-margin-top: 16px; }
+nav.toc { margin-top: 20px; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; }
+nav.toc .toc-grp { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
+nav.toc .toc-lbl { font-size: 12.5px; font-weight: 600; color: var(--ink); }
 nav.toc a { color: var(--muted); text-decoration: none; }
 nav.toc a:hover { color: var(--link); text-decoration: underline; }
 nav.toc .sub { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 13px; padding-left: 0; }
@@ -177,30 +192,310 @@ html { scroll-behavior: smooth; }
 
 <div class="wrap">
 <header>
-  <div class="kicker">labmon · 项目介绍 · 内容随当前源码版本维护</div>
+  <div class="kicker">labmon · 使用指南、整体架构与算法原理（图文版）</div>
   <h1>labmon 介绍</h1>
-  <p class="lede">labmon 让多项目、多角色共用实验室 GPU 服务器、共有型算力池、外租或自有独立机（Linux / WSL2 / 原生 Windows / macOS MPS）与 Colab 临时实例：每台常驻机一个 worker 统一决定谁什么时候用哪张卡，一个看板把项目、主机、算力池与组内资源收在一处看，实验会话只管写清单和处理告警。</p>
-  <p class="rule"><b>以规则文档为准。</b>本页给人看，概括功能与算法；和 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a> 与 <a href="https://github.com/SmallSpider0/labmon-open/tree/main/docs">docs/</a> 不一致时照它们。文中的数字（阈值、倍数、时长）都从代码里核对过，改了代码以代码为准。</p>
-  <ul class="facts" aria-label="几个数">
-    <li><b>每台 1 个 worker · 10 秒一轮</b>单文件，只用 Python 3.8 标准库；支持 Linux / WSL2 / 原生 Windows / macOS</li>
-    <li><b>共有算力池 · 共享队列</b>多池隔离，<code>pool</code> / <code>pool:&lt;id&gt;</code> 入口，池内各台逐行认领，失联的行冻结等确认</li>
-    <li><b>推演往后排 7 天</b>真放行与推演共用同一份准入与公平份额</li>
-    <li><b>组内机 10 分钟一探 · 账号隔离</b>未开账号只读；已开账号组员机默认自动接入本人调度</li>
+  <p class="lede">labmon 帮课题组把实验室 GPU 服务器、共有算力池、个人电脑、外租机器和 Colab 统一管起来：大家照常写代码和实验清单，labmon 负责自动排队、分卡、盯进度和发提醒。</p>
+  <div class="quick-card" id="quick">
+    <div class="quick-hd">
+      <h2><span class="layer-tag">面向使用者</span>3 分钟看懂怎么用</h2>
+      <span class="sm" style="color:var(--muted);font-size:13px">只想马上跑实验看这里；想看系统设计和算法图解直接点下方跳转</span>
+    </div>
+    <ul class="quick-grid">
+      <li><b>1. 拿账号，让 AI 接项目</b>登录后去「我的 → 账号与安装」复制上手指令交给 AI 助手，按提示在终端运行 <code>labmon login</code>，AI 会帮你配好项目和任务清单。</li>
+      <li><b>2. 在总览与项目页盯进度</b>总览页看所有可用主机、排队顺序和告警；点进项目页看时间线、每个任务的等待原因和预计跑完时间。</li>
+      <li><b>3. 随时加自己的算力</b>点侧栏「接入主机」可把个人电脑或外租服务器加进来一起排队；Google Colab 在实验会话里按需自动调用，余额与用量仅本人可见。</li>
+    </ul>
+    <div class="jump-bar">
+      <a class="jump-btn pri" href="#arch">查看整体架构与协作图 ↓</a>
+      <a class="jump-btn pri" href="#algo">查看调度与算法原理（图文版）↓</a>
+      <a class="jump-btn" href="#push-guide">手机推送配置图解</a>
+      <a class="jump-btn" href="#colab-guide">Colab 图文教程</a>
+      <a class="jump-btn" href="#alerts">常见告警处理</a>
+    </div>
+  </div>
+  <ul class="facts" aria-label="核心速览">
+    <li><b>每台 1 个 worker · 10 秒一轮</b>单文件、零第三方依赖；支持 Linux / WSL2 / 原生 Windows / macOS</li>
+    <li><b>共有算力池 · 共享队列</b>多池隔离，池内各台逐行认领，失联的行冻结等确认</li>
+    <li><b>推演往后排 7 天</b>页面上的预计开始/结束时间与真实放行共用同一套规则</li>
+    <li><b>账号隔离 · 按需查看</b>普通成员只看自己的项目与有权主机；完整架构与算法按需打开</li>
   </ul>
   <nav class="toc" aria-label="目录">
-    <a href="#what">它是什么</a>
-    <a href="#parts">各部分怎么配合</a>
-    <a href="#daily">日常怎么用</a>
-    <a href="#board">看板上看到什么</a>
-    <a href="#alerts">告警与该怎么办</a>
-    <a href="#algos">关键算法</a>
-    <a href="#bounds">不做的事</a>
-    <a href="#docs">文档</a>
-    <div class="sub"><span>算法与机制：</span>
+    <div class="toc-grp"><span class="toc-lbl">使用者速览：</span>
+      <a href="#quick">3 分钟上手</a>
+      <a href="#push-guide">手机推送怎么配</a>
+      <a href="#colab-guide">Colab 怎么配合用</a>
+      <a href="#what">它是什么</a>
+      <a href="#daily">日常怎么用</a>
+      <a href="#board">看板上看到什么</a>
+      <a href="#alerts">告警与该怎么办</a>
+    </div>
+    <div class="toc-grp"><span class="toc-lbl">架构与算法原理（图文详解）：</span>
+      <a href="#arch">整体架构与各部分协作</a>
+      <a href="#algo">调度与算法原理</a>
+      <a href="#bounds">不做的事</a>
+      <a href="#docs">规则文档</a>
+    </div>
+    <div class="sub"><span>算法与机制图解：</span>
       <a href="#a-place">准入</a><a href="#a-cpu">保底核与 CPU 视图</a><a href="#a-order">放行顺序</a><a href="#a-sim">推演</a><a href="#a-dep">依赖与占位</a><a href="#a-gang">成组起跑</a><a href="#a-par">并行清单</a><a href="#a-est">估计与时长</a><a href="#a-eta">按进度估结束</a><a href="#a-io">CPU 与读写</a><a href="#a-borrow">借用</a><a href="#a-pull">拉取与外援</a><a href="#a-pool">共有算力池</a><a href="#a-member">普通用户与组员机</a><a href="#a-ext">外部机与本地盘</a><a href="#a-ephemeral">Colab 临时主机</a><a href="#a-ka">保活</a><a href="#a-renew">续租</a><a href="#a-down">掉线判定</a>
     </div>
   </nav>
 </header>
+
+<section id="quick-visuals">
+  <h2><span class="layer-tag">一看就懂</span>AI 3 步上手与时间线色块图例</h2>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 840 138" role="img" aria-label="AI 3 步上手流程：第 1 步登录看板拿上手指令，第 2 步交给 AI 安装并本人在终端 labmon login，第 3 步 AI 写清单排队、看板自动盯进度与发告警">
+        <defs>
+          <marker id="aq1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+        <rect class="node-k" x="14" y="18" width="244" height="102" rx="8"/>
+        <circle cx="40" cy="44" r="13" class="f-lab"/>
+        <text class="t-on" x="36" y="49">1</text>
+        <text class="t" x="62" y="49">登录看板拿指令</text>
+        <text class="s" x="30" y="76">用设置码设口令登录看板</text>
+        <text class="s" x="30" y="98">进「我的 → 账号与安装」复制指令</text>
+
+        <path class="edge" d="M258,69 H294" marker-end="url(#aq1)"/>
+
+        <rect class="node-k" x="298" y="18" width="244" height="102" rx="8"/>
+        <circle cx="324" cy="44" r="13" class="f-lab"/>
+        <text class="t-on" x="320" y="49">2</text>
+        <text class="t" x="346" y="49">交给 AI 装好并登录</text>
+        <text class="s" x="314" y="76">AI 自动装 labmon 与 skill</text>
+        <text class="s" x="314" y="98">停下时本人在终端跑 labmon login</text>
+
+        <path class="edge" d="M542,69 H578" marker-end="url(#aq1)"/>
+
+        <rect class="node-r" x="582" y="18" width="244" height="102" rx="8"/>
+        <circle cx="608" cy="44" r="13" class="f-run"/>
+        <text class="t-on" x="604" y="49">3</text>
+        <text class="t" x="630" y="49">写清单排队、看板盯盘</text>
+        <text class="s" x="598" y="76">AI 按 skill 提交清单与挂 wait</text>
+        <text class="s" x="598" y="98">在总览与项目页看进度、收提醒</text>
+      </svg>
+    </div>
+    <figcaption>日常只需把上手指令粘贴给 AI，口令、设置码、令牌和 SSH 私钥永远只留在自己手里。</figcaption>
+  </figure>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心蓝块为已完成，青色块为运行中，红竖线为现在时刻，淡蓝块为推演排队，琥珀斜纹为外部或占位，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
+        <defs>
+          <pattern id="qhat" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <rect width="6" height="6" class="f-oth2"/><line x1="0" y1="0" x2="0" y2="6" class="s-oth"/>
+          </pattern>
+        </defs>
+        <line class="axis" x1="20" y1="74" x2="820" y2="74"/>
+        <rect class="f-lab" x="28" y="38" width="128" height="28" rx="4"/>
+        <text class="t-on" x="64" y="56">已完成</text>
+
+        <rect class="f-run" x="164" y="38" width="152" height="28" rx="4"/>
+        <text class="t-on" x="212" y="56">运行中</text>
+
+        <line class="now" x1="252" y1="22" x2="252" y2="82"/>
+        <text class="lbl-b" x="240" y="16">现在</text>
+
+        <rect class="f-lab2" x="324" y="38" width="154" height="28" rx="4"/>
+        <text x="366" y="56">推演排队</text>
+
+        <rect fill="url(#qhat)" stroke="var(--oth)" stroke-width="1" x="488" y="38" width="122" height="28" rx="4"/>
+        <text x="514" y="56">占位/外部</text>
+
+        <line class="gate" x1="654" y1="22" x2="654" y2="82"/>
+        <text class="lbl-b" x="624" y="16">租期到期线</text>
+        <text class="s" x="620" y="102">到期前停放新任务</text>
+
+        <line x1="766" y1="22" x2="766" y2="82" stroke="var(--oth)" stroke-width="1.6" stroke-dasharray="5 3"/>
+        <text x="726" y="16" fill="var(--oth)" font-size="12">Colab 24h 线</text>
+        <text class="s" x="724" y="102">22h 提醒存盘换机</text>
+
+        <text class="s" x="28" y="102">实心 = 已跑完</text>
+        <text class="s" x="164" y="102">青色 = 正在跑</text>
+        <text class="s" x="324" y="102">淡色 = 预计何时排到</text>
+        <text class="s" x="488" y="102">斜纹 = 占位或他人/外部</text>
+      </svg>
+    </div>
+    <figcaption>看板总览与项目页的时间线都用这套颜色：一眼分清已跑完、正在跑、排队中以及到期红线。</figcaption>
+  </figure>
+</section>
+
+<section id="push-guide">
+  <h2><span class="layer-tag">手把手图解</span>手机推送怎么配（Bark / ntfy）</h2>
+  <p class="prose">配好手机推送后，实验跑完、主机掉线或租期快到都会直接推到手机上。iPhone 推荐装免费开源的 <b>Bark</b>（App Store 搜索 Bark），Android 或多端可用 <b>ntfy</b>。</p>
+
+  <h3>方式一：iPhone 使用 Bark（最容易踩坑：只复制前缀，别带测试文字）</h3>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 860 326" role="img" aria-label="Bark 配置 3 步示意图：第 1 步打开 Bark 主页，红框圈出只复制 https://api.day.app/你的设备Key/ 前缀，不要带后面的测试文字；第 2 步粘贴到看板我的账号推送页；第 3 步保存并点测试推送确认手机收到">
+        <defs>
+          <marker id="apb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+          <marker id="apr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+        <!-- 左侧：模拟 iPhone Bark 主页 -->
+        <rect x="20" y="14" width="320" height="296" rx="22" class="node" stroke-width="2"/>
+        <rect x="132" y="24" width="96" height="12" rx="6" class="band"/>
+        <text class="t" x="40" y="62">Bark（iPhone 主页）</text>
+        <text class="m" x="266" y="61">已连接</text>
+
+        <!-- 模拟 Bark 卡片 -->
+        <rect x="34" y="78" width="292" height="106" rx="8" fill="var(--bg)" stroke="var(--line)"/>
+        <text class="s" x="46" y="98">推送地址示例（点击右侧复制按钮）</text>
+        <!-- 完整 URL 拆成正确前缀 + 错误后缀 -->
+        <rect x="44" y="108" width="194" height="32" rx="5" fill="var(--bad-soft)" stroke="var(--bad)" stroke-width="1.8" stroke-dasharray="4 2"/>
+        <text class="m" x="50" y="128" fill="var(--ink)">https://api.day.app/你的Key/</text>
+        <rect x="242" y="108" width="76" height="32" rx="5" fill="var(--soft)" stroke="var(--line)"/>
+        <text class="m" x="248" y="128" text-decoration="line-through">测试内容</text>
+
+        <!-- 红标 ① -->
+        <circle cx="54" cy="166" r="11" fill="var(--bad)"/>
+        <text class="t-on" x="50" y="170">1</text>
+        <text class="lbl-b" x="72" y="170">只复制红框里的前缀（以 / 结尾）</text>
+
+        <!-- 底部提示 -->
+        <rect x="34" y="198" width="292" height="94" rx="8" fill="var(--soft)" stroke="var(--line)"/>
+        <text class="t" x="48" y="222" font-size="13">常见踩坑提醒</text>
+        <text class="s" x="48" y="244">✓ 正确：https://api.day.app/AbCd1234/</text>
+        <text class="lbl-b" x="48" y="266">✗ 不要带后面的「/这里改成推送内容」</text>
+        <text class="s" x="48" y="284">（若要端到端加密，点 Bark 右上角加密设置）</text>
+
+        <!-- 箭头 ① → ② -->
+        <path class="edge" d="M342,124 H396" marker-end="url(#apb)"/>
+
+        <!-- 右侧：模拟看板「我的 → 通知推送」卡片 -->
+        <rect x="402" y="14" width="438" height="296" rx="10" class="node-k"/>
+        <text class="t" x="422" y="46">看板：我的 → 通知推送</text>
+        <text class="s" x="422" y="68">路径：点击左下角头像 → 通知推送</text>
+
+        <!-- 输入框 ② -->
+        <circle cx="434" cy="100" r="11" class="f-lab"/>
+        <text class="t-on" x="430" y="104">2</text>
+        <text x="452" y="104" font-weight="600">粘贴到「推送地址」输入框</text>
+        <rect x="422" y="114" width="398" height="36" rx="6" fill="var(--bg)" stroke="var(--lab)" stroke-width="1.6"/>
+        <text class="m" x="434" y="136">https://api.day.app/AbCd1234/</text>
+
+        <!-- 选项 -->
+        <rect x="422" y="162" width="188" height="28" rx="5" class="band"/>
+        <text class="s" x="434" y="180">☑ 按事件类别静音不需要的</text>
+        <rect x="620" y="162" width="200" height="28" rx="5" class="band"/>
+        <text class="s" x="632" y="180">☐ 可选：Bark 加密密钥</text>
+
+        <!-- 按钮 ③ -->
+        <circle cx="434" cy="218" r="11" class="f-run"/>
+        <text class="t-on" x="430" y="222">3</text>
+        <text x="452" y="222" font-weight="600">保存后点「测试推送」验证连通</text>
+        <rect x="422" y="234" width="84" height="32" rx="6" class="f-lab"/>
+        <text class="t-on" x="448" y="254">保存</text>
+        <rect x="518" y="234" width="108" height="32" rx="6" class="f-run"/>
+        <text class="t-on" x="542" y="254">测试推送</text>
+
+        <!-- 结果气泡 -->
+        <path class="edge-r" d="M626,250 H662" marker-end="url(#apr)"/>
+        <rect x="668" y="228" width="152" height="58" rx="8" class="node-r"/>
+        <text class="lbl-r" x="680" y="250" font-weight="700">手机立刻响铃</text>
+        <text class="s" x="680" y="270">看到测试消息即成功</text>
+      </svg>
+    </div>
+    <figcaption>Bark 只需复制 <code>https://api.day.app/你的设备Key/</code> 这一段前缀；如果开了加密但手机没解开，点进看板就能看原文。</figcaption>
+  </figure>
+
+  <h3>方式二：Android / 多端使用 ntfy（3 步订阅随机频道）</h3>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 860 144" role="img" aria-label="ntfy 配置 3 步示意图：第 1 步在 ntfy App 订阅一个不易撞名的随机频道名；第 2 步拼出完整 URL https://ntfy.sh/频道名；第 3 步填进看板我的账号推送页并点测试推送">
+        <defs>
+          <marker id="an1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+        <rect class="node" x="14" y="18" width="250" height="106" rx="8"/>
+        <circle cx="40" cy="44" r="12" class="f-lab"/>
+        <text class="t-on" x="36" y="48">1</text>
+        <text class="t" x="60" y="48">App 内订阅随机主题</text>
+        <text class="s" x="30" y="74">打开 ntfy 点「+」输入随机词</text>
+        <text class="m" x="30" y="98">例如：labmon-k9x2m7q4</text>
+
+        <path class="edge" d="M264,71 H300" marker-end="url(#an1)"/>
+
+        <rect class="node" x="304" y="18" width="250" height="106" rx="8"/>
+        <circle cx="330" cy="44" r="12" class="f-lab"/>
+        <text class="t-on" x="326" y="48">2</text>
+        <text class="t" x="350" y="48">拼出完整推送 URL</text>
+        <text class="s" x="320" y="74">前缀 https://ntfy.sh/ + 主题名</text>
+        <text class="m" x="320" y="98">https://ntfy.sh/labmon-k9x2m7q4</text>
+
+        <path class="edge" d="M554,71 H590" marker-end="url(#an1)"/>
+
+        <rect class="node-r" x="594" y="18" width="250" height="106" rx="8"/>
+        <circle cx="620" cy="44" r="12" class="f-run"/>
+        <text class="t-on" x="616" y="48">3</text>
+        <text class="t" x="640" y="48">填进看板并点测试</text>
+        <text class="s" x="610" y="74">进「我的 → 通知推送」选 ntfy</text>
+        <text class="s" x="610" y="98">粘贴 URL → 保存 → 测试推送</text>
+      </svg>
+    </div>
+    <figcaption>ntfy 主题名是公开可订阅的，务必起一串带随机字符的名字（如 <code>labmon-k9x2m7q4</code>），避免和别人撞名。</figcaption>
+  </figure>
+</section>
+
+<section id="colab-guide">
+  <h2><span class="layer-tag">手把手图解</span>Google Colab 是什么、怎么配合用</h2>
+  <div class="prose">
+    <p><b>Google Colab</b> 是 Google 提供的个人云端 GPU 运行环境，按你自己账号的 <b>CU（Compute Units）</b> 计费。实验室卡紧张或你想临时跑一批短实验时，可以直接让 AI 在实验会话里调用 Colab 跑。</p>
+    <ul>
+      <li><b>不用在网页「接入主机」里添加</b>：Colab 实例每次都是临时分配的，直接在实验会话里告诉 AI 用 Colab 跑即可，看板会在实例启动后自动显示。</li>
+      <li><b>不占组内份额、仅本人可见</b>：Colab 属于你的个人付费算力，不计入课题组公平份额；CU 余额、Google Drive 空间与在线实例只有你自己看得到，看板绝不保存你的 Google 登录凭据，也不会替你抢卡。</li>
+      <li><b>同步余额与防空烧</b>：在终端运行 <code>labmon colab sync</code> 即可同步 CU 余额与 Drive 空间；空转太久或快满 24 小时前看板会自动提醒，也可在「我的 Colab」一键停止实例止损。</li>
+    </ul>
+  </div>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步实验会话按需让 AI 拉起个人云端 GPU；第 2 步训练脱离 notebook 运行并上报心跳与进度；第 3 步看板总览与我的 Colab 实时监控、24h 预警与一键停止；第 4 步任务跑完自动释放实例防空烧 CU，产物保留在 Google Drive">
+        <defs>
+          <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+          <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+        <rect class="node-k" x="14" y="20" width="186" height="122" rx="8"/>
+        <circle cx="38" cy="44" r="11" class="f-lab"/>
+        <text class="t-on" x="34" y="48">1</text>
+        <text class="t" x="56" y="48">会话按需拉起</text>
+        <text class="s" x="28" y="74">直接让 AI 用 Colab 跑</text>
+        <text class="s" x="28" y="96">无需去「接入主机」</text>
+        <text class="m" x="28" y="122">labmon colab launch</text>
+
+        <path class="edge" d="M200,81 H228" marker-end="url(#ac1)"/>
+
+        <rect class="node-o" x="232" y="20" width="188" height="122" rx="8"/>
+        <circle cx="256" cy="44" r="11" fill="var(--oth)"/>
+        <text class="t-on" x="252" y="48">2</text>
+        <text class="t" x="274" y="48">云端 GPU 跑实验</text>
+        <text class="s" x="246" y="74">按个人 CU 计费</text>
+        <text class="s" x="246" y="96">自动保活并上报进度</text>
+        <text class="s" x="246" y="118">产物存 Google Drive</text>
+
+        <path class="edge-r" d="M420,81 H448" marker-end="url(#acr)"/>
+
+        <rect class="node-r" x="452" y="20" width="194" height="122" rx="8"/>
+        <circle cx="476" cy="44" r="11" class="f-run"/>
+        <text class="t-on" x="472" y="48">3</text>
+        <text class="t" x="494" y="48">看板实时监控</text>
+        <text class="s" x="466" y="74">总览与「我的 Colab」可见</text>
+        <text class="s" x="466" y="96">22h / 空转 / 余额预警</text>
+        <text class="s" x="466" y="118">支持网页一键停止实例</text>
+
+        <path class="edge" d="M646,81 H674" marker-end="url(#ac1)"/>
+
+        <rect class="node" x="678" y="20" width="168" height="122" rx="8"/>
+        <circle cx="702" cy="44" r="11" class="f-lab"/>
+        <text class="t-on" x="698" y="48">4</text>
+        <text class="t" x="720" y="48">跑完自动释放</text>
+        <text class="s" x="692" y="74">正常结束自动关机</text>
+        <text class="s" x="692" y="96">避免实例空转烧 CU</text>
+        <text class="s" x="692" y="118">不占组内公平份额</text>
+
+        <text class="s" x="14" y="168">隐私与边界：看板不托管 Google 凭据；只有你本人能看到自己的 Colab 实例、CU 余额与 Google Drive 占用。</text>
+      </svg>
+    </div>
+    <figcaption>Colab 与实验室集群、个人电脑共用同一套实验清单语法，且支持把 Colab 任务作为其他主机的前置依赖（<code>after=</code>）。</figcaption>
+  </figure>
+</section>
 
 <section id="what">
   <h2>它是什么</h2>
@@ -210,8 +505,9 @@ html { scroll-behavior: smooth; }
   </div>
 </section>
 
+<span id="arch" class="anchor-pt"></span>
 <section id="parts">
-  <h2>各部分怎么配合</h2>
+  <h2><span class="layer-tag">整体架构</span>各部分怎么配合</h2>
   <figure>
     <div class="frame">
       <svg viewBox="0 0 920 540" role="img" aria-label="左侧为使用端与看板服务（实验会话、labmon serve 与管理员/普通用户浏览器）；右侧为实验室共享盘集群（自用与共有池主机、借来与已开账号组员机、未开账号组员机）、外部独立主机（Linux/WSL2/原生 Windows/macOS MPS）、Colab 临时实例（HTTPS Push）以及 SCM 平台">
@@ -321,7 +617,7 @@ html { scroll-behavior: smooth; }
   <h2>日常怎么用</h2>
   <ol class="steps prose">
     <li><div><b>接入项目。</b>项目根目录写 <code>monitor.toml</code>（<code>id</code>、标题、截稿日；车道不用写，按清单的登记生成，跑完一天没动的自己收起；<code>[[queues]]</code> 只在要起用途名或留旧清单时写，写了的一直显示），<code>labmon project push -c monitor.toml</code> 登记到看板上。之后看板上那份为准、项目目录里这份是工作副本：<code>labmon wait</code> 每轮同步，本地改了推上去、页面上改了拉回来，两边都改了才提醒先 <code>labmon project pull</code>。主机写在用户级主机清单 <code>~/.config/labmon/hosts.toml</code>，各项目共用。</div></li>
-    <li><div><b>登录看板。</b>看板一律要登录。第一次在本机跑 <code>labmon user person &lt;人员名&gt;</code>，再用 <code>labmon user add &lt;账号&gt; --person &lt;人员名&gt; --admin</code>，拿打出的设置码到登录页「用设置码设口令」，这个浏览器 30 天不用再登录。在「组内服务器 → 人员」登记人员，再从此人详情开通账号。新组员向管理员要三样：看板网址、登录名和一次性设置码；能用的服务器或共有算力池；上传代码用的 SSH 登录（把自己的 SSH 公钥发给管理员，换回 SSH 地址）。登录后在「我的账号 → 命令行」点「复制给 AI 的上手指令」粘贴给 AI 助手，由它装好命令行和 skill；AI 停下时本人在终端运行 <code>labmon login</code>，再把 SSH 地址告诉 AI，由它按 skill 接入项目。口令、设置码、令牌和 SSH 私钥不发给 AI。不用 AI 时复制对应系统（macOS / Linux / Windows）的一键安装命令手动装（内网自签 HTTPS 可顺手下载轻量 <code>ca.crt</code>，无外网环境可用折叠区离线脚本）。在「我的账号」可以查看各令牌报告的客户端版本。<code>labmon wait</code> 会在两次轮询之间更新看板安装的命令行并继续等待；平时运行任意普通 CLI 命令时，若客户端或 skill 落后也会在 stderr 提示一次（不污染 stdout / <code>--json</code>），随时可运行 <code>labmon update</code>。</div></li>
+    <li><div><b>登录看板。</b>看板一律要登录。第一次在本机跑 <code>labmon user person &lt;人员名&gt;</code>，再用 <code>labmon user add &lt;账号&gt; --person &lt;人员名&gt; --admin</code>，拿打出的设置码到登录页「用设置码设口令」，这个浏览器 30 天不用再登录。在「组内服务器 → 人员」登记人员，再从此人详情开通账号。新组员向管理员要三样：看板网址、登录名和一次性设置码；能用的服务器或共有算力池；上传代码用的 SSH 登录（把自己的 SSH 公钥发给管理员，换回 SSH 地址）。登录后在「我的 → 账号与安装」点「复制给 AI 的上手指令」粘贴给 AI 助手，由它装好命令行和 skill；AI 停下时本人在终端运行 <code>labmon login</code>，再把 SSH 地址告诉 AI，由它按 skill 接入项目。口令、设置码、令牌和 SSH 私钥不发给 AI。不用 AI 时复制对应系统（macOS / Linux / Windows）的一键安装命令手动装（内网自签 HTTPS 可顺手下载轻量 <code>ca.crt</code>，无外网环境可用折叠区离线脚本）。在「我的账号」可以查看各令牌报告的客户端版本。<code>labmon wait</code> 会在两次轮询之间更新看板安装的命令行并继续等待；平时运行任意普通 CLI 命令时，若客户端或 skill 落后也会在 stderr 提示一次（不污染 stdout / <code>--json</code>），随时可运行 <code>labmon update</code>。</div></li>
     <li><div><b>写清单、登记队列。</b>清单每行一个任务，资源提示写在行尾 <code>#</code> 之后；登记一次，之后改清单（整体替换文件）就行，worker 每次开跑前重读。
 <pre><code>train_s42|$PY train.py --seed 42   # est_min=300 vram=20 ram=30
 eval_s42|$PY eval.py --seed 42     # est_min=30 after=train_s42
@@ -339,7 +635,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
   <h2>看板上看到什么</h2>
   <h3>工作台</h3>
   <div class="rows">
-    <div class="row"><div class="k">总览<small>#/</small></div><div>运行与等待的任务数、显存、最早到期的租期、预计全部跑完（取 worker 推演里最晚的结束）、告警；下面是高密度紧凑服务器卡片墙（有共有算力池时按池分组、带在线/卡数汇总与折叠开关；每张卡片采用紧凑 3 行排版：顶行状态点、主机名、异常状态、运行/等待任务数与租期，核心 GPU 行展示卡数、整机显存已用/总量、近 10 分钟平均利用率与一根 4px 水平显存微条，悬停看逐卡明细，尾行以轻量等宽数字呈现 CPU/限流、内存与磁盘余量；桌面端 3–4 列自适应、手机端单列高密度且禁用触屏粘滞悬停底纹）、共有算力池摘要（有池且有权查看时）、调度卡、任务卡、项目表（表头常驻「+ 新项目」按钮，侧栏项目分组末尾同步常驻，点击打开轻量抽屉复制给 AI 的登记项目提示词，不从网页直接建项目）、记录卡。无项目用户首页「开始使用」分两步给出上手指令与接入主机 AI 提示词；已有项目后大卡自动收起，仅在页底留不占首屏的轻量折叠「快速指引」。侧边栏「主机」区超过 6 台且含池主机时按算力池二级折叠（默认收起、保留告警红点，选中池内主机时自动展开），不把「项目」挤出首屏。</div></div>
+    <div class="row"><div class="k">总览<small>#/</small></div><div>运行与等待的任务数、显存、最早到期的租期、预计全部跑完（取 worker 推演里最晚的结束）、告警；下面是高密度紧凑服务器卡片墙（有共有算力池时按池分组、带在线/卡数汇总与折叠开关；每张卡片采用紧凑 3 行排版：顶行状态点、主机名、异常状态、运行/等待任务数与租期，核心 GPU 行展示卡数、整机显存已用/总量、近 10 分钟平均利用率与一根 4px 水平显存微条，悬停看逐卡明细，尾行以轻量等宽数字呈现 CPU/限流、内存与磁盘余量；桌面端 3–4 列自适应、手机端单列高密度且禁用触屏粘滞悬停底纹）、共有算力池摘要（有池且有权查看时）、调度卡、任务卡、项目表（表头常驻「+ 新项目」按钮，侧栏项目分组末尾同步常驻，点击打开轻量抽屉复制给 AI 的登记项目提示词，不从网页直接建项目）、记录卡。无项目用户首页「开始使用」分两步给出上手指令与接入主机 AI 提示词；已有项目后大卡自动收起不占首屏。侧边栏「主机」区采用平级一级主机列表 + 池胶囊标签，直接展示各台主机，不把「项目」挤出首屏。</div></div>
     <div class="row"><div class="k">共有算力池<small>#/pool</small></div><div>管理员侧栏始终显示此入口，可在内网入口直接可视化新建、编辑与删除共有池（选同共享盘集群主机、切换独占/开放模式、勾选普通用户成员或 <code>*</code>，公网灰显只读不开放），并可在算力池抽屉内一键将在线未借用的组内服务器「登记为常驻」（需勾选已与持有人说好）以直接勾选入池，或将已移出池且空闲的源自组内常驻主机「撤回常驻」；同时查看全部池（池入口 <code>pool</code> / <code>pool:&lt;id&gt;</code>、在线主机/空闲 GPU 与共享队列统计）；普通池成员仅见所属池聚合概况与共享队列统计（非池成员不可见）。提交的清单登记在池的共享队列，池内各台按人公平份额逐行认领；主机移出池、<code>drain</code>、预备续租或归还时只是不再认领新行，失联满 10 分钟的认领行冻结等项目方确认。出站 Agent 主机不能入池。独占池（缺省）禁止对单台主机直投，确保多机均衡。</div></div>
     <div class="row"><div class="k">任务卡</div><div>占用时间线（每张卡一行，有纯 CPU 任务的主机在卡行下方动态加一行 CPU，按项目配色；已跑的取用量记录，在跑的填色到现在，淡色是推演的排队，红虚线是租期到期；高度超 400px 时顶部与底部同步渲染双时间刻度；总行数超过 12 行时默认折叠空闲卡并可一键展开，多池时支持按算力池筛选）、运行中任务（点开看命令、日志末尾、速度、记账）、等待中（排第几、是不是屏障、悬停看为什么排在这里、预计开始）。总览上任务多时每台只先列排位最前的 3 条在等的、在跑的先列 30 行，要人看的（缺文件、依赖失败、被 CPU 挡、超时）照列，其余点「展开」或去主机页看全部。</div></div>
     <div class="row"><div class="k">调度卡</div><div>一句话写现在的放行规则；每个项目一行：权重、已用 / 应得（颜色条是近期用量占比，竖线是按权重应得的比例）、占几张卡、排队几个、近 24 小时平均等多久。总览上的调度卡只列自己的项目（管理员也一样），管理员看和改所有人项目的权重去算力池页的调度卡。点权重旁的 −、+ 当场改一档，点「优先」「暂停」，都对所有主机生效（含之后加入的）。权重只有管理员能改；普通用户能对自己的项目设「优先 / 撤销优先」（仅在本人名下多个项目之间排前，不越过他人）、暂停自己的项目并恢复自己下的暂停，管理员下的暂停找管理员恢复。</div></div>
@@ -349,13 +645,13 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
     <div class="row"><div class="k">看板服务连不上</div><div>看板服务重启的那几秒（如部署时）页面连不上它：顶栏写“看板服务连不上，可能正在重启”，几秒后自动再取，连上就去掉。读数据、立即采集、立即探测连不上会自动重试；会改状态的按钮（改权重、暂停、续租、搬登记、改配置等）不自动重发，提示过几秒看页面、没变再点一次，免得做两遍。</div></div>
     <div class="row"><div class="k">记录<small>#/log</small></div><div>看板记下的事都在这：掉线恢复、换容器、平台操作的每一步、续租、保活守护、共享盘告警（含读写拥塞嫌疑）、worker 的放行完成失败，以及问题报告（带故障 / 摩擦 / 建议分类徽标与处置回执：从「待处理」经「已采纳 → 已修复 → 已部署 → 已完成」，或结束为「重复 / 超出范围 / 暂不做 / 待补充」；管理员在行内弹窗标定、关联公开单号与一句话说明，已修复、已部署随合并与部署自动推进；普通用户仅见本人提交的报告及处置回执，严格隔离他人报告）。可按分类、服务器、人筛。</div></div>
     <div class="row"><div class="k">人员与账号<small>#/fleet/people</small></div><div>管理员从卡片看这人的看板账号（角色与要处理的状态）和服务器、用量，两件事分行标明；卡上不放操作按钮。点某人打开详情（分配一台、修改设置也在这里），分别看账号角色、直接归属的项目和主机使用权限，还能管理会话和令牌、重置口令（这人的令牌一并吊销）或删除账号。添加或重置后复制一次性设置码，交给这人在登录页设口令。</div></div>
-    <div class="row"><div class="k">我的账号<small>#/me</small></div><div>点侧栏头像进入。四个分区在桌面用居中单列，手机上随屏幕缩小。「概览」有身份、访问权限、统一的「我的算力」表（把算力池、可用主机与组员平台服务器合成一张四列表，已开账号的组员名下服务器默认自动接入本人调度，可在此一键单台切为「仅监控」停 worker 或重新接入，不动已有实验与自开保活）与命令行安装及「复制给 AI 的上手指令」（只写安装、本人登录与按 skill 接入，代码怎么传由 skill 讲）。内网安装包可附 CA 公钥并配置命令行信任；若包未附，脚本说明向看板管理员领取和配置的方法。标题处支持「更换头像」与「恢复默认」（选择静态图片后在浏览器自动居中裁切并缩放到 160×160 预览上传，后端纯标准库校验格式/宽高/体积后隔离落盘；全站侧栏、个人页、人员页与组内服务器卡片统一展示并在失败时回退文字缩写），紧邻「修改口令」与「退出登录」。「登录与安全」可吊销其他浏览器的会话。「令牌」按用途查看、创建和吊销，原文只显示一次。「推送」可配置个人 Bark/ntfy 通知、类别开关与试推，并在下方「实验会话主动推送」卡片按项目、每周/跨午夜时段与中国法定节假日/调休规则控制实验会话能否经 <code>labmon notify send</code> 主动推手机（默认关闭，仅作用于会话主动推送，不影响系统运维告警）。</div></div>
+    <div class="row"><div class="k">我的账号<small>#/me</small></div><div>点侧栏头像进入，收拢为 3 个清晰页签（桌面居中单列、手机自适应）：「账号与安装」展示身份权限、头像更换/恢复默认、命令行一键安装与「复制给 AI 的上手指令」（内网安装包可附 CA 公钥并配置信任）；「通知推送」配置个人 Bark / ntfy 推送、按事件类别静音与试推，以及「实验会话主动推送」的项目/时段/节假日规则；「安全与令牌」负责修改口令、吊销其他浏览器会话以及按用途查看、创建和吊销访问令牌（原文只显示一次，日常用 <code>labmon login</code> 自动管理）。可用主机与算力统一在总览主机墙与「平台服务器」查看。</div></div>
     <div class="row"><div class="k">接入与管理<small>#/fleet</small></div><div>侧栏「接入与管理」提供接入主机（<code>#/ext/new</code>）、平台服务器（<code>#/fleet</code>）、Colab 额度（<code>#/fleet/colab</code>，含与实验室共享盘共用统一存储组件的「Google Drive」存储块：额度进度条、回收站可清理提示、30 天容量走势与白名单脱敏占用分布，支持 <code>full</code>/<code>labmon_only</code> 口径标注与 <code>--scan-drive</code> 提示）与管理员专属的人员与账号（<code>#/fleet/people</code>）；普通用户仅见有权项（本人名下无平台服务器时隐藏平台服务器，有共享盘时将共享盘提升为一级菜单项；独立主机已并入统一主机列表）。未开通看板账号的组员服务器严格只读；已开账号且绑定持有人的名下服务器默认自动接入本人调度（仅归持有人本人私有、不混入管理员总览主机卡片墙或他人项目；卡片标「已接入调度 / 接入受阻 / 拉起失败 / 仅监控」，主服务自动部署并拉起 worker，不动已有实验进程与用户自开保活，也不自动开放给他人或进共有池；换卡或容器重启后自动跟随拉起）。服务器卡片墙（按资源池分组，GPU 小方块、去掉保活的实际用量、近 7 天逐小时条、租期、保活守护的盾牌，自用主机也有；本人服务器借出时显示借用人名并脱敏对方进程；关了机的服务器直接从清单删掉登记，要用就在池里「+ 开新的」）、人员（等高小卡，「我」按看板登录账号识别，近 30 天的时间占比与实验时利用率在详情里：借卡的那段算给借的人，主人那边记“借出”；自用主机与组内服务器同一个口径）、共享盘（按人列表只列出有现存或待扫目录的行，整目录删除后不再单列，释放的空间仍计入顶部近 24 小时、7 天增量；普通用户只看总盘余量、本人目录与匿名斜纹“其他已用”；照最近的增长速度标关注档：7 天内会占满剩余或有暴涨告警标「⇈暴涨」，30 天内标「↑在涨」）；点卡片开详情抽屉（自用主机与组内服务器同一套：概况、现在、在跑什么、本地盘、近 7 天、开机参数、事件，自用主机与已接入调度的组员服务器另有 worker 一节及「主机页」入口，组员服务器概况含「调度接入」一键切换按钮；普通用户抽屉隐藏开机参数与平台操作按钮）；本地盘开机以来写得多的卡片上有紫色小标「本地盘 N GiB」。卡片墙右上角的「续租」打开右侧的续租抽屉（仅管理员）：一台一行，勾要续的，有风险的在本行勾“已说好”，没登录平台时验证码也在抽屉底部输。</div></div>
   </div>
   <h3>项目看板</h3>
   <div class="rows">
     <div class="row"><div class="k">顶栏与指标</div><div>数据新旧、各主机连通、告警；顶栏与底部资源区的主机列表统一按本项目「管理 → 可用算力」范围展示（「不限」模式展开项目主人可见的全部可用主机、共有算力池活跃主机与命中借用机，「指定范围」模式仅列勾选主机/逻辑池展开主机、自动关联借用机及活跃临时主机；无活跃任务的已归还或移出范围旧主机不再残留，若仍有在跑或排队任务则临时保留并附「范围外」徽章、任务结束后自动消失，空范围时提示「暂无可用主机」）；顶栏单机使用精简短名（去括号备注、借用机统一写「借 持有人」，完整名称见悬停与下方资源区），同池正常在线且无借用/范围外主机达到 2 台及以上时顶栏按池折叠为紧凑可点击药丸（如 <code>● 池 &lt;名&gt; · N台</code>，悬停看逐台明细，点击展开并滚动定位到下方「资源」区；离线、异常、借用、范围外与已归还主机仍单独前置）。指标卡含全部完成的预计时间（离下一个里程碑还剩多少）、GPU 利用率（大字是近 10 分钟平均，卡上只有保活时按 0 算，近 1 小时平均在悬停里；小字是此刻值、近 24 小时，以及本项目自己的任务近 24 小时把卡用到多少）、显存、CPU 占用（整机容器实时核数/配额与百分比，高占用或限流给出清晰颜色提示，附 6 小时折线）、完成比例、磁盘余量。三张多机资源卡在多卡/多机时自动切换「多机摘要模式」并收短极值副标题防截断：GPU 与 CPU（≥ 4 卡/主机）改画平均线加最小/最大包络带（极值写 <code>高/低</code>，CPU 异常主机额外叠画红/橙线并强制前置），显存超过 4 卡即改画总进度条加紧凑分桶摘要（<code>满/用/闲</code> 与 <code>紧/宽</code>）；顶部 6 张指标卡悬停仅展示精简摘要，点击任意卡片打开右侧抽屉（窄屏底部抽屉）查看完整、未截断、可滚动且可复制文字的结构化明细（全部车道 ETA、各卡 GPU/显存与完整进程命令、各机 CPU 核数与限流、全部任务车道与磁盘挂载点）；触屏点击非按钮提示元素同样固定展开可滚动提示，点空白处、再点原处或按 Esc 关闭。借来的主机带借用小标签（到几点、跑完就还）；归属共有算力池的常驻主机在顶栏主机项旁带紧凑的「池」小角标（仅向管理员及该池成员展示，悬停看所属共有池名称）。</div></div>
-    <div class="row"><div class="k">时间线</div><div>按主机分组（主机数 ≥ 6 台时标题栏提供全部 / 仅运行中 / 单台轻量筛选；项目存在共享清单时额外提供「按车道 | 按主机」视图切换，默认「按车道」保持共享清单聚合并在伪主机表头补清池外主机提示，切到「按主机」将已认领任务展开到各物理机行查看整机 GPU/CPU 曲线与到期线，未认领排队留在伪主机「待认领」行），每条车道一行（并行清单按全部任务稳定分道，最多 10 道，超过 4 道压细条高、条上不写字由悬停看详情，仍超上限时多出来的在最后一道合成「+N 个」聚合条；占用行共用同一套防叠聚合，左右拖动平移与缩放时道号和行高不跳动，拖动中锁住行结构、松手后再收紧；拖着、缩放时图每帧按当前窗口实时画，新露出的一段马上有条、缩放不变形）。主机表头行以浅蓝底蓝线画整机 GPU 利用率，并同轴（0–100%）叠加青绿色整机 CPU 占用折线（图例区分两者，悬停主机行折线可看该时刻 GPU 与 CPU 双读数，入池主机在主机名旁同步带紧凑「池」小角标并在表头与折线悬停写明所属共有算力池名称）；同机有别的项目占卡或跑纯 CPU 任务时加一行「别的项目」（区分 GPU 卡序号与纯 CPU）。实心是已完成、运行中从开始画到预计结束（条上的百分比就是红色现在线落在条上的位置）、淡色是推演的排队；失败的尝试是车道底部的细红条加红标；斜纹块是占位任务；依赖画成从被等的任务结束连到它开始的细线（已完成、失败、暂停/待核验及其他无推演结果的任务也按清单静态展示依赖连线与悬停说明；仅静态显示依赖不代表已有放行时间推演，无推演的占位任务仍按估时猜），平时只画跨车道、推不出来的，悬停一个任务看它的整条上下游；空档写最可能的原因（掉线、drain、让位某项目、等资源）。主机那一行的底边色带标连不上、drain、暂停、续租截止；借来的主机到了约定时间，约定归还与随后的“跑完就还”并成一条，写「约定归还 → 跑完就还」，画到在跑的那格预计跑完、悬停两件事都写；几条带重叠时标签只写一个、不叠字。车道名是「车道 N · 清单名」，左栏按最长的名字放宽，还放不下时省略清单名中间、留住开头的 gpu_/cpu_ 与末尾的序号，全名在悬停里；已休眠、0 任务空清单、已摘登记与已归还跑完的车道立即收起，24 小时内刚全成功跑完的登记车道不占「车道 N」号并在时间线默认折起（点一下展开）。缺省的「近景」把红色现在线放在左起三分之一，按在跑与排队的任务自动缩放，任务短、车道多时自动放大；暂时没实验（没有在跑、排队的）时固定看前 8 小时、后 16 小时，不为已跑完的任务缩放。</div></div>
+    <div class="row"><div class="k">时间线</div><div>按主机分组（主机数 ≥ 6 台时标题栏提供全部 / 仅运行中 / 单台轻量筛选；项目存在共享清单时额外提供「按车道 | 按主机」视图切换，默认「按车道」保持共享清单聚合、展示分摊台数并在伪主机表头补清池外主机提示，切到「按主机」将已认领任务展开到各物理机行查看整机 GPU/CPU 曲线与到期线（已跑完的认领行默认折起可展开），未认领排队留在伪主机「待认领」行，满载在跑时亮绿灯），每条车道一行（并行清单按全部任务稳定分道，最多 10 道，超过 4 道压细条高、条上不写字由悬停看详情，仍超上限时多出来的在最后一道合成「+N 个」聚合条；占用行共用同一套防叠聚合，左右拖动平移与缩放时道号和行高不跳动，拖动中锁住行结构、松手后再收紧；拖着、缩放时图每帧按当前窗口实时画，新露出的一段马上有条、缩放不变形）。主机表头行以浅蓝底蓝线画整机 GPU 利用率，并同轴（0–100%）叠加青绿色整机 CPU 占用折线（图例区分两者，悬停主机行折线可看该时刻 GPU 与 CPU 双读数，入池主机在主机名旁同步带紧凑「池」小角标并在表头与折线悬停写明所属共有算力池名称）；同机有别的项目占卡或跑纯 CPU 任务时加一行「别的项目」（区分 GPU 卡序号与纯 CPU）。实心是已完成、运行中从开始画到预计结束（条上的百分比就是红色现在线落在条上的位置）、淡色是推演的排队；失败的尝试是车道底部的细红条加红标；斜纹块是占位任务；依赖画成从被等的任务结束连到它开始的细线（已完成、失败、暂停/待核验及其他无推演结果的任务也按清单静态展示依赖连线与悬停说明；仅静态显示依赖不代表已有放行时间推演，无推演的占位任务仍按估时猜），平时只画跨车道、推不出来的，悬停一个任务看它的整条上下游；空档写最可能的原因（掉线、drain、让位某项目、等资源）。主机那一行的底边色带标连不上、drain、暂停、续租截止；借来的主机到了约定时间，约定归还与随后的“跑完就还”并成一条，写「约定归还 → 跑完就还」，画到在跑的那格预计跑完、悬停两件事都写；几条带重叠时标签只写一个、不叠字。车道名是「车道 N · 清单名」，左栏按最长的名字放宽，还放不下时省略清单名中间、留住开头的 gpu_/cpu_ 与末尾的序号，全名在悬停里；已休眠、0 任务空清单、已摘登记与已归还跑完的车道立即收起，24 小时内刚全成功跑完的登记车道不占「车道 N」号并在时间线默认折起（点一下展开）。缺省的「近景」把红色现在线放在左起三分之一，按在跑与排队的任务自动缩放，任务短、车道多时自动放大；暂时没实验（没有在跑、排队的）时固定看前 8 小时、后 16 小时，不为已跑完的任务缩放。</div></div>
     <div class="row"><div class="k">计划项 | 运行中</div><div>每个计划项一根堆叠条（完成、运行、失败、排队）和预计完成，完成的收进一行（计划项多时全收），每项一个小方块、按跑完先后排，悬停看那一项、点它定位到展开后的那一行；右边是每条车道正在跑的任务、剩余时间与速度小图（步/分）。同时跑的多于 6 个时改成紧凑视图：按计划项分组，一个任务一行，速度放悬停，可切回详细。</div></div>
     <div class="row"><div class="k">资源与任务明细</div><div>整台主机的小图（标“整机”：含同机别的项目与 labmon 之外的进程，入池主机标题处同步展示紧凑「池」小角标，悬停看所属共有池名；独立项目页主机数 ≥ 4 时默认折叠并标出告警主机数）；下面一格「本项目占用」是共享盘上本项目的合计与近 24 小时涨了多少（涨得快时标色），悬停按项目根下的一级目录（缓存、输出、代码……）分开列，再列近来写得多的任务：worker 把登记了清单的项目根拆开扫，不另扫一遍。任务明细支持带计数的状态筛选（未完成 / 全部 / 失败）、计划项筛选与本地关键词搜索（按任务 ID / 产物目录 / 最近输出 / 失败原因过滤，输入时不受 15 秒轮询打断），自动隐藏 0 匹配车道并在底部提示隐藏条数；现有列内直接展示运行中步数进度、失败原因或退出码、排队 <code>after</code> 依赖，默认每车道显示 12 条并支持每次 <code>+50</code> 分批展开与收起；“预计时长”与清单估时不同时悬停看依据。</div></div>
   </div>
@@ -396,15 +692,16 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
       </tbody>
     </table>
   </div>
-  <p class="prose">要你处理的事（掉线与恢复、租期、可以续租、借用到点、保活守护失败、共享盘、平台操作的结果）另发系统通知：笔记本上弹窗；手机推送统一在网页「我的账号 → 推送」配置（iPhone 用 Bark，可加密；安卓用 ntfy），配好后可直接点「测试推送」或在看板主机用 <code>labmon notify test [--user 账号]</code> 试推。管理员接收系统运维提醒及本人/无主项目告警（可按类别静音）；普通成员接收本人未入池服务器的租期与掉线提醒、个人私有主机的掉线/租期提醒、当前有活跃任务/排队的公共机与算力池物理机掉线/恢复提醒、本人共享盘超线/暴涨提醒以及自己项目的用户告警；也可按项目、分时段与中国法定节假日/调休白名单按需开启实验会话主动推送（<code>labmon notify send</code>，同项目 10 分钟冷却、24 小时 30/100 条上限，全量记审计）。空消息不推，太长的截短并注明“详见看板”；推成功、失败都在服务日志记一行。</p>
+  <p class="prose">要你处理的事（掉线与恢复、租期、可以续租、借用到点、保活守护失败、共享盘、平台操作的结果）另发系统通知：笔记本上弹窗；手机推送统一在网页「我的 → 通知推送」配置（iPhone 用 Bark，可加密；安卓用 ntfy），配好后可直接点「测试推送」或在看板主机用 <code>labmon notify test [--user 账号]</code> 试推。管理员接收系统运维提醒及本人/无主项目告警（可按类别静音）；普通成员接收本人未入池服务器的租期与掉线提醒、个人私有主机的掉线/租期提醒、当前有活跃任务/排队的公共机与算力池物理机掉线/恢复提醒、本人共享盘超线/暴涨提醒以及自己项目的用户告警；也可按项目、分时段与中国法定节假日/调休白名单按需开启实验会话主动推送（<code>labmon notify send</code>，同项目 10 分钟冷却、24 小时 30/100 条上限，全量记审计）。空消息不推，太长的截短并注明“详见看板”；推成功、失败都在服务日志记一行。</p>
   <p class="prose">看板服务跑在 Windows 机的 WSL 里时，总览另有一张「看板服务」小卡，体检它所在的那台机器：待装的 Windows 更新、待重启、开机多久、更新方式与暂停到期、Windows 与 WSL 的内存、OOM、服务进程内存、到公网入口的隧道。该处理的（开机超过 30 天、内存持续不够等）白天推到手机，每件事一天一次；待装更新只在卡上显示，不推。装更新、重启之前跑 <code>labmon server maint 30m</code> 开计划维护：期间体检与 TX 的看门狗都不推，卡上写着维护到几点。笔记本上没有这张卡。</p>
   <p class="prose">同一时间只有一个看板服务在动东西：每个 <code>worker_home</code> 下有一份服务租约，持有它的是“主”，采集、写 worker 的输入、平台操作、借用、发通知都只在主上做；另一个以“备”待着，每轮只读租约，页面顶上写主是谁、最晚何时自动接管。主停服务时释放租约，备用下一轮就接管；被硬杀的等 10 分钟。看板高频事件、主机日志、用量与项目采样历史存在内置 SQLite（WAL）数据库 <code>labmon.db</code>；笔记本只当冷备：每天经 API 取一份不含秘密的在线一致备份（内置数据库走 <code>sqlite3.backup()</code>）、留 14 份（<code>labmon backup schedule</code>），要换机器时 <code>labmon server restore</code> 校验后恢复，再停旧的那台。</p>
   <p class="src">全表：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#告警">workbench.md「告警」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/SKILL.md#跑和盯">SKILL「跑和盯」</a></p>
 </section>
 
+<span id="algo" class="anchor-pt"></span>
 <section id="algos">
-  <h2>关键算法</h2>
-  <p class="prose">每节先一两句话和一张示意图，细节收在折叠里。真放行与推演用的是同一份准入（<code>place</code>）与放行顺序（<code>admit</code>），所以页面上的预计时间和真实放行对得上。</p>
+  <h2><span class="layer-tag">进阶 · 图文详解</span>调度与算法原理</h2>
+  <p class="prose">本部分面向维护者和想深入了解调度机制的同学。每节先用一两句话和示意图讲清思路，边界与参数细节收在折叠区里；真放行与推演共用同一份准入（<code>place</code>）与放行顺序（<code>admit</code>），页面上的预计时间和真实放行口径一致。</p>
 
   <!-- 准入 -->
   <div class="algo" id="a-place">
@@ -1169,7 +1466,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
           <text class="s" x="108" y="229">仅归持有人私有（不混入管理员总览或他人项目页）· 不动已有实验 · 不动自开保活 · 不自动入池 · 换卡/重启自动跟随</text>
         </svg>
       </div>
-      <figcaption>入口在「我的账号 → 我的算力」与「平台服务器」卡片详情抽屉；本人服务器处于借出期间时，卡片显示借用人名并脱敏对方进程明细。</figcaption>
+      <figcaption>入口在「平台服务器」卡片详情抽屉与主机页；本人服务器处于借出期间时，卡片显示借用人名并脱敏对方进程明细。</figcaption>
     </figure>
     <details><summary>细节：四态标记、隔离边界与自动恢复</summary><div class="in">
       <ul>

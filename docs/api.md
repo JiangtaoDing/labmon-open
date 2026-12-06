@@ -98,6 +98,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 |---|---|
 | `GET /login`、`GET /healthz`、`POST /api/login`、`/api/setup`、`/api/logout` | 不要登录 |
 | `GET /assets/<name>`（带内容哈希的静态 JS/CSS 白名单资源，#460） | `read`（须登录，未登录回 401，不匿名暴露；仅查内存白名单，绝不访问任意文件系统路径） |
+| `GET /intro.html`（按需图文版架构与算法介绍，#757） | `read`（须登录，未登录照常跳转 `/login`；按需读取仓库 `docs/intro.html`，绝不内联进主页，文件缺失返回 404） |
 | `GET /`、`/overview.json`、`/records.json`、`/p/…`、`/api/me`、`/api/disk`、`/api/avatar/<name>`、`/api/project/<id>/config` | `read`（`/api/disk` 返回总盘概况与本人共享盘目录，#211；`/api/avatar/<name>` 必须已登录，所有已登录用户共享已设头像并按账号名大小写不敏感解析，不存在或未设统一 `404`，#458、#487） |
 | `GET /api/host/<id>/series.json`、`GET /api/overview/occ.json?days=N`、`GET /api/disk/detail.json`（总览重字段按需只读接口，#528） | `read`（内外网登录态均可读，全部复走 `users.py` 唯一可见性与脱敏口径：`series.json` 对无权或不存在的主机统一回 `404` 防枚举；`occ.json` 的 `days` 钳位 `[1, 7]` 缺省 7 并经 `users.clean_occ` 脱敏他人项目；`disk/detail.json` 管理员返回完整 `owners[].units` 与 30 天 `hist`，普通用户严格经 `disk.person_storage` 仅返本人明细；均走签名 LRU 缓存与强 `ETag`/`304`，快照缺失回 `503`） |
 | `GET /fleet/<id>.json`（单台服务器 7 天曲线，#211） | `read`；管理员全部可读，普通用户仅本人持有的服务器可读（`own="fleet_srv"`，核 `users.need_holder`；他人或不存在统一 403） |
