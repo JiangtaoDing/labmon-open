@@ -263,11 +263,15 @@ _CAPS_DICT_KEYS = frozenset({
 
 def caps_of_entry(entry: dict | None, *, pool_map: dict[str, dict] | None = None) -> HostCaps:
     """从快照主机条目（overview._host_entry / ephemeral.overview_hosts）推出等价静态能力结构（唯一实现）。
-    若条目已携带结构化 caps 且未显式指定 pool_map，直接还原；否则按统一规则推导，保证与 host_caps(cfg) 严格等价。"""
+    若条目已携带结构化 caps 且未显式指定 pool_map（且未出现后补写的 pool_id 与 caps.pool 不一致），直接还原；
+    否则按统一规则推导，保证与 host_caps(cfg) 严格等价。"""
     entry = entry or {}
     raw_caps = entry.get("caps")
     if isinstance(raw_caps, dict) and pool_map is None and _CAPS_DICT_KEYS.issubset(raw_caps):
-        return caps_from_dict(raw_caps)
+        raw_pid = entry.get("pool_id")
+        pid = raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
+        if pid is None or raw_caps.get("pool") == pid:
+            return caps_from_dict(raw_caps)
     return _derive_caps(entry, from_entry=True, pool_map=pool_map)
 
 
@@ -516,6 +520,33 @@ def host_tags(caps: HostCaps, *, runtime: HostRuntime | None = None,
             })
 
     return tags[:MAX_HOST_TAGS]
+
+
+def attach_caps(entry: dict, src: dict | None = None, *,
+                pool_map: dict[str, dict] | None = None,
+                pool_label: str | None = None,
+                holder: str | None = None) -> HostCaps:
+    """将唯一静态能力 caps 与服务端展示标签 tags 写入/刷新到快照主机条目（唯一实现，#690 U2）。
+    - 传入 src（原始配置字典）时按 host_caps(src, pool_map=...) 推导；
+    - src 为 None（如 borrow.check 变更 borrow 或 collect 补写 pool_id 后就地刷新）时按 entry 当前字段重新推导，
+      不复用 entry 上可能已陈旧的 caps。"""
+    c = host_caps(src, pool_map=pool_map) if src is not None else _derive_caps(entry, from_entry=True, pool_map=pool_map)
+    pl = pool_label or entry.get("pool_label")
+    if not pl and c.pool:
+        if pool_map is not None and c.pool in pool_map:
+            pl = (pool_map[c.pool] or {}).get("label")
+        else:
+            try:
+                hp = CF.host_pool(str(entry.get("id") or ""), pool_map)
+            except CF.ConfigError:
+                hp = None
+            if hp:
+                pl = hp.get("label")
+    borrow = entry.get("borrow") if isinstance(entry.get("borrow"), dict) else None
+    who = holder if holder is not None else (borrow.get("holder") if borrow else None)
+    entry["caps"] = caps_to_dict(c)
+    entry["tags"] = host_tags(c, runtime=host_runtime(entry), pool_label=pl, holder=who)
+    return c
 
 
 # ---------------- 功能需求表 FEATURE_NEEDS 与 supports ----------------

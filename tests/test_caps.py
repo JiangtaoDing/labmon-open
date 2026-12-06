@@ -473,10 +473,29 @@ class HostCapsTest(unittest.TestCase):
         e = OV._host_entry(h, {"status": {"t": T0, "running": [], "todo": [], "info": {"gpus": []}}}, None, False, None, sd, T0)
         e["worker_up"] = True
         self.assertIsInstance(e["borrow"], dict)
+        self.assertEqual((e["caps"]["source"], e["caps"]["tenancy"]), ("guest", "borrowed"))
+        self.assertIn("借自 Carol", [tg["text"] for tg in e["tags"]])
         BR._update(lambda st: st.__setitem__("brw-1", {"returning": T0 - 60}))
         with mock.patch.object(BR, "finish", return_value="已归还"):
             BR.check([e], T0, cfg={"servers": [{"id": "brw-1", "holder": "Carol"}]}, finish_fn=lambda *a, **kw: "已归还")
         self.assertIsNone(e["borrow"])
+        re_derived = CP.caps_of_entry({k: v for k, v in e.items() if k != "caps"})
+        self.assertEqual(CP.caps_of_entry(e), re_derived)
+        self.assertEqual((e["caps"]["source"], e["caps"]["tenancy"]), ("hosts", "public"))
+        self.assertNotIn("借自 Carol", [tg["text"] for tg in e["tags"]])
+        self.assertNotIn("限时归还", [tg["text"] for tg in e["tags"]])
+
+        # 另一条自动归还路径（borrow.py:663：掉线 + 平台确认作业已停）：同样清空 borrow 并同步刷新 caps/tags
+        from labmon import fleetops as FO
+        e2 = OV._host_entry(h, None, "ssh timeout", False, None, sd, T0)
+        e2["health"] = {"state": "down", "since": T0 - 300}
+        self.assertEqual((e2["caps"]["source"], e2["caps"]["tenancy"]), ("guest", "borrowed"))
+        with mock.patch.object(FO, "job_stopped", return_value=(True, "stopped")):
+            BR.check([e2], T0, cfg={"servers": [{"id": "brw-1", "holder": "Carol"}]}, finish_fn=lambda *a, **kw: "已归还")
+        self.assertIsNone(e2["borrow"])
+        self.assertEqual(CP.caps_of_entry(e2), CP.caps_of_entry({k: v for k, v in e2.items() if k != "caps"}))
+        self.assertEqual((e2["caps"]["source"], e2["caps"]["tenancy"]), ("hosts", "public"))
+        self.assertNotIn("借自 Carol", [tg["text"] for tg in e2["tags"]])
 
     def test_perf_50_hosts_caps_and_matrix(self):
         """第 17 维性能回归：50 台主机 × 全量 FEATURE_NEEDS × host_tags 计算耗时远低于阈值且零外部 I/O。"""
@@ -500,6 +519,73 @@ class HostCapsTest(unittest.TestCase):
         elapsed = time.perf_counter() - t0
         self.assertEqual(total_checks, 50 * len(CP.FEATURE_NEEDS))
         self.assertLess(elapsed, 0.5, f"50 台全量能力评估过慢：{elapsed:.3f}s")
+
+    def test_u2_snapshot_emits_caps_tags_stable_and_users_preserved(self):
+        """#690 U2：_host_entry 与 ephemeral.overview_hosts 稳定输出 caps/tags、零时间戳抖动，且 users._clean_host 完整保留。"""
+        from labmon import users as U
+
+        sd = self.state / "overview"
+        sd.mkdir(parents=True, exist_ok=True)
+        for pname, prof in CP.CAP_PROFILES.items():
+            if prof.cfg.get("ephemeral"):
+                continue
+            cfg = CF.host_defaults(dict(prof.cfg))
+            expected = CP.host_caps(cfg, pool_map=prof.pool_map)
+            e1 = OV._host_entry(cfg, {"status": prof.runtime_status}, None, False, None, sd, T0, pool_map=prof.pool_map)
+            e2 = OV._host_entry(cfg, {"status": prof.runtime_status}, None, False, None, sd, T0 + 3600, pool_map=prof.pool_map)
+            e_off = OV._host_entry(cfg, None, "timeout", False, None, sd, T0, pool_map=prof.pool_map)
+            with self.subTest(profile=pname):
+                self.assertIn("caps", e1)
+                self.assertIn("tags", e1)
+                self.assertEqual(e1["caps"], CP.caps_to_dict(expected))
+                self.assertEqual(CP.caps_of_entry(e1), expected)
+                # 序列化往返与时间稳定性（不引入时间戳抖动，不打穿 ETag / 304）
+                j1 = json.dumps({"caps": e1["caps"], "tags": e1["tags"]}, ensure_ascii=False, sort_keys=True)
+                j2 = json.dumps({"caps": e2["caps"], "tags": e2["tags"]}, ensure_ascii=False, sort_keys=True)
+                self.assertEqual(j1, j2)
+                self.assertEqual(CP.caps_of_entry(json.loads(json.dumps(e1, ensure_ascii=False))), expected)
+                # 离线路径同样输出完整 caps / tags
+                self.assertEqual(e_off["caps"], CP.caps_to_dict(expected))
+                self.assertIsInstance(e_off["tags"], list)
+                # users._clean_host 管理员与普通用户视图均完整保留 caps / tags
+                for adm in (True, False):
+                    cleaned = U._clean_host(e1, {"proj-a"}, admin=adm, lite=True)
+                    self.assertEqual(cleaned["caps"], e1["caps"])
+                    self.assertEqual(cleaned["tags"], e1["tags"])
+
+        # 池成员标签含池名
+        pool_prof = CP.CAP_PROFILES["pool_member"]
+        pool_e = OV._host_entry(
+            CF.host_defaults(dict(pool_prof.cfg)),
+            {"status": pool_prof.runtime_status},
+            None, False, None, sd, T0, pool_map=pool_prof.pool_map,
+        )
+        self.assertEqual([t["text"] for t in pool_e["tags"]], ["池·公共池"])
+
+        # 临时实例 overview_hosts 同样输出稳定 caps / tags
+        PJ.put_config("proj-u2", 'id = "proj-u2"\ntitle = "U2"\n')
+        EP.push({
+            "host_id": "colab-u2-1",
+            "label": "Colab L4",
+            "project": "proj-u2",
+            "instance_id": "inst-u2",
+            "started_at": T0 - 60,
+            "accel": "L4",
+            "cu_rate": 1.96,
+            "cpu_count": 12,
+            "mem": {"used_gb": 4.0, "limit_gb": 53.0},
+            "gpus": [{"index": 0, "uuid": "GPU-U2", "name": "NVIDIA L4", "mem_total": 23034, "mem_used": 1000, "util": 50}],
+            "jobs": [],
+        }, t=T0)
+        ep1, _ = EP.overview_hosts([{"id": "proj-u2", "title": "U2"}], {}, {}, T0 + 1)
+        ep2, _ = EP.overview_hosts([{"id": "proj-u2", "title": "U2"}], {}, {}, T0 + 20)
+        self.assertEqual(len(ep1), 1)
+        self.assertEqual(ep1[0]["caps"], CP.caps_to_dict(CP.host_caps(ep1[0])))
+        self.assertEqual(
+            json.dumps({"caps": ep1[0]["caps"], "tags": ep1[0]["tags"]}, ensure_ascii=False, sort_keys=True),
+            json.dumps({"caps": ep2[0]["caps"], "tags": ep2[0]["tags"]}, ensure_ascii=False, sort_keys=True),
+        )
+        self.assertEqual([t["text"] for t in ep1[0]["tags"]], ["临时实例", "限时计费", "临时盘", "推模式"])
 
     def test_host_env_profiles_equivalence_and_agent_pipeline(self):
         """U5a 真实上游集成断言：CAP_PROFILES 全部档案的 host_env / host_env_sh / _host_cfg_payload / labmon_agent._build_worker_env 严格等价。"""

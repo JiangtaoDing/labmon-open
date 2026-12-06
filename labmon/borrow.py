@@ -36,6 +36,7 @@ except ImportError:
 import shlex
 import time
 
+from . import caps as CP
 from . import fleet as F
 from . import fleetops as FO
 from . import lease as LS
@@ -46,7 +47,6 @@ from .renew import eta_of
 from .service import log
 from .state import load_json, read_rows_since, save_json, state_dir
 from .users import people_of, person_of
-from . import caps as CP
 from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out
 
 MARGIN_S = 3600                  # 对方租期到期前这么久截止：续租会重启容器，没跑完的白跑
@@ -662,6 +662,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
                 st.update(returning=None, done=round(t))
                 out += msgs
                 e["borrow"] = None
+                CP.attach_caps(e)
                 returned_any = True
                 continue
             except ConfigError as x:
@@ -732,6 +733,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
                 st.update(returning=None, done=round(t))
                 out += msgs
                 e["borrow"] = None
+                CP.attach_caps(e)
                 returned_any = True
                 continue
             except ConfigError as x:                 # 多半是连不上：这一次要还只说一次，连上还掉了再报结果
@@ -743,6 +745,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
         e["borrow"] = {**b, "cutoff": cut, "why": why, "returning": st.get("returning"), "now": bool(st.get("returning") and st.get("now")), "back": back, "back_since": st.get("back"), "tight": tight,
                        "overdue": bool(cut and t >= cut and run), "keep": kp, "other": g.get("other"),
                        "late": late, "late_do": late_do(why) if late else None, "late_say": late_do(why, user=True) if late else None}
+        CP.attach_caps(e)
         if st.get("returning") or (cut and t >= cut):           # 要还的原因照实写：到点、用户点了跑完就还、现在停
             due = f"到了约定时间（{fmt_time(cut)}）" if cut and t >= cut else "正在停下，停完就还" if st.get("now") else "要还了（用户点了跑完就还）"
             # key 再带要还的时刻（#129）：点了跑完就还、撤销、再点是新的一次；换给自己的没有 returning，取约定时刻

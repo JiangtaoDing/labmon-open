@@ -300,6 +300,18 @@ const canOps = () => LIVE && !!ME?.ops;
 const canWrite = pid => LIVE && !!ME?.write && (!!ME.admin || !!ME.own?.includes(pid));
 const canWeight = () => canWrite();
 const isPoolId = id => id === "pool" || String(id || "").startsWith("pool:");
+// 主机能力唯一读取入口（#690 U2）：优先直接读快照下发的 h.caps，缺省时回退到冻结默认对象
+const DEFAULT_HOST_CAPS = Object.freeze({
+  source: "hosts", link: "ssh", ops: Object.freeze([]), runner: "worker",
+  home: Object.freeze(["shared", ""]), disk_scan: "shared", claim: false,
+  lifetime: "owned", deadline: false, billing: "none", platform_ops: "none",
+  tenancy: "public", keepalive: "none", pool: null,
+});
+function hostCaps(h) {
+  const c = h && typeof h === "object" ? h.caps : null;
+  if (c && typeof c === "object" && typeof c.source === "string" && typeof c.link === "string") return c;
+  return DEFAULT_HOST_CAPS;
+}
 const DOMAIN_ID = "domain";   // 域共享清单入口（#671 B4）：不是一台主机，谁能交、能撤按项目（canWrite）判
 // 共享清单（lane.shared 是认领来源：池 id 或 domain，#581、#671）在页面上的说法，顶栏、车道与任务条悬停、登记卡共用一份
 const sharedWhat = src => src === DOMAIN_ID ? {name: "同盘共享清单", who: "同一共享盘上这个项目能用的几台", all: "各台合计"}

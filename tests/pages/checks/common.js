@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {vm, W, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, EVN, mkCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
+  const {vm, W, J, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, EVN, mkCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
 
   /* ---------- 语法：与 node --check 同一件事（vm.Script 只编译不执行） ---------- */
   t("syntax", "overview.html 的脚本能编译", () => new vm.Script(ovSrc, {filename: "overview.js"}));
@@ -715,5 +715,32 @@ module.exports = function register(ctx) {
     ok(run(O7, "UI_WRITES") === 0 && timers7.length >= 1, "写请求完成后应归零并调度延后刷新检查");
     for (const fn of timers7) fn();
     ok(reloads7 === 1, "写请求完成后空闲应自动执行 location.reload()");
+  });
+
+  t("common", "hostCaps(h) 为唯一前端能力读取入口且 10 类全档案快照契约完整可渲染（#690 U2 + S5）", () => {
+    once("DEFAULT_HOST_CAPS");
+    once("hostCaps");
+    const OVP = J("overview_profiles.json");
+    ok(Array.isArray(OVP.hosts) && OVP.hosts.length === 10, `全档案快照应含 10 台主机，实际 ${OVP.hosts?.length}`);
+    const KEYS = ["source", "link", "ops", "runner", "home", "disk_scan", "claim", "lifetime", "deadline", "billing", "platform_ops", "tenancy", "keepalive", "pool"];
+    const C = ovCtx(OVP, RR, "#/");
+    // 缺省/空值安全回退到冻结默认能力对象
+    ok(run(C, 'Object.isFrozen(DEFAULT_HOST_CAPS) && hostCaps(null) === DEFAULT_HOST_CAPS && hostCaps(undefined) === DEFAULT_HOST_CAPS && hostCaps({}) === DEFAULT_HOST_CAPS && hostCaps({caps: null}) === DEFAULT_HOST_CAPS'),
+      "hostCaps 缺省回退异常");
+    for (const h of OVP.hosts) {
+      ok(h.caps && typeof h.caps === "object", `${h.id} 缺少 caps`);
+      for (const k of KEYS) ok(k in h.caps, `${h.id}.caps 缺少键 ${k}`);
+      ok(Array.isArray(h.caps.ops) && Array.isArray(h.caps.home) && h.caps.home.length === 2, `${h.id}.caps 结构非法`);
+      ok(Array.isArray(h.tags) && h.tags.length <= 4, `${h.id}.tags 应为长度 ≤ 4 的数组`);
+      ok(run(C, `(() => { const h = D.hosts.find(x => x.id === ${JSON.stringify(h.id)}); return hostCaps(h) === h.caps; })()`),
+        `hostCaps(${h.id}) 应直接返回 h.caps`);
+    }
+    // 离线渲染首页与全部 10 台主机详情页零报错
+    run(C, 'location.hash = "#/"; render(true)');
+    ok(el(C, "view").innerHTML.length > 0, "全档案快照首页渲染为空");
+    for (const h of OVP.hosts) {
+      run(C, `location.hash = ${JSON.stringify("#/host/" + h.id)}; render(true)`);
+      ok(el(C, "view").innerHTML.includes(h.id), `全档案主机详情 ${h.id} 渲染缺失`);
+    }
   });
 };

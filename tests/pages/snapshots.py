@@ -16,7 +16,8 @@ from __future__ import annotations
 import copy
 import time
 
-from labmon.config import STALE_PAD_S, STALE_RUNS, cfg_spec, stale_limit
+from labmon import caps as CP
+from labmon.config import STALE_PAD_S, STALE_RUNS, cfg_spec, host_defaults, host_kind, host_platform, host_share, host_shared_users, host_transport, is_standalone, member_owner, stale_limit
 from labmon.fleet import local_writes
 from labmon import hostcheck as HC
 from labmon.overview import EVENT_CATS, EVENT_KINDS, gpu_busy
@@ -27,6 +28,12 @@ H = 3600.0
 NOW = float(int(time.time()))        # 整秒：页面上 ts() 与 node 里算的期望值一致
 # 借用的约定还的时刻：一周后 18:37（精确到分，Issue #9）；晚于对方租期截止（NOW + 6 天），截止仍取租期
 UNTIL = time.mktime(time.localtime(NOW + 7 * 86400)[:3] + (18, 37, 0, 0, 0, -1))
+
+
+def _with_caps(h: dict, *, pool_map: dict | None = None, pool_label: str | None = None, holder: str | None = None) -> dict:
+    """为离线测试快照的主机条目统一补齐真实 caps 与 tags（与 overview._host_entry / ephemeral.overview_hosts 同口径，#690 U2）。"""
+    CP.attach_caps(h, pool_map=pool_map, pool_label=pool_label, holder=holder)
+    return h
 
 
 def _series(n: int, lim: float, gpus: int) -> list[dict]:
@@ -393,6 +400,7 @@ def overview() -> dict:
     a, b = _host_a(), _host_b()
     for h in (a, b):                                   # 主机项的吃满程度（#51）：worker 的 gpu_busy 加上曲线汇的 24 小时平均，与看板同一个函数
         h["busy"] = gpu_busy(h["status"], h["series"])
+        _with_caps(h)
     occ_a = [{"p": "proj-a", "n": "alpha_train_s0", "lane": "车道 1", "t0": NOW - 5 * H, "t1": NOW - 4.5 * H, "g": [0], "st": "done"},
              {"p": "proj-b", "n": "beta_eval_s0", "lane": None, "t0": NOW - 7 * H, "t1": NOW - 6 * H, "g": [0], "st": "failed"},
              {"p": "proj-b", "n": "beta_x", "lane": None, "t0": NOW - 9 * H, "t1": NOW - 8 * H, "g": [1], "st": "stop"},
@@ -597,7 +605,7 @@ def overview_sparse() -> dict:
     return {"generated": NOW, "colors": {}, "notices": [], "lan": {"ok": False, "since": NOW - 3600, "checked": NOW}, "wake": [],
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS, "occ": {}, "sched": None,
             "fleet": {"error": "组内服务器数据读不了：boom", "servers": [], "mine": []}, "disk": {"error": "共享盘数据读不了：boom"},
-            "hosts": [
+            "hosts": [_with_caps(h) for h in [
                 {"id": "srv-c", "label": "srv-c", "error": "ssh: connect to host timed out", "status_error": None, "status": None, "log": [], "done": [],
                  "lan_off": False, "auto": True, "platform": None, "health": {"state": "down", "fails": 5, "since": NOW - 20 * 60, "why": "租期已到"}},
                 {"id": "srv-old", "label": "srv-old", "error": None, "status_error": None, "lan_off": False, "auto": True, "platform": {"job": "ME"},
@@ -615,7 +623,7 @@ def overview_sparse() -> dict:
                  "status": {"t": NOW - 300, "pid": 4321, "host": "srv-slow", "info": {"gpus": [], "mem": {"limit": 61.0, "used": 2.2, "anon": 0.8, "src": "cgroup"}, "started": NOW - 7200},
                             "running": [], "external": [], "waiting": [], "gpu_procs": []},
                  "log": ["2026-11-01 00:00:00 worker 启动"], "done": [], "clock": int(NOW), "stopped": None, "age": 300.0, "worker_up": False,
-                 "worker_alive": True, "worker_slow": True, "health": {"state": "ok", "fails": 0, "since": None, "why": None}}],
+                 "worker_alive": True, "worker_slow": True, "health": {"state": "ok", "fails": 0, "since": None, "why": None}}]],
             "projects": [{"id": "proj-a", "title": None, "alerts": 0, "alert_msgs": [], "generated": None, "no_work_since": NOW - 86400,
                           "lanes": [], "markers": None}]}
 
@@ -1200,7 +1208,7 @@ def overview_ephemeral() -> dict:
                    "rc": "0", "gpus": ["ephemeral-colab-l4-rel-gpu-0"], "link": "proj-a", "t0": int(NOW - 5400), "t1": int(NOW - 2700),
                    "artifact_dir": art0, "with_host": [], "with_gpu": []}]},
     ]
-    d["hosts"].extend([h1, h2])
+    d["hosts"].extend([_with_caps(h1), _with_caps(h2)])
     d["occ"]["colab-t4-01"] = [
         {"p": "proj-a", "n": "colab_s0", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 4800), "t1": int(NOW - 2400), "g": [0], "st": "done"},
         {"p": "proj-a", "n": "colab_s1", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 1800), "t1": int(NOW + 3600), "g": [0], "st": "run"},
@@ -1440,10 +1448,124 @@ def project_scale() -> dict:
     return d
 
 
+def overview_profiles() -> dict:
+    """全档案离线预览快照（#690 U2 + S5，离线预览 --kind profiles）：覆盖 labmon.caps.CAP_PROFILES 全部 10 类正交主机档案，
+    含共享盘自用、组员本人机、同盘借来、换人借用、公共独立 SSH、个人 Agent macOS MPS、个人共享 Agent Windows、
+    外租主机、共有算力池成员与 Colab 推模式临时实例，每台均带真实 caps 与 tags。"""
+    d = overview()
+    hosts: list[dict] = []
+    occ: dict[str, list[dict]] = {}
+    for pname, prof in CP.CAP_PROFILES.items():
+        raw_cfg = dict(prof.cfg)
+        rt_info = copy.deepcopy((prof.runtime_status or {}).get("info") or {})
+        gpus_in = rt_info.get("gpus") or []
+        gpus = []
+        for idx, g in enumerate(gpus_in):
+            is_mps = g.get("backend") == "mps"
+            gpus.append({
+                "i": g.get("i", idx),
+                "uuid": g.get("uuid") or f"GPU-{pname}-{idx}",
+                "name": g.get("name") or "GPU",
+                "total": float(g.get("total", 24576.0)),
+                "used": float(g.get("used", 4096.0)),
+                "free": float(g.get("free", 20480.0)),
+                "util": None if is_mps else float(g.get("util", 45.0)),
+                **({"backend": "mps"} if is_mps else {}),
+            })
+        info = {
+            **rt_info,
+            "gpus": gpus,
+            "nproc": rt_info.get("nproc", 16),
+            "mem": {"limit": 64.0, "used": 12.0, "anon": 6.0, "src": "vm_stat" if rt_info.get("os") == "darwin" else "cgroup"},
+            "cpu_quota": float(rt_info.get("nproc", 16)),
+            "cpu_used": 2.4,
+            "started": NOW - 86400,
+            "press": {"thr": None, "psi": None, "nfs": None, "disk": None},
+        }
+        hid = raw_cfg["id"]
+        if raw_cfg.get("ephemeral"):
+            root = f"ephemeral/{hid}"
+            st = {
+                "t": NOW - 10, "pid": 0, "host": hid, "ephemeral": True,
+                "info": info, "gpu_procs": [], "overrides": [], "waiting": [], "external": [],
+                "running": [], "queues": [{"root": root, "jobs": "ephemeral", "project": "proj-a", "empty": True, "ephemeral": True}],
+                "plan": {"t": NOW - 10, "lanes": []},
+                "gpu_busy": {g["uuid"]: {"now": 45.0, "m10": 40.0, "h1": 35.0, "cov": 1800} for g in gpus},
+                "share": None, "disk": None, "storage": None, "keepalive": None, "kafight": None, "watchdogs": None, "throttle": None,
+            }
+            entry = {
+                "id": hid, "label": raw_cfg.get("label") or hid, "ephemeral": True,
+                "project": raw_cfg.get("project") or "proj-a", "instance_id": f"inst-{hid}",
+                "started_at": NOW - 3600, "ttl_end": NOW + 23 * 3600,
+                "accel": raw_cfg.get("accel"), "spec": raw_cfg.get("spec") or raw_cfg.get("accel") or "L4",
+                "cu_rate": raw_cfg.get("cu_rate"), "phase": "running",
+                "released": False, "release_reason": None, "grace_until": None, "handover_until": None,
+                "task_total": 1, "par": 1, "task_progress": None, "want_stop": False, "stop_by": None, "stop_at": None,
+                "error": None, "status_error": None, "status": st, "log": [], "done": [],
+                "lan_off": False, "auto": False, "platform": None, "borrow": None,
+                "clock": int(NOW), "stopped": None, "age": 10.0, "worker_up": True,
+                "storage": [{"path": "/content/drive/MyDrive", "label": "Google Drive", "kind": "cloud", "total_gb": 15.0, "avail_gb": 11.2}],
+                "health": {"state": "ok", "fails": 0, "since": None, "why": None},
+                "series": _series(12, 64.0, len(gpus)),
+                "busy": [{"i": g["i"], "now": 45.0, "m10": 40.0, "h1": 35.0, "cov": 1800, "d1": 35.0, "d1cov": 1800} for g in gpus],
+            }
+            _with_caps(entry)
+        else:
+            cfg = host_defaults(raw_cfg)
+            pk, standalone = host_platform(cfg), is_standalone(cfg)
+            is_ma = bool(cfg.get("member_auto"))
+            st = {
+                "t": NOW - 8, "pid": 5000 + len(hosts), "host": hid,
+                **({"standalone": True} if standalone else {}),
+                "info": info, "gpu_procs": [], "overrides": [], "waiting": [], "external": [],
+                "running": [], "queues": [], "plan": {"t": NOW - 8, "lanes": []},
+                "gpu_busy": {g["uuid"]: {"now": 0.0 if g.get("backend") == "mps" else 45.0, "m10": 40.0, "h1": 35.0, "cov": 1800} for g in gpus},
+                "room": {"ram": 48.0, "margin": 8.0, "gpus": {g["uuid"]: g["free"] for g in gpus}, "cpu": 12.0, "cpu_cap": info["nproc"]},
+                "share": None, "disk": None, "storage": None, "keepalive": None, "kafight": None, "watchdogs": None, "throttle": None,
+            }
+            entry = {
+                "id": hid, "label": cfg.get("label", hid), "transport": host_transport(cfg),
+                "error": None, "status_error": None, "status": st, "log": [], "done": [],
+                "lan_off": False, "worker_alive": True, "worker_slow": False, "auto": True,
+                "member_auto": is_ma, "member_account": member_owner(cfg), "member_holder": cfg.get("member_holder"),
+                "platform_kind": pk, "share": host_share(cfg), "standalone": standalone,
+                "host_kind": host_kind(cfg), "shared_count": len(host_shared_users(cfg)),
+                "owner": cfg.get("owner"), "data_root": cfg.get("data_root"), "worker_home": cfg.get("worker_home"),
+                "borrow": dict(cfg["borrow"]) if isinstance(cfg.get("borrow"), dict) else None,
+                "lease_until": cfg.get("lease_until"), "lease_days": cfg.get("lease_days"),
+                "lease_end": NOW + 5 * 86400 if (pk in ("scm", "other") or cfg.get("lease_days") or cfg.get("lease_until")) else None,
+                "platform": {"job": cfg.get("platform_job")} if pk == "scm" and cfg.get("platform") else None,
+                "clock": int(NOW), "stopped": None, "stopped_blocks": False, "age": 8.0, "worker_up": True,
+                "health": {"state": "ok", "fails": 0, "since": None, "why": None},
+                "series": _series(12, 64.0, len(gpus)),
+                "busy": gpu_busy(st, _series(12, 64.0, len(gpus))),
+            }
+            if prof.pool_map:
+                pdef = next(iter(prof.pool_map.values()))
+                entry["pool_id"] = pdef["id"]
+                entry["pool_label"] = prof.pool_label or pdef["label"]
+                entry["pool_exclusive"] = bool(pdef.get("exclusive", True))
+            _with_caps(entry, pool_map=prof.pool_map, pool_label=prof.pool_label, holder=prof.holder)
+        hosts.append(entry)
+        occ[hid] = [{"p": "proj-a", "n": f"{pname}_run_1", "lane": "车道 1", "t0": int(NOW - 1800), "t1": int(NOW + 1800), "g": [0], "st": "run"}]
+    d["hosts"] = hosts
+    d["occ"] = occ
+    d["pool"] = {"pools": [{
+        "id": "main", "host_id": "pool:main", "label": "公共池", "exclusive": True,
+        "members": ["*"], "member_weights": {}, "shares": [],
+        "online": 1, "total": 1, "gpus": 1, "free_gpus": 1, "running": 0, "queued": 0,
+        "queue": {"lists": 0, "claims": {}, "backlog": 0},
+        "hosts": [{"id": "srv-pool-1", "label": "srv-pool-1（A6000）", "online": True, "returned": False,
+                   "drain": False, "deadline": False, "gpus": 1, "free_gpus": 1, "running": 0, "queued": 0, "lease_end": NOW + 5 * 86400}],
+    }]}
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
          "project_dense": project_dense, "overview_dense": overview_dense, "overview_lite": overview_lite, "project_many": project_many,
          "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
-         "overview_ephemeral": overview_ephemeral, "overview_ephemeral_par": overview_ephemeral_par, "project_ephemeral": project_ephemeral}
+         "overview_ephemeral": overview_ephemeral, "overview_ephemeral_par": overview_ephemeral_par, "project_ephemeral": project_ephemeral,
+         "overview_profiles": overview_profiles}
 

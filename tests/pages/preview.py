@@ -46,7 +46,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "ephemeral": ("overview_ephemeral", "project_ephemeral", "records", "project_events"),
          "ephemeral_par": ("overview_ephemeral_par", "project_ephemeral", "records", "project_events"),     # #695：一台 Colab 上两路同时跑，用量写整台、整卡
          "scale": ("overview_scale", "project_scale", "records", "project_events"),     # #650：时间线性能基准（40 台 × 8 卡约 2.4 万条占用、项目页 40 条车道）
-         "lite": ("overview_lite", "project", "records", "project_events")}     # #603：/overview.json 的汇总形状（推演车道只带 end 与在跑的行、todo 只带 n）
+         "lite": ("overview_lite", "project", "records", "project_events"),     # #603：/overview.json 的汇总形状（推演车道只带 end 与在跑的行、todo 只带 n）
+         "profiles": ("overview_profiles", "project", "records", "project_events")}     # #690 U2+S5：10 类全档案主机快照（含 caps / tags）
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来

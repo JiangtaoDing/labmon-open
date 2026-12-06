@@ -1294,6 +1294,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
     """为 overview.collect 构造临时主机：返回 (在线实例的主机条目, 刚结束实例的记录)。
     主机条目含同构精简 status、plan.lanes、series，直接复用 overview.occupancy；已结束的只在 OVERVIEW_HIDE_S（已释放）/
     OVERVIEW_LOST_HIDE_S（中断了任务）内留一条 _ended_entry 记录，不再作为主机（#677）。"""
+    from . import caps as CP
     from . import overview as O
 
     proj_ids = {p["id"] for p in projects}
@@ -1410,6 +1411,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "storage": rec.get("storage") or [],
             "health": {"state": "ok", "fails": 0, "since": None, "why": None},
         }
+        CP.attach_caps(entry)
         rows = O._series({"id": hid}, st, t)
         entry["series"] = O._thin(rows)
         if gpus:

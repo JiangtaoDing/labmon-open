@@ -292,6 +292,46 @@ class PagesTest(unittest.TestCase):
         agents = Path(ROOT, "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("help.js", agents, "AGENTS.md 审查清单未写入同步核对 help.js 的约束")
 
+    def test_overview_profiles_snapshot_contract(self):
+        """#690 U2 + S5：全档案快照覆盖 CAP_PROFILES 全部 10 类主机，且各工作台快照主机均带合法 caps 与 tags。"""
+        from labmon import caps as CP
+        from labmon import config as CF
+
+        order_idx = {k: i for i, k in enumerate(CP.TAG_ORDER)}
+        ovp = S.overview_profiles()
+        by_id = {h["id"]: h for h in ovp["hosts"]}
+        self.assertEqual(len(ovp["hosts"]), len(CP.CAP_PROFILES), "overview_profiles 必须覆盖全部 CAP_PROFILES 档案")
+        for pname, prof in CP.CAP_PROFILES.items():
+            hid = prof.cfg["id"]
+            self.assertIn(hid, by_id, f"overview_profiles 缺少档案 {pname}（{hid}）")
+            h = by_id[hid]
+            cfg = dict(prof.cfg)
+            if not cfg.get("ephemeral"):
+                cfg = CF.host_defaults(cfg)
+            expected = CP.host_caps(cfg, pool_map=prof.pool_map)
+            with self.subTest(profile=pname):
+                self.assertEqual(h.get("caps"), CP.caps_to_dict(expected))
+                self.assertEqual(CP.caps_of_entry(h, pool_map=prof.pool_map), expected)
+                tags = h.get("tags")
+                self.assertIsInstance(tags, list)
+                self.assertLessEqual(len(tags), CP.MAX_HOST_TAGS)
+                ks = [tg["k"] for tg in tags]
+                self.assertEqual(ks, sorted(ks, key=lambda k: order_idx[k]))
+                for tg in tags:
+                    self.assertTrue(tg["text"].strip())
+                    self.assertTrue(tg["tip"].strip())
+                if pname == "scm_self":
+                    self.assertEqual(tags, [])
+
+        for snap_name, fn in (("overview", S.overview), ("overview_sparse", S.overview_sparse), ("overview_ephemeral", S.overview_ephemeral)):
+            snap = fn()
+            for h in snap["hosts"]:
+                with self.subTest(snap=snap_name, host=h["id"]):
+                    self.assertIsInstance(h.get("caps"), dict)
+                    self.assertIsInstance(h.get("tags"), list)
+                    self.assertLessEqual(len(h["tags"]), CP.MAX_HOST_TAGS)
+                    self.assertEqual(CP.caps_from_dict(h["caps"]), CP.caps_of_entry(h))
+
     def test_zz_report_elapsed(self):
         """整组用时（渲染 + node 一个进程）控制在几秒内。"""
         self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")
