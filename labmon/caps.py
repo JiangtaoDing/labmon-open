@@ -565,9 +565,7 @@ def _need_worker(caps: HostCaps, msg: str) -> tuple[bool, str]:
 
 def _check_deps_cross_host(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker":
-        return False, "临时实例未运行 worker，暂不支持跨主机依赖（after=）"
-    if caps.home[0] != "shared":
-        return False, "本机盘主机不共享集群状态目录，目前仅支持同机依赖（after=）"
+        return False, "临时实例未运行 worker，暂不支持作为下游消费跨主机依赖（after=）；其运行/完成状态可作为上游被其他主机依赖"
     return True, ""
 
 
@@ -742,7 +740,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     ),
     "deps_cross_host": FeatureSpec(
         "跨主机任务依赖（after=）",
-        "跨多台主机追踪 after= 前置任务完成状态",
+        "跨多台主机（含共享盘、独立 SSH、出站 Agent 与临时实例上游）经共享盘或看板中转 deps_board 追踪 after= 前置任务状态",
         _check_deps_cross_host,
     ),
     "needs_local": FeatureSpec(

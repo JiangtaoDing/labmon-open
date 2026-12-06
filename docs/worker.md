@@ -47,11 +47,11 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 | `worker.log` | 文字日志（主机页的「worker 日志」）；出错崩掉时出错位置在这里 |
 | `overrides.json` | 临时指令；`overrides.json.lock`、`events.jsonl.lock` 是读改写的文件锁 |
 | `limits.json` | tag 上限（`labmon worker limit`） |
-| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json` | 看板写来的（SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，属于共有算力池的主机另带所属池标识 `pool`（#498）、池成员主机 `pool_hosts`（份额只算它们的，#683）及按成员权重的 `person_weight`（#455），要领共享清单的（池内成员、同共享盘借来的主机、领同盘域的主机）另带 `claim`（[「共享队列」](#共享队列)，#671），个人共享独立机另带授权项目白名单 `allowed_projects` 与机主本人项目集合 `owner_projects`（取消共享或非个人机显式写 `null` 清除，#481），独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu`、`mps_vram_gb`，配置了 `lease_until` 的非 SCM 外租机另含自动准入截止 `lease_deadline`，#421）；主机清单里已归还的主机（依赖与推演不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402） |
+| `eta.json`、`sched.json`、`returned.json`、`hist_shared.json`、`deps_board.json` | 看板写来的（仅主节点下发；SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，属于共有算力池的主机另带所属池标识 `pool`（#498）、池成员主机 `pool_hosts`（份额只算它们的，#683）及按成员权重的 `person_weight`（#455），要领共享清单的（池内成员、同共享盘借来的主机、领同盘域的主机）另带 `claim`（[「共享队列」](#共享队列)，#671），个人共享独立机另带授权项目白名单 `allowed_projects` 与机主本人项目集合 `owner_projects`（取消共享或非个人机显式写 `null` 清除，#481），独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu`、`mps_vram_gb`，配置了 `lease_until` 的非 SCM 外租机另含自动准入截止 `lease_deadline`，#421）；主机清单里已归还的主机（依赖与推演不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402）；全类 worker 主机跨主机依赖中转快照 `deps_board.json`（由 `waits.board_deps_snapshot` + `overview._deps_board_payload` 按 `home` 域去重与权限裁剪生成，纯单共享盘集群零写盘，仅含外部主机与 Colab 上游任务状态及外部车道拓扑，#731） |
 | `../hist_reset.json`（位于 `worker_home` 根） | 显式历史峰值水印（`labmon worker reset-hist`，#300）：按 `(project, tag, base_name)` 记时间戳 `t`，仅在 `estimate` 与 `cpu_hist_rows` 过滤早于水印的旧记录，90 天自动清理陈旧规则；同一共享盘共用一份 |
 | `stopped` | `labmon worker stop` 的标记：看板见到它不自动拉起 |
 
-容器本地盘上 labmon 管的目录是 `/tmp/labmon/`（独立主机缺省 `<data_root>/.tmp/`）：单格临时目录、项目缓存、单元申请的交换文件（见下）。独立主机另用 `WorkDisk`（复用 `Disk` 限速与 `follow_symlinks=False`）仅扫描 `<data_root>`，并开启 `disk_gate` 准入闸门（默认预警 `20 GiB`、停止线 `10 GiB` + `2 GiB` 滞回，触发时只拦新任务、不杀在跑任务）；独立模式下 `peers()` 不扫别机，`dep_block`/`gang_block` 显式提示不支持跨主机依赖与成组。在 WSL2 下检测到 `data_root` 落在 `/mnt/[a-z]/`（Windows 9p 挂载）时，`worker status`、`labmon check`、`labmon host test` 与外部主机抽屉会给出性能风险提醒并建议迁到 Linux ext4 目录（不硬阻断）。
+容器本地盘上 labmon 管的目录是 `/tmp/labmon/`（独立主机缺省 `<data_root>/.tmp/`）：单格临时目录、项目缓存、单元申请的交换文件（见下）。独立主机另用 `WorkDisk`（复用 `Disk` 限速与 `follow_symlinks=False`）仅扫描 `<data_root>`，并开启 `disk_gate` 准入闸门（默认预警 `20 GiB`、停止线 `10 GiB` + `2 GiB` 滞回，触发时只拦新任务、不杀在跑任务）；独立模式下 `peers()` 不扫别机，跨主机 `after=`/`afterany=` 由看板中转的 `deps_board.json` 统一放行与推演（#731），跨主机 `gang=` 成组仍需共享盘并由 `gang_block` 显式提示。在 WSL2 下检测到 `data_root` 落在 `/mnt/[a-z]/`（Windows 9p 挂载）时，`worker status`、`labmon check`、`labmon host test` 与外部主机抽屉会给出性能风险提醒并建议迁到 Linux ext4 目录（不硬阻断）。
 
 **macOS 轻量 POSIX 模式与 Apple Silicon MPS（#114）**：
 - `workerctl` 启动 worker 改用 `labmon_worker.py run --daemon`（Python `start_new_session=True` + 忽略 `SIGHUP`），去掉对 Linux `setsid` 的硬依赖，同时兼容 BSD/macOS `base64 -d/-D`。
@@ -113,7 +113,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 - **失联与待核验**：放它的主机失联、看板没说归还时，这一行冻结，别的主机不动它。看板标了归还（`returned.json`）的，池内任一台在锁内代为收尾：有本次退出码的按它记 `.done` / `.failed`，并在那台的 `usage.jsonl` 补一行结果记录（`proxy` 是代收的主机，`min` 0、`gpus` []、`cards` 0，估计与公平份额都不用它；那台已记过这一格的不补），池外主机的 `after=项目/任务` 据此认它；没有退出码的记 `<名称>.verify`（JSON：attempt、主机、时刻、原因）。本机 worker 重启接管时，进程已不在又没有退出码的（容器重启、续租、启动握手没做完）同样记 `.verify`。待核验的行不进窗口、不自动重跑，等项目方核对输出后 `labmon queue retry`。
 - **显式重试与隔离**：`labmon queue retry --job <名>` 清掉 `.verify`；所在主机失联满 10 分钟或已归还的认领行要加 `--force`，在锁内删掉它那一行收回（[api.md](api.md) 的 `/api/queue/retry`）。旧 owner 回来时核不到自己那一行（确实读到 `current`、里面没有它才算，共享盘一时读不了不算）：还在跑的按人工终止的办法停下（SIGTERM，宽限后 SIGKILL；worker 停着时被收回的，重启后从上一份状态接管进来再停），结果作废，不写标记，用量行记 `rc: null`、`requeued: true`、`fenced: true`（依赖、估时与看板都按停下重排看，不拿它盖掉新一次认领的结果）。
 - **登记到池**：`worker add pool[:<id>]` 在登记锁里直接写 `hosts/<池>/shared/`（#671 PR4a 起池只用共享队列，`--pool` 已删），同一条清单在某台上的旧登记一并搬走（同一个文件名，状态目录不变）。清单 `current` 里还有行在跑、跑它的主机（已归还的不算）状态没报 `caps: ["shq1"]`，或没报会读这个项目在这个池里的共享登记（`pure.consumes`）的不收（退出码 2）：那台收尾时会按整条的办法不加锁改 `current`，等这几行跑完或先 `labmon queue kill`。`current` 读不了（不是没有）的同样不收。
-- 状态里共享清单不进 `queues[]`，另列在 `shared_lists[]`（`root`、`jobs`、`project`、`pool`、`par`、`empty`，推演用的 `next`、`fc`，来源已撤、只收尾的带 `drain`）；顶层 `caps` 写这版 worker 会的协议（`shq1` 共享队列，`shq2` 按 `claim` 认领、借来的主机可领），`shared_pools` 写这台此刻按共享规矩领、收尾哪几个池（认领来源，加上来源已撤、手上还有认领行的池；不领的为 `[]`），`shared_scope` 写各认领来源会读哪些项目的共享登记（`{池: 项目名单}`，`null` 不限；认领来源与这台允许的项目的交集，只收尾的池不列），`pure.consumes(状态, 池, 项目)` 按它答“这台会不会按共享协议收这条清单”（`worker add` 到共享清单入口核在跑行的主机、看板共享车道有没有人管、孤儿认领代收）。2026-12-04 以前的 worker 写的是单个 `shared_pool`、没有 `shared_scope`，看板与别的 worker 经 `pure.consumes` 当它领整池（兼容到 2026-12-18）。
+- 状态里共享清单不进 `queues[]`，另列在 `shared_lists[]`（`root`、`jobs`、`project`、`pool`、`par`、`empty`，推演用的 `next`、`fc`，来源已撤、只收尾的带 `drain`）；顶层 `caps` 写这版 worker 会的协议（`shq1` 共享队列，`shq2` 按 `claim` 认领、借来的主机可领，`dom1` 同盘域共享清单，`deps1` 看板中转跨主机依赖 `deps_board.json`），`shared_pools` 写这台此刻按共享规矩领、收尾哪几个池（认领来源，加上来源已撤、手上还有认领行的池；不领的为 `[]`），`shared_scope` 写各认领来源会读哪些项目的共享登记（`{池: 项目名单}`，`null` 不限；认领来源与这台允许的项目的交集，只收尾的池不列），`pure.consumes(状态, 池, 项目)` 按它答“这台会不会按共享协议收这条清单”（`worker add` 到共享清单入口核在跑行的主机、看板共享车道有没有人管、孤儿认领代收）。2026-12-04 以前的 worker 写的是单个 `shared_pool`、没有 `shared_scope`，看板与别的 worker 经 `pure.consumes` 当它领整池（兼容到 2026-12-18）。
 - 共享盘要支持文件锁：清单锁锁不上时不认领、不收尾，`labmon queue` 的远端脚本报 503、不改；锁内读不了状态目录（`current` 与标记；只有不存在才算没有）的同样报 503、不改，不把认领着的行当成没认领挪走或删掉。
 - 共享盘一时读不了（不是文件不存在）时不当成“没有”，这一轮不做、下一轮再来：
   - 认领：`attempts.json` 读不了或写坏了，不认领，写等待原因，不从 1 重数；写坏的由项目方核对后修好或删掉那一项。
@@ -190,15 +190,18 @@ plot_all|python plot.py                    # gpus=0 est_min=5 after=eval_s42,eva
 ```
 
 - `after=a,b`：a、b 都跑成功才放行；`afterany=c`：c 跑完就行（成败都算）。可写几次，逗号分隔。
-- 每一项按 `项目/任务名` 认，不带前缀的是本项目；被等的任务可以在别的清单、别的主机上（各主机的用量记录与 `status.json` 都在共享盘）。
+- 每一项按 `项目/任务名` 认，不带前缀的是本项目；被等的任务可以在别的清单、别的主机上——同共享盘主机直接互读 `status.json` 与 `usage.jsonl`，跨共享盘/独立 SSH/出站 Agent/推模式 Colab 上游则由看板主节点聚合下发紧凑的 `hosts/<主机>/deps_board.json` 中转（#731）：
+  - **零额外连接与零抖动**：SSH 主机随既有轮询长连接 stdin 下发，出站 Agent 随 `/api/agent/sync` 响应立即推送；按 `host_caps(h).home` 同域去重（纯单共享盘集群无外部主机时不生成文件），按 `_host_allowed_projects` 裁剪防跨用户隐私泄露，全部时间戳按整分钟时钟差换算、预计结束按 60 秒取整，非空时附 5 分钟保活桶 `r = int(t // 300)`（5 分钟内无变化零写盘，满 5 分钟顺带刷新 `t` 保活）。
+  - **陈旧安全边界（fail-closed）**：`deps_board.json` 超过 `DEPS_BOARD_STALE_S`（15 分钟）未更新时，worker 绝不据此放行跨主机依赖——陈旧的外部 `done` 降级为 `stale`（保持 `wait` 并提示“看板依赖状态已 N 分钟未更新”），陈旧的外部 `failed` 对 `after=` 仍阻断、对 `afterany=` 拒绝放行（推演同步不排），陈旧的外部 `pending` 在 24 小时（`DEP_STALE_S`）内维持等待不误报 `missing`；本机与同盘同伴的依赖不受看板断连影响，看板恢复刷新后下一轮自动放行。
+  - **Colab 推模式边界**：当前推模式 Colab 临时实例的任务作为上游已纳入 `deps_board.json`，可被任意 worker 主机的 `after=`/`afterany=` 依赖；Colab 实例自身暂不运行统一 worker，暂不支持作为下游声明 `after=`（待接入统一 worker 后自动支持）。
 - 每台 worker 每轮把自己所有登记清单里还会跑的任务写进状态的 `todo`（`list_state`：每条清单一项，带目录与清单路径，在跑的在前、其余按清单顺序，带写了的依赖与清单暂停的种类；在跑、在等的单元各一项；
   “还会跑的行”由 `rows_left` 一处算，推演也用它），
   别的主机按它认谁还会跑：排在时长不明的任务后面的、所在清单被暂停、drain 或截止挡住的都看得到。
-- 被等的状态（`dep_state`），依次：
-  1. 还会跑的（本机清单里没标完的、在跑的，别的主机 `todo` 里的）盖过以前的结果：删了 `.failed` / `.done` 重跑的、挪到别的主机重跑的接着等。
+- 被等的状态（`dep_state`，由 `worker.pure.merge_dep_state` 统一合并本地实盘与 `deps_board.json`），依次：
+  1. 还会跑的（本机清单里没标完的、在跑的，同盘别的主机 `todo` 里的，以及 `deps_board.json` 里的外部 `pending`）盖过以前的结果：删了 `.failed` / `.done` 重跑的、挪到别的主机重跑的接着等。
      只有那台写状态之后才记下的用量记录（已跑完）盖过它。那台 worker 不在（状态没更新、又没 `worker stop` 过，如续租重启）时它的 `todo` 一天内照样算；`worker stop` 过的（含借用归还）不算。
   2. 本机清单里有这一行的按标记：`.done` 成功、`.failed` 失败（跑成功过、重跑失败了算失败；几条清单说法不一的看用量记录的最后一次）。
-  3. 其余看各主机用量记录里的最后一次（作废、被挤掉重排的不算；几秒内就失败、没量到用量的也算）。
+  3. 其余看同盘各主机用量记录与 `deps_board.json` 的外部终态，按结束时刻 `t1` 较新者胜出（作废、被挤掉重排的不算；几秒内就失败、没量到用量的也算；超过 15 分钟未刷新的 `deps_board.json` 终态按上述 fail-closed 规则处理）。
 - 没满足时（`dep_block`）这条清单停在这一行，同被临时指令挡住：不排位、不算等待时间（满足后才开始算）、不为它停保活；后面的行不越过它。
   等待原因写“等 X 跑完（预计 …）”，X 眼下不会动的另写明（“X 所在清单暂停中”、“所在主机 drain 中”、“X 在某主机上，那台 worker 已 N 分钟没更新”）。
   等不来的三种：`after=` 等的跑失败了写“等的 X 跑失败了…”；哪里都找不到（名字写错、清单没登记）写“找不到等的 X…”，但要持续满 2 分钟（`DEP_MISS_S`）才这么报：

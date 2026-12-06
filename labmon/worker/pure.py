@@ -14,6 +14,9 @@ import time
 # ---------- 共用常量 ----------
 GIB = 2 ** 30                  # 容量单位（字节 → GiB）
 STALE_S = 180                  # status.json 这么久没更新（按里面的 t）就算那台 worker 不在
+DEPS_BOARD_STALE_S = 900       # 看板中转依赖状态 deps_board.json 超过 15 分钟未刷新即判陈旧（fail-closed 不放行跨主机依赖，#731）
+DEPS_BOARD_REFRESH_S = 300     # 看板对非空 deps_board.json 的保活刷新周期（5 分钟，随既有轮询顺带刷新、零额外连接，#731）
+DEPS_BOARD_MAX = 2000          # 单台主机 deps_board.json 最大任务条目数（优先保留全部 pending 与本机显式依赖，#731）
 IDLE_REG_S = 2 * 86400         # 跑空的登记满这么久自动休眠（只看清单 file_sig，不再读状态目录与 .env；#164）
 POOL = "pool"                  # 算力池的保留主机 id：默认池的共享清单登记在 hosts/pool/shared/
 POOL_PREFIX = "pool:"          # 命名共有池的伪主机 id 前缀：pool:<id> 对应 hosts/pool:<id>/queues/
@@ -753,22 +756,207 @@ def list_dep_marks(names, done, failed, running=()):
     return m_done, m_failed, m_pending
 
 
-def merge_dep_state(board_done, board_failed, board_pending, disk_done, disk_failed, disk_pending):
-    """合并看板快照与远端实盘的依赖状态表 {(project, name): 'done'|'failed'|'pending'}（Python 3.8 纯函数）。
-    优先级与 worker.deps.Worker.dep_state 一致：实盘标记覆盖旧快照（冲突按 failed 保守），实盘 pending 盖过历史结果。"""
+def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400):
+    """解析看板下发的跨主机依赖状态快照 deps_board.json（Python 3.8 纯函数，唯一实现，#731）。
+
+    输入格式（compact JSON）：
+      {"v": 1, "t": <epoch>, "jobs": {proj: {name: {"s": "d"|"f"|"p", "h": hid, "t1"?: ts, "e"?: eta, "held"?: str, "st"?: st_t}}},
+       "lanes": [{"p": proj, "h": hid, "jobs": [...], "deps"?: {name: [[dp, dn], ...]}, "par"?: int, "held"?: str}]}
+
+    返回规整结构：
+      {"valid": bool, "t": float, "age": float, "stale": bool, "expired": bool,
+       "jobs": {(proj, name): {"st": "done"|"failed"|"pending", "host": str, "t1": float|None, "eta": float|None, "held": str|None, "st_t": float|None}},
+       "lanes": [{"project": str, "host": str, "jobs": [...], "deps": {...}, "par": int, "held": str|None}]}
+    """
+    empty = {"valid": False, "t": 0.0, "age": 0.0, "stale": False, "expired": False, "jobs": {}, "lanes": []}
+    if not isinstance(raw, dict):
+        return empty
+    if raw.get("v") not in (None, 1):
+        return empty
+    bt = raw.get("t")
+    if not isinstance(bt, (int, float)) or isinstance(bt, bool):
+        return empty
+    bt = float(bt)
+    age = max(0.0, float(now) - bt)
+    stale = age > float(stale_s)
+    expired = age > float(max_stale_s)
+    st_map = {"d": "done", "f": "failed", "p": "pending", "done": "done", "failed": "failed", "pending": "pending"}
+    jobs_out = {}
+    raw_jobs = raw.get("jobs")
+    if isinstance(raw_jobs, dict):
+        for proj, pmap in raw_jobs.items():
+            if not isinstance(proj, str) or not proj or not isinstance(pmap, dict):
+                continue
+            for nm, item in pmap.items():
+                if not isinstance(nm, str) or not nm or not isinstance(item, dict):
+                    continue
+                st = st_map.get(item.get("s"))
+                if not st:
+                    continue
+                if st == "pending" and expired:
+                    continue
+                h = item.get("h")
+                host = str(h) if isinstance(h, str) and h else ""
+                t1 = item.get("t1")
+                t1 = float(t1) if isinstance(t1, (int, float)) and not isinstance(t1, bool) else None
+                eta = item.get("e")
+                eta = float(eta) if isinstance(eta, (int, float)) and not isinstance(eta, bool) else None
+                st_t = item.get("st")
+                st_t = float(st_t) if isinstance(st_t, (int, float)) and not isinstance(st_t, bool) else None
+                held = item.get("held")
+                held = str(held) if isinstance(held, str) and held else None
+                jobs_out[(proj, nm)] = {
+                    "st": st,
+                    "host": host,
+                    "t1": t1,
+                    "eta": eta,
+                    "held": held,
+                    "st_t": st_t,
+                }
+    lanes_out = []
+    raw_lanes = raw.get("lanes")
+    if not expired and isinstance(raw_lanes, list):
+        for ln in raw_lanes:
+            if not isinstance(ln, dict):
+                continue
+            proj = ln.get("p") or ln.get("project")
+            jlist = ln.get("jobs")
+            if not isinstance(proj, str) or not proj or not isinstance(jlist, list) or not jlist:
+                continue
+            clean_jobs = [str(x) for x in jlist if isinstance(x, str) and x]
+            if not clean_jobs:
+                continue
+            h = ln.get("h") or ln.get("host")
+            host = str(h) if isinstance(h, str) and h else ""
+            raw_deps = ln.get("deps") if isinstance(ln.get("deps"), dict) else {}
+            deps_out = {}
+            for dn, ds in raw_deps.items():
+                if isinstance(dn, str) and isinstance(ds, list):
+                    clean_ds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+                    if clean_ds:
+                        deps_out[dn] = clean_ds
+            par = ln.get("par")
+            par = int(par) if isinstance(par, int) and not isinstance(par, bool) and par > 1 else 1
+            held = ln.get("held")
+            held = str(held) if isinstance(held, str) and held else None
+            lanes_out.append({
+                "project": proj,
+                "host": host,
+                "jobs": clean_jobs,
+                "deps": deps_out,
+                "par": par,
+                "held": held,
+            })
+    return {
+        "valid": True,
+        "t": bt,
+        "age": age,
+        "stale": stale,
+        "expired": expired,
+        "jobs": jobs_out,
+        "lanes": lanes_out,
+    }
+
+
+def merge_dep_state(
+    board_done,
+    board_failed,
+    board_pending,
+    disk_done,
+    disk_failed,
+    disk_pending,
+    *,
+    board_jobs=None,
+    board_t=0.0,
+    board_stale=False,
+    local_ts=None,
+    local_marks=None,
+    self_host=None,
+    peer_hosts=None,
+    board_used=None,
+):
+    """合并看板快照（含 deps_board 中转状态）与本地/同盘实盘的依赖状态表 {(project, name): 'done'|'failed'|'pending'|'stale'}（Python 3.8 纯函数）。
+
+    - 兼容既有 6 位置参数（queuectl / worker.ops）：实盘标记覆盖旧快照（冲突按 failed 保守），实盘 pending 盖过历史结果；
+    - 传入 board_jobs（来自 parse_deps_board，Worker.dep_state 消费）时：
+      1. 跳过来源为本机（self_host）或同盘在用同伴（peer_hosts）的条目；
+      2. 本机/同盘 pending（disk_pending）始终优先；
+      3. 外部 pending 盖过本机旧终态，除非本机用量记录结束时刻 local_ts[k] 严格晚于 board_t；
+      4. 双侧均为终态时按时间戳 t1 较新者胜出（非陈旧且存在明确更新 t1 时允许外部覆盖本机）；
+      5. 陈旧边界（board_stale=True，fail-closed）：看板中转的 done 降级为 'stale'（不放行），
+         failed 仍保留 'failed' 阻断 after=（afterany= 由调用方结合 board_stale 拒绝放行）；
+      6. 若传入集合 board_used，凡最终状态由 board_jobs 决定或覆盖的键均写入 board_used，供调用方精确区分陈旧外部来源与本地来源。"""
+    if board_jobs is None:
+        idx = {}
+        for x in (board_done or ()):
+            idx[(x[0], x[1])] = "done"
+        for x in (board_failed or ()):
+            idx[(x[0], x[1])] = "failed"
+        for x in (board_pending or ()):
+            idx[(x[0], x[1])] = "pending"
+        for x in (disk_done or ()):
+            idx[(x[0], x[1])] = "done"
+        for x in (disk_failed or ()):
+            idx[(x[0], x[1])] = "failed"
+        for x in (disk_pending or ()):
+            idx[(x[0], x[1])] = "pending"
+        return idx
+
     idx = {}
-    for x in (board_done or ()):
-        idx[(x[0], x[1])] = "done"
-    for x in (board_failed or ()):
-        idx[(x[0], x[1])] = "failed"
-    for x in (board_pending or ()):
-        idx[(x[0], x[1])] = "pending"
     for x in (disk_done or ()):
         idx[(x[0], x[1])] = "done"
     for x in (disk_failed or ()):
         idx[(x[0], x[1])] = "failed"
-    for x in (disk_pending or ()):
-        idx[(x[0], x[1])] = "pending"
+    d_pend = {(x[0], x[1]) for x in (disk_pending or ())}
+    for k in d_pend:
+        idx[k] = "pending"
+
+    skip_hosts = set(peer_hosts or ())
+    if self_host:
+        skip_hosts.add(self_host)
+    lts = local_ts or {}
+    lmarks = set(local_marks or ())
+    bt = float(board_t or 0.0)
+
+    def _set_from_board(key, val):
+        idx[key] = val
+        if board_used is not None:
+            board_used.add(key)
+
+    for k, bj in (board_jobs or {}).items():
+        if not isinstance(bj, dict):
+            continue
+        bh = bj.get("host") or ""
+        if bh and bh in skip_hosts:
+            continue
+        bst = bj.get("st")
+        if bst not in ("done", "failed", "pending"):
+            continue
+        if k in d_pend:
+            continue
+        cur = idx.get(k)
+        if bst == "pending":
+            lt = lts.get(k)
+            if cur in ("done", "failed") and lt is not None and bt > 0.0 and lt > bt:
+                continue
+            _set_from_board(k, "pending")
+            continue
+        if cur is None:
+            if board_stale:
+                _set_from_board(k, "failed" if bst == "failed" else "stale")
+            else:
+                _set_from_board(k, bst)
+            continue
+        bt1 = bj.get("t1")
+        lt1 = lts.get(k)
+        if board_stale:
+            if bst == "failed" and bt1 is not None and (lt1 is None or bt1 > lt1) and k not in lmarks:
+                _set_from_board(k, "failed")
+            continue
+        if bt1 is not None and lt1 is not None and bt1 > lt1:
+            _set_from_board(k, bst)
+        elif bt1 is not None and lt1 is None and k not in lmarks:
+            _set_from_board(k, bst)
     return idx
 
 

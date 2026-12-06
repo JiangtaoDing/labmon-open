@@ -19,7 +19,6 @@ from . import link as LK
 from . import pool as PO
 from . import projects as PJ
 from . import state as ST
-from . import store as DB
 from . import users as U
 from . import waits as WA
 from . import workerctl as W
@@ -790,32 +789,19 @@ def _dep_status_context(
                 "board_pending": [],
             }
 
-    # 按项目复用 waits.job_state（唯一实现表 #89）汇总看板已知的 done/failed/pending 任务
-    usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]] = {}
-    usage_rows = DB.query_usage(projects=proj_filter) if proj_filter is not None else DB.query_usage()
-    for h, row in usage_rows:
-        p = row.get("p") or row.get("project")
-        nm = row.get("n") or row.get("name")
-        if p and nm:
-            usage_by_proj.setdefault(str(p), {}).setdefault(str(nm), []).append((h, row))
-
-    proj_ids = set(proj_filter) if proj_filter is not None else (set(PJ.project_ids()) | set(usage_by_proj))
+    # 复用看板唯一跨主机依赖聚合 waits.board_deps_snapshot（唯一实现表 #89/#97）汇总 done/failed/pending 任务
+    board = WA.board_deps_snapshot(snap, projects=proj_filter)
     board_done: list[list[str]] = []
     board_failed: list[list[str]] = []
     board_pending: list[list[str]] = []
-    reg_pids = PJ.registered()
-    for pid in sorted(proj_ids):
-        psnap = ST.load_json(PJ.out_dir(pid) / "snapshot.json", None) if pid in reg_pids else None
-        rows_map = usage_by_proj.get(pid) or {}
-        names = {str(j["id"]) for j in (psnap or {}).get("jobs") or [] if j.get("id")} | set(rows_map)
-        for nm in sorted(names):
-            st = WA.job_state(psnap, nm, rows_map.get(nm) or []).get("st")
-            if st == "done":
-                board_done.append([pid, nm])
-            elif st == "failed":
-                board_failed.append([pid, nm])
-            elif st in ("running", "queued"):
-                board_pending.append([pid, nm])
+    for (pid, nm), item in sorted(board.get("jobs", {}).items()):
+        st = item.get("st")
+        if st == "done":
+            board_done.append([pid, nm])
+        elif st == "failed":
+            board_failed.append([pid, nm])
+        elif st == "pending":
+            board_pending.append([pid, nm])
     return {
         "peer_queues": peer_queues,
         "board_done": board_done,

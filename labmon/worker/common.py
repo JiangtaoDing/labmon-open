@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 from . import osutil as _OS
 from . import pure as _P
 from .pure import (  # noqa: F401 — 经 common 与包顶层兼容导出
+    DEPS_BOARD_STALE_S,
     GIB,
     GROUP_RE,
     HOLD_RE,
@@ -214,7 +215,8 @@ TIGHT_MEM = 0.95         # 借来的主机：对方超出预留、容器里收�
 SHARED_CAP = "shq1"      # 认得算力池共享队列逐行认领协议（清单锁内认领、attempt 隔离、待核验，#581）的 worker 在状态 caps 里报它
 CLAIM_CAP = "shq2"       # 认得 sched.json 的 claim（从哪几个池的共享清单、只领哪些项目的行，#671）：看板只给报了它的借来主机下发借用来源
 DOMAIN_CAP = "dom1"      # 认得域的共享清单（hosts/domain/shared，认领来源 DOMAIN，#671 B4）：看板只给报了它的主机下发域来源
-CAPS = (SHARED_CAP, CLAIM_CAP, DOMAIN_CAP)   # worker 状态的 caps：这版 worker 会的协议，add 到共享清单入口前核对
+DEPS_BOARD_CAP = "deps1" # 认得看板中转跨主机依赖快照 deps_board.json（#690 X1 / #731）
+CAPS = (SHARED_CAP, CLAIM_CAP, DOMAIN_CAP, DEPS_BOARD_CAP)   # worker 状态的 caps：这版 worker 会的协议，add 到共享清单入口前核对
 SHQ_FC_HYST_S = 600      # 共享清单的积压推演机（#581，按池选一台）：现任在本池各条里最早能接一行的时刻（shared_lists[].next）比最早的那台晚不过这么多就不换，免得每轮来回换（pure.backlog_host）
 SQUEEZE_MAX = 2          # 同一任务被挤掉（借来的主机上被对方挤掉、或同卡让出显存的任务回卡，#582）后重新排队的次数上限，再被挤掉就记失败
 
@@ -592,6 +594,7 @@ class Paths:
         self.press = os.path.join(self.dir, "press.jsonl")         # 主机的 CPU 与 IO 压力每 5 分钟一行（Worker.press 写，留 14 天；共享盘延迟的基线 io_base 按它算）
         self.gang = os.path.join(self.dir, "gang.json")            # 本机成组成员此刻怎样（gang_publish 写，同组别的主机读；建了不删）
         self.hist_shared = os.path.join(self.dir, "hist_shared.json")  # 看板经 put 转送给独立主机的跨机同类历史（只供 estimate/duration，不进 share/dep_state/disk_ends）
+        self.deps_board = os.path.join(self.dir, "deps_board.json")    # 看板中转的跨主机依赖状态快照（#690 X1 / #731，全类主机统一消费）
         self.scratch_lock = os.path.join(self.dir, "scratch.lock")     # Worker.start/grant 与 clean_local 互斥锁，防扫描到删除窗口误删新起任务
         self.active_scratch = os.path.join(self.dir, "active_scratch.json")  # 锁内登记的运行中单格临时 {proj/job: pid}
 

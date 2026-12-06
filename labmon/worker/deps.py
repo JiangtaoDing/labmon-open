@@ -166,25 +166,51 @@ class DepsMixin:
             last[k] = ("done" if h.get("rc") == "0" else "failed", t)
         return last
 
+    def load_deps_board(self, now):
+        """按 fsig 缓存读取看板中转的跨主机依赖快照 hosts/<host>/deps_board.json（#731），并按当前时钟 now 重新求值陈旧与过期状态。"""
+        path = getattr(self.p, "deps_board", None)
+        if not path:
+            self.deps_board_m, self.deps_board_raw, self.deps_board_ok = None, None, False
+            return _P.parse_deps_board(None, now, stale_s=_C.DEPS_BOARD_STALE_S, max_stale_s=_C.DEP_STALE_S)
+        try:
+            m = _C.fsig(path)
+        except OSError:
+            self.deps_board_m, self.deps_board_raw, self.deps_board_ok = None, None, False
+            return _P.parse_deps_board(None, now, stale_s=_C.DEPS_BOARD_STALE_S, max_stale_s=_C.DEP_STALE_S)
+        if m != getattr(self, "deps_board_m", None):
+            try:
+                raw = json.loads(_C.read(path, "{}") or "{}")
+            except ValueError:
+                raw = None
+            self.deps_board_m = m
+            self.deps_board_raw = raw if isinstance(raw, dict) else None
+        parsed = _P.parse_deps_board(getattr(self, "deps_board_raw", None), now, stale_s=_C.DEPS_BOARD_STALE_S, max_stale_s=_C.DEP_STALE_S)
+        self.deps_board_ok = bool(parsed["valid"])
+        return parsed
+
     def dep_state(self, queues, now, reqs=()):
-        """各任务此刻的状态 {(项目, 任务): pending|done|failed}（self.dep_idx，跑失败的另记 self.dead），依赖的放行判定（dep_block）与推演都按它。依次：
-        - pending：还会跑的：本机清单里没标完的、在跑的（list_state），别的主机状态里的 todo（peers；那台 worker 不在、又没 worker stop 的
-          DEP_STALE_S 内照样算，续租、重启时不误报找不到）。它盖过以前的结果，只有那台写状态之后才记下的用量记录（已跑完）盖过它；
+        """各任务此刻的状态 {(项目, 任务): pending|done|failed|stale}（self.dep_idx，非陈旧失败另记 self.dead），依赖的放行判定（dep_block）与推演都按它。依次：
+        - pending：还会跑的：本机清单里没标完的、在跑的（list_state），同盘别的主机状态里的 todo（peers；那台 worker 不在、又没 worker stop 的
+          DEP_STALE_S 内照样算，续租、重启时不误报找不到），以及看板中转 deps_board.json 里的外部跨主机 pending；
         - 本机清单里有这一行的按标记：.done 成功、.failed 失败（几条清单说法不一的看用量记录的最后一次，没有记录算失败）；
-        - 其余看各主机用量记录里的最后一次（作废、被挤掉重排的不算）。
+        - 同盘用量记录（hist_last，跳过 shared_hist/requeued/void）与看板中转 deps_board.json（统一经 pure.merge_dep_state 合并：
+          本机/同盘 pending 优先；双侧终态按时间戳较新者胜出；看板快照超过 DEPS_BOARD_STALE_S 陈旧时 fail-closed 不放行跨主机依赖）。
         哪里都没有的不在表里（dep_block 满 DEP_MISS_S 才报找不到，起算时刻 self.dep_miss 只留这一轮还有人等、仍找不到的）。被等的任务按 项目 + 任务名 认，不看它在哪条清单、哪台主机。
-        还会跑的在哪记进 self.dep_where（等待原因写清所在清单暂停、那台 worker 不在），各清单项记进 self.dep_lanes（dep_cycle 找环）。
+        还会跑的在哪记进 self.dep_where（等待原因写清所在清单暂停、那台 worker 不在、看板依赖状态过期），各清单项记进 self.dep_lanes（dep_cycle 找环）。
         本机清单的状态每轮都算（list_state，写进状态给别的主机）；本机与别的主机都没有任务写依赖、也没有成组的任务时其余不算
         （成组的找环也要 dep_lanes，见 gang_block）。"""
         self.list_state(queues, reqs)
         self.peers(now)
+        bd = self.load_deps_board(now)
         if (not any(ln["deps"] or ln["gang"] for ln in self.todo) and not any(dep_keys(j) for j in self.running.values())
-                and not any(ln.get("deps") or ln.get("gang") for _, _, _, ln in self.peer_todo)):
+                and not any(ln.get("deps") or ln.get("gang") for _, _, _, ln in self.peer_todo)
+                and not any(ln.get("deps") for ln in (bd["lanes"] if bd["valid"] and not bd["expired"] else ()))):
             self.dep_idx, self.dead, self.dep_where, self.dep_lanes, self.dep_miss = {}, set(), {}, [], {}
+            self.dep_board_ends, self.dep_board_stale, self.dep_board_lanes = {}, {}, []
             return
         last = self.hist_last()
-        idx = {k: v for k, (v, _) in last.items()}
-        idx.update((k, v if v != "?" else idx.get(k, "failed")) for k, v in self.marks.items())
+        loc_idx = {k: v for k, (v, _) in last.items()}
+        loc_idx.update((k, v if v != "?" else loc_idx.get(k, "failed")) for k, v in self.marks.items())
         where, lanes = {}, [(None, 0.0, now, ln) for ln in self.todo] + self.peer_todo
         for host, age, t, ln in lanes:
             for n in ln["jobs"]:
@@ -193,10 +219,9 @@ class DepsMixin:
                     continue
                 if k not in where or age < where[k][1]:                 # 几处都有的取本机的、再取状态最新的
                     where[k] = (host, age, ln.get("held"))
-        idx.update((k, "pending") for k in where)
         want = {(p, x) for ln in self.todo for ds in ln["deps"].values() for p, x in ds} | {k[:2] for r in reqs for k in dep_keys(r)}
         # 重启后恢复休眠态的队列尚未缓存 sleep_marks：当有同项目的依赖查询时按需懒读一次该休眠队列的状态目录，
-        # 无论 usage.jsonl 是否已有旧记录（如历史失败后手工 .done 或反之），都以本机标记为准并与非休眠队列同口径覆盖 idx（#164）
+        # 无论 usage.jsonl 是否已有旧记录（如历史失败后手工 .done 或反之），都以本机标记为准并与非休眠队列同口径覆盖 loc_idx（#164）
         want_p = {p for p, _ in want}
         if want_p:
             smarks = getattr(self, "sleep_marks", None)
@@ -214,17 +239,79 @@ class DepsMixin:
                             mk = (q["project"], n)
                             self.marks[mk] = v if self.marks.get(mk, v) == v else "?"
                             if mk not in where:
-                                idx[mk] = self.marks[mk] if self.marks[mk] != "?" else hist_idx.get(mk, "failed")
-        self.dep_idx, self.dead, self.dep_where, self.dep_lanes = idx, {k for k, v in idx.items() if v == "failed"}, where, lanes
+                                loc_idx[mk] = self.marks[mk] if self.marks[mk] != "?" else hist_idx.get(mk, "failed")
+
+        disk_done = [k for k, v in loc_idx.items() if v == "done"]
+        disk_failed = [k for k, v in loc_idx.items() if v == "failed"]
+        disk_pending = list(where)
+        local_ts = {k: t1 for k, (_, t1) in last.items()}
+        peer_hosts = set(self.peer_st)
+        board_used = set()
+        idx = _P.merge_dep_state(
+            None, None, None,
+            disk_done, disk_failed, disk_pending,
+            board_jobs=bd["jobs"] if bd["valid"] else {},
+            board_t=bd["t"],
+            board_stale=bd["stale"],
+            local_ts=local_ts,
+            local_marks=set(self.marks),
+            self_host=self.host,
+            peer_hosts=peer_hosts,
+            board_used=board_used,
+        )
+
+        board_ends = {}
+        board_stale_map = {}
+        board_lanes = []
+        if bd["valid"]:
+            skip_hosts = set(peer_hosts)
+            if self.host:
+                skip_hosts.add(self.host)
+            for k, bj in bd["jobs"].items():
+                if k not in board_used:
+                    continue
+                bh = bj.get("host") or ""
+                if bh and bh in skip_hosts:
+                    continue
+                cur_st = idx.get(k)
+                if cur_st == "pending" and k not in where and bj.get("st") == "pending":
+                    age = max(0.0, now - bj["st_t"]) if bj.get("st_t") is not None else (bd["age"] if bd["stale"] else 0.0)
+                    where[k] = (bh or "board", age, bj.get("held"))
+                    if not bd["stale"] and bj.get("eta") is not None:
+                        board_ends[k] = bj["eta"]
+                    if bd["stale"]:
+                        board_stale_map[k] = bd["age"]
+                elif cur_st == "stale":
+                    board_stale_map[k] = bd["age"]
+                elif bd["stale"] and cur_st == "failed" and bj.get("st") == "failed":
+                    board_stale_map[k] = bd["age"]
+            if not bd["expired"]:
+                for bln in bd["lanes"]:
+                    bh = bln.get("host") or ""
+                    if bh and bh in skip_hosts:
+                        continue
+                    board_lanes.append(bln)
+                    lanes.append((bh or "board", bd["age"], bd["t"], bln))
+
+        self.dep_idx = idx
+        self.dead = {k for k, v in idx.items() if v == "failed" and k not in board_stale_map}
+        self.dep_where = where
+        self.dep_lanes = lanes
+        self.dep_board_ends = board_ends
+        self.dep_board_stale = board_stale_map
+        self.dep_board_lanes = board_lanes
         self.dep_miss = {k: t for k, t in self.dep_miss.items() if k in want and k not in idx}
 
     def dep_base_ends(self):
         """依赖推演的基础预计结束表 {(项目, 任务): 时刻}（forecast 与 fit_deps 共用）：已跑完的（dep_state 认的）为 0；
-        还在排/在跑的只认 dep_where 归属在别的主机上的那台有效主机的 plan（peer_ends），不被已停机或旧主机的残留 plan 污染（#166）。"""
+        还在排/在跑的认 dep_where 归属在别的主机上的有效主机 plan（peer_ends）或看板中转的 dep_board_ends（非陈旧），不被已停机或旧主机的残留 plan 污染（#166、#731）。"""
         ends = {k: 0 for k, v in self.dep_idx.items() if v == "done"}
+        board_ends = getattr(self, "dep_board_ends", None) or {}
         for k, (host, _, _) in self.dep_where.items():
             if host is not None and k in self.peer_ends.get(host, ()):
                 ends[k] = self.peer_ends[host][k]
+            elif host is not None and k in board_ends:
+                ends[k] = board_ends[k]
         # 算力池共享清单还没认领的行（#581）：各成员的 todo 都列着，dep_where 取到的那台（状态最新的）不一定推它，只有积压推演机推，取那台 plan 里的。
         # 本机消费这条清单时按本机这一轮选的（shq 的 fch）；池外主机按各成员状态 shared_lists 里报 fc 的那台（独立审计 N4：以前随 dep_where 选到的成员来回变）
         fch = self.backlog_hosts()
@@ -261,25 +348,28 @@ class DepsMixin:
 
     def dep_met(self, k):
         """一条依赖（dep_keys 的 (项目, 任务, afterany)）此刻满没满足（查 dep_idx）：after= 等的跑成功了，afterany= 等的跑完了（成功或失败）。
+        看板中转状态陈旧（dep_board_stale）时 fail-closed 一律返回 False，绝不凭过期快照放行。
         dep_waiting 与 plan 里的 wait（plan_lanes：看板与 worker status 只写还没满足的，#587）共用。"""
+        if k[:2] in (getattr(self, "dep_board_stale", None) or ()):
+            return False
         v = self.dep_idx.get(k[:2])
         return v == "done" or (k[2] and v == "failed")
 
     def dep_block(self, r, now):
-        """请求写的依赖（dep_keys）还没都满足：返回 (状态, 原因)，状态 wait（等的还在排、在跑）、failed（after= 等的跑失败了）、
+        """请求写的依赖（dep_keys）还没都满足：返回 (状态, 原因)，状态 wait（等的还在排、在跑或看板中转状态陈旧）、failed（after= 等的跑失败了）、
         missing（等的哪里都找不到，持续满 DEP_MISS_S：起算时刻记在 self.dep_miss，时限内算 wait、原因写 MISS_NOTE）、cycle（依赖成环，谁也轮不到：dep_cycle）；
         都满足或没写为 None。挡住期间同被临时指令挡住：不参与排队、不算等待时间、不为它停保活；推演里照样排（排在依赖满足的时刻）。
         wait 以外的在状态里标出（等待项的 dep），看板出告警。"""
         st = [(k, self.dep_idx.get(k[:2])) for k in dep_keys(r)]
+        stale_map = getattr(self, "dep_board_stale", None) or {}
         bad = [k for k, v in st if v == "failed" and not k[2]]
+        stale_k = [k for k, v in st if v == "stale" or (v == "failed" and k[2] and k[:2] in stale_map)]
         new = [k for k, v in st if v is None and now - self.dep_miss.setdefault(k[:2], now) < _C.DEP_MISS_S]
         miss = [k for k, v in st if v is None and k not in new]
         pend = [k for k, v in st if v == "pending"]
         if bad:
             return "failed", "等的 %s 跑失败了，不会放行：修好后用 labmon queue retry 重跑它即接着等；不等了就删掉这一行的 after=" % dep_names(bad, r["project"])
         if miss:
-            if self.local_home():
-                return "missing", "找不到等的 %s（独立主机不共享 worker_home，读不到别的主机的任务状态；只支持同机依赖）：改对 after= 后下一轮生效" % dep_names(miss, r["project"])
             return "missing", "找不到等的 %s（任务名写错了，或它所在的清单没登记）：改对 after= 后下一轮生效" % dep_names(miss, r["project"])
         ring = pend and self.dep_cycle(r, [k[:2] for k in pend])
         if ring:
@@ -289,15 +379,21 @@ class DepsMixin:
             e = dep_end(pend, now, self.ends, self.dead)
             note = "；".join(x for x in (self.dep_note(k[:2], r["project"]) for k in pend) if x)
             why.append("等 %s 跑完%s%s" % (dep_names(pend, r["project"]), "（预计 %s）" % _C.now_str(e)[5:16] if e else "", "；" + note if note else ""))
+        if stale_k:
+            max_age = max(stale_map.get(k[:2], 0.0) for k in stale_k)
+            why.append("等 %s（看板依赖状态已 %d 分钟未更新，暂不放行跨主机依赖）" % (dep_names(stale_k, r["project"]), max(1, int(max_age / 60))))
         if new:
             why.append("等 %s（%s）" % (dep_names(new, r["project"]), _C.MISS_NOTE))
         return ("wait", "；".join(why)) if why else None
 
     def dep_note(self, k, project):
-        """还会跑、眼下却不会动的被等任务的说明（等待原因里写）：所在清单暂停、drain，或在 worker 不在的主机上；照常在排的为 None。"""
+        """还会跑、眼下却不会动的被等任务的说明（等待原因里写）：所在清单暂停、drain，或在 worker 不在的主机上、或看板依赖状态已过期；照常在排的为 None。"""
         host, age, held = self.dep_where.get(k, (None, 0, None))
         why = [{"paused": "所在清单暂停中", "pause": "所在项目暂停中", "drain": "所在主机 drain 中"}.get(held, held)] if held else []
-        if host is not None and age > _C.STATUS_STALE_S:
+        stale_age = (getattr(self, "dep_board_stale", None) or {}).get(k)
+        if stale_age is not None:
+            why.append("看板依赖状态已 %d 分钟未更新" % max(1, int(stale_age / 60)))
+        elif host is not None and age > _C.STATUS_STALE_S:
             why.append("在 %s 上，那台 worker 已 %d 分钟没更新" % (host, age / 60))
         return "%s %s" % (dep_names([k + (False,)], project), "，".join(why)) if why else None
 
@@ -327,10 +423,10 @@ class DepsMixin:
         return nxt
 
     def dep_waiters(self):
-        """谁写了 after= / afterany= 等着谁：{(项目, 任务): {等它的 (项目, 任务)}}，取本机与别的主机还会跑的（todo、peer_todo）。
+        """谁写了 after= / afterany= 等着谁：{(项目, 任务): {等它的 (项目, 任务)}}，取本机、同盘别的主机与看板中转还会跑的（todo、peer_todo、dep_board_lanes）。
         有人等着的行不分到新车道：挪走后等它的何时开始会变（fit --list，#144）。"""
         out = {}
-        for ln in self.todo + [x[3] for x in self.peer_todo]:
+        for ln in self.todo + [x[3] for x in self.peer_todo] + list(getattr(self, "dep_board_lanes", ()) or ()):
             for n, ds in (ln.get("deps") or {}).items():
                 for k in ds:
                     out.setdefault(tuple(k[:2]), set()).add((ln.get("project"), n))

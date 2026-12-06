@@ -27,6 +27,7 @@ from typing import Any
 
 from . import caps as CP
 from . import lan as L
+from . import lease as LS
 from .worker import ops as WOPS
 from .worker import osutil as WOS
 from .worker import pure as WP
@@ -215,6 +216,7 @@ class SSHLink(Link):
 
     def put(self, files: dict[str, dict], *, now: bool = True, timeout: int = 20, ssh_fn=None, **_kw) -> tuple[bool, str]:
         self._require_op("put")
+        LS.need("下发主机控制文件")
         from . import config as CF
         from . import workerctl as W
         clean = {
@@ -352,6 +354,7 @@ class AgentLink(Link):
 
     def put(self, files: dict[str, dict], *, now: bool = False, timeout: float = 15.0, **_kw) -> tuple[bool, str]:
         self._require_op("put")
+        LS.need("下发主机控制文件")
         from . import agent as AG
         if now:
             return AG.push_put_now(self.host, files, timeout=timeout)

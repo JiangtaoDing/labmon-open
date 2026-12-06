@@ -34,8 +34,8 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
     },
     "deps_cross_host": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
-        "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
-        "leased_other": False, "pool_member": True, "colab_ephemeral": False,
+        "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False,
     },
     "needs_local": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,

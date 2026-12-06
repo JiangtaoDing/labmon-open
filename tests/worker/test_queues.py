@@ -694,7 +694,7 @@ class SharedClaimTest(UnitBase):
         st = self.tick(self.w)
         self.assertEqual(sorted((j["name"], j["attempt"]) for j in self.w.running.values()), [("j1", 1), ("j2", 1)])
         self.assertEqual(sorted(l.split()[0] + " " + " ".join(l.split()[2:]) for l in self.cur(q)), ["j1 t a1", "j2 t a1"])
-        self.assertEqual(st["caps"], ["shq1", "shq2", "dom1"])
+        self.assertEqual(st["caps"], ["shq1", "shq2", "dom1", "deps1"])
         self.assertEqual(st["queues"], [])                                           # 不进 queues：共享清单另列在 shared_lists
         self.assertEqual([(x["jobs"], x["pool"], x["par"]) for x in st["shared_lists"]], [("jobs/q.txt", "a100", 2)])
         so = self.tick(self.o)

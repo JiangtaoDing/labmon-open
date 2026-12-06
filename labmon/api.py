@@ -681,7 +681,7 @@ def check(pid: str, text: str, may=None, *, probe: bool = False) -> dict:
     if ign:
         why = ([f"输出目录固定在 {out}"] if "out_dir" in ign else []) + (["项目页「本机」一栏删了"] if "local" in ign else [])
         after.append(f"[labmon] monitor.toml 里的 {'、'.join('[local]' if k == 'local' else k for k in ign)} 不再生效（{'，'.join(why)}），不用改")
-    # 静态核对独立主机的跨主机依赖 / 成组（读全局快照 todo，不新增 ssh 连接，#114）
+    # 静态核对无共享盘主机的 WSL 9p 路径与跨主机成组限制（读全局快照 todo，不新增 ssh 连接，#114、#731：跨主机 after= 已由看板 deps_board 中转支持）
     glob = snapshot() or {}
     sa_ids = {h["id"] for h in cfg["hosts"] if host_caps(h).home[0] == "local"}
     if sa_ids:
@@ -694,11 +694,6 @@ def check(pid: str, text: str, may=None, *, probe: bool = False) -> dict:
                 info = ((by_id.get(h["id"]) or {}).get("status") or {}).get("info") or {}
                 if not info or info.get("wsl"):
                     after.append(f"[labmon] 警告：{wsl_mnt_warn(dr, h['id'])}")
-        job_hosts: dict[tuple, set[str]] = {}
-        for he in glob.get("hosts") or []:
-            for ln in (he.get("status") or {}).get("todo") or []:
-                for n in ln.get("jobs") or []:
-                    job_hosts.setdefault((ln.get("project"), n), set()).add(he["id"])
         for he in glob.get("hosts") or []:
             hid = he.get("id")
             if hid not in sa_ids:
@@ -707,11 +702,6 @@ def check(pid: str, text: str, may=None, *, probe: bool = False) -> dict:
             for ln in (he.get("status") or {}).get("todo") or []:
                 if ln.get("project") != pid:
                     continue
-                for n, ds in (ln.get("deps") or {}).items():
-                    for dp, dn in ds:
-                        others = job_hosts.get((dp, dn), set()) - {hid}
-                        if others and hid not in job_hosts.get((dp, dn), set()):
-                            after.append(f"[labmon] 警告：独立主机 {hid} 的任务 {n} 依赖 {dp}/{dn}（位于 {'、'.join(sorted(others))}）；独立主机不共享 worker_home，不支持跨主机 after=")
                 for n, (g, gn) in (ln.get("gang") or {}).items():
                     loc_gang[(g, gn)] = loc_gang.get((g, gn), 0) + 1
             for (g, gn), cnt in loc_gang.items():

@@ -89,10 +89,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.plan, self.plan_key = {"t": 0, "lanes": []}, None   # 推演结果（forecast）与算它时的输入
         self.starts = {}                      # (请求 key, 任务) → 推演里预计何时开始（forecast 算，写进等待列表）
         self.ends = {}                        # (项目, 任务) → 预计结束（forecast 汇的，依赖查它，见 dep_end）
-        self.dep_idx, self.dead = {}, set()   # 各任务的状态 {(项目, 任务): pending|done|failed}（dep_state）、其中跑失败的
+        self.dep_idx, self.dead = {}, set()   # 各任务的状态 {(项目, 任务): pending|done|failed|stale}（dep_state）、其中可触发 afterany 的失败集
         self.marks, self.todo = {}, []        # 本机各清单标完的 {(项目, 任务): done|failed} 与还会跑的（list_state；todo 写进状态给别的主机）
         self.dep_where, self.dep_lanes = {}, []   # 还会跑的任务在哪 {(项目, 任务): (主机（本机为 None）, 状态已多久没更新, 清单暂停的种类)}；清单项（dep_cycle 找环）
         self.dep_miss = {}                    # 依赖等的、哪里都找不到的任务 {(项目, 任务): 起算时刻}：满 DEP_MISS_S 才报找不到（dep_block；写进状态，接管时找回）
+        self.dep_board_ends, self.dep_board_stale, self.dep_board_lanes = {}, {}, []   # 看板中转依赖的预计结束、陈旧任务过期秒数与外部车道（#731）
+        self.deps_board_m, self.deps_board_raw, self.deps_board_ok = None, None, False  # deps_board.json 的 fsig 缓存与最近原始字典
         self.eta, self.eta_prog, self.eta_t, self.eta_m = {}, set(), 0, None   # 看板写来的运行中任务预计结束与其中按进度外推的（load_eta）
         self._lease_dl = None                 # 上一轮 sched.json 生效的外租机租期截止时刻（变了才记 override 事件，供项目页时间线画租期截止带，#421）
         self.hacc, self.hacc_at = None, None  # 跑完的任务各项目衰减用量的累加（hist_use 的 DecayAcc）与跟到的历史 (对象, (v, base))

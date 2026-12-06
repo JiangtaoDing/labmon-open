@@ -794,6 +794,7 @@ class ForecastMixin:
                tuple(sorted((k, j["name"]) for k, j in self.running.items())),
                tuple(q["key"] for q in queues),
                self.durs_key, json.dumps(self.ovr, sort_keys=True), self.eta_m, json.dumps(pol, sort_keys=True), frozenset(self.dep_idx.items()),
+               frozenset((getattr(self, "dep_board_stale", None) or {}).keys()),
                peer_key,
                json.dumps(self.todo),         # 还会跑的行（删了 .failed 重跑时清单与队首都没变）：plan 与写进状态的 todo 同一轮对得上（#25）
                frozenset(self.other["ka"]),   # 借来的主机上有停不了的保活的卡（推演不放它，#45）：出现、消失当轮重推

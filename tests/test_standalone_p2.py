@@ -127,11 +127,11 @@ class StandaloneHistAndCrossHostTest(unittest.TestCase):
             now = time.time()
             w.dep_state([], now)
             req_dep = {"key": "k1", "kind": "queue", "project": "proj-a", "name": "step2", "deps": ["remote_job"], "deps_any": []}
-            # 超过 DEP_MISS_S 判定 missing 并提示独立主机不共享 worker_home
+            # 超过 DEP_MISS_S 仍无任何本机或看板中转状态时判定 missing（统一口径，#731 已支持独立机经 deps_board 跨主机 after=）
             w.dep_block(req_dep, now)
             st, why = w.dep_block(req_dep, now + m.DEP_MISS_S + 10)
             self.assertEqual(st, "missing")
-            self.assertIn("独立主机", why)
+            self.assertIn("找不到等的 remote_job", why)
             req_gang = {"key": "k1", "kind": "queue", "project": "proj-a", "name": "r0", "gang": "ddp", "gn": 2}
             g_st, g_why = w.gang_block(req_gang, now)
             self.assertEqual(g_st, "wait")

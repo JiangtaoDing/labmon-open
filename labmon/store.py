@@ -35,6 +35,7 @@ from .state import file_sig, iter_rows, state_dir, state_root
 SCHEMA_VERSION = 1
 DB_NAME = "labmon.db"
 MIGRATED_SUFFIX = ".migrated"
+USAGE_KEEP_S = 30 * 86400        # usage 表保留期（30 天，overview / waits 共用）
 _BUSY_TIMEOUT_MS = 5000
 _CACHE_KB = 8192                 # 单连接 SQLite 页缓存上限 8 MiB，防长驻 RSS 爬坡
 _READERS_IDLE = 2                # 每个库常驻的空闲只读连接条数上限（加上写连接，页缓存最多约 24 MiB）

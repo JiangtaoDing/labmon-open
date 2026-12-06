@@ -460,7 +460,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
         <li><b>tag 上限</b>：<code>labmon worker limit 29 heavy=2</code>，整台主机共用，各项目同名 tag 合并计数。</li>
         <li><b>独占</b>：<code>exclusive=gpu|host</code>。轮到它时先把卡留住，上面的任务跑完才启动，留着期间预计在腾空前跑完的照样放（回填）。只为 labmon 的任务留卡；挡着的是 labmon 之外的进程时不留卡、不算卡在资源上。运行中连着两轮有别的进程就作废重排（<code>void:</code>）。</li>
         <li><b>放不下</b>：labmon 的任务全停也放不下的（<code>ram=</code> 超过容器、GPU 卡数或满足显存要求的卡数不足、<code>cpus=</code> 超过配额）写“放不下”，每轮照样再试，但不成屏障，免得整台主机都停住。</li>
-        <li><b>本地工作盘闸门（独立主机）</b>：独立主机没有集群共享盘，由 <code>WorkDisk</code> 限速仅扫 <code>data_root</code>（不跟随软链），并由 <code>disk_gate</code> 守住空间防爆（默认余量低于 20 GiB 预警、低于 10 GiB 或超软配额触发闸门停止放行新任务，恢复需回升至停止线 + 2 GiB 滞回线以上；只停放行、不杀在跑任务）。主机页支持「预览清理缓存」按钮：先预览 <code>.tmp/{cache,jobs}</code> 清单与体积，勾选不可恢复风险确认后清理（绝不触碰 <code>projects/</code>）。看板同时把历史用量裁剪下发成 <code>hist_shared.json</code> 喂给估计与估时（与公平份额、依赖隔离）。</li>
+        <li><b>本地工作盘闸门（独立主机）</b>：独立主机没有集群共享盘，由 <code>WorkDisk</code> 限速仅扫 <code>data_root</code>（不跟随软链），并由 <code>disk_gate</code> 守住空间防爆（默认余量低于 20 GiB 预警、低于 10 GiB 或超软配额触发闸门停止放行新任务，恢复需回升至停止线 + 2 GiB 滞回线以上；只停放行、不杀在跑任务）。主机页支持「预览清理缓存」按钮：先预览 <code>.tmp/{cache,jobs}</code> 清单与体积，勾选不可恢复风险确认后清理（绝不触碰 <code>projects/</code>）。看板同时把历史用量裁剪下发成 <code>hist_shared.json</code> 喂给估计与估时（与公平份额、盘写入隔离），并通过 <code>deps_board.json</code> 中转跨主机依赖状态，让独立机、Agent 机与共享盘主机双向支持跨主机 <code>after=</code>/<code>afterany=</code>（含 Colab 推模式任务作为上游；看板失联超 15 分钟自动 fail-closed 停放跨机依赖）。</li>
         <li><b>外部（如宿主机）占卡暂停放行</b>：在 WSL2 等看不到宿主机 GPU 进程的环境里，worker 逐卡用卡总已用显存减去可见 <code>compute-apps</code> 显存算未归因差额（<code>unacct_vram</code>，过滤 &lt; 512 MiB 驱动底噪）。差额 ≥ 1.5 GiB 或无可见进程时利用率 ≥ 15%（带 1.0 GiB / 5% 滞回）视为外部活跃占卡，<b>默认整卡暂停放新任务</b>且不成屏障、不挡纯 CPU 任务、不杀已跑任务、不报异常也不唤醒 <code>labmon wait</code>，外部释放后下一轮自动恢复；若确需同卡共享，可在主机配置开启 <code>allow_shared_gpu = true</code>（免重启即时生效）改为按剩余显存调度。</li>
         <li><b>macOS 轻量 POSIX 与 Apple Silicon MPS</b>：无 <code>/proc</code>、cgroup 与 <code>nvidia-smi</code> 的 macOS 主机改用 <code>run --daemon</code> 无 <code>setsid</code> 启动并回退 <code>ps</code>（<code>ppid + pgid</code>）+ <code>vm_stat</code> + <code>sysctl</code> + <code>statvfs</code>，<b>默认留 2 核给桌面</b>（可经 <code>cpu_quota</code> 覆盖），小内存机（&lt; 64 GiB）按比例缩放内存余量（上限 12.5%，1–8 GiB）。Apple Silicon 暴露单逻辑 MPS 卡（保守容量 <code>min(0.65×总内存, 总内存−4 GiB)</code>，可经 <code>mps_vram_gb</code> 覆盖，可用余量受统一内存约束），<b>默认单卡互斥</b>（纯 CPU 任务照常并发），放行时导出 <code>CUDA_VISIBLE_DEVICES=""</code> 与 <code>LABMON_ACCEL=mps</code>，不误报 <code>nvidia-smi</code> 与 <code>gpu_idle</code>。</li>
         <li>请求一直因 CPU 被挡满 10 分钟才在等待项写 <code>cpu_wait</code>，看板据此报 <code>cpu:</code>。</li>
@@ -1239,7 +1239,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
           <text class="s" x="34" y="376">仅扫 data_root（跳过软链与 Windows junction）｜ 余量 &lt;20 GiB 预警 · &lt;10 GiB 停放行（+2 GiB 滞回）｜ 清理 .tmp/ 绝不删 projects/</text>
         </svg>
       </div>
-      <figcaption>独立主机不支持跨主机依赖与成组起跑（会显式提示）；普通用户私有外部机严禁回环/内网保留地址或与组内机冲突，删除时同步销毁服务端私钥。</figcaption>
+      <figcaption>独立主机与 Agent 机支持经看板 <code>deps_board.json</code> 双向跨主机 <code>after=</code>/<code>afterany=</code>（跨主机 <code>gang=</code> 成组仍需共享盘并会显式提示）；普通用户私有外部机严禁回环/内网保留地址或与组内机冲突，删除时同步销毁服务端私钥。</figcaption>
     </figure>
     <details><summary>细节：原生 Windows、WSL2 外部占卡滞回、macOS MPS 口径与工作盘清理</summary><div class="in">
       <ul>

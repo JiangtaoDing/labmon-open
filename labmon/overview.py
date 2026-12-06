@@ -45,6 +45,7 @@ from . import renew as R
 from . import store as DB
 from . import projects as PJ
 from . import users as U
+from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
@@ -52,9 +53,10 @@ from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_ke
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
+from .store import USAGE_KEEP_S
 from .service import log
-from .worker import RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import DOMAIN, SHARED_SUB, cycle_wake_key, is_hold, list_path, path_key, person_use, pick_share, pool_backlog, shared_host_of, source_of
+from .worker import DEP_STALE_S, RATIO_N, base_name, normalize_hist_resets
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, cycle_wake_key, is_hold, list_path, path_key, person_use, pick_share, pool_backlog, shared_host_of, source_of
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -747,8 +749,169 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     return payload
 
 
+def _deps_board_payload(
+    h: dict,
+    board_deps: dict | None,
+    projects: list[dict],
+    t: float,
+    snap: dict | None = None,
+    *,
+    caps: CP.HostCaps | None = None,
+) -> dict | None:
+    """为目标主机裁剪并拼装看板中转跨主机依赖快照 deps_board.json（唯一实现，#690 X1 / #731）：
+    - 按 host_caps(h).home 剔除同共享域任务（纯单共享盘集群零载荷零写盘；无共享盘主机接收全集群外部任务；共享盘主机接收独立/Agent/Colab/异域共享盘上游）；
+    - 按本机已登记/在跑项目及 todo[].deps 跨项目依赖收口 target_pids，对 _host_allowed_projects(h) 非 None 主机强制交集过滤防隐私泄露；
+    - 优先保留全部 pending 与本机显式依赖项，再按 t1 倒序填充终态至 DEPS_BOARD_MAX；
+    - 全量时间字段用 _CLOCK 整分钟偏移 skew_m 换算至目标机时钟，eta 按 60s 取整，非空时附 5 分钟保活刷新桶 r。"""
+    c = host_caps(h) if caps is None else caps
+    if c.runner != "worker":
+        return None
+    hid = str(h["id"])
+    snap = snap or {}
+    board_deps = board_deps or {}
+    all_jobs = board_deps.get("jobs") or {}
+    all_lanes = board_deps.get("lanes") or []
+
+    allowed = _host_allowed_projects(h)
+    reg_pids: set[str] = {
+        str(q["project"])
+        for r in snap.get("regs") or []
+        if str(r.get("host") or "") == hid
+        for q in r.get("queues") or []
+        if q.get("project")
+    }
+    dep_pids: set[str] = set()
+    dep_keys: set[tuple[str, str]] = set()
+    for e in snap.get("hosts") or []:
+        if str(e.get("id") or "") != hid:
+            continue
+        st = e.get("status") or {}
+        for q in st.get("queues") or []:
+            if q.get("project"):
+                reg_pids.add(str(q["project"]))
+        for ln in st.get("todo") or []:
+            if ln.get("project"):
+                reg_pids.add(str(ln["project"]))
+            for ds in (ln.get("deps") or {}).values():
+                for d in ds or ():
+                    if isinstance(d, (list, tuple)) and len(d) >= 2 and d[0] and d[1]:
+                        dp, dn = str(d[0]), str(d[1])
+                        dep_pids.add(dp)
+                        dep_keys.add((dp, dn))
+    reg_pids.update(str(p["id"]) for p in projects if any(str(ln.get("host") or "") == hid for ln in p.get("lanes") or []))
+
+    target_pids = (reg_pids | dep_pids) or {str(p["id"]) for p in projects if p.get("id")}
+    # 沿活跃外部车道扩展最多 2 跳跨项目依赖（正向找上游 + 反向找跨项目等待者），确保跨项目跨机成环与 dep_waiters 均完整可见
+    for _ in range(2):
+        added = set()
+        for ln in all_lanes:
+            lp = ln.get("project")
+            if lp in target_pids:
+                for ds in (ln.get("deps") or {}).values():
+                    for d in ds or ():
+                        if isinstance(d, (list, tuple)) and len(d) >= 2 and d[0]:
+                            dp = str(d[0])
+                            if dp not in target_pids:
+                                added.add(dp)
+            elif lp and lp not in target_pids:
+                for ds in (ln.get("deps") or {}).values():
+                    if any(isinstance(d, (list, tuple)) and len(d) >= 2 and str(d[0]) in target_pids for d in (ds or ())):
+                        added.add(str(lp))
+                        break
+        if not added:
+            break
+        target_pids |= added
+
+    if allowed is not None:
+        target_pids = target_pids & allowed
+
+    skew = _CLOCK.get(hid)
+    if skew is None:
+        skew = next((e.get("clock_skew") for e in snap.get("hosts") or []
+                     if str(e.get("id") or "") == hid and isinstance(e.get("clock_skew"), (int, float))
+                     and not isinstance(e.get("clock_skew"), bool)), 0)
+    skew_m = round(skew / 60) * 60 if abs(skew) >= 60 else 0
+    had_deps = (hid, "deps_board.json") in _SENT or (c.link == "agent" and AG.has_put_file(hid, "deps_board.json"))
+
+    if not target_pids:
+        return {"v": 1, "t": round(t + skew_m), "jobs": {}, "lanes": []} if had_deps else None
+
+    pend_items: list[tuple[tuple[str, str], dict]] = []
+    ref_done_items: list[tuple[tuple[str, str], dict]] = []
+    other_done_items: list[tuple[tuple[str, str], dict]] = []
+    for k, item in all_jobs.items():
+        pid = k[0]
+        if pid not in target_pids:
+            continue
+        if item.get("host") == hid or item.get("home") == c.home:
+            continue
+        st = item.get("st")
+        if st == "pending":
+            pend_items.append((k, item))
+        elif st in ("done", "failed"):
+            if k in dep_keys:
+                ref_done_items.append((k, item))
+            else:
+                other_done_items.append((k, item))
+
+    other_done_items.sort(key=lambda kv: (not kv[1].get("from_snap"), -(kv[1].get("t1") or 0.0), kv[0][0], kv[0][1]))
+    chosen = pend_items + ref_done_items
+    rem = max(0, DEPS_BOARD_MAX - len(chosen))
+    if rem > 0 and other_done_items:
+        chosen.extend(other_done_items[:rem])
+
+    st_code = {"done": "d", "failed": "f", "pending": "p"}
+    jobs_out: dict[str, dict[str, dict]] = {}
+    selected_pending: set[tuple[str, str]] = set()
+    for (pid, nm), item in sorted(chosen, key=lambda kv: kv[0]):
+        st = item["st"]
+        entry: dict = {"s": st_code[st], "h": item.get("host") or ""}
+        if st == "pending":
+            selected_pending.add((pid, nm))
+            if item.get("eta") is not None:
+                entry["e"] = round((float(item["eta"]) + skew_m) / 60) * 60
+            if item.get("held"):
+                entry["held"] = item["held"]
+            if item.get("st_t") is not None:
+                entry["st"] = round(float(item["st_t"]) + skew_m)
+        else:
+            if item.get("t1") is not None:
+                entry["t1"] = round(float(item["t1"]) + skew_m)
+        jobs_out.setdefault(pid, {})[nm] = entry
+
+    lanes_out: list[dict] = []
+    for ln in all_lanes:
+        pid = ln.get("project")
+        if pid not in target_pids or ln.get("host") == hid or ln.get("home") == c.home:
+            continue
+        jlist = ln.get("jobs") or []
+        if not any((pid, n) in selected_pending for n in jlist):
+            continue
+        row: dict = {"p": pid, "h": ln.get("host") or "", "jobs": list(jlist)}
+        if ln.get("deps"):
+            row["deps"] = ln["deps"]
+        if (ln.get("par") or 1) > 1:
+            row["par"] = int(ln["par"])
+        if ln.get("held"):
+            row["held"] = ln["held"]
+        lanes_out.append(row)
+    lanes_out.sort(key=lambda x: (x["p"], x["h"], tuple(x["jobs"])))
+
+    if not jobs_out and not lanes_out:
+        return {"v": 1, "t": round(t + skew_m), "jobs": {}, "lanes": []} if had_deps else None
+
+    return {
+        "v": 1,
+        "t": round(t + skew_m),
+        "r": int(t // DEPS_BOARD_REFRESH_S),
+        "jobs": jobs_out,
+        "lanes": lanes_out,
+    }
+
+
 def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = None, *,
-               pool_map: dict[str, dict] | None = None, fcfg: dict | None = None):
+               pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
+               board_deps: dict | None = None):
     """给 worker 的文件（eta.json、sched.json、returned.json；独立机另带 hist_shared.json；overview.fetch 变了才写）：运行中任务的预计结束（项目看板按日志进度算的）给 worker 推演，
     整分钟取整，免得每轮都写。写的时刻 t 是 worker 拿来与任务开始时刻（服务器时钟）比的，按这台的时钟差换算（第一轮还不知道，按本机的）。
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：它们放行、认领着的行由别的主机代收（#25、#581）。
@@ -759,7 +922,15 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     prog = {(p["id"], j["id"]): j for p in projects for j in p.get("running") or []}
     jobs = {f"{p}|{j}": round(x["eta_ts"] / 60) * 60 for (p, j), x in prog.items() if x.get("eta_ts")}
     by_prog = sorted(f"{p}|{j}" for (p, j), x in prog.items() if x.get("eta_ts") and eta_by_progress(x.get("eta_source")))
-    gone = {"hosts": sorted({str(h["id"]) for h in user_hosts() if h.get("returned")})}
+    all_h = user_hosts()
+    gone_ids = sorted({str(h["id"]) for h in all_h if h.get("returned")})
+    gone = {"hosts": gone_ids}
+    if board_deps is None:
+        host_homes = {str(h["id"]): host_caps(h, pool_map=pool_map).home for h in all_h if h.get("id")}
+        board_deps = WA.board_deps_snapshot(
+            snap, prog=prog, t=t, since_t=t - USAGE_KEEP_S,
+            returned_ids=set(gone_ids), host_homes=host_homes, host_skews=dict(_CLOCK),
+        )
     if pool_map is None:
         try:
             pool_map = pools()
@@ -848,8 +1019,36 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         hp = _hist_payload(h, projects, t, snap)
         if hp is not None:
             out["hist_shared.json"] = hp
+        dp = _deps_board_payload(h, board_deps, projects, t, snap)
+        if dp is not None:
+            out["deps_board.json"] = dp
         return out
     return prog, for_host
+
+
+def _carry_dep_last(e: dict, prev: dict | None, t: float) -> None:
+    """主机本轮超时或 status.json 暂不可读时，沿用 prev 中宽限期（DEP_STALE_S）内最后有效的 todo 与时钟偏差，
+    防止跨轮采集与下发路径退回 SQLite 历史旧 done 提前放行跨主机下游（#731）；由 users._clean_host 剥离，绝不暴露到 HTTP 视图。"""
+    if not isinstance(prev, dict):
+        return
+    if e.get("clock_skew") is None and isinstance(prev.get("clock_skew"), (int, float)) and not isinstance(prev.get("clock_skew"), bool):
+        e["clock_skew"] = prev["clock_skew"]
+    if e.get("status") is not None or e.get("stopped") or prev.get("stopped"):
+        return
+    pst = prev.get("status") if isinstance(prev.get("status"), dict) else None
+    if pst is not None and pst.get("t"):
+        pskew = prev.get("clock_skew")
+        if not isinstance(pskew, (int, float)) or isinstance(pskew, bool):
+            pskew = _CLOCK.get(e["id"], 0.0)
+        st_t = float(pst["t"]) - float(pskew)
+        todo = [ln for ln in (pst.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+        if todo and t - st_t <= DEP_STALE_S:
+            e["dep_last"] = {"st_t": st_t, "todo": todo}
+            return
+    dl = prev.get("dep_last")
+    if isinstance(dl, dict) and dl.get("todo") and isinstance(dl.get("st_t"), (int, float)):
+        if t - float(dl["st_t"]) <= DEP_STALE_S:
+            e["dep_last"] = dl
 
 
 def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool, prev: dict | None, sd: Path, t: float,
@@ -875,9 +1074,10 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
              "mps_vram_gb": h.get("mps_vram_gb"), "allow_shared_gpu": bool(h.get("allow_shared_gpu"))} if standalone else {}),
          "platform": {"job": h.get("platform_job")} if pk == "scm" and h.get("platform") else None}
     if lan_off and prev:
-        e.update({k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "stopped", "series")})
+        e.update({k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "clock_skew", "stopped", "series", "dep_last")})
     if raw is None:
         e["stopped_blocks"] = stopped_blocks_relaunch(e.get("stopped"), is_member=is_ma)
+        _carry_dep_last(e, prev, t)
         CP.attach_caps(e, h, pool_map=pool_map)
         return e
     if isinstance(raw, dict):
@@ -889,12 +1089,14 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         e["clock"] = int(clk) if isinstance(clk, int) and not isinstance(clk, bool) else None
         e["worker_alive"] = raw["worker_alive"] if isinstance(raw.get("worker_alive"), bool) else None   # Agent 只在状态过期时核对（#599），旧版 Agent 不带
         if e["clock"]:
-            _CLOCK[h["id"]] = e["clock"] - round(t)
+            e["clock_skew"] = e["clock"] - round(t)
+            _CLOCK[h["id"]] = e["clock_skew"]
         e["stopped"] = (raw.get("stopped") or "").strip() or None
         e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], is_member=is_ma)
         _keep_log(sd, h["id"], [r for r in (raw.get("events") or []) if isinstance(r, dict)], t)
         _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e["status"] or {}).get("info") or {}).get("gpus") or []})
         e["done"] = e["done"][-60:]
+        _carry_dep_last(e, prev, t)
         CP.attach_caps(e, h, pool_map=pool_map)
         return e
     parts = raw.split(SEP + "\n")
@@ -906,7 +1108,8 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     e["done"] = parse_rows(parts[2] if len(parts) > 2 else "")
     e["clock"], e["worker_alive"] = _clock_alive(parts[3] if len(parts) > 3 else "")
     if e["clock"]:
-        _CLOCK[h["id"]] = e["clock"] - round(t)
+        e["clock_skew"] = e["clock"] - round(t)
+        _CLOCK[h["id"]] = e["clock_skew"]
     e["stopped"] = (parts[5] if len(parts) > 5 else "").strip() or None   # 停用标记：是否阻断自动拉起统一由 stopped_blocks_relaunch 判定
     e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], is_member=is_ma)
     if len(parts) > 6 and not standalone:
@@ -914,6 +1117,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     _keep_log(sd, h["id"], parse_rows(parts[4] if len(parts) > 4 else ""), t)    # worker 的事件进记录（页面经 records 读）
     _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e["status"] or {}).get("info") or {}).get("gpus") or []})
     e["done"] = e["done"][-60:]
+    _carry_dep_last(e, prev, t)
     CP.attach_caps(e, h, pool_map=pool_map)
     return e
 
@@ -1163,9 +1367,9 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         got.update(got2)
         if not by_lease or (lan["ok"] and not lan2["ok"]):
             lan = lan2
-    for hid, h in by_other_agent.items():                  # 出站 HTTPS Agent 主机（#402）：不走入站 SSH，直接取同步状态并更新待下发 put
+    for hid, h in by_other_agent.items():                  # 出站 HTTPS Agent 主机（#402）：统一经 link.py 取同步状态并更新待下发 put
         put_map = h.get("put")
-        got[hid] = AG.fetch_overview(h, put=put_map, t=t)
+        got[hid] = LK.link_for(h).fetch(put=put_map, t=t)
         if isinstance(put_map, dict):
             for pn, pv in put_map.items():
                 if _PUT_NAME_RE.fullmatch(str(pn)) and isinstance(pv, dict):
@@ -1249,6 +1453,21 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         save_json(snap_path, snap)
     if write_html:
         write_page("overview.html", snap, sd / "index.html")
+    # 本轮采完新状态与用量落盘后，若跨主机依赖快照有变化，立即经 link.AgentLink.put 唤醒在线 Agent 拉取（零额外 SSH 连接，#731）
+    if by_other_agent and LS.primary():
+        all_h_post = user_hosts()
+        ret_ids_post = {str(h["id"]) for h in all_h_post if h.get("returned")}
+        homes_post = {str(h["id"]): host_caps(h, pool_map=pm).home for h in all_h_post if h.get("id")}
+        board_deps_post = WA.board_deps_snapshot(
+            snap, prev_snap=old, prog=prog, t=t, since_t=t - USAGE_KEEP_S,
+            returned_ids=ret_ids_post, host_homes=homes_post, host_skews=dict(_CLOCK),
+        )
+        for hid, h in by_other_agent.items():
+            dp = _deps_board_payload(h, board_deps_post, projects, t, snap)
+            if dp is not None and _sig(dp) != _SENT.get((hid, "deps_board.json")):
+                merged_put = dict(h.get("put") or {}, **{"deps_board.json": dp})
+                LK.link_for(h).put(merged_put, now=False)
+                _SENT[(hid, "deps_board.json")] = _sig(dp)
     return snap
 
 
@@ -1609,7 +1828,6 @@ def _keep_log(sd: Path, hid: str, events: list[dict], t: float) -> None:
         DB.keep_hostlog(hid, events, t=t, keep_s=LOG_KEEP_S, skip_kinds=LOG_SKIP)
 
 
-USAGE_KEEP_S = 30 * 86400
 def _keep_usage(
     sd: Path,
     hid: str,

@@ -297,7 +297,7 @@ def fit_deps(p, q, rows, hist, now):
     算力池、用量记录），之后 dep_block 判前置满没满足、dep_waiters 看谁在等哪一行（#144）。只填这几处要的字段，不另写一套依赖判断；
     状态文件都按别的主机读（这台自己的 status.json 也读：它的 todo 里有别的清单还会跑的行）。"""
     w = object.__new__(_W.Worker)
-    w.host, w.p, w.info, w.ovr, w.running, w.hist = p.host, types.SimpleNamespace(status=None, returned=p.returned), {}, [], {}, hist
+    w.host, w.p, w.info, w.ovr, w.running, w.hist = p.host, types.SimpleNamespace(status=None, returned=p.returned, deps_board=p.deps_board), {}, [], {}, hist
     w.qlists, w.dep_miss, w.peer_t = {q["key"]: (None, [(n, _Q.hints(c)) for n, c in rows])}, {}, -math.inf
     w.dep_state([q], now)
     w.ends = w.dep_base_ends()                # 与推演共用同一份基础依赖结束表：等待原因写“预计几点”（#166）

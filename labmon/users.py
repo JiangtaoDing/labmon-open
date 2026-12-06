@@ -1783,6 +1783,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     own_set = set(own or ())
     show_others = bool(admin) if keep_others is None else bool(admin and keep_others)
     nh = dict(h)
+    nh.pop("dep_last", None)
+    nh.pop("clock_skew", None)
     if lite and "series" in nh:
         raw_ser = nh.pop("series", None)
         if isinstance(raw_ser, list) and raw_ser:
