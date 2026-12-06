@@ -201,6 +201,146 @@ SPEC_UNKNOWN = "未知规格"
 _SPEC_VENDOR = re.compile(r"^(NVIDIA|Tesla)\s+", re.I)
 HIGH_RAM_SUFFIX = " 高内存"
 
+# S7（#690 Q14 / #726）：按时/按 CU 计费临时实例 gpu_idle 收紧分档（CU/hr 下限 → 收紧后空转门槛分钟数）
+GPU_IDLE_TIERS: tuple[tuple[float, float], ...] = (
+    (10.0, 5.0),    # 高耗档（A100 / H100 等 ≥10 CU/hr）
+    (3.0, 8.0),     # 中耗档（L4 / V100 等 3–10 CU/hr）
+    (0.0, 10.0),    # 常规档（T4 等 <3 CU/hr）
+)
+_HIGH_CU_ACCEL_RE = re.compile(r"(?:^|[^A-Za-z0-9]|\d+x)(H100|H200|B200|A100)\b", re.I)
+_MID_CU_ACCEL_RE = re.compile(r"(?:^|[^A-Za-z0-9]|\d+x)(L4|V100|A10G|A10|L40S?|RTX\s*4090|RTX\s*5090)\b", re.I)
+_RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}:")
+_DRIVE_MOUNT_PREFIXES = ("/content/drive", "/gdrive")
+
+
+def effective_cu_rate(hd: dict | None, *, spec_rates: dict[str, float] | None = None) -> tuple[float | None, str]:
+    """解析临时实例的有效 CU/hr 速率与展示说明（唯一实现，#690 S7 / #726）：
+    1. 实例上报的 cu_rate（经 _valid_cu_rate 校验 > 0）；
+    2. 未上报时取同规格最近观测速率（spec_rates[spec]）；
+    3. 均缺失时返回 (None, 规格或加速器名)，绝不伪造实测速率数字。"""
+    hd = hd or {}
+    rate = _valid_cu_rate(hd.get("cu_rate"))
+    if rate is not None:
+        return rate, f"约 {rate:g} CU/hr"
+    spec = str(hd.get("spec") or "").strip()
+    if not spec:
+        accel = rec_accel(hd)
+        spec = spec_of(accel, rec_mem_gb(hd)) if accel else ""
+    if spec and spec_rates:
+        sr = _valid_cu_rate(spec_rates.get(spec))
+        if sr is not None:
+            return sr, f"约 {sr:g} CU/hr"
+    label = spec or rec_accel(hd)
+    return None, (label if label and label != SPEC_UNKNOWN else "")
+
+
+def gpu_idle_threshold(
+    hd: dict | None,
+    base_min: float,
+    *,
+    spec_rates: dict[str, float] | None = None,
+) -> tuple[float, float | None, str]:
+    """按 CU/hr 速率收紧临时实例的 gpu_idle 空转门槛（唯一实现，#690 S7 / #726）：
+    返回 (有效门槛分钟数, 有效 CU/hr 速率或 None, 速率/规格描述)。
+    收紧后的门槛始终不超过项目配置的 base_min（且不低于 1 分钟）：
+    - 高耗档（≥10 CU/hr，或 H100/A100/B200 等）：min(base_min, 5)；
+    - 中耗档（≥3 CU/hr，或 L4/V100/A10G 等）：min(base_min, 8)；
+    - 常规档（其余 GPU 临时实例）：min(base_min, 10)。"""
+    hd = hd or {}
+    rate, desc = effective_cu_rate(hd, spec_rates=spec_rates)
+    tight = GPU_IDLE_TIERS[-1][1]
+    if rate is not None:
+        for lo, mins in GPU_IDLE_TIERS:
+            if rate >= lo:
+                tight = mins
+                break
+    else:
+        gpu_names = [str(g.get("name") or "") for g in hd.get("gpus") or () if isinstance(g, dict)]
+        accel = " ".join(filter(None, (str(hd.get("accel") or ""), str(hd.get("spec") or ""), rec_accel(hd), *gpu_names)))
+        if _HIGH_CU_ACCEL_RE.search(accel):
+            tight = GPU_IDLE_TIERS[0][1]
+        elif _MID_CU_ACCEL_RE.search(accel):
+            tight = GPU_IDLE_TIERS[1][1]
+    eff = max(1.0, min(float(base_min), tight))
+    return eff, rate, desc
+
+
+def _norm_vol_path(p: str) -> str:
+    s = p.strip().replace("\\", "/")
+    while len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    return s
+
+
+def _path_under(path: str, prefix: str, *, case_insensitive: bool = False) -> bool:
+    a = path.lower() if case_insensitive else path
+    b = prefix.lower() if case_insensitive else prefix
+    if b == "/":
+        return a.startswith("/")
+    return a == b or a.startswith(b + "/")
+
+
+def artifact_vol(artifact_dir: str | None, storage: list[dict] | None = None) -> dict | None:
+    """判定临时实例任务产物目录落在 Google Drive 还是容器本地盘（唯一实现，#690 S8 / #726）：
+    - 优先按实例上报的 storage / mounts（{kind: "cloud"|"local", path}）做路径段边界最长前缀匹配；
+    - 未传 storage 或未命中时按规则兜底：/content/drive（含子路径）或 rclone 远端前缀（如 gdrive:...）归为 "drive"，
+      其余路径归为 "local"；
+    - 返回 {vol: "drive"|"local", persistent: bool, label: str, hint: str}；空路径返回 None。"""
+    if not isinstance(artifact_dir, str) or not artifact_dir.strip():
+        return None
+    raw = artifact_dir.strip()
+    vol: str | None = None
+    if _RCLONE_REMOTE_RE.match(raw):
+        vol = "drive"
+    else:
+        norm = _norm_vol_path(raw)
+        best_len = -1
+        for item in storage or ():
+            if not isinstance(item, dict):
+                continue
+            sp = item.get("path")
+            sk = item.get("kind")
+            if not isinstance(sp, str) or not sp.strip() or sk not in STORAGE_KINDS:
+                continue
+            snp = _norm_vol_path(sp)
+            if _path_under(norm, snp) and len(snp) > best_len:
+                best_len = len(snp)
+                vol = "drive" if sk == "cloud" else "local"
+        # 已知 Google Drive 子挂载路径（如 /content/drive/...）参与同一最长前缀比对，
+        # 避免客户端未传 --drive-root 时默认上报的 /content 本地父目录覆盖真实 Drive 子路径（#726）
+        for pfx in _DRIVE_MOUNT_PREFIXES:
+            snp = _norm_vol_path(pfx)
+            if _path_under(norm, snp, case_insensitive=True) and len(snp) >= best_len:
+                best_len = len(snp)
+                vol = "drive"
+        if vol is None:
+            vol = "local"
+    if vol == "drive":
+        return {
+            "vol": "drive",
+            "persistent": True,
+            "label": "Google Drive",
+            "hint": "实例释放后保留",
+        }
+    return {
+        "vol": "local",
+        "persistent": False,
+        "label": "容器本地盘",
+        "hint": "实例销毁即丢失，请先同步至 Drive 或拷回本机再释放",
+    }
+
+
+def artifact_vol_text(artifact_dir: str | None, storage: list[dict] | None = None, *, short: bool = False) -> str:
+    """将产物目录与落盘位置格式化为统一中文说明（唯一实现，#690 S8 / #726）。"""
+    info = artifact_vol(artifact_dir, storage)
+    if info is None:
+        return ""
+    raw = str(artifact_dir).strip()
+    if short:
+        tag = "Drive · 释放后保留" if info["persistent"] else "本地盘 · 销毁即丢失"
+        return f"{raw}（{tag}）"
+    return f"{raw}（{info['label']}，{info['hint']}）"
+
 
 def rec_mem_gb(rec: dict) -> float | None:
     """临时主机记录里的实例内存上限（GiB），没报或为 0 时为 None。"""
@@ -483,8 +623,11 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
             "vram_peak": round(vram_peak, 1) if vram_peak is not None else None,
             "ram_peak": round(ram_peak, 2) if ram_peak is not None else None,
         }
+        no_gpu_explicit = (len(gpus) == 0) if gpus_raw is not None else bool(same_run and prev.get("no_gpu"))
         if j_phase is not None:
             row["phase"] = j_phase
+        if no_gpu_explicit:
+            row["no_gpu"] = True
         out.append(row)
     return out
 

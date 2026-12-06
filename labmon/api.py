@@ -23,6 +23,7 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
+from .caps import caps_of_entry
 from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
@@ -897,6 +898,32 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
     cores = {(e.get("id"), r.get("name")): ((u.get("cores"), "") if u.get("cores") is not None else ((u.get("whole") or {}).get("cores"), "整台 "))
              for e in (glob or {}).get("hosts") or []
              for r in (e.get("status") or {}).get("running") or [] if r.get("project") == pid for u in [r.get("use") or {}]}
+    hosts_by_id = {h["id"]: h for h in snap.get("hosts") or [] if h.get("id")}
+
+    def _art_line(j: dict) -> str:
+        ad = j.get("artifact_dir")
+        if not ad:
+            return ""
+        hid = j.get("host") or (lanes.get(j.get("lane")) or {}).get("host")
+        h = hosts_by_id.get(hid) if hid else None
+        if h is not None and caps_of_entry(h).home[0] == "ephemeral":
+            return EP.artifact_vol_text(ad, h.get("mounts"))
+        return str(ad)
+
+    # 临时主机已完成任务的产物落盘提示（按主机汇总，#690 S8 / #726）
+    eph_done_arts: dict[str, list[str]] = {}
+    for j in jobs:
+        if j.get("status") != "done" or not j.get("artifact_dir"):
+            continue
+        hid = j.get("host") or (lanes.get(j.get("lane")) or {}).get("host")
+        h = hosts_by_id.get(hid) if hid else None
+        if h is not None and caps_of_entry(h).home[0] == "ephemeral":
+            t_art = EP.artifact_vol_text(j["artifact_dir"], h.get("mounts"))
+            if t_art:
+                eph_done_arts.setdefault(hid, [])
+                if t_art not in eph_done_arts[hid]:
+                    eph_done_arts[hid].append(t_art)
+
     run = [j for j in jobs if j.get("status") == "running"]
     if run:
         o.p("运行中：")
@@ -910,10 +937,17 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
                 "挂起中（SIGSTOP）" if j.get("suspended") else "",
                 f"{cores[(host, j['id'])][1]}CPU {cores[(host, j['id'])][0]:.1f} 核" if (cores.get((host, j["id"])) or (None,))[0] is not None else ""]
         o.p(f"  {j['id']}（{where(j)}）：" + "，".join(b for b in bits if b))
-        if j.get("artifact_dir"):
-            o.p(f"      产物：{j['artifact_dir']}")
+        if (art_s := _art_line(j)):
+            o.p(f"      产物：{art_s}")
         if j.get("last_line") and (tail := _clip_line(str(j["last_line"]))):
             o.p("      日志" + (f" {fmt_dur(now - j['log_mtime'])}前" if j.get("log_mtime") else "") + f"：{tail}")
+    if eph_done_arts:
+        o.p("临时实例已完成产物：")
+        for hid, arts in eph_done_arts.items():
+            h = hosts_by_id.get(hid) or {}
+            hlabel = h.get("label") or hid
+            for a_txt in arts:
+                o.p(f"  {hlabel}：{a_txt}")
     queued = [j for j in jobs if j.get("status") == "queued"]
     if queued:
         queued.sort(key=lambda j: (j.get("plan_start_ts") is None, j.get("plan_start_ts") or 0))
@@ -929,8 +963,8 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
             log = f"{ln['logs_dir']}/{j['id']}.log" if ln.get("logs_dir") else ""
             o.p(f"  {j['id']}（{where(j)}）" + (f" {fmt_time(j['end_ts'])}" if j.get("end_ts") else "") + (f"，退出码 {j['killed']}（被信号终止）" if j.get("killed") else "")
                 + (f"：{j['last_line']}" if j.get("last_line") else "") + (f"；日志 {log}" if log else ""))
-            if j.get("artifact_dir"):
-                o.p(f"      产物：{j['artifact_dir']}")
+            if (art_s := _art_line(j)):
+                o.p(f"      产物：{art_s}")
     groups = snap.get("groups") or []
     if groups:
         o.p("计划项：")

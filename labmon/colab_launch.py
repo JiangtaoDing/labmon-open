@@ -224,6 +224,9 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
             print("[labmon] 实例还在计费；不用了就止损：{}".format(hint), file=sys.stderr)
             return 3
     print("[labmon] {} 已在看板上线（远端 PID {}，日志 {}）".format(ns.host_id, pid, log))
+    art_dir = getattr(ns, "artifact_dir", None)
+    if art_dir:
+        print("[labmon] 产物落盘：{}".format(EP.artifact_vol_text(art_dir)))
     EP.sync_colab_usage(colab_bin=exe)              # 顺手刷新个人余额与单实例速率（失败只打提示，不影响已上线）
     jobs = getattr(ns, "job", None) or "<各任务 id>"
     print("[labmon] 接着放后台：")

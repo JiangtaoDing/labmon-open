@@ -162,7 +162,7 @@
 
 ### 两层存储与 Drive 目录（类比实验室 `/root/data1`）
 
-`/content` 本地盘读写快但回收即清零；Drive `/content/drive/MyDrive` 持久，但小文件随机 I/O 慢、易触发 FUSE 缓存延迟，且按单个文件限速。**严格分两层**：
+`/content` 本地盘读写快但回收即清零；Drive `/content/drive/MyDrive` 持久，但小文件随机 I/O 慢、易触发 FUSE 缓存延迟，且按单个文件限速。`labmon colab launch`、`labmon status`、`labmon wait --job` 与临时主机告警会按 `--artifact-dir` 自动标注产物落在「容器本地盘（实例销毁即丢失）」还是「Google Drive（实例释放后保留）」。**严格分两层**：
 - **热盘（`/content/work/`，容器本地盘）**：代码、解包后的数据集、从 Drive 拷来的权重（如 `.safetensors`）、中间缓存、高频训练日志（`/tmp/labmon_<job>.log`）。
 - **冷盘（`/content/drive/MyDrive/labmon/`，或 rclone 的 `gdrive:labmon/`）**：按「常驻共享层 + 项目隔离层」组织：
 

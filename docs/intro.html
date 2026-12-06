@@ -372,7 +372,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
       <thead><tr><th>告警</th><th>给谁</th><th>意思</th><th>该怎么办</th></tr></thead>
       <tbody>
         <tr><td><code>failed:</code></td><td>会话</td><td>任务失败或被终止</td><td>看日志末尾；修好后用 <code>labmon queue retry</code> 受控重跑</td></tr>
-        <tr><td><code>gpu_idle:</code></td><td>会话</td><td>有要用卡的未完成任务，GPU 却持续空着（看近 10 分钟的平均利用率，只有保活时按 0；<code>gpus=0</code> 的纯 CPU 任务不算；任一卡去保活实时利用率已达阈值或刚从空闲切入未满时长的不误报）</td><td>先看消息里各车道的原因（挂起、暂停、日志多久没更新）</td></tr>
+        <tr><td><code>gpu_idle:</code></td><td>会话 / 临时实例两边</td><td>有要用卡的未完成任务，GPU 却持续空着（看近 10 分钟的平均利用率，只有保活时按 0；<code>gpus=0</code> 的纯 CPU 任务不算；任一卡实时利用率已达阈值或刚切入未满时长的不误报）。Colab 等按 CU 计费的临时实例按速率收紧门槛（A100/≥10 CU/hr 为 5 分钟、L4/≥3 CU/hr 为 8 分钟、T4 为 10 分钟，准备/保修期豁免）并同时提醒页面用户</td><td>先看消息里各车道的原因（挂起、暂停、日志多久没更新）；Colab 临时实例若已卡住或无需继续，及时 <code>labmon colab stop</code> 或在看板点「停止实例」止损</td></tr>
         <tr><td><code>host_down:</code></td><td>你 / 两边</td><td>主机掉线或失联：SSH / 出站 Agent 常驻主机连续失败 ≥ 2 次且持续 150 秒（<a href="#a-down">掉线判定</a>，只给你，在途平台操作期间暂停计数）；推模式临时主机心跳超时且有中断任务（两边都要）</td><td>按消息里的连通方式与原因处置：SSH 查租期/平台/限流（勿频繁裸 ssh）；出站 Agent 查目标机网络与本机 <code>labmon-agent</code>；临时主机核对云盘 <code>artifact_dir</code> 后新开实例续跑</td></tr>
         <tr><td><code>lock_dead:</code></td><td>会话</td><td>车道还有任务，队列进程不在</td><td>多半是容器重启；看记录页有没有“拉起”，没有就 <code>labmon worker start</code></td></tr>
         <tr><td><code>dep:</code></td><td>会话</td><td>队首的依赖等不来：等的失败了、找不到、成环</td><td>重跑被等的、改对名字、改清单顺序或删 <code>after=</code></td></tr>

@@ -723,6 +723,12 @@ def _check_fleet_usage(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, s
     return True, ""
 
 
+def _check_gpu_idle_tight(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
+    if caps.billing == "hourly":
+        return True, ""
+    return False, "常驻主机不按小时/CU 计费，沿用项目默认 gpu_idle 门槛"
+
+
 FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "queue": FeatureSpec(
         "清单排队与多车道",
@@ -843,6 +849,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED）",
         "执行端为任务统一注入只读项目目录与共享盘根路径环境变量",
         lambda _c, _rt: (True, ""),
+    ),
+    "gpu_idle_tight": FeatureSpec(
+        "按 CU 速率收紧 GPU 空转告警",
+        "按时/按 CU 计费临时实例启用收紧版 gpu_idle 门槛并附止损释放建议",
+        _check_gpu_idle_tight,
     ),
 }
 

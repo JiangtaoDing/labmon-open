@@ -35,7 +35,7 @@ from . import pool as PO
 from . import projects as PJ
 from . import store as DB
 from . import users as U
-from .caps import HostCaps, caps_of_entry, host_caps
+from .caps import HostCaps, caps_of_entry, host_caps, supports
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
@@ -293,6 +293,11 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
             "start_ts": j.get("start_ts"), "end_ts": j.get("end_ts"),
             "last_line": j.get("last_line"), "log_mtime": j.get("log_mtime"),
         }
+        if j.get("no_gpu"):
+            row["ngpu"] = 0
+            row["no_gpu"] = True
+        elif j.get("gpus"):
+            row["ngpu"] = len(j["gpus"])
         if j["status"] == "running" and phase:
             row["phase"] = EP.job_phase(j, phase)     # 每路各自的阶段（#684），没报的随实例
         if j.get("progress"):
@@ -786,7 +791,11 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                             alerts.append(disk_low_alert(hcaps, h["id"], h["label"], md["path"], md["label"], av_gb, min_gb=EP.CLOUD_LOW_GB))
                 hd["checks"] = []
             if online:
-                if new_rows is not None and _should_persist_hist(hist, rec, cfg["interval"], gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util")):
+                if new_rows is not None and _should_persist_hist(
+                    hist, rec, cfg["interval"],
+                    gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util"),
+                    raw_util=True,
+                ):
                     new_rows.append(rec)
                 hist.append(rec)
             snap["hosts"].append(hd)
@@ -984,12 +993,21 @@ def _downsample_history(rows: list[dict], t: float, *, window_s: int = HISTORY_W
 HISTORY_MIN_GAP_S = 30
 
 
-def _hist_gpu_active(rec: dict, thresh: float) -> bool:
-    """判断一条历史采样是否达到 GPU 活跃阈值（_host_alerts、_should_persist_hist 与 _compact_history_rows 共用唯一口径，#542）。"""
-    return bool(rec.get("ok")) and max([u or 0 for u in rec.get("busy") or rec.get("util") or [0]]) >= thresh
+def _hist_gpu_active(rec: dict, thresh: float, *, raw_util: bool = False) -> bool:
+    """判断一条历史采样是否达到 GPU 活跃阈值（_host_alerts、_should_persist_hist 与 _compact_history_rows 共用唯一口径，#542）。
+    raw_util=True（按时计费临时实例，无 ka.sh 保活）优先看瞬时 util，避免 10 分钟滑窗 m10 与收紧后的空转窗口叠加延迟止损（#726）。"""
+    vals = (rec.get("util") or rec.get("busy")) if raw_util else (rec.get("busy") or rec.get("util"))
+    return bool(rec.get("ok")) and max([u or 0 for u in vals or [0]]) >= thresh
 
 
-def _should_persist_hist(hist: list[dict], rec: dict, interval: float, *, gpu_idle_util: float | None = None) -> bool:
+def _should_persist_hist(
+    hist: list[dict],
+    rec: dict,
+    interval: float,
+    *,
+    gpu_idle_util: float | None = None,
+    raw_util: bool = False,
+) -> bool:
     """判断本轮单机采样是否应追加落盘到 SQLite history 表（写入防抖，#542/#511）：
     - hist 中无该主机记录、ok 状态翻转、或 GPU 活跃状态跨过 gpu_idle_util 阈值时立即落盘（避免吞掉中断空转判定的活跃脉冲）；
     - 否则距该主机最后一条历史记录至少间隔 min(HISTORY_MIN_GAP_S, max(5, interval // 2)) 秒才落盘；
@@ -1000,7 +1018,7 @@ def _should_persist_hist(hist: list[dict], rec: dict, interval: float, *, gpu_id
         return True
     if bool(last.get("ok")) != bool(rec.get("ok")):
         return True
-    if gpu_idle_util is not None and _hist_gpu_active(rec, gpu_idle_util) != _hist_gpu_active(last, gpu_idle_util):
+    if gpu_idle_util is not None and _hist_gpu_active(rec, gpu_idle_util, raw_util=raw_util) != _hist_gpu_active(last, gpu_idle_util, raw_util=raw_util):
         return True
     min_gap = min(HISTORY_MIN_GAP_S, max(5, int(interval) // 2))
     try:
@@ -1009,11 +1027,20 @@ def _should_persist_hist(hist: list[dict], rec: dict, interval: float, *, gpu_id
         return True
 
 
-def _compact_history_rows(rows: list[dict], t: float, *, keep_s: float, step: int, gpu_idle_util: float | None = None) -> list[dict]:
+def _compact_history_rows(
+    rows: list[dict],
+    t: float,
+    *,
+    keep_s: float,
+    step: int,
+    gpu_idle_util: float | None = None,
+    raw_util_hosts: set[str] | frozenset[str] = frozenset(),
+) -> list[dict]:
     """按主机最小步长 step 保真压实历史采样行（#542/#511）：
     - 仅保留 t >= t - keep_s 的有效行；
     - 每台主机按 step 分桶保留同桶最新 1 条原始完整行（完整保留 cpu_ns/cpu_quota/ram/disk/busy/util/mem 等字段）；
-    - 若同桶内含越过 gpu_idle_util 阈值的活跃点，亦保留该桶最新 1 条活跃点，避免压没中断空转判定的活跃样本；
+    - 若同桶内含越过 gpu_idle_util 阈值的活跃点，亦保留该桶最新 1 条活跃点，避免压没中断空转判定的活跃样本
+      （raw_util_hosts 中的按时计费临时实例按 raw_util=True 与 _host_alerts 同口径判定，#726）；
     - 强制保留每台主机的 ok 状态翻转前后点与最新 2 条完整原始行。"""
     cutoff = t - keep_s
     by_host: dict = {}
@@ -1027,19 +1054,20 @@ def _compact_history_rows(rows: list[dict], t: float, *, keep_s: float, step: in
 
     out: list[dict] = []
     step_eff = max(1, int(step))
-    for pts in by_host.values():
+    for hid, pts in by_host.items():
         pts.sort(key=lambda x: x["t"])
         n = len(pts)
         if n <= 2:
             out.extend(pts)
             continue
+        use_raw = hid in raw_util_hosts
         keep_idx: set[int] = {n - 1, n - 2}
         bucket_last: dict[int, int] = {}
         bucket_active_last: dict[int, int] = {}
         for i, p in enumerate(pts):
             b = int(p["t"] // step_eff)
             bucket_last[b] = i
-            if gpu_idle_util is not None and _hist_gpu_active(p, gpu_idle_util):
+            if gpu_idle_util is not None and _hist_gpu_active(p, gpu_idle_util, raw_util=use_raw):
                 bucket_active_last[b] = i
             if i > 0 and bool(p.get("ok")) != bool(pts[i - 1].get("ok")):
                 keep_idx.add(i - 1)
@@ -1079,7 +1107,8 @@ def _maybe_compact_history(cfg: dict, hist: list[dict], project_key: str, t: flo
         if isinstance(r, dict) and (r.get("host"), r.get("t")) not in seen_tail:
             merged.append(r)
             seen_tail.add((r.get("host"), r.get("t")))
-    slim = _compact_history_rows(merged, t, keep_s=keep_s, step=step, gpu_idle_util=gpu_idle_util)
+    raw_util_hosts = frozenset(h["id"] for h in cfg.get("hosts") or () if supports(host_caps(h), "gpu_idle_tight")[0])
+    slim = _compact_history_rows(merged, t, keep_s=keep_s, step=step, gpu_idle_util=gpu_idle_util, raw_util_hosts=raw_util_hosts)
     if len(slim) >= len(merged) * 0.9:
         return False
     DB.replace_history(project_key, slim)
@@ -1273,7 +1302,15 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                 grace_s = ""
                 if grace_until is not None and float(grace_until) > t:
                     grace_s = f"；实例正处于失败保修窗（剩余约 {fmt_dur(float(grace_until) - t)}，可原地接管修 bug 或点「停止实例」提前止损）"
-                tail = f"；产物目录 {art}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）" if (art and not grace_s) else (f"；产物目录 {art}" if art else "")
+                hp_storage = (hp or {}).get("storage")
+                vol = EP.artifact_vol(art, hp_storage) if art else None
+                art_text = EP.artifact_vol_text(art, hp_storage) if art else ""
+                if art_text and not grace_s and vol and vol["persistent"]:
+                    tail = f"；产物目录 {art_text}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）"
+                elif art_text:
+                    tail = f"；产物目录 {art_text}"
+                else:
+                    tail = ""
                 alerts.append(alert(f"failed:{j['id']}", "agent",
                                     f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）{why}{grace_s}{tail}" if j.get("killed")
                                     else f"任务失败：{j['id']}（{where}）{why}{grace_s}{tail}"))
@@ -1605,35 +1642,95 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
     """主机级告警：GPU 空转（还有任务未完成、利用率却一直低，写明各车道在做什么）、CPU 持续被限流且本项目有超核的任务、开跑核数给少给多（只给会话）、drain 挡住本项目的任务、空闲关机风险（when_idle 检查）。"""
     al_cfg, alerts, hstate = cfg["alerts"], snap["alerts"], state.setdefault("hosts", {})
     fits = {}                                     # (how, 类按什么认, 类) → [(运行中任务, cpu_fit, 在哪, 哪台)]：cpu_low:、cpu_high: 跨主机合并（_cpu_fit_alerts）
+    spec_rates: dict[str, float] | None = None    # 仅在按时计费临时主机缺 cu_rate 时惰性查询近 30 天规格速率（S7，#726）
+    lane_host_map = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     for hd in snap["hosts"]:
-        if not hd["ok"] or caps_of_entry(hd).link == "push":
+        if not hd["ok"]:
             continue
+        hcaps = caps_of_entry(hd)
+        tight_idle = supports(hcaps, "gpu_idle_tight")[0]
         lanes = [ln for ln in snap["lanes"] if ln["host"] == hd["id"]]
         # 占位、暂停、队首在等依赖的车道不算：卡空着是在等别的任务（依赖等不来另有 dep 告警）；不用卡的任务（车道的 no_gpu，#73）不算：卡本来就不用
         gpu_left = {ln["id"]: ln.get("unfinished", 0) - ln.get("no_gpu", 0) for ln in lanes}
         unfinished = sum(gpu_left[ln["id"]] for ln in lanes if not ln.get("holding") and not ln.get("paused") and not ln.get("dep"))
-        win = al_cfg["gpu_idle_min"] * 60
-        recent = [x for x in hist if x.get("host") == hd["id"] and t - x["t"] <= win + 60 and x.get("ok")]
-        # 每次采样看各卡近 10 分钟的吃满程度（busy：只有保活时按 0，#51），不看瞬时值：数据加载的空档不会误报，保活也挡不住；
-        # 没有 worker 的主机（采样里没有 busy）只有探针的瞬时值
+        # 按时/按 CU 计费临时实例（#690 S7 / #726）：
+        # 实例级非 running 阶段（provisioning/staging/grace）豁免；
+        # 否则仅看当前正在执行的要卡任务：若存在在跑要卡任务且全部处于非 running 准备阶段则豁免
+        # （既避免 batch --par 2 混排 running 路被误豁免，也不让尚未占槽的 queued 排队任务否定正在准备的 GPU 任务的豁免）
+        if tight_idle:
+            if not EP.is_running_phase(hd.get("phase")):
+                in_prep_phase = True
+            else:
+                running_gpu_jobs = [
+                    j for j in snap["jobs"]
+                    if (j.get("host") or lane_host_map.get(j.get("lane"))) == hd["id"]
+                    and j.get("status") == "running"
+                    and not j.get("hold")
+                    and not j.get("no_gpu")
+                ]
+                in_prep_phase = bool(running_gpu_jobs) and all(
+                    not EP.is_running_phase(j.get("phase")) for j in running_gpu_jobs
+                )
+        else:
+            in_prep_phase = False
+        if tight_idle:
+            if EP._valid_cu_rate(hd.get("cu_rate")) is None and spec_rates is None:
+                spec_rates = EP.spec_cu_rates(t)
+            eff_min, _cu_rate, rate_desc = EP.gpu_idle_threshold(hd, al_cfg["gpu_idle_min"], spec_rates=spec_rates)
+        else:
+            eff_min, rate_desc = float(al_cfg["gpu_idle_min"]), ""
+        win = eff_min * 60
         hs = hstate.setdefault(hd["id"], {})
+        # 同 host_id 更换 instance_id 时重置空转段、切入时刻与历史起点，避免旧实例去重键吞掉新实例空转告警或旧历史误顶锅（#726）
+        inst_id = hd.get("instance_id") if tight_idle else None
+        if inst_id:
+            if hs.get("instance_id") and hs["instance_id"] != inst_id:
+                hs["gpu_idle"] = None
+                hs["work_since"] = 0
+                hs["inst_since"] = round(t)
+            hs["instance_id"] = inst_id
+        inst_since = (hs.get("inst_since") or 0) if inst_id else 0
+        if tight_idle:
+            # 按时计费临时实例按“最后一次活跃/非 ok 之后的连续低利用率尾段”判断空转时长（#726）：
+            # 既不受较大采集间隔（如 interval=180s > win/2）截断边界点的困扰，也不被单点采样误触发
+            host_pts = [x for x in hist if x.get("host") == hd["id"] and x["t"] >= inst_since]
+            low_tail: list[dict] = []
+            for x in reversed(host_pts):
+                if not x.get("ok") or _hist_gpu_active(x, al_cfg["gpu_idle_util"], raw_util=True):
+                    break
+                low_tail.append(x)
+            low_tail.reverse()
+            recent = [x for x in host_pts if t - x["t"] <= win and x.get("ok")]
+        else:
+            low_tail = []
+            recent = [x for x in hist if x.get("host") == hd["id"] and t - x["t"] <= win + 60 and x["t"] >= inst_since and x.get("ok")]
         # 记录主机从空闲（无待办要卡任务）切入有要卡任务的时刻（#491）：刚切入未满 win 秒时不拿提交前空闲保活历史顶锅；
         # 旧状态缺键时 hs.get("work_since") 为 None（非 0），ws==0 → work_long==True，不压制已持续空转的老项目首轮告警
-        if not unfinished:
+        if not unfinished or in_prep_phase:
             hs["work_since"] = 0
         elif hs.get("work_since") == 0:
             hs["work_since"] = round(t)
         ws = hs.get("work_since") or 0
         work_long = not ws or t - ws >= win
-        # 去保活实时利用率守门（#491）：仅跑保活时 worker 的 now==0，不会被保活绕过；无 worker 数据时 hd.get("busy") 为空，退回原路径
-        now_active = any((b.get("now") or 0) >= al_cfg["gpu_idle_util"] for b in hd.get("busy") or ())
+        # 去保活实时利用率守门（#491）：常驻主机看 worker 去保活 now（仅保活时为 0）；
+        # 按时计费临时实例无 ka.sh 保活，直接看客户端实时 util，与 raw_util=True 历史口径一致（#726）
+        if tight_idle:
+            now_active = any((g.get("util") or 0) >= al_cfg["gpu_idle_util"] for g in hd.get("gpus") or ())
+        else:
+            now_active = any((b.get("now") or 0) >= al_cfg["gpu_idle_util"] for b in hd.get("busy") or ())
         # 外部活跃占卡默认整卡暂停放新任务，或全为 MPS 逻辑卡（不采集实时利用率，util 为 None，#114）：不报 gpu_idle 异常，免得反复叫醒 labmon wait
         all_unacct = bool(hd.get("gpus")) and all(g.get("unacct_paused") for g in hd["gpus"])
         all_mps = bool(hd.get("gpus")) and all(g.get("backend") == "mps" for g in hd["gpus"])
-        idle_gpu = bool(unfinished and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and
-                        recent and t - recent[0]["t"] >= win - 150 and
-                        all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"]) for x in recent))
-        used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"])
+        if tight_idle:
+            win_slack = min(150.0, win * 0.25)
+            idle_hist_ok = bool(len(low_tail) >= 2 and t - low_tail[0]["t"] >= win - win_slack)
+        else:
+            idle_hist_ok = bool(
+                recent and t - recent[0]["t"] >= win - 150
+                and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"]) for x in recent)
+            )
+        idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and idle_hist_ok)
+        used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"], raw_util=tight_idle)
         since = _idle_stretch(hs, idle_gpu, used, win, t)
         if idle_gpu:
             # 写明各车道当前在做什么，便于判断是有意让出 GPU 还是卡住了
@@ -1654,9 +1751,20 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 elif j.get("log_mtime"):
                     why.append(f"{j['id']} 日志 {(t - j['log_mtime']) / 60:.0f} 分钟前更新")
             why = [w for w in why if w]
-            alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
-                                f"GPU 利用率（近 10 分钟平均，只有保活时按 0）已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
-                                + (f"（{'；'.join(why)}）" if why else "")))
+            if tight_idle:
+                rate_s = f"（{rate_desc}，门槛按 CU 速率收紧至 {eff_min:g} 分钟）" if rate_desc else f"（按时计费，门槛收紧至 {eff_min:g} 分钟）"
+                head = (f"{hd['label']}{rate_s}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
+                        f"GPU 利用率已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
+                        + (f"（{'；'.join(why)}）" if why else ""))
+                page_msg = f"{head}。若任务已卡住或无需继续，请及时停止实例避免空烧 CU"
+                agent_msg = f"{head}。请先检查任务是否卡住或未用到 GPU；若无需继续，请及时执行 labmon colab stop 释放实例（或经看板「停止实例」）止损，避免空烧 CU"
+                alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "both", agent_msg, page_msg))
+            else:
+                alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
+                                    f"GPU 利用率（近 10 分钟平均，只有保活时按 0）已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
+                                    + (f"（{'；'.join(why)}）" if why else "")))
+        if hcaps.runner != "worker":
+            continue
         # CPU 被配额限流（#39）：worker 判的（Worker.throttle，门槛只在那边），持续满时本项目有超核的任务才报；key 带这一段的起点，同一段只叫醒一次
         st = next((e.get("status") for e in glob_snap.get("hosts", []) if e["id"] == hd["id"]), None)   # 工作台快照里这台 worker 的状态
         th = (st or {}).get("throttle")
@@ -1802,10 +1910,20 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
                 continue
             names = "、".join(x["id"] for x in lost)
             arts = list(dict.fromkeys(x["artifact_dir"] for x in lost if x.get("artifact_dir")))
-            art_s = f"；产物目录：{'、'.join(arts)}" if arts else ""
+            storage = p.get("storage") or hd.get("mounts") or []
+            art_vols = [(a, EP.artifact_vol(a, storage)) for a in arts]
+            art_s = f"；产物目录：{'、'.join(EP.artifact_vol_text(a, storage) for a in arts)}" if arts else ""
+            all_local = bool(art_vols) and all(v and not v["persistent"] for _, v in art_vols)
             why = hd.get("error") or "心跳超时"
             page_msg = f"临时主机 {hd['label']} 失联离线（{why}），中断任务：{names}{art_s}"
-            agent_msg = f"{page_msg}。请确认旧实例已离线后，在新 Colab 实例挂载云盘并从产物目录的 ckpt/latest.pt 续跑"
+            if all_local:
+                agent_msg = (
+                    f"{page_msg}。产物位于容器本地盘，实例销毁后本地文件将丢失；请先核实旧实例及任务确已停止"
+                    "（必要时执行 labmon colab stop 止损），若实例仍可连上请先拷回本地产物，"
+                    "确认旧实例已离线或无法恢复后再在新实例重跑并将重要产物写入 Google Drive"
+                )
+            else:
+                agent_msg = f"{page_msg}。请确认旧实例已离线后，在新 Colab 实例挂载云盘并从产物目录的 ckpt/latest.pt 续跑"
             iid = p.get("instance_id") or "none"
             alerts.append(alert(f"host_down:{hd['id']}:{iid}", "both", agent_msg, page_msg))
             continue
@@ -1839,10 +1957,17 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             reasons.append(f"在跑任务 {names} 预计 {fmt_time(max_eta)} 结束，将越过 {max_h_s} 参考释放线（{fmt_time(end_f)}）约 {fmt_dur(max_eta - end_f)}")
         art_src = over_jobs or running_on_host
         arts = list(dict.fromkeys(j["artifact_dir"] for j in art_src if j.get("artifact_dir")))
-        art_s = f"；产物目录：{'、'.join(arts)}" if arts else ""
+        storage = p.get("storage") or hd.get("mounts") or []
+        art_vols = [(a, EP.artifact_vol(a, storage)) for a in arts]
+        art_s = f"；产物目录：{'、'.join(EP.artifact_vol_text(a, storage) for a in arts)}" if arts else ""
+        has_local = any(v and not v["persistent"] for _, v in art_vols)
         head = f"临时主机 {hd['label']} 临近 {max_h_s} 参考释放上限：{'；'.join(reasons)}"
-        page_msg = f"{head}。请确认 checkpoint 已同步 Google Drive，勿在该实例继续新开任务并准备新开实例续跑"
-        agent_msg = f"{head}{art_s}。请确认 checkpoint 已原子同步至 Google Drive，勿在该实例再开新任务；如当前任务无法在释放前跑完，请准备新开 Colab 实例挂载云盘续跑"
+        if has_local:
+            page_msg = f"{head}{art_s}。产物位于容器本地盘，实例销毁即丢失，请尽快同步至 Google Drive 或拷回本机，勿再开新任务"
+            agent_msg = f"{head}{art_s}。产物位于容器本地盘，实例销毁即丢失，请尽快同步至 Google Drive 或拷回本机，勿在该实例再开新任务"
+        else:
+            page_msg = f"{head}。请确认 checkpoint 已同步 Google Drive，勿在该实例继续新开任务并准备新开实例续跑"
+            agent_msg = f"{head}{art_s}。请确认 checkpoint 已原子同步至 Google Drive，勿在该实例再开新任务；如当前任务无法在释放前跑完，请准备新开 Colab 实例挂载云盘续跑"
         iid = hd.get("instance_id") or p.get("instance_id") or "none"
         alerts.append(alert(f"host_expiring:{hd['id']}:{iid}", "both", agent_msg, page_msg))
     for jid, xs in sorted(EP.duplicate_jobs(cfg["id"], t).items()):
