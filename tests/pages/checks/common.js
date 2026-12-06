@@ -138,15 +138,15 @@ module.exports = function register(ctx) {
       ok(run(C, `location.hash === "#/host/srv-a" && !DKEY && !document.getElementById("drw").classList.contains("on")`), `${href} 关闭后未停回原主机页`);
       ok(run(C, `document.getElementById("main").scrollTop === 260`), `${href} 关闭后丢失滚动位置`);
     }
-    // 2) 在 #/me/tokens 打开 #/ext/new 与 #/fleet/srv/srv-a：背景保持 #/me/tokens，关闭回 #/me/tokens
-    run(C, `nav("#/me/tokens"); nav("#/ext/new")`);
-    ok(run(C, `route().kind === "me" && route().tab === "tokens" && DKEY === "ext:"`), "我的账号页打开外部机抽屉不应跳走");
+    // 2) 在 #/me/security 打开 #/ext/new 与 #/fleet/srv/srv-a：背景保持 #/me/security，关闭回 #/me/security（#756：#/me/tokens 已归并进 security）
+    run(C, `nav("#/me/security"); nav("#/ext/new")`);
+    ok(run(C, `route().kind === "me" && route().tab === "security" && DKEY === "ext:"`), "我的账号页打开外部机抽屉不应跳走");
     run(C, "closeDrw()");
-    ok(run(C, `location.hash === "#/me/tokens" && !DKEY`), "关闭外部机抽屉应回到 #/me/tokens");
+    ok(run(C, `location.hash === "#/me/security" && !DKEY`), "关闭外部机抽屉应回到 #/me/security");
     run(C, `nav("#/fleet/srv/srv-a")`);
-    ok(run(C, `route().kind === "me" && route().tab === "tokens" && DKEY === "srv:srv-a"`), "我的账号页打开服务器详情抽屉不应跳走");
+    ok(run(C, `route().kind === "me" && route().tab === "security" && DKEY === "srv:srv-a"`), "我的账号页打开服务器详情抽屉不应跳走");
     run(C, "closeDrw()");
-    ok(run(C, `location.hash === "#/me/tokens" && !DKEY`), "关闭服务器详情抽屉应回到 #/me/tokens");
+    ok(run(C, `location.hash === "#/me/security" && !DKEY`), "关闭服务器详情抽屉应回到 #/me/security");
     // 3) 在总览 #/ 打开 #/pool/new：背景保持总览，关闭回 #/
     run(C, `nav("#/"); nav("#/pool/new")`);
     ok(run(C, `route().kind === "home" && DKEY === "pool:"`), "总览页新建算力池不应跳到 #/pool");
@@ -845,17 +845,23 @@ module.exports = function register(ctx) {
     has(mg9, "个人付费算力，不计入组内份额", "Q13：项目可用算力应注明 Colab 个人付费不计入组内份额");
     has(mg9, "colab-l4-1", "S9：应列出本项目在线临时实例");
 
-    // 7. 账户页统一「我的算力」表在管理员、普通用户、公网管理员三种身份下均正常渲染
-    for (const [label, snap, me] of [
-      ["管理员", OVP, ADMIN_ME],
-      ["普通用户", OVU, USER_ME],
-      ["公网管理员", OVP, {...ADMIN_ME, entry: "public", entry_name: "公网", ops: false}],
+    // 7. 账户页瘦身（#756）：删重复「我的算力」大表，保留 3 个 Tab、页头紧凑摘要与命令行卡片；普通用户隐藏「从…来」徽章，管理员保留
+    for (const [label, snap, me, isAdm] of [
+      ["管理员", OVP, ADMIN_ME, true],
+      ["普通用户", OVU, USER_ME, false],
+      ["公网管理员", OVP, {...ADMIN_ME, entry: "public", entry_name: "公网", ops: false}, true],
     ]) {
       const X = accCtx(snap, me, "#/me");
       run(X, "ACC.at.me = 1");
       const mh = page(X, "#/me");
-      has(mh, "<b>我的算力</b>", `${label} 账户页应渲染统一「我的算力」表`);
-      has(mh, 'class="mycomp-tbl"', `${label} 账户页应使用统一 .mycomp-tbl 四列表`);
+      ok(!mh.includes("<b>我的算力</b>") && !mh.includes('class="mycomp-tbl"'), `${label} 账户页不应再渲染重复的「我的算力」表`);
+      has(mh, 'class="sm mut acc-summary"', `${label} 账户页页头应保留紧凑数字摘要`);
+      has(mh, "发给 AI 自动装", `${label} 账户页应展示两块清晰的命令行安装`);
+      const topH = el(X, "top").innerHTML;
+      has(topH, "账号与安装"); has(topH, "通知推送"); has(topH, "安全与令牌");
+      ok(!topH.includes('href="#/me/tokens"'), `${label} 账户页不应再留单独的「令牌」Tab`);
+      if (isAdm) has(mh, `从${me.entry_name}来`, `${label} 页头应保留入口徽章`);
+      else ok(!mh.includes(`从${me.entry_name}来`), `${label} 页头应隐藏入口徽章`);
     }
 
     // 8. 平台卡借用徽标收口到 hostTags 唯一实现（#723 Codex P1）：详版、警示标红、机主借出态与 fleet.js 源码静态防回退

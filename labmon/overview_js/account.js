@@ -1,6 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, cliOpen: false,
+const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, tokOpen: false,
              colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
@@ -21,6 +21,7 @@ function accLeave(r) {
   if (!directory) delete ACC.at.users;
   if (r.kind !== "me" && !colabView) {
     delete ACC.at.me;
+    ACC.tokOpen = false;
     ACC.colabUsageAt = null;
     ACC.colabUsageErr = null;
   }
@@ -225,7 +226,6 @@ async function accAct(act, d = {}) {
   }
   if (act === "cli-os") {
     ACC.cliOs = d.os === "win" ? "win" : "unix";
-    ACC.cliOpen = true;
     return render(false);
   }
   if (act === "colab-days") {
@@ -531,13 +531,15 @@ function sessInput(el) {
   }
 }
 function sessionPushSec(M) {
-  const P = M.push || {}, st = P.session_status || {}, hs = st.holiday_status || {};
+  const P = M.push || {};
+  if (!P.set) {
+    return dSec("实验会话主动推送", `<p class="sm mut">配置上方推送通道后，可在此设置实验会话主动推送时段。</p>${accLine("sess")}`);
+  }
+  const st = P.session_status || {}, hs = st.holiday_status || {};
   const d = sessEnsure(M), preset = sessPresetOf(d), dis = ACC.busy ? "disabled" : "";
   const candProjs = [...new Set([...(M.admin ? (D.projects || []).map(p => p.id) : (M.own || [])), ...d.projects])];
   const dirty = JSON.stringify(sessPayload(d)) !== d.src;
-  const statusBar = !P.set
-    ? `<div class="sess-bar"><span class="badge b-mute">未配置通道</span><span>请先在上方设置 Bark 或 ntfy 推送通道，再启用实验会话主动推送。</span></div>`
-    : `<div class="sess-bar"><span class="badge ${st.allowed ? "b-ok" : st.code === "muted" ? "b-warn" : "b-mute"}">${st.allowed ? "当前允许推送" : "当前拦截"}</span>
+  const statusBar = `<div class="sess-bar"><span class="badge ${st.allowed ? "b-ok" : st.code === "muted" ? "b-warn" : "b-mute"}">${st.allowed ? "当前允许推送" : "当前拦截"}</span>
         <span>${esc(st.reason || "默认关闭")}</span>
         ${st.day_kind ? `<span class="badge b-mute">${esc(SESS_DAY_KIND[st.day_kind] || st.day_kind)}</span>` : ""}</div>`;
   const holWarn = hs.warning && d.cn_holidays ? `<div class="sess-warn">${esc(hs.warning)}</div>` : "";
@@ -717,33 +719,37 @@ function clientSec(M) {
   const offlineUrl = `api/client/install.sh?base=${encodeURIComponent(base)}`;
   const showCa = M.entry !== "public" && M.has_ca !== false;
   const prompt = aiOnboardPrompt(base, M.entry);
-  const isOld = !!((M.own && M.own.length) || (M.tokens && M.tokens.length) || (M.admin && (D.projects || []).length));
   const osSeg = `<div class="seg form-seg" role="radiogroup" aria-label="客户端操作系统">
     <button type="button" role="radio" aria-checked="${os === "unix"}" class="${os === "unix" ? "on" : ""}" data-acc="cli-os" data-os="unix">macOS / Linux</button>
     <button type="button" role="radio" aria-checked="${os === "win"}" class="${os === "win" ? "on" : ""}" data-acc="cli-os" data-os="win">Windows</button>
   </div>`;
-  const caLink = showCa ? `<a class="btn" href="api/client/ca.crt" download="labmon-ca.crt">下载内网 CA 证书（ca.crt）</a>` : "";
-  const caHint = showCa ? `<p class="sm mut">内网自签 HTTPS 可先下载上方 <code>ca.crt</code>，再在命令后加 <code>${os === "win" ? "-CaFile &lt;路径&gt;" : "--ca-file &lt;路径&gt;"}</code>。</p>` : "";
+  const caBlock = showCa ? `<div class="row wrap" style="gap:8px;align-items:center">
+      <a class="btn mini-btn" href="api/client/ca.crt" download="labmon-ca.crt">下载内网 CA 证书（ca.crt）</a>
+      <span class="sm mut">内网自签 HTTPS 可先下载 <code>ca.crt</code>，再在命令后加 <code>${os === "win" ? "-CaFile &lt;路径&gt;" : "--ca-file &lt;路径&gt;"}</code>。</span>
+    </div>` : "";
+  const extraLabel = showCa ? "内网 CA 证书与离线安装备用" : "无 GitHub / 离线环境备用";
   const body = `<div class="account-install">
-    <div class="row wrap" style="gap:8px;align-items:center">
-      ${osSeg}
-      <button type="button" class="btn" data-copy="${esc(prompt)}">复制给 AI 的上手指令</button>
-      ${caLink}
+    <div class="cli-block">
+      <div class="cli-hd"><b>发给 AI 自动装</b><span class="badge b-ok">推荐</span><span class="sm mut">复制到 Claude Code / Codex 等 AI 助手自动完成安装与上手</span></div>
+      ${aiPromptBox({prompt, copyLabel: "复制给 AI 的上手指令", previewLabel: "预览发给 AI 的上手指令（不含口令或令牌）", previewOpen: false, showNever: false})}
     </div>
-    <div class="account-command"><code tabindex="0" aria-label="安装命令">${esc(cmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(cmd)}">复制命令</button></div>
-    <p class="sm mut">安装完成后在终端运行 <code>labmon login</code>；以后用 <code>labmon update</code> 更新。</p>
-    ${caHint}
-    ${aiPromptBox({prompt, previewOpen: false, showCopy: false, showNever: false, previewLabel: "预览发给 AI 的上手指令（不含口令或令牌）"})}
-    <details class="dfold account-ai-preview">
-      <summary class="sm mut">无 GitHub / 离线环境备用</summary>
-      <div class="row wrap" style="gap:8px;align-items:center;margin-top:8px">
-        <a class="btn mini-btn" href="${esc(offlineUrl)}" download="labmon-install.sh">下载离线安装脚本</a>
-        <span class="sm mut">内嵌完整 wheel 与配置，下载后执行 <code>sh ~/Downloads/labmon-install.sh</code>。</span>
-      </div>
-    </details>
-    </div>`;
-  const inner = `<details class="dfold client-fold"${(!isOld || ACC.cliOpen) ? " open" : ""}><summary class="sm mut">${isOld ? "展开一键安装命令与 AI 上手指令（已配置过可按需展开）" : "一键安装命令与 AI 上手指令"}</summary><div style="margin-top:8px">${body}</div></details>`;
-  return dSec("命令行", inner,
+    <div class="cli-block">
+      <div class="cli-hd"><b>手动安装</b>${osSeg}</div>
+      <div class="account-command"><code tabindex="0" aria-label="安装命令">${esc(cmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(cmd)}">复制命令</button></div>
+      <p class="sm mut">安装完成后在终端运行 <code>labmon login</code>；以后用 <code>labmon update</code> 更新。</p>
+      <details class="dfold account-ai-preview">
+        <summary class="sm mut">${extraLabel}</summary>
+        <div class="cli-extra">
+          ${caBlock}
+          <div class="row wrap" style="gap:8px;align-items:center">
+            <a class="btn mini-btn" href="${esc(offlineUrl)}" download="labmon-install.sh">下载离线安装脚本</a>
+            <span class="sm mut">内嵌完整 wheel 与配置，下载后执行 <code>sh ~/Downloads/labmon-install.sh</code>。</span>
+          </div>
+        </div>
+      </details>
+    </div>
+  </div>`;
+  return dSec("命令行", body,
     M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : "");
 }
 // 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448、#468、#736）：总览右侧抽屉（#/colab）与「Colab」独立子页（#/fleet/colab）共用同一份实现与交互
@@ -970,7 +976,7 @@ const poolEntryHtml = pid => {
   const entry = p?.host_id || (s === "pool" || s.startsWith("pool:") ? s : `pool:${s}`);
   return p?.label && p.label !== entry ? `${esc(p.label)}（<code>${esc(entry)}</code>）` : `<code>${esc(entry)}</code>`;
 };
-const ME_TABS = [["overview", "概览"], ["security", "登录与安全"], ["tokens", "令牌"], ["push", "推送"]];
+const ME_TABS = [["overview", "账号与安装"], ["push", "通知推送"], ["security", "安全与令牌"]];
 function meTabs(tab) {
   return `<nav class="ftabs" aria-label="账号设置">${ME_TABS.map(([k, label]) =>
     `<a class="ftab${tab === k ? " on" : ""}" href="#/me${k === "overview" ? "" : "/" + k}"${tab === k ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
@@ -989,93 +995,6 @@ function meCan(M, info) {
     : `可以查看能用的主机、本人共享盘与自己持有的服务器，不能改项目。${fleet}。`;
   const ss = Object.keys(info).length ? Object.keys(info).filter(s => M.scopes.includes(s)) : M.scopes;
   return `这个令牌能做：${ss.map(s => info[s]?.[1] || info[s]?.[0] || s).join("；")}。`;
-}
-// 「我的账号 → 概览」统一「我的算力」表（#690 Q5）：合并原「我的服务器」「项目与主机（所属算力池/能用的主机）」「Colab 额度」三处为一表
-function myComputeSec(M) {
-  const now = D.generated || Date.now() / 1000;
-  const rows = [];
-  const allFleet = D.fleet?.servers || [];
-  const myFleetSrvs = M.admin ? (M.fleet_person ? allFleet.filter(s => s.holder === M.fleet_person) : []) : allFleet;
-  const fleetById = new Map(myFleetSrvs.map(s => [s.id, s]));
-  const shownHostIds = new Set();
-
-  // 1. 所属共有算力池
-  const myPoolIds = new Set(M.pools || []);
-  const pools = (D.pool?.pools || []).filter(p => M.admin || myPoolIds.has(p.host_id || `pool:${p.id}`) || myPoolIds.has(p.id) || (p.id === "pool" && myPoolIds.has("pool")));
-  for (const pl of pools) {
-    const entry = pl.host_id || (pl.id === "pool" ? "pool" : `pool:${pl.id}`);
-    const free = pl.free_gpus ?? 0, tot = pl.gpus ?? 0;
-    rows.push(`<tr>
-      <td><b>${esc(pl.label || pl.id)}</b> <code class="sm">${esc(entry)}</code></td>
-      <td class="sm nw"><span class="badge ${tot ? "b-ok" : "b-mute"}">${tot ? `空 ${free}/${tot} 卡` : "暂无在用主机"}</span></td>
-      <td><span class="badge b-pool">共有算力池</span>${pl.exclusive === false ? ` <span class="badge b-mute">开放</span>` : ` <span class="badge b-mute">独占</span>`}</td>
-      <td class="nw"><a class="btn mini-btn" href="#/pool">算力池</a></td>
-    </tr>`);
-  }
-  for (const pid of M.pools || []) {
-    if (pools.some(p => (p.host_id || `pool:${p.id}`) === pid || p.id === pid || (pid === "pool" && p.id === "pool"))) continue;
-    rows.push(`<tr>
-      <td>${poolEntryHtml(pid)}</td>
-      <td class="sm nw"><span class="badge b-mute">池入口</span></td>
-      <td><span class="badge b-pool">共有算力池</span></td>
-      <td class="nw"><a class="btn mini-btn" href="#/pool">算力池</a></td>
-    </tr>`);
-  }
-
-  // 2. 在线与已分配主机（含独立主机、自用主机、已接入调度的本人组内机、在线临时实例）
-  const visibleHosts = (D.hosts || []).filter(h => {
-    if (M.admin) return true;
-    return !hostInMyPool(h.id) || (M.hosts || []).includes(h.id) || fleetById.has(h.id) || isEphemeralHost(h);
-  });
-  for (const h of visibleHosts) {
-    shownHostIds.add(h.id);
-    const fs = fleetById.get(h.id);
-    const tags = hostTags(h, {now, compact: true}) || `<span class="badge b-mute">共享盘常驻</span>`;
-    const acts = [`<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>`];
-    if (fs) {
-      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(fs.id))}">详情</button>`, managePop(fs, "me"));
-    } else if (isLocalDiskHost(h) && canEditExt(h)) {
-      if (isOwnStandalone(h)) acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">共享给…</button>`);
-      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">编辑</button>`);
-    }
-    rows.push(`<tr>
-      <td><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a> <span class="sm mut">${esc(h.id)}</span></td>
-      <td class="sm nw">${hostStateBadge(h, now)}</td>
-      <td>${tags}${fs ? " " + manageBadge(fs) : ""}</td>
-      <td class="nw mycomp-acts">${acts.filter(Boolean).join(" ")}</td>
-    </tr>`);
-  }
-
-  // 3. 本人名下未接入调度的组内服务器（仅监控 / 关机）
-  for (const x of myFleetSrvs) {
-    if (shownHostIds.has(x.id)) continue;
-    rows.push(`<tr>
-      <td><b>${esc(x.id)}</b> <span class="sm mut">${esc(fNode(x.ssh))}:${esc(x.port)}${x.pool ? ` · ${esc(x.pool)}` : ""}</span></td>
-      <td class="sm nw">${fBadge(x)}</td>
-      <td>${manageBadge(x)} <span class="sm mut">${esc(x.manage?.why || "只读监控")}</span></td>
-      <td class="nw mycomp-acts"><button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(x.id))}">详情</button> ${managePop(x, "me")}</td>
-    </tr>`);
-  }
-
-  // 4. 个人 Colab 额度（如有余额/记录或在线实例）
-  const colabSum = colabSummaryParts(M);
-  if (colabSum.active || D.my_colab) {
-    rows.push(`<tr>
-      <td><b>Colab 额度</b> <span class="sm mut">个人付费算力，不计入组内份额</span></td>
-      <td class="sm nw"><span class="badge ${colabSum.active && !colabSum.stale ? "b-ok" : "b-mute"}">${esc(colabSum.parts.join(" · "))}</span></td>
-      <td><span class="badge b-acc">临时实例</span> <span class="badge b-warn">限时计费</span></td>
-      <td class="nw"><a class="btn mini-btn" href="#/fleet/colab">Colab 额度</a></td>
-    </tr>`);
-  }
-
-  const note = MAN.where === "me" ? (MAN.msg ? `<div class="rn-state">${esc(MAN.msg)}</div>` : MAN.err && !popIs("fman-me", MAN.id) ? `<div class="rn-err">${esc(MAN.err)}</div>` : "") : "";
-  const canAdd = LIVE && ME && (ME.admin ? canOps() : ME.write);
-  const addBtn = canAdd ? `<span class="sp"></span><button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "";
-  const tbl = rows.length
-    ? `<div class="scroll"><table class="mycomp-tbl"><tr class="m-hd"><th>算力</th><th>状态</th><th>标签</th><th>操作</th></tr>${rows.join("")}</table></div>`
-    : `<div class="empty">当前还没有可用算力：可请管理员分配主机或加入共有算力池，或点右上角「接入主机」。</div>`;
-  const projLine = !M.admin ? `<div class="sm mut" style="margin-top:8px">我的项目：${accountList(M.own)}</div>` : "";
-  return dSec("我的算力", tbl + note + projLine, `<span class="sm mut">${rows.length} 项</span>${addBtn}`);
 }
 
 /* ---------- 外部主机右侧抽屉（#/ext/new、#/ext/<id>、#/ext/share/<id>）：
@@ -1734,7 +1653,7 @@ function newProjectDrawer() {
       }) + steps + manual, `<span class="badge b-ok">AI 优先</span>`)}</div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
-function mePage(tab) {
+function mePage(tab, r = null) {
   if (!LIVE || !ME) return `<div class="card"><div class="empty">账号要经看板服务（labmon serve）打开才看得到。</div></div>`;
   if (!ACC.at.me) accLoad("me");
   const M = ACC.me || ME, info = M.scope_info || {};
@@ -1755,27 +1674,46 @@ function mePage(tab) {
       <span class="sm">已居中裁剪为 ${AV_SIZE}×${AV_SIZE}（约 ${Math.max(1, Math.round(ACC.av.bytes / 1024))} KiB），确认后生效</span><span class="sp"></span>
       <button type="button" class="btn pri mini-btn" data-acc="av-save" ${ACC.busy ? "disabled" : ""}>${ACC.busy ? "上传中…" : "保存头像"}</button>
       <button type="button" class="btn mini-btn" data-acc="av-cancel" ${ACC.busy ? "disabled" : ""}>取消</button></div>` : "";
+  const hostN = M.admin ? (D.hosts || []).length : myHosts().length;
+  const poolN = M.admin ? (D.pool?.pools || []).length : Math.max((M.pools || []).length, (D.pool?.pools || []).length);
+  const projN = M.admin ? (D.projects || []).length : (M.own || []).length;
+  const sumParts = [
+    hostN ? `可用 ${hostN} 台主机` : "",
+    poolN ? `${poolN} 个算力池` : "",
+    projN ? `${projN} 个项目` : "",
+  ].filter(Boolean);
   const head = `<section class="card"><div class="acc-hd">${avEl}<div class="who"><div class="acc-name"><b>${esc(M.name)}</b>
-      <span class="badge ${M.admin ? "b-ok" : "b-mute"}">${esc(M.role_name)}</span><span class="badge b-mute">从${esc(M.entry_name)}来</span></div>
-      <div class="sm mut acc-can">${esc(meCan(M, info))}</div></div>
+      <span class="badge ${M.admin ? "b-ok" : "b-mute"}">${esc(M.role_name)}</span>${M.admin ? `<span class="badge b-mute">从${esc(M.entry_name)}来</span>` : ""}</div>
+      <div class="sm mut acc-can">${esc(meCan(M, info))}</div>${sumParts.length ? `<div class="sm mut acc-summary">${esc(sumParts.join(" · "))}</div>` : ""}</div>
       ${M.account ? `<div class="acc-hd-actions">${avPick}${avRm}${pw}<button class="btn" data-acc="out">${icon("power")}退出登录</button></div>` : ""}</div>${avPrev}${accLine("av")}${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
   if (!M.account) return head + clientSec(M) + `<div class="card"><div class="empty">用令牌打开的页面不能改账号：在浏览器里登录后再来。</div></div>`;
   if (tab === "push") return head + pushSec(M) + sessionPushSec(M);
-  const ss = M.sessions || [], tk = M.tokens || [];
-  const sess = dSec("登录的浏览器", (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`
-    : `<div class="empty">没有。</div>`) + accLine("session"), `<span class="sm mut">${ss.length} 个，30 天没用的自动过期</span>`);
-  if (tab === "security") return head + sess;
-  const draft = popIs("acc-tok", M.name) ? POP.draft : {};
-  const sel = draft.toks || (M.token_scopes || [])[0];
-  const opts = (M.token_scopes || []).map(s => `<label class="rg-to"><input type="radio" name="acs" data-pop-field="toks" value="${esc(s)}"${s === sel ? " checked" : ""}><span><b>${esc(info[s]?.[0] || s)}</b>${info[s]?.[1] ? `<div class="sm mut">${esc(info[s][1])}</div>` : ""}</span></label>`).join("");
-  const toks = dSec("令牌", `<div class="sm mut" style="margin-bottom:8px">日常命令行/AI 用 <code>labmon login</code> 自动生成，一般无需手动新建；仅独立脚本（部署、备份、Colab 无头接入）才需手动创建。请求头带 <code>Authorization: Bearer &lt;令牌&gt;</code>，原文只在建好时显示一次，看板只存哈希。</div>
-      ${tk.length ? `<div class="ulist">${tk.map(x => accItem(x, info)).join("")}</div>` : `<div class="empty">还没有令牌。</div>`}
-      ${accShow("tok")}${accLine("tok")}`,
-    `${helpTip("acc_tokens")}<span class="sm mut">${tk.length} 个 · 日常用 <code>labmon login</code> 自动生成，一般无需手动新建</span><span class="sp"></span>${accountFormPop("tok", M.name, "创建令牌", `
+  if (tab === "security") {
+    const ss = M.sessions || [], tk = M.tokens || [];
+    const sess = dSec("登录的浏览器", (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`
+      : `<div class="empty">没有。</div>`) + accLine("session"), `<span class="sm mut">${ss.length} 个，30 天没用的自动过期</span>`);
+    const draft = popIs("acc-tok", M.name) ? POP.draft : {};
+    const sel = draft.toks || (M.token_scopes || [])[0];
+    const opts = (M.token_scopes || []).map(s => `<label class="rg-to"><input type="radio" name="acs" data-pop-field="toks" value="${esc(s)}"${s === sel ? " checked" : ""}><span><b>${esc(info[s]?.[0] || s)}</b>${info[s]?.[1] ? `<div class="sm mut">${esc(info[s][1])}</div>` : ""}</span></label>`).join("");
+    const tokPop = accountFormPop("tok", M.name, "创建令牌", `
       <label>名称<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="如：部署脚本" maxlength="40" autocomplete="off"></label>
-      <div class="field"><span>能做什么</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="能做什么">${opts}</div></div>`)}`);
-  if (tab === "tokens") return head + toks;
-  return head + myComputeSec(M) + clientSec(M);
+      <div class="field"><span>能做什么</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="能做什么">${opts}</div></div>`);
+    const tokBody = `<div class="sm mut" style="margin-bottom:8px">日常命令行/AI 用 <code>labmon login</code> 自动生成，一般无需手动新建；仅独立脚本（部署、备份、Colab 无头接入）才需手动创建。请求头带 <code>Authorization: Bearer &lt;令牌&gt;</code>，原文只在建好时显示一次，看板只存哈希。</div>
+      ${tk.length ? `<div class="ulist">${tk.map(x => accItem(x, info)).join("")}</div>` : `<div class="empty">还没有令牌。</div>`}
+      ${accShow("tok")}${accLine("tok")}`;
+    let toks = "";
+    if (M.admin) {
+      toks = dSec("令牌", tokBody, `${helpTip("acc_tokens")}<span class="sm mut">${tk.length} 个 · 日常用 <code>labmon login</code> 自动生成</span><span class="sp"></span>${tokPop}`);
+    } else {
+      const tokOpen = !!(r?.openTokens || ACC.tokOpen || popIs("acc-tok", M.name) || ACC.show?.k === "tok" || ACC.msg?.k === "tok" || ACC.err?.k === "tok");
+      toks = `<section class="card"><details class="dfold tok-fold" data-tokfold${tokOpen ? " open" : ""}>
+        <summary class="tok-sum"><b>高级：手动创建脚本令牌</b><span class="sm mut">${tk.length ? `已有 ${tk.length} 个` : "日常用 labmon login 自动管理，一般无需手动创建"}</span></summary>
+        <div class="tok-body"><div class="row wrap" style="gap:8px;align-items:center;margin-bottom:8px">${helpTip("acc_tokens")}<span class="sp"></span>${tokPop}</div>${tokBody}</div>
+      </details></section>`;
+    }
+    return head + sess + toks;
+  }
+  return head + clientSec(M);
 }
 function accStatus(u, brief = false) {
   if (u.lock) return `<span class="badge b-bad">${brief ? "已锁定" : `锁到 ${tsNear(u.lock)}`}</span>`;

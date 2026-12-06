@@ -138,20 +138,15 @@ module.exports = function register(ctx) {
 
   t("auth", "刚加入的普通用户有入门提示，命令行下载保留公网路径前缀", () => {
     const U = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "public"}, "#/", {path: "/pfx/"});
-    const h = page(U, "#/"); has(h, "请管理员给你开通能用的服务器，或把你加入共有算力池"); has(h, "然后交给 AI 助手"); has(h, "上传代码用的 SSH 登录"); has(h, "<code>labmon login</code>");
+    const h = page(U, "#/"); has(h, "请管理员给你开通能用的服务器，或把你加入共有算力池"); has(h, "复制给 AI 开始上手"); has(h, "如使用实验室 SSH 服务器"); has(h, "<code>labmon login</code>");
     for (const inner of ["入口机", "pool[:", "共享盘", "计算走算力池"]) ok(!h.includes(inner), "首页上手提示不应写内部细节：" + inner); ok(!h.includes("「账号」"), "入门提示还指向已并进人员的「账号」");
     run(U, "ACC.at.me = 1");
     const m = page(U, "#/me");
     ok(!m.includes("看板版本 <code>a1b2c3d</code>"), "正常看板版本 commit hash 应收入 tooltip 而不直接裸露");
     has(tips(m), "看板版本 a1b2c3d");
-    // 新用户（无项目且无令牌）命令行安装区默认展开；老用户（有项目或令牌）默认折叠（#396）
-    has(m, '<details class="dfold client-fold" open>', "新用户命令行区应默认展开");
-    const oldU = accCtx(OVU, {...OWNER_ME, own: ["proj-a"], tokens: [{id: "t1", name: "cli", scopes: ["read"]}]});
-    const oldMe = page(oldU, "#/me");
-    has(oldMe, '<details class="dfold client-fold">', "老用户命令行区应默认折叠");
-    ok(!oldMe.includes('<details class="dfold client-fold" open>'), "老用户命令行区不应默认展开");
-    run(oldU, 'accAct("cli-os", {os: "win"})');
-    has(page(oldU, "#/me"), '<details class="dfold client-fold" open>', "老用户切换操作系统时应保持命令行区展开");
+    // #756：命令行卡片去掉外层 client-fold 折叠嵌套，直接清晰分为「发给 AI 自动装」与「手动安装」两块
+    ok(!m.includes("client-fold"), "命令行卡片不应再有外层多余 client-fold 折叠");
+    has(m, "发给 AI 自动装"); has(m, "手动安装");
     // accClient 正常未落后状态 commit hash 收入 tooltip，落后状态保留提示
     const okCli = run(U, 'accClient({client_commit: "a1b2c3d4e5", client_status: "ok", client_seen: D.generated - 60})');
     ok(!okCli.includes("<code>a1b2c3d</code>"), "正常未落后客户端不应裸露 7 位 commit hash");
@@ -169,10 +164,11 @@ module.exports = function register(ctx) {
     const mw = page(U, "#/me");
     has(mw, "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.ps1");
     has(mw, '-Url &quot;http://127.0.0.1:8765/pfx&quot;');
-    // 内网入口且 has_ca 时展示轻量 ca.crt 下载链接
+    // 内网入口且 has_ca 时在折叠区展示轻量 ca.crt 下载链接
     const lanU = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: true});
     run(lanU, "ACC.at.me = 1");
     const mLan = page(lanU, "#/me");
+    has(mLan, "内网 CA 证书与离线安装备用");
     has(mLan, 'href="api/client/ca.crt"');
     has(mLan, "下载内网 CA 证书（ca.crt）");
     // 内网入口但 has_ca === false 时不展示 ca.crt 下载链接
@@ -223,7 +219,7 @@ module.exports = function register(ctx) {
       ok(g655.includes(x), "接入指引没取 ONBOARD：" + x);
     }
     ok(qs.includes(run(U, "ONBOARD.account")) && qs.includes(run(U, "ONBOARD.hosts")), "帮助快速上手缺要向管理员拿的账号或主机");
-    has(h, run(U, "esc(ONBOARD.ssh)")); has(h, run(U, "esc(ONBOARD.never)"));
+    has(h, run(U, "esc(ONBOARD.never)"));
     for (const inner of ["入口机", "pool[:", "共享盘"]) ok(!qs.includes(inner), "帮助快速上手不应写内部细节：" + inner);
   });
 
@@ -241,7 +237,7 @@ module.exports = function register(ctx) {
     const U = accCtx(OVU, {...OWNER_ME, hosts: []});
     const h = page(U, "#/"); ok(!h.includes("开始使用") && !h.includes("还没有能用的主机"), "有可用主机仍提示开主机");
     run(U, "ACC.at.me = 1");
-    const m = page(U, "#/me"); has(m, "<b>我的算力</b>"); has(m, "srv-a");
+    const m = page(U, "#/me"); ok(!m.includes("<b>我的算力</b>"), "已删除重复的我的算力表"); has(m, "可用 1 台主机");
     const A = accCtx(OVU, OWNER_ME); ok(!page(A, "#/").includes("开始使用"), "分配了主机仍有开始使用");
   });
 
@@ -338,13 +334,17 @@ module.exports = function register(ctx) {
     const U = accCtx(OVU, USER_ME, "#/me");
     run(U, "ACC.at.me = 1");
     const h = page(U, "#/me"); clean(h, "#/me");
-    has(h, "普通用户"); has(h, "从内网入口来"); has(h, "他人服务器、人员管理与平台操作只有管理员看得到"); has(el(U, "top").innerHTML, "我的账号");
-    has(h, "一键安装命令与 AI 上手指令"); has(h, "复制命令"); has(h, 'data-acc="open-pw"'); has(h, 'data-acc="out"'); ok(!h.includes("acpo") && !h.includes("acn"), "概览展开了表单");
+    has(h, "普通用户"); ok(!h.includes("从内网入口来"), "普通用户页头应隐藏入口徽章"); has(h, "他人服务器、人员管理与平台操作只有管理员看得到"); has(el(U, "top").innerHTML, "我的账号");
+    has(h, "发给 AI 自动装"); has(h, "手动安装"); has(h, "复制命令"); has(h, 'data-acc="open-pw"'); has(h, 'data-acc="out"'); ok(!h.includes("acpo") && !h.includes("acn"), "概览展开了表单");
     let sec = page(U, "#/me/security"); has(sec, "Safari · macOS"); has(sec, "这个浏览器");
+    has(sec, '<details class="dfold tok-fold" data-tokfold>', "普通用户安全与令牌页应默认收起手动脚本令牌");
+    has(sec, "高级：手动创建脚本令牌");
     ok(!sec.includes('data-id="s1"') && !sec.includes("acpo"), "当前会话不吊销，口令表单按需展开");
     run(U, 'accAct("open-pw")');
     sec = page(U, "#/me/security"); has(sec, 'class="pop keep"'); has(sec, 'autocomplete="current-password"'); has(sec, 'autocomplete="new-password"'); has(sec, 'method="post"');
-    let tok = page(U, "#/me/tokens"); has(tok, "低于最低版本"); has(tok, "aaaaaaa"); has(tok, "运行 <code>labmon update</code>");
+    let tok = page(U, "#/me/tokens");
+    has(tok, '<details class="dfold tok-fold" data-tokfold open>', "旧路由 #/me/tokens 归并进 security 并默认展开令牌区");
+    has(tok, "低于最低版本"); has(tok, "aaaaaaa"); has(tok, "运行 <code>labmon update</code>");
     has(tok, BADESC, "令牌名转义"); has(tok, 'data-acc="rv"');
     run(U, 'accAct("open-tok")');
     tok = page(U, "#/me/tokens");
@@ -735,15 +735,16 @@ module.exports = function register(ctx) {
     has(fl, "已接入调度");
     const drw = page(UC, "#/fleet/srv/srv-own"); clean(drw, "#224 服务器抽屉");
     has(drw, "调度接入"); has(drw, "已接入本人调度（worker 运行中）"); has(drw, "切为仅监控"); has(drw, "<b>worker</b>"); has(drw, "#/host/srv-own");
-    // 3. 「我的账号 → 概览」展示统一「我的算力」表及切换按钮
-    const me = page(UC, "#/me"); clean(me, "#224 我的账号含我的算力");
-    has(me, "<b>我的算力</b>"); has(me, "srv-own"); has(me, "切为仅监控");
-    // 4. 点开弹窗并确认提交 POST api/fleet/manage（切为仅监控）
+    // 3. 「我的账号」页头保留紧凑数字摘要，不再重复「我的算力」表；在平台服务器抽屉操作切为仅监控
+    const me = page(UC, "#/me"); clean(me, "#224/#756 我的账号瘦身");
+    ok(!me.includes("<b>我的算力</b>"), "#/me 不应再渲染重复的「我的算力」表");
+    has(me, "可用 1 台主机");
+    // 4. 在平台服务器抽屉点开弹窗并确认提交 POST api/fleet/manage（切为仅监控）
     run(UC, `POSTED = []; fetch = (u, o) => { POSTED.push([u, o?.body]); return Promise.resolve({ok: true, json: async () => ({id: "srv-own", on: false, msg: "已切为仅监控", manage: {on: false, auto: false, opt_out: true, hosted: false, account: "owner", can_toggle: true, worker_up: false, why: "已切为仅监控（不自动拉起 worker）"}})}); }; poll = () => {};`);
-    await run(UC, 'manageAct("pick", {id: "srv-own", where: "me"})');
-    const mePop = page(UC, "#/me"); clean(mePop, "#224 切为仅监控弹窗");
-    has(mePop, "容器内正在跑的任务不受影响"); has(mePop, "确认切为仅监控");
-    await run(UC, 'manageAct("go", {id: "srv-own", on: "0", where: "me"})');
+    await run(UC, 'manageAct("pick", {id: "srv-own", where: "drw"})');
+    const drwPop = page(UC, "#/fleet/srv/srv-own"); clean(drwPop, "#224 切为仅监控弹窗");
+    has(drwPop, "容器内正在跑的任务不受影响"); has(drwPop, "确认切为仅监控");
+    await run(UC, 'manageAct("go", {id: "srv-own", on: "0", where: "drw"})');
     ok(run(UC, 'POSTED.length === 1 && POSTED[0][0] === "api/fleet/manage" && JSON.parse(POSTED[0][1]).on === false'), "未正确发送 POST api/fleet/manage");
     ok(run(UC, 'D.fleet.servers[0].manage.opt_out === true'), "切为仅监控后未原地更新 manage 状态");
     // 5. 切为仅监控后若无其他主机，首页 noHost 精准提示「处于仅监控状态」并引导去「我的服务器」或「我的账号」一键重接
@@ -754,7 +755,7 @@ module.exports = function register(ctx) {
     const hp2 = page(UC2, "#/"); clean(hp2, "#224 仅监控首页 noHost");
     has(hp2, "处于仅监控状态"); has(hp2, "一键重新接入本人调度");
     has(page(UC2, "#/fleet"), "仅监控");
-    has(page(UC2, "#/me"), "接入调度");
+    has(page(UC2, "#/fleet/srv/srv-own"), "接入调度");
     // 6. 管理员在组内页与抽屉可看到并代切换，恶意 why 必须转义
     const S3 = JSON.parse(JSON.stringify(OV));
     S3.fleet.servers.find(x => x.id === "srv-d").manage.why = "原因" + BAD;
@@ -1020,6 +1021,14 @@ module.exports = function register(ctx) {
     const h0 = page(U, "#/me/push");
     clean(h0, "#370 session push default closed");
     has(h0, "实验会话主动推送", "应渲染实验会话主动推送卡片");
+    // #756 回归：未配置推送通道（!P.set）时收起实验会话主动推送大表单，只显示简明提示
+    const uNoPush = {...uMe, push: {set: false, cats}};
+    const UN = accCtx(OVU, uNoPush, "#/me/push");
+    run(UN, "ACC.at.me = 1; ACC.me = " + JSON.stringify(uNoPush));
+    const hNoPush = page(UN, "#/me/push");
+    clean(hNoPush, "#756 未配置推送通道收起实验会话表单");
+    has(hNoPush, "配置上方推送通道后，可在此设置实验会话主动推送时段");
+    ok(!hNoPush.includes('data-sess="mode"') && !hNoPush.includes('data-sess="save"'), "未配置推送通道时不应展开实验会话主动推送大表单");
     has(h0, "当前拦截", "应展示顶部实时状态条");
     has(h0, "下次窗口：今日 18:30", "应展示后端算好的下次窗口");
     has(h0, "2028 年中国法定节假日表尚未配置", "节假日表过期时应展示温和提示且转义恶意文本");
@@ -1176,11 +1185,10 @@ module.exports = function register(ctx) {
     has(btns, "不用这台", "纯池用户登记在池内主机上的清单应恢复「不用这台」按钮");
     ok(run(U, 'canOvrUndo({kind: "pause", target: "proj-a", by: "owner", global: false, h: D.hosts[0]})'), "纯池用户池内物理机单机暂停应恢复可撤销");
 
-    // 2. #/me 统一「我的算力」表展示共有算力池，剔除所属池物理机不误报重复行
+    // 2. #/me 瘦身（#756）：页头紧凑摘要展示算力池数，不再渲染重复的「我的算力」表
     const meHtml = page(U, "#/me"); clean(meHtml, "纯池用户 #/me");
-    has(meHtml, "<b>我的算力</b>"); has(meHtml, "GPU 池"); has(meHtml, "pool:gpu");
-    has(meHtml, "共有算力池");
-    ok(!meHtml.includes("srv-p1"), "纯池用户 #/me 不应把所属池物理机误报为额外占用");
+    ok(!meHtml.includes("<b>我的算力</b>"), "纯池用户 #/me 不应再渲染重复的「我的算力」表");
+    has(meHtml, "1 个算力池");
 
     // 3. 管理员人员页展示 u.pools，不再误报「未分配主机」
     const A = accCtx(snap, ADMIN_ME, "#/admin/users");
@@ -1330,27 +1338,24 @@ module.exports = function register(ctx) {
     clean(extEdit, "#736 编辑已有主机");
     ok(!extEdit.includes("data-extmanual"), "编辑已有主机应直接展示表单，不折进新增态手动折叠");
 
-    // 3. 首页引导：0 项目时展示「开始使用」大卡含第 1 步（上手指令）与第 2 步（接入主机 AI 提示词）；有项目且有主机后大卡收起、页底留轻量常驻入口
+    // 3. 首页引导（#756）：0 项目时瘦身为单一步骤卡片（移除第 2 步接入更多主机 AI 框）；有项目且有主机后大卡收起，也不再渲染页底重复的 guide-mini
     const zeroSnap = JSON.parse(JSON.stringify(OVU));
     zeroSnap.projects = [];
     const U0 = accCtx(zeroSnap, {...OWNER_ME, own: []});
     const h0 = page(U0, "#/");
-    clean(h0, "#736 0 项目首页引导");
+    clean(h0, "#756 0 项目首页单卡引导");
     has(h0, "开始使用");
-    has(h0, "第 1 步：装好命令行并登记项目");
-    has(h0, "第 2 步：接入更多主机（可选）");
-    has(h0, "复制接入主机 AI 提示词");
-    has(h0, 'data-drw="#/ext/new">打开接入主机向导</button>');
-    ok(!h0.includes('class="card guide-mini"'), "0 项目已有大卡时不重复显示页底收起条");
-    // 有项目且有可用主机：大卡自动收起，页底保留默认收起的轻量常驻入口
+    has(h0, "复制给 AI 开始上手");
+    has(h0, 'href="#/me">不用 AI，手动安装</a>');
+    has(h0, 'href="#/me/push">设置手机推送</a>');
+    ok(!h0.includes("第 2 步：接入更多主机"), "新普通用户首屏不应再出现第 2 步接入更多主机");
+    ok(!h0.includes('class="card guide-mini"'), "总览页底不应再出现重复的快速指引折叠条");
+    // 有项目且有可用主机：大卡自动收起，且不再保留页底 guide-mini
     const U1 = accCtx(OVU, OWNER_ME);
     const h1 = page(U1, "#/");
-    clean(h1, "#736 有项目首页自动收起引导");
+    clean(h1, "#756 有项目首页自动收起引导");
     ok(!h1.includes("开始使用"), "已有项目且有可用主机后大卡必须自动收起");
-    has(h1, 'class="card guide-mini"');
-    has(h1, '<details class="dfold fold guide-fold" data-fold="guide">');
-    ok(!h1.includes('data-fold="guide" open>'), "页底轻量常驻入口默认收起不占首屏");
-    has(h1, "复制接入主机 AI 提示词");
+    ok(!h1.includes('class="card guide-mini"') && !h1.includes("快速指引"), "总览页底不应再渲染重复的快速指引折叠条");
 
     // 4. Q16/#754 两处常驻新项目入口：总览项目表头（纯文字保留「+ 新项目」）+ 左侧栏项目分组末尾（已有 plus 图标，文案「新项目」避免双加号）
     for (const [label, C] of [["管理员", A], ["普通可写用户", U1]]) {

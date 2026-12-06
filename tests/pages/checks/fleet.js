@@ -1526,11 +1526,10 @@ module.exports = function register(ctx) {
     has(page(U, "#/fleet/people"), "组内人员与账号管理只有管理员看得到");
     page(U, "#/fleet/people/OWNER");
     ok(!run(U, "DKEY"), "普通用户访问 #/fleet/people/OWNER 不得打开人员抽屉");
-    // #/me 收口：统一「我的算力」表，不再重复外部主机卡片墙与 Colab 区块
+    // #/me 收口（#756）：移除重复的「我的算力」表、外部主机卡片墙与 Colab 区块，保留页头紧凑摘要与命令行
     const uMeHtml = page(U, "#/me");
-    clean(uMeHtml, "#448/#723 我的账号收口");
-    ok(!uMeHtml.includes("我的外部主机") && !uMeHtml.includes("我的 Colab"), "#/me 应移除重复的外部主机与 Colab 区块");
-    has(uMeHtml, "<b>我的算力</b>");
+    clean(uMeHtml, "#448/#756 我的账号瘦身");
+    ok(!uMeHtml.includes("我的外部主机") && !uMeHtml.includes("我的 Colab") && !uMeHtml.includes("<b>我的算力</b>"), "#/me 不应再重复渲染外部主机、Colab 或我的算力大表");
     has(uMeHtml, "命令行");
   });
 

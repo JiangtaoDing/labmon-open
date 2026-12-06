@@ -661,18 +661,32 @@ module.exports = function register(ctx) {
     has(tlBeta, "srv-b1 卡 0", "beta 池主机保留");
     ok(!tlBeta.includes("srv-p1 卡 0"), "筛选 beta 池后不显示 alpha 主机");
 
-    // 3. 侧边栏：主机数 > 6 台时按算力池二级折叠（默认收起、保留池内告警红点、选中池内主机自动展开）
+    // 3. 侧边栏（#756）：拆除二级池折叠，全部主机平铺为一级列表（同池相邻在前、池外在后，组间 .nav-sep 分隔），池成员右侧带浅蓝 .nav-pool-tag 胶囊
     const side1 = el(C, "side").innerHTML;
-    clean(side1, "#257 侧边栏");
-    has(side1, 'class="npool fold" data-pfold="side:alpha"', "alpha 池在侧边栏默认收起");
-    has(side1, 'class="ct bad">1</span>', "收起时保留 alpha 池告警红点");
+    clean(side1, "#257/#756 侧边栏平级池胶囊");
+    ok(!side1.includes('class="npool') && !side1.includes('data-pfold="side:'), "侧边栏不得再有二级池折叠 .npool / data-pfold=side");
+    has(side1, 'class="nav-sep"', "多组主机间应有 1px 轻分隔线 .nav-sep");
+    has(side1, 'class="badge b-pool tag-sm nav-pool-tag"', "池成员右侧应有浅蓝池胶囊");
+    has(side1, ">Alpha 池</span>", "多池时侧栏胶囊应显示池名 Alpha 池");
+    has(side1, ">Beta 池</span>", "多池时侧栏胶囊应显示池名 Beta 池");
     has(side1, 'href="#/host/srv-u1"', "未入池主机直接列出");
-    // 点击展开 alpha 池
-    clickOn(C, "[data-pfold]", {pfold: "side:alpha"});
-    has(el(C, "side").innerHTML, 'class="npool" data-pfold="side:alpha"', "点击后侧边栏 alpha 池展开");
-    // 导航到 beta 池主机时，即使未手动展开，beta 池自动展开
-    page(C, "#/host/srv-b2");
-    has(el(C, "side").innerHTML, 'class="npool" data-pfold="side:beta"', "当前路由在 beta 池主机时自动展开 beta 池");
+    ok(side1.indexOf('href="#/host/srv-p1"') < side1.indexOf('href="#/host/srv-u1"'), "同池主机应排在池外主机之前");
+    // 仅 1 个算力池时，侧栏池胶囊克制显示「池」，悬停提示完整所属算力池名
+    const S1Pool = JSON.parse(JSON.stringify(S));
+    S1Pool.hosts = S1Pool.hosts.filter(h => h.pool_id !== "beta");
+    const C1Pool = mkCtx(ovSrc, S1Pool, {hash: "#/", filename: "overview.js"});
+    const side1Pool = el(C1Pool, "side").innerHTML;
+    clean(side1Pool, "#756 单池侧栏胶囊");
+    has(side1Pool, ">池</span>", "仅 1 个算力池时侧栏池胶囊应显示「池」");
+    has(tips(side1Pool), "所属算力池：Alpha 池", "单池侧栏胶囊悬停应显示完整池名");
+    // 无任何主机含 lease_end 时，总览隐藏「最早到期的租期」KPI 卡，网格从 k5 切为 k4
+    const SNoLease = JSON.parse(JSON.stringify(S));
+    for (const h of SNoLease.hosts) delete h.lease_end;
+    const CNoLease = mkCtx(ovSrc, SNoLease, {hash: "#/", filename: "overview.js"});
+    const hNoLease = el(CNoLease, "view").innerHTML;
+    clean(hNoLease, "#756 无租期主机 4 列 KPI");
+    has(hNoLease, 'class="kpis k4"', "无租期主机时 KPI 应切为 k4");
+    ok(!hNoLease.includes("最早到期的租期"), "无租期主机时不应显示「最早到期的租期」KPI 卡");
 
     // 4. 恶意池名转义
     const SE = JSON.parse(JSON.stringify(S));

@@ -159,7 +159,7 @@ function render(how) {
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; frames.hidden = true; TLH = null;
   const html = standbyBar() + lanBar() + (r.kind === "home" ? sessionBar() : "") + (r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "fleet" ? fleetPage() : r.kind === "log" ? logPage(r.f)
-    : r.kind === "me" ? `<div class="account-content">${mePage(r.tab)}</div>` : home());
+    : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home());
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;
     pageScroller().scrollTop = 0;
@@ -332,6 +332,7 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
   if (e.target.matches?.("details[data-extadv]") && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
   if (e.target.matches?.("details[data-extmanual]") && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
+  if (e.target.matches?.("details[data-tokfold]")) ACC.tokOpen = e.target.open;               // 「安全与令牌」手动脚本令牌区开合
   if (e.target.matches?.("details.fold")) {
     const f = ST.get("cardOpen", {}), k = e.target.dataset.fold;
     if (!!f[k] === e.target.open) return;
@@ -394,10 +395,6 @@ document.addEventListener("click", e => {
     const v = pf.dataset.pfold || "", i = v.indexOf(":"), kind = v.slice(0, i), key = v.slice(i + 1);
     if (kind === "tbl") {
       const f = ST.get("tblPoolFold", {}); f[key] = !f[key]; ST.set("tblPoolFold", f);
-      return render("keep");
-    }
-    if (kind === "side" && !document.body.classList.contains("mini")) {
-      const f = ST.get("sidePoolOpen", {}); f[key] = !f[key]; ST.set("sidePoolOpen", f);
       return render("keep");
     }
     return;

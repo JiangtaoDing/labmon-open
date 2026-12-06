@@ -62,7 +62,10 @@ function parsePage(h) {
   const dec = decodeURIComponent;
   if (h === "#/pool") return {kind: "pool"};
   const account = h.match(/^#\/me(?:\/(security|tokens|push))?$/);
-  if (account) return {kind: "me", tab: account[1] || "overview"};
+  if (account) {
+    const raw = account[1] || "overview";
+    return raw === "tokens" ? {kind: "me", tab: "security", openTokens: true} : {kind: "me", tab: raw};
+  }
   const user = h.match(/^#\/admin\/users(?:\/([^/]+)(?:\/(usage))?)?$/);
   if (user) return {kind: "fleet", tab: "people", oldAccount: user[1] ? dec(user[1]) : "", oldUsage: Boolean(user[2])};
   const m = h.match(/^#\/(host|p)\/(.+)$/);
@@ -326,16 +329,21 @@ function navModel(r) {
       sub: D.pool?.error ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : "尚未配置 · 点击管理"});
   }
   if (LIVE) top.push({k: "log", href: "#/log", ico: icon("clock"), label: "记录", on: r.kind === "log", full: "记录：事件、平台操作、配置改动", sub: "事件、平台操作、配置改动"});
+  const sidePoolIds = new Set(D.hosts.map(h => h.pool_id).filter(Boolean));
+  const multiSidePool = sidePoolIds.size > 1;
   const secs = [
     {id: "host", name: "主机", ct: D.hosts.length, empty: "没有在用的主机", items: D.hosts.map(h => {
       const c = hostCaps(h), st = hostState(h, D?.generated), isBorrow = c.tenancy === "borrowed" || !!h.borrow;
       const borTag = isBorrow ? hostTags(h, {only: ["tenancy"], compact: true, now: D?.generated}) : "";
+      const poolLbl = h.pool_id ? (h.pool_label || h.pool_id) : "";
+      const poolTag = poolLbl ? `<span class="badge b-pool tag-sm nav-pool-tag" ${tip(`所属算力池：${poolLbl}`)}>${esc(multiSidePool ? poolLbl : "池")}</span>` : "";
       const borNote = h.borrow ? ` · 借自 ${h.borrow.holder || "?"}` : "";
+      const poolNote = poolLbl ? ` · 算力池 ${poolLbl}` : "";
       return {id: h.id, href: `#/host/${encodeURIComponent(h.id)}`, on: r.kind === "host" && r.id === h.id,
         ico: `<span class="hico">${icon(c.link === "push" ? "cloud" : "server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`,
-        label: h.label, tag: borTag, bad: hal(h), ab: short(h.label),
-        full: `${h.label}（${st.label}${st.detail && st.detail !== st.label ? ` · ${st.detail}` : ""}）：运行 ${jobsOf(h).length}，等待 ${(h.status?.waiting || []).length}${borNote}${hal(h) ? `，${hal(h)} 条告警` : ""}`,
-        sub: `${st.label}${borNote} · 运行 ${jobsOf(h).length} · 等待 ${(h.status?.waiting || []).length}`};
+        label: h.label, tag: [borTag, poolTag].filter(Boolean).join(""), bad: hal(h), ab: short(h.label),
+        full: `${h.label}（${st.label}${st.detail && st.detail !== st.label ? ` · ${st.detail}` : ""}）：运行 ${jobsOf(h).length}，等待 ${(h.status?.waiting || []).length}${poolNote}${borNote}${hal(h) ? `，${hal(h)} 条告警` : ""}`,
+        sub: `${st.label}${poolNote}${borNote} · 运行 ${jobsOf(h).length} · 等待 ${(h.status?.waiting || []).length}`};
     })},
     {id: "proj", name: "项目", ct: D.projects.length, empty: "没有项目", items: D.projects.map(p => ({id: p.id, href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
       ico: `<span class="av" style="background:${color(p.id)};color:${inkOn(D.colors[p.id])}">${esc(abbr(p.id))}</span>`, label: p.title || p.id, bad: p.alerts || 0,
@@ -356,7 +364,7 @@ function navModel(r) {
   if (canAddHost) {
     manageItems.push({k: "manage:add", href: "#/ext/new", drw: "#/ext/new", ico: icon("plus"), label: "接入主机", ab: "接入",
       on: r.drw?.k === "ext" && !r.drw.id, bad: 0,
-      full: "接入主机（自有机器 / 外租机 / 个人电脑 / 出站 Agent）", sub: "固定机 / 外租机 / 本机"});
+      full: "接入主机", sub: "个人电脑 / 外部服务器"});
   }
   if (selfView) {
     if (nSrv) {
@@ -391,7 +399,8 @@ function navModel(r) {
   }
   secs.push({id: "manage", name: "接入与管理", ct: nSrv || "", sep: true, items: manageItems});
   const me = LIVE && ME ? {k: "me", href: "#/me", ico: accAv(ME.name, " nv"), label: ME.name, ab: "我", on: r.kind === "me", cls: "me",
-    full: `我的账号：${ME.name}（${ME.role_name}，从${ME.entry_name}来）`, sub: `${ME.role_name} · ${ME.entry_name} · 口令、令牌、登录的浏览器`} : null;
+    full: ME.admin ? `我的账号：${ME.name}（${ME.role_name}，从${ME.entry_name}来）` : `我的账号：${ME.name}（${ME.role_name}）`,
+    sub: ME.admin ? `${ME.role_name} · ${ME.entry_name}` : ME.role_name} : null;
   return {top, secs, me, alN, flN};
 }
 // 项目段末尾的「已归档 N 个」（有归档的项目时才有）：打开已归档的抽屉，在那里恢复（#97）
@@ -429,23 +438,15 @@ function side(r, nm = navModel(r)) {
     aria-expanded="${!fold[id]}">${icon("chev")}${name}<span class="ct">${n}</span></div><div class="grp">${body}</div>`;
   const item = x => `<a class="nav ${x.on ? "on" : ""}${x.cls ? " " + x.cls : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""} ${mini ? tip(x.full || x.label) : ""}>
     ${x.ico}<span class="lbl">${esc(x.label)}</span>${x.tag ? `<span class="nav-tag">${x.tag}</span>` : ""}${x.ab ? `<span class="ab">${esc(x.ab)}</span>` : ""}${x.bad ? `<span class="ct bad">${x.bad}</span>` : ""}</a>`;
-  // 侧边栏「主机」区在主机数 > 6 且存在算力池主机时按池二级折叠（同池默认收起、当前主机所在池自动展开、收起时保留告警红点）
+  // 侧边栏「主机」区统一平铺为一级列表（#756）：复用 groupHostsByPool 让同池主机相邻在前、池外主机在后，组间用极淡 1px 分隔线轻微区隔
   const hostBody = g => {
     if (!g.items.length) return `<div class="nav" style="cursor:default;color:var(--side-mut)"><span class="lbl">${g.empty}</span></div>`;
-    const groups = D.hosts.length > 6 ? groupHostsByPool(D.hosts) : [];
-    if (!groups.some(pg => pg.pool)) return g.items.map(item).join("");
-    const byHref = new Map(g.items.map(x => [x.href, x])), pOpen = ST.get("sidePoolOpen", {});
-    return groups.map(pg => {
-      const xs = pg.hosts.map(h => byHref.get(`#/host/${encodeURIComponent(h.id)}`)).filter(Boolean);
-      if (!pg.pool) return xs.map(item).join("");
-      const open = !!pOpen[pg.id] || xs.some(x => x.on);
-      const bad = xs.reduce((a, x) => a + (x.bad || 0), 0);
-      return `<div class="npool${open ? "" : " fold"}" data-pfold="side:${esc(pg.id)}" role="button" tabindex="0" aria-expanded="${open}" `
-        + `${tip(`算力池：${pg.label}（${xs.length} 台${bad ? `，${bad} 条告警` : ""}）`)}>`
-        + `${icon("chev")}<span class="lbl">${esc(pg.label)}</span>`
-        + `${bad ? `<span class="ct bad">${bad}</span>` : `<span class="ct">${xs.length}</span>`}</div>`
-        + `<div class="npool-grp">${xs.map(item).join("")}</div>`;
-    }).join("");
+    const rawGroups = groupHostsByPool(D.hosts);
+    if (!rawGroups.some(pg => pg.pool)) return g.items.map(item).join("");
+    const groups = [...rawGroups.filter(pg => pg.pool), ...rawGroups.filter(pg => !pg.pool)];
+    const byHref = new Map(g.items.map(x => [x.href, x]));
+    const chunks = groups.map(pg => pg.hosts.map(h => byHref.get(`#/host/${encodeURIComponent(h.id)}`)).filter(Boolean).map(item).join("")).filter(Boolean);
+    return chunks.join('<div class="nav-sep" role="separator"></div>');
   };
   let s = `<div class="brand-bar"><a class="brand" href="#/" aria-label="labmon 工作台">${LOGO()}<span class="lbl"><b>labmon</b><small>调度与实验工作台</small></span></a>`
     + `<button type="button" class="side-tgl" data-side title="${mini ? "展开侧边栏（[）" : "收起侧边栏（[）"}" aria-label="${mini ? "展开侧边栏" : "收起侧边栏"}">${icon(mini ? "expand" : "collapse")}</button></div>`;

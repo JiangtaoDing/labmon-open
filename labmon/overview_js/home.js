@@ -306,7 +306,7 @@ function home() {
   const noHostMsg = !myHosts().length && poolAllReturned
     ? `<p>你所属的共有算力池当前暂无在用主机（池内主机均已归还或暂未上线）：可在<a href="#/pool">算力池</a>查看状态，或联系管理员补充池内主机。</p>`
     : !noHost ? "" : optOutN
-    ? `<p>你名下有 ${optOutN} 台服务器当前处于仅监控状态：可在<a href="#/fleet">平台服务器</a>或<a href="#/me">我的账号</a>一键重新接入本人调度，也可请管理员分配其他主机或加入共有算力池。</p>`
+    ? `<p>你名下有 ${optOutN} 台服务器当前处于仅监控状态：可在<a href="#/fleet">平台服务器</a>一键重新接入本人调度，也可请管理员分配其他主机或加入共有算力池。</p>`
     : fleetN
     ? `<p>你名下有 ${fleetN} 台组内服务器（当前暂未接入调度，可在<a href="#/fleet">平台服务器</a>查看）：开机并空闲后会自动接入本人调度，也可请管理员分配主机或加入共有算力池。</p>`
     : `<p>你的账号还没有能用的主机：请管理员${esc(ONBOARD.hosts)}。</p>`;
@@ -315,33 +315,17 @@ function home() {
     fleetN ? `<a class="btn mini-btn" href="#/fleet">前往平台服务器</a>` : "",
     ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "",
   ].filter(Boolean).join(" ");
-  const homeBase = _boardBaseUrl();
-  const hostAiPrompt = aiOnboardPrompt(homeBase, ME?.entry, {kind: "host", scene: "auto"});
-  const setupPrompt = aiOnboardPrompt(homeBase, ME?.entry);
-  const canAddHostBtn = LIVE && ME && (ME.admin ? canOps() : ME.write);
-  const hostStepHtml = canAddHostBtn ? `<div class="onboard-step">
-    <div class="onboard-step-hd"><b>第 2 步：接入更多主机（可选）</b><span class="sm mut">个人电脑 / 外部服务器</span></div>
-    ${aiPromptBox({
-      prompt: hostAiPrompt,
-      copyLabel: "复制接入主机 AI 提示词",
-      previewLabel: "预览接入主机 AI 提示词（不含口令、令牌或私钥）",
-      desc: "除了管理员分配的服务器和算力池，也可以把个人电脑或外部服务器（临时租借 / 固定服务器）接入统一看板（Google Colab 会在实验会话里按需自动调用，无需在此接入）。复制提示词发给 AI 助手，它会先逐项向你确认信息再自动完成接入：",
-      previewOpen: false,
-      showNever: false,
-      extraActs: `<button type="button" class="btn mini-btn" data-drw="#/ext/new">打开接入主机向导</button>`,
-    })}
-  </div>` : "";
-  const noProjHtml = D.projects.length ? "" : `<div class="onboard-step">
-    <div class="onboard-step-hd"><b>第 1 步：装好命令行并登记项目</b></div>
-    <p>名下还没有项目。还没拿到的话，先向管理员要${esc(ONBOARD.ssh)}。</p>
-    <p>然后交给 AI 助手：</p>${onboardList(ONBOARD.ai, "ol")}
+  const setupPrompt = aiOnboardPrompt(_boardBaseUrl(), ME?.entry);
+  const noProjHtml = D.projects.length ? "" : `<div class="onboard-single">
+    <p>名下还没有项目。把下方指令发给 AI 助手，即可完成安装、登录并跑起第一个实验（如使用实验室 SSH 服务器，再按 AI 提示确认 SSH 登录）：</p>
+    ${onboardList(ONBOARD.ai, "ol")}
     <p class="sm mut">${esc(ONBOARD.never)}</p>
-    <div class="row wrap" style="gap:8px;margin-top:6px">
-      <button type="button" class="btn pri mini-btn" data-copy="${esc(setupPrompt)}">复制给 AI 的上手指令</button>
+    <div class="row wrap" style="gap:8px;margin-top:8px">
+      <button type="button" class="btn pri mini-btn" data-copy="${esc(setupPrompt)}">复制给 AI 开始上手</button>
       <a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>
       <a class="btn mini-btn" href="#/me/push">设置手机推送</a>
     </div>
-  </div>${hostStepHtml}`;
+  </div>`;
   const intro = LIVE && ME && !ME.admin && (!D.projects.length || noHost || (!myHosts().length && poolAllReturned)) ? dSec("开始使用", `
     ${noHostMsg}
     ${noHostActs ? `<div class="row wrap" style="gap:8px;margin:6px 0">${noHostActs}</div>` : ""}
@@ -361,10 +345,11 @@ function home() {
   const mk = D.projects.flatMap(p => (p.markers || []).map(m => ({...m, p}))).filter(m => m.ts > now).sort((a, b) => a.ts - b.ts)[0];   // 几个项目时写明是谁的
   const na = al.length + fal.length + pal.length;
   const selfView = LIVE && ME && !ME.admin, fLbl = selfView ? (D.fleet ? "我的服务器" : "共享盘") : "组内", fHref = selfView && !D.fleet ? "#/fleet/disk" : "#/fleet";
-  let s = intro + `<div class="kpis k5">
+  const hasLease = !!lease;
+  let s = intro + `<div class="kpis ${hasLease ? "k5" : "k4"}">
     <div class="kpi"><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
     <div class="kpi"><div class="k">显存</div><div class="v">${pct(gUsed, gTot) ?? "—"}<small>%</small></div><div class="s">${mb2g(gUsed)} / ${mb2g(gTot)} GiB，${gu.length} 张卡${U.v != null ? `，<span ${tip(U.tip)}>${U.span}利用率 ${U.big}</span>` : ""}</div></div>
-    <div class="kpi"><div class="k">最早到期的租期</div><div class="v">${lease ? leaseHtml(lease.lease_end) : "—"}</div><div class="s">${lease ? `${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期` : "没有登记租期"}</div></div>
+    ${hasLease ? `<div class="kpi"><div class="k">最早到期的租期</div><div class="v">${leaseHtml(lease.lease_end)}</div><div class="s">${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期</div></div>` : ""}
     <div class="kpi"><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
     <div class="kpi"><div class="k">告警</div><div class="v" style="color:${na ? "var(--bad)" : "var(--ok)"}">${na}<small> 条</small></div><div class="s">${na ? (fal.length || pal.length ? "含" + [fal.length ? `${fLbl} ${fal.length} 条` : "", pal.length ? `项目 ${pal.length} 条` : ""].filter(Boolean).join("、") + "，" : "") + "见下方" : `${D.hosts.filter(h => h.worker_up).length} / ${D.hosts.length} 台 worker 在跑`}</div></div></div>`;
   if (na) {
@@ -441,19 +426,6 @@ function home() {
     {id: "done", name: "最近跑完", note: d.length ? `${ts(d[0].t1)} ${esc(d[0].name || "")}` : "无", body: () => doneTable(d, true)},
     {id: "events", name: "事件", note: recNote({}, 20), body: () => recSlice({}, 20)},
     {id: "ovr", name: "临时指令", note: ovr.length ? `${ovr.length} 条` : "无", body: () => ovrTable(ovr, true)}]);
-  // 用户已有项目后「开始使用」大卡自动收起，仅在页底保留不占首屏的轻量常驻入口（#690 U3b / Q15）
-  if (LIVE && ME && !intro && D.projects.length && (canAddHostBtn || canNewProject())) {
-    const guideOpen = !!ST.get("cardOpen", {}).guide;
-    s += `<section class="card guide-mini"><details class="dfold fold guide-fold" data-fold="guide"${guideOpen ? " open" : ""}>
-      <summary class="guide-sum"><b>快速指引</b><span class="sm mut">接入新主机、登记新项目与 AI 提示词（已收起，不占首屏）</span></summary>
-      <div class="guide-body row wrap" style="gap:8px;margin-top:8px">
-        ${canAddHostBtn ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">接入主机</button><button type="button" class="btn mini-btn" data-copy="${esc(hostAiPrompt)}">复制接入主机 AI 提示词</button>` : ""}
-        ${canNewProject() ? `<button type="button" class="btn mini-btn" data-drw="#/project/new">+ 新项目</button>` : ""}
-        <button type="button" class="btn mini-btn" data-copy="${esc(setupPrompt)}">复制给 AI 的上手指令</button>
-        <a class="btn mini-btn" href="#/help/quickstart">使用说明</a>
-      </div>
-    </details></section>`;
-  }
   return s;
 }
 
