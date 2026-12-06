@@ -1197,7 +1197,7 @@ def _state_dir_dup_alerts(snap: dict, work: dict) -> None:
     hcfg = work["hcfg"]
     by_dir: dict[tuple[tuple, str], dict[str, dict]] = {}
     for ln in snap["lanes"]:
-        if ln.get("returned") or ln.get("ephemeral") or not ln.get("state_dir"):
+        if ln.get("returned") or ln.get("type") == "ephemeral" or not ln.get("state_dir"):
             continue
         hid = ln.get("host") or ""
         hc = hcfg.get(hid)

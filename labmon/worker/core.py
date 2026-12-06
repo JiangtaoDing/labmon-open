@@ -157,8 +157,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.ka_why = "不接管保活（Windows 独立主机）" if _OS.is_windows() else "不接管保活（自动接入的组员服务器）"
         self.ka_ev = os.path.join(keepalive_demo, "keepalive", "events.log") if keepalive_demo else None   # ka.sh 记的停启与调用者
 
-    def is_standalone(self):
-        """当前 worker 是否运行在独立主机模式（环境变量 LABMON_STANDALONE=1、构造参数或 sched.json 下发）。"""
+    def local_home(self):
+        """当前 worker 是否运行在本机独立盘模式（环境变量 LABMON_STANDALONE=1、构造参数或 sched.json 下发）。"""
         return bool(getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False))
 
     def shared_root(self):
@@ -1002,7 +1002,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             elif not state_ok and not gs and not j.get("void") and not sq and not oom:
                 # 状态目录已被删除（孤儿接管或运行中途被删）：写不了 .rc 无法得知退出码，不重建已删目录、不误记失败，正常释放记账并记录结束（#310）
                 shutil.rmtree(_Q.scratch_dir(j["project"], name), ignore_errors=True)
-                (self.wdisk if self.is_standalone() and self.wdisk else self.ldisk).hint(os.path.dirname(_Q.scratch_dir(j["project"], name)))
+                (self.wdisk if self.local_home() and self.wdisk else self.ldisk).hint(os.path.dirname(_Q.scratch_dir(j["project"], name)))
                 self.event("end", "结束 %s（状态目录已删除，退出码未知，%d 分钟）" % (name, int(mins)), name=name, project=j["project"])
             else:
                 failed = True
@@ -1108,7 +1108,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.publish(j)
         sd = _Q.scratch_dir(j["project"], j["name"])
         shutil.rmtree(sd, ignore_errors=True)   # 失败的留着查
-        (self.wdisk if self.is_standalone() and self.wdisk else self.ldisk).hint(os.path.dirname(sd))      # 本地盘上这个项目的单格临时少了一份
+        (self.wdisk if self.local_home() and self.wdisk else self.ldisk).hint(os.path.dirname(sd))      # 本地盘上这个项目的单格临时少了一份
 
     def usage_rec(self, j, rc, oom, requeue):
         """一个结束了的任务的用量行（usage.jsonl 的一行，finish 与没开跑就跟着记失败的成组成员 gang_fail_unstarted 共用）：
@@ -1484,7 +1484,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.info = h
         for d in h.get("disk") or []:
             if isinstance(d, dict):
-                d["kind"] = "local" if self.is_standalone() else "shared"
+                d["kind"] = "local" if self.local_home() else "shared"
         extra = self.other_cpu(jobs, h, t)
         # 保活整棵进程树（DataLoader 等子进程也持着内存、占着核，只算 GPU 进程本身会把它们算到对方头上，#29）：
         # 内存扣各进程 PSS 之和（组内探针 fleet.analyze 同一口径），CPU 扣这一段里的核数。根是这一轮认作保活的 GPU 进程：ka.sh 管的（owner keepalive），
@@ -1630,7 +1630,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         域（#671 B4）按项目列：这台在哪些项目的可用算力里（自用主机，或借给这个项目的），就领这些项目在域里的共享清单。
         独立主机不领；借来的主机与域只认带项目名单的来源（不放行名单之外的项目）。pol 是这一轮已读好的调度设置（write_status 传入；policy() 会重读 sched.json 并重设配额）。"""
         pol = self.policy() if pol is None else pol
-        if self.is_standalone():
+        if self.local_home():
             return []
         if "claim" not in pol:                    # 兼容：2026-12-04 以前的看板只写 pool（池内成员领自己池的）；看板按新代码写过一轮就不再产生，2026-12-18 可删
             pid = pol.get("pool")
@@ -2251,7 +2251,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.local = {"t": now, "jobs": sorted(_Q.local_deps([q for q in queues if not q.get("sleeping")], _C.DATA_ROOT, self.qenv), key=lambda r: r["heal"])[:40]}
             except Exception as e:  # noqa: BLE001 — 统计出错不能拖垮调度
                 self.wlog("统计本地依赖出错：%r" % e)
-        if self.is_standalone():
+        if self.local_home():
             def work():
                 if self.wdisk is None:
                     self.wdisk = _D.WorkDisk(self.host)
@@ -2285,7 +2285,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """有清单任务跑完（各主机的 usage.jsonl，load_hist 读的；成败都算；跳过看板转送的 shared_hist）：它的项目目录下的单位尽快重扫（Disk.hint）。
         看板拿跑完那次重扫与开跑前的扫描之差算任务写入量（disk.project_storage 的 jobs，#53）。只有拿着租约的那台有索引，hint 才起作用；
         只认近一小时结束的（worker 重启后不把一天的旧记录都重扫一遍），已提前过的不再提前。没拿着租约时不记“提前过”，接手（读进新索引）后重新看近一小时的。"""
-        d = self.wdisk if self.is_standalone() else self.disk
+        d = self.wdisk if self.local_home() else self.disk
         if not (d and d.mine and d.ix is not None):
             return
         if self.hint_ix is not d.ix:
@@ -2307,7 +2307,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def scan_chain(self, now):
         """主循环拍与拍之间（每 0.5 秒）调：哪个扫描者的线程做完了一件，就马上收结果、开下一件，不等下一拍（#153）。
         开下一件照样经 step 的 defer（共享盘慢时让路）；限速按扫描者合起来算（Pace 的 rate）。"""
-        pairs = (("工作盘", self.wdisk),) if self.is_standalone() else (("本地盘", self.ldisk), ("共享盘", self.disk))
+        pairs = (("工作盘", self.wdisk),) if self.local_home() else (("本地盘", self.ldisk), ("共享盘", self.disk))
         for name, d in pairs:
             if d and d.job and not d.job[0].is_alive():
                 self.disk_do(name, lambda d=d: d.step(now, self.io_yield))
@@ -2328,9 +2328,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.cpu_hints(S, u10)
         hits = [round(t) for t in self.ka_hits if t > now - _K.FIGHT_S]   # 近 FIGHT_S 秒保活被拉起的时刻（kafight，重启后 load_prev 找回）
         _C.write(self.p.status, json.dumps({
-            "t": _C.time.time(), "pid": os.getpid(), "host": self.host, "standalone": self.is_standalone(), "info": self.info, "gpu_procs": self.gprocs,
+            "t": _C.time.time(), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": self.info, "gpu_procs": self.gprocs,
             "gate": {"on": self.gate, "at": _C.GATE},
-            "disk_gate": self.disk_gate if (self.is_standalone() or (self.disk_gate or {}).get("on") or (self.disk_gate or {}).get("stop_gb") or (self.disk_gate or {}).get("quota_gb")) else None,
+            "disk_gate": self.disk_gate if (self.local_home() or (self.disk_gate or {}).get("on") or (self.disk_gate or {}).get("stop_gb") or (self.disk_gate or {}).get("quota_gb")) else None,
             "limits": limits, "overrides": self.ovr, "local": self.local, "storage": self.storage,
             "voided": self.voided,
             "kafight": dict(self.fight, n=len(hits), hits=hits) if hits else None,

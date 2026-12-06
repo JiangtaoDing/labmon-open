@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 
+from . import caps as CP
 from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
@@ -887,7 +888,7 @@ def _wake_member_hosts(acct: str) -> None:
     try:
         from . import overview as O
         for h in user_hosts():
-            if h.get("member_auto") and acct.lower() in host_users(h):
+            if CP.host_caps(h).source == "member" and acct.lower() in host_users(h):
                 hid = str(h["id"])
                 O.clear_relaunch(hid)
                 O.clear_sent(hid)
@@ -1071,7 +1072,7 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
         if d["users"][k].get("role") == "admin" and _admins(d) == [k]:
             raise Denied(409, f"{k} 是最后一个管理员，删不掉：先把别人设为管理员")
         try:
-            auto_hosts = [host_defaults(h) for h in user_hosts() if h.get("member_auto") and k.lower() in host_users(h)]
+            auto_hosts = [host_defaults(h) for h in user_hosts() if CP.host_caps(h).source == "member" and k.lower() in host_users(h)]
         except ConfigError:
             auto_hosts = []
         from . import ephemeral as EP
@@ -1149,7 +1150,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                     "sessions": sorted(ss, key=lambda x: -(x["seen"] or 0)), "tokens": sorted(ts, key=lambda x: -(x["t"] or 0)),
                     # 能用的主机（主机清单 [[hosts]] 里列着这人的，#167/#479/#481；排除所有个人主机与自动接入组员服务器，避免暴露私有机或分配保存时误改他人共享）
                     "hosts": [str(h["id"]) for h in hs if not is_personal_host(h) and k.lower() in host_users(h)] if u.get("role") != "admin" else None,
-                    "member_hosts": [str(h["id"]) for h in hs if h.get("member_auto") and k.lower() in host_users(h)],
+                    "member_hosts": [str(h["id"]) for h in hs if CP.host_caps(h).source == "member" and k.lower() in host_users(h)],
                     "pools": list(PO.user_pools(u_ident, pm)),
                     "projects": sorted(p for p, o in owners.items() if o == k),
                     "archived": sorted(arch_by_owner.get(k, []), key=lambda x: x["id"])})
@@ -1280,7 +1281,7 @@ def access(who: Ident, snap: dict | None = None) -> Access:
         pool_hosts = set()
     snap = snapshot() if snap is None else snap
     lanes = {str(ln.get("host")) for p in (snap or {}).get("projects") or [] if p.get("id") in projects for ln in p.get("lanes") or [] if ln.get("host")}
-    ephs = {str(h["id"]) for h in (snap or {}).get("hosts") or [] if h.get("ephemeral") and h.get("project") in projects}
+    ephs = {str(h["id"]) for h in (snap or {}).get("hosts") or [] if CP.caps_of_entry(h).source == "ephemeral" and h.get("project") in projects}
     return Access(projects, allowed, allowed | pool_hosts | lanes | ephs)
 
 
@@ -1314,10 +1315,10 @@ USER_EXT_HOSTS = 3      # 普通用户名下私有外部主机的数量上限（
 
 def is_external_host(h: dict | None) -> bool:
     """是否属于可经外部主机接口管理的非 SCM / 非借用 / 非自动接入组员主机（唯一判定）。"""
-    if not h or h.get("borrow") or h.get("member_auto") or h.get("platform_job") or h.get("platform") or h.get("platform_pool") or h.get("platform_holder"):
+    if not h or h.get("borrow") or h.get("platform_job") or h.get("platform") or h.get("platform_pool") or h.get("platform_holder"):
         return False
-    from .config import host_platform, is_standalone
-    return host_platform(h) != "scm" and is_standalone(h)
+    c = CP.host_caps(h)
+    return c.source not in ("member", "guest", "ephemeral") and c.platform_ops != "scm" and c.home[0] == "local"
 
 
 def can_manage_host(who: Ident | None, h: dict | None) -> bool:
@@ -1496,7 +1497,7 @@ def _admin_hidden_hosts(who: Ident, snap: dict | None, adm_projs: set[str]) -> s
         if not isinstance(h, dict) or not h.get("id"):
             continue
         hid = str(h["id"])
-        if h.get("ephemeral") and h.get("project") not in adm_projs:
+        if CP.caps_of_entry(h).source == "ephemeral" and h.get("project") not in adm_projs:
             hidden.add(hid)
         elif hid not in cfg_by_id and is_other_private_host(h, who):
             hidden.add(hid)
@@ -2286,7 +2287,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
     priv_queued: dict[str, int] = {}
     priv_waiting: dict[str, int] = {}
     for h in snap.get("hosts") or []:
-        if not isinstance(h, dict) or not h.get("id") or str(h["id"]) in detail_hosts or h.get("ephemeral"):
+        if not isinstance(h, dict) or not h.get("id") or str(h["id"]) in detail_hosts or CP.caps_of_entry(h).source == "ephemeral":
             continue
         st = h.get("status")
         if not isinstance(st, dict):

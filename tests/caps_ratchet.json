@@ -14,55 +14,12 @@
     "isColabHost"
   ],
   "files": {
-    "labmon/agent.py": {
-      "member_auto": 1
-    },
-    "labmon/api.py": {
-      ".get(\"ephemeral\")": 5,
-      "is_standalone(": 6
-    },
-    "labmon/borrow.py": {
-      "member_auto": 2
-    },
-    "labmon/colab_launch.py": {
-      ".get(\"ephemeral\")": 1
-    },
-    "labmon/collect.py": {
-      ".get(\"ephemeral\")": 1
-    },
     "labmon/common.js": {
       "h.ephemeral": 1,
       "isColabHost": 2
     },
-    "labmon/depchain.py": {
-      ".get(\"ephemeral\")": 1
-    },
-    "labmon/disk.py": {
-      "is_standalone(": 3
-    },
-    "labmon/ephemeral.py": {
-      ".get(\"ephemeral\")": 1
-    },
-    "labmon/exthost.py": {
-      "is_agent(": 6,
-      "member_auto": 1
-    },
-    "labmon/fleetboot.py": {
-      "member_auto": 1
-    },
-    "labmon/fleetops.py": {
-      "member_auto": 1
-    },
-    "labmon/lease.py": {
-      "is_agent(": 1,
-      "is_standalone(": 1,
-      "member_auto": 1
-    },
     "labmon/overview.py": {
-      ".get(\"ephemeral\")": 3,
-      "is_agent(": 6,
-      "is_standalone(": 12,
-      "member_auto": 15
+      "member_auto": 1
     },
     "labmon/overview_js/account.js": {
       "isColabHost": 2
@@ -98,30 +55,7 @@
       "isColabHost": 1
     },
     "labmon/pool.py": {
-      ".get(\"ephemeral\")": 3,
-      "is_agent(": 3,
-      "is_standalone(": 3,
-      "member_auto": 3
-    },
-    "labmon/projects.py": {
-      ".get(\"ephemeral\")": 1
-    },
-    "labmon/serve.py": {
-      "is_standalone(": 3
-    },
-    "labmon/users.py": {
-      ".get(\"ephemeral\")": 3,
-      "is_standalone(": 1,
-      "member_auto": 4
-    },
-    "labmon/worker/core.py": {
-      "is_standalone(": 10
-    },
-    "labmon/worker/deps.py": {
-      "is_standalone(": 2
-    },
-    "labmon/worker/sched.py": {
-      "is_standalone(": 4
+      "member_auto": 1
     }
   }
 }

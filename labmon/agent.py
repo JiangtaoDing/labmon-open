@@ -823,7 +823,6 @@ def _host_cfg_payload(h: dict) -> dict:
         "disk_stop_gb": h.get("disk_stop_gb"),
         "disk_quota_gb": h.get("disk_quota_gb"),
         "ka_bin": h.get("ka_bin"),
-        "member_auto": caps.source == "member",
         "member_restrict": restrict_projects,
         "restrict_projects": restrict_projects,
         "worker_env": wenv,

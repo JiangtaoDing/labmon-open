@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from . import caps as CP
 from .config import ConfigError, active_hosts, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
 from .worker.common import GUEST_STUCK_S
@@ -96,7 +97,7 @@ def dep_chain_wakes(hosts: list[dict], t: float, *,
     scope_cache: dict[str, dict] = {}
 
     for e in hosts:
-        if e.get("ephemeral") or e.get("lan_off"):
+        if CP.caps_of_entry(e).source == "ephemeral" or e.get("lan_off"):
             continue
         hid, st = e["id"], e.get("status") or {}
         run_set = {(j.get("root"), j.get("queue"), j.get("name")) for j in st.get("running") or []}
@@ -196,7 +197,7 @@ def dep_chain_wakes(hosts: list[dict], t: float, *,
             continue
         top = [f"{label.get(e['id'], e['id'])}" + (f"（空 {ic} 卡）" if ic > 0 else "（空闲）") for e, ic in avail[:3]]
         first = avail[0][0]
-        entry = pool_target.get(str(first["id"])) or (first["id"] if first.get("standalone") else DOMAIN)
+        entry = pool_target.get(str(first["id"])) or (first["id"] if CP.caps_of_entry(first).home[0] == "local" else DOMAIN)
         for proj, ns in sorted(by_proj.items()):
             hint = (f"集群仍有空闲主机：{'、'.join(top)}；建议把 {up['name']} 拆进共享清单由空着的主机认领"
                     f"（labmon queue new {entry} 新清单.txt --env-from {up['queue']} --root {up['root']} --project {up['proj']}，"

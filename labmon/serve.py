@@ -108,6 +108,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from . import agent as AG
 from . import backup as BK
 from . import borrow as B
+from . import caps as CP
 from . import collect as C
 from . import deploy as DP
 from . import disk as DK
@@ -137,7 +138,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       log_events, project_host_events, records, records_sig, report, report_headers, tell, triage_report)
@@ -1428,7 +1429,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     hc_t = _hcfg(hid_t)
                     t_home = hc_t.get("worker_home") if hc_t else None
-                    t_sa = bool(hc_t and is_standalone(hc_t))
+                    t_sa = bool(hc_t and CP.host_caps(hc_t).home[0] == "local")
                 try:
                     QCTL.check_cross_project(root_t, jobs_t, pid_t, snap_t, home=t_home, host=hid_t, standalone=t_sa)
                 except QCTL.QueueError as e:
@@ -3472,7 +3473,7 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
             if frm and frm != to:
                 frm_h = known.get(frm)
                 frm_dom = _domain(frm, it)
-                if (to_h and is_standalone(to_h)) or (frm_h and is_standalone(frm_h)):
+                if (to_h and CP.host_caps(to_h).home[0] == "local") or (frm_h and CP.host_caps(frm_h).home[0] == "local"):
                     raise ConfigError(f"不能跨独立主机搬登记（{frm} 与 {to} 不共享 worker 目录）")
                 if frm_dom and to_dom and frm_dom != to_dom:
                     raise ConfigError(f"不能跨不同 worker 目录搬登记（{frm} 与 {to} 不在同一块共享盘）")

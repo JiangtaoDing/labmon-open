@@ -594,7 +594,7 @@ def project_host_for_owner(h: dict, owner=None) -> dict:
     return out
 
 
-def stopped_blocks_relaunch(stopped: str | None, *, member_auto: bool = False) -> bool:
+def stopped_blocks_relaunch(stopped: str | None, *, is_member: bool = False) -> bool:
     """hosts/<id>/stopped 标记是否应阻止看板自动拉起 worker（唯一实现，#236）：
     - 空值或 auto:*（切仅监控 / 删账号 / 借用归还等生命周期停机）：不阻断自动拉起；
     - manual:*（手动 labmon worker stop 写入）：一律阻断自动拉起；
@@ -605,7 +605,7 @@ def stopped_blocks_relaunch(stopped: str | None, *, member_auto: bool = False) -
         return False
     if s.startswith("manual:"):
         return True
-    return not member_auto
+    return not is_member
 
 
 def worker_on(h: dict | None) -> bool:
@@ -643,7 +643,7 @@ def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_
     if h.get("status_error"):
         return {"can_relaunch": False, "blocked": True, "code": "status_error", "why": f"worker 状态文件异常（{h['status_error']}），暂不自动拉起"}
     stopped = h.get("stopped")
-    if stopped_blocks_relaunch(stopped, member_auto=is_ma):
+    if stopped_blocks_relaunch(stopped, is_member=is_ma):
         ts_txt = str(stopped).strip()
         if ts_txt.startswith("manual:"):
             ts_txt = ts_txt[len("manual:"):].strip()

@@ -13,6 +13,7 @@ import posixpath
 import time
 from pathlib import Path
 
+from . import caps as CP
 from . import config as CF
 from . import health as HL
 from . import lease as LS
@@ -85,7 +86,7 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
         out.append({"pool": hp["id"], "projects": _member_projects(hp, regs)})
     elif borrow and not returning and CLAIM_CAP in (caps or ()):
         out += _borrow_sources(hid, bfor, CF.home_key(h), pool_map, regs, scope)
-    if DOMAIN_CAP in (caps or ()) and not CF.is_agent(h) and not (borrow and returning):
+    if DOMAIN_CAP in (caps or ()) and CP.host_caps(h).link != "agent" and not (borrow and returning):
         ps = sorted(p for p in domain_projects(regs, CF.home_key(h)) if hid in (scope(p).get("static_hosts") or ())
                     or (borrow and (bfor is None or p in bfor) and hid in (scope(p).get("borrowed_hosts") or ())))
         if ps:
@@ -95,7 +96,7 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
 
 def may_claim(h: dict) -> bool:
     """这台可能从共享清单认领行吗（claim_sources 的前置条件，tick 的失联跟踪同一口径，#671）：独立主机、组员自动接入的不领，别的（池内、自用、借来）都可能领。"""
-    return not (CF.is_standalone(h) or h.get("member_auto"))
+    return CP.host_caps(h).claim
 
 
 def domain_projects(regs: list[dict] | None, hk: tuple) -> set[str]:
@@ -111,7 +112,7 @@ def domain_hosts(project: str, *, scope: dict | None = None, home: str | None = 
     sc = scope or PJ.compute_scope(project)
     ids = set(sc.get("static_hosts") or ()) | set(sc.get("borrowed_hosts") or ())
     hk = _dom_key(home) if home else None
-    return [h for h in CF.active_hosts() if str(h["id"]) in ids and not CF.is_standalone(h) and not CF.is_agent(h) and not h.get("member_auto")
+    return [h for h in CF.active_hosts() if str(h["id"]) in ids and CP.host_caps(h).claim
             and (hk is None or CF.home_key(h) == hk)]
 
 
@@ -462,7 +463,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
     这里只做两件事：记可能认领共享清单的主机的连续失联（claim_view 冻结认领行用；池与同盘域 domain 都要，没配池也记）、
     出全局快照 snap["pool"] = {pools: [...]}（主机水位、份额、共享队列统计）。未配置任何池时快照返回 None。"""
     all_h = {str(h["id"]): h for h in CF.all_hosts()}
-    by_host = {e["id"]: e for e in hosts if not e.get("ephemeral")}
+    by_host = {e["id"]: e for e in hosts if CP.caps_of_entry(e).source != "ephemeral"}
     pm_err = None
     if pool_map is None:
         try:
@@ -555,7 +556,7 @@ def _host_busy_why(hid: str, snap: dict | None) -> str:
     """检查常驻主机 hid 当前是否有在跑/排队任务、未完成登记队列，或状态/队列无法核实（manage_data 与 demote_fleet_server 共用，#434）。"""
     if not isinstance(snap, dict):
         return "无法读取主机任务状态"
-    e = next((x for x in (snap.get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == hid and not x.get("ephemeral")), None)
+    e = next((x for x in (snap.get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == hid and CP.caps_of_entry(x).source != "ephemeral"), None)
     if e is not None:
         if e.get("error") or e.get("stale") or not isinstance(e.get("status"), dict):
             return "无法读取主机任务状态（离线或采集失败）"
@@ -808,7 +809,8 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
             continue
         hid = hd["id"]
         returned = bool(hd.get("returned"))
-        standalone = CF.is_standalone(hd)
+        hc = CP.host_caps(hd)
+        standalone = hc.home[0] == "local"
         borrowed = bool(hd.get("borrow"))
         shared_ok = CF.share_host(hd)
         why = ""
@@ -818,7 +820,7 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
             why = "借用主机不可入池"
         elif not shared_ok:
             why = "本机或回环 SSH 不可入池"
-        elif CF.is_agent(hd):
+        elif hc.link == "agent":
             why = CF.POOL_AGENT_WHY
         elif standalone:
             why = "独立主机不共享集群 worker_home，不可入池"
@@ -893,6 +895,7 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
                 fstate, fstatus = "borrowed", "借用中"
                 fwhy = "借用中，不可入池（共有算力池仅支持常驻主机，与借卡解耦）"
             elif ms.get("on"):
+                # 兼容前端 overview_js/sched.js 的 fs.state === "member_auto"（#690 U3b/U4 同步后可删）
                 fstate, fstatus = "member_auto", "仅本人调度"
                 fwhy = "已接入持有人本人调度，尚未登记为常驻主机（可点击右侧「登记为常驻」以加入算力池）"
                 can_promote = bool(s.get("ssh"))
@@ -965,7 +968,7 @@ def status_text(pcfg: dict, snap: dict | None, *, own: bool = False, projects: s
     sp = next((p for p in (snap.get("pool") or {}).get("pools") or [] if p.get("id") == pid), None)
     if sp:
         lines.append("共享队列（池内各台逐行认领）：" + queue_text(sp))
-    by_host = {e["id"]: e for e in snap.get("hosts") or [] if not e.get("ephemeral")}
+    by_host = {e["id"]: e for e in snap.get("hosts") or [] if CP.caps_of_entry(e).source != "ephemeral"}
     for hid in pcfg["hosts"]:
         e = by_host.get(hid)
         if not e:

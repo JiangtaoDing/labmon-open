@@ -21,6 +21,7 @@ import socket
 import subprocess
 
 from . import agent as AG
+from . import caps as CP
 from . import fleet as F
 from . import lan
 from . import lease as LS
@@ -31,7 +32,7 @@ from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
     STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, add_host, check_user_root_prefix,
     edit_host, fmt_time, host_defaults, host_kind, host_owner, host_platform, host_shared_users,
-    host_ssh_key, host_transport, host_users, is_agent, is_personal_host, parse_time, remove_host,
+    host_ssh_key, host_transport, host_users, is_personal_host, parse_time, remove_host,
     server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
@@ -123,7 +124,7 @@ def _existing_endpoints(exclude_id: str | None = None) -> set[tuple[str, int]]:
         hid = str(h.get("id") or "")
         if exclude_id is not None and hid == exclude_id:
             continue
-        if is_agent(h):
+        if CP.host_caps(h).link == "agent":
             continue
         raw_ssh = str(h.get("ssh") or "").strip()
         if raw_ssh:
@@ -772,7 +773,7 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
     with HOSTS_LOCK:
         old = U.need_external_host(who, hid)
         new = _norm_fields(data, who, existing=old)
-        old_ag = is_agent(old)
+        old_ag = CP.host_caps(old).link == "agent"
         new_ag = new.get("transport") == "agent"
         old_managed = (not old_ag) and bool(old.get("ssh")) and host_ssh_key(old) == "managed"
         new_managed = (not new_ag) and bool(new.get("ssh")) and new.get("ssh_key") == "managed"
@@ -875,7 +876,7 @@ def _cleanup_host_resources(h: dict, by: str) -> tuple[bool, bool]:
     hid = str(h["id"])
     from . import overview as OV
     OV.clear_sent(hid)
-    if is_agent(h):
+    if CP.host_caps(h).link == "agent":
         token_removed = AG.revoke_token(hid, by)
         AG.clear_host(hid)
         return False, token_removed
@@ -897,7 +898,7 @@ def cleanup_user_private_hosts(user: str, by: str) -> list[str]:
             return []
         targets = [
             h for h in hs
-            if not h.get("member_auto") and is_personal_host(h)
+            if CP.host_caps(h).source != "member" and is_personal_host(h)
             and host_owner(h) == low
         ]
         for h in targets:
@@ -957,7 +958,7 @@ def key_external(hid: str, who: U.Ident, *, rotate: bool = False) -> dict:
     """查看或轮换外部机专用 Ed25519 公钥（零私钥上传：只回显公钥、指纹与授权命令）。"""
     LS.need()
     h = U.need_external_host(who, hid)
-    if is_agent(h):
+    if CP.host_caps(h).link == "agent":
         raise U.Denied(409, f"主机 {hid} 使用出站 Agent 通道，请使用令牌管理（/token）而非 SSH 公钥")
     if not h.get("ssh") or host_ssh_key(h) != "managed":
         raise U.Denied(409, f"主机 {hid} 当前不是托管专用密钥模式（ssh_key=managed），无需生成专用公钥")
@@ -981,7 +982,7 @@ def token_external(hid: str, who: U.Ident, *, rotate: bool = False, base_url: st
     """查看或轮换出站 Agent 主机的专用受限令牌：非轮换只返回脱敏摘要与接入模板，绝不回显已落盘旧明文；轮换返回一次性新明文。"""
     LS.need()
     h = U.need_external_host(who, hid)
-    if not is_agent(h):
+    if CP.host_caps(h).link != "agent":
         raise U.Denied(409, f"主机 {hid} 当前不是出站 Agent 模式（transport=agent），无需 Agent 令牌")
     raw = None
     if rotate or AG.token_info(hid) is None:
@@ -1023,7 +1024,7 @@ def test_external(hid: str, who: U.Ident) -> dict:
     LS.need()
     h = U.need_external_host(who, hid)
     dr = h.get("data_root") or STANDALONE_DATA_ROOT
-    if is_agent(h):
+    if CP.host_caps(h).link == "agent":
         res = AG.ping_host(h)
         if not res.get("ok"):
             return res

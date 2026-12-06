@@ -1796,8 +1796,8 @@ class SchedMixin:
         return (d, why) if src else d
 
     def reload_hist(self):
-        h = _C.load_hist(self.hist_cache, host=self.host, standalone=self.is_standalone())
-        rs = _C.load_hist_resets(self.hist_reset_cache, host=self.host, standalone=self.is_standalone())
+        h = _C.load_hist(self.hist_cache, host=self.host, standalone=self.local_home())
+        rs = _C.load_hist_resets(self.hist_reset_cache, host=self.host, standalone=self.local_home())
         if h is not None:
             self.hist = h
         if rs is not None:
@@ -1948,7 +1948,7 @@ class SchedMixin:
             d = {}
         if "standalone" in d:
             self._sched_standalone = bool(d.get("standalone"))
-        st = self.is_standalone()
+        st = self.local_home()
         own = d.get("owner") if isinstance(d.get("owner"), dict) else {}
         pw_raw = d.get("person_weight") if isinstance(d.get("person_weight"), dict) else {}
         pw = {}
@@ -2113,7 +2113,7 @@ class SchedMixin:
                 self.gone = set(json.loads(_C.read(self.p.returned, "{}") or "{}").get("hosts") or [])
             except (ValueError, AttributeError, TypeError):
                 self.gone = set()
-            if self.is_standalone():
+            if self.local_home():
                 return self.peer
             addr = ((self.info.get("press") or {}).get("nfs") or {}).get("addr")
             for f in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", "status.json"))):

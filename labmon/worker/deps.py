@@ -278,7 +278,7 @@ class DepsMixin:
         if bad:
             return "failed", "等的 %s 跑失败了，不会放行：修好后用 labmon queue retry 重跑它即接着等；不等了就删掉这一行的 after=" % dep_names(bad, r["project"])
         if miss:
-            if self.is_standalone():
+            if self.local_home():
                 return "missing", "找不到等的 %s（独立主机不共享 worker_home，读不到别的主机的任务状态；只支持同机依赖）：改对 after= 后下一轮生效" % dep_names(miss, r["project"])
             return "missing", "找不到等的 %s（任务名写错了，或它所在的清单没登记）：改对 after= 后下一轮生效" % dep_names(miss, r["project"])
         ring = pend and self.dep_cycle(r, [k[:2] for k in pend])
@@ -499,7 +499,7 @@ class DepsMixin:
         ctx = self.gctx.get(gk) or {"mem": {}, "why": [], "bad": "凑不齐：还没认出同组的成员"}
         ms, bad = ctx["mem"], ctx["bad"]
         if bad:
-            if self.is_standalone():
+            if self.local_home():
                 loc_n = sum(1 for v in ms.values() if v.get("host") is None)
                 if r["gn"] > loc_n:
                     t0 = self.gang_miss.setdefault(gk, now)

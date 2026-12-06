@@ -22,6 +22,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import caps as CP
 from . import client
 from . import colab_relay as CR
 from . import ephemeral as EP
@@ -244,7 +245,7 @@ def board_host_state(project: Optional[str], host_id: Optional[str]) -> Optional
     except (client.Failed, client.Unreachable):
         return None
     snap = res.get("data") if isinstance(res, dict) else None
-    h = next((x for x in (snap or {}).get("hosts") or [] if x.get("id") == host_id and x.get("ephemeral")), None)
+    h = next((x for x in (snap or {}).get("hosts") or [] if x.get("id") == host_id and CP.caps_of_entry(x).source == "ephemeral"), None)
     if h is None:
         return None
     return "online" if h.get("ok") else ("released" if h.get("released") else "down")

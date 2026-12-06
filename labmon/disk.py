@@ -22,9 +22,10 @@ import re
 import threading
 import time
 
+from . import caps as CP
 from . import fleet as F
 from . import store as DB
-from .config import GIB, active_hosts, all_hosts, hosts_file, is_standalone, pick_color
+from .config import GIB, active_hosts, all_hosts, hosts_file, pick_color
 from .records import log_events
 from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot
 
@@ -261,10 +262,15 @@ def whose(cfg: dict | None, hosts: list[dict]):
     return f
 
 
+def _is_local_host(e: dict | None, hcfg: dict | None = None) -> bool:
+    """按唯一能力模型判定主机是否使用本机工作盘（配置态与快照态合并兜底）。"""
+    return CP.caps_of_entry(e).home[0] == "local" or (bool(hcfg) and CP.host_caps(hcfg).home[0] == "local")
+
+
 def _shared_hosts(hosts: list[dict], hc: dict | None = None) -> list[dict]:
     """筛出非独立（共享集群盘）主机，防止独立主机本地盘混入集群「共享盘」容量与历史曲线。"""
     hc = {h["id"]: h for h in active_hosts()} if hc is None else hc
-    return [e for e in hosts if not e.get("standalone") and not is_standalone(hc.get(e.get("id")))]
+    return [e for e in hosts if not _is_local_host(e, hc.get(e.get("id")))]
 
 
 def _df(hosts: list[dict], ix: dict) -> dict | None:
@@ -595,7 +601,7 @@ def _alerts(v: dict, t: float, per_user: dict[str, list[str]] | None = None) -> 
 def host_work_disk(e: dict, hcfg: dict | None = None, t: float | None = None) -> dict | None:
     """独立主机本地工作盘汇总（唯一实现，overview._annotate、disk.project_storage、页面与 labmon disk 共用，#114）：
     区分共享盘与独立机本地工作盘；计算各项目占用、公共目录占用、磁盘闸门与 14 天闲置可回收候选（>= 1 GiB 且无活跃队列），绝不自动删 projects/ 产物。"""
-    if not (e.get("standalone") or is_standalone(hcfg)):
+    if not _is_local_host(e, hcfg):
         return None
     t = time.time() if t is None else t
     st = e.get("status") or {}
@@ -699,7 +705,7 @@ def project_storage(pid: str, snap: dict | None = None) -> dict:
     hc = {h["id"]: h for h in active_hosts()}
     t = (snap or {}).get("generated") or time.time()
     for h in (snap or {}).get("hosts") or []:
-        if not (h.get("standalone") or is_standalone(hc.get(h.get("id")))):
+        if not _is_local_host(h, hc.get(h.get("id"))):
             continue
         st = h.get("status") or {}
         wd = h.get("work_disk") or host_work_disk(h, hc.get(h.get("id")), t)

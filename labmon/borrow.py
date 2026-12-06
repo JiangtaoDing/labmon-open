@@ -428,7 +428,7 @@ def _return_queue_policy(s: dict) -> dict:
     acct = _member_account(s.get("holder"), people_of())
     if not acct:
         return {"keep_projects": set(), "rm_sched": True}
-    allowed = O._host_allowed_projects({"member_auto": True, "users": [acct]})
+    allowed = O._member_allowed_projects(acct)
     if allowed is not None:
         return {"keep_projects": allowed, "rm_sched": True}
     bfor = s.get("borrow_for")
@@ -489,7 +489,7 @@ def finish(sid: str, ssh=None, ka=None, wrote: dict | None = None, kill=(), prob
     # 由主服务下一轮采集按 auto:borrow_return 自动拉回本人 worker（且受 LABMON_RESTRICT_PROJECTS + allowed_projects 硬隔离）
     from . import overview as O
     O.clear_sent(sid)
-    if any(str(x.get("id")) == sid and x.get("member_auto") for x in user_hosts()):
+    if any(str(x.get("id")) == sid and CP.host_caps(x).source == "member" for x in user_hosts()):
         O.clear_relaunch(sid)
     since = parse_time(s.get("borrow_since"))
     took = f"（借了 {(time.time() - since) / 3600:.0f} 小时）" if since else ""

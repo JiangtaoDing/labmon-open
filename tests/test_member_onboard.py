@@ -772,7 +772,7 @@ pool = "pool-public"
             rc, _ = W.run_out("stop", "srv-alice", [])
         self.assertEqual(rc, 0)
         self.assertTrue(sf.read_text().strip().startswith("manual:"))
-        self.assertTrue(C.stopped_blocks_relaunch(sf.read_text().strip(), member_auto=True))
+        self.assertTrue(C.stopped_blocks_relaunch(sf.read_text().strip(), is_member=True))
 
         ok, _ = W.clear_stopped("srv-alice", ssh_fn=lambda h, cmd: (
             subprocess.run(["bash", "-c", cmd], capture_output=True, text=True).returncode, ""

@@ -1953,7 +1953,7 @@ class QueueRetryTest(unittest.TestCase):
                 self.dep_lanes = {}
                 self.queues = {}
                 self.running = {}
-            def is_standalone(self):
+            def local_home(self):
                 return False
 
         st, reason = _Dummy().dep_block({"project": "pa", "name": "j_next", "deps": ["j_pre"]}, time.time())

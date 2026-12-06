@@ -23,8 +23,9 @@ import subprocess
 import threading
 import time
 
+from . import caps as CP
 from . import lan as L
-from .config import ConfigError, active_hosts, fmt_time, is_agent, is_standalone, shell_path
+from .config import ConfigError, active_hosts, fmt_time, shell_path
 from .records import log_events
 from .state import load_json, save_json, state_root
 
@@ -213,9 +214,9 @@ def homes(hosts: list[dict] | None = None) -> dict[str, list[dict]]:
     存在非独立（共享盘）主机时，仅以共享盘为仲裁点，排除独立主机（避免笔记本休眠或外租机断连导致主看板误降备）；
     其中若存在常驻 [[hosts]] 共享盘主机，优先仅以常驻主机仲裁，不因组员自动接入机单台退出/关机抖动主备；
     全部都是独立 SSH 主机时按主机隔离键分组，防止多台独立机默认 worker_home 撞名互覆盖。"""
-    act = [h for h in (active_hosts() if hosts is None else hosts) if not is_agent(h)]
-    shared = [h for h in act if not is_standalone(h)]
-    fixed = [h for h in shared if not h.get("member_auto")]
+    act = [h for h in (active_hosts() if hosts is None else hosts) if CP.host_caps(h).link != "agent"]
+    shared = [h for h in act if CP.host_caps(h).home[0] == "shared"]
+    fixed = [h for h in shared if CP.host_caps(h).source != "member"]
     if fixed:
         shared = fixed
     out: dict = {}

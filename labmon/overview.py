@@ -48,7 +48,7 @@ from . import users as U
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_personal_host, is_pool_id, is_public_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -91,7 +91,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     n = 60 if DB.has_usage(h["id"]) else 3000
     # 服务租约（#163）：先续约，$lok 为 0（这一刻租约是这台看板服务的）才写 put；读回的租约作为倒数第二段带回（collect 交给 lease.decide）
     lz = LS.remote_sh(h, h["lease"]) if h.get("lease") else "lease=; lok=0; "
-    ix_cmd = "" if is_standalone(h) else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen()} ] && cat {ix}; "
+    ix_cmd = "" if host_caps(h).home[0] == "local" else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen()} ] && cat {ix}; "
     remote = (f"{lz}put=; {put}cat {d}/status.json 2>/dev/null; echo; echo {SEP}; tail -n 40 {d}/worker.log 2>/dev/null; "
               f"echo {SEP}; tail -n {n} {d}/usage.jsonl 2>/dev/null; echo {SEP}; date +%s; {_alive_sh(d)}"
               f"echo {SEP}; tail -n 100 {d}/events.jsonl 2>/dev/null; echo {SEP}; cat {d}/stopped 2>/dev/null; echo; "
@@ -151,7 +151,7 @@ def _reg_cmd(h: dict) -> str:
     if h.get("regs") is None:
         return ""
     home, act = shell_path(h["worker_home"].rstrip("/")), shlex.quote(" " + " ".join(h["regs"]) + " ")
-    if is_standalone(h):
+    if host_caps(h).home[0] == "local":
         hd = shell_path(h["worker_home"].rstrip("/") + "/hosts/" + str(h["id"]))
         hid = shlex.quote(str(h["id"]))
         return (f"hd={hd}; if [ -d \"$hd/queues\" ]; then "
@@ -232,7 +232,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     out = []
     for e in hosts:
         h, st = by[e["id"]], e.get("status") or {}
-        standalone = is_standalone(h)
+        standalone = host_caps(h).home[0] == "local"
         # pool、prev：自用主机的资源池与同池最近归还的那台（fleetboot.last_mine）：换了 id 的新主机页上「接上原来的项目」把 prev 的登记排第一
         pool = h.get("platform_pool")
         prev_host = FB.last_mine(pool, skip=e["id"], cfg=fleet_cfg, holder=F.host_holder(h, fleet_cfg)) if pool and not standalone else None
@@ -266,14 +266,14 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
             return {"label": p["label"] if p else (POOL_LABEL if hid == POOL else hid), "state": "pool",
                     "pool_id": p["id"] if p else pool_id_of(hid), "returned": None, "standalone": False}
         return {"label": known[hid]["label"] if hid in known else hid, "state": "returned" if hid in known else "unlisted",
-                "standalone": is_standalone(known[hid]) if hid in known else False,
+                "standalone": host_caps(known[hid]).home[0] == "local" if hid in known else False,
                 "returned": parse_time(str(known[hid]["returned"])) if hid in known and known[hid].get("returned") else None}
     rest = [{"host": hid, **tag(hid), "home": home, "stale": False, "t": t, "queues": qs}
             for k, (home, qs) in files.items() for hid in [k.partition("\t")[0]] if hid not in act]
     seen = {reg_key(x["host"], x["home"]) for x in rest}
     def _prev_key(hid: str, x: dict) -> tuple:
         wh = str(x.get("home") or "").rstrip("/")
-        st_flag = x.get("standalone") if "standalone" in x else (is_standalone(known[hid]) if hid in known else False)
+        st_flag = x.get("standalone") if "standalone" in x else (host_caps(known[hid]).home[0] == "local" if hid in known else False)
         return ("host", hid, wh) if st_flag else ("shared", wh)
     rest += [{**x, **tag(x["host"]), "stale": True} for k, x in prev.items()
              if x["host"] not in act and k not in seen and _prev_key(x["host"], x) not in read and x.get("queues") is not None]
@@ -306,7 +306,7 @@ def _shared_empty(rest: list[dict], hosts: list[dict]) -> list[dict]:
 def _project_worker_state(host: dict) -> tuple[str | None, str | None]:
     """即使有 status.json，也读实际的登记文件。共享盘主机读整个 worker 目录，独立主机只读自身目录。"""
     home = shell_path(host["worker_home"].rstrip("/"))
-    if is_standalone(host):
+    if host_caps(host).home[0] == "local":
         hd = shell_path(host["worker_home"].rstrip("/") + "/hosts/" + str(host["id"]))
         remote = (f"set -e; if [ -e {hd} ]; then [ -d {hd} ] && [ -r {hd} ] && [ -x {hd} ] || exit 1; fi; "
                   f"{_reg_cmd({**host, 'regs': []})}echo {SEP}; "
@@ -331,7 +331,7 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
     if live_eph := EP.running_for_project(pid):
         ids = "、".join(r["host_id"] for r in live_eph)
         raise ConfigError(f"临时主机 {ids} 仍有本项目在跑的任务，请先确认已收尾")
-    eph_ids = {h["id"] for h in [*(local.get("hosts") or []), *(glob.get("hosts") or [])] if h.get("ephemeral")}
+    eph_ids = {h["id"] for h in [*(local.get("hosts") or []), *(glob.get("hosts") or [])] if caps_of_entry(h).source == "ephemeral"}
     eph_ids.update(r["host"] for r in local.get("lanes", []) if r.get("type") == "ephemeral" and r.get("host"))
     known = {h["id"]: h for h in all_hosts()}
     configured = {h["id"]: h for h in cfg.get("hosts", [])}
@@ -342,15 +342,15 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
     associated.update(r.get("host", r.get("reader")) for r in local.get("lanes", []))
     states = ("running", "waiting", "external")
     associated.update(h["id"] for h in glob.get("hosts", [])
-                      if not h.get("ephemeral") and any(j.get("project") == pid for key in (*states, "queues") for j in (h.get("status") or {}).get(key) or []))
+                      if caps_of_entry(h).source != "ephemeral" and any(j.get("project") == pid for key in (*states, "queues") for j in (h.get("status") or {}).get(key) or []))
     reg_by = {r["host"]: r for r in glob.get("regs", [])}
     snap_by = {h["id"]: h for h in glob.get("hosts", [])}
-    related_keys: set[tuple] = {home_key(h) for h in configured.values() if not (h.get("returned") and is_standalone(h))}
+    related_keys: set[tuple] = {home_key(h) for h in configured.values() if not (h.get("returned") and host_caps(h).home[0] == "local")}
     for reg in glob.get("regs", []):
         if any(q.get("project") == pid for q in reg.get("queues") or []):
             associated.add(reg["host"])
             h = known.get(reg["host"]) or configured.get(reg["host"])
-            if h and not (h.get("returned") and is_standalone(h)):
+            if h and not (h.get("returned") and host_caps(h).home[0] == "local"):
                 related_keys.add(home_key(h))
             elif reg.get("home") and not reg.get("standalone"):
                 related_keys.add(("shared", reg["home"].rstrip("/")))
@@ -361,7 +361,7 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
         if hid == DOMAIN:   # 域每块盘一项（config.reg_key）：本项目的域盘上面已按有本项目清单的那项加过，reg_by 按 host 只留得下一项
             continue
         h = known.get(hid) or configured.get(hid)
-        if h and h.get("returned") and is_standalone(h):
+        if h and h.get("returned") and host_caps(h).home[0] == "local":
             # 已归还独立主机无共享盘代办：按最后快照核实，仍有在跑进程或未撤登记才阻断
             st = (snap_by.get(hid) or {}).get("status") or {}
             if any(j.get("project") == pid for key in ("running", "external") for j in st.get(key) or []):
@@ -384,8 +384,8 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
             home = key[-1]
             raise ConfigError(f"worker 目录 {home} 没有在用主机代读，暂时无法确认任务和登记已收尾")
         targets[key] = h
-    ssh_targets = {k: v for k, v in targets.items() if not is_agent(v)}
-    agent_targets = {k: v for k, v in targets.items() if is_agent(v)}
+    ssh_targets = {k: v for k, v in targets.items() if host_caps(v).link != "agent"}
+    agent_targets = {k: v for k, v in targets.items() if host_caps(v).link == "agent"}
     readings = {}
     if ssh_targets:
         _, ssh_readings = L.gather(ssh_targets, _project_worker_state, lambda key: bool(ssh_targets[key].get("ssh")))
@@ -530,6 +530,11 @@ def _projects_for_accounts(accts: set[str]) -> set[str]:
     return out
 
 
+def _member_allowed_projects(acct: str | None) -> set[str]:
+    """自动接入组员服务器持有人账号名下允许保留/放行的项目集合（唯一口径，供 _host_allowed_projects、borrow、fleetops 共用）。"""
+    return _projects_for_accounts({acct}) if acct else set()
+
+
 def _host_allowed_projects(h: dict) -> set[str] | None:
     """独立主机与自动接入组员服务器（#224/#479/#481）允许下发历史/eta/sched 及放行的项目集合：
     - 个人主机（个人独立主机或自动接入组员服务器）：
@@ -540,13 +545,15 @@ def _host_allowed_projects(h: dict) -> set[str] | None:
       - 未启用账号库或 users 含 "*"：返回 None（不限）；
       - 否则取全部管理员账号与 host_users(h) 授权账号名下项目并集，确保撤权后 worker 立即停放被撤回成员的待跑队列。
     - 其他非独立公共主机（集群机、借用机）：返回 None（不限）。"""
+    c = host_caps(h)
     if is_personal_host(h):
         owner = host_owner(h)
+        if c.source == "member":
+            return _member_allowed_projects(owner)
         accts: set[str] = set()
         if owner:
             accts.add(owner)
-        if not h.get("member_auto"):
-            accts.update(host_users(h))
+        accts.update(host_users(h))
         return _projects_for_accounts(accts)
     if is_public_standalone(h):
         u = host_users(h)
@@ -561,7 +568,7 @@ def _host_owner_projects(h: dict) -> list[str] | None:
     """个人共享独立主机上享有非抢占优先权的机主本人项目列表（唯一口径，#481）：
     - 仅对已共享给他人的个人独立主机（is_personal_host 且非 member_auto 且 host_shared_users 非空）返回机主本人名下项目排序列表；
     - 其余主机（纯个人私有机、member_auto、公共机、借用机）返回 None（不下发或显式清除残留）。"""
-    if h.get("member_auto") or not is_personal_host(h) or not host_shared_users(h):
+    if host_caps(h).source == "member" or not is_personal_host(h) or not host_shared_users(h):
         return None
     owner = host_owner(h)
     if not owner:
@@ -687,7 +694,8 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     按 (project, tag, base_name, gpu) 每类留最近 RATIO_N 条、整份封顶 HIST_SHARED_MAX 条；仅含估时与峰值所需字段。
     挑哪几行走增量索引（_hist_pick、store.usage_index 的 "hist"，#609）：用量表只插入时只读新行，项目过滤每次按本机 target_pids 现做。
     同步透传仅属 target_pids 的历史峰值水印 resets（#300），确保离线独立主机上线后同样尊重最新水印。"""
-    if not is_standalone(h):
+    c = host_caps(h)
+    if c.home[0] != "local":
         return None
     hid = str(h["id"])
     snap = snap or {}
@@ -699,7 +707,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     target_pids = reg_pids or {p["id"] for p in projects}
     if allowed is not None:
         target_pids = target_pids & allowed
-    had_hist = (hid, "hist_shared.json") in _SENT or (is_agent(h) and AG.has_put_file(hid, "hist_shared.json"))
+    had_hist = (hid, "hist_shared.json") in _SENT or (c.link == "agent" and AG.has_put_file(hid, "hist_shared.json"))
     if not target_pids:
         return {"t": round(t), "rows": []} if had_hist else None
     resets = [r for r in load_board_hist_resets(now=t) if r.get("project") in target_pids]
@@ -779,9 +787,10 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         sh.pop("person_weight", None)
         sh.pop("pool", None)
         sh.pop("owner_projects", None)
-        standalone = is_standalone(h)
-        member_auto = bool(h.get("member_auto"))
-        if not standalone and not member_auto:
+        hc = host_caps(h, pool_map=pool_map)
+        standalone = hc.home[0] == "local"
+        is_member = hc.source == "member"
+        if not standalone and not is_member:
             hp = host_pool(h["id"], pool_map)
             if hp:
                 sh["pool"] = hp["id"]
@@ -799,7 +808,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             sh["allowed_projects"] = sorted(allowed)
         else:
             h_jobs, h_prog = jobs, by_prog
-            if standalone or member_auto:
+            if standalone or is_member:
                 sh["allowed_projects"] = None
         owner_projs = _host_owner_projects(h)
         if owner_projs is not None:
@@ -848,9 +857,11 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     """一台主机这轮采到的：拆 fetch 读回的几段（或 Agent 同步的结构化字典），事件与用量存进本机记录。
     error 是连不上（进掉线判定）；status_error 是连上了但 status.json 读不出（半行、坏文件），页面另标，不算掉线；
     lan_off 是这轮没连（远程主机、本机不在内网），error 里是给页面看的那句话，状态沿用上一次采到的 prev。"""
-    pk, standalone = host_platform(h), is_standalone(h)
-    is_ma = bool(h.get("member_auto"))
+    hc = host_caps(h, pool_map=pool_map)
+    pk, standalone = host_platform(h), hc.home[0] == "local"
+    is_ma = hc.source == "member"
     e = {"id": h["id"], "label": h.get("label", h["id"]), "transport": host_transport(h), "error": err, "status_error": None, "status": None, "log": [], "done": [],
+         # 兼容前端 overview_js 尚未迁移的 h.member_auto（#690 U3b/U4 迁完即删，可删）
          "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto", "member_auto": is_ma,
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
@@ -866,7 +877,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     if lan_off and prev:
         e.update({k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "stopped", "series")})
     if raw is None:
-        e["stopped_blocks"] = stopped_blocks_relaunch(e.get("stopped"), member_auto=is_ma)
+        e["stopped_blocks"] = stopped_blocks_relaunch(e.get("stopped"), is_member=is_ma)
         CP.attach_caps(e, h, pool_map=pool_map)
         return e
     if isinstance(raw, dict):
@@ -880,7 +891,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         if e["clock"]:
             _CLOCK[h["id"]] = e["clock"] - round(t)
         e["stopped"] = (raw.get("stopped") or "").strip() or None
-        e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], member_auto=is_ma)
+        e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], is_member=is_ma)
         _keep_log(sd, h["id"], [r for r in (raw.get("events") or []) if isinstance(r, dict)], t)
         _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e["status"] or {}).get("info") or {}).get("gpus") or []})
         e["done"] = e["done"][-60:]
@@ -897,7 +908,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     if e["clock"]:
         _CLOCK[h["id"]] = e["clock"] - round(t)
     e["stopped"] = (parts[5] if len(parts) > 5 else "").strip() or None   # 停用标记：是否阻断自动拉起统一由 stopped_blocks_relaunch 判定
-    e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], member_auto=is_ma)
+    e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], is_member=is_ma)
     if len(parts) > 6 and not standalone:
         DK.absorb(parts[6], t)
     _keep_log(sd, h["id"], parse_rows(parts[4] if len(parts) > 4 else ""), t)    # worker 的事件进记录（页面经 records 读）
@@ -1074,7 +1085,7 @@ def push_host_sched(h: dict, *, ssh_fn=None, timeout: int = 20) -> tuple[bool, s
     old = snapshot()
     _, put_for = _to_worker([], t, sw, old, pool_map=pm_init, fcfg=fcfg)
     sh = put_for(h)["sched.json"]
-    if ssh_fn is None and is_agent(h):
+    if ssh_fn is None and host_caps(h).link == "agent":
         ok, err = AG.push_put_now(h, {"sched.json": sh}, timeout=float(timeout))
         if ok:
             _SENT[(hid, "sched.json")] = _sig(sh)
@@ -1135,13 +1146,13 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     reg_pick: dict[tuple, dict] = {}
     for hk, group in by_key.items():                        # 每个共享域（home_key）挑一台（优先非 member_auto 且上一轮无错的）顺带读同域主机目录里的登记（_regs）
         pick = (group[0] if hk[0] == "host" else
-                min(group, key=lambda x: (1 if x.get("member_auto") else 0,
+                min(group, key=lambda x: (1 if host_caps(x).source == "member" else 0,
                                           0 if (old_hosts.get(x["id"]) and not old_hosts[x["id"]].get("error")) else 1)))
         pick["regs"] = [pick["id"]] if hk[0] == "host" else list(by)
         reg_pick[hk] = pick
     by_lease = {k: v for k, v in by.items() if k in lease_ids}
-    by_other_ssh = {k: v for k, v in by.items() if k not in lease_ids and not is_agent(v)}
-    by_other_agent = {k: v for k, v in by.items() if k not in lease_ids and is_agent(v)}
+    by_other_ssh = {k: v for k, v in by.items() if k not in lease_ids and host_caps(v).link != "agent"}
+    by_other_agent = {k: v for k, v in by.items() if k not in lease_ids and host_caps(v).link == "agent"}
     lan, got = L.gather(by_lease, fetch, lambda k: LK.needs_lan(by_lease[k]), t) if by_lease else ({"ok": True, "since": None}, {})
     readings = {home: [lease_part(got[h["id"]][0]) for h in g] for home, g in homes.items()}
     if LS.decide(readings, list(homes), t) != "primary":   # 租约在别人手里（#163）：这一轮到此为止，先确认主租约再碰不参与仲裁的独立主机
@@ -1166,7 +1177,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             pick = reg_pick[hk]
             if got.get(pick["id"], (None,))[0] is not None:
                 continue
-            alt = next((x for x in sorted(group, key=lambda z: 1 if z.get("member_auto") else 0)
+            alt = next((x for x in sorted(group, key=lambda z: 1 if host_caps(z).source == "member" else 0)
                         if x["id"] != pick["id"] and got.get(x["id"], (None,))[0] is not None), None)
             if alt is not None:
                 r2 = fetch(dict(alt, regs=list(by), put=None, lease=None))
@@ -1313,8 +1324,8 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     项目级的暂停另带 by（谁下的，config.pause_by；没记的为 None，当管理员下的，#16）；
     没有项目级的、只在几台单独下的（worker 状态 overrides 里不带 global 的）hosts 列出这几台，until 取最晚的；暂停另带 by：{主机: 谁下的}（不算 once，没记的为 None，#27）。
     项目取看板上的，另加此刻在跑、在等的别的项目名；没有 worker 状态带 share 时为 None。"""
-    hosts = [h for h in hosts if not h.get("ephemeral")]
-    cluster = [h["status"] for h in hosts if not h.get("standalone") and (h.get("status") or {}).get("share")]
+    hosts = [h for h in hosts if caps_of_entry(h).source != "ephemeral"]
+    cluster = [h["status"] for h in hosts if caps_of_entry(h).home[0] != "local" and (h.get("status") or {}).get("share")]
     sh = pick_share(cluster or [h.get("status") for h in hosts], "*")
     if not sh:
         return None
@@ -1428,7 +1439,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         started = ((e.get("status") or {}).get("info") or {}).get("started")
         label = e["label"]
         step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
-        in_fleet = bool(c.get("member_auto")) or str(e["id"]) in fids
+        in_fleet = host_caps(c).source == "member" or str(e["id"]) in fids
         pk = host_platform(c, fleet_ids=fids)
         is_priv = is_personal_host(c)
         if e.get("lan_off"):
@@ -1571,7 +1582,7 @@ def relaunch(snap: dict, start=None) -> list[str]:
             continue
         if start is not None:
             rc, text = start(h["id"])
-        elif h.get("member_auto"):
+        elif host_caps(h).source == "member":
             rc, text = run_out("start", h["id"], [], deploy="if_missing")
         else:
             rc, text = run_out("start", h["id"], [])

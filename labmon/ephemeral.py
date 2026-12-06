@@ -28,6 +28,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import caps as CP
 from . import deploy as DP
 from . import lease as LS
 from . import projects as PJ
@@ -2240,7 +2241,7 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
     acc = U.account(owner) if owner else None
     if acc is None:
         return None
-    hosts = {h["id"]: h for h in snap.get("hosts") or [] if h.get("ephemeral") and _is_colab_rec(h)}
+    hosts = {h["id"]: h for h in snap.get("hosts") or [] if CP.caps_of_entry(h).source == "ephemeral" and _is_colab_rec(h)}
     if not hosts and pid not in DB.colab_usage_projects(EPHEMERAL_QUEUE):
         return None
     d, _ = _colab_with_context(acc["name"], t, keep_ledger=True)

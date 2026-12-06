@@ -33,6 +33,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from stat import S_ISDIR
 
+from . import caps as CP
 from . import lan as L
 from . import store as DB
 from . import workerctl as W
@@ -315,7 +316,7 @@ def compute_scope(pid: str, *, who=None, hosts: list[dict] | None = None, pool_m
     else:
         pm = pool_map
     actor = _scope_actor(pid, who)
-    act_by_id = {str(h["id"]): h for h in hosts if isinstance(h, dict) and h.get("id") and not h.get("returned") and not h.get("ephemeral")}
+    act_by_id = {str(h["id"]): h for h in hosts if isinstance(h, dict) and h.get("id") and not h.get("returned") and CP.caps_of_entry(h).source != "ephemeral"}
 
     static_hosts: list[str] = []
     matched_pools: list[str] = []

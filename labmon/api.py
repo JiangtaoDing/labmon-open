@@ -23,8 +23,8 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
-from .caps import caps_of_entry
-from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
+from .caps import caps_of_entry, host_caps
+from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
 from .worker.pure import DOMAIN, is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
@@ -143,7 +143,7 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
             "disk_quota_gb": h.get("disk_quota_gb"),
             "platform_kind": host_platform(h),
             "share": host_share(h),
-            "standalone": is_standalone(h),
+            "standalone": host_caps(h).home[0] == "local",
             "host_kind": host_kind(h),
             "shared_count": len(host_shared_users(h)),
             "ssh_key_mode": sk,
@@ -155,7 +155,7 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         }
         if can_mgr:
             row["users"] = list(raw.get("users") or []) if isinstance(raw.get("users"), list) else []
-            if is_standalone(h):
+            if host_caps(h).home[0] == "local":
                 act_map = EH.host_user_activity(hid, snap=snap_raw)
                 if act_map:
                     row["user_activity"] = act_map
@@ -244,7 +244,7 @@ def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: fl
     """普通用户查看具体单机 `labmon worker status <主机>` 的脱敏视图（#444）：
     从全局快照取状态并复用唯一实现 `worker.cli.format_status(..., projects=projects)`。"""
     snap = snap or {}
-    e = next((x for x in snap.get("hosts") or [] if str(x.get("id")) == str(hid) and not x.get("ephemeral")), None)
+    e = next((x for x in snap.get("hosts") or [] if str(x.get("id")) == str(hid) and caps_of_entry(x).source != "ephemeral"), None)
     if e is None:
         return f"worker：暂无快照状态（主机 {hid} 等待看板采集）\n"
     if e.get("error"):
@@ -496,7 +496,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                 else:
                     add_host_cfg = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None)
                     t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
-                    t_sa = bool(add_host_cfg and is_standalone(add_host_cfg))
+                    t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] == "local")
                 QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
             QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project)
             uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid, project=project)
@@ -525,7 +525,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     jobs=rest[1],
                     project=project,
                     home=(rm_home if dom else add_pool.get("worker_home") if add_pool else (add_host_cfg.get("worker_home") if add_host_cfg else None)),
-                    standalone=False if want_pool else bool(add_host_cfg and is_standalone(add_host_cfg)),
+                    standalone=False if want_pool else bool(add_host_cfg and host_caps(add_host_cfg).home[0] == "local"),
                     label=(DOMAIN_LABEL if dom else add_pool["label"] if add_pool else ((add_host_cfg.get("label") if add_host_cfg else None) or hid)),
                     is_pool=want_pool,
                     pool_id=(DOMAIN if dom else add_pool["id"] if add_pool else None),
@@ -623,7 +623,7 @@ def home_text(hid: str, may=None, *, who: U.Ident | None = None) -> str:
     """worker status 末尾那一行：独立主机注明独立；共享盘主机列出与它共用 worker 目录的在用主机（管理员默认排除他人 member_auto）；只有它自己时为空。may 同 worker。"""
     act = active_hosts()
     me = next((h for h in act if str(h["id"]) == hid), None)
-    if me and is_standalone(me):
+    if me and host_caps(me).home[0] == "local":
         return f"  独立主机（不共享集群盘；工作根目录 {me['data_root']}）\n"
     peer_pool = [h for h in act if str(h["id"]) == str(hid) or not is_other_private_host(h, who)] if (who is None or who.role == "admin") else act
     ids = [x for x in home_peers(hid, peer_pool) if x != hid and (may is None or may(x))]
@@ -683,7 +683,7 @@ def check(pid: str, text: str, may=None, *, probe: bool = False) -> dict:
         after.append(f"[labmon] monitor.toml 里的 {'、'.join('[local]' if k == 'local' else k for k in ign)} 不再生效（{'，'.join(why)}），不用改")
     # 静态核对独立主机的跨主机依赖 / 成组（读全局快照 todo，不新增 ssh 连接，#114）
     glob = snapshot() or {}
-    sa_ids = {h["id"] for h in cfg["hosts"] if is_standalone(h)}
+    sa_ids = {h["id"] for h in cfg["hosts"] if host_caps(h).home[0] == "local"}
     if sa_ids:
         by_id = {he.get("id"): he for he in glob.get("hosts") or []}
         for h in cfg["hosts"]:
@@ -815,7 +815,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
     eph_ended = []
     for h in snap.get("hosts") or []:
         name = h.get("label") or h["id"]
-        if h.get("ephemeral") and not h.get("ok"):  # 已结束的临时实例关掉就开不回来，不算主机，下面单列（#677）
+        if caps_of_entry(h).source == "ephemeral" and not h.get("ok"):  # 已结束的临时实例关掉就开不回来，不算主机，下面单列（#677）
             eph_ended.append(h)
             continue
         if h.get("returned"):
@@ -824,7 +824,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
         if h.get("pool"):                          # 算力池（#24）：合成主机，没有卡；连没连上看代读池车道的那台
             o.p(f"  {name}：交给池、还没放到哪台的清单在这里等" + ("" if h.get("ok") else f"；这一轮没读到池里的清单（{h.get('error') or '代读的主机连不上'}）"))
             continue
-        if h.get("ephemeral"):                     # 推模式临时主机（#213、#366、#570、#576、#578）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
+        if caps_of_entry(h).source == "ephemeral":                     # 推模式临时主机（#213、#366、#570、#576、#578）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
             gu = h.get("grace_until")
             hu = h.get("handover_until")
             now_t = snap.get("generated") or time.time()
@@ -1050,7 +1050,7 @@ def disk(pid: str, psnap: dict | None = None) -> dict:
             if (sw.get("cache") or 0) + (sw.get("scratch") or 0) > 0:
                 o.p(f"    清理自管缓存预览：labmon worker clean {hid} --project {pid}")
     local = s.get("local") or {}
-    hosts = {h["id"]: h for h in psnap.get("hosts") or [] if not h.get("returned") and not h.get("pool") and not h.get("ephemeral") and h["id"] not in sa}
+    hosts = {h["id"]: h for h in psnap.get("hosts") or [] if not h.get("returned") and not h.get("pool") and caps_of_entry(h).source != "ephemeral" and h["id"] not in sa}
     ids = [i for i in dict.fromkeys([*hosts, *local]) if i in hosts]
     if ids:
         o.p("各集群主机本地盘（续租、容器重启会清空；能重算的缓存放这里，用 needs= 声明）：")
@@ -1059,7 +1059,7 @@ def disk(pid: str, psnap: dict | None = None) -> dict:
         mine = f"本项目缓存 {_gib(loc.get('cache') or 0)}，单格临时 {_gib(loc.get('scratch') or 0)}" if loc else "本项目没有缓存"
         room = "，".join(f"{m.get('label') or m['path']} 剩 {m['avail_gb']:.1f} GiB" for m in h.get("mounts") or [] if m.get("avail_gb") is not None)
         o.p(f"  {h.get('label') or hid}：{mine}" + (f"；{room}" if room else ""))
-    eph_hosts = [h for h in psnap.get("hosts") or [] if h.get("ephemeral") and h.get("ok") and (h.get("mounts") or [])]
+    eph_hosts = [h for h in psnap.get("hosts") or [] if caps_of_entry(h).source == "ephemeral" and h.get("ok") and (h.get("mounts") or [])]
     if eph_hosts:
         o.p("临时主机存储（云盘与实例本地盘，不计入实验室共享盘）：")
         for h in eph_hosts:

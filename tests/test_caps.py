@@ -663,7 +663,7 @@ class HostCapsTest(unittest.TestCase):
                     payload = AG._host_cfg_payload(cfg)
                     self.assertEqual(payload["worker_env"], got)
                     self.assertEqual(payload["standalone"], CF.is_standalone(cfg))
-                    self.assertEqual(payload["member_auto"], bool(cfg.get("member_auto")))
+                    self.assertNotIn("member_auto", payload)
                     self.assertEqual(payload["restrict_projects"], "LABMON_RESTRICT_PROJECTS" in got)
 
                     ag = LA.LabmonAgent(
@@ -755,6 +755,157 @@ class HostCapsTest(unittest.TestCase):
                     self.assertIn("--standalone", cmd)
                 else:
                     self.assertNotIn("--standalone", cmd)
+
+
+class BackendCapsMigrationIntegrationTest(unittest.TestCase):
+    """U5b（#730）真实上游构造器集成断言：验证 10 类 CAP_PROFILES 经真实上游
+    overview._host_entry() / ephemeral.overview_hosts() 产出的快照条目与配置态在迁移后的后端模块上严格等价。"""
+
+    def _build_real_entries(self, td: str) -> tuple[dict[str, dict], dict[str, dict]]:
+        """返回 (cfgs, entries)：9 类常驻/借用主机走 overview._host_entry，临时主机走 ephemeral.overview_hosts。"""
+        from labmon import ephemeral as EP
+        from labmon import overview as OV
+
+        cfgs: dict[str, dict] = {}
+        entries: dict[str, dict] = {}
+        now = 1700001000.0
+        for pname, prof in CP.CAP_PROFILES.items():
+            if pname == "colab_ephemeral":
+                cfg = dict(prof.cfg)
+                cfgs[pname] = cfg
+                payload = {
+                    "host_id": cfg["id"],
+                    "label": cfg["label"],
+                    "project": cfg["project"],
+                    "accel": cfg["accel"],
+                    "cu_rate": cfg["cu_rate"],
+                    "started_at": cfg["started_at"],
+                    "ttl_end": cfg["ttl_end"],
+                    "ttl_s": 180,
+                    "instance_id": "inst-u5b-1",
+                    "gpus": [{"i": 0, "name": "NVIDIA L4"}],
+                    "storage": [{"path": "/tmp", "kind": "local", "label": "本地盘", "total_gb": 100.0, "avail_gb": 80.0}],
+                }
+                with mock.patch.object(EP.LS, "need"), mock.patch.object(EP.PJ, "require"):
+                    EP.push(payload, t=now)
+                online, _ended = EP.overview_hosts([], {}, {}, t=now)
+                self.assertEqual(len(online), 1)
+                entries[pname] = online[0]
+            else:
+                cfg = CF.host_defaults(dict(prof.cfg))
+                cfgs[pname] = cfg
+                raw = {
+                    "status": {
+                        "t": now,
+                        "info": {
+                            **(prof.runtime_status or {}).get("info", {}),
+                            "disk": [{"path": "/data", "total": 1000.0, "free": 600.0}],
+                        },
+                    },
+                    "log": [],
+                    "usage": [],
+                    "events": [],
+                    "clock": int(now),
+                    "stopped": "1700000000",
+                }
+                e = OV._host_entry(
+                    cfg, raw, None, False, None, Path(td), now,
+                    pool_map=prof.pool_map,
+                )
+                entries[pname] = e
+        return cfgs, entries
+
+    def test_ten_profiles_upstream_caps_and_backend_modules_equivalence(self):
+        from labmon import disk as DK
+        from labmon import lease as LS
+        from labmon import overview as OV
+        from labmon import pool as PO
+        from labmon import users as U
+
+        with tempfile.TemporaryDirectory() as td:
+            old_state = os.environ.get("LABMON_STATE")
+            os.environ["LABMON_STATE"] = td
+            try:
+                cfgs, entries = self._build_real_entries(td)
+                self.assertEqual(set(cfgs), set(CP.CAP_PROFILES))
+
+                # 1. 配置态 host_caps(cfg) 与真实上游快照态 caps_of_entry(entry) 严格等价
+                for pname, prof in CP.CAP_PROFILES.items():
+                    with self.subTest(step="caps_eq", profile=pname):
+                        c_cfg = CP.host_caps(cfgs[pname], pool_map=prof.pool_map)
+                        c_ent = CP.caps_of_entry(entries[pname])
+                        self.assertEqual(c_cfg, c_ent)
+
+                # 2. disk._shared_hosts / host_work_disk 与 caps.home 严格一致
+                hc_map = {str(c["id"]): c for pname, c in cfgs.items() if pname != "colab_ephemeral"}
+                shared_ids = {e["id"] for e in DK._shared_hosts(list(entries.values()), hc=hc_map)}
+                for pname, e in entries.items():
+                    c = CP.caps_of_entry(e)
+                    with self.subTest(step="disk", profile=pname):
+                        # _shared_hosts 仅排除本机工作盘（home[0] == "local"）
+                        self.assertEqual(e["id"] in shared_ids, c.home[0] != "local")
+                        wd = DK.host_work_disk(e, hc_map.get(e["id"]), t=1700001000.0)
+                        if c.home[0] == "local":
+                            self.assertIsNotNone(wd)
+                        else:
+                            self.assertIsNone(wd)
+
+                # 3. pool.may_claim 与 host_caps.claim 严格一致
+                for pname, c in cfgs.items():
+                    with self.subTest(step="pool_may_claim", profile=pname):
+                        self.assertEqual(PO.may_claim(c), CP.host_caps(c, pool_map=CP.CAP_PROFILES[pname].pool_map).claim)
+
+                # 4. users.is_external_host 对全部 10 类档案精确分类
+                expected_ext = {"pub_standalone_ssh", "personal_agent_mac", "personal_agent_win", "leased_other"}
+                for pname, c in cfgs.items():
+                    with self.subTest(step="is_external_host", profile=pname):
+                        self.assertEqual(U.is_external_host(c), pname in expected_ext)
+
+                # 5. lease.homes 对真实配置排除 agent、优先非 member_auto 共享盘
+                non_eph = [c for pname, c in cfgs.items() if pname != "colab_ephemeral"]
+                homes = LS.homes(non_eph)
+                picked_ids = {h["id"] for grp in homes.values() for h in grp}
+                self.assertNotIn("mac-bob", picked_ids)
+                self.assertNotIn("win-bob", picked_ids)
+                self.assertNotIn("srv-member", picked_ids)
+                self.assertIn("srv-self", picked_ids)
+                # 纯独立 SSH 主机（去掉全部共享盘主机）按主机隔离分组
+                sa_only = [cfgs["pub_standalone_ssh"], cfgs["leased_other"], cfgs["personal_agent_mac"]]
+                sa_homes = LS.homes(sa_only)
+                sa_picked = {h["id"] for grp in sa_homes.values() for h in grp}
+                self.assertEqual(sa_picked, {"ext-pub", "rent-a"})
+
+                # 6. overview._host_entry 的 stopped_blocks 与 stopped_blocks_relaunch(is_member=...) 一致
+                self.assertFalse(entries["member_auto"]["stopped_blocks"])
+                self.assertTrue(entries["scm_self"]["stopped_blocks"])
+                self.assertTrue(CF.stopped_blocks_relaunch("manual:1700000000", is_member=True))
+                self.assertFalse(CF.stopped_blocks_relaunch("auto:borrow_return", is_member=False))
+
+                # 7. overview._member_allowed_projects 与 _host_allowed_projects 对 member_auto 档案一致
+                with mock.patch.object(OV, "_projects_for_accounts", side_effect=lambda accts: {f"p:{a}" for a in accts}):
+                    self.assertEqual(
+                        OV._member_allowed_projects("bob"),
+                        OV._host_allowed_projects(cfgs["member_auto"]),
+                    )
+            finally:
+                if old_state is None:
+                    os.environ.pop("LABMON_STATE", None)
+                else:
+                    os.environ["LABMON_STATE"] = old_state
+
+    def test_worker_local_home_semantics(self):
+        """Worker.local_home() 与 standalone / _sched_standalone 标志一致。"""
+        from labmon.worker.core import Worker
+
+        w = object.__new__(Worker)
+        w.standalone = False
+        w._sched_standalone = False
+        self.assertFalse(w.local_home())
+        w._sched_standalone = True
+        self.assertTrue(w.local_home())
+        w._sched_standalone = False
+        w.standalone = True
+        self.assertTrue(w.local_home())
 
 
 if __name__ == "__main__":

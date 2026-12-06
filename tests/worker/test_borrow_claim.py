@@ -206,7 +206,7 @@ class BorrowClaimTest(UnitBase):
         self.assertEqual(self.b.shared_sources(), [])
         Path(self.b.p.sched).write_text(json.dumps({"claim": [{"pool": "a100", "projects": None}]}))
         self.assertEqual(self.b.shared_sources(), [])                                  # 借来的主机只认带项目名单的来源
-        with mock.patch.object(self.b, "is_standalone", return_value=True):
+        with mock.patch.object(self.b, "local_home", return_value=True):
             self.lend(["pa"])
             self.assertEqual(self.b.shared_sources(), [])
         from labmon.worker import consumes
