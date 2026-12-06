@@ -170,6 +170,38 @@ class CallTest(_Base):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             M.main(["report", "fixed", "0"])
 
+    def test_report_triage_token_file(self):
+        """#782：labmon report triage --token-file 使用专用 reports 令牌，不受过期 admin.token 拦截，403 不误导提示 login --admin。"""
+        base, hits = self.fake([
+            (200, {"rc": 0, "out": "已更新单条\n"}),
+            (200, {"rc": 0, "out": "已更新批量\n"}),
+            (403, {"error": "这个令牌没有「问题报告」权限"}),
+        ])
+        self.servers(base)
+        watcher = self.d / "reports.token"
+        watcher.write_text("watcher-triage-tok\n")
+        # 放一份已过期的 admin.token + admin.token.meta，确认 --token-file 不被误拦
+        adm = self.d / "admin.token"
+        adm.write_text("expired-admin-tok\n")
+        client._save_admin_meta(adm, time.time() - 60)
+        with mock.patch.dict(os.environ, {"LABMON_TOKEN": ""}), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(M.main(["report", "triage", "R-1", "accepted", "--issue", "782", "--note", "收口", "--token-file", str(watcher)]), 0)
+            self.assertEqual(M.main(["report", "triage", "R-1", "R-2", "closed", "--token-file", str(watcher)]), 0)
+        self.assertEqual((hits[0][0], hits[0][1], hits[0][2]["Authorization"]), ("POST", "/api/report/triage", "Bearer watcher-triage-tok"))
+        self.assertEqual(json.loads(hits[0][3]), {"report_id": "R-1", "status": "accepted", "issue": 782, "note": "收口"})
+        self.assertEqual((hits[1][1], hits[1][2]["Authorization"]), ("/api/report/triage", "Bearer watcher-triage-tok"))
+        self.assertEqual(json.loads(hits[1][3]), {"report_ids": ["R-1", "R-2"], "status": "closed", "issue": None, "note": None})
+        # 传 --token-file 返回 403 时不追加 labmon login --admin 提示，也不泄露令牌原文
+        with mock.patch.dict(os.environ, {"LABMON_TOKEN": ""}), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(M.main(["report", "triage", "R-1", "closed", "--token-file", str(watcher)]), 3)
+        self.assertIn("没有「问题报告」权限", err.getvalue())
+        self.assertNotIn("labmon login --admin", err.getvalue())
+        self.assertNotIn("watcher-triage-tok", err.getvalue())
+        # 令牌文件读不了返回退出码 3 且打中文错误
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(M.main(["report", "triage", "R-1", "closed", "--token-file", str(self.d / "missing.token")]), 3)
+        self.assertIn("读不了令牌文件", err.getvalue())
+
     def test_fallback_and_backoff(self):
         # 第一个地址连不上、第二个先 503 两次：做两遍也没事的 GET 依次试、退避 1、2 秒后拿到
         url, hits = self.fake([(503, {"error": "忙"}), (503, {}), (200, {"ok": 1})])

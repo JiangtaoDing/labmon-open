@@ -878,25 +878,43 @@ class AuthTest(unittest.TestCase):
         amy_ident = S.U.check({"Authorization": "Bearer " + amy}, "read")
         cats = [c[0] for c in S.U.view(amy_ident, {"generated": time.time(), "hosts": [], "projects": []})["event_cats"]]
         self.assertIn("report", cats)
-        # 处置回执鉴权与参数校验
+        # 处置回执鉴权与参数校验（#782：管理员 reports 作用域可用，admin 兼容；普通用户、非 reports 作用域、降级管理员均拒）
+        deployer = make_token("boss", role="admin", scopes=("deploy",))
+        proj_boss = make_token("boss", role="admin", scopes=("project",))
+        read_boss = make_token("boss", role="admin", scopes=("read",))
         payload = {"report_id": rid1, "status": "accepted", "issue": 379, "note": "已建单跟进"}
         self.assertEqual(self.call(triage_url, payload)[0], 401)
         self.assertEqual(self.call(triage_url, payload, tok=amy)[0], 403)
         self.assertEqual(self.call(triage_url, payload, tok=read_amy)[0], 403)
-        self.assertEqual(self.call(triage_url, payload, tok=watcher)[0], 403)
+        self.assertEqual(self.call(triage_url, payload, tok=deployer)[0], 403)
+        self.assertEqual(self.call(triage_url, payload, tok=proj_boss)[0], 403)
+        self.assertEqual(self.call(triage_url, payload, tok=read_boss)[0], 403)
+        # 曾为管理员签发的 reports 令牌在账号降级为普通用户后立刻被拒
+        ex_adm = make_token("exadm", role="admin", scopes=("reports",))
+        S.U.set_role("exadm", "user", "boss")
+        self.assertEqual(self.call(triage_url, payload, tok=ex_adm)[0], 403)
+        # reports 作用域严格隔离：不能调用高危 admin/deploy 接口，也不能读报告原文
+        self.assertEqual(self.call(self.lan + "/api/users", tok=watcher)[0], 403)
+        self.assertEqual(self.call(self.lan + "/api/admin/deploy", {}, tok=watcher)[0], 403)
+        self.assertEqual(self.call(self.lan + "/api/borrow", {}, tok=watcher)[0], 403)
+        self.assertEqual(self.call(self.lan + "/api/report/deployed", {"before": time.time()}, tok=watcher)[0], 403)
+        self.assertEqual(self.call(self.lan + "/records.json?cat=report", tok=watcher)[0], 403)
+        # 真实上游 users.scope_info() 文案与「我的账号」一致包含分诊回执说明
+        self.assertIn("分诊回执", S.U.scope_info()["reports"][1])
         for bad in ({"status": "unknown"}, {"report_id": ""}, {"issue": 0}, {"issue": -5}, {"issue": True},
                     {"issue": "379"}, {"note": "x" * 201}, {"note": "a\x00b"}):
-            self.assertEqual(self.call(triage_url, {**payload, **bad}, tok=admin)[0], 400)
-        self.assertEqual(self.call(triage_url, {**payload, "report_id": "R-nonexistent"}, tok=admin)[0], 404)
-        # 备用节点拒绝（HTTP _standby 与后端 lease.need 双保险）
+            self.assertEqual(self.call(triage_url, {**payload, **bad}, tok=watcher)[0], 400)
+        self.assertEqual(self.call(triage_url, {**payload, "report_id": "R-nonexistent"}, tok=watcher)[0], 404)
+        # 备用节点拒绝（HTTP _standby 与后端 lease.need 双保险，reports 与 admin 令牌同受保护）
         with mock.patch.object(S.LS, "primary", return_value=False):
-            st_sb, _, raw_sb = self.call(triage_url, payload, tok=admin)
-            self.assertEqual(st_sb, 409)
-            self.assertTrue(json.loads(raw_sb)["standby"])
+            for tok in (watcher, admin):
+                st_sb, _, raw_sb = self.call(triage_url, payload, tok=tok)
+                self.assertEqual(st_sb, 409)
+                self.assertTrue(json.loads(raw_sb)["standby"])
             with self.assertRaises(K.ConfigError):
                 RC.triage_report(rid1, "accepted", by="boss", note="x", issue=379)
-        # 管理员写入与更新处置回执，本人可见最新回执且看不到内部审计行，他人完全隔离
-        st_ok, _, raw_ok = self.call(triage_url, payload, tok=admin)
+        # 管理员 reports 令牌写入处置回执，admin 令牌兼容更新；本人可见最新回执且看不到内部审计行，他人完全隔离
+        st_ok, _, raw_ok = self.call(triage_url, payload, tok=watcher)
         self.assertEqual(st_ok, 200)
         res = json.loads(raw_ok)
         self.assertEqual((res["report_id"], res["triage"]["status"], res["triage"]["issue"], res["triage"]["note"], res["triage"]["by"]),
@@ -941,19 +959,20 @@ class AuthTest(unittest.TestCase):
         def states():
             rows = json.loads(self.call(self.lan + "/records.json?cat=report", tok=amy)[2])["rows"]
             return {r["report_id"]: (r.get("triage") or {}).get("status") for r in rows}
-        # 批量：缺一份整批 404、一份不写；参数校验
-        self.assertEqual(self.call(triage, {"report_ids": rids[:2] + ["R-nonexistent"], "status": "closed"}, tok=admin)[0], 404)
+        # 批量：缺一份整批 404、一份不写；参数校验；reports 作用域可批量标定回执（#782）
+        self.assertEqual(self.call(triage, {"report_ids": rids[:2] + ["R-nonexistent"], "status": "closed"}, tok=watcher)[0], 404)
         self.assertEqual(set(states().values()), {None})
         for bad in ([], [""], "R-x", [1], ["R-x"] * (RC.REPORT_BATCH + 1)):
-            self.assertEqual(self.call(triage, {"report_ids": bad, "status": "closed"}, tok=admin)[0], 400, bad)
-        st, _, raw = self.call(triage, {"report_ids": rids[:2], "status": "accepted", "issue": 700}, tok=admin)
+            self.assertEqual(self.call(triage, {"report_ids": bad, "status": "closed"}, tok=watcher)[0], 400, bad)
+        st, _, raw = self.call(triage, {"report_ids": rids[:2], "status": "accepted", "issue": 700}, tok=watcher)
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["report_ids"], rids[:2])
         self.assertEqual(self.call(triage, {"report_id": rids[2], "status": "accepted", "issue": 701}, tok=admin)[0], 200)
-        # 已修复：只有 reports（或 admin）作用域；普通用户、deploy 令牌不行；单号没关的不动
+        # 已修复：只有 reports（或 admin）作用域；普通用户、deploy 令牌不行；deploy 令牌也不能标 triage
         self.assertEqual(self.call(fixed, {"issues": [700]}, tok=amy)[0], 403)
         self.assertEqual(self.call(fixed, {"issues": [700]}, tok=deployer)[0], 403)
-        self.assertEqual(self.call(triage, {"report_id": rids[0], "status": "closed"}, tok=watcher)[0], 403)
+        self.assertEqual(self.call(triage, {"report_id": rids[0], "status": "closed"}, tok=deployer)[0], 403)
+        self.assertEqual(self.call(lan_deployed, {"before": time.time()}, tok=watcher)[0], 403)
         for bad in (None, "700", [0], [True], ["700"]):
             self.assertEqual(self.call(fixed, {"issues": bad}, tok=watcher)[0], 400, bad)
         st, _, raw = self.call(fixed, {"issues": [700, 999]}, tok=watcher)

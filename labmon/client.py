@@ -349,13 +349,14 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
         wait = min(wait * 2, BACKOFF_MAX)
 
 
-def run(method: str, path: str, body=None, *, admin: bool = False, ap=None, timeout: float = 600, as_json: bool = False) -> int:
+def run(method: str, path: str, body=None, *, admin: bool = False, ap=None, timeout: float = 600, as_json: bool = False,
+        token_path: Path | None = None) -> int:
     """命令行一条命令走接口：回话 {rc, out, err} 原样打出、按 rc 退出；usage 是参数错（ap.error，退出码 2）。
-    as_json：标准输出改打回话的 data（只读命令的 --json，#52），err 照打。看板回了错打它的原因、退出 3（要管理员的命令 403 时加一句该怎么办）；连不上退出 2。"""
+    as_json：标准输出改打回话的 data（只读命令的 --json，#52），err 照打。看板回了错打它的原因、退出 3（要管理员的命令未指定 token_path 且 403 时加一句该怎么办）；连不上退出 2。"""
     try:
-        r = call(method, path, body, admin=admin, timeout=timeout)
+        r = call(method, path, body, admin=admin, timeout=timeout, token_path=token_path)
     except Failed as e:
-        print(f"[labmon] {e.msg}" + (f"；{ADMIN_HINT}" if admin and e.code == 403 else ""), file=sys.stderr)
+        print(f"[labmon] {e.msg}" + (f"；{ADMIN_HINT}" if admin and token_path is None and e.code == 403 else ""), file=sys.stderr)
         return 3
     except Unreachable as e:
         print(f"[labmon] {e}", file=sys.stderr)

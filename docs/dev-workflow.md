@@ -114,7 +114,7 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
      - `DUPLICATE`：与已有 Issue/PR 或近期已处理项重复 → 不建新单，有新证据时脱敏追加到原单；
      - `OUT_OF_SCOPE`（或 `WONTFIX`）：超出职责边界或已明确不做 → 不建公开单（外部 Issue 则礼貌说明边界后关闭），私有留痕并一行简报维护者；
      - `NEED_INFO`：现象模糊或缺少复现/关键证据 → 挂起待补充，不急于建单或派工。
-  - 看板报告的分诊结果同时写两处（#657）：看板处置回执给报告人看，`labmon report triage <编号…> <状态> [--issue N] [--note "一句话"]`（管理员令牌，一次可标多份；页面「记录 → 问题报告」的「处置」同效）；本地私有台账只留内部关联与理由，经 `python3 -I tools/issue_watch.py triage add` 写入 `$LABMON_STATE/issue_watch/triage.jsonl`（不入库、不公开）。五态对应的回执：
+  - 看板报告的分诊结果同时写两处（#657、#782）：看板处置回执给报告人看，`labmon report triage <编号…> <状态> [--issue N] [--note "一句话"] --token-file ~/.config/labmon/reports.token`（使用报告专用 `reports.token`，一次可标多份，开发与部署全链路零依赖高危 `admin.token`；页面「记录 → 问题报告」的「处置」同效）；本地私有台账只留内部关联与理由，经 `python3 -I tools/issue_watch.py triage add` 写入 `$LABMON_STATE/issue_watch/triage.jsonl`（不入库、不公开）。五态对应的回执：
     - `ACCEPT_AUTO` → `accepted`，`--issue` 写新开的公开单号；
     - `ACCEPT_NEED_APPROVAL` → 已建单的写 `accepted` 带单号；只等拍板、还没建单的先不写（看板上仍是待处理），拍板后补；
     - `DUPLICATE` → `duplicate`，`--issue` 写原单号（原单修好时跟着推进）；

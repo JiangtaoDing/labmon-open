@@ -51,7 +51,7 @@ function freezeClock(ms) {
 // 看板账号（#160）的缺省：管理员、从内网入口来（平台操作与写操作都能做），与 users.me 同形
 const ADMIN_ME = {name: "boss", fleet_person: "ME", role: "admin", role_name: "管理员", scopes: ["admin", "backup", "deploy", "project", "read"], via: "session", entry: "lan", entry_name: "内网入口",
   admin: true, ops: true, write: true, account: true, sessions: [], tokens: [], token_scopes: ["read", "project", "deploy", "backup", "admin"],
-  scope_info: {read: ["只读", "看页面与数据"], project: ["项目", "项目的写操作"], deploy: ["部署", "部署脚本"], backup: ["备份", "备份脚本"], admin: ["管理员", "全部；1 小时过期"]}};
+  scope_info: {read: ["只读", "看页面与数据"], project: ["项目", "项目的写操作"], deploy: ["部署", "部署脚本"], backup: ["备份", "备份脚本"], reports: ["问题报告", "总控等待与分诊：读报告元数据、写入分诊回执、推进已修复"], admin: ["管理员", "全部；1 小时过期"]}};
 // 建一个上下文并把页面脚本跑起来：脚本第一行 `let D = …;` 换成传入的快照（与 collect.write_page 同样把 < 转义）
 // protocol：缺省 http:（经看板服务打开，LIVE 为真）；file: 是直接打开渲染出的文件；embed：项目页嵌在工作台的 iframe 里（window.top 不是自己）
 // me：页面上的 ME（看板服务发页面时填的「我是谁」）；不给时模板里还没填的按管理员（ADMIN_ME），看板服务已填好的（部署时的 smoke.js）照原样

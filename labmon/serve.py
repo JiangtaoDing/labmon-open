@@ -3721,7 +3721,7 @@ ROUTES = [
     _R("POST", r"/api/users/public-ops", "admin", admin=True, lan=True),
     _R("GET", r"/api/reports", "reports", admin=True),
     _R("POST", r"/api/report", "project", own="report"),
-    _R("POST", r"/api/report/triage", "admin", admin=True),
+    _R("POST", r"/api/report/triage", "reports", admin=True),            # 问题报告分诊回执：管理员的 reports 作用域（admin 令牌与页面会话兼容，#782）
     _R("POST", r"/api/report/fixed", "reports", admin=True),             # 总控等待按已关闭的公开单号把回执推进为已修复（#657）
     _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True),   # 部署脚本核对通过后推进为已部署并告诉报告人（#657）
     _R("POST", r"/api/notify/send", "project", own="body"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发

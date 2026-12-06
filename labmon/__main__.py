@@ -871,6 +871,7 @@ def _cmd_report_triage(argv: list[str]) -> int:
     ap.add_argument("status", choices=REPORT_TRIAGE_STATUSES, help="处置状态：" + "、".join(f"{k}（{lab}）" for k, lab, _ in REPORT_TRIAGE))
     ap.add_argument("--issue", type=int, help="关联公开 Issue 编号（正整数）")
     ap.add_argument("--note", help="一句话处置说明（最多 200 字；传空串可清空）")
+    ap.add_argument("--token-file", type=Path, help="报告专用令牌文件（reports 作用域，如 ~/.config/labmon/reports.token）")
     a = ap.parse_args(argv)
     if a.issue is not None and a.issue < 1:
         ap.error("--issue 要是正整数")
@@ -878,7 +879,8 @@ def _cmd_report_triage(argv: list[str]) -> int:
         ap.error(f"一次最多标 {REPORT_BATCH} 份报告")
     body = {"report_id": a.report_ids[0]} if len(a.report_ids) == 1 else {"report_ids": a.report_ids}
     return client.run("POST", "/api/report/triage", {**body, "status": a.status, "issue": a.issue, "note": a.note},
-                      admin=True, ap=ap, timeout=30)
+                      admin=a.token_file is None, token_path=a.token_file.expanduser() if a.token_file else None,
+                      ap=ap, timeout=30)
 
 
 def _cmd_report_fixed(argv: list[str]) -> int:
