@@ -1215,4 +1215,96 @@ module.exports = function register(ctx) {
     has(tp, `sh_y（${dy} · ${run(A, "hostShort(hostOf(\"srv-b\"))")}）`, "在别的成员上的尝试同样画在池那条车道上：" + (tp.match(/.{0,80}sh_y.{0,40}/) || [""])[0]);
     ok(run(A, `rowAtt(D.lanes.find(l => l.id === "${sl}"), "srv-b").length`) === 0 && run(A, `rowAtt(D.lanes.find(l => l.id === "${sl}"), "pool").length`) === 2, "rowAtt 按 onRow 归到池那一行");
   });
+  t("project", "#732 项目页时间线「按车道 / 按主机」视图切换、池外借用机展开与共享清单表头提示", () => {
+    // 1. 无共享清单的项目页：不出现「按车道 / 按主机」切换控件
+    const Plain = pjCtx(PJ, EVN);
+    run(Plain, "drawTimeline()");
+    ok(!el(Plain, "tlbar").innerHTML.includes("data-tlmode"), "无共享清单时不显示视图切换控件");
+
+    // 2. 共享清单 + 池成员 + 池外借用机 + 排队未认领 + 失败尝试 + 跨任务依赖
+    const d = J("project_shared.json"), sl = "ps/jobs/s.txt";
+    // 给池成员 srv-a / srv-b 补齐 caps.pool 与历史采样；新增池外借用机 srv-ext（带 borrow 与 lease_end、历史曲线）
+    for (const h of d.hosts) {
+      if (h.id === "srv-a" || h.id === "srv-b") {
+        h.pool_id = "shared";
+        h.pool_label = "共有算力池";
+        h.caps = {source: "hosts", link: "ssh", ops: [], runner: "worker", home: ["shared", ""], disk_scan: "shared", claim: true, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "public", keepalive: "none", pool: "shared"};
+      }
+    }
+    d.hosts.push({
+      id: "srv-ext", label: "srv-ext（池外借用）", ok: true,
+      gpus: [{index: 0, name: "RTX", util: 65, mem_used: 8192, mem_total: 24576, temp: 60, power: 200, power_limit: 350}],
+      cpu: {used: 4, quota: 16, cpus: 16, pct: 25},
+      borrow: {holder: "组员乙", until: NOW + 2 * H},
+      lease_end: NOW + 3 * H,
+      caps: {source: "hosts", link: "ssh", ops: [], runner: "worker", home: ["shared", ""], disk_scan: "shared", claim: true, lifetime: "borrowed", deadline: true, billing: "none", platform_ops: "none", tenancy: "borrowed", keepalive: "none", pool: null},
+    });
+    d.history = [
+      ...(d.history || []),
+      {t: NOW - 3 * H, host: "srv-a", ok: true, busy: [80], cpu_pct: 40},
+      {t: NOW - 1 * H, host: "srv-a", ok: true, busy: [90], cpu_pct: 55},
+      {t: NOW - 3 * H, host: "srv-ext", ok: true, busy: [50], cpu_pct: 20},
+      {t: NOW - 1 * H, host: "srv-ext", ok: true, busy: [70], cpu_pct: 35},
+    ];
+    // 增加池外借用机认领的已完成任务与失败尝试，以及跨机依赖 sh_1 -> sh_3
+    d.jobs.push({
+      id: "sh_ext_done", lane: sl, group: d.groups[0]?.id || "g1", status: "done",
+      start_ts: NOW - 2.5 * H, end_ts: NOW - 1.5 * H, est_min: 60, actual_min: 60, host: "srv-ext",
+    });
+    const sh3 = d.jobs.find(j => j.id === "sh_3");
+    if (sh3) sh3.deps = [[d.id, "sh_1"]];
+    d.attempts = [...(d.attempts || []), {name: "sh_ext_fail", lane: sl, t0: NOW - 2.8 * H, t1: NOW - 2.7 * H, host: "srv-ext"}];
+
+    const A = pjCtx(d, EVN);
+    run(A, "const __ts = tlShow; tlShow = (b, rs, o) => { __rows = rs.map(r => r.key); return __ts(b, rs, o); }");
+    run(A, `TL.v = {a: ${-4 * H}, b: ${4 * H}}; drawTimeline()`);
+
+    // 2a. 默认「按车道」视图
+    const barLane = el(A, "tlbar").innerHTML;
+    has(barLane, 'data-tlmode="lane" class="on"', "默认选中按车道");
+    has(barLane, 'data-tlmode="host"', "提供按主机切换按钮");
+    const tlLane = el(A, "tlbox").innerHTML;
+    clean(tlLane, "#732 按车道时间线");
+    has(tlLane, "算力池 +借 组员乙", "按车道表头提示池外借用机短名");
+    const tipLane = tips(tlLane);
+    ok(!tipLane.includes("卡与 CPU 看那台的表头"), "不应再包含过时的卡与 CPU 文案");
+    has(tipLane, "切到时间线右上「按主机」视图", "按车道悬停引导切换到按主机视图");
+    has(tipLane, "借 组员乙（池外借用）：完成 1", "按车道悬停列出池外借用机认领统计");
+    has(tipLane, "srv-a：在跑 1", "按车道悬停列出池成员认领统计");
+    ok(!run(A, "__rows").includes("host:srv-ext"), "按车道下池外借用机不单列物理机行");
+    for (const id of ["sh_1", "sh_2", "sh_3", "sh_ext_done"]) {
+      ok((tlLane.match(new RegExp(`data-id="${id}"`, "g")) || []).length === 1, "按车道下 " + id + " 恰画一次");
+    }
+
+    // 2b. 切换到「按主机」视图
+    run(A, 'LS.set("tlmode", "host"); drawTimeline()');
+    const barHost = el(A, "tlbar").innerHTML;
+    has(barHost, 'data-tlmode="host" class="on"', "切到按主机后按钮高亮");
+    const rowsHost = run(A, "__rows"), tlHost = el(A, "tlbox").innerHTML;
+    clean(tlHost, "#732 按主机时间线");
+    ok(rowsHost.includes("host:srv-a") && rowsHost.includes("host:srv-ext"), "按主机下展开池成员与池外借用机物理机行：" + JSON.stringify(rowsHost));
+    ok(rowsHost.includes("lane:srv-ext:" + sl), "池外借用机行下挂载共享清单认领行：" + JSON.stringify(rowsHost));
+    ok(rowsHost.includes("host:pool") && rowsHost.includes("lane:pool:" + sl), "存在未认领排队任务 sh_3 时保留共享池待认领行");
+    has(tlHost, "算力池 · 待认领", "按主机下伪主机表头标注待认领");
+    has(tlHost, "（共享）", "物理机下的共享认领行标注（共享）");
+    ok(!tlHost.includes("在这台跑完"), "共享认领行不应误写「在这台跑完」");
+    has(tlHost, 'class="tl-expiry"', "池外借用机行复用 U3a expiryLine 绘制到期截止线");
+    ok(run(A, "!!TLH['srv-a'] && !!TLH['srv-ext']"), "展开后的池成员与池外借用机均渲染 GPU/CPU 曲线并填充 TLH");
+    const tipHost = tips(tlHost);
+    has(tipHost, "由 srv-ext（池外借用） 认领", "物理机下共享认领行悬停写明认领关系");
+    has(tipHost, "sh_ext_fail", "失败尝试按 x.host 归入池外借用机行");
+    has(tlHost, 'data-a="sh_1" data-b="sh_3"', "按主机下跨物理机与待认领行的依赖连线正常绘制");
+    // 严格分区：每个任务恰好画一次，无丢失无重复
+    for (const id of ["sh_1", "sh_2", "sh_3", "sh_ext_done"]) {
+      ok((tlHost.match(new RegExp(`data-id="${id}"`, "g")) || []).length === 1, "按主机下 " + id + " 恰画一次");
+    }
+
+    // 2c. 所有共享任务均已认领（无未认领排队）时，按主机视图自动收起空的伪主机待认领行
+    run(A, `D.jobs.find(j => j.id === "sh_3").host = "srv-b"; D.jobs = D.jobs.filter(j => j.id !== "sh_v"); indexJobs(D); drawTimeline()`);
+    ok(!run(A, "__rows").includes("host:pool"), "无未认领任务时按主机视图不显示空伪主机行：" + JSON.stringify(run(A, "__rows")));
+
+    // 2d. 多个池外主机认领时，按车道表头紧凑显示 +2外部
+    run(A, `D.jobs.push({id: "sh_ext2", lane: "${sl}", group: D.groups[0]?.id || "g1", status: "done", start_ts: NOW - ${2 * H}, end_ts: NOW - ${H}, host: "srv-ext2"}); indexJobs(D); LS.set("tlmode", "lane"); drawTimeline()`);
+    has(el(A, "tlbox").innerHTML, "算力池 +2外部", "多台池外主机认领时表头紧凑显示 +N外部");
+  });
 };

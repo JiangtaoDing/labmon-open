@@ -276,11 +276,52 @@ const jobsOf = lane => JOBS_BY_LANE.get(lane) || [];
 // 运行中、在车道之外的主机上跑的那一格（#100：清单搬走前那台放行的，在那台跑完，任务的 host 是那台）：时间线按格子实际在哪台分行（rowJobs），
 // 车道名后面标「在 X 上跑完」（jobLane）；主机不在本项目的主机表里的（那台已没有本项目的登记）只写 id
 const hostOf = id => D.hosts.find(h => h.id === id) || EPH_GRP.get(id)?.host || {id, label: id};     // 已关闭临时实例的规格组（#674）也认
-// 一条任务或失败的尝试画在时间线的哪一行（唯一判断，#649）：算力池共享清单（#581）是池那一组下一条稳定的逻辑车道，认领它的是哪台都画在池那一行；
-// 其余车道按实际跑的那台（x.host，#99、#100），没有就是车道所在主机
-const onRow = (l, hid, x) => l.shared ? hid === l.host : (x.host || l.host) === hid;
-const rowJobs = (l, hid) => jobsOf(l.id).filter(j => onRow(l, hid, j));
-const rowAtt = (l, hid) => (ATT_BY_LANE.get(l.id) || []).filter(x => onRow(l, hid, x));
+// 时间线视图模式（#732）：仅项目存在共享清单时生效，持久化到项目级 LS（"lane" 按车道默认 / "host" 按物理主机展开）
+const tlMode = () => D.lanes.some(l => l.shared) && LS.get("tlmode", "lane") === "host" ? "host" : "lane";
+// 一条任务或失败的尝试画在时间线的哪一行（唯一判断，#649、#732）：
+// 「按车道」（默认）：共享清单（#581、#671）画在伪主机那一行；「按主机」：共享清单已认领（带 x.host）归入实际执行物理机行，未认领留在伪主机待认领行；
+// 其余车道均按实际跑的那台（x.host，#99、#100），没有就是车道所在主机
+const onRow = (l, hid, x, mode = tlMode()) => l.shared && mode !== "host" ? hid === l.host : (x.host || l.host) === hid;
+const rowJobs = (l, hid, mode = tlMode()) => jobsOf(l.id).filter(j => onRow(l, hid, j, mode));
+const rowAtt = (l, hid, mode = tlMode()) => (ATT_BY_LANE.get(l.id) || []).filter(x => onRow(l, hid, x, mode));
+// 统计某共享清单伪主机（pool:<id> 或 domain）下实际参与认领的真实物理机（唯一实现，#732）：
+// 用 U3a 原语 hostCaps(h).pool 区分池成员与池外主机（含同盘借用机）
+function sharedClaimers(poolHost) {
+  const isDom = poolHost.id === DOMAIN_ID;
+  const shLanes = D.lanes.filter(l => l.shared && l.host === poolHost.id);
+  const pid = poolHost.pool_id || (!isDom && shLanes[0]?.shared) || (String(poolHost.id || "").startsWith("pool:") ? String(poolHost.id).slice(5) : poolHost.id);
+  const by = new Map();
+  const slot = hid => {
+    let rec = by.get(hid);
+    if (!rec) {
+      const h = hostOf(hid);
+      const ext = !isDom && hostCaps(h).pool !== pid && h.pool_id !== pid;
+      rec = {hid, host: h, running: 0, done: 0, failed: 0, total: 0, external: ext};
+      by.set(hid, rec);
+    }
+    return rec;
+  };
+  for (const l of shLanes) {
+    for (const j of jobsOf(l.id)) {
+      if (!j.host) continue;
+      const r = slot(j.host);
+      r.total++;
+      if (j.status === "running") r.running++;
+      else if (j.status === "done") r.done++;
+      else if (j.status === "failed") r.failed++;
+    }
+    for (const a of ATT_BY_LANE.get(l.id) || []) if (a.host) slot(a.host);
+  }
+  return [...by.values()].sort((a, b) => (b.running - a.running) || (b.total - a.total) || (Number(b.external) - Number(a.external)) || hostShort(a.host).localeCompare(hostShort(b.host)));
+}
+// 共享清单伪主机在时间线左栏的表头文字（hostLab 与 lw 估算共用，#732）
+function poolHeadText(host) {
+  if (tlMode() === "host") return `${hostShort(host)} · 待认领`;
+  const ext = sharedClaimers(host).filter(x => x.external);
+  if (!ext.length) return hostShort(host);
+  if (ext.length === 1) return `${hostShort(host)} +${hostShort(ext[0].host)}`;
+  return `${hostShort(host)} +${ext.length}外部`;
+}
 // 共享车道（#581）的运行行写认领它的那台；那台失联（frozen）时所有权冻结，确认它不在跑后由项目方 queue retry --force
 const awayText = j => !j.host ? "" : D.lanes.find(l => l.id === j.lane)?.shared
   ? `由 ${hostShort(hostOf(j.host))} 认领` + (j.frozen ? "（所在主机失联，所有权冻结）" : "") : `在 ${hostShort(hostOf(j.host))} 上跑完`;
@@ -932,6 +973,7 @@ function drawTimeline() {
   const depShow = LS.get("tldep", true);
   box.classList.toggle("nodep", !depShow);
   const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
+  const hasShared = D.lanes.some(l => l.shared), mode = tlMode();
   const showAll = LS.get("tlall", false), rows = [], used = new Set();
   const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
   let hidden = 0, hiddenDone = 0;
@@ -940,20 +982,28 @@ function drawTimeline() {
     ...D.jobs.map(j => j.host),
     ...(D.attempts || []).map(j => j.host),
   ].filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
-  // 算力池伪主机那一组只放共享清单（#581、#671）
+  // 算力池伪主机那一组只放共享清单（#581、#671）；「按主机」视图下伪主机只保留未认领排队任务，已认领任务按 x.host 展开到对应物理机行（#732）
   // 已关闭的临时实例按规格归组画（EPH_GRP，#674），不各占一行
   const allShown = [...D.hosts.filter(h => !ephemeralClosed(h) && (!h.pool || D.lanes.some(l => l.shared && l.host === h.id))), ...[...EPH_GRP.values()].map(g => g.host), ...extra].map(h => {
     const lanes = h.eph_spec ? [EPH_GRP.get(h.id).lane] : D.lanes.filter(l => l.host === h.id && !l.missing && (!h.pool || l.shared)), ran = (l, hid) => rowAtt(l, hid).some(x => win(x.t0, x.t1));
     const vis = [];
     for (const l of lanes) {
+      if (mode === "host" && h.pool) {
+        const rj = rowJobs(l, h.id), ra = rowAtt(l, h.id);
+        if (!rj.length && !ra.length) continue;
+        const inWin = rj.some(j => j.status === "queued" || win(jobT0(j), barT1(j))) || ran(l, h.id);
+        if (showAll) vis.push(l);
+        else if (tlLockFlag(`lane:${h.id}:${l.id}`, inWin)) vis.push(l);
+        else hidden++;
+        continue;
+      }
       const inWin = l.unfinished || rowJobs(l, h.id).some(j => win(jobT0(j), barT1(j))) || ran(l, h.id);
       if (showAll) vis.push(l);
       else if (foldDone && l.done_lane) hiddenDone++;
       else if (tlLockFlag(`lane:${h.id}:${l.id}`, inWin)) vis.push(l);
       else hidden++;
     }
-    // 清单已搬到别的主机、这台还在跑完手上那一格（#100）：照这条车道另起一行挂在这台下面，只画这台的那几格；
-    // 算力池共享清单的任务与失败的尝试都画在池那一行（onRow），不在认领它的成员下另起一行（#649）
+    // 清单已搬到别的主机、这台还在跑完手上那一格（#100），或「按主机」视图下物理机认领的共享清单任务（#732）：挂在这台物理机下面
     const left = D.lanes.filter(l => l.host !== h.id && (rowJobs(l, h.id).length || rowAtt(l, h.id).length));
     const away = left.filter(l => showAll || tlLockFlag(`away:${h.id}:${l.id}`, rowJobs(l, h.id).some(j => j.status === "running" || win(jobT0(j), barT1(j))) || ran(l, h.id)));
     hidden += left.length - away.length;
@@ -992,13 +1042,19 @@ function drawTimeline() {
   const hasDone = foldDone && D.lanes.some(l => l.done_lane);
   const emptyHf = hostFilterOn && !shown.length ? `<div class="sm mut" style="margin-top:4px">当前筛选下没有主机，<span class="more" data-tlhf="all">显示全部 ${allShown.length} 台</span></div>` : "";
   const more = emptyHf + (hideMsg || showAll ? `<div class="sm mut" style="margin-top:2px"><span class="more" data-tlall="1">${showAll ? (hasDone ? "收起已跑完与这段时间没有任务的车道" : "收起这段时间没有任务的车道") : `另有 ${hideMsg}的车道，显示`}</span></div>` : "");
-  // 左栏要多宽（#108）：主机短名（入池主机留出角标宽）、车道名（从 x=18 起，右边留计划项圆点）都写得下；tlSvg 再按上限截
-  const lw = Math.max(0, ...shown.flatMap(([h, vis]) => [textW(hostShort(h)) + (h.pool_label ? POOL_BADGE_W + 4 : 0) + 8,
+  // 左栏要多宽（#108）：主机短名（入池主机留出角标宽、共享清单伪主机含池外提示）、车道名（从 x=18 起，右边留计划项圆点）都写得下；tlSvg 再按上限截
+  const lw = Math.max(0, ...shown.flatMap(([h, vis]) => [textW(h.pool ? poolHeadText(h) : hostShort(h)) + (h.pool_label ? POOL_BADGE_W + 4 : 0) + 8,
     ...vis.map(l => 26 + 7 * Math.min(4, multi ? gsOf(l).length : 0) + textW(laneLabel(l) + laneTail(l, packOf(l).n > 1)))]));
   const seen = tlShow(box, rows, {markers: D.markers, more, under: depLines, lw, items: () => tlItems(gcolor([...used][0]))});
   const bar = document.getElementById("tlbar");
   if (bar) {
     let pre = "";
+    if (hasShared) {
+      pre += `<div class="seg" role="group" aria-label="时间线视图">`
+        + `<button data-tlmode="lane" class="${mode === "lane" ? "on" : ""}" ${tip("按逻辑车道展示（默认）：共享清单合并在共享池行下，保留空档与推演排队")}>按车道</button>`
+        + `<button data-tlmode="host" class="${mode === "host" ? "on" : ""}" ${tip("按物理主机展开：将共享清单已认领任务归入实际执行物理机行，查看整机 GPU/CPU 曲线与单机排布")}>按主机</button>`
+        + `</div>`;
+    }
     if (hostFilterOn) {
       const runN = allShown.filter(hostRunning).length, selHost = hf.startsWith("h:") ? hf.slice(2) : "";
       const opts = `<option value="all"${!selHost ? " selected" : ""}>按主机…</option>`
@@ -1137,14 +1193,27 @@ const hostLong = c => c.vt1 - c.vt0 > 36 * 3600;     // 看的区间超过一天
 // 主机表头的行名（左栏，不随平移动）
 function hostLab(host, ev, y, h, c) {
   const long = hostLong(c), ub = y + (ev ? h - 15 : h - 2), cv = cpuView(host), cy = y + (ub - y) / 2, bw = host.pool_label ? POOL_BADGE_W + 4 : 0;
-  const htxt = fit(hostShort(host), Math.max(24, c.L - 6 - bw));
+  const htxt = fit(host.pool ? poolHeadText(host) : hostShort(host), Math.max(24, c.L - 6 - bw));
   const bx = Math.min(c.L - 4 - POOL_BADGE_W, textW(htxt) + 4);
   if (host.eph_spec) return `<text class="lab" x="0" y="${cy + 5}" style="font-weight:600;fill:var(--muted)" ${tip(`${host.label}：已关闭的临时实例（离线或已释放）按规格归在一起，开不回来，不再各占一行\n`
     + host.members.map(h => `${h.label || h.id}：${hostState(h, NOW).detail || hostState(h, NOW).label}${h.instance_id ? `（实例 ${h.instance_id}）` : ""}`).join("\n"))}>${esc(htxt)}</text>`;
-  if (host.pool) return `<text class="lab" x="0" y="${cy + 5}" style="font-weight:600" ${tip(`${host.label}\n${sharedWhat(host.id).name}：${sharedWhat(host.id).who}逐行认领，`
-    + "不是一台主机：各行跑在认领它的那台，卡与 CPU 看那台的表头")}>${esc(htxt)}</text>`;   // 池与域的伪主机（#581、#671）：没有整机用量可画
+  if (host.pool) {
+    const W = sharedWhat(host.id), cl = sharedClaimers(host);
+    const clLines = cl.map(x => {
+      const tag = x.external ? (x.host.borrow ? "（池外借用）" : "（池外）") : "";
+      const st = [x.running ? `在跑 ${x.running}` : "", x.done ? `完成 ${x.done}` : "", x.failed ? `失败 ${x.failed}` : ""].filter(Boolean).join(" · ") || "仅失败尝试";
+      return `  ${hostShort(x.host)}${tag}：${st}`;
+    });
+    const pt = tlMode() === "host"
+      ? `${host.label} · 待认领排队\n${W.name}中尚未被物理机认领的预测任务；已认领任务已按实际执行物理机展开到对应主机行`
+      : `${host.label}\n${W.name}：${W.who}逐行认领，不是一台主机`
+        + (clLines.length ? `\n参与认领的物理机（${clLines.length} 台）：\n` + clLines.join("\n") : "\n暂无已认领任务")
+        + "\n切到时间线右上「按主机」视图，可展开各物理机查看整机 GPU / CPU 曲线与单机任务排布";
+    return `<text class="lab" x="0" y="${cy + 5}" style="font-weight:600" ${tip(pt)}>${esc(htxt)}</text>`;
+  }
   return `<text class="lab" x="0" y="${cy + 5}" style="font-weight:600" ${tip(`${host.label}`
     + (host.pool_label ? "\n" + poolBadgeTip(host) : "")
+    + (host.borrow ? "\n" + borrowText(host.borrow, NOW) : "")
     + `\n蓝底蓝线：整机 GPU 平均利用率（含同机别的项目${long ? "，每小时平均" : ""}）\n青绿线：整机 CPU 占用率（同轴，按容器配额或可用核数换算）`
     + (cv.has ? `\n此刻 CPU ${cv.short}${cv.thrStr ? " · " + cv.thrStr : ""}` : "")
     + (ev ? "\n底边色带：连不上、drain、暂停、续租截止、labmon 没在采集；竖线是换容器、续租与作废重排" : ""))}>${esc(htxt)}</text>`
@@ -1211,8 +1280,11 @@ function othersRow(host, oc, lay, y, h, c) {
 // 一条车道：任务条、空档（标原因）、失败的尝试。gs 是车道名右边画圆点的计划项 id（图上只有一个计划项时为空）
 // 并行清单（#147）的「并行 k/N」：行分了几道时写在车道名下面一行（窄屏车道名截短也看得见），只有一道时接在车道名后面
 const isEphLane = l => l.type === "ephemeral" || !!l.eph_spec || isEphemeralHost(hostOf(l.away || l.host));
-const parTag = l => l.par > 1 && !l.away ? `并行 ${l.running_n || 0}/${l.par}` : isEphLane(l) && l.running_n > 1 ? `同时 ${l.running_n} 个` : "";
-const laneTail = (l, two) => (parTag(l) && !two ? `（${parTag(l)}）` : "") + (l.away ? "（在这台跑完）" : l.returned ? "（已归还）" : "");
+const isSharedWait = l => !!l.shared && !l.away && tlMode() === "host";
+const parTag = l => l.par > 1 && !l.away && !isSharedWait(l) ? `并行 ${l.running_n || 0}/${l.par}` : isEphLane(l) && l.running_n > 1 ? `同时 ${l.running_n} 个` : "";
+const laneTail = (l, two) => l.shared && l.away ? "（共享）"
+  : isSharedWait(l) ? (() => { const n = rowJobs(l, l.host).length; return n ? `（待认领 ${n}）` : "（待认领）"; })()
+  : (parTag(l) && !two ? `（${parTag(l)}）` : "") + (l.away ? "（在这台跑完）" : l.returned ? "（已归还）" : "");
 // 并行清单（#147、#178、#143）的车道一行里同时有几格：按全部任务稳定分道（tlPack），上限跟 par 走（至多 10 道、整行高至多 86px），
 // 超 4 道压细到 8px/道且条上不写字，仍超上限时多出来的在最后一道经 tlOverflow 合成「+N 个」聚合条；串行车道一道。
 // 临时实例的车道（#674）没有声明并行数（同一实例上可能同时跑几条，已关闭的同规格几台也会重叠）：按实际重叠分道，上限同样 10 道
@@ -1233,8 +1305,13 @@ function laneLab(l, gs, y, h, c, pk) {
   const js = rowJobs(l, l.away || l.host);
   pk ||= parPack(l, js);
   const lt = l.eph_spec ? `${hostOf(l.host).label || l.host}：已关闭的临时实例按规格归在这一行，悬停任务条看是哪台实例\n实例：${[...new Set(l.inst.values())].join("、")}\n完成 ${l.done}/${l.total}${l.failed ? " · 失败 " + l.failed : ""}`
+    : l.shared && l.away ? (() => {
+        const rn = js.filter(j => j.status === "running").length, dn = js.filter(j => j.status === "done").length, fn = js.filter(j => j.status === "failed").length;
+        return `${laneName(l, D.hosts)}（${sharedWhat(l.shared).name}，由 ${hostOf(l.away).label || l.away} 认领）\n计划项：${laneGroups(js).map(g => GROUPS[g]?.label || g).join("、") || "—"}\n本机认领：在跑 ${rn} · 完成 ${dn}${fn ? " · 失败 " + fn : ""}\n全清单合计完成 ${l.done}/${l.total}，${sharedWhat(l.shared).all}同时最多 ${l.par || 1} 行`;
+      })()
+    : isSharedWait(l) ? `${laneName(l, D.hosts)}（待认领排队）\n尚未被物理机认领的排队任务：${js.length} 个（预计时刻取积压推演机推演）\n已认领的任务已按实际执行物理机展开到对应主机行\n${laneState(l)}${l.eta_ts ? "\n全清单预计完成 " + ts(l.eta_ts) : ""}`
     : l.away ? `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n` + `清单已登记到 ${hostOf(l.host).label || l.host}，之后的任务在那台跑；这一格是登记搬走前 ${hostOf(l.away).label || l.away} 放行的，在这台跑完` : `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n计划项：${laneGroups(js).map(g => GROUPS[g]?.label || g).join("、") || "—"}\n完成 ${l.done}/${l.total} · 排队 ${js.filter(j => j.status === "queued").length}${l.failed ? " · 失败 " + l.failed : ""}\n${l.shared ? `${sharedWhat(l.shared).name}：${sharedWhat(l.shared).who}逐行认领，${sharedWhat(l.shared).all}同时最多 ${l.par || 1} 行，此刻在跑 ${l.running_n || 0} 行；行序只是领取先后，排队行的预计时刻取积压推演机的推演\n` : l.par > 1 ? `并行清单：同时最多 ${l.par} 行，此刻在跑 ${l.running_n || 0} 行（卡吃满、在限流时 worker 不再加行）\n` : ""}${laneState(l)}${l.eta_ts ? "\n本车道完成 " + ts(l.eta_ts) + (l.has_hold ? holdGuess(js) ? "（含暂停，时长是猜的）" : "（含暂停，按它等的任务算）" : "") + (l.overrun ? "（当前任务已超估时，会更晚）" : "") : ""}${l.fs_skew ? `\n共享盘时钟${l.fs_skew > 0 ? "快" : "慢"} ${f1(Math.abs(l.fs_skew) / 60)} 分（已校正）` : ""}`;
-  const dc = l.away ? "var(--ok)" : l.eph_spec ? "var(--faint)" : l.returned ? "var(--faint)" : l.paused || l.holding || l.waiting ? "var(--warn)" : l.alive || l.managed && l.unfinished ? "var(--ok)" : l.unfinished && l.started !== false ? "var(--bad)" : "var(--faint)";
+  const dc = l.shared && l.away ? (js.some(j => j.status === "running") ? "var(--ok)" : "var(--faint)") : l.away ? "var(--ok)" : l.eph_spec ? "var(--faint)" : l.returned ? "var(--faint)" : l.paused || l.holding || l.waiting ? "var(--warn)" : l.alive || l.managed && l.unfinished ? "var(--ok)" : l.unfinished && l.started !== false ? "var(--bad)" : "var(--faint)";
   // 车道名缩进挂在主机表头下面，一行；跑的计划项是标签栏右端的小圆点（各车道对齐，最多 4 个），名字见悬停。
   // 车道名放不下时圆点收成一个点加个数，车道名按 laneFit 截（留住「车道 N · 」与清单名的头尾，#108）
   const two = pk.n > 1 && !!parTag(l), ly = y + 12 + 4, tail = laneTail(l, two), full = laneLabel(l) + tail;
@@ -1244,7 +1321,7 @@ function laneLab(l, gs, y, h, c, pk) {
     <text class="lab" x="18" y="${ly}">${esc(laneFit(l, room, tail))}</text>${two ? `<text x="18" y="${ly + 14}" style="font-size:10px;fill:var(--muted)">${esc(parTag(l))}</text>` : ""}
     ${fold ? `<circle cx="${room + 25}" cy="${ly - 4}" r="2.5" fill="${gcolor(gs[0])}"/><text x="${room + 29}" y="${ly}" style="font-size:9.5px;fill:var(--muted)">${gs.length}</text>`
       : ds.map((g, k) => `<circle cx="${c.L - 8 - 7 * (ds.length - 1 - k)}" cy="${ly - 4}" r="2.5" fill="${gcolor(g)}"/>`).join("")}</g>`;
-  if (l.away || c.R <= 20) return s;
+  if ((l.away && !l.shared) || c.R <= 20) return s;
   if (l.paused) return s + `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--warn)">⏸ 已暂停</text>`;
   let beyond = null;
   for (const j of js) { const e0 = barT1(j); if (e0 != null && e0 > c.t1 && j.status !== "done" && jobT0(j) != null) beyond = Math.max(beyond || 0, e0); }
@@ -1257,7 +1334,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
   pk ||= parPack(l, js);
   const th = (h - 6) / pk.n, bh = Math.max(4, th - (pk.n > 1 ? 1.5 : 0));
   // 空档：中线虚线＋原因（最可能的一条），悬停列出全部
-  for (const g of l.away || l.eph_spec ? [] : laneGaps(l, js, hb)) {     // 已关闭实例的归组车道不是一条清单，没有空档可说
+  for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
     if (!c.win(g.a, g.b)) continue;
     const xa = c.cl(g.a), xb = c.cl(g.b), gw = xb - xa, top1 = g.why[0];
     c.seen.add("gap");
@@ -1324,7 +1401,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
   }
   for (const m of cs) {
     c.seen.add("attempt");
-    const n = m.xs.length, list = m.xs.slice(0, 8).map(x => `${ts(x.t0)} ${x.name}（${dur(x.t1 - x.t0)}${l.shared && x.host ? ` · ${hostShort(hostOf(x.host))}` : ""}）`).join("\n");     // 时长按起止算（collect._attempts 只给 t0、t1）；共享清单的尝试画在池那一行，写是哪台
+    const n = m.xs.length, list = m.xs.slice(0, 8).map(x => `${ts(x.t0)} ${x.name}（${dur(x.t1 - x.t0)}${l.shared && !l.away && x.host ? ` · ${hostShort(hostOf(x.host))}` : ""}）`).join("\n");     // 时长按起止算（collect._attempts 只给 t0、t1）；共享清单的尝试画在池那一行时写是哪台
     s += attemptMark((m.x0 + m.x1) / 2, y + h - 6, n, `style="cursor:default" ${tip(`失败的尝试${n > 1 ? ` ${n} 次` : ""}（后来重跑成功的也留着）\n${list}${n > 8 ? `\n… 另 ${n - 8} 次` : ""}`)}`);
   }
   return s + expiryLine(hostOf(l.away || l.host), y, h, c, NOW);
@@ -1789,7 +1866,7 @@ document.addEventListener("input", e => {
   if (!JQ_T) JQ_T = requestAnimationFrame(() => { JQ_T = 0; patchJobDetails(); });     // 敲一个字下一帧就筛（同一帧里连敲的合成一次），不等停手（#650）
 });
 document.addEventListener("click", e => {
-  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-rw],[data-rv],[data-f],[data-g],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
+  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
   if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
   else if (t.matches("[data-now]")) collectNow();
@@ -1804,6 +1881,7 @@ document.addEventListener("click", e => {
   else if (t.dataset.tlall) { LS.set("tlall", !LS.get("tlall", false)); drawTimeline(); }
   else if (t.matches("[data-tldep]")) { LS.set("tldep", !LS.get("tldep", true)); drawTimeline(); }
   else if (t.dataset.tlhf) { LS.set("tlhost", t.dataset.tlhf); drawTimeline(); }
+  else if (t.dataset.tlmode) { LS.set("tlmode", t.dataset.tlmode); drawTimeline(); }
   else if (t.dataset.rw) { LS.set("rw", +t.dataset.rw); rerender(); }
   else if (t.dataset.rv) { LS.set("runview", t.dataset.rv); rerender(); }
   else if (t.dataset.f) { LS.set("filter", t.dataset.f); patchJobDetails(); }

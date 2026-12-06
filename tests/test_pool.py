@@ -1986,5 +1986,101 @@ class PoolMemberWeightsTest(Base):
         for item, exp_mb in ((cgp[1], 24576), (cgp[2], 20480)):
             self.assertEqual(item, {"uuid": "GPU-0", "mb": exp_mb, "owner": "other_job"})
 
+    def test_project_collect_shared_pool_and_borrowed_host_history(self):
+        """#732 真实上游集成：项目使用算力池共享清单且池外借用机一同认领时，collect.lanes_cfg + collect.build
+        完整带回池成员与池外借用机的 snap['hosts']（含 caps / borrow / pool_id）、snap['history'] 与 jobs[].host。"""
+        import time
+        from labmon import collect as CO
+
+        (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
+[pools.a100]
+label = "A100 池"
+hosts = ["h1", "h2"]
+members = ["boss"]
+exclusive = true
+
+[fleet]
+[fleet.people]
+BB = "组员乙"
+
+[[fleet.servers]]
+id = "fb"
+holder = "BB"
+ssh = "root@10.0.0.11"
+port = 15003
+borrow_since = "2026-11-30 10:00"
+borrow_for = ["pc"]
+"""))
+        PJ.put_config("pc", 'id = "pc"\ntitle = "共享测试项目"\n', owner="boss")
+        cfg0 = PJ.load_cfg("pc")
+        now = time.time()
+        sh = {"wait_cap_min": 180, "half_life_h": 24, "use": {}, "weight": {}}
+        sl = {"root": "/data/lab/pc", "jobs": "jobs/s.txt", "project": "pc", "pool": "a100", "par": 2}
+        st_h1 = make_host_entry("h1", gpus=1, busy_gpus=1, share=sh, t=now)
+        st_fb = make_host_entry("fb", gpus=1, busy_gpus=1, share=sh, t=now)
+        for ent in (st_h1, st_fb):
+            ent["busy"] = [{"i": 0, "m10": 75.0}]
+            ent["status"].update(
+                caps=["shq1", "shq2"], shared_pools=["a100"],
+                shared_lists=[dict(sl, fc=ent["id"] == "h1", next=int(now))],
+                plan={"lanes": [{"root": "/data/lab/pc", "queue": "jobs/s.txt", "jobs": [
+                    {"name": "s3", "t0": now + 600, "t1": now + 1800},
+                ]}]},
+            )
+        st_h1["status"]["running"] = [{"name": "s1", "project": "pc", "root": "/data/lab/pc", "queue": "jobs/s.txt", "gpus": ["GPU-0"], "t0": now - 120}]
+        st_fb["status"]["running"] = [{"name": "s2", "project": "pc", "root": "/data/lab/pc", "queue": "jobs/s.txt", "gpus": ["GPU-0"], "t0": now - 90}]
+        glob_snap = {
+            "generated": now,
+            "hosts": [st_h1, st_fb],
+            "regs": [{"host": "pool:a100", "queues": [{"project": "pc", "root": "/data/lab/pc", "jobs": "jobs/s.txt", "shared": "a100"}]}],
+        }
+        out_dir = self.d / "proj_pc"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg = CO.lanes_cfg(cfg0, glob_snap, out_dir / ".labmon", now)
+        hids = [h["id"] for h in cfg["hosts"]]
+        self.assertIn("h1", hids)
+        self.assertIn("fb", hids)
+        self.assertIn("pool:a100", hids)
+
+        q_obj = next(q for q in cfg["queues"] if q["host"] == "pool:a100")
+        q_id, reader_hid = q_obj["id"], q_obj.get("read_via") or "h1"
+        q_raw = {
+            "jobs": [{"name": "s1", "est_min": 30}, {"name": "s2", "est_min": 30}, {"name": "s3", "est_min": 20}],
+            "marks": {},
+            "current": [
+                {"name": "s1", "alive": True, "host": "h1", "t0": now - 120},
+                {"name": "s2", "alive": True, "host": "fb", "t0": now - 90},
+            ],
+            "log_tail": [],
+            "lock_alive": True,
+        }
+        base_probe = lambda qmap=None: {
+            "t": now,
+            "gpu": [{"index": 0, "name": "A100", "util": 80, "mem_used": 10240, "mem_total": 40960, "temp": 55, "power": 220, "power_limit": 400}],
+            "gpu_procs": [],
+            "cgroup": {"cpu_usage_ns": 10_000_000_000, "cpu_quota": 8.0, "mem_rss": 2 * (1 << 30), "mem_used": 4 * (1 << 30)},
+            "mounts": [],
+            "checks": [],
+            "queues": qmap or {},
+        }
+        probes = {h["id"]: (base_probe({q_id: q_raw} if h["id"] == reader_hid else {}), None) for h in cfg["hosts"] if not h.get("pool")}
+        probes["pool:a100"] = (None, "算力池")
+        snap = CO.build(cfg, probes, out_dir, {"ok": True, "since": None}, glob_snap)
+
+        by_host = {h["id"]: h for h in snap["hosts"]}
+        self.assertIn("h1", by_host)
+        self.assertIn("fb", by_host)
+        self.assertIn("pool:a100", by_host)
+        self.assertEqual(by_host["h1"]["caps"]["pool"], "a100")
+        self.assertIsNone(by_host["fb"]["caps"]["pool"])
+        self.assertTrue(by_host["fb"].get("borrow"))
+        hist_hosts = {r["host"] for r in snap["history"] if r.get("ok")}
+        self.assertTrue({"h1", "fb"}.issubset(hist_hosts), f"快照 history 缺少池成员或池外借用机: {hist_hosts}")
+        by_job = {j["id"]: j for j in snap["jobs"]}
+        self.assertEqual(by_job["s1"].get("host"), "h1")
+        self.assertEqual(by_job["s2"].get("host"), "fb")
+        self.assertIsNone(by_job["s3"].get("host"))
+
+
 if __name__ == "__main__":
     unittest.main()
