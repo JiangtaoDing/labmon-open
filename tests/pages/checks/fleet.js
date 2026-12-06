@@ -119,7 +119,7 @@ module.exports = function register(ctx) {
       return html;
     })()`);
     has(pubHist, "公共固定机", "在用公共固定机应标注「公共固定机」");
-    has(pubHist, 'data-go="#/host/pub-4090"', "公共固定机行应支持点击跳转主机页");
+    has(pubHist, 'data-drw="#/host-drw/pub-4090"', "公共固定机行应支持点击就地展开主机抽屉（保留 DSTACK）");
     ok(!pubHist.includes("已不在清单里"), "在用公共固定机不应误标「已不在清单里」");
     clean(pubHist, "公共固定机人员近 30 天明细");
   });
@@ -1525,14 +1525,15 @@ module.exports = function register(ctx) {
     has(aCustom2, "主动连 Agent");
     has(aCustom2, "lab@192.0.2.88:2222");
     has(aCustom2, 'data-hcard="custom"');
-    has(aCustom2, 'data-go="#/host/mac-admin"');
-    // 全部主机选项卡（#/hosts）点击卡片主区直达单机详情页
+    has(aCustom2, 'data-go="#/host-drw/mac-admin"');
+    ok(!aCustom2.includes('data-drw="#/host-drw/mac-admin"'), "独立主机卡片点击主区已打开抽屉，不应再渲染冗余「详情」按钮");
+    // 全部主机选项卡（#/hosts）点击卡片主区统一展开主机详情抽屉（#780）
     const aAll = page(A, "#/hosts");
     clean(aAll, "#775 管理员全部主机选项卡");
     has(aAll, 'class="fsum usum"');
     has(aAll, 'data-hcard="hosts"');
-    has(aAll, 'data-go="#/host/mac-admin"');
-    has(aAll, 'data-drw="#/host-drw/mac-admin"');
+    has(aAll, 'data-go="#/host-drw/mac-admin"');
+    ok(!aAll.includes('data-drw="#/host-drw/mac-admin"'), "全部主机卡片点击主区已打开抽屉，不应再渲染冗余「详情」按钮");
     page(A, "#/");
     await new Promise(r => setTimeout(r, 0));
     const aHome = el(A, "view").innerHTML;

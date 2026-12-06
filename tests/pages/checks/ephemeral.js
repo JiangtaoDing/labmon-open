@@ -154,7 +154,7 @@ module.exports = function register(ctx) {
     has(meHtml, 'data-hcard="colab"', "我的 Colab 必须复用唯一主机卡组件 hostCard");
     has(meHtml, "Colab T4 #1"); has(meHtml, ">临时实例</span>"); has(meHtml, "约 1.96 CU/hr"); has(meHtml, "Google Drive 剩 12.4G");
     has(meHtml, "剩 85.5 CU · 1.96 CU/hr");
-    has(meHtml, 'href="#/host/colab-t4-01"');
+    has(meHtml, 'data-go="#/host-drw/colab-t4-01"');
     has(meHtml, 'data-ephstop="open"');
     // #395：彻底移除无头 CLI 接入命令块，原地替换为近期使用情况图表与实例明细
     ok(!meHtml.includes("google-colab-cli 无头接入"), "我的 Colab 不应再显示 google-colab-cli 无头接入命令块");

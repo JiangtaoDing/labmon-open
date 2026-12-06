@@ -190,7 +190,7 @@ module.exports = function register(ctx) {
     ok(!r.includes("续租完先不恢复放行"), "借用机不走 held 态，不应提示续租完先不恢复放行");
     run(O, "RPICK = null");
     const bsDown = run(O, 'borrowSec({...D.fleet.servers.find(s => s.id === "srv-b"), state: "down"})');
-    has(bsDown, "这台已掉线，ssh 连不上时无法直接归还或续租：若怀疑作业已被平台停掉，先在组内服务器页点「与平台核对」");
+    has(bsDown, "这台已掉线，ssh 连不上时无法直接归还或续租：若怀疑作业已被平台停掉，先在平台服务器页点「与平台核对」");
     ok(!run(O, 'borrowSec(D.fleet.servers.find(s => s.id === "srv-b"))').includes("这台已掉线"), "在线的借用机不该出掉线解开提示");
     // 预备续租的确认也提一句
     has(run(O, 'POP = {k: "reserve", id: "srv-a"}; renewBtns(D.hosts[0])'), LA); run(O, "POP = null");
@@ -971,5 +971,144 @@ module.exports = function register(ctx) {
     await run(F, 'userPickerAct("reload", "users")');
     await new Promise(r => setTimeout(r, 15));
     ok(failCandHits === 2, "用户点击重试按钮应触发第 2 次请求，实际：" + failCandHits);
+  });
+
+  ta("overview", "#780 统一主机抽屉交互、可点击面包屑、抽屉功能补强与 Colab 选项卡主次重构", async () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const extHost = JSON.parse(JSON.stringify(OV.hosts[0]));
+    Object.assign(extHost, {
+      id: "ext-m3", label: "MacBook M3", standalone: true, transport: "agent", host_kind: "personal", owner: "admin",
+      worker_up: true, error: null, platform: null, platform_kind: "none", lw: null, lease_end: null, borrow: null,
+      series: null, series_omitted: true,
+      caps: {...OV.hosts[0].caps, source: "standalone", link: "agent", home: ["local", "ext-m3"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, platform_ops: "none", tenancy: "personal", keepalive: "none", pool: null},
+      work_disk: {root: "/Users/admin/work", total: 500 * 1024 ** 3, free: 180 * 1024 ** 3, work_b: 40 * 1024 ** 3, warn_gb: 20, stop_gb: 10, dirs: [{u: "proj-a/runs", b: 20 * 1024 ** 3, p: "proj-a"}], reclaimable: [{u: "old-run", b: 5 * 1024 ** 3}]},
+    });
+    const colabHost = {
+      id: "colab-a100-780", label: "Colab A100", ephemeral: true, kind: "colab", spec: "A100", accel: "A100", cu_rate: 11.77,
+      instance_id: "inst-780", project: "proj-a", started_at: S.generated - 1800, worker_up: true, error: null,
+      caps: {source: "ephemeral", link: "push", ops: ["stop"], runner: "external", home: ["ephemeral", "colab-a100-780"], disk_scan: "none", claim: false, lifetime: "ttl", deadline: true, billing: "hourly", platform_ops: "none", tenancy: "ephemeral", keepalive: "none", pool: null},
+      status: {t: S.generated - 5, info: {gpus: [{i: 0, uuid: "GPU-A100", name: "NVIDIA A100", used: 12288, total: 40960, util: 88}], nproc: 12, cpu_quota: 12, cpu_used: 4.2, mem: {used: 18, limit: 83}}, running: [{name: "finetune-780", project: "proj-a", t0: S.generated - 600, gpus: ["GPU-A100"], use: {vram: 12288, cores: 4.0}}], external: [], waiting: []},
+    };
+    S.hosts.push(extHost, colabHost);
+    let serHits = 0;
+    const mkFx = (drive) => async u => {
+      if (u === "api/host/ext-m3/series.json") {
+        serHits++;
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({series: [
+          {t: S.generated - 3600, mem: 12, anon: 8, lim: 32, cpu: 2.5, gpu: [[4096, 16384, 0, 50]]},
+          {t: S.generated - 60, mem: 14, anon: 9, lim: 32, cpu: 3.1, gpu: [[6144, 16384, 0, 72]]},
+        ]})};
+      }
+      if (u === "api/hosts") return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({hosts: [{id: "ext-m3", standalone: true, users: ["alice"]}]})};
+      if (u === "api/me") return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({...ADMIN_ME, colab: {balance: 92, rate: 11.77, active: 1, expire_at: "2026-12-31", drive}})};
+      if (u.startsWith("api/ephemeral/usage")) return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({days: 7, total_gpu_hours: 3.2, total_cu: 37.6, unrated_hours: 0, jobs_done: 2, jobs_failed: 0, jobs_running: 1, total_hours: 3.2, daily: [{date: "2026-12-06", label: "12-06", gpu_hours: 3.2, cu: 37.6, unrated_hours: 0, jobs: 2}], specs: [{spec: "A100", hours: 3.2, gpu_hours: 3.2, cu: 37.6, unrated_hours: 0, jobs_done: 2, jobs_failed: 0, jobs_running: 1, online: 1, projects: []}]})};
+      if (u.startsWith("fleet/")) return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({series: []})};
+      return {ok: true, status: 200, headers: {get: () => null}, json: async () => structuredClone(S)};
+    };
+    const lowDrive = {total_gb: 100, used_gb: 25, free_gb: 75, trash_gb: 0, at: S.generated - 60};
+    const highDrive = {total_gb: 100, used_gb: 91, free_gb: 9, trash_gb: 1.5, at: S.generated - 60};
+    const timers = [];
+    const C = mkCtx(ctx.ovSrc, S, {hash: "#/hosts", filename: "overview.js", me: {...ADMIN_ME, colab: {balance: 92, rate: 11.77, active: 1, expire_at: "2026-12-31", drive: lowDrive}}, fetch: mkFx(lowDrive)});
+    C.RR = RR;
+    C.setTimeout = fn => { timers.push(fn); return timers.length; };
+    const flushTimers = async () => { while (timers.length) timers.shift()(); await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); };
+
+    // 1. 全部 / 独立 / Colab / 侧边栏统一点击开主机抽屉，无冗余「详情」或「主机页」按钮
+    const hAll = page(C, "#/hosts");
+    has(hAll, 'data-go="#/host-drw/srv-a"');
+    has(hAll, 'data-go="#/host-drw/ext-m3"');
+    has(hAll, 'data-go="#/host-drw/colab-a100-780"');
+    ok(!hAll.includes(">详情</button>"), "全部主机卡不应保留冗余「详情」按钮");
+    ok(!hAll.includes(">主机页</a>"), "全部主机卡不应保留冗余「主机页」按钮");
+    const hCus = page(C, "#/hosts/custom");
+    has(hCus, 'data-go="#/host-drw/ext-m3"');
+    ok(!hCus.includes(">详情</button>"), "独立主机卡不应保留冗余「详情」按钮");
+    has(el(C, "side").innerHTML, 'href="#/host-drw/ext-m3" data-drw="#/host-drw/ext-m3"', "侧栏主机应统一打开抽屉");
+
+    // 2. 顶栏可点击面包屑（宽屏 + 375px 窄屏均可用，删除静态 .crumb 与首页「调度 /」）
+    page(C, "#/");
+    const topHome = el(C, "top").innerHTML;
+    ok(!topHome.includes('class="crumb"') && !topHome.includes("调度 /"), "总览顶栏不应残留静态「调度 /」面包屑");
+    page(C, "#/hosts/custom");
+    page(C, "#/host/ext-m3");
+    const topExt = el(C, "top").innerHTML;
+    has(topExt, 'class="bcrumbs"', "独立主机完整页应渲染可点击面包屑导航");
+    has(topExt, 'href="#/hosts"', "面包屑应包含返回全部主机的链接");
+    has(topExt, 'href="#/hosts/custom"', "从独立主机选项卡进入时面包屑应包含返回独立主机的链接");
+    ok(!topExt.includes('class="crumb"'), "不得残留不可点击的静态 .crumb");
+    page(C, "#/p/proj-a");
+    has(el(C, "top").innerHTML, 'href="#/"', "项目页顶栏面包屑应可点击返回总览");
+    ok(!ctx.ovHtml.includes(".dsk, .crumb { display: none; }"), "窄屏 CSS 不得再隐藏可点击返回面包屑");
+    has(ctx.ovHtml, ".crumb-lnk.crumb-last", "窄屏 CSS 应保留最近一级可点击返回按钮");
+
+    // 3. hostDrawer 功能增强：告警、续租/借用/平台互跳 DSTACK、dNav + stepDrw、非 SCM 曲线懒加载重绘、折叠 recCard
+    page(C, "#/hosts");
+    run(C, 'nav("#/host-drw/srv-a")');
+    const drwA = el(C, "drwp").innerHTML;
+    clean(drwA, "#780 srv-a 抽屉");
+    has(drwA, 'data-dnav="-1"', "主机抽屉应带上一台/下一台切换按钮");
+    has(drwA, 'data-drw="#/hosts/scm/srv/srv-a"', "SCM 主机抽屉应提供压栈跳转平台与运维抽屉的按钮");
+    has(drwA, 'data-fold="rec:host-drw"', "主机抽屉底部应复用默认折叠的 recCard 记录区");
+    has(drwA, "平台与运维");
+    ok(!/运行\s+\d+\s*·\s*运行\s+\d+/.test(drwA), "主机抽屉状态行不得重复拼接「运行 N · 运行 N」");
+    // 从 hostDrawer 跳 srvDrawer 并借 DSTACK 返回
+    run(C, 'nav("#/hosts/scm/srv/srv-a")');
+    const srvA = el(C, "drwp").innerHTML;
+    has(srvA, 'data-dback', "从主机抽屉进入平台抽屉应显示返回按钮");
+    has(srvA, 'data-drw="#/host-drw/srv-a"', "平台抽屉 worker 节应支持压栈回主机抽屉");
+    run(C, '(() => { const h = DSTACK.pop(); nav(h, false, {back: true}); })()');
+    ok(run(C, 'DKEY === "host:srv-a"'), "点返回按钮应回到 host:srv-a 抽屉");
+    // stepDrw(1) 应按 hostOrder 切到下一台主机而不是误落 peopleOrder
+    run(C, "stepDrw(1)");
+    ok(run(C, 'DKEY === "host:srv-b"'), "主机抽屉 stepDrw(1) 应切换到下一台主机 srv-b，实际：" + run(C, "DKEY"));
+    has(el(C, "drwp").innerHTML, "借用与平台", "借用机抽屉应提供「借用与平台」跳转");
+    // 非 SCM 独立机抽屉按需拉取 series.json 并触发重绘 + 展开折叠记录区
+    timers.length = 0; serHits = 0; run(C, 'delete HSER["ext-m3"];');
+    run(C, 'nav("#/host-drw/ext-m3")');
+    await flushTimers();
+    ok(serHits === 1, "打开无 SCM 的独立机抽屉应按需请求 1 次 series.json，实际：" + serHits);
+    const drwExt = el(C, "drwp").innerHTML;
+    has(drwExt, 'data-range="6"', "独立机抽屉应支持 6 小时 / 24 小时曲线切换");
+    has(drwExt, 'class="spark"', "拉取 series.json 完成后应自动重绘迷你曲线");
+    has(drwExt, "1 处可回收", "独立机抽屉盘行应展示可回收目录提示");
+    // 借普通用户验证脱敏：无 worker 日志、无平台跳转、无公共机 users
+    const SU = JSON.parse(JSON.stringify(S));
+    SU.fleet = null;
+    SU.hosts = [extHost];
+    const U = mkCtx(ctx.ovSrc, SU, {hash: "#/hosts", filename: "overview.js", me: {name: "alice", role: "user", account: true, admin: false, write: true, hosts: ["ext-m3"], scopes: ["read", "project"]}});
+    U.RR = RR;
+    run(U, 'nav("#/host-drw/ext-m3")');
+    const drwU = el(U, "drwp").innerHTML;
+    ok(!drwU.includes("worker 日志"), "普通用户在主机抽屉折叠记录里不得看到 worker 日志");
+    ok(!drwU.includes("平台与运维"), "无 SCM 权限的普通用户不应看到平台与运维按钮");
+    run(C, "closeDrw()");
+
+    // 4. Colab 选项卡主次重构：在线实例 -> 双列（额度与订阅 + 近期使用情况）-> Google Drive 底部默认折叠（高水位/回收站告警自动展开）
+    page(C, "#/hosts/colab");
+    await new Promise(r => setTimeout(r, 20));
+    const colabLow = el(C, "view").innerHTML;
+    clean(colabLow, "#780 Colab 选项卡（低水位 Drive）");
+    has(colabLow, 'class="colab-main-grid"', "Colab 页应使用 PC 宽屏双列网格容器");
+    ok(!colabLow.includes(">主机页</a>"), "Colab 卡片不应再渲染冗余「主机页」按钮");
+    const iInst = colabLow.indexOf("colab-inst-card");
+    const iGrid = colabLow.indexOf("colab-main-grid");
+    const iDrive = colabLow.indexOf("colab-drive-fold");
+    ok(iInst > 0 && iGrid > iInst && iDrive > iGrid, `Colab 区块主次顺序应为 在线实例(${iInst}) < 额度与趋势网格(${iGrid}) < Google Drive(${iDrive})`);
+    const driveTagLow = (colabLow.match(/<details[^>]*colab-drive-fold[^>]*>/) || [""])[0];
+    ok(driveTagLow && !driveTagLow.includes(" open"), "低水位且无回收站告警时 Google Drive 应默认折叠");
+    // 高水位/回收站告警时 Google Drive 自动展开
+    const CH = mkCtx(ctx.ovSrc, S, {hash: "#/hosts/colab", filename: "overview.js", me: {...ADMIN_ME, colab: {balance: 92, rate: 11.77, active: 1, expire_at: "2026-12-31", drive: highDrive}}, fetch: mkFx(highDrive)});
+    CH.RR = RR;
+    page(CH, "#/hosts/colab");
+    await new Promise(r => setTimeout(r, 20));
+    const driveTagHigh = (el(CH, "view").innerHTML.match(/<details[^>]*colab-drive-fold[^>]*>/) || [""])[0];
+    ok(driveTagHigh && driveTagHigh.includes(" open"), "高水位或回收站告警时 Google Drive 应自动展开");
+    // 0 台在线 Colab 时渲染统一空态 hosts-empty
+    const S0 = JSON.parse(JSON.stringify(S));
+    S0.hosts = S0.hosts.filter(h => !h.ephemeral);
+    const C0 = mkCtx(ctx.ovSrc, S0, {hash: "#/hosts/colab", filename: "overview.js", me: {...ADMIN_ME, colab: {balance: 92, drive: lowDrive}}, fetch: mkFx(lowDrive)});
+    C0.RR = RR;
+    page(C0, "#/hosts/colab");
+    has(el(C0, "view").innerHTML, 'class="hosts-empty"', "0 台在线 Colab 实例应使用统一空态组件");
   });
 };

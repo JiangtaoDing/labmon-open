@@ -103,13 +103,19 @@ body.mini .sfoot .nav { width: 40px; }
            padding: 10px 20px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .bar-top h1 { font-size: 16px; font-weight: 650; margin: 0; }
 .bar-top:has(.project-title) { gap: 4px 10px; }
-.project-title { flex: 1 1 0; min-width: 4em; display: flex; gap: 8px; align-items: center; }
-.project-title .crumb { flex: none; white-space: nowrap; }
+.project-title { flex: 1 1 0; min-width: 4em; display: flex; gap: 6px; align-items: center; }
+.project-title .bcrumbs { flex: none; }
 .project-title h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-actions { display: flex; gap: 6px; flex: none; white-space: nowrap; }
 .project-actions:empty, .project-feedback:empty { display: none; }
 .project-feedback { flex-basis: 100%; overflow-wrap: anywhere; }
-.crumb { color: var(--muted); font-size: 12px; }
+/* 可点击返回面包屑（#780，取代不可点击静态 .crumb）：桌面展示层级，窄屏保留最近一级为紧凑返回胶囊 */
+.bcrumbs { display: inline-flex; align-items: center; gap: 4px; flex: none; white-space: nowrap; }
+.crumb-lnk { display: inline-flex; align-items: center; gap: 2px; padding: 2px 6px 2px 4px; border-radius: 6px; font-size: 12px; font-weight: 550; color: var(--muted); text-decoration: none; transition: background .12s, color .12s; }
+.crumb-lnk .ico { width: 14px; height: 14px; flex: none; }
+.crumb-lnk:hover { background: var(--soft); color: var(--accent); text-decoration: none; }
+.crumb-lnk:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.crumb-sep { color: var(--faint); font-size: 12px; user-select: none; }
 #view { padding: 14px 20px 30px; }
 #frames { flex: 1; display: flex; }
 #frames iframe { border: 0; width: 100%; flex: 1; min-height: calc(100vh - 50px); background: var(--bg); }
@@ -181,60 +187,69 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .colab-stats { order: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; flex: 1 1 auto; min-width: 0; }
 .colab-stat { white-space: nowrap; max-width: 100%; overflow-wrap: anywhere; }
 .colab-act { order: 3; flex-shrink: 0; margin-left: auto; }
-.colab-usage-kpis { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin-bottom: 8px; }
-/* Colab 近期使用量纯 CSS Flex 柱状图（#453）：固定字号与柱宽上限，消除宽屏 SVG 缩放畸形 */
-.colab-usage-chart { width: 100%; margin: 6px 0 10px; }
-.colab-chart-hd { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11px; line-height: 1.3; color: var(--muted); margin-bottom: 4px; }
+.colab-usage-kpis { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 6px; font-size: 12px; }
+/* Colab 近期使用量纯 CSS Flex 柱状图（#453、#780）：紧凑高度与固定柱宽上限，对齐主机页高密度风格 */
+.colab-usage-chart { width: 100%; margin: 4px 0 8px; }
+.colab-chart-hd { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11px; line-height: 1.3; color: var(--muted); margin-bottom: 3px; }
 .colab-chart-plot { display: flex; align-items: stretch; width: 100%; border-top: 1px dashed var(--line); }
 .colab-bar-col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; cursor: default; }
-.colab-bar-track { width: 100%; height: 116px; padding: 8px 3px 0; border-bottom: 1px solid var(--line); display: flex; align-items: flex-end; justify-content: center; transition: background .12s; }
-.colab-chart-plot.dense .colab-bar-track { padding: 8px 1px 0; }
+.colab-bar-track { width: 100%; height: 84px; padding: 6px 3px 0; border-bottom: 1px solid var(--line); display: flex; align-items: flex-end; justify-content: center; transition: background .12s; }
+.colab-chart-plot.dense .colab-bar-track { padding: 6px 1px 0; }
 .colab-bar-col:hover .colab-bar-track { background: color-mix(in srgb, var(--accent) 8%, transparent); }
-.colab-bar-fill { display: block; width: 100%; max-width: 30px; min-height: 3px; border-radius: 3px 3px 0 0; background: var(--accent); }
+.colab-bar-fill { display: block; width: 100%; max-width: 24px; min-height: 3px; border-radius: 3px 3px 0 0; background: var(--accent); }
 .colab-bar-fill.unrated { opacity: .55; }
-.colab-chart-plot.dense .colab-bar-fill { max-width: 16px; border-radius: 2px 2px 0 0; }
-.colab-bar-lbl { position: relative; width: 100%; height: 20px; }
-.colab-bar-txt { position: absolute; left: 50%; transform: translateX(-50%); top: 3px; white-space: nowrap; font-size: 11px; line-height: 1.2; color: var(--muted); }
+.colab-chart-plot.dense .colab-bar-fill { max-width: 14px; border-radius: 2px 2px 0 0; }
+.colab-bar-lbl { position: relative; width: 100%; height: 18px; }
+.colab-bar-txt { position: absolute; left: 50%; transform: translateX(-50%); top: 2px; white-space: nowrap; font-size: 10.5px; line-height: 1.2; color: var(--muted); }
 .colab-bar-txt.edge-l { left: 0; transform: none; }
 .colab-bar-txt.edge-r { left: auto; right: 0; transform: none; }
-.colab-usage-specs { margin-top: 4px; }
-.colab-ended-sec { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 10px; }
+.colab-usage-specs { margin-top: 4px; gap: 4px; }
+.colab-ended-sec { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 8px; }
 .eph-lost { color: var(--bad); }
 .eph-lost code { color: inherit; word-break: break-all; }
-.colab-exp-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
-.colab-exp-lbl { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.colab-exp-row { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.colab-exp-in { width: auto; }
-.colab-lots { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 8px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.colab-exp-form { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; }
+.colab-exp-lbl { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-size: 12px; }
+.colab-exp-row { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.colab-exp-in { width: auto; min-height: 28px; padding: 3px 7px; font-size: 12px; }
+.colab-lots { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 6px; margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); font-size: 12px; }
 .colab-lots-lbl { flex: 0 0 auto; }
-.colab-lots-list { display: flex; flex-wrap: wrap; gap: 5px 8px; min-width: 0; flex: 1 1 220px; }
-.colab-lot-item { padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); max-width: 100%; overflow-wrap: anywhere; line-height: 1.35; }
-.colab-sub-box { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
-.colab-sub-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
-.colab-sub-presets, .colab-sub-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.colab-sub-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; }
-.colab-sub-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 0 1 auto; }
-.colab-sub-num { width: 108px; max-width: 100%; }
-.colab-sub-date { width: 152px; max-width: 100%; }
-.colab-sub-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
-.colab-stat-grid { display: flex; flex-wrap: wrap; gap: 6px 8px; }
-.colab-stat-grid .colab-stat { padding: 5px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
-/* Colab 子页（#/hosts/colab）PC 宽屏卡片化分区与网格排布（#453、#768、#775） */
-.colab-page { display: flex; flex-direction: column; gap: 12px; }
-.colab-page > .card { margin-top: 0; }
-.colab-ov-grid { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 18px; }
-.colab-ov-main { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.colab-ov-main .colab-stats { font-size: 13px; gap: 6px 8px; }
-.colab-ov-ctl { flex: 0 1 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.colab-page .colab-inst-list, .colab-page .colab-usage-specs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); gap: 8px; }
-.colab-page .colab-inst-list .urow, .colab-page .colab-usage-specs .urow { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--soft); }
-.colab-row-click { cursor: pointer; transition: border-color .15s, background .15s; }
-.colab-page .colab-row-click:hover, .colab-page .colab-row-click.sel { border-color: var(--accent); background: var(--card); }
-.colab-row-click:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.colab-lots-list { display: flex; flex-wrap: wrap; gap: 4px 6px; min-width: 0; flex: 1 1 200px; }
+.colab-lot-item { padding: 2px 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--soft); max-width: 100%; overflow-wrap: anywhere; line-height: 1.3; font-size: 11.5px; }
+.colab-sub-box { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.colab-sub-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 8px; }
+.colab-sub-presets, .colab-sub-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.colab-sub-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px 10px; }
+.colab-sub-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 0 1 auto; }
+.colab-sub-num { width: 96px; max-width: 100%; }
+.colab-sub-date { width: 142px; max-width: 100%; }
+.colab-sub-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 8px; }
+.colab-stat-grid { display: flex; flex-wrap: wrap; gap: 5px 6px; font-size: 12px; }
+.colab-stat-grid .colab-stat { padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); white-space: normal; overflow-wrap: anywhere; line-height: 1.3; font-size: 12px; }
+/* Colab 子页（#/hosts/colab）PC 宽屏高密度双列网格与主次分区（#453、#768、#775、#780） */
+.colab-page { display: flex; flex-direction: column; gap: 10px; }
+.colab-page > .card, .colab-main-grid > .card { margin-top: 0; }
+.colab-main-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; align-items: start; }
+@media (min-width: 1080px) { .colab-main-grid { grid-template-columns: minmax(320px, 1fr) minmax(380px, 1.35fr); } }
+.colab-ov-grid { display: flex; flex-direction: column; gap: 7px; }
+.colab-ov-main { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.colab-ov-main .colab-stats { font-size: 12px; gap: 5px 6px; }
+.colab-ov-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.colab-page .colab-inst-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 6px; }
+.colab-page .colab-inst-list .urow { border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; background: var(--soft); }
+.colab-page .colab-usage-specs .urow { border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; background: var(--soft); font-size: 12px; }
+details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: stretch; }
+.colab-drive-fold > summary.colab-drive-sum { list-style: none; cursor: pointer; margin-bottom: 0; user-select: none; width: 100%; }
+.colab-drive-fold > summary.colab-drive-sum::-webkit-details-marker { display: none; }
+.colab-drive-fold > summary.colab-drive-sum > .ico { width: 14px; height: 14px; color: var(--muted); flex: none; transform: rotate(-90deg); transition: transform .15s; }
+.colab-drive-fold[open] > summary.colab-drive-sum > .ico { transform: rotate(0deg); }
+.colab-drive-fold[open] > .colab-drive-body { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.colab-drive-fold .colab-drive-tgl::after { content: "展开明细"; }
+.colab-drive-fold[open] .colab-drive-tgl::after { content: "收起"; }
+.dfold.colab-drive-fold { border-top: 1px solid var(--line); padding-top: 8px; }
 /* 抽屉窄容器下的柱状图紧凑尺寸 */
-#drw .colab-bar-track { height: 96px; padding: 6px 2px 0; }
-#drw .colab-chart-plot.dense .colab-bar-track { padding: 6px 1px 0; }
-#drw .colab-bar-fill { max-width: 24px; }
+#drw .colab-bar-track { height: 78px; padding: 5px 2px 0; }
+#drw .colab-chart-plot.dense .colab-bar-track { padding: 5px 1px 0; }
+#drw .colab-bar-fill { max-width: 20px; }
 #drw .colab-chart-plot.dense .colab-bar-fill { max-width: 12px; }
 /* 任务卡里的占用时间线（common.js 的 tlSvg）：每台主机每张卡一行 */
 #tlbar { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-left: auto; max-width: 100%; }
@@ -1463,7 +1478,9 @@ body.more-open { overflow: hidden; }
   body { flex-direction: column; }
   #side { display: none; }                                               /* 侧栏换成底栏 + 「更多」 */
   #tabbar { display: flex; }
-  .dsk, .crumb { display: none; }                                         /* 只在宽屏显示的字 */
+  .dsk { display: none; }                                                /* 只在宽屏显示的字 */
+  .crumb-parent, .crumb-sep { display: none; }                           /* 窄屏保留最近一级可点击返回按钮，不隐藏返回路径（#780） */
+  .crumb-lnk.crumb-last { min-height: 28px; padding: 2px 8px 2px 4px; border: 1px solid var(--line); background: var(--soft); color: var(--fg); font-weight: 600; }
   .bar-top h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bar-top .btn:has(.ico) { min-width: 34px; min-height: 34px; padding: 0 8px; justify-content: center; }
   #view { padding-bottom: calc(30px + var(--tabh)); }
@@ -1491,8 +1508,8 @@ body.more-open { overflow: hidden; }
   .colab-stats { order: 0; gap: 2px 10px; font-size: 12px; }
   .colab-act { order: 0; margin-left: 0; }
   .colab-page { gap: 9px; }
-  .colab-bar-track { height: 96px; padding: 6px 2px 0; }
-  .colab-chart-plot.dense .colab-bar-track { padding: 6px 1px 0; }
+  .colab-bar-track { height: 78px; padding: 5px 2px 0; }
+  .colab-chart-plot.dense .colab-bar-track { padding: 5px 1px 0; }
   .colab-bar-fill { max-width: 24px; }
   .colab-chart-plot.dense .colab-bar-fill { max-width: 12px; }
   .kpis, .kpis.k5 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }

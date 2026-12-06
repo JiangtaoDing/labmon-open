@@ -121,6 +121,7 @@ function render(how) {
     }
   }
   RKEY = rkey(r); BG = baseRoute(r);
+  if (r.kind === "hosts") LAST_HOSTS_TAB = r.tab || "all";
   if (how === true && PROJ_POP) PROJ_POP = false;
   accLeave(r);
   standaloneLeave(r);

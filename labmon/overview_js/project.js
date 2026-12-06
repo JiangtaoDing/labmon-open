@@ -178,7 +178,7 @@ function adoptCard(h) {
 function adoptHint(hid) {
   const me = regOf(hid), pv = me?.prev && regOf(me.prev);
   const n = (pv?.queues || []).filter(q => q.project).length;
-  return me && Array.isArray(me.queues) && !me.queues.length && n ? `。上一台 ${esc(pv.label || pv.host)} 上登记着 ${n} 条队列：<a href="#/host/${encodeURIComponent(hid)}">到主机页接上</a>` : "";
+  return me && Array.isArray(me.queues) && !me.queues.length && n ? `。上一台 ${esc(pv.label || pv.host)} 上登记着 ${n} 条队列：<a href="${esc(DH.host(hid))}" data-drw="${esc(DH.host(hid))}">在主机详情接上</a>` : "";
 }
 async function adoptGo(hid) {
   const h = D.hosts.find(e => e.id === hid), A = h && adoptSrc(h), only = h?.borrow?.for?.length ? h.borrow.for : null;
@@ -291,7 +291,8 @@ function projComputeSec(p) {
         const due = b.until ? `约定 ${ts(b.until)} 还` : h.lease_end ? `租期到 ${ts(h.lease_end)}` : "未约归还时刻";
         const link = LIVE && srvById(h.id) ? `<a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">组内详情</a>`
           : LIVE && ME?.admin ? `<a href="#/hosts/scm">平台服务器</a>` : "";
-        return `<div class="cs-brow"><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(hostShort(h))}</b></a>`
+        const dh = DH.host(h.id);
+        return `<div class="cs-brow"><a href="${esc(dh)}" data-drw="${esc(dh)}"><b>${esc(hostShort(h))}</b></a>`
           + `<span class="badge b-acc" ${tip("借用主机由 borrow_for 实时关联，归还后自动消失，不写入项目配置")}>自动关联</span>`
           + `<span class="sm mut">借 ${esc(b.holder || "?")} · ${esc(due)}</span><span class="sp"></span>${link}</div>`;
       }).join("")}</div>`
@@ -299,9 +300,10 @@ function projComputeSec(p) {
   const ephHtml = ephs.length
     ? `<div class="cs-bor cs-eph"><div class="cs-glbl">本项目的临时实例（只读 · 个人付费算力，不计入组内份额）</div>${ephs.map(h => {
         const ex = expiryHtml(h), rt = ephemeralRateText(h);
-        return `<div class="cs-brow"><a href="#/host/${encodeURIComponent(h.id)}"><b>${esc(h.label || h.id)}</b></a>`
+        const dh = DH.host(h.id);
+        return `<div class="cs-brow"><a href="${esc(dh)}" data-drw="${esc(dh)}"><b>${esc(h.label || h.id)}</b></a>`
           + `${hostStateBadge(h, D.generated, {compact: true})} ${hostTags(h, {compact: true})}`
-          + `<span class="sm mut">${esc(ephemeralSpec(h))}${rt ? ` · ${esc(rt)}` : ""}${ex ? ` · ${ex}` : ""}</span><span class="sp"></span><a href="#/host/${encodeURIComponent(h.id)}">主机页</a></div>`;
+          + `<span class="sm mut">${esc(ephemeralSpec(h))}${rt ? ` · ${esc(rt)}` : ""}${ex ? ` · ${ex}` : ""}</span></div>`;
       }).join("")}</div>`
     : `<div class="cs-bor cs-eph"><div class="sm mut">本项目的临时实例（只读）：当前没有在线实例（Colab 等临时实例为个人付费算力，不计入组内份额，上线后自动只读显示于此）。</div></div>`;
   const msgHtml = CSMSG?.pid === p.id ? `<div class="rn-state">${esc(CSMSG.msg)}</div>` : "";
@@ -367,7 +369,7 @@ function projRegSec(p) {
   const hn = id => { const h = D.hosts.find(e => e.id === id); return h ? hostShort(h) : R.find(x => x.host === id)?.label || id; };
   let s = grp.map(({x, qs}) => {
     const pool = x.state === "pool", off = x.state !== "active" && !pool, h = !off && D.hosts.find(e => e.id === x.host), n = regTally(x, qs, p);
-    const name = h ? `<a href="#/host/${encodeURIComponent(x.host)}" ${tip(h.label)}>${esc(hostShort(h))}</a>`
+    const name = h ? `<a href="${esc(DH.host(x.host))}" data-drw="${esc(DH.host(x.host))}" ${tip(h.label)}>${esc(hostShort(h))}</a>`
       : pool ? `<a href="#/pool" ${tip(x.host)}>${esc(x.label || x.host)}</a>`
       : `<span ${tip(x.host)}>${esc(x.label || x.host)}</span>`;
     const tags = [pool ? `<span class="badge b-acc" ${tip(x.host === DOMAIN_ID ? `交给${sharedWhat(DOMAIN_ID).name}的清单：${sharedWhat(DOMAIN_ID).who}逐行认领，在跑的行跑在认领它的那台`

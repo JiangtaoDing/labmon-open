@@ -306,7 +306,7 @@ function offAsk(x) {
     : `在平台上停掉它的作业（作业名、资源池、端口 22→${esc(x.port)} 都对上才停；开始前再探一次）。停了以后从清单删掉这台的登记，开机参数、事件与用量留着；要用就在这个池点「开新的」。`;
   const head = `<b>关机${x.mine ? (myFleetHost(x) ? "（我的自用主机）" : "（自用主机）") : " " + esc(x.holder)}</b>：${x.mine ? "停掉作业，这台标成已归还" : "停掉作业，这台从清单删掉"}。`;
   return `<div class="rk-say">${head}${busy ? "" : esc(riskSay(x))}</div>`
-    + (busy ? `<div class="rn-err">worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="#/host/${encodeURIComponent(x.id)}">主机页</a>暂停队列。</div>`
+    + (busy ? `<div class="rn-err">worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="${esc(DH.host(x.id))}" data-drw="${esc(DH.host(x.id))}">主机详情</a>暂停队列。</div>`
       : riskNeed(x, "关机", "data-pack", POP.ack))
     + riskMore(`<div>${what}</div>${x.mine ? "" : `<div class="mut">要接着给别人用，点「换人」更好：停旧后立刻开新的，这台不会被别人占走。</div>`}`
       + (down && !x.mine ? `<div class="pop-w">现在连不上：平台上要是已经没有它运行中的作业，就直接从清单删掉这台的登记。</div>` : ""));
@@ -376,7 +376,7 @@ function wizForm() {
   const why = move && !W.spec ? "先选一个目标规格" : !move && !W.person ? "先点一个人" : busyMine ? "" : bad.length ? `${bad.map(i => i.item).join("、")}不对，改好才能开始` : risky && !W.ack ? "先勾“已说好”" : "";
   return `<div class="wz-q">${q}</div>${ppHtml}${spHtml}${chk}
     ${picked && pv.after ? `<div class="rn-state">${esc(pv.after)}</div>` : ""}
-    ${busyMine ? `<div class="rn-state bad">这台 worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="#/host/${encodeURIComponent(x.id)}">主机页</a>暂停队列。</div>` : ""}
+    ${busyMine ? `<div class="rn-state bad">这台 worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="${esc(DH.host(x.id))}" data-drw="${esc(DH.host(x.id))}">主机详情</a>暂停队列。</div>` : ""}
     ${risky ? riskNeed(x, move ? "换节点" : "换人", "data-wack", W.ack) : ""}
     ${picked ? `<button class="lnk sm wz-tg" data-fop="wizadv">${W.adv ? "收起镜像与参数" : "镜像与参数"}</button>${adv}` : ""}
     <div class="rn"><button class="btn pri" data-fop="wizgo" ${ready ? "" : "disabled"} ${tip("开始前连平台再核一次，有一项不对就什么都不动；出错停在那一步，不自动重试")}>${esc(go)}</button>${fopBtn("wizcancel", "取消")}
@@ -390,7 +390,7 @@ function opProgress(op) {
   return `<div class="rn-note">${esc(head)}<span class="sm mut">（${ts(op.t0)} 开始）</span></div>
     <div class="steps">${op.steps.map(x => `<span class="i ${x.state}">${RICON[x.state]}</span><span class="${x.state === "err" ? "err" : ""}">${esc(x.name)}</span><span class="sm mut">${esc(x.note || "")}</span>`).join("")}</div>`
     + (op.server ? `<div class="rn-state${op.error ? " bad" : ""}">${esc(op.server)}</div>` : "")
-    + (op.conn && !op.active && !op.error ? op.conn.mine ? `<div class="rn-state">已接成 ${esc(op.conn.holder)} 的自用主机：<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">复制</button> · <a href="#/host/${encodeURIComponent(op.conn.sid)}">主机页</a>（下一轮采集拉起 worker）${adoptHint(op.conn.sid)}</div>`
+    + (op.conn && !op.active && !op.error ? op.conn.mine ? `<div class="rn-state">已接成 ${esc(op.conn.holder)} 的自用主机：<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">复制</button> · <a href="${esc(DH.host(op.conn.sid))}" data-drw="${esc(DH.host(op.conn.sid))}">主机详情</a>（下一轮采集拉起 worker）${adoptHint(op.conn.sid)}</div>`
       : `<div class="rn-state">发给 ${esc(op.conn.holder)}：<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">复制</button></div>` : "")
     + (op.active ? "" : `<div class="rn">${fopBtn("dismiss", "知道了")}</div>`);
 }
@@ -508,7 +508,7 @@ function perHist(pd) {
   const rows = d.servers.map(v => { const x = srvById(v.id), host = !x ? (D.hosts || []).find(e => e.id === v.id) : null;
     const cur = x && (v.from ? borrowOf(x) && x.borrow.by === d.name : x.holder === d.name);
     const lend = v.from ? `借 ${esc(v.from)} 的` : v.lent ? `<span ${tip((v.lent_to || []).map(b => `借给 ${b.to} ${b.h} 小时`).join("\n"))}>借出 ${v.lent} 小时</span>` : "";
-    const rowNav = x ? ` class="link" tabindex="0" data-drw="${esc(DH.srv(v.id))}"` : host ? ` class="link" tabindex="0" data-go="#/host/${encodeURIComponent(v.id)}"` : "";
+    const rowNav = x ? ` class="link" tabindex="0" data-drw="${esc(DH.srv(v.id))}"` : host ? ` class="link" tabindex="0" data-drw="${esc(DH.host(v.id))}"` : "";
     const tag = cur ? "" : host ? ' <span class="sm mut">公共固定机</span>' : ` <span class="sm mut">${!x ? "已不在清单里" : v.from ? "已还" : "已换人"}</span>`;
     return `<tr${rowNav}><td class="nw"><b>${esc(v.id)}</b>${tag}</td>
       <td class="sm nw">${tsMD(v.first)} – ${tsMD(v.last)}</td><td class="sm nw">${lend}</td><td class="r">${v.hours} 小时</td><td class="r">${fpct(v.frac?.job)}</td><td class="r">${fpct(v.frac?.keepalive)}</td><td class="r">${v.util_job != null ? Math.round(v.util_job) + "%" : "—"}</td></tr>`; }).join("");

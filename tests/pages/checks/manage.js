@@ -28,7 +28,7 @@ module.exports = function register(ctx) {
     const grp = h => { const k = sec.indexOf(`data-h="${h}"`), i = starts.filter(x => x < k).pop(); return k < 0 ? "" : sec.slice(i, starts.find(x => x > k)); };
     // srv-a：jobs/b.txt 车道 2 在跑（占位任务）、限定卡 0；jobs/bd.txt 空满 2 天已休眠，项目页已收起（quiet）：数进“跑完”，展开里不列并标含已休眠
     const a = grp("srv-a");
-    has(a, 'href="#/host/srv-a"'); has(a, "2 条清单"); has(a, "1 在跑"); has(a, "1 跑完"); has(a, "展开 1 条"); has(a, "<b>车道 2</b>"); has(a, "限定卡 0");
+    has(a, 'href="#/host-drw/srv-a"'); has(a, 'data-drw="#/host-drw/srv-a"'); has(a, "2 条清单"); has(a, "1 在跑"); has(a, "1 跑完"); has(a, "展开 1 条"); has(a, "<b>车道 2</b>"); has(a, "限定卡 0");
     has(a, "另有 1 条已收起，不列（含 1 条已休眠）"); ok(!a.includes("jobs/bd.txt"), "项目页收起的清单不该列出");
     has(tips(a), "其中 1 条空满 2 天已自动休眠：worker 只检查清单文件是否变动，不读状态目录", "休眠登记提示（quiet 的 sleeping，#164）");
     ok(/<details class="dfold rg-q"><summary/.test(a), "逐条清单该折起来");

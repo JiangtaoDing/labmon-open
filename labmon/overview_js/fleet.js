@@ -179,6 +179,15 @@ function poolQuota(priv) {
 const poolMembers = p => [...D.fleet?.servers || [], ...D.fleet?.mine || []].filter(x => (x.pool || "") === p)
   .sort((a, b) => byName(a.holder, b.holder) || byName(a.id, b.id));
 const srvOrder = () => fPools().flatMap(([p]) => poolMembers(p)).map(x => x.id);       // 卡片墙上的顺序：抽屉里「上一台、下一台」照它
+// 统一主机抽屉「上一台、下一台」顺序唯一实现（#780）：与当前底页视觉卡片顺序一致
+function hostOrder() {
+  const r = route();
+  if (r.kind === "hosts" && r.tab === "custom") return standaloneHosts().map(h => h.id);
+  if (r.kind === "hosts" && r.tab === "colab") return (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).map(h => h.id);
+  const hs = D.hosts || [];
+  const grps = groupHostsByPool(hs);
+  return grps.some(g => g.pool) ? grps.flatMap(g => g.hosts.map(h => h.id)) : hs.map(h => h.id);
+}
 // 人员的顺序：有服务器的在前，再按名字首字母；人员卡与抽屉里的上一个、下一个照它
 const peopleOrder = () => { const ppl = fops().people || {}, none = n => !(ppl[n].slots || []).length;
   return Object.keys(ppl).sort((a, b) => none(a) - none(b) || byName(a, b)); };
@@ -480,73 +489,119 @@ function srvWorkSec(x, {allowKaMark = true} = {}) {
     + (a.vscode || a.terms ? `<div class="sm mut" style="margin-top:6px">${[a.vscode ? "有 VS Code 远程连着" : "", a.terms ? `${a.terms} 个 ssh 终端` : ""].filter(Boolean).join("，")}（说明有人在用，但不算 GPU 负载）</div>` : ""));
 }
 
-// 通用主机「现在」资源条区块（复刻 srvNowSec 的 .rs + fbar 视觉组件，省略 7 天曲线与保活斜纹）
+// 通用主机「现在」资源条与 6h/24h 曲线区块（复刻 srvNowSec 的 .rs + fbar + spark 视觉组件，复用 ensureHostSeries 按需 ETag 懒加载）
 function hostNowSec(h) {
   const c = hostCaps(h), isEph = c.source === "ephemeral", isLoc = c.home?.[0] === "local";
   const hasInfo = !!h.status?.info, info = h.status?.info || {}, gs = info.gpus || [];
   const cpuTot = info.cpu_quota || info.nproc || 0, mem = info.mem;
+  const now = D.generated || Date.now() / 1000, t0 = now - RANGE * 3600;
+  const lazySer = hasInfo && !Array.isArray(h.series) && !!h.series_omitted && LIVE;
+  if (lazySer) ensureHostSeries(h.id);
+  const hser = HSER[h.id], serRows = Array.isArray(h.series) ? h.series : (hser?.rows || []);
+  const hasSerCap = hasInfo && (Array.isArray(h.series) || !!h.series_omitted);
+  const serLoading = lazySer && hser?.rows == null && !hser?.err, serErr = lazySer && hser?.rows == null && !!hser?.err;
+  const rows = serRows.filter(x => x.t >= t0), grp = "hd:" + h.id;
+  if (rows.length > 1) {
+    SPKG[grp] = {t0, t1: now, at: t => {
+      const r = nearest(rows, t);
+      return r ? `${ts(r.t)}\n内存 ${g1(r.mem)} / ${g1(r.lim)} GiB${r.anon != null ? `（收不回的 ${g1(r.anon)}）` : ""}`
+        + (r.gpu || []).map((g, k) => `\nGPU ${gs[k]?.i ?? k} 显存 ${mb2g(g[0])} / ${mb2g(g[1])} GiB · 近 10 分钟利用率 ${pctText(g[3])}`).join("")
+        + (r.cpu != null ? `\nCPU ${g1(r.cpu)} 核${r.thr ? `，限流 ${g1(r.thr)}%` : ""}` : "") : "";
+    }};
+  }
+  const sp = (f, opt = {}, fb = "") => rows.length > 1 ? spark(grp, t0, now, rows.map(x => [x.t, f(x)]), opt)
+    : serLoading ? `<span class="sm mut">曲线加载中…</span>` : serErr ? `<span class="sm mut">曲线取不到</span>` : fb || `<span class="sm mut">数据还不够</span>`;
   let r = "";
   if (gs.length) {
     const allMps = gs.every(g => g.backend === "mps");
     const vUsed = gs.reduce((a, g) => a + (g.used || 0), 0);
     const vTot = gs.reduce((a, g) => a + (g.total || 0), 0);
+    const anyUnacct = gs.some(g => unacctPaused(h, g));
     const nm0 = gs[0].name ? gs[0].name.replace(/^NVIDIA |^Tesla /, "") : "GPU";
     const nmHtml = `<b>${esc(nm0)}</b>${gs.length > 1 ? ` ×${gs.length}` : ""}`;
     const gpuTip = gs.map(g => {
       const mps = g.backend === "mps";
       const u = mps ? null : utilText(gpuBusy(h, g.i), g.util);
       const nm = g.name ? g.name.replace(/^NVIDIA |^Tesla /, "") : `GPU ${g.i}`;
-      return `GPU ${g.i}：${nm}，显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB${u ? `，利用率 ${u.big}` : "，统一内存"}`;
+      return `GPU ${g.i}：${nm}，显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB${u ? `，利用率 ${u.big}` : "，统一内存"}${unacctPaused(h, g) ? "（外部占卡暂停放行）" : ""}`;
     }).join("\n");
     if (!allMps) {
       const avg = utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util));
       const u = utilText(avg);
       const uNum = Math.max(0, Math.min(100, u.v != null ? u.v : (gs.reduce((a, g) => a + (g.util || 0), 0) / gs.length)));
+      const uSpk = hasSerCap ? sp(x => {
+        const vs = (x.gpu || []).map(g => g?.[3]).filter(v => v != null);
+        return vs.length ? vs.reduce((a, b) => a + b, 0) / vs.length : null;
+      }, {}, nmHtml) : nmHtml;
       r += resBarRow("利用率", fbar([[uNum, "var(--accent)", `利用率 ${u.big}`]], 100, "big"),
-        `${esc(u.big)}${u.sub ? `<span class="mut">${esc(u.sub)}</span>` : ""}`, nmHtml, u.tip + "\n" + gpuTip);
+        `${esc(u.big)}${u.sub ? `<span class="mut">${esc(u.sub)}</span>` : ""}`, uSpk, u.tip + "\n" + gpuTip);
     }
     const extN = (h.status?.external || []).length;
+    const vFb = allMps ? nmHtml : `${gs.length} 卡${extN ? ` · 外部 ${extN}` : ""}${anyUnacct ? ` · <span style="color:var(--warn)">外部占卡</span>` : ""}`;
+    const vSpk = hasSerCap ? sp(x => {
+      const gt = (x.gpu || []).reduce((a, g) => a + (g?.[1] || 0), 0);
+      const gu = (x.gpu || []).reduce((a, g) => a + (g?.[0] || 0), 0);
+      return gt ? 100 * gu / gt : null;
+    }, {}, vFb) : vFb;
     r += resBarRow(allMps ? "统一内存" : "显存", fbar([[vUsed, "var(--accent)", `已用 ${mb2g(vUsed)} GiB`]], vTot || Math.max(vUsed, 1), "big"),
-      vTot ? `${mb2g(vUsed)} / ${mb2g(vTot)} GiB` : "—", allMps ? nmHtml : `${gs.length} 卡${extN ? ` · 外部 ${extN}` : ""}`, gpuTip);
+      vTot ? `${mb2g(vUsed)} / ${mb2g(vTot)} GiB${anyUnacct ? ` <span class="badge b-warn">外部占卡</span>` : ""}` : "—", vSpk, gpuTip);
   } else if (isEph && h.accel) {
     r += resBarRow("加速器", fbar([[0, "var(--accent)"]], 1, "big"), `<b>${esc(h.accel)}</b>`, `<span class="mut">等待采样</span>`);
   }
   if (info.cpu_used != null || cpuTot) {
     const thr = thrTag(h);
-    const spk = thr || (h.cpu_quota != null ? `上限 ${h.cpu_quota} 核` : "");
+    const cFb = thr || (h.cpu_quota != null ? `上限 ${h.cpu_quota} 核` : "");
+    const cSpk = hasSerCap && cpuTot ? sp(x => x.cpu != null ? 100 * x.cpu / cpuTot : null, {}, cFb) : cFb;
     r += resBarRow("CPU", fbar([[info.cpu_used || 0, "var(--accent)", `已用 ${g1(info.cpu_used)} 核`]], cpuTot || Math.max(info.cpu_used || 1, 1), "big"),
-      `${info.cpu_used != null ? g1(info.cpu_used) : "—"} / ${cpuTot ? g1(cpuTot) : "—"} 核`, spk);
+      `${info.cpu_used != null ? g1(info.cpu_used) : "—"} / ${cpuTot ? g1(cpuTot) : "—"} 核${thr ? ` ${thr}` : ""}`, cSpk);
   }
   if (mem) {
-    const hi = mem.limit && mem.used / mem.limit >= 0.9;
+    const hi = mem.limit && (mem.anon ?? mem.used) / mem.limit >= 0.9;
+    const mFb = h.mem_quota_gb != null ? `上限 ${h.mem_quota_gb} GiB` : (mem.anon != null ? `收不回 ${g1(mem.anon)}` : "");
+    const mSpk = hasSerCap ? sp(x => x.lim ? 100 * (x.anon ?? x.mem) / x.lim : null, {ref: 90}, mFb) : mFb;
     r += resBarRow("内存", fbar([[mem.used || 0, hi ? "var(--bad)" : "var(--accent)", `已用 ${g1(mem.used)} GiB`]], mem.limit || Math.max(mem.used || 1, 1), "big"),
-      `${g1(mem.used)} / ${g1(mem.limit)} GiB`, h.mem_quota_gb != null ? `上限 ${h.mem_quota_gb} GiB` : "");
+      `${g1(mem.used)} / ${g1(mem.limit)} GiB${mem.anon != null ? `<span class="mut">收不回 ${g1(mem.anon)}</span>` : ""}`, mSpk);
   }
   const dl = diskLine(h, {shared: (isEph || isLoc) ? null : sharedParts()});
   if (dl && dl.totalGb) {
     const usedGb = Math.max(0, dl.totalGb - (dl.freeGb || 0));
     const lbl = dl.kind === "ephemeral" ? "临时盘" : dl.kind === "local" ? "本机盘" : "共享盘";
+    const recN = isLoc ? (h.work_disk?.reclaimable || []).length : 0;
+    const dkRight = dl.gate ? `<span style="color:var(--bad)">已触发闸门</span>` : recN ? `<span style="color:var(--warn)">${recN} 处可回收</span>` : `<span class="mut">${esc(dl.scope)}</span>`;
     r += resBarRow(lbl, fbar([[usedGb, dl.warn ? "var(--bad)" : "var(--accent)", `已用 ${g1(usedGb)} GiB`]], dl.totalGb || 1, "big"),
       `<span style="${dl.warn ? "color:var(--bad);font-weight:600" : ""}">剩 ${g1(dl.freeGb)} / ${g1(dl.totalGb)} GiB</span>`,
-      dl.gate ? `<span style="color:var(--bad)">已触发闸门</span>` : `<span class="mut">${esc(dl.scope)}</span>`, dl.tip);
+      dkRight, dl.tip);
   }
   const opL = hostOpLabel(h);
   const emptyMsg = h.error && opL ? `${esc(opL)}，操作完成后自动恢复。` : h.error ? esc(h.error) : h.lan_off ? "不在内网，暂停采集。" : hasInfo ? "无 GPU（仅 CPU），暂无更多资源采样。" : "暂无采样。";
-  return dSec("现在", r ? `<div class="rs">${r}</div>` : `<div class="empty">${emptyMsg}</div>`);
+  const rangeSeg = hasSerCap ? `<span class="sp"></span><span class="seg">${[6, 24].map(v => `<button data-range="${v}" class="${v === RANGE ? "on" : ""}">${v} 小时</button>`).join("")}</span>` : "";
+  return dSec("现在", r ? `<div class="rs">${r}</div>` : `<div class="empty">${emptyMsg}</div>`, rangeSeg);
 }
 
-// 通用主机「在跑什么」卡片区块（复刻 srvWorkSec 的 .dws > .dw 视觉组件）
+// 通用主机「在跑什么」卡片区块（复刻 srvWorkSec 的 .dws > .dw 视觉组件，补齐显存/CPU/ETA/阶段/排队原因）
 function hostWorkSec(h, {srv = null} = {}) {
   const now = D.generated || Date.now() / 1000, run = jobsOf(h), wait = h.status?.waiting || [];
   if (!run.length && !wait.length && srv) return srvWorkSec(srv, {allowKaMark: false});
+  const gpuIdx = Object.fromEntries((h.status?.info?.gpus || []).map(g => [g.uuid, g.i]));
   const items = [];
   for (const j of run) {
     if (isOtherJob(j)) {
-      items.push(`<div class="dw"><div class="row"><span class="badge b-ok">在跑</span><span class="mut">他人占用</span></div></div>`);
+      const u = j.use || {};
+      const om = [u.vram != null ? `显存 ${mb2gs(u.vram)} GiB` : "", u.cores != null ? `${g1s(u.cores)} 核` : ""].filter(Boolean).join(" · ");
+      items.push(`<div class="dw"><div class="row"><span class="badge b-ok">在跑</span><span class="mut">他人占用</span></div>${om ? `<div class="sm mut">${esc(om)}</div>` : ""}</div>`);
     } else {
-      const pn = j.project ? projName(j.project) : "";
-      const meta = [j.gpus?.length ? `卡 ${j.gpus.join(",")}` : "", j.t0 ? `已跑 ${dur(now - j.t0)}` : ""].filter(Boolean).join(" · ");
-      items.push(`<div class="dw"><div class="row"><span class="badge b-ok">在跑</span>${pn}<b>${esc(j.name || j.id || "任务")}</b></div>${meta ? `<div class="sm mut">${esc(meta)}</div>` : ""}</div>`);
+      const pn = j.project ? projName(j.project) : "", u = j.use || {}, e = etaOf({...j, h});
+      const gList = (j.gpus || []).map(x => gpuIdx[x] ?? x).join(",");
+      const ph = ephemeralPhaseBadge(j);
+      const ex = j.excl ? `<span class="badge b-ok">独占${j.excl === "host" ? "整机" : "卡"}</span>` : "";
+      const meta = [
+        gList ? `卡 ${gList}` : "",
+        u.vram != null ? `显存 ${mb2gs(u.vram)} GiB` : "",
+        u.cores != null ? `${g1s(u.cores)} 核` : "",
+        j.t0 ? `已跑 ${dur(now - j.t0)}` : "",
+        e ? (e.rem < 0 ? `超时 ${dur(-e.rem)}` : `预计 ${tsHM(e.ts)} 完`) : "",
+      ].filter(Boolean).join(" · ");
+      items.push(`<div class="dw"><div class="row wrap"><span class="badge b-ok">在跑</span>${pn}<b>${esc(j.name || j.id || "任务")}</b>${ex}${ph}</div>${meta ? `<div class="sm mut">${esc(meta)}</div>` : ""}</div>`);
     }
   }
   for (const w of wait) {
@@ -554,7 +609,10 @@ function hostWorkSec(h, {srv = null} = {}) {
       items.push(`<div class="dw"><div class="row"><span class="badge b-warn">排队</span><span class="mut">他人排队</span></div></div>`);
     } else {
       const pn = w.project ? projName(w.project) : "";
-      items.push(`<div class="dw"><div class="row"><span class="badge b-warn">排队</span>${pn}<b>${esc(w.name || w.job || "等待任务")}</b></div>${w.why ? `<div class="sm mut">${esc(w.why)}</div>` : ""}</div>`);
+      const pos = w.pos ? `<span class="sm mut">第 ${w.pos.n}${w.pos.barrier ? " · 屏障" : ""}</span>` : "";
+      const ex = w.excl ? `<span class="badge b-warn">独占</span>` : "";
+      const wMeta = [w.why || "", w.since ? `已等 ${dur(now - w.since)}` : "", w.start ? (w.start <= now + 60 ? "预计马上开始" : `预计 ${ts(w.start)} 开始`) : ""].filter(Boolean).join(" · ");
+      items.push(`<div class="dw"><div class="row wrap"><span class="badge b-warn">排队</span>${pn}<b>${esc(w.name || w.job || "等待任务")}</b>${ex}${pos}</div>${wMeta ? `<div class="sm mut">${esc(wMeta)}</div>` : ""}</div>`);
     }
   }
   return dSec("在跑什么", items.length ? `<div class="dws">${items.join("")}</div>` : `<div class="empty">当前没有在跑或等待中的任务。</div>`);
@@ -596,7 +654,7 @@ function hostDrawer(id) {
   // 1. 概况固定 5 项：状态 / 标签 / 到期 / 盘 / 归属与共享
   const st = hostState(h, now), opL = hostOpLabel(h);
   const stExtra = [
-    st.detail && st.detail !== st.label ? esc(st.detail) : "",
+    st.detail && st.detail !== st.label && !(h.worker_up && /^运行\s+\d+/.test(st.detail)) ? esc(st.detail) : "",
     h.worker_up ? `运行 ${run.length}${isEph ? "" : ` · 等待 ${wait.length}`}` : "",
     !isEph && h.error && opL ? "平台操作期间暂不可达，完成后自动恢复" : !isEph && h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : "",
   ].filter(Boolean).join(" · ");
@@ -671,8 +729,8 @@ function hostDrawer(id) {
   }
   const detailFold = `<details class="dfold host-details" style="margin-top:8px"><summary class="sm mut">细节（接入方式、平台、上限与实例信息）</summary><div style="margin-top:6px">${kvHtml(detailKv)}</div></details>`;
 
-  // 3. 统一操作栏与回执
-  const acts = [`<a class="btn pri mini-btn" href="#/host/${encodeURIComponent(h.id)}">打开完整主机页</a>`];
+  // 3. 统一操作栏与回执（主运维操作优先，完整主机页作为按需深潜入口；平台专属关机/换人/保活收在 srvDrawer 内经 DSTACK 互跳）
+  const acts = [];
   let feedback = "";
   if (isEph) {
     const sp = ephStopPop(h, "host-drw");
@@ -680,22 +738,44 @@ function hostDrawer(id) {
     if (EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === "host-drw") feedback += `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>`;
     if (EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === "host-drw") feedback += `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>`;
   } else {
+    const lent = h.borrow && !h.borrow.swap && LIVE && srv;
+    const scm = c.platform_ops === "scm" && h.platform;
+    if (scm) {
+      const rb = renewBtns(h);
+      if (rb) acts.push(rb);
+    } else if (lent) {
+      const bb = borrowBtns(lent);
+      if (bb) acts.push(bb);
+      if (canOps() && lent.state !== "down") { const gr = goRenew(lent); if (gr) acts.push(gr); }
+    }
     const wb = isLoc ? standaloneWkBtn(h) : workerStartBtn(h);
     if (wb) acts.push(wb);
     if (isLoc && canEditExt(h)) {
       if (isOwnStandalone(h)) acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.extShare(h.id))}">${icon("users")}共享给…</button>`);
       acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑配置</button>`);
     }
+    if (canSrv) {
+      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(h.id))}">${icon("server")}${lent ? "借用与平台" : "平台与运维"}</button>`);
+    }
     feedback += isLoc ? standaloneFeedback(h) : ((WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "")
       + (WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : ""));
+    if (RERR[h.id]) feedback += `<div class="rn-err">${esc(RERR[h.id])}</div>`;
+    else if (scm || h.borrow) feedback += fErr();
   }
+  acts.push(`<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">打开完整主机页</a>`);
 
+  const canQ = !isEph && hostSupports(h, "queue").ok;
+  const alHtml = alertBox(alertsOf(h), ST.get("agal", false));
+  const rnHtml = !isEph && hostSupports(h, "platform_renew").ok ? renewCard(h) : "";
+  const adHtml = h.status && canQ ? adoptCard(h) : "";
   const av = `<span class="fav">${icon(c.link === "push" ? "cloud" : "server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`;
-  return dHead(av, esc(h.label || h.id), esc(h.id), "", ` ${hostStateBadge(h, now)}`)
+  return dHead(av, esc(h.label || h.id), esc(h.id), dNav(hostOrder(), h.id), ` ${hostStateBadge(h, now)}`)
     + `<div class="db">
+      ${alHtml}${rnHtml}${adHtml}
       ${dSec("概况", kvHtml(kv) + detailFold + `<div class="rn">${acts.join("")}</div>` + feedback)}
       ${canSrv ? srvNowSec(srv) : hostNowSec(h)}
       ${hostWorkSec(h, {srv: canSrv ? srv : null})}
+      ${recCard("host-drw", hostRecTabs(h))}
       ${hostCapsSec(h)}
     </div>`;
 }
@@ -737,7 +817,7 @@ function hostsTabs(tab) {
     `<a class="ftab${k === tab ? " on" : ""}" href="#/hosts${k === "all" ? "" : "/" + k}"${k === tab ? ' aria-current="page"' : ""}>${n}${c}</a>`
   ).join("")}</nav>`;
 }
-// 「主机 → 全部」（#/hosts，#775）：统一列出当前用户可见的全部已接入主机，点卡片直达 #/host/<id> 单机详情页
+// 「主机 → 全部」（#/hosts，#775/#780）：统一列出当前用户可见的全部已接入主机，点卡片就地展开统一主机详情抽屉
 function hostsAllTab() {
   const now = D.generated || Date.now() / 1000;
   const mainHosts = D.hosts || [], endedEphs = D.ephemeral_ended || [];
@@ -790,7 +870,7 @@ function hostsAllTab() {
     canAddHost() ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>` : "",
   ];
   const hdRight = homeSessionPill();
-  s += `<div class="card"><div class="chd wrap"><b>全部主机</b>${helpTip("home_hosts")}<span class="sm mut">点击卡片进入单机完整页；右侧按钮可快速预览或管理</span>${hdRight ? `<span class="sp"></span>${hdRight}` : ""}</div>`
+  s += `<div class="card"><div class="chd wrap"><b>全部主机</b>${helpTip("home_hosts")}<span class="sm mut">点击卡片展开详情抽屉；右侧可快捷管理</span>${hdRight ? `<span class="sp"></span>${hdRight}` : ""}</div>`
     + (hostWallHtml || hostsEmptyState(
       endedEphs.length ? "当前没有在线主机" : "当前没有在用的主机",
       endedEphs.length ? "下方保留刚结束的临时实例记录。" : (selfView ? "可接入个人电脑/外部服务器，或联系管理员分配主机、加入共有算力池。" : "可点右上角「+ 接入主机」添加独立机，或在主机清单配置实验室服务器。"),
@@ -833,7 +913,7 @@ function hostsCustomTab() {
       "支持接入个人电脑（推荐主动连 Agent，免开入站 SSH）与外部固定/短租 GPU 服务器（零私钥 SSH），集中管理在线状态、防卡顿上限与按人共享。",
       canAddHost() ? [`<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>`] : []
     );
-  s += `<div class="card"><div class="chd wrap"><b>独立主机</b>${helpTip("ext_transport")}<span class="sm mut">独立 SSH 服务器与个人电脑出站 Agent 集中视图；点卡片进入单机页</span></div>${wall}</div>`;
+  s += `<div class="card"><div class="chd wrap"><b>独立主机</b>${helpTip("ext_transport")}<span class="sm mut">独立 SSH 服务器与个人电脑出站 Agent 集中视图；点击卡片展开详情抽屉</span></div>${wall}</div>`;
   return s;
 }
 // 「主机 → 平台服务器」（#/hosts/scm，#775）：承接原 SCM 平台服务器资源池卡片墙、配额、批量续租、平台核对、自动运维与组内借用
@@ -1056,8 +1136,9 @@ function borrowSec(x) {
     ...hb.keep ? [[hb.keep.away ? "说好不用" : "给对方留", esc(keepText(hb.keep, true)) + (hb.other ? ` <span class="mut">对方此刻：显存 ${mb2g(Object.values(hb.other.vram || {}).reduce((a, v) => a + v, 0))} GiB、内存 ${hb.other.ram ?? "—"} GiB、CPU ${hb.other.cpu ?? "—"} 核</span>` : "")]] : [],
     ...wd.frozen?.length || wd.seen?.length ? [["看门狗", [wd.frozen?.length ? `暂停着（还卡时恢复）：${esc(wdt(wd.frozen))}` : "",
       wd.seen?.length ? `<span class="mut">找到、没动：${esc(wdt(wd.seen))}</span>` : ""].filter(Boolean).join("<br>")]] : []];
-  const btns = !LIVE ? "" : `<div class="rn"><a class="btn" href="#/host/${encodeURIComponent(x.id)}">主机页</a>${borrowBtns(x)}</div>`;
-  const downTip = x.state === "down" ? `<div class="rn-state bad">这台已掉线，ssh 连不上时无法直接归还或续租：若怀疑作业已被平台停掉，先在组内服务器页点「与平台核对」，确认作业不在运行后会自动按已停归还，之后即可续租。</div>` : "";
+  const dh = DH.host(x.id);
+  const btns = !LIVE ? "" : `<div class="rn"><button type="button" class="btn" data-drw="${esc(dh)}">调度与任务详情</button><a class="btn" href="#/host/${encodeURIComponent(x.id)}">完整主机页</a>${borrowBtns(x)}</div>`;
+  const downTip = x.state === "down" ? `<div class="rn-state bad">这台已掉线，ssh 连不上时无法直接归还或续租：若怀疑作业已被平台停掉，先在平台服务器页点「与平台核对」，确认作业不在运行后会自动按已停归还，之后即可续租。</div>` : "";
   return dSec("借用", `<div class="rn-state${hb.back?.length || hb.overdue ? " bad" : ""}">${esc(borrowText(hb, D.generated))}</div>`
     + downTip + (BMSG?.id === x.id ? `<div class="sm mut">${esc(BMSG.msg)}</div>` : "") + kvHtml(kv) + btns, helpTip("scm_borrow"));
 }
@@ -1273,7 +1354,7 @@ function srvDrawer(id) {
       ...(e.spec ? [["规格", esc(specName(x.pool, e.spec))]] : []),
       ["端口", esc(Object.entries(e.ports || {}).map(([p, c]) => `${p}→${c}`).join(" ") || "—")], ["配置", esc(`${e.cpu ?? "—"} 核 · ${e.memory ?? "—"} GB 内存 · ${e.disk ?? "—"} GB 硬盘 · ${e.gpu ?? "—"} 卡`)],
       ["IP", esc(e.ip || "—")], ["作业", `${esc(e.job || "—")}${e.job_id ? ` <span class="mut">id ${esc(e.job_id)}</span>` : ""}`], ["启动命令", `<code>${esc(e.run_cmd || "—（与平台核对时补存）")}</code>`],
-      ...((e.volumes || []).length ? [["挂载", e.volumes.map(esc).join("<br>")]] : [])])}</details>` : `<div class="empty">暂无开机参数，请在「服务器」选项卡点「与平台核对」同步。</div>`);
+      ...((e.volumes || []).length ? [["挂载", e.volumes.map(esc).join("<br>")]] : [])])}</details>` : `<div class="empty">暂无开机参数，请在「平台服务器」选项卡点「与平台核对」同步。</div>`);
     s += dSec("事件", recSlice({host: id}, 15));
   } else if (D.hosts.some(h => h.id === id)) {
     s += dSec("事件", recSlice({host: id}, 15));
@@ -1290,12 +1371,12 @@ function weekSec(x) {
 function workerSec(x) {
   const h = (x.mine || x.manage?.on) && D.hosts.find(e => e.id === x.id);
   if (!h) return "";
-  const run = hostRun(x), wait = h.status?.waiting || [], al = forUser(alertsOf(h)), rc = renewChip(h), hp = `#/host/${encodeURIComponent(x.id)}`;
+  const run = hostRun(x), wait = h.status?.waiting || [], al = forUser(alertsOf(h)), rc = renewChip(h), dh = DH.host(x.id), hp = `#/host/${encodeURIComponent(x.id)}`;
   const kv = [["状态", x.error || !h.worker_up ? `<span style="color:var(--warn)">${esc(x.error || wkDownWord(h))}</span>` : `在写状态 <span class="mut">${dur(h.age || 0)} 前</span>`],
     ["在跑", run.length ? run.map(j => isOtherJob(j) ? "他人占用" : projName(j.project) + esc(j.name)).join("、") : `<span class="mut">没有任务</span>`],
     ["排队", wait.length ? `${wait.length} 个` : `<span class="mut">没有</span>`], ...rc ? [["续租", rc]] : [],
-    ...al.length ? [["告警", `<a href="${hp}" style="color:var(--bad)" ${tip(al.join("\n"))}>${al.length} 条</a>`]] : []];
-  return dSec("worker", kvHtml(kv) + `<div class="rn"><a class="btn" href="${hp}">主机页</a></div>`, `<span class="sm mut">任务、队列、资源曲线的细节在主机页</span>`);
+    ...al.length ? [["告警", `<a href="${esc(dh)}" data-drw="${esc(dh)}" style="color:var(--bad)" ${tip(al.join("\n"))}>${al.length} 条</a>`]] : []];
+  return dSec("worker", kvHtml(kv) + `<div class="rn"><button type="button" class="btn" data-drw="${esc(dh)}">调度与任务详情</button><a class="btn" href="${hp}">完整主机页</a></div>`, `<span class="sm mut">任务、队列、资源曲线可在抽屉就地查看或展开完整页</span>`);
 }
 // 在一个池开新的：向导与进度放在这个抽屉里
 function newDrawer(pool) {

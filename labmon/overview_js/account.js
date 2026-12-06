@@ -1071,46 +1071,52 @@ function myColabBody(M, where = "me", opts = {}) {
   const curDrw = route().drw;
   const instList = liveColabs.length
     ? `<div class="hwall">${liveColabs.map(h => hostCard(h, {mode: "colab", where, curDrw})).join("")}</div>`
+    : isPage
+    ? hostsEmptyState("当前没有在线的 Colab 实例", "在终端运行 <code>labmon colab launch</code> 启动实例，上线后自动显示于此。")
     : `<div class="sm mut">当前没有在线的 Colab 实例。</div>`;
   const endedSec = endedEphs.length ? `<div class="colab-ended-sec">${ephEndedSec(endedEphs, where)}</div>` : "";
-  const driveSec = colabDriveSec(C.drive, {card: isPage, now});
+  const driveSec = colabDriveSec(C.drive, {card: isPage, fold: true, now});
   if (isPage) {
     const {active, parts, stale} = colabSummaryParts(M);
     const badge = `<span class="badge ${active && !stale ? "b-ok" : "b-mute"}"${stale ? ` ${tip(stale.tip)}` : ""}>${esc(parts.join(" · "))}</span>`;
-    return `<section class="card colab-overview-card">
-        <div class="chd wrap"><b>Colab 额度</b>${helpTip("colab_cu")}${badge}<span class="sm mut">个人付费算力，不计入组内份额 · 仅本人可见</span></div>
-        <div class="colab-ov-grid">
-          <div class="colab-ov-main">
-            <div class="sm colab-stats colab-stat-grid">${statHtml}</div>
-          </div>
-          ${expForm ? `<div class="colab-ov-ctl">${expForm}</div>` : ""}
-        </div>
-        ${lotsHtml}
-        ${subSec}
-        ${accLine("colab")}
-      </section>
-      ${driveSec}
-      <section class="card colab-inst-card">
-        <div class="chd wrap"><b>本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线 · 点卡片看详情</span></div>
+    return `<section class="card colab-inst-card">
+        <div class="chd wrap"><b>本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线 · 点击卡片展开详情抽屉</span></div>
         ${instList}
         ${endedSec}
       </section>
-      ${colabUsageSec({card: true})}`;
+      <div class="colab-main-grid">
+        <section class="card colab-overview-card">
+          <div class="chd wrap"><b>Colab 额度与订阅</b>${helpTip("colab_cu")}${badge}<span class="sm mut">个人付费算力，不计入组内份额 · 仅本人可见</span></div>
+          <div class="colab-ov-grid">
+            <div class="colab-ov-main">
+              <div class="sm colab-stats colab-stat-grid">${statHtml}</div>
+            </div>
+            ${expForm ? `<div class="colab-ov-ctl">${expForm}</div>` : ""}
+          </div>
+          ${lotsHtml}
+          ${subSec}
+          ${accLine("colab")}
+        </section>
+        ${colabUsageSec({card: true})}
+      </div>
+      ${driveSec}`;
   }
   return `<div style="display:flex;flex-direction:column;gap:10px">
-      <div class="sm mut">个人付费算力，不计入组内份额</div>
-      <div class="sm colab-stats colab-stat-grid">${statHtml}</div>
-      ${lotsHtml}
-      ${subSec}
-      ${expForm}
-      ${accLine("colab")}
-      ${driveSec}
-      <div style="border-top:1px solid var(--line);padding-top:8px">
-        <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线</span></div>
+      <div>
+        <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线 · 点击卡片看详情</span></div>
         ${instList}
       </div>
       ${endedSec}
+      <div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:8px">
+        <div class="sm mut">个人付费算力，不计入组内份额</div>
+        <div class="sm colab-stats colab-stat-grid">${statHtml}</div>
+        ${lotsHtml}
+        ${subSec}
+        ${expForm}
+        ${accLine("colab")}
+      </div>
       ${colabUsageSec()}
+      ${driveSec}
     </div>`;
 }
 function colabDrawer() {

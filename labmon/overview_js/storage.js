@@ -309,17 +309,28 @@ function colabDriveMetrics(dr) {
   return {total, freeRaw, used, trashRaw, hasTrash, trash, free, live, usedPct, high, trashAlert, fmtGb};
 }
 function colabDriveSec(dr, opts = {}) {
-  const card = !!opts.card;
+  const card = !!opts.card, fold = !!opts.fold;
   const dm = colabDriveMetrics(dr);
+  const wrapFold = (innerHtml, sumExtra, autoOpen = false) => {
+    const saved = ST.get("cardOpen", {}).colabDrive;
+    const isOpen = saved !== undefined ? !!saved : !!autoOpen;
+    const cls = card ? "card fold colab-drive-fold" : "dfold fold colab-drive-fold";
+    const cardAttr = card ? ' data-storage-card="card"' : "";
+    return `<details class="${cls}"${cardAttr} data-fold="colabDrive"${isOpen ? " open" : ""}>
+      <summary class="chd wrap colab-drive-sum">${icon("chev")}<b>Google Drive</b>${helpTip("colab_drive")}${sumExtra}<span class="sp"></span><span class="sm mut colab-drive-tgl" aria-hidden="true"></span></summary>
+      <div class="colab-drive-body">${innerHtml}</div>
+    </details>`;
+  };
   if (!dm) {
-    return storageOverviewCard({
-      title: "Google Drive",
-      sub: "仅本人可见 · 额度、回收站与脱敏分布",
-      help: helpTip("colab_drive"),
-      card,
+    const inner = storageOverviewCard({
+      title: fold ? "" : "Google Drive",
+      sub: fold ? "" : "仅本人可见 · 额度、回收站与脱敏分布",
+      help: fold ? "" : helpTip("colab_drive"),
+      card: fold ? false : card,
       cls: "colab-drive-card",
       emptyHtml: `<div class="sm mut">尚未同步 Google Drive 额度。在本机配置 rclone 后运行 <code>labmon colab sync</code> 即可同步额度与走势；需要按项目/共享目录分布时加 <code>--scan-drive</code>。</div>`,
     });
+    return fold ? wrapFold(inner, `<span class="badge b-mute">未同步</span><span class="sm mut">仅本人可见 · 额度与回收站</span>`, false) : inner;
   }
   const {total, used, hasTrash, trash, free, live, usedPct, high, trashAlert, fmtGb} = dm;
   const sc = dr.scan && typeof dr.scan === "object" ? dr.scan : null;
@@ -496,12 +507,12 @@ function colabDriveSec(dr, opts = {}) {
     sc?.at ? `分布扫于 ${esc(tsNear(sc.at))}` : "",
   ].filter(Boolean).join(" · ");
 
-  return storageOverviewCard({
-    title: "Google Drive",
+  const inner = storageOverviewCard({
+    title: fold ? "" : "Google Drive",
     sub: subParts,
-    help: helpTip("colab_drive"),
-    badges: scopeBadge,
-    card,
+    help: fold ? "" : helpTip("colab_drive"),
+    badges: fold ? "" : scopeBadge,
+    card: fold ? false : card,
     cls: "colab-drive-card",
     kpis: [
       {k: "总盘已用", v: `${fmtGb(used)}<small> / ${fmtGb(total)} GiB</small>`, sub: `已用 ${usedPct}% · 剩 ${fmtGb(free)} GiB`, bad: usedPct >= 95, warn: usedPct >= 85 && usedPct < 95},
@@ -517,6 +528,11 @@ function colabDriveSec(dr, opts = {}) {
     breakdownRows: bkRows,
     footHtml: `仅本人可见 · 手动刷新分布可在本机运行 <code>labmon colab sync --scan-drive</code>。`,
   });
+  if (!fold) return inner;
+  const pctBadge = `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"}">已用 ${usedPct}%</span>`;
+  const trashTag = trashAlert ? `<span class="badge b-warn">回收站 ${fmtGb(trash)} GiB</span>` : hasTrash && trash >= 0.05 ? `<span class="sm mut">回收站 ${fmtGb(trash)} GiB</span>` : "";
+  const sumExtra = `${scopeBadge}${pctBadge}<span class="sm num">剩 <b>${fmtGb(free)}</b> / ${fmtGb(total)} GiB</span>${trashTag}`;
+  return wrapFold(inner, sumExtra, high || trashAlert);
 }
 
 function diskTab() {
@@ -872,11 +888,12 @@ function ephEndedSec(es, where, title = true) {
     ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
     ${ephEndedRows(es, where)}`;
 }
-// 旧的主机地址（#/host/<已结束实例>）：给一张已结束说明，不再当主机页渲染
+// 旧的主机地址（#/host/<已结束实例>）与抽屉已结束态共用
 function ephEndedCard(e, where = "host") {
+  const isDrw = where === "host-drw";
+  const foot = `<div class="sm mut" style="margin-top:6px">再要卡请重新抢；这次的用量按规格记在 <a href="${esc(DH.colab())}" data-drw="${esc(DH.colab())}">我的 Colab → 近期使用情况</a>。${isDrw ? "" : ` <a href="#/hosts">返回主机页</a>`}</div>`;
   return `<div class="card"><div class="chd wrap"><b>这台临时实例已结束</b><span class="sm mut">关掉的实例开不回来，不再作为主机显示</span></div>
-    <div style="padding:0 14px 12px">${ephEndedSec([e], where, false)}
-    <div class="sm mut" style="margin-top:6px">再要卡请重新抢；这次的用量按规格记在 <a href="${esc(DH.colab())}" data-drw="${esc(DH.colab())}">我的 Colab → 近期使用情况</a>。<a href="#/">回总览</a></div></div></div>`;
+    <div style="padding:${isDrw ? "0" : "0 14px 12px"}">${ephEndedSec([e], where, false)}${foot}</div></div>`;
 }
 // 清除刚结束临时实例的记录（POST /api/ephemeral/cleanup，#366）：只删看板上的状态与曲线文件，保留 30 天用量
 let EPH_CLEAN_MSG = null, EPH_CLEAN_ERR = null, EPH_CLEAN_T = 0;
@@ -938,7 +955,7 @@ async function ephCleanAct(act, d = {}) {
       EPH_CLEAN_T = setTimeout(() => { EPH_CLEAN_MSG = null; render(false); }, 15000);
       const curHost = /^#\/host\/([^/?#]+)/.exec(location.hash || "");
       if (curHost && removed.has(decodeURIComponent(curHost[1]))) {
-        nav("#/");
+        nav("#/hosts");
       } else {
         render(false);
       }
@@ -965,26 +982,18 @@ function queueRow(h, q) {
   return `<tr><td>${projCell(q)}</td><td class="sm">${esc(q.root)}/<b>${esc(q.jobs)}</b>${gp ? ` <span class="chip">卡 ${esc(gp)}</span>` : ""}</td>
     <td class="sm nw">${L ? regState(L) : q.empty ? regState({idle: true}) : ""}</td></tr>`;
 }
-function hostPage(id) {
-  const h = D.hosts.find(x => x.id === id);
-  if (!h) {
-    const e = (D.ephemeral_ended || []).find(x => x.id === id);
-    return e ? ephEndedCard(e) : `<div class="card empty">没有这台主机（可能已归还，或是已结束的临时实例）。<a href="#/">回总览</a></div>`;
-  }
-  const st = h.status, canQ = !isEphemeralHost(h) && hostSupports(h, "queue").ok, isLoc = isLocalDiskHost(h);
-  let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (!isEphemeralHost(h) && hostSupports(h, "platform_renew").ok ? renewCard(h) : "");
-  const evTab = {id: "events", name: "事件", note: recNote({host: h.id}, 40), body: () => recSlice({host: h.id}, 40)};
-  const opL = hostOpLabel(h);
-  if (!st) return s + `<div class="card empty">${esc(h.error && opL ? `${opL}，平台操作期间暂时连不上，完成后自动恢复。` : h.error || h.status_error || "这台主机上还没有 worker 状态。")}</div>` + recCard("host", [evTab]);
-  s += (canQ ? adoptCard(h) : "") + resCard(h);
-  s += tasksCard([h], jobsOf(h).map(j => ({...j, h})), (st.waiting || []).map(w => ({...w, h})), false);
+// 单机「记录」折叠选项卡唯一实现（#780）：hostPage 与 hostDrawer 共用，默认折叠按需懒渲染
+function hostRecTabs(h) {
+  const st = h.status, evTab = {id: "events", name: "事件", note: recNote({host: h.id}, 40), body: () => recSlice({host: h.id}, 40)};
+  if (!st) return [evTab];
+  const canQ = !isEphemeralHost(h) && hostSupports(h, "queue").ok, isLoc = isLocalDiskHost(h);
   const done = (h.done || []).slice(-15).reverse(), ho = st.overrides || [], qs = st.queues || [], tags = Object.entries(st.limits?.tags || {});
   const deps = st.local?.jobs || [];
   const tabs = [{id: "done", name: "最近跑完", note: done.length ? `${ts(done[0].t1)} ${esc(done[0].name || "")}` : "无", body: () => doneTable(done.map(r => ({...r, h})), false)}, evTab];
   if (canQ) {
     tabs.push(
       {id: "ovr", name: "临时指令", note: [ho.length ? `${ho.length} 条` : "无", ...tags.map(([k, v]) => `${esc(k)} ≤ ${v}`)].join("，"), body: () => ovrTable(ho.map(o => ({...o, h})), false)},
-      {id: "queues", name: "队列", note: nOf(qs.length), body: () => (qs.length ? `<table>${qs.map(q => queueRow(h, q)).join("")}</table>` : `<div class="empty">没有登记队列。</div>`)
+      {id: "queues", name: "队列", note: nOf(qs.length), body: () => (qs.length ? `<div class="scroll"><table>${qs.map(q => queueRow(h, q)).join("")}</table></div>` : `<div class="empty">没有登记队列。</div>`)
         + (qs.length && LIVE ? `<div class="sm mut" style="margin-top:6px">按项目换到别的主机、不用这台，在项目页的「管理」里。</div>` : "")},
       {id: "deps", name: "本地依赖", note: deps.length ? `${deps.length} 格` : "无", body: () => depsTable(h)},
       {id: "lw", name: isLoc ? "本地工作盘" : "本地盘",
@@ -995,6 +1004,20 @@ function hostPage(id) {
     if (!(LIVE && ME && !ME.admin)) tabs.push(
       {id: "log", name: "worker 日志", note: h.log.length ? `${Math.min(40, h.log.length)} 行` : "无", body: () => h.log.length ? `<pre>${esc(h.log.slice(-40).join("\n"))}</pre>` : `<div class="empty">没有日志。</div>`});
   }
-  s += recCard("host", tabs);
+  return tabs;
+}
+function hostPage(id) {
+  const h = D.hosts.find(x => x.id === id);
+  if (!h) {
+    const e = (D.ephemeral_ended || []).find(x => x.id === id);
+    return e ? ephEndedCard(e) : `<div class="card empty">没有这台主机（可能已归还，或是已结束的临时实例）。<a href="#/hosts">返回主机页</a></div>`;
+  }
+  const st = h.status, canQ = !isEphemeralHost(h) && hostSupports(h, "queue").ok;
+  let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (!isEphemeralHost(h) && hostSupports(h, "platform_renew").ok ? renewCard(h) : "");
+  const opL = hostOpLabel(h);
+  if (!st) return s + `<div class="card empty">${esc(h.error && opL ? `${opL}，平台操作期间暂时连不上，完成后自动恢复。` : h.error || h.status_error || "这台主机上还没有 worker 状态。")}</div>` + recCard("host", hostRecTabs(h));
+  s += (canQ ? adoptCard(h) : "") + resCard(h);
+  s += tasksCard([h], jobsOf(h).map(j => ({...j, h})), (st.waiting || []).map(w => ({...w, h})), false);
+  s += recCard("host", hostRecTabs(h));
   return s;
 }

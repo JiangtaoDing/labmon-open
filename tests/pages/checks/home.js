@@ -669,8 +669,8 @@ module.exports = function register(ctx) {
     has(side1, 'class="badge b-pool tag-sm nav-pool-tag"', "池成员右侧应有浅蓝池胶囊");
     has(side1, ">Alpha 池</span>", "多池时侧栏胶囊应显示池名 Alpha 池");
     has(side1, ">Beta 池</span>", "多池时侧栏胶囊应显示池名 Beta 池");
-    has(side1, 'href="#/host/srv-u1"', "未入池主机直接列出");
-    ok(side1.indexOf('href="#/host/srv-p1"') < side1.indexOf('href="#/host/srv-u1"'), "同池主机应排在池外主机之前");
+    has(side1, 'href="#/host-drw/srv-u1"', "未入池主机直接列出且默认打开主机抽屉");
+    ok(side1.indexOf('href="#/host-drw/srv-p1"') < side1.indexOf('href="#/host-drw/srv-u1"'), "同池主机应排在池外主机之前");
     // 仅 1 个算力池时，侧栏池胶囊克制显示「池」，悬停提示完整所属算力池名
     const S1Pool = JSON.parse(JSON.stringify(S));
     S1Pool.hosts = S1Pool.hosts.filter(h => h.pool_id !== "beta");
@@ -817,11 +817,11 @@ module.exports = function register(ctx) {
     S.hosts[0].pool_exclusive = true;
     const C = mkCtx(ovSrc, S, {hash: "#/", filename: "overview.js", me: ADMIN_ME, fetch: fx});
 
-    // 1. 总览页主机卡片 .hc 使用 #/host-drw/<id>，侧栏主机仍指向 #/host/<id>
+    // 1. 总览页主机卡片 .hc 与侧栏主机统一使用 #/host-drw/<id>（#780）
     const homeHtml = el(C, "view").innerHTML;
     clean(homeHtml, "#474 总览页");
     has(homeHtml, 'data-go="#/host-drw/srv-a"', "总览主机卡片应指向就地抽屉 #/host-drw/srv-a");
-    has(el(C, "side").innerHTML, 'href="#/host/srv-a"', "侧边栏主机入口应保持直达完整主机页 #/host/srv-a");
+    has(el(C, "side").innerHTML, 'href="#/host-drw/srv-a"', "侧边栏主机入口应统一展开主机抽屉 #/host-drw/srv-a");
 
     // 2. 总览页打开算力池集群机抽屉：底页保持 #/，不请求独立主机 api/hosts，复用 srvNowSec（.rs + 24h/7d）与 .dws/.dw 卡片，不含 SCM 平台按钮
     run(C, 'nav("#/host-drw/srv-a")');
@@ -887,11 +887,11 @@ module.exports = function register(ctx) {
     run(CE, 'nav("#/host-drw/srv-a")');
     clean(el(CE, "drwp").innerHTML, "#474 恶意快照主机抽屉");
 
-    // 8. 直接访问 #/host-drw/<id>（无 BG）按主机类型回退底页
+    // 8. 直接访问 #/host-drw/<id>（无 BG）按主机类型回退底页（#780：非池机回退主机页）
     const DPool = accCtx(S, ADMIN_ME, "#/host-drw/srv-a");
     ok(run(DPool, `route().kind === "pool" && DKEY === "host:srv-a"`), "直达算力池机抽屉应回退到 pool 底页");
-    const DHome = accCtx(S, ADMIN_ME, "#/host-drw/srv-b");
-    ok(run(DHome, `route().kind === "home" && DKEY === "host:srv-b"`), "直达借用机/普通集群机抽屉应回退到 home 底页");
+    const DHosts = accCtx(S, ADMIN_ME, "#/host-drw/srv-b");
+    ok(run(DHosts, `route().kind === "hosts" && DKEY === "host:srv-b"`), "直达借用机/普通集群机抽屉应回退到 hosts 底页");
 
     // 9. Codex P1 回归：首次打开在线 srvDrawer 时，仅由共用组件 srvNowSec 调度 1 次七天曲线加载（不重复安排）
     const serSched = run(C, `(() => {

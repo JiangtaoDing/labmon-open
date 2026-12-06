@@ -992,7 +992,7 @@ function poolCandBar(admin) {
     <span class="sm mut nw">展开</span></summary>
     <div class="pcand-body">
       ${outHosts.length ? `<div class="pcand-grp"><span class="sm mut">常驻主机（可直接在新建/编辑算力池中勾选入池）：</span><div class="pcand-chips">${hostChips}</div></div>` : ""}
-      ${outFleet.length ? `<div class="pcand-grp"><span class="sm mut">组内服务器（需先在组内页登记为常驻主机后方可入池）：</span><div class="pcand-chips">${fleetChips}</div></div>` : ""}
+      ${outFleet.length ? `<div class="pcand-grp"><span class="sm mut">组内服务器（需先在平台服务器页登记为常驻主机后方可入池）：</span><div class="pcand-chips">${fleetChips}</div></div>` : ""}
       <div class="row wrap" style="gap:8px;margin-top:6px">${poolNewBtn("mini-btn")}<a class="btn mini-btn" href="#/hosts/scm">前往平台服务器</a></div>
     </div></details>`;
 }
@@ -1890,12 +1890,12 @@ function recText(e) {
   const t = e.msg.replace(new RegExp(`^(?:${ns.join("|")})(?:（[^）]*）)?\\s*`), "");
   return t || e.msg;
 }
-// 点一行去哪：自用主机去主机页，组内服务器开它的抽屉，保活守护的设置开守护抽屉，人员的改动开这人的抽屉；已经在那儿了就不链（recDest 是不看当前地址的去处）
+// 点一行去哪：在用主机打开主机详情抽屉，未登记的组内服务器开平台服务器抽屉，保活守护的设置开守护抽屉，人员的改动开这人的抽屉；已经在那儿了就不链（recDest 是不看当前地址的去处）
 const recTarget = e => { const h = recDest(e); return h && h !== location.hash ? h : null; };
 function recDest(e) {
   const hs = hostsOf(e), id = hs[0];
   let h = null;
-  if (hs.length === 1) h = D.hosts.some(x => x.id === id) ? "#/host/" + encodeURIComponent(id) : D.fleet?.servers.some(x => x.id === id) ? DH.srv(id) : null;
+  if (hs.length === 1) h = D.hosts.some(x => x.id === id) ? DH.host(id) : D.fleet?.servers.some(x => x.id === id) ? DH.srv(id) : null;
   else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
     : e.project && D.projects.some(p => p.id === e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
   return h;

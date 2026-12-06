@@ -45,7 +45,10 @@ function parseDrw(h) {
   if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/host-drw\/([^/]+)$/))) {
     const id = dec(d[1]), host = typeof D !== "undefined" ? (D?.hosts || []).find(x => x.id === id) : null;
-    const fb = host?.pool_id ? {kind: "pool"} : {kind: "home"};
+    const fb = host?.pool_id ? {kind: "pool"}
+      : host && isEphemeralHost(host) ? {kind: "hosts", tab: "colab"}
+      : host && isLocalDiskHost(host) ? {kind: "hosts", tab: "custom"}
+      : {kind: "hosts"};
     return {drw: {k: "host", id}, fallback: fb};
   }
   if ((d = h.match(/^#\/ext\/share\/([^/]+)$/))) return {drw: {k: "ext", id: dec(d[1]), mode: "share"}, fallback: {kind: "home"}};
@@ -157,8 +160,8 @@ function closeDrw() {
 }
 function stepDrw(dir) {
   const d = route().drw;
-  if (!d || d.k === "new" || d.k === "renew" || d.k === "auto" || d.k === "proj" || d.k === "arch" || d.k === "newproj" || d.k === "colab" || d.k === "account" || d.k === "ext" || d.k === "pool" || d.k === "help" || d.id === "+") return;
-  const ids = d.k === "srv" ? srvOrder() : peopleOrder(), k = ids.indexOf(d.id);
+  if (!d || !["host", "srv", "person"].includes(d.k) || d.id === "+") return;
+  const ids = d.k === "host" ? hostOrder() : d.k === "srv" ? srvOrder() : peopleOrder(), k = ids.indexOf(d.id);
   if (k >= 0 && ids.length > 1) nav(DH[d.k](ids[(k + dir + ids.length) % ids.length]));
 }
 
@@ -392,7 +395,8 @@ function navModel(r) {
       const poolTag = poolLbl ? `<span class="badge b-pool tag-sm nav-pool-tag" ${tip(`所属算力池：${poolLbl}`)}>${esc(multiSidePool ? poolLbl : "池")}</span>` : "";
       const borNote = h.borrow ? ` · 借自 ${h.borrow.holder || "?"}` : "";
       const poolNote = poolLbl ? ` · 算力池 ${poolLbl}` : "";
-      return {id: h.id, href: `#/host/${encodeURIComponent(h.id)}`, on: r.kind === "host" && r.id === h.id,
+      const dh = DH.host(h.id);
+      return {id: h.id, href: dh, drw: dh, on: (r.kind === "host" && r.id === h.id) || (r.drw?.k === "host" && r.drw.id === h.id),
         ico: `<span class="hico">${icon(c.link === "push" ? "cloud" : "server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`,
         label: h.label, tag: [borTag, poolTag].filter(Boolean).join(""), bad: hal(h), ab: short(h.label),
         full: `${h.label}（${st.label}${st.detail && st.detail !== st.label ? ` · ${st.detail}` : ""}）：运行 ${jobsOf(h).length}，等待 ${(h.status?.waiting || []).length}${poolNote}${borNote}${hal(h) ? `，${hal(h)} 条告警` : ""}`,
@@ -464,8 +468,8 @@ function side(r, nm = navModel(r)) {
     const rawGroups = groupHostsByPool(D.hosts);
     if (!rawGroups.some(pg => pg.pool)) return real.map(item).join("") + tailHtml;
     const groups = [...rawGroups.filter(pg => pg.pool), ...rawGroups.filter(pg => !pg.pool)];
-    const byHref = new Map(real.map(x => [x.href, x]));
-    const chunks = groups.map(pg => pg.hosts.map(h => byHref.get(`#/host/${encodeURIComponent(h.id)}`)).filter(Boolean).map(item).join("")).filter(Boolean);
+    const byId = new Map(real.map(x => [x.id, x]));
+    const chunks = groups.map(pg => pg.hosts.map(h => byId.get(h.id)).filter(Boolean).map(item).join("")).filter(Boolean);
     return chunks.join('<div class="nav-sep" role="separator"></div>') + tailHtml;
   };
   let s = `<div class="brand-bar"><a class="brand" href="#/" aria-label="labmon 工作台">${LOGO()}<span class="lbl"><b>labmon</b><small>调度与实验工作台</small></span></a>`
@@ -653,31 +657,50 @@ function morePanel(r, nm = navModel(r)) {
 }
 document.body.classList.toggle("mini", ST.get("mini", false));
 
+let LAST_HOSTS_TAB = "";
+const HOST_TAB_LABELS = {all: "全部", scm: "平台服务器", custom: "独立主机", colab: "Colab"};
+function hostBackCrumbs(h) {
+  const out = [{label: "主机", href: "#/hosts"}];
+  let sub = "";
+  if (h && isEphemeralHost(h) && (LAST_HOSTS_TAB === "colab" || !LAST_HOSTS_TAB)) sub = "colab";
+  else if (h && isLocalDiskHost(h) && (LAST_HOSTS_TAB === "custom" || !LAST_HOSTS_TAB)) sub = "custom";
+  else if (LAST_HOSTS_TAB === "scm" && hasScmTab()) sub = "scm";
+  if (sub && HOST_TAB_LABELS[sub]) out.push({label: HOST_TAB_LABELS[sub], href: "#/hosts/" + sub});
+  return out;
+}
+function crumbHtml(crumbs) {
+  if (!crumbs?.length) return "";
+  return `<nav class="bcrumbs" aria-label="返回导航">${crumbs.map((c, i) => {
+    const last = i === crumbs.length - 1;
+    const cls = last ? "crumb-lnk crumb-last" : "crumb-lnk crumb-parent";
+    return `<a class="${cls}" href="${esc(c.href)}" aria-label="返回${esc(c.label)}">${last ? icon("chevl") : ""}<span>${esc(c.label)}</span></a><span class="crumb-sep${last ? " crumb-last" : " crumb-parent"}" aria-hidden="true">/</span>`;
+  }).join("")}</nav>`;
+}
 function topbar(r) {
   const fs = r.kind === "p" ? frameState() : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
   const age = Date.now() / 1000 - gen, stale = age > 300;
-  let title = "调度总览", crumb = "调度", extra = "", rightAct = "";
+  let title = "调度总览", crumbs = null, extra = "", rightAct = "";
   if (r.kind === "hosts") {
-    title = "主机"; crumb = "";
+    title = "主机";
     extra = hostsTabs(r.tab);
     if (canAddHost()) {
       rightAct = `<button type="button" class="btn pri mini-btn hosts-add-btn" data-drw="#/ext/new" ${tip("接入个人电脑或外部服务器")}>${icon("plus")}<span>接入主机</span></button>`;
     }
   } else if (r.kind === "host") {
     const h = D.hosts.find(x => x.id === r.id);
-    title = h ? h.label : r.id; crumb = "主机"; extra = h ? hostStateBadge(h, D?.generated) : "";
+    title = h ? h.label : r.id; crumbs = hostBackCrumbs(h); extra = h ? hostStateBadge(h, D?.generated) : "";
   } else if (r.kind === "pool") {
-    title = "算力池"; crumb = "";
+    title = "算力池";
     extra = poolNewBtn("mini-btn pri");
   } else if (r.kind === "disk") {
-    title = "共享盘"; crumb = "";
+    title = "共享盘";
   } else if (r.kind === "people") {
-    title = "人员与账号"; crumb = "";
+    title = "人员与账号";
   } else if (r.kind === "log") {
-    title = "记录"; crumb = ""; extra = LIVE ? logTabs(r.f) : "";
+    title = "记录"; extra = LIVE ? logTabs(r.f) : "";
   } else if (r.kind === "p") {
     const p = D.projects.find(x => x.id === r.id);
-    title = p ? p.title || p.id : r.id; crumb = "项目";
+    title = p ? p.title || p.id : r.id;
   } else if (r.kind === "me") {
     return `<div class="account-content account-top"><h1>我的账号</h1>${LIVE && ME?.account ? meTabs(r.tab) : ""}
       ${off ? `<div class="account-feedback" role="status">${offBadge(off)}</div>` : ""}</div>`;
@@ -685,13 +708,13 @@ function topbar(r) {
   const upd = `<span class="sm mut nw" style="${stale ? "color:var(--bad);font-weight:600" : ""}" ${tip(`${ts(gen)} 更新。每分钟采集一次，页面每 15 秒取一次`)}><span class="dsk">${tsMD(gen)} </span>${tsHM(gen)}<span class="dsk"> 更新</span>${stale ? `（${Math.round(age / 60)} 分钟未更新）` : ""}</span>`;
   if (r.kind === "p") {
     const writable = canWrite(r.id), busy = BUSY || fs?.busy;
-    return `<div class="project-title"><span class="crumb">项目 /</span><h1 ${tip(title)}>${esc(title)}</h1></div>
+    return `<div class="project-title">${crumbHtml([{label: "总览", href: "#/"}])}<h1 ${tip(title)}>${esc(title)}</h1></div>
       ${upd}
       <div class="project-actions">${writable ? `<button class="btn" data-now ${busy ? "disabled" : ""} ${tip("立即采集一次")} aria-label="立即采集">${icon("renew")}<span class="dsk">立即采集</span></button>` : ""}
         ${LIVE ? `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="管理" ${tip("这个项目登记在哪几台主机、调度与配置")}>${icon("gear")}<span class="dsk">管理</span></button>` : ""}</div>
       <div class="project-feedback" role="status">${offBadge(off) || (busy ? '<span class="sm mut">采集中…</span>' : "")}</div>`;
   }
-  return `${crumb ? `<span class="crumb">${crumb} /</span>` : ""}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>
+  return `${crumbHtml(crumbs)}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>
     ${offBadge(off)}
     ${upd}
     ${rightAct}

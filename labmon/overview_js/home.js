@@ -265,11 +265,9 @@ function hostCard(h, opts = {}) {
       }
     }
   } else if (mode === "colab") {
-    safeActs.push(`<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>`);
     const sp = ephStopPop(h, where);
     if (sp) dangerActs.push(sp);
   } else if (isHosts || isCustom) {
-    safeActs.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.host(h.id))}">详情</button>`);
     if (isEph) {
       const sp = ephStopPop(h, where);
       if (sp) dangerActs.push(sp);
@@ -285,7 +283,6 @@ function hostCard(h, opts = {}) {
   } else {
     // 总览墙：仅对临时实例与可管理独立主机在独立操作区放快捷操作，常规集群机点卡片看详情即可
     if (isEph) {
-      safeActs.push(`<a class="btn mini-btn" href="#/host/${encodeURIComponent(h.id)}">主机页</a>`);
       const sp = ephStopPop(h, where);
       if (sp) dangerActs.push(sp);
     } else if (isLoc && (canEditExt(h) || canStopStandaloneWorker(h) || canStartWorker(h))) {
@@ -309,7 +306,7 @@ function hostCard(h, opts = {}) {
     ? `<div class="hc-acts">${safeActs.join("")}${dangerActs.length ? `<span class="hc-danger">${dangerActs.join("")}</span>` : ""}</div>` : "";
   const sel = !isPage && opts.curDrw?.k === "host" && opts.curDrw.id === h.id ? " sel" : "";
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
-  const clickTarget = isHosts || isCustom ? `#/host/${encodeURIComponent(h.id)}` : DH.host(h.id);
+  const clickTarget = DH.host(h.id);
   const mainAttr = isPage ? "" : ` tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(h.label || h.id)} 的详情"`;
   return `<article class="hc${offCls}${isPage ? " hc-page" : ""}${sel}" data-hid="${esc(h.id)}" data-hcard="${esc(mode)}">`
     + `<div class="hc-main"${mainAttr}>`
@@ -780,7 +777,7 @@ function jobsTable(rows, showHost, fold = false) {
     const nameHtml = anon ? `<span class="nw mut">他人占用</span>` : `<span class="nw">${esc(j.name)}</span>`;
     const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）
     let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameHtml} ${old}${ex}</td>
-      ${showHost ? `<td class="nw"><a href="#/host/${encodeURIComponent(h.id)}">${esc(hostShort(h))}</a></td>` : ""}
+      ${showHost ? `<td class="nw"><a href="${esc(DH.host(h.id))}" data-drw="${esc(DH.host(h.id))}">${esc(hostShort(h))}</a></td>` : ""}
       <td>${prog}</td><td class="sm">${eta}</td><td class="r">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm">${(j.gpus || []).map(x => idx[x] ?? "?").join(",") || "—"}</td>
       <td class="r">${u.vram != null ? esc(mb2gs(u.vram)) : "—"} <span class="mut">/ ${u.vram_peak != null ? esc(mb2gs(u.vram_peak)) : "—"}</span></td>
       <td class="r">${u.ram != null ? esc(g1s(u.ram)) : "—"} <span class="mut">/ ${u.ram_peak != null ? esc(g1s(u.ram_peak)) : "—"}</span></td><td class="r">${u.cores != null ? esc(g1s(u.cores)) : "—"}</td></tr>`;
@@ -858,7 +855,7 @@ function waitingTable(w, showHost, fold = false) {
     <td class="sm mut">${esc(x.why)}</td><td class="r sm">${x.since ? dur(D.generated - x.since) : "—"}</td>
     <td class="sm nw" ${x.start ? "" : tip(x.pos || x.dep ? `推演里排不上${stuckWhy(x) ? "：" + stuckWhy(x) : ""}` : "被临时指令挡住的不推演")}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td></tr>`;
   const grp = g => { const k = "w:" + (g.h?.id ?? ""), f = fold ? tkFold(g.rows, TK_WAIT, tkPinW, k) : {rows: g.rows, hid: 0};
-    return f.rows.map(row).join("") + tkMore(k, f, cols, `${esc(hostShort(g.h))} `, g.h ? ` · <a href="#/host/${encodeURIComponent(g.h.id)}">看主机页</a>` : ""); };
+    return f.rows.map(row).join("") + tkMore(k, f, cols, `${esc(hostShort(g.h))} `, g.h ? ` · <a href="${esc(DH.host(g.h.id))}" data-drw="${esc(DH.host(g.h.id))}">看主机详情</a>` : ""); };
   let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>`
     + groups.map(grp).join("") + `</table></div>`
     : `<div class="empty">没有任务在等资源。</div>`;
@@ -1040,7 +1037,8 @@ async function loadHostSeries(id) {
     HSER[id] = {rows: prevRows, gen: cur?.gen ?? null, busy: false, err: e.message || String(e), errGen: gen};
     changed = prevRows == null;
   }
-  if (changed && route().kind === "host" && route().id === id) render(false);
+  const cr = route();
+  if (changed && ((cr.kind === "host" && cr.id === id) || (cr.drw?.k === "host" && cr.drw.id === id))) render(false);
 }
 
 function resCard(h) {
