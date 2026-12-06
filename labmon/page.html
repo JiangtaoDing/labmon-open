@@ -64,7 +64,8 @@ body { margin: 0; padding: 14px 20px 30px; background: var(--bg); color: var(--f
 .segs .sg i { display: block; height: 100%; }
 .meter .bar-fill > i.ovr { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.4) 0 4px, transparent 4px 8px); }
 .meter > b { position: absolute; top: -3px; width: 2px; height: 12px; background: var(--bad); border-radius: 1px; z-index: 1; }
-.cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; }
+.cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; align-items: start; }
+.cols.stack { grid-template-columns: minmax(0, 1fr); }
 .minis { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin-top: 6px; }
 .mini { background: var(--soft); border-radius: 8px; padding: 6px 9px 4px; min-width: 0; }
 .grow { display: grid; grid-template-columns: minmax(80px, 10em) minmax(0, 1fr) 46px 74px; gap: 8px; align-items: center; padding: 4px 0; }
@@ -82,6 +83,10 @@ details.rgrp > summary::before { content: "▸"; color: var(--faint); font-size:
 details.rgrp[open] > summary::before { content: "▾"; }
 .jr { display: grid; grid-template-columns: minmax(70px, 1fr) minmax(0, 7em) 64px 140px; gap: 8px; align-items: center; padding: 2px 0 2px 14px; min-height: 22px; }
 .job:first-of-type { border-top: 0; }
+.cols.stack .rjobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(430px, 100%), 1fr)); gap: 2px 18px; padding: 2px 0 4px 14px; }
+.cols.stack .rjobs .jr { padding: 3px 0; min-width: 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 45%, transparent); grid-template-columns: minmax(70px, 1fr) minmax(0, 9.5em) 64px 136px; }
+.cols.stack .rfull { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(430px, 100%), 1fr)); gap: 8px 16px; margin-top: 6px; align-items: start; }
+.cols.stack .rfull .job { border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 0; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .hgrp { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
 .card > .row + .hgrp { border-top: 0; padding-top: 0; }
@@ -206,6 +211,9 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   .hide-sm { display: none; }
   .grow { grid-template-columns: minmax(68px, 8.5em) minmax(0, 1fr) auto auto; gap: 6px; }
   .jr { grid-template-columns: minmax(0, 1fr) 44px minmax(0, auto); gap: 6px; padding-left: 6px; }
+  .cols.stack .rjobs { grid-template-columns: minmax(0, 1fr); padding-left: 6px; }
+  .cols.stack .rjobs .jr { grid-template-columns: minmax(0, 1fr) 44px minmax(0, auto); gap: 6px; padding-left: 0; }
+  .cols.stack .rfull { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .btn, .seg button, .gfilt button { min-height: 30px; }
   .jsearch { flex: 1 1 160px; max-width: 100%; }
   .jsearch input { min-height: 30px; }
@@ -1773,7 +1781,7 @@ function runningCard() {
   const run = D.jobs.filter(j => j.status === "running"), many = run.length > COMPACT.run, compact = many && LS.get("runview", "compact") === "compact";
   const sw = many ? `<div class="seg">${[["compact", "紧凑"], ["full", "详细"]].map(([k, v]) => `<button data-rv="${k}" class="${(compact ? "compact" : "full") === k ? "on" : ""}">${v}</button>`).join("")}</div>` : "";
   return `<div class="card"><div class="row"><span class="hd">运行中</span>${many ? `<span class="sm mut">${run.length} 个</span>` : ""}<span class="sp"></span>${sw || `<span class="sm mut">进度 · 速度</span>`}</div>
-    ${compact ? runCompact(run) : items || `<div class="sm mut">没有正在运行的任务</div>`}</div>`;
+    ${compact ? runCompact(run) : items ? `<div class="rfull">${items}</div>` : `<div class="sm mut">没有正在运行的任务</div>`}</div>`;
 }
 // 运行中卡详细视图的一条在跑任务
 function runItem(j, l) {
@@ -1831,7 +1839,7 @@ function runCompact(run) {
     const gt = `${g ? g.label : "未分组（占位任务与没归到计划项的）"}：${js.length} 个在跑` + (ends.length ? `\n最早 ${ts(first)}、最晚 ${ts(Math.max(...ends))} 结束` : "")
       + "\n车道：" + [...new Set(js.map(lane).map(l => laneName(l, D.hosts)))].join("、");
     s += `<details class="rgrp" data-rg="${esc(k)}" ${closed.includes(k) ? "" : "open"}><summary ${tip(gt)}><span class="dot" style="background:${g ? g.color : "var(--faint)"}"></span>
-      <b class="ell">${esc(g ? g.label : "未分组")}</b><span class="sm mut nw">${js.length} 个在跑${first ? ` · 最早 ${tsNear(first)} 结束` : ""}</span></summary>${js.map(row).join("")}</details>`;
+      <b class="ell">${esc(g ? g.label : "未分组")}</b><span class="sm mut nw">${js.length} 个在跑${first ? ` · 最早 ${tsNear(first)} 结束` : ""}</span></summary><div class="rjobs">${js.map(row).join("")}</div></details>`;
   }
   const idle = D.lanes.filter(l => l.unfinished && !run.some(j => j.lane === l.id));
   if (idle.length) {
@@ -2098,6 +2106,15 @@ function hydrateLazy(det) {
   return true;
 }
 
+// 「计划项 / 运行中」两栏是否切全宽上下堆叠（#758）：单侧无内容、在跑任务 ≥ 8、或可见计划项 ≤ 2 且在跑 ≥ 4 时上下排布，避免不等高留白与半宽拥挤
+function colsStack() {
+  if (!D.groups.length || !D.lanes.length) return true;
+  const runN = D.jobs.filter(j => j.status === "running").length;
+  if (runN >= 8) return true;
+  const {old, done} = groupsDoneList();
+  const visG = D.groups.filter(g => !old(g)).length + (done.length ? (SS.get("gdone", false) ? done.length : 1) : 0);
+  return visG <= 2 && runN >= 4;
+}
 const EMBED = (() => { try { return window.top !== window.self; } catch (e) { return true; } })();
 function render() {
   const app = document.getElementById("app");
@@ -2106,7 +2123,7 @@ function render() {
   for (const k of Object.keys(CH)) delete CH[k];
   let h = topline() + kpis();
   if (D.lanes.length) h += timelineCard();
-  if (D.groups.length || D.lanes.length) h += `<div class="cols">${groupsCard()}${D.lanes.length ? runningCard() : ""}</div>`;
+  if (D.groups.length || D.lanes.length) h += `<div class="cols${colsStack() ? " stack" : ""}">${groupsCard()}${D.lanes.length ? runningCard() : ""}</div>`;
   h += resourcesCard() + jobDetails();
   h += `<p class="sm mut" style="margin-top:14px">${LIVE ? "每 15 秒取新数据" : `每 ${D.refresh} 秒刷新`} · 采集间隔 ${D.interval} 秒 · labmon</p>`;
   app.innerHTML = h;

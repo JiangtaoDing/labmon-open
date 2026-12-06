@@ -619,6 +619,51 @@ module.exports = function register(ctx) {
     const E = pjCtx(PJE, EVE); run(E, "COMPACT.run = 0; COMPACT.groups = 0; render()"); const h = app(E);
     clean(h, "恶意快照的紧凑视图"); ok(h.includes('class="jr"') && h.includes("gdone"), "应走紧凑视图");
   });
+  t("project", "计划项与运行中布局防不等高留白与全宽多任务排布（#758）", () => {
+    // 1) CSS 规则：.cols 顶对齐不拉长；.cols.stack 全宽单列；全宽下紧凑 .rjobs 与详细 .rfull 自适应多列、窄屏回单列
+    ok(/\.cols\s*\{[^}]*align-items:\s*start/s.test(pgHtml), ".cols 应设置 align-items: start 避免短卡片拉长留白");
+    ok(/\.cols\.stack\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s.test(pgHtml), "应定义 .cols.stack 全宽单列样式");
+    ok(/\.cols\.stack\s+\.rjobs\s*\{[^}]*repeat\(auto-fill,\s*minmax\(/s.test(pgHtml), "全宽紧凑模式组内任务容器 .rjobs 应采用自适应多列网格");
+    ok(/\.cols\.stack\s+\.rfull\s*\{[^}]*repeat\(auto-fill,\s*minmax\(/s.test(pgHtml), "全宽详细模式任务容器 .rfull 应采用自适应多列网格");
+    const mob = pgHtml.slice(pgHtml.indexOf("@media (max-width: 760px)"));
+    ok(/\.cols\.stack\s+\.rjobs\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s.test(mob), "窄屏下 .cols.stack .rjobs 应退回单列");
+    ok(/\.cols\.stack\s+\.rfull\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s.test(mob), "窄屏下 .cols.stack .rfull 应退回单列");
+    // 2) 正常快照（双侧体量接近）：保持并排 .cols，不加 stack
+    const N0 = pjCtx(PJ, EVN), h0 = app(N0);
+    has(h0, '<div class="cols">', "正常快照双侧接近时应保持并排 .cols");
+    ok(!h0.includes('class="cols stack"'), "正常快照不应触发 .cols.stack");
+    // 3) 少计划项（≤ 2）+ 多在跑任务（4 个）：自动加 .cols.stack 全宽上下排布，且详细模式包在 .rfull 里
+    const mkRun = i => ({id: `run_${i}`, est_min: 30, status: "running", start_ts: NOW - 600, elapsed_min: 10, remaining_min: 20, eta_ts: NOW + 1200,
+      eta_source: "清单估时", dur_min: 30, lane: PJ.lanes[0].id, hold: false, group: "g1_", speed: []});
+    const S1 = JSON.parse(JSON.stringify(PJ));
+    S1.groups = [{id: "g1_", label: "g1_*", color: "#2f6fdd", status: "运行中", total: 4, done: 0, running: 4, failed: 0, queued: 0, eta_ts: NOW + 1200, ratios: []}];
+    S1.jobs = [1, 2, 3, 4].map(mkRun);
+    const A1 = pjCtx(S1, EVN), h1 = app(A1); clean(h1, "少计划项多在跑");
+    has(h1, '<div class="cols stack">', "可见计划项 ≤ 2 且在跑 ≥ 4 时应自动切 .cols.stack");
+    has(h1, '<div class="rfull">', "详细模式任务列表应包裹在 .rfull 中以便全宽多列铺开");
+    // 4) 双侧接近（3 个可见计划项 + 4 个在跑任务）：保持并排 .cols
+    const S2 = JSON.parse(JSON.stringify(S1));
+    S2.groups.push(
+      {id: "g2_", label: "g2_*", color: "#1D9E75", status: "排队中", total: 2, done: 0, running: 0, failed: 0, queued: 2, eta_ts: NOW + 2400, ratios: []},
+      {id: "g3_", label: "g3_*", color: "#a86400", status: "排队中", total: 2, done: 0, running: 0, failed: 0, queued: 2, eta_ts: NOW + 3600, ratios: []},
+    );
+    const A2 = pjCtx(S2, EVN), h2 = app(A2);
+    has(h2, '<div class="cols">', "可见计划项 3 行且在跑 4 个时双侧接近，应保持并排 .cols");
+    ok(!h2.includes('class="cols stack"'), "3 计划项 + 4 在跑不应切 stack");
+    // 5) 高并发快照（PJM，11 个在跑 ≥ 8）：自动加 .cols.stack，紧凑模式包 .rjobs，切详细模式包 .rfull
+    const AM = pjCtx(PJM, EVN), hm = app(AM); clean(hm, "高并发全宽紧凑");
+    has(hm, '<div class="cols stack">', "在跑 ≥ 8 时应自动切 .cols.stack");
+    has(hm, '<div class="rjobs">', "紧凑模式组内任务应包裹在 .rjobs 容器中");
+    run(AM, 'LS.set("runview", "full"); render()');
+    const hmFull = app(AM); clean(hmFull, "高并发全宽详细");
+    has(hmFull, '<div class="cols stack">', "切回详细视图仍保持 .cols.stack");
+    has(hmFull, '<div class="rfull">', "高并发详细视图应包裹在 .rfull 中");
+    // 6) 仅单侧卡片存在（无计划项或无车道）：自动加 .cols.stack 全宽展开
+    const NoG = pjCtx({...PJ, groups: []}, EVN);
+    has(app(NoG), '<div class="cols stack">', "无计划项仅运行中时应全宽 .cols.stack");
+    const NoL = pjCtx({...PJ, lanes: [], jobs: []}, EVN);
+    has(app(NoL), '<div class="cols stack">', "无车道仅计划项时应全宽 .cols.stack");
+  });
   t("escape", "恶意项目快照与事件：转义", () => {
     const E = pjCtx(PJE, EVE); run(E, 'LS.get = (k, d) => k === "filter" ? "all" : d; render()');
     const h = app(E); ok(!raw(h), "项目页没转义"); has(h, BADESC);
