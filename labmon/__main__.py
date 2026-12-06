@@ -1471,8 +1471,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("rest", nargs="*", help="worker add / rm 的 ROOT JOBS；worker fit 的任务名；project init 的项目名；fleet import 的 Json 文件")
     ap.add_argument("--gpus", help="worker add：这条队列只用这些卡（nvidia-smi 序号，逗号分隔）")
     ap.add_argument("--project", help="worker add / reset-hist 必写（worker clean 可选）：看板的项目 id（monitor.toml 里的 id；pause、focus、借卡的“只给谁用”都按它认）")
-    ap.add_argument("--tag", help="worker reset-hist：按任务 tag 重置历史资源峰值与 OOM 下限（--tag 与 --name 至少写一个）")
-    ap.add_argument("--name", help="worker reset-hist：按任务名或去种子前缀重置历史资源峰值与 OOM 下限（--tag 与 --name 至少写一个）")
+    ap.add_argument("--tag", help="worker reset-hist：按任务 tag 重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）")
+    ap.add_argument("--name", help="worker reset-hist：按任务名或去种子前缀重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）")
+    ap.add_argument("--all-tags", dest="all_tags", action="store_true", help="worker reset-hist：按项目一键重置全部历史资源峰值与 OOM 下限（与 --tag/--name 互斥）")
     ap.add_argument("--stop", help="worker add：暂停时怎么停：boundary（缺省）/ term / file:<相对 ROOT 的路径>")
     ap.add_argument("--list", action="store_true", help="worker fit：位置参数是 ROOT JOBS，看这条清单还会跑的行能在共用 worker 目录的几台在用主机上再开几条车道（要 --project）")
     ap.add_argument("--cache", action="store_true", help="worker clean：仅清理自管缓存（<LOCAL>/cache）")
@@ -1549,23 +1550,28 @@ def main(argv: list[str] | None = None) -> int:
                      " | labmon worker rm <主机> ROOT JOBS | labmon worker limit <主机> tag=N | labmon worker fit <主机> 任务名… [--project <项目 id>]"
                      " | labmon worker fit <主机> ROOT JOBS --list --project <项目 id>"
                      " | labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--dry-run] [--yes]"
-                     " | labmon worker reset-hist <主机|pool|all> --project <项目 id> [--tag <tag>] [--name <任务名或前缀>]")
+                     " | labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
         if a.list and (a.sub != "fit" or len(a.rest) != 2 or not a.project):
             ap.error("--list 只用于 worker fit：labmon worker fit <主机> ROOT JOBS --list --project <项目 id>")
         if (a.cache or a.scratch or a.dry_run or a.yes) and a.sub != "clean":
             ap.error("--cache、--scratch、--dry-run、--yes 只用于 worker clean")
-        if (a.tag or a.name) and a.sub != "reset-hist":
-            ap.error("--tag、--name 只用于 worker reset-hist")
+        if (a.tag or a.name or a.all_tags) and a.sub != "reset-hist":
+            ap.error("--tag、--name、--all-tags 只用于 worker reset-hist")
         if a.sub == "clean" and a.rest:
             ap.error("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
         if a.sub == "reset-hist":
             if a.rest:
-                ap.error("worker reset-hist 不接受额外位置参数：labmon worker reset-hist <主机|pool|all> --project <项目 id> [--tag <tag>] [--name <任务名或前缀>]")
+                ap.error("worker reset-hist 不接受额外位置参数：labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
             if not a.project:
                 ap.error("worker reset-hist 需要 --project <项目 id>（monitor.toml 里的 id）")
-            if not (a.tag or a.name):
-                ap.error("worker reset-hist 需要至少指定 --tag 或 --name")
-            return client.run("POST", "/api/worker/reset-hist", {"host": a.target, "args": [], "project": a.project, "tag": a.tag, "name": a.name}, ap=ap)
+            if a.all_tags and (a.tag or a.name):
+                ap.error("worker reset-hist 的 --all-tags 与 --tag / --name 互斥，请勿同时指定")
+            if not (a.tag or a.name or a.all_tags):
+                ap.error("worker reset-hist 需要指定 --tag、--name 或 --all-tags（防止误清全项目历史）")
+            return client.run("POST", "/api/worker/reset-hist", {
+                "host": a.target, "args": [], "project": a.project, "tag": a.tag, "name": a.name,
+                **({"all_tags": True} if a.all_tags else {}),
+            }, ap=ap)
         if a.sub == "fit" and not a.rest:
             ap.error("worker fit 需要任务名")
         if a.sub in ("add", "rm") and len(a.rest) != 2:

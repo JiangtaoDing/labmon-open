@@ -22,7 +22,7 @@
 - `failed:<任务>`：执行 `labmon status` 查看退出码、错误日志与尾行：
   - **OOM 被杀**（提示含“同类下次估计抬高”）：worker 已自动抬高估计，确认非程序错误后直接 `labmon queue retry <主机|pool> <清单> --project <id> --job <名>`（或 `--all-failed`）重跑，不改 `vram=` 或换 tag。
   - **续租/换容器后缺 `$LABMON_CACHE` 文件秒挂**：按 [lists.md](lists.md#文件放哪) 补齐 `needs=`（或命令开头幂等重建），再 `labmon queue retry`。
-  - **代码已瘦身但被旧峰值/OOM 下限卡住队首**：严禁改名或换 tag，执行 `labmon worker reset-hist <主机|pool|all> --project <id> [--tag <tag>] [--name <前缀>]` 写时间戳水印（不删 `usage.jsonl`）。
+  - **代码已瘦身但被旧峰值/OOM 下限卡住队首**：严禁改名或换 tag，执行 `labmon worker reset-hist <主机|pool|all> --project <id> (--tag <tag> | --name <前缀> | --all-tags)` 写时间戳水印（项目整体切换规格/大模型时用 `--all-tags` 一键清全项目旧峰值，不删 `usage.jsonl`）。
   - **Colab 等临时实例失败**：留意提示中标注的产物落盘位置（Google Drive 释放后保留 vs 容器本地盘销毁即丢失），确认是否先保留/同步产物再释放。
 - `cpu_low:<来源>:<类>`：跑满分配核数但 GPU 利用率低（核给少了）。调大未开跑同类任务的 `cpus=`（不超单机配额），确保代码读 `$LABMON_CPUS`；若需锁单线程，在 `.env` 或命令行显式设 `OMP_NUM_THREADS=1` 即可自动抑制。
 - `cpu_high:<来源>:<类>`：声明 `cpus=` 远大于实测峰值。跑满 3 次自动按实测收敛，无需改清单；需立刻腾核可调小未开跑行的 `cpus=`。前段 GPU 训练 + 后段纯 CPU 汇总不必拆行（退出卡满 3 分钟自动让显存）。

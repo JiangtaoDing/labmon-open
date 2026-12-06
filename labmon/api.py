@@ -719,18 +719,21 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
 
 
 def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str | None = None, *,
-               may=None, who: U.Ident | None = None) -> dict:
-    """labmon worker reset-hist <主机|pool|pool:<id>|all> --project <项目> [--tag <tag>] [--name <任务名或前缀>]（#300）：
+               all_tags: bool = False, may=None, who: U.Ident | None = None) -> dict:
+    """labmon worker reset-hist <主机|pool|pool:<id>|all> --project <项目> (--tag <tag> | --name <任务名或前缀> | --all-tags)（#300/#784）：
     向目标主机所在的 worker_home 写入轻量历史峰值水印（绝不删 usage.jsonl、不影响时间线与 share.use），
     同一共享盘只写一次，同步记入看板本机副本与操作日志并返回中文回执。"""
     o = Out()
     proj = (project or "").strip()
     tg = (tag or "").strip() or None
     nm = (name or "").strip() or None
+    all_tags = bool(all_tags)
     if not hid or not proj:
-        return usage("用法：labmon worker reset-hist <主机|pool|all> --project <项目 id> [--tag <tag>] [--name <任务名或前缀>]")
-    if not tg and not nm:
-        return usage("worker reset-hist 需要至少指定 --tag 或 --name（防止误清全项目历史）")
+        return usage("用法：labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
+    if all_tags and (tg or nm):
+        return usage("worker reset-hist 的 --all-tags 与 --tag / --name 互斥，请勿同时指定")
+    if not all_tags and not tg and not nm:
+        return usage("worker reset-hist 需要指定 --tag、--name 或 --all-tags（防止误清全项目历史）")
     if bad := unknown_project(proj, require=True):
         o.err(f"[labmon] {bad}")
         return o.done(3)
@@ -766,12 +769,12 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
                 return o.done(2)
             U.need_host_project(who, hid, proj, host_cfg=hc)
             targets = [hc]
-        res = W.reset_hist(targets, proj, tag=tg, name=nm)
+        res = W.reset_hist(targets, proj, tag=tg, name=nm, all_tags=all_tags)
     except ConfigError as e:
         o.err(f"[labmon] {e}")
         return o.done(3)
     norm_name = base_name(nm) if nm else None
-    scope = "、".join(([f"tag={tg}"] if tg else []) + ([f"任务前缀={norm_name}"] if norm_name else []))
+    scope = "全部 tag" if all_tags else "、".join(([f"tag={tg}"] if tg else []) + ([f"任务前缀={norm_name}"] if norm_name else []))
     ok_hosts, latest_t, rc = [], None, 0
     for r in res:
         hlist = "、".join(r["hosts"])
@@ -788,7 +791,7 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
     if ok_hosts:
         from . import overview as O
         wt = latest_t or time.time()
-        O.save_board_hist_reset(proj, tg, norm_name, wt)
+        O.save_board_hist_reset(proj, tg, norm_name, wt, all_tags=all_tags)
         who_s = f"（{who.name}）" if who and getattr(who, "name", None) else ""
         log_events([{
             "kind": "worker", "project": proj, "hosts": ok_hosts,

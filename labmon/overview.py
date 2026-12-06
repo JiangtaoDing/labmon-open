@@ -588,10 +588,13 @@ def load_board_hist_resets(now: float | None = None) -> list[dict]:
     return normalize_hist_resets(rules, now=now)
 
 
-def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: float) -> list[dict]:
-    """写入/更新看板本机历史峰值水印副本（与 worker_home/hist_reset.json 同口径去重与 90 天清理，#300）。"""
+def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: float, *, all_tags: bool = False) -> list[dict]:
+    """写入/更新看板本机历史峰值水印副本（与 worker_home/hist_reset.json 同口径去重与 90 天清理，#300/#784）。"""
     cur = load_board_hist_resets(now=t)
-    cur.append({"project": project, "tag": tag, "name": name, "t": t})
+    rule = {"project": project, "tag": None if all_tags else tag, "name": None if all_tags else name, "t": t}
+    if all_tags:
+        rule["all_tags"] = True
+    cur.append(rule)
     out = normalize_hist_resets(cur, now=t)
     save_json(state_dir() / "hist_reset.json", {"rules": out})
     return out

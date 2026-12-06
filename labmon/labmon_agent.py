@@ -1500,8 +1500,13 @@ class LabmonAgent:
         tag = str(p["tag"]).strip() if isinstance(p.get("tag"), str) and p["tag"].strip() else None
         raw_name = str(p["name"]).strip() if isinstance(p.get("name"), str) and p["name"].strip() else None
         norm_name = re.sub(r"([_-](s|seed|rep)\d+)+$", "", raw_name) if raw_name else None
+        all_tags = p.get("all_tags") is True
         if not proj:
             return {"ok": False, "rc": 2, "error": "缺少 project"}
+        if all_tags and (tag or norm_name):
+            return {"ok": False, "rc": 2, "error": "all_tags 与 tag / name 互斥"}
+        if not all_tags and not tag and not norm_name:
+            return {"ok": False, "rc": 2, "error": "必须指定 tag、name 或 all_tags"}
         with self._file_lock(fp + ".lock"):
             rules = []
             if os.path.exists(fp):
@@ -1521,7 +1526,11 @@ class LabmonAgent:
                     continue
                 rtg = r.get("tag").strip() if isinstance(r.get("tag"), str) and r.get("tag").strip() else None
                 rnm = re.sub(r"([_-](s|seed|rep)\d+)+$", "", r.get("name").strip()) if isinstance(r.get("name"), str) and r.get("name").strip() else None
-                if not rtg and not rnm:
+                rat = r.get("all_tags") is True
+                if rat:
+                    if rtg or rnm:
+                        continue
+                elif not rtg and not rnm:
                     continue
                 try:
                     rt = float(r.get("t"))
@@ -1529,16 +1538,16 @@ class LabmonAgent:
                     continue
                 if rt < cutoff:
                     continue
-                k = (rp.strip(), rtg, rnm)
+                k = (rp.strip(), rtg, rnm, rat)
                 if k not in best or rt > best[k]:
                     best[k] = rt
-            best[(proj, tag, norm_name)] = now
+            best[(proj, tag, norm_name, all_tags)] = now
             out_rules = [
-                {"project": k[0], "tag": k[1], "name": k[2], "t": best[k]}
-                for k in sorted(best, key=lambda x: (x[0], x[1] or "", x[2] or ""))
+                {"project": k[0], "tag": k[1], "name": k[2], **({"all_tags": True} if k[3] else {}), "t": best[k]}
+                for k in sorted(best, key=lambda x: (x[0], x[1] or "", x[2] or "", 1 if x[3] else 0))
             ]
             _write_atomic(fp, json.dumps({"rules": out_rules}, ensure_ascii=False))
-        return {"ok": True, "rc": 0, "data": {"ok": True, "t": now, "name": norm_name, "count": len(out_rules)}, "out": "ok"}
+        return {"ok": True, "rc": 0, "data": {"ok": True, "t": now, "name": norm_name, "all_tags": all_tags, "count": len(out_rules)}, "out": "ok"}
 
     def _op_clear_stopped(self, p: dict) -> dict:
         wh = _expand(p.get("worker_home") or self.worker_home)

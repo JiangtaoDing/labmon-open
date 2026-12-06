@@ -972,14 +972,21 @@ def hist_index(hist, resets=None):
 
 
 def hist_after_reset(rows, resets):
-    """按历史峰值水印（hist_reset.json，#300）过滤早于匹配水印的记录（estimate 与 cpu_hist_rows 唯一实现）：
-    - 匹配口径：rule["project"] == h 的项目（同 hist_key），若 rule["tag"] 非空则 h.get("tag") == rule["tag"]，
-      若 rule["name"] 非空则 base_name(h.get("name") or "") == rule["name"]（tag 与 name 全空规则跳过）；
+    """按历史峰值水印（hist_reset.json，#300/#784）过滤早于匹配水印的记录（estimate 与 cpu_hist_rows 唯一实现）：
+    - 匹配口径：rule["project"] == h 的项目（同 hist_key）；
+      - 若 rule.get("all_tags") is True（且 tag/name 为空），匹配该项目所有记录（含无 tag 与任意 tag）；
+      - 否则若 rule["tag"] 非空则 h.get("tag") == rule["tag"]，若 rule["name"] 非空则 base_name(h.get("name") or "") == rule["name"]
+        （未标 all_tags 且 tag 与 name 全空规则跳过）；
     - 记录结束时刻（t1，兼容 e）严格早于任意匹配水印的 t 时过滤；t1 >= t 的新记录保留；
     - 绝不影响 usage.jsonl、share.use 与 duration。"""
     if not rows or not resets:
         return rows
-    valid = [r for r in resets if isinstance(r, dict) and r.get("project") and (r.get("tag") or r.get("name")) and r.get("t") is not None]
+    valid = [
+        r for r in resets
+        if isinstance(r, dict) and r.get("project") and r.get("t") is not None
+        and ((r.get("all_tags") is True and not r.get("tag") and not r.get("name"))
+             or (not r.get("all_tags") and (r.get("tag") or r.get("name"))))
+    ]
     if not valid:
         return rows
     out = []
@@ -991,10 +998,11 @@ def hist_after_reset(rows, resets):
         for r in valid:
             if r["project"] != proj:
                 continue
-            if r.get("tag") and htag != r["tag"]:
-                continue
-            if r.get("name") and hname != r["name"]:
-                continue
+            if r.get("all_tags") is not True:
+                if r.get("tag") and htag != r["tag"]:
+                    continue
+                if r.get("name") and hname != r["name"]:
+                    continue
             if t1 < r["t"]:
                 drop = True
                 break

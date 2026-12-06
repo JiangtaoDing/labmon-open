@@ -902,7 +902,9 @@ def hist_reset_path():
 
 
 def normalize_hist_resets(rules, now=None):
-    """规整历史峰值水印规则：校验字段、name 经 base_name 归一化、按 (project, tag, name) 去重留最新 t、清理超期旧规则（HIST_RESET_KEEP_S）。"""
+    """规整历史峰值水印规则：校验字段、name 经 base_name 归一化、按 (project, tag, name, all_tags) 去重留最新 t、清理超期旧规则（HIST_RESET_KEEP_S）。
+    - 普通规则至少指定 tag 或 name；
+    - 项目级全清规则必须显式带 all_tags=True 且 tag/name 为空（防止残缺规则误清全项目）。"""
     now = time.time() if now is None else now
     cutoff = now - HIST_RESET_KEEP_S
     best = {}
@@ -917,7 +919,11 @@ def normalize_hist_resets(rules, now=None):
         tag = tag.strip() if isinstance(tag, str) and tag.strip() else None
         name = r.get("name")
         name = base_name(name.strip()) if isinstance(name, str) and name.strip() else None
-        if not tag and not name:
+        all_tags = r.get("all_tags") is True
+        if all_tags:
+            if tag or name:
+                continue
+        elif not tag and not name:
             continue
         try:
             t = float(r.get("t"))
@@ -925,11 +931,13 @@ def normalize_hist_resets(rules, now=None):
             continue
         if t < cutoff:
             continue
-        key = (proj, tag, name)
+        key = (proj, tag, name, all_tags)
         if key not in best or t > best[key]:
             best[key] = t
-    return [{"project": k[0], "tag": k[1], "name": k[2], "t": best[k]}
-            for k in sorted(best, key=lambda x: (x[0], x[1] or "", x[2] or ""))]
+    return [
+        {"project": k[0], "tag": k[1], "name": k[2], **({"all_tags": True} if k[3] else {}), "t": best[k]}
+        for k in sorted(best, key=lambda x: (x[0], x[1] or "", x[2] or "", 1 if x[3] else 0))
+    ]
 
 
 def load_hist_resets(cache, host=None, standalone=False, now=None):

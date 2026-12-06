@@ -3724,6 +3724,51 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_agent_reset_hist_all_tags_and_validation(self):
+        """#784：出站 Agent _op_reset_hist、agent.reset_hist 与 AgentLink.op 支持 all_tags 并校验互斥与空参。"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            wh = d / "labmon"
+            ag = LA.LabmonAgent(["http://127.0.0.1:1"], "ag-rh", "lma_test", data_root=str(d), worker_home=str(wh))
+            ag.ensure_bundle = lambda *_a, **_kw: (True, "ok")
+
+            # 1. 空参与互斥拒绝
+            r_empty = ag.execute_op("reset_hist", {"worker_home": str(wh), "project": "pa"})
+            self.assertFalse(r_empty["ok"])
+            self.assertEqual(r_empty["rc"], 2)
+            r_both = ag.execute_op("reset_hist", {"worker_home": str(wh), "project": "pa", "tag": "t1", "all_tags": True})
+            self.assertFalse(r_both["ok"])
+            self.assertEqual(r_both["rc"], 2)
+
+            # 2. 先写普通 tag 规则，再写 all_tags=True 规则：共存落盘、格式与 normalize_hist_resets 一致
+            r_tag = ag.execute_op("reset_hist", {"worker_home": str(wh), "project": "pa", "tag": "t1"})
+            self.assertTrue(r_tag["ok"], r_tag)
+            r_all = ag.execute_op("reset_hist", {"worker_home": str(wh), "project": "pa", "all_tags": True})
+            self.assertTrue(r_all["ok"], r_all)
+            self.assertTrue((r_all.get("data") or {}).get("all_tags"))
+            rules = json.loads((wh / "hist_reset.json").read_text(encoding="utf-8"))["rules"]
+            self.assertEqual(len(rules), 2)
+            self.assertTrue(any(r["project"] == "pa" and r.get("tag") == "t1" and not r.get("all_tags") for r in rules))
+            self.assertTrue(any(r["project"] == "pa" and r.get("tag") is None and r.get("name") is None and r.get("all_tags") is True for r in rules))
+
+            # 3. agent.reset_hist 与 link.link_for(agent_host).op("reset_hist") 透传 all_tags=True
+            from labmon import link as LK
+            h_ag = CF.host_defaults({"id": "ag-rh", "transport": "agent", "worker_home": str(wh)})
+            seen = []
+
+            def fake_dispatch(hid, op, payload=None, **kw):
+                seen.append((hid, op, dict(payload or {})))
+                return ag.execute_op(op, payload or {})
+
+            with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch):
+                res1 = AG.reset_hist(h_ag, "pa", all_tags=True)
+                self.assertEqual(res1["rc"], 0, res1)
+                res2 = LK.link_for(h_ag).op("reset_hist", {"worker_home": str(wh), "project": "pa", "all_tags": True})
+                self.assertTrue(res2["ok"], res2)
+            self.assertEqual(len(seen), 2)
+            self.assertTrue(seen[0][2].get("all_tags"))
+            self.assertTrue(seen[1][2].get("all_tags"))
+
 
 if __name__ == "__main__":
     unittest.main()

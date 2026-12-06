@@ -2204,19 +2204,22 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         self.assertEqual(r_adm["rc"], 0, r_adm)
         self.assertEqual(seen_hosts, [["colab-pnow-a"]])
 
-        # 3. 同模式校验：worker reset-hist all 同样只命中 proj-a 的活跃临时 Agent
-        reset_targets: list[list[str]] = []
+        # 3. 同模式校验：worker reset-hist all（含 --all-tags）同样只命中 proj-a 的活跃临时 Agent
+        reset_targets: list[tuple[list[str], bool]] = []
 
         def _fake_reset_hist(targets, project, **kw):
-            reset_targets.append([str(h["id"]) for h in targets])
+            reset_targets.append(([str(h["id"]) for h in targets], bool(kw.get("all_tags"))))
             return [{"hosts": [str(h["id"]) for h in targets], "via": str(targets[0]["id"]),
                      "home": targets[0]["worker_home"], "rc": 0, "t": time.time(), "name": kw.get("name"), "out": ""}]
 
         alice_ident = U.Ident(name="alice", role="user", scopes=None, via="token", key="tok-alice")
         with mock.patch.object(W, "reset_hist", side_effect=_fake_reset_hist):
             r_rh = A.reset_hist("all", "proj-a", name="exp1", who=alice_ident, may=lambda hid: U.may_host(alice_ident, hid))
+            r_rh_all = A.reset_hist("all", "proj-a", all_tags=True, who=alice_ident, may=lambda hid: U.may_host(alice_ident, hid))
         self.assertEqual(r_rh["rc"], 0, r_rh)
-        self.assertEqual(reset_targets, [["colab-pnow-a"]])
+        self.assertEqual(r_rh_all["rc"], 0, r_rh_all)
+        self.assertIn("全部 tag", r_rh_all["out"])
+        self.assertEqual(reset_targets, [(["colab-pnow-a"], False), (["colab-pnow-a"], True)])
 
 
 if __name__ == "__main__":

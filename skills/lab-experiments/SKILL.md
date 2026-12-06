@@ -60,7 +60,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 4. **挂 `labmon wait` 盯与处理告警**：按 [sessions.md](sessions.md) 后台挂 `labmon wait -c monitor.toml`（等指定任务加 `--job <名>`）。退出码 1 时**先重挂 wait 再逐条按 [alerts.md](alerts.md) 闭环处置**；退出码 0/4 结束；退出码 5 自主执行 `labmon update`（源码安装退 3 属正常，在源码仓 git 更新）。
 5. **查状态、停与收尾**：
    - 综合状态与推演 ETA：`labmon status [项目]`（位置参数；不拿 `est_min` 自己外推）；单机/池详情：`labmon worker status <主机|pool[:<id>]>`；磁盘：`labmon disk [--me]`；清理自管缓存：`labmon worker clean <主机|pool[:<id>]> [--project <id>] [--yes]`；事件历史：`labmon records [--host <主机>]`。
-   - 临时让路：`labmon pause <项目> [--until …] [--host …]` / `labmon resume <项目>`（`--now` 需先 `--stop term`）；中止单任务：`labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]`；重置过时峰值：`labmon worker reset-hist <主机|pool|all> --project <id> --tag/--name …`。
+   - 临时让路：`labmon pause <项目> [--until …] [--host …]` / `labmon resume <项目>`（`--now` 需先 `--stop term`）；中止单任务：`labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]`；重置过时峰值：`labmon worker reset-hist <主机|pool|all> --project <id> (--tag … | --name … | --all-tags)`。
    - 完成后打包取回至约定的本机新目录（不覆盖已有产物）。
 
 ## 看到某个标签时多做一步

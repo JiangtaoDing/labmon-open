@@ -1664,12 +1664,13 @@ def override_one(h: dict, action: str, kind: str, target: str | None = None, *,
             "out": res.get("out") or res.get("error") or ""}
 
 
-def reset_hist(h: dict, project: str, *, tag: str | None = None, name: str | None = None) -> dict:
+def reset_hist(h: dict, project: str, *, tag: str | None = None, name: str | None = None, all_tags: bool = False) -> dict:
     """供 workerctl.reset_hist 分发到 Agent 主机。"""
     hid = str(h["id"])
-    res = dispatch(hid, "reset_hist", {
-        "worker_home": h["worker_home"], "project": project, "tag": tag, "name": name,
-    }, timeout=CMD_TIMEOUT_S)
+    payload = {"worker_home": h["worker_home"], "project": project, "tag": tag, "name": name}
+    if all_tags:
+        payload["all_tags"] = True
+    res = dispatch(hid, "reset_hist", payload, timeout=CMD_TIMEOUT_S)
     d = res.get("data") if isinstance(res.get("data"), dict) else {}
     return {
         "hosts": [hid], "via": hid, "home": h["worker_home"],

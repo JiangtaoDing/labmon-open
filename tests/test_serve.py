@@ -4252,6 +4252,130 @@ class ResetHistApiTest(unittest.TestCase):
                     CLI.main(["worker", "reset-hist", "h1", "--project", "p_alice"])
                 self.assertEqual(cm.exception.code, 2)
 
+    def test_reset_hist_all_tags_validation_multi_host_pool_link_and_cli(self):
+        """#784：worker reset-hist --all-tags 全链路（CLI/API/serve/workerctl/link/overview/worker）与互斥防误清集成测试。"""
+        import io
+        from labmon import __main__ as CLI
+        from labmon import client as CL
+        from labmon import lease as LS
+        from labmon import link as LK
+        from labmon import overview as OV
+        from labmon import projects as PJ
+        from labmon import workerctl as WC
+        from labmon.worker import sched as WS
+        from fixtures import board, make_token
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            shared_home = d / "shared_labmon"
+            ext_home = d / "ext_labmon"
+            bob_home = d / "bob_labmon"
+            hf = d / "hosts.toml"
+            hf.write_text(
+                f'[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
+                f'[[hosts]]\nid = "h2"\nssh = "u@10.0.0.2"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
+                f'[[hosts]]\nid = "ext1"\nssh = "u@10.0.0.3"\npython = "{sys.executable}"\nworker_home = "{ext_home}"\nstandalone = true\nowner = "alice"\n'
+                f'[[hosts]]\nid = "h_bob"\nssh = "u@10.0.0.4"\npython = "{sys.executable}"\nworker_home = "{bob_home}"\nusers = ["bob"]\n'
+                '[pools.a100]\nlabel = "A100"\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
+            )
+            env = {
+                "LABMON_STATE": str(d / "state"),
+                "LABMON_HOSTS": str(hf),
+                "LABMON_NO_NOTIFY": "1",
+                "LABMON_NO_KEYCHAIN": "1",
+            }
+            with mock.patch.dict(os.environ, env):
+                srv = board(self, scopes=("admin",), name="boss", role="admin")
+                alice_tok = make_token("alice", role="user", scopes=("read", "project"))
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                PJ.put_config("p_alice", 'id = "p_alice"\ntitle = "Alice"\n', owner="alice")
+
+                with mock.patch.object(LS, "primary", return_value=True):
+                    # 1. HTTP 校验：三者全空、all_tags 与 tag/name 互斥、非布尔 all_tags 均返 400
+                    for bad_body in (
+                        {"host": "h1", "project": "p_alice"},
+                        {"host": "h1", "project": "p_alice", "all_tags": False},
+                        {"host": "h1", "project": "p_alice", "all_tags": True, "tag": "heavy"},
+                        {"host": "h1", "project": "p_alice", "all_tags": True, "name": "train"},
+                        {"host": "h1", "project": "p_alice", "all_tags": "yes"},
+                    ):
+                        st, out = self._post(base, "/api/worker/reset-hist", alice_tok, bad_body)
+                        self.assertEqual(st, 400, (bad_body, out))
+
+                    # 2. pool:a100 目标 + --all-tags：共享盘去重仅写一次，落盘 all_tags=True 且同步看板本机副本
+                    calls = []
+                    real_ssh = WC.ssh
+
+                    def spy_ssh(h, remote, stdin="", timeout=None):
+                        calls.append(h["id"])
+                        return real_ssh(dict(h, ssh=""), remote, stdin, timeout)
+
+                    with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
+                        st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {
+                            "host": "pool:a100", "project": "p_alice", "all_tags": True,
+                        })
+                    self.assertEqual(st, 200, out)
+                    self.assertEqual(out["rc"], 0, out)
+                    self.assertEqual(len(calls), 1, calls)
+                    self.assertIn("全部 tag", out["out"])
+                    rf = json.loads((shared_home / "hist_reset.json").read_text())
+                    self.assertEqual(len(rf["rules"]), 1)
+                    self.assertTrue(rf["rules"][0].get("all_tags"))
+                    self.assertIsNone(rf["rules"][0].get("tag"))
+                    self.assertIsNone(rf["rules"][0].get("name"))
+
+                    # 3. 真实上游端到端集成断言：落盘规则直接喂给 worker estimate，清理多 tag 旧峰值、保留重置后新样本
+                    wt = rf["rules"][0]["t"]
+                    hist = [
+                        {"project": "p_alice", "name": "a_s0", "tag": "t1", "ram_peak": 48.0, "vram_peak": 24576.0, "rc": "0", "t1": wt - 10},
+                        {"project": "p_alice", "name": "b_s0", "tag": "t2", "ram_peak": 36.0, "vram_peak": 20480.0, "rc": "0", "t1": wt - 5},
+                        {"project": "p_alice", "name": "b_s1", "tag": "t2", "ram_peak": 8.0, "vram_peak": 4096.0, "rc": "0", "t1": wt + 1},
+                    ]
+                    e1 = WS.estimate(hist, {"project": "p_alice", "name": "a_s1", "tag": "t1", "ram": 6.0, "vram": 4.0}, resets=rf["rules"])
+                    self.assertEqual((e1["ram"], e1["vram"]), (6.0, 4.0))
+                    e2 = WS.estimate(hist, {"project": "p_alice", "name": "b_s2", "tag": "t2", "ram": 2.0, "vram": 2.0}, resets=rf["rules"])
+                    self.assertAlmostEqual(e2["ram"], 8.8, places=2)
+                    self.assertAlmostEqual(e2["vram"], 4.4, places=2)
+
+                    # 4. all 目标：alice 同时写入共享盘与独立机 ext1，不碰 h_bob；独立机 _hist_payload 透传 all_tags=True
+                    calls.clear()
+                    with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
+                        st, out = self._post(base, "/api/worker/reset-hist", alice_tok, {
+                            "host": "all", "project": "p_alice", "all_tags": True,
+                        })
+                    self.assertEqual(st, 200, out)
+                    self.assertEqual(out["rc"], 0, out)
+                    self.assertTrue((ext_home / "hist_reset.json").is_file())
+                    self.assertFalse((bob_home / "hist_reset.json").is_file())
+                    ext_h = {"id": "ext1", "standalone": True, "owner": "alice"}
+                    hp = OV._hist_payload(ext_h, [{"id": "p_alice", "lanes": []}], time.time(), {})
+                    self.assertTrue(any(r.get("project") == "p_alice" and r.get("all_tags") is True for r in hp.get("resets") or []))
+
+                    # 5. SSHLink.op("reset_hist") 直接透传 all_tags
+                    h1_cfg = WC.host_conf("h1")
+                    r_lk = LK.link_for(h1_cfg).op("reset_hist", {"project": "p_alice", "all_tags": True}, ssh_fn=spy_ssh)
+                    self.assertTrue(r_lk["ok"], r_lk)
+
+                # 6. CLI：--all-tags 正常发请求；互斥、全空、非 reset-hist 子命令均报 2
+                with mock.patch.object(CL, "run", return_value=0) as mrun:
+                    rc = CLI.main(["worker", "reset-hist", "pool:a100", "--project", "p_alice", "--all-tags"])
+                    self.assertEqual(rc, 0)
+                    args_c, _ = mrun.call_args
+                    self.assertEqual(args_c[:2], ("POST", "/api/worker/reset-hist"))
+                    self.assertEqual(args_c[2], {
+                        "host": "pool:a100", "args": [], "project": "p_alice",
+                        "tag": None, "name": None, "all_tags": True,
+                    })
+                for bad_argv in (
+                    ["worker", "reset-hist", "h1", "--project", "p_alice"],
+                    ["worker", "reset-hist", "h1", "--project", "p_alice", "--all-tags", "--tag", "heavy"],
+                    ["worker", "reset-hist", "h1", "--project", "p_alice", "--all-tags", "--name", "train"],
+                    ["worker", "status", "h1", "--all-tags"],
+                ):
+                    with self.assertRaises(SystemExit) as cm, mock.patch("sys.stderr", io.StringIO()):
+                        CLI.main(bad_argv)
+                    self.assertEqual(cm.exception.code, 2, bad_argv)
+
 
 class CacheGzipEtagTest(unittest.TestCase):
     """#460：静态资源独立哈希缓存、快照/HTML ETag+304、原生 gzip 压缩与敏感路由 no-store 回归测试。"""

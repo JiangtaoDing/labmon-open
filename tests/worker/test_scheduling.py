@@ -1676,11 +1676,60 @@ class HistResetTest(UnitBase):
         sf.parent.mkdir(parents=True, exist_ok=True)
         sf.write_text(json.dumps({
             "t": round(now), "rows": [],
-            "resets": [{"project": "pa", "tag": "heavy", "name": "train", "t": now - 10}],
+            "resets": [
+                {"project": "pa", "tag": "heavy", "name": "train", "t": now - 10},
+                {"project": "pb", "tag": None, "name": None, "all_tags": True, "t": now - 5},
+            ],
         }, ensure_ascii=False))
         got = self.m.load_hist_resets({}, host="ext1", standalone=True, now=now)
-        self.assertEqual(len(got), 1)
-        self.assertEqual((got[0]["project"], got[0]["tag"], got[0]["name"]), ("pa", "heavy", "train"))
+        self.assertEqual(len(got), 2)
+        self.assertEqual((got[0]["project"], got[0]["tag"], got[0]["name"], got[0].get("all_tags")), ("pa", "heavy", "train", None))
+        self.assertEqual((got[1]["project"], got[1]["tag"], got[1]["name"], got[1].get("all_tags")), ("pb", None, None, True))
+
+    def test_reset_all_tags_clears_project_tags_keeps_post_reset_and_isolates_projects(self):
+        # #784：--all-tags 清理同项目所有旧 tag/无 tag 峰值与 OOM 下限，保留重置后新样本与其他项目历史，残缺/互斥规则跳过
+        now = time.time()
+        reset_t = now - 50
+        # 1. normalize_hist_resets 校验：残缺（无 all_tags 且 tag/name 全空）与冲突（all_tags=True 同时带 tag/name）均跳过
+        norm = self.m.normalize_hist_resets([
+            {"project": "pa", "tag": None, "name": None, "t": reset_t},
+            {"project": "pa", "tag": "heavy", "name": None, "all_tags": True, "t": reset_t},
+            {"project": "pa", "tag": None, "name": "train", "all_tags": True, "t": reset_t},
+            {"project": "pa", "tag": None, "name": None, "all_tags": True, "t": reset_t - 10},
+            {"project": "pa", "tag": None, "name": None, "all_tags": True, "t": reset_t},
+        ], now=now)
+        self.assertEqual(len(norm), 1)
+        self.assertEqual(norm[0], {"project": "pa", "tag": None, "name": None, "all_tags": True, "t": reset_t})
+
+        # 2. hist_after_reset + estimate：pa 的 heavy / light / 无 tag 旧峰值与 OOM 下限全部失效；t1 >= reset_t 保留；pb 不受影响
+        hist = [
+            {"project": "pa", "name": "train_s0", "tag": "heavy", "gpu": "GPU-a", "conc": 1, "ram_peak": 50.0, "vram_peak": 28672.0, "cores_peak": 12.0, "min": 40.0, "rc": "0", "t1": reset_t - 30},
+            {"project": "pa", "name": "train_s0", "tag": "heavy", "ram_peak": 52.0, "vram_peak": 30720.0, "oom": "vram", "est": {"vram": 24.0}, "rc": "137", "t1": reset_t - 20},
+            {"project": "pa", "name": "eval_s0", "tag": "light", "ram_peak": 30.0, "vram_peak": 18432.0, "cores_peak": 8.0, "min": 20.0, "rc": "0", "t1": reset_t - 15},
+            {"project": "pa", "name": "plain_s0", "tag": None, "ram_peak": 25.0, "vram_peak": 12288.0, "cores_peak": 6.0, "min": 15.0, "rc": "0", "t1": reset_t - 10},
+            {"project": "pa", "name": "eval_s1", "tag": "light", "ram_peak": 10.0, "vram_peak": 6144.0, "cores_peak": 2.0, "min": 18.0, "rc": "0", "t1": reset_t},
+            {"project": "pb", "name": "train_s0", "tag": "heavy", "ram_peak": 45.0, "vram_peak": 24576.0, "cores_peak": 10.0, "min": 35.0, "rc": "0", "t1": reset_t - 25},
+        ]
+        # 残缺规则不得误清
+        kept_invalid = self.m.hist_after_reset(hist, [{"project": "pa", "tag": None, "name": None, "t": reset_t}])
+        self.assertEqual(len(kept_invalid), len(hist))
+
+        # all_tags 生效
+        e_heavy = self.m.estimate(hist, {"project": "pa", "name": "train_s2", "tag": "heavy", "ram": 12.0, "vram": 8.0}, resets=norm)
+        self.assertEqual(e_heavy["ram"], 12.0)
+        self.assertEqual(e_heavy["vram"], 8.0)
+        e_light = self.m.estimate(hist, {"project": "pa", "name": "eval_s2", "tag": "light", "ram": 4.0, "vram": 2.0}, resets=norm)
+        self.assertAlmostEqual(e_light["ram"], 11.0, places=2)     # 保留 t1 == reset_t 的新样本（10 * 1.1）
+        self.assertAlmostEqual(e_light["vram"], 6.6, places=2)
+        e_plain = self.m.estimate(hist, {"project": "pa", "name": "plain_s1", "tag": None, "ram": 5.0, "vram": 3.0}, resets=norm)
+        self.assertEqual(e_plain["ram"], 5.0)
+        self.assertEqual(e_plain["vram"], 3.0)
+        e_pb = self.m.estimate(hist, {"project": "pb", "name": "train_s1", "tag": "heavy", "ram": 5.0, "vram": 3.0}, resets=norm)
+        self.assertAlmostEqual(e_pb["ram"], 49.5, places=2)        # pb 历史不受影响
+        self.assertAlmostEqual(e_pb["vram"], 26.4, places=2)
+        # duration 不受水印影响
+        d_heavy = self.m.duration(hist, {"project": "pa", "name": "train_s2", "tag": "heavy", "ngpu": 1}, "GPU-a", 1)["min"]
+        self.assertAlmostEqual(d_heavy, 40.0, places=1)
 
 
 if __name__ == "__main__":

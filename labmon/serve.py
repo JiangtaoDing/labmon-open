@@ -2981,9 +2981,10 @@ class Handler(BaseHTTPRequestHandler):
                 U.need_host_manage(who, s("host"))
             may = lambda hid: U.may_host(who, hid)
             if sub == "reset-hist":
+                all_tags = bool(body.get("all_tags"))
                 r = A.reset_hist(s("host"), body.get("project") or None, body.get("tag") or None, body.get("name") or None,
-                                 may=may, who=who)
-                what = f"worker reset-hist {s('host')} project={s('project')} tag={s('tag')} name={s('name')}"
+                                 all_tags=all_tags, may=may, who=who)
+                what = f"worker reset-hist {s('host')} project={s('project')} tag={s('tag')} name={s('name')} all_tags={all_tags}"
             else:
                 r = A.worker(sub, s("host"), args, body.get("gpus") or None, project=body.get("project") or None,
                              stop=body.get("stop") or None, own=who.role != "admin", lst=bool(body.get("list")),
@@ -3426,14 +3427,20 @@ def _worker_args(sub: str, body: dict) -> list[str]:
             if body.get(flag) not in (None, False, True):
                 raise U.Denied(400, f"worker clean 的 {flag} 要是布尔值")
     if sub == "reset-hist":
+        if body.get("all_tags") not in (None, False, True):
+            raise U.Denied(400, "worker reset-hist 的 all_tags 要是布尔值")
         for key in ("project", "tag", "name"):
             v = body.get(key)
             if v is not None and (not isinstance(v, str) or "\x00" in v or v.strip().startswith("-")):
                 raise U.Denied(400, f"worker reset-hist 的 {key} 要是有效的字符串")
         if not (body.get("project") or "").strip():
             raise U.Denied(400, "worker reset-hist 必须指定 project")
-        if not ((body.get("tag") or "").strip() or (body.get("name") or "").strip()):
-            raise U.Denied(400, "worker reset-hist 必须至少指定 tag 或 name")
+        all_tags = bool(body.get("all_tags"))
+        has_scope = bool((body.get("tag") or "").strip() or (body.get("name") or "").strip())
+        if all_tags and has_scope:
+            raise U.Denied(400, "worker reset-hist 的 all_tags 与 tag / name 互斥")
+        if not (all_tags or has_scope):
+            raise U.Denied(400, "worker reset-hist 必须指定 tag、name 或 all_tags")
     for key in ("project", "gpus") if sub == "add" else ("project", "gpus", "stop"):
         if body.get(key) is not None and (not isinstance(body[key], str) or "\x00" in body[key] or body[key].startswith("-")):
             raise U.Denied(400, f"worker 的 {key} 要是有效的字符串")

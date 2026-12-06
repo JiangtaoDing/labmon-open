@@ -24,8 +24,8 @@ labmon worker fit 29 ROOT JOBS --list --project a1      # 这条清单还会跑�
 labmon worker rm 29 /root/data1/alice/proj jobs/a6000.txt  # 按清单文件认登记：ROOT 与 JOBS 拼起来是同一个文件就算（status 列的 ROOT/JOBS 从哪里断开都行，目录已删也撤得掉），只删这一条；已归还的主机经与它共用 worker_home 的在用主机代办（不连已归还的那台）
 labmon worker clean ext-4090|pool[:<池id>] [--project proj] [--cache] [--scratch] [--dry-run] [--yes]
                                                           # 仅清理 <LABMON_LOCAL>/{cache,jobs} 自管缓存与已结束任务的临时目录（跳过运行中任务），默认 --dry-run 仅列清单，显式 --yes 才删，绝不触碰 projects/ 产物；共有池入口按池内在线在用主机汇总清理，普通用户必须指定本人 --project（#535）
-labmon worker reset-hist 29|pool|all --project proj [--tag heavy] [--name train_a]
-                                                          # 写入轻量时间戳水印（<worker_home>/hist_reset.json），使该类任务水印之前的资源峰值（ram/vram/cores）与 OOM 下限失效，绝不删 usage.jsonl，不影响时间线、公平份额与时长（#300）
+labmon worker reset-hist 29|pool|all --project proj (--tag heavy | --name train_a | --all-tags)
+                                                          # 写入轻量时间戳水印（<worker_home>/hist_reset.json），使该类任务（或 --all-tags 全项目）水印之前的资源峰值（ram/vram/cores）与 OOM 下限失效，绝不删 usage.jsonl，不影响时间线、公平份额与时长（#300/#784）
 labmon worker stop 29                                    # 停 worker；运行中的任务继续跑，下次启动时接管
 ```
 
@@ -48,7 +48,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 | `overrides.json` | 临时指令；`overrides.json.lock`、`events.jsonl.lock` 是读改写的文件锁 |
 | `limits.json` | tag 上限（`labmon worker limit`） |
 | `eta.json`、`sched.json`、`returned.json`、`hist_shared.json`、`deps_board.json` | 看板写来的（仅主节点下发；SSH 主机经同一条 SSH 的 stdin 管道落盘，避开 `ARG_MAX`；出站 Agent 主机随 `POST /api/agent/sync` 响应原子下发）：运行中任务的预计结束（`jobs`）与其中真正按日志进度外推的任务键（`prog`，#149）；调度设置（主机清单的 `[sched]`，加上各项目算在谁名下的 `owner`，属于共有算力池的主机另带所属池标识 `pool`（#498）、池成员主机 `pool_hosts`（份额只算它们的，#683）及按成员权重的 `person_weight`（#455），要领共享清单的（池内成员、同共享盘借来的主机、领同盘域的主机）另带 `claim`（[「共享队列」](#共享队列)，#671），个人共享独立机另带授权项目白名单 `allowed_projects` 与机主本人项目集合 `owner_projects`（取消共享或非个人机显式写 `null` 清除，#481），独立机另含 `standalone`、`disk_*`、`cpu_quota`、`mem_quota_gb`、`vram_quota_gb`、`allow_shared_gpu`、`mps_vram_gb`，配置了 `lease_until` 的非 SCM 外租机另含自动准入截止 `lease_deadline`，#421）；主机清单里已归还的主机（依赖与推演不让它们挡）；独立主机专用的跨机裁剪历史 `hist_shared.json`（仅喂 `estimate`/`duration`，并透传本机项目的 `resets` 水印，与公平份额、依赖、盘写入统计严格隔离，#114、#300、#402）；全类 worker 主机跨主机依赖中转快照 `deps_board.json`（由 `waits.board_deps_snapshot` + `overview._deps_board_payload` 按 `home` 域去重与权限裁剪生成，纯单共享盘集群零写盘，仅含外部主机与 Colab 上游任务状态及外部车道拓扑，#731） |
-| `../hist_reset.json`（位于 `worker_home` 根） | 显式历史峰值水印（`labmon worker reset-hist`，#300）：按 `(project, tag, base_name)` 记时间戳 `t`，仅在 `estimate` 与 `cpu_hist_rows` 过滤早于水印的旧记录，90 天自动清理陈旧规则；同一共享盘共用一份 |
+| `../hist_reset.json`（位于 `worker_home` 根） | 显式历史峰值水印（`labmon worker reset-hist`，#300/#784）：按 `(project, tag, base_name, all_tags)` 记时间戳 `t`（`all_tags: true` 表示按项目全清全部 tag），仅在 `estimate` 与 `cpu_hist_rows` 过滤早于水印的旧记录，90 天自动清理陈旧规则；同一共享盘共用一份 |
 | `stopped` | `labmon worker stop` 的标记：看板见到它不自动拉起 |
 
 容器本地盘上 labmon 管的目录是 `/tmp/labmon/`（独立主机缺省 `<data_root>/.tmp/`）：单格临时目录、项目缓存、单元申请的交换文件（见下）。独立主机另用 `WorkDisk`（复用 `Disk` 限速与 `follow_symlinks=False`）仅扫描 `<data_root>`，并开启 `disk_gate` 准入闸门（默认预警 `20 GiB`、停止线 `10 GiB` + `2 GiB` 滞回，触发时只拦新任务、不杀在跑任务）；独立模式下 `peers()` 不扫别机，跨主机 `after=`/`afterany=` 由看板中转的 `deps_board.json` 统一放行与推演（#731），跨主机 `gang=` 成组仍需共享盘并由 `gang_block` 显式提示。在 WSL2 下检测到 `data_root` 落在 `/mnt/[a-z]/`（Windows 9p 挂载）时，`worker status`、`labmon check`、`labmon host test` 与外部主机抽屉会给出性能风险提醒并建议迁到 Linux ext4 目录（不硬阻断）。
