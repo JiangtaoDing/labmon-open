@@ -696,6 +696,100 @@ module.exports = function register(ctx) {
     has(hHostA, ">不自动拉起</button>", "自用主机页概况条应显示「不自动拉起」按钮");
   });
 
+  t("overview", "#750 总览常驻平台登录有效期胶囊（唯一 plogin 弹窗）与移动端 .pop 防失焦位移及表单提交", () => {
+    const count = (s, sub) => s.split(sub).length - 1;
+    // 1. 正常登录态（state="ok"）：无 #sessbar，主机卡标题行显示剩余有效期胶囊与唯一 plogin 续登按钮
+    const OV_OK = structuredClone(OV);
+    OV_OK.fleet.ops.session = {logged_in: true, at: OV.generated - 12 * 3600, until: OV.generated + 36 * 3600, state: "ok", probe_t: OV.generated - 900, probe_err: null, lost_at: null, lost_why: null};
+    const OO = ovCtx(OV_OK, RR, "#/");
+    run(OO, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    const hOk = el(OO, "view").innerHTML;
+    clean(hOk, "#750 home ok");
+    ok(!hOk.includes('id="sessbar"'), "正常态不渲染 #sessbar");
+    has(hOk, 'id="home-psess"', "正常态应渲染平台登录有效期胶囊");
+    has(hOk, "平台登录 · 剩 ", "正常态应显示剩余有效期");
+    has(hOk, run(OO, `ts(${OV_OK.fleet.ops.session.until})`), "悬停提示应含精确到期时刻");
+    has(hOk, run(OO, `ts(${OV_OK.fleet.ops.session.probe_t})`), "悬停提示应含最近探活时刻");
+    ok(count(hOk, 'id="home-plogin"') === 1, "正常态全页应仅渲染 1 处 home-plogin 按钮");
+    has(hOk, ">续登</button>", "正常态胶囊应提供「续登」按钮");
+
+    // 打开 plogin 弹窗：全页仅 1 处弹窗，且 capBox 为语义化 <form method="post" data-fop-form="go">
+    run(OO, 'POP = {k: "plogin", id: "", route: "#/", trigger: "home-plogin"}; FCAP = {code: "AB12", tok: "t1", input: "", t: Date.now(), next: {act: "login", body: {}}, pop: "plogin"}; render(false)');
+    const hCap = el(OO, "view").innerHTML;
+    clean(hCap, "#750 plogin capBox");
+    ok(count(hCap, 'id="home-plogin"') === 1, "展开弹窗时全页仍仅 1 处 home-plogin");
+    ok(count(hCap, 'id="fcapin"') === 1, "展开弹窗时全页应仅 1 处验证码输入框");
+    has(hCap, '<form method="post" data-fop-form="go">', "capBox 应包裹语义化 post form");
+    has(hCap, '<button type="submit" class="btn pri" data-fop="go"', "登录按钮应为 type=submit");
+    has(hCap, '<button type="button" class="btn" data-fop="popx" data-pop-x>取消</button>', "弹窗取消按钮应为 type=button");
+    // 非弹窗态 capBox 的取消按钮同样显式 type="button"
+    const hNonPopCap = run(OO, 'FCAP = {code: "CD34", tok: "t2", input: "", t: Date.now(), next: {act: "renew", body: {}}, pop: false}; capBox()');
+    has(hNonPopCap, '<button type="button" class="btn " data-fop="close"', "非弹窗取消按钮也应显式 type=button");
+
+    // 2. expiring（#sessbar 展开）：胶囊标橙，不重复挂第二个 plogin 弹窗 / 重复 id
+    const OV_EX = structuredClone(OV_OK);
+    OV_EX.fleet.ops.session = {logged_in: true, at: OV.generated - 40 * 3600, until: OV.generated + 8 * 3600, state: "expiring", probe_t: OV.generated - 600, probe_err: null, lost_at: null, lost_why: null};
+    const OEX = ovCtx(OV_EX, RR, "#/");
+    run(OEX, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; POP = {k: "plogin", id: ""}; FCAP = {code: "EF56", tok: "t3", input: "", t: Date.now(), next: {act: "login", body: {}}, pop: "plogin"}; render(true)');
+    const hEx = el(OEX, "view").innerHTML;
+    has(hEx, 'id="sessbar"', "expiring 应显示 #sessbar");
+    has(hEx, 'class="psess warn" id="home-psess"', "expiring 胶囊应标橙");
+    ok(count(hEx, 'id="home-plogin"') === 1, "expiring 时全页只能有 1 处 home-plogin（不重复）");
+    ok(count(hEx, 'id="fcapin"') === 1, "expiring 展开弹窗时全页只能有 1 处 fcapin（无双弹窗）");
+
+    // 3. none 且自动运维关闭：无 #sessbar，胶囊标红并可点「登录」复用唯一 plogin 弹窗
+    const OV_NONE = structuredClone(OV_OK);
+    OV_NONE.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
+    OV_NONE.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
+    OV_NONE.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
+    const ON = ovCtx(OV_NONE, RR, "#/");
+    run(ON, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    const hNone = el(ON, "view").innerHTML;
+    ok(!hNone.includes('id="sessbar"'), "自动运维关闭且未登录时不渲染 #sessbar");
+    has(hNone, 'class="psess bad" id="home-psess"', "未登录胶囊应标红");
+    has(hNone, "平台未登录", "未登录应显示「平台未登录」");
+    ok(count(hNone, 'id="home-plogin"') === 1, "未登录胶囊应提供唯一 home-plogin 按钮");
+    has(hNone, ">登录</button>", "未登录胶囊按钮文案应为「登录」");
+
+    // 4. 非管理员或无平台操作许可的管理员不展示胶囊
+    run(OO, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
+    ok(!el(OO, "view").innerHTML.includes('id="home-psess"'), "普通用户不应展示平台登录有效期胶囊");
+    run(OO, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    ok(!el(OO, "view").innerHTML.includes('id="home-psess"'), "无 ops 许可的管理员不应展示平台登录有效期胶囊");
+
+    // 5. 移动端 .pop 锁定防位移：CSS 规则 + pointerdown/mousedown 锁住 fitPops 与 body.pop-tap-lock，解锁后恢复
+    has(ovHtml, "body.pop-tap-lock #tabbar", "CSS 应在 pop-tap-lock 期间保持隐藏底栏");
+    has(ovHtml, "body.pop-tap-lock .pop", "移动端 CSS 应在 pop-tap-lock 期间保持 .pop 贴底");
+    has(ovHtml, "body.pop-tap-lock #drw .pane", "移动端 CSS 应在 pop-tap-lock 期间保持抽屉底部对齐 --kb");
+    const OLK = ovCtx(OV_OK, RR, "#/");
+    const lkRes = run(OLK, `(() => {
+      const popNode = {kind: "pop"};
+      const inp = {matches: s => s.includes("input"), closest: q => q === ".pop" ? popNode : null};
+      const btn = {closest: q => q === ".pop" ? popNode : q.includes("button") ? btn : null};
+      const out = {closest: () => null};
+      document.activeElement = inp;
+      const hitBtn = isPopTapAct(btn), hitInp = isPopTapAct(inp), hitOut = isPopTapAct(out);
+      const SP = {};
+      document.documentElement.style.setProperty = (k, v) => { SP[k] = v; };
+      document.querySelectorAll = () => [];
+      visualViewport = {height: 500, offsetTop: 0}; innerHeight = 800;
+      fitPops();
+      const kbBefore = SP["--kb"];
+      popTapLock();
+      const lockedCls = document.body.classList.contains("pop-tap-lock");
+      visualViewport = {height: 800, offsetTop: 0};
+      fitPops();
+      const kbWhileLocked = SP["--kb"];
+      popTapUnlock(0);
+      const unlockedCls = document.body.classList.contains("pop-tap-lock");
+      const kbAfterUnlock = SP["--kb"];
+      return {hitBtn, hitInp, hitOut, kbBefore, lockedCls, kbWhileLocked, unlockedCls, kbAfterUnlock};
+    })()`);
+    ok(lkRes.hitBtn && !lkRes.hitInp && !lkRes.hitOut, "isPopTapAct 应仅匹配同一 .pop 内的非输入按钮: " + JSON.stringify(lkRes));
+    ok(lkRes.kbBefore === "300px" && lkRes.lockedCls && lkRes.kbWhileLocked === "300px", "锁定期应加 body.pop-tap-lock 并冻结 --kb 更新: " + JSON.stringify(lkRes));
+    ok(!lkRes.unlockedCls && lkRes.kbAfterUnlock === "0px", "解锁后应移除 pop-tap-lock 并重新量 --kb: " + JSON.stringify(lkRes));
+  });
+
   ta("overview", "#356 组内统一「自动运维」右侧抽屉渲染、权限控制、保存交互与移动端响应式样式", async () => {
     const OV_AC = structuredClone(OV);
     OV_AC.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", probe_t: null, probe_err: null, lost_at: null, lost_why: null};

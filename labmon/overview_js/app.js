@@ -4,22 +4,57 @@ const lanBar = () => LANOFF() ? `<div class="lanbar"><b>本机不在内网</b><s
   + `这期间不探测、不报掉线，统计里算没有数据；续租、换人等平台操作要回到内网再做。回到内网后下一轮采集自动恢复。</span></div>` : "";
 // 这台看板服务是备用（服务租约，#163）：各页顶上一条，说主是谁、何时能接管；数据停在当主时的最后一轮，写操作回 409
 const standbyBar = () => D.server?.role === "standby" ? `<div class="lanbar"><b>备用</b><span>${esc(D.server.say || "")}</span></div>` : "";
-// 首页顶部平台登录态紧凑提示条（#319）：仅对具平台操作许可的管理员展示；正常不占版面
-function sessionBar() {
-  if (!canOps() || !D.fleet?.ops?.session) return "";
+// 首页平台登录态唯一判定与唯一 plogin 弹窗（#319、#750）：#sessbar 与主机卡标题行胶囊共用，确保全页任意时刻至多渲染一处 plogin 弹窗
+function sessionMeta() {
+  if (!canOps() || !D.fleet?.ops?.session) return null;
   const o = fops(), s = o.session || {}, ar = o.auto_renew || {}, rec = o.auto_recover || {}, st = s.state;
   const autoOn = !!(ar.enabled || rec.enabled);
   const autoLabel = ar.enabled && rec.enabled ? "自动续租与自动拉起" : rec.enabled ? "自动拉起" : "自动续租";
   const expiring = st === "expiring";
   const lost = st === "expired" || (st === "none" && autoOn);
-  if (!expiring && !lost) return "";
-  const open = popIs("plogin", ""), dis = o.op?.active ? "disabled" : "";
-  const btn = `<button class="btn mini-btn${lost ? " pri" : ""}" id="home-plogin" data-fop="plogin" ${dis} ${tip("仅刷新平台登录态，不触发任何续租或关机操作")}>${lost ? "立即登录" : "续登"}</button>`;
-  const pop = popConfirm(btn, open, !open ? "" : FCAP?.pop === "plogin" ? capBox() : POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "", FCAP?.pop === "plogin" ? null : "", FCAP?.pop === "plogin");
+  return {o, s, st, autoOn, autoLabel, expiring, lost, barOn: expiring || lost};
+}
+function ploginPop(label, {pri = false} = {}) {
+  const o = fops(), open = popIs("plogin", ""), dis = o.op?.active ? "disabled" : "";
+  const btn = `<button type="button" class="btn mini-btn${pri ? " pri" : ""}" id="home-plogin" data-fop="plogin" ${dis} ${tip("仅刷新平台登录态，不触发任何续租或关机操作")}>${label}</button>`;
+  return popConfirm(btn, open, !open ? "" : FCAP?.pop === "plogin" ? capBox() : POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "", FCAP?.pop === "plogin" ? null : "", FCAP?.pop === "plogin");
+}
+// 首页顶部平台登录态紧凑提示条（#319）：仅对具平台操作许可的管理员展示；正常不占版面
+function sessionBar() {
+  const m = sessionMeta();
+  if (!m || !m.barOn) return "";
+  const {s, autoOn, autoLabel, expiring, lost} = m;
+  const pop = ploginPop(lost ? "立即登录" : "续登", {pri: lost});
   const msg = expiring
     ? `<b>平台登录即将过期</b><span>将于 ${ts(s.until)} 到期（约剩 ${dur(Math.max(0, (s.until || 0) - D.generated))}），可提前补登免中断${autoLabel}</span>`
     : `<b>平台登录已失效</b><span>${s.lost_why ? esc(s.lost_why) : "当前未登录平台"}${autoOn ? `；${autoLabel}已暂停，请补登后恢复` : ""}</span>`;
   return `<div class="lanbar${lost ? " bad" : ""}" id="sessbar">${msg}<span class="sp"></span>${pop}</div>`;
+}
+// 总览「主机」卡片标题行右侧常驻平台登录态与有效期胶囊（#750）：仅对具平台操作许可且有 session 摘要的管理员展示；
+// 顶部 #sessbar 未展开时直接复用唯一 plogin 弹窗支持提前续登，#sessbar 已展开时仅显示状态文字避免重复弹窗与重复 id
+function homeSessionPill() {
+  const m = sessionMeta();
+  if (!m) return "";
+  const {s, st, barOn} = m;
+  const rem = s.until ? Math.max(0, s.until - D.generated) : null;
+  const cls = st === "expiring" ? " warn" : (st === "expired" || st === "none") ? " bad" : "";
+  const txt = st === "ok"
+    ? `平台登录 · 剩 ${rem != null ? dur(rem) : "有效"}`
+    : st === "expiring"
+    ? `平台登录 · 剩 ${rem != null ? dur(rem) : "即将过期"}`
+    : st === "expired"
+    ? "平台登录 · 已失效"
+    : "平台未登录";
+  const tips = [];
+  if (s.until && (st === "ok" || st === "expiring")) tips.push(`将于 ${ts(s.until)} 到期（约剩 ${dur(rem)}）`);
+  else if (st === "expired") tips.push(s.lost_why ? `平台登录已失效：${s.lost_why}` : "平台登录已失效");
+  else if (st === "none") tips.push("当前未登录平台");
+  if (s.at && (st === "ok" || st === "expiring")) tips.push(`登录于 ${ts(s.at)}`);
+  if (s.lost_at && st === "expired") tips.push(`失效于 ${ts(s.lost_at)}`);
+  if (s.probe_t) tips.push(`最近探活 ${ts(s.probe_t)}${s.probe_err ? `（异常：${s.probe_err}）` : "（正常）"}`);
+  if (barOn) tips.push("顶部提示条可直接补登");
+  const act = !barOn ? ploginPop(st === "ok" ? "续登" : "登录") : "";
+  return `<span class="psess${cls}" id="home-psess"><span class="psess-txt" ${tip(tips.join("\n"))}>${esc(txt)}</span>${act}</span>`;
 }
 const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep", "plogin", "skiprenew", "skiprecover", "pools-refresh"]);
 const noNet = (e, el) => flashTip(e, "本机不在内网：回到内网再操作", el);
@@ -340,6 +375,7 @@ document.addEventListener("keydown", e => {
   if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[data-sec],[data-pfold]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("click", e => {
+  if (POP_LOCK) setTimeout(() => popTapUnlock(0), 0);    // 点击已命中：本轮事件链结束后立即解除底栏/--kb 锁定并重新量位（#750）
   const fromBar = !!e.target.closest?.("#side, #tabbar, #more, #projpop");
   const hb = e.target.closest?.("[data-help]");
   if (hb) { e.preventDefault(); e.stopPropagation(); return helpTipToggle(hb); }
@@ -483,8 +519,9 @@ document.addEventListener("click", e => {
   if (fm && LANOFF() && fm.dataset.fman === "go") return noNet(e, fm);
   if (fm) { if (!fm.disabled) manageAct(fm.dataset.fman, fm.dataset); return; }
   const fo = e.target.closest?.("[data-fop]");
-  if (fo && LANOFF() && NONET.has(fo.dataset.fop)) return noNet(e, fo);
+  if (fo && LANOFF() && NONET.has(fo.dataset.fop)) { if (fo.type === "submit") e.preventDefault(); return noNet(e, fo); }
   if (fo) {
+    if (fo.type === "submit" && fo.closest?.("[data-fop-form]")) e.preventDefault();
     if (fo.disabled) return;
     const d = fo.dataset, body = d.id || d.kind || d.pool || d.name || d.place ? {ids: d.id ? [d.id] : undefined, kind: d.kind, pool: d.pool, name: d.name, place: d.place} : undefined;
     fo.disabled = true; fopAct(d.fop, body); return;
@@ -516,10 +553,15 @@ document.addEventListener("click", e => {
   const a = e.target.closest?.('a[href^="#/"]');          // 页内链接都经 nav；⌘、Ctrl、Shift 点照常在新标签页、新窗口打开
   if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); nav(a.getAttribute("href"), fromBar); }
 });
+// 手机端 .pop 输入聚焦时按下弹窗内按钮：mousedown 阻止提前抢焦，pointerdown 起短时锁定底栏与 --kb，确保第一下 click 不因位移被吞（#750）
+document.addEventListener("mousedown", e => {
+  if (isPopTapAct(e.target)) e.preventDefault();
+});
 // 手机端长按底栏任意项（500ms）直接打开「更多」并进入底栏编辑态
 let LP_T = 0, LP_X = 0, LP_Y = 0, LP_FIRED = false;
 const lpClear = () => { if (LP_T) { clearTimeout(LP_T); LP_T = 0; } };
 document.addEventListener("pointerdown", e => {
+  if (isPopTapAct(e.target)) popTapLock();
   const tb = e.target.closest?.("#tabbar .tb");
   if (!tb || (e.button != null && e.button !== 0)) return;
   lpClear(); LP_FIRED = false; LP_X = e.clientX || 0; LP_Y = e.clientY || 0;
@@ -528,8 +570,8 @@ document.addEventListener("pointerdown", e => {
 document.addEventListener("pointermove", e => {
   if (LP_T && (Math.abs((e.clientX || 0) - LP_X) > 10 || Math.abs((e.clientY || 0) - LP_Y) > 10)) lpClear();
 });
-document.addEventListener("pointerup", lpClear);
-document.addEventListener("pointercancel", lpClear);
+document.addEventListener("pointerup", () => { lpClear(); popTapUnlock(350); });
+document.addEventListener("pointercancel", () => { lpClear(); popTapUnlock(350); });
 document.addEventListener("error", e => {
   const img = e.target;
   if (!img || img.tagName !== "IMG" || !img.classList?.contains("av-img")) return;
@@ -538,7 +580,14 @@ document.addEventListener("error", e => {
   p.classList.remove("has-av");
   img.replaceWith(document.createTextNode(img.dataset.avfb || "?"));
 }, true);
-document.addEventListener("submit", e => {                // 账号表单（回车也能提交；浏览器的口令管理认得出）
+document.addEventListener("submit", e => {                // 账号表单与验证码表单（支持手机键盘「前往/完成」直接提交，#750）
+  const fopF = e.target.closest?.("[data-fop-form]");
+  if (fopF) {
+    e.preventDefault();
+    const act = fopF.dataset.fopForm;
+    if (LANOFF() && NONET.has(act)) return noNet(e, fopF);
+    return fopAct(act);
+  }
   const f = e.target.closest?.("[data-accf]");
   if (!f) return;
   e.preventDefault();

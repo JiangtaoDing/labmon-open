@@ -881,8 +881,33 @@ function borrowSec(x) {
 // 宽屏：弹窗超出所在区域（抽屉、主内容区，再与视口取交）左右边时 fitPops 往回挪。窄屏（≤860）弹窗贴在屏幕底部（CSS 定 position: fixed），fitPops 只量软键盘
 // 占掉的高度（--kb）与看得见的高度（--vvh），弹窗随之上移、变矮，确认键不被键盘挡住
 let POP = null;    // 开着的弹窗 {k: 哪种, id: 哪台, ack: 勾了「可以中断」}；借用表单的输入也记在这里
+let POP_LOCK = false, POP_LOCK_T = 0;   // 移动端 .pop 输入聚焦时按下弹窗内按钮：短时锁定底栏与 --kb，防第一下 click 因失焦位移被吞（#750）
+const POP_IN_SEL = "input:not([type=checkbox]):not([type=radio]), textarea";
+const POP_ACT_SEL = '.pop button, .pop [data-fop], .pop [data-pop-x], .pop [data-when], .pop [role="button"]';
+function isPopTapAct(target) {
+  const ae = document.activeElement, p = ae?.closest?.(".pop");
+  if (!p || !ae.matches?.(POP_IN_SEL)) return false;
+  const act = target?.closest?.(POP_ACT_SEL);
+  return !!(act && act !== ae && act.closest(".pop") === p);
+}
+function popTapLock() {
+  POP_LOCK = true;
+  if (POP_LOCK_T) { clearTimeout(POP_LOCK_T); POP_LOCK_T = 0; }
+  document.body?.classList?.add("pop-tap-lock");
+}
+function popTapUnlock(delay = 0, refit = true) {
+  if (POP_LOCK_T) { clearTimeout(POP_LOCK_T); POP_LOCK_T = 0; }
+  if (!POP_LOCK) return;
+  const done = () => {
+    POP_LOCK = false; POP_LOCK_T = 0;
+    document.body?.classList?.remove("pop-tap-lock");
+    if (refit) fitPops();
+  };
+  if (delay > 0) POP_LOCK_T = setTimeout(done, delay);
+  else done();
+}
 const popIs = (k, id) => POP?.k === k && POP.id === id;
-function popClose() { POP = null; if (FCAP?.pop) FCAP = null; }      // 弹窗里取的验证码随弹窗作废（批量续租抽屉里验证码的「取消」同样经它）
+function popClose() { POP = null; if (FCAP?.pop) FCAP = null; popTapUnlock(0, false); }      // 弹窗里取的验证码随弹窗作废（批量续租抽屉里验证码的「取消」同样经它）
 function popToggle(k, id, extra = {}) { const same = popIs(k, id); popClose(); if (!same) POP = {k, id, ack: false, ...extra}; }   // 再点一下收起
 const popX = `<button type="button" class="btn" data-fop="popx" data-pop-x>取消</button>`;
 const popConfirm = (btn, open, body, go, keep = false) => `<div class="popw">${btn}${open ? `<div class="pop${keep ? " keep" : ""}" role="dialog">${body}${go == null ? "" : `<div class="pop-b">${go}${popX}</div>`}</div>` : ""}</div>`;
@@ -968,6 +993,7 @@ function opPop(k, x, btn, ask, go) {
   return popConfirm(btn, open, !open ? "" : cap ? capBox() : ask(), cap ? null : open ? go() : "", cap);
 }
 function fitPops() {
+  if (POP_LOCK) return;                                            // 手指正按在 .pop 按钮上：暂缓更新 --kb 与位置，等 click 触发或抬手解锁后再量（#750）
   const vv = window.visualViewport, root = document.documentElement.style;
   if (vv) { root.setProperty("--kb", `${Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop))}px`); root.setProperty("--vvh", `${Math.round(vv.height)}px`); }
   for (const p of document.querySelectorAll(".pop")) {

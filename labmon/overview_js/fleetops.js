@@ -220,13 +220,13 @@ async function fopAct(act, body) {
   if (!POP) whenBlur();                                            // 借来用、改约定的弹窗关了：时刻控件同样失焦
   render(false);
 }
-const fopBtn = (act, text, cls = "", hint = "") => `<button class="btn ${cls}" data-fop="${act}" ${hint ? tip(hint) : ""}>${text}</button>`;
+const fopBtn = (act, text, cls = "", hint = "", type = "button") => `<button type="${type}" class="btn ${cls}" data-fop="${act}" ${hint ? tip(hint) : ""}>${text}</button>`;
 const capBox = () => {
   const pure = FCAP.next.act === "login";
-  return `<div class="rn-note">${pure ? "补登平台（仅刷新登录态，不触发续租或关机）" : `登录平台后${esc(opName(FCAP.next.act))}`}。<span class="sm mut">同一账号只保留一个登录：网页上正在用这个账号的人会被顶下线。</span></div>
+  return `<form method="post" data-fop-form="go"><div class="rn-note">${pure ? "补登平台（仅刷新登录态，不触发续租或关机）" : `登录平台后${esc(opName(FCAP.next.act))}`}。<span class="sm mut">同一账号只保留一个登录：网页上正在用这个账号的人会被顶下线。</span></div>
   <div class="rn"><span class="cap-code" data-fop="newcode" ${tip("看不清或过期了：点一下换一张")}>${esc(FCAP.code)}</span>
   <input id="fcapin" class="cap-in" autocomplete="off" spellcheck="false" placeholder="输入验证码" value="${esc(FCAP.input || "")}">
-  ${fopBtn("go", pure ? "登录" : "登录并开始", "pri")}${FCAP.pop ? popX : fopBtn("close", "取消")}<span id="capage" class="sm mut">${capAge()}</span></div>${FCAP.err ? `<div class="rn-err">${esc(FCAP.err)}</div>` : ""}`;
+  ${fopBtn("go", pure ? "登录" : "登录并开始", "pri", "", "submit")}${FCAP.pop ? popX : fopBtn("close", "取消")}<span id="capage" class="sm mut">${capAge()}</span></div>${FCAP.err ? `<div class="rn-err">${esc(FCAP.err)}</div>` : ""}</form>`;
 };
 // 单台按期「本期不续」豁免（#319）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页共用
 const skipInfo = x => { const r = x?.lease_end ? fops().auto_renew?.skip?.[x.id] : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };

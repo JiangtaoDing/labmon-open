@@ -377,7 +377,8 @@ function home() {
       + `<div><button class="lnk sm" type="button" data-alexp aria-expanded="${!fold}">${fold ? `展开其余 ${items.length - 5} 条告警 ▾` : "收起告警 ▴"}</button></div>` : "";
     s += `<div class="alerts">${head}${extra}</div>`;
   }
-  const addExtBtn = LIVE && ME && (ME.admin ? canOps() : ME.write) ? `<span class="sp"></span><button class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "";
+  const addExtBtn = LIVE && ME && (ME.admin ? canOps() : ME.write) ? `<button class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "";
+  const hostHdRight = [homeSessionPill(), addExtBtn].filter(Boolean).join("");
   // 只有在线的临时实例是主机；刚结束的（关掉开不回来）只在卡片墙下面留一段记录（#677，快照 ephemeral_ended）
   const endedEphs = D.ephemeral_ended || [], mainHosts = D.hosts || [];
   const sharedDk = sharedParts();
@@ -411,7 +412,7 @@ function home() {
     }
     s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
   }
-  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 10 分钟利用率；点击卡片看详情")}>点卡片看详情</span>${addExtBtn}</div>` +
+  s += `<div class="card"><div class="chd wrap"><b>主机</b><span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 10 分钟利用率；点击卡片看详情")}>点卡片看详情</span>${hostHdRight ? `<span class="sp"></span>${hostHdRight}` : ""}</div>` +
     (hostWallHtml || `<div class="empty">${endedEphs.length
       ? "当前没有在线主机（下方是刚结束的临时实例记录）。"
       : selfView
