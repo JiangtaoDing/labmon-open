@@ -54,7 +54,8 @@
      - **混合任务显式收尾阶段（防 `gpu_idle` 误报）**：GPU 训练结束后若需 10–15 分钟多核 CPU 核验或打大单包，在脚本进入收尾前于日志行首打印 `PHASE postprocess`（统一 worker 与 `attach`/`track`/`relay` 均自动解析透传），20 分钟硬上限内豁免 `gpu_idle` 并暂停 `noprogress`（超时立刻恢复告警防忘切回空烧；切回训练打印 `PHASE running`；绝不因高 CPU / `PROGRESS` 自动压制 `gpu_idle`）。
    - **兜底模式（非统一 worker）**：
      - 补挂已在跑的单进程：`labmon colab launch -s <会话> attach --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> [--unassign]`（自然退出一律报 `rc=0`，成败核产物/日志；不支持 `queue`/`pause`）；
-     - 纯内网看板远端连不通时：用 `labmon colab launch -s <会话> -- <裸命令>` 脱离启动后，本机后台跑 `labmon colab relay --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> --stop-vm`（中继自带短 exec，无需另跑 `keepalive`；默认 `--probe-timeout 30`、首轮探活至少 45s 且遇瞬时网络失败自动短退避重试，未显式传 `--ttl` 时按 `--interval` 与 `--probe-timeout` 自动保底，上限 600s）。`colab relay` 仅用于无法走公网推模式的轻量单进程附着，受限于非子进程无退出码且遵循单执行器原则，不提供 `--stop-vm-on-success` 或原地热切新 PID；需要失败宽限、留盘抢救或多任务队列时，统一使用主力模式 `labmon colab launch worker`（`--fail-grace` / `--keep-vm`）。
+     - 纯内网看板远端连不通时：用 `labmon colab launch -s <会话> -- <裸命令>` 脱离启动后，本机后台跑 `labmon colab relay --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <任务名> --stop-vm`（中继自带短 exec，无需另跑 `keepalive`；默认 `--probe-timeout 30`、首轮探活至少 45s 且遇瞬时网络失败自动短退避重试，未显式传 `--ttl` 时按 `--interval` 与 `--probe-timeout` 自动保底，上限 600s）。`colab relay` 仅用于无法走公网推模式的轻量单进程附着，受限于非子进程无退出码且遵循单执行器原则，不提供 `--stop-vm-on-success` 或原地热切新 PID；需要失败宽限、留盘抢救或多任务队列时，统一使用主力模式 `labmon colab launch worker`（`--fail-grace` / `--keep-vm`）；
+     - `--log` 仅追读单个主日志文件（`attach --log` 与 `relay --log` 同理）：若用自写并发包装脚本将子进程输出分流到独立子日志，主进程须定期向 `--log` 主日志汇总打印累计 `PROGRESS k/N`（及 `PHASE`）并 flush，避免主日志长期静默触发 `log_silent` / `noprogress` 误判与 ETA 失真。
 5. **收尾、远程停机与清理**：
    - 24h 参考上限前（满 22h 报 `host_expiring:`）：确认 checkpoint 已原子同步至 Drive，脚本循环内可调 `labmon_ephemeral.remaining_seconds(max_hours=24.0)` 提前换实例。
    - 网页「停止实例」在统一 worker 模式下经长轮询秒级排空并优雅终止在跑任务，随后自动调用 `runtime.unassign()`；推模式兜底（`attach`/`track`）在下次心跳（≤ 30s）触发同样链路。
