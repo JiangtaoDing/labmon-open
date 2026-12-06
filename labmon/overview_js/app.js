@@ -407,11 +407,11 @@ document.addEventListener("click", e => {
     e.preventDefault();
     if (tbp.dataset.tbproj === "close") { PROJ_POP = false; return drawNav(); }
     const ps = D.projects || [];
-    if (!ps.length) { PROJ_POP = false; drawNav(); flashTip(e, "暂无可见项目", tbp); return nav("#/", true); }
     if (ps.length === 1) { PROJ_POP = false; MORE = false; MORE_EDIT = false; drawNav(); return nav(`#/p/${encodeURIComponent(ps[0].id)}`, true); }
     MORE = false; MORE_EDIT = false; PROJ_POP = !PROJ_POP; return drawNav();
   }
   if (PROJ_POP && e.target.closest?.("#projpop a")) { PROJ_POP = false; drawNav(); }
+  if (e.target.closest?.("[data-mhosts]")) { e.preventDefault(); MORE_HOSTS_ALL = !MORE_HOSTS_ALL; return drawNav(); }
   if (e.target.closest?.("[data-more]")) { e.preventDefault(); PROJ_POP = false; MORE = !MORE; if (!MORE) { MORE_EDIT = false; MORE_ERR = ""; } return drawNav(); }      // 窄屏底栏的「更多」
   if (MORE && e.target.closest?.("#tabbar a, #more a")) { MORE = false; MORE_EDIT = false; MORE_ERR = ""; drawNav(); }                  // 点了一项：收起面板（同一页不触发换页，这里先收）
   if (PROJ_POP && !e.target.closest?.("#projpop, [data-tbproj]")) { PROJ_POP = false; drawNav(); }

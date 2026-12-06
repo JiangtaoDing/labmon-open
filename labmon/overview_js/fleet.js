@@ -751,12 +751,12 @@ function fleetPage() {
       <td class="sm" ${tip((w.chain || []).join("\n"))}>${esc(w.label)}${(w.names || []).length ? nameSum(w.names) : ""}</td><td class="r">${mb2g(w.mb)} GiB</td><td class="sm"><code>${esc(w.cwd || "—")}</code></td></tr>`).join("")}</table></div></div>`;
   return s;
 }
-// 页内选项卡仅用于「SCM 平台（#/fleet）」与「共享盘（#/fleet/disk）」互切；独立主机 / Colab / 人员与账号由侧边栏直达，顶栏不重复展示跨页选项卡
+// 页内选项卡仅用于管理员在「SCM 平台（#/fleet）」与「共享盘（#/fleet/disk）」互切；普通用户共享盘统一放侧栏外层，顶栏不挂平台服务器 Tab（#766）
 function fleetTabs(tab) {
   if (tab !== "slots" && tab !== "disk") return "";
+  if (LIVE && ME && !ME.admin) return "";
   const F = D.fleet, K = D.disk;
-  const selfView = LIVE && ME && !ME.admin;
-  const hasScm = selfView ? !!(F && !F.error && (F.servers.length + F.mine.length > 0)) : !!F;
+  const hasScm = !!F;
   const diskCt = K?.df ? `<span class="ct${(K.alerts || []).some(a => a.notify) ? " bad" : ""}" ${tip(`已用 ${GB(K.df.used)} / ${GB(K.df.total)} GiB`)}>${Math.round(100 * K.df.used / K.df.total)}%</span>` : "";
   const tabs = [];
   if (hasScm) tabs.push(["slots", "服务器", F && !F.error ? `<span class="ct">${F.servers.length + F.mine.length}</span>` : ""]);

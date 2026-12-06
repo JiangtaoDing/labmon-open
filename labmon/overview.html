@@ -73,9 +73,12 @@ a, button, summary, [role="button"], [tabindex], [data-go], [data-drw], [data-jo
 .av { width: 22px; height: 22px; border-radius: 5px; flex: none; display: flex; align-items: center; justify-content: center;
       font-size: 10.5px; font-weight: 700; letter-spacing: -.02em; }
 .nav .ab { display: none; }
-.sfoot { margin-top: auto; border-top: 1px solid var(--side-line); padding: 4px 0; }
+.sfoot { margin-top: auto; border-top: 1px solid var(--side-line); padding: 6px 0; display: flex; flex-direction: column; gap: 2px; }
 .sfoot .nav { color: var(--side-mut); font: inherit; width: calc(100% - 12px); border: 0; background: transparent; text-align: left; }
 .sfoot .nav:hover { color: var(--side-fg); background: var(--side-on); }
+.sfoot .nav.help-nav { color: var(--side-fg); background: color-mix(in srgb, var(--accent) 14%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--side-line)); }
+.sfoot .nav.help-nav .ico { color: color-mix(in srgb, var(--accent) 70%, #fff); }
+.sfoot .nav.help-nav:hover, .sfoot .nav.help-nav.on { background: color-mix(in srgb, var(--accent) 24%, transparent); border-color: color-mix(in srgb, var(--accent) 45%, var(--side-line)); color: #fff; }
 #side :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 #side, #main { transition: width .15s; }
 /* 收起：只留图标与项目色块，悬停看全名 */
@@ -1192,6 +1195,9 @@ body:has(:is(input:not([type=checkbox]):not([type=radio]), textarea):focus) #tab
 .pp-list { display: flex; flex-direction: column; padding-top: 4px; }
 .pp-row { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 6px 10px; border-radius: 10px; color: var(--fg); font-size: 14px; }
 .pp-row.on { background: var(--soft); font-weight: 600; color: var(--accent); }
+.pp-empty { padding: 10px 10px 6px; text-align: center; }
+.pp-add { margin-top: 4px; border-top: 1px solid var(--line); border-radius: 0 0 10px 10px; color: var(--accent); font-weight: 600; }
+.pp-add .ico { width: 16px; height: 16px; flex: none; }
 .pp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 「更多」：从底部滑出，按侧栏的分组排成卡片；底栏仍在它上面，可直接切换 */
 #more { position: fixed; inset: 0; z-index: 6; }
@@ -1204,6 +1210,14 @@ body:has(:is(input:not([type=checkbox]):not([type=radio]), textarea):focus) #tab
 body.more-open { overflow: hidden; }
 .mhd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 2px 2px; font-size: 15px; }
 .mhd-acts { display: flex; align-items: center; gap: 6px; }
+.mquick { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.mquick.single { grid-template-columns: 1fr; }
+.mq-item { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; color: var(--fg); }
+.mq-item:active, .mq-item.on { background: var(--soft); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.mq-item .mt b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mmore-tgl { width: 100%; border: 0; background: transparent; text-align: left; font: inherit; cursor: pointer; min-height: 46px; }
+.mmore-tgl .mt b { color: var(--accent); font-size: 13.5px; }
+.mmore-tgl[aria-expanded="true"] > .ico { transform: rotate(180deg); }
 .tbed-slots { padding: 8px; display: flex; flex-direction: column; gap: 6px; }
 .tbed-slot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 10px; background: var(--soft); }
 .tbed-slot.locked { opacity: .65; }

@@ -112,32 +112,32 @@ module.exports = function register(ctx) {
     has(ovHtml, ".tb.tb-more", "overview.html 须为稍窄「更多」定义 .tb.tb-more");
     has(ovHtml, 'id="projpop"', "overview.html 须包含底栏多项目浮层容器 #projpop");
 
-    // 1. 管理员默认 4 主 + 1 窄更多：总览 / 项目 / 平台 / Colab + 更多
+    // 1. 管理员（OV 有池）默认 4 主 + 1 窄更多：总览 / 项目 / 平台 / 算力池 + 更多（#766）
     const A = accCtx(OV, ADMIN_ME, "#/");
     page(A, "#/");
     const aBar = el(A, "tabbar").innerHTML;
     clean(aBar, "#448 管理员手机底栏");
-    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>平台</span>", "<span>Colab</span>", "<span>更多</span>"]) {
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>平台</span>", "<span>算力池</span>", "<span>更多</span>"]) {
       has(aBar, lbl, `管理员默认底栏应包含 ${lbl}`);
     }
     has(aBar, 'class="tb tb-more"', "最右「更多」应使用稍窄样式 .tb-more");
     ok((aBar.match(/class="tb\b/g) || []).length === 5, "管理员默认底栏应为 4 主 + 1 更多共 5 格");
 
-    // 2. 普通用户默认 4 主 + 1 窄更多：总览 / 项目 / Colab / 我的 + 更多
+    // 2. 普通用户（OVU 无 Colab、无池、有共享盘）默认 4 主 + 1 窄更多：总览 / 项目 / 共享盘 / 我的 + 更多（#766）
     const U = accCtx(OVU, OWNER_ME, "#/");
     page(U, "#/");
     const uBar = el(U, "tabbar").innerHTML;
     clean(uBar, "#448 普通用户手机底栏");
-    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>Colab</span>", "<span>我的</span>", "<span>更多</span>"]) {
+    for (const lbl of ["<span>总览</span>", "<span>项目</span>", "<span>共享盘</span>", "<span>我的</span>", "<span>更多</span>"]) {
       has(uBar, lbl, `普通用户默认底栏应包含 ${lbl}`);
     }
     ok(!uBar.includes("人员"), "普通用户底栏不得出现人员与账号");
 
-    // 3. 「项目」多项目浮层（管理员有 2 个项目）与单项目直达（普通用户有 1 个项目）
+    // 3. 「项目」多项目浮层（管理员有 2 个项目，含底部 + 新项目）与单项目直达（普通用户有 1 个项目）
     run(A, `PROJ_POP = true; drawNav();`);
     const pp = el(A, "projpop").innerHTML;
     clean(pp, "#448 多项目浮层");
-    has(pp, "选择项目"); has(pp, 'href="#/p/proj-a"'); has(pp, 'href="#/p/proj-b"');
+    has(pp, "选择项目"); has(pp, 'href="#/p/proj-a"'); has(pp, 'href="#/p/proj-b"'); has(pp, 'href="#/project/new"');
     ok(run(U, `tabbarCatalog(route()).find(x => x.id === "projects").href`) === "#/p/proj-a", "单可见项目时「项目」槽位应直达该项目");
 
     // 4. 编辑底栏：进入编辑态、增删、满 4 提示、调序、持久化、恢复默认
@@ -146,15 +146,15 @@ module.exports = function register(ctx) {
     clean(ed0, "#448 底栏编辑态");
     has(ed0, "编辑底栏"); has(ed0, "恢复默认"); has(ed0, "完成"); has(ed0, "固定");
     // 满 4 个时再加入应提示
-    run(A, `tabbarEditAct("toggle", "pool")`);
+    run(A, `tabbarEditAct("toggle", "fleet:colab")`);
     has(el(A, "morep").innerHTML, "底栏最多放 4 项");
-    // 移出 fleet:slots，加入 pool，左移 pool 调序
+    // 移出 fleet:slots，加入 fleet:colab，左移 fleet:colab 调序
     run(A, `tabbarEditAct("rm", "fleet:slots")`);
-    run(A, `tabbarEditAct("toggle", "pool")`);
-    run(A, `tabbarEditAct("left", "pool")`);
+    run(A, `tabbarEditAct("toggle", "fleet:colab")`);
+    run(A, `tabbarEditAct("left", "fleet:colab")`);
     const saved = run(A, `ST.get(tabbarKey())`);
-    ok(JSON.stringify(saved) === JSON.stringify(["home", "projects", "pool", "fleet:colab"]), "调序与增删结果应持久化进 ST：" + JSON.stringify(saved));
-    has(el(A, "tabbar").innerHTML, "<span>算力池</span>");
+    ok(JSON.stringify(saved) === JSON.stringify(["home", "projects", "fleet:colab", "pool"]), "调序与增删结果应持久化进 ST：" + JSON.stringify(saved));
+    has(el(A, "tabbar").innerHTML, "<span>Colab</span>");
     // 恢复默认
     run(A, `tabbarEditAct("reset")`);
     ok(run(A, `ST.get(tabbarKey())`) === null, "恢复默认应清空自定义槽位");
@@ -163,7 +163,7 @@ module.exports = function register(ctx) {
     // 5. 越权/失效槽位自动过滤：普通用户若本地存了 fleet:people 与已删除项目，渲染时自动剔除；全失效则回退默认
     run(U, `ST.set(tabbarKey(), ["fleet:people", "p:deleted-proj", "host:gone"])`);
     const uFallback = run(U, `tabbarSlots(route()).ids`);
-    ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "fleet:colab", "me"]), "失效或越权槽位应自动过滤并回退默认：" + JSON.stringify(uFallback));
+    ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "fleet:disk", "me"]), "失效或越权槽位应自动过滤并回退默认：" + JSON.stringify(uFallback));
 
     // 6. Codex P1 回归：tabbarCatalog 必须直接复用 navModel 的主机状态（lan_off=true 且保留旧 worker_up=true 时必须显示「本机不在内网」而非「运行中」）
     const SLan = JSON.parse(JSON.stringify(OV));
@@ -278,5 +278,114 @@ module.exports = function register(ctx) {
     run(P, `window.frameElement = {getBoundingClientRect: () => ({top: -1000})}; window.parent = {innerHeight: 800}; innerHeight = 3000;`);
     const band = run(P, `JSON.stringify(tlBand({getBoundingClientRect: () => ({top: 600})}))`);
     ok(band === "[280,1320]", "拖着时画的是外层露出来的那段上下各多 120：" + band);
+  });
+
+  t("mobile", "#766 统一共享盘入口、桌面侧栏减负、手机默认底栏自适应、「更多」顶部横栏与主机折叠、项目浮层 + 新项目", () => {
+    const {OVU, OVUM, OVUP, ADMIN_ME, OWNER_ME, accCtx, side, clickOn} = ctx;
+
+    // 1. 统一共享盘入口：管理员仅在平台服务器页内 fleetTabs 保留共享盘，外层侧栏/更多/底栏候选无重复
+    const A = accCtx(OV, ADMIN_ME, "#/fleet");
+    page(A, "#/fleet");
+    const aSide = side(A);
+    ok(!aSide.includes('href="#/fleet/disk"'), "管理员侧栏外层不应重复展示独立共享盘入口");
+    const aMore = run(A, `morePanel(route())`);
+    ok(!aMore.includes('href="#/fleet/disk"'), "管理员「更多」菜单不应重复展示共享盘入口");
+    ok(!run(A, `tabbarCatalog(route()).some(x => x.id === "fleet:disk")`), "管理员底栏候选不应重复列入 fleet:disk");
+    has(el(A, "top").innerHTML, 'href="#/fleet/disk"', "管理员平台服务器页顶栏 fleetTabs 应保留共享盘入口");
+    page(A, "#/fleet/disk");
+    has(el(A, "top").innerHTML, 'href="#/fleet"', "管理员共享盘页顶栏 fleetTabs 应保留返回服务器 Tab");
+
+    // 2. 统一共享盘入口：普通用户无论名下有无平台服务器，均在侧栏外层唯一展示共享盘，且顶栏不挂 fleetTabs
+    const uWithSrv = clone(OVUM);
+    uWithSrv.disk = clone(OVU.disk);
+    const UM = accCtx(uWithSrv, {...OWNER_ME, fleet_person: "张三"}, "#/fleet");
+    page(UM, "#/fleet");
+    const umSide = side(UM);
+    has(umSide, 'href="#/fleet"', "普通用户名下有平台服务器时侧栏应显示平台服务器");
+    has(umSide, 'href="#/fleet/disk"', "普通用户名下有平台服务器时侧栏外层也应唯一保留共享盘");
+    ok(!el(UM, "top").innerHTML.includes("ftabs"), "普通用户平台服务器页顶栏不应挂 fleetTabs");
+    page(UM, "#/fleet/disk");
+    ok(!el(UM, "top").innerHTML.includes("ftabs"), "普通用户共享盘页顶栏不应挂 fleetTabs");
+    const umMore = run(UM, `morePanel(route())`);
+    ok((umMore.match(/href="#\/fleet\/disk"/g) || []).length === 1, "普通用户「更多」菜单共享盘应恰好出现 1 次");
+    ok(run(UM, `tabbarCatalog(route()).filter(x => x.id === "fleet:disk").length`) === 1, "普通用户底栏候选 fleet:disk 应恰好出现 1 次");
+
+    // 3. 桌面侧边栏优化：分组计数清空、「记录」下移至接入与管理末尾、底部显眼「使用说明」入口
+    has(aSide, 'data-sec="manage"');
+    ok(/data-sec="manage"[^>]*>[\s\S]*?<span class="ct"><\/span>/.test(aSide), "「接入与管理」分组标题旁计数应为空");
+    const top1Match = aSide.match(/<div class="top1">([\s\S]*?)<\/div>/);
+    ok(top1Match && !top1Match[1].includes('href="#/log"'), "「记录」应从顶部 .top1 黄金区下移");
+    has(aSide, 'href="#/log"', "侧栏「接入与管理」区应保留「记录」入口");
+    const logItem = run(A, `navModel(route()).secs.find(g => g.id === "manage").items.find(x => x.k === "log")`);
+    ok(logItem && logItem.sub === "系统事件", "「记录」应位于接入与管理区且副说明为「系统事件」");
+    has(aSide, 'class="sfoot"');
+    has(aSide, 'help-nav');
+    has(aSide, 'href="#/help"');
+    has(aSide, "使用说明");
+
+    // 4. 手机默认底栏按需分配
+    // 4a. 管理员无池（OVS）：home / projects / fleet:slots / me
+    const ANoPool = accCtx(OVS, ADMIN_ME, "#/");
+    ok(JSON.stringify(run(ANoPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "fleet:slots", "me"]), "管理员无池时默认底栏应为 home/projects/fleet:slots/me");
+    // 4b. 普通用户有 Colab 数据：home / projects / fleet:colab / me
+    const uColabSnap = clone(OVU);
+    uColabSnap.my_colab = {balance: 42.5, updated: NOW};
+    const UColab = accCtx(uColabSnap, OWNER_ME, "#/");
+    ok(JSON.stringify(run(UColab, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "fleet:colab", "me"]), "普通用户有 Colab 数据时默认底栏应优先展示 Colab");
+    // 4c. 普通用户无 Colab、有池（OVUP）：home / projects / pool / me
+    const UPool = accCtx(OVUP, {...OWNER_ME, pools: ["pool"], pool_member: true}, "#/");
+    ok(JSON.stringify(run(UPool, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "pool", "me"]), "普通用户无 Colab 有池时默认底栏应给算力池");
+    // 4d. 普通用户无 Colab、无池、无共享盘：自然缩为 3 项（home / projects / me）
+    const uMinSnap = clone(OVU);
+    uMinSnap.disk = null;
+    const UMin = accCtx(uMinSnap, OWNER_ME, "#/");
+    ok(JSON.stringify(run(UMin, `tabbarSlots(route()).ids`)) === JSON.stringify(["home", "projects", "me"]), "普通用户无 Colab 无池无共享盘时默认底栏应缩为 3 项");
+
+    // 5. 手机「更多」菜单顶部紧凑横栏 + 主机超过 4 台折叠与原地展开/收起
+    const multiSnap = clone(OV);
+    const baseH = multiSnap.hosts[0];
+    multiSnap.hosts = Array.from({length: 6}, (_, i) => ({...clone(baseH), id: `srv-m${i + 1}`, label: `主机 M${i + 1}`}));
+    const AM = accCtx(multiSnap, ADMIN_ME, "#/");
+    page(AM, "#/");
+    run(AM, `MORE = true; drawNav();`);
+    const m0 = el(AM, "morep").innerHTML;
+    clean(m0, "#766 手机更多面板（折叠态）");
+    has(m0, 'class="mquick"', "「更多」菜单顶部应渲染紧凑横栏 .mquick");
+    ok(m0.indexOf('class="mquick"') < m0.indexOf("工作台"), "「我的账号 + 使用说明」横栏应位于工作台上方");
+    has(m0, 'href="#/me"');
+    has(m0, 'href="#/help"');
+    ok((m0.match(/href="#\/help"/g) || []).length === 1, "「使用说明」在「更多」面板中不应底部重复");
+    has(m0, "主机 M4");
+    ok(!m0.includes("主机 M5"), "超过 4 台主机时默认只展示前 4 台");
+    has(m0, 'data-mhosts="1"');
+    has(m0, "展开全部 6 台主机");
+    // 点击展开：原地展示全部 6 台且不关闭「更多」面板
+    clickOn(AM, "[data-mhosts]", {mhosts: "1"});
+    ok(run(AM, `MORE`) === true, "点击展开主机列表不应关闭「更多」面板");
+    const m1 = el(AM, "morep").innerHTML;
+    has(m1, "主机 M6");
+    has(m1, "收起");
+    // 再点收起
+    clickOn(AM, "[data-mhosts]", {mhosts: "1"});
+    ok(!el(AM, "morep").innerHTML.includes("主机 M5"), "点击收起后应回到仅展示前 4 台");
+
+    // 6. 手机底栏「项目」弹出浮层：0 个项目也能弹出含「暂无项目 + 新项目」；只读用户不显示新项目
+    const zeroSnap = clone(OVU);
+    zeroSnap.projects = [];
+    const UZ = accCtx(zeroSnap, OWNER_ME, "#/");
+    page(UZ, "#/");
+    clickOn(UZ, "[data-tbproj]", {tbproj: "tap"});
+    ok(run(UZ, `PROJ_POP`) === true, "0 个项目点击底栏「项目」应弹出浮层");
+    const zp = el(UZ, "projpop").innerHTML;
+    clean(zp, "#766 0 项目浮层（有写权限）");
+    has(zp, "暂无项目");
+    has(zp, 'href="#/project/new"');
+    has(zp, "新项目");
+    const UZR = accCtx(zeroSnap, {...OWNER_ME, write: false, scopes: ["read"]}, "#/");
+    page(UZR, "#/");
+    clickOn(UZR, "[data-tbproj]", {tbproj: "tap"});
+    const zrp = el(UZR, "projpop").innerHTML;
+    has(zrp, "暂无项目");
+    ok(!zrp.includes('href="#/project/new"'), "只读用户 0 项目浮层不应显示新项目入口");
   });
 };
