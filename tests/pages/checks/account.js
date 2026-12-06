@@ -1257,37 +1257,72 @@ module.exports = function register(ctx) {
     has(hpA, "worker 日志");
   });
 
-  t("auth", "#736 U3b Q15/Q16：AI 优先接入主机抽屉、首页引导两步与自动收起、两处常驻「+ 新项目」按钮与只读隔离", () => {
+  t("auth", "#736/#754：AI 优先接入主机抽屉两层精简选项与交互式提问、首页引导两步与自动收起、常驻新项目入口去双加号与只读隔离", () => {
     const A = accCtx(OV, ADMIN_ME);
-    // 1. aiOnboardPrompt 统一覆盖 setup / project / host 六类场景，绝不泄露凭据
-    const scenes = run(A, "AI_HOST_SCENES.map(s => s.id)");
-    ok(JSON.stringify(scenes) === JSON.stringify(["auto", "personal", "agent", "standalone", "pool", "colab"]), "AI_HOST_SCENES 场景不完整：" + JSON.stringify(scenes));
-    for (const sc of scenes) {
+    // 1. aiOnboardPrompt 统一覆盖 setup / project / host（auto + personal / server_temp / server_fixed），含交互式提问要求且绝不泄露凭据
+    const groups = run(A, "AI_HOST_GROUPS.map(s => s.id)");
+    const subTypes = run(A, "AI_SERVER_TYPES.map(s => s.id)");
+    const scenes = run(A, "Object.keys(AI_HOST_SCENES)");
+    ok(JSON.stringify(groups) === JSON.stringify(["personal", "server"]), "主选项应仅为 personal / server：" + JSON.stringify(groups));
+    ok(JSON.stringify(subTypes) === JSON.stringify(["server_temp", "server_fixed"]), "外部服务器子选项应仅为 server_temp / server_fixed：" + JSON.stringify(subTypes));
+    ok(JSON.stringify(scenes) === JSON.stringify(["personal", "server_temp", "server_fixed"]), "AI_HOST_SCENES 应仅含 3 种具体场景：" + JSON.stringify(scenes));
+    for (const sc of ["auto", ...scenes]) {
       const p = run(A, `aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: ${JSON.stringify(sc)}})`);
       ok(p.includes("https://board.example") && p.includes("labmon login") && p.includes("绝不要向我索要"), `场景 ${sc} 缺少关键安全与地址约束`);
+      ok(p.includes("逐项") && p.includes("交互式"), `场景 ${sc} 缺少交互式提问要求`);
       ok(!p.includes("本地 CA 公钥证书"), `公网场景 ${sc} 不应提本地 CA`);
       for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token="]) ok(!p.includes(bad), `场景 ${sc} 不得含敏感词 ${bad}`);
     }
-    has(run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "host", scene: "agent"})'), "本地 CA 公钥证书");
-    const stdP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "standalone"})');
-    has(stdP, "--until"); ok(!stdP.includes("--lease-until"), "外租到期参数应为 --until，不得写 --lease-until");
-    has(run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "colab"})'), "labmon colab sync");
+    has(run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "host", scene: "personal"})'), "本地 CA 公钥证书");
+    const persP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "personal"})');
+    has(persP, "不要让我一次性手填所有参数"); has(persP, "ext4"); has(persP, "--transport agent");
+    const tempP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "server_temp"})');
+    has(tempP, "不要让我一次性手填所有参数"); has(tempP, "--until"); ok(!tempP.includes("--lease-until"), "外租到期参数应为 --until，不得写 --lease-until");
+    const fixedP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "server_fixed"})');
+    has(fixedP, "不要让我一次性手填所有参数"); has(fixedP, "共享盘"); has(fixedP, "算力池");
     const projP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "project"})');
     has(projP, "labmon host list"); has(projP, "lab-experiments"); has(projP, "不在网页手动建项目");
 
-    // 2. 接入主机抽屉（#/ext/new）：默认展示 AI 一键提示词与场景切换，原有手动表单收入 <details data-extmanual> 默认收起
+    // 2. 接入主机抽屉（#/ext/new）：2 个主选项（默认个人电脑，不显示子选项）、Colab 改为轻提示、无旧 6 场景残留、原有手动表单默认收起
     const extNew = drw(A, "#/ext/new");
-    clean(extNew, "#736 #/ext/new AI 优先抽屉");
+    clean(extNew, "#754 #/ext/new AI 优先抽屉");
     has(extNew, "让 AI 帮你接入主机（推荐）");
     has(extNew, "复制给 AI 的接入提示词");
-    has(extNew, 'data-extseg="ai_scene"');
+    has(extNew, 'data-extseg="ai_group" data-val="personal"');
+    has(extNew, 'data-extseg="ai_group" data-val="server"');
+    has(extNew, ">个人电脑<");
+    has(extNew, ">外部服务器<");
+    ok(!extNew.includes('data-extseg="ai_server_type"'), "默认选个人电脑时不应展示外部服务器子选项");
+    ok(!extNew.includes('data-extseg="ai_scene"'), "不应残留旧 ai_scene 分段属性");
+    for (const oldLbl of ["自动识别", "免开 SSH（Agent）", "固定 / 外租独立机", "共享盘 / 算力池"]) {
+      ok(!extNew.includes(oldLbl), "不应残留旧 6 选项文案：" + oldLbl);
+    }
+    has(extNew, "Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入");
+    has(extNew, 'data-drw="#/colab">查看 Colab 额度</button>');
+    has(extNew, "ext4");
+    ok(run(A, 'EXT.form.transport === "agent" && EXT.form.platform_kind === "none"'), "首次打开默认个人电脑场景时手动表单应同步初始化为 agent + none");
     has(extNew, '<details class="dfold ext-manual-fold" data-extmanual>');
     ok(!extNew.includes('<details class="dfold ext-manual-fold" data-extmanual open>'), "新增接入主机时手动配置表单应默认收起");
-    // 切换场景（colab）实时更新提示词与说明
-    run(A, 'extSegAct("ai_scene", "colab")');
-    const extColab = el(A, "drwp").innerHTML;
-    has(extColab, "labmon colab launch");
-    has(extColab, "--scan-drive");
+    // 切换主选项到「外部服务器」：出现 2 个子选项且默认选中「临时租借（默认）」，提示词同步切为 server_temp 并联动手动表单
+    run(A, 'extSegAct("ai_group", "server")');
+    const extSrvTemp = el(A, "drwp").innerHTML;
+    has(extSrvTemp, 'data-extseg="ai_server_type" data-val="server_temp"');
+    has(extSrvTemp, 'data-extseg="ai_server_type" data-val="server_fixed"');
+    has(extSrvTemp, 'aria-checked="true" class="on" data-extseg="ai_server_type" data-val="server_temp"');
+    has(extSrvTemp, ">临时租借（默认）<");
+    has(extSrvTemp, ">固定服务器<");
+    has(extSrvTemp, "--until");
+    ok(run(A, 'EXT.form.transport === "ssh" && EXT.form.platform_kind === "other"'), "未手改时切到临时租借应联动 ssh + other");
+    // 切换子选项到「固定服务器」：提示词实时变为 server_fixed 并联动手动表单
+    run(A, 'extSegAct("ai_server_type", "server_fixed")');
+    const extSrvFixed = el(A, "drwp").innerHTML;
+    has(extSrvFixed, 'aria-checked="true" class="on" data-extseg="ai_server_type" data-val="server_fixed"');
+    has(extSrvFixed, "实验室共享盘主机");
+    ok(!extSrvFixed.includes("--until"), "切到固定服务器后提示词不应再含 --until");
+    ok(run(A, 'EXT.form.transport === "ssh" && EXT.form.platform_kind === "none"'), "未手改时切到固定服务器应联动 ssh + none");
+    // 手动修改表单后，再切回「个人电脑」不得覆盖用户草稿
+    run(A, 'extSegAct("platform_kind", "other"); extSegAct("ai_group", "personal")');
+    ok(run(A, 'EXT.form.platform_kind === "other" && EXT.form.transport === "ssh"'), "用户手改表单后切换 AI 选项不得覆盖草稿");
     // 手动展开后保持 open；编辑已有主机直接展示表单不折叠
     run(A, 'EXT.manualOpen = true; render(false);');
     has(el(A, "drwp").innerHTML, '<details class="dfold ext-manual-fold" data-extmanual open>', "手动展开后应保持展开");
@@ -1317,19 +1352,22 @@ module.exports = function register(ctx) {
     ok(!h1.includes('data-fold="guide" open>'), "页底轻量常驻入口默认收起不占首屏");
     has(h1, "复制接入主机 AI 提示词");
 
-    // 4. Q16 两处常驻「+ 新项目」按钮：总览项目表头 + 左侧栏项目分组末尾；点击打开轻量引导抽屉 #/project/new
+    // 4. Q16/#754 两处常驻新项目入口：总览项目表头（纯文字保留「+ 新项目」）+ 左侧栏项目分组末尾（已有 plus 图标，文案「新项目」避免双加号）
     for (const [label, C] of [["管理员", A], ["普通可写用户", U1]]) {
       const hm = page(C, "#/");
       const sd = el(C, "side").innerHTML;
       has(hm, 'data-drw="#/project/new">+ 新项目</button>', label + "总览项目表头缺少常驻「+ 新项目」");
-      has(sd, 'href="#/project/new"', label + "左侧栏项目分组末尾缺少「+ 新项目」");
-      has(sd, ">+ 新项目<", label + "左侧栏缺少「+ 新项目」文案");
+      has(sd, 'href="#/project/new"', label + "左侧栏项目分组末尾缺少新项目入口");
+      has(sd, ">新项目<", label + "左侧栏缺少「新项目」文案");
+      ok(!sd.includes(">+ 新项目<"), label + "左侧栏已有 plus 图标，不应出现重复「+ 新项目」");
       const projSec = run(C, 'navModel(route()).secs.find(g => g.id === "proj")');
-      ok(projSec.ct === run(C, "D.projects.length"), label + "侧栏项目计数不应把 + 新项目算进去");
-      ok(projSec.items.at(-1).href === "#/project/new", label + "+ 新项目应位于侧栏项目分组末尾");
+      ok(projSec.ct === run(C, "D.projects.length"), label + "侧栏项目计数不应把新项目入口算进去");
+      ok(projSec.items.at(-1).href === "#/project/new", label + "新项目入口应位于侧栏项目分组末尾");
     }
     const npDrw = drw(U1, "#/project/new");
     clean(npDrw, "#736 #/project/new 轻量引导抽屉");
+    has(npDrw, '<span class="fc-n"><b>新项目</b>');
+    ok(!npDrw.includes("<b>+ 新项目</b>"), "新项目抽屉左侧已有 plus 图标，标题不应出现重复双加号");
     has(npDrw, "让 AI 帮你登记新项目（推荐）");
     has(npDrw, "复制给 AI 的登记项目提示词");
     has(npDrw, "不在网页手动建项目");

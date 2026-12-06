@@ -400,13 +400,13 @@ function archItem(r) {
   return A.length ? [{href: DH.arch(), on: r.drw?.k === "arch", ico: `<span class="hico">${icon("archive")}</span>`, label: `已归档 ${A.length} 个`, ab: "归档",
     full: `已归档：${A.map(e => e.title || e.id).join("、")}`, sub: A.map(e => e.title || e.id).join("、")}] : [];
 }
-// 常驻「+ 新项目」入口权限与侧栏项（#690 U3b / Q16）：点击打开 AI 登记项目轻量抽屉，不新增网页直建项目的后端写接口
+// 常驻「新项目」入口权限与侧栏项（#690 U3b / Q16、#754）：点击打开 AI 登记项目轻量抽屉，不新增网页直建项目的后端写接口
 const canNewProject = () => !LIVE || !!(ME && (ME.admin || ME.write));
 function newProjItem(r) {
   if (!canNewProject()) return [];
-  return [{href: "#/project/new", drw: "#/project/new", ico: `<span class="hico">${icon("plus")}</span>`, label: "+ 新项目", ab: "新建",
+  return [{href: "#/project/new", drw: "#/project/new", ico: `<span class="hico">${icon("plus")}</span>`, label: "新项目", ab: "新建",
     on: r.drw?.k === "newproj", cls: "nav-add",
-    full: "+ 新项目：复制提示词交给 AI 助手登记项目", sub: "复制提示词交给 AI 登记项目"}];
+    full: "新项目：复制提示词交给 AI 助手登记项目", sub: "复制提示词交给 AI 登记项目"}];
 }
 // 按算力池把主机分组（总览主机表、侧边栏主机区与总览时间线池筛选共用）：保持首次出现顺序；未入池主机归入「其他主机」
 function groupHostsByPool(hosts) {

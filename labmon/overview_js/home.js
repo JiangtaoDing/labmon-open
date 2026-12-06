@@ -320,12 +320,12 @@ function home() {
   const setupPrompt = aiOnboardPrompt(homeBase, ME?.entry);
   const canAddHostBtn = LIVE && ME && (ME.admin ? canOps() : ME.write);
   const hostStepHtml = canAddHostBtn ? `<div class="onboard-step">
-    <div class="onboard-step-hd"><b>第 2 步：接入更多主机（可选）</b><span class="sm mut">个人电脑 / WSL2 / 外租机 / 固定机 / Colab</span></div>
+    <div class="onboard-step-hd"><b>第 2 步：接入更多主机（可选）</b><span class="sm mut">个人电脑 / 外部服务器</span></div>
     ${aiPromptBox({
       prompt: hostAiPrompt,
       copyLabel: "复制接入主机 AI 提示词",
       previewLabel: "预览接入主机 AI 提示词（不含口令、令牌或私钥）",
-      desc: "除了管理员分配的服务器和算力池，也可以把自己的电脑、外租机或 Colab 接入统一看板。复制提示词发给 AI 助手即可引导接入：",
+      desc: "除了管理员分配的服务器和算力池，也可以把个人电脑或外部服务器（临时租借 / 固定服务器）接入统一看板（Google Colab 会在实验会话里按需自动调用，无需在此接入）。复制提示词发给 AI 助手，它会先逐项向你确认信息再自动完成接入：",
       previewOpen: false,
       showNever: false,
       extraActs: `<button type="button" class="btn mini-btn" data-drw="#/ext/new">打开接入主机向导</button>`,

@@ -509,10 +509,12 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .guide-sum::before { content: "▸"; color: var(--muted); font-size: 11px; transition: transform .15s; }
 .guide-fold[open] > .guide-sum::before { transform: rotate(90deg); }
 .ai-box { display: flex; flex-direction: column; gap: 8px; }
-.ai-scenes { flex-wrap: wrap; }
-.ai-scenes button { flex: 1 1 auto; min-width: 96px; white-space: nowrap; }
 .ai-desc, .ai-never { margin: 0; line-height: 1.5; }
 .ai-acts { gap: 8px; align-items: center; }
+.ai-subwrap { display: flex; flex-direction: column; gap: 4px; }
+.ai-sublbl { font-size: 12px; color: var(--muted); }
+.ai-colab-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); font-size: 12px; line-height: 1.5; color: var(--muted); }
+.ai-colab-note > span { flex: 1 1 200px; min-width: 0; }
 .ext-manual-card { padding: 10px 14px; }
 .ext-manual-fold > summary { cursor: pointer; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
 .ext-manual-body { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
@@ -738,10 +740,11 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .seg button { white-space: nowrap; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 11.5px; padding: 2px 9px; cursor: pointer; }
 .seg button.on { background: var(--soft); color: var(--fg); font-weight: 600; }
 .seg.form-seg { display: flex; width: 100%; margin-left: 0; background: var(--card); }
-.seg.form-seg button { flex: 1 1 0; min-height: 32px; padding: 4px 10px; font-size: 13px; text-align: center; }
+.seg.form-seg button { flex: 1 1 0; min-width: 0; min-height: 32px; padding: 4px 10px; font-size: 13px; text-align: center; }
 .seg.form-seg button + button { border-left: 1px solid var(--line); }
 .seg.form-seg button.on { background: color-mix(in srgb, var(--accent) 13%, var(--card)); color: var(--accent); font-weight: 600; }
 .seg.form-seg button:disabled { opacity: .6; cursor: default; }
+.seg.form-seg.ai-scenes button, .seg.form-seg.ai-subscenes button { flex: 1 1 0; min-width: 0; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; padding: 6px 10px; }
 .sub { font-size: 12px; font-weight: 600; color: var(--muted); margin: 10px 0 4px; }
 .scroll { overflow-x: auto; }
 .dku code { overflow-wrap: anywhere; }             /* 人员抽屉的各目录：长目录名在 /（<wbr>）处折行，实在太长任意处折，不把右边几列挤出去（#108） */

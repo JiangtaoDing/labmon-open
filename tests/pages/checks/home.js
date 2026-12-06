@@ -500,9 +500,13 @@ module.exports = function register(ctx) {
     has(extNew, '<footer class="dft">', "外部机抽屉主操作应固定在底部 dft");
     has(extNew, 'class="aform ext-grid"', "外部机抽屉应使用 2 列栅格");
     has(extNew, '<details class="dfold" data-extadv>', "默认参数时高级选项应折叠");
-    has(extNew, 'data-extseg="platform_kind"'); has(extNew, 'data-extseg="ssh_key"');
+    has(extNew, 'data-extseg="platform_kind"');
     ok(!extNew.includes("<select"), "外部机抽屉不应再包含 select");
-    ok(!extNew.includes("（managed"), "SSH 密钥选项应去掉英文词");
+    // 切到外部服务器（SSH）模式后展示 SSH 密钥分段且无英文 managed/system 选项
+    run(A, 'extSegAct("ai_group", "server")');
+    const extSrv = el(A, "drwp").innerHTML;
+    has(extSrv, 'data-extseg="ssh_key"');
+    ok(!extSrv.includes("（managed"), "SSH 密钥选项应去掉英文词");
     // 触发 /mnt/c 时高级选项自动展开
     run(A, 'EXT.form.data_root = "/mnt/c/work"; render(false)');
     has(el(A, "drwp").innerHTML, '<details class="dfold" data-extadv open>', "触发 9p 警告时高级选项应自动展开");

@@ -506,12 +506,15 @@ module.exports = function register(ctx) {
     has(hp, "预览清理缓存");
     has(hp, "编辑配置");
     ok(!hp.includes("续租会清空"), "独立主机资源卡与工作盘不应出现续租清空提示");
-    // 打开接入主机抽屉
+    // 打开接入主机抽屉（默认个人电脑 → Agent；切外部服务器 → SSH 零私钥上传）
     const drw = page(C, "#/ext/new");
     clean(drw, "接入主机右侧抽屉");
     has(drw, "接入主机");
-    has(drw, "保存并生成公钥");
-    has(drw, "零私钥上传");
+    has(drw, "保存并生成 Agent 令牌");
+    run(C, 'extSegAct("ai_group", "server")');
+    const drwSrv = el(C, "drwp").innerHTML;
+    has(drwSrv, "保存并生成公钥");
+    has(drwSrv, "零私钥上传");
     // 旧路由 #/fleet/standalone 回退总览（独立主机已并入统一主机列表）；「我的账号（#/me）」使用统一我的算力表
     const stPage = page(C, "#/fleet/standalone");
     clean(stPage, "旧独立主机路由回退总览");
