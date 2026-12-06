@@ -660,6 +660,87 @@ class DriveQuotaTest(unittest.TestCase):
         self.assertEqual(rc2, 0)
         rq2.assert_called_once_with("gdrive", quiet=False, scan=True)
 
+    def test_drive_cleanup_env_precedence_and_sync(self):
+        """#768：labmon colab drive-cleanup 复用 _rclone_subprocess_env()：终端变量(账号 A)严格优先于 rclone-gdrive.env(账号 B)，忽略无关键，成功后自动同步。"""
+        tok_a = '{"access_token":"ACCOUNT_A_TERM"}'
+        tok_b = '{"access_token":"ACCOUNT_B_FILE"}'
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "rclone-gdrive.env"
+            env_file.write_text(
+                "export RCLONE_CONFIG_GDRIVE_TYPE=drive\n"
+                f"export RCLONE_CONFIG_GDRIVE_TOKEN='{tok_b}'\n"
+                "export RCLONE_CONFIG_GDRIVE_SCOPE=drive\n"
+                "UNRELATED_KEY=must_ignore\n",
+                encoding="utf-8",
+            )
+            calls: list[tuple[list[str], dict]] = []
+
+            def fake_run(cmd, **kw):
+                calls.append((list(cmd), dict(kw.get("env") or {})))
+                if cmd[1] == "listremotes":
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            base_env = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_CONFIG_")}
+            base_env.update({
+                "LABMON_RCLONE_ENV": str(env_file),
+                "RCLONE_CONFIG_GDRIVE_TOKEN": tok_a,
+            })
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                    mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), \
+                    mock.patch.object(EP.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(EP, "sync_colab_usage", return_value=0) as sync_m, \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                rc = CLI.cmd_colab(["drive-cleanup"])
+                self.assertNotIn("RCLONE_CONFIG_GDRIVE_SCOPE", os.environ, "绝不修改当前进程 os.environ")
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(calls[0][0], ["/usr/bin/rclone", "listremotes", "--long"])
+            self.assertEqual(calls[1][0], ["/usr/bin/rclone", "cleanup", "gdrive:"])
+            sub_env = calls[1][1]
+            self.assertEqual(sub_env["RCLONE_CONFIG_GDRIVE_TOKEN"], tok_a, "终端环境变量必须优先于 env 文件")
+            self.assertEqual(sub_env["RCLONE_CONFIG_GDRIVE_TYPE"], "drive", "env 文件中未在终端设置的键应补齐")
+            self.assertEqual(sub_env["RCLONE_CONFIG_GDRIVE_SCOPE"], "drive")
+            self.assertNotIn("UNRELATED_KEY", sub_env, "非 RCLONE_CONFIG_* 键绝不加载")
+            sync_m.assert_called_once_with(colab_bin=None, drive_remote="gdrive")
+            self.assertIn("已清空 Google Drive 回收站（远端 gdrive:）", out.getvalue())
+
+    def test_drive_cleanup_rejects_bad_remote_and_handles_failure(self):
+        """#768：非法远端名、缺 rclone、多远端与 rclone cleanup 失败均返回非 0 且不误触发同步。"""
+        with mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), \
+                mock.patch.object(EP, "sync_colab_usage") as sync_m:
+            for bad in ("-rf", "--config=/tmp/x", "gdrive; rm -rf /", "a/b", "", "   "):
+                with redirect_stderr(io.StringIO()) as err:
+                    rc = EP.drive_cleanup_cli(drive_remote=bad)
+                self.assertEqual(rc, 2, f"应拒绝非法远端名 {bad!r}")
+                self.assertIn("不合法", err.getvalue())
+            sync_m.assert_not_called()
+
+        # 未安装 rclone
+        with mock.patch.object(EP.shutil, "which", return_value=None), \
+                mock.patch.object(EP, "sync_colab_usage") as sync_m, \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(EP.drive_cleanup_cli(drive_remote="gdrive"), 3)
+            self.assertIn("未找到 rclone", err.getvalue())
+            sync_m.assert_not_called()
+
+        # 多个 Drive 远端未指定 --drive-remote
+        with mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), \
+                mock.patch.object(EP, "_drive_remotes", return_value=["gd1", "gd2"]), \
+                mock.patch.object(EP, "sync_colab_usage") as sync_m, \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(EP.drive_cleanup_cli(), 2)
+            self.assertIn("--drive-remote", err.getvalue())
+            sync_m.assert_not_called()
+
+        # rclone cleanup 返回非 0：不误触发 sync
+        with mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), \
+                mock.patch.object(EP.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="failed to cleanup")), \
+                mock.patch.object(EP, "sync_colab_usage") as sync_m, \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(CLI.cmd_colab(["drive-cleanup", "--drive-remote", "gdrive:"]), 3)
+            self.assertIn("failed to cleanup", err.getvalue())
+            sync_m.assert_not_called()
+
 
 class PeriodicSyncTest(unittest.TestCase):
     """keepalive 与 relay 共用 EP.PeriodicSync：核对到远端还在时每 15 分钟顺带同步一次 CU 余额（relay 不跑 keepalive，同样要同步）。"""

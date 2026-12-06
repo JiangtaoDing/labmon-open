@@ -394,7 +394,8 @@ const HELP_TIPS = {
     title: "Google Drive 空间怎么更新与清理",
     def: "展示本机同步上来的 Drive 总量、回收站与 30 天走势，所有明细只在本地汇总、不上传私有文件名。",
     pts: [
-      "刚清完文件想刷新数据，在终端运行 labmon colab sync --scan-drive；回收站占用过大记得去 Drive 网页彻底清空。",
+      "刚清完文件想刷新数据，在终端运行 labmon colab sync --scan-drive。",
+      "看板不存 Google 凭据；清空回收站可点卡片里的官方链接，或在本机运行 labmon colab drive-cleanup 自动清空并同步。",
     ],
     sec: "standalone",
     deep: "colab",

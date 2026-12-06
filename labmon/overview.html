@@ -201,14 +201,18 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .colab-ended-sec { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 10px; }
 .eph-lost { color: var(--bad); }
 .eph-lost code { color: inherit; word-break: break-all; }
+.colab-exp-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .colab-exp-lbl { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.colab-exp-grp { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-/* Colab 独立子页（#/fleet/colab）PC 宽屏卡片化分区与网格排布（#453） */
+.colab-exp-row { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.colab-exp-in { width: auto; }
+.colab-stat-grid { display: flex; flex-wrap: wrap; gap: 6px 8px; }
+.colab-stat-grid .colab-stat { padding: 5px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
+/* Colab 独立子页（#/fleet/colab）PC 宽屏卡片化分区与网格排布（#453、#768） */
 .colab-page { display: flex; flex-direction: column; gap: 12px; }
 .colab-page > .card { margin-top: 0; }
 .colab-ov-grid { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 18px; }
 .colab-ov-main { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.colab-ov-main .colab-stats { font-size: 13px; gap: 4px 16px; }
+.colab-ov-main .colab-stats { font-size: 13px; gap: 6px 8px; }
 .colab-ov-ctl { flex: 0 1 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .colab-page .colab-inst-list, .colab-page .colab-usage-specs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); gap: 8px; }
 .colab-page .colab-inst-list .urow, .colab-page .colab-usage-specs .urow { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--soft); }
@@ -508,6 +512,8 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .storage-banner { margin-top: 8px; padding: 7px 10px; border-radius: 7px; line-height: 1.5; overflow-wrap: anywhere; border: 1px solid var(--line); background: var(--soft); }
 .storage-banner.sb-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); background: color-mix(in srgb, var(--warn) 10%, transparent); }
 .storage-banner.sb-bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); background: color-mix(in srgb, var(--bad) 10%, transparent); color: var(--bad); }
+.drive-trash-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.drive-trash-note { margin-top: 4px; line-height: 1.45; }
 .storage-trend { margin-top: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); }
 .storage-trend-hd, .storage-trend-ft { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; }
 .storage-trend-svg { display: block; width: 100%; height: 54px; margin: 4px 0 2px; }
@@ -1718,15 +1724,77 @@ body.more-open { overflow: hidden; }
   .cs-mode { display: flex; width: 100%; }
   .cs-mode label { flex: 1 1 0; justify-content: center; }
 }
-@media (max-width: 600px) {          /* 共享盘的两张表（#108）、主机资源行与记录工具栏（#354） */
-  .dku tr { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .dku tr > :first-child { grid-column: 1 / -1; border-bottom: 0; padding-bottom: 0; }
-  .dku th:first-child { display: none; }
+@media (max-width: 600px) {          /* 共享盘与 Drive 分布表（#108、#768）、Colab 窄屏排版、主机资源行与记录工具栏（#354） */
+  /* 存储总览卡 2 列 KPI 防溢出与优雅换行（#768） */
+  [data-storage-card] .kpi { min-width: 0; }
+  [data-storage-card] .kpi .v { font-size: 15px; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+  [data-storage-card] .kpi .v small { font-size: 11px; white-space: nowrap; }
+  [data-storage-card] .kpi .s { line-height: 1.35; overflow-wrap: anywhere; }
+  .storage-trend-hd, .storage-trend-ft { font-size: 11px; gap: 2px 8px; }
+  .drive-trash-acts .btn { min-height: 34px; }
+  /* Drive 分布表（3 列）：首列名称全宽，次行进度条+数值与百分比两列，消除 min-width 撑穿叠字（#768） */
+  .dku.storage-bktbl, .dku.storage-bktbl > tbody { display: block; width: 100%; }
+  .dku.storage-bktbl tr:first-child { display: none; }
+  .dku.storage-bktbl tr:not(:first-child) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; padding: 7px 0; border-bottom: 1px solid var(--line); align-items: center; }
+  .dku.storage-bktbl tr:last-child { border-bottom: 0; }
+  .dku.storage-bktbl td { min-width: 0; border-bottom: 0; padding: 0; overflow-wrap: anywhere; }
+  .dku.storage-bktbl td:first-child { grid-column: 1 / -1; }
+  .dku.storage-bktbl td.dkb { min-width: 0; }
+  .dku.storage-bktbl td:nth-child(3) { justify-self: end; white-space: nowrap; }
+  /* 共享盘「本人目录」/人员抽屉（6 列）：首列目录名全宽，其余指标 3 列带标签网格行，零重叠零挤压（#768） */
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl),
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) > tbody { display: block; width: 100%; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:first-child { display: none; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:not(:first-child) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 8px; padding: 7px 2px; border-bottom: 1px solid var(--line); align-items: start; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:last-child { border-bottom: 0; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td { min-width: 0; border-bottom: 0; padding: 0; text-align: left; overflow-wrap: anywhere; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:empty { display: none; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:first-child { grid-column: 1 / -1; padding-bottom: 2px; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:not(:first-child)::before { display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(2)::before { content: "占用"; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(3)::before { content: "24 小时"; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(4)::before { content: "90 天没改"; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(5)::before { content: "最近修改"; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(6)::before { content: "统计于"; }
+  /* 本地盘（#149）与独立主机本地工作盘（#114/#354）窄屏两行网格 */
+  .dku.lwt tr, .dku.wdt tr { display: grid; }
+  .dku.lwt tr > :first-child, .dku.wdt tr > :first-child { grid-column: 1 / -1; border-bottom: 0; padding-bottom: 0; }
+  .dku.lwt th:first-child, .dku.wdt th:first-child { display: none; }
   .dku.lwt tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }   /* 本地盘的各目录（#149）：下面只有大小、最近写入两列 */
   .dku.wdt tr { grid-template-columns: repeat(3, minmax(0, 1fr)); }   /* 独立主机本地工作盘（#114/#354）：下面只有大小、24 小时、最近修改三列 */
-  .dku td, .dku th, .dkp td, .dkp th { padding-left: 4px; padding-right: 4px; }
-  .dkp td.dkb { min-width: 72px; }                 /* 「按人」：名字列与条窄一些，五列在 375 宽里放得下 */
-  .dkp td:first-child { min-width: 5em; }
+  .dku.lwt td, .dku.lwt th, .dku.wdt td, .dku.wdt th { min-width: 0; padding-left: 4px; padding-right: 4px; overflow-wrap: anywhere; }
+  /* 共享盘「按人」（5 列窄屏卡片行）：名字与占用条各全宽，次行 3 列带标签，零重叠无横滑（#768） */
+  .dkp, .dkp > tbody { display: block; width: 100%; }
+  .dkp tr:first-child { display: none; }
+  .dkp tr.link { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: start; }
+  .dkp tr.link:last-child { border-bottom: 0; }
+  .dkp td { min-width: 0; border-bottom: 0; padding: 0; text-align: left; overflow-wrap: anywhere; }
+  .dkp td:first-child { grid-column: 1 / -1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+  .dkp td.dkb { grid-column: 1 / -1; min-width: 0; }
+  .dkp td[colspan] { grid-column: 1 / -1; }
+  .dkp td:nth-child(3)::before, .dkp td:nth-child(6)::before, .dkp td:nth-child(9)::before { display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }
+  .dkp td:nth-child(3)::before { content: "24 小时"; }
+  .dkp td:nth-child(6)::before { content: "90 天没改"; }
+  .dkp td:nth-child(9)::before { content: "统计于"; }
+  /* 手机端 Colab 页排版美化（#768）：2 列指标卡、整齐日期操作行、柱状图刻度抽稀 */
+  .colab-ov-grid { flex-direction: column; align-items: stretch; gap: 10px; }
+  .colab-ov-main { flex: none; }
+  .colab-stat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .colab-stat-grid .colab-stat { padding: 6px 8px; font-size: 12px; line-height: 1.4; min-width: 0; }
+  .colab-stat-grid .colab-stat:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .colab-ov-ctl { width: 100%; }
+  .colab-exp-form { width: 100%; flex-direction: column; align-items: stretch; gap: 5px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .colab-exp-row { display: flex; width: 100%; gap: 6px; }
+  .colab-exp-in { flex: 1 1 130px; min-width: 0; min-height: 36px; }
+  .colab-exp-row .btn { min-height: 36px; flex: 0 0 auto; white-space: nowrap; }
+  .colab-usage-card .chd { gap: 6px 8px; }
+  .colab-usage-card .chd .sp { display: none; }
+  .colab-usage-card .chd .seg { margin-left: auto; }
+  .colab-usage-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .colab-usage-kpis .colab-stat { padding: 5px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); white-space: normal; font-size: 12px; line-height: 1.35; min-width: 0; }
+  .colab-usage-kpis .colab-stat:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .colab-bar-txt { font-size: 10px; }
+  .colab-lbl-dsk { display: none; }
   .rs { grid-template-columns: 5.8em minmax(0, 1fr); gap: 3px 8px; }   /* 主机资源行：条占满右列，多段数值放条正下方，不把条挤扁 */
   .rs > .v { grid-column: 2; margin-bottom: 6px; }
   .lgq { flex: 1 1 100%; max-width: none; }

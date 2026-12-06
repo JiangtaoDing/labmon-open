@@ -816,6 +816,8 @@ function colabUsageChart(daily, days) {
   const maxH = Math.max(...daily.map(x => Number(x.gpu_hours) || 0), 0);
   if (maxH <= 0) return "";
   const dense = days > 7 || n > 10;
+  const step = n > 20 ? 5 : 3;
+  const stepMob = Math.max(step * 2, Math.ceil(Math.max(n - 1, 1) / 3));
   const cols = daily.map((x, i) => {
     const gh = Number(x.gpu_hours) || 0;
     const cu = Number(x.cu) || 0;
@@ -828,11 +830,13 @@ function colabUsageChart(daily, days) {
     if (unr > 0) tipParts.push(`另 ${colabNum(unr)} 卡·时未计入速率`);
     tipParts.push(`${jobs} 个任务`);
     const unratedCls = gh > 0 && cu <= 0 && unr > 0 ? " unrated" : "";
-    const showLbl = !dense || i === 0 || i === n - 1 || i % 5 === 0;
+    const showLbl = !dense || i === 0 || i === n - 1 || (i % step === 0 && n - 1 - i >= step);
+    const keepMob = !dense || i === 0 || i === n - 1 || (i % stepMob === 0 && n - 1 - i >= Math.ceil(stepMob * 0.6));
     const edgeCls = i === 0 ? " edge-l" : i === n - 1 ? " edge-r" : "";
+    const mobCls = showLbl && !keepMob ? " colab-lbl-dsk" : "";
     return `<div class="colab-bar-col" ${tip(tipParts.join(" · "))}>
       <div class="colab-bar-track">${pct > 0 ? `<span class="colab-bar-fill${unratedCls}" style="height:${pct}%"></span>` : ""}</div>
-      <div class="colab-bar-lbl">${showLbl ? `<span class="colab-bar-txt${edgeCls}">${esc(x.label || "")}</span>` : ""}</div>
+      <div class="colab-bar-lbl">${showLbl ? `<span class="colab-bar-txt${edgeCls}${mobCls}">${esc(x.label || "")}</span>` : ""}</div>
     </div>`;
   }).join("");
   return `<div class="colab-usage-chart" role="img" aria-label="近 ${days} 天每日临时实例卡时柱状图">
@@ -925,9 +929,14 @@ function myColabBody(M, where = "me", opts = {}) {
     ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("")
     : '<span class="mut">尚未上报个人 CU 摘要（在终端运行 <code>labmon colab sync</code> 即可同步）。</span>';
   // 到期日由服务端批次账推算（#700）；手填的只管开始记账前就有的余额，账里没有这部分了就不再显示
-  const expForm = C.pre_open === false ? "" : `<label class="sm colab-exp-lbl" ${tip("开始记账前就有的余额来源不明，填它的到期日；之后的发放看板按余额上升自动记批次、按 90 天推算")}>记账前余额到期日<input id="accolabexp" class="ain" type="date" style="width:auto" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}></label>
-    <button type="button" class="btn mini-btn" data-acc="colab-save" ${ACC.busy ? "disabled" : ""}>保存日期</button>
-    ${C.expire_at ? `<button type="button" class="btn mini-btn" data-acc="colab-clear-exp" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}`;
+  const expForm = C.pre_open === false ? "" : `<div class="colab-exp-form">
+    <label class="sm mut colab-exp-lbl" for="accolabexp" ${tip("开始记账前就有的余额来源不明，填它的到期日；之后的发放看板按余额上升自动记批次、按 90 天推算")}>记账前余额到期日</label>
+    <div class="colab-exp-row">
+      <input id="accolabexp" class="ain colab-exp-in" type="date" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}>
+      <button type="button" class="btn mini-btn" data-acc="colab-save" ${ACC.busy ? "disabled" : ""}>保存日期</button>
+      ${C.expire_at ? `<button type="button" class="btn mini-btn" data-acc="colab-clear-exp" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}
+    </div>
+  </div>`;
   const curDrw = route().drw;
   const instList = liveColabs.length
     ? `<div class="hwall">${liveColabs.map(h => hostCard(h, {mode: "colab", where, curDrw})).join("")}</div>`
@@ -941,9 +950,9 @@ function myColabBody(M, where = "me", opts = {}) {
         <div class="chd wrap"><b>Colab 额度</b>${helpTip("colab_cu")}${badge}<span class="sm mut">个人付费算力，不计入组内份额 · 仅本人可见</span></div>
         <div class="colab-ov-grid">
           <div class="colab-ov-main">
-            <div class="sm colab-stats">${statHtml}</div>
+            <div class="sm colab-stats colab-stat-grid">${statHtml}</div>
           </div>
-          <div class="colab-ov-ctl"><span class="colab-exp-grp">${expForm}</span></div>
+          ${expForm ? `<div class="colab-ov-ctl">${expForm}</div>` : ""}
         </div>
         ${accLine("colab")}
       </section>
@@ -957,8 +966,8 @@ function myColabBody(M, where = "me", opts = {}) {
   }
   return `<div style="display:flex;flex-direction:column;gap:10px">
       <div class="sm mut">个人付费算力，不计入组内份额</div>
-      <div class="sm colab-stats">${statHtml}</div>
-      <div class="row wrap" style="gap:8px;align-items:center">${expForm}</div>
+      <div class="sm colab-stats colab-stat-grid">${statHtml}</div>
+      ${expForm}
       ${accLine("colab")}
       ${driveSec}
       <div style="border-top:1px solid var(--line);padding-top:8px">

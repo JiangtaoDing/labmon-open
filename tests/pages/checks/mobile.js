@@ -388,4 +388,86 @@ module.exports = function register(ctx) {
     has(zrp, "暂无项目");
     ok(!zrp.includes('href="#/project/new"'), "只读用户 0 项目浮层不应显示新项目入口");
   });
+
+  t("mobile", "#768 手机端共享盘/Drive 明细表防重叠、Colab 页美化与 Drive 回收站快捷清理入口", () => {
+    const {OV, OVU, ADMIN_ME, OWNER_ME, accCtx} = ctx;
+    const css = ovHtml.replace(/\s+/g, " ");
+    const narrow = css.slice(css.lastIndexOf("@media (max-width: 600px)"));
+
+    // 1. CSS 窄屏防重叠规则与 Colab 页美化规则
+    has(narrow, ".dku.storage-bktbl tr:not(:first-child) { display: grid; grid-template-columns: minmax(0, 1fr) auto;", "Drive 分布表窄屏首列全宽、次行两列");
+    has(narrow, ".dku.storage-bktbl td:first-child { grid-column: 1 / -1; }", "Drive 分布表首列应全宽");
+    has(narrow, ".dku.storage-bktbl td.dkb { min-width: 0; }", "Drive 分布表窄屏须清除 min-width: 140px");
+    has(narrow, ".dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:not(:first-child) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "共享盘目录表窄屏 3 列带标签网格");
+    has(narrow, ".dkp tr.link { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "共享盘按人表窄屏 3 列带标签网格");
+    has(narrow, "[data-storage-card] .kpi .v { font-size: 15px; white-space: normal;", "存储总览卡 KPI 数值窄屏应允许换行防截断");
+    has(narrow, ".colab-stat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));", "Colab 额度指标窄屏 2 列网格");
+    has(narrow, ".colab-exp-form { width: 100%; flex-direction: column;", "到期日表单窄屏垂直整齐排布");
+    has(narrow, ".colab-lbl-dsk { display: none; }", "30 天柱状图中间标签窄屏应抽稀防重叠");
+
+    // 2. Drive 回收站快捷清理入口（有 remote、无 remote 占位、trash 为 0 隐藏）
+    const dAlert = run(O, `colabDriveSec({
+      total_gb: 200, used_gb: 175, free_gb: 25, live_gb: 168.8, trash_gb: 6.2, remote: "gdrive", at: ${NOW - 120},
+      history: [[${NOW - 86400 * 10}, 150], [${NOW - 120}, 175]].map(([t, u]) => ({t, used_gb: u})),
+      scan: {scope: "full", at: ${NOW - 600}, projects: {"proj-a": 80}, shared: {datasets: 20}, other_drive_gb: 68.8, trashed_gb: 6.2},
+    }, {card: true})`);
+    clean(dAlert, "#768 Drive 回收站告警 + 分布表");
+    has(dAlert, 'class="drive-trash-acts"');
+    has(dAlert, 'href="https://drive.google.com/drive/trash"', "应提供直达 Drive 回收站官方链接");
+    has(dAlert, 'target="_blank" rel="noopener"');
+    has(dAlert, "打开 Drive 回收站 ↗");
+    has(dAlert, 'data-copy="labmon colab drive-cleanup --drive-remote gdrive"', "有 remote 时应带入真实远端名并复用本机 CLI");
+    has(dAlert, "复制清空命令");
+    has(dAlert, "看板不存 Google 凭据", "应附说明为何不由服务端代删");
+    assertAllTablesInScroll(dAlert, "#768 colabDriveSec");
+
+    const dNoRemote = run(O, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0.2, at: ${NOW - 60}}, {card: true})`);
+    clean(dNoRemote, "#768 Drive 未达告警线但有回收站且无 remote");
+    has(dNoRemote, 'class="drive-trash-acts"', "未达告警线但回收站 > 0.01 GiB 时也应显示快捷按钮");
+    has(dNoRemote, 'data-copy="labmon colab drive-cleanup"', "无 remote 时应复制无参本机清理命令");
+    has(dNoRemote, "--drive-remote");
+
+    const dZero = run(O, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0, remote: "gdrive", at: ${NOW - 60}}, {card: true})`);
+    ok(!dZero.includes("drive-trash-acts"), "回收站为 0 时不渲染清理入口");
+
+    // 3. Colab 独立页结构与 30 天柱状图 X 轴标签防重叠抽稀
+    const snap = clone(OV);
+    const colabData = {
+      balance: 82.5, rate: 1.96, active: 1, updated: NOW - 180, expire_at: "2026-12-20", pre_open: true,
+      drive: {
+        total_gb: 200, used_gb: 175, free_gb: 25, live_gb: 168.8, trash_gb: 6.2, remote: "gdrive", at: NOW - 180,
+        history: [{t: NOW - 86400 * 7, used_gb: 160}, {t: NOW - 180, used_gb: 175}],
+        scan: {scope: "full", at: NOW - 600, projects: {"proj-a": 80, "proj-b": 40}, shared: {datasets: 15}, other_drive_gb: 33.8, trashed_gb: 6.2},
+      },
+    };
+    snap.my_colab = colabData;
+    const daily30 = Array.from({length: 30}, (_, i) => ({
+      date: `2026-11-${String(i + 1).padStart(2, "0")}`,
+      label: `11-${String(i + 1).padStart(2, "0")}`,
+      gpu_hours: (i % 5) + 1.2, cu: ((i % 5) + 1.2) * 1.96, unrated_hours: 0, jobs: 2,
+    }));
+    const A = accCtx(snap, {...ADMIN_ME, colab: colabData}, "#/fleet/colab");
+    run(A, `ACC.colabUsageDays = 30; ACC.colabUsage = {days: 30, total_gpu_hours: 96, total_hours: 96, total_cu: 188, unrated_hours: 0, jobs_done: 50, jobs_failed: 2, jobs_running: 1, daily: ${JSON.stringify(daily30)}, specs: [{spec: "L4", hours: 96, gpu_hours: 96, cu: 188, unrated_hours: 0, jobs_done: 50, jobs_failed: 2, jobs_running: 1, online: 1, projects: [{id: "proj-a", hours: 96, cu: 188, unrated_hours: 0}]}]}; ACC.colabUsageAt = {days: 30, ts: Date.now()};`);
+    const colabPage = page(A, "#/fleet/colab");
+    clean(colabPage, "#768 Colab 独立页（30 天）");
+    has(colabPage, 'class="sm colab-stats colab-stat-grid"', "Colab 额度卡应使用 .colab-stat-grid");
+    has(colabPage, 'class="colab-exp-form"', "到期日表单应使用 .colab-exp-form");
+    has(colabPage, 'class="colab-exp-row"', "到期日输入与按钮应位于 .colab-exp-row");
+    has(colabPage, "colab-lbl-dsk", "30 天柱状图应给次要刻度加 .colab-lbl-dsk 以便窄屏抽稀");
+    // 确认末尾第 25 格（索引 25，距 29 仅 4 格）不再输出标签，防与 edge-r 碰撞
+    ok(!colabPage.includes(">11-26<"), "30 天柱状图距末尾不足 step 的刻度 11-26 不应显示以防叠字");
+    has(colabPage, 'class="colab-bar-txt edge-l">11-01<');
+    has(colabPage, 'class="colab-bar-txt edge-r">11-30<');
+    assertAllTablesInScroll(colabPage, "#768 colabPage");
+
+    // 4. 管理员共享盘页与普通用户共享盘页：表格均在 .scroll 内且零异常泄漏
+    const admDisk = page(A, "#/fleet/disk");
+    clean(admDisk, "#768 管理员共享盘页");
+    has(admDisk, '<table class="dkp">');
+    assertAllTablesInScroll(admDisk, "#768 admDisk");
+    const U = accCtx(OVU, OWNER_ME, "#/fleet/disk");
+    const usrDisk = page(U, "#/fleet/disk");
+    clean(usrDisk, "#768 普通用户共享盘页");
+    assertAllTablesInScroll(usrDisk, "#768 usrDisk");
+  });
 };

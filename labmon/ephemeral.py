@@ -82,6 +82,8 @@ CU_GRANT_TOL = 1.0               # 两次同步之间余额上升超过这么多
 CU_LOTS_MAX = 24                 # 批次账最多留几批（按月发放约两年），多了把最早的两批并成一批
 DRIVE_FULL_PCT = 90.0            # labmon status：Drive 用量到这个百分比提示回收站占多少（#700）
 RCLONE_TIMEOUT_S = 30
+RCLONE_CLEANUP_TIMEOUT_S = 60                  # rclone cleanup 清空 Drive 回收站超时（秒，#768）
+_DRIVE_REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
 DRIVE_SHARED_DIRS = ("datasets", "weights", "envs", "cache", "tmp-transfer")
 DRIVE_SHARED_SET = frozenset(DRIVE_SHARED_DIRS)
 DRIVE_SCAN_SCOPES = frozenset({"full", "labmon_only"})
@@ -3873,6 +3875,51 @@ def read_drive_quota(
     if scan_res is not None:
         out["scan"] = scan_res
     return out
+
+
+def drive_cleanup_cli(
+    *,
+    drive_remote: str | None = None,
+    colab_bin: str | None = None,
+    env_path: Path | None = None,
+    timeout: float = RCLONE_CLEANUP_TIMEOUT_S,
+) -> int:
+    """本机 CLI `labmon colab drive-cleanup`（#768）：复用 `_rclone_subprocess_env()` 与 `_drive_remotes()`，
+    在本机执行 `rclone cleanup <remote>:` 清空 Google Drive 回收站，成功后自动调用 `sync_colab_usage()` 刷新看板额度。
+    全程纯本机执行，绝不上传 Google/rclone 凭据，且严格保持当前终端环境变量优先于 `~/.config/labmon/rclone-gdrive.env`。"""
+    exe = shutil.which("rclone")
+    if exe is None:
+        print("[labmon] 本机未找到 rclone，请先安装并配置 rclone 后重试。", file=sys.stderr)
+        return 3
+    proc_env = _rclone_subprocess_env(env_path)
+    if drive_remote is not None:
+        remote = str(drive_remote).strip().rstrip(":")
+        if not _DRIVE_REMOTE_RE.match(remote):
+            print(f"[labmon] Drive 远端名不合法：{drive_remote!r}（仅允许字母、数字、点、下划线与连字符，且不能以连字符开头）", file=sys.stderr)
+            return 2
+    else:
+        names = _drive_remotes(exe, env=proc_env)
+        if not names:
+            print("[labmon] 本机未找到 Drive 类型的 rclone 远端（请先配置 rclone 或 ~/.config/labmon/rclone-gdrive.env）。", file=sys.stderr)
+            return 3
+        if len(names) > 1:
+            print(f"[labmon] 本机配了多个 Drive 远端（{'、'.join(names)}），请用 --drive-remote <名> 指定要清理哪个。", file=sys.stderr)
+            return 2
+        remote = names[0]
+        if not _DRIVE_REMOTE_RE.match(remote):
+            print(f"[labmon] 发现的 Drive 远端名不合法：{remote!r}", file=sys.stderr)
+            return 2
+    try:
+        proc = subprocess.run([exe, "cleanup", f"{remote}:"], capture_output=True, text=True, timeout=timeout, env=proc_env)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[labmon] 执行 `rclone cleanup {remote}:` 失败：{e}", file=sys.stderr)
+        return 3
+    if proc.returncode != 0:
+        detail = _ANSI_RE.sub("", "\n".join(x for x in (proc.stderr, proc.stdout) if x)).strip()
+        print(f"[labmon] `rclone cleanup {remote}:` 失败（退出码 {proc.returncode}）：{detail[:300] or '无输出'}", file=sys.stderr)
+        return 3
+    print(f"[labmon] 已清空 Google Drive 回收站（远端 {remote}:），正在同步最新额度…")
+    return sync_colab_usage(colab_bin=colab_bin, drive_remote=remote)
 
 
 def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, after_stop: bool = False,

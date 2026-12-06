@@ -111,7 +111,7 @@ labmon server restore <备份>              # 从冷备恢复成这台的看板�
 labmon secret set|rm platform [--user 账号]   # 在看板服务那台机器上放（或删）平台密码：macOS 钥匙串，Linux 600 权限的文件（docs/deploy.md）
 
 labmon colab launch -s <会话> run|batch|attach <labmon_ephemeral 参数>   # 个人 Colab（skills/lab-experiments/colab.md）：短 exec 脱离启动并核对心跳上线，没上线退出 3 并给止损命令；-- <命令> 为裸启动（接 relay）
-labmon colab keepalive -s <会话> --pid N [--project P --host-id H] | stop -s <会话> | sync | cleanup <host_id> | relay …   # 每 5 分钟短 exec 保活、每 15 分钟顺带同步余额（relay 同样）/ 停实例并核对活跃数 / 同步 CU 摘要 / 清理已结束记录 / 纯内网中继
+labmon colab keepalive -s <会话> --pid N [--project P --host-id H] | stop -s <会话> | sync | drive-cleanup [--drive-remote 名] | cleanup <host_id> | relay …   # 保活并顺带同步 / 停实例 / 同步 CU 与 Drive 额度 / 本机清空 Drive 回收站并同步 / 清理已结束记录 / 纯内网中继
 ```
 
 `labmon --help` 列出全部子命令；各命令的含义与规则见上面的文档索引。

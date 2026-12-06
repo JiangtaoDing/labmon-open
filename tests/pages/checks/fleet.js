@@ -201,8 +201,9 @@ module.exports = function register(ctx) {
     const css = ovHtml.replace(/\s+/g, " ");
     has(css, ".dku code { overflow-wrap: anywhere; }"); has(css, ".dkp td:first-child b { overflow-wrap: anywhere; }");
     const narrow = css.slice(css.indexOf("@media (max-width: 600px)"));
-    has(narrow, ".dku tr { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }", "窄屏两行网格");
-    has(narrow, ".dku th:first-child { display: none; }");
+    has(narrow, ".dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:not(:first-child) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "窄屏 3 列带标签网格行");
+    has(narrow, ".dku.storage-bktbl tr:not(:first-child) { display: grid; grid-template-columns: minmax(0, 1fr) auto;", "Drive 分布表窄屏专用 2 列网格");
+    has(narrow, ".dkp tr.link { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "按人表窄屏 3 列带标签网格行");
     const d = page(O, "#/fleet/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
     ok(hd.length > 20, "按人表没有 dkp");
     for (const c of ["7 天", "近 30 天", "文件数", "最近修改"]) has(hd, `hide-sm">${c}</th>`, "窄屏收起 " + c);
