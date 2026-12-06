@@ -521,4 +521,35 @@ module.exports = function register(ctx) {
     const r2 = run(C, "tlRange()"), mid = (r2.t0 + r2.t1) / 2;
     ok(Math.abs(mid - anchor) < 2, `缩放应以光标处（当前窗口中点）为锚：差 ${Math.round(mid - anchor)} 秒`);
   });
+  t("timeline", "时间线拖动防误选下方文字（#752）：鼠标 pointerdown 拦默认选区、触屏不拦、tlCover 禁选字", () => {
+    const C = ovCtx(clone(OV), RR, "#/");
+    const c = tlCount(C);
+    run(C, "render(true); flush()");
+    const mkEvt = (extra = {}) => {
+      const ev = {button: 0, pointerType: "mouse", pointerId: 1, clientX: 400, prevented: false,
+                  target: {closest: () => null}, preventDefault() { this.prevented = true; }, ...extra};
+      return ev;
+    };
+    // 1) 鼠标按下时间线主体：应调用 preventDefault()，避免拖出边界选中下方文字
+    const em = mkEvt();
+    c.L.pointerdown[0](em);
+    ok(em.prevented === true, "鼠标 pointerdown 应调用 preventDefault()");
+    // 2) 拖动越过 4px：tlCover 罩子样式应包含 user-select:none 与 -webkit-user-select:none
+    c.L.pointermove[0](mkEvt({clientX: 420}));
+    const css = run(C, "TL.cv && TL.cv.style.cssText || ''");
+    ok(css.includes("user-select:none") && css.includes("-webkit-user-select:none"), `tlCover 缺少禁选样式：${css}`);
+    c.L.pointerup[0](mkEvt());
+    // 3) 触屏 pointerdown：绝不调用 preventDefault()，保留 touch-action: pan-y 纵向滚动
+    const et = mkEvt({pointerType: "touch"});
+    c.L.pointerdown[0](et);
+    ok(et.prevented === false, "触屏 pointerdown 不应调用 preventDefault()");
+    c.L.pointerup[0](et);
+    // 4) 点在时间线按钮上或右键：不调用 preventDefault()
+    const eb = mkEvt({target: {closest: s => s.includes("[data-tz]") ? {} : null}});
+    c.L.pointerdown[0](eb);
+    ok(eb.prevented === false, "点在 [data-tz] 按钮上不应拦默认行为");
+    const er = mkEvt({button: 2});
+    c.L.pointerdown[0](er);
+    ok(er.prevented === false, "右键 pointerdown 不应拦默认行为");
+  });
 };

@@ -261,6 +261,34 @@ module.exports = function register(ctx) {
     ok(res.r2[0] < 400 && res.r2[1] < 300, `右侧上下都被挡应切到左上，实际 ${JSON.stringify(res.r2)}`);
     ok(res.r3[0] >= 4 && res.r3[0] + 220 <= 1196 && res.r3[1] >= 4 && res.r3[1] + 80 <= 796, `贴边时应不越界，实际 ${JSON.stringify(res.r3)}`);
   });
+  t("project", "时间线依赖悬停在移出文档/窗口失焦时清除，且平移后 depAvoid 含 TL.dx 偏移（#752）", () => {
+    const A = pjCtx(J("project_deps.json"), EVN); app(A);
+    run(A, `TL.v = {a: ${-10 * H}, b: ${8 * H}}; drawTimeline()`);
+    // 1) mouseleave 清除 depHover
+    run(A, 'depHover("dp_prep2")');
+    ok(run(A, "DEPH.id") === "dp_prep2" && el(A, "tlbox").classList.contains("dh"), "悬停依赖任务应点亮 .dh");
+    run(A, "(document.documentElement.on.mouseleave || []).forEach(fn => fn())");
+    ok(run(A, "DEPH.id") === null && !el(A, "tlbox").classList.contains("dh"), "documentElement mouseleave 应清除依赖高亮");
+    // 2) window blur 清除 depHover
+    run(A, 'depHover("dp_prep2")');
+    ok(el(A, "tlbox").classList.contains("dh"), "再次悬停应点亮 .dh");
+    run(A, "(winOn.blur || []).forEach(fn => fn())");
+    ok(run(A, "DEPH.id") === null && !el(A, "tlbox").classList.contains("dh"), "window blur 应清除依赖高亮");
+    // 3) 平移 TL.dx 后，depAvoid 返回的所有避让矩形 x0/x1 均加上 TL.dx 偏移
+    const diff = run(A, `(() => {
+      const prevQs = document.querySelector, prevDx = TL.dx;
+      document.querySelector = s => s === "#tlbox svg" ? {getBoundingClientRect: () => ({left: 10, top: 200})} : prevQs.call(document, s);
+      try {
+        const el = {closest: s => s === "#tlbox [data-j]" ? {dataset: {j: "dp_prep2"}} : null};
+        TL.dx = 0; const a0 = depAvoid({}, el);
+        TL.dx = -125; const a1 = depAvoid({}, el);
+        return {n0: a0.length, n1: a1.length, ok: a0.every((r, i) => Math.abs((a1[i].x0 - r.x0) - (-125)) < 1e-6 && Math.abs((a1[i].x1 - r.x1) - (-125)) < 1e-6)};
+      } finally {
+        TL.dx = prevDx; document.querySelector = prevQs;
+      }
+    })()`);
+    ok(diff.n0 > 0 && diff.n0 === diff.n1 && diff.ok, `平移后 depAvoid 坐标应带 TL.dx 偏移：${JSON.stringify(diff)}`);
+  });
   t("project", "时间线长等待与多前置依赖提示去重截断且不撑满屏（#362）", () => {
     const N = JSON.parse(JSON.stringify(PJ));
     const lane = N.lanes[0];

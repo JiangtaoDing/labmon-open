@@ -41,8 +41,7 @@ from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_du
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, consumes, event_sched, is_hold, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
-from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
+from .worker.pure import DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, consumes, event_sched, is_hold, job_hints, job_key, list_path, overrun_left, same_list  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -237,6 +236,19 @@ def _parse_queue_log(lines: list[str]) -> dict:
     return jobs
 
 
+def _cmd_deps(deps: list[str], deps_any: list[str], pid: str) -> list[list[str]]:
+    """把 job_hints 解出的 deps/deps_any 经唯一 job_key 规范为与 plan['deps'] 一致的 [[项目, 任务(, 'any')]] 并去重保序。"""
+    out, seen = [], set()
+    for items, any_ok in ((deps, False), (deps_any, True)):
+        for a in items:
+            p, n = job_key(a, pid)
+            k = (p, n, any_ok)
+            if k not in seen:
+                seen.add(k)
+                out.append([p, n, "any"] if any_ok else [p, n])
+    return out
+
+
 def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
     log = _parse_queue_log(raw.get("log_tail", []))
     marks = raw.get("marks", {})
@@ -247,10 +259,14 @@ def parse_gpu_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
     for j in raw.get("jobs", []):
         name = j["name"]
         lj = log.get(name, {})
+        cmd = j.get("cmd")
+        h = job_hints(cmd) if cmd is not None else None
         ngpu = j.get("ngpu")
-        if ngpu is None and j.get("cmd") is not None:
-            ngpu = job_hints(j["cmd"])["ngpu"]
+        if ngpu is None and h is not None:
+            ngpu = h["ngpu"]
         row = {"id": name, "est_min": j.get("est_min"), "dur": durs.get(name), "plan": plan.get(name), "ngpu": ngpu}
+        if h and (h["deps"] or h["deps_any"]):
+            row["_raw_deps"] = (h["deps"], h["deps_any"])
         if f"{name}.done" in marks or f"{name}.failed" in marks:
             row["status"] = "done" if f"{name}.done" in marks else "failed"
             row["end_ts"] = lj.get("end") or marks.get(f"{name}.done") or marks.get(f"{name}.failed")
@@ -1416,16 +1432,21 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
     fresh：这一轮读到了数据；探针失败、车道用的是上一次的（build 里的 last_probe）时为 False，已用时间与日志静默照常长，
     日志不更新与 noprogress 按它算不准，不报（主机掉线另有 host_down；整个离开内网时 collect 另外整体过滤）。"""
     key = f"{lane_id}/{j['id']}"
-    d, pl = j.pop("dur") or {}, j.pop("plan")   # 预计时长：worker 的 duration（同类历史、实际/估时比值），没有就用清单估时
+    d, pl, raw_deps = j.pop("dur") or {}, j.pop("plan"), j.pop("_raw_deps", None)   # 预计时长：worker 的 duration（同类历史、实际/估时比值），没有就用清单估时
     j["dur_min"] = d.get("min", j["est_min"])
     j["dur_src"] = d.get("src") or ("清单估时" if j["est_min"] is not None else None)
-    if pl and pl.get("deps"):
+    plan_deps = bool(pl and pl.get("deps"))
+    if plan_deps:
         j["deps"] = pl["deps"]
         if pl.get("wait"):
             j["wait"] = pl["wait"]           # 其中此刻还没满足的：页面写“等 X”只用它（#587）
         if j["hold"] and pl.get("t1"):
             j["dur_min"] = (pl["t1"] - pl["t0"]) / 60
             j["dur_src"] = "等 %s 跑完" % "、".join(d[1] if d[0] == pid else f"{d[0]} 的 {d[1]}" for d in pl["deps"])
+    elif raw_deps:
+        # 无推演结果（已完成/失败、暂停/卡住/待核验、共享清单非推演态或不归 worker 管的队列）：
+        # 经唯一 job_hints + job_key 静态解析 deps，只用于时间线依赖连线与悬停说明，不写 wait、不改占位任务时长推演
+        j["deps"] = _cmd_deps(raw_deps[0], raw_deps[1], pid)
     if d.get("k") is not None:                 # 各类任务的 实际/估时 汇到计划项（页面只看计划项的 ratios）
         x = work["ratios"].setdefault(j["group"], {}).setdefault(d["cls"], {"cls": d["cls"], "k": d["k"], "src": j["dur_src"], "open": False})
         x["open"] |= j["status"] in ("running", "queued")
@@ -1477,9 +1498,9 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             elif j["hold"]:
                 # 没写依赖、超了估时的占位任务同 worker 的 run_end：剩余按 overrun_left，不当“马上结束”
                 e = (j["est_min"] or 0) * 60
-                rem = (max(0.0, pl["t1"] - t) if pl and pl.get("t1") else overrun_left(el) if e and el > e and not j.get("deps")
+                rem = (max(0.0, pl["t1"] - t) if pl and pl.get("t1") else overrun_left(el) if e and el > e and not plan_deps
                        else max(0.0, e - el))
-                j["eta_source"] = j["dur_src"] if j.get("deps") else "暂停（等条件放行，时长按估时猜）"
+                j["eta_source"] = j["dur_src"] if plan_deps else "暂停（等条件放行，时长按估时猜）"
             elif j["dur_min"] is not None:
                 # 超了估时又看不出进度：剩余按 overrun_left（已用的 20%、至少 10 分钟，与 worker 的 run_end 同一口径），不写 0（#138）
                 rem = j["dur_min"] * 60 - el if j["dur_min"] * 60 >= el else overrun_left(el)
@@ -1609,7 +1630,7 @@ def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 
         for j in queued:
             pl = plans[j["id"]]
             j["plan_start_ts"] = s = max(pl["t0"], t)
-            j["eta_ts"] = pl["t1"] and (max(pl["t1"], s) if j["hold"] and j.get("deps") else pl["t1"] + s - pl["t0"])
+            j["eta_ts"] = pl["t1"] and (max(pl["t1"], s) if j["hold"] and pl.get("deps") else pl["t1"] + s - pl["t0"])
             if pl.get("after"):
                 j["after"] = pl["after"]
         return
@@ -1623,9 +1644,9 @@ def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 
         s = pl["t0"] + (end - pt1 if pt1 is not None and end is not None and abs(pl["t0"] - pt1) <= 1 else 0)
         s = max(s, t, end or t)
         j["plan_start_ts"] = s
-        if pl["t1"] and j["hold"] and j.get("deps"):
-            same = all(d[0] == pid and ends.get(d[1]) for d in j["deps"])
-            j["eta_ts"] = max([s] + [ends[d[1]] for d in j["deps"]]) if same else max(pl["t1"], s)
+        if pl["t1"] and j["hold"] and pl.get("deps"):
+            same = all(d[0] == pid and ends.get(d[1]) for d in pl["deps"])
+            j["eta_ts"] = max([s] + [ends[d[1]] for d in pl["deps"]]) if same else max(pl["t1"], s)
         else:
             j["eta_ts"] = pl["t1"] and pl["t1"] + s - pl["t0"]
         ends[j["id"]] = j["eta_ts"]

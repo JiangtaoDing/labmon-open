@@ -15,7 +15,7 @@ function mkEl(tag = "div") {
     toggleAttribute(k, on) { on ? (el.attrs[k] = "") : delete el.attrs[k]; },
     querySelector() { return null; }, querySelectorAll() { return []; }, getBoundingClientRect() { return {left: 0, top: 0, width: 900, height: 400, right: 900, bottom: 400}; },
     contains() { return false; }, closest() { return null; }, matches() { return false; },
-    focus() {}, blur() {}, click() {}, scrollIntoView() {}, addEventListener() {}, removeEventListener() {},
+    focus() {}, blur() {}, click() {}, scrollIntoView() {}, on: {}, addEventListener(type, fn) { (el.on[type] ||= []).push(fn); }, removeEventListener() {},
     remove() { const p = el.parentElement; if (p) p.children = p.children.filter(x => x !== el); el.parentElement = null; },
   };
   return el;

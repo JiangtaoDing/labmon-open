@@ -1739,6 +1739,61 @@ class ParseGpuQueueTest(unittest.TestCase):
         _, jobs = C.parse_gpu_queue(self.raw(current=[dict(cur, alive=False)]), t)
         self.assertEqual({x["id"]: x["status"] for x in jobs}["r"], "queued")                                 # 进程不在：当前任务只算排队
 
+    def test_static_deps_without_plan_and_plan_precedence(self):
+        """#752：done/failed/paused/verify/无推演队列仍从 cmd 经唯一 job_hints+job_key 产出 deps；已有 plan 时沿用不重复，且不误改占位时长。"""
+        from labmon import probe as PR
+        t = self.T
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            st = root / "st"
+            st.mkdir()
+            qfile = root / "jobs.txt"
+            qfile.write_text("\n".join([
+                "prep | echo prep # est_min=10",
+                "train_done | echo tr # est_min=20 after=prep,other/ext,prep afterany=prep,other/any_job",
+                "eval_fail | echo ev # est_min=5 after=train_done",
+                "verify_q | echo vq # est_min=15 afterany=eval_fail",
+                "hold_wait | sleep 60 # est_min=10 after=prep",
+                "planned_q | echo pq # est_min=30 after=prep",
+            ]) + "\n", encoding="utf-8")
+            (st / "prep.done").write_text("", encoding="utf-8")
+            (st / "train_done.done").write_text("", encoding="utf-8")
+            (st / "eval_fail.failed").write_text("", encoding="utf-8")
+            (st / "verify_q.verify").write_text("", encoding="utf-8")
+            raw = PR.queue_gpu_queue({"root": str(root), "jobs": "jobs.txt", "state_dir": "st"})
+        # 注入部分 plan（仅 planned_q 有推演）与 running 占位任务（无 plan）
+        raw["worker"] = {
+            "plan": {"planned_q": {"t0": t + 60, "t1": t + 1860, "deps": [["p", "prep"]], "wait": [["p", "prep"]]}},
+            "dur": {},
+        }
+        raw["current"] = [{"name": "hold_wait", "pid": 99, "t0": t - 900, "alive": True, "stopped": False}]
+        _, jobs = C.parse_gpu_queue(raw, t)
+        work = {"prog": {}, "segs": {}, "multi": set(), "susp": {}, "ratios": {}}
+        al = {"log_silent_min": 0}
+        by = {}
+        for j in jobs:
+            j["lane"] = "q"
+            j["hold"] = C.is_hold(j["id"])
+            j["group"] = None
+            C._job_times(j, "q", "p", al, work, [], t, "h 车道 1")
+            by[j["id"]] = j
+            self.assertNotIn("_raw_deps", j)
+        # done 任务：去重保序，含跨项目与 afterany 的 "any" 标记，不写 wait
+        self.assertEqual(by["train_done"]["deps"], [["p", "prep"], ["other", "ext"], ["p", "prep", "any"], ["other", "any_job", "any"]])
+        self.assertNotIn("wait", by["train_done"])
+        # failed / verify（无 plan）：同样静态解出 deps 且不写 wait
+        self.assertEqual(by["eval_fail"]["deps"], [["p", "train_done"]])
+        self.assertNotIn("wait", by["eval_fail"])
+        self.assertEqual(by["verify_q"]["deps"], [["p", "eval_fail", "any"]])
+        self.assertNotIn("wait", by["verify_q"])
+        # 已有 plan["deps"] 的排队任务：沿用 plan["deps"] 与 plan["wait"]，不重复
+        self.assertEqual(by["planned_q"]["deps"], [["p", "prep"]])
+        self.assertEqual(by["planned_q"]["wait"], [["p", "prep"]])
+        # 无 plan 的 running 占位任务：虽有静态 deps，但不误改时长推演与文案（仍走“时长按估时猜”与 overrun_left）
+        self.assertEqual(by["hold_wait"]["deps"], [["p", "prep"]])
+        self.assertEqual(by["hold_wait"]["eta_source"], "暂停（等条件放行，时长按估时猜）")
+        self.assertGreater(by["hold_wait"]["remaining_min"], 0)
+
 
 class LaneSpecsTest(unittest.TestCase):
     """配置里的队列 → 车道规格：同机照配置顺序叫“车道 N”、接用途；通配符队列按探针发现的清单展开，没启动过或跑完久无活动的隐藏

@@ -372,7 +372,8 @@ const awayText = j => !j.host ? "" : D.lanes.find(l => l.id === j.lane)?.shared
   ? `由 ${hostShort(hostOf(j.host))} 认领` + (j.frozen ? "（所在主机失联，所有权冻结）" : "") : `在 ${hostShort(hostOf(j.host))} 上跑完`;
 const jobLane = (j, l) => laneName(l, D.hosts) + (j.host ? `（${awayText(j)}）` : "");
 // 车道跑的计划项（按开始先后）：车道不绑定实验，跑什么从任务得出；gshort 是计划项的简称（自动分组去掉结尾的 _）
-const holdGuess = js => js.some(j => j.hold && !j.deps && (j.status === "running" || j.status === "queued"));   // 有没写 after= 的占位任务：时长按估时猜
+const holdDepEta = j => !!(j.deps && j.dur_src && j.dur_src !== "清单估时");
+const holdGuess = js => js.some(j => j.hold && !holdDepEta(j) && (j.status === "running" || j.status === "queued"));   // 有没写 after= 或无推演的占位任务：时长按估时猜
 const laneGroups = js => [...new Set(js.filter(j => j.group && !j.hold).sort((a, b) => (jobT0(a) ?? Infinity) - (jobT0(b) ?? Infinity)).map(j => j.group))];
 const gshort = id => id.replace(/[_-]+$/, "");
 // 时间线条上写的任务名：自动分组的去掉计划项前缀（id 就是前缀；颜色与标题旁已表明计划项），占位任务去掉开头的 hold_ / pause_（条上写了“暂停”）；悬停里是全名
@@ -1407,7 +1408,7 @@ function depRoute(A, B, mid) {
 function depLines(c) {
   const P = c.pos || {}, key = new Set();
   DEPH.pos = P; DEPH.edges = [];
-  const E = depEdges().filter(([a, b]) => P[a] && P[b] && P[b].x0 >= P[a].x1 - 1 && !key.has(a + "\n" + b) && key.add(a + "\n" + b));
+  const E = depEdges().filter(([a, b]) => P[a] && P[b] && P[b].x0 >= P[a].x1 - 2 && !key.has(a + "\n" + b) && key.add(a + "\n" + b));
   if (!E.length) return "";
   c.seen.add("dep");
   const rows = {};
@@ -1432,7 +1433,7 @@ function depAvoid(e, el) {
   if (!ch) return null;
   const r = document.querySelector("#tlbox svg")?.getBoundingClientRect?.();
   if (!r) return null;
-  const ox = r.left, oy = r.top, out = [];
+  const ox = r.left + (TL.dx || 0), oy = r.top, out = [];
   for (const cid of ch) {
     const p = DEPH.pos[cid];
     if (p) out.push({x0: ox + p.x0 - 2, y0: oy + p.yt, x1: ox + p.x1 + 2, y1: oy + p.yb, w: cid === id ? 1 : 1.5});
@@ -1644,7 +1645,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
   const drawJob = (j, a0, e0, k) => {
     const xa = c.X(Math.max(a0, c.t0)), xe = c.X(Math.min(e0, c.t1)), w = Math.max(1.5, xe - xa - 1.5);
     const col = j.status === "failed" ? (j.killed ? "var(--warn)" : "var(--bad)") : gcolor(j.group);
-    const tt = `${j.id}\n${stOf(j)[0]} · ${ts(a0)} → ${ts(e0)}` + (j.hold && j.status !== "done" ? `（${j.deps ? clipWaitWhy(j.dur_src) : "时长按估时猜"}）` : "")
+    const tt = `${j.id}\n${stOf(j)[0]} · ${ts(a0)} → ${ts(e0)}` + (j.hold && j.status !== "done" ? `（${holdDepEta(j) ? clipWaitWhy(j.dur_src) : "时长按估时猜"}）` : "")
       + (j.deps && !j.hold ? `\n${j.status === "queued" && j.wait ? `等 ${afterText(j.wait, D.id)} 跑完才开始` : "依赖 " + afterText(j.deps, D.id)}` : "") + (j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
       + (j.dur_min ? `\n预计 ${dur(j.dur_min * 60)}` : "") + (j.overrun_min ? ` · 已超 ${dur(j.overrun_min * 60)}` : "") + (j.actual_min != null ? ` · 实际 ${dur(j.actual_min * 60)}` : "")
       + (j.status === "running" && !j.hold && j.eta_source ? `\n预计结束依据：${j.eta_source}` : "") + (j.host ? `\n${awayText(j)}（${l.shared ? `${sharedWhat(l.shared).name}，${sharedWhat(l.shared).who}逐行认领` : "清单已搬到 " + hostShort(hostOf(l.host))}）` : "")
@@ -1782,7 +1783,7 @@ function runItem(j, l) {
     ${segBar([{w: jobFrac(j) * 100, bg: "var(--muted)"}], {cls: "meter", style: "margin:4px 0 0"})}</div>`;
   if (j.hold) return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已等 ${dur(j.elapsed_min * 60)}${holdLine(j)}` + (j.last_line ? "\n" + j.last_line : ""))}>
     <div class="row"><span class="sm" style="color:var(--warn);font-weight:600">⏸ 暂停中</span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
-      <span class="sm nw">已等 <b>${dur(j.elapsed_min * 60)}</b>${j.deps ? ` · 预计 ${tsNear(j.eta_ts)} 放行` : ""}</span></div>
+      <span class="sm nw">已等 <b>${dur(j.elapsed_min * 60)}</b>${holdDepEta(j) && j.eta_ts ? ` · 预计 ${tsNear(j.eta_ts)} 放行` : ""}</span></div>
     <div class="sm mut ell" style="margin-top:3px">${esc(j.last_line || "等条件放行")}</div></div>`;
   const ph = ephemeralPhase(j);
   if (ph && ph.key !== "running") return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)}\n阶段：${ph.label}（暂停 noprogress 告警与 ETA 推演）` + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
@@ -1799,7 +1800,7 @@ function runItem(j, l) {
       : `<div class="sm mut" style="margin-top:2px">${j.progress ? "速度曲线需要两次以上进度采样" : j.overrun_min ? "日志没有进度行，已超出估时，完成时间未知" : "日志没有进度行，按估时推算"}</div>`}</div>`;
 }
 // 运行中占位任务悬停里放行的那一句（详细视图与紧凑行共用）：写了依赖的是推演的放行时刻，没写的给估时
-const holdLine = j => j.deps ? `\n预计 ${ts(j.eta_ts)} 放行（${clipWaitWhy(j.dur_src)}；放不放仍看它自己的条件）` : j.est_min ? "\n估时 " + dur(j.est_min * 60) + "（等条件放行，实际可长可短）" : "";
+const holdLine = j => holdDepEta(j) && j.eta_ts ? `\n预计 ${ts(j.eta_ts)} 放行（${clipWaitWhy(j.dur_src)}；放不放仍看它自己的条件）` : j.est_min ? "\n估时 " + dur(j.est_min * 60) + "（等条件放行，实际可长可短）" : "";
 // 紧凑视图：按计划项分组（组按最早结束排，没分组的归「未分组」），组头一行汇总、可收起；组内一个任务一行，速度与依据放悬停；没在跑的车道合成一行
 function runCompact(run) {
   const by = new Map();
@@ -2234,6 +2235,8 @@ document.addEventListener("pointerover", e => {
   const g = e.target.closest?.("#tlbox [data-j]");
   depHover(g ? g.dataset.j : null);
 });
+document.documentElement?.addEventListener?.("mouseleave", () => depHover(null));
+window.addEventListener("blur", () => depHover(null));
 document.addEventListener("keydown", e => {
   if (KPI_OPEN) {
     if (e.key === "Escape") { closeKpi(); return; }

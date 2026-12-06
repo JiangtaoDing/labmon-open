@@ -1471,7 +1471,7 @@ function tlTicks(t0, t1, n) {
 // 拖着时盖一层透明的罩子显示抓手光标（#650）：以前给 #tlbox 加类、让里面每个元素都换光标，上万个节点时一开一关各要重算一遍样式（7 天视图约 25ms）
 function tlCover(on) {
   if (!on) { TL.cv?.remove?.(); return; }
-  if (!TL.cv) { TL.cv = document.createElement("div"); TL.cv.style.cssText = "position:fixed;inset:0;z-index:2147483647;cursor:grabbing"; }
+  if (!TL.cv) { TL.cv = document.createElement("div"); TL.cv.style.cssText = "position:fixed;inset:0;z-index:2147483647;cursor:grabbing;user-select:none;-webkit-user-select:none"; }
   document.body.appendChild(TL.cv);
 }
 // 拖动平移、⌘/Ctrl＋滚轮或双指捏合缩放、横向滚动平移、双击放大（Shift 缩小）；box 本身不随重画替换，只绑一次
@@ -1481,6 +1481,7 @@ function tlBind(box) {
   const tAt = cx => tlAt(box, cx);
   box.addEventListener("pointerdown", e => {
     if (e.button || !TL.g || e.target.closest("[data-tlall],[data-tz]")) return;
+    if (e.pointerType === "mouse") e.preventDefault();   // 阻止鼠标拖动产生下方文本选区；不拦触屏以保留 touch-action: pan-y 纵向滚动
     TL.d = {x: e.clientX, r: tlRange(), moved: false};
   });
   box.addEventListener("pointermove", e => {
