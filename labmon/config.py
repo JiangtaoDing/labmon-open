@@ -2639,3 +2639,26 @@ def load(path: str | Path, text: str | None = None, files: Path | None = None, o
     for k, spec in ALERT_KEYS.items():       # log_silent_min >0 时：运行中任务的日志这么久没更新就告警
         al.setdefault(k, spec[4])
     return cfg
+
+
+_CAPS_EXPORTS = frozenset({
+    "CAP_PROFILES",
+    "FEATURE_NEEDS",
+    "HostCaps",
+    "HostRuntime",
+    "caps_from_dict",
+    "caps_of_entry",
+    "caps_to_dict",
+    "host_caps",
+    "host_runtime",
+    "host_tags",
+    "supports",
+})
+
+
+def __getattr__(name: str):
+    """转发 labmon.caps 唯一能力模型导出，避免 caps.py 导入 config.py 时循环依赖（#690 U1 / #704）。"""
+    if name in _CAPS_EXPORTS:
+        from . import caps as _caps
+        return getattr(_caps, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

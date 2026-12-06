@@ -47,6 +47,7 @@ Closes #
 **唯一实现表与判定清盘**
 - [ ] 对照 docs/concepts.md 的唯一实现表搜过，没有第二份；新增或扩展了表里哪一项：
 - [ ] 新增或改写概念判定函数：已全仓 `/usr/bin/grep` 清除残余手写判断（不留配置/快照混用分支）；无关写“无关”
+- [ ] 主机相关功能与能力声明（#690 Q8）：已在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力并补齐 `CAP_PROFILES` 矩阵断言，对不支持的主机类别在页面/命令行给出自然中文原因（`supports`），且 `tests/test_caps_ratchet.py` 棘轮只降不升；无关写“无关”
 
 **文档**
 - [ ] 文档在本 PR 里一起改了（不另开 PR 补）；行为变了的地方已同步、旧说法已删：README.md / docs/workbench.md / docs/worker.md / docs/fleet.md / docs/schema.md / docs/scheduler.md（设计与依据）/ skills/lab-experiments/SKILL.md / AGENTS.md / docs/concepts.md（唯一实现表）/ docs/workflow.html（改了工作流时）

@@ -660,6 +660,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
                 msgs.append(done)
                 st.update(returning=None, done=round(t))
                 out += msgs
+                e["borrow"] = None
                 returned_any = True
                 continue
             except ConfigError as x:
@@ -729,6 +730,7 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
                 msgs.append(done)
                 st.update(returning=None, done=round(t))
                 out += msgs
+                e["borrow"] = None
                 returned_any = True
                 continue
             except ConfigError as x:                 # 多半是连不上：这一次要还只说一次，连上还掉了再报结果

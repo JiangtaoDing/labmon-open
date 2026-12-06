@@ -122,7 +122,7 @@ Issue、PR、评论、源码、测试夹具和 CI 输出均可公开阅读。只
 - **PR** 按模板写档位、`Closes`、影响清单、按推荐先做的决定、跑了哪些测试、改了哪些文档。开 PR 前必过**机械化自检 3 件套**：
   - **文档四件套核对**：凡改用户可见行为或权限，开 PR 前必核对 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`；
   - **真实上游集成单测**：跨模块消费上游结构（如 `_host_entry()`、`collect()`）的函数，禁止只用手写简化 mock dict 测试，必须补真实上游构造器集成断言（特别是配置态与快照态分类等价性）；
-  - **新判定全仓替换核查**：新增或改写概念判定函数时，必做全仓 `/usr/bin/grep` 清除残余手写判断（不留配置/快照混用分支）。
+  - **新判定全仓替换核查**：新增或改写概念判定函数时，必做全仓 `/usr/bin/grep` 清除残余手写判断（不留配置/快照混用分支）；涉及主机能力或新主机功能时，须在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力与不支持原因，并过 `tests/test_caps_ratchet.py` 棘轮测试。
   CI 绿、[审查](#审查要点)通过后 squash 合并，谁合并见审查要点。
   合并后不马上部署，进下一批（[部署到本机看板](#部署到本机看板)）；修了严重 bug 要当场部署的，PR 正文写明。
 - **设计说明**（第 3、4 档）按 [docs/interactions.md](docs/interactions.md) 写，贴在 Issue 评论里；第 2 档只写“根因 + 改法”。里面的问题按[三类](#事先同意的事与要等维护者的事)标明：自己定、按推荐先做、必须等。
@@ -305,6 +305,7 @@ Codex 派工时由总控自动选型（#281）：
    跨模块消费上游结构（如 `_host_entry()`、`collect()`）的函数已补真实上游构造器集成断言（含配置态与快照态分类等价性，不光用手写简化 mock dict）；跨主机的逻辑有多主机用例（`tests/fixtures.Hosts`）；改了页面的补了快照与断言。
 6. **硬约束**：[「只守真会出事的规则」](#只守真会出事的规则)一条没破。
 7. **PR 正文**：写了档位；每个号各有一个 `Closes`；影响清单按 Issue 分节；“按推荐先做的决定”都列了，里面没有混进“必须等”的事。
+8. **主机能力与 `FEATURE_NEEDS`**（#690 Q8 / #704）：新增或扩展主机相关功能时，已在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力并给出不支持时的自然中文原因（`supports`），覆盖 `CAP_PROFILES` 能力档案矩阵断言，对不支持的类别页面是否展示原因；未在白名单（`config.py` / `caps.py` / `link.py`）外新增 `is_standalone(`、`is_agent(`、`.get("ephemeral")`、`h.ephemeral`、`member_auto`、`isColabHost` 条件分支（过 `tests/test_caps_ratchet.py` 棘轮测试）。
 
 审查发现影响清单本身缺一维或缺一个警示例子，在审查评论里提出（审查者不改代码）；实现者在同一个 PR 里补进 `docs/interactions.md`，或合并后当文档小修直接提交 main。
 

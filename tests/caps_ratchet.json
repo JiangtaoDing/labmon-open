@@ -1,0 +1,146 @@
+{
+  "_comment": "主机能力棘轮基线（#690 U1 / #704）：逐文件统计非注释代码行中旧主机类别谓词出现次数，只许降不许升；后续 U2-U9 清理时同步调低对应计数。",
+  "whitelist": [
+    "labmon/caps.py",
+    "labmon/config.py",
+    "labmon/link.py"
+  ],
+  "patterns": [
+    "is_standalone(",
+    "is_agent(",
+    ".get(\"ephemeral\")",
+    "h.ephemeral",
+    "member_auto",
+    "isColabHost"
+  ],
+  "files": {
+    "labmon/agent.py": {
+      "is_agent(": 1,
+      "is_standalone(": 8,
+      "member_auto": 4
+    },
+    "labmon/api.py": {
+      ".get(\"ephemeral\")": 5,
+      "is_standalone(": 6
+    },
+    "labmon/borrow.py": {
+      "member_auto": 2
+    },
+    "labmon/colab_launch.py": {
+      ".get(\"ephemeral\")": 1
+    },
+    "labmon/collect.py": {
+      ".get(\"ephemeral\")": 10,
+      "is_agent(": 4,
+      "is_standalone(": 1
+    },
+    "labmon/common.js": {
+      "h.ephemeral": 1,
+      "isColabHost": 2
+    },
+    "labmon/depchain.py": {
+      ".get(\"ephemeral\")": 1
+    },
+    "labmon/disk.py": {
+      "is_standalone(": 3
+    },
+    "labmon/ephemeral.py": {
+      ".get(\"ephemeral\")": 1
+    },
+    "labmon/exthost.py": {
+      "is_agent(": 6,
+      "member_auto": 1
+    },
+    "labmon/fleetboot.py": {
+      "member_auto": 1
+    },
+    "labmon/fleetops.py": {
+      "member_auto": 1
+    },
+    "labmon/labmon_agent.py": {
+      "member_auto": 2
+    },
+    "labmon/lan.py": {
+      "is_standalone(": 1
+    },
+    "labmon/lease.py": {
+      "is_agent(": 1,
+      "is_standalone(": 1,
+      "member_auto": 1
+    },
+    "labmon/overview.py": {
+      ".get(\"ephemeral\")": 3,
+      "is_agent(": 7,
+      "is_standalone(": 12,
+      "member_auto": 15
+    },
+    "labmon/overview_js/account.js": {
+      "isColabHost": 2
+    },
+    "labmon/overview_js/core.js": {
+      "h.ephemeral": 5,
+      "isColabHost": 1
+    },
+    "labmon/overview_js/fleet.js": {
+      "h.ephemeral": 2,
+      "isColabHost": 1,
+      "member_auto": 2
+    },
+    "labmon/overview_js/home.js": {
+      "h.ephemeral": 15,
+      "isColabHost": 1,
+      "member_auto": 1
+    },
+    "labmon/overview_js/project.js": {
+      "h.ephemeral": 2,
+      "member_auto": 2
+    },
+    "labmon/overview_js/sched.js": {
+      "h.ephemeral": 1,
+      "member_auto": 1
+    },
+    "labmon/overview_js/storage.js": {
+      "h.ephemeral": 6,
+      "isColabHost": 1
+    },
+    "labmon/page.html": {
+      "h.ephemeral": 16,
+      "isColabHost": 1
+    },
+    "labmon/pool.py": {
+      ".get(\"ephemeral\")": 3,
+      "is_agent(": 3,
+      "is_standalone(": 3,
+      "member_auto": 3
+    },
+    "labmon/projects.py": {
+      ".get(\"ephemeral\")": 1
+    },
+    "labmon/queuectl.py": {
+      "is_agent(": 2,
+      "is_standalone(": 3
+    },
+    "labmon/serve.py": {
+      "is_standalone(": 3
+    },
+    "labmon/users.py": {
+      ".get(\"ephemeral\")": 3,
+      "is_standalone(": 1,
+      "member_auto": 4
+    },
+    "labmon/worker/core.py": {
+      "is_standalone(": 10
+    },
+    "labmon/worker/deps.py": {
+      "is_standalone(": 2
+    },
+    "labmon/worker/sched.py": {
+      "is_standalone(": 4
+    },
+    "labmon/workerctl.py": {
+      "is_agent(": 9,
+      "is_standalone(": 12,
+      "member_auto": 3
+    }
+  }
+}
