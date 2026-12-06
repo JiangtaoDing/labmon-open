@@ -203,7 +203,7 @@ function personBar(ps) {
     marks: `<b class="due" style="left:${d}%"></b>`})}
     <span class="sm num nw">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
 }
-// 共有型算力池：总览紧凑卡片（poolSummaryCard）、独立页（poolPage，#/pool）与管理员新建/编辑抽屉（poolDrawer，#/pool/new、#/pool/edit/<id>）。
+// 共有型算力池：独立页（poolPage，#/pool）与管理员新建/编辑抽屉（poolDrawer，#/pool/new、#/pool/edit/<id>）；总览页水位条并入「主机概况」（home.js 的 homePoolStrip）。
 // 池管理严格仅限内网管理员（canPoolManage），公网灰显提示不开放；非池成员普通用户 D.pool 为 null 且隐藏入口。
 const canPoolManage = () => LIVE && !!ME?.admin && ME.entry === "lan" && !!ME.scopes?.includes("admin");
 const POOL_LAN_TIP = "仅内网入口可新建、编辑或删除算力池（不随公网平台操作开放）";
@@ -226,25 +226,6 @@ function poolEditBtn(pid) {
   if (!LIVE || !ME?.admin) return "";
   if (canPoolManage()) return `<button class="btn mini-btn" type="button" data-drw="${esc(DH.pool(pid))}">${icon("pencil")}编辑</button>`;
   return `<button class="btn mini-btn" type="button" disabled ${tip(POOL_LAN_TIP)}>${icon("pencil")}编辑</button>`;
-}
-function poolSummaryCard() {
-  const P = D.pool;
-  if (!P) return "";
-  if (P.error) return `<div class="alerts"><div>⚠ 共有算力池配置错误：${esc(P.error)}</div></div>`;
-  const ps = P.pools || [];
-  if (!ps.length) return "";
-  const rows = ps.map(p => {
-    const q = p.queue || {};
-    return `<tr class="link" tabindex="0" data-go="#/pool">
-      <td><b>${esc(p.label)}</b> <code class="sm">${esc(p.host_id)}</code> ${p.exclusive ? `<span class="badge b-mute" ${tip("独占模式：禁止向池内单台主机直投，请经算力池统一提交")}>独占</span>` : `<span class="badge b-ok" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放</span>`}</td>
-      <td class="r">${p.online} / ${p.total}</td>
-      <td class="r">${p.free_gpus} / ${p.gpus}</td>
-      <td class="r">${p.running} / ${p.queued}</td>
-      <td class="r">${q.lists || 0}</td>
-      <td class="r">${q.backlog || 0}</td></tr>`;
-  }).join("");
-  return `<div class="card"><div class="chd wrap"><b>共有算力池</b>${helpTip("pool_mode")}<span class="sm mut" ${tip("向算力池提交的清单登记在池的共享队列里，池内各台按人公平份额逐行认领")}>池内各台按人公平份额逐行认领</span><span class="sp"></span><a class="sm" href="#/pool">详情 →</a></div>
-    <div class="scroll"><table class="pooltbl"><tr class="m-hd"><th>算力池</th><th class="r">在线主机</th><th class="r">空闲 / 总 GPU</th><th class="r">运行 / 排队</th><th class="r">共享清单</th><th class="r">积压行</th></tr>${rows}</table></div></div>`;
 }
 
 // 算力池多用户调度权重可视化唯一实现（#455）：成员配色、分段份额预览条（算力池页卡片与抽屉共用）、滑块刻度与快捷档
@@ -1629,14 +1610,10 @@ async function poolAct(act, d) {
   }
 }
 
-// mine：只列本人的项目（管理员总览，#645）。D.projects 就是管理员日常工作台的项目集合（users.admin_projects：本人名下与无主），
-// 与普通用户快照里 sched 只留本人项目（#441）同一口径；应得份额照旧按全站在用人员（schedOn）算，算力池页不传、仍列全部
-function schedCard(mine = false) {
-  const S = D.sched, known = p => D.projects.some(x => x.id === p.id);
-  const ps = (S?.projects || []).filter(p => !mine || known(p));
-  if (!ps.length) return "";
-  const hid = ps.length < S.projects.length;
-  const {on: allOn} = schedOn(), on = allOn.filter(p => ps.includes(p)), fo = ps.filter(p => p.focus), pa = ps.filter(p => p.paused), many = schedPeople();
+// 调度规则短句与算法说明唯一生成（#789：总览「项目与调度」融合卡与算力池页「调度」卡共用）
+function schedRuleMeta(ps, {hid = false} = {}) {
+  const S = D.sched || {}, {on: allOn} = schedOn();
+  const on = allOn.filter(p => ps.includes(p)), fo = ps.filter(p => p.focus), pa = ps.filter(p => p.paused), many = schedPeople();
   // 按人分组（#23）：pk 相同的排在一起，组按这人近期用量合计从小到大（与放行的先后一致），组内照原顺序
   // 普通用户只下发本人项目（#441），groups.length <= 1 时不再渲染多余的人分组头与空「按人轮流」副标题
   const groups = [];
@@ -1645,13 +1622,23 @@ function schedCard(mine = false) {
   const gUse = g => g[0].puse;
   if (grouped) groups.sort((a, b) => gUse(a) / pwOf(a[0]) - gUse(b) / pwOf(b[0]));
   const list = g => (g.some(p => on.includes(p)) ? g.filter(p => on.includes(p)) : g).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join("、");
-  // 标题行只留短句（谁优先、按份额轮流、谁暂停），算法细节在旁边的 ⓘ 里
   const activeGroups = groups.filter(g => g.some(p => on.includes(p)));
   const rule = [fo.length ? `${fo.map(p => esc(pname(p.id) + flagText("focus", p))).join("、")} 优先${many ? "（在各自主人的项目里）" : ""}` : "",
     grouped && activeGroups.length ? `按人轮流（${activeGroups.map(g => `${esc(who(g[0]))}${Math.abs(pwOf(g[0]) - 1) > 1e-6 ? ` ×${wtxt(pwOf(g[0]))}` : ""}：${list(g)}`).join("；")}）`
       : `${fo.length ? "其余" : ""}按份额轮流（${(on.length ? on : ps).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join("、")}）`,
     pa.length ? `${pa.map(p => esc(pname(p.id) + flagText("paused", p))).join("、")} 暂停中` : ""].filter(Boolean).join("；");
-  const how = `份额按人算：先比人，同一人的几个项目的近期 GPU 用量合起来除以人员权重（默认 1，可在算力池按成员调整），小的先放；同一人的项目之间优先的先，再比用量 ÷ 项目权重，小的先（用量${S.pool_only ? "只算算力池成员主机上的卡·时，借来的卡与池外主机不算" : "是同一共享盘各主机上的卡·时"}，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`;
+  const how = `份额按人算：先比人，同一人的几个项目的近期 GPU 用量合起来除以人员权重（默认 1，可在算力池按成员调整），小的先放；同一人的项目之间优先的先，再比用量 ÷ 项目权重，小的先（用量${S.pool_only ? "只算算力池成员主机上的卡·时，借来的卡与池外主机不算" : "是同一共享盘各主机上的卡·时"}，${wtxt(S.hl_h)} 小时减半）。卡在资源上等满 ${wtxt(S.cap_min)} 分钟的成为屏障，后面只放它放行前跑得完的。`
+    + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。"
+    + (hid ? "\n这里只列你的项目；全部项目的调度在算力池页。" : "");
+  return {on, fo, pa, many, groups, grouped, gUse, rule, how};
+}
+
+// 算力池页全量调度卡（列全站可见项目、按人分组与改他人权重）；总览本人项目调度已并入 home.js 的 projectsSchedCard（#789）
+function schedCard() {
+  const S = D.sched, known = p => D.projects.some(x => x.id === p.id);
+  const ps = S?.projects || [];
+  if (!ps.length) return "";
+  const {groups, grouped, gUse, rule, how} = schedRuleMeta(ps);
   const edit = ps.some(p => canWrite(p.id));
   const row = p => {
     const now = [p.cards ? `占 ${wtxt(p.cards)} 张卡` : "", p.queued ? `排队 ${p.queued}` : "", p.waiting ? `${p.waiting} 个在等` : ""].filter(Boolean).join(" · ");
@@ -1668,7 +1655,7 @@ function schedCard(mine = false) {
       <td class="sm mut" colspan="${edit ? 3 : 2}">合计 ${g1(gUse(g))} 卡·时</td></tr>`;
   };
   return `<div class="card"><div class="chd wrap"><b>调度</b>${helpTip("sched")}<span class="sm mut">${rule}
-      <span class="ii" ${tip(how + "\nworker 每轮按这套规则放行，推演也用它（排位与预计开始见任务卡的等待）。不抢占：正在跑的不停。\n权重、优先与暂停可在此调整，对所有主机（含之后加入的）生效。" + (hid ? "\n这里只列你的项目；全部项目的调度在算力池页。" : ""))}>ⓘ</span>${hid ? ` <a href="#/pool">全部项目</a>` : ""}</span></div>
+      <span class="ii" ${tip(how)}>ⓘ</span></span></div>
     ${SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     <div class="scroll"><table class="schtbl"><tr class="m-hd"><th>项目</th><th ${tip("同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip("颜色条：近期用量（衰减后的卡·时）占的比例；竖线：应得的比例（份额按人算，再按权重分给这人的项目）")}>已用 / 应得</th><th>此刻</th><th>平均等</th>${edit ? "<th></th>" : ""}</tr>
     ${grouped ? groups.map(g => head(g) + g.map(row).join("")).join("") : ps.map(row).join("")}</table></div></div>`;

@@ -35,13 +35,17 @@ module.exports = function register(ctx) {
     ok(/@media\s*\(max-width:\s*600px\)[\s\S]*input\s*\{\s*font-size:\s*16px/.test(lgHtml), "登录页窄屏输入框应为 16px");
   });
 
-  t("mobile", "#354 & #404 核心表格窄屏免横滑卡片化、总览主机卡片墙与移动端防按压错误底纹", () => {
-    for (const cls of [".schtbl", ".jobtbl", ".waittbl", ".projtbl", ".pooltbl", ".donetbl", ".ovrtbl"]) {
+  t("mobile", "#354 & #404 & #789 核心表格窄屏免横滑卡片化、总览紧凑主机条与移动端防按压错误底纹", () => {
+    for (const cls of [".schtbl", ".jobtbl", ".waittbl", ".donetbl", ".ovrtbl"]) {
       has(ovHtml, cls, `overview.html 缺少响应式表格样式 ${cls}`);
     }
+    ok(!ovHtml.includes(".projtbl") && !ovHtml.includes(".pooltbl"), "overview.html 应已清理废弃的 .projtbl / .pooltbl 死样式（#789）");
     has(ovHtml, ".hwall", "overview.html 缺少总览主机卡片墙 .hwall");
+    has(ovHtml, ".hrows", "overview.html 缺少总览紧凑主机列表 .hrows");
+    has(ovHtml, ".prows", "overview.html 缺少总览项目与调度融合列表 .prows");
     has(ovHtml, ".hc {", "overview.html 缺少总览主机卡片 .hc");
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.hc:has\(\.hc-main\[data-go\]:hover\)/.test(ovHtml), ".hc 悬停高亮须限定在 @media (hover: hover) and (pointer: fine) 防止触屏粘滞高亮");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.prow:hover,\s*\.hrow-main:hover/.test(ovHtml), ".prow / .hrow-main 悬停须限定在精确指针媒体查询内");
     ok(!/\n\.hc:hover\b/.test(ovHtml), ".hc:hover 不得暴露在无媒体查询保护的顶层");
     ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.hc-acts\s*>\s*\.btn[^}]*width:\s*auto/.test(ovHtml), "窄屏主机卡独立操作区按钮须固定 width: auto，不得拉成整行防误触");
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*tr\.link:hover td/.test(ovHtml), "tr.link:hover td 须限定在 @media (hover: hover) and (pointer: fine) 防止手机端按压拼图底纹");
@@ -50,7 +54,6 @@ module.exports = function register(ctx) {
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.btn:hover:not\(:disabled\)/.test(ovHtml), ".btn:hover 须限定在 @media (hover: hover) and (pointer: fine)");
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.rtab:hover/.test(ovHtml), ".rtab:hover 须限定在 @media (hover: hover) and (pointer: fine)");
     ok(/a,\s*button,\s*summary,[^}]*-webkit-tap-highlight-color:\s*transparent/.test(ovHtml), "全站可交互元素须统一设置 -webkit-tap-highlight-color: transparent");
-    ok(/\.pooltbl tr:not\(\.m-hd\):not\(\.m-empty\)\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/.test(ovHtml), "手机端算力池表 5 个短指标应同行 5 列紧凑排布");
     ok(!ovHtml.includes(".phstbl") && !ovHtml.includes(".plistbl"), "overview.html 应已清理旧 .phstbl / .plistbl 表格死样式");
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.prc\[data-go\]:hover/.test(ovHtml), ".prc[data-go]:hover 须限定在 @media (hover: hover) and (pointer: fine)");
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.pslot:hover/.test(ovHtml), ".pslot:hover 须限定在 @media (hover: hover) and (pointer: fine)");
@@ -61,7 +64,7 @@ module.exports = function register(ctx) {
     has(pgHtml, ".jdet", "page.html 缺少任务明细窄屏响应式类 .jdet");
     ok(!pgHtml.includes('style="max-width:260px"'), "page.html 产物路径不应写死内联 max-width:260px");
 
-    // 正常与恶意快照：所有渲染出的表格均包裹在 .scroll 内，且总览主机卡片墙区分正常与异常 worker
+    // 正常与恶意快照：所有渲染出的表格均包裹在 .scroll 内，且总览主机紧凑条与主机页卡片墙区分正常与异常 worker
     const OE = ovCtx(OVE, RRE);
     const OS = ovCtx(OVS, RR);
     for (const [label, ctx, routes] of [
@@ -76,16 +79,22 @@ module.exports = function register(ctx) {
       }
     }
     const hNorm = page(O, "#/");
-    has(hNorm, '<div class="hwall">', "首页主机区应渲染响应式卡片墙 .hwall");
-    has(hNorm, 'class="hc"', "首页主机应渲染 .hc 卡片");
-    has(hNorm, 'class="hc-main"', "统一主机卡点击区应为独立 .hc-main");
-    has(hNorm, 'class="bar xs"', "总览主机卡片应使用 4px 极细水平显存微条");
-    ok(!hNorm.includes('class="hc-mk"'), "总览主机资源尾行应采用纯等宽数字行，不再堆叠多余进度条");
-    has(hNorm, '<table class="projtbl">', "首页项目表应带 .projtbl 并由 .scroll 包裹");
+    has(hNorm, '<div class="hrows">', "首页主机区默认应渲染高密度紧凑列表 .hrows");
+    has(hNorm, 'class="hrow"', "首页主机默认应渲染 .hrow 紧凑行");
+    has(hNorm, 'class="hrow-main"', "紧凑主机行点击区应为独立 .hrow-main");
+    has(hNorm, 'class="bar xs hrow-bar"', "总览主机紧凑行应使用 4px 极细水平显存微条");
+    has(hNorm, '<div class="prows">', "首页项目与调度融合卡应渲染 .prows");
+    const hHosts = page(O, "#/hosts");
+    has(hHosts, '<div class="hwall">', "全部主机页应渲染响应式卡片墙 .hwall");
+    has(hHosts, 'class="hc"', "全部主机页应渲染 .hc 卡片");
+    has(hHosts, 'class="hc-main"', "统一主机卡点击区应为独立 .hc-main");
+    ok(!hHosts.includes('class="hc-mk"'), "主机资源尾行应采用纯等宽数字行，不再堆叠多余进度条");
     const hSparse = page(OS, "#/");
-    has(hSparse, 'class="hc off"', "离线或异常 worker 主机应标记 .hc.off");
+    has(hSparse, 'class="hrow off"', "离线或异常 worker 主机在紧凑模式下应标记 .hrow.off");
     has(hSparse, ">掉线</span>", "离线或异常 worker 主机应显示统一状态词「掉线」");
     has(hSparse, "worker 不在", "异常 worker 主机应保留具体原因说明");
+    const hSparseHosts = page(OS, "#/hosts");
+    has(hSparseHosts, 'class="hc off"', "离线或异常 worker 主机在全部主机页应标记 .hc.off");
     const hHost = page(O, "#/host/srv-a");
     has(hHost, 'class="jobtbl no-host"', "主机页运行中任务表应带 no-host");
     has(hHost, 'class="waittbl no-host"', "主机页等待表应带 no-host");
@@ -473,5 +482,76 @@ module.exports = function register(ctx) {
     const usrDisk = page(U, "#/disk");
     clean(usrDisk, "#768 普通用户共享盘页");
     assertAllTablesInScroll(usrDisk, "#768 usrDisk");
+  });
+
+  t("mobile", "#789 375px 手机端首屏优化：告警前 3 条折叠、时间线默认折叠并记忆、超 4 台主机按异常/快到期/在跑优先级露前 4 台", () => {
+    const {ovSrc, ADMIN_ME, accCtx, clickOn} = ctx;
+    const S = clone(OV);
+    S.projects[0].alert_msgs = ["告警 A", "告警 B", "告警 C", "告警 D"];
+    const base = clone(OV.hosts[0]);
+    const mk = (id, label, mut) => {
+      const h = clone(base);
+      h.id = id; h.label = label; h.error = null; h.worker_up = true; h.lease_end = NOW + 10 * 86400;
+      h.status.running = []; h.status.waiting = []; h.status.external = []; h.status.throttle = null;
+      if (mut) mut(h);
+      return h;
+    };
+    // 6 台主机：2 台空闲排在最前，后面依次是 在跑、快到期、掉线异常、再 1 台空闲
+    S.hosts = [
+      mk("h-idle-1", "空闲1"),
+      mk("h-idle-2", "空闲2"),
+      mk("h-run", "在跑机", h => { h.status.running = [clone(base.status.running[0])]; }),
+      mk("h-due", "快到期机", h => { h.lease_end = NOW + 3 * 3600; }),
+      mk("h-down", "掉线机", h => { h.worker_up = false; h.error = "ssh timeout"; h.health = {state: "down", since: NOW - 600, why: "连不上"}; }),
+      mk("h-idle-3", "空闲3"),
+    ];
+    const M = mkCtx(ovSrc, S, {hash: "#/", filename: "overview.js", me: ADMIN_ME});
+    M.innerWidth = 375;
+    run(M, "render(true)");
+    const mh = el(M, "view").innerHTML;
+    clean(mh, "#789 375px 手机端总览");
+
+    // 1. 告警框：4~5 条时通过 .al-dsk + .mob-only 在窄屏默认先露前 3 条 + 展开按钮
+    has(mh, 'class="al-it al-dsk"', "第 4–5 条告警应标 .al-dsk 供窄屏默认折叠");
+    has(mh, "展开其余 ", "窄屏超过 3 条告警应提供展开按钮");
+    has(ovHtml, ".alerts:not(.al-open) .al-dsk { display: none; }", "窄屏 CSS 应默认折叠第 4 条起的告警");
+
+    // 2. 手机端时间线默认折叠，不阻塞运行中/等待中任务列表，点击展开后按手机端 m 独立记忆
+    has(mh, 'data-hact="tl-toggle" aria-expanded="false"', "375px 手机端时间线应默认折叠");
+    ok(run(M, "!TLH") && !mh.includes('id="tlbox"'), "手机端默认折叠时间线不应渲染时间线绘图区");
+    clickOn(M, "[data-hact]", {hact: "tl-toggle"});
+    has(el(M, "view").innerHTML, 'data-hact="tl-toggle" aria-expanded="true"', "点击展开后手机端应显示时间线");
+    ok(run(M, "!!TLH") && run(M, 'ST.get("homeTlOpen").m === true'), "手机端时间线展开态应记在 homeTlOpen.m，不污染桌面端");
+
+    // 3. 超过 4 台主机时默认露前 4 台，且优先展示：掉线异常 > 快到期 > 在跑 > 空闲1；空闲2/空闲3 折起
+    const shownIds = [...el(M, "view").innerHTML.matchAll(/class="hrow[^"]*" data-hid="([^"]+)"/g)].map(m => m[1]);
+    ok(JSON.stringify(shownIds) === JSON.stringify(["h-down", "h-due", "h-run", "h-idle-1"]),
+      "手机端超 4 台主机优先级排序不符：" + JSON.stringify(shownIds));
+    has(el(M, "view").innerHTML, "展开其余 2 台主机", "折叠态应提示剩余台数");
+    has(el(M, "view").innerHTML, 'href="#/hosts">全部主机 →</a>', "应附全部主机直达链接");
+    // 点击展开其余主机
+    clickOn(M, "[data-hact]", {hact: "hosts-more"});
+    const allIds = [...el(M, "view").innerHTML.matchAll(/class="hrow[^"]*" data-hid="([^"]+)"/g)].map(m => m[1]);
+    ok(allIds.length === 6 && allIds.includes("h-idle-3"), "点击展开后应显示全部 6 台主机：" + JSON.stringify(allIds));
+    has(el(M, "view").innerHTML, "收起为精简 4 台");
+    clickOn(M, "[data-hact]", {hact: "hosts-more"});
+    ok([...el(M, "view").innerHTML.matchAll(/class="hrow[^"]*" data-hid="([^"]+)"/g)].length === 4, "再次点击应收回精简 4 台");
+
+    // 4. 回归：同时临期且有其他异常告警（如不可回收内存 ≥ 90%）的主机须保留 3 分，不被前面 4 台仅临期主机（2 分）挤出前 4
+    const hDueOnly = idx => mk(`h-due-${idx}`, `仅临期${idx}`, h => { h.lease_end = NOW + 3 * 3600; });
+    const hDueAndOom = mk("h-due-oom", "临期且内存爆", h => {
+      h.lease_end = NOW + 3 * 3600;
+      h.status.info.mem = {used: 120, anon: 118, limit: 128};
+    });
+    const hIdleExtra = mk("h-idle-extra", "空闲补充");
+    M.__hMix = [hDueOnly(1), hDueOnly(2), hDueOnly(3), hDueOnly(4), hDueAndOom, hIdleExtra];
+    const mixRes = run(M, `({
+      scOom: hostPriorityScore(__hMix[4], D.generated),
+      scDue: hostPriorityScore(__hMix[0], D.generated),
+      picked: pickMobileHosts(__hMix, D.generated, 4).map(h => h.id),
+    })`);
+    ok(mixRes.scOom === 3 && mixRes.scDue === 2, `临期+内存异常应为 3 分、仅临期应为 2 分，实际 ${JSON.stringify(mixRes)}`);
+    ok(mixRes.picked[0] === "h-due-oom" && mixRes.picked.length === 4,
+      "同时临期且有其他异常的主机须排在仅临期主机之前，不得被挤出前 4：" + JSON.stringify(mixRes.picked));
   });
 };

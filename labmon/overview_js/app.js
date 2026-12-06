@@ -378,7 +378,7 @@ document.addEventListener("keydown", e => {
     if (e.key === "Escape") { e.preventDefault(); return inp ? e.target.blur() : closeDrw(); }
     if (!inp && (e.key === "ArrowLeft" || e.key === "ArrowRight")) { e.preventDefault(); return stepDrw(e.key === "ArrowLeft" ? -1 : 1); }
   }
-  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[data-sec],[data-pfold]")) { e.preventDefault(); e.target.click(); }
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[data-pfold]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("click", e => {
   if (POP_LOCK) setTimeout(() => popTapUnlock(0), 0);    // 点击已命中：本轮事件链结束后立即解除底栏/--kb 锁定并重新量位（#750）
@@ -399,7 +399,7 @@ document.addEventListener("click", e => {
   const tp = e.target.closest?.("[data-tlpool]");
   if (tp) { TL_POOL = tp.dataset.tlpool || ""; return drawTimeline(); }
   const pf = e.target.closest?.("[data-pfold]");
-  if (pf) {
+  if (pf && !e.target.closest?.("a, button[data-help]")) {
     const v = pf.dataset.pfold || "", i = v.indexOf(":"), kind = v.slice(0, i), key = v.slice(i + 1);
     if (kind === "tbl") {
       const f = ST.get("tblPoolFold", {}); f[key] = !f[key]; ST.set("tblPoolFold", f);
@@ -516,6 +516,38 @@ document.addEventListener("click", e => {
   const ps = e.target.closest?.("button[data-pop-seg]");
   if (ps && POP?.draft && !ps.disabled) { POP.draft[ps.dataset.popSeg] = ps.dataset.val; return render(false); }
   if (e.target.closest?.("[data-alexp]")) { AL_EXP = !AL_EXP; return render(false); }
+  const ha = e.target.closest?.("[data-hact]");
+  if (ha) {
+    const act = ha.dataset.hact, vp = homeViewportKind();
+    if (act === "tl-toggle") {
+      const m = {...(ST.get("homeTlOpen", null) || {})};
+      m[vp] = !homeTlOpen();
+      ST.set("homeTlOpen", m);
+      return render(false);
+    }
+    if (act === "host-mode") {
+      const v = ha.dataset.v === "card" ? "card" : "compact";
+      const m = {...(ST.get("homeHostMode", null) || {})};
+      if (m[vp] === v && homeHostMode() === v) return;
+      m[vp] = v;
+      ST.set("homeHostMode", m);
+      return render(false);
+    }
+    if (act === "hosts-more") { HOME_HOSTS_ALL = !HOME_HOSTS_ALL; return render(false); }
+    return;
+  }
+  const hj = e.target.closest?.("[data-hjump]");
+  if (hj && !e.target.closest("a, button, input, .popw") && !selecting()) {
+    const target = document.getElementById(hj.dataset.hjump);
+    if (target) {
+      target.scrollIntoView?.({behavior: "smooth", block: "start"});
+      target.classList?.remove("jump-hi");
+      void target.offsetWidth;
+      target.classList?.add("jump-hi");
+      setTimeout(() => target.classList?.remove("jump-hi"), 950);
+    }
+    return;
+  }
   const tko = e.target.closest?.("[data-tkopen]");
   if (tko) { const f = ST.get("cardOpen", {}), k = "tk:" + tko.dataset.tkopen; f[k] = !f[k]; ST.set("cardOpen", f); return render(false); }   // 总览任务卡折起的行（#605）
   const plb = e.target.closest?.("[data-pl]");
@@ -552,8 +584,8 @@ document.addEventListener("click", e => {
     OPEN.has(k) ? OPEN.delete(k) : OPEN.add(k);
     ST.set("open", [...OPEN].slice(-20)); render(false); return;
   }
-  const go = e.target.closest?.("tr[data-go], .rr[data-go], .hc-main[data-go], .hc[data-go], .prc[data-go]");
-  if (go && !e.target.closest("a, button, .popw") && !selecting()) return nav(go.dataset.go);
+  const go = e.target.closest?.("tr[data-go], .rr[data-go], .hc-main[data-go], .hc[data-go], .hrow-main[data-go], .prow[data-go], .kpi[data-go], .prc[data-go]");
+  if (go && !e.target.closest("a, button, input, .popw") && !selecting()) return nav(go.dataset.go);
   const a = e.target.closest?.('a[href^="#/"]');          // 页内链接都经 nav；⌘、Ctrl、Shift 点照常在新标签页、新窗口打开
   if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); nav(a.getAttribute("href"), fromBar); }
 });
@@ -691,7 +723,13 @@ if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
 if (LIVE) visPoll(poll, 15000);
 else setTimeout(() => location.reload(), 60000);
-window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); syncTopHeight(); frameFit(); tlResize(); });     // 时间线随窗口宽度每帧跟着画（#650）；跨过窄屏断点时项目页 iframe 定不定高跟着变（#660）
+let LAST_VP = homeViewportKind();
+window.addEventListener("resize", () => {
+  if (HTIP) helpTipPlace();
+  syncTopHeight(); frameFit(); tlResize();
+  const vp = homeViewportKind();
+  if (vp !== LAST_VP) { LAST_VP = vp; if (route().kind === "home") render(false); }
+});     // 时间线随窗口宽度每帧跟着画（#650）；跨过窄屏断点时项目页 iframe 定不定高与总览端形态默认折叠跟着变（#660、#789）
 document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 document.addEventListener("toggle", e => { if (e.target?.matches?.("details.help-deep")) helpDeepOnToggle(e.target); }, true);
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）

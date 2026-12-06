@@ -85,8 +85,8 @@ module.exports = function register(ctx) {
     ok(run(O, "allAlerts()").includes(A), "工作台告警没有限流那句：" + JSON.stringify(run(O, "allAlerts()")));
     ok(run(O, "alertsOf(D.hosts[0]).find(a => a.msg.includes('限流')).to") === "both");
     const home = page(O, "#/");
-    has(home, 'class="hc-gpu"'); has(home, 'class="bar xs"');
-    has(tips(home), "（46%）"); has(tips(home), "近 10 分钟平均 88%"); has(tips(home), "近 10 分钟平均 0%");     // 近 10 分钟吃满程度（#51 + #404 + #665）
+    has(home, 'class="hrow-gpu"'); has(home, 'class="bar xs hrow-bar"');
+    has(tips(home), "（46%）"); has(tips(home), "近 10 分钟平均 88%"); has(tips(home), "近 10 分钟平均 0%");     // 近 10 分钟吃满程度（#51 + #404 + #665 + #789）
     has(home, 'style="color:var(--bad)"'); has(home, "限流 38.5%"); has(tips(home), "超核：Alpha 实验 的 alpha_train_s1 实测 9.2 核（给 4 核）");
     ok(!/限流 —|限流 null/.test(home), "没有限流计数的主机也写了");
     const a = page(O, "#/host/srv-a"); has(a, "限流 38.5%"); has(tips(a), "超核：给 4 核，1 分钟窗口实测 9.2 核"); has(tips(a), "持续限流 25 分钟");
@@ -890,10 +890,10 @@ module.exports = function register(ctx) {
       {id: "bob-sh", standalone: true, transport: "agent", owner: "bob", host_kind: "owner_shared", shared_count: 2},
     ])});
     A.RR = RR;
-    page(A, "#/");
+    page(A, "#/hosts");
     await new Promise(r => setTimeout(r, 10));
     const admStand = el(A, "view").innerHTML;
-    clean(admStand, "#481 被共享管理员总览");
+    clean(admStand, "#481 被共享管理员主机页");
     has(admStand, ">本机盘</span>");
     has(admStand, ">个人·共享</span>");
     has(admStand, 'data-drw="#/ext/pub-fix"', "管理员可编辑实验室公共机");

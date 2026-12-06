@@ -811,8 +811,14 @@ module.exports = function register(ctx) {
       }
     };
     const homeH = page(C, "#/");
-    has(homeH, 'data-hcard="wall"', "总览应使用唯一主机卡 hostCard(wall)");
-    assertNoDangerInClickArea(homeH, "总览主机墙");
+    has(homeH, 'class="hrows"', "总览默认应使用高密度紧凑主机条 .hrows");
+    has(homeH, 'class="hrow-main"', "紧凑主机条点击区应为独立 .hrow-main");
+    // 总览切换为卡片模式时，复用唯一主机卡 hostCard(wall) 并物理隔离危险操作
+    clickOn(C, "[data-hact]", {hact: "host-mode", v: "card"});
+    const homeCardH = el(C, "view").innerHTML;
+    has(homeCardH, 'data-hcard="wall"', "总览切到卡片模式应使用唯一主机卡 hostCard(wall)");
+    assertNoDangerInClickArea(homeCardH, "总览主机墙（卡片模式）");
+    clickOn(C, "[data-hact]", {hact: "host-mode", v: "compact"});
     const colabHostH = page(C, "#/host/colab-l4-1");
     has(colabHostH, 'data-hcard="page"', "主机页顶部应复用唯一主机卡 hostCard(page)");
     assertNoDangerInClickArea(colabHostH, "主机页 colab-l4-1");

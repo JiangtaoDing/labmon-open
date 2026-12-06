@@ -140,9 +140,15 @@ const projName = (id, {always = false, plain = false} = {}) => {
   return plain ? t + " " : `<span class="nw"><span class="dot" style="background:${color(id)}"></span> <span ${tip(id)}>${esc(t)}</span></span> `;
 };
 let AL_EXP = false;                // 总览告警超 5 条时默认折叠，点击展开/收起
-// 统一主机卡的紧凑 GPU 核心行（#415、#690 U3a）：卡数 + 显存已用/总量 + 利用率 + 4px 极细水平显存微条（悬停保留每卡明细与近 10 分钟利用率）
-function hostGpuBlock(h, gs) {
-  if (!gs.length) return `<div class="hc-nogpu sm mut">无 GPU（仅 CPU）</div>`;
+// 统一主机 GPU 核心展示唯一实现（#415、#690 U3a、#789）：卡片模式（默认）与总览紧凑行（compact=true）共用同一显存汇总、利用率、MPS 分支、外部占卡判定与逐卡悬停文案
+function hostGpuBlock(h, gs, {compact = false, isEph = false} = {}) {
+  if (!gs.length) {
+    if (compact) {
+      const specTxt = isEph && (h.spec || h.accel) ? `<b>${esc(ephemeralSpec(h))}</b>` : "无 GPU（仅 CPU）";
+      return `<span class="hrow-gpu sm mut">${specTxt}</span>`;
+    }
+    return `<div class="hc-nogpu sm mut">无 GPU（仅 CPU）</div>`;
+  }
   const allMps = gs.every(g => g.backend === "mps");
   const cardTips = gs.map(g => {
     const isMps = g.backend === "mps", U = utilText(gpuBusy(h, g.i), g.util), up = unacctPaused(h, g), umb = g.unacct_mb || 0;
@@ -156,15 +162,38 @@ function hostGpuBlock(h, gs) {
   const anyUp = gs.some(g => unacctPaused(h, g)), sumUmb = gs.reduce((a, g) => a + (g.unacct_mb || 0), 0);
   const hU = allMps ? null : utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util)));
   const gpuTip = [allMps ? `MPS 统一内存（${gs.length} 卡）` : hU.tip, ...cardTips].join("\n");
-  const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs"});
+  const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: compact ? "bar xs hrow-bar" : "bar xs"});
   const extTag = anyUp ? `<span class="badge b-warn">外部占卡</span>` : sumUmb >= 512 ? `<span class="hc-ext mut nw">外${mb2g(sumUmb)}G</span>` : "";
+  const vrHtml = vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—";
+  if (compact) {
+    const cntTxt = isEph && (h.spec || h.accel) ? esc(ephemeralSpec(h)) : allMps ? `MPS ${gs.length}卡` : `${gs.length}卡`;
+    const utilHtml = allMps ? `<span class="mut">统一内存</span>` : `<span class="num">${hU.big}</span>`;
+    return `<span class="hrow-gpu" ${tip(gpuTip)}><span class="hrow-cnt">${cntTxt}</span><span class="num hrow-vr">${vrHtml}</span>${vbar}${utilHtml}${extTag}</span>`;
+  }
   const left = allMps
-    ? `<span class="hc-gl"><b>MPS</b><span class="mut">${gs.length}卡</span><span class="hc-vr num">${vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—"}</span></span>`
-    : `<span class="hc-gl"><span class="hc-cnt">${gs.length}卡</span><span class="hc-vr num">${vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—"}</span>${extTag}</span>`;
+    ? `<span class="hc-gl"><b>MPS</b><span class="mut">${gs.length}卡</span><span class="hc-vr num">${vrHtml}</span></span>`
+    : `<span class="hc-gl"><span class="hc-cnt">${gs.length}卡</span><span class="hc-vr num">${vrHtml}</span>${extTag}</span>`;
   const right = allMps
     ? `<span class="hc-gr mut">统一内存</span>`
     : `<span class="hc-gr num"><span class="mut">利用</span> <b>${hU.big}</b></span>`;
   return `<div class="hc-gpu" ${tip(gpuTip)}><div class="hc-gt">${left}${right}</div>${vbar}</div>`;
+}
+// 主机卡与总览紧凑行共用的状态备注、运行/等待汇总、租期尾签与离线提示（唯一生成，避免双份漂移）
+function hostRowCommon(h, now, st, isEph, noteCls) {
+  const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
+  const ephHo = isEph ? ephemeralHandover(h, now) : null;
+  const jobSum = runN || waitN
+    ? `<span class="hc-jobs">${runN ? `<b class="hc-run">${runN}运</b>` : ""}${runN && waitN ? `<span class="mut">·</span>` : ""}${waitN ? `<span class="hc-wait">${waitN}等</span>` : ""}</span>`
+    : ephHo ? `<span class="hc-jobs mut" ${tip(ephHo.text)}>待交棒</span>` : "";
+  const exHtml = expiryHtml(h, now), rtHtml = isEph ? ephemeralRateHtml(h) : "", rnChip = !isEph ? renewChip(h) : "";
+  const metaTail = [exHtml, rtHtml, rnChip].filter(Boolean).join(" ");
+  const stNote = st.detail && st.detail !== st.label && (st.code === "prep" || st.code === "draining" || st.code === "down")
+    ? `<span class="sm mut ${noteCls}">${esc(st.detail)}</span>` : "";
+  const opL = hostOpLabel(h);
+  const offInner = h.error && opL ? `<span class="mut" ${tip(hostOpTip(h))}>${esc(opL)}，完成后自动恢复</span>`
+    : h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>`
+    : `<span class="mut">${h.lan_off ? "不在内网，暂停采集" : "等待首次采集"}</span>`;
+  return {jobSum, metaTail, stNote, offInner};
 }
 // 唯一主机卡组件（#690 U3a、#775）：总览主机墙（mode="wall"）、统一主机页（mode="hosts"）、独立主机页（mode="custom"）、主机页顶部（mode="page"）与「我的 Colab」（mode="colab"）共用；
 // 点击区（.hc-main）与独立操作区（.hc-acts）物理分离为兄弟节点，停止实例/关机/还卡/停止 worker 绝不放入 data-drw/data-go 点击区内
@@ -180,16 +209,7 @@ function hostCard(h, opts = {}) {
   const cpuSpan = info ? `<span class="hc-rv num"><b>CPU</b> ${info.cpu_used != null ? g1(info.cpu_used) : "—"}/${cpuTot ? g1(cpuTot) : "—"}${cpuThr ? ` ${cpuThr}` : ""}</span>` : "";
   const memSpan = info ? `<span class="hc-rv num"><b>内存</b> ${m ? `<span style="${m.limit && m.used / m.limit >= 0.9 ? "color:var(--bad)" : ""}">${g1(m.used)}/${g1(m.limit)}G</span>` : "—"}</span>` : "";
   const diskSpan = dl ? `<span class="hc-rv hc-disk"><b>盘</b> ${dl.html}</span>` : "";
-  const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
-  const ephHo = isEph ? ephemeralHandover(h, now) : null;
-  const jobSum = runN || waitN
-    ? `<span class="hc-jobs">${runN ? `<b class="hc-run">${runN}运</b>` : ""}${runN && waitN ? `<span class="mut">·</span>` : ""}${waitN ? `<span class="hc-wait">${waitN}等</span>` : ""}</span>`
-    : ephHo ? `<span class="hc-jobs mut" ${tip(ephHo.text)}>待交棒</span>` : "";
-  const exHtml = expiryHtml(h, now), rtHtml = isEph ? ephemeralRateHtml(h) : "", rnChip = !isEph ? renewChip(h) : "";
-  const metaTail = [exHtml, rtHtml, rnChip].filter(Boolean).join(" ");
-  const stNote = st.detail && st.detail !== st.label && (st.code === "prep" || st.code === "draining" || st.code === "down")
-    ? `<span class="sm mut hc-stnote">${esc(st.detail)}</span>` : "";
-  const opL = hostOpLabel(h);
+  const {jobSum, metaTail, stNote, offInner} = hostRowCommon(h, now, st, isEph, "hc-stnote");
   let customExtra = "";
   if (isCustom && isLoc) {
     const meta = opts.meta || null;
@@ -236,7 +256,7 @@ function hostCard(h, opts = {}) {
       ? `<div class="hc-proj sm mut">项目：${visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)}${h.spec || h.accel ? ` · ${esc(ephemeralSpec(h))}` : ""}</div>` : "";
     body = `${projLine}${hostGpuBlock(h, gs)}<div class="hc-res">${cpuSpan}${memSpan}${diskSpan}</div>${customExtra}`;
   } else {
-    body = `<div class="hc-off-msg sm">${h.error && opL ? `<span class="mut" ${tip(hostOpTip(h))}>${esc(opL)}，完成后自动恢复</span>` : h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : `<span class="mut">${h.lan_off ? "不在内网，暂停采集" : "等待首次采集"}</span>`}</div>${customExtra}`;
+    body = `<div class="hc-off-msg sm">${offInner}</div>${customExtra}`;
   }
   // 独立操作区（严格在 .hc-main 点击区之外，防误触）
   const safeActs = [], dangerActs = [];
@@ -314,7 +334,228 @@ function hostCard(h, opts = {}) {
     + `<div class="hc-meta">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}</div></div>`
     + `${body}</div>${actsHtml}${fb ? `<div class="hc-fb">${fb}</div>` : ""}</article>`;
 }
-function home() {
+// 总览标准模块列表与端形态偏好（#789，供后续 #790 轻量自定义直接承接）
+const HOME_MOD_IDS = ["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"];
+const HOME_MOBILE_HOST_LIMIT = 4;
+const isNarrowView = () => (typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth : 1200) <= 860;
+const homeViewportKind = () => (isNarrowView() ? "m" : "d");
+let HOME_HOSTS_ALL = false;            // 窄屏主机超过 4 台时是否临时展开全部
+function homeHostMode() {
+  const vp = homeViewportKind(), saved = ST.get("homeHostMode", null);
+  if (saved && typeof saved === "object" && (saved[vp] === "compact" || saved[vp] === "card")) return saved[vp];
+  return "compact";
+}
+function homeTlOpen() {
+  const vp = homeViewportKind(), saved = ST.get("homeTlOpen", null);
+  if (saved && typeof saved === "object" && typeof saved[vp] === "boolean") return saved[vp];
+  return vp !== "m";
+}
+// 窄屏超 4 台主机时的优先级排序（#789）：掉线/失联 > 其他异常告警 > 快到期 > 在跑/等待 > 其余空闲，同级保留原顺序
+function hostPriorityScore(h, now) {
+  const st = hostState(h, now);
+  if (!h.worker_up || h.worker_slow || h.error || h.status_error || st.code === "down") return 4;
+  const rawAl = alertsOf(h);
+  // 区分到期类告警（kind === "lease"）与其他异常告警，避免同时临期+异常的主机被降级到仅临期档
+  if (forUser(rawAl.filter(a => a.kind !== "lease")).length > 0) return 3;
+  const ex = expiryOf(h, now);
+  if (leaseSoon(h.lease_end) || h.renew?.state === "ready" || ex?.soon || forUser(rawAl).length > 0) return 2;
+  if (jobsOf(h).length > 0 || (h.status?.waiting || []).length > 0) return 1;
+  return 0;
+}
+function pickMobileHosts(hosts, now, limit = HOME_MOBILE_HOST_LIMIT) {
+  if (hosts.length <= limit) return hosts;
+  return hosts.map((h, i) => ({h, i, sc: hostPriorityScore(h, now)}))
+    .sort((a, b) => b.sc - a.sc || a.i - b.i)
+    .slice(0, limit)
+    .map(x => x.h);
+}
+// 总览默认高密度紧凑主机条（#789）：复用唯一 hostGpuBlock({compact:true}) 与 hostRowCommon/hostState/hostTags/diskLine/thrTag，点击主区就地打开统一主机抽屉
+function hostCompactRow(h, opts = {}) {
+  const now = D.generated || Date.now() / 1000;
+  const c = hostCaps(h), isEph = c.source === "ephemeral";
+  const info = h.status?.info, gs = info?.gpus || [];
+  const st = hostState(h, now), tagsHtml = hostTags(h, {now});
+  const {jobSum, metaTail, stNote, offInner} = hostRowCommon(h, now, st, isEph, "hrow-stnote");
+  const gpuHtml = info ? hostGpuBlock(h, gs, {compact: true, isEph}) : `<span class="hrow-gpu sm">${offInner}</span>`;
+  const thrHtml = !isEph ? thrTag(h) : "";
+  const ephDl = isEph ? diskLine(h, {shared: null, compact: true}) : null;
+  const ephDiskHtml = ephDl ? `<span class="sm hrow-disk" ${tip(ephDl.tip)}>${ephDl.html}</span>` : "";
+  const extraMid = [thrHtml, ephDiskHtml].filter(Boolean).join(" ");
+  const sel = opts.curDrw?.k === "host" && opts.curDrw.id === h.id ? " sel" : "";
+  const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
+  const clickTarget = DH.host(h.id);
+  return `<div class="hrow${offCls}${sel}" data-hid="${esc(h.id)}"><div class="hrow-main" tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(h.label || h.id)} 的详情">`
+    + `<div class="hrow-l"><span class="cdot" style="background:${hostDot(h)}"></span><b class="hrow-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${stNote}${tagsHtml ? `<span class="hrow-tags">${tagsHtml}</span>` : ""}</div>`
+    + `<div class="hrow-m">${gpuHtml}${extraMid ? `<span class="hrow-ex">${extraMid}</span>` : ""}</div>`
+    + `<div class="hrow-r">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}${icon("chevr")}</div>`
+    + `</div></div>`;
+}
+// 共有算力池一行紧凑水位条（#789，并入总览「主机概况」，取代独立笨重 poolSummaryCard 大表）
+function homePoolStrip() {
+  const ps = D.pool?.pools || [];
+  if (!ps.length) return "";
+  const items = ps.map(p => {
+    const q = p.queue || {}, gpus = p.gpus || 0, free = p.free_gpus || 0;
+    const usedPct = gpus > 0 ? Math.max(0, Math.min(100, 100 * (gpus - free) / gpus)) : 0;
+    const modeTag = p.exclusive
+      ? `<span class="badge b-mute tag-sm" ${tip("独占模式：禁止向池内单台主机直投，请经算力池统一提交")}>独占</span>`
+      : `<span class="badge b-ok tag-sm" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放</span>`;
+    const bar = gpus > 0 ? segBar([{w: usedPct, bg: usedPct >= 90 ? "var(--bad)" : "var(--accent)"}], {cls: "bar xs hp-bar"}) : "";
+    const tipTxt = `${p.label}（${p.host_id}）：在线 ${p.online}/${p.total} 台，空闲 ${free}/${gpus} 张 GPU，运行 ${p.running} / 排队 ${p.queued}，共享清单 ${q.lists || 0} 条，积压 ${q.backlog || 0} 行`;
+    return `<a class="hp-item" href="#/pool" ${tip(tipTxt)}><b>${esc(p.label)}</b>${modeTag}<span class="num">空 <b>${free}</b>/${gpus} 卡</span>${bar}<span class="sm mut nw">在线 ${p.online}/${p.total} · ${q.backlog ? `积压 <b>${q.backlog}</b> 行` : "无积压"}</span></a>`;
+  }).join("");
+  return `<div class="hpool-strip"><span class="hp-lbl sm mut nw">算力池${helpTip("pool_mode")}</span><div class="hp-items">${items}</div><a class="sm nw hp-more" href="#/pool">算力池详情 →</a></div>`;
+}
+// 总览前置「项目与调度」融合卡（#789）：合并原总览 schedCard(true) 与底部项目表，单人单项目且默认权重时自动收起份额对比条
+function projectsSchedCard() {
+  const now = D.generated;
+  const newProjBtn = canNewProject() ? `<button type="button" class="btn mini-btn" data-drw="#/project/new">+ 新项目</button>` : "";
+  const S = D.sched, schedById = new Map((S?.projects || []).map(x => [x.id, x]));
+  const matchedSched = D.projects.map(p => schedById.get(p.id)).filter(Boolean);
+  const hasSched = matchedSched.length > 0;
+  const hid = (S?.projects?.length || 0) > matchedSched.length;
+  const meta = hasSched ? schedRuleMeta(matchedSched, {hid}) : null;
+  // 单遍统计每个项目在各主机上的在跑、等待与推演最晚结束，避免 O(P×H×J) 重复遍历
+  const runBy = new Map(), waitBy = new Map(), endBy = new Map(), prepSet = new Set();
+  for (const h of D.hosts) {
+    for (const j of jobsOf(h)) if (!isOtherJob(j) && j.project) runBy.set(j.project, (runBy.get(j.project) || 0) + 1);
+    for (const w of h.status?.waiting || []) if (w.name && !isOtherJob(w) && w.project) waitBy.set(w.project, (waitBy.get(w.project) || 0) + 1);
+    for (const l of planLanes(h)) {
+      if (!l.project) continue;
+      if (l.prep) prepSet.add(l.project);
+      const t1 = laneEnd(l);
+      if (t1 > (endBy.get(l.project) || 0)) endBy.set(l.project, t1);
+    }
+  }
+  const manyPeople = hasSched && schedPeople();
+  const showShare = sp => !!sp && (manyPeople || matchedSched.length > 1 || Math.abs(swVal(sp) - 1) > 1e-6);
+  const rowsHtml = !D.projects.length
+    ? `<div class="empty">看板服务里没有项目。</div>`
+    : `<div class="prows">` + D.projects.map(p => {
+      const sp = schedById.get(p.id) || null;
+      const runN = runBy.get(p.id) || 0, waitN = waitBy.get(p.id) || 0;
+      const endTs = endBy.get(p.id) || 0, prep = prepSet.has(p.id);
+      const mk = (p.markers || []).filter(x => x.ts > now).sort((a, b) => a.ts - b.ts)[0];
+      const href = `#/p/${encodeURIComponent(p.id)}`;
+      const badges = [
+        p.alerts ? `<span class="badge b-bad">${p.alerts} 条告警</span>` : "",
+        sp?.focus ? `<span class="badge b-ok" ${tip(flagTip("focus", sp))}>优先${sp.focus.hosts ? "（部分主机）" : ""}</span>` : "",
+        sp?.paused ? `<span class="badge b-mute" ${tip(flagTip("paused", sp))}>暂停中${sp.paused.hosts ? "（部分主机）" : ""}</span>` : "",
+      ].filter(Boolean).join("");
+      const actHtml = p.no_work_since ? noWorkBadge(p.no_work_since)
+        : (runN || waitN)
+        ? `<span class="prow-act num">${runN ? `<b class="hc-run">${runN} 跑</b>` : ""}${runN && waitN ? `<span class="mut"> · </span>` : ""}${waitN ? `<span class="hc-wait">${waitN} 等</span>` : ""}</span>`
+        : sp && (sp.cards || sp.queued || sp.waiting)
+        ? `<span class="prow-act sm mut">${[sp.cards ? `占 ${wtxt(sp.cards)} 卡` : "", sp.queued ? `排队 ${sp.queued}` : "", sp.waiting ? `${sp.waiting} 等` : ""].filter(Boolean).join(" · ")}</span>`
+        : `<span class="prow-act sm mut">空闲</span>`;
+      const etaTip = p.generated ? tip(`项目快照更新于 ${ts(p.generated)}`) : "";
+      const etaHtml = p.no_work_since ? ""
+        : prep ? `<span class="prow-eta sm mut" ${etaTip}>${PREP_END}</span>`
+        : endTs ? `<span class="prow-eta sm num" ${etaTip}>预计 ${ts(endTs)}</span>`
+        : `<span class="prow-eta sm mut" ${etaTip}>—</span>`;
+      const mkHtml = mk
+        ? `<span class="prow-mk sm" ${tip(`下一个里程碑：${mk.label} ${ts(mk.ts)}`)}>${esc(mk.label)} ${tsMD(mk.ts)} <span class="mut">（${dur(mk.ts - now)}后）</span></span>` : "";
+      const wtHtml = sp?.wait_avg != null
+        ? `<span class="prow-wt sm mut nw" ${sp.wait_n ? tip(`近 1 天开始的 ${sp.wait_n} 个任务，从排到队首（单元：申请）到放行平均等的时间`) : ""}>平均等 ${dur(sp.wait_avg * 60)}</span>` : "";
+      const needShare = showShare(sp);
+      const ctlHtml = sp ? `<div class="prow-ctl">${schedW(sp)}${canWrite(p.id) ? schedBtns(sp) : ""}</div>` : "";
+      const shareHtml = needShare ? `<div class="prow-share"><span class="sm mut nw">已用 / 应得</span>${shareBar(sp)}</div>` : "";
+      return `<div class="prow" data-go="${esc(href)}" tabindex="0">`
+        + `<div class="prow-main"><div class="prow-hd"><span class="dot" style="background:${color(p.id)}"></span><a class="prow-title" href="${esc(href)}">${esc(p.title || p.id)}</a>${badges}</div>`
+        + `<div class="prow-meta">${actHtml}${etaHtml}${mkHtml}${wtHtml}</div></div>`
+        + (ctlHtml ? `<div class="prow-side">${ctlHtml}</div>` : "")
+        + shareHtml
+        + `</div>`;
+    }).join("") + `</div>`;
+  const hdSub = hasSched
+    ? `<span class="sm mut prow-rule">${meta.rule} <span class="ii" ${tip(meta.how)}>ⓘ</span>${hid ? ` <a href="#/pool">全部项目 →</a>` : ""}</span>`
+    : hid ? `<span class="sm mut"><a href="#/pool">全部项目调度 →</a></span>` : "";
+  return `<div class="card"><div class="chd wrap"><b>${hasSched ? "项目与调度" : "项目"}</b>${hasSched ? helpTip("sched") : ""}${hdSub}<span class="sp"></span>${newProjBtn}</div>`
+    + (SMSG ? `<div class="rn-state" style="margin-bottom:6px">${esc(SMSG)}</div>` : "")
+    + rowsHtml + `</div>`;
+}
+// 总览「主机概况（含算力池摘要）」卡（#789）：默认紧凑条，支持一键切换紧凑/卡片，窄屏超 4 台优先露异常/快到期/在跑
+function homeHostsCard(opts = {}) {
+  const now = D.generated || Date.now() / 1000;
+  const selfView = LIVE && ME && !ME.admin, fleetN = (D.fleet?.servers || []).length;
+  const myPoolList = D.pool?.pools || [], inAnyPool = !!(ME?.pools?.length || myPoolList.length);
+  const poolActiveN = myPoolList.reduce((a, p) => a + (p.total ?? p.hosts?.length ?? 0), 0);
+  const poolAllReturned = inAnyPool && myPoolList.length > 0 && poolActiveN === 0;
+  const addExtBtn = LIVE && ME && (ME.admin ? canOps() : ME.write) ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "";
+  const endedEphs = D.ephemeral_ended || [], mainHosts = D.hosts || [];
+  const upN = mainHosts.filter(h => h.worker_up).length;
+  const mode = opts.hostMode === "card" || opts.hostMode === "compact" ? opts.hostMode : homeHostMode();
+  const sharedDk = mode === "card" ? sharedParts() : null;
+  const curDrw = route().drw;
+  const narrow = isNarrowView();
+  const renderList = hs => mode === "card"
+    ? `<div class="hwall">${hs.map(h => hostCard(h, {mode: "wall", where: "home", shared: sharedDk, curDrw})).join("")}</div>`
+    : `<div class="hrows">${hs.map(h => hostCompactRow(h, {curDrw})).join("")}</div>`;
+  let bodyHtml = "";
+  if (mainHosts.length) {
+    if (narrow && mainHosts.length > HOME_MOBILE_HOST_LIMIT && !HOME_HOSTS_ALL) {
+      const picked = pickMobileHosts(mainHosts, now, HOME_MOBILE_HOST_LIMIT);
+      const rest = mainHosts.length - picked.length;
+      bodyHtml = renderList(picked)
+        + `<div class="hmore-bar"><button type="button" class="lnk sm" data-hact="hosts-more" aria-expanded="false">展开其余 ${rest} 台主机 ▾</button><span class="sm mut">·</span><a class="sm" href="#/hosts">全部主机 →</a></div>`;
+    } else {
+      const hGroups = groupHostsByPool(mainHosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = ST.get("tblPoolFold", {});
+      bodyHtml = !hasPoolGrp
+        ? renderList(mainHosts)
+        : hGroups.map(pg => {
+          const fk = pg.pool ? pg.id : "__other__", folded = !!tblFold[fk];
+          const up = pg.hosts.filter(h => h.worker_up).length;
+          const gpus = pg.hosts.reduce((a, h) => a + (h.status?.info?.gpus?.length || 0), 0);
+          const runs = pg.hosts.reduce((a, h) => a + jobsOf(h).length, 0);
+          return `<div class="hpool"><div class="hpool-gh${folded ? " fold" : ""}" data-pfold="tbl:${esc(fk)}" role="button" tabindex="0" aria-expanded="${!folded}">`
+            + `<span class="pgh-in">${icon("chev")}<b>${esc(pg.label)}</b>`
+            + `<span class="sm mut">在线 ${up}/${pg.hosts.length} 台 · ${gpus} 卡${runs ? ` · 运行 ${runs}` : ""}</span>`
+            + `${folded ? `<span class="sm mut">（已折叠）</span>` : ""}</span></div>`
+            + (folded ? "" : renderList(pg.hosts)) + `</div>`;
+        }).join("");
+      if (narrow && mainHosts.length > HOME_MOBILE_HOST_LIMIT) {
+        bodyHtml += `<div class="hmore-bar"><button type="button" class="lnk sm" data-hact="hosts-more" aria-expanded="true">收起为精简 ${HOME_MOBILE_HOST_LIMIT} 台 ▴</button><span class="sm mut">·</span><a class="sm" href="#/hosts">全部主机 →</a></div>`;
+      }
+    }
+  } else {
+    bodyHtml = `<div class="empty">${endedEphs.length
+      ? "当前没有在线主机（下方是刚结束的临时实例记录）。"
+      : selfView
+      ? (() => {
+        if (poolAllReturned) return `所属算力池当前暂无在用主机（可在<a href="#/pool">算力池</a>查看状态）${ME.write ? `，或 <button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : ""}。`;
+        const ls = [fleetN ? `<a href="#/hosts/scm">前往平台服务器</a>接入名下组员机` : "", ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : ""].filter(Boolean);
+        return `当前没有可用主机${ls.length ? "：" + ls.join("，或 ") : "。"}`;
+      })()
+      : "主机清单里没有在用的主机。"}</div>`;
+  }
+  const ephEndOpen = endedEphs.some(ephEndedLost) || !!(ST.get("cardOpen", {}).ephEnd || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":home")));
+  const endedFold = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding:8px 14px"><details class="dfold" data-fold="ephEnd"${ephEndOpen ? " open" : ""}>
+    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">刚结束的临时实例（${endedEphs.length} 个）</span><span class="sm mut">关掉的开不回来，不算主机</span></summary>
+    <div style="margin-top:8px">${ephEndedSec(endedEphs, "home", false)}</div></details></div>` : "";
+  const modeSeg = mainHosts.length
+    ? `<div class="seg home-hseg" role="group" aria-label="主机展示密度"><button type="button" data-hact="host-mode" data-v="compact" class="${mode === "compact" ? "on" : ""}" aria-pressed="${mode === "compact"}">紧凑</button><button type="button" data-hact="host-mode" data-v="card" class="${mode === "card" ? "on" : ""}" aria-pressed="${mode === "card"}">卡片</button></div>` : "";
+  const sumTxt = mainHosts.length ? `<span class="sm mut nw">在线 ${upN}/${mainHosts.length} 台</span>` : "";
+  return `<div class="card"><div class="chd wrap"><b>主机概况</b>${helpTip("home_hosts")}${sumTxt}<span class="sp"></span>${modeSeg}<a class="sm nw" href="#/hosts">全部主机 →</a>${addExtBtn}</div>`
+    + homePoolStrip() + bodyHtml + endedFold + `</div>`;
+}
+// 个人 Colab 紧凑摘要条（沉底至低频区，无 D.my_colab 时不渲染）
+function homeColabCard() {
+  const mc = D.my_colab;
+  if (!mc) return "";
+  const now = D.generated, items = colabStatItems(mc, now);
+  if (!items.length) {
+    const liveColabs = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
+    if (liveColabs) items.push(`在线 <b>${liveColabs}</b> 台`);
+    items.push('<span class="mut">运行 <code>labmon colab sync</code> 同步余额</span>');
+  }
+  return `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
+}
+// 总览顶栏下方轻量状态微条（#789）：管理员平台登录胶囊脱离主机卡标题，避免撑高 375px 顶栏且不受主机区隐藏/调序影响
+function homeStatusStrip() {
+  const pill = homeSessionPill();
+  return pill ? `<div class="home-sbar">${pill}</div>` : "";
+}
+function home(opts = {}) {
   const myPoolList = D.pool?.pools || [];
   const inAnyPool = !!(ME?.pools?.length || myPoolList.length);
   const poolActiveN = myPoolList.reduce((a, p) => a + (p.total ?? p.hosts?.length ?? 0), 0);
@@ -351,6 +592,7 @@ function home() {
     ${noProjHtml}`) : "";
   if (intro && !D.hosts.length && !D.projects.length && !(D.pool?.pools?.length)) return intro;
   const al = allAlerts(), fal = fleetAlerts(false, false), dal = diskNotifyAlerts(), pal = projAlerts(), hs = D.hosts.filter(h => h.status?.info);
+  const poolErr = D.pool?.error || "";
   const jobs = D.hosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
   const allw = D.hosts.flatMap(h => (h.status?.waiting || []).map(w => ({...w, h})));
   const waits = allw.filter(w => w.name), blocked = allw.filter(w => !w.name);
@@ -362,90 +604,68 @@ function home() {
   const prepAll = D.hosts.some(h => planPrep(h));
   const last = !prepAll && fin && fin.t1 > now ? fin : null;
   const mk = D.projects.flatMap(p => (p.markers || []).map(m => ({...m, p}))).filter(m => m.ts > now).sort((a, b) => a.ts - b.ts)[0];   // 几个项目时写明是谁的
-  const na = al.length + fal.length + dal.length + pal.length;
+  const na = al.length + fal.length + dal.length + pal.length + (poolErr ? 1 : 0);
   const selfView = LIVE && ME && !ME.admin, fLbl = selfView ? "我的服务器" : "平台服务器", fHref = "#/hosts/scm";
   const hasLease = !!lease;
-  let s = intro + `<div class="kpis ${hasLease ? "k5" : "k4"}">
-    <div class="kpi"><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
-    <div class="kpi"><div class="k">显存</div><div class="v">${pct(gUsed, gTot) ?? "—"}<small>%</small></div><div class="s">${mb2g(gUsed)} / ${mb2g(gTot)} GiB，${gu.length} 张卡${U.v != null ? `，<span ${tip(U.tip)}>${U.span}利用率 ${U.big}</span>` : ""}</div></div>
-    ${hasLease ? `<div class="kpi"><div class="k">最早到期的租期</div><div class="v">${leaseHtml(lease.lease_end)}</div><div class="s">${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期</div></div>` : ""}
-    <div class="kpi"><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
-    <div class="kpi"><div class="k">告警</div><div class="v" style="color:${na ? "var(--bad)" : "var(--ok)"}">${na}<small> 条</small></div><div class="s">${na ? (fal.length || dal.length || pal.length ? "含" + [fal.length ? `${fLbl} ${fal.length} 条` : "", dal.length ? `共享盘 ${dal.length} 条` : "", pal.length ? `项目 ${pal.length} 条` : ""].filter(Boolean).join("、") + "，" : "") + "见下方" : `${D.hosts.filter(h => h.worker_up).length} / ${D.hosts.length} 台 worker 在跑`}</div></div></div>`;
+  const kpiHtml = `<div class="kpis ${hasLease ? "k5" : "k4"}">
+    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip("点击定位到任务列表")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
+    <div class="kpi kpi-go" tabindex="0" role="button" data-go="#/hosts" ${tip("点击查看全部主机与每卡显存")}><div class="k">显存</div><div class="v">${pct(gUsed, gTot) ?? "—"}<small>%</small></div><div class="s">${mb2g(gUsed)} / ${mb2g(gTot)} GiB，${gu.length} 张卡${U.v != null ? `，<span ${tip(U.tip)}>${U.span}利用率 ${U.big}</span>` : ""}</div></div>
+    ${hasLease ? `<div class="kpi kpi-go" tabindex="0" role="button" data-drw="${esc(DH.host(lease.id))}" ${tip(`点击打开 ${lease.label || lease.id} 详情抽屉`)}><div class="k">最早到期的租期</div><div class="v">${leaseHtml(lease.lease_end)}</div><div class="s">${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期</div></div>` : ""}
+    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-projects" ${tip("点击定位到项目与调度")}><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
+    <div class="kpi kpi-go" tabindex="0" role="button" ${na ? 'data-hjump="home-alerts"' : 'data-go="#/hosts"'} ${tip(na ? "点击定位到告警详情" : "点击查看全部主机状态")}><div class="k">告警</div><div class="v" style="color:${na ? "var(--bad)" : "var(--ok)"}">${na}<small> 条</small></div><div class="s">${na ? (fal.length || dal.length || pal.length || poolErr ? "含" + [fal.length ? `${fLbl} ${fal.length} 条` : "", dal.length ? `共享盘 ${dal.length} 条` : "", pal.length ? `项目 ${pal.length} 条` : "", poolErr ? "算力池配置错误" : ""].filter(Boolean).join("、") + "，" : "") + "见下方" : `${D.hosts.filter(h => h.worker_up).length} / ${D.hosts.length} 台 worker 在跑`}</div></div></div>`;
+  let alertsHtml = "";
   if (na) {
-    const items = [...al.map(a => `<div>⚠ ${esc(a)}</div>`),
-      ...fal.map(a => `<div>⚠ <a href="${fHref}">${fLbl}</a>：${esc(a)}</div>`),
-      ...dal.map(a => `<div>⚠ <a href="#/disk">共享盘</a>：${esc(a)}</div>`),
-      ...pal.map(({ps, m}) => `<div>⚠ ${ps.map(p => `<a href="#/p/${encodeURIComponent(p.id)}">${esc(p.title || p.id)}</a>`).join("、")}：${esc(m)}</div>`)];
-    const fold = items.length > 5 && !AL_EXP;
-    const head = items.slice(0, 5).join("");
-    const extra = items.length > 5 ? `<div class="al-extra"${fold ? " hidden" : ""}>${items.slice(5).join("")}</div>`
-      + `<div><button class="lnk sm" type="button" data-alexp aria-expanded="${!fold}">${fold ? `展开其余 ${items.length - 5} 条告警 ▾` : "收起告警 ▴"}</button></div>` : "";
-    s += `<div class="alerts">${head}${extra}</div>`;
-  }
-  const addExtBtn = LIVE && ME && (ME.admin ? canOps() : ME.write) ? `<button class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "";
-  const hostHdRight = [homeSessionPill(), addExtBtn].filter(Boolean).join("");
-  // 只有在线的临时实例是主机；刚结束的（关掉开不回来）只在卡片墙下面留一段记录（#677，快照 ephemeral_ended）
-  const endedEphs = D.ephemeral_ended || [], mainHosts = D.hosts || [];
-  const sharedDk = sharedParts();
-  const curDrw = route().drw;
-  const hGroups = groupHostsByPool(mainHosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = ST.get("tblPoolFold", {});
-  const hostWallHtml = !mainHosts.length ? "" : !hasPoolGrp
-    ? `<div class="hwall">${mainHosts.map(h => hostCard(h, {mode: "wall", where: "home", shared: sharedDk, curDrw})).join("")}</div>`
-    : hGroups.map(pg => {
-      const fk = pg.pool ? pg.id : "__other__", folded = !!tblFold[fk];
-      const up = pg.hosts.filter(h => h.worker_up).length;
-      const gpus = pg.hosts.reduce((a, h) => a + (h.status?.info?.gpus?.length || 0), 0);
-      const runs = pg.hosts.reduce((a, h) => a + jobsOf(h).length, 0);
-      return `<div class="hpool"><div class="hpool-gh${folded ? " fold" : ""}" data-pfold="tbl:${esc(fk)}" role="button" tabindex="0" aria-expanded="${!folded}">`
-        + `<span class="pgh-in">${icon("chev")}<b>${esc(pg.label)}</b>`
-        + `<span class="sm mut">在线 ${up}/${pg.hosts.length} 台 · ${gpus} 卡${runs ? ` · 运行 ${runs}` : ""}</span>`
-        + `${folded ? `<span class="sm mut">（已折叠）</span>` : ""}</span></div>`
-        + (folded ? "" : `<div class="hwall">${pg.hosts.map(h => hostCard(h, {mode: "wall", where: "home", shared: sharedDk, curDrw})).join("")}</div>`) + `</div>`;
-    }).join("");
-  const ephEndOpen = endedEphs.some(ephEndedLost) || !!(ST.get("cardOpen", {}).ephEnd || (POP?.k === "eph-clean" && String(POP?.id || "").endsWith(":home")));
-  const endedFold = endedEphs.length ? `<div style="border-top:1px solid var(--line);padding:8px 14px"><details class="dfold" data-fold="ephEnd"${ephEndOpen ? " open" : ""}>
-    <summary class="row wrap" style="gap:8px;align-items:center"><span class="sm mut">刚结束的临时实例（${endedEphs.length} 个）</span><span class="sm mut">关掉的开不回来，不算主机</span></summary>
-    <div style="margin-top:8px">${ephEndedSec(endedEphs, "home", false)}</div></details></div>` : "";
-  // 个人 Colab 紧凑摘要（#281、#364、#386、#468）：用过 Colab 时由后端自动注入 my_colab 并渲染，点「管理」直接打开右侧抽屉
-  const mc = D.my_colab;
-  if (mc) {
-    const items = colabStatItems(mc, now);
-    if (!items.length) {
-      const liveColabs = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
-      if (liveColabs) items.push(`在线 <b>${liveColabs}</b> 台`);
-      items.push('<span class="mut">运行 <code>labmon colab sync</code> 同步余额</span>');
+    const items = [
+      ...(poolErr ? [`⚠ 共有算力池配置错误：${esc(poolErr)}`] : []),
+      ...al.map(a => `⚠ ${esc(a)}`),
+      ...fal.map(a => `⚠ <a href="${fHref}">${fLbl}</a>：${esc(a)}`),
+      ...dal.map(a => `⚠ <a href="#/disk">共享盘</a>：${esc(a)}`),
+      ...pal.map(({ps, m}) => `⚠ ${ps.map(p => `<a href="#/p/${encodeURIComponent(p.id)}">${esc(p.title || p.id)}</a>`).join("、")}：${esc(m)}`),
+    ];
+    const rows = items.map((html, i) => `<div class="al-it${i >= 5 ? " al-more" : i >= 3 ? " al-dsk" : ""}">${html}</div>`).join("");
+    let toggle = "";
+    if (items.length > 3) {
+      const mobOnly = items.length <= 5 ? " mob-only" : "";
+      const lbl = AL_EXP ? "收起告警 ▴"
+        : items.length > 5 ? `<span class="dsk">展开其余 ${items.length - 5} 条告警 ▾</span><span class="mob">展开其余 ${items.length - 3} 条告警 ▾</span>`
+        : `展开其余 ${items.length - 3} 条告警 ▾`;
+      toggle = `<div class="al-tgl${mobOnly}"><button class="lnk sm" type="button" data-alexp aria-expanded="${AL_EXP}">${lbl}</button></div>`;
     }
-    s += `<div class="card colab-bar"><div class="colab-hd"><span class="colab-title" ${tip("仅本人可见的个人 Colab 额度摘要，点右侧「管理」可直接打开抽屉改到期日、管理实例或查看近期用量")}>${icon("cloud")}<b>我的 Colab</b></span><button type="button" class="btn mini-btn colab-act" data-drw="${DH.colab()}">管理</button></div><div class="colab-stats">${items.map(x => `<span class="colab-stat">${x}</span>`).join("")}</div></div>`;
+    alertsHtml = `<div class="alerts${AL_EXP ? " al-open" : ""}" id="home-alerts">${rows}${toggle}</div>`;
   }
-  s += `<div class="card"><div class="chd wrap"><b>主机</b>${helpTip("home_hosts")}<span class="sm mut" ${tip("细横条为整机显存占比，悬停 GPU 区查看每卡显存与近 10 分钟利用率；点击卡片看详情")}>点卡片看详情</span>${hostHdRight ? `<span class="sp"></span>${hostHdRight}` : ""}</div>` +
-    (hostWallHtml || `<div class="empty">${endedEphs.length
-      ? "当前没有在线主机（下方是刚结束的临时实例记录）。"
-      : selfView
-      ? (() => {
-        if (poolAllReturned) return `所属算力池当前暂无在用主机（可在<a href="#/pool">算力池</a>查看状态）${ME.write ? `，或 <button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : ""}。`;
-        const ls = [fleetN ? `<a href="#/hosts/scm">前往平台服务器</a>接入名下组员机` : "", ME.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : ""].filter(Boolean);
-        return `当前没有可用主机${ls.length ? "：" + ls.join("，或 ") : "。"}`;
-      })()
-      : "主机清单里没有在用的主机。"}</div>`) + `${endedFold}</div>`;
-  s += poolSummaryCard() + schedCard(LIVE && !!ME?.admin) + tasksCard(D.hosts, jobs, allw, true);
-  const newProjBtn = canNewProject() ? `<span class="sp"></span><button type="button" class="btn mini-btn" data-drw="#/project/new">+ 新项目</button>` : "";
-  const pEnd = id => Math.max(0, ...D.hosts.flatMap(h => planLanes(h).filter(l => l.project === id).map(l => laneEnd(l))));   // 这个项目在各主机推演里最晚的结束
-  s += `<div class="card"><div class="chd wrap"><b>项目</b>${newProjBtn}</div><div class="scroll"><table class="projtbl"><tr class="m-hd"><th>项目</th><th>更新</th><th>预计全部跑完</th><th>下一个里程碑</th><th>告警</th></tr>` +
-    (D.projects.map(p => { const m = (p.markers || []).filter(x => x.ts > now).sort((a, b) => a.ts - b.ts)[0];
-      return `<tr class="link" tabindex="0" data-go="#/p/${encodeURIComponent(p.id)}"><td><span class="dot" style="background:${color(p.id)}"></span> ${esc(p.title || p.id)}</td>
-      <td class="sm">${ts(p.generated)}</td><td class="sm">${p.no_work_since ? noWorkBadge(p.no_work_since) : D.hosts.some(h => planPrep(h, p.id)) ? `<span class="mut">${PREP_END}</span>` : ts(pEnd(p.id))}</td><td class="sm">${m ? `${esc(m.label)} ${tsMD(m.ts)} <span class="mut">（${dur(m.ts - now)}后）</span>` : "—"}</td>
-      <td>${p.alerts ? `<span class="badge b-bad">${p.alerts} 条</span>` : `<span class="badge b-ok">无</span>`}</td></tr>`; }).join("")
-      || `<tr class="m-empty"><td colspan="5" class="empty">看板服务里没有项目。</td></tr>`) + `</table></div></div>`;
-  s += svcCard();
-  const d = [...D.hosts.flatMap(h => (h.done || []).map(r => ({...r, h}))),      // 刚结束临时实例上跑完的也算，主机列写规格（#677）
-    ...(D.ephemeral_ended || []).flatMap(e => (e.done || []).map(r => ({...r, h: e, hostText: `${ephemeralSpec(e)}（已关闭）`})))]
-    .sort((a, b) => b.t1 - a.t1).slice(0, 10);
-  const ovr = D.hosts.flatMap(h => (h.status?.overrides || []).map(o => ({...o, h})))       // 项目级的（global）每台都有一份，只列一次
-    .filter((o, i, a) => !o.global || a.findIndex(x => x.global && x.kind === o.kind && x.target === o.target) === i);
-  s += recCard("home", [
-    {id: "done", name: "最近跑完", note: d.length ? `${ts(d[0].t1)} ${esc(d[0].name || "")}` : "无", body: () => doneTable(d, true)},
-    {id: "events", name: "事件", note: recNote({}, 20), body: () => recSlice({}, 20)},
-    {id: "ovr", name: "临时指令", note: ovr.length ? `${ovr.length} 条` : "无", body: () => ovrTable(ovr, true)}]);
+  const renderRec = () => {
+    const d = [...D.hosts.flatMap(h => (h.done || []).map(r => ({...r, h}))),      // 刚结束临时实例上跑完的也算，主机列写规格（#677）
+      ...(D.ephemeral_ended || []).flatMap(e => (e.done || []).map(r => ({...r, h: e, hostText: `${ephemeralSpec(e)}（已关闭）`})))]
+      .sort((a, b) => b.t1 - a.t1).slice(0, 10);
+    const ovr = D.hosts.flatMap(h => (h.status?.overrides || []).map(o => ({...o, h})))       // 项目级的（global）每台都有一份，只列一次
+      .filter((o, i, a) => !o.global || a.findIndex(x => x.global && x.kind === o.kind && x.target === o.target) === i);
+    return recCard("home", [
+      {id: "done", name: "最近跑完", note: d.length ? `${ts(d[0].t1)} ${esc(d[0].name || "")}` : "无", body: () => doneTable(d, true)},
+      {id: "events", name: "事件", note: recNote({}, 20), body: () => recSlice({}, 20)},
+      {id: "ovr", name: "临时指令", note: ovr.length ? `${ovr.length} 条` : "无", body: () => ovrTable(ovr, true)}]);
+  };
+  const renderMod = {
+    kpi: () => kpiHtml,
+    projects: () => projectsSchedCard(),
+    tasks: () => tasksCard(D.hosts, jobs, allw, true, {tlOpen: opts.tlOpen}),
+    hosts: () => homeHostsCard({hostMode: opts.hostMode}),
+    colab: () => homeColabCard(),
+    svc: () => svcCard(),
+    rec: () => renderRec(),
+  };
+  const order = Array.isArray(opts.order) && opts.order.length
+    ? [...new Set([...opts.order.filter(id => HOME_MOD_IDS.includes(id)), ...HOME_MOD_IDS])]
+    : HOME_MOD_IDS;
+  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden : []);
+  const activeOrder = order.filter(id => !hidden.has(id));
+  const alertsAfterKpi = activeOrder[0] === "kpi";
+  let s = intro + homeStatusStrip() + (alertsHtml && !alertsAfterKpi ? alertsHtml : "");
+  for (const id of activeOrder) {
+    const body = renderMod[id]();
+    if (!body) continue;
+    s += `<section class="home-mod" id="hmod-${id}" data-hmod="${id}">${body}</section>`;
+    if (id === "kpi" && alertsHtml && alertsAfterKpi) s += alertsHtml;
+  }
   return s;
 }
 
@@ -510,8 +730,8 @@ const stuckWhy = x => planLanes(x.h).find(l => l.kind === "slot" ? x.kind === "s
 // worker 状态里的一条队列（推演的车道、等待项、borrow.late：有 root、queue）对应快照里 projects[].lanes 的那一条（有 label，交给 laneName）；
 // 对不上的（没接入看板的项目）用队列名
 const laneOf = (h, l) => D.projects.flatMap(p => p.lanes || []).find(x => x.host === h.id && x.root === l.root && x.queue === l.queue) || {host: h.id, label: l.queue};
-// 任务卡（总览与主机页共用）：占用时间线 + 运行中 + 等待中（没有在等的就只在标题里写 0）
-function tasksCard(hs, jobs, allw, showHost) {
+// 任务卡（总览与主机页共用）：占用时间线 + 运行中 + 等待中（没有在等的就只在标题里写 0）；总览支持一键折叠并按端形态记忆时间线（#789）
+function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   // 队列只数有待办的；清单跑空了的（项目暂时没实验）不算，免得别人以为有人在抢卡
   const qs = hs.flatMap(h => h.status?.queues || []), qn = qs.filter(q => !q.empty).length, qe = qs.length - qn;
   const waits = allw.filter(w => w.name);
@@ -522,10 +742,14 @@ function tasksCard(hs, jobs, allw, showHost) {
     prep ? `<span style="${late.length ? "color:var(--bad)" : ""}">全部跑完：${PREP_END}${late.length ? `（${esc(late.map(hostShort).join("、"))} 排到租期之后）` : ""}</span>`
       : end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
     stuck.length ? `<span style="color:var(--warn)" ${tip(stuck.join("\n"))}>${stuck.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
-  TLH = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted)) ? {hs, showHost} : null;
+  const hasTl = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
+  const tlOpen = !showHost ? true : (opts.tlOpen != null ? !!opts.tlOpen : homeTlOpen());
+  TLH = hasTl && tlOpen ? {hs, showHost} : null;
+  const tlToggleBtn = showHost && hasTl
+    ? `<button type="button" class="btn mini-btn tl-tgl" data-hact="tl-toggle" aria-expanded="${tlOpen}">${tlOpen ? "收起时间线 ▴" : "展开时间线 ▾"}</button>` : "";
   return `<div class="card"><div class="chd wrap"><b>任务</b>${helpTip("home_tl")}<span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
-      ${TLH ? `<span id="tlbar" data-own></span>` : ""}</div>
+      ${TLH ? `<span id="tlbar" data-own></span>` : `<span class="sp"></span>`}${tlToggleBtn}</div>
     ${TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : ""}${jobsTable(jobs, showHost, hs.length > 1)}
     ${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost, hs.length > 1)}` : ""}</div>`;
 }

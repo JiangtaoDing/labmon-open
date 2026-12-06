@@ -162,10 +162,11 @@ module.exports = function register(ctx) {
       Object.assign(m, {state: "down", down: "连不上", since: ${NOW - 600}, lease_end: ${NOW + 3 * H}});
       Object.assign(h, {health: {...h.health, state: "down", since: ${NOW - 600}, why: "连不上"}, lease_end: ${NOW + 3 * H}});
       location.hash = "#/"; render(true); const v = document.getElementById("view").innerHTML;
-      const al = v.slice(v.indexOf('<div class="alerts">'), v.indexOf("</div></div>", v.indexOf('<div class="alerts">')));
+      const alStart = v.indexOf('id="home-alerts"');
+      const al = v.slice(alStart, v.indexOf('<section class="home-mod"', alStart));
       const n = (allAlerts().length + fleetAlerts(false).length + projAlerts().length), kpi = v.match(/<div class="k">告警<\\/div><div class="v"[^>]*>(\\d+)/)[1];
       const r = [al, n, +kpi, fleetAlerts().filter(a => a.startsWith("ME（srv-a）")).length]; Object.assign(m, om); Object.assign(h, oh); return r; })()`);
-    const rows = hm[0].split("<div>⚠").filter(a => a.includes("srv-a"));
+    const rows = hm[0].split("⚠").filter(a => a.includes("srv-a"));
     ok(rows.filter(a => a.includes("租期")).length === 1, "首页 srv-a 的租期该只列一条：" + JSON.stringify(rows));
     ok(rows.filter(a => a.includes("掉线")).length === 1, "首页 srv-a 的掉线该只列一条：" + JSON.stringify(rows));
     ok(hm[2] === hm[1], `「告警」指标卡多算了：${hm[2]} / ${hm[1]}`);
@@ -1535,9 +1536,10 @@ module.exports = function register(ctx) {
     has(aAll, 'data-go="#/host-drw/mac-admin"');
     ok(!aAll.includes('data-drw="#/host-drw/mac-admin"'), "全部主机卡片点击主区已打开抽屉，不应再渲染冗余「详情」按钮");
     page(A, "#/");
+    run(A, 'ST.set("homeHostMode", {d: "card", m: "card"}); render(false)');
     await new Promise(r => setTimeout(r, 0));
     const aHome = el(A, "view").innerHTML;
-    clean(aHome, "#448/#723 管理员总览独立主机");
+    clean(aHome, "#448/#723 管理员总览独立主机（卡片模式）");
     has(aHome, "接入主机");
     has(aHome, 'data-swk="open-stop"', "管理员对本人在线独立机应在独立操作区显示停止 worker 按钮");
     has(aHome, 'data-wstart="lab-fix-1"', "管理员对离线公共机应复用唯一启动 worker 按钮");
@@ -1590,9 +1592,10 @@ module.exports = function register(ctx) {
     clean(emptyCustom, "#775 0 台独立主机空态");
     has(emptyCustom, 'class="hosts-empty"'); has(emptyCustom, "尚未接入独立主机"); has(emptyCustom, 'data-drw="#/ext/new"');
     page(U, "#/");
+    run(U, 'ST.set("homeHostMode", {d: "card", m: "card"}); render(false)');
     await new Promise(r => setTimeout(r, 0));
     const uHome = el(U, "view").innerHTML;
-    clean(uHome, "#448/#723 普通用户总览独立主机");
+    clean(uHome, "#448/#723 普通用户总览独立主机（卡片模式）");
     has(uHome, ">个人</span>"); has(uHome, ">本机盘</span>");
     has(uHome, 'data-drw="#/ext/mac-alice"', "本人私有独立主机应允许编辑");
     has(uHome, 'data-drw="#/ext/share/mac-alice"', "本人私有独立主机应提供快捷共享入口");

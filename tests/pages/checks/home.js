@@ -59,7 +59,7 @@ module.exports = function register(ctx) {
   });
   t("overview", "总览：各项目的预计全部跑完、里程碑、最近跑完的时刻与时长格式", () => {
     const h = page(O, "#/");
-    has(h, `>${run(O, `ts(${NOW + 8 * H})`)}</td>`, "proj-a 预计全部跑完");
+    has(h, `预计 ${run(O, `ts(${NOW + 8 * H})`)}</span>`, "proj-a 预计全部跑完");
     has(h, `投稿截止 ${run(O, `tsMD(${NOW + 3 * 86400})`)} <span class="mut">（3.0 天后）</span>`, "里程碑");
     has(h, `${run(O, `ts(${NOW - 1.2 * H})`)} beta_eval_s6`, "最近跑完的注");
     has(h, `<td class="sm nw">${run(O, `ts(${NOW - 1.2 * H})`)}</td>`, "doneTable 结束列");
@@ -181,22 +181,22 @@ module.exports = function register(ctx) {
     const sc = run(O, `(() => { const S = D.sched, old = S.pool_only; S.pool_only = true; const a = schedCard(); S.pool_only = false; const b = schedCard(); S.pool_only = old; return [a, b]; })()`);
     has(tips(sc[0]), "只算算力池成员主机上的卡·时，借来的卡与池外主机不算"); has(tips(sc[1]), "是同一共享盘各主机上的卡·时");
   });
-  t("overview", "#645 管理员总览的调度卡只列本人的项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重", () => {
+  t("overview", "#645/#789 管理员总览「项目与调度」融合卡只列本人项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重", () => {
     const snap = clone(OV);
     snap.sched.projects.push({id: "proj-x", person: "bob", pk: "kb", puse: 9.0, pw: 1, w: 3, use: 9.0, cards: 2, queued: 1, waiting: 1, wait_avg: null, wait_n: 0, focus: null, paused: null});
     snap.sched.use_sum += 9.0;
     const A = accCtx(snap, ADMIN_ME);
     const home = page(A, "#/"); clean(home, "管理员总览");
-    const card = run(A, "schedCard(true)");
+    const card = run(A, "projectsSchedCard()");
     has(card, 'href="#/p/proj-a"'); has(card, 'data-sch="wu" data-p="proj-b"', "本人项目照旧能改权重");
-    ok(!card.includes("proj-x") && !card.includes("bob"), "管理员总览调度卡不该出现他人项目或人名：" + card);
+    ok(!card.includes("proj-x") && !card.includes("bob"), "管理员总览项目与调度融合卡不该出现他人项目或人名：" + card);
     ok(!home.includes('data-p="proj-x"') && !/<b>bob<\/b>/.test(home), "总览页面上不该有他人项目的调度行");
-    has(card, 'href="#/pool">全部项目</a>', "藏了他人项目时给出去算力池页的入口");
+    has(card, 'href="#/pool">全部项目 →</a>', "藏了他人项目时给出去算力池页的入口");
     has(tips(run(A, "shareBar(D.sched.projects[0])")), "应得 1 ÷ 2 人", "应得仍按全站两人算");
     ok(run(A, "D.sched.projects.length") === 3, "快照里的调度数据不能被裁剪");
     const pool = page(A, "#/pool"); clean(pool, "管理员算力池页");
     has(pool, 'data-sch="wu" data-p="proj-x"', "算力池页的调度卡仍能改他人项目的权重"); has(pool, "<b>bob</b>");
-    ok(!run(accCtx(OV, ADMIN_ME), "schedCard(true)").includes("全部项目</a>"), "没藏项目时不写入口");
+    ok(!run(accCtx(OV, ADMIN_ME), "projectsSchedCard()").includes("全部项目 →</a>"), "没藏项目时不写入口");
   });
   t("overview", "#23 人的用量合计取看板按完整用量算的 puse（含已归档、卡上不列的项目），不只加卡上列着的几行", () => {
     const r = run(O, `(() => { const S = D.sched, old = JSON.stringify(S), save = JSON.stringify(S.projects);
@@ -531,13 +531,16 @@ module.exports = function register(ctx) {
     has(wdb, "预览清理缓存", "workDiskBlock 应保留右侧 GUI 预览清理缓存按钮");
     const wdRes = run(C, 'resCard(D.hosts.find(x => x.id === "ext-4090"))');
     has(wdRes, '<span class="badge b-bad">已暂停放新任务</span></span><div class="spk"><span class="sm mut">仅这一台</span></div>', "本地工作盘告警徽标应位于 .v 数值列而非隐藏的 .spk");
-    // P1-6：总览算力池副标题说人话；池页写共享队列的统计（#671 PR4a：池只用共享队列）
+    // P1-6 / #789：总览算力池并入「主机概况」顶部一行水位条；池页写共享队列的统计（#671 PR4a：池只用共享队列）
     const SP = JSON.parse(JSON.stringify(OV));
     SP.pool = {pools: [{id: "p1", label: "共有池", host_id: "pool:p1", exclusive: true, online: 1, total: 1, free_gpus: 1, gpus: 2, running: 1, queued: 0,
       queue: {lists: 1, claims: {}, backlog: 2}, members: ["*"], hosts: []}]};
     const CP = ovCtx(SP, RR);
     const homeP = page(CP, "#/");
-    has(homeP, "池内各台按人公平份额逐行认领", "总览算力池副标题应说人话");
+    has(homeP, 'class="hpool-strip"', "总览算力池应以一行水位条并入主机概况");
+    has(homeP, "空 <b>1</b>/2 卡", "总览算力池水位条应展示空闲/总卡数");
+    has(homeP, "积压 <b>2</b> 行", "总览算力池水位条应展示积压行数");
+    has(homeP, 'href="#/pool">算力池详情 →</a>', "总览算力池水位条应附详情入口");
     ok(!homeP.includes("落机") && !homeP.includes("窃取"), "总览算力池不该再写落机、窃取");
     const poolP = page(CP, "#/pool");
     has(poolP, "共享清单 1 条；积压 2 行", "池页写共享队列统计");
@@ -546,15 +549,17 @@ module.exports = function register(ctx) {
     const dCs = drw(CA, "#/p/proj-b/manage");
     has(dCs, '<div class="cs-box" id="csbox-proj-b">', "项目抽屉应包含可用算力配置区");
     has(dCs, "自动关联的借用主机（只读）", "项目抽屉应包含借用机只读展示区");
-    // P2-10：总览超 5 条告警默认折叠可展开；storage.js 归属 select 补紧凑样式；project.js 归属表单包入 .aform
+    // P2-10 / #789：总览告警宽屏默认前 5 条折叠（窄屏前 3 条）、可展开；storage.js 归属 select 补紧凑样式；project.js 归属表单包入 .aform
     const SAL = JSON.parse(JSON.stringify(OV));
     SAL.projects[0].alert_msgs = ["告警1", "告警2", "告警3", "告警4", "告警5", "告警6", "告警7"];
     const CAL = ovCtx(SAL, RR);
     const hFold = page(CAL, "#/");
-    has(hFold, 'class="al-extra" hidden', "超 5 条告警默认应折叠");
+    has(hFold, 'class="alerts" id="home-alerts"', "默认收起态告警框不应带 al-open");
+    has(hFold, 'class="al-it al-more"', "超过 5 条的告警应标记 .al-more 默认收起");
     has(hFold, 'data-alexp aria-expanded="false"');
     run(CAL, "AL_EXP = true; render(false)");
     const hOpen = el(CAL, "view").innerHTML;
+    has(hOpen, 'class="alerts al-open" id="home-alerts"', "展开态告警框应带 al-open");
     has(hOpen, 'data-alexp aria-expanded="true"');
     has(hOpen, "收起告警");
     // storage.js select 样式与 project.js 归属表单 .aform
@@ -611,14 +616,20 @@ module.exports = function register(ctx) {
     const homeHtml = el(C, "view").innerHTML;
     clean(homeHtml, "#257 多主机总览");
 
-    // 1. 总览主机卡片墙（#257 + #404 + #415）：按算力池分组折叠头（带在线/卡数汇总）+ 紧凑 3 行卡片与 4px 水平显存微条（不堆竖柱）
-    has(homeHtml, 'class="hwall"', "总览应渲染主机卡片墙 .hwall");
-    has(homeHtml, 'class="hc"', "总览主机应渲染 .hc 卡片");
+    // 1. 总览主机概况（#257 + #404 + #415 + #789）：默认高密度紧凑行 .hrows，按算力池分组折叠头（带在线/卡数汇总）+ 4px 水平显存微条；一键切卡片模式复用 .hwall / .hc
+    has(homeHtml, 'class="hrows"', "总览默认应渲染紧凑主机列表 .hrows");
+    has(homeHtml, 'class="hrow"', "总览默认主机应渲染 .hrow 紧凑行");
     has(homeHtml, 'data-pfold="tbl:alpha"', "alpha 池分组头");
     has(homeHtml, "在线 3/4 台 · 10 卡", "alpha 池汇总");
     has(homeHtml, 'data-pfold="tbl:beta"', "beta 池分组头");
-    has(homeHtml, 'class="bar xs"', "总览主机 GPU 行应使用 4px 极细水平显存微条");
+    has(homeHtml, 'class="bar xs hrow-bar"', "总览主机 GPU 行应使用 4px 极细水平显存微条");
     ok(!homeHtml.includes('class="gt'), "总览主机卡片不应再堆叠厚重 gpuTiles 竖柱阵");
+    // 一键切换卡片模式，复用唯一 hostCard 墙
+    clickOn(C, "[data-hact]", {hact: "host-mode", v: "card"});
+    const cardHtml = el(C, "view").innerHTML;
+    has(cardHtml, 'class="hwall"', "切到卡片模式应渲染主机卡片墙 .hwall");
+    has(cardHtml, 'class="hc"', "切到卡片模式应渲染 .hc 卡片");
+    clickOn(C, "[data-hact]", {hact: "host-mode", v: "compact"});
     // 补充 8 卡与无 GPU 形态检查：8 卡紧凑单行卡数+显存+细条，无 GPU 渲染紧凑提示
     const S8 = JSON.parse(JSON.stringify(S));
     S8.hosts = [
@@ -629,7 +640,7 @@ module.exports = function register(ctx) {
     const h8 = el(C8, "view").innerHTML;
     clean(h8, "#415 8 卡与无 GPU 主机卡片");
     has(h8, "8卡", "8 卡主机应紧凑展示卡数");
-    has(h8, 'class="bar xs"', "8 卡主机应使用 4px 水平显存微条");
+    has(h8, 'class="bar xs hrow-bar"', "8 卡主机应使用 4px 水平显存微条");
     has(h8, "无 GPU（仅 CPU）", "无 GPU 主机应显示紧凑无 GPU 提示");
     // 点击折叠 alpha 池
     clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
@@ -1121,5 +1132,111 @@ module.exports = function register(ctx) {
     const hp = page(C, "#/host/" + S.hosts[0].id);
     clean(hp, "#562 主机页续租中");
     has(hp, "续租中，平台操作期间暂时连不上，完成后自动恢复。");
+  });
+
+  t("overview", "#789 总览首屏信息层级重构：标准 7 模块顺序与接口、KPI 直达、登录胶囊解耦、项目调度融合（单项目收份额条）、时间线与主机密度记忆及池错误并入告警", () => {
+    const S = clone(OV);
+    S.my_colab = {balance: 66.0, rate: 1.96, active: 1, updated: NOW - 120, expire_at: "2026-12-20"};
+    S.pool = {pools: [{id: "p1", label: "主池", host_id: "pool:p1", exclusive: false, online: 2, total: 2, free_gpus: 1, gpus: 4, running: 3, queued: 1,
+      queue: {lists: 2, claims: {}, backlog: 5}, members: ["*"], hosts: ["srv-a", "srv-b"]}]};
+    S.fleet.ops.session = {logged_in: true, at: NOW - 3600, until: NOW + 24 * 3600, state: "ok", probe_t: NOW - 300, probe_err: null, lost_at: null, lost_why: null};
+    const C = accCtx(S, ADMIN_ME, "#/");
+    const h = page(C, "#/");
+    clean(h, "#789 重构总览（PC 宽屏）");
+
+    // 1. 标准 7 模块 ID 与默认首屏顺序：kpi -> #home-alerts -> projects -> tasks -> hosts -> colab -> svc -> rec
+    const modOrder = [...h.matchAll(/data-hmod="([a-z]+)"/g)].map(m => m[1]);
+    ok(JSON.stringify(modOrder) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "colab", "svc", "rec"]),
+      "总览 7 个标准模块顺序不符：" + JSON.stringify(modOrder));
+    const idxSbar = h.indexOf('class="home-sbar"');
+    const idxKpi = h.indexOf('id="hmod-kpi"');
+    const idxAl = h.indexOf('id="home-alerts"');
+    const idxProj = h.indexOf('id="hmod-projects"');
+    const idxTasks = h.indexOf('id="hmod-tasks"');
+    const idxHosts = h.indexOf('id="hmod-hosts"');
+    const idxColab = h.indexOf('id="hmod-colab"');
+    const idxSvc = h.indexOf('id="hmod-svc"');
+    const idxRec = h.indexOf('id="hmod-rec"');
+    ok(idxSbar >= 0 && idxSbar < idxKpi && idxKpi < idxAl && idxAl < idxProj && idxProj < idxTasks && idxTasks < idxHosts && idxHosts < idxColab && idxColab < idxSvc && idxSvc < idxRec,
+      "总览模块位置顺序应严格满足 状态微条 < KPI < 告警 < 项目与调度 < 任务 < 主机概况 < Colab < 看板服务 < 记录");
+
+    // 2. 管理员 homeSessionPill 脱离主机卡标题、落在 .home-sbar；隐藏 hosts 模块时胶囊仍在
+    ok(h.indexOf('id="home-psess"') > idxSbar && h.indexOf('id="home-psess"') < idxKpi, "homeSessionPill 应位于顶部 .home-sbar 状态微条内，不再耦合在主机卡标题里");
+    const hNoHosts = run(C, 'home({hidden: ["hosts", "kpi"]})');
+    has(hNoHosts, 'id="home-psess"', "隐藏 hosts/kpi 模块后，状态微条中的平台登录胶囊仍保留");
+    has(hNoHosts, 'id="home-alerts"', "隐藏 kpi 后，安全告警框必须始终置顶且不可隐藏");
+    ok(hNoHosts.indexOf('id="home-alerts"') < hNoHosts.indexOf('id="hmod-projects"'), "隐藏 kpi 时告警框应置顶于所有模块最前");
+    const hReorder = run(C, 'home({order: ["hosts", "projects", "tasks"]})');
+    ok(hReorder.indexOf('id="hmod-hosts"') < hReorder.indexOf('id="hmod-projects"'), "home({order}) 应支持为 #790 按序编排模块");
+
+    // 3. KPI 支持点击直达（任务 / #/hosts / 最早到期主机抽屉 / 项目与调度 / 告警）
+    has(h, 'data-hjump="hmod-tasks"', "运行/等待 KPI 应定位任务区");
+    has(h, 'data-go="#/hosts"', "显存 KPI 应直达 #/hosts");
+    has(h, 'data-drw="#/host-drw/srv-a"', "最早到期租期 KPI 应打开对应主机抽屉");
+    has(h, 'data-hjump="hmod-projects"', "预计全部跑完 KPI 应定位项目与调度");
+    has(h, 'data-hjump="home-alerts"', "有告警时告警 KPI 应定位告警框");
+
+    // 4. 项目与调度融合卡：双项目时展开份额条；单人单项目且默认权重 ×1 时自动收起份额条；改为非 ×1 权重时重新展开
+    has(h, 'class="prow-share"', "多项目时应展示份额对比条");
+    const S1 = clone(S);
+    S1.projects = [S1.projects[0]];
+    S1.sched.projects = [{...S1.sched.projects[0], w: 1, pk: "k1"}];
+    S1.sched.people_n = 1; S1.sched.people_w = 1;
+    C.__S1 = S1;
+    const h1 = run(C, "(() => { const old = D; D = __S1; const r = home(); D = old; return r; })()");
+    clean(h1, "#789 单项目默认权重");
+    ok(!h1.includes('class="prow-share"'), "单人单项目且权重 ×1 时应自动收起份额对比条");
+    has(h1, 'data-sch="wu" data-p="proj-a"', "收起份额条后仍保留权重胶囊与优先/暂停按钮");
+    S1.sched.projects[0].w = 2;
+    const h1w = run(C, "(() => { const old = D; D = __S1; const r = home(); D = old; return r; })()");
+    has(h1w, 'class="prow-share"', "单项目自定义非 ×1 权重时应展开份额对比条");
+
+    // 5. 任务卡时间线一键折叠并按端形态记忆（宽屏默认展开）
+    has(h, 'data-hact="tl-toggle" aria-expanded="true"', "宽屏时间线应默认展开");
+    ok(run(C, "!!TLH"), "宽屏展开态应构建 TLH");
+    clickOn(C, "[data-hact]", {hact: "tl-toggle"});
+    has(el(C, "view").innerHTML, 'data-hact="tl-toggle" aria-expanded="false"', "点击收起时间线后应切换为折叠态");
+    ok(run(C, "!TLH") && !el(C, "view").innerHTML.includes('id="tlbox"'), "折叠态不应渲染时间线 DOM 或构建 TLH");
+    ok(run(C, 'ST.get("homeTlOpen").d === false'), "宽屏时间线折叠态应持久化在 homeTlOpen.d");
+    clickOn(C, "[data-hact]", {hact: "tl-toggle"});
+    ok(run(C, "!!TLH") && run(C, 'ST.get("homeTlOpen").d === true'), "再次点击应重新展开并记住");
+
+    // 6. 主机概况：紧凑/卡片模式切换与按端形态记忆，池配置错误并入 #home-alerts 告警红框
+    ok(run(C, 'homeHostMode() === "compact"'), "总览主机概况默认应为紧凑模式");
+    clickOn(C, "[data-hact]", {hact: "host-mode", v: "card"});
+    ok(run(C, 'ST.get("homeHostMode").d === "card"'), "卡片模式应按桌面端记忆");
+    has(el(C, "view").innerHTML, 'data-hcard="wall"', "切为卡片模式应渲染唯一 hostCard(wall)");
+    const SErr = clone(S);
+    SErr.pool = {error: "hosts.toml 中池配置冲突", pools: []};
+    C.__SErr = SErr;
+    const hErr = run(C, "(() => { const old = D; D = __SErr; const r = home(); D = old; return r; })()");
+    has(hErr, "共有算力池配置错误：hosts.toml 中池配置冲突", "删除 poolSummaryCard 后池配置错误必须并入总览告警红框");
+
+    // 7. 点击融合卡内的 input（权重内联编辑）不得触发 .prow[data-go] 跳转
+    let jumped = false;
+    run(C, 'globalThis.__j789 = 0; const _n789 = nav; nav = (...a) => { globalThis.__j789++; return _n789(...a); };');
+    const fakeInput = {
+      closest: sel => sel.includes("input") ? fakeInput : sel.includes(".prow[data-go]") ? {dataset: {go: "#/p/proj-a"}} : null,
+    };
+    fire(C, "click", fakeInput);
+    jumped = run(C, "globalThis.__j789 > 0");
+    ok(!jumped, "在项目融合卡权重输入框点击不得误触 .prow[data-go] 跳页");
+
+    // 8. 唯一实现 hostGpuBlock 紧凑/卡片口径一致：MPS 与外部未归因显存/外部占卡共用同一悬停文案与标签
+    const gUnacct = clone(S.hosts[0]);
+    gUnacct.status.info.gpus = [{i: 0, uuid: "GPU-789", name: "RTX 4090", used: 12288, total: 24576, util: 35, unacct_mb: 2048, unacct_why: "桌面占用"}];
+    gUnacct.status.room = {unacct: ["GPU-789"]};
+    C.__g789 = gUnacct;
+    const [cardG, compG] = run(C, "[hostGpuBlock(__g789, __g789.status.info.gpus), hostGpuBlock(__g789, __g789.status.info.gpus, {compact: true})]");
+    const tipOf = html => (html.match(/data-tip="([^"]*)"/) || [])[1] || "";
+    ok(tipOf(cardG) && tipOf(cardG) === tipOf(compG), "hostGpuBlock 卡片态与紧凑态逐卡悬停文案必须完全一致");
+    has(compG, '<span class="badge b-warn">外部占卡</span>', "紧凑态须复用唯一外部占卡徽标");
+    const gMps = clone(S.hosts[0]);
+    gMps.status.info.gpus = [{i: 0, name: "Apple M3 Max", backend: "mps", used: 4096, total: 36864, util: 0}];
+    C.__g789m = gMps;
+    const [cardM, compM] = run(C, "[hostGpuBlock(__g789m, __g789m.status.info.gpus), hostGpuBlock(__g789m, __g789m.status.info.gpus, {compact: true})]");
+    ok(tipOf(cardM) && tipOf(cardM) === tipOf(compM), "MPS 主机在卡片态与紧凑态悬停文案必须完全一致");
+    has(compM, "MPS 1卡", "MPS 紧凑态须显示 MPS 卡数");
+    has(compM, "统一内存", "MPS 紧凑态须显示统一内存文案");
   });
 };
