@@ -932,13 +932,14 @@ def cmd_colab(argv: list[str]) -> int:
     sub = ap.add_subparsers(dest="sub", required=True)
     sub.add_parser("launch", add_help=False,
                    help="经短 colab exec 在远端脱离 kernel 启动 labmon_ephemeral run|batch|attach 并核对心跳上线（或 -- 裸启动给 relay 用）")
-    kp = sub.add_parser("keepalive", help="每 5 分钟一次短 colab exec 保活，远端 labmon 进程退出或看板显示已释放就停")
+    kp = sub.add_parser("keepalive", help="每 5 分钟一次短 colab exec 保活、每 15 分钟顺带同步 CU 余额，远端 labmon 进程退出或看板显示已释放就停")
     CL.add_keepalive_args(kp)
     stp = sub.add_parser("stop", help="本机 colab stop 释放实例，再核对活跃数并同步看板")
     CL.add_colab_args(stp)
     sp = sub.add_parser("sync", help="调用本机 `colab usage` 解析剩余 CU / 消耗速率 / 活跃数并同步到看板")
     sp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
+    sp.add_argument("--drive-remote", default=None, help="本机 rclone 的 Drive 远端名（只配了一个时自动找；顺带推 Drive 额度，没装 rclone 跳过）")
     cp = sub.add_parser("cleanup", help="清理已结束（已释放或已离线）的临时主机看板记录，保留 30 天用量历史")
     cp.add_argument("host_id", nargs="?", default=None, help="要清理的临时主机标识（省略时需指定 --project 或 --all）")
     cp.add_argument("--project", default=None, help="仅清理指定项目下已结束的临时主机")
@@ -954,7 +955,7 @@ def cmd_colab(argv: list[str]) -> int:
         return CL.launch_cli(["--help"])
     a = ap.parse_args(argv)
     if a.sub == "sync":
-        return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run)
+        return EP.sync_colab_usage(colab_bin=a.colab_bin, dry_run=a.dry_run, drive_remote=a.drive_remote)
     if a.sub == "keepalive":
         return CL.keepalive_cli(pid=a.pid, project=a.project, host_id=a.host_id, every=a.every, max_fails=a.max_fails,
                                 colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server)

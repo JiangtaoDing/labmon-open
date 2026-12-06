@@ -301,6 +301,7 @@ class ColabRelay:
         self.tailer = LE._LogTailer(log_path) if log_path else None
         self.wake = threading.Event()
         self.local_sig = 0
+        self.sync = EP.PeriodicSync(colab_bin)     # 中继不跑 keepalive，余额同样每 15 分钟顺带同步（#700）
 
     # ---- colab exec 一层 ----
     def call_remote(self, entry: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -436,6 +437,7 @@ class ColabRelay:
                     try:
                         data = self.probe()
                         fails = 0
+                        self.sync.tick()
                         break
                     except ProbeError as exc:
                         fails += 1

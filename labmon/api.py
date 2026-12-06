@@ -762,9 +762,28 @@ def _lane_state(ln: dict) -> str:
     return "；".join(p for p in parts if p)
 
 
-def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict:
-    """labmon status（#52）：项目快照（docs/schema.md）排成几段：各主机与卡、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、
+def _colab_budget_lines(o: Out, b: dict, now: float) -> None:
+    """labmon status 的「Colab 额度」段（#700）：余额、速率与续航一行，排队估计、过时、撑不到在跑任务结束与 Drive 各一行。"""
+    o.p("Colab 额度：" + EP.colab_budget_text(b, now))
+    unk = b["queued_unknown"]
+    if b["queued_n"]:
+        known = b["queued_n"] - len(unk)
+        o.p(f"  本项目排队的 Colab 任务 {b['queued_n']} 条" + (f"，排得出的 {known} 条约要多花 {b['queued_cu']:g} CU（整台计费，并行不重复计）" if known else "")
+            + (f"；{len(unk)} 条估不出（推演不出何时跑，或没观测到该规格的 CU/hr）：{'、'.join(unk[:5])}" + ("等" if len(unk) > 5 else "") if unk else ""))
+    if b["sync_stale"]:
+        why = "实例结束后还没同步" if b["sync_stale"].get("reason") == "ended" else f"已 {fmt_dur(b['sync_stale'].get('age_s') or 0)}没同步"
+        o.p(f"  这份数字过时了（{why}）：本机跑 labmon colab sync 刷新")
+    if b["short"]:
+        o.p(f"  撑不到本项目在跑 Colab 任务的预计结束（{fmt_time(b['run_end'])}）")
+    dt = EP.drive_text(b.get("drive"))
+    if dt:
+        o.p("  " + dt)
+
+
+def status(pid: str, glob: dict | None = None, now: float | None = None, *, viewer: str | None = None) -> dict:
+    """labmon status（#52）：项目快照（docs/schema.md）排成几段：各主机与卡、Colab 额度、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、
     排队的预计开始、最近失败、计划项、此刻的告警。glob：看的人能看的全局快照（users.view 过的），取本项目在跑任务的 CPU、各主机的保活与 CPU 配额（worker 状态，ka_lines、cpu_line）。
+    viewer：看的人的账号；是项目主人本人时才写「Colab 额度」段（ephemeral.colab_budget，#700；与 my_colab 只本人可见同口径）。
     快照还没有：rc 0、一句话；已归档的另写那句（projects.archived_msg）。data 是项目快照原样（没有为 None）。"""
     now = time.time() if now is None else now
     o = Out()
@@ -853,6 +872,9 @@ def status(pid: str, glob: dict | None = None, now: float | None = None) -> dict
                 else f"意外离线：{h.get('error') or '离线'}"
             when = f"，{fmt_time(h['down_at'])} 结束" if h.get("down_at") else ""
             o.p(f"  {h.get('spec') or EP.spec_of(h.get('accel'))}（{h['id']}）：{st}{when}")
+    cb = EP.colab_budget(pid, snap, now) if viewer and viewer == U.owner_of(pid) else None
+    if cb:
+        _colab_budget_lines(o, cb, now)
     lanes = {ln["id"]: ln for ln in snap.get("lanes") or []}
     o.p("车道：")
     active_lanes = [ln for ln in lanes.values() if not ln.get("done_lane")]

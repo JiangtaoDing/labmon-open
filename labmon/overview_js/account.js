@@ -839,7 +839,8 @@ function myColabBody(M, where = "me", opts = {}) {
   const statHtml = statParts.length
     ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("")
     : '<span class="mut">尚未上报个人 CU 摘要（在终端运行 <code>labmon colab sync</code> 即可同步）。</span>';
-  const expForm = `<label class="sm colab-exp-lbl">CU 到期 / 月刷新日<input id="accolabexp" class="ain" type="date" style="width:auto" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}></label>
+  // 到期日由服务端批次账推算（#700）；手填的只管开始记账前就有的余额，账里没有这部分了就不再显示
+  const expForm = C.pre_open === false ? "" : `<label class="sm colab-exp-lbl" ${tip("开始记账前就有的余额来源不明，填它的到期日；之后的发放看板按余额上升自动记批次、按 90 天推算")}>记账前余额到期日<input id="accolabexp" class="ain" type="date" style="width:auto" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}></label>
     <button type="button" class="btn mini-btn" data-acc="colab-save" ${ACC.busy ? "disabled" : ""}>保存日期</button>
     ${C.expire_at ? `<button type="button" class="btn mini-btn" data-acc="colab-clear-exp" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}`;
   const curDrw = route().drw;

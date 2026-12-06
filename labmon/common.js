@@ -889,17 +889,23 @@ function ephemeralUptime(h, now) {
     rem,
   };
 }
-// 个人 Colab 手动到期/刷新日提醒（#281）
-function colabExpireInfo(expireAt, nowSec) {
+// 个人 Colab CU 到期提醒（#281、#700）：lot 是服务端批次账（ephemeral.colab_lots）里最近到期的一批 {cu, exp_date, pre}；
+// 没有 lot 时（还没开始记账）按手填的 expireAt 提醒整份余额
+function colabExpireInfo(expireAt, nowSec, lot) {
+  if (lot) expireAt = lot.exp_date;
   if (!expireAt || typeof expireAt !== "string") return null;
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expireAt.trim());
   if (!m) return null;
   const target = new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59).getTime() / 1000;
   const days = Math.floor((target - (nowSec || Date.now() / 1000)) / 86400);
-  if (days < 0) return {text: `已过期 ${-days} 天（${expireAt}）`, level: "bad", tip: `手动填写的到期/刷新日 ${expireAt} 已过`};
-  if (days === 0) return {text: `今日到期（${expireAt}）`, level: "bad", tip: `手动填写的到期/刷新日为今天 ${expireAt}`};
-  if (days <= 3) return {text: `${days} 天后到期（${expireAt}）`, level: "warn", tip: `手动填写的到期/刷新日为 ${expireAt}`};
-  return {text: `到期 ${expireAt}（剩 ${days} 天）`, level: null, tip: `手动填写的到期/刷新日为 ${expireAt}`};
+  const what = lot ? `最近一批约 ${lot.cu} CU ` : "";
+  const src = lot && !lot.pre ? "按余额上升推算的发放批次：发放后 90 天到期、先用最早的一批（以 Colab 页面为准，同步间隔长时日期是约数）"
+    : (lot ? "开始记账前的余额，到期日是手填的" : "手动填写的到期/刷新日");
+  const tipText = `${src}：${expireAt}`;
+  if (days < 0) return {text: `${what}已过期 ${-days} 天（${expireAt}）`, level: "bad", tip: tipText};
+  if (days === 0) return {text: `${what}今日到期（${expireAt}）`, level: "bad", tip: tipText};
+  if (days <= 3) return {text: `${what}${days} 天后到期（${expireAt}）`, level: "warn", tip: tipText};
+  return {text: lot ? `${what}${expireAt} 到期（剩 ${days} 天）` : `到期 ${expireAt}（剩 ${days} 天）`, level: null, tip: tipText};
 }
 // 个人 Colab 同步快照过时提示（#520）：判定只在服务端 ephemeral.colab_sync_stale（告警 ephemeral_unmonitored 同一口径，#676），
 // 这里只读快照里的 c.sync_stale（{reason: "ended" | "age", age_s}）拼悬停文字；已归零的静止快照服务端不标过时
@@ -920,7 +926,7 @@ function colabSyncStale(c) {
 // 个人 Colab 额度摘要项（唯一实现，#364、#520）：总览摘要条与「我的 Colab」抽屉/子页共用，避免重复拼接
 function colabStatItems(c, nowSec) {
   if (!c) return [];
-  const exp = colabExpireInfo(c.expire_at, nowSec);
+  const exp = c.next_lot ? colabExpireInfo(null, nowSec, c.next_lot) : (c.pre_open !== false ? colabExpireInfo(c.expire_at, nowSec) : null);
   const st = colabSyncStale(c);
   const balHtml = c.balance != null
     ? (st ? `<span ${tip(`上次同步于 ${tsNear(c.updated)} 的余额`)}>剩余 <b>${c.balance} CU</b></span>` : `剩余 <b>${c.balance} CU</b>`)

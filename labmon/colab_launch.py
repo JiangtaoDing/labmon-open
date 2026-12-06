@@ -4,7 +4,8 @@
 - launch：把本机这份 labmon_ephemeral 客户端写到远端 /tmp/labmon，脱离 kernel（新会话）拉起 `run|batch|attach`，
   再每 15 秒一次短 exec 核对“进程在、日志里出现上线标记 ONLINE_MARK（看板已回 200）”，没上线就报错、打日志末尾与止损命令；
   只给 `-- 命令` 时只脱离启动（纯内网看板接 `labmon colab relay`）。
-- keepalive：每 5 分钟一次短 exec 查远端 labmon 进程在不在（这次 exec 本身就让 kernel 不被判空闲回收），进程退出或看板显示已释放就停。
+- keepalive：每 5 分钟一次短 exec 查远端 labmon 进程在不在（这次 exec 本身就让 kernel 不被判空闲回收），进程退出或看板显示已释放就停；
+  每 15 分钟顺带同步一次 CU 余额（ephemeral.PeriodicSync，与 relay 共用，#700）。
 - stop：本机 `colab stop`，再走 `ephemeral.sync_colab_usage` 核对活跃数并同步看板。
 远端只跑 labmon_ephemeral 里现成的 launch_detached / launch_check，经 colab_relay.exec_remote 同一套 stdin 机制送过去。
 不做文件传输、环境安装或代码同步；令牌只放进远端子进程的环境变量，不进命令行、不写盘、不打印。
@@ -248,8 +249,10 @@ def keepalive_cli(
     server: Optional[str] = None,
     runner: Optional[CR.Runner] = None,
     sleep: Sleep = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
-    """`labmon colab keepalive`。退出码：0 远端进程已退出或看板显示已释放；2 参数不对或一开始就没有这个进程；3 连续连不上远端；130 本机中断。"""
+    """`labmon colab keepalive`。退出码：0 远端进程已退出或看板显示已释放；2 参数不对或一开始就没有这个进程；3 连续连不上远端；130 本机中断。
+    核对到进程还在时经 ephemeral.PeriodicSync 每 15 分钟顺带同步一次 CU 余额；同步失败只打提示，不影响保活。"""
     if pid <= 0:
         print("[labmon] --pid 要写远端 labmon 进程的 PID（launch 打出来的那个）", file=sys.stderr)
         return 2
@@ -266,6 +269,7 @@ def keepalive_cli(
     hint = stop_hint(colab_config, server)
     check: Dict[str, Any] = {"pid": pid, "starttime": None}
     fails, first = 0, True
+    syncer = EP.PeriodicSync(exe, clock=clock)
     try:
         while True:
             try:
@@ -292,8 +296,9 @@ def keepalive_cli(
                 print("[labmon] 远端 labmon 进程（PID {}）已退出，停止保活".format(pid), flush=True)
                 return 0
             if first:
-                print("[labmon] 保活中：每 {:g} 秒一次短 exec（PID {}）".format(every, pid), flush=True)
+                print("[labmon] 保活中：每 {:g} 秒一次短 exec（PID {}），每 {:g} 分钟顺带同步 CU 余额".format(every, pid, syncer.every / 60), flush=True)
                 first = False
+            syncer.tick()
             sleep(every)
     except KeyboardInterrupt:
         print("[labmon] 已停止保活（远端进程与实例不动）", file=sys.stderr)

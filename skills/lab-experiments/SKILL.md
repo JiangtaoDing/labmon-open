@@ -161,10 +161,10 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 ## 临时算力（Colab 等无共享盘主机）
 
 Google Colab 等没有 SSH 入口与实验室共享盘的短生命周期 GPU / TPU 实例，首选官方 `google-colab-cli` 无头操作、推模式上报（浏览器 Notebook 只作兜底）。红线、流程与存储全在 [colab.md](colab.md)，开工前先读它的「红线」。这里只列入口：
-- **开卡前**：先看实验室队列再决定分流；`monitor.toml` 已 `labmon project push`，`LABMON_TOKEN` 备好，`labmon colab sync` 查余量（colab.md 步骤 1–3）。
+- **开卡前**：先看实验室队列再决定分流；`monitor.toml` 已 `labmon project push`，`LABMON_TOKEN` 备好，`labmon colab sync` 后看 `labmon status` 的「Colab 额度」段（余额、续航、排队约要多少 CU、Drive）（colab.md 步骤 1–3）。
 - **存储**：按 colab.md 步骤 4 的表选：短跑只用 `/content/work/`，多实例或跨 VM 续跑用 rclone，单台临时用 `colab drivemount`；经 Drive 中转多个文件一律打单包（colab.md「Drive 中转：单包传输」）。
 - **启动与收尾**：`labmon colab launch` 启动并核对上线，上线后后台跑 `labmon colab keepalive` 与 `labmon wait --job`；结束后 `labmon colab stop -s <会话>`（colab.md 步骤 5、6）。
-- **告警**：`ephemeral_down:` / `ephemeral_dup:` / `ephemeral_disk_low:` 等按 [alerts.md「临时主机」](alerts.md#临时主机colab-等)处理。
+- **告警**：`ephemeral_down:` / `ephemeral_dup:` / `ephemeral_disk_low:` / `colab_budget:` 等按 [alerts.md「临时主机」](alerts.md#临时主机colab-等)处理。
 
 ## 主动通知用户
 

@@ -24,13 +24,14 @@
 ### 步骤 1：分流、开卡前核对与查余额
 1. 先看实验室卡况（`labmon status` / `labmon host list`）：只有实验室 GPU 排队拥堵、需要 A100 / L4 / TPU 突发算力或短跑消融时才分流到 Colab；长周期多卡训练仍优先实验室主机。
 2. 开卡前核对：项目根目录有 `monitor.toml` 且已 `labmon project push`（`labmon status` 能返回项目快照）；本机备好 `LABMON_TOKEN`（`project` 作用域令牌）。看板地址缺省用 `labmon url <proj>`（或 `labmon url --json`）拼好的推模式入口（含海外边缘入口），要指定就 `export LABMON_URL=…` 或在参数里写 `--url`。
-3. 查本人 Colab 余额与活跃实例并同步到看板（只本人可见，不上传 Google 凭据）：
+3. 查本人 Colab 余额与活跃实例并同步到看板（只本人可见，不上传 Google 凭据），再看 `labmon status` 的「Colab 额度」段规划：
    ```bash
-   labmon colab sync           # 本机调 colab usage 解析，推到 POST /api/ephemeral/colab，总览自动展示个人摘要
-   labmon colab sync --dry-run # 只打印解析结果，不推送
+   labmon colab sync           # 本机调 colab usage 解析，推到 POST /api/ephemeral/colab；本机 rclone 配了 Drive 远端时顺带推 Drive 额度
+   labmon colab sync --dry-run # 只打印解析结果，不推送（多个 Drive 远端时加 --drive-remote <名>）
    ```
-   本机没装或没登录 `google-colab-cli` 时返回非零并打印安装、登录指引（`colab login`）。同步后发现本机活跃实例多于看板在线临时主机，会多打一行提示，用步骤 5 的 `attach` 补挂监控。看板侧栏「Colab」子页或总览「我的 Colab → 管理」抽屉也能看在线实例与近期用量。
-   - 总览提示「快照已过时」或用户问余额为何不自动刷新时，经用户同意给本机配每 15 分钟一次的 `labmon colab sync`（[附录 A](#附录-a本机定时自动刷新-cu-摘要)）。
+   本机没装或没登录 `google-colab-cli` 时返回非零并打印安装、登录指引（`colab login`）；没装 rclone 只是不推 Drive。同步后发现本机活跃实例多于看板在线临时主机，会多打一行提示，用步骤 5 的 `attach` 补挂监控。
+   - 「Colab 额度」段（只在项目主人本人、用过 Colab 的项目里出现）：余额与同步时刻、速率、按速率约还能撑多久（逐批先用最早的，到期前用不完的会写出来）、最近一批 CU 何时到期（看板按余额上升推算，发放后 90 天，以 Colab 页面为准）、本项目排队的 Colab 任务约要多花多少 CU（按整台计费、并行几路不重复计，CU/hr 取实例实测或同规格最近观测；推演不出的列名字不硬算）、Drive 总额度/已用/回收站/剩余。数字过时会写明，先 `labmon colab sync`。排队估计超出余额就少排几条或换便宜规格，Drive 快满先清回收站和旧 `runs/`。
+   - 实例在跑时 `keepalive`（纯内网看板用的 `relay` 同样）每 15 分钟顺带同步，不用另配；用户想在没开实例时也看到新数字，才经同意配[附录 A](#附录-a本机定时自动刷新-cu-摘要)的定时任务。
 
 ### 步骤 2：选规格与本机后台抢卡
 1. 按任务显存选目标规格（如 `A100` / `L4` / `G4` / `T4`，或 TPU `v6e-1`）；降级与否先问用户（「红线」）。
@@ -98,7 +99,7 @@
    labmon colab keepalive -s session-1 --pid <launch 打出的 PID> --project proj-a --host-id colab-l4-01
    labmon wait --project proj-a --job exp1_s0
    ```
-   - **为什么要保活**：脱离 kernel 启动后再没有 `colab exec`，即使 GPU 满载、心跳正常，Colab 也可能约 20 分钟后判 kernel 闲置回收实例（约 3 分钟后看板报 `ephemeral_down:`）。`keepalive` 每 5 分钟（`--every`，下限 60 秒）发一条短 exec 查远端 labmon 进程在不在，这条 exec 本身就让 kernel 保持活跃。
+   - **为什么要保活**：脱离 kernel 启动后再没有 `colab exec`，即使 GPU 满载、心跳正常，Colab 也可能约 20 分钟后判 kernel 闲置回收实例（约 3 分钟后看板报 `ephemeral_down:`）。`keepalive` 每 5 分钟（`--every`，下限 60 秒）发一条短 exec 查远端 labmon 进程在不在，这条 exec 本身就让 kernel 保持活跃；每 15 分钟顺带 `labmon colab sync` 一次，余额撑不住时看板报 `colab_budget:`。
    - 远端进程退出（跑完、交棒或被远程停止）它就退出 0；连续 3 次连不上远端时查看板：这台已释放算正常结束（退出 0），否则退出 3 并提示用 `labmon colab stop` 核对止损。
    - `--keep-vm` 交棒：首条进程退出后保活就停（交棒等待缺省 600 秒，短于空闲回收）；下一条同 `--host-id` 任务再 `launch` + `keepalive`。
    - 任务结束、异常退出或 `labmon wait` 返回后，确认 `keepalive` 已自行退出（没退就停掉），再按步骤 6 收尾。
@@ -188,7 +189,7 @@ labmon/
 - 不放 `.git/`：海量碎文件拖垮 FUSE 同步、易出冲突副本；代码按需打包拉到 `/content/work/src/`。
 - 不放临时小文件、高频日志与 TensorBoard 碎事件文件：写 `/content/work/` 或 `/tmp/`，阶段性汇总再落 Drive。
 - 不把碎图数据集解开在 Drive 里：以单个包存在 `datasets/`，实例启动后解到 `/content/work/data/`。
-- 不对 Drive 跑 `du` / `find`：看板只用 `os.statvfs` 读总余量，低于 1 GiB 标红并报 `ephemeral_disk_low:`，收到后定向清理旧 `runs/`。
+- 不对 Drive 跑 `du` / `find`：实例心跳只对 `--drive-root` 挂载点做 `os.statvfs`，低于 1 GiB 标红并报 `ephemeral_disk_low:`，收到后定向清理旧 `runs/`。这个读数是否等于账号 Drive 总额度还没在真实例上核实；账号的总额度、已用与回收站以 `labmon status` 的 Drive 一行（本机 `rclone about`）为准。
 
 ### Drive 中转：单包传输
 
@@ -288,8 +289,7 @@ def save_ckpt_atomic(state, path: pathlib.Path):
 ---
 
 ## 附录 A：本机定时自动刷新 CU 摘要
-- **原理**：Google / Colab 凭据不上传看板，看板查不了个人余额；超过 30 分钟没同步，总览提示「快照已过时」。本机配一个每 15 分钟（900 秒，小于 30 分钟阈值）跑一次 `labmon colab sync` 的系统定时任务，开机期间余额、速率与活跃数就一直是新的（单次几百毫秒，不常驻，断网或未登录时静默退出）。
-- **何时配**：用户第一次用 Colab、执行 `labmon colab sync`，或问余额为何不自动刷新、提示快照过时时，主动提这个做法，经用户同意再配。先用 `command -v labmon` 与 `command -v colab` 确认实际路径。
+- **何时配**：实例在跑时 `keepalive` / `relay` 已每 15 分钟同步，不用配。只有用户想在没开实例时也看到新的余额与 Drive（看板查不了个人余额，满 30 分钟算过时），才经同意配一个每 15 分钟跑一次 `labmon colab sync` 的系统定时任务（单次几百毫秒，断网或未登录时静默退出）。先用 `command -v labmon` 与 `command -v colab` 确认实际路径。
 - **macOS（`launchd`）**：写 `~/Library/LaunchAgents/com.labmon.colab-sync.plist`，把 `/path/to/labmon`、`/path/to/colab` 与 `PATH` 里的目录换成本机实际路径。`PATH` **必须含 `/usr/sbin:/sbin`**：Python `urllib` / `requests` 感知 macOS 系统代理依赖 `/usr/sbin/scutil`，缺了会无代理直连 Google 报 TLS EOF；可同时传 `--colab-bin` 双保险：
   ```xml
   <?xml version="1.0" encoding="UTF-8"?>
@@ -322,11 +322,9 @@ def save_ckpt_atomic(state, path: pathlib.Path):
   launchctl bootout "gui/$(id -u)/com.labmon.colab-sync" && rm -f ~/Library/LaunchAgents/com.labmon.colab-sync.plist
   ```
 - **Linux（`cron` 或 `systemd --user`）**：要经代理访问 Google 时，在 `crontab` 或 service 单元里一并设 `https_proxy` / `http_proxy` / `ALL_PROXY`。
-  - `crontab -e` 加一行（补齐 `labmon` 与 `colab` 所在 `PATH`）：
-    ```cron
-    */15 * * * * PATH=/path/to/labmon-bin:/path/to/colab-bin:/usr/local/bin:/usr/bin:/bin labmon colab sync >/dev/null 2>&1
-    ```
-  - 或在 `~/.config/systemd/user/` 建 `labmon-colab-sync.service`（`Type=oneshot`，`ExecStart=/path/to/labmon colab sync`）与 `labmon-colab-sync.timer`（`OnUnitActiveSec=15min`、`OnBootSec=1min`），再 `systemctl --user enable --now labmon-colab-sync.timer`。
+  ```cron
+  */15 * * * * PATH=/path/to/labmon-bin:/path/to/colab-bin:/usr/local/bin:/usr/bin:/bin labmon colab sync >/dev/null 2>&1
+  ```
 - **Windows（计划任务）**：
   ```powershell
   schtasks /Create /TN "LabmonColabSync" /SC MINUTE /MO 15 /TR "cmd /c labmon colab sync >NUL 2>&1" /F

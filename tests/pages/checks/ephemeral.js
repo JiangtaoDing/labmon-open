@@ -305,6 +305,13 @@ module.exports = function register(ctx) {
     ok(run(C, 'ephemeralRateText({cu_rate: 0})') === "约 0 CU/hr", "ephemeralRateText 0 速率不误判为空");
     ok(run(C, 'ephemeralRateText({})') === "", "ephemeralRateText 缺省返回空串");
     ok(run(C, 'ephemeralRateHtml({cu_rate: 2.4})') === '<span class="mut">约 2.4 CU/hr</span>', "ephemeralRateHtml 正常包裹");
+    // #700：到期提醒读服务端批次账最近到期的一批；记账前余额用完（pre_open=false）后不再显示手填日期与补录框
+    const lotItems = run(C, 'colabStatItems({balance: 120, next_lot: {cu: 100, exp_date: "2099-01-01", pre: false}, pre_open: false, expire_at: "2000-01-01"}, D.generated).join(" ")');
+    ok(lotItems.includes("最近一批约 100 CU 2099-01-01 到期") && !lotItems.includes("已过期"), "到期提醒应按最近一批写，不用手填日期");
+    ok(lotItems.includes("90 天到期"), "推算批次的悬停应写明按发放 + 90 天推算");
+    ok(!run(C, 'colabStatItems({balance: 5, pre_open: false, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("过期"), "记账前余额用完后手填日期不再提醒");
+    ok(run(C, 'colabStatItems({balance: 5, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("已过期"), "还没开始记账时仍按手填日期提醒");
+    ok(!run(C, 'myColabBody({colab: {balance: 5, pre_open: false}}, "me")').includes("accolabexp"), "记账前余额用完后不显示补录到期日");
     // 打开总览：管理按钮指向右侧抽屉 #/colab
     const homeHtml = page(C, "#/");
     has(homeHtml, 'data-drw="#/colab"');
@@ -316,7 +323,7 @@ module.exports = function register(ctx) {
     ok(el(C, "drw").classList.contains("on"), "打开 #/colab 后抽屉应展开");
     const drwHtml = el(C, "drwp").innerHTML;
     clean(drwHtml, "#386 #/colab drawer");
-    has(drwHtml, "我的 Colab"); has(drwHtml, 'id="accolabexp"');
+    has(drwHtml, "我的 Colab"); has(drwHtml, 'id="accolabexp"'); has(drwHtml, "记账前余额到期日");
     ok(!drwHtml.includes("colab-toggle") && !drwHtml.includes("开启总览摘要") && !drwHtml.includes("关闭总览摘要"), "抽屉内不应再显示手动开关按钮");
     ok(!drwHtml.includes("关闭时总览完全隐藏") && !drwHtml.includes("也不替你抢卡"), "抽屉内不应再显示冗余说明");
     has(drwHtml, "85.5 CU"); has(drwHtml, "约 1.96 CU/hr"); has(drwHtml, "约 4.82 CU/hr");

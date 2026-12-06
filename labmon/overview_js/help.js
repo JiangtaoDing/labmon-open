@@ -147,7 +147,7 @@ const HELP_SECTIONS = [
       {
         h: "个人余额摘要与隐私边界",
         items: [
-          "在终端执行 labmon colab sync 可同步本人 CU 余额与速率，并在「我的 Colab」设置月刷新/到期日；用过 Colab 后总览会自动展示个人摘要，实例释放后未同步或快照满 30 分钟时会自动弱化历史速率与活跃数并提示重新同步；若检测到活跃实例多于看板在线实例，终端会提示用 labmon_ephemeral.py attach 补挂监控。",
+          "在终端执行 labmon colab sync 可同步本人 CU 余额与速率，看板按余额变化记 CU 批次账（余额上升记一批发放，发放后 90 天到期、先用最早的一批），「我的 Colab」写最近一批何时到期，开始记账前就有的余额可补录到期日；用过 Colab 后总览会自动展示个人摘要，实例释放后未同步或快照满 30 分钟时会自动弱化历史速率与活跃数并提示重新同步；若检测到活跃实例多于看板在线实例，终端会提示用 labmon_ephemeral.py attach 补挂监控。",
           "Colab 摘要与在线实例仅本人可见，看板绝不托管你的 Google OAuth 凭据，也不会替你抢卡。",
         ],
       },
@@ -162,6 +162,7 @@ const HELP_SECTIONS = [
           "同一实例要连续跑多个共享权重的实验时，可用 labmon_ephemeral.py batch（或 run --keep-vm 与 release）在同一 host_id 上复用：卡片连续显示已完成 k/N 与当前任务；batch --par N 让同一实例最多 N 路同时跑，写「并行 r/N」与各路任务名，全部跑完才统一释放，不要拆假 host_id 各自 --unassign；Colab 里只读得到整台 CPU、内存与整卡显存，几路同时跑时任务表写「整台」「整卡」、主机页水位条画成一段「N 路合计」，这几项峰值不记进按任务的历史；交棒待命期保持在线不误报掉线；跨进程 --keep-vm 交棒期无进程存活，超时收尾不会自动关机，末条务必加 --unassign 或运行 release --unassign 并确认已 colab stop 防空烧。",
           "在线实例在工作台与项目页时间线上会绘制琥珀色虚线 24h 参考释放屏障（与实验室服务器红色租期线区分）；连续运行满 22h 或在跑任务预计越过 24h 释放线时，会同时推送用户与实验会话预警（ephemeral_ttl_warn），提醒及时同步 checkpoint 并准备换新实例。",
           "Colab 上的活跃实例连续两次 labmon colab sync 都多于看板在线的临时主机时，会报 ephemeral_unmonitored：多出的实例在计费却没接上看板，请补挂监控或用 labmon colab stop 停掉止损（同步快照已过时不报）。",
+          "实例在跑时 labmon colab keepalive（或纯内网看板用的 relay）每 15 分钟顺带同步余额；按当前速率撑不到在跑任务的预计结束，或余额低于 20 CU 时报 colab_budget，提醒充值或停掉不急的实例（快照过时不报）。实验会话的 labmon status 另有「Colab 额度」段：续航、排队任务约要多少 CU 与 Drive 额度。",
         ],
       },
       {

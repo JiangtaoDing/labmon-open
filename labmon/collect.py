@@ -1790,7 +1790,9 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
     - ephemeral_down（to=both）：运行中失联/被回收；
     - ephemeral_ttl_warn（to=both）：在线且连续运行满 22h（距 24h 上限 ≤ 2h），或在跑任务预计结束明显越过 24h 释放线；
     - ephemeral_dup（to=agent）：同项目多实例重复 job_id；
-    - ephemeral_unmonitored（to=both）：项目主人的 Colab 活跃数连续两次同步都多于看板在线临时主机数（EP.unmonitored_colab，#676）。"""
+    - ephemeral_unmonitored（to=both）：项目主人的 Colab 活跃数连续两次同步都多于看板在线临时主机数（EP.unmonitored_colab，#676）；
+    - colab_budget（to=both）：本项目有在线 Colab 实例时，项目主人的 CU 按当前速率撑不到在跑任务的预计结束，或余额低于 EP.COLAB_LOW_CU（EP.colab_budget，#700）。
+      key 按成立的条件种类（short、low），条件不变不重复叫醒；摘要过时或速率为 0（同步早于开机）不报。"""
     alerts = snap["alerts"]
     lane_host = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     for hd in snap["hosts"]:
@@ -1864,6 +1866,17 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
                      f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
                      f"处理完 labmon colab sync 一次，活跃数不再多于在线数告警即消失")
         alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, page_msg))
+    cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(h.get("ephemeral") and h.get("ok") for h in snap["hosts"]) else None
+    if cb and (cb["short"] or cb["low"]):
+        kinds = [k for k in ("short", "low") if cb[k]]
+        # 项目告警进项目快照，看得到这个项目的管理员也看得到：只写结论，不写余额、速率这些个人数字（只本人可见，见 labmon status 的「Colab 额度」段）
+        why = ([f"按当前速率撑不到本项目在跑 Colab 任务的预计结束 {fmt_time(cb['run_end'])}"] if cb["short"] else []) \
+            + ([f"余额低于 {EP.COLAB_LOW_CU:g} CU"] if cb["low"] else [])
+        head = f"Colab 额度告急：{'；'.join(why)}"
+        page_msg = f"{head}。请充值或停掉不急的实例"
+        agent_msg = (f"{head}。数字看 labmon status 的「Colab 额度」段；先让在跑任务把 checkpoint 存到 Drive，别再往 Colab 加新任务；"
+                     f"告诉用户充值，或停掉不急的实例（labmon colab stop -s <会话>）。用户充值后 labmon colab sync 一次，数字够了告警即消失")
+        alerts.append(alert(f"colab_budget:{cb['user']}:{'+'.join(kinds)}", "both", agent_msg, page_msg))
 
 
 def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float) -> None:

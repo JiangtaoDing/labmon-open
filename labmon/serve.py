@@ -2259,7 +2259,7 @@ class Handler(BaseHTTPRequestHandler):
         except PJ.Refused as x:
             return self._json(x.code, {"error": x.msg})
         if what == "status":
-            return self._json(200, A.status(pid, U.view(who, snapshot())))
+            return self._json(200, A.status(pid, U.view(who, snapshot()), viewer=who.name))
         if what == "disk":
             return self._json(200, A.disk(pid))
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
