@@ -1364,7 +1364,7 @@ module.exports = function register(ctx) {
     ok(rowsHost.includes("lane:srv-ext:" + sl), "池外借用机行下挂载共享清单认领行：" + JSON.stringify(rowsHost));
     ok(rowsHost.includes("host:pool") && rowsHost.includes("lane:pool:" + sl), "存在未认领排队任务 sh_3 时保留共享池待认领行");
     has(tlHost, "算力池 · 待认领", "按主机下伪主机表头标注待认领");
-    has(tlHost, "（共享）", "物理机下的共享认领行标注（共享）");
+    ok(!tlHost.includes("（共享）"), "物理机下的共享认领行不再重复标注（共享），把左栏宽度还给清单名");
     ok(!tlHost.includes("在这台跑完"), "共享认领行不应误写「在这台跑完」");
     has(tlHost, 'class="tl-expiry"', "池外借用机行复用 U3a expiryLine 绘制到期截止线");
     ok(run(A, "!!TLH['srv-a'] && !!TLH['srv-ext']"), "展开后的池成员与池外借用机均渲染 GPU/CPU 曲线并填充 TLH");
@@ -1384,6 +1384,87 @@ module.exports = function register(ctx) {
     // 2d. 多个池外主机认领时，按车道表头紧凑显示 +2外部
     run(A, `D.jobs.push({id: "sh_ext2", lane: "${sl}", group: D.groups[0]?.id || "g1", status: "done", start_ts: NOW - ${2 * H}, end_ts: NOW - ${H}, host: "srv-ext2"}); indexJobs(D); LS.set("tlmode", "lane"); drawTimeline()`);
     has(el(A, "tlbox").innerHTML, "算力池 +2外部", "多台池外主机认领时表头紧凑显示 +N外部");
+  });
+  t("project", "#760 项目页时间线按车道/按主机 5 项细节：满载绿灯、按主机折起已跑完、尾注保护与待认领副标签、按车道分摊台数", () => {
+    // 1. laneFit 保护尾注不被截断：只截正文、完整保留 tail
+    const P0 = pjCtx(PJ, EVN);
+    const lf1 = run(P0, 'laneFit({label: "车道 1", queue: "very_long_shared_sweep_queue_part07.txt"}, 160, "（待认领 150）")');
+    ok(lf1.endsWith("（待认领 150）"), "laneFit 应完整保留尾注不被切碎：" + lf1);
+    ok(run(P0, `textW(${JSON.stringify(lf1)})`) <= 160 + 0.1, "laneFit 保留尾注后总宽不超限：" + lf1);
+    const lf2 = run(P0, 'laneFit({label: "车道 1", queue: "very_long_shared_sweep_queue_part07.txt"}, 110, "（待认领 150）")');
+    ok(lf2.endsWith("（待认领 150）"), "极窄宽下仍完整保留尾注：" + lf2);
+
+    // 2. 构造高并发共享清单场景：活跃共享清单（2 台物理机同时在跑 + 多条未认领排队 + 满载 waiting）+ 1 条已跑完共享清单（曾在 2 台物理机跑过）
+    const d = J("project_shared.json"), sl = "ps/jobs/s.txt", slDone = "ps/jobs/done_old.txt";
+    const activeLane = d.lanes.find(l => l.id === sl);
+    activeLane.par = 4;
+    activeLane.running_n = 4;
+    activeLane.waiting = "并行上限已满（4/4）";
+    activeLane.paused = null;
+    activeLane.holding = false;
+    activeLane.unfinished = true;
+    activeLane.done_lane = false;
+    // 增加多台物理机在跑任务（srv-a 2 个、srv-b 2 个）+ 3 条重叠未认领排队任务（触发 pk.n > 1）
+    d.jobs = [
+      {id: "sh_r1", lane: sl, group: "g1", status: "running", start_ts: NOW - H, eta_ts: NOW + H, est_min: 120, dur_min: 120, host: "srv-a"},
+      {id: "sh_r2", lane: sl, group: "g1", status: "running", start_ts: NOW - 0.8 * H, eta_ts: NOW + 1.2 * H, est_min: 120, dur_min: 120, host: "srv-a"},
+      {id: "sh_r3", lane: sl, group: "g1", status: "running", start_ts: NOW - 0.6 * H, eta_ts: NOW + 1.4 * H, est_min: 120, dur_min: 120, host: "srv-b"},
+      {id: "sh_r4", lane: sl, group: "g1", status: "running", start_ts: NOW - 0.5 * H, eta_ts: NOW + 1.5 * H, est_min: 120, dur_min: 120, host: "srv-b"},
+      {id: "sh_q1", lane: sl, group: "g1", status: "queued", plan_start_ts: NOW + 1.2 * H, eta_ts: NOW + 2.5 * H, est_min: 78, dur_min: 78},
+      {id: "sh_q2", lane: sl, group: "g1", status: "queued", plan_start_ts: NOW + 1.2 * H, eta_ts: NOW + 2.6 * H, est_min: 84, dur_min: 84},
+      {id: "sh_q3", lane: sl, group: "g1", status: "queued", plan_start_ts: NOW + 1.3 * H, eta_ts: NOW + 2.7 * H, est_min: 84, dur_min: 84},
+      // 已跑完共享清单在 srv-a 与 srv-b 各跑过 1 条
+      {id: "old_1", lane: slDone, group: "g1", status: "done", start_ts: NOW - 3 * H, end_ts: NOW - 2 * H, est_min: 60, actual_min: 60, host: "srv-a"},
+      {id: "old_2", lane: slDone, group: "g1", status: "done", start_ts: NOW - 2.5 * H, end_ts: NOW - 1.5 * H, est_min: 60, actual_min: 60, host: "srv-b"},
+    ];
+    d.lanes = [
+      activeLane,
+      {
+        id: slDone, host: "pool", label: "车道 2", queue: "done_old.txt", shared: "shared", pool: true,
+        par: 4, running_n: 0, done: 2, total: 2, failed: 0, unfinished: false, done_lane: true, alive: true, managed: true,
+      },
+    ];
+    const A = pjCtx(d, EVN);
+    run(A, "const __ts = tlShow; tlShow = (b, rs, o) => { __rows = rs.map(r => r.key); return __ts(b, rs, o); }");
+    run(A, `TL.v = {a: ${-4 * H}, b: ${4 * H}}; drawTimeline()`);
+
+    // 2a. 「按车道」：满载运行亮绿灯 + 副标签显示分摊台数 + 悬停列出在跑分布
+    const tlLane = el(A, "tlbox").innerHTML;
+    clean(tlLane, "#760 按车道时间线");
+    has(tlLane, 'r="3.5" fill="var(--ok)"', "满载运行中的并行车道状态灯应亮绿灯");
+    ok(!tlLane.includes('r="3.5" fill="var(--warn)"'), "仅满载 waiting 且正在跑任务时不应亮橙灯");
+    has(tlLane, ">并行 4/4 · 2 台</text>", "按车道共享车道副标签应显示当前分摊物理机台数");
+    const tipLane = tips(tlLane);
+    has(tipLane, "在跑分布：srv-a 2、借 OWNER 2", "按车道共享车道悬停应列出各物理机在跑任务数");
+
+    // 2b. 状态灯边界：手动暂停亮橙、holding 亮橙、无在跑且 waiting 亮橙
+    run(A, `D.lanes.find(l => l.id === "${sl}").paused = "手动暂停"; drawTimeline()`);
+    has(el(A, "tlbox").innerHTML, 'r="3.5" fill="var(--warn)"', "手动暂停时仍应亮橙灯");
+    run(A, `(() => { const ln = D.lanes.find(l => l.id === "${sl}"); ln.paused = null; ln.holding = true; drawTimeline(); })()`);
+    has(el(A, "tlbox").innerHTML, 'r="3.5" fill="var(--warn)"', "暂停占位 holding 时仍应亮橙灯");
+    run(A, `(() => { const ln = D.lanes.find(l => l.id === "${sl}"); ln.holding = false; ln.running_n = 0; D.jobs.forEach(j => { if (j.status === "running") j.status = "queued"; }); drawTimeline(); })()`);
+    has(el(A, "tlbox").innerHTML, 'r="3.5" fill="var(--warn)"', "无在跑任务且 waiting 时应亮橙灯");
+    // 恢复正常满载运行态
+    run(A, `(() => { const ln = D.lanes.find(l => l.id === "${sl}"); ln.running_n = 4; for (const id of ["sh_r1","sh_r2","sh_r3","sh_r4"]) D.jobs.find(j => j.id === id).status = "running"; })()`);
+
+    // 2c. 「按主机」：已跑完共享认领行遵守 foldDone 折起，底部按车道去重计为 1 条；点显示后一并展开
+    run(A, 'LS.set("tlmode", "host"); LS.set("tlall", false); drawTimeline()');
+    const rowsFold = run(A, "__rows"), tlHost = el(A, "tlbox").innerHTML;
+    clean(tlHost, "#760 按主机折起");
+    ok(!rowsFold.includes("lane:srv-a:" + slDone) && !rowsFold.includes("lane:srv-b:" + slDone), "按主机默认应折起已跑完的共享认领行：" + JSON.stringify(rowsFold));
+    has(tlHost, "另有 1 条已跑完的车道，显示", "多台物理机跑过的同一条已跑完共享车道应去重计为 1 条");
+    // 多行待认领时「待认领 3」落在第二行灰字副标签
+    has(tlHost, ">待认领 3</text>", "按主机待认领行多道时应将待认领数放到第二行副标签");
+    ok(!tlHost.includes("（待认领 3）"), "多道时行名尾部不再重复写（待认领 3）");
+    // 展开所有车道后两台物理机下的已跑完共享认领行一并显示
+    run(A, 'LS.set("tlall", true); drawTimeline()');
+    const rowsAll = run(A, "__rows");
+    ok(rowsAll.includes("lane:srv-a:" + slDone) && rowsAll.includes("lane:srv-b:" + slDone), "点击显示后应展开已跑完的共享认领行：" + JSON.stringify(rowsAll));
+
+    // 2d. 单行待认领（pk.n === 1）时，尾注完整显示（待认领 1）
+    run(A, `D.jobs = D.jobs.filter(j => j.id !== "sh_q2" && j.id !== "sh_q3"); indexJobs(D); LS.set("tlall", false); drawTimeline()`);
+    const tlSingle = el(A, "tlbox").innerHTML;
+    has(tlSingle, "（待认领 1）", "单行窄高待认领时应完整保留尾注（待认领 1）");
   });
   t("project", "顶部 KPI 卡片点击打开完整可滚动详情弹层：6 类卡片超 12 项零截断、关闭重开、嵌入视口定位与刷新选区保护（#733）", () => {
     const longCmd = "python -m train.runner --config configs/very_long_experiment_name_for_copy_verification_0123456789.yaml --seed 42";

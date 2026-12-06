@@ -158,7 +158,15 @@ module.exports = function register(ctx) {
     const pk6 = run(A, 'parPack(D.lanes.find(x => x.id === "par/jobs/p6.txt"), rowJobs(D.lanes.find(x => x.id === "par/jobs/p6.txt"), "srv-a"))');
     ok(pk6.n === 6 && pk6.over && pk6.h <= 86, "par=6 8 层应封顶 6 道并触发聚合：" + JSON.stringify(pk6));
     has(tl, 'class="tl-more"', "缺少溢出聚合条");
+    has(tl, 'class="tl-more-bg"', "溢出聚合条 +N 个文字应配圆角底衬提升对比度（#760）");
     has(tl, ">+3 个</text>", "聚合条应标 +3 个");
+    // 验证 tlMoreBar 底衬样式与窄条不画文字/底衬
+    const mbWide = run(A, 'tlMoreBar(10, 20, 80, 12, ["a", "b", "c"])');
+    has(mbWide, 'class="tl-more-bg"', "宽聚合条应渲染底衬");
+    has(mbWide, 'fill="var(--card)"', "底衬应使用 var(--card) 适配深浅色主题");
+    has(mbWide, 'pointer-events:none', "底衬不阻挡悬停提示");
+    const mbNarrow = run(A, 'tlMoreBar(10, 20, 16, 12, ["a", "b", "c"])');
+    ok(!mbNarrow.includes("tl-more-bg") && !mbNarrow.includes("<text"), "窄聚合条不画文字也不画底衬：" + mbNarrow);
     const tp = tips(tl);
     has(tp, "另有 3 个重叠任务", "聚合条悬停应列明细");
     for (const id of ["p6_j5", "p6_j6", "p6_j7"]) has(tp, id, "聚合条悬停应包含 " + id);

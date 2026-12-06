@@ -1254,18 +1254,20 @@ function colabStatItems(c, nowSec) {
 // 算力池（#89）不是主机、不算进“几台”：池里的共享车道总写「算力池」在前，免得和真主机的“车道 1”混在一起
 const laneQ = lane => lane.queue ? lane.queue.replace(/^.*\//, "").replace(/(.)\.[^.]*$/, "$1") : "";
 const laneLabel = lane => lane.label + (lane.queue ? " · " + laneQ(lane) : "");
-// laneLabel 截到 px 宽（时间线左栏，#108）：「车道 N · 」原样留着，清单名省略中间，头上的 gpu_/cpu_ 与尾上区分清单的序号都看得到；
-// 前缀占了一大半时（窄屏）只留「车道 N」与清单名的末段。tail 接在清单名后面一起截（如“（已归还）”）
+// laneLabel 截到 px 宽（时间线左栏，#108、#760）：「车道 N · 」原样留着，清单名省略中间，头上的 gpu_/cpu_ 与尾上区分清单的序号都看得到；
+// 前缀占了一大半时（窄屏）只留「车道 N」与清单名的末段。可用宽度足够时始终完整保留 tail（如“（待认领 150）”），只截断清单名正文
 const laneFit = (lane, px, tail = "") => {
-  const q = laneQ(lane), pre = lane.label + (q ? " · " : ""), full = pre + q + tail;
+  const q = laneQ(lane), pre = lane.label + (q ? " · " : ""), body = pre + q, full = body + tail;
   if (textW(full) <= px) return full;
-  const n = px - charW("…");                         // fit 省略中间时头尾各占一半，省略号另算
-  if (!q || textW(lane.label) + 20 > n) return fit(full, n, true);     // 连「车道 N」加清单名末尾三个字都放不下
-  if (textW(pre) <= n / 2) return fit(q + tail, n, pre);
-  const end = [...q + tail];
+  const tw = tail ? textW(tail) : 0, keepTail = !!tail && px - tw > charW("…") + 6;
+  const n = (keepTail ? px - tw : px) - charW("…");  // fit 省略中间时头尾各占一半，省略号另算
+  const rest = keepTail ? q : q + tail, base = keepTail ? body : full, suf = keepTail ? tail : "";
+  if (!q || textW(lane.label) + 20 > n) return fit(base, n, true) + suf;     // 连「车道 N」加清单名末尾三个字都放不下
+  if (textW(pre) <= n / 2) return fit(rest, n, pre) + suf;
+  const end = [...rest];
   let w = textW(lane.label), i = end.length;
   while (i > 0 && w + charW(end[i - 1]) <= n) w += charW(end[--i]);
-  return lane.label + "…" + end.slice(i).join("");
+  return lane.label + "…" + end.slice(i).join("") + suf;
 };
 const laneName = (lane, hosts) => {
   const h = hosts.find(x => x.id === lane.host);
@@ -1698,8 +1700,15 @@ function tlMoreBar(xa, y, w, h, lines) {
   const n = lines.length, show = lines.slice(0, 12);
   const tt = `另有 ${n} 个重叠任务：\n` + show.join("\n") + (n > show.length ? `\n… 另 ${n - show.length} 个` : "");
   const lab = w >= 36 ? `+${n} 个` : w >= 20 ? `+${n}` : "";
-  return `<rect class="tl-more" x="${xa}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".22" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" ${tip(tt)}/>`
-    + (lab ? `<text x="${xa + w / 2}" y="${y + h / 2 + 3}" text-anchor="middle" style="font-size:${h < 10 ? 8.5 : 9.5}px;pointer-events:none;fill:var(--fg)">${esc(lab)}</text>` : "");
+  let badge = "";
+  if (lab) {
+    const fs = h < 10 ? 8.5 : 9.5;
+    const tw = Math.min(Math.max(0, w - 2), [...lab].reduce((a, ch) => a + (ch.charCodeAt(0) > 0x2e80 ? fs : fs * 0.6), 0) + 6);
+    const ph = h >= fs + 4 ? fs + 3 : Math.max(h, fs + 1.5);
+    badge = `<rect class="tl-more-bg" x="${xa + (w - tw) / 2}" y="${y + (h - ph) / 2}" width="${tw}" height="${ph}" rx="2" fill="var(--card)" fill-opacity=".92" style="pointer-events:none"/>`
+      + `<text x="${xa + w / 2}" y="${y + h / 2 + 3}" text-anchor="middle" style="font-size:${fs}px;pointer-events:none;fill:var(--fg)">${esc(lab)}</text>`;
+  }
+  return `<rect class="tl-more" x="${xa}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".22" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" ${tip(tt)}/>` + badge;
 }
 // 占用（工作台 overview.occupancy 给的：st 为 done / failed / stop / run / plan）画成任务条：已跑的实色，在跑的描边并填到现在，worker 推演的排队淡色；
 // 同一行里重叠的分道（先 tlPack + tlRowLayout）。o.color(项目)、o.text(条) 悬停、o.label(条) 条上的字（放不下省略中间）、o.pre(条) 可选的前缀（原样留着）
