@@ -9,7 +9,7 @@
 
 - 每 --every 秒用 `gh issue list --state all` 查一次，与已见列表比；没有新的就接着睡，什么都不输出。
 - 新 Issue 每条一行：号、标签、标题、作者、链接；打印前先记为已见，下次不再报。没见过但已经关了的直接记为已见、不报
-  （停久了重挂不刷屏，#658）；报告没有“关闭”，照报。
+  （停久了重挂不刷屏，#658）；未见但已处置（`status` 非空）的问题报告同样静默记为已见、不报，仅报仍待处理的（#708；兼容旧服务端未返回 `status` 时按待处理兜底）。
 - 已见列表在状态根目录（labmon.state.state_root：$LABMON_STATE，缺省 ~/.local/state/labmon）的 issue_watch/<owner>--<name>.json，
   读写经 labmon.state；没有或写坏了当作首次运行：把现有 Issue 全记为已见、不报，接着等
   （成功返回空列表也初始化，支持刚创建、没有 Issue 的仓库）。
@@ -39,6 +39,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from labmon import state  # noqa: E402
+from labmon.records import REPORT_TRIAGE_STATUSES  # noqa: E402
 from labmon.state import append_row, load_json, load_rows, save_json  # noqa: E402
 
 REPO = "SmallSpider0/labmon-open"
@@ -140,7 +141,10 @@ def board_reports(token: Path) -> list:
                 not isinstance(e, dict)
                 or not re.fullmatch(r"R-[0-9a-f]{32}", str(e.get("report_id")))
                 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,31}", str(e.get("reporter")))
-                or type(e.get("t")) is not int for e in rows):
+                or type(e.get("t")) is not int
+                or ("status" in e and (not isinstance(e["status"], str)
+                                       or (e["status"] != "" and e["status"] not in REPORT_TRIAGE_STATUSES)))
+                for e in rows):
             raise ValueError
         return rows
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError) as e:
@@ -184,10 +188,10 @@ def new_reports(path: Path, token: Path) -> list:
     saved = load_json(path, {})
     ids = saved.get("seen") if isinstance(saved, dict) else None
     seen = {x for x in ids if isinstance(x, str)} if isinstance(ids, list) else set()
-    new = [x for x in reversed(rows) if x["report_id"] not in seen]
-    if new:
-        save_json(path, {"seen": sorted(seen | {x["report_id"] for x in new})})
-    return new
+    unseen = [x for x in reversed(rows) if x["report_id"] not in seen]
+    if unseen:      # 已处置的一并记为已见、不报：停久了或换机重挂时只报仍待处理的（#708）
+        save_json(path, {"seen": sorted(seen | {x["report_id"] for x in unseen})})
+    return [x for x in unseen if not x.get("status")]
 
 
 def wait(every: float, path: Path, report_token: Path | None = None) -> int:

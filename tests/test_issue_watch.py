@@ -201,6 +201,79 @@ class WaitTest(unittest.TestCase):
         self.assertEqual((out, err), ("", ""))
         self.assertEqual(IW.load_seen(self.path), {1, 2})
 
+    def test_triaged_unseen_reports_are_marked_not_reported(self):
+        """停久了或换机重挂：未见但已处置（status 非空）的报告静默记入已见、不报，仅报待处理的（#708）。"""
+        IW.save_seen(self.path, {1})
+        token = self.path.with_name("reports.token")
+        triaged = [
+            {"report_id": f"R-{i:032x}", "reporter": "amy", "t": 1000 + i, "status": st}
+            for i, st in enumerate(IW.REPORT_TRIAGE_STATUSES, 1)
+        ]
+        pending = {"report_id": "R-" + "9" * 32, "reporter": "bob", "t": 2000, "status": ""}
+        rows = [pending, *reversed(triaged)]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(IW, "gh_issues", return_value=[issue(1)]), \
+                mock.patch.object(IW, "board_reports", return_value=rows), \
+                mock.patch.object(IW, "_sleep", side_effect=Stop), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(IW.wait(300, self.path, token), 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(out.getvalue().splitlines(), [
+            "1 个新问题报告（到看板「记录」按编号查阅）：",
+            f"{pending['report_id']} — bob，提交时间戳 2000",
+        ])
+        seen_file = self.path.with_name(self.path.stem + "-reports.json")
+        self.assertEqual(set(IW.load_json(seen_file, {})["seen"]), {r["report_id"] for r in rows})
+        # 重挂后不再报任何一条
+        out2 = io.StringIO()
+        with mock.patch.object(IW, "gh_issues", return_value=[issue(1)]), \
+                mock.patch.object(IW, "board_reports", return_value=rows), \
+                mock.patch.object(IW, "_sleep", side_effect=Stop), \
+                contextlib.redirect_stdout(out2), self.assertRaises(Stop):
+            IW.wait(300, self.path, token)
+        self.assertEqual(out2.getvalue(), "")
+
+    def test_only_triaged_unseen_reports_keep_waiting(self):
+        """未见报告全部已处置时静默记为已见、不打印不退出（#708）。"""
+        IW.save_seen(self.path, {1})
+        token = self.path.with_name("reports.token")
+        rows = [
+            {"report_id": "R-" + "a" * 32, "reporter": "amy", "t": 1001, "status": "deployed"},
+            {"report_id": "R-" + "b" * 32, "reporter": "bob", "t": 1002, "status": "closed"},
+        ]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(IW, "gh_issues", return_value=[issue(1)]), \
+                mock.patch.object(IW, "board_reports", return_value=rows), \
+                mock.patch.object(IW, "_sleep", side_effect=Stop), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                self.assertRaises(Stop):
+            IW.wait(300, self.path, token)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
+        seen_file = self.path.with_name(self.path.stem + "-reports.json")
+        self.assertEqual(set(IW.load_json(seen_file, {})["seen"]), {r["report_id"] for r in rows})
+
+    def test_report_headers_upstream_integration(self):
+        """真实上游集成：records.report + triage_report -> report_headers -> board_reports / new_reports（#708）。"""
+        from labmon import lease, records, store
+        token = self.path.with_name("reports.token")
+        seen_file = self.path.with_name("seen-reports.json")
+        with mock.patch.dict("os.environ", {"LABMON_STATE": self.tmp.name}), \
+                mock.patch.object(lease, "primary", return_value=True):
+            try:
+                rid_done = records.report("amy", "旧问题", "敏感日志内容", None, None, None)
+                records.triage_report(rid_done, "deployed", by="boss", note="内部备注", issue=708)
+                rid_pend = records.report("bob", "新问题", "待查证据", None, None, None)
+                payload = json.dumps({"reports": records.report_headers()}, ensure_ascii=False)
+            finally:
+                store.close_all()
+        self.assertNotIn("敏感日志内容", payload)
+        self.assertNotIn("内部备注", payload)
+        ok = subprocess.CompletedProcess([], 0, payload, "")
+        with mock.patch.object(IW.subprocess, "run", return_value=ok):
+            got = IW.new_reports(seen_file, token)
+        self.assertEqual([r["report_id"] for r in got], [rid_pend])
+        self.assertEqual(set(IW.load_json(seen_file, {})["seen"]), {rid_done, rid_pend})
+
     def test_report_token_denied_exits_at_once(self):
         """看板不认报告令牌：不静默重试，打完本轮新 Issue 再说原因与重建办法，退出码 AUTH_RC（#658）。"""
         IW.save_seen(self.path, {1})
@@ -266,6 +339,22 @@ class GhTest(unittest.TestCase):
             IW.board_reports(token)
         self.assertNotIsInstance(e.exception, IW.AuthFailed)
         self.assertIn("连不上看板服务", str(e.exception))
+
+    def test_board_reports_validates_status_and_allows_legacy_omitted(self):
+        """board_reports 校验 status 枚举并兼容旧服务端缺省 status 按待处理兜底（#708）。"""
+        token = Path("/nonexistent/reports.token")
+        base = {"report_id": "R-" + "a" * 32, "reporter": "amy", "t": 1000}
+        # 旧服务端未返回 status，以及空串、所有合法状态均放行
+        for extra in ({}, {"status": ""}, *({"status": s} for s in IW.REPORT_TRIAGE_STATUSES)):
+            ok = subprocess.CompletedProcess([], 0, json.dumps({"reports": [{**base, **extra}]}), "")
+            with mock.patch.object(IW.subprocess, "run", return_value=ok):
+                rows = IW.board_reports(token)
+            self.assertEqual(len(rows), 1)
+        # 非法 status 拒绝
+        for bad in ("unknown", None, 123, ["fixed"]):
+            r = subprocess.CompletedProcess([], 0, json.dumps({"reports": [{**base, "status": bad}]}), "")
+            with mock.patch.object(IW.subprocess, "run", return_value=r), self.assertRaises(RuntimeError):
+                IW.board_reports(token)
 
     def test_gh_ok(self):
         r = subprocess.CompletedProcess([], 0, json.dumps([issue(3)]), "")

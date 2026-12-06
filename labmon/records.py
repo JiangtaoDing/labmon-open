@@ -242,10 +242,18 @@ def _collect_triage(events) -> dict[str, dict]:
 
 
 def report_headers() -> list[dict]:
-    """等待只读报告编号、报告人和提交时间。原文从记录页查看。"""
-    return [{k: e[k] for k in ("report_id", "reporter", "t")}
-            for e in records(cat="report", since=time.time() - EVENT_KEEP_S)
-            if e.get("kind") == "report" and e.get("report_id") and e.get("reporter")]
+    """等待只读报告编号、报告人、提交时间和无敏感信息的处置状态枚举（空串表示待处理）。原文与处置备注从记录页查看。"""
+    out = []
+    for e in records(cat="report", since=time.time() - EVENT_KEEP_S):
+        if e.get("kind") == "report" and e.get("report_id") and e.get("reporter"):
+            st = (e.get("triage") or {}).get("status")
+            out.append({
+                "report_id": e["report_id"],
+                "reporter": e["reporter"],
+                "t": e["t"],
+                "status": st if st in REPORT_TRIAGE_STATUSES else "",
+            })
+    return out
 
 
 NOTIFY_COOL_S = 600          # 同 (接收账号, 项目) 10 分钟冷却 1 条（#370）

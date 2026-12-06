@@ -850,7 +850,7 @@ def cmd_report(argv: list[str]) -> int:
     ap.add_argument("--project", help="项目 id，缺省取当前目录的 monitor.toml")
     ap.add_argument("--host", help="主机 id")
     ap.add_argument("--at", help="发生时刻，缺省只记录提交时间")
-    ap.add_argument("--list", action="store_true", help="供总控的等待读取报告编号、报告人和时间（JSON）；"
+    ap.add_argument("--list", action="store_true", help="供总控的等待读取报告编号、报告人、时间和处置状态（JSON）；"
                                                         "退出码 4 是令牌不认或读不了（401/403），3 是连不上或看板别的拒绝")
     ap.add_argument("--token-file", type=Path, help="等待专用令牌文件，仅用于 --list")
     a = ap.parse_args(argv)

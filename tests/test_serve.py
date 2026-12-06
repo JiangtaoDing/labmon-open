@@ -814,7 +814,7 @@ class AuthTest(unittest.TestCase):
         index = self.wan + "/api/reports"
         self.assertEqual(self.call(index, tok=amy)[0], 403)
         self.assertEqual(json.loads(self.call(index, tok=watcher)[2]),
-                         {"reports": [{"report_id": rid, "reporter": "amy", "t": row["t"]}]})
+                         {"reports": [{"report_id": rid, "reporter": "amy", "t": row["t"], "status": ""}]})
         with mock.patch.object(S.LS, "primary", return_value=False):
             self.assertTrue(json.loads(self.call(index, tok=watcher)[2])["standby"])
             self.assertTrue(json.loads(self.call(path, body, tok=amy)[2])["standby"])
@@ -909,6 +909,11 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(amy_after[rid1]["triage"]["issue"], 120)
         self.assertNotIn("note", amy_after[rid1]["triage"])
         self.assertNotIn("triage", amy_after[rid2])
+        # GET /api/reports 附带无敏感信息的处置状态枚举，绝不泄露原文/备注/处置人/单号（#708）
+        headers = {h["report_id"]: h for h in json.loads(self.call(self.wan + "/api/reports", tok=watcher)[2])["reports"]}
+        self.assertEqual({k: v["status"] for k, v in headers.items()}, {rid1: "duplicate", rid2: "", rid3: ""})
+        for h in headers.values():
+            self.assertEqual(set(h), {"report_id", "reporter", "t", "status"})
         # 普通用户查全部记录看不到 report_triage 审计行，也看不到他人报告
         amy_all = json.loads(self.call(self.lan + "/records.json", tok=amy)[2])["rows"]
         self.assertFalse(any(r.get("kind") == "report_triage" for r in amy_all))
